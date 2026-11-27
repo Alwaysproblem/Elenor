@@ -1,5 +1,5 @@
-/* cn_abi.cc — CN C ABI multi-slot full-wire implementation over
- * Vcn_protocol_stub (C025 / W1-03).
+/* cn_abi.cc — CN C ABI multi-slot full-wire transport.
+ * C025 links the protocol stub; C040a links the real control-owner unit top.
  *
  * Phase discipline (W1 plan §9.1-§9.2):
  *   - bp_layout: pure read-only query of `cn_slot_table` (derived from
@@ -32,7 +32,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef CN_CTRL_ENDPOINT_UNIT
+#include "Vcn_ctrl_endpoint_unit.h"
+using CnModel = Vcn_ctrl_endpoint_unit;
+#else
 #include "Vcn_protocol_stub.h"
+using CnModel = Vcn_protocol_stub;
+#endif
 #include "cn_slot_table.h"
 #include "verilated.h"
 
@@ -82,7 +88,7 @@ uint32_t slot_for_link(uint32_t ch, uint32_t dir) {
   return 0;
 }
 
-void write_g2t_channel_pins(Vcn_protocol_stub* top, uint32_t ch,
+void write_g2t_channel_pins(CnModel* top, uint32_t ch,
                             const G2tChannelBuf& buf) {
   const uint32_t base_w32 = ch * kWords32PerChannel;
   for (uint32_t i = 0; i < kWords32PerChannel; ++i) {
@@ -103,8 +109,8 @@ void write_g2t_channel_pins(Vcn_protocol_stub* top, uint32_t ch,
   }
 }
 
-void read_t2g_channel_pins(const Vcn_protocol_stub* top, uint32_t ch,
-                           uint32_t byte_len, uint8_t out[CN_MAX_FRAME_BYTES]) {
+void read_t2g_channel_pins(const CnModel* top, uint32_t ch, uint32_t byte_len,
+                           uint8_t out[CN_MAX_FRAME_BYTES]) {
   std::memset(out, 0, CN_MAX_FRAME_BYTES);
   const uint32_t base_w32 = ch * kWords32PerChannel;
   uint32_t n_w32 = (byte_len + 3u) / 4u;
@@ -133,7 +139,7 @@ uint32_t popcount5(uint32_t mask) {
 struct CnSim {
   CnBeginCfg cfg{};
   VerilatedContext* ctx = nullptr;
-  Vcn_protocol_stub* top = nullptr;
+  CnModel* top = nullptr;
   uint8_t* slab = nullptr;
   G2tChannelBuf g2t[kChannelCount]{};
   bool g2t_stalled[kChannelCount]{};  // true when previous tick left `valid &&
@@ -200,6 +206,15 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   const uint32_t tile_id =
       (uint32_t)cfg->reserved[1] | ((uint32_t)cfg->reserved[2] << 8) |
       ((uint32_t)cfg->reserved[3] << 16) | ((uint32_t)cfg->reserved[4] << 24);
+#ifdef CN_CTRL_ENDPOINT_UNIT
+  // This target has real owners, not the stub's injection pins. Its unit
+  // fixture is fixed at Tile 0; unsupported configuration is never ignored.
+  if (flags != 0u || tile_id != 0u || cfg->ready_seed != 0u ||
+      cfg->inject_fatal_at_tick != -1 || cfg->inject_abort_at_tick != -1 ||
+      cfg->trace != 0u) {
+    return nullptr;
+  }
+#else
   const uint8_t legacy_flags = CN_STUB_FLAG_CORRUPT_T2G |
                                CN_STUB_FLAG_EMIT_MEM_REQ |
                                CN_STUB_FLAG_GLITCH_PAYLOAD;
@@ -217,6 +232,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   } else if (tile_id != 0u) {
     return nullptr;
   }
+#endif
   if (cfg->reserved[5] != 0u || cfg->reserved[6] != 0u) {
     return nullptr;
   }
@@ -224,7 +240,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   if (sim == nullptr) return nullptr;
   sim->cfg = *cfg;
   sim->ctx = new (std::nothrow) VerilatedContext();
-  sim->top = new (std::nothrow) Vcn_protocol_stub(sim->ctx);
+  sim->top = new (std::nothrow) CnModel(sim->ctx);
   sim->slab = new (std::nothrow) uint8_t[CN_SLAB_TOTAL_BYTES]();
   sim->ring = new (std::nothrow) CollectRecord[kMaxCollectRecords]();
   if (sim->ctx == nullptr || sim->top == nullptr || sim->slab == nullptr ||
@@ -246,6 +262,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
     sim->top->g2t_frame_flat[i] = 0u;
   }
   sim->top->t2g_ready = 0x1Fu;
+#ifndef CN_CTRL_ENDPOINT_UNIT
   sim->top->cfg_ready_seed = cfg->ready_seed;
   sim->top->cfg_inject_fatal_at_tick =
       (cfg->inject_fatal_at_tick < 0)
@@ -265,6 +282,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->cfg_input_released =
       (flags & CN_STUB_FLAG_INPUT_RELEASED) ? 1u : 0u;
   sim->top->cfg_tile_id = tile_id;
+#endif
   // Drive a real 1 -> 0 -> 1 `rst_n` transition so `always @(posedge clk or
   // negedge rst_n)` fires and loads `cfg_ready_seed` without advancing
   // `posedge_count`.
@@ -347,7 +365,7 @@ int bp_tick(struct CnSim* sim) {
   if (!sim->drive_frozen) return CN_ERR_STATE;
   if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
 
-  Vcn_protocol_stub* top = sim->top;
+  CnModel* top = sim->top;
 
   // ---- P1: apply frozen P0 pins, `clk = 0`, `eval()`, sole pre-edge handshake
   // sample ----

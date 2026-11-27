@@ -103,6 +103,8 @@ commands:
           - pipeline_validator/tests/test_w1_memory_service.py
           - pipeline_validator/tests/test_w1_admission.py
           - pipeline_validator/tests/test_w1_launch_binding.py
+          - pipeline_validator/tests/test_w1_resource_reports.py
+          - hardware/coral_nexus/verification/unit/w1/test_w1_c040a.py
           - pipeline_validator/tests/test_w1_phase_signal.py
           - pipeline_validator/tests/test_w1_gate_wake.py
           - pipeline_validator/tests/test_cn_abi_phase.py

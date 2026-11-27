@@ -1,0 +1,11 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -1862,7 +1862,7 @@
+               hold_ctrl <= mk_final_accept(tk_final_txn[t], TIX_W'(t));
+               hold_evt_valid <= 1'b1;
+               hold_evt <= mk_report(64'(tk_slot[t]), tk_gen[t], pool_version + 64'd1,
+-                                    lg_rsp_arena_gen, RPT_FINAL);
++                                    tk_arena[t], RPT_FINAL);
+             end else if (lg_dbg_ctx_state[tk_slot[t]*4 +: 2] == LC_BOUND) begin
+               // The ledger took the irrevocable step and its Frame refused: the
+               // Arena exists, the installation did not. Never success, never a

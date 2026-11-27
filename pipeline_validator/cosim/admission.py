@@ -737,15 +737,30 @@ class AdmissionCoordinator:
     # only after the CTRL link accepted TASK_COMMIT, so an earlier update is
     # forged and grants nothing.
     hold_seq = ticket.stage_seq.get("TASK_COMMIT")
-    if hold_seq is None or hold_seq > self._port_or_fail(ticket).g2t_accepted_seq("CTRL"):
+    accepted = self._port_or_fail(ticket).g2t_accepted_seq("CTRL")
+    if hold_seq is None or hold_seq > accepted:
       raise AdmissionProtocolError(f"tile {tile_id}: RESOURCE_UPDATE precedes its accepted TASK_COMMIT")
+    rollback_seq = ticket.stage_seq.get("TICKET_ROLLBACK")
+    released = (
+      ticket.state is AdmissionState.COMPENSATE
+      and rollback_seq is not None
+      and rollback_seq <= accepted
+      and arena_alloc_gen == 0
+    )
     if ticket.pool_report is not None:
-      if report != ticket.pool_report:
+      if report == ticket.pool_report:
+        self.stats["resource_updates_stale"] += 1
+        return
+      old_version, old_arena = ticket.pool_report
+      final_seq = ticket.stage_seq.get("TASK_COMMIT_FINAL")
+      committed = final_seq is not None and final_seq <= accepted and old_arena == 0 and arena_alloc_gen > 0
+      if version <= old_version or not (committed or released):
         raise AdmissionProtocolError(f"tile {tile_id}: conflicting resource report for txn {ticket.txn_id}")
-      self.stats["resource_updates_stale"] += 1
-      return
     ticket.pool_report = report
     self._confirm_pool_report(ticket)
+    if released:
+      ticket.arena_alloc_gen = None
+      self._link_pool_version[tile_id] = max(self._link_pool_version.get(tile_id, 0), version)
     if ticket.resolved.get("TICKET_ROLLBACK") == "COMPENSATED":
       self._finish_compensation(ticket, cycle)
     self.stats["resource_updates_matched"] += 1
@@ -756,7 +771,9 @@ class AdmissionCoordinator:
       return
     version, arena = ticket.pool_report
     if outcome == "HOLD_READY":
-      ticket.arena_alloc_gen = arena
+      # The real ledger owns a held reservation before COMMIT allocates its Arena identity.
+      # Zero is a provisional HOLD report, never RETIRE authority.
+      ticket.arena_alloc_gen = arena if arena > 0 else None
     elif version == ticket.pool_version:
       ticket.pool_report = None  # STALE alone is not evidence of a newer pool version
       return

@@ -1,0 +1,11 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -1239,7 +1239,7 @@
+               stage_word(CN_OFF_RETIRE_LAUNCH_GENERATION) &&
+               v_tile == TILE_ID && 64'(tk_slot[t]) == v_slot && tk_gen[t] == v_gen &&
+               v_arena == tk_arena[t] && tk_state[t] == T_RUNNING &&
+-              ts_retire_sent[tk_slot[t]]) begin
++              (ts_retire_sent[tk_slot[t]] || tk_drain_issued[t])) begin
+             dsp_t = t;
+             dsp_retire_auth = 1'b1;
+             dsp_state_wr = 1'b1;

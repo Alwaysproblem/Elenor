@@ -1,0 +1,13 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -1093,6 +1093,10 @@
+                 dsp_ctrl_entry = (ident && v_txn == tk_final_txn[t])
+                   ? mk_ack(v_txn, CN_MSG_TASK_COMMIT_FINAL, OUT_ACCEPTED, 64'd0)
+                   : mk_ack(v_txn, CN_MSG_TASK_COMMIT_FINAL, OUT_FAULT, 64'd0);
++                dsp_req_wr = 1'b1;
++                dsp_req = L_COMMIT;
++                dsp_state_wr = 1'b1;
++                dsp_state = T_COMMITTING;
+                 dsp_ctrl_rsp = 1'b1;
+                 st_release[0] = 1'b1;
+               end
