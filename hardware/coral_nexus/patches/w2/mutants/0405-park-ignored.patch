@@ -1,0 +1,12 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -175,7 +175,7 @@ class SCore(p: Parameters) extends Module {
+       Mux(helperClear || waitReleased, false.B, helperWait(c)))
+     helperWaitSeen(c) := Mux(acceptPark, false.B,
+       Mux(helperClear || waitReleased, false.B, helperWaitSeen(c) || io.ctx.waitBusy(c)))
+-    ctxWaitBusy(c) := io.ctx.waitBusy(c) || helperWait(c)
++    ctxWaitBusy(c) := io.ctx.waitBusy(c) // C040b MUTANT park ignored: RSP_PARK holds nothing
+     // The STOP intent retires through the partition's real dequeue view: the beat in which
+     // the lane owned by the accepted TASK_RET leaves the buffer.
+     val stopRetireBeat = retStop(c) && (0 until p.retirementLanes).map { lane =>

@@ -95,6 +95,12 @@ class RetirementPartitionBankIO(p: Parameters) extends Bundle {
     val perCtxEmpty       = Output(Vec(p.contextCount, Bool()))
     val perCtxNRetired    = Output(Vec(p.contextCount, UInt(log2Ceil(p.retirementLanes + 1).W)))
     val perCtxDeqReady    = Output(Vec(p.contextCount, UInt(log2Ceil(p.retirementLanes + 1).W)))
+    // C040b: each dequeued lane's owner at its own retirement beat (valid for lane <
+    // perCtxDeqReady(c), trap entries included — qualify with perCtxTrapRetired). It is
+    // the partition's real dequeue view in the same beat as perCtxDeqReady, never a
+    // counter or a summary; the Core matches a STOP intent's owner against it.
+    val perCtxRetiredOwner =
+      Output(Vec(p.contextCount, Vec(p.retirementLanes, Valid(new OwnerTag(p)))))
     val perCtxTrapPending = Output(Vec(p.contextCount, Bool()))
     val perCtxTrapRetired = Output(Vec(p.contextCount, Bool()))
     val staleRejected     = Output(UInt(16.W))
@@ -213,6 +219,10 @@ class RetirementPartitionBank(p: Parameters, mini: Boolean = false) extends Modu
     // Exact per-Context lifetime: each partition's counter resets only with its own
     // perCtxReset (advanceGen), so peer Contexts keep their counts on slot reuse.
     io.perCtxStaleRejected(c) := part.io.staleCompletionRejected
+    for (lane <- 0 until p.retirementLanes) {
+      io.perCtxRetiredOwner(c)(lane).valid := lane.U < part.io.deqReadyOut
+      io.perCtxRetiredOwner(c)(lane).bits := part.io.retiredDelta(lane).owner
+    }
 
     val isRvvFault = io.fault.bits.is_rvv.getOrElse(false.B)
     val faultSlot  = Mux(

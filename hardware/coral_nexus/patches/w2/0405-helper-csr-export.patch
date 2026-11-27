@@ -1,0 +1,355 @@
+diff --git a/hdl/chisel/src/coralnpu/BUILD b/hdl/chisel/src/coralnpu/BUILD
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -447,6 +447,8 @@ chisel_library(
+         "scalar/FaultManager.scala",
+         "scalar/Lsu.scala",
+         "scalar/Mlu.scala",
++        "scalar/NexusHelper.scala",
++        "scalar/NexusHelperParams.scala",
+         "scalar/PerCtxFetchMux.scala",
+         "scalar/Regfile.scala",
+         "scalar/SCore.scala",
+@@ -1100,3 +1102,23 @@ chisel_test(
+         "//hdl/chisel/src/common:testing",
+     ],
+ )
++
++chisel_test(
++    name = "w2_04_helper_issue_spec",
++    size = "enormous",
++    srcs = ["verification/w2/W2_04_helper_issue_spec.scala"],
++    deps = [
++        ":coralnpu",
++        ":coralnpu_base",
++        ":coralnpu_float",
++        ":coralnpu_rvv",
++        ":coralnpu_scalar",
++        ":retirement_buffer",
++        "@coralnpu_hw//lib:common_cells_resources",
++        "@coralnpu_hw//lib:cvfpu_resources",
++        "@coralnpu_hw//lib:fpu_div_sqrt_mvp_resources",
++        "@coralnpu_hw//lib:rvvi_resources",
++        "//hdl/chisel/src/common:fp",
++        "//hdl/chisel/src/common:testing",
++    ],
++)
+diff --git a/hdl/chisel/src/coralnpu/Core.scala b/hdl/chisel/src/coralnpu/Core.scala
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -48,6 +48,9 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
+     val ebus = new EBusIO(p)
+ 
+     val ctx   = new CoreContextIO(p)
++    // C040b: native scalar-helper handshake with the Nexus adapter and the Context-local
++    // terminal projections of the retire chain.
++    val nexus = new NexusHelperIO(p)
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -71,6 +74,7 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
+ 
+   score.io.dm <> io.dm
+   io.ctx <> score.io.ctx
++  io.nexus <> score.io.nexus
+ 
+   require(
+     io.debug.isDefined == score.io.debug.isDefined,
+diff --git a/hdl/chisel/src/coralnpu/CoreAxi.scala b/hdl/chisel/src/coralnpu/CoreAxi.scala
+--- a/hdl/chisel/src/coralnpu/CoreAxi.scala
++++ b/hdl/chisel/src/coralnpu/CoreAxi.scala
+@@ -130,6 +130,13 @@ class CoreAxi(p: Parameters, coreModuleName: String) extends RawModule {
+     for (i <- 1 until p.csrInCount) {
+       core.io.csr.in.value(i) := 0.U
+     }
++    // C040b: the legacy SoC wrappers carry no Nexus scalar-helper adapter. Every helper
++    // carrier is REJECTED through the handshake (ready with RSP_FAULT), so the access
++    // traps as an illegal instruction exactly as it did before the helper export existed:
++    // no helper side effect, nothing retires as a helper, never auto-acknowledged.
++    core.io.nexus.issue.ready := true.B
++    core.io.nexus.rsp := NexusHelperRsp.FAULT.asUInt
++    core.io.nexus.ownerReady.foreach(_ := true.B)
+     require(
+       io.debug.isDefined == core.io.debug.isDefined,
+       "Debug port presence mismatch between CoreAxi and Core"
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -380,6 +380,18 @@ class Dispatch(p: Parameters) extends Module {
+ 
+     // CSR interface.
+     val csr = Valid(new CsrCmd(p))
++    // C040b: Nexus scalar-helper carrier (lane 0 only; the C038 scalar_helper_issue adapter
++    // sits behind the Core's io.nexus). `req.valid` presents a LEGAL helper CSR access
++    // instead of the architectural CSR unit. The lane pops exactly on `req.valid && ready`
++    // with an accepting verdict (`accepted`); a fire carrying a fault verdict is
++    // consumed-with-fault — `fault` joins csrFault and the lane does not pop.
++    val nexusHelper = new Bundle {
++      val req      = Output(Valid(new NexusHelperCarrier(p)))
++      val ready    = Input(Bool())
++      val rsp      = Input(UInt(NexusHelperRsp().getWidth.W))
++      val accepted = Output(Bool())
++      val fault    = Output(Bool())
++    }
+ 
+     // LSU interface.
+     val lsu              = Vec(p.instructionLanes, Decoupled(new LsuCmd(p)))
+@@ -1090,7 +1102,13 @@ class DispatchV2(p: Parameters) extends Dispatch(p) {
+       val (csr_address, csr_address_valid) = CsrAddress.safe(csr_bits_index)
+       val is_csr_write     = !(csr.bits.isOneOf(CsrOp.CSRRS, CsrOp.CSRRC) && rs1Addr(0) === 0.U)
+       val is_csr_read_only = csr_bits_index(11, 10) === 3.U
+-      val csr_op_valid     = csr_address_valid && !(is_csr_write && is_csr_read_only)
++      // C040b: the four GENERATED helper CSRs belong to the Nexus scalar-helper adapter,
++      // never to the architectural Csr unit. Only the two legal carriers
++      // (CSRRW x0,csr,rs1 / CSRRWI x0,csr,imm) are presented; any other access to a helper
++      // address keeps the illegal-carrier fault and is never presented.
++      val helper = NexusHelperDecode(io.inst(0).bits.inst)
++      val csr_op_valid     = csr_address_valid && !helper.isHelper &&
++        !(is_csr_write && is_csr_read_only)
+       // W2-04 (CFG-05): the old cross-Context `rvvIdle` read gate for vxsat/vcsr/mtype
+       // is DELETED, and so is the global FloatCore-queue-ready term: a CSR access never
+       // uses the FP instruction queue, so an unrelated Context's busy float unit must
+@@ -1102,7 +1120,19 @@ class DispatchV2(p: Parameters) extends Dispatch(p) {
+       io.csr.bits.index := csr_bits_index
+       io.csr.bits.rs1   := rs1Addr(i)
+       io.csr.bits.op    := csr.bits
+-      io.csrFault(0)    := csr.valid && !csr_op_valid && tryDispatch
++      io.csrFault(0)    := (csr.valid && !csr_op_valid && tryDispatch && !helper.legal) ||
++        io.nexusHelper.fault
++      io.nexusHelper.req.valid     := tryDispatch && csr.valid && helper.legal
++      io.nexusHelper.req.bits.inst := io.inst(0).bits.inst
++      io.nexusHelper.req.bits.kind := helper.kind
++      io.nexusHelper.req.bits.isImm := helper.isImm
++      io.nexusHelper.req.bits.uimm := io.inst(0).bits.inst(19, 15)
++      // rsp_o is meaningful only when the adapter is ready; PASS ("not a helper"), FAULT
++      // and every unused encoding never accept the carrier.
++      io.nexusHelper.fault := io.nexusHelper.req.valid && io.nexusHelper.ready &&
++        !NexusHelperVerdict.accepting(io.nexusHelper.rsp)
++      io.nexusHelper.accepted := io.nexusHelper.req.valid && io.nexusHelper.ready &&
++        NexusHelperVerdict.accepting(io.nexusHelper.rsp)
+     } else {
+       io.csrFault(i) := false.B
+     }
+@@ -1135,7 +1165,9 @@ class DispatchV2(p: Parameters) extends Dispatch(p) {
+     // Set next lastReady if dispatched.
+     val dispatched =
+       Seq(io.alu(i).fire, io.bru(i).fire, io.mlu(i).fire, io.dvu(i).fire, io.lsu(i).fire) ++
+-        Option.when(i == 0)(Seq(io.csr.valid, fenceValid)).getOrElse(Seq()) ++
++        // C040b: an accepted helper carrier is a dispatched lane (it pops exactly once, on
++        // the genuine adapter handshake); a stalled or faulted one is not.
++        Option.when(i == 0)(Seq(io.csr.valid, io.nexusHelper.accepted, fenceValid)).getOrElse(Seq()) ++
+         Option.when(p.enableRvv)(Seq(io.rvv.get(i).fire)).getOrElse(Seq()) ++
+         Option.when(p.enableFloat && i == 0)(Seq(io.float.get.fire)).getOrElse(Seq())
+     // C028 NEGATIVE MUTANT SITE (non-prefix dispatch).
+diff --git a/hdl/chisel/src/coralnpu/scalar/Regfile.scala b/hdl/chisel/src/coralnpu/scalar/Regfile.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Regfile.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Regfile.scala
+@@ -62,6 +62,9 @@ class Regfile(p: Parameters) extends Module {
+     val target       = Vec(p.instructionLanes, new RegfileBranchTargetIO(p))
+     val linkPort     = new RegfileLinkPortIO(p)
+     val busPort      = new RegfileBusPortIO(p)
++    // C040b: same-cycle (decode-beat), write-forwarded rs1 view of each lane — the
++    // existing read-port mux before its register stage, not a new read port.
++    val decodeRs1 = Vec(p.instructionLanes, UInt(p.xlen.W))
+     val debugBusPort = new Bundle {
+       val idx  = Input(UInt(log2Ceil(p.scalarRegCount).W))
+       val data = Output(UInt(p.xlen.W))
+@@ -198,6 +201,12 @@ class Regfile(p: Parameters) extends Module {
+     wdata(i)  := VecAt(writeData, idx)
+     rwdata(i) := Mux(write, wdata(i), rdata(i))
+   }
++  // C040b: the same write-forwarded read-port mux, one cycle earlier (decode beat), for
++  // the rs1 port of every lane. The scoreboard already holds a consumer whose rs1 has a
++  // pending write, so this is the architectural operand in the carrier's fire cycle.
++  for (i <- 0 until p.instructionLanes) {
++    io.decodeRs1(i) := rwdata(2 * i)
++  }
+   io.debugBusPort.data := VecAt(regfile, io.debugBusPort.idx)
+ 
+   for (i <- 0 until (p.instructionLanes * 2)) {
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -45,6 +45,7 @@ class SCore(p: Parameters) extends Module {
+     val rvvcore = Option.when(p.enableRvv)(Flipped(new RvvCoreIO(p)))
+ 
+     val ctx   = new CoreContextIO(p)
++    val nexus = new NexusHelperIO(p)
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -80,15 +81,41 @@ class SCore(p: Parameters) extends Module {
+   val staleControls = Wire(Vec(p.contextCount, UInt(2.W)))
+   val staleControlCount = RegInit(VecInit.fill(p.contextCount)(0.U(16.W)))
+   val failStop = RegInit(false.B)
++  // ---------------------------------------------------------------------------
++  // C040b: Nexus scalar-helper issue. The C038 `scalar_helper_issue` adapter sits behind
++  // io.nexus and owns the ABI decode; the Core owns three per-Context facts about it.
++  //   helperStalled — the head carrier was presented and the adapter was not ready. The
++  //                    Context is held off the peer (Scheduler `helperHold`) and presents
++  //                    the SAME payload again only once the owner-ready probe of its kind
++  //                    says the adapter will accept it.
++  //   helperWait    — an accepted WAIT answered RSP_PARK. Younger issue stays held until
++  //                    the W6 wait projection (io.ctx.waitBusy) has been seen high and
++  //                    then released; the Core never releases a park on its own.
++  //   retStop       — an accepted TASK_RET (RSP_RET) is a STOP intent, never success:
++  //                    younger issue is forbidden and drained, the owner stays visible, and
++  //                    execDrained rises only after that owner's own entry retired in the
++  //                    RetirementPartitionBank AND the real backend is drained.
++  val ctxWaitBusy = Wire(Vec(p.contextCount, Bool()))
++  val helperHold = Wire(Vec(p.contextCount, Bool()))
++  val helperStalled = RegInit(VecInit.fill(p.contextCount)(false.B))
++  val helperStallInst = RegInit(VecInit.fill(p.contextCount)(0.U(p.instructionBits.W)))
++  val helperStallPc = RegInit(VecInit.fill(p.contextCount)(0.U(p.fetchAddrBits.W)))
++  val helperWait = RegInit(VecInit.fill(p.contextCount)(false.B))
++  val helperWaitSeen = RegInit(VecInit.fill(p.contextCount)(false.B))
++  val retStop = RegInit(VecInit.fill(p.contextCount)(false.B))
++  val retStopOwner = RegInit(VecInit.fill(p.contextCount)(0.U.asTypeOf(new OwnerTag(p))))
++  val retStopRetired = RegInit(VecInit.fill(p.contextCount)(false.B))
+   for (c <- 0 until p.contextCount) {
+     val cancelMatches = io.ctx.cancelGen(c) === perCtxGenWire(c)
+     val parkMatches = io.ctx.parkGen(c) === perCtxGenWire(c)
+     cancelLive(c) := io.ctx.cancelValid(c) && cancelMatches
+     // Park holds stop NEW issue only (never accepted work); `parked` keeps the
+-    // C027 projection semantics (includes the W6/W3 waitBusy/regionBusy holds).
++    // C027 projection semantics (includes the W6/W3 waitBusy/regionBusy holds) and adds
++    // the two C040b helper holds: an accepted WAIT park and an accepted TASK_RET stop.
+     parked(c) := (io.ctx.perCtxPark(c) && parkMatches) || csr.io.perCtxWfi(c) ||
+-      io.ctx.waitBusy(c) || io.ctx.regionBusy(c)
+-    parkHold(c) := (io.ctx.perCtxPark(c) && parkMatches) || csr.io.perCtxWfi(c)
++      ctxWaitBusy(c) || io.ctx.regionBusy(c) || retStop(c)
++    parkHold(c) := (io.ctx.perCtxPark(c) && parkMatches) || csr.io.perCtxWfi(c) ||
++      retStop(c)
+     cancelVec(c) := cancelled(c) || cancelLive(c)
+     staleControls(c) := (io.ctx.cancelValid(c) && !cancelMatches).asUInt +&
+       (io.ctx.perCtxPark(c) && !parkMatches).asUInt
+@@ -115,6 +142,70 @@ class SCore(p: Parameters) extends Module {
+   regfile.io.perCtxReset := safeAdvance
+   regfile.io.perCtxFlush := rob_io.perCtxTrapRetired
+ 
++  // ---- C040b helper bookkeeping (state declared above, ahead of the Context projections) --
++  val helperReq = dispatch.io.nexusHelper.req
++  val helperAccept = dispatch.io.nexusHelper.accepted
++  val helperPark = helperAccept && helperReq.bits.kind === NexusHelperKind.WAIT.litValue.U &&
++    dispatch.io.nexusHelper.rsp === NexusHelperRsp.PARK.asUInt
++  val helperStop = helperAccept && helperReq.bits.kind === NexusHelperKind.TASK_RET.litValue.U
++  for (c <- 0 until p.contextCount) {
++    val selected = activeCtx === c.U
++    val presented = helperReq.valid && selected
++    val acceptPark = helperPark && selected
++    val acceptStop = helperStop && selected
++    // A trap flush, a live cancel or safe slot reuse voids every helper hold of the slot
++    // (the W6 wait record of a faulted Context is voided the same way).
++    val helperClear = safeAdvance(c) || cancelVec(c) || rob_io.perCtxTrapRetired(c)
++    // The park ends only after W6 owned the record: its projection was seen high and has
++    // now been released. A projection that never rises keeps the Context parked.
++    val waitReleased = helperWait(c) && helperWaitSeen(c) && !io.ctx.waitBusy(c)
++    // A stalled carrier is presented again only as the very same instruction and only
++    // once its owner is ready; a redirect or flush that changes the head drops the record
++    // through the identity compare.
++    helperStalled(c) := Mux(presented, !dispatch.io.nexusHelper.ready,
++      Mux(helperClear, false.B, helperStalled(c)))
++    helperStallInst(c) := Mux(presented, helperReq.bits.inst, helperStallInst(c))
++    helperStallPc(c) := Mux(presented, dispatch.io.inst(0).bits.addr, helperStallPc(c))
++    val headHelper = NexusHelperDecode(fetch.io.inst(c)(0).bits.inst)
++    helperHold(c) := helperStalled(c) && headHelper.legal &&
++      helperStallInst(c) === fetch.io.inst(c)(0).bits.inst &&
++      helperStallPc(c) === fetch.io.inst(c)(0).bits.addr &&
++      !io.nexus.ownerReady(headHelper.kind)
++    helperWait(c) := Mux(acceptPark, true.B,
++      Mux(helperClear || waitReleased, false.B, helperWait(c)))
++    helperWaitSeen(c) := Mux(acceptPark, false.B,
++      Mux(helperClear || waitReleased, false.B, helperWaitSeen(c) || io.ctx.waitBusy(c)))
++    ctxWaitBusy(c) := io.ctx.waitBusy(c) || helperWait(c)
++    // The STOP intent retires through the partition's real dequeue view: the beat in which
++    // the lane owned by the accepted TASK_RET leaves the buffer.
++    val stopRetireBeat = retStop(c) && (0 until p.retirementLanes).map { lane =>
++      rob_io.perCtxRetiredOwner(c)(lane).valid &&
++        OwnerTag.matches(rob_io.perCtxRetiredOwner(c)(lane).bits, retStopOwner(c))
++    }.reduce(_ || _)
++    retStop(c) := Mux(acceptStop, true.B, Mux(helperClear, false.B, retStop(c)))
++    retStopOwner(c) := Mux(acceptStop, laneOwners(0), retStopOwner(c))
++    retStopRetired(c) := Mux(acceptStop, false.B,
++      Mux(helperClear, false.B, Mux(stopRetireBeat, true.B, retStopRetired(c))))
++    if (p.enableVerification) {
++      // A retired STOP intent always still owns its stop: both clear together.
++      assert(!retStopRetired(c) || retStop(c), "C040b: a retired STOP intent lost its stop")
++    }
++  }
++  if (p.enableVerification) {
++    // Readiness probes are scheduling hints; the presented handshake is authority.
++    // An optimistic probe must never let a stalled carrier consume its native lane.
++    assert(
++      !helperReq.valid || dispatch.io.nexusHelper.ready ||
++        !dispatch.io.inst(0).fire,
++      "C040b: a stalled helper consumed its native lane"
++    )
++    // A helper carrier is slot-0 only: no younger lane of its Context issues in the
++    // accepting beat. The WAIT-park and task-ret cutline starts at the carrier itself.
++    val youngerFired = (1 until p.instructionLanes).map(i => dispatch.io.inst(i).fire)
++    assert(!helperAccept || !youngerFired.reduce(_ || _),
++      "C040b: a younger lane issued through a helper carrier")
++  }
++
+   rob_io.activeCtx       := activeCtx
+   // Every producer has a dedicated port; simultaneous native lanes are lossless.
+   for (j <- 0 until p.flagsDeltaPorts) {
+@@ -322,6 +413,17 @@ class SCore(p: Parameters) extends Module {
+   // Decode/Dispatch: the Scheduler selects the Context and DispatchV2 issues the
+   // selected bank's continuous prefix into the real shared units.
+   dispatch.io.inst <> scheduler.io.instOut
++  // C040b: the helper carrier rides the real adapter handshake — the lane pops on the
++  // adapter's own ready — and the exported payload carries the instruction word, the
++  // actual rs1 operand (decode-beat RF view, or the zero-extended uimm5 of CSRRWI) and the
++  // lane-0 native owner.
++  dispatch.io.nexusHelper.ready := io.nexus.issue.ready
++  dispatch.io.nexusHelper.rsp := io.nexus.rsp
++  io.nexus.issue.valid := dispatch.io.nexusHelper.req.valid
++  io.nexus.issue.bits.instr := dispatch.io.nexusHelper.req.bits.inst
++  io.nexus.issue.bits.rs1Operand := Mux(dispatch.io.nexusHelper.req.bits.isImm,
++    dispatch.io.nexusHelper.req.bits.uimm.pad(p.xlen), regfile.io.decodeRs1(0))
++  io.nexus.issue.bits.owner := laneOwners(0)
+   dispatch.io.halted := !scheduler.io.selValid || csr.io.dm.debug_mode ||
+     csr.io.dm.entering_debug_mode
+   dispatch.io.lsuActive        := lsu.io.active
+@@ -339,6 +441,14 @@ class SCore(p: Parameters) extends Module {
+   // ---------------------------------------------------------------------------
+   // Scheduler inputs: real head predecode gates over per-Context projections.
+   scheduler.io.fetch <> fetch.io.inst
++  // C040b: a STOPPED Context (accepted TASK_RET) is never granted — the park hold keeps it
++  // ineligible — so its younger frontend payload is drained from here: every lane is
++  // popped and discarded, while already-accepted fetch transactions keep completing and
++  // returning their own credits. Nothing younger reaches a unit.
++  for (c <- 0 until p.contextCount; i <- 0 until p.instructionLanes) {
++    fetch.io.inst(c)(i).ready := scheduler.io.fetch(c)(i).ready ||
++      (retStop(c) && !scheduler.io.selOH(c))
++  }
+   scheduler.io.accepted       := io.ctx.ctxAccepted
+   scheduler.io.programReady   := io.ctx.programReady
+   scheduler.io.advanceGen     := safeAdvance
+@@ -346,7 +456,8 @@ class SCore(p: Parameters) extends Module {
+   scheduler.io.cancelled      := cancelVec
+   scheduler.io.halted         := csr.io.perCtxHalted
+   scheduler.io.tileIssueFreeze := io.ctx.tileIssueFreeze
+-  scheduler.io.waitBusy       := io.ctx.waitBusy
++  scheduler.io.waitBusy       := ctxWaitBusy
++  scheduler.io.helperHold      := helperHold
+   scheduler.io.regionBusy     := io.ctx.regionBusy
+   scheduler.io.perCtxGen      := perCtxGenWire
+   scheduler.io.scoreboardRegd := regfile.io.perCtxScoreboardRegd
+@@ -1011,8 +1122,14 @@ class SCore(p: Parameters) extends Module {
+     val fetchDrained = fetch.io.outstanding(c) === 0.U &&
+       !(fetch.io.request.valid && fetch.io.request.bits.key.ctx_slot === c.U)
+     val drained = rob_io.perCtxEmpty(c) && rfDrained && fetchDrained &&
+-      !io.ctx.pendingLaunch(c) && !io.ctx.waitBusy(c) && !io.ctx.regionBusy(c)
++      !io.ctx.pendingLaunch(c) && !ctxWaitBusy(c) && !io.ctx.regionBusy(c)
+     io.ctx.perCtxBackendDrained(c) := drained
++    // C040b terminal projections: a STOP is drained only once its own entry retired
++    // natively AND the real backend-drained projection holds. Never tied high.
++    io.nexus.taskRetStop(c).valid := retStop(c)
++    io.nexus.taskRetStop(c).bits := retStopOwner(c)
++    io.nexus.taskRetRetired(c) := retStopRetired(c)
++    io.nexus.execDrained(c) := retStopRetired(c) && drained
+     safeAdvance(c) := io.ctx.advanceGen(c) && drained
+     when(io.ctx.advanceGen(c)) {
+       assert(drained, "Context generation cannot advance with live backend obligations")

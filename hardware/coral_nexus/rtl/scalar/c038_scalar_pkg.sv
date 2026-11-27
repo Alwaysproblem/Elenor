@@ -31,8 +31,8 @@ package c038_scalar_pkg;
   // PARK: accepted WAIT whose verdict is "park this Context's next issue";
   //       the instruction itself retires — the C040 front-end holds the
   //       Context's issue front until the W6 wake verdict (EVT-04).
-  // RET: accepted task_ret (the CMD_DRAIN leg fired); the retire chain past
-  //      it is C033/C035 — this unit emits no TASK_COMPLETION itself.
+  // RET: accepted task_ret STOP intent; native instruction retirement comes
+  //      before the separately queued CMD_DRAIN. Neither is TASK_COMPLETION.
   // FAULT: protocol fault, instruction consumed, no owner side effect.
   localparam logic [2:0] RSP_PASS = 3'd0, RSP_OK = 3'd1, RSP_PARK = 3'd2,
                         RSP_RET = 3'd3, RSP_FAULT = 3'd4;

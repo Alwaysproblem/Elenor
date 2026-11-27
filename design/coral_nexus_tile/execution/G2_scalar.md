@@ -721,6 +721,14 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - 证据：`out/coral_nexus/C040a/native-accept-q7QoYs/C040a-evidence.tar.gz`，SHA-256 `7d660c0bf368f324a7584b89a0660f271efe0df188b9ec77f4f54faed93fd2f7`。包含源码快照、C1/C2 库、真实收发记录、原始 mutant 日志及调用方收据；G1 v6 seal 未变。
 - C040e 用户已批准另行升级 **C ABI v2**：仍保留 8 个函数，通过可信 setup 和 collect sideband 携带真实 install handle、原生退休记录；G1 wire v6 不变。本子卡不提前声明该接口或完整 oneTile 已完成。
 
+### C040b 交接：Core helper CSR
+
+- **已验收，仍非完整 Tile**：W2 `0405-helper-csr-export.patch` 与 `NexusHelper.scala` 从实际 dispatch 导出合法 helper carrier、真实 rs1/uimm 和 native owner；CSR 地址及 verdict 消费生成的 C017/C038 常量。非 helper CSR 路径不变，旧 CoreAxi/CoreTlul wrapper 对 helper 显式回 FAULT，不假报成功。
+- ready/rsp 的实际握手决定 native lane/ROB 消费，readiness probe 不能代替握手。rs1 使用原 RF 的同拍 write-forwarded `rwdata`；修复了先呈现旧 0、背压后变为 1/4 的真实 operand 不稳定。
+- WAIT 的 PARK 只在 W6 wait projection 已出现再释放后唤醒；Task STOP 阻止年轻指令，STOP 本身仍经真实分区 ROB 退休，随后才可能 `execDrained`。每个 Context 的返回 owner 来自该分区的实际 dequeue，不由 PC 或计数器猜测。
+- 注册 W2 定向 runner 的 **3 项 pytest 通过**：7 个 Scala 场景、3 个行为 mutant，以及 Core/CoreAxi/CoreTlul 三个 elaboration。覆盖同拍操作数、其他算术/CSR 不变、非法 carrier 的真实 trap、背压不提前退休、park 与 C1 降级；C1 elaboration 仍有单元素 Vec 索引宽度提示，不称为零警告 lint。
+- 证据：`out/coral_nexus/C040b/final-RzqBkN/C040b-evidence.tar.gz`，SHA-256 `34849dfe42bf84204f442a192f8bc7111e2e363a190476470c6dad2ea7823b50`。含前后相同的源码摘要、ScalaTest XML、实际 mutant 断言和 elaboration 日志；作用域内 hooks 通过。
+
 <a id="c041"></a>
 
 ## C041 — C1/C2 标量闭环与 CN-G2 门

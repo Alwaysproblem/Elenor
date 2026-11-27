@@ -45,6 +45,10 @@ class BankedRf(p: Parameters, extraWritePorts: Int = 2) extends Module {
     val target    = Vec(p.instructionLanes, new RegfileBranchTargetIO(p))
     val linkPort  = new RegfileLinkPortIO(p)
     val busPort   = new RegfileBusPortIO(p)
+    // C040b: same-cycle (decode-beat) rs1 view of each lane of the SELECTED Context — the
+    // bank's existing write-forwarded read-port mux before its register stage, not a new
+    // read port. A Nexus helper carrier needs the actual rs1 operand in its fire cycle.
+    val decodeRs1 = Vec(p.instructionLanes, UInt(p.xlen.W))
 
     val debugBusPort = new Bundle {
       val idx  = Input(UInt(log2Ceil(p.scalarRegCount).W))
@@ -155,6 +159,7 @@ class BankedRf(p: Parameters, extraWritePorts: Int = 2) extends Module {
   io.target            := selCtx(banks.map(_.io.target), effActiveCtx)
   io.linkPort          := selCtx(banks.map(_.io.linkPort), effActiveCtx)
   io.busPort           := selCtx(banks.map(_.io.busPort), effActiveCtx)
+  io.decodeRs1        := selCtx(banks.map(_.io.decodeRs1), effActiveCtx)
   io.debugBusPort.data := selCtx(banks.map(_.io.debugBusPort.data), effActiveCtx)
   io.readData          := selCtx(banks.map(_.io.readData), execCtx)
   io.scoreboard.regd   := selCtx(banks.map(_.io.scoreboard.regd), effActiveCtx)

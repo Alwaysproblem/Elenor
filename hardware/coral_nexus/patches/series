@@ -17,3 +17,4 @@ coralnpu:w3/0404-native-parent-identity.patch
 coralnpu:w2/0302-dispatch-ctx-mux.patch
 coralnpu:w2/0303-fetch-ctx-mux.patch
 coralnpu:w2/0304-bru-csr-phases.patch
+coralnpu:w2/0405-helper-csr-export.patch

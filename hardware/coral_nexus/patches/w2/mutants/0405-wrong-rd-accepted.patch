@@ -1,0 +1,12 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/NexusHelper.scala b/hdl/chisel/src/coralnpu/scalar/NexusHelper.scala
+--- a/hdl/chisel/src/coralnpu/scalar/NexusHelper.scala
++++ b/hdl/chisel/src/coralnpu/scalar/NexusHelper.scala
+@@ -66,7 +66,7 @@ object NexusHelperDecode {
+     d.isHelper := isZicsr && d.kindOH.reduce(_ || _)
+     d.isWriteForm := funct3 === "b001".U || funct3 === "b101".U
+     d.isImm := funct3 === "b101".U
+-    d.rdIsX0 := inst(11, 7) === 0.U
++    d.rdIsX0 := true.B // C040b MUTANT wrong-rd accepted: rd != x0 becomes a legal carrier
+     d.legal := d.isHelper && d.isWriteForm && d.rdIsX0
+     d.kind := PriorityEncoder(d.kindOH)
+     d

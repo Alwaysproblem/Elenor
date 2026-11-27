@@ -108,6 +108,12 @@ class Scheduler(p: Parameters) extends Module {
     // Predecode rounding mode (CtxCsr perCtxFrm).
     val perCtxFrm = Input(Vec(p.contextCount, UInt(3.W)))
 
+    // C040b: the head is a Nexus helper carrier that was already presented and stalled on
+    // its owner (the Core owns the stall record). It stays ineligible until the
+    // owner-ready probe of its kind says ready, so a Context stalled on a busy helper
+    // owner cannot block its peer; it re-presents only when the adapter will accept it.
+    val helperHold = Input(Vec(p.contextCount, Bool()))
+
     // Selected-Context bundle into DispatchV2 (single owner per beat).
     val instOut = Vec(p.instructionLanes, Decoupled(new FetchInstruction(p)))
 
@@ -238,7 +244,7 @@ class Scheduler(p: Parameters) extends Module {
 
   val headBlocked = (0 until p.contextCount).map(c =>
     headCsrBlocked(c) || headRawWaw(c) || headDestBlocked(c) || headEngineBlocked(c) ||
-      headRvvOrderedBlocked(c)
+      headRvvOrderedBlocked(c) || io.helperHold(c)
   )
 
   // ---------------------------------------------------------------------------
@@ -321,7 +327,8 @@ class Scheduler(p: Parameters) extends Module {
     val destStall = headBase && headValid(c) && !headCsrBlocked(c) && !headRawWaw(c) &&
       headDestBlocked(c)
     val engineStall = headBase && headValid(c) && !headCsrBlocked(c) && !headRawWaw(c) &&
-      !headDestBlocked(c) && (headEngineBlocked(c) || headRvvOrderedBlocked(c))
+      !headDestBlocked(c) &&
+      (headEngineBlocked(c) || headRvvOrderedBlocked(c) || io.helperHold(c))
 
     val reason = MuxCase(
       IssueStallReason.NONE,

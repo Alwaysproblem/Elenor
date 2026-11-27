@@ -115,3 +115,15 @@ entries:
     src: hardware/coral_nexus/verification/unit/w2/W2_03_instruction_helpers.scala
     dst: hdl/chisel/src/coralnpu/verification/w2/W2_03_instruction_helpers.scala
     mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusHelper.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusHelper.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusHelperParams.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusHelperParams.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/unit/w2/W2_04_helper_issue_spec.scala
+    dst: hdl/chisel/src/coralnpu/verification/w2/W2_04_helper_issue_spec.scala
+    mode: add

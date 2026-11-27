@@ -23,12 +23,12 @@
 //     PHASE_SIGNAL (duplicates included, EVT-14) — a stall (phase byte
 //     owed / slot not LS_RUN / cancelled / frozen) is backpressure, never
 //     a dropped or doubled message.
-//   nexus.task.ret     (W2/W6): the retire-chain ENTRY. The instruction
-//     retires exactly when its CMD_DRAIN intent is consumed by the
-//     terminal store (backpressured while drain evidence is absent,
-//     rejected -> protocol fault). The DRAIN->RR->RETIRE->FINISH chain
-//     itself remains C033/C035: this unit presents no success semantics
-//     beyond the accepted DRAIN.
+//   nexus.task.ret     (W2/W6): presents a STOP intent to the control
+//     endpoint. C040 consumes it immediately, retains the owner there,
+//     and waits for native helper retirement plus backend drain before
+//     issuing CMD_DRAIN. Do not connect native instruction readiness to
+//     terminal_store DRAIN readiness: that would wait on its own ROB
+//     entry. STOP acceptance is never TASK_COMPLETION.
 //
 // Carrier faults (any access outside the two legal forms — CSRRS/CSRRC*
 // variants, rd != x0, or any other encoding) and operand faults
@@ -99,9 +99,9 @@ module scalar_helper_issue
   input  word_t          phase_seq_i,      // link-side sequencer value, carried only
   input  logic           phase_ready_i,
 
-  // Retire-chain entry: a complete terminal-store cmd bundle (drop-in wired
-  // by C040; kind is always CMD_DRAIN). Evidence fields are pass-throughs
-  // of the drain evidence owner, not adapter state.
+  // STOP intent to C040's control endpoint. The evidence pass-throughs
+  // below also support the standalone C038 terminal-store unit bench;
+  // C040 derives its own drain evidence after native retirement.
   output logic           ret_cmd_valid_o,
   output cmd_kind_t      ret_cmd_kind_o,
   output owner_t         ret_cmd_owner_o,
@@ -316,7 +316,7 @@ module scalar_helper_issue
           fault_code_c = FC_INVALID_DESCRIPTOR;
         end else begin
           ret_cmd_valid_o = 1'b1;
-          consumed = ret_cmd_ready_i;          // absent drain evidence stalls
+          consumed = ret_cmd_ready_i;          // STOP consumer, not native ROB drain
           if (ret_cmd_reject_i) begin          // consume-with-reject = fault
             is_fault = 1'b1;
             rsp_c = RSP_FAULT;

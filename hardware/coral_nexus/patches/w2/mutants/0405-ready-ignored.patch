@@ -1,0 +1,13 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -1131,7 +1131,8 @@ class DispatchV2(p: Parameters) extends Dispatch(p) {
+       // and every unused encoding never accept the carrier.
+       io.nexusHelper.fault := io.nexusHelper.req.valid && io.nexusHelper.ready &&
+         !NexusHelperVerdict.accepting(io.nexusHelper.rsp)
+-      io.nexusHelper.accepted := io.nexusHelper.req.valid && io.nexusHelper.ready &&
++      // C040b MUTANT ready-ignored: the lane pops without the adapter handshake.
++      io.nexusHelper.accepted := io.nexusHelper.req.valid &&
+         NexusHelperVerdict.accepting(io.nexusHelper.rsp)
+     } else {
+       io.csrFault(i) := false.B
