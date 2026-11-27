@@ -1,0 +1,20 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -434,7 +434,7 @@
+               r_wbeat <= r_wbeat + BEAT_IDX_W'(1);
+             end
+           end
+-          if (pr.done && (pr.done_txn == {32'b0, r_txn})) state <= S_FIN;
++          if (pr.done && (pr.done_txn == {32'b0, r_txn})) state <= S_RSP;
+         end
+ 
+         S_RDATA: begin
+@@ -464,7 +464,7 @@
+               r_rbeat <= r_rbeat + BEAT_IDX_W'(1);
+             end
+           end
+-          if (pr.done && (pr.done_txn == {32'b0, r_txn})) state <= S_FIN;
++          if (pr.done && (pr.done_txn == {32'b0, r_txn})) state <= S_RSP;
+         end
+ 
+         S_FIN: begin

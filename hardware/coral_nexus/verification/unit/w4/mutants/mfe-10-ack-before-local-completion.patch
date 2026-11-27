@@ -1,0 +1,12 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -570,7 +570,8 @@
+           end
+           // Local request presented, not yet accepted.
+           S_LREQ: begin
+-            if (local_req_fire && lreq_pick == SW'(i)) rstate[i] <= S_LWAIT;
++            if (local_req_fire && lreq_pick == SW'(i))
++              rstate[i] <= r_dir_in[i] ? S_TERM : S_LWAIT;
+             else if (tk_marked[i]) begin
+               // Presented but not accepted: a cancel retracts the local leg
+               // before any handshake.

@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -644,7 +644,7 @@
+       // Data-phase channels belong to the latched owner of the port.
+       bw_valid[c] = spm_own[c] ? spm_req_i[c].wvalid
+                    : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BWD));
+-      bw_data[c] = spm_own[c] ? spm_req_i[c].wdata
++      bw_data[c] = spm_own[c] ? '0
+         : ((b_act[c] != NONE)
+            ? wbeat_data(s_wdata[c][b_act[c]],
+                         s_bc[c][b_act[c]],

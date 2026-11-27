@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -440,7 +440,7 @@
+     .fin_ack_o            (bfin_ack),
+     .fin_rej_o            (bfin_rej),
+     .fin_rej_code_o       (bfin_code),
+-    .inv_valid_i          (inv_valid_i),
++    .inv_valid_i          ('0),
+     .inv_ready_o          (inv_ready_o),
+     .inv_bank_i           (inv_bank_i),
+     .inv_addr_i           (inv_addr_i),

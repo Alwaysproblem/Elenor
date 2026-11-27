@@ -738,6 +738,13 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - 注册 W2 runner 的原生阶段、helper 调用方和 C1/C2 production Core emission 成功。Python 汇总最初因生成 C header 的双空格误报；改为解析 `#define` 的值后，`check_evidence` 对同一份 XML/日志/头文件复核 PASS，未重复耗时仿真。原始失败日志与修复后的 grader 一并保留。
 - 证据：`out/coral_nexus/C040c/final-6Z3FXi/C040c-evidence.tar.gz`，SHA-256 `e6d57377a75c4ca4997805239e7632e0f0acab55dc6a0b2e2a3d38cc52509dba`。包含 22 份匹配原生运行前后摘要的输入快照、所有 mutant XML/日志、浮点加载检查和生成的 Core/参数头。C031 的第二 SPM requester/invalidation 接口随本卡作为后续共享 L1 的前置落地；MFE 迁移归 C040d。
 
+### C040d 交接：MFE 与 LSU 共用物理 L1
+
+- **定向 RTL 联测通过，仍非完整 Tile**：删除 `mfe_top` 的私有 `local_mem`；MFE local 腿经 `mfe_l1_port` 连接 `lsu_mslot` 内同一份 `l1_bank`。Frame placement、Context/Arena generation、权限、范围和逐字节 validity 均由真实端口检查，不能用独立数组或 host 写入伪造 LSU 可见数据。
+- 第二 SPM requester 位于 scalar record/credit 账本之下，按 Context 仲裁并锁存 holder，直到真实 finish ACK 才释放；MFE 不占 scalar RF/ROB credit。退休 invalidation 作用于这份共享 bank。取消只允许撤回同一事务尚未接受的 local 请求，已接受工作仍须完成排空。
+- `test_w4_c032.py` 与 `test_w4_c040d.py` **2 项 pytest 通过**：C1/C2 正例、C032 的 11 个 mutant 和共享 L1 的 14 个 mutant 均由实际 RTL 行为检出。覆盖 MFE 写入后 LSU 读取同一 bank 字节、双向传输、仲裁进展、持有者隔离、未初始化读取、失效及取消；未以完成计数代替数据对比。
+- 证据：`out/coral_nexus/C040d/final-FvHG7G/C040d-evidence.tar.gz`，SHA-256 `624bc8ce2441198596a8088378ef2d8128347e8326b2bccb1e38d0c576cb4e9b`。含原始 build/run/服务日志、返回码、C1/C2 正例可执行文件和 48 份匹配输入摘要的源码快照。按 C040c→C040d 顺序提交；完整 oneTile 与 C038 golden 仍由 C040e 验收。
+
 <a id="c041"></a>
 
 ## C041 — C1/C2 标量闭环与 CN-G2 门

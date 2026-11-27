@@ -2,13 +2,15 @@
 
 Unit scope: `tb_c034` instantiates the real `rtl/w6` `event_table`,
 `terminal_store`, `first_fault_latch` and `reset_endpoint` next to the real
-C032 `mfe_top` (internal `transfer_cancel_tracker`) and the real C023
-MemoryService — W6-03 module evidence only: no full-Tile assembly (C040), no
-retirement chain or its reset policy (C035), no C035 config/admission.
+C032 `mfe_top` (internal `transfer_cancel_tracker`) — its C040d local leg on
+the real shared L1 (`mfe_l1_port` -> `lsu_mslot` -> `l1_bank`, read back by
+scalar LSU loads; no lpeek) — and the real C023 MemoryService. W6-03 module
+evidence only: no full-Tile assembly (C040), no retirement chain or its reset
+policy (C035), no C035 config/admission.
 `tb_c034_memory.sv` compiles immediately before `tb_c034.sv` and carries the
 C023 service tasks, split from the reset behavioral checks. CONTEXT_COUNT is
-the only generated dimension (C1/C2 from the sealed target); identities are
-full 64-bit transport words.
+the only generated dimension (C1/C2 from the sealed target) of the W6 tables;
+identities are full 64-bit transport words.
 
 The nine `u3?_*.yaml` scenarios are validated fail-closed and materialized
 once as `evidence/c034-vectors.txt` — nine lowercase-hex words per row
@@ -54,10 +56,7 @@ from pipeline_validator.cosim.memory_service import MEM_OP_READ, MEM_OP_WRITE  #
 
 SCENARIOS = H / "verification/scenarios/w6"
 SEAL = H / "protocol/PROTOCOL_FREEZE.json"
-FRAGMENTS = (
-  H / "protocol/w6_event_facility.contract.yaml",
-  H / "protocol/w6_terminal_reset.contract.yaml",
-)
+FRAGMENTS = (H / "protocol/w6_event_facility.contract.yaml", H / "protocol/w6_terminal_reset.contract.yaml")
 CASE_IDS = tuple(f"U3-{letter}" for letter in "abcdefghi")
 INJECT_KEYS = ("generation", "tag", "hold_cycles")
 EXPECT_KEYS = ("winner", "suppressed", "marked", "terminals", "stale", "poisoned")
@@ -74,7 +73,11 @@ BENCH = Bench(
     "w6/event_table.sv",
     "w6/terminal_store.sv",
     "memory/c029_params_pkg.sv",
+    "memory/c031_lsu_pkg.sv",
     "memory/c032_mfe_pkg.sv",
+    "memory/l1_bank.sv",
+    "memory/lsu_mslot.sv",
+    "memory/mfe_l1_port.sv",
     "memory/transfer_cancel_tracker.sv",
     "memory/mfe_top.sv",
     "w6/first_fault_latch.sv",
@@ -190,7 +193,8 @@ def _check_live_cycles(label: str, result: dict[str, Any]) -> None:
   first = scenarios[0]  # case order f < h < i: U3-f is the first live cycle
   assert first["poison"] is not None and first["poison"]["observed"], (label, first)
   assert [(attempt["allowed"], attempt["poisoned"]) for attempt in first["recoveries"]] == [
-    (0, 1), (1, 0)
+    (0, 1),
+    (1, 0),
   ], (label, first["recoveries"])  # refused while poisoned, then allowed and cleared
   for scenario in scenarios[1:]:
     assert scenario["poison"] is None and scenario["recoveries"] == [], (label, scenario)

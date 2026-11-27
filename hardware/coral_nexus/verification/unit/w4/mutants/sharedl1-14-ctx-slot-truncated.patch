@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -354,7 +354,7 @@
+             // Full-width Context identity before any index.
+             cx = -1;
+             for (int c = 0; c < CONTEXT_COUNT; c++) begin
+-              if (32'(c) == local_req_i.ctx_slot) cx = int'(c);
++              if (32'(c) == {31'b0, local_req_i.ctx_slot[0]}) cx = int'(c);
+             end
+             cxi = (cx < 0) ? 0 : cx;
+             if (cx < 0 || !f_valid[cxi]

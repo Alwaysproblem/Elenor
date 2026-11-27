@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -449,7 +449,7 @@
+                 if (off >= 0 && off < int'(r_len)) begin
+                   // Stored per-byte validity gates the got mask; only valid
+                   // bytes are ever copied.
+-                  got_d[off] = pr.rben[b];
++                  got_d[off] = 1'b1;
+                   if (pr.rben[b]) r_data[8*off +: 8] <= pr.rdata[8*b +: 8];
+                 end
+               end

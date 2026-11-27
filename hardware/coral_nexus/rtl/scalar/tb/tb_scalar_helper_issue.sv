@@ -1,15 +1,17 @@
 // tb_scalar_helper_issue.sv — C038 directed behavior bench.
 //
 // One scalar_helper_issue adapter drives the REAL W4/W6 owners end to end:
-// mfe_top (with an SV memory peer), event_table (with its wait_record) and
-// terminal_store. No model, no fabricated owner.
+// mfe_top (with an SV external-channel peer; its C040d local leg runs on the
+// real shared L1 mfe_l1_port -> lsu_mslot -> l1_bank and the bench reads the
+// local bytes back through scalar LSU loads), event_table (with its
+// wait_record) and terminal_store. No model, no fabricated owner.
 //
 // What the bench proves:
 //   * generated-constant decode: CSRRW/CSRRWI to each of the four helper
 //     CSRs reaches only its owner; non-helper CSRs and non-Zicsr encodings
 //     take RSP_PASS untouched;
-//   * operand extraction: CSRRW uses the rs1 register value, CSRRWI uses
-//     the uimm5 field; the adapter selects launch_descriptors[operand]
+//   * operand extraction: CSRRW uses the rs1 register value, CSRRWI uses the
+//     uimm5 field; the adapter selects launch_descriptors[operand]
 //     immutably for the MFE (the real mfe_desc_t fields are checked);
 //   * accepted/stalled control per owner: an MFE submit stalls while the
 //     engine's single record is busy (fields stable under the stall), a
@@ -33,6 +35,12 @@
 `timescale 1ns/1ps
 module tb_scalar_helper_issue
   import c029_params_pkg::*;
+  import c031_lsu_pkg::cache_response_t;
+  import c031_lsu_pkg::mfe_frame_t;
+  import c031_lsu_pkg::request_t;
+  import c031_lsu_pkg::spm_request_t;
+  import c031_lsu_pkg::spm_response_t;
+  import c031_lsu_pkg::window_t;
   import c032_mfe_pkg::*;
   import c033_event_pkg::*;
   import c034_reset_pkg::*;
@@ -44,6 +52,13 @@ module tb_scalar_helper_issue
   localparam int unsigned DESC_COUNT = 2, EVENTS = 2, OPERANDS = 4;
   localparam int unsigned SOURCES = 1, FRONTIER = 4, COUNTER_BITS = 4;
   localparam int unsigned INFLIGHT = 2, BINDINGS = 2, LOCAL_BYTES = 512;
+  // The Frame placement and a scalar window share one per-bank SPM base and
+  // stripe, so scalar address WIN_BASE + off IS Frame byte off.
+  localparam int unsigned SPM_BASE = SYSTEM_RESERVED_BYTES;
+  localparam logic [31:0] WIN_BASE = 32'h1000;
+  localparam logic [15:0] LSU_GEN = 16'd7;
+  localparam logic [1:0] L_COMPLETED = c031_lsu_pkg::COMPLETED;
+  localparam logic [3:0] L_ERR_NONE = c031_lsu_pkg::ERR_NONE;
 
   logic clk = 0, rst_n = 0;
   always #5 clk = ~clk;
@@ -151,10 +166,13 @@ module tb_scalar_helper_issue
   logic          term_valid, term_ready;
   mfe_terminal_t term;
   logic          term_hold;
-  logic [31:0]   lpeek_addr;
-  logic [7:0]    lpeek_data;
+  // MFE local leg: the real shared L1 (no lpeek, no private local memory).
+  logic          lreq_valid, lreq_ready, lrsp_valid, lrsp_ready;
+  mfe_local_req_t lreq;
+  mfe_local_rsp_t lrsp;
   logic [$clog2(INFLIGHT+1)-1:0] outstanding;
   logic [63:0]   sent_c, rsps_c, acks_c, absorbed_c, stale_c;
+  logic [63:0]   lsent_c, lrsps_c, lstale_c, lfault_c, lretr_c;
   logic [63:0]   trk_terminals, trk_stale, trk_refused;
   logic [3:0]    dut_err;
   logic          dut_inv, poisoned;
@@ -187,6 +205,39 @@ module tb_scalar_helper_issue
   logic [CONTEXT_COUNT-1:0] active, ready_pend, retire_sent, comp_pend;
   owner_t [CONTEXT_COUNT-1:0] live_owner;
   logic [CONTEXT_COUNT-1:0] aborted, phase_pend;
+
+  // ---- real shared L1: lsu_mslot owns the only l1_bank; mfe_l1_port is the
+  // MFE's second SPM requester; the scalar LSU reads the same bytes back ----
+  logic [CONTEXT_COUNT-1:0] lsu_valid, lsu_ready, lsu_rsp_valid, lsu_rsp_ready;
+  logic [CONTEXT_COUNT-1:0] cr_valid, cs_ready;
+  request_t lsu_req [CONTEXT_COUNT];
+  c031_lsu_pkg::completion_t lsu_rsp [CONTEXT_COUNT];
+  window_t lsu_windows [SLOT_COUNT];
+  logic lsu_cfg_valid, lsu_cfg_ready, lsu_cfg_reject;
+  logic [31:0] lsu_cfg_ctx;
+  logic [15:0] lsu_cfg_gen;
+  logic [15:0] lsu_cancel_gen [CONTEXT_COUNT];
+  cache_response_t cache_rsp_in [CONTEXT_COUNT];
+  logic [31:0] lsu_outstanding [CONTEXT_COUNT];
+  logic [63:0] lsu_accepted [CONTEXT_COUNT], lsu_terminal [CONTEXT_COUNT];
+  logic [63:0] lsu_wait_bank [CONTEXT_COUNT], lsu_wait_mshr [CONTEXT_COUNT];
+  logic [63:0] lsu_stale [CONTEXT_COUNT];
+  logic [63:0] spm_acc [CONTEXT_COUNT], spm_term [CONTEXT_COUNT];
+  logic [BANK_COUNT-1:0] bank_busy;
+  logic lsu_inv;
+  logic [$clog2(PROFILE_COUNT)-1:0] bank_profile;
+  logic profile_ack, profile_reject;
+  spm_request_t spm_req [CONTEXT_COUNT];
+  spm_response_t spm_rsp [CONTEXT_COUNT];
+  logic placement_valid, placement_ready, placement_reject;
+  mfe_frame_t placement;
+  logic [63:0] port_acc, port_term, port_fault, port_stale;
+  logic port_inv;
+  // Scalar LSU loads of Context 0: one completion per issued sequence.
+  int lsu_seq;
+  logic lsu_want [4096], lsu_seen [4096];
+  logic [31:0] lsu_got [4096];
+  int lsu_sq;
 
   // ============================================================ DUT chain
   scalar_helper_issue #(
@@ -241,13 +292,61 @@ module tb_scalar_helper_issue
     .mem_rsp_valid_i(mr_valid), .mem_rsp_ready_o(mr_ready), .mem_rsp_i(mr),
     .term_ack_valid_o(ack_valid), .term_ack_ready_i(ack_ready),
     .term_ack_o(t_ack),
-    .lpeek_addr_i(lpeek_addr), .lpeek_data_o(lpeek_data),
+    .local_req_valid_o(lreq_valid), .local_req_ready_i(lreq_ready), .local_req_o(lreq),
+    .local_rsp_valid_i(lrsp_valid), .local_rsp_ready_o(lrsp_ready), .local_rsp_i(lrsp),
     .outstanding_o(outstanding),
     .sent_o(sent_c), .rsps_o(rsps_c), .acks_o(acks_c),
     .absorbed_o(absorbed_c), .stale_rsp_o(stale_c),
+    .local_sent_o(lsent_c), .local_rsps_o(lrsps_c), .local_stale_o(lstale_c),
+    .local_fault_o(lfault_c), .local_retracted_o(lretr_c),
     .tracker_terminals_o(trk_terminals), .tracker_stale_cancel_o(trk_stale),
     .tracker_refused_o(trk_refused),
     .err_code_o(dut_err), .invariant_error_o(dut_inv)
+  );
+
+  // No scalar cancel, no cached window and no cache data traffic here.
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      lsu_cancel_gen[c] = '0;
+      cache_rsp_in[c] = '0;
+    end
+  end
+  assign lsu_rsp_ready = '1;
+
+  mfe_l1_port #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_port (
+    .clk, .rst_n,
+    .local_req_valid_i(lreq_valid), .local_req_ready_o(lreq_ready), .local_req_i(lreq),
+    .local_rsp_valid_o(lrsp_valid), .local_rsp_ready_i(lrsp_ready), .local_rsp_o(lrsp),
+    .placement_valid_i(placement_valid), .placement_ready_o(placement_ready),
+    .placement_reject_o(placement_reject),
+    .placement_context_i(CTX_SLOT[31:0]), .placement_i(placement),
+    .spm_req_o(spm_req), .spm_rsp_i(spm_rsp),
+    .accepted_o(port_acc), .terminal_o(port_term), .fault_o(port_fault), .stale_o(port_stale),
+    .invariant_error_o(port_inv)
+  );
+
+  lsu_mslot #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_lsu (
+    .clk, .rst_n,
+    .req_valid_i(lsu_valid), .req_ready_o(lsu_ready), .req_i(lsu_req),
+    .rsp_valid_o(lsu_rsp_valid), .rsp_ready_i(lsu_rsp_ready), .rsp_o(lsu_rsp),
+    .cancel_i('0), .cancel_generation_i(lsu_cancel_gen),
+    .config_valid_i(lsu_cfg_valid), .config_ready_o(lsu_cfg_ready),
+    .config_reject_o(lsu_cfg_reject),
+    .config_context_i(lsu_cfg_ctx), .config_generation_i(lsu_cfg_gen),
+    .config_windows_i(lsu_windows),
+    .issue_enable_i(1'b1), .cp_i('0), .cp_o(), .cache_quiescent_i(1'b1),
+    .profile_valid_i(1'b0), .profile_index_i('0), .profile_generation_i('0),
+    .profile_ack_o(profile_ack), .profile_reject_o(profile_reject),
+    .bank_profile_o(bank_profile),
+    .cache_req_valid_o(cr_valid), .cache_req_ready_i('0), .cache_req_o(),
+    .cache_rsp_valid_i('0), .cache_rsp_ready_o(cs_ready), .cache_rsp_i(cache_rsp_in),
+    .outstanding_o(lsu_outstanding), .accepted_o(lsu_accepted), .terminal_o(lsu_terminal),
+    .wait_bank_o(lsu_wait_bank), .wait_mshr_o(lsu_wait_mshr), .stale_o(lsu_stale),
+    .spm_req_i(spm_req), .spm_rsp_o(spm_rsp),
+    .inv_valid_i('0), .inv_ready_o(), .inv_bank_i('0), .inv_addr_i('0), .inv_len_i('0),
+    .inv_ack_o(), .inv_rej_o(), .inv_rej_code_o(),
+    .spm_accepted_o(spm_acc), .spm_terminal_o(spm_term),
+    .bank_busy_o(bank_busy), .invariant_error_o(lsu_inv)
   );
 
   event_table #(
@@ -323,7 +422,7 @@ module tb_scalar_helper_issue
   always @(posedge clk) begin
     cycles++;
     if (rst_n) begin
-      require(!dut_inv, "mfe invariants");
+      require(!dut_inv && !lsu_inv && !port_inv, "mfe invariants");
       require(trk_refused == 64'd0 && trk_stale == 64'd0, "tracker clean");
       // Offered payload stability under any stall.
       if (desc_held) require(mfe_desc_valid && mfe_desc == held_desc,
@@ -375,6 +474,16 @@ module tb_scalar_helper_issue
         else if (fault_abi == FAB_RETIRE_REJECTED)
           require(ret_valid && !mfe_desc_valid && !wait_valid && !ph_valid,
                   "retire fault presented more than the refused drain");
+      end
+      // The scalar LSU reads back only really written shared-L1 bytes.
+      if (lsu_rsp_valid[0] && lsu_rsp_ready[0]) begin
+        lsu_sq = int'(lsu_rsp[0].owner.owner_op_seq);
+        require(lsu_sq < 4096 && lsu_want[lsu_sq], "exactly one completion per scalar load");
+        require(!lsu_seen[lsu_sq], "exactly one completion per scalar load");
+        require(lsu_rsp[0].final_state == L_COMPLETED && lsu_rsp[0].error == L_ERR_NONE &&
+                !lsu_rsp[0].write, "scalar load completes on really written bytes");
+        lsu_seen[lsu_sq] = 1;
+        lsu_got[lsu_sq] = lsu_rsp[0].data;
       end
     end
   end
@@ -516,8 +625,62 @@ module tb_scalar_helper_issue
     @(negedge clk); b_cmd_valid = 0; #1;
   endtask
 
-  task automatic peek(input int off, output logic [7:0] value);
-    lpeek_addr = 32'(off); #1; value = lpeek_data;
+  // ---- real shared L1 setup and scalar readback ----
+  task automatic lsu_configure(input int c);
+    @(negedge clk);
+    for (int s = 0; s < SLOT_COUNT; s++) lsu_windows[s] = '0;
+    lsu_windows[0] = '{valid: 1'b1, readable: 1'b1, writable: 1'b1, cached: 1'b0,
+      base: WIN_BASE, size: 32'd4096, spm_base: 32'(SPM_BASE),
+      stripe_bytes: 32'(LINE_BYTES), binding_id: '0, binding_generation: '0,
+      binding_offset: '0, arena_generation: '0, scope_epoch: '0};
+    lsu_cfg_ctx = 32'(c); lsu_cfg_gen = LSU_GEN; lsu_cfg_valid = 1; #1;
+    require(lsu_cfg_ready, "scalar window install accepted");
+    @(posedge clk);
+    @(negedge clk); lsu_cfg_valid = 0; #1;
+    require(!lsu_cfg_reject, "scalar window installed on a quiescent Context");
+  endtask
+
+  // The Frame placement of the launch environment (live Context generation 9,
+  // arena 99, LOCAL_BYTES reserved Frame bytes).
+  task automatic place_frame;
+    @(negedge clk);
+    placement = '0;
+    placement.valid = 1'b1;
+    placement.ctx_generation = CTX_GEN;
+    placement.arena_generation = 64'(ARENA);
+    placement.reserved_bytes = 32'(LOCAL_BYTES);
+    placement.stripe_bytes = 32'(LINE_BYTES);
+    for (int b = 0; b < BANK_COUNT; b++) placement.spm_base[b] = 32'(SPM_BASE);
+    placement_valid = 1; #1;
+    require(placement_ready, "frame placement accepted while the local port is idle");
+    @(posedge clk);
+    @(negedge clk); placement_valid = 0; #1;
+    require(!placement_reject, "frame placement installed");
+  endtask
+
+  // One scalar LSU load of Frame bytes [off, off+4) through the real bank.
+  task automatic lsu_load(input int off, output logic [31:0] word);
+    int bound;
+    @(negedge clk);
+    lsu_req[0] = '{owner: '{ctx_slot: 32'(0), ctx_generation: LSU_GEN,
+                            owner_op_seq: 32'(lsu_seq), subop_id: 8'd0},
+                  pc: 32'd0, address: WIN_BASE + 32'(off), data: 32'd0, rd: 5'd0,
+                  byte_count: 3'd4, write: 1'b0, unsigned_load: 1'b0, float_reg: 1'b0,
+                  fence: 1'b0};
+    lsu_want[lsu_seq] = 1;
+    lsu_valid[0] = 1;
+    bound = 0;
+    #1;
+    while (!lsu_ready[0] && bound < 4000) begin @(negedge clk); #1; bound++; end
+    require(lsu_ready[0], "bounded scalar LSU acceptance");
+    @(posedge clk);
+    @(negedge clk); lsu_valid[0] = 1'b0;
+    lsu_seq++;
+    bound = 0;
+    #1;
+    while (!lsu_seen[lsu_seq - 1] && bound < 4000) begin @(negedge clk); #1; bound++; end
+    require(lsu_seen[lsu_seq - 1], "bounded scalar LSU completion");
+    word = lsu_got[lsu_seq - 1];
   endtask
 
   task automatic await_mfe_idle;
@@ -531,7 +694,7 @@ module tb_scalar_helper_issue
 
   // =============================================================== main
   initial begin : run
-    logic [7:0] v;
+    logic [31:0] v;
     instr_valid = 0; instr = '0; rs1_op = '0; op_seq = 64'hA1;
     alloc_valid = 0; alloc_key = '0; alloc_kind = '0; alloc_producer = '0;
     alloc_future = '0; comp_valid = '0; comp_i[0] = '0;
@@ -541,9 +704,13 @@ module tb_scalar_helper_issue
     b_fstatus = TS_DONE; b_evseq = '0; b_ffref = '0;
     abort_valid = 0; abort_owner = '0; abort_status = TS_DONE; abort_ref = '0;
     ph_ready_i_b = 1; msg_ready = 1; term_hold = 0; bind_valid = 0; bindin = '0;
-    lpeek_addr = '0;
+    lsu_valid = '0; lsu_cfg_valid = 0; placement_valid = 0; lsu_seq = 0;
+    for (int s = 0; s < 4096; s++) begin lsu_want[s] = 0; lsu_seen[s] = 0; end
+    for (int c = 0; c < CONTEXT_COUNT; c++) lsu_req[c] = '0;
     ph_dir_n = 0;
     repeat (4) @(negedge clk); rst_n = 1; #1;
+    lsu_configure(0);
+    place_frame;
 
     // ---------- task admission on the real store ----------
     b_exec = 1; b_noold = 1; b_region = 1;
@@ -643,13 +810,18 @@ module tb_scalar_helper_issue
             "two inbound reads went to binding offset 96 for 32B");
     require(wr_count == 1 && wr_off[0] == 32'd208 && wr_len[0] == 32'd32,
             "outbound write went to binding offset 208 for 32B");
-    // Inbound pattern landed in the local window and the outbound write
-    // carried exactly those delivered bytes.
-    for (int j = 0; j < 32; j++) begin
-      peek(j, v);
-      require(v == 8'((32'(96 + j)) ^ 32'h5A), "local window holds real inbound bytes");
-      require(wr_payload[0][j*8 +: 8] == 8'((32'(96 + j)) ^ 32'h5A),
-              "outbound payload is the delivered window bytes");
+    require(lsent_c == 64'd3 && lrsps_c == 64'd3 && lstale_c == 64'd0 && lfault_c == 64'd0,
+            "every segment ran exactly one real local leg in the shared bank");
+    // Inbound pattern landed in the shared L1 (read back through the scalar
+    // LSU) and the outbound write carried exactly those delivered bytes.
+    for (int j = 0; j < 8; j++) begin
+      lsu_load(4 * j, v);
+      for (int b = 0; b < 4; b++) begin
+        require(v[b*8 +: 8] == 8'((32'(96 + 4*j + b)) ^ 32'h5A),
+                "shared L1 holds the real inbound bytes");
+        require(wr_payload[0][(4*j+b)*8 +: 8] == 8'((32'(96 + 4*j + b)) ^ 32'h5A),
+                "outbound payload is the delivered bank bytes");
+      end
     end
     require(term_count == 3 && term_final[0] == MFE_COMPLETED &&
             term_err[0] == ERR_NONE && term_final[1] == MFE_COMPLETED &&
@@ -760,6 +932,9 @@ module tb_scalar_helper_issue
     require(fault_pulses == 11 && counts[0].protocol_error == word_t'(1),
             "fault and owner-reject ledgers exact");
     require(stale_c == 64'd0 && absorbed_c == 64'd0, "no wire anomalies");
+    require(port_acc == port_term && spm_acc[0] == spm_term[0] && bank_busy == '0 &&
+            lsu_outstanding[0] == 0 && lsu_accepted[0] == lsu_terminal[0],
+            "the shared L1 holds no reference");
     $display("C038_PASS %s contexts=%0d checks=%0d desc=%0d phases=%0d rr=%0d comp=%0d",
              BENCH_NAME, CONTEXT_COUNT, checks, desc_accepts, phase_fires,
              rr_fires, comp_fires);

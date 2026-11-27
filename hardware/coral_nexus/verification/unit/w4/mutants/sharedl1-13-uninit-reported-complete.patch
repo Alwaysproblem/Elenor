@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -476,7 +476,7 @@
+             end else if (r_got == got_full) begin
+               r_status <= SPM_STS_COMPLETE;
+             end else begin
+-              r_status <= SPM_STS_UNINITIALIZED;
++              r_status <= SPM_STS_COMPLETE;
+               r_data <= '0;  // never invented bytes
+               faults <= faults + 64'd1;
+             end

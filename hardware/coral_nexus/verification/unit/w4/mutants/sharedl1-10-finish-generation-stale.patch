@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -409,7 +409,7 @@
+ 
+         S_ACQ: begin
+           if (pr.ready) begin
+-            r_hgen <= pr.generation;
++            r_hgen <= '0;
+             r_held <= 1'b1;
+             r_wseg <= '0;
+             r_wbeat <= '0;

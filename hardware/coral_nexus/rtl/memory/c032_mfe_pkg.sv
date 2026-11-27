@@ -6,6 +6,11 @@
 // there. Wire field widths are transport containers, not frozen silicon
 // widths; terminal_state encoding follows wire.py
 // [COMPLETED, ISOLATED, FAULTED].
+//
+// C040d: the MFE owns no local memory. The local leg of every segment is a
+// request/response on mfe_local_req_t / mfe_local_rsp_t to the shared-L1
+// adapter (rtl/memory/mfe_l1_port.sv), which drives the same real l1_bank
+// bytes the scalar LSU uses. No copy bridge and no shadow array exists.
 `timescale 1ns/1ps
 package c032_mfe_pkg;
   import c029_params_pkg::*;
@@ -16,14 +21,20 @@ package c032_mfe_pkg;
     ERR_BINDING = 4'd3, ERR_KIND = 4'd4, ERR_MEMORY = 4'd5,
     ERR_DUPLICATE_TERMINAL = 4'd6, ERR_TERMINAL_AFTER_RELEASE = 4'd7,
     ERR_DUPLICATE_RELEASE = 4'd8, ERR_RELEASE_WITHOUT_ACK = 4'd9,
-    ERR_RELEASE_EARLY = 4'd10, ERR_PROTOCOL = 4'd11, ERR_RESET = 4'd12;
+    ERR_RELEASE_EARLY = 4'd10, ERR_PROTOCOL = 4'd11, ERR_RESET = 4'd12,
+    // C040d local-leg code: a local read named never-written shared-L1 bytes
+    // (c031_lsu_pkg SPM_STS_UNINITIALIZED by value). 1/3/5 of the local
+    // status arrive as ERR_RANGE/ERR_BINDING/ERR_MEMORY unchanged.
+    ERR_UNINITIALIZED = 4'd13;
 
   localparam logic [1:0] KIND_LOCAL = 2'd0, KIND_EXT = 2'd1;
   localparam int unsigned MFE_INFLIGHT = 4;
 
   // One direct-move descriptor = one transaction. local_offset is the byte
-  // offset into the Tile-local window; the binding tuple addresses the
-  // external leg. ctx/arena/scope provenance rides every external request.
+  // offset in the Frame-local arena; the installed shared-L1 placement
+  // resolves it to bank bytes (never a Tile address). The binding tuple
+  // addresses the external leg. ctx/arena/scope provenance rides every
+  // external request and every local request.
   typedef struct packed {
     logic [31:0] txn_id;
     logic [1:0] src_kind, dst_kind;
@@ -62,4 +73,29 @@ package c032_mfe_pkg;
     logic [1:0] final_state;
     logic [3:0] error;
   } mfe_terminal_t;
+
+  // C040d shared-L1 local leg (parent integration contract,
+  // c040d-shared-l1-contract.md). One request = one segment leg of at most
+  // LINE_BYTES bytes, resolved against the installed Frame placement:
+  // ctx_slot/ctx_generation/arena_generation must match it and
+  // local_offset + length must lie inside its reserved bytes.
+  //   * txn_id is the MFE wire-segment transaction identity of the leg (the
+  //     same id the external MEM_REQ of that segment carries); no new op
+  //     encoding. The response echoes it.
+  //   * length is 1..LINE_BYTES. write=1 carries the bytes to store in data;
+  //     write=0 reads them back in the response. Empty upper data bytes are
+  //     zero padded by the sender and are never addressable.
+  //   * status 0 = complete (a write is stored, visible and its bank holder
+  //     released; a read returned only really written bytes); any nonzero
+  //     value is a fault and the data field is never valid invented bytes.
+  typedef struct packed {
+    logic [31:0] txn_id, ctx_slot, ctx_generation, arena_generation, local_offset, length;
+    logic write;
+    logic [LINE_BYTES*8-1:0] data;
+  } mfe_local_req_t;
+  typedef struct packed {
+    logic [31:0] txn_id;
+    logic [3:0] status;
+    logic [LINE_BYTES*8-1:0] data;
+  } mfe_local_rsp_t;
 endpackage

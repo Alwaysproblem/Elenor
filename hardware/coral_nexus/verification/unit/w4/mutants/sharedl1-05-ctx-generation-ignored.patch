@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -358,7 +358,7 @@
+             end
+             cxi = (cx < 0) ? 0 : cx;
+             if (cx < 0 || !f_valid[cxi]
+-                || (f_ctxgen[cxi] != {32'b0, local_req_i.ctx_generation})
++                || 1'b0
+                 || (f_arenagen[cxi] != {32'b0, local_req_i.arena_generation})) begin
+               sts = SPM_STS_PLACEMENT;
+               stale <= stale + 64'd1;

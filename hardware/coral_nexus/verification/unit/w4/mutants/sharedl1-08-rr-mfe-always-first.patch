@@ -1,0 +1,14 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -615,9 +615,9 @@
+       // Port arbitration on a free port only: per-Context round robin
+       // between the eligible scalar launch and a presented second-requester
+       // access. spm_own holds a port that already accepted one of them.
+-      sl_on[c] = (bp_idx[c] != NONE) && !(spm_req_i[c].valid && spm_rr[c]);
++      sl_on[c] = (bp_idx[c] != NONE) && !spm_req_i[c].valid;
+       spm_on[c] = (b_act[c] == NONE) && !spm_own[c] && spm_req_i[c].valid
+-                  && ((bp_idx[c] == NONE) || spm_rr[c]);
++                  && 1'b1;
+       breq_valid[c] = sl_on[c] || spm_on[c];
+       breq_txn[c] = spm_on[c] ? spm_req_i[c].txn_id
+         : ((bp_idx[c] != NONE) ? mk_txn(c, bp_idx[c], s_owner[c][bp_idx[c]]) : '0);

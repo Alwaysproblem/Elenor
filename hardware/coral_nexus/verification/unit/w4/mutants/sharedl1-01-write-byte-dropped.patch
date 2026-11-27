@@ -1,0 +1,11 @@
+--- a/mfe_l1_port.sv
++++ b/mfe_l1_port.sv
+@@ -138,7 +138,7 @@
+     word_base = ((int'(seg_adr) / DATA_BYTES) + k) * DATA_BYTES;
+     for (int b = 0; b < DATA_BYTES; b++) begin
+       off = int'(word_base + int'(b)) - int'(seg_adr) + int'(poff);
+-      if (off >= 0 && off < int'(len)) begin
++      if (off > 0 && off < int'(len)) begin
+         wbeat_data[8*b +: 8] = wdata[8*off +: 8];
+       end
+     end

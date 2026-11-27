@@ -2,39 +2,82 @@
 //
 // Direct moves only: one accepted descriptor is exactly one transaction; a
 // bounded in-flight set of records (INFLIGHT, default 4) each run the FSM
-// PARSE -> AUTHORIZE -> SEGMENT -> MOVE -> WAIT_RSP -> TERMINAL -> DONE and
-// segment the move into LINE_BYTES requests on the C023-style external channel
-// (pipeline_validator/cosim/wire.py MEM_REQ / MEM_RSP / TERMINAL_ACK, served by
-// memory_service.py). Indexed/gather/scatter and per-page leases stay
-// C055-C057; no empty module is created for them here.
+// PARSE -> AUTHORIZE -> SEGMENT -> <segment legs> -> TERMINAL -> DONE and
+// split the move into LINE_BYTES segments on two legs:
+//   * the C023-style external channel (pipeline_validator/cosim/wire.py
+//     MEM_REQ / MEM_RSP / TERMINAL_ACK, served by memory_service.py);
+//   * the C040d shared-L1 local leg (mfe_local_req_t / mfe_local_rsp_t to
+//     rtl/memory/mfe_l1_port.sv, the adapter onto the SAME real l1_bank
+//     bytes the scalar LSU uses).
+// Indexed/gather/scatter and per-page leases stay C055-C057; no empty module
+// is created for them here.
 //
-// Descriptor sides: one leg is the Tile-local window (KIND_LOCAL + local_offset
-// into LOCAL_BYTES), the other is an external L2-view/HBM binding carried as
-// (binding_id, binding_generation, binding_offset). Any other kind combination
-// is an AUTHORIZE/PARSE fault. The write payload is read out of the local
-// window bytes that a real MEM_RSP delivered in this Tile: the write path
-// never fabricates bytes.
+// The engine owns NO local memory and no copy bridge. A record holds exactly
+// one bounded LINE_BYTES transfer register for the segment in flight, and it
+// is loaded only with real bytes: an external MEM_RSP payload on its way in,
+// a real local read response on its way out. Nothing else is staged and the
+// write path never fabricates bytes.
+//
+// Descriptor sides: one leg is the Frame-local arena (KIND_LOCAL +
+// local_offset, resolved to bank bytes by the installed shared-L1
+// placement), the other is an external L2-view/HBM binding carried as
+// (binding_id, binding_generation, binding_offset). Any other kind
+// combination is a PARSE fault.
+//
+// Segment legs (both directions run each external request and each local
+// request of a segment under the same wire-segment transaction id):
+//   * inbound  (KIND_EXT -> KIND_LOCAL): external read request -> external
+//     response -> transfer register -> ONE real local write, accepted,
+//     completed and released by the shared bank -> external TERMINAL_ACK.
+//     The wire obligation is never acknowledged before the local write
+//     completed, so an acknowledged byte is a byte visible in the L1.
+//   * outbound (KIND_LOCAL -> KIND_EXT): ONE real local read -> transfer
+//     register -> external write request carrying exactly the bytes the bank
+//     returned -> external response -> external TERMINAL_ACK. No external
+//     write is presented before its local read completed.
+// A local response with a nonzero status is a fault that carries no valid
+// bytes (c031_lsu_pkg SPM_STS_* by value: ERR_RANGE, ERR_BINDING for a stale
+// or missing Frame placement, ERR_MEMORY, ERR_UNINITIALIZED for never-written
+// local bytes); it is never turned into data.
+//
+// Local port discipline: at most one accepted local request is outstanding
+// across the port. A presented request is parked and keeps its fields until
+// the handshake; a cancel retraction is the only withdrawal and it drops
+// valid before any handshake can fire. A response is applied only to the
+// record that owns the outstanding request with the same id; anything else
+// (duplicate, never issued, already consumed) is consumed as stale and never
+// applied. The adapter presents a response only after the bank released the
+// request, so a completed local write in this engine means genuinely shared,
+// visible L1 bytes with no bank reference left open.
 //
 // AUTHORIZE performs the per-field C013-style checks against the installed
 // binding table (live id+generation, direction permission, offset+bytes range
-// with wrap-free arithmetic, local window range, non-zero length). A violation
-// settles FAULTED with the matching error code, moves zero bytes and issues
-// zero external requests.
+// with wrap-free arithmetic, Frame-local range inside LOCAL_BYTES, non-zero
+// length). A violation settles FAULTED with the matching error code, moves
+// zero bytes and issues zero external and zero local requests. The live
+// Context/arena generations are the placement's to check, so a stale
+// generation faults on the first local leg of the segment.
 //
 // Cancel semantics (all marks settle through transfer_cancel_tracker):
 //   * cancel only marks CANCEL_REQUESTED; it never settles anything;
 //   * a mark observed before the current step's request is accepted stops
-//     issuing: no write leg is accepted after the mark and the transaction
-//     settles ISOLATED (an in-flight read response is absorbed, not delivered);
-//   * a cancelled transaction still owning an accepted write leg waits for that
-//     write's real ACK and settles COMPLETED (the effect happened) — never a
-//     timeout shortcut;
+//     issuing: no external write leg and no local leg is accepted after the
+//     mark and the transaction settles ISOLATED (an in-flight external read
+//     response is absorbed, not delivered, whether it is still on the wire or
+//     already parked in the transfer register);
+//   * a request already accepted before the mark always runs to its real
+//     completion, external or local: a cancelled transaction still owning an
+//     accepted write leg waits for that write's real ACK and settles
+//     COMPLETED (the effect happened) — never a timeout shortcut, a dropped
+//     owner or an overwritten buffered reply;
 //   * same-edge cancel+completion yields exactly one terminal (the settle wins;
 //     the late mark is counted stale by the tracker).
 //
 // Wire obligations: every accepted MEM_REQ gets exactly one TERMINAL_ACK
-// (COMPLETED delivered / ISOLATED absorbed / FAULTED transport status) before
-// the transaction settles; the ledger must close to zero.
+// (COMPLETED delivered / ISOLATED absorbed / FAULTED transport or local-leg
+// fault) before the transaction settles, and every accepted local request
+// gets exactly one consumed response before its record settles; the ledgers
+// must close to zero.
 //
 // Poison: isolation_failed_i, or any refused tracker command, sets a sticky
 // poison that refuses new descriptor starts until quiescent_reset_i arrives
@@ -52,7 +95,7 @@ module mfe_top
   import c032_mfe_pkg::*;
 #(
   parameter int unsigned INFLIGHT = MFE_INFLIGHT,  // bounded in-flight set; >= 2
-  parameter int unsigned LOCAL_BYTES = 1024,       // power of two; local window bytes
+  parameter int unsigned LOCAL_BYTES = 1024,       // Frame-local arena bytes a descriptor may name
   parameter int unsigned BINDINGS = 4              // installed binding table entries
 ) (
   input  logic clk,
@@ -93,12 +136,20 @@ module mfe_top
   input  logic         term_ack_ready_i,
   output mfe_term_ack_t term_ack_o,
 
-  // local window observation (unit verification only)
-  input  logic [31:0] lpeek_addr_i,
-  output logic [7:0]  lpeek_data_o,
+  // C040d shared-L1 local leg: at most one accepted request outstanding
+  output logic           local_req_valid_o,
+  input  logic           local_req_ready_i,
+  output mfe_local_req_t local_req_o,
+  input  logic           local_rsp_valid_i,
+  output logic           local_rsp_ready_o,
+  input  mfe_local_rsp_t local_rsp_i,
 
   output logic [$clog2(INFLIGHT+1)-1:0] outstanding_o,
   output logic [63:0] sent_o, rsps_o, acks_o, absorbed_o, stale_rsp_o,
+  // local legs: accepted requests, consumed responses, consumed stale
+  // responses, completed faults, legs withdrawn by a cancel before acceptance
+  output logic [63:0] local_sent_o, local_rsps_o, local_stale_o, local_fault_o,
+  output logic [63:0] local_retracted_o,
   output logic [63:0] tracker_terminals_o, tracker_stale_cancel_o, tracker_refused_o,
   output logic [3:0]  err_code_o,
   output logic        invariant_error_o
@@ -106,23 +157,27 @@ module mfe_top
   localparam int unsigned SW = (INFLIGHT <= 1) ? 1 : $clog2(INFLIGHT);
   localparam int unsigned BW = (BINDINGS <= 1) ? 1 : $clog2(BINDINGS);
 
-  localparam logic [2:0] S_FREE = 3'd0, S_PARSE = 3'd1, S_AUTHORIZE = 3'd2, S_SEGMENT = 3'd3,
-                         S_MOVE = 3'd4, S_WAIT = 3'd5, S_TERM = 3'd6, S_DONE = 3'd7;
+  localparam logic [3:0] S_FREE = 4'd0, S_PARSE = 4'd1, S_AUTHORIZE = 4'd2, S_SEGMENT = 4'd3,
+                         S_MOVE = 4'd4, S_WAIT = 4'd5, S_TERM = 4'd6, S_DONE = 4'd7,
+                         S_LREQ = 4'd8, S_LWAIT = 4'd9;
   localparam logic GO_SEG = 1'b0, GO_DONE = 1'b1;
 
   // ---- per-record state ----
-  logic [2:0] rstate [INFLIGHT];
+  logic [3:0] rstate [INFLIGHT];
   logic [1:0] r_src_kind [INFLIGHT], r_dst_kind [INFLIGHT];
   logic r_dir_in [INFLIGHT];
   logic [31:0] r_bid [INFLIGHT], r_bgen [INFLIGHT], r_boff [INFLIGHT], r_bytes [INFLIGHT];
   logic [31:0] r_local [INFLIGHT], r_moved [INFLIGHT], r_seglen [INFLIGHT], r_wtxn [INFLIGHT];
   logic [31:0] r_ctx [INFLIGHT], r_cgen [INFLIGHT], r_arena [INFLIGHT], r_scope [INFLIGHT];
+  // One bounded transfer register per record: the segment's real bytes while
+  // that segment is in flight (the only data the engine ever stages).
+  logic [LINE_BYTES*8-1:0] r_stage [INFLIGHT];
   logic [1:0] r_final [INFLIGHT], r_wirefinal [INFLIGHT];
   logic [3:0] r_err [INFLIGHT];
   logic r_after [INFLIGHT], r_settled_cmd [INFLIGHT];
-  logic [7:0] local_mem [LOCAL_BYTES];
   logic [31:0] next_wtxn;
   logic [63:0] sent, rsps, acks, absorbed, stale_rsp;
+  logic [63:0] local_sent, local_rsps, local_stale, local_fault, local_retracted;
 
   // ---- binding table ----
   logic [BINDINGS-1:0] bind_live_gated;
@@ -149,15 +204,38 @@ module mfe_top
   logic [SW-1:0] seg_grant;
   logic req_have, term_have, rsp_match;
   logic [SW-1:0] req_pick, term_pick, rsp_idx;
-  logic mem_fire, rsp_fire, term_ack_fire;
+  logic lreq_have, lreq_busy, lreq_parked;
+  logic [SW-1:0] lreq_pick, lreq_parked_idx;
+  logic local_rsp_match;
+  logic [SW-1:0] local_rsp_idx;
+  logic mem_fire, rsp_fire, term_ack_fire, local_req_fire, local_rsp_fire;
   logic term_parked;
   logic [SW-1:0] term_parked_idx;
   logic [INFLIGHT-1:0] engine_free_mask;
-  logic [LINE_BYTES*8-1:0] req_payload;
+  logic [LINE_BYTES*8-1:0] req_payload, lreq_data;
+  // Events that several records can produce on one edge (a cancelled
+  // external response and a retracted local leg belong to different
+  // records): counted per record, so no increment is ever lost.
+  logic [INFLIGHT-1:0] absorb_evt, retract_evt;
+  int absorb_n, retract_n;
+  int lwait_n;
 
   assign mem_fire = mem_req_valid_o && mem_req_ready_i;
   assign rsp_fire = mem_rsp_valid_i && mem_rsp_ready_o;
   assign term_ack_fire = term_ack_valid_o && term_ack_ready_i;
+  assign local_req_fire = local_req_valid_o && local_req_ready_i;
+  assign local_rsp_fire = local_rsp_valid_i && local_rsp_ready_o;
+
+  // Bounded transfer register load: exactly the segment's bytes, zero padded
+  // beyond the segment length (those bytes are never addressable).
+  function automatic logic [LINE_BYTES*8-1:0] seg_data(
+      input logic [LINE_BYTES*8-1:0] data, input logic [31:0] len);
+    logic [LINE_BYTES*8-1:0] masked;
+    masked = '0;
+    for (int unsigned b = 0; b < LINE_BYTES; b++)
+      if (b < len) masked[b*8 +: 8] = data[b*8 +: 8];
+    return masked;
+  endfunction
 
   always_comb begin
     desc_have = 1'b0; desc_pick = '0;
@@ -182,8 +260,8 @@ module mfe_top
   end
   assign bind_ready_o = rst_n && bind_free_have && !bind_dup;
 
-  // The wire transaction id is allocated when a record enters MOVE; the
-  // request presenter picks the OLDEST allocated id, so a request held without
+  // The wire transaction id is allocated when a record leaves S_SEGMENT; the
+  // request presenters pick the OLDEST allocated id, so a request held without
   // acceptance keeps its fields until the handshake (a cancel retraction is
   // the only withdrawal, and it drops valid rather than swapping payload).
   always_comb begin
@@ -201,6 +279,53 @@ module mfe_top
         req_have = 1'b1; req_pick = SW'(i);
       end
   end
+
+  // The local request presenter. A record in S_LREQ is offered only while no
+  // record owns an accepted local request (the single S_LWAIT record), so at
+  // most one request is outstanding across the port; the oldest wire id goes
+  // first. Like the wire TERMINAL_ACK presenter it parks its selection while
+  // offered under local_req_ready_i=0, so the request stays stable until its
+  // handshake and the park can only point at a record that is still in
+  // S_LREQ (its own fire or a cancel retraction are the only ways out).
+  always_comb begin
+    lreq_busy = 1'b0;
+    for (int i = 0; i < INFLIGHT; i++)
+      if (rstate[i] == S_LWAIT) lreq_busy = 1'b1;
+    lreq_have = 1'b0; lreq_pick = '0;
+    if (lreq_parked && rstate[lreq_parked_idx] == S_LREQ) begin
+      lreq_have = 1'b1; lreq_pick = lreq_parked_idx;
+    end else begin
+      for (int i = 0; i < INFLIGHT; i++)
+        if (rstate[i] == S_LREQ && (!lreq_have || r_wtxn[i] < r_wtxn[lreq_pick])) begin
+          lreq_have = 1'b1; lreq_pick = SW'(i);
+        end
+    end
+  end
+
+  // A cancelled record must never have a write accepted after the mark: on
+  // both channels marked records are excluded from the presenter and
+  // retracted before any handshake can fire.
+  assign mem_req_valid_o = req_have;
+  assign local_req_valid_o = lreq_have && !lreq_busy && !tk_marked[lreq_pick];
+
+  always_comb begin
+    // An external read carries no payload; an external write carries exactly
+    // the bytes of the record's completed local read.
+    req_payload = r_dir_in[req_pick] ? '0 : r_stage[req_pick];
+    // A local read carries no payload; a local write carries exactly the
+    // bytes of the record's received external response.
+    lreq_data = r_dir_in[lreq_pick] ? r_stage[lreq_pick] : '0;
+  end
+  assign mem_req_o = '{txn_id: r_wtxn[req_pick], slice_id: 32'd0, slice_count: 32'd1,
+    binding_id: r_bid[req_pick], binding_generation: r_bgen[req_pick],
+    binding_offset: r_boff[req_pick] + r_moved[req_pick], length: r_seglen[req_pick],
+    ctx_slot: r_ctx[req_pick], ctx_generation: r_cgen[req_pick],
+    arena_generation: r_arena[req_pick], scope_epoch: r_scope[req_pick],
+    write: !r_dir_in[req_pick], payload: req_payload};
+  assign local_req_o = '{txn_id: r_wtxn[lreq_pick], ctx_slot: r_ctx[lreq_pick],
+    ctx_generation: r_cgen[lreq_pick], arena_generation: r_arena[lreq_pick],
+    local_offset: r_local[lreq_pick] + r_moved[lreq_pick], length: r_seglen[lreq_pick],
+    write: r_dir_in[lreq_pick], data: lreq_data};
 
   // The wire TERMINAL_ACK presenter parks its selection. The min-id rescan
   // below runs every cycle, and a reordered MEM_RSP can move an OLDER wire id
@@ -222,23 +347,6 @@ module mfe_top
     end
   end
 
-  // A cancelled record must never have a write accepted after the mark: marked
-  // records are excluded from the request presenter above and retracted in
-  // S_MOVE below before any handshake can fire.
-  assign mem_req_valid_o = req_have;
-  always_comb begin
-    req_payload = '0;
-    for (int unsigned b = 0; b < LINE_BYTES; b++)
-      if (b < r_seglen[req_pick])
-        req_payload[b*8 +: 8] = local_mem[r_local[req_pick] + r_moved[req_pick] + 32'(b)];
-  end
-  assign mem_req_o = '{txn_id: r_wtxn[req_pick], slice_id: 32'd0, slice_count: 32'd1,
-    binding_id: r_bid[req_pick], binding_generation: r_bgen[req_pick],
-    binding_offset: r_boff[req_pick] + r_moved[req_pick], length: r_seglen[req_pick],
-    ctx_slot: r_ctx[req_pick], ctx_generation: r_cgen[req_pick],
-    arena_generation: r_arena[req_pick], scope_epoch: r_scope[req_pick],
-    write: !r_dir_in[req_pick], payload: req_payload};
-
   assign term_ack_valid_o = term_have;
   assign term_ack_o = '{txn_id: r_wtxn[term_pick], slice_id: 32'd0, slice_count: 32'd1,
                         final_state: r_wirefinal[term_pick]};
@@ -254,6 +362,38 @@ module mfe_top
       end
   end
   assign mem_rsp_ready_o = rst_n;
+
+  // A local response matches only the record that owns the accepted local
+  // request carrying the same wire-segment id; anything else is a stale
+  // response (duplicate, never issued, already consumed): counted, consumed
+  // to keep the channel alive, never applied.
+  always_comb begin
+    local_rsp_match = 1'b0; local_rsp_idx = '0;
+    for (int i = 0; i < INFLIGHT; i++)
+      if (rstate[i] == S_LWAIT && r_wtxn[i] == local_rsp_i.txn_id && !local_rsp_match) begin
+        local_rsp_match = 1'b1; local_rsp_idx = SW'(i);
+      end
+  end
+  assign local_rsp_ready_o = rst_n;
+
+  // Absorbed external bytes: a cancelled inbound response arriving on the
+  // wire, or parked in a transfer register whose local write a cancel
+  // retracted before acceptance. A retraction never coincides with the
+  // request's own handshake (a marked record is not presented).
+  always_comb begin
+    absorb_n = 0;
+    retract_n = 0;
+    for (int i = 0; i < INFLIGHT; i++) begin
+      retract_evt[i] = (rstate[i] == S_LREQ) && tk_marked[i]
+                       && !(local_req_fire && lreq_pick == SW'(i));
+      absorb_evt[i] = ((rstate[i] == S_WAIT) && rsp_fire && rsp_match
+                       && rsp_idx == SW'(i) && (mem_rsp_i.status == 32'd0)
+                       && r_dir_in[i] && tk_marked[i])
+                      || (retract_evt[i] && r_dir_in[i]);
+      absorb_n = absorb_n + int'(absorb_evt[i]);
+      retract_n = retract_n + int'(retract_evt[i]);
+    end
+  end
 
   always_comb begin
     settle_valid = 1'b0; settle_slot = '0; release_valid = 1'b0; release_slot = '0;
@@ -292,13 +432,17 @@ module mfe_top
     if (!rst_n) begin
       next_wtxn <= 32'd1;
       sent <= 64'd0; rsps <= 64'd0; acks <= 64'd0; absorbed <= 64'd0; stale_rsp <= 64'd0;
+      local_sent <= 64'd0; local_rsps <= 64'd0; local_stale <= 64'd0;
+      local_fault <= 64'd0; local_retracted <= 64'd0;
       term_parked <= 1'b0; term_parked_idx <= '0;
+      lreq_parked <= 1'b0; lreq_parked_idx <= '0;
       for (int i = 0; i < INFLIGHT; i++) begin
         rstate[i] <= S_FREE;
         r_src_kind[i] <= KIND_LOCAL; r_dst_kind[i] <= KIND_LOCAL; r_dir_in[i] <= 1'b0;
         r_bid[i] <= 32'd0; r_bgen[i] <= 32'd0; r_boff[i] <= 32'd0; r_bytes[i] <= 32'd0;
         r_local[i] <= 32'd0; r_moved[i] <= 32'd0; r_seglen[i] <= 32'd0; r_wtxn[i] <= 32'd0;
         r_ctx[i] <= 32'd0; r_cgen[i] <= 32'd0; r_arena[i] <= 32'd0; r_scope[i] <= 32'd0;
+        r_stage[i] <= '0;
         r_final[i] <= MFE_COMPLETED; r_wirefinal[i] <= MFE_COMPLETED; r_err[i] <= ERR_NONE;
         r_after[i] <= GO_DONE; r_settled_cmd[i] <= 1'b0;
       end
@@ -306,7 +450,6 @@ module mfe_top
         bind_live_gated[j] <= 1'b0; bind_id[j] <= 32'd0; bind_gen[j] <= 32'd0;
         bind_size[j] <= 32'd0; bind_r[j] <= 1'b0; bind_w[j] <= 1'b0;
       end
-      for (int b = 0; b < LOCAL_BYTES; b++) local_mem[b] <= 8'd0;
     end else begin
       if (bind_valid_i && bind_ready_o) begin
         bind_live_gated[bind_pick] <= 1'b1;
@@ -331,6 +474,7 @@ module mfe_top
         r_arena[desc_pick] <= desc_i.arena_generation;
         r_scope[desc_pick] <= desc_i.scope_epoch;
         r_moved[desc_pick] <= 32'd0;
+        r_stage[desc_pick] <= '0;
         r_settled_cmd[desc_pick] <= 1'b0;
         r_err[desc_pick] <= ERR_NONE;
         r_final[desc_pick] <= MFE_COMPLETED;
@@ -361,9 +505,10 @@ module mfe_top
           end
           S_SEGMENT: begin
             // Cancel observed before this step's request was granted: stop
-            // issuing — no write leg is accepted after the mark. A completed
-            // external write leg already binds the effect (COMPLETED); only a
-            // transaction with zero completed write legs may settle ISOLATED.
+            // issuing — no write leg and no local leg is accepted after the
+            // mark. A completed external write leg already binds the effect
+            // (COMPLETED); only a transaction with zero completed write legs
+            // may settle ISOLATED.
             if (tk_marked[i]) begin
               r_err[i] <= ERR_NONE;
               r_final[i] <= (!r_dir_in[i] && r_moved[i] != 32'd0)
@@ -372,6 +517,7 @@ module mfe_top
             end
             // Otherwise the grant block below moves the lowest record on.
           end
+          // External request presented, not yet accepted.
           S_MOVE: begin
             if (mem_fire && req_pick == SW'(i)) rstate[i] <= S_WAIT;
             else if (tk_marked[i]) begin
@@ -384,6 +530,7 @@ module mfe_top
               rstate[i] <= S_DONE;
             end
           end
+          // External request accepted; waiting for its response.
           S_WAIT: begin
             if (rsp_fire && rsp_match && rsp_idx == SW'(i)) begin
               if (mem_rsp_i.status != 32'd0) begin
@@ -396,26 +543,15 @@ module mfe_top
                 if (tk_marked[i]) begin
                   // Cancelled inbound step: the late data is absorbed, never
                   // delivered, and its wire obligation still gets its ACK.
-                  absorbed <= absorbed + 64'd1;
                   r_err[i] <= ERR_NONE;
                   r_final[i] <= MFE_ISOLATED;
                   r_wirefinal[i] <= MFE_ISOLATED;
                   r_after[i] <= GO_DONE;
                   rstate[i] <= S_TERM;
                 end else begin
-                  if (r_local[i] + r_moved[i] + r_seglen[i] > 32'(LOCAL_BYTES))
-                    $error("C032_ASSERT mfe_top delivery escapes the local window");
-                  for (int b = 0; b < LINE_BYTES; b++)
-                    if (32'(b) < r_seglen[i])
-                      local_mem[r_local[i] + r_moved[i] + 32'(b)] <= mem_rsp_i.data[b*8 +: 8];
-                  r_moved[i] <= r_moved[i] + r_seglen[i];
-                  r_wirefinal[i] <= MFE_COMPLETED;
-                  if (r_moved[i] + r_seglen[i] == r_bytes[i]) begin
-                    r_err[i] <= ERR_NONE;
-                    r_final[i] <= MFE_COMPLETED;
-                    r_after[i] <= GO_DONE;
-                  end else r_after[i] <= GO_SEG;
-                  rstate[i] <= S_TERM;
+                  // Park the real external bytes for the real local write.
+                  r_stage[i] <= seg_data(mem_rsp_i.data, r_seglen[i]);
+                  rstate[i] <= S_LREQ;
                 end
               end else begin
                 // A real external write completed: the effect happened. A
@@ -432,6 +568,83 @@ module mfe_top
               end
             end
           end
+          // Local request presented, not yet accepted.
+          S_LREQ: begin
+            if (local_req_fire && lreq_pick == SW'(i)) rstate[i] <= S_LWAIT;
+            else if (tk_marked[i]) begin
+              // Presented but not accepted: a cancel retracts the local leg
+              // before any handshake.
+              r_err[i] <= ERR_NONE;
+              if (r_dir_in[i]) begin
+                // Inbound: the parked external response is absorbed, never
+                // delivered, and its wire obligation still gets its ACK.
+                r_final[i] <= MFE_ISOLATED;
+                r_wirefinal[i] <= MFE_ISOLATED;
+                r_after[i] <= GO_DONE;
+                rstate[i] <= S_TERM;
+              end else begin
+                // Outbound: nothing was issued for this segment; earlier
+                // completed write legs still bind the effect.
+                r_final[i] <= (r_moved[i] != 32'd0) ? MFE_COMPLETED : MFE_ISOLATED;
+                rstate[i] <= S_DONE;
+              end
+            end
+          end
+          // Local request accepted; waiting for its response. The response
+          // arrives only once the shared bank completed and released the
+          // request, and a mark seen here never cuts that wait short.
+          S_LWAIT: begin
+            if (local_rsp_fire && local_rsp_match && local_rsp_idx == SW'(i)) begin
+              if (r_dir_in[i]) begin
+                if (local_rsp_i.status != 4'd0 && !tk_marked[i]) begin
+                  // The external bytes could not be stored: FAULTED with the
+                  // local status, never invented bytes.
+                  r_err[i] <= local_rsp_i.status;
+                  r_final[i] <= MFE_FAULTED;
+                  r_wirefinal[i] <= MFE_FAULTED;
+                  r_after[i] <= GO_DONE;
+                  rstate[i] <= S_TERM;
+                end else begin
+                  r_wirefinal[i] <= (local_rsp_i.status == 4'd0)
+                                   ? MFE_COMPLETED : MFE_ISOLATED;
+                  if (local_rsp_i.status == 4'd0)
+                    r_moved[i] <= r_moved[i] + r_seglen[i];
+                  if (tk_marked[i]) begin
+                    // Cancelled while the accepted write ran: it finished and
+                    // its bytes are physically visible, and the cancelled
+                    // inbound transaction still reports ISOLATED.
+                    r_err[i] <= ERR_NONE;
+                    r_final[i] <= MFE_ISOLATED;
+                    r_after[i] <= GO_DONE;
+                  end else begin
+                    r_err[i] <= ERR_NONE;
+                    r_final[i] <= MFE_COMPLETED;
+                    r_after[i] <= (r_moved[i] + r_seglen[i] == r_bytes[i])
+                                  ? GO_DONE : GO_SEG;
+                  end
+                  rstate[i] <= S_TERM;
+                end
+              end else begin
+                if (tk_marked[i]) begin
+                  // Cancelled: the accepted read finished (no effect) and
+                  // its bytes are dropped; no external request is issued.
+                  r_err[i] <= ERR_NONE;
+                  r_final[i] <= (r_moved[i] != 32'd0) ? MFE_COMPLETED : MFE_ISOLATED;
+                  rstate[i] <= S_DONE;
+                end else if (local_rsp_i.status != 4'd0) begin
+                  // No real local bytes to write: FAULTED with the local
+                  // status and zero external requests.
+                  r_err[i] <= local_rsp_i.status;
+                  r_final[i] <= MFE_FAULTED;
+                  rstate[i] <= S_DONE;
+                end else begin
+                  // Park the real local bytes for the external write.
+                  r_stage[i] <= seg_data(local_rsp_i.data, r_seglen[i]);
+                  rstate[i] <= S_MOVE;
+                end
+              end
+            end
+          end
           S_FREE: begin
             // Allocated only by the descriptor accept above; nothing to do.
           end
@@ -443,16 +656,19 @@ module mfe_top
             if (settle_valid && settle_slot == SW'(i)) r_settled_cmd[i] <= 1'b1;
             if (release_valid && release_slot == SW'(i)) rstate[i] <= S_FREE;
           end
+          default: rstate[i] <= S_FREE;
         endcase
       end
 
-      // Wire transaction grant: one record per cycle enters MOVE with a fresh
-      // monotonic id; retracted ids simply leave gaps in the id space.
+      // Wire transaction grant: one record per cycle leaves S_SEGMENT with a
+      // fresh monotonic id; retracted ids simply leave gaps in the id space.
+      // An inbound segment starts on the external channel, an outbound one on
+      // the local leg (its bytes must be read before they can be written).
       if (seg_grant_have) begin
         r_wtxn[seg_grant] <= next_wtxn;
         r_seglen[seg_grant] <= (r_bytes[seg_grant] - r_moved[seg_grant] > 32'(LINE_BYTES))
                                ? 32'(LINE_BYTES) : (r_bytes[seg_grant] - r_moved[seg_grant]);
-        rstate[seg_grant] <= S_MOVE;
+        rstate[seg_grant] <= r_dir_in[seg_grant] ? S_MOVE : S_LREQ;
         next_wtxn <= next_wtxn + 32'd1;
       end
       // Park an offered-but-stalled S_TERM record at the first stalled edge;
@@ -467,6 +683,11 @@ module mfe_top
         term_parked <= 1'b1;
         term_parked_idx <= term_pick;
       end
+      // Same rule for the local request presenter: parked exactly while it is
+      // offered under local_req_ready_i=0, released by a fire, a retraction
+      // (valid drops) or the completion of an older outstanding request.
+      lreq_parked <= local_req_valid_o && !local_req_ready_i;
+      if (local_req_valid_o) lreq_parked_idx <= lreq_pick;
 
       if (mem_fire) sent <= sent + 64'd1;
       if (rsp_fire) begin
@@ -474,6 +695,14 @@ module mfe_top
         if (!rsp_match) stale_rsp <= stale_rsp + 64'd1;
       end
       if (term_ack_fire) acks <= acks + 64'd1;
+      if (local_req_fire) local_sent <= local_sent + 64'd1;
+      if (local_rsp_fire) begin
+        local_rsps <= local_rsps + 64'd1;
+        if (!local_rsp_match) local_stale <= local_stale + 64'd1;
+        else if (local_rsp_i.status != 4'd0) local_fault <= local_fault + 64'd1;
+      end
+      if (absorb_n != 0) absorbed <= absorbed + 64'(absorb_n);
+      if (retract_n != 0) local_retracted <= local_retracted + 64'(retract_n);
     end
   end
 
@@ -490,8 +719,11 @@ module mfe_top
   assign acks_o = acks;
   assign absorbed_o = absorbed;
   assign stale_rsp_o = stale_rsp;
-
-  assign lpeek_data_o = local_mem[lpeek_addr_i[$clog2(LOCAL_BYTES)-1:0]];
+  assign local_sent_o = local_sent;
+  assign local_rsps_o = local_rsps;
+  assign local_stale_o = local_stale;
+  assign local_fault_o = local_fault;
+  assign local_retracted_o = local_retracted;
 
   transfer_cancel_tracker #(.ENTRIES(INFLIGHT)) u_tracker (
     .clk, .rst_n,
@@ -533,10 +765,27 @@ module mfe_top
         $error("C032_ASSERT mfe_top marked record granted a wire transaction");
       for (int i = 0; i < INFLIGHT; i++)
         for (int j = i + 1; j < INFLIGHT; j++)
-          if ((rstate[i] == S_MOVE || rstate[i] == S_WAIT || rstate[i] == S_TERM) &&
-              (rstate[j] == S_MOVE || rstate[j] == S_WAIT || rstate[j] == S_TERM) &&
+          if ((rstate[i] == S_MOVE || rstate[i] == S_WAIT || rstate[i] == S_TERM ||
+               rstate[i] == S_LREQ || rstate[i] == S_LWAIT) &&
+              (rstate[j] == S_MOVE || rstate[j] == S_WAIT || rstate[j] == S_TERM ||
+               rstate[j] == S_LREQ || rstate[j] == S_LWAIT) &&
               r_wtxn[i] == r_wtxn[j])
             $error("C032_ASSERT mfe_top duplicate live wire txn %0d", r_wtxn[i]);
+      // Shared-L1 local leg: one accepted request outstanding at most, a
+      // request presented only by an unmarked S_LREQ record while none is
+      // outstanding, and always inside the authorized Frame-local window.
+      lwait_n = 0;
+      for (int i = 0; i < INFLIGHT; i++)
+        if (rstate[i] == S_LWAIT) lwait_n++;
+      if (lwait_n > 1)
+        $error("C032_ASSERT mfe_top more than one outstanding local request");
+      if (local_req_valid_o &&
+          (rstate[lreq_pick] != S_LREQ || tk_marked[lreq_pick] || lreq_busy))
+        $error("C032_ASSERT mfe_top local request presented outside its record state");
+      if (local_req_valid_o && (local_req_o.length == 32'd0 ||
+          local_req_o.length > 32'(LINE_BYTES) || local_req_o.local_offset > 32'(LOCAL_BYTES) ||
+          local_req_o.length > 32'(LOCAL_BYTES) - local_req_o.local_offset))
+        $error("C032_ASSERT mfe_top local request escapes the Frame-local window");
     end
   end
 endmodule

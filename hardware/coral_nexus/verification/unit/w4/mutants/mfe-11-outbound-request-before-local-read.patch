@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -668,7 +668,7 @@
+         r_wtxn[seg_grant] <= next_wtxn;
+         r_seglen[seg_grant] <= (r_bytes[seg_grant] - r_moved[seg_grant] > 32'(LINE_BYTES))
+                                ? 32'(LINE_BYTES) : (r_bytes[seg_grant] - r_moved[seg_grant]);
+-        rstate[seg_grant] <= r_dir_in[seg_grant] ? S_MOVE : S_LREQ;
++        rstate[seg_grant] <= S_MOVE;
+         next_wtxn <= next_wtxn + 32'd1;
+       end
+       // Park an offered-but-stalled S_TERM record at the first stalled edge;

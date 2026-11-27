@@ -1,6 +1,6 @@
 --- a/mfe_top.sv
 +++ b/mfe_top.sv
-@@ -187,7 +187,7 @@
+@@ -267,7 +267,7 @@
    always_comb begin
      seg_grant_have = 1'b0; seg_grant = '0;
      for (int i = 0; i < INFLIGHT; i++)

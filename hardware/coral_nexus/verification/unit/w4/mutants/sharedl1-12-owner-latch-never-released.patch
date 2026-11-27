@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -994,7 +994,7 @@
+           spm_rr[c] <= 1'b0;  // the scalar launch goes first next time
+         end
+         if (bp_acc[c]) spm_rr[c] <= 1'b1;  // the second requester first next time
+-        if (spm_rel[c] || (spm_own[c] && bfin_rej[c])) begin
++        if (spm_own[c] && bfin_rej[c]) begin
+           spm_own[c] <= 1'b0;
+           c_sterm[c] <= c_sterm[c] + 64'd1;
+         end

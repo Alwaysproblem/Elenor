@@ -290,6 +290,39 @@ reordered MEM_RSP under sustained ACK backpressure, whole offered ACK stable,
 each handshake exactly once) or an equivalence proof plus a rebase onto
 observable behavior — never a watchdog, tautological or source-only assertion.
 
+## Focused C040d shared-L1 acceptance
+
+C040d removes the MFE's private local memory. `rtl/memory/mfe_l1_port.sv` maps
+a Frame-local offset of the real `mfe_top` onto the second, non-scalar SPM
+requester port of `lsu_mslot` (`spm_req_i`/`spm_rsp_o`), which is muxed onto
+the same `l1_bank` port as the scalar LSU below the record and credit
+bookkeeping. The bank's invalidation pins are exposed per Context (`inv_*`)
+instead of being tied to zero. `mfe_l1_port` validates the full-width Context
+slot, the live Context/arena generations and the byte range against the
+installed Frame placement (`c031_lsu_pkg::mfe_frame_t`) before any bank
+access, and answers with `c031_lsu_pkg::SPM_STS_*` only after the bank
+released the holder. A read of never-written bytes is
+`SPM_STS_UNINITIALIZED` and never carries data.
+
+`tb_c040d_shared_l1` runs the real `mfe_top`, the adapter, the real LSU, the
+real cache path and two `MemoryService` ledgers over one HBM byte store
+(`c040d_shared_peer.py`): MFE-in bytes are proven by LSU loads, LSU stores by
+the bytes of the real external MFE write. Run it through the registered
+slice:
+
+```bash
+EVIDENCE=out/coral_nexus/C040d/attempt-NNN
+CN_UNIT_CONFIG="$PWD/hardware/coral_nexus/configs/cs1_c2.yaml" \
+  conda run --no-capture-output -n elenor-validator python -m pytest \
+  hardware/coral_nexus/verification/unit/w4/test_w4_c040d.py \
+  -n0 -v --basetemp="$EVIDENCE/pytest"
+```
+
+Every instantiation of `lsu_mslot` must tie `spm_req_i` and the `inv_*` inputs
+explicitly; there are no defaults. The `lsu-core-*` and `sharedl1-*` mutants
+are unified diffs against `lsu_mslot.sv`/`mfe_l1_port.sv` and must be
+regenerated after editing those files.
+
 ## Focused C033 acceptance
 
 C033 is W6-02 unit evidence: `tb_c033` instantiates the real `rtl/w6`

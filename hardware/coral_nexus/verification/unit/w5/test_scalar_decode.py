@@ -2,10 +2,11 @@
 
 Unit scope: `tb_scalar_helper_issue` instantiates the real
 `rtl/scalar/scalar_helper_issue` adapter driving the real `rtl/memory` mfe_top
-(an SV memory peer answers the external channel) and the real `rtl/w6`
-event_table + terminal_store. This is the instruction-side decode/qualify
-evidence only: no full-Tile assembly (C040), no retire-chain ownership
-(C033/C035), no scalar core (W2).
+(an SV peer answers the external channel; the C040d local leg runs on the
+real shared L1 `mfe_l1_port` -> `lsu_mslot` -> `l1_bank`, read back by scalar
+LSU loads) and the real `rtl/w6` event_table + terminal_store. This is the
+instruction-side decode/qualify evidence only: no full-Tile assembly (C040),
+no retire-chain ownership (C033/C035), no scalar core (W2).
 
 The adapter's CSR constants are the GENERATED C017 allocator output only:
 `c038_scalar_pkg` includes `cn_offsets.svh`, which this runner stages into
@@ -54,15 +55,18 @@ ABI = H / "protocol/scalar_helper_abi_v1.json"
 CONTRACT = H / "protocol/w5_package.contract.yaml"
 
 PASS_RE = re.compile(
-  r"^C038_PASS (\S+) contexts=(\d+) checks=(\d+) desc=(\d+) phases=(\d+) rr=(\d+) comp=(\d+)$",
-  re.M,
+  r"^C038_PASS (\S+) contexts=(\d+) checks=(\d+) desc=(\d+) phases=(\d+) rr=(\d+) comp=(\d+)$", re.M
 )
 
 BENCH = Bench(
   top="tb_scalar_helper_issue",
   sources=(
     "memory/c029_params_pkg.sv",
+    "memory/c031_lsu_pkg.sv",
     "memory/c032_mfe_pkg.sv",
+    "memory/l1_bank.sv",
+    "memory/lsu_mslot.sv",
+    "memory/mfe_l1_port.sv",
     "memory/transfer_cancel_tracker.sv",
     "memory/mfe_top.sv",
     "w6/c033_event_pkg.sv",
@@ -82,13 +86,7 @@ BENCH = Bench(
   timeout_s=300,
 )
 
-HOST_SOURCES = (
-  Path(__file__),
-  W4 / "w4_rtl_harness.py",
-  SVH,
-  ABI,
-  CONTRACT,
-)
+HOST_SOURCES = (Path(__file__), W4 / "w4_rtl_harness.py", SVH, ABI, CONTRACT)
 
 
 @pytest.fixture(scope="module")
@@ -103,12 +101,7 @@ def evidence(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
       "generated/cn_offsets.svh": hashlib.sha256(svh_bytes).hexdigest(),
       "protocol/scalar_helper_abi_v1.json": hashlib.sha256(ABI.read_bytes()).hexdigest(),
       "protocol/w5_package.contract.yaml": hashlib.sha256(CONTRACT.read_bytes()).hexdigest(),
-      "csr_names": [
-        "nexus.mfe.submit",
-        "nexus.event.wait",
-        "nexus.phase.signal",
-        "nexus.task.ret",
-      ],
+      "csr_names": ["nexus.mfe.submit", "nexus.event.wait", "nexus.phase.signal", "nexus.task.ret"],
       "abi": "cn_scalar_helper_abi/v1",
     }
     (out / "c038-sealed-inputs.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -120,8 +113,15 @@ def evidence(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
       benches=(BENCH,),
       mutant_globs=("decode-*.patch",),
       mutant_bench=BENCH,
-      min_mutants=9,
-      assert_markers=("C038_ASSERT", "C032_ASSERT", "C033_ASSERT"),
+      min_mutants=13,
+      assert_markers=(
+        "C038_ASSERT",
+        "C032_ASSERT",
+        "C033_ASSERT",
+        "C031_ASSERT",
+        "C029_ASSERT",
+        "C040_ASSERT",
+      ),
       service=serve,
       host_sources=HOST_SOURCES,
       rtl_dir=H / "rtl",
@@ -149,7 +149,4 @@ def test_scalar_helper_issue_decode_and_routing(evidence: dict[str, Any]) -> Non
     # The observable ledger: exactly three accepted descriptors (desc0 twice
     # to fill both INFLIGHT records for the stall, then desc1), two
     # PHASE_SIGNAL messages, one RETIRE_READY, one TASK_COMPLETION.
-    assert (int(desc), int(phases), int(rr), int(comp)) == (3, 2, 1, 1), (
-      case["label"],
-      passes,
-    )
+    assert (int(desc), int(phases), int(rr), int(comp)) == (3, 2, 1, 1), (case["label"], passes)
