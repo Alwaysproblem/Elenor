@@ -1,0 +1,11 @@
+--- a/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
+@@ -285,7 +285,7 @@
+     req.bits.float_reg := headRec(c).floatReg
+     req.bits.fence := false.B
+     when(req.fire) {
+-      states(c)(heads(c)) := StOut
++      states(c)(heads(c)) := StDone
+     }
+   }
+ 

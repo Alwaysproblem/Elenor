@@ -1,0 +1,11 @@
+--- a/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
+@@ -487,7 +487,7 @@
+       trapped(c) := true.B
+     }.otherwise {
+       heads(c) := wrapAdd(heads(c), freeRun(c))
+-      counts(c) := counts(c) + allocCount(c) - freeRun(c)
++      counts(c) := counts(c) + allocCount(c)
+     }
+ 
+     nexus.perCtxFree(c) := depth.U(cntW.W) - counts(c)

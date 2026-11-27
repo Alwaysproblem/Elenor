@@ -1,0 +1,19 @@
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -1172,3 +1172,16 @@
+         "//hdl/chisel/src/common:testing",
+     ],
+ )
++
++chisel_test(
++    name = "w2_05_scalar_float_lsu_spec",
++    srcs = ["verification/w2/W2_05_scalar_float_lsu_spec.scala"],
++    deps = [
++        ":coralnpu_base",
++        ":coralnpu_scalar",
++        ":coralnpu_float",
++        ":coralnpu_rvv",
++        "//hdl/chisel/src/common:fp",
++        "//hdl/chisel/src/common:testing",
++    ],
++)

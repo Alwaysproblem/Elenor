@@ -40,6 +40,11 @@ module tb_c031_memory;
   logic lsu_error, cache_error;
   logic issue_enable = 1;
 
+  // C040d second SPM requester and arena invalidation: explicitly inactive
+  // in this bench (the shared bank is exercised by tb_c040d_shared_l1).
+  spm_request_t spm_req [CONTEXT_COUNT];
+  always_comb for (int c = 0; c < CONTEXT_COUNT; c++) spm_req[c] = '0;
+
   lsu_mslot #(.CONTEXT_COUNT(CONTEXT_COUNT)) dut (
     .clk, .rst_n, .req_valid_i(req_valid), .req_ready_o(req_ready), .req_i(req),
     .rsp_valid_o(rsp_valid), .rsp_ready_i(rsp_ready), .rsp_o(rsp),
@@ -51,6 +56,9 @@ module tb_c031_memory;
     .profile_ack_o(profile_ack), .profile_reject_o(profile_reject), .bank_profile_o(bank_profile),
     .cache_req_valid_o(cr_valid), .cache_req_ready_i(cr_ready), .cache_req_o(cr),
     .cache_rsp_valid_i(cs_valid), .cache_rsp_ready_o(cs_ready), .cache_rsp_i(cs),
+    .spm_req_i(spm_req), .spm_rsp_o(),
+    .inv_valid_i('0), .inv_ready_o(), .inv_bank_i('0), .inv_addr_i('0), .inv_len_i('0),
+    .inv_ack_o(), .inv_rej_o(), .inv_rej_code_o(), .spm_accepted_o(), .spm_terminal_o(),
     .outstanding_o(outstanding), .accepted_o(accepted), .terminal_o(terminal),
     .wait_bank_o(wait_bank), .wait_mshr_o(wait_cache), .stale_o(stale),
     .bank_busy_o(bank_busy), .invariant_error_o(lsu_error)

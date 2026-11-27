@@ -1,0 +1,215 @@
+diff --git a/hdl/chisel/src/coralnpu/BUILD b/hdl/chisel/src/coralnpu/BUILD
+index 63d5dcd..214d248 100644
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -22,7 +22,7 @@ load(
+ )
+ load("@coralnpu_hw//rules:lint.bzl", "vcstatic_lint")
+ load("@coralnpu_hw//rules:utils.bzl", "filter_files_by_extension", "template_rule")
+-load("@coralnpu_hw//rules:verilog.bzl", "verilog_zip_bundle")
++load("@coralnpu_hw//rules:verilog.bzl", "verilog_library", "verilog_zip_bundle")
+ load(
+     "//hdl/chisel/src/coralnpu:flags.bzl",
+     "CORE_MINI_AXI_VOPTS",
+@@ -449,6 +449,9 @@ chisel_library(
+         "scalar/Mlu.scala",
+         "scalar/NexusHelper.scala",
+         "scalar/NexusHelperParams.scala",
++        "scalar/NexusScalarLsu.scala",
++        "scalar/NexusScalarLsuParams.scala",
++        "scalar/NexusScalarMemory.scala",
+         "scalar/PerCtxFetchMux.scala",
+         "scalar/Regfile.scala",
+         "scalar/SCore.scala",
+@@ -494,6 +497,7 @@ chisel_library(
+         "BankedDtcm.scala",
+         "BankedItcm.scala",
+         "Core.scala",
++        "scalar/NexusScalarCoreEmit.scala",
+         "CoreAxi.scala",
+         "CoreAxiCSR.scala",
+         "CoreTlul.scala",
+@@ -1122,3 +1126,49 @@ chisel_test(
+         "//hdl/chisel/src/common:testing",
+     ],
+ )
++
++# C040c: deterministic emission of the external-LSU Core variant. Each target selects a
++# frozen C019 target (Context count from the generated consumers) and emits <module>.sv plus
++# its parameter header. Nothing here changes the legacy EmitCore targets.
++chisel_binary(
++    name = "nexus_scalar_core_emit_binary",
++    main_class = "coralnpu.EmitNexusScalarCore",
++    deps = [":coralnpu"],
++)
++
++genrule(
++    name = "nexus_scalar_core_c1_emit_verilog",
++    outs = ["NexusScalarCoreC1.sv", "VNexusScalarCoreC1_parameters.h"],
++    cmd = "CHISEL_FIRTOOL_PATH=$$(dirname $(execpath @coralnpu_hw//third_party/llvm-firtool:firtool)) $(location :nexus_scalar_core_emit_binary) --target-dir=$(RULEDIR) --target=cs1_c1",
++    tools = [":nexus_scalar_core_emit_binary", "@coralnpu_hw//third_party/llvm-firtool:firtool"],
++)
++
++genrule(
++    name = "nexus_scalar_core_c2_emit_verilog",
++    outs = ["NexusScalarCoreC2.sv", "VNexusScalarCoreC2_parameters.h"],
++    cmd = "CHISEL_FIRTOOL_PATH=$$(dirname $(execpath @coralnpu_hw//third_party/llvm-firtool:firtool)) $(location :nexus_scalar_core_emit_binary) --target-dir=$(RULEDIR) --target=cs1_c2",
++    tools = [":nexus_scalar_core_emit_binary", "@coralnpu_hw//third_party/llvm-firtool:firtool"],
++)
++
++verilog_library(name = "nexus_scalar_core_c1_verilog", srcs = ["NexusScalarCoreC1.sv"])
++verilog_library(name = "nexus_scalar_core_c2_verilog", srcs = ["NexusScalarCoreC2.sv"])
++
++chisel_test(
++    name = "w2_05_scalar_lsu_spec",
++    size = "enormous",
++    srcs = ["verification/w2/W2_05_scalar_lsu_spec.scala"],
++    deps = [
++        ":coralnpu",
++        ":coralnpu_base",
++        ":coralnpu_float",
++        ":coralnpu_rvv",
++        ":coralnpu_scalar",
++        ":retirement_buffer",
++        "@coralnpu_hw//lib:common_cells_resources",
++        "@coralnpu_hw//lib:cvfpu_resources",
++        "@coralnpu_hw//lib:fpu_div_sqrt_mvp_resources",
++        "@coralnpu_hw//lib:rvvi_resources",
++        "//hdl/chisel/src/common:fp",
++        "//hdl/chisel/src/common:testing",
++    ],
++)
+diff --git a/hdl/chisel/src/coralnpu/Core.scala b/hdl/chisel/src/coralnpu/Core.scala
+index 1c2177f..8d3ab56 100644
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -51,6 +51,9 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
+     // C040b: native scalar-helper handshake with the Nexus adapter and the Context-local
+     // terminal projections of the retire chain.
+     val nexus = new NexusHelperIO(p)
++    // C040c: C031 private scalar-memory transport (per-Context request / completion
++    // channels) of the external-LSU variant; absent in the legacy variant.
++    val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -75,6 +78,11 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
+   score.io.dm <> io.dm
+   io.ctx <> score.io.ctx
+   io.nexus <> score.io.nexus
++  // C040c: the Nexus scalar-memory port exists only in the external-LSU variant (both sides
++  // are derived from the same p.externalScalarLsu, like the debug ports below).
++  io.scalarMemory.zip(score.io.scalarMemory).foreach { case (ioMemory, scoreMemory) =>
++    ioMemory <> scoreMemory
++  }
+ 
+   require(
+     io.debug.isDefined == score.io.debug.isDefined,
+diff --git a/hdl/chisel/src/coralnpu/Parameters.scala b/hdl/chisel/src/coralnpu/Parameters.scala
+index cde6594..af939e5 100644
+--- a/hdl/chisel/src/coralnpu/Parameters.scala
++++ b/hdl/chisel/src/coralnpu/Parameters.scala
+@@ -146,6 +146,11 @@ class Parameters(var m: Seq[MemoryRegion] = Seq(), val hartId: Int = 0, var xlen
+   var tileId             = 0
+   var contextCount       = 1
+   def ctxBits: Int       = math.max(1, log2Ceil(contextCount))
++  // C040c: elaboration-time Core configuration (never a runtime flag). false keeps the legacy
++  // CoreAxi/CoreTlul memory behavior (the fixed-next-cycle DBus/EBus LSU datapath). true
++  // instantiates the Nexus scalar LSU: Core.io.scalarMemory carries every scalar/float load
++  // and store over the C031 private transport and the legacy DBus/EBus stay idle.
++  var externalScalarLsu  = false
+   // Parameterized simulation widths for C010 `unresolved` domains (never frozen silicon widths).
+   var ctxGenerationBits  = 16
+   var ownerOpSeqBits     = 32
+@@ -237,6 +242,7 @@ class Parameters(var m: Seq[MemoryRegion] = Seq(), val hartId: Int = 0, var xlen
+     newP.ownerOpSeqBits = this.ownerOpSeqBits
+     newP.slotGenerationBits = this.slotGenerationBits
+     newP.subopIdBits = this.subopIdBits
++    newP.externalScalarLsu = this.externalScalarLsu
+     newP.axi2IdBits = this.axi2IdBits + extraBits
+     newP
+   }
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+index 9dffc24..40daf14 100644
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -46,6 +46,8 @@ class SCore(p: Parameters) extends Module {
+ 
+     val ctx   = new CoreContextIO(p)
+     val nexus = new NexusHelperIO(p)
++    // C040c: C031 private scalar-memory transport of the external-LSU variant.
++    val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -132,7 +134,10 @@ class SCore(p: Parameters) extends Module {
+     io.rvvcore.map(_.staleControlRejected).getOrElse(0.U)
+   io.ctx.tileIssueFreeze := failStop || csr.io.fault
+ 
+-  val lsu               = Lsu(p)
++  // C040c: in the external-LSU variant the Nexus scalar LSU replaces the legacy datapath
++  // behind the unchanged `Lsu` interface; the legacy variant keeps `Lsu(p)` untouched.
++  val nexusLsu = Option.when(p.externalScalarLsu)(Module(new NexusScalarLsu(p)))
++  val lsu: Lsu = nexusLsu.getOrElse(Lsu(p))
+   val fault_manager     = Module(new FaultManager(p))
+   val retirement_buffer = Module(new RetirementPartitionBank(p, mini = !p.useRetirementBuffer))
+   val rob_io            = retirement_buffer.io
+@@ -464,7 +469,15 @@ class SCore(p: Parameters) extends Module {
+   scheduler.io.scoreboardComb := regfile.io.perCtxScoreboardComb
+   // Float-projection scheduler inputs are wired after fRegfile/floatCore exist
+   // (see the RV32F extension section below).
+-  scheduler.io.robSpace            := rob_io.perCtxSpace
++  // C040c: the head's destination space is the ROB space of its Context AND the free records
++  // of that Context's Nexus scalar-LSU table. Owner-exact: a Context with a full table is
++  // held itself and never blocks a peer through a shared probe. The legacy variant folds
++  // to the plain ROB space.
++  scheduler.io.robSpace := VecInit((0 until p.contextCount).map { c =>
++    val space = rob_io.perCtxSpace(c)
++    val scalarSpace = nexusLsu.map(_.nexus.perCtxFree(c)).getOrElse(space)
++    Mux(scalarSpace < space, scalarSpace.pad(space.getWidth), space)
++  })
+   scheduler.io.robEmpty            := rob_io.perCtxEmpty
+   scheduler.io.robTrapPending      := rob_io.perCtxTrapPending
+   scheduler.io.flagsInFlight       := rob_io.perCtxFlagsInFlight
+@@ -643,6 +656,19 @@ class SCore(p: Parameters) extends Module {
+     }
+   }
+ 
++  // C040c: the external scalar LSU keeps the `Lsu` handshake for Dispatch and for every
++  // consumer below. Its C031 transport is the Core's io.scalarMemory; its per-Context
++  // record accounting joins the drain proof and its unmatched completions the stale count.
++  nexusLsu.foreach { n =>
++    io.scalarMemory.get <> n.nexus.memory
++    n.nexus.perCtxReset := safeAdvance
++    n.nexus.perCtxTrapRetired := rob_io.perCtxTrapRetired
++  }
++  val lsuRecordsDrained = Wire(Vec(p.contextCount, Bool()))
++  for (c <- 0 until p.contextCount) {
++    lsuRecordsDrained(c) := nexusLsu.map(_.nexus.perCtxOutstanding(c) === 0.U).getOrElse(true.B)
++  }
++
+   // ---------------------------------------------------------------------------
+   // Multiplier Unit
+   for (i <- 0 until p.instructionLanes) {
+@@ -1098,7 +1124,10 @@ class SCore(p: Parameters) extends Module {
+     nativeRejected.foldLeft(0.U(16.W)) { case (sum, (slot, rejected)) =>
+       sum + (rejected && slot >= p.contextCount.U).asUInt
+     }
+-  io.ctx.staleRobRejected := rob_io.staleRejected + rejectedByContext.reduce(_ +& _) + rejectedInvalidSlot
++  // C040c: a scalar-memory completion that named no live record is a completion without a
++  // live owner and is counted with the other stale ones.
++  io.ctx.staleRobRejected := rob_io.staleRejected + rejectedByContext.reduce(_ +& _) + rejectedInvalidSlot +
++    nexusLsu.map(_.nexus.unmatched).getOrElse(0.U(16.W))
+   // W2-04: FlagsParkMap CAM misses (deltas whose owner no longer owns a live slot,
+   // e.g. a late delta after its slot retired) are rejected and counted here.
+   io.ctx.staleCsrRejected   := csr.io.staleRejected + flagsCamMiss
+@@ -1122,7 +1151,8 @@ class SCore(p: Parameters) extends Module {
+     val fetchDrained = fetch.io.outstanding(c) === 0.U &&
+       !(fetch.io.request.valid && fetch.io.request.bits.key.ctx_slot === c.U)
+     val drained = rob_io.perCtxEmpty(c) && rfDrained && fetchDrained &&
+-      !io.ctx.pendingLaunch(c) && !ctxWaitBusy(c) && !io.ctx.regionBusy(c)
++      !io.ctx.pendingLaunch(c) && !ctxWaitBusy(c) && !io.ctx.regionBusy(c) &&
++      lsuRecordsDrained(c)
+     io.ctx.perCtxBackendDrained(c) := drained
+     // C040b terminal projections: a STOP is drained only once its own entry retired
+     // natively AND the real backend-drained projection holds. Never tied high.

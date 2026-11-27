@@ -1,0 +1,10 @@
+--- a/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
+@@ -277,6 +277,7 @@
+     val req = nexus.memory.req(c)
+     req.valid := issue(c)
+     req.bits.owner := NexusScalarOwner.fromOwnerTag(p)(headRec(c).owner)
++    req.bits.owner.ctx_slot := 0.U
+     req.bits.pc := headRec(c).pc
+     req.bits.address := headRec(c).address
+     req.bits.data := headRec(c).data

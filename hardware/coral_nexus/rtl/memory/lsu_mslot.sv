@@ -65,9 +65,29 @@
 // per-Context response backpressure is independent.
 //
 // bank_busy_o derives from this module's own active holder channels (the
-// segment masks of records between bank accept and fin ack). The cp hold is
+// segment masks of scalar records between bank accept and fin ack plus the
+// latched segment mask of the second requester's holder). The cp hold is
 // separate by construction (the bank keeps it out of its holder machinery)
 // and is observable only through cp_o.busy.
+//
+// Second SPM requester (C040d): every Context's bank port is shared by the
+// scalar LSU and one non-scalar requester (mfe_l1_port on spm_req_i /
+// spm_rsp_o) BELOW the scalar record/credit bookkeeping. A second-requester
+// access never occupies a record, a credit or a completion channel and has
+// no owner/RF/ROB identity. On a free port the source is chosen per Context
+// by round robin between the eligible scalar launch and a presented
+// second-requester access; the choice is LATCHED from the bank accept until
+// the explicit fin ACK (a bank reject ends it in the accept cycle), and the
+// write-beat, read-beat and fin channels of that port belong to the latched
+// owner alone. The bank engine stays single-record per Context and other
+// Contexts are never blocked. The bank's cache data port is NOT a substitute
+// path: l1_bank rejects cp addresses inside the SPM partition.
+//
+// Arena invalidation (the l1_bank lifecycle hook) is exposed per Context
+// (inv_*), so real retirement reclaims the same physical bytes the scalar
+// LSU and the second requester share. spm_accepted_o / spm_terminal_o count
+// second-requester bank accepts and explicit releases per Context; their
+// difference equals the latched holder (asserted live).
 //
 // No fake data and no timers: every completion byte comes from the real bank
 // beat streams or the real miss-owner response; progress is driven purely by
@@ -138,6 +158,23 @@ module lsu_mslot
   output logic [CONTEXT_COUNT-1:0] cache_rsp_ready_o,
   input  cache_response_t cache_rsp_i [CONTEXT_COUNT],
 
+  // Second (non-scalar) SPM requester per Context: the C040d MFE adapter.
+  // It mirrors the l1_bank compound acquire / write-beat / read-beat /
+  // finish interface of this Context's bank port (c031_lsu_pkg types).
+  input  spm_request_t  spm_req_i [CONTEXT_COUNT],
+  output spm_response_t spm_rsp_o [CONTEXT_COUNT],
+
+  // Arena invalidation of the owned bank: one exact byte range per Context
+  // (bytes kept, validity cleared; bank partition and holder rules apply).
+  input  logic [CONTEXT_COUNT-1:0] inv_valid_i,
+  output logic [CONTEXT_COUNT-1:0] inv_ready_o,
+  input  logic [CONTEXT_COUNT-1:0][BANK_W-1:0] inv_bank_i,
+  input  logic [CONTEXT_COUNT-1:0][ADDR_W-1:0] inv_addr_i,
+  input  logic [CONTEXT_COUNT-1:0][SPM_LEN_W-1:0] inv_len_i,
+  output logic [CONTEXT_COUNT-1:0] inv_ack_o,
+  output logic [CONTEXT_COUNT-1:0] inv_rej_o,
+  output logic [CONTEXT_COUNT-1:0][2:0] inv_rej_code_o,
+
   // Per-Context attribution/conservation counters.
   output logic [31:0] outstanding_o [CONTEXT_COUNT],
   output logic [63:0] accepted_o [CONTEXT_COUNT],
@@ -145,6 +182,9 @@ module lsu_mslot
   output logic [63:0] wait_bank_o [CONTEXT_COUNT],
   output logic [63:0] wait_mshr_o [CONTEXT_COUNT],
   output logic [63:0] stale_o [CONTEXT_COUNT],
+  // Second-requester bank accepts / explicit releases, per Context.
+  output logic [63:0] spm_accepted_o [CONTEXT_COUNT],
+  output logic [63:0] spm_terminal_o [CONTEXT_COUNT],
 
   // This module's active bank holder channels (cp hold separate).
   output logic [BANK_COUNT-1:0] bank_busy_o,
@@ -354,6 +394,16 @@ module lsu_mslot
   logic [CONTEXT_COUNT-1:0][DATA_BYTES-1:0] br_ben;
   logic [CONTEXT_COUNT-1:0] bfin_valid, bfin_ack, bfin_rej;
   logic [CONTEXT_COUNT-1:0][63:0] bfin_txn, bfin_gen;
+  logic [CONTEXT_COUNT-1:0] bfin_ready;
+  logic [CONTEXT_COUNT-1:0][1:0] bfin_code;
+
+  // ------------------------------------------- second SPM requester mux
+  logic [CONTEXT_COUNT-1:0] spm_own;   // latched owner of the Context port
+  logic [CONTEXT_COUNT-1:0] spm_rr;    // per-Context RR: 1 = second requester first
+  logic [CONTEXT_COUNT-1:0][BANK_COUNT-1:0] spm_mask_q;  // its holder segment mask
+  logic [CONTEXT_COUNT-1:0][SPM_TXN_W-1:0] spm_txn_q;    // its holder txn
+  logic [63:0] c_sacc [CONTEXT_COUNT], c_sterm [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] sl_elig, sl_on, spm_on, spm_acc, spm_rej, spm_rel;
 
   l1_bank #(
     .CONTEXT_COUNT (CONTEXT_COUNT)
@@ -386,18 +436,18 @@ module lsu_mslot
     .fin_valid_i          (bfin_valid),
     .fin_txn_i            (bfin_txn),
     .fin_generation_i     (bfin_gen),
-    .fin_ready_o          (),
+    .fin_ready_o          (bfin_ready),
     .fin_ack_o            (bfin_ack),
     .fin_rej_o            (bfin_rej),
-    .fin_rej_code_o       (),
-    .inv_valid_i          ('0),
-    .inv_ready_o          (),
-    .inv_bank_i           ('0),
-    .inv_addr_i           ('0),
-    .inv_len_i            ('0),
-    .inv_ack_o            (),
-    .inv_rej_o            (),
-    .inv_rej_code_o       (),
+    .fin_rej_code_o       (bfin_code),
+    .inv_valid_i          (inv_valid_i),
+    .inv_ready_o          (inv_ready_o),
+    .inv_bank_i           (inv_bank_i),
+    .inv_addr_i           (inv_addr_i),
+    .inv_len_i            (inv_len_i),
+    .inv_ack_o            (inv_ack_o),
+    .inv_rej_o            (inv_rej_o),
+    .inv_rej_code_o       (inv_rej_code_o),
     .profile_set_valid_i  (profile_valid_i),
     .profile_index_i      (profile_index_i),
     .profile_generation_i (64'(profile_generation_i)),
@@ -543,21 +593,44 @@ module lsu_mslot
   logic [CONTEXT_COUNT-1:0] bp_acc, bp_rej, ba_wf, ba_rf, ba_done, ba_finack;
   logic [CONTEXT_COUNT-1:0] fin_bad, rdata_bad;
 
+  // Segment bank mask of a presented second-requester access (its holder
+  // channels in the bank from accept to fin ack).
+  function automatic logic [BANK_COUNT-1:0] spm_req_mask(input int c);
+    logic [BANK_COUNT-1:0] m;
+    m = '0;
+    for (int s = 0; s < MAX_SEG; s++) begin
+      if (s < int'(spm_req_i[c].seg_count)) m |= BANK_COUNT'(1) << spm_req_i[c].seg_bank[s];
+    end
+    return m;
+  endfunction
+
   always_comb begin : bank_drive
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
-      // Launch presentation: bank engine free, oldest eligible SPM record.
-      bp_idx[c] = NONE;
-      if (b_act[c] == NONE && issue_enable_i && o_reg_spm[c] != NONE
-          && !fence_blocks(c, o_reg_spm[c]))
-        bp_idx[c] = o_reg_spm[c];
-      breq_valid[c] = (bp_idx[c] != NONE);
-      breq_txn[c] = (bp_idx[c] != NONE)
-        ? mk_txn(c, bp_idx[c], s_owner[c][bp_idx[c]]) : '0;
-      breq_write[c] = (bp_idx[c] != NONE) && s_write[c][bp_idx[c]];
-      breq_segcnt[c] = (bp_idx[c] != NONE)
-        ? SEG_CNT_W'(s_segcnt[c][bp_idx[c]]) : '0;
+      // Scalar launch eligibility: the oldest SPM record that may launch
+      // (launch gate, no older queued fence). It still waits behind an older
+      // bank record and behind a port owned by the second requester.
+      sl_elig[c] = issue_enable_i && (o_reg_spm[c] != NONE)
+                   && !fence_blocks(c, o_reg_spm[c]);
+      bp_idx[c] = (sl_elig[c] && (b_act[c] == NONE) && !spm_own[c]) ? o_reg_spm[c] : NONE;
+      // Port arbitration on a free port only: per-Context round robin
+      // between the eligible scalar launch and a presented second-requester
+      // access. spm_own holds a port that already accepted one of them.
+      sl_on[c] = (bp_idx[c] != NONE) && !(spm_req_i[c].valid && spm_rr[c]);
+      spm_on[c] = (b_act[c] == NONE) && !spm_own[c] && spm_req_i[c].valid
+                  && ((bp_idx[c] == NONE) || spm_rr[c]);
+      breq_valid[c] = sl_on[c] || spm_on[c];
+      breq_txn[c] = spm_on[c] ? spm_req_i[c].txn_id
+        : ((bp_idx[c] != NONE) ? mk_txn(c, bp_idx[c], s_owner[c][bp_idx[c]]) : '0);
+      breq_write[c] = spm_on[c] ? spm_req_i[c].write
+        : ((bp_idx[c] != NONE) && s_write[c][bp_idx[c]]);
+      breq_segcnt[c] = spm_on[c] ? spm_req_i[c].seg_count
+        : ((bp_idx[c] != NONE) ? SEG_CNT_W'(s_segcnt[c][bp_idx[c]]) : '0);
       for (int s = 0; s < MAX_SEG; s++) begin
-        if (bp_idx[c] != NONE && s < int'(s_segcnt[c][bp_idx[c]])) begin
+        if (spm_on[c]) begin
+          breq_bank[c][s] = spm_req_i[c].seg_bank[s];
+          breq_addr[c][s] = spm_req_i[c].seg_addr[s];
+          breq_len[c][s] = spm_req_i[c].seg_len[s];
+        end else if (bp_idx[c] != NONE && s < int'(s_segcnt[c][bp_idx[c]])) begin
           breq_bank[c][s] = s_seg_bank[c][bp_idx[c]][s];
           breq_addr[c][s] = s_seg_addr[c][bp_idx[c]][s];
           breq_len[c][s] = s_seg_len[c][bp_idx[c]][s];
@@ -568,31 +641,38 @@ module lsu_mslot
         end
       end
 
-      // Data-phase channels belong to the single bank-active record.
-      bw_valid[c] = (b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BWD);
-      bw_data[c] = (b_act[c] != NONE)
-        ? wbeat_data(s_wdata[c][b_act[c]],
-                     s_bc[c][b_act[c]],
-                     s_seg_addr[c][b_act[c]][s_wseg[c][b_act[c]]],
-                     s_seg_off[c][b_act[c]][s_wseg[c][b_act[c]]],
-                     int'(s_wbeat[c][b_act[c]]))
-        : '0;
+      // Data-phase channels belong to the latched owner of the port.
+      bw_valid[c] = spm_own[c] ? spm_req_i[c].wvalid
+                   : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BWD));
+      bw_data[c] = spm_own[c] ? spm_req_i[c].wdata
+        : ((b_act[c] != NONE)
+           ? wbeat_data(s_wdata[c][b_act[c]],
+                        s_bc[c][b_act[c]],
+                        s_seg_addr[c][b_act[c]][s_wseg[c][b_act[c]]],
+                        s_seg_off[c][b_act[c]][s_wseg[c][b_act[c]]],
+                        int'(s_wbeat[c][b_act[c]]))
+           : '0);
       ba_wf[c] = bw_valid[c] && bw_ready[c];
 
-      br_ready[c] = (b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BRD);
-      ba_rf[c] = br_valid[c] && br_ready[c]
+      br_ready[c] = spm_own[c] ? spm_req_i[c].rready
+                   : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BRD));
+      ba_rf[c] = br_valid[c] && br_ready[c] && !spm_own[c]
                  && (b_act[c] != NONE)
                  && (br_txn[c] == s_txn[c][b_act[c]]);
-      rdata_bad[c] = br_valid[c] && br_ready[c] && !ba_rf[c];
+      rdata_bad[c] = br_valid[c] && br_ready[c]
+                     && (spm_own[c] ? (br_txn[c] != spm_txn_q[c]) : !ba_rf[c]);
 
-      bfin_valid[c] = (b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BFIN);
-      bfin_txn[c] = (b_act[c] != NONE) ? s_txn[c][b_act[c]] : '0;
-      bfin_gen[c] = (b_act[c] != NONE) ? s_bgen_cap[c][b_act[c]] : '0;
+      bfin_valid[c] = spm_own[c] ? spm_req_i[c].fvalid
+                      : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BFIN));
+      bfin_txn[c] = spm_own[c] ? spm_req_i[c].txn_id
+                    : ((b_act[c] != NONE) ? s_txn[c][b_act[c]] : '0);
+      bfin_gen[c] = spm_own[c] ? spm_req_i[c].fin_generation
+                    : ((b_act[c] != NONE) ? s_bgen_cap[c][b_act[c]] : '0);
       ba_finack[c] = bfin_valid[c] && bfin_ack[c];
       fin_bad[c] = bfin_valid[c] && bfin_rej[c];
 
       ba_done[c] = 1'b0;
-      if (b_act[c] != NONE) begin
+      if (!spm_own[c] && (b_act[c] != NONE)) begin
         if (s_state[c][b_act[c]] == S_BWD || s_state[c][b_act[c]] == S_BRD)
           ba_done[c] = bdone[c] && (bdone_txn[c] == s_txn[c][b_act[c]]);
       end
@@ -603,8 +683,36 @@ module lsu_mslot
   // at Verilator's block granularity (breq_valid is register-derived only).
   always_comb begin : bank_fire
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
-      bp_acc[c] = breq_valid[c] && breq_ready[c];
-      bp_rej[c] = breq_valid[c] && breq_rej[c];
+      bp_acc[c] = sl_on[c] && breq_ready[c];
+      bp_rej[c] = sl_on[c] && breq_rej[c];
+      spm_acc[c] = spm_on[c] && breq_ready[c];
+      spm_rej[c] = spm_on[c] && breq_rej[c];
+      spm_rel[c] = spm_own[c] && bfin_ack[c];
+    end
+  end
+
+  // Second-requester view of its Context port: the acquire handshake only
+  // while its access is presented, the data phase and the finish only while
+  // it is the latched owner. Every field reads zero otherwise.
+  always_comb begin : spm_rsp_drive
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      spm_rsp_o[c].ready = spm_on[c] && breq_ready[c];
+      spm_rsp_o[c].reject = spm_on[c] && breq_rej[c];
+      spm_rsp_o[c].reject_code = breq_rej_code[c];
+      spm_rsp_o[c].generation = breq_generation[c];
+      spm_rsp_o[c].wready = spm_own[c] && bw_ready[c];
+      spm_rsp_o[c].rvalid = spm_own[c] && br_valid[c];
+      spm_rsp_o[c].rdata_txn = br_txn[c];
+      spm_rsp_o[c].rdata = br_data[c];
+      spm_rsp_o[c].rben = br_ben[c];
+      spm_rsp_o[c].done = spm_own[c] && bdone[c] && (bdone_txn[c] == spm_txn_q[c]);
+      spm_rsp_o[c].done_txn = bdone_txn[c];
+      spm_rsp_o[c].fin_ready = spm_own[c] && bfin_ready[c];
+      spm_rsp_o[c].fin_ack = spm_own[c] && bfin_ack[c];
+      spm_rsp_o[c].fin_rej = spm_own[c] && bfin_rej[c];
+      spm_rsp_o[c].fin_code = bfin_code[c];
+      spm_accepted_o[c] = c_sacc[c];
+      spm_terminal_o[c] = c_sterm[c];
     end
   end
 
@@ -697,7 +805,7 @@ module lsu_mslot
 
   // -------------------------------------------------------- invariants
   logic inv_live;
-  logic [CONTEXT_COUNT-1:0] inv_conserve, inv_cap;
+  logic [CONTEXT_COUNT-1:0] inv_conserve, inv_cap, spm_bad;
   always_comb begin : c031_invariants
     inv_live = 1'b0;
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
@@ -719,6 +827,16 @@ module lsu_mslot
       assert (b_cnt[c] <= 1)
         else $error("C031_ASSERT lsu_mslot bank_engine_single_record ctx %0d: %0d",
                     c, b_cnt[c]);
+      // Second requester: its latched ownership never overlaps a scalar bank
+      // record on the same port, the bank never both accepts and rejects it,
+      // and accepted - released equals its latched holder.
+      assert (!(spm_own[c] && (b_act[c] != NONE)))
+        else $error("C031_ASSERT lsu_mslot spm_owner_exclusive ctx %0d", c);
+      assert (!(spm_acc[c] && spm_rej[c]))
+        else $error("C031_ASSERT lsu_mslot spm_accept_never_reject ctx %0d", c);
+      spm_bad[c] = (c_sacc[c] - c_sterm[c]) != 64'(spm_own[c]);
+      assert (!spm_bad[c])
+        else $error("C031_ASSERT lsu_mslot spm_holder_conservation ctx %0d", c);
       // A fence never touches bank/cache channels.
       if (bp_idx[c] != NONE)
         assert (!s_fence[c][bp_idx[c]])
@@ -727,7 +845,7 @@ module lsu_mslot
         assert (!s_fence[c][cp_idx[c]])
           else $error("C031_ASSERT lsu_mslot fence_never_issues_cache ctx %0d", c);
       inv_live = inv_live || inv_conserve[c] || inv_cap[c] || fin_bad[c]
-                 || rdata_bad[c] || (b_cnt[c] > 1);
+                 || rdata_bad[c] || (b_cnt[c] > 1) || spm_bad[c];
     end
   end
 
@@ -832,8 +950,14 @@ module lsu_mslot
         c_wbank[c] <= '0;
         c_wmshr[c] <= '0;
         c_stale[c] <= '0;
+        c_sacc[c] <= '0;
+        c_sterm[c] <= '0;
       end
       bank_held <= '0;
+      spm_own <= '0;
+      spm_rr <= '0;
+      spm_mask_q <= '0;
+      spm_txn_q <= '0;
       cfg_reject_q <= 1'b0;
       fwd_gen_valid_q <= 1'b0;
       fwd_gen_q <= '0;
@@ -849,14 +973,32 @@ module lsu_mslot
         c_term[c] <= c_term[c] + 64'(rsp_fire[c]);
         if (cancel_i[c] && !cxl_eff[c]) stale_d = stale_d + 1;
         if (cwait_any[c]) c_wmshr[c] <= c_wmshr[c] + 64'd1;
-        if (issue_enable_i && o_reg_spm[c] != NONE
-            && !fence_blocks(c, o_reg_spm[c])
-            && ((b_act[c] != NONE)
-                || (bp_idx[c] != NONE && !bp_acc[c] && !bp_rej[c])))
+        // A launchable SPM record waiting for its port (an older bank record,
+        // or the port owned by the second requester) is bank-attributed.
+        if (sl_elig[c] && ((b_act[c] != NONE) || spm_own[c]
+                           || (bp_idx[c] != NONE && !bp_acc[c] && !bp_rej[c])))
           c_wbank[c] <= c_wbank[c] + 64'd1;
 
         if (ba_finack[c]) held_d = held_d & ~seg_mask(c, b_act[c]);
         if (bp_acc[c]) held_d = held_d | seg_mask(c, bp_idx[c]);
+        if (spm_rel[c]) held_d = held_d & ~spm_mask_q[c];
+        if (spm_acc[c]) held_d = held_d | spm_req_mask(c);
+
+        // ---------------- (0b) second requester: owner latch, RR, counters.
+        // The latch is taken only by a bank accept and released only by the
+        // explicit fin (a fin reject is a fault, still never a second owner).
+        if (spm_acc[c]) begin
+          spm_own[c] <= 1'b1;
+          spm_mask_q[c] <= spm_req_mask(c);
+          spm_txn_q[c] <= spm_req_i[c].txn_id;
+          spm_rr[c] <= 1'b0;  // the scalar launch goes first next time
+        end
+        if (bp_acc[c]) spm_rr[c] <= 1'b1;  // the second requester first next time
+        if (spm_rel[c] || (spm_own[c] && bfin_rej[c])) begin
+          spm_own[c] <= 1'b0;
+          c_sterm[c] <= c_sterm[c] + 64'd1;
+        end
+        c_sacc[c] <= c_sacc[c] + 64'(spm_acc[c]);
 
         // ---------------- (1) cancel snapshot (records accepted before
         // this edge; ingress on this Context is bubbled this cycle).

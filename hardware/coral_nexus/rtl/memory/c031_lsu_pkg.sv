@@ -102,4 +102,63 @@ package c031_lsu_pkg;
     logic [31:0] txn_id, slice_id, slice_count;
     logic [1:0] final_state;
   } memory_terminal_t;
+
+  // ---- C040d: second (non-scalar) SPM requester of the shared bank ----
+  // Private transport widths derived from the sealed C029 geometry; not a
+  // new wire/silicon ABI. The two bundles below mirror l1_bank's
+  // per-Context compound acquire / write-beat / read-beat / finish
+  // interface, so a non-scalar requester (mfe_l1_port) is muxed onto the
+  // SAME bank port below the scalar record/credit bookkeeping. The requester
+  // presents `valid` with the whole compound request until `ready` or
+  // `reject`; an accepted request owns its port until its explicit
+  // `fvalid`/`fin_generation` meets `fin_ack`.
+  localparam int unsigned SPM_SEG_CNT_W = $clog2(BANK_COUNT + 1);
+  localparam int unsigned SPM_LEN_W = $clog2(BANK_BYTES + 1);
+  localparam int unsigned SPM_TXN_W = 64;         // private identity storage
+  localparam int unsigned SPM_HOLDER_GEN_W = 64;  // private holder generation
+  // mfe_local_rsp_t.status produced by mfe_l1_port (0 = complete; every
+  // fault returns data = 0, never invented bytes). 1/3/5 equal the
+  // c032_mfe_pkg error codes of the same meaning; 13 is local-only.
+  localparam logic [3:0] SPM_STS_COMPLETE = 4'd0, SPM_STS_RANGE = 4'd1,
+    SPM_STS_PLACEMENT = 4'd3, SPM_STS_MEMORY = 4'd5,
+    SPM_STS_UNINITIALIZED = 4'd13;
+
+  typedef struct packed {
+    logic valid, write;
+    logic [SPM_TXN_W-1:0] txn_id;
+    logic [SPM_SEG_CNT_W-1:0] seg_count;
+    logic [BANK_COUNT-1:0][BANK_W-1:0] seg_bank;
+    logic [BANK_COUNT-1:0][ADDR_W-1:0] seg_addr;
+    logic [BANK_COUNT-1:0][SPM_LEN_W-1:0] seg_len;
+    logic wvalid;  // write beat offer (segment order, one DATA_BYTES beat per fire)
+    logic [DATA_BYTES*8-1:0] wdata;
+    logic rready;  // read beat consumption
+    logic fvalid;  // explicit finish/release of the accepted holder
+    logic [SPM_HOLDER_GEN_W-1:0] fin_generation;
+  } spm_request_t;
+
+  typedef struct packed {
+    logic ready, reject, wready, rvalid, done;
+    logic [2:0] reject_code;  // l1_bank request fault codes 1..6
+    logic [SPM_HOLDER_GEN_W-1:0] generation;  // holder generation of an accept
+    logic [SPM_TXN_W-1:0] rdata_txn, done_txn;
+    logic [DATA_BYTES*8-1:0] rdata;
+    logic [DATA_BYTES-1:0] rben;  // stored per-byte validity of the read beat
+    logic fin_ready, fin_ack, fin_rej;
+    logic [1:0] fin_code;
+  } spm_response_t;
+
+  // MFE Frame placement in the shared SPM banks, installed per Context by
+  // the Frame/ledger owner (trusted, like window_t). Arena byte `o`
+  // (mfe_local_req_t.local_offset) is placement byte p = o; stripe
+  // si = p / stripe_bytes, bank = si % BANK_COUNT, row = si / BANK_COUNT,
+  // bank address = spm_base[bank] + row * stripe_bytes + p % stripe_bytes.
+  // The generations are the ledger's full wire words: a request carries
+  // 32-bit fields, so a ledger generation above 2^32-1 matches nothing.
+  typedef struct packed {
+    logic valid;
+    logic [63:0] ctx_generation, arena_generation;
+    logic [31:0] reserved_bytes, stripe_bytes;
+    logic [BANK_COUNT-1:0][31:0] spm_base;
+  } mfe_frame_t;
 endpackage

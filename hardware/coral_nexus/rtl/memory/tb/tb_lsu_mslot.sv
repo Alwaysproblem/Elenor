@@ -112,6 +112,18 @@ module tb_lsu_mslot
   logic [BANK_COUNT-1:0] bank_busy_o;
   logic invariant_error_o;
 
+  // C040d second SPM requester and arena invalidation: explicitly inactive
+  // in this bench (the shared bank is exercised by tb_c040d_shared_l1).
+  spm_request_t spm_req_i [CONTEXT_COUNT];
+  spm_response_t spm_rsp_o [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] inv_valid_i, inv_ready_o;
+  logic [CONTEXT_COUNT-1:0][BANK_W-1:0] inv_bank_i;
+  logic [CONTEXT_COUNT-1:0][ADDR_W-1:0] inv_addr_i;
+  logic [CONTEXT_COUNT-1:0][SPM_LEN_W-1:0] inv_len_i;
+  logic [CONTEXT_COUNT-1:0] inv_ack_o, inv_rej_o;
+  logic [CONTEXT_COUNT-1:0][2:0] inv_rej_code_o;
+  logic [63:0] spm_accepted_o [CONTEXT_COUNT], spm_terminal_o [CONTEXT_COUNT];
+
   lsu_mslot #(
     .CONTEXT_COUNT (CONTEXT_COUNT),
     .WINDOW_COUNT  (SLOT_COUNT)
@@ -148,6 +160,18 @@ module tb_lsu_mslot
     .cache_rsp_valid_i (cache_rsp_valid_i),
     .cache_rsp_ready_o (cache_rsp_ready_o),
     .cache_rsp_i       (cache_rsp_i),
+    .spm_req_i         (spm_req_i),
+    .spm_rsp_o         (spm_rsp_o),
+    .inv_valid_i       (inv_valid_i),
+    .inv_ready_o       (inv_ready_o),
+    .inv_bank_i        (inv_bank_i),
+    .inv_addr_i        (inv_addr_i),
+    .inv_len_i         (inv_len_i),
+    .inv_ack_o         (inv_ack_o),
+    .inv_rej_o         (inv_rej_o),
+    .inv_rej_code_o    (inv_rej_code_o),
+    .spm_accepted_o    (spm_accepted_o),
+    .spm_terminal_o    (spm_terminal_o),
     .outstanding_o     (outstanding_o),
     .accepted_o        (accepted_o),
     .terminal_o        (terminal_o),
@@ -548,6 +572,11 @@ module tb_lsu_mslot
     profile_valid_i = 1'b0;
     profile_index_i = '0;
     profile_generation_i = '0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) spm_req_i[c] = '0;
+    inv_valid_i = '0;
+    inv_bank_i = '0;
+    inv_addr_i = '0;
+    inv_len_i = '0;
     cache_req_ready_i = '0;
     cache_rsp_valid_i = '0;
     for (int c = 0; c < CONTEXT_COUNT; c++) cache_rsp_i[c] = '0;

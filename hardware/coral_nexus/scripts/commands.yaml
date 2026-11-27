@@ -115,6 +115,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c027.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c028.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040b.py
+          - hardware/coral_nexus/verification/unit/w2/test_w2_c040c.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

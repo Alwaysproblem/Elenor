@@ -729,6 +729,15 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - 注册 W2 定向 runner 的 **3 项 pytest 通过**：7 个 Scala 场景、3 个行为 mutant，以及 Core/CoreAxi/CoreTlul 三个 elaboration。覆盖同拍操作数、其他算术/CSR 不变、非法 carrier 的真实 trap、背压不提前退休、park 与 C1 降级；C1 elaboration 仍有单元素 Vec 索引宽度提示，不称为零警告 lint。
 - 证据：`out/coral_nexus/C040b/final-RzqBkN/C040b-evidence.tar.gz`，SHA-256 `34849dfe42bf84204f442a192f8bc7111e2e363a190476470c6dad2ea7823b50`。含前后相同的源码摘要、ScalaTest XML、实际 mutant 断言和 elaboration 日志；作用域内 hooks 通过。
 
+### C040c 交接：Core 的 owner-tagged LSU
+
+- **已完成定向原生验证，仍非完整 Tile**：`externalScalarLsu` 是 elaboration 选项；Core/SCore 的标量访存经 `NexusScalarLsu` 导出 C031 request/completion，不再假设 DBus 下一拍响应。旧 Core wrapper 保持原路径；本卡的 G2 scalar 变体关闭 RVV/VME，legacy 数据总线闲置。
+- 每个 Context 的有界记录保留原始 native owner，完成按完整 Context/generation/op_seq/subop 匹配，写回交给原 RF/ROB，不按 PC 或 rd 猜 owner。外部请求目前按 Context 保守串行，不能据此声称 MSHR 吞吐或器件性能。trap 退休的反馈使用寄存状态，避免 ROB→writeback→ROB 组合环。
+- 实际 Core→C031 `lsu_mslot`→真实 `l1_bank`→原生 `RetirementPartitionBank` 的 C1/C2 用例通过：同 PC/rd 的 load/store 分属独立 Context；C1 有 21 个真实请求和 27 条原生退休，C2 为 42/54。Context 0 的首个请求被背压时，Context 1 仍完成；读回和 `+7` 的 GPR 结果逐一校验。owner 错配、credit 提前释放和不归还 credit 三个 mutant 均由运行失败检出。
+- 修复 `FLOAT_H` 写回丢失 NaN-boxing 的回归，与上游 F2 路径一致；独立 LSU RTL 用例验证两个 half 值和一个完整 32-bit 值，共 3 个结果。它是显式 completion 刺激，不冒充浮点算术或完整 Core 执行证明。
+- 注册 W2 runner 的原生阶段、helper 调用方和 C1/C2 production Core emission 成功。Python 汇总最初因生成 C header 的双空格误报；改为解析 `#define` 的值后，`check_evidence` 对同一份 XML/日志/头文件复核 PASS，未重复耗时仿真。原始失败日志与修复后的 grader 一并保留。
+- 证据：`out/coral_nexus/C040c/final-6Z3FXi/C040c-evidence.tar.gz`，SHA-256 `e6d57377a75c4ca4997805239e7632e0f0acab55dc6a0b2e2a3d38cc52509dba`。包含 22 份匹配原生运行前后摘要的输入快照、所有 mutant XML/日志、浮点加载检查和生成的 Core/参数头。C031 的第二 SPM requester/invalidation 接口随本卡作为后续共享 L1 的前置落地；MFE 迁移归 C040d。
+
 <a id="c041"></a>
 
 ## C041 — C1/C2 标量闭环与 CN-G2 门

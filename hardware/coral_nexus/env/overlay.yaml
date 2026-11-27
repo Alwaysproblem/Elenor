@@ -127,3 +127,27 @@ entries:
     src: hardware/coral_nexus/verification/unit/w2/W2_04_helper_issue_spec.scala
     dst: hdl/chisel/src/coralnpu/verification/w2/W2_04_helper_issue_spec.scala
     mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusScalarMemory.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusScalarMemory.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusScalarLsu.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusScalarLsu.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusScalarLsuParams.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusScalarLsuParams.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/NexusScalarCoreEmit.scala
+    dst: hdl/chisel/src/coralnpu/scalar/NexusScalarCoreEmit.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/unit/w2/W2_05_scalar_lsu_spec.scala
+    dst: hdl/chisel/src/coralnpu/verification/w2/W2_05_scalar_lsu_spec.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/unit/w2/W2_05_scalar_float_lsu_spec.scala
+    dst: hdl/chisel/src/coralnpu/verification/w2/W2_05_scalar_float_lsu_spec.scala
+    mode: add

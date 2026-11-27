@@ -1,11 +1,14 @@
 --- a/lsu_mslot.sv
 +++ b/lsu_mslot.sv
-@@ -541,7 +541,7 @@
-       // Launch presentation: bank engine free, oldest eligible SPM record.
-       bp_idx[c] = NONE;
-       if (b_act[c] == NONE && issue_enable_i && o_reg_spm[c] != NONE
--          && !fence_blocks(c, o_reg_spm[c]))
-+          && !fence_blocks(c, o_reg_spm[c]) && 1'b0) ;;
-         bp_idx[c] = o_reg_spm[c];
-       breq_valid[c] = (bp_idx[c] != NONE);
-       breq_txn[c] = (bp_idx[c] != NONE)
+@@ -609,9 +609,8 @@
+       // Scalar launch eligibility: the oldest SPM record that may launch
+       // (launch gate, no older queued fence). It still waits behind an older
+       // bank record and behind a port owned by the second requester.
+-      sl_elig[c] = issue_enable_i && (o_reg_spm[c] != NONE)
+-                   && !fence_blocks(c, o_reg_spm[c]);
+-      bp_idx[c] = (sl_elig[c] && (b_act[c] == NONE) && !spm_own[c]) ? o_reg_spm[c] : NONE;
++      sl_elig[c] = (o_reg_spm[c] != NONE);
++      bp_idx[c] = (sl_elig[c] && !spm_own[c]) ? o_reg_spm[c] : NONE;
+       // Port arbitration on a free port only: per-Context round robin
+       // between the eligible scalar launch and a presented second-requester
+       // access. spm_own holds a port that already accepted one of them.
