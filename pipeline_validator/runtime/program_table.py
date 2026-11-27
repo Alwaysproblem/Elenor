@@ -916,6 +916,13 @@ class ProgramResidencyManager:
     self._tile(tile_id)
     return img.epochs.get(tile_id, img.program_epoch)
 
+  def program_epoch(self, identity: ProgramIdentity, tile_id: int) -> int:
+    """Inspect a registered image's current epoch; this does not authorize execution."""
+    if type(tile_id) is not int or tile_id < 0:
+      raise ResidencyError("BAD_TILE_ID", repr(tile_id))
+    img = self._image_of(identity)
+    return img.epochs.get(tile_id, img.program_epoch)
+
   def slot_bitmap(self, tile_id: int) -> int:
     """Slots owned by any live record (PENDING_INSTALL / RESIDENT / INVALIDATING)."""
     self._tile(tile_id)

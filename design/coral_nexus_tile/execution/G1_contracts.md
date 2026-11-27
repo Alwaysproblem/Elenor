@@ -286,3 +286,20 @@ cn gate --stage G1 --out "$EVIDENCE/gate"
 - **`index_reservation` 升级**：`reserved_through: v4`、名单扩至 49（v3 全 48 + `TICKET_ROLLBACK`@48），`reserved_fingerprint` 更新为 49 名 sha256；`gen_protocol.py` 同步增加 `V4_RESERVED_COUNT/FINGERPRINT` 双不变量——前 48 不得回退到 v3 指纹、前 49 必须匹配 v4 指纹，消息总数恒为 49，无新消息加入。
 - **迁移与再封印**：`freeze_check.REQUIRED_INPUTS` 增列该 ABI；`verification/gates.py` 在 `C014 package` 之后插入 `("G1v5 scalar helper ABI", vsh.validate)` 于 C015 之前；contracts suite 新增 `test_scalar_helper_abi.py`（17 用例：全锚点回读、载体/operand/descriptor/coverage/fault 变异负例、owner request 交叉校验、索引冻结不变量）。联合 seal 经既有 `seal --bump` 升至 `protocol_seq=5`，SHA-256 为 `cc1a6703cd2378bea9d05d04fc1458034068a6b295d9823783501f7c6330c2bb`；v4 已按既有流程原样归档为 `PROTOCOL_FREEZE.v4.json`。
 - **验证计数（seal 落盘时）**：`cn unit --suite contracts` **1410 passed**（v4 时 1330，新增 scalar ABI 17 用例 + 包合同 scalar 覆盖用例）；G1 gate **8/8 PASS exit 0**。`pipeline_validator/tests` 672 passed / 1 skipped / 1 failed——该失败为 Kernel 侧构建产物 RECHECKED `INSTRUCTION_NOT_ALLOWED`（scalar image 内 0xf0028053 OP-FP），属 C038 kernel 修复项，非合同面回退。
+
+<a id="c040a-g1-reopen"></a>
+
+## C040a 版本化重开（seal v5 → v6；Task launch binding）
+
+用户批准在真实准入端点之前补齐 launch 合同。旧 v5 seal 原样保存在 `PROTOCOL_FREEZE.v5.json`；本节不代表 C040a RTL 或 C040 oneTile 已验收。
+
+- `TASK_COMMIT` 末尾追加 `l1_reserved_bytes`、`l1_stripe_bytes`，原字段偏移不变；这两个值来自编译后的 Frame layout，不是测试端点猜测的容量。消息从 9 增至 11 payload words。
+- `TASK_BIND_DESC`（CTRL/G2T，id=49）逐条传送不可变 launch descriptor：事务、Context 槽位及代、descriptor index、方向、binding id/generation/offset/bytes、读写权限、Frame offset 和传输字节数。每帧 13 payload words；`desc_index` 参与同事务同消息类型的去重，不能把第二个 descriptor 当作第一条的重放。
+- `TASK_BIND`（CTRL/G2T，id=50）携带完整 `program_id/version/package_hash/program_epoch`、`txn_id/ctx_slot/ctx_generation` 和 descriptor 数量。TaskKey 由已建立的 HOLD ticket 恢复，避免重复携带使帧超过既有 17-word transport 容量。该帧有 11 payload words。
+- Group 在 HOLD_READY 后发送 descriptor 集及 TASK_BIND；收到匹配且已穿越 P1 的 `ACK(TASK_BIND, ACCEPTED)` 才可发 FINAL。零 descriptor 仍须 BIND；缺 launch 注册、非法 descriptor 或 BIND FAULT 均先补偿，不得静默跳过。安装与绑定可并行，绑定成功不证明 PROGRAM_READY。
+- Frame base 由 Tile 自己的 Arena 放置决定；首取指入口使用 Loader 核对的已链接程序 text base。PROGRAM_READY 的本地 handle 不作为 Group 任填的启动地址；真实顶层仍须同时检查 accepted、Frame 就绪、READY 身份及取指 gate。
+- CTRL.G2T slab 从 104 B 增至 136 B；总帧最大值仍为 17×64 bit。旧消息编号 0–48 与四个 helper CSR 地址保持不变，Python/C/SV consumers 使用同一再生成布局。
+- C038 包的 freeze provenance 包含生成 header/layout 的摘要，因此重新生成 v6 后必须重建包并更新 T58 固定摘要；旧 C038/C039 归档保留，不能声称它们原来就是 v6 证据。
+- **协议面复验**：最终注册 W1 49 passed、contracts 1417 passed、G1 8/8 PASS；包/驻留消费者 39 passed。最后将 BIND 负例改为向实际 RTL 发送越界 descriptor，而不是改写返回 ACK；`test_w1_launch_binding.py` 再验 4 passed，观察到真实 BIND FAULT 和补偿，FINAL 从未发出。相关 pre-commit hooks 通过。这些结果不声称真实 Core 执行。
+- **最终 seal**：`protocol_seq=6`，SHA-256 `53c7d0aeff8418f20182d09946edb21f4c78fd96081651a23935e11191aa48d1`。重建 A/B 包的 package hash 分别为 `cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f`、`a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9`；ELF 摘要仍为 C038 attempt-002 的值。
+- **归档**：`out/coral_nexus/C040a/reopen-v6-OSmkTN/C040a-v6-evidence.tar.gz`，SHA-256 `24522a754a26a42ed6397c1b14e3da313df9524822bac826b473a6bba103469e`。保留最初失败及修正后的日志；最终绑定负例证据为 `bind-real/`，注册门结果为 `w1-final/`、`contracts-final/`、`g1-final/`。

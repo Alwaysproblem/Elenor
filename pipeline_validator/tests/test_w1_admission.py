@@ -18,7 +18,12 @@ from pipeline_validator.runtime.event_table import EventProtocolError, EventStat
 from pipeline_validator.runtime.fault_ring import FaultCode
 from pipeline_validator.runtime.reset_domain import ResetState
 from pipeline_validator.tests.test_runtime import POW_BINDINGS, prepare_group_source
-from pipeline_validator.tests.w1_lifecycle import ObservedNative, native_cases, start
+from pipeline_validator.tests.w1_lifecycle import (
+  ObservedNative,
+  assert_bound_before_final,
+  native_cases,
+  start,
+)
 from pipeline_validator.tile_group import TileGroup
 from pipeline_validator.workloads import PowWorkload
 
@@ -194,6 +199,7 @@ def admission_case(cancel: str | None, fail_hold: bool = False) -> dict:
       r.until(lambda: bool(p.messages("TASK_COMMIT_FINAL", sent=True)))
       (final,) = p.messages("TASK_COMMIT_FINAL", sent=True)
       assert final.fields["txn_id"] == hold.fields["txn_id"] and not ticket.accepted
+      assert_bound_before_final(p, final.fields["txn_id"], descs=1)
       p.set_t2g_ready("CTRL", False)
       g.trigger_fault(FaultCode.ADDRESS_FAULT, cycle=r.cycle)
       for _ in range(8):
@@ -229,6 +235,7 @@ def admission_case(cancel: str | None, fail_hold: bool = False) -> dict:
       r.finish()
       (commit,) = p.messages("TASK_COMMIT_FINAL", sent=True)
       assert commit.fields["txn_id"] in {m.fields["txn_id"] for m in p.messages("TASK_COMMIT", sent=True)}
+      assert_bound_before_final(p, commit.fields["txn_id"], descs=1)
       assert sum(m.fields["outcome"] == "HOLD_READY" for m in p.messages("ACK")) == 1
       assert p.messages("TASK_COMPLETION")[0].fields["status"] == "DONE"
     finals = {m.fields["txn_id"]: m.fields for m in p.messages("TASK_COMMIT_FINAL", sent=True)}
@@ -257,6 +264,8 @@ def admission_case(cancel: str | None, fail_hold: bool = False) -> dict:
       (done,) = p.messages("TASK_COMPLETION")
       assert done.fields["status"] == "DONE"
       assert done.fields["launch_generation"] > ticket.key.launch_generation
+      (commit,) = p.messages("TASK_COMMIT_FINAL", sent=True)
+      assert_bound_before_final(p, commit.fields["txn_id"], descs=1)
       result["recovery"] = p.summary()
     return result
   finally:
@@ -296,6 +305,8 @@ def concurrency_case(leases: int) -> dict:
       assert all(m.fields["ctx_slot"] == 1 for m in finals), "authored Context pin was ignored"
     completions = p.messages("TASK_COMPLETION")
     assert len(finals) == len(completions) == 2
+    for final in finals:
+      assert_bound_before_final(p, final.fields["txn_id"], descs=1)
     assert len({f.fields["dispatch_ordinal"] for f in finals}) == 2
     assert all(x.fields["status"] == "DONE" for x in completions)
     return {"max_reserved_r": peak_r, "wire": p.summary()}
@@ -317,6 +328,7 @@ def failed_final_case(cancel_first: bool) -> dict:
     )
     (ticket,) = g.admission.tickets.values()
     assert not ticket.accepted and run.pins == run.leases == 1
+    assert_bound_before_final(p, ticket.txn_id, descs=1)
     assert p.messages("ACK")[-1].fields["outcome"] == "FAULT"
     run.until(lambda: bool(p.messages("RETIRE", sent=True)))
     (grant,) = p.messages("RETIRE", sent=True)
@@ -356,6 +368,8 @@ def native_owner_case() -> dict:
     "dispatch_ordinal": 2,
   }
   owner = {**key, "txn_id": 11, "ctx_slot": 1, "ctx_generation": 9}
+  # v6 HOLD layout rides only on TASK_COMMIT requests; a zero stripe is not a legal layout.
+  hold_layout = {"l1_reserved_bytes": 2048, "l1_stripe_bytes": 64}
   cycle = 0
 
   def tick() -> None:
@@ -378,17 +392,16 @@ def native_owner_case() -> dict:
     p.send(BoundaryMessage("RUN_BEGIN", "CTRL", "G2T", {"run_generation": 5}))
     plan = {**key, "txn_id": owner["txn_id"], "pool_epoch": 0, "pool_version": 0}
     assert request("TASK_PLAN", plan).fields["outcome"] == "ACCEPTED"
-    assert request("TASK_COMMIT", {**owner, "pool_version": 0}).fields["outcome"] == "FAULT"
+    assert request("TASK_COMMIT", {**owner, "pool_version": 0, **hold_layout}).fields["outcome"] == "FAULT"
     # Replaying a partially failed HOLD, even with a fresh transaction number, cannot recycle it.
     for txn in (11, 12):
-      assert request("TASK_COMMIT", {**owner, "txn_id": txn, "pool_version": 0}).fields["outcome"] in (
-        "FAULT",
-        "STALE",
-      )
+      assert request("TASK_COMMIT", {**owner, "txn_id": txn, "pool_version": 0, **hold_layout}).fields[
+        "outcome"
+      ] in ("FAULT", "STALE")
     assert request("TICKET_ROLLBACK", owner).fields["outcome"] == "COMPENSATED"
     owner = {**owner, "txn_id": 13, "ctx_generation": 10}
     assert request("TASK_PLAN", {**plan, "txn_id": 13}).fields["outcome"] == "ACCEPTED"
-    assert request("TASK_COMMIT", {**owner, "pool_version": 0}).fields["outcome"] == "STALE"
+    assert request("TASK_COMMIT", {**owner, "pool_version": 0, **hold_layout}).fields["outcome"] == "STALE"
     for _ in range(12):
       tick()
     (stale_report,) = p.messages("RESOURCE_UPDATE")
@@ -401,10 +414,31 @@ def native_owner_case() -> dict:
     assert (
       request("TASK_PLAN", {**plan, "txn_id": 14, "pool_version": version}).fields["outcome"] == "ACCEPTED"
     )
-    assert request("TASK_COMMIT", {**owner, "pool_version": version}).fields["outcome"] == "HOLD_READY"
+    assert (
+      request("TASK_COMMIT", {**owner, "pool_version": version, **hold_layout}).fields["outcome"]
+      == "HOLD_READY"
+    )
     for kind in ("TICKET_ROLLBACK", "TASK_COMMIT_FINAL"):
       for changes in ({"ctx_slot": 0}, {"ctx_slot": 65}, {"ctx_generation": 8}, {"txn_id": 12}):
         assert request(kind, {**owner, **changes}).fields["outcome"] in ("FAULT", "STALE")
+    # v6: the ticket's launch binding is accepted before its FINAL, even with no descriptor. The
+    # identity is explicit and nonzero; every refusal below leaves the exact hold intact.
+    bind = {
+      "program_id": 7,
+      "version": 1,
+      "package_hash": bytes(range(1, 33)),
+      "program_epoch": 0,
+      "txn_id": owner["txn_id"],
+      "ctx_slot": owner["ctx_slot"],
+      "ctx_generation": owner["ctx_generation"],
+      "desc_count": 0,
+    }
+    assert request("TASK_COMMIT_FINAL", owner).fields["outcome"] == "FAULT"
+    assert request("TASK_BIND", {**bind, "desc_count": 1}).fields["outcome"] == "FAULT"
+    assert request("TASK_BIND", {**bind, "program_id": 0}).fields["outcome"] == "FAULT"
+    assert request("TASK_BIND", bind).fields["outcome"] == "ACCEPTED"
+    assert request("TASK_BIND", bind).fields["outcome"] == "ACCEPTED"  # identical replay
+    assert request("TASK_BIND", {**bind, "version": 2}).fields["outcome"] == "FAULT"
     assert not p.messages("RETIRE_READY") and not p.messages("TASK_COMPLETION")
     for _ in range(12):
       tick()
@@ -494,6 +528,7 @@ def full_ctrl_free_slot_case() -> dict:
     run.finish()
     (hold,) = p.messages("TASK_COMMIT", sent=True)
     assert hold.fields["ctx_slot"] == 1
+    assert_bound_before_final(p, hold.fields["txn_id"], descs=1)
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE"]
     return {"blocked_reason": reason, "wire": p.summary()}
   finally:
@@ -580,6 +615,8 @@ def pool_version_drift(event_first: bool) -> dict:
     assert not p.messages("CANCEL_TASK", sent=True) and not p.messages("RESET_PHASE_REQ", sent=True)
     finals = p.messages("TASK_COMMIT_FINAL", sent=True)
     assert len(finals) == 2 and all(m.fields["txn_id"] != old.txn_id for m in finals)
+    for final in finals:
+      assert_bound_before_final(p, final.fields["txn_id"], descs=1)
     assert [(m.fields["status"]) for m in p.messages("TASK_COMPLETION")] == ["DONE", "DONE"]
     return {"rejected_version": old.pool_version, "reported_version": reported, "wire": p.summary()}
   finally:

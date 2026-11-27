@@ -660,15 +660,15 @@ def test_analytic_group_reset_bumps_epoch_for_legacy_consumers():
   assert e["epoch"] == 1 and e["tile_states"] == {}
 
 # ---------------------------------------------------------------------------
-# REAL C038 attempt-002 images — deterministic rebuild + pinned release digests
+# REAL C038 images — deterministic v6 rebuild + pinned release digests
 # ---------------------------------------------------------------------------
 
 _H = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
-# Pinned C038 attempt-002 release digests (t58_cold_warm scenario). The cn package rebuild of
-# scalar_ctl_v1.yaml is byte-identical to the accepted evidence; the scenario still asserts it.
+# Pinned C040a v6 rebuild digests (t58_cold_warm scenario). The source and ELF bytes remain those
+# of C038 attempt-002; the package identity changes with generated-protocol provenance.
 _PINNED_PACKAGE_HASH = {
-  "A": "f062e954f3523106ec5fe8ee5729d37d419b1c68ed88d47f0aebea5e9d3f8bdc",
-  "B": "1cf65e4510afb7802601d7eba2495e3ccbc26e20a281a6f1cb14ba8b3ca4829d",
+  "A": "cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f",
+  "B": "a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9",
 }
 
 
@@ -719,7 +719,7 @@ def test_real_c038_attempt002_images_drive_residency(c038_package, c038_scenario
   """The two real sealed slot images install, serve real bytes, and invalidate correctly.
 
   Deterministic: the images are rebuilt by ``cn package`` into a tmpdir and must equal the
-  pinned attempt-002 package hashes.  Manager-side assertions are the scenario's expected
+  pinned v6 package hashes. Manager-side assertions are the scenario's expected
   values: 144-byte texts, 3 read chunks per cold install, bitmap 3 with both resident, bitmap
   0 after group reset.
   """

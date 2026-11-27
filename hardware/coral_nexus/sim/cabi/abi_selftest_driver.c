@@ -95,7 +95,7 @@ static void run_phase_checks(void* h) {
   check(bp_layout(sim, slabs2, 10) == CN_OK, "layout_repeatable_readonly");
   check(memcmp(slabs, slabs2, 10 * sizeof(struct CnSlotLayout)) == 0,
         "layout_idempotent");
-  check(slabs[0].len == 104u, "ctrl_g2t_slot_104b");
+  check(slabs[0].len == 136u, "ctrl_g2t_slot_136b");
   check(slabs[7].len == 136u, "memory_t2g_slot_136b");
 
   check(bp_tick(sim) == CN_ERR_STATE, "tick_without_drive_state");

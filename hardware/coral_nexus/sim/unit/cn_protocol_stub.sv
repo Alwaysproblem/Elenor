@@ -17,7 +17,7 @@
  *   T2G at reset release; `cfg_corrupt_t2g` flips payload word 0 bit 0; `cfg_glitch_payload`
  *   corrupts the post-edge G2T snapshot (ABI payload-stability check).
  *
- * Explicit unit lifecycle fixture (`cfg_lifecycle == 1`, C035 / W1-04; legacy fault flags
+ * Explicit unit lifecycle fixture (`cfg_lifecycle == 1`, C035 / W1-04, v6 C040a; legacy fault flags
  * are rejected in this mode by the C ABI). True finite state over TWO local context holds
  * (matching `CAPS_RESP.context_count = 2`) and a bounded 4-entry ticket table. The stub
  * NEVER models application numerical work and fabricates no data: a task is drained by
@@ -34,6 +34,9 @@
  *     root!=launch or duplicate live task_key under a different txn; same-txn replay re-ACKs).
  *   - TASK_COMMIT validates the PLAN transaction, Context generation and the live Tile
  *     pool version. Real reservations and releases change that version; PLAN never does.
+ *     v6: every fresh HOLD starts with an empty launch binding and captures l1_reserved_bytes
+ *     (the extent each TASK_BIND_DESC is checked against) and l1_stripe_bytes; a COMMIT replay
+ *     must repeat both unchanged to be the identical replay that re-ACKs HOLD_READY.
  *     On same-generation version drift, ACK(STALE) and a matching RESOURCE_UPDATE report
  *     the current pool/slot without a reservation. On HOLD_READY the report carries the
  *     post-reservation version and the newly allocated Arena. Only this positive outcome
@@ -42,8 +45,37 @@
  *     consumed arena gen) and then rejected with ACK(FAULT, wait_reason=0). A re-sent
  *     duplicate of the exact failed COMMIT re-ACKs FAULT; NO fresh txn may rebind the hold —
  *     the exact TICKET_ROLLBACK -> ACK(COMPENSATED) is the only release proof.
+ *   - TASK_BIND_DESC{txn, slot, gen, desc_index, dir_in, binding_id, binding_generation,
+ *     binding_offset, binding_bytes, readable, writable, frame_offset, bytes} (C040a v6
+ *     launch binding) -> no ACK of its own. A record names its ticket by the FULL hold
+ *     identity: unless ONE live non-faulted HELD ticket equals all of txn/slot/generation it
+ *     selects no ticket and changes nothing (a wrong-owner record never latches an error on,
+ *     or counts towards, another hold). The transport zero-fills omitted words, so a frame
+ *     that did not actually carry all three on the link names no ticket either. Records are
+ *     counted, never stored. An owner-matched record is a candidate only when the frame has
+ *     exactly the generated layout (header payload_words AND actual word count: a short frame
+ *     is never a smaller record) and is taken only as the NEXT contiguous desc_index (unique
+ *     by construction) of a hold whose binding is not closed yet, below the LT_DESC_MAX unit
+ *     storage bound. Its bool direction/permissions must permit the moved side (dir_in=1 reads
+ *     the external binding: readable; dir_in=0 writes it: writable), and both extents must
+ *     hold, each wraparound-safe with no other cap on bytes: frame_offset + bytes inside the
+ *     l1_reserved_bytes captured at HOLD, binding_offset + bytes inside the record's own
+ *     declared binding_bytes. Any other owner-matched record, a wrong-length one included,
+ *     latches the hold's bind error: the stream is then known malformed and no later count
+ *     can vouch for it.
+ *   - TASK_BIND{program identity, txn, slot, gen, desc_count} -> ACK(ACCEPTED | FAULT) only
+ *     (the sealed outcome set admits no WAIT, so a reset freeze does not park it: a binding
+ *     is no authorization and the hold stays compensable). Same full-identity ticket rule,
+ *     and the frame must carry exactly the generated layout (header payload_words AND actual
+ *     word count): a short one only FAULTs. ACCEPTED needs a well-formed identity (program_id,
+ *     version and the package hash all nonzero), no latched bind error and the EXACT accepted
+ *     record count (0 only for a launch that declares no descriptor). The accepted record is
+ *     immutable: a replay is harmless only when every identity word AND desc_count compare
+ *     equal (re-ACKs ACCEPTED); a rebind to another program or a changed count only FAULTs.
+ *     FINAL always requires the binding: a missing launch fails closed, it is never skipped.
  *   - TASK_COMMIT_FINAL{task_key, txn, slot, gen} -> strict full-width match against the
- *     live hold (txn==hold_txn, slot, generation). ACK(ACCEPTED); ticket drained-by-
+ *     the live hold (txn==hold_txn, slot, generation) AND the ACCEPTED launch binding
+ *     (never bound or bind error latched: ACK(FAULT)). ACK(ACCEPTED); ticket drained-by-
  *     definition. `cfg_input_released`: the input phase signal is emitted only AFTER the
  *     FINAL ACCEPT ACK actually FIRES, and RETIRE_READY waits until that PHASE_SIGNAL fired
  *     (no drain over an owed phase, C033). Without the flag RETIRE_READY is queued at FINAL
@@ -131,6 +163,14 @@ module cn_protocol_stub (
   localparam int LF_FIFO_DEPTH = 4; // CTRL/EVENT T2G response FIFOs
   localparam int LT_ENTRIES    = 4; // bounded admission ticket table
   localparam int LT_SLOTS      = 2; // local ctx holds; matches CAPS_RESP.context_count
+  // Unit storage bound of one hold's launch descriptor table (records are counted, never stored).
+  // A fixture limit on the record count/index ONLY: not a silicon descriptor capacity
+  // declaration, and no cap on a record's moved bytes.
+  localparam [31:0] LT_DESC_MAX = 32'd64;
+  // TASK_BIND payload geometry, derived from the generated field offsets: the program identity
+  // is the word range [PROGRAM_ID, TXN_ID); its package hash is [PACKAGE_HASH, PROGRAM_EPOCH).
+  localparam int LF_BIND_ID_WORDS   = CN_OFF_TASK_BIND_TXN_ID - CN_OFF_TASK_BIND_PROGRAM_ID;
+  localparam int LF_BIND_HASH_WORDS = CN_OFF_TASK_BIND_PROGRAM_EPOCH - CN_OFF_TASK_BIND_PACKAGE_HASH;
 
   localparam [2:0] LT_FREE       = 3'd0;
   localparam [2:0] LT_PLANNED    = 3'd1;
@@ -183,6 +223,16 @@ module cn_protocol_stub (
   reg        lt_phase_fired [0:LT_ENTRIES-1]; // PHASE_SIGNAL handshake completed
   reg        lt_rr_pending  [0:LT_ENTRIES-1]; // RETIRE_READY owed, gated on the fired phase
   reg        lt_rr_fired    [0:LT_ENTRIES-1]; // RETIRE_READY handshake completed (RETIRE gate)
+  // v6 launch binding (C040a), per ticket. Re-initialized at cold reset and PLAN (ticket slot
+  // reuse), the hold-scoped part again on every fresh HOLD. lt_bind_prog is the ACCEPTED
+  // record's program identity: TASK_BIND payload words [PROGRAM_ID, TXN_ID).
+  reg        lt_bound       [0:LT_ENTRIES-1]; // TASK_BIND ACCEPTED
+  reg [63:0] lt_bind_count  [0:LT_ENTRIES-1]; // desc_count of the ACCEPTED binding record
+  reg [63:0] lt_bind_prog   [0:LT_ENTRIES-1][0:LF_BIND_ID_WORDS-1]; // ^ identity words
+  reg [63:0] lt_l1_reserved [0:LT_ENTRIES-1]; // TASK_COMMIT.l1_reserved_bytes captured at HOLD
+  reg [63:0] lt_l1_stripe   [0:LT_ENTRIES-1]; // TASK_COMMIT.l1_stripe_bytes captured at HOLD
+  reg [63:0] lt_desc_next   [0:LT_ENTRIES-1]; // next contiguous desc_index == accepted records
+  reg        lt_bind_err    [0:LT_ENTRIES-1]; // malformed record latched: BIND can only FAULT
 
   reg [63:0] lf_arena_ctr;      // fresh per reservation; never reused across rollback/release
   reg [63:0] lf_pool_version;   // changes at physical reservation and release, not per request
@@ -206,6 +256,19 @@ module cn_protocol_stub (
   integer  lf_free;
   reg [63:0] p8;
   reg [63:0] lf_fired_word0;
+
+  // v6 launch binding (TASK_BIND_DESC / TASK_BIND): blocking decode temporaries, each assigned
+  // by the handling frame before use.
+  integer  lf_b; // ticket owning the frame's full hold identity (-1: none)
+  integer  lf_w; // program identity word cursor
+  reg [63:0] lf_b_txn, lf_b_slot, lf_b_gen; // frame's hold identity
+  reg [63:0] lf_b_dir, lf_b_rd, lf_b_wr;    // dir_in, readable, writable
+  reg [63:0] lf_b_foff, lf_b_bytes;         // Frame extent of one record
+  reg [63:0] lf_b_boff, lf_b_bbytes;       // external binding extent of one record
+  reg [63:0] lf_b_cnt;                     // TASK_BIND.desc_count
+  reg      lf_b_ok;   // record legal / bind acceptable
+  reg      lf_b_same; // BIND replay: record fully compared
+  reg      lf_b_hash; // BIND: package hash nonzero
 
   genvar ch;
   generate
@@ -271,6 +334,65 @@ module cn_protocol_stub (
           lf_free_ticket = i;
         end
       end
+    end
+  endfunction
+
+  // v6 launch binding: TASK_BIND_DESC / TASK_BIND carry no task_key; they name their ticket by
+  // the FULL hold identity (txn_id, ctx_slot, ctx_generation). Only a live non-faulted HELD
+  // ticket whose three values ALL equal the frame's is returned. Otherwise -1, also when more
+  // than one ticket would match: a wrong-owner frame selects no ticket and can mutate none.
+  function automatic integer lf_find_held(
+    input [63:0] txn,
+    input [63:0] slot,
+    input [63:0] gen
+  );
+    integer i;
+    integer n;
+    begin
+      lf_find_held = -1;
+      n = 0;
+      for (i = 0; i < LT_ENTRIES; i = i + 1) begin
+        if (lt_state[i] == LT_HELD && !lt_faulted[i] && lt_hold_txn[i] == txn &&
+            64'(lt_slot[i]) == slot && lt_gen[i] == gen) begin
+          lf_find_held = i;
+          n = n + 1;
+        end
+      end
+      if (n != 1) begin
+        lf_find_held = -1;
+      end
+    end
+  endfunction
+
+  // Actual word count of the G2T frame accepted on channel `ch`, header included. This is
+  // what was really on the link: the ABI transport zero-fills every omitted word.
+  function automatic int lf_link_words(input integer ch);
+    lf_link_words = 32'(g2t_words_flat[ch * 5 +: 5]);
+  endfunction
+
+  // True when that frame carries exactly the generated layout of `words` payload words: the
+  // header's payload_words AND the actual word count on the link must both agree, so a short
+  // frame is never read as a smaller valid message.
+  function automatic logic lf_full_frame(
+    input integer ch,
+    input [63:0] header_words,
+    input int words
+  );
+    lf_full_frame = (header_words == 64'(words)) &&
+                    (lf_link_words(ch) == CN_HEADER_WORDS + words);
+  endfunction
+
+  // Wraparound-safe extent proof on uint64: `offset + bytes <= limit` without ever forming a
+  // wrapping addition. `bytes <= limit` is proven BEFORE `limit - bytes` exists, so no huge
+  // offset or length can wrap into a legal extent.
+  function automatic logic lf_within(
+    input [63:0] bytes,
+    input [63:0] offset,
+    input [63:0] limit
+  );
+    lf_within = 1'b0;
+    if (bytes <= limit) begin
+      lf_within = (offset <= (limit - bytes));
     end
   endfunction
 
@@ -500,6 +622,15 @@ module cn_protocol_stub (
         lt_phase_fired[s]   <= 1'b0;
         lt_rr_pending[s]    <= 1'b0;
         lt_rr_fired[s]      <= 1'b0;
+        lt_l1_reserved[s]   <= 64'd0;
+        lt_l1_stripe[s]     <= 64'd0;
+        lt_bound[s]         <= 1'b0;
+        lt_bind_count[s]    <= 64'd0;
+        lt_desc_next[s]     <= 64'd0;
+        lt_bind_err[s]      <= 1'b0;
+        for (lf_w = 0; lf_w < LF_BIND_ID_WORDS; lf_w = lf_w + 1) begin
+          lt_bind_prog[s][lf_w] <= 64'd0;
+        end
       end
       lf_arena_ctr        <= 64'd0;
       lf_pool_version     <= 64'd0;
@@ -678,7 +809,9 @@ module cn_protocol_stub (
                in_msg_type[31:0] == CN_MSG_RETIRE ||
                in_msg_type[31:0] == CN_MSG_CANCEL_TASK ||
                in_msg_type[31:0] == CN_MSG_RUN_BEGIN ||
-               in_msg_type[31:0] == CN_MSG_RESET_PHASE_REQ)) begin
+               in_msg_type[31:0] == CN_MSG_RESET_PHASE_REQ ||
+               in_msg_type[31:0] == CN_MSG_TASK_BIND ||
+               in_msg_type[31:0] == CN_MSG_TASK_BIND_DESC)) begin
             // ---- explicit lifecycle endpoints (C035): strict stages, no echo frames ----
             case (in_msg_type[31:0])
               CN_MSG_TASK_PLAN: begin
@@ -714,6 +847,15 @@ module cn_protocol_stub (
                     lt_phase_fired[lf_free] <= 1'b0;
                     lt_rr_pending[lf_free]  <= 1'b0;
                     lt_rr_fired[lf_free]    <= 1'b0;
+                    lt_l1_reserved[lf_free] <= 64'd0;
+                    lt_l1_stripe[lf_free]   <= 64'd0;
+                    lt_bound[lf_free]       <= 1'b0;
+                    lt_bind_count[lf_free]  <= 64'd0;
+                    lt_desc_next[lf_free]   <= 64'd0;
+                    lt_bind_err[lf_free]    <= 1'b0;
+                    for (lf_w = 0; lf_w < LF_BIND_ID_WORDS; lf_w = lf_w + 1) begin
+                      lt_bind_prog[lf_free][lf_w] <= 64'd0;
+                    end
                     lf_ack(p5, CN_MSG_TASK_PLAN, CN_OUT_ACCEPTED, 64'd0);
                   end
                 end
@@ -749,6 +891,16 @@ module cn_protocol_stub (
                     lf_arena_ctr      <= lf_arena_ctr + 64'd1;
                     lf_pool_version   <= lf_pool_version + 64'd1;
                     live_ctx_gen[p6[5:0]] <= p7;
+                    // v6: the fresh hold starts with an empty launch binding and takes the
+                    // reservation it must answer for (never a later request value).
+                    lt_l1_reserved[lf_t] <=
+                      get_word(g2t_frame[c], 4 + CN_OFF_TASK_COMMIT_L1_RESERVED_BYTES);
+                    lt_l1_stripe[lf_t]   <=
+                      get_word(g2t_frame[c], 4 + CN_OFF_TASK_COMMIT_L1_STRIPE_BYTES);
+                    lt_bound[lf_t]       <= 1'b0;
+                    lt_bind_count[lf_t]  <= 64'd0;
+                    lt_desc_next[lf_t]   <= 64'd0;
+                    lt_bind_err[lf_t]    <= 1'b0;
                     if (lf_fail_armed && !lf_fail_done) begin
                       lf_fail_done <= 1'b1;
                       lt_faulted[lf_t] <= 1'b1;
@@ -767,14 +919,138 @@ module cn_protocol_stub (
                   // TICKET_ROLLBACK is the only release proof. No state changes.
                   lf_ack(p5, CN_MSG_TASK_COMMIT, CN_OUT_FAULT, 64'd0);
                 end else if (lt_state[lf_t] == LT_HELD) begin
+                  // v6: a replay must also repeat the reservation this hold actually took; a
+                  // different l1_reserved_bytes or l1_stripe_bytes is not the granted hold.
                   if (lt_hold_txn[lf_t] == p5 && p6 == 64'(lt_slot[lf_t]) &&
-                      p7 == lt_gen[lf_t] && p8 == lt_pool_ver[lf_t]) begin
+                      p7 == lt_gen[lf_t] && p8 == lt_pool_ver[lf_t] &&
+                      get_word(g2t_frame[c], 4 + CN_OFF_TASK_COMMIT_L1_RESERVED_BYTES) ==
+                      lt_l1_reserved[lf_t] &&
+                      get_word(g2t_frame[c], 4 + CN_OFF_TASK_COMMIT_L1_STRIPE_BYTES) ==
+                      lt_l1_stripe[lf_t]) begin
                     lf_ack(p5, CN_MSG_TASK_COMMIT, CN_OUT_HOLD_READY, 64'd0); // replay
                   end else begin
                     lf_ack(p5, CN_MSG_TASK_COMMIT, CN_OUT_FAULT, 64'd0);
                   end
                 end else begin
                   lf_ack(p5, CN_MSG_TASK_COMMIT, CN_OUT_FAULT, 64'd0);
+                end
+              end
+              CN_MSG_TASK_BIND_DESC: begin
+                // v6 launch binding, one record of a HELD hold; never ACKed alone. The record
+                // names its ticket by the full hold identity: unless ONE live non-faulted HELD
+                // ticket equals all of txn/slot/generation it selects no ticket and changes
+                // nothing, so a wrong-owner record can neither latch an error on nor count
+                // towards another hold (its owner's TASK_BIND then disagrees on desc_count).
+                lf_b_txn  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_TXN_ID);
+                lf_b_slot = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_CTX_SLOT);
+                lf_b_gen  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_CTX_GENERATION);
+                // The owner tuple must have actually been ON THE LINK: a frame too short to
+                // carry txn/slot/generation reads the missing words as 0 and could alias a
+                // generation-0 hold (legal after reset), only to poison it below. Such a frame
+                // names no ticket: dropped, nothing latched.
+                if (lf_link_words(c) >=
+                    CN_HEADER_WORDS + CN_OFF_TASK_BIND_DESC_CTX_GENERATION + 1) begin
+                  lf_b = lf_find_held(lf_b_txn, lf_b_slot, lf_b_gen);
+                end else begin
+                  lf_b = -1;
+                end
+                if (lf_b >= 0) begin
+                  // A record is only the full generated layout: the transport zero-fills a
+                  // short frame, which is never a smaller record, so a wrong-length
+                  // owner-matched frame is malformed. Records are counted, never stored: the
+                  // only legal index is the NEXT contiguous one (0, 1, 2, ...: unique by
+                  // construction) of a hold whose binding is not closed yet, below the unit
+                  // storage bound.
+                  lf_b_ok = lf_full_frame(c, in_pwords, CN_WORDS_TASK_BIND_DESC) &&
+                            !lt_bound[lf_b] && (lt_desc_next[lf_b] < LT_DESC_MAX) &&
+                            (get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_DESC_INDEX) ==
+                             lt_desc_next[lf_b]);
+                  // Direction and permissions are bools, and the moved side must be permitted
+                  // on the external binding: dir_in=1 reads it (readable), dir_in=0 writes it.
+                  lf_b_dir = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_DIR_IN);
+                  lf_b_rd  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_READABLE);
+                  lf_b_wr  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_WRITABLE);
+                  if (lf_b_dir > 64'd1 || lf_b_rd > 64'd1 || lf_b_wr > 64'd1 ||
+                      (lf_b_dir == 64'd1 ? lf_b_rd != 64'd1 : lf_b_wr != 64'd1)) begin
+                    lf_b_ok = 1'b0;
+                  end
+                  // Frame extent against the reservation THIS hold took, and external extent
+                  // against the record's own declared binding_bytes: the same wraparound-safe
+                  // proof for both, and no other cap on the moved bytes.
+                  lf_b_foff   = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_FRAME_OFFSET);
+                  lf_b_bytes  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_BYTES);
+                  lf_b_boff   = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_BINDING_OFFSET);
+                  lf_b_bbytes = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_BINDING_BYTES);
+                  if (!lf_within(lf_b_bytes, lf_b_foff, lt_l1_reserved[lf_b]) ||
+                      !lf_within(lf_b_bytes, lf_b_boff, lf_b_bbytes)) begin
+                    lf_b_ok = 1'b0;
+                  end
+                  if (lf_b_ok) begin
+                    lt_desc_next[lf_b] <= lt_desc_next[lf_b] + 64'd1;
+                  end else begin
+                    // Malformed owner-matched record: latch it. The stream is then known bad
+                    // and no later count can vouch for it (BIND and FINAL can only FAULT).
+                    lt_bind_err[lf_b] <= 1'b1;
+                  end
+                end
+              end
+              CN_MSG_TASK_BIND: begin
+                // v6 launch binding, close of one HELD hold: ACK(ACCEPTED | FAULT) only. The
+                // sealed outcome set of this stage admits no WAIT, so a reset freeze does not
+                // park it (a binding is no authorization; the hold stays compensable through
+                // TICKET_ROLLBACK). Same full-identity ticket rule, and only the full generated
+                // layout is a bind (a short frame is zero-filled by the transport). A refused
+                // bind changes nothing, so the hold stays HELD and compensable.
+                lf_b_txn  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_TXN_ID);
+                lf_b_slot = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_CTX_SLOT);
+                lf_b_gen  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_CTX_GENERATION);
+                lf_b_cnt  = get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_DESC_COUNT);
+                lf_b      = lf_find_held(lf_b_txn, lf_b_slot, lf_b_gen);
+                lf_b_ok   = 1'b0;
+                if (lf_b >= 0 && !lt_bind_err[lf_b] &&
+                    lf_full_frame(c, in_pwords, CN_WORDS_TASK_BIND)) begin
+                  if (lt_bound[lf_b]) begin
+                    // Immutable record: a replay is harmless only when EVERY identity word and
+                    // desc_count compare equal. Another program or a changed count rebinds
+                    // nothing (FAULT) and leaves the accepted record in force.
+                    lf_b_same = (lf_b_cnt == lt_bind_count[lf_b]);
+                    for (lf_w = 0; lf_w < LF_BIND_ID_WORDS; lf_w = lf_w + 1) begin
+                      if (get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_PROGRAM_ID + lf_w) !=
+                          lt_bind_prog[lf_b][lf_w]) begin
+                        lf_b_same = 1'b0;
+                      end
+                    end
+                    lf_b_ok = lf_b_same;
+                  end else begin
+                    // First bind: a well-formed identity (program_id, version and the WHOLE
+                    // package hash nonzero; the epoch may legitimately be 0) and the EXACT
+                    // number of contiguously accepted records. Protocol ledger only: nothing
+                    // here asserts residency or execution.
+                    lf_b_hash = 1'b0;
+                    for (lf_w = 0; lf_w < LF_BIND_HASH_WORDS; lf_w = lf_w + 1) begin
+                      if (get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_PACKAGE_HASH + lf_w) !=
+                          64'd0) begin
+                        lf_b_hash = 1'b1;
+                      end
+                    end
+                    lf_b_ok = lf_b_hash &&
+                              (get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_PROGRAM_ID) != 64'd0) &&
+                              (get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_VERSION) != 64'd0) &&
+                              (lf_b_cnt == lt_desc_next[lf_b]);
+                    if (lf_b_ok) begin
+                      for (lf_w = 0; lf_w < LF_BIND_ID_WORDS; lf_w = lf_w + 1) begin
+                        lt_bind_prog[lf_b][lf_w] <=
+                          get_word(g2t_frame[c], 4 + CN_OFF_TASK_BIND_PROGRAM_ID + lf_w);
+                      end
+                      lt_bind_count[lf_b] <= lf_b_cnt;
+                      lt_bound[lf_b]      <= 1'b1;
+                    end
+                  end
+                end
+                if (lf_b_ok) begin
+                  lf_ack(lf_b_txn, CN_MSG_TASK_BIND, CN_OUT_ACCEPTED, 64'd0);
+                end else begin
+                  lf_ack(lf_b_txn, CN_MSG_TASK_BIND, CN_OUT_FAULT, 64'd0);
                 end
               end
               CN_MSG_TASK_COMMIT_FINAL: begin
@@ -788,6 +1064,11 @@ module cn_protocol_stub (
                     // Full-width match: an old, aliased (slot 65 vs 1) or mismatched
                     // transaction must never authorize the hold.
                     lf_ack(p5, CN_MSG_TASK_COMMIT_FINAL, CN_OUT_STALE, 64'd0);
+                  end else if (!lt_bound[lf_t] || lt_bind_err[lf_t]) begin
+                    // v6: FINAL ALWAYS needs the ACCEPTED launch binding, with zero descriptors
+                    // too. Never bound, or a malformed record latched before/after the bind: the
+                    // missing launch fails closed here, it is never skipped. Still pre-FINAL.
+                    lf_ack(p5, CN_MSG_TASK_COMMIT_FINAL, CN_OUT_FAULT, 64'd0);
                   end else if (lf_fail_final_armed && !lf_fail_final_done) begin
                     // Valid grant crossed P1; the injected local installation fails AFTER
                     // the irrevocable authorization: same owner, FAULT (never success, no

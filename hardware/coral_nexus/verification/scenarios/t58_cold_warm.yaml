@@ -1,23 +1,23 @@
 schema: cn_program_scenario/v1
 name: t58_cold_warm
-# Paths are relative to --package-root: the C038 attempt-002 release or its byte-identical
-# rebuild (`cn package --binding kernels/bindings/scalar_ctl_v1.yaml`). `release` pins the
-# digests of that release; `slots` names the two package references.
+# Paths are relative to --package-root: rebuild the C038 scalar images using the v6 protocol
+# (`cn package --binding kernels/bindings/scalar_ctl_v1.yaml`). `release` pins the regenerated
+# provenance and package identities; executable image hashes remain those of C038 attempt-002.
 slot_freeze: slot_freeze.json
 slots:
   A:
     package: A/package.json
-    package_hash: f062e954f3523106ec5fe8ee5729d37d419b1c68ed88d47f0aebea5e9d3f8bdc
+    package_hash: cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f
     hbm_iova: 0x300000
   B:
     package: B/package.json
-    package_hash: 1cf65e4510afb7802601d7eba2495e3ccbc26e20a281a6f1cb14ba8b3ca4829d
+    package_hash: a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9
     hbm_iova: 0x301000
 launch_bindings:
   X: { base_iova: 0x100000, size_bytes: 32, permissions: r }
   Y: { base_iova: 0x200000, size_bytes: 32, permissions: w }
 release:
-  freeze_sha256: 4449aedc56d462cd76fc61617582799d1da3d2b9ecd0a57693f52199674d3075
+  freeze_sha256: d2f42e91817deebc9fe834f8f79da8acdf71895e31f23e30cbec070b4918130a
   image_sha256:
     A: a4df3790410228418027b44052cf0b64b4a4c7e3a05906eb4813256e6365d6a4
     B: e0db486e5fdd8011c213092226d41319b4803b24855938d5b371527dadd708c7

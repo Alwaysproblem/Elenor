@@ -324,11 +324,22 @@ def test_dropping_the_index_reservation_is_refused(pdir: Path, tmp_path: Path) -
 
 
 def test_a_message_appended_after_the_reserved_block_keeps_every_sealed_number(pdir: Path) -> None:
-  # the legal direction: one more message after PROGRAM_REGISTER moves no earlier id
+  # the legal direction: messages appended after PROGRAM_REGISTER move no earlier id
   before = gp.build_model(pdir)
   ids = {m["name"]: m["id"] for m in before["messages"]}
   assert ids["PROGRAM_REGISTER"] == 47 and ids["TICKET_ROLLBACK"] == 48
-  assert len(ids) == 49
+  assert ids["TASK_BIND_DESC"] == 49 and ids["TASK_BIND"] == 50
+  assert len(ids) == 51
+
+
+def test_the_v6_reservation_rejects_a_dropped_launch_binding(pdir: Path, tmp_path: Path) -> None:
+  def drop(doc: dict[str, Any]) -> None:
+    res = doc["index_reservation"]
+    res["reserved"] = res["reserved"][:49]  # a v6->v5 revert attempt on the reservation alone
+    res["reserved_fingerprint"] = gp.V4_RESERVED_FINGERPRINT
+
+  _mutate_schema(pdir, drop)
+  _fails(pdir, tmp_path, "the v6 seal numbered")
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -695,7 +706,10 @@ def _scenarios() -> dict[str, list[Case]]:
     }
     return wire.pack("ACK", values, seq)
 
-  commit = {**TASK_KEY, "txn_id": 9, "ctx_slot": 2, "ctx_generation": 5, "pool_version": 1}
+  commit = {
+    **TASK_KEY, "txn_id": 9, "ctx_slot": 2, "ctx_generation": 5, "pool_version": 1,
+    "l1_reserved_bytes": 2048, "l1_stripe_bytes": 64,
+  }  # fmt: skip
 
   def _commit(change: dict[str, int], seq: int) -> bytes:
     return wire.pack("TASK_COMMIT", {**commit, **change}, seq)
@@ -717,6 +731,29 @@ def _scenarios() -> dict[str, list[Case]]:
     (_port("ACK"), _ack("TICKET_ROLLBACK", "COMPENSATED", 2)),
     (_port("ACK"), _ack("TICKET_ROLLBACK", "COMPENSATED", 3)),
   ]
+  # v6 launch binding: descriptors of one txn are told apart by desc_index only, and TASK_BIND is its
+  # own stage that the ACK must reference before FINAL.
+  desc = {
+    "txn_id": 9, "ctx_slot": 2, "ctx_generation": 5, "dir_in": 1, "binding_id": 7,
+    "binding_generation": 1, "binding_offset": 0, "binding_bytes": 32, "readable": 1, "writable": 0,
+    "frame_offset": 0, "bytes": 32,
+  }  # fmt: skip
+  program = {"program_id": 1, "version": 1, "package_hash": bytes(range(32)), "program_epoch": 0}
+  bind = {**program, "txn_id": 9, "ctx_slot": 2, "ctx_generation": 5, "desc_count": 2}
+  binding: list[Case] = [
+    (_port("TASK_COMMIT"), wire.pack("TASK_COMMIT", commit, 0)),
+    (_port("ACK"), _ack("TASK_COMMIT", "HOLD_READY", 0)),
+    (_port("TASK_BIND_DESC"), wire.pack("TASK_BIND_DESC", {**desc, "desc_index": 0}, 1)),
+    (_port("TASK_BIND_DESC"), wire.pack("TASK_BIND_DESC", {**desc, "desc_index": 1, "dir_in": 0}, 2)),
+    (_port("TASK_BIND_DESC"), wire.pack("TASK_BIND_DESC", {**desc, "desc_index": 0}, 3)),
+    (_port("ACK"), _ack("TASK_BIND", "ACCEPTED", 1)),  # not issued yet
+    (_port("TASK_BIND"), wire.pack("TASK_BIND", bind, 4)),
+    (_port("ACK"), _ack("TASK_BIND", "ACCEPTED", 2)),
+    (
+      _port("TASK_BIND_DESC"),
+      wire.pack("TASK_BIND_DESC", {**desc, "desc_index": 1, "ctx_generation": 4}, 5),
+    ),
+  ]  # fmt: skip
   old_gen = {"ctx_generation": 4}
   retire = {**TASK_KEY, **old_gen, "drain_evidence_seq": 1}
   limit = wire.DEDUP_ENTRIES
@@ -733,7 +770,7 @@ def _scenarios() -> dict[str, list[Case]]:
     (_port("CANCEL_TASK"), wire.pack("CANCEL_TASK", {**TASK_KEY, **old_gen, "ctx_slot": 2}, 5)),
     (_port("RETIRE_READY"), wire.pack("RETIRE_READY", {**retire, "ctx_slot": 2}, 0)),
   ]  # fmt: skip
-  return {"handshake": handshake, "rollback": rollback, "flood": flood, "stale": stale}
+  return {"handshake": handshake, "rollback": rollback, "binding": binding, "flood": flood, "stale": stale}
 
 
 def test_scenario_outcomes_are_the_documented_ones() -> None:
@@ -744,6 +781,9 @@ def test_scenario_outcomes_are_the_documented_ones() -> None:
   assert [line.split()[0] for line in _python_lines(scenarios["rollback"])] == [
     "OK", "OK", "ACK_MISMATCH", "OK", "OK", "DUPLICATE_STAGE"
   ]
+  assert [line.split()[0] for line in _python_lines(scenarios["binding"])] == [
+    "OK", "OK", "OK", "OK", "DUPLICATE_STAGE", "ACK_MISMATCH", "OK", "OK", "STALE_GENERATION"
+  ]  # fmt: skip
   flood = [line.split()[0] for line in _python_lines(scenarios["flood"])]
   assert flood[: wire.DEDUP_ENTRIES] == ["OK"] * wire.DEDUP_ENTRIES and flood[-2:] == ["CAPACITY"] * 2
   assert [line.split()[0] for line in _python_lines(scenarios["stale"])] == [

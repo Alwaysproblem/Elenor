@@ -258,7 +258,8 @@ def test_wire_py_and_header_carry_the_same_bindings() -> None:
 def test_frozen_msg_type_indices_never_move() -> None:
   assert wire.MSG_INDEX["PROGRAM_REGISTER"] == 47
   assert wire.MSG_INDEX["TICKET_ROLLBACK"] == 48
-  assert len(wire.MSG_INDEX) == 49
+  assert wire.MSG_INDEX["TASK_BIND_DESC"] == 49 and wire.MSG_INDEX["TASK_BIND"] == 50
+  assert len(wire.MSG_INDEX) == 51
 
 
 def test_the_v4_reservation_rejects_a_reverted_reserved_list(tmp_path: Path) -> None:

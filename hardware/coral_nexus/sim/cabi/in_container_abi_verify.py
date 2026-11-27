@@ -4,8 +4,8 @@
 Runs inside `coral-nexus-builder:c002` against the real `libcn_cosim_stub.so` via `ctypes.CDLL`,
 mounting the repository root at `/repo:ro`:
 1. Verifies `bp_abi_info()` 128-hex hash and all 10 slot capacities against `cn_layout.json`
-   (`TASK_PLAN=96B`, `TASK_COMMIT=104B`, `PROGRAM_INSTALL_ACK=128B`, `MEM_REQ=136B`), plus
-   repeatable read-only `bp_layout` queries.
+   (`TASK_PLAN=96B`, `TASK_COMMIT=120B` in a 136B CTRL.G2T slot,
+   `PROGRAM_INSTALL_ACK=128B`, `MEM_REQ=136B`), plus repeatable read-only `bp_layout` queries.
 2. Drives full-width `wire.pack` messages through `RtlTileBackend(TilePort)` across all protocol
    channels (`CTRL`, `EVENT`, `PROGRAM`, `MEMORY`), decoding real SV-synthesized T2G responses via
    `BoundaryMessage.from_wire`, including a 136-byte `MEM_REQ` and 128-byte `PROGRAM_INSTALL_ACK`.
@@ -69,7 +69,7 @@ def run_all(repo_root: Path, so_path: Path, out_dir: Path) -> dict[str, object]:
     record(slots1 == slots2, "layout_repeatable_readonly")
     record(int(st_before.tick_count) == int(st_after.tick_count) == 0, "layout_mutates_no_state")
     by_link = {(str(s["channel"]), str(s["dir"])): int(s["len"]) for s in slots1}
-    record(by_link[("CTRL", "G2T")] == 104, "slot_ctrl_g2t_104b", str(by_link))
+    record(by_link[("CTRL", "G2T")] == 136, "slot_ctrl_g2t_136b", str(by_link))
     record(by_link[("CTRL", "T2G")] == 96, "slot_ctrl_t2g_96b")
     record(by_link[("EVENT", "G2T")] == 104, "slot_event_g2t_104b")
     record(by_link[("PROGRAM", "T2G")] == 128, "slot_program_t2g_128b")
@@ -226,6 +226,8 @@ def run_all(repo_root: Path, so_path: Path, out_dir: Path) -> dict[str, object]:
           "ctx_slot": 1,
           "ctx_generation": 5,
           "pool_version": 4,
+          "l1_reserved_bytes": 2048,
+          "l1_stripe_bytes": 64,
         },
       ),
       tp.BoundaryMessage(
@@ -326,7 +328,7 @@ def run_all(repo_root: Path, so_path: Path, out_dir: Path) -> dict[str, object]:
     )
     acks = {int(a.fields["txn_id"]): a.fields for a in by_type.get("ACK", [])}
     record(acks.get(101, {}).get("outcome") == "ACCEPTED", "ack_task_plan_96b_accepted")
-    record(acks.get(102, {}).get("outcome") == "HOLD_READY", "ack_task_commit_104b_hold_ready")
+    record(acks.get(102, {}).get("outcome") == "HOLD_READY", "ack_task_commit_120b_hold_ready")
     record(acks.get(103, {}).get("outcome") == "STALE", "ack_stale_ctx_gen_computed_by_sv_dut")
     record(
       by_type.get("POST_EVENT", [])[0].fields["local_event_id"] == 9,

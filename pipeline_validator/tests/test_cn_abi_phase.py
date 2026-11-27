@@ -3,10 +3,10 @@
 Executes BOTH:
 1. Real Python `wire.py` + `abi.py` + `RtlTileBackend(TilePort)` inside `coral-nexus-builder:c002`
    against `libcn_cosim_stub.so` (`in_container_abi_verify.py`):
-   - All 10 `(channel, dir)` slots match `cn_layout.json` `payload_words` (`CTRL.G2T=104B`,
+   - All 10 `(channel, dir)` slots match `cn_layout.json` `payload_words` (`CTRL.G2T=136B`,
      `PROGRAM.T2G=128B`, `MEMORY.T2G=136B`);
    - `bp_layout` is repeatable and read-only (zero functional state mutation);
-   - Full-width `wire.pack` messages (`TASK_PLAN` 96B, `TASK_COMMIT` 104B, `EVENT_NOTIFY` 104B,
+   - Full-width `wire.pack` messages (`TASK_PLAN` 96B, `TASK_COMMIT` 120B, `EVENT_NOTIFY` 104B,
      `PROGRAM_INSTALL` 96B, `PROGRAM_READ_RESP` 96B -> `PROGRAM_INSTALL_ACK` 128B, `MEM_RSP` 72B,
      and Tile-originated `MEM_REQ` 136B) round-trip through SV DUT pins and decode via `wire.unpack`;
    - Staged T2G output isolation (P2 output never leaks into same-tick P3 collect);
@@ -108,8 +108,8 @@ def test_slot_geometries_match_cn_layout_payload_words() -> None:
   slots = cn_abi.expected_slot_geometries()
   assert len(slots) == 10
   by_link = {(s["channel"], s["dir"]): s["len"] for s in slots}
-  # Must accommodate TASK_PLAN (96B), TASK_COMMIT (104B), PROGRAM_INSTALL_ACK (128B), MEM_REQ (136B)!
-  assert by_link[("CTRL", "G2T")] == 104
+  # Must accommodate TASK_PLAN (96B), TASK_BIND_DESC (136B), PROGRAM_INSTALL_ACK (128B), MEM_REQ (136B)!
+  assert by_link[("CTRL", "G2T")] == 136
   assert by_link[("CTRL", "T2G")] == 96
   assert by_link[("EVENT", "G2T")] == 104
   assert by_link[("EVENT", "T2G")] == 96
@@ -126,7 +126,7 @@ def test_in_container_python_wire_and_rtl_backend_roundtrip(
   required = {
     "layout_repeatable_readonly",
     "layout_mutates_no_state",
-    "slot_ctrl_g2t_104b",
+    "slot_ctrl_g2t_136b",
     "slot_program_t2g_128b",
     "slot_memory_t2g_136b",
     "missing_drive_returns_state_err",
@@ -145,7 +145,7 @@ def test_in_container_python_wire_and_rtl_backend_roundtrip(
     "send_does_not_tick_verilator",
     "t2g_136b_mem_req_decoded",
     "ack_task_plan_96b_accepted",
-    "ack_task_commit_104b_hold_ready",
+    "ack_task_commit_120b_hold_ready",
     "ack_stale_ctx_gen_computed_by_sv_dut",
     "event_channel_104b_to_96b_roundtrip",
     "program_install_digest32_roundtrip",
@@ -162,7 +162,7 @@ def test_c_driver_posedge_and_96b_task_plan_roundtrip(c_phase_stdout: str) -> No
   assert c_phase_stdout.count("CHECK FAIL") == 0
   assert c_phase_stdout.count("CHECK PASS posedge_exactly_one_per_tick") == 64
   assert "CHECK PASS layout_repeatable_readonly" in c_phase_stdout
-  assert "CHECK PASS ctrl_g2t_slot_104b" in c_phase_stdout
+  assert "CHECK PASS ctrl_g2t_slot_136b" in c_phase_stdout
   assert "CHECK PASS memory_t2g_slot_136b" in c_phase_stdout
   assert "CHECK PASS all_12_task_plans_acked_by_dut" in c_phase_stdout
   assert "CHECK PASS credit_conservation" in c_phase_stdout

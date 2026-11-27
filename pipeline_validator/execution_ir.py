@@ -62,7 +62,6 @@ class ExecIndexedMap:
   segment: int
 
 
-
 class ExecGroupActionOp(Enum):
   INIT_STREAM = "init.stream"
   DMA_PREFETCH = "dma.prefetch"
@@ -213,6 +212,7 @@ def _validate_host_call(call: ExecHostCall) -> None:
     raise ValueError("host call scopes must be non-empty strings")
   if len(scopes) != len(set(scopes)):
     raise ValueError("host call scopes must be unique")
+
 
 @dataclass(frozen=True)
 class ExecTransfer:
@@ -493,3 +493,68 @@ class ExecModel(FrozenRecord):
   context_pins: Mapping[str, int | None] = field(default_factory=FrozenMap)
   body: tuple[ExecDeviceOp, ...] = ()
   inputs: tuple[ExecGlobalInput, ...] = ()
+
+
+def launch_descriptors(role: ExecTileRoleBinding, *, logical_task_id: int = 0) -> list[dict[str, Any]]:
+  """Derive direct-MFE launch records; reject views that need a strided descriptor."""
+  tile = role.tile_program
+  if tile.layout is None:
+    raise ValueError(f"{tile.name}: missing Frame layout")
+  frames = {row.buffer_id: row.arena_offset for row in tile.layout.buffer_layouts}
+  formals = [f"formal:{i}" for i, formal in enumerate(tile.formals) if formal.space == "l2"]
+  if len(formals) != len(role.actuals):
+    raise ValueError(f"{tile.name}: L2 actual/formal mismatch")
+  handles = dict(zip(formals, role.actuals))
+
+  def byte_offset(view: ExecMemoryView, length: int) -> int:
+    rank = len(view.backing_dims)
+    if not (len(view.dims) == len(view.offsets) == len(view.strides) == rank):
+      raise ValueError(f"{tile.name}: inconsistent direct-move rank")
+    if any(stride != 1 for stride in view.strides) or view.element_bytes <= 0:
+      raise ValueError(f"{tile.name}: non-unit direct-move stride")
+    offsets = list(view.offsets)
+    if view.task_dim is not None:
+      if not 0 <= view.task_dim < rank:
+        raise ValueError(f"{tile.name}: invalid task dimension")
+      offsets[view.task_dim] += logical_task_id
+    start = 0
+    span = 1
+    elements = 1
+    pitch = 1
+    for backing, extent, offset in zip(reversed(view.backing_dims), reversed(view.dims), reversed(offsets)):
+      if extent < 0 or offset < 0 or offset + extent > backing:
+        raise ValueError(f"{tile.name}: direct-move view exceeds its backing")
+      start += offset * pitch
+      span += (extent - 1) * pitch
+      elements *= extent
+      pitch *= backing
+    if length < 0 or length > elements * view.element_bytes:
+      raise ValueError(f"{tile.name}: direct move exceeds view bytes")
+    if length and span != elements:
+      raise ValueError(f"{tile.name}: direct move requires a contiguous view")
+    return start * view.element_bytes
+
+  records: list[dict[str, Any]] = []
+  for inst in tile.insts:
+    if inst.op is not ExecTileOp.LAUNCH_MFE:
+      continue
+    desc = tile.descriptors[inst.args[0]]
+    move = desc.transfer
+    if move is None or desc.op not in ("load", "store"):
+      raise ValueError(f"{tile.name}: launch is not a direct MFE move")
+    local, external = (move.dst, move.src) if desc.op == "load" else (move.src, move.dst)
+    if local.space != "l1" or external.space != "l2":
+      raise ValueError(f"{tile.name}: launch requires L1/L2 views")
+    if local.base not in frames or external.base not in handles:
+      raise ValueError(f"{tile.name}: launch has an unbound view")
+    records.append(
+      {
+        "index": len(records),
+        "direction": "l2_to_frame" if desc.op == "load" else "frame_to_l2",
+        "handle": handles[external.base],
+        "bytes": move.bytes,
+        "frame_offset": frames[local.base] + byte_offset(local, move.bytes),
+        "slot_offset": byte_offset(external, move.bytes),
+      }
+    )
+  return records

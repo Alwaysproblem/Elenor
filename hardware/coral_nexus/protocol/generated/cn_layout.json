@@ -153,7 +153,9 @@
       "REGION_GRANT",
       "REGION_DONE",
       "PROGRAM_REGISTER",
-      "TICKET_ROLLBACK"
+      "TICKET_ROLLBACK",
+      "TASK_BIND_DESC",
+      "TASK_BIND"
     ]
   },
   "bitsets": {
@@ -418,7 +420,7 @@
       "dir_index": 0,
       "owner": "W2",
       "host_only": false,
-      "payload_words": 9,
+      "payload_words": 11,
       "fields": [
         {
           "name": "launch_generation",
@@ -496,6 +498,24 @@
           "name": "pool_version",
           "kind": "uint",
           "offset": 8,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "l1_reserved_bytes",
+          "kind": "uint",
+          "offset": 9,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "l1_stripe_bytes",
+          "kind": "uint",
+          "offset": 10,
           "words": 1,
           "limit": 0,
           "enum": null,
@@ -641,7 +661,7 @@
           "kind": "enum",
           "offset": 1,
           "words": 1,
-          "limit": 49,
+          "limit": 51,
           "enum": "msg_type",
           "optional": false
         },
@@ -3403,6 +3423,235 @@
       "stage": -1,
       "ack_for": -1,
       "establishes": false
+    },
+    {
+      "name": "TASK_BIND_DESC",
+      "id": 49,
+      "channel": "CTRL",
+      "channel_index": 0,
+      "dir": "G2T",
+      "dir_index": 0,
+      "owner": "W1",
+      "host_only": false,
+      "payload_words": 13,
+      "fields": [
+        {
+          "name": "txn_id",
+          "kind": "uint",
+          "offset": 0,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "ctx_slot",
+          "kind": "uint",
+          "offset": 1,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "ctx_generation",
+          "kind": "uint",
+          "offset": 2,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "desc_index",
+          "kind": "uint",
+          "offset": 3,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "dir_in",
+          "kind": "bool",
+          "offset": 4,
+          "words": 1,
+          "limit": 1,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "binding_id",
+          "kind": "uint",
+          "offset": 5,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "binding_generation",
+          "kind": "uint",
+          "offset": 6,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "binding_offset",
+          "kind": "uint",
+          "offset": 7,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "binding_bytes",
+          "kind": "uint",
+          "offset": 8,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "readable",
+          "kind": "bool",
+          "offset": 9,
+          "words": 1,
+          "limit": 1,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "writable",
+          "kind": "bool",
+          "offset": 10,
+          "words": 1,
+          "limit": 1,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "frame_offset",
+          "kind": "uint",
+          "offset": 11,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "bytes",
+          "kind": "uint",
+          "offset": 12,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        }
+      ],
+      "conditions": [],
+      "txn": 0,
+      "ctx_slot": 1,
+      "ctx_gen": 2,
+      "stage": 3,
+      "ack_for": -1,
+      "establishes": false
+    },
+    {
+      "name": "TASK_BIND",
+      "id": 50,
+      "channel": "CTRL",
+      "channel_index": 0,
+      "dir": "G2T",
+      "dir_index": 0,
+      "owner": "W1",
+      "host_only": false,
+      "payload_words": 11,
+      "fields": [
+        {
+          "name": "program_id",
+          "kind": "uint",
+          "offset": 0,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "version",
+          "kind": "uint",
+          "offset": 1,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "package_hash",
+          "kind": "digest",
+          "offset": 2,
+          "words": 4,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "program_epoch",
+          "kind": "uint",
+          "offset": 6,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "txn_id",
+          "kind": "uint",
+          "offset": 7,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "ctx_slot",
+          "kind": "uint",
+          "offset": 8,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "ctx_generation",
+          "kind": "uint",
+          "offset": 9,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        },
+        {
+          "name": "desc_count",
+          "kind": "uint",
+          "offset": 10,
+          "words": 1,
+          "limit": 0,
+          "enum": null,
+          "optional": false
+        }
+      ],
+      "conditions": [],
+      "txn": 7,
+      "ctx_slot": 8,
+      "ctx_gen": 9,
+      "stage": -1,
+      "ack_for": -1,
+      "establishes": false
     }
   ],
   "csr": [
@@ -3580,13 +3829,13 @@
     ]
   },
   "inputs": {
-    "cn_protocol_v1.yaml": "ab8d448063a126d798631dae6abe9ef72fe9d4a4ab22e80a41f196265f7d207c",
-    "wire_schema_v1.yaml": "d72b9fdb66a3eef894791d94bf28fbf486dc630de7222b7f1a952575e4970302",
+    "cn_protocol_v1.yaml": "cf413745d5186406bcec6c5091658381514cdb0f903a4f0285e3e01bbb519e5e",
+    "wire_schema_v1.yaml": "0afa42c4965093657a0cc41d3ed6f12267b9a4bdb88f9701ce02563c96139f56",
     "csr_name_map.yaml": "42ebcac2be23bb64109fdbba119374d8fd50ca49fc992112aa1425e4ba10550c",
     "upstream_csr_occupied.json": "81491cb41ed1813c871d1b6676d9eb361af2cb8a7bf6a696c8c7ba606eb92c8e",
     "channel_budgets.yaml": "959f786fcd42c5e61345270d6285dcdda3f46f406a31859077133b3b8afd3e1b",
     "lifetime_bounds.yaml": "90f825b1d58948279df7d8ec030d850a4ee73282ec2d831965e3d75def78f7a7",
-    "field_requests/w1.yaml": "d7db4f0f961f22988178f33a5a27c2e4af7a612d2cfeaba43d412e680e7c0f6b",
+    "field_requests/w1.yaml": "66dc57f7dfce4e3e85dbe6854365da1115f0730ff90216e05925b364d3cc388f",
     "field_requests/w2.yaml": "3a3a8e46ccf4495d0f8c55c62479a69fb7c47fbb63dacfffcf0d698302e7cd77",
     "field_requests/w3.yaml": "5120c67efe4659335ae798e1090343533afe13b976fbb64bc45acc5117da6787",
     "field_requests/w4.yaml": "92e41bc27e691d2c074c20220011db9a196f389636987381ca8f013f55f6902e",

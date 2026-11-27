@@ -114,6 +114,7 @@ dedup:
     MEM_REQ: slice_id
     MEM_RSP: slice_id
     TERMINAL_ACK: slice_id
+    TASK_BIND_DESC: desc_index
   rules:
     - id: DUP-01
       text: "HOLD and FINAL of one txn are different legal messages; txn_id alone is never a dedup hit."

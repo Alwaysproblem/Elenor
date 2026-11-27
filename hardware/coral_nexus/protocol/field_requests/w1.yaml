@@ -25,3 +25,50 @@ messages:
           { name: ctx_generation },
         ],
     }
+  # C040a (v6): the launch binding a real Tile needs before FINAL. Without it the Tile cannot size its
+  # hold, find the program it runs or resolve a helper descriptor to a live external binding.
+  - {
+      message: TASK_COMMIT,
+      direction: G2T,
+      from: implementation/W1_Boundary_Cosimulation_Plan.md,
+      key: task_key,
+      why: "the HOLD request carries the L1 Arena reservation the Tile must take (W1 design 4.2: TASK_COMMIT names the L1 requirement)",
+      fields_needed: [{ name: l1_reserved_bytes }, { name: l1_stripe_bytes }],
+    }
+  - {
+      message: TASK_BIND_DESC,
+      new: true,
+      channel: CTRL,
+      dir: G2T,
+      from: implementation/W1_Boundary_Cosimulation_Plan.md,
+      key: task_key,
+      why: "one immutable launch descriptor of a held Task (W1 design 4.2: descriptor reference on the commit path); sent between HOLD_READY and TASK_BIND, never ACKed alone",
+      fields_needed:
+        [
+          { name: txn_id },
+          { name: ctx_slot },
+          { name: ctx_generation },
+          { name: desc_index },
+          { name: binding_id },
+          { name: binding_generation },
+          { name: frame_offset },
+          { name: bytes },
+        ],
+    }
+  - {
+      message: TASK_BIND,
+      new: true,
+      channel: CTRL,
+      dir: G2T,
+      from: implementation/W1_Boundary_Cosimulation_Plan.md,
+      key: task_key,
+      why: "closes the launch binding (program identity + descriptor count, W1 design 4.2: program reference); ACK(TASK_BIND, ACCEPTED|FAULT) precedes FINAL, so a refused binding is still compensated",
+      fields_needed:
+        [
+          { name: program_id },
+          { name: txn_id },
+          { name: ctx_slot },
+          { name: ctx_generation },
+          { name: desc_count },
+        ],
+    }

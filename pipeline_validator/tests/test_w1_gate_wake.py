@@ -29,10 +29,10 @@ from __future__ import annotations
 import json
 import sys
 from contextlib import ExitStack
-from pathlib import Path
-import pytest
-
 from dataclasses import replace
+from pathlib import Path
+
+import pytest
 
 from pipeline_validator.config import GroupSchedulerConfig, HardwareConfig, SimConfig
 from pipeline_validator.cosim import BoundaryMessage, ChannelCreditLedger, TileProtocolStub, abi, wire
@@ -41,7 +41,14 @@ from pipeline_validator.execution_ir import ExecTileGroupTask
 from pipeline_validator.profiles import ProfileReconfigDesc, SourceRef
 from pipeline_validator.runtime.group_port import GroupPortAdapter
 from pipeline_validator.tests.test_runtime import POW_BINDINGS, prepare_group_source
-from pipeline_validator.tests.w1_lifecycle import ObservedNative, native_cases, reader_module, start
+from pipeline_validator.tests.w1_lifecycle import (
+  ObservedNative,
+  assert_bound_before_final,
+  native_cases,
+  reader_module,
+  register_launches,
+  start,
+)
 from pipeline_validator.tile_group import TileGroup
 from pipeline_validator.workloads import PowWorkload
 
@@ -282,6 +289,7 @@ def test_rapid_gate_flips_coalesce_to_one_retry_and_coalesce_gate_notify_under_b
   group = TileGroup(hw, fidelity=sim.fidelity, context_count=sim.context_count, boundary_ports={0: port0})
   artifact = prepare_group_source(group, reader_module(1, 1, 1, False, None), sim=sim)
   assert isinstance(artifact.entry, ExecTileGroupTask)
+  register_launches(group, artifact.entry)  # explicit unit launch contract for the external Tile
   # Drain RUN_BEGIN from begin_launch so port0 CTRL credit starts full.
   port0.step(0)
   assert port0.outbox_ready("CTRL")
@@ -533,6 +541,7 @@ def native_gate_wake_case() -> dict:
     assert len(p.messages("TASK_PLAN", sent=True)) == 1
     assert len(p.messages("TASK_COMMIT_FINAL", sent=True)) == 1
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE"]
+    assert_bound_before_final(p, p.messages("TASK_COMMIT_FINAL", sent=True)[0].fields["txn_id"], descs=1)
     return {
       "dispatch_probes": dispatch_probes,
       "gate_wake": g.gate_wake.snapshot(),
@@ -575,6 +584,7 @@ def native_task_gate_park_case() -> dict:
     assert g.admission.stats["gate_wake_events"] == 1
     assert len(p.messages("TASK_PLAN", sent=True)) == 1
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE"]
+    assert_bound_before_final(p, p.messages("TASK_COMMIT_FINAL", sent=True)[0].fields["txn_id"], descs=0)
     assert [m.fields for m in p.messages("GATE_NOTIFY", sent=True)] == [
       {"level": "l1", "state": "closed", "profile_generation": 0},
       {"level": "l1", "state": "open", "profile_generation": 0},
@@ -654,6 +664,7 @@ def native_hold_after_plan_gate_wake_case() -> dict:
     assert len(p.messages("TASK_COMMIT", sent=True)) == 1
     assert len(p.messages("TASK_COMMIT_FINAL", sent=True)) == 1
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE"]
+    assert_bound_before_final(p, p.messages("TASK_COMMIT_FINAL", sent=True)[0].fields["txn_id"], descs=1)
     hold_wake_summary = {
       "acquire_probes": acquire_probes,
       "admission_stats": dict(g.admission.stats),
@@ -752,6 +763,8 @@ def native_hold_after_plan_gate_wake_case() -> dict:
     ]
     assert len(holds_for_parked_txn) == 1
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE", "DONE"]
+    for final in p.messages("TASK_COMMIT_FINAL", sent=True):
+      assert_bound_before_final(p, final.fields["txn_id"], descs=1)
     retire_live_summary = {
       "grid1_holds_while_closed": holds_while_closed,
       "grid1_holds_after_open": len(holds_for_parked_txn),

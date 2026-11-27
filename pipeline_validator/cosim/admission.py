@@ -8,7 +8,11 @@ frames by default.
 
 External Tiles (``group.boundary_ports`` ids only) run a bounded multi-ticket
 FSM over C017 CTRL: ``PLAN -> PARENT_PREP -> HOLD_REQ -> HOLD_ACKED ->
-FINAL_COMMIT -> ACCEPTED``. Keyed ``TICKET_ROLLBACK`` compensates pre-FINAL
+BINDING -> BIND_ACKED -> FINAL_COMMIT -> ACCEPTED``. The v6 launch binding
+(``TASK_BIND_DESC`` per immutable descriptor, then ``TASK_BIND`` with the sealed
+program identity) is delivered between HOLD_READY and FINAL; FINAL is issued
+only after the Tile's ACK(``TASK_BIND``, ACCEPTED), so a refused binding is
+still compensated pre-FINAL. Keyed ``TICKET_ROLLBACK`` compensates pre-FINAL
 failures of a planned transaction. A stale pool snapshot grants no
 hold. Re-plan only after compensation and a newer version from the Tile;
 the Group never guesses the version or advances the Task generation. Use
@@ -35,16 +39,20 @@ from __future__ import annotations
 
 import enum
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ..execution_ir import TaskIdentity
+from ..execution_ir import TaskIdentity, launch_descriptors
+from ..immutable import FrozenMap
 from ..memory.allocator import (
   AdmissionFailure,
   AdmissionFailureKind,
+  AllocationHandle,
   MemoryInvariantError,
 )
 from ..runtime.event_table import EventProtocolError
+from ..runtime.program_table import ProgramIdentity, ResidencyError
 from . import wire
 from .tile_port import BoundaryMessage, TaskKey, wire_message_seq
 
@@ -58,6 +66,7 @@ _LEGAL_OUTCOMES: dict[str, frozenset[str]] = {
   "TASK_PLAN": frozenset({"ACCEPTED", "WAIT", "FAULT"}),
   "TASK_COMMIT": frozenset({"HOLD_READY", "WAIT", "FAULT", "STALE"}),
   "TASK_COMMIT_FINAL": frozenset({"ACCEPTED", "WAIT", "FAULT"}),
+  "TASK_BIND": frozenset({"ACCEPTED", "FAULT"}),
   "TICKET_ROLLBACK": frozenset({"COMPENSATED", "FAULT", "STALE"}),
 }
 
@@ -72,12 +81,20 @@ class AdmissionState(enum.Enum):
   PLAN = "plan"  # TASK_PLAN outstanding; zero side effects anywhere
   PARENT_PREP = "parent_prep"  # plan ACKed; parent pins/R/participant acquired, hold pending
   HOLD_REQ = "hold_req"  # TASK_COMMIT outstanding (Tile hold may be establishing)
-  HOLD_ACKED = "hold_acked"  # Tile confirmed the local hold; FINAL pending
+  HOLD_ACKED = "hold_acked"  # Tile confirmed the local hold; launch binding pending
+  BINDING = "binding"  # TASK_BIND_DESC / TASK_BIND frames still owed (v6 launch binding)
+  BIND_ACKED = "bind_acked"  # TASK_BIND ACCEPTED; FINAL pending
   FINAL_COMMIT = "final_commit"  # TASK_COMMIT_FINAL issued (irreversible cutline)
   ACCEPTED = "accepted"  # FINAL ACKed ACCEPTED; execution may begin
   COMPENSATE = "compensate"  # parent unwound; TICKET_ROLLBACK owed/outstanding, slot held for ACK
   COMPENSATED = "compensated"  # exact release proof collected; ticket closed
   CANCELLING = "cancelling"  # post-FINAL: CANCEL_TASK/drain; only a real terminal closes
+
+
+@dataclass(frozen=True)
+class _LaunchRegistration:
+  identity: ProgramIdentity
+  descriptors: tuple[Mapping[str, Any], ...]
 
 
 @dataclass
@@ -107,8 +124,13 @@ class AdmissionTicket:
   # Installation failed after irrevocable authorization: may drain a failure,
   # but never announce Task acceptance or DONE.
   final_fault_acknowledged: bool = False
-  # C036: event-driven L1 gate park epoch when HOLD is held back in PARENT_PREP.
   wait_gate_epoch: int | None = None
+  # v6 launch binding: TASK_BIND_DESC records sent after HOLD_READY (C040a).
+  # None until HOLD_READY computes them.
+  bind_descs: tuple[dict[str, int], ...] | None = None
+  bind_sent: int = 0  # descriptor frames already on the link
+  bind_program: dict[str, int | bytes] = field(default_factory=dict)
+  memory_bindings: dict[int, AllocationHandle] = field(default_factory=dict)
 
   @property
   def can_retire(self) -> bool:
@@ -121,12 +143,7 @@ class AdmissionCoordinator:
   """Group-side admission owner for one ``TileGroup`` (Python + external paths)."""
 
   def __init__(
-    self,
-    group: TileGroup,
-    context_count: int,
-    *,
-    pool_epoch: int = 0,
-    pool_version: int = 0,
+    self, group: TileGroup, context_count: int, *, pool_epoch: int = 0, pool_version: int = 0
   ) -> None:
     if isinstance(context_count, bool) or not isinstance(context_count, int) or context_count < 1:
       raise ValueError("context_count must be a positive int")
@@ -155,6 +172,10 @@ class AdmissionCoordinator:
     self._l1_closed = True
     self._l1_gate_parked_epoch: int | None = None
     self._l1_gate_parked_route_seq: int = -1
+    # v6 launch registry: (dispatch binding_id, role_id) -> registered launch record. An
+    # external Task with no registered launch is a configuration fault, never
+    # a silent default.
+    self._launches: dict[tuple[str, int], _LaunchRegistration] = {}
     self.stats: dict[str, int] = {
       "tickets_accepted": 0,
       "tickets_wait_closed": 0,
@@ -173,6 +194,8 @@ class AdmissionCoordinator:
       "hold_gate_wake_events": 0,
       "hold_gate_suppressed_ticks": 0,
       "candidate_scans": 0,
+      "bind_descs_sent": 0,
+      "binds_issued": 0,
     }
 
   # ---- candidate selection (migrated from TileGroup._step_task_admission) ----
@@ -370,9 +393,7 @@ class AdmissionCoordinator:
 
   # ---- external boundary path ------------------------------------------
 
-  def _start_external(
-    self, route: _GridRoute, task: TaskIdentity, tile_id: int, cycle: int
-  ) -> bool:
+  def _start_external(self, route: _GridRoute, task: TaskIdentity, tile_id: int, cycle: int) -> bool:
     """Take ONE new external commit decision; False means a pure finite wait."""
     group = self.group
     port = group.boundary_ports.get(tile_id)
@@ -451,6 +472,8 @@ class AdmissionCoordinator:
             if not self._acquire_parent(ticket, cycle):
               continue  # wait-closed or faulted; the ticket is gone
           if port.outbox_ready("CTRL"):
+            layout = ticket.route.binding.tile_program.layout
+            assert layout is not None  # checked when the Grid Route was registered
             self._send_ctrl(
               ticket,
               "TASK_COMMIT",
@@ -459,11 +482,57 @@ class AdmissionCoordinator:
                 "ctx_slot": ticket.ctx_slot,
                 "ctx_generation": ticket.ctx_generation,
                 "pool_version": ticket.pool_version,
+                "l1_reserved_bytes": layout.reserved_bytes,
+                "l1_stripe_bytes": layout.stripe_bytes,
               },
               cycle,
             )
             ticket.state = AdmissionState.HOLD_REQ
       elif ticket.state is AdmissionState.HOLD_ACKED:
+        if ticket.bind_descs is None:
+          self._build_launch_binding(ticket, cycle)
+        if ticket.bind_descs is None:
+          continue  # compensation owns a failed binding
+        port = self._port_or_fail(ticket)
+        while ticket.bind_sent < len(ticket.bind_descs) and port.outbox_ready("CTRL"):
+          self._send_ctrl(
+            ticket,
+            "TASK_BIND_DESC",
+            {
+              "txn_id": ticket.txn_id,
+              "ctx_slot": ticket.ctx_slot,
+              "ctx_generation": ticket.ctx_generation,
+              **ticket.bind_descs[ticket.bind_sent],
+            },
+            cycle,
+            keyed=False,
+          )
+          ticket.bind_sent += 1
+          self.stats["bind_descs_sent"] += 1
+        if ticket.bind_sent == len(ticket.bind_descs) and port.outbox_ready("CTRL"):
+          self._send_ctrl(
+            ticket,
+            "TASK_BIND",
+            {
+              **ticket.bind_program,
+              "txn_id": ticket.txn_id,
+              "ctx_slot": ticket.ctx_slot,
+              "ctx_generation": ticket.ctx_generation,
+              "desc_count": len(ticket.bind_descs),
+            },
+            cycle,
+            keyed=False,
+          )
+          ticket.state = AdmissionState.BINDING
+          self.stats["binds_issued"] += 1
+      elif ticket.state is AdmissionState.BIND_ACKED:
+        launch = self._launches[(ticket.route.request.binding_id, ticket.route.binding.role_id)]
+        if (
+          self.group.program_table.program_epoch(launch.identity, ticket.tile_id)
+          != ticket.bind_program["program_epoch"]
+        ):
+          self._begin_compensation(ticket, cycle, fault_reason="program epoch changed before FINAL")
+          continue
         # FINAL is the one irreversible authorization: at most one per Tile per
         # Tick, even when several holds pile up behind CTRL credit.
         if ticket.tile_id in finals_authorized:
@@ -513,9 +582,7 @@ class AdmissionCoordinator:
         return
       raise AdmissionProtocolError(f"tile {tile_id}: ACK for unissued transaction {txn_id} ({ack_for})")
     if ticket.tile_id != tile_id:
-      raise AdmissionProtocolError(
-        f"tile {tile_id}: ACK for txn {txn_id} owned by tile {ticket.tile_id}"
-      )
+      raise AdmissionProtocolError(f"tile {tile_id}: ACK for txn {txn_id} owned by tile {ticket.tile_id}")
     stage_seq = ticket.stage_seq.get(ack_for)
     if stage_seq is None:
       raise AdmissionProtocolError(
@@ -597,9 +664,7 @@ class AdmissionCoordinator:
           ticket.accepted = True  # first resolution only; the drain owns the outcome
         elif outcome == "FAULT":
           ticket.final_fault_acknowledged = True
-          self._fault(
-            ticket.route, f"tile {tile_id}: TASK_COMMIT_FINAL FAULT for txn {txn_id}", cycle
-          )
+          self._fault(ticket.route, f"tile {tile_id}: TASK_COMMIT_FINAL FAULT for txn {txn_id}", cycle)
           self.stats["tickets_faulted"] += 1
         return  # WAIT (or a latched echo) leaves the drain waiting on the terminal
       if ticket.state is not AdmissionState.FINAL_COMMIT:
@@ -617,11 +682,21 @@ class AdmissionCoordinator:
         ticket.state = AdmissionState.CANCELLING
         if outcome == "FAULT":
           ticket.final_fault_acknowledged = True
-          self._fault(
-            ticket.route, f"tile {tile_id}: TASK_COMMIT_FINAL FAULT for txn {txn_id}", cycle
-          )
+          self._fault(ticket.route, f"tile {tile_id}: TASK_COMMIT_FINAL FAULT for txn {txn_id}", cycle)
           self.stats["tickets_faulted"] += 1
         self._send_cancel_if_owed(ticket, cycle)
+      return
+
+    if ack_for == "TASK_BIND":
+      if ticket.state is AdmissionState.BINDING:
+        if outcome == "ACCEPTED":
+          ticket.state = AdmissionState.BIND_ACKED
+        else:  # FAULT: still pre-FINAL; compensate through the exact proof
+          self._begin_compensation(
+            ticket, cycle, fault_reason=f"tile {tile_id}: TASK_BIND FAULT for txn {txn_id}"
+          )
+      else:  # late response under compensation/cancel: the rollback owns the release
+        self.stats["acks_stale"] += 1
       return
 
     # ack_for == "TICKET_ROLLBACK"; state must be COMPENSATE here.
@@ -713,9 +788,7 @@ class AdmissionCoordinator:
     group._task_leases.setdefault(lease_key, set()).add(task)
     try:
       group.event_table.acquire_participant(
-        route.event_id,
-        owner=group.scheduler.event_owner(seq),
-        generation=seq.context_launch_generation,
+        route.event_id, owner=group.scheduler.event_owner(seq), generation=seq.context_launch_generation
       )
     except EventProtocolError as exc:
       held = group._task_leases.get(lease_key)
@@ -791,7 +864,13 @@ class AdmissionCoordinator:
       # accepted PLAN leaves native metadata that must be rolled back; a pure
       # WAIT/FAULT leaves nothing and closes locally).
       return
-    if ticket.state in (AdmissionState.PARENT_PREP, AdmissionState.HOLD_REQ, AdmissionState.HOLD_ACKED):
+    if ticket.state in (
+      AdmissionState.PARENT_PREP,
+      AdmissionState.HOLD_REQ,
+      AdmissionState.HOLD_ACKED,
+      AdmissionState.BINDING,
+      AdmissionState.BIND_ACKED,
+    ):
       # Pre-FINAL with the PLAN already wire-accepted: unwind the parent now,
       # send the keyed rollback and hold the control slot through the exact
       # COMPENSATED proof; the logical root fault follows the proof.
@@ -821,7 +900,7 @@ class AdmissionCoordinator:
           ticket.route.event_id,
           owner=self.group.scheduler.event_owner(seq),
           generation=seq.context_launch_generation,
-            cycle=cycle,
+          cycle=cycle,
         )
       except EventProtocolError as exc:
         raise AdmissionProtocolError(f"txn {ticket.txn_id}: participant release rejected: {exc}") from exc
@@ -882,8 +961,10 @@ class AdmissionCoordinator:
   def _finish_compensation(self, ticket: AdmissionTicket, cycle: int) -> None:
     """ACK(COMPENSATED) collected: the exact Tile-side release proof."""
     if (
-      ticket.resolved.get("TASK_COMMIT") == "STALE" and ticket.pool_report is None
-      and not ticket.cancel_requested and not ticket.route.sequencer.faulted
+      ticket.resolved.get("TASK_COMMIT") == "STALE"
+      and ticket.pool_report is None
+      and not ticket.cancel_requested
+      and not ticket.route.sequencer.faulted
     ):
       return  # parent refs are free; retain the control record until a fresh version is known
     ticket.state = AdmissionState.COMPENSATED
@@ -950,25 +1031,125 @@ class AdmissionCoordinator:
     # CANCEL_TASK carries the task key and context, no txn id (C017); no ACK is
     # required or trusted -- success arrives only via TASK_COMPLETION.
     self._send_ctrl(
-      ticket,
-      "CANCEL_TASK",
-      {"ctx_slot": ticket.ctx_slot, "ctx_generation": ticket.ctx_generation},
-      cycle,
+      ticket, "CANCEL_TASK", {"ctx_slot": ticket.ctx_slot, "ctx_generation": ticket.ctx_generation}, cycle
     )
 
   def _send_ctrl(
-    self, ticket: AdmissionTicket, message_type: str, fields: dict[str, int], cycle: int
+    self,
+    ticket: AdmissionTicket,
+    message_type: str,
+    fields: Mapping[str, int | bytes],
+    cycle: int,
+    *,
+    keyed: bool = True,
   ) -> bytes:
     msg = BoundaryMessage(
       message_type=message_type,
       channel="CTRL",
       direction="G2T",
-      fields={**ticket.key.to_wire_fields(), **fields},
+      fields={**(ticket.key.to_wire_fields() if keyed else {}), **fields},
     )
     blob = self._port_or_fail(ticket).send(msg)
     ticket.stage_seq[message_type] = wire_message_seq(blob)
     self._trace(ticket, f"admission_{message_type.lower()}", cycle)
     return blob
+
+  # ---- v6 launch binding ---------------------------------------------------
+
+  def register_launch(
+    self,
+    binding_id: str,
+    *,
+    role_id: int,
+    identity: ProgramIdentity,
+    descriptors: tuple[Mapping[str, Any], ...] = (),
+  ) -> None:
+    """Bind a dispatch role to registered image identity and immutable launch metadata.
+
+    Package callers supply Loader-verified metadata. Unit endpoints supply explicit
+    fixture images, never a compiled-program hash disguised as a package hash.
+    """
+    if (
+      not binding_id or type(role_id) is not int or role_id < 0 or not isinstance(identity, ProgramIdentity)
+    ):
+      raise ValueError("launch requires a dispatch binding id, role id and ProgramIdentity")
+    self.group.program_table.program_epoch(identity, 0)  # verifies registration, not residency
+    frozen = tuple(FrozenMap(dict(entry)) for entry in descriptors)
+    required = {"index", "direction", "handle", "bytes", "slot_offset", "frame_offset"}
+    for index, entry in enumerate(frozen):
+      if set(entry) != required or type(entry["index"]) is not int or entry["index"] != index:
+        raise ValueError("launch descriptors require consecutive, fully specified indices")
+      if entry["direction"] not in ("l2_to_frame", "frame_to_l2"):
+        raise ValueError("invalid launch descriptor direction")
+      if not isinstance(entry["handle"], str) or not entry["handle"]:
+        raise ValueError("invalid launch descriptor handle")
+      for name in ("bytes", "slot_offset", "frame_offset"):
+        if type(entry[name]) is not int or not 0 <= entry[name] <= wire.MASK64:
+          raise ValueError(f"invalid launch descriptor {name}")
+    registration = _LaunchRegistration(identity, frozen)
+    key = (binding_id, role_id)
+    prior = self._launches.get(key)
+    if prior is not None and prior != registration:
+      raise ValueError(f"launch binding {binding_id!r} cannot be rebound")
+    self._launches[key] = registration
+
+  def _build_launch_binding(self, ticket: AdmissionTicket, cycle: int) -> None:
+    """Resolve descriptors against the live, pinned Group allocations before sending any."""
+    route = ticket.route
+    launch = self._launches.get((route.request.binding_id, route.binding.role_id))
+    try:
+      if launch is None:
+        raise ValueError(f"dispatch binding {route.request.binding_id!r} has no registered launch")
+      template = launch_descriptors(route.binding)
+      if tuple(template) != launch.descriptors:
+        raise ValueError("launch descriptors disagree with the compiled control plane")
+      entries = launch_descriptors(route.binding, logical_task_id=ticket.task.task_id)
+      epoch = self.group.program_table.program_epoch(launch.identity, ticket.tile_id)
+      layout = route.binding.tile_program.layout
+      assert layout is not None
+      records: list[dict[str, int]] = []
+      bindings: dict[int, AllocationHandle] = {}
+      ids: dict[str, int] = {}
+      for entry in entries:
+        slot = entry["handle"]
+        key = (route.sequencer.context_launch_generation, slot)
+        allocation = self.group._l2_handles.get(key)
+        if allocation is None or slot not in route.binding.actuals:
+          raise ValueError(f"launch references an unavailable L2 view {slot!r}")
+        permissions = self.group.l2_sram.permissions(allocation)
+        readable = slot in route.binding.read_actuals and "r" in permissions
+        writable = slot in route.binding.write_actuals and "w" in permissions
+        incoming = entry["direction"] == "l2_to_frame"
+        if not (readable if incoming else writable):
+          raise ValueError(f"launch access is not permitted for {slot!r}")
+        offset, size = entry["slot_offset"], entry["bytes"]
+        frame_offset = entry["frame_offset"]
+        if offset > allocation.size_bytes or size > allocation.size_bytes - offset:
+          raise ValueError("launch exceeds live L2 binding")
+        if frame_offset > layout.reserved_bytes or size > layout.reserved_bytes - frame_offset:
+          raise ValueError("launch exceeds Frame reservation")
+        self.group.l2_sram.resolve_segments(allocation, offset, size)
+        bid = ids.setdefault(slot, len(ids) + 1)
+        bindings[bid] = allocation
+        records.append(
+          {
+            "desc_index": entry["index"],
+            "dir_in": int(incoming),
+            "binding_id": bid,
+            "binding_generation": allocation.generation,
+            "binding_offset": offset,
+            "binding_bytes": allocation.size_bytes,
+            "readable": int(readable),
+            "writable": int(writable),
+            "frame_offset": frame_offset,
+            "bytes": size,
+          }
+        )
+      ticket.memory_bindings = bindings
+      ticket.bind_program = {**launch.identity.wire_fields(), "program_epoch": epoch}
+      ticket.bind_descs = tuple(records)
+    except (KeyError, ValueError, MemoryInvariantError, ResidencyError) as exc:
+      self._begin_compensation(ticket, cycle, fault_reason=f"launch binding rejected: {exc}")
 
   def _trace(self, ticket: AdmissionTicket, event: str, cycle: int) -> None:
     tracer = self.group.tracer

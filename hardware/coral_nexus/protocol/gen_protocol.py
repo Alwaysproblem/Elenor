@@ -61,6 +61,9 @@ V3_RESERVED_FINGERPRINT = "aeeefc19e3a165b0522baf269476516bd6b538f7b813278df048a
 # at index 48), so the list cannot shrink back below the v4 pin either.
 V4_RESERVED_COUNT = 49
 V4_RESERVED_FINGERPRINT = "31b5810c181d519fdd7127736029eea5fcc958c1d64e0a268e54fa7c17dd65eb"
+# The v6 identity (C040a launch binding re-open): v4 order plus TASK_BIND_DESC@49 and TASK_BIND@50.
+V6_RESERVED_COUNT = 51
+V6_RESERVED_FINGERPRINT = "e6279c237b02fe5f2cbb2f22ec34ed246bc513f5ba67f2f5c6da1275dc299204"
 _INPUTS = (
   "cn_protocol_v1.yaml",
   SCHEMA_FILE,
@@ -244,6 +247,18 @@ def _build(data: dict[str, Any], errors: list[str]) -> dict[str, Any]:
       errors.append(
         "index_reservation: the first 49 entries no longer match the v4 identity held by the "
         "generator; a v4 msg_type number never moves"
+      )
+  if len(reserved) < V6_RESERVED_COUNT:
+    errors.append(
+      f"index_reservation: {len(reserved)} entries is shorter than the {V6_RESERVED_COUNT} messages "
+      "the v6 seal numbered; dropping entries and re-fingerprinting cannot renumber v6"
+    )
+  else:
+    head = hashlib.sha256("\n".join(reserved[:V6_RESERVED_COUNT]).encode()).hexdigest()
+    if head != V6_RESERVED_FINGERPRINT:
+      errors.append(
+        "index_reservation: the first 51 entries no longer match the v6 identity held by the "
+        "generator; a v6 msg_type number never moves"
       )
   for i, want in enumerate(reserved):
     got = order[i] if i < len(order) else None

@@ -510,7 +510,9 @@ Package production neither installs an image nor executes a full Tile.
 
 ## C039 program installation
 
-Use the corrected C038 `attempt-002` package directory or reproduce it with the C038 build command above.
+Rebuild with the C038 command above using the current protocol inputs. The v5 `attempt-002` archive
+remains historical evidence; a v6 rebuild changes package provenance and therefore package hashes,
+even when the executable bytes are unchanged. Use the matching release pins in the T58 scenario.
 To exercise only host preparation and inspect the upload addresses and text digests:
 
 ```bash
@@ -525,6 +527,24 @@ region. The package hash identifies a fixed image; the install ACK measures the 
 instead (the two slot packages have different identities but identical instruction bytes).
 The CLI exits after preparation. The W5 co-simulation uses `prepare_programs` **in process** so
 PROGRAM pulls read the uploaded bytes in that same HBM instance. No HBM traffic belongs in `cn package`.
+
+## C040a v6 launch binding
+
+External admission requires an explicit `group.admission.register_launch(binding_id, role_id=...,
+identity=..., descriptors=...)` after the image is registered in `group.program_table`. The identity is the loaded
+package identity, not `ExecTileProgram.program_hash`. The descriptors are the Loader-verified package
+launch table; admission also compares it with `execution_ir.launch_descriptors(role)`.
+
+HOLD carries the compiled Frame reservation and stripe size. After HOLD_READY, Group resolves the
+descriptor bindings against live L2 allocations (real size, generation and permissions), sends
+TASK_BIND_DESC records and then TASK_BIND. FINAL waits for the matching accepted BIND receipt,
+including for zero descriptors. A missing or rejected binding follows pre-FINAL compensation.
+Descriptor binding IDs are task-local and resolve through the ticket's `memory_bindings`; they
+are not raw addresses or recycled allocation names.
+
+The updated unit endpoint remains a protocol fixture, not a Coral Core or instruction oracle.
+Its BIND ACK neither installs code nor grants fetch authorization. C040a RTL and C040e oneTile
+acceptance must be recorded separately from this protocol reopen.
 
 ## Offline seeds (C004)
 

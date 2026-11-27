@@ -61,7 +61,9 @@ enum cn_msg_type {
   CN_MSG_REGION_DONE = 46,
   CN_MSG_PROGRAM_REGISTER = 47,
   CN_MSG_TICKET_ROLLBACK = 48,
-  CN_MSG_COUNT = 49
+  CN_MSG_TASK_BIND_DESC = 49,
+  CN_MSG_TASK_BIND = 50,
+  CN_MSG_COUNT = 51
 };
 
 enum cn_error {
@@ -218,6 +220,8 @@ enum cn_enum_msg_type {
   CN_MSG_TYPE_REGION_DONE = 46,
   CN_MSG_TYPE_PROGRAM_REGISTER = 47,
   CN_MSG_TYPE_TICKET_ROLLBACK = 48,
+  CN_MSG_TYPE_TASK_BIND_DESC = 49,
+  CN_MSG_TYPE_TASK_BIND = 50,
 };
 
 typedef struct {
@@ -297,8 +301,10 @@ typedef struct {
   uint64_t ctx_slot;
   uint64_t ctx_generation;
   uint64_t pool_version;
+  uint64_t l1_reserved_bytes;
+  uint64_t l1_stripe_bytes;
 } cn_task_commit_t;
-_Static_assert(sizeof(cn_task_commit_t) == 72, "TASK_COMMIT size");
+_Static_assert(sizeof(cn_task_commit_t) == 88, "TASK_COMMIT size");
 _Static_assert(offsetof(cn_task_commit_t, launch_generation) == 0, "TASK_COMMIT.launch_generation offset");
 _Static_assert(offsetof(cn_task_commit_t, root_launch_generation) == 8, "TASK_COMMIT.root_launch_generation offset");
 _Static_assert(offsetof(cn_task_commit_t, dispatch_ordinal) == 16, "TASK_COMMIT.dispatch_ordinal offset");
@@ -308,6 +314,8 @@ _Static_assert(offsetof(cn_task_commit_t, txn_id) == 40, "TASK_COMMIT.txn_id off
 _Static_assert(offsetof(cn_task_commit_t, ctx_slot) == 48, "TASK_COMMIT.ctx_slot offset");
 _Static_assert(offsetof(cn_task_commit_t, ctx_generation) == 56, "TASK_COMMIT.ctx_generation offset");
 _Static_assert(offsetof(cn_task_commit_t, pool_version) == 64, "TASK_COMMIT.pool_version offset");
+_Static_assert(offsetof(cn_task_commit_t, l1_reserved_bytes) == 72, "TASK_COMMIT.l1_reserved_bytes offset");
+_Static_assert(offsetof(cn_task_commit_t, l1_stripe_bytes) == 80, "TASK_COMMIT.l1_stripe_bytes offset");
 typedef struct {
   uint64_t launch_generation;
   uint64_t root_launch_generation;
@@ -872,6 +880,54 @@ _Static_assert(offsetof(cn_ticket_rollback_t, context_handle) == 32, "TICKET_ROL
 _Static_assert(offsetof(cn_ticket_rollback_t, txn_id) == 40, "TICKET_ROLLBACK.txn_id offset");
 _Static_assert(offsetof(cn_ticket_rollback_t, ctx_slot) == 48, "TICKET_ROLLBACK.ctx_slot offset");
 _Static_assert(offsetof(cn_ticket_rollback_t, ctx_generation) == 56, "TICKET_ROLLBACK.ctx_generation offset");
+typedef struct {
+  uint64_t txn_id;
+  uint64_t ctx_slot;
+  uint64_t ctx_generation;
+  uint64_t desc_index;
+  uint64_t dir_in;
+  uint64_t binding_id;
+  uint64_t binding_generation;
+  uint64_t binding_offset;
+  uint64_t binding_bytes;
+  uint64_t readable;
+  uint64_t writable;
+  uint64_t frame_offset;
+  uint64_t bytes;
+} cn_task_bind_desc_t;
+_Static_assert(sizeof(cn_task_bind_desc_t) == 104, "TASK_BIND_DESC size");
+_Static_assert(offsetof(cn_task_bind_desc_t, txn_id) == 0, "TASK_BIND_DESC.txn_id offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, ctx_slot) == 8, "TASK_BIND_DESC.ctx_slot offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, ctx_generation) == 16, "TASK_BIND_DESC.ctx_generation offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, desc_index) == 24, "TASK_BIND_DESC.desc_index offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, dir_in) == 32, "TASK_BIND_DESC.dir_in offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, binding_id) == 40, "TASK_BIND_DESC.binding_id offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, binding_generation) == 48, "TASK_BIND_DESC.binding_generation offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, binding_offset) == 56, "TASK_BIND_DESC.binding_offset offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, binding_bytes) == 64, "TASK_BIND_DESC.binding_bytes offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, readable) == 72, "TASK_BIND_DESC.readable offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, writable) == 80, "TASK_BIND_DESC.writable offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, frame_offset) == 88, "TASK_BIND_DESC.frame_offset offset");
+_Static_assert(offsetof(cn_task_bind_desc_t, bytes) == 96, "TASK_BIND_DESC.bytes offset");
+typedef struct {
+  uint64_t program_id;
+  uint64_t version;
+  uint64_t package_hash[4];
+  uint64_t program_epoch;
+  uint64_t txn_id;
+  uint64_t ctx_slot;
+  uint64_t ctx_generation;
+  uint64_t desc_count;
+} cn_task_bind_t;
+_Static_assert(sizeof(cn_task_bind_t) == 88, "TASK_BIND size");
+_Static_assert(offsetof(cn_task_bind_t, program_id) == 0, "TASK_BIND.program_id offset");
+_Static_assert(offsetof(cn_task_bind_t, version) == 8, "TASK_BIND.version offset");
+_Static_assert(offsetof(cn_task_bind_t, package_hash) == 16, "TASK_BIND.package_hash offset");
+_Static_assert(offsetof(cn_task_bind_t, program_epoch) == 48, "TASK_BIND.program_epoch offset");
+_Static_assert(offsetof(cn_task_bind_t, txn_id) == 56, "TASK_BIND.txn_id offset");
+_Static_assert(offsetof(cn_task_bind_t, ctx_slot) == 64, "TASK_BIND.ctx_slot offset");
+_Static_assert(offsetof(cn_task_bind_t, ctx_generation) == 72, "TASK_BIND.ctx_generation offset");
+_Static_assert(offsetof(cn_task_bind_t, desc_count) == 80, "TASK_BIND.desc_count offset");
 
 static const cn_field_t cn_fields_query_caps[] = {
   {"txn_id", CN_KIND_UINT, 0, 1, 0ull},
@@ -917,6 +973,8 @@ static const cn_field_t cn_fields_task_commit[] = {
   {"ctx_slot", CN_KIND_UINT, 6, 1, 0ull},
   {"ctx_generation", CN_KIND_UINT, 7, 1, 0ull},
   {"pool_version", CN_KIND_UINT, 8, 1, 0ull},
+  {"l1_reserved_bytes", CN_KIND_UINT, 9, 1, 0ull},
+  {"l1_stripe_bytes", CN_KIND_UINT, 10, 1, 0ull},
 };
 static const cn_cond_t cn_conds_task_commit[] = {
   {0, 1, 0, 0},
@@ -936,7 +994,7 @@ static const cn_cond_t cn_conds_task_commit_final[] = {
 };
 static const cn_field_t cn_fields_ack[] = {
   {"txn_id", CN_KIND_UINT, 0, 1, 0ull},
-  {"ack_for_message_type", CN_KIND_ENUM, 1, 1, 49ull},
+  {"ack_for_message_type", CN_KIND_ENUM, 1, 1, 51ull},
   {"op_seq", CN_KIND_UINT, 2, 1, 0ull},
   {"outcome", CN_KIND_ENUM, 3, 1, 6ull},
   {"wait_reason", CN_KIND_ENUM, 4, 1, 6ull},
@@ -1357,13 +1415,44 @@ static const cn_field_t cn_fields_ticket_rollback[] = {
 static const cn_cond_t cn_conds_ticket_rollback[] = {
   {0, 1, 0, 0},
 };
+static const cn_field_t cn_fields_task_bind_desc[] = {
+  {"txn_id", CN_KIND_UINT, 0, 1, 0ull},
+  {"ctx_slot", CN_KIND_UINT, 1, 1, 0ull},
+  {"ctx_generation", CN_KIND_UINT, 2, 1, 0ull},
+  {"desc_index", CN_KIND_UINT, 3, 1, 0ull},
+  {"dir_in", CN_KIND_BOOL, 4, 1, 1ull},
+  {"binding_id", CN_KIND_UINT, 5, 1, 0ull},
+  {"binding_generation", CN_KIND_UINT, 6, 1, 0ull},
+  {"binding_offset", CN_KIND_UINT, 7, 1, 0ull},
+  {"binding_bytes", CN_KIND_UINT, 8, 1, 0ull},
+  {"readable", CN_KIND_BOOL, 9, 1, 1ull},
+  {"writable", CN_KIND_BOOL, 10, 1, 1ull},
+  {"frame_offset", CN_KIND_UINT, 11, 1, 0ull},
+  {"bytes", CN_KIND_UINT, 12, 1, 0ull},
+};
+static const cn_cond_t cn_conds_task_bind_desc[] = {
+  {0, 0, 0, 0},
+};
+static const cn_field_t cn_fields_task_bind[] = {
+  {"program_id", CN_KIND_UINT, 0, 1, 0ull},
+  {"version", CN_KIND_UINT, 1, 1, 0ull},
+  {"package_hash", CN_KIND_DIGEST, 2, 4, 0ull},
+  {"program_epoch", CN_KIND_UINT, 6, 1, 0ull},
+  {"txn_id", CN_KIND_UINT, 7, 1, 0ull},
+  {"ctx_slot", CN_KIND_UINT, 8, 1, 0ull},
+  {"ctx_generation", CN_KIND_UINT, 9, 1, 0ull},
+  {"desc_count", CN_KIND_UINT, 10, 1, 0ull},
+};
+static const cn_cond_t cn_conds_task_bind[] = {
+  {0, 0, 0, 0},
+};
 
 static const cn_msg_t cn_msgs[CN_MSG_COUNT] = {
   {"QUERY_CAPS", 0, 0, 0, 1, 1, 0, 0, -1, -1, -1, -1, 0, cn_fields_query_caps, cn_conds_query_caps},
   {"CAPS_RESP", 0, 1, 0, 4, 4, 0, 0, -1, -1, -1, -1, 0, cn_fields_caps_resp, cn_conds_caps_resp},
   {"RUN_BEGIN", 0, 0, 0, 1, 1, 0, -1, -1, -1, -1, -1, 0, cn_fields_run_begin, cn_conds_run_begin},
   {"TASK_PLAN", 0, 0, 0, 8, 8, 1, 5, -1, -1, -1, -1, 0, cn_fields_task_plan, cn_conds_task_plan},
-  {"TASK_COMMIT", 0, 0, 0, 9, 9, 1, 5, 6, 7, -1, -1, 1, cn_fields_task_commit, cn_conds_task_commit},
+  {"TASK_COMMIT", 0, 0, 0, 11, 11, 1, 5, 6, 7, -1, -1, 1, cn_fields_task_commit, cn_conds_task_commit},
   {"TASK_COMMIT_FINAL", 0, 0, 0, 8, 8, 1, 5, 6, 7, -1, -1, 0, cn_fields_task_commit_final, cn_conds_task_commit_final},
   {"ACK", 0, 1, 0, 5, 5, 1, 0, -1, -1, 1, 1, 0, cn_fields_ack, cn_conds_ack},
   {"RETIRE_READY", 0, 1, 0, 8, 8, 1, -1, 5, 6, -1, -1, 0, cn_fields_retire_ready, cn_conds_retire_ready},
@@ -1408,6 +1497,8 @@ static const cn_msg_t cn_msgs[CN_MSG_COUNT] = {
   {"REGION_DONE", 0, 1, 0, 5, 5, 0, -1, 1, 2, -1, -1, 0, cn_fields_region_done, cn_conds_region_done},
   {"PROGRAM_REGISTER", 2, 2, 1, 6, 3, 0, -1, -1, -1, -1, -1, 0, cn_fields_program_register, cn_conds_program_register},
   {"TICKET_ROLLBACK", 0, 0, 0, 8, 8, 1, 5, 6, 7, -1, -1, 0, cn_fields_ticket_rollback, cn_conds_ticket_rollback},
+  {"TASK_BIND_DESC", 0, 0, 0, 13, 13, 0, 0, 1, 2, 3, -1, 0, cn_fields_task_bind_desc, cn_conds_task_bind_desc},
+  {"TASK_BIND", 0, 0, 0, 11, 8, 0, 7, 8, 9, -1, -1, 0, cn_fields_task_bind, cn_conds_task_bind},
 };
 
 static const char* const cn_error_names[CN_ERR_COUNT] = {

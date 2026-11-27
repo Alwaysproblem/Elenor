@@ -18,7 +18,7 @@ from typing import Any
 
 from ..compiled_program import parse_compiled_program
 from ..config import HardwareConfig, SimConfig
-from ..execution_ir import ExecTileGroupTask, ExecTileOp, GlobalBinding
+from ..execution_ir import ExecTileGroupTask, ExecTileOp, GlobalBinding, launch_descriptors
 from ..loader import load_program
 from .binding_ir import PackageError, canonical, contract, validate
 from .slot_freeze import check_measurements
@@ -64,7 +64,6 @@ def _check_scalar_launch(kernel: dict, entry: Any) -> None:
     raise error
   frames = {row.buffer_id: row.arena_offset for row in tile.layout.buffer_layouts}
   handles = dict(zip((f"formal:{i}" for i, f in enumerate(tile.formals) if f.space == "l2"), role.actuals))
-  observed: list[dict[str, Any]] = []
   for inst in tile.insts:
     if inst.op is not ExecTileOp.LAUNCH_MFE:
       continue
@@ -87,16 +86,10 @@ def _check_scalar_launch(kernel: dict, entry: Any) -> None:
       or external.strides != (1,)
     ):
       raise error
-    observed.append(
-      {
-        "index": len(observed),
-        "direction": "l2_to_frame" if desc.op == "load" else "frame_to_l2",
-        "handle": handles[external.base],
-        "bytes": move.bytes,
-        "frame_offset": frames[local.base] + local.offsets[0] * 4,
-        "slot_offset": external.offsets[0] * 4,
-      }
-    )
+  try:
+    observed = launch_descriptors(role)
+  except ValueError as exc:
+    raise error from exc
   if observed != kernel["launch_descriptors"]:
     raise error
 

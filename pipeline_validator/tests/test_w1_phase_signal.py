@@ -12,13 +12,17 @@ import pytest
 
 from pipeline_validator.compiled_program import seal_program
 from pipeline_validator.config import SimConfig
-
 from pipeline_validator.cosim import abi
 from pipeline_validator.cosim.tile_port import BoundaryMessage
 from pipeline_validator.execution_ir import ExecGroupActionOp, ExecTileGroupTask
 from pipeline_validator.loader import load_program
 from pipeline_validator.memory import MemoryInvariantError
-from pipeline_validator.tests.w1_lifecycle import ObservedNative, native_cases, start
+from pipeline_validator.tests.w1_lifecycle import (
+  ObservedNative,
+  assert_bound_before_final,
+  native_cases,
+  start,
+)
 
 
 def phase_case(reads: bool, fault: str | None = None) -> dict:
@@ -44,6 +48,11 @@ def phase_case(reads: bool, fault: str | None = None) -> dict:
     else:
       pytest.fail("not all four physical holds became accepted Tasks")
     (route,) = g._grid_routes.values()
+    # v6: every participant accepted its launch binding before its FINAL. Readers carry one
+    # L2 -> Frame record; input-less Tasks carry none and still need ACK(TASK_BIND, ACCEPTED).
+    for tid, port in ports.items():
+      ticket = next(t for t in g.admission.tickets.values() if t.tile_id == tid)
+      assert_bound_before_final(port, ticket.txn_id, descs=1 if reads else 0)
     key = route.grid
     assert run.leases == 4 and run.pins == (4 if reads else 0)
     assert not any(p.messages("PHASE_SIGNAL") for p in ports.values())

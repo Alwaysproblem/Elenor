@@ -334,8 +334,8 @@ groups:
 # deliberately (at its end) together with the seal that assigns the new number.
 # ---------------------------------------------------------------------------------------------------
 index_reservation:
-  reserved_through: v4
-  reserved_fingerprint: 31b5810c181d519fdd7127736029eea5fcc958c1d64e0a268e54fa7c17dd65eb
+  reserved_through: v6
+  reserved_fingerprint: e6279c237b02fe5f2cbb2f22ec34ed246bc513f5ba67f2f5c6da1275dc299204
   reserved:
     [
       QUERY_CAPS,
@@ -387,6 +387,8 @@ index_reservation:
       REGION_DONE,
       PROGRAM_REGISTER,
       TICKET_ROLLBACK,
+      TASK_BIND_DESC,
+      TASK_BIND,
     ]
 
 # ---------------------------------------------------------------------------------------------------
@@ -428,6 +430,18 @@ messages:
       - { name: ctx_slot, kind: uint, ident: context_key }
       - { name: ctx_generation, kind: uint, ident: context_key }
       - { name: pool_version, kind: uint, ident: version_ticket }
+      # C040a (v6): the hold size the Tile reserves. Appended after the v5 fields so no sealed offset
+      # moves. The per-bank split is the compiler rule reserved_bytes / banks (resources.layout_buffers).
+      - {
+          name: l1_reserved_bytes,
+          kind: uint,
+          src: "protocol/w4_memory.contract.yaml::HOLD exclusively reserves extents",
+        }
+      - {
+          name: l1_stripe_bytes,
+          kind: uint,
+          src: "pipeline_validator/profiles.py::stripe_bytes",
+        }
   TASK_COMMIT_FINAL:
     include: [task_key]
     fields:
@@ -797,6 +811,82 @@ messages:
       - { name: txn_id, kind: uint, ident: txn }
       - { name: ctx_slot, kind: uint, ident: context_key }
       - { name: ctx_generation, kind: uint, ident: context_key }
+  # ---- C040a (v6 launch binding): appended AFTER the v5-reserved block ----------------------------
+  # One immutable launch_descriptors[desc_index] record of the held Task, sent after HOLD_READY and
+  # before TASK_BIND. No address, PC or local handle crosses the boundary: the Frame base is the
+  # Tile's own HOLD placement and frame_offset is relative to it; the external leg names a live
+  # binding by (binding_id, binding_generation) with its permitted extent. Never ACKed on its own.
+  TASK_BIND_DESC:
+    fields:
+      - { name: txn_id, kind: uint, ident: txn }
+      - { name: ctx_slot, kind: uint, ident: context_key }
+      - { name: ctx_generation, kind: uint, ident: context_key }
+      - {
+          name: desc_index,
+          kind: uint,
+          src: 'protocol/scalar_helper_abi_v1.json::"index"',
+        }
+      - {
+          name: dir_in,
+          kind: bool,
+          src: "protocol/scalar_helper_abi_v1.json::l2_to_frame",
+        }
+      - {
+          name: binding_id,
+          kind: uint,
+          src: "protocol/w4_memory.contract.yaml::binding_id",
+        }
+      - {
+          name: binding_generation,
+          kind: uint,
+          src: "protocol/field_requests/w4.yaml::binding_generation",
+        }
+      - {
+          name: binding_offset,
+          kind: uint,
+          src: "protocol/scalar_helper_abi_v1.json::slot_offset",
+        }
+      - {
+          name: binding_bytes,
+          kind: uint,
+          src: "protocol/w4_memory.contract.yaml::offset, size",
+        }
+      - {
+          name: readable,
+          kind: bool,
+          src: "protocol/w5_package.contract.yaml::permission",
+        }
+      - {
+          name: writable,
+          kind: bool,
+          src: "protocol/w5_package.contract.yaml::permission",
+        }
+      - {
+          name: frame_offset,
+          kind: uint,
+          src: "protocol/scalar_helper_abi_v1.json::frame_offset",
+        }
+      - {
+          name: bytes,
+          kind: uint,
+          src: 'protocol/scalar_helper_abi_v1.json::"bytes"',
+        }
+  # Closes the launch binding of one held Task: the program the Context runs (by sealed identity;
+  # the Tile resolves it to its locally READY install) and how many TASK_BIND_DESC records precede
+  # it. The ticket is named by txn_id (like TASK_BIND_DESC); task_key rides FINAL, keeping the frame
+  # within the 17-word transport ceiling. The Tile answers ACK(txn_id, TASK_BIND, ACCEPTED | FAULT)
+  # and accepts TASK_COMMIT_FINAL only after ACCEPTED; a FAULT is still pre-FINAL (TICKET_ROLLBACK).
+  TASK_BIND:
+    include: [program_identity]
+    fields:
+      - { name: txn_id, kind: uint, ident: txn }
+      - { name: ctx_slot, kind: uint, ident: context_key }
+      - { name: ctx_generation, kind: uint, ident: context_key }
+      - {
+          name: desc_count,
+          kind: uint,
+          src: "protocol/scalar_helper_abi_v1.json::launch_descriptors",
+        }
 
 # New messages: the field requests that ask for them name the owner and direction. Anything not in the C009
 # catalog must be listed here with a request that names it, or the generator refuses it.
@@ -864,3 +954,11 @@ new_messages:
       owner: W1,
       request: w1.yaml,
     }
+  - {
+      name: TASK_BIND_DESC,
+      channel: CTRL,
+      dir: G2T,
+      owner: W1,
+      request: w1.yaml,
+    }
+  - { name: TASK_BIND, channel: CTRL, dir: G2T, owner: W1, request: w1.yaml }
