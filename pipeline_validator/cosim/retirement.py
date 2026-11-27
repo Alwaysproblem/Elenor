@@ -323,10 +323,14 @@ class RetirementCoordinator:
     self.stats["phase_delegated"] += 1
     return result
 
+  suppress_authorization: bool = False  # negative-injection only: never set outside cosim/run.py
+
   def advance(self, cycle: int) -> None:
     """Authorize owed RETIREs, then sweep entries whose Route died without a terminal."""
     group = self.group
     for (tile_id, key), state in self._pending.items():
+      if self.suppress_authorization:
+        break
       if state.phase is not RetirementPhase.READY:
         continue
       port = group.boundary_ports.get(tile_id)

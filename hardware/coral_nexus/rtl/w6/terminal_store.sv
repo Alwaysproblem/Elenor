@@ -136,7 +136,15 @@ module terminal_store
   // C034 committed views for the reset endpoint (source records, no ledger).
   output owner_t [CONTEXT_COUNT-1:0] live_owner_o,
   output logic [CONTEXT_COUNT-1:0]    aborted_o,
-  output logic [CONTEXT_COUNT-1:0]    phase_pending_o
+  output logic [CONTEXT_COUNT-1:0]    phase_pending_o,
+
+  // C040e: presentation-independent phase admission probe per slot (LS_RUN, no
+  // failure latch, no owed byte). The Core's ownerReady scheduling hint must NOT
+  // come from the handshake: the handshake is valid-gated, and re-presentation is
+  // exactly what raises valid — a valid-gated probe deadlocks the pair. Owner and
+  // route can't be probed without the presentation, but both are stable across one
+  // task's retries, so an optimistic probe can only oscillate (never deadlock).
+  output logic [CONTEXT_COUNT-1:0]    phase_probe_o
 );
 
   localparam logic [2:0] LS_FREE = 3'd0, LS_RUN = 3'd1, LS_RRPEND = 3'd2,
@@ -210,6 +218,7 @@ module terminal_store
     && (r_ctx[sel_phase].owner == phase_owner_i)
     && !r_ctx[sel_phase].ph_full
     && !(abort_hit && (sel_abort == sel_phase));
+
 
   // Same-owner phase accepted on the DRAIN edge: the DRAIN must hold until
   // that phase byte fired (the two never pass together).
@@ -392,6 +401,7 @@ module terminal_store
     assign live_owner_o[g]   = r_ctx[g].owner;
     assign aborted_o[g]      = r_ctx[g].fail_latch;
     assign phase_pending_o[g] = r_ctx[g].ph_full;
+    assign phase_probe_o[g]   = (r_ctx[g].state == LS_RUN) && !r_ctx[g].fail_latch && !r_ctx[g].ph_full;
   end
 
   // ------------------------------------------------------------------

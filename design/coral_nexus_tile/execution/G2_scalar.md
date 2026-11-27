@@ -745,6 +745,15 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - `test_w4_c032.py` 与 `test_w4_c040d.py` **2 项 pytest 通过**：C1/C2 正例、C032 的 11 个 mutant 和共享 L1 的 14 个 mutant 均由实际 RTL 行为检出。覆盖 MFE 写入后 LSU 读取同一 bank 字节、双向传输、仲裁进展、持有者隔离、未初始化读取、失效及取消；未以完成计数代替数据对比。
 - 证据：`out/coral_nexus/C040d/final-FvHG7G/C040d-evidence.tar.gz`，SHA-256 `624bc8ce2441198596a8088378ef2d8128347e8326b2bccb1e38d0c576cb4e9b`。含原始 build/run/服务日志、返回码、C1/C2 正例可执行文件和 48 份匹配输入摘要的源码快照。按 C040c→C040d 顺序提交；完整 oneTile 与 C038 golden 仍由 C040e 验收。
 
+### C040e 交接：完整 oneTile 标量顶层与原生返回链
+
+- **真 oneTile smoke 全链 PASS（1192 cycles）**：`coral_tile_scalar_top.sv` 实例化改造后的实际 Coral Core、取指/退休链与 C031/C032/C034/C039 的 LSU/MFE/L1/安装/事件端点；`cn build` 产出 `libcn_cosim.so`（Verilator 真顶层），`cn cosim` 驱动 `one_tile_scalar_smoke.yaml`：输出 bytes 与 C038 golden 逐字节相等（`bytes_equal: true`）、恰好 36 条原生退休记录、`fatal_code==0`、credit 守恒、message_seq 完整、`unclosed==[]`，run 级 `manifest.json`（RTL library/config/golden sha256）+ `report.json` + `run_end.json` 封口完整。verdict `PASS`，evidence_tier `one_tile_rtl`。
+- **顶层集成三个真实 RTL 根因，逐一修复（非语义绕过）**：(1) `ibus_fetch_adapter` 对 park/终态 Context 的越界预取永不响应造成死锁——改为未授权 offer 本地按 ceil8 精确补零完成（零既是正确的非法指令字节、park Context 又按其陈旧性丢弃），Core 不再永久卡于 staged 请求；(2) `terminal_store`/`tile_ctrl_endpoint` 的 phase probe 此前是 valid-gated 握手投影，Core ownerReady 提示与握手互为因果死锁——改为 presentation-independent 探针（LS_RUN、无失败 latch、无 owed byte），乐观探针只可振荡、不可死锁；(3) tile top 的 `w4_old_inflight_i` 极性反转接线（`no_old_inflight` 直驱负逻辑端口），DRAIN 永远观测"仍有在途工作"——按端口语义修正为负逻辑驱动。
+- **wire ABI 修复**：`mem_bridge` 与 transport peer 的 MEM_REQ WRITE body beat 改为 frozen ceil8 精确长（Python `beat_payload_bytes` 权威），取消错误的 32-byte slot minimum 补齐；末拍超长会泄漏越过精确长流并踩坏下一帧。
+- **负例验收成立**：`one_tile_scalar_retire_disconnect.yaml`（断开 RETIRE 授权）run 判 `INCOMPLETE_TIMEOUT`——kernel 完整执行、36 条退休全部原生退役、Tile 无 fault，但授权链断开使 closure 永不完成，绝非 PASS；`one_tile_scalar_bad_digest.yaml` 判 `FAULT`（fail-stop 排空完成）。负向注入经 scenario contract 声明式驱动（`inject.suppress_retire_authorization` / `corrupt_program_text_byte`）。
+- **注册回归**：`cn unit --suite w1` Python 侧 118 项通过 + transport peer / endpoint owners RTL 用例通过；`cn unit --suite w4` **40 项通过**；pre-commit 全绿；`sources verify` 116/116 PASS。已知边界：`test_w1_c040a.py::test_same_group_coordinator_against_real_control_owners` 的 live Group 对拍在 C040a module-unit 之外仍有 `DUT_FATAL` 失败，属 C035 production-Group 积分链缺口，不属本卡 smoke 验收面，不在此交付中声称修复。
+- 证据：`out/coral_nexus/C040e/final-drgmt1/C040e-evidence.tar.gz`，SHA-256 `2b7501a301158f69d0f73989343c76016f08f314a55c73ae2609488481defaa3`。含 positive smoke 三件封口（manifest/report/run_end）、两条负例裁决文件、与验收时一致的源码快照（sources-sha256.txt）。C 侧 ABI v2（trusted setup/install handle/原生退休 lane）按用户批准交付；G1 wire v6 未变。
+
 <a id="c041"></a>
 
 ## C041 — C1/C2 标量闭环与 CN-G2 门

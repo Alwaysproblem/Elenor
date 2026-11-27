@@ -79,6 +79,7 @@ class PythonTileBackend:
       fields=msg.fields,
       message_seq=seq,
       op_seq_hint=msg.op_seq_hint,
+      payload=msg.payload,
     )
     blob = stamped.pack_wire()
     self.credits.pool(msg.channel, "G2T").reserve_on_send()

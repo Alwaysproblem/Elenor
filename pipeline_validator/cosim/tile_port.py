@@ -116,9 +116,33 @@ def validate_boundary_value(value: Any, *, path: str = "msg") -> None:
   raise TypeError(f"{path}: runtime object of type {type(value).__name__} may not cross TilePort")
 
 
+# Channel-scoped transport payload bounds (C040e). Memory blobs are bounded by the frozen
+# LINE_BYTES of the sealed memory target; program blobs by one pre-linked program slot.
+# These are build-target transport caps, not wire-schema widths.
+MEMORY_BLOB_MAX_BYTES = 64  # LINE_BYTES
+PROGRAM_BLOB_MAX_BYTES = 4096  # one pre-linked program slot
+
+# Message types whose frame may be followed on the same channel by raw blob body beats.
+# PROGRAM_READ_RESP.hbm_chunk_len declares its payload; MEM_REQ WRITE.length declares its
+# payload; a successful MEM_RSP READ's data size is inferred by the receiver from its own
+# accepted request. Every other message travels header-only: no message_seq for body beats.
+BLOB_MESSAGE_TYPES: frozenset[str] = frozenset({"MEM_REQ", "MEM_RSP", "PROGRAM_READ_RESP"})
+
+MEM_OP_READ = 0
+MEM_OP_WRITE = 1
+
+
 @dataclass(frozen=True)
 class BoundaryMessage:
-  """Pure-value logical boundary message paired with its C017 wire encoding."""
+  """Pure-value logical boundary message paired with its C017 wire encoding.
+
+  ``payload`` is the immutable opaque follow-on blob of this logical message, outside
+  pack_wire's fixed C017 frame: MEM_REQ WRITE data, MEM_RSP read data or a
+  PROGRAM_READ_RESP chunk. It is only ever meaningful on ``BLOB_MESSAGE_TYPES`` — every
+  other message type must carry ``b""``. ``install_handle`` is typed metadata, never raw
+  payload bytes: the ACTUAL install_service ack_handle sampled by the transport with the
+  same PROGRAM_INSTALL_ACK frame, never inferred.
+  """
 
   message_type: str
   channel: str
@@ -126,6 +150,9 @@ class BoundaryMessage:
   fields: dict[str, Any] = field(default_factory=dict)
   message_seq: int = 0
   op_seq_hint: int | None = None  # diagnostic only; NEVER used as launch or transport identity
+  payload: bytes = b""
+  install_handle: int | None = None
+
 
   def __post_init__(self) -> None:
     if self.message_type not in wire.MSG_INDEX:
@@ -140,6 +167,23 @@ class BoundaryMessage:
       )
     if isinstance(self.message_seq, bool) or not isinstance(self.message_seq, int) or self.message_seq < 0:
       raise TypeError("message_seq must be a non-negative int")
+    if not isinstance(self.payload, bytes):
+      raise TypeError(f"payload must be bytes, got {type(self.payload).__name__}")
+    if self.payload and self.message_type not in BLOB_MESSAGE_TYPES:
+      raise ValueError(f"{self.message_type} travels header-only and may not carry a payload")
+    if self.install_handle is not None:
+      if self.message_type != "PROGRAM_INSTALL_ACK" or self.direction != "T2G":
+        raise ValueError(
+          "install_handle is typed metadata of a T2G PROGRAM_INSTALL_ACK,"
+          f" got {self.message_type}/{self.direction}"
+        )
+      if (
+        isinstance(self.install_handle, bool)
+        or not isinstance(self.install_handle, int)
+        or self.install_handle < 0
+        or self.install_handle > wire.MASK64
+      ):
+        raise TypeError(f"install_handle must be a uint64 int or None, got {self.install_handle!r}")
     if self.op_seq_hint is not None and (
       isinstance(self.op_seq_hint, bool) or not isinstance(self.op_seq_hint, int)
     ):
@@ -161,7 +205,14 @@ class BoundaryMessage:
     return wire.pack(self.message_type, self.flatten_wire_values(), message_seq=self.message_seq)
 
   @classmethod
-  def from_wire(cls, blob: bytes, *, expected_port: tuple[int, int] | None = None) -> BoundaryMessage:
+  def from_wire(
+    cls,
+    blob: bytes,
+    *,
+    expected_port: tuple[int, int] | None = None,
+    payload: bytes = b"",
+    install_handle: int | None = None,
+  ) -> BoundaryMessage:
     decoded = wire.unpack(blob, port=expected_port)
     spec = wire.MESSAGES[wire.MSG_INDEX[decoded.message]]
     return cls(
@@ -170,6 +221,8 @@ class BoundaryMessage:
       direction=wire.DIRS[spec["dir"]],
       fields=dict(decoded.values),
       message_seq=decoded.message_seq,
+      payload=payload,
+      install_handle=install_handle,
     )
 
 
@@ -377,6 +430,7 @@ class TileProtocolStub:
       fields=msg.fields,
       message_seq=seq,
       op_seq_hint=msg.op_seq_hint,
+      payload=msg.payload,
     )
     blob = stamped.pack_wire()
     self.credits.pool(msg.channel, "G2T").reserve_on_send()

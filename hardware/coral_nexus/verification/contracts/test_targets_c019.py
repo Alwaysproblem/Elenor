@@ -164,8 +164,10 @@ def test_p0_upstream_is_refused_and_a_missing_subcommand_is_usage() -> None:
   )  # fmt: skip
   assert proc.returncode == 3
   assert "cs1_target" in proc.stderr
+  # Bare `cn build` with a config IS the full C040e build; the usage-error leg is a build
+  # invocation that lacks --config entirely.
   proc = subprocess.run(
-    ["bash", str(CN), "build", "--config", "hardware/coral_nexus/configs/cs1_c1.yaml"],
+    ["bash", str(CN), "build"],
     capture_output=True,
     text=True,
     cwd=REPO_ROOT,

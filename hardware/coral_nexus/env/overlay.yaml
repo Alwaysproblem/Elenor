@@ -151,3 +151,192 @@ entries:
     src: hardware/coral_nexus/verification/unit/w2/W2_05_scalar_float_lsu_spec.scala
     dst: hdl/chisel/src/coralnpu/verification/w2/W2_05_scalar_float_lsu_spec.scala
     mode: add
+  # ---------------------------------------------------------------------------
+  # C040e oneTile scalar top: H-owned RTL closure, generated wrappers, protocol
+  # generated inputs and the real CN C ABI build, all overlaid under nexus/ and
+  # sim/cabi/ of the coralnpu work root (every dst is absent upstream).
+  # ---------------------------------------------------------------------------
+  - source: coralnpu
+    src: hardware/coral_nexus/env/overlay/coralnpu/nexus/BUILD.bazel
+    dst: nexus/BUILD.bazel
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/generated/cn_offsets.svh
+    dst: nexus/protocol/cn_offsets.svh
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/generated/cn_layout.json
+    dst: nexus/protocol/cn_layout.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cn_protocol_v1.yaml
+    dst: nexus/protocol/cn_protocol_v1.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/c029_params_pkg.sv
+    dst: nexus/memory/c029_params_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/c031_lsu_pkg.sv
+    dst: nexus/memory/c031_lsu_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/c032_mfe_pkg.sv
+    dst: nexus/memory/c032_mfe_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/arena_ledger.sv
+    dst: nexus/memory/arena_ledger.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/cache.sv
+    dst: nexus/memory/cache.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/l1_bank.sv
+    dst: nexus/memory/l1_bank.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/l1_miss_path.sv
+    dst: nexus/memory/l1_miss_path.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/l1_program_port.sv
+    dst: nexus/memory/l1_program_port.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/lsu_cache_path.sv
+    dst: nexus/memory/lsu_cache_path.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/lsu_mslot.sv
+    dst: nexus/memory/lsu_mslot.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/mfe_l1_port.sv
+    dst: nexus/memory/mfe_l1_port.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/mfe_top.sv
+    dst: nexus/memory/mfe_top.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/mshr_table.sv
+    dst: nexus/memory/mshr_table.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/slot_frame.sv
+    dst: nexus/memory/slot_frame.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/transfer_cancel_tracker.sv
+    dst: nexus/memory/transfer_cancel_tracker.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/transfer_outbridge.sv
+    dst: nexus/memory/transfer_outbridge.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w1/c040_endpoint_pkg.sv
+    dst: nexus/w1/c040_endpoint_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w1/cn_t2g_fifo.sv
+    dst: nexus/w1/cn_t2g_fifo.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w1/tile_ctrl_endpoint.sv
+    dst: nexus/w1/tile_ctrl_endpoint.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w5/install_service.sv
+    dst: nexus/w5/install_service.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/c033_event_pkg.sv
+    dst: nexus/w6/c033_event_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/c034_reset_pkg.sv
+    dst: nexus/w6/c034_reset_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/completion_bus.sv
+    dst: nexus/w6/completion_bus.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/event_table.sv
+    dst: nexus/w6/event_table.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/first_fault_latch.sv
+    dst: nexus/w6/first_fault_latch.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/reset_endpoint.sv
+    dst: nexus/w6/reset_endpoint.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/terminal_store.sv
+    dst: nexus/w6/terminal_store.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/w6/wait_record.sv
+    dst: nexus/w6/wait_record.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/c038_scalar_pkg.sv
+    dst: nexus/scalar/c038_scalar_pkg.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/scalar_helper_issue.sv
+    dst: nexus/scalar/scalar_helper_issue.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/coral_tile_scalar_top.sv
+    dst: nexus/top/coral_tile_scalar_top.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/ctrl_fwd_consumer.sv
+    dst: nexus/top/ctrl_fwd_consumer.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/ibus_fetch_adapter.sv
+    dst: nexus/top/ibus_fetch_adapter.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/launch_ctl.sv
+    dst: nexus/top/launch_ctl.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/mem_bridge.sv
+    dst: nexus/top/mem_bridge.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/program_bridge.sv
+    dst: nexus/top/program_bridge.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/generated/nexus_core_wrap_c1.sv
+    dst: nexus/top/generated/nexus_core_wrap_c1.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/generated/nexus_core_wrap_c2.sv
+    dst: nexus/top/generated/nexus_core_wrap_c2.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_abi.h
+    dst: sim/cabi/cn_abi.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_abi.cc
+    dst: sim/cabi/cn_abi.cc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/BUILD.bazel
+    dst: sim/cabi/BUILD.bazel
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/scripts/lib/gen_slot_table.py
+    dst: sim/cabi/cn_slot_table_gen.py
+    mode: add

@@ -23,6 +23,16 @@ from .program_service import ProgramImage, ProgramService
 H = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
 
 
+@dataclass(frozen=True)
+class ProgramRelease:
+  """Loader-verified package metadata, available before any Tile or HBM mutation."""
+
+  scenario: dict[str, Any]
+  packages: dict[str, LoadedPackage]
+  bindings: dict[str, GlobalBinding]
+  storage: ResidencyStorage
+
+
 @dataclass
 class PreparedPrograms:
   scenario: dict[str, Any]
@@ -46,9 +56,10 @@ class PreparedPrograms:
     }
 
 
-def prepare_programs(
-  scenario_path: Path, package_root: Path, *, config_path: Path, hbm: HBMRegion | None = None
-) -> PreparedPrograms:
+def load_program_release(
+  scenario_path: Path, package_root: Path, *, config_path: Path
+) -> ProgramRelease:
+  """Verify images and their control plane before constructing trusted C ABI setup."""
   scenario = yaml.safe_load(scenario_path.read_text())
   if scenario.get("schema") != "cn_program_scenario/v1" or set(scenario["slots"]) != {"A", "B"}:
     raise ValueError("expected a two-slot cn_program_scenario/v1")
@@ -93,6 +104,21 @@ def prepare_programs(
   for field in ("itcm_bytes", "dtcm_bytes", "program_slots"):
     if config["constraints"][field] != geometry[field]:
       raise PackageError("TARGET_MISMATCH", f"$.slot_geometry.{field}")
+  return ProgramRelease(scenario, packages, bindings, ResidencyStorage.from_slot_freeze(freeze))
+
+
+def prepare_programs(
+  scenario_path: Path, package_root: Path, *, config_path: Path, hbm: HBMRegion | None = None
+) -> PreparedPrograms:
+  return prepare_program_release(
+    load_program_release(scenario_path, package_root, config_path=config_path), hbm=hbm
+  )
+
+
+def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = None) -> PreparedPrograms:
+  """Upload a verified release into the actual Group HBM after constructing the Tile port."""
+  scenario, packages, bindings = release.scenario, release.packages, release.bindings
+  hw = HardwareConfig()
   owns_hbm = hbm is None
   if hbm is None:
     hbm = HBMRegion(size_bytes=hw.hbm_capacity_bytes, byte_store=ByteStore())
@@ -141,9 +167,7 @@ def prepare_programs(
   assert hbm.byte_store is not None
   if owns_hbm:
     hbm.byte_store.validate_seed_coverage()
-  return PreparedPrograms(
-    scenario, packages, images, hbm, service, ResidencyStorage.from_slot_freeze(freeze)
-  )
+  return PreparedPrograms(scenario, packages, images, hbm, service, release.storage)
 
 
 def main() -> None:

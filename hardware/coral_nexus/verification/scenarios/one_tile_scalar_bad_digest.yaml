@@ -1,0 +1,32 @@
+schema: cn_one_tile_scalar_smoke/v1
+name: one_tile_scalar_bad_digest
+# C040e negative smoke: the program text bytes the HBM serves are corrupted before execution, so
+# the Tile's measured install digest can never match the trusted setup. The run verdict must be
+# FAULT (the Group fail-stop drain completes with a zeroed ledger) or INCOMPLETE -- never PASS --
+# and the residual set measured after the explicit post-drain reset must be EMPTY.
+#
+# This file is a scenario CONTRACT, not evidence. The corruption is deterministic: exactly one
+# byte of the uploaded text of the launched program (slot A) at text offset 0 is inverted in HBM
+# after the trusted setups are committed and before the first tick.
+kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+release_scenario: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+package_root: out/coral_nexus/package
+launch:
+  slot: A
+input:
+  binding: X
+  values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+  sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+output:
+  binding: Y
+  values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+  sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+inject:
+  corrupt_program_text_byte:
+    offset: 0 # first byte of the slot-A text upload: the install can never ACK-verify
+expect:
+  outcome: fault_or_incomplete
+  terminal:
+    sequencer_faulted: true
+budget:
+  max_cycles: 100000

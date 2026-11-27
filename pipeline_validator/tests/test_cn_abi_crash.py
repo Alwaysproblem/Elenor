@@ -72,7 +72,7 @@ def test_catchable_fatal_writes_incomplete_fatal_with_residual_pending_set(
   inc_path = tmp_path / "fatal_incomplete/incomplete_fatal.json"
   assert inc_path.is_file()
   doc = json.loads(inc_path.read_text())
-  assert doc["schema"] == "cn_incomplete/v1"
+  assert doc["schema"] == "cn_incomplete/v2"
   assert doc["verdict"] == "INCOMPLETE_FATAL"
   assert doc["backend_kind"] == "stub"
   assert doc["fatal_code"] == 1

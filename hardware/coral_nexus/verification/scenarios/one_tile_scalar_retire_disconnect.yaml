@@ -1,0 +1,34 @@
+schema: cn_one_tile_scalar_smoke/v1
+name: one_tile_scalar_retire_disconnect
+# C040e required negative: the RETIRE authorization the coordinator owes the Tile is disconnected
+# at runtime. The kernel executes normally -- the RTL retires exactly its 36 instructions and the
+# output bytes even reach their golden values -- but no RETIRE frame is ever sent, so the admission
+# ticket never closes. The run verdict must be INCOMPLETE (timeout) or FAULT, never PASS.
+#
+# This file is a scenario CONTRACT, not evidence. The disconnection is deterministic: the
+# coordinator's authorization sweep is suppressed for the entire run (the same class of mutation
+# as cutting the RETIRE wire in the RTL, but driven from the harness side so the positive smoke
+# RTL build is reused bit-identically).
+kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+release_scenario: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+package_root: out/coral_nexus/package
+launch:
+  slot: A
+input:
+  binding: X
+  values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+  sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+output:
+  binding: Y
+  values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+  sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+inject:
+  suppress_retire_authorization: true # no RETIRE frame ever reaches the Tile
+expect:
+  outcome: fault_or_incomplete
+  terminal:
+    sequencer_faulted: false # no protocol fault: the Tile simply waits forever
+budget:
+  # The kernel itself completes in ~1200 cycles in the positive smoke; with RETIRE disconnected
+  # the closure can never follow, so a budget modestly past kernel completion is sufficient proof.
+  max_cycles: 20000

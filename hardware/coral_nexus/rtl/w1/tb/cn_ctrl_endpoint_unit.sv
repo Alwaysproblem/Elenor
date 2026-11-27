@@ -117,6 +117,7 @@ module cn_ctrl_endpoint_unit #(parameter int unsigned CONTEXT_COUNT = 2) (
     .w4_closed_i(w4_closed_i),
     .phase_req_valid_i(phase_req_valid_i), .phase_req_ready_o(phase_req_ready_o),
     .phase_req_owner_i(phase_req_owner_i), .phase_req_direction_i(phase_req_direction_i),
+    .phase_probe_o(),
     .program_ready_i(program_ready_i), .fetch_gate_open_i(fetch_gate_open_i),
     .profile_generation_i(profile_generation_i),
     .group_poisoned_i(group_poisoned_i), .reset_fault_ref_i(reset_fault_ref_i),

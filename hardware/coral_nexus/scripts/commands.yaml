@@ -49,11 +49,15 @@ commands:
     executor: host
     handler: scripts/handlers/numeric_probe.sh
   build:
-    summary: generate and validate one cs1 target (prepare-only)
+    summary: build the C040e libcn_cosim.so offline (full); --prepare-only validates without compiling
     executor: host
     handler: scripts/handlers/build_config_stage.sh
-    subcommands: [prepare-only]
     requires_config: true
+  cosim:
+    summary: run one cosim scenario through the RTL boundary harness (C040e)
+    executor: host
+    handler: scripts/handlers/cosim.sh
+    pass_through: true
   unit:
     summary: run a registered unit suite
     executor: host
@@ -101,14 +105,17 @@ commands:
           - pipeline_validator/tests/test_w1_port.py
           - pipeline_validator/tests/test_w1_services.py
           - pipeline_validator/tests/test_w1_memory_service.py
+          - pipeline_validator/tests/test_c040e_native_services.py
           - pipeline_validator/tests/test_w1_admission.py
           - pipeline_validator/tests/test_w1_launch_binding.py
           - pipeline_validator/tests/test_w1_resource_reports.py
           - hardware/coral_nexus/verification/unit/w1/test_w1_c040a.py
+          - hardware/coral_nexus/verification/unit/w1/test_cn_abi_transport.py
           - pipeline_validator/tests/test_w1_phase_signal.py
           - pipeline_validator/tests/test_w1_gate_wake.py
           - pipeline_validator/tests/test_cn_abi_phase.py
           - pipeline_validator/tests/test_cn_abi_crash.py
+          - pipeline_validator/tests/test_cn_abi_seq_gap.py
       w2:
         tests:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c026.py
@@ -116,6 +123,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c028.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040b.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040c.py
+          - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_build.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

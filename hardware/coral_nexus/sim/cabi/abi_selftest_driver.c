@@ -132,17 +132,23 @@ static void run_phase_checks(void* h) {
     memcpy(&rec_count, collect_buf, 4u);
     uint32_t cur = 8u;
     for (uint32_t r = 0; r < rec_count; ++r) {
-      uint32_t sid = 0, tlen = 0;
+      /* ABI v2 fixed descriptor: slot/kind/byte_len/metadata_kind u32 x4 +
+         metadata_value u64 = 24 bytes; byte_len trailing bytes follow only
+         for T2G/raw records (a G2T acceptance receipt carries no bytes). */
+      uint32_t sid = 0, kind = 0, blen = 0, mk = 0;
+      uint64_t mv = 0;
       memcpy(&sid, collect_buf + cur, 4u);
-      memcpy(&tlen, collect_buf + cur + 4u, 4u);
-      cur += 8u;
-      int is_t2g = (tlen & 0x80000000u) != 0;
-      uint32_t blen = tlen & 0x7FFFFFFFu;
-      if (!is_t2g && sid == 0u) {
+      memcpy(&kind, collect_buf + cur + 4u, 4u);
+      memcpy(&blen, collect_buf + cur + 8u, 4u);
+      memcpy(&mk, collect_buf + cur + 12u, 4u);
+      memcpy(&mv, collect_buf + cur + 16u, 8u);
+      cur += 24u;
+      check(mk == CN_META_NONE && mv == 0u, "ordinary_record_has_no_metadata");
+      if (kind == CN_REC_G2T_ACCEPT && sid == 0u) {
         check(blen == 96u, "g2t_task_plan_96b_accepted");
         inflight = 0;
         g2t_sent_seq += 1;
-      } else if (is_t2g && sid == 1u) {
+      } else if (kind == CN_REC_T2G_BEAT && sid == 1u) {
         check(blen == 72u, "t2g_ack_72b_received");
         uint64_t ack_words[9];
         memcpy(ack_words, collect_buf + cur, 72u);
@@ -153,7 +159,7 @@ static void run_phase_checks(void* h) {
         check(ack_words[7] == 1u, "t2g_ack_outcome_accepted");
         t2g_acks_seen += 1;
       }
-      if (is_t2g) cur += blen;
+      if (kind == CN_REC_T2G_BEAT || kind == CN_REC_RETIRE) cur += blen;
     }
   }
   check(t2g_acks_seen == 12u, "all_12_task_plans_acked_by_dut");

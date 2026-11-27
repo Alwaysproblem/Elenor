@@ -74,6 +74,7 @@ def _positive(name: str, value: Any) -> int:
 # Wire ``uint`` fields pack one 64-bit little-endian word each (wire.py ``MASK64``).
 _UINT64_MAX = (1 << 64) - 1
 
+
 @dataclass(frozen=True)
 class ProgramIdentity:
   """The sealed residency key: ``program_id`` + ``version`` + ``package_hash`` (RES-02 / CMP-18)."""
@@ -97,11 +98,7 @@ class ProgramIdentity:
     return (self.program_id, self.version)
 
   def wire_fields(self) -> dict[str, Any]:
-    return {
-      "program_id": self.program_id,
-      "version": self.version,
-      "package_hash": self.package_hash,
-    }
+    return {"program_id": self.program_id, "version": self.version, "package_hash": self.package_hash}
 
   def __repr__(self) -> str:
     return f"p{self.program_id}:v{self.version}:{self.package_hash[:4].hex()}…"
@@ -136,9 +133,7 @@ class ResidencyStorage:
     for name in ("capacity_bytes", "slot_bytes", "slot_count"):
       _positive(name, getattr(self, name))
     if (
-      isinstance(self.origin_bytes, bool)
-      or not isinstance(self.origin_bytes, int)
-      or self.origin_bytes < 0
+      isinstance(self.origin_bytes, bool) or not isinstance(self.origin_bytes, int) or self.origin_bytes < 0
     ):
       raise ResidencyError("BAD_STORAGE", "origin_bytes must be a non-negative int")
 
@@ -155,12 +150,9 @@ class ResidencyStorage:
       raise ResidencyError("SLOT_GEOMETRY_MISSING", repr(exc)) from exc
     if slot_count * slot_bytes != itcm:
       raise ResidencyError(
-        "SLOT_GEOMETRY_MISMATCH",
-        f"program_slots*text_bytes_per_slot != itcm_bytes ({itcm})",
+        "SLOT_GEOMETRY_MISMATCH", f"program_slots*text_bytes_per_slot != itcm_bytes ({itcm})"
       )
-    return cls(
-      capacity_bytes=itcm, slot_bytes=slot_bytes, slot_count=slot_count, origin_bytes=origin
-    )
+    return cls(capacity_bytes=itcm, slot_bytes=slot_bytes, slot_count=slot_count, origin_bytes=origin)
 
 
 @dataclass(frozen=True)
@@ -377,15 +369,15 @@ class ProgramResidencyManager:
       service.register_image(image.source)
       image.epochs.setdefault(tile_id, image.program_epoch)
     self._services[tile_id] = service
+
     self._tile_counters[tile_id] = Counter()
 
+  def has_service(self, tile_id: int) -> bool:
+    """True when a real PROGRAM-channel endpoint is attached for ``tile_id``."""
+    return tile_id in self._services
+
   def register_image(
-    self,
-    image: Any,
-    *,
-    text_base: int | None = None,
-    slot: int | None = None,
-    patch_mask: Any = (),
+    self, image: Any, *, text_base: int | None = None, slot: int | None = None, patch_mask: Any = ()
   ) -> ProgramIdentity:
     """Register the sealed image's residency identity and its fixed pre-linked placement.
 
@@ -406,9 +398,7 @@ class ProgramResidencyManager:
       raise ResidencyError("BAD_ARGUMENT", repr(slot))
     if text_base is None:
       if slot is None:
-        raise ResidencyError(
-          "PLACEMENT_UNDECLARED", "a slot index or a pre-linked text_base is required"
-        )
+        raise ResidencyError("PLACEMENT_UNDECLARED", "a slot index or a pre-linked text_base is required")
       base = storage.origin_bytes + slot * storage.slot_bytes
     else:
       base = text_base
@@ -424,13 +414,9 @@ class ProgramResidencyManager:
     if slot_index >= storage.slot_count:
       raise ResidencyError("SLOT_OUT_OF_RANGE", f"slot {slot_index} >= {storage.slot_count}")
     if len(text) > storage.slot_bytes:
-      raise ResidencyError(
-        "PROGRAM_EXCEEDS_SLOT", f"{len(text)} B > {storage.slot_bytes} B slot"
-      )
+      raise ResidencyError("PROGRAM_EXCEEDS_SLOT", f"{len(text)} B > {storage.slot_bytes} B slot")
     if len(text) > storage.capacity_bytes:
-      raise ResidencyError(
-        "PROGRAM_EXCEEDS_CAPACITY", f"{len(text)} B > {storage.capacity_bytes} B"
-      )
+      raise ResidencyError("PROGRAM_EXCEEDS_CAPACITY", f"{len(text)} B > {storage.capacity_bytes} B")
     mask = self._normalize_mask(patch_mask)
     key = identity.key
     existing = self._images.get(key)
@@ -502,9 +488,7 @@ class ProgramResidencyManager:
     if rec is not None and rec.state is ResidencyState.RESIDENT:
       service = self._services[tile_id]
       if not service.install_complete(*self._key3(rec.image.identity)):
-        raise self._desync(
-          tile_id, img.identity, "RESIDENT on the table is not installed on the channel"
-        )
+        raise self._desync(tile_id, img.identity, "RESIDENT on the table is not installed on the channel")
       self._reference(rec, holder)
       self._counters["warm_hits"] += 1
       assert rec.local_handle is not None
@@ -515,9 +499,7 @@ class ProgramResidencyManager:
         local_handle=rec.local_handle,
         epoch=rec.epoch,
       )
-      return ResidencyDecision(
-        img.identity, tile_id, "hit", completion_id=rec.completion_id, handle=handle
-      )
+      return ResidencyDecision(img.identity, tile_id, "hit", completion_id=rec.completion_id, handle=handle)
     if rec is not None and rec.state is ResidencyState.PENDING_INSTALL:
       self._reference(rec, holder)
       self._counters["shared_installs"] += 1
@@ -546,11 +528,12 @@ class ProgramResidencyManager:
 
     Resident text and capacity are intentionally NOT returned (RES-10/14): the next acquire of the
     same identity is a warm hit.  When an INVALIDATING record's last reference retires this emits
-    the ``PROGRAM_INVALIDATE``.
+    the ``PROGRAM_INVALIDATE``.  Returning a reference that already exists remains legal after a
+    fault latched elsewhere: the fault blocks NEW acquisition and traffic, not exact cancellation
+    bookkeeping of an unaffected live record.  A reference whose own install already died was
+    dropped with that record, so it correctly fails ``REF_NOT_HELD`` here.
     """
     img = self._image_of(identity)
-    if self._fault is not None:
-      raise ResidencyError("RESIDENCY_FAULTED", self._fault.code)
     self._tile(tile_id)
     rec = self._records.get((*img.identity.key, tile_id))
     if rec is None:
@@ -594,9 +577,7 @@ class ProgramResidencyManager:
   # ------------------------------------------------------------------
   # real path: Tile -> Group traffic
   # ------------------------------------------------------------------
-  def handle(
-    self, tile_id: int, msg: BoundaryMessage, *, local_handle: int | None = None
-  ) -> ProgramStep:
+  def handle(self, tile_id: int, msg: BoundaryMessage, *, local_handle: int | None = None) -> ProgramStep:
     """Feed one T2G message on the Tile's PROGRAM channel.
 
     ``local_handle`` is the Tile's ACK sideband and is consumed only on ``PROGRAM_INSTALL_ACK``;
@@ -604,9 +585,7 @@ class ProgramResidencyManager:
     """
     self._tile(tile_id)
     if msg.direction != "T2G" or msg.channel != "PROGRAM":
-      raise ResidencyError(
-        "BAD_PROGRAM_MESSAGE", f"{msg.message_type} is not Tile->Group PROGRAM traffic"
-      )
+      raise ResidencyError("BAD_PROGRAM_MESSAGE", f"{msg.message_type} is not Tile->Group PROGRAM traffic")
     if self._fault is not None:
       raise ResidencyError("RESIDENCY_FAULTED", self._fault.code)
     if msg.message_type == "PROGRAM_READ_REQ":
@@ -635,9 +614,7 @@ class ProgramResidencyManager:
     self._tile_counters[tile_id]["external_text_bytes"] += len(chunk)
     return ProgramStep(outbox=(resp,), data=chunk)
 
-  def _install_ack(
-    self, tile_id: int, msg: BoundaryMessage, local_handle: int | None
-  ) -> ProgramStep:
+  def _install_ack(self, tile_id: int, msg: BoundaryMessage, local_handle: int | None) -> ProgramStep:
     rec = self._record_of(tile_id, msg.fields, "STALE_INSTALL_ACK")
     if rec.installed:
       raise ResidencyError("DUPLICATE_INSTALL_ACK", f"program {rec.image.identity.program_id}")
@@ -649,9 +626,7 @@ class ProgramResidencyManager:
     if isinstance(measured, memoryview):
       measured = measured.tobytes()
     if installed_len != len(rec.image.text):
-      raise self._fail_install(
-        rec, "INSTALL_LEN_MISMATCH", f"{installed_len} != {len(rec.image.text)}"
-      )
+      raise self._fail_install(rec, "INSTALL_LEN_MISMATCH", f"{installed_len} != {len(rec.image.text)}")
     if measured != rec.image.text_sha256:
       raise self._fail_install(rec, "INSTALL_HASH_MISMATCH", f"program {rec.image.identity}")
     if rec.bytes_served != installed_len:
@@ -678,11 +653,7 @@ class ProgramResidencyManager:
       return self._drain_invalidate(rec)
     ready = self._g2t(
       "PROGRAM_READY",
-      {
-        **rec.image.identity.wire_fields(),
-        "program_epoch": rec.epoch,
-        "local_handle": local_handle,
-      },
+      {**rec.image.identity.wire_fields(), "program_epoch": rec.epoch, "local_handle": local_handle},
     )
     try:
       self._services[tile_id].handle_ready(ready)
@@ -703,7 +674,9 @@ class ProgramResidencyManager:
     except service_mod.ProgramServiceError as exc:
       self._latch(
         ResidencyFault(
-          tile_id, rec.image.identity, "SERVICE_DESYNC",
+          tile_id,
+          rec.image.identity,
+          "SERVICE_DESYNC",
           f"INVALIDATE_ACK rejected by the channel: {exc.code}",
         )
       )
@@ -730,13 +703,9 @@ class ProgramResidencyManager:
       raise ResidencyError("RESIDENCY_FAULTED", self._fault.code)
     rec = self._records.get((*img.identity.key, tile_id))
     if rec is None:
-      raise ResidencyError(
-        "PROGRAM_NOT_RESIDENT", f"program {img.identity.program_id} on tile {tile_id}"
-      )
+      raise ResidencyError("PROGRAM_NOT_RESIDENT", f"program {img.identity.program_id} on tile {tile_id}")
     if rec.state is ResidencyState.INVALIDATING:
-      raise ResidencyError(
-        "PROGRAM_INVALIDATING", f"program {img.identity.program_id} on tile {tile_id}"
-      )
+      raise ResidencyError("PROGRAM_INVALIDATING", f"program {img.identity.program_id} on tile {tile_id}")
     code = None
     detail = ""
     if field == "text" or field.startswith("text."):
@@ -744,9 +713,7 @@ class ProgramResidencyManager:
     else:
       try:
         patch_allowed(
-          {"patch_mask": [{"field": f, "layer": ly} for f, ly in rec.image.patch_mask]},
-          field,
-          layer,
+          {"patch_mask": [{"field": f, "layer": ly} for f, ly in rec.image.patch_mask]}, field, layer
         )
       except PackageError as exc:
         code, detail = "INVALID_DESCRIPTOR", f"{exc.code}: {field}"
@@ -785,17 +752,14 @@ class ProgramResidencyManager:
       and rec.refs == 0
     ):
       msg = self._g2t(
-        "PROGRAM_INVALIDATE",
-        {**rec.image.identity.wire_fields(), "program_epoch": rec.epoch},
+        "PROGRAM_INVALIDATE", {**rec.image.identity.wire_fields(), "program_epoch": rec.epoch}
       )
       _, service_mod = _cosim()
       try:
         self._services[rec.tile_id].handle_invalidate(msg)
       except service_mod.ProgramServiceError as exc:
         raise self._desync(
-          rec.tile_id,
-          rec.image.identity,
-          f"INVALIDATE rejected by the channel: {exc.code}",
+          rec.tile_id, rec.image.identity, f"INVALIDATE rejected by the channel: {exc.code}"
         ) from exc
       rec.invalidate_sent = True
       self._counters["invalidates_sent"] += 1
@@ -832,6 +796,49 @@ class ProgramResidencyManager:
   def fault(self) -> ResidencyFault | None:
     """The latched fail-stop fault; cleared by ``invalidate_tile``/``invalidate_group``/``reset``."""
     return self._fault
+
+  def fault_dropped_reference(self, identity: Any, tile_id: int, holder: Hashable) -> bool:
+    """True when the latched fault already destroyed this exact holder's reference.
+
+    ``_fail_install`` drops the whole faulting record with every reference it held.  The fault's
+    ``affected`` tuple is the exact evidence of that destruction; a holder listed there must not
+    be released a second time during ticket cancellation, while any other live reference still
+    requires the normal ``release``.
+    """
+    fault = self._fault
+    if fault is None or fault.tile_id != tile_id or fault.identity != ProgramIdentity.of(identity):
+      return False
+    return repr(holder) in fault.affected
+
+  def native_unclosed(self, tile_id: int | None = None) -> list[str]:
+    """Concrete live real-path obligations for native run/reset closure.
+
+    This is intentionally separate from the analytic timing entries and from L2 closure.  A warm
+    resident image with zero references is reusable SRAM content, not an outstanding obligation;
+    a pending install, an invalidate owed to the wire, and every held execution reference are
+    obligations.  Tiles without an attached real PROGRAM service do not enter this projection.
+    """
+    residual: list[str] = []
+    tile_ids = sorted(self._services) if tile_id is None else [self._tile(tile_id)]
+    for tid in tile_ids:
+      for rec in sorted(
+        self._tile_records(tid), key=lambda item: (item.image.identity.program_id, item.epoch)
+      ):
+        ident = rec.image.identity
+        prefix = f"tile {tid} program {ident.program_id}:v{ident.version}:epoch{rec.epoch}"
+        if rec.state is ResidencyState.PENDING_INSTALL:
+          residual.append(f"{prefix}:install_pending")
+        if rec.refs:
+          residual.append(f"{prefix}:refs={rec.refs}")
+        if rec.state is ResidencyState.INVALIDATING and not rec.invalidate_sent:
+          residual.append(f"{prefix}:invalidate_owed")
+        elif rec.invalidate_sent:
+          residual.append(f"{prefix}:invalidate_ack_pending")
+    return residual
+
+  def has_native_outstanding(self, tile_id: int | None = None) -> bool:
+    """True while the real PROGRAM path still owes work or references."""
+    return bool(self.native_unclosed(tile_id))
 
   # ------------------------------------------------------------------
   # invalidation, reset (legacy + real)
@@ -971,8 +978,7 @@ class ProgramResidencyManager:
         k3 = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
         theirs[k3] = info
       mine = {
-        (r.image.identity.program_id, r.image.identity.version, r.epoch): r
-        for r in self._tile_records(tid)
+        (r.image.identity.program_id, r.image.identity.version, r.epoch): r for r in self._tile_records(tid)
       }
       if set(theirs) != set(mine):
         raise ResidencyError(
@@ -987,13 +993,10 @@ class ProgramResidencyManager:
         if int(info["slot"]) != rec.image.text_base:
           raise ResidencyError(
             "SERVICE_DESYNC",
-            f"tile {tid} program {key}: channel slot {info['slot']} != address "
-            f"{rec.image.text_base}",
+            f"tile {tid} program {key}: channel slot {info['slot']} != address {rec.image.text_base}",
           )
         if info["package_hash"] != rec.image.identity.package_hash.hex():
-          raise ResidencyError(
-            "SERVICE_DESYNC", f"tile {tid} program {key}: channel package_hash differs"
-          )
+          raise ResidencyError("SERVICE_DESYNC", f"tile {tid} program {key}: channel package_hash differs")
         if bool(info["invalidating"]) != rec.invalidate_sent:
           raise ResidencyError(
             "SERVICE_DESYNC",
@@ -1013,8 +1016,7 @@ class ProgramResidencyManager:
         if info.get("ready_handle") != rec.local_handle:
           raise ResidencyError(
             "SERVICE_DESYNC",
-            f"tile {tid} program {key}: channel handle {info.get('ready_handle')} != "
-            f"{rec.local_handle}",
+            f"tile {tid} program {key}: channel handle {info.get('ready_handle')} != {rec.local_handle}",
           )
       served = int(service.stats.get("text_bytes_served", -1))
       if served != self._tile_counters[tid]["external_text_bytes"]:
@@ -1119,11 +1121,7 @@ class ProgramResidencyManager:
   def _g2t(self, message_type: str, fields: dict) -> BoundaryMessage:
     BoundaryMessage, _ = _cosim()
     msg = BoundaryMessage(
-      message_type=message_type,
-      channel="PROGRAM",
-      direction="G2T",
-      fields=dict(fields),
-      message_seq=0,
+      message_type=message_type, channel="PROGRAM", direction="G2T", fields=dict(fields), message_seq=0
     )
     _ = msg.pack_wire()  # fail early if a field cannot ride the sealed v5 encoding
     return msg
@@ -1165,14 +1163,8 @@ class ProgramResidencyManager:
     if isinstance(package_hash, memoryview):
       package_hash = package_hash.tobytes()
     rec = self._records.get((program_id, version, tile_id))
-    if (
-      rec is None
-      or rec.epoch != epoch
-      or rec.image.identity.package_hash != package_hash
-    ):
-      raise ResidencyError(
-        code, f"program {program_id} v{version} epoch {epoch} on tile {tile_id}"
-      )
+    if rec is None or rec.epoch != epoch or rec.image.identity.package_hash != package_hash:
+      raise ResidencyError(code, f"program {program_id} v{version} epoch {epoch} on tile {tile_id}")
     return rec
 
   def _tile_records(self, tile_id: int) -> list[_Residency]:
@@ -1211,11 +1203,7 @@ class ProgramResidencyManager:
     rec.holders.add(holder)
 
   def _wait(
-    self,
-    identity: ProgramIdentity,
-    tile_id: int,
-    reason: str,
-    blocked_by: tuple[ProgramIdentity, ...],
+    self, identity: ProgramIdentity, tile_id: int, reason: str, blocked_by: tuple[ProgramIdentity, ...]
   ) -> ResidencyDecision:
     self._waits[reason] += 1
     return ResidencyDecision(
@@ -1228,8 +1216,7 @@ class ProgramResidencyManager:
     img.epochs.setdefault(tile_id, img.program_epoch)
     epoch = img.epochs[tile_id]
     msg = self._g2t(
-      "PROGRAM_INSTALL",
-      {**img.identity.wire_fields(), "program_epoch": epoch, "slot": img.text_base},
+      "PROGRAM_INSTALL", {**img.identity.wire_fields(), "program_epoch": epoch, "slot": img.text_base}
     )
     _, service_mod = _cosim()
     self._completion_seq += 1

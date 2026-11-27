@@ -1,0 +1,38 @@
+schema: cn_one_tile_scalar_smoke/v1
+name: one_tile_scalar_smoke
+# C040e positive golden smoke: the real scalar control kernel (K-SCALAR-ADD7, kernel x+7) runs on
+# one RTL Tile (mask 0x1) and the output bytes must be byte-exact against the golden lanes.
+#
+# This file is a scenario CONTRACT. It does not claim the smoke has passed: PASS evidence exists
+# only as a run-level manifest.json/report.json/run_end.json seal written by cn cosim.
+#
+# The ELENOR control plane is compiled fresh for the cosim machine target; the native program
+# identity, text and launch binding table come from the Loader-verified C038 release referenced
+# here (never re-pinned in this file: one authority, no drift).
+kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+release_scenario: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+# `cn package` default output layout (A/package.json, B/package.json, slot_freeze.json), rebuilt
+# with: cn package --binding hardware/coral_nexus/kernels/bindings/scalar_ctl_v1.yaml --config <cfg>
+package_root: out/coral_nexus/package
+launch:
+  slot: A # program_id 1, version 1, pre-linked slot address 0x0
+input:
+  binding: X # 32 bytes at 0x100000, permission r (release-owned table)
+  # 8 x i32 little-endian lanes 1..8 (C038 golden input)
+  values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+  sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+output:
+  binding: Y # 32 bytes at 0x200000, permission w (release-owned table)
+  # 8 x i32 little-endian lanes 8..15 (C038 golden output: x+7 lane-wise)
+  values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+  sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+expect:
+  outcome: pass
+  # C038 evidence: each image retires exactly 36 instructions per task on the locked ISA oracle;
+  # one task runs in this smoke. The RTL retire lane is compared against this count exactly.
+  retire_records: 36
+  terminal:
+    sequencer_faulted: false
+    fault_ring_writes: 0
+budget:
+  max_cycles: 100000

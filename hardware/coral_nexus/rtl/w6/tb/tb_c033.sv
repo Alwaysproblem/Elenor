@@ -44,6 +44,7 @@ module tb_c033 #(parameter int unsigned CONTEXT_COUNT=2, OPERANDS=3,
   logic [CONTEXT_COUNT-1:0] active_o, ready_pending_o, retire_sent_o, completion_pending_o;
   owner_t [CONTEXT_COUNT-1:0] live_owner_o;
   logic [CONTEXT_COUNT-1:0] aborted_o, phase_pending_o;
+  logic [CONTEXT_COUNT-1:0] phase_probe_o;  // C040e probe pin: .wildcard needs a same-named net
   terminal_store #(.CONTEXT_COUNT(CONTEXT_COUNT), .TILE_ID(0)) terminals (.*);
 
   // Only these fields cross into a new scenario: four seed words, eight observations.

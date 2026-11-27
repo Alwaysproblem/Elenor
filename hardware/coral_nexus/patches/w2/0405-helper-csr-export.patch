@@ -223,7 +223,7 @@ diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnp
      cancelVec(c) := cancelled(c) || cancelLive(c)
      staleControls(c) := (io.ctx.cancelValid(c) && !cancelMatches).asUInt +&
        (io.ctx.perCtxPark(c) && !parkMatches).asUInt
-@@ -115,6 +142,70 @@ class SCore(p: Parameters) extends Module {
+@@ -115,6 +142,70 @@
    regfile.io.perCtxReset := safeAdvance
    regfile.io.perCtxFlush := rob_io.perCtxTrapRetired
  

@@ -10,19 +10,20 @@ from __future__ import annotations
 
 import zlib
 from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .compiled_program import CompiledProgram
 from .config import GroupSchedulerConfig, HardwareConfig
 from .cosim.admission import AdmissionCoordinator, AdmissionProtocolError
 from .cosim.event_service import EventService
 from .cosim.gate_wake import GateWakeCoordinator
+from .cosim.native_services import NativeServiceError, NativeTileServices, ServicePacket, is_service_message
 from .cosim.retirement import RetirementCoordinator
-from .cosim.tile_port import BoundaryMessage, TilePort
+from .cosim.tile_port import DEFAULT_CHANNEL_CREDITS, BoundaryMessage, TilePort, wire_message_seq
 from .execution_ir import (
   ContextAdmissionStatus,
   ExecDispatchRequest,
@@ -383,6 +384,14 @@ class TileGroup:
     self.retirement = RetirementCoordinator(self)
     self.gate_wake = GateWakeCoordinator(self)
     self.l2_sram = ArenaPool(l2_profile, trace=self.memory_trace)
+    self.native_services = NativeTileServices(self)
+    self._service_outbox: dict[tuple[int, str], deque[BoundaryMessage]] = {
+      (tile_id, channel): deque() for tile_id in self.boundary_ports for channel in ("MEMORY", "PROGRAM")
+    }
+    # Actual PROGRAM_READY G2T sequence numbers emitted by the Group service path.  Admission
+    # may authorize a cold install only after the link accepted that exact frame; a warm hit
+    # needs no new proof because residency and its local handle are already verified.
+    self._program_ready_sent: dict[tuple[int, int, int, bytes, int], int] = {}
     if self.memory_enabled:
       self.payload = PayloadTracker()
     self.profile_controller = ProfileController(self, trace=self.memory_trace)
@@ -544,6 +553,16 @@ class TileGroup:
       self._record_l2_occupancy(event["release_cycle"])
     return drained
 
+  def _memory_service_pending(self) -> bool:
+    """True while a Group MEMORY service answer still owes wire delivery; PROGRAM is not L2."""
+    return any(
+      bool(queue) for (_tile_id, channel), queue in self._service_outbox.items() if channel == "MEMORY"
+    )
+
+  def _service_pending(self) -> bool:
+    """True while any native MEMORY/PROGRAM service answer still owes wire delivery."""
+    return any(self._service_outbox.values())
+
   def assert_l2_closed(self) -> None:
     """Prove terminal physical, logical and transfer closure for this run."""
     snapshot = self.l2_sram.snapshot()
@@ -558,6 +577,8 @@ class TileGroup:
       or snapshot["pin_count"]
       or snapshot["inflight_count"]
       or self.transfer_manager.outstanding_transactions
+      or self.native_services.memory_has_outstanding()
+      or self._memory_service_pending()
     ):
       raise MemoryInvariantError(f"live L2 objects remain: {'; '.join(self.unclosed_l2_objects())}")
     profile = self.l2_sram.profile
@@ -594,6 +615,12 @@ class TileGroup:
     for claim in self.l2_sram.claim_snapshot():
       if claim["state"] in ("DECLARED", "BOUND"):
         details.append(f"claim={claim['claim_id']}:{claim['state']}:{claim['backing_id']}")
+    details.extend(self.native_services.unclosed())
+    details.extend(
+      f"tile {tile_id} {channel} service answers={len(queue)}"
+      for (tile_id, channel), queue in self._service_outbox.items()
+      if queue
+    )
     return details
 
   def poison(self, reason: str) -> None:
@@ -724,8 +751,12 @@ class TileGroup:
       offset = self._view_offset_bytes(view, logical_task_id=0)
       segs = self.l2_sram.resolve_segments(handle, offset, view.bytes)
       return ResolvedMemoryView(
-        handle=handle, offset_bytes=offset, size_bytes=view.bytes,
-        permissions=self.l2_sram.permissions(handle), address=segs[0].address, segments=segs
+        handle=handle,
+        offset_bytes=offset,
+        size_bytes=view.bytes,
+        permissions=self.l2_sram.permissions(handle),
+        address=segs[0].address,
+        segments=segs,
       )
     # l1 views are resolved per-tile in dispatch admission
     return None
@@ -808,7 +839,10 @@ class TileGroup:
       raise MemoryInvariantError(f"publish references unbound producer slot '{slot}'")
     self.l2_sram.assert_access(handle, "w")
     release_like = ExecReleaseRequest(
-      slot, role, request.reader_dispatch_ordinals, request.writer_dispatch_ordinals,
+      slot,
+      role,
+      request.reader_dispatch_ordinals,
+      request.writer_dispatch_ordinals,
       request.dependency_events,
     )
     return self._close_l2_access(release_like, sequencer, cycle, publish=True)
@@ -1102,6 +1136,13 @@ class TileGroup:
       self.profile_controller.cancellation_pending
       or self.transfer_manager.inflight_count
       or self.transfer_manager.cancellation_pending
+      # MEMORY obligations only: program residency is never wire-settleable on a
+      # resetting Tile (a faulted Tile's PENDING_INSTALL can never receive its
+      # INSTALL_ACK, so waiting for it here deadlocks RESET_DOMAIN forever).
+      # Residency is voided by invalidate_tile/invalidate_group in this same
+      # RESET_DOMAIN stage immediately after this release completes.
+      or self.native_services.memory_has_outstanding()
+      or self._service_pending()
     ):
       return False
     # plan/01 §4.1: terminal transfers release their view/backing references
@@ -1592,6 +1633,51 @@ class TileGroup:
           thread=f"StreamQ:{q.queue_id}",
         )
 
+  def _queue_service_packets(self, packets: Iterable[ServicePacket]) -> None:
+    for packet in packets:
+      channel = packet.message.channel
+      queue = self._service_outbox[(packet.tile_id, channel)]
+      if len(queue) >= DEFAULT_CHANNEL_CREDITS[channel]:
+        raise MemoryInvariantError(f"tile {packet.tile_id} {channel} service answer capacity exceeded")
+      queue.append(replace(packet.message, payload=packet.payload))
+
+  def _flush_service_packets(self) -> None:
+    for (tile_id, channel), queue in self._service_outbox.items():
+      port = self.boundary_ports[tile_id]
+      while queue and port.outbox_ready(channel):
+        message = queue[0]
+        blob = port.send(message)
+        if message.message_type == "PROGRAM_READY":
+          try:
+            package_hash = message.fields["package_hash"]
+            if isinstance(package_hash, memoryview):
+              package_hash = package_hash.tobytes()
+            key = (
+              tile_id,
+              int(message.fields["program_id"]),
+              int(message.fields["version"]),
+              package_hash,
+              int(message.fields["program_epoch"]),
+            )
+          except (KeyError, TypeError, ValueError) as exc:
+            raise MemoryInvariantError(f"malformed PROGRAM_READY service answer: {exc}") from exc
+          if not isinstance(package_hash, bytes) or len(package_hash) != 32:
+            raise MemoryInvariantError("malformed PROGRAM_READY package hash")
+          self._program_ready_sent[key] = wire_message_seq(blob)
+        queue.popleft()
+
+  def program_ready_wire_seq(self, tile_id: int, identity: Any, epoch: int) -> int | None:
+    """The G2T sequence number of the exact PROGRAM_READY emitted for this install, if any."""
+    if not hasattr(identity, "wire_fields"):
+      return None
+    key = (tile_id, identity.program_id, identity.version, identity.package_hash, epoch)
+    return self._program_ready_sent.get(key)
+
+  def _native_service_fault(self, error: NativeServiceError, cycle: int) -> None:
+    self.pmu.add_event("native_service_protocol_fault")
+    if not (self.reset_domain.is_active or self.reset_domain.is_done):
+      self.trigger_fault(FaultCode.ADDRESS_FAULT, cycle=cycle, desc_id=str(error))
+
   def _step_tiles(self, cycle: int, *, freeze_new_work: bool) -> None:
     self.retirement.step_python(cycle, freeze_new_work=freeze_new_work)
     if not self.boundary_ports:
@@ -1599,7 +1685,14 @@ class TileGroup:
     for tile_id, port in self.boundary_ports.items():
       port.step(cycle, freeze_new_work=freeze_new_work)
       while (msg := port.pop_inbound()) is not None:
-        if msg.message_type in ("ACK", "RESOURCE_UPDATE"):
+        if is_service_message(msg):
+          try:
+            self._queue_service_packets(
+              self.native_services.handle(tile_id, msg, msg.payload, local_handle=msg.install_handle)
+            )
+          except NativeServiceError as exc:
+            self._native_service_fault(exc, cycle)
+        elif msg.message_type in ("ACK", "RESOURCE_UPDATE"):
           try:
             self.admission.handle(tile_id, msg, cycle)
           except AdmissionProtocolError as exc:
@@ -1620,6 +1713,11 @@ class TileGroup:
       self.admission.cancel_all(cycle)
     self.admission.advance(cycle)
     self.retirement.advance(cycle)
+    try:
+      self._queue_service_packets(self.native_services.advance(cycle))
+    except NativeServiceError as exc:
+      self._native_service_fault(exc, cycle)
+    self._flush_service_packets()
     self.gate_wake.flush(cycle)
     for tile_id, port in self.boundary_ports.items():
       if tile_id in self.reset_domain.tile_reset_links and port.outbox_ready():
@@ -1656,10 +1754,15 @@ class TileGroup:
     if self.tracer is not None:
       trace = self._role_trace[route.event_id]
       self.tracer.complete(
-        "TileGroup", f"TileRole:{trace.role_id}", f"dispatch:role{trace.role_id}:{route.event_id}:run",
-        trace.start_cycle, cycle,
+        "TileGroup",
+        f"TileRole:{trace.role_id}",
+        f"dispatch:role{trace.role_id}:{route.event_id}:run",
+        trace.start_cycle,
+        cycle,
         args={
-          "event_id": route.event_id, "binding_id": route.request.binding_id, "tile_mask": trace.tile_mask,
+          "event_id": route.event_id,
+          "binding_id": route.request.binding_id,
+          "tile_mask": trace.tile_mask,
           "requested_l1_mode": route.request.requested_l1_mode,
           "resolved_l1_mode": route.request.resolved_l1_mode,
         },
@@ -1727,6 +1830,8 @@ class TileGroup:
       and not self._pending_root_requests
       and not self._grid_routes
       and not self._task_leases
+      and not self.native_services.execution_outstanding()
+      and not self._service_pending()
     )
     if all_done and tr is not None:
       if not self._task_done_traced:
@@ -1873,9 +1978,7 @@ class TileGroup:
       for direct in successors.values():
         for consumer in tuple(direct):
           direct.update(successors.get(consumer, ()))
-    self._l2_submit_successors = {
-      key: frozenset(value) for key, value in successors.items()
-    }
+    self._l2_submit_successors = {key: frozenset(value) for key, value in successors.items()}
     for binding_id, task in model.tasks.items():
       for buffer in task.l2_buffers:
         if buffer.sharing == "readonly":
@@ -1896,12 +1999,7 @@ class TileGroup:
   # ---- lifecycle ------------------------------------------------------
 
   def _record_precise_scatter_write(
-    self,
-    role_event_id: str,
-    allocation_id: str,
-    allocation_generation: int,
-    offset: int,
-    length: int,
+    self, role_event_id: str, allocation_id: str, allocation_generation: int, offset: int, length: int
   ) -> None:
     """Append one committed Scatter segment to the precise-write ledger.
 
@@ -1928,6 +2026,8 @@ class TileGroup:
       or self.l2_sram.snapshot()["live_backings"]
       or self.l2_sram.snapshot()["pending_shared_claims"]
       or self.l2_sram.snapshot()["active_shared_references"]
+      or self.native_services.execution_outstanding()
+      or self._service_pending()
     ):
       raise MemoryInvariantError("previous launch has not retired")
     if self.boundary_ports:
@@ -1938,6 +2038,7 @@ class TileGroup:
       if self.reset_domain.tile_reset_links:
         self.reset_domain.reset()  # clean previous launch; retire its wire epoch
     self.l2_sram.close_l2_claims()
+    self.native_services.begin_run()
     self._build_l2_manifest(program)
     self.loaded_program = program
     self.run_generation += 1
@@ -1949,6 +2050,10 @@ class TileGroup:
     self.transfer_manager.begin_run(self.run_generation)
     self.scheduler.reset()
     self.gate_wake.clear_pending_notifies()
+    # Cold-sync the gate state onto the freshly reset boundary tiles: their hold/issue FSM
+    # resets closed and the profile initialize/recover broadcasts predate any attached link,
+    # so without this the Tiles would never learn the run is open.
+    self.gate_wake.sync_run_start(0)
     self.admission.clear_gate_wait()
     self.event_table.clear()
     self._grid_signals.clear()
@@ -2070,9 +2175,12 @@ class TileGroup:
       if self._l2_claim_export.get(claim_id) != export_key:
         raise MemoryInvariantError(f"unknown or duplicate L2 shared claim {claim_id}")
       producer = self._l2_export_buffers.get(export_key)
-      if producer is None or (
-        shared.dims, shared.dtype, shared.element_bytes, shared.bytes
-      ) != (producer.dims, producer.dtype, producer.element_bytes, producer.bytes):
+      if producer is None or (shared.dims, shared.dtype, shared.element_bytes, shared.bytes) != (
+        producer.dims,
+        producer.dtype,
+        producer.element_bytes,
+        producer.bytes,
+      ):
         raise MemoryInvariantError(f"L2 shared input {shared.slot!r} shape/dtype differs from export")
       backing_id = self._l2_backing_by_export.get(export_key)
       if backing_id is None:
@@ -2102,7 +2210,8 @@ class TileGroup:
       raise ValueError(result.reason)
     claims_by_slot = {
       buffer.slot: self._l2_manifest.get((task.binding_id, buffer.slot), ())
-      for buffer in task.l2_buffers if buffer.sharing == "readonly"
+      for buffer in task.l2_buffers
+      if buffer.sharing == "readonly"
     }
     try:
       arena = self.l2_sram.commit_arena(plan, cycle, claims_by_slot=claims_by_slot)
@@ -2279,6 +2388,7 @@ class TileGroup:
           "l1": {tile.tile_id: tile.l1_mshr.snapshot() for tile in self.tiles},
         },
         "transfers": self.transfer_manager.snapshot(),
+        "native_services": self.native_services.snapshot(),
         "noc": self.noc.snapshot() if self.memory_enabled else None,
       },
       "collective_jobs": len(self._collective_jobs),
@@ -2296,7 +2406,12 @@ class TileGroup:
     }
 
   def all_tiles_done(self) -> bool:
-    return not self.admission.tickets and all(t.done for t in self.tiles)
+    return (
+      not self.admission.tickets
+      and not self.native_services.execution_outstanding()
+      and not self._service_pending()
+      and all(t.done for t in self.tiles)
+    )
 
   def credit_invariants_hold(self) -> bool:
     return all(q.credit_invariant_holds() for q in self.queues.values()) and all(
@@ -2378,9 +2493,7 @@ class TileGroup:
       code = FaultCode[wire.ENUMS["fault_code"][code_value]]
     reporting_tile = int(fields["tile_id"])
     if reporting_tile not in self.reset_domain.tile_reset_links:
-      raise MemoryInvariantError(
-        f"FAULT_REPORT from tile {reporting_tile} has no attached reset endpoint"
-      )
+      raise MemoryInvariantError(f"FAULT_REPORT from tile {reporting_tile} has no attached reset endpoint")
     if self.reset_domain.is_active or self.reset_domain.is_done:
       return -1
     rec = FaultRecord(
@@ -2408,11 +2521,7 @@ class TileGroup:
     the separate reset() path, not by Tile receipts.
     """
     self.reset_domain._check_tile_id(tile_id)
-    if (
-      isinstance(run_generation, bool)
-      or not isinstance(run_generation, int)
-      or run_generation < 0
-    ):
+    if isinstance(run_generation, bool) or not isinstance(run_generation, int) or run_generation < 0:
       raise ValueError(f"run_generation must be a non-negative int, got {run_generation!r}")
     first = self.reset_domain.note_isolation_failure(tile_id, run_generation)
     if not first:

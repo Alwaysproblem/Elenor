@@ -175,6 +175,30 @@ class GateWakeCoordinator:
       self._trace("gate_notify_sent", record, tile_id=tile_id, send_cycle=cycle)
     return sent
 
+  def sync_run_start(self, cycle: int) -> None:
+    """Cold-sync: broadcast the authoritative gate state of both levels to every attached
+    boundary tile exactly once at run start.
+
+    `initialize`/`recover` open the gates with `notify=False` because that machinery predates
+    any attached boundary link. The Tile-side hold/issue FSM resets closed, so without this
+    sync an RTL tile would never learn the run is open (C040e: the kernel stalled on its first
+    SPM load because GATE_NOTIFY never fired). This is a state broadcast, not a transition: it
+    does not advance epochs and never wakes parked paths (they already observe the state).
+    """
+    if not self.group.boundary_ports:
+      return
+    for level in _GATE_LEVELS:
+      record = GateStateRecord(
+        level=level,
+        closed=self._closed[level],
+        profile_generation=self._generations[level],
+        epoch=self._epochs[level],
+        cycle=cycle,
+      )
+      self._queue_notify(record)
+    self.flush(cycle)
+
+
   def clear_pending_notifies(self) -> None:
     """Drop unsent notifications across an explicit run/reset boundary."""
     self._pending_notify.clear()

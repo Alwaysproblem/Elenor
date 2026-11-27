@@ -1,15 +1,21 @@
-"""ctypes bindings for the eight-entry CN C ABI (C025 / W1-03).
+"""ctypes bindings for the eight-entry CN C ABI v2 (C025 / W1-03, C040e).
 
-Wraps `libcn_cosim_stub.so` (unit stub) or `libcn_cosim.so` (C040 real Tile top):
+Wraps `libcn_cosim_stub.so` (unit stub), `libcn_ctrl_endpoint_unit.so` (C040a control unit),
+`libcn_abi_transport_peer.so` (C040e ABI transport peer) or `libcn_cosim.so` (C040 real Tile top):
   bp_abi_info / bp_begin / bp_layout / bp_drive / bp_tick / bp_collect / bp_status / bp_destroy
 
 Invariants:
 - Preallocates fixed-capacity `CnSlot`, `CnSlotLayout`, per-slot input buffers, and `CnCollect`
   output buffer at `begin()`/`layout()` time so steady-state ticks perform zero C buffer
-  allocations or whole-capacity copies.
+  allocations or whole-capacity copies. The collect buffer is sized for the C ring's worst case
+  (256 records x (24-byte descriptor + 136 payload bytes) + 8 header bytes).
 - Verifies `bp_abi_info()` 128-hex identity against `sha256(cn_protocol_v1.yaml) ++
   sha256(cn_layout.json)` and cross-checks `bp_layout` slot capacities against `cn_layout.json`
   (`payload_words` + `header_words`).
+- ABI v2 typed records: every collect record carries kind (G2T acceptance receipt / T2G wire
+  beat / native retirement) and metadata kind (none / PROGRAM_INSTALL_ACK local handle /
+  retirement edge ordinal). Trusted setups are a counted `CnProgramSetup` array deep-copied by
+  `bp_begin`; values originate in the Loader-verified package/ELF, never in wire or blob data.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ DEFAULT_STUB = REPO / "out/coral_nexus/cache/cn_abi_stub/libcn_cosim_stub.so"
 PROTOCOL_YAML = REPO / "hardware/coral_nexus/protocol/cn_protocol_v1.yaml"
 LAYOUT_JSON = REPO / "hardware/coral_nexus/protocol/generated/cn_layout.json"
 
-CN_ABI_VERSION = 1
+CN_ABI_VERSION = 2
 CN_OK = 0
 CN_ERR_ARGS = 1
 CN_ERR_STATE = 2
@@ -36,6 +42,16 @@ CN_ERR_ABI = 4
 CN_ERR_FATAL_DUT = 5
 CN_EP_NONE = 0
 CN_EP_PAYLOAD_READY_MISMATCH = 1
+CN_EP_SIDEBAND_MISMATCH = 2
+CN_EP_RETIRE_LANE_RANGE = 3
+
+CN_REC_G2T_ACCEPT = 1
+CN_REC_T2G_BEAT = 2
+CN_REC_RETIRE = 3
+
+CN_META_NONE = 0
+CN_META_INSTALL_HANDLE = 1
+CN_META_RETIRE_EDGE = 2
 
 CN_STUB_FLAG_CORRUPT_T2G = 0x01
 CN_STUB_FLAG_EMIT_MEM_REQ = 0x02
@@ -44,14 +60,63 @@ CN_STUB_FLAG_LIFECYCLE = 0x08
 CN_STUB_FLAG_FAIL_HOLD = 0x10
 CN_STUB_FLAG_INPUT_RELEASED = 0x20
 CN_STUB_FLAG_FAIL_FINAL = 0x40
-CN_STUB_FLAG_KNOWN_MASK = 0x7F
+CN_STUB_FLAG_SEQ_FLIP = 0x80
+CN_STUB_FLAG_KNOWN_MASK = 0xFF
 CN_STUB_MAX_LIFECYCLE_TILES = 4
+
+# Build-target bounds mirrored from cn_abi.h defaults (the C side re-validates everything).
+CN_MAX_SETUPS = 8
+CN_SETUP_PROG_ID_MAX = (1 << 8) - 1  # C030 PROG_ID_W
+CN_SETUP_EPOCH_MAX = (1 << 32) - 1  # C030 EPOCH_W
+CN_SETUP_ADDR_MAX = (1 << 32) - 1  # C030 ADDR_W
+CN_SETUP_SLOT_BYTES = 4096
+
+# The C collect ring is exactly 256 records; every record serializes a 24-byte descriptor plus
+# at most 136 payload bytes. The wrapper's buffer holds the worst case, so a user that matches
+# the documented collect discipline can never hit CN_ERR_RANGE on capacity.
+CN_MAX_COLLECT_RECORDS = 256
+CN_COLLECT_BUFFER_BYTES = 8 + CN_MAX_COLLECT_RECORDS * (24 + 136)
+
+CN_RETIRE_WORD_NAMES = (
+  "ctx_slot",
+  "ctx_generation",
+  "op_seq",
+  "subop_id",
+  "pc",
+  "instruction",
+  "raw_debug_idx",
+  "scalar_data_low32",
+  "trap",
+  "flags_valid",
+  "fflags",
+  "vxsat",
+  "replace_fflags",
+  "replace_vxsat",
+  "commits_frm",
+  "frm_value",
+)
+CN_RETIRE_PAYLOAD_BYTES = 64
+
 
 class CnAbiError(RuntimeError):
   def __init__(self, code: str, detail: str = "") -> None:
     super().__init__(f"{code}: {detail}" if detail else code)
     self.code = code
     self.detail = detail
+
+
+class CnProgramSetup(ctypes.Structure):
+  _fields_ = [
+    ("program_id", ctypes.c_uint64),
+    ("version", ctypes.c_uint64),
+    ("package_hash", ctypes.c_uint8 * 32),
+    ("program_epoch", ctypes.c_uint64),
+    ("slot_address", ctypes.c_uint64),
+    ("text_base", ctypes.c_uint64),
+    ("text_bytes", ctypes.c_uint64),
+    ("text_sha256", ctypes.c_uint8 * 32),
+    ("entry_pc", ctypes.c_uint64),
+  ]
 
 
 class CnBeginCfg(ctypes.Structure):
@@ -62,7 +127,12 @@ class CnBeginCfg(ctypes.Structure):
     ("inject_fatal_at_tick", ctypes.c_int32),
     ("inject_abort_at_tick", ctypes.c_int32),
     ("trace", ctypes.c_uint8),
-    ("reserved", ctypes.c_uint8 * 7),
+    ("stub_flags", ctypes.c_uint8),
+    ("cfg_reserved", ctypes.c_uint16),
+    ("tile_id", ctypes.c_uint32),
+    ("setup_count", ctypes.c_uint32),
+    ("cfg_reserved2", ctypes.c_uint32),
+    ("setups", ctypes.POINTER(CnProgramSetup)),
   ]
 
 
@@ -93,6 +163,8 @@ class CnStatus(ctypes.Structure):
     ("proto_err", ctypes.c_uint32),
     ("message_seq_gap_seen", ctypes.c_uint32),
     ("accepted_but_unreturned_credit", ctypes.c_uint32),
+    ("setup_committed", ctypes.c_uint32),
+    ("setup_total", ctypes.c_uint32),
     ("reserved", ctypes.c_uint32),
     ("tick_count", ctypes.c_uint64),
     ("posedge_count", ctypes.c_uint64),
@@ -101,15 +173,132 @@ class CnStatus(ctypes.Structure):
     ("accepted_beats", ctypes.c_uint64),
     ("returned_beats", ctypes.c_uint64),
     ("staged_pending", ctypes.c_uint64),
+    ("retire_records", ctypes.c_uint64),
   ]
 
 
 @dataclass(frozen=True)
+class TrustedProgramSetup:
+  """One Loader-verified trusted setup for `bp_begin`: full identity, placement, digest, entry.
+
+  Every value originates in a verified package/ELF, never in wire or blob traffic. The C ABI
+  re-validates all of these bounds at `bp_begin` and fails closed; this Python-side check only
+  fails earlier and louder.
+  """
+
+  program_id: int
+  version: int
+  package_hash: bytes
+  program_epoch: int
+  slot_address: int
+  text_base: int
+  text_bytes: int
+  text_sha256: bytes
+  entry_pc: int
+
+  def __post_init__(self) -> None:
+    for name in (
+      "program_id",
+      "version",
+      "program_epoch",
+      "slot_address",
+      "text_base",
+      "text_bytes",
+      "entry_pc",
+    ):
+      value = getattr(self, name)
+      if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise TypeError(f"TrustedProgramSetup.{name} must be a non-negative int, got {value!r}")
+    if isinstance(self.package_hash, memoryview):
+      object.__setattr__(self, "package_hash", self.package_hash.tobytes())
+    if isinstance(self.text_sha256, memoryview):
+      object.__setattr__(self, "text_sha256", self.text_sha256.tobytes())
+    if not isinstance(self.package_hash, bytes) or len(self.package_hash) != 32:
+      raise ValueError("package_hash must be 32 bytes")
+    if not isinstance(self.text_sha256, bytes) or len(self.text_sha256) != 32:
+      raise ValueError("text_sha256 must be 32 bytes")
+    if not 1 <= self.program_id <= CN_SETUP_PROG_ID_MAX:
+      raise ValueError(f"program_id {self.program_id} does not fit the target PROG_ID container")
+    if self.program_epoch > CN_SETUP_EPOCH_MAX:
+      raise ValueError(f"program_epoch {self.program_epoch} does not fit the target EPOCH container")
+    for name in ("text_base", "text_bytes", "entry_pc"):
+      if getattr(self, name) > CN_SETUP_ADDR_MAX:
+        raise ValueError(f"{name} does not fit the target ADDR container")
+    if not 1 <= self.text_bytes <= CN_SETUP_SLOT_BYTES:
+      raise ValueError(f"text_bytes {self.text_bytes} outside one {CN_SETUP_SLOT_BYTES}B slot")
+    if self.text_base % CN_SETUP_SLOT_BYTES != 0:
+      raise ValueError(f"text_base {self.text_base:#x} is not slot-aligned")
+    if self.slot_address != self.text_base:
+      raise ValueError("slot_address must equal the pre-linked text_base")
+    if not self.text_base <= self.entry_pc < self.text_base + self.text_bytes:
+      raise ValueError("entry_pc must lie inside the verified text")
+
+  def to_c(self) -> CnProgramSetup:
+    c = CnProgramSetup()
+    c.program_id = self.program_id
+    c.version = self.version
+    for i, b in enumerate(self.package_hash):
+      c.package_hash[i] = b
+    c.program_epoch = self.program_epoch
+    c.slot_address = self.slot_address
+    c.text_base = self.text_base
+    c.text_bytes = self.text_bytes
+    for i, b in enumerate(self.text_sha256):
+      c.text_sha256[i] = b
+    c.entry_pc = self.entry_pc
+    return c
+
+
+@dataclass(frozen=True)
 class CollectedRecord:
+  """One typed ABI v2 collect record. `data` carries the T2G beat bytes or the 64-byte native
+  retirement lane payload; a G2T acceptance receipt carries no trailing bytes."""
+
   slot_id: int
-  is_t2g: bool
+  kind: int
   byte_len: int
-  wire_bytes: bytes
+  metadata_kind: int
+  metadata_value: int
+  data: bytes
+
+  @property
+  def is_t2g(self) -> bool:
+    return self.kind == CN_REC_T2G_BEAT
+
+  @property
+  def wire_bytes(self) -> bytes:
+    return self.data
+
+
+@dataclass(frozen=True)
+class NativeRetirement:
+  """One native retirement lane decoded structurally from its 64-byte collect payload.
+
+  Transport-level decode only: the values are whatever the lane exported at the accepting edge,
+  in the frozen 16-word order; no arithmetic is performed on them here.
+  """
+
+  lane: int
+  edge_ordinal: int  # the accepting edge ordinal (DUT posedge_count after that edge)
+  words: tuple[int, ...]  # 16 u32 words in the frozen order
+
+  def __post_init__(self) -> None:
+    if len(self.words) != 16:
+      raise ValueError(f"a native retirement lane is exactly 16 u32 words, got {len(self.words)}")
+
+  def field(self, name: str) -> int:
+    return self.words[CN_RETIRE_WORD_NAMES.index(name)]
+
+  @classmethod
+  def parse(cls, record: CollectedRecord) -> NativeRetirement:
+    if record.kind != CN_REC_RETIRE:
+      raise CnAbiError("NOT_A_RETIREMENT", f"kind={record.kind}")
+    if record.byte_len != CN_RETIRE_PAYLOAD_BYTES or len(record.data) != CN_RETIRE_PAYLOAD_BYTES:
+      raise CnAbiError("RETIRE_PAYLOAD_CORRUPT", f"byte_len={record.byte_len}")
+    if record.metadata_kind != CN_META_RETIRE_EDGE:
+      raise CnAbiError("RETIRE_METADATA_MISSING", f"metadata_kind={record.metadata_kind}")
+    words = struct.unpack("<16I", record.data)
+    return cls(lane=record.slot_id, edge_ordinal=record.metadata_value, words=words)
 
 
 def expected_abi_hash(
@@ -162,7 +351,7 @@ def expected_slot_geometries(layout_path: Path = LAYOUT_JSON) -> list[dict[str, 
 
 
 def parse_collect_buffer(raw: bytes | memoryview) -> list[CollectedRecord]:
-  """Decode the binary `bp_collect` buffer into `CollectedRecord` entries."""
+  """Decode the binary `bp_collect` buffer into typed ABI v2 `CollectedRecord` entries."""
   mv = memoryview(raw)
   if len(mv) < 8:
     raise CnAbiError("COLLECT_CORRUPT", f"header shorter than 8 bytes ({len(mv)})")
@@ -172,21 +361,28 @@ def parse_collect_buffer(raw: bytes | memoryview) -> list[CollectedRecord]:
   cursor = 8
   records: list[CollectedRecord] = []
   for _ in range(count):
-    if cursor + 8 > total_bytes:
-      raise CnAbiError("COLLECT_CORRUPT", "truncated record header")
-    slot_id, tagged_len = struct.unpack_from("<II", mv, cursor)
-    cursor += 8
-    is_t2g = bool(tagged_len & 0x80000000)
-    byte_len = int(tagged_len & 0x7FFFFFFF)
-    if is_t2g:
-      if cursor + byte_len > total_bytes:
-        raise CnAbiError("COLLECT_CORRUPT", "truncated T2G frame bytes")
-      payload = bytes(mv[cursor : cursor + byte_len])
-      cursor += byte_len
+    if cursor + 24 > total_bytes:
+      raise CnAbiError("COLLECT_CORRUPT", "truncated record descriptor")
+    slot_id, kind, byte_len, metadata_kind, metadata_value = struct.unpack_from("<IIIIQ", mv, cursor)
+    cursor += 24
+    if kind not in (CN_REC_G2T_ACCEPT, CN_REC_T2G_BEAT, CN_REC_RETIRE):
+      raise CnAbiError("COLLECT_CORRUPT", f"unknown record kind {kind}")
+    if kind == CN_REC_G2T_ACCEPT:
+      data = b""
     else:
-      payload = b""
+      if cursor + byte_len > total_bytes:
+        raise CnAbiError("COLLECT_CORRUPT", "truncated record payload")
+      data = bytes(mv[cursor : cursor + byte_len])
+      cursor += byte_len
     records.append(
-      CollectedRecord(slot_id=int(slot_id), is_t2g=is_t2g, byte_len=byte_len, wire_bytes=payload)
+      CollectedRecord(
+        slot_id=int(slot_id),
+        kind=int(kind),
+        byte_len=int(byte_len),
+        metadata_kind=int(metadata_kind),
+        metadata_value=int(metadata_value),
+        data=data,
+      )
     )
   return records
 
@@ -211,7 +407,9 @@ def load(so_path: Path | str = DEFAULT_STUB, *, verify_hash: bool = True) -> CnA
 class CnAbi:
   """Preallocated ctypes wrapper over the 8 authoritative C ABI functions."""
 
-  def __init__(self, lib: ctypes.CDLL, path: Path, *, collect_capacity: int = 16384) -> None:
+  def __init__(
+    self, lib: ctypes.CDLL, path: Path, *, collect_capacity: int = CN_COLLECT_BUFFER_BYTES
+  ) -> None:
     self._lib = lib
     self.path = path
     self._sim: ctypes.c_void_p | None = None
@@ -255,9 +453,26 @@ class CnAbi:
       raise CnAbiError("ABI_HASH_UNTERMINATED")
     return bytes(buf[:128]).decode("ascii")
 
-  def begin(self, cfg: CnBeginCfg) -> None:
+  def begin(
+    self, cfg: CnBeginCfg, setups: tuple[TrustedProgramSetup, ...] | list[TrustedProgramSetup] = ()
+  ) -> None:
+    """Start one session. The counted setup array is deep-copied by `bp_begin`; this wrapper only
+    keeps it alive for the duration of the call."""
     if self._sim is not None:
       raise CnAbiError("ALREADY_BEGUN")
+    if len(setups) > CN_MAX_SETUPS:
+      raise CnAbiError("SETUP_TABLE_OVERFLOW", f"{len(setups)} > {CN_MAX_SETUPS}")
+    keys = [(s.program_id, s.version, s.program_epoch, s.package_hash) for s in setups]
+    if len(set(keys)) != len(keys):
+      raise CnAbiError("SETUP_DUPLICATE_KEY", "the trusted-setup table keys by the full identity")
+    array = (CnProgramSetup * max(len(setups), 1))()
+    for i, setup in enumerate(setups):
+      array[i] = setup.to_c()
+    cfg.abi_version = CN_ABI_VERSION
+    cfg.setup_count = len(setups)
+    cfg.setups = (
+      ctypes.cast(array, ctypes.POINTER(CnProgramSetup)) if setups else ctypes.POINTER(CnProgramSetup)()
+    )
     handle = self._lib.bp_begin(ctypes.byref(cfg))
     if not handle:
       raise CnAbiError("BEGIN_FAILED")

@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
-# build --prepare-only handler (C019): generate + validate one cs1 target WITHOUT claiming any full Tile
-# compile. It (1) re-renders every target from its sources and byte-compares the committed files,
-# (2) validates the target through the C008 constraint consumer, (3) compiles a GENERATED C consumer of the
-# target constants with the pinned C004 RV32 toolchain -- runnability evidence is a real compile, not field
-# equality. A cs1_c* config is required; kind p0_upstream is refused (that is the baseline command's input).
+# build handler (C019 prepare-only + C040e full build).
+#
+# --prepare-only: generate + validate one cs1 target WITHOUT claiming any full Tile
+#   compile. It (1) re-renders every target from its sources and byte-compares the committed
+#   files, (2) validates the target through the C008 constraint consumer, (3) compiles a
+#   GENERATED C consumer of the target constants with the pinned C004 RV32 toolchain.
+#
+# bare `cn build --config <cs1_target> --out <dir>`: the full C040e build. It validates the
+#   target, re-checks the committed generated targets, materializes a FRESH coralnpu work
+#   tree (source lock + overlay + patch series), and runs the offline locked-image Bazel
+#   build of the variant-selected `//sim/cabi:libcn_cosim_c{1,2}.so` against the C004/C005
+#   offline caches. The container runs with --network=none: a build that cannot resolve
+#   every dependency offline fails closed. The resulting library is copied to
+#   `$OUT/libcn_cosim.so` and evidence is written to `build_meta.json`.
+#
+# Offline caches (all must exist, missing -> exit 3, never a network fallback):
+#   out/coral_nexus/C005/work-coralnpu/{disk-cache,repo-cache,vendor-cache}
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 H="$(cd "$here/../.." && pwd)"
@@ -18,25 +30,59 @@ while [ $# -gt 0 ]; do
     *) echo "error: build: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-[ "$prepare_only" = "1" ] || { echo "error: only --prepare-only is implemented (full build is C040)" >&2; exit 4; }
-[ -n "$config" ] || { echo "error: build --prepare-only requires --config" >&2; exit 2; }
+[ -n "$config" ] || { echo "error: build requires --config" >&2; exit 2; }
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"
 
-python3 - "$config" <<'PY'
+# Config must be a cs1_target; resolve it once for both paths.
+[ -f "$config" ] || { echo "error: build: config $config not found" >&2; exit 2; }
+CFG_DIR="$(cd "$(dirname "$config")" && pwd)"
+CFG_ABS="$CFG_DIR/$(basename "$config")"
+[ -f "$CFG_ABS" ] || { echo "error: build: config $config not found" >&2; exit 2; }
+
+python3 - "$CFG_ABS" <<'PY'
 import sys
 from pathlib import Path
 import yaml
 
 cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
 if cfg.get("kind") != "cs1_target":
-    print(f"error: build --prepare-only needs a cs1_target config, got kind {cfg.get('kind')!r}", file=sys.stderr)
+    print(f"error: build needs a cs1_target config, got kind {cfg.get('kind')!r}", file=sys.stderr)
+    raise SystemExit(3)
+PY
+[ $? -eq 0 ] || exit 3
+
+# The supplied config must BE the canonical committed target byte-for-byte.
+# gen_targets --check (below) validates the committed files, but the evidence
+# receipts record this file's fingerprints: a copy carrying altered constraint
+# values or a foreign fingerprint under a canonical name would otherwise
+# attest the canonical RTL against a forged config. Byte comparison is the
+# only semantics-free test: the targets are machine-rendered, so any drift
+# (even whitespace) fails closed. A target that differs legitimately is not a
+# frozen C019 target and has no build path at all.
+python3 - "$CFG_ABS" "$H/configs" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+supplied = Path(sys.argv[1])
+configs = Path(sys.argv[2])
+name = yaml.safe_load(supplied.read_text()).get("name", "")
+canonical = configs / f"{name}.yaml"
+if not canonical.is_file():
+    print(f"error: build: target {name!r} has no canonical committed config at {canonical}", file=sys.stderr)
+    raise SystemExit(3)
+if canonical.read_bytes() != supplied.read_bytes():
+    print(f"error: build: supplied config is not byte-identical to the canonical target {canonical}", file=sys.stderr)
+    print("error: build: receipts attest the canonical target only; altered copies have no evidence path", file=sys.stderr)
     raise SystemExit(3)
 PY
 [ $? -eq 0 ] || exit 3
 
 python3 "$H/scripts/lib/gen_targets.py" --check || { echo "error: committed targets are stale or hand-edited" >&2; exit 1; }
 
-python3 - "$config" "$out" "$H" "$ROOT" <<'PY'
+if [ "$prepare_only" = "1" ]; then
+python3 - "$CFG_ABS" "$out" "$H" "$ROOT" <<'PY'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 import yaml
@@ -96,3 +142,144 @@ if proc.returncode != 0:
     raise SystemExit(1)
 print(json.dumps(verdict, indent=2))
 PY
+exit $?
+fi
+
+# =============================================================================
+# Full C040e build (bare `cn build`)
+# =============================================================================
+
+# ---- target/variant resolution (fail closed on anything but the frozen cs1 set)
+read -r TARGET_NAME CTX_COUNT CONSTRAINTS_SHA <<<"$(python3 - "$CFG_ABS" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
+print(cfg["name"], cfg["constraints"]["context_count"], cfg["fingerprints"]["constraints_sha256"])
+PY
+)"
+case "$TARGET_NAME:$CTX_COUNT" in
+  cs1_c1:1) VARIANT=c1 ;;
+  cs1_c2:2) VARIANT=c2 ;;
+  *) echo "error: build: cs1 target '$TARGET_NAME' with context_count=$CTX_COUNT is not a frozen C019 target variant" >&2; exit 3 ;;
+esac
+BAZEL_TARGET="//sim/cabi:libcn_cosim_${VARIANT}.so"
+
+# ---- offline caches (exit 3 when missing; never a network fallback)
+# CN_BUILD_SEED_ROOT overrides the cache location for tests of the fail-closed
+# path; the default is the committed C005 offline seed location.
+SEED_ROOT="${CN_BUILD_SEED_ROOT:-$ROOT/out/coral_nexus/C005/work-coralnpu}"
+for cache in disk-cache repo-cache vendor-cache; do
+  [ -d "$SEED_ROOT/$cache" ] || { echo "error: build: offline cache missing: $SEED_ROOT/$cache (C004/C005 seeds; run the C005 baseline first)" >&2; exit 3; }
+done
+image="$(python3 -c "import json;print(json.load(open('$H/env/image.lock'))['tag'])")"
+docker image inspect "$image" >/dev/null 2>&1 || { echo "error: build: locked image $image not present" >&2; exit 3; }
+
+# ---- fresh materialization inside the attempt dir
+WORK="$out/work"
+if [ -e "$WORK" ]; then
+  if [ -f "$WORK/materialize_manifest.json" ]; then
+    # Bazel output trees are read-only even for their owner: restore write permission
+    # before deleting, or a rebuild into the same --out fails with permission errors.
+    chmod -R u+w "$WORK" 2>/dev/null || true
+    rm -rf "$WORK"
+  else
+    echo "error: build: $WORK exists and carries no materialize manifest; refusing to delete foreign data" >&2
+    exit 3
+  fi
+fi
+bash "$H/scripts/lib/materialize.sh" \
+  --lock "$H/env/sources.lock" \
+  --out "$WORK" \
+  --sources coralnpu > "$out/materialize.log" 2>&1 || {
+  echo "error: build: materialize failed; see $out/materialize.log" >&2; exit 1; }
+MANIFEST_SHA="$(sha256sum "$WORK/materialize_manifest.json" | awk '{print $1}')"
+echo "[build] materialized fresh work root: $WORK (manifest sha256 $MANIFEST_SHA)"
+
+# ---- in-container offline build script (written into /out, executed inside)
+cat > "$out/cosim_build_inside.sh" <<'INSIDE'
+#!/usr/bin/env bash
+# Runs INSIDE the locked container with --network=none. Builds the
+# variant-selected CN C ABI shared library against the offline caches and
+# copies it plus its digests into /out.
+set -euo pipefail
+TARGET="$1"
+cd /work/coralnpu
+mkdir -p /work/bazel-root /tmp/bazel-out
+bazel --output_user_root=/work/bazel-root build -c opt \
+  --disk_cache=/bcache/disk --repository_cache=/bcache/repo \
+  --vendor_dir=/bcache/vendor --symlink_prefix=/tmp/bazel- \
+  "$TARGET" > /out/bazel-build.log 2>&1
+rc=$?
+echo "$rc" > /out/bazel-build-exit-code
+cat /out/bazel-build.log
+[ "$rc" = 0 ]
+exec_root="$(bazel --output_user_root=/work/bazel-root info output_base)/execroot/_main"
+soname="${TARGET##*:}"
+so="$(ls "$exec_root"/bazel-out/*/bin/sim/cabi/"$soname" 2>/dev/null | head -1)"
+[ -n "$so" ] && [ -f "$so" ] || { echo "error: built library not found under bazel-out" >&2; exit 1; }
+rm -f /out/libcn_cosim.so
+cp -f "$so" /out/libcn_cosim.so
+sha256sum /out/libcn_cosim.so | awk '{print $1}' > /out/library.sha256
+sha256sum "$so" | awk -v p="$so" '{print $1"  "p}' > /out/bazel-artifact.sha256
+# dynamic-link smoke: the library must load and export the ABI v2 entry points.
+python3 - <<'PYEOF'
+import ctypes
+lib = ctypes.CDLL("/out/libcn_cosim.so")
+missing = []
+for sym in ("bp_abi_info", "bp_begin", "bp_layout", "bp_drive", "bp_tick",
+            "bp_collect", "bp_status", "bp_destroy"):
+    try:
+        getattr(lib, sym)
+    except AttributeError:
+        missing.append(sym)
+if missing:
+    raise SystemExit(f"missing exported ABI symbols: {missing}")
+print("dlopen smoke: libcn_cosim.so loads and exports all 8 ABI v2 entry points")
+PYEOF
+INSIDE
+chmod +x "$out/cosim_build_inside.sh"
+
+echo "[build] starting offline Bazel build of $BAZEL_TARGET inside $image (network=none)"
+docker run --rm --network=none --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp \
+  -v "$WORK:/work" -v "$out:/out" \
+  -v "$SEED_ROOT/disk-cache:/bcache/disk" \
+  -v "$SEED_ROOT/repo-cache:/bcache/repo" \
+  -v "$SEED_ROOT/vendor-cache:/bcache/vendor" \
+  "$image" \
+  bash /out/cosim_build_inside.sh "$BAZEL_TARGET" > "$out/build-container.log" 2>&1
+rc=$?
+tail -40 "$out/build-container.log" || true
+if [ "$rc" != 0 ]; then
+  echo "error: build: container build failed (rc=$rc); see $out/build-container.log and $out/bazel-build.log" >&2
+  exit 1
+fi
+[ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
+LIB_SHA="$(cat "$out/library.sha256")"
+
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" <<'PY'
+import json, sys
+from pathlib import Path
+
+out, image, target, ctx, constraints_sha, bazel_target, manifest_sha, lib_sha = sys.argv[1:9]
+meta = {
+    "schema": "cn_cosim_build/v1",
+    "image": image,
+    "target": target,
+    "context_count": int(ctx),
+    "constraints_sha256": constraints_sha,
+    "bazel_target": bazel_target,
+    "materialize_manifest_sha256": manifest_sha,
+    "library_sha256": lib_sha,
+    "offline": {
+        "network": "none",
+        "disk_cache": "out/coral_nexus/C005/work-coralnpu/disk-cache",
+        "repo_cache": "out/coral_nexus/C005/work-coralnpu/repo-cache",
+        "vendor_dir": "out/coral_nexus/C005/work-coralnpu/vendor-cache",
+    },
+}
+(Path(out) / "build_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+print(json.dumps(meta, indent=2, sort_keys=True))
+PY
+echo "[build] libcn_cosim.so ($TARGET_NAME, sha256 $LIB_SHA) at $out/libcn_cosim.so"

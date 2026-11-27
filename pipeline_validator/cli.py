@@ -216,6 +216,41 @@ def main(argv=None) -> int:
   mode.add_argument("--ir-file", metavar="PATH", help="load one external source IR module")
   mode.add_argument("--compiled-file", metavar="PATH", help="load and run one compiled JSON artifact")
   parser.add_argument(
+    "--cosim-scenario",
+    metavar="PATH",
+    help="run one cn_one_tile_scalar_smoke/v1 cosim scenario through the RTL boundary harness (C040e)",
+  )
+  parser.add_argument(
+    "--cosim-backend",
+    metavar="KIND",
+    default="rtl",
+    help="cosim backend (only 'rtl' is implemented; stub tiers are unit-only)",
+  )
+  parser.add_argument(
+    "--rtl-tile-mask",
+    metavar="MASK",
+    default=None,
+    help="bitmask of Tiles driven by RTL backends, e.g. 0x1 (required with --cosim-scenario)",
+  )
+  parser.add_argument(
+    "--cosim-config",
+    metavar="PATH",
+    default=None,
+    help="cs1 target config the cosim machine is built from (required with --cosim-scenario)",
+  )
+  parser.add_argument(
+    "--cosim-library",
+    metavar="PATH",
+    default=None,
+    help="path of libcn_cosim.so (default: out/coral_nexus/build/libcn_cosim.so)",
+  )
+  parser.add_argument(
+    "--cosim-out",
+    metavar="PATH",
+    default=None,
+    help="cosim evidence output directory (required with --cosim-scenario)",
+  )
+  parser.add_argument(
     "--scenario", metavar="PATH", help="load PagedAttention scenario defaults, inputs, and Host handlers"
   )
   parser.add_argument(
@@ -321,6 +356,61 @@ def main(argv=None) -> int:
   )
   parser.add_argument("--report", default=None, help="write report to this path (default: stdout)")
   args = parser.parse_args(argv)
+
+  # Cosim harness mode (C040e): a fully separate entry that shares no paged-attention semantics.
+  # The cosim path validates its own inputs and returns the verdict contract exit codes directly.
+  if args.cosim_scenario is not None:
+    conflicts = []
+    if args.scenario is not None:
+      conflicts.append("--scenario")
+    if args.workload is not None:
+      conflicts.append("--workload")
+    if args.all:
+      conflicts.append("--all")
+    if args.list:
+      conflicts.append("--list")
+    if args.ir_file is not None:
+      conflicts.append("--ir-file")
+    if args.compiled_file is not None:
+      conflicts.append("--compiled-file")
+    if args.compile_only:
+      conflicts.append("--compile-only")
+    if args.print_ir:
+      conflicts.append("--print-ir")
+    if conflicts:
+      parser.error(f"--cosim-scenario cannot be combined with {', '.join(conflicts)}")
+    missing = []
+    if args.rtl_tile_mask is None:
+      missing.append("--rtl-tile-mask")
+    if args.cosim_config is None:
+      missing.append("--cosim-config")
+    if args.cosim_out is None:
+      missing.append("--cosim-out")
+    if missing:
+      parser.error(f"--cosim-scenario requires {', '.join(missing)}")
+    try:
+      rtl_tile_mask = int(args.rtl_tile_mask, 0)
+    except ValueError:
+      parser.error(f"--rtl-tile-mask must be an integer literal (e.g. 0x1), got {args.rtl_tile_mask!r}")
+    if rtl_tile_mask < 1:
+      parser.error("--rtl-tile-mask must name at least one tile")
+    from .cosim.run import run_cosim
+
+    return run_cosim(
+      Path(args.cosim_scenario),
+      backend=args.cosim_backend,
+      rtl_tile_mask=rtl_tile_mask,
+      config=Path(args.cosim_config),
+      out=Path(args.cosim_out),
+      library=Path(args.cosim_library) if args.cosim_library is not None else None,
+    )
+  if (
+    args.rtl_tile_mask is not None
+    or args.cosim_config is not None
+    or args.cosim_out is not None
+    or args.cosim_library is not None
+  ):
+    parser.error("cosim flags require --cosim-scenario")
 
   if args.compiled_file is not None and (
     args.compile_only

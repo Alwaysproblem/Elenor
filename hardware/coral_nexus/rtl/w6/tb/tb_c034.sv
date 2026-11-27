@@ -84,6 +84,7 @@ module tb_c034 #(parameter int unsigned CONTEXT_COUNT=2);
   terminal_msg_t msg_o;
   task_status_t finish_status_i;
   word_t terminal_ref_i;
+  logic [CONTEXT_COUNT-1:0] phase_probe_o;  // C040e probe pin: .wildcard needs a same-named net
   wire region_abort=region_failure && (|wake_fail_o) && record_valid_o;
   terminal_store #(.CONTEXT_COUNT(CONTEXT_COUNT),.TILE_ID(0)) terminals (
     .issue_frozen_i(issue_frozen_o),.live_owner_o(live_owner_i),.active_o(live_i),.aborted_o(aborted_i),

@@ -221,7 +221,9 @@ class ObservedNative(RtlTileBackend):
 
   def send(self, msg: BoundaryMessage) -> bytes:
     blob = super().send(msg)
-    sent = BoundaryMessage.from_wire(blob)
+    # The observation log must not silently lose the opaque payload (C040e): the recorded
+    # message is the exact logical message that was sent, payload included.
+    sent = BoundaryMessage.from_wire(blob, payload=msg.payload)
     self.sent.append(sent)
     self.timeline.append(("sent", sent))
     return blob

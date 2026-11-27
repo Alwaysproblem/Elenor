@@ -166,7 +166,7 @@ def run_all(repo_root: Path, so_path: Path, out_dir: Path) -> dict[str, object]:
   cfg_gl.ready_seed = 0xFFFFFFFF
   cfg_gl.inject_fatal_at_tick = -1
   cfg_gl.inject_abort_at_tick = -1
-  cfg_gl.reserved[0] = cn_abi.CN_STUB_FLAG_GLITCH_PAYLOAD
+  cfg_gl.stub_flags = cn_abi.CN_STUB_FLAG_GLITCH_PAYLOAD
   gl_abi.begin(cfg_gl)
   try:
     gl_abi.drive([(0, wire.pack("QUERY_CAPS", {"txn_id": 1}, message_seq=0))])
@@ -284,6 +284,7 @@ def run_all(repo_root: Path, so_path: Path, out_dir: Path) -> dict[str, object]:
           "program_epoch": 3,
           "hbm_chunk_len": 160,
         },
+        payload=bytes((i * 3 + 1) % 256 for i in range(160)),  # declared chunk rides as raw blob beats
       ),
       tp.BoundaryMessage(
         "MEM_RSP",

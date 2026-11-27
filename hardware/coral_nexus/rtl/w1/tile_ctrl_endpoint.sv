@@ -159,6 +159,11 @@ module tile_ctrl_endpoint
   input  owner_t [CONTEXT_COUNT-1:0]     phase_req_owner_i,
   input  logic [CONTEXT_COUNT-1:0]       phase_req_direction_i,
 
+  // Presentation-independent admission probe for the Core's ownerReady scheduling
+  // hint: the terminal store's per-slot state, minus only the freeze. The handshake
+  // itself stays valid-gated — never substitute one for the other.
+  output logic [CONTEXT_COUNT-1:0]       phase_probe_o,
+
   // ---- Tile-top facts: residency owner, fetch gate, profile ----
   input  logic [CONTEXT_COUNT-1:0] program_ready_i,
   input  logic [CONTEXT_COUNT-1:0] fetch_gate_open_i,
@@ -370,6 +375,7 @@ module tile_ctrl_endpoint
   logic ts_phase_in_direction;
   logic [CONTEXT_COUNT-1:0] ts_active, ts_retire_sent, ts_completion_pending, ts_aborted;
   logic [CONTEXT_COUNT-1:0] ts_phase_pending;
+  logic [CONTEXT_COUNT-1:0] ts_phase_probe;
   owner_t [CONTEXT_COUNT-1:0] ts_live_owner;
   cmd_kind_t cmd_kind;
   logic [TIX_W-1:0] cmd_tix;
@@ -1585,8 +1591,11 @@ module tile_ctrl_endpoint
     .msg_valid_o(ts_msg_valid), .msg_o(ts_msg), .msg_ready_i(ts_msg_ready),
     .active_o(ts_active), .ready_pending_o(), .retire_sent_o(ts_retire_sent),
     .completion_pending_o(ts_completion_pending),
-    .live_owner_o(ts_live_owner), .aborted_o(ts_aborted), .phase_pending_o(ts_phase_pending)
+    .live_owner_o(ts_live_owner), .aborted_o(ts_aborted), .phase_pending_o(ts_phase_pending),
+    .phase_probe_o(ts_phase_probe)
   );
+
+  assign phase_probe_o = ts_phase_probe & {CONTEXT_COUNT{~ep_issue_frozen}};
 
   reset_endpoint #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .TILE_ID(TILE_ID)

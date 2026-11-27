@@ -52,8 +52,9 @@ from ..memory.allocator import (
   MemoryInvariantError,
 )
 from ..runtime.event_table import EventProtocolError
-from ..runtime.program_table import ProgramIdentity, ResidencyError
+from ..runtime.program_table import ProgramIdentity, ResidencyError, ResidencyState
 from . import wire
+from .native_services import ServicePacket
 from .tile_port import BoundaryMessage, TaskKey, wire_message_seq
 
 if TYPE_CHECKING:  # tile_group imports this module at module scope; stay import-cycle free
@@ -131,6 +132,12 @@ class AdmissionTicket:
   bind_sent: int = 0  # descriptor frames already on the link
   bind_program: dict[str, int | bytes] = field(default_factory=dict)
   memory_bindings: dict[int, AllocationHandle] = field(default_factory=dict)
+  # Real PROGRAM lifecycle ownership (C040e). ``program_ref_owned`` means this
+  # ticket itself holds exactly one manager reference keyed by ``key``.  A cold
+  # install may authorize FINAL only after the actual PROGRAM_READY frame it
+  # generated was accepted on this link; a warm hit carries no new frame.
+  program_ref_owned: bool = False
+  program_wire_ready_required: bool = False
 
   @property
   def can_retire(self) -> bool:
@@ -196,6 +203,10 @@ class AdmissionCoordinator:
       "candidate_scans": 0,
       "bind_descs_sent": 0,
       "binds_issued": 0,
+      "program_warm_hits": 0,
+      "program_cold_installs": 0,
+      "program_ready_waits": 0,
+      "program_references_released": 0,
     }
 
   # ---- candidate selection (migrated from TileGroup._step_task_admission) ----
@@ -533,6 +544,11 @@ class AdmissionCoordinator:
         ):
           self._begin_compensation(ticket, cycle, fault_reason="program epoch changed before FINAL")
           continue
+        if not self._acquire_program(ticket, cycle):
+          continue  # compensation now owns the pre-FINAL hold
+        if not self._program_ready_for_final(ticket):
+          self.stats["program_ready_waits"] += 1
+          continue  # a cold install must earn wire-visible PROGRAM_READY first
         # FINAL is the one irreversible authorization: at most one per Tile per
         # Tick, even when several holds pile up behind CTRL credit.
         if ticket.tile_id in finals_authorized:
@@ -626,7 +642,7 @@ class AdmissionCoordinator:
           ticket.state = AdmissionState.PARENT_PREP
       elif outcome == "WAIT":
         # Pure PLAN WAIT established no peer ticket: nothing to roll back.
-        self._close_wait(ticket, wait_reason or "WAIT_CONTROL_RESOURCE")
+        self._close_wait(ticket, wait_reason or "WAIT_CONTROL_RESOURCE", cycle)
         if ticket.cancel_requested:
           self._fault_cancelled(ticket, cycle)
       else:  # FAULT: no record was created for this txn, but the pairing broke
@@ -922,7 +938,7 @@ class AdmissionCoordinator:
       except EventProtocolError as exc:
         raise AdmissionProtocolError(f"txn {ticket.txn_id}: participant release rejected: {exc}") from exc
       ticket.parent_held = False
-    self._drop(ticket)
+    self._drop(ticket, cycle)
     ticket.completed_cycle = cycle
     self.stats["tickets_completed"] += 1
 
@@ -945,13 +961,13 @@ class AdmissionCoordinator:
       raise MemoryInvariantError(f"tile {ticket.tile_id} lost its boundary port mid-transaction")
     return port
 
-  def _close_wait(self, ticket: AdmissionTicket, wait_reason: str) -> None:
+  def _close_wait(self, ticket: AdmissionTicket, wait_reason: str, cycle: int) -> None:
     """Close a ticket on a true WAIT: zero hold anywhere, fresh retry allowed."""
     ticket.wait_reason = wait_reason
     ticket.route.wait_reasons[ticket.tile_id] = wait_reason
     self.stats["tickets_wait_closed"] += 1
     ticket.state = AdmissionState.COMPENSATED
-    self._drop(ticket)
+    self._drop(ticket, cycle)
 
   def _begin_compensation(
     self,
@@ -985,7 +1001,7 @@ class AdmissionCoordinator:
     ):
       return  # parent refs are free; retain the control record until a fresh version is known
     ticket.state = AdmissionState.COMPENSATED
-    self._drop(ticket)
+    self._drop(ticket, cycle)
     if ticket.cancel_requested:
       self._fault_cancelled(ticket, cycle)
 
@@ -994,7 +1010,7 @@ class AdmissionCoordinator:
     self._fault(ticket.route, reason, cycle)
     self.stats["tickets_faulted"] += 1
     ticket.state = AdmissionState.COMPENSATED
-    self._drop(ticket)
+    self._drop(ticket, cycle)
 
   def _fault_cancelled(self, ticket: AdmissionTicket, cycle: int) -> None:
     """After an explicit pre-FINAL cancellation no new acceptance may happen."""
@@ -1010,7 +1026,8 @@ class AdmissionCoordinator:
     seq.mark_fault(reason)
     self.group.on_scheduler_fault(seq, reason, cycle)
 
-  def _drop(self, ticket: AdmissionTicket) -> None:
+  def _drop(self, ticket: AdmissionTicket, cycle: int) -> None:
+    self._release_program(ticket, cycle)
     self.tickets.pop((ticket.tile_id, ticket.key), None)
     self._txn_index.pop(ticket.txn_id, None)
     owners = self._slot_owner.get(ticket.tile_id)
@@ -1109,6 +1126,110 @@ class AdmissionCoordinator:
     if prior is not None and prior != registration:
       raise ValueError(f"launch binding {binding_id!r} cannot be rebound")
     self._launches[key] = registration
+
+  # ---- real PROGRAM lifecycle (C040e) ---------------------------------------
+
+  def _launch_identity(self, ticket: AdmissionTicket) -> ProgramIdentity:
+    launch = self._launches.get((ticket.route.request.binding_id, ticket.route.binding.role_id))
+    if launch is None:
+      raise MemoryInvariantError(
+        f"dispatch binding {ticket.route.request.binding_id!r} has no registered launch"
+      )
+    return launch.identity
+
+  def _acquire_program(self, ticket: AdmissionTicket, cycle: int) -> bool:
+    """Take this ticket's one real program reference after TASK_BIND is accepted.
+
+    Tiles without an attached real PROGRAM service are deliberate module-unit seams: they
+    retain the legacy admission behaviour and never claim managed residency.  With a real
+    service, acquisition is mandatory and exact.  A WAIT takes no reference and compensates
+    the pre-FINAL hold rather than authorizing execution without program text.
+    """
+    manager = self.group.program_table
+    if ticket.program_ref_owned or not manager.has_service(ticket.tile_id):
+      return True
+    identity = self._launch_identity(ticket)
+    try:
+      decision = manager.acquire(identity, ticket.tile_id, holder=ticket.key)
+    except ResidencyError as exc:
+      self._begin_compensation(
+        ticket, cycle, fault_reason=f"program acquire rejected before FINAL: {exc.code}"
+      )
+      return False
+    if decision.kind == "hit":
+      ticket.program_ref_owned = True
+      self.stats["program_warm_hits"] += 1
+      return True
+    if decision.kind == "pending":
+      ticket.program_ref_owned = True
+      ticket.program_wire_ready_required = True
+      self.stats["program_cold_installs"] += 1
+      if decision.outbox:
+        self.group._queue_service_packets(
+          ServicePacket(message, tile_id=ticket.tile_id) for message in decision.outbox
+        )
+      return True
+    if decision.kind == "wait":
+      self._begin_compensation(ticket, cycle, wait_reason=decision.reason or "WAIT_PROGRAM")
+      return False
+    self._begin_compensation(
+      ticket,
+      cycle,
+      fault_reason=f"program acquire refused before FINAL: {decision.reason or decision.kind}",
+    )
+    return False
+
+  def _program_ready_for_final(self, ticket: AdmissionTicket) -> bool:
+    """True only when execution may legally consume this ticket's program reference.
+
+    A module-unit seam without a real PROGRAM service retains legacy control-only behaviour.
+    A warm hit is backed by the manager's ACK-verified resident record; a cold install needs
+    the exact PROGRAM_READY frame generated by this install to have crossed P1 on this link.
+    Enqueueing or even RESIDENT bookkeeping alone is not authorization.
+    """
+    manager = self.group.program_table
+    if not manager.has_service(ticket.tile_id):
+      return True
+    if not ticket.program_ref_owned:
+      return False
+    identity = self._launch_identity(ticket)
+    view = manager.view(identity, ticket.tile_id)
+    if view is None or view.state is not ResidencyState.RESIDENT or view.refs < 1:
+      return False
+    epoch = int(ticket.bind_program.get("program_epoch", -1))
+    if view.epoch != epoch:
+      return False
+    if not ticket.program_wire_ready_required:
+      return True
+    ready_seq = self.group.program_ready_wire_seq(ticket.tile_id, identity, epoch)
+    if ready_seq is None:
+      return False
+    return ready_seq <= self._port_or_fail(ticket).g2t_accepted_seq("PROGRAM")
+
+  def _release_program(self, ticket: AdmissionTicket, cycle: int) -> None:
+    """Drop this ticket's exact program reference once, routing any owed invalidation."""
+    if not ticket.program_ref_owned:
+      return
+    manager = self.group.program_table
+    identity = self._launch_identity(ticket)
+    released = False
+    try:
+      step = manager.release(identity, ticket.tile_id, holder=ticket.key)
+      released = True
+    except ResidencyError as exc:
+      if not (
+        exc.code == "REF_NOT_HELD" and manager.fault_dropped_reference(identity, ticket.tile_id, ticket.key)
+      ):
+        raise
+      step = None
+    if step is not None and step.outbox:
+      self.group._queue_service_packets(
+        ServicePacket(message, tile_id=ticket.tile_id) for message in step.outbox
+      )
+    ticket.program_ref_owned = False
+    ticket.program_wire_ready_required = False
+    if released:
+      self.stats["program_references_released"] += 1
 
   def _build_launch_binding(self, ticket: AdmissionTicket, cycle: int) -> None:
     """Resolve descriptors against the live, pinned Group allocations before sending any."""

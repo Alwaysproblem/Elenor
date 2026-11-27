@@ -12,7 +12,6 @@ The analytic timing model (``register``/``ensure_resident``) is asserted to stay
 separate account — no real record consults it and it never manufactures residency proof.
 """
 import hashlib
-import json
 import subprocess
 from pathlib import Path
 
@@ -407,9 +406,11 @@ def test_faulted_manager_refuses_every_real_operation():
   mgr.acquire(ident, 0)
   mgr.fail_install(ident, 0, code="INSTALL_HW_FAULT")
   assert mgr.fault is not None
-  # fail-stop is global: even a tile that was never faulted refuses real-path work
   assert mgr.acquire(ident, 0).kind == "refused"
-  with pytest.raises(ResidencyError, match="RESIDENCY_FAULTED"):
+  # the faulted record and every reference it held were destroyed atomically, so exact
+  # cancellation bookkeeping names that absence rather than inventing a live reference; the
+  # latch still blocks privileged invalidation, patch and every real-path frame
+  with pytest.raises(ResidencyError, match="REF_NOT_HELD"):
     mgr.release(ident, 0)
   with pytest.raises(ResidencyError, match="RESIDENCY_FAULTED"):
     mgr.begin_invalidate(ident, 0)

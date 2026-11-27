@@ -396,6 +396,15 @@ class CoreContextIO(p: Parameters) extends Bundle {
   val rfDebugAddr = Input(UInt(p.scalarRegCountWidth.W))
   val rfObserve   = Input(Bool()) // true: rfDebugAddr owns the RF debug read port
   val perCtxRfData = Output(Vec(p.contextCount, UInt(p.xlen.W)))
+  // C040e / W2-06: launch entry register write. A pulse on launchA0Valid(c) writes the
+  // shared launchA0Data word into GPR x10 of Context c's bank through the ordinary
+  // writeback arbitration, generation-tagged with the live generation. The integrator
+  // pulses it strictly before entryStart, so no instruction of the launching task can
+  // yet exist and the write can never contend with an architectural writeback.
+  // Gated to the external-LSU variant: legacy no-debug/default Core variants
+  // keep their exact IO shape and need no launch injection.
+  val launchA0Valid = Option.when(p.externalScalarLsu)(Input(Vec(p.contextCount, Bool())))
+  val launchA0Data  = Option.when(p.externalScalarLsu)(Input(UInt(p.xlen.W)))
 }
 
 /** Live parent-instruction identities indexed by (Context, physical ROB slot).

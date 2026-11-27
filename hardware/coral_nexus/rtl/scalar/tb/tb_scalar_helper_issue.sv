@@ -391,7 +391,7 @@ module tb_scalar_helper_issue
     .msg_valid_o(msg_valid), .msg_o(msg), .msg_ready_i(msg_ready),
     .active_o(active), .ready_pending_o(ready_pend), .retire_sent_o(retire_sent),
     .completion_pending_o(comp_pend), .live_owner_o(live_owner),
-    .aborted_o(aborted), .phase_pending_o(phase_pend)
+    .aborted_o(aborted), .phase_pending_o(phase_pend), .phase_probe_o()
   );
 
   // ================================================================ check

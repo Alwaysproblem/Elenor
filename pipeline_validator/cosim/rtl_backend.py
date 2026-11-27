@@ -1,33 +1,233 @@
-"""RTL / stub TilePort backend driving the 5-phase CN C ABI (`bp_drive -> bp_tick -> bp_collect`) (C025).
+"""RTL / stub TilePort backend driving the 5-phase CN C ABI v2 (`bp_drive -> bp_tick -> bp_collect`).
 
 Responsibilities:
 - Implements the full `TilePort` protocol (`send`, `poll_inbound`, `pop_inbound`, `outbox_ready`,
   `step`, `reset`, `credit_invariant_holds`, `snapshot`) with ZERO compute paths on the Python side.
-- `send(msg)` packs real `BoundaryMessage` frames through `wire.py` (e.g. 96B `TASK_PLAN`,
-  104B `TASK_COMMIT`, 128B `PROGRAM_INSTALL_ACK`, 136B `MEM_REQ`), assigns monotonic per-link
-  `message_seq`, reserves `(channel, "G2T")` credit, and queues the frame without advancing ticks.
+- `send(msg)` packs the message's fixed C017 header through `wire.py`, assigns the monotonic
+  per-link `message_seq`, reserves ONE `(channel, "G2T")` credit per logical message, and queues
+  header + body beats without advancing ticks. The opaque immutable `msg.payload` rides OUTSIDE
+  the packed frame: raw blob body beats, ordered on the same channel, 8-byte aligned and at least
+  32 bytes per beat, the final beat zero-padded (padding is neither data nor hash input).
 - `step(cycle)` executes `bp_drive -> bp_tick -> bp_collect` once per integer cycle:
-  - Holds any unaccepted (`valid && !ready`) G2T frame stable across ticks until the C ABI reports
-    its P1 acceptance receipt;
-  - Decodes every T2G frame returned by the DUT's T2G pins via `BoundaryMessage.from_wire`,
-    verifies link port/sequence/ranges, and places it in `_inbound`;
+  - Holds any unaccepted (`valid && !ready`) G2T beat stable across ticks until the C ABI reports
+    its P1 acceptance receipt; header acceptance moves the message's credit in-flight ->
+    occupancy, and the final body-beat acceptance returns it. PROGRAM-channel input waits inside
+    the ABI until every trusted setup has been handshaken.
+  - Reassembles T2G logical messages: a header frame decodes through `wire.unpack`; a
+    MEM_REQ WRITE header declares `length` payload bytes that follow as raw body beats on the
+    same channel. Non-zero padding, malformed lengths or an undecodable beat raise without
+    dropping bytes. A partial received packet keeps its credit and still accepts its own
+    remaining body beats even on a capacity-1 link; the final beat acceptance returns the credit.
+  - Decodes typed collect records: PROGRAM_INSTALL_ACK carries its ACTUAL install handle as
+    typed metadata (`install_handle`, never payload bytes); native retirement lanes surface
+    through `poll_retirement`/`pop_retirement` as structurally decoded `NativeRetirement`
+    entries with the accepting edge ordinal.
   - On `CN_ERR_FATAL_DUT`, freezes further ticks and writes an `INCOMPLETE_FATAL` record with the
-    residual pending set (never fabricating a clean drain).
+    residual pending set — including partial payload state and the setup/retire obligations —
+    never fabricating a clean drain.
 - Unit-stub sessions carry `backend_kind == "stub"` so `assert_cs1_backend_kind` rejects them for
   any CS1 gate claim; C040 switches `is_unit_stub=False` (`backend_kind == "rtl"`) when linked
-  against the real oneTile top.
+  against the real oneTile top. The C040e transport peer is a unit RTL fixture and is likewise
+  tagged `"stub"`.
 """
 
 from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import abi as cn_abi, wire
-from .tile_port import BackendKind, BoundaryMessage, ChannelCreditLedger
+from .tile_port import (
+  MEM_OP_WRITE,
+  MEMORY_BLOB_MAX_BYTES,
+  PROGRAM_BLOB_MAX_BYTES,
+  BackendKind,
+  BoundaryMessage,
+  ChannelCreditLedger,
+)
+
+# Beats on the wire carry exactly the message bytes: the only padding ever allowed is inside
+# the final 64-bit word of a non-word-multiple blob (the RTL consumes those bytes as blob
+# data by design). A longer minimum would leak words past the exact-length stream the Tile
+# services parse, corrupting the following frame (C040e: a 16-byte final chunk padded to 32
+# bytes faulted the install as a spurious zero-type frame).
+BEAT_ALIGN_BYTES = 8
+
+# The retiring lane payload of one native retirement record (16 little-endian u32 words).
+RETIRE_LANE_BYTES = 64
+
+
+def _uint_field(msg: BoundaryMessage, name: str) -> int:
+  value = msg.fields.get(name)
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise cn_abi.CnAbiError("BLOB_FIELD_CORRUPT", f"{msg.message_type}.{name}={value!r}")
+  return value
+
+
+def validate_blob_message(msg: BoundaryMessage, program_blob_max: int = PROGRAM_BLOB_MAX_BYTES) -> int:
+  """Enforce the transport payload rules of `msg`; returns the declared payload byte count.
+
+  Header-only messages must carry no payload. MEM_REQ WRITE declares `length`; MEM_RSP read data
+  is sized by the receiver's own request, so the transport only bounds it by LINE_BYTES;
+  PROGRAM_READ_RESP must carry exactly its declared hbm_chunk_len. Bounds are build-target
+  transport caps, never wire-length-derived allocations.
+  """
+  payload_len = len(msg.payload)
+  if msg.message_type not in ("MEM_REQ", "MEM_RSP", "PROGRAM_READ_RESP"):
+    if payload_len:
+      raise cn_abi.CnAbiError(
+        "BLOB_FIELD_CORRUPT", f"{msg.message_type} travels header-only but carries {payload_len} bytes"
+      )
+    return 0
+  if msg.message_type == "MEM_REQ":
+    mem_op = _uint_field(msg, "mem_op")
+    length = _uint_field(msg, "length")
+    if mem_op == MEM_OP_WRITE:
+      if length < 1 or length > MEMORY_BLOB_MAX_BYTES:
+        raise cn_abi.CnAbiError(
+          "BLOB_LENGTH_MALFORMED", f"MEM_REQ WRITE length {length} outside [1, {MEMORY_BLOB_MAX_BYTES}]"
+        )
+      if payload_len != length:
+        raise cn_abi.CnAbiError(
+          "BLOB_FIELD_CORRUPT", f"MEM_REQ WRITE length {length} != payload {payload_len}"
+        )
+      return length
+    if payload_len:
+      raise cn_abi.CnAbiError("BLOB_FIELD_CORRUPT", "a MEM_REQ read carries no write payload")
+    return 0
+  if msg.message_type == "MEM_RSP":
+    if payload_len > MEMORY_BLOB_MAX_BYTES:
+      raise cn_abi.CnAbiError(
+        "BLOB_LENGTH_MALFORMED", f"MEM_RSP read data {payload_len} > LINE_BYTES {MEMORY_BLOB_MAX_BYTES}"
+      )
+    return payload_len
+  # PROGRAM_READ_RESP
+  declared = _uint_field(msg, "hbm_chunk_len")
+  if payload_len == 0:
+    if declared:
+      raise cn_abi.CnAbiError(
+        "BLOB_FIELD_CORRUPT", f"PROGRAM_READ_RESP declares {declared} chunk bytes but carries none"
+      )
+    return 0
+  if payload_len != declared:
+    raise cn_abi.CnAbiError(
+      "BLOB_FIELD_CORRUPT", f"PROGRAM_READ_RESP hbm_chunk_len {declared} != payload {payload_len}"
+    )
+  if payload_len > program_blob_max:
+    raise cn_abi.CnAbiError(
+      "BLOB_LENGTH_MALFORMED", f"PROGRAM_READ_RESP chunk {payload_len} > slot bound {program_blob_max}"
+    )
+  return declared
+
+
+def segment_beats(header: bytes, payload: bytes, beat_room: int) -> list[bytes]:
+  """Split one logical message into ordered same-channel beats: the exact C017 header frame,
+  then raw body beats carrying exactly the payload bytes (8-byte aligned: the only padding is
+  inside the final word of a non-word-multiple blob, which the receiver consumes as blob data
+  by design). Padding is never data nor hash input."""
+  if len(header) % BEAT_ALIGN_BYTES or len(header) > beat_room:
+    raise cn_abi.CnAbiError(
+      "HEADER_FRAME_CORRUPT",
+      f"header of {len(header)} bytes does not fit the beat rules (room {beat_room})",
+    )
+  if beat_room < BEAT_ALIGN_BYTES or beat_room % BEAT_ALIGN_BYTES:
+    raise cn_abi.CnAbiError("BEAT_ROOM_CORRUPT", f"beat room {beat_room}")
+  beats = [bytes(header)]
+  pos = 0
+  n = len(payload)
+  while pos < n:
+    remaining = n - pos
+    take = min(remaining, beat_room)
+    if take < remaining and take % BEAT_ALIGN_BYTES != 0:
+      take -= take % BEAT_ALIGN_BYTES  # intermediate beats carry full words only
+    chunk = payload[pos : pos + take]
+    pos += take
+    wire_len = ((len(chunk) + BEAT_ALIGN_BYTES - 1) // BEAT_ALIGN_BYTES) * BEAT_ALIGN_BYTES
+    if wire_len > beat_room:
+      raise cn_abi.CnAbiError(
+        "BEAT_SEGMENTATION", f"final beat of {wire_len} bytes exceeds room {beat_room}"
+      )
+    beats.append(bytes(chunk) + b"\x00" * (wire_len - len(chunk)))
+  return beats
+
+
+def beat_payload_bytes(beat: bytes, remaining: int) -> bytes:
+  """Extract payload bytes of one accepted T2G body beat; rejects malformed padding.
+
+  `remaining` is the undeclared-satisfied byte count of the logical message. An intermediate
+  beat must be a full-word slice of the payload; the final beat may carry zero padding only.
+  """
+  n = len(beat)
+  if n < BEAT_ALIGN_BYTES or n % BEAT_ALIGN_BYTES:
+    raise cn_abi.CnAbiError("BLOB_BEAT_MALFORMED", f"body beat of {n} bytes is not a whole number of words")
+  if n <= remaining:
+    return beat
+  # Final beat: exactly ceil8(remaining) bytes - `remaining` data bytes plus up to one word of
+  # zero padding inside the final word. Any longer beat leaks words past the exact-length
+  # stream and corrupts the following frame on the Tile side.
+  expected = ((remaining + BEAT_ALIGN_BYTES - 1) // BEAT_ALIGN_BYTES) * BEAT_ALIGN_BYTES
+  if n != expected:
+    raise cn_abi.CnAbiError(
+      "BLOB_BEAT_MALFORMED", f"final beat of {n} bytes is not the exact ceil8({remaining}) = {expected}"
+    )
+  head, pad = beat[:remaining], beat[remaining:]
+  if any(pad):
+    raise cn_abi.CnAbiError(
+      "BLOB_PADDING_NONZERO", f"final beat carries {sum(1 for b in pad if b)} non-zero padding bytes"
+    )
+  return head
+
+
+class _OutMessage:
+  """One outbound logical message: header + body beats and the credit bookkeeping position."""
+
+  __slots__ = ("beat_index", "beats", "header_accepted", "message")
+
+  def __init__(self, message: BoundaryMessage, beats: list[bytes]) -> None:
+    self.message = message
+    self.beats = beats
+    self.beat_index = 0
+    self.header_accepted = False
+
+  @property
+  def done(self) -> bool:
+    return self.beat_index >= len(self.beats)
+
+  def payload_bytes_accepted(self) -> int:
+    """Payload bytes whose beats the DUT has accepted (the header beat carries none)."""
+    if self.beat_index <= 1:
+      return 0
+    total = 0
+    pos = 0
+    payload = self.message.payload
+    for idx in range(1, self.beat_index):
+      wire_len = len(self.beats[idx])
+      remaining = len(payload) - pos
+      total += min(wire_len, remaining)
+      pos += min(wire_len, remaining)
+    return total
+
+
+class _InMessage:
+  """One inbound T2G logical message being reassembled from header + body beats."""
+
+  __slots__ = ("body", "declared", "message")
+
+  def __init__(self, message: BoundaryMessage, declared: int) -> None:
+    self.message = message
+    self.declared = declared
+    self.body = bytearray()
+
+  @property
+  def remaining(self) -> int:
+    return self.declared - len(self.body)
+
+  @property
+  def complete(self) -> bool:
+    return len(self.body) >= self.declared
 
 
 class RtlTileBackend:
@@ -39,12 +239,14 @@ class RtlTileBackend:
     *,
     library: Path | str = cn_abi.DEFAULT_STUB,
     is_unit_stub: bool = True,
-    ready_seed: int = 1,
+    ready_seed: int = 0,
     inject_fatal_at_tick: int = -1,
     inject_abort_at_tick: int = -1,
     stub_flags: int = 0,
     incomplete_out_dir: Path | None = None,
     channel_capacities: Mapping[str, int] | None = None,
+    setups: Sequence[cn_abi.TrustedProgramSetup] = (),
+    program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
   ) -> None:
     self._tile_id = tile_id
     self._is_unit_stub = is_unit_stub
@@ -53,13 +255,16 @@ class RtlTileBackend:
     self._inject_abort_at_tick = inject_abort_at_tick
     self._stub_flags = stub_flags
     self._incomplete_out_dir = incomplete_out_dir
+    self._setups = tuple(setups)
+    self._program_blob_max = int(program_blob_max)
     self.credits = ChannelCreditLedger(channel_capacities)
     self.abi = cn_abi.load(library)
 
     cfg = self._make_cfg()
-    self.abi.begin(cfg)
+    self.abi.begin(cfg, self._setups)
     self.slot_specs = self.abi.layout()
     self._g2t_slot_by_ch: dict[str, int] = {}
+    self._g2t_slot_len: dict[str, int] = {}
     self._ch_by_slot: dict[int, tuple[str, str, int, int]] = {}
     for spec in self.slot_specs:
       ch = str(spec["channel"])
@@ -70,16 +275,24 @@ class RtlTileBackend:
       self._ch_by_slot[sid] = (ch, d, ch_idx, dir_idx)
       if d == "G2T":
         self._g2t_slot_by_ch[ch] = sid
+        self._g2t_slot_len[ch] = int(spec["len"])
 
     self._tx_seq: dict[tuple[str, str], int] = {}
-    self._g2t_queues: dict[str, deque[tuple[BoundaryMessage, bytes]]] = {
-      ch: deque() for ch in wire.CHANNELS
-    }
-    self._g2t_inflight: dict[str, tuple[BoundaryMessage, bytes] | None] = dict.fromkeys(
-      wire.CHANNELS, None
-    )
+    self._g2t_queues: dict[str, deque[_OutMessage]] = {ch: deque() for ch in wire.CHANNELS}
+    self._g2t_inflight: dict[str, _OutMessage | None] = dict.fromkeys(wire.CHANNELS, None)
     self._t2g_ready_override: dict[str, int] = {}
+    self._t2g_partial: dict[str, _InMessage | None] = dict.fromkeys(wire.CHANNELS, None)
+    # T2G transport message_seq continuity (C017: per (tile, channel, direction),
+    # contiguous from 0). Mirrors the C driver's seq_gap_seen: a gap or replay is
+    # latched, never raised mid-run, and tracking resynchronizes so one mutation
+    # fires exactly once.
+    self._t2g_expect_seq: dict[str, int] = dict.fromkeys(wire.CHANNELS, 0)
+    # First few per-channel gap details for evidence attribution (channel, expected, got);
+    # bounded so a broken link can never grow memory unboundedly.
+    self.t2g_seq_gaps: list[tuple[str, int, int]] = []
+    self.t2g_seq_gap_seen = 0
     self._inbound: deque[BoundaryMessage] = deque()
+    self._retirements: deque[cn_abi.NativeRetirement] = deque()
     self._last_step_cycle: int | None = None
     self._last_posedge = int(self.abi.status().posedge_count)
     self.fatal_incomplete: dict[str, Any] | None = None
@@ -92,17 +305,11 @@ class RtlTileBackend:
     cfg.inject_fatal_at_tick = self._inject_fatal_at_tick
     cfg.inject_abort_at_tick = self._inject_abort_at_tick
     cfg.trace = 0
-    cfg.reserved[0] = self._stub_flags & 0xFF
-    # Physical link identity for lifecycle sessions (RESOURCE_UPDATE/RETIRE carry it;
-    # the C ABI rejects unsupported ids at attach instead of the stub guessing).
-    tile = self._tile_id & 0xFFFFFFFF
-    cfg.reserved[1] = tile & 0xFF
-    cfg.reserved[2] = (tile >> 8) & 0xFF
-    cfg.reserved[3] = (tile >> 16) & 0xFF
-    cfg.reserved[4] = (tile >> 24) & 0xFF
+    cfg.stub_flags = self._stub_flags & 0xFF
+    cfg.tile_id = self._tile_id & 0xFFFFFFFF
     return cfg
 
-  # A freeze NEVER blocks transport here: every already-queued G2T frame (admissions
+  # A freeze NEVER blocks transport here: every already-queued G2T beat (admissions
   # included) keeps draining to the DUT, so a freeze cannot deadlock rollback, cancel,
   # retire or any other committed control reply behind a stalled head-of-line packet.
   # New-admission enforcement during a freeze is the coordinator's job: it simply stops
@@ -117,11 +324,11 @@ class RtlTileBackend:
     return "stub" if self._is_unit_stub else "rtl"
 
   def g2t_accepted_seq(self, channel: str) -> int:
-    """Last G2T message_seq the DUT actually accepted on this link, or -1.
+    """Last G2T message_seq whose HEADER the DUT actually accepted on this link, or -1.
 
     Pure computation over the credit ledger (never advanced by `send` staging):
     per-channel contiguous numbering gives `next_tx_seq - in_flight - 1`, where
-    `in_flight` covers queued AND P1-stalled frames, so a merely-enqueued
+    `in_flight` covers queued AND P1-stalled messages, so a merely-enqueued
     RETIRE/FINAL cannot make a premature ACK or completion look accepted.
     """
     if channel not in wire.CHANNELS:
@@ -146,13 +353,17 @@ class RtlTileBackend:
     self._t2g_ready_override[channel] = 1 if ready else 0
 
   def send(self, msg: BoundaryMessage) -> bytes:
-    """Pack `msg` via `wire.py` and enqueue on its G2T slot without advancing simulation."""
+    """Pack `msg`'s header via `wire.py` and enqueue header + blob body beats on its G2T slot
+    without advancing simulation. Returns the exact header frame bytes."""
     if self.fatal_incomplete is not None:
       raise cn_abi.CnAbiError("DUT_FATAL_LATCHED", "refusing send after INCOMPLETE_FATAL")
     if not isinstance(msg, BoundaryMessage):
       raise TypeError(f"RtlTileBackend.send requires BoundaryMessage, got {type(msg).__name__}")
     if msg.direction != "G2T":
       raise ValueError(f"RtlTileBackend.send accepts only G2T messages, got {msg.direction}")
+    if msg.install_handle is not None:
+      raise ValueError("install_handle is typed metadata of inbound PROGRAM_INSTALL_ACK frames only")
+    validate_blob_message(msg, self._program_blob_max)
     link = (msg.channel, "G2T")
     seq = self._tx_seq.get(link, 0)
     stamped = BoundaryMessage(
@@ -162,27 +373,40 @@ class RtlTileBackend:
       fields=msg.fields,
       message_seq=seq,
       op_seq_hint=msg.op_seq_hint,
+      payload=msg.payload,
     )
-    blob = stamped.pack_wire()
+    header = stamped.pack_wire()
+    beats = segment_beats(header, msg.payload, self._g2t_slot_len[msg.channel])
     self.credits.pool(msg.channel, "G2T").reserve_on_send()
     self._tx_seq[link] = seq + 1
-    self._g2t_queues[msg.channel].append((stamped, blob))
-    return blob
+    self._g2t_queues[msg.channel].append(_OutMessage(stamped, beats))
+    return header
 
   def poll_inbound(self) -> bool:
     return bool(self._inbound)
 
   def pop_inbound(self) -> BoundaryMessage | None:
+    """Pop the next fully reassembled T2G logical message (payload attached).
+
+    Message credits return at the final body beat's acceptance, not here: popping is pure
+    consumption of what the Tile has already completed."""
     if not self._inbound:
       return None
-    msg = self._inbound.popleft()
-    self.credits.pool(msg.channel, "T2G").consume_and_return()
-    return msg
+    return self._inbound.popleft()
+
+  def poll_retirement(self) -> bool:
+    return bool(self._retirements)
+
+  def pop_retirement(self) -> cn_abi.NativeRetirement | None:
+    """Pop the next native retirement lane record (edge ordinal + 16 words), or None."""
+    if not self._retirements:
+      return None
+    return self._retirements.popleft()
 
   def step(self, cycle: int, *, freeze_new_work: bool = False) -> None:
     """One `bp_drive -> bp_tick -> bp_collect` cycle.
 
-    `freeze_new_work` never blocks transport: every already-queued G2T frame keeps
+    `freeze_new_work` never blocks transport: every already-queued G2T beat keeps
     draining (no head-of-line blocking behind a stalled admission). The coordinator
     enforces freezes by not enqueueing new work. The DUT fatal path is unchanged.
     """
@@ -195,11 +419,12 @@ class RtlTileBackend:
     drive_items: list[tuple[int, bytes | memoryview]] = []
     for ch in wire.CHANNELS:
       sid = self._g2t_slot_by_ch[ch]
-      if self._g2t_inflight[ch] is None and self._g2t_queues[ch]:
-        self._g2t_inflight[ch] = self._g2t_queues[ch].popleft()
       inflight = self._g2t_inflight[ch]
-      if inflight is not None:
-        drive_items.append((sid, inflight[1]))
+      if inflight is None and self._g2t_queues[ch]:
+        self._g2t_inflight[ch] = self._g2t_queues[ch].popleft()
+        inflight = self._g2t_inflight[ch]
+      if inflight is not None and not inflight.done:
+        drive_items.append((sid, inflight.beats[inflight.beat_index]))
       else:
         drive_items.append((sid, b""))
 
@@ -214,6 +439,15 @@ class RtlTileBackend:
       raise cn_abi.CnAbiError("DRIVE_ERROR", f"rc={drc}")
 
     trc = self.abi.tick()
+    if trc == cn_abi.CN_ERR_RANGE:
+      # The fixed collect ring could not hold this tick's whole accepting set: the tick was
+      # REFUSED before any edge. Drain the ring once, then perform the refused tick exactly
+      # as intended — nothing is clocked twice and nothing is dropped.
+      crc, records = self.abi.collect()
+      if crc != cn_abi.CN_OK:
+        raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc} while draining a full ring")
+      self._process_records(records)
+      trc = self.abi.tick()
     st = self.abi.status()
     if int(st.posedge_count) != self._last_posedge + 1:
       raise cn_abi.CnAbiError(
@@ -222,64 +456,182 @@ class RtlTileBackend:
       )
     self._last_posedge = int(st.posedge_count)
 
+    crc, records = self.abi.collect()
+    if crc != cn_abi.CN_OK:
+      raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc}")
+    self._process_records(records)
+
     if trc == cn_abi.CN_ERR_FATAL_DUT:
       self._record_incomplete_fatal(cycle, st)
       raise cn_abi.CnAbiError("DUT_FATAL", f"fatal_code={int(st.fatal_code)} at cycle {cycle}")
     if trc != cn_abi.CN_OK:
       raise cn_abi.CnAbiError("TICK_ERROR", f"rc={trc} proto_err={int(st.proto_err)}")
 
-    crc, records = self.abi.collect()
-    if crc != cn_abi.CN_OK:
-      raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc}")
-
-    for rec in records:
-      ch, d, ch_idx, dir_idx = self._ch_by_slot[rec.slot_id]
-      if not rec.is_t2g:
-        assert d == "G2T"
-        g2t_pool = self.credits.pool(ch, "G2T")
-        g2t_pool.accept_into_receiver()
-        g2t_pool.consume_and_return()
-        self._g2t_inflight[ch] = None
-      else:
-        assert d == "T2G"
-        decoded = BoundaryMessage.from_wire(rec.wire_bytes, expected_port=(ch_idx, dir_idx))
-        t2g_pool = self.credits.pool(ch, "T2G")
-        t2g_pool.reserve_on_send()
-        t2g_pool.accept_into_receiver()
-        self._inbound.append(decoded)
-
     self.credits.assert_conserved()
+
+  def _process_records(self, records: list[cn_abi.CollectedRecord]) -> None:
+    for rec in records:
+      if rec.kind == cn_abi.CN_REC_RETIRE:
+        self._retirements.append(cn_abi.NativeRetirement.parse(rec))
+        continue
+      ch, d, ch_idx, dir_idx = self._ch_by_slot[rec.slot_id]
+      if rec.kind == cn_abi.CN_REC_G2T_ACCEPT:
+        assert d == "G2T"
+        self._accept_g2t_beat(ch, rec)
+      elif rec.kind == cn_abi.CN_REC_T2G_BEAT:
+        assert d == "T2G"
+        self._accept_t2g_beat(ch, rec, ch_idx, dir_idx)
+      else:
+        raise cn_abi.CnAbiError("COLLECT_CORRUPT", f"unknown record kind {rec.kind}")
+
+  def _accept_g2t_beat(self, ch: str, rec: cn_abi.CollectedRecord) -> None:
+    inflight = self._g2t_inflight[ch]
+    if inflight is None or inflight.done:
+      raise cn_abi.CnAbiError(
+        "RECEIPT_ORPHAN", f"G2T acceptance on {ch} with no driven beat (byte_len={rec.byte_len})"
+      )
+    expected = inflight.beats[inflight.beat_index]
+    if len(expected) != rec.byte_len:
+      raise cn_abi.CnAbiError(
+        "BEAT_LEN_MISMATCH", f"G2T {ch}: accepted {rec.byte_len} bytes, drove {len(expected)}"
+      )
+    first_beat = inflight.beat_index == 0
+    inflight.beat_index += 1
+    if first_beat:
+      # First header P1 acceptance moves the logical message in-flight -> occupancy.
+      inflight.header_accepted = True
+      self.credits.pool(ch, "G2T").accept_into_receiver()
+    if inflight.done:
+      # Final blob acceptance returns the logical message's credit.
+      self.credits.pool(ch, "G2T").consume_and_return()
+      self._g2t_inflight[ch] = None
+
+  def _accept_t2g_beat(self, ch: str, rec: cn_abi.CollectedRecord, ch_idx: int, dir_idx: int) -> None:
+    partial = self._t2g_partial[ch]
+    if partial is not None:
+      # A partial received packet keeps its credit and accepts its own remaining body beats;
+      # they need no further credit even on a capacity-1 link.
+      data = beat_payload_bytes(rec.data, partial.remaining)
+      partial.body += data
+      if not partial.complete:
+        return
+      payload = bytes(partial.body)
+      message = BoundaryMessage(
+        message_type=partial.message.message_type,
+        channel=partial.message.channel,
+        direction=partial.message.direction,
+        fields=partial.message.fields,
+        message_seq=partial.message.message_seq,
+        payload=payload,
+      )
+      # Final blob acceptance returns the logical message's credit.
+      self.credits.pool(ch, "T2G").consume_and_return()
+      self._t2g_partial[ch] = None
+      self._inbound.append(message)
+      return
+
+    decoded = BoundaryMessage.from_wire(rec.data, expected_port=(ch_idx, dir_idx))
+    # C017 T2G message_seq continuity mirror: the header of every NEW logical
+    # message must carry the next contiguous per-channel sequence number.
+    if decoded.message_seq != self._t2g_expect_seq[ch]:
+      self.t2g_seq_gap_seen = 1
+      if len(self.t2g_seq_gaps) < 8:
+        self.t2g_seq_gaps.append((ch, self._t2g_expect_seq[ch], decoded.message_seq))
+    self._t2g_expect_seq[ch] = decoded.message_seq + 1
+    # A new logical T2G message: reserve once, header acceptance moves in-flight -> occupancy.
+    pool = self.credits.pool(ch, "T2G")
+    pool.reserve_on_send()
+    pool.accept_into_receiver()
+
+    declared = 0
+    if decoded.message_type == "MEM_REQ":
+      mem_op = _uint_field(decoded, "mem_op")
+      length = _uint_field(decoded, "length")
+      if mem_op not in (0, MEM_OP_WRITE):
+        pool.consume_and_return()  # exact credit position restored before raising
+        raise cn_abi.CnAbiError("BLOB_FIELD_CORRUPT", f"T2G MEM_REQ unknown mem_op {mem_op}")
+      if mem_op == MEM_OP_WRITE:
+        if length < 1 or length > MEMORY_BLOB_MAX_BYTES:
+          pool.consume_and_return()  # exact credit position restored before raising
+          raise cn_abi.CnAbiError(
+            "BLOB_LENGTH_MALFORMED",
+            f"T2G MEM_REQ WRITE length {length} outside [1, {MEMORY_BLOB_MAX_BYTES}]",
+          )
+        declared = length
+    handle = rec.metadata_value if rec.metadata_kind == cn_abi.CN_META_INSTALL_HANDLE else None
+    if decoded.message_type != "PROGRAM_INSTALL_ACK" and rec.metadata_kind == cn_abi.CN_META_INSTALL_HANDLE:
+      raise cn_abi.CnAbiError(
+        "SIDEBAND_MISASSOCIATED", f"install-handle metadata on {decoded.message_type}"
+      )
+    if declared == 0:
+      # Header-only logical message: the header is the final beat, so the credit returns now.
+      pool.consume_and_return()
+      if handle is not None or decoded.install_handle is not None:
+        decoded = BoundaryMessage(
+          message_type=decoded.message_type,
+          channel=decoded.channel,
+          direction=decoded.direction,
+          fields=decoded.fields,
+          message_seq=decoded.message_seq,
+          install_handle=handle,
+        )
+      self._inbound.append(decoded)
+      return
+    self._t2g_partial[ch] = _InMessage(decoded, declared)
 
   def _record_incomplete_fatal(self, cycle: int, st: cn_abi.CnStatus) -> None:
     pending: list[dict[str, Any]] = []
     for ch in wire.CHANNELS:
       inflight = self._g2t_inflight[ch]
-      if inflight is not None:
+      if inflight is not None and not inflight.done:
         pending.append(
           {
             "channel": ch,
             "state": "in_flight_unaccepted",
-            "message_type": inflight[0].message_type,
-            "message_seq": inflight[0].message_seq,
+            "message_type": inflight.message.message_type,
+            "message_seq": inflight.message.message_seq,
+            "payload_bytes": len(inflight.message.payload),
+            "payload_bytes_accepted": inflight.payload_bytes_accepted(),
+            "payload_hex": inflight.message.payload.hex(),
           }
         )
-      for queued_msg, _blob in self._g2t_queues[ch]:
+      for queued in self._g2t_queues[ch]:
         pending.append(
           {
             "channel": ch,
             "state": "queued_outbox",
-            "message_type": queued_msg.message_type,
-            "message_seq": queued_msg.message_seq,
+            "message_type": queued.message.message_type,
+            "message_seq": queued.message.message_seq,
+            "payload_bytes": len(queued.message.payload),
+            "payload_bytes_accepted": 0,
+            "payload_hex": queued.message.payload.hex(),
+          }
+        )
+      partial = self._t2g_partial[ch]
+      if partial is not None:
+        pending.append(
+          {
+            "channel": ch,
+            "state": "t2g_partial_blob",
+            "message_type": partial.message.message_type,
+            "message_seq": partial.message.message_seq,
+            "payload_bytes": partial.declared,
+            "payload_bytes_received": len(partial.body),
+            "partial_payload_hex": bytes(partial.body).hex(),
           }
         )
     doc = {
-      "schema": "cn_incomplete/v1",
+      "schema": "cn_incomplete/v2",
       "verdict": "INCOMPLETE_FATAL",
       "tile_id": self._tile_id,
       "backend_kind": self.backend_kind,
       "cycle": cycle,
       "fatal_code": int(st.fatal_code),
       "posedge_count": int(st.posedge_count),
+      "setup_total": int(st.setup_total),
+      "setup_committed": int(st.setup_committed),
+      "retire_records_collected": int(st.retire_records),
+      "retire_records_undrained": len(self._retirements),
       "pending_set": pending,
     }
     self.fatal_incomplete = doc
@@ -298,15 +650,21 @@ class RtlTileBackend:
   def reset(self) -> None:
     self.abi.destroy()
     self.abi = cn_abi.load(self.abi.path)
-    self.abi.begin(self._make_cfg())
+    self.abi.begin(self._make_cfg(), self._setups)
     self.slot_specs = self.abi.layout()
     for q in self._g2t_queues.values():
       q.clear()
     for ch in wire.CHANNELS:
       self._g2t_inflight[ch] = None
+      self._t2g_partial[ch] = None
     self._t2g_ready_override.clear()
     self._inbound.clear()
+    self._retirements.clear()
     self._tx_seq.clear()
+    for ch in wire.CHANNELS:
+      self._t2g_expect_seq[ch] = 0
+    self.t2g_seq_gap_seen = 0
+    self.t2g_seq_gaps.clear()
     self.credits.reset()
     self._last_step_cycle = None
     self._last_posedge = int(self.abi.status().posedge_count)
@@ -328,10 +686,10 @@ class RtlTileBackend:
       "fatal_code": int(st.fatal_code),
       "proto_err": int(st.proto_err),
       "staged_pending": int(st.staged_pending),
+      "setup_total": int(st.setup_total),
+      "setup_committed": int(st.setup_committed),
+      "retire_records": int(st.retire_records),
       "g2t_accepted_seq": {ch: self.g2t_accepted_seq(ch) for ch in wire.CHANNELS},
       "credits": self.credits.snapshot(),
       "fatal_incomplete": self.fatal_incomplete,
     }
-
-
-RtlStubBackend = RtlTileBackend

@@ -1,30 +1,45 @@
-/* cn_abi.cc — CN C ABI multi-slot full-wire transport.
- * C025 links the protocol stub; C040a links the real control-owner unit top.
+/* cn_abi.cc — CN C ABI v2 multi-slot full-wire transport.
+ * C025 links the protocol stub; C040a links the real control-owner unit top;
+ * the C040e transport peer (CN_ABI_TRANSPORT_PEER) and the full oneTile top
+ * (CN_TILE_SCALAR_TOP) additionally expose the native setup/handle/retirement
+ * pins of the uniform full-top port contract.
  *
  * Phase discipline (W1 plan §9.1-§9.2):
  *   - bp_layout: pure read-only query of `cn_slot_table` (derived from
  * `cn_layout.json`); never mutates functional state and may be called
  * repeatedly.
  *   - bp_drive (P0): freezes per-slot inputs into preallocated channel buffers
- * without calling `eval()`. Mutating a G2T slot whose previous frame is still
+ * without calling `eval()`. Mutating a G2T slot whose previous beat is still
  * stalled (`valid && !ready`) records `CN_EP_PAYLOAD_READY_MISMATCH` and
  * returns `CN_ERR_STATE`.
  *   - bp_tick (P1..P3):
- *       P1: apply frozen pins, `clk=0`, `eval()`, sample `g2t_ready` and
- * `t2g_valid`/`t2g_frame` at the SOLE pre-edge handshake decision point. P2:
+ *       P1: apply frozen pins — G2T/T2G handshakes AND, on native-pin targets,
+ * the current trusted-setup offer — `clk=0`, `eval()`, sample `g2t_ready`,
+ * `t2g_valid`/`t2g_frame`, `setup_ready_o`, the program-handle sideband and
+ * every retirement lane at the SOLE pre-edge handshake decision point. P2:
  * `clk=1`, `eval()` (the ONLY rising edge in the tick). P3: `clk=0`, `eval()`;
  * commit ONLY the P1-accepted set into the bounded collect ring. Outputs
  * asserted by the DUT at P2 are staged candidates for the NEXT tick only.
+ *       The setup offer cursor advances ONLY on the actual P1
+ * `setup_valid_i && setup_ready_o` handshake, and PROGRAM-channel input is
+ * withheld from the DUT pins until the whole counted setup table has been
+ * handshaken (never a hidden clock advance, never wire-derived setup data).
+ *       If the P1-accepted record set would exceed the fixed ring capacity the
+ * tick is REFUSED before any edge (`CN_ERR_RANGE`, drive stays frozen): the
+ * caller collects and retries, so an overflow can never drop a record.
  *   - bp_begin: validates the whole CnBeginCfg (tile_count == 1, known stub
  * flags, legacy/lifecycle fixture exclusivity, physical link tile_id range,
- * zeroed reserved[5..6]) and fails closed by returning NULL; each session owns
- * its own VerilatedContext + DUT instance, so simultaneous independent Tile
- * handles are real, never shared (C040 multi-tile single sessions remain out
- * of scope).
+ * zeroed reserved fields, bounded counted setup table with representable
+ * target fields) and fails closed by returning NULL; each session owns its own
+ * VerilatedContext + DUT instance, so simultaneous independent Tile handles
+ * are real, never shared (C040 multi-tile single sessions remain out of
+ * scope).
  *   - bp_collect: copies committed records into caller's buffer (`CN_ERR_RANGE`
  * without truncation or loss when `buf_len` is too small; `CN_ERR_STATE` on
  * duplicate collect in the same tick; uncollected records survive across
- * subsequent `bp_drive -> bp_tick` cycles).
+ * subsequent `bp_drive -> bp_tick` cycles). On a catchable DUT fatal the
+ * fatal tick's P1-accepted records are still committed first: a crash report
+ * keeps every partial observation.
  */
 
 #include "cn_abi.h"
@@ -32,12 +47,36 @@
 #include <cstdlib>
 #include <cstring>
 
-#ifdef CN_CTRL_ENDPOINT_UNIT
+#if (defined(CN_TILE_SCALAR_TOP) + defined(CN_ABI_TRANSPORT_PEER) + \
+     defined(CN_CTRL_ENDPOINT_UNIT)) > 1
+#error "cn_abi.cc: the CnModel compile-time selection is mutually exclusive"
+#endif
+
+#if defined(CN_TILE_SCALAR_TOP)
+#include "Vcoral_tile_scalar_top.h"
+using CnModel = Vcoral_tile_scalar_top;
+#define CN_HAS_NATIVE_PINS 1
+#define CN_TARGET_REAL 1
+// the real Tile top exports the debug mirror under its uniform _64 pin name
+#define CN_DBG_G2T_WORD0(top) ((top)->dbg_last_g2t_word0_64)
+#elif defined(CN_ABI_TRANSPORT_PEER)
+#include "Vcn_abi_transport_peer.h"
+using CnModel = Vcn_abi_transport_peer;
+#define CN_HAS_NATIVE_PINS 1
+#define CN_TARGET_REAL 1
+#elif defined(CN_CTRL_ENDPOINT_UNIT)
 #include "Vcn_ctrl_endpoint_unit.h"
 using CnModel = Vcn_ctrl_endpoint_unit;
+#define CN_HAS_NATIVE_PINS 0
+#define CN_TARGET_REAL 1
 #else
 #include "Vcn_protocol_stub.h"
 using CnModel = Vcn_protocol_stub;
+#define CN_HAS_NATIVE_PINS 0
+#define CN_TARGET_REAL 0
+#endif
+#ifndef CN_DBG_G2T_WORD0
+#define CN_DBG_G2T_WORD0(top) ((top)->dbg_last_g2t_word0)
 #endif
 #include "cn_slot_table.h"
 #include "verilated.h"
@@ -48,6 +87,21 @@ constexpr uint32_t kChannelCount = CN_CHANNEL_COUNT;
 constexpr uint32_t kWords32PerChannel =
     34u;  // 17 x 64-bit words = 136 bytes = 1088 bits
 constexpr uint32_t kMaxCollectRecords = 256u;
+constexpr uint32_t kProgramChannel = 2u;
+constexpr uint32_t kRetirePayloadBytes = 64u;  // 16 little-endian u32 words
+
+// C017 frame-layout constants needed by the transport message_seq checker
+// (header words are always little-endian u64; word0 = generated type index,
+// word2 = message_seq). The generated type index of MEM_REQ is 23
+// (cn_messages.h CN_MSG_MEM_REQ); mem_op/length sit at byte offsets 88/96 of
+// the 104-byte payload, i.e. frame bytes 120/128. MEM_OP_WRITE is 1
+// (pipeline_validator/cosim/memory_service.py). Only these four numbers enter
+// the driver; the rest of the generated header is consumed by the tools that
+// rebuild the ABI hash, never duplicated here.
+constexpr uint64_t kMsgMemReq = 23u;
+constexpr uint64_t kMemOpWrite = 1u;
+constexpr uint32_t kMemReqMemOpByte = 120u;
+constexpr uint32_t kMemReqLengthByte = 128u;
 
 struct G2tChannelBuf {
   bool valid = false;
@@ -56,19 +110,13 @@ struct G2tChannelBuf {
   uint8_t bytes[CN_MAX_FRAME_BYTES]{};
 };
 
-struct P1T2gSample {
-  bool accepted = false;
+struct RingRec {
   uint32_t slot_id = 0;
+  uint32_t kind = 0;
   uint32_t byte_len = 0;
-  uint8_t bytes[CN_MAX_FRAME_BYTES]{};
-};
-
-struct CollectRecord {
-  uint32_t slot_id = 0;
-  uint32_t byte_len = 0;
-  uint8_t is_t2g =
-      0;  // 0 = G2T acceptance receipt (0 trailing bytes), 1 = T2G wire frame
-  uint8_t bytes[CN_MAX_FRAME_BYTES]{};
+  uint32_t metadata_kind = 0;
+  uint64_t metadata_value = 0;
+  uint8_t bytes[CN_MAX_FRAME_BYTES]{};  // >= T2G beats and the 64B retire lane
 };
 
 int find_slot(uint32_t slot_id) {
@@ -83,6 +131,16 @@ uint32_t slot_for_link(uint32_t ch, uint32_t dir) {
     if (cn_slot_table[i].channel_index == ch &&
         cn_slot_table[i].dir_index == dir) {
       return cn_slot_table[i].slot_id;
+    }
+  }
+  return 0;
+}
+
+uint32_t slot_len_for_link(uint32_t ch, uint32_t dir) {
+  for (uint32_t i = 0; i < CN_SLOT_COUNT; ++i) {
+    if (cn_slot_table[i].channel_index == ch &&
+        cn_slot_table[i].dir_index == dir) {
+      return cn_slot_table[i].len;
     }
   }
   return 0;
@@ -110,15 +168,15 @@ void write_g2t_channel_pins(CnModel* top, uint32_t ch,
 }
 
 void read_t2g_channel_pins(const CnModel* top, uint32_t ch, uint32_t byte_len,
-                           uint8_t out[CN_MAX_FRAME_BYTES]) {
-  std::memset(out, 0, CN_MAX_FRAME_BYTES);
+                           uint8_t* out) {
   const uint32_t base_w32 = ch * kWords32PerChannel;
   uint32_t n_w32 = (byte_len + 3u) / 4u;
   if (n_w32 > kWords32PerChannel) n_w32 = kWords32PerChannel;
   for (uint32_t i = 0; i < n_w32; ++i) {
     const uint32_t w = top->t2g_frame_flat[base_w32 + i];
     const uint32_t off = i * 4u;
-    const uint32_t rem = (byte_len > off) ? (byte_len - off) : 0u;
+    if (off >= byte_len) break;
+    const uint32_t rem = byte_len - off;
     const uint32_t copy_n = rem < 4u ? rem : 4u;
     std::memcpy(out + off, &w, copy_n);
   }
@@ -132,21 +190,76 @@ uint32_t popcount5(uint32_t mask) {
   return c;
 }
 
+#if CN_HAS_NATIVE_PINS
+void write_digest_pin(uint32_t* pin, const uint8_t bytes[32]) {
+  // Digest byte i sits at pin bit [8i +: 8]; the wide pin is little-endian
+  // u32 words, so a straight byte copy reproduces the bit order on the host.
+  std::memcpy(pin, bytes, 32u);
+}
+
+void apply_setup_pins(CnModel* top, const CnProgramSetup* setup) {
+  static const uint8_t kZeroDigest[32] = {};
+  if (setup == nullptr) {
+    top->setup_valid_i = 0;
+    top->setup_program_id_i64 = 0;
+    top->setup_version_i64 = 0;
+    write_digest_pin(&top->setup_package_hash_i256[0], kZeroDigest);
+    top->setup_program_epoch_i64 = 0;
+    top->setup_slot_i64 = 0;
+    top->setup_text_base_i64 = 0;
+    top->setup_text_len_i64 = 0;
+    write_digest_pin(&top->setup_text_digest_i256[0], kZeroDigest);
+    top->setup_entry_pc_i64 = 0;
+    return;
+  }
+  top->setup_valid_i = 1;
+  top->setup_program_id_i64 = setup->program_id;
+  top->setup_version_i64 = setup->version;
+  write_digest_pin(&top->setup_package_hash_i256[0], setup->package_hash);
+  top->setup_program_epoch_i64 = setup->program_epoch;
+  top->setup_slot_i64 = setup->slot_address;
+  top->setup_text_base_i64 = setup->text_base;
+  top->setup_text_len_i64 = setup->text_bytes;
+  write_digest_pin(&top->setup_text_digest_i256[0], setup->text_sha256);
+  top->setup_entry_pc_i64 = setup->entry_pc;
+}
+#endif  // CN_HAS_NATIVE_PINS
+
+uint64_t uint64_limit(uint32_t bits) {
+  return bits >= 64u ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u);
+}
+
+bool setup_fields_representable(const CnProgramSetup& s) {
+  if (s.program_id == 0u ||
+      s.program_id > uint64_limit(CN_SETUP_PROG_ID_BITS)) {
+    return false;
+  }
+  if (s.program_epoch > uint64_limit(CN_SETUP_EPOCH_BITS)) return false;
+  if (s.text_base > uint64_limit(CN_SETUP_ADDR_BITS)) return false;
+  if (s.text_bytes == 0u || s.text_bytes > CN_SETUP_SLOT_BYTES) return false;
+  if ((s.text_base % CN_SETUP_SLOT_BYTES) != 0u) return false;
+  if (s.slot_address != s.text_base) return false;
+  if (s.entry_pc < s.text_base || s.entry_pc - s.text_base >= s.text_bytes) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // Defined at global scope to match `struct CnSim` forward declaration in
 // `cn_abi.h`.
 struct CnSim {
   CnBeginCfg cfg{};
+  CnProgramSetup setups[CN_MAX_SETUPS]{};
+  uint32_t setup_cursor = 0;
   VerilatedContext* ctx = nullptr;
   CnModel* top = nullptr;
-  uint8_t* slab = nullptr;
   G2tChannelBuf g2t[kChannelCount]{};
   bool g2t_stalled[kChannelCount]{};  // true when previous tick left `valid &&
                                       // !ready`
   uint8_t t2g_ready_cfg[kChannelCount]{};
-  CollectRecord* ring = nullptr;
-  uint32_t ring_head = 0;
+  RingRec* ring = nullptr;
   uint32_t ring_count = 0;
   bool drive_frozen = false;
   bool collect_armed = false;
@@ -156,31 +269,28 @@ struct CnSim {
   uint64_t collects = 0;
   uint64_t accepted = 0;
   uint64_t returned = 0;
+  uint64_t retire_count = 0;
   uint32_t fatal_code = 0;
   uint32_t proto_err = 0;
   uint32_t seq_gap_seen = 0;
+  // T2G transport message_seq tracking per C017 ("per (tile, channel,
+  // direction), contiguous from 0"). A beat is a header unless a MEM_REQ
+  // WRITE blob from the same channel is still streaming; a MEM_RSP data blob
+  // never flows T2G and every other T2G message type declares its blob length
+  // in the header, so this classification is exact, never guessed.
+  uint64_t t2g_expect_seq[kChannelCount]{};
+  uint64_t t2g_blob_remaining[kChannelCount]{};
   uint64_t staged_after_p3 = 0;
 };
 
 namespace {
 
-bool push_record(CnSim* sim, const CollectRecord& rec) {
-  if (sim->ring_count >= kMaxCollectRecords) {
-    return false;
-  }
-  const uint32_t idx = (sim->ring_head + sim->ring_count) % kMaxCollectRecords;
-  sim->ring[idx] = rec;
-  sim->ring_count += 1;
-  return true;
-}
-
 uint32_t serialized_collect_bytes(const CnSim* sim) {
   uint32_t total = 8u;  // record_count (u32) + total_bytes (u32)
   for (uint32_t i = 0; i < sim->ring_count; ++i) {
-    const CollectRecord& r =
-        sim->ring[(sim->ring_head + i) % kMaxCollectRecords];
-    total += 8u + (r.is_t2g ? r.byte_len
-                            : 0u);  // slot_id (u32) + flag_len (u32) + payload
+    const RingRec& r = sim->ring[i];
+    total += 24u;  // fixed descriptor
+    if (r.kind != CN_REC_G2T_ACCEPT) total += r.byte_len;
   }
   return total;
 }
@@ -201,20 +311,43 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
     return nullptr;
   }
   // Fail closed on unsupported session configuration: unknown flag bits,
-  // mixed legacy/lifecycle fixture flags, or an out-of-range physical link id.
-  const uint8_t flags = cfg->reserved[0];
-  const uint32_t tile_id =
-      (uint32_t)cfg->reserved[1] | ((uint32_t)cfg->reserved[2] << 8) |
-      ((uint32_t)cfg->reserved[3] << 16) | ((uint32_t)cfg->reserved[4] << 24);
-#ifdef CN_CTRL_ENDPOINT_UNIT
-  // This target has real owners, not the stub's injection pins. Its unit
-  // fixture is fixed at Tile 0; unsupported configuration is never ignored.
+  // mixed legacy/lifecycle fixture flags, an out-of-range physical link id,
+  // nonzero reserved fields, or a malformed trusted-setup table.
+  const uint8_t flags = cfg->stub_flags;
+  const uint32_t tile_id = cfg->tile_id;
+  if (cfg->cfg_reserved != 0u || cfg->cfg_reserved2 != 0u) {
+    return nullptr;
+  }
+  if (cfg->setup_count > CN_MAX_SETUPS) return nullptr;
+  if (cfg->setup_count > 0u && cfg->setups == nullptr) return nullptr;
+  for (uint32_t i = 0; i < cfg->setup_count; ++i) {
+    if (!setup_fields_representable(cfg->setups[i])) return nullptr;
+    for (uint32_t j = i + 1; j < cfg->setup_count; ++j) {
+      const CnProgramSetup& a = cfg->setups[i];
+      const CnProgramSetup& b = cfg->setups[j];
+      // The trusted-setup table is keyed by the FULL identity (epoch
+      // included); a duplicate key would be a conflicting re-write, which the
+      // Tile treats as a protocol fault — fail closed here instead.
+      if (a.program_id == b.program_id && a.version == b.version &&
+          a.program_epoch == b.program_epoch &&
+          std::memcmp(a.package_hash, b.package_hash, 32u) == 0) {
+        return nullptr;
+      }
+    }
+  }
+#if CN_TARGET_REAL
+  // Real RTL targets have real owners, not the stub's injection pins.
+  // Unsupported configuration is never ignored; the trusted-setup table is
+  // the only session input they accept.
   if (flags != 0u || tile_id != 0u || cfg->ready_seed != 0u ||
       cfg->inject_fatal_at_tick != -1 || cfg->inject_abort_at_tick != -1 ||
       cfg->trace != 0u) {
     return nullptr;
   }
 #else
+  if (cfg->setup_count != 0u) {
+    return nullptr;  // the unit stub has no native setup/retire/handle pins
+  }
   const uint8_t legacy_flags = CN_STUB_FLAG_CORRUPT_T2G |
                                CN_STUB_FLAG_EMIT_MEM_REQ |
                                CN_STUB_FLAG_GLITCH_PAYLOAD;
@@ -233,18 +366,22 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
     return nullptr;
   }
 #endif
-  if (cfg->reserved[5] != 0u || cfg->reserved[6] != 0u) {
-    return nullptr;
-  }
+#if !CN_HAS_NATIVE_PINS
+  if (cfg->setup_count != 0u) return nullptr;
+#endif
   auto* sim = new (std::nothrow) CnSim();
   if (sim == nullptr) return nullptr;
   sim->cfg = *cfg;
+  if (cfg->setup_count > 0u) {
+    std::memcpy(sim->setups, cfg->setups,
+                cfg->setup_count * sizeof(CnProgramSetup));
+  }
+  // The retained copy is the internal deep copy, never a caller pointer.
+  sim->cfg.setups = sim->setups;
   sim->ctx = new (std::nothrow) VerilatedContext();
   sim->top = new (std::nothrow) CnModel(sim->ctx);
-  sim->slab = new (std::nothrow) uint8_t[CN_SLAB_TOTAL_BYTES]();
-  sim->ring = new (std::nothrow) CollectRecord[kMaxCollectRecords]();
-  if (sim->ctx == nullptr || sim->top == nullptr || sim->slab == nullptr ||
-      sim->ring == nullptr) {
+  sim->ring = new (std::nothrow) RingRec[kMaxCollectRecords]();
+  if (sim->ctx == nullptr || sim->top == nullptr || sim->ring == nullptr) {
     bp_destroy(sim);
     return nullptr;
   }
@@ -262,7 +399,10 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
     sim->top->g2t_frame_flat[i] = 0u;
   }
   sim->top->t2g_ready = 0x1Fu;
-#ifndef CN_CTRL_ENDPOINT_UNIT
+#if CN_HAS_NATIVE_PINS
+  apply_setup_pins(sim->top, nullptr);
+#endif
+#if !CN_TARGET_REAL
   sim->top->cfg_ready_seed = cfg->ready_seed;
   sim->top->cfg_inject_fatal_at_tick =
       (cfg->inject_fatal_at_tick < 0)
@@ -281,11 +421,12 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->cfg_fail_final = (flags & CN_STUB_FLAG_FAIL_FINAL) ? 1u : 0u;
   sim->top->cfg_input_released =
       (flags & CN_STUB_FLAG_INPUT_RELEASED) ? 1u : 0u;
+  sim->top->cfg_seq_flip = (flags & CN_STUB_FLAG_SEQ_FLIP) ? 1u : 0u;
   sim->top->cfg_tile_id = tile_id;
 #endif
   // Drive a real 1 -> 0 -> 1 `rst_n` transition so `always @(posedge clk or
-  // negedge rst_n)` fires and loads `cfg_ready_seed` without advancing
-  // `posedge_count`.
+  // negedge rst_n)` fires without advancing `posedge_count`. bp_begin never
+  // clocks functional state.
   sim->top->rst_n = 1;
   sim->top->eval();
   sim->top->rst_n = 0;
@@ -321,8 +462,12 @@ int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
 
     const uint32_t ch = spec.channel_index;
     if (spec.dir_index == 0u) {
-      // G2T slot: must be 8-byte word aligned when non-empty.
-      if (s->len != 0 && (s->len % 8u != 0 || s->len < 32u)) {
+      // G2T slot: one beat per drive, a whole number of 64-bit words when
+      // non-empty. The transport is exact-length word streaming: blob beats
+      // legitimately run shorter than one frame header, so no larger minimum
+      // may exist here (C040e: padding a 16-byte tail chunk up to 32 bytes
+      // corrupted the Tile-side stream).
+      if (s->len != 0 && (s->len % 8u != 0)) {
         return CN_ERR_ARGS;
       }
       if (sim->g2t_stalled[ch]) {
@@ -342,7 +487,6 @@ int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
         sim->g2t[ch].slot_id = spec.slot_id;
         sim->g2t[ch].byte_len = s->len;
         std::memcpy(sim->g2t[ch].bytes, s->bytes, s->len);
-        std::memcpy(sim->slab + spec.offset, s->bytes, s->len);
       }
     } else {
       // T2G slot: optional 1-byte ready control (`0` = backpressure T2G,
@@ -366,6 +510,11 @@ int bp_tick(struct CnSim* sim) {
   if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
 
   CnModel* top = sim->top;
+#if CN_HAS_NATIVE_PINS
+  const bool setup_incomplete = sim->setup_cursor < sim->cfg.setup_count;
+#else
+  const bool setup_incomplete = false;
+#endif
 
   // ---- P1: apply frozen P0 pins, `clk = 0`, `eval()`, sole pre-edge handshake
   // sample ----
@@ -373,7 +522,11 @@ int bp_tick(struct CnSim* sim) {
   uint32_t g2t_words_packed = 0;
   uint32_t t2g_ready_mask = 0;
   for (uint32_t c = 0; c < kChannelCount; ++c) {
-    if (sim->g2t[c].valid) {
+    // PROGRAM input waits until the trusted setup table completes: the frame
+    // stays frozen in the P0 buffer but never reaches the DUT pins.
+    const bool gated =
+        setup_incomplete && c == kProgramChannel && sim->g2t[c].valid;
+    if (sim->g2t[c].valid && !gated) {
       g2t_valid_mask |= (1u << c);
       const uint32_t words = (sim->g2t[c].byte_len / 8u) & 0x1Fu;
       g2t_words_packed |= (words << (c * 5u));
@@ -387,6 +540,10 @@ int bp_tick(struct CnSim* sim) {
   top->g2t_valid = g2t_valid_mask;
   top->g2t_words_flat = g2t_words_packed;
   top->t2g_ready = t2g_ready_mask;
+#if CN_HAS_NATIVE_PINS
+  apply_setup_pins(
+      top, setup_incomplete ? &sim->setups[sim->setup_cursor] : nullptr);
+#endif
   top->eval();
 
   bool p1_g2t_acc[kChannelCount]{};
@@ -394,29 +551,148 @@ int bp_tick(struct CnSim* sim) {
   if (sim->g2t[0].valid && sim->g2t[0].byte_len >= 8u) {
     std::memcpy(&p1_ctrl_word0, sim->g2t[0].bytes, 8u);
   }
-  P1T2gSample p1_t2g[kChannelCount]{};
   const uint32_t p1_g2t_ready = top->g2t_ready;
   const uint32_t p1_t2g_valid = top->t2g_valid;
   const uint32_t p1_t2g_words_flat = top->t2g_words_flat;
+#if CN_HAS_NATIVE_PINS
+  const bool p1_setup_fire = setup_incomplete && (top->setup_ready_o != 0u);
+  const uint32_t p1_handle_valid = top->program_handle_valid_o ? 1u : 0u;
+  const uint64_t p1_handle = top->program_handle_o64;
+  const uint32_t p1_retire_valid = top->retire_valid_o & 0xFFFFu;
+  uint32_t p1_retire_snapshot[16][16];
+  for (uint32_t lane = 0; lane < 16u; ++lane) {
+    if ((p1_retire_valid >> lane) & 1u) {
+      for (uint32_t w = 0; w < 16u; ++w) {
+        p1_retire_snapshot[lane][w] = top->retire_records_o[lane * 16u + w];
+      }
+    }
+  }
+#endif
 
+  // First pass: count the P1-accepted records so a ring that cannot hold the
+  // WHOLE accepting set refuses the tick BEFORE any edge (never a drop).
+  bool p1_bad_t2g_geometry = false;
+  uint32_t n_records = 0;
+  bool p1_t2g_acc[kChannelCount]{};
+  uint32_t p1_t2g_len[kChannelCount]{};
   for (uint32_t c = 0; c < kChannelCount; ++c) {
     const bool gv = ((g2t_valid_mask >> c) & 1u) != 0;
     const bool gr = ((p1_g2t_ready >> c) & 1u) != 0;
     p1_g2t_acc[c] = gv && gr;
+    if (p1_g2t_acc[c]) n_records += 1u;
 
     const bool tv = ((p1_t2g_valid >> c) & 1u) != 0;
     const bool tr = ((t2g_ready_mask >> c) & 1u) != 0;
     if (tv && tr) {
       const uint32_t words = (p1_t2g_words_flat >> (c * 5u)) & 0x1Fu;
       const uint32_t byte_len = words * 8u;
-      p1_t2g[c].accepted = (byte_len >= 32u && byte_len <= CN_MAX_FRAME_BYTES);
-      p1_t2g[c].slot_id = slot_for_link(c, 1u);
-      p1_t2g[c].byte_len = byte_len;
-      if (p1_t2g[c].accepted) {
-        read_t2g_channel_pins(top, c, byte_len, p1_t2g[c].bytes);
+      const uint32_t cap = slot_len_for_link(c, 1u);
+      // Geometry depends on what this beat is: outside a blob it is a frame
+      // header (the sealed minimum header is 4 words = 32 bytes); inside a
+      // blob it is exact-length word streaming of any word count down to one.
+      const bool in_blob = sim->t2g_blob_remaining[c] > 0u;
+      const uint32_t min_len = in_blob ? 8u : 32u;
+      p1_t2g_acc[c] = (byte_len >= min_len && byte_len <= cap);
+      p1_t2g_len[c] = byte_len;
+      if (p1_t2g_acc[c]) n_records += 1u;
+      if (!p1_t2g_acc[c]) {
+        // The handshake consumed a beat whose geometry is malformed RTL output
+        // (a header beat below the 4-word frame minimum, a blob beat that is
+        // not at least one word, or either above this channel's logical slot
+        // capacity). It must fail the run loudly, never vanish.
+        p1_bad_t2g_geometry = true;
       }
     }
   }
+#if CN_HAS_NATIVE_PINS
+  uint32_t n_retire = 0;
+  for (uint32_t lane = 0; lane < 16u; ++lane) {
+    if ((p1_retire_valid >> lane) & 1u) n_retire += 1u;
+  }
+  n_records += n_retire;
+#endif
+  if (sim->ring_count + n_records > kMaxCollectRecords) {
+    // REFUSED before the edge: drive inputs stay frozen, the model is
+    // un-clocked, and no record can be lost. Collect, then retry bp_tick.
+    return CN_ERR_RANGE;
+  }
+
+  // Second pass: write the P1 samples directly into their ring slots (not yet
+  // committed; the P3 commit is the single atomic publication point).
+  const uint32_t cursor = sim->ring_count;
+  uint32_t n_pend = 0;
+  for (uint32_t c = 0; c < kChannelCount; ++c) {
+    if (p1_g2t_acc[c]) {
+      RingRec& rec = sim->ring[cursor + n_pend];
+      rec.slot_id = sim->g2t[c].slot_id;
+      rec.kind = CN_REC_G2T_ACCEPT;
+      rec.byte_len = sim->g2t[c].byte_len;
+      rec.metadata_kind = CN_META_NONE;
+      rec.metadata_value = 0;
+      n_pend += 1u;
+    }
+    if (p1_t2g_acc[c]) {
+      RingRec& rec = sim->ring[cursor + n_pend];
+      rec.slot_id = slot_for_link(c, 1u);
+      rec.kind = CN_REC_T2G_BEAT;
+      rec.byte_len = p1_t2g_len[c];
+      rec.metadata_kind = CN_META_NONE;
+      rec.metadata_value = 0;
+#if CN_HAS_NATIVE_PINS
+      if (c == kProgramChannel && p1_handle_valid != 0u) {
+        // The ACTUAL install_service ack_handle, sampled on the sideband pins
+        // together with this same frame at this same P1 — never inferred.
+        rec.metadata_kind = CN_META_INSTALL_HANDLE;
+        rec.metadata_value = p1_handle;
+      }
+#endif
+      read_t2g_channel_pins(top, c, p1_t2g_len[c], rec.bytes);
+      // Transport message_seq continuity (C017): every accepted T2G beat that
+      // is a frame header carries the next contiguous sequence number for its
+      // channel. A gap or replay is latched into seq_gap_seen; tracking then
+      // resynchronizes to seq+1 so one mutation fires exactly once instead of
+      // poisoning the remainder of the run.
+      if (sim->t2g_blob_remaining[c] > 0u) {
+        sim->t2g_blob_remaining[c] -=
+            (sim->t2g_blob_remaining[c] < p1_t2g_len[c])
+                ? sim->t2g_blob_remaining[c]
+                : p1_t2g_len[c];
+      } else if (p1_t2g_len[c] >= 8u) {
+        uint64_t seq = 0;
+        uint64_t mtype = 0;
+        // C017 header words are little-endian u64; memcpy onto this
+        // little-endian host preserves them verbatim.
+        std::memcpy(&mtype, rec.bytes, 8u);
+        std::memcpy(&seq, rec.bytes + 16u, 8u);
+        if (seq != sim->t2g_expect_seq[c]) sim->seq_gap_seen = 1u;
+        sim->t2g_expect_seq[c] = seq + 1u;
+        if (mtype == kMsgMemReq && p1_t2g_len[c] > kMemReqLengthByte) {
+          uint64_t mem_op = 0;
+          uint64_t hlen = 0;
+          std::memcpy(&mem_op, rec.bytes + kMemReqMemOpByte, 8u);
+          std::memcpy(&hlen, rec.bytes + kMemReqLengthByte, 8u);
+          if (mem_op == kMemOpWrite && hlen > 0u) {
+            sim->t2g_blob_remaining[c] =
+                (hlen > 4096u) ? 4096u : hlen;  // slot-cap clamp, never a wrap
+          }
+        }
+      }
+      n_pend += 1u;
+    }
+  }
+#if CN_HAS_NATIVE_PINS
+  for (uint32_t lane = 0; lane < 16u; ++lane) {
+    if (((p1_retire_valid >> lane) & 1u) == 0u) continue;
+    RingRec& rec = sim->ring[cursor + n_pend];
+    rec.slot_id = lane;
+    rec.kind = CN_REC_RETIRE;
+    rec.byte_len = kRetirePayloadBytes;
+    rec.metadata_kind = CN_META_RETIRE_EDGE;  // ordinal filled at the P3 commit
+    rec.metadata_value = 0;
+    std::memcpy(rec.bytes, p1_retire_snapshot[lane], kRetirePayloadBytes);
+    n_pend += 1u;
+  }
+#endif
 
   // ---- P2: single rising clock edge ----
   top->clk = 1;
@@ -427,22 +703,50 @@ int bp_tick(struct CnSim* sim) {
   top->clk = 0;
   top->eval();
 
-  if (p1_g2t_acc[0] && top->dbg_last_g2t_word0 != p1_ctrl_word0) {
-    sim->proto_err = CN_EP_PAYLOAD_READY_MISMATCH;
-    sim->drive_frozen = false;
-    return CN_ERR_STATE;
+  // Retire metadata: the ACTUAL accepting edge ordinal, the DUT's own
+  // posedge_count after this edge (a 1-based count of edges since reset).
+  for (uint32_t i = 0; i < n_pend; ++i) {
+    RingRec& rec = sim->ring[cursor + i];
+    if (rec.kind == CN_REC_RETIRE) {
+      rec.metadata_value = top->posedge_count;
+    }
   }
+  sim->ring_count += n_pend;
+  for (uint32_t i = 0; i < n_pend; ++i) {
+    RingRec& rec = sim->ring[cursor + i];
+    if (rec.kind == CN_REC_RETIRE) sim->retire_count += 1u;
+  }
+  uint32_t proto_now = CN_EP_NONE;
+#if CN_HAS_NATIVE_PINS
+  if ((p1_retire_valid & ~((1u << CN_RETIRE_LANES) - 1u)) != 0u) {
+    proto_now = CN_EP_RETIRE_LANE_RANGE;
+  }
+  const bool p1_prog_tv = ((p1_t2g_valid >> kProgramChannel) & 1u) != 0;
+  if (p1_handle_valid != 0u && !p1_prog_tv) {
+    // The sideband is contractually held stable alongside a complete
+    // PROGRAM_INSTALL_ACK frame; asserting it over an idle channel is never
+    // legal and must not be silently ignored.
+    proto_now = CN_EP_SIDEBAND_MISMATCH;
+  }
+#endif
 
+#if CN_HAS_NATIVE_PINS
+  if (p1_setup_fire) {
+    sim->setup_cursor += 1u;
+  }
+#endif
+
+  if (p1_bad_t2g_geometry) {
+    proto_now = CN_EP_T2G_BEAT_RANGE;  // malformed output geometry outranks
+                                       // later checks
+  }
+  uint32_t err = CN_OK;
+  if (p1_g2t_acc[0] && CN_DBG_G2T_WORD0(top) != p1_ctrl_word0 &&
+      proto_now == CN_EP_NONE) {
+    proto_now = CN_EP_PAYLOAD_READY_MISMATCH;
+  }
   for (uint32_t c = 0; c < kChannelCount; ++c) {
     if (p1_g2t_acc[c]) {
-      CollectRecord rec{};
-      rec.slot_id = sim->g2t[c].slot_id;
-      rec.byte_len = sim->g2t[c].byte_len;
-      rec.is_t2g = 0u;
-      if (!push_record(sim, rec)) {
-        sim->drive_frozen = false;
-        return CN_ERR_RANGE;
-      }
       sim->g2t[c].valid = false;
       sim->g2t[c].byte_len = 0;
       sim->g2t_stalled[c] = false;
@@ -452,19 +756,11 @@ int bp_tick(struct CnSim* sim) {
     } else {
       sim->g2t_stalled[c] = false;
     }
-
-    if (p1_t2g[c].accepted) {
-      CollectRecord rec{};
-      rec.slot_id = p1_t2g[c].slot_id;
-      rec.byte_len = p1_t2g[c].byte_len;
-      rec.is_t2g = 1u;
-      std::memcpy(rec.bytes, p1_t2g[c].bytes, p1_t2g[c].byte_len);
-      if (!push_record(sim, rec)) {
-        sim->drive_frozen = false;
-        return CN_ERR_RANGE;
-      }
-      sim->accepted += 1;
-    }
+    if (p1_t2g_acc[c]) sim->accepted += 1;
+  }
+  if (proto_now != CN_EP_NONE) {
+    sim->proto_err = proto_now;
+    err = CN_ERR_STATE;
   }
 
   // Any `top->t2g_valid` asserted at P2 is ONLY a next-tick staged candidate,
@@ -474,7 +770,15 @@ int bp_tick(struct CnSim* sim) {
   if (top->fatal_code != 0) {
     sim->fatal_code = top->fatal_code;
     sim->drive_frozen = false;
+    // The fatal tick's P1-accepted records are committed above and stay
+    // collectable: a crash report keeps every partial observation.
+    sim->collect_armed = true;
     return CN_ERR_FATAL_DUT;
+  }
+  if (err != CN_OK) {
+    sim->drive_frozen = false;
+    sim->collect_armed = true;
+    return err;
   }
 
   sim->ticks += 1;
@@ -496,22 +800,19 @@ int bp_collect(struct CnSim* sim, const struct CnCollect* out) {
   std::memcpy(out->buf + 4, &needed, 4u);
   uint32_t cursor = 8u;
   for (uint32_t i = 0; i < count; ++i) {
-    const CollectRecord& r =
-        sim->ring[(sim->ring_head + i) % kMaxCollectRecords];
-    // High bit of word 1 distinguishes T2G payload-bearing records (0x80000000
-    // | byte_len) from G2T acceptance receipts (byte_len only, 0 trailing
-    // payload bytes).
-    const uint32_t tagged_len = r.byte_len | (r.is_t2g ? 0x80000000u : 0u);
+    const RingRec& r = sim->ring[i];
     std::memcpy(out->buf + cursor, &r.slot_id, 4u);
-    std::memcpy(out->buf + cursor + 4u, &tagged_len, 4u);
-    cursor += 8u;
-    if (r.is_t2g && r.byte_len > 0) {
+    std::memcpy(out->buf + cursor + 4u, &r.kind, 4u);
+    std::memcpy(out->buf + cursor + 8u, &r.byte_len, 4u);
+    std::memcpy(out->buf + cursor + 12u, &r.metadata_kind, 4u);
+    std::memcpy(out->buf + cursor + 16u, &r.metadata_value, 8u);
+    cursor += 24u;
+    if (r.kind != CN_REC_G2T_ACCEPT && r.byte_len > 0) {
       std::memcpy(out->buf + cursor, r.bytes, r.byte_len);
       cursor += r.byte_len;
     }
     sim->returned += 1;
   }
-  sim->ring_head = 0;
   sim->ring_count = 0;
   sim->collect_armed = false;
   sim->collects += 1;
@@ -531,6 +832,8 @@ int bp_status(struct CnSim* sim, struct CnStatus* out) {
   out->proto_err = sim->proto_err;
   out->message_seq_gap_seen = sim->seq_gap_seen;
   out->accepted_but_unreturned_credit = static_cast<uint32_t>(sim->ring_count);
+  out->setup_committed = sim->setup_cursor;
+  out->setup_total = sim->cfg.setup_count;
   out->reserved = 0;
   out->tick_count = sim->ticks;
   out->posedge_count = posedges;
@@ -539,6 +842,7 @@ int bp_status(struct CnSim* sim, struct CnStatus* out) {
   out->accepted_beats = sim->accepted;
   out->returned_beats = sim->returned;
   out->staged_pending = sim->staged_after_p3;
+  out->retire_records = sim->retire_count;
   return CN_OK;
 }
 
@@ -546,7 +850,6 @@ void bp_destroy(struct CnSim* sim) {
   if (sim == nullptr) return;
   delete sim->top;
   delete sim->ctx;
-  delete[] sim->slab;
   delete[] sim->ring;
   delete sim;
 }

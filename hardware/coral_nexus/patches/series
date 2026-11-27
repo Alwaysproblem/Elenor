@@ -19,4 +19,5 @@ coralnpu:w2/0303-fetch-ctx-mux.patch
 coralnpu:w2/0304-bru-csr-phases.patch
 coralnpu:w2/0405-helper-csr-export.patch
 coralnpu:w4/0401-scalar-memory-export.patch
+coralnpu:w2/0406-c040e-core-top-exports.patch
 coralnpu:w4/0402-scalar-float-load-test.patch

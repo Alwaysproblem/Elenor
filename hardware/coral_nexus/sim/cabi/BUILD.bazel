@@ -1,12 +1,96 @@
-# C025 / W1-03: eight-entry CN C ABI + unit-only stub.
+# sim/cabi/BUILD.bazel — C040e CN C ABI v2 shared-library build.
 #
-# bazel entry for the sealed build path (C040 links the real Tile top here). The C025 unit
-# evidence is produced by hardware/coral_nexus/sim/cabi/build_cn_abi_stub.sh inside
-# coral-nexus-builder:c002 (Verilator 5.052 + g++), cached under out/coral_nexus/cache/cn_abi_stub/.
-load("@coralnpu_host_cpus//:defs.bzl", "MAKE_JOBS")
-load("@rules_verilator//:defs.bzl", "verilator_cc_library")
+# Applied as an 'add' overlay onto the pinned coralnpu work root (the unit
+# stub libraries stay script-built under sim/cabi/build_cn_abi_*.sh; this file
+# only defines the REAL full-Top library).
+#
+# Target model exclusivity (enforced by cn_abi.cc's #error): each variant
+# cc_library compiles cn_abi.cc with exactly CN_TILE_SCALAR_TOP defined and
+# links exactly the matching //nexus Verilator model, never the protocol stub.
+# The two variants share the ABI boundary (fixed 16 retirement slots x 512
+# bits, 8 setup slots) but differ in the generated model internals, so each
+# one compiles its own cn_abi.cc against its own Vcoral_tile_scalar_top.h.
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["cn_abi.h", "cn_abi.cc"])
-exports_files(["//sim/unit:cn_protocol_stub.sv"])
+exports_files([
+    "cn_abi.h",
+    "cn_abi.cc",
+])
+
+# cn_slot_table.h is derived strictly from the sealed protocol artifacts
+# (slot table + 128-hex ABI identity hash), never hand-written.
+genrule(
+    name = "cn_slot_table_gen",
+    srcs = [
+        "//nexus:protocol/cn_layout.json",
+        "//nexus:protocol/cn_protocol_v1.yaml",
+    ],
+    outs = ["cn_slot_table.h"],
+    cmd = "python3 $(location cn_slot_table_gen.py) " +
+          "$(location //nexus:protocol/cn_layout.json) " +
+          "$(location //nexus:protocol/cn_protocol_v1.yaml) $@",
+    tools = ["cn_slot_table_gen.py"],
+)
+
+# c++17 is not a preference but a hard requirement: @verilator//:libverilator
+# propagates its VM_SC define into this compilation, and the accellera_systemc
+# archive only carries the version-check constructor for the standard it was
+# built with (cxx201703). Compiling cn_abi.cc at c++20 would reference the
+# cxx202002 instantiation, which does not exist in the archive and fails at
+# dlopen time with an undefined sc_api_version symbol.
+_CABI_COPTS = [
+    "-std=c++17",
+    "-O2",
+    "-fPIC",
+    "-Wall",
+    "-Wextra",
+]
+
+# ---- variant c1: full oneTile scalar top, cs1_c1 (CONTEXT_COUNT=1) --------
+cc_library(
+    name = "cn_abi_c1",
+    srcs = ["cn_abi.cc"],
+    hdrs = [
+        "cn_abi.h",
+        ":cn_slot_table_gen",
+    ],
+    copts = _CABI_COPTS + ["-DCN_TILE_SCALAR_TOP"],
+    # the generated cn_slot_table.h lands in the package's genfiles directory;
+    # "." exposes both the source and the genfiles spellings as quote includes.
+    includes = ["."],
+    alwayslink = True,
+    deps = [
+        "//nexus:coral_tile_scalar_top_c1",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_c1.so",
+    linkshared = True,
+    deps = [":cn_abi_c1"],
+)
+
+# ---- variant c2: full oneTile scalar top, cs1_c2 (CONTEXT_COUNT=2) --------
+cc_library(
+    name = "cn_abi_c2",
+    srcs = ["cn_abi.cc"],
+    hdrs = [
+        "cn_abi.h",
+        ":cn_slot_table_gen",
+    ],
+    copts = _CABI_COPTS + ["-DCN_TILE_SCALAR_TOP"],
+    includes = ["."],
+    alwayslink = True,
+    deps = [
+        "//nexus:coral_tile_scalar_top_c2",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_c2.so",
+    linkshared = True,
+    deps = [":cn_abi_c2"],
+)

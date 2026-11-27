@@ -290,14 +290,22 @@ def test_rapid_gate_flips_coalesce_to_one_retry_and_coalesce_gate_notify_under_b
   artifact = prepare_group_source(group, reader_module(1, 1, 1, False, None), sim=sim)
   assert isinstance(artifact.entry, ExecTileGroupTask)
   register_launches(group, artifact.entry)  # explicit unit launch contract for the external Tile
-  # Drain RUN_BEGIN from begin_launch so port0 CTRL credit starts full.
-  port0.step(0)
-  assert port0.outbox_ready("CTRL")
+  # Drain RUN_BEGIN + the cold-sync GATE_NOTIFY pair from begin_launch so port0 CTRL credit
+  # starts full. The sync pair is the authoritative state broadcast every boundary tile needs
+  # exactly once after reset: its hold/issue FSM resets closed and initialize/recover predate
+  # the attached link (C040e). Both levels report the authoritative open state.
+  drain_cycle = 0
+  while not port0.outbox_ready("CTRL") or len(sent_notifies) < 2:
+    group.gate_wake.flush(drain_cycle)
+    port0.step(drain_cycle)
+    drain_cycle += 1
+    assert drain_cycle < 64, "cold-sync GATE_NOTIFY pair never drained"
+  assert sent_notifies == [("l1", "open", 0), ("l2", "open", 0)]
   group.load_task(artifact.entry, cycle=1)
 
   # Close L1 gate and let DISPATCH_ROLE park once.
-  group.profile_controller._set_profile_gate("l1", True, cycle=1)
-  port0.step(1)
+  group.profile_controller._set_profile_gate("l1", True, cycle=drain_cycle + 1)
+  port0.step(drain_cycle + 1)
   assert sent_notifies[-1] == ("l1", "closed", 0)
 
   group.scheduler.step(group._active_sequencers, 2)
@@ -340,7 +348,7 @@ def test_rapid_gate_flips_coalesce_to_one_retry_and_coalesce_gate_notify_under_b
   sent = group.gate_wake.flush(6)
   assert sent == 1
   port0.step(6)
-  assert sent_notifies == [("l1", "closed", 0), ("l1", "open", 0)]
+  assert sent_notifies == [("l1", "open", 0), ("l2", "open", 0), ("l1", "closed", 0), ("l1", "open", 0)]
   assert port0.credit_invariant_holds()
 
 
@@ -509,8 +517,11 @@ def native_gate_wake_case() -> dict:
 
     g.dispatch_role = spy_dispatch  # type: ignore[method-assign]
 
-    run.until(lambda: len(p.messages("GATE_NOTIFY", sent=True)) == 1)
-    closed_msg = p.messages("GATE_NOTIFY", sent=True)[0]
+    # The begin_launch cold-sync broadcasts both authoritative open states first
+    # (the Verilated tile's hold/issue FSM resets closed and could never observe the
+    # pre-link OPEN otherwise); the transition-driven close frame is the third one.
+    run.until(lambda: len(p.messages("GATE_NOTIFY", sent=True)) == 3)
+    closed_msg = p.messages("GATE_NOTIFY", sent=True)[2]
     assert closed_msg.fields == {"level": "l1", "state": "closed", "profile_generation": 0}
     run.until(lambda: p.g2t_accepted_seq("CTRL") >= closed_msg.message_seq)
 
@@ -533,7 +544,9 @@ def native_gate_wake_case() -> dict:
 
     run.finish()
     notifies = p.messages("GATE_NOTIFY", sent=True)
-    assert [m.fields for m in notifies] == [
+    # Skip the two authoritative cold-sync frames (l1/l2 open @ generation 0); the
+    # transition frames this case drives are exactly closed -> reopened.
+    assert [m.fields for m in notifies[2:]] == [
       {"level": "l1", "state": "closed", "profile_generation": 0},
       {"level": "l1", "state": "open", "profile_generation": 1},
     ]
@@ -546,7 +559,9 @@ def native_gate_wake_case() -> dict:
       "dispatch_probes": dispatch_probes,
       "gate_wake": g.gate_wake.snapshot(),
       "admission_stats": dict(g.admission.stats),
-      "gate_notifies": [m.fields for m in notifies],
+      # Transition frames only; the two authoritative cold-sync opens are a
+      # begin_launch invariant checked separately in the coalescing case.
+      "gate_notifies": [m.fields for m in notifies[2:]],
       "wire": p.summary(),
     }
 
@@ -585,7 +600,8 @@ def native_task_gate_park_case() -> dict:
     assert len(p.messages("TASK_PLAN", sent=True)) == 1
     assert [m.fields["status"] for m in p.messages("TASK_COMPLETION")] == ["DONE"]
     assert_bound_before_final(p, p.messages("TASK_COMMIT_FINAL", sent=True)[0].fields["txn_id"], descs=0)
-    assert [m.fields for m in p.messages("GATE_NOTIFY", sent=True)] == [
+    # Skip the two authoritative cold-sync frames emitted at begin_launch.
+    assert [m.fields for m in p.messages("GATE_NOTIFY", sent=True)][2:] == [
       {"level": "l1", "state": "closed", "profile_generation": 0},
       {"level": "l1", "state": "open", "profile_generation": 0},
     ]

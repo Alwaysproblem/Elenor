@@ -1,0 +1,206 @@
+# w2/0406-c040e-core-top-exports.patch - C040e oneTile scalar top exports (v3).
+#
+# Scope: upstream coralnpu Core.scala + scalar/SCore.scala ONLY. The
+# CoreContextIO launch inputs live in the repo-owned overlay
+# rtl/scalar/UopTag.scala (file_owners.yaml does not list its derived path as
+# an upstream patch target), so the launch-input half of this change is an
+# overlay edit made by the C040e integrator directly, after the C commit.
+# The matching overlay edit (the Option-gated launchA0Valid/launchA0Data
+# inputs) is committed directly in rtl/scalar/UopTag.scala by the C040e
+# integrator; both halves land in the same materialization.
+#
+# v1->v3 rework after review blockers:
+#  * The launch a0 write joins the mluDvu arbiter inputs at the highest
+#    priority with an exact owner tag (launching Context + live generation):
+#    concurrent peer MLU/DVU/FP/DM writebacks are valid/ready producers and
+#    re-offer after losing arbitration, while the one-cycle launch pulse must
+#    win. The write is non-retiring (at launch the Context has no live ROB
+#    entries, so no entry can match its owner). The scoreboard-error assert
+#    is suppressed exactly like the DM debug write, bank-routed by whichever
+#    privileged write actually fires that cycle (never merely the offer).
+#  * The fetchKey/retire exports are Option.when(p.externalScalarLsu) in
+#    SCore/Core: legacy no-debug/default Core variants keep their exact IO
+#    shape and emission; the require(perCtxDebug.isDefined) lives inside the
+#    external-LSU branch, so no-debug variants elaborate unchanged.
+#
+# Verified in the C040e dev tree (out/coral_nexus/C040e-dev/emit9,
+# 2026-11-27): NexusScalarCoreC1/C2 re-emit cleanly; the directed concurrent
+# launch/DM-write test passes against the emitted NexusScalarCoreC2 and the
+# pre-patch emission fails it at the same collision (scoreboard assert);
+# full coral_tile_scalar_top elaboration is clean for both variants.
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -15,6 +15,7 @@
+ package coralnpu
+ 
+ import chisel3._
++import chisel3.util.Valid
+ 
+ import coralnpu.rvv.RvvCore
+ 
+@@ -54,6 +55,13 @@
+     // C040c: C031 private scalar-memory transport (per-Context request / completion
+     // channels) of the external-LSU variant; absent in the legacy variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
++    // C040e / W2-06: tagged fetch key of the IBus beat and per-Context native
++    // retirement lane exports (owner/debug/flags-delta; see SCore).
++    val fetchKeyValid = Option.when(p.externalScalarLsu)(Output(Bool()))
++    val fetchKey      = Option.when(p.externalScalarLsu)(Output(new CtxFetchKey(p)))
++    val retireOwner = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, Vec(p.retirementLanes, Valid(new OwnerTag(p))))))
++    val retireDebug = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, new RetirementBufferDebugIO(p))))
++    val retireDelta = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, Vec(p.retirementLanes, new RetiredFlagsDeltaIO(p)))))
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -83,6 +91,13 @@
+   io.scalarMemory.zip(score.io.scalarMemory).foreach { case (ioMemory, scoreMemory) =>
+     ioMemory <> scoreMemory
+   }
++  if (p.externalScalarLsu) {
++    io.fetchKeyValid.get := score.io.fetchKeyValid.get
++    io.fetchKey.get      := score.io.fetchKey.get
++    io.retireOwner.get   := score.io.retireOwner.get
++    io.retireDebug.get   := score.io.retireDebug.get
++    io.retireDelta.get   := score.io.retireDelta.get
++  }
+ 
+   require(
+     io.debug.isDefined == score.io.debug.isDefined,
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -48,6 +48,20 @@
+     val nexus = new NexusHelperIO(p)
+     // C040c: C031 private scalar-memory transport of the external-LSU variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
++    // C040e / W2-06: the tagged frontend key of the fetch request occupying the legacy
++    // IBus phase, exported in the same cycle the ibus beat carries it. The physical
++    // program port needs the key; only one frontend transaction occupies the phase at
++    // a time, so a single combinational export is exact. Native-only: absent in the
++    // legacy variants so their IO shape and emission are unchanged.
++    val fetchKeyValid = Option.when(p.externalScalarLsu)(Output(Bool()))
++    val fetchKey      = Option.when(p.externalScalarLsu)(Output(new CtxFetchKey(p)))
++    // C040e / W2-06: per-Context native retirement lane exports of the real partition
++    // dequeue view: owner, per-lane debug record and ordered flags/config deltas in the
++    // same beat as perCtxDeqReady. Never counter-derived or reconstructed. Native-only:
++    // absent in legacy variants, which keep their exact IO shape.
++    val retireOwner = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, Vec(p.retirementLanes, Valid(new OwnerTag(p))))))
++    val retireDebug = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, new RetirementBufferDebugIO(p))))
++    val retireDelta = Option.when(p.externalScalarLsu)(Output(Vec(p.contextCount, Vec(p.retirementLanes, new RetiredFlagsDeltaIO(p)))))
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+@@ -697,8 +711,18 @@
+   // is set the per-Context observation index owns the port (perCtxRfData below).
+   regfile.io.debugBusPort.idx := Mux(io.ctx.rfObserve, io.ctx.rfDebugAddr, io.dm.scalar_rs.idx)
+   io.dm.scalar_rs.data        := regfile.io.perCtxDebugData(io.ctx.ctxSelect)
+-  regfile.io.dmCtx            := io.ctx.ctxSelect
+   io.ctx.perCtxRfData         := regfile.io.perCtxDebugData
++  // C040e / W2-06 retirement lane exports, straight from the partition bank.
++  // Present only in the external-LSU variant; the debug dequeue view is mandatory
++  // there, so absence fails elaboration closed rather than exporting zeroes.
++  if (p.externalScalarLsu) {
++    io.retireOwner.get := rob_io.perCtxRetiredOwner
++    io.retireDelta.get := rob_io.perCtxRetiredDelta
++    require(rob_io.perCtxDebug.isDefined, "C040e: native retirement export requires debug ports")
++    for (c <- 0 until p.contextCount) {
++      io.retireDebug.get(c) := rob_io.perCtxDebug.get(c)
++    }
++  }
+   for (i <- 0 until p.instructionLanes) {
+     regfile.io.readAddr(2 * i + 0) := dispatch.io.rs1Read(i)
+     regfile.io.readAddr(2 * i + 1) := dispatch.io.rs2Read(i)
+@@ -751,6 +775,7 @@
+       )
+     )
+ 
++
+     if (p.enableRvv) {
+       assert(
+         (csr0Valid +&
+@@ -956,7 +981,36 @@
+   // DM writes belong to the debug-selected Context (`ctxSelect`), never the RR one.
+   val dmWriteOwner = OwnerTag.make(p)(io.ctx.ctxSelect, perCtxGenWire(io.ctx.ctxSelect), 0.U)
+   val mluDvuOffset = p.instructionLanes
+-  val mluDvuInputs = Seq(
++  // C040e / W2-06: the launch a0 write rides the SAME arbitrated shared write port at
++  // the highest priority. It can therefore never overwrite a concurrent peer write:
++  // MLU/DVU/FP/DM producers are valid/ready handshakes and re-offer after losing, while
++  // the integrator's launch pulse must win immediately. The write is owner-exact (live
++  // generation of the launching Context), never stale, and non-retiring: at launch the
++  // Context has no live ROB entries, so no entry can match its owner tag, and any
++  // writeback arriving before the first dispatch can never be mistaken for a completion.
++  val launchArbValid = Wire(Bool())
++  val launchArbOwner = Wire(new OwnerTag(p))
++  val launchArbData  = Wire(UInt(p.xlen.W))
++  val launchArbCtx   = Wire(UInt(p.ctxBits.W))
++  launchArbValid := false.B
++  launchArbOwner := OwnerTag.zero(p)
++  launchArbData  := 0.U
++  launchArbCtx   := 0.U
++  val launchArbInput = if (p.externalScalarLsu) {
++    val launchIdx  = PriorityEncoder(io.ctx.launchA0Valid.get.asUInt)
++    val launchFire = io.ctx.launchA0Valid.get(launchIdx)
++    launchArbValid := launchFire
++    launchArbOwner := OwnerTag.make(p)(launchIdx, perCtxGenWire(launchIdx), 0.U)
++    launchArbData  := io.ctx.launchA0Data.get
++    launchArbCtx   := launchIdx
++    val wire = Wire(Decoupled(new OwnedRegfileWriteDataIO(p)))
++    wire.valid     := launchFire
++    wire.bits.addr := 10.U
++    wire.bits.data := io.ctx.launchA0Data.get
++    wire.bits.owner := launchArbOwner
++    Seq(wire)
++  } else Seq()
++  val mluDvuInputs = launchArbInput ++ Seq(
+     wrapOwnedDecoupled(mlu.io.rd, mlu.io.rdOwner),
+     wrapOwnedDecoupled(dvu.io.rd, dvu.io.rdOwner)
+   ) ++
+@@ -967,6 +1021,18 @@
+   val arb = Module(new Arbiter(new OwnedRegfileWriteDataIO(p), mluDvuInputs.length))
+   arb.io.in <> mluDvuInputs
+   arb.io.out.ready                              := true.B
++  // Which producer actually fires this cycle: the suppression assert and the
++  // bank routing below must follow the fired write, never merely the offer,
++  // because a losing valid/ready producer retries on a later cycle.
++  val dmArbIndex    = mluDvuInputs.length - 1
++  // the launch input exists (as input 0) only in the external-LSU variant
++  val arbFireLaunch = if (p.externalScalarLsu) arb.io.in(0).fire else false.B
++  val arbFireDm     = arb.io.in(dmArbIndex).fire
++  // The debug-write suppression is bank-routed. The DM debug write targets
++  // `ctxSelect`; the C040e launch write targets the launching Context, and the
++  // two can never fire in the same cycle (one shared arbitrated port), so the
++  // routing follows whichever privileged write actually fires this cycle.
++  regfile.io.dmCtx := (if (p.externalScalarLsu) Mux(arbFireLaunch, PriorityEncoder(io.ctx.launchA0Valid.get.asUInt), io.ctx.ctxSelect) else io.ctx.ctxSelect)
+   regfile.io.writeData(mluDvuOffset).valid      := arb.io.out.valid
+   regfile.io.writeData(mluDvuOffset).bits.addr  := arb.io.out.bits.addr
+   regfile.io.writeData(mluDvuOffset).bits.data  := arb.io.out.bits.data
+@@ -985,7 +1051,14 @@
+   for (i <- 0 until p.instructionLanes) {
+     regfile.io.writeMask(i).valid := writeMask(i)
+   }
+-  regfile.io.debugWriteValid := io.dm.scalar_rd.valid
++  if (p.externalScalarLsu) {
++    // The scoreboard-error assert exempts privileged init writes; the launch a0 write
++    // targets an empty scoreboard (the Context has no instructions yet), so it is
++    // suppressed exactly like the DM debug write. Suppression is bank-routed below.
++    regfile.io.debugWriteValid := arbFireDm || arbFireLaunch
++  } else {
++    regfile.io.debugWriteValid := arbFireDm
++  }
+ 
+   // ---------------------------------------------------------------------------
+   // Rvv Extension
+@@ -1217,6 +1290,13 @@
+   fetch.io.response.bits.key   := ibusKeyPipe
+   fetch.io.response.bits.data  := ibusDataPipe
+   fetch.io.response.bits.fault := ibusFaultPipe
++  // C040e / W2-06: the key of the fetch request currently offered on the legacy IBus
++  // phase. lsu.io.ibus.valid is permanently false in the external-LSU variant, so in
++  // that variant every ibus beat is a frontend fetch; the key export is exact.
++  if (p.externalScalarLsu) {
++    io.fetchKeyValid.get := fetch.io.request.valid && fetchCanGo
++    io.fetchKey.get      := fetch.io.request.bits.key
++  }
+   // Broadcast rdata
+   lsu.io.ibus.rdata := io.ibus.rdata
+ 

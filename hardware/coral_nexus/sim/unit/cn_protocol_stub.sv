@@ -141,6 +141,7 @@ module cn_protocol_stub (
   input  wire          cfg_fail_hold,
   input  wire          cfg_fail_final,
   input  wire          cfg_input_released,
+  input  wire          cfg_seq_flip,
   input  wire [31:0]   cfg_tile_id,
   output reg  [63:0]   posedge_count,
   output reg  [31:0]   fatal_code,
@@ -199,6 +200,11 @@ module cn_protocol_stub (
   reg [1087:0] lf_frame [0:1][0:LF_FIFO_DEPTH-1];
   reg [4:0]    lf_words [0:1][0:LF_FIFO_DEPTH-1];
   reg [2:0]    lf_head  [0:4]; // [0..1] used; [0..4] indexable from the ready generate
+  // CN_STUB_FLAG_SEQ_FLIP mutation state: the FIRST frame actually emitted per
+  // channel carries message_seq+1, skipping exactly one sequence number. The
+  // pin-level mutation point covers every emission path (lifecycle FIFO pop,
+  // legacy responses, unsolicited MEM_REQ) with one mechanism.
+  reg          seq_flip_done [0:4];
   reg [2:0]    lf_count [0:4];
 
   reg [2:0]  lt_state      [0:LT_ENTRIES-1];
@@ -304,6 +310,18 @@ module cn_protocol_stub (
       tmp = frame;
       tmp[idx * 64 +: 64] = val;
       set_word = tmp;
+    end
+  endfunction
+
+  // Mutation point shared by every T2G emission path: on the first frame a
+  // channel emits under cfg_seq_flip the header message_seq word is bumped by
+  // one, so the receiver sees sequence 1 where 0 was due (one skipped number,
+  // no replay). The flag latches per channel so later frames are untouched.
+  function automatic [1087:0] seq_flip_frame(input [1087:0] frame, input integer chan);
+    if (cfg_seq_flip && !seq_flip_done[chan]) begin
+      seq_flip_frame = set_word(frame, 2, get_word(frame, 2) + 64'd1);
+    end else begin
+      seq_flip_frame = frame;
     end
   endfunction
 
@@ -591,7 +609,8 @@ module cn_protocol_stub (
       for (c = 0; c < 5; c = c + 1) begin
         t2g_words[c] <= 5'd0;
         t2g_frame[c] <= '0;
-        t2g_seq[c]   <= 64'd0;
+        t2g_seq[c]      <= 64'd0;
+        seq_flip_done[c] <= 1'b0;
         lf_head[c]   <= 3'd0;
         lf_count[c]  <= 3'd0;
       end
@@ -743,7 +762,8 @@ module cn_protocol_stub (
         if (lf_pop_now[c]) begin
           t2g_valid[c] <= 1'b1;
           t2g_words[c] <= lf_words[c][lf_head[c][1:0]];
-          t2g_frame[c] <= lf_frame[c][lf_head[c][1:0]];
+          t2g_frame[c] <= seq_flip_frame(lf_frame[c][lf_head[c][1:0]], c);
+          if (cfg_seq_flip && !seq_flip_done[c]) seq_flip_done[c] <= 1'b1;
           lf_head[c]   <= (lf_head[c] == LF_FIFO_DEPTH - 1) ? 3'd0 : lf_head[c] + 3'd1;
           if (lf_push_n[c] == 0) begin
             lf_count[c] <= lf_count[c] - 3'd1;
@@ -773,7 +793,8 @@ module cn_protocol_stub (
         next_frame = set_word(next_frame, 4 + CN_OFF_MEM_REQ_LENGTH, 64'd128);
         t2g_valid[3] <= 1'b1;
         t2g_words[3] <= 5'd17;
-        t2g_frame[3] <= next_frame;
+        t2g_frame[3] <= seq_flip_frame(next_frame, 3);
+        if (cfg_seq_flip && !seq_flip_done[3]) seq_flip_done[3] <= 1'b1;
         t2g_seq[3]   <= t2g_seq[3] + 64'd1;
         mem_req_sent <= 1'b1;
       end
@@ -1350,7 +1371,8 @@ module cn_protocol_stub (
           if (produce) begin
             t2g_valid[c] <= 1'b1;
             t2g_words[c] <= next_words;
-            t2g_frame[c] <= next_frame;
+            t2g_frame[c] <= seq_flip_frame(next_frame, c);
+            if (cfg_seq_flip && !seq_flip_done[c]) seq_flip_done[c] <= 1'b1;
             t2g_seq[c]   <= t2g_seq[c] + 64'd1;
           end
         end

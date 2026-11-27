@@ -302,7 +302,7 @@ def reject_stub_flags(library: Path) -> None:
   cfg.abi_version = abi.CN_ABI_VERSION
   cfg.tile_count = 1
   cfg.inject_fatal_at_tick = cfg.inject_abort_at_tick = -1
-  cfg.reserved[0] = abi.CN_STUB_FLAG_LIFECYCLE
+  cfg.stub_flags = abi.CN_STUB_FLAG_LIFECYCLE
   handle = lib.bp_begin(ctypes.byref(cfg))
   if handle:
     lib.bp_destroy(handle)
