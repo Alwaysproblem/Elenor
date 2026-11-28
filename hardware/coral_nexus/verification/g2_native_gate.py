@@ -22,6 +22,10 @@ ROOT = H.parents[1]
 W2 = HERE / "unit/w2"
 sys.path.insert(0, str(ROOT))
 
+from hardware.coral_nexus.verification.capture_links import (  # noqa: E402
+  verify_oracle_links,
+  verify_trace_link,
+)
 from pipeline_validator.package import PackageError  # noqa: E402
 
 INPUTS = {"c038_release", "c040_smoke", "nativescalar_c1", "nativescalar_c2", "mutation_proof"}
@@ -151,6 +155,18 @@ def c040(path: Path, freeze: dict) -> dict:
   return {"cycles": report["cycles"], "manifest_sha256": digest(path)}
 
 
+def native_capture(seal: Path, *, accepted: tuple[str, ...] = ("PASS",)) -> tuple[dict, dict]:
+  require(seal.name == "run_end.json", "native case requires its run_end seal")
+  manifest, report = sealed(seal.with_name("manifest.json"), accepted=accepted)
+  require(report.get("scope") == "native_execution_capture", "not a native execution capture")
+  verify_trace_link(seal.parent, report)
+  require(
+    digest(seal.with_name("retirements.jsonl")) == report["retire_records"]["sha256"],
+    "native retirement stream changed",
+  )
+  return manifest, report
+
+
 def head_witness(directory: Path, case: dict) -> tuple[dict, int]:
   from pipeline_validator.cosim.abi import NativeRetirement
   from pipeline_validator.cosim.native_retire_head import check_retire_head
@@ -201,11 +217,10 @@ def native(path: Path, contexts: int) -> dict:
       k: resolve_ref(path.parent, v, within=path.parent / row["name"])
       for k, v in row["artifact_refs"].items()
     }
-    capture, recorded = sealed(refs["capture"].with_name("manifest.json"))
+    capture, recorded = native_capture(refs["capture"])
     libraries.add(capture["library"]["sha256"])
     require(
-      refs["capture"].name == "run_end.json"
-      and capture["config"]["target"] == target
+      capture["config"]["target"] == target
       and capture["machine"]["context_count"] == contexts
       and capture["machine"]["backend"] == "rtl"
       and capture["machine"]["num_tiles"] == capture["machine"]["rtl_tile_mask"] == 1,
@@ -224,11 +239,7 @@ def native(path: Path, contexts: int) -> dict:
       and recorded["golden"]["bytes_equal"],
       "closure/bytes",
     )
-    require(
-      digest(refs["capture"].with_name("retirements.jsonl")) == recorded["retire_records"]["sha256"]
-      and recorded["retire_records"]["count"] > 0,
-      "native retire stream is missing or corrupt",
-    )
+    require(recorded["retire_records"]["count"] > 0, "empty native retirement stream")
     spec = cases[row["name"]]
     if "T-09" in spec["witness"]["t_ids"]:
       witness, expected = head_witness(refs["capture"].parent, spec)
@@ -245,7 +256,7 @@ def native(path: Path, contexts: int) -> dict:
       and not oracle["diffs"],
       "native oracle",
     )
-    require(oracle["launch_spec"]["sha256"] == digest(refs["launch_spec"]), "oracle launch spec mismatch")
+    verify_oracle_links(refs["capture"].parent, refs["launch_spec"], oracle)
     # Replay C1/C2/C3 from the actual archived bytes, not from the producer's success flag.
     checks = check_archive(refs["capture"].parent / "trace")
     prior = read(refs["checker"])
@@ -289,11 +300,18 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
     receipt["schema"] == MUTATION_SCHEMA and receipt["all_killed"] and receipt["source_unchanged"],
     "incomplete trace mutation receipt",
   )
-  sources = {
-    digest(resolve_ref(c2_manifest.parent, case["artifact_refs"]["capture"]).parent / "trace/evidence.json")
-    for case in read(c2_manifest)["cases"]
-    if "capture" in case.get("artifact_refs", {})
-  }
+  baselines = {}
+  sources = set()
+  for case in read(c2_manifest)["cases"]:
+    if case["verdict"] != "PASS":
+      continue
+    seal = resolve_ref(
+      c2_manifest.parent, case["artifact_refs"]["capture"], within=c2_manifest.parent / case["name"]
+    )
+    capture_manifest, recorded = native_capture(seal)
+    # A mutant derived from an unrelated but independently valid archive is not evidence.
+    sources.add(recorded["trace_evidence_sha256"])
+    baselines[case["name"]] = (seal.parent, capture_manifest, recorded)
   specifications = {m.id: m for m in MUTANTS}
   checked = {}
   for mutant in receipt["mutants"]:
@@ -323,19 +341,15 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       f"{name}: missing behavioral failure",
     )
     checked[name] = "KILLED"
-  case_rows = {case["name"]: case for case in read(c2_manifest)["cases"]}
   specs = {
     case["name"]: case
     for case in yaml.safe_load((W2 / "scenarios/nativescalar_c2.yaml").read_bytes())["cases"]
   }
   for row in proof["mutants"]:
-    name = row["name"]
+    name, case_name = row["name"], row["case"]
     require(name not in checked, f"duplicate mutant {name}")
-    case = row["case"]
-    baseline = case_rows[case]
-    require(baseline["verdict"] == "PASS", "negative control has no graded positive case")
-    green_dir = resolve_ref(c2_manifest.parent, baseline["artifact_refs"]["capture"]).parent
-    green_manifest, green = sealed(green_dir / "manifest.json")
+    require(case_name in baselines, "negative control has no graded positive case")
+    green_dir, green_manifest, green = baselines[case_name]
     require(name in PHENOMENA, f"unexpected RTL mutation {name}")
     build = read(resolve_ref(path.parent, row["build_meta"]))
     patch = resolve_ref(path.parent, row["patch"])
@@ -343,15 +357,14 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       build["mutation"]["name"] == PHENOMENA[name]
       and patch.name == PHENOMENA[name] + ".patch"
       and digest(patch) == digest(H / "patches/w2/mutants" / patch.name)
-      and any(Path(p).name == patch.name for p in specs[case]["witness"].get("detects_mutants", [])),
+      and any(Path(p).name == patch.name for p in specs[case_name]["witness"].get("detects_mutants", [])),
       "mutation is not the case's declared counterexample",
     )
     require(build["mutation"]["sha256"] == digest(patch) and build["target"] == "cs1_c2", "not mutant RTL")
     require(build["library_sha256"] == digest(resolve_ref(path.parent, row["library"])), "mutant library")
     seal = resolve_ref(path.parent, row["run_end"])
-    require(seal.name == "run_end.json", "negative control requires a sealed native case")
     directory = seal.parent
-    manifest, recorded = sealed(directory / "manifest.json", accepted=("FAIL", "PASS"))
+    manifest, recorded = native_capture(seal, accepted=("FAIL", "PASS"))
     require(
       manifest["library"]["sha256"] == build["library_sha256"] != green_manifest["library"]["sha256"]
       and all(
@@ -360,13 +373,9 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       ),
       "native positive and negative runs are not matched",
     )
-    require(
-      digest(directory / "retirements.jsonl") == recorded["retire_records"]["sha256"],
-      "mutant retirement evidence changed",
-    )
     if name == "independent_retire":
-      control, expected = head_witness(green_dir, specs[case])
-      witness, _ = head_witness(directory, specs[case])
+      control, expected = head_witness(green_dir, specs[case_name])
+      witness, _ = head_witness(directory, specs[case_name])
       require(
         control == green.get("retire_head")
         and witness == recorded.get("retire_head")
@@ -394,13 +403,13 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       # No credit for a different end time, an unsealed crash, or a self-reported verdict.
       oracle = read(resolve_ref(path.parent, row["oracle"]))
       spec_path = resolve_ref(path.parent, row["launch_spec"], within=directory)
+      verify_oracle_links(directory, spec_path, oracle)
       require(
         oracle["schema"] == "cn_native_oracle_report/v1"
         and oracle["verdict"] == "FAIL"
         and oracle["exit_code"] == 1
         and oracle["diffs"]
-        and not oracle["blocked"]
-        and oracle["launch_spec"]["sha256"] == digest(spec_path),
+        and not oracle["blocked"],
         f"{name}: no measured negative",
       )
       checked[name] = "KILLED"

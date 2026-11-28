@@ -488,9 +488,7 @@ def capture_case(
     "fault_ring_writes": group.fault_ring.write_count,
     "failures": causes,
   }
-  _write_json(directory / "report.json", report)
-  _write_seal(directory, verdict, window.end_cycle)
-  tracer.finish(
+  archive = tracer.finish(
     end=EndBoundary("run_terminal", window.end_cycle - 1),
     window_kind="full",
     config_refs={
@@ -504,6 +502,9 @@ def capture_case(
     probe_file=directory / "rtl/probes.txt",
     run_checkers=True,
   )
+  report["trace_evidence_sha256"] = archive.evidence_sha256
+  _write_json(directory / "report.json", report)
+  _write_seal(directory, verdict, window.end_cycle)
   return EXIT_PASS if verdict == "PASS" else EXIT_FAIL
 
 

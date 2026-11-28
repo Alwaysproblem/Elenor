@@ -40,6 +40,10 @@ from pipeline_validator.cosim.run import load_cs1_target  # noqa: E402
 sys.path.insert(0, str(ROOT / "hardware" / "coral_nexus" / "verification"))
 from checkers import runner  # noqa: E402
 
+from hardware.coral_nexus.verification.capture_links import (  # noqa: E402
+  verify_oracle_links,
+  verify_trace_link,
+)
 from hardware.coral_nexus.verification.unit.w2.W2_05_native_loop import (  # noqa: E402
   NativeLoopError,
   run as run_oracle,
@@ -197,6 +201,7 @@ def grade_case(root: Path, case: NativeCase, plan: NativePlan, config: Path) -> 
   manifest, report = sealed(directory)
   if report["verdict"] not in ("PASS", "FAIL") or report.get("scope") != "native_execution_capture":
     raise ValueError(f"{case.name}: not a completed native execution capture")
+  verify_trace_link(directory, report)
   # The checker is re-run fresh from the sealed raw trace archive: captures may
   # precede the current checkers, and grading must judge what the archive shows
   # with the checker implementation of this tree. The capture's own
@@ -275,6 +280,7 @@ def grade_case(root: Path, case: NativeCase, plan: NativePlan, config: Path) -> 
   oracle_rc = run_oracle(spec_path, directory / "oracle")
   oracle = directory / "oracle/oracle_report.json"
   oracle_report = read_doc(oracle)
+  verify_oracle_links(directory, spec_path, oracle_report)
   if oracle_rc != oracle_report["exit_code"]:
     raise ValueError(f"{case.name}: inconsistent oracle exit")
   checked.append(oracle_report["verdict"])

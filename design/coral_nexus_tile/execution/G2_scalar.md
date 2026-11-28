@@ -808,6 +808,10 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 `out/coral_nexus/C041/join-3YshAA/{inputs.json,cs1_g2.json}` 含五个显式输入和实际 G2 裁决：新 T-09 的 retirement-only mutant 为 `KILLED`，同 PC store 的 `0202` 为 `SURVIVED`，所以门退出 1；未齐的负证据列于 `blocked`。不以局部 hook、模拟器崩溃或正确输出代替这张门报告。归档 `out/coral_nexus/C041/handoff-Yc71hJ/C041-verified-scalar-slice.tar.gz`，SHA-256 `4119d8bb0d108bb88aa90c5f4c1e4ac5b73b38bd3ed90f241a23d9a9fb702d74`。以下记录保留各阶段的证据边界。
 
+**回执绑定加固后的裁决仍为 `FAIL`。** 新 capture 在发布 `run_end.json` 前将 `trace/evidence.json` 的字节摘要写入 case 报告。正例及用于认定变异失败的 oracle 均核对同一份 launch spec、case seal 和实际退休流，不再仅比对 spec。对同名 T-09 两次真实运行，交换配套的 oracle + spec 或整份独立通过的 trace 都被拒绝；旧 capture 不补写摘要。双 attempt 回归同时覆盖仅退休流摘要不符以及负例借用其他失败 verdict。
+
+新实物：`out/coral_nexus/C041/pinned-runs-u30gtF/c1/report.json`、`bound-grade-KFwl8p/c2/report.json`（后者在相同 C2 原始字节上重新运行 grader）、`bound-grade-KFwl8p/gate/{linked-cases,inputs,cs1_g2}.json`。首次 C2 评分中 `ab_wait_park_ctx0` 的 `FINAL_FREE_BEFORE_LAST_ACCESS` 保留在 `pinned-runs-u30gtF/c2`；修正 release 归属判断后复评，同一份 trace 摘要 `9c652caa74fca0981fa2149017e54f7419ae8b322f0a50f6b81b5fcf819df4bb` 通过 C1/C2/C3。10 个可执行用例的 612 条 Spike 比对仍通过，`0202` 仍存活。增量归档 `out/coral_nexus/C041/pin-handoff-hT2pIP/C041-bound-evidence-delta.tar.gz`，SHA-256 `3051095b1ce4b5a5801271ab8261637ce578f55dca82bcf93a087a26b557cba1`；库和 package 见上一归档。
+
 直接调用方兼容回归另有 6 项 pytest 通过，覆盖 C032 MFE、C040d 共享 L1、W5 scalar helper、C034 reset/memory 和 C040a 控制端点（含真实 Group 驱动）。日志：`out/coral_nexus/C041/caller-rtl-bzoNLO/pytest.log`。这是上述接口的定向回归，不是全量 W1/W4/W5/W6 回归。
 
 - **Python + RTL 已可联仿。** 当前 Python 配 C040e 已验收的 `libcn_cosim.so`，`one_tile_scalar_smoke.yaml` 再跑得到 `one_tile_rtl/PASS`：C2 配置、一块 Tile、一个 Task，1192 cycles、36 条退休、输出字节吻合、credit 闭合。报告：`out/coral_nexus/C041/c040e-compat-5Zx8Rq/report.json`。这不是当前 C041 RTL 的重建或双 Context 验收。
