@@ -88,6 +88,10 @@ def c027_evidence(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
   image = json.loads((H_ROOT / "env/image.lock").read_text())["tag"]
   script = [
     "set -euo pipefail",
+    "trap 'rc=$?; for f in /tmp/ob/*/server/jvm.out; do "
+    'if test -f "$f"; then cp "$f" /out/bazel-jvm.log; fi; done; '
+    "if test -f /sys/fs/cgroup/memory.events; then "
+    'cat /sys/fs/cgroup/memory.events > /out/cgroup-memory.events; fi; exit "$rc"\' EXIT',
     "export GIT_CEILING_DIRECTORIES=/work",
     "cd /work/coralnpu",
     'BZL="bazel --output_user_root=/tmp/ob"',

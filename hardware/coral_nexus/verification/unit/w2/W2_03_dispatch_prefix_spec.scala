@@ -213,6 +213,7 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
     sched.io.halted          := VecInit(Seq.fill(p.contextCount)(false.B))
     sched.io.tileIssueFreeze := false.B
     sched.io.waitBusy        := VecInit(Seq.fill(p.contextCount)(false.B))
+    sched.io.helperHold      := VecInit(Seq.fill(p.contextCount)(false.B))
     sched.io.regionBusy      := io.regionBusy
     sched.io.perCtxGen       := VecInit(Seq.fill(p.contextCount)(0.U(p.ctxGenerationBits.W)))
     sched.io.scoreboardRegd  := io.sbRegd
@@ -247,6 +248,10 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
     dispatch.io.csrFrmPending := false.B
     dispatch.io.rvvOrderedPending := false.B
     dispatch.io.single_step := false.B
+    // This frontend-only harness has no helper owner; match the legacy wrapper's
+    // explicit fault response rather than leaving the C040b inputs undriven.
+    dispatch.io.nexusHelper.ready := true.B
+    dispatch.io.nexusHelper.rsp := NexusHelperRsp.FAULT.asUInt
     dispatch.io.debug_mode := false.B
     dispatch.io.lsuQueueCapacity := io.lsuQCap
     for (i <- 0 until p.instructionLanes) {

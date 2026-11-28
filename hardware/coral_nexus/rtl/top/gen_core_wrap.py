@@ -109,7 +109,9 @@ def parse_ports(sv_text, module_name):
         if not line or line.startswith("//") or line.startswith("module"):
             m = re.match(r"module\s+\w+\s*\($", line)
             continue
-        m = re.match(r"^(input|output)\s+(?:wire\s+|reg\s+|logic\s+)?(\[[^\]]+\])?\s*([A-Za-z0-9_]+)$", line)
+        m = re.match(
+            r"^(input|output)\s+(?:wire\s+|reg\s+|logic\s+)?(\[[^\]]+\])?\s*([A-Za-z0-9_]+)$", line
+        )
         if m:
             direction, width = m.group(1), m.group(2)
             ports[m.group(3)] = (direction, width)
@@ -145,7 +147,6 @@ def collect_groups(ports):
     """
     scalars = OrderedDict()
     groups = OrderedDict()
-    names = list(ports)
     for name, (d, w) in ports.items():
         m = ELEM_RE.match(name)
         if m and m.group("idx") is not None and INDEXISH_RE.match(m.group("idx")):
@@ -229,10 +230,10 @@ def emit_wrapper(module_name, core_name, ports, out):
     # exactly the defect this generation order prevents: declaration is by
     # the authoritative parse, never by the boundary projection.
     wire_decls = []
-    for name, (d, bits) in scalars.items():
+    for name, (_direction, bits) in scalars.items():
         wire_decls.append(f"    logic w_{name};" if bits == 1 else f"    logic [{bits-1}:0] w_{name};")
-    for key, elems in groups.items():
-        for idx, (name, dd, bits) in elems.items():
+    for elems in groups.values():
+        for name, _direction, bits in elems.values():
             wire_decls.append(f"    logic w_{name};" if bits == 1 else f"    logic [{bits-1}:0] w_{name};")
     a("\n".join(wire_decls))
     a("")
@@ -248,7 +249,9 @@ def emit_wrapper(module_name, core_name, ports, out):
         if d != "input":
             continue
         if name in TIE_OFF_INPUTS:
-            assigns.append(f"    assign w_{name} = {bits}'d0;" if bits > 1 else f"    assign w_{name} = 1'b0;")
+            assigns.append(
+                f"    assign w_{name} = {bits}'d0;" if bits > 1 else f"    assign w_{name} = 1'b0;"
+            )
         else:
             assigns.append(f"    assign w_{name} = {name};")
     for key, elems in groups.items():
@@ -256,7 +259,9 @@ def emit_wrapper(module_name, core_name, ports, out):
             if dd != "input":
                 continue
             if name in TIE_OFF_INPUTS:
-                assigns.append(f"    assign w_{name} = {bits}'d0;" if bits > 1 else f"    assign w_{name} = 1'b0;")
+                assigns.append(
+                    f"    assign w_{name} = {bits}'d0;" if bits > 1 else f"    assign w_{name} = 1'b0;"
+                )
                 continue
             assert key in flat_groups, \
                 f"input element {name} is neither tied off nor on the boundary"
@@ -270,16 +275,16 @@ def emit_wrapper(module_name, core_name, ports, out):
     a("")
     a("    // output fan-out: element wires -> boundary")
     outs = []
-    for name, (d, bits) in scalars.items():
+    for name, (d, _bits) in scalars.items():
         if d != "output":
             continue
         if dropped(name, d):
             continue
         outs.append(f"    assign {name} = w_{name};")
-    for key, (d, width, nctx, elems, bus, ninner) in flat_groups.items():
+    for d, _width, _nctx, elems, bus, ninner in flat_groups.values():
         if d != "output":
             continue
-        for idx, (name, dd, bits) in elems.items():
+        for idx, (name, _direction, bits) in elems.items():
             if dropped(name, d):
                 continue
             pos = idx[0] * (ninner or 1) + (idx[1] if len(idx) > 1 else 0)

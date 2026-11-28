@@ -8,10 +8,10 @@ CoreTlul elaborations. A mutation counts only as a ScalaTest behavioral failure 
 it targets; a build failure, a timeout or the target's pass record in the red log is not a
 kill.
 
-The runner is idempotent against integration order. The C040b overlay files are copied into
-the work root when the materialized tree lacks them and must be byte-identical when it
-already carries them, and `w2/0405-helper-csr-export.patch` is applied only when the series
-has not applied it yet. Retain --basetemp under a fresh card attempt.
+The canonical materializer owns overlays and the complete patch series. Its receipt must name
+the C040b patch, and the overlaid files must match the repository. Later patches may rewrite
+the same regions, so reversing 0405 alone is not a valid test of whether it was applied.
+Retain --basetemp under a fresh card attempt.
 """
 
 from __future__ import annotations
@@ -134,51 +134,22 @@ def c040b_evidence(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
   for directory in ("disk", "repo", "vendor"):
     assert (CACHE / directory).is_dir(), f"missing offline Bazel cache: {directory}"
 
-  # Idempotent integration: overlay files, then the series patch.
+  # One materialization authority: a successful receipt records application of the complete
+  # series, including 0405 followed by the later Core/LSU integration patches.
+  manifest_path = work / "materialize_manifest.json"
+  manifest = json.loads(manifest_path.read_text())
+  assert manifest["schema"] == "cn_materialize_manifest/v1"
+  patch_id = f"coralnpu:{PATCH.relative_to(H / 'patches').as_posix()}"
+  assert patch_id in manifest["patches_applied"], f"materializer omitted {patch_id}"
   tree = work / "coralnpu"
-  staged: list[str] = []
+  staged = [f"series:{PATCH.name}"]
   for src_rel, dst_rel in OVERLAY:
     src = H / src_rel
     dst = tree / dst_rel
-    if dst.exists():
-      assert dst.read_bytes() == src.read_bytes(), f"{dst_rel}: the work root carries a stale copy"
-      staged.append(f"overlay.yaml:{dst_rel}")
-    else:
-      shutil.copy2(src, dst)
-      staged.append(f"runner:{dst_rel}")
-  git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tree.resolve().parent)}
-  forward = subprocess.run(
-    ["git", "apply", "--check", "--verbose", str(PATCH.resolve())],
-    cwd=tree,
-    env=git_env,
-    capture_output=True,
-    text=True,
-    check=False,
-  )
-  if forward.returncode == 0 and "Skipped patch" not in forward.stderr:
-    applied = subprocess.run(
-      ["git", "apply", "--whitespace=nowarn", "--verbose", str(PATCH.resolve())],
-      cwd=tree,
-      env=git_env,
-      capture_output=True,
-      text=True,
-      check=False,
+    assert dst.is_file() and dst.read_bytes() == src.read_bytes(), (
+      f"{dst_rel}: materialized overlay is missing or stale"
     )
-    assert applied.returncode == 0 and "Skipped patch" not in applied.stderr, applied.stderr
-    staged.append(f"runner:{PATCH.name}")
-  else:
-    reverse = subprocess.run(
-      ["git", "apply", "-R", "--check", str(PATCH.resolve())],
-      cwd=tree,
-      env=git_env,
-      capture_output=True,
-      text=True,
-      check=False,
-    )
-    assert reverse.returncode == 0, (
-      f"{PATCH.name} neither applies to the work root nor is already applied: {forward.stderr}"
-    )
-    staged.append(f"series:{PATCH.name}")
+    staged.append(f"overlay.yaml:{dst_rel}")
   (evidence / "stage.json").write_text(json.dumps(staged, indent=2) + "\n")
 
   image = json.loads((H / "env/image.lock").read_text())["tag"]

@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import FrozenInstanceError, dataclass, replace
+from typing import Any, cast
 
 import pytest
 from xdsl.dialects.builtin import ModuleOp
+from xdsl.ir import Operation, SSAValue
 
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.admission import AdmissionState
@@ -143,13 +145,15 @@ def copy_module(*, prefetch_input: bool = True) -> ModuleOp:
   arena = context.body.block.args[0]
   source_buffer = NestAllocOp("source", "in", DIMS, "i32")
   output_buffer = NestAllocOp("output", "out", DIMS, "i32")
-  source_global = (
-    NestSubviewOp(arena, [0], DIMS, [1], NestGlobalView.of(DIMS, "i32")) if prefetch_input else None
-  )
+  # Optional input half: without the prefetch the Grid reads bytes the Group never placed.
+  input_ops: list[Operation] = []
+  prefetch_done: list[SSAValue] = []
+  if prefetch_input:
+    source_global = NestSubviewOp(arena, [0], DIMS, [1], NestGlobalView.of(DIMS, "i32"))
+    prefetch = NestPrefetchOp(source_global.result, source_buffer.result, "input_prefetch")
+    input_ops = [source_global, prefetch]
+    prefetch_done = [prefetch.result]
   output_global = NestSubviewOp(arena, [DIMS[0]], DIMS, [1], NestGlobalView.of(DIMS, "i32"))
-  prefetch = (
-    NestPrefetchOp(source_global.result, source_buffer.result, "input_prefetch") if prefetch_input else None
-  )
   tasks = NestTaskRangeOp(0, 1)
   dispatch = NestDispatchOp(
     "copy",
@@ -163,13 +167,12 @@ def copy_module(*, prefetch_input: bool = True) -> ModuleOp:
     l1_mode=0,
     bindings=[source_buffer.result, output_buffer.result],
     signal_policy={"input_released": "all_tasks", "output_ready": "all_tasks"},
-    depends_on=[prefetch.result] if prefetch_input else [],
+    depends_on=prefetch_done,
   )
   store_dma = NestDMAStoreOp(
     output_buffer.result, output_global.result, "output_store", depends_on=[dispatch.output_ready]
   )
-  input_ops = [source_global, prefetch] if prefetch_input else []
-  input_events = [dispatch.input_released, *([prefetch.result] if prefetch_input else [])]
+  input_events = [dispatch.input_released, *prefetch_done]
   context.body.block.add_ops(
     [
       source_buffer,
@@ -1054,10 +1057,12 @@ def test_malformed_frames_are_protocol_faults_with_zero_ledger_effect() -> None:
     native.handle(1, foreign)
   with pytest.raises(TypeError):
     native.handle(
-      0, BoundaryMessage("MEM_REQ", "MEMORY", "T2G", dict.fromkeys(MEM_REQ_NAMES, 0)), memoryview(b"")
+      0,
+      BoundaryMessage("MEM_REQ", "MEMORY", "T2G", dict.fromkeys(MEM_REQ_NAMES, 0)),
+      cast(bytes, memoryview(b"")),
     )
   with pytest.raises(TypeError):
-    native.handle(0, "MEM_REQ")
+    native.handle(0, cast(BoundaryMessage, "MEM_REQ"))
   with pytest.raises(TypeError):
     native.handle(True, BoundaryMessage("MEM_REQ", "MEMORY", "T2G", dict.fromkeys(MEM_REQ_NAMES, 0)))
   assert native.memory(0).ledger_snapshot() == ledger
@@ -1085,8 +1090,10 @@ def test_l2_storage_bindings_follow_the_pool_and_need_the_real_byte_and_referenc
   assert memory.register_l2_binding(output, "rw", pool=group.l2_sram) == f"l2:{output.allocation_id}:rw"
   with pytest.raises(MemoryServiceError, match="BINDING_PERMISSION_MISMATCH"):
     memory.register_l2_binding(source, "x", pool=group.l2_sram)
+  hbm_arena = group.hbm.get_handle("arena")
+  assert hbm_arena is not None  # the fixture's one HBM binding
   with pytest.raises(MemoryServiceError, match="BINDING_NOT_L2"):
-    memory.register_l2_binding(group.hbm.get_handle("arena"), "r", pool=group.l2_sram)
+    memory.register_l2_binding(hbm_arena, "r", pool=group.l2_sram)
   with pytest.raises(MemoryServiceError, match="BYTE_STORE_REQUIRED"):
     MemoryService(
       group.hbm, None, reference_acquire=group._acquire_l2_transaction_references
@@ -1244,6 +1251,7 @@ def test_managed_cold_install_gates_final_until_wire_ready() -> None:
   assert ticket.program_ref_owned and ticket.program_wire_ready_required
   assert bench.run.group.admission.stats["program_cold_installs"] == 1
   pending = manager.view(bench.identity, 0)
+  assert pending is not None
   assert pending.state is ResidencyState.PENDING_INSTALL and pending.refs == 1
   install = next(message for message, _payload in bench.port.of("PROGRAM_INSTALL"))
   assert install.fields == {**bench.identity.wire_fields(), "program_epoch": 0, "slot": 2048}
@@ -1252,12 +1260,15 @@ def test_managed_cold_install_gates_final_until_wire_ready() -> None:
   assert "TASK_COMMIT_FINAL" not in ticket.stage_seq  # RESIDENT bookkeeping alone cannot authorize
 
   pulled = pull(bench, 0)
-  assert pulled == TEXT and manager.view(bench.identity, 0).bytes_served == len(TEXT)
+  pending = manager.view(bench.identity, 0)
+  assert pending is not None
+  assert pulled == TEXT and pending.bytes_served == len(TEXT)
   install_ack(bench, 0, pulled)
   bench.run.tick()
   ((ready, payload),) = bench.port.of("PROGRAM_READY")
   assert payload == b"" and ready.fields["local_handle"] == LOCAL_HANDLE
-  assert manager.view(bench.identity, 0).state is ResidencyState.RESIDENT
+  resident = manager.view(bench.identity, 0)
+  assert resident is not None and resident.state is ResidencyState.RESIDENT
   assert "TASK_COMMIT_FINAL" not in ticket.stage_seq  # the frame was emitted, not yet wire-accepted
   bench.run.until(lambda: bench.port.g2t_accepted_seq("PROGRAM") >= ready.message_seq)
   bench.run.until(lambda: "TASK_COMMIT_FINAL" in ticket.stage_seq)
@@ -1286,8 +1297,10 @@ def test_program_reads_return_the_registered_bytes_and_ready_is_earned_by_the_ve
   assert (setup.slot, setup.text_base, setup.text_bytes) == (1, 2048, len(TEXT))
   assert setup.text_sha256 == hashlib.sha256(TEXT).digest() and install.fields["slot"] == setup.text_base
   pending = manager.view(bench.identity, 0)
+  assert pending is not None
   assert pending.state is ResidencyState.PENDING_INSTALL and pending.refs == 1
   source = bench.run.group.hbm.get_handle(f"program:{bench.identity.program_id}:{bench.identity.version}")
+  assert source is not None  # the fixture uploaded the program text into HBM
   assert bench.store.read_hbm(source.base_address, len(TEXT)) == TEXT  # the uploaded source bytes
 
   pulled = b""
@@ -1301,7 +1314,8 @@ def test_program_reads_return_the_registered_bytes_and_ready_is_earned_by_the_ve
     assert len(chunk) == chunk_length  # the follow-on bytes are exact, never padded
     pulled += chunk
   assert pulled == TEXT == bench.store.read_hbm(source.base_address, len(TEXT))
-  assert manager.view(bench.identity, 0).bytes_served == len(TEXT)
+  pending = manager.view(bench.identity, 0)
+  assert pending is not None and pending.bytes_served == len(TEXT)
 
   install_ack(bench, 0, pulled)
   bench.run.tick()
@@ -1313,6 +1327,7 @@ def test_program_reads_return_the_registered_bytes_and_ready_is_earned_by_the_ve
     "local_handle": LOCAL_HANDLE,  # the Tile's own sideband, passed through verified
   }
   resident = manager.view(bench.identity, 0)
+  assert resident is not None
   assert resident.state is ResidencyState.RESIDENT and resident.local_handle == LOCAL_HANDLE
   assert resident.epoch == 0 and resident.slot_address == 2048 and resident.refs == 1
   manager.assert_lockstep(0)
@@ -1323,17 +1338,20 @@ def test_program_reads_return_the_registered_bytes_and_ready_is_earned_by_the_ve
   assert manager.view(bench.identity, 0) == resident
   # Warm: a second launcher joins with zero Tile-external program bytes (RES-10).
   hit = manager.acquire(bench.identity, 0, holder="second-launcher")
-  assert hit.kind == "hit" and hit.outbox == () and hit.handle.local_handle == LOCAL_HANDLE
+  assert hit.kind == "hit" and hit.outbox == ()
+  assert hit.handle is not None and hit.handle.local_handle == LOCAL_HANDLE
   assert manager.tile_counters(0)["external_text_bytes"] == len(TEXT)
   assert manager.release(bench.identity, 0, holder="second-launcher").outbox == ()
-  assert manager.view(bench.identity, 0).state is ResidencyState.RESIDENT  # no reference is not eviction
+  resident = manager.view(bench.identity, 0)
+  assert resident is not None and resident.state is ResidencyState.RESIDENT  # no reference is not eviction
 
   accept_final(bench, ticket)
 
   # The ticket's exact auto-owned reference retires through the real completion path; the warm
   # text remains resident with zero references and can then be explicitly invalidated.
   finish_ticket(bench, ticket)
-  assert manager.view(bench.identity, 0).refs == 0
+  resident = manager.view(bench.identity, 0)
+  assert resident is not None and resident.refs == 0
   (invalidate,) = manager.begin_invalidate(bench.identity, 0).outbox
   assert invalidate.message_type == "PROGRAM_INVALIDATE" and invalidate.fields["program_epoch"] == 0
   bench.port.send(invalidate)
@@ -1350,12 +1368,14 @@ def test_program_reads_return_the_registered_bytes_and_ready_is_earned_by_the_ve
   assert again.fields["program_epoch"] == 1 and again.fields["slot"] == 2048
   bench.port.emit("PROGRAM_READ_REQ", {**bench.identity.wire_fields(), "program_epoch": 0})
   assert "STALE_READ_REQUEST" in str(reject_service_frame(bench, "PROGRAM_REJECTED"))
-  assert manager.view(bench.identity, 0).state is ResidencyState.PENDING_INSTALL
+  pending = manager.view(bench.identity, 0)
+  assert pending is not None and pending.state is ResidencyState.PENDING_INSTALL
   install_ack(bench, 1, pull(bench, 1), handle=LOCAL_HANDLE + 1)
   bench.run.tick()
   ((ready, _),) = bench.port.of("PROGRAM_READY")[1:]
   assert ready.fields["program_epoch"] == 1 and ready.fields["local_handle"] == LOCAL_HANDLE + 1
-  assert manager.view(bench.identity, 0).state is ResidencyState.RESIDENT
+  resident = manager.view(bench.identity, 0)
+  assert resident is not None and resident.state is ResidencyState.RESIDENT
   manager.assert_lockstep(0)
 
 
@@ -1395,12 +1415,14 @@ def test_the_local_handle_is_read_only_from_the_tiles_sideband_and_never_inferre
   assert ready.message_type == "PROGRAM_READY" and payload == b""
   assert ready.fields["local_handle"] == LOCAL_HANDLE
   resident = manager.view(bench.identity, 0)
+  assert resident is not None
   assert resident.state is ResidencyState.RESIDENT and resident.local_handle == LOCAL_HANDLE
   bench.run.group._queue_service_packets((packet,))
   bench.run.tick()
   accept_final(bench, ticket)
   finish_ticket(bench, ticket)
-  assert manager.view(bench.identity, 0).refs == 0
+  resident = manager.view(bench.identity, 0)
+  assert resident is not None and resident.refs == 0
   # A later install must retain its own newly observed handle.
   (invalidate,) = manager.begin_invalidate(bench.identity, 0).outbox
   bench.port.send(invalidate)
@@ -1586,17 +1608,17 @@ def test_service_packet_is_an_exact_g2t_answer_and_only_service_frames_route() -
   assert packet.message is message and packet.payload == b"\x01\x02" and packet.tile_id == 3
   assert ServicePacket(message, tile_id=0).payload == b""
   with pytest.raises(FrozenInstanceError):
-    packet.payload = b""
+    cast(Any, packet).payload = b""  # the static type forbids the write; the record must refuse it
   with pytest.raises(TypeError):
-    ServicePacket("MEM_RSP", tile_id=0)
+    ServicePacket(cast(BoundaryMessage, "MEM_RSP"), tile_id=0)
   with pytest.raises(TypeError):
-    ServicePacket(message, memoryview(b"x"), tile_id=0)
+    ServicePacket(message, cast(bytes, memoryview(b"x")), tile_id=0)
   with pytest.raises(TypeError):
     ServicePacket(message, b"", tile_id=-1)
   with pytest.raises(TypeError):
     ServicePacket(message, b"", tile_id=True)
   with pytest.raises(TypeError):
-    ServicePacket(message, b"", 0)  # tile_id is keyword-only: it is routing, never a payload
+    cast(Any, ServicePacket)(message, b"", 0)  # tile_id is keyword-only: it is routing, never a payload
   with pytest.raises(ValueError):
     ServicePacket(BoundaryMessage("MEM_REQ", "MEMORY", "T2G", dict.fromkeys(MEM_REQ_NAMES, 0)), tile_id=0)
   identity_fields = {"program_id": 1, "version": 1, "package_hash": PACKAGE_HASH, "program_epoch": 0}

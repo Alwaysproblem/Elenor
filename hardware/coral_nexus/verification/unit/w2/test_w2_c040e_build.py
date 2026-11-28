@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "lib"))
-from sources_tool import load_yaml_limited, parse_series  # noqa: E402
+from sources_tool import load_yaml_limited, parse_series
 
 H = Path(__file__).resolve().parents[3]
 ROOT = H.parent.parent
@@ -240,13 +240,13 @@ def test_cabi_pin_accesses_documented_against_real_top() -> None:
   sv = (H / "rtl" / "top" / "coral_tile_scalar_top.sv").read_text()
   header = re.search(r"module coral_tile_scalar_top[\s\S]*?\n\);", sv)
   assert header, "top module header not found"
-  ports = set(
+  ports = {
     m.group(1)
     for m in re.finditer(
       r"(?:input|output)\s+logic\s*(?:\[[^\]]*\]\s*)?\s*([A-Za-z_][A-Za-z0-9_]*)",
       header.group(0),
     )
-  )
+  }
   # the real top exports the debug mirror under its uniform _64 pin name;
   # any rename invalidates both the ABI integrator fix and the verified build
   assert "dbg_last_g2t_word0_64" in ports, "the real top's uniform _64 pin name is part of its contract"

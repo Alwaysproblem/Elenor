@@ -749,6 +749,8 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 ### C040e 交接：完整 oneTile 标量顶层与原生返回链
 
+**C040 已验收关闭。** oneTile smoke 和两个负例的实际裁决见下；最终注册套件 W1、W4、W2 均通过。此结论不包含 C041 的多 Task 闭环或 CN-G2 门。
+
 - **真 oneTile smoke 全链 PASS（1192 cycles）**：`coral_tile_scalar_top.sv` 实例化改造后的实际 Coral Core、取指/退休链与 C031/C032/C034/C039 的 LSU/MFE/L1/安装/事件端点；`cn build` 产出 `libcn_cosim.so`（Verilator 真顶层），`cn cosim` 驱动 `one_tile_scalar_smoke.yaml`：输出 bytes 与 C038 golden 逐字节相等（`bytes_equal: true`）、恰好 36 条原生退休记录、`fatal_code==0`、credit 守恒、message_seq 完整、`unclosed==[]`，run 级 `manifest.json`（RTL library/config/golden sha256）+ `report.json` + `run_end.json` 封口完整。verdict `PASS`，evidence_tier `one_tile_rtl`。
 - **顶层集成三个真实 RTL 根因，逐一修复（非语义绕过）**：(1) `ibus_fetch_adapter` 对 park/终态 Context 的越界预取永不响应造成死锁——改为未授权 offer 本地返回全零取指数据（若被执行则为非法指令；park Context 按陈旧性丢弃），Core 不再永久卡于 staged 请求；此路径不是 MEMORY body 的 ceil8 分帧；(2) `terminal_store`/`tile_ctrl_endpoint` 的 phase probe 此前是 valid-gated 握手投影，Core ownerReady 提示与握手互为因果死锁——改为 presentation-independent 探针（LS_RUN、无失败 latch、无 owed byte），实际接受仍由握手决定；(3) tile top 的 `w4_old_inflight_i` 极性反转接线（`no_old_inflight` 直驱负逻辑端口），DRAIN 永远观测“仍有在途工作”——按端口语义修正。
 - **wire ABI 修复**：`mem_bridge` 与 transport peer 的 MEM_REQ WRITE body beat 改为 frozen ceil8 精确长（Python `beat_payload_bytes` 权威），取消错误的 32-byte slot minimum 补齐；末拍超长会泄漏越过精确长流并踩坏下一帧。
@@ -756,8 +758,11 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - **归因更正**：`853f1ce72a` 的提交说明及本节先前将 C040a live Group 的 `DUT_FATAL` 称为“既有 C035 缺口”，该结论错误。只换回三个 RTL 文件，没有隔离同次变更中的 Python/C ABI。实际原因是 C040e 新增的 `sync_run_start` 向无 Tile top 的控制端点单元发送 `GATE_NOTIFY`；端点将其转发，单元的未消费帧 guard 因而正确报错。修复通过 `TilePort.gate_notify_consumer` 声明接缝，`GateWakeCoordinator._queue_notify` 同时约束冷同步和状态切换广播；C040a `ControlPort` 声明无消费者，未放松 RTL guard。
 - **L1/L2 权限隔离**：真实 `ctrl_fwd_consumer.gate_q` 仅由 L1 通知更新，L2 通知仍被消费但不能打开或关闭 L1 issue gate。注册 W2 的 `test_w2_c040e_gate_consumer.py` 对实际 RTL 验证 C1/C2，以及 L1 开/L2 关和 L1 关/L2 开；忽略 level、反转 state、错误采用 L2 权限的三个 mutant 均在编译成功后被执行断言检出。
 - **证据目录单次使用**：`run_cosim` 在执行前拒绝非空 `--out`（exit 3），`write_incomplete` 拒绝与已有 `run_end.json` 或诊断并存；修复此前只有 docstring、没有拒绝逻辑的问题。所有本轮运行使用新目录，归档核对封印摘要且拒绝 PASS/INCOMPLETE 混合目录。`test_cosim_run.py` 已补入 W1 注册列表；删除了仅检查 Python 源码字符串的 suppression 测试，保留实际断开 RETIRE 的联仿负例。
-- **本轮验证**：定向 pytest **78 passed**（gate/port/cosim/crash 及 W2 gate/build），C040a live Group 测试另 **1 passed**，包含 C1 的 5 个和 C2 的 7 个真实单元场景；作用域 pre-commit 通过。新库的 oneTile 正例仍为 **1192 cycles / 36 条退休 / bytes_equal**，断开 RETIRE 为 `INCOMPLETE_TIMEOUT` 且已退休 36 条，坏 digest 为 **700 cycles / FAULT** 且复位后残留为空。初次运行的 W4 40 passed 是历史记录；此前 detached W2 长跑未留下汇总 verdict，本轮不将其计为全量 W2 PASS，也不以定向结果冒充全量 W1/W2 回归。
+- **定向复核（`8f13ace76b`）**：78 项 pytest 通过，另有 1 项 C040a live Group 测试通过（C1 五个、C2 七个真实单元场景）。新库正例为 1192 cycles、36 条退休、输出逐字节相等；断开 RETIRE 得到 `INCOMPLETE_TIMEOUT`，坏 digest 在 700 cycles 得到 `FAULT`，复位后无残留。这次定向复核不是全量回归。
 - **本轮证据**：`out/coral_nexus/C040e/followup-gRxAVT/C040e-followup-evidence.tar.gz`，SHA-256 `967986b7f29dd0d3b32f88ac18823f70371786d9f55afcac5456a09680ad9732`。包含新库及构建元数据、C1/C2 live Group 与 gate mutant 日志/返回码、三条联仿裁决、封印核对结果、实际执行源码快照及后续无行为变化的静态修正快照；新库 SHA-256 为 `3d10c5d4bc64a29fcff2a70527ec93fe32725ebdcde9abdc7e8b2a2738170de8`。初次归档 `out/coral_nexus/C040e/final-drgmt1/C040e-evidence.tar.gz`（SHA-256 `2b7501a301158f69d0f73989343c76016f08f314a55c73ae2609488481defaa3`）保留为历史证据，不代替本轮修复后的验收。C ABI v2 与 G1 wire v6 未变。
+- **最终注册回归**：对 `cs1_c2.yaml`，`cn unit --suite w1` **126 passed**、`--suite w4` **40 passed**（`attempt-002`），`--suite w2` **24 passed**（`attempt-004`）。三个注册入口均返回 0；最终 `pre-commit run -a` 返回 0。W1/W4 记录的输入摘要与最终快照一致，W2 运行前后的输入摘要匹配。
+- **W2 修复与判据**：C028 dispatch-prefix 与 C027 CSR-config 两个无 helper owner 的 harness 显式返回 `FAULT`，不再因未驱动的 `ready/rsp` 而在 elaboration 阶段失败。C040b 从 materializer 的成功收据确认 `0405` 已应用，不再要求能从后续补丁覆盖过的工作树单独反向应用 `0405`。先前的工具退出、elaboration 失败均不计为 mutant 被检出。
+- **完整回归归档**：`out/coral_nexus/C040e/full-regression-vxomUZ/C040e-registered-regression.tar.gz`，SHA-256 `9bef9d46edc2b917d240badf0fc10296aebffdd04d1c7350709cae0d3c24a05c`。内含注册套件 `summary.json`、命令返回码、执行日志、已验证源码快照及失败 attempt 的诊断；oneTile 库及运行封印仍引用上一份 `followup-gRxAVT` 归档。
 
 <a id="c041"></a>
 

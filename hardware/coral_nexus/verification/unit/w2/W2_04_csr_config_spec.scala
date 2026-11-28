@@ -90,6 +90,10 @@ class W2_04_CsrConfigSpec extends AnyFreeSpec with ChiselSim {
     dispatch.io.branchTaken := false.B
     dispatch.io.interlock := false.B
     dispatch.io.single_step := false.B
+    // This CSR/retirement harness has no native-helper owner. Reject a helper
+    // explicitly, as the legacy wrapper does, instead of leaving its inputs undriven.
+    dispatch.io.nexusHelper.ready := true.B
+    dispatch.io.nexusHelper.rsp := NexusHelperRsp.FAULT.asUInt
     dispatch.io.debug_mode := false.B
     dispatch.io.float.get.ready := io.floatReady
     dispatch.io.csrFrm.get := csr.io.float.get.out.frm

@@ -16,6 +16,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from typing import TypedDict
 
 FNV_OFFSET = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
@@ -39,26 +40,39 @@ def fnv64_stream_continue(h: int, data: bytes) -> int:
   return h
 
 
-def golden_handle(setup: dict[str, object]) -> int:
+class Setup(TypedDict):
+  """One golden program-setup row: the exact fields `TrustedProgramSetup` forwards to `bp_begin`."""
+
+  program_id: int
+  version: int
+  package_hash: bytes
+  program_epoch: int
+  slot_address: int
+  text_base: int
+  text_bytes: int
+  text_sha256: bytes
+  entry_pc: int
+
+
+def golden_handle(setup: Setup) -> int:
   """fnv64 over the canonical 120-byte setup stream, exactly as the peer computes it."""
   h = FNV_OFFSET
   pkg = setup["package_hash"]
   dig = setup["text_sha256"]
-  assert isinstance(pkg, bytes) and isinstance(dig, bytes)
-  for value in (int(setup["program_id"]), int(setup["version"])):
+  for value in (setup["program_id"], setup["version"]):
     h = fnv_u64(h, value)
   for k in range(4):
     h = fnv_u64(h, int.from_bytes(pkg[8 * k : 8 * k + 8], "little"))
   for value in (
-    int(setup["program_epoch"]),
-    int(setup["slot_address"]),
-    int(setup["text_base"]),
-    int(setup["text_bytes"]),
+    setup["program_epoch"],
+    setup["slot_address"],
+    setup["text_base"],
+    setup["text_bytes"],
   ):
     h = fnv_u64(h, value)
   for k in range(4):
     h = fnv_u64(h, int.from_bytes(dig[8 * k : 8 * k + 8], "little"))
-  h = fnv_u64(h, int(setup["entry_pc"]))
+  h = fnv_u64(h, setup["entry_pc"])
   return h
 
 
@@ -74,7 +88,7 @@ def golden_blob_byte(message_index: int, byte_index: int) -> int:
   return ((message_index * 61) + (byte_index * 7) + 11) & 0xFF
 
 
-def make_setup(idx: int) -> dict[str, object]:
+def make_setup(idx: int) -> Setup:
   pkg = bytes((idx * 17 + i) % 256 for i in range(32))
   dig = bytes((idx * 29 + i * 3 + 5) % 256 for i in range(32))
   return {
@@ -90,17 +104,17 @@ def make_setup(idx: int) -> dict[str, object]:
   }
 
 
-def to_trusted(cn_abi, setup: dict[str, object]):
+def to_trusted(cn_abi, setup: Setup):
   return cn_abi.TrustedProgramSetup(
-    program_id=int(setup["program_id"]),
-    version=int(setup["version"]),
-    package_hash=setup["package_hash"],  # type: ignore[arg-type]
-    program_epoch=int(setup["program_epoch"]),
-    slot_address=int(setup["slot_address"]),
-    text_base=int(setup["text_base"]),
-    text_bytes=int(setup["text_bytes"]),
-    text_sha256=setup["text_sha256"],  # type: ignore[arg-type]
-    entry_pc=int(setup["entry_pc"]),
+    program_id=setup["program_id"],
+    version=setup["version"],
+    package_hash=setup["package_hash"],
+    program_epoch=setup["program_epoch"],
+    slot_address=setup["slot_address"],
+    text_base=setup["text_base"],
+    text_bytes=setup["text_bytes"],
+    text_sha256=setup["text_sha256"],
+    entry_pc=setup["entry_pc"],
   )
 
 
@@ -222,16 +236,15 @@ def run(library: Path, out_dir: Path) -> dict[str, object]:
     # golden ready pattern. Because the setup table completed at end of tick 5, a PROGRAM
     # frame driven at tick 6 is the earliest possible acceptance.
     pkg0 = setups[0]["package_hash"]
-    assert isinstance(pkg0, bytes)
     install0 = tp.BoundaryMessage(
       "PROGRAM_INSTALL",
       "PROGRAM",
       "G2T",
       {
-        "program_id": int(setups[0]["program_id"]),
-        "version": int(setups[0]["version"]),
+        "program_id": setups[0]["program_id"],
+        "version": setups[0]["version"],
         "package_hash": pkg0,
-        "program_epoch": int(setups[0]["program_epoch"]),
+        "program_epoch": setups[0]["program_epoch"],
         "slot": 0,
       },
     )
@@ -240,10 +253,10 @@ def run(library: Path, out_dir: Path) -> dict[str, object]:
       "PROGRAM",
       "G2T",
       {
-        "program_id": int(setups[1]["program_id"]),
-        "version": int(setups[1]["version"]),
+        "program_id": setups[1]["program_id"],
+        "version": setups[1]["version"],
         "package_hash": setups[1]["package_hash"],
-        "program_epoch": int(setups[1]["program_epoch"]),
+        "program_epoch": setups[1]["program_epoch"],
         "slot": 1,
       },
     )
@@ -269,11 +282,11 @@ def run(library: Path, out_dir: Path) -> dict[str, object]:
     record(len(acks) == 2, "two_install_acks_received", str(len(acks)))
     for idx, ack in enumerate(acks):
       s = setups[idx]
-      record(int(ack.fields["program_id"]) == int(s["program_id"]), f"ack{idx}_echoes_program_id")
-      record(int(ack.fields["version"]) == int(s["version"]), f"ack{idx}_echoes_version")
+      record(int(ack.fields["program_id"]) == s["program_id"], f"ack{idx}_echoes_program_id")
+      record(int(ack.fields["version"]) == s["version"], f"ack{idx}_echoes_version")
       record(ack.fields["package_hash"] == s["package_hash"], f"ack{idx}_echoes_package_hash")
-      record(int(ack.fields["program_epoch"]) == int(s["program_epoch"]), f"ack{idx}_echoes_epoch")
-      record(int(ack.fields["installed_len"]) == int(s["text_bytes"]), f"ack{idx}_echoes_installed_len")
+      record(int(ack.fields["program_epoch"]) == s["program_epoch"], f"ack{idx}_echoes_epoch")
+      record(int(ack.fields["installed_len"]) == s["text_bytes"], f"ack{idx}_echoes_installed_len")
       record(ack.fields["measured_hash"] == s["text_sha256"], f"ack{idx}_echoes_measured_hash")
       record(ack.install_handle is not None, f"ack{idx}_has_typed_install_handle")
       assert ack.install_handle is not None
@@ -305,10 +318,10 @@ def run(library: Path, out_dir: Path) -> dict[str, object]:
         "PROGRAM",
         "G2T",
         {
-          "program_id": int(s0["program_id"]),
-          "version": int(s0["version"]),
+          "program_id": s0["program_id"],
+          "version": s0["version"],
           "package_hash": s0["package_hash"],
-          "program_epoch": int(s0["program_epoch"]),
+          "program_epoch": s0["program_epoch"],
           "slot": 0,
         },
       )

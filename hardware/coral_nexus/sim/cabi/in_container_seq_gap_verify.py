@@ -24,6 +24,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from typing import TypedDict
 
 
 def _bootstrap_cosim_package(repo_root: Path) -> None:
@@ -36,7 +37,16 @@ def _bootstrap_cosim_package(repo_root: Path) -> None:
   sys.modules["pipeline_validator.cosim"] = cosim_pkg
 
 
-def _run_session(so_path: Path, stub_flags: int) -> dict[str, object]:
+class SessionResult(TypedDict):
+  """One stub session's observations: whether the MEM_REQ arrived, its sequence, both gap latches."""
+
+  mem_req_seen: bool
+  mem_req_seq: int | None
+  c_gap: int
+  py_gap: int
+
+
+def _run_session(so_path: Path, stub_flags: int) -> SessionResult:
   """One stub session: tick until the unsolicited MEM_REQ is reassembled (or give up)."""
   from pipeline_validator.cosim.rtl_backend import RtlTileBackend
 
@@ -58,7 +68,7 @@ def _run_session(so_path: Path, stub_flags: int) -> dict[str, object]:
     if mem_req is not None:
       break
   status = backend.abi.status()
-  out = {
+  out: SessionResult = {
     "mem_req_seen": mem_req is not None,
     "mem_req_seq": int(mem_req.message_seq) if mem_req is not None else None,
     "c_gap": int(status.message_seq_gap_seen),

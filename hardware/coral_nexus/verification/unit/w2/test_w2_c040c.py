@@ -87,6 +87,10 @@ def test_real_core_bank_and_owner_credit_mutants(tmp_path: Path) -> None:
   image = json.loads((H / "env/image.lock").read_text())["tag"]
   commands = [
     "set -euo pipefail", "export GIT_CEILING_DIRECTORIES=/work", "cd /work/coralnpu",
+    "trap 'rc=$?; for f in /tmp/ob/*/server/jvm.out; do "
+    'if test -f "$f"; then cp "$f" /out/bazel-jvm.log; fi; done; '
+    "if test -f /sys/fs/cgroup/memory.events; then "
+    'cat /sys/fs/cgroup/memory.events > /out/cgroup-memory.events; fi; exit "$rc"\' EXIT',
     'BZL="bazel --output_user_root=/tmp/ob"',
     'COMMON="-c opt --disk_cache=/bcache/disk --repository_cache=/bcache/repo '
     '--vendor_dir=/bcache/vendor --symlink_prefix=/tmp/bazel- --test_output=all"',
