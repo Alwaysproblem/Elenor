@@ -61,7 +61,17 @@ class ControlPort(ObservedNative):
   """Transport observation plus one explicit outbound malformed-HOLD negative."""
 
   def __init__(self, library: Path, *, corrupt_hold: bool = False) -> None:
-    super().__init__(0, library=library, is_unit_stub=False, ready_seed=0, channel_capacities={"CTRL": 2})
+    # The control-endpoint unit has no Tile top and no Tile-side issue gate: the real endpoint
+    # forwards GATE_NOTIFY to a Tile top that does not exist here, and the unit harness reports
+    # any forwarded frame as a fatal escape. Declare the seam so the Group never targets it.
+    super().__init__(
+      0,
+      library=library,
+      is_unit_stub=False,
+      ready_seed=0,
+      channel_capacities={"CTRL": 2},
+      gate_notify_consumer=False,
+    )
     self.corrupt_hold = corrupt_hold
 
   def send(self, msg: BoundaryMessage) -> bytes:

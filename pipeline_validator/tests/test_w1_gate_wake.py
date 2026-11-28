@@ -22,6 +22,9 @@ Verifies:
 7. Real Verilated C ABI boundary ``GATE_NOTIFY`` transmission: G2T ``GATE_NOTIFY`` frames carry
    exact C017 wire fields (``level``, ``state``, ``profile_generation``) over CTRL without
    violating link credit invariants or leaking into lifecycle admission state.
+8. Gate-broadcast targeting: the run-start cold sync and gate transitions reach only boundary
+   ports whose Tile consumes ``GATE_NOTIFY``; a control-endpoint module unit without a
+   Tile-side issue gate is never targeted (C040e regression guard).
 """
 
 from __future__ import annotations
@@ -259,6 +262,60 @@ def test_l1_transition_latch_alone_drives_admission_step() -> None:
   assert 0 in route.admissions
   run.cycle = 4
   run.finish()
+
+
+def test_gate_broadcast_never_targets_a_port_without_a_tile_side_gate() -> None:
+  """GATE_NOTIFY targets only Tiles that consume it (C040e regression guard).
+
+  The run-start cold-sync added for the real oneTile top was also broadcast to the C040a
+  control-endpoint module unit. That unit has no Tile-side issue gate: its endpoint forwards
+  GATE_NOTIFY to a Tile top that does not exist there, and the unit harness reports every
+  forwarded frame as a fatal escape (DUT_FATAL at cycle 2 in the live production-Group cases).
+  Both broadcast paths -- the cold sync and an ordinary gate transition -- must skip it while
+  reaching the gate-capable Tile exactly as before.
+  """
+  hw = HardwareConfig().with_overrides(hbm_fixed_latency_cycles=10)
+  gated = TileProtocolStub(tile_id=0, context_count=2)
+  endpoint_only = TileProtocolStub(tile_id=1, context_count=2)
+  endpoint_only.gate_notify_consumer = False
+  notifies: dict[int, list[tuple[str, str]]] = {0: [], 1: []}
+  for port in (gated, endpoint_only):
+    orig_send = port.send
+
+    def spy_send(msg: BoundaryMessage, _orig=orig_send, _tile=port.tile_id) -> bytes:
+      blob = _orig(msg)
+      if msg.message_type == "GATE_NOTIFY":
+        decoded = BoundaryMessage.from_wire(blob)
+        notifies[_tile].append((str(decoded.fields["level"]), str(decoded.fields["state"])))
+      return blob
+
+    port.send = spy_send  # type: ignore[method-assign]
+
+  sim = SimConfig(fidelity="runtime", context_count=2)
+  group = TileGroup(
+    hw,
+    fidelity=sim.fidelity,
+    context_count=sim.context_count,
+    boundary_ports={0: gated, 1: endpoint_only},
+  )
+
+  # A real run starts from an initialized profile controller: both gates are open (initialize
+  # opens them with notify=False, which is exactly why the run-start cold sync exists).
+  cycle = 0
+  while not group.profile_controller.initialized:
+    group.profile_controller.step(cycle)
+    cycle += 1
+  assert not group.gate_wake.is_closed("l1") and not group.gate_wake.is_closed("l2")
+
+  # The cold-sync pair every Tile with a Tile-side issue gate needs at run start.
+  group.gate_wake.sync_run_start(cycle)
+  assert notifies == {0: [("l1", "open"), ("l2", "open")], 1: []}
+
+  # An ordinary gate transition takes the same targeting.
+  assert group.gate_wake.register("l1", closed=True, cycle=cycle + 1, notify=True)
+  assert notifies == {0: [("l1", "open"), ("l2", "open"), ("l1", "closed")], 1: []}
+  assert group.gate_wake.stats["gate_notifies_queued"] == 3
+  assert not [key for key in group.gate_wake._pending_notify if key[0] == 1]
 
 
 def test_rapid_gate_flips_coalesce_to_one_retry_and_coalesce_gate_notify_under_backpressure() -> None:

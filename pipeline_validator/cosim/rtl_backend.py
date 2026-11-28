@@ -247,6 +247,7 @@ class RtlTileBackend:
     channel_capacities: Mapping[str, int] | None = None,
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
+    gate_notify_consumer: bool = True,
   ) -> None:
     self._tile_id = tile_id
     self._is_unit_stub = is_unit_stub
@@ -257,6 +258,7 @@ class RtlTileBackend:
     self._incomplete_out_dir = incomplete_out_dir
     self._setups = tuple(setups)
     self._program_blob_max = int(program_blob_max)
+    self.gate_notify_consumer = bool(gate_notify_consumer)
     self.credits = ChannelCreditLedger(channel_capacities)
     self.abi = cn_abi.load(library)
 

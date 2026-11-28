@@ -1,0 +1,17 @@
+# gate-01-ignore-level.patch
+# Behavioral mutant of ctrl_fwd_consumer.sv GATE_NOTIFY handling.
+# Must be killed by an executed C040E_ASSERT in tb_ctrl_fwd_consumer
+# (expected kill: 'L2 closed must not close an open L1 gate').
+--- a/top/ctrl_fwd_consumer.sv
++++ b/top/ctrl_fwd_consumer.sv
+@@ -169,9 +169,7 @@
+           // over it. An L2 notification -- the second half of the run-start cold-sync pair,
+           // or an L2-only profile transition -- must neither reopen a closed L1 gate nor
+           // close an open one.
+-          if (fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_LEVEL) == GATE_LEVEL_L1) begin
+-            gate_q <= fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_STATE) != 64'd0;
+-          end
++          gate_q <= fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_STATE) != 64'd0;
+         end else if (is_poison) begin
+           poi_n <= poi_n + 64'd1;
+           poison_q <= 1'b1;

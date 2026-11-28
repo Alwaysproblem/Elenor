@@ -349,6 +349,16 @@ class TilePort(Protocol):
   @property
   def backend_kind(self) -> BackendKind: ...
 
+  @property
+  def gate_notify_consumer(self) -> bool:
+    """True when the Tile consumes ``GATE_NOTIFY`` with a real Tile-side issue gate.
+
+    False only for a control-endpoint module unit: it has no Tile-side gate (its engine-side
+    facts are fixture inputs) and treats any endpoint-forwarded frame as a fatal escape, so
+    the Group must never target it with a gate broadcast.
+    """
+    ...
+
   def can_accept_context(self, context_id: int | None = None) -> bool: ...
 
   def outbox_ready(self, channel: str = "CTRL") -> bool: ...
@@ -383,6 +393,9 @@ class TileProtocolStub:
   `wire.py` pack/unpack round-tripping, credit conservation, and stale-generation rejection.
   `assert_cs1_backend_kind` rejects `"stub"` unconditionally.
   """
+
+  # The unit stub records gate broadcasts like a Tile with a Tile-side issue gate (C036).
+  gate_notify_consumer = True
 
   def __init__(self, tile_id: int, *, context_count: int = 2) -> None:
     self._tile_id = tile_id

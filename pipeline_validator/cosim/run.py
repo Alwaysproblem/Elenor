@@ -270,7 +270,8 @@ def validate_scenario(document: Any, *, source: str = "<scenario>") -> SmokeScen
       # budget must expire with a healthy (never faulted) sequencer
       raise _fail(
         ".expect.terminal.sequencer_faulted",
-        "a retire-disconnect scenario times out without any protocol fault; expect sequencer_faulted: false",
+        "a retire-disconnect scenario times out without any protocol fault; "
+        "expect sequencer_faulted: false",
       )
   fault_ring_writes: int | None = None
   if outcome == OUTCOME_PASS:
@@ -599,6 +600,15 @@ def _run_cosim_impl(
   scenario_path = Path(scenario_path)
   config_path = Path(config_path)
   out_dir = Path(out_dir)
+  # An evidence directory holds exactly one run. A rerun into a used directory could leave the
+  # previous run's PASS seal beside this run's INCOMPLETE diagnosis, or keep a stale PASS seal
+  # when the rerun fails before writing one -- refused here, before anything is written.
+  if out_dir.is_dir() and any(out_dir.iterdir()):
+    present = sorted(p.name for p in out_dir.iterdir())
+    raise CosimInputError(
+      f"out directory {out_dir} already holds {present[:8]}: evidence directories are "
+      "single-attempt, use a fresh directory"
+    )
 
   # ---- validation (exit 3 on any refusal; nothing is executed, nothing is written) ----------
   if backend != "rtl":

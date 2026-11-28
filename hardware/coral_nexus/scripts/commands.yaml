@@ -116,6 +116,7 @@ commands:
           - pipeline_validator/tests/test_cn_abi_phase.py
           - pipeline_validator/tests/test_cn_abi_crash.py
           - pipeline_validator/tests/test_cn_abi_seq_gap.py
+          - pipeline_validator/tests/test_cosim_run.py
       w2:
         tests:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c026.py
@@ -124,6 +125,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040b.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040c.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_build.py
+          - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_gate_consumer.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

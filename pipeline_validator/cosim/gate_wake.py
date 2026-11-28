@@ -7,7 +7,8 @@ Ownership boundary:
 - ``GateWakeCoordinator`` maintains monotonic per-level gate epochs, wakes
   gate-parked scheduler actions (Route registration) and ``AdmissionCoordinator``
   (Task submission), and queues/flushes ``GATE_NOTIFY`` (G2T, CTRL) to every
-  attached boundary ``TilePort`` without per-tick polling.
+  attached boundary ``TilePort`` that consumes it (``gate_notify_consumer``),
+  without per-tick polling.
 """
 
 from __future__ import annotations
@@ -138,7 +139,11 @@ class GateWakeCoordinator:
   def _queue_notify(self, record: GateStateRecord) -> None:
     if not self.group.boundary_ports:
       return
-    for tile_id in self.group.boundary_ports:
+    for tile_id, port in self.group.boundary_ports.items():
+      if not port.gate_notify_consumer:
+        # No Tile-side issue gate behind this port (a control-endpoint module unit): there is
+        # nothing to notify, and its endpoint would forward the frame to a Tile top it lacks.
+        continue
       key = (tile_id, record.level)
       if key in self._pending_notify:
         self.stats["gate_notifies_coalesced"] += 1
@@ -177,7 +182,7 @@ class GateWakeCoordinator:
 
   def sync_run_start(self, cycle: int) -> None:
     """Cold-sync: broadcast the authoritative gate state of both levels to every attached
-    boundary tile exactly once at run start.
+    boundary tile that consumes it exactly once at run start.
 
     `initialize`/`recover` open the gates with `notify=False` because that machinery predates
     any attached boundary link. The Tile-side hold/issue FSM resets closed, so without this

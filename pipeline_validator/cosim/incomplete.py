@@ -175,6 +175,14 @@ def write_incomplete(out_dir: Path, document: Mapping[str, Any]) -> Path:
   if document.get("schema") != SCHEMA:
     raise IncompleteError(f"document schema must be {SCHEMA}, got {document.get('schema')!r}")
   out_dir = Path(out_dir)
+  # One verdict per evidence directory: a PASS seal beside an INCOMPLETE diagnosis (or two
+  # diagnoses) could let a stale seal pass for the evidence of a failed rerun.
+  held = [name for name in ("run_end.json", "incomplete.json") if (out_dir / name).exists()]
+  if held:
+    raise IncompleteError(
+      f"refusing to write incomplete.json into {out_dir}: it already holds {', '.join(held)}; "
+      "evidence directories are single-attempt, use a fresh directory"
+    )
   out_dir.mkdir(parents=True, exist_ok=True)
   path = out_dir / "incomplete.json"
   path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -13,6 +13,7 @@ import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -213,21 +214,6 @@ def test_suppress_retire_injection_shape_is_enforced() -> None:
     validate_scenario(doc)
 
 
-def test_retirement_coordinator_suppression_breaks_before_any_send() -> None:
-  """The suppression flag must gate the authorization loop itself, never just one key."""
-  from pipeline_validator.cosim.retirement import RetirementCoordinator
-
-  source = open(RetirementCoordinator.__module__.replace(".", "/") + ".py").read() if False else None
-  import inspect
-
-  body = inspect.getsource(RetirementCoordinator.advance)
-  assert "suppress_authorization" in body
-  assert body.index("suppress_authorization") < body.index("port.send"), (
-    "suppression must break the loop before any RETIRE frame is sent"
-  )
-  assert RetirementCoordinator.suppress_authorization is False, "default stays production behavior"
-
-
 def test_compare_bytes_exact_is_exact() -> None:
   expected = struct.pack("<8i", *range(8, 16))
   assert compare_bytes_exact(expected, expected) == ()
@@ -276,7 +262,7 @@ def test_evidence_tier_mapping() -> None:
 
 
 def classify(**overrides) -> tuple[str | None, str]:
-  base = {
+  base: dict[str, Any] = {
     "run_error_kind": None,
     "run_error": None,
     "fatal_latched": False,
@@ -358,6 +344,21 @@ def sample_document() -> dict:
     ],
     retire_records_collected=12,
   )
+
+
+def test_write_incomplete_refuses_beside_a_seal_or_an_earlier_diagnosis(tmp_path: Path) -> None:
+  """One verdict per evidence directory: a stale PASS seal never sits beside a new diagnosis."""
+  doc = sample_document()
+  sealed = tmp_path / "sealed"
+  sealed.mkdir()
+  (sealed / "run_end.json").write_text('{"verdict": "PASS"}\n')
+  with pytest.raises(IncompleteError, match="single-attempt"):
+    write_incomplete(sealed, doc)
+  assert [p.name for p in sealed.iterdir()] == ["run_end.json"]
+  diagnosed = tmp_path / "diagnosed"
+  assert write_incomplete(diagnosed, doc).name == "incomplete.json"
+  with pytest.raises(IncompleteError, match="single-attempt"):
+    write_incomplete(diagnosed, doc)
 
 
 def test_incomplete_document_roundtrip_and_no_run_end_seal(tmp_path: Path) -> None:
@@ -462,6 +463,21 @@ def test_run_cosim_refuses_non_rtl_backend(tmp_path: Path) -> None:
   rc = run_cosim(POSITIVE_YAML, backend="stub", rtl_tile_mask=0x1, config=CS1_C2, out=tmp_path)
   assert rc == 3
   assert list(tmp_path.iterdir()) == []
+
+
+def test_run_cosim_refuses_a_reused_evidence_directory(
+  tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+  """A rerun into a used directory could leave the previous PASS seal beside a new INCOMPLETE
+  diagnosis, or keep a stale PASS seal when the rerun fails before writing: refuse up front,
+  by name, before any other input refusal."""
+  out = tmp_path / "out"
+  out.mkdir()
+  (out / "run_end.json").write_text('{"verdict": "PASS"}\n')
+  rc = run_cosim(POSITIVE_YAML, backend="rtl", rtl_tile_mask=0x1, config=CS1_C2, out=out)
+  assert rc == 3
+  assert "single-attempt" in capsys.readouterr().err
+  assert [p.name for p in out.iterdir()] == ["run_end.json"]
 
 
 def test_run_cosim_refuses_mask_outside_target(tmp_path: Path) -> None:

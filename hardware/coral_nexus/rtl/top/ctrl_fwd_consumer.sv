@@ -10,6 +10,8 @@
 //     (lsu_mslot issue_enable and the memory-bridge MFE/cache request gate).
 //     Initial state after reset is CLOSED: memory work waits for the Group's
 //     first gate notification.
+//     Only an L1-level notification carries authority over this gate; L2-level
+//     notifications are consumed without effect on it.
 //   * FAULT_ACK (CTRL): presented to the first_fault_latch's authorized ack
 //     path TOGETHER WITH the frame's tile_id (fault_ack_tile_o rides the
 //     fault_ack_valid_o pulse): only the latch decides, by that tile_id,
@@ -70,6 +72,9 @@ module ctrl_fwd_consumer
   /* verilator lint_off WIDTHEXPAND */
   `include "cn_offsets.svh"
   /* verilator lint_on WIDTHEXPAND */
+
+  // Frozen wire enum gate_level = [l1, l2] (pipeline_validator/cosim/wire.py), index-encoded.
+  localparam logic [63:0] GATE_LEVEL_L1 = 64'd0;
   function automatic logic [63:0] fw(input logic [1087:0] f, input int i);
     return f[i*64 +: 64];
   endfunction
@@ -160,7 +165,13 @@ module ctrl_fwd_consumer
           resp_valid_q <= 1'b1;
         end else if (is_gate) begin
           gate_n <= gate_n + 64'd1;
-          gate_q <= fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_STATE) != 64'd0;
+          // gate_q is the L1 memory issue gate: only an L1 notification carries authority
+          // over it. An L2 notification -- the second half of the run-start cold-sync pair,
+          // or an L2-only profile transition -- must neither reopen a closed L1 gate nor
+          // close an open one.
+          if (fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_LEVEL) == GATE_LEVEL_L1) begin
+            gate_q <= fw(ctrl_frame, CN_HEADER_WORDS + CN_OFF_GATE_NOTIFY_STATE) != 64'd0;
+          end
         end else if (is_poison) begin
           poi_n <= poi_n + 64'd1;
           poison_q <= 1'b1;
