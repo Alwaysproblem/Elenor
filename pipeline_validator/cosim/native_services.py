@@ -387,7 +387,15 @@ class NativeTileServices:
         raise NativeServiceError("MEM_REQ_DUPLICATE", f"tile {frame.tile_id}: {exc.detail}") from exc
       return (self._fault(item, exc.reason, cycle),)
     self.stats["mem_req_served"] += 1
-    self._trace(frame.tile_id, "mem_req_served", cycle, frame, binding)
+    handle: AllocationHandle | None = ticket.memory_bindings.get(frame.binding_id)
+    self._trace(
+      frame.tile_id,
+      "mem_req_served",
+      cycle,
+      frame,
+      binding,
+      backing_id=getattr(handle, "backing_id", "") if handle is not None else "",
+    )
     return (_mem_rsp(response, frame.tile_id),)
 
   def _authorize(self, memory: MemoryService, ticket: Any, frame: _MemReqFrame) -> tuple[str, str]:

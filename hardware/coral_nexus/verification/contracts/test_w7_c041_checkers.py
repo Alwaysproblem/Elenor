@@ -485,6 +485,8 @@ def scalar_run(directory: Path, *, backend: str = "stub", with_probe: bool = Tru
   b.header(
     24, "MEM_RSP", {"txn_id": 101, "slice_id": 0, "binding_generation": 1, "visibility": 1, "status": 0}
   )
+  b.header(25, "TERMINAL_ACK", {"txn_id": 100, "slice_id": 0, "slice_count": 1, "final_state": 0})
+  b.header(26, "TERMINAL_ACK", {"txn_id": 101, "slice_id": 0, "slice_count": 1, "final_state": 0})
   for op_seq in range(3):
     b.retire(30 + op_seq, op_seq)
   b.header(33, "PHASE_SIGNAL", {**TASK, "direction": "input_released"})
@@ -520,7 +522,19 @@ def scalar_run(directory: Path, *, backend: str = "stub", with_probe: bool = Tru
     {"tile_id": TILE, **TASK, **CTX, "ctx_id": CTX["ctx_slot"]},
     track="Tile0",
   )
-  b.owner(46, "Scheduler:L2", "group_l2_reserved_bytes", {}, method="counter_if_changed", value=0)
+  # journal the served MEM_REQs so the C2 backing join has wire-level evidence
+  b.owner(
+    20,
+    "Boundary:Services",
+    "mem_req_served",
+    {"tile_id": TILE, "txn_id": 100, "slice_id": 0, "backing_id": "arena:1:backing:1:input"},
+  )
+  b.owner(
+    30,
+    "Boundary:Services",
+    "mem_req_served",
+    {"tile_id": TILE, "txn_id": 101, "slice_id": 0, "backing_id": "arena:1:backing:1:input"},
+  )
   b.owner(46, "Task", "group_task_done", {"event": "ev_out"})
   b.owner(
     46,
@@ -537,7 +551,6 @@ def scalar_run(directory: Path, *, backend: str = "stub", with_probe: bool = Tru
       "logical_bytes": 128,
       "padded_bytes": 128,
       "registered_view_allocation_ids": [],
-      "inflight_count": 0,
     },
     method="instant",
     track="L2",
@@ -917,7 +930,25 @@ def test_a_legal_peer_free_never_masks_an_inflight_backing_free_in_the_same_inte
         "backing_id": "arena:2:backing:2:input",
         "arena_id": "arena:2",
         "context_name": "peer",
-        "inflight_count": 1,
+      },
+    }
+  )
+  # 2b. journal a served MEM_REQ against the peer backing whose TERMINAL_ACK never arrives
+  rows.append(
+    {
+      "cycle": 44,
+      "pid": 1,
+      "tid": 1,
+      "track": f"Tile{TILE}",
+      "thread": "Boundary:Services",
+      "name": "mem_req_served",
+      "ordinal": len(rows) + 902,
+      "args": {
+        "tile_id": TILE,
+        "txn_id": 200,
+        "slice_id": 0,
+        "backing_id": "arena:2:backing:2:input",
+        "detail": "peer backing wire request",
       },
     }
   )

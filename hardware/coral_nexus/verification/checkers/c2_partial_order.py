@@ -900,40 +900,83 @@ def _pin_release(
                 )
               )
               continue
-            # Owner-join: the backing's own inflight_count is the authoritative record of
-            # unanswered accesses to THIS backing (Arena._L2BackingRecord.inflight, tracked by
-            # the Python memory service).  The old filter by context_admitted.slot flagged
-            # MEM_REQs of any Context on the same tile whose root dispatch slot matched,
-            # producing false positives in C2 when the dispatch slot differs from the
-            # hardware Context that owns the views.
-            inflight = args.get("inflight_count")
-            if isinstance(inflight, int) and inflight > 0:
+            # Owner-join: journal the resolved handle.backing_id at each native mem_req_served
+            # (native_services.py _settle), then join it to this release's backing_id.  This is
+            # an independent wire-ref reconciliation: the Arena's own inflight_count is a
+            # ledger, not a witness — the release path refuses when inflight is nonzero, so a
+            # green inflight_count is green-by-construction.
+            release_backing = str(args.get("backing_id", ""))
+            served = _mem_req_backing_index(archive)
+            offenders = served.get(release_backing, [])
+            unresolved = [
+              row
+              for row in offenders
+              if row["cycle"] <= free_cycle
+              and (row["response"] is None or int(row.get("response_cycle") or 0) > free_cycle)
+            ]
+            if unresolved:
               findings.append(
                 Finding(
                   "FINAL_FREE_BEFORE_LAST_ACCESS",
                   SEVERITY_FAIL,
                   "sample",
                   f"cycle {cycle}",
-                  f"backing {args.get('backing_id')} freed with {inflight} inflight access(es) "
-                  "(backing's own tracker)",
+                  f"backing {release_backing} freed while {len(unresolved)} mem_req_served journal "
+                  "row(s) of this backing had no TERMINAL_ACK before release",
                 )
               )
-            elif not isinstance(inflight, int):
-              # No authoritative inflight record: legality is unproven, never a wire-level
-              # guess that could cross-owner.
+            elif not offenders:
               findings.append(
                 Finding(
-                  "FINAL_FREE_INFLIGHT_UNPROVEN",
+                  "FINAL_FREE_BACKING_UNJOINED",
                   SEVERITY_BLOCKED,
                   "owner",
                   f"cycle {free_cycle}",
-                  f"backing {args.get('backing_id')}: release carries no inflight_count; "
-                  "cannot attribute unanswered MEM_REQs to this backing without a wire-level "
-                  "binding join",
+                  f"backing {release_backing}: no mem_req_served journal row names this backing; "
+                  "its wire traffic is unproven, not absent",
                 )
               )
     previous = (cycle, pins, backings)
   return findings
+
+def _mem_req_backing_index(archive: Archive) -> dict[str, list[dict[str, Any]]]:
+  """Index native mem_req_served journal rows by their resolved backing_id.
+
+  Each row carries (tile, txn_id, slice_id, cycle, response_seq_or_None, response_cycle); the
+  backing_id comes from the AllocationHandle the admission bound to this wire binding.  A
+  TERMINAL_ACK on the wire closes the obligation; without one the row stays unresolved.
+  """
+  requests: dict[tuple[int, int, int], dict[str, Any]] = {}
+  index: dict[str, list[dict[str, Any]]] = {}
+  for event in archive.owner_events:
+    if event.get("name") != "mem_req_served":
+      continue
+    args = event.get("args") or {}
+    key = (int(args.get("tile_id", -1)), int(args.get("txn_id", -1)), int(args.get("slice_id", -1)))
+    if key in requests:
+      continue
+    requests[key] = {
+      "tile": key[0],
+      "txn_id": key[1],
+      "slice_id": key[2],
+      "cycle": int(event["cycle"]),
+      "response": None,
+      "response_cycle": None,
+      "backing_id": str(args.get("backing_id", "")),
+    }
+  for event in archive.events:
+    if event.record_kind not in HEADER_KINDS:
+      continue
+    if event.message_type == "TERMINAL_ACK" and event.direction == "T2G":
+      key = (event.tile, _int(event, "txn_id"), _int(event, "slice_id"))
+      row = requests.get(key)
+      if row is not None:
+        row["response"] = event.seq
+        row["response_cycle"] = event.cycle
+  for row in requests.values():
+    if row["backing_id"]:
+      index.setdefault(row["backing_id"], []).append(row)
+  return index
 
 
 def _memory_pairs(archive: Archive) -> list[dict[str, Any]]:
