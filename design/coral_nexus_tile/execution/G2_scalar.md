@@ -790,6 +790,12 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 - **通过/交接**：oracle 逐条对拍 0 差、终态 byte 相等、负例 mutant 全被检出、`cs1_g2.json` 全 PASS 且 **blocked 清单必须为空**（任何 G2 BLOCKED 即 gate 不通过；缺失前置按退出码 2 上报 parent 处置，不放行 DONE）；场景文件名为稳定确定名 `nativescalar_c1.yaml`/`nativescalar_c2.yaml`（已与 G3 页约定为回归引用），golden bytes 即 C038 golden 用例；CN-G2 门**不等全 CS1 完成**（4-Tile/mixed 归 G4 C065）。消费者：G3 入口 C042/C047；W2-05/W7-03(G2 子集)/W7-06(G2 段) 的原任务 DONE 以总计划 master §8 关闭表（更晚消费者门）为准，本卡完成不自动等同原任务 DONE。
 
+### C041 已知前置：mfe_top 绑定表无 per-Task 释放
+
+**代码事实**（2026-11-28 核查）：`mfe_top.sv` 的 `bind_live_gated[]` 仅在 `rst_n=0` 时清零（L449-451），`bind_ready_o` 在 `(id, generation)` 与既有条目重复时拉低（L254-260，`bind_dup`），且没有 per-Task/per-owner 释放路径。`admission.py:_build_launch_binding` 为每张 ticket 从 1 重新分配 wire `binding_id`（`ids.setdefault(slot, len(ids)+1)`）。C040e 单 Task/Context 场景不触发死锁：`context_launch_generation` 是每次 Context 准入单调递增的计数器（`_next_launch_id`，tile_group.py:308/2227），两次 Task 不共享同一 `(launch_generation, slot)`，L2 分配 generation 不同。**但 C041/C063 同 Context relaunch**（旧 Task 退休后同 slot 重新发起、或跨 Context 共享同 L2 view）将向 `mfe_top` 提交与既有条目 `(id,generation)` 冲突的绑定，`launch_ctl.LS_BIND` 永久停等 `bind_ready_i`。
+
+**C041 前置修复**（不接受 Task 间 reset）：`mfe_top` 增加绑定 owner 键（`(id,generation)` → 持有 Context/owner）；绑定释放挂在**已有 drain 链完成**（`launch_ctl.mfe_inflight` 归零，即 `mfe_top` 的 terminal 已通过 `term_ack_fire` → cancel tracker → `term_valid_o` 正常送达 `launch_ctl` 减计数，Core 的 `pendingLaunch` 降下，drain 完毕）之后的 matched local RETIRE 上，而非在 RETIRE 后另发新的 TERMINAL_ACK——`mfe_top` 从 `S_TERM` 退出走的是 MEMORY ACK 握手（`term_ack_fire`，L652），这正是 `launch_ctl.mfe_inflight` 减一的路径，是 drain 的一部分。`launch_ctl.LS_BIND` 对 `(id,generation)` 已被**同 owner** 持有的情况视为幂等跳过而非 stall（`bind_dup` 区分"同 owner 重装"和"跨 owner 冲突"）。负例：同 slot 第二 Task relaunch 在修复前 stall、修复后通过且首次 Task 的绑定释放可观测。
+
 ## 执行顺序与旧计划口径澄清
 
 1. W1 旧计划把 `_step_task_admission` 移交与 gate 唤醒都写在 W1-02/W1-04 单任务内；本指南按共享表拆为 C022（接缝）/C035（准入退休）/C036（gate 唤醒）三 commit，接口破坏不分两 commit。
