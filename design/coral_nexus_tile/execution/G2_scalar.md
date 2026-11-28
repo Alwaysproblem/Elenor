@@ -796,6 +796,12 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 **C041 前置修复**（不接受 Task 间 reset）：`mfe_top` 增加绑定 owner 键（`(id,generation)` → 持有 Context/owner）；绑定释放挂在**已有 drain 链完成**（`launch_ctl.mfe_inflight` 归零，即 `mfe_top` 的 terminal 已通过 `term_ack_fire` → cancel tracker → `term_valid_o` 正常送达 `launch_ctl` 减计数，Core 的 `pendingLaunch` 降下，drain 完毕）之后的 matched local RETIRE 上，而非在 RETIRE 后另发新的 TERMINAL_ACK——`mfe_top` 从 `S_TERM` 退出走的是 MEMORY ACK 握手（`term_ack_fire`，L652），这正是 `launch_ctl.mfe_inflight` 减一的路径，是 drain 的一部分。`launch_ctl.LS_BIND` 对 `(id,generation)` 已被**同 owner** 持有的情况视为幂等跳过而非 stall（`bind_dup` 区分"同 owner 重装"和"跨 owner 冲突"）。负例：同 slot 第二 Task relaunch 在修复前 stall、修复后通过且首次 Task 的绑定释放可观测。
 
+### C041 已知前置：launch_ctl 共享 setup 端口无 owner 检查
+
+**代码事实**（2026-11-28 核查）：`launch_ctl.sv` 的 per-Context FSM 循环（L492-660，`for (int c = 0; c < CONTEXT_COUNT; c++)`）对四个共享 presenter 各只有一对 valid/ready：`placement_valid_o/placement_ready_i`（LS_PLACE，L516-531）、`bind_valid_o/bind_ready_i`（LS_BIND，L536-561）、`win_valid_o/win_ready_i`（LS_WINDOW，L567-593）、`alloc_valid_o/alloc_ready_i`（LS_ALLOC，L598-621）。同一次 always 求值内两个 Context 同时进入同一阶段时，后者的非阻塞赋值覆盖前者的 offer（`placement_context_o`、`bind_o.id`、`win_context_o`、`alloc_key_o.ctx.ctx_slot` 被最后写入者替换），但 ready/reject 到来时**两者**都消费该响应并各自推进——`placement_ready_i` 没有检查是哪个 Context 的 offer 被接受。C040e 单 Task 不触发；C041 C2 同时双 Task 将丢失先提交者的 setup offer 或让后提交者消耗不属于它的 ACK。
+
+**C041 前置修复**：每个共享 presenter 锁存当前 owner（`placement_owner`/`bind_owner`/`win_owner`/`alloc_owner` 寄存器，offer 断言时写入 `c`），ready/reject 响应只推进 `owner == c` 的那个 Context；非 owner 的 FSM 保持原状态并等待 presenter 释放后重新 offer。或者（更简单）序列化 setup：只有一个 Context 能离开 `LS_IDLE` 进入 `LS_PLACE`，前一个到达 `LS_WAIT_INSTALL` 后才允许下一个开始。负例：C2 双 Context 同时准入，修复前至少一个 Context 的 placement/bind/window/alloc 数据被覆盖或 ACK 被错误消费；修复后各自独立到达 `LS_WAIT_INSTALL` 且 setup 数据与各 Context 的 endpoint 输入逐字段一致。
+
 ## 执行顺序与旧计划口径澄清
 
 1. W1 旧计划把 `_step_task_admission` 移交与 gate 唤醒都写在 W1-02/W1-04 单任务内；本指南按共享表拆为 C022（接缝）/C035（准入退休）/C036（gate 唤醒）三 commit，接口破坏不分两 commit。
