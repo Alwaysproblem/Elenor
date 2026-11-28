@@ -58,9 +58,44 @@ def _ref(path: Path) -> dict[str, str]:
   return {"path": str(path), "sha256": gate.digest(path)}
 
 
+def _terminal_sidecars(path: Path, data: int) -> dict[str, str]:
+  (path / "rtl").mkdir()
+  events = [
+    {"schema": "cn_probe_arch/v1", "tile": 0},
+    {
+      "event": "launch",
+      "edge": 1,
+      "ctx": 0,
+      "ctx_generation": 0,
+      "owner": {"tile_id": 0, "ctx_slot": 0, "ctx_generation": 0},
+      "window_valid": 1,
+      "window_base": [0] * 16,
+      "window_bytes": [1] * 16,
+      "stripe": 1,
+      "reserved": 16,
+      "arena_generation": 1,
+      "place_valid": 1,
+      "first_owner_op_seq": 0,
+      "pc": 0,
+      "a0_valid": 1,
+      "a0": 65536,
+      "window_cpu_base": 65536,
+    },
+    {"event": "drain", "edge": 13, "ctx": 0, "ctx_generation": 0},
+    {"event": "rf", "edge": 13, "ctx": 0, "regs": [0] * 5 + [data] + [0] * 26},
+    {"event": "fpr", "edge": 13, "ctx": 0, "regs": [0] * 32},
+    {"event": "csr", "edge": 13, "ctx": 0, "fflags": 0, "frm": 0, "fcsr": 0},
+  ]
+  events.append({"event": "end", "records": len(events) + 1, "complete": True})
+  (path / "rtl/arch_raw.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+  (path / "ctx0-g0.actual.bin").write_bytes(data.to_bytes(4, "little"))
+  return {name: gate.digest(path / name) for name in ("rtl/arch_raw.jsonl", "ctx0-g0.actual.bin")}
+
+
 def _case_attempt(path: Path, data: int, scenario: Path, *, library_sha: str = "a" * 64) -> Path:
   """Same case, two different executions. Each trace is independently usable by the W7 checker."""
   path.mkdir(parents=True)
+  pins = _terminal_sidecars(path, data)
   trace = scalar_run(path / "trace", backend="rtl")
   evidence_path = trace / "evidence.json"
   evidence = json.loads(evidence_path.read_bytes())
@@ -82,7 +117,15 @@ def _case_attempt(path: Path, data: int, scenario: Path, *, library_sha: str = "
         "config": {"target": target},
         "machine": {"backend": "rtl", "context_count": int(target[-1]), "num_tiles": 1, "rtl_tile_mask": 1},
         "library": {"sha256": library_sha},
-        "owners": [{"ctx_slot": 0}],
+        "owners": [
+          {
+            "tile": 0,
+            "ctx_slot": 0,
+            "ctx_generation": 0,
+            "observed_l2": {},
+            "output": {"base_iova": 0x200000, "length": 4},
+          }
+        ],
         "kernel_mlir": {},
         "packages": {},
         "seed": 11,
@@ -102,6 +145,7 @@ def _case_attempt(path: Path, data: int, scenario: Path, *, library_sha: str = "
         "max_simultaneous_accepted": 1,
         "trace_evidence_sha256": gate.digest(evidence_path),
         "retire_records": {"count": 1, "sha256": gate.digest(retirements)},
+        "terminal_state_sha256": pins,
       }
     )
   )
@@ -189,7 +233,16 @@ def _publish_plan(case: Path, scenario: Path) -> Path:
   return manifest
 
 
-@pytest.mark.parametrize("swap", ["oracle_and_spec", "retirements_attestation", "trace_archive"])
+@pytest.mark.parametrize(
+  "swap",
+  [
+    "oracle_and_spec",
+    "retirements_attestation",
+    "trace_archive",
+    "rtl/arch_raw.jsonl",
+    "ctx0-g0.actual.bin",
+  ],
+)
 def test_foreign_evidence_fails_even_with_a_valid_local_seal(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
 ) -> None:
@@ -219,6 +272,27 @@ def test_foreign_evidence_fails_even_with_a_valid_local_seal(
       "g2_pass"
     ]  # internally consistent, including the copied checker verdict
     error = "trace evidence"
+  elif swap in {"rtl/arch_raw.jsonl", "ctx0-g0.actual.bin"}:
+    import yaml
+
+    from hardware.coral_nexus.verification.unit.w2.c041_grade import measured_dump
+    from pipeline_validator.cosim.native_scalar_plan import parse_native_plan
+    from pipeline_validator.cosim.run import load_cs1_target
+
+    # Both register streams parse, and both owner output files have the expected length.
+    real_plan = gate.H / "verification/unit/w2/scenarios/nativescalar_c1.yaml"
+    case_spec = parse_native_plan(
+      yaml.safe_load(real_plan.read_bytes()), load_cs1_target(gate.H / "configs/cs1_c1.yaml")
+    ).cases[0]
+    for selected in (a, b):
+      manifest, report = gate.native_capture(selected / "run_end.json")
+      dump = measured_dump(case_spec, selected, manifest, report)
+      assert dump["owners"][0]["gpr"]["x5"] == (7 if selected == a else 9)
+    shutil.copyfile(b / swap, a / swap)  # nothing else is exchanged, including the seal and existing oracle
+    error = "terminal sidecar digest mismatch"
+    manifest, report = gate.sealed(a / "manifest.json")
+    with pytest.raises(ValueError, match=error):
+      measured_dump(case_spec, a, manifest, report)
   else:
     other = json.loads((b / "oracle.json").read_bytes())
     shutil.copyfile(b / "oracle-launch.json", a / "oracle-launch.json")

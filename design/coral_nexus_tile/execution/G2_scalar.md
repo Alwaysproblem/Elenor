@@ -804,7 +804,9 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 ### C041 阶段证据（不是 G2 放行）
 
-**当前 C041 未关闭，G2 为 `FAIL`。** 正式 `cn cosim` 入口的 C1/C2 报告在 `out/coral_nexus/C041/official-9GZEFK/{c1,c2}/report.json`：已就绪的 3 + 7 个用例全部通过执行捕获、Spike（合计 612 条退休记录）及真实窗口 C1/C2/C3 检查。每个 target 另外 4 个必测用例按冻结边界保持 `BLOCKED`，两个 plan 的退出码均为 2。三个重新封印的 trace mutant（seq 断档、消费者早读、双重回收）均在真实 A/B 窗口被对应 checker 检出。
+**当前 C041 未关闭，G2 为 `FAIL`。** 最新原生用例在 `out/coral_nexus/C041/terminal-bound-Wabvzr/{c1,c2}/report.json`：C1 的 3 项和 C2 的 7 项通过，合计 612 条退休指令与 Spike 一致，每个 target 另有 4 项 `BLOCKED`。`terminal_state_sha256` 在发布 `run_end` 前封印 `rtl/arch_raw.jsonl` 以及每个 `(ctx_slot,ctx_generation)` 的实际 HBM 输出。分别只交换两次有效运行的原始架构流或等长 `.actual.bin`，原 seal、退休流和 trace 保持不变，grader 与 gate 都拒绝。实测见 `out/coral_nexus/C041/terminal-join-ioZFaH/{sidecar-swaps,cs1_g2}.json`：T-09 负例仍为 `KILLED`，同 PC store 的 `0202` 仍为 `SURVIVED`。增量归档 `out/coral_nexus/C041/terminal-handoff-PJOtNL/C041-terminal-state-evidence.tar.gz`，SHA-256 `771c852086aa8ce58e82aef7d6ed8c5e25648c05d92983fb806506f342d2ba20`。
+
+首轮 `cn cosim` 入口报告保留在 `out/coral_nexus/C041/official-9GZEFK/{c1,c2}/report.json`。三个重新封印的 trace mutant（seq 断档、消费者早读、双重回收）均在真实 A/B 窗口被对应 checker 检出。旧报告不补写新的终态摘要。
 
 `out/coral_nexus/C041/join-3YshAA/{inputs.json,cs1_g2.json}` 含五个显式输入和实际 G2 裁决：新 T-09 的 retirement-only mutant 为 `KILLED`，同 PC store 的 `0202` 为 `SURVIVED`，所以门退出 1；未齐的负证据列于 `blocked`。不以局部 hook、模拟器崩溃或正确输出代替这张门报告。归档 `out/coral_nexus/C041/handoff-Yc71hJ/C041-verified-scalar-slice.tar.gz`，SHA-256 `4119d8bb0d108bb88aa90c5f4c1e4ac5b73b38bd3ed90f241a23d9a9fb702d74`。以下记录保留各阶段的证据边界。
 

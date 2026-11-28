@@ -415,10 +415,14 @@ an aggregate exit 2 as proof that a runnable case passed.
 
 The native capture writes `trace_evidence_sha256` into the case `report.json` before publishing
 `run_end.json`. This pins the exact `trace/evidence.json` to that execution. The grader and G2
-check it before replay. For either a positive or a negative oracle verdict, the oracle's
+check it before replay.
+`terminal_state_sha256` in the same sealed report pins `rtl/arch_raw.jsonl` and one
+`ctx<slot>-g<generation>.actual.bin` per accepted owner. The grader decodes the verified
+bytes; the gate checks the complete file set against the owners in the sealed manifest.
+For either a positive or a negative oracle verdict, the oracle's
 `launch_spec.sha256`, `run.run_end.sha256` and `run.retirements.sha256` must match the selected
 spec, case seal and retirement stream. Paths may change when an archive moves; the bytes may not.
-Captures predating the trace pin require a fresh execution, not a digest added after the fact.
+Captures missing any required pin need a fresh execution; do not add digests after the fact.
 
 `ab_wait_park_ctx0` holds an MFE read response; `ab_held_head_ctx0` holds the first real
 scalar load completion of Context 0 before Core writeback. Only the latter tests T-09:

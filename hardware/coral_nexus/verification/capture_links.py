@@ -18,6 +18,30 @@ def verify_trace_link(directory: Path, capture_report: dict[str, Any]) -> None:
     raise ValueError("native trace evidence does not match the sealed capture report")
 
 
+def terminal_state_pins(manifest: dict, report: dict) -> dict[str, str]:
+  """Exactly one architectural stream and one output per accepted oneTile owner."""
+  names = {"rtl/arch_raw.jsonl"}
+  for owner in manifest["owners"]:
+    ctx, gen = owner["ctx_slot"], owner["ctx_generation"]
+    if type(ctx) is not int or type(gen) is not int or min(ctx, gen) < 0:
+      raise ValueError("invalid terminal sidecar owner")
+    name = f"ctx{ctx}-g{gen}.actual.bin"
+    if name in names:
+      raise ValueError(f"duplicate terminal sidecar owner: {name}")
+    names.add(name)
+  pins = report.get("terminal_state_sha256")
+  if not isinstance(pins, dict) or pins.keys() != names:
+    raise ValueError("terminal sidecar pin set does not match the sealed capture owners")
+  return pins
+
+
+def read_terminal_bytes(directory: Path, name: str, pins: dict[str, str]) -> bytes:
+  data = (directory / name).read_bytes()
+  if hashlib.sha256(data).hexdigest() != pins[name]:
+    raise ValueError(f"terminal sidecar digest mismatch: {name}")
+  return data
+
+
 def verify_oracle_links(directory: Path, launch_spec: Path, oracle: dict[str, Any]) -> None:
   run = oracle.get("run")
   if not isinstance(run, dict):

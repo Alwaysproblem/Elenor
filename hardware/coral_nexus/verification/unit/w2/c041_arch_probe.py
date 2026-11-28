@@ -87,8 +87,12 @@ def read_arch_dump(path: str | Path) -> dict:
   """
   p = Path(path)
   _require(p.is_file(), f"probe file missing: {p}")
-  raw = p.read_bytes()
-  _require(len(raw) > 0, f"probe file empty: {p}")
+  return decode_arch_dump(p.read_bytes())
+
+
+def decode_arch_dump(raw: bytes) -> dict:
+  """Normalize the same verified bytes the caller read; do not reopen the sidecar."""
+  _require(bool(raw), "architectural probe file empty")
   _require(raw.endswith(b"\n"), "probe file lacks trailing newline (truncated)")
   lines = raw.decode("utf-8").splitlines()
   _require(len(lines) >= 2, "probe file has no trailer")

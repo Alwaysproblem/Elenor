@@ -28,7 +28,7 @@ for _path in (str(ROOT), str(W2)):
   if _path not in sys.path:
     sys.path.insert(0, _path)
 
-from c041_arch_probe import ProbeError, read_arch_dump  # noqa: E402
+from c041_arch_probe import ProbeError, decode_arch_dump  # noqa: E402
 
 from pipeline_validator.cosim.native_scalar_plan import (  # noqa: E402
   NativeCase,
@@ -41,6 +41,8 @@ sys.path.insert(0, str(ROOT / "hardware" / "coral_nexus" / "verification"))
 from checkers import runner  # noqa: E402
 
 from hardware.coral_nexus.verification.capture_links import (  # noqa: E402
+  read_terminal_bytes,
+  terminal_state_pins,
   verify_oracle_links,
   verify_trace_link,
 )
@@ -88,13 +90,15 @@ def sealed(directory: Path) -> tuple[dict, dict]:
 
 
 def measured_dump(case: NativeCase, directory: Path, manifest: dict, report: dict) -> dict:
-  """Assemble the honest architectural dump: the measured owner keys and memory bytes only.
-
-  `sampled_edge_ordinal` is the DUT's final posedge from the sealed report: the byte evidence
-  was captured at or before the controlled end of the run and the HBM output exactly at it.
-  Entries carry no registers, CSRs, launch or Frame observations; none exist in this capture
-  and none may be reconstructed.
-  """
+  """Assemble the terminal oracle inputs from verified RTL bytes and sealed Group observations."""
+  pins = terminal_state_pins(manifest, report)
+  raw = read_terminal_bytes(directory, "rtl/arch_raw.jsonl", pins)
+  try:
+    probe = decode_arch_dump(raw)
+  except ProbeError as exc:
+    raise ValueError(f"{case.name}: architectural probe rejected: {exc}") from exc
+  if probe.get("schema") != ARCH_DUMP_SCHEMA or probe.get("drain_missing"):
+    raise ValueError(f"{case.name}: architectural probe has invalid schema or missing drain")
   per_owner = case.expect.get("per_owner")
   if not isinstance(per_owner, list):
     raise ValueError(f"{case.name}: the scenario declares no per_owner launch contract")
@@ -104,95 +108,42 @@ def measured_dump(case: NativeCase, directory: Path, manifest: dict, report: dic
     if key in declared or "first_op_seq" not in item:
       raise ValueError(f"{case.name}: ambiguous or incomplete per_owner entry for {key}")
     declared[key] = item
-  posedge = report["bp_status"]["0"]["posedge_count"]
-  entries: dict[tuple[int, int, int], dict] = {}
+  probe_entries = {(p["tile"], p["ctx_slot"], p["ctx_generation"]): p for p in probe["owners"]}
+  if len(probe_entries) != len(probe["owners"]):
+    raise ValueError(f"{case.name}: duplicate architectural probe owner")
   owners: list[dict] = []
   for record in manifest["owners"]:
     owner_key: tuple[int, int, int] = (record["tile"], record["ctx_slot"], record["ctx_generation"])
-    if owner_key in entries:
-      raise ValueError(f"{case.name}: duplicate accepted owner key {owner_key}")
+    entry = probe_entries.pop(owner_key, None)
+    if entry is None:
+      raise ValueError(f"{case.name}: architectural probe does not match accepted owner {owner_key}")
     if (owner_key[1], owner_key[2]) not in declared:
       raise ValueError(f"{case.name}: accepted owner {owner_key} outside the declared launch contract")
+    if entry["launch"]["first_owner_op_seq"] != declared[owner_key[1:]]["first_op_seq"]:
+      raise ValueError(f"{case.name}: measured first_owner_op_seq differs for {owner_key}")
     memory = [dict(observation) for observation in record["observed_l2"].values()]
-    prefix = f"ctx{owner_key[1]}-g{owner_key[2]}"
-    actual = (directory / f"{prefix}.actual.bin").read_bytes()
+    name = f"ctx{owner_key[1]}-g{owner_key[2]}.actual.bin"
+    actual = read_terminal_bytes(directory, name, pins)
     output = record["output"]
     if len(actual) != output["length"]:
-      raise ValueError(f"{case.name}/{prefix}: actual output length differs from the sealed receipt")
+      raise ValueError(f"{case.name}/{name}: actual output length differs from the sealed receipt")
     memory.append(
       {
         "kind": "hbm",
         "address": output["base_iova"],
         "length": len(actual),
         "hex": actual.hex(),
-        "sha256": hashlib.sha256(actual).hexdigest(),
+        "sha256": pins[name],
       }
     )
-    entry: dict[str, Any] = {
-      "tile": owner_key[0],
-      "ctx_slot": owner_key[1],
-      "ctx_generation": owner_key[2],
-      "sampled_edge_ordinal": posedge,
-      "memory": memory,
-      "provenance": {
-        "l2": "banked L2 byte samples the Group read back during the accepted window",
-        "hbm": "post-run HBM read of the output range at the final posedge",
-      },
-    }
-    entries[owner_key] = entry
+    entry["memory"] = memory + entry["memory"]
+    entry["provenance"].update(
+      l2="banked L2 byte samples read during the accepted window",
+      hbm="post-run HBM read of the output range at the final posedge",
+    )
     owners.append(entry)
-
-  probe_path = directory / "rtl/arch_raw.jsonl"
-  if probe_path.is_file():
-    try:
-      probe = read_arch_dump(probe_path)
-    except ProbeError as exc:
-      raise ValueError(f"{case.name}: architectural probe rejected: {exc}") from exc
-    if probe.get("schema") != ARCH_DUMP_SCHEMA:
-      raise ValueError(f"{case.name}: probe dump schema {probe.get('schema')!r} != {ARCH_DUMP_SCHEMA!r}")
-    if probe.get("drain_missing"):
-      raise ValueError(
-        f"{case.name}: the probe records a drain on a malformed owner: {probe['drain_missing']}"
-      )
-    probe_entries: dict[tuple[int, int, int], dict] = {}
-    for pentry in probe.get("owners") or []:
-      if not isinstance(pentry, dict):
-        raise ValueError(f"{case.name}: malformed probe owner entry")
-      ptile, pctx, pgen = (pentry.get("tile"), pentry.get("ctx_slot"), pentry.get("ctx_generation"))
-      if not (isinstance(ptile, int) and isinstance(pctx, int) and isinstance(pgen, int)):
-        raise ValueError(f"{case.name}: probe owner key is not integer-typed: {pentry.get('tile')!r}")
-      probe_key = (ptile, pctx, pgen)
-      if probe_key in probe_entries:
-        raise ValueError(f"{case.name}: duplicate probe owner key {probe_key}")
-      probe_entries[probe_key] = pentry
-    for accepted_key in entries:
-      if accepted_key not in probe_entries:
-        raise ValueError(f"{case.name}: the probe never observed accepted owner {accepted_key}")
-    for probe_key, pentry in probe_entries.items():
-      base_entry = entries.get(probe_key)
-      if base_entry is None:
-        raise ValueError(f"{case.name}: probe owner {probe_key} was never accepted in the capture")
-      launch = pentry.get("launch") or {}
-      measured_first = launch.get("first_owner_op_seq")
-      want_first = declared[(probe_key[1], probe_key[2])]["first_op_seq"]
-      if measured_first is not None and measured_first != want_first:
-        raise ValueError(
-          f"{case.name}: probe first_owner_op_seq {measured_first} for owner {probe_key} "
-          f"differs from the declared contract {want_first}"
-        )
-      # Register, CSR, launch and Frame evidence replaces the unobserved placeholders; the
-      # measured L2/HBM bytes stay, and the probe's own drain-edge stamp refines the stamp.
-      merged: dict[str, Any] = dict(base_entry)
-      for field in ("gpr", "fpr", "csrs", "launch"):
-        if field in pentry:
-          merged[field] = pentry[field]
-      merged["memory"] = base_entry["memory"] + list(pentry.get("memory") or [])
-      if pentry.get("sampled_edge_ordinal") is not None:
-        merged["sampled_edge_ordinal"] = pentry["sampled_edge_ordinal"]
-      merged["provenance"] = {**base_entry.get("provenance", {}), **pentry.get("provenance", {})}
-      idx = owners.index(base_entry)
-      owners[idx] = merged
-      entries[probe_key] = merged
+  if probe_entries:
+    raise ValueError(f"{case.name}: probe contains owners not accepted in the capture")
   return {"schema": ARCH_DUMP_SCHEMA, "owners": owners}
 
 

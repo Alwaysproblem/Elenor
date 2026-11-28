@@ -23,6 +23,7 @@ W2 = HERE / "unit/w2"
 sys.path.insert(0, str(ROOT))
 
 from hardware.coral_nexus.verification.capture_links import (  # noqa: E402
+  terminal_state_pins,
   verify_oracle_links,
   verify_trace_link,
 )
@@ -160,6 +161,8 @@ def native_capture(seal: Path, *, accepted: tuple[str, ...] = ("PASS",)) -> tupl
   manifest, report = sealed(seal.with_name("manifest.json"), accepted=accepted)
   require(report.get("scope") == "native_execution_capture", "not a native execution capture")
   verify_trace_link(seal.parent, report)
+  for name, pin in terminal_state_pins(manifest, report).items():
+    require(pin == digest(seal.parent / name), f"terminal sidecar digest mismatch: {name}")
   require(
     digest(seal.with_name("retirements.jsonl")) == report["retire_records"]["sha256"],
     "native retirement stream changed",
@@ -393,10 +396,7 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       )
     elif recorded["verdict"] == "PASS" and (
       digest(directory / "retirements.jsonl") == digest(green_dir / "retirements.jsonl")
-      and digest(directory / "rtl/arch_raw.jsonl") == digest(green_dir / "rtl/arch_raw.jsonl")
-      and all(
-        directory.joinpath(p.name).read_bytes() == p.read_bytes() for p in green_dir.glob("*.actual.bin")
-      )
+      and recorded["terminal_state_sha256"] == green["terminal_state_sha256"]
     ):
       checked[name] = "SURVIVED"
     else:

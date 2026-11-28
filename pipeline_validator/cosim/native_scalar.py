@@ -365,6 +365,8 @@ def capture_case(
   owner_rows = []
   final_bytes = bytearray()
   bytes_equal = True
+  # The RTL writer has closed. Pin its original bytes, not the later normalized oracle dump.
+  terminal_pins = {"rtl/arch_raw.jsonl": _sha256_file(directory / "rtl/arch_raw.jsonl")}
   shared_reads: dict[str, tuple[int, str, list[dict]]] = {}
   for _, rec in sorted(accepted.records.items()):
     owner = rec.owner
@@ -374,6 +376,7 @@ def capture_case(
     (directory / f"{prefix}.input.bin").write_bytes(owner.input.data)
     (directory / f"{prefix}.expected.bin").write_bytes(owner.output.data)
     (directory / f"{prefix}.actual.bin").write_bytes(final)
+    terminal_pins[f"{prefix}.actual.bin"] = hashlib.sha256(final).hexdigest()
     if final != owner.output.data:
       bytes_equal = False
       causes.append(f"{prefix}: HBM output differs from golden")
@@ -478,6 +481,7 @@ def capture_case(
     "message_seq_complete": window.seq_closed,
     "staged_clear": window.staged_clear,
     "retire_records": {"count": num_retired, "sha256": hashlib.sha256(retire).hexdigest()},
+    "terminal_state_sha256": terminal_pins,
     "golden": {"bytes_equal": bytes_equal and len(owner_rows) == len(case.owners)},
     "max_simultaneous_accepted": accepted.max_simultaneous,
     "hold": hold.witness if hold is not None else {},
