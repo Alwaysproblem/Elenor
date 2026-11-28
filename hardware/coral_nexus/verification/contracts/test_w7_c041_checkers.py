@@ -1052,6 +1052,26 @@ def test_a_legal_peer_free_never_masks_an_inflight_backing_free_in_the_same_inte
   assert report["t_verdict"] == "FAIL"
 
 
+def test_a_dropped_served_journal_row_is_blocked_not_masked_by_its_peer(tmp_path: Path) -> None:
+  """The base fixture serves two wire MEM_REQs (txn 100, 101) against one backing.  Removing
+  one served journal row while retaining the other must NOT yield PASS: the surviving peer row
+  cannot prove the dropped request's wire traffic closed before release."""
+  directory = scalar_run(tmp_path / "dropped", backend="stub")
+  owner_path = directory / fmt.OWNER_EVENTS_FILE
+  rows = [json.loads(line) for line in owner_path.read_text().splitlines()]
+  served = [row for row in rows if row.get("name") == "mem_req_served"]
+  assert len(served) == 2
+  # drop the FIRST served row (txn 100); the second (txn 101) survives
+  rows.remove(served[0])
+  owner_path.write_text("".join(_dumps(row) + "\n" for row in rows))
+  _rehash(directory, fmt.OWNER_EVENTS_FILE)
+  report = runner.check_archive(directory)
+  assert report["archive_findings"] == [], report["archive_findings"][:2]
+  codes = _codes(report, "C2")
+  assert "FINAL_FREE_WIRE_REQUEST_UNSERVED" in codes, codes
+  assert report["t_verdict"] == "BLOCKED"
+
+
 def test_mutants_are_killed_by_the_behavioral_code_only_and_the_source_survives(tmp_path: Path) -> None:
   source = scalar_run(tmp_path / "positive", backend="rtl")
   assert runner.check_archive(source)["t_verdict"] == "PASS"  # a hand-built archive claiming rtl

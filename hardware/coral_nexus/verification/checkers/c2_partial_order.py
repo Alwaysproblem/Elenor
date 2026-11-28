@@ -900,13 +900,17 @@ def _pin_release(
                 )
               )
               continue
-            # Owner-join: journal the resolved handle.backing_id at each native mem_req_served
-            # (native_services.py _settle), then join it to this release's backing_id.  This is
-            # an independent wire-ref reconciliation: the Arena's own inflight_count is a
-            # ledger, not a witness — the release path refuses when inflight is nonzero, so a
-            # green inflight_count is green-by-construction.
+            # Owner-join: seed from every accepted wire MEM_REQ, then join the resolved
+            # handle.backing_id from mem_req_served journal rows.  A wire request whose journal
+            # row was silently dropped must surface as BLOCKED (unproven), not let the surviving
             release_backing = str(args.get("backing_id", ""))
+            tile_id = int(args.get("tile_id", 0)) if isinstance(args.get("tile_id"), int) else 0
             served = _mem_req_backing_index(archive)
+            unjoined_tile = [
+              row
+              for row in served.get("*unjoined*", [])
+              if row["tile"] == tile_id and row["cycle"] <= free_cycle
+            ]
             offenders = served.get(release_backing, [])
             unresolved = [
               row
@@ -921,8 +925,8 @@ def _pin_release(
                   SEVERITY_FAIL,
                   "sample",
                   f"cycle {cycle}",
-                  f"backing {release_backing} freed while {len(unresolved)} mem_req_served journal "
-                  "row(s) of this backing had no TERMINAL_ACK before release",
+                  f"backing {release_backing} freed while {len(unresolved)} journal row(s) of this "
+                  "backing had no wire TERMINAL_ACK before release",
                 )
               )
             elif not offenders:
@@ -936,34 +940,77 @@ def _pin_release(
                   "its wire traffic is unproven, not absent",
                 )
               )
+            elif unjoined_tile:
+              # A wire MEM_REQ on this tile has no served journal row: its backing attribution
+              # is unknown (the journal witness was dropped or never written).  The surviving
+              # peer rows cannot prove this request closed before release.
+              findings.append(
+                Finding(
+                  "FINAL_FREE_WIRE_REQUEST_UNSERVED",
+                  SEVERITY_BLOCKED,
+                  "owner",
+                  f"cycle {free_cycle}",
+                  f"backing {release_backing} on tile {tile_id}: {len(unjoined_tile)} wire "
+                  "MEM_REQ(s) have no mem_req_served journal row; the tile's traffic is "
+                  "unproven, not fully reconciled",
+                )
+              )
     previous = (cycle, pins, backings)
   return findings
 
 def _mem_req_backing_index(archive: Archive) -> dict[str, list[dict[str, Any]]]:
-  """Index native mem_req_served journal rows by their resolved backing_id.
+  """Index wire MEM_REQs joined to their mem_req_served journal backing_id.
 
-  Each row carries (tile, txn_id, slice_id, cycle, response_seq_or_None, response_cycle); the
-  backing_id comes from the AllocationHandle the admission bound to this wire binding.  A
-  TERMINAL_ACK on the wire closes the obligation; without one the row stays unresolved.
+  Seeds from every accepted wire MEM_REQ (T2G, the Tile's actual request), then resolves the
+  backing_id from the mem_req_served journal row matching `(tile, txn_id, slice_id)`.  A wire
+  request with no matching journal row is marked `unjoined=True` — its backing attribution is
+  unknown, and the caller must treat it as a coverage gap (BLOCKED), never silently drop it.
+  A TERMINAL_ACK on the wire closes the obligation; without one the row stays unresolved.
   """
   requests: dict[tuple[int, int, int], dict[str, Any]] = {}
-  index: dict[str, list[dict[str, Any]]] = {}
+  for event in archive.events:
+    if event.record_kind not in HEADER_KINDS:
+      continue
+    if event.message_type == "MEM_REQ" and event.direction == "T2G":
+      key = (event.tile, _int(event, "txn_id"), _int(event, "slice_id"))
+      requests.setdefault(
+        key,
+        {
+          "tile": key[0],
+          "txn_id": key[1],
+          "slice_id": key[2],
+          "cycle": event.cycle,
+          "response": None,
+          "response_cycle": None,
+          "backing_id": "",
+          "unjoined": True,
+        },
+      )
+  served_keys: set[tuple[int, int, int]] = set()
   for event in archive.owner_events:
     if event.get("name") != "mem_req_served":
       continue
     args = event.get("args") or {}
     key = (int(args.get("tile_id", -1)), int(args.get("txn_id", -1)), int(args.get("slice_id", -1)))
-    if key in requests:
-      continue
-    requests[key] = {
-      "tile": key[0],
-      "txn_id": key[1],
-      "slice_id": key[2],
-      "cycle": int(event["cycle"]),
-      "response": None,
-      "response_cycle": None,
-      "backing_id": str(args.get("backing_id", "")),
-    }
+    row = requests.get(key)
+    if row is None:
+      # A journal row with no matching wire MEM_REQ: still record it (the backing attribution
+      # is known), but it cannot mask a missing wire request.
+      requests[key] = {
+        "tile": key[0],
+        "txn_id": key[1],
+        "slice_id": key[2],
+        "cycle": int(event["cycle"]),
+        "response": None,
+        "response_cycle": None,
+        "backing_id": str(args.get("backing_id", "")),
+        "unjoined": False,
+      }
+      served_keys.add(key)
+    else:
+      row["backing_id"] = str(args.get("backing_id", ""))
+      row["unjoined"] = False
+      served_keys.add(key)
   for event in archive.events:
     if event.record_kind not in HEADER_KINDS:
       continue
@@ -973,11 +1020,13 @@ def _mem_req_backing_index(archive: Archive) -> dict[str, list[dict[str, Any]]]:
       if row is not None:
         row["response"] = event.seq
         row["response_cycle"] = event.cycle
+  index: dict[str, list[dict[str, Any]]] = {}
   for row in requests.values():
     if row["backing_id"]:
       index.setdefault(row["backing_id"], []).append(row)
+    elif row.get("unjoined"):
+      index.setdefault("*unjoined*", []).append(row)
   return index
-
 
 def _memory_pairs(archive: Archive) -> list[dict[str, Any]]:
   """Every MEMORY request in the window with its response seq (or None) and owner identity.
