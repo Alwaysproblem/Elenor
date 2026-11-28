@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -572,7 +572,7 @@
+       // Per-Task release on the matched local retire: each owner entry
+       // clears unless a live record still uses it; both are counted.
+       for (int j = 0; j < BINDINGS; j++)
+-        if (rel_clear[j]) bind_live_gated[j] <= 1'b0;
++        if (1'b0) bind_live_gated[j] <= 1'b0;
+       if (rel_clear_n != 0) bind_released <= bind_released + 64'(rel_clear_n);
+       if (rel_valid_i && rel_refused) bind_refused <= bind_refused + 64'd1;
+ 

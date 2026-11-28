@@ -1,0 +1,46 @@
+schema: cn_native_scalar_loop/v1
+name: nativescalar_c1_refuses_c2_release
+# EXPLICIT NEGATIVE TEST, separate from the positive native scenarios: the C1 target must refuse the
+# C2 release. A C2 package can never be relabelled as a C1 input: the read-only Loader compares every
+# sealed package's target_fingerprint (context_count 2) against the run's target (cs1_c1) and raises
+# TARGET_MISMATCH inside `load_program_release`, before any Tile, HBM or clock exists.
+#
+#   expected: exit 3, refusal TARGET_MISMATCH, no evidence directory content beyond the refusal
+#   (a run that reaches a tick, or that passes, is a FAIL of this test)
+#
+# The same refusal is checked without the cosim library by
+#   python hardware/coral_nexus/verification/unit/w2/native_fixture_prepare.py verify --target c1
+# which also proves that editing the C1 release's package hashes to the C2 values does not help.
+# No `release` block here on purpose: a receipt would describe a valid C2 release, not this refusal.
+target: cs1_c1
+package_root: out/coral_nexus/C041/packages/c2
+release_scenario: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+oracle:
+  binding: hardware/coral_nexus/verification/unit/w2/nativescalar/bindings/scalar_ctl_v1.c1.yaml
+cases:
+  - name: c2_release_under_c1_target
+    kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+    seed: 41019
+    max_cycles: 1 # never reached: the refusal precedes the first tick
+    owners:
+      - ctx_slot: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+    expect:
+      outcome: refused
+      exit_code: 3
+      refusal_code: TARGET_MISMATCH
+      refusal_site: load_program_release
+    witness:
+      phenomena: [independent_target_specific_packages]
+      order:
+        - no tick, no retire record, no HBM output is produced

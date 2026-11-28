@@ -102,6 +102,7 @@ class ScalarCase:
   input_bytes: bytes
   expected_bytes: bytes
   golden_file_bytes: bytes | None
+  golden_input_bytes: bytes | None
   out_range: dict[str, int]
   env_events: list[dict[str, Any]]
   l2_source: str
@@ -418,11 +419,11 @@ def load_case(
   }
   ne.scalar_env_from_dict(env)  # fail closed on a malformed env before touching Spike
 
+  golden_input = _find_golden_file(package_dir_r, freeze_dir, "golden_input.bin")
   if input_bytes is None:
-    gi = _find_golden_file(package_dir_r, freeze_dir, "golden_input.bin")
-    if gi is None:
+    if golden_input is None:
       raise ScalarCaseError("INPUT_MISSING", "pass --input-hex/--input-file or ship golden_input.bin")
-    input_bytes = gi
+    input_bytes = golden_input
   in_words = len(input_bytes) // 4
   in_desc = next((d for d in descriptors if d["direction"] == "l2_to_frame"), None)
   if in_desc is not None and len(input_bytes) != in_desc["bytes"]:
@@ -447,12 +448,16 @@ def load_case(
       )
       for i in range(in_words)
     )
-  elif golden_file is not None:
+  elif golden_file is not None and golden_input is not None and input_bytes == golden_input:
+    # The sealed golden output is the expectation ONLY for the exact sealed
+    # input; any other input needs an explicit --expect-hex/--expect-file/
+    # --expect-addend, never the golden file.
     expected = golden_file
   else:
     raise ScalarCaseError(
       "GOLDEN_MISSING",
-      "no expectation: pass --expect-hex/--expect-file/--expect-addend or ship golden_output.bin",
+      "no expectation: pass --expect-hex/--expect-file/--expect-addend; golden_output.bin "
+      "is the expectation only for the exact golden_input.bin input",
     )
   if len(expected) != out_range["length"]:
     raise ScalarCaseError(
@@ -486,6 +491,7 @@ def load_case(
     input_bytes=input_bytes,
     expected_bytes=expected,
     golden_file_bytes=golden_file,
+    golden_input_bytes=golden_input,
     out_range=out_range,
     env_events=env_events,
     l2_source=l2_source,
@@ -1237,7 +1243,15 @@ def evaluate(
   golden_match = not golden_diffs
 
   golden_file_match: bool | None = None
-  if case.golden_file_bytes is not None:
+  if (
+    case.golden_file_bytes is not None
+    and case.golden_input_bytes is not None
+    and case.input_bytes == case.golden_input_bytes
+  ):
+    # The sealed golden output is the output OF THE EXACT SEALED INPUT only: it
+    # is checked byte for byte when this owner ran that exact input. A per-owner
+    # input that differs can never produce it; every owner is always checked
+    # against its own expected_output through golden_diffs above regardless.
     golden_file_match = actual == case.golden_file_bytes
 
   helpers = ((trace.get("scalar_helpers") or {}).get("helpers")) or []

@@ -154,6 +154,8 @@ module cn_ctrl_endpoint_unit #(parameter int unsigned CONTEXT_COUNT = 2) (
     .silent_drop_o(silent_drop_o), .owner_error_o(owner_error_o),
     .ledger_busy_o(ledger_busy_o), .report_fire_o(report_fire_o),
     .report_kind_o(report_kind_o), .report_version_o(report_version_o), .report_arena_o(report_arena_o),
+    // physical retirement fact (C041): not consumed by this harness
+    .ctx_retired_o(), .ctx_retired_slot_o(), .ctx_retired_generation_o(), .ctx_retired_arena_o(),
     .t2g_ctrl_kind_o(t2g_ctrl_kind_o), .t2g_evt_kind_o(t2g_evt_kind_o), .t2g_evt_rpt_o(t2g_evt_rpt_o)
   );
 

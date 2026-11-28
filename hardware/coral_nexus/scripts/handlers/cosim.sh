@@ -90,6 +90,23 @@ WHEELS="$ROOT/out/coral_nexus/cache/cosim_wheels"
 }
 IMAGE="$(python3 -c "import json;print(json.load(open('$H/env/image.lock'))['tag'])")"
 
+# The native closed loop uses the same real RTL container, then grades the captured
+# hardware state with the independent host-launched Spike oracle. No nested Docker.
+schema="$(python3 - "$scenario" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as stream:
+    print((yaml.safe_load(stream) or {}).get("schema", ""))
+PY
+)" || exit 3
+module=pipeline_validator
+if [[ "$schema" == cn_native_scalar_loop/v1 ]]; then
+  module=pipeline_validator.cosim.native_scalar
+  if [[ -z "$c_library" ]]; then
+    variant="$(basename "$config" .yaml)"
+    c_library="/repo/out/coral_nexus/C041/build/$variant/libcn_cosim.so"
+  fi
+fi
+
 # In-container driver: throwaway --system-site-packages venv (yaml comes from the image),
 # xdsl strictly offline from the pinned wheel cache, then the harness as `python -m
 # pipeline_validator` with /repo on sys.path. The harness exit code IS the verdict contract.
@@ -103,7 +120,7 @@ inner_args=(
 if [ -n "$c_library" ]; then
   inner_args+=(--cosim-library "$c_library")
 fi
-docker run --rm \
+docker run --rm --network=none \
   --user "$(id -u):$(id -g)" \
   --env HOME=/tmp \
   -v "$ROOT:/repo:ro" \
@@ -115,5 +132,11 @@ docker run --rm \
     python3 -m venv --system-site-packages /tmp/cosim-venv
     /tmp/cosim-venv/bin/pip install --quiet --no-index --find-links /wheels xdsl
     cd /repo
-    exec /tmp/cosim-venv/bin/python -m pipeline_validator "$@"
-  ' -- "${inner_args[@]}"
+    exec /tmp/cosim-venv/bin/python -m "$@"
+  ' -- "$module" "${inner_args[@]}"
+rc=$?
+if [[ "$module" == pipeline_validator.cosim.native_scalar && "$rc" -le 2 && -f "$out_abs/capture.json" ]]; then
+  exec conda run --no-capture-output -n elenor-validator python \
+    "$H/verification/unit/w2/c041_grade.py" --scenario "$scenario" --config "$config" --out "$out_abs"
+fi
+exit "$rc"

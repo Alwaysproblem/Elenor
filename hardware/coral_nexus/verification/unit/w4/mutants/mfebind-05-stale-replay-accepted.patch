@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -313,7 +313,7 @@
+           else bind_conflict = 1'b1;
+         end else begin
+           // another Context generation of this slot: a dead Task's replay
+-          bind_conflict = 1'b1;
++          bind_same = 1'b1;
+         end
+       end
+     end

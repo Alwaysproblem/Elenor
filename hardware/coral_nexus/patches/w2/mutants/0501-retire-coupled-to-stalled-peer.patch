@@ -1,0 +1,24 @@
+--- a/hdl/chisel/src/coralnpu/RetirementBuffer.scala
++++ b/hdl/chisel/src/coralnpu/RetirementBuffer.scala
+@@ -135,4 +135,5 @@
+ 
+   val storeComplete = Pipe(io.storeComplete)
++  val peerHeadBlocked = Option.when(ctxSlotId > 0)(IO(Input(Bool())))
+ 
+   val bufferSize = p.retirementBufferSize
+@@ -790,5 +791,5 @@
+     val cfgReady = !instBuffer.io.dataOut(i).needsCfgPayload ||
+       parkedCfg(slot).valid || cfgParkHit(slot) || resultUpdate(i).bits.trap
+-    (i.U < instBuffer.io.nEnqueued) && resultUpdate(i).valid &&
++    !peerHeadBlocked.getOrElse(false.B) && (i.U < instBuffer.io.nEnqueued) && resultUpdate(i).valid &&
+       resultUpdate(i).bits.cfDone && cfgReady
+   }
+--- a/hdl/chisel/src/coralnpu/scalar/RetirementPartitionBank.scala
++++ b/hdl/chisel/src/coralnpu/scalar/RetirementPartitionBank.scala
+@@ -130,3 +130,6 @@
+   for (c <- 0 until p.contextCount) {
+     val part  = partitions(c)
++    // Fault injection: B receives its own writebacks but cannot retire while A's ROB is live.
++    // A registered copy keeps this a retirement dependency, not a combinational issue loop.
++    part.peerHeadBlocked.foreach(_ := RegNext(!partitions.head.io.empty, false.B))
+     val isSel = (effActiveCtx === c.U) && !io.perCtxReset(c)

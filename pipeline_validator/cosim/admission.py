@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import enum
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -183,6 +183,9 @@ class AdmissionCoordinator:
     # external Task with no registered launch is a configuration fault, never
     # a silent default.
     self._launches: dict[tuple[str, int], _LaunchRegistration] = {}
+    # An optional host scheduling policy can delay an otherwise legal FINAL. It cannot
+    # bypass program readiness, change its owner, or block cancellation/cleanup.
+    self.final_issue_policy: Callable[[AdmissionTicket, int], bool] | None = None
     self.stats: dict[str, int] = {
       "tickets_accepted": 0,
       "tickets_wait_closed": 0,
@@ -545,10 +548,12 @@ class AdmissionCoordinator:
           self._begin_compensation(ticket, cycle, fault_reason="program epoch changed before FINAL")
           continue
         if not self._acquire_program(ticket, cycle):
-          continue  # compensation now owns the pre-FINAL hold
+          continue  # retry the busy install port, or let compensation finish
         if not self._program_ready_for_final(ticket):
           self.stats["program_ready_waits"] += 1
           continue  # a cold install must earn wire-visible PROGRAM_READY first
+        if self.final_issue_policy is not None and not self.final_issue_policy(ticket, cycle):
+          continue
         # FINAL is the one irreversible authorization: at most one per Tile per
         # Tick, even when several holds pile up behind CTRL credit.
         if ticket.tile_id in finals_authorized:
@@ -837,7 +842,9 @@ class AdmissionCoordinator:
     ticket.parent_held = True
     # The R lease is the ledger truth; public acceptance is traced separately
     # at the FINAL ACCEPTED point.
-    group._trace_task_lease("task_lease_acquire", route, task, ticket.tile_id, cycle, ticket.ctx_slot)
+    group._trace_task_lease(
+      "task_lease_acquire", route, task, ticket.tile_id, cycle, ticket.ctx_slot, ticket=ticket
+    )
     return True
 
   def _release_parent(self, ticket: AdmissionTicket, cycle: int) -> None:
@@ -863,7 +870,7 @@ class AdmissionCoordinator:
         del group._task_leases[lease_key]
     group._unpin_task_l2(ticket.task, cycle)
     group._trace_task_lease(
-      "task_lease_release", ticket.route, ticket.task, ticket.tile_id, cycle, ticket.ctx_slot
+      "task_lease_release", ticket.route, ticket.task, ticket.tile_id, cycle, ticket.ctx_slot, ticket=ticket
     )
     ticket.parent_held = False
 
@@ -1150,6 +1157,11 @@ class AdmissionCoordinator:
       return True
     identity = self._launch_identity(ticket)
     try:
+      if manager.native_installer_busy_for(identity, ticket.tile_id):
+        # Retain BIND_ACKED with no program reference. The retry queues this INSTALL after
+        # the preceding READY, never ahead of an owed READ_RESP on the ordered PROGRAM link.
+        self.stats["program_ready_waits"] += 1
+        return False
       decision = manager.acquire(identity, ticket.tile_id, holder=ticket.key)
     except ResidencyError as exc:
       self._begin_compensation(

@@ -1,0 +1,17 @@
+# Behavioral mutant of launch_ctl.sv binding install payload.
+# The installed binding size is inflated past the union of the key's live
+# descriptors, so no install ever matches the owner's own expected entry
+# (the foreign/mis-keyed payload class a lost or re-granted offer produces).
+# Must be killed by an executed C041L_ASSERT in tb_launch_ctl_setup
+# (expected kill: 'binding install of Context 0 is not one of its own
+# expected entries'), at every Context count.
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -816,6 +816,6 @@
+         bind_o.id <= desc_binding_id_o[bind_gnt_c][k];
+         bind_o.generation <= desc_binding_gen_o[bind_gnt_c][k];
+-        bind_o.size <= bind_key_size(bind_gnt_c, int'(k));
++        bind_o.size <= bind_key_size(bind_gnt_c, int'(k)) + 32'd64;
+         // the owning Context, exactly as every mfe_desc_t of its transfers
+         // names it (ctx_slot is the Context index; the Core/desc generation
+         // is the low 16 bits of the endpoint owner generation)

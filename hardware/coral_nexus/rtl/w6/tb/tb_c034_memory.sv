@@ -41,6 +41,13 @@ module tb_c034_memory (
   logic req_valid, req_ready, rsp_valid, rsp_ready, ack_valid, ack_ready, term_valid, term_ready;
   mfe_desc_t desc;
   mfe_binding_t binding;
+  // owner-keyed binding table: the per-Task release pulse (the endpoint's
+  // matched RETIRE) and the table's observability
+  logic rel_valid;
+  mfe_binding_owner_t rel_owner;
+  logic [3:0] bind_live;
+  logic [63:0] bind_released, bind_refused;
+  logic [63:0] live_cgen;
   mfe_mem_req_t req, accepted;
   mfe_mem_rsp_t rsp;
   mfe_term_ack_t ack, fired_ack;
@@ -106,6 +113,7 @@ module tb_c034_memory (
   mfe_top #(.INFLIGHT(2),.LOCAL_BYTES(64)) mfe (
     .clk(clk_i),.rst_n(rst_ni),.desc_valid_i(dv && !issue_frozen_i),.desc_ready_o(dr),.desc_i(desc),
     .bind_valid_i(bv),.bind_ready_o(br),.bind_i(binding),
+    .rel_valid_i(rel_valid),.rel_i(rel_owner),
     .cancel_valid_i(local_cancel || owner_cancel),.cancel_txn_i(desc.txn_id),
     .isolation_failed_i(isolation_failed),.quiescent_reset_i(recover),.poisoned_o(poison_o),
     .term_valid_o(term_valid),.term_ready_i(term_ready),.term_o(term_bus),
@@ -119,6 +127,7 @@ module tb_c034_memory (
     .local_sent_o(lsent_c),.local_rsps_o(lrsps_c),.local_stale_o(lstale_c),
     .local_fault_o(lfault_c),.local_retracted_o(lretr_c),
     .tracker_terminals_o(),.tracker_stale_cancel_o(),.tracker_refused_o(),.err_code_o(),
+    .bind_live_o(bind_live),.bind_conflict_o(),.bind_released_o(bind_released),.bind_release_refused_o(bind_refused),
     .invariant_error_o(invariant_error)
   );
   // The real shared L1: lsu_mslot owns the only l1_bank; mfe_l1_port is the
@@ -167,6 +176,7 @@ module tb_c034_memory (
   endtask
   task automatic prepare();
     dv=0; bv=0; desc='0; binding='0; local_cancel=0; isolation_failed=0; recover=0;
+    rel_valid=0; rel_owner='0;
     req_ready=0; rsp_valid=0; rsp='0; ack_ready=0; term_ready=0;
     lsu_valid='0; lsu_cfg_valid=0; placement_valid=0; lsu_seq=0;
   endtask
@@ -180,10 +190,8 @@ module tb_c034_memory (
   task automatic open_service();
     logic[63:0] a,b;
     peer("M",a,b);
-    for (int i=0; i<2; i++) begin
-      binding='{id:32'(17+i),generation:1,size:4096,readable:1,writable:i==1}; bv=1; #1;
-      check(br,"install real binding"); step(); bv=0;
-    end
+    // The binding entries are owner-keyed: each case's Task installs its two
+    // bindings under its live Context generation in bind_owner() (request).
     // Scalar window over the Frame placement (installed once per epoch).
     for (int s=0; s<SLOT_COUNT; s++) lsu_windows[s]='0;
     lsu_windows[0]='{valid:1'b1,readable:1'b1,writable:1'b1,cached:1'b0,base:WIN_BASE,size:32'd64,
@@ -193,6 +201,22 @@ module tb_c034_memory (
     check(lsu_cfg_ready,"scalar window install"); step(); lsu_cfg_valid=0;
     check(!lsu_cfg_reject,"scalar window installed on a quiescent Context");
   endtask
+  // The owner-keyed entries of this case's Task: both bindings under the
+  // live Context generation (an exact re-presentation is idempotent).
+  task automatic bind_owner(input logic[63:0] cgen);
+    for (int i=0; i<2; i++) begin
+      binding='{id:32'(17+i),generation:1,size:4096,readable:1,writable:i==1,
+                ctx_slot:32'd0,ctx_generation:32'(cgen),arena_generation:32'd99}; bv=1; #1;
+      check(br,"install real binding for this owner"); step(); bv=0;
+    end
+    live_cgen=cgen;
+  endtask
+  // The Task's matched local retire: its one-cycle release pulse.
+  task automatic retire_owner();
+    rel_owner='{ctx_slot:32'd0,ctx_generation:32'(live_cgen),arena_generation:32'd99}; rel_valid=1;
+    step(); rel_valid=0;
+  endtask
+
   // The live Context/arena generations of this case's Frame placement.
   task automatic place(input logic [63:0] cgen);
     placement='0; placement.valid=1'b1; placement.ctx_generation=cgen; placement.arena_generation=64'd99;
@@ -227,6 +251,7 @@ module tb_c034_memory (
            binding_id:write_op?18:17,binding_generation:1,binding_offset:ext_offset,local_offset:local_offset,
            bytes:8,ctx_slot:0,ctx_generation:cgen,arena_generation:99,scope_epoch:77};
     place(64'(cgen));
+    bind_owner(64'(cgen));
     dv=1; #1; check(dr && !issue_frozen_i,"MFE accepted descriptor before cancel"); step(); dv=0;
     // An outbound segment first completes its real local read (shared bank
     // round trip) before the external write can be presented.
@@ -308,5 +333,13 @@ module tb_c034_memory (
                                 "C023 service and C032 agree on every released wire request");
     check(lsu_outstanding[0]==0 && lsu_accepted[0]==lsu_terminal[0] && spm_acc[0]==spm_term[0] &&
           bank_busy=='0 && !lsu_inv && !port_inv,"shared L1 holds no reference after the window");
+    // The Task's matched local retire releases exactly its own two entries.
+    begin : rel
+      logic [63:0] rel_base;
+      rel_base=bind_released;
+      retire_owner();
+      check(bind_live==4'b0000 && bind_released==rel_base+64'd2 && bind_refused==64'd0,
+            "the matched retire released exactly the Task's two entries");
+    end
   endtask
 endmodule

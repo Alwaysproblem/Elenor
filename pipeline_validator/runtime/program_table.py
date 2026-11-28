@@ -469,6 +469,22 @@ class ProgramResidencyManager:
   # ------------------------------------------------------------------
   # real path: the COMMIT serialization point
   # ------------------------------------------------------------------
+  def native_installer_busy_for(self, identity: Any, tile_id: int) -> bool:
+    """Would this acquisition block the native Tile's single PROGRAM receive cursor?
+
+    A resident hit or a shared pending install emits no INSTALL. Leave faults and existing
+    identity conflicts to acquire(). A distinct INSTALL must not get ahead of the previous
+    install's READ_RESP/READY on the same ordered link.
+    """
+    key = (*self._image_of(identity).identity.key, tile_id)
+    if self._fault is not None or key in self._records:
+      return False
+    return any(
+      record.state is ResidencyState.PENDING_INSTALL
+      or (record.state is ResidencyState.INVALIDATING and (not record.installed or record.invalidate_sent))
+      for record in self._tile_records(tile_id)
+    )
+
   def acquire(self, identity: Any, tile_id: int, holder: Hashable | None = None) -> ResidencyDecision:
     """Bind one Task's program-space reference (RES-11/14/19).
 

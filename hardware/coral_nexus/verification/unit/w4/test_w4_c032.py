@@ -116,8 +116,11 @@ def test_mfe_direct_move_settlement_and_isolation(evidence: dict[str, Any]) -> N
     # Shared-L1 leg closure as the engine counted it: every accepted external
     # request was closed by exactly one engine TERMINAL_ACK, two injected stale
     # local responses were consumed and never applied, two stalled local legs
-    # were retracted by a cancel and five local legs faulted (four stale
-    # Context/arena generations, one never-written outbound read).
+    # were retracted by a cancel and three local legs faulted (two generations
+    # the installed placement no longer holds — one of them after its wire
+    # read completed — and one never-written outbound read). A Context/arena
+    # generation that owns no binding entry never reaches a leg at all (C041
+    # owner-keyed table: AUTHORIZE fault, zero requests).
     ledgers = re.findall(
       r"^C032_LOCAL sent=(\d+) rsps=(\d+) stale=(\d+) fault=(\d+) retracted=(\d+) wire_acked=(\d+)$",
       log,
@@ -125,9 +128,15 @@ def test_mfe_direct_move_settlement_and_isolation(evidence: dict[str, Any]) -> N
     )
     assert len(ledgers) == 1, (label, ledgers)
     l_sent, l_rsps, l_stale, l_fault, l_retracted, wire_acked = (int(v) for v in ledgers[0])
-    assert (l_stale, l_fault, l_retracted) == (2, 5, 2), (label, ledgers)
+    assert (l_stale, l_fault, l_retracted) == (2, 3, 2), (label, ledgers)
     assert l_rsps == l_sent + l_stale, (label, ledgers)
     assert wire_acked == len(result["requests"]), (label, ledgers)
+    # C041 owner-keyed binding table: every installed entry left the table
+    # through its own owner's matched retire (three of the first Task, two of
+    # the generation-2 owner, three of the restored live generation); no
+    # release was refused and nothing is left live.
+    binds = re.findall(r"^C032_BIND released=(\d+) refused=(\d+) live=(\d+)$", log, re.MULTILINE)
+    assert len(binds) == 1 and binds[0] == ("8", "0", "0"), (label, binds)
 
     # Bytes the scalar LSU stored in the shared bank reached the real service
     # unchanged: the bench prints what it presented to the external write, the

@@ -10,6 +10,7 @@ bytes of the real external MFE write.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -103,11 +104,13 @@ def test_mfe_and_scalar_lsu_share_one_bank(evidence: dict[str, Any]) -> None:
       r["generation"] == CTX_GENERATION and r["arena"] == ARENA and r["scope"] == SCOPE
       for r in l2["requests"]
     ), l2
-    # Two inbound moves deliberately carry a stale Context / arena generation
-    # onto the wire; everything else rides the live placement provenance.
+    # Nothing stale reaches the wire: the owner-keyed binding table (C041)
+    # refuses a descriptor of another Context/arena generation at AUTHORIZE
+    # with zero requests, so every request rides the live placement provenance.
     assert all(r["scope"] == SCOPE for r in mfe["requests"]), mfe
-    assert sum(r["generation"] != CTX_GENERATION for r in mfe["requests"]) == 1, mfe
-    assert sum(r["arena"] != ARENA for r in mfe["requests"]) == 1, mfe
+    assert all(
+      r["generation"] == CTX_GENERATION and r["arena"] == ARENA for r in mfe["requests"]
+    ), mfe
     assert {r["ctx"] for r in mfe["requests"]} == ({0, 1} if contexts == 2 else {0}), mfe
     # Exactly the outbound moves reached HBM, carrying the real shared bytes:
     # MFE-in bytes with the LSU stores over them.
@@ -116,5 +119,14 @@ def test_mfe_and_scalar_lsu_share_one_bank(evidence: dict[str, Any]) -> None:
     assert payloads[0] == _local_bytes(512, 8, [0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF01])
     if contexts == 2:
       assert payloads[1] == _local_bytes(2048, 16, [0x71000000 + i for i in range(4)])
-    # The two stale-generation inbound moves acknowledge their external read FAULTED.
-    assert sum(t["final"] == 2 for t in mfe["terminals"]) == 2, mfe["terminals"]
+    # The two stale-generation moves never issued their external read: no wire
+    # terminal is acknowledged FAULTED (their local terminal is FAULTED/ERR_BINDING).
+    assert sum(t["final"] == 2 for t in mfe["terminals"]) == 0, mfe["terminals"]
+    # C041 owner-keyed binding table: at C2 the peer Context held its own two
+    # entries for the shared view and its matched retire released exactly
+    # those; Context 0's two entries stay live, nothing was refused.
+    log = (evidence["path"] / f"{label}.log").read_text()
+    binds = re.findall(r"^C040_BIND live=(\d+) released=(\d+) refused=(\d+)$", log, re.MULTILINE)
+    assert len(binds) == 1 and binds[0] == ("0011", "2" if contexts == 2 else "0", "0"), (
+      label, binds
+    )

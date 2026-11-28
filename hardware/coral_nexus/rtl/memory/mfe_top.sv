@@ -51,12 +51,15 @@
 // visible L1 bytes with no bank reference left open.
 //
 // AUTHORIZE performs the per-field C013-style checks against the installed
-// binding table (live id+generation, direction permission, offset+bytes range
-// with wrap-free arithmetic, Frame-local range inside LOCAL_BYTES, non-zero
-// length). A violation settles FAULTED with the matching error code, moves
-// zero bytes and issues zero external and zero local requests. The live
-// Context/arena generations are the placement's to check, so a stale
-// generation faults on the first local leg of the segment.
+// binding table (the live entry of the descriptor's OWN owner and
+// id+generation, direction permission, offset+bytes range with wrap-free
+// arithmetic, Frame-local range inside LOCAL_BYTES, non-zero length). A
+// violation settles FAULTED with the matching error code, moves zero bytes
+// and issues zero external and zero local requests. A descriptor whose
+// Context/arena generation is not the one its entry was installed under has
+// no live entry and faults here (ERR_BINDING); the installed placement is
+// still checked on the local leg, so a placement that moved after the
+// authorization faults on the first local leg of the segment.
 //
 // Cancel semantics (all marks settle through transfer_cancel_tracker):
 //   * cancel only marks CANCEL_REQUESTED; it never settles anything;
@@ -85,6 +88,34 @@
 // a cancel or a new start never clears it. A quiescent_reset while not
 // quiescent is refused (ERR_RESET) without clearing anything.
 //
+// Binding table (C041: owner-keyed, released per Task). An entry is
+// (id, generation) under the EXACT owner triple (ctx_slot, ctx_generation,
+// arena_generation) with its size and direction permissions, installed by
+// the launch of the Task that owns it:
+//   * access: AUTHORIZE accepts a descriptor only at the live entry whose
+//     owner triple equals the descriptor's own provenance. One Task never
+//     uses another Task's or another generation's entry or permissions, and
+//     two Contexts may each hold their own entry for one shared read-only
+//     view (independent permissions, independent release);
+//   * install: an EXACT re-presentation (every field equal to a live entry)
+//     is accepted as idempotent and changes nothing. The owner's live (id,
+//     generation) presented with another size or other permissions (wider
+//     OR narrower), and a replay of another Context generation of the same
+//     Context slot for a live (id, generation), are conflicts: bind_ready_o
+//     stays low and bind_conflict_o is high (fail closed; never merged,
+//     never widened). Anything else takes a free entry, or keeps
+//     bind_ready_o low while the table is full;
+//   * release: ONLY the endpoint's matched local RETIRE of exactly that
+//     owner (rel_valid_i, one cycle; by construction after that Task's
+//     drain) clears its entries, all of them at the next clock edge. A
+//     release naming no live entry changes nothing. A release whose owner
+//     still has a live record (a retire the drain did not precede) is
+//     refused whole and counted: no entry of that owner changes, so no
+//     retire can cut an in-flight transaction short or turn its
+//     authorization into a fault. A new install never evicts and nothing
+//     but rst_n otherwise clears the table, so a Context slot relaunches
+//     without any reset once its previous Task retired.
+//
 // The error-code space is shared with transfer_cancel_tracker.sv by value; see
 // CODE_* localparams there. Wire field widths are transport containers, not
 // frozen silicon widths.
@@ -110,6 +141,11 @@ module mfe_top
   input  logic        bind_valid_i,
   output logic        bind_ready_o,
   input  mfe_binding_t bind_i,
+
+  // per-Task binding release: the endpoint's matched, already-drained local
+  // RETIRE of exactly this owner (one cycle, consumed when offered)
+  input  logic                rel_valid_i,
+  input  mfe_binding_owner_t rel_i,
 
   // cancel request mark: CANCEL_REQUESTED only, never settles
   input  logic        cancel_valid_i,
@@ -152,7 +188,13 @@ module mfe_top
   output logic [63:0] local_retracted_o,
   output logic [63:0] tracker_terminals_o, tracker_stale_cancel_o, tracker_refused_o,
   output logic [3:0]  err_code_o,
-  output logic        invariant_error_o
+  output logic        invariant_error_o,
+  // binding table: live entries; the install presented this cycle conflicts
+  // with a live owner entry; entries released by a matched local retire;
+  // matched retires refused because the owner still had a live record
+  output logic [BINDINGS-1:0] bind_live_o,
+  output logic        bind_conflict_o,
+  output logic [63:0] bind_released_o, bind_release_refused_o
 );
   localparam int unsigned SW = (INFLIGHT <= 1) ? 1 : $clog2(INFLIGHT);
   localparam int unsigned BW = (BINDINGS <= 1) ? 1 : $clog2(BINDINGS);
@@ -179,10 +221,12 @@ module mfe_top
   logic [63:0] sent, rsps, acks, absorbed, stale_rsp;
   logic [63:0] local_sent, local_rsps, local_stale, local_fault, local_retracted;
 
-  // ---- binding table ----
+  // ---- binding table: one owner-keyed entry per (owner, id, generation) ----
   logic [BINDINGS-1:0] bind_live_gated;
   logic [31:0] bind_id [BINDINGS], bind_gen [BINDINGS], bind_size [BINDINGS];
+  logic [31:0] bind_ctx [BINDINGS], bind_cgen [BINDINGS], bind_arena [BINDINGS];
   logic bind_r [BINDINGS], bind_w [BINDINGS];
+  logic [63:0] bind_released, bind_refused;
 
   // ---- tracker wiring ----
   logic tk_alloc_ready;
@@ -198,8 +242,12 @@ module mfe_top
   // ---- selectors ----
   logic desc_have;
   logic [SW-1:0] desc_pick;
-  logic bind_free_have, bind_dup;
+  logic bind_free_have, bind_same, bind_conflict;
   logic [BW-1:0] bind_pick;
+  // per-Task release: entries of the retiring owner that clear at this edge
+  logic [BINDINGS-1:0] rel_clear;
+  logic rel_hit, rel_refused;
+  int rel_clear_n;
   logic seg_grant_have;
   logic [SW-1:0] seg_grant;
   logic req_have, term_have, rsp_match;
@@ -248,17 +296,31 @@ module mfe_top
       if (rstate[i] == S_FREE) engine_free_mask[i] = 1'b1;
   end
 
+  // Install decision against the live owner-keyed table (see the header): an
+  // exact re-presentation is idempotent, a conflicting or stale replay of a
+  // live owner entry is refused, anything else takes a free entry.
   always_comb begin
-    bind_free_have = 1'b0; bind_pick = '0; bind_dup = 1'b0;
+    bind_free_have = 1'b0; bind_pick = '0; bind_same = 1'b0; bind_conflict = 1'b0;
     for (int j = 0; j < BINDINGS; j++) begin
       if (!bind_live_gated[j] && !bind_free_have) begin
         bind_free_have = 1'b1; bind_pick = BW'(j);
       end
-      if (bind_live_gated[j] && bind_id[j] == bind_i.id && bind_gen[j] == bind_i.generation)
-        bind_dup = 1'b1;
+      if (bind_live_gated[j] && bind_id[j] == bind_i.id && bind_gen[j] == bind_i.generation &&
+          bind_ctx[j] == bind_i.ctx_slot) begin
+        if (bind_cgen[j] == bind_i.ctx_generation && bind_arena[j] == bind_i.arena_generation) begin
+          if (bind_size[j] == bind_i.size && bind_r[j] == bind_i.readable &&
+              bind_w[j] == bind_i.writable) bind_same = 1'b1;
+          else bind_conflict = 1'b1;
+        end else begin
+          // another Context generation of this slot: a dead Task's replay
+          bind_conflict = 1'b1;
+        end
+      end
     end
   end
-  assign bind_ready_o = rst_n && bind_free_have && !bind_dup;
+  assign bind_ready_o = rst_n && (bind_same || (bind_free_have && !bind_conflict));
+  assign bind_conflict_o = bind_valid_i && bind_conflict;
+  assign bind_live_o = bind_live_gated;
 
   // The wire transaction id is allocated when a record leaves S_SEGMENT; the
   // request presenters pick the OLDEST allocated id, so a request held without
@@ -407,13 +469,54 @@ module mfe_top
     end
   end
 
+  // Entry j belongs to owner `o`: the exact provenance triple.
+  function automatic logic bind_owner_is(input int j, input mfe_binding_owner_t o);
+    return bind_ctx[j] == o.ctx_slot && bind_cgen[j] == o.ctx_generation &&
+           bind_arena[j] == o.arena_generation;
+  endfunction
+
+  // Entry j is the one record `slot` names: its binding AND its provenance.
+  function automatic logic bind_entry_of(input int j, input int slot);
+    return bind_id[j] == r_bid[slot] && bind_gen[j] == r_bgen[slot] &&
+           bind_ctx[j] == r_ctx[slot] && bind_cgen[j] == r_cgen[slot] &&
+           bind_arena[j] == r_arena[slot];
+  endfunction
+
+  // A live record still carries owner `o`: that Task is not drained, so
+  // none of its entries may be released under it.
+  function automatic logic bind_owner_busy(input mfe_binding_owner_t o);
+    logic busy;
+    busy = 1'b0;
+    for (int i = 0; i < INFLIGHT; i++)
+      if (rstate[i] != S_FREE && r_ctx[i] == o.ctx_slot && r_cgen[i] == o.ctx_generation &&
+          r_arena[i] == o.arena_generation)
+        busy = 1'b1;
+    return busy;
+  endfunction
+
+  // The matched local retire of rel_i: every live entry of exactly that owner
+  // clears at this edge, or none of them does when the owner still has a live
+  // record (the retire is refused whole and counted).
+  always_comb begin
+    rel_hit = 1'b0;
+    for (int j = 0; j < BINDINGS; j++)
+      if (bind_live_gated[j] && bind_owner_is(j, rel_i)) rel_hit = 1'b1;
+    rel_refused = rel_hit && bind_owner_busy(rel_i);
+    rel_clear_n = 0;
+    for (int j = 0; j < BINDINGS; j++) begin
+      rel_clear[j] = rel_valid_i && !rel_refused && bind_live_gated[j] &&
+                     bind_owner_is(j, rel_i);
+      if (rel_clear[j]) rel_clear_n++;
+    end
+  end
+
   function automatic logic [3:0] auth_code(input int slot);
     logic [3:0] code;
     int bi;
     code = ERR_NONE;
     bi = -1;
     for (int j = 0; j < BINDINGS; j++)
-      if (bind_live_gated[j] && bind_id[j] == r_bid[slot] && bind_gen[j] == r_bgen[slot] && bi < 0)
+      if (bind_live_gated[j] && bind_entry_of(j, slot) && bi < 0)
         bi = j;
     if (bi < 0) code = ERR_BINDING;
     else begin
@@ -449,16 +552,29 @@ module mfe_top
       for (int j = 0; j < BINDINGS; j++) begin
         bind_live_gated[j] <= 1'b0; bind_id[j] <= 32'd0; bind_gen[j] <= 32'd0;
         bind_size[j] <= 32'd0; bind_r[j] <= 1'b0; bind_w[j] <= 1'b0;
+        bind_ctx[j] <= 32'd0; bind_cgen[j] <= 32'd0; bind_arena[j] <= 32'd0;
       end
+      bind_released <= 64'd0; bind_refused <= 64'd0;
     end else begin
-      if (bind_valid_i && bind_ready_o) begin
+      // A new entry is written only for a presentation that is not an exact
+      // re-presentation, and only into a free entry (never over a live one).
+      if (bind_valid_i && bind_ready_o && !bind_same) begin
         bind_live_gated[bind_pick] <= 1'b1;
         bind_id[bind_pick] <= bind_i.id;
         bind_gen[bind_pick] <= bind_i.generation;
         bind_size[bind_pick] <= bind_i.size;
+        bind_ctx[bind_pick] <= bind_i.ctx_slot;
+        bind_cgen[bind_pick] <= bind_i.ctx_generation;
+        bind_arena[bind_pick] <= bind_i.arena_generation;
         bind_r[bind_pick] <= bind_i.readable;
         bind_w[bind_pick] <= bind_i.writable;
       end
+      // Per-Task release on the matched local retire: each owner entry
+      // clears unless a live record still uses it; both are counted.
+      for (int j = 0; j < BINDINGS; j++)
+        if (rel_clear[j]) bind_live_gated[j] <= 1'b0;
+      if (rel_clear_n != 0) bind_released <= bind_released + 64'(rel_clear_n);
+      if (rel_valid_i && rel_refused) bind_refused <= bind_refused + 64'd1;
 
       if (desc_valid_i && desc_ready_o) begin
         rstate[desc_pick] <= S_PARSE;
@@ -724,6 +840,8 @@ module mfe_top
   assign local_stale_o = local_stale;
   assign local_fault_o = local_fault;
   assign local_retracted_o = local_retracted;
+  assign bind_released_o = bind_released;
+  assign bind_release_refused_o = bind_refused;
 
   transfer_cancel_tracker #(.ENTRIES(INFLIGHT)) u_tracker (
     .clk, .rst_n,
@@ -786,6 +904,15 @@ module mfe_top
           local_req_o.length > 32'(LINE_BYTES) || local_req_o.local_offset > 32'(LOCAL_BYTES) ||
           local_req_o.length > 32'(LOCAL_BYTES) - local_req_o.local_offset))
         $error("C032_ASSERT mfe_top local request escapes the Frame-local window");
+      // Owner-keyed binding table: at most one live entry per (owner, id,
+      // generation); an exact re-presentation writes nothing and a
+      // conflicting or stale replay is refused, never duplicated.
+      for (int j = 0; j < BINDINGS; j++)
+        for (int k = j + 1; k < BINDINGS; k++)
+          if (bind_live_gated[j] && bind_live_gated[k] && bind_id[j] == bind_id[k] &&
+              bind_gen[j] == bind_gen[k] && bind_ctx[j] == bind_ctx[k] &&
+              bind_cgen[j] == bind_cgen[k] && bind_arena[j] == bind_arena[k])
+            $error("C032_ASSERT mfe_top duplicate live binding owner key");
     end
   end
 endmodule

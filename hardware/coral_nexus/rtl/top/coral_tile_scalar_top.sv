@@ -77,6 +77,10 @@ module coral_tile_scalar_top
   output logic         program_handle_valid_o,
   output logic [63:0]  program_handle_o64,
 
+`ifdef VERILATOR
+  // Test-only T-09 response latency. Zero is a combinational passthrough.
+  input logic [31:0] t09_hold_load_cycles_i,
+`endif
   // ---- native retirement stream: 16 slots x 512 bits (16 LE u32 words) ----
   output logic [15:0]    retire_valid_o,
   output logic [8191:0]  retire_records_o
@@ -210,6 +214,10 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT*16-1:0] core_cancel_gen, core_park_gen;
   logic [CONTEXT_COUNT-1:0] core_park;
   logic [CONTEXT_COUNT*16-1:0] core_per_ctx_gen;
+  logic [CONTEXT_COUNT*64-1:0] core_drained_generation;
+  for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_drain_generation
+    assign core_drained_generation[c*64 +: 64] = {48'd0, core_per_ctx_gen[c*16 +: 16]};
+  end
   logic [CONTEXT_COUNT-1:0] core_backend_drained, core_tile_quiescent_x;
   logic [CONTEXT_COUNT-1:0] core_task_stop_valid, core_task_retired, core_exec_drained;
   logic [CONTEXT_COUNT*64-1:0] core_task_stop_owner;
@@ -534,6 +542,10 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0] ep_phase_req_ready;
   logic [CONTEXT_COUNT-1:0] ep_ctx_accepted, ep_ctx_cancelled, ep_ctx_executable, ep_ctx_final;
   c033_event_pkg::owner_t [CONTEXT_COUNT-1:0] ep_ctx_owner;
+  // physical retirement fact of the control endpoint (C041): one pulse per
+  // matched, already-drained local RETIRE, with that Task's exact generations
+  logic        ep_ctx_retired;
+  logic [63:0] ep_retired_slot, ep_retired_generation, ep_retired_arena;
   logic [CONTEXT_COUNT-1:0] ep_launch_closed, ep_place_valid;
   logic [CONTEXT_COUNT*EP_DESC_SLOTS*EP_DESC_W-1:0] ep_launch_desc_flat;
   logic [CONTEXT_COUNT*BIND_ID_W*64-1:0] ep_launch_program_flat;
@@ -608,7 +620,7 @@ module coral_tile_scalar_top
     .task_ret_valid_i(hx_ret_valid), .task_ret_owner_i(hx_ret_owner),
     .task_ret_ready_o(ep_stop_ready), .task_ret_reject_o(ep_stop_reject),
     .backend_drained_i(core_backend_drained),
-    .backend_drained_generation_i({CONTEXT_COUNT*64{1'b0}}),
+    .backend_drained_generation_i(core_drained_generation),
     .launch_pending_i(core_pending_launch),
     .w6_idle_i(~core_wait_busy), .w4_old_inflight_i(~no_old_inflight),
     // polarity: the endpoint port counts outstanding old-epoch memory work
@@ -660,6 +672,10 @@ module coral_tile_scalar_top
     .ctx_final_committed_o(ep_ctx_final), .ctx_accepted_o(ep_ctx_accepted),
     .ctx_executable_o(ep_ctx_executable), .ctx_cancelled_o(ep_ctx_cancelled),
     .ctx_owner_o(ep_ctx_owner),
+    .ctx_retired_o(ep_ctx_retired),
+    .ctx_retired_slot_o(ep_retired_slot),
+    .ctx_retired_generation_o(ep_retired_generation),
+    .ctx_retired_arena_o(ep_retired_arena),
     .ticket_live_o(), .pool_version_o(), .proto_error_o(ep_proto_err),
     .proto_error_tix_o(), .silent_drop_o(ep_silent_drop), .owner_error_o(ep_owner_err),
     .ledger_busy_o(), .report_fire_o(), .report_kind_o(), .report_version_o(),
@@ -870,6 +886,32 @@ module coral_tile_scalar_top
   cache_request_t  cache_req [CONTEXT_COUNT];
   cache_response_t cache_rsp [CONTEXT_COUNT];
 
+`ifdef VERILATOR
+  logic t09_take, t09_busy, t09_done, t09_deliver;
+  logic [31:0] t09_remaining;
+  c031_lsu_pkg::completion_t t09_saved;
+  assign t09_take = rst_n && t09_hold_load_cycles_i != 0 && !t09_done && !t09_busy &&
+                    lsu_rsp_valid[0] && !lsu_rsp[0].write &&
+                    lsu_rsp[0].final_state == c031_lsu_pkg::COMPLETED;
+  assign t09_deliver = t09_busy && smem_rsp_valid[0] && smem_rsp_ready[0];
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      t09_busy <= 1'b0;
+      t09_done <= 1'b0;
+      t09_remaining <= '0;
+      t09_saved <= '0;
+    end else if (t09_take) begin
+      // The LSU completes its real handshake now. Keep the unmodified response in this
+      // one-entry delay slot; the Core must not see its writeback until the release edge.
+      t09_saved <= lsu_rsp[0];
+      t09_busy <= 1'b1;
+      t09_remaining <= t09_hold_load_cycles_i - 1;
+    end else if (t09_deliver) begin
+      t09_busy <= 1'b0;
+      t09_done <= 1'b1;
+    end else if (t09_busy && t09_remaining != 0) t09_remaining <= t09_remaining - 1;
+  end
+`endif
   // core req -> lsu req adaptation
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_smem
     assign lsu_req_valid[c] = smem_req_valid[c];
@@ -891,19 +933,31 @@ module coral_tile_scalar_top
       float_reg: smem_req_flt[c],
       fence: smem_req_fence[c]
     };
-    assign smem_rsp_valid[c] = lsu_rsp_valid[c];
-    assign lsu_rsp_ready[c] = smem_rsp_ready[c];
-    assign smem_rsp_owner_slot[c*32 +: 32] = lsu_rsp[c].owner.ctx_slot;
-    assign smem_rsp_owner_gen[c*16 +: 16]  = lsu_rsp[c].owner.ctx_generation;
-    assign smem_rsp_owner_seq[c*32 +: 32]  = lsu_rsp[c].owner.owner_op_seq;
-    assign smem_rsp_owner_subop[c*8 +: 8]  = lsu_rsp[c].owner.subop_id;
-    assign smem_rsp_pc[c*32 +: 32]   = lsu_rsp[c].pc;
-    assign smem_rsp_data[c*32 +: 32] = lsu_rsp[c].data;
-    assign smem_rsp_rd[c*5 +: 5]     = lsu_rsp[c].rd;
-    assign smem_rsp_write[c]         = lsu_rsp[c].write;
-    assign smem_rsp_flt[c]           = lsu_rsp[c].float_reg;
-    assign smem_rsp_final[c*2 +: 2]  = lsu_rsp[c].final_state;
-    assign smem_rsp_err[c*4 +: 4]    = lsu_rsp[c].error;
+    c031_lsu_pkg::completion_t delivered;
+`ifdef VERILATOR
+    if (c == 0) begin : g_t09_delay
+      assign smem_rsp_valid[c] = t09_busy ? t09_remaining == 0 : lsu_rsp_valid[c] && !t09_take;
+      assign lsu_rsp_ready[c] = !t09_busy && (t09_take || smem_rsp_ready[c]);
+      assign delivered = t09_busy ? t09_saved : lsu_rsp[c];
+    end else begin : g_normal_response
+`endif
+      assign smem_rsp_valid[c] = lsu_rsp_valid[c];
+      assign lsu_rsp_ready[c] = smem_rsp_ready[c];
+      assign delivered = lsu_rsp[c];
+`ifdef VERILATOR
+    end
+`endif
+    assign smem_rsp_owner_slot[c*32 +: 32] = delivered.owner.ctx_slot;
+    assign smem_rsp_owner_gen[c*16 +: 16]  = delivered.owner.ctx_generation;
+    assign smem_rsp_owner_seq[c*32 +: 32]  = delivered.owner.owner_op_seq;
+    assign smem_rsp_owner_subop[c*8 +: 8]  = delivered.owner.subop_id;
+    assign smem_rsp_pc[c*32 +: 32]   = delivered.pc;
+    assign smem_rsp_data[c*32 +: 32] = delivered.data;
+    assign smem_rsp_rd[c*5 +: 5]     = delivered.rd;
+    assign smem_rsp_write[c]         = delivered.write;
+    assign smem_rsp_flt[c]           = delivered.float_reg;
+    assign smem_rsp_final[c*2 +: 2]  = delivered.final_state;
+    assign smem_rsp_err[c*4 +: 4]    = delivered.error;
   end
 
   lsu_mslot #(
@@ -1102,6 +1156,16 @@ module coral_tile_scalar_top
   // ==================================================================
   logic         mfe_bind_valid, mfe_bind_ready;
   mfe_binding_t mfe_bind;
+  // The endpoint's matched RETIRE releases exactly that Task's mfe_top
+  // binding entries: the same 32-bit provenance the Task's descriptors carry
+  // (its Context slot and generation, its Arena generation), so an entry is
+  // released only by the Task that installed it, after that Task's drain.
+  mfe_binding_owner_t mfe_rel;
+  always_comb begin
+    mfe_rel = '{ctx_slot: ep_retired_slot[31:0],
+                ctx_generation: ep_retired_generation[31:0],
+                arena_generation: ep_retired_arena[31:0]};
+  end
   logic         mfe_term_valid, mfe_term_ready;
   mfe_terminal_t mfe_term;
   logic         mfe_mem_req_valid, mfe_mem_req_ready, mfe_mem_rsp_valid, mfe_mem_rsp_ready;
@@ -1116,6 +1180,7 @@ module coral_tile_scalar_top
 
   logic [$clog2(MFE_INFLIGHT+1)-1:0] mfe_outstanding;
   logic mfe_inv_err;
+  logic mfe_bind_conflict;  // the launch's binding install conflicts with a live owner entry
   logic core_tile_freeze;
   logic core_issue_ctx;
   mfe_top #(
@@ -1125,6 +1190,7 @@ module coral_tile_scalar_top
     .desc_valid_i(hx_mfe_desc_valid), .desc_ready_o(hx_mfe_desc_ready),
     .desc_i(hx_mfe_desc),
     .bind_valid_i(mfe_bind_valid), .bind_ready_o(mfe_bind_ready), .bind_i(mfe_bind),
+    .rel_valid_i(ep_ctx_retired), .rel_i(mfe_rel),
     .cancel_valid_i(1'b0), .cancel_txn_i(32'd0),
     .isolation_failed_i(1'b0), .quiescent_reset_i(1'b0), .poisoned_o(mfe_poisoned),
     .term_valid_o(mfe_term_valid), .term_ready_i(mfe_term_ready), .term_o(mfe_term),
@@ -1139,6 +1205,7 @@ module coral_tile_scalar_top
     .local_rsp_valid_i(mfe_lrsp_valid), .local_rsp_ready_o(mfe_lrsp_ready),
     .local_rsp_i(mfe_lrsp),
     .outstanding_o(mfe_outstanding), .sent_o(), .rsps_o(), .acks_o(), .absorbed_o(), .stale_rsp_o(),
+    .bind_live_o(), .bind_conflict_o(mfe_bind_conflict), .bind_released_o(), .bind_release_refused_o(),
     .local_sent_o(), .local_rsps_o(), .local_stale_o(), .local_fault_o(), .local_retracted_o(),
     .tracker_terminals_o(), .tracker_stale_cancel_o(), .tracker_refused_o(),
     .err_code_o(), .invariant_error_o(mfe_inv_err)
@@ -1319,6 +1386,8 @@ module coral_tile_scalar_top
     .SLOT_BYTES(SLOT_BYTES), .TILE_ID(TILE_ID)
   ) u_launch (
     .clk, .rst_n,
+    .core_backend_drained_i(core_backend_drained),
+    .core_ctx_generation_flat_i(core_per_ctx_gen),
     .ep_ctx_accepted_i(ep_ctx_accepted), .ep_ctx_cancelled_i(ep_ctx_cancelled),
     .ep_launch_closed_i(ep_launch_closed), .ep_ctx_owner_i(ep_ctx_owner),
     .ep_launch_desc_flat_i(ep_launch_desc_flat),
@@ -1568,7 +1637,10 @@ module coral_tile_scalar_top
       // architectural/engine faults go through first_fault_latch above and
       // reach Group as FAULT_REPORT, never as a fatal conversion.
       if ((fatal_q == 32'd0) && ep_proto_err) fatal_q <= 32'd1;
-      if ((fatal_q == 32'd0) && lc_inv_err)   fatal_q <= 32'd2;
+      // code 2 is a launch-setup invariant: launch_ctl's own, or the MFE
+      // binding table refusing the launch's install (a conflicting or stale
+      // replay; otherwise the launch would stall in LS_BIND silently).
+      if ((fatal_q == 32'd0) && (lc_inv_err || mfe_bind_conflict)) fatal_q <= 32'd2;
       if ((fatal_q == 32'd0) && mb_inv_err)   fatal_q <= 32'd4;
       if ((fatal_q == 32'd0) && cp_inv_err)   fatal_q <= 32'd5;
       if ((fatal_q == 32'd0) && mfe_inv_err)  fatal_q <= 32'd6;
@@ -1582,6 +1654,10 @@ module coral_tile_scalar_top
                        ep_inv_alloc[63:0], ep_inv_gen[63:0]};
 
 `ifndef SYNTHESIS
+`ifdef VERILATOR
+  `include "c041_probe_inc.svh"
+`endif
+
   // tile-level composition invariants
   always_ff @(posedge clk) begin
     if (rst_n && CONTEXT_COUNT * RETIRE_LANES > 16) begin

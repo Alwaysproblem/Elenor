@@ -39,9 +39,13 @@
 //   * local port: request stable under withheld acceptance, adapter response
 //     stable while its consumption is held, stale responses (never issued,
 //     duplicate) counted and never applied, one response per accepted request;
-//   * stale Context/arena generation faults on the local leg without a bank
-//     side effect; never-written local bytes are uninitialized for the scalar
-//     LSU and for an MFE outbound read until the scalar LSU writes them;
+//   * a descriptor whose Context/arena generation is not its entry's owner
+//     authorizes nothing (zero requests); a placement that moved under a live
+//     entry still faults on the local leg without a bank side effect; the
+//     previous Task's matched retire releases its entries and the relaunched
+//     generation installs its own and moves real bytes without any reset;
+//   * never-written local bytes are uninitialized for the scalar LSU and for
+//     an MFE outbound read until the scalar LSU writes them;
 //   * bank contention: an MFE write accepted behind scalar stores to the same
 //     bank completes with both byte ranges intact while the other Context
 //     runs; at C1 the contender is the MFE's own Context;
@@ -94,6 +98,15 @@ module tb_mfe_top;
   mfe_desc_t desc;
   logic bind_valid = 0, bind_ready;
   mfe_binding_t bindin;
+
+  // owner-keyed binding table: the per-Task release pulse (the endpoint's
+  // matched RETIRE) and the table's observability
+  localparam int unsigned TABLE = 4;  // mfe_top BINDINGS
+  logic rel_valid = 0;
+  mfe_binding_owner_t rel_owner;
+  logic [TABLE-1:0] bind_live;
+  logic bind_conflict;
+  logic [63:0] bind_released, bind_refused;
   logic cancel_valid = 0;
   logic [31:0] cancel_txn = 0;
   logic isolation_failed = 0, quiescent_reset = 0, poisoned;
@@ -129,10 +142,11 @@ module tb_mfe_top;
   assign lrsp = inject_valid ? inject_rsp : port_rsp;
   assign port_rsp_ready = lrsp_ready && !rsp_hold && !inject_valid;
 
-  mfe_top #(.LOCAL_BYTES(FRAME_BYTES)) dut (
+  mfe_top #(.LOCAL_BYTES(FRAME_BYTES), .BINDINGS(TABLE)) dut (
     .clk, .rst_n,
     .desc_valid_i(desc_valid), .desc_ready_o(desc_ready), .desc_i(desc),
     .bind_valid_i(bind_valid), .bind_ready_o(bind_ready), .bind_i(bindin),
+    .rel_valid_i(rel_valid), .rel_i(rel_owner),
     .cancel_valid_i(cancel_valid), .cancel_txn_i(cancel_txn),
     .isolation_failed_i(isolation_failed), .quiescent_reset_i(quiescent_reset),
     .poisoned_o(poisoned),
@@ -149,6 +163,8 @@ module tb_mfe_top;
     .local_fault_o(lfault_c), .local_retracted_o(lretr_c),
     .tracker_terminals_o(trk_terminals), .tracker_stale_cancel_o(trk_stale_cancel),
     .tracker_refused_o(trk_refused),
+    .bind_live_o(bind_live), .bind_conflict_o(bind_conflict),
+    .bind_released_o(bind_released), .bind_release_refused_o(bind_refused),
     .err_code_o(dut_err), .invariant_error_o(dut_inv)
   );
 
@@ -707,10 +723,17 @@ module tb_mfe_top;
     end
   endtask
 
+  // One owner-keyed install (default owner: the live placement's triple). An
+  // exact re-presentation is accepted as idempotent.
   task automatic install(input int bid, input int gen, input int size,
-                         input logic r, input logic w);
+                         input logic r, input logic w,
+                         input logic [31:0] ctx = MFE_CTX,
+                         input logic [31:0] cgen = 32'(LIVE_CGEN),
+                         input logic [31:0] arena = 32'(LIVE_ARENA));
     @(negedge clk);
-    bindin = '{id: 32'(bid), generation: 32'(gen), size: 32'(size), readable: r, writable: w};
+    bindin = '{id: 32'(bid), generation: 32'(gen), size: 32'(size),
+               ctx_slot: ctx, ctx_generation: cgen, arena_generation: arena,
+               readable: r, writable: w};
     bind_valid = 1;
     begin : acc
       int bound;
@@ -721,6 +744,17 @@ module tb_mfe_top;
     end
     @(posedge clk);
     @(negedge clk); bind_valid = 0;
+  endtask
+
+  // The matched local retire of one owner: the endpoint's one-cycle pulse.
+  task automatic retire(input logic [31:0] ctx, input logic [31:0] cgen,
+                         input logic [31:0] arena);
+    @(negedge clk);
+    rel_owner = '{ctx_slot: ctx, ctx_generation: cgen, arena_generation: arena};
+    rel_valid = 1;
+    @(posedge clk);
+    @(negedge clk); rel_valid = 0;
+    #1;
   endtask
 
   task automatic issue_prov(input int t, input logic [1:0] srck, input logic [1:0] dstk,
@@ -882,6 +916,10 @@ module tb_mfe_top;
     install(17, 1, 4096, 1, 0);  // peer c032_src:   read-only source
     install(18, 1, 4096, 1, 1);  // peer c032_dst:   read-write destination
     install(17, 2, 4096, 1, 0);  // peer c032_gen2:  alternate generation
+    // An exact re-presentation is idempotent: accepted, the table is unchanged.
+    install(18, 1, 4096, 1, 1);
+    require(bind_live == 4'b0111 && bind_released == 64'd0,
+            "an exact re-presentation adds no entry");
 
     // Real bytes both directions: external read -> real local write -> LSU
     // readback; LSU-visible local bytes -> real local read -> external write
@@ -1307,42 +1345,76 @@ module tb_mfe_top;
     require(outstanding == 0 && lstale_c == 64'd2, "both stale responses were consumed as stale");
     require_local_seed(800, 64, 2496, 0, "a duplicate stale response overwrote nothing");
 
-    // ---- stale Context / arena generation: the installed placement decides
-    // on the local leg, before any bank side effect ----
-    baseline = sent; lf0 = lfault_c;
+    // ---- stale Context / arena generation against the real byte path ----
+    // The owner-keyed table refuses a descriptor whose provenance owns no
+    // entry before any leg; an entry whose owner generation the installed
+    // placement no longer holds still authorizes, and the REAL local leg
+    // then judges the placement (two independent layers).
+    baseline = sent; lf0 = lfault_c; ls0 = lsent_c;
     issue_prov(134, KIND_LOCAL, KIND_EXT, 18, 1, 2816, 896, 64, 32'd7, 32'd99,
                MFE_FAULTED, ERR_BINDING);
     await_term(134); drain();
-    require(sent == baseline && lfault_c == lf0 + 64'd1,
-            "a stale Context generation faults on the local leg with zero external requests");
-    issue_prov(135, KIND_EXT, KIND_LOCAL, 17, 1, 2176, 960, 64, 32'd7, 32'd99,
-               MFE_FAULTED, ERR_BINDING);
-    await_term(135); drain();
-    require(sent == baseline + 1 && lfault_c == lf0 + 64'd2,
-            "an inbound read with a stale Context generation closes its wire leg and faults locally");
-    require_local_unwritten(960, 64, "a refused local write stored nothing");
-    baseline = sent;
+    require(sent == baseline && lsent_c == ls0 && lfault_c == lf0,
+            "a stale Context generation owns no entry: zero external and zero local requests");
     issue_prov(136, KIND_LOCAL, KIND_EXT, 18, 1, 2880, 128, 64, 32'd1, 32'd98,
                MFE_FAULTED, ERR_BINDING);
     await_term(136); drain();
-    require(sent == baseline && lfault_c == lf0 + 64'd3,
-            "a stale arena generation faults with zero external requests");
-    // A new live Context generation makes the previous one stale.
+    require(sent == baseline && lsent_c == ls0 && lfault_c == lf0,
+            "a stale arena generation owns no entry: zero requests");
+    // The placement moves to generation 2 while the generation-1 entries
+    // are live: the descriptor still names its entry, so AUTHORIZE passes and
+    // the REAL local leg judges the placement (one local placement fault).
     place(64'd2, LIVE_ARENA);
     issue(137, KIND_LOCAL, KIND_EXT, 18, 1, 2944, 128, 64, MFE_FAULTED, ERR_BINDING);
     await_term(137); drain();
-    require(sent == baseline && lfault_c == lf0 + 64'd4,
-            "the previous Context generation is stale once the placement moved");
+    require(sent == baseline && lsent_c == ls0 + 64'd1 && lfault_c == lf0 + 64'd1,
+            "the previous Context generation is stale on the local leg once the placement moved");
+    // The previous Task's matched local retire releases exactly its three
+    // generation-1 entries without any reset.
+    retire(MFE_CTX, 32'(LIVE_CGEN), 32'(LIVE_ARENA));
+    require(bind_live == '0 && bind_released == 64'd3 && bind_refused == 64'd0,
+            "a matched retire released exactly the previous owner's three entries");
+    // The relaunched generation installs its entry while the placement is
+    // brought back to generation 1: the table authorizes the inbound read,
+    // the wire leg completes, and the local write is refused by the
+    // placement; the wire obligation still closes, FAULTED.
+    install(17, 1, 4096, 1, 0, MFE_CTX, 32'd2, 32'(LIVE_ARENA));
+    require(bind_live == 4'b0001, "the relaunched owner's entry took the lowest place");
+    place(LIVE_CGEN, LIVE_ARENA);
+    issue_prov(135, KIND_EXT, KIND_LOCAL, 17, 1, 2176, 960, 64, 32'd2, 32'd99,
+               MFE_FAULTED, ERR_BINDING);
+    await_term(135); drain();
+    require(sent == baseline + 1 && lsent_c == ls0 + 64'd2 && lfault_c == lf0 + 64'd2,
+            "an inbound read of a generation the placement does not hold closes its wire leg and faults locally");
+    require_local_unwritten(960, 64, "a refused local write stored nothing");
+    // The placement moves to generation 2: binding 18 has no generation-2
+    // entry, so the relaunched generation cannot use the previous Task's.
+    place(64'd2, LIVE_ARENA);
+    issue_prov(139, KIND_LOCAL, KIND_EXT, 18, 1, 3008, 128, 64, 32'd2, 32'd99,
+               MFE_FAULTED, ERR_BINDING);
+    await_term(139); drain();
+    require(sent == baseline + 1 && lsent_c == ls0 + 64'd2 && lfault_c == lf0 + 64'd2,
+            "a relaunched generation cannot use the previous Task's entries");
+    // The relaunch completes its entries and real bytes move again.
+    install(18, 1, 4096, 1, 1, MFE_CTX, 32'd2, 32'(LIVE_ARENA));
     issue_prov(138, KIND_LOCAL, KIND_EXT, 18, 1, 3008, 128, 64, 32'd2, 32'd99,
                MFE_COMPLETED, ERR_NONE);
     await_term(138); drain();
+    require(sent == baseline + 2, "the relaunched Task's entry moves real bytes");
+    retire(MFE_CTX, 32'd2, 32'(LIVE_ARENA));
+    require(bind_live == '0 && bind_released == 64'd5,
+            "the generation-2 owner's two entries were released with it");
+    // Back to the generation-1 placement and entries for the rest of the bench.
     place(LIVE_CGEN, LIVE_ARENA);
+    install(17, 1, 4096, 1, 0);
+    install(18, 1, 4096, 1, 1);
+    install(17, 2, 4096, 1, 0);
 
     // ---- never-written Frame bytes: uninitialized for an MFE outbound read
     // until the scalar LSU writes them ----
     issue(150, KIND_LOCAL, KIND_EXT, 18, 1, 3072, 968, 8, MFE_FAULTED, ERR_UNINITIALIZED);
     await_term(150); drain();
-    require(sent == baseline + 1 && lfault_c == lf0 + 64'd5,
+    require(sent == baseline + 2 && lfault_c == lf0 + 64'd3,
             "an outbound read of never-written bytes faults with zero external requests");
     for (k = 0; k < 2; k++) lsu_store(0, 968 + 4 * k, stored_word(968 + 4 * k));
     lsu_capture = 1; lsu_wire = 0;
@@ -1374,6 +1446,8 @@ module tb_mfe_top;
       require_local_word(PEER, 128, seed_word(2816, 0),
                          "another Context's scalar load sees the same shared bytes");
 
+    // the last owner's matched retire closes the table
+    retire(MFE_CTX, 32'(LIVE_CGEN), 32'(LIVE_ARENA));
     // Ledger closure.
     drain();
     n = 0;
@@ -1387,14 +1461,17 @@ module tb_mfe_top;
       if (issued[t]) require(term_count[t] == 1, "exactly one terminal per issued txn");
     // Shared-L1 closure: every leg accounted for and every reference released.
     require(lsent_c == lrsps_c - lstale_c, "one response per accepted local request");
-    require(lstale_c == 64'd2 && lretr_c == 64'd2 && lfault_c == 64'd5,
+    require(lstale_c == 64'd2 && lretr_c == 64'd2 && lfault_c == 64'd3,
             "stale, retracted and faulted local legs are counted exactly");
     require(port_acc == port_term && port_term == lsent_c,
             "the adapter closed every local request the engine issued");
-    require(port_fault == lfault_c && port_stale == 64'd4,
-            "the engine and the adapter agree on five faults, four of them placement faults");
+    require(port_fault == lfault_c && port_stale == 64'd2,
+            "the engine and the adapter agree on three faults, two of them placement faults");
     require(spm_acc[0] == lsent_c - port_stale,
             "every local request reached the bank except the placement faults");
+    require(bind_live == '0 && bind_released == 64'd8 && bind_refused == 64'd0 &&
+            !bind_conflict,
+            "every installed entry was released by its owner's retire, none refused");
     require(lsu_accepted[0] == lsu_terminal[0] && lsu_outstanding[0] == 0 &&
             lsu_stale[0] == 64'd0, "scalar LSU ledger closed");
     require(lsu_accepted[PEER] == lsu_terminal[PEER] && lsu_outstanding[PEER] == 0 &&
@@ -1408,6 +1485,7 @@ module tb_mfe_top;
              CONTEXT_COUNT, checks, sent, acked, absorbed_c);
     $display("C032_LOCAL sent=%0d rsps=%0d stale=%0d fault=%0d retracted=%0d wire_acked=%0d",
              lsent_c, lrsps_c, lstale_c, lfault_c, lretr_c, n);
+    $display("C032_BIND released=%0d refused=%0d live=%0d", bind_released, bind_refused, bind_live);
     $fclose(request_file); $fclose(response_file); $finish;
   end
 

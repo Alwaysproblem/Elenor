@@ -19,10 +19,14 @@
 //   * per-Context round robin on the shared bank port, bank contention and
 //     backpressure (LSU completions held while the MFE proceeds; a held
 //     adapter response is stable and blocks a new request);
-//   * stale Context/arena generation and an out-of-range Context slot fault
-//     with no bank side effect, as do byte-range and bank-partition faults;
-//     a read of never-written bytes is SPM_STS_UNINITIALIZED with no data and
-//     moves zero external bytes;
+//   * two Contexts hold independent owner entries for one shared read-only
+//     view (the table is exactly full at C2) and one Context's matched retire
+//     releases only its own entries;
+//   * a stale Context/arena generation owns no entry and is refused before
+//     any leg; an out-of-range Context slot and byte-range and bank-partition
+//     faults come from the real adapter with no bank side effect; a read of
+//     never-written bytes is SPM_STS_UNINITIALIZED with no data and moves
+//     zero external bytes;
 //   * cancellation with an accepted local write or read and a late external
 //     response: every accepted local request runs to its real release, each
 //     transaction gets exactly one terminal and no external write follows
@@ -44,6 +48,7 @@ module tb_c040d_shared_l1
   import c032_mfe_pkg::MFE_FAULTED;
   import c032_mfe_pkg::mfe_desc_t;
   import c032_mfe_pkg::mfe_binding_t;
+  import c032_mfe_pkg::mfe_binding_owner_t;
   import c032_mfe_pkg::mfe_mem_req_t;
   import c032_mfe_pkg::mfe_mem_rsp_t;
   import c032_mfe_pkg::mfe_term_ack_t;
@@ -179,6 +184,13 @@ module tb_c040d_shared_l1
   mfe_desc_t desc;
   logic bind_valid, bind_ready;
   mfe_binding_t bindin;
+  // owner-keyed binding table: the per-Task release pulse (the endpoint's
+  // matched RETIRE) and the table's observability
+  logic rel_valid = 0;
+  mfe_binding_owner_t rel_owner;
+  logic [3:0] bind_live;
+  logic bind_conflict;
+  logic [63:0] bind_released, bind_refused;
   logic mfe_cancel_valid = 0;
   logic [31:0] mfe_cancel_txn = 0;
   logic poisoned;
@@ -308,6 +320,7 @@ module tb_c040d_shared_l1
     .clk, .rst_n,
     .desc_valid_i(desc_valid), .desc_ready_o(desc_ready), .desc_i(desc),
     .bind_valid_i(bind_valid), .bind_ready_o(bind_ready), .bind_i(bindin),
+    .rel_valid_i(rel_valid), .rel_i(rel_owner),
     .cancel_valid_i(mfe_cancel_valid), .cancel_txn_i(mfe_cancel_txn),
     .isolation_failed_i(1'b0), .quiescent_reset_i(1'b0), .poisoned_o(poisoned),
     .term_valid_o(term_valid), .term_ready_i(term_ready), .term_o(term),
@@ -325,6 +338,8 @@ module tb_c040d_shared_l1
     .local_fault_o(local_fault_c), .local_retracted_o(local_retracted_c),
     .tracker_terminals_o(trk_terminals), .tracker_stale_cancel_o(trk_stale_cancel),
     .tracker_refused_o(trk_refused),
+    .bind_live_o(bind_live), .bind_conflict_o(bind_conflict),
+    .bind_released_o(bind_released), .bind_release_refused_o(bind_refused),
     .err_code_o(dut_err), .invariant_error_o(dut_inv)
   );
 
@@ -596,9 +611,15 @@ module tb_c040d_shared_l1
   endtask
 
   // ------------------------------------------------------------ MFE tasks
-  task automatic mfe_bind(input int bid, input int gen, input int size, input logic r, input logic w);
+  // One owner-keyed install: the entry authorizes (bid, gen) only for the
+  // descriptors of owner (ctx, cgen, agen), by default Context 0's placement.
+  task automatic mfe_bind(input int bid, input int gen, input int size, input logic r, input logic w,
+                          input int ctx = 0, input logic [31:0] cgen = 32'(CTX_GEN),
+                          input logic [31:0] agen = ARENA);
     @(negedge clk);
-    bindin = '{id:32'(bid), generation:32'(gen), size:32'(size), readable:r, writable:w};
+    bindin = '{id:32'(bid), generation:32'(gen), size:32'(size),
+               ctx_slot:32'(ctx), ctx_generation:cgen, arena_generation:agen,
+               readable:r, writable:w};
     bind_valid = 1;
     begin : acc
       int bound;
@@ -609,6 +630,16 @@ module tb_c040d_shared_l1
     end
     @(posedge clk);
     @(negedge clk); bind_valid = 0;
+  endtask
+
+  // The matched local retire of one owner: the endpoint's one-cycle pulse.
+  task automatic mfe_release(input int ctx, input logic [31:0] cgen, input logic [31:0] agen);
+    @(negedge clk);
+    rel_owner = '{ctx_slot: 32'(ctx), ctx_generation: cgen, arena_generation: agen};
+    rel_valid = 1;
+    @(posedge clk);
+    @(negedge clk); rel_valid = 0;
+    #1;
   endtask
 
   // cls: 0 must complete; 1 complete or isolated; 2 must fault; 3 must isolate.
@@ -808,6 +839,7 @@ module tb_c040d_shared_l1
 
   initial begin : run
     int sbase, tbase, wbase, st0, lb;
+    logic [63:0] snt, lnt;
     logic [3:0] st;
     logic [2:0] code;
     logic [LINE_BYTES*8-1:0] rd;
@@ -1051,6 +1083,12 @@ module tb_c040d_shared_l1
     if (CONTEXT_COUNT == 2) begin
       // ===== concurrent Contexts: one bank, separate placements ==========
       frame_install(32'(PEER), 64'(CTX_GEN), 64'(ARENA), FRAME_BYTES, STRIPE, frame_base(PEER));
+      // The peer Context holds its OWN entries for the same shared read-only
+      // source and the destination under its own owner key: with two Contexts
+      // x two bindings the four-entry table is exactly full (capacity).
+      mfe_bind(SRC, 1, 4096, 1'b1, 1'b0, PEER);
+      mfe_bind(DST, 1, 4096, 1'b1, 1'b1, PEER);
+      require(bind_live == 4'b1111, "two Contexts share one view through independent entries");
       sbase = int'(spm_accepted[PEER]);
       mfe_issue(110, 1'b1, SRC, 1, 1024, 16, 64, PEER, 2'd0);
       lsu_do(0, 220, 1'b1, W_SPM + 16, 32'h0C0C_0C0C, 32'd0);  // Context 0 store, same bank
@@ -1098,6 +1136,11 @@ module tb_c040d_shared_l1
       require(!seen[0][250], "Context 0 still waits for its withheld external response");
       deliver_l2 = 1'b1;
       lsu_await(0, 250); close_all;
+      // The peer Task's matched retire releases exactly the peer's two
+      // entries; Context 0's entries stay live (independent release).
+      mfe_release(PEER, 32'(CTX_GEN), ARENA);
+      require(bind_live == 4'b0011 && bind_released == 64'd2 && bind_refused == 64'd0,
+              "a retire released exactly its own Context's entries");
     end
 
     // ========== cancel with an ACCEPTED local write ======================
@@ -1166,15 +1209,21 @@ module tb_c040d_shared_l1
             "an uninitialized local read faults with zero external writes");
 
     // ========== stale generations through the real engine ================
-    sbase = int'(spm_accepted[0]);
+    // The owner-keyed table refuses them at AUTHORIZE (ERR_BINDING, by value
+    // SPM_STS_PLACEMENT): zero external requests and zero local requests, so
+    // nothing reaches a bank. (The adapter's own placement judgement is
+    // exercised by the direct adapter drive above.)
+    sbase = int'(spm_accepted[0]); snt = sent_c; lnt = local_sent_c;
     mfe_issue(134, 1'b1, SRC, 1, 2432, 704, 64, 0, 2'd2, 32'd6, ARENA);
     mfe_await(134); close_all;
-    require(last_error == SPM_STS_PLACEMENT && spm_accepted[0] == 64'(sbase),
-            "a stale Context generation never reaches a bank");
+    require(last_error == SPM_STS_PLACEMENT && spm_accepted[0] == 64'(sbase) &&
+            sent_c == snt && local_sent_c == lnt,
+            "a stale Context generation owns no entry and never reaches a bank");
     mfe_issue(135, 1'b1, SRC, 1, 2496, 704, 64, 0, 2'd2, 32'(CTX_GEN), 32'd100);
     mfe_await(135); close_all;
-    require(last_error == SPM_STS_PLACEMENT && spm_accepted[0] == 64'(sbase),
-            "a stale arena generation never reaches a bank");
+    require(last_error == SPM_STS_PLACEMENT && spm_accepted[0] == 64'(sbase) &&
+            sent_c == snt && local_sent_c == lnt,
+            "a stale arena generation owns no entry and never reaches a bank");
     lsu_do(0, 430, 1'b0, W_SPM + 704, 32'd0, 32'd0, FAULTED, c031_lsu_pkg::ERR_UNINITIALIZED);
     lsu_await(0, 430);
 
@@ -1220,6 +1269,9 @@ module tb_c040d_shared_l1
     require(trk_terminals == 64'(issued_count), "tracker terminals equal issued descriptors");
     require(local_sent_c == local_rsps_c, "every engine local leg was answered");
     require(local_stale_c == 64'd0 && stale_c == 64'd0, "no stale local or external response");
+    require(bind_live == 4'b0011 && bind_refused == 64'd0 && !bind_conflict &&
+            bind_released == (CONTEXT_COUNT == 2 ? 64'd2 : 64'd0),
+            "the binding table holds exactly Context 0's two entries at closure");
     require(sent_c == 64'(sent) && acks_c == 64'(acked) && rsps_c == sent_c,
             "bench and engine agree on the wire traffic");
     $fdisplay(mfe_req_file, "D"); $fflush(mfe_req_file);
@@ -1230,6 +1282,7 @@ module tb_c040d_shared_l1
     require(scan_status == 1 && l2_status == 32'd0, "MemoryService cache ledger zero leaks");
     $display("C040_PASS tb_c040d_shared_l1 contexts=%0d checks=%0d mfe_external=%0d cache_external=%0d",
              CONTEXT_COUNT, checks, sent, l2_sent);
+    $display("C040_BIND live=%b released=%0d refused=%0d", bind_live, bind_released, bind_refused);
     $fclose(mfe_req_file); $fclose(mfe_rsp_file); $fclose(l2_req_file); $fclose(l2_rsp_file);
     $finish;
   end

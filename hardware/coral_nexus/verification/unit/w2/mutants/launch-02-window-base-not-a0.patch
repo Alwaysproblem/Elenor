@@ -1,0 +1,13 @@
+# Behavioral mutant of launch_ctl.sv window install payload.
+# Window 0 is installed with a zero base instead of the Frame CPU base the
+# launch register a0 receives, breaking the a0 + offset addressing contract.
+# Must be killed by an executed C041L_ASSERT in tb_launch_ctl_setup
+# (expected kill: 'window 0 offered for Context 0 is not its own'), at
+# every Context count.
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -841,3 +841,3 @@
+         win_windows_o[0].cached <= 1'b0;
+-        win_windows_o[0].base <= FRAME_CPU_BASE;
++        win_windows_o[0].base <= 32'd0;
+         win_windows_o[0].size <= ep_place_reserved_bytes_i[win_gnt_c*64 +: 64][31:0];

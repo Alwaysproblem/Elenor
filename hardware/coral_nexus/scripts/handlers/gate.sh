@@ -56,6 +56,12 @@ case "$STAGE" in
     # artifacts, measured resources and the joint seal. No evidence-index pin: the artifacts are it.
     exec python3 "$H/verification/gates.py" --stage G1 --out "$OUT"
     ;;
+  G2)
+    args=(--out "$OUT")
+    [ -z "$EVIDENCE_INDEX" ] || args+=(--evidence-index "$EVIDENCE_INDEX")
+    exec conda run --no-capture-output -n elenor-validator python \
+      "$H/verification/g2_native_gate.py" "${args[@]}"
+    ;;
   *)
     echo "error: gate stage '$STAGE' not implemented yet" >&2; exit 4
     ;;

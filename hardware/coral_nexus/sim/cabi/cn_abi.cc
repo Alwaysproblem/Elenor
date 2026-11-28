@@ -44,6 +44,7 @@
 
 #include "cn_abi.h"
 
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 
@@ -80,6 +81,15 @@ using CnModel = Vcn_protocol_stub;
 #endif
 #include "cn_slot_table.h"
 #include "verilated.h"
+
+#if defined(CN_TILE_SCALAR_TOP)
+// C041 verification probe: the read-only taps pinned by
+// rtl/top/c041_probe_inc.svh surface in the Verilator model root. Including
+// the root header is compile-checked: any probe wire missing from the model
+// fails this compilation loudly instead of being silently absent at runtime.
+#include "Vcoral_tile_scalar_top___024root.h"
+#define CN041_PROBE 1
+#endif
 
 namespace {
 
@@ -247,6 +257,25 @@ bool setup_fields_representable(const CnProgramSetup& s) {
 
 }  // namespace
 
+#if defined(CN041_PROBE)
+// Probe session state (defined before CnSim so the session embeds it).
+struct Cn041ProbeState {
+  bool active = false;
+  FILE* arch = nullptr;
+  FILE* issue = nullptr;
+  FILE* life = nullptr;
+  bool arch_err = false;
+  bool issue_err = false;
+  bool life_err = false;
+  uint64_t arch_records = 0;
+  uint64_t issue_records = 0;
+  uint64_t life_records = 0;
+  uint64_t prev_pool_version = 0;
+  bool ledger_baseline_written = false;
+  bool first_issue_done[4]{};
+};
+#endif
+
 // Defined at global scope to match `struct CnSim` forward declaration in
 // `cn_abi.h`.
 struct CnSim {
@@ -281,7 +310,71 @@ struct CnSim {
   uint64_t t2g_expect_seq[kChannelCount]{};
   uint64_t t2g_blob_remaining[kChannelCount]{};
   uint64_t staged_after_p3 = 0;
+#if defined(CN041_PROBE)
+  Cn041ProbeState probe{};
+#endif
 };
+
+#if defined(CN041_PROBE)
+namespace {
+
+// ---------------------------------------------------------------------------
+// C041 passive verification probe (opt-in via CN041_PROBE_DIR).
+//
+// Everything written here is a real observed value read at the single P1
+// pre-edge sample point of bp_tick — the same point where the ABI decides
+// retire-lane acceptance — or real SRAM contents of the shared L1 bank read
+// from the model root. x0 has no storage; its value is the architectural
+// constant zero.
+//
+// Failure discipline: a write failure disables further writes for that file
+// (the trailer is then never emitted, so consumers reject the file), and an
+// explicit diagnostic goes to stderr. Ordinary runs (CN041_PROBE_DIR unset)
+// never touch this code path beyond two branch checks per tick.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kProbeBanks = 16;
+constexpr uint32_t kProbeBankBytes = 65536;
+constexpr uint32_t kProbeDataBytes = 32;
+constexpr uint32_t kProbeWordsPerBank = kProbeBankBytes / kProbeDataBytes;
+constexpr uint32_t kProbeByteAw = 17;  // BYTE_AW in c029_params_pkg
+constexpr uint32_t kProbeTickets = 16;
+constexpr uint32_t kProbeMaxCtx = 4;  // CONTEXT_COUNT upper bound (cs1_c2: 2)
+
+// Uniform bit extraction from any trivially-copyable member image: Verilator
+// packs bits little-endian in memory for scalars, VlWide and VlUnpacked
+// elements, so bit k always lives in byte (k/8) bit (k%8).
+template <typename T>
+uint64_t cn041_bits(const T& v, uint32_t lsb, uint32_t width) {
+  const auto* img = reinterpret_cast<const unsigned char*>(&v);
+  uint64_t out = 0;
+  for (uint32_t i = 0; i < width; ++i) {
+    const uint32_t bit = lsb + i;
+    const uint8_t byte = (bit / 8u < sizeof(T)) ? img[bit / 8u] : 0;
+    if ((byte >> (bit % 8u)) & 1u) out |= (1ull << i);
+  }
+  return out;
+}
+
+bool cn041_write(FILE* f, bool& err, uint64_t& count, const char* line) {
+  if (err || f == nullptr) return false;
+  if (std::fprintf(f, "%s\n", line) < 0) {
+    err = true;
+    std::fprintf(stderr, "cn041 probe: write failure, file output disabled\n");
+    return false;
+  }
+  count += 1;
+  return true;
+}
+
+// owner_t packing (c033_event_pkg, packed struct: the LAST declared member
+// occupies the least significant bits). Confirmed bit offsets from LSB:
+//   context_handle 0:63, task_id 64:127, dispatch_ordinal 128:191,
+//   root_launch_generation 192:255, launch_generation 256:319,
+//   ctx_generation 320:383, ctx_slot 384:447, tile_id 448:511.
+
+}  // namespace
+#endif  // CN041_PROBE
 
 namespace {
 
@@ -296,6 +389,12 @@ uint32_t serialized_collect_bytes(const CnSim* sim) {
 }
 
 }  // namespace
+
+#if defined(CN041_PROBE)
+// The probe implementation shares this translation unit's anonymous
+// namespace by textual inclusion; it reads only real observed model state.
+#include "cn041_probe.inc"
+#endif
 
 extern "C" {
 
@@ -393,6 +492,9 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   }
 
   sim->top->clk = 0;
+#if defined(CN041_PROBE)
+  sim->top->t09_hold_load_cycles_i = 0;
+#endif
   sim->top->g2t_valid = 0;
   sim->top->g2t_words_flat = 0;
   for (uint32_t i = 0; i < kChannelCount * kWords32PerChannel; ++i) {
@@ -433,6 +535,18 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->eval();
   sim->top->rst_n = 1;
   sim->top->eval();
+#if defined(CN041_PROBE)
+  // Probe sidecar setup is part of the opt-in session open: an explicitly
+  // requested but unwritable probe directory fails the session closed rather
+  // than silently producing no evidence.
+  if (!cn041_probe_open(sim)) {
+    delete sim->top;
+    delete sim->ctx;
+    delete[] sim->ring;
+    delete sim;
+    return nullptr;
+  }
+#endif
   return sim;
 }
 
@@ -693,6 +807,12 @@ int bp_tick(struct CnSim* sim) {
     n_pend += 1u;
   }
 #endif
+#if defined(CN041_PROBE)
+  // C041 passive verification probe: read-only sample of real model state at
+  // this exact P1 pre-edge point (the same instant the ABI samples the
+  // retire lanes). Never advances the clock, never writes DUT state.
+  cn041_probe_tick(sim);
+#endif
 
   // ---- P2: single rising clock edge ----
   top->clk = 1;
@@ -848,6 +968,9 @@ int bp_status(struct CnSim* sim, struct CnStatus* out) {
 
 void bp_destroy(struct CnSim* sim) {
   if (sim == nullptr) return;
+#if defined(CN041_PROBE)
+  cn041_probe_close(sim);
+#endif
   delete sim->top;
   delete sim->ctx;
   delete[] sim->ring;

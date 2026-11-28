@@ -1,19 +1,27 @@
 // launch_ctl.sv — C040e launch orchestration of the oneTile scalar top.
 //
-// One serialized launch sequencer (one Context at a time; the endpoint
-// admits Contexts independently and this unit services them in slot order).
-// For a newly accepted Context the sequence is the real hardware lifecycle
-// setup, in order, each step on the owner module's own handshake:
+// One launch sequencer PER Context (the endpoint admits Contexts
+// independently; C041 C2 runs two Tasks). For a newly accepted Context the
+// sequence is the real hardware lifecycle setup, in order, each step on the
+// owner module's own handshake:
 //
 //   1. mfe_l1_port placement install   — the actual C029 Frame placement of
 //      the endpoint ledger (spm_base per bank, stripe, reserved, both
 //      generations), never a raw TASK_BIND address.
-//   2. mfe_top binding table install   — one entry per distinct binding_id
-//      of the closed launch descriptor table (deduplicated).
+//   2. mfe_top binding table install  — one entry per distinct binding key
+//      (binding_id, binding_generation) of the closed launch descriptor
+//      table: the lowest live entry of a key presents once, readable/writable
+//      OR-ed and size (binding_offset+bytes) maximized over the live entries
+//      of that same key; later same-key entries are repeats, never a second
+//      install. The entry also names the owning Context (ctx_slot,
+//      ctx_generation, arena_generation): the exact provenance every
+//      mfe_desc_t of its transfers carries.
 //   3. lsu_mslot window table install  — window 0 = the Frame window. Its
-//      CPU base is 0, so the launch register a0 = 0 + frame_offset is the
-//      frame byte offset itself; spm_base/stripe come from the same C029
-//      placement as step 1. Windows 1..WINDOW_COUNT-1 are installed invalid.
+//      CPU base is FRAME_CPU_BASE, the Tile-local Frame base the launch
+//      register a0 receives, so a frame byte offset o is addressed a0 + o and
+//      lsu_mslot maps it by subtracting the window base (the C029 placement
+//      of step 1 supplies spm_base/stripe and is unchanged). Windows
+//      1..WINDOW_COUNT-1 are installed invalid.
 //   4. event_table allocation          — EV_KIND_TRANSFER_DONE events
 //      wait_events[c][i], one per descriptor, same Context/generation as the
 //      task. The completion of descriptor i is posted with EXACTLY this key,
@@ -37,9 +45,45 @@
 // (the Group installs asynchronously); an identity that matches NO trusted
 // setup entry is a fatal invariant, never a guessed PC.
 //
+// Shared setup presenters (C041 prerequisite "shared setup ports without
+// owner check"): the four setup ports have one valid/data pair each but
+// CONTEXT_COUNT sequencers. A presenter is owned by exactly one Context at a
+// time (owner latch written at the offer): a Context offers only with the
+// cycle's claim (lowest-indexed contender; presenter idle or releasing on its
+// owner's handshake this edge), only the claimant writes the payload, and a
+// ready/reject response advances or releases ONLY the owner. A non-owner
+// never consumes, waits on or overwrites another Context's offer. An owner
+// that loses its endpoint acceptance (cancel/close mid-sequence) withdraws:
+// the presenter is released the same edge and the next contender claims it,
+// so an abandoned launch cannot wedge a shared port. The placement port is
+// presented only while mfe_l1_port is idle — that peer refuses (reject
+// pulse) any install offered without an idle port, so a port busy with the
+// OTHER Context's in-flight MFE work is waited out, never offered into.
+//
 // Exec references (FET-06): exactly one inc at the entry pulse and exactly
 // one dec at task close (the endpoint owner leaves the slot), per real task
-// lifetime. Close detection watches ctx_accepted falling.
+// lifetime; close detection watches ctx_accepted falling. The exec_ref pulse
+// pair of install_service is shared as well: at most one Context launches
+// per cycle (lowest-indexed warm candidate) and the entryStart pulse is the
+// SAME edge as its inc, so an entry never bypasses the reference grant. A
+// close latches the Context's dec with the identity its launch carried; one
+// dec is emitted per cycle and never in a cycle that carries an inc
+// (install_service raises FC_STREAM_PROTOCOL_ERROR on inc+dec). Simultaneous
+// closes therefore drain over successive cycles, each with its own exact
+// identity, even after the endpoint slot already shows a newer Task.
+//
+// Reuse edge: the Core advances a Context's generation and clears its
+// per-Context banks ONLY on advance_gen_o, gated by its own drained view (it
+// asserts on a pulse with live obligations). A launch is granted only when
+// the Core's native generation (core_ctx_generation_flat_i) EQUALS the
+// accepted endpoint owner's generation: a slot whose native generation is
+// behind (an earlier Task closed, or a ticket was compensated before it ran)
+// is advanced one single-cycle pulse at a time, each only while the Core
+// reports that Context drained and each followed by waiting for the native
+// increment to be observed (never a second pulse on the control latency).
+// Nothing is advanced for a generation no accepted Task requires; a target
+// outside the native 16-bit width or behind the native generation is an
+// invariant fault and never launches.
 //
 // Cancellation mid-sequence: the sequence aborts back to IDLE on
 // ctx_cancelled of the launching context; steps already performed are
@@ -116,7 +160,7 @@ module launch_ctl
   output logic [CONTEXT_COUNT-1:0]           ctx_accepted_o,       // gated: launch done
   output logic [CONTEXT_COUNT-1:0]           program_ready_o,
   output logic [CONTEXT_COUNT-1:0]           launch_a0_valid_o,    // one pulse with entryStart
-  output logic [31:0]                        launch_a0_o,          // frame window base (0)
+  output logic [31:0]                        launch_a0_o,          // == window 0 base (FRAME_CPU_BASE)
   output logic [CONTEXT_COUNT-1:0]           entry_start_valid_o,  // one pulse
   // one 32-bit lane per context, mirroring entry_pc combinationally: the
   // registered entry PC is written by the same edge that raises the
@@ -125,6 +169,8 @@ module launch_ctl
   output logic [CONTEXT_COUNT*32-1:0]        entry_start_pc_o,
   output logic [CONTEXT_COUNT-1:0]           pending_launch_o,     // helper MFE txns outstanding
   output logic [CONTEXT_COUNT-1:0]           advance_gen_o,        // reuse-edge pulse
+  input  logic [CONTEXT_COUNT-1:0]           core_backend_drained_i, // Core perCtxBackendDrained
+  input  logic [CONTEXT_COUNT*16-1:0]      core_ctx_generation_flat_i, // Core native perCtxGeneration
   output logic [CONTEXT_COUNT*16-1:0]        core_generation_flat_o, // per-context generation mirror
 
   // ---- exec reference pulses (install_service) ----
@@ -200,6 +246,13 @@ module launch_ctl
   localparam logic [1:0] EV_TRANSFER_DONE = 2'd1;
   localparam logic [1:0] EV_TASK_PRIVATE  = 2'd0;
   localparam logic [1:0] MFE_COMPLETED    = 2'd0;
+  // Tile-local Frame CPU base: the pinned upstream linker default
+  // (rules/linker.bzl dtcm_origin_default = 0x00010000, the DTCM ORIGIN of
+  // kernels/library/scalar_ctl_v1/slot_a.ld and scripts/lib/measure_kernel.py
+  // DTCM_ORIGIN). ONE value for the launch register a0 and window 0's base:
+  // the kernel addresses the Frame as a0 + offset and lsu_mslot subtracts
+  // the window base, so the SPM placement is the same for any base.
+  localparam logic [31:0] FRAME_CPU_BASE = 32'h0001_0000;
 
   // ==================================================================
   // trusted setup mirror
@@ -224,14 +277,51 @@ module launch_ctl
   logic [63:0] entry_pc [CONTEXT_COUNT];
   logic [15:0] gen16 [CONTEXT_COUNT];
   logic        launched [CONTEXT_COUNT];     // entry pulse done; close pending
-  logic [7:0]  ref_prog [CONTEXT_COUNT];
+  logic [7:0]  ref_prog [CONTEXT_COUNT];     // program identity of the launch
   logic [31:0] ref_epoch [CONTEXT_COUNT];
+  // dec owed to install_service by a closed Context whose pulse slot was
+  // taken by an inc or by an older dec; it carries the identity the launch had.
+  logic        dec_pend [CONTEXT_COUNT];
+  logic [7:0]  dec_pend_prog [CONTEXT_COUNT];
+  logic [31:0] dec_pend_epoch [CONTEXT_COUNT];
+  // reuse edge: an advance pulse was issued for c and its native increment
+  // is not yet observed (adv_base = native generation when it was issued)
+  logic        adv_wait [CONTEXT_COUNT];
+  logic [15:0] adv_base [CONTEXT_COUNT];
   logic [15:0] mfe_inflight [CONTEXT_COUNT]; // accepted minus terminated descriptors
   logic [63:0] term_pending_key [CONTEXT_COUNT];
   // per-context FIFO of accepted-descriptor ordering is unnecessary: MFE
   // terminals retire oldest-first and the helper serializes submits per
   // context, so per-context txn order is FIFO. The completion key index is
   // recovered by exact field comparison against the launch descriptor table.
+
+  // ==================================================================
+  // shared setup presenters: one owner at a time
+  // ==================================================================
+  // A presenter's valid is its held state (bind_valid_o, win_valid_o,
+  // alloc_valid_o; placement_valid_o is place_held_q gated by the peer's
+  // idle) and *_owner_q is the Context whose offer is on the port. Only the
+  // owner's handshake advances a sequencer; only the claimant writes.
+  logic              place_held_q;
+  logic bind_held_q, win_held_q, alloc_held_q;
+  wire [CONTEXT_COUNT-1:0] setup_live = ep_ctx_accepted_i & ~ep_ctx_cancelled_i;
+  logic [CTX_AW-1:0] place_owner_q;
+  logic [CTX_AW-1:0] bind_owner_q;
+  logic [CTX_AW-1:0] win_owner_q;
+  logic [CTX_AW-1:0] alloc_owner_q;
+  // an offer was on the port in the previous cycle (the two peers whose
+  // reject is a registered pulse one cycle after the refused offer)
+  logic              place_prev_q;
+  logic [CTX_AW-1:0] place_prev_owner_q;
+  logic              win_prev_q;
+  logic [CTX_AW-1:0] win_prev_owner_q;
+  // the Context's placement or window install was refused: its launch is
+  // blocked (the invariant flag is the report) until its Context comes back
+  logic [CONTEXT_COUNT-1:0] setup_fault;
+  // the event table refused this owner's allocation one cycle ago: it waits
+  // one cycle, so a contender is never starved by a persistently refused key
+  logic              alloc_backoff_q;
+  logic [CTX_AW-1:0] alloc_backoff_owner_q;
 
   // endpoint owner generation mirror exported for the Core/cancel generation
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_gen
@@ -273,10 +363,9 @@ module launch_ctl
   endfunction
 
   // trusted setup entry whose identity matches context c's program record
-  function automatic logic [63:0] setup_entry_pc(input int c, output logic found);
+  function automatic logic [63:0] setup_entry_pc(input int c);
     logic [63:0] pc;
     pc = '0;
-    found = 1'b0;
     for (int e = 0; e < SETUP_SLOTS; e++) begin
       if (su_valid[e] &&
           su_pid[e]   == ep_prog_word(c, 0) &&
@@ -284,10 +373,35 @@ module launch_ctl
           su_hash[e]  == {ep_prog_word(c, 5), ep_prog_word(c, 4), ep_prog_word(c, 3), ep_prog_word(c, 2)} &&
           su_epoch[e] == ep_prog_word(c, 6)) begin
         pc = su_entry[e];
-        found = 1'b1;
       end
     end
     return pc;
+  endfunction
+
+  // whether that trusted setup entry exists at all
+  function automatic logic setup_found(input int c);
+    logic found;
+    found = 1'b0;
+    for (int e = 0; e < SETUP_SLOTS; e++) begin
+      if (su_valid[e] &&
+          su_pid[e]   == ep_prog_word(c, 0) &&
+          su_ver[e]   == ep_prog_word(c, 1) &&
+          su_hash[e]  == {ep_prog_word(c, 5), ep_prog_word(c, 4), ep_prog_word(c, 3), ep_prog_word(c, 2)} &&
+          su_epoch[e] == ep_prog_word(c, 6)) begin
+        found = 1'b1;
+      end
+    end
+    return found;
+  endfunction
+
+  // context c's endpoint record is installed and ready in some program slot
+  function automatic logic ident_matched(input int c);
+    logic m;
+    m = 1'b0;
+    for (int s = 0; s < PROG_SLOTS; s++) begin
+      if (ident_match(c, s)) m = 1'b1;
+    end
+    return m;
   endfunction
 
   // descriptor index of an accepted MFE txn, recovered by exact comparison of
@@ -317,6 +431,67 @@ module launch_ctl
     return idx;
   endfunction
 
+  // ---- binding-key dedup of a closed descriptor table -----------------
+  // Live entries j and k of context c name the same binding iff their
+  // (binding_id, binding_generation) keys are equal: an id under another
+  // generation is a different mfe_top entry, never a repeat.
+  function automatic logic bind_same_key(input int c, input int j, input int k);
+    return desc_bytes_o[c][j] != 32'd0 && desc_bytes_o[c][k] != 32'd0 &&
+           desc_binding_id_o[c][j] == desc_binding_id_o[c][k] &&
+           desc_binding_gen_o[c][j] == desc_binding_gen_o[c][k];
+  endfunction
+
+  // Entry k (k < DESC_SLOTS) installs its binding iff it is live (nonzero
+  // bytes) and is the lowest live entry of its key; a later entry of the key
+  // is a repeat of the installed binding, never a second install.
+  function automatic logic bind_installs(input int c, input int k);
+    logic r;
+    r = 1'b0;
+    if (desc_bytes_o[c][k] != 32'd0) begin
+      r = 1'b1;
+      for (int j = 0; j < DESC_SLOTS; j++) begin
+        if (j < k && bind_same_key(c, j, k)) r = 1'b0;
+      end
+    end
+    return r;
+  endfunction
+
+  // What the ONE install of entry k's key grants is the union over the live
+  // entries of that key of what each descriptor itself uses: readable where
+  // a descriptor moves L2->Frame, writable where one moves Frame->L2, size
+  // the largest binding_offset+bytes. Every term is a descriptor's own
+  // Python-audited use; nothing outside the table is granted.
+  function automatic logic bind_key_readable(input int c, input int k);
+    logic r;
+    r = 1'b0;
+    for (int j = 0; j < DESC_SLOTS; j++) begin
+      if (bind_same_key(c, j, k)) r = r | desc_dir_in_o[c][j][0];
+    end
+    return r;
+  endfunction
+
+  function automatic logic bind_key_writable(input int c, input int k);
+    logic r;
+    r = 1'b0;
+    for (int j = 0; j < DESC_SLOTS; j++) begin
+      if (bind_same_key(c, j, k)) r = r | ~desc_dir_in_o[c][j][0];
+    end
+    return r;
+  endfunction
+
+  function automatic logic [31:0] bind_key_size(input int c, input int k);
+    logic [31:0] r;
+    logic [31:0] ext;
+    r = 32'd0;
+    for (int j = 0; j < DESC_SLOTS; j++) begin
+      if (bind_same_key(c, j, k)) begin
+        ext = desc_binding_off_o[c][j] + desc_bytes_o[c][j];
+        if (ext > r) r = ext;
+      end
+    end
+    return r;
+  endfunction
+
   // ==================================================================
   // combinational outputs
   // ==================================================================
@@ -340,6 +515,101 @@ module launch_ctl
         if (ep_ctx_accepted_i[c] && ident_match(c, s)) program_ready_o[c] = 1'b1;
       end
     end
+  end
+
+  // ==================================================================
+  // per-cycle arbitration (combinational over registers and port levels
+  // only: no path feeds back into itself)
+  // ==================================================================
+  // lowest set bit of v, -1 when none
+  function automatic int lowest(input logic [CONTEXT_COUNT-1:0] v);
+    int r;
+    r = -1;
+    for (int c = CONTEXT_COUNT - 1; c >= 0; c--) begin
+      if (v[c]) r = c;
+    end
+    return r;
+  endfunction
+
+  logic [CONTEXT_COUNT-1:0] abort_v;      // c loses its Context before launch
+  logic [CONTEXT_COUNT-1:0] close_v;      // launched c's endpoint acceptance fell
+  logic [CONTEXT_COUNT-1:0] dec_due_v;    // a dec of c is owed (or closes now)
+  logic [CONTEXT_COUNT-1:0] place_want, bind_want, win_want, alloc_want, launch_want;
+  logic [CONTEXT_COUNT-1:0] ls_matched, ls_found;
+  logic [CONTEXT_COUNT-1:0] gen_bad_v;     // accepted target nonrepresentable or backward
+  logic [CONTEXT_COUNT-1:0] gen_ok_v;      // native generation == accepted target
+  logic [CONTEXT_COUNT-1:0] advance_v;     // behind the accepted target, drained, no pulse in flight
+  logic [15:0] native_gen [CONTEXT_COUNT];
+  logic              place_gnt, bind_gnt, win_gnt, alloc_gnt, launch_gnt;
+  int                place_gnt_c, bind_gnt_c, win_gnt_c, alloc_gnt_c, launch_gnt_c;
+  int                dec_gnt_c;           // Context whose dec is emitted; -1: none
+
+  // handshake views of the four presenters; placement is presented only on
+  // an idle port (mfe_l1_port refuses any install offered without one)
+  assign placement_valid_o = place_held_q && setup_live[place_owner_q] && placement_ready_i;
+  assign bind_valid_o = bind_held_q && setup_live[bind_owner_q];
+  assign win_valid_o = win_held_q && setup_live[win_owner_q];
+  assign alloc_valid_o = alloc_held_q && setup_live[alloc_owner_q];
+  logic place_fire, bind_fire, win_fire, alloc_fire, alloc_rej;
+  logic place_free, bind_free, win_free, alloc_free;
+  assign place_fire = placement_valid_o;
+  assign bind_fire  = bind_valid_o && bind_ready_i;
+  assign win_fire   = win_valid_o && win_ready_i;
+  assign alloc_fire = alloc_valid_o && alloc_ready_i && !alloc_reject_i;
+  assign alloc_rej  = alloc_valid_o && alloc_reject_i;
+  // free this edge: idle, or releasing on the owner's own handshake
+  assign place_free = !place_held_q || place_fire;
+  assign bind_free  = !bind_valid_o || bind_fire;
+  assign win_free   = !win_valid_o || win_fire;
+  assign alloc_free = !alloc_valid_o || alloc_fire || alloc_rej;
+
+  always_comb begin
+    int k;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      k = (int'(ls_step[c]) < DESC_SLOTS) ? int'(ls_step[c]) : 0;
+      abort_v[c]   = !setup_live[c] && (ls_state[c] != LS_DONE) && !launched[c];
+      close_v[c]   = launched[c] && !ep_ctx_accepted_i[c];
+      dec_due_v[c] = dec_pend[c] || close_v[c];
+      place_want[c] = (ls_state[c] == LS_PLACE) && !abort_v[c];
+      bind_want[c]  = (ls_state[c] == LS_BIND) && !abort_v[c] &&
+                      (ls_step[c] < 4'(DESC_SLOTS)) && bind_installs(c, k);
+      win_want[c]   = (ls_state[c] == LS_WINDOW) && !abort_v[c];
+      alloc_want[c] = (ls_state[c] == LS_ALLOC) && !abort_v[c] &&
+                      (ls_step[c] < 4'(DESC_SLOTS)) && (desc_bytes_o[c][k] != 32'd0) &&
+                      !(alloc_backoff_q && (int'(alloc_backoff_owner_q) == c));
+      ls_matched[c] = ident_matched(c);
+      ls_found[c]   = setup_found(c);
+      native_gen[c] = core_ctx_generation_flat_i[c*16 +: 16];
+      gen_bad_v[c]  = ep_ctx_accepted_i[c] &&
+                      ((ep_ctx_owner_i[c].ctx.ctx_generation[63:16] != '0) ||
+                       ({48'd0, native_gen[c]} > ep_ctx_owner_i[c].ctx.ctx_generation));
+      gen_ok_v[c]   = ep_ctx_accepted_i[c] && !gen_bad_v[c] &&
+                      (native_gen[c] == ep_ctx_owner_i[c].ctx.ctx_generation[15:0]);
+      advance_v[c]  = ep_ctx_accepted_i[c] && !gen_bad_v[c] && !gen_ok_v[c] &&
+                      core_backend_drained_i[c] && !adv_wait[c];
+      // the launch grant needs the Core's native generation == the target
+      launch_want[c] = (ls_state[c] == LS_WAIT_INSTALL) && !abort_v[c] &&
+                       ls_matched[c] && ls_found[c] && gen_ok_v[c] && !setup_fault[c];
+    end
+    // The current owner's request still names its pre-handshake step. Only a different
+    // owner can claim the freed presenter on this edge; our next step is visible next cycle.
+    if (place_fire) place_want[int'(place_owner_q)] = 1'b0;
+    if (bind_fire)  bind_want[int'(bind_owner_q)]   = 1'b0;
+    if (win_fire)   win_want[int'(win_owner_q)]     = 1'b0;
+    if (alloc_fire || alloc_rej) alloc_want[int'(alloc_owner_q)] = 1'b0;
+    place_gnt_c = lowest(place_want);
+    bind_gnt_c  = lowest(bind_want);
+    win_gnt_c   = lowest(win_want);
+    alloc_gnt_c = lowest(alloc_want);
+    launch_gnt_c = lowest(launch_want);
+    place_gnt = (place_gnt_c >= 0) && place_free;
+    bind_gnt  = (bind_gnt_c  >= 0) && bind_free;
+    win_gnt   = (win_gnt_c   >= 0) && win_free;
+    alloc_gnt = (alloc_gnt_c >= 0) && alloc_free;
+    launch_gnt = launch_gnt_c >= 0;
+    // the single exec_ref pulse pair: this cycle's launch inc owns it, a dec
+    // (owed, or closing now) takes it only when no inc is granted
+    dec_gnt_c = launch_gnt ? -1 : lowest(dec_due_v);
   end
 
   // ==================================================================
@@ -368,11 +638,17 @@ module launch_ctl
         ls_state[c] <= LS_IDLE;
         ls_step[c] <= '0;
         ls_started[c] <= 1'b0;
+        setup_fault[c] <= 1'b0;
         entry_pc[c] <= '0;
         gen16[c] <= '0;
         launched[c] <= 1'b0;
         ref_prog[c] <= '0;
         ref_epoch[c] <= '0;
+        dec_pend[c] <= 1'b0;
+        dec_pend_prog[c] <= '0;
+        dec_pend_epoch[c] <= '0;
+        adv_wait[c] <= 1'b0;
+        adv_base[c] <= '0;
         mfe_inflight[c] <= '0;
         term_fifo_rd[c] <= '0;
         term_fifo_wr[c] <= '0;
@@ -386,16 +662,26 @@ module launch_ctl
           wait_events_o[c][k] <= '0;
         end
       end
-      placement_valid_o <= 1'b0;
+      place_held_q <= 1'b0;
+      place_owner_q <= '0;
+      place_prev_q <= 1'b0;
       placement_context_o <= '0;
       placement_o <= '0;
-      bind_valid_o <= 1'b0;
+      bind_held_q <= 1'b0;
+      bind_owner_q <= '0;
       bind_o <= '0;
-      win_valid_o <= 1'b0;
+      win_held_q <= 1'b0;
+      win_owner_q <= '0;
+      win_prev_q <= 1'b0;
       win_context_o <= '0;
       win_generation_o <= '0;
       for (int w = 0; w < WINDOW_COUNT; w++) win_windows_o[w] <= '0;
-      alloc_valid_o <= 1'b0;
+      alloc_held_q <= 1'b0;
+      alloc_owner_q <= '0;
+      alloc_backoff_q       <= 1'b0;
+      alloc_backoff_owner_q <= '0;
+      place_prev_owner_q    <= '0;
+      win_prev_owner_q      <= '0;
       alloc_key_o <= '0;
       alloc_kind_o <= '0;
       alloc_producer_o <= '0;
@@ -417,24 +703,36 @@ module launch_ctl
       launch_a0_valid_o <= '0;
       entry_start_valid_o <= '0;
       advance_gen_o <= '0;
+      // advance_gen_o is set only by the reuse-edge catch-up below (one
+      // single-cycle pulse per step, each gated by the Core's drained view;
+      // the Core asserts on a pulse with live obligations).
       exec_ref_inc_o <= 1'b0;
       exec_ref_dec_o <= 1'b0;
 
       // ---- trusted setup mirror: same beats, same acceptance ----
-      if (setup_valid_i && setup_ready_i) begin
+      if (setup_valid_i && setup_ready_i) begin : mirror_setup
+        int hit, first_free;
+        hit = SETUP_SLOTS;
+        first_free = SETUP_SLOTS;
         for (int e = 0; e < SETUP_SLOTS; e++) begin
-          if (!su_valid[e] ||
-              (su_pid[e] == setup_program_id_i && su_ver[e] == setup_version_i &&
-               su_hash[e] == setup_package_hash_i && su_epoch[e] == setup_program_epoch_i &&
-               su_slot[e] == setup_slot_i)) begin
-            su_valid[e] <= 1'b1;
-            su_pid[e] <= setup_program_id_i;
-            su_ver[e] <= setup_version_i;
-            su_hash[e] <= setup_package_hash_i;
-            su_epoch[e] <= setup_program_epoch_i;
-            su_slot[e] <= setup_slot_i;
-            su_entry[e] <= setup_entry_pc_i;
-          end
+          if (!su_valid[e] && first_free == SETUP_SLOTS) first_free = e;
+          if (su_valid[e] && su_pid[e] == setup_program_id_i && su_ver[e] == setup_version_i &&
+              su_hash[e] == setup_package_hash_i && su_epoch[e] == setup_program_epoch_i)
+            hit = e;
+        end
+        if (hit != SETUP_SLOTS) begin
+          // A replay neither consumes another row nor changes the trusted entry point.
+          if (su_slot[hit] != setup_slot_i || su_entry[hit] != setup_entry_pc_i) inv_q <= 1'b1;
+        end else if (first_free != SETUP_SLOTS) begin
+          su_valid[first_free] <= 1'b1;
+          su_pid[first_free] <= setup_program_id_i;
+          su_ver[first_free] <= setup_version_i;
+          su_hash[first_free] <= setup_package_hash_i;
+          su_epoch[first_free] <= setup_program_epoch_i;
+          su_slot[first_free] <= setup_slot_i;
+          su_entry[first_free] <= setup_entry_pc_i;
+        end else begin
+          inv_q <= 1'b1;  // install_service accepted a setup our mirror could not hold
         end
       end
 
@@ -459,38 +757,132 @@ module launch_ctl
                                mfe_desc_binding_generation_i, mfe_desc_binding_offset_i,
                                mfe_desc_local_offset_i, mfe_desc_bytes_i, found, dup);
           if (!found || dup) inv_q <= 1'b1;
-          mfe_inflight[c] <= mfe_inflight[c] + 16'd1;
+          if (!(mfe_term_valid_i && mfe_term_ready_i && mfe_term_txn_i[31:24] == 8'(c)))
+            mfe_inflight[c] <= mfe_inflight[c] + 16'd1;
           txn_desc_fifo[c][term_fifo_wr[c]] <= midx;
           term_fifo_wr[c] <= term_fifo_wr[c] + 4'd1;
         end
         if (mfe_term_valid_i && mfe_term_ready_i && mfe_term_txn_i[31:24] == 8'(c)) begin
-          mfe_inflight[c] <= mfe_inflight[c] - 16'd1;
+          if (!(mfe_desc_fire_i && mfe_desc_txn_i[31:24] == 8'(c)))
+            mfe_inflight[c] <= mfe_inflight[c] - 16'd1;
           term_fifo_rd[c] <= term_fifo_rd[c] + 4'd1;
         end
       end
 
-      // ---- task close: endpoint acceptance falling after a launch ----
-      for (int c = 0; c < CONTEXT_COUNT; c++) begin
-        if (launched[c] && !ep_ctx_accepted_i[c]) begin
-          launched[c] <= 1'b0;
-          ls_state[c] <= LS_IDLE;
-          ls_step[c] <= '0;
-          exec_ref_dec_o <= 1'b1;
-          exec_ref_prog_id_o <= ref_prog[c];
-          exec_ref_epoch_o <= ref_epoch[c];
+      // ================= shared setup presenters =================
+      // A claim is granted only on a free edge and takes its branch first,
+      // so it never fights a release. Release is owner-exact: the owner's
+      // own handshake, a reject of its offer, or its withdrawal.
+      if (place_gnt) begin
+        place_held_q <= 1'b1;
+        place_owner_q <= CTX_AW'(place_gnt_c);
+        placement_context_o <= 32'(place_gnt_c);
+        placement_o.valid <= 1'b1;
+        placement_o.ctx_generation <= ep_place_ctx_generation_i[place_gnt_c*64 +: 64];
+        placement_o.arena_generation <= ep_place_arena_generation_i[place_gnt_c*64 +: 64];
+        placement_o.reserved_bytes <= ep_place_reserved_bytes_i[place_gnt_c*64 +: 64][31:0];
+        placement_o.stripe_bytes <= ep_place_stripe_bytes_i[place_gnt_c*64 +: 64][31:0];
+        for (int b = 0; b < BANK_COUNT; b++) begin
+          placement_o.spm_base[b] <=
+            32'(ep_place_bank_base_i[(place_gnt_c*BANK_COUNT + b)*BYTE_AW +: BYTE_AW]);
         end
+      end else if (place_fire || (place_held_q && abort_v[place_owner_q])) begin
+        place_held_q <= 1'b0;
       end
 
-      // reuse edge: when the endpoint owner leaves a slot that was launched,
-      // and the Core reports the backend drained, advance the generation.
-      // The Core asserts on premature advance internally; the level here is
-      // the drained-gated pulse, derived outside this module (input-driven).
+      // mfe_l1_port and lsu_mslot refuse with a registered reject pulse one
+      // cycle after the refused offer: it belongs to the Context that
+      // presented then, whichever Context owns the port now. The install of
+      // a refused offer never happened: the invariant flag is the report and
+      // that Context never launches on the incomplete setup.
+      place_prev_q       <= placement_valid_o;
+      place_prev_owner_q <= place_owner_q;
+      win_prev_q         <= win_valid_o;
+      win_prev_owner_q   <= win_owner_q;
+      if (placement_reject_i && place_prev_q) begin
+        inv_q <= 1'b1;
+        setup_fault[place_prev_owner_q] <= 1'b1;
+      end
+      if (win_reject_i && win_prev_q) begin
+        inv_q <= 1'b1;
+        setup_fault[win_prev_owner_q] <= 1'b1;
+      end
+
+      if (bind_gnt) begin
+        logic [STEP_AW-1:0] k;
+        k = ls_step[bind_gnt_c][STEP_AW-1:0];
+        bind_held_q <= 1'b1;
+        bind_owner_q <= CTX_AW'(bind_gnt_c);
+        bind_o.id <= desc_binding_id_o[bind_gnt_c][k];
+        bind_o.generation <= desc_binding_gen_o[bind_gnt_c][k];
+        bind_o.size <= bind_key_size(bind_gnt_c, int'(k));
+        // the owning Context, exactly as every mfe_desc_t of its transfers
+        // names it (ctx_slot is the Context index; the Core/desc generation
+        // is the low 16 bits of the endpoint owner generation)
+        bind_o.ctx_slot <= 32'(bind_gnt_c);
+        bind_o.ctx_generation <= {16'd0, ep_ctx_owner_i[bind_gnt_c].ctx.ctx_generation[15:0]};
+        bind_o.arena_generation <= ep_place_arena_generation_i[bind_gnt_c*64 +: 64][31:0];
+        bind_o.readable <= bind_key_readable(bind_gnt_c, int'(k));
+        bind_o.writable <= bind_key_writable(bind_gnt_c, int'(k));
+      end else if (bind_fire || !setup_live[bind_owner_q]) begin
+        bind_held_q <= 1'b0;
+      end
+
+      if (win_gnt) begin
+        win_held_q <= 1'b1;
+        win_owner_q <= CTX_AW'(win_gnt_c);
+        win_context_o <= 32'(win_gnt_c);
+        win_generation_o <= ep_ctx_owner_i[win_gnt_c].ctx.ctx_generation[15:0];
+        for (int w = 0; w < WINDOW_COUNT; w++) begin
+          win_windows_o[w] <= '0;
+        end
+        win_windows_o[0].valid <= 1'b1;
+        win_windows_o[0].readable <= 1'b1;
+        win_windows_o[0].writable <= 1'b1;
+        win_windows_o[0].cached <= 1'b0;
+        win_windows_o[0].base <= FRAME_CPU_BASE;
+        win_windows_o[0].size <= ep_place_reserved_bytes_i[win_gnt_c*64 +: 64][31:0];
+        win_windows_o[0].spm_base <=
+          32'(ep_place_bank_base_i[(win_gnt_c*BANK_COUNT)*BYTE_AW +: BYTE_AW]);
+        win_windows_o[0].stripe_bytes <= ep_place_stripe_bytes_i[win_gnt_c*64 +: 64][31:0];
+        win_windows_o[0].binding_id <= '0;
+        win_windows_o[0].binding_generation <= '0;
+        win_windows_o[0].binding_offset <= '0;
+        win_windows_o[0].arena_generation <= ep_place_arena_generation_i[win_gnt_c*64 +: 64][31:0];
+        win_windows_o[0].scope_epoch <= '0;
+      end else if (win_fire || !setup_live[win_owner_q]) begin
+        win_held_q <= 1'b0;
+      end
+
+      if (alloc_gnt) begin
+        alloc_held_q <= 1'b1;
+        alloc_owner_q <= CTX_AW'(alloc_gnt_c);
+        alloc_key_o.ctx.tile_id <= TILE_ID;
+        alloc_key_o.ctx.ctx_slot <= 64'(alloc_gnt_c);
+        alloc_key_o.ctx.ctx_generation <= ep_ctx_owner_i[alloc_gnt_c].ctx.ctx_generation;
+        alloc_key_o.local_event_id <= 64'(ls_step[alloc_gnt_c][STEP_AW-1:0]) + 64'd1;
+        alloc_key_o.event_generation <= ep_ctx_owner_i[alloc_gnt_c].ctx.ctx_generation;
+        alloc_key_o.seq <= 64'(ls_step[alloc_gnt_c][STEP_AW-1:0]) + 64'd1;
+        alloc_key_o.scope <= EV_TASK_PRIVATE;
+        alloc_kind_o <= EV_TRANSFER_DONE;
+        alloc_producer_o <= 64'h1_0000_0007;
+        alloc_future_o <= 64'd1;
+      end else if (alloc_fire || alloc_rej || !setup_live[alloc_owner_q]) begin
+        alloc_held_q <= 1'b0;
+      end
+      // the event table refused the owner's key: the owner's report, and it
+      // re-offers (the table's reject is a level while the offer stands)
+      // after a one-cycle backoff, so a contender is never starved by it
+      alloc_backoff_q       <= alloc_rej;
+      alloc_backoff_owner_q <= alloc_owner_q;
+      if (alloc_rej) inv_q <= 1'b1;
 
       // ================= per-context launch FSM =================
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
-        if (!ep_ctx_accepted_i[c] && ls_state[c] != LS_DONE && !launched[c]) begin
+        if (abort_v[c]) begin
           ls_state[c] <= LS_IDLE;
           ls_started[c] <= 1'b0;
+          setup_fault[c] <= 1'b0;
         end else begin
           case (ls_state[c])
             LS_IDLE: begin
@@ -513,84 +905,32 @@ module launch_ctl
             end
 
             LS_PLACE: begin
-              if (!placement_valid_o) begin
-                placement_valid_o <= 1'b1;
-                placement_context_o <= 32'(c);
-                placement_o.valid <= 1'b1;
-                placement_o.ctx_generation <= ep_place_ctx_generation_i[c*64 +: 64];
-                placement_o.arena_generation <= ep_place_arena_generation_i[c*64 +: 64];
-                placement_o.reserved_bytes <= ep_place_reserved_bytes_i[c*64 +: 64][31:0];
-                placement_o.stripe_bytes <= ep_place_stripe_bytes_i[c*64 +: 64][31:0];
-                for (int b = 0; b < BANK_COUNT; b++) begin
-                  placement_o.spm_base[b] <=
-                    32'(ep_place_bank_base_i[(c*BANK_COUNT + b)*BYTE_AW +: BYTE_AW]);
-                end
-              end else if (placement_ready_i) begin
-                placement_valid_o <= 1'b0;
+              // only the owner's own handshake installed THIS Context
+              if (place_fire && (int'(place_owner_q) == c)) begin
                 ls_step[c] <= '0;
                 ls_state[c] <= LS_BIND;
               end
-              if (placement_reject_i) inv_q <= 1'b1;
             end
 
             LS_BIND: begin
-              // install distinct binding ids of the descriptor table, one per
-              // handshake; skip repeats and zero-length entries.
+              // install the distinct binding keys of the descriptor table,
+              // one per handshake; zero-length entries and repeats of an
+              // already-installed key need no presenter and step at once.
               if (ls_step[c] >= 4'(DESC_SLOTS)) begin
                 ls_state[c] <= LS_WINDOW;
                 ls_step[c] <= '0;
-              end else if (!bind_valid_o) begin
-                logic skip;
-                skip = (desc_bytes_o[c][ls_step[c][STEP_AW-1:0]] == 32'd0);
-                for (int k = 0; k < DESC_SLOTS; k++) begin
-                  if (k < int'(ls_step[c]) &&
-                      desc_binding_id_o[c][k] == desc_binding_id_o[c][ls_step[c][STEP_AW-1:0]] &&
-                      desc_bytes_o[c][k] != 32'd0) skip = 1'b1;
-                end
-                if (skip) begin
-                  ls_step[c] <= ls_step[c] + 4'd1;
-                end else begin
-                  bind_valid_o <= 1'b1;
-                  bind_o.id <= desc_binding_id_o[c][ls_step[c][STEP_AW-1:0]];
-                  bind_o.generation <= desc_binding_gen_o[c][ls_step[c][STEP_AW-1:0]];
-                  bind_o.size <= desc_binding_off_o[c][ls_step[c][STEP_AW-1:0]] + desc_bytes_o[c][ls_step[c][STEP_AW-1:0]];
-                  bind_o.readable <= desc_dir_in_o[c][ls_step[c][STEP_AW-1:0]][0];
-                  bind_o.writable <= ~desc_dir_in_o[c][ls_step[c][STEP_AW-1:0]][0];
-                end
-              end else if (bind_ready_i) begin
-                bind_valid_o <= 1'b0;
+              end else if (!bind_installs(c, int'(ls_step[c][STEP_AW-1:0]))) begin
+                ls_step[c] <= ls_step[c] + 4'd1;
+              end else if (bind_fire && (int'(bind_owner_q) == c)) begin
                 ls_step[c] <= ls_step[c] + 4'd1;
               end
             end
 
             LS_WINDOW: begin
-              if (!win_valid_o) begin
-                win_valid_o <= 1'b1;
-                win_context_o <= 32'(c);
-                win_generation_o <= ep_ctx_owner_i[c].ctx.ctx_generation[15:0];
-                for (int w = 0; w < WINDOW_COUNT; w++) begin
-                  win_windows_o[w] <= '0;
-                end
-                win_windows_o[0].valid <= 1'b1;
-                win_windows_o[0].readable <= 1'b1;
-                win_windows_o[0].writable <= 1'b1;
-                win_windows_o[0].cached <= 1'b0;
-                win_windows_o[0].base <= 32'd0;
-                win_windows_o[0].size <= ep_place_reserved_bytes_i[c*64 +: 64][31:0];
-                win_windows_o[0].spm_base <=
-                  32'(ep_place_bank_base_i[(c*BANK_COUNT)*BYTE_AW +: BYTE_AW]);
-                win_windows_o[0].stripe_bytes <= ep_place_stripe_bytes_i[c*64 +: 64][31:0];
-                win_windows_o[0].binding_id <= '0;
-                win_windows_o[0].binding_generation <= '0;
-                win_windows_o[0].binding_offset <= '0;
-                win_windows_o[0].arena_generation <= ep_place_arena_generation_i[c*64 +: 64][31:0];
-                win_windows_o[0].scope_epoch <= '0;
-              end else if (win_ready_i) begin
-                win_valid_o <= 1'b0;
+              if (win_fire && (int'(win_owner_q) == c)) begin
                 ls_state[c] <= LS_ALLOC;
                 ls_step[c] <= '0;
               end
-              if (win_reject_i) inv_q <= 1'b1;
             end
 
             LS_ALLOC: begin
@@ -599,71 +939,96 @@ module launch_ctl
                 ls_step[c] <= '0;
               end else if (desc_bytes_o[c][ls_step[c][STEP_AW-1:0]] == 32'd0) begin
                 ls_step[c] <= ls_step[c] + 4'd1;
-              end else if (!alloc_valid_o) begin
-                alloc_valid_o <= 1'b1;
-                alloc_key_o.ctx.tile_id <= TILE_ID;
-                alloc_key_o.ctx.ctx_slot <= 64'(c);
-                alloc_key_o.ctx.ctx_generation <= ep_ctx_owner_i[c].ctx.ctx_generation;
-                alloc_key_o.local_event_id <= 64'(ls_step[c]) + 64'd1;
-                alloc_key_o.event_generation <= ep_ctx_owner_i[c].ctx.ctx_generation;
-                alloc_key_o.seq <= 64'(ls_step[c]) + 64'd1;
-                alloc_key_o.scope <= EV_TASK_PRIVATE;
-                alloc_kind_o <= EV_TRANSFER_DONE;
-                alloc_producer_o <= 64'h1_0000_0007;
-                alloc_future_o <= 64'd1;
-              end else if (alloc_ready_i && !alloc_reject_i) begin
-                alloc_valid_o <= 1'b0;
+              end else if (alloc_fire && (int'(alloc_owner_q) == c)) begin
+                // the allocation the event table took is the key of exactly
+                // this descriptor (the offer is the owner's own payload)
                 wait_events_o[c][ls_step[c][STEP_AW-1:0]] <= alloc_key_o;
                 ls_step[c] <= ls_step[c] + 4'd1;
-              end else if (alloc_ready_i && alloc_reject_i) begin
-                inv_q <= 1'b1;
-                alloc_valid_o <= 1'b0;
               end
             end
 
             LS_WAIT_INSTALL: begin
               // wait until the program identity is installed and ready in
               // some slot, then derive the entry PC from the trusted mirror.
-              begin
-                logic matched;
-                logic found;
-                logic [63:0] pc;
-                matched = 1'b0;
-                for (int s = 0; s < PROG_SLOTS; s++) begin
-                  if (ident_match(c, s)) matched = 1'b1;
-                end
-                if (matched) begin
-                  pc = setup_entry_pc(c, found);
-                  if (!found) begin
-                    inv_q <= 1'b1;   // endpoint identity without trusted setup: never guess
-                  end else begin
-                    entry_pc[c] <= pc;
-                    // the launch entry: a0 write and entryStart in one pulse.
-                    // a0 = frame window base = 0 (see header); carried as a
-                    // separate output so the W2 injection needs no constant.
-                    launch_a0_valid_o[c] <= 1'b1;
-                    launch_a0_o <= 32'd0;
-                    entry_start_valid_o[c] <= 1'b1;
-                    exec_ref_inc_o <= 1'b1;
-                    exec_ref_prog_id_o <= ep_prog_word(c, 0)[7:0];
-                    exec_ref_epoch_o <= ep_prog_word(c, 6)[31:0];
-                    ref_prog[c] <= ep_prog_word(c, 0)[7:0];
-                    ref_epoch[c] <= ep_prog_word(c, 6)[31:0];
-                    launched[c] <= 1'b1;
-                    ls_state[c] <= LS_DONE;
-                    launch_count_q <= launch_count_q + 64'd1;
-                  end
+              // One launch per cycle: the claim of this cycle carries the
+              // single exec_ref inc, so entryStart never precedes or skips it.
+              if (ls_matched[c]) begin
+                if (!ls_found[c]) begin
+                  inv_q <= 1'b1;   // endpoint identity without trusted setup: never guess
+                end else if (launch_gnt && (launch_gnt_c == c)) begin
+                  entry_pc[c] <= setup_entry_pc(c);
+                  // the launch entry: a0 write and entryStart in one pulse.
+                  // a0 = the Frame CPU base, the same value as window 0's
+                  // base; carried as a separate output so the W2 injection
+                  // needs no constant.
+                  launch_a0_valid_o[c] <= 1'b1;
+                  launch_a0_o <= FRAME_CPU_BASE;
+                  entry_start_valid_o[c] <= 1'b1;
+                  launched[c] <= 1'b1;
+                  ls_state[c] <= LS_DONE;
+                  launch_count_q <= launch_count_q + 64'd1;
                 end
               end
             end
 
             LS_DONE: begin
-              // launched close is handled above; nothing to do here.
+              // launched close is handled below; nothing to do here.
             end
 
             default: ls_state[c] <= LS_IDLE;
           endcase
         end
+      end
+
+      // ================= task close + execution references =================
+      // Close detection: endpoint acceptance falling after a launch. The
+      // dec is emitted now unless another Context owns this cycle's pulse
+      // (an inc, or an older dec); then it is owed with the identity THIS
+      // launch carried, whatever the endpoint slot shows meanwhile.
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (close_v[c]) begin
+          launched[c] <= 1'b0;
+          ls_state[c] <= LS_IDLE;
+          ls_step[c] <= '0;
+          setup_fault[c] <= 1'b0;
+          if (dec_gnt_c != c) begin
+            dec_pend[c] <= 1'b1;
+            dec_pend_prog[c] <= ref_prog[c];
+            dec_pend_epoch[c] <= ref_epoch[c];
+            // a close while a dec is still owed cannot happen (a launch
+            // takes many cycles); if it ever did, one dec would be lost
+            if (dec_pend[c]) inv_q <= 1'b1;
+          end
+        end
+      end
+      if (launch_gnt) begin
+        exec_ref_inc_o <= 1'b1;
+        exec_ref_prog_id_o <= ep_prog_word(launch_gnt_c, 0)[7:0];
+        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0];
+        ref_prog[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 0)[7:0];
+        ref_epoch[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 6)[31:0];
+      end else if (dec_gnt_c >= 0) begin
+        exec_ref_dec_o <= 1'b1;
+        exec_ref_prog_id_o <= dec_pend[dec_gnt_c] ? dec_pend_prog[dec_gnt_c]
+                                                  : ref_prog[dec_gnt_c];
+        exec_ref_epoch_o  <= dec_pend[dec_gnt_c] ? dec_pend_epoch[dec_gnt_c]
+                                                 : ref_epoch[dec_gnt_c];
+        dec_pend[dec_gnt_c] <= 1'b0;
+      end
+
+      // ================= reuse edge =================
+      // Catch the native generation up to the accepted owner's, one
+      // single-cycle pulse per step, only while the Core reports that
+      // Context drained (the Core asserts on a pulse with live obligations)
+      // and only after the previous pulse's increment was observed.
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (adv_wait[c] && (native_gen[c] != adv_base[c])) adv_wait[c] <= 1'b0;
+        if (advance_v[c]) begin
+          advance_gen_o[c] <= 1'b1;
+          adv_wait[c]      <= 1'b1;
+          adv_base[c]      <= native_gen[c];
+        end
+        if (gen_bad_v[c]) inv_q <= 1'b1;   // never launches: nonrepresentable or backward
       end
 
       // ================= MFE terminal -> completion =================
@@ -672,7 +1037,10 @@ module launch_ctl
       // descriptor in that context's FIFO order.
       if (comp_valid_o && comp_ready_i) begin
         comp_valid_o <= 1'b0;
-      end else if (!comp_valid_o && mfe_term_valid_i && mfe_term_ready_i) begin
+      end
+      // A departing completion and an arriving terminal may share an edge:
+      // mfe_term_ready_i includes comp_ready_i. Preserve the new event.
+      if (mfe_term_valid_i && mfe_term_ready_i) begin
         for (int c = 0; c < CONTEXT_COUNT; c++) begin
           if (mfe_term_txn_i[31:24] == 8'(c)) begin
             comp_valid_o <= 1'b1;
@@ -688,14 +1056,25 @@ module launch_ctl
 
 `ifndef SYNTHESIS
   always_ff @(posedge clk) begin
-    if (rst_n && placement_valid_o && placement_ready_i && win_valid_o && win_ready_i) begin
-      // not an error per se — independent channels — but flag sequencing surprises
-    end
-    if (rst_n && comp_valid_o && mfe_term_valid_i && mfe_term_ready_i && !comp_ready_i) begin
-      // a terminal accepted while a completion is still pending would be lost:
-      // the top must ensure term consumption waits for the completion slot.
-      // This is enforced structurally by consuming terminals only through
-      // this module's comp path; the assertion fires only on miswiring.
+    if (rst_n) begin
+      // install_service raises FC_STREAM_PROTOCOL_ERROR on inc+dec in one
+      // cycle: structurally impossible here (a dec is granted only when no
+      // launch is); this guard only catches a regression of that rule.
+      if (exec_ref_inc_o && exec_ref_dec_o) begin
+        $error("C040E_ASSERT launch_ctl exec_ref inc_and_dec_same_cycle");
+      end
+      // the Core asserts when advanceGen arrives with live obligations: the
+      // pulse is emitted only on the Core's own drained view, and nothing can
+      // revive that Context's obligations before its next launch.
+      if ((advance_gen_o & ~core_backend_drained_i) != '0) begin
+        $error("C040E_ASSERT launch_ctl advance_gen without a drained Context");
+      end
+      if (comp_valid_o && mfe_term_valid_i && mfe_term_ready_i && !comp_ready_i) begin
+        // a terminal accepted while a completion is still pending would be lost:
+        // the top must ensure term consumption waits for the completion slot.
+        // This is enforced structurally by consuming terminals only through
+        // this module's comp path; the assertion fires only on miswiring.
+      end
     end
   end
 `endif

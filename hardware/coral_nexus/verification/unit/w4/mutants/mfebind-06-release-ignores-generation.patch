@@ -1,0 +1,12 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -471,8 +471,7 @@
+ 
+   // Entry j belongs to owner `o`: the exact provenance triple.
+   function automatic logic bind_owner_is(input int j, input mfe_binding_owner_t o);
+-    return bind_ctx[j] == o.ctx_slot && bind_cgen[j] == o.ctx_generation &&
+-           bind_arena[j] == o.arena_generation;
++    return bind_ctx[j] == o.ctx_slot;
+   endfunction
+ 
+   // Entry j is the one record `slot` names: its binding AND its provenance.

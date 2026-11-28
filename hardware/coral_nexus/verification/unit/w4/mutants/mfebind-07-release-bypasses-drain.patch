@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -488,7 +488,7 @@
+     logic busy;
+     busy = 1'b0;
+     for (int i = 0; i < INFLIGHT; i++)
+-      if (rstate[i] != S_FREE && r_ctx[i] == o.ctx_slot && r_cgen[i] == o.ctx_generation &&
++      if (1'b0 && r_ctx[i] == o.ctx_slot && r_cgen[i] == o.ctx_generation &&
+           r_arena[i] == o.arena_generation)
+         busy = 1'b1;
+     return busy;

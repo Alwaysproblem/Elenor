@@ -54,7 +54,8 @@
 //     observed its own RETIRE_READY fire. A matched RETIRE closes the Arena
 //     through the real bank invalidations; TASK_COMPLETION follows only when
 //     that reclamation completed and the W4 closure fact is present. Parent
-//     resources stay with the Python Group.
+//     resources stay with the Python Group. A matched RETIRE is also the
+//     Tile's physical retirement fact (ctx_retired_o, below).
 //
 // RESOURCE_UPDATE sequencing (EVENT T2G). `version` is this Tile's pool
 // version: it changes only when the real ledger changed physical capacity.
@@ -237,6 +238,20 @@ module tile_ctrl_endpoint
   output logic [CONTEXT_COUNT-1:0] ctx_executable_o,
   output logic [CONTEXT_COUNT-1:0] ctx_cancelled_o,
   output owner_t [CONTEXT_COUNT-1:0] ctx_owner_o,
+
+  // ---- physical retirement fact (C041): the matched local RETIRE ----
+  // One-cycle pulse, registered on the edge that consumed a RETIRE honored
+  // for the EXACT Task: tile, slot, Context generation and the Arena
+  // generation of a RUNNING Task whose RETIRE_READY already fired, i.e.
+  // after its drain (the RETIRE_READY implied no pending launch). It is the
+  // only per-Task release trigger of Tile-local owner state (the mfe_top
+  // binding entries); a stale or unmatched RETIRE, a replayed RETIRE, a
+  // rollback, a compensation and rst_n never produce it. The three owner
+  // words are that Task's exact generations and are valid with the pulse.
+  output logic         ctx_retired_o,
+  output word_t        ctx_retired_slot_o,
+  output word_t        ctx_retired_generation_o,
+  output word_t        ctx_retired_arena_o,
 
   // ---- observability ----
   output logic [TICKET_ENTRIES-1:0] ticket_live_o,
@@ -1656,6 +1671,10 @@ module tile_ctrl_endpoint
     logic sent;
     if (!rst_n) begin
       st_valid[0] <= 1'b0;
+      ctx_retired_o <= 1'b0;
+      ctx_retired_slot_o <= '0;
+      ctx_retired_generation_o <= '0;
+      ctx_retired_arena_o <= '0;
       st_valid[1] <= 1'b0;
       st_words[0] <= '0;
       st_words[1] <= '0;
@@ -1821,6 +1840,19 @@ module tile_ctrl_endpoint
             hold_evt <= dsp_evt_entry;
           end
         end
+      end
+
+      // ---- physical retirement fact (C041): the RETIRE consumed this cycle
+      // was honored for its exact Task. One pulse with that Task's exact
+      // slot / Context generation / Arena generation, the cycle after the
+      // consuming edge; dsp_retire_auth is only ever set together with
+      // st_release[0] inside the applied dispatch.
+      ctx_retired_o <= 1'b0;
+      if (st_is_owned && st_release[0] && dsp_retire_auth) begin
+        ctx_retired_o <= 1'b1;
+        ctx_retired_slot_o <= 64'(tk_slot[dsp_t]);
+        ctx_retired_generation_o <= tk_gen[dsp_t];
+        ctx_retired_arena_o <= tk_arena[dsp_t];
       end
 
       // ---- ledger reply: the owner's answer becomes the ACK and the report ----

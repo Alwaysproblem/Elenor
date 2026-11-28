@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -558,7 +558,7 @@
+     end else begin
+       // A new entry is written only for a presentation that is not an exact
+       // re-presentation, and only into a free entry (never over a live one).
+-      if (bind_valid_i && bind_ready_o && !bind_same) begin
++      if (bind_valid_i && bind_ready_o) begin
+         bind_live_gated[bind_pick] <= 1'b1;
+         bind_id[bind_pick] <= bind_i.id;
+         bind_gen[bind_pick] <= bind_i.generation;

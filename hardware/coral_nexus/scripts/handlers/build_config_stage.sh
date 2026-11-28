@@ -21,16 +21,26 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 H="$(cd "$here/../.." && pwd)"
 ROOT="$(cd "$H/../.." && pwd)"
 
-prepare_only=0; config=""; out="out/coral_nexus/build"
+prepare_only=0; config=""; out="out/coral_nexus/build"; mutant=""
 while [ $# -gt 0 ]; do
   case "$1" in
     prepare-only|--prepare-only) prepare_only=1; shift ;;
     --config) config="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
+    --verification-mutant) mutant="$2"; shift 2 ;;
     *) echo "error: build: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$config" ] || { echo "error: build requires --config" >&2; exit 2; }
+if [ -n "$mutant" ]; then
+  case "$mutant" in
+    0202-pc-key-store|0203-tie-owner-const|0302-nonprefix-dispatch|0303-pc-only-fetch|0402-disable-csr-interlock|0404-shared-retire-head|0501-retire-coupled-to-stalled-peer) ;;
+    *) echo "error: unknown W2 verification mutant: $mutant" >&2; exit 2 ;;
+  esac
+  if [ "$prepare_only" = 1 ] || [ "$out" = out/coral_nexus/build ] || [ -e "$out/work" ] || [ -e "$out/libcn_cosim.so" ]; then
+    echo "error: a verification mutant requires an explicit fresh full-build directory" >&2; exit 2
+  fi
+fi
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
@@ -195,6 +205,21 @@ bash "$H/scripts/lib/materialize.sh" \
   echo "error: build: materialize failed; see $out/materialize.log" >&2; exit 1; }
 MANIFEST_SHA="$(sha256sum "$WORK/materialize_manifest.json" | awk '{print $1}')"
 echo "[build] materialized fresh work root: $WORK (manifest sha256 $MANIFEST_SHA)"
+mutation_sha=""
+if [ -n "$mutant" ]; then
+  patch="$H/patches/w2/mutants/$mutant.patch"
+  mutation_sha=$(sha256sum "$patch" | cut -d' ' -f1) || exit 1
+  # As in sources_tool._apply_patches: this copy lives below the outer .git. Without a
+  # discovery ceiling git can skip every hunk and return success against an unchanged model.
+  for mode in --check --apply; do
+    GIT_CEILING_DIRECTORIES="$WORK" git -C "$WORK/coralnpu" apply "$mode" --verbose "$patch" \
+      >> "$out/mutation-apply.log" 2>&1 || { cat "$out/mutation-apply.log" >&2; exit 1; }
+  done
+  if grep -Fq 'Skipped patch' "$out/mutation-apply.log"; then
+    echo "error: mutation not applied to the materialized sources" >&2; exit 1
+  fi
+  echo "[build] applied verification mutant $mutant ($mutation_sha) to the materialized copy only"
+fi
 
 # ---- in-container offline build script (written into /out, executed inside)
 cat > "$out/cosim_build_inside.sh" <<'INSIDE'
@@ -258,7 +283,7 @@ fi
 [ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
 LIB_SHA="$(cat "$out/library.sha256")"
 
-python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" <<'PY'
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" <<'PY'
 import json, sys
 from pathlib import Path
 
@@ -279,6 +304,8 @@ meta = {
         "vendor_dir": "out/coral_nexus/C005/work-coralnpu/vendor-cache",
     },
 }
+if sys.argv[9]:
+    meta["mutation"] = {"name": sys.argv[9], "sha256": sys.argv[10]}
 (Path(out) / "build_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
 print(json.dumps(meta, indent=2, sort_keys=True))
 PY

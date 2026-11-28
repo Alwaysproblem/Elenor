@@ -1,0 +1,11 @@
+--- a/mfe_top.sv
++++ b/mfe_top.sv
+@@ -310,7 +310,7 @@
+         if (bind_cgen[j] == bind_i.ctx_generation && bind_arena[j] == bind_i.arena_generation) begin
+           if (bind_size[j] == bind_i.size && bind_r[j] == bind_i.readable &&
+               bind_w[j] == bind_i.writable) bind_same = 1'b1;
+-          else bind_conflict = 1'b1;
++          else bind_same = 1'b1;
+         end else begin
+           // another Context generation of this slot: a dead Task's replay
+           bind_conflict = 1'b1;

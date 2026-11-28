@@ -29,7 +29,7 @@ import hashlib
 import json
 import sys
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -215,8 +215,7 @@ def validate_scenario(document: Any, *, source: str = "<scenario>") -> SmokeScen
   outcome = expect["outcome"]
   if outcome not in (OUTCOME_PASS, OUTCOME_FAULT_OR_INCOMPLETE):
     raise _fail(
-      ".expect.outcome",
-      f"expected one of {(OUTCOME_PASS, OUTCOME_FAULT_OR_INCOMPLETE)}, got {outcome!r}",
+      ".expect.outcome", f"expected one of {(OUTCOME_PASS, OUTCOME_FAULT_OR_INCOMPLETE)}, got {outcome!r}"
     )
   inject = document.get("inject")
   inject_offset: int | None = None
@@ -275,9 +274,7 @@ def validate_scenario(document: Any, *, source: str = "<scenario>") -> SmokeScen
       )
   fault_ring_writes: int | None = None
   if outcome == OUTCOME_PASS:
-    fault_ring_writes = _positive_int(
-      terminal["fault_ring_writes"], ".expect.terminal.fault_ring_writes"
-    )
+    fault_ring_writes = _positive_int(terminal["fault_ring_writes"], ".expect.terminal.fault_ring_writes")
   retire_records: int | None = None
   if outcome == OUTCOME_PASS:
     if "retire_records" not in expect:
@@ -288,7 +285,6 @@ def validate_scenario(document: Any, *, source: str = "<scenario>") -> SmokeScen
       ".expect.retire_records",
       "a negative outcome never authorizes execution, so no exact retire count is meaningful",
     )
-
 
   budget = document["budget"]
   if not isinstance(budget, dict) or set(budget) != {"max_cycles"}:
@@ -558,20 +554,115 @@ def _post_reset_closure(group: TileGroup) -> dict[str, Any]:
     result["reset_error"] = f"{type(exc).__name__}: {exc}"
     return result
   residual = sorted(set(group.unclosed_l2_objects()) | set(group.native_services.execution_unclosed()))
-  tickets = [
-    f"txn={ticket.txn_id}:{ticket.state.name}" for ticket in group.admission.tickets.values()
-  ]
+  tickets = [f"txn={ticket.txn_id}:{ticket.state.name}" for ticket in group.admission.tickets.values()]
   result["residual_after_reset"] = sorted(residual + tickets)
   return result
 
 
+@dataclass
+class ExecutionWindow:
+  end_cycle: int
+  retirements: list[tuple[int, cn_abi.NativeRetirement]]
+  status: dict[str, dict[str, Any]]
+  credit_closed: bool
+  seq_closed: bool
+  staged_clear: bool
+  unclosed: list[str]
+  incomplete: dict[str, Any] | None
+
+  def retire_bytes(self) -> bytes:
+    rows = (
+      {"tile": tile, "lane": r.lane, "edge_ordinal": r.edge_ordinal, "words": list(r.words)}
+      for tile, r in self.retirements
+    )
+    return b"".join((json.dumps(row, sort_keys=True) + "\n").encode() for row in rows)
+
+
+def drive_group(
+  group: TileGroup,
+  ports: Mapping[int, RtlTileBackend],
+  cycle: int,
+  max_cycles: int,
+  *,
+  before_step: Callable[[int], None] | None = None,
+  after_step: Callable[[int, TileGroup], None] | None = None,
+) -> ExecutionWindow:
+  """One clock authority for the scalar smoke and the observed native loop."""
+  ordered_ports = sorted(ports.items())
+  retirements: list[tuple[int, cn_abi.NativeRetirement]] = []
+
+  def collect_retirements() -> None:
+    for tile, port in ordered_ports:
+      while port.poll_retirement():
+        record = port.pop_retirement()
+        if record is not None:
+          retirements.append((tile, record))
+
+  end = cycle + max_cycles
+  done = False
+  run_error: tuple[str, BaseException] | None = None
+  while not done and cycle < end:
+    if before_step is not None:
+      before_step(cycle)
+    try:
+      done = group.step(cycle)
+    except cn_abi.CnAbiError as exc:
+      run_error = ("fatal", exc)
+      break
+    except MemoryInvariantError as exc:
+      run_error = ("protocol", exc)
+      break
+    if done and group.sequencer.faulted and not group.reset_domain.is_done:
+      # TileGroup.step reports task completion, not completion of the fail-stop reset FSM.
+      done = False
+    collect_retirements()
+    if after_step is not None:
+      after_step(cycle, group)
+    cycle += 1
+  collect_retirements()
+
+  status = _bp_status(ports)
+  fatal = {str(t): p.fatal_incomplete for t, p in ordered_ports if p.fatal_incomplete is not None}
+  credit_closed = group.credit_invariants_hold() and all(
+    s.get("accepted_but_unreturned_credit") == 0 for s in status.values()
+  )
+  seq_closed = all(s.get("message_seq_gap_seen") == 0 and s.get("fatal_code") == 0 for s in status.values())
+  staged_clear = all(s.get("staged_pending") == 0 for s in status.values())
+  unclosed = sorted(set(group.unclosed_l2_objects()) | set(group.native_services.execution_unclosed()))
+  verdict, cause = classify_run(
+    run_error_kind=run_error[0] if run_error else None,
+    run_error=run_error[1] if run_error else None,
+    fatal_latched=bool(fatal),
+    done=done,
+    credit_closed=credit_closed,
+    seq_closed=seq_closed,
+    staged_clear=staged_clear,
+    unclosed=unclosed,
+    budget_cycles=max_cycles,
+  )
+  incomplete = None
+  if verdict is not None:
+    incomplete = build_incomplete_document(
+      verdict=verdict,
+      cause=cause,
+      cycle=cycle,
+      budget_cycles=max_cycles,
+      timed_out=verdict == "INCOMPLETE_TIMEOUT",
+      credit_closed=credit_closed,
+      seq_closed=seq_closed,
+      bp_status=status,
+      unclosed=unclosed,
+      residual_pending=_residual_pending(group, ports),
+      retire_records_collected=len(retirements),
+      fatal_details=fatal or None,
+    )
+  return ExecutionWindow(
+    cycle, retirements, status, credit_closed, seq_closed, staged_clear, unclosed, incomplete
+  )
+
+
 def run_cosim(
-  scenario: Path,
-  backend: str,
-  rtl_tile_mask: int,
-  config: Path,
-  out: Path,
-  library: Path | None = None,
+  scenario: Path, backend: str, rtl_tile_mask: int, config: Path, out: Path, library: Path | None = None
 ) -> int:
   """Run one cosim scenario to its verdict; exit codes per the module docstring.
 
@@ -686,10 +777,7 @@ def _run_cosim_impl(
 
   # ---- cross-checks against the release-owned launch binding table ---------------------------
   bindings = release.bindings
-  for side, name, permission in (
-    ("input", scen.input_binding, "r"),
-    ("output", scen.output_binding, "w"),
-  ):
+  for side, name, permission in (("input", scen.input_binding, "r"), ("output", scen.output_binding, "w")):
     binding = bindings.get(name)
     if binding is None:
       raise CosimInputError(f"scenario $.{side}.binding {name!r} is not a release launch binding")
@@ -712,9 +800,7 @@ def _run_cosim_impl(
   hw = HardwareConfig().with_overrides(num_tiles=num_tiles)
   sim = SimConfig(fidelity="full_memory", context_count=context_count)
   module = load_workload_ir(str(mlir_path))
-  program = compile_program(
-    module, hw, sim, binding_assumptions=bindings, source_name=scen.kernel_mlir
-  )
+  program = compile_program(module, hw, sim, binding_assumptions=bindings, source_name=scen.kernel_mlir)
   loaded = load_program(program, hw, sim, actual_bindings=bindings)
   if not isinstance(loaded.compiled.entry, ExecTileGroupTask):
     raise CosimInputError(
@@ -727,11 +813,7 @@ def _run_cosim_impl(
   store = ByteStore()
   ports = {
     tile: RtlTileBackend(
-      tile,
-      library=library_path,
-      is_unit_stub=False,
-      setups=(setup,),
-      incomplete_out_dir=out_dir,
+      tile, library=library_path, is_unit_stub=False, setups=(setup,), incomplete_out_dir=out_dir
     )
     for tile in rtl_tiles
   }
@@ -763,10 +845,7 @@ def _run_cosim_impl(
   identity = identities[scen.launch_slot]
   for role_id, role in sorted(entry.role_bindings.items()):
     group.admission.register_launch(
-      entry.binding_id,
-      role_id=role_id,
-      identity=identity,
-      descriptors=tuple(launch_descriptors(role)),
+      entry.binding_id, role_id=role_id, identity=identity, descriptors=tuple(launch_descriptors(role))
     )
 
   # ---- deterministic corruption (negative scenarios only, before any execution) ---------------
@@ -793,83 +872,15 @@ def _run_cosim_impl(
   # nothing, so the admission ticket never closes and the budget must expire as INCOMPLETE.
   if scen.suppress_retire_authorization:
     group.retirement.suppress_authorization = True
-  retirements: list[tuple[int, cn_abi.NativeRetirement]] = []
-  budget_end = cycle + scen.max_cycles
-  done = False
-  run_error: tuple[str, BaseException] | None = None
-  while not done and cycle < budget_end:
-    try:
-      done = group.step(cycle)
-    except cn_abi.CnAbiError as exc:
-      run_error = ("fatal", exc)
-      break
-    except MemoryInvariantError as exc:
-      run_error = ("protocol", exc)
-      break
-    if done and group.sequencer.faulted and not group.reset_domain.is_done:
-      # TileGroup.step() reports only the task ledger: its all_done omits the reset FSM. A
-      # faulted run is controlled-complete only once the observed fail-stop drain reaches DONE;
-      # until then the harness keeps ticking or the budget expires as INCOMPLETE_TIMEOUT.
-      done = False
-    for tile, port in sorted(ports.items()):
-      while port.poll_retirement():
-        record = port.pop_retirement()
-        if record is not None:
-          retirements.append((tile, record))
-    cycle += 1
-  for tile, port in sorted(ports.items()):  # final drain: collected records are always evidence
-    while port.poll_retirement():
-      record = port.pop_retirement()
-      if record is not None:
-        retirements.append((tile, record))
-
-  # ---- closure and verdict -------------------------------------------------------------------
-  status = _bp_status(ports)
-  fatal_incomplete = {
-    str(tile): port.fatal_incomplete
-    for tile, port in sorted(ports.items())
-    if port.fatal_incomplete is not None
-  }
-  credit_closed = group.credit_invariants_hold() and all(
-    int(snap.get("accepted_but_unreturned_credit", 0)) == 0 for snap in status.values()
-  )
-  seq_closed = all(
-    int(snap.get("message_seq_gap_seen", 0)) == 0 and int(snap.get("fatal_code", 0)) == 0
-    for snap in status.values()
-  )
-  staged_clear = all(int(snap.get("staged_pending", 0)) == 0 for snap in status.values())
-  unclosed = sorted(set(group.unclosed_l2_objects()) | set(group.native_services.execution_unclosed()))
-
-  incomplete_verdict, cause = classify_run(
-    run_error_kind=run_error[0] if run_error is not None else None,
-    run_error=run_error[1] if run_error is not None else None,
-    fatal_latched=bool(fatal_incomplete),
-    done=done,
-    credit_closed=credit_closed,
-    seq_closed=seq_closed,
-    staged_clear=staged_clear,
-    unclosed=unclosed,
-    budget_cycles=scen.max_cycles,
-  )
-
-  if incomplete_verdict is not None:
-    document = build_incomplete_document(
-      verdict=incomplete_verdict,
-      cause=cause,
-      cycle=cycle,
-      budget_cycles=scen.max_cycles,
-      timed_out=incomplete_verdict == "INCOMPLETE_TIMEOUT",
-      credit_closed=credit_closed,
-      seq_closed=seq_closed,
-      bp_status=status,
-      unclosed=unclosed,
-      residual_pending=_residual_pending(group, ports),
-      retire_records_collected=len(retirements),
-      fatal_details=fatal_incomplete or None,
-    )
-    write_incomplete(out_dir, document)
+  observed = drive_group(group, ports, cycle, scen.max_cycles)
+  cycle, retirements, status = observed.end_cycle, observed.retirements, observed.status
+  credit_closed, seq_closed = observed.credit_closed, observed.seq_closed
+  staged_clear, unclosed = observed.staged_clear, observed.unclosed
+  if observed.incomplete is not None:
+    doc = observed.incomplete
+    path = write_incomplete(out_dir, doc)
     suffix = "; negative outcome satisfied" if scen.negative else ""
-    print(f"cosim: {incomplete_verdict}: {cause} ({out_dir / 'incomplete.json'}){suffix}", file=sys.stderr)
+    print(f"cosim: {doc['verdict']}: {doc['cause']} ({path}){suffix}", file=sys.stderr)
     return EXIT_INCOMPLETE
 
   # ---- controlled completion: golden comparison, then the sealed evidence trio ---------------
@@ -880,9 +891,7 @@ def _run_cosim_impl(
   byte_failures = compare_bytes_exact(scen.output_bytes, output_actual)
   golden_failures = list(byte_failures)
   if scen.expect_retire_records is not None and len(retirements) != scen.expect_retire_records:
-    golden_failures.append(
-      f"retire records: got {len(retirements)}, expected {scen.expect_retire_records}"
-    )
+    golden_failures.append(f"retire records: got {len(retirements)}, expected {scen.expect_retire_records}")
   sequencer_faulted = bool(group.sequencer.faulted)
   if sequencer_faulted != scen.expect_sequencer_faulted:
     golden_failures.append(
@@ -914,19 +923,7 @@ def _run_cosim_impl(
     faulted=sequencer_faulted, golden_failures=tuple(golden_failures), negative=scen.negative
   )
 
-  retire_lines = [
-    json.dumps(
-      {
-        "tile": tile,
-        "lane": record.lane,
-        "edge_ordinal": record.edge_ordinal,
-        "words": list(record.words),
-      },
-      sort_keys=True,
-    )
-    for tile, record in retirements
-  ]
-  retire_bytes = ("\n".join(retire_lines) + "\n").encode() if retire_lines else b""
+  retire_bytes = observed.retire_bytes()
   out_dir.mkdir(parents=True, exist_ok=True)
   (out_dir / "retirements.jsonl").write_bytes(retire_bytes)
 
@@ -938,10 +935,7 @@ def _run_cosim_impl(
   manifest = {
     "schema": MANIFEST_SCHEMA,
     "scenario": {"path": str(scenario_path), "sha256": _sha256_file(scenario_path), "name": scen.name},
-    "release_scenario": {
-      "path": scen.release_scenario,
-      "sha256": _sha256_file(release_path),
-    },
+    "release_scenario": {"path": scen.release_scenario, "sha256": _sha256_file(release_path)},
     "config": {"path": str(config_path), "sha256": _sha256_file(config_path), "target": target["name"]},
     "library": {"path": str(library_path), "sha256": _sha256_file(library_path)},
     "kernel_mlir": {"path": scen.kernel_mlir, "sha256": _sha256_file(mlir_path)},

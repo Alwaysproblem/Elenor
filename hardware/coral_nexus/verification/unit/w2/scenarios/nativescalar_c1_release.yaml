@@ -1,0 +1,34 @@
+schema: cn_program_scenario/v1
+name: nativescalar_c1_release
+# C041: the narrow standalone release specification of the C1 (cs1_c1) C038 packages.
+#
+# t58_cold_warm.yaml pins the C2 build (target context_count 2); its packages cannot be fed to a C1 run
+# and this file never re-labels them. The Loader checks every sealed package against the target it was
+# built for (target_fingerprint.context_count), so the C1 packages are a second real
+# `cn package --binding verification/unit/w2/nativescalar/bindings/scalar_ctl_v1.c1.yaml
+#  --config configs/cs1_c1.yaml --out out/coral_nexus/C041/packages/c1` of the same sealed source.
+# Linked images are byte-identical to the C2 build; the freeze and both package hashes differ.
+#
+# This file carries ONLY what a C1 scalar launch consumes (two pinned slots and the launch bindings);
+# the T58 residency sequences, fixtures and expected counters stay in t58_cold_warm.yaml.
+# launch_bindings must stay exactly {X, Y}: `load_program_release` hands the whole table to the
+# Loader, which requires it to equal the sealed compiled control plane's global inputs.
+slot_freeze: slot_freeze.json
+slots:
+  A:
+    package: A/package.json
+    package_hash: 4b93bbc01fc93bfb5122f322913db2430eca1299ef4de5831901f5098aecb247
+    hbm_iova: 0x300000
+  B:
+    package: B/package.json
+    package_hash: 1671dc172001a2881c05e48ac2819ff9261aef229f1ee64d48e2e57b4928aff8
+    hbm_iova: 0x301000
+launch_bindings:
+  X: { base_iova: 0x100000, size_bytes: 32, permissions: r }
+  Y: { base_iova: 0x200000, size_bytes: 32, permissions: w }
+release:
+  # canonical digest of slot_freeze.json without its `packages` mapping (C038 commitment rule)
+  freeze_sha256: cba6cc9c67e173d20f781b186c32c3de18bdbe00fdc904f1ee866d2c5120354b
+  image_sha256:
+    A: a4df3790410228418027b44052cf0b64b4a4c7e3a05906eb4813256e6365d6a4
+    B: e0db486e5fdd8011c213092226d41319b4803b24855938d5b371527dadd708c7

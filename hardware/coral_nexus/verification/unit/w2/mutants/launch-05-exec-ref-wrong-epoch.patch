@@ -1,0 +1,15 @@
+# Behavioral mutant of launch_ctl.sv exec_ref pulse identity.
+# The inc carries an epoch one past the launching Context's program
+# identity, so the reference the dec later releases is not the one the
+# launch took (the serial inc/dec identity pairing).
+# Must be killed by an executed C041L_ASSERT in tb_launch_ctl_setup
+# (expected kill: 'the inc identity is not the launching Context's
+# program'), at every Context count.
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -1005,4 +1005,4 @@
+         exec_ref_inc_o <= 1'b1;
+         exec_ref_prog_id_o <= ep_prog_word(launch_gnt_c, 0)[7:0];
+-        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0];
++        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0] + 32'd1;
+         ref_prog[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 0)[7:0];

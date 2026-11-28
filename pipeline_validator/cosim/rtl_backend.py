@@ -22,6 +22,10 @@ Responsibilities:
     typed metadata (`install_handle`, never payload bytes); native retirement lanes surface
     through `poll_retirement`/`pop_retirement` as structurally decoded `NativeRetirement`
     entries with the accepting edge ordinal.
+  - Optional `g2t_not_before(msg) -> cycle` (default None) withholds the HEADER of a newly queued
+    G2T message from the pins until that absolute Group cycle: sequence number, credit and queue
+    position are untouched, a presented beat is never retracted and body beats are never delayed.
+    It is a finite transport delay for a held-head witness, never an ACK or a ready override.
   - On `CN_ERR_FATAL_DUT`, freezes further ticks and writes an `INCOMPLETE_FATAL` record with the
     residual pending set — including partial payload state and the setup/retire obligations —
     never fabricating a clean drain.
@@ -35,7 +39,8 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +63,46 @@ BEAT_ALIGN_BYTES = 8
 
 # The retiring lane payload of one native retirement record (16 little-endian u32 words).
 RETIRE_LANE_BYTES = 64
+
+
+@dataclass(frozen=True)
+class G2TAcceptance:
+  """One G2T beat the DUT accepted at P1, with the exact bytes that were on the pins.
+
+  The bytes are the in-flight transmitted beat the C ABI receipt was matched against (never a
+  re-pack of the message), so an observer sees what the Tile actually consumed.
+  """
+
+  channel: str
+  message_type: str
+  message_seq: int
+  beat_index: int  # 0 = the header frame; >0 = a body beat
+  beat_count: int  # header + body beats of the logical message
+  beat: bytes
+  not_before: int  # first presentation was withheld until this Group cycle (0 = never withheld)
+
+
+@dataclass(frozen=True)
+class TickObservation:
+  """Read-only P1 facts of one `step()`, built only for an attached observer.
+
+  `presented` are the G2T beats offered on the pins this tick; every one missing from
+  `g2t_accepted` was valid and not ready at P1 (a head withheld by `g2t_not_before` is not on
+  the pins and is listed in `withheld` instead). `records` is every typed collect record of the
+  tick in collect order (acceptance receipts, T2G beats, retire lanes) and `t2g_body` holds the
+  indices of the T2G beats that are blob body beats rather than header frames. Nothing here is
+  derived from what the Group merely sent: an acceptance appears only when the C ABI reported
+  its P1 receipt.
+  """
+
+  cycle: int
+  posedge: int  # DUT posedge_count after this tick's edge (the retire lanes' edge ordinal)
+  program_input_gated: bool  # bp_tick held PROGRAM input off the DUT pins (trusted setup pending)
+  presented: tuple[tuple[str, bytes], ...]
+  g2t_accepted: tuple[G2TAcceptance, ...]
+  records: tuple[cn_abi.CollectedRecord, ...]
+  withheld: tuple[tuple[str, int], ...]
+  t2g_body: tuple[int, ...]
 
 
 def _uint_field(msg: BoundaryMessage, name: str) -> int:
@@ -184,13 +229,15 @@ def beat_payload_bytes(beat: bytes, remaining: int) -> bytes:
 class _OutMessage:
   """One outbound logical message: header + body beats and the credit bookkeeping position."""
 
-  __slots__ = ("beat_index", "beats", "header_accepted", "message")
+  __slots__ = ("beat_index", "beats", "header_accepted", "message", "not_before", "presented")
 
-  def __init__(self, message: BoundaryMessage, beats: list[bytes]) -> None:
+  def __init__(self, message: BoundaryMessage, beats: list[bytes], not_before: int = 0) -> None:
     self.message = message
     self.beats = beats
     self.beat_index = 0
     self.header_accepted = False
+    self.not_before = not_before  # Group cycle the header may first be presented in
+    self.presented = False  # once offered, a beat is never retracted
 
   @property
   def done(self) -> bool:
@@ -248,6 +295,7 @@ class RtlTileBackend:
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
     gate_notify_consumer: bool = True,
+    g2t_not_before: Callable[[BoundaryMessage], int] | None = None,
   ) -> None:
     self._tile_id = tile_id
     self._is_unit_stub = is_unit_stub
@@ -259,6 +307,7 @@ class RtlTileBackend:
     self._setups = tuple(setups)
     self._program_blob_max = int(program_blob_max)
     self.gate_notify_consumer = bool(gate_notify_consumer)
+    self.g2t_not_before = g2t_not_before
     self.credits = ChannelCreditLedger(channel_capacities)
     self.abi = cn_abi.load(library)
 
@@ -298,6 +347,14 @@ class RtlTileBackend:
     self._last_step_cycle: int | None = None
     self._last_posedge = int(self.abi.status().posedge_count)
     self.fatal_incomplete: dict[str, Any] | None = None
+    # Optional read-only per-tick observer (C041 trace capture). Nothing is journalled and no
+    # object is built while none is attached; a failing observer can never alter a step.
+    self._observer: Callable[[TickObservation], None] | None = None
+    self._obs_g2t: list[G2TAcceptance] = []
+    self._obs_records: list[cn_abi.CollectedRecord] = []
+    self._obs_t2g_body: list[int] = []
+    self._obs_setup_committed = 0
+    self.observer_errors: list[str] = []
 
   def _make_cfg(self) -> cn_abi.CnBeginCfg:
     cfg = cn_abi.CnBeginCfg()
@@ -379,9 +436,16 @@ class RtlTileBackend:
     )
     header = stamped.pack_wire()
     beats = segment_beats(header, msg.payload, self._g2t_slot_len[msg.channel])
+    not_before = 0
+    if self.g2t_not_before is not None:
+      not_before = self.g2t_not_before(stamped)
+      if isinstance(not_before, bool) or not isinstance(not_before, int) or not_before < 0:
+        raise cn_abi.CnAbiError(
+          "NOT_BEFORE_INVALID", f"g2t_not_before returned {not_before!r} for {stamped.message_type}"
+        )
     self.credits.pool(msg.channel, "G2T").reserve_on_send()
     self._tx_seq[link] = seq + 1
-    self._g2t_queues[msg.channel].append(_OutMessage(stamped, beats))
+    self._g2t_queues[msg.channel].append(_OutMessage(stamped, beats, not_before))
     return header
 
   def poll_inbound(self) -> bool:
@@ -419,6 +483,8 @@ class RtlTileBackend:
     self._last_step_cycle = cycle
 
     drive_items: list[tuple[int, bytes | memoryview]] = []
+    observer = self._observer
+    withheld: list[tuple[str, int]] = []
     for ch in wire.CHANNELS:
       sid = self._g2t_slot_by_ch[ch]
       inflight = self._g2t_inflight[ch]
@@ -426,9 +492,15 @@ class RtlTileBackend:
         self._g2t_inflight[ch] = self._g2t_queues[ch].popleft()
         inflight = self._g2t_inflight[ch]
       if inflight is not None and not inflight.done:
-        drive_items.append((sid, inflight.beats[inflight.beat_index]))
-      else:
-        drive_items.append((sid, b""))
+        # An optional finite delay withholds the HEADER from the pins until `not_before`; a
+        # presented beat and every body beat are never delayed or retracted.
+        if inflight.beat_index > 0 or inflight.presented or cycle >= inflight.not_before:
+          inflight.presented = True
+          drive_items.append((sid, inflight.beats[inflight.beat_index]))
+          continue
+        if observer is not None:
+          withheld.append((ch, inflight.not_before))
+      drive_items.append((sid, b""))
 
     for spec in self.slot_specs:
       if spec["dir"] == "T2G":
@@ -450,6 +522,17 @@ class RtlTileBackend:
         raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc} while draining a full ring")
       self._process_records(records)
       trc = self.abi.tick()
+    presented: tuple[tuple[str, bytes], ...] = ()
+    program_gated = False
+    if self._observer is not None:
+      presented = tuple(
+        (self._ch_by_slot[sid][0], bytes(data))
+        for sid, data in drive_items
+        if data and self._ch_by_slot[sid][1] == "G2T"
+      )
+      # bp_tick keeps PROGRAM input off the DUT pins until the trusted setup table is complete.
+      program_gated = self._obs_setup_committed < len(self._setups)
+
     st = self.abi.status()
     if int(st.posedge_count) != self._last_posedge + 1:
       raise cn_abi.CnAbiError(
@@ -457,11 +540,14 @@ class RtlTileBackend:
         f"expected posedge {self._last_posedge + 1}, got {int(st.posedge_count)}",
       )
     self._last_posedge = int(st.posedge_count)
+    if self._observer is not None:
+      self._obs_setup_committed = int(st.setup_committed)
 
     crc, records = self.abi.collect()
     if crc != cn_abi.CN_OK:
       raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc}")
     self._process_records(records)
+    self._notify_observer(cycle, presented, program_gated, tuple(withheld))
 
     if trc == cn_abi.CN_ERR_FATAL_DUT:
       self._record_incomplete_fatal(cycle, st)
@@ -473,6 +559,8 @@ class RtlTileBackend:
 
   def _process_records(self, records: list[cn_abi.CollectedRecord]) -> None:
     for rec in records:
+      if self._observer is not None:
+        self._obs_records.append(rec)
       if rec.kind == cn_abi.CN_REC_RETIRE:
         self._retirements.append(cn_abi.NativeRetirement.parse(rec))
         continue
@@ -497,6 +585,18 @@ class RtlTileBackend:
       raise cn_abi.CnAbiError(
         "BEAT_LEN_MISMATCH", f"G2T {ch}: accepted {rec.byte_len} bytes, drove {len(expected)}"
       )
+    if self._observer is not None:
+      self._obs_g2t.append(
+        G2TAcceptance(
+          channel=ch,
+          message_type=inflight.message.message_type,
+          message_seq=inflight.message.message_seq,
+          beat_index=inflight.beat_index,
+          beat_count=len(inflight.beats),
+          beat=expected,
+          not_before=inflight.not_before,
+        )
+      )
     first_beat = inflight.beat_index == 0
     inflight.beat_index += 1
     if first_beat:
@@ -513,6 +613,8 @@ class RtlTileBackend:
     if partial is not None:
       # A partial received packet keeps its credit and accepts its own remaining body beats;
       # they need no further credit even on a capacity-1 link.
+      if self._observer is not None:
+        self._obs_t2g_body.append(len(self._obs_records) - 1)
       data = beat_payload_bytes(rec.data, partial.remaining)
       partial.body += data
       if not partial.complete:
@@ -643,6 +745,44 @@ class RtlTileBackend:
         json.dumps(doc, indent=2, sort_keys=True) + "\n"
       )
 
+  def attach_observer(self, observer: Callable[[TickObservation], None] | None) -> None:
+    """Attach (or detach with `None`) a read-only per-tick observer.
+
+    The observer is called once per step after the tick's records were processed and before the
+    step returns or raises, so a fatal tick keeps its P1 facts. It must not mutate anything it is
+    handed; an exception it raises is recorded in `observer_errors` and never changes the step.
+    """
+    self._observer = observer
+    self._obs_g2t.clear()
+    self._obs_records.clear()
+    self._obs_t2g_body.clear()
+
+  def _notify_observer(
+    self, cycle: int, presented: tuple[tuple[str, bytes], ...], program_gated: bool,
+    withheld: tuple[tuple[str, int], ...],
+  ) -> None:
+    observer = self._observer
+    if observer is None:
+      return
+    observation = TickObservation(
+      cycle=cycle,
+      posedge=self._last_posedge,
+      program_input_gated=program_gated,
+      presented=presented,
+      g2t_accepted=tuple(self._obs_g2t),
+      records=tuple(self._obs_records),
+      t2g_body=tuple(self._obs_t2g_body),
+      withheld=withheld,
+    )
+    self._obs_g2t.clear()
+    self._obs_records.clear()
+    self._obs_t2g_body.clear()
+    try:
+      observer(observation)
+    except Exception as exc:  # observation is evidence, never a participant in the step
+      if len(self.observer_errors) < 64:
+        self.observer_errors.append(f"cycle {cycle}: {type(exc).__name__}: {exc}")
+
   def retire_external_events(self, events: set[str] | tuple[str, ...]) -> None:
     _ = events
 
@@ -670,6 +810,10 @@ class RtlTileBackend:
     self.credits.reset()
     self._last_step_cycle = None
     self._last_posedge = int(self.abi.status().posedge_count)
+    self._obs_g2t.clear()
+    self._obs_records.clear()
+    self._obs_t2g_body.clear()
+    self._obs_setup_committed = 0
     self.fatal_incomplete = None
 
   def close(self) -> None:

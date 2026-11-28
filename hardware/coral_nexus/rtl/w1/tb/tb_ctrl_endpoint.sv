@@ -16,7 +16,9 @@
 //   HOLD/BIND never execute; FINAL starts the Task only after its ACK fired;
 //   two Contexts never oversell; stale tickets compensate; BIND mismatch /
 //   zero descriptors; a bind fault compensates before FINAL; RETIRE needs the
-//   exact authority; a delayed bank invalidation delays TASK_COMPLETION;
+//   exact authority and publishes exactly one physical retirement of that
+//   Task (ctx_retired_o), never for a stale or unmatched RETIRE; a delayed
+//   bank invalidation delays TASK_COMPLETION;
 //   CTRL/EVENT backpressure keeps frames stable and sequences gapless; a
 //   reset DRAIN waits for an EVENT byte still on the link.
 //
@@ -117,6 +119,13 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
   logic [TICKETS-1:0] ticket_live_o;
   word_t pool_version_o;
   logic proto_error_o, silent_drop_o, owner_error_o, ledger_busy_o, report_fire_o;
+  // physical retirement fact: one pulse per matched RETIRE, carrying that
+  // Task's exact slot / Context generation / Arena generation
+  logic ctx_retired_o;
+  word_t ctx_retired_slot_o, ctx_retired_generation_o, ctx_retired_arena_o;
+  longint unsigned retired_pulses = 0;
+  word_t retired_slot = '0, retired_gen = '0, retired_arena = '0;
+  logic retired_bad = 1'b0;
   logic [TIX_W-1:0] proto_error_tix_o;
   logic [2:0] report_kind_o, t2g_ctrl_kind_o, t2g_evt_kind_o, t2g_evt_rpt_o;
   word_t report_version_o, report_arena_o;
@@ -177,6 +186,10 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
     .silent_drop_o(silent_drop_o), .owner_error_o(owner_error_o),
     .ledger_busy_o(ledger_busy_o), .report_fire_o(report_fire_o),
     .report_kind_o(report_kind_o), .report_version_o(report_version_o), .report_arena_o(report_arena_o),
+    .ctx_retired_o(ctx_retired_o),
+    .ctx_retired_slot_o(ctx_retired_slot_o),
+    .ctx_retired_generation_o(ctx_retired_generation_o),
+    .ctx_retired_arena_o(ctx_retired_arena_o),
     .t2g_ctrl_kind_o(t2g_ctrl_kind_o), .t2g_evt_kind_o(t2g_evt_kind_o), .t2g_evt_rpt_o(t2g_evt_rpt_o)
   );
 
@@ -300,6 +313,23 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
   function automatic logic [DESC_W-1:0] desc_bits(input int c, input int k);
     return launch_desc_flat_o[(c*DESC_SLOTS + k)*DESC_W +: DESC_W];
   endfunction
+
+  // ---- physical retirement fact monitor: one pulse per matched RETIRE ----
+  // The pulse is the cycle after the consuming edge, when the Task has
+  // already left RUNNING; its three words are that Task's exact generations.
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      retired_pulses <= 64'd0;
+      retired_bad <= 1'b0;
+    end else if (ctx_retired_o) begin
+      retired_pulses <= retired_pulses + 64'd1;
+      retired_slot <= ctx_retired_slot_o;
+      retired_gen <= ctx_retired_generation_o;
+      retired_arena <= ctx_retired_arena_o;
+      if (64'(ctx_retired_slot_o) >= 64'(CONTEXT_COUNT)) retired_bad <= 1'b1;
+      else if (ctx_accepted_o[int'(ctx_retired_slot_o)]) retired_bad <= 1'b1;
+    end
+  end
 
   // ---- link monitor: every T2G fire is logged; a stalled frame is stable ----
   always @(posedge clk) begin
@@ -631,12 +661,16 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
   endtask
   // DRAIN -> RETIRE_READY -> RETIRE -> real bank invalidation -> TASK_COMPLETION.
   task automatic finish_task(input int c, input task_status_t status, input word_t fault_ref, input string label);
-    longint unsigned prior_acks;
+    longint unsigned prior_acks, prior_retired;
     expect_terminal(1'b0, c, slot_gen[c], 64'd0, 64'd0, {label, ": RETIRE_READY"});
     prior_acks = inv_acks;
+    prior_retired = retired_pulses;
     retire(c, slot_gen[c], slot_arena[c], TILE);
     for (int i = 0; i < 400 && inv_acks == prior_acks; i++) tick();
     check(inv_acks > prior_acks, {label, ": the matched RETIRE started real bank invalidations"});
+    check(retired_pulses == prior_retired + 64'd1 && retired_slot == 64'(c) &&
+          retired_gen == slot_gen[c] && retired_arena == slot_arena[c],
+          {label, ": the matched RETIRE published exactly one retirement of this Task"});
     w4_closed_i[c] = 1'b1;
     expect_completion(c, status, fault_ref, label);
     undrained(c);
@@ -793,7 +827,8 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
     wait_valid(0, 20, "RETIRE_READY offered but not accepted");
     retire(0, slot_gen[0], arena, TILE);
     repeat (8) tick();
-    check(ctx_accepted_o[0] && lstate(0) == LCS_BOUND && inv_acks == 0 && !inv_valid_o[0],
+    check(ctx_accepted_o[0] && lstate(0) == LCS_BOUND && inv_acks == 0 && !inv_valid_o[0] &&
+          retired_pulses == 0,
           "RETIRE before the external RETIRE_READY fire cannot reclaim anything");
     expect_terminal(1'b0, 0, slot_gen[0], 64'd0, 64'd0, "RETIRE_READY once every fact holds");
     // RETIRE authority: nothing but the exact identity and Arena reclaims
@@ -805,12 +840,15 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
     retire(0, slot_gen[0], arena, TILE + 64'd1);
     no_frame(0, 6, "RETIRE with another tile id");
     check(inv_acks == 0 && ctx_accepted_o[0], "nothing but the exact RETIRE touches the Task");
+    check(retired_pulses == 0, "no stale or unmatched RETIRE published a retirement");
     // the bank is busy: the matched RETIRE waits for real invalidation handshakes
     inv_hold[0] = 1'b1;
     before_acks = inv_acks;
     retire(0, slot_gen[0], arena, TILE);
     for (int i = 0; i < 20 && !inv_valid_o[0]; i++) tick();
     check(inv_valid_o[0] && inv_acks == before_acks, "the Arena invalidation is offered to the bank");
+    check(retired_pulses == 1 && retired_slot == 64'd0 && retired_gen == slot_gen[0] &&
+          retired_arena == arena, "the matched RETIRE published exactly its Task's retirement");
     no_frame(0, 20, "delayed bank invalidation: no TASK_COMPLETION");
     check(inv_held_cycles > 8, "the bank really was unavailable");
     inv_hold[0] = 1'b0;
@@ -1419,6 +1457,7 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
 
     check(!proto_error_o && !owner_error_o, "no endpoint or owner error in the whole run");
     check(rpt_n >= 12, "the report sequence was captured");
+    check(!retired_bad, "a retirement pulse never coincided with a RUNNING Task");
     $display("C040A_PASS tb_ctrl_endpoint contexts=%0d checks=%0d reports=%0d",
              CONTEXT_COUNT, checks, rpt_n);
     $finish;

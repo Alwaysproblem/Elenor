@@ -1244,6 +1244,32 @@ def pull_and_ack_install(bench: Bench, epoch: int, *, handle: int = LOCAL_HANDLE
   return pulled
 
 
+def test_distinct_cold_install_waits_behind_owed_ready_without_losing_the_ticket() -> None:
+  bench = build(attach_program=True)
+  manager = bench.run.group.program_table
+  first = manager.register_image(
+    ProgramImage(bench.identity.program_id + 1, 1, hashlib.sha256(b"first").digest(), 0, TEXT), slot=0
+  )
+  prior = replace(bench, identity=first)
+  arm(prior, "first-task")
+  ticket = program_bound(bench)
+  assert ticket.state is AdmissionState.BIND_ACKED and not ticket.program_ref_owned
+  assert [m.fields["program_id"] for m, _ in bench.port.of("PROGRAM_INSTALL")] == [first.program_id]
+  assert pull_and_ack_install(prior, 0) == TEXT
+  bench.run.until(lambda: len(bench.port.of("PROGRAM_INSTALL")) == 2)
+  (ready,) = (m for m, _ in bench.port.of("PROGRAM_READY"))
+  install, _ = bench.port.of("PROGRAM_INSTALL")[1]
+  assert ready.fields["program_id"] == first.program_id
+  assert (
+    install.fields["program_id"] == bench.identity.program_id and install.message_seq > ready.message_seq
+  )
+  assert pull_and_ack_install(bench, 0, handle=LOCAL_HANDLE + 1) == TEXT
+  accept_final(bench, ticket)
+  finish_ticket(bench, ticket)
+  manager.release(first, 0, holder="first-task")
+  assert not bench.native.execution_outstanding()
+
+
 def test_managed_cold_install_gates_final_until_wire_ready() -> None:
   bench = build(attach_program=True)
   ticket = program_bound(bench)
@@ -1481,6 +1507,7 @@ def test_a_failed_install_never_publishes_ready() -> None:
   assert bench.run.group.admission.stats["program_references_released"] == released_before
   assert not ticket.program_ref_owned
   assert manager.native_unclosed(0) == []
+
 
 def test_a_faulted_tiles_pending_install_never_deadlocks_the_group_reset() -> None:
   """Advisory regression (C040e): a digest-mismatch fault kills the install on the Tile without

@@ -1,0 +1,829 @@
+schema: cn_native_scalar_loop/v1
+name: nativescalar_c2
+# C041 / W2-05 native scalar closed loop on the C2 target (cs1_c2: one Tile, two UCE Contexts).
+#
+# This file is a scenario CONTRACT, not evidence. PASS exists only as a sealed `cn cosim` run per case
+# plus the independent host oracle grading; a case with `status: blocked` is reported BLOCKED and keeps
+# the G2 gate incomplete (never skipped, never PASS).
+#
+#   cn cosim --scenario hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_c2.yaml \
+#            --backend rtl --rtl-tile-mask 0x1 --config hardware/coral_nexus/configs/cs1_c2.yaml \
+#            --out <fresh dir>
+#
+# Field contract (cn_native_scalar_loop/v1):
+#   release        double-entry receipt of the release the plan's package_root holds, compared by the
+#                  capture stage: freeze_sha256 = sha256 of the slot_freeze.json FILE, package_hash and
+#                  image_sha256 per slot. It never substitutes for the Loader; the release scenario
+#                  (t58_cold_warm.yaml, the unchanged C2 pin) stays the package authority.
+#   oracle.binding the binding YAML the host oracle authenticates the sealed package with.
+#   case.expect    outcome, exact total retire count, per-owner counts with the Context generation and
+#                  first op_seq the native records must show, terminal sequencer / fault-ring state.
+#   case.witness   metadata only (phenomena, T rows, the RTL mutant the case must detect, retire-stream
+#                  order facts). It is never a source of PASS.
+#   case.inject    exactly one harness perturbation the DUT must tolerate (outcome stays pass).
+#   case.status    ready | blocked; blocked requires blocked_reason and `requires` names what unblocks.
+#   owner.role     0-based dispatch ordinal of the compiled group; mandatory when a Context is reused.
+#   owner.input / output  {binding, base_iova, values_i32, sha256}; a binding named by two owners must
+#                  be the identical read-only range (shared L2 input). Every writable range is private.
+#
+# Images: slot A = program_id 1 (text 0x0), slot B = program_id 2 (text 0x1000), both K-SCALAR-ADD7 v1.
+# Frame: a0 = 0x10000, 2048 bytes reserved per Context (input at +0, output at +1024, 32 bytes each).
+# Release bindings X (0x100000, r) and Y (0x200000, w); private owner-1 ranges X1 (0x400000, r) and
+# Y1 (0x500000, w) are declared here only, disjoint from each other and from the program uploads at
+# 0x300000 / 0x301000.
+target: cs1_c2
+package_root: out/coral_nexus/C041/packages/c2
+release_scenario: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+release:
+  freeze_sha256: e9a8c30ea7d2952deeb263ccd4c5484e632d59de5a96cd483ca10db3b4fc6441
+  package_hash:
+    A: cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f
+    B: a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9
+  image_sha256:
+    A: a4df3790410228418027b44052cf0b64b4a4c7e3a05906eb4813256e6365d6a4
+    B: e0db486e5fdd8011c213092226d41319b4803b24855938d5b371527dadd708c7
+oracle:
+  binding: hardware/coral_nexus/kernels/bindings/scalar_ctl_v1.yaml
+  frame_base: 0x10000
+  frame_bytes: 2048
+cases:
+  # ---------------------------------------------------------------------------------------------
+  # ready: sealed C038 images only
+  # ---------------------------------------------------------------------------------------------
+  - name: single_active_ctx0
+    # P1 member of the C2 P1 / PN pair (W2-05 step 5): ONE active Context on the C2 target. The C1
+    # target is the degenerate functional regression, never the performance baseline.
+    kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+    seed: 41020
+    max_cycles: 100000
+    # Identical start policy in the P1/PN pair: wait for every selected program before issuing FINAL.
+    inject: { start_cohort: true }
+    owners:
+      - ctx_slot: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+    expect:
+      outcome: pass
+      retire_records: 36
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      perf_class: P1
+      compare_with: ab_dual_context
+      phenomena: [c038_golden_bytes]
+      t_ids: [T-01]
+      order:
+        - the 36 records are the oracle stream of image A on X, record by record
+  - name: ab_dual_context
+    # PN member of the pair and the RF-aliasing case: two independently linked images, two
+    # simultaneously accepted Contexts, distinct input and output data in every private range.
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41021
+    max_cycles: 100000
+    # Cold installations share one PROGRAM receiver. Defer FINAL, not installation, until both
+    # real images are ready so the test observes concurrent execution rather than serial cold load.
+    inject: { start_cohort: true }
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        # signed wrap at both ends of i32, so a forwarded or bank-aliased t0 cannot match by accident
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: pass
+      retire_records: 72
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+        - {
+            ctx_slot: 1,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      perf_class: PN
+      compare_with: single_active_ctx0
+      phenomena:
+        [
+          independent_fixed_linked_elf,
+          simultaneous_two_context,
+          same_register_number_isolated,
+        ]
+      t_ids: [T-02, T-30]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0203-tie-owner-const.patch
+      order:
+        - both owners are accepted at the same time (max simultaneous accepted >= 2)
+        - the two retire streams interleave: each retires a record between two records of the other
+        - ctx_slot 0 records equal the oracle stream of image A on X, ctx_slot 1 records the oracle stream of image B on X1
+        - both Contexts write t0 t1 ft0 ft1; every rd data value and output byte equals its own owner's oracle value
+  - name: bb_same_pc_dual_context
+    # Same read-only text for both owners (image B, program_id 2, text 0x1000): the two Contexts
+    # execute the SAME store PCs at the same time with distinct payloads (T-02 "two stores at one PC").
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41022
+    max_cycles: 100000
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: B
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: pass
+      retire_records: 72
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+        - {
+            ctx_slot: 1,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena:
+        [
+          shared_read_only_text,
+          same_pc_two_store,
+          same_register_number_isolated,
+        ]
+      t_ids: [T-02, T-30]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0202-pc-key-store.patch
+        - hardware/coral_nexus/patches/w2/mutants/0203-tie-owner-const.patch
+      order:
+        - image B is installed once and referenced by both owners
+        - store pcs 0x1010 0x101c 0x1028 0x1034 0x1040 0x104c 0x1058 0x1064 are retired by ctx_slot 0 AND ctx_slot 1
+        - each store retires with its own owner's rd data: a PC-keyed completion mixes the two payloads into Y / Y1
+  - name: aa_shared_readonly_input
+    # One L2 read-only view (X) read by both Contexts of the same image (A); only the outputs are
+    # private. Per-owner binding isolation: two owners, one pin, two private L2 -> Frame copies.
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_shared_input.mlir
+    seed: 41023
+    max_cycles: 100000
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: A
+        input:
+          binding: X # the identical shared read-only range: same base, bytes and digest
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+    expect:
+      outcome: pass
+      retire_records: 72
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+        - {
+            ctx_slot: 1,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena:
+        [
+          shared_read_only_text,
+          shared_l2_readonly_input,
+          per_owner_binding_isolation,
+        ]
+      t_ids: [T-30]
+      order:
+        - X carries ONE read pin that outlives both owners' input_released (phase 0)
+        - two descriptor-0 moves read X, one per owner, each into its own Frame
+        - Y and Y1 both equal the golden lanes and stay disjoint writable ranges
+  - name: ab_wait_park_ctx0
+    # Delay the MFE input. A parks after WAIT; the ROB can be empty. Not a T-09 witness.
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41024
+    max_cycles: 20000
+    owners: &delayed_owners
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    inject:
+      hold_descriptor_completion: { ctx_slot: 0, descriptor: 0, cycles: 3000 }
+    expect: &delayed_expect
+      outcome: pass
+      retire_records: 72
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+        - {
+            ctx_slot: 1,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena: [wait_park_peer_progress]
+      t_ids: [T-01]
+      order:
+        - B retires while A waits for its input descriptor to complete
+  - name: ab_held_head_ctx0
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41024
+    max_cycles: 20000
+    owners: *delayed_owners
+    expect: *delayed_expect
+    inject: { hold_scalar_load_cycles: 3000 }
+    witness:
+      phenomena: [held_scalar_load_head_vs_peer_retirement]
+      t_ids: [T-09]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0501-retire-coupled-to-stalled-peer.patch
+      order:
+        - A's accepted scalar load completion is held before Core writeback, not on the MFE input path
+        - the same occupied ROB head matches its owner, PC and instruction on every hold edge
+        - B retires 36 native instructions inside the hold; the real completion is delivered and A retires the load once
+  - name: relaunch_ctx0_ab
+    # Same-Context sequential relaunch (C041 prerequisite "binding table has no per-Task release"):
+    # role 0 runs image A in Context 0, retires and closes; role 1 then relaunches Context 0 with
+    # image B. Fetch epoch, Context generation and op_seq restart are observed, never assumed.
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_relaunch.mlir
+    seed: 41025
+    max_cycles: 100000
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 0 # the SAME Context slot, reused by the second dispatch
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: pass
+      retire_records: 72
+      per_owner:
+        - {
+            ctx_slot: 0,
+            role: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+        - {
+            ctx_slot: 0,
+            role: 1,
+            slot: B,
+            ctx_generation: 1,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena:
+        [same_context_relaunch, binding_release_on_retire, fetch_epoch_advance]
+      t_ids: [T-07, T-08]
+      order:
+        - role 1 is accepted only after role 0's TASK_COMPLETION (max simultaneous accepted == 1)
+        - role 1's records carry ctx_generation 1 and restart op_seq at 0
+        - role 1's 36 records all sit at pcs >= 0x1000 (image B); none at an image-A pc of the old fetch epoch
+        - the second launch binds in Context 0 without a stall (pre-fix: INCOMPLETE_TIMEOUT in LS_BIND)
+      not_proven:
+        - old-epoch FETCH RESPONSE rejection: no stale response is injected here (see oldfetch_redirect)
+  # ---------------------------------------------------------------------------------------------
+  # blocked: required by the card, not yet executable (each keeps the G2 gate incomplete)
+  # ---------------------------------------------------------------------------------------------
+  - name: ab_flags_clear_dual_context
+    status: blocked
+    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-FLAGSCLR
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41026
+    max_cycles: 100000
+    package_root: out/coral_nexus/C041/packages/witness/flags_clear/c2
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_flags_clear_release.yaml
+    binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.c2.yaml
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: pass
+      retire_records: 82
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 41,
+          }
+        - {
+            ctx_slot: 1,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 41,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena:
+        [flags_clear_final_equals_younger_delta, per_context_fflags_isolated]
+      t_ids: [T-06]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0402-disable-csr-interlock.patch
+      order:
+        - per owner the two `csrr t1, fflags` records retire rd data 0x3 then exactly 0x1 (never 0x3, 0x7 or 0x0)
+        - the fmul records retire flags_delta 0x3 then 0x1; the csrrw record sets replace_fflags
+        - final fflags per Context is 0x1
+      requires:
+        - registry: add K-SCALAR-FLAGSCLR (version 1, family scalar, class scalar) to binding_manifest.supported_kernels in protocol/w5_package.contract.yaml (G1 reopen)
+        - builder: a kernel identity and source derived from the binding (frozen C038 builder fixes scalar_ctl_v1 / K-SCALAR-ADD7 v1); the image is inside the frozen decode subset and helper rules
+        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.S
+  - name: ab_oldfetch_redirect
+    status: blocked
+    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-REDIRECT
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41027
+    max_cycles: 100000
+    package_root: out/coral_nexus/C041/packages/witness/fetch_redirect/c2
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_fetch_redirect_release.yaml
+    binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.c2.yaml
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: A
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32: [0, 2, 3, 4, 5, 6, 7, 8] # lane 0 == 0: the branch is NOT taken for this owner
+          sha256: 1de256f11a19fa77f56e7f1f5c9c8525bc960b16bf1f5b1a2551b71c8c3a41a2
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32: [111, 113, 114, 115, 116, 117, 118, 119] # x + 111: the fall-through path ran to the end
+          sha256: 3034db62a5e7ff0b8aada54e9faa131248274ba6e4227e1d9a3812e1905532da
+    expect:
+      outcome: pass
+      retire_records: 100
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 38,
+          }
+        - {
+            ctx_slot: 1,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 62,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena:
+        [fetch_redirect_old_epoch_rejected, peer_fetch_buffer_unchanged]
+      t_ids: [T-07]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0303-pc-only-fetch.patch
+      order:
+        - ctx_slot 0 (lane 0 == 1) takes the branch at pc 0x10: no record at pcs 0x14..0x70, 38 records
+        - ctx_slot 1 (lane 0 == 0) does NOT take the branch: 62 records, the whole image in order, Y1 == x + 111
+        - owner 0's redirect leaves owner 1's buffered fall-through words intact (its stream has every pc 0x14..0x70)
+      requires:
+        - registry: add K-SCALAR-REDIRECT (version 1, family scalar, class scalar) (G1 reopen)
+        - builder: decode beq; a directed-control-flow audit (one forward branch, both paths inside the descriptors)
+        - oracle: scalar_ctl_run._check_retire compares pc against entry + 4 * i and needs the executed-path mode
+        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.S
+  - name: ab_partial_accept_unit_ready_jitter
+    status: blocked
+    blocked_reason: NOT_EXPOSED_AT_CS1_BOUNDARY:instruction_issue_resource_ready
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41028
+    max_cycles: 100000
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: pass
+      retire_records: 72
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena: [partial_accept_unchanged_stream]
+      t_ids: [T-11]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0302-nonprefix-dispatch.patch
+      order:
+        - under issue-side ready jitter both retire streams stay exactly the oracle streams (no reordered, duplicated or dropped record)
+      requires:
+        - the CS1 boundary (C ABI v2, TilePort) exposes no instruction-side resource ready / bundle partial-accept control; a receiver-ready wire flip is not proof. Unit-level coverage stays in W2-03 (spec 6).
+  - name: ab_isa_subset
+    status: blocked
+    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-ISA
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41029
+    max_cycles: 100000
+    package_root: out/coral_nexus/C041/packages/witness/isa_subset/c2
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_isa_subset_release.yaml
+    binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.c2.yaml
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32:
+            [
+              -134217727,
+              2147483647,
+              4,
+              67309077,
+              33408,
+              1065353217,
+              2139095034,
+              4194328,
+            ]
+          sha256: 6ed0ca83839ec1f893279965aba1dbb407eeced6241b7e9851fa008a46103406
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -134217727,
+              2147483647,
+              4,
+              67309077,
+              33408,
+              1065353217,
+              2139095034,
+              4194328,
+            ]
+          sha256: 6ed0ca83839ec1f893279965aba1dbb407eeced6241b7e9851fa008a46103406
+    expect:
+      outcome: pass
+      retire_records: 172
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 86,
+          }
+        - {
+            ctx_slot: 1,
+            slot: B,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 86,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena: [original_core_scalar_isa_subset]
+      t_ids: [T-01]
+      order:
+        - each output lane equals the hand-derived word of its C021 selftest class AND the pinned oracle's own result
+      requires:
+        - registry: add K-SCALAR-ISA (version 1, family scalar, class scalar) (G1 reopen)
+        - builder: decode the RV32I/M/Zbb/RV32F forms listed in the source; allow sub-word Frame loads of a word the program stored
+        - oracle: bitwise FP model and _fp_form cover only fmul.s / fmv.w.x; fadd.s fdiv.s fmv.x.w need models
+        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.S

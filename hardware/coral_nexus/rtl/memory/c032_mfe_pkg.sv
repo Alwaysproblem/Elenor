@@ -42,9 +42,22 @@ package c032_mfe_pkg;
     logic [31:0] ctx_slot, ctx_generation, arena_generation, scope_epoch;
   } mfe_desc_t;
 
-  // Immutable binding metadata installed by the Frame/descriptor owner.
+  // Owner of an installed binding: the exact provenance every descriptor of
+  // one Task carries (mfe_desc_t ctx_slot / ctx_generation /
+  // arena_generation, i.e. the installed placement's generations). A matched
+  // local retire names the same triple to release that Task's entries.
+  typedef struct packed {
+    logic [31:0] ctx_slot, ctx_generation, arena_generation;
+  } mfe_binding_owner_t;
+
+  // Immutable binding metadata installed by the Frame/descriptor owner. The
+  // entry is owner-keyed (C041): it authorizes (id, generation) only for a
+  // descriptor carrying exactly this owner, a second Context may hold its
+  // own independently permitted entry for the same read-only view, and only
+  // the matched, already-drained local retire of this owner releases it.
   typedef struct packed {
     logic [31:0] id, generation, size;
+    logic [31:0] ctx_slot, ctx_generation, arena_generation;
     logic readable, writable;
   } mfe_binding_t;
 

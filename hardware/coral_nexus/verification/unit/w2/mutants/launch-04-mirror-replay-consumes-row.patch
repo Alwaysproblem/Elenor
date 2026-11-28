@@ -1,0 +1,16 @@
+# Behavioral mutant of launch_ctl.sv trusted setup mirror.
+# The hit of an already-mirrored setup identity is dropped, so an exact
+# replay allocates a fresh row until the mirror overflows — the second
+# distinct program can never fit and every replay past the depth faults.
+# Must be killed by an executed C041L_ASSERT in tb_launch_ctl_setup
+# (expected kill: 'S7_mirror_capacity: N failed checks' or
+# 'S7: an exact replay is a no-op, never an invariant'), at every Context
+# count. Applies to the C041 one-row mirror allocation; refresh the hunk if
+# that block is restructured.
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -719,3 +719,3 @@
+               su_hash[e] == setup_package_hash_i && su_epoch[e] == setup_program_epoch_i)
+-            hit = e;
++            hit = SETUP_SLOTS;
+         end

@@ -1,0 +1,123 @@
+schema: cn_binding/v1
+# C041 witness kernel K-SCALAR-ISA (original-core scalar ISA subset, T-01) -- C2 target.
+#
+# PROPOSED, NOT SEALABLE TODAY. The sealed rules that refuse this image before any link:
+#   * the kernel registry (protocol/w5_package.contract.yaml binding_manifest.supported_kernels) does
+#     not list the id (UNREGISTERED_KERNEL);
+#   * the frozen C038 decode subset covers lui addi lw sw csr fmv.w.x fmul.s only; this image adds
+#     add slt sltu srai slli xor or div remu mulhsu clz ctz cpop rev8 lb lbu lh lhu fmv.x.w fadd.s
+#     fdiv.s (INSTRUCTION_NOT_ALLOWED for each);
+#   * the frozen Frame rule only loads bytes a waited l2_to_frame descriptor fills; lane 4 re-reads a
+#     word the program itself stored (sub-word loads inside the output descriptor);
+#   * the pinned oracle's FP bit model and _fp_form cover fmul.s and fmv.w.x only (fadd.s, fdiv.s,
+#     fmv.x.w fail closed).
+# The image stays straight-line, Frame-relative, stack-free and ends through task_ret. Its eight
+# output words are the hand-computable lanes of the C021 oracle selftest classes (one per lane).
+kernel: nativescalar_isa_subset
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target:
+  tensor_input_bytes: 2
+  accumulator_bytes: 4
+  tensor_output_bytes: 2
+  rvv_vlen: 128
+  context_count: 2
+patch_mask: []
+manifest_kernel:
+  kernel_id: K-SCALAR-ISA
+  kernel_version: 1
+  source_node: scalar_isa_0
+  ins:
+    - {
+        handle: input,
+        shape: [8],
+        dtype: i32,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+        actual_view: l2.input,
+      }
+  outs:
+    - {
+        handle: output,
+        shape: [8],
+        dtype: i32,
+        layout: contiguous,
+        permission: w,
+        alias: null,
+        actual_view: l2.output,
+      }
+  initial: { method: "none" }
+  scratch: []
+  clobber: [t0, t1, t2, t3, t4, ft0, ft1, ft2, ft3]
+  events: { completion: scalar_isa_0.done }
+  numeric_profile: w3_bf16_fp32_rod_v1
+  mode_table: "none"
+  region: { start: false, end: false, chains: [] }
+  patch_mask: []
+  launch_descriptors:
+    - {
+        index: 0,
+        direction: l2_to_frame,
+        handle: input,
+        bytes: 32,
+        slot_offset: 0,
+        frame_offset: 0,
+      }
+    - {
+        index: 1,
+        direction: frame_to_l2,
+        handle: output,
+        bytes: 32,
+        slot_offset: 0,
+        frame_offset: 1024,
+      }
+  helpers:
+    - name: mfe_submit
+      csr: nexus.mfe.submit
+      observable: >-
+        submits launch descriptor 0: one MFE direct move brings input[0,32) from L2 into the Frame
+        [a0+0x000, a0+0x020)
+      barrier: volatile_asm_memory_clobber
+      params: { index: 0 }
+      resources: { stack_bytes: 0 }
+    - name: wait
+      csr: nexus.event.wait
+      observable: parks the next issue until the completion event of launch descriptor 0 is terminal
+      barrier: volatile_asm_memory_clobber
+      params: { index: 0 }
+      resources: { stack_bytes: 0 }
+    - name: mfe_submit
+      csr: nexus.mfe.submit
+      observable: >-
+        submits launch descriptor 1: one MFE direct move carries the Frame [a0+0x400, a0+0x420) to
+        output[0,32) in L2
+      barrier: volatile_asm_memory_clobber
+      params: { index: 1 }
+      resources: { stack_bytes: 0 }
+    - name: wait
+      csr: nexus.event.wait
+      observable: parks the next issue until the completion event of launch descriptor 1 is terminal
+      barrier: volatile_asm_memory_clobber
+      params: { index: 1 }
+      resources: { stack_bytes: 0 }
+    - name: signal_phase
+      csr: nexus.phase.signal
+      observable: emits one PHASE_SIGNAL for input_released (phase 0); no Frame input byte is read after it
+      barrier: volatile_asm_memory_clobber
+      params: { phase: 0 }
+      resources: { stack_bytes: 0 }
+    - name: signal_phase
+      csr: nexus.phase.signal
+      observable: emits one PHASE_SIGNAL for output_ready (phase 1) after the store event is terminal
+      barrier: volatile_asm_memory_clobber
+      params: { phase: 1 }
+      resources: { stack_bytes: 0 }
+    - name: task_ret
+      csr: nexus.task.ret
+      observable: >-
+        code 0: stops new issue, waits for the local events and enters the normal retirement chain
+        (never a task-success signal); last instruction of the image
+      barrier: volatile_asm_memory_clobber
+      params: { code: 0 }
+      resources: { stack_bytes: 0 }

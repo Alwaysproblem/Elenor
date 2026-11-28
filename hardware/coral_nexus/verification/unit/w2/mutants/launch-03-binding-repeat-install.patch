@@ -1,0 +1,18 @@
+# Behavioral mutant of launch_ctl.sv binding-key dedup.
+# A later same-key descriptor installs a second binding entry instead of
+# being recognized as a repeat of the installed key (the repeats class).
+# Must be killed by an executed C041L_ASSERT in tb_launch_ctl_setup
+# (expected kill: 'binding install of Context 0 is not one of its own
+# expected entries' — the second, consumed entry matches nothing left),
+# at every Context count (S6 descriptor pair is same-key).
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -450,8 +450,5 @@
+     if (desc_bytes_o[c][k] != 32'd0) begin
+       r = 1'b1;
+-      for (int j = 0; j < DESC_SLOTS; j++) begin
+-        if (j < k && bind_same_key(c, j, k)) r = 1'b0;
+-      end
+     end
+     return r;
+   endfunction

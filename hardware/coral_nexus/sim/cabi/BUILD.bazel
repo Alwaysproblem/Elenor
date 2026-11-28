@@ -53,6 +53,7 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn041_probe.inc",
         ":cn_slot_table_gen",
     ],
     copts = _CABI_COPTS + ["-DCN_TILE_SCALAR_TOP"],
@@ -78,6 +79,7 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn041_probe.inc",
         ":cn_slot_table_gen",
     ],
     copts = _CABI_COPTS + ["-DCN_TILE_SCALAR_TOP"],

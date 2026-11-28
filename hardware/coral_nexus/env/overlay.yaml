@@ -297,6 +297,10 @@ entries:
     dst: nexus/top/coral_tile_scalar_top.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/c041_probe_inc.svh
+    dst: nexus/top/c041_probe_inc.svh
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/ctrl_fwd_consumer.sv
     dst: nexus/top/ctrl_fwd_consumer.sv
     mode: add
@@ -331,6 +335,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cn_abi.cc
     dst: sim/cabi/cn_abi.cc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn041_probe.inc
+    dst: sim/cabi/cn041_probe.inc
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/BUILD.bazel

@@ -283,7 +283,7 @@ class RetirementCoordinator:
     )
     del self._pending[(tile_id, key)]
     group._finish_route_task(
-      state.route, state.task, tile_id, state.ctx_slot, cycle, _TERMINAL_EVENT_STATUS[status]
+      state.route, state.task, tile_id, state.ctx_slot, cycle, _TERMINAL_EVENT_STATUS[status], ticket=ticket
     )
     # Strictly after the parent close: releases the ticket's EventTable participant ref.
     group.admission.complete(ticket, cycle)

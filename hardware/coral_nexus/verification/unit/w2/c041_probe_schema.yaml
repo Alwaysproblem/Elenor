@@ -1,0 +1,142 @@
+# c041_probe_schema.yaml — C041 passive verification probe record contract.
+#
+# Producer: sim/cabi/cn041_probe.inc inside libcn_cosim_{c1,c2}.so, opt-in via
+# the CN041_PROBE_DIR environment variable (run-local, never committed state;
+# absent/empty disables everything). All values are real observed model state
+# read at the sole P1 pre-edge sample point of bp_tick — the same instant the
+# ABI samples retire-lane acceptance. `edge` on every record is
+# posedge_count+1, the ordinal of the upcoming edge, in the exact ordinal
+# space of retire-lane metadata_value. Nothing is reconstructed from the
+# retire trace, no clock is advanced for observation, and no value is
+# fabricated. Decimal JSON integers only; LF-terminated JSONL; trailer
+# `records` counts every line of the file, header and trailer included.
+#
+# A file without its `complete` trailer, or with any line out of edge order,
+# is evidence of truncation and MUST be rejected by every consumer.
+
+schemas:
+  probes_txt:
+    file: probes.txt
+    schema: cn_probe/v1
+    header: '{"schema":"cn_probe/v1","tile":T,"banks":16,"bank_bytes":65536,"user_bytes":63488}'
+    record_order_within_tick:
+      [exec_drained, completion_stored, local_reclaim, l1_ledger]
+    note: >
+      l1_ledger fires at edge 1 (baseline, first probe tick after reset
+      release) and at every tick whose sampled pool_version differs from the
+      previous tick; pool_version increments exactly on authoritative ledger
+      capacity changes (HOLD/COMMIT/ROLLBACK/RETIRE acceptances), so the delta
+      set is the complete change history. exec_drained owner/arena/evidence is
+      wire-verbatim at the accepted CMD_DRAIN (cmd_valid && ts_cmd_ready &&
+      !ts_cmd_reject && cmd_kind==CMD_DRAIN): owner is the endpoint's cmd_owner
+      resolved through ticket_owner(); evidence bit0=exec_drained wire,
+      bit1=no_old_inflight wire, bit2=region_ended wire. completion_stored
+      fires at accepted CMD_FINISH with the terminal store's OWN fin_status /
+      fin_ref resolution wires (the exact values stored, fail_latch/abort/
+      reset priority included). local_reclaim fires on reply_fire with
+      lc_op==L_RETIRE(10) and lg_rsp_code==L_RETIRED(2): owner recomposed
+      elementwise from the same ticket arrays ticket_owner() reads;
+      arena_alloc_gen is tk_arena[tix]; pool_version_after is pool_version+1
+      (the ledger bumps it at this acceptance).
+    owner_packing_lsb_offsets:
+      context_handle: 0
+      task_id: 64
+      dispatch_ordinal: 128
+      root_launch_generation: 192
+      launch_generation: 256
+      ctx_generation: 320
+      ctx_slot: 384
+      tile_id: 448
+
+  arch_raw_jsonl:
+    file: arch_raw.jsonl
+    schema: cn_probe_arch/v1
+    header: '{"schema":"cn_probe_arch/v1","tile":T,"gpr0_const_zero":true,"frame_byte_origin":"bank_addr"}'
+    events: [launch, drain, rf, fpr, csr, frame_byte, drain_missing]
+    launch_window: window_cpu_base and window_valid sample LSU c_windows[ctx][0] independently of the a0 write.
+    ownership: drain.ctx_generation must match launch.owner; register and Frame samples must share its exact edge.
+    note: >
+      gpr32[0] is the probe-side architectural constant zero documented in
+      the header, never sampled core state (x0 has no storage in the core);
+      gpr32[1..31], fpr32[0..31], fflags/frm are the real banked registers of
+      the drained context sampled at the exact drain edge (after final
+      writeback, before any reclaim/reset of the register banks). fpr32 words
+      are the real sign/exponent/mantissa registers recombined MSB-first
+      (IEEE-754 binary32 layout). fcsr is derived frm<<5|fflags per the
+      RISC-V composition. frame_byte records enumerate ONLY bytes inside the
+      context's real bank/start/bytes placement projection (ledger-authority
+      ep_place_bank_base/bytes), each with its real validity bit from
+      mem_bval; `byte` is the bank-relative address. Unwritten/unpersisted
+      space never appears as data. drain_missing is an explicit unavailability
+      record when a drain owner's ctx_slot is out of range — never silent.
+
+  issue_raw_jsonl:
+    file: issue_raw.jsonl
+    schema: cn_probe_issue/v1
+    header: '{"schema":"cn_probe_issue/v1","tile":T,"lanes":4}'
+    events:
+      [
+        issue_edge,
+        first_issue,
+        retire_edge,
+        scalar_load_accepted,
+        scalar_head_hold,
+      ]
+    t09: >
+      Opt-in on C2 only. scalar_load_accepted samples the native integer load request handshake.
+      scalar_head_hold records every edge from accepting the real LSU completion (stage 1),
+      through storage without Core writeback (2), to the actual Core-side handshake (6).
+      rsp_key and head_key independently encode ctx_slot:8, ctx_generation:16, op_seq:32,
+      subop_id:8, most significant field first. head_live is occupancy of partition 0's actual
+      ROB, not a wait flag. head_pc/inst/key are its oldest row, independent of the response.
+    note: >
+      issue_edge is dense (one record per probe tick): lanes[] carries the
+      dispatch boundary verbatim — valid is the scheduler's offered lane,
+      ready the dispatch acceptance; a valid lane without ready is the
+      withheld suffix of a partial accept, and inst/pc/op_seq are the real
+      bundle bits and retirement-partition allocation sequence as presented.
+      issue_ctx is the currently presented context (rr-observe, never
+      steering). counters.ctx[] carries the real cumulative per-context stall
+      counters (WAIT_EVENT/WAIT_REGION/WAIT_FETCH/WAIT_CSR/WAIT_OPERAND/
+      WAIT_DEST/WAIT_ENGINE_QUEUE classes), n_retired, rob_space,
+      next_op_seq, wait_reason, fetch_epoch; counters.fetch_stale_rejected is
+      the real fetch-stale rejection counter. first_issue is the first edge a
+      lane fires for each context. retire_edge is the independent witness:
+      the core's own per-context retired-lane count, never derived from ABI
+      retire records. Unobservable item (explicit, no synthetic fallback):
+      per-issue ownership breakdown inside one shared multi-context dispatch
+      bundle — the dispatch bundle is single-context by construction (C028
+      perctx_issue_impl), so lane entries belong to issue_ctx, but lanes
+      presented while valid=0 carry don't-care inst/pc/op_seq and consumers
+      MUST ignore non-firing lanes.
+
+consumer_contracts:
+  normalized_arch_dump:
+    schema: cn_native_arch_dump/v1
+    producer: hardware/coral_nexus/verification/unit/w2/c041_arch_probe.py
+    function: read_arch_dump(path) -> dict
+    validation: strict JSONL, header/trailer attestation, exact line count,
+      edge monotonicity, schema equality, duplicate owner rejection, unknown
+      event rejection, generation chain order (no undrained relaunch, no
+      drain without launch, no missing rf/fpr/csr companions), LSU window
+      installation (window_valid==1) required; ProbeError on any deviation;
+      no partial data ever.
+    frame_evidence_contract: >
+      memory frame entries carry NO dense hex/file/sha256 container. A dense
+      byte container cannot honestly represent positions whose backing byte
+      was never architecturally persisted — zero/stale fill is
+      indistinguishable from an observed zero and would let unwritten bytes
+      falsely PASS a zero-expecting comparison. Entries instead carry
+      `observed`: a window-offset -> {data, valid} map in window order (real
+      ledger striping, validated against slot_frame.bank_offset/span_bytes),
+      where every entry is real mem_data/mem_bval evidence and absent offsets
+      are unobserved, never zero. GRADING MUST require positive validity for
+      every compared offset; the lenient W2_05 _compare path does not yet do
+      this and must be gated before frame bytes can be graded (tracked as a
+      required oracle-side companion change).
+    window_base_contract: >
+      launch.window_base and memory cpu_base are the LSU's own installed
+      window base register (lsu_mslot c_windows[c][0].base), independently
+      tapped hardware state — never copied from the a0 launch register, so a
+      window-programming fault cannot be masked. a0 remains separately
+      observed and independently compared against the Frame guest VA.

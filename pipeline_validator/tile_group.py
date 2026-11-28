@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from .compiled_program import CompiledProgram
 from .config import GroupSchedulerConfig, HardwareConfig
-from .cosim.admission import AdmissionCoordinator, AdmissionProtocolError
+from .cosim.admission import AdmissionCoordinator, AdmissionProtocolError, AdmissionTicket
 from .cosim.event_service import EventService
 from .cosim.gate_wake import GateWakeCoordinator
 from .cosim.native_services import NativeServiceError, NativeTileServices, ServicePacket, is_service_message
@@ -1328,7 +1328,8 @@ class TileGroup:
     self._sync_l2_pool_mirror(cycle)
 
   def _trace_task_lease(
-    self, event: str, route: _GridRoute, task: TaskIdentity, tile_id: int, cycle: int, ctx_id: int
+    self, event: str, route: _GridRoute, task: TaskIdentity, tile_id: int, cycle: int, ctx_id: int,
+    *, ticket: AdmissionTicket | None = None,
   ) -> None:
     if self.tracer is None:
       return
@@ -1350,6 +1351,10 @@ class TileGroup:
       "resolved_l1_mode": route.request.resolved_l1_mode,
       "l1_generation": self.profile_controller.generations["l1"],
     }
+    if ticket is not None:
+      args.update(
+        ticket.key.to_wire_fields(), ctx_slot=ticket.ctx_slot, ctx_generation=ticket.ctx_generation
+      )
     if route.source_ref is not None:
       ref = route.source_ref
       args["source_ref"] = f"{ref.source_name}:{ref.symbol}:{ref.body_op_index}:{ref.op_name}"
@@ -1726,7 +1731,8 @@ class TileGroup:
           port.send(request)
 
   def _finish_route_task(
-    self, route: _GridRoute, task: TaskIdentity, tile_id: int, ctx_id: int, cycle: int, status: EventStatus
+    self, route: _GridRoute, task: TaskIdentity, tile_id: int, ctx_id: int, cycle: int, status: EventStatus,
+    *, ticket: AdmissionTicket | None = None,
   ) -> None:
     """Release this participant's remaining parent resources, never the root's Arena."""
     key = (route.request.binding_id, task.grid.launch_generation, tile_id)
@@ -1737,7 +1743,7 @@ class TileGroup:
     leases.remove(task)
     if not leases:
       del self._task_leases[key]
-    self._trace_task_lease("task_lease_release", route, task, tile_id, cycle, ctx_id)
+    self._trace_task_lease("task_lease_release", route, task, tile_id, cycle, ctx_id, ticket=ticket)
     route.retired.add(tile_id)
     self._role_l1_handles[route.event_id].pop(tile_id, None)
     self._role_done_tiles[route.event_id].add(tile_id)

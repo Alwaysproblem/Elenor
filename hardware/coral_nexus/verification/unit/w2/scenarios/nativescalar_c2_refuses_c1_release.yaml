@@ -1,0 +1,77 @@
+schema: cn_native_scalar_loop/v1
+name: nativescalar_c2_refuses_c1_release
+# EXPLICIT NEGATIVE TEST, separate from the positive native scenarios: the C2 target must refuse the
+# C1 release (the other direction of nativescalar_c1_refuses_c2_release.yaml). The C1 packages carry
+# target_fingerprint.context_count 1; under cs1_c2 the read-only Loader raises TARGET_MISMATCH in
+# `load_program_release` before any Tile, HBM or clock exists.
+#
+#   expected: exit 3, refusal TARGET_MISMATCH, nothing executed
+#
+# The two owners only satisfy the C2 plan shape (two Contexts, the two independently linked images);
+# they are never launched. No `release` block here on purpose.
+target: cs1_c2
+package_root: out/coral_nexus/C041/packages/c1
+release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_c1_release.yaml
+oracle:
+  binding: hardware/coral_nexus/kernels/bindings/scalar_ctl_v1.yaml
+cases:
+  - name: c1_release_under_c2_target
+    kernel_mlir: hardware/coral_nexus/verification/unit/w2/nativescalar/nativescalar_c2_dual.mlir
+    seed: 41018
+    max_cycles: 1 # never reached: the refusal precedes the first tick
+    owners:
+      - ctx_slot: 0
+        role: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+      - ctx_slot: 1
+        role: 1
+        slot: B
+        input:
+          binding: X1
+          base_iova: 0x400000
+          values_i32:
+            [
+              2147483641,
+              -7,
+              100,
+              -1,
+              1073741824,
+              123456789,
+              -2147483641,
+              1431655765,
+            ]
+          sha256: 722b9caeee5f83aa39e2a429e5ab2416771c469522d732adabe3358c7b8181de
+        output:
+          binding: Y1
+          base_iova: 0x500000
+          values_i32:
+            [
+              -2147483648,
+              0,
+              107,
+              6,
+              1073741831,
+              123456796,
+              -2147483634,
+              1431655772,
+            ]
+          sha256: de54bf09d2bae0d6db40a03e106ec20ca90b4201eb1d19e4fc2d02f619e2dc50
+    expect:
+      outcome: refused
+      exit_code: 3
+      refusal_code: TARGET_MISMATCH
+      refusal_site: load_program_release
+    witness:
+      phenomena: [independent_target_specific_packages]
+      order:
+        - no tick, no retire record, no HBM output is produced

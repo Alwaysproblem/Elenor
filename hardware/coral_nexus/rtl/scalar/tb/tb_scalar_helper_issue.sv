@@ -179,6 +179,9 @@ module tb_scalar_helper_issue
   logic          bind_valid, bind_ready;
   mfe_binding_t  bindin;
 
+  // No Task of this bench ever retires through the endpoint, so the
+  // owner-keyed binding table is never released here; the port stays idle.
+  mfe_binding_owner_t rel_none = '0;
   // ---- event table ports (C034 segment idle) ----
   logic          alloc_valid, alloc_ready, alloc_reject;
   event_key_t    alloc_key, query_key;
@@ -285,6 +288,7 @@ module tb_scalar_helper_issue
     .desc_valid_i(mfe_desc_valid), .desc_ready_o(mfe_desc_ready),
     .desc_i(mfe_desc),
     .bind_valid_i(bind_valid), .bind_ready_o(bind_ready), .bind_i(bindin),
+    .rel_valid_i(1'b0), .rel_i(rel_none),
     .cancel_valid_i(1'b0), .cancel_txn_i(32'd0),
     .isolation_failed_i(1'b0), .quiescent_reset_i(1'b0), .poisoned_o(poisoned),
     .term_valid_o(term_valid), .term_ready_i(term_ready), .term_o(term),
@@ -301,7 +305,8 @@ module tb_scalar_helper_issue
     .local_fault_o(lfault_c), .local_retracted_o(lretr_c),
     .tracker_terminals_o(trk_terminals), .tracker_stale_cancel_o(trk_stale),
     .tracker_refused_o(trk_refused),
-    .err_code_o(dut_err), .invariant_error_o(dut_inv)
+    .err_code_o(dut_err), .invariant_error_o(dut_inv),
+    .bind_live_o(), .bind_conflict_o(), .bind_released_o(), .bind_release_refused_o()
   );
 
   // No scalar cancel, no cached window and no cache data traffic here.
@@ -582,11 +587,15 @@ module tb_scalar_helper_issue
     repeat (n) @(negedge clk);
   endtask
 
+  // The entry is owner-keyed: it authorizes the adapter's descriptors, which
+  // carry the launch owner (Context slot/generation) and the placement's
+  // Arena generation.
   task automatic install_binding(input int id, input int size,
                                  input logic r, input logic w);
     @(negedge clk);
     bindin = '{id: 32'(id), generation: 32'd1, size: 32'(size),
-               readable: r, writable: w};
+               ctx_slot: CTX_SLOT[31:0], ctx_generation: CTX_GEN[31:0],
+               arena_generation: ARENA, readable: r, writable: w};
     bind_valid = 1; #1;
     require(bind_ready, "binding install accepted");
     @(posedge clk);

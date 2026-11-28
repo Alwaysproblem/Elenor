@@ -80,6 +80,7 @@ _NEXUS_RTL_MODULES = [
 
 _NEXUS_RTL_HDRS = [
     "protocol/cn_offsets.svh",
+    "top/c041_probe_inc.svh",
 ]
 
 # Shared RTL of the integration without the variant-selected pieces.
@@ -115,6 +116,7 @@ verilator_cc_library(
         "--assert",
         "-Wno-fatal",
         "-Inexus/protocol",
+        "-Inexus/top",
         "+define+NEXUS_CORE_C1",
         "-GCONTEXT_COUNT=1",
     ],
@@ -144,6 +146,7 @@ verilator_cc_library(
         "--assert",
         "-Wno-fatal",
         "-Inexus/protocol",
+        "-Inexus/top",
         "-GCONTEXT_COUNT=2",
     ],
 )

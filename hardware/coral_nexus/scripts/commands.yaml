@@ -100,6 +100,8 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_w7_c016.py
           - hardware/coral_nexus/verification/oracle/test_oracle_c021.py
           - hardware/coral_nexus/verification/oracle/test_scalar_ctl.py
+          - hardware/coral_nexus/verification/contracts/test_w7_c041_checkers.py
+          - hardware/coral_nexus/verification/contracts/test_c041_g2_native_gate.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py
@@ -126,6 +128,9 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040c.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_build.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_gate_consumer.py
+          - hardware/coral_nexus/verification/unit/w2/test_w2_c041_native_loop.py
+          - hardware/coral_nexus/verification/unit/w2/test_w2_c041_launch.py
+          - pipeline_validator/tests/test_native_retire_head.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py
@@ -136,6 +141,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c031.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c032.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c040d.py
+          - hardware/coral_nexus/verification/unit/w4/test_w4_c041_binding.py
           - pipeline_validator/tests/test_w4_hold_retire.py
           - pipeline_validator/tests/test_w4_mshr_cache.py
           - pipeline_validator/tests/test_w4_lsu.py

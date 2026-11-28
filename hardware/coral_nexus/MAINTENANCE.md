@@ -265,13 +265,17 @@ CN_UNIT_CONFIG="$PWD/hardware/coral_nexus/configs/cs1_c2.yaml" \
   -n0 -v --basetemp="$EVIDENCE/pytest"
 ```
 
-The MFE has no Context dimension; the bench declares only a registration shim,
-so do not add it to a `contexts=(1, 2)` list. Settlement rule shared with the
-Python manager: a cancel settles ISOLATED only when no external write leg was
-accepted for that transaction; an already-completed write binds COMPLETED, and
-the tracker/cancel_tracker poison may only be cleared by an explicit quiescent
+The MFE engine itself has no Context dimension, but since C040d its local leg
+runs on the real shared L1, so the bench elaborates at the sealed C1/C2
+counts (`contexts=(1, 2)`). Settlement rule shared with the Python manager: a
+cancel settles ISOLATED only when no external write leg was accepted for that
+transaction; an already-completed write binds COMPLETED, and the
+tracker/cancel_tracker poison may only be cleared by an explicit quiescent
 reset. `test_w4_cancel_isolation.py` pins the Python half of that rule and is
 registered in the w4 suite, so a Python-only regression also fails the suite.
+The binding table is owner-keyed since the C041 prerequisite (see the C041
+section below); the runner asserts the bench's `C032_BIND` line and a local
+leg ledger of two stale, three faulted and two retracted responses.
 
 Wire ACK versus local visibility: each accepted MEM_REQ leg gets exactly one
 wire TERMINAL_ACK (`term_ack_o`), which settles only the transport obligation,
@@ -322,6 +326,98 @@ Every instantiation of `lsu_mslot` must tie `spm_req_i` and the `inv_*` inputs
 explicitly; there are no defaults. The `lsu-core-*` and `sharedl1-*` mutants
 are unified diffs against `lsu_mslot.sv`/`mfe_l1_port.sv` and must be
 regenerated after editing those files.
+
+## Focused C041 binding-lifetime acceptance
+
+The `mfe_top` binding table is owner-keyed (C041 prerequisite). An entry is
+`(id, generation)` under the exact owner triple `(ctx_slot, ctx_generation,
+arena_generation)` that every descriptor of the Task carries and that the
+launch installs from the placement. Rules, all in `rtl/memory/mfe_top.sv`:
+
+- AUTHORIZE accepts a descriptor only at the live entry of its own owner, so
+  one Task never uses another Task's or another generation's entry or
+  permissions; two Contexts may each hold an entry for one shared read-only
+  view.
+- An exact re-presentation is idempotent. The same owner and `(id,
+generation)` with another size or permissions, or a replay of another
+  Context generation of the same slot, is refused: `bind_ready_o` stays low
+  and `bind_conflict_o` is high (fail closed). A full table is a plain stall.
+- Only a matched local retire releases entries. `rst_n` is the only other
+  clear; a new install never evicts, so a relaunch of a slot works without a
+  reset once the previous Task retired.
+
+Release signal and timing (the only path):
+
+1. `rtl/w1/tile_ctrl_endpoint.sv` consumes a RETIRE that matches the exact
+   Task (tile, slot, Context generation, Arena generation of a RUNNING Task
+   whose RETIRE*READY already fired, which implied `launch_pending_i = 0`).
+   On that consuming edge it registers `ctx_retired_o` and
+   `ctx_retired*{slot,generation,arena}\_o`: a one-cycle pulse, the cycle
+   after the consuming edge. A stale, unmatched or replayed RETIRE, a
+   rollback, a compensation and a reset never pulse it.
+2. `rtl/top/coral_tile_scalar_top.sv` forwards the pulse as
+   `u_mfe.rel_valid_i` with `rel_i` set to the same 32-bit triple the Task's
+   descriptors carry. An install the table refuses (`bind_conflict_o`) is
+   latched as `fatal_code` 2 (launch-setup invariant) instead of stalling
+   `LS_BIND` silently.
+3. `mfe_top` clears every live entry of exactly that owner at the next
+   posedge and counts them in `bind_released_o`. A release whose owner still
+   has a live record (a retire the drain did not precede) is refused whole
+   and counted in `bind_release_refused_o`: no entry of that owner changes,
+   so a retire cannot cut an in-flight transaction short. A release naming
+   no entry does nothing.
+
+`tb_mfe_binding_lifetime` runs the real `mfe_top` (`BINDINGS = 4`, the
+oneTile value), the real shared L1 and the real `MemoryService`
+(`c032_mfe_peer.py`). It covers two Contexts sharing one read-only view,
+idempotent and refused replays, the relaunch refusal before the retire, a
+refused drain bypass, stale and unmatched retires, two relaunch cycles
+without reset and a stale generation against the actual byte path. Run it
+through its slice:
+
+```bash
+EVIDENCE=out/coral_nexus/C041/attempt-NNN
+CN_UNIT_CONFIG="$PWD/hardware/coral_nexus/configs/cs1_c2.yaml" \
+  conda run --no-capture-output -n elenor-validator python -m pytest \
+  hardware/coral_nexus/verification/unit/w4/test_w4_c041_binding.py \
+  -n0 -v --basetemp="$EVIDENCE/pytest"
+```
+
+The runner belongs in `scripts/commands.yaml` under the `w4` suite's
+`tests`. The `mfebind-*` mutants are unified diffs against `mfe_top.sv`;
+regenerate them and `mfe-*.patch` after every `mfe_top.sv` edit. `tb_mfe_top`
+(C032) and `tb_c040d_shared_l1` install owner-keyed entries as well and
+print `C032_BIND` / `C040_BIND` lines their runners assert.
+
+### C041 native ADD7 co-simulation
+
+Run from the repository root. Build the sealed A/B pair independently for each target
+(`packages` needs fresh package directories; use `verify` to check an existing pair).
+The Python transport runs inside the locked builder and the host grader invokes pinned Spike.
+
+```bash
+H=hardware/coral_nexus
+W2="$H/verification/unit/w2"
+conda run -n elenor-validator python "$W2/native_fixture_prepare.py" packages
+E=$(mktemp -d "$PWD/out/coral_nexus/C041/run-XXXXXX")
+for v in c1 c2; do
+  bash "$H/scripts/cn.sh" build --config "$H/configs/cs1_$v.yaml" --out "$E/build-$v" || break
+  bash "$H/scripts/cn.sh" cosim --scenario "$W2/scenarios/nativescalar_$v.yaml" \
+    --config "$H/configs/cs1_$v.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --library "$E/build-$v/libcn_cosim.so" --out "$E/$v"
+done
+```
+
+Inspect each `report.json`: a case capture checks execution, memory and closure;
+`oracle/oracle_report.json` grades native retirements and terminal state; `graded-checker.json`
+grades the trace independently. A plan with a required blocked case is not PASS. Do not use
+an aggregate exit 2 as proof that a runnable case passed.
+
+`ab_wait_park_ctx0` holds an MFE read response; `ab_held_head_ctx0` holds the first real
+scalar load completion of Context 0 before Core writeback. Only the latter tests T-09:
+`report.retire_head` records the matching physical ROB head, hold edges and peer retirements.
+For its negative build, add `--verification-mutant 0501-retire-coupled-to-stalled-peer`
+to `cn build` in a separate fresh output directory. Mutated libraries are not production inputs.
 
 ## Focused C033 acceptance
 
