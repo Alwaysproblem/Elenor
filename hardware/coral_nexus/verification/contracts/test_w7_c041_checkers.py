@@ -537,6 +537,7 @@ def scalar_run(directory: Path, *, backend: str = "stub", with_probe: bool = Tru
       "logical_bytes": 128,
       "padded_bytes": 128,
       "registered_view_allocation_ids": [],
+      "inflight_count": 0,
     },
     method="instant",
     track="L2",
@@ -916,6 +917,7 @@ def test_a_legal_peer_free_never_masks_an_inflight_backing_free_in_the_same_inte
         "backing_id": "arena:2:backing:2:input",
         "arena_id": "arena:2",
         "context_name": "peer",
+        "inflight_count": 1,
       },
     }
   )

@@ -813,7 +813,6 @@ def _pin_release(
     for e in archive.owner_events
     if e.get("thread") == "Lifecycle" and e.get("name") == "task_lease_release"
   )
-  memory = _memory_pairs(archive)
   previous: tuple[int, int, int] | None = None  # cycle, pin_count, live_backings
   for sample in archive.samples:
     l2 = inner_group(sample).get("l2") or {}
@@ -901,24 +900,36 @@ def _pin_release(
                 )
               )
               continue
-            tile = int(args.get("tile_id", 0)) if isinstance(args.get("tile_id"), int) else 0
-            offending = [
-              row
-              for row in memory
-              if row["tile"] == tile
-              and row["ctx"][0] == ctx_slot
-              and row["cycle"] <= free_cycle
-              and (row["response"] is None or int(row.get("response_cycle") or 0) > free_cycle)
-            ]
-            if offending:
+            # Owner-join: the backing's own inflight_count is the authoritative record of
+            # unanswered accesses to THIS backing (Arena._L2BackingRecord.inflight, tracked by
+            # the Python memory service).  The old filter by context_admitted.slot flagged
+            # MEM_REQs of any Context on the same tile whose root dispatch slot matched,
+            # producing false positives in C2 when the dispatch slot differs from the
+            # hardware Context that owns the views.
+            inflight = args.get("inflight_count")
+            if isinstance(inflight, int) and inflight > 0:
               findings.append(
                 Finding(
                   "FINAL_FREE_BEFORE_LAST_ACCESS",
                   SEVERITY_FAIL,
                   "sample",
                   f"cycle {cycle}",
-                  f"backing {args.get('backing_id')} freed while {len(offending)} MEM_REQ(s) of its owner "
-                  "were unanswered",
+                  f"backing {args.get('backing_id')} freed with {inflight} inflight access(es) "
+                  "(backing's own tracker)",
+                )
+              )
+            elif not isinstance(inflight, int):
+              # No authoritative inflight record: legality is unproven, never a wire-level
+              # guess that could cross-owner.
+              findings.append(
+                Finding(
+                  "FINAL_FREE_INFLIGHT_UNPROVEN",
+                  SEVERITY_BLOCKED,
+                  "owner",
+                  f"cycle {free_cycle}",
+                  f"backing {args.get('backing_id')}: release carries no inflight_count; "
+                  "cannot attribute unanswered MEM_REQs to this backing without a wire-level "
+                  "binding join",
                 )
               )
     previous = (cycle, pins, backings)
