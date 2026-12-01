@@ -6,6 +6,15 @@
 // `<prefix><leaf>_flat[c*width +: width]`, context 0 at the low end.
 `timescale 1ns/1ps
 module nexus_core_wrap_c2 (
+    output io_sc_src_valid,
+    output io_sc_src_ctx_slot,
+    output [15:0] io_sc_src_ctx_generation,
+    output [31:0] io_sc_src_owner_op_seq,
+    output [2:0] io_sc_src_carried,
+    input io_sc_sink_valid,
+    input io_sc_sink_ctx_slot,
+    input [15:0] io_sc_sink_ctx_generation,
+    input [31:0] io_sc_sink_owner_op_seq,
     input clock,
     input reset,
     output io_halted,
@@ -178,6 +187,15 @@ module nexus_core_wrap_c2 (
 );
 
     // element wires
+    logic w_io_sc_src_valid;
+    logic w_io_sc_src_ctx_slot;
+    logic [15:0] w_io_sc_src_ctx_generation;
+    logic [31:0] w_io_sc_src_owner_op_seq;
+    logic [2:0] w_io_sc_src_carried;
+    logic w_io_sc_sink_valid;
+    logic w_io_sc_sink_ctx_slot;
+    logic [15:0] w_io_sc_sink_ctx_generation;
+    logic [31:0] w_io_sc_sink_owner_op_seq;
     logic w_clock;
     logic w_reset;
     logic w_io_halted;
@@ -895,6 +913,10 @@ module nexus_core_wrap_c2 (
     logic w_io_debug_rb_inst_7_bits_trap;
 
     // input fan-in: boundary -> element wires
+    assign w_io_sc_sink_valid = io_sc_sink_valid;
+    assign w_io_sc_sink_ctx_slot = io_sc_sink_ctx_slot;
+    assign w_io_sc_sink_ctx_generation = io_sc_sink_ctx_generation;
+    assign w_io_sc_sink_owner_op_seq = io_sc_sink_owner_op_seq;
     assign w_clock = clock;
     assign w_reset = reset;
     assign w_io_irq = 1'b0;
@@ -1011,6 +1033,11 @@ module nexus_core_wrap_c2 (
     assign w_io_scalarMemory_rsp_1_bits_error = io_scalarMemory_rsp_bits_error_flat[4 +: 4];
 
     // output fan-out: element wires -> boundary
+    assign io_sc_src_valid = w_io_sc_src_valid;
+    assign io_sc_src_ctx_slot = w_io_sc_src_ctx_slot;
+    assign io_sc_src_ctx_generation = w_io_sc_src_ctx_generation;
+    assign io_sc_src_owner_op_seq = w_io_sc_src_owner_op_seq;
+    assign io_sc_src_carried = w_io_sc_src_carried;
     assign io_halted = w_io_halted;
     assign io_fault = w_io_fault;
     assign io_wfi = w_io_wfi;
@@ -1470,6 +1497,15 @@ module nexus_core_wrap_c2 (
     assign io_retireDelta_frmValue_flat[45 +: 3] = w_io_retireDelta_1_7_frmValue;
 
     NexusScalarCoreC2 u_core (
+        .io_sc_src_valid(w_io_sc_src_valid),
+        .io_sc_src_ctx_slot(w_io_sc_src_ctx_slot),
+        .io_sc_src_ctx_generation(w_io_sc_src_ctx_generation),
+        .io_sc_src_owner_op_seq(w_io_sc_src_owner_op_seq),
+        .io_sc_src_carried(w_io_sc_src_carried),
+        .io_sc_sink_valid(w_io_sc_sink_valid),
+        .io_sc_sink_ctx_slot(w_io_sc_sink_ctx_slot),
+        .io_sc_sink_ctx_generation(w_io_sc_sink_ctx_generation),
+        .io_sc_sink_owner_op_seq(w_io_sc_sink_owner_op_seq),
         .clock(w_clock),
         .reset(w_reset),
         .io_csr_in_value_0(w_io_csr_in_value_0),

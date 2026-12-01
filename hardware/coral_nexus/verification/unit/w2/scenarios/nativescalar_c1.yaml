@@ -21,7 +21,9 @@ name: nativescalar_c1
 #   owner.role                       only Context 0 exists; `role` appears only when it is reused.
 # The release bindings are X (0x100000, r) and Y (0x200000, w). The relaunch case adds one private
 # pair for its second dispatch, X1 (0x400000, r) / Y1 (0x500000, w), declared by its owner only.
-# Images: slot A = program_id 1 (text 0x0), slot B = program_id 2 (text 0x1000), both K-SCALAR-ADD7 v1.
+# Images: the ADD7 cases use slot A = program_id 1 (text 0x0), slot B = program_id 2 (text 0x1000),
+# both K-SCALAR-ADD7 v1. The ready FLAGSCLR case has its own package_root and a 41-word
+# K-SCALAR-FLAGSCLR v1 pair in the same slot geometry.
 # Frame: a0 = 0x10000, 2048 bytes reserved (input at +0, output at +1024, 32 bytes each).
 target: cs1_c1
 package_root: out/coral_nexus/C041/packages/c1
@@ -222,17 +224,68 @@ cases:
         - the second launch binds in Context 0 without a stall (pre-fix: INCOMPLETE_TIMEOUT in LS_BIND)
       not_proven:
         - old-epoch FETCH RESPONSE rejection: no stale response is injected here (see the redirect witness)
+  - name: partial_accept_unit_ready_jitter
+    # T-11: a real 4-lane bundle of image A is accepted as a prefix while an issue-side resource is
+    # withheld. The sealed helper issue ingress of ctx0 generation 0 runs with a seeded ready
+    # jitter and a directed 128-edge hold of the first EVENT_WAIT0 right after the PC 0
+    # MFE_SUBMIT0 prefix; the compacted suffix (PC 4 / 8 / 12) must keep its fetched valid / pc /
+    # inst on every held edge, then be accepted in order after the release. The opt-in t11 probe
+    # samples are pinned with the witness before run_end and recomputed by the host grader and the
+    # G2 gate from the sealed raw bytes.
+    kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
+    seed: 41015
+    # Identical for the positive and the 0302 negative: a parked mutant ends as an incomplete
+    # attempt at this bound, never as gate evidence.
+    max_cycles: 8192
+    inject: { issue_ready_jitter_cycles: 128 }
+    owners:
+      - ctx_slot: 0
+        slot: A
+        input:
+          binding: X
+          base_iova: 0x100000
+          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
+          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
+        output:
+          binding: Y
+          base_iova: 0x200000
+          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
+          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
+    expect:
+      outcome: pass
+      retire_records: 36
+      per_owner:
+        - {
+            ctx_slot: 0,
+            slot: A,
+            ctx_generation: 0,
+            first_op_seq: 0,
+            retire_records: 36,
+          }
+      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
+    witness:
+      phenomena: [partial_accept_unchanged_stream]
+      t_ids: [T-11]
+      detects_mutants:
+        - hardware/coral_nexus/patches/w2/mutants/0302-nonprefix-dispatch.patch
+      order:
+        - the first ctx0 bundle of generation 0 (PC 0 MFE_SUBMIT0, 4 EVENT_WAIT0, 8 lw, 12 addi) is fetched as four real lanes and shows a partial-accept beat, PC 0 accepted and the compacted suffix 4 / 8 / 12 withheld
+        - the helper issue resource holds the first EVENT_WAIT0 for exactly 128 edges; the withheld suffix keeps its valid / pc / inst on every held edge and nothing is consumed or popped from the fetch bank during the hold
+        - after the release each withheld lane is accepted exactly once, in order, with its own owner op_seq, and joins its native retirement
+        - the 36 records are the oracle stream of image A on X, record by record (no reordered, duplicated or dropped record)
+      not_proven:
+        - only the scalar helper issue resource is jittered and held; MLU / DVU / LSU / float ready jitter is not exercised by the sealed C038 kernel (unit-level coverage stays in W2-03, spec 6)
   # ---------------------------------------------------------------------------------------------
-  # blocked: required by the card, not yet executable (each keeps the G2 gate incomplete)
+  # card witnesses: FLAGSCLR is registered and builds its own package pair; the other two stay
+  # blocked (each keeps the G2 gate incomplete until its own authorized reopen)
   # ---------------------------------------------------------------------------------------------
   - name: flags_clear_slot_a
-    status: blocked
-    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-FLAGSCLR
+    status: ready
     kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
     seed: 41013
     max_cycles: 100000
     package_root: out/coral_nexus/C041/packages/witness/flags_clear/c1
-    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_flags_clear_release.yaml
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_flags_clear_c1_release.yaml
     binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.c1.yaml
     owners:
       - ctx_slot: 0
@@ -268,18 +321,12 @@ cases:
         - the two `csrr t1, fflags` records retire rd data 0x3 then exactly 0x1 (never 0x3, 0x7 or 0x0)
         - the fmul records retire flags_delta 0x3 then 0x1; the csrrw record sets replace_fflags
         - final fflags is 0x1
-      requires:
-        - registry: add K-SCALAR-FLAGSCLR (version 1, family scalar, class scalar) to binding_manifest.supported_kernels in protocol/w5_package.contract.yaml (G1 reopen)
-        - builder: a kernel identity and source derived from the binding (the frozen C038 builder fixes scalar_ctl_v1 / K-SCALAR-ADD7 v1); the image is inside the frozen decode subset and helper rules
-        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.S
   - name: oldfetch_redirect_slot_a
-    status: blocked
-    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-REDIRECT
     kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
     seed: 41014
     max_cycles: 100000
     package_root: out/coral_nexus/C041/packages/witness/fetch_redirect/c1
-    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_fetch_redirect_release.yaml
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_fetch_redirect_c1_release.yaml
     binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.c1.yaml
     owners:
       - ctx_slot: 0
@@ -312,52 +359,13 @@ cases:
       detects_mutants:
         - hardware/coral_nexus/patches/w2/mutants/0303-pc-only-fetch.patch
       order:
-        - lane 0 == 1 takes the branch at pc 0x10: no record at pcs 0x14..0x70, 38 records
-      requires:
-        - registry: add K-SCALAR-REDIRECT (version 1, family scalar, class scalar) (G1 reopen)
-        - builder: decode beq; a directed-control-flow audit (one forward branch, both paths inside the descriptors)
-        - oracle: scalar_ctl_run._check_retire compares pc against entry + 4 * i and needs the executed-path mode
-        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.S
-  - name: partial_accept_unit_ready_jitter
-    status: blocked
-    blocked_reason: NOT_EXPOSED_AT_CS1_BOUNDARY:instruction_issue_resource_ready
-    kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
-    seed: 41015
-    max_cycles: 100000
-    owners:
-      - ctx_slot: 0
-        slot: A
-        input:
-          binding: X
-          base_iova: 0x100000
-          values_i32: [1, 2, 3, 4, 5, 6, 7, 8]
-          sha256: 8b4b2444e57aed8c2d05a1293255da1b048c63224317d4666230760935fa4a18
-        output:
-          binding: Y
-          base_iova: 0x200000
-          values_i32: [8, 9, 10, 11, 12, 13, 14, 15]
-          sha256: 5f2249a7437dba45cca712f5d97036330145dcf06846ae205a7649b2cc49a456
-    expect:
-      outcome: pass
-      retire_records: 36
-      terminal: { sequencer_faulted: false, fault_ring_writes: 0 }
-    witness:
-      phenomena: [partial_accept_unchanged_stream]
-      t_ids: [T-11]
-      detects_mutants:
-        - hardware/coral_nexus/patches/w2/mutants/0302-nonprefix-dispatch.patch
-      order:
-        - under issue-side ready jitter the retire stream stays exactly the oracle stream (no reordered, duplicated or dropped record)
-      requires:
-        - the CS1 boundary (C ABI v2, TilePort) exposes no instruction-side resource ready / bundle partial-accept control; a receiver-ready wire flip is not proof. Unit-level coverage stays in W2-03 (spec 6).
+        - lane 0 == 1 takes the branch at pc 0x10 -> 0x9c: no record at pcs 0x14..0x98, 38 records
   - name: isa_subset_slot_a
-    status: blocked
-    blocked_reason: KERNEL_NOT_BUILDABLE:K-SCALAR-ISA
     kernel_mlir: hardware/coral_nexus/kernels/library/scalar_ctl_v1.mlir
     seed: 41016
     max_cycles: 100000
     package_root: out/coral_nexus/C041/packages/witness/isa_subset/c1
-    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_isa_subset_release.yaml
+    release_scenario: hardware/coral_nexus/verification/unit/w2/scenarios/nativescalar_isa_subset_c1_release.yaml
     binding: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.c1.yaml
     owners:
       - ctx_slot: 0
@@ -400,8 +408,3 @@ cases:
       t_ids: [T-01]
       order:
         - each output lane equals the hand-derived word of its C021 selftest class AND the pinned oracle's own result
-      requires:
-        - registry: add K-SCALAR-ISA (version 1, family scalar, class scalar) (G1 reopen)
-        - builder: decode the RV32I/M/Zbb/RV32F forms listed in the source; allow sub-word Frame loads of a word the program stored
-        - oracle: the bitwise FP model and _fp_form cover only fmul.s / fmv.w.x; fadd.s fdiv.s fmv.x.w need models
-        - source: hardware/coral_nexus/verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.S

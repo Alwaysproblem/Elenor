@@ -1,10 +1,8 @@
 schema: cn_binding/v1
 # C041 witness kernel K-SCALAR-ISA (original-core scalar ISA subset, T-01) -- C1 target.
 #
-# W2-05 step 1 cuts the c1 subset of the original core's scalar ISA. PROPOSED, NOT SEALABLE TODAY:
-# same status as nativescalar_isa_subset.c2.yaml (unregistered kernel id, decode subset, Frame
-# sub-word rule, oracle FP model). This is that file with exactly one difference,
-# target.context_count = 1 for the cs1_c1 config.
+# READY: same registered K-SCALAR-ISA v1 identity/source as nativescalar_isa_subset.c2.yaml.
+# This is that file with exactly one difference, target.context_count = 1 for the cs1_c1 config.
 kernel: nativescalar_isa_subset
 layout: [A, B]
 numeric_profile_id: w3_bf16_fp32_rod_v1

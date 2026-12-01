@@ -802,9 +802,90 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 
 **C041 前置修复**：每个共享 presenter 锁存当前 owner（`placement_owner`/`bind_owner`/`win_owner`/`alloc_owner` 寄存器，offer 断言时写入 `c`），ready/reject 响应只推进 `owner == c` 的那个 Context；非 owner 的 FSM 保持原状态并等待 presenter 释放后重新 offer。或者（更简单）序列化 setup：只有一个 Context 能离开 `LS_IDLE` 进入 `LS_PLACE`，前一个到达 `LS_WAIT_INSTALL` 后才允许下一个开始。负例：C2 双 Context 同时准入，修复前至少一个 Context 的 placement/bind/window/alloc 数据被覆盖或 ACK 被错误消费；修复后各自独立到达 `LS_WAIT_INSTALL` 且 setup 数据与各 Context 的 endpoint 输入逐字段一致。
 
-### C041 阶段证据（不是 G2 放行）
+### C041 最终放行证据（CN-G2 PASS）
 
-**当前 C041 未关闭，G2 为 `FAIL`。** 最新原生用例在 `out/coral_nexus/C041/terminal-bound-Wabvzr/{c1,c2}/report.json`：C1 的 3 项和 C2 的 7 项通过，合计 612 条退休指令与 Spike 一致，每个 target 另有 4 项 `BLOCKED`。`terminal_state_sha256` 在发布 `run_end` 前封印 `rtl/arch_raw.jsonl` 以及每个 `(ctx_slot,ctx_generation)` 的实际 HBM 输出。分别只交换两次有效运行的原始架构流或等长 `.actual.bin`，原 seal、退休流和 trace 保持不变，grader 与 gate 都拒绝。实测见 `out/coral_nexus/C041/terminal-join-ioZFaH/{sidecar-swaps,cs1_g2}.json`：T-09 负例仍为 `KILLED`，同 PC store 的 `0202` 仍为 `SURVIVED`。增量归档 `out/coral_nexus/C041/terminal-handoff-PJOtNL/C041-terminal-state-evidence.tar.gz`，SHA-256 `771c852086aa8ce58e82aef7d6ed8c5e25648c05d92983fb806506f342d2ba20`。
+**C041 已闭环，CN-G2 门通过（`PASS`，exit 0）。** 五输入 [最终 G2 裁决](../../../out/coral_nexus/C041/g2-pass-qO4iMS/gate-pass/cs1_g2.json)
+为 `verdict: "PASS"`、`blocked: []`、`errors: []`：
+
+- **C1（`cs1_c1`）**：**7/7 场景全 PASS**（`P1`，`manifest_sha256` `a78a192d…`），覆盖 ADD7、relaunch、T-11 jitter、
+  `flags_clear_slot_a`（41 条）、`oldfetch_redirect_slot_a`（38 条）与 `isa_subset_slot_a`（86 条），Spike 逐条对拍与 W7 C1–C3 均通过。
+- **C2（`cs1_c2`）**：**12/12 场景全 PASS**（`P1`/`PN`，`manifest_sha256` `6b237620…`），覆盖全部双 Context 并发用例、
+  `ab_flags_clear_dual_context`（82 条）、`ab_oldfetch_redirect`（77 条：ctx0 分支跳转 38 条输出 `x+7`、ctx1 直线 39 条输出 `x+111`）与
+  `ab_isa_subset`（172 条，含 `start_cohort` 并发启动；修正原手算 `lui 0x80ff0` 借位误差为 `lui 0x81000` 后，8 个 lane 与 C021 自测向量和 Spike 逐位一致）。
+- **全部 9 项定向负证据 `KILLED`**：W7 trace 变异 3 项（`seq_gap`、`early_read`、`duplicate_reclaim`）与 RTL 现象负例 6 项
+  （`same_pc_store`、`independent_retire`、`partial_accept`、`banked_register`、`ordered_flags`、`old_fetch`）全部检出；
+  其中 `ordered_flags` 保留原版 `0402` 单元 RED + 原版整机存活 + `0402b` 整机 Spike 定位 `op_seq=29` 三层证据。
+- **`old_fetch`（T-07）两层证据**：
+  1. **原版 `0303-pc-only-fetch`，`PerCtxFetchMux` 单元**：[单元回执](../../../out/coral_nexus/C041/g2-pass-qO4iMS/old-fetch-unit-v2/receipt.json)
+     验证 `same PC identity is not accepted across redirects`。生产版 GREEN（`lane0_valid=false, stale_rejected=1`）；
+     原版 `0303` RED（`lane0_valid=true, lane0_addr=0x100, lane0_inst=0x00028013, stale_rejected=0`，触发 `OLD_FETCH_STALE_SAME_PC_ACCEPTED`）。
+  2. **伴生变异 `0303b-drop-fetch-epoch`，C2 整机 `ab_oldfetch_redirect`**：移除 `PerCtxFetchMux` 在 redirect 上的 `buf` 刷新与 `fetch_epoch` 校验。
+     正反例均自然收尾且 W7 C1–C3 通过、对端 Context 1 保持 39 条直线退休与 `Y1=x+111` 不变；负例在 Context 0 的 `beq`（PC `0x10` → `0x9c`）后退休 27 条旧 epoch 顺序指令（PC `0x14..0x7c`，总计 65 条），
+     Spike 精确定位 `ctx0_gen0` 的 `op_seq=5`（期望 `0x9c`、实测 `0x14`）且 `ctx1_gen0` PASS。
+  3. **反向验证**：[old-fetch-ablations.json](../../../out/coral_nexus/C041/g2-pass-qO4iMS/old-fetch-ablations.json) 中，
+     去掉 `old_fetch_unit` 或整行得 `BLOCKED/MISSING`（exit 2），借用 `flags_unit` 或删除 Spike 的 `op_seq=5` PC 差异均得 `FAIL`（exit 1）。
+- **回归与静态检查**：G1 v8 `cn gate --stage G1` **8/8 PASS（exit 0）**；C041 覆盖套件 **779 passed**；
+  全部 39 个修改/新增 Python 文件 `ruff check` 与 `mypy` 均零错误；`t11-unit`/`owner-unit`/`old-fetch-unit-v2` 均以最终 runner 重新采集并验证。
+
+#### 阶段证据归档（历史记录）
+
+**上一轮 T-06 / `ordered_flags` 阶段记录（历史保留）：** 当时五输入 [G2 裁决](../../../out/coral_nexus/C041/flags-close-jF9WAn/gate/cs1_g2.json) 为 `BLOCKED`（退出 2，`errors=[]`），C1 通过 5 个场景、221 条退休，C2 通过 10 个场景、694 条退休，定向负例 8 项 `KILLED`，仅余 `old_fetch` 与 `isa_subset`。以下保留各阶段原始测量与归档摘要。
+
+**正例。** 经授权的 [G1 v7](G1_contracts.md#c041-g1-reopen) 只新增 `K-SCALAR-FLAGSCLR` v1，未扩展指令集或修改 C038 ADD7 镜像。C1 跑 41 条；C2 同时接受两个 Task，各跑 41 条。每个 owner 都先退休旧 `fmul.s` 的 `UF|NX=3`，第一次 `csrr` 读到 3；`csrrw x0,fflags,x0` 退休时替换为零，新 `fmul.s` 的 delta 为 `NX=1`，第二次 `csrr` 和最终 `fflags` 均为 1。Spike 逐条对拍、终态及 W7 C1–C3 均通过。
+
+**负例。** 必须区分原版补丁的单元结果与整机结果：
+
+- **原版 `0402-disable-csr-interlock`：单元检出，C2 整机存活。** 单元保持一条较老的 FP 未完成。生产 Decode 不接受本 Context 的 CSR 读，旧结果退休后再读为 8；原版变异却接受请求并返回陈旧的 0，定向断言 `ORDERED_FLAGS_READ_WITH_OLDER_FP_PENDING` 触发。整机另有 Scheduler 检查同一个条件；原版和生产版的 82 条退休记录逐字节相同，两者均通过 Spike。不能把单元 RED 写成原版整机被杀。
+- **`0402b-stale-flags-read`：C2 整机检出。** 同时关闭 Decode 和 Scheduler 的 F 类读检查，不改变 FP 计算、清零或退休规则。Context 0 的第一次 `csrr` 在 edge 1315 发射，而旧 FP 到 1318 才退休；Context 1 分别为 1310、1313。Spike 只报告两个 `op_seq=29` 的 `x6` 写回错误：PC `0x74`、`0x1074` 都是期望 3、实读 0。第二次读、最终 `fflags=1`、每个 owner 的输出以及 W7 均正确。只看最终 CSR 或输出字节会漏掉这个缺陷。
+
+**C2 捕获修复。** seed 41026 下，Context 0 在 cycle 1136 已收到 CTRL `FINAL ACCEPTED`，但 EVENT 的 Arena generation 还未到。这是两个独立通道的合法时序。观察器现在按实际 ACK 记录接受时刻和并发数，并按同一 Tile、Context generation 和 ticket 关联非零 Arena 回报；不补造 generation，不延后计数。回报缺失、owner 被替换或 descriptor 改变都不能产生成功回执。无需改准入协议或生产 RTL。
+
+**回执与反向验证。** 证据根目录 `out/coral_nexus/C041/flags-close-jF9WAn/`。`physical-comparison.json` 按实际发射、退休和终态交叉核对。`ablations.json` 中，删除原版单元、原版整机或整机负例行均得 `MISSING`；替换原版库、借用 oracle/单元回执，以及只删掉一个 owner 的 Spike 差异并重新计算外层摘要，均被拒绝。定向 pytest **415 passed**，G1 8/8 通过。定向 mypy 仍报告既有 banked-register 和 T-11 路径的 29 个错误，不作为通过项。增量归档 `archive/C041-ordered-flags-delta.tar.gz`，SHA-256 `15b844c9babdeb60b8a5385d494deb4f949fda876681d833552a949bd810c8c3`；先恢复 `archive/base.sha256` 所列上一归档及其基础归档，再恢复此增量。
+
+**前一轮 `banked_register`。** 五输入裁决 `out/coral_nexus/C041/bank-close-tM757z/gate/cs1_g2.json` 已给出 `banked_register: KILLED`；当时尚缺 `ordered_flags`、`old_fetch` 两项定向负证据。以下保留原测量和归档。
+
+**`banked_register` 的两层证据。** 原版 `0203-tie-owner-const` 检查写回交给谁；整机 companion `0203b-shared-read-scoreboard` 检查一个 Context 是否等待另一个 Context 的同名寄存器。两者不可互代。
+
+- **写回 owner（原版 `0203`）。** 同一条真实 MLU 路径接受两条写 `x5` 的 MUL。对 Context 1，生产版在两拍后写回正确乘积 `0x06260060` 并保留 `(ctx_slot=1, ctx_generation=677, owner_op_seq=499, subop_id=2)`；变异版乘积与 `rd` 不变，整个返回 tag 却为零。只有 `BANKED_WRITEBACK_OWNER_MISMATCH` 对应的定向失败计入回执，不把旧整机的 scoreboard 断言或仿真中止算作证据。
+- **跨 Context 读依赖（C2 整机）。** 两份库使用相同的 A/B 程序、输入和 seed 41024。A 的真实 `lw x5` completion 从 edge 750 保留到 3750。B 在 1126 发射自己的 `lw x5`，从 1127 起呈现 PC `0x100c` 的 `addi x5,x5,7`。生产版在 1135 用本 bank 的同拍转发发射，在 1136 退休，写回 `0x80000000`。共享 RAW scoreboard 的变异版在 1135–3749 共 2615 拍内，B 的本地 `x5` 已就绪、A 的 `x5` 仍忙；B 的同一条指令始终在队首，每一拍都报告 `WAIT_OPERAND` 且计数器递增。3750 解除依赖，3751 发射。区分正负的是实际发射和每拍等待原因，而不是最终数据或仿真时长。
+
+两次整机运行各退休 72 条，两个 owner 的退休内容和实际输出字节相同，Spike 与 W7 C1–C3 均通过。A 的 load 被保留期间，B 发射并退休的 8 条 `addi` 在正例中为 8/8、在负例中为 0/8；B 的 load 本身仍正常退休。另 8 个原有 C2 正例的原始发射流、退休流、架构探针和 W7 采样与上轮逐字节相同。
+
+**反向复验。** 去掉原版单元回执得到 `BLOCKED`，去掉整机负例得到 `MISSING`；替换为异例的单元回执、Spike 报告或补丁和库均被拒。只在负例副本上把 edge 2442 的等待原因从 `WAIT_OPERAND` 改为 `WAIT_CSR`，重算 witness、重新封印并独立评分：72 条退休未动，Spike 和 W7 仍通过，但 grader 与 gate 均因 `CONTRARY_WAIT_CLASS` 不再计为检出。这是证据副本测试，不是新的 RTL 运行。
+
+回执目录 `out/coral_nexus/C041/bank-close-tM757z/`：`owner-unit/receipt.json`、`measurement.json`、`single-edge-control.json`、`ablation.json`。定向 pytest 234 项通过；最终 gate 导入路径修正后，其直接调用方 57 项复验通过，`gate-replay/cs1_g2.json` 与原裁决逐字节相同。增量归档 `archive/C041-banked-register-delta.tar.gz`，SHA-256 `08e4282961b9bec5f036767fe1d0d0f8a0d22d5d8901ac8d1ce881f74e239498`；依赖的 T-11 基础归档摘要见 `archive/base.sha256`。
+
+**T-11 正例。** 在 C038 的 scalar helper 发射端用场景 seed 扰动真实 valid/ready，并将 Context 0 第一条 `EVENT_WAIT 0` 保留 128 拍。从实际接受 PC 0 的边沿开始，逐拍跟踪原 fetch bank 中 PC 4、8、12 的指令，直到每条被按序接受并与自己的退休记录配对；未发射的 lane 不提供新的 owner 身份。C1/C2 的 Spike 与 W7 C1–C3 均通过。
+
+| target |  seed | 接受 PC 0 的 edge | WAIT 保留区间（含两端） | 实际接受 WAIT 的 edge | 原生退休对拍 |
+| ------ | ----: | ----------------: | ----------------------- | --------------------: | -----------: |
+| C1     | 41015 |               717 | 718–845                 |                   846 |        36/36 |
+| C2     | 41028 |              1114 | 1115–1242               |                  1247 |        72/72 |
+
+两次运行在定向保留区间内分别观测到 70、66 次随机许可翻转；区间外分别有 4、6 次可用资源上的真实 offer 被 seed 拒绝，之后同一指令成功被接受。C2 的 Context 1 在 edge 1137–1241 退休 15 条。此前未启用 T-11 的 10 个用例，退休流、终态摘要、原始 issue 流以及 W7 wire/sample/probe 字节均未改变。
+
+**T-11 负例采用两项缺一不可的证据：**
+
+1. **原版 `0302-nonprefix-dispatch`，真实 Dispatch 单元。** 同一个 W2-03 用例、同一组四条指令，MUL 的 `ready` 与 `fire` 均为 0。在 beat 5，生产版只接受前两条（`fire_mask=0011`，lane 3 到 lane 0）；原版 `0302` 却消费四条（`1111`），触发定向断言 `T11_PREFIX_NONPREFIX_CONSUMPTION`。同一 filter 的 Bazel 返回码分别为 0、3；回执 `prefix-unit/receipt.json` 同时绑定原补丁、源码、物理采样和 JUnit。
+2. **`0302b-held-suffix-deformation`，C2 整机。** 在同一 seed 41028 下，两次运行都在 edge 1114 接受未变形的前缀。变异从 edge 1115 起改变了 Context 0 后缀 PC `0x0c` 指令的 bit 20：`0x00728293`（`addi x5,x5,7`）变为 `0x00628293`（`addi x5,x5,6`）。WAIT 的真实握手仍在 1247；变形指令在 1257 发射、1258 退休。Spike 在同一 `(ctx=0, generation=0, op_seq=3, PC=0x0c)` 独立报告该指令差异；`x5` 写回与 `Y[0]` 均由 8 变为 7。正负例均正常收尾，各退休 72 条，W7 C1–C3 通过；Context 1 的 36 条退休和最终输出均未改变。
+
+本轮目录为 `out/coral_nexus/C041/t11-dual-typB9D/`。`native-comparison.json` 从原始流独立复核上述对应关系；`ablation.json` 记录去掉单元回执后 `BLOCKED`、去掉整机负例后 `MISSING`、换入异例 oracle 后被拒。定向 pytest **181 项通过**。完整归档 `archive/C041-T11-dual-evidence.tar.gz`，SHA-256 `e32497a9538c1bbf07ebd1296aec7feaac37298f7fc4be701f3d656158c0abbe`。
+
+**后缀变形不能掩盖错误出队。** 从接受前缀的下一拍到原后缀全部发射，检查器逐 lane 比对 Context 0 的实际 fetch-bank `pop` 与其 dispatch 握手；对端被选中时不能用对端的 fire 给 Context 0 出队。首次发现变形只截断 payload 摘要，不停止出队检查。保留原始 `0302b` 捕获，重放仍为 `KILLED`。另取采样副本，只改 edge 1188 上 Context 0 的 lane 1 `pop` 位（当拍实际发射的是 Context 1 的 lane 0、1）；重算 witness、重新封印并独立评分后，72 条退休、Spike 差异和 W7 结果均未变，gate 仍因新增 `suffix_popped_during_hold` 拒绝该副本（`FAIL`，退出 1）。副本仅验证 checker，不是新的 RTL 运行。定向 pytest 102 项通过；证据 `out/coral_nexus/C041/t11-pop-THNcgJ/comparison.json`，基于上一归档的增量 `archive/C041-T11-pop-delta.tar.gz`，SHA-256 `2cfdcc70d4117d19a9165efd14025697648ac26b20c13c862dee3c06a6a048a3`。
+
+**旧整机 `0302` 只作诊断。** 第 1103 个上升沿前，Context 1 的 PC `0x1000` 发出 `MFE_SUBMIT 0`：物理资源可用、seed 拒绝、adapter 未接受。正例四个 lane 均不消费；变异却消费四个 lane，触发 `C040b: a stalled helper consumed its native lane`。运行止于 Context 0 的目标窗口之前，没有完整 probe 尾记录、`run_end.json` 或负例 Spike 裁决，未计作上述任一项证据。诊断：`out/coral_nexus/C041/t11-final-1preCL/0302-observed.json`。
+
+**T-11 复验。** 定向 pytest 146 项通过。对真实 C1 捕获去掉最后一个空闲 tick 并修正 trailer，全部 36 条退休仍在；capture 检查以 ABI 的 1272 个物理边沿拒绝这份仅有 1271 个采样的流。C1/C2 只交换原始 issue 流，host grader 也在写入评分前拒绝。两个目标从 post-tap SV 再生的 wrapper 均与仓库版本逐字节一致。归档 `out/coral_nexus/C041/t11-final-1preCL/archive/C041-T11-native-evidence.tar.gz`，SHA-256 `380222b0d505c66a7d9bc511e3b9f704e21227f8b3bbe53ceacb0c18c1a3baaa`。
+
+**T‑02 同 PC 双 store：`0202-pc-key-store` 已检出。** 两个 Context 运行同一份 sealed B image（8 个共同 store PC，各 8 次 store）。将真实 LSU store completion 到 ROB 的交付延迟 32 个边沿，按 `(ctx_slot, ctx_generation, op_seq, subop_id)` 分别关联源、交付与退休。正例的 16 次 store 均在各自 completion 交付后退休；变异删去 ROB 项的 owner 比对但保留外层 Context 分区，导致每个分区各 7 次提前退休。例如 Context 0 的 `op_seq=7`（PC `0x101c`）在 edge 778 发射；更老的 `op_seq=4` 在 797 交付，该 store 在 798 退休，自己的 completion 直到 818 才交付。不能用同拍、跨代或较年轻 store 的交付作此归因。两次均退休 72 条，Spike、W7 与最终字节均通过；区分正负的是退休时序，不是结果数据。
+
+**复验入口与归档。** `verification/unit/w2/c041_negative.py` 在锁定容器内分别重新采集 `0202`、`0501`，在 host 上独立评分；用同一补丁的另一份有效库替换 capture 库，或对已评分用例再次评分，均在写入前被拒（退出 3）。另 9 个不启用 store 延迟的生产用例，其退休流、终态及 W7 的 wire/sample/probe 字节与上一轮相同。定向 pytest：117 通过。原始证据、库、输入源码快照和五输入回执：`out/coral_nexus/C041/store-verified-aMeMu6/archive/C041-store-order-evidence.tar.gz`，SHA-256 `f9a8af804c16d7182f61f30cc607a4aad17ac4ba174524c6a55298a7d0a68e36`。
+
+负例评分入口还要求原生 `cn_cosim_run_end/v1`、严格布尔 `controlled_completion: true` 和终态 `native_execution_capture` 报告。即使摘要匹配，其他 schema、字符串 `"false"`、其他报告类型或未完成 verdict 也须在写入前拒绝。最终入口定向测试 14 项通过；在新目录用原封不动的两份 `run_end.json` 和原始数据重新评分，未重跑 RTL、未回填摘要，两个定向负例及 G2 裁决不变。相对上一归档的增量为 `out/coral_nexus/C041/control-seal-GqmtRT/C041-control-seal-delta.tar.gz`，SHA-256 `e8fa5d273a825cc25e998e3182b1bab4238963e699c051ce5ea6f9ec40ecdb6e`。
+
+**此前 `0203` 的整机中止仅作诊断。** 在生产版 A/B 和 B/B 中，按 `op_seq`、指令字及目的寄存器 `x5` 各配对 17 次，两者都含 16 对不同数据；每条写回均与其自身 owner 的 Spike 值一致。原版 `0203-tie-owner-const` 把 LSU/MLU 回写 owner 固定为 0。在这两个已声明场景中均触发 bank 0 的 `Regfile.scala:271` 断言，最后完整采样分别为 edge 1139（A/B）、852（B/B）；均无 `run_end.json` 或负例 Spike 裁决。证据 `out/coral_nexus/C041/bank-owner-UtGPJb/verified-attempt.json`；诊断归档 `archive/C041-0203-diagnostic.tar.gz`，SHA-256 `aab482a5d27c264fc183e085b98dddfcf82d0276f304057b926bd897e1bbec8d`。
+
+**上一轮终态封印后的 G2 为 `FAIL`。** 原生用例在 `out/coral_nexus/C041/terminal-bound-Wabvzr/{c1,c2}/report.json`：C1 的 3 项和 C2 的 7 项通过，合计 612 条退休指令与 Spike 一致，每个 target 另有 4 项 `BLOCKED`。`terminal_state_sha256` 在发布 `run_end` 前封印 `rtl/arch_raw.jsonl` 以及每个 `(ctx_slot,ctx_generation)` 的实际 HBM 输出。分别只交换两次有效运行的原始架构流或等长 `.actual.bin`，原 seal、退休流和 trace 保持不变，grader 与 gate 都拒绝。实测见 `out/coral_nexus/C041/terminal-join-ioZFaH/{sidecar-swaps,cs1_g2}.json`：T-09 负例为 `KILLED`，未施加 store completion 延迟时 `0202` 为 `SURVIVED`。增量归档 `out/coral_nexus/C041/terminal-handoff-PJOtNL/C041-terminal-state-evidence.tar.gz`，SHA-256 `771c852086aa8ce58e82aef7d6ed8c5e25648c05d92983fb806506f342d2ba20`。
 
 首轮 `cn cosim` 入口报告保留在 `out/coral_nexus/C041/official-9GZEFK/{c1,c2}/report.json`。三个重新封印的 trace mutant（seq 断档、消费者早读、双重回收）均在真实 A/B 窗口被对应 checker 检出。旧报告不补写新的终态摘要。
 
@@ -819,7 +900,7 @@ ROB 同 PC 双 Context store、错误 op_seq、独立退休、局部 fault flush
 - **Python + RTL 已可联仿。** 当前 Python 配 C040e 已验收的 `libcn_cosim.so`，`one_tile_scalar_smoke.yaml` 再跑得到 `one_tile_rtl/PASS`：C2 配置、一块 Tile、一个 Task，1192 cycles、36 条退休、输出字节吻合、credit 闭合。报告：`out/coral_nexus/C041/c040e-compat-5Zx8Rq/report.json`。这不是当前 C041 RTL 的重建或双 Context 验收。
 - **解除 MFE binding 生命周期阻塞的定向证据。** W4 使用真实共享 L1 和 Python MEMORY service；C1/C2 各自验证精确重复安装、拒绝权限变化、禁止在途释放、旧代拒绝、同 slot 无 reset 再发。C2 还验证同一只读 view 的两个 owner。两次最终 live bitmap 均为零，分别释放 5 / 7 条，均拒绝 1 次在途释放。8 个 mutant 均在成功编译后被运行断言检出。原始日志：`out/coral_nexus/C041/mfe-final-3Zp6js/c041bind0/evidence/`。这不是 top 的并发 setup 验收。
 - **保留 G1 冻结。** `native_fixture_prepare.py verify` 验证独立生成的 C1/C2 包都被各自 target 接受、被另一 target 拒绝。`diagnose --assemble` 实测：FLAGSCLR 的 41 条指令均通过现行 decoder/audit，但注册表拒绝新身份；REDIRECT、ISA 样本另有 1 / 37 个指令字不被现有 decoder 接受。不得借用 `K-SCALAR-ADD7` 的身份替代这些用例。日志：`out/coral_nexus/C041/frozen-boundary-e8AHBS/`。
-- **仅含 C038/C040 的早期门检查为 `BLOCKED`。** 当时只提供 C038 release 与 C040 smoke 的 `inputs.json`，`cn gate --stage G2` 验过两项后返回 2，明确缺 `nativescalar_c1`、`nativescalar_c2` 和 `mutation_proof`。报告：`out/coral_nexus/C041/gate-baseline-YAOPZS/cs1_g2.json`。最终五输入裁决以上方 `join-3YshAA` 为准。
+- **仅含 C038/C040 的早期门检查为 `BLOCKED`。** 当时只提供 C038 release 与 C040 smoke 的 `inputs.json`，`cn gate --stage G2` 验过两项后返回 2，明确缺 `nativescalar_c1`、`nativescalar_c2` 和 `mutation_proof`。报告：`out/coral_nexus/C041/gate-baseline-YAOPZS/cs1_g2.json`。此报告不含后续原生正反例。
 - **不同 program 的冷装必须按 Tile 串行，执行不要求串行。** C039 install service 只有一个接收游标；第二个 `PROGRAM_INSTALL` 若排到第一个程序的 `READ_RESP` 或 `READY` 前，会堵住同一 PROGRAM FIFO。修复使第二张 ticket 留在 `BIND_ACKED`，不提前拿 program ref，也不把第一次冷装的正常等待误作回滚。在旧 C040e 库、相同 C2 A/B 输入和 2400 周期窗口下，修复前为 0 条退休、两张 ticket 卡在 `BIND_ACKED`；修复后为 36 条退休、第二张已 `ACCEPTED`，仍 `INCOMPLETE_TIMEOUT`。**不能**以 36/72 认定 C041 通过。
 - 上述 W4 源码摘要与匹配快照、正反例日志、两套包、smoke、冻结身份拒绝与冷装前后诊断归档：`out/coral_nexus/C041/prereqs-aGTx76/C041-prerequisites.tar.gz`，SHA-256 `c26a5c411e5785926395ed3a70b0cad87ec4c4f1f702450553692dadc0a39dc8`。
 - **后续完整 Tile 执行修复：** `launch_ctl` 的 trusted setup 镜像现在按完整 program identity 选择唯一行，新的 identity 只占第一个空行；A 的重放不能吃掉 B 的位置。共享 presenter 只推进握手的 owner，同一拍不得重新授予刚完成的旧 step。实测 C2 的 `LS_WAIT_INSTALL` 曾在两个 Context 上同时停住；恢复实际 `launch_gnt` 驱动后重新构建，C1/C2 原生库均成功 `dlopen`（`out/coral_nexus/C041/launch-build-yDGJJR/{c1,c2}/build_meta.json`）。

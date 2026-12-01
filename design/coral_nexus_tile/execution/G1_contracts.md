@@ -303,3 +303,57 @@ cn gate --stage G1 --out "$EVIDENCE/gate"
 - **协议面复验**：最终注册 W1 49 passed、contracts 1417 passed、G1 8/8 PASS；包/驻留消费者 39 passed。最后将 BIND 负例改为向实际 RTL 发送越界 descriptor，而不是改写返回 ACK；`test_w1_launch_binding.py` 再验 4 passed，观察到真实 BIND FAULT 和补偿，FINAL 从未发出。相关 pre-commit hooks 通过。这些结果不声称真实 Core 执行。
 - **最终 seal**：`protocol_seq=6`，SHA-256 `53c7d0aeff8418f20182d09946edb21f4c78fd96081651a23935e11191aa48d1`。重建 A/B 包的 package hash 分别为 `cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f`、`a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9`；ELF 摘要仍为 C038 attempt-002 的值。
 - **归档**：`out/coral_nexus/C040a/reopen-v6-OSmkTN/C040a-v6-evidence.tar.gz`，SHA-256 `24522a754a26a42ed6397c1b14e3da313df9524822bac826b473a6bba103469e`。保留最初失败及修正后的日志；最终绑定负例证据为 `bind-real/`，注册门结果为 `w1-final/`、`contracts-final/`、`g1-final/`。
+
+<a id="c041-g1-reopen"></a>
+
+## C041 版本化重开（seal v6 → v7；仅包注册表新增 scalar 内核）
+
+用户批准的 G1 版本化重开：归档 v6、仅向包注册表加入 `K-SCALAR-FLAGSCLR` v1（family `scalar`、class `scalar`），保留 `K-VME-BF16-ACC` 与 `K-SCALAR-ADD7`；不新增消息号、helper、wire/CSR/ISA 字段。本节只记录协议面事实；FLAGSCLR 的镜像构建/发布与行为证据归 C041 主体（G2_scalar.md #c041），不在本文件展开。
+
+- **注册表精确增量**：`protocol/w5_package.contract.yaml` 的 `binding_manifest.supported_kernels` 只新增
+  `{ id: K-SCALAR-FLAGSCLR, version: 1, family: scalar, class: scalar }`；`K-SCALAR-ADD7` 与
+  `K-VME-BF16-ACC` 原条目逐字保留。FLAGSCLR 复用既有的 `binding_manifest.scalar` 规则块：同一组
+  `mfe_submit/wait/signal_phase/task_ret`、同一 `scalar_helper_abi_v1.json` descriptor/operand 合同、
+  同一 slot A/B 身份与 freeze 校验，不引入第二套 class 或 ABI。
+- **C014 / 消费者迁移**：`scripts/lib/validate_package_contract.py` 的 `REQUIRED_KERNELS` 显式加入同一
+  身份（“未注册内核必须显式登记”检查保留；未注册 id 仍拒绝，错误版本仍 `KERNEL_VERSION_MISMATCH`）。
+  `pipeline_validator/package/binding_ir.py` 在导入时从封印 YAML 读取注册表，不持有第二份 allowlist；
+  `kernels/bindings/schema.json` 只描述 entry 结构，注册表不在其中，保持字节不变。C014 validator 仍
+  `valid: true`（10 个 anchor 回读）。
+- **旧证据行号漂移按 C015 模式精确重定位，不改封印合同字节**：重开前 v6 的 G1 已因 8 条旧证据行号报
+  exit 11（C013 的 6 条引用指到 4 个物理 source，G1v5 的 2 条引用指到同一条 MFE descriptor 声明）。
+  `derive_w4_bounds.py` 与 `validate_scalar_helper.py` 按“合同身份 + 旧 `(file, line, needle)` +
+  owner 方法/结构 + 完整原文”绑定现有位置：C013 要求唯一的 `TileGroup` 直接方法及精确 header，
+  G1v5 要求该注释行是唯一 `} mfe_desc_t;` typedef 紧邻注释块中的精确一行。旧引用先验，错误/歧义/
+  缺失/重复/其它 owner 全部拒绝；没有模糊搜索，也不为保行号改源码。`w4_memory.contract.yaml`、
+  `w4_memory_constraints.yaml` 与 `scalar_helper_abi_v1.json` 字节保持不变（旧 ADD7 包 provenance
+  不受影响）。
+- **封印输入变化**：唯一变化的封印输入是 `w5_package.contract.yaml`，`b841c1ea…` → `bc3bd13c…`；
+  `freeze_check.verify_generated()` 的 8 个 wire/CSR/layout/targets 生成物全部逐字节不变。C013/G1v5
+  重定位是校验器证据绑定（非密封输入），不改变任何消息、CSR、RTL 或 helper ABI 语义。
+- **生成消费者迁移**：seal bump 后按 `scripts/lib/gen_memory_params.py` 重生成
+  `rtl/memory/c029_params_pkg.sv`；diff 仅 `SEAL_SHA256` 一行（`53c7d0ae…` → `9437f113…`），
+  `C013_SHA256`、几何、容量、profile 与线宽不变。W4 harness 的 seal 断言随新 seal 对齐。
+- **FLAGSCLR 发布 pin**：C1 `freeze_digest` `60578626…`、`slot_freeze.json` sha256 `19d178d8…`、
+  package hash A/B `22cb5b40…`/`aee81fc5…`；C2 `freeze_digest` `c4cd0c25…`、`slot_freeze.json` sha256
+  `69c33339…`、package hash A/B `5f3dfcb4…`/`7f087e2c…`。两个 target 的镜像均为 A `3b46d200…`、
+  B `7989e5e4…`，text 164 B / 41 words。ADD7 独立重验：C2 package hash `cd223bc6…`/`a454f48d…` 与 v6
+  记录一致；C1 为该 target 的独立 pin `4b93bbc0…`/`1671dc17…`，freeze `cba6cc9c…`/`d2f42e91…`。
+  注册表条目本身不要求旧包或 slot freeze 重生成；FLAGSCLR 新包由发布证据独立固定，不进入 G1 seal 的
+  hash 覆盖。
+- **验证（seal 落盘时）**：C014 validator `valid: true`、`anchors_read_back: 10`；C014 定向 pytest
+  **347 passed**；C013/G1v5 重定位定向 pytest **153 passed**；catalog + 8 个 fragment validator 全部
+  valid，generated fresh。注册表证明：FLAGSCLR v1 被 C014 consumer、strict load 与 Loader 接受，
+  FLAGSCLR/ADD7 v2 → `KERNEL_VERSION_MISMATCH`，未知 VME 形状 → `UNREGISTERED_KERNEL`，未知 scalar
+  形状 → `UNKNOWN_FIELD`；ADD7/FLAGSCLR C1/C2 包 pin 与其 slot freeze / indexed identity 全部一致。
+  注册 G1 gate **8/8 PASS，exit 0**；旧 v6 基线失败报告完整保留在
+  `out/coral_nexus/C041/flags-close-jF9WAn/g1-before/`，最终报告在 `g1-after/`。
+- **最终 seal（v7）**：`protocol_seq=7`，SHA-256 `9437f113d14f2c90f907554550d53d8571a9a640b830dd26087853c9300ffbe3`；
+  v6 原样归档为 `PROTOCOL_FREEZE.v6.json`，SHA-256
+  `53c7d0aeff8418f20182d09946edb21f4c78fd96081651a23935e11191aa48d1`。
+- **C041 完结注册增量（v7 → v8）**：为关闭 C041 剩余的 `oldfetch_redirect`（T-07）与 `isa_subset`（T-01）两项必测场景，
+  再次仅向 `binding_manifest.supported_kernels` 注册 `K-SCALAR-REDIRECT` v1 与 `K-SCALAR-ISA` v1（family `scalar`、class
+  `scalar`，不新增消息号、helper、wire/CSR 字段）；`v7` 原样归档为 `PROTOCOL_FREEZE.v7.json`，新 seal 为
+  `protocol_seq=8`（SHA-256 `69599f46d95747b81e7d524d3cb2cd367e8b71e681cc4bd2c19071ebb97358f9`），
+  `rtl/memory/c029_params_pkg.sv` 仅同步 `SEAL_SHA256` 一行，`oracle_capability.json`/`coverage_matrix.json` 同步重生成，
+  G1 gate 复验 **8/8 PASS（exit 0）**。最终 C041 放行证据见 `out/coral_nexus/C041/g2-pass-qO4iMS/`。

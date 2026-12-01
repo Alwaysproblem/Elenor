@@ -1,9 +1,9 @@
 schema: cn_binding/v1
 # C041 witness kernel K-SCALAR-FLAGSCLR (flags-clear younger delta, T-06 / CFG-04) -- C1 target.
 #
-# PROPOSED, NOT SEALABLE TODAY: same status as nativescalar_flags_clear.c2.yaml (the kernel id is not
-# in the sealed registry; the frozen C038 builder links only K-SCALAR-ADD7). This is that file with
-# exactly one difference, target.context_count = 1 for the cs1_c1 config.
+# READY: same registered K-SCALAR-FLAGSCLR v1 identity/source as nativescalar_flags_clear.c2.yaml.
+# This is that file with exactly one authored difference, target.context_count = 1 for cs1_c1; the
+# build, release pins and freeze are target-specific, never borrowed from the C2 package pair.
 kernel: nativescalar_flags_clear
 layout: [A, B]
 numeric_profile_id: w3_bf16_fp32_rod_v1

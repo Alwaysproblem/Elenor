@@ -88,7 +88,7 @@ _start:
   sw t1, 1036(a0)
 
   /* lane 4: the output word is scratch: one word store, then sub-word loads of that word */
-  lui t0, 0x80ff0
+  lui t0, 0x81000
   addi t0, t0, -0x17f /* 0x80fffe81 */
   sw t0, 1040(a0)
   lb t1, 1040(a0) /* 0xffffff81 */

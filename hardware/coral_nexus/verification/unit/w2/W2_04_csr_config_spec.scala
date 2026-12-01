@@ -27,6 +27,16 @@ class W2_04_CsrConfigSpec extends AnyFreeSpec with ChiselSim {
   def csrInst(address: Int, funct3: Int, rd: Int, rs1: Int): BigInt =
     (BigInt(address) << 20) | (BigInt(rs1) << 15) | (BigInt(funct3) << 12) | (rd << 7) | 0x73
 
+  // C041 ordered_flags focused unit (consumed by ordered_flags_unit.py). The ORIGINAL
+  // 0402 mutant drops DispatchV2's F-class read interlock, so a younger csrr enters the
+  // real Decode -> ROB -> CSR chain while an older float op is still un-retired and
+  // observes the stale architectural fflags (0) instead of the delta parked at the older
+  // slot. Exactly one versioned observation is printed before the single typed failure;
+  // the clean source holds the request and reads the merged delta at its release beat.
+  private val FlagsObsPrefix     = "ORDERED_FLAGS_UNIT_OBS"
+  private val FlagsObsSchema     = "ordered_flags_unit_obs/v1"
+  private val FlagsReadFailureId = "ORDERED_FLAGS_READ_WITH_OLDER_FP_PENDING"
+
   class Harness extends Module {
     val dispatch = Module(new DispatchV2(p))
     val bank = Module(new RetirementPartitionBank(p, mini = true))
@@ -385,6 +395,65 @@ class W2_04_CsrConfigSpec extends AnyFreeSpec with ChiselSim {
       d.io.bankIO.perCtxStaleRejected(1).expect(1.U)
       flags(d, fresh, f = 4); floatDone(d, fresh); d.clock.step(); clearCompletions(d)
       d.io.fflags(0).expect(4.U)
+    }
+  }
+
+  "ordered flags read waits for an older pending float entry and reads the merged delta" in {
+    simulate(new Harness) { d =>
+      start(d)
+      // Older float entry in Context 0 with no completion: its fflags delta is not merged yet.
+      val older = issue(d, 0, 100, fadd)
+      // The peer Context 1 issues a plain scalar op while Context 0 holds a pending flag
+      // writer: the interlock is Context-local and must not block the peer.
+      val peerInst = BigInt(0x00100313) // addi x6, x0, 1
+      val peer     = issue(d, 1, 200, peerInst)
+      // Offer the visible fflags reader as Context 0's head without pre-asserting the
+      // handshake: the clean source must hold it, the 0402 mutant accepts it and takes
+      // the stale architectural read.
+      offer(d, 0, 101, csrInst(0x001, 2, 5, 0))
+      val accepted = d.io.accepted(0).peek().litToBoolean
+      val request  = d.io.csrRequest.peek().litToBoolean
+      var resultValid = false
+      var readValue   = BigInt(0)
+      if (accepted) {
+        d.clock.step()
+        resultValid = d.io.csrResult.valid.peek().litToBoolean
+        readValue   = d.io.csrResult.bits.data.peek().litValue
+      }
+      d.io.inst(0).valid.poke(false.B)
+      var mergedRead: Option[BigInt] = None
+      if (!accepted) {
+        // Release the older entry with delta 0x8: its own retirement merges it before any
+        // younger visible read may observe fflags.
+        flags(d, older, f = 8)
+        floatDone(d, older)
+        d.clock.step()
+        clearCompletions(d)
+        mergedRead = Some(readCsr(d, 0, 102, 0x001))
+      }
+      val mergedText = mergedRead.map(_.toString).getOrElse("null")
+      println(
+        s"""$FlagsObsPrefix {"schema":"$FlagsObsSchema","spec":"W2_04_CsrConfigSpec",""" +
+          s""""older":{"op_seq":${older.seq},"inst":$fadd},""" +
+          s""""peer":{"op_seq":${peer.seq},"inst":$peerInst,"accepted":true},""" +
+          s""""pending_beat":{"accepted":$accepted,"csr_request":$request,""" +
+          s""""result_valid":$resultValid,"read":$readValue},"merged_read":$mergedText}"""
+      )
+      if (accepted || request) {
+        fail(
+          s"$FlagsReadFailureId: accepted=$accepted csr_request=$request " +
+            s"result_valid=$resultValid read=$readValue expected_no_accept; younger fflags " +
+            "read dispatched while the older float entry was pending (ordered read bypassed)"
+        )
+      }
+      assert(
+        !request,
+        s"$FlagsReadFailureId: flags CSR request presented while the older float entry was pending"
+      )
+      assert(
+        mergedRead.contains(BigInt(8)),
+        s"$FlagsReadFailureId: merged fflags read $mergedRead, expected 8"
+      )
     }
   }
 }

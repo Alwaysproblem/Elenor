@@ -13,6 +13,10 @@ binding   the committed C1 binding must equal the sealed C038 binding in every f
           build of the sealed source and never a relabelled C2 package.
 packages  the real `cn package` for cs1_c1 and cs1_c2 into the stable scene roots. Each --out must
           be fresh; the command refuses a root that already holds anything.
+witness   the real `cn package` for the two FLAGSCLR target builds into
+          out/coral_nexus/C041/packages/witness/flags_clear/{c1,c2}; with the release documents
+          present it also verifies identity, provenance, x + 7 goldens and cross-target refusal.
+          --receipt writes the publication hashes the G1 reopen records.
 verify    (1) each scene's `release` receipt equals what its package root holds, (2) the read-only
           Loader accepts each release under its own target and refuses it under the other
           (TARGET_MISMATCH), also after the release's own hashes are replaced by the other build's,
@@ -50,6 +54,8 @@ for path in (REPO, H / "scripts" / "lib"):
   if str(path) not in sys.path:
     sys.path.insert(0, str(path))
 
+import scalar_kernel_build as skb  # noqa: E402
+
 from pipeline_validator.compiler import compile_program  # noqa: E402
 from pipeline_validator.config import HardwareConfig, SimConfig  # noqa: E402
 from pipeline_validator.cosim.native_scalar_plan import NativeCase, parse_native_plan  # noqa: E402
@@ -66,13 +72,25 @@ SLOTS = ("A", "B")
 SEALED_INSTRUCTIONS = 36  # K-SCALAR-ADD7: 36 words, straight-line, retired once each
 CONFIG = {target: H / "configs" / f"cs1_{target}.yaml" for target in TARGETS}
 ROOT = {target: Path("out/coral_nexus/C041/packages") / target for target in TARGETS}
+WITNESS_ROOT = {
+  target: Path("out/coral_nexus/C041/packages/witness/flags_clear") / target for target in TARGETS
+}
 BINDING = {
   "c1": HERE / "nativescalar/bindings/scalar_ctl_v1.c1.yaml",
   "c2": H / "kernels/bindings/scalar_ctl_v1.yaml",
 }
+WITNESS_DIR = HERE / "nativescalar/isa"
+WITNESS_BINDING = {
+  "c1": WITNESS_DIR / "nativescalar_flags_clear.c1.yaml",
+  "c2": WITNESS_DIR / "nativescalar_flags_clear.c2.yaml",
+}
 RELEASE = {
   "c1": HERE / "scenarios/nativescalar_c1_release.yaml",
   "c2": H / "verification/scenarios/t58_cold_warm.yaml",
+}
+WITNESS_RELEASE = {
+  "c1": HERE / "scenarios/nativescalar_flags_clear_c1_release.yaml",
+  "c2": HERE / "scenarios/nativescalar_flags_clear_c2_release.yaml",
 }
 SCENES = {target: HERE / f"scenarios/nativescalar_{target}.yaml" for target in TARGETS}
 REFUSAL_SCENES = {
@@ -80,7 +98,6 @@ REFUSAL_SCENES = {
   "c2": HERE / "scenarios/nativescalar_c2_refuses_c1_release.yaml",
 }
 SEALED_KERNEL = H / "kernels/library/scalar_ctl_v1"
-WITNESS_DIR = HERE / "nativescalar/isa"
 
 
 class Witness(TypedDict):
@@ -89,10 +106,13 @@ class Witness(TypedDict):
   case: str
   frozen_subset: bool
   straight_line: bool
+  buildable: bool
 
 
 # `frozen_subset`: the image uses only instructions and Frame rules the frozen C038 audit accepts.
 # `straight_line`: every linked word retires once, so the linked word count is the retire count.
+# `buildable`: the authorized C041 G1 reopen registered the identity and scalar_kernel_build selects
+# its authentic source and proves its instruction/Frame/control-flow contract.
 WITNESSES: tuple[Witness, ...] = (
   {
     "name": "nativescalar_flags_clear",
@@ -100,6 +120,7 @@ WITNESSES: tuple[Witness, ...] = (
     "case": "flags_clear_slot_a",
     "frozen_subset": True,
     "straight_line": True,
+    "buildable": True,
   },
   {
     "name": "nativescalar_fetch_redirect",
@@ -107,6 +128,7 @@ WITNESSES: tuple[Witness, ...] = (
     "case": "oldfetch_redirect_slot_a",
     "frozen_subset": False,
     "straight_line": False,
+    "buildable": True,
   },
   {
     "name": "nativescalar_isa_subset",
@@ -114,8 +136,41 @@ WITNESSES: tuple[Witness, ...] = (
     "case": "isa_subset_slot_a",
     "frozen_subset": False,
     "straight_line": True,
+    "buildable": True,
   },
 )
+WITNESS_NAMES = ("flags_clear", "fetch_redirect", "isa_subset")
+WITNESS_CHOICES = (*WITNESS_NAMES, "all")
+WITNESS_SPECS: dict[str, dict[str, Any]] = {
+  "flags_clear": {
+    "stem": "nativescalar_flags_clear",
+    "label": "FLAGSCLR",
+    "kernel_id": "K-SCALAR-FLAGSCLR",
+    "instruction_words": 41,
+    "cases": {"c1": "flags_clear_slot_a", "c2": "ab_flags_clear_dual_context"},
+    "golden_out": tuple(range(8, 16)),
+    "golden_desc": "x + 7",
+  },
+  "fetch_redirect": {
+    "stem": "nativescalar_fetch_redirect",
+    "label": "REDIRECT",
+    "kernel_id": "K-SCALAR-REDIRECT",
+    "instruction_words": 72,
+    "not_taken_retire_count": 39,
+    "cases": {"c1": "oldfetch_redirect_slot_a", "c2": "ab_oldfetch_redirect"},
+    "golden_out": tuple(range(8, 16)),
+    "golden_desc": "x + 7",
+  },
+  "isa_subset": {
+    "stem": "nativescalar_isa_subset",
+    "label": "ISA",
+    "kernel_id": "K-SCALAR-ISA",
+    "instruction_words": 86,
+    "cases": {"c1": "isa_subset_slot_a", "c2": "ab_isa_subset"},
+    "golden_out": tuple(skb.ISA_GOLDEN_VALUES),
+    "golden_desc": "C021 selftest classes",
+  },
+}
 # The only freeze fields that may differ between the C1 and the C2 build of one sealed source.
 CONTEXT_DEPENDENT_FREEZE_FIELDS = frozenset(
   {
@@ -188,6 +243,34 @@ def _root(target: str, args: argparse.Namespace) -> Path:
   return Path(given) if given else ROOT[target]
 
 
+def _witness_default_root(wkey: str, target: str) -> Path:
+  return Path("out/coral_nexus/C041/packages/witness") / wkey / target
+
+
+def _witness_root_for(wkey: str, target: str, args: argparse.Namespace) -> Path:
+  given = getattr(args, f"witness_{target}_root", None)
+  if given:
+    choice = getattr(args, "witness", None)
+    if choice == "all":
+      return Path(given) / wkey
+    if choice is None:
+      return Path(given) if wkey == "flags_clear" else _witness_default_root(wkey, target)
+    return Path(given) if wkey == choice else _witness_default_root(wkey, target)
+  return _witness_default_root(wkey, target)
+
+
+def _witness_root(target: str, args: argparse.Namespace) -> Path:
+  return _witness_root_for("flags_clear", target, args)
+
+
+def _witness_binding_path(wkey: str, target: str) -> Path:
+  return WITNESS_DIR / f"nativescalar_{wkey}.{target}.yaml"
+
+
+def _witness_release_path(wkey: str, target: str) -> Path:
+  return HERE / f"scenarios/nativescalar_{wkey}_{target}_release.yaml"
+
+
 def _fresh(out: Path) -> bool:
   return not (out.exists() and any(out.iterdir()))
 
@@ -207,6 +290,8 @@ def _load(release_path: Path, root: Path, config: Path) -> tuple[Any, str | None
     return load_program_release(release_path, root, config_path=config), None
   except PackageError as exc:
     return None, str(exc.code)
+  except OSError as exc:
+    return None, f"RELEASE_UNREADABLE:{exc.filename or release_path}"
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -263,8 +348,137 @@ def cmd_packages(report: Report, args: argparse.Namespace) -> int:
     report.check(proc.returncode == 0, f"{target}: cn package", f"exit {proc.returncode}, log {log}")
   if report.failures:
     return 1
-  return cmd_verify(report, args)
+  return cmd_verify(report, args, witnesses=False)
 
+
+def _verify_witness_bindings(report: Report, wkey: str = "flags_clear") -> None:
+  spec = WITNESS_SPECS[wkey]
+  label, kernel_id = spec["label"], spec["kernel_id"]
+  sealed = _yaml(_witness_binding_path(wkey, "c2"))
+  c1 = _yaml(_witness_binding_path(wkey, "c1"))
+  expected = copy.deepcopy(sealed)
+  expected["target"]["context_count"] = 1
+  drift = _differences(c1, expected)
+  report.check(
+    not drift,
+    f"the C1 {label} binding differs from the C2 binding only in target.context_count",
+    f"differing fields {drift}",
+  )
+  for target in TARGETS:
+    binding = _yaml(_witness_binding_path(wkey, target))
+    try:
+      kernel = skb.kernel_spec(binding)
+      code = None
+    except skb.MeasureError as exc:
+      kernel, code = None, exc.code
+    report.check(
+      code is None
+      and kernel is not None
+      and (kernel["kernel_id"], kernel["kernel_version"]) == (kernel_id, 1),
+      f"{target}: the {label} binding selects the registered source",
+      f"got {code}",
+    )
+    report.check(
+      binding["target"]["context_count"] == _yaml(CONFIG[target])["constraints"]["context_count"],
+      f"{target}: the {label} binding context_count equals the config's",
+    )
+
+
+def cmd_witness(report: Report, args: argparse.Namespace) -> int:
+  """Build target-specific witness packages into their canonical witness roots."""
+  choice = getattr(args, "witness", None) or "flags_clear"
+  selected = WITNESS_NAMES if choice == "all" else (choice,)
+  for wkey in selected:
+    _verify_witness_bindings(report, wkey)
+  if report.failures:
+    return 1
+  all_commands: dict[str, dict[str, list[str]]] = {}
+  all_receipts: dict[str, dict[str, Any]] = {}
+  for wkey in selected:
+    spec = WITNESS_SPECS[wkey]
+    label = spec["label"]
+    roots = {target: _witness_root_for(wkey, target, args) for target in TARGETS}
+    commands: dict[str, list[str]] = {}
+    for target in TARGETS:
+      root = roots[target]
+      if not report.check(
+        _fresh(root), f"{wkey} {target}: --out is fresh", f"{root} already holds a build"
+      ):
+        continue
+      root.parent.mkdir(parents=True, exist_ok=True)
+      stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+      prefix = "flags" if wkey == "flags_clear" else wkey
+      log = root.parent / "logs" / f"{prefix}-package-{target}-{stamp}.log"
+      log.parent.mkdir(parents=True, exist_ok=True)
+      command = [
+        "bash",
+        _rel(H / "scripts/cn.sh"),
+        "package",
+        "--binding",
+        _rel(_witness_binding_path(wkey, target)),
+        "--config",
+        _rel(CONFIG[target]),
+        "--out",
+        str(root),
+      ]
+      commands[target] = command
+      proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True, check=False)
+      log.write_text(f"$ {' '.join(command)}\nexit {proc.returncode}\n{proc.stdout}{proc.stderr}")
+      report.check(
+        proc.returncode == 0, f"{target}: cn package {label}", f"exit {proc.returncode}, log {log}"
+      )
+    if report.failures:
+      return 1
+    all_commands[wkey] = commands
+    all_receipts[wkey] = {target: _witness_receipt(roots[target]) for target in TARGETS}
+    unpinned = [target for target in TARGETS if not _witness_release_path(wkey, target).is_file()]
+    if unpinned:
+      report.note(
+        f"{wkey}: release pins not present for "
+        + ", ".join(unpinned)
+        + "; author the per-target release documents"
+      )
+    else:
+      _verify_witnesses(report, roots, wkey)
+  if args.receipt:
+    path = Path(args.receipt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if selected == ("flags_clear",):
+      payload: dict[str, Any] = {
+        "schema": "cn_c041_flags_release_receipt/v1",
+        "commands": [" ".join(cmd) for cmd in all_commands["flags_clear"].values()],
+        "targets": all_receipts["flags_clear"],
+        "release_scenarios": {
+          target: _rel(_witness_release_path("flags_clear", target)) for target in TARGETS
+        },
+      }
+    elif len(selected) == 1:
+      only = selected[0]
+      payload = {
+        "schema": "cn_c041_witness_release_receipt/v1",
+        "witness": only,
+        "commands": [" ".join(cmd) for cmd in all_commands[only].values()],
+        "targets": all_receipts[only],
+        "release_scenarios": {target: _rel(_witness_release_path(only, target)) for target in TARGETS},
+      }
+    else:
+      payload = {
+        "schema": "cn_c041_witness_release_receipt/v1",
+        "witnesses": {
+          wkey: {
+            "commands": [" ".join(cmd) for cmd in all_commands[wkey].values()],
+            "targets": all_receipts[wkey],
+            "release_scenarios": {
+              target: _rel(_witness_release_path(wkey, target)) for target in TARGETS
+            },
+          }
+          for wkey in selected
+        },
+      }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    report.note(f"receipt: {_rel(path)}")
+  _verify_scenes(report)
+  return report.exit_code()
 
 # ---------------------------------------------------------------------------------------------------
 # verify
@@ -315,6 +529,249 @@ def _verify_refusals(report: Report, roots: dict[str, Path]) -> None:
     path.write_text(yaml.safe_dump(rehashed, sort_keys=False))
     _, code = _load(path, roots["c2"], CONFIG["c1"])
     report.check(code == "TARGET_MISMATCH", "a rehashed C1 release cannot feed C2 packages", f"got {code}")
+
+
+FLAGSCLR = skb.KERNEL_SOURCES["nativescalar_flags_clear"]
+FLAGSCLR_TEXT = 4 * FLAGSCLR["retire_count"]
+FLAGSCLR_CASES = {"c1": "flags_clear_slot_a", "c2": "ab_flags_clear_dual_context"}
+
+
+def _source_digest_for(stem: str) -> str:
+  """The exact provenance map the builder writes: the committed source and both committed link scripts."""
+  entry = skb.KERNEL_SOURCES[stem]
+  files = {entry["source"].name: _sha(entry["source"].read_bytes())}
+  for slot in SLOTS:
+    script = entry["link_scripts"] / f"slot_{slot.lower()}.ld"
+    files[script.name] = _sha(script.read_bytes())
+  return _sha(json.dumps(files, sort_keys=True).encode())
+
+
+def _flags_source_digest() -> str:
+  return _source_digest_for("nativescalar_flags_clear")
+
+
+def _witness_receipt(root: Path) -> dict[str, Any]:
+  """The publication identity of one witness package root, from its own sealed freeze."""
+  freeze_path = root / "slot_freeze.json"
+  freeze = json.loads(freeze_path.read_text())
+  packages = freeze["packages"]
+  return {
+    "root": _rel(root),
+    "kernel": freeze["kernel"],
+    "kernel_id": freeze["kernel_id"],
+    "kernel_version": freeze["kernel_version"],
+    "freeze_sha256": freeze_digest(freeze),
+    "slot_freeze_sha256": _sha(freeze_path.read_bytes()),
+    "package_hash": {slot: packages[slot]["package_hash"] for slot in SLOTS},
+    "image_sha256": {slot: packages[slot]["image_sha256"] for slot in SLOTS},
+    "text_bytes": {row["name"]: row["text_bytes"] for row in freeze["slots"]},
+  }
+
+
+def _owner_expected_output_and_retires(kernel_id: str, input_data: bytes) -> tuple[bytes, int]:
+  if kernel_id == "K-SCALAR-ISA":
+    return struct.pack("<8i", *skb.ISA_GOLDEN_VALUES), 86
+  if kernel_id == "K-SCALAR-REDIRECT":
+    lane0 = int.from_bytes(input_data[0:4], "little", signed=True)
+    delta, retires = (7, 38) if lane0 == 1 else (111, 39)
+  else:
+    delta = 7
+    retires = 41 if kernel_id == "K-SCALAR-FLAGSCLR" else SEALED_INSTRUCTIONS
+  lanes = [
+    (int.from_bytes(input_data[4 * i : 4 * i + 4], "little", signed=True) + delta) % 2**32
+    for i in range(len(input_data) // 4)
+  ]
+  return b"".join(lane.to_bytes(4, "little") for lane in lanes), retires
+
+
+def _verify_witness_package(
+  report: Report, target: str, slot: str, package: Any, wkey: str = "flags_clear"
+) -> None:
+  spec = WITNESS_SPECS[wkey]
+  label, stem, kernel_id = spec["label"], spec["stem"], spec["kernel_id"]
+  words = spec["instruction_words"]
+  text_bytes = 4 * words
+  entry = package.view["binding_manifest"]["kernels"][0]
+  report.check(
+    (entry.get("kernel_id"), entry.get("kernel_version")) == (kernel_id, 1),
+    f"{target} slot {slot}: the package is {kernel_id} v1",
+    f"got {entry.get('kernel_id')} v{entry.get('kernel_version')}",
+  )
+  report.check(
+    package.view["image"]["provenance"]["source_sha256"] == _source_digest_for(stem),
+    f"{target} slot {slot}: provenance is the authentic {label} source + link scripts",
+  )
+  report.check(
+    package.view["image"]["text_bytes"] == text_bytes and len(package.text) == text_bytes,
+    f"{target} slot {slot}: text is {text_bytes} bytes ({words} words)",
+    f"package {package.view['image']['text_bytes']}, loaded {len(package.text)}",
+  )
+  views = {view["handle"]: (side, view) for side in ("ins", "outs") for view in entry[side]}
+  report.check(
+    all(
+      views[desc["handle"]][1]["permission"] == ("r" if desc["direction"] == "l2_to_frame" else "w")
+      for desc in entry["launch_descriptors"]
+    ),
+    f"{target} slot {slot}: load sources are read-only and store targets writable",
+  )
+  add7 = ROOT[target] / slot / "image.elf"
+  if add7.is_file():
+    report.check(
+      _sha(add7.read_bytes()) != package.view["image"]["bytes_sha256"],
+      f"{target} slot {slot}: the {label} image is not the ADD7 image",
+    )
+
+
+def _verify_witnesses(
+  report: Report, roots: dict[str, Path], wkey: str = "flags_clear"
+) -> dict[str, Any]:
+  """Verify one witness build and its per-target release pins. Never substitutes for the Loader."""
+  spec = WITNESS_SPECS[wkey]
+  label, stem, kernel_id = spec["label"], spec["stem"], spec["kernel_id"]
+  text_bytes = 4 * spec["instruction_words"]
+  expected_in = tuple(range(1, 9))
+  expected_out = spec["golden_out"]
+  missing = [target for target in TARGETS if not (roots[target] / "slot_freeze.json").is_file()]
+  if missing:
+    for target in missing:
+      report.skip(f"{target}: sealed {label} packages at {roots[target]}", "run `witness` first")
+    return {}
+  receipts: dict[str, Any] = {}
+  for target in TARGETS:
+    scenario_path, root = _witness_release_path(wkey, target), roots[target]
+    release, code = _load(scenario_path, root, CONFIG[target])
+    if not report.check(code is None, f"{target}: the Loader accepts the {label} release", code or ""):
+      continue
+    receipt = _witness_receipt(root)
+    receipts[target] = receipt
+    report.check(
+      (receipt["kernel"], receipt["kernel_id"], receipt["kernel_version"]) == (stem, kernel_id, 1),
+      f"{target}: the freeze carries the {label} identity",
+      f"got {receipt['kernel']}/{receipt['kernel_id']} v{receipt['kernel_version']}",
+    )
+    report.check(
+      receipt["text_bytes"] == {"A": text_bytes, "B": text_bytes},
+      f"{target}: both slots hold the {text_bytes}-byte {label} image",
+      f"got {receipt['text_bytes']}",
+    )
+    freeze_doc = json.loads((root / "slot_freeze.json").read_text())
+    if wkey == "fetch_redirect":
+      cf = freeze_doc.get("control_flow", {})
+      report.check(
+        cf.get("kind") == "single_forward_beq"
+        and cf.get("paths", {}).get("taken", {}).get("retire_count") == 38
+        and cf.get("paths", {}).get("not_taken", {}).get("retire_count") == 39,
+        f"{target}: the {label} freeze records taken=38 and not_taken=39 paths",
+        f"got {cf}",
+      )
+    else:
+      report.check(
+        "control_flow" not in freeze_doc,
+        f"{target}: straight-line {label} freeze omits control_flow",
+      )
+    scenario = _yaml(scenario_path)
+    pins = scenario.get("release", {})
+    report.check(
+      pins.get("freeze_sha256") == receipt["freeze_sha256"],
+      f"{target}: the release scenario pins the {label} freeze digest",
+      ""
+      if pins.get("freeze_sha256") == receipt["freeze_sha256"]
+      else f"{pins.get('freeze_sha256')} != {receipt['freeze_sha256']}",
+    )
+    report.check(
+      pins.get("image_sha256") == receipt["image_sha256"],
+      f"{target}: the release scenario pins both {label} image digests",
+    )
+    for slot in SLOTS:
+      slot_spec = scenario.get("slots", {}).get(slot, {})
+      report.check(
+        slot_spec.get("package") == f"{slot}/package.json"
+        and slot_spec.get("package_hash") == receipt["package_hash"][slot]
+        and slot_spec.get("hbm_iova") == (0x300000 if slot == "A" else 0x301000),
+        f"{target} slot {slot}: the release scenario pins this exact package",
+        f"got {slot_spec}",
+      )
+      _verify_witness_package(report, target, slot, release.packages[slot], wkey)
+    for name in ("golden_input.bin", "golden_output.bin"):
+      report.check(
+        (root / name).is_file(), f"{target}: the {spec['golden_desc']} golden {name} is published"
+      )
+    if (root / "golden_input.bin").is_file() and (root / "golden_output.bin").is_file():
+      golden_in = struct.unpack("<8i", (root / "golden_input.bin").read_bytes())
+      golden_out = struct.unpack("<8i", (root / "golden_output.bin").read_bytes())
+      report.check(
+        golden_in == expected_in and golden_out == expected_out,
+        f"{target}: the published goldens are {spec['golden_desc']} for 1..8",
+        f"got {golden_in} -> {golden_out}",
+      )
+    canonical = (REPO / _witness_default_root(wkey, target)).resolve()
+    if root.resolve() == canonical:
+      scene = _yaml(SCENES[target])
+      raw = next(case for case in scene["cases"] if case["name"] == spec["cases"][target])
+      binding_path = _witness_binding_path(wkey, target)
+      report.check(
+        raw.get("package_root") == _rel(root) and raw.get("binding") == _rel(binding_path),
+        f"{target}: the canonical scene selects this {label} build and binding",
+      )
+      if wkey == "flags_clear" or raw.get("status") == "ready":
+        report.check(
+          raw.get("status") == "ready" and "blocked_reason" not in raw,
+          f"{target}: the canonical scene reports the {label} case ready",
+          f"status {raw.get('status')} reason {raw.get('blocked_reason')}",
+        )
+        report.check(
+          raw.get("release_scenario") == _rel(scenario_path),
+          f"{target}: the canonical scene selects its own target release document",
+          f"got {raw.get('release_scenario')}",
+        )
+        if wkey == "fetch_redirect":
+          expected_owner_retires = [
+            38 if (owner.get("input", {}).get("values_i32") or [0])[0] == 1 else 39
+            for owner in raw.get("owners", [])
+          ]
+          actual_owner_retires = [
+            owner.get("retire_records") for owner in raw.get("expect", {}).get("per_owner", [])
+          ]
+          report.check(
+            actual_owner_retires == expected_owner_retires,
+            f"{target}: every {label} owner declares its path retirements {expected_owner_retires}",
+            f"got {actual_owner_retires}",
+          )
+        else:
+          wanted_retires = skb.KERNEL_SOURCES[stem]["retire_count"]
+          report.check(
+            all(
+              owner.get("retire_records") == wanted_retires
+              for owner in raw.get("expect", {}).get("per_owner", [])
+            ),
+            f"{target}: every {label} owner declares {wanted_retires} retirements",
+          )
+      else:
+        report.note(f"{target}: canonical scene case {raw['name']} status is {raw.get('status')}")
+  other = {"c1": "c2", "c2": "c1"}
+  for target in TARGETS:
+    _, code = _load(_witness_release_path(wkey, other[target]), roots[other[target]], CONFIG[target])
+    report.check(
+      code == "TARGET_MISMATCH",
+      f"the {target} target refuses the {other[target]} {label} release",
+      f"got {code}",
+    )
+  if len(receipts) == len(TARGETS):
+    for slot in SLOTS:
+      first = (roots["c1"] / slot / "image.elf").read_bytes()
+      second = (roots["c2"] / slot / "image.elf").read_bytes()
+      report.check(
+        first == second, f"{label} slot {slot}: the C1 and C2 linked images are byte-identical"
+      )
+    first = json.loads((roots["c1"] / "slot_freeze.json").read_text())
+    second = json.loads((roots["c2"] / "slot_freeze.json").read_text())
+    drift = set(_differences(first, second))
+    report.check(
+      drift <= CONTEXT_DEPENDENT_FREEZE_FIELDS,
+      f"the C1 and C2 {label} freezes differ only in the context-dependent fields",
+      f"unexpected {sorted(drift - CONTEXT_DEPENDENT_FREEZE_FIELDS)}; actual {sorted(drift)}",
+    )
+  return receipts
 
 
 def _verify_images(report: Report, roots: dict[str, Path], releases: dict[str, Any]) -> None:
@@ -382,22 +839,33 @@ def _verify_case(report: Report, case: NativeCase, raw: dict[str, Any]) -> None:
       f"{case.name}: a refusal names TARGET_MISMATCH and never reaches a tick",
     )
     return
+  try:
+    kernel_id = skb.kernel_spec(_yaml(REPO / case.binding))["kernel_id"]
+  except skb.MeasureError:
+    kernel_id = skb.KERNEL_ID
+  owner_retires: list[int] = []
   for owner in case.owners:
-    lanes = [
-      (int.from_bytes(owner.input.data[4 * i : 4 * i + 4], "little", signed=True) + 7) % 2**32
-      for i in range(len(owner.input.data) // 4)
-    ]
-    expected = b"".join(lane.to_bytes(4, "little") for lane in lanes)
+    expected, retires = _owner_expected_output_and_retires(kernel_id, owner.input.data)
+    owner_retires.append(retires)
     report.check(
       expected == owner.output.data,
-      f"{case.name}: owner ctx{owner.ctx_slot} output is the sealed x + 7 of its input",
+      f"{case.name}: owner ctx{owner.ctx_slot} output matches the {kernel_id} expectation",
     )
   total = case.expect.get("retire_records")
-  report.check(
-    total == SEALED_INSTRUCTIONS * len(case.owners),
-    f"{case.name}: retire_records is {SEALED_INSTRUCTIONS} per owner",
-    f"got {total}",
-  )
+  per_owner = case.expect.get("per_owner") or []
+  if per_owner:
+    actual_per_owner = [owner.get("retire_records") for owner in per_owner]
+    report.check(
+      actual_per_owner == owner_retires and total == sum(owner_retires),
+      f"{case.name}: retire_records matches {owner_retires} per dispatched owner",
+      f"got total {total}, per-owner {actual_per_owner}",
+    )
+  else:
+    report.check(
+      total == sum(owner_retires),
+      f"{case.name}: retire_records matches {sum(owner_retires)}",
+      f"got {total}",
+    )
   hold = case.inject.get("hold_descriptor_completion")
   if hold is not None:
     report.check(hold["cycles"] < case.max_cycles, f"{case.name}: the hold fits the cycle budget")
@@ -427,8 +895,34 @@ def _verify_scenes(report: Report) -> None:
           _verify_control_plane(report, case, target)
 
 
-def cmd_verify(report: Report, args: argparse.Namespace) -> int:
+def _selected_verify_witnesses(args: argparse.Namespace) -> tuple[str, ...]:
+  choice = getattr(args, "witness", None)
+  if choice == "all":
+    return WITNESS_NAMES
+  if choice in WITNESS_NAMES:
+    return (choice,)
+  if any(getattr(args, f"witness_{target}_root", None) for target in TARGETS):
+    return ("flags_clear",)
+  active = ["flags_clear"]
+  for wkey in ("fetch_redirect", "isa_subset"):
+    has_releases = all(_witness_release_path(wkey, target).is_file() for target in TARGETS)
+    ready_in_scene = any(
+      case.get("name") == WITNESS_SPECS[wkey]["cases"][target] and case.get("status") == "ready"
+      for target in TARGETS
+      for case in _yaml(SCENES[target]).get("cases", [])
+    )
+    if has_releases or ready_in_scene:
+      active.append(wkey)
+  return tuple(active)
+
+
+def cmd_verify(report: Report, args: argparse.Namespace, *, witnesses: bool = True) -> int:
   cmd_binding(report, args)
+  if witnesses:
+    for wkey in _selected_verify_witnesses(args):
+      _verify_witnesses(
+        report, {target: _witness_root_for(wkey, target, args) for target in TARGETS}, wkey
+      )
   roots = {target: _root(target, args) for target in TARGETS}
   missing = [target for target in TARGETS if not (roots[target] / "slot_freeze.json").is_file()]
   if missing:
@@ -467,10 +961,12 @@ def _linked_text(skb: Any, mk: Any, source: Path, config: dict[str, Any]) -> byt
   with tempfile.TemporaryDirectory() as tmp:
     staged = Path(tmp) / "src"
     staged.mkdir()
-    shutil.copyfile(source, staged / f"{skb.KERNEL}.S")
+    shutil.copyfile(source, staged / source.name)
     for script in ("slot_a.ld", "slot_b.ld"):
       shutil.copyfile(SEALED_KERNEL / script, staged / script)
-    elf_path, _, sections = skb._build_slot(slots[0], staged, Path(tmp) / "out")
+    elf_path, _, sections = skb._build_slot(
+      slots[0], staged, Path(tmp) / "out", source_file=staged / source.name, link_scripts=staged
+    )
     return skb.check_image(elf_path.read_bytes(), slots[0], sections)
 
 
@@ -490,7 +986,6 @@ def _registry_refusal(package: dict[str, Any], validate: Any, kernel_id: str) ->
 
 def cmd_diagnose(report: Report, args: argparse.Namespace) -> int:
   import measure_kernel as mk
-  import scalar_kernel_build as skb
 
   from pipeline_validator.package import validate as validate_package
 
@@ -505,23 +1000,59 @@ def cmd_diagnose(report: Report, args: argparse.Namespace) -> int:
   package_json = Path(args.package_json) if args.package_json else _root("c2", args) / "A/package.json"
   sealed_package = json.loads(package_json.read_text()) if package_json.is_file() else None
   if sealed_package is None:
-    report.skip("registry diagnostic", f"no sealed package at {package_json} to relabel")
+    report.skip("registry diagnostic", f"no sealed ADD7 package at {package_json} to relabel")
   declared = {case["name"]: case["expect"] for case in _yaml(SCENES["c1"])["cases"]}
   for witness in WITNESSES:
     name = witness["name"]
+    wkey = name.removeprefix("nativescalar_")
+    label = WITNESS_SPECS[wkey]["label"]
     source, binding = WITNESS_DIR / f"{name}.S", WITNESS_DIR / f"{name}.c2.yaml"
     report.check(source.is_file() and binding.is_file(), f"{name}: source and binding exist")
     try:
-      skb.plan(binding, config)
+      prepared = skb.plan(binding, config)
       code = None
     except mk.MeasureError as exc:
-      code = exc.code
-    report.check(code == "BAD_BINDING", f"{name}: the frozen builder refuses the identity", f"got {code}")
-    if sealed_package is not None:
-      refusal = _registry_refusal(sealed_package, validate_package, witness["kernel_id"])
+      prepared, code = None, exc.code
+    if witness["buildable"]:
       report.check(
-        refusal == "UNREGISTERED_KERNEL", f"{name}: registry rejects the kernel identity", f"got {refusal}"
+        code is None
+        and prepared is not None
+        and (prepared["kernel"]["kernel_id"], prepared["kernel"]["kernel_version"])
+        == (witness["kernel_id"], 1),
+        f"{name}: the registered builder selects its authentic identity/source",
+        f"got {code}",
       )
+      witness_package_path = _witness_default_root(wkey, "c2") / "A/package.json"
+      witness_package = (
+        json.loads(witness_package_path.read_text()) if witness_package_path.is_file() else None
+      )
+      if witness_package is None:
+        report.skip(
+          f"{name}: registry acceptance", f"no sealed {label} package at {witness_package_path}"
+        )
+      else:
+        try:
+          validate_package(witness_package)
+          refusal = None
+        except PackageError as exc:
+          refusal = str(exc.code)
+        report.check(
+          refusal is None
+          and witness_package["binding_manifest"]["kernels"][0]["kernel_id"] == witness["kernel_id"],
+          f"{name}: the registry admits its built package",
+          f"got {refusal}",
+        )
+    else:
+      report.check(
+        code == "BAD_BINDING", f"{name}: the frozen builder refuses the identity", f"got {code}"
+      )
+      if sealed_package is not None:
+        refusal = _registry_refusal(sealed_package, validate_package, witness["kernel_id"])
+        report.check(
+          refusal == "UNREGISTERED_KERNEL",
+          f"{name}: registry rejects the kernel identity",
+          f"got {refusal}",
+        )
     if not args.assemble:
       continue
     try:
@@ -542,9 +1073,32 @@ def cmd_diagnose(report: Report, args: argparse.Namespace) -> int:
         f"{name}: every word decodes and the helper / Frame / clobber audit passes inside the frozen rules",
         f"decode {refusals[:4]}, audit {audited}",
       )
-      report.note(f"{name}: only the kernel identity and the sealed registry refuse this image")
+      if witness["buildable"]:
+        report.note(f"{name}: the registered identity, source and build are ready")
+      else:
+        report.note(f"{name}: only the kernel identity and the sealed registry refuse this image")
     else:
       report.check(bool(refusals), f"{name}: words outside the frozen decode subset", str(refusals[:6]))
+      if prepared is not None:
+        try:
+          skb.audit(
+            body,
+            0,
+            prepared["descriptors"],
+            prepared["expected"],
+            csrs,
+            prepared["binding"]["manifest_kernel"]["clobber"],
+            allow_branch=(prepared["kernel"].get("control_flow") == "single_forward_beq"),
+            allow_isa_subset=bool(prepared["kernel"].get("isa_subset")),
+          )
+          w_audited = None
+        except mk.MeasureError as exc:
+          w_audited = f"{exc.code}: {exc}"
+        report.check(
+          w_audited is None,
+          f"{name}: passes its registered witness audit",
+          str(w_audited or ""),
+        )
     if witness["straight_line"]:
       want = int(declared[witness["case"]]["retire_records"])
       report.check(
@@ -561,14 +1115,34 @@ def main() -> int:
   commands = parser.add_subparsers(dest="command", required=True)
   handlers: dict[str, Any] = {"binding": cmd_binding}
   commands.add_parser("binding")
-  for name in ("packages", "verify", "diagnose"):
+  for name in ("packages", "verify", "diagnose", "witness"):
     sub = commands.add_parser(name)
     sub.add_argument("--c1-root", help="override the C1 package root (default: the scene root)")
     sub.add_argument("--c2-root", help="override the C2 package root (default: the scene root)")
+    if name in ("verify", "witness"):
+      sub.add_argument(
+        "--witness",
+        choices=WITNESS_CHOICES,
+        default="flags_clear" if name == "witness" else None,
+        help="witness kernel to build or verify (default: flags_clear for witness, active set for verify)",
+      )
+      sub.add_argument(
+        "--witness-c1-root", help="override the C1 witness root (default: the witness scene root)"
+      )
+      sub.add_argument(
+        "--witness-c2-root", help="override the C2 witness root (default: the witness scene root)"
+      )
     if name == "diagnose":
       sub.add_argument("--assemble", action="store_true", help="also link each witness and decode it")
       sub.add_argument("--package-json", help="a sealed package.json to relabel for the registry check")
-    handlers[name] = {"packages": cmd_packages, "verify": cmd_verify, "diagnose": cmd_diagnose}[name]
+    if name == "witness":
+      sub.add_argument("--receipt", help="write the witness release receipt JSON here")
+    handlers[name] = {
+      "packages": cmd_packages,
+      "verify": cmd_verify,
+      "diagnose": cmd_diagnose,
+      "witness": cmd_witness,
+    }[name]
   args = parser.parse_args()
   report = Report()
   code = handlers[args.command](report, args)

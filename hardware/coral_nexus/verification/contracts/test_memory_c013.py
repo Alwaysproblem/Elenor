@@ -1031,3 +1031,85 @@ def test_the_committed_w4_yaml_has_no_malformed_keys(contract: dict, constraints
   dw.check_mapping_shape(errors, contract, "contract")
   dw.check_mapping_shape(errors, constraints, "constraints")
   assert errors == []
+
+
+# ---------------------------------------------------------------------------
+# C041 G1 reopen: exact relocation of the four pre-existing source-line drifts
+# ---------------------------------------------------------------------------
+def _synthetic_tile_group(
+  *, duplicate: bool = False, other_owner: bool = False, edited: bool = False
+) -> str:
+  sig = (
+    "  def release_l2(self, request: ExecReleaseRequest, "
+    "sequencer: TileGroupSequencer, cycle: int) -> bool:\n"
+  )
+  release = "  def release_l2(self):\n" if edited else sig
+  release += "    return True\n"
+  if duplicate:
+    release += sig + "    return True\n"
+  owner = "Other" if other_owner else "TileGroup"
+  return (
+    f"class {owner}:\n"
+    + release
+    + "\n  def _unpin_grid_readers(self, grid: GridInstanceId, cycle: int) -> None:\n"
+    "    return None\n\n"
+    "  def retire_context_arena(self, sequencer: TileGroupSequencer, cycle: int) -> bool:\n"
+    "    return True\n"
+  )
+
+
+def _validate_with_tile_source(monkeypatch: Any, text: str) -> tuple[list[str], list[dict]]:
+  original = dw._relocation_text
+  monkeypatch.setattr(
+    dw, "_relocation_text", lambda file: text if file == dw.C013_RELOCATION_FILE else original(file)
+  )
+  contract = dw.load_contract()
+  derived, constraint_errors = dw.validate_constraints(dw.load_constraints())
+  assert constraint_errors == []
+  relocated: list[dict] = []
+  errors = dw.validate_contract(
+    contract, derived, dw.load_yaml(dw.REQUEST), dw.load_yaml(dw.PROTOCOL), relocated
+  )
+  return errors, relocated
+
+
+def test_the_four_c013_anchors_relocate_to_the_owning_methods(monkeypatch: Any) -> None:
+  report = dw.validate_all()
+  assert report["valid"], report["errors"]
+  rows = {row["category"]: row for row in report["relocated_sources"]}
+  assert set(rows) == {
+    "lifecycle.l2_release[0]",
+    "lifecycle.l2_release[2]",
+    "ownership.python_executes[3]",
+    "lifecycle.early_input_release[1]",
+  }
+  assert rows["lifecycle.l2_release[0]"]["owner"] == "TileGroup.release_l2"
+  assert rows["lifecycle.l2_release[2]"]["owner"] == "TileGroup.retire_context_arena"
+  assert rows["ownership.python_executes[3]"]["owner"] == "TileGroup.retire_context_arena"
+  assert rows["lifecycle.early_input_release[1]"]["owner"] == "TileGroup._unpin_grid_readers"
+
+
+@pytest.mark.parametrize("field", ["line", "needle", "file"])
+def test_a_modified_original_c013_citation_is_rejected(contract: dict, field: str) -> None:
+  source = contract["lifecycle"]["l2_release"][0]["source"]
+  source[field] = {"line": 850, "needle": "def other", "file": "pipeline_validator/other.py"}[field]
+  derived, _ = dw.validate_constraints(dw.load_constraints())
+  errors = dw.validate_contract(
+    contract, derived, dw.load_yaml(dw.REQUEST), dw.load_yaml(dw.PROTOCOL)
+  )
+  assert any("is not the sealed citation" in e for e in errors), errors
+
+
+def test_a_duplicate_c013_method_is_rejected_not_guessed(monkeypatch: Any) -> None:
+  errors, _ = _validate_with_tile_source(monkeypatch, _synthetic_tile_group(duplicate=True))
+  assert any("RELOCATION_OWNER_MISSING" in e for e in errors), errors
+
+
+def test_a_c013_method_in_another_class_is_not_evidence(monkeypatch: Any) -> None:
+  errors, _ = _validate_with_tile_source(monkeypatch, _synthetic_tile_group(other_owner=True))
+  assert any("RELOCATION_OWNER_MISSING" in e for e in errors), errors
+
+
+def test_an_edited_c013_method_header_is_rejected(monkeypatch: Any) -> None:
+  errors, _ = _validate_with_tile_source(monkeypatch, _synthetic_tile_group(edited=True))
+  assert any("RELOCATION_STATEMENT_UNVERIFIED" in e for e in errors), errors

@@ -74,66 +74,167 @@ class AcceptedOwner:
   memory: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
+@dataclass
+class _PendingAccepted:
+  """A FINAL-ACCEPTED owner whose authoritative Arena report is still on EVENT.
+
+  CTRL acceptance and the EVENT ``RESOURCE_UPDATE`` are independent channels; the HOLD
+  report is provisional (arena 0/None) and only the post-FINAL report carries a nonzero
+  generation. The owner is therefore latched at its true CTRL cycle and joined when its
+  own ticket's generation-matching report arrives. A replacement ticket for the same
+  key, a disappearing owner, or a report still absent at the window end can never
+  satisfy the join.
+  """
+
+  owner: Owner
+  tile: int
+  txn_id: int
+  ctx_generation: int
+  task_key: dict[str, int]
+  bind_descs: tuple[dict[str, int], ...]
+  first_seen_cycle: int
+  last_seen_cycle: int
+  memory: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
 class AcceptedOwners:
   def __init__(self, dispatches: dict[int, Owner], store: ByteStore) -> None:
     self.dispatches = dispatches
     self.store = store
     self.records: dict[tuple[int, int, int], AcceptedOwner] = {}
+    self.pending: dict[tuple[int, int, int], _PendingAccepted] = {}
     self.max_simultaneous = 0
 
+  def _observe_memory(
+    self,
+    ticket: Any,
+    owner: Owner,
+    cycle: int,
+    into: dict[str, dict[str, Any]],
+    l2_sram: Any,
+  ) -> None:
+    for desc in ticket.bind_descs:
+      handle = ticket.memory_bindings[desc["binding_id"]]
+      offset, length = desc["binding_offset"], desc["bytes"]
+      mem = owner.input if desc["dir_in"] else owner.output
+      try:
+        segs = l2_sram.resolve_segments(handle, offset, length)
+        payload = self.store.read_view(
+          ResolvedMemoryView(
+            handle=handle,
+            offset_bytes=offset,
+            size_bytes=length,
+            permissions=l2_sram.permissions(handle),
+            address=segs[0].address,
+            segments=segs,
+          )
+        )
+      except MemoryInvariantError:
+        # The output is uninitialised before its first real write. A view can also be gone
+        # after early input release. Neither case is data; missing evidence fails grading.
+        continue
+      into[mem.binding] = {
+        "kind": "l2",
+        "address": mem.base_iova,
+        "length": length,
+        "hex": payload.hex(),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "sampled_cycle": cycle,
+        "binding_id": desc["binding_id"],
+        "binding_generation": desc["binding_generation"],
+        "allocation_id": handle.allocation_id,
+        "offset": offset,
+        "segments": [{"bank": s.bank_id, "address": s.address, "length": s.size_bytes} for s in segs],
+      }
+
   def sample(self, cycle: int, group: TileGroup) -> None:
+    live: dict[tuple[int, int, int], Any] = {}
     active = 0
     for ticket in group.admission.tickets.values():
       if not ticket.accepted:
         continue
       active += 1
-      if ticket.bind_descs is None or ticket.arena_alloc_gen is None:
-        raise MemoryInvariantError("C041: accepted task missing launch metadata")
       ctx, gen = ticket.ctx_slot, ticket.ctx_generation
       key = (ticket.tile_id, ctx, gen)
+      live[key] = ticket
       owner = self.dispatches[ticket.key.dispatch_ordinal]
-      task_key = ticket.key.to_wire_fields()
       if owner.ctx_slot != ctx:
         raise MemoryInvariantError("C041: accepted task on wrong Context slot")
+      if ticket.bind_descs is None:
+        raise MemoryInvariantError("C041: accepted task missing binding metadata")
+      task_key = dict(ticket.key.to_wire_fields())
+      bind_descs = tuple(dict(desc) for desc in ticket.bind_descs)
+      arena = ticket.arena_alloc_gen
+      if arena is None or arena == 0:
+        # The HOLD report is provisional; only a nonzero post-FINAL report is authority.
+        if key in self.records:
+          raise MemoryInvariantError("C041: accepted task lost its Arena generation after observation")
+        pending = self.pending.get(key)
+        if pending is None:
+          pending = self.pending[key] = _PendingAccepted(
+            owner, ticket.tile_id, ticket.txn_id, gen, task_key, bind_descs, cycle, cycle
+          )
+        else:
+          if (
+            pending.owner,
+            pending.tile,
+            pending.txn_id,
+            pending.ctx_generation,
+            pending.task_key,
+            pending.bind_descs,
+          ) != (owner, ticket.tile_id, ticket.txn_id, gen, task_key, bind_descs):
+            raise MemoryInvariantError(
+              "C041: conflicting accepted owner while its Arena report is pending"
+            )
+          pending.last_seen_cycle = cycle
+        self._observe_memory(ticket, owner, cycle, pending.memory, group.l2_sram)
+        continue
+      if type(arena) is not int or arena < 0:
+        raise MemoryInvariantError("C041: malformed Arena generation on an accepted task")
       observed = self.records.get(key)
       if observed is None:
+        pending = self.pending.pop(key, None)
+        first = cycle
+        memory: dict[str, dict[str, Any]] = {}
+        if pending is not None:
+          if (
+            pending.owner,
+            pending.tile,
+            pending.txn_id,
+            pending.ctx_generation,
+            pending.task_key,
+            pending.bind_descs,
+          ) != (owner, ticket.tile_id, ticket.txn_id, gen, task_key, bind_descs):
+            raise MemoryInvariantError(
+              "C041: conflicting accepted owner at the Arena report join"
+            )
+          first = pending.first_seen_cycle
+          memory = pending.memory
         observed = self.records[key] = AcceptedOwner(
-          owner, ticket.tile_id, gen, ticket.arena_alloc_gen, task_key, cycle, cycle
+          owner, ticket.tile_id, gen, arena, task_key, first, cycle, memory=memory
         )
-      if observed.task_key != task_key or observed.arena_alloc_gen != ticket.arena_alloc_gen:
+      elif (
+        observed.owner,
+        observed.ctx_generation,
+        observed.task_key,
+        observed.arena_alloc_gen,
+      ) != (owner, gen, task_key, arena):
         raise MemoryInvariantError("C041: conflicting accepted owner for a live Context generation")
       observed.last_seen_cycle = cycle
-      for desc in ticket.bind_descs:
-        handle = ticket.memory_bindings[desc["binding_id"]]
-        offset, length = desc["binding_offset"], desc["bytes"]
-        mem = owner.input if desc["dir_in"] else owner.output
-        try:
-          segs = group.l2_sram.resolve_segments(handle, offset, length)
-          payload = self.store.read_view(
-            ResolvedMemoryView(
-              handle=handle,
-              offset_bytes=offset,
-              size_bytes=length,
-              permissions=group.l2_sram.permissions(handle),
-              address=segs[0].address,
-              segments=segs,
-            )
-          )
-        except MemoryInvariantError:
-          # The output is uninitialised before its first real write. A view can also be gone
-          # after early input release. Neither case is data; missing evidence fails grading.
-          continue
-        observed.memory[mem.binding] = {
-          "kind": "l2",
-          "address": mem.base_iova,
-          "length": length,
-          "hex": payload.hex(),
-          "sha256": hashlib.sha256(payload).hexdigest(),
-          "sampled_cycle": cycle,
-          "binding_id": desc["binding_id"],
-          "binding_generation": desc["binding_generation"],
-          "allocation_id": handle.allocation_id,
-          "offset": offset,
-          "segments": [{"bank": s.bank_id, "address": s.address, "length": s.size_bytes} for s in segs],
-        }
+      self._observe_memory(ticket, owner, cycle, observed.memory, group.l2_sram)
     self.max_simultaneous = max(active, self.max_simultaneous)
+    for key in self.pending:
+      if key not in live:
+        raise MemoryInvariantError(
+          f"C041: accepted task {key} reclaimed before its EVENT Arena report"
+        )
+
+  def finish(self) -> None:
+    """The window ended: every accepted owner must have joined its own Arena report."""
+    if self.pending:
+      labels = ", ".join(
+        f"tile{tile}_ctx{ctx}_gen{gen}" for tile, ctx, gen in sorted(self.pending)
+      )
+      raise MemoryInvariantError(
+        f"C041: accepted task missing the EVENT Arena report at window end: {labels}"
+      )

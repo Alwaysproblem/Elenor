@@ -1,0 +1,27 @@
+schema: cn_program_scenario/v1
+name: nativescalar_flags_clear_c2_release
+# C041: the C2 (cs1_c2) release specification of the registered K-SCALAR-FLAGSCLR witness.
+#
+# These pins are the real publication of two target-specific `cn package` builds (context_count 2)
+# of native_fixture_prepare.py's authentic source and link scripts; they are not relabelled ADD7
+# hashes. The C1 document is separate because the freeze and both package hashes carry the Context
+# count. `release.freeze_sha256` is the canonical C038 freeze digest (slot_freeze.json without its
+# `packages` mapping); the scene's own `release` block, when present, is the file digest instead.
+slot_freeze: slot_freeze.json
+slots:
+  A:
+    package: A/package.json
+    package_hash: 5f3dfcb4e0610c18a871b7555b415d862352bc01bf3ac0fc920eff070b1d2177
+    hbm_iova: 0x300000
+  B:
+    package: B/package.json
+    package_hash: 7f087e2c1459401c705936a42ce4c8947c4f995eacc2c63203ebef975385062a
+    hbm_iova: 0x301000
+launch_bindings:
+  X: { base_iova: 0x100000, size_bytes: 32, permissions: r }
+  Y: { base_iova: 0x200000, size_bytes: 32, permissions: w }
+release:
+  freeze_sha256: c4cd0c25d9717920db090d3b99367388e6375c4f38ddfc99eb19faf1076b4c1f
+  image_sha256:
+    A: 3b46d20080427f51f3bcdffb8b20e9eeeea4e4ecf8f42fa78c689fa1cfcf7d4e
+    B: 7989e5e44032f379b78acb6fba8d4e45148f1ed798b40069ef85b72e21fda416

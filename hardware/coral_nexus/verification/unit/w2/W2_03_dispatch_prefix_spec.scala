@@ -48,10 +48,24 @@ import scala.util.Random
   *
   * The non-prefix negative mutant for this card is `DispatchV2.lastReady(i+1) := true.B`
   * (Decode.scala try-dispatch loop): it pops suffix lanes without unit acceptance and
-  * must turn the prefix/hold assertions below RED before the green run.
+  * must turn the prefix/hold assertions below RED before the green run. The partial-
+  * accept case samples the physical bundle handshake into a versioned observation
+  * (`T11_PREFIX_UNIT_OBS`, `t11_prefix_unit_obs/v1`) and fails on that mutant with the
+  * named `T11_PREFIX_NONPREFIX_CONSUMPTION` assertion (observed fire mask 1111 for the
+  * expected 0011) instead of a no-partial-accept watchdog.
   */
 class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
   import W2_03Encoding._
+
+  // W2-03 T-11 partial-accept RED boundary: identifiers of the versioned physical
+  // observation and of the named failures the 0302 non-prefix mutant must produce.
+  private val SpecClassName      = "W2_03_DispatchPrefixSpec"
+  private val ObsPrefix          = "T11_PREFIX_UNIT_OBS"
+  private val ObsSchema          = "t11_prefix_unit_obs/v1"
+  private val ExpectedFireMask   = "0011" // lanes 0/1 only, written lane3..lane0
+  private val MulLane            = 2
+  private val NonprefixFailureId = "T11_PREFIX_NONPREFIX_CONSUMPTION"
+  private val OfferFailureId     = "T11_PREFIX_NO_OFFER"
 
   private val ctxCount = 2
   require(
@@ -175,6 +189,12 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
       val laneValid     = Output(Vec(p.instructionLanes, Bool()))
       val laneAddr      = Output(Vec(p.instructionLanes, UInt(p.programCounterBits.W)))
       val laneInst      = Output(Vec(p.instructionLanes, UInt(p.instructionBits.W)))
+      // W2-03 T-11 physical partial-accept probes: the per-lane unit handshakes the
+      // dispatch actually drives (ALU request, MUL request, unit ready, acceptance).
+      val laneAluValid  = Output(Vec(p.instructionLanes, Bool()))
+      val laneMluValid  = Output(Vec(p.instructionLanes, Bool()))
+      val laneMluReady  = Output(Vec(p.instructionLanes, Bool()))
+      val laneMluFire   = Output(Vec(p.instructionLanes, Bool()))
       val fetchPc       = Output(Vec(p.contextCount, UInt(p.fetchAddrBits.W)))
       val fetchEpoch    = Output(Vec(p.contextCount, UInt(p.ownerOpSeqBits.W)))
       val fetchLaneValid = Output(Vec(p.contextCount, Vec(p.instructionLanes, Bool())))
@@ -273,6 +293,10 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
     io.laneValid     := sched.io.instOut.map(_.valid)
     io.laneAddr      := sched.io.instOut.map(_.bits.addr)
     io.laneInst      := sched.io.instOut.map(_.bits.inst)
+    io.laneAluValid   := dispatch.io.alu.map(_.valid)
+    io.laneMluValid   := dispatch.io.mlu.map(_.valid)
+    io.laneMluReady   := dispatch.io.mlu.map(_.ready)
+    io.laneMluFire    := dispatch.io.mlu.map(_.fire)
     io.fetchPc       := fetch.io.pc
     io.fetchEpoch    := fetch.io.epoch
     io.fetchLaneValid := fetch.io.inst.map(bank => VecInit(bank.map(_.valid)))
@@ -337,6 +361,94 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
   def firedCount(h: Harness): Int =
     (0 until h.io.laneFire.length).count(i => h.io.laneFire(i).peek().litToBoolean)
 
+  /** W2-03 T-11 physical handshake of one lane at the dispatch input. Every field is a
+    * simulator peek taken in the same delta: no model, no expectation.
+    */
+  private case class LaneProbe(
+    lane: Int,
+    valid: Boolean,
+    fire: Boolean,
+    pc: BigInt,
+    inst: BigInt,
+    opSeq: BigInt,
+    ownerSlot: BigInt,
+    aluValid: Boolean,
+    mluValid: Boolean,
+    mluReady: Boolean,
+    mluFire: Boolean
+  )
+
+  /** W2-03 T-11 physical bundle observation at the dispatch input (one delta). */
+  private case class BundleProbe(selValid: Boolean, selCtx: BigInt, beat: Int,
+      lanes: Seq[LaneProbe]) {
+    def mask(f: LaneProbe => Boolean): String =
+      lanes.reverse.map(l => if (f(l)) "1" else "0").mkString
+    def fireMask: String  = mask(_.fire)
+    def validMask: String = mask(_.valid)
+
+    private def jsonBool(b: Boolean): String = if (b) "true" else "false"
+    private def jsonStr(s: String): String   = "\"" + s + "\""
+    private def jsonPair(k: String, v: String): String = "\"" + k + "\":" + v
+
+    /** `t11_prefix_unit_obs/v1`: one line of JSON, no whitespace. */
+    def toJson: String = {
+      val laneJson = lanes.map { l =>
+        Seq(
+          jsonPair("lane", l.lane.toString),
+          jsonPair("valid", jsonBool(l.valid)),
+          jsonPair("fire", jsonBool(l.fire)),
+          jsonPair("pc", l.pc.toString),
+          jsonPair("inst", l.inst.toString),
+          jsonPair("op_seq", l.opSeq.toString),
+          jsonPair("owner_slot", l.ownerSlot.toString),
+          jsonPair("alu_valid", jsonBool(l.aluValid)),
+          jsonPair("mlu_valid", jsonBool(l.mluValid)),
+          jsonPair("mlu_ready", jsonBool(l.mluReady)),
+          jsonPair("mlu_fire", jsonBool(l.mluFire))
+        ).mkString("{", ",", "}")
+      }.mkString("[", ",", "]")
+      Seq(
+        jsonPair("schema", jsonStr(ObsSchema)),
+        jsonPair("spec", jsonStr(SpecClassName)),
+        jsonPair("beat", beat.toString),
+        jsonPair("sel_valid", jsonBool(selValid)),
+        jsonPair("sel_ctx", selCtx.toString),
+        jsonPair("fire_mask", jsonStr(fireMask)),
+        jsonPair("mask_order", jsonStr("lane3,lane2,lane1,lane0")),
+        jsonPair("lanes", laneJson)
+      ).mkString("{", ",", "}")
+    }
+  }
+
+  private def probeBundle(h: Harness, beat: Int): BundleProbe =
+    BundleProbe(
+      selValid = h.io.selValid.peek().litToBoolean,
+      selCtx = h.io.selIdx.peek().litValue,
+      beat = beat,
+      lanes = (0 until h.io.laneValid.length).map { i =>
+        LaneProbe(
+          lane = i,
+          valid = h.io.laneValid(i).peek().litToBoolean,
+          fire = h.io.laneFire(i).peek().litToBoolean,
+          pc = h.io.laneAddr(i).peek().litValue,
+          inst = h.io.laneInst(i).peek().litValue,
+          opSeq = h.io.laneSeq(i).peek().litValue,
+          ownerSlot = h.io.laneOwnerSlot(i).peek().litValue,
+          aluValid = h.io.laneAluValid(i).peek().litToBoolean,
+          mluValid = h.io.laneMluValid(i).peek().litToBoolean,
+          mluReady = h.io.laneMluReady(i).peek().litToBoolean,
+          mluFire = h.io.laneMluFire(i).peek().litToBoolean
+        )
+      }
+    )
+
+  /** The REAL offered bundle: the scheduler has granted a Context (`selValid`) and every
+    * lane of its fetch bank is valid at the dispatch input.
+    */
+  def offeredBundle(h: Harness): Boolean =
+    h.io.selValid.peek().litToBoolean &&
+      (0 until h.io.laneValid.length).forall(i => h.io.laneValid(i).peek().litToBoolean)
+
   "One owner issues a four lane continuous prefix exactly once with pc advance" in {
     val p = makeParams
     val base0 = BigInt(0x1000)
@@ -390,15 +502,64 @@ class W2_03_DispatchPrefixSpec extends AnyFreeSpec with ChiselSim {
       resetHarness(h)
       launch(h, 0, base0)
       h.io.mluReady.poke(false.B)
-      // Wait for the partial-accept beat: lanes 0/1 (ALU) fire while the MUL head
-      // cannot accept. Capture the held identities BEFORE the accepting edge.
+      // Await the REAL offered bundle: the scheduler grants ctx0 and presents its first
+      // line at the dispatch input. Sample the physical handshake at the FIRST beat on
+      // which a lane of that bundle fires — the advancing edge's pre-edge state, with
+      // the MUL unit not ready — and emit the versioned observation before asserting.
       var partialBeat = -1
       var beats       = 0
       while (partialBeat < 0 && beats < 300) {
-        if (firedCount(h) == 2) partialBeat = beats
+        if (offeredBundle(h) && firedCount(h) > 0) partialBeat = beats
         if (partialBeat < 0) { h.clock.step(); beats += 1 }
       }
-      assert(partialBeat >= 0, "partial accept never happened")
+      assert(
+        partialBeat >= 0,
+        s"$OfferFailureId: partial accept never happened: ctx0 never presented a firing " +
+          "four-lane bundle at the dispatch handshake with the MUL unit not ready"
+      )
+      val probe = probeBundle(h, partialBeat)
+      println(s"$ObsPrefix ${probe.toJson}")
+      assert(probe.selValid, s"$OfferFailureId: bundle sampled without a grant")
+      assert(probe.selCtx == 0, s"$OfferFailureId: selected Context ${probe.selCtx}, expected 0")
+      assert(
+        probe.validMask == "1111",
+        s"$OfferFailureId: offered lanes valid ${probe.validMask}, expected 1111"
+      )
+      val offeredWords = Array(addi(5, 0, 1), addi(6, 0, 2), mul(7, 5, 6), addi(8, 0, 7))
+      probe.lanes.zipWithIndex.foreach { case (l, i) =>
+        assert(
+          l.pc == base0 + 4 * i,
+          s"$OfferFailureId: lane $i pc ${l.pc}, expected ${base0 + 4 * i}"
+        )
+        assert(
+          l.inst == offeredWords(i),
+          s"$OfferFailureId: lane $i inst ${l.inst.toString(16)}, " +
+            s"expected ${offeredWords(i).toString(16)}"
+        )
+        // owner_op_seq is the owner base plus the lanes below that FIRED in this beat
+        // (Scheduler laneOpSeq): [0, 1, 2, 2] for the 0011 accept, [0, 1, 2, 3] for 1111.
+        val firedBelow = probe.lanes.take(i).count(_.fire)
+        assert(
+          l.opSeq == firedBelow,
+          s"$OfferFailureId: lane $i owner_op_seq ${l.opSeq}, expected $firedBelow (fired lanes below it)"
+        )
+        assert(l.ownerSlot == 0, s"$OfferFailureId: lane $i owner slot ${l.ownerSlot}, expected 0")
+      }
+      // T-11 RED boundary: with the MUL unit not ready, only the ALU prefix (lanes 0/1)
+      // may accept at the physical bundle handshake. The 0302 non-prefix mutant pops the
+      // MUL and the younger ADDI here as well (fire mask 1111) without unit acceptance.
+      if (probe.fireMask != ExpectedFireMask) {
+        val mul = probe.lanes(MulLane)
+        fail(
+          s"$NonprefixFailureId: fire_mask=${probe.fireMask} expected=$ExpectedFireMask " +
+            s"sel_ctx=${probe.selCtx} sel_valid=${probe.selValid} " +
+            s"lanes_valid=${probe.validMask} mul_lane=$MulLane mul_fire=${mul.fire} " +
+            s"mul_mlu_valid=${mul.mluValid} mul_mlu_ready=${mul.mluReady} " +
+            s"mul_mlu_fire=${mul.mluFire}; " +
+            "suffix lanes popped at the dispatch bundle without unit acceptance " +
+            "(non-prefix issue)"
+        )
+      }
       assert(h.io.fetchLaneAddr(0)(2).peek().litValue == base0 + 8, "held head must be the MUL")
       val mulAddr  = h.io.fetchLaneAddr(0)(2).peek().litValue
       val mulInst  = h.io.fetchLaneInst(0)(2).peek().litValue

@@ -106,6 +106,10 @@ REQUIRED_FAMILIES = (
 REQUIRED_KERNELS = {
   "K-VME-BF16-ACC": {"version": 1, "family": "matmul", "class": "vme", "mode_table": "reference"},
   "K-SCALAR-ADD7": {"version": 1, "family": "scalar", "class": "scalar"},
+  # Authorized C041 G1 reopen: registry-only additions; ADD7 stays and unknown ids/versions stay rejected.
+  "K-SCALAR-FLAGSCLR": {"version": 1, "family": "scalar", "class": "scalar"},
+  "K-SCALAR-REDIRECT": {"version": 1, "family": "scalar", "class": "scalar"},
+  "K-SCALAR-ISA": {"version": 1, "family": "scalar", "class": "scalar"},
 }
 REQUIRED_SCALAR = {
   "mode_table": "none",

@@ -314,7 +314,12 @@ binding_manifest:
   supported_kernels:
     - { id: K-VME-BF16-ACC, version: 1, family: matmul, class: vme, mode_table: reference }
     - { id: K-SCALAR-ADD7, version: 1, family: scalar, class: scalar }
-  note: "only the kernels listed in supported_kernels are registered by THIS card; the rest of the families are required by the plan and are added by C038/C052 with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules, scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
+    # Authorized C041 G1 reopen: the C041 scalar witnesses are v1 scalar-family kernels using
+    # exactly the same scalar-class rule block / helper and descriptor contract as K-SCALAR-ADD7.
+    - { id: K-SCALAR-FLAGSCLR, version: 1, family: scalar, class: scalar }
+    - { id: K-SCALAR-REDIRECT, version: 1, family: scalar, class: scalar }
+    - { id: K-SCALAR-ISA, version: 1, family: scalar, class: scalar }
+  note: "only the kernels listed in supported_kernels are registered by THIS card; K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, and the rest of the families are required by the plan and are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules, scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
 
 # ---------------------------------------------------------------------------
 # 6. Helpers. Each helper has observable semantics, a compiler-reordering barrier, parameter access and

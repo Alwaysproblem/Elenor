@@ -152,7 +152,7 @@ def test_a_mutated_source_line_is_caught(abi: dict[str, Any]) -> None:
   def drift(doc: dict[str, Any]) -> None:
     doc["helpers"][0]["one_descriptor_one_transaction"]["line"] = 999
 
-  caught(abi, drift, "SOURCE_FILE_MISSING")
+  caught(abi, drift, "is not the sealed citation")
 
 
 def test_a_missing_source_anchor_is_caught(abi: dict[str, Any]) -> None:
@@ -293,3 +293,71 @@ def test_a_reordered_reserved_list_is_refused(tmp_path: Path) -> None:
   with pytest.raises(gp.GenError) as exc:
     gp.build_model(pdir)
   assert any("v4" in e or "sealed position" in e for e in exc.value.errors), exc.value.errors
+
+
+# ---------------------------------------------------------------------------------------------------
+# C041 G1 reopen: exact relocation of the pre-existing MFE descriptor anchor
+# ---------------------------------------------------------------------------------------------------
+def _synthetic_mfe_source(
+  *, duplicate_comment: bool = False, detached: bool = False, duplicate_typedef: bool = False
+) -> str:
+  comment = "  // One direct-move descriptor = one transaction. local_offset is the byte"
+  lines = ["package c032_mfe_pkg;", comment]
+  if duplicate_comment:
+    lines.append(comment)
+  if detached:
+    lines.append("")
+  lines += ["  typedef struct packed {", "    logic [31:0] txn_id;", "  } mfe_desc_t;"]
+  if duplicate_typedef:
+    lines += ["  typedef struct packed {", "    logic [31:0] txn_id;", "  } mfe_desc_t;"]
+  lines += ["endpackage", ""]
+  return "\n".join(lines)
+
+
+def _validate_with_mfe_source(monkeypatch: Any, text: str) -> dict[str, Any]:
+  original = vsh._relocation_source
+  monkeypatch.setattr(
+    vsh, "_relocation_source", lambda file: text if file == vsh.G1V5_RELOCATION_FILE else original(file)
+  )
+  return vsh.validate_doc(json.loads(ABI_PATH.read_text()))
+
+
+def test_the_two_mfe_anchors_relocate_to_the_desc_typedef() -> None:
+  report = vsh.validate()
+  assert report["valid"], report["errors"]
+  rows = {row["category"]: row for row in report["relocated_sources"]}
+  assert set(rows) == {
+    "abi.helpers[0].one_descriptor_one_transaction",
+    "abi.descriptor_record.silicon_struct",
+  }
+  for row in rows.values():
+    assert row["owner"] == "c032_mfe_pkg.mfe_desc_t"
+    assert row["original_line"] == 24 and row["current_line"] == 33
+
+
+@pytest.mark.parametrize("field", ["line", "needle", "file"])
+def test_a_modified_original_mfe_citation_is_rejected(abi: dict[str, Any], field: str) -> None:
+  source = abi["helpers"][0]["one_descriptor_one_transaction"]
+  source[field] = {
+    "line": 33,
+    "needle": "other declaration",
+    "file": "rtl/memory/other.sv",
+  }[field]
+  report = vsh.validate_doc(abi)
+  assert not report["valid"]
+  assert any("is not the sealed citation" in e for e in report["errors"]), report["errors"]
+
+
+def test_a_duplicate_mfe_comment_is_rejected(monkeypatch: Any) -> None:
+  report = _validate_with_mfe_source(monkeypatch, _synthetic_mfe_source(duplicate_comment=True))
+  assert any("RELOCATION_STATEMENT_UNVERIFIED" in e for e in report["errors"]), report["errors"]
+
+
+def test_a_detached_mfe_comment_is_not_evidence(monkeypatch: Any) -> None:
+  report = _validate_with_mfe_source(monkeypatch, _synthetic_mfe_source(detached=True))
+  assert any("RELOCATION_STATEMENT_UNVERIFIED" in e for e in report["errors"]), report["errors"]
+
+
+def test_a_duplicate_mfe_desc_typedef_is_rejected(monkeypatch: Any) -> None:
+  report = _validate_with_mfe_source(monkeypatch, _synthetic_mfe_source(duplicate_typedef=True))
+  assert any("RELOCATION_OWNER_MISSING" in e for e in report["errors"]), report["errors"]

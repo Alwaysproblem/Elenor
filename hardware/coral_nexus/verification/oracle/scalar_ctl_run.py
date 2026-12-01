@@ -592,6 +592,24 @@ def _positive_int(value: Any) -> int | None:
   return value
 
 
+def _nonneg_int(value: Any) -> int | None:
+  """A non-negative `int` (never a bool or a float); None for anything else."""
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    return None
+  return value
+
+
+def _decode_b_imm(word: int) -> int:
+  """Signed 13-bit B-type immediate of a 32-bit RV32I branch word."""
+  raw = (
+    (((word >> 31) & 1) << 12)
+    | (((word >> 7) & 1) << 11)
+    | (((word >> 25) & 0x3F) << 5)
+    | (((word >> 8) & 0xF) << 1)
+  )
+  return raw - 0x2000 if (raw & 0x1000) else raw
+
+
 def _flag_names(value: int) -> list[str]:
   """Names of the set fflags bits, in CSR bit order NV, DZ, OF, UF, NX."""
   return [
@@ -658,19 +676,89 @@ def _elf_word_at(elf: bytes, segments: list[tuple[int, int, int]], pc: int) -> i
 
 
 def _fp_form(word: int) -> str:
-  """`"fmul.s"`, `"fmv.w.x"`, `"other"` for any other floating-point word, else `""`.
+  """`"fadd.s"`, `"fmul.s"`, `"fdiv.s"`, `"fmv.w.x"`, `"fmv.x.w"`, `"other"`, else `""`.
 
-  The flag model covers exactly the first two forms. Every other FP instruction (arithmetic,
-  conversion, comparison, sign injection, fused ops, FP loads/stores) fails closed.
+  The flag model covers `fadd.s`/`fmul.s`/`fdiv.s` plus `fmv.w.x`/`fmv.x.w` bit moves. Every other
+  FP instruction (fsub.s, sqrt, conversion, comparison, sign injection, fused ops, FP loads/stores)
+  fails closed.
   """
   opcode = word & 0x7F
   if opcode == 0x53:
-    if word >> 25 == 0x08:
+    funct7 = (word >> 25) & 0x7F
+    funct3 = (word >> 12) & 0x7
+    rs2 = (word >> 20) & 0x1F
+    if funct7 == 0x00:
+      return "fadd.s"
+    if funct7 == 0x08:
       return "fmul.s"
-    if word >> 25 == 0x78 and (word >> 12) & 7 == 0 and (word >> 20) & 31 == 0:
+    if funct7 == 0x0C:
+      return "fdiv.s"
+    if funct7 == 0x78 and funct3 == 0 and rs2 == 0:
       return "fmv.w.x"
+    if funct7 == 0x70 and funct3 == 0 and rs2 == 0:
+      return "fmv.x.w"
     return "other"
   return "other" if opcode in (0x07, 0x27, 0x43, 0x47, 0x4B, 0x4F) else ""
+
+
+def _validate_control_flow(
+  case: ScalarCase, elf: bytes, segments: list[tuple[int, int, int]]
+) -> dict[str, Any] | None:
+  """Validate a `single_forward_beq` control-flow freeze entry against the published ELF."""
+  cf = (case.freeze or {}).get("control_flow")
+  if not isinstance(cf, dict) or cf.get("kind") != "single_forward_beq":
+    return None
+  branch_offset = _nonneg_int(cf.get("branch_offset"))
+  target_offset = _nonneg_int(cf.get("target_offset"))
+  paths = cf.get("paths")
+  if branch_offset is None or target_offset is None or not isinstance(paths, dict):
+    return None
+  taken = paths.get("taken")
+  not_taken = paths.get("not_taken")
+  if not isinstance(taken, dict) or not isinstance(not_taken, dict):
+    return None
+  taken_rc = _positive_int(taken.get("retire_count"))
+  not_taken_rc = _positive_int(not_taken.get("retire_count"))
+  taken_hs = taken.get("helper_sequence")
+  not_taken_hs = not_taken.get("helper_sequence")
+  if (
+    taken_rc is None
+    or not_taken_rc is None
+    or not isinstance(taken_hs, list)
+    or not isinstance(not_taken_hs, list)
+  ):
+    return None
+  req_keys = {"offset", "helper", "csr", "form", "operand"}
+  if not all(isinstance(e, dict) and req_keys <= set(e) for e in (*taken_hs, *not_taken_hs)):
+    return None
+  layout = ((case.package or {}).get("image") or {}).get("link_layout") or {}
+  text_bytes = _positive_int(layout.get("text_bytes"))
+  if text_bytes is None or not (0 <= branch_offset < target_offset < text_bytes):
+    return None
+  if branch_offset % 4 != 0 or target_offset % 4 != 0:
+    return None
+  branch_idx = branch_offset // 4
+  target_idx = target_offset // 4
+  if target_idx <= branch_idx + 1:
+    return None
+  branch_pc = case.entry_pc + branch_offset
+  target_pc = case.entry_pc + target_offset
+  branch_word = _elf_word_at(elf, segments, branch_pc)
+  if branch_word is None or (branch_word & 0x7F) != 0x63 or ((branch_word >> 12) & 0x7) != 0:
+    return None
+  if branch_pc + _decode_b_imm(branch_word) != target_pc:
+    return None
+  return {
+    "branch_offset": branch_offset,
+    "target_offset": target_offset,
+    "branch_idx": branch_idx,
+    "target_idx": target_idx,
+    "target_pc": target_pc,
+    "paths": {
+      "taken": {"retire_count": taken_rc, "helper_sequence": taken_hs},
+      "not_taken": {"retire_count": not_taken_rc, "helper_sequence": not_taken_hs},
+    },
+  }
 
 
 def _check_retire(
@@ -725,26 +813,86 @@ def _check_retire(
     diffs.append(
       {"kind": "IMAGE_SHA_MISMATCH", "file": str(case.elf_path), "sealed": sealed, "read": checked}
     )
-  # Lazy comparison: nothing here is sized by a freeze-supplied count.
-  first = next(
-    (i for i, rec in enumerate(retire) if int(rec["pc_rdata"]) != case.entry_pc + 4 * i),
-    min(len(retire), n_insn) if len(retire) != n_insn else None,
-  )
-  if first is not None:
-    diffs.append(
-      {
-        "kind": "RETIRE_STREAM",
-        "expected_records": n_insn,
-        "actual_records": len(retire),
-        "first_divergence": {
-          "record": first,
-          "expected_pc": _hex(case.entry_pc + 4 * first) if first < n_insn else None,
-          "actual_pc": _hex(int(retire[first]["pc_rdata"])) if first < len(retire) else None,
-        },
-      }
+  cf = (case.freeze or {}).get("control_flow")
+  if cf is None:
+    # Lazy comparison: nothing here is sized by a freeze-supplied count.
+    first = next(
+      (i for i, rec in enumerate(retire) if int(rec["pc_rdata"]) != case.entry_pc + 4 * i),
+      min(len(retire), n_insn) if len(retire) != n_insn else None,
     )
-  if n_insn != n_retire:
-    diffs.append({"kind": "RETIRE_COUNT_MISMATCH", "instruction_count": n_insn, "retire_count": n_retire})
+    if first is not None:
+      diffs.append(
+        {
+          "kind": "RETIRE_STREAM",
+          "expected_records": n_insn,
+          "actual_records": len(retire),
+          "first_divergence": {
+            "record": first,
+            "expected_pc": _hex(case.entry_pc + 4 * first) if first < n_insn else None,
+            "actual_pc": _hex(int(retire[first]["pc_rdata"])) if first < len(retire) else None,
+          },
+        }
+      )
+    if n_insn != n_retire:
+      diffs.append({"kind": "RETIRE_COUNT_MISMATCH", "instruction_count": n_insn, "retire_count": n_retire})
+  else:
+    resolved_cf = _validate_control_flow(case, elf, segments)
+    if resolved_cf is None or resolved_cf["target_idx"] >= n_insn:
+      diffs.append({"kind": "RETIRE_CONTROL_FLOW_INVALID", "slot": case.slot})
+      return info | {"ok": False}, diffs
+    branch_idx = resolved_cf["branch_idx"]
+    target_idx = resolved_cf["target_idx"]
+    target_pc = resolved_cf["target_pc"]
+    taken_pcs = [case.entry_pc + 4 * i for i in range(0, branch_idx + 1)] + [
+      case.entry_pc + 4 * i for i in range(target_idx, n_insn)
+    ]
+    not_taken_pcs = [case.entry_pc + 4 * i for i in range(0, target_idx)]
+    taken_rc = resolved_cf["paths"]["taken"]["retire_count"]
+    not_taken_rc = resolved_cf["paths"]["not_taken"]["retire_count"]
+    if (
+      taken_rc != len(taken_pcs)
+      or not_taken_rc != len(not_taken_pcs)
+      or n_retire not in (len(taken_pcs), len(not_taken_pcs))
+    ):
+      diffs.append(
+        {
+          "kind": "RETIRE_COUNT_MISMATCH",
+          "instruction_count": n_insn,
+          "retire_count": n_retire,
+          "taken_retire_count": taken_rc,
+          "expected_taken_records": len(taken_pcs),
+          "not_taken_retire_count": not_taken_rc,
+          "expected_not_taken_records": len(not_taken_pcs),
+        }
+      )
+    if len(retire) > branch_idx + 1 and int(retire[branch_idx + 1]["pc_rdata"]) == target_pc:
+      path_name = "taken"
+      expected_pcs = taken_pcs
+    else:
+      path_name = "not_taken"
+      expected_pcs = not_taken_pcs
+    info["executed_path"] = path_name
+    first = next(
+      (
+        i
+        for i, (rec, exp_pc) in enumerate(zip(retire, expected_pcs))
+        if int(rec["pc_rdata"]) != exp_pc
+      ),
+      min(len(retire), len(expected_pcs)) if len(retire) != len(expected_pcs) else None,
+    )
+    if first is not None:
+      diffs.append(
+        {
+          "kind": "RETIRE_STREAM",
+          "expected_records": len(expected_pcs),
+          "actual_records": len(retire),
+          "first_divergence": {
+            "record": first,
+            "expected_pc": _hex(expected_pcs[first]) if first < len(expected_pcs) else None,
+            "actual_pc": _hex(int(retire[first]["pc_rdata"])) if first < len(retire) else None,
+          },
+        }
+      )
   ctx_seen = {(int(r.get("ctx_slot", 0)), int(r.get("ctx_generation", 0))) for r in retire}
   if len(ctx_seen) > 1:
     diffs.append({"kind": "RETIRE_CTX_MIXED", "ctx": sorted(ctx_seen)})
@@ -797,9 +945,25 @@ def _check_helper_map(
   retire record at that pc is a helper record, the adapter executed that helper on that CSR name,
   and the binding lists the same helper with the same operand at the same position.
   """
-  sequence = (case.freeze or {}).get("helper_sequence")
-  if not isinstance(sequence, list):
-    return {"ok": False}, [{"kind": "HELPER_SEQUENCE_FREEZE_MISSING", "slot": case.slot}]
+  cf = (case.freeze or {}).get("control_flow")
+  executed_path: str | None = None
+  if cf is None:
+    sequence = (case.freeze or {}).get("helper_sequence")
+    if not isinstance(sequence, list):
+      return {"ok": False}, [{"kind": "HELPER_SEQUENCE_FREEZE_MISSING", "slot": case.slot}]
+  else:
+    resolved_cf = _validate_control_flow(case, elf, segments)
+    if resolved_cf is None:
+      return {"ok": False}, [{"kind": "HELPER_SEQUENCE_FREEZE_MISSING", "slot": case.slot}]
+    branch_idx = resolved_cf["branch_idx"]
+    if (
+      len(retire) > branch_idx + 1
+      and int(retire[branch_idx + 1]["pc_rdata"]) == resolved_cf["target_pc"]
+    ):
+      executed_path = "taken"
+    else:
+      executed_path = "not_taken"
+    sequence = resolved_cf["paths"][executed_path]["helper_sequence"]
   diffs: list[dict[str, Any]] = []
   address_by_name = {spec.name: spec.address for spec in ne.load_nexus_csr_catalog().values()}
   retire_by_pc = {int(r["pc_rdata"]): r for r in retire}
@@ -864,7 +1028,10 @@ def _check_helper_map(
   bad = [row for row in rows if not row["ok"]]
   if bad:
     diffs.append({"kind": "HELPER_MAP", "helpers": bad})
-  return {"ok": not diffs, "helpers": rows}, diffs
+  out_info: dict[str, Any] = {"ok": not diffs, "helpers": rows}
+  if executed_path is not None:
+    out_info["executed_path"] = executed_path
+  return out_info, diffs
 
 
 def _check_fflags(
@@ -872,9 +1039,10 @@ def _check_fflags(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   """Grade the fflags path against the independent bitwise model, record by record.
 
-  Model: `bitwise_scalar.fmul_s` for every `fmul.s` with a static rounding mode, `bitwise_scalar.
-  csr_step_expectation` for every access to fflags/frm/fcsr, and a plain bit move for `fmv.w.x`.
-  Operands count only when an earlier write-back in this same retire stream proves them. After each
+  Model: `bitwise_scalar.{fadd_s,fmul_s,fdiv_s}` for `fadd.s`/`fmul.s`/`fdiv_s` with a static
+  rounding mode, `bitwise_scalar.csr_step_expectation` for every access to fflags/frm/fcsr, and
+  plain bit moves for `fmv.w.x`/`fmv.x.w`. Operands count only when an earlier write-back in this
+  same retire stream proves them. After each
   record the architectural fflags read back from Spike (`arch_fflags_stream`) must equal the modeled
   value. The path must also be real: an FP instruction raises a flag that a later `csrr` observes.
   """
@@ -900,13 +1068,18 @@ def _check_fflags(
     diffs.append({"kind": "FFLAGS_INITIAL_INCONSISTENT", "initial_csr": initial})
     fcsr0 = ((int(initial["frm"]) & 7) << 5) | (int(initial["fflags"]) & bs.FFLAGS_MASK)
   fcsr = fcsr0
-  x_regs: dict[int, int] = {}
+  x_regs: dict[int, int] = {0: 0}
   f_regs: dict[int, int] = {}
   fp_ops: list[dict[str, Any]] = []
   reads: list[dict[str, Any]] = []
   writes: list[dict[str, Any]] = []
   raised_live = 0
   observed = False
+  fp_arith_models = {
+    "fadd.s": bs.fadd_s,
+    "fmul.s": bs.fmul_s,
+    "fdiv.s": bs.fdiv_s,
+  }
 
   def _delta_diff(kind: str, i: int, pc: int, retired: int, expected: int) -> dict[str, Any]:
     return {"kind": kind, "record": i, "pc": _hex(pc), "retired": retired, "expected": expected}
@@ -989,7 +1162,7 @@ def _check_fflags(
                   "fflags_names": _flag_names(value),
                 }
               )
-      elif form == "fmul.s":
+      elif form in fp_arith_models:
         rm = (word >> 12) & 7
         fs1, fs2, fd = (word >> 15) & 31, (word >> 20) & 31, (word >> 7) & 31
         a, b = f_regs.get(fs1), f_regs.get(fs2)
@@ -1005,14 +1178,14 @@ def _check_fflags(
             }
           )
         else:
-          result = bs.fmul_s(a, b, insn_rm=rm, csr_frm=(fcsr >> 5) & 7)
+          result = fp_arith_models[form](a, b, insn_rm=rm, csr_frm=(fcsr >> 5) & 7)
           got = int(rec.get("f_rd_val", 0))
           fp_ops.append(
             {
               "record": i,
               "pc": _hex(pc),
               "insn": _hex(word),
-              "op": "fmul.s",
+              "op": form,
               "rd": f"f{fd}",
               "fs1": {"reg": f"f{fs1}", "bits": _hex(a), "value": _exact_text(a)},
               "fs2": {"reg": f"f{fs2}", "bits": _hex(b), "value": _exact_text(b)},
@@ -1063,12 +1236,35 @@ def _check_fflags(
           f_regs[fd] = moved
         if delta & bs.FFLAGS_MASK:
           diffs.append(_delta_diff("FFLAGS_DELTA_MISMATCH", i, pc, delta, 0))
+      elif form == "fmv.x.w":
+        fs1, rd = (word >> 15) & 31, (word >> 7) & 31
+        moved = f_regs.get(fs1)
+        got = int(rec.get("x_rd_val", 0)) & 0xFFFFFFFF
+        if moved is None:
+          diffs.append(
+            {"kind": "FFLAGS_OPERAND_UNPROVEN", "record": i, "pc": _hex(pc), "registers": [f"f{fs1}"]}
+          )
+        elif rd != 0:
+          if not rec.get("x_wb") or rec.get("x_rd") != rd or got != moved:
+            diffs.append(
+              {
+                "kind": "FFLAGS_RESULT_MISMATCH",
+                "record": i,
+                "pc": _hex(pc),
+                "retired": _hex(got),
+                "expected": _hex(moved),
+              }
+            )
+          x_regs[rd] = moved
+        if delta & bs.FFLAGS_MASK:
+          diffs.append(_delta_diff("FFLAGS_DELTA_MISMATCH", i, pc, delta, 0))
       elif form == "other":
         diffs.append({"kind": "FFLAGS_MODEL_UNSUPPORTED", "record": i, "pc": _hex(pc), "insn": _hex(word)})
-      elif delta & bs.FFLAGS_MASK:
-        diffs.append(_delta_diff("FFLAGS_DELTA_MISMATCH", i, pc, delta, 0))
-      if rec.get("x_wb") and rec.get("x_rd") is not None:
-        x_regs[int(rec["x_rd"])] = int(rec["x_rd_val"]) & 0xFFFFFFFF
+      else:
+        if delta & bs.FFLAGS_MASK:
+          diffs.append(_delta_diff("FFLAGS_DELTA_MISMATCH", i, pc, delta, 0))
+        if rec.get("x_wb") and rec.get("x_rd") not in (None, 0):
+          x_regs[int(rec["x_rd"])] = int(rec["x_rd_val"]) & 0xFFFFFFFF
     read_back = int(stream[i]) & bs.FFLAGS_MASK
     if read_back != (fcsr & bs.FFLAGS_MASK):
       diffs.append(
@@ -1102,7 +1298,8 @@ def _check_fflags(
   info: dict[str, Any] = {
     "ok": not diffs,
     "model": (
-      "bitwise_scalar.fmul_s (fmul.s, static rm) + fmv.w.x bit move + "
+      "bitwise_scalar.{fadd_s,fmul_s,fdiv_s} (fadd.s/fmul.s/fdiv.s, static rm) + "
+      "fmv.w.x/fmv.x.w bit moves + "
       "bitwise_scalar.csr_step_expectation (fflags/frm/fcsr); any other FP form fails closed"
     ),
     "initial_fflags": fcsr0 & bs.FFLAGS_MASK,

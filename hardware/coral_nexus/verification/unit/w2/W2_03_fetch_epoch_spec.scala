@@ -68,6 +68,10 @@ class W2_03_FetchEpochSpec extends AnyFreeSpec with ChiselSim {
   // C019 (reopened, protocol_seq=3) is the ONLY capacity / Context-count authority.
   private val cap       = C028TargetParams.fetchOutstandingPerContext
   private val ctxCounts = C028TargetParams.contextCounts
+  // C041 old_fetch focused unit (consumed by old_fetch_unit.py).
+  private val OldFetchObsPrefix = "OLD_FETCH_UNIT_OBS"
+  private val OldFetchObsSchema = "old_fetch_unit_obs/v1"
+  private val OldFetchFailureId = "OLD_FETCH_STALE_SAME_PC_ACCEPTED"
 
   private def makeParams(ctxCount: Int): Parameters = {
     val p = new Parameters
@@ -620,6 +624,12 @@ class W2_03_FetchEpochSpec extends AnyFreeSpec with ChiselSim {
       ep.respond(kOld, lineData(p, oldWords))
       ep.step()
       ep.step()
+      val lane0Valid    = dut.io.inst(0)(0).valid.peek().litToBoolean
+      val lane0Addr     = dut.io.inst(0)(0).bits.addr.peek().litValue.toLong
+      val lane0Inst     = dut.io.inst(0)(0).bits.inst.peek().litValue.toLong
+      val staleAfterOld = dut.io.staleRejected(0).peek().litValue.toLong
+      println(s"""$OldFetchObsPrefix {"schema":"$OldFetchObsSchema","spec":"W2_03_FetchEpochSpec","pc":256,"old_word0":${oldWords(0)},"lane0_valid":$lane0Valid,"lane0_addr":$lane0Addr,"lane0_inst":$lane0Inst,"stale_rejected":$staleAfterOld}""")
+      assert(!lane0Valid && staleAfterOld == 1L, s"$OldFetchFailureId: stale same-PC response at pc=0x100 was accepted (lane0_valid=$lane0Valid lane0_addr=0x${lane0Addr.toHexString} lane0_inst=0x${lane0Inst.toHexString} stale_rejected=$staleAfterOld)")
 
       // Identity, not PC, decides: the old-epoch payload must never reach a consumer.
       ep.expectLanesDead(0, 3)

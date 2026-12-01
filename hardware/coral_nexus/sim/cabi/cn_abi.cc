@@ -273,6 +273,10 @@ struct Cn041ProbeState {
   uint64_t prev_pool_version = 0;
   bool ledger_baseline_written = false;
   bool first_issue_done[4]{};
+  // C041 T-11: the issue-resource gate is enabled (CN041_ISSUE_READY_JITTER_*
+  // set); the dense issue_edge record then carries the opt-in `t11` object.
+  bool t11 = false;
+  bool banked_register = false;
 };
 #endif
 
@@ -494,6 +498,9 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->clk = 0;
 #if defined(CN041_PROBE)
   sim->top->t09_hold_load_cycles_i = 0;
+  sim->top->store_completion_delay_cycles_i = 0;
+  sim->top->t11_issue_ready_jitter_cycles_i = 0;
+  sim->top->t11_issue_ready_jitter_seed_i = 0;
 #endif
   sim->top->g2t_valid = 0;
   sim->top->g2t_words_flat = 0;

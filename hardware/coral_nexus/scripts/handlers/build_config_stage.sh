@@ -34,7 +34,7 @@ done
 [ -n "$config" ] || { echo "error: build requires --config" >&2; exit 2; }
 if [ -n "$mutant" ]; then
   case "$mutant" in
-    0202-pc-key-store|0203-tie-owner-const|0302-nonprefix-dispatch|0303-pc-only-fetch|0402-disable-csr-interlock|0404-shared-retire-head|0501-retire-coupled-to-stalled-peer) ;;
+    0202-pc-key-store|0203-tie-owner-const|0203b-shared-read-scoreboard|0302-nonprefix-dispatch|0302b-held-suffix-deformation|0303-pc-only-fetch|0303b-drop-fetch-epoch|0402-disable-csr-interlock|0402b-stale-flags-read|0404-shared-retire-head|0501-retire-coupled-to-stalled-peer) ;;
     *) echo "error: unknown W2 verification mutant: $mutant" >&2; exit 2 ;;
   esac
   if [ "$prepare_only" = 1 ] || [ "$out" = out/coral_nexus/build ] || [ -e "$out/work" ] || [ -e "$out/libcn_cosim.so" ]; then

@@ -30,10 +30,32 @@ for _path in (str(ROOT), str(W2)):
 
 from c041_arch_probe import ProbeError, decode_arch_dump  # noqa: E402
 
+from pipeline_validator.cosim.native_banked_register import (  # noqa: E402
+  BANK_FAILURE,
+  BANK_UNPROVEN,
+  replay_banked_register,
+)
+from pipeline_validator.cosim.native_flags_clear import (  # noqa: E402
+  FLAGS_FAILURE,
+  replay_flags_clear,
+)
+from pipeline_validator.cosim.native_old_fetch import (  # noqa: E402
+  OLD_FETCH_FAILURE,
+  replay_old_fetch,
+)
+from pipeline_validator.cosim.native_partial_accept import (  # noqa: E402
+  PARTIAL_ACCEPT_CODES,
+  T11_FAILURE,
+  replay_partial_accept,
+)
 from pipeline_validator.cosim.native_scalar_plan import (  # noqa: E402
   NativeCase,
   NativePlan,
   parse_native_plan,
+)
+from pipeline_validator.cosim.native_store_completion import (  # noqa: E402
+  T02_FAILURE,
+  replay_store_completions,
 )
 from pipeline_validator.cosim.run import load_cs1_target  # noqa: E402
 
@@ -52,6 +74,9 @@ from hardware.coral_nexus.verification.unit.w2.W2_05_native_loop import (  # noq
 )
 
 ARCH_DUMP_SCHEMA = "cn_native_arch_dump/v1"
+BANKED_PHENOMENON = "same_x5_read_independent"
+FLAGS_PHENOMENON = "flags_clear_final_equals_younger_delta"
+OLD_FETCH_PHENOMENON = "fetch_redirect_old_epoch_rejected"
 
 
 def sha(path: Path) -> str:
@@ -147,12 +172,111 @@ def measured_dump(case: NativeCase, directory: Path, manifest: dict, report: dic
   return {"schema": ARCH_DUMP_SCHEMA, "owners": owners}
 
 
+def _flags_owners(case: NativeCase, config: Path) -> list[dict[str, Any]]:
+  """Per-owner trusted text base and Loader text for the case's committed FLAGSCLR release."""
+  from pipeline_validator.cosim.program_prepare import load_program_release
+
+  release = load_program_release(ROOT / case.release_scenario, ROOT / case.package_root, config_path=config)
+  owners = []
+  for declared in case.expect["per_owner"]:
+    pkg = release.packages[declared["slot"]]
+    base = pkg.view["image"]["link_layout"]["text_base"]
+    if type(base) is not int or base % 4 or pkg.view["image"].get("entry") != base:
+      raise ValueError(f"{case.name}: slot {declared['slot']} has no trusted text base")
+    owners.append({**declared, "text_base": base, "text": pkg.text})
+  return owners
+
+
 def grade_case(root: Path, case: NativeCase, plan: NativePlan, config: Path) -> dict[str, Any]:
   directory = root / case.name
   manifest, report = sealed(directory)
   if report["verdict"] not in ("PASS", "FAIL") or report.get("scope") != "native_execution_capture":
     raise ValueError(f"{case.name}: not a completed native execution capture")
   verify_trace_link(directory, report)
+  if delay := case.inject.get("store_completion_delay_cycles"):
+    witness = replay_store_completions(directory, delay, report)
+    early = bool(witness["early_retirements"])
+    if early != (T02_FAILURE in report["failures"]) or (early and report["verdict"] != "FAIL"):
+      raise ValueError(f"{case.name}: capture verdict contradicts measured store retirement order")
+  genuine, codes = True, set()
+  if jitter := case.inject.get("issue_ready_jitter_cycles"):
+    # Recomputed from the pinned raw bytes and the sealed retirement stream. A typed violation is
+    # measured DUT evidence; a finding that only concerns the stimulus itself (the hold did not
+    # engage, its handshake or seed denial was not observed) leaves the claim unproven instead.
+    partial = replay_partial_accept(directory, jitter, report)
+    codes = {v["code"] for v in partial["violations"]}
+    if (partial["jitter"] or {}).get("seed") != case.seed:
+      raise ValueError(f"{case.name}: the probe does not attest the case seed for the issue-ready jitter")
+    if bool(codes) != (T11_FAILURE in report["failures"]) or (codes and report["verdict"] != "FAIL"):
+      raise ValueError(f"{case.name}: capture verdict contradicts the measured partial-accept witness")
+    genuine = partial["genuine"] is True and not codes
+  banked = case.witness.get("phenomena") == [BANKED_PHENOMENON]
+  banked_verdict = None
+  banked_unproven = False
+  banked_witness: dict[str, Any] = {}
+  if banked:
+    if not isinstance(report.get("banked_register"), dict) or not report.get("issue_raw_sha256"):
+      raise ValueError(f"{case.name}: captured without the banked-register witness; recapture it")
+    try:
+      banked_witness = replay_banked_register(directory, report, case.inject["hold_scalar_load_cycles"])
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      raise ValueError(f"{case.name}: inconsistent banked-register evidence: {exc}") from exc
+    banked_verdict = banked_witness["verdict"]
+    failures = report.get("failures")
+    if not isinstance(failures, list):
+      raise ValueError(f"{case.name}: capture failures are not a list")
+    # The capture verdict must be the one its own measured witness implies; the witness itself is
+    # replayed above from the pinned raw bytes, never read from the report. An unrelated measured
+    # failure stays a FAIL: only the banked causes are contradicted by the witness verdict.
+    if report["verdict"] != ("FAIL" if failures else "PASS"):
+      raise ValueError(f"{case.name}: capture verdict contradicts its own failure list")
+    if banked_verdict == "INDEPENDENT":
+      if BANK_FAILURE in failures or BANK_UNPROVEN in failures:
+        raise ValueError(f"{case.name}: capture verdict contradicts an independent same-x5 witness")
+    elif banked_verdict == "FALSE_DEPENDENCY":
+      if report["verdict"] != "FAIL" or failures.count(BANK_FAILURE) != 1 or BANK_UNPROVEN in failures:
+        raise ValueError(f"{case.name}: capture verdict contradicts the measured false dependency")
+    elif banked_verdict == "UNPROVEN":
+      if report["verdict"] != "FAIL" or failures.count(BANK_UNPROVEN) != 1 or BANK_FAILURE in failures:
+        raise ValueError(f"{case.name}: capture verdict contradicts the unproven same-x5 witness")
+      # BLOCKED only when nothing else failed: a real independent failure is never hidden.
+      banked_unproven = set(failures) == {BANK_UNPROVEN}
+    else:
+      raise ValueError(f"{case.name}: unknown banked-register verdict {banked_verdict!r}")
+  phenomena = case.witness.get("phenomena")
+  flags_case = isinstance(phenomena, (list, tuple)) and FLAGS_PHENOMENON in phenomena
+  flags_witness: dict[str, Any] = {}
+  flags_ok = True
+  if flags_case:
+    # The directed FLAGSCLR image is straight-line and retires exactly 41 canonical words per
+    # owner. Replay the sealed raw arch and retirement stream; a complete but coherent wrong
+    # merge is measured evidence, while missing or contradictory instrumentation blocks.
+    flags_witness = replay_flags_clear(
+      directory, report, owners=_flags_owners(case, config), decode_arch=decode_arch_dump
+    )
+    flags_ok = flags_witness["verdict"] == "GENUINE"
+    failures = report.get("failures")
+    if not isinstance(failures, list):
+      raise ValueError(f"{case.name}: capture failures are not a list")
+    if flags_ok:
+      if FLAGS_FAILURE in failures:
+        raise ValueError(f"{case.name}: capture verdict contradicts a genuine ordered-flags witness")
+    elif report["verdict"] != "FAIL" or failures.count(FLAGS_FAILURE) != 1:
+      raise ValueError(f"{case.name}: capture verdict contradicts the measured ordered-flags witness")
+  old_fetch_case = isinstance(phenomena, (list, tuple)) and OLD_FETCH_PHENOMENON in phenomena
+  old_fetch_witness: dict[str, Any] = {}
+  old_fetch_ok = True
+  if old_fetch_case:
+    old_fetch_witness = replay_old_fetch(directory, report, owners=_flags_owners(case, config))
+    old_fetch_ok = old_fetch_witness["verdict"] == "GENUINE"
+    failures = report.get("failures")
+    if not isinstance(failures, list):
+      raise ValueError(f"{case.name}: capture failures are not a list")
+    if old_fetch_ok:
+      if OLD_FETCH_FAILURE in failures:
+        raise ValueError(f"{case.name}: capture verdict contradicts a genuine old-fetch witness")
+    elif report["verdict"] != "FAIL" or failures.count(OLD_FETCH_FAILURE) != 1:
+      raise ValueError(f"{case.name}: capture verdict contradicts the measured old-fetch witness")
   # The checker is re-run fresh from the sealed raw trace archive: captures may
   # precede the current checkers, and grading must judge what the archive shows
   # with the checker implementation of this tree. The capture's own
@@ -236,15 +360,24 @@ def grade_case(root: Path, case: NativeCase, plan: NativePlan, config: Path) -> 
     raise ValueError(f"{case.name}: inconsistent oracle exit")
   checked.append(oracle_report["verdict"])
   capture_verdict = report["verdict"]
-  if (
+  # Unproven only when the T-11 witness is the capture's sole failure: an independent measured
+  # failure (golden bytes, retirement count, ...) is never hidden behind a missing stimulus.
+  unproven = (
+    not genuine and codes <= PARTIAL_ACCEPT_CODES["stimulus"] and set(report["failures"]) <= {T11_FAILURE}
+  )
+  if "FAIL" in checked or (capture_verdict == "FAIL" and not unproven and not banked_unproven):
+    verdict = "FAIL"
+  elif (
     capture_verdict == "PASS"
     and checked == ["PASS", "PASS"]
     and checks.get("g2_pass")
     and not oracle_report["blocked"]
+    and genuine
+    and (not banked or banked_verdict == "INDEPENDENT")
+    and flags_ok
+    and old_fetch_ok
   ):
     verdict = "PASS"
-  elif capture_verdict == "FAIL" or "FAIL" in checked:
-    verdict = "FAIL"
   else:
     verdict = "BLOCKED"
   row = {
@@ -267,6 +400,33 @@ def grade_case(root: Path, case: NativeCase, plan: NativePlan, config: Path) -> 
   }
   if capture_verdict == "FAIL":
     row["capture_failures"] = report.get("failures") or []
+  if jitter:
+    row["partial_accept"] = {"genuine": genuine, "violations": sorted(codes)}
+    if verdict == "BLOCKED":
+      row["reason"] = (
+        "T11: the issue-ready hold stimulus was not established"
+        if unproven
+        else "T11 witness replayed, but capture, checker or oracle did not pass"
+      )
+  if banked:
+    row["banked_register"] = {"verdict": banked_verdict, "unproven": banked_witness.get("unproven", [])}
+    if verdict == "BLOCKED":
+      row["reason"] = (
+        "banked_register: same-x5 independence was not established"
+        if banked_unproven
+        else "banked witness replayed, but capture, checker or oracle did not pass"
+      )
+  if flags_case:
+    row["flags_clear"] = {"verdict": flags_witness["verdict"], "violations": flags_witness["violations"]}
+    if verdict == "BLOCKED":
+      row["reason"] = "flags_clear: the ordered witness did not support a PASS"
+  if old_fetch_case:
+    row["old_fetch"] = {
+      "verdict": old_fetch_witness["verdict"],
+      "violations": old_fetch_witness["violations"],
+    }
+    if verdict == "BLOCKED":
+      row["reason"] = "old_fetch: the redirect witness did not support a PASS"
   return row
 
 

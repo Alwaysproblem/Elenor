@@ -1,0 +1,23 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/Scheduler.scala b/hdl/chisel/src/coralnpu/scalar/Scheduler.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Scheduler.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Scheduler.scala	2026-11-30 17:05:15.890287429 +0900
+@@ -185,8 +185,17 @@
+     val writesRd = (!d.isScalarStore() && !d.isCondBr()) ||
+       (d.isFloat() && d.floatWritesRd()) || d.rvvWritesRd()
+     val rdOH = Mux(writesRd, UIntToOH(rdAddr, p.scalarRegCount), 0.U(p.scalarRegCount.W))
+-    val raw  = (readRegd & io.scoreboardRegd(c)) =/= 0.U ||
+-      (readComb & io.scoreboardComb(c)) =/= 0.U
++    // W2 T-02 COMPANION NEGATIVE MUTANT SITE (0203b shared-read scoreboard).
++    // Verification-only fault: the head's RAW operand check reads the UNION of every
++    // Context's physical GPR scoreboard bank (W2 §9.2.4 shared-scoreboard false
++    // dependency), so a peer's in-flight write to the same architectural register
++    // number stalls this Context's read until the peer's own writeback clears it.
++    // WAW (rdOH vs this Context's own comb), RF values/routing, ROB and every other
++    // gate are unchanged; no Context, PC or edge is special-cased.
++    val sharedRegd = io.scoreboardRegd.reduce(_ | _)
++    val sharedComb = io.scoreboardComb.reduce(_ | _)
++    val raw  = (readRegd & sharedRegd) =/= 0.U ||
++      (readComb & sharedComb) =/= 0.U
+     val waw  = (rdOH & io.scoreboardComb(c)) =/= 0.U
+     val fltRaw = io.fscoreboard.map { sb =>
+       val rs3OH = UIntToOH(inst(31, 27), p.floatRegCount)

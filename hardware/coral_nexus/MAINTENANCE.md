@@ -430,6 +430,127 @@ scalar load completion of Context 0 before Core writeback. Only the latter tests
 For its negative build, add `--verification-mutant 0501-retire-coupled-to-stalled-peer`
 to `cn build` in a separate fresh output directory. Mutated libraries are not production inputs.
 
+`bb_same_pc_dual_context` runs the same sealed image B on both Contexts. Its timing
+check joins LSU notification, ROB delivery and retirement by owner, not by PC. The `0202-pc-key-store`
+patch drops the ROB entry's owner comparison; it does **not** remove the outer `ctx_slot`
+filter. A per-Context store can therefore retire on an older store's completion even when
+both final memories and both Spike streams are correct. Build the negative with
+`--verification-mutant 0202-pc-key-store`. A different cycle count is not a kill: the
+gate requires a store to retire before delivery of **its own** completion.
+
+`partial_accept_unit_ready_jitter` (C1) and `ab_partial_accept_unit_ready_jitter` (C2)
+use the case seed at the scalar helper's instruction-side ready/valid handshake.
+After Context 0 issues `MFE_SUBMIT 0`, its first `EVENT_WAIT 0` is held for 128 edges.
+`report.partial_accept` is replayed from the pinned `rtl/issue_raw.jsonl` and native retirements:
+the fetch bank must preserve the withheld instructions even when the scheduler presents no lane.
+Setting TilePort ready low, or observing only the final registers, is not this test.
+
+#### C041 negative single-case capture and grade
+
+For directed native RTL controls,
+`verification/unit/w2/c041_negative.py` captures ONE witness case in the locked builder and
+grades it on the host, validating the mutant `cn_cosim_build/v1` receipt against the
+declarative `witness.detects_mutants` of `scenarios/nativescalar_c2.yaml`:
+`bb_same_pc_dual_context` (T-02, `0202-pc-key-store`), `ab_held_head_ctx0` (T-09,
+`0501-retire-coupled-to-stalled-peer`), `ab_partial_accept_unit_ready_jitter` (T-11,
+`0302b-held-suffix-deformation`), `ab_banked_register_x5` (`0203b-shared-read-scoreboard`),
+and `ab_flags_clear_dual_context` (T-06, original `0402` plus companion `0402b`).
+An assertion or timeout without a controlled case seal is not
+a measured kill. The mutation digest must equal the committed patch bytes; target,
+context count and constraints fingerprint must be the canonical production
+C2 ones; the grade re-validates everything and refuses any library differing from the sealed
+capture manifest's pin. Exit codes: 0 PASS (the mutation SURVIVED — a failed negative
+control), 1 measured FAIL, 2 incomplete capture, 3 input refusal. Exit 1 is evidence for a
+kill only with the measured failure in the verdict, never by itself.
+
+```bash
+H=hardware/coral_nexus
+W2="$H/verification/unit/w2"
+E=$(mktemp -d "$PWD/out/coral_nexus/C041/neg-XXXXXX")
+IMAGE=$(python3 -c 'import json; print(json.load(open("hardware/coral_nexus/env/image.lock"))["tag"])')
+conda run -n elenor-validator python "$W2/native_fixture_prepare.py" packages   # once per fresh checkout
+
+# Fresh mutant build (must not exist yet): T-02 uses 0202-pc-key-store, T-09 uses
+# 0501-retire-coupled-to-stalled-peer.
+bash "$H/scripts/cn.sh" build --config "$H/configs/cs1_c2.yaml" \
+  --verification-mutant 0202-pc-key-store --out "$E/build-0202"
+
+# Capture inside the locked builder: same mounts and offline xdsl venv as `cn cosim`,
+# --out maps the evidence root to /out so the capture lands at $E/bb_same_pc_dual_context.
+docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/repo:ro" -v "$PWD/out/coral_nexus/cache/cosim_wheels:/wheels:ro" \
+  -v "$E:/out" -w /repo "$IMAGE" bash -ec '
+    python3 -m venv --system-site-packages /tmp/cosim-venv
+    /tmp/cosim-venv/bin/pip install --quiet --no-index --find-links /wheels xdsl
+    exec /tmp/cosim-venv/bin/python /repo/hardware/coral_nexus/verification/unit/w2/c041_negative.py \
+      capture --case bb_same_pc_dual_context \
+      --library /repo/out/coral_nexus/C041/'"$(basename "$E")"'/build-0202/libcn_cosim.so --out /out'
+
+# Host grade: re-validates the same receipt and refuses any library differing from the
+# captured pin, including a separately valid same-mutant build.
+conda run --no-capture-output -n elenor-validator python \
+  "$W2/c041_negative.py" grade --case bb_same_pc_dual_context \
+  --library "$E/build-0202/libcn_cosim.so" --out "$E"
+```
+
+Input refusals exit 3 before any write: a missing, positive-only, wrong-target or
+foreign-fingerprint build; a mutant the case does not witness or whose digest differs from
+the committed patch; a substituted library at grade time; an existing capture output; an
+incomplete, blocked, relabelled or tampered capture; and any re-grade. A second run needs a
+fresh evidence root; sealed captures are never modified or backfilled.
+
+For T-11, the native capture is only one half of the negative proof. From the repo root,
+run `python hardware/coral_nexus/verification/unit/w2/t11_prefix_unit.py --out "$E/prefix-unit"`
+with a fresh output path. It runs the same focused W2-03 test with and without the original
+`0302-nonprefix-dispatch` patch. With MUL not ready, the clean dispatch accepts `0011`;
+the mutant accepts `1111` and must fail `T11_PREFIX_NONPREFIX_CONSUMPTION`.
+
+For the native half, use `0302b-held-suffix-deformation` and case `ab_partial_accept_unit_ready_jitter`
+in the capture/grade commands above. In the `partial_accept` mutation row, point `prefix_unit`
+at the unit `receipt.json` by path and SHA-256; use the companion's artifacts for the native refs.
+G2 requires the same held instruction to change in the fetch bank, the retirement stream, and
+Spike's instruction comparison. Both owners must finish; the peer must remain unchanged and
+W7 must pass. The original `0302` full-Tile abort is diagnostic only.
+
+For `banked_register`, first run
+`python hardware/coral_nexus/verification/unit/w2/banked_owner_unit.py --out "$E/owner-unit"`.
+The focused MLU test compares the accepted request owner with the owner returned alongside
+the correct multiply result. The original `0203-tie-owner-const` must return an all-zero
+tag for the nonzero owner; a build failure, timeout, or the old full-Tile scoreboard
+assertion is not this proof.
+
+For the native half use `ab_banked_register_x5` and `0203b-shared-read-scoreboard` in the
+capture/grade commands above. Context 0 has a pending load to `x5`. Compare the actual
+issue of Context 1's `addi x5,x5,7` with its own bank readiness, not just its retirement
+time or final register. Both runs must finish with matching per-owner architecture and
+output, and pass Spike and W7. In the mutation row, set `owner_unit` to the unit receipt's
+path and SHA-256; use the shared-scoreboard capture for the native references. Neither
+half alone establishes both return routing and absence of cross-Context read hazards.
+
+For `ordered_flags`, build the separate C1/C2 `K-SCALAR-FLAGSCLR` release with
+`python hardware/coral_nexus/verification/unit/w2/native_fixture_prepare.py witness` on a
+fresh checkout. `verify` checks existing packages without rebuilding. The ADD7 program
+has no younger FP after its clear; it cannot substitute for this release.
+
+Run `python hardware/coral_nexus/verification/unit/w2/ordered_flags_unit.py --out "$E/flags-unit"`
+for the original Decode interlock. Capture and grade the C2 FLAGSCLR case separately with
+`0402-disable-csr-interlock` and `0402b-stale-flags-read`. The latter disables the same
+F-read check at both Scheduler and Decode; it is not a different name for the original.
+Supply the unit receipt as `flags_unit`, the original native run's six references
+(`build_meta`, `library`, `patch`, `run_end`, `oracle`, `launch_spec`) under `original_native`,
+and the companion's references directly on the mutation row. Spike must identify the
+affected owner's actual CSR read, not just a different final value or completion cycle.
+
+For `old_fetch`, build the `K-SCALAR-REDIRECT` (and `K-SCALAR-ISA`) C1/C2 releases with
+`python hardware/coral_nexus/verification/unit/w2/native_fixture_prepare.py witness --witness all`.
+Run `python hardware/coral_nexus/verification/unit/w2/old_fetch_unit.py --out "$E/old-fetch-unit"`
+for the original `0303-pc-only-fetch` same-PC redirect unit RED/GREEN pair. For the native half,
+build `--verification-mutant 0303b-drop-fetch-epoch` and capture/grade `ab_oldfetch_redirect`
+via `c041_negative.py`. Supply the unit receipt under `old_fetch_unit` and the companion's
+references directly on the mutation row; Context 0 must retire authentic old-epoch fall-through
+words (`0x14..0x7c`) caught by Spike at `op_seq=5` while Context 1's 39-word straight-line
+execution and output stay intact.
+
 ## Focused C033 acceptance
 
 C033 is W6-02 unit evidence: `tb_c033` instantiates the real `rtl/w6`

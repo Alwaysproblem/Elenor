@@ -248,9 +248,163 @@ def _source_line(file: str, line: int) -> str | None:
   return None
 
 
-def check_source(errors: list[str], where: str, source: Any, needle: str, value: Any = None) -> None:
+# C041 G1 reopen (C015 relocation pattern, fail-closed). The sealed W4 contract cites four
+# physical source mappings whose lines moved when C041 added code above them. The contract bytes are
+# NOT edited: each citation is bound here by its contract location, its sealed (file, original line,
+# needle), the exact owning TileGroup method and the exact method header. The sealed tuple is checked
+# FIRST, so pointing a citation at today's moved text cannot bypass the pin. The current source must
+# then hold exactly one direct TileGroup method with that exact header; missing, ambiguous, nested or
+# edited candidates are refused. No whole-file substring search and no line-number guessing.
+C013_ANCHOR_SEAL_REVISION = "157049cb4762608ebc226225cf40afa09a84c03f"
+C013_RELOCATION_FILE = "pipeline_validator/tile_group.py"
+C013_RELOCATIONS: dict[str, tuple[str, int, str, str, str, str]] = {
+  "lifecycle.l2_release[0]": (
+    C013_RELOCATION_FILE,
+    816,
+    "def release_l2",
+    "TileGroup",
+    "release_l2",
+    "def release_l2(self, request: ExecReleaseRequest, sequencer: TileGroupSequencer, cycle: int) -> bool:",
+  ),
+  "lifecycle.l2_release[2]": (
+    C013_RELOCATION_FILE,
+    1449,
+    "def retire_context_arena",
+    "TileGroup",
+    "retire_context_arena",
+    "def retire_context_arena(self, sequencer: TileGroupSequencer, cycle: int) -> bool:",
+  ),
+  "ownership.python_executes[3]": (
+    C013_RELOCATION_FILE,
+    1449,
+    "def retire_context_arena",
+    "TileGroup",
+    "retire_context_arena",
+    "def retire_context_arena(self, sequencer: TileGroupSequencer, cycle: int) -> bool:",
+  ),
+  "lifecycle.early_input_release[1]": (
+    C013_RELOCATION_FILE,
+    1042,
+    "def _unpin_grid_readers",
+    "TileGroup",
+    "_unpin_grid_readers",
+    "def _unpin_grid_readers(self, grid: GridInstanceId, cycle: int) -> None:",
+  ),
+}
+
+
+def _relocation_key(where: str) -> str:
+  """Map both citation labels for one sealed source to the same relocation identity."""
+  key = where
+  if key.startswith("contract"):
+    key = key[len("contract") :]
+  if key.endswith(".source"):
+    key = key[: -len(".source")]
+  return key
+
+
+def _relocation_text(file: str) -> str | None:
+  for root in (REPO, UPSTREAM):
+    path = root / file
+    if path.is_file():
+      return path.read_text()
+  return None
+
+
+def _direct_method(tree: ast.Module, cls_name: str, func_name: str) -> Any:
+  """The unique direct method of the unique top-level class with that exact name."""
+  classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == cls_name]
+  if len(classes) != 1:
+    return None
+  found = [
+    child
+    for child in classes[0].body
+    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name
+  ]
+  return found[0] if len(found) == 1 else None
+
+
+def _own_statements(method: Any) -> list[ast.stmt]:
+  """The method's own statements, traversing bodies but never a nested lexical scope."""
+  own: list[ast.stmt] = []
+  stack: list[ast.AST] = list(method.body)
+  while stack:
+    node = stack.pop()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+      continue
+    if isinstance(node, ast.stmt):
+      own.append(node)
+    stack.extend(ast.iter_child_nodes(node))
+  return own
+
+
+def _verify_relocation(
+  where: str, pin: tuple[str, int, str, str, str, str], errors: list[str]
+) -> dict | None:
+  file, original_line, needle, cls_name, func_name, statement = pin
+  text = _relocation_text(file)
+  if text is None:
+    errors.append(f"{where}: RELOCATION_SOURCE_MISSING {file}")
+    return None
+  try:
+    tree = ast.parse(text)
+  except SyntaxError as exc:
+    errors.append(f"{where}: RELOCATION_SOURCE_UNPARSABLE {file}: {exc}")
+    return None
+  method = _direct_method(tree, cls_name, func_name)
+  if method is None:
+    errors.append(
+      f"{where}: RELOCATION_OWNER_MISSING {file} {cls_name}.{func_name} is not the unique "
+      "direct method of the unique top-level class"
+    )
+    return None
+  lines = text.splitlines()
+  header = lines[method.lineno - 1].strip() if method.lineno <= len(lines) else ""
+  candidates = [(method.lineno, header)] + [
+    (node.lineno, lines[node.lineno - 1].strip() if node.lineno <= len(lines) else "")
+    for node in _own_statements(method)
+  ]
+  hits = [lineno for lineno, text_line in candidates if text_line == statement and needle in text_line]
+  if len(hits) != 1:
+    errors.append(
+      f"{where}: RELOCATION_STATEMENT_UNVERIFIED {file} {cls_name}.{func_name}: "
+      f"expected exactly one {statement!r}, found {len(hits)}"
+    )
+    return None
+  return {
+    "category": _relocation_key(where),
+    "file": file,
+    "original_line": original_line,
+    "current_line": hits[0],
+    "owner": f"{cls_name}.{func_name}",
+    "needle": needle,
+    "statement": statement,
+    "seal_revision": C013_ANCHOR_SEAL_REVISION,
+  }
+
+
+def check_source(
+  errors: list[str],
+  where: str,
+  source: Any,
+  needle: str,
+  value: Any = None,
+  relocated: list[dict] | None = None,
+) -> None:
   if not isinstance(source, dict) or not {"file", "line", "needle"} <= set(source):
     errors.append(f"{where}: MISSING_SOURCE (need file/line/needle)")
+    return
+  pin = C013_RELOCATIONS.get(_relocation_key(where))
+  if pin is not None:
+    if (source["file"], source["line"], str(source["needle"])) != pin[:3]:
+      errors.append(
+        f"{where}: SOURCE_LINE_MISMATCH ({source['file']}:{source['line']} is not the sealed "
+        f"citation {pin[0]}:{pin[1]} with needle {pin[2]!r})"
+      )
+      return
+    entry = _verify_relocation(where, pin, errors)
+    if entry is not None and entry["current_line"] != pin[1] and relocated is not None:
+      relocated.append(entry)
     return
   text = _source_line(str(source["file"]), int(source["line"]))
   if text is None:
@@ -558,7 +712,9 @@ def check_mapping_shape(errors: list[str], node: Any, label: str, where: str = "
       check_mapping_shape(errors, value, label, f"{where}[{index}]")
 
 
-def check_all_sources(errors: list[str], document: dict, label: str) -> int:
+def check_all_sources(
+  errors: list[str], document: dict, label: str, relocated: list[dict] | None = None
+) -> int:
   """Read back every cited line in `document`; a source without a needle or line is an error."""
   count = 0
   for where, src in iter_sources(document):
@@ -566,20 +722,32 @@ def check_all_sources(errors: list[str], document: dict, label: str) -> int:
     if not (isinstance(file, str) and file.startswith(("pipeline_validator", "hdl", "hardware"))):
       continue  # a design-doc anchor (components/...) has no line to read back
     count += 1
-    check_source(errors, f"{label}{where}", src, str(src.get("needle", "")))
+    check_source(errors, f"{label}{where}", src, str(src.get("needle", "")), relocated=relocated)
   return count
 
 
-def _rule_sources(errors: list[str], where: str, items: Any) -> None:
+def _rule_sources(
+  errors: list[str], where: str, items: Any, relocated: list[dict] | None = None
+) -> None:
   if not isinstance(items, list):
     return
   for i, item in enumerate(items):
     if isinstance(item, dict) and "source" in item:
-      check_source(errors, f"{where}[{i}]", item["source"], str(item["source"].get("needle", "")))
+      check_source(
+        errors,
+        f"{where}[{i}]",
+        item["source"],
+        str(item["source"].get("needle", "")),
+        relocated=relocated,
+      )
 
 
 def validate_contract(
-  contract: dict, derived: dict[str, dict[str, Any]], request: dict, protocol: dict
+  contract: dict,
+  derived: dict[str, dict[str, Any]],
+  request: dict,
+  protocol: dict,
+  relocated: list[dict] | None = None,
 ) -> list[str]:
   errors: list[str] = []
 
@@ -727,7 +895,7 @@ def validate_contract(
       errors.append("lifecycle.l2_release[1]: whole-span final-free and unchanged granularity must stay")
     if "DISTINCT" not in str(l2_rules[2].get("rule")):
       errors.append("lifecycle.l2_release[2]: three DISTINCT moments rule must stay")
-    _rule_sources(errors, "lifecycle.l2_release", l2_rules)
+    _rule_sources(errors, "lifecycle.l2_release", l2_rules, relocated)
   early = life.get("early_input_release") or []
   early_text = " ".join(str(r.get("rule", r)) if isinstance(r, dict) else str(r) for r in early)
   if not isinstance(early, list) or len(early) < 3:
@@ -788,7 +956,7 @@ def validate_contract(
         base.get("value"),
       )
 
-  check_all_sources(errors, contract, "contract")
+  check_all_sources(errors, contract, "contract", relocated)
   check_mapping_shape(errors, contract, "contract")
   errors.extend(check_field_request(request, contract, protocol))
   return errors
@@ -1418,12 +1586,17 @@ def validate_all(
   request = load_yaml(request_path)
   protocol = load_yaml(protocol_path)
   derived, errors = validate_constraints(constraints)
-  errors.extend(validate_contract(contract, derived, request, protocol))
+  relocated: list[dict] = []
+  errors.extend(validate_contract(contract, derived, request, protocol, relocated))
+  unique: dict[str, dict] = {}
+  for row in relocated:
+    unique.setdefault(row["category"], row)
   return {
     "valid": not errors,
     "errors": errors,
     "derived": derived,
     "unresolved": [str(i["name"]) for i in constraints.get("unresolved") or [] if isinstance(i, dict)],
+    "relocated_sources": list(unique.values()),
   }
 
 

@@ -1,0 +1,21 @@
+schema: cn_program_scenario/v1
+name: nativescalar_isa_subset_c2_release
+# C041: the C2 (cs1_c2) release specification of the registered K-SCALAR-ISA witness.
+slot_freeze: slot_freeze.json
+slots:
+  A:
+    package: A/package.json
+    package_hash: 9bd898c252386f128c7800648daec5731b3ef1482804537d4557c01f8bb5d4bc
+    hbm_iova: 0x300000
+  B:
+    package: B/package.json
+    package_hash: f562e9c9efbf0137e887a9fb88110b332fece28333e3e9e11de5f7b66ccd721a
+    hbm_iova: 0x301000
+launch_bindings:
+  X: { base_iova: 0x100000, size_bytes: 32, permissions: r }
+  Y: { base_iova: 0x200000, size_bytes: 32, permissions: w }
+release:
+  freeze_sha256: 2e6e6a91926e12cf7b6eedcfa7fb93cd607afead39c4623010a5a836a06f2913
+  image_sha256:
+    A: a28e3f23d395f2d0d06b1fcbe481a8d2635e25a97ebb397cfce1c0745284d124
+    B: d5cb363bcd683ed84add8ed5bf1b62a1ddd2a0c8380334b15e984f0727606d30

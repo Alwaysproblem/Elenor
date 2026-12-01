@@ -1,0 +1,22 @@
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -743,7 +743,7 @@
+     // older delta/config writer has merged — they wait exactly like visible reads.
+     val isCsrrw   = io.inst(i).bits.inst(13, 12) === "b01".U // CSRRW and CSRRWI
+     val pureWrite = !readsArch && isCsrrw
+-    val fOk = !isF || pureWrite || (!io.csrFlagsPending && !io.csrFrmPending)
++    val fOk = !isF || pureWrite || (!io.csrFlagsPending && !io.csrFrmPending) || isF
+     // C-class: config effect and reads wait for this Context's config/flags writers.
+     val cOk = !isC || (!io.csrConfigPending && !io.csrFlagsPending)
+     // M-class: keep per-active-Context ROB-empty serialization (trap-ordering safety).
+--- a/hdl/chisel/src/coralnpu/scalar/Scheduler.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Scheduler.scala
+@@ -208,7 +208,7 @@
+     val readsArch = io.fetch(c)(0).bits.inst(11, 7) =/= 0.U
+     val isCsrrw   = io.fetch(c)(0).bits.inst(13, 12) === "b01".U
+     val pureWrite = !readsArch && isCsrrw
+-    val fOk = !isF || pureWrite || (!io.flagsInFlight(c) && !io.frmPending(c))
++    val fOk = !isF || pureWrite || (!io.flagsInFlight(c) && !io.frmPending(c)) || isF
+     val cOk = !isC || (!io.configInFlight(c) && !io.flagsInFlight(c))
+     val mOk = !isM || io.robEmpty(c)
+     d.isCsr() && !(fOk && cOk && mOk)

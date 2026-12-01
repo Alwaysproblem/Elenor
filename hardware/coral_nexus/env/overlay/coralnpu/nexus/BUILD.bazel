@@ -24,6 +24,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "protocol/cn_layout.json",
     "protocol/cn_protocol_v1.yaml",
+    "top/gen_core_store_tap.py",
 ])
 
 # ---------------------------------------------------------------------------
@@ -90,6 +91,40 @@ verilog_library(
     hdrs = _NEXUS_RTL_HDRS,
 )
 
+# ---------------------------------------------------------------------------
+# C041 storeComplete tap (verification-only materialization adapter). The
+# emitted Core's single LSU -> retirement-bank storeComplete connection is cut
+# by gen_core_store_tap.py into uniform Core-boundary ports (both ends are the
+# emission's own wires) before Verilation; the Tile top carries the real pulse
+# through its test-only latency and observes both transfers. The emitted Core
+# itself stays untouched for every non-verification flow. One library per
+# variant: the two emissions never share one compilation.
+# ---------------------------------------------------------------------------
+[
+    genrule(
+        name = "nexus_scalar_core_%s_store_tap" % variant,
+        srcs = ["//hdl/chisel/src/coralnpu:nexus_scalar_core_%s_verilog" % variant],
+        outs = ["core_store_tap_%s/NexusScalarCore%s.sv" % (variant, variant.upper())],
+        cmd = ("python3 $(location top/gen_core_store_tap.py) --module NexusScalarCore%s " +
+               "$(location //hdl/chisel/src/coralnpu:nexus_scalar_core_%s_verilog) $@") % (
+            variant.upper(),
+            variant,
+        ),
+        tools = ["top/gen_core_store_tap.py"],
+    )
+    for variant in ["c1", "c2"]
+]
+
+verilog_library(
+    name = "nexus_scalar_core_c1_verilog_store_tap",
+    srcs = [":nexus_scalar_core_c1_store_tap"],
+)
+
+verilog_library(
+    name = "nexus_scalar_core_c2_verilog_store_tap",
+    srcs = [":nexus_scalar_core_c2_store_tap"],
+)
+
 # ---- variant c1 (cs1_c1: CONTEXT_COUNT=1) ---------------------------------
 # The emitted core comes from the C040c emission genrule in the chisel
 # package; the wrapper is the committed generated uniform wrapper.
@@ -101,7 +136,7 @@ verilog_library(
     ],
     deps = [
         ":nexus_tile_shared_rtl",
-        "//hdl/chisel/src/coralnpu:nexus_scalar_core_c1_verilog",
+        ":nexus_scalar_core_c1_verilog_store_tap",
     ],
 )
 
@@ -131,7 +166,7 @@ verilog_library(
     ],
     deps = [
         ":nexus_tile_shared_rtl",
-        "//hdl/chisel/src/coralnpu:nexus_scalar_core_c2_verilog",
+        ":nexus_scalar_core_c2_verilog_store_tap",
     ],
 )
 

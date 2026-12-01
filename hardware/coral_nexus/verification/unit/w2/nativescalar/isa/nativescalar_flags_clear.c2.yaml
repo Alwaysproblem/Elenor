@@ -1,13 +1,13 @@
 schema: cn_binding/v1
 # C041 witness kernel K-SCALAR-FLAGSCLR (flags-clear younger delta, T-06 / CFG-04) -- C2 target.
 #
-# PROPOSED, NOT SEALABLE TODAY. The sealed kernel registry (protocol/w5_package.contract.yaml
-# binding_manifest.supported_kernels) lists K-VME-BF16-ACC and K-SCALAR-ADD7 only, so the read-only
-# Loader refuses this id with UNREGISTERED_KERNEL, and the frozen C038 builder links only the
-# committed K-SCALAR-ADD7 source. Unblocking needs a G1 reopen of that registry entry plus a builder
-# that takes the kernel identity and source from the binding; nothing else in this file is new: the
-# launch descriptors, the helper sequence, the Frame layout and the golden data path are those of
-# K-SCALAR-ADD7 (the image only adds the younger FP op after the fflags clear).
+# READY: the authorized C041 G1 reopen registers K-SCALAR-FLAGSCLR v1 as a scalar kernel in
+# protocol/w5_package.contract.yaml binding_manifest.supported_kernels. scalar_kernel_build selects
+# this witness's authentic .S and the committed slot_a/slot_b link scripts by the binding's `kernel`
+# (never the ADD7 bytes), and native_fixture_prepare.py witness builds the two target-specific pairs.
+# Nothing else in this file is new: the launch descriptors, the helper sequence, the Frame layout and
+# the golden data path are those of K-SCALAR-ADD7 (the image only adds the younger FP op after the
+# fflags clear).
 #
 # Every field below follows kernels/bindings/scalar_ctl_v1.yaml. `linked_slot` is written by the
 # build, never authored here.

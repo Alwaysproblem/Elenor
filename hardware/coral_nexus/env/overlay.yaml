@@ -301,6 +301,10 @@ entries:
     dst: nexus/top/c041_probe_inc.svh
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/gen_core_store_tap.py
+    dst: nexus/top/gen_core_store_tap.py
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/ctrl_fwd_consumer.sv
     dst: nexus/top/ctrl_fwd_consumer.sv
     mode: add

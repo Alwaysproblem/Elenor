@@ -62,7 +62,14 @@ def read_binding(path: Path) -> dict[str, Any]:
 
 
 def control_plane(kernel: str) -> tuple[dict[str, Any], str, tuple[Any, Any, dict[str, Any]]]:
-  """Compile the control/transfer program and return its independent late-bound launch environment."""
+  """Compile the control/transfer program and return its independent late-bound launch environment.
+
+  ``kernel`` is the binding's ``kernel`` name, not a kernel id. A registered scalar source names its
+  control plane in ``scalar_kernel_build.KERNEL_SOURCES`` (one registry, never a second string table);
+  an unregistered name keeps its own UNKNOWN_KERNEL refusal.
+  """
+  import scalar_kernel_build as scalar
+
   from pipeline_validator.compiled_program import artifact_digest, serialize_compiled_program
   from pipeline_validator.compiler import compile_program
   from pipeline_validator.config import HardwareConfig, SimConfig
@@ -70,12 +77,15 @@ def control_plane(kernel: str) -> tuple[dict[str, Any], str, tuple[Any, Any, dic
   from pipeline_validator.workload_ir import parse_workload_ir
   from pipeline_validator.workloads import PowWorkload
 
+  resolved = scalar.KERNEL_SOURCES.get(kernel, {}).get("control_plane", kernel)
   hw = HardwareConfig()
   sim = SimConfig(fidelity="runtime")
-  if kernel == "scalar_ctl_v1":
+  if resolved == "scalar_ctl_v1":
+    # Every scalar-class build input (K-SCALAR-ADD7 and the FLAGSCLR witness) launches the same sealed
+    # scalar control/transfer program; the kernel source and identity differ only in the linked image.
     module = parse_workload_ir((H / "kernels/library/scalar_ctl_v1.mlir").read_text())
     bindings = {"X": GlobalBinding("X", 0x100000, 32, "r"), "Y": GlobalBinding("Y", 0x200000, 32, "w")}
-  elif kernel == "bootstrap":
+  elif resolved == "bootstrap":
     module = PowWorkload(num_group_chunks=1, hw=hw).module
     bindings = {"Y": GlobalBinding("Y", 0x100000, 131072, "rw")}
   else:
@@ -119,9 +129,16 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
     )
   out.mkdir(parents=True, exist_ok=True)
 
+  import scalar_kernel_build as scalar
+
+  registered = scalar.KERNEL_SOURCES.get(binding["kernel"])
+  if registered is not None:
+    try:
+      scalar.kernel_spec(binding)  # exact identity/version and the source stem, before any link
+    except mk.MeasureError as exc:
+      raise BuildError("AUTHORED", exc.code, str(exc)) from exc
+    return _build_scalar(binding, config, out, control_plane(binding["kernel"]))
   control = control_plane(binding["kernel"])
-  if binding["kernel"] == "scalar_ctl_v1":
-    return _build_scalar(binding, config, out, control)
   # COMPILED + MEASURED: the real ELF and the real resource record.
   try:
     record = mk.measure(out / "measure")

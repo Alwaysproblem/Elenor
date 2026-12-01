@@ -17,8 +17,11 @@ Two layers, both real:
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import re
+import struct
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -472,3 +475,452 @@ def test_bogus_package_rejected_by_loader(tmp_path: Path) -> None:
   # The refusal came from the Loader's codec, not from pre-Loader plumbing.
   assert exc.value.code not in {"CONTROL_PLANE_FAILED", "LOADER_UNAVAILABLE", "PACKAGE_MISSING"}
   assert exc.value.code in LOADER_ERROR_CODES, exc.value.code
+
+
+# ---------------------------------------------------------------------------
+# Directed control-flow (single_forward_beq) and extended FP model (C041).
+# ---------------------------------------------------------------------------
+
+
+def _build_elf32(words: list[int], entry: int) -> bytes:
+  code = b"".join((w & 0xFFFFFFFF).to_bytes(4, "little") for w in words)
+  shstrtab = b"\x00.shstrtab\x00\x00"
+  shstr_off = 84 + len(code)
+  shoff = shstr_off + len(shstrtab)
+  ehdr = struct.pack(
+    "<4sBBBB8xHHIIIIIHHHHHH",
+    b"\x7fELF",
+    1,
+    1,
+    1,
+    0,
+    2,
+    243,
+    1,
+    entry,
+    52,
+    shoff,
+    0,
+    52,
+    32,
+    1,
+    40,
+    2,
+    1,
+  )
+  phdr = struct.pack("<IIIIIIII", 1, 84, entry, entry, len(code), len(code), 5, 4)
+  shdr0 = b"\x00" * 40
+  shdr1 = struct.pack("<IIIIIIIIII", 1, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+  return ehdr + phdr + code + shstrtab + shdr0 + shdr1
+
+def _lui(rd: int, u20: int) -> int:
+  return ((u20 & 0xFFFFF) << 12) | (rd << 7) | 0x37
+
+
+def _addi(rd: int, rs1: int, imm12: int) -> int:
+  return ((imm12 & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+
+
+def _lw(rd: int, rs1: int, imm12: int) -> int:
+  return ((imm12 & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
+
+
+def _sw(rs2: int, rs1: int, imm12: int) -> int:
+  hi = (imm12 >> 5) & 0x7F
+  lo = imm12 & 0x1F
+  return (hi << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | (lo << 7) | 0x23
+
+
+def _xor_r(rd: int, rs1: int, rs2: int) -> int:
+  return (rs2 << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x33
+
+
+def _or_r(rd: int, rs1: int, rs2: int) -> int:
+  return (rs2 << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x33
+
+
+def _beq(rs1: int, rs2: int, imm: int) -> int:
+  return (
+    (((imm >> 12) & 1) << 31)
+    | (((imm >> 5) & 0x3F) << 25)
+    | (rs2 << 20)
+    | (rs1 << 15)
+    | (((imm >> 1) & 0xF) << 8)
+    | (((imm >> 11) & 1) << 7)
+    | 0x63
+  )
+
+
+def _fmv_w_x(fd: int, rs1: int) -> int:
+  return (0x78 << 25) | (rs1 << 15) | (fd << 7) | 0x53
+
+
+def _fmv_x_w(rd: int, fs1: int) -> int:
+  return (0x70 << 25) | (fs1 << 15) | (rd << 7) | 0x53
+
+
+def _fp_r(funct7: int, fd: int, fs1: int, fs2: int, rm: int = 0) -> int:
+  return (funct7 << 25) | (fs2 << 20) | (fs1 << 15) | (rm << 12) | (fd << 7) | 0x53
+
+
+def _csrr(rd: int, csr: int) -> int:
+  return (csr << 20) | (2 << 12) | (rd << 7) | 0x73
+
+
+def _helper_seq_entries(offsets: list[int]) -> list[dict[str, Any]]:
+  specs = [
+    ("mfe_submit", "nexus.mfe.submit", 0),
+    ("wait", "nexus.event.wait", 0),
+    ("mfe_submit", "nexus.mfe.submit", 1),
+    ("wait", "nexus.event.wait", 1),
+    ("signal_phase", "nexus.phase.signal", 0),
+    ("signal_phase", "nexus.phase.signal", 1),
+    ("task_ret", "nexus.task.ret", 0),
+  ]
+  assert len(offsets) == len(specs)
+  return [
+    {
+      "offset": off,
+      "helper": helper,
+      "csr": csr,
+      "form": "csrrwi x0, csr, uimm",
+      "operand": op,
+    }
+    for off, (helper, csr, op) in zip(offsets, specs)
+  ]
+
+
+def _make_synthetic_case(
+  tmp_path: Path,
+  name: str,
+  words: list[int],
+  *,
+  entry: int,
+  input_words: list[int],
+  expected_words: list[int],
+  retire_count: int,
+  helper_sequence: list[dict[str, Any]] | None,
+  control_flow: dict[str, Any] | None = None,
+) -> Any:
+  import scalar_ctl_run as sc
+  import yaml
+
+  elf_bytes = _build_elf32(words, entry)
+  elf_path = tmp_path / f"{name}.elf"
+  elf_path.write_bytes(elf_bytes)
+  sha = hashlib.sha256(elf_bytes).hexdigest()
+  text_bytes = 4 * len(words)
+  binding_doc = yaml.safe_load(BINDING.read_text())
+  kernel = dict(binding_doc["manifest_kernel"])
+  descriptors = [dict(d) for d in kernel["launch_descriptors"]]
+  bindings = {"input": {"base": 0x00100000, "length": 32}, "output": {"base": 0x00200000, "length": 32}}
+  in_bytes = b"".join((w & 0xFFFFFFFF).to_bytes(4, "little") for w in input_words)
+  exp_bytes = b"".join((w & 0xFFFFFFFF).to_bytes(4, "little") for w in expected_words)
+  freeze: dict[str, Any] = {
+    "slots": [
+      {
+        "name": "B",
+        "instruction_count": len(words),
+        "retire_count": retire_count,
+        "text_bytes": text_bytes,
+      }
+    ]
+  }
+  if helper_sequence is not None:
+    freeze["helper_sequence"] = helper_sequence
+  if control_flow is not None:
+    freeze["control_flow"] = control_flow
+  package = {
+    "package_hash": "0" * 64,
+    "image": {
+      "entry": entry,
+      "bytes_sha256": sha,
+      "link_layout": {"text_base": entry, "text_bytes": text_bytes},
+    },
+  }
+  return sc.ScalarCase(
+    slot="B",
+    elf_path=elf_path,
+    entry_pc=entry,
+    package=package,
+    binding=binding_doc,
+    kernel=kernel,
+    descriptors=descriptors,
+    bindings=bindings,
+    frame_base=sc.DEFAULT_FRAME_BASE,
+    frame_length=sc.DEFAULT_FRAME_LENGTH,
+    input_bytes=in_bytes,
+    expected_bytes=exp_bytes,
+    golden_file_bytes=None,
+    golden_input_bytes=None,
+    out_range={"address": 0x00200000, "length": 32},
+    env_events=[
+      {"step_ordinal": 1, "kind": "EVENT_DONE", "key": 0, "status": "DONE"},
+      {"step_ordinal": 4095, "kind": "EVENT_DONE", "key": 1, "status": "DONE"},
+    ],
+    l2_source="test",
+    freeze=freeze,
+  )
+
+
+def test_fp_model_fadd_fdiv_fmv_x_w_x0_and_fail_closed(tmp_path: Path) -> None:
+  """Bitwise FP model grades fadd.s, fdiv.s, fmv.x.w, fmv.w.x from x0, and fails closed on other FP."""
+  import scalar_ctl_run as sc
+
+  # Registers: zero=x0, t0=x5, t1=x6, t2=x7, a0=x10, t3=x28; ft0..ft3 = f0..f3.
+  x0, t0, t1, t2, a0, t3 = 0, 5, 6, 7, 10, 28
+  ft0, ft1, ft2, ft3 = 0, 1, 2, 3
+  words = [
+    _csrwi(CSR_MFE, 0),  # 0x00
+    _csrwi(CSR_WAIT, 0),  # 0x04
+    # Lane 0: 1.0f + 2^-24 under RNE -> 0x3f800000, NX=0x1; fmv.x.w + csrr -> 0x3f800001
+    _lui(t0, 0x3F800),
+    _fmv_w_x(ft0, t0),
+    _lui(t0, 0x33800),
+    _fmv_w_x(ft1, t0),
+    _fp_r(0x00, ft2, ft0, ft1, rm=0),  # fadd.s ft2, ft0, ft1, rne
+    _fmv_x_w(t1, ft2),
+    _csrr(t0, 0x001),
+    _xor_r(t1, t1, t0),
+    _sw(t1, a0, 1024),
+    # Lane 1: clear fflags; fmv.w.x ft1, zero (x0 proven = 0); 1.0f / +0.0f -> +Inf (DZ=0x8);
+    # 0.0f / 0.0f -> canonical qNaN (NV=0x10); fmv.x.w + x0 sink + csrr -> 0x00400018
+    _csrw(0x001, x0),
+    _lui(t0, 0x3F800),
+    _fmv_w_x(ft0, t0),
+    _fmv_w_x(ft1, x0),
+    _fp_r(0x0C, ft2, ft0, ft1, rm=0),  # fdiv.s ft2, ft0, ft1, rne -> +Inf, DZ
+    _fp_r(0x0C, ft3, ft1, ft1, rm=0),  # fdiv.s ft3, ft1, ft1, rne -> qNaN, NV
+    _fmv_x_w(t1, ft2),
+    _fmv_x_w(t2, ft3),
+    _fmv_x_w(x0, ft2),  # rd == 0 discarded write-back
+    _xor_r(t1, t1, t2),
+    _csrr(t3, 0x001),
+    _or_r(t1, t1, t3),
+    _sw(t1, a0, 1028),
+    # Fill remaining 6 output words with 0 via sw zero.
+    _sw(x0, a0, 1032),
+    _sw(x0, a0, 1036),
+    _sw(x0, a0, 1040),
+    _sw(x0, a0, 1044),
+    _sw(x0, a0, 1048),
+    _sw(x0, a0, 1052),
+    # Epilogue helpers.
+    _csrwi(CSR_MFE, 1),
+    _csrwi(CSR_WAIT, 1),
+    _csrwi(CSR_PHASE, 0),
+    _csrwi(CSR_PHASE, 1),
+    _csrwi(CSR_TASK, 0),
+  ]
+  n = len(words)
+  helpers = _helper_seq_entries([0, 4, 4 * (n - 5), 4 * (n - 4), 4 * (n - 3), 4 * (n - 2), 4 * (n - 1)])
+  case = _make_synthetic_case(
+    tmp_path,
+    "fp_isa",
+    words,
+    entry=0x00001000,
+    input_words=list(range(1, 9)),
+    expected_words=[0x3F800001, 0x00400018, 0, 0, 0, 0, 0, 0],
+    retire_count=n,
+    helper_sequence=helpers,
+  )
+  report, trace = sc.run_case(case)
+  assert report["verdict"] == "PASS", json.dumps(report["diffs"], indent=1)
+  fflags = report["fflags"]
+  assert fflags["ok"] is True
+  assert "fadd.s/fmul.s/fdiv.s" in fflags["model"]
+  assert "fmv.w.x/fmv.x.w" in fflags["model"]
+  assert "csr_step_expectation" in fflags["model"]
+  assert [(op["op"], op["expected_result"], op["expected_fflags_names"]) for op in fflags["fp_ops"]] == [
+    ("fadd.s", "0x3f800000", ["NX"]),
+    ("fdiv.s", "0x7f800000", ["DZ"]),
+    ("fdiv.s", "0x7fc00000", ["NV"]),
+  ]
+  assert fflags["final_fflags_names"] == ["NV", "DZ"]
+
+  # Unit-check _fp_form recognizers and fail-closed classification.
+  assert sc._fp_form(_fp_r(0x00, 0, 0, 0)) == "fadd.s"
+  assert sc._fp_form(_fp_r(0x08, 0, 0, 0)) == "fmul.s"
+  assert sc._fp_form(_fp_r(0x0C, 0, 0, 0)) == "fdiv.s"
+  assert sc._fp_form(_fmv_w_x(0, 0)) == "fmv.w.x"
+  assert sc._fp_form(_fmv_x_w(0, 0)) == "fmv.x.w"
+  assert sc._fp_form(_fp_r(0x04, 0, 0, 0)) == "other"  # fsub.s
+  assert sc._fp_form((0x70 << 25) | (1 << 12) | 0x53) == "other"  # fclass.s (funct3=1)
+  assert sc._fp_form((0x2C << 25) | 0x53) == "other"  # fsqrt.s
+  assert sc._fp_form(0x00052007) == "other"  # flw
+
+  # Negative checks on fmv.x.w, fadd.s, fdiv.s, and unmodeled FP forms.
+  fmv_xw_idx = next(i for i, r in enumerate(trace["retire_stream"]) if sc._fp_form(r["insn"]) == "fmv.x.w")
+  fdiv_idx = fflags["fp_ops"][1]["record"]
+  sw_idx = next(i for i, r in enumerate(trace["retire_stream"]) if (r["insn"] & 0x7F) == 0x23)
+
+  t_bad_wb = copy.deepcopy(trace)
+  t_bad_wb["retire_stream"][fmv_xw_idx]["x_rd_val"] ^= 1
+  rep = sc.evaluate(case, t_bad_wb)
+  assert rep["verdict"] == "FAIL" and "FFLAGS_RESULT_MISMATCH" in {d["kind"] for d in rep["diffs"]}
+
+  t_no_wb = copy.deepcopy(trace)
+  t_no_wb["retire_stream"][fmv_xw_idx]["x_wb"] = 0
+  rep = sc.evaluate(case, t_no_wb)
+  assert rep["verdict"] == "FAIL" and "FFLAGS_RESULT_MISMATCH" in {d["kind"] for d in rep["diffs"]}
+
+  t_unproven_fs1 = copy.deepcopy(trace)
+  t_unproven_fs1["retire_stream"][sw_idx]["insn"] = _fmv_x_w(t1, 9)  # f9 was never written
+  _, fflags_diffs = sc._check_fflags(t_unproven_fs1["retire_stream"], t_unproven_fs1)
+  assert "FFLAGS_OPERAND_UNPROVEN" in {d["kind"] for d in fflags_diffs}
+
+  t_fdiv_delta = copy.deepcopy(trace)
+  t_fdiv_delta["retire_stream"][fdiv_idx]["flags_delta"] = 0
+  rep = sc.evaluate(case, t_fdiv_delta)
+  assert rep["verdict"] == "FAIL" and "FFLAGS_DELTA_MISMATCH" in {d["kind"] for d in rep["diffs"]}
+
+  for bad_fp in (_fp_r(0x04, 2, 0, 1), (0x70 << 25) | (1 << 12) | 0x53):
+    t_unmodeled = copy.deepcopy(trace)
+    t_unmodeled["retire_stream"][sw_idx]["insn"] = bad_fp
+    _, fflags_diffs = sc._check_fflags(t_unmodeled["retire_stream"], t_unmodeled)
+    assert "FFLAGS_MODEL_UNSUPPORTED" in {d["kind"] for d in fflags_diffs}
+
+
+def test_single_forward_beq_paths_leaks_and_helper_maps(tmp_path: Path) -> None:
+  """single_forward_beq grades taken and not-taken paths, per-path helpers, and rejects PC leaks."""
+  import scalar_ctl_run as sc
+
+  x0, t0, t1, a0 = 0, 5, 6, 10
+  ft0, ft1 = 0, 1
+  # Prefix (5 words, offsets 0x00..0x10; branch at 0x10 -> target_offset):
+  # Fall-through body: 8 x (lw, addi +111, sw) = 24 words + 5 fflags + 5 helpers = 34 words
+  # -> target_idx = 5 + 34 = 39 -> target_offset = 0x9c (branch imm = 0x8c), matching K-SCALAR-REDIRECT!
+  branch_offset = 0x10
+  target_offset = 0x9C
+  prefix = [
+    _csrwi(CSR_MFE, 0),
+    _csrwi(CSR_WAIT, 0),
+    _lw(t0, a0, 0),
+    _addi(t1, x0, 1),
+    _beq(t0, t1, target_offset - branch_offset),
+  ]
+  fallthrough: list[int] = []
+  for lane in range(8):
+    fallthrough.extend([_lw(t0, a0, 4 * lane), _addi(t0, t0, 111), _sw(t0, a0, 1024 + 4 * lane)])
+  epilogue = [
+    _lui(t0, 0x800),
+    _fmv_w_x(ft0, t0),
+    _fp_r(0x08, ft1, ft0, ft0, rm=0),  # fmul.s 2^-119 * 2^-119 -> +0, UF|NX
+    _csrr(t1, 0x001),
+    _csrw(0x001, x0),
+    _csrwi(CSR_MFE, 1),
+    _csrwi(CSR_WAIT, 1),
+    _csrwi(CSR_PHASE, 0),
+    _csrwi(CSR_PHASE, 1),
+    _csrwi(CSR_TASK, 0),
+  ]
+  taken_body: list[int] = [_addi(t0, t0, 7), _sw(t0, a0, 1024)]
+  for lane in range(1, 8):
+    taken_body.extend([_lw(t0, a0, 4 * lane), _addi(t0, t0, 7), _sw(t0, a0, 1024 + 4 * lane)])
+  words = prefix + fallthrough + epilogue + taken_body + epilogue
+  assert len(words) == 72
+
+  not_taken_helpers = _helper_seq_entries([0x00, 0x04, 0x88, 0x8C, 0x90, 0x94, 0x98])
+  taken_helpers = _helper_seq_entries([0x00, 0x04, 0x10C, 0x110, 0x114, 0x118, 0x11C])
+  cf = {
+    "kind": "single_forward_beq",
+    "branch_offset": branch_offset,
+    "target_offset": target_offset,
+    "paths": {
+      "taken": {"retire_count": 38, "helper_sequence": taken_helpers},
+      "not_taken": {"retire_count": 39, "helper_sequence": not_taken_helpers},
+    },
+  }
+
+  # 1. Taken path (lane 0 == 1): 38 retire records, x + 7 output, taken helper offsets.
+  in_taken = list(range(1, 9))
+  case_taken = _make_synthetic_case(
+    tmp_path,
+    "redirect_taken",
+    words,
+    entry=0x00001000,
+    input_words=in_taken,
+    expected_words=[w + 7 for w in in_taken],
+    retire_count=38,
+    helper_sequence=None,
+    control_flow=cf,
+  )
+  rep_taken, trace_taken = sc.run_case(case_taken)
+  assert rep_taken["verdict"] == "PASS", json.dumps(rep_taken["diffs"], indent=1)
+  assert rep_taken["retire"]["executed_path"] == "taken"
+  assert rep_taken["retire"]["records"] == 38
+  assert rep_taken["helper_map"]["ok"] is True
+  assert [h["offset"] for h in rep_taken["helper_map"]["helpers"]] == [
+    0x00,
+    0x04,
+    0x10C,
+    0x110,
+    0x114,
+    0x118,
+    0x11C,
+  ]
+
+  # 2. Not-taken path (lane 0 != 1): 39 retire records, x + 111 output, not_taken helper offsets.
+  in_not_taken = list(range(2, 10))
+  case_not_taken = _make_synthetic_case(
+    tmp_path,
+    "redirect_not_taken",
+    words,
+    entry=0x00001000,
+    input_words=in_not_taken,
+    expected_words=[w + 111 for w in in_not_taken],
+    retire_count=39,
+    helper_sequence=None,
+    control_flow=cf,
+  )
+  rep_not_taken, trace_not_taken = sc.run_case(case_not_taken)
+  assert rep_not_taken["verdict"] == "PASS", json.dumps(rep_not_taken["diffs"], indent=1)
+  assert rep_not_taken["retire"]["executed_path"] == "not_taken"
+  assert rep_not_taken["retire"]["records"] == 39
+  assert rep_not_taken["helper_map"]["ok"] is True
+  assert [h["offset"] for h in rep_not_taken["helper_map"]["helpers"]] == [
+    0x00,
+    0x04,
+    0x88,
+    0x8C,
+    0x90,
+    0x94,
+    0x98,
+  ]
+
+  # 3. Fall-through PC leak rejected (both right after the branch and late after the redirect).
+  leaked_rec = copy.deepcopy(trace_not_taken["retire_stream"][5])  # pc == entry + 0x14
+  assert leaked_rec["pc_rdata"] == 0x00001014
+  for insert_pos, expected_div_idx in ((5, 6), (6, 6)):
+    t_leak = copy.deepcopy(trace_taken)
+    t_leak["retire_stream"].insert(insert_pos, copy.deepcopy(leaked_rec))
+    t_leak["arch_fflags_stream"].insert(insert_pos, 0)
+    rep_leak = sc.evaluate(case_taken, t_leak)
+    assert rep_leak["verdict"] == "FAIL"
+    stream_diffs = [d for d in rep_leak["diffs"] if d["kind"] == "RETIRE_STREAM"]
+    assert len(stream_diffs) == 1
+    assert stream_diffs[0]["first_divergence"]["record"] == expected_div_idx
+
+  # 4. Per-path helper map: wrong path's offsets or stray unexecuted-path helper fails closed.
+  case_swapped_helpers = copy.deepcopy(case_taken)
+  assert case_swapped_helpers.freeze is not None
+  case_swapped_helpers.freeze["control_flow"]["paths"]["taken"]["helper_sequence"] = not_taken_helpers
+  rep_swap = sc.evaluate(case_swapped_helpers, trace_taken)
+  assert rep_swap["verdict"] == "FAIL" and "HELPER_MAP" in {d["kind"] for d in rep_swap["diffs"]}
+
+  t_stray_helper = copy.deepcopy(trace_taken)
+  stray_rec = copy.deepcopy(trace_not_taken["retire_stream"][-1])  # helper at entry + 0x98
+  t_stray_helper["retire_stream"].insert(-1, stray_rec)
+  t_stray_helper["arch_fflags_stream"].insert(-1, 0)
+  rep_stray = sc.evaluate(case_taken, t_stray_helper)
+  assert rep_stray["verdict"] == "FAIL" and "HELPER_UNEXPECTED" in {d["kind"] for d in rep_stray["diffs"]}
+
+  # 5. Malformed control_flow fails closed in both _check_retire and _check_helper_map.
+  case_bad_cf = copy.deepcopy(case_taken)
+  assert case_bad_cf.freeze is not None
+  case_bad_cf.freeze["control_flow"]["target_offset"] = 0xA0  # disagrees with B-type immediate in ELF
+  rep_bad_cf = sc.evaluate(case_bad_cf, trace_taken)
+  bad_kinds = {d["kind"] for d in rep_bad_cf["diffs"]}
+  assert rep_bad_cf["verdict"] == "FAIL"
+  assert "RETIRE_CONTROL_FLOW_INVALID" in bad_kinds
+  assert "HELPER_SEQUENCE_FREEZE_MISSING" in bad_kinds

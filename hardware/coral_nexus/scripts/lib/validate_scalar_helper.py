@@ -99,12 +99,113 @@ def iter_sources(node: Any, where: str = "") -> list[tuple[str, dict]]:
   return found
 
 
-def check_sources(document: Any, label: str, errors: list[str]) -> int:
+# C041 G1 reopen (C015 relocation pattern, fail-closed). The sealed helper ABI cites one comment
+# statement above typedef mfe_desc_t; C041 moved it by nine lines. The ABI bytes stay untouched:
+# bind its two citations to the sealed tuple, then require exactly one exact comment line inside the
+# contiguous comment block immediately preceding the unique `} mfe_desc_t;` typedef. A duplicate
+# comment, another owner, a detached comment or an edited line is refused; there is no substring
+# search and no line-number guessing.
+G1V5_ANCHOR_SEAL_REVISION = "2c648e04b1242cdcac2321cfda4bc58b0f2dbb77"
+G1V5_RELOCATION_FILE = "rtl/memory/c032_mfe_pkg.sv"
+G1V5_RELOCATION_STATEMENT = "// One direct-move descriptor = one transaction. local_offset is the byte"
+G1V5_RELOCATIONS: dict[str, tuple[str, int, str, str, str]] = {
+  ".helpers[0].one_descriptor_one_transaction": (
+    G1V5_RELOCATION_FILE,
+    24,
+    "One direct-move descriptor = one transaction",
+    "c032_mfe_pkg.mfe_desc_t",
+    G1V5_RELOCATION_STATEMENT,
+  ),
+  ".descriptor_record.silicon_struct": (
+    G1V5_RELOCATION_FILE,
+    24,
+    "One direct-move descriptor = one transaction",
+    "c032_mfe_pkg.mfe_desc_t",
+    G1V5_RELOCATION_STATEMENT,
+  ),
+}
+
+
+def _relocation_source(file: str) -> str | None:
+  path = (H / file).resolve()
+  return path.read_text() if path.is_file() else None
+
+
+def _verify_mfe_relocation(
+  where: str, pin: tuple[str, int, str, str, str], errors: list[str]
+) -> dict[str, Any] | None:
+  file, original_line, needle, owner, statement = pin
+  text = _relocation_source(file)
+  if text is None:
+    errors.append(f"{where}: RELOCATION_SOURCE_MISSING {file}")
+    return None
+  lines = text.splitlines()
+  comment_hits = [index + 1 for index, line in enumerate(lines) if line.strip() == statement]
+  if len(comment_hits) != 1:
+    errors.append(
+      f"{where}: RELOCATION_STATEMENT_UNVERIFIED {file}: expected exactly one {statement!r}, "
+      f"found {len(comment_hits)}"
+    )
+    return None
+  current = comment_hits[0]
+  closers = [index for index, line in enumerate(lines) if line.strip() == "} mfe_desc_t;"]
+  if len(closers) != 1:
+    errors.append(
+      f"{where}: RELOCATION_OWNER_MISSING {file}: expected exactly one mfe_desc_t typedef, "
+      f"found {len(closers)}"
+    )
+    return None
+  close = closers[0]
+  starts = [
+    index for index in range(close, -1, -1) if lines[index].strip().startswith("typedef struct packed")
+  ]
+  if not starts:
+    errors.append(f"{where}: RELOCATION_OWNER_MISSING {file}: mfe_desc_t typedef start missing")
+    return None
+  start = starts[0]
+  block: list[int] = []
+  cursor = start - 1
+  while cursor >= 0 and lines[cursor].strip().startswith("//"):
+    block.append(cursor + 1)
+    cursor -= 1
+  if current not in block:
+    errors.append(
+      f"{where}: RELOCATION_STATEMENT_UNVERIFIED {file}: comment line {current} is not the "
+      f"contiguous comment block immediately before mfe_desc_t (typedef line {start + 1})"
+    )
+    return None
+  return {
+    "category": where.lstrip("."),
+    "file": file,
+    "original_line": original_line,
+    "current_line": current,
+    "owner": owner,
+    "needle": needle,
+    "statement": statement,
+    "seal_revision": G1V5_ANCHOR_SEAL_REVISION,
+  }
+
+
+def check_sources(
+  document: Any, label: str, errors: list[str], relocated: list[dict[str, Any]] | None = None
+) -> int:
   count = 0
   for where, src in iter_sources(document):
     count += 1
     if not {"file", "line", "needle"} <= set(src):
       errors.append(f"{label}{where}: MISSING_SOURCE (need file/line/needle)")
+      continue
+    pin = G1V5_RELOCATIONS.get(where)
+    if pin is not None:
+      if (src["file"], src["line"], str(src["needle"])) != pin[:3]:
+        errors.append(
+          f"{label}{where}: SOURCE_LINE_MISMATCH {src['file']}:{src['line']} is not the sealed "
+          f"citation {pin[0]}:{pin[1]} with needle {pin[2]!r}"
+        )
+        continue
+      entry = _verify_mfe_relocation(f"{label}{where}", pin, errors)
+      if entry is not None and entry["current_line"] != pin[1] and relocated is not None:
+        relocated.append(entry)
       continue
     text = _read_line(str(src["file"]), int(src["line"]))
     if text is None:
@@ -505,6 +606,8 @@ def validate_doc(abi: Any) -> dict[str, Any]:
       "helpers": [],
     }
 
+  relocated: list[dict[str, Any]] = []
+
   def guarded(label: str, fn: Any, *args: Any) -> Any:
     try:
       return fn(*args)
@@ -516,7 +619,7 @@ def validate_doc(abi: Any) -> dict[str, Any]:
     errors.append("abi: schema must be cn_scalar_helper_abi/v1")
   if abi.get("status") != "draft":
     errors.append("abi: status must stay draft (sealing is the freeze record's job)")
-  anchors = guarded("sources", check_sources, abi, "abi", errors) or 0
+  anchors = guarded("sources", check_sources, abi, "abi", errors, relocated) or 0
   guarded("carrier", check_carrier, abi, errors)
   guarded("helpers", check_helpers, abi, errors)
   guarded("operand rules", check_operand_rules, abi, errors)
@@ -532,6 +635,7 @@ def validate_doc(abi: Any) -> dict[str, Any]:
     "valid": not errors,
     "errors": errors,
     "anchors_read_back": anchors,
+    "relocated_sources": relocated,
     "helpers": sorted(h.get("name") for h in abi.get("helpers") or [] if isinstance(h, dict)),
   }
 

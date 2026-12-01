@@ -19,9 +19,10 @@
  *   0x0  the clear was applied after the younger delta
  *   0x7  the older delta re-merged after the younger one
  *
- * 41 instructions, straight-line, 164 bytes. STATUS: NOT BUILDABLE by the frozen C038 builder
- * (kernel identity is frozen to K-SCALAR-ADD7 v1 and the sealed kernel registry lists no other
- * scalar id): see hardware/coral_nexus/verification/unit/w2/native_fixture_prepare.py diagnose.
+ * 41 instructions, straight-line, 164 bytes. STATUS: READY. The authorized C041 G1 reopen registers
+ * K-SCALAR-FLAGSCLR v1 as a scalar kernel; scalar_kernel_build.kernel_spec selects this source (never
+ * the ADD7 bytes) and the committed slot_a/slot_b link scripts, and native_fixture_prepare.py witness
+ * builds and verifies the two target-specific package pairs.
  */
 #include "cn_csrs.inc"
 

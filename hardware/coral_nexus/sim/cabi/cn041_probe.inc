@@ -56,6 +56,17 @@ void cn041_owner_json(char* out, size_t len, const uint64_t w[8]) {
       (unsigned long long)w[1], (unsigned long long)w[0]);
 }
 
+// A plain decimal u32, fully consumed: no sign, no whitespace, no empty text.
+bool cn041_u32(const char* s, uint32_t& out) {
+  if (s == nullptr || *s == '\0') return false;
+  const char* end = s + std::strlen(s);
+  uint32_t value = 0;
+  auto parsed = std::from_chars(s, end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  out = value;
+  return true;
+}
+
 // Compose the full owner of ticket `tix` exactly the way the endpoint's own
 // ticket_owner() does: context_handle/task/dispatch/root/launch/generation
 // from the per-ticket arrays, ctx_slot from tk_slot, tile_id fixed.
@@ -163,6 +174,35 @@ void cn041_probe_tick(CnSim* sim) {
         (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_t09_head_key,
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_t09_head_pc),
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_t09_head_inst));
+    cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
+  }
+
+  // ---- C041 store-completion latency: the two real transfers of every
+  // storeComplete pulse of the Core (issue_raw.jsonl). `source` is the LSU's
+  // storeComplete at edge S; `delivered` is the same pulse standing at the
+  // retirement partition bank input at edge S + delay (S when the delay is 0).
+  // Identity is the full owner of the COMPLETED transport response the pulse
+  // settles, carried with the pulse (rtl/top/c041_probe_inc.svh).
+  if (rp->coral_tile_scalar_top__DOT__cnpr_sc_src_valid) {
+    std::snprintf(line, sizeof(line),
+        "{\"edge\":%llu,\"event\":\"store_completion_source\",\"ctx_slot\":%llu,"
+        "\"ctx_generation\":%llu,\"op_seq\":%llu,\"subop_id\":%llu}",
+        (unsigned long long)edge,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_src_slot,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_src_generation,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_src_op_seq,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_src_subop);
+    cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
+  }
+  if (rp->coral_tile_scalar_top__DOT__cnpr_sc_dst_valid) {
+    std::snprintf(line, sizeof(line),
+        "{\"edge\":%llu,\"event\":\"store_completion_delivered\",\"ctx_slot\":%llu,"
+        "\"ctx_generation\":%llu,\"op_seq\":%llu,\"subop_id\":%llu}",
+        (unsigned long long)edge,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_dst_slot,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_dst_generation,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_dst_op_seq,
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_sc_dst_subop);
     cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
   }
 
@@ -366,16 +406,129 @@ void cn041_probe_tick(CnSim* sim) {
           (unsigned long long)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_fetchepoch_flat, c * 32u, 32u),
           unsigned(cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_launch_progress, c * 8u, 8u)));
     }
+    // ---- C041 T-11: opt-in issue-resource gate sample --------------------
+    // Context 0's handshake fields are the physical ingress wires while
+    // Context 0 presents (cnpr_t11_offer0) and 0 while it does not; another
+    // Context's presentation is reported the same way under "peer". The gate
+    // state (jitter/lfsr/hold) and the Context 0 fetch bank are the parent's
+    // and the Core's real state on every tick, whichever Context presents.
+    char t11buf[2048];
+    bool t11_denied_pop = false;
+    t11buf[0] = '\0';
+    if (sim->probe.t11) {
+      const uint32_t offer0 = rp->coral_tile_scalar_top__DOT__cnpr_t11_offer0 ? 1u : 0u;
+      const uint32_t peer = rp->coral_tile_scalar_top__DOT__cnpr_t11_offer_peer ? 1u : 0u;
+      const uint32_t kind = ((offer0 | peer) != 0u &&
+                             rp->coral_tile_scalar_top__DOT__cnpr_t11_kind_legal)
+                               ? (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_t11_kind
+                               : 255u;
+      const uint32_t owner_ready = rp->coral_tile_scalar_top__DOT__cnpr_t11_owner_ready;
+      const uint32_t owner_ready_core = rp->coral_tile_scalar_top__DOT__cnpr_t11_owner_ready_core;
+      const uint32_t pop = rp->coral_tile_scalar_top__DOT__cnpr_bank0_pop;
+      const uint32_t bank_valid = rp->coral_tile_scalar_top__DOT__cnpr_bank0_valid;
+      const uint64_t next0 = cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_nextopseq_flat, 0u, 32u);
+      const uint64_t epoch0 = cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_fetchepoch_flat, 0u, 32u);
+      const uint32_t instr = rp->coral_tile_scalar_top__DOT__cnpr_t11_instr;
+      const uint32_t pc = rp->coral_tile_scalar_top__DOT__cnpr_t11_pc;
+      const uint32_t subop = rp->coral_tile_scalar_top__DOT__cnpr_t11_subop;
+      const uint32_t opseq = rp->coral_tile_scalar_top__DOT__cnpr_t11_op_seq;
+      const uint32_t resource_ready = rp->coral_tile_scalar_top__DOT__cnpr_t11_resource_ready;
+      const uint32_t adapter_ready = rp->coral_tile_scalar_top__DOT__cnpr_t11_adapter_ready;
+      const uint32_t issue_ready = rp->coral_tile_scalar_top__DOT__cnpr_t11_issue_ready;
+      const uint32_t accepted = rp->coral_tile_scalar_top__DOT__cnpr_t11_accepted;
+      char fetch[640];
+      char* fp2 = fetch;
+      for (uint32_t l = 0; l < 4; ++l) {
+        fp2 += std::sprintf(fp2, "%s{\"valid\":%u,\"pc\":%llu,\"inst\":%llu}", l ? "," : "",
+            (unsigned)((bank_valid >> l) & 1u),
+            (unsigned long long)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_bank0_pc_flat, l * 32u, 32u),
+            (unsigned long long)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_bank0_inst_flat, l * 32u, 32u));
+      }
+      std::snprintf(t11buf, sizeof(t11buf),
+          ",\"t11\":{\"ctx\":0,\"ctx_generation\":%u,\"seed\":%u,\"cycles\":%u,\"lfsr\":%u,"
+          "\"jitter\":%u,\"deny_run\":%u,\"hold\":%u,\"hold_left\":%llu,\"hold_done\":%u,"
+          "\"ctx0_submit_fires\":%llu,"
+          "\"offer_valid\":%u,\"kind\":%u,\"inst\":%u,\"pc\":%u,\"op_seq\":%llu,\"subop_id\":%u,"
+          "\"resource_ready\":%u,\"adapter_valid\":%u,\"adapter_ready\":%u,\"rsp\":%u,"
+          "\"issue_ready\":%u,\"accepted\":%u,\"fault\":%u,"
+          "\"owner_ready\":[%u,%u,%u,%u],\"owner_ready_core\":[%u,%u,%u,%u],"
+          "\"fetch_epoch\":%llu,\"next_op_seq\":%llu,\"pop\":[%u,%u,%u,%u],\"fetch\":[%s],"
+          "\"peer\":{\"offer_valid\":%u,\"ctx\":%u,\"ctx_generation\":%u,\"kind\":%u,\"inst\":%u,"
+          "\"pc\":%u,\"op_seq\":%llu,\"resource_ready\":%u,\"adapter_ready\":%u,"
+          "\"issue_ready\":%u,\"accepted\":%u}}",
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_ctx0_gen,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_seed,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_cycles,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_lfsr,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_jitter,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_deny_run,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_hold,
+          (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_t11_hold_left,
+          (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_hold_done,
+          (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_t11_submit_fires,
+          offer0, offer0 ? kind : 255u,
+          offer0 ? instr : 0u, offer0 ? pc : 0u,
+          (unsigned long long)(offer0 ? opseq : (uint32_t)next0),
+          offer0 ? subop : 0u,
+          offer0 ? resource_ready : 0u,
+          offer0 ? (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_t11_adapter_valid : 0u,
+          offer0 ? adapter_ready : 0u,
+          offer0 ? (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_t11_rsp : 0u,
+          offer0 ? issue_ready : 0u, offer0 ? accepted : 0u,
+          offer0 ? (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_t11_fault : 0u,
+          owner_ready & 1u, (owner_ready >> 1) & 1u, (owner_ready >> 2) & 1u, (owner_ready >> 3) & 1u,
+          owner_ready_core & 1u, (owner_ready_core >> 1) & 1u, (owner_ready_core >> 2) & 1u,
+          (owner_ready_core >> 3) & 1u,
+          (unsigned long long)epoch0, (unsigned long long)next0,
+          pop & 1u, (pop >> 1) & 1u, (pop >> 2) & 1u, (pop >> 3) & 1u, fetch,
+          peer, peer ? (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_owner_slot : 0u,
+          peer ? (unsigned)rp->coral_tile_scalar_top__DOT__cnpr_t11_owner_gen : 0u,
+          peer ? kind : 255u, peer ? instr : 0u, peer ? pc : 0u,
+          (unsigned long long)(peer ? opseq : 0u),
+          peer ? resource_ready : 0u, peer ? adapter_ready : 0u,
+          peer ? issue_ready : 0u, peer ? accepted : 0u);
+      // a denied Context 0 carrier whose head lane the fetch bank pops anyway
+      t11_denied_pop = (offer0 != 0u && accepted == 0u && (pop & 1u) != 0u);
+    }
+    char bankbuf[448];
+    bankbuf[0] = '\0';
+    if (sim->probe.banked_register) {
+      const auto head = rp->coral_tile_scalar_top__DOT__cnpr_rf_head_valid;
+      const auto pc = rp->coral_tile_scalar_top__DOT__cnpr_rf_head_pc;
+      const auto inst = rp->coral_tile_scalar_top__DOT__cnpr_rf_head_inst;
+      const auto regd = rp->coral_tile_scalar_top__DOT__cnpr_rf_regd;
+      const auto comb = rp->coral_tile_scalar_top__DOT__cnpr_rf_comb;
+      const auto gen = rp->coral_tile_scalar_top__DOT__cnpr_rf_generation;
+      std::snprintf(bankbuf, sizeof(bankbuf),
+          ",\"banked_register\":{\"ctx\":["
+          "{\"ctx_generation\":%u,\"head_valid\":%u,\"head_pc\":%u,\"head_inst\":%u,\"sb_regd\":%u,\"sb_comb\":%u},"
+          "{\"ctx_generation\":%u,\"head_valid\":%u,\"head_pc\":%u,\"head_inst\":%u,\"sb_regd\":%u,\"sb_comb\":%u}]}",
+          unsigned(gen & 65535), unsigned(head & 1), uint32_t(pc), uint32_t(inst), uint32_t(regd), uint32_t(comb),
+          unsigned(gen >> 16), unsigned((head >> 1) & 1), uint32_t(pc >> 32), uint32_t(inst >> 32),
+          uint32_t(regd >> 32), uint32_t(comb >> 32));
+    }
     std::snprintf(line, sizeof(line),
         "{\"edge\":%llu,\"event\":\"issue_edge\",\"issue_ctx\":%u,\"lanes\":[%s],"
         "\"counters\":{\"fetch_stale_rejected\":%u,\"stale_rf_rejected\":%u,"
-        "\"stale_rob_rejected\":%u,\"ctx\":[%s]}}",
+        "\"stale_rob_rejected\":%u,\"ctx\":[%s]}%s%s}",
         (unsigned long long)edge, issue_ctx, lanes,
         (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_fetch_stale_rejected,
         (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_stale_rf_rejected,
         (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_stale_rob_rejected,
-        ctxbuf);
+        ctxbuf, t11buf, bankbuf);
     cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
+    // T-11 only: a popped denied carrier is the non-prefix-dispatch condition;
+    // the Core's own assertion on it fires at the coming edge and may end the
+    // process. The sample is already written: flush the sidecars so the
+    // evidence survives. Nothing is suppressed, no completion is fabricated.
+    if (t11_denied_pop) {
+      std::fprintf(stderr,
+          "cn041 probe: T-11 denied Context 0 helper carrier popped at edge %llu (sample flushed)\n",
+          (unsigned long long)edge);
+      for (FILE* f : {sim->probe.issue, sim->probe.arch, sim->probe.life}) {
+        if (f != nullptr) std::fflush(f);
+      }
+    }
 
     // first issue per context: the first edge a lane actually fires while the
     // scheduler presents that context's bundle.
@@ -410,6 +563,12 @@ void cn041_probe_tick(CnSim* sim) {
 // passing run without evidence.
 bool cn041_probe_open(CnSim* sim) {
   const char* dir = std::getenv("CN041_PROBE_DIR");
+  const char* banked = std::getenv("CN041_BANKED_REGISTER");
+  if (banked != nullptr && *banked != '\0') {
+    if (std::strcmp(banked, "1") != 0 || dir == nullptr || *dir == '\0' ||
+        sim->top->rootp->coral_tile_scalar_top__DOT__cnpr_context_count != 2) return false;
+    sim->probe.banked_register = true;
+  }
   const char* delay = std::getenv("CN041_HOLD_SCALAR_LOAD_CYCLES");
   if (delay != nullptr && *delay != '\0') {
     const char* end = delay + std::strlen(delay);
@@ -419,6 +578,50 @@ bool cn041_probe_open(CnSim* sim) {
         sim->top->rootp->coral_tile_scalar_top__DOT__cnpr_context_count != 2) return false;
     sim->top->t09_hold_load_cycles_i = cycles;
   }
+  const char* store_delay = std::getenv("CN_C041_STORE_DELAY_CYCLES");
+  if (store_delay != nullptr && *store_delay != '\0') {
+    // '0' (or absent) is the combinational passthrough; any other plain
+    // decimal up to the pipeline depth (cnpr_sc_delay_max) is the
+    // store-completion latency in cycles. Anything else fails the session closed.
+    const char* end = store_delay + std::strlen(store_delay);
+    uint32_t cycles = 0;
+    auto parsed = std::from_chars(store_delay, end, cycles);
+    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+        cycles > sim->top->rootp->coral_tile_scalar_top__DOT__cnpr_sc_delay_max) {
+      std::fprintf(stderr, "cn041 probe: invalid CN_C041_STORE_DELAY_CYCLES\n");
+      return false;
+    }
+    sim->top->store_completion_delay_cycles_i = cycles;
+  }
+  // ---- C041 T-11 issue-resource gate: seeded ready jitter + directed hold.
+  // Both variables together enable it (the witness binds the physical
+  // perturbation to the scenario's seed, so a seedless or lengthless request
+  // fails the session closed); it is observable only through the probe
+  // sidecars, so it also requires CN041_PROBE_DIR. Anything but a positive
+  // plain-decimal length and a plain-decimal seed fails the session closed.
+  const char* jitter = std::getenv("CN041_ISSUE_READY_JITTER_CYCLES");
+  const char* seed = std::getenv("CN041_ISSUE_READY_JITTER_SEED");
+  const bool has_jitter = jitter != nullptr && *jitter != '\0';
+  const bool has_seed = seed != nullptr && *seed != '\0';
+  uint32_t jitter_cycles = 0;
+  uint32_t jitter_seed = 0;
+  if (has_jitter != has_seed) {
+    std::fprintf(stderr,
+        "cn041 probe: CN041_ISSUE_READY_JITTER_CYCLES and CN041_ISSUE_READY_JITTER_SEED must be set together\n");
+    return false;
+  }
+  if (has_jitter) {
+    if (!cn041_u32(jitter, jitter_cycles) || jitter_cycles == 0 || !cn041_u32(seed, jitter_seed) ||
+        dir == nullptr || *dir == '\0') {
+      std::fprintf(stderr,
+          "cn041 probe: invalid T-11 jitter configuration (positive decimal length, decimal seed, CN041_PROBE_DIR)\n");
+      return false;
+    }
+    sim->top->t11_issue_ready_jitter_cycles_i = jitter_cycles;
+    sim->top->t11_issue_ready_jitter_seed_i = jitter_seed;
+    sim->probe.t11 = true;
+  }
+
   if (dir == nullptr || dir[0] == '\0') return true;
   auto open_one = [&](const char* name, FILE** out) -> bool {
     char path[4096];

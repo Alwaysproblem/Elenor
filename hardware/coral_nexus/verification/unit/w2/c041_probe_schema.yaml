@@ -81,7 +81,16 @@ schemas:
         retire_edge,
         scalar_load_accepted,
         scalar_head_hold,
+        store_completion_source,
+        store_completion_delivered,
       ]
+    t02: >
+      In the B/B C2 delay case, source samples an actual LSU storeComplete notification;
+      delivered samples that notification at the ROB-side delay output. Both events use
+      the P1 edge and the full ctx_slot, ctx_generation, op_seq, subop_id. Only store
+      notifications are delayed; the LSU consumes its physical response without waiting
+      for delivery to the ROB. Retirements are sampled independently. Matching by PC
+      or inferring delivery from the configured delay is not evidence.
     t09: >
       Opt-in on C2 only. scalar_load_accepted samples the native integer load request handshake.
       scalar_head_hold records every edge from accepting the real LSU completion (stage 1),
@@ -89,12 +98,75 @@ schemas:
       rsp_key and head_key independently encode ctx_slot:8, ctx_generation:16, op_seq:32,
       subop_id:8, most significant field first. head_live is occupancy of partition 0's actual
       ROB, not a wait flag. head_pc/inst/key are its oldest row, independent of the response.
+    banked_register: >
+      CN041_BANKED_REGISTER=1 enables passive C2 measurements at every dense issue_edge.
+      banked_register.ctx is an array in slot order: ctx_generation, head_valid, head_pc,
+      head_inst, sb_regd and sb_comb. The head is lane 0 of the slot's fetch bank BEFORE
+      scheduler arbitration; invalid lanes have no instruction identity. Both scoreboards
+      are that physical BankedRf bank's raw output, not a projection used by a mutant.
+      For an ADDI, bit 5 of sb_comb (which includes same-edge write forwarding) determines
+      local x5 availability. counters.ctx[slot].wait_reason and its following stall_operand
+      increment distinguish an operand stall from an idle, parked or unselected slot.
+    t11: >
+      Opt-in (CN041_ISSUE_READY_JITTER_CYCLES and CN041_ISSUE_READY_JITTER_SEED
+      set together with CN041_PROBE_DIR; absent means no t11 key and an unchanged
+      Tile). The VERILATOR-only issue-resource gate sits between the Core and the
+      C038 scalar_helper_issue adapter for every helper operation of every
+      Context: closed means the adapter sees no valid and the Core sees no ready;
+      the Core's owner-ready hint follows the same bit, so a denied Context is
+      held off its peer and re-offers the same carrier only on passing edges (the
+      first presentation is never suppressed). jitter is the seeded gate bit after
+      the bounded-run rule: lfsr is the 16-bit maximal-length LFSR
+      x^16+x^14+x^13+x^11+1, s0 = seed[15:0]^seed[31:16] or 0xace1 when that is 0,
+      each edge fb = parity(s & 0xb400), s' = ((s << 1) | fb) & 0xffff,
+      jitter = s[0] || deny_run >= 7, so at most 7 edges are denied in a row
+      (deny_run counts the denied edges before this one). hold is Context 0's
+      directed window of exactly cycles edges starting at the first edge Context 0
+      physically offers an event.wait carrier (hold_left is the number of window
+      edges after this one, hold_done rises the edge after the window); its
+      handshake stays closed for the whole window while the hint keeps following
+      the seed bit, so Context 0 re-offers the same carrier on passing edges and
+      is denied each time, and no peer is ever held. With the gate enabled the
+      event.wait hint bit the Core receives (owner_ready_core[1]) is the
+      presentation-independent retry permit ANDed with jitter, not the raw bit:
+      the production bit is the event table's valid-gated wait_ready|wait_reject
+      (high only while a WAIT is presented; a presented legal WAIT is always
+      consumed or rejected in its presentation cycle), which could never rise
+      again once the gate has denied a WAIT. owner_ready[1] stays the raw bit
+      (so resource_ready of a WAIT is 0 on denied edges); the verdict itself
+      comes only from the handshake (rsp). Every other bit:
+      owner_ready_core == owner_ready & jitter.
+      The object is Context 0's view: ctx is 0, the handshake fields
+      (offer_valid through fault) are the physical ingress wires while Context 0
+      offers (offer_valid=1) and 0 otherwise, and another Context's presentation
+      is reported the same way under peer. kind is 0 mfe.submit / 1 event.wait /
+      2 phase.signal / 3 task.ret of the offered instruction, 255 when none.
+      resource_ready is the per-kind accept condition of the offered kind before
+      the gate (the bit the top hands the Core as ownerReady: mfe_desc_ready,
+      wait_ready|wait_reject, the phase probe, ep_stop_ready); adapter_ready is
+      the adapter's own instr_ready_o, 0 on a denied edge because it sees no
+      valid. op_seq is the presented owner op_seq while Context 0 offers, else
+      its provisional head allocation (= next_op_seq). accepted and fault are the
+      Core's own dispatch.io_nexusHelper_accepted / fault. owner_ready and
+      owner_ready_core are the four per-kind bits [mfe.submit, event.wait,
+      phase.signal, task.ret] as computed and as delivered to the Core. fetch is
+      Context 0's fetch bank (PerCtxFetchMux.io.inst(0)(i) valid/pc/inst) on every
+      tick, never overwritten by the peer; pop[i] is that lane's physical
+      dequeue. ctx0_submit_fires counts the Context 0 mfe.submit carriers the Core
+      accepted so far. seed and cycles are the configured values. When a denied
+      Context 0 carrier's head lane pops anyway (the non-prefix-dispatch
+      condition, whose Core assertion ends the process at the coming edge), the
+      sidecars are flushed after that sample so the evidence survives; nothing is
+      suppressed and no completion is fabricated.
     note: >
       issue_edge is dense (one record per probe tick): lanes[] carries the
       dispatch boundary verbatim — valid is the scheduler's offered lane,
-      ready the dispatch acceptance; a valid lane without ready is the
-      withheld suffix of a partial accept, and inst/pc/op_seq are the real
-      bundle bits and retirement-partition allocation sequence as presented.
+      ready the lane's physical acceptance: the selected Context's fetch-bank
+      pop (PerCtxFetchMux.io.inst(issue_ctx)(i).ready) qualified by valid,
+      which is the dispatch acceptance for every offered lane and 0 for a lane
+      that is not offered. A valid lane without ready is the withheld suffix of
+      a partial accept; inst/pc/op_seq are the real bundle bits and
+      retirement-partition allocation sequence as presented.
       issue_ctx is the currently presented context (rr-observe, never
       steering). counters.ctx[] carries the real cumulative per-context stall
       counters (WAIT_EVENT/WAIT_REGION/WAIT_FETCH/WAIT_CSR/WAIT_OPERAND/

@@ -103,6 +103,154 @@ class W2_02_RfBankSpec extends AnyFreeSpec with ChiselSim {
     }
   }
 
+  // C041 banked_register owner unit (consumed by banked_owner_unit.py). The REAL production
+  // Mlu accepts two tagged same-x5 MUL requests from different owners; at the writeback beat
+  // (sampled before the advancing edge) rd.valid, rd index, data and the FULL returned
+  // OwnerTag must equal the accepted request. Exactly one observation line is printed
+  // before any assertion; the owner check is the only BANKED_WRITEBACK_OWNER_MISMATCH.
+  private val OwnerObsPrefix  = "BANKED_OWNER_UNIT_OBS"
+  private val OwnerObsSchema  = "banked_owner_unit_obs/v1"
+  private val OwnerMismatchId = "BANKED_WRITEBACK_OWNER_MISMATCH"
+  private val OwnerObserveId  = "BANKED_WRITEBACK_OBSERVATION"
+  private val OwnerDataId     = "BANKED_WRITEBACK_DATA_MISMATCH"
+
+  case class OwnerVal(slot: BigInt, gen: BigInt, seq: BigInt, sub: BigInt) {
+    def json: String =
+      s"""{"ctx_slot":$slot,"ctx_generation":$gen,"owner_op_seq":$seq,"subop_id":$sub}"""
+    def text: String = s"slot$slot/gen$gen/seq$seq/sub$sub"
+  }
+  case class MluOwnerCase(label: String, lane: Int, rd: Int, rs1: BigInt, rs2: BigInt, owner: OwnerVal) {
+    def expectedData: BigInt = (rs1 * rs2) & BigInt(0xffffffffL)
+  }
+  case class MluOwnerObs(
+    c: MluOwnerCase,
+    accepted: Option[(Int, OwnerVal)],
+    writeback: Option[(Int, BigInt, BigInt, OwnerVal)],
+    extraWritebacks: Int
+  ) {
+    def json: String = {
+      val acc = accepted.map(a => s""""accepted_beat":${a._1},"accepted_owner":${a._2.json}""")
+        .getOrElse(""""accepted_beat":null,"accepted_owner":null""")
+      val wb = writeback.map(w =>
+        s""""wb_beat":${w._1},"wb_rd":${w._2},"wb_data":${w._3},"wb_owner":${w._4.json}"""
+      ).getOrElse(""""wb_beat":null,"wb_rd":null,"wb_data":null,"wb_owner":null""")
+      s"""{"label":"${c.label}","lane":${c.lane},"op":"MUL","rd":${c.rd},"rs1":${c.rs1},""" +
+        s""""rs2":${c.rs2},"expected_data":${c.expectedData},"request_owner":${c.owner.json},""" +
+        s"""$acc,$wb,"extra_writebacks":$extraWritebacks}"""
+    }
+  }
+
+  "Real Mlu returns each accepted same-x5 MUL request OwnerTag at writeback (banked_register owner unit)" in {
+    simulate(new Mlu(makeParams(2))) { dut =>
+      def pokeOwner(o: OwnerTag, v: OwnerVal): Unit = {
+        o.ctx_slot.poke(v.slot.U)
+        o.ctx_generation.poke(v.gen.U)
+        o.owner_op_seq.poke(v.seq.U)
+        o.subop_id.poke(v.sub.U)
+      }
+      def peekOwner(o: OwnerTag): OwnerVal = OwnerVal(
+        o.ctx_slot.peek().litValue,
+        o.ctx_generation.peek().litValue,
+        o.owner_op_seq.peek().litValue,
+        o.subop_id.peek().litValue
+      )
+      def idle(): Unit = {
+        for (i <- 0 until dut.io.req.length) {
+          dut.io.req(i).valid.poke(false.B)
+          dut.io.req(i).bits.addr.poke(0.U)
+          dut.io.req(i).bits.op.poke(MluOp.MUL)
+          pokeOwner(dut.io.reqOwner(i), OwnerVal(0, 0, 0, 0))
+          dut.io.rs1(i).valid.poke(false.B)
+          dut.io.rs1(i).data.poke(0.U)
+          dut.io.rs2(i).valid.poke(false.B)
+          dut.io.rs2(i).data.poke(0.U)
+        }
+        dut.io.rd.ready.poke(true.B)
+      }
+      dut.reset.poke(true.B)
+      idle()
+      dut.clock.step()
+      dut.reset.poke(false.B)
+      dut.clock.step()
+
+      // Matched ctx0 control (zero tag) first, then the Context 1 owner with a nonzero tag;
+      // both write x5 with the same MUL opcode and distinguishable operands/results.
+      val cases = Seq(
+        MluOwnerCase("ctx0_control", 0, 5, BigInt(6), BigInt(7), OwnerVal(0, 0, 0, 0)),
+        MluOwnerCase("ctx1_owner", 1, 5, BigInt(0x1234), BigInt(0x5678), OwnerVal(1, 0x2a5, 0x1f3, 2))
+      )
+      var beat = 0
+      val observed = cases.map { c =>
+        idle()
+        dut.io.req(c.lane).valid.poke(true.B)
+        dut.io.req(c.lane).bits.addr.poke(c.rd.U)
+        dut.io.req(c.lane).bits.op.poke(MluOp.MUL)
+        pokeOwner(dut.io.reqOwner(c.lane), c.owner)
+        dut.io.rs1(c.lane).valid.poke(true.B)
+        dut.io.rs1(c.lane).data.poke(c.rs1.U)
+        dut.io.rs2(c.lane).valid.poke(true.B)
+        dut.io.rs2(c.lane).data.poke(c.rs2.U)
+        var accepted: Option[(Int, OwnerVal)] = None
+        var writeback: Option[(Int, BigInt, BigInt, OwnerVal)] = None
+        var extra = 0
+        var guard = 0
+        while (writeback.isEmpty && guard < 12) {
+          // Pre-edge samples: the request handshake and the writeback port.
+          if (dut.io.rd.valid.peek().litToBoolean) {
+            if (accepted.isEmpty) extra += 1 // a writeback before this request was accepted
+            else
+              writeback = Some(
+                (beat, dut.io.rd.bits.addr.peek().litValue, dut.io.rd.bits.data.peek().litValue,
+                  peekOwner(dut.io.rdOwner))
+              )
+          }
+          val fire = accepted.isEmpty && dut.io.req(c.lane).ready.peek().litToBoolean
+          if (fire) accepted = Some((beat, peekOwner(dut.io.reqOwner(c.lane))))
+          dut.clock.step()
+          beat += 1
+          guard += 1
+          if (fire) dut.io.req(c.lane).valid.poke(false.B)
+        }
+        idle()
+        for (_ <- 0 until 3) {
+          if (dut.io.rd.valid.peek().litToBoolean) extra += 1
+          dut.clock.step()
+          beat += 1
+        }
+        MluOwnerObs(c, accepted, writeback, extra)
+      }
+      println(
+        s"""$OwnerObsPrefix {"schema":"$OwnerObsSchema","spec":"W2_02_RfBankSpec",""" +
+          s""""ops":[${observed.map(_.json).mkString(",")}]}"""
+      )
+      for (o <- observed) {
+        assert(o.accepted.nonEmpty, s"$OwnerObserveId: ${o.c.label} request was never accepted")
+        assert(
+          o.accepted.get._2 == o.c.owner,
+          s"$OwnerObserveId: ${o.c.label} accepted owner ${o.accepted.get._2.text} != driven ${o.c.owner.text}"
+        )
+        assert(o.writeback.nonEmpty, s"$OwnerObserveId: ${o.c.label} produced no rd.valid writeback")
+        assert(o.extraWritebacks == 0, s"$OwnerObserveId: ${o.c.label} extra writebacks ${o.extraWritebacks}")
+        val (_, rd, data, _) = o.writeback.get
+        assert(
+          rd == o.c.rd && data == o.c.expectedData,
+          s"$OwnerDataId: ${o.c.label} rd=$rd data=$data expected rd=${o.c.rd} data=${o.c.expectedData}"
+        )
+      }
+      for (o <- observed) {
+        val expected = o.accepted.get._2
+        val (_, rd, data, owner) = o.writeback.get
+        if (owner != expected) {
+          fail(
+            s"$OwnerMismatchId: op=${o.c.label} lane=${o.c.lane} opcode=MUL rd=$rd data=$data " +
+              s"expected_owner=${expected.text} observed_owner=${owner.text}; " +
+              "Mlu writeback owner differs from the accepted request owner"
+          )
+        }
+      }
+    }
+  }
+
   "BankedRf isolates same-register GPR and scoreboard across Contexts and accepts background writebacks by OwnerTag (STA-02 STA-03 STA-06)" in {
     simulate(new BankedRf(makeParams(2))) { dut =>
       dut.reset.poke(true.B)

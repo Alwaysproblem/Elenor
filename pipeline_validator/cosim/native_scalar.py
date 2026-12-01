@@ -29,10 +29,15 @@ from ..workload_ir import load_workload_ir
 from .abi import CnAbiError
 from .admission import AdmissionTicket
 from .incomplete import write_incomplete
+from .native_banked_register import BANK_FAILURE, BANK_UNPROVEN, check_banked_register
+from .native_flags_clear import FLAGS_FAILURE, check_flags_clear
+from .native_old_fetch import OLD_FETCH_FAILURE, check_old_fetch
+from .native_partial_accept import T11_FAILURE, check_partial_accept
 from .native_retire_head import check_retire_head
 from .native_scalar_capture import AcceptedOwners, register_case_launches
 from .native_scalar_plan import NativeCase, NativePlan, parse_native_plan
 from .native_services import NativeTileServices, ServicePacket
+from .native_store_completion import T02_FAILURE, check_store_completions
 from .program_prepare import load_program_release, prepare_program_release
 from .rtl_backend import RtlTileBackend
 from .run import (
@@ -52,13 +57,31 @@ from .run import (
 )
 from .tile_port import BoundaryMessage
 
+T11_HOLD_CYCLES = 128
+BANKED_PHENOMENON = "same_x5_read_independent"
+BANKED_HOLD_CYCLES = 3000
+FLAGS_PHENOMENON = "flags_clear_final_equals_younger_delta"
+OLD_FETCH_PHENOMENON = "fetch_redirect_old_epoch_rejected"
+
 
 @contextmanager
-def _probe_session(directory: Path, scalar_hold: int = 0):
+def _probe_session(
+  directory: Path,
+  scalar_hold: int = 0,
+  store_delay: int = 0,
+  jitter: int = 0,
+  jitter_seed: int = 0,
+  banked: bool = False,
+):
   directory.mkdir(parents=True, exist_ok=False)
+  # An empty value is the disabled, transparent mode of every optional seam.
   settings = {
     "CN041_PROBE_DIR": str(directory.resolve()),
     "CN041_HOLD_SCALAR_LOAD_CYCLES": str(scalar_hold) if scalar_hold else "",
+    "CN_C041_STORE_DELAY_CYCLES": str(store_delay),
+    "CN041_ISSUE_READY_JITTER_CYCLES": str(jitter) if jitter else "",
+    "CN041_ISSUE_READY_JITTER_SEED": str(jitter_seed) if jitter else "",
+    "CN041_BANKED_REGISTER": "1" if banked else "",
   }
   old = {key: os.environ.get(key) for key in settings}
   os.environ.update(settings)
@@ -209,7 +232,13 @@ def capture_case(
     raise CosimInputError(f"{case.name}: expected standalone group program")
   if {i.name for i in entry.global_inputs} != set(bindings):
     raise CosimInputError(f"{case.name}: control-plane global signature differs from case bindings")
-  if set(case.inject) - {"hold_descriptor_completion", "start_cohort", "hold_scalar_load_cycles"}:
+  if set(case.inject) - {
+    "hold_descriptor_completion",
+    "start_cohort",
+    "hold_scalar_load_cycles",
+    "store_completion_delay_cycles",
+    "issue_ready_jitter_cycles",
+  }:
     raise CosimInputError(f"{case.name}: unsupported native perturbation {list(case.inject)}")
   scalar_hold = case.inject.get("hold_scalar_load_cycles", 0)
   if "hold_scalar_load_cycles" in case.inject and (
@@ -219,11 +248,49 @@ def capture_case(
     or "hold_descriptor_completion" in case.inject
   ):
     raise CosimInputError("invalid scalar load completion hold")
+  store_delay = case.inject.get("store_completion_delay_cycles", 0)
+  if "store_completion_delay_cycles" in case.inject and (
+    type(store_delay) is not int
+    or store_delay != 32
+    or len(case.owners) != 2
+    or {o.ctx_slot for o in case.owners} != {0, 1}
+    or len({o.slot for o in case.owners}) != 1
+    or len(case.inject) != 1
+  ):
+    raise CosimInputError("T02 requires two Contexts running the same image with the 32-edge store delay")
   start_cohort = case.inject.get("start_cohort", False)
   if type(start_cohort) is not bool or (
     start_cohort and len({o.ctx_slot for o in case.owners}) != len(case.owners)
   ):
     raise CosimInputError("start_cohort requires simultaneously runnable, distinct Context slots")
+  jitter = case.inject.get("issue_ready_jitter_cycles", 0)
+  # T-11 is canonical: the sealed image A on Context 0 (C2: image B on Context 1), one bounded
+  # issue-resource hold of exactly T11_HOLD_CYCLES edges seeded by the case seed, and no other
+  # perturbation than the optional simultaneous start of the two Contexts.
+  if "issue_ready_jitter_cycles" in case.inject and (
+    type(jitter) is not int
+    or jitter != T11_HOLD_CYCLES
+    or jitter >= case.max_cycles
+    or set(case.inject) - {"issue_ready_jitter_cycles", "start_cohort"}
+    or ("start_cohort" in case.inject and plan.target != "cs1_c2")
+    or {(o.ctx_slot, o.slot) for o in case.owners}
+    != ({(0, "A")} if plan.target == "cs1_c1" else {(0, "A"), (1, "B")})
+    or any(o.ctx_slot == 0 and o.dispatch_ordinal not in (None, 0) for o in case.owners)
+  ):
+    raise CosimInputError(
+      "T11 requires image A on Context 0 (C2: image B on Context 1), the 128-edge hold and no other "
+      "perturbation than start_cohort"
+    )
+  # The banked-register witness is the canonical A/B hold and nothing else: the same owners, seed,
+  # hold and no other perturbation than the 3000-edge scalar load hold.
+  banked = case.witness.get("phenomena") == [BANKED_PHENOMENON]
+  if banked and (
+    plan.target != "cs1_c2"
+    or scalar_hold != BANKED_HOLD_CYCLES
+    or case.inject != {"hold_scalar_load_cycles": BANKED_HOLD_CYCLES}
+    or {(o.ctx_slot, o.slot) for o in case.owners} != {(0, "A"), (1, "B")}
+  ):
+    raise CosimInputError("banked register requires the canonical C2 A/B 3000-edge scalar hold")
 
   store = ByteStore()
   tracer = C041TraceObserver(
@@ -234,7 +301,7 @@ def capture_case(
     scenario_id=plan.name,
     t_id=case.witness["t_ids"][0],
   )
-  with _probe_session(directory / "rtl", scalar_hold):
+  with _probe_session(directory / "rtl", scalar_hold, store_delay, jitter, case.seed, banked):
     slots = sorted({owner.slot for owner in case.owners})
     port = RtlTileBackend(
       0,
@@ -313,6 +380,9 @@ def capture_case(
     finally:
       # Flush the RTL-side files before reading them. Never clock a model just to read debug state.
       port.close()
+    # Before the report seal: every observed CTRL acceptance must have joined the Arena
+    # generation its own ticket reported; a pending owner is missing evidence, never a pass.
+    accepted.finish()
 
   if window.incomplete is not None:
     write_incomplete(directory, window.incomplete)
@@ -341,11 +411,103 @@ def capture_case(
   if scalar_hold:
     try:
       retire_head = check_retire_head(directory / "rtl/issue_raw.jsonl", scalar_hold, window.retirements)
-      expected_peer = sum(p["retire_records"] for p in case.expect["per_owner"] if p["ctx_slot"] == 1)
-      if not expected_peer or retire_head["peer_retire_count"] != expected_peer:
-        causes.append("T09: peer did not retire its stream while the same scalar ROB head was held")
+      # The banked case reuses the physical held head but not the T-09 peer-count claim.
+      if not banked:
+        expected_peer = sum(p["retire_records"] for p in case.expect["per_owner"] if p["ctx_slot"] == 1)
+        if not expected_peer or retire_head["peer_retire_count"] != expected_peer:
+          causes.append("T09: peer did not retire its stream while the same scalar ROB head was held")
     except (OSError, KeyError, TypeError, ValueError) as exc:
       causes.append(f"invalid T09 witness: {exc}")
+  store_witness = None
+  if store_delay:
+    try:
+      store_witness = check_store_completions(
+        directory / "rtl/issue_raw.jsonl", store_delay, window.retirements
+      )
+      if store_witness["early_retirements"]:
+        causes.append(T02_FAILURE)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      causes.append(f"invalid T02 witness: {exc}")
+  partial_witness = None
+  if jitter:
+    try:
+      # Sealed below with the raw stream digest before run_end; the host grader and the G2 gate
+      # recompute it from the pinned bytes. Untrusted evidence is not a behavioral violation.
+      partial_witness = check_partial_accept(
+        directory / "rtl/issue_raw.jsonl",
+        jitter,
+        window.retirements,
+        posedge_count=window.status["0"]["posedge_count"],
+      )
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      causes.append(f"invalid T11 witness: {exc}")
+    if partial_witness is not None:
+      seed = (partial_witness["jitter"] or {}).get("seed")
+      if seed != case.seed:
+        causes.append(
+          f"T11: the probe attests issue-ready jitter seed {seed}, not the case seed {case.seed}"
+        )
+      if partial_witness["violations"]:
+        causes.append(T11_FAILURE)
+  banked_witness = None
+  if banked:
+    try:
+      if not isinstance(retire_head, dict):
+        raise ValueError("the physical held head was not established")
+      banked_witness = check_banked_register(
+        directory / "rtl/issue_raw.jsonl",
+        window.retirements,
+        retire_head,
+        posedge_count=window.status["0"]["posedge_count"],
+      )
+      outcome = banked_witness["verdict"]
+      if not isinstance(banked_witness.get("issue_sha256"), str):
+        raise ValueError("missing issue stream digest")
+      if outcome == "FALSE_DEPENDENCY":
+        causes.append(BANK_FAILURE)
+      elif outcome == "UNPROVEN":
+        causes.append(BANK_UNPROVEN)
+      elif outcome != "INDEPENDENT":
+        raise ValueError(f"unknown verdict {outcome!r}")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      banked_witness = None
+      causes.append(f"invalid banked_register witness: {exc}")
+  flags_witness = None
+  if FLAGS_PHENOMENON in (case.witness.get("phenomena") or []):
+    try:
+      from hardware.coral_nexus.verification.unit.w2.c041_arch_probe import decode_arch_dump
+
+      owners = []
+      for declared in case.expect["per_owner"]:
+        pkg = release.packages[declared["slot"]]
+        base = pkg.view["image"]["link_layout"]["text_base"]
+        if type(base) is not int or base % 4 or pkg.view["image"].get("entry") != base:
+          raise ValueError(f"slot {declared['slot']} has no trusted text base")
+        owners.append({**declared, "text_base": base, "text": pkg.text})
+      flags_witness = check_flags_clear(
+        window.retirements, decode_arch_dump((directory / "rtl/arch_raw.jsonl").read_bytes()), owners=owners
+      )
+      if flags_witness["verdict"] != "GENUINE":
+        causes.append(FLAGS_FAILURE)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      flags_witness = None
+      causes.append(f"invalid flags_clear witness: {exc}")
+  old_fetch_witness = None
+  if OLD_FETCH_PHENOMENON in (case.witness.get("phenomena") or []):
+    try:
+      owners = []
+      for declared in case.expect["per_owner"]:
+        pkg = release.packages[declared["slot"]]
+        base = pkg.view["image"]["link_layout"]["text_base"]
+        if type(base) is not int or base % 4 or pkg.view["image"].get("entry") != base:
+          raise ValueError(f"slot {declared['slot']} has no trusted text base")
+        owners.append({**declared, "text_base": base, "text": pkg.text})
+      old_fetch_witness = check_old_fetch(window.retirements, owners=owners)
+      if old_fetch_witness["verdict"] != "GENUINE":
+        causes.append(OLD_FETCH_FAILURE)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      old_fetch_witness = None
+      causes.append(f"invalid old_fetch witness: {exc}")
   if hold is not None:
     if "release_edge" not in hold.witness:
       causes.append("requested memory-response hold did not complete")
@@ -492,6 +654,27 @@ def capture_case(
     "fault_ring_writes": group.fault_ring.write_count,
     "failures": causes,
   }
+  if store_delay:
+    report["store_completion"] = store_witness
+    report["issue_raw_sha256"] = (
+      store_witness["issue_sha256"] if store_witness else _sha256_file(directory / "rtl/issue_raw.jsonl")
+    )
+  if jitter:
+    report["partial_accept"] = partial_witness
+    report["issue_raw_sha256"] = (
+      partial_witness["issue_sha256"]
+      if partial_witness
+      else _sha256_file(directory / "rtl/issue_raw.jsonl")
+    )
+  if banked:
+    report["banked_register"] = banked_witness
+    report["issue_raw_sha256"] = (
+      banked_witness["issue_sha256"] if banked_witness else _sha256_file(directory / "rtl/issue_raw.jsonl")
+    )
+  if flags_witness is not None:
+    report["flags_clear"] = flags_witness
+  if old_fetch_witness is not None:
+    report["old_fetch"] = old_fetch_witness
   archive = tracer.finish(
     end=EndBoundary("run_terminal", window.end_cycle - 1),
     window_kind="full",

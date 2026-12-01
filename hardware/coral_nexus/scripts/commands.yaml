@@ -129,8 +129,17 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_build.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c040e_gate_consumer.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c041_native_loop.py
+          - hardware/coral_nexus/verification/unit/w2/test_c041_negative.py
+          - hardware/coral_nexus/verification/unit/w2/test_t11_prefix_unit.py
+          - hardware/coral_nexus/verification/unit/w2/test_banked_owner_unit.py
+          - pipeline_validator/tests/test_native_banked_register.py
+          - hardware/coral_nexus/verification/unit/w2/test_ordered_flags_unit.py
+          - pipeline_validator/tests/test_native_flags_clear.py
+          - pipeline_validator/tests/test_native_scalar_capture.py
+          - pipeline_validator/tests/test_native_partial_accept.py
           - hardware/coral_nexus/verification/unit/w2/test_w2_c041_launch.py
           - pipeline_validator/tests/test_native_retire_head.py
+          - pipeline_validator/tests/test_native_store_completion.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

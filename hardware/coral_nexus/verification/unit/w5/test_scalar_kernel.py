@@ -35,6 +35,9 @@ import scalar_kernel_build as skb  # noqa: E402
 HAVE_TOOLCHAIN = mk.TOOLCHAIN.is_dir()
 BINDING = skb.BINDING
 CONFIG = H / "configs/cs1_c2.yaml"
+FLAGS_BINDING = H / "verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.c2.yaml"
+REDIRECT_BINDING = H / "verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.c2.yaml"
+ISA_BINDING = H / "verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.c2.yaml"
 CLOBBER = ["t0", "t1", "ft0", "ft1"]
 X0, RA, SP, T0, T1, S0, A0 = 0, 1, 2, 5, 6, 8, 10
 FT0, FT1 = 0, 1
@@ -168,6 +171,78 @@ def kernel_copy(tmp_path: Path, **edits: tuple[str, str]) -> Path:
     assert old in text, (name, old)
     path.write_text(text.replace(old, new))
   return kernel_dir
+
+
+def _staged_source(tmp_path: Path, source: Path, name: str) -> Path:
+  """A temporary source directory with the committed link scripts and one named source file."""
+  staged = tmp_path / "staged"
+  staged.mkdir(parents=True)
+  shutil.copyfile(source, staged / name)
+  for slot in ("slot_a.ld", "slot_b.ld"):
+    shutil.copyfile(skb.SOURCE / slot, staged / slot)
+  return staged
+
+
+def test_a_source_override_cannot_relabel_add7_bytes_as_flagclr(tmp_path: Path) -> None:
+  flags_binding = yaml.safe_load(FLAGS_BINDING.read_text())
+  staged = _staged_source(
+    tmp_path, skb.SOURCE / f"{skb.KERNEL}.S", "nativescalar_flags_clear.S"
+  )
+  error = refuse("SOURCE_IDENTITY_MISMATCH", skb.plan, flags_binding, config(), staged)
+  assert "K-SCALAR-FLAGSCLR" in error.detail
+
+
+def test_a_source_override_cannot_relabel_flagclr_bytes_as_add7(tmp_path: Path) -> None:
+  flags_source = skb.KERNEL_SOURCES["nativescalar_flags_clear"]["source"]
+  staged = _staged_source(tmp_path, flags_source, f"{skb.KERNEL}.S")
+  error = refuse("SOURCE_IDENTITY_MISMATCH", skb.plan, binding(), config(), staged)
+  assert "K-SCALAR-ADD7" in error.detail
+
+
+def test_header_preserving_temporary_edits_keep_their_own_identity(tmp_path: Path) -> None:
+  add7 = kernel_copy(
+    tmp_path / "add7",
+    **{f"{skb.KERNEL}.S": ("  lw t0, 0(a0)\n", "  lw t0, 0(a0) # temporary test edit\n")},
+  )
+  assert skb.plan(BINDING, CONFIG, add7)["kernel"]["kernel_id"] == "K-SCALAR-ADD7"
+
+  flags = _staged_source(
+    tmp_path / "flagclr",
+    skb.KERNEL_SOURCES["nativescalar_flags_clear"]["source"],
+    "nativescalar_flags_clear.S",
+  )
+  source = flags / "nativescalar_flags_clear.S"
+  text = source.read_text()
+  assert "  .option norvc" in text
+  source.write_text(text.replace("  .option norvc", "  .option norvc # temporary test edit", 1))
+  flags_binding = yaml.safe_load(FLAGS_BINDING.read_text())
+  assert skb.plan(flags_binding, CONFIG, flags)["kernel"]["kernel_id"] == "K-SCALAR-FLAGSCLR"
+
+
+def test_control_plane_resolves_registered_scalar_sources_and_refuses_unknown() -> None:
+  import package_build
+
+  base_fields, base_text, _ = package_build.control_plane("scalar_ctl_v1")
+  for witness_name in (
+    "nativescalar_flags_clear",
+    "nativescalar_fetch_redirect",
+    "nativescalar_isa_subset",
+  ):
+    fields, text, (_, _, bindings) = package_build.control_plane(witness_name)
+    assert (fields, text) == (base_fields, base_text)
+    assert set(bindings) == {"X", "Y"}
+    assert all(b.size_bytes == 32 for b in bindings.values())
+  with pytest.raises(package_build.BuildError) as caught:
+    package_build.control_plane("unregistered_scalar_kernel")
+  assert caught.value.code == "UNKNOWN_KERNEL"
+
+
+def test_the_production_cli_exposes_no_source_override() -> None:
+  proc = subprocess.run(
+    [sys.executable, str(Path(skb.__file__)), "--help"], capture_output=True, text=True, check=False
+  )
+  assert proc.returncode == 0
+  assert "--source-dir" not in proc.stdout
 
 
 def oversized_frame(doc: dict[str, Any], elements: int, first_bytes: int) -> None:
@@ -542,6 +617,9 @@ def test_the_register_form_of_a_helper_needs_a_statically_known_operand() -> Non
   assert (call["helper"], call["operand"], call["form"]) == ("wait", 0, "csrrw x0,csr,rs1")
   words[WAIT0 + 1] = addi(T1, T1, 1)  # the tracked value is used, not assumed: wait(1) before submit(1)
   refuse("WAIT_WITHOUT_SUBMIT", audited, words)
+  ft6_words = program()
+  ft6_words[WAIT0 : WAIT0 + 1] = [lui(T1, 0), fmv(6, X0), csr(CSRRW, X0, T1, wait)]
+  refuse("OPERAND_NOT_STATIC", audited, ft6_words, clobber=[*CLOBBER, "ft6"])
 
 
 NOT_SCALAR = [
@@ -869,3 +947,337 @@ def test_no_toolchain_is_a_refusal_not_a_fake_measurement(
   monkeypatch.setattr(mk, "TOOLCHAIN", tmp_path / "nowhere")
   refuse("NO_TOOLCHAIN", skb.measure, BINDING, CONFIG, tmp_path / "out")
   assert not (tmp_path / "out" / skb.FREEZE).exists()
+
+
+# ---------------------------------------------------------------------------------------------------
+# C041 v8 witnesses: K-SCALAR-REDIRECT and K-SCALAR-ISA
+# ---------------------------------------------------------------------------------------------------
+def beq(rs1: int, rs2: int, offset: int) -> int:
+  assert offset % 2 == 0 and -4096 <= offset < 4096
+  imm = offset & 0x1FFF
+  b12 = (imm >> 12) & 1
+  b11 = (imm >> 11) & 1
+  b10_5 = (imm >> 5) & 0x3F
+  b4_1 = (imm >> 1) & 0xF
+  return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (b4_1 << 8) | (b11 << 7) | 0x63
+
+
+def lb(rd: int, rs1: int, imm: int) -> int:
+  return _i(0, rd, rs1, imm, 0x03)
+
+
+def lh(rd: int, rs1: int, imm: int) -> int:
+  return _i(1, rd, rs1, imm, 0x03)
+
+
+def fadd_s(rd: int, rs1: int, rs2: int, rm: int = 0) -> int:
+  return (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | 0x53
+
+
+def fdiv_s(rd: int, rs1: int, rs2: int, rm: int = 0) -> int:
+  return (0x0C << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | 0x53
+
+
+def redirect_program(branch_offset: int | None = None) -> list[int]:
+  """A compact two-epilogue single-forward-beq program using the sealed helper sequence."""
+  a = addresses()
+  epilogue = [
+    lui(T0, 0x800),
+    fmv(FT0, T0),
+    fmul(FT1, FT0, FT0),
+    csr(CSRRS, T1, X0, FFLAGS),
+    csr(CSRRW, X0, X0, FFLAGS),
+    csr(CSRRWI, X0, 1, a["mfe_submit"]),
+    csr(CSRRWI, X0, 1, a["wait"]),
+    csr(CSRRWI, X0, 0, a["signal_phase"]),
+    csr(CSRRWI, X0, 1, a["signal_phase"]),
+    csr(CSRRWI, X0, 0, a["task_ret"]),
+  ]
+  fall_through = [lw(T0, A0, 0), addi(T0, T0, 111), sw(T0, A0, OUT), *epilogue]
+  taken = [addi(T0, T0, 7), sw(T0, A0, OUT), *epilogue]
+  actual_offset = 4 * (1 + len(fall_through)) if branch_offset is None else branch_offset
+  prefix = [
+    csr(CSRRWI, X0, 0, a["mfe_submit"]),
+    csr(CSRRWI, X0, 0, a["wait"]),
+    lw(T0, A0, 0),
+    addi(T1, X0, 1),
+    beq(T0, T1, actual_offset),
+  ]
+  return [*prefix, *fall_through, *taken]
+
+
+def test_add7_still_rejects_beq_fadd_and_lb() -> None:
+  for bad_word in (beq(T0, T1, 8), fadd_s(FT1, FT0, FT0), lb(T0, A0, 0), lh(T0, A0, 0)):
+    words = program()
+    words[LUI] = bad_word
+    refuse("INSTRUCTION_NOT_ALLOWED", audited, words)
+
+
+def test_redirect_audit_proves_both_paths_and_rejects_bad_branches() -> None:
+  descriptors, expected = skb.check_binding(binding(), config(), skb.scalar_spec())
+  words = redirect_program()
+  result = skb.audit(
+    packed(words), 0, descriptors, expected, skb.helper_csrs(), CLOBBER, allow_branch=True
+  )
+  assert result["instruction_count"] == len(words)
+  assert result["retire_count"] == 5 + 12
+  cf = result["control_flow"]
+  assert cf["kind"] == "single_forward_beq"
+  assert (cf["branch_offset"], cf["target_offset"]) == (16, 4 * (5 + 13))
+  assert cf["paths"]["taken"]["retire_count"] == 17
+  assert cf["paths"]["not_taken"]["retire_count"] == 18
+
+  # backward branch is rejected
+  backward = redirect_program(branch_offset=-8)
+  refuse(
+    "CONTROL_FLOW_VIOLATION",
+    skb.audit,
+    packed(backward),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+  # zero branches when allow_branch=True is rejected
+  refuse(
+    "CONTROL_FLOW_VIOLATION",
+    skb.audit,
+    packed(program()),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+  # more than one branch in the image is rejected
+  two_branches = redirect_program()
+  two_branches[5] = beq(T0, T1, 8)
+  refuse(
+    "CONTROL_FLOW_VIOLATION",
+    skb.audit,
+    packed(two_branches),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+  # missing task_ret on fall-through path (pop fall-through's task_ret and adjust branch target) is rejected
+  no_fallthrough_ret = redirect_program(branch_offset=4 * 13)
+  del no_fallthrough_ret[5 + 12]  # remove fall-through's task_ret right before target_idx
+  refuse(
+    "RET_MISSING",
+    skb.audit,
+    packed(no_fallthrough_ret),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+  # Frame violation on fall-through path alone is still caught
+  bad_fallthrough = redirect_program()
+  bad_fallthrough[5] = lw(T0, A0, 64)  # out-of-descriptor load on fall-through only
+  refuse(
+    "FRAME_ACCESS_VIOLATION",
+    skb.audit,
+    packed(bad_fallthrough),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+  # clobber union across both paths is enforced
+  extra_fallthrough_clobber = redirect_program()
+  extra_fallthrough_clobber[6] = addi(S0, X0, 7)
+  refuse(
+    "CLOBBER_MISMATCH",
+    skb.audit,
+    packed(extra_fallthrough_clobber),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_branch=True,
+  )
+
+
+def test_isa_subset_audit_tracks_written_output_bytes_and_rejects_uninitialized_subword_loads() -> None:
+  descriptors, expected = skb.check_binding(binding(), config(), skb.scalar_spec())
+  # valid: sw to 1040(a0) initializes [1040, 1044), then lb/lh read from [1040, 1044)
+  valid = program()
+  valid[FIRST_STORE : FIRST_STORE + 1] = [
+    sw(T0, A0, OUT),
+    lb(T1, A0, OUT),
+    lh(T1, A0, OUT + 2),
+    fadd_s(FT1, FT0, FT0),
+    fdiv_s(FT1, FT0, FT0),
+  ]
+  result = skb.audit(
+    packed(valid), 0, descriptors, expected, skb.helper_csrs(), CLOBBER, allow_isa_subset=True
+  )
+  assert "control_flow" not in result
+  assert result["instruction_count"] == len(valid)
+
+  # uninitialized scratch sub-word load from output descriptor before sw is rejected
+  uninit = program()
+  uninit.insert(FIRST_LOAD, lb(T1, A0, OUT + 16))
+  refuse(
+    "FRAME_ACCESS_VIOLATION",
+    skb.audit,
+    packed(uninit),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_isa_subset=True,
+  )
+
+  # misaligned lh from initialized output word is rejected
+  misaligned = program()
+  misaligned[FIRST_STORE : FIRST_STORE + 1] = [sw(T0, A0, OUT), lh(T1, A0, OUT + 1)]
+  refuse(
+    "FRAME_ACCESS_VIOLATION",
+    skb.audit,
+    packed(misaligned),
+    0,
+    descriptors,
+    expected,
+    skb.helper_csrs(),
+    CLOBBER,
+    allow_isa_subset=True,
+  )
+
+  # dynamic rounding mode on fadd.s / fdiv.s is still rejected
+  for dyn_fp in (fadd_s(FT1, FT0, FT0, rm=7), fdiv_s(FT1, FT0, FT0, rm=7)):
+    dyn_words = program()
+    dyn_words[FMUL] = dyn_fp
+    refuse(
+      "FRM_DYN",
+      skb.audit,
+      packed(dyn_words),
+      0,
+      descriptors,
+      expected,
+      skb.helper_csrs(),
+      CLOBBER,
+      allow_isa_subset=True,
+    )
+
+
+@needs_toolchain
+def test_redirect_witness_builds_and_audits_both_paths(tmp_path: Path) -> None:
+  out = tmp_path / "redirect"
+  images = skb.measure(REDIRECT_BINDING, CONFIG, out)
+  freeze = json.loads((out / skb.FREEZE).read_text())
+  assert (freeze["kernel"], freeze["kernel_id"], freeze["kernel_version"]) == (
+    "nativescalar_fetch_redirect",
+    "K-SCALAR-REDIRECT",
+    1,
+  )
+  for record, layout, _ in images:
+    assert (record["instruction_count"], record["retire_count"], layout["text_bytes"]) == (72, 38, 288)
+  cf = freeze["control_flow"]
+  assert cf["kind"] == "single_forward_beq"
+  assert (cf["branch_offset"], cf["target_offset"]) == (0x10, 0x9C)
+  assert cf["paths"]["taken"]["retire_count"] == 38
+  assert cf["paths"]["not_taken"]["retire_count"] == 39
+  assert [(c["helper"], c["operand"]) for c in cf["paths"]["taken"]["helper_sequence"]] == HELPER_CALLS
+  assert [(c["helper"], c["operand"]) for c in cf["paths"]["not_taken"]["helper_sequence"]] == HELPER_CALLS
+  assert freeze["golden"]["operation"] == "x + 7"
+  assert struct.unpack("<8i", (out / skb.GOLDEN["output"]).read_bytes()) == tuple(range(8, 16))
+
+  # source identity check rejects ADD7 bytes staged as nativescalar_fetch_redirect.S
+  staged = _staged_source(
+    tmp_path / "wrong-redirect", skb.SOURCE / f"{skb.KERNEL}.S", "nativescalar_fetch_redirect.S"
+  )
+  refuse("SOURCE_IDENTITY_MISMATCH", skb.plan, REDIRECT_BINDING, CONFIG, staged)
+
+
+@needs_toolchain
+def test_isa_subset_witness_builds_and_publishes_selftest_goldens(tmp_path: Path) -> None:
+  out = tmp_path / "isa"
+  images = skb.measure(ISA_BINDING, CONFIG, out)
+  freeze = json.loads((out / skb.FREEZE).read_text())
+  assert (freeze["kernel"], freeze["kernel_id"], freeze["kernel_version"]) == (
+    "nativescalar_isa_subset",
+    "K-SCALAR-ISA",
+    1,
+  )
+  assert "control_flow" not in freeze
+  for record, layout, _ in images:
+    assert (record["instruction_count"], record["retire_count"], layout["text_bytes"]) == (86, 86, 344)
+  expected_values = (
+    -134217727,
+    2147483647,
+    4,
+    67309077,
+    33408,
+    1065353217,
+    2139095034,
+    4194328,
+  )
+  out_bytes = (out / skb.GOLDEN["output"]).read_bytes()
+  assert struct.unpack("<8i", out_bytes) == expected_values
+  assert freeze["golden"]["output"]["values"] == list(expected_values)
+  assert freeze["golden"]["output"]["sha256"] == (
+    "6ed0ca83839ec1f893279965aba1dbb407eeced6241b7e9851fa008a46103406"
+  )
+
+  # staged ISA source with the initializing sw removed before sub-word loads is refused
+  staged = _staged_source(
+    tmp_path / "uninit-isa",
+    skb.KERNEL_SOURCES["nativescalar_isa_subset"]["source"],
+    "nativescalar_isa_subset.S",
+  )
+  src_file = staged / "nativescalar_isa_subset.S"
+  src_text = src_file.read_text()
+  assert "  sw t0, 1040(a0)\n  lb t1, 1040(a0)" in src_text
+  src_file.write_text(src_text.replace("  sw t0, 1040(a0)\n  lb t1, 1040(a0)", "  lb t1, 1040(a0)", 1))
+  refuse(
+    "FRAME_ACCESS_VIOLATION", skb.measure, ISA_BINDING, CONFIG, tmp_path / "bad-isa", source_dir=staged
+  )
+
+
+@needs_toolchain
+def test_add7_and_flagsclr_freeze_digests_stay_byte_identical(
+  built: dict[str, Any], tmp_path: Path
+) -> None:
+  sys.path.insert(0, str(REPO_ROOT))
+  from pipeline_validator.package.slot_freeze import freeze_digest
+
+  c1_release = yaml.safe_load(
+    (H / "verification/unit/w2/scenarios/nativescalar_c1_release.yaml").read_text()
+  )
+  flags_c2_release = yaml.safe_load(
+    (H / "verification/unit/w2/scenarios/nativescalar_flags_clear_c2_release.yaml").read_text()
+  )
+  add7_c1_out = tmp_path / "add7-c1"
+  skb.measure(
+    H / "verification/unit/w2/nativescalar/bindings/scalar_ctl_v1.c1.yaml",
+    H / "configs/cs1_c1.yaml",
+    add7_c1_out,
+  )
+  add7_c1_freeze = json.loads((add7_c1_out / skb.FREEZE).read_text())
+  assert freeze_digest(add7_c1_freeze) == c1_release["release"]["freeze_sha256"]
+  assert "control_flow" not in built["freeze"]
+
+  flags_c2_out = tmp_path / "flags-c2"
+  skb.measure(FLAGS_BINDING, CONFIG, flags_c2_out)
+  flags_c2_freeze = json.loads((flags_c2_out / skb.FREEZE).read_text())
+  assert freeze_digest(flags_c2_freeze) == flags_c2_release["release"]["freeze_sha256"]
+  assert "control_flow" not in flags_c2_freeze

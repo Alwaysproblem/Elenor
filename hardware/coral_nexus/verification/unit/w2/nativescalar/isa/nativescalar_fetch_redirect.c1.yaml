@@ -1,8 +1,7 @@
 schema: cn_binding/v1
 # C041 witness kernel K-SCALAR-REDIRECT (fetch redirect / old-epoch rejection, T-07) -- C1 target.
 #
-# PROPOSED, NOT SEALABLE TODAY: same status as nativescalar_fetch_redirect.c2.yaml (unregistered
-# kernel id, branch outside the frozen decode subset, linear audit, straight-line oracle check).
+# READY: same registered K-SCALAR-REDIRECT v1 identity/source as nativescalar_fetch_redirect.c2.yaml.
 # This is that file with exactly one difference, target.context_count = 1 for the cs1_c1 config.
 kernel: nativescalar_fetch_redirect
 layout: [A, B]

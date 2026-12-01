@@ -157,6 +157,43 @@ assign cnpr_t09_head_inst = `CN_T09_HEAD.io_dataOut_0_inst;
 assign {cnpr_t09_head_live, cnpr_t09_head_key, cnpr_t09_head_pc, cnpr_t09_head_inst} = '0;
 `endif
 
+// -------------------------------------------------------------------------
+// C041 store-completion latency: the two real transfers of every
+// storeComplete pulse of the Core (both sides of the storeComplete tap: the
+// tap block in the parent and rtl/top/gen_core_store_tap.py).
+//   cnpr_sc_src_*: the LSU's storeComplete at the source edge S.
+//   cnpr_sc_dst_*: the pulse standing at the retirement partition bank's
+//     input (the sink) at its delivered edge S + delay (S when delay is 0).
+// The pulse's identity for evidence is the full owner of the COMPLETED
+// transport response the pulse settles (the request's own echo, which the LSU
+// matches against its record before it emits the pulse); it rides with the
+// pulse through the latency and is read here at the two edges. The parent's
+// C041_SC_ASSERT proofs tie it to the emission's own tag fields.
+// cnpr_sc_delay_max is a build fact (the latency pipeline depth).
+// -------------------------------------------------------------------------
+wire                        cnpr_sc_src_valid /*verilator public_flat*/;
+wire [31:0]                 cnpr_sc_src_slot /*verilator public_flat*/;
+wire [15:0]                 cnpr_sc_src_generation /*verilator public_flat*/;
+wire [31:0]                 cnpr_sc_src_op_seq /*verilator public_flat*/;
+wire [7:0]                  cnpr_sc_src_subop /*verilator public_flat*/;
+wire                        cnpr_sc_dst_valid /*verilator public_flat*/;
+wire [31:0]                 cnpr_sc_dst_slot /*verilator public_flat*/;
+wire [15:0]                 cnpr_sc_dst_generation /*verilator public_flat*/;
+wire [31:0]                 cnpr_sc_dst_op_seq /*verilator public_flat*/;
+wire [7:0]                  cnpr_sc_dst_subop /*verilator public_flat*/;
+wire [31:0]                 cnpr_sc_delay_max /*verilator public_flat*/;
+assign cnpr_sc_src_valid      = core_sc_src_valid;
+assign cnpr_sc_src_slot       = sc_in.echo_slot;
+assign cnpr_sc_src_generation = sc_in.echo_generation;
+assign cnpr_sc_src_op_seq     = sc_in.echo_op_seq;
+assign cnpr_sc_src_subop      = sc_in.echo_subop;
+assign cnpr_sc_dst_valid      = core_sc_sink_valid;
+assign cnpr_sc_dst_slot       = sc_out.echo_slot;
+assign cnpr_sc_dst_generation = sc_out.echo_generation;
+assign cnpr_sc_dst_op_seq     = sc_out.echo_op_seq;
+assign cnpr_sc_dst_subop      = sc_out.echo_subop;
+assign cnpr_sc_delay_max      = SC_DELAY_MAX;
+
 // launch entry facts (real launch_a0 write and entry start pulses).
 // -------------------------------------------------------------------------
 wire [CONTEXT_COUNT-1:0]    cnpr_launch_a0_valid /*verilator public_flat*/;
@@ -215,11 +252,91 @@ assign cnpr_stall_dest_flat    = u_core.io_ctx_perCtxStallCycles_dest_flat;
 assign cnpr_stall_engineq_flat = u_core.io_ctx_perCtxStallCycles_engineQueue_flat;
 
 // -------------------------------------------------------------------------
+// Context 0 fetch bank (PerCtxFetchMux.io.inst(0)(i)): the pre-scheduler
+// payload and its physical dequeue, on every edge. This is what the
+// Scheduler's grant compacts into the dispatch bundle; it is never the
+// peer's, so a held Context 0 stays observable while Context 1 is presented.
+// -------------------------------------------------------------------------
+wire [3:0]   cnpr_bank0_valid /*verilator public_flat*/;
+wire [3:0]   cnpr_bank0_pop /*verilator public_flat*/;
+wire [127:0] cnpr_bank0_pc_flat /*verilator public_flat*/;
+wire [127:0] cnpr_bank0_inst_flat /*verilator public_flat*/;
+assign cnpr_bank0_valid[0] = u_core.u_core.score.fetch.io_inst_0_0_valid;
+assign cnpr_bank0_valid[1] = u_core.u_core.score.fetch.io_inst_0_1_valid;
+assign cnpr_bank0_valid[2] = u_core.u_core.score.fetch.io_inst_0_2_valid;
+assign cnpr_bank0_valid[3] = u_core.u_core.score.fetch.io_inst_0_3_valid;
+assign cnpr_bank0_pop[0] = u_core.u_core.score.fetch.io_inst_0_0_valid &&
+                           u_core.u_core.score.fetch.io_inst_0_0_ready;
+assign cnpr_bank0_pop[1] = u_core.u_core.score.fetch.io_inst_0_1_valid &&
+                           u_core.u_core.score.fetch.io_inst_0_1_ready;
+assign cnpr_bank0_pop[2] = u_core.u_core.score.fetch.io_inst_0_2_valid &&
+                           u_core.u_core.score.fetch.io_inst_0_2_ready;
+assign cnpr_bank0_pop[3] = u_core.u_core.score.fetch.io_inst_0_3_valid &&
+                           u_core.u_core.score.fetch.io_inst_0_3_ready;
+assign cnpr_bank0_pc_flat[0*32 +: 32]   = u_core.u_core.score.fetch.io_inst_0_0_bits_addr;
+assign cnpr_bank0_pc_flat[1*32 +: 32]   = u_core.u_core.score.fetch.io_inst_0_1_bits_addr;
+assign cnpr_bank0_pc_flat[2*32 +: 32]   = u_core.u_core.score.fetch.io_inst_0_2_bits_addr;
+assign cnpr_bank0_pc_flat[3*32 +: 32]   = u_core.u_core.score.fetch.io_inst_0_3_bits_addr;
+assign cnpr_bank0_inst_flat[0*32 +: 32] = u_core.u_core.score.fetch.io_inst_0_0_bits_inst;
+assign cnpr_bank0_inst_flat[1*32 +: 32] = u_core.u_core.score.fetch.io_inst_0_1_bits_inst;
+assign cnpr_bank0_inst_flat[2*32 +: 32] = u_core.u_core.score.fetch.io_inst_0_2_bits_inst;
+assign cnpr_bank0_inst_flat[3*32 +: 32] = u_core.u_core.score.fetch.io_inst_0_3_bits_inst;
+// Context 1's pop exists only in the C2 emission (the C1 emission has no
+// second bank); the dispatch-boundary acceptance of the selected Context.
+wire [3:0] cnpr_bank1_pop;
+`ifndef NEXUS_CORE_C1
+assign cnpr_bank1_pop[0] = u_core.u_core.score.fetch.io_inst_1_0_valid &&
+                           u_core.u_core.score.fetch.io_inst_1_0_ready;
+assign cnpr_bank1_pop[1] = u_core.u_core.score.fetch.io_inst_1_1_valid &&
+                           u_core.u_core.score.fetch.io_inst_1_1_ready;
+assign cnpr_bank1_pop[2] = u_core.u_core.score.fetch.io_inst_1_2_valid &&
+                           u_core.u_core.score.fetch.io_inst_1_2_ready;
+assign cnpr_bank1_pop[3] = u_core.u_core.score.fetch.io_inst_1_3_valid &&
+                           u_core.u_core.score.fetch.io_inst_1_3_ready;
+`else
+assign cnpr_bank1_pop = '0;
+`endif
+wire [3:0] cnpr_disp_pop_sel = cnpr_core_issue_ctx ? cnpr_bank1_pop : cnpr_bank0_pop;
+
+// C2-only pre-arbitration heads and the two physical, unmerged GPR scoreboards.
+// No port drives Core state. The host refuses this observation on C1.
+wire [1:0]  cnpr_rf_head_valid /*verilator public_flat*/;
+wire [63:0] cnpr_rf_head_pc /*verilator public_flat*/;
+wire [63:0] cnpr_rf_head_inst /*verilator public_flat*/;
+wire [63:0] cnpr_rf_regd /*verilator public_flat*/;
+wire [63:0] cnpr_rf_comb /*verilator public_flat*/;
+wire [31:0] cnpr_rf_generation /*verilator public_flat*/;
+`ifndef NEXUS_CORE_C1
+assign cnpr_rf_head_valid = {u_core.u_core.score.fetch.io_inst_1_0_valid, cnpr_bank0_valid[0]};
+assign cnpr_rf_head_pc = {u_core.u_core.score.fetch.io_inst_1_0_bits_addr, cnpr_bank0_pc_flat[31:0]};
+assign cnpr_rf_head_inst = {u_core.u_core.score.fetch.io_inst_1_0_bits_inst, cnpr_bank0_inst_flat[31:0]};
+assign cnpr_rf_regd = {u_core.u_core.score.regfile.io_perCtxScoreboardRegd_1,
+                       u_core.u_core.score.regfile.io_perCtxScoreboardRegd_0};
+assign cnpr_rf_comb = {u_core.u_core.score.regfile.io_perCtxScoreboardComb_1,
+                       u_core.u_core.score.regfile.io_perCtxScoreboardComb_0};
+assign cnpr_rf_generation = core_per_ctx_gen;
+`else
+assign {cnpr_rf_head_valid, cnpr_rf_head_pc, cnpr_rf_head_inst,
+        cnpr_rf_regd, cnpr_rf_comb, cnpr_rf_generation} = '0;
+`endif
+
+// -------------------------------------------------------------------------
 // dispatch acceptance boundary (4 shared lanes): presentation and acceptance
 // are separate real signals — io_inst_N_valid is the scheduler's offered
-// lane, io_inst_N_ready the dispatch acceptance; a valid lane without ready
-// is the withheld suffix of a partial accept. io_dispatchOpSeq_N is the
-// real lane allocation op_seq as presented to the retirement partition.
+// lane; a valid lane without ready is the withheld suffix of a partial
+// accept. io_dispatchOpSeq_N is the real lane allocation op_seq as presented
+// to the retirement partition.
+//
+// Lane acceptance (ready) is the selected Context's PHYSICAL fetch-bank pop
+// (PerCtxFetchMux.io.inst(issue_ctx)(i).ready) qualified by the offered
+// valid. DispatchV2's own io_inst_N_ready output is not a stable hierarchy:
+// an emission whose lane ready is constant (the C028 0302 non-prefix mutant)
+// carries no such port. For every offered lane the two are the same edge by
+// construction — Scheduler.io.fetch(c)(i).ready := io.selOH(c) && (selCancelled
+// || io.instOut(i).ready) and a cancelled selection offers no valid lane —
+// so valid-lane bytes are unchanged, a suffix lane an emission pops without
+// dispatching shows valid=1, ready=1, and a lane that is not offered reports
+// 0. Nothing here is inferred.
 // -------------------------------------------------------------------------
 wire [3:0]    cnpr_disp_valid /*verilator public_flat*/;
 wire [3:0]    cnpr_disp_ready /*verilator public_flat*/;
@@ -230,10 +347,7 @@ assign cnpr_disp_valid[0]  = u_core.u_core.score.dispatch.io_inst_0_valid;
 assign cnpr_disp_valid[1]  = u_core.u_core.score.dispatch.io_inst_1_valid;
 assign cnpr_disp_valid[2]  = u_core.u_core.score.dispatch.io_inst_2_valid;
 assign cnpr_disp_valid[3]  = u_core.u_core.score.dispatch.io_inst_3_valid;
-assign cnpr_disp_ready[0]  = u_core.u_core.score.dispatch.io_inst_0_ready;
-assign cnpr_disp_ready[1]  = u_core.u_core.score.dispatch.io_inst_1_ready;
-assign cnpr_disp_ready[2]  = u_core.u_core.score.dispatch.io_inst_2_ready;
-assign cnpr_disp_ready[3]  = u_core.u_core.score.dispatch.io_inst_3_ready;
+assign cnpr_disp_ready     = cnpr_disp_valid & cnpr_disp_pop_sel;
 assign cnpr_disp_pc_flat[0*32 +: 32]   = u_core.u_core.score.dispatch.io_inst_0_bits_addr;
 assign cnpr_disp_pc_flat[1*32 +: 32]   = u_core.u_core.score.dispatch.io_inst_1_bits_addr;
 assign cnpr_disp_pc_flat[2*32 +: 32]   = u_core.u_core.score.dispatch.io_inst_2_bits_addr;
@@ -246,6 +360,79 @@ assign cnpr_disp_opseq_flat[0*32 +: 32] = u_core.u_core.score.retirement_buffer.
 assign cnpr_disp_opseq_flat[1*32 +: 32] = u_core.u_core.score.retirement_buffer.partitions_0.io_dispatchOpSeq_1;
 assign cnpr_disp_opseq_flat[2*32 +: 32] = u_core.u_core.score.retirement_buffer.partitions_0.io_dispatchOpSeq_2;
 assign cnpr_disp_opseq_flat[3*32 +: 32] = u_core.u_core.score.retirement_buffer.partitions_0.io_dispatchOpSeq_3;
+
+// -------------------------------------------------------------------------
+// C041 T-11: the issue-resource gate state and the physical handshake at the
+// scalar_helper_issue ingress. The gate itself is the parent's VERILATOR-only
+// test logic (t11_*); everything here is that logic's real nets and the real
+// Core/adapter wires. The C++ probe attributes them to the offering Context:
+// cnpr_t11_offer0 is a Context 0 presentation, cnpr_t11_offer_peer another
+// Context's (never in the C1 emission, whose only owner slot is 0).
+// cnpr_t11_resource_ready is the per-kind accept condition of the PRESENTED
+// instruction's kind (the bit the top hands the Core as ownerReady), i.e. the
+// resource's readiness before the gate; cnpr_t11_adapter_ready is what the
+// adapter itself outputs, which is 0 on a denied edge because it sees no
+// valid. cnpr_t11_hold_left counts the window edges after this one and is
+// read combinationally so the trigger edge already reports cycles-1.
+// -------------------------------------------------------------------------
+wire        cnpr_t11_jitter /*verilator public_flat*/;
+wire        cnpr_t11_hold /*verilator public_flat*/;
+wire        cnpr_t11_hold_done /*verilator public_flat*/;
+wire [15:0] cnpr_t11_lfsr /*verilator public_flat*/;
+wire [3:0]  cnpr_t11_deny_run /*verilator public_flat*/;
+wire [31:0] cnpr_t11_hold_left /*verilator public_flat*/;
+wire [31:0] cnpr_t11_cycles /*verilator public_flat*/;
+wire [31:0] cnpr_t11_seed /*verilator public_flat*/;
+wire [31:0] cnpr_t11_submit_fires /*verilator public_flat*/;
+wire        cnpr_t11_offer0 /*verilator public_flat*/;
+wire        cnpr_t11_offer_peer /*verilator public_flat*/;
+wire [1:0]  cnpr_t11_kind /*verilator public_flat*/;
+wire        cnpr_t11_kind_legal /*verilator public_flat*/;
+wire [31:0] cnpr_t11_instr /*verilator public_flat*/;
+wire [31:0] cnpr_t11_op_seq /*verilator public_flat*/;
+wire [31:0] cnpr_t11_pc /*verilator public_flat*/;
+wire [7:0]  cnpr_t11_subop /*verilator public_flat*/;
+wire [15:0] cnpr_t11_owner_gen /*verilator public_flat*/;
+wire [15:0] cnpr_t11_ctx0_gen /*verilator public_flat*/;
+wire        cnpr_t11_resource_ready /*verilator public_flat*/;
+wire        cnpr_t11_adapter_valid /*verilator public_flat*/;
+wire        cnpr_t11_adapter_ready /*verilator public_flat*/;
+wire [2:0]  cnpr_t11_rsp /*verilator public_flat*/;
+wire        cnpr_t11_issue_ready /*verilator public_flat*/;
+wire        cnpr_t11_accepted /*verilator public_flat*/;
+wire        cnpr_t11_fault /*verilator public_flat*/;
+wire [3:0]  cnpr_t11_owner_ready /*verilator public_flat*/;
+wire [3:0]  cnpr_t11_owner_ready_core /*verilator public_flat*/;
+wire [7:0]  cnpr_t11_owner_slot /*verilator public_flat*/;
+assign cnpr_t11_jitter        = t11_pass;
+assign cnpr_t11_hold          = t11_hold_window;
+assign cnpr_t11_hold_done     = t11_hold_done;
+assign cnpr_t11_lfsr          = t11_state;
+assign cnpr_t11_deny_run      = t11_deny_run;
+assign cnpr_t11_hold_left     = t11_trig ? t11_issue_ready_jitter_cycles_i - 32'd1 : t11_hold_left;
+assign cnpr_t11_cycles        = t11_issue_ready_jitter_cycles_i;
+assign cnpr_t11_seed          = t11_issue_ready_jitter_seed_i;
+assign cnpr_t11_submit_fires  = t11_submit_fires;
+assign cnpr_t11_offer0        = t11_offer0;
+assign cnpr_t11_offer_peer    = nx_issue_valid && nx_owner_ctx_slot;
+assign cnpr_t11_kind          = t11_kind;
+assign cnpr_t11_kind_legal    = t11_kind_legal;
+assign cnpr_t11_instr         = nx_instr;
+assign cnpr_t11_op_seq        = nx_owner_op_seq;
+assign cnpr_t11_pc            = cnpr_disp_pc_flat[0*32 +: 32];
+assign cnpr_t11_subop         = nx_owner_subop;
+assign cnpr_t11_owner_gen     = nx_owner_ctx_gen;
+assign cnpr_t11_owner_slot    = {7'd0, nx_owner_ctx_slot};
+assign cnpr_t11_ctx0_gen      = core_per_ctx_gen[0*16 +: 16];
+assign cnpr_t11_resource_ready = nx_owner_ready_phys[t11_kind];
+assign cnpr_t11_adapter_valid  = hx_adp_valid;
+assign cnpr_t11_adapter_ready  = hx_adp_ready;
+assign cnpr_t11_rsp            = nx_rsp;
+assign cnpr_t11_issue_ready    = nx_issue_ready;
+assign cnpr_t11_accepted       = t11_core_accepted;
+assign cnpr_t11_fault          = u_core.u_core.score.dispatch.io_nexusHelper_fault;
+assign cnpr_t11_owner_ready      = nx_owner_ready_phys;
+assign cnpr_t11_owner_ready_core = nx_owner_ready;
 
 // -------------------------------------------------------------------------
 // architectural register storage, context bank 0 (always present).

@@ -1,0 +1,57 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala b/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
+--- a/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
++++ b/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
+@@ -410,6 +410,53 @@ class PerCtxFetchMux(p: Parameters, val maxOutstanding: Int) extends Module {
+     }
+     buf.io.out.drop(p.instructionLanes).foreach(_.ready := false.B)
+ 
++    // W2 T-11 COMPANION NEGATIVE MUTANT SITE (0302b held-suffix deformation).
++    // Fault injection on the fetch-bank consumer path, Context 0 only. After its FIRST
++    // real partial accept (head lane accepted while younger valid lanes stay withheld),
++    // the compaction re-registration of the LAST valid withheld ADDI drops instruction
++    // bit 20 from the FOLLOWING edge on, until that lane is dispatched or the buffer
++    // flushes. valid / ready / pc are untouched, so the prefix handshake, the hold and
++    // the release stay genuine: only the withheld instruction changes, and it stays
++    // changed through dispatch and retirement. The latch is registered, so the
++    // partial-accept beat itself presents the unchanged bundle; the peer's bank is
++    // never touched.
++    if (c == 0) {
++      val deformArmed = RegInit(true.B) // one shot: the first real partial accept
++      val deformValid = RegInit(false.B)
++      val deformAddr  = RegInit(0.U(p.programCounterBits.W))
++      val deformInst  = RegInit(0.U(p.instructionBits.W))
++      val deformHit = VecInit.tabulate(p.instructionLanes) { i =>
++        val lane = buf.io.out(i)
++        deformValid && lane.valid && (lane.bits.addr === deformAddr) && (lane.bits.inst === deformInst)
++      }
++      for (i <- 0 until p.instructionLanes) {
++        when(deformHit(i)) {
++          io.inst(c)(i).bits.inst := buf.io.out(i).bits.inst & ~(1 << 20).U(p.instructionBits.W)
++        }
++      }
++
++      val laneFire = VecInit.tabulate(p.instructionLanes)(i => io.inst(c)(i).fire)
++      val laneHeld = VecInit.tabulate(p.instructionLanes)(i => io.inst(c)(i).valid && !io.inst(c)(i).ready)
++      val heldAddi = VecInit.tabulate(p.instructionLanes) { i =>
++        val inst = buf.io.out(i).bits.inst
++        laneHeld(i) && (inst(6, 0) === "b0010011".U) && (inst(14, 12) === 0.U)
++      }
++      val partialAccept = !invalidate && laneFire(0) && laneHeld.asUInt.orR
++      val lastHeldAddi  = PriorityMux(heldAddi.reverse, buf.io.out.take(p.instructionLanes).reverse.map(_.bits))
++      val deformFire = VecInit.tabulate(p.instructionLanes)(i => deformHit(i) && laneFire(i)).asUInt.orR
++
++      when(deformValid) {
++        when(invalidate || deformFire) {
++          deformValid := false.B
++        }
++      }.elsewhen(deformArmed && partialAccept && heldAddi.asUInt.orR) {
++        deformValid := true.B
++        deformArmed := false.B
++        deformAddr  := lastHeldAddi.addr
++        deformInst  := lastHeldAddi.inst
++      }
++    }
++
+     val head       = entries(c)(headPtr(c))
+     val headFilled = qLen(c) =/= 0.U && head.respValid
+ 

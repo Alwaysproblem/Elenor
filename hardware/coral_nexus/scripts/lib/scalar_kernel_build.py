@@ -44,6 +44,7 @@ import re
 import shutil
 import struct
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +75,60 @@ MABI = "ilp32"
 IMAGE = f"{KERNEL}.elf"
 FREEZE = "slot_freeze.json"
 GOLDEN = {"input": "golden_input.bin", "output": "golden_output.bin"}
+# A kernel identity selects exactly one committed source and one committed pair of link scripts. The key
+# is the binding's `kernel` (the source stem), never a kernel_id alone: an id cannot choose bytes, so a
+# binding can never borrow another kernel's image. The registry grows only with an authorized G1 reopen.
+KERNEL_SOURCES: dict[str, dict[str, Any]] = {
+  KERNEL: {
+    "kernel_id": KERNEL_ID,
+    "kernel_version": KERNEL_VERSION,
+    "source": SOURCE / f"{KERNEL}.S",
+    "link_scripts": SOURCE,
+    "control_plane": KERNEL,
+    "retire_count": 36,  # 144 B of straight-line text, one retirement per word
+    "source_header": "/* K-SCALAR-ADD7 / scalar_ctl_v1:",
+  },
+  "nativescalar_flags_clear": {
+    "kernel_id": "K-SCALAR-FLAGSCLR",
+    "kernel_version": 1,
+    "source": H / "verification/unit/w2/nativescalar/isa/nativescalar_flags_clear.S",
+    "link_scripts": SOURCE,
+    "control_plane": KERNEL,
+    "retire_count": 41,  # 164 B: the ADD7 data path plus the older/clear/younger fflags section
+    "source_header": "/* K-SCALAR-FLAGSCLR / nativescalar_flags_clear:",
+  },
+  "nativescalar_fetch_redirect": {
+    "kernel_id": "K-SCALAR-REDIRECT",
+    "kernel_version": 1,
+    "source": H / "verification/unit/w2/nativescalar/isa/nativescalar_fetch_redirect.S",
+    "link_scripts": SOURCE,
+    "control_plane": KERNEL,
+    "retire_count": 38,
+    "control_flow": "single_forward_beq",
+    "source_header": "/* K-SCALAR-REDIRECT / nativescalar_fetch_redirect:",
+  },
+  "nativescalar_isa_subset": {
+    "kernel_id": "K-SCALAR-ISA",
+    "kernel_version": 1,
+    "source": H / "verification/unit/w2/nativescalar/isa/nativescalar_isa_subset.S",
+    "link_scripts": SOURCE,
+    "control_plane": KERNEL,
+    "retire_count": 86,
+    "isa_subset": True,
+    "source_header": "/* K-SCALAR-ISA / nativescalar_isa_subset:",
+  },
+}
 ELEMENTS = 8  # the frozen golden case of the card: 8 x i32 in, x + 7 out
+ISA_GOLDEN_VALUES = (
+  -134217727,
+  2147483647,
+  4,
+  67309077,
+  33408,
+  1065353217,
+  2139095034,
+  4194328,
+)
 DIRECTIONS = ("l2_to_frame", "frame_to_l2")
 DESCRIPTOR_FIELDS = ("index", "direction", "handle", "bytes", "slot_offset", "frame_offset")
 DATA_SECTIONS = (".data", ".sdata", ".rodata", ".srodata", ".bss", ".sbss", ".stack")
@@ -109,6 +163,32 @@ _F_NAMES = (
   "fs2 fs3 fs4 fs5 fs6 fs7 fs8 fs9 fs10 fs11 ft8 ft9 ft10 ft11"
 ).split()
 _CSR_FORMS = {1: "csrrw", 2: "csrrs", 3: "csrrc", 5: "csrrwi", 6: "csrrsi", 7: "csrrci"}
+_OP_R_FORMS = {
+  (0, 0): "add",
+  (2, 0): "slt",
+  (3, 0): "sltu",
+  (4, 0): "xor",
+  (6, 0): "or",
+  (2, 1): "mulhsu",
+  (4, 1): "div",
+  (7, 1): "remu",
+}
+_SUBWORD_LOAD_FORMS = {
+  0: ("lb", 1),
+  1: ("lh", 2),
+  4: ("lbu", 1),
+  5: ("lhu", 2),
+}
+_ZBB_UNARY_FORMS = {
+  (1, 0x30, 0): "clz",
+  (1, 0x30, 1): "ctz",
+  (1, 0x30, 2): "cpop",
+  (5, 0x34, 0x18): "rev8",
+}
+_FP_ARITH_FORMS = {
+  0x00: "fadd.s",
+  0x0C: "fdiv.s",
+}
 _RE_CSR_DEFINE = re.compile(r"^#define (CN_CSR_NEXUS_[A-Z0-9_]+) (0x[0-9a-f]{3})$", re.M)
 _RE_REGION = re.compile(
   r"\b(ITCM|DTCM)\s*\([^)]*\)\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+)\s*,\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+)"
@@ -151,6 +231,38 @@ def _doc(value: Any, what: str) -> dict[str, Any]:
   if not isinstance(doc, dict):
     raise MeasureError(f"BAD_{what.upper()}", f"{value}: not a mapping")
   return doc
+
+
+def kernel_spec(binding: dict[str, Any]) -> dict[str, Any]:
+  """The registered source of the identity this binding states, or a refusal.
+
+  ``binding["kernel"]`` selects the source registry entry and ``manifest_kernel`` must state exactly that
+  entry's id and version. A relabel (one kernel's bytes under the other's id) is therefore not expressible:
+  the id does not choose the bytes, and the source stem never borrows another kernel's identity.
+  """
+  name = binding.get("kernel")
+  entry = KERNEL_SOURCES.get(name) if isinstance(name, str) else None
+  if entry is None:
+    raise MeasureError(
+      "BAD_BINDING",
+      f"kernel {name!r} is not a registered scalar kernel source "
+      f"(registered: {sorted(KERNEL_SOURCES)})",
+    )
+  manifest = binding.get("manifest_kernel")
+  stated = (
+    (manifest.get("kernel_id"), manifest.get("kernel_version")) if isinstance(manifest, dict) else None
+  )
+  registered = (entry["kernel_id"], entry["kernel_version"])
+  if stated != registered:
+    raise MeasureError(
+      "BAD_BINDING",
+      f"{name}: binding identity {stated!r} != the registered source identity {registered!r}",
+    )
+  if entry["source"].stem != name:
+    raise MeasureError(
+      "BAD_BINDING", f"{entry['source']}: source stem does not match the binding kernel {name!r}"
+    )
+  return {"name": name, **entry}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -276,15 +388,14 @@ def check_binding(
   Only what the link and the audit consume is checked here. The sealed contract is validated again by
   ``cn package`` (binding_ir) when each package is sealed.
   """
+  kernel = kernel_spec(binding)
   entry = binding.get("manifest_kernel")
-  if binding.get("kernel") != KERNEL or not isinstance(entry, dict):
-    raise MeasureError("BAD_BINDING", f"kernel must be {KERNEL} with a manifest_kernel entry")
+  if not isinstance(entry, dict):
+    raise MeasureError("BAD_BINDING", f"{kernel['name']}: a manifest_kernel entry is required")
   if binding.get("layout") != spec["linked_slot"]["slot_names"]:
     raise MeasureError("BAD_LAYOUT", f"layout must be exactly {spec['linked_slot']['slot_names']}")
-  if (entry.get("kernel_id"), entry.get("kernel_version")) != (KERNEL_ID, KERNEL_VERSION):
-    raise MeasureError("BAD_BINDING", f"the sealed kernel is {KERNEL_ID} v{KERNEL_VERSION}")
   if entry.get("scratch") != []:
-    raise MeasureError("BAD_BINDING", f"{KERNEL_ID} owns no scratch")
+    raise MeasureError("BAD_BINDING", f"{kernel['kernel_id']} owns no scratch")
   target = binding.get("target")
   if not isinstance(target, dict) or target.get("context_count") != config["constraints"]["context_count"]:
     raise MeasureError("TARGET_MISMATCH", "the binding's context_count differs from the config")
@@ -446,6 +557,20 @@ def _literal_values(literal: str) -> set[int]:
   return values
 
 
+def check_source_identity(text: str, kernel: dict[str, Any], path: Path) -> None:
+  """The staged source must carry the registered kernel's own header, never another kernel's bytes.
+
+  A temporary edit for a refusal test keeps this header; a whole-file swap (ADD7 bytes named as the
+  FLAGSCLR source, or the reverse) cannot pass, even when ``source_dir`` names a writable copy.
+  """
+  if not text.lstrip().startswith(kernel["source_header"]):
+    raise MeasureError(
+      "SOURCE_IDENTITY_MISMATCH",
+      f"{path}: does not start with {kernel['source_header']!r}, the registered source of "
+      f"{kernel['kernel_id']} v{kernel['kernel_version']}",
+    )
+
+
 def check_source(text: str, nexus: dict[int, str], path: Path) -> None:
   """A helper CSR must not be named by a direct numeric literal in the kernel source.
 
@@ -475,18 +600,27 @@ def plan(binding: Any, config: Any, source_dir: Any = None) -> dict[str, Any]:
   """Validate every static input and derive the slot table. No toolchain is needed for this step."""
   binding, config = _doc(binding, "binding"), _doc(config, "config")
   spec = scalar_spec()
+  kernel = kernel_spec(binding)
   csrs = helper_csrs()
   slots = slot_table(config, spec)
   descriptors, expected = check_binding(binding, config, spec)
   frame_bytes = max(desc["frame_offset"] + desc["bytes"] for desc in descriptors)
   banks = bank_proof(config, frame_bytes)
-  source = SOURCE if source_dir is None else Path(source_dir)
-  kernel_source = source / f"{KERNEL}.S"
+  if source_dir is None:
+    source = kernel["source"].parent
+    kernel_source = kernel["source"]
+    link_scripts = kernel["link_scripts"]
+  else:
+    source = Path(source_dir)
+    kernel_source = source / kernel["source"].name
+    link_scripts = source
   if not kernel_source.is_file():
     raise MeasureError("SOURCE_MISSING", f"{kernel_source}: the kernel source")
-  check_source(kernel_source.read_text(), csrs["nexus"], kernel_source)
+  source_text = kernel_source.read_text()
+  check_source_identity(source_text, kernel, kernel_source)
+  check_source(source_text, csrs["nexus"], kernel_source)
   for slot in slots:
-    script = source / f"slot_{slot['name'].lower()}.ld"
+    script = link_scripts / f"slot_{slot['name'].lower()}.ld"
     if not script.is_file():
       raise MeasureError("LINK_SCRIPT_MISSING", f"{script}: slot {slot['name']} has no link script")
     check_link_script(script.read_text(), slot, script)
@@ -494,6 +628,7 @@ def plan(binding: Any, config: Any, source_dir: Any = None) -> dict[str, Any]:
     "binding": binding,
     "config": config,
     "spec": spec,
+    "kernel": kernel,
     "csrs": csrs,
     "slots": slots,
     "descriptors": descriptors,
@@ -501,6 +636,8 @@ def plan(binding: Any, config: Any, source_dir: Any = None) -> dict[str, Any]:
     "frame_bytes": frame_bytes,
     "banks": banks,
     "source": source,
+    "source_file": kernel_source,
+    "link_scripts": link_scripts,
   }
 
 
@@ -515,12 +652,14 @@ def section_table(readelf_sw: str) -> dict[str, dict[str, int]]:
   }
 
 
-def text_bytes_of(table: dict[str, dict[str, int]], slot: dict[str, Any], where: str) -> int:
+def text_bytes_of(
+  table: dict[str, dict[str, int]], slot: dict[str, Any], where: str, kernel_id: str = KERNEL_ID
+) -> int:
   """The real text size of an object or image, refused when it carries undeclared bytes or overflows."""
   undeclared = sorted(name for name, section in table.items() if name in DATA_SECTIONS and section["size"])
   if undeclared:
     raise MeasureError(
-      "UNDECLARED_DATA", f"{where}: {undeclared} carry bytes; {KERNEL_ID} owns no static data"
+      "UNDECLARED_DATA", f"{where}: {undeclared} carry bytes; {kernel_id} owns no static data"
     )
   text = sum(section["size"] for name, section in table.items() if name.startswith(".text"))
   if text > slot["text_bytes_per_slot"]:
@@ -532,20 +671,34 @@ def text_bytes_of(table: dict[str, dict[str, int]], slot: dict[str, Any], where:
   return text
 
 
-def _build_slot(slot: dict[str, Any], source: Path, out: Path) -> tuple[Path, str, str]:
+def _build_slot(
+  slot: dict[str, Any],
+  source: Path,
+  out: Path,
+  *,
+  source_file: Path | None = None,
+  link_scripts: Path | None = None,
+  image: str = IMAGE,
+  kernel_id: str = KERNEL_ID,
+) -> tuple[Path, str, str]:
   """Assemble and link one slot with the pinned toolchain.
 
   Every tool runs inside the slot's build directory on relative names, so nothing about the build
   directory can reach the image bytes. Returns the ELF path and the two ``readelf -SW`` reports
-  (object, linked image).
+  (object, linked image). ``source_file``/``link_scripts`` are the authentic committed inputs selected by
+  ``kernel_spec``; a call without them keeps the sealed K-SCALAR-ADD7 defaults.
   """
+  source = Path(source)
+  source_file = source / f"{KERNEL}.S" if source_file is None else Path(source_file)
+  link_scripts = source if link_scripts is None else Path(link_scripts)
+  stem = source_file.stem
   build = out / slot["name"]
   build.mkdir(parents=True, exist_ok=True)
-  shutil.copyfile(source / f"{KERNEL}.S", build / f"{KERNEL}.S")
-  shutil.copyfile(source / f"slot_{slot['name'].lower()}.ld", build / "slot.ld")
+  shutil.copyfile(source_file, build / source_file.name)
+  shutil.copyfile(link_scripts / f"slot_{slot['name'].lower()}.ld", build / "slot.ld")
   _cut_csrs(build)
   tool = mk.TOOLCHAIN
-  obj = f"{KERNEL}.o"
+  obj = f"{stem}.o"
   mk._run(
     [
       str(tool / "clang"),
@@ -557,7 +710,7 @@ def _build_slot(slot: dict[str, Any], source: Path, out: Path) -> tuple[Path, st
       "-fno-builtin",
       "-Wa,--no-warn",
       "-c",
-      f"{KERNEL}.S",
+      source_file.name,
       "-o",
       obj,
     ],
@@ -565,7 +718,7 @@ def _build_slot(slot: dict[str, Any], source: Path, out: Path) -> tuple[Path, st
   )
   readelf = str(tool / "riscv64-unknown-elf-readelf")
   object_report = mk._run([readelf, "-SW", obj], cwd=build)
-  text_bytes_of(section_table(object_report), slot, f"slot {slot['name']} object")
+  text_bytes_of(section_table(object_report), slot, f"slot {slot['name']} object", kernel_id)
   try:
     mk._run(
       [
@@ -575,9 +728,9 @@ def _build_slot(slot: dict[str, Any], source: Path, out: Path) -> tuple[Path, st
         "-T",
         "slot.ld",
         "-Map",
-        f"{KERNEL}.map",
+        f"{stem}.map",
         "-o",
-        IMAGE,
+        image,
         obj,
       ],
       cwd=build,
@@ -585,16 +738,16 @@ def _build_slot(slot: dict[str, Any], source: Path, out: Path) -> tuple[Path, st
   except mk.MeasureError as exc:  # ld refused: a coded link failure with ld's own message
     raise MeasureError("LINK_FAILED", f"slot {slot['name']}: {exc.detail}") from exc
   reports = (
-    ("dis", [str(tool / "llvm-objdump"), "-d", IMAGE]),
-    ("size", [str(tool / "llvm-size"), "-A", IMAGE]),
-    ("sections", [readelf, "-SW", "-l", IMAGE]),
+    ("dis", [str(tool / "llvm-objdump"), "-d", image]),
+    ("size", [str(tool / "llvm-size"), "-A", image]),
+    ("sections", [readelf, "-SW", "-l", image]),
   )
   image_report = ""
   for suffix, command in reports:
     report = mk._run(command, cwd=build)
-    (build / f"{KERNEL}.{suffix}").write_text(report)
+    (build / f"{stem}.{suffix}").write_text(report)
     image_report = report if suffix == "sections" else image_report
-  return build / IMAGE, object_report, image_report
+  return build / image, object_report, image_report
 
 
 def elf_segments(elf: bytes) -> dict[str, Any]:
@@ -625,7 +778,9 @@ def elf_segments(elf: bytes) -> dict[str, Any]:
   }
 
 
-def check_image(elf: bytes, slot: dict[str, Any], sections_report: str) -> bytes:
+def check_image(
+  elf: bytes, slot: dict[str, Any], sections_report: str, kernel_id: str = KERNEL_ID
+) -> bytes:
   """One linked image against its own slot, independently of the other slot."""
   where = f"slot {slot['name']}"
   segments = elf_segments(elf)
@@ -647,7 +802,7 @@ def check_image(elf: bytes, slot: dict[str, Any], sections_report: str) -> bytes
     )
   if segments["data"]:
     raise MeasureError(
-      "UNDECLARED_DATA", f"{where}: the image loads a writable segment; {KERNEL_ID} owns no static data"
+      "UNDECLARED_DATA", f"{where}: the image loads a writable segment; {kernel_id} owns no static data"
     )
   if load["vaddr"] + load["memsz"] > slot["itcm_region"][1]:
     raise MeasureError(
@@ -656,7 +811,7 @@ def check_image(elf: bytes, slot: dict[str, Any], sections_report: str) -> bytes
       f"{slot['itcm_region'][1]:#x}",
     )
   table = section_table(sections_report)
-  text = text_bytes_of(table, slot, where)
+  text = text_bytes_of(table, slot, where, kernel_id)
   if table.get(".text", {}).get("addr") != slot["text_base"]:
     raise MeasureError("VMA_MISMATCH", f"{where}: .text is not placed at the slot's text base")
   if text != len(body) or len(body) % 4:
@@ -693,7 +848,9 @@ def check_coexist(rows: list[dict[str, Any]]) -> None:
 # ---------------------------------------------------------------------------------------------------
 # the audit: the bytes that will execute
 # ---------------------------------------------------------------------------------------------------
-def decode(word: int, pc: int) -> dict[str, Any]:
+def decode(
+  word: int, pc: int, *, allow_branch: bool = False, allow_isa_subset: bool = False
+) -> dict[str, Any]:
   """Decode one 32-bit instruction of the frozen scalar subset with the public RV32 base fields.
 
   Anything else (vector, matrix, custom, branch, jump, compressed, any other base op) is refused.
@@ -736,6 +893,35 @@ def decode(word: int, pc: int) -> dict[str, Any]:
     insn.update(kind="fmul.s", fwrites=(rd,))
   elif opcode == 0x53 and f3 == 0 and f7 == 0x78 and rs2 == 0:
     insn.update(kind="fmv.w.x", xreads=(rs1,), fwrites=(rd,))
+  elif allow_branch and opcode == 0x63 and f3 == 0:
+    raw = (
+      (((word >> 31) & 1) << 12)
+      | (((word >> 7) & 1) << 11)
+      | (((word >> 25) & 0x3F) << 5)
+      | (((word >> 8) & 0xF) << 1)
+    )
+    insn.update(kind="beq", imm=_signed(raw, 13), xreads=(rs1, rs2))
+  elif allow_isa_subset and opcode == 0x33 and (f3, f7) in _OP_R_FORMS:
+    insn.update(kind=_OP_R_FORMS[(f3, f7)], xreads=(rs1, rs2), xwrites=(rd,))
+  elif allow_isa_subset and opcode == 0x13 and f3 == 1 and f7 == 0:
+    insn.update(kind="slli", imm=rs2, xreads=(rs1,), xwrites=(rd,))
+  elif allow_isa_subset and opcode == 0x13 and f3 == 5 and f7 == 0x20:
+    insn.update(kind="srai", imm=rs2, xreads=(rs1,), xwrites=(rd,))
+  elif allow_isa_subset and opcode == 0x13 and (f3, f7, rs2) in _ZBB_UNARY_FORMS:
+    insn.update(kind=_ZBB_UNARY_FORMS[(f3, f7, rs2)], xreads=(rs1,), xwrites=(rd,))
+  elif allow_isa_subset and opcode == 0x03 and f3 in _SUBWORD_LOAD_FORMS:
+    load_kind, load_size = _SUBWORD_LOAD_FORMS[f3]
+    insn.update(
+      kind=load_kind, size=load_size, imm=_signed(word >> 20, 12), xreads=(rs1,), xwrites=(rd,)
+    )
+  elif allow_isa_subset and opcode == 0x53 and f7 in _FP_ARITH_FORMS and f3 == 7:
+    raise MeasureError(
+      "FRM_DYN", f"{pc:#x}: {word:#010x} is an FP op with a dynamic rounding mode (frm=DYN)"
+    )
+  elif allow_isa_subset and opcode == 0x53 and f7 in _FP_ARITH_FORMS:
+    insn.update(kind=_FP_ARITH_FORMS[f7], fwrites=(rd,))
+  elif allow_isa_subset and opcode == 0x53 and f7 == 0x70 and f3 == 0 and rs2 == 0:
+    insn.update(kind="fmv.x.w", xwrites=(rd,))
   else:
     raise MeasureError(
       "INSTRUCTION_NOT_ALLOWED",
@@ -745,28 +931,21 @@ def decode(word: int, pc: int) -> dict[str, Any]:
   return insn
 
 
-def audit(
+def _audit_path(
   body: bytes,
+  indices: Sequence[int],
   base: int,
   descriptors: list[dict[str, Any]],
   expected: list[tuple[str, int]],
-  csrs: dict[str, Any],
-  clobber: list[str],
-) -> dict[str, Any]:
-  """Prove the resource bounds and the helper protocol of one image from the bytes that will execute.
-
-  ``body`` is the executable segment at address ``base``. The helper calls must be exactly the binding's
-  ``expected`` ``(helper, operand)`` sequence, and every rule of the helper ABI holds on its own: the two
-  write forms only, operands inside their domain, each descriptor submitted once and waited before any of
-  its bytes is read, each phase signalled once, no input read after input_released, output_ready only
-  after every store completion was waited, and task_ret last with nothing left in flight.
-  """
-  helpers = csrs["helpers"]
-  by_address = {helper["address"]: (name, helper) for name, helper in helpers.items()}
-  if len(by_address) != len(helpers):
-    raise MeasureError("BAD_CONTRACT", "two helpers share one generated CSR address")
-  nexus = csrs["nexus"]
-  by_index = {desc["index"]: desc for desc in descriptors}
+  by_address: dict[int, tuple[str, dict[str, Any]]],
+  nexus: dict[int, str],
+  by_index: dict[int, dict[str, Any]],
+  *,
+  allow_branch: bool = False,
+  allow_isa_subset: bool = False,
+  decoded: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], set[int], set[int]]:
+  """Audit one acyclic execution path against every helper, Frame and stack rule."""
   known: dict[int, int] = {_X0: 0}  # integer registers whose value is a proven constant here
   written_x: set[int] = set()
   written_f: set[int] = set()
@@ -774,13 +953,25 @@ def audit(
   submitted: set[int] = set()
   waited: set[int] = set()
   phases: set[int] = set()
+  written_output_bytes: dict[int, set[int]] = {
+    desc["index"]: set() for desc in descriptors if desc["direction"] == DIRECTIONS[1]
+  }
   released = retired = False
-  count = len(body) // 4
-  for position in range(count):
+  path_len = len(indices)
+  for step, position in enumerate(indices):
     pc = base + 4 * position
     if retired:
       raise MeasureError("RET_NOT_LAST", f"{pc:#x}: an instruction retires after task_ret")
-    insn = decode(struct.unpack_from("<I", body, 4 * position)[0], pc)
+    insn = (
+      decoded[position]
+      if decoded is not None
+      else decode(
+        struct.unpack_from("<I", body, 4 * position)[0],
+        pc,
+        allow_branch=allow_branch,
+        allow_isa_subset=allow_isa_subset,
+      )
+    )
     kind, rd, rs1 = insn["kind"], insn["rd"], insn["rs1"]
     if _SP in insn["xreads"] + insn["xwrites"] or _RA in insn["xreads"] + insn["xwrites"]:
       raise MeasureError("STACK_USED", f"{pc:#x}: {kind} uses sp or ra; this kernel has no stack")
@@ -788,7 +979,8 @@ def audit(
       raise MeasureError("FRAME_BASE_CLOBBERED", f"{pc:#x}: {kind} overwrites the launch Frame base a0")
     written_x.update(reg for reg in insn["xwrites"] if reg)
     written_f.update(insn["fwrites"])
-    if rd:
+    updates_known = bool(insn["xwrites"] and rd) if (allow_branch or allow_isa_subset) else bool(rd)
+    if updates_known:
       if kind == "lui":
         known[rd] = insn["imm"]
       elif kind == "addi" and rs1 in known:
@@ -813,12 +1005,50 @@ def audit(
         if released:
           raise MeasureError("LOAD_AFTER_RELEASE", f"{pc:#x}: Frame input is read after input_released")
       else:
-        drains = [d for d in covering if d["direction"] == DIRECTIONS[1]]
-        if not drains or all(d["index"] in submitted for d in drains):
+        drains = [d for d in covering if d["direction"] == DIRECTIONS[1] and d["index"] not in submitted]
+        if not drains:
           raise MeasureError(
             "FRAME_ACCESS_VIOLATION",
             f"{pc:#x}: store to Frame [{low}, {high}) that no unsubmitted frame_to_l2 descriptor drains",
           )
+        if allow_isa_subset:
+          for desc in drains:
+            written_output_bytes[desc["index"]].update(range(low, high))
+      continue
+    if allow_isa_subset and kind in ("lb", "lbu", "lh", "lhu"):
+      size = int(insn["size"])
+      low, high = insn["imm"], insn["imm"] + size
+      if rs1 != _A0 or low % size:
+        raise MeasureError(
+          "FRAME_ACCESS_VIOLATION",
+          f"{pc:#x}: {kind} is not a {size}-byte-aligned access relative to the Frame base a0",
+        )
+      reads_input = False
+      for byte_off in range(low, high):
+        in_output = any(
+          d["direction"] == DIRECTIONS[1]
+          and d["index"] not in submitted
+          and d["frame_range"][0] <= byte_off < d["frame_range"][1]
+          and byte_off in written_output_bytes[d["index"]]
+          for d in descriptors
+        )
+        if in_output:
+          continue
+        in_input = any(
+          d["direction"] == DIRECTIONS[0]
+          and d["index"] in waited
+          and d["frame_range"][0] <= byte_off < d["frame_range"][1]
+          for d in descriptors
+        )
+        if not in_input:
+          raise MeasureError(
+            "FRAME_ACCESS_VIOLATION",
+            f"{pc:#x}: {kind} of Frame [{low}, {high}) that neither a waited l2_to_frame descriptor "
+            "nor a stored word of an unsubmitted frame_to_l2 descriptor initializes",
+          )
+        reads_input = True
+      if reads_input and released:
+        raise MeasureError("LOAD_AFTER_RELEASE", f"{pc:#x}: Frame input is read after input_released")
       continue
     if kind != "csr":
       continue
@@ -879,7 +1109,7 @@ def audit(
           raise MeasureError(
             "OPERAND_OUT_OF_DOMAIN", f"{pc:#x}: task_ret {operand} is not the normal retire"
           )
-        if position != count - 1:
+        if step != path_len - 1:
           raise MeasureError("RET_NOT_LAST", f"{pc:#x}: task_ret is not the last instruction")
         if set(by_index) - waited:
           raise MeasureError("PENDING_AT_RET", f"{pc:#x}: task_ret with an unwaited launch descriptor")
@@ -906,6 +1136,118 @@ def audit(
       "HELPER_SEQUENCE",
       f"the linked helper calls {shown} differ from the binding's at call {first}: {expected}",
     )
+  return calls, written_x, written_f
+
+
+def audit(
+  body: bytes,
+  base: int,
+  descriptors: list[dict[str, Any]],
+  expected: list[tuple[str, int]],
+  csrs: dict[str, Any],
+  clobber: list[str],
+  *,
+  allow_branch: bool = False,
+  allow_isa_subset: bool = False,
+) -> dict[str, Any]:
+  """Prove the resource bounds and the helper protocol of one image from the bytes that will execute.
+
+  ``body`` is the executable segment at address ``base``. The helper calls must be exactly the binding's
+  ``expected`` ``(helper, operand)`` sequence, and every rule of the helper ABI holds on its own: the two
+  write forms only, operands inside their domain, each descriptor submitted once and waited before any of
+  its bytes is read, each phase signalled once, no input read after input_released, output_ready only
+  after every store completion was waited, and task_ret last with nothing left in flight.
+  """
+  helpers = csrs["helpers"]
+  by_address = {helper["address"]: (name, helper) for name, helper in helpers.items()}
+  if len(by_address) != len(helpers):
+    raise MeasureError("BAD_CONTRACT", "two helpers share one generated CSR address")
+  nexus = csrs["nexus"]
+  by_index = {desc["index"]: desc for desc in descriptors}
+  count = len(body) // 4
+  if not allow_branch:
+    calls, written_x, written_f = _audit_path(
+      body,
+      range(count),
+      base,
+      descriptors,
+      expected,
+      by_address,
+      nexus,
+      by_index,
+      allow_isa_subset=allow_isa_subset,
+    )
+    clobbered = sorted(_X_NAMES[reg] for reg in written_x) + sorted(_F_NAMES[reg] for reg in written_f)
+    if sorted(clobbered) != sorted(clobber):
+      raise MeasureError(
+        "CLOBBER_MISMATCH", f"the image clobbers {clobbered}, the binding declares {sorted(clobber)}"
+      )
+    return {
+      "instruction_count": count,
+      "stack_bytes": 0,  # no instruction reads or writes sp or ra, and nothing can call
+      "spill_bytes": 0,  # every load and store is a proven Frame access inside a descriptor
+      "helpers": calls,
+      "clobber": clobbered,
+    }
+
+  decoded = [
+    decode(
+      struct.unpack_from("<I", body, 4 * pos)[0],
+      base + 4 * pos,
+      allow_branch=True,
+      allow_isa_subset=allow_isa_subset,
+    )
+    for pos in range(count)
+  ]
+  branches = [idx for idx, insn in enumerate(decoded) if insn["kind"] == "beq"]
+  if len(branches) != 1:
+    raise MeasureError(
+      "CONTROL_FLOW_VIOLATION", f"expected exactly one forward beq in the image, found {len(branches)}"
+    )
+  branch_idx = branches[0]
+  branch_pc = base + 4 * branch_idx
+  imm = int(decoded[branch_idx]["imm"])
+  if imm <= 0 or imm % 4 != 0:
+    raise MeasureError(
+      "CONTROL_FLOW_VIOLATION",
+      f"{branch_pc:#x}: beq offset {imm:#x} is not a positive 4-byte-aligned forward offset",
+    )
+  target_idx = branch_idx + imm // 4
+  if target_idx >= count:
+    raise MeasureError(
+      "CONTROL_FLOW_VIOLATION",
+      f"{branch_pc:#x}: beq target {base + 4 * target_idx:#x} is outside the image",
+    )
+  not_taken_indices = list(range(0, target_idx))
+  taken_indices = list(range(0, branch_idx + 1)) + list(range(target_idx, count))
+  not_taken_helpers, nx_x, nx_f = _audit_path(
+    body,
+    not_taken_indices,
+    base,
+    descriptors,
+    expected,
+    by_address,
+    nexus,
+    by_index,
+    allow_branch=True,
+    allow_isa_subset=allow_isa_subset,
+    decoded=decoded,
+  )
+  taken_helpers, tk_x, tk_f = _audit_path(
+    body,
+    taken_indices,
+    base,
+    descriptors,
+    expected,
+    by_address,
+    nexus,
+    by_index,
+    allow_branch=True,
+    allow_isa_subset=allow_isa_subset,
+    decoded=decoded,
+  )
+  written_x = nx_x | tk_x
+  written_f = nx_f | tk_f
   clobbered = sorted(_X_NAMES[reg] for reg in written_x) + sorted(_F_NAMES[reg] for reg in written_f)
   if sorted(clobbered) != sorted(clobber):
     raise MeasureError(
@@ -913,30 +1255,49 @@ def audit(
     )
   return {
     "instruction_count": count,
+    "retire_count": len(taken_indices),
     "stack_bytes": 0,  # no instruction reads or writes sp or ra, and nothing can call
     "spill_bytes": 0,  # every load and store is a proven Frame access inside a descriptor
-    "helpers": calls,
+    "helpers": taken_helpers,
     "clobber": clobbered,
+    "control_flow": {
+      "kind": "single_forward_beq",
+      "branch_offset": 4 * branch_idx,
+      "target_offset": 4 * target_idx,
+      "paths": {
+        "taken": {
+          "retire_count": len(taken_indices),
+          "helper_sequence": taken_helpers,
+        },
+        "not_taken": {
+          "retire_count": len(not_taken_indices),
+          "helper_sequence": not_taken_helpers,
+        },
+      },
+    },
   }
 
 
 # ---------------------------------------------------------------------------------------------------
 # golden bytes and the freeze
 # ---------------------------------------------------------------------------------------------------
-def golden(binding: dict[str, Any], descriptors: list[dict[str, Any]]) -> tuple[bytes, bytes]:
-  """The hand-computable case of the card: 8 x i32 little-endian 1..8 in, x + 7 = 8..15 out."""
+def golden(
+  binding: dict[str, Any], descriptors: list[dict[str, Any]], kernel_id: str = KERNEL_ID
+) -> tuple[bytes, bytes]:
+  """The hand-computable golden case: 8 x i32 little-endian 1..8 in, kernel-defined 8 x i32 out."""
   entry = binding["manifest_kernel"]
   views = {view["handle"]: view for side in ("ins", "outs") for view in entry[side]}
   for desc in descriptors:
     if views[desc["handle"]]["shape"] != [ELEMENTS] or desc["bytes"] != 4 * ELEMENTS or desc["slot_offset"]:
       raise MeasureError(
         "BAD_BINDING",
-        f"the golden case of {KERNEL_ID} is {ELEMENTS} x i32 moved whole (descriptor {desc['index']})",
+        f"the golden case of {kernel_id} is {ELEMENTS} x i32 moved whole (descriptor {desc['index']})",
       )
   values = list(range(1, ELEMENTS + 1))
-  return struct.pack(f"<{ELEMENTS}i", *values), struct.pack(
-    f"<{ELEMENTS}i", *(value + 7 for value in values)
+  out_values = (
+    list(ISA_GOLDEN_VALUES) if kernel_id == "K-SCALAR-ISA" else [value + 7 for value in values]
   )
+  return struct.pack(f"<{ELEMENTS}i", *values), struct.pack(f"<{ELEMENTS}i", *out_values)
 
 
 def measure(
@@ -951,7 +1312,11 @@ def measure(
   prepared = plan(binding, config, source_dir)
   if not mk.TOOLCHAIN.is_dir():
     raise MeasureError("NO_TOOLCHAIN", f"{mk.TOOLCHAIN} missing (cn env seed pulls the locked archive)")
-  golden_input, golden_output = golden(prepared["binding"], prepared["descriptors"])
+  kernel = prepared["kernel"]
+  image_name = f"{kernel['name']}.elf"
+  golden_input, golden_output = golden(
+    prepared["binding"], prepared["descriptors"], kernel["kernel_id"]
+  )
   binding, config, csrs, slots = (
     prepared["binding"],
     prepared["config"],
@@ -960,24 +1325,32 @@ def measure(
   )
   out = Path(out)
   out.mkdir(parents=True, exist_ok=True)
+  source_inputs = {prepared["source_file"].name: _sha(prepared["source_file"].read_bytes())}
+  for slot in slots:
+    script = prepared["link_scripts"] / f"slot_{slot['name'].lower()}.ld"
+    source_inputs[script.name] = _sha(script.read_bytes())
   provenance = {
     "toolchain": "toolchain_coralnpu_v2",
     "toolchain_lock_sha256": mk._lock_sha(),
-    "source_sha256": {
-      path.name: _sha(path.read_bytes())
-      for path in sorted(prepared["source"].iterdir())
-      if path.is_file() and path.suffix in (".S", ".ld")
-    },
+    "source_sha256": source_inputs,
     "generated_sha256": {path.name: _sha(path.read_bytes()) for path in (HEADER, LAYOUT, HELPER_ABI)},
   }
   images: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
   bodies: dict[str, bytes] = {}
   bounds: dict[str, Any] = {}
   for slot in slots:
-    elf_path, _, sections_report = _build_slot(slot, prepared["source"], out)
+    elf_path, _, sections_report = _build_slot(
+      slot,
+      prepared["source"],
+      out,
+      source_file=prepared["source_file"],
+      link_scripts=prepared["link_scripts"],
+      image=image_name,
+      kernel_id=kernel["kernel_id"],
+    )
     elf = elf_path.read_bytes()
     check_relocatable(elf, out)
-    body = check_image(elf, slot, sections_report)
+    body = check_image(elf, slot, sections_report, kernel["kernel_id"])
     name = slot["name"]
     bounds = audit(
       body,
@@ -986,6 +1359,8 @@ def measure(
       prepared["expected"],
       csrs,
       binding["manifest_kernel"]["clobber"],
+      allow_branch=(kernel.get("control_flow") == "single_forward_beq"),
+      allow_isa_subset=bool(kernel.get("isa_subset")),
     )
     bodies[name] = body
     layout = {
@@ -999,7 +1374,7 @@ def measure(
       "stack_bytes": bounds["stack_bytes"],
       "scratch_bytes": 0,
       "spill_bytes": bounds["spill_bytes"],
-      "elf": f"{name}/{IMAGE}",
+      "elf": f"{name}/{image_name}",
       "image_sha256": _sha(elf),
     }
     # the DTCM side of this slot: static data + the proven stack + scratch must fit the slot's own range
@@ -1011,12 +1386,12 @@ def measure(
       )
     record = {
       "schema": "cn_kernel_measurement/v1",
-      "kernel": KERNEL,
+      "kernel": kernel["name"],
       "kernel_id": binding["manifest_kernel"]["kernel_id"],
       "kernel_version": binding["manifest_kernel"]["kernel_version"],
       **layout,
       "instruction_count": bounds["instruction_count"],
-      "retire_count": bounds["instruction_count"],  # straight-line: every instruction retires once
+      "retire_count": bounds.get("retire_count", bounds["instruction_count"]),
       "itcm_region": slot["itcm_region"],
       "dtcm_region": slot["dtcm_region"],
       "resource_manifest": {
@@ -1039,9 +1414,12 @@ def measure(
   constraints = config["constraints"]
   geometry = slots[0]
   used = sum(row["text_bytes"] for row in rows)
+  is_isa_kernel = binding["manifest_kernel"]["kernel_id"] == "K-SCALAR-ISA"
+  golden_operation = "c021_selftest_classes" if is_isa_kernel else "x + 7"
+  golden_output_values = list(ISA_GOLDEN_VALUES) if is_isa_kernel else list(range(8, ELEMENTS + 8))
   freeze = {
     "schema": "cn_slot_freeze/v1",
-    "kernel": KERNEL,
+    "kernel": kernel["name"],
     "kernel_id": binding["manifest_kernel"]["kernel_id"],
     "kernel_version": binding["manifest_kernel"]["kernel_version"],
     "isa": {
@@ -1093,7 +1471,7 @@ def measure(
       "dtype": "i32",
       "little_endian": True,
       "elements": ELEMENTS,
-      "operation": "x + 7",
+      "operation": golden_operation,
       "input": {
         "file": GOLDEN["input"],
         "bytes": len(golden_input),
@@ -1108,11 +1486,13 @@ def measure(
         "sha256": _sha(golden_output),
         "view": next(d["handle"] for d in prepared["descriptors"] if d["direction"] == DIRECTIONS[1]),
         "slot_offset": 0,
-        "values": list(range(8, ELEMENTS + 8)),
+        "values": golden_output_values,
       },
     },
     "provenance": provenance,
   }
+  if "control_flow" in bounds:
+    freeze["control_flow"] = bounds["control_flow"]
   (out / FREEZE).write_text(json.dumps(freeze, indent=2, sort_keys=True) + "\n")
   (out / GOLDEN["input"]).write_bytes(golden_input)
   (out / GOLDEN["output"]).write_bytes(golden_output)

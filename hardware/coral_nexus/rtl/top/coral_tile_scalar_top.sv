@@ -80,6 +80,14 @@ module coral_tile_scalar_top
 `ifdef VERILATOR
   // Test-only T-09 response latency. Zero is a combinational passthrough.
   input logic [31:0] t09_hold_load_cycles_i,
+  // C041 test-only store-completion latency on the Core's storeComplete stream
+  // (the storeComplete tap below). Zero is a combinational passthrough.
+  input logic [31:0] store_completion_delay_cycles_i,
+  // C041 T-11 test-only issue-resource gate at the scalar-helper ingress: the
+  // directed hold length in edges and the LFSR seed. Zero length is a
+  // combinational passthrough (the production Tile has no such gate).
+  input logic [31:0] t11_issue_ready_jitter_cycles_i,
+  input logic [31:0] t11_issue_ready_jitter_seed_i,
 `endif
   // ---- native retirement stream: 16 slots x 512 bits (16 LE u32 words) ----
   output logic [15:0]    retire_valid_o,
@@ -221,15 +229,26 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0] core_backend_drained, core_tile_quiescent_x;
   logic [CONTEXT_COUNT-1:0] core_task_stop_valid, core_task_retired, core_exec_drained;
   logic [CONTEXT_COUNT*64-1:0] core_task_stop_owner;
-  // helper handshake
+  // helper handshake: nx_issue_* is the Core's side, hx_adp_* the adapter's
+  // side. Outside VERILATOR they are the same net; under VERILATOR the C041 T-11
+  // test-only gate (after u_core, below) sits between them and is a
+  // combinational passthrough while t11_issue_ready_jitter_cycles_i is zero.
   logic        nx_issue_valid, nx_issue_ready;
+  logic        hx_adp_valid, hx_adp_ready;
   logic [31:0] nx_instr, nx_rs1;
   logic [31:0] nx_owner_op_seq;
   logic [15:0] nx_owner_ctx_gen;
   logic [7:0]  nx_owner_subop;
   logic        nx_owner_ctx_slot;
   logic [2:0]  nx_rsp;
-  logic [3:0]  nx_owner_ready;
+  // nx_owner_ready_phys: the per-kind readiness probes; nx_owner_ready: the
+  // bits the Core is given (the same outside VERILATOR).
+  logic [3:0]  nx_owner_ready, nx_owner_ready_phys;
+`ifndef VERILATOR
+  assign hx_adp_valid   = nx_issue_valid;
+  assign nx_issue_ready = hx_adp_ready;
+  assign nx_owner_ready = nx_owner_ready_phys;
+`endif
   // scalar memory channels (per context): flattened struct member bundles
   logic [CONTEXT_COUNT-1:0] smem_req_valid, smem_req_ready, smem_rsp_valid, smem_rsp_ready;
   // request members per context
@@ -246,6 +265,84 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0]    smem_rsp_write, smem_rsp_flt;
   logic [CONTEXT_COUNT*2-1:0]  smem_rsp_final;
   logic [CONTEXT_COUNT*4-1:0]  smem_rsp_err;
+
+  // ==================================================================
+  // C041 storeComplete tap: the Core's real LSU storeComplete (source) and
+  // the retirement partition bank's storeComplete (sink), cut into uniform
+  // Core-boundary ports by gen_core_store_tap.py. Outside VERILATOR builds
+  // the sink is the plain wire of the source, exactly the emitted connection.
+  // ==================================================================
+  logic        core_sc_src_valid, core_sc_sink_valid;
+  logic        core_sc_src_ctx_slot, core_sc_sink_ctx_slot;
+  logic [15:0] core_sc_src_ctx_generation, core_sc_sink_ctx_generation;
+  logic [31:0] core_sc_src_owner_op_seq, core_sc_sink_owner_op_seq;
+  logic [2:0]  core_sc_src_carried;
+`ifdef VERILATOR
+  // Test-only store-completion latency: an exact fixed-latency pipeline on the
+  // single storeComplete stream. A pulse on the source at edge S leaves the
+  // sink at edge S + store_completion_delay_cycles_i — never blocked (the
+  // retirement bank registers every pulse and never backpressures), never
+  // dropped, never reordered — with the emission's own tag fields verbatim.
+  // Zero is a combinational passthrough. The full owner of the COMPLETED
+  // transport response the pulse settles rides along for the probe only; it
+  // drives nothing.
+  localparam int unsigned SC_DELAY_MAX = 1024;
+  typedef struct packed {
+    logic        valid;
+    logic        ctx_slot;
+    logic [15:0] ctx_generation;
+    logic [31:0] owner_op_seq;
+    logic [31:0] echo_slot;
+    logic [15:0] echo_generation;
+    logic [31:0] echo_op_seq;
+    logic [7:0]  echo_subop;
+  } sc_pulse_t;
+  sc_pulse_t sc_pipe [SC_DELAY_MAX];
+  sc_pulse_t sc_in, sc_out;
+  logic [31:0] sc_delay;
+  logic [$clog2(SC_DELAY_MAX)-1:0] sc_tap;
+  // the Core's acceptance of a COMPLETED store response, per Context channel
+  logic [CONTEXT_COUNT-1:0] sc_src_fire;
+  for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_sc_fire
+    assign sc_src_fire[c] = smem_rsp_valid[c] && smem_rsp_ready[c] && smem_rsp_write[c] &&
+                            (smem_rsp_final[c*2 +: 2] == c031_lsu_pkg::COMPLETED);
+  end
+  always_comb begin
+    sc_in = '0;
+    sc_in.valid          = core_sc_src_valid;
+    sc_in.ctx_slot       = core_sc_src_ctx_slot;
+    sc_in.ctx_generation = core_sc_src_ctx_generation;
+    sc_in.owner_op_seq   = core_sc_src_owner_op_seq;
+    if (core_sc_src_valid) begin
+      automatic int unsigned c = int'(core_sc_src_ctx_slot);
+      sc_in.echo_slot       = smem_rsp_owner_slot[c*32 +: 32];
+      sc_in.echo_generation = smem_rsp_owner_gen[c*16 +: 16];
+      sc_in.echo_op_seq     = smem_rsp_owner_seq[c*32 +: 32];
+      sc_in.echo_subop      = smem_rsp_owner_subop[c*8 +: 8];
+    end
+  end
+  assign sc_delay = store_completion_delay_cycles_i;
+  assign sc_tap = (sc_delay == 32'd0 || sc_delay > SC_DELAY_MAX) ? '0 : sc_delay - 32'd1;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      for (int i = 0; i < SC_DELAY_MAX; i++) sc_pipe[i] <= '0;
+    end else begin
+      sc_pipe[0] <= sc_in;
+      for (int i = 1; i < SC_DELAY_MAX; i++) sc_pipe[i] <= sc_pipe[i-1];
+    end
+  end
+  assign sc_out = (sc_delay == 32'd0) ? sc_in : sc_pipe[sc_tap];
+  assign core_sc_sink_valid          = sc_out.valid;
+  assign core_sc_sink_ctx_slot       = sc_out.ctx_slot;
+  assign core_sc_sink_ctx_generation = sc_out.ctx_generation;
+  assign core_sc_sink_owner_op_seq   = sc_out.owner_op_seq;
+`else
+  assign core_sc_sink_valid          = core_sc_src_valid;
+  assign core_sc_sink_ctx_slot       = core_sc_src_ctx_slot;
+  assign core_sc_sink_ctx_generation = core_sc_src_ctx_generation;
+  assign core_sc_sink_owner_op_seq   = core_sc_src_owner_op_seq;
+`endif
+
   // retire exports: per context per lane
   logic [CONTEXT_COUNT*RETIRE_LANES-1:0] rt_owner_valid;
   logic [CONTEXT_COUNT*RETIRE_LANES*32-1:0] rt_owner_seq, rt_dbg_pc, rt_dbg_inst, rt_dbg_data;
@@ -466,6 +563,16 @@ module coral_tile_scalar_top
     .io_scalarMemory_rsp_bits_float_reg_flat(smem_rsp_flt),
     .io_scalarMemory_rsp_bits_final_state_flat(smem_rsp_final),
     .io_scalarMemory_rsp_bits_error_flat(smem_rsp_err),
+    // C041 storeComplete tap (source out, sink in; see the tap block above)
+    .io_sc_src_valid(core_sc_src_valid),
+    .io_sc_src_ctx_slot(core_sc_src_ctx_slot),
+    .io_sc_src_ctx_generation(core_sc_src_ctx_generation),
+    .io_sc_src_owner_op_seq(core_sc_src_owner_op_seq),
+    .io_sc_src_carried(core_sc_src_carried),
+    .io_sc_sink_valid(core_sc_sink_valid),
+    .io_sc_sink_ctx_slot(core_sc_sink_ctx_slot),
+    .io_sc_sink_ctx_generation(core_sc_sink_ctx_generation),
+    .io_sc_sink_owner_op_seq(core_sc_sink_owner_op_seq),
     .io_retireOwner_valid_flat(rt_owner_valid),
     .io_retireOwner_bits_ctx_slot_flat(),
     .io_retireOwner_bits_ctx_generation_flat(rt_owner_gen),
@@ -531,6 +638,130 @@ module coral_tile_scalar_top
     .io_retireDelta_commitsFrm_flat(),
     .io_retireDelta_frmValue_flat()
   );
+
+`ifdef VERILATOR
+  // ==================================================================
+  // C041 T-11 test-only issue-resource gate (verification only).
+  //
+  // Sits at the actual ingress of the C038 scalar_helper_issue adapter,
+  // between the Core's presentation (nx_issue_valid, the producer) and the
+  // adapter (hx_adp_valid, the consumer). While closed it masks BOTH sides
+  // of the one handshake — the valid the adapter sees (every owner request
+  // and `consumed` are qualified by instr_valid_i, so no side effect, no
+  // duplicate) and the ready the Core sees (the lane pops only on
+  // valid && ready && accepting(rsp), and a ready beside a non-accepting
+  // rsp would be consumed-with-fault) — and the Core's scheduling hint
+  // (nx_owner_ready) follows the same bit, so a denied Context is held off
+  // its peer (helperHold) on denied edges and re-offers the very same
+  // carrier only on passing edges. The first presentation of a carrier is
+  // never suppressed: the Core presents it before any stall record exists.
+  //
+  //   jitter — the seeded LFSR bit, bounded to T11_MAX_DENY-1 consecutive
+  //            denied edges, for every helper operation of every Context.
+  //   hold   — a directed window of t11_issue_ready_jitter_cycles_i edges
+  //            on Context 0's first event.wait carrier: its handshake stays
+  //            closed for the whole window while the hint keeps following the
+  //            seed bit, so Context 0 re-offers the same carrier on passing
+  //            edges and is denied each time and no peer is ever held.
+  // Zero length is the combinational passthrough of the production Tile.
+  // ==================================================================
+  localparam int unsigned T11_MAX_DENY = 8;
+  localparam logic [15:0] T11_LFSR_NONZERO = 16'hace1;
+  // The event.wait bit of the per-kind hint (NexusHelperKind order:
+  // mfe.submit, event.wait, phase.signal, task.ret). In the production Tile it
+  // is the event table's valid-gated wait_ready|wait_reject, i.e. it is high
+  // only while a WAIT is being presented — a presented legal WAIT is always
+  // consumed or rejected in its presentation cycle. Once this gate has denied
+  // a WAIT, that bit could never rise again and the Core would hold the
+  // Context off forever, so with the gate enabled the bit the Core receives is
+  // the presentation-independent retry permit (the same fact) gated by the
+  // seed bit. The real verdict still comes only from the handshake (rsp).
+  localparam logic [3:0] T11_WAIT_HINT_BIT = 4'b0010;
+  logic        t11_enabled, t11_raw, t11_pass, t11_open;
+  logic        t11_offer0, t11_hold_window, t11_hold_applies;
+  logic        t11_hold_active, t11_hold_done, t11_trig;
+  logic [15:0] t11_seed_state, t11_state, t11_lfsr, t11_lfsr_next;
+  logic [3:0]  t11_deny_run;
+  logic [31:0] t11_hold_left, t11_submit_fires;
+  logic [1:0]  t11_kind;
+  logic        t11_kind_legal, t11_core_accepted;
+
+  assign t11_enabled = t11_issue_ready_jitter_cycles_i != 32'd0;
+  // the Core's own verdict on the presented carrier (its dispatch boundary)
+  assign t11_core_accepted = u_core.u_core.score.dispatch.io_nexusHelper_accepted;
+  // helper kind of the presented instruction: the adapter's own CSR table
+  // (c038_scalar_pkg / cn_offsets.svh), never a handwritten address
+  always_comb begin
+    t11_kind       = 2'd0;
+    t11_kind_legal = 1'b0;
+    case (nx_instr[31:20])
+      12'(CN_CSR_NEXUS_MFE_SUBMIT):   begin t11_kind = 2'd0; t11_kind_legal = 1'b1; end
+      12'(CN_CSR_NEXUS_EVENT_WAIT):   begin t11_kind = 2'd1; t11_kind_legal = 1'b1; end
+      12'(CN_CSR_NEXUS_PHASE_SIGNAL): begin t11_kind = 2'd2; t11_kind_legal = 1'b1; end
+      12'(CN_CSR_NEXUS_TASK_RET):     begin t11_kind = 2'd3; t11_kind_legal = 1'b1; end
+      default: ;
+    endcase
+  end
+  // Context 0's presentation, and the directed hold on its first WAIT carrier
+  assign t11_offer0 = nx_issue_valid && !nx_owner_ctx_slot;
+  assign t11_trig   = rst_n && t11_enabled && !t11_hold_done && !t11_hold_active &&
+                      t11_offer0 && t11_kind_legal && (t11_kind == 2'd1);
+  assign t11_hold_window  = t11_hold_active || t11_trig;
+  assign t11_hold_applies = t11_hold_window && t11_offer0;
+  assign t11_open         = t11_pass && !t11_hold_applies;
+  always_comb begin
+    t11_seed_state = t11_issue_ready_jitter_seed_i[15:0] ^ t11_issue_ready_jitter_seed_i[31:16];
+    if (t11_seed_state == 16'd0) t11_seed_state = T11_LFSR_NONZERO;
+    t11_state = (t11_lfsr == 16'd0) ? t11_seed_state : t11_lfsr;
+  end
+  // x^16 + x^14 + x^13 + x^11 + 1 (maximal length). The register is 0 only
+  // before its first enabled edge; the operating state is the seed state from
+  // the first enabled tick on and, being nonzero, never returns to 0.
+  assign t11_lfsr_next = {t11_state[14:0],
+                          t11_state[15] ^ t11_state[13] ^ t11_state[12] ^ t11_state[10]};
+  assign t11_raw  = t11_state[0];
+  assign t11_pass = !t11_enabled || t11_raw || (t11_deny_run == 4'(T11_MAX_DENY - 1));
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      t11_lfsr         <= 16'd0;
+      t11_deny_run     <= '0;
+      t11_hold_active  <= 1'b0;
+      t11_hold_done    <= 1'b0;
+      t11_hold_left    <= 32'd0;
+      t11_submit_fires <= 32'd0;
+    end else if (t11_enabled) begin
+      t11_lfsr <= t11_lfsr_next;
+      // a denied run is cut at T11_MAX_DENY-1 edges by t11_pass itself
+      if (t11_pass) t11_deny_run <= '0;
+      else          t11_deny_run <= t11_deny_run + 4'd1;
+      if (t11_trig) begin
+        // the window is this edge plus hold_left+1 more (the probe already
+        // reports cycles-1 on this edge); a one-edge window ends here.
+        if (t11_issue_ready_jitter_cycles_i == 32'd1) begin
+          t11_hold_done <= 1'b1;
+        end else begin
+          t11_hold_active <= 1'b1;
+          t11_hold_left   <= t11_issue_ready_jitter_cycles_i - 32'd2;
+        end
+      end else if (t11_hold_active) begin
+        if (t11_hold_left == 32'd0) begin
+          t11_hold_active <= 1'b0;
+          t11_hold_done   <= 1'b1;
+        end else begin
+          t11_hold_left <= t11_hold_left - 32'd1;
+        end
+      end
+      if (t11_core_accepted && t11_offer0 && t11_kind_legal && (t11_kind == 2'd0)) begin
+        t11_submit_fires <= t11_submit_fires + 32'd1;
+      end
+    end
+  end
+  // the gate itself: one bit on both sides of the handshake and on the hint
+  assign hx_adp_valid   = t11_open ? nx_issue_valid : 1'b0;
+  assign nx_issue_ready = t11_open ? hx_adp_ready   : 1'b0;
+  assign nx_owner_ready = (nx_owner_ready_phys | (t11_enabled ? T11_WAIT_HINT_BIT : 4'b0000)) &
+                         {4{t11_pass}};
+`endif
 
   // ==================================================================
   // endpoint
@@ -1086,7 +1317,7 @@ module coral_tile_scalar_top
   ) u_helper (
     .clk_i(clk), .rst_ni(rst_n),
     .launch_desc_i(hx_launch_desc), .wait_events_i(hx_wait_events),
-    .instr_valid_i(nx_issue_valid), .instr_ready_o(nx_issue_ready),
+    .instr_valid_i(hx_adp_valid), .instr_ready_o(hx_adp_ready),
     .instr_i(nx_instr), .rs1_operand_i(nx_rs1),
     .owner_i(hx_owner), .op_seq_i(64'(nx_owner_op_seq)), .rsp_o(nx_rsp),
     .arena_generation_i(ep_place_arena_gen[hx_ctx*64 +: 64][31:0]),
@@ -1129,7 +1360,7 @@ module coral_tile_scalar_top
   // consumer is exactly what re-presents it (C040e deadlock: hh=1 && or[phase]=0
   // forever with the valid-gated hx_phase_ready wired here). The adapter's real
   // handshake at hx_phase_ready is unchanged and remains the authority on consume.
-  assign nx_owner_ready = {
+  assign nx_owner_ready_phys = {
     ep_stop_ready,                     // task.ret: endpoint STOP intake
     |ep_phase_probe,                   // phase.signal: presentation-independent probe;
                                        // any-context-ready is the exact hint for C1 and an
@@ -1664,5 +1895,33 @@ module coral_tile_scalar_top
       $fatal(1, "C040E_ASSERT context count x retirement lanes exceeds the 16-slot retire view");
     end
   end
+
+`ifdef VERILATOR
+  // C041 storeComplete join proof. The LSU's pulse is the acceptance of
+  // exactly one COMPLETED store response on the pulse's Context channel, and
+  // the owner that response echoes carries every tag field the emission's own
+  // wire carries. The sink side needs no proof of its own: it is the pipeline
+  // output of those very pulse fields.
+  always_ff @(posedge clk) begin
+    if (rst_n && store_completion_delay_cycles_i > SC_DELAY_MAX) begin
+      $fatal(1, "C041_SC_ASSERT store-completion delay exceeds the pipeline depth");
+    end
+    if (rst_n && core_sc_src_valid) begin
+      automatic int unsigned c = int'(core_sc_src_ctx_slot);
+      if (c >= CONTEXT_COUNT || !sc_src_fire[c]) begin
+        $fatal(1, "C041_SC_ASSERT a storeComplete pulse without a COMPLETED store response acceptance");
+      end
+      if (core_sc_src_carried[0] && (sc_in.echo_slot[0] != core_sc_src_ctx_slot)) begin
+        $fatal(1, "C041_SC_ASSERT pulse ctx_slot differs from the response owner");
+      end
+      if (core_sc_src_carried[1] && (sc_in.echo_generation != core_sc_src_ctx_generation)) begin
+        $fatal(1, "C041_SC_ASSERT pulse ctx_generation differs from the response owner");
+      end
+      if (core_sc_src_carried[2] && (sc_in.echo_op_seq != core_sc_src_owner_op_seq)) begin
+        $fatal(1, "C041_SC_ASSERT pulse owner_op_seq differs from the response owner");
+      end
+    end
+  end
+`endif
 `endif
 endmodule

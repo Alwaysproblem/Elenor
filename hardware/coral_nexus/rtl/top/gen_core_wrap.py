@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gen_core_wrap.py - C040e emitted-Core uniform wrapper generator.
 
-Parses the Verilog module header of the emitted NexusScalarCoreC1/C2
+Parses the post-store-tap Verilog module header of NexusScalarCoreC1/C2
 (Chisel flattening already turned every vector element into a literal
 port name) and writes a wrapper module that:
 
@@ -14,13 +14,25 @@ port name) and writes a wrapper module that:
     legacy CSR scan, rf debug observability) while still exporting the
     W2 patch's launchA0/fetchKey/retire{Owner,Debug,Delta} streams.
 
-The wrapper is generated rather than hand written because the emitted
-header carries ~460 ports whose exact names depend on Chisel flattening
-rules; regenerating after any Core re-emit is one command:
+Use the production output of //nexus:nexus_scalar_core_{c1,c2}_store_tap.
+The raw Chisel emission does not have the io_sc_* ports that gen_core_store_tap.py
+adds before Verilation; giving it to --core-sv silently omits those wrapper ports.
 
-  python3 rtl/top/gen_core_wrap.py \
-      --core-sv out/.../NexusScalarCoreC2.sv --variant c2 \
-      --out rtl/top/generated/nexus_core_wrap_c2.sv
+From hardware/coral_nexus, set C1_BIN and C2_BIN to the absolute bazel-bin
+directories of the respective non-mutant builds. Regenerate both wrappers in
+a temporary directory and compare them byte-for-byte without overwriting either:
+
+  (
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    check_wrap() {
+      python3 rtl/top/gen_core_wrap.py --variant "$1" --core-sv "$2" --out "$tmp/$1.sv"
+      cmp "$tmp/$1.sv" "rtl/top/generated/nexus_core_wrap_$1.sv"
+    }
+    check_wrap c1 "$C1_BIN/nexus/core_store_tap_c1/NexusScalarCoreC1.sv"
+    check_wrap c2 "$C2_BIN/nexus/core_store_tap_c2/NexusScalarCoreC2.sv"
+  )
 
 The generated wrapper is a pure structural pass-through: no logic, no
 state, no behaviour of its own.

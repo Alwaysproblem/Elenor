@@ -1,0 +1,23 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala b/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
+--- a/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
++++ b/hdl/chisel/src/coralnpu/scalar/PerCtxFetchMux.scala
+@@ -403,7 +403,7 @@
+     // reuse edge clear only THIS Context's unaccepted frontend payload (never the
+     // ledger, never peers). InstructionBuffer combinationally gates out.valid with
+     // !flush, so the lanes die in the invalidation beat itself.
+-    buf.io.flush := invalidate
++    buf.io.flush := io.start(c).valid || io.cancel(c) || genMismatch(c)
+ 
+     for (i <- 0 until p.instructionLanes) {
+       io.inst(c)(i) <> buf.io.out(i)
+@@ -421,9 +421,8 @@
+     // accepted across redirects" must then FAIL on staleRejected / delivered-data /
+     // credit assertions. !faulted also forbids YOUNGER already-issued lines from
+     // feeding instructions after a fault commits (older buffered instructions stay).
+     val headCurrent = armed(c) && !faulted(c) &&
+-      (head.key.ctx_generation === io.generation(c)) &&
+-      (head.key.fetch_epoch === epochReg(c))
++      (head.key.ctx_generation === io.generation(c))
+ 
+     val pre = FetchPredecode.Predecode(p)(head.pc, UIntToVec(head.data, p.instructionBits))
+ 

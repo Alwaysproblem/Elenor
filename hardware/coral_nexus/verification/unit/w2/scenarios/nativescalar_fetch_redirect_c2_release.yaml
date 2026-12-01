@@ -1,0 +1,21 @@
+schema: cn_program_scenario/v1
+name: nativescalar_fetch_redirect_c2_release
+# C041: the C2 (cs1_c2) release specification of the registered K-SCALAR-REDIRECT witness.
+slot_freeze: slot_freeze.json
+slots:
+  A:
+    package: A/package.json
+    package_hash: 0c71549c69397bbce748254eb3f21fddf3e956e1e0e0413d8e2fc7011e8b1497
+    hbm_iova: 0x300000
+  B:
+    package: B/package.json
+    package_hash: 40c064a41d796f77d8a556d90e7ed3671ae00b2bc5fcc234cf235a2e2220b12b
+    hbm_iova: 0x301000
+launch_bindings:
+  X: { base_iova: 0x100000, size_bytes: 32, permissions: r }
+  Y: { base_iova: 0x200000, size_bytes: 32, permissions: w }
+release:
+  freeze_sha256: 5aedecd779e80d5db4fdd80948629b97a2a43f3ac150bd3c5a96498c2ce106a6
+  image_sha256:
+    A: fdc2a27b36a656f25cf1482498b9760d1517dfc47c0a0097c0ecc4d4f5c0f8f3
+    B: 177cb748a8d2761cead10594eb9327b2d8def401883b5755cd602ebd6a0d8d17
