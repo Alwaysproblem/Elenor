@@ -178,3 +178,9 @@ coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch
 #   hdl/chisel/src/coralnpu/rvv/{RvvInterface,RvvCore}.scala (Option.when(p.enableVme) E1/E2 ports; scalar-only builds unchanged)
 #   hdl/chisel/src/coralnpu/scalar/SCore.scala (if (p.enableVme) wire Scheduler E1 request/allow, redirect, and RvvCore E2 lines through CoreContextIO)
 coralnpu:w3/0301-vme-region-lease.patch
+#
+# [C045 / W3-03] Per-kernel sealed mode/transition policy store & seed/chain
+#   declaration settlement-point exports:
+#   hdl/verilog/rvv/design/RvvFrontEnd.sv (classify_vme_op for vset/mset/seed/mac/drain/narrow/store16, tile index + seed kind + raw clamp violation + accept-beat frm + settle_fire + E2 op_class exports; expand policy_reject_trap to all valid lanes)
+#   hdl/verilog/rvv/design/RvvCore.sv (plumb C045 settlement-point policy/chain exports with backward-compatible defaults)
+coralnpu:w3/0302-vme-policy-store.patch

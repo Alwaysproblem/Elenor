@@ -47,6 +47,7 @@ from ..workload_ir import load_workload_ir
 from . import abi as cn_abi
 from .incomplete import build_incomplete_document, write_incomplete
 from .program_prepare import load_program_release, prepare_program_release
+from .program_service import TrustedVmeProgramSetup
 from .rtl_backend import RtlTileBackend
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -427,6 +428,53 @@ def trusted_setup_for(loaded: Any) -> cn_abi.TrustedProgramSetup:
     entry_pc=int(loaded.view["image"]["entry"]),
   )
 
+
+def trusted_vme_setup_for(
+  loaded: Any,
+  *,
+  program_epoch: int = 0,
+  program_id: int | None = None,
+  slot_address: int | None = None,
+) -> TrustedVmeProgramSetup:
+  """Build the reusable trusted C039 + C045 setup adapter payload for one Loader-verified package."""
+  (kernel,) = loaded.view["binding_manifest"]["kernels"]
+  if "linked_slot" in kernel:
+    base = trusted_setup_for(loaded)
+    use_pid = base.program_id if program_id is None else program_id
+    use_slot = base.slot_address if slot_address is None else slot_address
+    text_base = base.text_base
+    text_bytes = base.text_bytes
+    text_sha256 = base.text_sha256
+    entry_pc = base.entry_pc
+    version = base.version
+    pkg_hash = base.package_hash
+  else:
+    if program_id is None:
+      raise ValueError(
+        "program_id is required for a package without binding_manifest.kernels[0].linked_slot"
+      )
+    text = loaded.text
+    text_base = int(loaded.view["image"]["link_layout"]["text_base"])
+    use_pid = int(program_id)
+    use_slot = text_base if slot_address is None else int(slot_address)
+    text_bytes = len(text)
+    text_sha256 = hashlib.sha256(text).digest()
+    entry_pc = int(loaded.view["image"]["entry"])
+    version = int(kernel["kernel_version"])
+    pkg_hash = bytes.fromhex(loaded.package_hash)
+  policy_words = loaded.vme_policy.to_setup_words()
+  return TrustedVmeProgramSetup(
+    program_id=use_pid,
+    version=version,
+    package_hash=pkg_hash,
+    program_epoch=program_epoch,
+    slot_address=use_slot,
+    text_base=text_base,
+    text_bytes=text_bytes,
+    text_sha256=text_sha256,
+    entry_pc=entry_pc,
+    vme_policy_words=policy_words,
+  )
 
 # ---------------------------------------------------------------------------
 # target config

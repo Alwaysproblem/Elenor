@@ -1,0 +1,284 @@
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+index 746ad2b..a275313 100644
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -197,7 +197,18 @@ module RvvCore #(parameter N = 4,
+   output logic [N-1:0]                                  e2_accept_is_tile_o,
+   output logic [N-1:0][`ROB_TAG_WIDTH-1:0]              e2_accept_rob_tag_o,
+   output logic [CONTEXT_COUNT-1:0]                      e2_parked_accept_err_o,
+-  output logic [`CN_OWNER_ID_WIDTH-1:0]                 vme_rt_owner_o
++  output logic [`CN_OWNER_ID_WIDTH-1:0]                 vme_rt_owner_o,
++  // C045 (W3-03): Settlement-point policy/chain exports from RvvFrontEnd
++  output logic [N-1:0]                                  mode_check_inst_valid_o,
++  output logic [N-1:0][3:0]                             mode_check_op_class_o,
++  output logic [N-1:0][3:0]                             mode_check_tile_idx_o,
++  output logic [N-1:0][1:0]                             mode_check_seed_kind_o,
++  output logic [N-1:0][2:0]                             mode_check_frm_o,
++  output logic [N-1:0]                                  mode_check_clamp_viol_o,
++  output logic [N-1:0]                                  mode_check_mset_is_tn_o,
++  output logic [N-1:0]                                  mode_check_prev_vl_nz_o,
++  output logic [N-1:0]                                  mode_check_settle_fire_o,
++  output logic [N-1:0][3:0]                             e2_accept_op_class_o
+ );
+   logic [N-1:0] frontend_cmd_valid;
+   RVVCmd [N-1:0] frontend_cmd_data;
+@@ -255,7 +266,17 @@ module RvvCore #(parameter N = 4,
+       .e2_accept_ctx_o(e2_accept_ctx_o),
+       .e2_accept_is_tile_o(e2_accept_is_tile_o),
+       .e2_accept_rob_tag_o(e2_accept_rob_tag_o),
+-      .e2_parked_accept_err_o(e2_parked_accept_err_o)
++      .e2_parked_accept_err_o(e2_parked_accept_err_o),
++      .mode_check_inst_valid_o(mode_check_inst_valid_o),
++      .mode_check_op_class_o(mode_check_op_class_o),
++      .mode_check_tile_idx_o(mode_check_tile_idx_o),
++      .mode_check_seed_kind_o(mode_check_seed_kind_o),
++      .mode_check_frm_o(mode_check_frm_o),
++      .mode_check_clamp_viol_o(mode_check_clamp_viol_o),
++      .mode_check_mset_is_tn_o(mode_check_mset_is_tn_o),
++      .mode_check_prev_vl_nz_o(mode_check_prev_vl_nz_o),
++      .mode_check_settle_fire_o(mode_check_settle_fire_o),
++      .e2_accept_op_class_o(e2_accept_op_class_o)
+   );
+ `ifdef ZVT_ON
+   assign vme_rt_owner_o = vmeRt_o.rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+diff --git a/hdl/verilog/rvv/design/RvvFrontEnd.sv b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+index cf94e3b..6868e3d 100644
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -148,7 +148,20 @@ module RvvFrontEnd#(parameter N = 4,
+   output logic [N-1:0][CTX_BITS-1:0] e2_accept_ctx_o,
+   output logic [N-1:0] e2_accept_is_tile_o,
+   output logic [N-1:0][`ROB_TAG_WIDTH-1:0] e2_accept_rob_tag_o,
+-  output logic [CONTEXT_COUNT-1:0] e2_parked_accept_err_o
++  output logic [CONTEXT_COUNT-1:0] e2_parked_accept_err_o,
++
++  // C045 (W3-03): Settlement-point op/tile/frm/clamp/commit exports for
++  // per-kernel sealed policy store and seed/chain/F1..F8 declaration front.
++  output logic [N-1:0] mode_check_inst_valid_o,
++  output logic [N-1:0][3:0] mode_check_op_class_o,
++  output logic [N-1:0][3:0] mode_check_tile_idx_o,
++  output logic [N-1:0][1:0] mode_check_seed_kind_o,
++  output logic [N-1:0][2:0] mode_check_frm_o,
++  output logic [N-1:0] mode_check_clamp_viol_o,
++  output logic [N-1:0] mode_check_mset_is_tn_o,
++  output logic [N-1:0] mode_check_prev_vl_nz_o,
++  output logic [N-1:0] mode_check_settle_fire_o,
++  output logic [N-1:0][3:0] e2_accept_op_class_o
+ );
+   localparam COUNTBITS = $clog2(N + 1);
+   typedef logic [COUNTBITS-1:0] count_t;
+@@ -221,9 +234,20 @@ module RvvFrontEnd#(parameter N = 4,
+   end
+   // C044 (W3-03): Combinational tile-access classifier on incoming instruction
+   // (matches RvvDecode.scala:215-333 accessesTile: vtle/vtse/vtxmm/vtzero/vtmv/vtdiscard).
+-  function automatic logic is_vme_tile_inst(input RVVInstruction inst);
+-    logic is_vme_ldst, is_vtxmm, is_vtzero, is_vtmv_vt, is_vtmv_tv, is_vtdiscard;
+-    is_vme_ldst  = ((inst.opcode == LOAD) || (inst.opcode == STORE)) &&
++  function automatic logic [3:0] classify_vme_op(input RVVInstruction inst);
++    logic is_vme_ld, is_vme_st, is_vtxmm, is_vtzero, is_vtmv_vt, is_vtmv_tv, is_vtdiscard;
++    logic is_cfg, is_msetm, is_msetmi, is_msetd, is_narrow, is_vse16;
++    is_cfg       = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b111);
++    is_msetm     = is_cfg && (inst.bits[24:18] == 7'b1000010) && (inst.bits[4:0] == 5'b00000);
++    is_msetmi    = is_cfg && (inst.bits[24:22] == 3'b100) && (inst.bits[20:18] == 3'b100) &&
++                   (inst.bits[15:13] == 3'b100) && (inst.bits[12:10] == 3'b000) &&
++                   (inst.bits[4:0] == 5'b00000);
++    is_msetd     = is_cfg && (inst.bits[24:18] == 7'b1000100) && (inst.bits[17:15] == 3'b000) &&
++                   (inst.bits[14:13] != 2'b11);
++    is_vme_ld    = (inst.opcode == LOAD) &&
++                   (inst.bits[21:18] == 4'b1001) && (inst.bits[7:5] == 3'b111) &&
++                   (inst.bits[4:0] == 5'b00000);
++    is_vme_st    = (inst.opcode == STORE) &&
+                    (inst.bits[21:18] == 4'b1001) && (inst.bits[7:5] == 3'b111) &&
+                    (inst.bits[4:0] == 5'b00000);
+     is_vtxmm     = (inst.opcode == RVV) && (inst.bits[24:19] == 6'b111100);
+@@ -240,7 +264,27 @@ module RvvFrontEnd#(parameter N = 4,
+                    (inst.bits[24:19] == 6'b010000) && (inst.bits[18] == 1'b1) &&
+                    (inst.bits[17:13] == 5'b11100) && (inst.bits[12:8] == 5'b00000) &&
+                    (inst.bits[4:0] == 5'b00000);
+-    return is_vme_ldst || is_vtxmm || is_vtzero || is_vtmv_vt || is_vtmv_tv || is_vtdiscard;
++    is_narrow    = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b001) &&
++                   (inst.bits[24:19] == 6'b010010) && (inst.bits[12:8] == 5'b11101);
++    is_vse16     = (inst.opcode == STORE) && !is_vme_st &&
++                   (inst.bits[7:5] == 3'b101) && (inst.bits[20:19] == 2'b00);
++    if (is_msetm || is_msetmi)          return 4'd2; // OP_MSET
++    if (is_msetd)                       return 4'd3; // OP_MSET_DIM
++    if (is_cfg)                         return 4'd1; // OP_VSET
++    if (is_vtzero || is_vtmv_tv || is_vme_ld) return 4'd4; // OP_TILE_SEED
++    if (is_vtxmm)                       return 4'd5; // OP_TILE_MAC
++    if (is_vtmv_vt)                     return 4'd6; // OP_TILE_DRAIN_MV
++    if (is_vme_st)                      return 4'd7; // OP_TILE_STORE
++    if (is_vtdiscard)                   return 4'd8; // OP_TILE_DISCARD
++    if (is_narrow)                      return 4'd9; // OP_VEC_NARROW
++    if (is_vse16)                       return 4'd10; // OP_VEC_STORE16
++    return 4'd11;                                    // OP_VEC_OTHER
++  endfunction
++
++  function automatic logic is_vme_tile_inst(input RVVInstruction inst);
++    logic [3:0] cls;
++    cls = classify_vme_op(inst);
++    return (cls >= 4'd4) && (cls <= 4'd8);
+   endfunction
+ 
+   logic inst_accepted [N-1:0];
+@@ -251,12 +295,13 @@ module RvvFrontEnd#(parameter N = 4,
+     for (int i = 0; i < N; i++) begin
+       int actx;
+       actx = ctx_of(inst_data_i[i].rob_tag);
+-      inst_accepted[i]       = inst_ready_o[i] && inst_valid_i[i] && !ctx_flush_i[actx];
+-      valid_inst_count_d    += count_t'(inst_accepted[i]);
+-      e2_accept_valid_o[i]   = inst_accepted[i];
+-      e2_accept_ctx_o[i]     = CTX_BITS'(actx);
+-      e2_accept_is_tile_o[i] = is_vme_tile_inst(inst_data_i[i]);
+-      e2_accept_rob_tag_o[i] = inst_data_i[i].rob_tag;
++      inst_accepted[i]        = inst_ready_o[i] && inst_valid_i[i] && !ctx_flush_i[actx];
++      valid_inst_count_d     += count_t'(inst_accepted[i]);
++      e2_accept_valid_o[i]    = inst_accepted[i];
++      e2_accept_ctx_o[i]      = CTX_BITS'(actx);
++      e2_accept_op_class_o[i] = inst_accepted[i] ? classify_vme_op(inst_data_i[i]) : 4'd0;
++      e2_accept_is_tile_o[i]  = is_vme_tile_inst(inst_data_i[i]);
++      e2_accept_rob_tag_o[i]  = inst_data_i[i].rob_tag;
+       if (inst_accepted[i] && e2_accept_is_tile_o[i] && e1_region_parked_i[actx]) begin
+         e2_parked_accept_err_o[actx] = 1'b1;
+       end
+@@ -398,6 +443,7 @@ module RvvFrontEnd#(parameter N = 4,
+       vlmax[i] = 0;
+       vconfig_change[i] = 0;
+       setvl_reserved_bits[i] = 0;
++      mode_check_clamp_viol_o[i] = 1'b0;
+ `ifdef ZVT_ON
+       mset_writes_rd[i] = 0;
+       mset_rd_data[i] = 0;
+@@ -405,7 +451,6 @@ module RvvFrontEnd#(parameter N = 4,
+       is_msettn[i] = 0;
+       is_msettype[i] = 0;
+ `endif
+-
+       if (valid_inst_q[i] &&
+           (inst_q[i].opcode == RVV) &&
+           (inst_q[i].bits[7:5] == 3'b111)) begin
+@@ -506,25 +551,31 @@ module RvvFrontEnd#(parameter N = 4,
+                 lane_out[i].lmul_orig = LMUL1;
+                 lane_out[i].tk = (reg_read_data_i[2*i][7:5] > 3'd4)
+                                             ? 3'd4 : reg_read_data_i[2*i][7:5];
++                if (reg_read_data_i[2*i][7:5] > 3'd4) mode_check_clamp_viol_o[i] = 1'b1;
+               end
+               SEW16: begin
+                 lane_out[i].lmul_orig = LMUL2;
+                 lane_out[i].tk = (reg_read_data_i[2*i][7:5] > 3'd2)
+                                             ? 3'd2 : reg_read_data_i[2*i][7:5];
++                if (reg_read_data_i[2*i][7:5] > 3'd2) mode_check_clamp_viol_o[i] = 1'b1;
+               end
+               SEW32: begin
+                 lane_out[i].lmul_orig = LMUL4;
+                 lane_out[i].tk = (reg_read_data_i[2*i][7:5] > 3'd1)
+                                             ? 3'd1 : reg_read_data_i[2*i][7:5];
++                if (reg_read_data_i[2*i][7:5] > 3'd1) mode_check_clamp_viol_o[i] = 1'b1;
+               end
+               default: begin
+                 lane_out[i].lmul_orig = LMULRESERVED;
+                 lane_out[i].tk = 3'd0;
++                mode_check_clamp_viol_o[i] = 1'b1;
+               end
+             endcase
+             // tm = min(tm, LMUL*EVE, ETE) = min(tm, 16)
+             lane_out[i].tm = (reg_read_data_i[2*i][23:10] > TILE_EDGE_DIM)
+                                         ? TILE_EDGE_DIM : reg_read_data_i[2*i][23:10];
++            if (reg_read_data_i[2*i][23:10] > TILE_EDGE_DIM || setvl_reserved_bits[i])
++              mode_check_clamp_viol_o[i] = 1'b1;
+           end else begin
+             // Unconfigured (mtwiden == 0): mtype is 0, vtype takes rs2 as if by vsetvl.
+             lane_out[i].tk        = 3'b000;
+@@ -596,6 +647,7 @@ module RvvFrontEnd#(parameter N = 4,
+                 logic [13:0] msettm_new_tm;
+                 msettm_new_tm = (reg_read_data_i[2*i] > {18'd0, TILE_EDGE_DIM}) ? TILE_EDGE_DIM
+                                                                                 : reg_read_data_i[2*i][13:0];
++                if (reg_read_data_i[2*i] > {18'd0, TILE_EDGE_DIM}) mode_check_clamp_viol_o[i] = 1'b1;
+                 lane_out[i].tm = msettm_new_tm;
+                 mset_writes_rd[i] = 1;
+                 mset_rd_data[i] = {18'd0, msettm_new_tm};
+@@ -618,6 +670,7 @@ module RvvFrontEnd#(parameter N = 4,
+                 endcase
+                 msettk_new_tk = (reg_read_data_i[2*i] > {29'd0, kmax}) ? kmax
+                                                                        : reg_read_data_i[2*i][2:0];
++                if (reg_read_data_i[2*i] > {29'd0, kmax}) mode_check_clamp_viol_o[i] = 1'b1;
+                 lane_out[i].tk = msettk_new_tk;
+                 mset_writes_rd[i] = 1;
+                 mset_rd_data[i] = {29'd0, msettk_new_tk};
+@@ -849,16 +902,65 @@ module RvvFrontEnd#(parameter N = 4,
+       disabled_mode_trap[i]   = 1'b0;
+ `endif
+ 
+-      // C045 sealed-table policy hook (default-tied 0 in C043).
+-      mode_check_valid_o[i] = valid_inst_q[i] && (vconfig_change[i]
++      // C045 sealed-table policy & declaration front exports (default-tied 0 in C043/C044).
++      mode_check_valid_o[i]      = valid_inst_q[i] && (vconfig_change[i]
+ `ifdef ZVT_ON
+           || mset_writes_rd[i] || is_tile_op[i]
+ `endif
+       );
++      mode_check_inst_valid_o[i] = valid_inst_q[i];
++      mode_check_op_class_o[i]   = valid_inst_q[i] ? classify_vme_op(inst_q[i]) : 4'd0;
++      mode_check_frm_o[i]        = frm_q[i];
++      mode_check_prev_vl_nz_o[i] = (lane_in[i].vl != '0);
++`ifdef ZVT_ON
++      mode_check_mset_is_tn_o[i] = is_msettn[i];
++      if (valid_inst_q[i] && (inst_q[i].opcode == RVV) && (inst_q[i].bits[7:5] == 3'b110) &&
++          (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[18] == 1'b1) &&
++          (inst_q[i].bits[17:13] == 5'b11110) && (inst_q[i].bits[12:8] == 5'b00000)) begin
++        // vtzero: dst tile in rd[4:1]
++        mode_check_tile_idx_o[i]  = inst_q[i].bits[4:1];
++        mode_check_seed_kind_o[i] = 2'd1; // SEED_VTZERO
++      end else if (valid_inst_q[i] && (inst_q[i].opcode == RVV) && (inst_q[i].bits[7:5] == 3'b110) &&
++                   (inst_q[i].bits[24:19] == 6'b010111) && (inst_q[i].bits[18] == 1'b1) &&
++                   (inst_q[i].bits[4:0] == 5'b00000)) begin
++        // vtmv.t.v: TSS tile in rs1[30:27]
++        mode_check_tile_idx_o[i]  = reg_read_data_i[2*i][30:27];
++        mode_check_seed_kind_o[i] = 2'd2; // SEED_VTMV_TV
++      end else if (valid_inst_q[i] && (inst_q[i].opcode == LOAD) &&
++                   (inst_q[i].bits[21:18] == 4'b1001) && (inst_q[i].bits[7:5] == 3'b111) &&
++                   (inst_q[i].bits[4:0] == 5'b00000)) begin
++        // vtle: TSS tile in rs2[30:27]
++        mode_check_tile_idx_o[i]  = reg_read_data_i[(2*i) + 1][30:27];
++        mode_check_seed_kind_o[i] = 2'd3; // SEED_VTLE
++      end else if (valid_inst_q[i] && (inst_q[i].opcode == RVV) &&
++                   (inst_q[i].bits[24:19] == 6'b111100)) begin
++        // vtxmm/vtfmm: dst tile in rd[4:1]
++        mode_check_tile_idx_o[i]  = inst_q[i].bits[4:1];
++        mode_check_seed_kind_o[i] = 2'd0;
++      end else if (valid_inst_q[i] && (inst_q[i].opcode == RVV) && (inst_q[i].bits[7:5] == 3'b110) &&
++                   (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[18] == 1'b1) &&
++                   (inst_q[i].bits[17:13] == 5'b11111)) begin
++        // vtmv.v.t: TSS tile in rs1[30:27]
++        mode_check_tile_idx_o[i]  = reg_read_data_i[2*i][30:27];
++        mode_check_seed_kind_o[i] = 2'd0;
++      end else if (valid_inst_q[i] && (inst_q[i].opcode == STORE) &&
++                   (inst_q[i].bits[21:18] == 4'b1001) && (inst_q[i].bits[7:5] == 3'b111) &&
++                   (inst_q[i].bits[4:0] == 5'b00000)) begin
++        // vtse: TSS tile in rs2[30:27]
++        mode_check_tile_idx_o[i]  = reg_read_data_i[(2*i) + 1][30:27];
++        mode_check_seed_kind_o[i] = 2'd0;
++      end else begin
++        mode_check_tile_idx_o[i]  = 4'd0;
++        mode_check_seed_kind_o[i] = 2'd0;
++      end
++`else
++      mode_check_mset_is_tn_o[i] = 1'b0;
++      mode_check_tile_idx_o[i]   = 4'd0;
++      mode_check_seed_kind_o[i]  = 2'd0;
++`endif
+       mode_check_state_o[i] = lane_out[i];
+       mode_check_ctx_o[i]   = lane_ctx[i][CTX_BITS-1:0];
+-      policy_reject_trap[i] = mode_check_valid_o[i] && mode_policy_reject_i[i];
+-
++      policy_reject_trap[i] = valid_inst_q[i] && mode_policy_reject_i[i];
+       // vill is checked here only for vector arithmetic/ALU instructions (opcode == RVV).
+       // Vector loads and stores (and whole-register moves) are excluded: loads/stores that
+       // violate vill are trapped in scalar decode to avoid hanging the scalar LSU.
+@@ -895,6 +997,7 @@ module RvvFrontEnd#(parameter N = 4,
+       end
+ 
+       walk_trap_seen[lane_ctx[i]] = walk_trap_seen[lane_ctx[i]] || unaligned_trap_valid[i];
++      mode_check_settle_fire_o[i] = valid_inst_q[i] && !walk_trap_seen[lane_ctx[i]] && !ctx_flush_i[lane_ctx[i]];
+       if (valid_inst_q[i] && !walk_trap_seen[lane_ctx[i]]) begin
+         ctx_state[lane_ctx[i]] = lane_out[i];
+       end

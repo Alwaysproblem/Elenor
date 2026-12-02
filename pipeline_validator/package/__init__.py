@@ -14,17 +14,32 @@ from .package_ir import (
   validate_package,
 )
 from .seal import package_hash, seal, verify, verify_control_plane, verify_image
+from .vme_policy import (
+  ChainEntry,
+  ModeEntry,
+  TransitionEntry,
+  VmePolicyPayload,
+  compile_vme_policy,
+  decode_policy_words,
+  validate_mode_table_static,
+)
 
 __all__ = [
+  "ChainEntry",
   "DeviceCaps",
   "ElenorPackage",
   "GraphSchedule",
   "LoadedPackage",
+  "ModeEntry",
   "PackageError",
   "PackageHeader",
   "PackageSection",
   "RelocationEntry",
+  "TransitionEntry",
+  "VmePolicyPayload",
   "check_target",
+  "compile_vme_policy",
+  "decode_policy_words",
   "encode",
   "layouts_coexist",
   "load_file",
@@ -34,6 +49,7 @@ __all__ = [
   "patch_allowed",
   "seal",
   "validate",
+  "validate_mode_table_static",
   "validate_package",
   "verify",
   "verify_control_plane",

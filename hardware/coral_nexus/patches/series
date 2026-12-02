@@ -24,3 +24,4 @@ coralnpu:w4/0402-scalar-float-load-test.patch
 coralnpu:w3/0201-rvv-owner-context.patch
 coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch
 coralnpu:w3/0301-vme-region-lease.patch
+coralnpu:w3/0302-vme-policy-store.patch

@@ -23,6 +23,7 @@ from ..execution_ir import GlobalBinding
 from .binding_ir import PackageError, parse_strict
 from .seal import verify, verify_control_plane, verify_image
 from .slot_freeze import check_measurements
+from .vme_policy import VmePolicyPayload, compile_vme_policy
 
 
 def _freeze(value: Any) -> Any:
@@ -41,6 +42,7 @@ class LoadedPackage:
   package_hash: str
   text: bytes  # executable PT_LOAD payload of the exact ELF verified at load
   _raw: dict[str, Any]
+  vme_policy: VmePolicyPayload
 
   def to_dict(self) -> dict[str, Any]:
     return copy.deepcopy(self._raw)
@@ -80,11 +82,13 @@ def load_text(
   verify_control_plane(package, compiled_text, hw=hw, sim=sim, actual_bindings=actual_bindings)
   payload = verify_image(package, image_bytes)
   check_target(package, target)
+  policy = compile_vme_policy(package)
   return LoadedPackage(
     view=_freeze(package),
     package_hash=package["package_hash"],
     text=bytes(payload),
     _raw=copy.deepcopy(package),
+    vme_policy=policy,
   )
 
 

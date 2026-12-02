@@ -17,12 +17,17 @@ text to HBM. Each ProgramService serves one Tile's ordered PROGRAM channel, inde
 from __future__ import annotations
 
 import hashlib
+import struct
 from dataclasses import dataclass
+from typing import Any
 
 from ..execution_ir import GlobalBinding
 from ..memory.allocator import AllocationHandle, MemoryInvariantError
 from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
+from ..package.binding_ir import PackageError
+from ..package.vme_policy import decode_policy_words
+from .abi import TrustedProgramSetup
 from .tile_port import BoundaryMessage
 
 CHUNK_BYTES = 64
@@ -44,6 +49,7 @@ class ProgramImage:
   package_hash: bytes  # 32 bytes
   program_epoch: int
   text: bytes
+  vme_policy_words: tuple[int, ...] = ()
 
   def __post_init__(self) -> None:
     for name, val in (("program_id", self.program_id), ("version", self.version)):
@@ -59,6 +65,82 @@ class ProgramImage:
       raise TypeError("ProgramImage.program_epoch must be a non-negative int")
     if not isinstance(self.text, bytes) or not self.text:
       raise TypeError("ProgramImage.text must be non-empty bytes")
+    if not isinstance(self.vme_policy_words, tuple) or not all(
+      type(w) is int for w in self.vme_policy_words
+    ):
+      raise TypeError("ProgramImage.vme_policy_words must be a tuple of ints")
+
+
+@dataclass(frozen=True)
+class TrustedVmeProgramSetup:
+  """Reusable trusted C039 + C045 setup adapter payload for a Loader-verified program image.
+
+  Binds the C039 `install_service` trusted setup identity/digest/placement to the exact
+  Loader-compiled `vme_policy_store` 64-bit setup word stream under the same
+  `(program_id, version, package_hash, program_epoch, slot_address)` 5-tuple.
+  Fails closed if `vme_policy_words` is missing, malformed, or out of container bounds.
+  """
+
+  program_id: int
+  version: int
+  package_hash: bytes
+  program_epoch: int
+  slot_address: int
+  text_base: int
+  text_bytes: int
+  text_sha256: bytes
+  entry_pc: int
+  vme_policy_words: tuple[int, ...]
+
+  def __post_init__(self) -> None:
+    _ = self.to_c039_setup()
+    if not isinstance(self.vme_policy_words, tuple) or not self.vme_policy_words:
+      raise ValueError("TrustedVmeProgramSetup.vme_policy_words must be a non-empty tuple of ints")
+    if not all(type(w) is int and 0 <= w < (1 << 64) for w in self.vme_policy_words):
+      raise ValueError("TrustedVmeProgramSetup.vme_policy_words must contain 64-bit unsigned ints")
+    try:
+      _ = decode_policy_words(self.vme_policy_words)
+    except (PackageError, ValueError) as exc:
+      raise ValueError(f"malformed vme_policy_words: {exc}") from exc
+  @property
+  def is_vme(self) -> bool:
+    return bool(decode_policy_words(self.vme_policy_words)["is_vme"])
+
+  @property
+  def policy_sha256(self) -> str:
+    raw = b"".join(struct.pack("<Q", w) for w in self.vme_policy_words)
+    return hashlib.sha256(raw).hexdigest()
+
+  def to_c039_setup(self) -> TrustedProgramSetup:
+    """Export the exact C ABI v2 trusted setup beat for `install_service` / `bp_begin`."""
+    return TrustedProgramSetup(
+      program_id=self.program_id,
+      version=self.version,
+      package_hash=self.package_hash,
+      program_epoch=self.program_epoch,
+      slot_address=self.slot_address,
+      text_base=self.text_base,
+      text_bytes=self.text_bytes,
+      text_sha256=self.text_sha256,
+      entry_pc=self.entry_pc,
+    )
+
+  def to_adapter_payload(self) -> dict[str, Any]:
+    """Serialize the identity-bound C039 setup + C045 policy stream for `vme_program_policy_adapter`."""
+    return {
+      "program_id": self.program_id,
+      "version": self.version,
+      "package_hash": self.package_hash,
+      "program_epoch": self.program_epoch,
+      "slot_address": self.slot_address,
+      "text_base": self.text_base,
+      "text_bytes": self.text_bytes,
+      "text_sha256": self.text_sha256,
+      "entry_pc": self.entry_pc,
+      "is_vme": self.is_vme,
+      "policy_sha256": self.policy_sha256,
+      "vme_policy_words": self.vme_policy_words,
+    }
 
 
 @dataclass
@@ -95,8 +177,8 @@ class ProgramService:
       "ready": 0,
       "invalidates": 0,
       "rejects": 0,
+      "policy_setups_emitted": 0,
     }
-
   def _key3(self, f: dict) -> tuple[int, int, bytes]:
     pkg = f.get("package_hash")
     if isinstance(pkg, memoryview):
@@ -269,6 +351,71 @@ class ProgramService:
     rec = self._installs.get((program_id, version, self._epochs[(program_id, version)], package_hash))
     return rec is not None and rec.acked and not rec.invalidating
 
+  def trusted_vme_setup(
+    self,
+    program_id: int,
+    version: int,
+    package_hash: bytes,
+    *,
+    slot_address: int,
+    text_base: int | None = None,
+    entry_pc: int | None = None,
+    epoch: int | None = None,
+  ) -> TrustedVmeProgramSetup:
+    """Build a trusted C039 + C045 setup adapter payload from a registered Loader-verified image."""
+    image = self._lookup_image(program_id, version, package_hash)
+    if image is None:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("UNKNOWN_IMAGE", f"program {program_id} v{version} not registered")
+    expected_epoch = self._epochs[(image.program_id, image.version)]
+    use_epoch = expected_epoch if epoch is None else epoch
+    if use_epoch != expected_epoch:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("EPOCH_MISMATCH", f"{use_epoch} != {expected_epoch}")
+    if not image.vme_policy_words:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("MISSING_VME_POLICY", f"program {image.program_id} has no sealed policy")
+    base = slot_address if text_base is None else text_base
+    entry = base if entry_pc is None else entry_pc
+    try:
+      setup = TrustedVmeProgramSetup(
+        program_id=image.program_id,
+        version=image.version,
+        package_hash=image.package_hash,
+        program_epoch=use_epoch,
+        slot_address=slot_address,
+        text_base=base,
+        text_bytes=len(image.text),
+        text_sha256=hashlib.sha256(image.text).digest(),
+        entry_pc=entry,
+        vme_policy_words=image.vme_policy_words,
+      )
+    except ValueError as exc:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("MALFORMED_VME_POLICY", str(exc)) from exc
+    self.stats["policy_setups_emitted"] += 1
+    return setup
+
+  def policy_words_for_install(self, msg: BoundaryMessage) -> tuple[int, ...]:
+    """Transport reader: return verified `vme_policy_words` for a live armed PROGRAM install."""
+    if msg.message_type not in ("PROGRAM_INSTALL", "PROGRAM_READY"):
+      raise ProgramServiceError("BAD_PROGRAM_MESSAGE", msg.message_type)
+    rec = self._installs.get(self._key4(msg.fields))
+    if rec is None or rec.invalidating:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("UNKNOWN_INSTALL", str(msg.fields.get("program_id")))
+    if not rec.image.vme_policy_words:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError(
+        "MISSING_VME_POLICY", f"program {rec.image.program_id} has no sealed policy"
+      )
+    try:
+      _ = decode_policy_words(rec.image.vme_policy_words)
+    except (PackageError, ValueError) as exc:
+      self.stats["rejects"] += 1
+      raise ProgramServiceError("MALFORMED_VME_POLICY", str(exc)) from exc
+    return rec.image.vme_policy_words
+
   def snapshot(self) -> dict:
     return {
       "stats": dict(self.stats),
@@ -282,6 +429,7 @@ class ProgramService:
           "ready_handle": rec.ready_handle,
           "bytes_served": rec.bytes_served,
           "image_bytes": len(rec.image.text),
+          "policy_word_count": len(rec.image.vme_policy_words),
         }
         for (pid, version, epoch, _hash), rec in self._installs.items()
       },

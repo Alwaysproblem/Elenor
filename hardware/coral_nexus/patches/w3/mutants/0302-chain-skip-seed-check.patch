@@ -1,0 +1,31 @@
+diff --git a/vme_decl_front.sv b/vme_decl_front.sv
+--- a/vme_decl_front.sv
++++ b/vme_decl_front.sv
+@@ -521,10 +521,9 @@
+                       rej   = 1'b1;
+                       fcode = (work_chain[c][c_idx] == CHAIN_ST_FINALIZED)
+                               ? PFLT_ACCUMULATE_AFTER_FINAL : PFLT_DUPLICATE_FIRST;
+-                    end else if ((work_seeded[c] & pol.chains[c_idx].dst_tile_mask) !=
+-                                 pol.chains[c_idx].dst_tile_mask) begin
+-                      rej   = 1'b1;
+-                      fcode = PFLT_UNSEEDED_DST_TILE;
++                    end else if (1'b0) begin
++                      // MUTANT: skip explicit dst-mt seed check (implicit zeroing bug)
++                      rej   = 1'b1;
+                     end else begin
+                       work_chain[c][c_idx] = CHAIN_ST_OPEN;
+                       lane_chain_first[i]  = 1'b1;
+@@ -558,10 +557,9 @@
+                       rej   = 1'b1;
+                       fcode = (work_chain[c][c_idx] == CHAIN_ST_FINALIZED)
+                               ? PFLT_ACCUMULATE_AFTER_FINAL : PFLT_DUPLICATE_FIRST;
+-                    end else if ((work_seeded[c] & pol.chains[c_idx].dst_tile_mask) !=
+-                                 pol.chains[c_idx].dst_tile_mask) begin
+-                      rej   = 1'b1;
+-                      fcode = PFLT_UNSEEDED_DST_TILE;
++                    end else if (1'b0) begin
++                      // MUTANT: skip explicit dst-mt seed check on single-step FIRST|FINAL
++                      rej   = 1'b1;
+                     end else begin
+                       work_chain[c][c_idx] = CHAIN_ST_FINALIZED;
+                       lane_chain_sff[i]    = 1'b1;

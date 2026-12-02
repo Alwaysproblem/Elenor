@@ -1,0 +1,14 @@
+diff --git a/vme_decl_front.sv b/vme_decl_front.sv
+--- a/vme_decl_front.sv
++++ b/vme_decl_front.sv
+@@ -391,8 +391,8 @@
+           end else begin
+             find_mode(pol, mt, vt, m_found, m_en, m_st);
+             if (!m_found) begin
+-              rej   = 1'b1;
+-              fcode = PFLT_MODE_NOT_IN_TABLE;
++              // MUTANT: accept unlisted modes (bypasses per-slot sealed table)
++              lane_mode_trans[i] = 1'b1;
+             end else if (!m_en) begin
+               rej   = 1'b1;
+               fcode = PFLT_DISABLED_MODE;

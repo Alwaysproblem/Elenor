@@ -1,0 +1,41 @@
+diff --git a/vme_decl_front.sv b/vme_decl_front.sv
+--- a/vme_decl_front.sv
++++ b/vme_decl_front.sv
+@@ -472,23 +472,9 @@
+ 
+           // 4c. Post-FINAL accumulate / drain whitelist checks on tile ops (F7)
+           if (!rej) begin
+-            if ((cls == VME_OP_TILE_SEED || cls == VME_OP_TILE_MAC || cls == VME_OP_TILE_DISCARD) &&
+-                tile_in_finalized) begin
+-              rej   = 1'b1;
+-              fcode = PFLT_ACCUMULATE_AFTER_FINAL;
+-            end else if (in_final_drain) begin
+-              if (cls == VME_OP_TILE_DRAIN_MV) begin
+-                if (!pol.drain_whitelist[DRAIN_BIT_VTMV_VT]) begin
+-                  rej   = 1'b1;
+-                  fcode = PFLT_DRAIN_WHITELIST_VIOL;
+-                end else begin
+-                  lane_drain_op[i] = 1'b1;
+-                end
+-              end else begin
+-                rej   = 1'b1;
+-                fcode = (cls == VME_OP_TILE_MAC) ? PFLT_ACCUMULATE_AFTER_FINAL
+-                                                 : PFLT_DRAIN_WHITELIST_VIOL;
+-              end
++            // MUTANT: skip post-FINAL drain whitelist & accumulate-after-FINAL guard
++            if (in_final_drain && (cls == VME_OP_TILE_DRAIN_MV)) begin
++              lane_drain_op[i] = 1'b1;
+             end
+           end
+ 
+@@ -585,8 +571,8 @@
+           end else if ((cls == VME_OP_VEC_STORE16) && pol.drain_whitelist[DRAIN_BIT_VSE16]) begin
+             lane_drain_op[i] = 1'b1;
+           end else begin
+-            rej   = 1'b1;
+-            fcode = PFLT_DRAIN_WHITELIST_VIOL;
++            // MUTANT: allow arbitrary non-whitelist vector op after FINAL
++            rej   = 1'b0;
+           end
+         end
+       end

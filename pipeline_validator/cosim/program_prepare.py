@@ -56,9 +56,7 @@ class PreparedPrograms:
     }
 
 
-def load_program_release(
-  scenario_path: Path, package_root: Path, *, config_path: Path
-) -> ProgramRelease:
+def load_program_release(scenario_path: Path, package_root: Path, *, config_path: Path) -> ProgramRelease:
   """Verify images and their control plane before constructing trusted C ABI setup."""
   scenario = yaml.safe_load(scenario_path.read_text())
   if scenario.get("schema") != "cn_program_scenario/v1" or set(scenario["slots"]) != {"A", "B"}:
@@ -161,6 +159,7 @@ def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = 
       bytes.fromhex(loaded.package_hash),
       0,
       loaded.text,
+      loaded.vme_policy.to_setup_words(),
     )
     service.register_image(image, hbm_iova=scenario["slots"][slot]["hbm_iova"])
     images[slot] = image

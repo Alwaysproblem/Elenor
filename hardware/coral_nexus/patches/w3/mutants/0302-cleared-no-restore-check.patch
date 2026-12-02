@@ -1,0 +1,14 @@
+diff --git a/vme_decl_front.sv b/vme_decl_front.sv
+--- a/vme_decl_front.sv
++++ b/vme_decl_front.sv
+@@ -450,8 +450,8 @@
+               rej   = 1'b1;
+               fcode = PFLT_SLOT_NOT_RESIDENT;
+             end else if (work_mode[c] == MODE_ST_CLEARED) begin
+-              rej   = 1'b1;
+-              fcode = PFLT_MISSING_RESTORE_PREAMBLE;
++              // MUTANT: omit CLEARED restore check before tile use
++              rej   = 1'b0;
+             end else if (work_mode[c] == MODE_ST_NONE) begin
+               rej   = 1'b1;
+               fcode = PFLT_MT_UNCONFIGURED;
