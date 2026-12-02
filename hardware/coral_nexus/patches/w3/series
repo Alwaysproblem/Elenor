@@ -155,3 +155,18 @@ coralnpu:w3/0404-native-parent-identity.patch
 #   hdl/verilog/rvv/design/rvv_backend.sv (per-Context CQ/LCQ/UQ, multi_fifo_owner shared RSs with directed clear_owner + rs_cleared_rob_cnt sum to ROB, non-HOL RR dispatch arbiter, sliced ROB + flush_gen + epoch quiesce guard, isolated VRF, directed ctx_flush_i/ctx_cancel_i)
 #   hdl/verilog/rvv/design/RvvCore.sv & hdl/chisel/src/coralnpu/rvv/RvvCore.scala (pass CONTEXT_COUNT & ctx_flush/ctx_cancel into rvv_backend)
 coralnpu:w3/0201-rvv-owner-context.patch
+#
+# [C043 / W3-02] Per-Context vtype/mtype/vl/frm settlement & runtime frm {5,6,7}
+#   rejection + C044/C045 mode snapshot/policy hooks, ordered per-Context FCSR
+#   fflags/vxsat ledgers, owner/txn/generation-tracked RVV & VME LSU paths with
+#   per-Context LSU RS (non-HoL credit isolation), and non-destructive cancel
+#   drain + same-beat ctx_generation invalidation:
+#   hdl/verilog/rvv/inc/rvv_backend.svh (owner/txn/ctx_generation/isolated fields on UOP_RVV2LSU_t/LSU_MAP_INFO_t/UOP_LSU2RVV_t/UOP_VME2LSU_t/UOP_LSU2VME_t)
+#   hdl/verilog/rvv/design/RvvFrontEnd.sv (per-Context trap isolation, runtime frm in {5,6,7} rejection, disabled INT8 mode rejection, ctx_config_state_o for C044, mode_policy_reject_i hook for C045, trap_reason_o)
+#   hdl/verilog/rvv/design/rvv_backend_dispatch.sv (populate LSU owner/txn/ctx_generation/lsu_is_store/has_rs)
+#   hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv (per-Context associative LSU tracking table, owner+txn+gen completion matching, non-destructive cancel preserving issued in-flight ops, local unissued cancel drain, same-beat ctx_generation invalidation)
+#   hdl/verilog/rvv/design/rvv_backend_retire.sv (export cn_flags_owner_o and rt2vcsr_owner_o)
+#   hdl/verilog/rvv/design/Zvt/{zvt_ctrl,zvt}.sv (owner/txn/gen on UOP_VME2LSU_t and owner/gen/isolated checks on UOP_LSU2VME_t; numeric lanes untouched)
+#   hdl/verilog/rvv/design/rvv_backend.sv (per-Context u_lsu_rs with ctx-ready RR egress arbiter, per-Context ordered FCSR flags ledger, u_lsu_remap & Zvt wiring)
+#   hdl/verilog/rvv/design/RvvCore.sv (export C043 sideband/ledger/observability ports with backward-compatible defaults)
+coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch

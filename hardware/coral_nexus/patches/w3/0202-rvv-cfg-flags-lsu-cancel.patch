@@ -1,0 +1,1777 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+index 4dba9de..7d931ae 100644
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -505,7 +505,8 @@ object GenerateCoreShimSource {
+           |""".stripMargin
+     }
+ 
+-    coreInstantiation += """  RvvCore#(
++    coreInstantiation += """  /* verilator lint_off PINMISSING */
++        |  RvvCore#(
+         |      .N (GENN),
+         |      .CONTEXT_COUNT(CTXCOUNT),
+         |      .CTX_BITS(CTXBITS),
+@@ -656,7 +657,8 @@ object GenerateCoreShimSource {
+       }
+     }
+ 
+-    coreInstantiation += """  /* verilator lint_on WIDTHEXPAND */
++    coreInstantiation += """  /* verilator lint_on PINMISSING */
++                           |  /* verilator lint_on WIDTHEXPAND */
+                            |  /* verilator lint_on WIDTHTRUNC */
+                            |""".stripMargin
+     for (i <- 0 until numRetireLanes) {
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+index 604087a..edc0e14 100644
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -122,9 +122,8 @@ module RvvCore #(parameter N = 4,
+   output logic [`NUM_RT_UOP-1:0] cn_flags_valid_o,
+   output logic [`NUM_RT_UOP-1:0][`ROB_TAG_WIDTH-1:0] cn_flags_tag_o,
+   output logic [`NUM_RT_UOP-1:0][4:0] cn_fflags_o,
+-  output logic [`NUM_RT_UOP-1:0] cn_vxsat_o
++  output logic [`NUM_RT_UOP-1:0] cn_vxsat_o,
+ `ifdef ZVT_ON
+-  ,
+   // VME to LSU (store data)
+   output logic [`NUM_BLK-1:0] cn_zvt_flags_valid_o,
+   output logic [`NUM_BLK-1:0][`ROB_TAG_WIDTH-1:0] cn_zvt_flags_tag_o,
+@@ -141,8 +140,56 @@ module RvvCore #(parameter N = 4,
+   // VME retirement
+   output logic vmeRtVld_o,
+   output VMERT_t vmeRt_o,
+-  input  logic vmeRtRdy_i
++  input  logic vmeRtRdy_i,
++
++  // C043 (W3-02): VME LSU owner/txn/generation sideband (defaults keep legacy wrappers compatible)
++  output logic [`CN_OWNER_ID_WIDTH-1:0]   uop_vme2lsu_owner_id,
++  output logic [`ROB_TAG_WIDTH-1:0]       uop_vme2lsu_rob_tag,
++  output logic [`ROB_DEPTH_WIDTH-1:0]     uop_vme2lsu_rob_entry,
++  output logic [`CN_FLUSH_GEN_WIDTH-1:0]  uop_vme2lsu_flush_gen,
++  output logic [15:0]                     uop_vme2lsu_ctx_gen,
++  input  logic [`CN_OWNER_ID_WIDTH-1:0]   uop_lsu2vme_owner_id = '0,
++  input  logic [`ROB_TAG_WIDTH-1:0]       uop_lsu2vme_rob_tag = '0,
++  input  logic [`ROB_DEPTH_WIDTH-1:0]     uop_lsu2vme_rob_entry = '0,
++  input  logic [`CN_FLUSH_GEN_WIDTH-1:0]  uop_lsu2vme_flush_gen = '0,
++  input  logic [15:0]                     uop_lsu2vme_ctx_gen = '0,
++  input  logic                            uop_lsu2vme_txn_tag_valid = 1'b0,
++  input  logic                            uop_lsu2vme_isolated = 1'b0,
++  output logic                            vme_lsu_owner_err_o,
+ `endif
++  // C043 (W3-02): Per-Context settlement, policy hook, ordered flags ledger,
++  // LSU owner/txn/generation sideband, and cancel/drain observability.
++  output RVVConfigState                                 ctx_config_state_o [CONTEXT_COUNT],
++  output logic [N-1:0]                                  mode_check_valid_o,
++  output RVVConfigState                                 mode_check_state_o [N-1:0],
++  output logic [N-1:0][CTX_BITS-1:0]                    mode_check_ctx_o,
++  input  logic [N-1:0]                                  mode_policy_reject_i = '0,
++  output logic [2:0]                                    trap_reason_o,
++  output logic [`NUM_RT_UOP-1:0][`CN_OWNER_ID_WIDTH-1:0] cn_flags_owner_o,
++  output logic [CONTEXT_COUNT-1:0][4:0]                 cn_ctx_fflags_o,
++  output logic [CONTEXT_COUNT-1:0]                      cn_ctx_vxsat_o,
++  input  logic [CONTEXT_COUNT-1:0]                      ctx_fcsr_wr_valid = '0,
++  input  logic [CONTEXT_COUNT-1:0][4:0]                 ctx_fcsr_wr_fflags = '0,
++  input  logic [CONTEXT_COUNT-1:0]                      ctx_fcsr_wr_vxsat = '0,
++  input  logic [CONTEXT_COUNT-1:0][15:0]                ctx_gen = '0,
++  input  logic [CONTEXT_COUNT-1:0]                      uop_lsu_ctx_ready_lsu2rvv = '1,
++  output logic [`NUM_LSU-1:0][`CN_OWNER_ID_WIDTH-1:0]   uop_lsu_owner_id_rvv2lsu,
++  output logic [`NUM_LSU-1:0][`ROB_TAG_WIDTH-1:0]       uop_lsu_rob_tag_rvv2lsu,
++  output logic [`NUM_LSU-1:0][`ROB_DEPTH_WIDTH-1:0]     uop_lsu_rob_entry_rvv2lsu,
++  output logic [`NUM_LSU-1:0][`CN_FLUSH_GEN_WIDTH-1:0]  uop_lsu_flush_gen_rvv2lsu,
++  output logic [`NUM_LSU-1:0][15:0]                     uop_lsu_ctx_gen_rvv2lsu,
++  output logic [`NUM_LSU-1:0]                           uop_lsu_is_store_rvv2lsu,
++  input  logic [`NUM_LSU-1:0][`CN_OWNER_ID_WIDTH-1:0]   uop_lsu_owner_id_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0][`ROB_DEPTH_WIDTH-1:0]     uop_lsu_rob_entry_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0][`CN_FLUSH_GEN_WIDTH-1:0]  uop_lsu_flush_gen_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0][15:0]                     uop_lsu_ctx_gen_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0]                           uop_lsu_txn_tag_valid_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0]                           uop_lsu_isolated_lsu2rvv = '0,
++  output logic [CONTEXT_COUNT-1:0][5:0]                 lsu_inflight_cnt_o,
++  output logic [CONTEXT_COUNT-1:0]                      lsu_stale_gen_drop_o,
++  output logic                                          lsu_unmatched_rsp_o,
++  output logic [CONTEXT_COUNT-1:0]                      rob_empty_ctx_o,
++  output logic [CONTEXT_COUNT-1:0]                      ctx_cancel_active_o
+ );
+   logic [N-1:0] frontend_cmd_valid;
+   RVVCmd [N-1:0] frontend_cmd_data;
+@@ -188,7 +235,13 @@ module RvvCore #(parameter N = 4,
+       .config_state(config_state),
+       .vme_mtype_valid_o(vme_mtype_valid_o),
+       .vme_mtype_data_o(vme_mtype_data_o),
+-      .vme_mtype_tag_o(vme_mtype_tag_o)
++      .vme_mtype_tag_o(vme_mtype_tag_o),
++      .ctx_config_state_o(ctx_config_state_o),
++      .mode_check_valid_o(mode_check_valid_o),
++      .mode_check_state_o(mode_check_state_o),
++      .mode_check_ctx_o(mode_check_ctx_o),
++      .mode_policy_reject_i(mode_policy_reject_i),
++      .trap_reason_o(trap_reason_o)
+   );
+ 
+   // Backpressure from backend fifo
+@@ -217,6 +270,12 @@ module RvvCore #(parameter N = 4,
+         uop_lsu_vregfile_data_rvv2lsu[i] = uop_lsu_rvv2lsu[i].vregfile_read_data;
+         uop_lsu_v0_valid_rvv2lsu[i] = uop_lsu_rvv2lsu[i].v0_valid;
+         uop_lsu_v0_data_rvv2lsu[i] = uop_lsu_rvv2lsu[i].v0_data;
++        uop_lsu_owner_id_rvv2lsu[i] = uop_lsu_rvv2lsu[i].owner_id;
++        uop_lsu_rob_tag_rvv2lsu[i] = uop_lsu_rvv2lsu[i].rob_tag;
++        uop_lsu_rob_entry_rvv2lsu[i] = uop_lsu_rvv2lsu[i].rob_entry;
++        uop_lsu_flush_gen_rvv2lsu[i] = uop_lsu_rvv2lsu[i].flush_gen;
++        uop_lsu_ctx_gen_rvv2lsu[i] = uop_lsu_rvv2lsu[i].ctx_generation;
++        uop_lsu_is_store_rvv2lsu[i] = uop_lsu_rvv2lsu[i].lsu_is_store;
+       end
+     end
+ 
+@@ -231,6 +290,12 @@ module RvvCore #(parameter N = 4,
+         uop_lsu_lsu2rvv[i].ff_tail_index = uop_lsu_ff_tail_index_lsu2rvv[i];
+         uop_lsu_lsu2rvv[i].lsu_vstore_last = (
+             uop_lsu_valid_lsu2rvv[i] && uop_lsu_last_lsu2rvv[i]);
++        uop_lsu_lsu2rvv[i].owner_id       = uop_lsu_owner_id_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].rob_entry      = uop_lsu_rob_entry_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].flush_gen      = uop_lsu_flush_gen_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].ctx_generation = uop_lsu_ctx_gen_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].txn_tag_valid  = uop_lsu_txn_tag_valid_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].isolated       = uop_lsu_isolated_lsu2rvv[i];
+         `ifdef TB_SUPPORT
+               uop_lsu_lsu2rvv[i].uop_pc = 0;
+               uop_lsu_lsu2rvv[i].uop_index = 0;
+@@ -302,12 +367,24 @@ module RvvCore #(parameter N = 4,
+   UOP_LSU2VME_t         uop_lsu2vme;
+   logic                 uop_lsu2vme_rdy;
+ 
+-  assign uop_vme2lsu_valid = uop_vme2lsu_vld;
+-  assign uop_vme2lsu_data  = uop_vme2lsu.r_data;
+-  assign uop_vme2lsu_rdy   = uop_vme2lsu_ready;
+-
+-  assign uop_lsu2vme_vld    = uop_lsu2vme_valid;
+-  assign uop_lsu2vme.w_data = uop_lsu2vme_data;
++  assign uop_vme2lsu_valid     = uop_vme2lsu_vld;
++  assign uop_vme2lsu_data      = uop_vme2lsu.r_data;
++  assign uop_vme2lsu_owner_id  = uop_vme2lsu.owner_id;
++  assign uop_vme2lsu_rob_tag   = uop_vme2lsu.rob_tag;
++  assign uop_vme2lsu_rob_entry = uop_vme2lsu.rob_entry;
++  assign uop_vme2lsu_flush_gen = uop_vme2lsu.flush_gen;
++  assign uop_vme2lsu_ctx_gen   = uop_vme2lsu.ctx_generation;
++  assign uop_vme2lsu_rdy       = uop_vme2lsu_ready;
++
++  assign uop_lsu2vme_vld            = uop_lsu2vme_valid;
++  assign uop_lsu2vme.w_data         = uop_lsu2vme_data;
++  assign uop_lsu2vme.owner_id       = uop_lsu2vme_owner_id;
++  assign uop_lsu2vme.rob_tag        = uop_lsu2vme_rob_tag;
++  assign uop_lsu2vme.rob_entry      = uop_lsu2vme_rob_entry;
++  assign uop_lsu2vme.flush_gen      = uop_lsu2vme_flush_gen;
++  assign uop_lsu2vme.ctx_generation = uop_lsu2vme_ctx_gen;
++  assign uop_lsu2vme.txn_tag_valid  = uop_lsu2vme_txn_tag_valid;
++  assign uop_lsu2vme.isolated       = uop_lsu2vme_isolated;
+ `ifdef TB_SUPPORT
+   assign uop_lsu2vme.uop_pc    = 0;
+   assign uop_lsu2vme.uop_index = 0;
+@@ -324,8 +401,13 @@ module RvvCore #(parameter N = 4,
+       .clk(clk),
+       .rst_n(rstn),
+       .ctx_select_i(ctx_select),
++      .ctx_reset_i(ctx_reset),
+       .ctx_flush_i(ctx_flush),
+       .ctx_cancel_i(ctx_cancel),
++      .ctx_gen_i(ctx_gen),
++      .ctx_fcsr_wr_valid_i(ctx_fcsr_wr_valid),
++      .ctx_fcsr_wr_fflags_i(ctx_fcsr_wr_fflags),
++      .ctx_fcsr_wr_vxsat_i(ctx_fcsr_wr_vxsat),
+       .insts_valid_rvs2cq(frontend_cmd_valid),
+       .insts_rvs2cq(frontend_cmd_data),
+       .insts_ready_cq2rvs(insts_ready_cq2rvs),
+@@ -334,11 +416,11 @@ module RvvCore #(parameter N = 4,
+       .uop_lsu_valid_rvv2lsu(uop_lsu_valid_rvv2lsu),
+       .uop_lsu_rvv2lsu(uop_lsu_rvv2lsu),
+       .uop_lsu_ready_lsu2rvv(uop_lsu_ready_lsu2rvv),
++      .uop_lsu_ctx_ready_i(uop_lsu_ctx_ready_lsu2rvv),
+ 
+       .uop_lsu_valid_lsu2rvv(uop_lsu_valid_lsu2rvv),
+       .uop_lsu_lsu2rvv(uop_lsu_lsu2rvv),
+       .uop_lsu_ready_rvv2lsu(uop_lsu_ready_rvv2lsu),
+-
+       .rt_rvs_rvv2rvs(rt_rvs_rvv2rvs),
+       .rt_xrf_valid_rvv2rvs(rt_xrf_valid_rvv2rvs),
+       .rt_rvs_ready_rvs2rvv(rt_rvs_ready_rvs2rvv),
+@@ -356,8 +438,16 @@ module RvvCore #(parameter N = 4,
+ 
+       .cn_flags_valid_o(cn_flags_valid_o),
+       .cn_flags_tag_o(cn_flags_tag_o),
++      .cn_flags_owner_o(cn_flags_owner_o),
+       .cn_fflags_o(cn_fflags_o),
+       .cn_vxsat_o(cn_vxsat_o),
++      .cn_ctx_fflags_o(cn_ctx_fflags_o),
++      .cn_ctx_vxsat_o(cn_ctx_vxsat_o),
++      .lsu_inflight_cnt_o(lsu_inflight_cnt_o),
++      .lsu_stale_gen_drop_o(lsu_stale_gen_drop_o),
++      .lsu_unmatched_rsp_o(lsu_unmatched_rsp_o),
++      .rob_empty_ctx_o(rob_empty_ctx_o),
++      .ctx_cancel_active_o(ctx_cancel_active_o),
+       .trap_valid_rvs2rvv(trap_valid_rvs2rvv),
+       .trap_ready_rvv2rvs(trap_ready_rvv2rvs),
+       .vcsr_valid(vcsr_valid),
+@@ -380,7 +470,8 @@ module RvvCore #(parameter N = 4,
+       .vmeRtRdy(vmeRtRdy_i),
+       .cn_zvt_flags_valid_o(cn_zvt_flags_valid_o),
+       .cn_zvt_flags_tag_o(cn_zvt_flags_tag_o),
+-      .cn_zvt_fflags_o(cn_zvt_fflags_o)
++      .cn_zvt_fflags_o(cn_zvt_fflags_o),
++      .vme_lsu_owner_err_o(vme_lsu_owner_err_o)
+ `endif
+   );
+ 
+diff --git a/hdl/verilog/rvv/design/RvvFrontEnd.sv b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+index 1deb9b1..f1034b3 100644
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -127,7 +127,19 @@ module RvvFrontEnd#(parameter N = 4,
+   // VME configuration writeback per lane
+   output logic [N-1:0] vme_mtype_valid_o,
+   output RegDataT [N-1:0] vme_mtype_data_o,
+-  output logic [N-1:0][`ROB_TAG_WIDTH-1:0] vme_mtype_tag_o
++  output logic [N-1:0][`ROB_TAG_WIDTH-1:0] vme_mtype_tag_o,
++
++  // C043 (W3-02): Per-Context settled config snapshot export (for C044 E1
++  // mode_snapshot) and policy/mode-table rejection hook (for C045).
++  output RVVConfigState ctx_config_state_o [CONTEXT_COUNT],
++  output logic [N-1:0] mode_check_valid_o,
++  output RVVConfigState mode_check_state_o [N-1:0],
++  output logic [N-1:0][CTX_BITS-1:0] mode_check_ctx_o,
++  input  logic [N-1:0] mode_policy_reject_i = '0,
++  // Diagnostic trap reason of the first trapping lane:
++  //   0=NONE, 1=VILL, 2=MSET_ILLEGAL, 3=MT_UNCONFIGURED,
++  //   4=FRM_ILLEGAL, 5=DISABLED_MODE, 6=POLICY_REJECT
++  output logic [2:0] trap_reason_o
+ );
+   localparam COUNTBITS = $clog2(N + 1);
+   typedef logic [COUNTBITS-1:0] count_t;
+@@ -264,7 +276,7 @@ module RvvFrontEnd#(parameter N = 4,
+   RVVConfigState ctx_seed [CONTEXT_COUNT];
+   RVVConfigState ctx_state [CONTEXT_COUNT];
+   RVVConfigState next_config_state [CONTEXT_COUNT];
+-  logic walk_trap_seen;
++  logic [CONTEXT_COUNT-1:0] walk_trap_seen;
+   RegDataT avl [N-1:0];
+   RegDataT vlmax [N-1:0];
+   logic vconfig_change [N-1:0];
+@@ -273,6 +285,13 @@ module RvvFrontEnd#(parameter N = 4,
+   // Whole-register moves ignore vtype (RVV 1.0 16.6); needed for the trap
+   // decision, which is computed during the config walk below.
+   logic [N-1:0] is_whole_reg;
++  logic [N-1:0] is_fp_rounding_op;
++  logic [N-1:0] frm_illegal_trap;
++  logic [N-1:0] is_tile_op;
++  logic [N-1:0] mt_unconfigured_trap;
++  logic [N-1:0] disabled_mode_trap;
++  logic [N-1:0] policy_reject_trap;
++  logic [N-1:0][2:0] unaligned_trap_reason;
+   logic [N-1:0] unaligned_trap_valid;  // Should this instruction trap
+ `ifdef ZVT_ON
+   // tm = min(tm, LMUL*EVE, ETE) = min(tm, 16)
+@@ -309,9 +328,9 @@ module RvvFrontEnd#(parameter N = 4,
+     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+       ctx_state[c] = ctx_seed[c];
+     end
+-    // Global trap prefix: the first trapping lane in lane order stops ALL
+-    // later publications, of every Context.
+-    walk_trap_seen = 1'b0;
++    // Per-Context trap prefix: a trapping lane suppresses younger lanes and
++    // state publication ONLY for its own Context (never corrupting a peer).
++    walk_trap_seen = '0;
+     for (int i = 0; i < N; i++) begin
+       // Lane's incoming state is the latest state of ITS OWN Context, so
+       // interleaved Contexts never observe each other's working state.
+@@ -755,44 +774,91 @@ module RvvFrontEnd#(parameter N = 4,
+                         (inst_q[i].bits[18] == 1'b1) &&
+                         (inst_q[i].bits[12:11] == 2'b00);
+ 
++      // C043 (W3-02): Runtime settlement-point rejection of illegal rounding
++      // modes frm in {5, 6, 7} (including FRDYN=7) on vector/VME FP ops
++      // (OPFVV=3'b001, OPFVF=3'b101). Uses the accept-beat snapshot frm_q[i].
++`ifdef ZVE32F_ON
++      is_fp_rounding_op[i] = (inst_q[i].opcode == RVV) &&
++                             ((inst_q[i].bits[7:5] == 3'b001) ||
++                              (inst_q[i].bits[7:5] == 3'b101));
++      frm_illegal_trap[i]  = is_fp_rounding_op[i] && (frm_q[i] >= 3'd5);
++`else
++      is_fp_rounding_op[i] = 1'b0;
++      frm_illegal_trap[i]  = 1'b0;
++`endif
++
++`ifdef ZVT_ON
++      is_tile_op[i] =
++          ((inst_q[i].opcode == RVV) && !vconfig_change[i] && (
++              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[17:13] == 5'b11111)) || // vtmv.v.t
++              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010111)) || // vtmv.t.v
++              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[17:13] == 5'b11110)) || // vtzero
++              (inst_q[i].bits[24:19] == 6'b111100) // matmul (VTXMMXTVV)
++          )) ||
++          ((inst_q[i].opcode != RVV) && (inst_q[i].bits[21:19] == 3'b100) && (inst_q[i].bits[7:5] == 3'b111)); // vtle/vtse
++      mt_unconfigured_trap[i] = is_tile_op[i] && (lane_out[i].mtwiden == 2'b00);
++      // W3 contract (w3_vme_decl_abi_v1.json disabled_mtwiden=[3]): INT8 is
++      // disabled on the tensor path.
++      disabled_mode_trap[i]   = is_tile_op[i] && (lane_out[i].mtwiden == 2'd3);
++`else
++      is_tile_op[i]           = 1'b0;
++      mt_unconfigured_trap[i] = 1'b0;
++      disabled_mode_trap[i]   = 1'b0;
++`endif
++
++      // C045 sealed-table policy hook (default-tied 0 in C043).
++      mode_check_valid_o[i] = valid_inst_q[i] && (vconfig_change[i]
++`ifdef ZVT_ON
++          || mset_writes_rd[i] || is_tile_op[i]
++`endif
++      );
++      mode_check_state_o[i] = lane_out[i];
++      mode_check_ctx_o[i]   = lane_ctx[i][CTX_BITS-1:0];
++      policy_reject_trap[i] = mode_check_valid_o[i] && mode_policy_reject_i[i];
++
+       // vill is checked here only for vector arithmetic/ALU instructions (opcode == RVV).
+       // Vector loads and stores (and whole-register moves) are excluded: loads/stores that
+       // violate vill are trapped in scalar decode to avoid hanging the scalar LSU.
+       // Configuration instructions (vset*/mset*) do not trap on vill.
+       unaligned_trap_valid[i] = valid_inst_q[i] && (
+           ((inst_q[i].opcode == RVV) && !vconfig_change[i] && !is_whole_reg[i] && lane_out[i].vill)
++          || frm_illegal_trap[i]
++          || policy_reject_trap[i]
+ `ifdef ZVT_ON
+           || mset_illegal_trap[i]
+-          || ((inst_q[i].opcode == RVV) && !vconfig_change[i] && (lane_out[i].mtwiden == 2'b00) && (
+-              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[17:13] == 5'b11111)) || // vtmv.v.t
+-              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010111)) || // vtmv.t.v
+-              ((inst_q[i].bits[7:5] == 3'b110) && (inst_q[i].bits[24:19] == 6'b010000) && (inst_q[i].bits[17:13] == 5'b11110)) || // vtzero
+-              (inst_q[i].bits[24:19] == 6'b111100) // matmul (VTXMMXTVV)
+-          ))
++          || mt_unconfigured_trap[i]
++          || disabled_mode_trap[i]
+ `endif
+       );
+ 
+-      // Publish this lane's post-state to its OWN Context only if the lane
+-      // holds a VALID instruction and no trap has been seen up to and
+-      // including this lane. Idle lanes MUST NOT publish: they retain their
+-      // last accept's stale tag and CSR captures, which would overwrite a
+-      // valid lane's fresh publication (and would resurrect a consumed
+-      // vstart or undo a ctx_reset on every idle cycle). Idle cycles keep
+-      // the live-seeded state instead (the seed flows to
+-      // next_config_state). The trap stop is GLOBAL (same trap-prefix
+-      // eligibility as the emission suppression below): a trap in one
+-      // Context suppresses younger lanes' cfg/reg_write/cmd AND their shadow
+-      // publication, so no Context's working snapshot ever advances past a
+-      // trap without emitting the corresponding result — exactly the
+-      // upstream single-Context seen_trap semantics (upstream's idle lanes
+-      // published an identity copy; skipping them is equivalent).
+-      walk_trap_seen = walk_trap_seen || unaligned_trap_valid[i];
+-      if (valid_inst_q[i] && !walk_trap_seen) begin
++      unaligned_trap_reason[i] = 3'd0;
++      if (valid_inst_q[i]) begin
++        if ((inst_q[i].opcode == RVV) && !vconfig_change[i] && !is_whole_reg[i] && lane_out[i].vill)
++          unaligned_trap_reason[i] = 3'd1; // VILL
++`ifdef ZVT_ON
++        else if (mset_illegal_trap[i])
++          unaligned_trap_reason[i] = 3'd2; // MSET_ILLEGAL
++        else if (mt_unconfigured_trap[i])
++          unaligned_trap_reason[i] = 3'd3; // MT_UNCONFIGURED
++`endif
++        else if (frm_illegal_trap[i])
++          unaligned_trap_reason[i] = 3'd4; // FRM_ILLEGAL
++`ifdef ZVT_ON
++        else if (disabled_mode_trap[i])
++          unaligned_trap_reason[i] = 3'd5; // DISABLED_MODE
++`endif
++        else if (policy_reject_trap[i])
++          unaligned_trap_reason[i] = 3'd6; // POLICY_REJECT
++      end
++
++      walk_trap_seen[lane_ctx[i]] = walk_trap_seen[lane_ctx[i]] || unaligned_trap_valid[i];
++      if (valid_inst_q[i] && !walk_trap_seen[lane_ctx[i]]) begin
+         ctx_state[lane_ctx[i]] = lane_out[i];
+       end
+     end
+     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+       next_config_state[c] = ctx_state[c];
++      ctx_config_state_o[c] = config_state_q[c];
+     end
+   end
+ 
+@@ -870,17 +936,18 @@ module RvvFrontEnd#(parameter N = 4,
+   end
+ 
+   always_comb begin
+-    logic seen_trap;
+-    seen_trap = 1'b0;
++    logic [CONTEXT_COUNT-1:0] seen_trap;
++    seen_trap = '0;
+     for (int i = 0; i < N; i++) begin
+-      seen_trap = seen_trap || unaligned_trap_valid[i];
++      int lc;
++      lc = lane_ctx[i];
++      seen_trap[lc] = seen_trap[lc] || unaligned_trap_valid[i];
+       unaligned_trap_data[i] = inst_q[i];
+       unaligned_cmd_valid[i] = valid_inst_q[i] && !vconfig_change[i]
+ `ifdef ZVT_ON
+           && !mset_writes_rd[i]
+ `endif
+-          && !seen_trap && !ctx_flush_i[ctx_of(inst_q[i].rob_tag)];
+-
++          && !seen_trap[lc] && !ctx_flush_i[ctx_of(inst_q[i].rob_tag)];
+       // Combine instruction + arch state into command
+       unaligned_cmd_data[i].rob_tag = inst_q[i].rob_tag;
+ `ifdef TB_SUPPORT
+@@ -914,7 +981,7 @@ module RvvFrontEnd#(parameter N = 4,
+ `else
+                              vconfig_change[i]
+ `endif
+-                             ) && !seen_trap;
++                             ) && !seen_trap[lc];
+       reg_write_addr_o[i] = inst_q[i].bits[4:0];
+       reg_write_data_o[i] =
+ `ifdef ZVT_ON
+@@ -925,7 +992,7 @@ module RvvFrontEnd#(parameter N = 4,
+       reg_write_tag_o[i] = inst_q[i].rob_tag;
+ 
+ `ifdef ZVT_ON
+-      vme_mtype_valid_o[i] = ((vconfig_change[i] && !is_msettn[i]) || mset_writes_rd[i]) && !seen_trap;
++      vme_mtype_valid_o[i] = ((vconfig_change[i] && !is_msettn[i]) || mset_writes_rd[i]) && !seen_trap[lc];
+       vme_mtype_data_o[i]  = {8'd0, lane_out[i].tm, 2'd0, lane_out[i].tk, 3'd0, lane_out[i].mtwiden};
+       vme_mtype_tag_o[i]   = inst_q[i].rob_tag;
+ `else
+@@ -948,12 +1015,12 @@ module RvvFrontEnd#(parameter N = 4,
+       // so the scalar consumer folds exactly the fields the instruction
+       // architecturally changed, implicit zero writes included.
+ `ifdef ZVT_ON
+-      cfg_valid_o[i] = (vconfig_change[i] || mset_writes_rd[i]) && !seen_trap;
++      cfg_valid_o[i] = (vconfig_change[i] || mset_writes_rd[i]) && !seen_trap[lc];
+       cfg_wr_vl_o[i] = vconfig_change[i];
+       cfg_wr_vtype_o[i] = vconfig_change[i] && !is_msettn[i];
+       cfg_wr_mtype_o[i] = (vconfig_change[i] && !is_msettn[i]) || mset_writes_rd[i];
+ `else
+-      cfg_valid_o[i] = vconfig_change[i] && !seen_trap;
++      cfg_valid_o[i] = vconfig_change[i] && !seen_trap[lc];
+       cfg_wr_vl_o[i] = vconfig_change[i];
+       cfg_wr_vtype_o[i] = vconfig_change[i];
+       cfg_wr_mtype_o[i] = 1'b0;
+@@ -1001,8 +1068,10 @@ module RvvFrontEnd#(parameter N = 4,
+   // Trap
+   logic trap_occurred;
+   RVVInstruction trap_data;
++  logic [2:0] trap_reason;
+   assign trap_valid_o = trap_occurred;
+   assign trap_data_o = trap_data;
++  assign trap_reason_o = trap_reason;
+   always_comb begin
+     trap_occurred = (unaligned_trap_valid != 0);
+     // Initialize all trap_data fields to some zero value
+@@ -1010,16 +1079,17 @@ module RvvFrontEnd#(parameter N = 4,
+     trap_data.bits = '0;
+     trap_data.opcode = RVV;
+     trap_data.rob_tag = '0;
++    trap_reason = 3'd0;
+ 
+     for (int i = 0; i < N; i++) begin
+       if (unaligned_trap_valid[i]) begin
+         trap_occurred = 1'b1;
+         trap_data = unaligned_trap_data[i];
++        trap_reason = unaligned_trap_reason[i];
+         break;
+       end
+     end
+   end
+-
+   // Assertions
+ `ifndef SYNTHESIS
+   logic [N-1:0] lsu_requires_rs1_read;
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
+index 763153c..7c4faa7 100644
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -5,9 +5,13 @@
+ `include "rvv_backend_sva.svh"
+ `endif 
+ 
+-module zvt (
++module zvt #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++) (
+   clk,
+   rst_n,
++  ctx_gen_i,
++  vme_lsu_owner_err_o,
+   uopVld,
+   uop,
+   uopRdy,
+@@ -34,6 +38,8 @@ module zvt (
+ // interface signals
+   input  logic                    clk;
+   input  logic                    rst_n;
++  input  logic [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
++  output logic                    vme_lsu_owner_err_o;
+   // uops
+   input  logic    [`ZVT_LMUL-1:0] uopVld;
+   input  ZVT_RS_t [`ZVT_LMUL-1:0] uop;
+@@ -112,9 +118,13 @@ module zvt (
+ `endif
+ 
+   // Controller
+-  zvt_ctrl zvtCtrl (
++  zvt_ctrl #(
++    .CONTEXT_COUNT    (CONTEXT_COUNT)
++  ) zvtCtrl (
+     .clk              (clk),
+     .rst_n            (rst_n),
++    .ctx_gen_i        (ctx_gen_i),
++    .vme_lsu_owner_err_o (vme_lsu_owner_err_o),
+     .uopVld           (uopVld),
+     .uop              (uop),
+     .uopRdy           (uopRdy),
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+index 5f59b7e..50a32dd 100644
+--- a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+@@ -2,9 +2,13 @@
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module zvt_ctrl (
++module zvt_ctrl #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++) (
+   clk,
+   rst_n,
++  ctx_gen_i,
++  vme_lsu_owner_err_o,
+   uopVld,
+   uop,
+   uopRdy,
+@@ -49,6 +53,8 @@ module zvt_ctrl (
+ // interface signals
+   input  logic                      clk;
+   input  logic                      rst_n;
++  input  logic [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
++  output logic                      vme_lsu_owner_err_o;
+   // 
+   input  logic    [`ZVT_LMUL-1:0]   uopVld;
+   input  ZVT_RS_t [`ZVT_LMUL-1:0]   uop;
+@@ -101,10 +107,18 @@ module zvt_ctrl (
+   // decode
+   logic                 isStore, isLoad, isMv2Rvv, isMv2Vme, isZero; 
+   logic [`ZVT_LMUL-1:0] isPe;
++  logic                 vme_load_owner_ok, vme_load_gen_ok, vme_load_write_ok;
++
++  function automatic int zvt_owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++    zvt_owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++  endfunction
+ 
+   assign isStore = !peBusy && uopVld[0] && uop[0].is_lsu &&  uop[0].is_store && vmelsuRdy && (!uop[0].first_uop_valid || rtCmdRdy);
+   assign isLoad  = !peBusy && uopVld[0] && uop[0].is_lsu && !uop[0].is_store && vmelsuresVld && (!uop[0].first_uop_valid || rtCmdRdy);
+-
++  assign vme_load_owner_ok = !vmelsures.txn_tag_valid || (vmelsures.owner_id == uop[0].owner_id);
++  assign vme_load_gen_ok   = !vmelsures.txn_tag_valid || (vmelsures.ctx_generation == ctx_gen_i[zvt_owner_slot(uop[0].owner_id)]);
++  assign vme_load_write_ok = vme_load_owner_ok && vme_load_gen_ok && !vmelsures.isolated;
++  assign vme_lsu_owner_err_o = isLoad && vmelsures.txn_tag_valid && !vme_load_owner_ok;
+   always_comb begin
+     isPe = 'b0;
+ 
+@@ -225,14 +239,19 @@ module zvt_ctrl (
+         resVme2rvv.fpexp     = 'b0;
+       `endif
+       end
+-      isStore: begin
+-      `ifdef TB_SUPPORT
+-        vmelsu.uop_pc    = uop[0].uop_pc;
+-        vmelsu.uop_index = uop_index;
+-      `endif
+-        vmelsu.r_data    = vdst;
+-      end
+-    endcase
++     isStore: begin
++     `ifdef TB_SUPPORT
++       vmelsu.uop_pc    = uop[0].uop_pc;
++       vmelsu.uop_index = uop_index;
++     `endif
++       vmelsu.r_data         = vdst;
++       vmelsu.owner_id       = uop[0].owner_id;
++       vmelsu.rob_tag        = uop[0].rob_tag;
++       vmelsu.rob_entry      = uop[0].rob_entry;
++       vmelsu.flush_gen      = uop[0].flush_gen;
++       vmelsu.ctx_generation = ctx_gen_i[zvt_owner_slot(uop[0].owner_id)];
++     end
++   endcase
+   end
+ 
+   // Move and LSU access MT
+@@ -657,12 +676,12 @@ module zvt_ctrl (
+         writeMtPc[3] = uop[0].uop_pc;
+       `endif
+         readMtIdx   = 'b0;
+-        readSubIdx  = 'b0;
+-        writeEn     = mvlsuWriteEn;  
+-        writeMtIdx  = mvlsuWriteMtIdx;
+-        writeSubIdx = mvlsuWriteSubIdx;
+-        writeData   = mvlsuWriteData;
+-      end
++       readSubIdx  = 'b0;
++       writeEn     = (isLoad && !vme_load_write_ok) ? '0 : mvlsuWriteEn;
++       writeMtIdx  = mvlsuWriteMtIdx;
++       writeSubIdx = mvlsuWriteSubIdx;
++       writeData   = mvlsuWriteData;
++     end
+       isZero: begin  
+       `ifdef TB_SUPPORT
+         readMtPc     = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+index 73ec571..0b503ca 100755
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -13,8 +13,13 @@ module rvv_backend #(
+     clk,
+     rst_n,
+     ctx_select_i,
++    ctx_reset_i,
+     ctx_flush_i,
+     ctx_cancel_i,
++    ctx_gen_i,
++    ctx_fcsr_wr_valid_i,
++    ctx_fcsr_wr_fflags_i,
++    ctx_fcsr_wr_vxsat_i,
+ 
+     insts_valid_rvs2cq,
+     insts_rvs2cq,
+@@ -24,7 +29,7 @@ module rvv_backend #(
+     uop_lsu_valid_rvv2lsu,
+     uop_lsu_rvv2lsu,
+     uop_lsu_ready_lsu2rvv,
+-
++    uop_lsu_ctx_ready_i,
+     uop_lsu_valid_lsu2rvv,
+     uop_lsu_lsu2rvv,
+     uop_lsu_ready_rvv2lsu,
+@@ -71,15 +76,24 @@ module rvv_backend #(
+     rd_valid_rob2rt_o,
+     rd_rob2rt_o,
+ 
+-// CN W3 (C027): per-retirement-lane native fflags/vxsat deltas
++// CN W3 (C027/C043): per-retirement-lane native fflags/vxsat deltas & per-Context ledger
+     cn_flags_valid_o,
+     cn_flags_tag_o,
++    cn_flags_owner_o,
+     cn_fflags_o,
+     cn_vxsat_o,
++    cn_ctx_fflags_o,
++    cn_ctx_vxsat_o,
++    lsu_inflight_cnt_o,
++    lsu_stale_gen_drop_o,
++    lsu_unmatched_rsp_o,
++    rob_empty_ctx_o,
++    ctx_cancel_active_o,
+ `ifdef ZVT_ON
+     cn_zvt_flags_valid_o,
+     cn_zvt_flags_tag_o,
+     cn_zvt_fflags_o,
++    vme_lsu_owner_err_o,
+ `endif
+ 
+     rvv_idle
+@@ -88,8 +102,13 @@ module rvv_backend #(
+     input   logic                                 clk;
+     input   logic                                 rst_n;
+     input   logic         [`CN_OWNER_ID_WIDTH-1:0] ctx_select_i;
++    input   logic         [CONTEXT_COUNT-1:0]     ctx_reset_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_flush_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_cancel_i;
++    input   logic         [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
++    input   logic         [CONTEXT_COUNT-1:0]     ctx_fcsr_wr_valid_i;
++    input   logic         [CONTEXT_COUNT-1:0][4:0] ctx_fcsr_wr_fflags_i;
++    input   logic         [CONTEXT_COUNT-1:0]     ctx_fcsr_wr_vxsat_i;
+ 
+ // vector instruction and scalar operand input. 
+     input   logic         [`ISSUE_LANE-1:0]       insts_valid_rvs2cq;
+@@ -102,7 +121,7 @@ module rvv_backend #(
+     output  logic         [`NUM_LSU-1:0]          uop_lsu_valid_rvv2lsu;
+     output  UOP_RVV2LSU_t [`NUM_LSU-1:0]          uop_lsu_rvv2lsu;
+     input   logic         [`NUM_LSU-1:0]          uop_lsu_ready_lsu2rvv;
+-  // LSU feedback to RVV
++    input   logic         [CONTEXT_COUNT-1:0]     uop_lsu_ctx_ready_i;
+     input   logic         [`NUM_LSU-1:0]          uop_lsu_valid_lsu2rvv;
+     input   UOP_LSU2RVV_t [`NUM_LSU-1:0]          uop_lsu_lsu2rvv;
+     output  logic         [`NUM_LSU-1:0]          uop_lsu_ready_rvv2lsu;
+@@ -161,14 +180,22 @@ module rvv_backend #(
+ // are independent producers; no aggregate flags value is used for ownership.
+     output  logic    [`NUM_RT_UOP-1:0]            cn_flags_valid_o;
+     output  logic    [`NUM_RT_UOP-1:0][`ROB_TAG_WIDTH-1:0] cn_flags_tag_o;
++    output  logic    [`NUM_RT_UOP-1:0][`CN_OWNER_ID_WIDTH-1:0] cn_flags_owner_o;
+     output  logic    [`NUM_RT_UOP-1:0][4:0]       cn_fflags_o;
+     output  logic    [`NUM_RT_UOP-1:0][`VCSR_VXSAT_WIDTH-1:0] cn_vxsat_o;
++    output  logic    [CONTEXT_COUNT-1:0][4:0]     cn_ctx_fflags_o;
++    output  logic    [CONTEXT_COUNT-1:0]          cn_ctx_vxsat_o;
++    output  logic    [CONTEXT_COUNT-1:0][5:0]     lsu_inflight_cnt_o;
++    output  logic    [CONTEXT_COUNT-1:0]          lsu_stale_gen_drop_o;
++    output  logic                                 lsu_unmatched_rsp_o;
++    output  logic    [CONTEXT_COUNT-1:0]          rob_empty_ctx_o;
++    output  logic    [CONTEXT_COUNT-1:0]          ctx_cancel_active_o;
+ `ifdef ZVT_ON
+     output  logic [`NUM_BLK-1:0]                    cn_zvt_flags_valid_o;
+     output  logic [`NUM_BLK-1:0][`ROB_TAG_WIDTH-1:0] cn_zvt_flags_tag_o;
+     output  logic [`NUM_BLK-1:0][4:0]               cn_zvt_fflags_o;
++    output  logic                                   vme_lsu_owner_err_o;
+ `endif
+-
+     
+ // rvv_backend is not active.(IDLE)
+     output  logic                                 rvv_idle;
+@@ -748,7 +775,7 @@ module rvv_backend #(
+         .uop_ready_rob2dp     (uop_ready_rob2dp),
+         .rob_entry_rob2dp     (rob_entry_rob2dp),
+         .flush_gen_rob2dp     (ctx_flush_gen[dp_ctx]),
+-      // VRF to dispatch
++        .ctx_gen_dp           (ctx_gen_i[dp_ctx]),
+         .rd_index_dp2vrf      (rd_index_dp2vrf),
+         .rd_data_vrf2dp       (rd_data_vrf2dp),
+         .v0_mask_vrf2dp       (v0_mask_vrf2dp),
+@@ -773,6 +800,7 @@ module rvv_backend #(
+   `ifdef ZVT_ON
+     logic [CONTEXT_COUNT-1:0][5:0] zvt_rs_cleared_rob;
+   `endif
++    logic [CONTEXT_COUNT-1:0][5:0] lsu_rs_cleared_rob;
+     logic [CONTEXT_COUNT-1:0][5:0] rs_cleared_rob_cnt;
+     always_comb begin
+       for (int c = 0; c < CONTEXT_COUNT; c++) begin
+@@ -780,6 +808,7 @@ module rvv_backend #(
+                               + pmtrdt_rs_cleared_rob[c]
+                               + mul_rs_cleared_rob[c]
+                               + div_rs_cleared_rob[c]
++                              + lsu_rs_cleared_rob[c]
+                             `ifdef ZVE32F_ON
+                               + falu_rs_cleared_rob[c]
+                             `endif
+@@ -990,49 +1019,75 @@ module rvv_backend #(
+     assign rs_ready_zvt2dp  = ~zvt_rs_almost_full;
+   `endif
+ 
+-    // LSU RS pop logic
+-    logic [`NUM_LSU-1:0] lsu_rs_pop;
+-    for (genvar i=0; i<`NUM_LSU; i++) begin: gen_lsu_rs_pop
+-        if (i==0) begin: gen_first
+-            assign lsu_rs_pop[i] = uop_lsu_valid_rvv2lsu[i] & uop_lsu_ready_lsu2rvv[i];
+-        end else begin: gen_i
+-            assign lsu_rs_pop[i] = lsu_rs_pop[i-1] & uop_lsu_valid_rvv2lsu[i] & uop_lsu_ready_lsu2rvv[i];
++    // Per-Context LSU RS (C043 W3-02): eliminates cross-Context HoL/credit
++    // contention. Eligible-head RR arbiter skips backpressured Contexts
++    // (uop_lsu_ctx_ready_i[c]==0) and cancelled Contexts (unissued entries
++    // drain locally as isolated completions without touching external LSU).
++    logic         [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0] lsu_rs_push_ctx;
++    logic         [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0] lsu_rs_ready_ctx;
++    logic         [CONTEXT_COUNT-1:0][`NUM_LSU-1:0]    lsu_rs_pop_ctx;
++    UOP_RVV2LSU_t [CONTEXT_COUNT-1:0][`NUM_LSU-1:0]    lsu_rs_dout_ctx;
++    logic         [CONTEXT_COUNT-1:0]                  lsu_rs_empty_ctx;
++    logic         [CONTEXT_COUNT-1:0][`NUM_LSU-1:0]    lsu_rs_aempty_ctx;
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_lsu_rs_ctx
++      assign lsu_rs_push_ctx[c] = (dp_any_elig && (dp_ctx == c)) ? rs_valid_dp2lsu : '0;
++      multi_fifo #(
++          .T            (UOP_RVV2LSU_t),
++          .M            (`NUM_DP_UOP),
++          .N            (`NUM_LSU),
++          .DEPTH        (`LSU_RS_DEPTH),
++          .ASYNC_RSTN   (1'b1),
++          .CHAOS_PUSH   (1'b1)
++      ) u_lsu_rs (
++          .clk          (clk),
++          .rst_n        (rst_n),
++          .push         (lsu_rs_push_ctx[c]),
++          .pushRdy      (lsu_rs_ready_ctx[c]),
++          .datain       (rs_dp2lsu),
++          .pop          (lsu_rs_pop_ctx[c]),
++          .dataout      (lsu_rs_dout_ctx[c]),
++          .full         (),
++          .almost_full  (),
++          .empty        (lsu_rs_empty_ctx[c]),
++          .almost_empty (lsu_rs_aempty_ctx[c]),
++          .clear        (trap_flush_rvv | ctx_flush_rob[c]),
++          .fifo_data    (),
++          .wptr         (),
++          .rptr         (),
++          .entry_count  ()
++      );
++    end
++    assign lsu_rs_empty   = &lsu_rs_empty_ctx;
++    assign rs_ready_lsu2dp = dp_any_elig ? lsu_rs_ready_ctx[dp_ctx] : '0;
++
++    // Eligible-head RR egress arbiter across per-Context LSU RSs
++    logic [`CN_OWNER_ID_WIDTH-1:0] lsu_eg_rr_ptr;
++    int                            lsu_eg_ctx;
++    logic                          lsu_eg_any;
++    always_comb begin
++      lsu_eg_any = 1'b0;
++      lsu_eg_ctx = 0;
++      for (int off = 0; off < CONTEXT_COUNT; off++) begin
++        int cand;
++        cand = (int'(lsu_eg_rr_ptr) + off) % CONTEXT_COUNT;
++        if (!lsu_eg_any && !lsu_rs_empty_ctx[cand] &&
++            uop_lsu_ctx_ready_i[cand] &&
++            !ctx_flush_rob[cand] && !ctx_cancel_i[cand] && !ctx_cancel_active[cand]) begin
++          lsu_eg_any = 1'b1;
++          lsu_eg_ctx = cand;
+         end
++      end
++    end
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n)            lsu_eg_rr_ptr <= '0;
++      else if (lsu_eg_any && uop_lsu_valid_rvv2lsu[0] && uop_lsu_ready_lsu2rvv[0])
++        lsu_eg_rr_ptr <= (`CN_OWNER_ID_WIDTH)'((lsu_eg_ctx + 1) % CONTEXT_COUNT);
+     end
+ 
+-    // LSU RS
+-    multi_fifo #(
+-        .T            (UOP_RVV2LSU_t),
+-        .M            (`NUM_DP_UOP),
+-        .N            (`NUM_LSU),
+-        .DEPTH        (`LSU_RS_DEPTH),
+-        .ASYNC_RSTN   (1'b1),
+-        .CHAOS_PUSH   (1'b1)
+-    ) u_lsu_rs (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // write
+-        .push         (rs_valid_dp2lsu),
+-        .pushRdy      (rs_ready_lsu2dp),
+-        .datain       (rs_dp2lsu),
+-      // read
+-        .pop          (lsu_rs_pop),
+-        .dataout      (uop_lsu_rvv2lsu),
+-      // fifo status
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (lsu_rs_empty),
+-        .almost_empty (lsu_rs_almost_empty),
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (),
+-        .wptr         (),
+-        .rptr         (),
+-        .entry_count  ()
+-    );
+-    // output valid and data to LSU
+     logic [`NUM_LSU-1:0] lsu_rs_valid_pre;
+-    assign lsu_rs_valid_pre = ~lsu_rs_almost_empty;
++    assign lsu_rs_valid_pre = lsu_eg_any ? ~lsu_rs_aempty_ctx[lsu_eg_ctx] : '0;
++    assign uop_lsu_rvv2lsu  = lsu_rs_dout_ctx[lsu_eg_ctx];
+ 
+     for (genvar i=0; i<`NUM_LSU; i++) begin: gen_lsu_valid
+         if (i==0) begin: gen_first
+@@ -1042,37 +1097,55 @@ module rvv_backend #(
+         end
+     end
+ 
+-    // LSU MAP INFO
+-    multi_fifo #(
+-        .T            (LSU_MAP_INFO_t),
+-        .M            (`NUM_DP_UOP),
+-        .N            (`NUM_LSU),
+-        .DEPTH        (`LSUMAP_DEPTH),
+-        .ASYNC_RSTN   (1'b1),
+-        .CHAOS_PUSH   (1'b1)
+-    ) u_lsu_map_info (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // write
+-        .push         (mapinfo_valid_dp2lsu),
+-        .pushRdy      (mapinfo_ready_lsu2dp),
+-        .datain       (mapinfo_dp2lsu),
+-      // read
+-        .pop          (pop_mapinfo),
+-        .dataout      (mapinfo),
+-      // fifo status
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (),
+-        .almost_empty (mapinfo_almost_empty),
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (),
+-        .wptr         (),
+-        .rptr         (),
+-        .entry_count  ()
+-    );
++    logic [`NUM_LSU-1:0] lsu_issue_fire;
++    logic [`NUM_LSU-1:0][`CN_OWNER_ID_WIDTH-1:0]  lsu_issue_owner;
++    logic [`NUM_LSU-1:0][`ROB_DEPTH_WIDTH-1:0]    lsu_issue_rob_entry;
++    logic [`NUM_LSU-1:0][`CN_FLUSH_GEN_WIDTH-1:0] lsu_issue_flush_gen;
++    for (genvar i=0; i<`NUM_LSU; i++) begin: gen_lsu_issue_fire
++        if (i==0) begin: gen_first
++            assign lsu_issue_fire[i] = uop_lsu_valid_rvv2lsu[i] & uop_lsu_ready_lsu2rvv[i];
++        end else begin: gen_i
++            assign lsu_issue_fire[i] = lsu_issue_fire[i-1] & uop_lsu_valid_rvv2lsu[i] & uop_lsu_ready_lsu2rvv[i];
++        end
++        assign lsu_issue_owner[i]     = uop_lsu_rvv2lsu[i].owner_id;
++        assign lsu_issue_rob_entry[i] = uop_lsu_rvv2lsu[i].rob_entry;
++        assign lsu_issue_flush_gen[i] = uop_lsu_rvv2lsu[i].flush_gen;
++    end
+ 
++    // Local cancel-drain selector for UNISSUED u_lsu_rs[c] entries when Context c
++    // is cancelled (never issued to external LSU, drained locally as isolated).
++    logic                         lsu_cdrain_valid;
++    logic                         lsu_cdrain_ready;
++    int                           lsu_cdrain_ctx;
++    logic [`CN_OWNER_ID_WIDTH-1:0]  lsu_cdrain_owner;
++    logic [`ROB_DEPTH_WIDTH-1:0]    lsu_cdrain_rob_entry;
++    logic [`CN_FLUSH_GEN_WIDTH-1:0] lsu_cdrain_flush_gen;
++    always_comb begin
++      lsu_cdrain_valid = 1'b0;
++      lsu_cdrain_ctx   = 0;
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        if (!lsu_cdrain_valid && !lsu_rs_empty_ctx[c] &&
++            (ctx_cancel_i[c] || ctx_cancel_active[c]) && !ctx_flush_rob[c]) begin
++          lsu_cdrain_valid = 1'b1;
++          lsu_cdrain_ctx   = c;
++        end
++      end
++      lsu_cdrain_owner     = (`CN_OWNER_ID_WIDTH)'(lsu_cdrain_ctx);
++      lsu_cdrain_rob_entry = lsu_rs_dout_ctx[lsu_cdrain_ctx][0].rob_entry;
++      lsu_cdrain_flush_gen = lsu_rs_dout_ctx[lsu_cdrain_ctx][0].flush_gen;
++    end
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_lsu_rs_pop_route
++      always_comb begin
++        lsu_rs_pop_ctx[c] = '0;
++        if (lsu_eg_any && (lsu_eg_ctx == c)) begin
++          lsu_rs_pop_ctx[c] = lsu_issue_fire;
++        end else if (lsu_cdrain_valid && (lsu_cdrain_ctx == c) && lsu_cdrain_ready) begin
++          lsu_rs_pop_ctx[c][0] = 1'b1;
++        end
++      end
++    end
++    assign lsu_rs_almost_empty = ~lsu_rs_valid_pre;
+ `ifndef PRECISE_RVVTRAP
+     assign uop_lsu_valid = uop_lsu_valid_lsu2rvv;
+ 
+@@ -1241,10 +1314,14 @@ module rvv_backend #(
+   `ifdef ZVT_ON
+     // ZVT
+     assign uop_valid_rs2zvt = ~fifo_almost_empty_rs2zvt;
+-    zvt vme
++    zvt #(
++      .CONTEXT_COUNT                (CONTEXT_COUNT)
++    ) vme
+     (  
+       .clk                          (clk),
+       .rst_n                        (rst_n),
++      .ctx_gen_i                    (ctx_gen_i),
++      .vme_lsu_owner_err_o          (vme_lsu_owner_err_o),
+       .uopVld                       (uop_valid_rs2zvt),
+       .uop                          (uop_rs2zvt),
+       .uopRdy                       (pop_zvt2rs),
+@@ -1269,15 +1346,33 @@ module rvv_backend #(
+     );
+    `endif
+ 
+-    // LSU remap
+-    assign mapinfo_valid = ~mapinfo_almost_empty;
++    // LSU remap (C043 W3-02: per-Context owner/txn/generation tracking table)
+     assign lsu_res_valid = ~lsu_res_almost_empty;
+-    rvv_backend_lsu_remap
+-    u_lsu_remap
+-    (
+-      .mapinfo_valid                (mapinfo_valid),
+-      .mapinfo                      (mapinfo),
+-      .pop_mapinfo                  (pop_mapinfo),
++    rvv_backend_lsu_remap #(
++      .CONTEXT_COUNT                (CONTEXT_COUNT),
++      .MAP_DEPTH                    (`LSUMAP_DEPTH)
++    ) u_lsu_remap (
++      .clk                          (clk),
++      .rst_n                        (rst_n),
++      .trap_flush_rvv               (trap_flush_rvv),
++      .ctx_flush_i                  (ctx_flush_rob),
++      .ctx_cancel_i                 (ctx_cancel_i),
++      .ctx_cancel_active_i          (ctx_cancel_active),
++      .ctx_gen_i                    (ctx_gen_i),
++      .ctx_flush_gen_i              (ctx_flush_gen),
++      .dp_ctx_sel                   ((`CN_OWNER_ID_WIDTH)'(dp_ctx)),
++      .mapinfo_valid_dp             (mapinfo_valid_dp2lsu),
++      .mapinfo_dp                   (mapinfo_dp2lsu),
++      .mapinfo_ready_dp             (mapinfo_ready_lsu2dp),
++      .lsu_issue_fire_i             (lsu_issue_fire),
++      .lsu_issue_owner_i            (lsu_issue_owner),
++      .lsu_issue_rob_entry_i        (lsu_issue_rob_entry),
++      .lsu_issue_flush_gen_i        (lsu_issue_flush_gen),
++      .cancel_drain_valid_i         (lsu_cdrain_valid),
++      .cancel_drain_owner_i         (lsu_cdrain_owner),
++      .cancel_drain_rob_entry_i     (lsu_cdrain_rob_entry),
++      .cancel_drain_flush_gen_i     (lsu_cdrain_flush_gen),
++      .cancel_drain_ready_o         (lsu_cdrain_ready),
+       .lsu_res_valid                (lsu_res_valid),
+       .lsu_res                      (lsu_res),
+       .pop_lsu_res                  (pop_lsu_res),
+@@ -1289,9 +1384,12 @@ module rvv_backend #(
+       .trap_rob_entry_rmp2rob       (trap_rob_entry_rmp2rob),
+       .trap_owner_rmp2rob           (trap_owner_rmp2rob),
+       .trap_gen_rmp2rob             (trap_gen_rmp2rob),
+-      .trap_ready_rob2rmp           (trap_ready_rob2rmp)  
++      .trap_ready_rob2rmp           (trap_ready_rob2rmp),
++      .lsu_inflight_cnt_o           (lsu_inflight_cnt_o),
++      .lsu_stale_gen_drop_o         (lsu_stale_gen_drop_o),
++      .lsu_unmatched_rsp_o          (lsu_unmatched_rsp_o),
++      .lsu_flushed_unissued_cnt_o   (lsu_rs_cleared_rob)
+     );
+-
+     assign res_valid_pu2arb = {
+                               `ifdef ZVE32F_ON
+                                res_valid_falu,
+@@ -1476,13 +1574,15 @@ module rvv_backend #(
+       // write to update vcsr   
+         .rt2vcsr_write_valid    (vcsr_valid),
+         .rt2vcsr_write_data     (vector_csr),
++        .rt2vcsr_owner_o        (),
+         .vcsr2rt_write_ready    (vcsr_ready),
+       // Retire information for RVVI.
+         .rvvrob2rt_valid        (rvvrob2rt_valid),
+         .rvvrob2rt_data         (rvvrob2rt_data),
+-      // CN W3 (C027): per-retirement-lane native flag deltas
++      // CN W3 (C027/C043): per-retirement-lane native flag deltas
+         .cn_flags_valid_o       (cn_flags_valid_o),
+         .cn_flags_tag_o         (cn_flags_tag_o),
++        .cn_flags_owner_o       (cn_flags_owner_o),
+         .cn_fflags_o            (cn_fflags_o),
+         .cn_vxsat_o             (cn_vxsat_o)
+       `ifdef ZVT_ON
+@@ -1495,7 +1595,43 @@ module rvv_backend #(
+         ,.vrf_data              (vrf_data)
+       `endif
+     );
+-    
++
++    // C043 (W3-02): Per-Context ordered FCSR flags ledger.
++    // Accumulates full 5-bit RVV FP flags {NV,DZ,OF,UF,NX} and vxsat ONLY on
++    // ordered ROB retirement beats (never frontend/execute), with per-owner
++    // software FCSR writes and per-Context reset isolation.
++    logic [CONTEXT_COUNT-1:0][4:0] ctx_fflags_ledger_q;
++    logic [CONTEXT_COUNT-1:0]      ctx_vxsat_ledger_q;
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) begin
++        ctx_fflags_ledger_q <= '0;
++        ctx_vxsat_ledger_q  <= '0;
++      end else begin
++        for (int c = 0; c < CONTEXT_COUNT; c++) begin
++          if (ctx_reset_i[c]) begin
++            ctx_fflags_ledger_q[c] <= 5'd0;
++            ctx_vxsat_ledger_q[c]  <= 1'b0;
++          end else begin
++            logic [4:0] next_ff;
++            logic       next_xs;
++            next_ff = ctx_fcsr_wr_valid_i[c] ? ctx_fcsr_wr_fflags_i[c] : ctx_fflags_ledger_q[c];
++            next_xs = ctx_fcsr_wr_valid_i[c] ? ctx_fcsr_wr_vxsat_i[c]  : ctx_vxsat_ledger_q[c];
++            for (int j = 0; j < `NUM_RT_UOP; j++) begin
++              if (cn_flags_valid_o[j] && (owner_slot(cn_flags_owner_o[j]) == c)) begin
++                next_ff = next_ff | cn_fflags_o[j];
++                next_xs = next_xs | cn_vxsat_o[j];
++              end
++            end
++            ctx_fflags_ledger_q[c] <= next_ff;
++            ctx_vxsat_ledger_q[c]  <= next_xs;
++          end
++        end
++      end
++    end
++    assign cn_ctx_fflags_o     = ctx_fflags_ledger_q;
++    assign cn_ctx_vxsat_o      = ctx_vxsat_ledger_q;
++    assign rob_empty_ctx_o     = rob_empty_ctx;
++    assign ctx_cancel_active_o = ctx_cancel_active;
+   `ifdef ZVE32F_ON
+     // write back FRF.
+     for(genvar i=0; i<`NUM_RT_UOP; i++) begin: gen_rt_frf
+diff --git a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
+index bbe9abc..ed9cc04 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
+@@ -53,11 +53,12 @@ module rvv_backend_dispatch
+     uop_ready_rob2dp,
+     rob_entry_rob2dp,
+     flush_gen_rob2dp,
++    ctx_gen_dp,
+     rd_index_dp2vrf,        
+     rd_data_vrf2dp,
+     v0_mask_vrf2dp,
+     rob_entry
+-);  
++);
+ // ---port definition-------------------------------------------------
+ // global signal
+     input  logic           clk;
+@@ -120,7 +121,7 @@ module rvv_backend_dispatch
+     input  logic          [`NUM_DP_UOP-1:0]       uop_ready_rob2dp;
+     input  logic          [`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2dp;
+     input  logic          [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen_rob2dp;
+-
++    input  logic          [15:0]                  ctx_gen_dp;
+ // Dispatch unit sends read request to VRF for vector data.
+ // Dispatch unit to VRF unit
+ // rd_data would be return from VRF at the current cycle.
+@@ -538,21 +539,27 @@ module rvv_backend_dispatch
+             assign rs_dp2lsu[i].vregfile_read_valid = uop_uop2dp[i].vs3_valid;
+             assign rs_dp2lsu[i].vregfile_read_addr  = uop_uop2dp[i].dst_index;
+             assign rs_dp2lsu[i].vregfile_read_data  = uop_operand[i].vd;
+-            assign rs_dp2lsu[i].v0_valid            = uop_uop2dp[i].v0_valid;
+-            assign rs_dp2lsu[i].v0_data             = uop_operand_byte_type[i].v0_strobe;
+-            assign rs_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
+-
+-          // LSU MAP INFO
+-          `ifdef TB_SUPPORT
+-            assign mapinfo_dp2lsu[i].uop_pc              = uop_uop2dp[i].uop_pc; 
+-          `endif
+-            assign mapinfo_dp2lsu[i].valid               = mapinfo_valid_dp2lsu[i];
+-            assign mapinfo_dp2lsu[i].rob_entry           = rob_address[i];
+-            assign mapinfo_dp2lsu[i].lsu_is_store        = uop_uop2dp[i].lsu_is_store;
+-            assign mapinfo_dp2lsu[i].vregfile_write_addr = uop_uop2dp[i].dst_index;
+-            assign mapinfo_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
+-            assign mapinfo_dp2lsu[i].flush_gen           = flush_gen_rob2dp;
+-
++           assign rs_dp2lsu[i].v0_valid            = uop_uop2dp[i].v0_valid;
++           assign rs_dp2lsu[i].v0_data             = uop_operand_byte_type[i].v0_strobe;
++           assign rs_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
++           assign rs_dp2lsu[i].rob_tag             = uop_uop2dp[i].rob_tag;
++           assign rs_dp2lsu[i].rob_entry           = rob_address[i];
++           assign rs_dp2lsu[i].flush_gen           = flush_gen_rob2dp;
++           assign rs_dp2lsu[i].ctx_generation      = ctx_gen_dp;
++           assign rs_dp2lsu[i].lsu_is_store        = uop_uop2dp[i].lsu_is_store;
++
++         // LSU MAP INFO
++         `ifdef TB_SUPPORT
++           assign mapinfo_dp2lsu[i].uop_pc              = uop_uop2dp[i].uop_pc; 
++         `endif
++           assign mapinfo_dp2lsu[i].valid               = mapinfo_valid_dp2lsu[i];
++           assign mapinfo_dp2lsu[i].rob_entry           = rob_address[i];
++           assign mapinfo_dp2lsu[i].lsu_is_store        = uop_uop2dp[i].lsu_is_store;
++           assign mapinfo_dp2lsu[i].vregfile_write_addr = uop_uop2dp[i].dst_index;
++           assign mapinfo_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
++           assign mapinfo_dp2lsu[i].flush_gen           = flush_gen_rob2dp;
++           assign mapinfo_dp2lsu[i].ctx_generation      = ctx_gen_dp;
++           assign mapinfo_dp2lsu[i].has_rs              = uop_uop2dp[i].pshlsu_valid;
+           // ROB
+           `ifdef TB_SUPPORT
+             assign uop_dp2rob[i].uop_pc           = uop_uop2dp[i].uop_pc; 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+index 907101b..391f1d5 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+@@ -5,11 +5,39 @@
+ `include "rvv_backend_sva.svh"
+ `endif
+ 
+-module rvv_backend_lsu_remap
+-(
+-  mapinfo_valid,
+-  mapinfo,
+-  pop_mapinfo,
++// C043 (W3-02): Per-Context owner/txn/generation-tracked LSU remap table.
++// - Matches multi-Context and out-of-order completions by
++//   {owner_id, rob_entry, flush_gen, ctx_generation} when txn_tag_valid==1
++//   (with legacy Context-0 FIFO fallback when txn_tag_valid==0).
++// - Never drops already-issued in-flight transactions on ctx_cancel_i; only
++//   unissued u_lsu_rs entries drain locally as isolated completions.
++// - Invalidates stale ctx_generation records and late completions on the same
++//   beat that ctx_gen_i[c] advances (no cross-generation survival).
++module rvv_backend_lsu_remap #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT,
++  parameter int MAP_DEPTH     = `LSUMAP_DEPTH
++) (
++  clk,
++  rst_n,
++  trap_flush_rvv,
++  ctx_flush_i,
++  ctx_cancel_i,
++  ctx_cancel_active_i,
++  ctx_gen_i,
++  ctx_flush_gen_i,
++  dp_ctx_sel,
++  mapinfo_valid_dp,
++  mapinfo_dp,
++  mapinfo_ready_dp,
++  lsu_issue_fire_i,
++  lsu_issue_owner_i,
++  lsu_issue_rob_entry_i,
++  lsu_issue_flush_gen_i,
++  cancel_drain_valid_i,
++  cancel_drain_owner_i,
++  cancel_drain_rob_entry_i,
++  cancel_drain_flush_gen_i,
++  cancel_drain_ready_o,
+   lsu_res_valid,
+   lsu_res,
+   pop_lsu_res,
+@@ -21,95 +49,368 @@ module rvv_backend_lsu_remap
+   trap_rob_entry_rmp2rob,
+   trap_owner_rmp2rob,
+   trap_gen_rmp2rob,
+-  trap_ready_rob2rmp
++  trap_ready_rob2rmp,
++  lsu_inflight_cnt_o,
++  lsu_stale_gen_drop_o,
++  lsu_unmatched_rsp_o,
++  lsu_flushed_unissued_cnt_o
+ );
+ 
+-//
+-// interface signals
+-//
+-  // MAP INFO and LSU RES
+-  input   logic           [`NUM_LSU-1:0]  mapinfo_valid;
+-  input   LSU_MAP_INFO_t  [`NUM_LSU-1:0]  mapinfo;
+-  output  logic           [`NUM_LSU-1:0]  pop_mapinfo;
+-  input   logic           [`NUM_LSU-1:0]  lsu_res_valid;
+-  input   UOP_LSU_t       [`NUM_LSU-1:0]  lsu_res;
+-  output  logic           [`NUM_LSU-1:0]  pop_lsu_res;
+-
+-  // submit LSU result to ROB
+-  output  logic           [`NUM_LSU-1:0]                    result_valid;
+-  output  PU2ROB_t        [`NUM_LSU-1:0]                    result;
+-  output  logic           [`NUM_LSU-1:0][$clog2(`VLENB):0]  ff_tail_index;  
+-  input   logic           [`NUM_LSU-1:0]                    result_ready;
+-
+-  // submit trap to ROB
+-  output  logic                           trap_valid_rmp2rob;
+-  output  logic   [`ROB_DEPTH_WIDTH-1:0]  trap_rob_entry_rmp2rob;
+-  output  logic   [`CN_OWNER_ID_WIDTH-1:0]  trap_owner_rmp2rob;
+-  output  logic   [`CN_FLUSH_GEN_WIDTH-1:0] trap_gen_rmp2rob;
+-  input   logic                           trap_ready_rob2rmp;   
+-
+-//
+-// internal signals
+-//
+-  genvar                i;
+-
+-//
+-// logic start 
+-//
+-  // result valid 
+-  generate
+-    for(i=0;i<`NUM_LSU;i++) begin: RES_VALID
+-      assign result_valid[i] = mapinfo_valid[i]&lsu_res_valid[i]&mapinfo[i].valid&(!lsu_res[i].trap_valid)&(
+-                               (!mapinfo[i].lsu_is_store) & lsu_res[i].uop_lsu2rvv.vregfile_write_valid || 
+-                                (mapinfo[i].lsu_is_store) & lsu_res[i].uop_lsu2rvv.lsu_vstore_last);
+-    end
+-  endgenerate
+-
+-  // remap
+-  generate
+-    for(i=0;i<`NUM_LSU;i++) begin: GET_RESULT
+-      `ifdef TB_SUPPORT
+-        assign result[i].uop_pc    = mapinfo[i].uop_pc;
+-      `endif
+-        assign result[i].rob_entry = mapinfo[i].rob_entry;
+-        assign result[i].owner_id  = mapinfo[i].owner_id;
+-        assign result[i].flush_gen = mapinfo[i].flush_gen;
+-        assign result[i].w_data    = lsu_res[i].uop_lsu2rvv.vregfile_write_data;
+-        assign result[i].w_valid   = (!mapinfo[i].lsu_is_store)&
+-                                     lsu_res[i].uop_lsu2rvv.vregfile_write_valid&
+-                                     (lsu_res[i].uop_lsu2rvv.vregfile_write_addr==mapinfo[i].vregfile_write_addr);
+-        assign result[i].vsaturate = 'b0;
+-      `ifdef ZVE32F_ON
+-        assign result[i].fpexp     = 'b0;
+-      `endif
+-        assign ff_tail_index[i]    = lsu_res[i].uop_lsu2rvv.ff_tail_index;
++  input   logic                                                clk;
++  input   logic                                                rst_n;
++  input   logic                                                trap_flush_rvv;
++  input   logic [CONTEXT_COUNT-1:0]                            ctx_flush_i;
++  input   logic [CONTEXT_COUNT-1:0]                            ctx_cancel_i;
++  input   logic [CONTEXT_COUNT-1:0]                            ctx_cancel_active_i;
++  input   logic [CONTEXT_COUNT-1:0][15:0]                      ctx_gen_i;
++  input   logic [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0]   ctx_flush_gen_i;
++
++  input   logic [`CN_OWNER_ID_WIDTH-1:0]                       dp_ctx_sel;
++  input   logic [`NUM_DP_UOP-1:0]                              mapinfo_valid_dp;
++  input   LSU_MAP_INFO_t [`NUM_DP_UOP-1:0]                     mapinfo_dp;
++  output  logic [`NUM_DP_UOP-1:0]                              mapinfo_ready_dp;
++
++  input   logic [`NUM_LSU-1:0]                                 lsu_issue_fire_i;
++  input   logic [`NUM_LSU-1:0][`CN_OWNER_ID_WIDTH-1:0]         lsu_issue_owner_i;
++  input   logic [`NUM_LSU-1:0][`ROB_DEPTH_WIDTH-1:0]           lsu_issue_rob_entry_i;
++  input   logic [`NUM_LSU-1:0][`CN_FLUSH_GEN_WIDTH-1:0]        lsu_issue_flush_gen_i;
++
++  input   logic                                                cancel_drain_valid_i;
++  input   logic [`CN_OWNER_ID_WIDTH-1:0]                       cancel_drain_owner_i;
++  input   logic [`ROB_DEPTH_WIDTH-1:0]                         cancel_drain_rob_entry_i;
++  input   logic [`CN_FLUSH_GEN_WIDTH-1:0]                      cancel_drain_flush_gen_i;
++  output  logic                                                cancel_drain_ready_o;
++
++  input   logic [`NUM_LSU-1:0]                                 lsu_res_valid;
++  input   UOP_LSU_t [`NUM_LSU-1:0]                             lsu_res;
++  output  logic [`NUM_LSU-1:0]                                 pop_lsu_res;
++
++  output  logic [`NUM_LSU-1:0]                                 result_valid;
++  output  PU2ROB_t [`NUM_LSU-1:0]                              result;
++  output  logic [`NUM_LSU-1:0][$clog2(`VLENB):0]               ff_tail_index;
++  input   logic [`NUM_LSU-1:0]                                 result_ready;
++
++  output  logic                                                trap_valid_rmp2rob;
++  output  logic [`ROB_DEPTH_WIDTH-1:0]                         trap_rob_entry_rmp2rob;
++  output  logic [`CN_OWNER_ID_WIDTH-1:0]                       trap_owner_rmp2rob;
++  output  logic [`CN_FLUSH_GEN_WIDTH-1:0]                      trap_gen_rmp2rob;
++  input   logic                                                trap_ready_rob2rmp;
++
++  output  logic [CONTEXT_COUNT-1:0][5:0]                       lsu_inflight_cnt_o;
++  output  logic [CONTEXT_COUNT-1:0]                            lsu_stale_gen_drop_o;
++  output  logic                                                lsu_unmatched_rsp_o;
++  output  logic [CONTEXT_COUNT-1:0][5:0]                       lsu_flushed_unissued_cnt_o;
++
++  typedef struct packed {
++`ifdef TB_SUPPORT
++    logic [`PC_WIDTH-1:0]             uop_pc;
++`endif
++    logic                             valid;
++    logic                             issued;
++    logic                             lsu_is_store;
++    logic [`ROB_DEPTH_WIDTH-1:0]      rob_entry;
++    logic [`REGIDX_WIDTH-1:0]         vregfile_write_addr;
++    logic [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
++    logic [15:0]                      ctx_generation;
++    logic [15:0]                      seq;
++  } slot_t;
++
++  slot_t       slots   [CONTEXT_COUNT][MAP_DEPTH];
++  logic [15:0] seq_cnt [CONTEXT_COUNT];
++
++  function automatic int owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++    owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++  endfunction
++
++  // Live view: entries whose ctx_generation no longer matches ctx_gen_i[c]
++  // are invalidated on the SAME beat (never survive across generations).
++  logic slot_live [CONTEXT_COUNT][MAP_DEPTH];
++  always_comb begin
++    for (int c = 0; c < CONTEXT_COUNT; c++) begin
++      lsu_inflight_cnt_o[c]         = '0;
++      lsu_flushed_unissued_cnt_o[c] = '0;
++      for (int k = 0; k < MAP_DEPTH; k++) begin
++        slot_live[c][k] = slots[c][k].valid && (slots[c][k].ctx_generation == ctx_gen_i[c]);
++        if (slot_live[c][k] && slots[c][k].issued) begin
++          lsu_inflight_cnt_o[c] = lsu_inflight_cnt_o[c] + 6'd1;
++        end
++        if (slot_live[c][k] && !slots[c][k].issued && ctx_flush_i[c] &&
++            (slots[c][k].flush_gen == ctx_flush_gen_i[c])) begin
++          lsu_flushed_unissued_cnt_o[c] = lsu_flushed_unissued_cnt_o[c] + 6'd1;
++        end
++      end
+     end
+-  endgenerate
++  end
+ 
++  // Dispatch slot availability & free-slot assignment for dp_ctx_sel
++  int   dp_c;
++  int   dp_free_idx [`NUM_DP_UOP];
++  logic dp_free_ok  [`NUM_DP_UOP];
+   always_comb begin
+-    trap_valid_rmp2rob     = 'b0;
+-    trap_rob_entry_rmp2rob = 'b0;
+-    trap_owner_rmp2rob     = 'b0;
+-    trap_gen_rmp2rob       = 'b0;
+-
+-    for (int j=0;j<`NUM_LSU;j++) begin
+-      if (lsu_res[j].trap_valid&lsu_res_valid[j]&mapinfo_valid[j]) begin
+-        trap_valid_rmp2rob     = 'b1;
+-        trap_rob_entry_rmp2rob = mapinfo[j].rob_entry;
+-        trap_owner_rmp2rob     = mapinfo[j].owner_id;
+-        trap_gen_rmp2rob       = mapinfo[j].flush_gen;
++    int found;
++    dp_c  = owner_slot(dp_ctx_sel);
++    found = 0;
++    for (int m = 0; m < `NUM_DP_UOP; m++) begin
++      dp_free_idx[m]      = 0;
++      dp_free_ok[m]       = 1'b0;
++      mapinfo_ready_dp[m] = 1'b0;
++    end
++    for (int k = 0; k < MAP_DEPTH; k++) begin
++      if (!slot_live[dp_c][k] && (found < `NUM_DP_UOP)) begin
++        dp_free_idx[found]      = k;
++        dp_free_ok[found]       = 1'b1;
++        mapinfo_ready_dp[found] = 1'b1;
++        found++;
+       end
+     end
+   end
+ 
+-  // pop signal
+-  generate
+-    for(i=0;i<`NUM_LSU;i++) begin: GET_POP
+-      assign pop_mapinfo[i] = (!lsu_res[i].trap_valid)&result_valid[i]&result_ready[i]||
+-                                lsu_res[i].trap_valid&mapinfo_valid[i]&lsu_res_valid[i]&trap_ready_rob2rmp;
+-      assign pop_lsu_res[i] = pop_mapinfo[i];
++  // Response lookup (up to NUM_LSU lanes) + local cancel drain on lane 0 when idle
++  logic [`NUM_LSU-1:0] rsp_matched;
++  logic [`NUM_LSU-1:0] rsp_stale_gen;
++  logic [`NUM_LSU-1:0] rsp_unmatched;
++  int                  rsp_ctx  [`NUM_LSU];
++  int                  rsp_idx  [`NUM_LSU];
++  logic                cdrain_active;
++  logic                cdrain_matched;
++  int                  cdrain_ctx;
++  int                  cdrain_idx;
++
++  always_comb begin
++    logic claimed [CONTEXT_COUNT][MAP_DEPTH];
++    for (int c = 0; c < CONTEXT_COUNT; c++) begin
++      for (int k = 0; k < MAP_DEPTH; k++) begin
++        claimed[c][k] = 1'b0;
++      end
+     end
+-  endgenerate
+ 
++    rsp_matched          = '0;
++    rsp_stale_gen        = '0;
++    rsp_unmatched        = '0;
++    lsu_stale_gen_drop_o = '0;
++    lsu_unmatched_rsp_o  = 1'b0;
++    result_valid         = '0;
++    result               = '0;
++    ff_tail_index        = '0;
++    pop_lsu_res          = '0;
++
++    trap_valid_rmp2rob     = 1'b0;
++    trap_rob_entry_rmp2rob = '0;
++    trap_owner_rmp2rob     = '0;
++    trap_gen_rmp2rob       = '0;
++
++    for (int i = 0; i < `NUM_LSU; i++) begin
++      int rc;
++      int best_k;
++      logic found_k;
++      logic [15:0] best_seq;
++      UOP_LSU2RVV_t r;
++
++      r = lsu_res[i].uop_lsu2rvv;
++      rc = r.txn_tag_valid ? owner_slot(r.owner_id) : 0;
++      rsp_ctx[i] = rc;
++      rsp_idx[i] = 0;
++      best_k   = 0;
++      found_k  = 1'b0;
++      best_seq = 16'hFFFF;
++
++      if (lsu_res_valid[i]) begin
++        if (r.txn_tag_valid && (r.ctx_generation != ctx_gen_i[rc])) begin
++          // Same-beat stale ctx_generation drop: never touches ROB or VRF.
++          rsp_stale_gen[i]         = 1'b1;
++          lsu_stale_gen_drop_o[rc] = 1'b1;
++          pop_lsu_res[i]           = 1'b1;
++        end else begin
++          if (r.txn_tag_valid) begin
++            for (int k = 0; k < MAP_DEPTH; k++) begin
++              if (!found_k && slot_live[rc][k] && !claimed[rc][k] &&
++                  slots[rc][k].issued &&
++                  (slots[rc][k].rob_entry == r.rob_entry) &&
++                  (slots[rc][k].flush_gen == r.flush_gen) &&
++                  (slots[rc][k].ctx_generation == r.ctx_generation)) begin
++                found_k = 1'b1;
++                best_k  = k;
++              end
++            end
++          end else begin
++            // Legacy single-Context FIFO fallback (txn_tag_valid == 0)
++            for (int k = 0; k < MAP_DEPTH; k++) begin
++              if (slot_live[0][k] && !claimed[0][k]) begin
++                if (!found_k || (signed'(slots[0][k].seq - best_seq) < 0)) begin
++                  found_k  = 1'b1;
++                  best_k   = k;
++                  best_seq = slots[0][k].seq;
++                end
++              end
++            end
++          end
++
++          if (found_k) begin
++            slot_t s;
++            s              = slots[rc][best_k];
++            rsp_matched[i] = 1'b1;
++            rsp_idx[i]     = best_k;
++            claimed[rc][best_k] = 1'b1;
++
++            if (lsu_res[i].trap_valid) begin
++              if (!trap_valid_rmp2rob) begin
++                trap_valid_rmp2rob     = 1'b1;
++                trap_rob_entry_rmp2rob = s.rob_entry;
++                trap_owner_rmp2rob     = (`CN_OWNER_ID_WIDTH)'(rc);
++                trap_gen_rmp2rob       = s.flush_gen;
++                pop_lsu_res[i]         = trap_ready_rob2rmp;
++              end
++            end else begin
++              logic ok;
++              ok = r.isolated ||
++                   ((!s.lsu_is_store) && r.vregfile_write_valid) ||
++                   (s.lsu_is_store && r.lsu_vstore_last);
++              result_valid[i]        = ok;
++`ifdef TB_SUPPORT
++              result[i].uop_pc       = s.uop_pc;
++`endif
++              result[i].rob_entry    = s.rob_entry;
++              result[i].owner_id     = (`CN_OWNER_ID_WIDTH)'(rc);
++              result[i].flush_gen    = s.flush_gen;
++              result[i].w_data       = r.vregfile_write_data;
++              result[i].w_valid      = (!s.lsu_is_store) && (!r.isolated) &&
++                                       r.vregfile_write_valid &&
++                                       (r.vregfile_write_addr == s.vregfile_write_addr);
++              result[i].vsaturate    = '0;
++`ifdef ZVE32F_ON
++              result[i].fpexp        = '0;
++`endif
++              ff_tail_index[i]       = r.ff_tail_index;
++              pop_lsu_res[i]         = ok && result_ready[i];
++            end
++          end else begin
++            // Unmatched completion (e.g. if in-flight slot was erroneously cleared!)
++            rsp_unmatched[i]    = 1'b1;
++            lsu_unmatched_rsp_o = 1'b1;
++            pop_lsu_res[i]      = 1'b1;
++          end
++        end
++      end
++    end
++
++    // Local drain for UNISSUED u_lsu_rs entries of a cancelled Context
++    // (never touches already-issued external LSU transactions).
++    cdrain_active        = 1'b0;
++    cdrain_matched       = 1'b0;
++    cdrain_ctx           = owner_slot(cancel_drain_owner_i);
++    cdrain_idx           = 0;
++    cancel_drain_ready_o = 1'b0;
++    if (cancel_drain_valid_i && !lsu_res_valid[0]) begin
++      cdrain_active = 1'b1;
++      for (int k = 0; k < MAP_DEPTH; k++) begin
++        if (!cdrain_matched && slot_live[cdrain_ctx][k] && !claimed[cdrain_ctx][k] &&
++            !slots[cdrain_ctx][k].issued &&
++            (slots[cdrain_ctx][k].rob_entry == cancel_drain_rob_entry_i) &&
++            (slots[cdrain_ctx][k].flush_gen == cancel_drain_flush_gen_i)) begin
++          cdrain_matched = 1'b1;
++          cdrain_idx     = k;
++        end
++      end
++      result_valid[0]        = 1'b1;
++      result[0].rob_entry    = cancel_drain_rob_entry_i;
++      result[0].owner_id     = cancel_drain_owner_i;
++      result[0].flush_gen    = cancel_drain_flush_gen_i;
++      result[0].w_data       = '0;
++      result[0].w_valid      = 1'b0;
++      result[0].vsaturate    = '0;
++`ifdef ZVE32F_ON
++      result[0].fpexp        = '0;
++`endif
++      ff_tail_index[0]       = '0;
++      cancel_drain_ready_o   = result_ready[0];
++    end
++  end
++
++  // Sequential state update
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) begin
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        seq_cnt[c] <= '0;
++        for (int k = 0; k < MAP_DEPTH; k++) begin
++          slots[c][k] <= '0;
++        end
++      end
++    end else if (trap_flush_rvv) begin
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        seq_cnt[c] <= '0;
++        for (int k = 0; k < MAP_DEPTH; k++) begin
++          slots[c][k] <= '0;
++        end
++      end
++    end else begin
++      // 1. Invalidate any stale ctx_generation entries on the same beat.
++      //    On ctx_flush_i[c], clear ONLY unissued entries of the flushed epoch
++      //    (never already-issued external LSU ops).
++      //    NOTE: ctx_cancel_i[c] NEVER clears already-issued entries!
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        for (int k = 0; k < MAP_DEPTH; k++) begin
++          if (slots[c][k].valid && (slots[c][k].ctx_generation != ctx_gen_i[c])) begin
++            slots[c][k].valid <= 1'b0;
++          end else if (slots[c][k].valid && !slots[c][k].issued && ctx_flush_i[c] &&
++                       (slots[c][k].flush_gen == ctx_flush_gen_i[c])) begin
++            slots[c][k].valid <= 1'b0;
++          end
++        end
++      end
++
++      // 2. Mark issued when u_lsu_rs[c] handshakes with external LSU
++      for (int p = 0; p < `NUM_LSU; p++) begin
++        if (lsu_issue_fire_i[p]) begin
++          int ic;
++          logic marked;
++          ic     = owner_slot(lsu_issue_owner_i[p]);
++          marked = 1'b0;
++          for (int k = 0; k < MAP_DEPTH; k++) begin
++            if (!marked && slot_live[ic][k] && !slots[ic][k].issued &&
++                (slots[ic][k].rob_entry == lsu_issue_rob_entry_i[p]) &&
++                (slots[ic][k].flush_gen == lsu_issue_flush_gen_i[p])) begin
++              slots[ic][k].issued <= 1'b1;
++              marked = 1'b1;
++            end
++          end
++        end
++      end
++
++      // 3. Clear slots whose completions (or traps) were accepted by ROB
++      for (int i = 0; i < `NUM_LSU; i++) begin
++        if (rsp_matched[i] && pop_lsu_res[i]) begin
++          slots[rsp_ctx[i]][rsp_idx[i]].valid <= 1'b0;
++        end
++      end
++      if (cdrain_active && cdrain_matched && cancel_drain_ready_o) begin
++        slots[cdrain_ctx][cdrain_idx].valid <= 1'b0;
++      end
++
++      // 4. Allocate new slots dispatched this cycle (skip if Context is flushing/cancelling)
++      if (!ctx_flush_i[dp_c] && !ctx_cancel_i[dp_c] && !ctx_cancel_active_i[dp_c]) begin
++        logic [15:0] next_seq;
++        next_seq = seq_cnt[dp_c];
++        for (int m = 0; m < `NUM_DP_UOP; m++) begin
++          if (mapinfo_valid_dp[m] && dp_free_ok[m]) begin
++            int idx;
++            idx = dp_free_idx[m];
++`ifdef TB_SUPPORT
++            slots[dp_c][idx].uop_pc              <= mapinfo_dp[m].uop_pc;
++`endif
++            slots[dp_c][idx].valid               <= 1'b1;
++            slots[dp_c][idx].issued              <= !mapinfo_dp[m].has_rs;
++            slots[dp_c][idx].lsu_is_store        <= mapinfo_dp[m].lsu_is_store;
++            slots[dp_c][idx].rob_entry           <= mapinfo_dp[m].rob_entry;
++            slots[dp_c][idx].vregfile_write_addr <= mapinfo_dp[m].vregfile_write_addr;
++            slots[dp_c][idx].flush_gen           <= mapinfo_dp[m].flush_gen;
++            slots[dp_c][idx].ctx_generation      <= mapinfo_dp[m].ctx_generation;
++            slots[dp_c][idx].seq                 <= next_seq;
++            next_seq = next_seq + 16'd1;
++          end
++        end
++        seq_cnt[dp_c] <= next_seq;
++      end
++    end
++  end
+ 
+ endmodule
+diff --git a/hdl/verilog/rvv/design/rvv_backend_retire.sv b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+index 3c1d600..af2a5e6 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_retire.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+@@ -20,6 +20,7 @@ module rvv_backend_retire #(
+   rt2vrf_write_data,
+   rt2vcsr_write_valid,
+   rt2vcsr_write_data,
++  rt2vcsr_owner_o,
+   vcsr2rt_write_ready,
+ `ifdef ZVT_ON
+   zvtFpexpVld,
+@@ -32,6 +33,7 @@ module rvv_backend_retire #(
+ // per RT lane. Exact semantics are documented at the port declarations.
+   cn_flags_valid_o,
+   cn_flags_tag_o,
++  cn_flags_owner_o,
+   cn_fflags_o,
+   cn_vxsat_o
+ `ifdef ZVT_ON
+@@ -68,9 +70,9 @@ module rvv_backend_retire #(
+ // write to update vcsr
+     output  logic                               rt2vcsr_write_valid;
+     output  RVVConfigState                      rt2vcsr_write_data;
++    output  logic    [`CN_OWNER_ID_WIDTH-1:0]   rt2vcsr_owner_o;
+     input   logic                               vcsr2rt_write_ready;
+ 
+-
+ `ifdef ZVT_ON
+ // ZVT Floating-point exception
+     input   logic [`NUM_BLK-1:0]               zvtFpexpVld;
+@@ -91,6 +93,7 @@ module rvv_backend_retire #(
+ // trap/younger lanes do not contribute to architectural state.
+     output  logic    [`NUM_RT_UOP-1:0]                 cn_flags_valid_o;
+     output  logic    [`NUM_RT_UOP-1:0][`ROB_TAG_WIDTH-1:0] cn_flags_tag_o;
++    output  logic    [`NUM_RT_UOP-1:0][`CN_OWNER_ID_WIDTH-1:0] cn_flags_owner_o;
+     output  logic    [`NUM_RT_UOP-1:0][4:0]            cn_fflags_o;
+     output  logic    [`NUM_RT_UOP-1:0][`VCSR_VXSAT_WIDTH-1:0] cn_vxsat_o;
+ `ifdef ZVT_ON
+@@ -189,6 +192,7 @@ generate
+         !(|(trap_flag[j-1:0] & rob2rt_write_valid[j-1:0]));
+     end
+     assign cn_flags_tag_o[j] = rob2rt_write_data[j].rob_tag;
++    assign cn_flags_owner_o[j] = rob2rt_write_data[j].owner_id;
+     assign cn_vxsat_o[j] = w_vxsat[j] && w_valid[j] && (rob2rt_write_data[j].w_type == VRF);
+     `ifdef ZVE32F_ON
+     // RVFEXP_t uses architectural FFLAGS order: NV4, DZ3, OF2, UF1, NX0.
+@@ -247,7 +251,7 @@ generate
+   // To VCSR
+   assign rt2vcsr_write_valid  = rob2rt_write_valid[0] && !rob2rt_write_data[0].cancelled && trap_flag[0] && vcsr2rt_write_ready;
+   assign rt2vcsr_write_data   = w_vcsr[0];
+-
++  assign rt2vcsr_owner_o      = rob2rt_write_data[0].owner_id;
+ 
+   `ifdef ZVT_ON
+   // Every PE block carries its own pipelined parent tag. Four simultaneous
+diff --git a/hdl/verilog/rvv/inc/rvv_backend.svh b/hdl/verilog/rvv/inc/rvv_backend.svh
+index 02003a4..21a6409 100755
+--- a/hdl/verilog/rvv/inc/rvv_backend.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend.svh
+@@ -469,7 +469,12 @@ typedef struct packed {
+   logic   [`VLENB-1:0]                v0_data;              // byte strobe signal for mask load/store. 
+                                                             // v0[i]=1 means vd/vs3[8*i +: 8] data is valid. 
+   logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+-} UOP_RVV2LSU_t;    
++  logic   [`ROB_TAG_WIDTH-1:0]        rob_tag;
++  logic   [`ROB_DEPTH_WIDTH-1:0]      rob_entry;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
++  logic   [15:0]                      ctx_generation;
++  logic                               lsu_is_store;
++} UOP_RVV2LSU_t;
+ 
+  // FMA reservation station struct
+ typedef struct packed {   
+@@ -532,7 +537,9 @@ typedef struct packed {
+   logic	  [`REGIDX_WIDTH-1:0]         vregfile_write_addr;  
+   logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+   logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+-} LSU_MAP_INFO_t; 
++  logic   [15:0]                      ctx_generation;
++  logic                               has_rs;
++} LSU_MAP_INFO_t;
+ 
+ // LSU feedback to RVV
+ typedef struct packed {   
+@@ -549,7 +556,13 @@ typedef struct packed {
+   logic   [$clog2(`VLENB):0]          ff_tail_index;
+   // Store done signal to help ROB retire the store uop
+   logic                               lsu_vstore_last;
+-} UOP_LSU2RVV_t;  
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`ROB_DEPTH_WIDTH-1:0]      rob_entry;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
++  logic   [15:0]                      ctx_generation;
++  logic                               txn_tag_valid;
++  logic                               isolated;
++} UOP_LSU2RVV_t;
+ 
+ typedef struct packed {   
+   UOP_LSU2RVV_t                       uop_lsu2rvv;
+@@ -668,6 +681,11 @@ typedef struct packed {
+   logic [2:0]	                  uop_index;	
+ `endif
+   logic [`VLEN-1:0]   			    r_data;		
++  logic [`CN_OWNER_ID_WIDTH-1:0]  owner_id;
++  logic [`ROB_TAG_WIDTH-1:0]      rob_tag;
++  logic [`ROB_DEPTH_WIDTH-1:0]    rob_entry;
++  logic [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
++  logic [15:0]                    ctx_generation;
+ } UOP_VME2LSU_t;
+ 
+ typedef struct packed {
+@@ -676,6 +694,13 @@ typedef struct packed {
+   logic [2:0]	                  uop_index;	
+ `endif
+   logic [`VLEN-1:0]   			    w_data;		
++  logic [`CN_OWNER_ID_WIDTH-1:0]  owner_id;
++  logic [`ROB_TAG_WIDTH-1:0]      rob_tag;
++  logic [`ROB_DEPTH_WIDTH-1:0]    rob_entry;
++  logic [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
++  logic [15:0]                    ctx_generation;
++  logic                           txn_tag_valid;
++  logic                           isolated;
+ } UOP_LSU2VME_t;
+ 
+ typedef struct packed {

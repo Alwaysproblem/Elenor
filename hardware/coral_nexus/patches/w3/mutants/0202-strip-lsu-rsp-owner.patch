@@ -1,0 +1,23 @@
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -290,7 +290,8 @@
+         uop_lsu_lsu2rvv[i].ff_tail_index = uop_lsu_ff_tail_index_lsu2rvv[i];
+         uop_lsu_lsu2rvv[i].lsu_vstore_last = (
+             uop_lsu_valid_lsu2rvv[i] && uop_lsu_last_lsu2rvv[i]);
+-        uop_lsu_lsu2rvv[i].owner_id       = uop_lsu_owner_id_lsu2rvv[i];
++        // MUTANT (C043 negative): strips owner_id on LSU completion!
++        uop_lsu_lsu2rvv[i].owner_id       = '0;
+         uop_lsu_lsu2rvv[i].rob_entry      = uop_lsu_rob_entry_lsu2rvv[i];
+         uop_lsu_lsu2rvv[i].flush_gen      = uop_lsu_flush_gen_lsu2rvv[i];
+         uop_lsu_lsu2rvv[i].ctx_generation = uop_lsu_ctx_gen_lsu2rvv[i];
+@@ -378,7 +379,8 @@
+ 
+   assign uop_lsu2vme_vld            = uop_lsu2vme_valid;
+   assign uop_lsu2vme.w_data         = uop_lsu2vme_data;
+-  assign uop_lsu2vme.owner_id       = uop_lsu2vme_owner_id;
++  // MUTANT (C043 negative): strips owner_id on VME LSU completion!
++  assign uop_lsu2vme.owner_id       = '0;
+   assign uop_lsu2vme.rob_tag        = uop_lsu2vme_rob_tag;
+   assign uop_lsu2vme.rob_entry      = uop_lsu2vme_rob_entry;
+   assign uop_lsu2vme.flush_gen      = uop_lsu2vme_flush_gen;

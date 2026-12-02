@@ -1,0 +1,13 @@
+diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+--- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+@@ -351,6 +351,9 @@
+         for (int k = 0; k < MAP_DEPTH; k++) begin
+           if (slots[c][k].valid && (slots[c][k].ctx_generation != ctx_gen_i[c])) begin
+             slots[c][k].valid <= 1'b0;
++          end else if (slots[c][k].valid && ctx_cancel_i[c]) begin
++            // MUTANT (C043 negative): illegally drops already-issued in-flight LSU ops on cancel beat!
++            slots[c][k].valid <= 1'b0;
+           end else if (slots[c][k].valid && !slots[c][k].issued && ctx_flush_i[c] &&
+                        (slots[c][k].flush_gen == ctx_flush_gen_i[c])) begin
+             slots[c][k].valid <= 1'b0;
