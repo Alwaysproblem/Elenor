@@ -1,0 +1,29 @@
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -791,6 +791,14 @@
+     end
+ 
+     // ALU RS
++    // NEGATIVE MUTANT (C042 step 4): strip owner_id on the ALU RS FIFO.
++    ALU_RS_t [`NUM_DP_UOP-1:0] rs_dp2alu_no_owner;
++    always_comb begin
++      for (int k = 0; k < `NUM_DP_UOP; k++) begin
++        rs_dp2alu_no_owner[k]          = rs_dp2alu[k];
++        rs_dp2alu_no_owner[k].owner_id = '0;
++      end
++    end
+     multi_fifo_owner #(
+         .T             (ALU_RS_t),
+         .M             (`NUM_DP_UOP),
+@@ -803,8 +811,8 @@
+         .rst_n         (rst_n),
+         .push          (rs_valid_dp2alu),
+         .pushRdy       (rs_ready_alu2dp),
+-        .datain        (rs_dp2alu),
+-        .ownerin       (dp_owner_vec),
++        .datain        (rs_dp2alu_no_owner),
++        .ownerin       ('0),
+         .has_rob_in    (dp_pshrob_vec),
+         .pop           (pop_alu2rs),
+         .dataout       (uop_rs2alu),

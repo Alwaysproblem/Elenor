@@ -391,14 +391,17 @@ print `C032_BIND` / `C040_BIND` lines their runners assert.
 
 ### C041 native ADD7 co-simulation
 
-Run from the repository root. Build the sealed A/B pair independently for each target
-(`packages` needs fresh package directories; use `verify` to check an existing pair).
-The Python transport runs inside the locked builder and the host grader invokes pinned Spike.
+Run from the repository root. Build the sealed ADD7 A/B pair and all directed witness
+packages (`flags_clear`, `fetch_redirect`, `isa_subset`) independently for each target
+(`packages` and `witness` need fresh package directories on a clean checkout; use `verify`
+to check existing pairs). The Python transport runs inside the locked builder and the host
+grader invokes pinned Spike.
 
 ```bash
 H=hardware/coral_nexus
 W2="$H/verification/unit/w2"
 conda run -n elenor-validator python "$W2/native_fixture_prepare.py" packages
+conda run -n elenor-validator python "$W2/native_fixture_prepare.py" witness --witness all
 E=$(mktemp -d "$PWD/out/coral_nexus/C041/run-XXXXXX")
 for v in c1 c2; do
   bash "$H/scripts/cn.sh" build --config "$H/configs/cs1_$v.yaml" --out "$E/build-$v" || break

@@ -1,0 +1,3708 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+index 98d9ecb..4dba9de 100644
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -521,6 +521,8 @@ object GenerateCoreShimSource {
+         |      .vxsat(vxsat),
+         |      .frm(frm),
+         |      .flush(flush),
++        |      .ctx_flush({CTXCOUNT{1'b0}}),
++        |      .ctx_cancel({CTXCOUNT{1'b0}}),
+         |      .inst_valid(inst_valid),
+         |      .inst_data(inst_data),
+         |      .inst_ready(inst_ready),
+diff --git a/hdl/verilog/rvv/common/multi_fifo.sv b/hdl/verilog/rvv/common/multi_fifo.sv
+index 7bdbabe..d215b51 100644
+--- a/hdl/verilog/rvv/common/multi_fifo.sv
++++ b/hdl/verilog/rvv/common/multi_fifo.sv
+@@ -364,3 +364,161 @@ module multi_fifo
+   `endif
+ 
+ endmodule
++
++
++// W3-02 (C042): Owner-tagged compact multi_fifo with directed per-owner clear.
++// Preserves strict FIFO ordering for all non-cleared owners when `clear_owner[c]`
++// removes entries belonging to Context `c`, without touching peer entries.
++module multi_fifo_owner #(
++  parameter type T             = logic [7:0],
++  parameter int  M             = 4,
++  parameter int  N             = 4,
++  parameter int  DEPTH         = 8,
++  parameter int  CONTEXT_COUNT = 2,
++  parameter int  OWNER_W       = (CONTEXT_COUNT <= 1) ? 1 : $clog2(CONTEXT_COUNT),
++  parameter bit  CHAOS_PUSH    = 1'b1
++) (
++  input  logic                                clk,
++  input  logic                                rst_n,
++  input  logic [M-1:0]                        push,
++  output logic [M-1:0]                        pushRdy,
++  input  T     [M-1:0]                        datain,
++  input  logic [M-1:0][OWNER_W-1:0]           ownerin,
++  input  logic [M-1:0]                        has_rob_in = '1,
++  output logic                                full,
++  output logic [M-1:0]                        almost_full,
++  input  logic [N-1:0]                        pop,
++  output T     [N-1:0]                        dataout,
++  output logic [N-1:0][OWNER_W-1:0]           ownerout,
++  output logic                                empty,
++  output logic [N-1:0]                        almost_empty,
++  input  logic                                clear,
++  input  logic [CONTEXT_COUNT-1:0]            clear_owner,
++  output logic [$clog2(DEPTH):0]              entry_count,
++  output logic [CONTEXT_COUNT-1:0][5:0]       cleared_rob_count
++);
++  localparam int DEPTH_BITS = $clog2(DEPTH);
++
++  T                     mem         [DEPTH-1:0];
++  logic [OWNER_W-1:0]   owner_mem   [DEPTH-1:0];
++  logic                 has_rob_mem [DEPTH-1:0];
++  logic [DEPTH_BITS:0]  count_q;
++
++  logic [M-1:0]                 push_seq;
++  T     [M-1:0]                 datain_seq;
++  logic [M-1:0][OWNER_W-1:0]    ownerin_seq;
++  logic [M-1:0]                 has_rob_seq;
++  logic [DEPTH_BITS:0]          push_count;
++  logic [DEPTH_BITS:0]          pop_count;
++
++  function automatic int owner_slot(input logic [OWNER_W-1:0] oid);
++    owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++  endfunction
++
++  assign entry_count = count_q;
++  assign empty       = (count_q == '0);
++  assign full        = (count_q == (DEPTH_BITS+1)'(DEPTH));
++
++  for (genvar gi = 0; gi < N; gi++) begin : gen_out
++    assign almost_empty[gi] = (count_q <= (DEPTH_BITS+1)'(gi));
++    assign dataout[gi]      = (count_q > (DEPTH_BITS+1)'(gi)) ? mem[gi] : '0;
++    assign ownerout[gi]     = (count_q > (DEPTH_BITS+1)'(gi)) ? owner_mem[gi] : '0;
++  end
++
++  for (genvar gi = 0; gi < M; gi++) begin : gen_afull
++    assign almost_full[gi] = ((DEPTH_BITS+1)'(DEPTH) - count_q <= (DEPTH_BITS+1)'(gi));
++  end
++
++  always_comb begin
++    int lane;
++    push_seq    = '0;
++    pushRdy     = '0;
++    datain_seq  = '0;
++    ownerin_seq = '0;
++    has_rob_seq = '0;
++    lane        = 0;
++    if (CHAOS_PUSH) begin
++      for (int k = 0; k < M; k++) begin
++        pushRdy[k] = !almost_full[lane];
++        if (push[k]) begin
++          push_seq[lane]    = 1'b1;
++          datain_seq[lane]  = datain[k];
++          ownerin_seq[lane] = ownerin[k];
++          has_rob_seq[lane] = has_rob_in[k];
++          lane++;
++        end
++      end
++    end else begin
++      push_seq    = push;
++      pushRdy     = ~almost_full;
++      datain_seq  = datain;
++      ownerin_seq = ownerin;
++      has_rob_seq = has_rob_in;
++    end
++  end
++
++  always_comb begin
++    push_count = '0;
++    for (int j = 0; j < M; j++) push_count = push_count + (DEPTH_BITS+1)'(push_seq[j]);
++    pop_count = '0;
++    for (int j = 0; j < N; j++) pop_count = pop_count + (DEPTH_BITS+1)'(pop[j]);
++  end
++
++  T                    next_mem         [DEPTH-1:0];
++  logic [OWNER_W-1:0]  next_owner_mem   [DEPTH-1:0];
++  logic                next_has_rob_mem [DEPTH-1:0];
++  logic [DEPTH_BITS:0] next_count;
++
++  always_comb begin
++    for (int j = 0; j < DEPTH; j++) begin
++      next_mem[j]         = '0;
++      next_owner_mem[j]   = '0;
++      next_has_rob_mem[j] = 1'b0;
++    end
++    next_count        = '0;
++    cleared_rob_count = '0;
++    if (!clear) begin
++      for (int j = 0; j < DEPTH; j++) begin
++        if ((DEPTH_BITS+1)'(j) >= pop_count && (DEPTH_BITS+1)'(j) < count_q) begin
++          int os;
++          os = owner_slot(owner_mem[j]);
++          if (clear_owner[os]) begin
++            if (has_rob_mem[j])
++              cleared_rob_count[os] = cleared_rob_count[os] + 6'd1;
++          end else begin
++            next_mem[next_count[DEPTH_BITS-1:0]]         = mem[j];
++            next_owner_mem[next_count[DEPTH_BITS-1:0]]   = owner_mem[j];
++            next_has_rob_mem[next_count[DEPTH_BITS-1:0]] = has_rob_mem[j];
++            next_count                                   = next_count + 1'b1;
++          end
++        end
++      end
++      for (int j = 0; j < M; j++) begin
++        if (push_seq[j] && !clear_owner[owner_slot(ownerin_seq[j])] && (next_count < (DEPTH_BITS+1)'(DEPTH))) begin
++          next_mem[next_count[DEPTH_BITS-1:0]]         = datain_seq[j];
++          next_owner_mem[next_count[DEPTH_BITS-1:0]]   = ownerin_seq[j];
++          next_has_rob_mem[next_count[DEPTH_BITS-1:0]] = has_rob_seq[j];
++          next_count                                   = next_count + 1'b1;
++        end
++      end
++    end
++  end
++
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) begin
++      count_q <= '0;
++      for (int j = 0; j < DEPTH; j++) begin
++        mem[j]         <= '0;
++        owner_mem[j]   <= '0;
++        has_rob_mem[j] <= 1'b0;
++      end
++    end else begin
++      count_q <= next_count;
++      for (int j = 0; j < DEPTH; j++) begin
++        mem[j]         <= next_mem[j];
++        owner_mem[j]   <= next_owner_mem[j];
++        has_rob_mem[j] <= next_has_rob_mem[j];
++      end
++    end
++  end
++endmodule
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+index 23345e7..604087a 100644
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -33,6 +33,8 @@ module RvvCore #(parameter N = 4,
+   input logic vxsat,
+   input logic [2:0] frm,
+   input logic flush,
++  input logic [CONTEXT_COUNT-1:0] ctx_flush = '0,
++  input logic [CONTEXT_COUNT-1:0] ctx_cancel = '0,
+ 
+   // Instruction input.
+   input logic [N-1:0] inst_valid,
+@@ -157,6 +159,7 @@ module RvvCore #(parameter N = 4,
+       .vxsat_i(vxsat),
+       .frm_i(frm),
+       .flush_i(flush),
++      .ctx_flush_i(ctx_flush | ctx_cancel),
+       .inst_valid_i(inst_valid),
+       .inst_data_i(inst_data),
+       .inst_ready_o(inst_ready),
+@@ -315,9 +318,14 @@ module RvvCore #(parameter N = 4,
+   logic   [`ISSUE_LANE-1:0] insts_ready_cq2rvs;
+   logic rvv_backend_idle;
+   assign rvv_idle = rvv_backend_idle && (frontend_cmd_valid == 0);
+-  rvv_backend backend(
++  rvv_backend #(
++      .CONTEXT_COUNT(CONTEXT_COUNT)
++  ) backend(
+       .clk(clk),
+       .rst_n(rstn),
++      .ctx_select_i(ctx_select),
++      .ctx_flush_i(ctx_flush),
++      .ctx_cancel_i(ctx_cancel),
+       .insts_valid_rvs2cq(frontend_cmd_valid),
+       .insts_rvs2cq(frontend_cmd_data),
+       .insts_ready_cq2rvs(insts_ready_cq2rvs),
+diff --git a/hdl/verilog/rvv/design/RvvFrontEnd.sv b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+index 16c6052..1deb9b1 100644
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -74,6 +74,7 @@ module RvvFrontEnd#(parameter N = 4,
+   // state (Context reuse); it does not touch any other Context.
+   input logic [CTX_BITS-1:0]          ctx_select_i,
+   input logic [CONTEXT_COUNT-1:0]     ctx_reset_i,
++  input logic [CONTEXT_COUNT-1:0]     ctx_flush_i = '0,
+ 
+   // Instruction input.
+   input logic [N-1:0] inst_valid_i,
+@@ -202,7 +203,7 @@ module RvvFrontEnd#(parameter N = 4,
+   always_comb begin
+     valid_inst_count_d = 0;
+     for (int i = 0; i < N; i++) begin
+-      inst_accepted[i] = inst_ready_o[i] && inst_valid_i[i];
++      inst_accepted[i] = inst_ready_o[i] && inst_valid_i[i] && !ctx_flush_i[ctx_of(inst_data_i[i].rob_tag)];
+       valid_inst_count_d += count_t'(inst_accepted[i]);
+     end
+   end
+@@ -878,7 +879,7 @@ module RvvFrontEnd#(parameter N = 4,
+ `ifdef ZVT_ON
+           && !mset_writes_rd[i]
+ `endif
+-          && !seen_trap;
++          && !seen_trap && !ctx_flush_i[ctx_of(inst_q[i].rob_tag)];
+ 
+       // Combine instruction + arch state into command
+       unaligned_cmd_data[i].rob_tag = inst_q[i].rob_tag;
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+index 26377ed..5f59b7e 100644
+--- a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+@@ -216,6 +216,8 @@ module zvt_ctrl (
+         resVme2rvv.uop_pc    = uop[0].uop_pc;
+       `endif
+         resVme2rvv.rob_entry = uop[0].rob_entry;
++        resVme2rvv.owner_id  = uop[0].owner_id;
++        resVme2rvv.flush_gen = uop[0].flush_gen;
+         resVme2rvv.w_data    = vdst;
+         resVme2rvv.w_valid   = 1'b1;
+         resVme2rvv.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+index 7ae76ba..11debd5 100644
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+@@ -366,9 +366,10 @@ module zvt_pe_block (
+ 
+   // fp status
+   always_comb begin
+-    fpexp    = 'b0;
+-    fpexp.of = adderResTag.status.OF;
+-    fpexp.nv = adderResTag.status.NV;
++    fpexp          = 'b0;
++    fpexp.of       = adderResTag.status.OF;
++    fpexp.nv       = adderResTag.status.NV;
++    fpexp.owner_id = adderResTag.rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+     for(int i=0; i<`TE/2*`COMPRATIO; i++) begin
+       for(int j=0; j<`TE/2; j++) begin
+         fpexp.of = fpexp.of | adderResVld[i][j] & adderStatus[i][j].OF;
+@@ -378,7 +379,7 @@ module zvt_pe_block (
+   end
+ 
+   assign fpexpTag    = adderResTag.rob_tag;
+-  assign fpexpVld    = adderResVld[0][0] && (|fpexp);
++  assign fpexpVld    = adderResVld[0][0] && (|{fpexp.nv, fpexp.dz, fpexp.of, fpexp.uf, fpexp.nx});
+   assign adderResRdy = !fpexpVld || fpexpRdy; 
+ 
+ // write Mt
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+index 17009ce..73ec571 100755
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -6,10 +6,15 @@
+ `include "rvv_backend_sva.svh"
+ `endif
+ 
+-module rvv_backend
++module rvv_backend #(
++    parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+     clk,
+     rst_n,
++    ctx_select_i,
++    ctx_flush_i,
++    ctx_cancel_i,
+ 
+     insts_valid_rvs2cq,
+     insts_rvs2cq,
+@@ -82,6 +87,9 @@ module rvv_backend
+ // global signal
+     input   logic                                 clk;
+     input   logic                                 rst_n;
++    input   logic         [`CN_OWNER_ID_WIDTH-1:0] ctx_select_i;
++    input   logic         [CONTEXT_COUNT-1:0]     ctx_flush_i;
++    input   logic         [CONTEXT_COUNT-1:0]     ctx_cancel_i;
+ 
+ // vector instruction and scalar operand input. 
+     input   logic         [`ISSUE_LANE-1:0]       insts_valid_rvs2cq;
+@@ -294,6 +302,8 @@ module rvv_backend
+     logic         [`NUM_LSU-1:0]          uop_lsu_ready;
+     logic                                 trap_valid_rmp2rob;
+     logic         [`ROB_DEPTH_WIDTH-1:0]  trap_rob_entry_rmp2rob;
++    logic         [`CN_OWNER_ID_WIDTH-1:0]  trap_owner_rmp2rob;
++    logic         [`CN_FLUSH_GEN_WIDTH-1:0] trap_gen_rmp2rob;
+ 
+   // execution unit submit result to ROB
+   // PU to ARB
+@@ -356,16 +366,23 @@ module rvv_backend
+     logic [`NUM_DP_VRF-1:0][`VLEN-1:0]          rd_data_vrf2dp;
+     logic [`VLEN-1:0]                           v0_mask_vrf2dp;
+   // PMT to VRF
+-    logic [`REGIDX_WIDTH-1:0]             rd_index_pmt2vrf;          
++    logic [`REGIDX_WIDTH-1:0]             rd_index_pmt2vrf;
++    logic [`CN_OWNER_ID_WIDTH-1:0]        rd_owner_pmt2vrf;
+     logic [`VLEN-1:0]                     rd_data_vrf2pmt;
+   // ROB to dispatch
+     ROB2DP_t      [`ROB_DEPTH-1:0]        uop_rob2dp;
+     logic                                 rob_empty;
++    logic         [CONTEXT_COUNT-1:0]     rob_empty_ctx;
++    logic         [CONTEXT_COUNT-1:0]     rob_full_ctx;
++    logic         [CONTEXT_COUNT-1:0]     ctx_flush_rob;
++    logic         [CONTEXT_COUNT-1:0]     ctx_cancel_active;
++    logic         [CONTEXT_COUNT-1:0]     ctx_fe_clear;
++    logic         [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0] ctx_flush_gen;
+   // ROB to RT
+     logic         [`NUM_RT_UOP-1:0]       rd_valid_rob2rt;
+     ROB2RT_t      [`NUM_RT_UOP-1:0]       rd_rob2rt;
+     logic         [`NUM_RT_UOP-1:0]       rd_ready_rt2rob;
+-    logic         [`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2rt;
++    logic         [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] rob_entry_rob2rt;
+     logic         [`NUM_RT_UOP-1:0]       rvvrob2rt_valid;
+     ROB2RT_t      [`NUM_RT_UOP-1:0]       rvvrob2rt_data;
+   // RT to VRF
+@@ -389,99 +406,209 @@ module rvv_backend
+ `endif
+ 
+ // ---code start------------------------------------------------------
+-  // Command queue
+-    multi_fifo #(
+-        .T            (RVVCmd),
+-        .M            (`ISSUE_LANE),
+-        .N            (`NUM_DE_INST),
+-        .ASYNC_RSTN   (1'b1),
+-        .DEPTH        (`CQ_DEPTH),
+-        .CHAOS_PUSH   (1'b1)
+-    ) u_command_queue (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // write
+-        .push         (insts_valid_rvs2cq & insts_ready_cq2rvs),
+-        .pushRdy      (insts_ready),
+-        .datain       (insts_rvs2cq),
+-      // read
+-        .pop          (pop_de2cq),
+-        .dataout      (inst_cq2de),
+-      // fifo status
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (fifo_empty_cq2de),
+-        .almost_empty (fifo_almost_empty_cq2de),
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (),
+-        .wptr         (),
+-        .rptr         (),
+-        .entry_count  (used_count_cq)
+-    );
++    function automatic int owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++      owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++    endfunction
++
++    // Frontend clear mask per Context (C042 W3-02): clears CQ/LCQ/DE2/UQ on
++    // global trap, directed flush/trap, or active graceful cancel.
++    for (genvar gc = 0; gc < CONTEXT_COUNT; gc++) begin : gen_fe_clear
++      assign ctx_fe_clear[gc] = trap_flush_rvv | ctx_flush_rob[gc] | ctx_cancel_i[gc] | ctx_cancel_active[gc];
++    end
++
++  // Per-Context Command Queues (zero cross-Context HoL blocking)
++    logic  [CONTEXT_COUNT-1:0][`ISSUE_LANE-1:0]         cq_push_ctx;
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        cq_pop_ctx;
++    RVVCmd [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        cq_dataout_ctx;
++    logic  [CONTEXT_COUNT-1:0]                          cq_empty_ctx;
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        cq_almost_empty_ctx;
++    logic  [CONTEXT_COUNT-1:0][$clog2(`CQ_DEPTH):0]     cq_used_ctx;
++
++    always_comb begin
++      int cnt [CONTEXT_COUNT];
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        cnt[c]         = 0;
++        cq_push_ctx[c] = '0;
++      end
++      insts_ready = '0;
++      for (int k = 0; k < `ISSUE_LANE; k++) begin
++        int oc;
++        oc = owner_slot(insts_rvs2cq[k].rob_tag[`CN_OWNER_ID_WIDTH-1:0]);
++        if (!ctx_fe_clear[oc] && ((`CQ_DEPTH - int'(cq_used_ctx[oc])) > cnt[oc])) begin
++          insts_ready[k] = 1'b1;
++          if (insts_valid_rvs2cq[k]) begin
++            cq_push_ctx[oc][k] = 1'b1;
++            cnt[oc]            = cnt[oc] + 1;
++          end
++        end
++      end
++    end
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_cq_ctx
++      multi_fifo #(
++          .T            (RVVCmd),
++          .M            (`ISSUE_LANE),
++          .N            (`NUM_DE_INST),
++          .ASYNC_RSTN   (1'b1),
++          .DEPTH        (`CQ_DEPTH),
++          .CHAOS_PUSH   (1'b1)
++      ) u_command_queue (
++          .clk          (clk),
++          .rst_n        (rst_n),
++          .push         (cq_push_ctx[c]),
++          .pushRdy      (),
++          .datain       (insts_rvs2cq),
++          .pop          (cq_pop_ctx[c]),
++          .dataout      (cq_dataout_ctx[c]),
++          .full         (),
++          .almost_full  (),
++          .empty        (cq_empty_ctx[c]),
++          .almost_empty (cq_almost_empty_ctx[c]),
++          .clear        (ctx_fe_clear[c]),
++          .fifo_data    (),
++          .wptr         (),
++          .rptr         (),
++          .entry_count  (cq_used_ctx[c])
++      );
++    end
++
++    assign fifo_empty_cq2de = &cq_empty_ctx;
++    wire [31:0] cq_sel_c = owner_slot(ctx_select_i);
++    assign used_count_cq = cq_used_ctx[cq_sel_c];
+ 
+   `ifndef PRECISE_RVVTRAP
+     assign insts_ready_cq2rvs     = trap_flush_rvv ? 'b0 : insts_ready;
+-    // output the remaining count in CQ
+-    assign remaining_count_cq2rvs = trap_flush_rvv ? 'b0 : `CQ_DEPTH - used_count_cq;
++    assign remaining_count_cq2rvs = (trap_flush_rvv || ctx_fe_clear[cq_sel_c]) ? 'b0 : (`CQ_DEPTH - cq_used_ctx[cq_sel_c]);
+   `else
+     assign insts_ready_cq2rvs     = is_trapping ? 'b0 : insts_ready;
+-    // output the remaining count in CQ
+-    assign remaining_count_cq2rvs = is_trapping ? 'b0 : `CQ_DEPTH - used_count_cq;
++    assign remaining_count_cq2rvs = (is_trapping || ctx_fe_clear[cq_sel_c]) ? 'b0 : (`CQ_DEPTH - cq_used_ctx[cq_sel_c]);
+   `endif
+ 
+-  // Decode unit in DE1 stage
+-    assign inst_valid_cq2de = ~(fifo_almost_empty_cq2de | fifo_almost_full_lcq2de);
+-    assign pop_de2cq = inst_valid_cq2de; 
+-    
++  // Per-Context Legal Command Queues & DE1 RR arbitration
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        lcq_push_ctx;
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        lcq_pop_ctx;
++    LCMD_t [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        lcq_dataout_ctx;
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        lcq_almost_full_ctx;
++    logic  [CONTEXT_COUNT-1:0]                          lcq_empty_ctx;
++    logic  [CONTEXT_COUNT-1:0][`NUM_DE_INST-1:0]        lcq_almost_empty_ctx;
++
++    logic [`CN_OWNER_ID_WIDTH-1:0] de1_rr_ptr;
++    int                            de1_ctx;
++    logic                          de1_any_elig;
++
++    always_comb begin
++      de1_any_elig = 1'b0;
++      de1_ctx      = 0;
++      for (int off = 0; off < CONTEXT_COUNT; off++) begin
++        int cand;
++        cand = (int'(de1_rr_ptr) + off) % CONTEXT_COUNT;
++        if (!de1_any_elig && !cq_empty_ctx[cand] && !lcq_almost_full_ctx[cand][0] && !ctx_fe_clear[cand]) begin
++          de1_any_elig = 1'b1;
++          de1_ctx      = cand;
++        end
++      end
++    end
++
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n)           de1_rr_ptr <= '0;
++      else if (de1_any_elig) de1_rr_ptr <= (`CN_OWNER_ID_WIDTH)'((de1_ctx + 1) % CONTEXT_COUNT);
++    end
++
++    assign inst_valid_cq2de = de1_any_elig ? (~cq_almost_empty_ctx[de1_ctx] & ~lcq_almost_full_ctx[de1_ctx]) : '0;
++    assign inst_cq2de       = cq_dataout_ctx[de1_ctx];
++    assign pop_de2cq        = inst_valid_cq2de;
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_de1_route
++      assign cq_pop_ctx[c]   = (de1_any_elig && (de1_ctx == c)) ? pop_de2cq : '0;
++      assign lcq_push_ctx[c] = (de1_any_elig && (de1_ctx == c)) ? lcmd_valid_de2lcq : '0;
++    end
++
+     rvv_backend_decode #(
+     ) u_decode_de1 (
+       .inst_valid         (inst_valid_cq2de),
+       .inst               (inst_cq2de),
+       .lcmd_valid         (lcmd_valid_de2lcq),
+       .lcmd               (lcmd_de2lcq),
+-      .de2rt_valid      (de2rt_valid),
+-      .de2rt_data       (de2rt_data)
+-    );
+-  
+-  // Legal Command Queue
+-    multi_fifo #(
+-        .T                (LCMD_t),
+-        .M                (`NUM_DE_INST),
+-        .N                (`NUM_DE_INST),
+-        .ASYNC_RSTN       (1'b1),
+-        .DEPTH            (`LCQ_DEPTH),
+-        .CHAOS_PUSH       (1'b1)
+-    ) u_legal_command_queue (
+-      // global
+-        .clk              (clk),
+-        .rst_n            (rst_n),
+-      // write
+-        .push             (lcmd_valid_de2lcq),
+-        .pushRdy          (),
+-        .datain           (lcmd_de2lcq),
+-      // read
+-        .pop              (pop_de2lcq),
+-        .dataout          (lcmd_lcq2de),
+-      // fifo status
+-        .full             (),
+-        .almost_full      (fifo_almost_full_lcq2de),
+-        .empty            (fifo_empty_lcq2de),
+-        .almost_empty     (fifo_almost_empty_lcq2de),
+-        .clear            (trap_flush_rvv),
+-        .fifo_data        (),
+-        .wptr             (),
+-        .rptr             (),
+-        .entry_count      ()
++      .de2rt_valid        (de2rt_valid),
++      .de2rt_data         (de2rt_data)
+     );
+ 
+-  // Decode unit in DE2 stage
+-    assign lcmd_valid_lcq2de = ~fifo_almost_empty_lcq2de;
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_lcq_ctx
++      multi_fifo #(
++          .T                (LCMD_t),
++          .M                (`NUM_DE_INST),
++          .N                (`NUM_DE_INST),
++          .ASYNC_RSTN       (1'b1),
++          .DEPTH            (`LCQ_DEPTH),
++          .CHAOS_PUSH       (1'b1)
++      ) u_legal_command_queue (
++          .clk              (clk),
++          .rst_n            (rst_n),
++          .push             (lcq_push_ctx[c]),
++          .pushRdy          (),
++          .datain           (lcmd_de2lcq),
++          .pop              (lcq_pop_ctx[c]),
++          .dataout          (lcq_dataout_ctx[c]),
++          .full             (),
++          .almost_full      (lcq_almost_full_ctx[c]),
++          .empty            (lcq_empty_ctx[c]),
++          .almost_empty     (lcq_almost_empty_ctx[c]),
++          .clear            (ctx_fe_clear[c]),
++          .fifo_data        (),
++          .wptr             (),
++          .rptr             (),
++          .entry_count      ()
++      );
++    end
++
++    assign fifo_empty_lcq2de = &lcq_empty_ctx;
++
++  // Per-Context Uop Queues & DE2 RR arbitration
++    logic       [CONTEXT_COUNT-1:0][`NUM_DE_UOP-1:0]    uq_push_ctx;
++    logic       [CONTEXT_COUNT-1:0][`NUM_DE_UOP-1:0]    uq_ready_ctx;
++    logic       [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0]    uq_pop_ctx;
++    UOP_QUEUE_t [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0]    uq_dataout_ctx;
++    logic       [CONTEXT_COUNT-1:0]                     uq_empty_ctx;
++    logic       [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0]    uq_almost_empty_ctx;
++
++    logic [`CN_OWNER_ID_WIDTH-1:0] de2_rr_ptr;
++    int                            de2_ctx;
++    logic                          de2_any_elig;
++
++    always_comb begin
++      de2_any_elig = 1'b0;
++      de2_ctx      = 0;
++      for (int off = 0; off < CONTEXT_COUNT; off++) begin
++        int cand;
++        cand = (int'(de2_rr_ptr) + off) % CONTEXT_COUNT;
++        if (!de2_any_elig && !lcq_empty_ctx[cand] && uq_ready_ctx[cand][0] && !ctx_fe_clear[cand]) begin
++          de2_any_elig = 1'b1;
++          de2_ctx      = cand;
++        end
++      end
++    end
++
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n)           de2_rr_ptr <= '0;
++      else if (de2_any_elig) de2_rr_ptr <= (`CN_OWNER_ID_WIDTH)'((de2_ctx + 1) % CONTEXT_COUNT);
++    end
++
++    assign lcmd_valid_lcq2de = de2_any_elig ? ~lcq_almost_empty_ctx[de2_ctx] : '0;
++    assign lcmd_lcq2de       = lcq_dataout_ctx[de2_ctx];
++    assign uq_ready          = de2_any_elig ? uq_ready_ctx[de2_ctx] : '0;
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_de2_route
++      assign lcq_pop_ctx[c] = (de2_any_elig && (de2_ctx == c)) ? pop_de2lcq : '0;
++      assign uq_push_ctx[c] = (de2_any_elig && (de2_ctx == c)) ? push_de2uq : '0;
++    end
+ 
+     rvv_backend_decode_de2 #(
++      .CONTEXT_COUNT      (CONTEXT_COUNT)
+     ) u_decode_de2 (
+       .clk                (clk),
+       .rst_n              (rst_n),
++      .ctx_sel_i          ((`CN_OWNER_ID_WIDTH)'(de2_ctx)),
++      .ctx_flush_i        (ctx_fe_clear),
+       .lcmd_valid         (lcmd_valid_lcq2de),
+       .lcmd               (lcmd_lcq2de),
+       .pop                (pop_de2lcq),
+@@ -491,37 +618,66 @@ module rvv_backend
+       .trap_flush_rvv     (trap_flush_rvv)
+     );
+ 
+-  // Uop queue
+-    multi_fifo #(
+-        .T                (UOP_QUEUE_t),
+-        .M                (`NUM_DE_UOP),
+-        .N                (`NUM_DP_UOP),
+-        .ASYNC_RSTN       (1'b1),
+-        .DEPTH            (`UQ_DEPTH)
+-    ) u_uop_queue (
+-      // global
+-        .clk              (clk),
+-        .rst_n            (rst_n),
+-      // write
+-        .push             (push_de2uq),
+-        .pushRdy          (uq_ready),
+-        .datain           (uop_de2uq),
+-      // read
+-        .pop              (uop_valid_uop2dp & uop_ready_dp2uop),
+-        .dataout          (uop_uop2dp),
+-      // fifo status
+-        .full             (),
+-        .almost_full      (),
+-        .empty            (uq_empty),
+-        .almost_empty     (uq_almost_empty),
+-        .clear            (trap_flush_rvv),
+-        .fifo_data        (),
+-        .wptr             (),
+-        .rptr             (),
+-        .entry_count      ()
+-    );
+-   
+-    assign uop_valid_uop2dp = ~uq_almost_empty;
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_uq_ctx
++      multi_fifo #(
++          .T                (UOP_QUEUE_t),
++          .M                (`NUM_DE_UOP),
++          .N                (`NUM_DP_UOP),
++          .ASYNC_RSTN       (1'b1),
++          .DEPTH            (`UQ_DEPTH)
++      ) u_uop_queue (
++          .clk              (clk),
++          .rst_n            (rst_n),
++          .push             (uq_push_ctx[c]),
++          .pushRdy          (uq_ready_ctx[c]),
++          .datain           (uop_de2uq),
++          .pop              (uq_pop_ctx[c]),
++          .dataout          (uq_dataout_ctx[c]),
++          .full             (),
++          .almost_full      (),
++          .empty            (uq_empty_ctx[c]),
++          .almost_empty     (uq_almost_empty_ctx[c]),
++          .clear            (ctx_fe_clear[c]),
++          .fifo_data        (),
++          .wptr             (),
++          .rptr             (),
++          .entry_count      ()
++      );
++    end
++
++    assign uq_empty = &uq_empty_ctx;
++
++  // Dispatch RR arbitration across per-Context Uop Queues:
++  // Skips full ROB slices and rotates every cycle so an intra-Context RAW stall
++  // on Context c NEVER head-of-line blocks peer Contexts.
++    logic [`CN_OWNER_ID_WIDTH-1:0] dp_rr_ptr;
++    int                            dp_ctx;
++    logic                          dp_any_elig;
++
++    always_comb begin
++      dp_any_elig = 1'b0;
++      dp_ctx      = 0;
++      for (int off = 0; off < CONTEXT_COUNT; off++) begin
++        int cand;
++        cand = (int'(dp_rr_ptr) + off) % CONTEXT_COUNT;
++        if (!dp_any_elig && !uq_empty_ctx[cand] && !rob_full_ctx[cand] && !ctx_fe_clear[cand]) begin
++          dp_any_elig = 1'b1;
++          dp_ctx      = cand;
++        end
++      end
++    end
++
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n)          dp_rr_ptr <= '0;
++      else if (dp_any_elig) dp_rr_ptr <= (`CN_OWNER_ID_WIDTH)'((dp_ctx + 1) % CONTEXT_COUNT);
++    end
++
++    assign uop_valid_uop2dp = dp_any_elig ? ~uq_almost_empty_ctx[dp_ctx] : '0;
++    assign uop_uop2dp       = uq_dataout_ctx[dp_ctx];
++
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_uq_pop
++      assign uq_pop_ctx[c] = (dp_any_elig && (dp_ctx == c)) ? (uop_valid_uop2dp & uop_ready_dp2uop) : '0;
++    end
+ 
+   `ifdef ASSERT_ON
+     `ifdef  DISPATCH3
+@@ -591,6 +747,7 @@ module rvv_backend
+         .uop_dp2rob           (uop_dp2rob),
+         .uop_ready_rob2dp     (uop_ready_rob2dp),
+         .rob_entry_rob2dp     (rob_entry_rob2dp),
++        .flush_gen_rob2dp     (ctx_flush_gen[dp_ctx]),
+       // VRF to dispatch
+         .rd_index_dp2vrf      (rd_index_dp2vrf),
+         .rd_data_vrf2dp       (rd_data_vrf2dp),
+@@ -599,36 +756,67 @@ module rvv_backend
+         .rob_entry            (uop_rob2dp)
+     );
+ 
+-  // RS, Reserve station
++  // RS, Owner-tagged Reservation Stations (directed clear_owner on ctx_flush_rob)
++    logic [`NUM_DP_UOP-1:0][`CN_OWNER_ID_WIDTH-1:0] dp_owner_vec;
++    logic [`NUM_DP_UOP-1:0]                         dp_pshrob_vec;
++    for (genvar k = 0; k < `NUM_DP_UOP; k++) begin : gen_dp_owner_vec
++      assign dp_owner_vec[k]  = uop_uop2dp[k].owner_id;
++      assign dp_pshrob_vec[k] = uop_uop2dp[k].pshrob_valid;
++    end
++    logic [CONTEXT_COUNT-1:0][5:0] alu_rs_cleared_rob;
++    logic [CONTEXT_COUNT-1:0][5:0] pmtrdt_rs_cleared_rob;
++    logic [CONTEXT_COUNT-1:0][5:0] mul_rs_cleared_rob;
++    logic [CONTEXT_COUNT-1:0][5:0] div_rs_cleared_rob;
++  `ifdef ZVE32F_ON
++    logic [CONTEXT_COUNT-1:0][5:0] falu_rs_cleared_rob;
++  `endif
++  `ifdef ZVT_ON
++    logic [CONTEXT_COUNT-1:0][5:0] zvt_rs_cleared_rob;
++  `endif
++    logic [CONTEXT_COUNT-1:0][5:0] rs_cleared_rob_cnt;
++    always_comb begin
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        rs_cleared_rob_cnt[c] = alu_rs_cleared_rob[c]
++                              + pmtrdt_rs_cleared_rob[c]
++                              + mul_rs_cleared_rob[c]
++                              + div_rs_cleared_rob[c]
++                            `ifdef ZVE32F_ON
++                              + falu_rs_cleared_rob[c]
++                            `endif
++                            `ifdef ZVT_ON
++                              + zvt_rs_cleared_rob[c]
++                            `endif
++                              ;
++      end
++    end
++
+     // ALU RS
+-    multi_fifo #(
+-        .T            (ALU_RS_t),
+-        .M            (`NUM_DP_UOP),
+-        .N            (`NUM_ALU),
+-        .DEPTH        (`ALU_RS_DEPTH),
+-        .ASYNC_RSTN   (1'b1),
+-        .CHAOS_PUSH   (1'b1)
++    multi_fifo_owner #(
++        .T             (ALU_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`NUM_ALU),
++        .DEPTH         (`ALU_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_alu_rs (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // write
+-        .push         (rs_valid_dp2alu),
+-        .pushRdy      (rs_ready_alu2dp),
+-        .datain       (rs_dp2alu),
+-      // read
+-        .pop          (pop_alu2rs),
+-        .dataout      (uop_rs2alu),
+-      // fifo status
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (),
+-        .almost_empty (fifo_almost_empty_rs2alu),
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (),
+-        .wptr         (),
+-        .rptr         (),
+-        .entry_count  ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2alu),
++        .pushRdy       (rs_ready_alu2dp),
++        .datain        (rs_dp2alu),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_alu2rs),
++        .dataout       (uop_rs2alu),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (),
++        .empty         (),
++        .almost_empty  (fifo_almost_empty_rs2alu),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (alu_rs_cleared_rob)
+     );
+ 
+   `ifdef ASSERT_ON
+@@ -637,34 +825,32 @@ module rvv_backend
+   `endif // ASSERT_ON
+ 
+     // PMTRDT RS, Permutation + Reduction
+-    multi_fifo #(
+-        .T                (PMT_RDT_RS_t),
+-        .M                (`NUM_DP_UOP),
+-        .N                (`NUM_PMTRDT),
+-        .ASYNC_RSTN       (1'b1),
+-        .DEPTH            (`PMTRDT_RS_DEPTH),
+-        .CHAOS_PUSH       (1'b1)
++    multi_fifo_owner #(
++        .T             (PMT_RDT_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`NUM_PMTRDT),
++        .DEPTH         (`PMTRDT_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_pmtrdt_rs (
+-      // global
+-        .clk              (clk),
+-        .rst_n            (rst_n),
+-      // write
+-        .push             (rs_valid_dp2pmtrdt),
+-        .pushRdy          (rs_ready_pmtrdt2dp),
+-        .datain           (rs_dp2pmtrdt),
+-      // read
+-        .pop              (pop_pmtrdt2rs),
+-        .dataout          (uop_rs2pmtrdt),
+-      // fifo status
+-        .full             (),
+-        .almost_full      (),
+-        .empty            (),
+-        .almost_empty     (fifo_almost_empty_rs2pmtrdt),
+-        .clear            (trap_flush_rvv),
+-        .fifo_data        (),
+-        .wptr             (),
+-        .rptr             (),
+-        .entry_count      ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2pmtrdt),
++        .pushRdy       (rs_ready_pmtrdt2dp),
++        .datain        (rs_dp2pmtrdt),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_pmtrdt2rs),
++        .dataout       (uop_rs2pmtrdt),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (),
++        .empty         (),
++        .almost_empty  (fifo_almost_empty_rs2pmtrdt),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (pmtrdt_rs_cleared_rob)
+     );
+ 
+   `ifdef ASSERT_ON
+@@ -673,34 +859,32 @@ module rvv_backend
+   `endif // ASSERT_ON
+ 
+     // MUL RS, Multiply + Multiply-accumulate
+-    multi_fifo #(
+-        .T              (MUL_RS_t),
+-        .M              (`NUM_DP_UOP),
+-        .N              (`NUM_MUL),
+-        .DEPTH          (`MUL_RS_DEPTH),
+-        .ASYNC_RSTN     (1'b1),
+-        .CHAOS_PUSH     (1'b1)
++    multi_fifo_owner #(
++        .T             (MUL_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`NUM_MUL),
++        .DEPTH         (`MUL_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_mul_rs (
+-      // global
+-        .clk            (clk),
+-        .rst_n          (rst_n),
+-      // write
+-        .push           (rs_valid_dp2mul),
+-        .pushRdy        (rs_ready_mul2dp),
+-        .datain         (rs_dp2mul),
+-      // read
+-        .pop            (pop_mul2rs),
+-        .dataout        (uop_rs2mul),
+-      // fifo status
+-        .full           (),
+-        .almost_full    (),
+-        .empty          (fifo_empty_rs2mul),
+-        .almost_empty   (fifo_almost_empty_rs2mul),
+-        .clear          (trap_flush_rvv),
+-        .fifo_data      (),
+-        .wptr           (),
+-        .rptr           (),
+-        .entry_count    ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2mul),
++        .pushRdy       (rs_ready_mul2dp),
++        .datain        (rs_dp2mul),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_mul2rs),
++        .dataout       (uop_rs2mul),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (),
++        .empty         (fifo_empty_rs2mul),
++        .almost_empty  (fifo_almost_empty_rs2mul),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (mul_rs_cleared_rob)
+     );
+ 
+   `ifdef ASSERT_ON
+@@ -709,34 +893,32 @@ module rvv_backend
+   `endif // ASSERT_ON
+ 
+     // DIV RS
+-    multi_fifo #(
+-        .T              (DIV_RS_t),
+-        .M              (`NUM_DP_UOP),
+-        .N              (`NUM_DIV),
+-        .DEPTH          (`DIV_RS_DEPTH),
+-        .ASYNC_RSTN     (1'b1),
+-        .CHAOS_PUSH     (1'b1)
++    multi_fifo_owner #(
++        .T             (DIV_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`NUM_DIV),
++        .DEPTH         (`DIV_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_div_rs (
+-      // global
+-        .clk            (clk),
+-        .rst_n          (rst_n),
+-      // write
+-        .push           (rs_valid_dp2div),
+-        .pushRdy        (rs_ready_div2dp),
+-        .datain         (rs_dp2div),
+-      // read
+-        .pop            (pop_div2rs),
+-        .dataout        (uop_rs2div),
+-      // fifo status
+-        .full           (),
+-        .almost_full    (),
+-        .empty          (),
+-        .almost_empty   (fifo_almost_empty_rs2div),
+-        .clear          (trap_flush_rvv),
+-        .fifo_data      (),
+-        .wptr           (),
+-        .rptr           (),
+-        .entry_count    ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2div),
++        .pushRdy       (rs_ready_div2dp),
++        .datain        (rs_dp2div),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_div2rs),
++        .dataout       (uop_rs2div),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (),
++        .empty         (),
++        .almost_empty  (fifo_almost_empty_rs2div),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (div_rs_cleared_rob)
+     );
+ 
+   `ifdef ASSERT_ON
+@@ -746,67 +928,63 @@ module rvv_backend
+ 
+   `ifdef ZVE32F_ON
+     // FALU RS
+-    multi_fifo #(
+-        .T              (FALU_RS_t),
+-        .M              (`NUM_DP_UOP),
+-        .N              (`NUM_FALU),
+-        .ASYNC_RSTN     (1'b1),
+-        .DEPTH          (`FALU_RS_DEPTH),
+-        .CHAOS_PUSH     (1'b1)
++    multi_fifo_owner #(
++        .T             (FALU_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`NUM_FALU),
++        .DEPTH         (`FALU_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_falu_rs (
+-      // global
+-        .clk            (clk),
+-        .rst_n          (rst_n),
+-      // write
+-        .push           (rs_valid_dp2falu),
+-        .pushRdy        (rs_ready_falu2dp),
+-        .datain         (rs_dp2falu),
+-      // read
+-        .pop            (pop_falu2rs),       
+-        .dataout        (uop_rs2falu),       
+-      // fifo status
+-        .full           (),
+-        .almost_full    (),
+-        .empty          (),
+-        .almost_empty   (fifo_almost_empty_rs2falu),
+-        .clear          (trap_flush_rvv),
+-        .fifo_data      (),
+-        .wptr           (),
+-        .rptr           (),
+-        .entry_count    ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2falu),
++        .pushRdy       (rs_ready_falu2dp),
++        .datain        (rs_dp2falu),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_falu2rs),
++        .dataout       (uop_rs2falu),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (),
++        .empty         (),
++        .almost_empty  (fifo_almost_empty_rs2falu),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (falu_rs_cleared_rob)
+     );
+   `endif
+ 
+   `ifdef ZVT_ON
+     // ZVT RS
+-    multi_fifo #(
+-        .T              (ZVT_RS_t),
+-        .M              (`NUM_DP_UOP),
+-        .N              (`ZVT_LMUL),
+-        .ASYNC_RSTN     (1'b1),
+-        .DEPTH          (`ZVT_RS_DEPTH),
+-        .CHAOS_PUSH     (1'b1)
++    multi_fifo_owner #(
++        .T             (ZVT_RS_t),
++        .M             (`NUM_DP_UOP),
++        .N             (`ZVT_LMUL),
++        .DEPTH         (`ZVT_RS_DEPTH),
++        .CONTEXT_COUNT (CONTEXT_COUNT),
++        .CHAOS_PUSH    (1'b1)
+     ) u_zvt_rs (
+-      // global
+-        .clk            (clk),
+-        .rst_n          (rst_n),
+-      // write
+-        .push           (rs_valid_dp2zvt),
+-        .datain         (rs_dp2zvt),
+-        .pushRdy        (),
+-      // read
+-        .pop            (pop_zvt2rs),       
+-        .dataout        (uop_rs2zvt),       
+-      // fifo status
+-        .full           (),
+-        .almost_full    (zvt_rs_almost_full),
+-        .empty          (),
+-        .almost_empty   (fifo_almost_empty_rs2zvt),
+-        .clear          (trap_flush_rvv),
+-        .fifo_data      (),
+-        .wptr           (),
+-        .rptr           (),
+-        .entry_count    ()
++        .clk           (clk),
++        .rst_n         (rst_n),
++        .push          (rs_valid_dp2zvt),
++        .pushRdy       (),
++        .datain        (rs_dp2zvt),
++        .ownerin       (dp_owner_vec),
++        .has_rob_in    (dp_pshrob_vec),
++        .pop           (pop_zvt2rs),
++        .dataout       (uop_rs2zvt),
++        .ownerout      (),
++        .full          (),
++        .almost_full   (zvt_rs_almost_full),
++        .empty         (),
++        .almost_empty  (fifo_almost_empty_rs2zvt),
++        .clear         (trap_flush_rvv),
++        .clear_owner   (ctx_flush_rob),
++        .entry_count   (),
++        .cleared_rob_count (zvt_rs_cleared_rob)
+     );
+ 
+     assign rs_ready_zvt2dp  = ~zvt_rs_almost_full;
+@@ -986,6 +1164,7 @@ module rvv_backend
+ 
+     // PMTRDT
+     rvv_backend_pmtrdt #(
++        .CONTEXT_COUNT              (CONTEXT_COUNT)
+     ) u_pmtrdt (
+         .clk                        (clk),
+         .rst_n                      (rst_n),
+@@ -995,6 +1174,7 @@ module rvv_backend
+         .fifo_almost_empty_rs2ex    (fifo_almost_empty_rs2pmtrdt),
+       // PMT to VRF
+         .rd_index_pmt2vrf           (rd_index_pmt2vrf),
++        .rd_owner_pmt2vrf           (rd_owner_pmt2vrf),
+         .rd_data_vrf2pmt            (rd_data_vrf2pmt),
+       // PMTRDT to ROB
+         .result_valid_ex2rob        (res_valid_pmtrdt),
+@@ -1107,6 +1287,8 @@ module rvv_backend
+       .result_ready                 (res_ready_lsu),
+       .trap_valid_rmp2rob           (trap_valid_rmp2rob),
+       .trap_rob_entry_rmp2rob       (trap_rob_entry_rmp2rob),
++      .trap_owner_rmp2rob           (trap_owner_rmp2rob),
++      .trap_gen_rmp2rob             (trap_gen_rmp2rob),
+       .trap_ready_rob2rmp           (trap_ready_rob2rmp)  
+     );
+ 
+@@ -1218,15 +1400,19 @@ module rvv_backend
+ 
+   // ROB, Re-Order Buffer
+     rvv_backend_rob #(
++        .CONTEXT_COUNT          (CONTEXT_COUNT)
+     ) u_rob (
+       // global signal
+         .clk                    (clk),
+         .rst_n                  (rst_n),
+       // Dispatch to ROB
++        .dp_ctx_sel             ((`CN_OWNER_ID_WIDTH)'(dp_ctx)),
+         .uop_valid_dp2rob       (uop_valid_dp2rob),
+         .uop_dp2rob             (uop_dp2rob),
+         .uop_ready_rob2dp       (uop_ready_rob2dp),
+         .rob_empty              (rob_empty),
++        .rob_empty_ctx          (rob_empty_ctx),
++        .rob_full_ctx           (rob_full_ctx),
+         .rob_entry_rob2dp       (rob_entry_rob2dp),
+       // PU to ROB
+         .wr_valid_pu2rob        (res_valid_arb2rob),
+@@ -1239,24 +1425,34 @@ module rvv_backend
+         .rob_entry_rob2rt       (rob_entry_rob2rt),
+       // ROB to DP
+         .uop_rob2dp             (uop_rob2dp),
+-      // Trap
++      // Trap & directed Context flush/cancel
+       `ifdef ZVT_ON
+         .vme_lsuflush_vld       (vme_lsuflush_vld),
+         .vme_lsuflush_rdy       (vme_lsuflush_rdy),
+       `endif
+         .trap_valid_rmp2rob     (trap_valid_rmp2rob),
+         .trap_rob_entry_rmp2rob (trap_rob_entry_rmp2rob),
++        .trap_owner_rmp2rob     (trap_owner_rmp2rob),
++        .trap_gen_rmp2rob       (trap_gen_rmp2rob),
+         .trap_ready_rob2rmp     (trap_ready_rob2rmp),
+       `ifndef PRECISE_RVVTRAP
+         .trap_valid_rvs2rvv     (trap_valid_rvs2rvv),
+       `endif
+         .trap_ready_rvv2rvs     (trap_ready_rvv2rvs),
+-        .trap_flush_rvv         (trap_flush_rvv)
++        .trap_flush_rvv         (trap_flush_rvv),
++        .ctx_flush_i            (ctx_flush_i),
++        .ctx_cancel_i           (ctx_cancel_i),
++        .ctx_flush_o            (ctx_flush_rob),
++        .ctx_cancel_active_o    (ctx_cancel_active),
++        .ctx_flush_gen_o        (ctx_flush_gen),
++        .rs_cleared_rob_cnt_i   (rs_cleared_rob_cnt)
+     );
+ 
+   // RT, Retire
+     rvv_backend_retire #(
++        .CONTEXT_COUNT          (CONTEXT_COUNT)
+     ) u_retire (
++        .ctx_cancel_active_i    (ctx_cancel_active),
+       // ROB to RT
+         .rob2rt_write_valid     (rd_valid_rob2rt),
+         .rob2rt_write_data      (rd_rob2rt),
+@@ -1314,17 +1510,20 @@ module rvv_backend
+ 
+   // VRF, Vector Register File
+     rvv_backend_vrf #(
++        .CONTEXT_COUNT    (CONTEXT_COUNT)
+     ) u_vrf (
+       // global signal
+         .clk              (clk),
+         .rst_n            (rst_n),
+       // DP to VRF
+         .dp2vrf_rd_index  (rd_index_dp2vrf),
++        .dp2vrf_rd_owner  ((`CN_OWNER_ID_WIDTH)'(dp_ctx)),
+       // VRF to DP
+         .vrf2dp_rd_data   (rd_data_vrf2dp),
+         .vrf2dp_v0_data   (v0_mask_vrf2dp),
+       // PMT to VRF
+         .pmt2vrf_rd_index (rd_index_pmt2vrf),
++        .pmt2vrf_rd_owner (rd_owner_pmt2vrf),
+       // VRF to PMT
+         .vrf2pmt_rd_data  (rd_data_vrf2pmt),
+       // RT to VRF
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_shift_datapath.sv b/hdl/verilog/rvv/design/rvv_backend_alu_shift_datapath.sv
+index 586bdf2..2cf3865 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_shift_datapath.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_shift_datapath.sv
+@@ -596,6 +596,8 @@ module rvv_backend_alu_shift_datapath (
+   assign result.uop_pc    = alu_uop.uop_pc;
+ `endif
+   assign result.rob_entry = rob_entry;
++  assign result.owner_id  = alu_uop.owner_id;
++  assign result.flush_gen = alu_uop.flush_gen;
+   assign result.w_data    = result_data;
+   assign result.w_valid   = result_valid;
+   assign result.vsaturate = vsaturate_data;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit.sv
+index ab38372..b270c51 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit.sv
+@@ -134,6 +134,8 @@ module rvv_backend_alu_unit
+       alu_uop_p1_in.uop_pc              = result_shift_p0.uop_pc;
+     `endif
+       alu_uop_p1_in.rob_entry           = result_shift_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_shift_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_shift_p0.flush_gen;
+       alu_uop_p1_in.w_data              = result_shift_p0.w_data;
+       alu_uop_p1_in.w_valid             = result_shift_p0.w_valid;
+       alu_uop_p1_in.vsat_cout.vsaturate = result_shift_p0.vsaturate;
+@@ -142,6 +144,8 @@ module rvv_backend_alu_unit
+       alu_uop_p1_in.uop_pc              = result_other_p0.uop_pc;
+     `endif
+       alu_uop_p1_in.rob_entry           = result_other_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_other_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_other_p0.flush_gen;
+       alu_uop_p1_in.w_data              = result_other_p0.w_data;
+       alu_uop_p1_in.w_valid             = result_other_p0.w_valid;
+       alu_uop_p1_in.vsat_cout.vsaturate = result_other_p0.vsaturate;
+@@ -150,6 +154,8 @@ module rvv_backend_alu_unit
+       alu_uop_p1_in.uop_pc              = result_mask_p0.uop_pc;
+     `endif
+       alu_uop_p1_in.rob_entry           = result_mask_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_mask_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_mask_p0.flush_gen;
+       alu_uop_p1_in.w_data              = result_mask_p0.w_data;
+       alu_uop_p1_in.w_valid             = result_mask_p0.w_valid;
+       alu_uop_p1_in.vsat_cout.vsaturate = result_mask_p0.vsaturate;
+@@ -168,6 +174,8 @@ module rvv_backend_alu_unit
+         alu_uop_p1_in.uop_pc              = result_shift_p0.uop_pc;
+       `endif
+         alu_uop_p1_in.rob_entry           = result_shift_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_shift_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_shift_p0.flush_gen;
+         alu_uop_p1_in.w_data              = result_shift_p0.w_data;
+         alu_uop_p1_in.w_valid             = result_shift_p0.w_valid;
+         alu_uop_p1_in.vsat_cout.vsaturate = result_shift_p0.vsaturate;
+@@ -177,6 +185,8 @@ module rvv_backend_alu_unit
+         alu_uop_p1_in.uop_pc              = result_other_p0.uop_pc;
+       `endif
+         alu_uop_p1_in.rob_entry           = result_other_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_other_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_other_p0.flush_gen;
+         alu_uop_p1_in.w_data              = result_other_p0.w_data;
+         alu_uop_p1_in.w_valid             = result_other_p0.w_valid;
+         alu_uop_p1_in.vsat_cout.vsaturate = result_other_p0.vsaturate;
+@@ -186,6 +196,8 @@ module rvv_backend_alu_unit
+         alu_uop_p1_in.uop_pc              = result_mask_p0.uop_pc;
+       `endif
+         alu_uop_p1_in.rob_entry           = result_mask_p0.rob_entry;
++      alu_uop_p1_in.owner_id            = result_mask_p0.owner_id;
++      alu_uop_p1_in.flush_gen           = result_mask_p0.flush_gen;
+         alu_uop_p1_in.w_data              = result_mask_p0.w_data;
+         alu_uop_p1_in.w_valid             = result_mask_p0.w_valid;
+         alu_uop_p1_in.vsat_cout.vsaturate = result_mask_p0.vsaturate;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit_addsub.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit_addsub.sv
+index 9bfca00..e08d767 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit_addsub.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit_addsub.sv
+@@ -1556,6 +1556,8 @@ module rvv_backend_alu_unit_addsub
+     assign result.uop_pc          = alu_uop.uop_pc;
+   `endif
+     assign result.rob_entry       = alu_uop.rob_entry;
++    assign result.owner_id        = alu_uop.owner_id;
++    assign result.flush_gen       = alu_uop.flush_gen;
+     assign result.opcode          = opcode;
+     assign result.uop_funct6      = alu_uop.uop_funct6;
+     assign result.uop_funct3      = alu_uop.uop_funct3;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit_execution_p1.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit_execution_p1.sv
+index 25a0421..1793771 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit_execution_p1.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit_execution_p1.sv
+@@ -1664,6 +1664,8 @@ module rvv_backend_alu_unit_execution_p1
+     result.uop_pc    = alu_uop.uop_pc;
+   `endif
+     result.rob_entry = alu_uop.rob_entry;
++    result.owner_id  = alu_uop.owner_id;
++    result.flush_gen = alu_uop.flush_gen;
+     result.w_valid   = alu_uop.is_addsub ? 'b1 : alu_uop.w_valid; 
+     result.w_data    = alu_uop.is_addsub ? result_data : alu_uop.w_data; 
+     result.vsaturate = alu_uop.is_addsub ? 'b0 : alu_uop.vsat_cout.vsaturate;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit_mask.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit_mask.sv
+index 7b68f50..caaba26 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit_mask.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit_mask.sv
+@@ -385,6 +385,8 @@ module rvv_backend_alu_unit_mask
+     result.uop_pc    = alu_uop.uop_pc;
+   `endif
+     result.rob_entry = rob_entry;
++    result.owner_id  = alu_uop.owner_id;
++    result.flush_gen = alu_uop.flush_gen;
+     result.w_data    = result_data;
+     result.w_valid   = result_valid;
+     result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit_other.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit_other.sv
+index f130995..62bc024 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit_other.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit_other.sv
+@@ -619,6 +619,8 @@ module rvv_backend_alu_unit_other
+   assign result.uop_pc    = alu_uop.uop_pc;
+ `endif
+   assign result.rob_entry = rob_entry;
++  assign result.owner_id  = alu_uop.owner_id;
++  assign result.flush_gen = alu_uop.flush_gen;
+   assign result.w_data    = result_data;
+   assign result.w_valid   = result_valid;
+   assign result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_alu_unit_shift.sv b/hdl/verilog/rvv/design/rvv_backend_alu_unit_shift.sv
+index 99b6835..3d7d2e3 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_alu_unit_shift.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_alu_unit_shift.sv
+@@ -991,6 +991,8 @@ module rvv_backend_alu_unit_shift
+     result.uop_pc    = alu_uop.uop_pc;
+   `endif
+     result.rob_entry = rob_entry;
++    result.owner_id  = alu_uop.owner_id;
++    result.flush_gen = alu_uop.flush_gen;
+     result.w_data    = result_data;
+     result.w_valid   = result_valid;
+     result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_decode.sv b/hdl/verilog/rvv/design/rvv_backend_decode.sv
+index f70db5d..d31e3a4 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_decode.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_decode.sv
+@@ -57,6 +57,8 @@ module rvv_backend_decode
+       de2rt_data[i].uop_pc            = inst[i].inst_pc;
+     `endif
+       de2rt_data[i].rob_tag           = inst[i].rob_tag;
++      de2rt_data[i].cancelled         = 1'b0;
++      de2rt_data[i].owner_id          = inst[i].rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+       de2rt_data[i].res_updating_end  = 'b0;
+       de2rt_data[i].last_uop_valid    = 'b1;
+       de2rt_data[i].w_valid           = 'b0;  // update nothing         
+diff --git a/hdl/verilog/rvv/design/rvv_backend_decode_ctrl.sv b/hdl/verilog/rvv/design/rvv_backend_decode_ctrl.sv
+index f1b3930..d1e0b73 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_decode_ctrl.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_decode_ctrl.sv
+@@ -9,10 +9,14 @@
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module rvv_backend_decode_ctrl
++module rvv_backend_decode_ctrl #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+   clk,
+   rst_n,
++  ctx_sel_i,
++  ctx_flush_i,
+   de_uop_valid,
+   de_uop,   
+   uop_index_remain,
+@@ -28,6 +32,8 @@ module rvv_backend_decode_ctrl
+   // global signals
+   input   logic                                           clk;
+   input   logic                                           rst_n;
++  input   logic       [`CN_OWNER_ID_WIDTH-1:0]            ctx_sel_i;
++  input   logic       [CONTEXT_COUNT-1:0]                 ctx_flush_i;
+   // decoded uops
+   input   logic       [`NUM_DE_INST-1:0][`NUM_DE_UOP-1:0] de_uop_valid;
+   input   UOP_QUEUE_t [`NUM_DE_INST-1:0][`NUM_DE_UOP-1:0] de_uop;
+@@ -678,18 +684,24 @@ module rvv_backend_decode_ctrl
+ 
+   assign uop_index_en = |push;
+ 
+-  cdffr 
+-  #(
+-    .T         (logic[`UOP_INDEX_WIDTH-1:0])
+-  )
+-  uop_index_cdffr
+-  ( 
+-    .clk       (clk), 
+-    .rst_n     (rst_n), 
+-    .c         (trap_flush_rvv), 
+-    .e         (uop_index_en), 
+-    .d         (uop_index_din),
+-    .q         (uop_index_remain)
+-  ); 
++  logic [CONTEXT_COUNT-1:0][`UOP_INDEX_WIDTH-1:0] uop_index_remain_ctx;
++  wire [31:0] de_ctx_idx = ((CONTEXT_COUNT <= 1) || (32'(ctx_sel_i) >= CONTEXT_COUNT)) ? 0 : int'(ctx_sel_i);
++
++  generate
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_uop_idx_ctx
++      cdffr #(
++        .T         (logic[`UOP_INDEX_WIDTH-1:0])
++      ) uop_index_cdffr (
++        .clk       (clk),
++        .rst_n     (rst_n),
++        .c         (trap_flush_rvv | ctx_flush_i[c]),
++        .e         (uop_index_en && (de_ctx_idx == c)),
++        .d         (uop_index_din),
++        .q         (uop_index_remain_ctx[c])
++      );
++    end
++  endgenerate
++
++  assign uop_index_remain = uop_index_remain_ctx[de_ctx_idx];
+ 
+ endmodule
+diff --git a/hdl/verilog/rvv/design/rvv_backend_decode_de2.sv b/hdl/verilog/rvv/design/rvv_backend_decode_de2.sv
+index 268627a..92d18aa 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_decode_de2.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_decode_de2.sv
+@@ -6,17 +6,21 @@
+ `include "rvv_backend_sva.svh"
+ `endif
+ 
+-module rvv_backend_decode_de2
++module rvv_backend_decode_de2 #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+-  clk, 
++  clk,
+   rst_n,
++  ctx_sel_i,
++  ctx_flush_i,
+   lcmd_valid,
+   lcmd,
+   pop,
+   push,
+   uop,
+   uq_ready,
+-  trap_flush_rvv 
++  trap_flush_rvv
+ );
+ //
+ // interface signals
+@@ -24,6 +28,8 @@ module rvv_backend_decode_de2
+   // global signal
+   input   logic                         clk;
+   input   logic                         rst_n;
++  input   logic       [`CN_OWNER_ID_WIDTH-1:0] ctx_sel_i;
++  input   logic       [CONTEXT_COUNT-1:0]     ctx_flush_i;
+   // signals from command queue
+   input   logic   [`NUM_DE_INST-1:0]    lcmd_valid;
+   input   LCMD_t  [`NUM_DE_INST-1:0]    lcmd;
+@@ -73,11 +79,14 @@ module rvv_backend_decode_de2
+   endgenerate
+   
+   // decode controller
+-  rvv_backend_decode_ctrl u_decode_ctrl
+-  (
+-    .clk                    (clk),
+-    .rst_n                  (rst_n),
+-    .de_uop_valid           (de_uop_valid),
++  rvv_backend_decode_ctrl #(
++    .CONTEXT_COUNT    (CONTEXT_COUNT)
++  ) u_decode_ctrl (
++    .clk              (clk),
++    .rst_n            (rst_n),
++    .ctx_sel_i        (ctx_sel_i),
++    .ctx_flush_i      (ctx_flush_i),
++    .de_uop_valid     (de_uop_valid),
+     .de_uop                 (de_uop),
+     .uop_index_remain       (uop_index_remain),
+     .pop                    (pop),
+diff --git a/hdl/verilog/rvv/design/rvv_backend_decode_unit_ari_de2.sv b/hdl/verilog/rvv/design/rvv_backend_decode_unit_ari_de2.sv
+index b71fac2..b7e39a5 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_decode_unit_ari_de2.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_decode_unit_ari_de2.sv
+@@ -2348,6 +2348,7 @@ module rvv_backend_decode_unit_ari_de2
+   `endif  
+     assign uop[j].res_updating_end      = res_updating_end[j];
+     assign uop[j].rob_tag               = lcmd.cmd.rob_tag;
++    assign uop[j].owner_id              = lcmd.cmd.rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+     assign uop[j].uop_funct3            = inst_funct3;
+     assign uop[j].uop_funct6.ari_funct6 = inst_funct6;
+     assign uop[j].uop_exe_unit          = uop_exe_unit; 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_decode_unit_lsu_de2.sv b/hdl/verilog/rvv/design/rvv_backend_decode_unit_lsu_de2.sv
+index 82b5510..57680ba 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_decode_unit_lsu_de2.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_decode_unit_lsu_de2.sv
+@@ -781,6 +781,7 @@ module rvv_backend_decode_unit_lsu_de2
+     assign uop[j].uop_pc              = lcmd.cmd.inst_pc;
+   `endif  
+     assign uop[j].rob_tag             = lcmd.cmd.rob_tag;
++    assign uop[j].owner_id            = lcmd.cmd.rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+     assign uop[j].res_updating_end    = 'b1;
+     assign uop[j].uop_funct3          = inst_funct3;
+     assign uop[j].uop_funct6          = funct6_lsu;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
+index 16cf801..bbe9abc 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
+@@ -52,6 +52,7 @@ module rvv_backend_dispatch
+     uop_dp2rob,
+     uop_ready_rob2dp,
+     rob_entry_rob2dp,
++    flush_gen_rob2dp,
+     rd_index_dp2vrf,        
+     rd_data_vrf2dp,
+     v0_mask_vrf2dp,
+@@ -118,6 +119,7 @@ module rvv_backend_dispatch
+     output DP2ROB_t       [`NUM_DP_UOP-1:0]       uop_dp2rob;
+     input  logic          [`NUM_DP_UOP-1:0]       uop_ready_rob2dp;
+     input  logic          [`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2dp;
++    input  logic          [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen_rob2dp;
+ 
+ // Dispatch unit sends read request to VRF for vector data.
+ // Dispatch unit to VRF unit
+@@ -381,6 +383,8 @@ module rvv_backend_dispatch
+             assign rs_dp2alu[i].first_uop_valid = uop_uop2dp[i].first_uop_valid;
+             assign rs_dp2alu[i].last_uop_valid  = uop_uop2dp[i].last_uop_valid;
+             assign rs_dp2alu[i].uop_index       = uop_uop2dp[i].uop_index[$clog2(`EMUL_MAX)-1:0];
++            assign rs_dp2alu[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2alu[i].flush_gen       = flush_gen_rob2dp;
+ 
+           // PMTRDT RS
+           `ifdef TB_SUPPORT
+@@ -410,6 +414,8 @@ module rvv_backend_dispatch
+           `ifdef ZVE32F_ON
+             assign rs_dp2pmtrdt[i].frm             = uop_uop2dp[i].vector_csr.frm;
+           `endif
++            assign rs_dp2pmtrdt[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2pmtrdt[i].flush_gen       = flush_gen_rob2dp;
+             
+           // MUL/MAC RS
+           `ifdef TB_SUPPORT
+@@ -428,12 +434,16 @@ module rvv_backend_dispatch
+             assign rs_dp2mul[i].vs3_data        = uop_operand[i].vd;
+             assign rs_dp2mul[i].vs3_data_valid  = uop_uop2dp[i].vs3_valid;
+             assign rs_dp2mul[i].uop_index       = uop_uop2dp[i].uop_index[0];
++            assign rs_dp2mul[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2mul[i].flush_gen       = flush_gen_rob2dp;
+ 
+           // DIV RS
+           `ifdef TB_SUPPORT
+             assign rs_dp2div[i].uop_pc          = uop_uop2dp[i].uop_pc; 
+           `endif
+-            assign rs_dp2div[i].rob_entry       = rob_address[i]; 
++            assign rs_dp2div[i].rob_entry       = rob_address[i];
++            assign rs_dp2div[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2div[i].flush_gen       = flush_gen_rob2dp; 
+             assign rs_dp2div[i].uop_funct6      = uop_uop2dp[i].uop_funct6;
+             assign rs_dp2div[i].uop_funct3      = uop_uop2dp[i].uop_funct3;
+             assign rs_dp2div[i].is_div          = uop_uop2dp[i].uop_exe_unit==VEU_DIV; 
+@@ -453,7 +463,9 @@ module rvv_backend_dispatch
+           `ifdef TB_SUPPORT
+             assign rs_dp2falu[i].uop_pc          = uop_uop2dp[i].uop_pc; 
+           `endif
+-            assign rs_dp2falu[i].rob_entry       = rob_address[i]; 
++            assign rs_dp2falu[i].rob_entry       = rob_address[i];
++            assign rs_dp2falu[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2falu[i].flush_gen       = flush_gen_rob2dp; 
+             assign rs_dp2falu[i].uop_funct6      = uop_uop2dp[i].uop_funct6;
+             assign rs_dp2falu[i].uop_funct3      = uop_uop2dp[i].uop_funct3;
+             assign rs_dp2falu[i].uop_exe_unit    = uop_uop2dp[i].uop_exe_unit;
+@@ -511,7 +523,9 @@ module rvv_backend_dispatch
+             assign rs_dp2zvt[i].dst_index       = uop_uop2dp[i].dst_index;
+             assign rs_dp2zvt[i].first_uop_valid = uop_uop2dp[i].first_uop_valid;
+             assign rs_dp2zvt[i].last_uop_valid  = uop_uop2dp[i].last_uop_valid;
+-            assign rs_dp2zvt[i].uop_index       = uop_uop2dp[i].uop_index[$clog2(`EMUL_MAX)-1:0];            
++            assign rs_dp2zvt[i].uop_index       = uop_uop2dp[i].uop_index[$clog2(`EMUL_MAX)-1:0];
++            assign rs_dp2zvt[i].owner_id        = uop_uop2dp[i].owner_id;
++            assign rs_dp2zvt[i].flush_gen       = flush_gen_rob2dp;            
+           `endif
+ 
+           // LSU RS
+@@ -526,6 +540,7 @@ module rvv_backend_dispatch
+             assign rs_dp2lsu[i].vregfile_read_data  = uop_operand[i].vd;
+             assign rs_dp2lsu[i].v0_valid            = uop_uop2dp[i].v0_valid;
+             assign rs_dp2lsu[i].v0_data             = uop_operand_byte_type[i].v0_strobe;
++            assign rs_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
+ 
+           // LSU MAP INFO
+           `ifdef TB_SUPPORT
+@@ -535,6 +550,8 @@ module rvv_backend_dispatch
+             assign mapinfo_dp2lsu[i].rob_entry           = rob_address[i];
+             assign mapinfo_dp2lsu[i].lsu_is_store        = uop_uop2dp[i].lsu_is_store;
+             assign mapinfo_dp2lsu[i].vregfile_write_addr = uop_uop2dp[i].dst_index;
++            assign mapinfo_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
++            assign mapinfo_dp2lsu[i].flush_gen           = flush_gen_rob2dp;
+ 
+           // ROB
+           `ifdef TB_SUPPORT
+@@ -552,6 +569,8 @@ module rvv_backend_dispatch
+             assign uop_dp2rob[i].byte_type        = uop_operand_byte_type[i].vd;
+             assign uop_dp2rob[i].is_ff            = (uop_uop2dp[i].uop_exe_unit==LSU)&(uop_uop2dp[i].uop_funct6.lsu_funct6.lsu_umop==US_FF);
+             assign uop_dp2rob[i].vector_csr       = uop_uop2dp[i].vector_csr;
++            assign uop_dp2rob[i].owner_id         = uop_uop2dp[i].owner_id;
++            assign uop_dp2rob[i].flush_gen        = flush_gen_rob2dp;
+         end
+     endgenerate
+ 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_div_unit.sv b/hdl/verilog/rvv/design/rvv_backend_div_unit.sv
+index 468fe61..f17a60b 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_div_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_div_unit.sv
+@@ -317,6 +317,8 @@ module rvv_backend_div_unit
+   assign res_info.uop_funct6  = uop_funct6;
+   assign res_info.uop_funct3  = uop_funct3;
+   assign res_info.rob_entry   = rob_entry;
++  assign res_info.owner_id    = div_uop.owner_id;
++  assign res_info.flush_gen   = div_uop.flush_gen;
+   assign res_info.vs2_eew     = vs2_eew;
+ 
+   edff #(
+@@ -511,6 +513,8 @@ module rvv_backend_div_unit
+ `endif
+   assign result_valid     = result_all_valid;
+   assign result.rob_entry = res_info_d1.rob_entry;
++  assign result.owner_id  = res_info_d1.owner_id;
++  assign result.flush_gen = res_info_d1.flush_gen;
+   assign result.w_data    = result_data;
+   assign result.w_valid   = result_all_valid;
+   assign result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_falu_unit.sv b/hdl/verilog/rvv/design/rvv_backend_falu_unit.sv
+index 0c38c72..a5b8df9 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_falu_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_falu_unit.sv
+@@ -464,14 +464,22 @@ module rvv_backend_falu_unit(
+   assign tag_ftbl.uop_pc            = falu_uop.uop_pc;
+ `endif
+   assign tag_fma.rob_entry          = falu_uop.rob_entry;
++  assign tag_fma.owner_id           = falu_uop.owner_id;
++  assign tag_fma.flush_gen          = falu_uop.flush_gen;
+   assign tag_fcmp.com_tag.rob_entry = falu_uop.rob_entry;
++  assign tag_fcmp.com_tag.owner_id  = falu_uop.owner_id;
++  assign tag_fcmp.com_tag.flush_gen = falu_uop.flush_gen;
+   assign tag_fcmp.is_fcmp           = falu_uop.uop_exe_unit==VEU_FCMP;
+   assign tag_fcmp.uop_index         = falu_uop.uop_index;
+   assign tag_fcmp.last_uop_valid    = falu_uop.last_uop_valid;
+   assign tag_fcvt.com_tag.rob_entry = falu_uop.rob_entry;
++  assign tag_fcvt.com_tag.owner_id  = falu_uop.owner_id;
++  assign tag_fcvt.com_tag.flush_gen = falu_uop.flush_gen;
+   assign tag_fcvt.eew_vd            = vd_eew;
+   assign tag_fcvt.uop_index         = falu_uop.uop_index[0];
+   assign tag_ftbl.rob_entry         = falu_uop.rob_entry;
++  assign tag_ftbl.owner_id          = falu_uop.owner_id;
++  assign tag_ftbl.flush_gen         = falu_uop.flush_gen;
+ 
+   // execution units
+   generate
+@@ -841,7 +849,7 @@ module rvv_backend_falu_unit(
+         if(allcmp_tag_o.uop_index==i) begin 
+           for(int j=0;j<`VLENW;j++) begin
+             cmp[i*`VLENW+j]         = allcmp_unit_res[j*`WORD_WIDTH];
+-            cmp_status[i*`VLENW+j]  = allcmp_status_o[j];
++            cmp_status[i*`VLENW+j]  = {allcmp_status_o[j], allcmp_tag_o.com_tag.owner_id};
+           end
+         end
+         else begin
+@@ -878,7 +886,7 @@ module rvv_backend_falu_unit(
+     end
+ 
+     assign cmp_res_tmp      = {(`VLEN-8*`VLENW)'(0), cmp[8*`VLENW-1:7*`VLENW], (cmp[7*`VLENW-1:0]|cmp_d1)};
+-    assign cmp_fexp_tmp     = {((`VLEN-8*`VLENW)*5)'(0), cmp_status[8*`VLENW-1:7*`VLENW], (cmp_status[7*`VLENW-1:0]|cmp_status_d1)};
++    assign cmp_fexp_tmp     = {((`VLEN-8*`VLENW)*$bits(RVFEXP_t))'(0), cmp_status[8*`VLENW-1:7*`VLENW], (cmp_status[7*`VLENW-1:0]|cmp_status_d1)};
+ 
+     barrel_shifter #(.DATA_WIDTH(`VLEN)) 
+     u_prestart (.din((`VLEN)'('1)), .shift_amount(cmp_info[`FALU_PIPEREGS].vstart[$clog2(`VLEN)-1:0]), .shift_mode(2'b00), .dout(vstart_elements_tmp));
+@@ -926,7 +934,7 @@ module rvv_backend_falu_unit(
+         allcmp_result_rdy_tmp = allcmp_result_rdy;
+         for(int i=0;i<`VLENW;i++) begin
+           allcmp_result[i*`WORD_WIDTH+:`WORD_WIDTH] = {22'b0, class_result[i]};
+-          allcmp_fexp[4*i+:4]                       = {4{allcmp_status_o[i]}};
++          allcmp_fexp[4*i+:4]                       = {4{{allcmp_status_o[i], allcmp_tag_o.com_tag.owner_id}}};
+         end
+       end
+       else if(!allcmp_tag_o.is_fcmp) begin
+@@ -934,7 +942,7 @@ module rvv_backend_falu_unit(
+         allcmp_result         = allcmp_unit_res;
+         allcmp_result_rdy_tmp = allcmp_result_rdy;
+         for(int i=0;i<`VLENW;i++) begin
+-          allcmp_fexp[4*i+:4] = {4{allcmp_status_o[i]}};
++          allcmp_fexp[4*i+:4] = {4{{allcmp_status_o[i], allcmp_tag_o.com_tag.owner_id}}};
+         end
+       end
+       else if(allcmp_tag_o.last_uop_valid) begin
+@@ -964,11 +972,16 @@ module rvv_backend_falu_unit(
+         falu_result.uop_pc     = tbl_tag_o.uop_pc;
+       `endif
+         falu_result.rob_entry  = tbl_tag_o.rob_entry;
++        falu_result.owner_id   = tbl_tag_o.owner_id;
++        falu_result.flush_gen  = tbl_tag_o.flush_gen;
+         falu_result.w_valid    = 'b1;
+         falu_result.vsaturate  = 'b0;
+         falu_result.w_data     = tbl_result;
+         for(int i=0;i<`VLENW;i++) begin
+-          falu_result.fpexp[4*i+:4]  = {4{tbl_status_o[i]}};
++          RVFEXP_t tbl_exp;
++          tbl_exp          = tbl_status_o[i];
++          tbl_exp.owner_id = tbl_tag_o.owner_id;
++          falu_result.fpexp[4*i+:4]  = {4{tbl_exp}};
+         end
+       end
+       arb_rdy[2]: begin//choose cvt results
+@@ -976,27 +989,31 @@ module rvv_backend_falu_unit(
+         falu_result.uop_pc     = cvt_tag_o.com_tag.uop_pc;
+       `endif
+         falu_result.rob_entry  = cvt_tag_o.com_tag.rob_entry;
++        falu_result.owner_id   = cvt_tag_o.com_tag.owner_id;
++        falu_result.flush_gen  = cvt_tag_o.com_tag.flush_gen;
+         falu_result.w_valid    = 'b1;
+         falu_result.vsaturate  = 'b0;
+         for(int i=0;i<`VLENW;i++) begin
++          RVFEXP_t cvt_exp;
++          cvt_exp = {cvt_status_o[i], cvt_tag_o.com_tag.owner_id};
+           case(cvt_tag_o.eew_vd) 
+             EEW16: begin
+               if(cvt_tag_o.uop_index) begin  
+                 falu_result.w_data[`VLEN/2+i*`HWORD_WIDTH+:`HWORD_WIDTH] = cvt_result[i*`WORD_WIDTH+:`HWORD_WIDTH];
+                 falu_result.w_data[        i*`HWORD_WIDTH+:`HWORD_WIDTH] = 'b0;
+-                falu_result.fpexp[`VLENB/2+2*i+:2]                       = {2{cvt_status_o[i]}};
++                falu_result.fpexp[`VLENB/2+2*i+:2]                       = {2{cvt_exp}};
+                 falu_result.fpexp[         2*i+:2]                       = 'b0;
+               end
+               else begin
+                 falu_result.w_data[`VLEN/2+i*`HWORD_WIDTH+:`HWORD_WIDTH] = 'b0;
+                 falu_result.w_data[        i*`HWORD_WIDTH+:`HWORD_WIDTH] = cvt_result[i*`WORD_WIDTH+:`HWORD_WIDTH];
+                 falu_result.fpexp[`VLENB/2+2*i+:2]                       = 'b0;
+-                falu_result.fpexp[         2*i+:2]                       = {2{cvt_status_o[i]}};
++                falu_result.fpexp[         2*i+:2]                       = {2{cvt_exp}};
+               end
+             end
+             default: begin //EEW32
+               falu_result.w_data[i*`WORD_WIDTH+:`WORD_WIDTH] = cvt_result[i*`WORD_WIDTH+:`WORD_WIDTH];
+-              falu_result.fpexp[4*i+:4]                      = {4{cvt_status_o[i]}};
++              falu_result.fpexp[4*i+:4]                      = {4{cvt_exp}};
+             end
+           endcase
+         end
+@@ -1006,6 +1023,8 @@ module rvv_backend_falu_unit(
+         falu_result.uop_pc     = allcmp_tag_o.com_tag.uop_pc;
+       `endif
+         falu_result.rob_entry  = allcmp_tag_o.com_tag.rob_entry;
++        falu_result.owner_id   = allcmp_tag_o.com_tag.owner_id;
++        falu_result.flush_gen  = allcmp_tag_o.com_tag.flush_gen;
+         falu_result.w_valid    = 'b1;
+         falu_result.vsaturate  = 'b0;
+         falu_result.w_data     = allcmp_result;
+@@ -1016,11 +1035,13 @@ module rvv_backend_falu_unit(
+         falu_result.uop_pc     = addmul_tag_o.uop_pc;
+       `endif
+         falu_result.rob_entry  = addmul_tag_o.rob_entry;
++        falu_result.owner_id   = addmul_tag_o.owner_id;
++        falu_result.flush_gen  = addmul_tag_o.flush_gen;
+         falu_result.w_valid    = 'b1;
+         falu_result.vsaturate  = 'b0;
+         falu_result.w_data     = addmul_result;
+         for(int i=0;i<`VLENW;i++) begin
+-          falu_result.fpexp[4*i+:4]  = {4{addmul_status_o[i]}};
++          falu_result.fpexp[4*i+:4]  = {4{{addmul_status_o[i], addmul_tag_o.owner_id}}};
+         end
+       end
+     endcase
+diff --git a/hdl/verilog/rvv/design/rvv_backend_fdiv_unit.sv b/hdl/verilog/rvv/design/rvv_backend_fdiv_unit.sv
+index 9b82252..b5e5ec2 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_fdiv_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_fdiv_unit.sv
+@@ -90,6 +90,8 @@ module rvv_backend_fdiv_unit(
+   assign uop_info.uop_pc    = fdiv_uop.uop_pc;
+ `endif
+   assign uop_info.rob_entry = fdiv_uop.rob_entry;
++  assign uop_info.owner_id  = fdiv_uop.owner_id;
++  assign uop_info.flush_gen = fdiv_uop.flush_gen;
+ 
+   edff #(
+     .T      (FDIV_RES_t)
+@@ -148,7 +150,7 @@ module rvv_backend_fdiv_unit(
+     );
+ 
+   // submit result to ROB
+-    assign result.fpexp[i*4+:4] = {4{sub_fpexp[i]}};
++    assign result.fpexp[i*4+:4] = {4{{sub_fpexp[i], uop_info_q.owner_id}}};
+   end
+     
+   assign result_valid     = &sub_result_vld;
+@@ -156,6 +158,8 @@ module rvv_backend_fdiv_unit(
+   assign result.uop_pc    = uop_info_q.uop_pc;
+ `endif
+   assign result.rob_entry = uop_info_q.rob_entry;
++  assign result.owner_id  = uop_info_q.owner_id;
++  assign result.flush_gen = uop_info_q.flush_gen;
+   assign result.w_data    = sub_result;
+   assign result.w_valid   = 'b1;
+   assign result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_fdiv_wrapper.sv b/hdl/verilog/rvv/design/rvv_backend_fdiv_wrapper.sv
+index 4dc043f..877c832 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_fdiv_wrapper.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_fdiv_wrapper.sv
+@@ -99,6 +99,8 @@ module rvv_backend_fdiv_wrapper(
+   assign uop_info.uop_pc    = fdiv_uop.uop_pc;
+ `endif
+   assign uop_info.rob_entry = fdiv_uop.rob_entry;
++  assign uop_info.owner_id  = fdiv_uop.owner_id;
++  assign uop_info.flush_gen = fdiv_uop.flush_gen;
+ 
+   edff #(
+     .T      (FDIV_RES_t)
+@@ -170,13 +172,15 @@ module rvv_backend_fdiv_wrapper(
+       );
+ 
+     // submit result to ROB
+-      assign result.fpexp[i*4+:4] = {4{sub_fpexp[i]}};
++      assign result.fpexp[i*4+:4] = {4{{sub_fpexp[i], uop_info_d1.owner_id}}};
+     end
+     assign result_valid     = &sub_result_vld;
+   `ifdef TB_SUPPORT
+     assign result.uop_pc    = uop_info_d1.uop_pc;
+   `endif
+     assign result.rob_entry = uop_info_d1.rob_entry;
++    assign result.owner_id  = uop_info_d1.owner_id;
++    assign result.flush_gen = uop_info_d1.flush_gen;
+     assign result.w_data    = sub_result;
+     assign result.w_valid   = 'b1;
+     assign result.vsaturate = 'b0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_freduction.sv b/hdl/verilog/rvv/design/rvv_backend_freduction.sv
+index e312904..65b28d0 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_freduction.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_freduction.sv
+@@ -118,9 +118,9 @@ module rvv_backend_freduction(
+                              mask_cur && (!sub_busy || sub_busy && sub_result_vld && sub_result_rdy) && !trap_flush_rvv;
+ 
+ `ifdef TB_SUPPORT
+-  assign tag_i             = (uop_valid && uop_ready)? {uop.last_uop_valid, uop.uop_pc, uop.rob_entry}: tag_reg;
++  assign tag_i             = (uop_valid && uop_ready)? {uop.flush_gen, uop.owner_id, uop.last_uop_valid, uop.uop_pc, uop.rob_entry}: tag_reg;
+ `else
+-  assign tag_i             = (uop_valid && uop_ready)? {uop.last_uop_valid, uop.rob_entry}: tag_reg;
++  assign tag_i             = (uop_valid && uop_ready)? {uop.flush_gen, uop.owner_id, uop.last_uop_valid, uop.rob_entry}: tag_reg;
+ `endif
+ 
+   always_comb
+@@ -137,8 +137,12 @@ module rvv_backend_freduction(
+     `ifdef TB_SUPPORT
+       result.uop_pc     = mask_tag_reg[`ROB_DEPTH_WIDTH+:`PC_WIDTH];
+       result_last_uop   = mask_tag_reg[`PC_WIDTH+`ROB_DEPTH_WIDTH];
++      result.owner_id   = mask_tag_reg[`PC_WIDTH+`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH];
++      result.flush_gen  = mask_tag_reg[`PC_WIDTH+`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH];
+     `else
+       result_last_uop   = mask_tag_reg[`ROB_DEPTH_WIDTH];
++      result.owner_id   = mask_tag_reg[`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH];
++      result.flush_gen  = mask_tag_reg[`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH];
+     `endif
+       result.rob_entry  = mask_tag_reg[0+:`ROB_DEPTH_WIDTH];
+       result.w_data     = {(`VLEN-32)'('b0), vs1_in_reg};
+@@ -152,8 +156,12 @@ module rvv_backend_freduction(
+     `ifdef TB_SUPPORT
+       result.uop_pc     = sub_rdtcmp_result_vld? rdtcmp_tag_o[`ROB_DEPTH_WIDTH+:`PC_WIDTH]:rdtadd_tag_o[`ROB_DEPTH_WIDTH+:`PC_WIDTH];
+       result_last_uop   = sub_rdtcmp_result_vld? rdtcmp_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH]:rdtadd_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH];
++      result.owner_id   = sub_rdtcmp_result_vld? rdtcmp_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH]:rdtadd_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH];
++      result.flush_gen  = sub_rdtcmp_result_vld? rdtcmp_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH]:rdtadd_tag_o[`PC_WIDTH+`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH];
+     `else
+       result_last_uop   = sub_rdtcmp_result_vld? rdtcmp_tag_o[`ROB_DEPTH_WIDTH]:rdtadd_tag_o[`ROB_DEPTH_WIDTH];
++      result.owner_id   = sub_rdtcmp_result_vld? rdtcmp_tag_o[`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH]:rdtadd_tag_o[`ROB_DEPTH_WIDTH+1 +: `CN_OWNER_ID_WIDTH];
++      result.flush_gen  = sub_rdtcmp_result_vld? rdtcmp_tag_o[`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH]:rdtadd_tag_o[`ROB_DEPTH_WIDTH+1+`CN_OWNER_ID_WIDTH +: `CN_FLUSH_GEN_WIDTH];
+     `endif
+       result.rob_entry  = sub_rdtcmp_result_vld? rdtcmp_tag_o[0+:`ROB_DEPTH_WIDTH]:rdtadd_tag_o[0+:`ROB_DEPTH_WIDTH];
+       result.w_data     = {(`VLEN-32)'('b0), sub_result};
+@@ -169,6 +177,7 @@ module rvv_backend_freduction(
+   assign sub_fexcp.of = sub_status.OF |fpexp_reg.OF;
+   assign sub_fexcp.uf = sub_status.UF |fpexp_reg.UF;
+   assign sub_fexcp.nx = sub_status.NX |fpexp_reg.NX;
++  assign sub_fexcp.owner_id = result.owner_id;
+ 
+   assign vs2_data_sel = vs2_reg[(vld_ctr*32)+:32];
+ 
+@@ -282,9 +291,9 @@ module rvv_backend_freduction(
+           vs2_type_reg[i] <= uop.vs2_type[i*4];
+         end
+       `ifdef TB_SUPPORT
+-        tag_reg <= {uop.last_uop_valid, uop.uop_pc, uop.rob_entry};
++        tag_reg <= {uop.flush_gen, uop.owner_id, uop.last_uop_valid, uop.uop_pc, uop.rob_entry};
+       `else
+-        tag_reg <= {uop.last_uop_valid, uop.rob_entry};
++        tag_reg <= {uop.flush_gen, uop.owner_id, uop.last_uop_valid, uop.rob_entry};
+       `endif
+       end
+       if(trap_flush_rvv) begin 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+index d3cc74e..907101b 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+@@ -19,6 +19,8 @@ module rvv_backend_lsu_remap
+   result_ready,
+   trap_valid_rmp2rob,
+   trap_rob_entry_rmp2rob,
++  trap_owner_rmp2rob,
++  trap_gen_rmp2rob,
+   trap_ready_rob2rmp
+ );
+ 
+@@ -42,6 +44,8 @@ module rvv_backend_lsu_remap
+   // submit trap to ROB
+   output  logic                           trap_valid_rmp2rob;
+   output  logic   [`ROB_DEPTH_WIDTH-1:0]  trap_rob_entry_rmp2rob;
++  output  logic   [`CN_OWNER_ID_WIDTH-1:0]  trap_owner_rmp2rob;
++  output  logic   [`CN_FLUSH_GEN_WIDTH-1:0] trap_gen_rmp2rob;
+   input   logic                           trap_ready_rob2rmp;   
+ 
+ //
+@@ -68,6 +72,8 @@ module rvv_backend_lsu_remap
+         assign result[i].uop_pc    = mapinfo[i].uop_pc;
+       `endif
+         assign result[i].rob_entry = mapinfo[i].rob_entry;
++        assign result[i].owner_id  = mapinfo[i].owner_id;
++        assign result[i].flush_gen = mapinfo[i].flush_gen;
+         assign result[i].w_data    = lsu_res[i].uop_lsu2rvv.vregfile_write_data;
+         assign result[i].w_valid   = (!mapinfo[i].lsu_is_store)&
+                                      lsu_res[i].uop_lsu2rvv.vregfile_write_valid&
+@@ -81,13 +87,17 @@ module rvv_backend_lsu_remap
+   endgenerate
+ 
+   always_comb begin
+-    trap_valid_rmp2rob = 'b0;
++    trap_valid_rmp2rob     = 'b0;
+     trap_rob_entry_rmp2rob = 'b0;
++    trap_owner_rmp2rob     = 'b0;
++    trap_gen_rmp2rob       = 'b0;
+ 
+     for (int j=0;j<`NUM_LSU;j++) begin
+       if (lsu_res[j].trap_valid&lsu_res_valid[j]&mapinfo_valid[j]) begin
+         trap_valid_rmp2rob     = 'b1;
+         trap_rob_entry_rmp2rob = mapinfo[j].rob_entry;
++        trap_owner_rmp2rob     = mapinfo[j].owner_id;
++        trap_gen_rmp2rob       = mapinfo[j].flush_gen;
+       end
+     end
+   end
+diff --git a/hdl/verilog/rvv/design/rvv_backend_mac_unit.sv b/hdl/verilog/rvv/design/rvv_backend_mac_unit.sv
+index 1338033..557f148 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_mac_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_mac_unit.sv
+@@ -34,6 +34,8 @@ output  PU2ROB_t                      mac2rob_uop_data;
+ 
+ // Wires & Regs
+ logic [`ROB_DEPTH_WIDTH-1:0]          mac_uop_rob_entry;
++logic [`CN_OWNER_ID_WIDTH-1:0]        mac_uop_owner_id;
++logic [`CN_FLUSH_GEN_WIDTH-1:0]       mac_uop_flush_gen;
+ logic [`FUNCT6_WIDTH-1:0]             mac_uop_funct6;
+ logic [`FUNCT3_WIDTH-1:0]             mac_uop_funct3;
+ RVVXRM                                mac_uop_xrm;
+@@ -84,6 +86,8 @@ logic                                 is_vmac_d1;
+ RVVXRM                                mac_uop_xrm_d1;
+ EEW_e                                 mac_top_vs_eew_d1;
+ logic [`ROB_DEPTH_WIDTH-1:0]          mac_uop_rob_entry_d1;
++logic [`CN_OWNER_ID_WIDTH-1:0]        mac_uop_owner_id_d1;
++logic [`CN_FLUSH_GEN_WIDTH-1:0]       mac_uop_flush_gen_d1;
+ 
+ logic [`VLENB-1:0][`HWORD_WIDTH-1:0]  mac_rslt_full_eew8_d1;
+ logic [2*`VLEN-1:0]                   mac_rslt_eew8_widen_d1;
+@@ -153,6 +157,8 @@ genvar z,x,y;
+ 
+ // Input struct decode
+ assign mac_uop_rob_entry = rs2mac_uop_data.rob_entry;
++assign mac_uop_owner_id  = rs2mac_uop_data.owner_id;
++assign mac_uop_flush_gen = rs2mac_uop_data.flush_gen;
+ assign mac_uop_funct6    = rs2mac_uop_data.uop_funct6.ari_funct6;
+ assign mac_uop_funct3    = rs2mac_uop_data.uop_funct3;
+ assign mac_uop_xrm       = rs2mac_uop_data.vxrm;
+@@ -742,6 +748,10 @@ edff #(.T(EEW_e))               u_eew_delay (
+   .clk(clk), .rst_n(rst_n), .e(!trap_flush_rvv&mac_pipe_data_en), .d(mac_top_vs_eew), .q(mac_top_vs_eew_d1));
+ edff #(.T(logic [`ROB_DEPTH_WIDTH-1:0]))  u_rob_entry_delay (
+   .clk(clk), .rst_n(rst_n), .e(!trap_flush_rvv&mac_pipe_data_en), .d(mac_uop_rob_entry), .q(mac_uop_rob_entry_d1));
++edff #(.T(logic [`CN_OWNER_ID_WIDTH-1:0])) u_owner_id_delay (
++  .clk(clk), .rst_n(rst_n), .e(!trap_flush_rvv&mac_pipe_data_en), .d(mac_uop_owner_id), .q(mac_uop_owner_id_d1));
++edff #(.T(logic [`CN_FLUSH_GEN_WIDTH-1:0])) u_flush_gen_delay (
++  .clk(clk), .rst_n(rst_n), .e(!trap_flush_rvv&mac_pipe_data_en), .d(mac_uop_flush_gen), .q(mac_uop_flush_gen_d1));
+ `ifdef TB_SUPPORT
+ edff #(.T(logic [`PC_WIDTH-1:0]))         u_PC_delay (
+   .clk(clk), .rst_n(rst_n), .e(!trap_flush_rvv&mac_pipe_data_en), .d(mac_uop_pc), .q(mac_uop_pc_d1));
+@@ -997,6 +1007,8 @@ end
+ `endif
+   assign mac2rob_uop_valid          = rs2mac_uop_valid_d1;
+   assign mac2rob_uop_data.rob_entry = mac_uop_rob_entry_d1;
++  assign mac2rob_uop_data.owner_id  = mac_uop_owner_id_d1;
++  assign mac2rob_uop_data.flush_gen = mac_uop_flush_gen_d1;
+   assign mac2rob_uop_data.w_valid   = rs2mac_uop_valid_d1;
+   assign mac2rob_uop_data.vsaturate = is_vsmul_d1 ? update_vxsat : 'b0;
+ `ifdef ZVE32F_ON
+diff --git a/hdl/verilog/rvv/design/rvv_backend_mul_unit.sv b/hdl/verilog/rvv/design/rvv_backend_mul_unit.sv
+index f158562..214627e 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_mul_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_mul_unit.sv
+@@ -30,6 +30,8 @@ output PU2ROB_t   mul2rob_uop_data;
+ 
+ // Wires & Regs
+ logic [`ROB_DEPTH_WIDTH-1:0]   mul_uop_rob_entry;
++logic [`CN_OWNER_ID_WIDTH-1:0] mul_uop_owner_id;
++logic [`CN_FLUSH_GEN_WIDTH-1:0] mul_uop_flush_gen;
+ logic [`FUNCT6_WIDTH-1:0]      mul_uop_funct6;
+ logic [`FUNCT3_WIDTH-1:0]      mul_uop_funct3;
+ logic [1:0]                    mul_uop_xrm;
+@@ -74,6 +76,8 @@ logic                          is_vsmul_d1;
+ logic [1:0]                    mul_uop_xrm_d1;
+ logic [2:0]                    mul_top_vs_eew_d1;
+ logic [`ROB_DEPTH_WIDTH-1:0]   mul_uop_rob_entry_d1;
++logic [`CN_OWNER_ID_WIDTH-1:0] mul_uop_owner_id_d1;
++logic [`CN_FLUSH_GEN_WIDTH-1:0] mul_uop_flush_gen_d1;
+ 
+ logic [15:0]                   mul_rslt_full_eew8_d1[15:0];
+ logic [2*`VLEN-1:0]            mul_rslt_eew8_widen_d1;
+@@ -117,6 +121,8 @@ genvar z,x,y;
+ 
+ // Input struct decode
+ assign mul_uop_rob_entry = rs2mul_uop_data.rob_entry;
++assign mul_uop_owner_id  = rs2mul_uop_data.owner_id;
++assign mul_uop_flush_gen = rs2mul_uop_data.flush_gen;
+ assign mul_uop_funct6 = rs2mul_uop_data.uop_funct6.ari_funct6;
+ assign mul_uop_funct3 = rs2mul_uop_data.uop_funct3;
+ assign mul_uop_xrm = rs2mul_uop_data.vxrm;
+@@ -426,6 +432,8 @@ edff #(.T(logic [2-1:0])) u_xrm_delay (.q(mul_uop_xrm_d1), .clk(clk), .rst_n(rst
+ edff #(.T(logic [3-1:0])) u_eew_delay (.q(mul_top_vs_eew_d1), .clk(clk), .rst_n(rst_n), .e(mul_stg0_data_en), .d(mul_top_vs_eew));
+ 
+ edff #(.T(logic [`ROB_DEPTH_WIDTH-1:0])) u_rob_entry_delay (.q(mul_uop_rob_entry_d1), .clk(clk), .rst_n(rst_n), .e(mul_stg0_data_en), .d(mul_uop_rob_entry));
++edff #(.T(logic [`CN_OWNER_ID_WIDTH-1:0])) u_owner_id_delay (.q(mul_uop_owner_id_d1), .clk(clk), .rst_n(rst_n), .e(mul_stg0_data_en), .d(mul_uop_owner_id));
++edff #(.T(logic [`CN_FLUSH_GEN_WIDTH-1:0])) u_flush_gen_delay (.q(mul_uop_flush_gen_d1), .clk(clk), .rst_n(rst_n), .e(mul_stg0_data_en), .d(mul_uop_flush_gen));
+ 
+ `ifdef TB_SUPPORT
+ edff #(.T(logic [`PC_WIDTH-1:0])) u_PC_delay (.q(mul_uop_pc_d1), .clk(clk), .rst_n(rst_n), .e(mul_stg0_data_en), .d(mul_uop_pc));
+@@ -563,6 +571,8 @@ assign update_vxsat_eew32_d1 = {vsmul_sat_eew32_d1[3],3'b0,
+ assign mul2rob_uop_valid = rs2mul_uop_valid_d1;
+ 
+ assign mul2rob_uop_data.rob_entry = mul_uop_rob_entry_d1;
++assign mul2rob_uop_data.owner_id  = mul_uop_owner_id_d1;
++assign mul2rob_uop_data.flush_gen = mul_uop_flush_gen_d1;
+ assign mul2rob_uop_data.w_data = mul_top_vs_eew_d1==EEW32 ? mul_rslt_eew32_d1 : 
+                                  mul_top_vs_eew_d1==EEW16 ? mul_rslt_eew16_d1 :
+                                                             mul_rslt_eew8_d1; //all possible cases are 8/16/32
+diff --git a/hdl/verilog/rvv/design/rvv_backend_pmtrdt.sv b/hdl/verilog/rvv/design/rvv_backend_pmtrdt.sv
+index e4d0ee7..e02e750 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_pmtrdt.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_pmtrdt.sv
+@@ -17,7 +17,9 @@
+ `include "rvv_backend_sva.svh"
+ `endif
+ 
+-module rvv_backend_pmtrdt
++module rvv_backend_pmtrdt #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+   clk,
+   rst_n,
+@@ -27,6 +29,7 @@ module rvv_backend_pmtrdt
+   fifo_almost_empty_rs2ex,
+ 
+   rd_index_pmt2vrf,
++  rd_owner_pmt2vrf,
+   rd_data_vrf2pmt,
+ 
+   result_valid_ex2rob,
+@@ -48,6 +51,7 @@ module rvv_backend_pmtrdt
+ 
+ // read vrf for permutation
+   output logic [`REGIDX_WIDTH-1:0]        rd_index_pmt2vrf;
++  output logic [`CN_OWNER_ID_WIDTH-1:0]   rd_owner_pmt2vrf;
+   input  logic [`VLEN-1:0]                rd_data_vrf2pmt;
+ 
+ // PMTRDT unit to ROB
+@@ -56,7 +60,7 @@ module rvv_backend_pmtrdt
+   input   logic        [`NUM_PMTRDT-1:0]  result_ready_rob2ex;
+ 
+ // MISC
+-  input   logic [`ROB_DEPTH_WIDTH-1:0]    rob_entry_rob2rt;
++  input   logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] rob_entry_rob2rt;
+ // trap-flush
+   input   logic                           trap_flush_rvv;
+ 
+@@ -87,11 +91,12 @@ module rvv_backend_pmtrdt
+   generate
+     for (i=0; i<`NUM_PMTRDT; i++) begin : gen_pmtrdt_unit
+         rvv_backend_pmtrdt_unit #(
+-          .GEN_RDT      (1'b1),
++          .GEN_RDT       (1'b1),
+         `ifdef ZVE32F_ON
+-          .GEN_FRDT     (1'b1),
++          .GEN_FRDT      (1'b1),
+         `endif
+-          .GEN_PMT      (1'b1)
++          .GEN_PMT       (1'b1),
++          .CONTEXT_COUNT (CONTEXT_COUNT)
+         ) u_pmtrdt_unit0 (
+           .clk                (clk),
+           .rst_n              (rst_n),
+@@ -102,6 +107,7 @@ module rvv_backend_pmtrdt
+           .pmtrdt_res         (pmtrdt_res[i]),
+           .pmtrdt_res_ready   (pmtrdt_res_ready[i]),
+           .rd_index_pmt2vrf   (rd_index_pmt2vrf),
++          .rd_owner_pmt2vrf   (rd_owner_pmt2vrf),
+           .rd_data_vrf2pmt    (rd_data_vrf2pmt),
+           .rob_rptr           (rob_entry_rob2rt),
+           .trap_flush_rvv     (trap_flush_rvv)
+diff --git a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit.sv b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit.sv
+index 48eb534..713b9d0 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit.sv
+@@ -36,6 +36,7 @@ module rvv_backend_pmtrdt_unit
+   pmtrdt_res_ready,
+ 
+   rd_index_pmt2vrf,
++  rd_owner_pmt2vrf,
+   rd_data_vrf2pmt,
+ 
+   rob_rptr,
+@@ -45,6 +46,7 @@ module rvv_backend_pmtrdt_unit
+   parameter GEN_RDT = 1'b0; // by default, NO Reduction unit
+   parameter GEN_PMT = 1'b0; // by default, NO PERMUTATION unit
+   parameter GEN_FRDT= 1'b0;
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT;
+ 
+ // ---port definition-------------------------------------------------
+ // global signal
+@@ -63,10 +65,11 @@ module rvv_backend_pmtrdt_unit
+ 
+ // read vrf for permutation
+   output logic [`REGIDX_WIDTH-1:0]    rd_index_pmt2vrf;
++  output logic [`CN_OWNER_ID_WIDTH-1:0] rd_owner_pmt2vrf;
+   input  logic [`VLEN-1:0]            rd_data_vrf2pmt;
+ 
+ // MISC
+-  input  logic [`ROB_DEPTH_WIDTH-1:0] rob_rptr;
++  input  logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] rob_rptr;
+ // trap-flush
+   input               trap_flush_rvv;
+ 
+@@ -175,7 +178,9 @@ module rvv_backend_pmtrdt_unit
+ // Permutation unit 
+   generate
+     if (GEN_PMT == 1'b1) begin
+-      rvv_backend_pmtrdt_unit_permutation u_pmt (
++      rvv_backend_pmtrdt_unit_permutation #(
++        .CONTEXT_COUNT    (CONTEXT_COUNT)
++      ) u_pmt (
+         .clk      (clk),
+         .rst_n    (rst_n),
+         .pmt_uop_valid  (pmt_uop_valid),
+@@ -185,6 +190,7 @@ module rvv_backend_pmtrdt_unit
+         .pmt_res        (pmt_res),
+         .pmt_res_ready  (pmt_res_ready),
+         .rd_index_pmt2vrf (rd_index_pmt2vrf),
++        .rd_owner_pmt2vrf (rd_owner_pmt2vrf),
+         .rd_data_vrf2pmt  (rd_data_vrf2pmt),
+         .rob_rptr         (rob_rptr),
+         .trap_flush_rvv   (trap_flush_rvv)
+@@ -194,6 +200,7 @@ module rvv_backend_pmtrdt_unit
+       assign pmt_res_valid = 1'b0;
+       assign pmt_res = '0;
+       assign rd_index_pmt2vrf = '0;
++      assign rd_owner_pmt2vrf = '0;
+     end
+   endgenerate
+ 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_permutation.sv b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_permutation.sv
+index b263b6a..4480206 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_permutation.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_permutation.sv
+@@ -10,7 +10,9 @@
+ `include "rvv_backend_pmtrdt.svh"
+ `endif
+ 
+-module rvv_backend_pmtrdt_unit_permutation
++module rvv_backend_pmtrdt_unit_permutation #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+   clk,
+   rst_n,
+@@ -24,6 +26,7 @@ module rvv_backend_pmtrdt_unit_permutation
+   pmt_res_ready,
+ 
+   rd_index_pmt2vrf,
++  rd_owner_pmt2vrf,
+   rd_data_vrf2pmt,
+ 
+   rob_rptr,
+@@ -47,10 +50,11 @@ module rvv_backend_pmtrdt_unit_permutation
+ 
+ // vrf read
+   output logic [`REGIDX_WIDTH-1:0]            rd_index_pmt2vrf;
++  output logic [`CN_OWNER_ID_WIDTH-1:0]       rd_owner_pmt2vrf;
+   input  logic [`VLENB-1:0][`BYTE_WIDTH-1:0]  rd_data_vrf2pmt;
+ 
+ // MISC
+-  input  logic [`ROB_DEPTH_WIDTH-1:0]         rob_rptr;
++  input  logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] rob_rptr;
+ // trap-flush
+   input             trap_flush_rvv;
+ 
+@@ -379,6 +383,8 @@ module rvv_backend_pmtrdt_unit_permutation
+   assign pmt_ctrl_t0.uop_pc = pmt_uop.uop_pc;
+ `endif
+   assign pmt_ctrl_t0.rob_entry = pmt_uop.rob_entry;
++  assign pmt_ctrl_t0.owner_id  = pmt_uop.owner_id;
++  assign pmt_ctrl_t0.flush_gen = pmt_uop.flush_gen;
+   assign pmt_ctrl_t0.rs1_data = pmt_uop.rs1_data;
+   assign pmt_ctrl_t0.vs2_eew = pmt_uop.vs2_eew;
+   edff #(.T(PMT_CTRL_t)) pmt_ctrl_t0_reg (.q(pmt_ctrl_t1), .d(pmt_ctrl_t0), .e(pmt_t0_valid[0]&pmt_t0_ready[0]), .clk(clk), .rst_n(rst_n));
+@@ -394,6 +400,7 @@ module rvv_backend_pmtrdt_unit_permutation
+       if (data_valid_zsof[j]==1'b1) data_valid_zfirst = j;
+   end
+   assign rd_index_pmt2vrf = pmt_info_t1[data_valid_zfirst].index;
++  assign rd_owner_pmt2vrf = pmt_ctrl_t1.owner_id;
+ 
+   generate
+     for (i=0; i<`VLENB; i++) assign data_write_enable[i] = ~pmt_data_t2[i].valid & 
+@@ -430,7 +437,8 @@ module rvv_backend_pmtrdt_unit_permutation
+   edff #(.T(PMT_CTRL_t)) pmt_ctrl_t1_reg (.q(pmt_ctrl_t2), .d(pmt_ctrl_t1), .e(pmt_t1_valid[0]&pmt_t1_ready[0]), .clk(clk), .rst_n(rst_n));
+ 
+ // pmt_uop_ready
+-  assign pmt_go = ((rob_rptr==pmt_uop.rob_entry) | ~pmt_uop.first_uop_valid);
++  wire [31:0] pmt_owner_idx = ((CONTEXT_COUNT <= 1) || (32'(pmt_uop.owner_id) >= CONTEXT_COUNT)) ? 0 : int'(pmt_uop.owner_id);
++  assign pmt_go = ((rob_rptr[pmt_owner_idx]==pmt_uop.rob_entry) | ~pmt_uop.first_uop_valid);
+   assign pmt_uop_ready = pmt_uop.uop_funct6 == VCOMPRESS_VTMVTV ? (compress_cnt_d == '0) & pmt_t0_ready[`VLENB-1] & pmt_go
+                                                                 : (&pmt_t0_ready) & pmt_go;
+ 
+@@ -440,6 +448,8 @@ module rvv_backend_pmtrdt_unit_permutation
+     pmt_res.uop_pc = pmt_ctrl_t2.uop_pc;
+   `endif
+     pmt_res.rob_entry = pmt_ctrl_t2.rob_entry;
++    pmt_res.owner_id  = pmt_ctrl_t2.owner_id;
++    pmt_res.flush_gen = pmt_ctrl_t2.flush_gen;
+     for (int j=0; j<`VLENB; j++) pmt_res.w_data[j*8+:8] = pmt_data_t2[j].data; 
+     pmt_res.w_valid = &data_valid;
+     pmt_res.vsaturate = '0;
+diff --git a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_reduction.sv b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_reduction.sv
+index 9f0cc64..24de042 100644
+--- a/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_reduction.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_pmtrdt_unit_reduction.sv
+@@ -495,6 +495,8 @@ module rvv_backend_pmtrdt_unit_reduction
+   assign alu_ctrl_t0.uop_pc     = rdt_uop.uop_pc;
+ `endif
+   assign alu_ctrl_t0.rob_entry  = rdt_uop.rob_entry;
++  assign alu_ctrl_t0.owner_id   = rdt_uop.owner_id;
++  assign alu_ctrl_t0.flush_gen  = rdt_uop.flush_gen;
+   assign alu_ctrl_t0.vm_state   = vm_state;
+   assign alu_ctrl_t0.uop_funct6 = rdt_uop.uop_funct6;
+   assign alu_ctrl_t0.vd_eew     = vm_ctrl.uop_funct6==VWRXUNARY0 ? EEW16 : rdt_uop.vd_eew;
+@@ -1088,6 +1090,8 @@ endgenerate
+     rdt_res.uop_pc = alu_ctrl.uop_pc;
+   `endif
+     rdt_res.rob_entry = alu_ctrl.rob_entry;
++    rdt_res.owner_id  = alu_ctrl.owner_id;
++    rdt_res.flush_gen = alu_ctrl.flush_gen;
+     case (alu_ctrl.uop_funct6)
+       VMUNARY0: rdt_res.w_data = viota_dst;
+       default: rdt_res.w_data = {{(`VLEN-ALU_WIDTH){1'b0}}, rdt_dst};
+diff --git a/hdl/verilog/rvv/design/rvv_backend_retire.sv b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+index 5615d33..3c1d600 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_retire.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+@@ -2,7 +2,10 @@
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module rvv_backend_retire(
++module rvv_backend_retire #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++) (
++  ctx_cancel_active_i,
+   rob2rt_write_valid,
+   rob2rt_write_data,
+   rt2rob_write_ready,
+@@ -41,6 +44,7 @@ module rvv_backend_retire(
+   ,vrf_data
+ `endif
+ );
++    input   logic    [CONTEXT_COUNT-1:0]        ctx_cancel_active_i;
+ // ROB dataout
+     input   logic    [`NUM_RT_UOP-1:0]          rob2rt_write_valid;
+     input   ROB2RT_t [`NUM_RT_UOP-1:0]          rob2rt_write_data;
+@@ -170,33 +174,34 @@ generate
+     assign w_fpexp[j].dz  = fpexp_dz[j];
+     assign w_fpexp[j].of  = fpexp_of[j];
+     assign w_fpexp[j].uf  = fpexp_uf[j];
+-    assign w_fpexp[j].nx  = fpexp_nx[j];
+-    assign w_fpexp_vld[j] = |w_fpexp[j];
++    assign w_fpexp[j].nx       = fpexp_nx[j];
++    assign w_fpexp[j].owner_id = rob2rt_write_data[j].owner_id;
++    assign w_fpexp_vld[j]      = |{w_fpexp[j].nv, w_fpexp[j].dz, w_fpexp[j].of, w_fpexp[j].uf, w_fpexp[j].nx};
+     `endif
+ 
+-
+     logic accepted_no_trap;
+     if (j == 0) begin
+       assign accepted_no_trap = rob2rt_write_valid[j] && rt2rob_write_ready[j] &&
+-        !trap_flag[j];
++        !rob2rt_write_data[j].cancelled && !trap_flag[j];
+     end else begin
+       assign accepted_no_trap = rob2rt_write_valid[j] && rt2rob_write_ready[j] &&
+-        !trap_flag[j] && !(|(trap_flag[j-1:0] & rob2rt_write_valid[j-1:0]));
++        !rob2rt_write_data[j].cancelled && !trap_flag[j] &&
++        !(|(trap_flag[j-1:0] & rob2rt_write_valid[j-1:0]));
+     end
+     assign cn_flags_tag_o[j] = rob2rt_write_data[j].rob_tag;
+     assign cn_vxsat_o[j] = w_vxsat[j] && w_valid[j] && (rob2rt_write_data[j].w_type == VRF);
+     `ifdef ZVE32F_ON
+     // RVFEXP_t uses architectural FFLAGS order: NV4, DZ3, OF2, UF1, NX0.
+-    assign cn_fflags_o[j] = w_fpexp[j];
++    assign cn_fflags_o[j] = {w_fpexp[j].nv, w_fpexp[j].dz, w_fpexp[j].of, w_fpexp[j].uf, w_fpexp[j].nx};
+     assign cn_flags_valid_o[j] = accepted_no_trap && (w_fpexp_vld[j] || cn_vxsat_o[j]);
+     `else
+     assign cn_fflags_o[j] = '0;
+     assign cn_flags_valid_o[j] = accepted_no_trap && cn_vxsat_o[j];
+     `endif
+     if(j==0) begin : gen_0
+-      assign w_valid_chkTrap[0] = !trap_flag[0] && rob2rt_write_valid[0];
++      assign w_valid_chkTrap[0] = !trap_flag[0] && !rob2rt_write_data[0].cancelled && rob2rt_write_valid[0];
+     end else begin : gen_j
+-      assign w_valid_chkTrap[j] = !(|trap_flag[j-1:0]) && rob2rt_write_valid[j];
++      assign w_valid_chkTrap[j] = !(|trap_flag[j-1:0]) && !rob2rt_write_data[j].cancelled && rob2rt_write_valid[j];
+     end
+ 
+   // writing different register
+@@ -240,7 +245,7 @@ generate
+ 
+ // retire
+   // To VCSR
+-  assign rt2vcsr_write_valid  = rob2rt_write_valid[0] && trap_flag[0] && vcsr2rt_write_ready;
++  assign rt2vcsr_write_valid  = rob2rt_write_valid[0] && !rob2rt_write_data[0].cancelled && trap_flag[0] && vcsr2rt_write_ready;
+   assign rt2vcsr_write_data   = w_vcsr[0];
+ 
+ 
+@@ -248,15 +253,19 @@ generate
+   // Every PE block carries its own pipelined parent tag. Four simultaneous
+   // exceptions can belong to different instructions and are separate consumers.
+   assign zvtFpexpRdy = '1;
+-  assign cn_zvt_flags_valid_o = zvtFpexpVld & zvtFpexpRdy;
+   assign cn_zvt_flags_tag_o = zvtFpexpTag;
+   for (genvar b = 0; b < `NUM_BLK; b++) begin : matrix_flags
+-    assign cn_zvt_fflags_o[b] = zvtFpexp[b];
++    wire [31:0] zvt_ctx_b = ((CONTEXT_COUNT <= 1) || (32'(zvtFpexp[b].owner_id) >= CONTEXT_COUNT))
++                         ? 0 : int'(zvtFpexp[b].owner_id);
++    assign cn_zvt_flags_valid_o[b] = zvtFpexpVld[b] & zvtFpexpRdy[b] & !ctx_cancel_active_i[zvt_ctx_b];
++    assign cn_zvt_fflags_o[b] = {zvtFpexp[b].nv, zvtFpexp[b].dz, zvtFpexp[b].of, zvtFpexp[b].uf, zvtFpexp[b].nx};
+   end
+   `endif
+   
+   always_comb begin
+-    if(trap_flag[0])
++    if(rob2rt_write_data[0].cancelled)
++      rt2rob_write_ready[0] = 1'b1;
++    else if(trap_flag[0])
+       rt2rob_write_ready[0] = vcsr2rt_write_ready;
+     else if(rob2rt_write_data[0].w_type==VRF) begin
+       rt2rob_write_ready[0] = 1'b1;
+@@ -272,7 +281,7 @@ generate
+ 
+   for(j=1;j<`NUM_RT_UOP;j++) begin
+     always_comb begin
+-      if(rob2rt_write_data[j].w_type==VRF) begin
++      if(rob2rt_write_data[j].cancelled || (rob2rt_write_data[j].w_type==VRF)) begin
+         rt2rob_write_ready[j] = rt2rob_write_ready[j-1];
+       end
+       else begin
+@@ -298,6 +307,7 @@ generate
+         rt2vrf_write_data[j].rt_index   = w_addr[j];
+         rt2vrf_write_data[j].rt_data    = vrfres[j];
+         rt2vrf_write_data[j].rt_strobe  = vrfres_strobe[j];
++        rt2vrf_write_data[j].owner_id   = rob2rt_write_data[j].owner_id;
+       end
+       else begin
+         rt2vrf_write_valid[j]           = 'b0;     
+@@ -309,13 +319,13 @@ generate
+   for(j=0;j<`NUM_RT_UOP;j++) begin : gen_rt2rob_write
+     always_comb begin
+       `ifdef ZVE32F_ON
+-      if(w_xrf[j]|w_frf[j]) begin
++      if(w_xrf_valid[j]|w_frf_valid[j]) begin
+       `else
+-      if(w_xrf[j]) begin
++      if(w_xrf_valid[j]) begin
+       `endif
+-        rt2xrf_write_valid[j]           = w_xrf[j];     
++        rt2xrf_write_valid[j]           = w_xrf_valid[j];     
+         `ifdef ZVE32F_ON
+-        rt2frf_write_valid[j]           = w_frf[j]; 
++        rt2frf_write_valid[j]           = w_frf_valid[j]; 
+         `endif
+ 
+         `ifdef TB_SUPPORT
+@@ -324,6 +334,7 @@ generate
+         rt2rvs_write_data[j].rob_tag    = rob2rt_write_data[j].rob_tag;
+         rt2rvs_write_data[j].rt_index   = w_addr[j];
+         rt2rvs_write_data[j].rt_data    = w_data[j][31:0];
++        rt2rvs_write_data[j].owner_id   = rob2rt_write_data[j].owner_id;
+       end
+       else begin
+         rt2xrf_write_valid[j]           = 'b0;     
+@@ -341,6 +352,7 @@ endgenerate
+     for(int j=0;j<`NUM_RT_UOP;j++) begin
+       rvvrob2rt_valid[j]        = rob2rt_write_valid[j] &
+                                   rt2rob_write_ready[j] &
++                                  !rob2rt_write_data[j].cancelled &
+                                   rob2rt_write_data[j].w_valid & 
+                                   rob2rt_write_data[j].res_updating_end;
+ 
+diff --git a/hdl/verilog/rvv/design/rvv_backend_rob.sv b/hdl/verilog/rvv/design/rvv_backend_rob.sv
+index 8de869e..6a220f8 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_rob.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_rob.sv
+@@ -1,30 +1,27 @@
+ /*
+-description: 
+-1. the ROB module receives uop information from Dispatch unit and uop result from Processor Unit (PU).
+-2. the ROB module provides all status for dispatch unit to foreward operand from ROB.
+-3. the ROB module send retire request to retire unit.
+-4. the ROB module receives trap information from LSU and flush buffer(s)
+-
+-feature list:
+-1. the ROB can receive 2 uop information form Dispatch unit at most per cycle.
+-2. the ROB can receive 9 uop result from PU at most per cycle.
+-    a. However, U-arch of RVV limit the result number from 9 to 8.
+-3. the ROB can send 4 retire uops to writeback unit at most per cycle.
+-4. the ROB infomation for dispatch need to be sorted, which depends on program order.
++description:
++Multi-Context sliced ROB (C042 / W3-02). Each Context owns an independent
++ROB slice of depth `ROB_DEPTH`, isolating allocation, RAW bypass, completion,
++trap flags, cancel drain, and retirement without cross-Context HoL blocking.
+ */
+ 
+ `ifndef HDL_VERILOG_RVV_DESIGN_RVV_SVH
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module rvv_backend_rob
++module rvv_backend_rob #(
++    parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++)
+ (
+     clk,
+     rst_n,
++    dp_ctx_sel,
+     uop_valid_dp2rob,
+     uop_dp2rob,
+     uop_ready_rob2dp,
+     rob_empty,
++    rob_empty_ctx,
++    rob_full_ctx,
+     rob_entry_rob2dp,
+     wr_valid_pu2rob,
+     wr_pu2rob,
+@@ -40,323 +37,460 @@ module rvv_backend_rob
+ `endif
+     trap_valid_rmp2rob,
+     trap_rob_entry_rmp2rob,
++    trap_owner_rmp2rob,
++    trap_gen_rmp2rob,
+     trap_ready_rob2rmp,
+ `ifndef PRECISE_RVVTRAP
+     trap_valid_rvs2rvv,
+ `endif
+     trap_ready_rvv2rvs,
+-    trap_flush_rvv    
+-);  
++    trap_flush_rvv,
++    ctx_flush_i,
++    ctx_cancel_i,
++    ctx_flush_o,
++    ctx_cancel_active_o,
++    ctx_flush_gen_o,
++    rs_cleared_rob_cnt_i
++);
+ // global signal
+-    input   logic                             clk;
+-    input   logic                             rst_n;
++    input   logic                                                clk;
++    input   logic                                                rst_n;
+ 
+-// push uop infomation to ROB
+ // Dispatch to ROB
+-    input   logic     [`NUM_DP_UOP-1:0]       uop_valid_dp2rob;
+-    input   DP2ROB_t  [`NUM_DP_UOP-1:0]       uop_dp2rob;
+-    output  logic     [`NUM_DP_UOP-1:0]       uop_ready_rob2dp;
+-    output  logic                             rob_empty;
+-    output  logic     [`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2dp;
++    input   logic     [`CN_OWNER_ID_WIDTH-1:0]                   dp_ctx_sel;
++    input   logic     [`NUM_DP_UOP-1:0]                          uop_valid_dp2rob;
++    input   DP2ROB_t  [`NUM_DP_UOP-1:0]                          uop_dp2rob;
++    output  logic     [`NUM_DP_UOP-1:0]                          uop_ready_rob2dp;
++    output  logic                                                rob_empty;
++    output  logic     [CONTEXT_COUNT-1:0]                        rob_empty_ctx;
++    output  logic     [CONTEXT_COUNT-1:0]                        rob_full_ctx;
++    output  logic     [`ROB_DEPTH_WIDTH-1:0]                     rob_entry_rob2dp;
+ 
+-// push uop result to ROB
+ // PU to ROB
+-    input   logic     [`NUM_SMPORT-1:0]                   wr_valid_pu2rob;
+-    input   PU2ROB_t  [`NUM_SMPORT-1:0]                   wr_pu2rob;
+-    input   logic     [`NUM_SMPORT-1:0][$clog2(`VLENB):0] ff_tail_index;  
+-
+-// retire uops
+-// pop vd_data from ROB and write to VRF
+-    output  logic     [`NUM_RT_UOP-1:0]       rd_valid_rob2rt;
+-    output  ROB2RT_t  [`NUM_RT_UOP-1:0]       rd_rob2rt;
+-    input   logic     [`NUM_RT_UOP-1:0]       rd_ready_rt2rob;
+-    output  logic     [`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2rt;
+-
+-// bypass all rob entries to Dispatch unit
+-// rob_entries must be in program order instead of entry_index
+-    output  ROB2DP_t  [`ROB_DEPTH-1:0]        uop_rob2dp;
+-
+-// trap signal handshake
++    input   logic     [`NUM_SMPORT-1:0]                          wr_valid_pu2rob;
++    input   PU2ROB_t  [`NUM_SMPORT-1:0]                          wr_pu2rob;
++    input   logic     [`NUM_SMPORT-1:0][$clog2(`VLENB):0]        ff_tail_index;
++
++// ROB to RT
++    output  logic     [`NUM_RT_UOP-1:0]                          rd_valid_rob2rt;
++    output  ROB2RT_t  [`NUM_RT_UOP-1:0]                          rd_rob2rt;
++    input   logic     [`NUM_RT_UOP-1:0]                          rd_ready_rt2rob;
++    output  logic     [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0]  rob_entry_rob2rt;
++
++// ROB to DP (selected Context's slice)
++    output  ROB2DP_t  [`ROB_DEPTH-1:0]                           uop_rob2dp;
++
++// Trap & directed Context flush/cancel
+ `ifdef ZVT_ON
+-    input   logic                             vme_lsuflush_vld;
+-    output  logic                             vme_lsuflush_rdy;
++    input   logic                                                vme_lsuflush_vld;
++    output  logic                                                vme_lsuflush_rdy;
+ `endif
+-    input   logic                             trap_valid_rmp2rob;
+-    input   logic   [`ROB_DEPTH_WIDTH-1:0]    trap_rob_entry_rmp2rob;
+-    output  logic                             trap_ready_rob2rmp;
++    input   logic                                                trap_valid_rmp2rob;
++    input   logic     [`ROB_DEPTH_WIDTH-1:0]                     trap_rob_entry_rmp2rob;
++    input   logic     [`CN_OWNER_ID_WIDTH-1:0]                   trap_owner_rmp2rob;
++    input   logic     [`CN_FLUSH_GEN_WIDTH-1:0]                  trap_gen_rmp2rob;
++    output  logic                                                trap_ready_rob2rmp;
+ `ifndef PRECISE_RVVTRAP
+-    input   logic                             trap_valid_rvs2rvv;
++    input   logic                                                trap_valid_rvs2rvv;
+ `endif
+-    output  logic                             trap_ready_rvv2rvs;    
+-    output  logic                             trap_flush_rvv;        
+-
+-// ---internal signal definition--------------------------------------
+-    logic                               trap_in;
+-    logic                               is_trapping;
+-
+-  // Uop info
+-    DP2ROB_t  [`NUM_RT_UOP-1:0]         uop_rob2rt;
+-    logic     [`NUM_RT_UOP-1:0]         uop_valid_rob2rt;
+-    DP2ROB_t  [`ROB_DEPTH-1:0]          alluop_info;
+-    logic     [`ROB_DEPTH-1:0]          entry_valid;
+-
+-    logic     [`ROB_DEPTH_WIDTH-1:0]    uop_wptr;
+-    logic     [`ROB_DEPTH_WIDTH-1:0]    uop_rptr;
+-
+-  // Uop result
+-    RES_ROB_t [`ROB_DEPTH-1:0]          res_mem;
+-    logic     [`ROB_DEPTH-1:0]          uop_done;
+-
+-  // trap
+-    logic     [`ROB_DEPTH-1:0]          trap_flag;
+-
+-  // temp signal
+-    logic     [`ROB_DEPTH_WIDTH-1:0]    wind_uop_wptr [`ROB_DEPTH-1:0];
+-    logic     [`ROB_DEPTH_WIDTH-1:0]    wind_uop_rptr [`ROB_DEPTH-1:0];
+-
+-// ---code start------------------------------------------------------
+-  // Uop info FIFO
+-    multi_fifo #(
+-        .T            (DP2ROB_t),
+-        .M            (`NUM_DP_UOP),
+-        .N            (`NUM_RT_UOP),
+-        .DEPTH        (`ROB_DEPTH),
+-        .ASYNC_RSTN   (1'b1),
+-        .CHAOS_PUSH   (1'b1),
+-        .FULL_PUSH    (1'b1)
+-    ) u_uop_info_fifo (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // push side
+-        .push         (uop_valid_dp2rob),
+-        .pushRdy      (uop_ready_rob2dp),
+-        .datain       (uop_dp2rob),
+-      // pop side
+-        .pop          (rd_valid_rob2rt & rd_ready_rt2rob),
+-        .dataout      (uop_rob2rt),
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (rob_empty),
+-        .almost_empty (),
+-      // fifo info
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (alluop_info),
+-        .wptr         (uop_wptr),
+-        .rptr         (uop_rptr),
+-        .entry_count  ()
+-    );
+-
+-    assign rob_entry_rob2dp = uop_wptr;
+-
+-  // entry valid
+-  // set if DP push uop into ROB
+-  // clear if RT pop uop from ROB
+-  // reset once flush ROB
+-    multi_fifo #(
+-        .T            (logic),
+-        .M            (`NUM_DP_UOP),
+-        .N            (`NUM_RT_UOP),
+-        .DEPTH        (`ROB_DEPTH),
+-        .POP_CLEAR    (1'b1),
+-        .ASYNC_RSTN   (1'b1),
+-        .CHAOS_PUSH   (1'b1),
+-        .FULL_PUSH    (1'b1)
+-    ) u_uop_valid_fifo (
+-      // global
+-        .clk          (clk),
+-        .rst_n        (rst_n),
+-      // push side
+-        .push         (uop_valid_dp2rob),
+-        .pushRdy      (),
+-        .datain       (uop_valid_dp2rob),
+-      // pop side
+-        .pop          (rd_valid_rob2rt & rd_ready_rt2rob),
+-        .dataout      (uop_valid_rob2rt),
+-      // fifo info
+-        .full         (),
+-        .almost_full  (),
+-        .empty        (),
+-        .almost_empty (),
+-        .clear        (trap_flush_rvv),
+-        .fifo_data    (entry_valid),
+-        .wptr         (),
+-        .rptr         (),
+-        .entry_count  ()
+-    );
+-
+-  // update PU result to result memory
+-    always_ff @(posedge clk, negedge rst_n) begin
+-        if (!rst_n)
+-            res_mem <= 'b0;
+-        else begin
+-            for (int k=0; k<`NUM_SMPORT; k++) begin
+-                if (wr_valid_pu2rob[k]) begin
+-                  `ifdef TB_SUPPORT
+-                    res_mem[wr_pu2rob[k].rob_entry].uop_pc        <= wr_pu2rob[k].uop_pc;
+-                  `endif                
+-                    res_mem[wr_pu2rob[k].rob_entry].w_valid       <= wr_pu2rob[k].w_valid;
+-                    res_mem[wr_pu2rob[k].rob_entry].w_data        <= wr_pu2rob[k].w_data;
+-                    res_mem[wr_pu2rob[k].rob_entry].ff_tail_index <= ff_tail_index[k];
+-                    res_mem[wr_pu2rob[k].rob_entry].vsaturate     <= wr_pu2rob[k].vsaturate;
+-                  `ifdef ZVE32F_ON
+-                    res_mem[wr_pu2rob[k].rob_entry].fpexp         <= wr_pu2rob[k].fpexp;
+-                  `endif
+-                end
+-            end
++    output  logic                                                trap_ready_rvv2rvs;
++    output  logic                                                trap_flush_rvv;
++    input   logic     [CONTEXT_COUNT-1:0]                        ctx_flush_i;
++    input   logic     [CONTEXT_COUNT-1:0]                        ctx_cancel_i;
++    output  logic     [CONTEXT_COUNT-1:0]                        ctx_flush_o;
++    output  logic     [CONTEXT_COUNT-1:0]                        ctx_cancel_active_o;
++    output  logic     [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0] ctx_flush_gen_o;
++    input   logic     [CONTEXT_COUNT-1:0][5:0]                     rs_cleared_rob_cnt_i = '0;
++
++// ---internal helpers------------------------------------------------
++    function automatic int owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++      owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++    endfunction
++
++    wire [31:0] dp_c = owner_slot(dp_ctx_sel);
++
++    logic                                                        trap_in;
++    logic                                                        is_trapping;
++    logic [CONTEXT_COUNT-1:0]                                    ctx_trap_in;
++
++    logic [CONTEXT_COUNT-1:0][`NUM_DP_UOP-1:0]                   slice_dp_ready;
++    logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0]              slice_wptr;
++    logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0]              slice_rptr;
++    logic [CONTEXT_COUNT-1:0][`NUM_RT_UOP-1:0]                   slice_rd_valid;
++    ROB2RT_t [CONTEXT_COUNT-1:0][`NUM_RT_UOP-1:0]                slice_rd_data;
++    ROB2DP_t [CONTEXT_COUNT-1:0][`ROB_DEPTH-1:0]                 slice_uop_rob2dp;
++    logic [CONTEXT_COUNT-1:0]                                    slice_empty;
++    logic [CONTEXT_COUNT-1:0]                                    slice_cancel_active;
++    logic [CONTEXT_COUNT-1:0]                                    slice_epoch_reuse_blocked;
++
++    // Fair round-robin retirement arbitration across ROB slices
++    logic [`CN_OWNER_ID_WIDTH-1:0]                               rt_rr_ptr;
++    int                                                          rt_ctx_sel;
++    logic                                                        rt_any_valid;
++
++    always_comb begin
++      rt_any_valid = 1'b0;
++      rt_ctx_sel   = 0;
++      for (int off = 0; off < CONTEXT_COUNT; off++) begin
++        int cand;
++        cand = (int'(rt_rr_ptr) + off) % CONTEXT_COUNT;
++        if (!rt_any_valid && slice_rd_valid[cand][0]) begin
++          rt_any_valid = 1'b1;
++          rt_ctx_sel   = cand;
+         end
++      end
+     end
+ 
+-  // uop done
+-  // set if PU update uop result
+-  // clear if RT pop uop reuslt from ROB
+-  // reset once flush ROB.
+-
+-  // wind back pointer
+-     for (genvar i=0; i<`ROB_DEPTH; i++) begin : gen_wind_uop_ptr
+-       assign wind_uop_rptr[i] = uop_rptr+i;
+-       assign wind_uop_wptr[i] = uop_wptr+i;
+-     end
+-    
+-     always_ff @(posedge clk or negedge rst_n) begin
+-        if (!rst_n)
+-            uop_done <= '0;
+-        else if (trap_flush_rvv)
+-            uop_done <= '0;
+-        else begin
+-            for (int k=0; k<`NUM_RT_UOP; k++) begin
+-                if (rd_valid_rob2rt[k] && rd_ready_rt2rob[k])
+-                    uop_done[wind_uop_rptr[k]] <= 1'b0;
+-            end
+-            for (int k=0; k<`NUM_SMPORT; k++) begin
+-                if (wr_valid_pu2rob[k])
+-                    uop_done[wr_pu2rob[k].rob_entry] <= 1'b1;
+-            end
+-        end
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) begin
++        rt_rr_ptr <= '0;
++      end else if (trap_flush_rvv) begin
++        rt_rr_ptr <= '0;
++      end else if (rt_any_valid && rd_ready_rt2rob[0]) begin
++        rt_rr_ptr <= (`CN_OWNER_ID_WIDTH)'((rt_ctx_sel + 1) % CONTEXT_COUNT);
++      end
+     end
+ 
+-  `ifdef ASSERT_ON 
+-    logic [`ROB_DEPTH-1:0][`NUM_SMPORT-1:0] res_sel; // one hot code for each entry
+-    for (genvar i=0; i<`ROB_DEPTH; i++) begin : gen_res_sel
+-        for (genvar j=0; j<`NUM_SMPORT; j++) begin : gen_smport    
+-            assign res_sel[i][j] = wr_valid_pu2rob[j] && (wr_pu2rob[j].rob_entry == i);
+-        end
++    assign rd_valid_rob2rt = rt_any_valid ? slice_rd_valid[rt_ctx_sel] : '0;
++    assign rd_rob2rt       = rt_any_valid ? slice_rd_data[rt_ctx_sel]  : '0;
+ 
+-        `rvv_expect($onehot0(res_sel[i])) 
+-        else $error("ROB: Multiple PU results write same entry: index %d, PU %d\n", i, $sampled(res_sel[i]));
++    assign trap_ready_rob2rmp = 1'b1;
+ 
+-    end
+-  `endif
++    // Global trap handshake (external scalar/VME global flush only; per-Context
++    // LSU traps flush ONLY the owning Context via ctx_trap_in[c]).
++    assign trap_in = 1'b0
++`ifdef ZVT_ON
++                   || vme_lsuflush_vld
++`endif
++`ifndef PRECISE_RVVTRAP
++                   || trap_valid_rvs2rvv
++`endif
++                   ;
+ 
+-  `ifdef ASSERT_ON
+-    for (genvar i=0; i<`ROB_DEPTH; i++) begin : gen_res_write_check
+-      `rvv_forbid( uop_done[wind_uop_rptr[i]] && !entry_valid[i] )
+-      else $error("ROB: Write back to ROB entry[%d] while entry is invalid", i);
++    dff regTrapFlush (.q(is_trapping), .d(trap_in & (!is_trapping)), .clk(clk), .rst_n(rst_n));
++    assign trap_flush_rvv     = trap_in || is_trapping;
++    assign trap_ready_rvv2rvs = is_trapping;
++`ifdef ZVT_ON
++    assign vme_lsuflush_rdy   = is_trapping;
++`endif
+ 
+-    `ifdef TB_SUPPORT
+-      `rvv_forbid( uop_done[wind_uop_rptr[i]] && entry_valid[i] && (res_mem[wind_uop_rptr[i]].uop_pc !== alluop_info[i].uop_pc) )
+-      else $error("ROB: Result pc written back to ROB is mismacth: res_mem[%d].uop_pc(0x%08x) != alluop_info[%d].uop_pc(0x%08x)", i, res_mem[wind_uop_rptr[i]].uop_pc, i, alluop_info[i].uop_pc);
+-    `endif
+-    end
+-  `endif
+-
+-  // trap flag
+-  // write trap to ROB when trap occurs
+-  // flush all fifo when the uop triggering trap is the oldest uop in ROB
+-  always_ff @(posedge clk or negedge rst_n) begin
+-      if (!rst_n)
+-          trap_flag <= '0;
+-      else if (trap_flush_rvv)
+-          trap_flag <= '0;
+-      else if (trap_valid_rmp2rob & trap_ready_rob2rmp)
+-          trap_flag[trap_rob_entry_rmp2rob] <= 1'b1;
+-  end
+-
+-  // trap ready is always 1
+-  assign trap_ready_rob2rmp = 1'b1;
+-
+-  // retire uop(s)
+-  logic [`ROB_DEPTH-1:0][$clog2(`VLENB):0] rt_ff_tail_index;
+-  logic [`ROB_DEPTH-1:0][`VLENB-1:0]       rt_ff_strobe;
+-  logic [`ROB_DEPTH-1:0]                   is_ff;
+-
+-  for (genvar i=0; i<`ROB_DEPTH; i++) begin
+-    // write strobe
+-      assign rt_ff_tail_index[i] = res_mem[wind_uop_rptr[i]].ff_tail_index;
+-      assign is_ff[i]            = alluop_info[i].is_ff;
+-      assign rt_ff_strobe[i]     = ~((`VLENB)'('1)<<rt_ff_tail_index[i]);
+-  end
+-
+-  for (genvar i=0; i<`NUM_RT_UOP; i++) begin : gen_rob2rt
+-    // retire_uop valid
+-      if (i==0) begin : gen_0
+-        assign rd_valid_rob2rt[0] = uop_valid_rob2rt[0] & (uop_done[wind_uop_rptr[0]]|trap_flag[wind_uop_rptr[i]]);
+-      end else begin : gen_i
+-        assign rd_valid_rob2rt[i] = uop_valid_rob2rt[i] & uop_done[wind_uop_rptr[i]] & rd_valid_rob2rt[i-1] & ~trap_flag[wind_uop_rptr[i]-1'b1];
++    // Per-Context ROB slices
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_rob_ctx
++      logic                                        slice_clear;
++      logic     [`NUM_DP_UOP-1:0]                  c_dp_valid;
++      logic     [`NUM_RT_UOP-1:0]                  c_rt_pop;
++      DP2ROB_t  [`NUM_RT_UOP-1:0]                  c_uop_rob2rt;
++      logic     [`NUM_RT_UOP-1:0]                  c_uop_valid_rob2rt;
++      DP2ROB_t  [`ROB_DEPTH-1:0]                   c_alluop_info;
++      logic     [`ROB_DEPTH-1:0]                   c_entry_valid;
++      localparam int NUM_EPOCHS = (1 << `CN_FLUSH_GEN_WIDTH);
++      logic     [`ROB_DEPTH-1:0]                   c_entry_valid_idx;
++      logic     [`ROB_DEPTH-1:0][`CN_FLUSH_GEN_WIDTH-1:0] c_entry_gen_idx;
++      logic     [`CN_FLUSH_GEN_WIDTH-1:0]          c_flush_gen;
++      logic     [NUM_EPOCHS-1:0][5:0]              c_epoch_inflight;
++      logic     [NUM_EPOCHS-1:0][5:0]              next_epoch_inflight;
++      logic                                        c_epoch_reuse_blocked;
++      RES_ROB_t [`ROB_DEPTH-1:0]                   c_res_mem;
++      logic     [`ROB_DEPTH-1:0]                   c_uop_done;
++      logic     [`ROB_DEPTH-1:0]                   c_trap_flag;
++      logic     [`ROB_DEPTH-1:0]                   c_cancelled_flag;
++      logic     [`ROB_DEPTH_WIDTH-1:0]             c_wind_rptr [`ROB_DEPTH-1:0];
++      logic     [`ROB_DEPTH-1:0][$clog2(`VLENB):0] c_rt_ff_tail_index;
++      logic     [`ROB_DEPTH-1:0][`VLENB-1:0]       c_rt_ff_strobe;
++      logic     [`ROB_DEPTH-1:0]                   c_is_ff;
++
++      assign ctx_trap_in[c] = rt_any_valid && (rt_ctx_sel == c) &&
++                              c_uop_valid_rob2rt[0] &&
++                              slice_rd_data[c][0].trap_flag &&
++                              !slice_rd_data[c][0].cancelled &&
++                              rd_ready_rt2rob[0];
++      assign ctx_flush_o[c] = ctx_flush_i[c] | ctx_trap_in[c];
++      assign slice_clear    = trap_flush_rvv | ctx_flush_o[c];
++
++      assign c_dp_valid = ((dp_c == c) && !ctx_flush_o[c] && !ctx_cancel_i[c] &&
++                           !slice_cancel_active[c] && !c_epoch_reuse_blocked)
++                          ? uop_valid_dp2rob : '0;
++      assign c_rt_pop   = (rt_any_valid && (rt_ctx_sel == c))
++                          ? (slice_rd_valid[c] & rd_ready_rt2rob) : '0;
++
++      multi_fifo #(
++          .T            (DP2ROB_t),
++          .M            (`NUM_DP_UOP),
++          .N            (`NUM_RT_UOP),
++          .DEPTH        (`ROB_DEPTH),
++          .ASYNC_RSTN   (1'b1),
++          .CHAOS_PUSH   (1'b1),
++          .FULL_PUSH    (1'b1)
++      ) u_uop_info_fifo (
++          .clk          (clk),
++          .rst_n        (rst_n),
++          .push         (c_dp_valid),
++          .pushRdy      (slice_dp_ready[c]),
++          .datain       (uop_dp2rob),
++          .pop          (c_rt_pop),
++          .dataout      (c_uop_rob2rt),
++          .full         (),
++          .almost_full  (),
++          .empty        (slice_empty[c]),
++          .almost_empty (),
++          .clear        (slice_clear),
++          .fifo_data    (c_alluop_info),
++          .wptr         (slice_wptr[c]),
++          .rptr         (slice_rptr[c]),
++          .entry_count  ()
++      );
++
++      multi_fifo #(
++          .T            (logic),
++          .M            (`NUM_DP_UOP),
++          .N            (`NUM_RT_UOP),
++          .DEPTH        (`ROB_DEPTH),
++          .POP_CLEAR    (1'b1),
++          .ASYNC_RSTN   (1'b1),
++          .CHAOS_PUSH   (1'b1),
++          .FULL_PUSH    (1'b1)
++      ) u_uop_valid_fifo (
++          .clk          (clk),
++          .rst_n        (rst_n),
++          .push         (c_dp_valid),
++          .pushRdy      (),
++          .datain       (c_dp_valid),
++          .pop          (c_rt_pop),
++          .dataout      (c_uop_valid_rob2rt),
++          .full         (),
++          .almost_full  (),
++          .empty        (),
++          .almost_empty (),
++          .clear        (slice_clear),
++          .fifo_data    (c_entry_valid),
++          .wptr         (),
++          .rptr         (),
++          .entry_count  ()
++      );
++
++      for (genvar i = 0; i < `ROB_DEPTH; i++) begin : gen_wind
++        assign c_wind_rptr[i] = slice_rptr[c] + (`ROB_DEPTH_WIDTH)'(i);
+       end
+-    // retire_uop data
+-    `ifdef TB_SUPPORT          
+-      assign rd_rob2rt[i].uop_pc           = uop_rob2rt[i].uop_pc;
+-    `endif          
+-      assign rd_rob2rt[i].rob_tag          = uop_rob2rt[i].rob_tag;
+-      assign rd_rob2rt[i].res_updating_end = uop_rob2rt[i].res_updating_end;
+-      assign rd_rob2rt[i].last_uop_valid   = uop_rob2rt[i].last_uop_valid;
+-      assign rd_rob2rt[i].w_valid         = res_mem[wind_uop_rptr[i]].w_valid & uop_done[wind_uop_rptr[i]];
+-      assign rd_rob2rt[i].w_index         = uop_rob2rt[i].w_index;
+-      assign rd_rob2rt[i].w_data          = res_mem[wind_uop_rptr[i]].w_data;
+-      assign rd_rob2rt[i].w_type          = uop_rob2rt[i].w_type;
+-      assign rd_rob2rt[i].trap_flag       = trap_flag[wind_uop_rptr[i]];
+-      assign rd_rob2rt[i].vector_csr      = uop_rob2rt[i].vector_csr;
+-      assign rd_rob2rt[i].vxsaturate      = res_mem[wind_uop_rptr[i]].vsaturate;
+-    `ifdef ZVE32F_ON
+-      assign rd_rob2rt[i].fpexp           = res_mem[wind_uop_rptr[i]].fpexp;
+-    `endif
+ 
++      wire [`CN_FLUSH_GEN_WIDTH-1:0] c_next_gen =
++          c_flush_gen + (`CN_FLUSH_GEN_WIDTH)'(1);
++
++      // Exact per-owner, per-epoch in-flight ROB obligation ledger (CTX-06):
++      // increments on ROB push, decrements on RS purge (has_rob==1) or PU/LSU
++      // writeback/trap arrival. Prevents epoch wrap-around reuse until every
++      // prior obligation of the target epoch has drained to zero.
+       always_comb begin
+-          for(int j=0;j<`VLENB;j++) begin
+-              rd_rob2rt[i].vd_type[j] = (is_ff[i] && !rt_ff_strobe[i][j]) ? TAIL : uop_rob2rt[i].byte_type[j];
++        next_epoch_inflight = c_epoch_inflight;
++        if (trap_flush_rvv) begin
++          next_epoch_inflight = '0;
++        end else begin
++          for (int m = 0; m < `NUM_DP_UOP; m++) begin
++            if (c_dp_valid[m])
++              next_epoch_inflight[c_flush_gen] = next_epoch_inflight[c_flush_gen] + 6'd1;
++          end
++          if (ctx_flush_o[c] && (rs_cleared_rob_cnt_i[c] != 6'd0)) begin
++            next_epoch_inflight[c_flush_gen] =
++              (next_epoch_inflight[c_flush_gen] >= rs_cleared_rob_cnt_i[c])
++              ? (next_epoch_inflight[c_flush_gen] - rs_cleared_rob_cnt_i[c])
++              : 6'd0;
++          end
++          for (int k = 0; k < `NUM_SMPORT; k++) begin
++            if (wr_valid_pu2rob[k] && (owner_slot(wr_pu2rob[k].owner_id) == c)) begin
++              if (next_epoch_inflight[wr_pu2rob[k].flush_gen] != 6'd0)
++                next_epoch_inflight[wr_pu2rob[k].flush_gen] =
++                  next_epoch_inflight[wr_pu2rob[k].flush_gen] - 6'd1;
++            end
++          end
++          if (trap_valid_rmp2rob && trap_ready_rob2rmp &&
++              (owner_slot(trap_owner_rmp2rob) == c)) begin
++            if (next_epoch_inflight[trap_gen_rmp2rob] != 6'd0)
++              next_epoch_inflight[trap_gen_rmp2rob] =
++                next_epoch_inflight[trap_gen_rmp2rob] - 6'd1;
+           end
++        end
+       end
+-  end
+ 
+-  assign rob_entry_rob2rt = uop_rptr;
+-  
+-  // trap handle ready and flush signal
+-  assign trap_in = uop_valid_rob2rt[0] & rd_rob2rt[0].trap_flag & rd_ready_rt2rob[0]
+-                  `ifdef ZVT_ON
+-                   || vme_lsuflush_vld
+-                  `endif
+-                  `ifndef PRECISE_RVVTRAP
+-                   || trap_valid_rvs2rvv
+-                  `endif
+-                   ;
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          c_flush_gen           <= '0;
++          c_epoch_inflight      <= '0;
++          c_epoch_reuse_blocked <= 1'b0;
++        end else if (trap_flush_rvv) begin
++          c_flush_gen           <= c_next_gen;
++          c_epoch_inflight      <= '0;
++          c_epoch_reuse_blocked <= 1'b0;
++        end else begin
++          c_epoch_inflight <= next_epoch_inflight;
++          if (ctx_flush_o[c]) begin
++            c_flush_gen           <= c_next_gen;
++            c_epoch_reuse_blocked <= (next_epoch_inflight[c_next_gen] != 6'd0);
++          end else if (c_epoch_reuse_blocked) begin
++            c_epoch_reuse_blocked <= (next_epoch_inflight[c_flush_gen] != 6'd0);
++          end
++        end
++      end
++      assign ctx_flush_gen_o[c]           = c_flush_gen;
++      assign slice_epoch_reuse_blocked[c] = c_epoch_reuse_blocked;
+ 
+-  dff regTrapFlush (.q(is_trapping), .d(trap_in&(!is_trapping)), .clk(clk), .rst_n(rst_n));
++      always_comb begin
++        c_entry_valid_idx = '0;
++        c_entry_gen_idx   = '0;
++        for (int i = 0; i < `ROB_DEPTH; i++) begin
++          c_entry_valid_idx[c_wind_rptr[i]] = c_entry_valid[i];
++          c_entry_gen_idx[c_wind_rptr[i]]   = c_alluop_info[i].flush_gen;
++        end
++      end
+ 
+-  assign trap_flush_rvv = trap_in || is_trapping; // flush 2 cycles
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          c_res_mem <= 'b0;
++        end else begin
++          for (int k = 0; k < `NUM_SMPORT; k++) begin
++            if (wr_valid_pu2rob[k] &&
++                (owner_slot(wr_pu2rob[k].owner_id) == c) &&
++                c_entry_valid_idx[wr_pu2rob[k].rob_entry] &&
++                (c_entry_gen_idx[wr_pu2rob[k].rob_entry] == wr_pu2rob[k].flush_gen)) begin
++            `ifdef TB_SUPPORT
++              c_res_mem[wr_pu2rob[k].rob_entry].uop_pc        <= wr_pu2rob[k].uop_pc;
++            `endif
++              c_res_mem[wr_pu2rob[k].rob_entry].w_valid       <= wr_pu2rob[k].w_valid;
++              c_res_mem[wr_pu2rob[k].rob_entry].w_data        <= wr_pu2rob[k].w_data;
++              c_res_mem[wr_pu2rob[k].rob_entry].ff_tail_index <= ff_tail_index[k];
++              c_res_mem[wr_pu2rob[k].rob_entry].vsaturate     <= wr_pu2rob[k].vsaturate;
++            `ifdef ZVE32F_ON
++              c_res_mem[wr_pu2rob[k].rob_entry].fpexp         <= wr_pu2rob[k].fpexp;
++            `endif
++            end
++          end
++        end
++      end
+ 
+-  assign trap_ready_rvv2rvs = is_trapping;
+-`ifdef ZVT_ON
+-  assign vme_lsuflush_rdy = is_trapping;
+-`endif
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          c_uop_done <= '0;
++        end else if (slice_clear) begin
++          c_uop_done <= '0;
++        end else begin
++          for (int k = 0; k < `NUM_RT_UOP; k++) begin
++            if (c_rt_pop[k])
++              c_uop_done[c_wind_rptr[k]] <= 1'b0;
++          end
++          for (int k = 0; k < `NUM_SMPORT; k++) begin
++            if (wr_valid_pu2rob[k] &&
++                (owner_slot(wr_pu2rob[k].owner_id) == c) &&
++                c_entry_valid_idx[wr_pu2rob[k].rob_entry] &&
++                (c_entry_gen_idx[wr_pu2rob[k].rob_entry] == wr_pu2rob[k].flush_gen))
++              c_uop_done[wr_pu2rob[k].rob_entry] <= 1'b1;
++          end
++        end
++      end
+ 
+-  // bypass ROB info to Dispatch
+-  for (genvar i=0; i<`ROB_DEPTH; i++) begin : gen_rob2dp
+-    `ifdef TB_SUPPORT
+-      assign uop_rob2dp[i].uop_pc     = alluop_info[i].uop_pc;
+-    `endif
+-      assign uop_rob2dp[i].valid      = entry_valid[i];
+-      assign uop_rob2dp[i].w_valid    = res_mem[wind_uop_rptr[i]].w_valid & uop_done[wind_uop_rptr[i]];
+-      assign uop_rob2dp[i].w_index    = alluop_info[i].w_index;
+-      assign uop_rob2dp[i].w_type     = alluop_info[i].w_type;
+-      assign uop_rob2dp[i].w_data     = res_mem[wind_uop_rptr[i]].w_data;
+-      assign uop_rob2dp[i].vector_csr = alluop_info[i].vector_csr;
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          c_trap_flag <= '0;
++        end else if (slice_clear) begin
++          c_trap_flag <= '0;
++        end else if (trap_valid_rmp2rob && trap_ready_rob2rmp &&
++                     (owner_slot(trap_owner_rmp2rob) == c) &&
++                     c_entry_valid_idx[trap_rob_entry_rmp2rob] &&
++                     (c_entry_gen_idx[trap_rob_entry_rmp2rob] == trap_gen_rmp2rob)) begin
++          c_trap_flag[trap_rob_entry_rmp2rob] <= 1'b1;
++        end
++      end
+ 
+-      always_comb begin
+-          for(int j=0;j<`VLENB;j++) begin
+-              uop_rob2dp[i].byte_type[j] = (is_ff[i] && !rt_ff_strobe[i][j]) ? TAIL : alluop_info[i].byte_type[j];
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          c_cancelled_flag <= '0;
++        end else if (slice_clear) begin
++          c_cancelled_flag <= '0;
++        end else begin
++          logic [`ROB_DEPTH-1:0] next_canc;
++          next_canc = c_cancelled_flag;
++          for (int k = 0; k < `NUM_RT_UOP; k++) begin
++            if (c_rt_pop[k])
++              next_canc[c_wind_rptr[k]] = 1'b0;
+           end
++          if (ctx_cancel_i[c]) begin
++            next_canc = next_canc | c_entry_valid_idx;
++          end
++          c_cancelled_flag <= next_canc;
++        end
+       end
+-  end
+-  
++
++      assign slice_cancel_active[c] = |(c_cancelled_flag & c_entry_valid_idx);
++      assign rob_empty_ctx[c]       = slice_empty[c];
++      assign rob_full_ctx[c]        = !slice_dp_ready[c][0] | c_epoch_reuse_blocked;
++      assign rob_entry_rob2rt[c]    = slice_rptr[c];
++
++      for (genvar i = 0; i < `ROB_DEPTH; i++) begin : gen_ff
++        assign c_rt_ff_tail_index[i] = c_res_mem[c_wind_rptr[i]].ff_tail_index;
++        assign c_is_ff[i]            = c_alluop_info[i].is_ff;
++        assign c_rt_ff_strobe[i]     = ~((`VLENB)'('1) << c_rt_ff_tail_index[i]);
++      end
++
++      for (genvar i = 0; i < `NUM_RT_UOP; i++) begin : gen_rob2rt
++        if (i == 0) begin : gen_0
++          assign slice_rd_valid[c][0] = c_uop_valid_rob2rt[0] &
++                                        (c_uop_done[c_wind_rptr[0]] | c_trap_flag[c_wind_rptr[0]]);
++        end else begin : gen_i
++          assign slice_rd_valid[c][i] = c_uop_valid_rob2rt[i] &
++                                        c_uop_done[c_wind_rptr[i]] &
++                                        slice_rd_valid[c][i-1] &
++                                        ~c_trap_flag[c_wind_rptr[i-1]];
++        end
++
++      `ifdef TB_SUPPORT
++        assign slice_rd_data[c][i].uop_pc           = c_uop_rob2rt[i].uop_pc;
++      `endif
++        assign slice_rd_data[c][i].rob_tag          = c_uop_rob2rt[i].rob_tag;
++        assign slice_rd_data[c][i].res_updating_end = c_uop_rob2rt[i].res_updating_end;
++        assign slice_rd_data[c][i].last_uop_valid   = c_uop_rob2rt[i].last_uop_valid;
++        assign slice_rd_data[c][i].w_valid          = c_res_mem[c_wind_rptr[i]].w_valid & c_uop_done[c_wind_rptr[i]];
++        assign slice_rd_data[c][i].w_index          = c_uop_rob2rt[i].w_index;
++        assign slice_rd_data[c][i].w_data           = c_res_mem[c_wind_rptr[i]].w_data;
++        assign slice_rd_data[c][i].w_type           = c_uop_rob2rt[i].w_type;
++        assign slice_rd_data[c][i].trap_flag        = c_trap_flag[c_wind_rptr[i]];
++        assign slice_rd_data[c][i].vector_csr       = c_uop_rob2rt[i].vector_csr;
++        assign slice_rd_data[c][i].vxsaturate       = c_res_mem[c_wind_rptr[i]].vsaturate;
++      `ifdef ZVE32F_ON
++        assign slice_rd_data[c][i].fpexp            = c_res_mem[c_wind_rptr[i]].fpexp;
++      `endif
++        assign slice_rd_data[c][i].cancelled        = c_cancelled_flag[c_wind_rptr[i]];
++        assign slice_rd_data[c][i].owner_id         = (`CN_OWNER_ID_WIDTH)'(c);
++
++        always_comb begin
++          for (int j = 0; j < `VLENB; j++) begin
++            slice_rd_data[c][i].vd_type[j] = (c_is_ff[i] && !c_rt_ff_strobe[i][j]) ? TAIL : c_uop_rob2rt[i].byte_type[j];
++          end
++        end
++      end
++
++      for (genvar i = 0; i < `ROB_DEPTH; i++) begin : gen_rob2dp
++      `ifdef TB_SUPPORT
++        assign slice_uop_rob2dp[c][i].uop_pc     = c_alluop_info[i].uop_pc;
++      `endif
++        assign slice_uop_rob2dp[c][i].valid      = c_entry_valid[i];
++        assign slice_uop_rob2dp[c][i].w_valid    = c_res_mem[c_wind_rptr[i]].w_valid & c_uop_done[c_wind_rptr[i]];
++        assign slice_uop_rob2dp[c][i].w_index    = c_alluop_info[i].w_index;
++        assign slice_uop_rob2dp[c][i].w_type     = c_alluop_info[i].w_type;
++        assign slice_uop_rob2dp[c][i].w_data     = c_res_mem[c_wind_rptr[i]].w_data;
++        assign slice_uop_rob2dp[c][i].vector_csr = c_alluop_info[i].vector_csr;
++        assign slice_uop_rob2dp[c][i].owner_id   = (`CN_OWNER_ID_WIDTH)'(c);
++
++        always_comb begin
++          for (int j = 0; j < `VLENB; j++) begin
++            slice_uop_rob2dp[c][i].byte_type[j] = (c_is_ff[i] && !c_rt_ff_strobe[i][j]) ? TAIL : c_alluop_info[i].byte_type[j];
++          end
++        end
++      end
++    end
++
++    assign rob_empty           = &slice_empty;
++    assign ctx_cancel_active_o = slice_cancel_active;
++    assign uop_ready_rob2dp    = (ctx_flush_o[dp_c] || ctx_cancel_i[dp_c] ||
++                                  slice_cancel_active[dp_c] || slice_epoch_reuse_blocked[dp_c])
++                                 ? '0 : slice_dp_ready[dp_c];
++    assign rob_entry_rob2dp    = slice_wptr[dp_c];
++    assign uop_rob2dp          = slice_uop_rob2dp[dp_c];
++
+ endmodule
+diff --git a/hdl/verilog/rvv/design/rvv_backend_vrf.sv b/hdl/verilog/rvv/design/rvv_backend_vrf.sv
+index 646c406..2c7346c 100755
+--- a/hdl/verilog/rvv/design/rvv_backend_vrf.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_vrf.sv
+@@ -3,122 +3,128 @@
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module rvv_backend_vrf(/*AUTOARG*/
+-  clk, 
+-  rst_n, 
+-  dp2vrf_rd_index, 
+-  vrf2dp_rd_data, 
+-  vrf2dp_v0_data, 
++module rvv_backend_vrf #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT
++) (
++  clk,
++  rst_n,
++  dp2vrf_rd_index,
++  dp2vrf_rd_owner,
++  vrf2dp_rd_data,
++  vrf2dp_v0_data,
+   pmt2vrf_rd_index,
++  pmt2vrf_rd_owner,
+   vrf2pmt_rd_data,
+-  rt2vrf_wr_valid, 
++  rt2vrf_wr_valid,
+   rt2vrf_wr_data
+ `ifdef RVVI_ON
+   ,vrf_data
+ `endif
+-);  
++);
+ // global signal
+-input   logic                   clk;
+-input   logic                   rst_n;
+-    
++input   logic                                         clk;
++input   logic                                         rst_n;
++
+ // Dispatch unit to VRF unit
+-// Vs_data would be return from VRF at the current cycle.
+ input   logic     [`NUM_DP_VRF-1:0][`REGIDX_WIDTH-1:0] dp2vrf_rd_index;
++input   logic                      [`CN_OWNER_ID_WIDTH-1:0] dp2vrf_rd_owner;
+ 
+ // VRF to Dispatch read data
+-output  logic     [`NUM_DP_VRF-1:0][`VLEN-1:0]  vrf2dp_rd_data;
+-output  logic                      [`VLEN-1:0]  vrf2dp_v0_data;
++output  logic     [`NUM_DP_VRF-1:0][`VLEN-1:0]        vrf2dp_rd_data;
++output  logic                      [`VLEN-1:0]        vrf2dp_v0_data;
+ 
+ // Permutation unit to VRF unit
+-input   logic     [`REGIDX_WIDTH-1:0]           pmt2vrf_rd_index;
++input   logic     [`REGIDX_WIDTH-1:0]                 pmt2vrf_rd_index;
++input   logic     [`CN_OWNER_ID_WIDTH-1:0]            pmt2vrf_rd_owner;
+ 
+ // VRF to Permutation read data
+-output  logic     [`VLEN-1:0]                   vrf2pmt_rd_data;
++output  logic     [`VLEN-1:0]                         vrf2pmt_rd_data;
+ 
+ // Write back to VRF
+-input   logic     [`NUM_RT_UOP-1:0]             rt2vrf_wr_valid;
+-input   RT2VRF_t  [`NUM_RT_UOP-1:0]             rt2vrf_wr_data;
++input   logic     [`NUM_RT_UOP-1:0]                   rt2vrf_wr_valid;
++input   RT2VRF_t  [`NUM_RT_UOP-1:0]                   rt2vrf_wr_data;
+ 
+ `ifdef RVVI_ON
+-// send VRF updating value to RVVI, corresponding to rt2vrf_wr_data;
+-output  logic     [`NUM_VRF-1:0][`VLEN-1:0] vrf_data;
++output  logic     [`NUM_VRF-1:0][`VLEN-1:0]           vrf_data;
+ `endif
+ 
+-//
+-// code start
+-//
+-logic [`NUM_RT_UOP-1:0]                           wr_valid;
+-logic [`NUM_RT_UOP-1:0][`REGIDX_WIDTH-1:0]        wr_addr;
+-logic [`NUM_RT_UOP-1:0][`VLEN-1:0]                wr_data;
+-logic [`NUM_RT_UOP-1:0][`VLENB-1:0]               wr_we;              // byte enable
+-logic [`NUM_RT_UOP-1:0][`VLEN-1:0]                wr_web;             // bit enable
+-logic [`NUM_RT_UOP-1:0][`NUM_VRF-1:0][`VLENB-1:0] vrf_wr_wen;
+-logic [`NUM_RT_UOP-1:0][`NUM_VRF-1:0][`VLEN-1:0]  vrf_wr_data;
+-logic [`NUM_VRF-1:0][`VLENB-1:0]                  vrf_wr_wen_full;
+-logic [`NUM_VRF-1:0][`VLEN-1:0]                   vrf_wr_data_full;
+-logic [`NUM_VRF-1:0][`VLEN-1:0]                   vrf_rd_data_full;   // full 32 VLEN data from VRF
+-
+-// RT2VRF data unpack
+-for (genvar j=0;j<`NUM_RT_UOP;j++) begin: GET_WT_DATA
++function automatic int owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++  owner_slot = ((CONTEXT_COUNT <= 1) || (32'(oid) >= CONTEXT_COUNT)) ? 0 : int'(oid);
++endfunction
++
++logic [`NUM_RT_UOP-1:0]                               wr_valid;
++logic [`NUM_RT_UOP-1:0][`REGIDX_WIDTH-1:0]            wr_addr;
++logic [`NUM_RT_UOP-1:0][`VLEN-1:0]                    wr_data;
++logic [`NUM_RT_UOP-1:0][`VLENB-1:0]                   wr_we;
++logic [`NUM_RT_UOP-1:0][`VLEN-1:0]                    wr_web;
++logic [`NUM_RT_UOP-1:0][`CN_OWNER_ID_WIDTH-1:0]       wr_owner;
++
++logic [CONTEXT_COUNT-1:0][`NUM_VRF-1:0][`VLEN-1:0]    vrf_rd_data_ctx;
++
++for (genvar j = 0; j < `NUM_RT_UOP; j++) begin : GET_WT_DATA
+   assign wr_valid[j] = rt2vrf_wr_valid[j];
+   assign wr_addr[j]  = rt2vrf_wr_data[j].rt_index;
+   assign wr_data[j]  = rt2vrf_wr_data[j].rt_data;
+   assign wr_we[j]    = rt2vrf_wr_data[j].rt_strobe;
+-  
+-  // generate write bit-enable
+-  for(genvar k=0;k<`VLENB;k++) begin: GET_WE_BIT
++  assign wr_owner[j] = rt2vrf_wr_data[j].owner_id;
++
++  for (genvar k = 0; k < `VLENB; k++) begin : GET_WE_BIT
+     assign wr_web[j][k*`BYTE_WIDTH +: `BYTE_WIDTH] = {`BYTE_WIDTH{wr_we[j][k]}};
+   end
++end
+ 
+-  // access VRF. Only write will update input
+-  always_comb begin
+-    vrf_wr_wen[j]  = 'b0;
+-    vrf_wr_data[j] = 'b0;
+-
+-    if(wr_valid[j]) begin
+-      vrf_wr_wen[j][wr_addr[j]] = wr_we[j];
+-      vrf_wr_data[j][wr_addr[j]] = wr_data[j]&wr_web[j];
++// Independent VRF register bank per Context (C042 W3-02)
++for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : gen_vrf_ctx
++  logic [`NUM_RT_UOP-1:0][`NUM_VRF-1:0][`VLENB-1:0] vrf_wr_wen;
++  logic [`NUM_RT_UOP-1:0][`NUM_VRF-1:0][`VLEN-1:0]  vrf_wr_data;
++  logic [`NUM_VRF-1:0][`VLENB-1:0]                  vrf_wr_wen_full;
++  logic [`NUM_VRF-1:0][`VLEN-1:0]                   vrf_wr_data_full;
++
++  for (genvar j = 0; j < `NUM_RT_UOP; j++) begin : gen_lane_wr
++    always_comb begin
++      vrf_wr_wen[j]  = 'b0;
++      vrf_wr_data[j] = 'b0;
++      if (wr_valid[j] && (owner_slot(wr_owner[j]) == c)) begin
++        vrf_wr_wen[j][wr_addr[j]]  = wr_we[j];
++        vrf_wr_data[j][wr_addr[j]] = wr_data[j] & wr_web[j];
++      end
+     end
+   end
+-end
+ 
+-// merge all retire data
+-always_comb begin
+-  vrf_wr_wen_full = 'b0;
+-  vrf_wr_data_full = 'b0;
+-
+-  for(int i=0; i<`NUM_VRF; i++) begin
+-    for(int h=0; h<`NUM_RT_UOP; h++) begin
+-      vrf_wr_wen_full[i] = vrf_wr_wen_full[i] | vrf_wr_wen[h][i];
+-      vrf_wr_data_full[i] = vrf_wr_data_full[i] | vrf_wr_data[h][i];
++  always_comb begin
++    vrf_wr_wen_full  = 'b0;
++    vrf_wr_data_full = 'b0;
++    for (int i = 0; i < `NUM_VRF; i++) begin
++      for (int h = 0; h < `NUM_RT_UOP; h++) begin
++        vrf_wr_wen_full[i]  = vrf_wr_wen_full[i]  | vrf_wr_wen[h][i];
++        vrf_wr_data_full[i] = vrf_wr_data_full[i] | vrf_wr_data[h][i];
++      end
+     end
+   end
+-end
+ 
+-//VRF core
+-rvv_backend_vrf_reg 
+-vrf_reg (
+-  //Outputs
+-  .vreg   (vrf_rd_data_full), 
+-  //Inputs
+-  .clk    (clk), 
+-  .rst_n  (rst_n),
+-  .wen    (vrf_wr_wen_full), 
+-  .wdata  (vrf_wr_data_full)
+-);
++  rvv_backend_vrf_reg vrf_reg (
++    .vreg   (vrf_rd_data_ctx[c]),
++    .clk    (clk),
++    .rst_n  (rst_n),
++    .wen    (vrf_wr_wen_full),
++    .wdata  (vrf_wr_data_full)
++  );
++end
+ 
+ `ifdef RVVI_ON
+-assign vrf_data = vrf_rd_data_full;
++wire [31:0] rvvi_bank = wr_valid[0] ? owner_slot(wr_owner[0]) : 0;
++assign vrf_data = vrf_rd_data_ctx[rvvi_bank];
+ `endif
+ 
+-// VRF2DP data pack
+-assign vrf2dp_v0_data = vrf_rd_data_full[0];
++wire [31:0] dp_bank  = owner_slot(dp2vrf_rd_owner);
++wire [31:0] pmt_bank = owner_slot(pmt2vrf_rd_owner);
++
++assign vrf2dp_v0_data = vrf_rd_data_ctx[dp_bank][0];
+ 
+-for (genvar j=0;j<`NUM_DP_VRF;j++) begin: GET_RD_DATA
+-  assign vrf2dp_rd_data[j] = vrf_rd_data_full[dp2vrf_rd_index[j]];
++for (genvar j = 0; j < `NUM_DP_VRF; j++) begin : GET_RD_DATA
++  assign vrf2dp_rd_data[j] = vrf_rd_data_ctx[dp_bank][dp2vrf_rd_index[j]];
+ end
+ 
+-// VRF2PMT data pack
+-assign vrf2pmt_rd_data = vrf_rd_data_full[pmt2vrf_rd_index];
++assign vrf2pmt_rd_data = vrf_rd_data_ctx[pmt_bank][pmt2vrf_rd_index];
+ 
+ endmodule
+diff --git a/hdl/verilog/rvv/inc/rvv_backend.svh b/hdl/verilog/rvv/inc/rvv_backend.svh
+index 42d568a..02003a4 100755
+--- a/hdl/verilog/rvv/inc/rvv_backend.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend.svh
+@@ -62,6 +62,7 @@ typedef struct packed {
+   logic of;   
+   logic uf;   
+   logic nx;   
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ } RVFEXP_t;
+ 
+ // The architectural configuration state of the RVV core.
+@@ -302,6 +303,7 @@ typedef struct packed {
+   logic   [$clog2(`EMUL_MAX)-1:0] seg_field_index;    
+   logic                           pshrob_valid;       
+   logic                           pshlsu_valid;
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ } UOP_QUEUE_t;    
+ 
+ // specify whether the current byte belongs to 'prestart' or 'body-inactive' or 'body-active' or 'tail'
+@@ -348,6 +350,8 @@ typedef struct packed {
+   logic                               first_uop_valid;     
+   logic                               last_uop_valid;
+   logic   [`UOP_INDEX_WIDTH_ALU-1:0]  uop_index;      
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } ALU_RS_t;    
+ 
+ // DIV reservation station struct
+@@ -369,6 +373,8 @@ typedef struct packed {
+   RVFRM                               frm;
+   logic   [`REGIDX_WIDTH-1:0]         vs1;              
+ `endif
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } DIV_RS_t; 
+ 
+ // DIV reservation station struct
+@@ -389,6 +395,8 @@ typedef struct packed {
+   RVFRM                               frm;
+   logic   [`REGIDX_WIDTH-1:0]         vs1;              
+ `endif
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } DIV_SUB_t;
+ 
+ // MUL and MAC reservation station struct
+@@ -409,6 +417,8 @@ typedef struct packed {
+   logic   [`VLEN-1:0]                 vs3_data;	
+   logic                               vs3_data_valid; 
+   logic                               uop_index;
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } MUL_RS_t;    
+ 
+ // PMT and RDT reservation station struct
+@@ -440,6 +450,8 @@ typedef struct packed {
+ `ifdef ZVE32F_ON
+   RVFRM                               frm;
+ `endif
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } PMT_RDT_RS_t;    
+ 
+ // LSU reservation station struct
+@@ -456,6 +468,7 @@ typedef struct packed {
+   logic                               v0_valid;
+   logic   [`VLENB-1:0]                v0_data;              // byte strobe signal for mask load/store. 
+                                                             // v0[i]=1 means vd/vs3[8*i +: 8] data is valid. 
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ } UOP_RVV2LSU_t;    
+ 
+  // FMA reservation station struct
+@@ -485,6 +498,8 @@ typedef struct packed {
+   logic          	                    rs1_data_valid;   
+   logic                               last_uop_valid;
+   logic   [`UOP_INDEX_WIDTH_ALU-1:0]  uop_index;      
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } FALU_RS_t;  
+ 
+ //
+@@ -502,6 +517,8 @@ typedef struct packed {
+ `ifdef ZVE32F_ON
+   RVFEXP_t  [`VLENB-1:0]              fpexp;
+ `endif
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } PU2ROB_t;  
+ 
+ // lsu uop info to remap rob_entry for UOP_LSU2RVV_t
+@@ -513,6 +530,8 @@ typedef struct packed {
+   logic   [`ROB_DEPTH_WIDTH-1:0]      rob_entry;
+   logic                               lsu_is_store;
+   logic	  [`REGIDX_WIDTH-1:0]         vregfile_write_addr;  
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } LSU_MAP_INFO_t; 
+ 
+ // LSU feedback to RVV
+@@ -563,6 +582,8 @@ typedef struct packed {
+   logic                               is_ff;
+   RVVConfigState                      vector_csr;         //Receive Vstart, vlen,... And need to update vcsr when trap
+   logic                               last_uop_valid;
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } DP2ROB_t;
+ 
+ // send ROB info to DP
+@@ -577,6 +598,7 @@ typedef struct packed {
+   logic   [`VLEN-1:0]                 w_data;             //when w_type=XRF, w_data[`XLEN-1:0] will store the scalar result
+   BYTE_TYPE_t                         byte_type;          //wr Byte mask
+   RVVConfigState                      vector_csr;         //Receive Vstart, vlen,... And need to update vcsr when trap
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ } ROB2DP_t;
+ 
+ typedef struct packed {
+@@ -597,6 +619,8 @@ typedef struct packed {
+ `ifdef ZVE32F_ON
+   RVFEXP_t  [`VLENB-1:0]              fpexp;
+ `endif
++  logic                               cancelled;
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ } ROB2RT_t;  
+ 
+ // the rob struct stored in ROB
+@@ -622,6 +646,7 @@ typedef struct packed {
+   logic   [`ROB_TAG_WIDTH-1:0]  rob_tag;
+   logic   [`REGIDX_WIDTH-1:0]   rt_index; 
+   logic   [`XLEN-1:0]           rt_data; 
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ }RT2RVS_t;
+ 
+ // write back to VRF
+@@ -632,6 +657,7 @@ typedef struct packed {
+   logic   [`REGIDX_WIDTH-1:0]   rt_index; 
+   logic   [`VLEN-1:0]           rt_data;
+   logic   [`VLENB-1:0]          rt_strobe; 
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
+ }RT2VRF_t;
+ 
+ // ZVT
+@@ -691,6 +717,8 @@ typedef struct packed {
+   logic                           first_uop_valid;
+   logic                           last_uop_valid;
+   logic   [$clog2(`EMUL_MAX)-1:0] uop_index; 
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } ZVT_RS_t;
+ 
+ typedef struct packed {
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_alu.svh b/hdl/verilog/rvv/inc/rvv_backend_alu.svh
+index 6edc36a..a45405e 100644
+--- a/hdl/verilog/rvv/inc/rvv_backend_alu.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_alu.svh
+@@ -45,6 +45,8 @@ typedef struct packed {
+   logic   [`VLENB-1:0]            src1_sgn;
+   logic                           last_uop_valid;
+   logic   [$clog2(`EMUL_MAX)-1:0] uop_index;          
++  logic   [`CN_OWNER_ID_WIDTH-1:0] owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } PIPE_DATA_t;
+ 
+ `endif // ALU_DEFINE_SVH
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_define.svh b/hdl/verilog/rvv/inc/rvv_backend_define.svh
+index d048b41..a11369a 100755
+--- a/hdl/verilog/rvv/inc/rvv_backend_define.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_define.svh
+@@ -134,6 +134,20 @@
+ // Opaque scalar instruction identity; never index the native ROB with this value.
+ // Matches Parameters.nativeRobTagBits, including Context and slot generations.
+ `define ROB_TAG_WIDTH           64
++// Frozen C019 cs1_c2 Context dimension (context_count=2, ctx_slot_bits=1).
++// Parameterized so cs1_c1 (1 Context) and cs1_c2 (2 Contexts) share the same RTL.
++`ifndef CN_CONTEXT_COUNT
++  `define CN_CONTEXT_COUNT      2
++`endif
++`ifndef CN_OWNER_ID_WIDTH
++  `define CN_OWNER_ID_WIDTH     ((`CN_CONTEXT_COUNT <= 1) ? 1 : $clog2(`CN_CONTEXT_COUNT))
++`endif
++// Per-Context monotonic flush generation tag (C042 directed-flush isolation):
++// prevents an already-accepted in-flight PU/LSU completion from aliasing a
++// reallocated ROB slot in the same Context after ctx_flush_i[c].
++`ifndef CN_FLUSH_GEN_WIDTH
++  `define CN_FLUSH_GEN_WIDTH    4
++`endif
+ 
+ `define NUM_RT_UOP              4
+ `define PC_WIDTH                32
+@@ -144,9 +158,9 @@
+ `ifdef ZVE32F_ON
+   `define LAST_UOP_VLD        1
+   `ifdef TB_SUPPORT
+-    `define FP_RDT_TAG_WIDTH  (`LAST_UOP_VLD+`PC_WIDTH+`ROB_DEPTH_WIDTH)
++    `define FP_RDT_TAG_WIDTH  (`CN_FLUSH_GEN_WIDTH+`CN_OWNER_ID_WIDTH+`LAST_UOP_VLD+`PC_WIDTH+`ROB_DEPTH_WIDTH)
+   `else
+-    `define FP_RDT_TAG_WIDTH  (`LAST_UOP_VLD+`ROB_DEPTH_WIDTH)
++    `define FP_RDT_TAG_WIDTH  (`CN_FLUSH_GEN_WIDTH+`CN_OWNER_ID_WIDTH+`LAST_UOP_VLD+`ROB_DEPTH_WIDTH)
+   `endif
+ `else
+   // Define FP variables even if not used
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_div.svh b/hdl/verilog/rvv/inc/rvv_backend_div.svh
+index 7f8ba28..06b9036 100755
+--- a/hdl/verilog/rvv/inc/rvv_backend_div.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_div.svh
+@@ -9,6 +9,8 @@ typedef struct packed {
+   logic   [`FUNCT3_WIDTH-1:0]     uop_funct3;
+   logic   [`ROB_DEPTH_WIDTH-1:0]  rob_entry;
+   EEW_e                           vs2_eew;
++  logic   [`CN_OWNER_ID_WIDTH-1:0] owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } DIV_RES_t;
+ 
+ `ifdef ZVE32F_ON
+@@ -17,6 +19,8 @@ typedef struct packed {
+   logic   [`PC_WIDTH-1:0]         uop_pc;
+ `endif
+   logic   [`ROB_DEPTH_WIDTH-1:0]  rob_entry;
++  logic   [`CN_OWNER_ID_WIDTH-1:0] owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } FDIV_RES_t;
+ `endif
+ 
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_falu.svh b/hdl/verilog/rvv/inc/rvv_backend_falu.svh
+index 13ec5d0..249228b 100644
+--- a/hdl/verilog/rvv/inc/rvv_backend_falu.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_falu.svh
+@@ -22,6 +22,8 @@ typedef struct packed {
+   logic                               src3_valid; 
+   logic                               last_uop_valid;
+   logic   [`UOP_INDEX_WIDTH_ALU-1:0]  uop_index;      
++  logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
++  logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
+ } FMA_SUB_t;
+ 
+ // Tag struct
+@@ -30,6 +32,8 @@ typedef struct packed {
+   logic     [`PC_WIDTH-1:0]           uop_pc;
+ `endif
+   logic     [`ROB_DEPTH_WIDTH-1:0]    rob_entry;
++  logic     [`CN_OWNER_ID_WIDTH-1:0]  owner_id;
++  logic     [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } TAG_t;
+ 
+ typedef struct packed {
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_pmtrdt.svh b/hdl/verilog/rvv/inc/rvv_backend_pmtrdt.svh
+index f5ee367..bbc6098 100644
+--- a/hdl/verilog/rvv/inc/rvv_backend_pmtrdt.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_pmtrdt.svh
+@@ -18,6 +18,8 @@ typedef struct packed {
+   EEW_e                         vs2_eew;
+   logic                         first_uop_valid;
+   logic                         last_uop_valid;
++  logic [`CN_OWNER_ID_WIDTH-1:0] owner_id;
++  logic [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } RDT_ALU_t;
+ 
+ typedef struct packed {
+@@ -33,6 +35,8 @@ typedef struct packed {
+   logic [`ROB_DEPTH_WIDTH-1:0]  rob_entry;
+   EEW_e                         vs2_eew;
+   logic [`XLEN-1:0]             rs1_data;
++  logic [`CN_OWNER_ID_WIDTH-1:0] owner_id;
++  logic [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
+ } PMT_CTRL_t;
+ 
+ typedef struct packed {

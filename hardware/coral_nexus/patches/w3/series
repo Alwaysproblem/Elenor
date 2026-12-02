@@ -1,0 +1,157 @@
+# W3 (RVV / VME) Patch Series & Shared Mutable-State Disposition Registry
+#
+# Master patch application order lives in `hardware/coral_nexus/patches/series`
+# (consumed by `scripts/lib/sources_tool.py`). This file records the W3-owned
+# patch inventory, exact upstream `file:lines` intervals, and the complete
+# W3-02 (C042) mutable-state audit for `rvv_backend.sv` and its sub-modules.
+#
+# Frozen C019 target parameters (`configs/cs1_c2.yaml`):
+#   context_count = 2, ctx_slot_bits = 1 (CN_CONTEXT_COUNT=2, CN_OWNER_ID_WIDTH=1)
+#   retirement_buffer_entries = 16, vme_instances = 1
+#
+# ============================================================================
+# W3-02 (C042) Shared Mutable State Audit (`hdl/verilog/rvv/`)
+# Dispositions:
+#   [复刻]             Per-Context replicated state
+#   [分片]             Per-Context partitioned / sliced state
+#   [共享+owner换绑]   Shared queue/datapath carrying explicit `owner_id` with
+#                      directed per-owner purge or owner-qualified routing
+#   [全局fail-stop保留] Shared pipeline state reset only on global fail-stop;
+#                      in-flight accepted ops finish and isolate at owner ROB
+#   [删除]             Removed global single-Context state
+# ============================================================================
+#
+#  1. `rvv_backend.sv:393-421`   `u_command_queue` (multi_fifo, RVVCmd, DEPTH=8)
+#     -> [共享+owner换绑] Replace with `multi_fifo_owner` carrying owner from
+#        `RVVCmd.rob_tag[CN_OWNER_ID_WIDTH-1:0]`; directed `ctx_flush_i`/`ctx_cancel_i`
+#        purges only initiator entries in-order without disturbing peer entries.
+#
+#  2. `rvv_backend.sv:448-476`   `u_legal_command_queue` (multi_fifo, LCMD_t, DEPTH=8)
+#     -> [共享+owner换绑] Replace with `multi_fifo_owner`; directed flush/cancel
+#        purges only initiator entries in-order while preserving peer commands.
+#
+#  3. `rvv_backend_decode_ctrl.sv:681-693` `uop_index_cdffr` (`uop_index_remain`)
+#     -> [共享+owner换绑] Cleared on global fail-stop OR when current LCQ head
+#        instruction owner matches `ctx_flush_i | ctx_cancel_i`; DE2 gates lane 1
+#        when `lcmd[1]` belongs to a different owner than `lcmd[0]`.
+#
+#  4. `rvv_backend.sv:495-522`   `u_uop_queue` (multi_fifo, UOP_QUEUE_t, DEPTH=16)
+#     -> [分片] Per-Context `u_uop_queue[CONTEXT_COUNT]` with eligible-head RR
+#        dispatch arbitration (`dp_ctx`). Prevents a stalled Context (ROB full or
+#        local RAW wait) from HOL-blocking peer Context dispatch. Directed
+#        flush/cancel clears only `u_uop_queue[c]`.
+#
+#  5. `rvv_backend.sv:604-632`   `u_alu_rs` (multi_fifo, ALU_RS_t, DEPTH=4/8)
+#     -> [共享+owner换绑] `ALU_RS_t` appends `owner_id`; cleared only on global
+#        fail-stop (`trap_flush_global`), never on single-Context cancel/flush so
+#        peer ops and accepted in-flight obligations remain intact.
+#
+#  6. `rvv_backend.sv:640-668`   `u_pmtrdt_rs` (multi_fifo, PMT_RDT_RS_t, DEPTH=8/4)
+#     -> [共享+owner换绑] `PMT_RDT_RS_t` appends `owner_id`; PMT VRF read port
+#        and ROB-head (`rob_rptr`) compare select the uop's own Context bank/slice.
+#
+#  7. `rvv_backend.sv:676-704`   `u_mul_rs` (multi_fifo, MUL_RS_t, DEPTH=4/8)
+#     -> [共享+owner换绑] `MUL_RS_t` appends `owner_id`; propagated through
+#        `u_mulmac` into `PU2ROB_t.owner_id`. Global fail-stop clear only.
+#
+#  8. `rvv_backend.sv:712-740`   `u_div_rs` (multi_fifo, DIV_RS_t, DEPTH=4)
+#     -> [共享+owner换绑] `DIV_RS_t`/`DIV_SUB_t` append `owner_id`; propagated
+#        through `u_div` (`div_unit`/`fdiv_unit`/`fdiv_wrapper`) to `PU2ROB_t`.
+#
+#  9. `rvv_backend.sv:749-777`   `u_falu_rs` (multi_fifo, FALU_RS_t, DEPTH=4/8)
+#     -> [共享+owner换绑] `FALU_RS_t` appends `owner_id`; propagated through
+#        `u_falu` (`TAG_t` / `FCMP_TAG_t` / `FCVT_TAG_t`) into `PU2ROB_t` and
+#        `RVFEXP_t.owner_id`. Global fail-stop clear only.
+#
+# 10. `rvv_backend.sv:782-810`   `u_zvt_rs` (multi_fifo, ZVT_RS_t, DEPTH=8)
+#     -> [共享+owner换绑] `ZVT_RS_t` appends `owner_id`; propagated by `zvt_ctrl`
+#        to `res_vme2rvv` (`PU2ROB_t.owner_id`) and by `zvt_pe_block` to
+#        `fpexp` (`RVFEXP_t.owner_id`). Numeric FP lanes untouched.
+#
+# 11. `rvv_backend.sv:826-854`   `u_lsu_rs` (multi_fifo, UOP_RVV2LSU_t, DEPTH=4)
+#     -> [共享+owner换绑] `UOP_RVV2LSU_t` appends `owner_id`; accepted in-flight
+#        LSU ops are never dropped on single-Context directed flush/cancel.
+#
+# 12. `rvv_backend.sv:868-896`   `u_lsu_map_info` (multi_fifo, LSU_MAP_INFO_t, DEPTH=8)
+#     -> [共享+owner换绑] `LSU_MAP_INFO_t` appends `owner_id`; `u_lsu_remap`
+#        stamps `PU2ROB_t.owner_id` and directed `trap_owner_rmp2rob`.
+#
+# 13. `rvv_backend.sv:939-967`   `u_lsu_res` (multi_fifo, UOP_LSU_t, DEPTH=8)
+#     -> [共享+owner换绑] Matched with `u_lsu_map_info.owner_id`; global
+#        fail-stop clear only so accepted memory responses complete or isolate.
+#
+# 14. `rvv_backend.sv:1156-1187` `gen_res_ff[*].u_res_ff` (multi_fifo, PU2ROB_t, DEPTH=2)
+#     -> [共享+owner换绑] Carries `PU2ROB_t.owner_id` through `u_arb` to owning
+#        ROB slice; global fail-stop clear only.
+#
+# 15. `rvv_backend.sv:1220-1255`, `rvv_backend_rob.sv:119-275`
+#     `u_rob` (`u_uop`, `u_uop_valid`, `res_mem`, `uop_done`, `trap_flag`)
+#     -> [分片] Per-Context ROB slices `c = 0..CONTEXT_COUNT-1` with independent
+#        `u_uop`, `u_uop_valid`, `res_mem`, `uop_done`, `trap_flag`, `cancelled`,
+#        `uop_wptr`, `uop_rptr`, `rob_empty`. PU writebacks route by
+#        `PU2ROB_t.owner_id`; RR retire arbitration skips stalled slices (no HOL);
+#        directed flush/cancel marks only slice `c` entries `cancelled` so
+#        accepted in-flight completions drain silently without VRF/flags leak.
+#
+# 16. `rvv_backend.sv:1316-1336`, `rvv_backend_vrf.sv:99-123`
+#     `u_vrf` (`rvv_backend_vrf_reg`, 32 x VLEN)
+#     -> [复刻] `CONTEXT_COUNT` isolated VRF banks; dispatch/PMT reads select
+#        owner bank; retire writes update only `RT2VRF_t.owner_id` bank.
+#
+# 17. `rvv_backend.sv:1258-1301`, `rvv_backend_retire.sv`, `rvv_backend_retire_waw.sv`
+#     `u_retire` (VRF WAW merge, XRF/FRF/VRF writeback, `cn_flags_*_o`)
+#     -> [共享+owner换绑] `ROB2RT_t`/`RT2VRF_t`/`RT2RVS_t` carry `owner_id` and
+#        `cancelled`; WAW check qualifies by owner; cancelled ROB entries suppress
+#        VRF/XRF/FRF writes and flag deltas; `cn_flags_*_o` keeps per-lane
+#        owner/tag deltas unmerged for C027 ordered retirement.
+#
+# 18. `rvv_backend.sv:970-1090` Shared PU pipelines (`u_alu`, `u_pmtrdt`,
+#     `u_mulmac`, `u_div`, `u_falu`, `vme`)
+#     -> [全局fail-stop保留] Shared datapaths propagate `owner_id` to `PU2ROB_t`
+#        without modifying FP/VME numerical arithmetic; only global fail-stop
+#        asserts PU `trap_flush_rvv` (`flush`), never per-Context cancel/flush.
+#
+# 19. `RvvFrontEnd.sv:135-248` (`config_state_q`, `valid_inst_q`, `inst_q`)
+#     -> [复刻 + 共享+owner换绑] `config_state_q[CONTEXT_COUNT]` replicated by
+#        C027 (`0403`); C042 adds per-Context `ctx_flush_i` to purge only
+#        initiator slots in `valid_inst_q` without touching peer slots.
+#
+# ============================================================================
+# W3 Patch Entries (applied in master `patches/series` order)
+# ============================================================================
+#
+# [C027] Per-lane native flags/vxsat delta export (replaces global aggregate):
+#   hdl/verilog/rvv/inc/rvv_backend.svh:697-755
+#   hdl/verilog/rvv/design/rvv_backend.sv:55-165,342-355,1078-1088,1270-1305
+#   hdl/verilog/rvv/design/rvv_backend_retire.sv:18-260
+#   hdl/verilog/rvv/design/Zvt/{zvt,zvt_pe_array,zvt_pe_block}.sv
+coralnpu:w3/0402-native-flags.patch
+#
+# [C027] Per-Context frontend working config snapshot & immutable cfg deltas:
+#   hdl/verilog/rvv/design/RvvFrontEnd.sv:13-1077
+coralnpu:w3/0403-native-config-snapshot.patch
+#
+# [C027] Opaque 64-bit ROB_TAG_WIDTH parent identity across RvvCore:
+#   hdl/chisel/src/coralnpu/rvv/{RvvCore,RvvInterface,RvvDecode}.scala
+#   hdl/verilog/rvv/design/RvvCore.sv:15-380
+#   hdl/verilog/rvv/inc/rvv_backend_define.svh:131-140
+coralnpu:w3/0404-native-parent-identity.patch
+#
+# [C042 / W3-02] Multi-Context VRF isolation, owner-tagged shared queues/RS,
+#   per-Context UQ & ROB slices (non-HOL), directed flush/cancel, and
+#   `owner_id` tail fields on `ZVT_RS_t`/`PU2ROB_t`/`RVFEXP_t`:
+#   hdl/verilog/rvv/inc/rvv_backend_define.svh:133-160 (CN_CONTEXT_COUNT/CN_OWNER_ID_WIDTH/CN_FLUSH_GEN_WIDTH default 4 overridable via -DCN_FLUSH_GEN_WIDTH, FP_RDT_TAG_WIDTH)
+#   hdl/verilog/rvv/inc/rvv_backend.svh:58-705 (owner_id + flush_gen on RVFEXP_t/UOP_QUEUE_t/*_RS_t/LSU_MAP_INFO_t/PU2ROB_t/DP2ROB_t/ROB2DP_t/ROB2RT_t/RT2VRF_t/RT2RVS_t/ZVT_RS_t + cancelled on ROB2RT_t)
+#   hdl/verilog/rvv/inc/rvv_backend_{alu,div,falu,pmtrdt}.svh (owner_id + flush_gen in PU internal pipeline tags)
+#   hdl/verilog/rvv/common/multi_fifo.sv:366+ (add multi_fifo_owner with selective per-owner clear, has_rob_in, and exact cleared_rob_count per owner)
+#   hdl/verilog/rvv/design/RvvFrontEnd.sv:56-250,860-990 (per-Context ctx_flush_i slot purge)
+#   hdl/verilog/rvv/design/rvv_backend_decode*.sv (propagate owner_id to UOP_QUEUE_t / de2rt_data; owner-qualified DE2 flush)
+#   hdl/verilog/rvv/design/rvv_backend_dispatch.sv (propagate owner_id + per-Context flush_gen to RS/LSU/ROB)
+#   hdl/verilog/rvv/design/rvv_backend_{alu*,mul*,mac*,div*,fdiv*,falu*,freduction,pmtrdt*,lsu_remap}.sv (propagate owner_id + flush_gen to PU2ROB_t/RVFEXP_t/trap_{owner,gen}_rmp2rob; owner-indexed PMT VRF/rob_rptr)
+#   hdl/verilog/rvv/design/Zvt/{zvt_ctrl,zvt_pe_block}.sv (propagate owner_id + flush_gen to resVme2rvv and zvt fpexp; numeric lanes untouched)
+#   hdl/verilog/rvv/design/rvv_backend_rob.sv (per-Context ROB slices, full-identity {owner_id, rob_entry, flush_gen} WB/trap matching, exact per-owner per-epoch c_epoch_inflight ledger + c_epoch_reuse_blocked wrap-around quiesce guard blocking only initiator Context on epoch rollover until stale obligations drain, RR retire, cancelled drain isolation)
+#   hdl/verilog/rvv/design/rvv_backend_retire.sv (owner-qualified VRF writes, cancelled write/flags suppression, unmerged 5-bit owner fflags)
+#   hdl/verilog/rvv/design/rvv_backend_vrf.sv (CONTEXT_COUNT isolated VRF banks)
+#   hdl/verilog/rvv/design/rvv_backend.sv (per-Context CQ/LCQ/UQ, multi_fifo_owner shared RSs with directed clear_owner + rs_cleared_rob_cnt sum to ROB, non-HOL RR dispatch arbiter, sliced ROB + flush_gen + epoch quiesce guard, isolated VRF, directed ctx_flush_i/ctx_cancel_i)
+#   hdl/verilog/rvv/design/RvvCore.sv & hdl/chisel/src/coralnpu/rvv/RvvCore.scala (pass CONTEXT_COUNT & ctx_flush/ctx_cancel into rvv_backend)
+coralnpu:w3/0201-rvv-owner-context.patch

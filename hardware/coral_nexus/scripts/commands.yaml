@@ -140,6 +140,9 @@ commands:
           - hardware/coral_nexus/verification/unit/w2/test_w2_c041_launch.py
           - pipeline_validator/tests/test_native_retire_head.py
           - pipeline_validator/tests/test_native_store_completion.py
+      w3:
+        tests:
+          - hardware/coral_nexus/verification/unit/w3/test_w3_c042.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

@@ -217,6 +217,7 @@ def native_capture(seal: Path, *, accepted: tuple[str, ...] = ("PASS",)) -> tupl
   # stands in for it, whatever the aggregate's own label says.
   manifest, report = sealed(seal.with_name("manifest.json"), accepted=accepted, expected_schema=CASE_SEAL)
   require(report.get("scope") == "native_execution_capture", "not a native execution capture")
+  digest(seal.parent / "trace/evidence.json")
   verify_trace_link(seal.parent, report)
   for name, pin in terminal_state_pins(manifest, report).items():
     require(pin == digest(seal.parent / name), f"terminal sidecar digest mismatch: {name}")
@@ -495,7 +496,17 @@ def _w7(directory: Path) -> dict:
   """Replay C1/C2/C3 from the archived bytes: healthy only when every checker passes."""
   from checkers.runner import check_archive
 
-  replay = check_archive(directory / "trace")
+  trace_dir = directory / "trace"
+  evidence = read(trace_dir / "evidence.json")
+  files = evidence.get("files")
+  if isinstance(files, dict):
+    for name in sorted(files):
+      member = trace_dir / name
+      if not member.is_file():
+        raise Missing(f"missing W7 trace artifact: {member}")
+  replay = check_archive(trace_dir)
+  if replay["t_verdict"] == "BLOCKED":
+    raise Missing(f"W7 C1-C3 blocked: {replay.get('blocked_by')}")
   require(
     replay["g2_pass"]
     and replay["t_verdict"] == "PASS"
@@ -2324,12 +2335,40 @@ def mutations(path: Path, c2_manifest: Path) -> dict:
       "native positive and negative runs are not matched",
     )
     if name == "independent_retire":
+      if not isinstance(row.get("oracle"), dict) or not isinstance(row.get("launch_spec"), dict):
+        raise Missing(
+          f"{name}: an independent-retire negative needs its own oracle and launch_spec references"
+        )
+      oracle = read(resolve_ref(path.parent, row["oracle"]))
+      spec_path = resolve_ref(path.parent, row["launch_spec"], within=directory)
+      verify_oracle_links(directory, spec_path, oracle)
+      expected_owners = {
+        f"ctx{p['ctx_slot']}_gen{p['ctx_generation']}": "PASS"
+        for p in specs[case_name].get("expect", {}).get("per_owner", [])
+      }
+      require(
+        oracle["schema"] == "cn_native_oracle_report/v1"
+        and oracle["verdict"] == "PASS"
+        and oracle["exit_code"] == 0
+        and not oracle["diffs"]
+        and not oracle["blocked"]
+        and (
+          not expected_owners
+          or {o["owner"]["owner"]: o["status"] for o in oracle.get("owners", [])} == expected_owners
+        ),
+        f"{name}: retirement coupling proof requires a passing negative Spike oracle",
+      )
+      _w7(directory)
       control, expected = head_witness(green_dir, specs[case_name])
       witness, _ = head_witness(directory, specs[case_name])
       require(
         control == green.get("retire_head")
         and witness == recorded.get("retire_head")
         and control["peer_retire_count"] == expected > 0
+        and recorded["credit_ok"]
+        and recorded["message_seq_complete"]
+        and recorded["unclosed"] == []
+        and recorded["bp_status"]["0"]["fatal_code"] == 0
         and recorded["golden"]["bytes_equal"]
         and recorded["retire_records"]["count"] == green["retire_records"]["count"]
         and all(

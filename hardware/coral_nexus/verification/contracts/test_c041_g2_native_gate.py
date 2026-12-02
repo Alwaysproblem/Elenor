@@ -979,3 +979,329 @@ def test_timing_negative_credit_needs_the_intact_committed_control(
   else:
     with pytest.raises(ValueError, match=expected):
       gate.mutations(proof, baseline)
+
+
+def _t09_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+  scenario = tmp_path / "scenarios/nativescalar_c2.yaml"
+  scenario.parent.mkdir(exist_ok=True)
+  patch = gate.H / "patches/w2/mutants/0501-retire-coupled-to-stalled-peer.patch"
+  scenario.write_text(
+    json.dumps(
+      {
+        "name": "nativescalar_c2",
+        "target": "cs1_c2",
+        "release_scenario": TIMING_RELEASE,
+        "release": {
+          "package_hash": {"A": "1" * 64, "B": "2" * 64},
+          "image_sha256": {"A": "3" * 64, "B": "4" * 64},
+        },
+        "cases": [
+          {
+            "name": "held",
+            "kernel_mlir": TIMING_KERNEL,
+            "seed": 41024,
+            "owners": [{"ctx_slot": 0, "slot": "A"}, {"ctx_slot": 1, "slot": "B"}],
+            "expect": {
+              "per_owner": [
+                {"ctx_slot": 0, "ctx_generation": 0, "retire_records": 1},
+                {"ctx_slot": 1, "ctx_generation": 0, "retire_records": 1},
+              ]
+            },
+            "inject": {"hold_scalar_load_cycles": 4},
+            "witness": {"t_ids": ["T-09"], "detects_mutants": [patch.name]},
+          }
+        ],
+      }
+    )
+  )
+  monkeypatch.setattr(gate, "W2", tmp_path)
+  return scenario, patch
+
+
+def _t09_attempt(
+  path: Path,
+  scenario: Path,
+  *,
+  coupled: bool = False,
+  library_sha: str = "a" * 64,
+  corrupt_w7: bool = False,
+  peer_edge_offset: int = 0,
+) -> Path:
+  """One sealed two-Context T-09 held-head capture with real issue_raw, retirements, trace and oracle."""
+  from checkers.runner import MUTANTS, mutate_archive
+  from pipeline_validator.cosim.abi import NativeRetirement
+  from pipeline_validator.cosim.native_retire_head import check_retire_head
+
+  path.mkdir(parents=True)
+  pins = _terminal_state(path, {0: 1, 1: 2})
+  if corrupt_w7:
+    healthy = path / "_healthy_trace"
+    scalar_run(healthy, backend="rtl")
+    mutated = path / "_mutated_trace"
+    mutate_archive(healthy, mutated)
+    seq_gap = next(m for m in MUTANTS if m.id == "seq_gap")
+    shutil.copytree(mutated / seq_gap.id, path / "trace")
+    shutil.rmtree(healthy)
+    shutil.rmtree(mutated)
+  else:
+    scalar_run(path / "trace", backend="rtl")
+  evidence_path = path / "trace/evidence.json"
+
+  lw_x5 = 0x00052283  # lw x5, 0(a0)
+  addi_x5 = 0x00728293  # addi x5, x5, 7
+  key = 2 << 8  # ctx=0, gen=0, op_seq=2, subop=0
+  issue_rows: list[dict[str, Any]] = [
+    {"schema": "cn_probe_issue/v1", "tile": 0},
+    {"event": "scalar_load_accepted", "edge": 100, "key": key, "pc": 8},
+    {
+      "event": "scalar_head_hold",
+      "edge": 110,
+      "stage": 1,
+      "head_live": 1,
+      "head_key": key,
+      "head_pc": 8,
+      "rsp_key": key,
+      "rsp_pc": 8,
+      "inst": lw_x5,
+      "data": 1,
+    },
+    *[
+      {
+        "event": "scalar_head_hold",
+        "edge": edge,
+        "stage": 2,
+        "head_live": 1,
+        "head_key": key,
+        "head_pc": 8,
+        "rsp_key": key,
+        "rsp_pc": 8,
+        "inst": lw_x5,
+        "data": 1,
+      }
+      for edge in (111, 112, 113)
+    ],
+    {
+      "event": "scalar_head_hold",
+      "edge": 114,
+      "stage": 6,
+      "head_live": 1,
+      "head_key": key,
+      "head_pc": 8,
+      "rsp_key": key,
+      "rsp_pc": 8,
+      "inst": lw_x5,
+      "data": 1,
+    },
+  ]
+  issue_rows.append({"event": "end", "records": len(issue_rows) + 1, "complete": True})
+  issue_path = path / "rtl/issue_raw.jsonl"
+  issue_path.write_text("".join(json.dumps(r) + "\n" for r in issue_rows))
+
+  peer_edge = (115 + peer_edge_offset) if coupled else 112
+  retire_rows: list[dict[str, Any]] = [
+    {
+      "tile": 0,
+      "lane": 0,
+      "edge_ordinal": peer_edge,
+      "words": [1, 0, 0, 0, 0x1000, addi_x5, 5, 2, *([0] * 8)],
+    },
+  ]
+  retire_rows.sort(key=lambda r: r["edge_ordinal"])
+  retire_path = path / "retirements.jsonl"
+  retire_path.write_text("".join(json.dumps(r) + "\n" for r in retire_rows))
+  lanes = [
+    (r["tile"], NativeRetirement(r["lane"], r["edge_ordinal"], tuple(r["words"]))) for r in retire_rows
+  ]
+  retire_head = check_retire_head(issue_path, 4, lanes)
+
+  manifest: dict[str, Any] = {
+    "scenario": {"name": "nativescalar_c2", "case": "held", "sha256": gate.digest(scenario)},
+    "config": {"target": "cs1_c2", "sha256": gate.digest(gate.H / "configs/cs1_c2.yaml")},
+    "kernel_mlir": {"sha256": gate.digest(gate.ROOT / TIMING_KERNEL)},
+    "release_scenario": {"sha256": gate.digest(gate.ROOT / TIMING_RELEASE)},
+    "packages": {
+      "A": {"package_hash": "1" * 64, "image_sha256": "3" * 64},
+      "B": {"package_hash": "2" * 64, "image_sha256": "4" * 64},
+    },
+    "machine": {"backend": "rtl", "context_count": 2, "num_tiles": 1, "rtl_tile_mask": 1},
+    "library": {"sha256": library_sha},
+    "owners": [
+      {
+        "tile": 0,
+        "ctx_slot": c,
+        "ctx_generation": 0,
+        "slot": "A" if c == 0 else "B",
+        "observed_l2": {},
+        "output": {"base_iova": 0x200000 + c * 64, "length": 4},
+      }
+      for c in (0, 1)
+    ],
+    "seed": 41024,
+  }
+  (path / "manifest.json").write_text(json.dumps(manifest))
+  report = {
+    "scope": "native_execution_capture",
+    "verdict": "FAIL" if coupled else "PASS",
+    "failures": (
+      ["T09: peer did not retire its stream while the same scalar ROB head was held"] if coupled else []
+    ),
+    "credit_ok": True,
+    "message_seq_complete": True,
+    "unclosed": [],
+    "golden": {"bytes_equal": True},
+    "bp_status": {"0": {"fatal_code": 0}},
+    "max_simultaneous_accepted": 2,
+    "trace_evidence_sha256": gate.digest(evidence_path),
+    "retire_records": {"count": len(retire_rows), "sha256": gate.digest(retire_path)},
+    "terminal_state_sha256": pins,
+    "retire_head": retire_head,
+  }
+  (path / "report.json").write_text(json.dumps(report))
+  (path / "run_end.json").write_text(
+    json.dumps({"schema": "cn_cosim_run_end/v1", "controlled_completion": True})
+  )
+  (path / "oracle-launch.json").write_text(json.dumps({"run": {"dir": str(path)}}))
+  (path / "oracle.json").write_text(
+    json.dumps(
+      {
+        "schema": "cn_native_oracle_report/v1",
+        "exit_code": 0,
+        "verdict": "PASS",
+        "blocked": [],
+        "diffs": [],
+        "owners": [
+          {"owner": {"owner": "ctx0_gen0"}, "status": "PASS"},
+          {"owner": {"owner": "ctx1_gen0"}, "status": "PASS"},
+        ],
+        "launch_spec": {"sha256": gate.digest(path / "oracle-launch.json")},
+        "run": {},
+      }
+    )
+  )
+  _seal(path, report)
+  return path
+
+
+@pytest.mark.parametrize(
+  "variant, outcome, match",
+  [
+    ("killed", "KILLED", ""),
+    ("survived", "SURVIVED", ""),
+    ("missing_oracle_ref", "BLOCKED", "needs its own oracle and launch_spec"),
+    ("missing_launch_spec_ref", "BLOCKED", "needs its own oracle and launch_spec"),
+    ("missing_oracle_file", "BLOCKED", "missing artifact"),
+    ("missing_w7_evidence", "BLOCKED", "missing artifact"),
+    ("missing_w7_member", "BLOCKED", "missing W7 trace artifact"),
+    ("foreign_oracle", "FAIL", "oracle run_end"),
+    ("oracle_fail", "FAIL", "passing negative Spike oracle"),
+    ("oracle_owner_fail", "FAIL", "passing negative Spike oracle"),
+    ("tampered_w7_member", "FAIL", "W7 C1-C3 recheck"),
+    ("w7_fail", "FAIL", "W7 C1-C3 recheck"),
+  ],
+)
+def test_t09_independent_retire_requires_collateral_oracle_and_w7(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str, outcome: str, match: str
+) -> None:
+  from checkers.runner import mutate_archive
+
+  scenario, patch = _t09_scenario(tmp_path, monkeypatch)
+  green = _t09_attempt(tmp_path / "positive/held", scenario, coupled=False)
+  _graded(green)
+  baseline = _publish_plan(green, scenario, variant="PN")
+  lib = _mutant_library(tmp_path)
+  negative = _t09_attempt(
+    tmp_path / "negative/held",
+    scenario,
+    coupled=(variant != "survived"),
+    library_sha=lib,
+    corrupt_w7=(variant == "w7_fail"),
+  )
+  if variant == "oracle_fail":
+    _edit_oracle(negative, verdict="FAIL", exit_code=1, diffs=[{"kind": "RECORD_FIELD_MISMATCH"}])
+  elif variant == "oracle_owner_fail":
+    doc = json.loads((negative / "oracle.json").read_bytes())
+    doc["owners"][1]["status"] = "FAIL"
+    (negative / "oracle.json").write_text(json.dumps(doc))
+  oracle_source = (
+    _t09_attempt(tmp_path / "other/held", scenario, coupled=True, library_sha=lib, peer_edge_offset=1)
+    if variant == "foreign_oracle"
+    else negative
+  )
+  shutil.copyfile(oracle_source / "oracle.json", negative / "graded-negative.json")
+  shutil.copyfile(oracle_source / "oracle-launch.json", negative / "selected-spec.json")
+
+  defects = tmp_path / "defects"
+  mutate_archive(green / "trace", defects)
+  build = tmp_path / "build_meta.json"
+  build.write_text(
+    json.dumps(
+      {
+        "target": "cs1_c2",
+        "library_sha256": lib,
+        "mutation": {"name": patch.stem, "sha256": gate.digest(patch)},
+      }
+    )
+  )
+  row: dict[str, Any] = {
+    "name": "independent_retire",
+    "case": "held",
+    "run_end": _ref(negative / "run_end.json"),
+    "build_meta": _ref(build),
+    "patch": _ref(patch),
+    "library": _ref(tmp_path / "mutant.so"),
+    "oracle": _ref(negative / "graded-negative.json"),
+    "launch_spec": _ref(negative / "selected-spec.json"),
+  }
+  if variant == "missing_oracle_ref":
+    del row["oracle"]
+  elif variant == "missing_launch_spec_ref":
+    del row["launch_spec"]
+  elif variant == "missing_oracle_file":
+    (negative / "graded-negative.json").unlink()
+  elif variant == "missing_w7_evidence":
+    (negative / "trace/evidence.json").unlink()
+  elif variant == "missing_w7_member":
+    (negative / "trace/window.json").unlink()
+  elif variant == "tampered_w7_member":
+    (negative / "trace/window.json").write_text("{}\n")
+  proof = tmp_path / "proof.json"
+  proof.write_text(
+    json.dumps(
+      {
+        "schema": "cn_g2_mutation_proof/v1",
+        "baseline_manifest_sha256": gate.digest(baseline),
+        "trace_receipt": _ref(defects / "mutation_receipt.json"),
+        "mutants": [row],
+      }
+    )
+  )
+  index = tmp_path / "inputs.json"
+  index.write_text(
+    json.dumps(
+      {
+        "schema": "cn_g2_inputs/v1",
+        "inputs": [
+          {"kind": "nativescalar_c2", **_ref(baseline)},
+          {"kind": "mutation_proof", **_ref(proof)},
+        ],
+      }
+    )
+  )
+
+  if outcome in {"KILLED", "SURVIVED"}:
+    assert gate.mutations(proof, baseline)["independent_retire"] == outcome
+  elif outcome == "BLOCKED":
+    with pytest.raises(gate.Missing, match=match):
+      gate.mutations(proof, baseline)
+    monkeypatch.setattr(gate, "native", lambda *_args, **_kwargs: {"target": "cs1_c2"})
+    evaluated = gate.evaluate(index)
+    assert evaluated["verdict"] == "BLOCKED"
+    assert not evaluated["errors"]
+    assert any(match in b for b in evaluated["blocked"])
+  else:
+    with pytest.raises(ValueError, match=match):
+      gate.mutations(proof, baseline)
+    monkeypatch.setattr(gate, "native", lambda *_args, **_kwargs: {"target": "cs1_c2"})
+    evaluated = gate.evaluate(index)
+    assert evaluated["verdict"] == "FAIL"
+    assert any(match in e for e in evaluated["errors"])
