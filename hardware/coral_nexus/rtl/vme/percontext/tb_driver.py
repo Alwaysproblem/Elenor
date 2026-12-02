@@ -122,6 +122,7 @@ def _materialize_coralnpu(dest: Path, extra_patch: Path | None = None) -> dict[s
 
 
 def _run_in_container(
+  coralnpu_dir: Path, build_dir: Path, script: str, timeout_s: int = 300
 ) -> subprocess.CompletedProcess[str]:
   uid = os.getuid()
   gid = os.getgid()
@@ -334,6 +335,7 @@ echo "=== ROB_SLICE_W2_END ==="
   (out_dir / "unit_tbs.log").write_text(res.stdout + "\n--- STDERR ---\n" + res.stderr)
   w2_seg = ""
   if "=== ROB_SLICE_W2_BEGIN ===" in res.stdout and "=== ROB_SLICE_W2_END ===" in res.stdout:
+    w2_seg = res.stdout.split("=== ROB_SLICE_W2_BEGIN ===", 1)[1].split("=== ROB_SLICE_W2_END ===", 1)[0]
   report = {
     "schema": "cn_w3_unit_tbs/v1",
     "exit_code": res.returncode,

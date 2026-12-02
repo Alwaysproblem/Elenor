@@ -1029,6 +1029,7 @@ def _t09_attempt(
 ) -> Path:
   """One sealed two-Context T-09 held-head capture with real issue_raw, retirements, trace and oracle."""
   from checkers.runner import MUTANTS, mutate_archive
+
   from pipeline_validator.cosim.abi import NativeRetirement
   from pipeline_validator.cosim.native_retire_head import check_retire_head
 
@@ -1105,6 +1106,7 @@ def _t09_attempt(
       "edge_ordinal": peer_edge,
       "words": [1, 0, 0, 0, 0x1000, addi_x5, 5, 2, *([0] * 8)],
     },
+    {"tile": 0, "lane": 0, "edge_ordinal": 114, "words": [0, 0, 2, 0, 8, lw_x5, 5, 1, *([0] * 8)]},
   ]
   retire_rows.sort(key=lambda r: r["edge_ordinal"])
   retire_path = path / "retirements.jsonl"
