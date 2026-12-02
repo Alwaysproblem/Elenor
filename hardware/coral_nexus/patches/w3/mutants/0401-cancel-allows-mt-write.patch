@@ -1,0 +1,12 @@
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+@@ -414,7 +414,7 @@
+         writeSubIdx[(`TE/4)*(i/2)+(j/2)] = ($clog2(`NUM_SUBTILE))'(`TE/8)*BLKID[0]+
+                                            (`TE/4)*(`TE/4*`COMPRATIO*adderResTag.writeMtId+i/2)+(j/4);
+         writeEn[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}*4 +: 4] =
+-          {4{adderResVld[i][j] && adderResRdy && !blk_owner_cancelled}};
++          {4{adderResVld[i][j] && adderResRdy}}; // MUTANT: allow MT write on cancel
+         writeData[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}*`WORD_WIDTH +: `WORD_WIDTH] = adderRes[i][j];
+       end
+     end

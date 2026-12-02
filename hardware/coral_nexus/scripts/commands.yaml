@@ -147,6 +147,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c043.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c044.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c045.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_c046.py
           - pipeline_validator/tests/test_w5_vme_policy.py
       w4:
         tests:

@@ -184,3 +184,12 @@ coralnpu:w3/0301-vme-region-lease.patch
 #   hdl/verilog/rvv/design/RvvFrontEnd.sv (classify_vme_op for vset/mset/seed/mac/drain/narrow/store16, tile index + seed kind + raw clamp violation + accept-beat frm + settle_fire + E2 op_class exports; expand policy_reject_trap to all valid lanes)
 #   hdl/verilog/rvv/design/RvvCore.sv (plumb C045 settlement-point policy/chain exports with backward-compatible defaults)
 coralnpu:w3/0302-vme-policy-store.patch
+#
+# [C046 / W3-04] VME BF16 vtfmm legality gate, owner cancel isolation, separate VME OF/NV ledger & T-62 ordering:
+#   hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv (frontend fsrcFmt != FP16ALT / !altfmt / OPIVV legality gate -> vtfmm_mode_fault_o + peCmdDropped_o; per-Context cancel launch stop; numeric PE lanes untouched)
+#   hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv (per-Context cancel writeEn gate so in-flight canceled ops drain rtCmdRs without MT pollution; numeric PE lanes untouched)
+#   hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv (peCmdDropped_i guard on rtCmdVld so dropped/faulted PE commands never push orphan rtCmdRs entries)
+#   hdl/verilog/rvv/design/Zvt/zvt.sv (wire ctx_cancel_active_i, peCmdDropped, zvt_mode_fault_*, and T-62 zvt_compute_done_o / zvt_state_committed_o exports)
+#   hdl/verilog/rvv/design/rvv_backend.sv (wire ctx_cancel_active into zvt, add separate per-Context VME OF/NV flags ledger cn_ctx_zvt_fflags_o disjoint from RVV IEEE cn_ctx_fflags_o, export mode fault / T-62 / zvt_busy_o)
+#   hdl/verilog/rvv/design/RvvCore.sv (export C046 ZVT mode fault, T-62 ordering, zvt_busy_o, and cn_ctx_zvt_fflags_o with backward-compatible defaults)
+coralnpu:w3/0401-vme-bf16-gate-drain.patch

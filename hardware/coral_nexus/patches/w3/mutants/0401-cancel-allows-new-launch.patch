@@ -1,0 +1,12 @@
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+@@ -233,7 +233,7 @@
+ 
+   assign pe_cmd_head_vld    = &peCmdVld[3:0] && peCmd[0].first_uop_valid && peCmd[3].last_uop_valid;
+   assign pe_cmd_owner       = peCmd[0].rob_tag[`CN_OWNER_ID_WIDTH-1:0];
+-  assign pe_owner_cancelled = ctx_cancel_active_i[pe_owner_slot(pe_cmd_owner)];
++  assign pe_owner_cancelled = 1'b0; // MUTANT: allow canceled owner to launch new PE cmd
+   assign vtfmm_illegal_fmt  = pe_cmd_head_vld &&
+                               (((peCmd[0].uop_funct3 == OPFVV) &&
+                                 ((vaInfoLo.fsrcFmt != fpnew_pkg::FP16ALT) || !peCmd[0].altfmt)) ||

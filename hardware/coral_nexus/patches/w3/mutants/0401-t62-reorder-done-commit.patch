@@ -1,0 +1,16 @@
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -689,9 +689,9 @@
+   `endif
+ `endif // RVVI_ON
+ 
+-  // C046 (W3-04): T-62 ordering exports (compute_done <= state_committed) and busy
+-  assign zvt_compute_done_o    = blkRtVld[3];
+-  assign zvt_state_committed_o = vmeRtVld;
++  // MUTANT: reverse T-62 ordering (state_committed before compute_done)
++  assign zvt_compute_done_o    = vmeRtVld;
++  assign zvt_state_committed_o = blkRtVld[3];
+   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
+ 
+ endmodule

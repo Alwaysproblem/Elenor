@@ -1,0 +1,481 @@
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+@@ -4,12 +4,21 @@
+ 
+ // TODO: tail process.
+ 
+-module zvt_pe_array (
++module zvt_pe_array #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT,
++  parameter MULBULKPIPENUM    = 32'd3,
++  parameter ADDERPIPENUM      = 32'd3
++) (
+   clk,
+   rst_n,
++  ctx_cancel_active_i,
+   peCmdVld,
+   peCmd,
+   peCmdRdy,
++  peCmdDropped_o,
++  vtfmm_mode_fault_o,
++  vtfmm_mode_fault_owner_o,
++  vtfmm_mode_fault_tag_o,
+   readMtIdx,
+   readSubIdx,
+   readData,
+@@ -32,16 +41,18 @@
+   flush,
+   busy
+ );
+-  parameter MULBULKPIPENUM = 32'd3;
+-  parameter ADDERPIPENUM   = 32'd3;
+-
+ // interface signals
+   input  logic                              clk;
+   input  logic                              rst_n;
++  input  logic [CONTEXT_COUNT-1:0]          ctx_cancel_active_i;
+   // Command
+   input  logic    [`ZVT_LMUL-1:0]           peCmdVld;
+   input  ZVT_RS_t [`ZVT_LMUL-1:0]           peCmd;
+   output logic    [`ZVT_LMUL-1:0]           peCmdRdy;
++  output logic                              peCmdDropped_o;
++  output logic                              vtfmm_mode_fault_o;
++  output logic [`CN_OWNER_ID_WIDTH-1:0]     vtfmm_mode_fault_owner_o;
++  output logic [`ROB_TAG_WIDTH-1:0]         vtfmm_mode_fault_tag_o;
+   // MT accessing
+   output logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      readMtIdx;
+   output logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] readSubIdx;
+@@ -205,10 +216,54 @@
+     end
+   end
+ 
+-  // ready to start up. 
+-  assign canStart = &peCmdVld[3:0] && peCmd[0].first_uop_valid && peCmd[3].last_uop_valid & !hitRaw;
+-  assign peCmdRdy = {4{canStart && cntCr}};
+-
++  // C046 (W3-04): Frontend vtfmm legality gate (fsrcFmt != FP16ALT / !altfmt / OPIVV -> mode_fault)
++  // and per-Context cancel launch stop. Never touches numeric PE lanes.
++  function automatic int unsigned pe_owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++    if (CONTEXT_COUNT <= 1) return 0;
++    if (int'(oid) >= CONTEXT_COUNT) return 0;
++    return int'(oid);
++  endfunction
++
++  logic                           pe_cmd_head_vld;
++  logic [`CN_OWNER_ID_WIDTH-1:0]  pe_cmd_owner;
++  logic                           pe_owner_cancelled;
++  logic                           vtfmm_illegal_fmt;
++  logic                           pe_drop_cmd;
++  logic [`ZVT_LMUL-1:0]           pe_cancel_drop_mask;
++
++  assign pe_cmd_head_vld    = &peCmdVld[3:0] && peCmd[0].first_uop_valid && peCmd[3].last_uop_valid;
++  assign pe_cmd_owner       = peCmd[0].rob_tag[`CN_OWNER_ID_WIDTH-1:0];
++  assign pe_owner_cancelled = ctx_cancel_active_i[pe_owner_slot(pe_cmd_owner)];
++  assign vtfmm_illegal_fmt  = pe_cmd_head_vld &&
++                              (((peCmd[0].uop_funct3 == OPFVV) &&
++                                ((vaInfoLo.fsrcFmt != fpnew_pkg::FP16ALT) || !peCmd[0].altfmt)) ||
++                               (peCmd[0].uop_funct3 == OPIVV));
++  // Pop any contiguous prefix of canceled-owner PE uops (handles both full 4-uop commands
++  // and partial-dispatch orphans left in ZVT_RS when cancel clears u_uop_queue mid-burst).
++  always_comb begin
++    pe_cancel_drop_mask = '0;
++    if ((cnt == '0) && peCmdVld[0] && pe_owner_cancelled) begin
++      for (int j = 0; j < `ZVT_LMUL; j++) begin
++        if ((j == 0) ? 1'b1 : pe_cancel_drop_mask[j-1]) begin
++          if (peCmdVld[j] && (peCmd[j].rob_tag[`CN_OWNER_ID_WIDTH-1:0] == pe_cmd_owner)) begin
++            pe_cancel_drop_mask[j] = 1'b1;
++          end
++        end
++      end
++    end
++  end
++  assign pe_drop_cmd              = ((cnt == '0) && pe_cmd_head_vld && vtfmm_illegal_fmt) ||
++                                    (|pe_cancel_drop_mask);
++  assign peCmdDropped_o           = pe_drop_cmd;
++  assign vtfmm_mode_fault_o       = (cnt == '0) && vtfmm_illegal_fmt;
++  assign vtfmm_mode_fault_owner_o = pe_cmd_owner;
++  assign vtfmm_mode_fault_tag_o   = peCmd[0].rob_tag;
++
++  // ready to start up.
++  assign canStart = pe_cmd_head_vld && !hitRaw &&
++                    !((cnt == '0) && (vtfmm_illegal_fmt || pe_owner_cancelled));
++  assign peCmdRdy = pe_cancel_drop_mask |
++                    {4{(canStart && cntCr) || ((cnt == '0) && pe_cmd_head_vld && vtfmm_illegal_fmt)}};
+   // counter
+   cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
+   counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+@@ -347,12 +402,14 @@
+ 
+   for(genvar i=0; i<`NUM_BLK; i++) begin: peBlkID
+     zvt_pe_block #(
++      .CONTEXT_COUNT    (CONTEXT_COUNT),
+       .MULBULKPIPENUM   (MULBULKPIPENUM),
+       .ADDERPIPENUM     (ADDERPIPENUM),
+       .BLKID            (2'(i))
+     ) peBlock (
+       .clk              (clk),
+       .rst_n            (rst_n),
++      .ctx_cancel_active_i (ctx_cancel_active_i),
+       .blkCmdVld        (blkCmdVld[i]),
+       .blkCmd           (blkCmd[i]),
+       .blkCmdRdy        (blkCmdRdy[i]),
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_block.sv
+@@ -2,9 +2,15 @@
+ `include "rvv_backend.svh"
+ `endif
+ 
+-module zvt_pe_block (
++module zvt_pe_block #(
++  parameter int CONTEXT_COUNT = `CN_CONTEXT_COUNT,
++  parameter MULBULKPIPENUM    = 3,
++  parameter ADDERPIPENUM      = 3,
++  parameter BLKID             = 2'b00
++) (
+   clk,
+   rst_n,
++  ctx_cancel_active_i,
+   blkCmdVld,
+   blkCmd,
+   blkCmdRdy,
+@@ -32,13 +38,10 @@
+   flush,
+   busy
+ );
+-  parameter MULBULKPIPENUM  = 3;
+-  parameter ADDERPIPENUM    = 3;
+-  parameter BLKID           = 2'b00;
+-
+ // interface signals
+   input  logic                                              clk;
+   input  logic                                              rst_n;
++  input  logic [CONTEXT_COUNT-1:0]                          ctx_cancel_active_i;
+   // Command
+   input  logic                                              blkCmdVld;
+   input  BLKCMD_t                                           blkCmd;
+@@ -382,15 +385,24 @@
+   assign fpexpVld    = adderResVld[0][0] && (|{fpexp.nv, fpexp.dz, fpexp.of, fpexp.uf, fpexp.nx});
+   assign adderResRdy = !fpexpVld || fpexpRdy; 
+ 
+-// write Mt
++// write Mt (C046: gate MT writes for canceled owner while letting blkRtVld drain rtCmdRs)
++  function automatic int unsigned blk_owner_slot(input logic [`CN_OWNER_ID_WIDTH-1:0] oid);
++    if (CONTEXT_COUNT <= 1) return 0;
++    if (int'(oid) >= CONTEXT_COUNT) return 0;
++    return int'(oid);
++  endfunction
++
++  logic blk_owner_cancelled;
++  assign blk_owner_cancelled = ctx_cancel_active_i[blk_owner_slot(adderResTag.rob_tag[`CN_OWNER_ID_WIDTH-1:0])];
++
+   always_comb begin
+   `ifdef TB_SUPPORT
+     writePc     = adderResTag.uop_pc;
+   `endif
+-    writeEn     = 'b0; 
++    writeEn     = 'b0;
+     writeMtIdx  = 'b0;
+     writeSubIdx = 'b0;
+-    writeData   = 'b0; 
++    writeData   = 'b0;
+ 
+     for(int i=0; i<`TE/2*`COMPRATIO; i++) begin
+       for(int j=0; j<`TE/2; j++) begin
+@@ -401,12 +413,12 @@
+         // Matches the symmetric READ formula at line ~246.
+         writeSubIdx[(`TE/4)*(i/2)+(j/2)] = ($clog2(`NUM_SUBTILE))'(`TE/8)*BLKID[0]+
+                                            (`TE/4)*(`TE/4*`COMPRATIO*adderResTag.writeMtId+i/2)+(j/4);
+-        writeEn[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}*4 +: 4] = {4{adderResVld[i][j]&&adderResRdy}};
++        writeEn[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}*4 +: 4] =
++          {4{adderResVld[i][j] && adderResRdy && !blk_owner_cancelled}};
+         writeData[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}*`WORD_WIDTH +: `WORD_WIDTH] = adderRes[i][j];
+       end
+     end
+   end
+-
+   // retire
+   assign blkRtVld         = adderResVld[0][0] && adderResTag.lastUopVld;
+ `ifdef RVVI_ON
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+@@ -23,6 +23,7 @@
+   vmelsuresRdy,
+   peCmdVld,
+   peCmdRdy,
++  peCmdDropped_i,
+   peBusy,
+   peReadMtIdx,
+   peReadSubIdx,
+@@ -74,6 +75,7 @@
+   // PE array
+   output logic    [`ZVT_LMUL-1:0]   peCmdVld;
+   input  logic    [`ZVT_LMUL-1:0]   peCmdRdy;
++  input  logic                      peCmdDropped_i;
+   input  logic                      peBusy;
+   input  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      peReadMtIdx;
+   input  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] peReadSubIdx;
+@@ -712,8 +714,9 @@
+     endcase
+   end
+ 
+-  // retire cmd information 
+-  assign rtCmdVld         = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
++  // retire cmd information (C046: suppress rtCmdRs push when PE frontend drops faulted/canceled cmd)
++  assign rtCmdVld         = isPe[0] ? (&(peCmdVld & peCmdRdy) && !peCmdDropped_i)
++                                    : (!isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid);
+ `ifdef TB_SUPPORT
+   assign rtCmd.inst_pc    = uop[0].uop_pc;
+ `endif
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -11,7 +11,13 @@
+   clk,
+   rst_n,
+   ctx_gen_i,
++  ctx_cancel_active_i,
+   vme_lsu_owner_err_o,
++  zvt_mode_fault_o,
++  zvt_mode_fault_owner_o,
++  zvt_mode_fault_tag_o,
++  zvt_compute_done_o,
++  zvt_state_committed_o,
+   uopVld,
+   uop,
+   uopRdy,
+@@ -39,7 +45,13 @@
+   input  logic                    clk;
+   input  logic                    rst_n;
+   input  logic [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
++  input  logic [CONTEXT_COUNT-1:0] ctx_cancel_active_i;
+   output logic                    vme_lsu_owner_err_o;
++  output logic                    zvt_mode_fault_o;
++  output logic [`CN_OWNER_ID_WIDTH-1:0] zvt_mode_fault_owner_o;
++  output logic [`ROB_TAG_WIDTH-1:0]     zvt_mode_fault_tag_o;
++  output logic                    zvt_compute_done_o;
++  output logic                    zvt_state_committed_o;
+   // uops
+   input  logic    [`ZVT_LMUL-1:0] uopVld;
+   input  ZVT_RS_t [`ZVT_LMUL-1:0] uop;
+@@ -85,7 +97,8 @@
+   // PE array
+   logic [`ZVT_LMUL-1:0] peCmdVld;
+   logic [`ZVT_LMUL-1:0] peCmdRdy;
+-  logic                 peBusy;  
++  logic                 peCmdDropped;
++  logic                 peBusy;
+ `ifdef TB_SUPPORT
+   logic [`NUM_BLK-1:0][`PC_WIDTH-1:0]                               peReadPc;
+   logic [`NUM_BLK-1:0][`PC_WIDTH-1:0]                               peWritePc;
+@@ -139,6 +152,7 @@
+     .vmelsuresRdy     (vmelsuresRdy),
+     .peCmdVld         (peCmdVld),
+     .peCmdRdy         (peCmdRdy),
++    .peCmdDropped_i   (peCmdDropped),
+     .peBusy           (peBusy || (|blkRtVld)),
+     .peReadMtIdx      (peReadMtIdx),
+     .peReadSubIdx     (peReadSubIdx),
+@@ -223,13 +237,20 @@
+   );
+ 
+   // pe array
+-  zvt_pe_array zvtPeArray (
+-    .clk          (clk),
+-    .rst_n        (rst_n),
+-    .peCmdVld     (peCmdVld),
+-    .peCmd        (uop),
+-    .peCmdRdy     (peCmdRdy),
+-    .readMtIdx    (peReadMtIdx),
++  zvt_pe_array #(
++    .CONTEXT_COUNT (CONTEXT_COUNT)
++  ) zvtPeArray (
++    .clk                      (clk),
++    .rst_n                    (rst_n),
++    .ctx_cancel_active_i      (ctx_cancel_active_i),
++    .peCmdVld                 (peCmdVld),
++    .peCmd                    (uop),
++    .peCmdRdy                 (peCmdRdy),
++    .peCmdDropped_o           (peCmdDropped),
++    .vtfmm_mode_fault_o       (zvt_mode_fault_o),
++    .vtfmm_mode_fault_owner_o (zvt_mode_fault_owner_o),
++    .vtfmm_mode_fault_tag_o   (zvt_mode_fault_tag_o),
++    .readMtIdx                (peReadMtIdx),
+     .readSubIdx   (peReadSubIdx),
+     .readData     (readData),
+   `ifdef TB_SUPPORT
+@@ -668,7 +689,9 @@
+   `endif
+ `endif // RVVI_ON
+ 
+-  // busy
++  // C046 (W3-04): T-62 ordering exports (compute_done <= state_committed) and busy
++  assign zvt_compute_done_o    = blkRtVld[3];
++  assign zvt_state_committed_o = vmeRtVld;
+   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
+ 
+ endmodule
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -93,9 +93,15 @@
+     cn_zvt_flags_valid_o,
+     cn_zvt_flags_tag_o,
+     cn_zvt_fflags_o,
++    cn_ctx_zvt_fflags_o,
+     vme_lsu_owner_err_o,
++    zvt_mode_fault_o,
++    zvt_mode_fault_owner_o,
++    zvt_mode_fault_tag_o,
++    zvt_compute_done_o,
++    zvt_state_committed_o,
++    zvt_busy_o,
+ `endif
+-
+     rvv_idle
+ );
+ // global signal
+@@ -194,7 +200,14 @@
+     output  logic [`NUM_BLK-1:0]                    cn_zvt_flags_valid_o;
+     output  logic [`NUM_BLK-1:0][`ROB_TAG_WIDTH-1:0] cn_zvt_flags_tag_o;
+     output  logic [`NUM_BLK-1:0][4:0]               cn_zvt_fflags_o;
++    output  logic [CONTEXT_COUNT-1:0][4:0]          cn_ctx_zvt_fflags_o;
+     output  logic                                   vme_lsu_owner_err_o;
++    output  logic                                   zvt_mode_fault_o;
++    output  logic [`CN_OWNER_ID_WIDTH-1:0]          zvt_mode_fault_owner_o;
++    output  logic [`ROB_TAG_WIDTH-1:0]              zvt_mode_fault_tag_o;
++    output  logic                                   zvt_compute_done_o;
++    output  logic                                   zvt_state_committed_o;
++    output  logic                                   zvt_busy_o;
+ `endif
+     
+ // rvv_backend is not active.(IDLE)
+@@ -1312,16 +1325,44 @@
+    `endif
+ 
+   `ifdef ZVT_ON
++    // C046 (W3-04): Per-Context ZVT cancel latch. VME PE instructions (vtfmm) do not occupy
++    // RVV ROB entries, so a single-cycle ctx_cancel_i[c] pulse stays latched until ZVT
++    // pipeline & ZVT_RS drain (or ctx_reset_i[c] clears it).
++    logic [CONTEXT_COUNT-1:0] zvt_cancel_latch_q;
++    logic [CONTEXT_COUNT-1:0] zvt_cancel_eff;
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) begin
++        zvt_cancel_latch_q <= '0;
++      end else begin
++        for (int c = 0; c < CONTEXT_COUNT; c++) begin
++          if (ctx_reset_i[c]) begin
++            zvt_cancel_latch_q[c] <= 1'b0;
++          end else if (ctx_cancel_i[c]) begin
++            zvt_cancel_latch_q[c] <= 1'b1;
++          end else if (!zvtBusy && fifo_almost_empty_rs2zvt[0]) begin
++            zvt_cancel_latch_q[c] <= 1'b0;
++          end
++        end
++      end
++    end
++    assign zvt_cancel_eff = ctx_cancel_active | ctx_cancel_i | zvt_cancel_latch_q;
++
+     // ZVT
+     assign uop_valid_rs2zvt = ~fifo_almost_empty_rs2zvt;
+     zvt #(
+       .CONTEXT_COUNT                (CONTEXT_COUNT)
+     ) vme
+-    (  
++    (
+       .clk                          (clk),
+       .rst_n                        (rst_n),
+       .ctx_gen_i                    (ctx_gen_i),
++      .ctx_cancel_active_i          (zvt_cancel_eff),
+       .vme_lsu_owner_err_o          (vme_lsu_owner_err_o),
++      .zvt_mode_fault_o             (zvt_mode_fault_o),
++      .zvt_mode_fault_owner_o       (zvt_mode_fault_owner_o),
++      .zvt_mode_fault_tag_o         (zvt_mode_fault_tag_o),
++      .zvt_compute_done_o           (zvt_compute_done_o),
++      .zvt_state_committed_o        (zvt_state_committed_o),
+       .uopVld                       (uop_valid_rs2zvt),
+       .uop                          (uop_rs2zvt),
+       .uopRdy                       (pop_zvt2rs),
+@@ -1550,7 +1591,11 @@
+     rvv_backend_retire #(
+         .CONTEXT_COUNT          (CONTEXT_COUNT)
+     ) u_retire (
++      `ifdef ZVT_ON
++        .ctx_cancel_active_i    (zvt_cancel_eff),
++      `else
+         .ctx_cancel_active_i    (ctx_cancel_active),
++      `endif
+       // ROB to RT
+         .rob2rt_write_valid     (rd_valid_rob2rt),
+         .rob2rt_write_data      (rd_rob2rt),
+@@ -1632,6 +1677,34 @@
+     assign cn_ctx_vxsat_o      = ctx_vxsat_ledger_q;
+     assign rob_empty_ctx_o     = rob_empty_ctx;
+     assign ctx_cancel_active_o = ctx_cancel_active;
++  `ifdef ZVT_ON
++    // C046 (W3-04): Separate per-Context VME OF/NV flags ledger (strictly disjoint from RVV IEEE flags).
++    logic [CONTEXT_COUNT-1:0][4:0] ctx_zvt_fflags_ledger_q;
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) begin
++        ctx_zvt_fflags_ledger_q <= '0;
++      end else begin
++        for (int c = 0; c < CONTEXT_COUNT; c++) begin
++          if (ctx_reset_i[c]) begin
++            ctx_zvt_fflags_ledger_q[c] <= 5'd0;
++          end else begin
++            logic [4:0] next_zff;
++            next_zff = ctx_zvt_fflags_ledger_q[c];
++            for (int b = 0; b < `NUM_BLK; b++) begin
++              if (cn_zvt_flags_valid_o[b] &&
++                  (owner_slot(cn_zvt_flags_tag_o[b][`CN_OWNER_ID_WIDTH-1:0]) == c)) begin
++                // FLG-01: VME exports only OF (bit 2) and NV (bit 4)
++                next_zff = next_zff | (cn_zvt_fflags_o[b] & 5'b10100);
++              end
++            end
++            ctx_zvt_fflags_ledger_q[c] <= next_zff;
++          end
++        end
++      end
++    end
++    assign cn_ctx_zvt_fflags_o = ctx_zvt_fflags_ledger_q;
++    assign zvt_busy_o          = zvtBusy;
++  `endif
+   `ifdef ZVE32F_ON
+     // write back FRF.
+     for(genvar i=0; i<`NUM_RT_UOP; i++) begin: gen_rt_frf
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -156,6 +156,14 @@
+   input  logic                            uop_lsu2vme_txn_tag_valid = 1'b0,
+   input  logic                            uop_lsu2vme_isolated = 1'b0,
+   output logic                            vme_lsu_owner_err_o,
++  // C046 (W3-04): VME mode fault, T-62 ordering, busy, and separated per-Context OF/NV ledger
++  output logic [CONTEXT_COUNT-1:0][4:0]   cn_ctx_zvt_fflags_o,
++  output logic                            zvt_mode_fault_o,
++  output logic [`CN_OWNER_ID_WIDTH-1:0]   zvt_mode_fault_owner_o,
++  output logic [`ROB_TAG_WIDTH-1:0]       zvt_mode_fault_tag_o,
++  output logic                            zvt_compute_done_o,
++  output logic                            zvt_state_committed_o,
++  output logic                            zvt_busy_o,
+ `endif
+   // C043 (W3-02): Per-Context settlement, policy hook, ordered flags ledger,
+   // LSU owner/txn/generation sideband, and cancel/drain observability.
+@@ -511,7 +519,14 @@
+       .cn_zvt_flags_valid_o(cn_zvt_flags_valid_o),
+       .cn_zvt_flags_tag_o(cn_zvt_flags_tag_o),
+       .cn_zvt_fflags_o(cn_zvt_fflags_o),
+-      .vme_lsu_owner_err_o(vme_lsu_owner_err_o)
++      .cn_ctx_zvt_fflags_o(cn_ctx_zvt_fflags_o),
++      .vme_lsu_owner_err_o(vme_lsu_owner_err_o),
++      .zvt_mode_fault_o(zvt_mode_fault_o),
++      .zvt_mode_fault_owner_o(zvt_mode_fault_owner_o),
++      .zvt_mode_fault_tag_o(zvt_mode_fault_tag_o),
++      .zvt_compute_done_o(zvt_compute_done_o),
++      .zvt_state_committed_o(zvt_state_committed_o),
++      .zvt_busy_o(zvt_busy_o)
+ `endif
+   );
+ 

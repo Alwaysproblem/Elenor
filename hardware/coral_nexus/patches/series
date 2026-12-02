@@ -25,3 +25,4 @@ coralnpu:w3/0201-rvv-owner-context.patch
 coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch
 coralnpu:w3/0301-vme-region-lease.patch
 coralnpu:w3/0302-vme-policy-store.patch
+coralnpu:w3/0401-vme-bf16-gate-drain.patch
