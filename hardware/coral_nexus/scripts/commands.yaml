@@ -144,6 +144,7 @@ commands:
         tests:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c042.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c043.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_c044.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

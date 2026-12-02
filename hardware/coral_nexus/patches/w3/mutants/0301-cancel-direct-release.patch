@@ -1,0 +1,29 @@
+diff --git a/vme_region_lease.sv b/vme_region_lease.sv
+index 7bc864b..fced9ed 100644
+--- a/vme_region_lease.sv
++++ b/vme_region_lease.sv
+@@ -1010,13 +1010,18 @@ module vme_region_lease
+         end
+ 
+         if (ctx_holds_inst_d[c] || (accepted_unsettled_d[c] != '0)) begin
+-          // Must drain obligations AND publish unique W6 failure terminal before
+-          // releasing the instance!
+-          phase_d[c] = PHASE_CANCEL_DRAIN;
+-          if (!drain_active_q[c]) begin
+-            drain_active_d[c] = 1'b1;
+-            drain_gen_d[c]    = ctx_gen_i[c];
++          // MUTANT: directly releases instance on cancel without drain/fail-terminal settlement!
++          if (ctx_holds_inst_d[c]) begin
++            int unsigned ik;
++            ik = int'(ctx_inst_id_d[c]);
++            if (ik < INSTANCES) begin
++              inst_tbl_d[ik].busy          = 1'b0;
++              inst_released_this_cycle[ik] = 1'b1;
++            end
++            ctx_holds_inst_d[c] = 1'b0;
+           end
++          drain_active_d[c] = 1'b0;
++          phase_d[c]        = PHASE_FAILED;
+         end else if (phase_d[c] != PHASE_FAILED) begin
+           // No instance held (e.g., IDLE/PARKED/REGION_DONE): enter FAILED directly
+           phase_d[c] = PHASE_FAILED;

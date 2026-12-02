@@ -113,6 +113,12 @@ class Scheduler(p: Parameters) extends Module {
     // owner-ready probe of its kind says ready, so a Context stalled on a busy helper
     // owner cannot block its peer; it re-presents only when the adapter will accept it.
     val helperHold = Input(Vec(p.contextCount, Bool()))
+    // C044 (W3-03): E1 pre-queue VME region lease request/allow gate.
+    // Gated on p.enableVme so scalar-only builds keep identical IO.
+    val vmeE1Allow = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
+    val vmeE1ReqValid = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
+    val vmeE1HeadOpSeq =
+      Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.ownerOpSeqBits.W))))
 
     // Selected-Context bundle into DispatchV2 (single owner per beat).
     val instOut = Vec(p.instructionLanes, Decoupled(new FetchInstruction(p)))
@@ -242,9 +248,12 @@ class Scheduler(p: Parameters) extends Module {
     lsuGate || mluGate || dvuGate || fltGate || rvvGate || fenceGate
   }
 
+  val headVmeE1Blocked = (0 until p.contextCount).map { c =>
+    io.vmeE1Allow.map(allow => heads(c).accessesTile() && !allow(c)).getOrElse(false.B)
+  }
   val headBlocked = (0 until p.contextCount).map(c =>
     headCsrBlocked(c) || headRawWaw(c) || headDestBlocked(c) || headEngineBlocked(c) ||
-      headRvvOrderedBlocked(c) || io.helperHold(c)
+      headRvvOrderedBlocked(c) || headVmeE1Blocked(c) || io.helperHold(c)
   )
 
   // ---------------------------------------------------------------------------
@@ -306,6 +315,12 @@ class Scheduler(p: Parameters) extends Module {
     )
   }
   io.perCtxOpSeq := perCtxOpSeqReg
+  if (p.enableVme) {
+    for (c <- 0 until p.contextCount) {
+      io.vmeE1ReqValid.get(c) := eligible(c) && heads(c).accessesTile()
+      io.vmeE1HeadOpSeq.get(c) := perCtxOpSeqReg(c)
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Unique stall reason + per-Context counters. A Context that issued this beat
@@ -319,8 +334,10 @@ class Scheduler(p: Parameters) extends Module {
     val counting = launchable(c) && !io.parked(c) && !io.cancelled(c) &&
       !io.halted(c) && !io.tileIssueFreeze && !issuedC(c)
     val eventStall  = counting && io.waitBusy(c)
-    val regionStall = counting && !io.waitBusy(c) && io.regionBusy(c)
-    val headBase    = counting && !io.waitBusy(c) && !io.regionBusy(c)
+    val regionStall = counting && !io.waitBusy(c) &&
+      (io.regionBusy(c) || (headValid(c) && headVmeE1Blocked(c)))
+    val headBase    = counting && !io.waitBusy(c) && !io.regionBusy(c) &&
+      !(headValid(c) && headVmeE1Blocked(c))
     val fetchStall  = headBase && !headValid(c)
     val csrStall    = headBase && headValid(c) && headCsrBlocked(c)
     val operandStall = headBase && headValid(c) && !headCsrBlocked(c) && headRawWaw(c)

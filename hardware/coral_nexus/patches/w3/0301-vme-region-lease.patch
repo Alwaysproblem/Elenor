@@ -1,0 +1,235 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+index 7d931ae..034fbdc 100644
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -269,6 +269,17 @@ object GenerateCoreShimSource {
+ 
+     if (p.enableVme) {
+       val tileMaskMsb = p.vmeMaxTileWrites - 1
++      val ctxBitsMsb = p.ctxBits - 1
++      val ctxCountMsb = p.contextCount - 1
++      moduleInterface +=
++        s"""
++           |    input  [${ctxCountMsb}:0] vmeE1RegionParked,
++           |    output [${instructionLanes - 1}:0] vmeE2AcceptValid,
++           |    output [${instructionLanes - 1}:0] vmeE2AcceptIsTile,""".stripMargin
++      for (i <- 0 until instructionLanes) {
++        moduleInterface += s"""
++           |    output [${ctxBitsMsb}:0] vmeE2AcceptCtx_${i},""".stripMargin
++      }
+       moduleInterface +=
+         s"""
+            |    output vmeRt_valid,
+@@ -323,6 +334,9 @@ object GenerateCoreShimSource {
+       "GENN",
+       instructionLanes.toString
+     )
++    if (p.enableVme) {
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][${p.ctxBits - 1}:0] e2_accept_ctx_raw;\n"
++    }
+ 
+     // Scalar regfile read
+     coreInstantiation += "  logic [2*GENN-1:0] reg_read_valid;\n".replaceAll(
+@@ -592,6 +606,12 @@ object GenerateCoreShimSource {
+       .replaceAll("CTXCOUNT", p.contextCount.toString)
+       .replaceAll("CTXBITS", p.ctxBits.toString)
+     if (p.enableVme) {
++      coreInstantiation +=
++        s"""      ,.e1_region_parked_i(vmeE1RegionParked),
++          |      .e2_accept_valid_o(vmeE2AcceptValid),
++          |      .e2_accept_ctx_o(e2_accept_ctx_raw),
++          |      .e2_accept_is_tile_o(vmeE2AcceptIsTile)
++          |""".stripMargin
+       coreInstantiation +=
+         """`ifdef ZVT_ON
+           |      ,.uop_vme2lsu_valid(vme2lsu_valid),
+@@ -612,6 +632,9 @@ object GenerateCoreShimSource {
+     coreInstantiation += "  );\n"
+ 
+     if (p.enableVme) {
++      for (i <- 0 until instructionLanes) {
++        coreInstantiation += s"  assign vmeE2AcceptCtx_${i} = e2_accept_ctx_raw[${i}];\n"
++      }
+       coreInstantiation +=
+         s"""`ifdef ZVT_ON
+            |  assign vmeRt_valid    = vmeRtVld_o;
+@@ -890,6 +913,10 @@ class RvvCoreWrapper(p: Parameters)
+       Vec(p.instructionLanes, Valid(new MtypeWriteDataIO(p)))
+     )
+ 
++    val vmeE1RegionParked = Option.when(p.enableVme)(Input(UInt(p.contextCount.W)))
++    val vmeE2AcceptValid  = Option.when(p.enableVme)(Output(UInt(p.instructionLanes.W)))
++    val vmeE2AcceptIsTile = Option.when(p.enableVme)(Output(UInt(p.instructionLanes.W)))
++    val vmeE2AcceptCtx    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
+     val vmeRt_valid    = Option.when(p.enableVme)(Output(Bool()))
+     val vmeRt_rob_tag  = Option.when(p.enableVme)(Output(UInt(p.nativeRobTagBits.W)))
+     val vmeRt_is_store = Option.when(p.enableVme)(Output(Bool()))
+@@ -1192,6 +1219,12 @@ class RvvCoreShim(p: Parameters) extends Module {
+     io.vmeMtypeWb.get <> rvvCoreWrapper.io.vmeMtypeWb.get
+     io.vme2lsu.get <> rvvCoreWrapper.io.vme2lsu.get
+     io.lsu2vme.get <> rvvCoreWrapper.io.lsu2vme.get
++    rvvCoreWrapper.io.vmeE1RegionParked.get := io.vmeE1RegionParked.get.asUInt
++    for (i <- 0 until p.instructionLanes) {
++      io.vmeE2AcceptValid.get(i)  := rvvCoreWrapper.io.vmeE2AcceptValid.get(i)
++      io.vmeE2AcceptIsTile.get(i) := rvvCoreWrapper.io.vmeE2AcceptIsTile.get(i)
++      io.vmeE2AcceptCtx.get(i)    := rvvCoreWrapper.io.vmeE2AcceptCtx.get(i)
++    }
+   }
+   if (p.enableVme) {
+     io.vmeRt.get.valid         := rvvCoreWrapper.io.vmeRt_valid.get
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+index 70fe0ca..f295a58 100644
+--- a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+@@ -133,6 +133,11 @@ class RvvCoreIO(p: Parameters) extends Bundle {
+ 
+   val vme2lsu = Option.when(p.enableVme)(Decoupled(new Vme2Lsu(p)))
+   val lsu2vme = Option.when(p.enableVme)(Flipped(Decoupled(new Lsu2Vme(p))))
++  // C044 (W3-03): E2 accepted-beat consume exports & E1 parked guard
++  val vmeE1RegionParked = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
++  val vmeE2AcceptValid  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val vmeE2AcceptCtx    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
++  val vmeE2AcceptIsTile = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
+ 
+   // Config state.
+   val configState = Output(Valid(new RvvConfigState(p)))
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+index 8cc19d9..ba4c0cf 100644
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -511,6 +511,20 @@ class SCore(p: Parameters) extends Module {
+     // rvvInterlock trusts; the native handshake ready is deliberately NOT probed.
+     scheduler.io.rvvQueueCapacity.get := io.rvvcore.get.queue_capacity
+   }
++  if (p.enableVme) {
++    // C044 (W3-03): W2 dispatch gate E1 pre-queue request/allow & redirect and
++    // RvvFrontEnd E2 accepted-beat consume lines (single integration pass).
++    scheduler.io.vmeE1Allow.get := io.ctx.vmeE1Allow.get
++    io.ctx.vmeE1ReqValid.get    := scheduler.io.vmeE1ReqValid.get
++    io.ctx.vmeE1HeadOpSeq.get   := scheduler.io.vmeE1HeadOpSeq.get
++    for (c <- 0 until p.contextCount) {
++      io.ctx.vmeE1Redirect.get(c) := redirectWire(c).valid
++    }
++    io.rvvcore.get.vmeE1RegionParked.get := io.ctx.vmeE1RegionParked.get
++    io.ctx.vmeE2AcceptValid.get  := io.rvvcore.get.vmeE2AcceptValid.get
++    io.ctx.vmeE2AcceptCtx.get    := io.rvvcore.get.vmeE2AcceptCtx.get
++    io.ctx.vmeE2AcceptIsTile.get := io.rvvcore.get.vmeE2AcceptIsTile.get
++  }
+   scheduler.io.perCtxFrm := csr.io.perCtxFrm
+ 
+   // Connect fault signaling to FaultManager.
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+index edc0e14..746ad2b 100644
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -189,7 +189,15 @@ module RvvCore #(parameter N = 4,
+   output logic [CONTEXT_COUNT-1:0]                      lsu_stale_gen_drop_o,
+   output logic                                          lsu_unmatched_rsp_o,
+   output logic [CONTEXT_COUNT-1:0]                      rob_empty_ctx_o,
+-  output logic [CONTEXT_COUNT-1:0]                      ctx_cancel_active_o
++  output logic [CONTEXT_COUNT-1:0]                      ctx_cancel_active_o,
++  // C044 (W3-03): E2 accepted-beat consume export & E1 pre-queue parked guard
++  input  logic [CONTEXT_COUNT-1:0]                      e1_region_parked_i = '0,
++  output logic [N-1:0]                                  e2_accept_valid_o,
++  output logic [N-1:0][CTX_BITS-1:0]                    e2_accept_ctx_o,
++  output logic [N-1:0]                                  e2_accept_is_tile_o,
++  output logic [N-1:0][`ROB_TAG_WIDTH-1:0]              e2_accept_rob_tag_o,
++  output logic [CONTEXT_COUNT-1:0]                      e2_parked_accept_err_o,
++  output logic [`CN_OWNER_ID_WIDTH-1:0]                 vme_rt_owner_o
+ );
+   logic [N-1:0] frontend_cmd_valid;
+   RVVCmd [N-1:0] frontend_cmd_data;
+@@ -241,8 +249,19 @@ module RvvCore #(parameter N = 4,
+       .mode_check_state_o(mode_check_state_o),
+       .mode_check_ctx_o(mode_check_ctx_o),
+       .mode_policy_reject_i(mode_policy_reject_i),
+-      .trap_reason_o(trap_reason_o)
++      .trap_reason_o(trap_reason_o),
++      .e1_region_parked_i(e1_region_parked_i),
++      .e2_accept_valid_o(e2_accept_valid_o),
++      .e2_accept_ctx_o(e2_accept_ctx_o),
++      .e2_accept_is_tile_o(e2_accept_is_tile_o),
++      .e2_accept_rob_tag_o(e2_accept_rob_tag_o),
++      .e2_parked_accept_err_o(e2_parked_accept_err_o)
+   );
++`ifdef ZVT_ON
++  assign vme_rt_owner_o = vmeRt_o.rob_tag[`CN_OWNER_ID_WIDTH-1:0];
++`else
++  assign vme_rt_owner_o = '0;
++`endif
+ 
+   // Backpressure from backend fifo
+   logic   [$clog2(`CQ_DEPTH):0] remaining_count_cq2rvs;
+diff --git a/hdl/verilog/rvv/design/RvvFrontEnd.sv b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+index f1034b3..cf94e3b 100644
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -139,7 +139,16 @@ module RvvFrontEnd#(parameter N = 4,
+   // Diagnostic trap reason of the first trapping lane:
+   //   0=NONE, 1=VILL, 2=MSET_ILLEGAL, 3=MT_UNCONFIGURED,
+   //   4=FRM_ILLEGAL, 5=DISABLED_MODE, 6=POLICY_REJECT
+-  output logic [2:0] trap_reason_o
++  output logic [2:0] trap_reason_o,
++
++  // C044 (W3-03): E2 accepted-beat consume lines (the UNIQUE pending-declaration
++  // consume beat, RvvFrontEnd inst_accepted -> valid_inst_q) and E1 parked guard.
++  input  logic [CONTEXT_COUNT-1:0] e1_region_parked_i = '0,
++  output logic [N-1:0] e2_accept_valid_o,
++  output logic [N-1:0][CTX_BITS-1:0] e2_accept_ctx_o,
++  output logic [N-1:0] e2_accept_is_tile_o,
++  output logic [N-1:0][`ROB_TAG_WIDTH-1:0] e2_accept_rob_tag_o,
++  output logic [CONTEXT_COUNT-1:0] e2_parked_accept_err_o
+ );
+   localparam COUNTBITS = $clog2(N + 1);
+   typedef logic [COUNTBITS-1:0] count_t;
+@@ -210,13 +219,47 @@ module RvvFrontEnd#(parameter N = 4,
+   for (genvar gi = 0; gi < N; gi++) begin : g_ready
+     assign inst_ready_o[gi] = (capacity_t'(gi) < queue_capacity);
+   end
++  // C044 (W3-03): Combinational tile-access classifier on incoming instruction
++  // (matches RvvDecode.scala:215-333 accessesTile: vtle/vtse/vtxmm/vtzero/vtmv/vtdiscard).
++  function automatic logic is_vme_tile_inst(input RVVInstruction inst);
++    logic is_vme_ldst, is_vtxmm, is_vtzero, is_vtmv_vt, is_vtmv_tv, is_vtdiscard;
++    is_vme_ldst  = ((inst.opcode == LOAD) || (inst.opcode == STORE)) &&
++                   (inst.bits[21:18] == 4'b1001) && (inst.bits[7:5] == 3'b111) &&
++                   (inst.bits[4:0] == 5'b00000);
++    is_vtxmm     = (inst.opcode == RVV) && (inst.bits[24:19] == 6'b111100);
++    is_vtzero    = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b110) &&
++                   (inst.bits[24:19] == 6'b010000) && (inst.bits[18] == 1'b1) &&
++                   (inst.bits[17:13] == 5'b11110) && (inst.bits[12:8] == 5'b00000);
++    is_vtmv_vt   = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b110) &&
++                   (inst.bits[24:19] == 6'b010000) && (inst.bits[18] == 1'b1) &&
++                   (inst.bits[17:13] == 5'b11111);
++    is_vtmv_tv   = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b110) &&
++                   (inst.bits[24:19] == 6'b010111) && (inst.bits[18] == 1'b1) &&
++                   (inst.bits[4:0] == 5'b00000);
++    is_vtdiscard = (inst.opcode == RVV) && (inst.bits[7:5] == 3'b110) &&
++                   (inst.bits[24:19] == 6'b010000) && (inst.bits[18] == 1'b1) &&
++                   (inst.bits[17:13] == 5'b11100) && (inst.bits[12:8] == 5'b00000) &&
++                   (inst.bits[4:0] == 5'b00000);
++    return is_vme_ldst || is_vtxmm || is_vtzero || is_vtmv_vt || is_vtmv_tv || is_vtdiscard;
++  endfunction
++
+   logic inst_accepted [N-1:0];
+   count_t valid_inst_count_d;
+   always_comb begin
+-    valid_inst_count_d = 0;
++    valid_inst_count_d     = 0;
++    e2_parked_accept_err_o = '0;
+     for (int i = 0; i < N; i++) begin
+-      inst_accepted[i] = inst_ready_o[i] && inst_valid_i[i] && !ctx_flush_i[ctx_of(inst_data_i[i].rob_tag)];
+-      valid_inst_count_d += count_t'(inst_accepted[i]);
++      int actx;
++      actx = ctx_of(inst_data_i[i].rob_tag);
++      inst_accepted[i]       = inst_ready_o[i] && inst_valid_i[i] && !ctx_flush_i[actx];
++      valid_inst_count_d    += count_t'(inst_accepted[i]);
++      e2_accept_valid_o[i]   = inst_accepted[i];
++      e2_accept_ctx_o[i]     = CTX_BITS'(actx);
++      e2_accept_is_tile_o[i] = is_vme_tile_inst(inst_data_i[i]);
++      e2_accept_rob_tag_o[i] = inst_data_i[i].rob_tag;
++      if (inst_accepted[i] && e2_accept_is_tile_o[i] && e1_region_parked_i[actx]) begin
++        e2_parked_accept_err_o[actx] = 1'b1;
++      end
+     end
+   end
+ 

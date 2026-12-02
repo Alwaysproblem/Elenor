@@ -170,3 +170,11 @@ coralnpu:w3/0201-rvv-owner-context.patch
 #   hdl/verilog/rvv/design/rvv_backend.sv (per-Context u_lsu_rs with ctx-ready RR egress arbiter, per-Context ordered FCSR flags ledger, u_lsu_remap & Zvt wiring)
 #   hdl/verilog/rvv/design/RvvCore.sv (export C043 sideband/ledger/observability ports with backward-compatible defaults)
 coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch
+#
+# [C044 / W3-03] E1 pre-queue region lease dispatch gate & E2 RvvFrontEnd
+#   accepted-beat atomic consume lines (single integration pass across W2/W3):
+#   hdl/verilog/rvv/design/RvvFrontEnd.sv (export exact inst_accepted E2 consume lines, combinational tile classifier matching RvvDecode.scala:215-333, and E1 parked guard monitor)
+#   hdl/verilog/rvv/design/RvvCore.sv (plumb E2 accept-consume lines, E1 parked guard, and vme_rt_owner_o with backward-compatible defaults)
+#   hdl/chisel/src/coralnpu/rvv/{RvvInterface,RvvCore}.scala (Option.when(p.enableVme) E1/E2 ports; scalar-only builds unchanged)
+#   hdl/chisel/src/coralnpu/scalar/SCore.scala (if (p.enableVme) wire Scheduler E1 request/allow, redirect, and RvvCore E2 lines through CoreContextIO)
+coralnpu:w3/0301-vme-region-lease.patch

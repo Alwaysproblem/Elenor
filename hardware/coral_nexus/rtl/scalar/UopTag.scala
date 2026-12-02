@@ -405,6 +405,16 @@ class CoreContextIO(p: Parameters) extends Bundle {
   // keep their exact IO shape and need no launch injection.
   val launchA0Valid = Option.when(p.externalScalarLsu)(Input(Vec(p.contextCount, Bool())))
   val launchA0Data  = Option.when(p.externalScalarLsu)(Input(UInt(p.xlen.W)))
+  // C044 (W3-03): W2 dispatch gate E1 pre-queue request/allow & redirect and RvvFrontEnd
+  // E2 accepted-beat consume lines (gated on p.enableVme; scalar-only Core IO unchanged).
+  val vmeE1ReqValid     = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
+  val vmeE1HeadOpSeq    = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.ownerOpSeqBits.W))))
+  val vmeE1Allow        = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
+  val vmeE1RegionParked = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
+  val vmeE1Redirect     = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
+  val vmeE2AcceptValid  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
+  val vmeE2AcceptCtx    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
+  val vmeE2AcceptIsTile = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
 }
 
 /** Live parent-instruction identities indexed by (Context, physical ROB slot).

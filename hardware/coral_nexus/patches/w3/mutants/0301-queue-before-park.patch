@@ -1,0 +1,16 @@
+diff --git a/vme_region_lease.sv b/vme_region_lease.sv
+index 7bc864b..3d6e3eb 100644
+--- a/vme_region_lease.sv
++++ b/vme_region_lease.sv
+@@ -724,9 +724,9 @@ module vme_region_lease
+                   inst_rr_ptr_d           = INST_BITS'((sel_inst + 1) % INSTANCES);
+                   d_grant                 = d_grant + {{(COUNTER_BITS-1){1'b0}}, 1'b1};
+                 end else begin
+-                  // No free instance -> register sole waiter at E1 (requires_accepted=false)
++                  // MUTANT: queue-before-park lets parked target enter shared RVV queue (HOL!)
+                   e1_park_o[c]                  = 1'b1;
+-                  e1_allow_o[c]                 = 1'b0;
++                  e1_allow_o[c]                 = 1'b1;
+                   phase_d[c]                    = PHASE_PARKED;
+                   waiter_d[c].valid             = 1'b1;
+                   waiter_d[c].ctx_id            = CTX_BITS'(c);

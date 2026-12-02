@@ -1,0 +1,24 @@
+diff --git a/vme_region_lease.sv b/vme_region_lease.sv
+index 7bc864b..7cf7324 100644
+--- a/vme_region_lease.sv
++++ b/vme_region_lease.sv
+@@ -300,14 +300,13 @@ module vme_region_lease
+   // ---------------------------------------------------------------------------
+   always_comb begin
+     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+-      w6_region_done_valid_o[c] = (phase_q[c] == PHASE_END_DRAIN) && rdone_req_pending_q[c];
++      // MUTANT: cancel drain wrongly publishes success region_done (EV_DONE)!
++      w6_region_done_valid_o[c] = ((phase_q[c] == PHASE_END_DRAIN) && rdone_req_pending_q[c]) ||
++                                  ((phase_q[c] == PHASE_CANCEL_DRAIN) && (accepted_unsettled_q[c] == '0));
+       w6_region_done_id_o[c]    = ctx_region_id_q[c];
+-      w6_region_done_gen_o[c]   = ctx_gen_i[c];
++      w6_region_done_gen_o[c]   = (phase_q[c] == PHASE_CANCEL_DRAIN) ? drain_gen_q[c] : ctx_gen_i[c];
+ 
+-      // Failure terminal emitted ONLY in PHASE_CANCEL_DRAIN once all accepted
+-      // ops have settled/isolated; NEVER asserts w6_region_done_valid_o!
+-      w6_fail_term_valid_o[c]   = (phase_q[c] == PHASE_CANCEL_DRAIN) &&
+-                                  (accepted_unsettled_q[c] == '0);
++      w6_fail_term_valid_o[c]   = 1'b0;
+       w6_fail_term_id_o[c]      = ctx_region_id_q[c];
+       w6_fail_term_gen_o[c]     = drain_gen_q[c];
+       w6_fail_term_code_o[c]    = fault_code_q[c];

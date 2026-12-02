@@ -1,0 +1,44 @@
+diff --git a/vme_region_lease.sv b/vme_region_lease.sv
+index 7bc864b..35d97e9 100644
+--- a/vme_region_lease.sv
++++ b/vme_region_lease.sv
+@@ -724,22 +724,24 @@ module vme_region_lease
+                   inst_rr_ptr_d           = INST_BITS'((sel_inst + 1) % INSTANCES);
+                   d_grant                 = d_grant + {{(COUNTER_BITS-1){1'b0}}, 1'b1};
+                 end else begin
+-                  // No free instance -> register sole waiter at E1 (requires_accepted=false)
+-                  e1_park_o[c]                  = 1'b1;
+-                  e1_allow_o[c]                 = 1'b0;
+-                  phase_d[c]                    = PHASE_PARKED;
+-                  waiter_d[c].valid             = 1'b1;
+-                  waiter_d[c].ctx_id            = CTX_BITS'(c);
+-                  waiter_d[c].region_id         = '0;
+-                  waiter_d[c].requested_at_tick = tick_q;
+-                  waiter_d[c].head_inst_seq     = e1_head_op_seq_i[c];
+-                  waiter_d[c].mode_snapshot     = e1_mode_snapshot_i[c];
+-                  waiter_d[c].generation        = ctx_gen_i[c];
+-                  if (int'(waiter_cnt_d) < CONTEXT_COUNT) begin
+-                    waiter_fifo_d[int'(waiter_cnt_d)] = CTX_BITS'(c);
+-                    waiter_cnt_d = waiter_cnt_d + {{(WCNT_BITS-1){1'b0}}, 1'b1};
++                  // MUTANT: wrongly gates waiter registration on e2_accept_valid_i (livelock!)
++                  e1_park_o[c]  = 1'b1;
++                  e1_allow_o[c] = 1'b0;
++                  if (e2_accept_valid_i[c]) begin
++                    phase_d[c]                    = PHASE_PARKED;
++                    waiter_d[c].valid             = 1'b1;
++                    waiter_d[c].ctx_id            = CTX_BITS'(c);
++                    waiter_d[c].region_id         = '0;
++                    waiter_d[c].requested_at_tick = tick_q;
++                    waiter_d[c].head_inst_seq     = e1_head_op_seq_i[c];
++                    waiter_d[c].mode_snapshot     = e1_mode_snapshot_i[c];
++                    waiter_d[c].generation        = ctx_gen_i[c];
++                    if (int'(waiter_cnt_d) < CONTEXT_COUNT) begin
++                      waiter_fifo_d[int'(waiter_cnt_d)] = CTX_BITS'(c);
++                      waiter_cnt_d = waiter_cnt_d + {{(WCNT_BITS-1){1'b0}}, 1'b1};
++                    end
++                    d_park = d_park + {{(COUNTER_BITS-1){1'b0}}, 1'b1};
+                   end
+-                  d_park = d_park + {{(COUNTER_BITS-1){1'b0}}, 1'b1};
+                 end
+               end else begin
+                 ctx_proto_fault[c]      = 1'b1;
