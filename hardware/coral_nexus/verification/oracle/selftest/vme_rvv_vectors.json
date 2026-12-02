@@ -1,0 +1,325 @@
+{
+  "schema": "cn_oracle_vme_rvv_vectors/v1",
+  "card": "C047",
+  "profile": "w3_bf16_fp32_rod_v1",
+  "note": "Independent hand-derived bitwise vectors per sealed w3_numeric_profile_v1.yaml & w3_vme_decl_abi_v1.json (>=1 per rule; >=3 for mask, TK, and overflow classes).",
+  "vme_cell_vectors": [
+    {
+      "id": "vme_mul_exact_tk1",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["MUL-01", "TKG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x3f80", "0x4000"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x40000000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_mul_two_lane_tk2",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["MUL-01", "TKG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x3f80", "0x4000"],
+        ["0x4040", "0x3f80"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x40a00000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_jam_large_gap",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["JAM-01", "MUL-01", "ROD-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x4980", "0x3f80"],
+        ["0x3580", "0x3580"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x49800001",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_mul_overflow_pos_inf",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["OVF-MUL-01", "FLG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x7f7f", "0x3f80"],
+        ["0x7f7f", "0x3f80"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x7f800000",
+      "expected_fflags": 4,
+      "kd01": false
+    },
+    {
+      "id": "vme_mul_overflow_neg_inf",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["OVF-MUL-01", "FLG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0xff7f", "0x3f80"],
+        ["0xff7f", "0x3f80"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0xff800000",
+      "expected_fflags": 4,
+      "kd01": false
+    },
+    {
+      "id": "vme_mul_overflow_threshold_no_ovf",
+      "class_id": "vme.bf16_mul_rod_jam",
+      "rules": ["OVF-MUL-01", "ROD-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x7f7f", "0x3f80"],
+        ["0x3f80", "0x3f80"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x7f7f0001",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_acc_overflow_pos_max_norm_kd01",
+      "class_id": "vme.fp32_acc_rod_max_norm",
+      "rules": ["ACC-01", "OVF-ACC-01", "FLG-01"],
+      "old_fp32": "0x7f7fffff",
+      "pairs_bf16": [
+        ["0x7f7f", "0x3f80"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x7f7fffff",
+      "expected_fflags": 4,
+      "kd01": true,
+      "kd01_raw_ref_fp32": "0x7f800000"
+    },
+    {
+      "id": "vme_acc_overflow_neg_max_norm_kd01",
+      "class_id": "vme.fp32_acc_rod_max_norm",
+      "rules": ["ACC-01", "OVF-ACC-01", "FLG-01"],
+      "old_fp32": "0xff7fffff",
+      "pairs_bf16": [
+        ["0xff7f", "0x3f80"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0xff7fffff",
+      "expected_fflags": 4,
+      "kd01": true,
+      "kd01_raw_ref_fp32": "0xff800000"
+    },
+    {
+      "id": "vme_acc_overflow_two_lane_kd01",
+      "class_id": "vme.fp32_acc_rod_max_norm",
+      "rules": ["ACC-01", "OVF-ACC-01", "FLG-01"],
+      "old_fp32": "0x7f000000",
+      "pairs_bf16": [
+        ["0x7e80", "0x3f80"],
+        ["0x7e80", "0x3f80"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x7f7fffff",
+      "expected_fflags": 4,
+      "kd01": true,
+      "kd01_raw_ref_fp32": "0x7f800000"
+    },
+    {
+      "id": "vme_acc_max_plus_half_ulp_no_ovf",
+      "class_id": "vme.fp32_acc_rod_max_norm",
+      "rules": ["ACC-01", "OVF-ACC-01", "ROD-01"],
+      "old_fp32": "0x7f7fffff",
+      "pairs_bf16": [
+        ["0x5900", "0x5900"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x7f7fffff",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_msk_inf_isolated",
+      "class_id": "vme.lane_mask_before_special",
+      "rules": ["MSK-01", "SPC-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x3f80", "0x4000"],
+        ["0x7f80", "0x0000"]
+      ],
+      "tk": 2,
+      "lane_mask": [true, false],
+      "expected_fp32": "0x40000000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_msk_snan_isolated",
+      "class_id": "vme.lane_mask_before_special",
+      "rules": ["MSK-01", "SPC-01"],
+      "old_fp32": "0x3f800000",
+      "pairs_bf16": [
+        ["0x7f81", "0x3f80"],
+        ["0x4000", "0x4000"]
+      ],
+      "tk": 2,
+      "lane_mask": [false, true],
+      "expected_fp32": "0x40a00000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_msk_all_off_preserves_acc",
+      "class_id": "vme.lane_mask_before_special",
+      "rules": ["MSK-01"],
+      "old_fp32": "0x40400000",
+      "pairs_bf16": [
+        ["0x7f80", "0x0000"],
+        ["0x7f81", "0xff80"]
+      ],
+      "tk": 2,
+      "lane_mask": [false, false],
+      "expected_fp32": "0x40400000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_msk_live_zero_times_inf_nv",
+      "class_id": "vme.lane_mask_before_special",
+      "rules": ["MSK-01", "SPC-01", "FLG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x7f80", "0x0000"],
+        ["0x3f80", "0x3f80"]
+      ],
+      "tk": 2,
+      "lane_mask": [true, false],
+      "expected_fp32": "0x7fc00000",
+      "expected_fflags": 16,
+      "kd01": false
+    },
+    {
+      "id": "vme_tkg_tk1_ignores_lane1",
+      "class_id": "vme.tk_grouping_and_cancellation",
+      "rules": ["TKG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x3f80", "0x4000"],
+        ["0x7f81", "0x7f80"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x40000000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_tkg_rod_vs_rne_tk1",
+      "class_id": "vme.tk_grouping_and_cancellation",
+      "rules": ["TKG-01", "ROD-01", "FLG-01"],
+      "old_fp32": "0x3f800003",
+      "pairs_bf16": [
+        ["0x3980", "0x3980"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x3f800003",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_tkg_cancel_plus_zero",
+      "class_id": "vme.tk_grouping_and_cancellation",
+      "rules": ["TKG-01", "CAN-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x3f80", "0x4000"],
+        ["0xbf80", "0x4000"]
+      ],
+      "tk": 2,
+      "expected_fp32": "0x00000000",
+      "expected_fflags": 0,
+      "kd01": false
+    },
+    {
+      "id": "vme_subnormal_prod_grid",
+      "class_id": "vme.tk_grouping_and_cancellation",
+      "rules": ["SUB-01", "FLG-01"],
+      "old_fp32": "0x00000000",
+      "pairs_bf16": [
+        ["0x0001", "0x3f80"],
+        ["0x0000", "0x0000"]
+      ],
+      "tk": 1,
+      "expected_fp32": "0x00010000",
+      "expected_fflags": 0,
+      "kd01": false
+    }
+  ],
+  "narrow_vectors": [
+    {
+      "id": "nar_tie_even",
+      "fp32": "0x3f808000",
+      "frm": 0,
+      "expected_bf16": "0x3f80",
+      "expected_fflags": 1
+    },
+    {
+      "id": "nar_tie_odd",
+      "fp32": "0x3f818000",
+      "frm": 0,
+      "expected_bf16": "0x3f82",
+      "expected_fflags": 1
+    },
+    {
+      "id": "nar_overflow_pos_inf",
+      "fp32": "0x7f7fffff",
+      "frm": 0,
+      "expected_bf16": "0x7f80",
+      "expected_fflags": 5
+    },
+    {
+      "id": "nar_overflow_neg_inf",
+      "fp32": "0xff7fffff",
+      "frm": 0,
+      "expected_bf16": "0xff80",
+      "expected_fflags": 5
+    },
+    {
+      "id": "nar_rtz_max_norm_inexact_no_of",
+      "fp32": "0x7f7fffff",
+      "frm": 1,
+      "expected_bf16": "0x7f7f",
+      "expected_fflags": 1
+    },
+    {
+      "id": "nar_snan_canonical",
+      "fp32": "0x7f800001",
+      "frm": 0,
+      "expected_bf16": "0x7fc0",
+      "expected_fflags": 16
+    },
+    {
+      "id": "nar_min_subnormal_exact",
+      "fp32": "0x00010000",
+      "frm": 0,
+      "expected_bf16": "0x0001",
+      "expected_fflags": 0
+    },
+    {
+      "id": "nar_tiny_underflow_uf_nx",
+      "fp32": "0x00000001",
+      "frm": 0,
+      "expected_bf16": "0x0000",
+      "expected_fflags": 3
+    }
+  ]
+}

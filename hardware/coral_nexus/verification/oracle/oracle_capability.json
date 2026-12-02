@@ -1,5 +1,5 @@
 {
-  "card": "C021",
+  "card": "C047",
   "classes": [
     {
       "category": "scalar_int",
@@ -163,84 +163,170 @@
     {
       "category": "bf16_vme",
       "class_id": "vme.bf16_mul_rod_jam",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x40000000",
+        "0x40a00000",
+        "0x49800001",
+        "0x7f800000",
+        "0xff800000",
+        "0x7f7f0001"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "NONE",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
       "owner": "C047",
       "reason": "BF16 batched multiply tree (26-bit aligned grid + jam + widening Inf) belongs to C047",
-      "status": "BLOCKED(\u5f52 C047)"
+      "status": "READY"
     },
     {
       "category": "bf16_vme",
       "class_id": "vme.fp32_acc_rod_max_norm",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x7f7fffff",
+        "0xff7fffff",
+        "0x7f7fffff",
+        "0x7f7fffff"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "KD-01",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BIT_ORACLE",
       "owner": "C047",
       "reason": "Accumulate-stage ROD overflow saturates to max-normal (0x7f7fffff); raw Spike yields Inf (KD-01)",
-      "status": "BLOCKED(\u5f52 C047)"
+      "status": "READY"
     },
     {
       "category": "bf16_vme",
       "class_id": "vme.lane_mask_before_special",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x40000000",
+        "0x40a00000",
+        "0x40400000",
+        "0x7fc00000"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "KD-02",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BIT_ORACLE",
       "owner": "C047",
       "reason": "Raw Spike vtfmm lacks lane-mask input; inactive lanes must mask before NaN/Inf classification",
-      "status": "BLOCKED(\u5f52 C047)"
+      "status": "READY"
     },
     {
       "category": "bf16_vme",
       "class_id": "vme.tk_grouping_and_cancellation",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x40000000",
+        "0x3f800003",
+        "0x00000000",
+        "0x00010000"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "NONE",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
       "owner": "C047",
       "reason": "TK1/TK2 grouping, tree +0 cancellation, subnormal grid, and OF/NV-only exposure belong to C047",
-      "status": "BLOCKED(\u5f52 C047)"
+      "status": "READY"
     },
     {
       "category": "bf16_rvv",
       "class_id": "rvv.bf16_narrow_rne_and_widen_fma",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x00013f80",
+        "0x00013f82",
+        "0x00057f80",
+        "0x0005ff80",
+        "0x00017f7f",
+        "0x00107fc0",
+        "0x00000001",
+        "0x00030000",
+        "0x40e00000",
+        "0x3f800000"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "NONE",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
       "owner": "C047",
       "reason": "vfncvtbf16.f.f.w RNE narrowing and vfwmaccbf16 vector bitwise oracle belong to C047",
-      "status": "BLOCKED(\u5f52 C047)"
+      "status": "READY"
     },
     {
       "category": "bf16_vme",
       "class_id": "vme.matrix_tile_state_ops",
-      "evidence_bits": [],
+      "evidence_bits": [
+        "0x00002442",
+        "0x40b00000",
+        "0x3fc00000"
+      ],
       "g2_blocking": false,
+      "g3_blocking": false,
       "gate_phase": "G3",
       "known_deviation": "NONE",
       "mandatory_in_g2": false,
-      "oracle_kind": "NONE",
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
       "owner": "C047",
-      "reason": "Matrix tile layout / state instructions belong to G3 C047",
-      "status": "BLOCKED(\u5f52 C047)"
+      "reason": "Matrix tile layout / state instructions and tail Tm/Tn (C047)",
+      "status": "READY"
+    },
+    {
+      "category": "fp32_rvv",
+      "class_id": "rvv.fp32_vector_ieee_and_flags",
+      "evidence_bits": [
+        "0x3f800000",
+        "0x40a00000",
+        "0x7f800000"
+      ],
+      "g2_blocking": false,
+      "g3_blocking": false,
+      "gate_phase": "G3",
+      "known_deviation": "NONE",
+      "mandatory_in_g2": false,
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
+      "owner": "C047",
+      "reason": "RVV FP32 vector arithmetic with full IEEE flags (C047)",
+      "status": "READY"
+    },
+    {
+      "category": "nexus_region",
+      "class_id": "vme.region_decl_fsm",
+      "evidence_bits": [
+        "0x0000000e",
+        "0x00000018"
+      ],
+      "g2_blocking": false,
+      "g3_blocking": false,
+      "gate_phase": "G3",
+      "known_deviation": "KD-04",
+      "mandatory_in_g2": false,
+      "mandatory_in_g3": true,
+      "oracle_kind": "BIT_ORACLE",
+      "owner": "C047",
+      "reason": "Independent region lease, chain declaration, and per-kernel mode FSM (C047)",
+      "status": "READY"
     }
   ],
   "pinned_sources": {
-    "known_deviations_sha256": "362d616de4b2fcfc6ac1c5addaeef21201ad78e6089cb6bc0027e8ef2c0db01f",
+    "known_deviations_sha256": "63dbeef6458ec695ed691f9d89692d2a03f4770e6cdc71b3247bc85838fe2762",
     "riscv_isa_sim_commit": "93a10ae685ac85bd3d8a62054f8f180a4f76fc82",
     "sealed_contracts": {
       "hardware/coral_nexus/protocol/cn_protocol_v1.yaml": "cf413745d5186406bcec6c5091658381514cdb0f903a4f0285e3e01bbb519e5e",
@@ -253,188 +339,352 @@
     "spike_seed_sha256": "064f4c1f22005899fa5106b822bfdc7034ffc9babc2f5821771589047f028a66"
   },
   "schema": "cn_oracle_capability/v1",
-  "scope": "scalar_isa_and_csr_core",
+  "scope": "scalar_and_vme_rvv_bitwise_oracle",
   "summary": {
-    "c047_blocked_classes": [
-      "vme.bf16_mul_rod_jam",
-      "vme.fp32_acc_rod_max_norm",
-      "vme.lane_mask_before_special",
-      "vme.tk_grouping_and_cancellation",
-      "rvv.bf16_narrow_rne_and_widen_fma",
-      "vme.matrix_tile_state_ops"
-    ],
+    "c047_blocked_classes": [],
     "g2_blocking_classes": [],
     "g2_ready": true,
+    "g3_blocking_classes": [],
+    "g3_ready": true,
+    "ready_g3_classes": 8,
     "ready_scalar_classes": 10
   },
   "t_row_oracle_status": [
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-01"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-02"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-03"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-04"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-05"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-06"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-07"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-08"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-09"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-10"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-11"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-12"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-13"
     },
     {
-      "c021_oracle_state": "SCALAR_ADDR_READY_INDEXED_C055",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-14"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-15"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ADDR_READY_INDEXED_C055",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-16"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-17"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-18"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-19"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-20"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-21"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-22"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-23"
     },
     {
-      "c021_oracle_state": "BLOCKED(\u5f52 C047)",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-24"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-25"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-26"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-27"
+    },
+    {
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
       "g2_blocking": false,
       "gate": "G3",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-28"
     },
     {
-      "c021_oracle_state": "BLOCKED(\u5f52 C047)",
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
       "g2_blocking": false,
       "gate": "G3",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-29"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-30"
     },
     {
-      "c021_oracle_state": "SCALAR_ORACLE_READY",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-31"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-32"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
       "g2_blocking": false,
       "gate": "G2",
       "matrix_oracle_kind": "observed_invariants",
       "t_id": "T-33"
     },
     {
-      "c021_oracle_state": "BLOCKED(\u5f52 C047)",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "pmu_counter_table",
+      "t_id": "T-34"
+    },
+    {
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
       "g2_blocking": false,
       "gate": "G3",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-39"
     },
     {
-      "c021_oracle_state": "DEFERRED_TO_W4_04_ORACLE",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-40"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-41"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-44"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-45"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-46"
+    },
+    {
+      "c047_oracle_state": "DEFERRED_TO_W4_04_ORACLE",
       "g2_blocking": false,
       "gate": "G4",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-50"
     },
     {
-      "c021_oracle_state": "BLOCKED(\u5f52 C047)",
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-51"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-54"
+    },
+    {
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
       "g2_blocking": false,
       "gate": "G4",
       "matrix_oracle_kind": "bit_oracle",
       "t_id": "T-61"
     },
     {
-      "c021_oracle_state": "DEFERRED_TO_W4_04_ORACLE",
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-62"
+    },
+    {
+      "c047_oracle_state": "SCALAR_ORACLE_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-64"
+    },
+    {
+      "c047_oracle_state": "DEFERRED_TO_W4_04_ORACLE",
       "g2_blocking": false,
       "gate": "G4",
       "matrix_oracle_kind": "scenario_oracle",
       "t_id": "T-65"
+    },
+    {
+      "c047_oracle_state": "BIT_ORACLE_G3_READY",
+      "g2_blocking": false,
+      "gate": "G3",
+      "matrix_oracle_kind": "observed_invariants",
+      "t_id": "T-68"
     }
   ]
 }

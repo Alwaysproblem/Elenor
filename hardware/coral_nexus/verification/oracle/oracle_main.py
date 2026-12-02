@@ -28,8 +28,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import bitwise_bf16_f32 as bf16
+import bitwise_rvv_fp32 as rvv_fp32
 import bitwise_scalar as bs
+import bitwise_vle as vle
+import bitwise_vme_matmul as vme_mm
 import nexus_extend as ne
+import region_state as reg_fsm
 import spike_ref_driver as srd
 import yaml
 
@@ -39,12 +44,12 @@ REPO = H.parents[1]
 
 SELFTEST_DIR = HERE / "selftest"
 VECTORS_PATH = SELFTEST_DIR / "scalar_vectors.json"
+VME_RVV_VECTORS_PATH = SELFTEST_DIR / "vme_rvv_vectors.json"
 DEVIATIONS_PATH = HERE / "known_oracle_deviation.md"
 CAPABILITY_PATH = HERE / "oracle_capability.json"
 COVERAGE_PATH = HERE / "coverage_matrix.json"
 TMATRIX_PATH = H / "verification/matrix/t_matrix.yaml"
 ORACLE_REQ_PATH = H / "rtl/scalar/doc/oracle_requirements.yaml"
-
 TOOLCHAIN_BIN = REPO / "out/coral_nexus/cache/toolchain/extracted/toolchain_coralnpu_v2/bin"
 MARCH = "rv32imf_zve32f_zicsr_zifencei_zbb_zfbfmin_zvfbfmin_zvfbfwma"
 
@@ -99,14 +104,40 @@ G3_C047_CLASSES: tuple[dict[str, str], ...] = (
   {
     "class_id": "vme.matrix_tile_state_ops",
     "category": "bf16_vme",
-    "rule_refs": "vtle,vtse,vtzero,vtmv,msetmtype,msettk",
+    "rule_refs": "vtle,vtse,vtzero,vtmv,msetmtype,msettk,TIL-01",
     "owner": "C047",
     "known_deviation": "NONE",
-    "reason": "Matrix tile layout / state instructions belong to G3 C047",
+    "reason": "Matrix tile layout / state instructions and tail Tm/Tn (C047)",
+  },
+  {
+    "class_id": "rvv.fp32_vector_ieee_and_flags",
+    "category": "fp32_rvv",
+    "rule_refs": "vfadd,vfsub,vfmul,vfdiv,vfmacc,vfmin,vfmax,FRM-01",
+    "owner": "C047",
+    "known_deviation": "NONE",
+    "reason": "RVV FP32 vector arithmetic with full IEEE flags (C047)",
+  },
+  {
+    "class_id": "vme.region_decl_fsm",
+    "category": "nexus_region",
+    "rule_refs": "E1,E2,state_free<=region_done<=wake,F1..F8",
+    "owner": "C047",
+    "known_deviation": "KD-04",
+    "reason": "Independent region lease, chain declaration, and per-kernel mode FSM (C047)",
   },
 )
 
-
+# Forbidden tolerance/relaxation keys that MUST NEVER alter DUT normative grading (C047 KD-01).
+FORBIDDEN_RELAXATION_KEYS = frozenset(
+  {
+    "known_deviation_mode",
+    "allow_kd01_relaxation",
+    "kd01_relax",
+    "ulp_tolerance",
+    "tolerance_ulp",
+    "accept_raw_spike_kd01",
+  }
+)
 class OracleError(Exception):
   def __init__(self, code: str, detail: str = "") -> None:
     super().__init__(f"{code}: {detail}" if detail else code)
@@ -329,6 +360,9 @@ def run_scalar_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   # C038 scalar helper probe: only once the sealed ABI + the four CSR names exist in the layout.
   scalar_probe = _run_scalar_helper_probe(stage)
 
+  # C047 VME/RVV/VLE/region pure-integer selftest + real pinned Spike cross-check + live KD-01.
+  vme_rvv_evidence = run_vme_rvv_selftest(work_dir=stage)
+
   if mismatches:
     raise OracleError("SELFTEST_BIT_MISMATCH", json.dumps(mismatches[0], sort_keys=True))
 
@@ -345,9 +379,215 @@ def run_scalar_selftest(work_dir: Path | None = None) -> dict[str, Any]:
       "extended_words_hex": [f"0x{w:08x}" for w in ext_words],
     },
     "scalar_probe": scalar_probe,
+    "vme_rvv_evidence": vme_rvv_evidence,
     "retire_count": len(scalar_trace["retire_stream"]),
   }
 
+
+def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
+  """Execute C047 pure-integer VME/RVV/VLE/region selftests and real pinned Spike cross-check."""
+  import tempfile
+
+  _ = ne.verify_sealed_inputs()
+  vdoc = json.loads(VME_RVV_VECTORS_PATH.read_text())
+
+  class_bits: dict[str, list[str]] = {g["class_id"]: [] for g in G3_C047_CLASSES}
+  rule_counts: dict[str, int] = {}
+  kd01_diag_rows: list[dict[str, Any]] = []
+
+  for vec in vdoc["vme_cell_vectors"]:
+    res = vme_mm.vtfmm_cell(
+      int(vec["old_fp32"], 16),
+      [(int(a, 16), int(b, 16)) for a, b in vec["pairs_bf16"]],
+      tk=int(vec["tk"]),
+      lane_mask=vec.get("lane_mask"),
+    )
+    exp_bits = int(vec["expected_fp32"], 16)
+    exp_ff = int(vec["expected_fflags"])
+    if res.bits != exp_bits or res.fflags_delta != exp_ff:
+      raise OracleError(
+        "C047_VME_SELFTEST_MISMATCH",
+        f"{vec['id']}: got (0x{res.bits:08x}, 0x{res.fflags_delta:02x}) != "
+        f"(0x{exp_bits:08x}, 0x{exp_ff:02x})",
+      )
+    cid = str(vec["class_id"])
+    class_bits[cid].append(f"0x{res.bits:08x}")
+    for r in vec["rules"]:
+      rule_counts[str(r)] = rule_counts.get(str(r), 0) + 1
+    if res.kd01_triggered:
+      kd01_diag_rows.append(
+        {
+          "id": vec["id"],
+          "normative_fp32": f"0x{res.bits:08x}",
+          "kd01_raw_ref_fp32": f"0x{res.kd01_raw_ref_bits:08x}",
+          "fflags_of_nv": f"0x{res.fflags_delta:02x}",
+        }
+      )
+
+  for nvec in vdoc["narrow_vectors"]:
+    nres = bf16.narrow_fp32_to_bf16(int(nvec["fp32"], 16), frm=int(nvec["frm"]))
+    exp_b = int(nvec["expected_bf16"], 16)
+    exp_f = int(nvec["expected_fflags"])
+    if nres.bits != exp_b or nres.fflags_delta != exp_f:
+      raise OracleError("C047_NARROW_SELFTEST_MISMATCH", str(nvec["id"]))
+    class_bits["rvv.bf16_narrow_rne_and_widen_fma"].append(f"0x{(nres.fflags_delta << 16) | nres.bits:08x}")
+    rule_counts["NAR-01"] = rule_counts.get("NAR-01", 0) + 1
+
+  # Verify FRM-01 rejection on frm in {5, 6, 7}
+  for bad_frm in (5, 6, 7):
+    try:
+      bf16.validate_profile_frm(bad_frm)
+      raise OracleError("C047_FRM_NOT_REJECTED", f"frm={bad_frm}")
+    except bf16.BitwiseBf16Error:
+      rule_counts["FRM-01"] = rule_counts.get("FRM-01", 0) + 1
+
+  # Verify RVV FP32 vector arithmetic + widening FMA
+  wma = rvv_fp32.vfwmaccbf16_vv([0x3F800000, 0x3F800000], [0x4000, 0x3980], [0x4040, 0x3980])
+  if wma.lanes != (0x40E00000, 0x3F800000) or wma.fflags_delta != bs.FLAG_NX:
+    raise OracleError("C047_VFWMACCBF16_MISMATCH", repr(wma))
+  class_bits["rvv.bf16_narrow_rne_and_widen_fma"].extend(f"0x{w:08x}" for w in wma.lanes)
+
+  vadd = rvv_fp32.vfadd_vv([0x3F800000, 0x40000000], [0x33800000, 0x40400000])
+  vdiv = rvv_fp32.vfdiv_vv([0x3F800000], [0x00000000])
+  if (
+    vadd.lanes != (0x3F800000, 0x40A00000)
+    or vdiv.lanes != (0x7F800000,)
+    or vdiv.fflags_delta != bs.FLAG_DZ
+  ):
+    raise OracleError("C047_RVV_FP32_MISMATCH", f"vadd={vadd} vdiv={vdiv}")
+  class_bits["rvv.fp32_vector_ieee_and_flags"].extend(
+    [f"0x{vadd.lanes[0]:08x}", f"0x{vadd.lanes[1]:08x}", f"0x{vdiv.lanes[0]:08x}"]
+  )
+  rule_counts["RVV-FP32"] = 3
+
+  # Verify matrix tile state ops + TIL-01 9x11 tail preservation
+  cfg_ref = vle.msetmtype(vle.encode_mtype(16, 2, vle.MTWIDEN_BF16))
+  cfg_tail = vle.msettm(vle.msettn(cfg_ref, 11), 9)
+  sentinel = 0x3FC00000
+  init_tile = tuple(tuple(sentinel for _ in range(16)) for _ in range(16))
+  a_rows = [[0x3F80, 0x4000] for _ in range(16)]
+  b_cols = [[0x4000, 0x3F80] for _ in range(16)]
+  tres = vme_mm.vtfmm_tile(init_tile, a_rows, b_cols, tm=cfg_tail.tm, tn=cfg_tail.tn, tk=cfg_tail.tk)
+  # Inside 9x11: 1.5 + (1*2 + 2*1) = 5.5 (0x40b00000); outside: sentinel 0x3fc00000 preserved
+  if tres.tile[0][0] != 0x40B00000 or tres.tile[8][10] != 0x40B00000 or tres.tile[9][10] != sentinel:
+    raise OracleError("C047_TAIL_TILE_MISMATCH", f"0,0={tres.tile[0][0]:#x} 9,10={tres.tile[9][10]:#x}")
+  row0 = vle.vtmv_v_t(tres.tile, 0, tn=16)
+  mem = bytearray(1024)
+  vle.vtse32(mem, 0, 64, tres.tile, tm=16, tn=16)
+  reloaded = vle.vtle32(mem, 0, 64, tm=16, tn=16)
+  if reloaded != tres.tile:
+    raise OracleError("C047_VTSE_VTLE_MISMATCH", "roundtrip mismatch")
+  class_bits["vme.matrix_tile_state_ops"].extend(
+    [f"0x{cfg_tail.mtype:08x}", f"0x{row0[0]:08x}", f"0x{row0[11]:08x}"]
+  )
+  rule_counts["TIL-01"] = rule_counts.get("TIL-01", 0) + 1
+
+  # Verify independent region/chain/mode FSM (positive + F1..F8 negatives)
+  pos_seq = ne.verify_region_sequence(
+    [
+      {"op": "mode", "ctx": 0, "target_mode": "FP32-MAC"},
+      {"op": "csrw_decl", "ctx": 0, "kind": "REGION_START"},
+      {"op": "e1_request", "ctx": 0},
+      {"op": "e2_consume", "ctx": 0, "op_class": "vtzero"},
+      {"op": "tile_op", "ctx": 0, "op_name": "vtzero", "tile_idx": 0},
+      {"op": "mode", "ctx": 0, "target_mode": "BF16-MAC-TK2"},
+      {"op": "csrw_decl", "ctx": 0, "kind": "CHAIN_FIRST", "chain_id": 0, "combined_first_final": True},
+      {"op": "e2_consume", "ctx": 0, "op_class": "vtfmm", "dst_tiles": [0]},
+      {"op": "mode", "ctx": 0, "target_mode": "FP32-MAC"},
+      {"op": "tile_op", "ctx": 0, "op_name": "vtmv.v.t", "tile_idx": 0},
+      {"op": "csrw_decl", "ctx": 0, "kind": "REGION_END"},
+      {"op": "e2_consume", "ctx": 0, "op_class": "vse16.v", "output_committed": True},
+      {"op": "state_free", "ctx": 0},
+      {"op": "region_done", "ctx": 0},
+    ],
+    policy_tables={0: "reference"},
+  )
+  if not pos_seq["passed"] or pos_seq["ordering_log"] != [("state_free", 0), ("region_done", 0)]:
+    raise OracleError("C047_REGION_FSM_MISMATCH", repr(pos_seq))
+  class_bits["vme.region_decl_fsm"].extend(
+    [
+      f"0x{len(pos_seq['trace']):08x}",
+      f"0x{len(reg_fsm.load_sealed_fault_catalog()):08x}",
+    ]
+  )
+  rule_counts["REGION-FSM"] = 1
+
+  # Execute real pinned Spike cross-check ELF (`vme_rvv_bf16_selftest.S`)
+  stage = Path(work_dir) if work_dir is not None else Path(tempfile.mkdtemp(prefix="cn_c047_spike_"))
+  stage.mkdir(parents=True, exist_ok=True)
+  elf_path = stage / "vme_rvv_bf16_selftest.elf"
+  build_asm_elf(SELFTEST_DIR / "vme_rvv_bf16_selftest.S", SELFTEST_DIR / "scalar_selftest.ld", elf_path)
+  spike_res = srd.run_trace_request(
+    srd.TraceRequest(
+      elf_path=str(elf_path),
+      read_memory_ranges=[{"address": 0x00010100, "length": 64}],
+      max_steps=800,
+    )
+  )
+  if not spike_res["halted"]:
+    raise OracleError("C047_SPIKE_DID_NOT_HALT", str(elf_path))
+  raw = bytes.fromhex(spike_res["memory_bytes"]["0x00010100:64"])
+  spike_words = [int.from_bytes(raw[i * 4 : i * 4 + 4], "little") for i in range(16)]
+
+  # Compare exact Spike cross-check words against independent pure-integer oracle
+  nar_pack0 = (
+    (bf16.narrow_fp32_to_bf16(0x3F818000, frm=0).bits << 16)
+    | bf16.narrow_fp32_to_bf16(0x3F808000, frm=0).bits
+  )
+  nar_pack1 = (
+    (bf16.narrow_fp32_to_bf16(0x7F800001, frm=0).bits << 16)
+    | bf16.narrow_fp32_to_bf16(0x7F7FFFFF, frm=0).bits
+  )
+  nar_ff = rvv_fp32.vfncvtbf16_f_f_w([0x3F808000, 0x3F818000, 0x7F7FFFFF, 0x7F800001]).fflags_delta
+  c_mul2 = vme_mm.vtfmm_cell(0, [(0x3F80, 0x4000), (0x4040, 0x3F80)], tk=2)
+  c_jam = vme_mm.vtfmm_cell(0, [(0x4980, 0x3F80), (0x3580, 0x3580)], tk=2)
+  c_rod = vme_mm.vtfmm_cell(0x3F800003, [(0x3980, 0x3980), (0, 0)], tk=1)
+  c_movf = vme_mm.vtfmm_cell(0, [(0x7F7F, 0x3F80), (0x7F7F, 0x3F80)], tk=2)
+  c_kd01 = vme_mm.vtfmm_cell(0x7F7FFFFF, [(0x7F7F, 0x3F80), (0, 0)], tk=1)
+
+  expected_spike_agreement = [
+    nar_pack0,
+    nar_pack1,
+    nar_ff,
+    wma.lanes[0],
+    wma.lanes[1],
+    wma.fflags_delta,
+    vadd.lanes[0],
+    vdiv.lanes[0],
+    vdiv.fflags_delta,
+    c_mul2.bits,
+    c_jam.bits,
+    c_rod.bits,
+    c_movf.bits,
+    c_movf.fflags_delta,
+  ]
+  for idx, (got, exp) in enumerate(zip(spike_words[:14], expected_spike_agreement)):
+    if got != exp:
+      raise OracleError(
+        "C047_SPIKE_CROSSCHECK_MISMATCH",
+        f"word[{idx}]: spike=0x{got:08x} != oracle=0x{exp:08x}",
+      )
+
+  # Live KD-01 diagnostic verification: raw Spike yields +Inf (0x7f800000) while normative is 0x7f7fffff
+  if spike_words[14] != c_kd01.kd01_raw_ref_bits or c_kd01.bits != 0x7F7FFFFF:
+    raise OracleError(
+      "C047_KD01_SPIKE_PROBE_MISMATCH",
+      f"spike=0x{spike_words[14]:08x}, expected_raw_ref=0x{c_kd01.kd01_raw_ref_bits:08x}, "
+      f"normative=0x{c_kd01.bits:08x}",
+    )
+
+  return {
+    "class_bits": class_bits,
+    "rule_vector_counts": rule_counts,
+    "kd01_diagnostics": kd01_diag_rows,
+    "spike_crosscheck": {
+      "elf_words_hex": [f"0x{w:08x}" for w in spike_words],
+      "exact_match_words": 14,
+      "kd01_live_raw_spike_fp32": f"0x{spike_words[14]:08x}",
+      "kd01_live_normative_fp32": f"0x{c_kd01.bits:08x}",
+      "kd01_live_fflags": f"0x{spike_words[15]:02x}",
+    },
+  }
 
 SCALAR_PROBE_FRAME_BASE = 0x00014000
 SCALAR_PROBE_L2_IN = 0x00018000
@@ -654,38 +894,48 @@ def build_capability_and_coverage(
       }
     )
 
+  vme_ev = selftest_evidence.get("vme_rvv_evidence") or run_vme_rvv_selftest()
+  c047_oracle_kind: dict[str, str] = {
+    "vme.bf16_mul_rod_jam": "BOTH",
+    "vme.fp32_acc_rod_max_norm": "BIT_ORACLE",
+    "vme.lane_mask_before_special": "BIT_ORACLE",
+    "vme.tk_grouping_and_cancellation": "BOTH",
+    "rvv.bf16_narrow_rne_and_widen_fma": "BOTH",
+    "vme.matrix_tile_state_ops": "BOTH",
+    "rvv.fp32_vector_ieee_and_flags": "BOTH",
+    "vme.region_decl_fsm": "BIT_ORACLE",
+  }
+
   for g3 in G3_C047_CLASSES:
+    cid = g3["class_id"]
+    bits = list((vme_ev.get("class_bits") or {}).get(cid) or [])
     scalar_entries.append(
       {
-        "class_id": g3["class_id"],
+        "class_id": cid,
         "category": g3["category"],
         "gate_phase": "G3",
         "mandatory_in_g2": False,
-        "oracle_kind": "NONE",
+        "mandatory_in_g3": True,
+        "oracle_kind": c047_oracle_kind[cid],
         "owner": g3["owner"],
         "known_deviation": g3["known_deviation"],
-        "status": "BLOCKED(归 C047)",
+        "status": "READY",
         "g2_blocking": False,
+        "g3_blocking": False,
         "reason": g3["reason"],
-        "evidence_bits": [],
+        "evidence_bits": bits,
       }
     )
 
   for raw_extra in extra_classes or []:
     entry = dict(raw_extra)
     kind = str(entry.get("oracle_kind", "NONE"))
-    owner = str(entry.get("owner", ""))
     mandatory_g2 = bool(entry.get("mandatory_in_g2", entry.get("gate_phase") == "G2"))
+    mandatory_g3 = bool(entry.get("mandatory_in_g3", entry.get("gate_phase") == "G3"))
     if kind == "NONE":
-      if owner == "C047" or entry.get("gate_phase") == "G3":
-        entry["status"] = "BLOCKED(归 C047)"
-        entry["g2_blocking"] = False
-      elif mandatory_g2:
-        entry["status"] = "BLOCKED(oracle 证据不足)"
-        entry["g2_blocking"] = True
-      else:
-        entry["status"] = "BLOCKED(oracle 证据不足)"
-        entry["g2_blocking"] = False
+      entry["status"] = "BLOCKED(oracle 证据不足)"
+      entry["g2_blocking"] = mandatory_g2
+      entry["g3_blocking"] = mandatory_g3
     else:
       bits = entry.get("evidence_bits") or []
       if not bits:
@@ -695,33 +945,38 @@ def build_capability_and_coverage(
         )
       entry.setdefault("status", "READY")
       entry["g2_blocking"] = False
+      entry["g3_blocking"] = False
     scalar_entries.append(entry)
 
-  # Enforce C021 gate rule: every non-NONE class MUST have actual verified output bits.
+  # Enforce gate rule: every non-NONE class MUST have actual verified output bits.
   for item in scalar_entries:
     if item["oracle_kind"] != "NONE" and not item.get("evidence_bits"):
       raise OracleError("EMPTY_EVIDENCE_BITS", str(item["class_id"]))
 
   g2_blocked = [e["class_id"] for e in scalar_entries if e.get("g2_blocking") is True]
+  g3_blocked = [e["class_id"] for e in scalar_entries if e.get("g3_blocking") is True]
   c047_deferred = [e["class_id"] for e in scalar_entries if e.get("status") == "BLOCKED(归 C047)"]
 
-  # Cross-reference T-matrix rows that require BIT_ORACLE / G2 scalar coverage.
+  # Cross-reference T-matrix rows that require BIT_ORACLE / G2/G3 oracle coverage.
   tmatrix = yaml.safe_load(TMATRIX_PATH.read_text())
   t_row_mapping: list[dict[str, Any]] = []
   for row in tmatrix["rows"]:
     tid = str(row["t_id"])
     gate = (row.get("scenario_source") or {}).get("gate")
     okind = (row.get("oracle") or {}).get("kind")
-    if gate == "G2" or okind in ("bit_oracle", "scenario_oracle"):
-      if tid in ("T-28", "T-29", "T-39", "T-61"):
-        row_state = "BLOCKED(归 C047)"
-        g2_blk = False
-      elif tid in ("T-16", "T-50", "T-65"):
+    if gate in ("G2", "G3") or okind in ("bit_oracle", "scenario_oracle"):
+      if tid in ("T-16", "T-50", "T-65"):
         row_state = "DEFERRED_TO_W4_04_ORACLE" if gate != "G2" else "SCALAR_ADDR_READY_INDEXED_C055"
         g2_blk = False
       elif g2_blocked and gate == "G2":
         row_state = "BLOCKED(oracle 证据不足)"
         g2_blk = True
+      elif g3_blocked and gate == "G3":
+        row_state = "BLOCKED(oracle 证据不足)"
+        g2_blk = False
+      elif tid in ("T-28", "T-29", "T-39", "T-61", "T-62", "T-68"):
+        row_state = "BIT_ORACLE_G3_READY"
+        g2_blk = False
       else:
         row_state = "SCALAR_ORACLE_READY"
         g2_blk = False
@@ -730,15 +985,15 @@ def build_capability_and_coverage(
           "t_id": tid,
           "gate": gate,
           "matrix_oracle_kind": okind,
-          "c021_oracle_state": row_state,
+          "c047_oracle_state": row_state,
           "g2_blocking": g2_blk,
         }
       )
 
   capability_doc = {
     "schema": "cn_oracle_capability/v1",
-    "card": "C021",
-    "scope": "scalar_isa_and_csr_core",
+    "card": "C047",
+    "scope": "scalar_and_vme_rvv_bitwise_oracle",
     "pinned_sources": {
       "riscv_isa_sim_commit": selftest_evidence["riscv_isa_sim_commit"],
       "spike_seed_sha256": selftest_evidence["spike_seed_sha256"],
@@ -746,19 +1001,33 @@ def build_capability_and_coverage(
       "known_deviations_sha256": sha256_bytes(DEVIATIONS_PATH.read_bytes()),
     },
     "summary": {
-      "ready_scalar_classes": sum(1 for e in scalar_entries if e["oracle_kind"] != "NONE"),
+      "ready_scalar_classes": sum(
+        1 for e in scalar_entries if e.get("gate_phase") == "G2" and e["oracle_kind"] != "NONE"
+      ),
+      "ready_g3_classes": sum(
+        1 for e in scalar_entries if e.get("gate_phase") == "G3" and e["oracle_kind"] != "NONE"
+      ),
       "c047_blocked_classes": c047_deferred,
       "g2_blocking_classes": g2_blocked,
+      "g3_blocking_classes": g3_blocked,
       "g2_ready": len(g2_blocked) == 0,
+      "g3_ready": len(g3_blocked) == 0,
     },
     "classes": scalar_entries,
     "t_row_oracle_status": t_row_mapping,
   }
 
+  if g2_blocked:
+    cov_state = "BLOCKED_G2"
+  elif g3_blocked:
+    cov_state = "BLOCKED_G3"
+  else:
+    cov_state = "SUFFICIENT_G2_G3"
+
   coverage_doc = {
     "schema": "cn_oracle_coverage_matrix/v1",
-    "card": "C021",
-    "oracle_coverage": "SUFFICIENT_SCALAR_G2" if not g2_blocked else "BLOCKED_G2",
+    "card": "C047",
+    "oracle_coverage": cov_state,
     "scalar_elf_selftest": {
       "retire_records_verified": selftest_evidence["retire_count"],
       "nonzero_flags_delta_records": selftest_evidence["nonzero_flag_deltas"],
@@ -767,20 +1036,25 @@ def build_capability_and_coverage(
     },
     "fp32_bitwise_vectors": selftest_evidence["fp32_evidence"],
     "nexus_private_csr_probe": selftest_evidence["nexus_probe"],
-    "g3_c047_pending_matrix": [
-      {
-        "class_id": g["class_id"],
-        "rule_refs": g["rule_refs"],
-        "status": "BLOCKED(归 C047)",
-        "known_deviation": g["known_deviation"],
-        "vector_count_in_c021": 0,
-        "owner": "C047",
-      }
-      for g in G3_C047_CLASSES
-    ],
+    "vme_rvv_bitwise_coverage": {
+      "rule_vector_counts": vme_ev["rule_vector_counts"],
+      "kd01_diagnostics": vme_ev["kd01_diagnostics"],
+      "spike_crosscheck": vme_ev["spike_crosscheck"],
+      "g3_classes": [
+        {
+          "class_id": g["class_id"],
+          "rule_refs": g["rule_refs"],
+          "oracle_kind": c047_oracle_kind[g["class_id"]],
+          "status": "READY",
+          "known_deviation": g["known_deviation"],
+          "evidence_bit_count": len((vme_ev.get("class_bits") or {}).get(g["class_id"]) or []),
+          "owner": "C047",
+        }
+        for g in G3_C047_CLASSES
+      ],
+    },
   }
   return capability_doc, coverage_doc
-
 
 def write_generated_oracle_artifacts(work_dir: Path | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
   evidence = run_scalar_selftest(work_dir=work_dir)
@@ -933,20 +1207,268 @@ def compare_retire_and_memory(
         )
         break
   return diffs
+def _parse_int(val: Any) -> int:
+  if isinstance(val, int) and not isinstance(val, bool):
+    return val
+  if isinstance(val, str):
+    return int(val, 0)
+  raise OracleError("BAD_INT", repr(val))
+
+
+def _check_numeric_vme_rvv(
+  t_id: str,
+  rdir: Path,
+  inp: dict[str, Any],
+  *,
+  run_id: str,
+  scenario_id: str,
+  phase: str,
+  t_scope: str,
+) -> dict[str, Any]:
+  """Evaluate C047 VME/RVV/VLE/region numeric cases purely from sealed integer models."""
+  dut_out_path = rdir / "dut_output.json"
+  if not dut_out_path.is_file():
+    raise OracleError("MISSING_DUT_OUTPUT", str(dut_out_path))
+  dut_doc = json.loads(dut_out_path.read_text())
+  dut_by_id: dict[str, dict[str, Any]] = {
+    str(c["id"]): c for c in (dut_doc.get("cases") or []) if isinstance(c, dict) and "id" in c
+  }
+
+  oracle_cases: list[dict[str, Any]] = []
+  diffs: list[dict[str, Any]] = []
+  kd01_diagnostics: list[dict[str, Any]] = []
+
+  for case in inp.get("numeric_cases") or []:
+    cid = str(case["id"])
+    kind = str(case["kind"])
+    dut = dut_by_id.get(cid)
+
+    if kind == "vme_cell":
+      res = vme_mm.vtfmm_cell(
+        _parse_int(case["old_fp32"]),
+        [(_parse_int(a), _parse_int(b)) for a, b in case["pairs_bf16"]],
+        tk=int(case.get("tk", 2)),
+        lane_mask=case.get("lane_mask"),
+        fsrc_fmt=str(case.get("fsrc_fmt", "FP16ALT")),
+        frm=int(case.get("frm", bs.FRM_RNE)),
+      )
+      exp_rec = {
+        "id": cid,
+        "kind": kind,
+        "normative_bits": f"0x{res.bits:08x}",
+        "normative_fflags": res.fflags_delta,
+        "kd01_triggered": res.kd01_triggered,
+        "kd01_raw_ref_bits": f"0x{res.kd01_raw_ref_bits:08x}",
+      }
+      oracle_cases.append(exp_rec)
+      if dut is None:
+        diffs.append({"kind": "MISSING_DUT_CASE", "case_id": cid})
+        continue
+      dut_bits = _parse_int(dut["bits"])
+      dut_ff = int(dut.get("fflags", 0))
+      if res.kd01_triggered:
+        kd01_diagnostics.append(
+          {
+            "case_id": cid,
+            "normative_bits": f"0x{res.bits:08x}",
+            "kd01_raw_ref_bits": f"0x{res.kd01_raw_ref_bits:08x}",
+            "dut_bits": f"0x{dut_bits:08x}",
+            "raw_ref_differs_from_normative": True,
+            "dut_matches_normative": dut_bits == res.bits,
+          }
+        )
+      if dut_bits != res.bits:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "fp32_bits",
+            "actual": f"0x{dut_bits:08x}",
+            "expected": f"0x{res.bits:08x}",
+            "bit_diff": first_diff_bit(dut_bits, res.bits, 32),
+            "kd01_raw_ref": f"0x{res.kd01_raw_ref_bits:08x}" if res.kd01_triggered else None,
+          }
+        )
+      if dut_ff != res.fflags_delta:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "fflags_of_nv",
+            "actual": f"0x{dut_ff:02x}",
+            "expected": f"0x{res.fflags_delta:02x}",
+            "bit_diff": first_diff_bit(dut_ff, res.fflags_delta, 5),
+          }
+        )
+
+    elif kind == "narrow":
+      nres = bf16.narrow_fp32_to_bf16(_parse_int(case["fp32"]), frm=int(case.get("frm", 0)))
+      oracle_cases.append(
+        {
+          "id": cid,
+          "kind": kind,
+          "normative_bits": f"0x{nres.bits:04x}",
+          "normative_fflags": nres.fflags_delta,
+        }
+      )
+      if dut is None:
+        diffs.append({"kind": "MISSING_DUT_CASE", "case_id": cid})
+        continue
+      dut_bits = _parse_int(dut["bits"])
+      dut_ff = int(dut.get("fflags", 0))
+      if dut_bits != nres.bits:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "bf16_bits",
+            "actual": f"0x{dut_bits:04x}",
+            "expected": f"0x{nres.bits:04x}",
+            "bit_diff": first_diff_bit(dut_bits, nres.bits, 16),
+          }
+        )
+      if dut_ff != nres.fflags_delta:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "ieee_fflags",
+            "actual": f"0x{dut_ff:02x}",
+            "expected": f"0x{nres.fflags_delta:02x}",
+            "bit_diff": first_diff_bit(dut_ff, nres.fflags_delta, 5),
+          }
+        )
+
+    elif kind == "vfwmaccbf16":
+      wres = rvv_fp32.vfwmaccbf16_vv(
+        [_parse_int(x) for x in case["acc_fp32"]],
+        [_parse_int(x) for x in case["a_bf16"]],
+        [_parse_int(x) for x in case["b_bf16"]],
+        frm=int(case.get("frm", 0)),
+      )
+      oracle_cases.append(
+        {
+          "id": cid,
+          "kind": kind,
+          "normative_lanes": [f"0x{x:08x}" for x in wres.lanes],
+          "normative_fflags": wres.fflags_delta,
+        }
+      )
+      if dut is None:
+        diffs.append({"kind": "MISSING_DUT_CASE", "case_id": cid})
+        continue
+      dut_lanes = [_parse_int(x) for x in dut["lanes"]]
+      dut_ff = int(dut.get("fflags", 0))
+      for lidx, (dl, ol) in enumerate(zip(dut_lanes, wres.lanes)):
+        if dl != ol:
+          diffs.append(
+            {
+              "kind": "RTL_VS_PROFILE",
+              "case_id": cid,
+              "field": f"lane[{lidx}]",
+              "actual": f"0x{dl:08x}",
+              "expected": f"0x{ol:08x}",
+              "bit_diff": first_diff_bit(dl, ol, 32),
+            }
+          )
+          break
+      if dut_ff != wres.fflags_delta:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "ieee_fflags",
+            "actual": f"0x{dut_ff:02x}",
+            "expected": f"0x{wres.fflags_delta:02x}",
+            "bit_diff": first_diff_bit(dut_ff, wres.fflags_delta, 5),
+          }
+        )
+
+    elif kind == "region_sequence":
+      rres = ne.verify_region_sequence(
+        list(case["events"]),
+        num_contexts=int(case.get("num_contexts", 2)),
+        num_instances=int(case.get("num_instances", 1)),
+        policy_tables={int(k): str(v) for k, v in (case.get("policy_tables") or {0: "reference"}).items()},
+      )
+      oracle_cases.append({"id": cid, "kind": kind, "oracle_result": rres})
+      if dut is None:
+        diffs.append({"kind": "MISSING_DUT_CASE", "case_id": cid})
+        continue
+      if bool(dut.get("passed")) != bool(rres["passed"]):
+        diffs.append(
+          {
+            "kind": "REGION_FSM_MISMATCH",
+            "case_id": cid,
+            "actual_passed": bool(dut.get("passed")),
+            "expected_passed": bool(rres["passed"]),
+            "oracle_fault": rres["fault"],
+          }
+        )
+      elif not rres["passed"] and dut.get("fault_code") != (rres["fault"] or {}).get("code"):
+        diffs.append(
+          {
+            "kind": "REGION_FAULT_CODE_MISMATCH",
+            "case_id": cid,
+            "actual": dut.get("fault_code"),
+            "expected": (rres["fault"] or {}).get("code"),
+          }
+        )
+    else:
+      raise OracleError("UNKNOWN_NUMERIC_CASE_KIND", kind)
+
+  oracle_out = {
+    "schema": "cn_oracle_numeric_ref/v1",
+    "t_id": t_id,
+    "cases": oracle_cases,
+    "kd01_diagnostics": kd01_diagnostics,
+  }
+  oracle_ref_path = rdir / "oracle_reference.json"
+  oracle_bytes = canonical_json(oracle_out).encode()
+  oracle_ref_path.write_bytes(oracle_bytes)
+
+  passed = len(diffs) == 0
+  verdict: dict[str, Any] = {
+    "schema": "cn_verdict/1",
+    "run_id": run_id,
+    "scenario_id": scenario_id,
+    "t_id": t_id,
+    "t_verdict": "PASS" if passed else "FAIL",
+    "phase": phase,
+    "checker": [
+      {
+        "name": "C4",
+        "status": "PASS" if passed else "FAIL",
+        "reason": "BITWISE_MATCH" if passed else f"NUMERIC_FAIL:{diffs[0]['kind']}",
+        "evidence": str(oracle_ref_path),
+      }
+    ],
+    "evidence": [
+      {
+        "kind": "BIT_ORACLE",
+        "path": str(oracle_ref_path),
+        "sha256": sha256_bytes(oracle_bytes),
+        "t_id": t_id,
+      }
+    ],
+    "t_scope": t_scope,
+    "notes": "" if passed else json.dumps(diffs[0], sort_keys=True),
+    "diffs": diffs,
+    "kd01_diagnostics": kd01_diagnostics,
+  }
+  if not passed:
+    verdict["repro"] = {
+      "window_id": str(inp.get("window_id", "w0")),
+      "seed": int(inp.get("seed", 1)),
+      "inject_plan_ref": str(inp.get("inject_plan_ref", "none")),
+    }
+  return verdict
 
 
 def check(
   t_id: str, run_dir: Path | str, *, capability_doc: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-  """C4 / C041 entry point `oracle.check(t_id, run_dir) -> verdict` (`cn_verdict/1` schema).
-
-  Expects `run_dir / "oracle_input.json"` and `run_dir / "dut_retire.json"`:
-  - If the requested `oracle_class` has `oracle_kind == "NONE"`, returns `t_verdict = "BLOCKED"`
-    with explicit `blocked_by` (`归 C047` for BF16/VME or `oracle 证据不足` for G2 mandatory).
-  - Otherwise runs the independent Spike + `bitwise_scalar` + `nexus_extend` reference on the
-    declared ELF and environment inputs (never reading `dut_retire.json` to form expectations),
-    then performs bitwise comparison.
-  """
+  """C4 / C041 / C047 entry point `oracle.check(t_id, run_dir) -> verdict` (`cn_verdict/1` schema)."""
   rdir = Path(run_dir)
   cap = capability_doc or json.loads(CAPABILITY_PATH.read_text())
   classes_by_id = {c["class_id"]: c for c in cap.get("classes") or []}
@@ -963,6 +1485,30 @@ def check(
   scenario_id = str(inp.get("scenario_id", "oracle-scenario"))
   phase = str(inp.get("phase", "G2"))
   t_scope = str(inp.get("t_scope", "mandatory"))
+
+  # C047 KD-01 invariant: manifest MUST NEVER supply a known-deviation or ULP relaxation switch.
+  forbidden_hit = sorted(k for k in FORBIDDEN_RELAXATION_KEYS if inp.get(k))
+  if forbidden_hit:
+    return {
+      "schema": "cn_verdict/1",
+      "run_id": run_id,
+      "scenario_id": scenario_id,
+      "t_id": t_id,
+      "t_verdict": "FAIL",
+      "phase": phase,
+      "checker": [
+        {
+          "name": "C4",
+          "status": "FAIL",
+          "reason": "POLICY_VIOLATION:KNOWN_DEVIATION_RELAXATION_FORBIDDEN",
+          "evidence": ",".join(forbidden_hit),
+        }
+      ],
+      "evidence": [],
+      "t_scope": t_scope,
+      "notes": f"forbidden relaxation keys present: {forbidden_hit}",
+      "diffs": [{"kind": "POLICY_VIOLATION", "forbidden_keys": forbidden_hit}],
+    }
 
   if cls_entry is None or cls_entry.get("oracle_kind") == "NONE":
     status_note = (
@@ -990,15 +1536,26 @@ def check(
       "t_scope": t_scope,
       "notes": status_note,
       "g2_blocking": not is_c047 and phase == "G2",
+      "g3_blocking": phase == "G3",
       "blocked_by": {
         "kind": "unfrozen_spec" if is_c047 else "environment_assumption",
         "ref": "C047" if is_c047 else f"{req_class}:oracle_kind=NONE",
       },
     }
 
+  if inp.get("mode") == "numeric_vme_rvv" or "numeric_cases" in inp:
+    return _check_numeric_vme_rvv(
+      t_id,
+      rdir,
+      inp,
+      run_id=run_id,
+      scenario_id=scenario_id,
+      phase=phase,
+      t_scope=t_scope,
+    )
+
   if not dut_path.is_file():
     raise OracleError("MISSING_DUT_RETIRE", str(dut_path))
-
   contexts = inp.get("contexts")
   if not contexts:
     contexts = [

@@ -1,5 +1,5 @@
 {
-  "card": "C021",
+  "card": "C047",
   "fp32_bitwise_vectors": [
     {
       "actual_bits": "0x3f800000",
@@ -212,56 +212,6 @@
       "rm": 0
     }
   ],
-  "g3_c047_pending_matrix": [
-    {
-      "class_id": "vme.bf16_mul_rod_jam",
-      "known_deviation": "NONE",
-      "owner": "C047",
-      "rule_refs": "MUL-01,JAM-01,OVF-MUL-01",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    },
-    {
-      "class_id": "vme.fp32_acc_rod_max_norm",
-      "known_deviation": "KD-01",
-      "owner": "C047",
-      "rule_refs": "ACC-01,OVF-ACC-01",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    },
-    {
-      "class_id": "vme.lane_mask_before_special",
-      "known_deviation": "KD-02",
-      "owner": "C047",
-      "rule_refs": "MSK-01,SPC-01",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    },
-    {
-      "class_id": "vme.tk_grouping_and_cancellation",
-      "known_deviation": "NONE",
-      "owner": "C047",
-      "rule_refs": "TKG-01,CAN-01,SUB-01,FLG-01",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    },
-    {
-      "class_id": "rvv.bf16_narrow_rne_and_widen_fma",
-      "known_deviation": "NONE",
-      "owner": "C047",
-      "rule_refs": "NAR-01,FRM-01",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    },
-    {
-      "class_id": "vme.matrix_tile_state_ops",
-      "known_deviation": "NONE",
-      "owner": "C047",
-      "rule_refs": "vtle,vtse,vtzero,vtmv,msetmtype,msettk",
-      "status": "BLOCKED(\u5f52 C047)",
-      "vector_count_in_c021": 0
-    }
-  ],
   "nexus_private_csr_probe": {
     "extended_words_hex": [
       "0x00000000",
@@ -271,7 +221,7 @@
     ],
     "raw_upstream_mcause": 2
   },
-  "oracle_coverage": "SUFFICIENT_SCALAR_G2",
+  "oracle_coverage": "SUFFICIENT_G2_G3",
   "scalar_elf_selftest": {
     "nonzero_flags_delta_records": [
       {
@@ -503,5 +453,144 @@
       }
     }
   },
-  "schema": "cn_oracle_coverage_matrix/v1"
+  "schema": "cn_oracle_coverage_matrix/v1",
+  "vme_rvv_bitwise_coverage": {
+    "g3_classes": [
+      {
+        "class_id": "vme.bf16_mul_rod_jam",
+        "evidence_bit_count": 6,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C047",
+        "rule_refs": "MUL-01,JAM-01,OVF-MUL-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "vme.fp32_acc_rod_max_norm",
+        "evidence_bit_count": 4,
+        "known_deviation": "KD-01",
+        "oracle_kind": "BIT_ORACLE",
+        "owner": "C047",
+        "rule_refs": "ACC-01,OVF-ACC-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "vme.lane_mask_before_special",
+        "evidence_bit_count": 4,
+        "known_deviation": "KD-02",
+        "oracle_kind": "BIT_ORACLE",
+        "owner": "C047",
+        "rule_refs": "MSK-01,SPC-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "vme.tk_grouping_and_cancellation",
+        "evidence_bit_count": 4,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C047",
+        "rule_refs": "TKG-01,CAN-01,SUB-01,FLG-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "rvv.bf16_narrow_rne_and_widen_fma",
+        "evidence_bit_count": 10,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C047",
+        "rule_refs": "NAR-01,FRM-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "vme.matrix_tile_state_ops",
+        "evidence_bit_count": 3,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C047",
+        "rule_refs": "vtle,vtse,vtzero,vtmv,msetmtype,msettk,TIL-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "rvv.fp32_vector_ieee_and_flags",
+        "evidence_bit_count": 3,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C047",
+        "rule_refs": "vfadd,vfsub,vfmul,vfdiv,vfmacc,vfmin,vfmax,FRM-01",
+        "status": "READY"
+      },
+      {
+        "class_id": "vme.region_decl_fsm",
+        "evidence_bit_count": 2,
+        "known_deviation": "KD-04",
+        "oracle_kind": "BIT_ORACLE",
+        "owner": "C047",
+        "rule_refs": "E1,E2,state_free<=region_done<=wake,F1..F8",
+        "status": "READY"
+      }
+    ],
+    "kd01_diagnostics": [
+      {
+        "fflags_of_nv": "0x04",
+        "id": "vme_acc_overflow_pos_max_norm_kd01",
+        "kd01_raw_ref_fp32": "0x7f800000",
+        "normative_fp32": "0x7f7fffff"
+      },
+      {
+        "fflags_of_nv": "0x04",
+        "id": "vme_acc_overflow_neg_max_norm_kd01",
+        "kd01_raw_ref_fp32": "0xff800000",
+        "normative_fp32": "0xff7fffff"
+      },
+      {
+        "fflags_of_nv": "0x04",
+        "id": "vme_acc_overflow_two_lane_kd01",
+        "kd01_raw_ref_fp32": "0x7f800000",
+        "normative_fp32": "0x7f7fffff"
+      }
+    ],
+    "rule_vector_counts": {
+      "ACC-01": 4,
+      "CAN-01": 1,
+      "FLG-01": 8,
+      "FRM-01": 3,
+      "JAM-01": 1,
+      "MSK-01": 4,
+      "MUL-01": 3,
+      "NAR-01": 8,
+      "OVF-ACC-01": 4,
+      "OVF-MUL-01": 3,
+      "REGION-FSM": 1,
+      "ROD-01": 4,
+      "RVV-FP32": 3,
+      "SPC-01": 3,
+      "SUB-01": 1,
+      "TIL-01": 1,
+      "TKG-01": 5
+    },
+    "spike_crosscheck": {
+      "elf_words_hex": [
+        "0x3f823f80",
+        "0x7fc07f80",
+        "0x00000015",
+        "0x40e00000",
+        "0x3f800000",
+        "0x00000001",
+        "0x3f800000",
+        "0x7f800000",
+        "0x00000008",
+        "0x40a00000",
+        "0x49800001",
+        "0x3f800003",
+        "0x7f800000",
+        "0x00000004",
+        "0x7f800000",
+        "0x00000004"
+      ],
+      "exact_match_words": 14,
+      "kd01_live_fflags": "0x04",
+      "kd01_live_normative_fp32": "0x7f7fffff",
+      "kd01_live_raw_spike_fp32": "0x7f800000"
+    }
+  }
 }

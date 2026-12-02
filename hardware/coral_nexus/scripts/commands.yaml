@@ -100,6 +100,7 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_w7_c016.py
           - hardware/coral_nexus/verification/oracle/test_oracle_c021.py
           - hardware/coral_nexus/verification/oracle/test_scalar_ctl.py
+          - pipeline_validator/tests/test_w7_oracle_bitwise.py
           - hardware/coral_nexus/verification/contracts/test_w7_c041_checkers.py
           - hardware/coral_nexus/verification/contracts/test_c041_g2_native_gate.py
       w1:

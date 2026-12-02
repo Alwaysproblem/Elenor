@@ -722,3 +722,103 @@ def scalar_env_from_dict(raw: dict[str, Any], abi: dict[str, Any] | None = None)
     frame_base=frame_base,
     frame_length=frame_length,
   )
+
+
+def verify_region_sequence(
+  events: list[dict[str, Any]],
+  *,
+  num_contexts: int = 2,
+  num_instances: int = 1,
+  policy_tables: dict[int, str] | None = None,
+) -> dict[str, Any]:
+  """Run an independent C047 region/chain/mode FSM check over a sequence of logical events.
+
+  Verifies sealed contracts first via `verify_sealed_inputs()` and delegates strictly to
+  `region_state.IndependentRegionOracle` (never reading RTL).
+  """
+  import region_state as rs
+
+  _ = verify_sealed_inputs()
+  policies = {
+    int(ctx): rs.load_sealed_mode_policy(str(name))
+    for ctx, name in (policy_tables or {0: "reference"}).items()
+  }
+  fsm = rs.IndependentRegionOracle(
+    num_contexts=num_contexts, num_instances=num_instances, policies=policies
+  )
+  trace: list[dict[str, Any]] = []
+  for idx, ev in enumerate(events):
+    op = str(ev["op"])
+    ctx = int(ev.get("ctx", 0))
+    try:
+      if op == "csrw_decl":
+        fsm.csrw_decl(
+          ctx,
+          str(ev["kind"]),
+          chain_id=int(ev.get("chain_id", 0)),
+          combined_first_final=bool(ev.get("combined_first_final", False)),
+        )
+        out = "ARMED"
+      elif op == "e1_request":
+        out = fsm.e1_request(ctx)
+      elif op == "e2_consume":
+        out = fsm.e2_consume(
+          ctx,
+          op_class=str(ev["op_class"]),
+          dst_tiles=set(ev.get("dst_tiles") or []),
+          output_committed=bool(ev.get("output_committed", True)),
+        )
+      elif op == "mode":
+        fsm.check_mode_transition(
+          ctx,
+          str(ev["target_mode"]),
+          is_restore=bool(ev.get("is_restore", False)),
+          inside_asm_block=bool(ev.get("inside_asm_block", False)),
+          is_vset=bool(ev.get("is_vset", False)),
+        )
+        out = str(ev["target_mode"])
+      elif op == "tile_op":
+        fsm.execute_tile_op(
+          ctx,
+          str(ev["op_name"]),
+          tile_idx=int(ev.get("tile_idx", 0)),
+          is_tile_touch=bool(ev.get("is_tile_touch", True)),
+        )
+        out = "OK"
+      elif op == "state_free":
+        fsm.signal_state_free(ctx)
+        out = "STATE_FREE"
+      elif op == "region_done":
+        woken = fsm.signal_region_done(ctx, failed_cancel=bool(ev.get("failed_cancel", False)))
+        out = f"REGION_DONE:wake={woken}"
+      elif op == "cancel":
+        fsm.redirect_or_cancel(ctx)
+        out = "CANCELLED"
+      elif op == "task_exit":
+        fsm.task_exit(ctx)
+        out = "EXITED"
+      else:
+        raise NexusExtendError("UNKNOWN_REGION_EVENT", op)
+      trace.append({"step": idx, "op": op, "ctx": ctx, "result": out, "fault": None})
+    except rs.RegionOracleFault as exc:
+      trace.append(
+        {
+          "step": idx,
+          "op": op,
+          "ctx": ctx,
+          "result": "FAULT",
+          "fault": {"group": exc.group, "code": exc.code, "detail": exc.detail},
+        }
+      )
+      return {
+        "passed": False,
+        "fault": {"group": exc.group, "code": exc.code, "detail": exc.detail},
+        "ordering_log": list(fsm.ordering_log),
+        "trace": trace,
+      }
+  return {
+    "passed": True,
+    "fault": None,
+    "ordering_log": list(fsm.ordering_log),
+    "trace": trace,
+  }

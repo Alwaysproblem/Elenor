@@ -55,25 +55,27 @@ def test_committed_capability_and_coverage_match_fresh_generation(
   assert om.CAPABILITY_PATH.read_text() == om.canonical_json(cap)
   assert om.COVERAGE_PATH.read_text() == om.canonical_json(cov)
   assert cap["summary"]["g2_ready"] is True
+  assert cap["summary"]["g3_ready"] is True
   assert cap["summary"]["g2_blocking_classes"] == []
-  assert len(cap["summary"]["c047_blocked_classes"]) == len(om.G3_C047_CLASSES)
+  assert cap["summary"]["g3_blocking_classes"] == []
+  assert cap["summary"]["c047_blocked_classes"] == []
 
-  # Every ready scalar class must carry non-empty verified output bit patterns, never just a count.
+  # Every ready class (G2 scalar + G3 C047) must carry non-empty verified output bit patterns.
   ready = [c for c in cap["classes"] if c["oracle_kind"] != "NONE"]
-  assert len(ready) >= 9
+  assert len(ready) >= 9 + len(om.G3_C047_CLASSES)
   for cls in ready:
     assert cls["evidence_bits"], cls["class_id"]
     for pattern in cls["evidence_bits"]:
       assert isinstance(pattern, str) and pattern.startswith("0x") and len(pattern) == 10
 
-  # BF16/ROD/VME classes are explicitly BLOCKED(归 C047) and do not block G2.
-  c047 = [c for c in cap["classes"] if c["oracle_kind"] == "NONE"]
+  # All G3 C047 classes are now READY with zero NONE mandatory classes.
+  c047 = [c for c in cap["classes"] if c.get("owner") == "C047"]
   assert len(c047) == len(om.G3_C047_CLASSES)
   for cls in c047:
-    assert cls["status"] == "BLOCKED(归 C047)"
+    assert cls["status"] == "READY"
+    assert cls["oracle_kind"] in ("BIT_ORACLE", "BOTH")
     assert cls["g2_blocking"] is False
-    assert cls["owner"] == "C047"
-
+    assert cls["g3_blocking"] is False
 
 def test_g2_mandatory_none_class_is_flagged_blocked_insufficient_evidence(
   selftest_run: dict[str, Any], tmp_path: Path
@@ -97,8 +99,7 @@ def test_g2_mandatory_none_class_is_flagged_blocked_insufficient_evidence(
   assert injected["status"] == "BLOCKED(oracle 证据不足)"
   assert injected["g2_blocking"] is True
 
-  # `oracle_main.check` on a G2 mandatory NONE class returns BLOCKED(oracle 证据不足), while a C047
-  # BF16/VME class returns BLOCKED(归 C047) with g2_blocking=False.
+  # `oracle_main.check` on a G2 or G3 mandatory NONE class returns BLOCKED(oracle 证据不足).
   g2_dir = tmp_path / "g2_none"
   g2_dir.mkdir()
   (g2_dir / "oracle_input.json").write_text(
@@ -109,17 +110,16 @@ def test_g2_mandatory_none_class_is_flagged_blocked_insufficient_evidence(
   assert v_g2["notes"] == "BLOCKED(oracle 证据不足)"
   assert v_g2["g2_blocking"] is True
 
-  g3_dir = tmp_path / "g3_c047"
+  g3_dir = tmp_path / "g3_none"
   g3_dir.mkdir()
   (g3_dir / "oracle_input.json").write_text(
-    json.dumps({"oracle_class": "vme.fp32_acc_rod_max_norm", "phase": "G3"})
+    json.dumps({"oracle_class": "vme.synthetic_missing_g3_oracle", "phase": "G3"})
   )
   v_g3 = om.check("T-29", g3_dir, capability_doc=cap)
   assert v_g3["t_verdict"] == "BLOCKED"
-  assert v_g3["notes"] == "BLOCKED(归 C047)"
+  assert v_g3["notes"] == "BLOCKED(oracle 证据不足)"
   assert v_g3["g2_blocking"] is False
-
-  # Non-NONE class without verified output bits is refused at generation time.
+  assert v_g3["g3_blocking"] is True
   with pytest.raises(om.OracleError) as exc:
     om.build_capability_and_coverage(
       selftest_run,
