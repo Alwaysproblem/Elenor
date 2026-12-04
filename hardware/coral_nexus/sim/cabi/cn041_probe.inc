@@ -155,6 +155,23 @@ void cn041_probe_tick(CnSim* sim) {
   const uint32_t nctx = (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_context_count;
   char line[8192];
   char ownerbuf[640];
+#if defined(CN_VME_NATIVE)
+  for (uint32_t c = 0; c < nctx; ++c) {
+    if ((rp->coral_tile_scalar_top__DOT__cnpr_vec_wfire & (1u << c)) == 0) continue;
+    std::snprintf(line, sizeof(line),
+        "{\"edge\":%llu,\"event\":\"rvv_frame_store\",\"ctx_slot\":%u,\"ctx_generation\":%u,"
+        "\"op_seq\":%u,\"subop_id\":%u,\"pc\":%u,\"addr\":%u,\"enables\":%u,\"bank\":%u}",
+        (unsigned long long)edge, unsigned(c),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_gen[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_seq[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_sub[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_pc[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_row[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_en[c]),
+        unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_bank[c]));
+    cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
+  }
+#endif
   if (rp->coral_tile_scalar_top__DOT__cnpr_t09_req_fire) {
     std::snprintf(line, sizeof(line),
         "{\"edge\":%llu,\"event\":\"scalar_load_accepted\",\"key\":%llu,\"pc\":%u}",

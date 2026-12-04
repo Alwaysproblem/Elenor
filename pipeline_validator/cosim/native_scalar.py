@@ -53,7 +53,7 @@ from .run import (
   _write_json,
   drive_group,
   load_cs1_target,
-  trusted_setup_for,
+  scalar_launch_setup_for,
 )
 from .tile_port import BoundaryMessage
 
@@ -307,7 +307,7 @@ def capture_case(
       0,
       library=library,
       is_unit_stub=False,
-      setups=tuple(trusted_setup_for(release.packages[s]) for s in slots),
+      setups=tuple(scalar_launch_setup_for(release.packages[s]) for s in slots),
       incomplete_out_dir=directory,
     )
     try:

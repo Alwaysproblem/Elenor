@@ -1455,6 +1455,46 @@ module tb_ctrl_endpoint #(parameter int unsigned CONTEXT_COUNT = 2);
       finish_task(0, TS_DONE, 64'd0, "task after the malformed frames");
     end
 
+    // C049: 3 -> 2 same-slot reuse. The exported launch table is exactly the
+    // current Task's dense record set; a previous Task's third record is
+    // never re-exported to the launch capture, binding install or event
+    // allocation.
+    txn = 1025; set_key(25); slot_key[0] = 25; slot_gen[0] = slot_gen[0] + 64'd1;
+    plan(txn, ver); expect_ack(txn, CN_MSG_TASK_PLAN, OUT_ACCEPTED, 64'd0, "plan");
+    commit(txn, 0, slot_gen[0], ver, 64'd3072, STRIPE, 0);
+    expect_hold(txn, 0, slot_gen[0], "3-record hold");
+    // slot_frame: every arena offset is a multiple of stripe*BANKS (1024)
+    desc(txn, 0, slot_gen[0], 0, 1, 64'd1, 64'd5, 64'd0, 64'd32, 1, 0, 64'd0, 64'd32, 0);
+    desc(txn, 0, slot_gen[0], 1, 0, 64'd2, 64'd6, 64'd0, 64'd32, 0, 1, 64'd1024, 64'd32, 0);
+    desc(txn, 0, slot_gen[0], 2, 1, 64'd3, 64'd7, 64'd0, 64'd32, 1, 0, 64'd2048, 64'd32, 0);
+    bind_launch(txn, 0, slot_gen[0], PROG_A, PROG_A_VER, PROG_A_EPOCH, 64'd3, HASH3, 0);
+    expect_ack(txn, CN_MSG_TASK_BIND, OUT_ACCEPTED, 64'd0, "3-record bind");
+    check(launch_closed_o[0] && launch_count_o[0*64 +: 64] == 64'd3,
+          "3-record table closed");
+    d = desc_bits(0, 2);
+    check(d.bytes == 64'd32 && d.binding_id == 64'd3,
+          "3-record table exposes record 2");
+    // pre-FINAL release returns the slot; the records stay physically stored
+    rollback(txn, 0, slot_gen[0], 0);
+    expect_release(txn, 0, slot_gen[0], "3-record hold released before FINAL");
+    // reuse the same slot with TWO records
+    slot_gen[0] = slot_gen[0] + 64'd1;
+    txn = 1026; set_key(26); slot_key[0] = 26;
+    plan(txn, ver); expect_ack(txn, CN_MSG_TASK_PLAN, OUT_ACCEPTED, 64'd0, "plan");
+    commit(txn, 0, slot_gen[0], ver, RESV, STRIPE, 0);
+    expect_hold(txn, 0, slot_gen[0], "2-record reuse hold");
+    check(launch_count_o[0*64 +: 64] == 64'd0 && desc_bits(0, 2) == '0,
+          "reuse: no stale record exported before any new record");
+    desc(txn, 0, slot_gen[0], 0, 1, 64'd1, 64'd5, 64'd0, 64'd32, 1, 0, 64'd0, 64'd32, 0);
+    desc(txn, 0, slot_gen[0], 1, 0, 64'd2, 64'd6, 64'd0, 64'd32, 0, 1, 64'd1024, 64'd32, 0);
+    bind_launch(txn, 0, slot_gen[0], PROG_A, PROG_A_VER, PROG_A_EPOCH, 64'd2, HASH3, 0);
+    expect_ack(txn, CN_MSG_TASK_BIND, OUT_ACCEPTED, 64'd0, "2-record reuse bind");
+    check(launch_closed_o[0] && launch_count_o[0*64 +: 64] == 64'd2 &&
+          desc_bits(0, 2) == '0,
+          "2-record reuse table closed with no stale third record");
+    rollback(txn, 0, slot_gen[0], 0);
+    expect_release(txn, 0, slot_gen[0], "2-record reuse hold released");
+
     check(!proto_error_o && !owner_error_o, "no endpoint or owner error in the whole run");
     check(rpt_n >= 12, "the report sequence was captured");
     check(!retired_bad, "a retirement pulse never coincided with a RUNNING Task");

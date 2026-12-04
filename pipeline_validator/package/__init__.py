@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from .binding_ir import PackageError, encode, layouts_coexist, parse_strict, patch_allowed, validate
+from .binding_ir import (
+  PackageError,
+  canonical_equations,
+  encode,
+  kernel_registration,
+  layouts_coexist,
+  parse_strict,
+  patch_allowed,
+  validate,
+)
 from .loader import LoadedPackage, check_target, load_file, load_text
 from .package_ir import (
   DeviceCaps,
@@ -13,7 +22,16 @@ from .package_ir import (
   RelocationEntry,
   validate_package,
 )
-from .seal import package_hash, seal, verify, verify_control_plane, verify_image
+from .seal import (
+  coverage_table_projection,
+  package_hash,
+  seal,
+  verify,
+  verify_control_plane,
+  verify_image,
+  verify_native_entry,
+  verify_rvv_coverage,
+)
 from .vme_policy import (
   ChainEntry,
   ModeEntry,
@@ -37,10 +55,13 @@ __all__ = [
   "RelocationEntry",
   "TransitionEntry",
   "VmePolicyPayload",
+  "canonical_equations",
   "check_target",
   "compile_vme_policy",
+  "coverage_table_projection",
   "decode_policy_words",
   "encode",
+  "kernel_registration",
   "layouts_coexist",
   "load_file",
   "load_text",
@@ -54,4 +75,6 @@ __all__ = [
   "verify",
   "verify_control_plane",
   "verify_image",
+  "verify_native_entry",
+  "verify_rvv_coverage",
 ]

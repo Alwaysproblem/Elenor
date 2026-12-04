@@ -24,9 +24,12 @@ import ctypes
 import hashlib
 import json
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .tile_port import TaskKey
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_STUB = REPO / "out/coral_nexus/cache/cn_abi_stub/libcn_cosim_stub.so"
@@ -52,6 +55,19 @@ CN_REC_RETIRE = 3
 CN_META_NONE = 0
 CN_META_INSTALL_HANDLE = 1
 CN_META_RETIRE_EDGE = 2
+
+# ---- independent CN VME execution extension (cn_vme.h; CN_VME_NATIVE) ----
+CN_VME_ABI_VERSION = 1
+CN_VME_CAPABILITY = 0x314D5643
+CN_VME_MAX_POLICY_WORDS = 256
+CN_VME_MAX_ASM_RANGES = 8
+CN_VME_MAX_RESULT_LANES = 4
+CN_REC_VME_RESULT = 4
+CN_META_VME_RESULT_EDGE = 3
+CN_VME_RESULT_WORDS = 32
+CN_VME_RESULT_BYTES = 128
+CN_EP_VME_RESULT_RANGE = 5
+CN_EP_VME_SNAPSHOT_COLLISION = 6
 
 CN_STUB_FLAG_CORRUPT_T2G = 0x01
 CN_STUB_FLAG_EMIT_MEM_REQ = 0x02
@@ -174,6 +190,48 @@ class CnStatus(ctypes.Structure):
     ("returned_beats", ctypes.c_uint64),
     ("staged_pending", ctypes.c_uint64),
     ("retire_records", ctypes.c_uint64),
+  ]
+
+
+class CnVmeRange(ctypes.Structure):
+  _fields_ = [("begin", ctypes.c_uint64), ("end", ctypes.c_uint64)]
+
+
+class CnVmeSetup(ctypes.Structure):
+  _fields_ = [
+    ("abi_version", ctypes.c_uint32),
+    ("reserved0", ctypes.c_uint32),
+    ("program_id", ctypes.c_uint64),
+    ("version", ctypes.c_uint64),
+    ("package_hash", ctypes.c_uint8 * 32),
+    ("program_epoch", ctypes.c_uint64),
+    ("slot_address", ctypes.c_uint64),
+    ("text_base", ctypes.c_uint64),
+    ("text_bytes", ctypes.c_uint64),
+    ("text_sha256", ctypes.c_uint8 * 32),
+    ("entry_pc", ctypes.c_uint64),
+    ("policy_words", ctypes.POINTER(ctypes.c_uint64)),
+    ("policy_word_count", ctypes.c_uint32),
+    ("asm_range_count", ctypes.c_uint32),
+    ("asm_ranges", ctypes.POINTER(CnVmeRange)),
+  ]
+
+
+class CnVmeStatus(ctypes.Structure):
+  _fields_ = [
+    ("abi_version", ctypes.c_uint32),
+    ("capability", ctypes.c_uint32),
+    ("setup_total", ctypes.c_uint32),
+    ("setup_attached", ctypes.c_uint32),
+    ("policy_streams_complete", ctypes.c_uint32),
+    ("range_streams_complete", ctypes.c_uint32),
+    ("policy_active", ctypes.c_uint32),
+    ("ranges_active", ctypes.c_uint32),
+    ("results_observed", ctypes.c_uint32),
+    ("reserved", ctypes.c_uint32),
+    ("policy_words_handshaken", ctypes.c_uint64),
+    ("range_beats_handshaken", ctypes.c_uint64),
+    ("tick_count", ctypes.c_uint64),
   ]
 
 
@@ -301,6 +359,135 @@ class NativeRetirement:
     return cls(lane=record.slot_id, edge_ordinal=record.metadata_value, words=words)
 
 
+@dataclass(frozen=True)
+class VmeSetup:
+  """One identity-bound CN_VME_NATIVE carrier pair: policy words + asm ranges.
+
+  All identity/placement fields repeat the v2 trusted setup exactly; the C ABI re-verifies the
+  five-tuple AND text placement against the already-counted v2 table and refuses a partial
+  attach. Ranges are text-relative half-open BYTE intervals, strictly increasing and
+  non-overlapping.
+  """
+
+  program_id: int
+  version: int
+  package_hash: bytes
+  program_epoch: int
+  slot_address: int
+  text_base: int
+  text_bytes: int
+  text_sha256: bytes
+  entry_pc: int
+  policy_words: tuple[int, ...]
+  asm_ranges: tuple[tuple[int, int], ...]
+
+  def __post_init__(self) -> None:
+    for name in (
+      "program_id",
+      "version",
+      "program_epoch",
+      "slot_address",
+      "text_base",
+      "text_bytes",
+      "entry_pc",
+    ):
+      val = getattr(self, name)
+      if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise TypeError(f"VmeSetup.{name} must be a non-negative int, got {val!r}")
+    if not isinstance(self.package_hash, bytes) or len(self.package_hash) != 32:
+      raise ValueError("VmeSetup.package_hash must be 32 bytes")
+    if not isinstance(self.text_sha256, bytes) or len(self.text_sha256) != 32:
+      raise ValueError("VmeSetup.text_sha256 must be 32 bytes")
+    if (
+      not isinstance(self.policy_words, tuple)
+      or not self.policy_words
+      or len(self.policy_words) > CN_VME_MAX_POLICY_WORDS
+      or not all(type(w) is int and 0 <= w < (1 << 64) for w in self.policy_words)
+    ):
+      raise ValueError("VmeSetup.policy_words must be a non-empty bounded tuple of 64-bit ints")
+    if (
+      not isinstance(self.asm_ranges, tuple)
+      or not self.asm_ranges
+      or len(self.asm_ranges) > CN_VME_MAX_ASM_RANGES
+    ):
+      raise ValueError("VmeSetup.asm_ranges must be a non-empty tuple of at most 8 intervals")
+    prev_end = 0
+    for interval in self.asm_ranges:
+      if not isinstance(interval, tuple) or len(interval) != 2:
+        raise ValueError("each asm range must be a (begin, end) tuple")
+      begin, end = interval
+      if type(begin) is not int or type(end) is not int or begin < 0 or begin >= end:
+        raise ValueError(f"invalid asm range {interval!r}")
+      if begin % 4 or end % 4:
+        raise ValueError("asm ranges must be 4-byte aligned (instruction boundaries)")
+      if end > self.text_bytes or begin < prev_end:
+        raise ValueError("asm ranges must be ordered, non-overlapping and inside the program text")
+      prev_end = end
+
+
+@dataclass(frozen=True)
+class VmeTaskResult:
+  """One task-level twin-ledger snapshot latched by the DUT (CN_REC_VME_RESULT).
+
+  `vme_flags`/`rvv_flags` are the DUT's own per-Task ledgers; `flags_valid` is true only when
+  the DUT marks the snapshot valid AND the VME ledger valid. `package_hash` is enriched by the
+  backend from the attach-time verified setup whose DUT-observed four-tuple matches exactly; the
+  transport decoder leaves it empty and never guesses.
+  """
+
+  ctx_slot: int
+  ctx_generation: int
+  program_id: int
+  program_version: int
+  program_epoch: int
+  slot_address: int
+  package_hash: bytes
+  vme_flags: int
+  rvv_flags: int
+  flags_valid: bool
+  vme_valid: bool
+  task_key: TaskKey | None
+  edge_ordinal: int
+
+  @classmethod
+  def from_record(cls, record: CollectedRecord) -> VmeTaskResult:
+    if record.kind != CN_REC_VME_RESULT:
+      raise CnAbiError("NOT_A_VME_RESULT", f"kind={record.kind}")
+    if record.byte_len != CN_VME_RESULT_BYTES or len(record.data) != CN_VME_RESULT_BYTES:
+      raise CnAbiError("VME_RESULT_PAYLOAD_CORRUPT", f"byte_len={record.byte_len}")
+    if record.metadata_kind != CN_META_VME_RESULT_EDGE:
+      raise CnAbiError("VME_RESULT_METADATA_MISSING", f"metadata_kind={record.metadata_kind}")
+    w = struct.unpack("<32I", record.data)
+
+    def u64(index: int) -> int:
+      return int(w[index]) | (int(w[index + 1]) << 32)
+
+    task_key = None
+    if w[5]:
+      task_key = TaskKey(
+        launch_generation=u64(14),
+        root_launch_generation=u64(16),
+        dispatch_ordinal=u64(18),
+        task_id=u64(20),
+        context_handle=u64(22),
+      )
+    return cls(
+      ctx_slot=int(w[0]),
+      ctx_generation=int(w[1]),
+      program_id=u64(6),
+      program_version=u64(12),
+      program_epoch=u64(8),
+      slot_address=u64(10),
+      package_hash=b"",
+      vme_flags=int(w[3]),
+      rvv_flags=int(w[4]),
+      flags_valid=bool(w[2] and w[26]),
+      vme_valid=bool(w[26]),
+      task_key=task_key,
+      edge_ordinal=record.metadata_value,
+    )
+
+
 def expected_abi_hash(
   protocol_path: Path = PROTOCOL_YAML,
   layout_path: Path = LAYOUT_JSON,
@@ -365,7 +552,7 @@ def parse_collect_buffer(raw: bytes | memoryview) -> list[CollectedRecord]:
       raise CnAbiError("COLLECT_CORRUPT", "truncated record descriptor")
     slot_id, kind, byte_len, metadata_kind, metadata_value = struct.unpack_from("<IIIIQ", mv, cursor)
     cursor += 24
-    if kind not in (CN_REC_G2T_ACCEPT, CN_REC_T2G_BEAT, CN_REC_RETIRE):
+    if kind not in (CN_REC_G2T_ACCEPT, CN_REC_T2G_BEAT, CN_REC_RETIRE, CN_REC_VME_RESULT):
       raise CnAbiError("COLLECT_CORRUPT", f"unknown record kind {kind}")
     if kind == CN_REC_G2T_ACCEPT:
       data = b""
@@ -443,6 +630,23 @@ class CnAbi:
     lib.bp_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(CnStatus)]
     lib.bp_destroy.restype = None
     lib.bp_destroy.argtypes = [ctypes.c_void_p]
+    # The CN VME extension is negotiated, never assumed: a v2-only library may not export it.
+    self._vme_abi_info = getattr(lib, "bp_vme_abi_info", None)
+    self._vme_attach = getattr(lib, "bp_vme_attach", None)
+    self._vme_status = getattr(lib, "bp_vme_status", None)
+    if self._vme_abi_info is not None:
+      self._vme_abi_info.restype = ctypes.c_uint32
+      self._vme_abi_info.argtypes = [ctypes.c_uint8 * 129]
+    if self._vme_attach is not None:
+      self._vme_attach.restype = ctypes.c_int
+      self._vme_attach.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(CnVmeSetup),
+        ctypes.c_uint32,
+      ]
+    if self._vme_status is not None:
+      self._vme_status.restype = ctypes.c_int
+      self._vme_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(CnVmeStatus)]
 
   def abi_info(self) -> str:
     buf = (ctypes.c_uint8 * 129)()
@@ -568,6 +772,91 @@ class CnAbi:
     rc = int(self._lib.bp_status(self._sim, ctypes.byref(st)))
     if rc != CN_OK:
       raise CnAbiError("STATUS_FAILED", str(rc))
+    return st
+
+  # ---- independent CN VME execution extension (cn_vme.h) -------------------
+  def vme_abi_info(self) -> str:
+    """Negotiate the extension. Raises VME_EXTENSION_UNAVAILABLE on a v2-only library."""
+    if self._vme_abi_info is None:
+      raise CnAbiError("VME_EXTENSION_UNAVAILABLE", "library does not export bp_vme_abi_info")
+    buf = (ctypes.c_uint8 * 129)()
+    ver = int(self._vme_abi_info(buf))
+    if ver != CN_VME_ABI_VERSION:
+      raise CnAbiError("VME_EXTENSION_UNAVAILABLE", f"extension version {ver}")
+    if buf[128] != 0:
+      raise CnAbiError("ABI_HASH_UNTERMINATED")
+    got = bytes(buf[:128]).decode("ascii")
+    exp = expected_abi_hash()
+    if got != exp:
+      raise CnAbiError("ABI_HASH_MISMATCH", f"{got} != {exp}")
+    return got
+
+  def vme_attach(self, setups: Sequence[VmeSetup]) -> None:
+    """Bind identity-matched policy/range carriers; must precede the first bp_tick."""
+    if self._sim is None:
+      raise CnAbiError("NOT_BEGUN")
+    if self._vme_attach is None:
+      raise CnAbiError("VME_EXTENSION_UNAVAILABLE", "library does not export bp_vme_attach")
+    # A v2-only build still exports the stub symbols; negotiation is the authority.
+    self.vme_abi_info()
+    if len(setups) > CN_MAX_SETUPS:
+      raise CnAbiError("VME_SETUP_INVALID", f"{len(setups)} > {CN_MAX_SETUPS}")
+    array = (CnVmeSetup * max(len(setups), 1))()
+    keep_words: list[Any] = []
+    keep_ranges: list[Any] = []
+    for i, setup in enumerate(setups):
+      words = (ctypes.c_uint64 * len(setup.policy_words))(*setup.policy_words)
+      ranges = (CnVmeRange * len(setup.asm_ranges))()
+      for j, (begin, end) in enumerate(setup.asm_ranges):
+        ranges[j].begin = begin
+        ranges[j].end = end
+      keep_words.append(words)
+      keep_ranges.append(ranges)
+      c = array[i]
+      c.abi_version = CN_VME_ABI_VERSION
+      c.reserved0 = 0
+      c.program_id = setup.program_id
+      c.version = setup.version
+      for k, byte in enumerate(setup.package_hash):
+        c.package_hash[k] = byte
+      c.program_epoch = setup.program_epoch
+      c.slot_address = setup.slot_address
+      c.text_base = setup.text_base
+      c.text_bytes = setup.text_bytes
+      for k, byte in enumerate(setup.text_sha256):
+        c.text_sha256[k] = byte
+      c.entry_pc = setup.entry_pc
+      c.policy_words = ctypes.cast(words, ctypes.POINTER(ctypes.c_uint64))
+      c.policy_word_count = len(setup.policy_words)
+      c.asm_range_count = len(setup.asm_ranges)
+      c.asm_ranges = ctypes.cast(ranges, ctypes.POINTER(CnVmeRange))
+    ptr = (
+      ctypes.cast(array, ctypes.POINTER(CnVmeSetup))
+      if setups
+      else ctypes.POINTER(CnVmeSetup)()
+    )
+    rc = int(self._vme_attach(self._sim, ptr, len(setups)))
+    if rc == CN_OK:
+      return
+    if rc == CN_ERR_ABI:
+      raise CnAbiError(
+        "VME_SETUP_MISMATCH", "carrier identity/placement does not match a counted v2 setup"
+      )
+    if rc == CN_ERR_STATE:
+      raise CnAbiError("VME_ATTACH_AFTER_TICK", "bp_vme_attach must precede the first bp_tick")
+    if rc == CN_ERR_ARGS:
+      raise CnAbiError("VME_SETUP_INVALID", "malformed policy word stream or asm range table")
+    raise CnAbiError("VME_ATTACH_FAILED", f"rc={rc}")
+
+  def vme_status(self) -> CnVmeStatus:
+    if self._sim is None:
+      raise CnAbiError("NOT_BEGUN")
+    if self._vme_status is None:
+      raise CnAbiError("VME_EXTENSION_UNAVAILABLE", "library does not export bp_vme_status")
+    st = CnVmeStatus()
+    rc = int(self._vme_status(self._sim, ctypes.byref(st)))
+    if rc != CN_OK:
+      raise CnAbiError("VME_STATUS_FAILED", str(rc))
     return st
 
   def destroy(self) -> None:

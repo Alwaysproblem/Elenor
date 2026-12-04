@@ -32,6 +32,7 @@ object EmitNexusScalarCore extends App {
     enableVerification: Boolean = true,
     enableRvv: Boolean = false,
     enableVme: Boolean = false,
+    enableVectorBf16: Boolean = false,
     fetchDataBits: Int = 256,
     lsuDataBits: Int = 256
   )
@@ -53,6 +54,8 @@ object EmitNexusScalarCore extends App {
         cfg = cfg.copy(enableRvv = value(arg).toBoolean)
       } else if (arg.startsWith("--enableVme=")) {
         cfg = cfg.copy(enableVme = value(arg).toBoolean)
+      } else if (arg.startsWith("--enableVectorBf16=")) {
+        cfg = cfg.copy(enableVectorBf16 = value(arg).toBoolean)
       } else if (arg.startsWith("--fetchDataBits=")) {
         cfg = cfg.copy(fetchDataBits = value(arg).toInt)
       } else if (arg.startsWith("--lsuDataBits=")) {
@@ -82,6 +85,7 @@ object EmitNexusScalarCore extends App {
     )
     require(count >= 1 && count <= 8, s"C040c: unsupported Context count $count")
     require(!cfg.enableVme || cfg.enableRvv, "--enableVme requires --enableRvv")
+    require(!cfg.enableVectorBf16 || cfg.enableRvv, "--enableVectorBf16 requires --enableRvv")
     val p = new Parameters(m = Seq(new MemoryRegion(0x0, 0x400000, MemoryRegionType.DMEM)))
     p.contextCount = count
     p.externalScalarLsu = true
@@ -90,6 +94,9 @@ object EmitNexusScalarCore extends App {
     p.enableVerification = cfg.enableVerification
     p.enableRvv = cfg.enableRvv
     p.enableVme = cfg.enableVme
+    // C048 native VME kernels use BF16 (vfncvtbf16.f.f.w and VTFMM); the upstream
+    // vector-BF16 parameter must be on for RvvDecode to classify them as legal.
+    p.enableVectorBf16 = cfg.enableVectorBf16 || cfg.enableVme
     p.fetchDataBits = cfg.fetchDataBits
     p.lsuDataBits = cfg.lsuDataBits
     (p, s"NexusScalarCoreC$count")

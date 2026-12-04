@@ -1,0 +1,165 @@
+schema: cn_binding/v1
+# C048: K-QK-TRANSPOSE (family qk_transpose, full variant).
+#
+# The binding is the explicit statement the card requires: ACTUAL stored tensor views, shapes,
+# dtypes, permissions, the equation, the declared scratch geometry, and the region/chain
+# declaration the native entry carries. Nothing is inferred from an op name or a buffer order. The
+# same source has two controlled variants: the leaf (zero CSR, host-only arithmetic proof) and the
+# CN_VME_NATIVE entry, which performs the REAL double transpose into the declared scratch (scalar
+# lh/sh, before the region starts) and then runs the shared sealed tensor path (START -> seed ->
+# FIRST/CONTINUE/FINAL at the three MAC sites -> controlled drain -> END -> task_ret) in the
+# declaration carrier form. The build audits the linked native disassembly and seals the
+# asm-block ranges, the mode-table/policy pin and the measured slot pin. Tensor I/O is BF16 in /
+# BF16 out with an FP32 accumulator; the drain narrows with an explicit RNE vfncvtbf16.f.f.w.
+#
+# Equation and layout (full):
+#   S[16,16] = Q . K^T with Q[M=16][K=32] and K[N=16][K=32] both stored K-minor
+#   (Q[M][K], K[N][K]); the B operand is the TRANSPOSE VIEW b[k,n] = K[n,k], so
+#   s[m,n] = sum_{k=0}^{31} Q[m,k]*K[n,k]. Unlike matmul_kblock, whose control plane delivers a
+#   pre-transposed K-major A, this family's stream keeps Q and K in their natural row-major order
+#   and the kernel itself stages the real transposes into scratch: q_t[k][m] = Q[m,k] into l1:3
+#   and k_t[k][n] = K[n,k] into l1:4 (32 B per k slice), before REGION_START and outside every
+#   sealed asm range. The native entry then consumes q_t/k_t over K=32 -> 16 TK2 steps and
+#   declares CHAIN_FIRST on the first MAC, CHAIN_CONTINUE on the 14 middle MACs and CHAIN_FINAL
+#   on the last MAC (the leaf runs the same K order with no declarations).
+#
+# Mode table: reference (the frozen C012 reference rows).
+# The build pins the sealed table file bytes and the compiled policy stream into the sealed entry
+# (policy_pin) and the measured slot identity into slot_pin; neither is authored here.
+#
+# Frame map (a0-relative; the COMPILED Arena layout is the authority and this comment mirrors it):
+#   l1:0 (in0) @ +0, l1:1 (in1) @ +1024, l1:2 (out) @ +2048, l1:3 (q_t scratch) @ +3072,
+#   l1:4 (k_t scratch) @ +4096; reservation 5 x 1024 B = 5120 B per Context. Both variants
+#   address exactly these offsets (the native staging really writes l1:3/l1:4 before the region);
+#   the measured envelope is recorded in the freeze frame block.
+kernel: qk_transpose
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target:
+  tensor_input_bytes: 2
+  accumulator_bytes: 4
+  tensor_output_bytes: 2
+  rvv_vlen: 128
+  context_count: 2
+patch_mask: []
+manifest_kernel:
+  kernel_id: K-QK-TRANSPOSE
+  kernel_version: 1
+  source_node: qk_transpose_0
+  ins:
+    - {
+        handle: a,
+        external: QK_Q,
+        shape: [16, 32],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+        actual_view: "l1:0",
+      }
+    - {
+        handle: b,
+        external: QK_K,
+        shape: [16, 32],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+        actual_view: "l1:1",
+      }
+  outs:
+    - {
+        handle: c,
+        external: QK_S,
+        shape: [16, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: w,
+        alias: null,
+        actual_view: "l1:2",
+      }
+  initial: { method: "vtzero" }
+  scratch:
+    - { name: "l1:3", bytes: 1024, bound_source: "static_analysis" }
+    - { name: "l1:4", bytes: 1024, bound_source: "static_analysis" }
+  clobber:
+    [
+      t0,
+      t1,
+      t2,
+      t3,
+      t4,
+      t5,
+      t6,
+      s0,
+      s1,
+      v4,
+      v5,
+      v6,
+      v7,
+      v8,
+      v9,
+      v12,
+      v13,
+      v16,
+      v17,
+      v20,
+      v21,
+      v24,
+      v25,
+    ]
+  events: { completion: qk_transpose_0.done }
+  numeric_profile: w3_bf16_fp32_rod_v1
+  mode_table: reference
+  # Region/chain declaration: the CN_VME_NATIVE entry carries exactly these rows, after the real
+  # staging and before the drain; the leaf variant issues none of them. The sealed
+  # mode/transition/chain policy is compiled from this table.
+  region:
+    start: true
+    end: true
+    chains:
+      - { id: 0, steps: [CHAIN_FIRST, CHAIN_CONTINUE, CHAIN_FINAL] }
+  patch_mask: []
+  helpers:
+    - name: region_start
+      csr: nexus.mregion.start
+      observable: >-
+        (native entry) arms the pending REGION_START declaration of this Context; its target is
+        the first tile-touching instruction (the seed inside the shared tensor entry -- the
+        scalar staging before it touches no tile)
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_first
+      csr: nexus.mregion.first
+      observable: >-
+        (native entry) opens chain 0 (declared in region.chains) for the first K block;
+        every destination tile was seeded by the declared vtzero before it
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_continue
+      csr: nexus.mregion.continue
+      observable: >-
+        (native entry) one accumulate step of the open chain for the next K block; no
+        re-seed
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_final
+      csr: nexus.mregion.final
+      observable: >-
+        (native entry) closes chain 0; only the drain whitelist (vtmv.v.t, vfncvtbf16.f.f.w,
+        vse16.v) follows, and FINAL never frees the region
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: region_end
+      csr: nexus.mregion.end
+      observable: >-
+        (native entry) closes the accepted-op set AFTER the final output store commits; it does
+        not release the region (release is the W6 region_done path) and follows the final output
+        store
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }

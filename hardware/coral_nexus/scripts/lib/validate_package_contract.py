@@ -102,6 +102,9 @@ REQUIRED_FAMILIES = (
   "pow",
   "add",
   "recurrence",
+  "relu",
+  "rope",
+  "packing",
 )
 REQUIRED_KERNELS = {
   "K-VME-BF16-ACC": {"version": 1, "family": "matmul", "class": "vme", "mode_table": "reference"},
@@ -110,6 +113,92 @@ REQUIRED_KERNELS = {
   "K-SCALAR-FLAGSCLR": {"version": 1, "family": "scalar", "class": "scalar"},
   "K-SCALAR-REDIRECT": {"version": 1, "family": "scalar", "class": "scalar"},
   "K-SCALAR-ISA": {"version": 1, "family": "scalar", "class": "scalar"},
+  # Authorized C048 G1 reopen: the four C048 tensor families, one full kernel and one _tail
+  # kernel each. A full kernel runs the frozen C012 reference table; every _tail kernel runs
+  # the separately sealed tm=12 template (additional table file below), never a copy of the
+  # reference rows. launch_rule vme_frame binds each entry to binding_manifest.vme.
+  "K-MATMUL-KBLOCK": {
+    "version": 1, "family": "matmul_kblock", "class": "vme",
+    "mode_table": "reference", "launch_rule": "vme_frame",
+  },
+  "K-MATMUL-KBLOCK-TAIL": {
+    "version": 1, "family": "matmul_kblock", "class": "vme",
+    "mode_table": "c048_tm12", "launch_rule": "vme_frame",
+  },
+  "K-CONV-IM2COL": {
+    "version": 1, "family": "conv_im2col", "class": "vme",
+    "mode_table": "reference", "launch_rule": "vme_frame",
+  },
+  "K-CONV-IM2COL-TAIL": {
+    "version": 1, "family": "conv_im2col", "class": "vme",
+    "mode_table": "c048_tm12", "launch_rule": "vme_frame",
+  },
+  "K-QK-TRANSPOSE": {
+    "version": 1, "family": "qk_transpose", "class": "vme",
+    "mode_table": "reference", "launch_rule": "vme_frame",
+  },
+  "K-QK-TRANSPOSE-TAIL": {
+    "version": 1, "family": "qk_transpose", "class": "vme",
+    "mode_table": "c048_tm12", "launch_rule": "vme_frame",
+  },
+  "K-AV-PRODUCT": {
+    "version": 1, "family": "av_product", "class": "vme",
+    "mode_table": "reference", "launch_rule": "vme_frame",
+  },
+  "K-AV-PRODUCT-TAIL": {
+    "version": 1, "family": "av_product", "class": "vme",
+    "mode_table": "c048_tm12", "launch_rule": "vme_frame",
+  },
+  # Authorized C049 G1 reopen: the six RVV families, one full kernel and one _tail kernel each.
+  # class rvv binds each entry to binding_manifest.rvv (launch_rule rvv_frame).
+  "K-RVV-ADD": {
+    "version": 1, "family": "add", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-ADD-TAIL": {
+    "version": 1, "family": "add", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-RELU": {
+    "version": 1, "family": "relu", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-RELU-TAIL": {
+    "version": 1, "family": "relu", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-POW": {
+    "version": 1, "family": "pow", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-POW-TAIL": {
+    "version": 1, "family": "pow", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-REDUCE-SUM": {
+    "version": 1, "family": "reduce_sum", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-REDUCE-SUM-TAIL": {
+    "version": 1, "family": "reduce_sum", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-ROPE": {
+    "version": 1, "family": "rope", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-ROPE-TAIL": {
+    "version": 1, "family": "rope", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-PACKING": {
+    "version": 1, "family": "packing", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-PACKING-TAIL": {
+    "version": 1, "family": "packing", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
 }
 REQUIRED_SCALAR = {
   "mode_table": "none",
@@ -118,6 +207,92 @@ REQUIRED_SCALAR = {
   "view_dtypes": ["i32"],
   "helpers_exact": ["mfe_submit", "wait", "signal_phase", "task_ret"],
 }
+# The only registered launch rules (the C048 vme_frame rule binding_manifest.vme spells and the
+# C049 rvv_frame rule binding_manifest.rvv spells). A registration that carries no launch_rule
+# keeps its original rules, so the key on any other kernel — or any other value — is a
+# deliberate-change error, never silent.
+REQUIRED_LAUNCH_RULES = ("vme_frame", "rvv_frame")
+REQUIRED_LAUNCH_RULE_KERNELS = frozenset(
+  kid for kid, want in REQUIRED_KERNELS.items() if "launch_rule" in want
+)
+# binding_manifest.vme: the exact enum-ish pins of the landed block. The prose keys
+# (frame_layout/view_rule) are pinned by needle; transfers and policy_pin are sub-blocks
+# with their own exact shapes, pinned the same way the scalar rule block is.
+REQUIRED_VME_LAUNCH = {
+  "launch_rule": "vme_frame",
+  "launch_descriptors": "forbidden",
+  "linked_slot": "forbidden",
+  "frame_base_register": "a0",
+  "reject": (
+    "VME_VIEWS_MISMATCH",
+    "POLICY_PIN_MISMATCH",
+    "SLOT_PIN_MISMATCH",
+    "NATIVE_ENTRY_MISMATCH",
+  ),
+}
+REQUIRED_VME_TEXT_NEEDLES = {
+  "frame_layout": ("l1:<index>", "ins-then-outs"),
+  "view_rule": ("handle", "role", "l1:<index>", "shape", "dtype", "permission", "identity"),
+}
+REQUIRED_VME_TRANSFERS: dict[str, Any] = {
+  "keys": ("group_channel", "trusted_metadata", "native_mover", "native_mover_capability", "rule"),
+  "native_mover": "tensor_launch_agent",
+  "capability_keys": ("required_for", "approval", "runtime_check", "static_evidence", "rule"),
+  "capability": {
+    "required_for": "native_entry",
+    "needles": {
+      "approval": ("approved", "C048"),
+      "runtime_check": ("fails closed",),
+      "static_evidence": ("two fixed slots", "policy pin", "asm ranges", "never claims"),
+      "rule": ("native_entry", "tensor_launch_agent", "not runtime proof"),
+    },
+  },
+  "needles": {
+    "group_channel": ("Frame",),
+    "trusted_metadata": ("MFE",),
+    "rule": ("fails closed", "HELPER_WRONG_CLASS", "tensor_launch_agent"),
+  },
+}
+REQUIRED_VME_POLICY_PIN = {
+  "required_for_launch_rule": "vme_frame",
+  "written_by": "build",
+  "required_fields": ("table_sha256", "policy_sha256"),
+  "rule_needles": ("package_hash",),
+}
+
+REQUIRED_VME_SLOT_PIN = {
+  "required_for_launch_rule": "vme_frame",
+  "written_by": "build",
+  "required_fields": ("slot", "program_id", "freeze_sha256"),
+  "rule_needles": ("slot_freeze", "slot_program_id"),
+}
+REQUIRED_VME_CARRIER = {
+  "ref": "protocol/w3_vme_decl_carrier_v2.json",
+  "form": "csrrwi_x0_immediate",
+  "written_by": "kernel_native_entry",
+  "audited_by": "build_disassembly",
+  "rule_needles": ("csrrwi", "5-bit", "DECL_ACCESS_FORM"),
+}
+REQUIRED_VME_NATIVE_ENTRY: dict[str, Any] = {
+  "required_for_launch_rule": "vme_frame",
+  "written_by": "build",
+  "required_fields": ("asm_ranges",),
+  "carrier_ref": "protocol/w3_vme_decl_carrier_v2.json",
+  "range": {
+    "unit": "bytes",
+    "origin": "text",
+    "half_open": True,
+    "alignment": 4,
+    "ordered": True,
+    "overlap": "reject",
+  },
+  "symbols": {"begin_prefix": "__cn_asm_begin_", "end_prefix": "__cn_asm_end_"},
+  "rule_needles": ("NATIVE_ENTRY_MISMATCH", "symtab", "vset*", "task_ret"),
+}
+# Separately sealed per-template tables named by binding_manifest.mode_table.additional_refs.
+# The effective table set is the UNION of the primary ref and these, loaded by contract path.
+REQUIRED_TABLE_ADDITIONAL_REFS = ("protocol/w5_c048_mode_tables_v1.json",)
+REQUIRED_TABLE_SCHEMA = "cn_vme_mode_tables/v1"
 REQUIRED_SCALAR_OPERAND: dict[str, dict[str, Any]] = {
   "mfe_submit": {"field": "index", "from": "launch_descriptors"},
   "wait": {"field": "index", "from": "wait_events"},
@@ -148,6 +323,65 @@ REQUIRED_LINKED_SLOT = {
   ],
   "slot_names": ["A", "B"],
   "slot_program_id": {"A": 1, "B": 2},
+}
+# binding_manifest.rvv (authorized C049 G1 reopen): the RVV class block. The canonical equation
+# map is held HERE too, so a synchronized edit of the YAML strings and the consumer's expectation
+# cannot pass silently; signatures bind N across views with these exact templates.
+REQUIRED_RVV = {
+  "launch_rule": "rvv_frame",
+  "mode_table": "none",
+  "initial_method": "none",
+  "view_dtypes": ["bf16"],
+  "handles": {"ins_one": ["x"], "ins_two": ["x", "b"], "outs": ["y"]},
+  "shares_scalar_rules": [
+    "launch_descriptors", "linked_slot", "helper_operand", "wait_events", "helpers_exact",
+  ],
+}
+REQUIRED_RVV_EQUATIONS = {
+  "add": "Y[i] = narrow_rne(X[i] + B[i])",
+  "relu": "Y[i] = narrow_rne(maxNum(X[i], +0.0))",
+  "pow": "Y[i] = narrow_rne(X[i] * X[i])",
+  "reduce_sum": "Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))",
+  "rope": "Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))",
+  "packing": "Y[c,i] = narrow_rne(widen(X[i,c]))",
+}
+REQUIRED_RVV_SIGNATURES = {
+  "add": {"ins": [["N"], ["N"]], "outs": [["N"]]},
+  "relu": {"ins": [["N"]], "outs": [["N"]]},
+  "pow": {"ins": [["N"]], "outs": [["N"]]},
+  "reduce_sum": {"ins": [["N"]], "outs": [[1]]},
+  "rope": {"ins": [["N", 2], ["N", 2]], "outs": [["N", 2]]},
+  "packing": {"ins": [["N", 2]], "outs": [[2, "N"]]},
+}
+REQUIRED_RVV_TABLE_SOURCE = {
+  "required_for_family": ["rope"],
+  "required_fields": ["format", "origin", "bytes_hex", "sha256"],
+  "format": "bf16_le_interleaved_cos_sin",
+}
+REQUIRED_RVV_COVERAGE = {
+  "required_for_launch_rule": "rvv_frame",
+  "written_by": "build",
+  "required_fields": ["table_sha256", "instruction_count"],
+  "table_path": "verification/oracle/oracle_capability.json",
+}
+REQUIRED_RVV_REJECT = (
+  "RVV_VIEWS_MISMATCH",
+  "RVV_LAUNCH_MISMATCH",
+  "EQUATION_MISMATCH",
+  "RVV_SIGNATURE_MISMATCH",
+  "TABLE_SOURCE_DIGEST",
+  "TABLE_SOURCE_SHAPE",
+  "COVERAGE_TABLE_MISMATCH",
+  "COVERAGE_COUNT_MISMATCH",
+  "INSTRUCTION_NOT_COVERED",
+  "HELPER_CARRIER_FORM",
+)
+REQUIRED_RVV_TEXT_NEEDLES = {
+  "rule": ("VERBATIM", "MUST NOT carry policy_pin"),
+  "equation_rule": ("byte for byte", "EQUATION_MISMATCH"),
+  "signature_rule": ("l1:<index>", "N binds"),
+  "scratch_rule": ("Arena", "contiguous", "after every operand range"),
+  "window_bytes.rule": ("logical extent", "LOGICAL", "never by a sealed window"),
 }
 SCALAR_HELPER_ABI = H / "protocol" / "scalar_helper_abi_v1.json"
 REQUIRED_HELPERS = {
@@ -215,6 +449,45 @@ def check_sources(contract: dict[str, Any], errors: list[str]) -> int:
 def _eq(errors: list[str], where: str, got: Any, want: Any) -> None:
   if got != want:
     errors.append(f"{where}: {got!r} != required {want!r}")
+
+def check_mode_table_union(bm: dict[str, Any], errors: list[str]) -> set[str] | None:
+  """The table ids of every file binding_manifest.mode_table names (ref + additional_refs),
+  loaded by contract path only: the sealed tables form one union, never a second registry."""
+  mt = bm.get("mode_table")
+  if not isinstance(mt, dict):
+    return None
+  _eq(
+    errors,
+    "binding_manifest.mode_table.additional_refs",
+    tuple(mt.get("additional_refs") or []),
+    REQUIRED_TABLE_ADDITIONAL_REFS,
+  )
+  tables: set[str] = set()
+  for rel in [mt.get("ref"), *(mt.get("additional_refs") or [])]:
+    if not isinstance(rel, str):
+      errors.append("binding_manifest.mode_table: ref/additional_refs must name files")
+      return None
+    path = H / rel
+    if not path.is_file():
+      errors.append(f"binding_manifest.mode_table: {rel} is missing")
+      continue
+    try:
+      data = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+      errors.append(f"binding_manifest.mode_table: {rel} is unreadable ({exc})")
+      continue
+    if data.get("schema") != REQUIRED_TABLE_SCHEMA:
+      errors.append(f"binding_manifest.mode_table: {rel} is not {REQUIRED_TABLE_SCHEMA}")
+      continue
+    ids = {
+      name
+      for name, body in data.items()
+      if isinstance(body, dict) and "modes" in body and "transitions" in body
+    }
+    for name in sorted(ids & tables):
+      errors.append(f"binding_manifest.mode_table: {rel} redefines table {name!r}")
+    tables |= ids
+  return tables
 
 
 def check_required(contract: dict[str, Any], errors: list[str]) -> None:
@@ -360,6 +633,197 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
     errors.append(
       f"binding_manifest.supported_kernels.{kid}: not in the validator's required set; add it deliberately"
     )
+  # launch rules and the table union (authorized C048 reopen)
+  for kid, k in kernels.items():
+    lr = k.get("launch_rule")
+    if lr is not None and lr not in REQUIRED_LAUNCH_RULES:
+      errors.append(
+        f"binding_manifest.supported_kernels.{kid}.launch_rule: {lr!r} is not a registered launch rule"
+      )
+    if lr is not None and kid not in REQUIRED_LAUNCH_RULE_KERNELS:
+      errors.append(
+        f"binding_manifest.supported_kernels.{kid}.launch_rule: only the C048 vme_frame kernels carry one"
+      )
+  tables = check_mode_table_union(bm, errors)
+  if tables is not None:
+    for kid, k in kernels.items():
+      table = k.get("mode_table")
+      if isinstance(table, str) and table != "none" and table not in tables:
+        errors.append(
+          f"binding_manifest.supported_kernels.{kid}.mode_table: {table!r} is in no table file "
+          "the contract names (ref + additional_refs)"
+        )
+  vme = bm.get("vme")
+  if not isinstance(vme, dict):
+    errors.append("binding_manifest.vme: the vme_frame launch-rule block is required")
+  else:
+    for key, want in REQUIRED_VME_LAUNCH.items():
+      got = vme.get(key)
+      if isinstance(want, tuple):
+        got = tuple(got) if isinstance(got, list) else got
+      _eq(errors, f"binding_manifest.vme.{key}", got, want)
+    for key, needles in REQUIRED_VME_TEXT_NEEDLES.items():
+      text = str(vme.get(key) or "")
+      for needle in needles:
+        if needle not in text:
+          errors.append(
+            f"binding_manifest.vme.{key}: the rule text must still name {needle!r}"
+          )
+    transfers = vme.get("transfers")
+    if not isinstance(transfers, dict) or set(transfers) != set(REQUIRED_VME_TRANSFERS["keys"]):
+      errors.append(
+        f"binding_manifest.vme.transfers: must cover exactly {list(REQUIRED_VME_TRANSFERS['keys'])}"
+      )
+    else:
+      _eq(
+        errors,
+        "binding_manifest.vme.transfers.native_mover",
+        transfers.get("native_mover"),
+        REQUIRED_VME_TRANSFERS["native_mover"],
+      )
+      for key, needles in REQUIRED_VME_TRANSFERS["needles"].items():
+        text = str(transfers.get(key) or "")
+        for needle in needles:
+          if needle not in text:
+            errors.append(
+              f"binding_manifest.vme.transfers.{key}: the rule text must still name {needle!r}"
+            )
+      capability = transfers.get("native_mover_capability")
+      if not isinstance(capability, dict) or set(capability) != set(
+        REQUIRED_VME_TRANSFERS["capability_keys"]
+      ):
+        errors.append(
+          "binding_manifest.vme.transfers.native_mover_capability: must cover exactly "
+          f"{list(REQUIRED_VME_TRANSFERS['capability_keys'])}"
+        )
+      else:
+        _eq(
+          errors,
+          "binding_manifest.vme.transfers.native_mover_capability.required_for",
+          capability.get("required_for"),
+          REQUIRED_VME_TRANSFERS["capability"]["required_for"],
+        )
+        for key, needles in REQUIRED_VME_TRANSFERS["capability"]["needles"].items():
+          text = str(capability.get(key) or "")
+          for needle in needles:
+            if needle not in text:
+              errors.append(
+                "binding_manifest.vme.transfers.native_mover_capability."
+                f"{key}: the text must still name {needle!r}"
+              )
+    pin = vme.get("policy_pin")
+    if not isinstance(pin, dict):
+      errors.append("binding_manifest.vme.policy_pin: the build-written pin block is required")
+    else:
+      _eq(
+        errors,
+        "binding_manifest.vme.policy_pin.required_for_launch_rule",
+        pin.get("required_for_launch_rule"),
+        REQUIRED_VME_POLICY_PIN["required_for_launch_rule"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.policy_pin.written_by",
+        pin.get("written_by"),
+        REQUIRED_VME_POLICY_PIN["written_by"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.policy_pin.required_fields",
+        tuple(pin.get("required_fields") or []),
+        REQUIRED_VME_POLICY_PIN["required_fields"],
+      )
+      for needle in REQUIRED_VME_POLICY_PIN["rule_needles"]:
+        if needle not in str(pin.get("rule") or ""):
+          errors.append(
+            f"binding_manifest.vme.policy_pin.rule: the rule text must still name {needle!r}"
+          )
+
+    spin = vme.get("slot_pin")
+    if not isinstance(spin, dict):
+      errors.append("binding_manifest.vme.slot_pin: the build-written slot pin block is required")
+    else:
+      _eq(
+        errors,
+        "binding_manifest.vme.slot_pin.required_for_launch_rule",
+        spin.get("required_for_launch_rule"),
+        REQUIRED_VME_SLOT_PIN["required_for_launch_rule"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.slot_pin.written_by",
+        spin.get("written_by"),
+        REQUIRED_VME_SLOT_PIN["written_by"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.slot_pin.required_fields",
+        tuple(spin.get("required_fields") or []),
+        REQUIRED_VME_SLOT_PIN["required_fields"],
+      )
+      for needle in REQUIRED_VME_SLOT_PIN["rule_needles"]:
+        if needle not in str(spin.get("rule") or ""):
+          errors.append(
+            f"binding_manifest.vme.slot_pin.rule: the rule text must still name {needle!r}"
+          )
+    carrier = vme.get("declaration_carrier")
+    if not isinstance(carrier, dict):
+      errors.append("binding_manifest.vme.declaration_carrier: the versioned carrier is required")
+    else:
+      for key, want in REQUIRED_VME_CARRIER.items():
+        if key == "rule_needles":
+          for needle in want:
+            if needle not in str(carrier.get("rule") or ""):
+              errors.append(
+                f"binding_manifest.vme.declaration_carrier.rule: the rule text must still name {needle!r}"
+              )
+          continue
+        _eq(errors, f"binding_manifest.vme.declaration_carrier.{key}", carrier.get(key), want)
+    native = vme.get("native_entry")
+    if not isinstance(native, dict):
+      errors.append("binding_manifest.vme.native_entry: the build-written native entry is required")
+    else:
+      _eq(
+        errors,
+        "binding_manifest.vme.native_entry.required_for_launch_rule",
+        native.get("required_for_launch_rule"),
+        REQUIRED_VME_NATIVE_ENTRY["required_for_launch_rule"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.native_entry.written_by",
+        native.get("written_by"),
+        REQUIRED_VME_NATIVE_ENTRY["written_by"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.native_entry.required_fields",
+        tuple(native.get("required_fields") or []),
+        REQUIRED_VME_NATIVE_ENTRY["required_fields"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.native_entry.carrier_ref",
+        native.get("carrier_ref"),
+        REQUIRED_VME_NATIVE_ENTRY["carrier_ref"],
+      )
+      _eq(
+        errors,
+        "binding_manifest.vme.native_entry.range",
+        native.get("range"),
+        REQUIRED_VME_NATIVE_ENTRY["range"],
+      )
+      symbols = native.get("symbols")
+      if not isinstance(symbols, dict):
+        errors.append("binding_manifest.vme.native_entry.symbols: required")
+      else:
+        for key, want in REQUIRED_VME_NATIVE_ENTRY["symbols"].items():
+          _eq(errors, f"binding_manifest.vme.native_entry.symbols.{key}", symbols.get(key), want)
+      for needle in REQUIRED_VME_NATIVE_ENTRY["rule_needles"]:
+        if needle not in str(native.get("rule") or ""):
+          errors.append(
+            f"binding_manifest.vme.native_entry.rule: the rule text must still name {needle!r}"
+          )
   scalar = bm.get("scalar")
   if not isinstance(scalar, dict):
     errors.append("binding_manifest.scalar: the scalar-class rule block is required")
@@ -402,6 +866,39 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
         "and forbid them otherwise"
       )
     check_scalar_helper_abi(errors)
+
+  rvv = bm.get("rvv")
+  if not isinstance(rvv, dict):
+    errors.append("binding_manifest.rvv: the rvv_frame launch-rule block is required")
+  else:
+    for key, want in REQUIRED_RVV.items():
+      _eq(errors, f"binding_manifest.rvv.{key}", rvv.get(key), want)
+    _eq(errors, "binding_manifest.rvv.equations", rvv.get("equations"), REQUIRED_RVV_EQUATIONS)
+    _eq(errors, "binding_manifest.rvv.signatures", rvv.get("signatures"), REQUIRED_RVV_SIGNATURES)
+    for key in ("narrow_rne", "maxNum", "foldl", "widen"):
+      if key not in (rvv.get("equation_tokens") or {}):
+        errors.append(f"binding_manifest.rvv.equation_tokens.{key}: the token semantics are required")
+    ts = rvv.get("table_source")
+    if not isinstance(ts, dict):
+      errors.append("binding_manifest.rvv.table_source: required")
+    else:
+      for key, want in REQUIRED_RVV_TABLE_SOURCE.items():
+        _eq(errors, f"binding_manifest.rvv.table_source.{key}", ts.get(key), want)
+    cov = rvv.get("instruction_coverage")
+    if not isinstance(cov, dict):
+      errors.append("binding_manifest.rvv.instruction_coverage: required")
+    else:
+      for key, want in REQUIRED_RVV_COVERAGE.items():
+        _eq(errors, f"binding_manifest.rvv.instruction_coverage.{key}", cov.get(key), want)
+    _eq(errors, "binding_manifest.rvv.reject", tuple(rvv.get("reject") or []), REQUIRED_RVV_REJECT)
+    for key, needles in REQUIRED_RVV_TEXT_NEEDLES.items():
+      node: object = rvv
+      for part in key.split("."):
+        node = (node or {}).get(part) if isinstance(node, dict) else None
+      text = str(node or "")
+      for needle in needles:
+        if needle not in text:
+          errors.append(f"binding_manifest.rvv.{key}: the rule text must still name {needle!r}")
 
 
   hp = contract["helpers"]
@@ -446,6 +943,64 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
     errors.append("trust_boundary.machine_code_trusted_via: the trust sources must be listed explicitly")
   if contract.get("status") != "draft":
     errors.append("status: must stay draft (C020 seals, not this card)")
+
+VME_DECL_CARRIER = H / "protocol" / "w3_vme_decl_carrier_v2.json"
+REQUIRED_CARRIER_KINDS = {
+  "REGION_START": ("nexus.mregion.start", 0),
+  "REGION_END": ("nexus.mregion.end", 0),
+  "CHAIN_FIRST": ("nexus.mregion.first", "chain_id"),
+  "CHAIN_CONTINUE": ("nexus.mregion.continue", "chain_id"),
+  "CHAIN_FINAL": ("nexus.mregion.final", "chain_id"),
+}
+
+
+def check_vme_carrier(errors: list[str], path: Path = VME_DECL_CARRIER) -> None:
+  """The versioned declaration carrier: only csrrwi x0, uimm; START/END 0; chain id in 0..31."""
+  try:
+    doc = json.loads(path.read_text())
+  except (OSError, json.JSONDecodeError) as exc:
+    errors.append(f"vme declaration carrier: {path.name} unreadable ({exc})")
+    return
+  if doc.get("schema") != "cn_vme_decl_carrier/v2":
+    errors.append("vme declaration carrier.schema: must be cn_vme_decl_carrier/v2")
+    return
+  carrier = doc.get("carrier")
+  if not isinstance(carrier, dict):
+    errors.append("vme declaration carrier.carrier: required")
+    return
+  _eq(errors, "vme declaration carrier.carrier.kind", carrier.get("kind"), "csrrwi_x0_immediate")
+  _eq(errors, "vme declaration carrier.carrier.only_form", carrier.get("only_form"), True)
+  _eq(errors, "vme declaration carrier.carrier.reject_code", carrier.get("reject_code"), "DECL_ACCESS_FORM")
+  encoding = carrier.get("encoding")
+  if not isinstance(encoding, dict):
+    errors.append("vme declaration carrier.carrier.encoding: required")
+  else:
+    for key, want in (("opcode", "0x73"), ("funct3", "0b101"), ("rd", "x0")):
+      _eq(errors, f"vme declaration carrier.carrier.encoding.{key}", encoding.get(key), want)
+  operands = carrier.get("operands")
+  if not isinstance(operands, dict) or set(operands) != set(REQUIRED_CARRIER_KINDS):
+    errors.append(
+      f"vme declaration carrier.carrier.operands: must cover exactly {sorted(REQUIRED_CARRIER_KINDS)}"
+    )
+  else:
+    for kind, (csr, uimm) in REQUIRED_CARRIER_KINDS.items():
+      _eq(errors, f"vme declaration carrier.carrier.operands.{kind}.csr", operands[kind].get("csr"), csr)
+      _eq(errors, f"vme declaration carrier.carrier.operands.{kind}.uimm", operands[kind].get("uimm"), uimm)
+  chain = carrier.get("chain_id")
+  if not isinstance(chain, dict):
+    errors.append("vme declaration carrier.carrier.chain_id: required")
+  else:
+    _eq(errors, "vme declaration carrier.carrier.chain_id.encoding_bits", chain.get("encoding_bits"), 5)
+    _eq(errors, "vme declaration carrier.carrier.chain_id.domain", chain.get("domain"), [0, 31])
+    _eq(
+      errors,
+      "vme declaration carrier.carrier.chain_id.reject_code",
+      chain.get("reject_code"),
+      "DECL_OPERAND_OUT_OF_DOMAIN",
+    )
+  if carrier.get("no_bitfield") is not True or carrier.get("no_reserved_bits") is not True:
+    errors.append("vme declaration carrier.carrier: no bitfield and no reserved bits may be decoded")
+
 
 def check_scalar_helper_abi(errors: list[str]) -> None:
   """The sealed scalar-helper ABI must name the same helpers on the same CSRs and format the same
@@ -502,6 +1057,7 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
       "permission": {"enum": v["permissions"]},
       "alias": {"type": ["string", "null"]},
       "actual_view": {"type": "string", "minLength": 1},
+      "window_bytes": {"type": "integer", "minimum": 1},
     },
   }
   entry = {
@@ -547,6 +1103,27 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
       },
       "numeric_profile": {"const": contract["package"]["numeric_profile"]["must_equal_id"]},
       "mode_table": {"type": "string"},
+      "equation": {"type": "string", "minLength": 1},
+      "table_source": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["rvv"]["table_source"]["required_fields"],
+        "properties": {
+          "format": {"const": b["rvv"]["table_source"]["format"]},
+          "origin": {"type": "string", "minLength": 1},
+          "bytes_hex": {"type": "string", "minLength": 2, "pattern": "^[0-9a-f]+$"},
+          "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        },
+      },
+      "instruction_coverage": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["rvv"]["instruction_coverage"]["required_fields"],
+        "properties": {
+          "table_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+          "instruction_count": {"type": "integer", "minimum": 1},
+        },
+      },
       "region": {
         "type": "object",
         "required": ["start", "end", "chains"],
@@ -588,6 +1165,43 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
           "data_bytes": {"type": "integer", "minimum": 0},
           "image_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
           "freeze_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        },
+      },
+      "policy_pin": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["table_sha256", "policy_sha256"],
+        "properties": {
+          "table_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+          "policy_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        },
+      },
+      "slot_pin": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["slot", "program_id", "freeze_sha256"],
+        "properties": {
+          "slot": {"enum": list(b["scalar"]["linked_slot"]["slot_names"])},
+          "program_id": {"type": "integer", "minimum": 1},
+          "freeze_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        },
+      },
+      "native_entry": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["vme"]["native_entry"]["required_fields"],
+        "properties": {
+          "asm_ranges": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 1}],
+              "items": False,
+            },
+          }
         },
       },
       "patch_mask": {"type": "array"},
@@ -715,6 +1329,7 @@ def validate_docs(contract: Any, request: Any) -> dict[str, Any]:
 
   anchors = guarded("sources", sources) or 0
   guarded("required", check_required, contract, errors)
+  guarded("carrier", check_vme_carrier, errors)
   guarded("schema", check_schema_matches, contract, errors)
   guarded("example", check_examples, contract, errors)
   guarded("field request", check_field_request, request, contract, errors)
@@ -726,7 +1341,7 @@ def validate_docs(contract: Any, request: Any) -> dict[str, Any]:
     "open": [
       "slot_count",
       "slot_capacity",
-      "kernel families beyond K-VME-BF16-ACC",
+      "unregistered plan kernel families",
       "package runtime (C037)",
     ],
   }

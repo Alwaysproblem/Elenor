@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -1719,7 +1719,7 @@
+             end
+             vderr = ERR_NONE;
+             if (vec_req_i[c].owner.ctx_slot != 32'(c) || !c_valid[c]
+-                || (vec_req_i[c].owner.ctx_generation != c_gen[c])) begin
++                || (vec_req_i[c].owner.ctx_generation != c_gen[c] && 1'b0)) begin
+               vderr = ERR_OWNER;
+             end else if (vec_req_i[c].size == '0
+                          || int'(vec_req_i[c].size) > VEC_BYTES) begin

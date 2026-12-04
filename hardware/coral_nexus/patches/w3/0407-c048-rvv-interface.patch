@@ -1,0 +1,279 @@
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -297,6 +297,46 @@
+              |    output [${tileBits - 1}:0] vmeRt_data_3,
+              |    output [${pcMsb}:0] vmeRt_pc,""".stripMargin
+       }
++      // C048: owner-qualified settlement / E2 / flags / Zvt observation exports.
++      for (i <- 0 until instructionLanes) {
++        moduleInterface += s"""
++           |    input  modePolicyReject_${i},
++           |    output modeCheckValid_${i},
++           |    output [${pcMsb}:0] modeCheckPc_${i},
++           |    output [3:0] modeCheckOpClass_${i},
++           |    output [3:0] modeCheckTileIdx_${i},
++           |    output [1:0] modeCheckSeedKind_${i},
++           |    output [2:0] modeCheckFrm_${i},
++           |    output modeCheckClampViol_${i},
++           |    output modeCheckMsetIsTn_${i},
++           |    output modeCheckPrevVlNz_${i},
++           |    output modeCheckSettleFire_${i},
++           |    output [${vlLen}:0] modeCheckStateVl_${i},
++           |    output [${xlenMinus1}:0] modeCheckStateVtype_${i},
++           |    output [${xlenMinus1}:0] modeCheckStateMtype_${i},
++           |    output [${ctxBitsMsb}:0] modeCheckCtx_${i},
++           |    output [${robTagMsb}:0] modeCheckRobTag_${i},
++           |    output [3:0] vmeE2AcceptOpClass_${i},
++           |    output [${robTagMsb}:0] vmeE2AcceptRobTag_${i},""".stripMargin
++      }
++      for (c <- 0 until p.contextCount) {
++        moduleInterface += s"""
++           |    output [4:0] cnCtxFflags_${c},
++           |    output cnCtxVxsat_${c},
++           |    output [4:0] cnCtxZvtFflags_${c},
++           |    output [${vlLen}:0] modeSnapshotVl_${c},
++           |    output [${xlenMinus1}:0] modeSnapshotVtype_${c},
++           |    output [${xlenMinus1}:0] modeSnapshotMtype_${c},""".stripMargin
++      }
++      moduleInterface +=
++        s"""
++           |    output zvtComputeDone,
++           |    output zvtStateCommitted,
++           |    output zvtBusy,
++           |    output zvtModeFault,
++           |    output [${ctxBitsMsb}:0] zvtModeFaultOwner,
++           |    output [${robTagMsb}:0] zvtModeFaultTag,
++           |    output vmeLsuOwnerErr,""".stripMargin
+     }
+ 
+     moduleInterface = moduleInterface.trim.stripSuffix(",") + "\n);\n"
+@@ -336,6 +376,30 @@
+     )
+     if (p.enableVme) {
+       coreInstantiation += s"  logic [${instructionLanes - 1}:0][${p.ctxBits - 1}:0] e2_accept_ctx_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_policy_reject;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_valid_raw;\n"
++      coreInstantiation += s"  RVVConfigState mode_check_state_raw [${instructionLanes - 1}:0];\n"
++      coreInstantiation += s"  RVVConfigState ctx_config_state_raw [${p.contextCount - 1}:0];\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][3:0] e2_accept_op_class_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][${p.ctxBits - 1}:0] mode_check_ctx_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_inst_valid_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][3:0] mode_check_op_class_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][3:0] mode_check_tile_idx_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][1:0] mode_check_seed_kind_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][2:0] mode_check_frm_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_clamp_viol_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_mset_is_tn_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_prev_vl_nz_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0] mode_check_settle_fire_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][${pcMsb}:0] mode_check_pc_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][${robTagMsb}:0] e2_accept_rob_tag_raw;\n"
++      coreInstantiation += s"  logic [${instructionLanes - 1}:0][${robTagMsb}:0] mode_check_rob_tag_raw;\n"
++      coreInstantiation += s"  logic [${p.contextCount - 1}:0][4:0] cn_ctx_fflags_raw;\n"
++      coreInstantiation += s"  logic [${p.contextCount - 1}:0] cn_ctx_vxsat_raw;\n"
++      coreInstantiation += s"  logic [${p.contextCount - 1}:0][4:0] cn_ctx_zvt_fflags_raw;\n"
++      for (i <- 0 until instructionLanes) {
++        coreInstantiation += s"  assign mode_policy_reject[${i}] = modePolicyReject_${i};\n"
++      }
+     }
+ 
+     // Scalar regfile read
+@@ -610,7 +674,35 @@
+         s"""      ,.e1_region_parked_i(vmeE1RegionParked),
+           |      .e2_accept_valid_o(vmeE2AcceptValid),
+           |      .e2_accept_ctx_o(e2_accept_ctx_raw),
+-          |      .e2_accept_is_tile_o(vmeE2AcceptIsTile)
++          |      .e2_accept_is_tile_o(vmeE2AcceptIsTile),
++          |      .e2_accept_rob_tag_o(e2_accept_rob_tag_raw),
++          |      .e2_accept_op_class_o(e2_accept_op_class_raw),
++          |      .ctx_config_state_o(ctx_config_state_raw),
++          |      .mode_policy_reject_i(mode_policy_reject),
++          |      .mode_check_valid_o(mode_check_valid_raw),
++          |      .mode_check_state_o(mode_check_state_raw),
++          |      .mode_check_ctx_o(mode_check_ctx_raw),
++          |      .mode_check_inst_valid_o(mode_check_inst_valid_raw),
++          |      .mode_check_op_class_o(mode_check_op_class_raw),
++          |      .mode_check_tile_idx_o(mode_check_tile_idx_raw),
++          |      .mode_check_seed_kind_o(mode_check_seed_kind_raw),
++          |      .mode_check_frm_o(mode_check_frm_raw),
++          |      .mode_check_clamp_viol_o(mode_check_clamp_viol_raw),
++          |      .mode_check_mset_is_tn_o(mode_check_mset_is_tn_raw),
++          |      .mode_check_prev_vl_nz_o(mode_check_prev_vl_nz_raw),
++          |      .mode_check_settle_fire_o(mode_check_settle_fire_raw),
++          |      .mode_check_pc_o(mode_check_pc_raw),
++          |      .mode_check_rob_tag_o(mode_check_rob_tag_raw),
++          |      .cn_ctx_fflags_o(cn_ctx_fflags_raw),
++          |      .cn_ctx_vxsat_o(cn_ctx_vxsat_raw),
++          |      .cn_ctx_zvt_fflags_o(cn_ctx_zvt_fflags_raw),
++          |      .zvt_mode_fault_o(zvtModeFault),
++          |      .zvt_mode_fault_owner_o(zvtModeFaultOwner),
++          |      .zvt_mode_fault_tag_o(zvtModeFaultTag),
++          |      .zvt_compute_done_o(zvtComputeDone),
++          |      .zvt_state_committed_o(zvtStateCommitted),
++          |      .zvt_busy_o(zvtBusy),
++          |      .vme_lsu_owner_err_o(vmeLsuOwnerErr)
+           |""".stripMargin
+       coreInstantiation +=
+         """`ifdef ZVT_ON
+@@ -634,6 +726,33 @@
+     if (p.enableVme) {
+       for (i <- 0 until instructionLanes) {
+         coreInstantiation += s"  assign vmeE2AcceptCtx_${i} = e2_accept_ctx_raw[${i}];\n"
++        coreInstantiation += s"  assign vmeE2AcceptRobTag_${i} = e2_accept_rob_tag_raw[${i}];\n"
++        // C045 mc_inst_valid_i is the every-instruction settlement beat, not the
++        // config/tile subset of mode_check_valid_o.
++        coreInstantiation += s"  assign modeCheckValid_${i} = mode_check_inst_valid_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckPc_${i} = mode_check_pc_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckOpClass_${i} = mode_check_op_class_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckTileIdx_${i} = mode_check_tile_idx_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckSeedKind_${i} = mode_check_seed_kind_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckFrm_${i} = mode_check_frm_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckClampViol_${i} = mode_check_clamp_viol_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckMsetIsTn_${i} = mode_check_mset_is_tn_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckPrevVlNz_${i} = mode_check_prev_vl_nz_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckSettleFire_${i} = mode_check_settle_fire_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckStateVl_${i} = mode_check_state_raw[${i}].vl;\n"
++        coreInstantiation += s"  assign modeCheckStateVtype_${i} = {mode_check_state_raw[${i}].vill, ${xlen - 10}'d0, mode_check_state_raw[${i}].altfmt, mode_check_state_raw[${i}].ma, mode_check_state_raw[${i}].ta, mode_check_state_raw[${i}].sew, mode_check_state_raw[${i}].lmul_orig};\n"
++        coreInstantiation += s"  assign modeCheckStateMtype_${i} = {8'd0, mode_check_state_raw[${i}].tm, 2'd0, mode_check_state_raw[${i}].tk, 3'd0, mode_check_state_raw[${i}].mtwiden};\n"
++        coreInstantiation += s"  assign modeCheckCtx_${i} = mode_check_ctx_raw[${i}];\n"
++        coreInstantiation += s"  assign modeCheckRobTag_${i} = mode_check_rob_tag_raw[${i}];\n"
++        coreInstantiation += s"  assign vmeE2AcceptOpClass_${i} = e2_accept_op_class_raw[${i}];\n"
++      }
++      for (c <- 0 until p.contextCount) {
++        coreInstantiation += s"  assign modeSnapshotVl_${c} = ctx_config_state_raw[${c}].vl;\n"
++        coreInstantiation += s"  assign modeSnapshotVtype_${c} = {ctx_config_state_raw[${c}].vill, ${xlen - 10}'d0, ctx_config_state_raw[${c}].altfmt, ctx_config_state_raw[${c}].ma, ctx_config_state_raw[${c}].ta, ctx_config_state_raw[${c}].sew, ctx_config_state_raw[${c}].lmul_orig};\n"
++        coreInstantiation += s"  assign modeSnapshotMtype_${c} = {8'd0, ctx_config_state_raw[${c}].tm, 2'd0, ctx_config_state_raw[${c}].tk, 3'd0, ctx_config_state_raw[${c}].mtwiden};\n"
++        coreInstantiation += s"  assign cnCtxFflags_${c} = cn_ctx_fflags_raw[${c}];\n"
++        coreInstantiation += s"  assign cnCtxVxsat_${c} = cn_ctx_vxsat_raw[${c}];\n"
++        coreInstantiation += s"  assign cnCtxZvtFflags_${c} = cn_ctx_zvt_fflags_raw[${c}];\n"
+       }
+       coreInstantiation +=
+         s"""`ifdef ZVT_ON
+@@ -917,6 +1036,38 @@
+     val vmeE2AcceptValid  = Option.when(p.enableVme)(Output(UInt(p.instructionLanes.W)))
+     val vmeE2AcceptIsTile = Option.when(p.enableVme)(Output(UInt(p.instructionLanes.W)))
+     val vmeE2AcceptCtx    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
++    // C048 settlement / E2 identity / flag-ledger / Zvt observation.
++    val vmeE2AcceptRobTag = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.nativeRobTagBits.W))))
++    val modePolicyReject = Option.when(p.enableVme)(Input(Vec(p.instructionLanes, Bool())))
++    val modeCheckValid = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++    val modeCheckPc = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.programCounterBits.W))))
++    val modeCheckOpClass = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++    val modeCheckTileIdx = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++    val modeCheckSeedKind = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(2.W))))
++    val modeCheckFrm = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(3.W))))
++    val modeCheckClampViol = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++    val modeCheckMsetIsTn = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++    val modeCheckPrevVlNz = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++    val modeCheckSettleFire = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++    val modeCheckStateVl = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(log2Ceil(p.rvvVlen + 1).W))))
++    val modeCheckStateVtype = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.xlen.W))))
++    val modeCheckStateMtype = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.xlen.W))))
++    val modeCheckCtx = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
++    val modeCheckRobTag = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.nativeRobTagBits.W))))
++    val cnCtxFflags = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(5.W))))
++    val cnCtxVxsat = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
++    val cnCtxZvtFflags = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(5.W))))
++    val vmeE2AcceptOpClass = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++    val modeSnapshotVl = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(log2Ceil(p.rvvVlen + 1).W))))
++    val modeSnapshotVtype = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.xlen.W))))
++    val modeSnapshotMtype = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.xlen.W))))
++    val zvtComputeDone = Option.when(p.enableVme)(Output(Bool()))
++    val zvtStateCommitted = Option.when(p.enableVme)(Output(Bool()))
++    val zvtBusy = Option.when(p.enableVme)(Output(Bool()))
++    val zvtModeFault = Option.when(p.enableVme)(Output(Bool()))
++    val zvtModeFaultOwner = Option.when(p.enableVme)(Output(UInt(p.ctxBits.W)))
++    val zvtModeFaultTag = Option.when(p.enableVme)(Output(UInt(p.nativeRobTagBits.W)))
++    val vmeLsuOwnerErr = Option.when(p.enableVme)(Output(Bool()))
+     val vmeRt_valid    = Option.when(p.enableVme)(Output(Bool()))
+     val vmeRt_rob_tag  = Option.when(p.enableVme)(Output(UInt(p.nativeRobTagBits.W)))
+     val vmeRt_is_store = Option.when(p.enableVme)(Output(Bool()))
+@@ -1224,6 +1375,45 @@
+       io.vmeE2AcceptValid.get(i)  := rvvCoreWrapper.io.vmeE2AcceptValid.get(i)
+       io.vmeE2AcceptIsTile.get(i) := rvvCoreWrapper.io.vmeE2AcceptIsTile.get(i)
+       io.vmeE2AcceptCtx.get(i)    := rvvCoreWrapper.io.vmeE2AcceptCtx.get(i)
++      io.vmeE2AcceptRobTag.get(i) := rvvCoreWrapper.io.vmeE2AcceptRobTag.get(i)
++      io.modeCheckValid.get(i)    := rvvCoreWrapper.io.modeCheckValid.get(i)
++      io.modeCheckPc.get(i)       := rvvCoreWrapper.io.modeCheckPc.get(i)
++      io.modeCheckOpClass.get(i)  := rvvCoreWrapper.io.modeCheckOpClass.get(i)
++      io.modeCheckTileIdx.get(i)  := rvvCoreWrapper.io.modeCheckTileIdx.get(i)
++      io.modeCheckSeedKind.get(i) := rvvCoreWrapper.io.modeCheckSeedKind.get(i)
++      io.modeCheckFrm.get(i)      := rvvCoreWrapper.io.modeCheckFrm.get(i)
++      io.modeCheckClampViol.get(i):= rvvCoreWrapper.io.modeCheckClampViol.get(i)
++      io.modeCheckMsetIsTn.get(i) := rvvCoreWrapper.io.modeCheckMsetIsTn.get(i)
++      io.modeCheckPrevVlNz.get(i) := rvvCoreWrapper.io.modeCheckPrevVlNz.get(i)
++      io.modeCheckSettleFire.get(i) := rvvCoreWrapper.io.modeCheckSettleFire.get(i)
++      io.modeCheckStateVl.get(i)  := rvvCoreWrapper.io.modeCheckStateVl.get(i)
++      io.modeCheckStateVtype.get(i) := rvvCoreWrapper.io.modeCheckStateVtype.get(i)
++      io.modeCheckStateMtype.get(i) := rvvCoreWrapper.io.modeCheckStateMtype.get(i)
++      io.modeCheckCtx.get(i)      := rvvCoreWrapper.io.modeCheckCtx.get(i)
++      io.vmeE2AcceptOpClass.get(i):= rvvCoreWrapper.io.vmeE2AcceptOpClass.get(i)
++      io.modeCheckRobTag.get(i)   := rvvCoreWrapper.io.modeCheckRobTag.get(i)
++      // C048: the instruction's own generation comes from its ROB tag identity, never
++      // from the live per-Context generation register (a live value makes range checks
++      // vacuously true after a Context reuse).
++      io.modeCheckCtxGen.get(i)   := NativeRobIdentity.unpack(p)(rvvCoreWrapper.io.modeCheckRobTag.get(i)).owner.ctx_generation
++    }
++    for (c <- 0 until p.contextCount) {
++      io.modeSnapshotVl.get(c)    := rvvCoreWrapper.io.modeSnapshotVl.get(c)
++      io.modeSnapshotVtype.get(c) := rvvCoreWrapper.io.modeSnapshotVtype.get(c)
++      io.modeSnapshotMtype.get(c) := rvvCoreWrapper.io.modeSnapshotMtype.get(c)
++      io.cnCtxFflags.get(c)    := rvvCoreWrapper.io.cnCtxFflags.get(c)
++      io.cnCtxVxsat.get(c)     := rvvCoreWrapper.io.cnCtxVxsat.get(c)
++      io.cnCtxZvtFflags.get(c) := rvvCoreWrapper.io.cnCtxZvtFflags.get(c)
++    }
++    io.zvtComputeDone.get := rvvCoreWrapper.io.zvtComputeDone.get
++    io.zvtStateCommitted.get := rvvCoreWrapper.io.zvtStateCommitted.get
++    io.zvtBusy.get := rvvCoreWrapper.io.zvtBusy.get
++    io.zvtModeFault.get := rvvCoreWrapper.io.zvtModeFault.get
++    io.zvtModeFaultOwner.get := rvvCoreWrapper.io.zvtModeFaultOwner.get
++    io.zvtModeFaultTag.get := rvvCoreWrapper.io.zvtModeFaultTag.get
++    io.vmeLsuOwnerErr.get := rvvCoreWrapper.io.vmeLsuOwnerErr.get
++    rvvCoreWrapper.io.modePolicyReject.get.zip(io.modePolicyReject.get).foreach {
++      case (dst, src) => dst := src
+     }
+   }
+   if (p.enableVme) {
+--- a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+@@ -138,6 +138,40 @@
+   val vmeE2AcceptValid  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
+   val vmeE2AcceptCtx    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
+   val vmeE2AcceptIsTile = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  // C048: owner-qualified E2 identity and settlement observation.
++  val vmeE2AcceptRobTag = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.nativeRobTagBits.W))))
++  val modePolicyReject  = Option.when(p.enableVme)(Input(Vec(p.instructionLanes, Bool())))
++  val modeCheckValid    = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val modeCheckPc       = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.programCounterBits.W))))
++  val modeCheckOpClass  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++  val modeCheckTileIdx  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++  val modeCheckSeedKind = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(2.W))))
++  val modeCheckFrm      = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(3.W))))
++  val modeCheckClampViol = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val modeCheckMsetIsTn = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val modeCheckPrevVlNz = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val modeCheckSettleFire = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, Bool())))
++  val modeCheckStateVl  = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(log2Ceil(p.rvvVlen + 1).W))))
++  val modeCheckStateVtype = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.xlen.W))))
++  val modeCheckStateMtype = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.xlen.W))))
++  val modeCheckCtx      = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxBits.W))))
++  val modeCheckRobTag   = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.nativeRobTagBits.W))))
++  val modeCheckCtxGen   = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(p.ctxGenerationBits.W))))
++  val vmeE2AcceptOpClass = Option.when(p.enableVme)(Output(Vec(p.instructionLanes, UInt(4.W))))
++  val modeSnapshotVl    = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(log2Ceil(p.rvvVlen + 1).W))))
++  val modeSnapshotVtype = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.xlen.W))))
++  val modeSnapshotMtype = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.xlen.W))))
++  // Per-Context sticky flag ledgers and Zvt status (read-only observation).
++  val cnCtxFflags     = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(5.W))))
++  val cnCtxVxsat      = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
++  val cnCtxZvtFflags  = Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(5.W))))
++  val zvtComputeDone  = Option.when(p.enableVme)(Output(Bool()))
++  val zvtStateCommitted = Option.when(p.enableVme)(Output(Bool()))
++  val zvtBusy         = Option.when(p.enableVme)(Output(Bool()))
++  val zvtModeFault    = Option.when(p.enableVme)(Output(Bool()))
++  val zvtModeFaultOwner = Option.when(p.enableVme)(Output(UInt(p.ctxBits.W)))
++  val zvtModeFaultTag = Option.when(p.enableVme)(Output(UInt(p.nativeRobTagBits.W)))
++  val vmeLsuOwnerErr  = Option.when(p.enableVme)(Output(Bool()))
+ 
+   // Config state.
+   val configState = Output(Valid(new RvvConfigState(p)))

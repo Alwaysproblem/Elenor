@@ -1,4 +1,4 @@
-"""C045 (W3-03) Verilator driver for `vme_policy_store` + `vme_decl_front` & 4 paired mutants.
+"""C045 (W3-03) Verilator driver for `vme_policy_store` + `vme_decl_front` & 5 paired mutants.
 
 Generates `c045_loader_bundle.svh` directly from the REAL Python Loader
 (`pipeline_validator/package/loader.py` + `vme_policy.py`), materializes the pinned
@@ -9,9 +9,10 @@ upstream `coralnpu` tree with the registered patch series (including
      -> l1_program_port -> vme_policy_store -> vme_decl_front -> RvvCore.
   2. `tb_chain_decl.sv`: REAL vme_policy_store -> vme_region_lease -> W6 event_table
      -> vme_decl_front -> RvvCore (seed/chain, drain whitelist, END ordering, F1..F8, A7).
-  3. 4 paired fail-first mutants:
+  3. 5 paired fail-first mutants:
      - `0302-global-whitelist-bypass.patch` -> MUST FAIL `tb_vme_policy` Case 02.
      - `0302-cleared-no-restore-check.patch` -> MUST FAIL `tb_vme_policy` Case 03.
+     - `0302-vtzero-skip-mtd-align.patch` -> MUST FAIL `tb_vme_policy` Case 06.
      - `0302-chain-skip-seed-check.patch` -> MUST FAIL `tb_chain_decl` Case 02.
      - `0302-final-skip-drain-whitelist.patch` -> MUST FAIL `tb_chain_decl` Case 03.
 """
@@ -51,6 +52,7 @@ CCACHE_DIR = REPO_ROOT / "out/coral_nexus/cache/c045_ccache"
 POLICY_MUTANTS: dict[str, Path] = {
   "global_whitelist_bypass": H_ROOT / "patches/w3/mutants/0302-global-whitelist-bypass.patch",
   "cleared_no_restore_check": H_ROOT / "patches/w3/mutants/0302-cleared-no-restore-check.patch",
+  "vtzero_skip_mtd_align": H_ROOT / "patches/w3/mutants/0302-vtzero-skip-mtd-align.patch",
 }
 CHAIN_MUTANTS: dict[str, Path] = {
   "chain_skip_seed_check": H_ROOT / "patches/w3/mutants/0302-chain-skip-seed-check.patch",
@@ -610,19 +612,28 @@ def run_all(out_dir: Path, *, include_mutants: bool = True) -> dict[str, Any]:
         and m4["cases"]["03_f7_chain_order_and_drain_wl"]["drain_wl_viol"] is False
         and m4["cases"]["03_f7_chain_order_and_drain_wl"]["seed_after_fin"] is False
       )
+      m5 = results["mut_vtzero_skip_mtd_align"]
+      m5_killed = (
+        m5["sim_exit_code"] != 0
+        and m5["cases"]["06_vtzero_mtd_alignment"]["pass"] is False
+        and m5["cases"]["06_vtzero_mtd_alignment"]["seed1_fp32_rej"] is False
+        and m5["cases"]["06_vtzero_mtd_alignment"]["seed2_bf16_rej"] is False
+      )
       summary["mutants"] = {
         "global_whitelist_bypass": m1,
         "cleared_no_restore_check": m2,
         "chain_skip_seed_check": m3,
         "final_skip_drain_whitelist": m4,
+        "vtzero_skip_mtd_align": m5,
       }
       summary["mutant_kills"] = {
         "global_whitelist_bypass": m1_killed,
         "cleared_no_restore_check": m2_killed,
         "chain_skip_seed_check": m3_killed,
         "final_skip_drain_whitelist": m4_killed,
+        "vtzero_skip_mtd_align": m5_killed,
       }
-      mutants_ok = m1_killed and m2_killed and m3_killed and m4_killed
+      mutants_ok = m1_killed and m2_killed and m3_killed and m4_killed and m5_killed
 
     summary["overall_pass"] = (
       summary["policy_clean"]["overall_pass"] is True

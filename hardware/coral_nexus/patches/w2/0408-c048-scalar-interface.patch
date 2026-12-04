@@ -1,0 +1,224 @@
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -524,6 +524,67 @@
+     io.ctx.vmeE2AcceptValid.get  := io.rvvcore.get.vmeE2AcceptValid.get
+     io.ctx.vmeE2AcceptCtx.get    := io.rvvcore.get.vmeE2AcceptCtx.get
+     io.ctx.vmeE2AcceptIsTile.get := io.rvvcore.get.vmeE2AcceptIsTile.get
++    io.ctx.vmeE2AcceptRobTag.get := io.rvvcore.get.vmeE2AcceptRobTag.get
++    io.rvvcore.get.modePolicyReject.get := io.ctx.modePolicyReject.get
++    io.ctx.vmeSettleValid.get    := io.rvvcore.get.modeCheckValid.get
++    io.ctx.vmeSettlePc.get       := io.rvvcore.get.modeCheckPc.get
++    io.ctx.vmeSettleOpClass.get  := io.rvvcore.get.modeCheckOpClass.get
++    io.ctx.vmeSettleTileIdx.get  := io.rvvcore.get.modeCheckTileIdx.get
++    io.ctx.vmeSettleSeedKind.get := io.rvvcore.get.modeCheckSeedKind.get
++    io.ctx.vmeSettleFrm.get      := io.rvvcore.get.modeCheckFrm.get
++    io.ctx.vmeSettleClampViol.get := io.rvvcore.get.modeCheckClampViol.get
++    io.ctx.vmeSettleMsetIsTn.get := io.rvvcore.get.modeCheckMsetIsTn.get
++    io.ctx.vmeSettlePrevVlNz.get := io.rvvcore.get.modeCheckPrevVlNz.get
++    io.ctx.vmeSettleFire.get     := io.rvvcore.get.modeCheckSettleFire.get
++    io.ctx.vmeSettleStateVl.get  := io.rvvcore.get.modeCheckStateVl.get
++    io.ctx.vmeSettleStateVtype.get := io.rvvcore.get.modeCheckStateVtype.get
++    io.ctx.vmeSettleStateMtype.get := io.rvvcore.get.modeCheckStateMtype.get
++    io.ctx.vmeSettleCtx.get      := io.rvvcore.get.modeCheckCtx.get
++    io.ctx.vmeSettleRobTag.get   := io.rvvcore.get.modeCheckRobTag.get
++    io.ctx.vmeSettleCtxGen.get   := io.rvvcore.get.modeCheckCtxGen.get
++    io.ctx.vmeE2AcceptOpClass.get := io.rvvcore.get.vmeE2AcceptOpClass.get
++    io.ctx.e1ModeSnapshotVl.get    := io.rvvcore.get.modeSnapshotVl.get
++    io.ctx.e1ModeSnapshotVtype.get := io.rvvcore.get.modeSnapshotVtype.get
++    io.ctx.e1ModeSnapshotMtype.get := io.rvvcore.get.modeSnapshotMtype.get
++    io.ctx.cnCtxFflags.get       := io.rvvcore.get.cnCtxFflags.get
++    io.ctx.cnCtxVxsat.get        := io.rvvcore.get.cnCtxVxsat.get
++    io.ctx.cnCtxZvtFflags.get    := io.rvvcore.get.cnCtxZvtFflags.get
++    io.ctx.zvtComputeDone.get    := io.rvvcore.get.zvtComputeDone.get
++    io.ctx.zvtStateCommitted.get := io.rvvcore.get.zvtStateCommitted.get
++    io.ctx.zvtBusy.get           := io.rvvcore.get.zvtBusy.get
++    io.ctx.zvtModeFault.get      := io.rvvcore.get.zvtModeFault.get
++    io.ctx.zvtModeFaultOwner.get := io.rvvcore.get.zvtModeFaultOwner.get
++    io.ctx.zvtModeFaultTag.get   := io.rvvcore.get.zvtModeFaultTag.get
++    io.ctx.vmeLsuOwnerErr.get    := io.rvvcore.get.vmeLsuOwnerErr.get
++    io.ctx.vmeRtValid.get   := io.rvvcore.get.vmeRt.get.valid
++    io.ctx.vmeRtRobTag.get  := io.rvvcore.get.vmeRt.get.bits.rob_tag
++    io.ctx.vmeRtIsStore.get := io.rvvcore.get.vmeRt.get.bits.is_store
++    io.ctx.vmeRtMask.get    := io.rvvcore.get.vmeRt.get.bits.mask
++    io.ctx.vmeRtIdx.get     := io.rvvcore.get.vmeRt.get.bits.idx
++    for (i <- 0 until p.nativeFlagLanes) {
++      val f = io.rvvcore.get.nativeFlags(i)
++      io.ctx.cnFlagsValid.get(i)      := f.valid
++      io.ctx.cnFlagsTag.get(i)        := f.bits.rob_tag.asUInt
++      io.ctx.cnFlagsFflags.get(i)     := f.bits.fflags
++      io.ctx.cnFlagsVxsat.get(i)      := f.bits.vxsat
++      io.ctx.cnFlagsOwner.get(i)      := f.bits.owner
++    }
++    val decl = csr.io.vdecl.get
++    for (c <- 0 until p.contextCount) {
++      val ownerHit = decl.bits.owner.ctx_slot === c.U
++      io.ctx.declValid.get(c)      := decl.valid && ownerHit
++      io.ctx.declKind.get(c)       := decl.bits.kind
++      io.ctx.declChainId.get(c)    := decl.bits.chainId
++      io.ctx.declPc.get(c)         := decl.bits.pc
++      io.ctx.declOwner.get(c)      := decl.bits.owner
++    }
++    for (i <- 0 until p.nativeMatrixFlagLanes) {
++      val f = io.rvvcore.get.matrixFlags.get(i)
++      io.ctx.cnZvtFlagsValid.get(i)      := f.valid
++      io.ctx.cnZvtFlagsTag.get(i)        := f.bits.rob_tag.asUInt
++      io.ctx.cnZvtFlagsFflags.get(i)     := f.bits.fflags
++      io.ctx.cnZvtFlagsOwner.get(i)      := f.bits.owner
++    }
+   }
+   scheduler.io.perCtxFrm := csr.io.perCtxFrm
+ 
+@@ -626,6 +687,7 @@
+   // W2-04: DM (debug-module) CSR writes have no ROB slot, so they bypass the ordered
+   // park and keep direct execute-beat semantics inside Csr.
+   csr.io.reqFromDm := csrReqArbiter.io.chosen === 1.U
++  csr.io.reqPc     := dispatch.io.inst(0).bits.addr
+   // W2-04: software flags/frm CSR writes park at their ROB slot (observed one beat
+   // after dispatch, when Csr computes wdata); merge at retirement, never before.
+   rob_io.csrPark := csr.io.csrParkOut
+--- a/hdl/chisel/src/coralnpu/Interfaces.scala
++++ b/hdl/chisel/src/coralnpu/Interfaces.scala
+@@ -328,6 +328,16 @@
+   val index = UInt(12.W)
+   val rs1   = UInt(p.scalarRegCountWidth.W)
+   val op    = CsrOp()
++  // C048: funct3[2] distinguishes CSRRWI (immediate carrier) from CSRRW.
++  val imm   = Bool()
++}
++
++/** C048 native declaration-carrier pulse exported by the Csr unit. */
++class CsrDeclIO(p: Parameters) extends Bundle {
++  val kind    = UInt(3.W)
++  val chainId = UInt(8.W)
++  val pc      = UInt(p.programCounterBits.W)
++  val owner   = new OwnerTag(p)
+ }
+ 
+ class FRegfileRead(p: Parameters) extends Bundle {
+--- a/hdl/chisel/src/coralnpu/scalar/Csr.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Csr.scala
+@@ -77,6 +77,12 @@
+   val MCONTEXT5 = Value(0x7c5.U(12.W))
+   val MCONTEXT6 = Value(0x7c6.U(12.W))
+   val MCONTEXT7 = Value(0x7c7.U(12.W))
++  // C048: native region/chain declaration carriers (CSRRWI rd=x0 only).
++  val VDECL_START    = Value(0x7ca.U(12.W))
++  val VDECL_END      = Value(0x7cb.U(12.W))
++  val VDECL_FIRST    = Value(0x7cc.U(12.W))
++  val VDECL_CONTINUE = Value(0x7cd.U(12.W))
++  val VDECL_FINAL    = Value(0x7ce.U(12.W))
+   val MPC       = Value(0x7e0.U(12.W))
+   val MSP       = Value(0x7e1.U(12.W))
+   val MCYCLE    = Value(0xb00.U(12.W))
+@@ -271,6 +277,15 @@
+     // exported for ROB parking; the architectural commit happens at retirement.
+     val csrParkOut = Output(Valid(new ParkedCsrDeltaIO(p)))
+     val reqOwner   = Input(new OwnerTag(p))  // owner of the CSR op observed at req beat
++    val reqPc      = Input(UInt(p.programCounterBits.W)) // registered execute-beat PC
++    // C048: CURRENT dispatch-beat sideband for the declaration pulse. CtxCsr feeds
++    // reqOwner/reqPc/reqFromDm from its pipeline registers, so the dispatch-beat
++    // declaration must not reuse those registered values.
++    val reqOwnerNow  = Input(new OwnerTag(p))
++    val reqPcNow     = Input(UInt(p.programCounterBits.W))
++    val reqFromDmNow = Input(Bool())
++    // C048: native declaration carrier pulse (CSRRWI rd=x0 to 0x7ca..0x7ce).
++    val vdecl = Option.when(p.enableVme)(Output(Valid(new CsrDeclIO(p))))
+     // W2-04: true when the request came from the Debug Module arbiter port. DM writes
+     // have no ROB slot to park at, so flags-class DM writes apply architecturally at
+     // the req beat (upstream legacy semantics) and never park.
+@@ -433,6 +448,38 @@
+   // Matrix CSRs (Zvt). Read-only; updated by mset* through the RVV frontend.
+   val mtypeEn = Option.when(p.enableVme) { csr_address === CsrAddress.MTYPE }
+ 
++  // C048: the five declaration carriers are legal only as CSRRWI rd=x0. START/END take
++  // uimm=0; FIRST/CONTINUE/FINAL carry the sealed chain id in uimm (5 bits, zero-extended).
++  // Emitted on the DISPATCH/accept beat, not the registered execute beat: the scheduler
++  // may present the following tile instruction's E1 in the very next cycle, and the lease
++  // faults F1 on an E1 that sees no armed pending declaration. Arming one beat earlier
++  // keeps the declaration ahead of E1.
++  val (declAddress, _) = CsrAddress.safe(io.req.bits.index)
++  val declKindBeat = Wire(UInt(3.W))
++  declKindBeat := 0.U
++  val declAddrBeat = Wire(Bool())
++  declAddrBeat := false.B
++  if (p.enableVme) {
++    declAddrBeat := declAddress.isOneOf(
++      CsrAddress.VDECL_START, CsrAddress.VDECL_END, CsrAddress.VDECL_FIRST,
++      CsrAddress.VDECL_CONTINUE, CsrAddress.VDECL_FINAL)
++    when(declAddress === CsrAddress.VDECL_START)    { declKindBeat := 1.U }
++    when(declAddress === CsrAddress.VDECL_END)      { declKindBeat := 2.U }
++    when(declAddress === CsrAddress.VDECL_FIRST)    { declKindBeat := 3.U }
++    when(declAddress === CsrAddress.VDECL_CONTINUE) { declKindBeat := 4.U }
++    when(declAddress === CsrAddress.VDECL_FINAL)    { declKindBeat := 5.U }
++  }
++  io.vdecl.foreach { d =>
++    val startEnd = declKindBeat === 1.U || declKindBeat === 2.U
++    d.valid := io.req.valid && declAddrBeat && (io.req.bits.op === CsrOp.CSRRW) &&
++      io.req.bits.imm && io.req.bits.addr === 0.U && !io.reqFromDmNow &&
++      (!startEnd || io.req.bits.rs1 === 0.U) && !io.flushPending
++    d.bits.kind    := declKindBeat
++    d.bits.chainId := io.req.bits.rs1.pad(8)
++    d.bits.pc      := io.reqPcNow
++    d.bits.owner   := io.reqOwnerNow
++  }
++
+   // M-mode information CSRs.
+   val mvendoridEn = csr_address === CsrAddress.MVENDORID
+   val marchidEn   = csr_address === CsrAddress.MARCHID
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -1107,8 +1107,18 @@
+       // (CSRRW x0,csr,rs1 / CSRRWI x0,csr,imm) are presented; any other access to a helper
+       // address keeps the illegal-carrier fault and is never presented.
+       val helper = NexusHelperDecode(io.inst(0).bits.inst)
++      // C048: the five declaration carriers (0x7ca..0x7ce) are legal ONLY as CSRRWI
++      // rd=x0; START/END must carry uimm=0. Any other form faults as illegal CSRs.
++      val isDeclAddr = csr_address.isOneOf(
++        CsrAddress.VDECL_START, CsrAddress.VDECL_END, CsrAddress.VDECL_FIRST,
++        CsrAddress.VDECL_CONTINUE, CsrAddress.VDECL_FINAL)
++      val isDeclImm   = io.inst(0).bits.inst(14)
++      val isDeclStartEnd = csr_address.isOneOf(CsrAddress.VDECL_START, CsrAddress.VDECL_END)
++      val declCarrierOk = if (!p.enableVme) true.B else (!isDeclAddr ||
++        (csr.valid && csr.bits === CsrOp.CSRRW && isDeclImm && rdAddr(i) === 0.U &&
++          (!isDeclStartEnd || rs1Addr(0) === 0.U)))
+       val csr_op_valid     = csr_address_valid && !helper.isHelper &&
+-        !(is_csr_write && is_csr_read_only)
++        !(is_csr_write && is_csr_read_only) && declCarrierOk
+       // W2-04 (CFG-05): the old cross-Context `rvvIdle` read gate for vxsat/vcsr/mtype
+       // is DELETED, and so is the global FloatCore-queue-ready term: a CSR access never
+       // uses the FP instruction queue, so an unrelated Context's busy float unit must
+@@ -1120,6 +1130,7 @@
+       io.csr.bits.index := csr_bits_index
+       io.csr.bits.rs1   := rs1Addr(i)
+       io.csr.bits.op    := csr.bits
++      io.csr.bits.imm   := io.inst(0).bits.inst(14)
+       io.csrFault(0)    := (csr.valid && !csr_op_valid && tryDispatch && !helper.legal) ||
+         io.nexusHelper.fault
+       io.nexusHelper.req.valid     := tryDispatch && csr.valid && helper.legal
+--- a/hdl/chisel/src/coralnpu/scalar/Debug.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Debug.scala
+@@ -256,6 +256,7 @@
+   io.csr.bits.index := req.bits.regno
+   io.csr.bits.op    := Mux(req.bits.write, CsrOp.CSRRW, CsrOp.CSRRC)
+   io.csr.bits.rs1   := 0.U
++  io.csr.bits.imm   := false.B
+   io.csr_rs1        := MuxOR(
+     req.bits.write,
+     if (p.xlen == 64) Mux(req.bits.aarsize === 3.U(3.W), Cat(data1, data0), data0) else data0
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -1153,6 +1153,14 @@
+ verilog_library(name = "nexus_scalar_core_c1_verilog", srcs = ["NexusScalarCoreC1.sv"])
+ verilog_library(name = "nexus_scalar_core_c2_verilog", srcs = ["NexusScalarCoreC2.sv"])
+ 
++# C048 scratch: real elaboration of the C2 VME oneTile Core (RVV+ZVT enabled).
++genrule(
++    name = "nexus_scalar_core_c2_native_emit_verilog",
++    outs = ["native/NexusScalarCoreC2.sv", "native/VNexusScalarCoreC2_parameters.h"],
++    cmd = "CHISEL_FIRTOOL_PATH=$$(dirname $(execpath @coralnpu_hw//third_party/llvm-firtool:firtool)) $(location :nexus_scalar_core_emit_binary) --target-dir=$(RULEDIR)/native --target=cs1_c2 --enableRvv=true --enableVme=true",
++    tools = [":nexus_scalar_core_emit_binary", "@coralnpu_hw//third_party/llvm-firtool:firtool"],
++)
++
+ chisel_test(
+     name = "w2_05_scalar_lsu_spec",
+     size = "enormous",

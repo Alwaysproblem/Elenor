@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -302,7 +302,7 @@
+     vwbeat_data = '0;
+     word_base = ((int'(seg_adr) / DATA_BYTES) + k) * DATA_BYTES;
+     for (int b = 0; b < DATA_BYTES; b++) begin
+-      off = int'(word_base + int'(b)) - int'(seg_adr) + int'(poff);
++      off = int'(word_base + int'(b)) - int'(seg_adr);
+       if (off >= 0 && off < int'(VEC_BYTES))
+         vwbeat_data[8*b +: 8] = row[8*off +: 8];
+     end

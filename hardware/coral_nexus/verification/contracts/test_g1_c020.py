@@ -268,9 +268,17 @@ def test_resealing_identical_content_is_idempotent_and_change_needs_bump(
   with pytest.raises(gp.GenError) as caught:
     fc.seal()  # now the content differs from the sealed state
   assert "--bump" in "\n".join(caught.value.errors)
+  archive = seal_path.with_name("PROTOCOL_FREEZE.v1.json")
+  original = seal_path.read_bytes()
+  archive.write_bytes(b"previously published evidence\n")
+  with pytest.raises(gp.GenError, match="refusing to overwrite historical seal"):
+    fc.seal(bump=True)
+  assert seal_path.read_bytes() == original
+  assert archive.read_bytes() == b"previously published evidence\n"
+  archive.unlink()
   bumped = fc.seal(bump=True)
   assert bumped["protocol_seq"] == 2
-  assert (seal_path.parent / "PROTOCOL_FREEZE.v1.json").is_file(), "the old seal is archived"
+  assert archive.read_bytes() == original
   assert fc.verify_seal() == []
   tracked.write_text("v2\n")
   third = fc.seal(bump=True)  # an INPUT change is re-sealable with a bump; a generated artifact is not

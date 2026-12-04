@@ -148,6 +148,31 @@ package c031_lsu_pkg;
     logic [1:0] fin_code;
   } spm_response_t;
 
+  // ---- C048: vector DBus -> shared SPM transport (private) ----
+  // The Core's legacy DBus is a 32-byte row with a per-byte write mask; the
+  // vector/tile engine reads the row it snoops and writes exactly the masked
+  // bytes. These records are private RTL transport types (not a wire ABI):
+  // the owner identity is carried with every transaction so the bridge never
+  // derives an owner from an address, and the byte mask is honored exactly.
+  localparam int unsigned VEC_BYTES = DATA_BYTES;
+  localparam int unsigned VEC_SIZE_W = 6;  // 0..32
+  typedef struct packed {
+    owner_t owner;
+    logic [31:0] pc, address;
+    logic write;
+    logic [VEC_SIZE_W-1:0] size;
+    logic [VEC_BYTES*8-1:0] wdata;
+    logic [VEC_BYTES-1:0] wmask;
+  } vec_request_t;
+
+  typedef struct packed {
+    owner_t owner;
+    logic [VEC_BYTES*8-1:0] data;
+    logic [VEC_BYTES-1:0] bmask;  // bytes whose stored validity was observed
+    logic [1:0] final_state;
+    logic [3:0] error;
+  } vec_response_t;
+
   // MFE Frame placement in the shared SPM banks, installed per Context by
   // the Frame/ledger owner (trusted, like window_t). Arena byte `o`
   // (mfe_local_req_t.local_offset) is placement byte p = o; stripe

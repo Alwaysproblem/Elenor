@@ -1,0 +1,11 @@
+--- a/vec_dbus_bridge.sv
++++ b/vec_dbus_bridge.sv
+@@ -241,7 +241,7 @@
+                 cur_addr <= vdbus_addr_i;
+                 cur_write <= vdbus_write_i;
+                 cur_size <= vdbus_size_i;
+-                cur_wmask <= vdbus_wmask_i;
++                cur_wmask <= 32'hFFFF_FFFF;
+                 cur_wdata <= vdbus_wdata_i;
+                 busy_q[c] <= 1'b1;
+                 st <= B_LAUNCH;

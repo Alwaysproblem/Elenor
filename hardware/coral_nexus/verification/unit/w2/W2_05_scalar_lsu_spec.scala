@@ -6,6 +6,7 @@ import chisel3._
 import chisel3.util._
 import chisel3.simulator.scalatest.ChiselSim
 import org.scalatest.freespec.AnyFreeSpec
+import coralnpu.rvv._
 
 /** Test-only flattening of the actual C031 bank owner. All bytes, completions and credits
   * are RTL; only fetch data and trusted window configuration are fixture inputs. */
@@ -244,6 +245,142 @@ class W2_05_ScalarLsuSpec extends AnyFreeSpec with ChiselSim {
         }
         println(s"C040C_BANK_PASS contexts=$n requests=${21*n} retired=${retired.sum}")
       }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// C048: directed read-mask case for the real LsuSuperSlot. A normal (non-strict)
+// strided load with segment 2 and stride 1 starts same-row cells AFTER the
+// 32-cell lead window (cell i address offset = i/2 + i%2; cells 32..61 hit row
+// bytes 17..31 while the window only covers bytes 0..16). The bus read must
+// fetch the started union (the whole row here), not the window-bounded wmask.
+// ---------------------------------------------------------------------------
+class C048BeatMaskHarness(p: Parameters) extends Module {
+  val io = IO(new Bundle {
+    val issue   = Input(Bool())
+    val base    = Input(UInt(p.lsuAddrBits.W))
+    val stride  = Input(UInt(p.xlen.W))
+    val nfields = Input(UInt(3.W))
+    val eew     = Input(UInt(3.W))
+    val lmul    = Input(UInt(3.W))
+    val vl      = Input(UInt(log2Ceil(p.rvvVlen + 1).W))
+    val strict  = Input(Bool())
+    val busValid    = Output(Bool())
+    val busWrite    = Output(Bool())
+    val busWmask    = Output(UInt(p.lsuDataBytes.W))
+    val busReadMask = Output(UInt(p.lsuDataBytes.W))
+    val busAddr     = Output(UInt(p.lsuAddrBits.W))
+  })
+  val slot = Module(new LsuSuperSlot(p))
+  val cmd  = Wire(new LsuCmd(p))
+  val sbus = Wire(new RegfileBusPortIO(p))
+  val rv   = Wire(new RvvConfigState(p))
+  val rvvW = Wire(Valid(new RvvConfigState(p)))
+  val owner = Wire(new OwnerTag(p))
+
+  cmd.store := false.B
+  cmd.addr  := 0.U
+  cmd.op    := LsuOp.VLOAD_STRIDED
+  cmd.pc    := 0.U
+  cmd.elemWidth.get      := io.eew
+  cmd.nfields.get        := io.nfields
+  cmd.bit24To20.get      := Mux(io.strict, 1.U, 0.U)
+  cmd.vm.get             := true.B
+  cmd.vstartCleared.get  := false.B
+  for (i <- 0 until p.instructionLanes) {
+    sbus.addr(i) := io.base
+    sbus.data(i) := io.stride
+  }
+  rv.vl := io.vl
+  rv.vstart := 0.U
+  rv.sew := io.eew
+  rv.lmul := io.lmul
+  rv.lmul_orig := io.lmul
+  rv.ma := false.B
+  rv.ta := false.B
+  rv.xrm := 0.U
+  rv.vill := false.B
+  rv.altfmt.foreach(_ := false.B)
+  rv.mtype.foreach(_ := 0.U)
+  rv.mtwiden.foreach(_ := 0.U)
+  rv.tm.foreach(_ := 0.U)
+  rv.tk.foreach(_ := 0.U)
+  rvvW.valid := true.B
+  rvvW.bits := rv
+  owner := 0.U.asTypeOf(new OwnerTag(p))
+
+  val uop = LsuUOp(p, 0, cmd, owner, sbus,
+    if (p.enableFloat) Some(sbus) else None, Some(rvvW))
+  slot.io.uop.valid := io.issue
+  slot.io.uop.bits := uop
+  slot.io.vectorData.get.valid := false.B
+  slot.io.vectorData.get.bits := 0.U.asTypeOf(new Rvv2Lsu(p))
+  slot.io.busReq.ready := false.B
+  slot.io.busResp.valid := false.B
+  slot.io.busResp.bits := 0.U.asTypeOf(new DBus2Resp(p))
+  slot.io.vectorWriteback.foreach(_.ready := true.B)
+  slot.io.vmeWriteback.foreach(_.ready := true.B)
+  io.busValid := slot.io.busReq.valid
+  io.busWrite := slot.io.busReq.bits.req.write
+  io.busWmask := slot.io.busReq.bits.req.wmask
+  io.busReadMask := slot.io.busReq.bits.req.readMask
+  io.busAddr := Cat(slot.io.busReq.bits.req.rowAddr, 0.U(p.dbusOffsetBits.W))
+}
+
+class C048BeatMaskSpec extends AnyFreeSpec with ChiselSim {
+  private def vp(): Parameters = {
+    val p = new Parameters(m = Seq(
+      new MemoryRegion(0, 0x2000, MemoryRegionType.IMEM),
+      new MemoryRegion(0x10000, 0x10000, MemoryRegionType.DMEM)))
+    p.contextCount = 1
+    p.enableVerification = true
+    p.enableRvv = true
+    p.enableVme = false
+    p.enableFloat = false
+    p.externalScalarLsu = true
+    p.fetchDataBits = 128
+    p.lsuDataBits = 256
+    p
+  }
+
+  "C048 normal read beat mask covers same-row cells outside the lead window" in {
+    simulate(new C048BeatMaskHarness(vp())) { dut =>
+      dut.io.issue.poke(false.B)
+      dut.io.base.poke(0x1000.U)
+      dut.io.stride.poke(1.U)
+      dut.io.nfields.poke(1.U)  // bytesPerSegment = 2
+      dut.io.eew.poke(0.U)      // EEW8
+      dut.io.lmul.poke(1.U)     // LMUL2 -> 64 active cells
+      dut.io.vl.poke(32.U)
+      dut.io.strict.poke(false.B)
+      dut.clock.step(2)
+      dut.io.issue.poke(true.B)
+      dut.clock.step(1)
+      dut.io.issue.poke(false.B)
+      var seen = false
+      var wm = BigInt(0)
+      var rm = BigInt(0)
+      for (_ <- 0 until 12) {
+        if (!seen && dut.io.busValid.peek().litToBoolean) {
+          seen = true
+          assert(!dut.io.busWrite.peek().litToBoolean, "expected a read beat")
+          assert(dut.io.busAddr.peek().litValue == BigInt(0x1000),
+            f"first beat must be the base row, got 0x${dut.io.busAddr.peek().litValue}%x")
+          wm = dut.io.busWmask.peek().litValue
+          rm = dut.io.busReadMask.peek().litValue
+        }
+        dut.clock.step(1)
+      }
+      assert(seen, "no DBus request was presented")
+      info(f"wmask=0x$wm%08x readMask=0x$rm%08x")
+      // Window cells 0..31 only request row bytes 0..16; the started cells
+      // 32..61 add bytes 17..31 of the SAME row, so the read must be full-row.
+      assert((rm & BigInt("1ffff", 16)) == BigInt("1ffff", 16),
+        f"read mask 0x$rm%08x misses the window bytes")
+      assert(rm == BigInt("ffffffff", 16),
+        f"read mask 0x$rm%08x must cover every started same-row cell (full row)")
+      assert(wm != rm, f"window wmask 0x$wm%08x unexpectedly equals the read mask")
     }
   }
 }

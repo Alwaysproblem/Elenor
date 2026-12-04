@@ -148,6 +148,9 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c044.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c045.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c046.py
+          - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py
+          - pipeline_validator/tests/test_c048_vme_native_abi.py
+          - pipeline_validator/tests/test_c048_native_vme_run.py
           - pipeline_validator/tests/test_w5_vme_policy.py
       w4:
         tests:
@@ -175,6 +178,11 @@ commands:
           - hardware/coral_nexus/verification/unit/w5/test_scalar_kernel.py
           - hardware/coral_nexus/verification/unit/w5/test_scalar_decode.py
           - pipeline_validator/tests/test_w5_scalar_package.py
+          - pipeline_validator/tests/test_w5_vme_kernels.py
+          - pipeline_validator/tests/test_w5_vme_build.py
+          - pipeline_validator/tests/test_w5_rvv_kernels.py
+          - pipeline_validator/tests/test_w5_rvv_build.py
+          - pipeline_validator/tests/test_c049_native_rvv_run.py
           - hardware/coral_nexus/verification/unit/w5/test_install_service.py
           - pipeline_validator/tests/test_w5_residency_state.py
           - pipeline_validator/tests/test_w5_residency.py

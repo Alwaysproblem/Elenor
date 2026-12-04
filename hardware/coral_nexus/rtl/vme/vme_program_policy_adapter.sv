@@ -103,9 +103,15 @@ module vme_program_policy_adapter
   input  logic [CONTEXT_COUNT-1:0]                ctx_cancel_i,
   input  logic [CONTEXT_COUNT-1:0]                ctx_task_exit_i,
   input  logic [CONTEXT_COUNT-1:0]                ctx_inside_asm_block_i,
+  // C048 lane-granular classification from the sealed asm-range table.
+  // Leave mode_check_inside_valid_i low for the legacy per-Context fan-out.
+  input  logic [N-1:0]                            mode_check_inside_asm_block_i,
+  input  logic [N-1:0]                            mode_check_inside_valid_i,
+  input  logic [N-1:0]                            mode_check_range_missing_i,
 
   // ---- 6. C044 vme_region_lease + decl CSR interface ----
   input  logic [CONTEXT_COUNT-1:0][2:0]           lease_phase_i,
+  input  logic [CONTEXT_COUNT-1:0]                e1_grant_i,
   input  logic [CONTEXT_COUNT-1:0]                lease_fault_valid_i,
   input  logic [CONTEXT_COUNT-1:0][4:0]           lease_fault_code_i,
   input  logic [CONTEXT_COUNT-1:0]                decl_wr_valid_i,
@@ -399,8 +405,12 @@ module vme_program_policy_adapter
     .ctx_cancel_i              (ctx_cancel_i),
     .ctx_task_exit_i           (ctx_task_exit_i),
     .ctx_inside_asm_block_i    (ctx_inside_asm_block_i),
+    .mode_check_inside_asm_block_i (mode_check_inside_asm_block_i),
+    .mode_check_inside_valid_i     (mode_check_inside_valid_i),
+    .mode_check_range_missing_i    (mode_check_range_missing_i),
     .ctx_policy_i              (ctx_policy),
     .lease_phase_i             (lease_phase_i),
+    .e1_grant_i                (e1_grant_i),
     .lease_fault_valid_i       (lease_fault_valid_i),
     .lease_fault_code_i        (lease_fault_code_i),
     .decl_wr_valid_i           (decl_wr_valid_i),

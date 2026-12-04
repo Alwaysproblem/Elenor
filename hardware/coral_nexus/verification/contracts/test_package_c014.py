@@ -697,6 +697,312 @@ def test_slot_b_names_the_other_frozen_identity(scalar_good: dict, contract: dic
   assert _code(_resealed(scalar_good, contract), contract)[0] == "SLOT_IDENTITY_MISMATCH"
 
 
+# --- the C048 G1 reopen: the four vme_frame families and the sealed tail table ------------------
+
+
+def _c048(pkg: dict, kernel_id: str, mode_table: str) -> dict:
+  """Retarget the committed VME example at a C048 registration with the dense l1 view set."""
+  kernel = _kernel(pkg)
+  kernel["kernel_id"] = kernel_id
+  kernel["kernel_version"] = 1
+  kernel["mode_table"] = mode_table
+  for index, view in enumerate([*kernel["ins"], *kernel["outs"]]):
+    view["actual_view"] = f"l1:{index}"
+  return pkg
+
+
+@pytest.mark.parametrize(
+  ("kernel_id", "mode_table"),
+  [
+    ("K-MATMUL-KBLOCK", "reference"),
+    ("K-MATMUL-KBLOCK-TAIL", "c048_tm12"),
+    ("K-CONV-IM2COL", "reference"),
+    ("K-CONV-IM2COL-TAIL", "c048_tm12"),
+    ("K-QK-TRANSPOSE", "reference"),
+    ("K-QK-TRANSPOSE-TAIL", "c048_tm12"),
+    ("K-AV-PRODUCT", "reference"),
+    ("K-AV-PRODUCT-TAIL", "c048_tm12"),
+  ],
+)
+def test_each_c048_registration_accepts_a_dense_l1_entry(
+  good: dict, contract: dict, kernel_id: str, mode_table: str
+) -> None:
+  pkg = _pinned(_c048(good, kernel_id, mode_table), mode_table)
+  pc.validate_package(_resealed(pkg, contract), contract)
+
+
+@pytest.mark.parametrize(
+  ("kernel_id", "mode_table"),
+  [
+    ("K-MATMUL-KBLOCK-TAIL", "reference"),
+    ("K-MATMUL-KBLOCK", "c048_tm12"),
+  ],
+)
+def test_a_c048_kernel_sealed_with_the_wrong_table_is_rejected(
+  good: dict, contract: dict, kernel_id: str, mode_table: str
+) -> None:
+  assert _code(_resealed(_c048(good, kernel_id, mode_table), contract), contract)[0] == (
+    "MODE_TABLE_MISMATCH"
+  )
+
+
+def test_a_mode_table_in_no_named_file_is_unknown_not_mismatched(good: dict, contract: dict) -> None:
+  """The unknown-id path needs registration and entry to AGREE on an id no contract-named
+  table file defines (otherwise MODE_TABLE_MISMATCH fires first)."""
+  for row in contract["binding_manifest"]["supported_kernels"]:
+    if row["id"] == "K-MATMUL-KBLOCK-TAIL":
+      row["mode_table"] = "c048_tm99"
+  pkg = _c048(good, "K-MATMUL-KBLOCK-TAIL", "c048_tm99")
+  assert _code(_resealed(pkg, contract), contract)[0] == "MODE_TABLE_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+  "kernel_id", ["K-MATMUL", "K-MATMUL-KBLOCK-TAILS", "k-matmul-kblock", "K-ATTN-AV"]
+)
+def test_a_c048_shaped_unknown_kernel_id_is_still_rejected(
+  good: dict, contract: dict, kernel_id: str
+) -> None:
+  assert _code(_resealed(_c048(good, kernel_id, "reference"), contract), contract)[0] == (
+    "UNREGISTERED_KERNEL"
+  )
+
+
+def test_a_c048_version_drift_is_still_rejected(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-MATMUL-KBLOCK", "reference")
+  _kernel(pkg)["kernel_version"] = 2
+  assert _code(_resealed(pkg, contract), contract)[0] == "KERNEL_VERSION_MISMATCH"
+
+
+@pytest.mark.parametrize(
+  ("side", "field", "value", "code"),
+  [
+    ("ins", "dtype", "f32", "EXTERNAL_DTYPE_FORBIDDEN"),
+    ("ins", "dtype", "i32", "EXTERNAL_DTYPE_FORBIDDEN"),
+    ("outs", "dtype", "f32", "EXTERNAL_DTYPE_FORBIDDEN"),
+    ("outs", "dtype", "i32", "EXTERNAL_DTYPE_FORBIDDEN"),
+    ("ins", "permission", "rw", "VME_VIEWS_MISMATCH"),
+    ("outs", "permission", "rw", "VME_VIEWS_MISMATCH"),
+    ("outs", "permission", "r", "VME_VIEWS_MISMATCH"),
+  ],
+)
+def test_a_vme_frame_entry_is_exactly_the_tensor_class(
+  good: dict, contract: dict, side: str, field: str, value: str, code: str
+) -> None:
+  """The legacy i32/f32 allowances stay on pre-C048 entries; a vme_frame entry is
+  BF16 in / BF16 out with the formal's exact access, and only that."""
+  pkg = _pinned(_c048(good, "K-AV-PRODUCT-TAIL", "c048_tm12"), "c048_tm12")
+  _kernel(pkg)[side][0][field] = value
+  got, where = _code(_resealed(pkg, contract), contract)
+  assert got == code and where.endswith(f"{side}[0].{field}")
+
+
+def test_a_vme_frame_view_off_the_dense_l1_numbering_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-QK-TRANSPOSE", "reference")
+  _kernel(pkg)["outs"][0]["actual_view"] = "l1:0"  # collides with ins[0]'s buffer
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "VME_VIEWS_MISMATCH" and where.endswith("outs[0].actual_view")
+
+
+def test_a_c048_entry_may_not_carry_the_scalar_launch_fields(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-AV-PRODUCT", "reference")
+  _kernel(pkg)["launch_descriptors"] = []
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "UNKNOWN_FIELD" and where.endswith(".launch_descriptors")
+
+
+def test_the_c014_reference_kernel_keeps_its_original_rules(good: dict, contract: dict) -> None:
+  """K-VME-BF16-ACC predates vme_frame: its free-form l1.* actual_views stay legal and no
+  launch rule applies to it (backward compatibility of the reopen)."""
+  assert pc.validate_package(_resealed(good, contract), contract) is None
+  registered = {k["id"] for k in contract["binding_manifest"]["supported_kernels"]}
+  assert "K-VME-BF16-ACC" in registered
+  reg = {k["id"]: k for k in contract["binding_manifest"]["supported_kernels"]}
+  assert "launch_rule" not in reg["K-VME-BF16-ACC"]
+
+
+@pytest.mark.parametrize("junk", [{}, "x", None, 0])
+def test_a_launch_table_that_is_not_a_list_of_records_is_rejected(
+  scalar_good: dict, contract: dict, junk: Any
+) -> None:
+  _kernel(scalar_good)["launch_descriptors"] = junk
+  assert _code(_resealed(scalar_good, contract), contract)[0] == "BAD_DESCRIPTOR"
+
+
+def test_a_launch_table_of_non_records_is_rejected(scalar_good: dict, contract: dict) -> None:
+  _kernel(scalar_good)["launch_descriptors"] = [0, 1]
+  assert _code(_resealed(scalar_good, contract), contract)[0] == "WRONG_TYPE"
+
+
+def test_a_descriptor_index_that_is_not_a_real_integer_is_rejected(
+  scalar_good: dict, contract: dict
+) -> None:
+  """True == 1, so the dense-position check alone would let a boolean slip through."""
+  _kernel(scalar_good)["launch_descriptors"][1]["index"] = True
+  code, where = _code(_resealed(scalar_good, contract), contract)
+  assert code == "BAD_DESCRIPTOR" and where.endswith("launch_descriptors[1].index")
+
+
+def test_a_load_source_must_name_a_read_only_view(scalar_good: dict, contract: dict) -> None:
+  _kernel(scalar_good)["ins"][0]["permission"] = "rw"
+  code, where = _code(_resealed(scalar_good, contract), contract)
+  assert code == "BAD_DESCRIPTOR" and "launch_descriptors[0].handle" in where
+
+
+def _pin_for(mode_table: str, pkg: dict) -> dict:
+  """The REAL build-written pin: the table file digest and the ACTUAL compiled policy
+  digest, via the ONE production payload compiler (no pin consulted)."""
+  import hashlib
+  import sys
+
+  repo = H.parents[1]
+  if str(repo) not in sys.path:
+    sys.path.insert(0, str(repo))
+  from pipeline_validator.package import vme_policy
+
+  files = pc.mode_table_files(pc.load_contract())
+  return {
+    "table_sha256": hashlib.sha256(files[mode_table].read_bytes()).hexdigest(),
+    "policy_sha256": vme_policy.policy_payload_for(pkg).policy_sha256(),
+  }
+
+
+def _slot_pin(slot: str = "A", program_id: int = 1) -> dict:
+  return {"slot": slot, "program_id": program_id, "freeze_sha256": "f" * 64}
+
+
+def _native_entry() -> dict:
+  """The build-written native entry shape: ordered, non-overlapping, 4-byte text offsets."""
+  return {"asm_ranges": [[0, 8], [8, 16]]}
+
+
+def _pinned(pkg: dict, mode_table: str) -> dict:
+  kernel = _kernel(pkg)
+  kernel["policy_pin"] = _pin_for(mode_table, copy.deepcopy(pkg))
+  kernel["slot_pin"] = _slot_pin()
+  kernel["native_entry"] = _native_entry()
+  return pkg
+
+
+def test_a_c048_entry_with_its_pins_is_accepted(good: dict, contract: dict) -> None:
+  pkg = _pinned(_c048(good, "K-MATMUL-KBLOCK-TAIL", "c048_tm12"), "c048_tm12")
+  pc.validate_package(_resealed(pkg, contract), contract)
+
+
+def test_a_vme_frame_entry_without_its_native_entry_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _pinned(_c048(good, "K-MATMUL-KBLOCK", "reference"), "reference")
+  _kernel(pkg).pop("native_entry")
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "NATIVE_ENTRY_MISMATCH" and where.endswith("native_entry")
+
+
+@pytest.mark.parametrize(
+  ("ranges", "suffix"),
+  [
+    ([], "asm_ranges"),
+    ([[0, 8], [0, 12]], "asm_ranges[1]"),
+    ([[0, 8], [4, 12]], "asm_ranges[1]"),
+    ([[0, 6]], "asm_ranges[0]"),
+    ([[0, 8], [8, 2000]], "asm_ranges[-1][1]"),
+    ([[8, 0]], "asm_ranges[0]"),
+    ([["0", 8]], "asm_ranges[0]"),
+    ([[0, 8, 12]], "asm_ranges[0]"),
+  ],
+)
+def test_each_native_entry_range_defect_is_rejected(
+  good: dict, contract: dict, ranges: list, suffix: str
+) -> None:
+  pkg = _pinned(_c048(good, "K-AV-PRODUCT-TAIL", "c048_tm12"), "c048_tm12")
+  _kernel(pkg)["native_entry"]["asm_ranges"] = ranges
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "NATIVE_ENTRY_MISMATCH" and where.endswith(suffix)
+
+
+def test_a_native_entry_chain_id_beyond_the_csrrwi_uimm_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _pinned(_c048(good, "K-MATMUL-KBLOCK", "reference"), "reference")
+  _kernel(pkg)["region"]["chains"][0]["id"] = 32
+  # a chain id changes the compiled policy too; repin it so only the uimm-domain check can fire
+  _kernel(pkg)["policy_pin"]["policy_sha256"] = _pin_for("reference", copy.deepcopy(pkg))["policy_sha256"]
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "DECL_OPERAND_OUT_OF_DOMAIN" and where.endswith("region.chains[0].id")
+
+
+def test_a_native_entry_is_unknown_on_a_non_vme_frame_entry(good: dict, contract: dict) -> None:
+  _kernel(good)["native_entry"] = _native_entry()
+  code, where = _code(_resealed(good, contract), contract)
+  assert code == "UNKNOWN_FIELD" and where.endswith(".native_entry")
+
+
+def test_a_c048_entry_with_a_forged_policy_digest_is_rejected(good: dict, contract: dict) -> None:
+  """Resealed and otherwise valid: only the policy digest differs from the ACTUAL
+  compiled stream, and the consumer must recompute it, not trust the pin."""
+  import hashlib
+
+  pkg = _pinned(_c048(good, "K-CONV-IM2COL-TAIL", "c048_tm12"), "c048_tm12")
+  _kernel(pkg)["policy_pin"]["policy_sha256"] = hashlib.sha256(b"not the policy").hexdigest()
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "POLICY_PIN_MISMATCH" and where.endswith("policy_pin.policy_sha256")
+
+
+def test_a_vme_frame_entry_without_its_policy_pin_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-AV-PRODUCT-TAIL", "c048_tm12")
+  _kernel(pkg)["slot_pin"] = _slot_pin()
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "POLICY_PIN_MISMATCH" and where.endswith("policy_pin")
+
+
+def test_a_vme_frame_entry_without_its_slot_pin_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-AV-PRODUCT-TAIL", "c048_tm12")
+  _kernel(pkg)["policy_pin"] = _pin_for("c048_tm12", copy.deepcopy(pkg))
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "SLOT_PIN_MISMATCH" and where.endswith("slot_pin")
+
+
+@pytest.mark.parametrize(
+  ("mutate", "code", "suffix"),
+  [
+    (lambda p: p.__setitem__("slot", "C"), "SLOT_NAME_UNKNOWN", "slot_pin.slot"),
+    (lambda p: p.__setitem__("program_id", 2), "SLOT_PIN_MISMATCH", "slot_pin.program_id"),
+    (lambda p: p.__setitem__("freeze_sha256", "z" * 64), "BAD_HASH", "slot_pin.freeze_sha256"),
+    (lambda p: p.__setitem__("extra", 1), "UNKNOWN_FIELD", "slot_pin.extra"),
+  ],
+)
+def test_each_slot_pin_defect_is_rejected(
+  good: dict, contract: dict, mutate: Any, code: str, suffix: str
+) -> None:
+  pkg = _pinned(_c048(good, "K-QK-TRANSPOSE-TAIL", "c048_tm12"), "c048_tm12")
+  mutate(_kernel(pkg)["slot_pin"])
+  got, where = _code(_resealed(pkg, contract), contract)
+  assert got == code and where.endswith(suffix)
+
+
+def test_a_policy_pin_naming_the_wrong_table_file_is_rejected(good: dict, contract: dict) -> None:
+  pkg = _c048(good, "K-MATMUL-KBLOCK-TAIL", "c048_tm12")
+  _kernel(pkg)["policy_pin"] = _pin_for("reference", copy.deepcopy(pkg))  # the w3 file, not tm12
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "POLICY_PIN_MISMATCH" and where.endswith("policy_pin.table_sha256")
+
+
+@pytest.mark.parametrize("key", ["table_sha256", "policy_sha256"])
+def test_a_malformed_policy_pin_digest_is_rejected(good: dict, contract: dict, key: str) -> None:
+  pkg = _c048(good, "K-AV-PRODUCT", "reference")
+  pin = _pin_for("reference", copy.deepcopy(pkg))
+  pin[key] = "z" * 63
+  _kernel(pkg)["policy_pin"] = pin
+  code, where = _code(_resealed(pkg, contract), contract)
+  assert code == "BAD_HASH" and where.endswith(f"policy_pin.{key}")
+
+
+@pytest.mark.parametrize("field", ["policy_pin", "slot_pin"])
+def test_a_pin_is_unknown_on_a_non_vme_frame_entry(
+  good: dict, contract: dict, field: str
+) -> None:
+  _kernel(good)[field] = (
+    _pin_for("reference", copy.deepcopy(good)) if field == "policy_pin" else _slot_pin()
+  )
+  code, where = _code(_resealed(good, contract), contract)
+  assert code == "UNKNOWN_FIELD" and where.endswith(f".{field}")
+
+
 # --- image and resources ----------------------------------------------------------------------
 
 
@@ -1044,6 +1350,142 @@ def test_the_required_kernel_cannot_be_deleted_or_re_pointed(contract: dict, req
   assert any("mode_table" in e for e in _report(contract, request_doc)["errors"])
   contract["binding_manifest"]["supported_kernels"] = []
   assert any("K-VME-BF16-ACC" in e for e in _report(contract, request_doc)["errors"])
+
+
+
+def _registration(contract: dict, kid: str) -> dict:
+  return {k["id"]: k for k in contract["binding_manifest"]["supported_kernels"]}[kid]
+
+
+def test_the_legacy_registrations_are_unchanged_by_the_c048_reopen(contract: dict) -> None:
+  """Backward compatibility: the five pre-C048 rows are byte-identical and carry no launch_rule."""
+  legacy = [
+    {"id": "K-VME-BF16-ACC", "version": 1, "family": "matmul", "class": "vme", "mode_table": "reference"},
+    {"id": "K-SCALAR-ADD7", "version": 1, "family": "scalar", "class": "scalar"},
+    {"id": "K-SCALAR-FLAGSCLR", "version": 1, "family": "scalar", "class": "scalar"},
+    {"id": "K-SCALAR-REDIRECT", "version": 1, "family": "scalar", "class": "scalar"},
+    {"id": "K-SCALAR-ISA", "version": 1, "family": "scalar", "class": "scalar"},
+  ]
+  assert contract["binding_manifest"]["supported_kernels"][:5] == legacy
+  assert contract["binding_manifest"]["required_kernel_families"] == list(vp.REQUIRED_FAMILIES)
+
+
+def test_removing_or_repointing_a_c048_launch_rule_is_rejected(
+  contract: dict, request_doc: dict
+) -> None:
+  _registration(contract, "K-MATMUL-KBLOCK").pop("launch_rule")
+  assert any("launch_rule" in e for e in _report(contract, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  _registration(fresh, "K-MATMUL-KBLOCK")["launch_rule"] = "host_frame"
+  assert any("not a registered launch rule" in e for e in _report(fresh, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  _registration(fresh, "K-SCALAR-ADD7")["launch_rule"] = "vme_frame"
+  assert any("only the C048 vme_frame kernels" in e for e in _report(fresh, request_doc)["errors"])
+
+
+def test_deleting_a_c048_kernel_or_its_tail_table_ref_is_rejected(
+  contract: dict, request_doc: dict
+) -> None:
+  rows = contract["binding_manifest"]["supported_kernels"]
+  rows[:] = [r for r in rows if r["id"] != "K-AV-PRODUCT-TAIL"]
+  assert any("K-AV-PRODUCT-TAIL" in e for e in _report(contract, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  fresh["binding_manifest"]["mode_table"].pop("additional_refs")
+  assert any("additional_refs" in e for e in _report(fresh, request_doc)["errors"])
+  fresh["binding_manifest"]["mode_table"]["additional_refs"] = ["protocol/nowhere.json"]
+  assert any("nowhere.json is missing" in e for e in _report(fresh, request_doc)["errors"])
+
+
+def test_a_registration_naming_a_table_no_file_defines_is_rejected(
+  contract: dict, request_doc: dict
+) -> None:
+  _registration(contract, "K-MATMUL-KBLOCK-TAIL")["mode_table"] = "c048_tm13"
+  errors = _report(contract, request_doc)["errors"]
+  assert any("is in no table file" in e for e in errors)
+  assert any("mode_table" in e and "required" in e for e in errors)  # the required-set pin fires too
+
+
+def test_the_versioned_declaration_carrier_is_pinned(tmp_path: Path) -> None:
+  carrier = json.loads(vp.VME_DECL_CARRIER.read_text())
+  errors: list[str] = []
+  vp.check_vme_carrier(errors)
+  assert not errors, errors
+  for mutate in (
+    lambda d: d.__setitem__("schema", "cn_vme_decl_carrier/v1"),
+    lambda d: d["carrier"].__setitem__("kind", "csrrw"),
+    lambda d: d["carrier"].__setitem__("only_form", False),
+    lambda d: d["carrier"]["encoding"].__setitem__("rd", "x1"),
+    lambda d: d["carrier"]["operands"]["REGION_START"].__setitem__("uimm", 1),
+    lambda d: d["carrier"]["chain_id"].__setitem__("domain", [0, 255]),
+  ):
+    fresh = copy.deepcopy(carrier)
+    mutate(fresh)
+    path = tmp_path / "carrier.json"
+    path.write_text(json.dumps(fresh))
+    errors = []
+    vp.check_vme_carrier(errors, path)
+    assert errors
+
+
+def test_the_vme_launch_rule_block_is_pinned(contract: dict, request_doc: dict) -> None:
+  vme = contract["binding_manifest"]["vme"]
+  for key in sorted(vp.REQUIRED_VME_LAUNCH):
+    keep = vme[key]
+    for bad in ("x", "allowed", None, 3):
+      vme[key] = bad
+      assert any(f"binding_manifest.vme.{key}" in e for e in _report(contract, request_doc)["errors"]), (
+        key,
+        bad,
+      )
+    vme[key] = keep
+  for key, needle in (("frame_layout", "l1:<index>"), ("view_rule", "l1:<index>")):
+    keep = vme[key]
+    vme[key] = str(keep).replace(needle, "smuggled out")
+    assert any(f"binding_manifest.vme.{key}" in e for e in _report(contract, request_doc)["errors"]), key
+    vme[key] = keep
+  # the transfers sub-block: exact key set, the approved tensor_launch_agent capability (native_entry
+  # only), rule needles hold
+  for mutate in (
+    lambda t: t.pop("native_mover_capability"),
+    lambda t: t.__setitem__("native_mover", "mfe"),
+    lambda t: t.__setitem__("native_mover", "unresolved"),
+    lambda t: t.__setitem__("rule", str(t["rule"]).replace("fails closed", "trusted")),
+    lambda t: t.__setitem__("rule", str(t["rule"]).replace("HELPER_WRONG_CLASS", "mfe_submit")),
+    lambda t: t.__setitem__("rule", str(t["rule"]).replace("tensor_launch_agent", "mfe")),
+    lambda t: t["native_mover_capability"].__setitem__("required_for", "vme_frame"),
+    lambda t: t["native_mover_capability"].__setitem__("approval", "any mover"),
+    lambda t: t["native_mover_capability"].__setitem__("runtime_check", "assumed present"),
+    lambda t: t["native_mover_capability"].__setitem__("static_evidence", "the build proves the launch"),
+    lambda t: t["native_mover_capability"].__setitem__("rule", "runtime is proven"),
+  ):
+    fresh = copy.deepcopy(contract)
+    mutate(fresh["binding_manifest"]["vme"]["transfers"])
+    assert any("binding_manifest.vme.transfers" in e for e in _report(fresh, request_doc)["errors"])
+  # the policy_pin sub-block
+  for mutate in (
+    lambda p: p.pop("required_fields"),
+    lambda p: p.__setitem__("required_fields", ["table_sha256"]),
+    lambda p: p.__setitem__("written_by", "author"),
+    lambda p: p.__setitem__("rule", str(p["rule"]).replace("package_hash", "log only")),
+  ):
+    fresh = copy.deepcopy(contract)
+    mutate(fresh["binding_manifest"]["vme"]["policy_pin"])
+    assert any("binding_manifest.vme.policy_pin" in e for e in _report(fresh, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  fresh["binding_manifest"]["vme"]["slot_pin"]["required_fields"] = ["slot"]
+  assert any("binding_manifest.vme.slot_pin" in e for e in _report(fresh, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  fresh["binding_manifest"]["vme"]["slot_pin"].pop("rule")
+  assert any("binding_manifest.vme.slot_pin" in e for e in _report(fresh, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  fresh["binding_manifest"]["vme"]["slot_pin"]["written_by"] = "author"
+  assert any("binding_manifest.vme.slot_pin" in e for e in _report(fresh, request_doc)["errors"])
+  fresh = copy.deepcopy(contract)
+  fresh["binding_manifest"]["vme"]["reject"] = ["VME_VIEWS_MISMATCH"]
+  assert any("binding_manifest.vme.reject" in e for e in _report(fresh, request_doc)["errors"])
+  contract["binding_manifest"].pop("vme")
+  assert any("binding_manifest.vme" in e for e in _report(contract, request_doc)["errors"])
+
 
 
 @pytest.mark.parametrize("name", sorted(vp.UNRESOLVED_REQUIRED))

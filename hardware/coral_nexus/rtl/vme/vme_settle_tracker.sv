@@ -1,0 +1,248 @@
+// vme_settle_tracker.sv — C048 real per-op settlement matching.
+//
+// The C044 lease must decrement accepted-unsettled only for a REAL completion
+// of the op that E2 accepted, with the same owner identity. Aggregate engine
+// "done" levels are never used. This module keeps a bounded per-Context table
+// of the accepted VME tile-op tags (pushed at E2 with the accepted instruction's
+// own rob_tag and Context generation) and clears exactly the entry whose tag
+// and generation a real completion beat names. A completion with no accepted
+// entry is a protocol fault (SETTLE_WITHOUT_ACCEPT), not a settle; an accept
+// with no free entry is an overflow fault and is never silently dropped.
+//
+// Ordering is irrelevant: each accepted op is found by exact tag+generation
+// match, so out-of-order block completion cannot settle the wrong op.
+`timescale 1ns/1ps
+module vme_settle_tracker
+  import vme_region_pkg::*;
+#(
+  parameter int unsigned CONTEXT_COUNT = 2,
+  parameter int unsigned ACCEPT_LANES  = 4,
+  parameter int unsigned COMPLETE_LANES= 4,
+  parameter int unsigned DEPTH         = 16,
+  parameter int unsigned TAG_W         = 64,
+  parameter int unsigned GEN_W         = 16,
+  parameter int unsigned CTX_BITS      = (CONTEXT_COUNT <= 1) ? 1 : $clog2(CONTEXT_COUNT),
+  parameter int unsigned OUT_BITS      = (DEPTH <= 1) ? 1 : $clog2(DEPTH + 1),
+  parameter int unsigned RV_RETIRE_LANES = 8
+) (
+  input  logic                              clk_i,
+  input  logic                              rst_ni,
+
+  // E2 accepted beats: only accepted TILE ops enter the table.
+  input  logic [ACCEPT_LANES-1:0]           e2_accept_valid_i,
+  input  logic [ACCEPT_LANES-1:0]           e2_accept_is_tile_i,
+  input  logic [ACCEPT_LANES-1:0][CTX_BITS-1:0] e2_accept_ctx_i,
+  input  logic [ACCEPT_LANES-1:0][GEN_W-1:0] e2_accept_gen_i,
+  input  logic [ACCEPT_LANES-1:0][TAG_W-1:0] e2_accept_tag_i,
+
+  // Real VME block completions (C046 per-block fnpexp valid + tag).
+  input  logic [COMPLETE_LANES-1:0]         completion_valid_i,
+  input  logic [COMPLETE_LANES-1:0][CTX_BITS-1:0] completion_ctx_i,
+  input  logic [COMPLETE_LANES-1:0][GEN_W-1:0] completion_gen_i,
+  input  logic [COMPLETE_LANES-1:0][TAG_W-1:0] completion_tag_i,
+  // Architectural RVV retirement completion for ops that never reach vmeRt
+  // (VTMV.V.T is excluded from vmeRt by zvt_ctrl). Match on the saved E2
+  // tag's owner op_seq + gen, not on PC.
+  input  logic [RV_RETIRE_LANES-1:0]           rvv_valid_i,
+  input  logic [RV_RETIRE_LANES-1:0][CTX_BITS-1:0] rvv_ctx_i,
+  input  logic [RV_RETIRE_LANES-1:0][GEN_W-1:0] rvv_gen_i,
+  input  logic [RV_RETIRE_LANES-1:0][31:0]     rvv_op_seq_i,
+  input  logic [RV_RETIRE_LANES-1:0]           rvv_is_vtmv_i,
+  // Policy-rejected but E2-accepted tile ops (cancel path): settle exactly
+  // the accepted entry named by the settlement tag, never a blanket clear.
+  input  logic [ACCEPT_LANES-1:0]              reject_valid_i,
+  input  logic [ACCEPT_LANES-1:0][CTX_BITS-1:0] reject_ctx_i,
+  input  logic [ACCEPT_LANES-1:0][GEN_W-1:0]   reject_gen_i,
+  input  logic [ACCEPT_LANES-1:0][TAG_W-1:0]   reject_tag_i,
+
+  input  logic [CONTEXT_COUNT-1:0]          ctx_reset_i,
+
+  // Settlement pulse/count to vme_region_lease.op_settle_*.
+  output logic [CONTEXT_COUNT-1:0]          settle_valid_o,
+  output logic [CONTEXT_COUNT-1:0][2:0]     settle_count_o,
+
+  output logic [CONTEXT_COUNT-1:0][OUT_BITS-1:0] outstanding_o,
+  output logic [CONTEXT_COUNT-1:0]          stale_completion_o,
+  output logic [CONTEXT_COUNT-1:0]          overflow_o,
+  output logic                              fault_o
+);
+
+  logic                 ent_valid [CONTEXT_COUNT][DEPTH];
+  logic [TAG_W-1:0]     ent_tag   [CONTEXT_COUNT][DEPTH];
+  logic [GEN_W-1:0]     ent_gen   [CONTEXT_COUNT][DEPTH];
+
+  // ---------------------------------------------------------------- insert
+  // Combinational insertion slots, computed against the occupied set after
+  // this cycle's matching clears, and honoring same-cycle earlier inserts.
+  int                   ins_idx [CONTEXT_COUNT][ACCEPT_LANES];
+  logic                 ins_ok  [CONTEXT_COUNT][ACCEPT_LANES];
+
+  function automatic logic completion_for_ctx(input int c, input int k);
+    if (k < COMPLETE_LANES)
+      return completion_valid_i[k] && (int'(completion_ctx_i[k]) == c);
+    else begin
+      automatic int r = k - COMPLETE_LANES;
+      return rvv_valid_i[r] && rvv_is_vtmv_i[r] && (int'(rvv_ctx_i[r]) == c);
+    end
+  endfunction
+
+  // matching clear of an entry by completion lane k in context c
+  function automatic logic completion_matches(
+    input int c, input int idx, input int k
+  );
+    if (!completion_for_ctx(c, k)) return 1'b0;
+    if (k < COMPLETE_LANES) begin
+      return completion_tag_i[k] == ent_tag[c][idx] && completion_gen_i[k] == ent_gen[c][idx];
+    end else begin : rvv_ret
+      automatic int r;
+      r = k - COMPLETE_LANES;
+      return (rvv_gen_i[r] == ent_gen[c][idx]) && (ent_tag[c][idx][13 +: 32] == rvv_op_seq_i[r]);
+    end
+  endfunction
+  localparam int unsigned ALL_LANES = COMPLETE_LANES + RV_RETIRE_LANES;
+
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin : insert_calc
+      automatic logic occ [DEPTH];
+      for (int i = 0; i < DEPTH; i++) occ[i] = ent_valid[c][i];
+      // apply this cycle's clears first
+      for (int i = 0; i < DEPTH; i++) begin
+        for (int k = 0; k < ALL_LANES; k++) begin
+          if (completion_matches(c, i, k)) occ[i] = 1'b0;
+        end
+        for (int k = 0; k < ACCEPT_LANES; k++) begin
+          if (reject_valid_i[k] && (32'(reject_ctx_i[k]) == c) &&
+              ent_valid[c][i] && (reject_tag_i[k] == ent_tag[c][i]) &&
+              (reject_gen_i[k] == ent_gen[c][i])) occ[i] = 1'b0;
+        end
+      end
+      for (int l = 0; l < ACCEPT_LANES; l++) begin
+        ins_ok[c][l]  = 1'b0;
+        ins_idx[c][l] = DEPTH;
+        if (e2_accept_valid_i[l] && e2_accept_is_tile_i[l] &&
+            (32'(e2_accept_ctx_i[l]) == c)) begin
+          for (int i = 0; i < DEPTH; i++) begin
+            if (!occ[i] && (ins_idx[c][l] == DEPTH)) begin
+              occ[i]        = 1'b1;
+              ins_idx[c][l] = i;
+              ins_ok[c][l]  = 1'b1;
+            end
+          end
+        end
+      end
+    end
+  end
+
+  // ----------------------------------------------------------------- state
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      fault_o <= 1'b0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        settle_valid_o[c]     <= 1'b0;
+        settle_count_o[c]     <= '0;
+        outstanding_o[c]      <= '0;
+        stale_completion_o[c] <= 1'b0;
+        overflow_o[c]         <= 1'b0;
+        for (int i = 0; i < DEPTH; i++) begin
+          ent_valid[c][i] <= 1'b0;
+          ent_tag[c][i]   <= '0;
+          ent_gen[c][i]   <= '0;
+        end
+      end
+    end else begin
+      fault_o <= 1'b0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin : ctx_state
+        automatic logic [2:0] settled;
+        automatic logic       stale;
+        settled = 3'd0;
+        stale   = 1'b0;
+
+        if (ctx_reset_i[c]) begin
+          for (int i = 0; i < DEPTH; i++) ent_valid[c][i] <= 1'b0;
+          outstanding_o[c]      <= '0;
+          stale_completion_o[c] <= 1'b0;
+          overflow_o[c]         <= 1'b0;
+          settle_valid_o[c]     <= 1'b0;
+          settle_count_o[c]     <= '0;
+        end else begin
+          // clear the exact accepted entry for each real completion; an
+          // already-cleared index can never match a second completion.
+          automatic logic clr [DEPTH];
+          for (int i = 0; i < DEPTH; i++) clr[i] = 1'b0;
+          for (int k = 0; k < ALL_LANES; k++) begin
+            if (completion_for_ctx(c, k)) begin
+              automatic logic matched;
+              matched = 1'b0;
+              for (int i = 0; i < DEPTH; i++) begin
+                if (!matched && !clr[i] && ent_valid[c][i] && completion_matches(c, i, k)) begin
+                  ent_valid[c][i] <= 1'b0;
+                  clr[i] = 1'b1;
+                  matched = 1'b1;
+                end
+              end
+              if (matched) settled = (settled == 3'd7) ? 3'd7 : settled + 3'd1;
+              else begin
+                stale = 1'b1;
+                fault_o <= 1'b1;
+              end
+            end
+          end
+
+          // cancel-path policy rejects settle exactly the accepted entry the
+          // settlement tag names; unmatched reject lanes are ignored.
+          for (int k = 0; k < ACCEPT_LANES; k++) begin
+            if (reject_valid_i[k] && (32'(reject_ctx_i[k]) == c)) begin
+              automatic logic rmatched;
+              rmatched = 1'b0;
+              for (int i = 0; i < DEPTH; i++) begin
+                if (!rmatched && !clr[i] && ent_valid[c][i] &&
+                    (reject_tag_i[k] == ent_tag[c][i]) &&
+                    (reject_gen_i[k] == ent_gen[c][i])) begin
+                  ent_valid[c][i] <= 1'b0;
+                  clr[i] = 1'b1;
+                  rmatched = 1'b1;
+                end
+              end
+              if (rmatched) settled = (settled == 3'd7) ? 3'd7 : settled + 3'd1;
+            end
+          end
+
+          // insert this cycle's accepted tile ops
+          for (int l = 0; l < ACCEPT_LANES; l++) begin
+            if (e2_accept_valid_i[l] && e2_accept_is_tile_i[l] &&
+                (32'(e2_accept_ctx_i[l]) == c)) begin
+              if (ins_ok[c][l]) begin
+                ent_valid[c][ins_idx[c][l]] <= 1'b1;
+                ent_tag[c][ins_idx[c][l]]   <= e2_accept_tag_i[l];
+                ent_gen[c][ins_idx[c][l]]   <= e2_accept_gen_i[l];
+              end else begin
+                overflow_o[c] <= 1'b1;
+                fault_o       <= 1'b1;
+              end
+            end
+          end
+
+          // outstanding after this cycle's clears+inserts
+          begin : outstanding_calc
+            automatic int used;
+            used = 0;
+            for (int i = 0; i < DEPTH; i++) begin
+              automatic logic nv;
+              nv = ent_valid[c][i];
+              if (clr[i]) nv = 1'b0;
+              for (int l = 0; l < ACCEPT_LANES; l++)
+                if (ins_ok[c][l] && (ins_idx[c][l] == i)) nv = 1'b1;
+              if (nv) used = used + 1;
+            end
+            outstanding_o[c] <= OUT_BITS'(used);
+          end
+
+          stale_completion_o[c] <= stale;
+          settle_valid_o[c]     <= (settled != 3'd0);
+          settle_count_o[c]     <= settled;
+        end
+      end
+    end
+  end
+
+endmodule

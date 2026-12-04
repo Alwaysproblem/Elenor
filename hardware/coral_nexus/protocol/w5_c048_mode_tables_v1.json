@@ -1,0 +1,46 @@
+{
+  "schema": "cn_vme_mode_tables/v1",
+  "status": "sealed-input",
+  "abi": "w3_vme_decl_abi_v1.json",
+  "numeric_profile": "w3_numeric_profile_v1.yaml",
+  "provenance": {
+    "authorized_by": "C048 G1 reopen (user-approved, C041 precedent)",
+    "template_source": "G3_compute.md#c048 and the C045-verified custom template shape (pipeline_validator/tests/test_w5_vme_policy.py: mtype_value(12,1,1)=12321, mtype_value(12,1,2)=12322)",
+    "mtype_rule": "upstream Zvt MtypeValue encoding tm[23:10] | tk[7:5] | mtwiden[1:0]"
+  },
+  "c048_tm12": {
+    "template": "C048 tail template (TM=12 partial-M tile, TK=1 only)",
+    "scope": "OWN table of the C048 _tail kernels; it is not a copy of the reference rows and not a global whitelist",
+    "modes": [
+      {
+        "name": "FP32-TAIL",
+        "tm": 12,
+        "tk": 1,
+        "mtwiden": 1,
+        "mtype": 12321,
+        "vtype": 210,
+        "enabled": true,
+        "note": "seed/drain only: the accumulator is always 32-bit"
+      },
+      {
+        "name": "BF16-TAIL",
+        "tm": 12,
+        "tk": 1,
+        "mtwiden": 2,
+        "mtype": 12322,
+        "vtype": 457,
+        "enabled": true,
+        "note": "single-K step on the partial-M tile"
+      }
+    ],
+    "transitions": [
+      { "from": "NONE", "to": "FP32-TAIL", "why": "seed" },
+      { "from": "FP32-TAIL", "to": "BF16-TAIL", "why": "operand load, single K" },
+      { "from": "BF16-TAIL", "to": "FP32-TAIL", "why": "drain / narrowing alternation" },
+      { "from": "FP32-TAIL", "to": "CLEARED", "why": "inter-block vset* clears mtype/altfmt" },
+      { "from": "BF16-TAIL", "to": "CLEARED", "why": "inter-block vset*" },
+      { "from": "CLEARED", "to": "FP32-TAIL", "restore": true, "why": "the next block's mset* preamble restores the mode" },
+      { "from": "CLEARED", "to": "BF16-TAIL", "restore": true, "why": "next block preamble" }
+    ]
+  }
+}

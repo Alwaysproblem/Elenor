@@ -16,6 +16,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "cn_abi.h",
     "cn_abi.cc",
+    "cn_vme.h",
 ])
 
 # cn_slot_table.h is derived strictly from the sealed protocol artifacts
@@ -53,6 +54,7 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn_vme.h",
         "cn041_probe.inc",
         ":cn_slot_table_gen",
     ],
@@ -79,6 +81,7 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn_vme.h",
         "cn041_probe.inc",
         ":cn_slot_table_gen",
     ],
@@ -95,4 +98,33 @@ cc_binary(
     name = "libcn_cosim_c2.so",
     linkshared = True,
     deps = [":cn_abi_c2"],
+)
+
+# ---- CN_VME_NATIVE: independent VME execution extension -------------------
+# The model is compiled with +define+CN_VME_NATIVE (Top's targets), so the
+# carrier/snapshot pins exist; the C side compiles the same v2 ABI plus the
+# separately negotiated bp_vme_* entry points. Nothing in the v2 layout or in
+# the legacy c1/c2 libraries changes.
+cc_library(
+    name = "cn_abi_vme_c2",
+    srcs = ["cn_abi.cc"],
+    hdrs = [
+        "cn_abi.h",
+        "cn_vme.h",
+        "cn041_probe.inc",
+        ":cn_slot_table_gen",
+    ],
+    copts = _CABI_COPTS + ["-DCN_TILE_SCALAR_TOP", "-DCN_VME_NATIVE"],
+    includes = ["."],
+    alwayslink = True,
+    deps = [
+        "//nexus:coral_tile_scalar_top_vme_c2",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_vme_c2.so",
+    linkshared = True,
+    deps = [":cn_abi_vme_c2"],
 )

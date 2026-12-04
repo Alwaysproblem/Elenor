@@ -1,0 +1,220 @@
+schema: cn_binding_collection/v1
+# The one collection entry the plan names (W5-03): every family registers here as its card lands,
+# and C052 closes the set (a missing family or a missing variant is a validation failure, never a
+# silent shrinkage). C048 contributes four VME tensor families; C049 adds the RVV operators.
+# Paths belong here, identities and class-specific rules to the sealed W5 contract.
+name: cs1_reference
+# Each algorithm has its own measured full and tail image.
+required_families:
+  - matmul_kblock
+  - conv_im2col
+  - qk_transpose
+  - av_product
+  - add
+  - relu
+  - pow
+  - reduce_sum
+  - rope
+  - packing
+variants: [full, tail]
+bindings:
+  - {
+      kernel: matmul_kblock,
+      binding: matmul_kblock.yaml,
+      source: matmul/matmul_kblock.S,
+      library: matmul,
+      kernel_id: K-MATMUL-KBLOCK,
+      family: matmul_kblock,
+      variant: full,
+      mode_table: reference,
+    }
+  - {
+      kernel: matmul_kblock_tail,
+      binding: matmul_kblock_tail.yaml,
+      source: matmul/matmul_kblock_tail.S,
+      library: matmul,
+      kernel_id: K-MATMUL-KBLOCK-TAIL,
+      family: matmul_kblock,
+      variant: tail,
+      mode_table: c048_tm12,
+    }
+  - {
+      kernel: conv_im2col,
+      binding: conv_im2col.yaml,
+      source: conv/conv_im2col.S,
+      library: conv,
+      kernel_id: K-CONV-IM2COL,
+      family: conv_im2col,
+      variant: full,
+      mode_table: reference,
+    }
+  - {
+      kernel: conv_im2col_tail,
+      binding: conv_im2col_tail.yaml,
+      source: conv/conv_im2col_tail.S,
+      library: conv,
+      kernel_id: K-CONV-IM2COL-TAIL,
+      family: conv_im2col,
+      variant: tail,
+      mode_table: c048_tm12,
+    }
+  - {
+      kernel: qk_transpose,
+      binding: qk_transpose.yaml,
+      source: attention/qk_transpose.S,
+      library: attention,
+      kernel_id: K-QK-TRANSPOSE,
+      family: qk_transpose,
+      variant: full,
+      mode_table: reference,
+    }
+  - {
+      kernel: qk_transpose_tail,
+      binding: qk_transpose_tail.yaml,
+      source: attention/qk_transpose_tail.S,
+      library: attention,
+      kernel_id: K-QK-TRANSPOSE-TAIL,
+      family: qk_transpose,
+      variant: tail,
+      mode_table: c048_tm12,
+    }
+  - {
+      kernel: av_product,
+      binding: av_product.yaml,
+      source: attention/av_product.S,
+      library: attention,
+      kernel_id: K-AV-PRODUCT,
+      family: av_product,
+      variant: full,
+      mode_table: reference,
+    }
+  - {
+      kernel: av_product_tail,
+      binding: av_product_tail.yaml,
+      source: attention/av_product_tail.S,
+      library: attention,
+      kernel_id: K-AV-PRODUCT-TAIL,
+      family: av_product,
+      variant: tail,
+      mode_table: c048_tm12,
+    }
+  - {
+      kernel: rvv_add,
+      binding: rvv_add.yaml,
+      source: elementwise/rvv_add.S,
+      library: elementwise,
+      kernel_id: K-RVV-ADD,
+      family: add,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: rvv_add_tail,
+      binding: rvv_add_tail.yaml,
+      source: elementwise/rvv_add_tail.S,
+      library: elementwise,
+      kernel_id: K-RVV-ADD-TAIL,
+      family: add,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: rvv_relu,
+      binding: rvv_relu.yaml,
+      source: elementwise/rvv_relu.S,
+      library: elementwise,
+      kernel_id: K-RVV-RELU,
+      family: relu,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: rvv_relu_tail,
+      binding: rvv_relu_tail.yaml,
+      source: elementwise/rvv_relu_tail.S,
+      library: elementwise,
+      kernel_id: K-RVV-RELU-TAIL,
+      family: relu,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: rvv_pow,
+      binding: rvv_pow.yaml,
+      source: elementwise/rvv_pow.S,
+      library: elementwise,
+      kernel_id: K-RVV-POW,
+      family: pow,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: rvv_pow_tail,
+      binding: rvv_pow_tail.yaml,
+      source: elementwise/rvv_pow_tail.S,
+      library: elementwise,
+      kernel_id: K-RVV-POW-TAIL,
+      family: pow,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: reduce_sum,
+      binding: reduce_sum.yaml,
+      source: reduce/reduce_sum.S,
+      library: reduce,
+      kernel_id: K-RVV-REDUCE-SUM,
+      family: reduce_sum,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: reduce_sum_tail,
+      binding: reduce_sum_tail.yaml,
+      source: reduce/reduce_sum_tail.S,
+      library: reduce,
+      kernel_id: K-RVV-REDUCE-SUM-TAIL,
+      family: reduce_sum,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: rope,
+      binding: rope.yaml,
+      source: rope/rope.S,
+      library: rope,
+      kernel_id: K-RVV-ROPE,
+      family: rope,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: rope_tail,
+      binding: rope_tail.yaml,
+      source: rope/rope_tail.S,
+      library: rope,
+      kernel_id: K-RVV-ROPE-TAIL,
+      family: rope,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: packing,
+      binding: packing.yaml,
+      source: packing/packing.S,
+      library: packing,
+      kernel_id: K-RVV-PACKING,
+      family: packing,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: packing_tail,
+      binding: packing_tail.yaml,
+      source: packing/packing_tail.S,
+      library: packing,
+      kernel_id: K-RVV-PACKING-TAIL,
+      family: packing,
+      variant: tail,
+      mode_table: none,
+    }

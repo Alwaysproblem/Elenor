@@ -42,6 +42,7 @@ from ..execution_ir import ExecTileGroupTask, launch_descriptors
 from ..loader import load_program
 from ..memory.allocator import MemoryInvariantError
 from ..memory.byte_store import ByteStore
+from ..package import LoadedPackage
 from ..tile_group import TileGroup
 from ..workload_ir import load_workload_ir
 from . import abi as cn_abi
@@ -55,6 +56,7 @@ SCENARIO_SCHEMA = "cn_one_tile_scalar_smoke/v1"
 REPORT_SCHEMA = "cn_cosim_report/v1"
 MANIFEST_SCHEMA = "cn_cosim_manifest/v1"
 RUN_END_SCHEMA = "cn_cosim_run_end/v1"
+VME_TRANSPORT_REFUSAL = "VME_POLICY_TRANSPORT_UNAVAILABLE: C ABI v2 carries no VME policy"
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -429,6 +431,13 @@ def trusted_setup_for(loaded: Any) -> cn_abi.TrustedProgramSetup:
   )
 
 
+def scalar_launch_setup_for(loaded: LoadedPackage) -> cn_abi.TrustedProgramSetup:
+  """The v2 scalar backend cannot install the policy that authorizes a VME launch."""
+  if loaded.vme_policy.is_vme:
+    raise CosimInputError(VME_TRANSPORT_REFUSAL)
+  return trusted_setup_for(loaded)
+
+
 def trusted_vme_setup_for(
   loaded: Any,
   *,
@@ -438,6 +447,15 @@ def trusted_vme_setup_for(
 ) -> TrustedVmeProgramSetup:
   """Build the reusable trusted C039 + C045 setup adapter payload for one Loader-verified package."""
   (kernel,) = loaded.view["binding_manifest"]["kernels"]
+  # Native placement and block membership are part of the Loader-verified
+  # image, not caller-selectable setup parameters.
+  native = kernel.get("native_entry")
+  if native is not None:
+    pinned_pid = kernel["slot_pin"]["program_id"]
+    pinned_slot = loaded.view["image"]["link_layout"]["text_base"]
+    if program_id not in (None, pinned_pid) or slot_address not in (None, pinned_slot):
+      raise ValueError("native VME setup disagrees with sealed slot identity")
+    program_id = pinned_pid
   if "linked_slot" in kernel:
     base = trusted_setup_for(loaded)
     use_pid = base.program_id if program_id is None else program_id
@@ -474,6 +492,7 @@ def trusted_vme_setup_for(
     text_sha256=text_sha256,
     entry_pc=entry_pc,
     vme_policy_words=policy_words,
+    asm_ranges=tuple(tuple(r) for r in native["asm_ranges"]) if native is not None else (),
   )
 
 # ---------------------------------------------------------------------------
@@ -586,6 +605,25 @@ def _residual_pending(group: TileGroup, ports: Mapping[int, RtlTileBackend]) -> 
         }
       )
   return pending
+
+
+def _fault_records(group: TileGroup) -> list[dict[str, Any]]:
+  """Record only faults accepted by the Group from real FAULT_REPORT messages."""
+  return [
+    {
+      "code": rec.code.name,
+      "severity": rec.severity,
+      "source": rec.source,
+      "engine_id": rec.engine_id,
+      "tile_id": rec.tile_id,
+      "context_id": rec.context_id,
+      "offending_addr": rec.offending_addr,
+      "aux0": rec.aux0,
+      "aux1": rec.aux1,
+    }
+    for rec in (group.fault_ring.read(slot) for slot in range(group.fault_ring.write_count))
+    if rec is not None
+  ]
 
 
 def _post_reset_closure(group: TileGroup) -> dict[str, Any]:
@@ -767,6 +805,20 @@ def _run_cosim_impl(
     document = yaml.safe_load(scenario_path.read_text())
   except OSError as exc:
     raise CosimInputError(f"scenario {scenario_path}: {exc}") from exc
+  if isinstance(document, dict) and document.get("schema") in (
+    "cn_vme_onetile/v1",
+    "cn_w5_vme_kernel_smoke/v1",
+  ):
+    from .native_vme import run_plan
+
+    return run_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
+  if isinstance(document, dict) and document.get("schema") in (
+    "cn_w5_rvv_kernel_smoke/v1",
+    "cn_rvv_onetile/v1",
+  ):
+    from .native_rvv import run_plan as run_rvv_plan
+
+    return run_rvv_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
   scen = validate_scenario(document, source=str(scenario_path))
 
   library_path = Path(library) if library is not None else (REPO_ROOT / DEFAULT_LIBRARY)
@@ -821,7 +873,7 @@ def _run_cosim_impl(
   # ---- Loader-verified release and trusted setups (unchanged production machinery) ------------
   release = load_program_release(release_path, package_root, config_path=config_path)
   launched = release.packages[scen.launch_slot]
-  setup = trusted_setup_for(launched)
+  setup = scalar_launch_setup_for(launched)
 
   # ---- cross-checks against the release-owned launch binding table ---------------------------
   bindings = release.bindings
@@ -950,23 +1002,7 @@ def _run_cosim_impl(
     golden_failures.append(
       f"fault ring writes: got {fault_ring_writes}, expected {scen.expect_fault_ring_writes}"
     )
-  # The accepted ring records are the only diagnosis of a faulted run: code, severity,
-  # source, engine and tile attribution verbatim from the sealed FAULT_REPORT(s).
-  fault_records_evidence = [
-    {
-      "code": rec.code.name,
-      "severity": rec.severity,
-      "source": rec.source,
-      "engine_id": rec.engine_id,
-      "tile_id": rec.tile_id,
-      "context_id": rec.context_id,
-      "offending_addr": rec.offending_addr,
-      "aux0": rec.aux0,
-      "aux1": rec.aux1,
-    }
-    for rec in (group.fault_ring.read(slot) for slot in range(group.fault_ring.write_count))
-    if rec is not None
-  ]
+  fault_records_evidence = _fault_records(group)
   verdict = evaluate_verdict(
     faulted=sequencer_faulted, golden_failures=tuple(golden_failures), negative=scen.negative
   )

@@ -164,6 +164,21 @@ module lsu_mslot
   input  spm_request_t  spm_req_i [CONTEXT_COUNT],
   output spm_response_t spm_rsp_o [CONTEXT_COUNT],
 
+  // C048 third bank requester per Context: the vector DBus bridge. One
+  // transaction per Context at a time (the Core DBus is single-outstanding);
+  // ownership and identity travel with the request, never inferred from the
+  // address. Translation uses the SAME trusted per-Context window table.
+  input  logic [CONTEXT_COUNT-1:0] vec_req_valid_i,
+  output logic [CONTEXT_COUNT-1:0] vec_req_ready_o,
+  input  vec_request_t  vec_req_i [CONTEXT_COUNT],
+  output logic [CONTEXT_COUNT-1:0] vec_rsp_valid_o,
+  input  logic [CONTEXT_COUNT-1:0] vec_rsp_ready_i,
+  output vec_response_t vec_rsp_o [CONTEXT_COUNT],
+  output logic [63:0] vec_accepted_o [CONTEXT_COUNT],
+  output logic [63:0] vec_terminal_o [CONTEXT_COUNT],
+  output logic [63:0] vec_fault_o [CONTEXT_COUNT],
+  output logic [CONTEXT_COUNT-1:0] vec_busy_o,
+
   // Arena invalidation of the owned bank: one exact byte range per Context
   // (bytes kept, validity cleared; bank partition and holder rules apply).
   input  logic [CONTEXT_COUNT-1:0] inv_valid_i,
@@ -203,6 +218,10 @@ module lsu_mslot
   localparam int NONE = CAP;               // selection sentinel
   localparam logic [2:0] S_FREE = 3'd0, S_REG = 3'd1, S_CWAIT = 3'd2,
     S_BWD = 3'd3, S_BRD = 3'd4, S_BFIN = 3'd5, S_TERM = 3'd6;
+  // Vector engine states (one transaction per Context).
+  localparam logic [2:0] V_IDLE = 3'd0, V_ACQ = 3'd1, V_WDATA = 3'd2,
+    V_RDATA = 3'd3, V_FIN = 3'd4, V_RSP = 3'd5;
+  localparam int unsigned VEC_PIECES = 4;  // pieces per compound bank access
 
   initial begin : shape_checks
     assert (CONTEXT_COUNT == C1_CONTEXTS || CONTEXT_COUNT == C2_CONTEXTS)
@@ -211,6 +230,8 @@ module lsu_mslot
       else $fatal(1, "C031_ASSERT lsu_mslot credit geometry");
     assert (WINDOW_COUNT == SLOT_COUNT)
       else $fatal(1, "C031_ASSERT lsu_mslot window table geometry");
+    assert (VEC_BYTES == DATA_BYTES && VEC_BYTES == 32)
+      else $fatal(1, "C031_ASSERT lsu_mslot vector row width");
   end
 
   // ------------------------------------------------------------ helpers
@@ -267,6 +288,24 @@ module lsu_mslot
       2: req_mask = 4'b0011;
       default: req_mask = 4'b1111;
     endcase
+  endfunction
+
+  // Write beat payload of a vector row: row byte lanes map into the beat of
+  // the bank word (seg_adr). Only bytes inside the piece can be non-zero;
+  // the bank's own segment byte enables gate them.
+  function automatic logic [DATA_BYTES*8-1:0] vwbeat_data(
+      input logic [VEC_BYTES*8-1:0] row,
+      input logic [BANK_ADDR_W-1:0] seg_adr, input logic [4:0] poff,
+      input int unsigned k);
+    int unsigned word_base;
+    int off;
+    vwbeat_data = '0;
+    word_base = ((int'(seg_adr) / DATA_BYTES) + k) * DATA_BYTES;
+    for (int b = 0; b < DATA_BYTES; b++) begin
+      off = int'(word_base + int'(b)) - int'(seg_adr) + int'(poff);
+      if (off >= 0 && off < int'(VEC_BYTES))
+        vwbeat_data[8*b +: 8] = row[8*off +: 8];
+    end
   endfunction
 
   // Scalar load extension over right-justified bytes (SPM assembly and miss
@@ -404,6 +443,52 @@ module lsu_mslot
   logic [CONTEXT_COUNT-1:0][SPM_TXN_W-1:0] spm_txn_q;    // its holder txn
   logic [63:0] c_sacc [CONTEXT_COUNT], c_sterm [CONTEXT_COUNT];
   logic [CONTEXT_COUNT-1:0] sl_elig, sl_on, spm_on, spm_acc, spm_rej, spm_rel;
+
+  // ------------------------------------------------- vector DBus engine
+  logic [2:0] v_state [CONTEXT_COUNT];
+  owner_t v_owner [CONTEXT_COUNT];
+  logic [31:0] v_pc [CONTEXT_COUNT], v_addr [CONTEXT_COUNT],
+    v_base [CONTEXT_COUNT];
+  logic v_write [CONTEXT_COUNT];
+  logic [VEC_SIZE_W-1:0] v_size [CONTEXT_COUNT];
+  logic [VEC_BYTES-1:0] v_wmask [CONTEXT_COUNT];
+  logic [VEC_BYTES*8-1:0] v_wdata [CONTEXT_COUNT];
+  logic [BANK_IDX_W-1:0] v_bank_l [CONTEXT_COUNT][VEC_BYTES];
+  logic [BANK_ADDR_W-1:0] v_baddr_l [CONTEXT_COUNT][VEC_BYTES];
+  // Byte lanes of the CURRENT compound bank access (latched at accept).
+  logic [2:0] v_bcnt [CONTEXT_COUNT];
+  logic [VEC_PIECES-1:0][BANK_IDX_W-1:0] v_pbank [CONTEXT_COUNT];
+  logic [VEC_PIECES-1:0][BANK_ADDR_W-1:0] v_paddr [CONTEXT_COUNT];
+  logic [VEC_PIECES-1:0][BANK_LEN_W-1:0] v_plen [CONTEXT_COUNT];
+  logic [VEC_PIECES-1:0][4:0] v_poff [CONTEXT_COUNT];
+  logic [5:0] v_cursor [CONTEXT_COUNT];
+  logic [63:0] v_txn [CONTEXT_COUNT], v_bgen [CONTEXT_COUNT];
+  logic [7:0] v_comp [CONTEXT_COUNT];
+  logic [1:0] v_wseg [CONTEXT_COUNT], v_wbeat [CONTEXT_COUNT];
+  logic [1:0] v_rseg [CONTEXT_COUNT], v_rbeat [CONTEXT_COUNT];
+  logic [VEC_BYTES-1:0] v_bmask [CONTEXT_COUNT];
+  logic [VEC_BYTES*8-1:0] v_row [CONTEXT_COUNT];
+  logic v_cancel [CONTEXT_COUNT];
+  vec_response_t v_rsp_q [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] v_rsp_vld;
+  logic [63:0] v_acc [CONTEXT_COUNT], v_term [CONTEXT_COUNT],
+    v_fault [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] vec_own;
+  logic [CONTEXT_COUNT-1:0][BANK_COUNT-1:0] vec_mask_q;
+  logic [CONTEXT_COUNT-1:0] vec_elig, vec_on, vec_acc, vec_rej, vec_rel;
+  logic [CONTEXT_COUNT-1:0] vec_done, vec_rf;
+  logic [CONTEXT_COUNT-1:0][2:0] vec_np;
+  logic [CONTEXT_COUNT-1:0][5:0] vec_nxt;
+  logic [CONTEXT_COUNT-1:0][VEC_PIECES-1:0][BANK_IDX_W-1:0] vec_pbank_c;
+  logic [CONTEXT_COUNT-1:0][VEC_PIECES-1:0][BANK_ADDR_W-1:0] vec_paddr_c;
+  logic [CONTEXT_COUNT-1:0][VEC_PIECES-1:0][BANK_LEN_W-1:0] vec_plen_c;
+  logic [CONTEXT_COUNT-1:0][VEC_PIECES-1:0][4:0] vec_poff_c;
+  logic [CONTEXT_COUNT-1:0][1:0] vec_rot;
+
+  initial begin : vec_shape_checks
+    assert (VEC_PIECES <= MAX_SEG)
+      else $fatal(1, "C031_ASSERT lsu_mslot vector pieces exceed bank segments");
+  end
 
   l1_bank #(
     .CONTEXT_COUNT (CONTEXT_COUNT)
@@ -604,29 +689,156 @@ module lsu_mslot
     return m;
   endfunction
 
+  // Bank channels held by the vector compound being presented this cycle.
+  function automatic logic [BANK_COUNT-1:0] vec_req_mask(input int c);
+    logic [BANK_COUNT-1:0] m;
+    m = '0;
+    for (int s = 0; s < MAX_SEG; s++) begin
+      if (s < int'(vec_np[c])) m |= BANK_COUNT'(1) << vec_pbank_c[c][s];
+    end
+    return m;
+  endfunction
+
+  // C048: byte piece scan of the current vector compound. Pieces are maximal
+  // runs of requested byte lanes that stay contiguous inside ONE bank word;
+  // at most VEC_PIECES per compound, the rest continues at vec_nxt. Reads and
+  // writes use the same requested-byte set (the Core DBus wmask is the bytes
+  // this transaction actually starts/snoops; bytes outside it are untouched).
+  logic [5:0] vec_run_idx [CONTEXT_COUNT][VEC_BYTES];
+
+  always_comb begin : vec_piece_scan
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      int cursor;
+      int run;
+      int npc;
+      logic need_b;
+      logic cont_b;
+      int cnt [VEC_PIECES];
+      int first [VEC_PIECES];
+      cursor = 0;
+      run = 0;
+      npc = 0;
+      need_b = 1'b0;
+      cont_b = 1'b0;
+      vec_np[c] = '0;
+      vec_nxt[c] = v_cursor[c];
+      vec_pbank_c[c] = '0;
+      vec_paddr_c[c] = '0;
+      vec_plen_c[c] = '0;
+      vec_poff_c[c] = '0;
+      for (int p = 0; p < VEC_PIECES; p++) begin
+        cnt[p] = 0;
+        first[p] = 0;
+      end
+      for (int b = 0; b < VEC_BYTES; b++) vec_run_idx[c][b] = 6'h3f;
+      if (v_state[c] == V_ACQ) begin
+        cursor = int'(v_cursor[c]);
+        run = 0;
+        // Prefix run index (bytes ascending; a byte starts a new piece when
+        // it is not contiguous inside the same bank word as its neighbour).
+        for (int b = 0; b < VEC_BYTES; b++) begin
+          need_b = v_wmask[c][b];
+          cont_b = (b > cursor) && need_b && v_wmask[c][b-1]
+                   && (v_bank_l[c][b] == v_bank_l[c][b-1])
+                   && (v_baddr_l[c][b] == v_baddr_l[c][b-1] + 1'b1);
+          if (b >= cursor && need_b) begin
+            if (!cont_b) run = run + 1;
+            vec_run_idx[c][b] = 6'(run - 1);
+          end
+        end
+        // Materialize the first VEC_PIECES runs in byte order.
+        for (int b = 0; b < VEC_BYTES; b++) begin
+          if (b >= cursor && v_wmask[c][b]
+              && int'(vec_run_idx[c][b]) < VEC_PIECES) begin
+            if (cnt[int'(vec_run_idx[c][b])] == 0)
+              first[int'(vec_run_idx[c][b])] = b;
+            cnt[int'(vec_run_idx[c][b])] = cnt[int'(vec_run_idx[c][b])] + 1;
+          end
+        end
+        for (int p = 0; p < VEC_PIECES; p++) begin
+          if (cnt[p] > 0) begin
+            vec_pbank_c[c][p] = v_bank_l[c][first[p]];
+            vec_paddr_c[c][p] = v_baddr_l[c][first[p]];
+            vec_plen_c[c][p] = BANK_LEN_W'(cnt[p]);
+            vec_poff_c[c][p] = 5'(first[p]);
+          end
+        end
+        npc = 0;
+        for (int p = 0; p < VEC_PIECES; p++) if (cnt[p] > 0) npc = npc + 1;
+        vec_np[c] = 3'(npc);
+        // Continue at the first byte of the fifth run (or 32 when done).
+        vec_nxt[c] = 6'(VEC_BYTES);
+        for (int b = VEC_BYTES - 1; b >= 0; b--) begin
+          if (b >= cursor && v_wmask[c][b]
+              && int'(vec_run_idx[c][b]) >= VEC_PIECES)
+            vec_nxt[c] = 6'(b);
+        end
+      end
+    end
+  end
+
   always_comb begin : bank_drive
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      logic port_free, cand_sl, cand_spm, cand_vec;
+      int pick;
       // Scalar launch eligibility: the oldest SPM record that may launch
       // (launch gate, no older queued fence). It still waits behind an older
-      // bank record and behind a port owned by the second requester.
+      // bank record and behind a port owned by another requester.
       sl_elig[c] = issue_enable_i && (o_reg_spm[c] != NONE)
                    && !fence_blocks(c, o_reg_spm[c]);
-      bp_idx[c] = (sl_elig[c] && (b_act[c] == NONE) && !spm_own[c]) ? o_reg_spm[c] : NONE;
-      // Port arbitration on a free port only: per-Context round robin
-      // between the eligible scalar launch and a presented second-requester
-      // access. spm_own holds a port that already accepted one of them.
-      sl_on[c] = (bp_idx[c] != NONE) && !(spm_req_i[c].valid && spm_rr[c]);
-      spm_on[c] = (b_act[c] == NONE) && !spm_own[c] && spm_req_i[c].valid
-                  && ((bp_idx[c] == NONE) || spm_rr[c]);
-      breq_valid[c] = sl_on[c] || spm_on[c];
-      breq_txn[c] = spm_on[c] ? spm_req_i[c].txn_id
-        : ((bp_idx[c] != NONE) ? mk_txn(c, bp_idx[c], s_owner[c][bp_idx[c]]) : '0);
-      breq_write[c] = spm_on[c] ? spm_req_i[c].write
-        : ((bp_idx[c] != NONE) && s_write[c][bp_idx[c]]);
-      breq_segcnt[c] = spm_on[c] ? spm_req_i[c].seg_count
-        : ((bp_idx[c] != NONE) ? SEG_CNT_W'(s_segcnt[c][bp_idx[c]]) : '0);
+      port_free = (b_act[c] == NONE) && !spm_own[c] && !vec_own[c];
+      bp_idx[c] = (sl_elig[c] && port_free) ? o_reg_spm[c] : NONE;
+      cand_sl = (bp_idx[c] != NONE);
+      cand_spm = port_free && spm_req_i[c].valid;
+      vec_elig[c] = issue_enable_i && (v_state[c] == V_ACQ)
+                    && (int'(vec_np[c]) > 0);
+      cand_vec = port_free && vec_elig[c];
+      // Port arbitration on a free port only. With no vector bank access
+      // pending this is exactly the C040d scalar/second-requester round
+      // robin; with one pending, a three-way rotation that starts at the
+      // client after the last grant.
+      sl_on[c] = 1'b0;
+      spm_on[c] = 1'b0;
+      vec_on[c] = 1'b0;
+      if (!vec_elig[c]) begin
+        sl_on[c] = cand_sl && !(cand_spm && spm_rr[c]);
+        spm_on[c] = cand_spm && ((!cand_sl) || spm_rr[c]);
+      end else begin
+        pick = 3;
+        for (int r = 0; r < 3; r++) begin
+          if (pick == 3) begin
+            case ((int'(vec_rot[c]) + r) % 3)
+              0: if (cand_sl) pick = 0;
+              1: if (cand_spm) pick = 1;
+              2: if (cand_vec) pick = 2;
+              default: ;
+            endcase
+          end
+        end
+        case (pick)
+          0: sl_on[c] = 1'b1;
+          1: spm_on[c] = 1'b1;
+          2: vec_on[c] = 1'b1;
+          default: ;
+        endcase
+      end
+      breq_valid[c] = sl_on[c] || spm_on[c] || vec_on[c];
+      breq_txn[c] = vec_on[c]
+        ? {v_owner[c].ctx_generation, v_owner[c].owner_op_seq, 8'(c), v_comp[c]}
+        : (spm_on[c] ? spm_req_i[c].txn_id
+           : ((bp_idx[c] != NONE) ? mk_txn(c, bp_idx[c], s_owner[c][bp_idx[c]]) : '0));
+      breq_write[c] = vec_on[c] ? v_write[c]
+        : (spm_on[c] ? spm_req_i[c].write
+           : ((bp_idx[c] != NONE) && s_write[c][bp_idx[c]]));
+      breq_segcnt[c] = vec_on[c] ? SEG_CNT_W'(vec_np[c])
+        : (spm_on[c] ? spm_req_i[c].seg_count
+           : ((bp_idx[c] != NONE) ? SEG_CNT_W'(s_segcnt[c][bp_idx[c]]) : '0));
       for (int s = 0; s < MAX_SEG; s++) begin
-        if (spm_on[c]) begin
+        if (vec_on[c] && s < int'(vec_np[c])) begin
+          breq_bank[c][s] = vec_pbank_c[c][s];
+          breq_addr[c][s] = vec_paddr_c[c][s];
+          breq_len[c][s] = vec_plen_c[c][s];
+        end else if (spm_on[c]) begin
           breq_bank[c][s] = spm_req_i[c].seg_bank[s];
           breq_addr[c][s] = spm_req_i[c].seg_addr[s];
           breq_len[c][s] = spm_req_i[c].seg_len[s];
@@ -642,40 +854,53 @@ module lsu_mslot
       end
 
       // Data-phase channels belong to the latched owner of the port.
-      bw_valid[c] = spm_own[c] ? spm_req_i[c].wvalid
-                   : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BWD));
-      bw_data[c] = spm_own[c] ? spm_req_i[c].wdata
-        : ((b_act[c] != NONE)
-           ? wbeat_data(s_wdata[c][b_act[c]],
-                        s_bc[c][b_act[c]],
-                        s_seg_addr[c][b_act[c]][s_wseg[c][b_act[c]]],
-                        s_seg_off[c][b_act[c]][s_wseg[c][b_act[c]]],
-                        int'(s_wbeat[c][b_act[c]]))
-           : '0);
+      bw_valid[c] = vec_own[c] ? (v_state[c] == V_WDATA)
+                   : (spm_own[c] ? spm_req_i[c].wvalid
+                      : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BWD)));
+      bw_data[c] = vec_own[c]
+        ? vwbeat_data(v_wdata[c], v_paddr[c][v_wseg[c]],
+                      v_poff[c][v_wseg[c]], int'(v_wbeat[c]))
+        : (spm_own[c] ? spm_req_i[c].wdata
+           : ((b_act[c] != NONE)
+              ? wbeat_data(s_wdata[c][b_act[c]],
+                           s_bc[c][b_act[c]],
+                           s_seg_addr[c][b_act[c]][s_wseg[c][b_act[c]]],
+                           s_seg_off[c][b_act[c]][s_wseg[c][b_act[c]]],
+                           int'(s_wbeat[c][b_act[c]]))
+              : '0));
       ba_wf[c] = bw_valid[c] && bw_ready[c];
 
-      br_ready[c] = spm_own[c] ? spm_req_i[c].rready
-                   : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BRD));
-      ba_rf[c] = br_valid[c] && br_ready[c] && !spm_own[c]
+      br_ready[c] = vec_own[c] ? (v_state[c] == V_RDATA)
+                   : (spm_own[c] ? spm_req_i[c].rready
+                      : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BRD)));
+      ba_rf[c] = br_valid[c] && br_ready[c] && !spm_own[c] && !vec_own[c]
                  && (b_act[c] != NONE)
                  && (br_txn[c] == s_txn[c][b_act[c]]);
+      vec_rf[c] = br_valid[c] && br_ready[c] && vec_own[c]
+                  && (br_txn[c] == v_txn[c]);
       rdata_bad[c] = br_valid[c] && br_ready[c]
-                     && (spm_own[c] ? (br_txn[c] != spm_txn_q[c]) : !ba_rf[c]);
+                     && (vec_own[c] ? (br_txn[c] != v_txn[c])
+                         : (spm_own[c] ? (br_txn[c] != spm_txn_q[c]) : !ba_rf[c]));
 
-      bfin_valid[c] = spm_own[c] ? spm_req_i[c].fvalid
-                      : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BFIN));
-      bfin_txn[c] = spm_own[c] ? spm_req_i[c].txn_id
-                    : ((b_act[c] != NONE) ? s_txn[c][b_act[c]] : '0);
-      bfin_gen[c] = spm_own[c] ? spm_req_i[c].fin_generation
-                    : ((b_act[c] != NONE) ? s_bgen_cap[c][b_act[c]] : '0);
+      bfin_valid[c] = vec_own[c] ? (v_state[c] == V_FIN)
+                      : (spm_own[c] ? spm_req_i[c].fvalid
+                         : ((b_act[c] != NONE) && (s_state[c][b_act[c]] == S_BFIN)));
+      bfin_txn[c] = vec_own[c] ? v_txn[c]
+                    : (spm_own[c] ? spm_req_i[c].txn_id
+                       : ((b_act[c] != NONE) ? s_txn[c][b_act[c]] : '0));
+      bfin_gen[c] = vec_own[c] ? v_bgen[c]
+                    : (spm_own[c] ? spm_req_i[c].fin_generation
+                       : ((b_act[c] != NONE) ? s_bgen_cap[c][b_act[c]] : '0));
       ba_finack[c] = bfin_valid[c] && bfin_ack[c];
+      vec_rel[c] = vec_own[c] && bfin_ack[c];
       fin_bad[c] = bfin_valid[c] && bfin_rej[c];
 
       ba_done[c] = 1'b0;
-      if (!spm_own[c] && (b_act[c] != NONE)) begin
+      if (!spm_own[c] && !vec_own[c] && (b_act[c] != NONE)) begin
         if (s_state[c][b_act[c]] == S_BWD || s_state[c][b_act[c]] == S_BRD)
           ba_done[c] = bdone[c] && (bdone_txn[c] == s_txn[c][b_act[c]]);
       end
+      vec_done[c] = vec_own[c] && bdone[c] && (bdone_txn[c] == v_txn[c]);
     end
   end
 
@@ -688,6 +913,8 @@ module lsu_mslot
       spm_acc[c] = spm_on[c] && breq_ready[c];
       spm_rej[c] = spm_on[c] && breq_rej[c];
       spm_rel[c] = spm_own[c] && bfin_ack[c];
+      vec_acc[c] = vec_on[c] && breq_ready[c];
+      vec_rej[c] = vec_on[c] && breq_rej[c];
     end
   end
 
@@ -713,6 +940,23 @@ module lsu_mslot
       spm_rsp_o[c].fin_code = bfin_code[c];
       spm_accepted_o[c] = c_sacc[c];
       spm_terminal_o[c] = c_sterm[c];
+    end
+  end
+
+  // Vector requester view: a request is accepted only while the engine is
+  // idle, the Context is not being cancelled and no response is parked; the
+  // response (owner-exact) is held stable until consumed.
+  always_comb begin : vec_rsp_drive
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      vec_req_ready_o[c] = (v_state[c] == V_IDLE) && !v_rsp_vld[c]
+                           && !cxl_eff[c]
+                           && !(config_valid_i && (config_context_i == 32'(c)));
+      vec_rsp_valid_o[c] = v_rsp_vld[c];
+      vec_rsp_o[c] = v_rsp_q[c];
+      vec_accepted_o[c] = v_acc[c];
+      vec_terminal_o[c] = v_term[c];
+      vec_fault_o[c] = v_fault[c];
+      vec_busy_o[c] = (v_state[c] != V_IDLE) || v_rsp_vld[c];
     end
   end
 
@@ -805,7 +1049,7 @@ module lsu_mslot
 
   // -------------------------------------------------------- invariants
   logic inv_live;
-  logic [CONTEXT_COUNT-1:0] inv_conserve, inv_cap, spm_bad;
+  logic [CONTEXT_COUNT-1:0] inv_conserve, inv_cap, spm_bad, vec_bad;
   always_comb begin : c031_invariants
     inv_live = 1'b0;
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
@@ -837,6 +1081,18 @@ module lsu_mslot
       spm_bad[c] = (c_sacc[c] - c_sterm[c]) != 64'(spm_own[c]);
       assert (!spm_bad[c])
         else $error("C031_ASSERT lsu_mslot spm_holder_conservation ctx %0d", c);
+      // Vector requester: exclusive holder, never accept+reject, and one
+      // live transaction per accepted request until its response is consumed.
+      assert (!(vec_own[c] && (b_act[c] != NONE)))
+        else $error("C031_ASSERT lsu_mslot vec_owner_exclusive ctx %0d", c);
+      assert (!(vec_own[c] && spm_own[c]))
+        else $error("C031_ASSERT lsu_mslot vec_spm_exclusive ctx %0d", c);
+      assert (!(vec_acc[c] && vec_rej[c]))
+        else $error("C031_ASSERT lsu_mslot vec_accept_never_reject ctx %0d", c);
+      vec_bad[c] = (v_acc[c] - v_term[c]) !=
+                   64'((v_state[c] != V_IDLE) || v_rsp_vld[c]);
+      assert (!vec_bad[c])
+        else $error("C031_ASSERT lsu_mslot vec_transaction_conservation ctx %0d", c);
       // A fence never touches bank/cache channels.
       if (bp_idx[c] != NONE)
         assert (!s_fence[c][bp_idx[c]])
@@ -958,6 +1214,9 @@ module lsu_mslot
       spm_rr <= '0;
       spm_mask_q <= '0;
       spm_txn_q <= '0;
+      vec_own <= '0;
+      vec_mask_q <= '0;
+      vec_rot <= '0;
       cfg_reject_q <= 1'b0;
       fwd_gen_valid_q <= 1'b0;
       fwd_gen_q <= '0;
@@ -983,6 +1242,8 @@ module lsu_mslot
         if (bp_acc[c]) held_d = held_d | seg_mask(c, bp_idx[c]);
         if (spm_rel[c]) held_d = held_d & ~spm_mask_q[c];
         if (spm_acc[c]) held_d = held_d | spm_req_mask(c);
+        if (vec_rel[c]) held_d = held_d & ~vec_mask_q[c];
+        if (vec_acc[c]) held_d = held_d | vec_req_mask(c);
 
         // ---------------- (0b) second requester: owner latch, RR, counters.
         // The latch is taken only by a bank accept and released only by the
@@ -999,6 +1260,20 @@ module lsu_mslot
           c_sterm[c] <= c_sterm[c] + 64'd1;
         end
         c_sacc[c] <= c_sacc[c] + 64'(spm_acc[c]);
+
+        // ---------------- (0c) vector requester: same latch/release rules,
+        // plus the three-way rotation (next client after the last grant).
+        if (vec_acc[c]) begin
+          vec_own[c] <= 1'b1;
+          vec_mask_q[c] <= vec_req_mask(c);
+        end
+        if (vec_rel[c] || (vec_own[c] && bfin_rej[c])) begin
+          vec_own[c] <= 1'b0;
+          vec_mask_q[c] <= '0;
+        end
+        if (bp_acc[c]) vec_rot[c] <= 2'd1;
+        else if (spm_acc[c]) vec_rot[c] <= 2'd2;
+        else if (vec_acc[c]) vec_rot[c] <= 2'd0;
 
         // ---------------- (1) cancel snapshot (records accepted before
         // this edge; ingress on this Context is bubbled this cycle).
@@ -1300,7 +1575,8 @@ module lsu_mslot
           bad = 1'b1;
         end else begin
           cx = unsigned'(config_context_i);
-          if (int'(c_count[cx]) != 0) bad = 1'b1;
+          if (int'(c_count[cx]) != 0 || v_state[cx] != V_IDLE || v_rsp_vld[cx])
+            bad = 1'b1;
         end
         for (int w = 0; w < WINDOW_COUNT; w++) begin
           if (!bad && config_windows_i[w].valid) begin
@@ -1338,6 +1614,273 @@ module lsu_mslot
         assert (fwd_gen_valid_q)
           else $error("C031_ASSERT lsu_mslot profile_ack_without_forward");
         prof_gen32 <= fwd_gen_q;
+      end
+    end
+  end
+
+  // ------------------------------------------------- vector transaction FSM
+  // One transaction per Context: decode into the owner's trusted window,
+  // then run bank compounds (<= VEC_PIECES byte runs each) until every
+  // requested byte lane was covered, then publish an owner-exact response.
+  // A transaction cancelled before its first bank accept has no side effect;
+  // once a compound was accepted the store effects finish (the scalar C031
+  // contract), reads drain.
+  task automatic vec_publish(input int c, input owner_t owner,
+                             input logic [VEC_BYTES-1:0] bmask,
+                             input logic [1:0] fstate, input logic [3:0] err,
+                             input logic [VEC_BYTES*8-1:0] data);
+    v_rsp_q[c].owner <= owner;
+    v_rsp_q[c].data <= data;
+    v_rsp_q[c].bmask <= bmask;
+    v_rsp_q[c].final_state <= fstate;
+    v_rsp_q[c].error <= err;
+    v_rsp_vld[c] <= 1'b1;
+    if (fstate == FAULTED) v_fault[c] <= v_fault[c] + 64'd1;
+  endtask
+
+  always_ff @(posedge clk) begin : vec_engine
+    int vc;
+    int vb;
+    int vfirst;
+    int vwin;
+    int vbeats;
+    logic [3:0] vderr;
+    logic [63:0] vaddr64, dwend, dbyte, drel, dsi, dpi, drow, dbaddr;
+    logic [DATA_BYTES-1:0] vbe;
+    int vabsb, voffb;
+
+    if (!rst_n) begin
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        v_state[c] <= V_IDLE;
+        v_owner[c] <= '0;
+        v_pc[c] <= '0;
+        v_addr[c] <= '0;
+        v_base[c] <= '0;
+        v_write[c] <= 1'b0;
+        v_size[c] <= '0;
+        v_wmask[c] <= '0;
+        v_wdata[c] <= '0;
+        for (int b = 0; b < VEC_BYTES; b++) begin
+          v_bank_l[c][b] <= '0;
+          v_baddr_l[c][b] <= '0;
+        end
+        v_bcnt[c] <= '0;
+        v_pbank[c] <= '0;
+        v_paddr[c] <= '0;
+        v_plen[c] <= '0;
+        v_poff[c] <= '0;
+        v_cursor[c] <= '0;
+        v_txn[c] <= '0;
+        v_bgen[c] <= '0;
+        v_comp[c] <= '0;
+        v_wseg[c] <= '0;
+        v_wbeat[c] <= '0;
+        v_rseg[c] <= '0;
+        v_rbeat[c] <= '0;
+        v_bmask[c] <= '0;
+        v_row[c] <= '0;
+        v_cancel[c] <= 1'b0;
+        v_rsp_q[c] <= '0;
+        v_rsp_vld[c] <= 1'b0;
+        v_acc[c] <= '0;
+        v_term[c] <= '0;
+        v_fault[c] <= '0;
+      end
+    end else begin
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        // Response release (owner-exact payload held until here).
+        if (v_rsp_vld[c] && vec_rsp_ready_i[c]) begin
+          v_rsp_vld[c] <= 1'b0;
+          v_term[c] <= v_term[c] + 64'd1;
+        end
+
+        // Cancel marking: a level cancels the current transaction only.
+        if (cxl_eff[c] && v_state[c] != V_IDLE) v_cancel[c] <= 1'b1;
+
+        if (v_state[c] == V_IDLE) begin
+          if (vec_req_valid_i[c] && vec_req_ready_o[c]) begin
+            v_owner[c] <= vec_req_i[c].owner;
+            v_pc[c] <= vec_req_i[c].pc;
+            v_addr[c] <= vec_req_i[c].address;
+            v_write[c] <= vec_req_i[c].write;
+            v_size[c] <= vec_req_i[c].size;
+            v_wmask[c] <= vec_req_i[c].wmask;
+            v_wdata[c] <= vec_req_i[c].wdata;
+            v_cancel[c] <= 1'b0;
+            v_bmask[c] <= '0;
+            v_row[c] <= '0;
+            v_cursor[c] <= '0;
+            v_bcnt[c] <= '0;
+            v_comp[c] <= '0;
+            v_acc[c] <= v_acc[c] + 64'd1;
+            vfirst = -1;
+            for (int b = 0; b < VEC_BYTES; b++) begin
+              if (vfirst < 0 && vec_req_i[c].wmask[b]) vfirst = b;
+            end
+            vderr = ERR_NONE;
+            if (vec_req_i[c].owner.ctx_slot != 32'(c) || !c_valid[c]
+                || (vec_req_i[c].owner.ctx_generation != c_gen[c])) begin
+              vderr = ERR_OWNER;
+            end else if (vec_req_i[c].size == '0
+                         || int'(vec_req_i[c].size) > VEC_BYTES) begin
+              vderr = ERR_RANGE;
+            end else if (vec_req_i[c].address[4:0] != 5'd0) begin
+              vderr = ERR_RANGE;  // the DBus beat is a row-aligned 32B row
+            end
+            if (vderr == ERR_NONE && vfirst >= 0) begin
+              vaddr64 = {32'b0, vec_req_i[c].address};
+              vwin = WINDOW_COUNT;
+              for (int w = 0; w < WINDOW_COUNT; w++) begin
+                if (vwin == WINDOW_COUNT && c_windows[c][w].valid) begin
+                  dwend = {32'b0, c_windows[c][w].base}
+                          + {32'b0, c_windows[c][w].size};
+                  dbyte = vaddr64 + 64'(vfirst);
+                  if ((dwend <= 64'd4294967296)
+                      && (dbyte >= {32'b0, c_windows[c][w].base})
+                      && (dbyte < dwend)) begin
+                    vwin = w;
+                  end
+                end
+              end
+              if (vwin == WINDOW_COUNT) begin
+                vderr = ERR_RANGE;
+              end else if (vec_req_i[c].write
+                           && !c_windows[c][vwin].writable) begin
+                vderr = ERR_PERMISSION;
+              end else if (!vec_req_i[c].write
+                           && !c_windows[c][vwin].readable) begin
+                vderr = ERR_PERMISSION;
+              end else if (c_windows[c][vwin].cached) begin
+                // No cached/external vector leg exists in this bridge: the
+                // Frame path is SPM. Never silently divert to a wrong store.
+                vderr = ERR_PERMISSION;
+              end
+              if (vderr == ERR_NONE) begin
+                for (int b = 0; b < VEC_BYTES; b++) begin
+                  if (vec_req_i[c].wmask[b]) begin
+                    dbyte = vaddr64 + 64'(b);
+                    if ((dbyte < {32'b0, c_windows[c][vwin].base})
+                        || (dbyte >= dwend)) begin
+                      vderr = ERR_RANGE;
+                    end else begin
+                      drel = dbyte - {32'b0, c_windows[c][vwin].base};
+                      dsi = drel / {32'b0, c_windows[c][vwin].stripe_bytes};
+                      dpi = drel % {32'b0, c_windows[c][vwin].stripe_bytes};
+                      drow = dsi / 64'(BANK_COUNT);
+                      dbaddr = {32'b0, c_windows[c][vwin].spm_base}
+                               + drow * {32'b0, c_windows[c][vwin].stripe_bytes}
+                               + dpi;
+                      if (dbaddr + 64'd1 > 64'(BANK_BYTES))
+                        vderr = ERR_RANGE;
+                      v_bank_l[c][b] <= BANK_IDX_W'(dsi % 64'(BANK_COUNT));
+                      v_baddr_l[c][b] <= BANK_ADDR_W'(dbaddr);
+                    end
+                  end
+                end
+              end
+            end
+            if (vderr != ERR_NONE) begin
+              v_state[c] <= V_IDLE;
+              vec_publish(c, vec_req_i[c].owner, '0, FAULTED, vderr, '0);
+            end else if (vfirst < 0) begin
+              // The Core DBus never presents a beat with no requested byte
+              // (reqValid requires a starting cell); accepting it as a
+              // silent zero-data completion would hide a broken beat mask.
+              // This is a protocol fault, never a success.
+              v_state[c] <= V_IDLE;
+              vec_publish(c, vec_req_i[c].owner, '0, FAULTED, ERR_RANGE, '0);
+            end else begin
+              v_base[c] <= c_windows[c][vwin].base;
+              v_state[c] <= V_ACQ;
+            end
+          end
+        end else if (v_state[c] == V_ACQ) begin
+          if (v_cancel[c] && v_comp[c] == 8'd0) begin
+            // Never reached the bank: no side effect, isolated.
+            v_state[c] <= V_IDLE;
+            vec_publish(c, v_owner[c], '0, ISOLATED, ERR_NONE, '0);
+          end else if (int'(vec_np[c]) == 0 && !vec_acc[c]) begin
+            // Every requested byte lane was covered by an accepted compound.
+            if (v_write[c]) begin
+              vec_publish(c, v_owner[c], '0, COMPLETED, ERR_NONE, '0);
+            end else if (v_cancel[c]) begin
+              vec_publish(c, v_owner[c], v_bmask[c], ISOLATED, ERR_NONE,
+                          v_row[c]);
+            end else if ((v_bmask[c] & v_wmask[c]) != v_wmask[c]) begin
+              // A requested byte was never written: never invent data.
+              vec_publish(c, v_owner[c], v_bmask[c], FAULTED,
+                          ERR_UNINITIALIZED, '0);
+            end else begin
+              vec_publish(c, v_owner[c], v_bmask[c], COMPLETED, ERR_NONE,
+                          v_row[c]);
+            end
+            v_state[c] <= V_IDLE;
+          end else if (vec_acc[c]) begin
+            v_txn[c] <= {v_owner[c].ctx_generation, v_owner[c].owner_op_seq,
+                         8'(c), v_comp[c]};
+            v_bgen[c] <= breq_generation[c];
+            v_cursor[c] <= vec_nxt[c];
+            v_bcnt[c] <= vec_np[c];
+            for (int p = 0; p < VEC_PIECES; p++) begin
+              v_pbank[c][p] <= vec_pbank_c[c][p];
+              v_paddr[c][p] <= vec_paddr_c[c][p];
+              v_plen[c][p] <= vec_plen_c[c][p];
+              v_poff[c][p] <= vec_poff_c[c][p];
+            end
+            v_comp[c] <= v_comp[c] + 8'd1;
+            v_wseg[c] <= '0;
+            v_wbeat[c] <= '0;
+            v_rseg[c] <= '0;
+            v_rbeat[c] <= '0;
+            v_state[c] <= v_write[c] ? V_WDATA : V_RDATA;
+          end else if (vec_rej[c]) begin
+            v_state[c] <= V_IDLE;
+            vec_publish(c, v_owner[c], '0, FAULTED,
+                        bank_rej_map(breq_rej_code[c]), '0);
+          end
+        end else if (v_state[c] == V_WDATA) begin
+          if (ba_wf[c]) begin
+            vbeats = int'(seg_beats(v_paddr[c][v_wseg[c]],
+                                    v_plen[c][v_wseg[c]]));
+            if (int'(v_wbeat[c]) == vbeats - 1) begin
+              v_wbeat[c] <= '0;
+              if (int'(v_wseg[c]) != int'(v_bcnt[c]) - 1)
+                v_wseg[c] <= v_wseg[c] + 2'd1;
+            end else begin
+              v_wbeat[c] <= v_wbeat[c] + 2'd1;
+            end
+          end
+          if (vec_done[c]) v_state[c] <= V_FIN;
+        end else if (v_state[c] == V_RDATA) begin
+          if (vec_rf[c]) begin
+            vbe = beat_en(v_paddr[c][v_rseg[c]], v_plen[c][v_rseg[c]],
+                          int'(v_rbeat[c]));
+            for (int b = 0; b < DATA_BYTES; b++) begin
+              if (vbe[b]) begin
+                vabsb = ((int'(v_paddr[c][v_rseg[c]]) / DATA_BYTES)
+                         + int'(v_rbeat[c])) * DATA_BYTES + b;
+                voffb = vabsb - int'(v_paddr[c][v_rseg[c]])
+                        + int'(v_poff[c][v_rseg[c]]);
+                if (voffb >= 0 && voffb < int'(VEC_BYTES)) begin
+                  v_bmask[c][voffb] <= br_ben[c][b];
+                  if (br_ben[c][b]) v_row[c][8*voffb +: 8] <= br_data[c][8*b +: 8];
+                end
+              end
+            end
+            vbeats = int'(seg_beats(v_paddr[c][v_rseg[c]],
+                                    v_plen[c][v_rseg[c]]));
+            if (int'(v_rbeat[c]) == vbeats - 1) begin
+              v_rbeat[c] <= '0;
+              if (int'(v_rseg[c]) != int'(v_bcnt[c]) - 1)
+                v_rseg[c] <= v_rseg[c] + 2'd1;
+            end else begin
+              v_rbeat[c] <= v_rbeat[c] + 2'd1;
+            end
+          end
+          if (vec_done[c]) v_state[c] <= V_FIN;
+        end else if (v_state[c] == V_FIN) begin
+          if (vec_rel[c]) v_state[c] <= V_ACQ;
+        end
       end
     end
   end

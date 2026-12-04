@@ -213,6 +213,10 @@ entries:
     dst: nexus/memory/lsu_mslot.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/vec_dbus_bridge.sv
+    dst: nexus/memory/vec_dbus_bridge.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/memory/mfe_l1_port.sv
     dst: nexus/memory/mfe_l1_port.sv
     mode: add
@@ -341,6 +345,10 @@ entries:
     dst: sim/cabi/cn_abi.cc
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_vme.h
+    dst: sim/cabi/cn_vme.h
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cn041_probe.inc
     dst: sim/cabi/cn041_probe.inc
     mode: add
@@ -352,3 +360,60 @@ entries:
     src: hardware/coral_nexus/scripts/lib/gen_slot_table.py
     dst: sim/cabi/cn_slot_table_gen.py
     mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/generated/nexus_core_wrap_c2_vme.sv
+    dst: nexus/top/generated/nexus_core_wrap_c2_vme.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_asm_range_table.sv
+    dst: nexus/vme/vme_asm_range_table.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_decl_carrier.sv
+    dst: nexus/vme/vme_decl_carrier.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_decl_front.sv
+    dst: nexus/vme/vme_decl_front.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_flags_window.sv
+    dst: nexus/vme/vme_flags_window.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_mode_policy_adapter.sv
+    dst: nexus/vme/vme_mode_policy_adapter.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_policy_store.sv
+    dst: nexus/vme/vme_policy_store.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_program_policy_adapter.sv
+    dst: nexus/vme/vme_program_policy_adapter.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_region_event_bridge.sv
+    dst: nexus/vme/vme_region_event_bridge.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_region_lease.sv
+    dst: nexus/vme/vme_region_lease.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_settle_tracker.sv
+    dst: nexus/vme/vme_settle_tracker.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/vme_launch_mover.sv
+    dst: nexus/top/vme_launch_mover.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/vme_native_engine.sv
+    dst: nexus/top/vme_native_engine.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/c033_alloc_arbiter.sv
+    dst: nexus/top/c033_alloc_arbiter.sv
+    mode: add
+  # Pinned RVV include closure for the native VME closure (rvv_backend.svh et al.).

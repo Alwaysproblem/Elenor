@@ -1,0 +1,156 @@
+schema: cn_binding/v1
+# C048: K-MATMUL-KBLOCK (family matmul_kblock, full variant).
+#
+# The binding is the explicit statement the card requires: ACTUAL stored tensor views, shapes,
+# dtypes, permissions, the equation, the declared scratch geometry, and the region/chain
+# declaration the native entry carries. Nothing is inferred from an op name or a buffer order. The
+# same source has two controlled variants: the leaf (zero CSR, host-only arithmetic proof) and the
+# CN_VME_NATIVE entry, which really issues START/seed/FIRST/CONTINUE/FINAL/drain/END/task_ret in
+# the declaration carrier form. The build audits the linked native disassembly and seals the
+# asm-block ranges, the mode-table/policy pin and the measured slot pin. Tensor I/O is BF16 in /
+# BF16 out with an FP32 accumulator; the drain narrows with an explicit RNE vfncvtbf16.f.f.w.
+#
+# Equation and layout (full):
+#   C[16,16] = A[16,32] . B[32,16], BF16 operands, FP32 accumulator, RNE narrow at drain.
+#   MAT_A is the ACTUAL stored view: A is kept K-major, so the stream is [K=32][M=16] (row k =
+#   A[:,k]); the control plane loads exactly these bytes into l1:0 and the kernel reads them
+#   with the k-major addressing it was built for. MAT_B is [K=32][N=16]. K is consumed as two
+#   16-wide blocks; the future native entry declares CHAIN_FIRST on block 0, CHAIN_CONTINUE on
+#   block 1 and CHAIN_FINAL at the drain (the leaf runs the same K order with no declarations).
+#   c[m,n] = sum_{k=0}^{31} A[m,k]*B[k,n].
+#
+# Mode table: reference (the frozen C012 reference rows).
+# The build pins the sealed table file bytes and the compiled policy stream into the sealed entry
+# (policy_pin) and the measured slot identity into slot_pin; neither is authored here.
+#
+# Frame map (a0-relative; the COMPILED Arena layout is the authority and this comment mirrors it):
+#   l1:0 (in0) @ +0, l1:1 (in1) @ +1024, l1:2 (out) @ +2048; this family stages no scratch, so the
+#   reservation is exactly 3 x 1024 B = 3072 B per Context. The leaf touches exactly these bytes;
+#   the measured envelope is recorded in the freeze frame block.
+kernel: matmul_kblock
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target:
+  tensor_input_bytes: 2
+  accumulator_bytes: 4
+  tensor_output_bytes: 2
+  rvv_vlen: 128
+  context_count: 2
+patch_mask: []
+manifest_kernel:
+  kernel_id: K-MATMUL-KBLOCK
+  kernel_version: 1
+  source_node: matmul_kblock_0
+  ins:
+    - {
+        handle: a,
+        external: MAT_A,
+        shape: [32, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+        actual_view: "l1:0",
+      }
+    - {
+        handle: b,
+        external: MAT_B,
+        shape: [32, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+        actual_view: "l1:1",
+      }
+  outs:
+    - {
+        handle: c,
+        external: MAT_C,
+        shape: [16, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: w,
+        alias: null,
+        actual_view: "l1:2",
+      }
+  initial: { method: "vtzero" }
+  scratch: []
+  clobber:
+    [
+      t0,
+      t1,
+      t2,
+      t3,
+      t4,
+      t5,
+      t6,
+      s0,
+      s1,
+      v4,
+      v5,
+      v6,
+      v7,
+      v8,
+      v9,
+      v12,
+      v13,
+      v16,
+      v17,
+      v20,
+      v21,
+      v24,
+      v25,
+    ]
+  events: { completion: matmul_kblock_0.done }
+  numeric_profile: w3_bf16_fp32_rod_v1
+  mode_table: reference
+  # Region/chain declaration: the CN_VME_NATIVE entry carries exactly these rows; the leaf variant
+  # issues none of them. The sealed mode/transition/chain policy is compiled from this table.
+  region:
+    start: true
+    end: true
+    chains:
+      - { id: 0, steps: [CHAIN_FIRST, CHAIN_CONTINUE, CHAIN_FINAL] }
+  patch_mask: []
+  helpers:
+    - name: region_start
+      csr: nexus.mregion.start
+      observable: >-
+        (future native entry) arms the pending REGION_START declaration of this Context; its
+        target is the first tile-touching instruction
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_first
+      csr: nexus.mregion.first
+      observable: >-
+        (future native entry) opens chain 0 (declared in region.chains) for the first K block;
+        every destination tile was seeded by the declared vtzero before it
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_continue
+      csr: nexus.mregion.continue
+      observable: >-
+        (future native entry) one accumulate step of the open chain for the next K block; no
+        re-seed
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: chain_final
+      csr: nexus.mregion.final
+      observable: >-
+        (future native entry) closes chain 0; only the drain whitelist (vtmv.v.t,
+        vfncvtbf16.f.f.w, vse16.v) follows, and FINAL never frees the region
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }
+    - name: region_end
+      csr: nexus.mregion.end
+      observable: >-
+        (future native entry) closes the accepted-op set AFTER the final output store commits;
+        it does not release the region (release is the W6 region_done path) and follows the final
+        output store
+      barrier: volatile_asm_memory_clobber
+      params: []
+      resources: { stack_bytes: 0 }

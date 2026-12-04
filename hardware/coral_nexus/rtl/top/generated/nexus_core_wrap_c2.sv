@@ -20,6 +20,7 @@ module nexus_core_wrap_c2 (
     output io_halted,
     output io_fault,
     output io_wfi,
+    input io_dm_csr_bits_imm,
     output io_ibus_valid,
     input io_ibus_ready,
     output [31:0] io_ibus_addr,
@@ -48,6 +49,15 @@ module nexus_core_wrap_c2 (
     output [31:0] io_nexus_issue_bits_owner_owner_op_seq,
     output [7:0] io_nexus_issue_bits_owner_subop_id,
     input [2:0] io_nexus_rsp,
+    output io_dbusOwner_ctx_slot,
+    output [15:0] io_dbusOwner_ctx_generation,
+    output [31:0] io_dbusOwner_owner_op_seq,
+    output [7:0] io_dbusOwner_subop_id,
+    output io_scalarStoreComplete_valid,
+    output io_scalarStoreComplete_bits_ctx_slot,
+    output [15:0] io_scalarStoreComplete_bits_ctx_generation,
+    output [31:0] io_scalarStoreComplete_bits_owner_op_seq,
+    output [7:0] io_scalarStoreComplete_bits_subop_id,
     output io_fetchKeyValid,
     output io_fetchKey_ctx_slot,
     output [15:0] io_fetchKey_ctx_generation,
@@ -212,6 +222,7 @@ module nexus_core_wrap_c2 (
     logic [11:0] w_io_dm_csr_bits_index;
     logic [4:0] w_io_dm_csr_bits_rs1;
     logic [1:0] w_io_dm_csr_bits_op;
+    logic w_io_dm_csr_bits_imm;
     logic [31:0] w_io_dm_csr_rs1;
     logic w_io_dm_csr_rd_valid;
     logic [31:0] w_io_dm_csr_rd_bits;
@@ -286,6 +297,15 @@ module nexus_core_wrap_c2 (
     logic [31:0] w_io_nexus_issue_bits_owner_owner_op_seq;
     logic [7:0] w_io_nexus_issue_bits_owner_subop_id;
     logic [2:0] w_io_nexus_rsp;
+    logic w_io_dbusOwner_ctx_slot;
+    logic [15:0] w_io_dbusOwner_ctx_generation;
+    logic [31:0] w_io_dbusOwner_owner_op_seq;
+    logic [7:0] w_io_dbusOwner_subop_id;
+    logic w_io_scalarStoreComplete_valid;
+    logic w_io_scalarStoreComplete_bits_ctx_slot;
+    logic [15:0] w_io_scalarStoreComplete_bits_ctx_generation;
+    logic [31:0] w_io_scalarStoreComplete_bits_owner_op_seq;
+    logic [7:0] w_io_scalarStoreComplete_bits_subop_id;
     logic w_io_fetchKeyValid;
     logic w_io_fetchKey_ctx_slot;
     logic [15:0] w_io_fetchKey_ctx_generation;
@@ -930,6 +950,7 @@ module nexus_core_wrap_c2 (
     assign w_io_dm_csr_bits_index = 12'd0;
     assign w_io_dm_csr_bits_rs1 = 5'd0;
     assign w_io_dm_csr_bits_op = 2'd0;
+    assign w_io_dm_csr_bits_imm = io_dm_csr_bits_imm;
     assign w_io_dm_csr_rs1 = 32'd0;
     assign w_io_dm_scalar_rd_valid = 1'b0;
     assign w_io_dm_scalar_rd_bits_addr = 5'd0;
@@ -1058,6 +1079,15 @@ module nexus_core_wrap_c2 (
     assign io_nexus_issue_bits_owner_ctx_generation = w_io_nexus_issue_bits_owner_ctx_generation;
     assign io_nexus_issue_bits_owner_owner_op_seq = w_io_nexus_issue_bits_owner_owner_op_seq;
     assign io_nexus_issue_bits_owner_subop_id = w_io_nexus_issue_bits_owner_subop_id;
+    assign io_dbusOwner_ctx_slot = w_io_dbusOwner_ctx_slot;
+    assign io_dbusOwner_ctx_generation = w_io_dbusOwner_ctx_generation;
+    assign io_dbusOwner_owner_op_seq = w_io_dbusOwner_owner_op_seq;
+    assign io_dbusOwner_subop_id = w_io_dbusOwner_subop_id;
+    assign io_scalarStoreComplete_valid = w_io_scalarStoreComplete_valid;
+    assign io_scalarStoreComplete_bits_ctx_slot = w_io_scalarStoreComplete_bits_ctx_slot;
+    assign io_scalarStoreComplete_bits_ctx_generation = w_io_scalarStoreComplete_bits_ctx_generation;
+    assign io_scalarStoreComplete_bits_owner_op_seq = w_io_scalarStoreComplete_bits_owner_op_seq;
+    assign io_scalarStoreComplete_bits_subop_id = w_io_scalarStoreComplete_bits_subop_id;
     assign io_fetchKeyValid = w_io_fetchKeyValid;
     assign io_fetchKey_ctx_slot = w_io_fetchKey_ctx_slot;
     assign io_fetchKey_ctx_generation = w_io_fetchKey_ctx_generation;
@@ -1544,6 +1574,7 @@ module nexus_core_wrap_c2 (
         .io_dm_csr_bits_index(w_io_dm_csr_bits_index),
         .io_dm_csr_bits_rs1(w_io_dm_csr_bits_rs1),
         .io_dm_csr_bits_op(w_io_dm_csr_bits_op),
+        .io_dm_csr_bits_imm(w_io_dm_csr_bits_imm),
         .io_dm_csr_rs1(w_io_dm_csr_rs1),
         .io_dm_csr_rd_valid(w_io_dm_csr_rd_valid),
         .io_dm_csr_rd_bits(w_io_dm_csr_rd_bits),
@@ -1756,6 +1787,15 @@ module nexus_core_wrap_c2 (
         .io_scalarMemory_rsp_1_bits_float_reg(w_io_scalarMemory_rsp_1_bits_float_reg),
         .io_scalarMemory_rsp_1_bits_final_state(w_io_scalarMemory_rsp_1_bits_final_state),
         .io_scalarMemory_rsp_1_bits_error(w_io_scalarMemory_rsp_1_bits_error),
+        .io_dbusOwner_ctx_slot(w_io_dbusOwner_ctx_slot),
+        .io_dbusOwner_ctx_generation(w_io_dbusOwner_ctx_generation),
+        .io_dbusOwner_owner_op_seq(w_io_dbusOwner_owner_op_seq),
+        .io_dbusOwner_subop_id(w_io_dbusOwner_subop_id),
+        .io_scalarStoreComplete_valid(w_io_scalarStoreComplete_valid),
+        .io_scalarStoreComplete_bits_ctx_slot(w_io_scalarStoreComplete_bits_ctx_slot),
+        .io_scalarStoreComplete_bits_ctx_generation(w_io_scalarStoreComplete_bits_ctx_generation),
+        .io_scalarStoreComplete_bits_owner_op_seq(w_io_scalarStoreComplete_bits_owner_op_seq),
+        .io_scalarStoreComplete_bits_subop_id(w_io_scalarStoreComplete_bits_subop_id),
         .io_fetchKeyValid(w_io_fetchKeyValid),
         .io_fetchKey_ctx_slot(w_io_fetchKey_ctx_slot),
         .io_fetchKey_ctx_generation(w_io_fetchKey_ctx_generation),

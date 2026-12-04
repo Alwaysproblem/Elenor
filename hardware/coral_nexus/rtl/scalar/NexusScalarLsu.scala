@@ -88,6 +88,10 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     val unmatched = Output(UInt(16.W))
     // ISOLATED completions settled (only a top-level LSU cancel can produce them).
     val isolated = Output(UInt(16.W))
+    // C041 proof only: scalar-transport store completion (valid + owner).
+    // The architectural io.storeComplete below stays merged (scalar + legacy
+    // vector stores) because the ROB retires a store only on a matching pulse.
+    val scalarStoreComplete = Output(Valid(new OwnerTag(p)))
   })
 
   private class Record extends Bundle {
@@ -158,6 +162,7 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     }
     leg.io.ibus <> io.ibus
     leg.io.dbus <> io.dbus
+    leg.io.dbusOwner.foreach(o => io.dbusOwner.foreach(_ := o))
     leg.io.ebus <> io.ebus
     leg.io.lsu2rvv.get <> io.lsu2rvv.get
     leg.io.rvv2lsu.get <> io.rvv2lsu.get
@@ -189,6 +194,7 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     io.ebus.dbus.size := 0.U
     io.ebus.dbus.wdata := 0.U
     io.ebus.dbus.wmask := 0.U
+    io.dbusOwner.foreach(_ := OwnerTag.zero(p))
     io.ebus.internal := false.B
   }
 
@@ -322,8 +328,11 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
 
   private val legacyRdValid = legacy.map(_.io.rd.valid).getOrElse(false.B)
   private val legacyFltValid = legacy.map(_.io.rd_flt.valid).getOrElse(false.B)
-  private val legacyStoreValid = legacy.map(_.io.storeComplete.valid).getOrElse(false.B)
   private val legacyFaultValid = legacy.map(_.io.fault.valid).getOrElse(false.B)
+  // C048: arbitration must not depend on pipelineFlush (io.fault is flush-suppressed, and
+  // pipelineFlush comes from rob_io.trapRetired, whose retirement decision reads this
+  // module's writeback port). The raw fault has no such combinational path.
+  private val legacyRawFaultValid = legacy.flatMap(_.io.faultRaw).map(_.valid).getOrElse(false.B)
 
   // Table order of each Context. DONE entries from the head are free slots behind an older
   // live record; the first entry that is neither DONE nor absent is the oldest live record.
@@ -352,10 +361,14 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     cls.zip(lower).map { case (own, lowerBusy) => own && !lowerBusy && !blocked }
   }
 
-  private val faultGrant = byPriority(faultReady, legacyFaultValid)
+  private val faultGrant = byPriority(faultReady, legacyRawFaultValid)
+  // C048: the legacy engine only produces vector/tile store notifications; scalar and
+  // float stores come from C031. The untagged legacy storeComplete must not share the
+  // C031 storeComplete port (the ROB retires vector stores via rd_rob2rt.last_uop), and
+  // blocking the scalar grant on it would close a loop through pipelineFlush.
   private val fireFault = (0 until nCtx).map(c => faultGrant(c) && !faultReported(c))
-  private val faultCycle = fireFault.reduce(_ || _) || legacyFaultValid
-  private val grantStore = byPriority(clsStore, legacyStoreValid)
+  private val faultCycle = fireFault.reduce(_ || _) || legacyRawFaultValid
+  private val grantStore = byPriority(clsStore, false.B)
   private val grantILoad = byPriority(clsILoad, legacyRdValid || faultCycle)
   private val grantFLoad = byPriority(clsFLoad, legacyFltValid || faultCycle)
   private val grantFault = (0 until nCtx).map(c => rsp(c).valid && anyHit(c) && rspFaulted(c))
@@ -417,12 +430,17 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     MuxUpTo1H(OwnerTag.zero(p), takeFLoad.zip(hitRec.map(_.owner)))
   )
 
-  io.storeComplete.valid := legacyStoreValid || takeStore.reduce(_ || _)
-  io.storeComplete.bits := Mux(
-    legacyStoreValid,
-    legacyBits(_.io.storeComplete.bits, OwnerTag.zero(p)),
-    MuxUpTo1H(OwnerTag.zero(p), takeStore.zip(hitRec.map(_.owner)))
-  )
+  // C031 scalar stores only. The same-cycle merged form is unsafe: grantStore
+  // (byPriority(clsStore, false.B)) can consume a C031 response and mark the
+  // record StDone while an owner mux selects the legacy owner, so the scalar
+  // ROB never sees that completion (and the proof would report it taken). The
+  // vector ROB does not consume this stream: it retires stores through
+  // writeDataVector.last_uop/RobTag (RetirementBuffer tileDe2RtMatch).
+  io.storeComplete.valid := takeStore.reduce(_ || _)
+  io.storeComplete.bits := MuxUpTo1H(OwnerTag.zero(p), takeStore.zip(hitRec.map(_.owner)))
+  // Proof-only scalar stream (no legacy merge); same owner as the C031 take.
+  nexus.scalarStoreComplete.valid := takeStore.reduce(_ || _)
+  nexus.scalarStoreComplete.bits := MuxUpTo1H(OwnerTag.zero(p), takeStore.zip(hitRec.map(_.owner)))
 
   // The legacy single-cycle fault of the oldest held fault. SCore masks the LSU RF write in
   // this beat, so no load is ever consumed in the same beat (grantILoad / grantFLoad above).
@@ -440,6 +458,7 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
   scalarFault.bits.owner := MuxUpTo1H(OwnerTag.zero(p), fireFault.zip(oldestRec.map(_.owner)))
   if (p.enableRvv) {
     scalarFault.bits.vstart.get := MakeInvalid(UInt(log2Ceil(p.rvvVlen).W))
+    io.faultRaw.get := legacy.get.io.faultRaw.get
     io.fault := Mux(legacyFaultValid, legacy.get.io.fault, scalarFault)
   } else {
     io.fault := scalarFault

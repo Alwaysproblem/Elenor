@@ -27,9 +27,11 @@
     "hardware/coral_nexus/protocol/upstream_csr_occupied.json": "81491cb41ed1813c871d1b6676d9eb361af2cb8a7bf6a696c8c7ba606eb92c8e",
     "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0",
     "hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json": "dacafbb4081c70c1408083894ccf6149b9a4fe51559b8903d33f33a6e09e70ff",
+    "hardware/coral_nexus/protocol/w3_vme_decl_carrier_v2.json": "82ec84c8e0321d12e6c07b7946e57b929d335ef5e0001630df51a662e777f07d",
     "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json": "c4808e3ada743c4c65d6776b8a1efd3ea9eb647045f0f40496d6bac8901df35a",
     "hardware/coral_nexus/protocol/w4_memory.contract.yaml": "260c6652403ca36bb616944fb617dd2fb4eb519fcf2c252e0d88023a20896ef8",
-    "hardware/coral_nexus/protocol/w5_package.contract.yaml": "3be80f7eab71add728071c4626c7dc0d7ddcdac7c08934102924b2a775a0390f",
+    "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json": "bb2150ec2bf6eaa729ae06002beffa2cc4d0a93eba1f11eb537180e58f281b72",
+    "hardware/coral_nexus/protocol/w5_package.contract.yaml": "018a73248d57c76bfc0598981827fedd19517973424165db80d03ef415c0049d",
     "hardware/coral_nexus/protocol/w6_event_facility.contract.yaml": "c9e995fcd504ab4886f034fc53da57d0edce0fe4532eece1cd9e5d992c5a5a38",
     "hardware/coral_nexus/protocol/w6_terminal_reset.contract.yaml": "61903025039cdb80e94d52ba8f40802a64c6fd9f08ca66fb1e67d7d478b1c0f5",
     "hardware/coral_nexus/protocol/wire_schema_v1.yaml": "0afa42c4965093657a0cc41d3ed6f12267b9a4bdb88f9701ce02563c96139f56",
@@ -46,7 +48,7 @@
     "hardware/coral_nexus/verification/kernel_bootstrap/kernel_measurement.json": "9a08a3dee68dc75114372c9a44d43915d66bb3ab6dd2b00f22285138038f29c7"
   },
   "note": "one-shot joint seal of CN-G1; new content needs a new seal (protocol_seq+1, old archived)",
-  "protocol_seq": 8,
+  "protocol_seq": 11,
   "schema": "cn_protocol_freeze/v1",
   "sealed_by": "hardware/coral_nexus/protocol/freeze_check.py seal",
   "state": "frozen"

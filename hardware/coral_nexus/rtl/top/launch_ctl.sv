@@ -117,7 +117,8 @@ module launch_ctl
   // 4-bit step counter are the exact index at every extraction.
   localparam int unsigned STEP_AW = (DESC_SLOTS <= 1) ? 1 : $clog2(DESC_SLOTS),
   localparam int unsigned DESC_W = $bits(launch_desc_t),
-  localparam int unsigned BIND_ID_W = 7
+  localparam int unsigned BIND_ID_W = 7,
+  localparam int unsigned PROG_SLOT_W = (PROG_SLOTS <= 1) ? 1 : $clog2(PROG_SLOTS)
 ) (
   input  logic clk,
   input  logic rst_n,
@@ -145,6 +146,7 @@ module launch_ctl
   input  logic [PROG_SLOTS*64-1:0]   ident_ver_i,
   input  logic [PROG_SLOTS*256-1:0]  ident_hash_i,
   input  logic [PROG_SLOTS*64-1:0]   ident_epoch_i,
+  input  logic [PROG_SLOTS*64-1:0]   ident_addr_i,
 
   // ---- trusted setup mirror (the same beats fanned to install_service) ----
   input  logic         setup_valid_i,
@@ -155,6 +157,7 @@ module launch_ctl
   input  logic [63:0]  setup_program_epoch_i,
   input  logic [63:0]  setup_slot_i,
   input  logic [63:0]  setup_entry_pc_i,
+  input  logic [63:0]  setup_text_base_i,   // C048: text-relative range/PC base
 
   // ---- Core control outputs ----
   output logic [CONTEXT_COUNT-1:0]           ctx_accepted_o,       // gated: launch done
@@ -172,6 +175,34 @@ module launch_ctl
   input  logic [CONTEXT_COUNT-1:0]           core_backend_drained_i, // Core perCtxBackendDrained
   input  logic [CONTEXT_COUNT*16-1:0]      core_ctx_generation_flat_i, // Core native perCtxGeneration
   output logic [CONTEXT_COUNT*16-1:0]        core_generation_flat_o, // per-context generation mirror
+
+  // ---- C048 native (VME) launch identity + install gate ----
+  // Consumed only under the SAME five-tuple the policy/range streams were
+  // installed with. A VME slot without an active policy AND an active
+  // sealed-range table never launches.
+  input  logic                              native_mode_i,
+  input  logic [PROG_SLOTS-1:0]             slot_policy_active_i,
+  input  logic [PROG_SLOTS-1:0]             slot_range_active_i,
+  input  logic [PROG_SLOTS-1:0]             slot_is_vme_i,
+  output logic [CONTEXT_COUNT-1:0]          ctx_program_valid_o,
+  output logic [CONTEXT_COUNT*64-1:0]       ctx_program_id_o,
+  output logic [CONTEXT_COUNT*64-1:0]       ctx_program_version_o,
+  output logic [CONTEXT_COUNT*32-1:0]       ctx_program_epoch_o,
+  output logic [CONTEXT_COUNT*64-1:0]       ctx_program_slot_o,
+  output logic [CONTEXT_COUNT*64-1:0]       ctx_program_text_base_o,
+   output logic [CONTEXT_COUNT-1:0]          ctx_native_vme_o,
+  // Combinational authenticated class of each Context's bound program
+  // identity (trusted mirror + install ready + policy slot class), valid
+  // as soon as the identity resolves — before the launch grant. The native
+  // mover gates its capture on this fact, so a helper-class Task never
+  // engages the VME frame mover and a VME Task whose install is still in
+  // flight simply captures later, exactly like this module's WAIT_INSTALL.
+  output logic [CONTEXT_COUNT-1:0]          ctx_native_class_o,
+  output logic [CONTEXT_COUNT-1:0]          ctx_slot_valid_o,
+  output logic [CONTEXT_COUNT-1:0][PROG_SLOT_W-1:0] ctx_slot_o,
+  output logic [CONTEXT_COUNT-1:0]          native_gate_fault_o,
+  // Mover hand-off: placement + every binding of this launch installed.
+  output logic [CONTEXT_COUNT-1:0]          launch_setup_ready_o,
 
   // ---- exec reference pulses (install_service) ----
   output logic         exec_ref_inc_o,
@@ -264,6 +295,7 @@ module launch_ctl
   logic [63:0] su_epoch [SETUP_SLOTS];
   logic [63:0] su_slot  [SETUP_SLOTS];
   logic [63:0] su_entry [SETUP_SLOTS];
+  logic [63:0] su_base  [SETUP_SLOTS];
 
   // ==================================================================
   // per-context launch state
@@ -277,6 +309,7 @@ module launch_ctl
   logic [63:0] entry_pc [CONTEXT_COUNT];
   logic [15:0] gen16 [CONTEXT_COUNT];
   logic        launched [CONTEXT_COUNT];     // entry pulse done; close pending
+  logic        launch_native [CONTEXT_COUNT]; // task class captured at launch
   logic [7:0]  ref_prog [CONTEXT_COUNT];     // program identity of the launch
   logic [31:0] ref_epoch [CONTEXT_COUNT];
   // dec owed to install_service by a closed Context whose pulse slot was
@@ -330,6 +363,25 @@ module launch_ctl
     // entry_pc[c] has just been written by the same edge, so the lane the
     // Core samples is the trusted setup PC bit-exact.
     assign entry_start_pc_o[c*32 +: 32] = entry_pc[c][31:0];
+  end
+
+  int   lc_slot_idx [CONTEXT_COUNT];
+  logic lc_native_slot [CONTEXT_COUNT];
+  logic lc_native_gate_ok [CONTEXT_COUNT];
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      lc_slot_idx[c] = setup_slot_index(c);
+      lc_native_slot[c] = (lc_slot_idx[c] < PROG_SLOTS) &&
+                          slot_is_vme_i[lc_slot_idx[c]];
+      lc_native_gate_ok[c] = !native_mode_i || (lc_slot_idx[c] >= PROG_SLOTS) ||
+                             !slot_is_vme_i[lc_slot_idx[c]] ||
+                             (slot_policy_active_i[lc_slot_idx[c]] &&
+                              slot_range_active_i[lc_slot_idx[c]]);
+     end
+  end
+
+  for (genvar gc = 0; gc < CONTEXT_COUNT; gc++) begin : g_native_class
+    assign ctx_native_class_o[gc] = lc_native_slot[gc];
   end
 
   // flatten helper: endpoint descriptor record of (c,k)
@@ -392,6 +444,40 @@ module launch_ctl
       end
     end
     return found;
+  endfunction
+
+  // trusted setup hit index and its text placement (C048 identity binding)
+  function automatic int setup_index(input int c);
+    int r;
+    r = SETUP_SLOTS;
+    for (int e = 0; e < SETUP_SLOTS; e++) begin
+      if (su_valid[e] &&
+          su_pid[e]   == ep_prog_word(c, 0) &&
+          su_ver[e]   == ep_prog_word(c, 1) &&
+          su_hash[e]  == {ep_prog_word(c, 5), ep_prog_word(c, 4),
+                          ep_prog_word(c, 3), ep_prog_word(c, 2)} &&
+          su_epoch[e] == ep_prog_word(c, 6) && (r == SETUP_SLOTS)) begin
+        r = e;
+      end
+    end
+    return r;
+  endfunction
+
+  // program-slot index of the trusted setup's slot ADDRESS, qualified by the
+  // install service's ready/verified identity. Never inferred from a binding
+  // word or the currently issuing Context.
+  function automatic int setup_slot_index(input int c);
+    int hit;
+    int r;
+    hit = setup_index(c);
+    r   = PROG_SLOTS;
+    if (hit != SETUP_SLOTS) begin
+      for (int s = 0; s < PROG_SLOTS; s++) begin
+        if ((r == PROG_SLOTS) && ident_valid_i[s] && is_ready_i[s] &&
+            (ident_addr_i[s*64 +: 64] == su_slot[hit])) r = s;
+      end
+    end
+    return r;
   endfunction
 
   // context c's endpoint record is installed and ready in some program slot
@@ -576,7 +662,8 @@ module launch_ctl
       win_want[c]   = (ls_state[c] == LS_WINDOW) && !abort_v[c];
       alloc_want[c] = (ls_state[c] == LS_ALLOC) && !abort_v[c] &&
                       (ls_step[c] < 4'(DESC_SLOTS)) && (desc_bytes_o[c][k] != 32'd0) &&
-                      !(alloc_backoff_q && (int'(alloc_backoff_owner_q) == c));
+                      !(alloc_backoff_q && (int'(alloc_backoff_owner_q) == c)) &&
+                      !launch_native[c];
       ls_matched[c] = ident_matched(c);
       ls_found[c]   = setup_found(c);
       native_gen[c] = core_ctx_generation_flat_i[c*16 +: 16];
@@ -589,7 +676,11 @@ module launch_ctl
                       core_backend_drained_i[c] && !adv_wait[c];
       // the launch grant needs the Core's native generation == the target
       launch_want[c] = (ls_state[c] == LS_WAIT_INSTALL) && !abort_v[c] &&
-                       ls_matched[c] && ls_found[c] && gen_ok_v[c] && !setup_fault[c];
+                       ls_matched[c] && ls_found[c] && gen_ok_v[c] &&
+                       !setup_fault[c] && lc_native_gate_ok[c];
+      launch_setup_ready_o[c] = (ls_state[c] != LS_IDLE) &&
+                                (ls_state[c] != LS_PLACE) &&
+                                (ls_state[c] != LS_BIND);
     end
     // The current owner's request still names its pre-handshake step. Only a different
     // owner can claim the freed presenter on this edge; our next step is visible next cycle.
@@ -632,16 +723,27 @@ module launch_ctl
       for (int e = 0; e < SETUP_SLOTS; e++) begin
         su_valid[e] <= 1'b0;
         su_pid[e] <= '0; su_ver[e] <= '0; su_hash[e] <= '0;
-        su_epoch[e] <= '0; su_slot[e] <= '0; su_entry[e] <= '0;
+        su_epoch[e] <= '0; su_slot[e] <= '0; su_entry[e] <= '0; su_base[e] <= '0;
       end
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         ls_state[c] <= LS_IDLE;
         ls_step[c] <= '0;
         ls_started[c] <= 1'b0;
+        ctx_program_valid_o[c] <= 1'b0;
+        ctx_slot_valid_o[c] <= 1'b0;
+        ctx_native_vme_o[c] <= 1'b0;
+        native_gate_fault_o[c] <= 1'b0;
+        ctx_program_id_o[c*64 +: 64] <= '0;
+        ctx_program_version_o[c*64 +: 64] <= '0;
+        ctx_program_epoch_o[c*32 +: 32] <= '0;
+        ctx_program_slot_o[c*64 +: 64] <= '0;
+        ctx_program_text_base_o[c*64 +: 64] <= '0;
+        ctx_slot_o[c] <= '0;
         setup_fault[c] <= 1'b0;
         entry_pc[c] <= '0;
         gen16[c] <= '0;
         launched[c] <= 1'b0;
+        launch_native[c] <= 1'b0;
         ref_prog[c] <= '0;
         ref_epoch[c] <= '0;
         dec_pend[c] <= 1'b0;
@@ -731,6 +833,7 @@ module launch_ctl
           su_epoch[first_free] <= setup_program_epoch_i;
           su_slot[first_free] <= setup_slot_i;
           su_entry[first_free] <= setup_entry_pc_i;
+          su_base[first_free] <= setup_text_base_i;
         end else begin
           inv_q <= 1'b1;  // install_service accepted a setup our mirror could not hold
         end
@@ -898,6 +1001,7 @@ module launch_ctl
                   desc_local_off_o[c][k]  <= ep_desc(c,k).frame_offset[31:0];
                   desc_bytes_o[c][k]      <= ep_desc(c,k).bytes[31:0];
                 end
+                launch_native[c] <= lc_native_slot[c];
                 ls_started[c] <= 1'b1;
                 ls_step[c] <= '0;
                 ls_state[c] <= LS_PLACE;
@@ -934,7 +1038,13 @@ module launch_ctl
             end
 
             LS_ALLOC: begin
-              if (ls_step[c] >= 4'(DESC_SLOTS)) begin
+              if (launch_native[c]) begin
+                // Native VME kernels issue no helper event.wait: a
+                // descriptor transfer event would have future=1 and no
+                // consumer, and would collide with region event names.
+                ls_state[c] <= LS_WAIT_INSTALL;
+                ls_step[c] <= '0;
+              end else if (ls_step[c] >= 4'(DESC_SLOTS)) begin
                 ls_state[c] <= LS_WAIT_INSTALL;
                 ls_step[c] <= '0;
               end else if (desc_bytes_o[c][ls_step[c][STEP_AW-1:0]] == 32'd0) begin
@@ -955,8 +1065,24 @@ module launch_ctl
               if (ls_matched[c]) begin
                 if (!ls_found[c]) begin
                   inv_q <= 1'b1;   // endpoint identity without trusted setup: never guess
+                end else if (!lc_native_gate_ok[c]) begin
+                  native_gate_fault_o[c] <= 1'b1;
+                  inv_q <= 1'b1;   // VME slot without active policy/ranges: refuse
                 end else if (launch_gnt && (launch_gnt_c == c)) begin
                   entry_pc[c] <= setup_entry_pc(c);
+                  ctx_program_valid_o[c] <= 1'b1;
+                  ctx_program_id_o[c*64 +: 64] <= ep_prog_word(c, 0);
+                  ctx_program_version_o[c*64 +: 64] <= ep_prog_word(c, 1);
+                  ctx_program_epoch_o[c*32 +: 32] <= ep_prog_word(c, 6)[31:0];
+                  ctx_program_slot_o[c*64 +: 64] <=
+                      (setup_index(c) != SETUP_SLOTS) ? su_slot[setup_index(c)] : 64'd0;
+                  ctx_program_text_base_o[c*64 +: 64] <=
+                      (setup_index(c) != SETUP_SLOTS) ? su_base[setup_index(c)] : 64'd0;
+                  ctx_slot_valid_o[c] <= (lc_slot_idx[c] < PROG_SLOTS);
+                  ctx_slot_o[c] <= '0;
+                  if (lc_slot_idx[c] < PROG_SLOTS) ctx_slot_o[c] <= PROG_SLOT_W'(lc_slot_idx[c]);
+                  ctx_native_vme_o[c] <=
+                      (lc_slot_idx[c] < PROG_SLOTS) ? slot_is_vme_i[lc_slot_idx[c]] : 1'b0;
                   // the launch entry: a0 write and entryStart in one pulse.
                   // a0 = the Frame CPU base, the same value as window 0's
                   // base; carried as a separate output so the W2 injection
@@ -989,6 +1115,9 @@ module launch_ctl
         if (close_v[c]) begin
           launched[c] <= 1'b0;
           ls_state[c] <= LS_IDLE;
+          ctx_program_valid_o[c] <= 1'b0;
+          ctx_slot_valid_o[c] <= 1'b0;
+          ctx_native_vme_o[c] <= 1'b0;
           ls_step[c] <= '0;
           setup_fault[c] <= 1'b0;
           if (dec_gnt_c != c) begin
@@ -1043,11 +1172,16 @@ module launch_ctl
       if (mfe_term_valid_i && mfe_term_ready_i) begin
         for (int c = 0; c < CONTEXT_COUNT; c++) begin
           if (mfe_term_txn_i[31:24] == 8'(c)) begin
-            comp_valid_o <= 1'b1;
-            comp_o.key <= wait_events_o[c][txn_desc_fifo[c][term_fifo_rd[c]][STEP_AW-1:0]];
+            // Native vme_frame descriptors have no helper WAIT and were not
+            // allocated an event: keep FIFO/inflight accounting, but never
+            // publish a completion for a non-allocated (or stale) key.
+            if (!launch_native[c]) begin
+              comp_valid_o <= 1'b1;
+              comp_o.key <= wait_events_o[c][txn_desc_fifo[c][term_fifo_rd[c]][STEP_AW-1:0]];
             comp_o.status <= (mfe_term_final_i == MFE_COMPLETED) ? EV_DONE : EV_ERROR;
             comp_o.producer_id <= 64'h1_0000_0007;
             comp_o.error_code <= {60'd0, mfe_term_err_i};
+            end
           end
         end
       end

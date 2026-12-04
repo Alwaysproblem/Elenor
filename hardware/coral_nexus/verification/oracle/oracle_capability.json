@@ -307,6 +307,52 @@
       "status": "READY"
     },
     {
+      "category": "rvv_memory",
+      "class_id": "rvv.unit_stride_memory",
+      "evidence_bits": [
+        "0x56781234",
+        "0xdef09abc",
+        "0x8badf00d",
+        "0x10203040",
+        "0xcccc1234",
+        "0xeeee9abc",
+        "0x56781234",
+        "0xdef09abc"
+      ],
+      "g2_blocking": false,
+      "g3_blocking": false,
+      "gate_phase": "G3",
+      "known_deviation": "NONE",
+      "mandatory_in_g2": false,
+      "mandatory_in_g3": true,
+      "oracle_kind": "BOTH",
+      "owner": "C049",
+      "reason": "Pinned Spike unit-stride transfers vs bitwise_vle, including masked-off sentinel bytes",
+      "status": "READY"
+    },
+    {
+      "category": "rvv_config",
+      "class_id": "rvv.vsetivli_config",
+      "evidence_bits": [
+        "0x00000008",
+        "0x000000c8",
+        "0x00000004",
+        "0x000000d0",
+        "0x00000005",
+        "0x000000d1"
+      ],
+      "g2_blocking": false,
+      "g3_blocking": false,
+      "gate_phase": "G3",
+      "known_deviation": "NONE",
+      "mandatory_in_g2": false,
+      "mandatory_in_g3": true,
+      "oracle_kind": "ISA_REF",
+      "owner": "C049",
+      "reason": "Pinned Spike VL and VTYPE readback for e16/m1, e32/m1, e32/m2",
+      "status": "READY"
+    },
+    {
       "category": "nexus_region",
       "class_id": "vme.region_decl_fsm",
       "evidence_bits": [
@@ -334,7 +380,7 @@
       "hardware/coral_nexus/protocol/generated/cn_layout.json": "826dd8c370c4e9845444462c85337fbb426cef9de399f32380d8719e9ea61200",
       "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0",
       "hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json": "dacafbb4081c70c1408083894ccf6149b9a4fe51559b8903d33f33a6e09e70ff",
-      "hardware/coral_nexus/protocol/w5_package.contract.yaml": "3be80f7eab71add728071c4626c7dc0d7ddcdac7c08934102924b2a775a0390f"
+      "hardware/coral_nexus/protocol/w5_package.contract.yaml": "018a73248d57c76bfc0598981827fedd19517973424165db80d03ef415c0049d"
     },
     "spike_seed_sha256": "064f4c1f22005899fa5106b822bfdc7034ffc9babc2f5821771589047f028a66"
   },
@@ -346,7 +392,7 @@
     "g2_ready": true,
     "g3_blocking_classes": [],
     "g3_ready": true,
-    "ready_g3_classes": 8,
+    "ready_g3_classes": 10,
     "ready_scalar_classes": 10
   },
   "t_row_oracle_status": [

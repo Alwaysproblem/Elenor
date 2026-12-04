@@ -118,6 +118,22 @@ G3_C047_CLASSES: tuple[dict[str, str], ...] = (
     "reason": "RVV FP32 vector arithmetic with full IEEE flags (C047)",
   },
   {
+    "class_id": "rvv.unit_stride_memory",
+    "category": "rvv_memory",
+    "rule_refs": "vle16.v,vle32.v,vse16.v,masked-vse16.v",
+    "owner": "C049",
+    "known_deviation": "NONE",
+    "reason": "Pinned Spike unit-stride transfers vs bitwise_vle, including masked-off sentinel bytes",
+  },
+  {
+    "class_id": "rvv.vsetivli_config",
+    "category": "rvv_config",
+    "rule_refs": "vsetivli-vl-vtype",
+    "owner": "C049",
+    "known_deviation": "NONE",
+    "reason": "Pinned Spike VL and VTYPE readback for e16/m1, e32/m1, e32/m2",
+  },
+  {
     "class_id": "vme.region_decl_fsm",
     "category": "nexus_region",
     "rule_refs": "E1,E2,state_free<=region_done<=wake,F1..F8",
@@ -138,6 +154,8 @@ FORBIDDEN_RELAXATION_KEYS = frozenset(
     "accept_raw_spike_kd01",
   }
 )
+
+
 class OracleError(Exception):
   def __init__(self, code: str, detail: str = "") -> None:
     super().__init__(f"{code}: {detail}" if detail else code)
@@ -159,11 +177,7 @@ def first_diff_bit(actual: int, expected: int, width: int = 32) -> dict[str, Any
   if xor == 0:
     return {"xor_mask": "0x0", "diff_bits": [], "lsb_diff_bit": None}
   diff_bits = [b for b in range(width) if (xor >> b) & 1]
-  return {
-    "xor_mask": f"0x{xor:0{(width + 3) // 4}x}",
-    "diff_bits": diff_bits,
-    "lsb_diff_bit": diff_bits[0],
-  }
+  return {"xor_mask": f"0x{xor:0{(width + 3) // 4}x}", "diff_bits": diff_bits, "lsb_diff_bit": diff_bits[0]}
 
 
 def build_asm_elf(asm_path: Path, ld_path: Path, out_elf: Path) -> Path:
@@ -255,9 +269,7 @@ def run_scalar_selftest(work_dir: Path | None = None) -> dict[str, Any]:
 
   raw_hex = scalar_trace["memory_bytes"][f"0x{out_base:08x}:{byte_len}"]
   raw_bytes = bytes.fromhex(raw_hex)
-  actual_words = [
-    int.from_bytes(raw_bytes[4 * i : 4 * (i + 1)], "little") for i in range(len(word_specs))
-  ]
+  actual_words = [int.from_bytes(raw_bytes[4 * i : 4 * (i + 1)], "little") for i in range(len(word_specs))]
 
   mismatches: list[dict[str, Any]] = []
   elf_word_evidence: dict[str, dict[str, Any]] = {}
@@ -450,9 +462,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   vadd = rvv_fp32.vfadd_vv([0x3F800000, 0x40000000], [0x33800000, 0x40400000])
   vdiv = rvv_fp32.vfdiv_vv([0x3F800000], [0x00000000])
   if (
-    vadd.lanes != (0x3F800000, 0x40A00000)
-    or vdiv.lanes != (0x7F800000,)
-    or vdiv.fflags_delta != bs.FLAG_DZ
+    vadd.lanes != (0x3F800000, 0x40A00000) or vdiv.lanes != (0x7F800000,) or vdiv.fflags_delta != bs.FLAG_DZ
   ):
     raise OracleError("C047_RVV_FP32_MISMATCH", f"vadd={vadd} vdiv={vdiv}")
   class_bits["rvv.fp32_vector_ieee_and_flags"].extend(
@@ -505,10 +515,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   if not pos_seq["passed"] or pos_seq["ordering_log"] != [("state_free", 0), ("region_done", 0)]:
     raise OracleError("C047_REGION_FSM_MISMATCH", repr(pos_seq))
   class_bits["vme.region_decl_fsm"].extend(
-    [
-      f"0x{len(pos_seq['trace']):08x}",
-      f"0x{len(reg_fsm.load_sealed_fault_catalog()):08x}",
-    ]
+    [f"0x{len(pos_seq['trace']):08x}", f"0x{len(reg_fsm.load_sealed_fault_catalog()):08x}"]
   )
   rule_counts["REGION-FSM"] = 1
 
@@ -519,9 +526,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   build_asm_elf(SELFTEST_DIR / "vme_rvv_bf16_selftest.S", SELFTEST_DIR / "scalar_selftest.ld", elf_path)
   spike_res = srd.run_trace_request(
     srd.TraceRequest(
-      elf_path=str(elf_path),
-      read_memory_ranges=[{"address": 0x00010100, "length": 64}],
-      max_steps=800,
+      elf_path=str(elf_path), read_memory_ranges=[{"address": 0x00010100, "length": 64}], max_steps=800
     )
   )
   if not spike_res["halted"]:
@@ -530,14 +535,12 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   spike_words = [int.from_bytes(raw[i * 4 : i * 4 + 4], "little") for i in range(16)]
 
   # Compare exact Spike cross-check words against independent pure-integer oracle
-  nar_pack0 = (
-    (bf16.narrow_fp32_to_bf16(0x3F818000, frm=0).bits << 16)
-    | bf16.narrow_fp32_to_bf16(0x3F808000, frm=0).bits
-  )
-  nar_pack1 = (
-    (bf16.narrow_fp32_to_bf16(0x7F800001, frm=0).bits << 16)
-    | bf16.narrow_fp32_to_bf16(0x7F7FFFFF, frm=0).bits
-  )
+  nar_pack0 = (bf16.narrow_fp32_to_bf16(0x3F818000, frm=0).bits << 16) | bf16.narrow_fp32_to_bf16(
+    0x3F808000, frm=0
+  ).bits
+  nar_pack1 = (bf16.narrow_fp32_to_bf16(0x7F800001, frm=0).bits << 16) | bf16.narrow_fp32_to_bf16(
+    0x7F7FFFFF, frm=0
+  ).bits
   nar_ff = rvv_fp32.vfncvtbf16_f_f_w([0x3F808000, 0x3F818000, 0x7F7FFFFF, 0x7F800001]).fflags_delta
   c_mul2 = vme_mm.vtfmm_cell(0, [(0x3F80, 0x4000), (0x4040, 0x3F80)], tk=2)
   c_jam = vme_mm.vtfmm_cell(0, [(0x4980, 0x3F80), (0x3580, 0x3580)], tk=2)
@@ -564,8 +567,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   for idx, (got, exp) in enumerate(zip(spike_words[:14], expected_spike_agreement)):
     if got != exp:
       raise OracleError(
-        "C047_SPIKE_CROSSCHECK_MISMATCH",
-        f"word[{idx}]: spike=0x{got:08x} != oracle=0x{exp:08x}",
+        "C047_SPIKE_CROSSCHECK_MISMATCH", f"word[{idx}]: spike=0x{got:08x} != oracle=0x{exp:08x}"
       )
 
   # Live KD-01 diagnostic verification: raw Spike yields +Inf (0x7f800000) while normative is 0x7f7fffff
@@ -575,6 +577,27 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
       f"spike=0x{spike_words[14]:08x}, expected_raw_ref=0x{c_kd01.kd01_raw_ref_bits:08x}, "
       f"normative=0x{c_kd01.bits:08x}",
     )
+
+  io_elf = stage / "rvv_frame_io.elf"
+  build_asm_elf(SELFTEST_DIR / "rvv_frame_io.S", SELFTEST_DIR / "scalar_selftest.ld", io_elf)
+  io_run = srd.run_trace_request(
+    srd.TraceRequest(
+      elf_path=str(io_elf), read_memory_ranges=[{"address": 0x10100, "length": 56}], max_steps=150
+    )
+  )
+  source = bytes.fromhex("34127856bc9af0de0df0ad8b40302010")
+  expected = bytearray(32)
+  expected[16:24] = bytes.fromhex("bbbbccccffffeeee")
+  vle.vse32(expected, 0, vle.vle32(source, 0, 4))
+  halves = vle.vle16(source, 0, 4)
+  vle.vse16(expected, 16, halves, vm_mask=[True, False, True, False])
+  vle.vse16(expected, 24, halves)
+  observed = bytes.fromhex(io_run["memory_bytes"]["0x00010100:56"])
+  config_words = [8, 0xC8, 4, 0xD0, 5, 0xD1]
+  if not io_run["halted"] or observed != b"".join(x.to_bytes(4, "little") for x in config_words) + expected:
+    raise OracleError("C049_RVV_FRAME_IO_KAT", observed.hex())
+  for cid, sig in (("rvv.vsetivli_config", observed[:24]), ("rvv.unit_stride_memory", observed[24:])):
+    class_bits[cid] = [f"0x{int.from_bytes(sig[i : i + 4], 'little'):08x}" for i in range(0, len(sig), 4)]
 
   return {
     "class_bits": class_bits,
@@ -588,6 +611,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
       "kd01_live_fflags": f"0x{spike_words[15]:02x}",
     },
   }
+
 
 SCALAR_PROBE_FRAME_BASE = 0x00014000
 SCALAR_PROBE_L2_IN = 0x00018000
@@ -615,8 +639,8 @@ _start:
   la t0, nexus_trap
   csrw mtvec, t0
   li a0, 0x{SCALAR_PROBE_FRAME_BASE:08x}
-  csrwi 0x{c['mfe_submit']:03x}, 0       /* mfe_submit(0): L2 -> frame */
-  csrwi 0x{c['event_wait']:03x}, 0      /* wait(0): settled before the loads below */
+  csrwi 0x{c["mfe_submit"]:03x}, 0       /* mfe_submit(0): L2 -> frame */
+  csrwi 0x{c["event_wait"]:03x}, 0      /* wait(0): settled before the loads below */
   li t1, 0x{SCALAR_PROBE_OUT_BASE:08x}
   li t2, 0
 copy_out:
@@ -628,11 +652,11 @@ copy_out:
   addi t2, t2, 1
   li t6, 4
   blt t2, t6, copy_out
-  csrwi 0x{c['mfe_submit']:03x}, 1      /* mfe_submit(1): frame -> L2 */
-  csrwi 0x{c['event_wait']:03x}, 1      /* wait(1): scheduled far -> parks, then wakes */
-  csrwi 0x{c['phase_signal']:03x}, 0    /* signal_phase(INPUT_RELEASED) */
-  csrwi 0x{c['phase_signal']:03x}, 1    /* signal_phase(OUTPUT_READY) */
-  csrwi 0x{c['task_ret']:03x}, 0        /* task_ret(0): last retire */
+  csrwi 0x{c["mfe_submit"]:03x}, 1      /* mfe_submit(1): frame -> L2 */
+  csrwi 0x{c["event_wait"]:03x}, 1      /* wait(1): scheduled far -> parks, then wakes */
+  csrwi 0x{c["phase_signal"]:03x}, 0    /* signal_phase(INPUT_RELEASED) */
+  csrwi 0x{c["phase_signal"]:03x}, 1    /* signal_phase(OUTPUT_READY) */
+  csrwi 0x{c["task_ret"]:03x}, 0        /* task_ret(0): last retire */
   ebreak
 nexus_trap:
   li t1, 0x{SCALAR_PROBE_TRAP_OUT:08x}
@@ -714,9 +738,7 @@ def _run_scalar_helper_probe(stage: Path) -> dict[str, Any] | None:
   out_words = bytes.fromhex(trace["memory_bytes"][f"0x{SCALAR_PROBE_OUT_BASE:08x}:16"])
   got = [int.from_bytes(out_words[4 * i : 4 * (i + 1)], "little") for i in range(4)]
   if got != list(SCALAR_PROBE_INPUT_WORDS):
-    raise OracleError(
-      "SCALAR_PROBE_DATA_MISMATCH", f"dtcm copy {got} != {list(SCALAR_PROBE_INPUT_WORDS)}"
-    )
+    raise OracleError("SCALAR_PROBE_DATA_MISMATCH", f"dtcm copy {got} != {list(SCALAR_PROBE_INPUT_WORDS)}")
   if not trace["task_exit"]["clean"]:
     raise OracleError("SCALAR_PROBE_EXIT_DIRTY", json.dumps(trace["task_exit"], sort_keys=True))
   helpers = (trace["scalar_helpers"] or {}).get("helpers") or []
@@ -735,19 +757,14 @@ def _run_scalar_helper_probe(stage: Path) -> dict[str, Any] | None:
     "csr_names": csr_used,
     "l2_out_hex": l2_out.hex(),
     "dtcm_copy_words": [f"0x{w:08x}" for w in got],
-    "wait_park_witness": {
-      "direct": waits[0]["effect"],
-      "parked_then_resolved": waits[1]["effect"],
-    },
+    "wait_park_witness": {"direct": waits[0]["effect"], "parked_then_resolved": waits[1]["effect"]},
     "task_exit": trace["task_exit"],
     "abi_helper_kinds": sorted(abi.get("_helper_by_kind") or {}),
   }
 
 
 def build_capability_and_coverage(
-  selftest_evidence: dict[str, Any],
-  *,
-  extra_classes: list[dict[str, Any]] | None = None,
+  selftest_evidence: dict[str, Any], *, extra_classes: list[dict[str, Any]] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
   """Construct deterministic `oracle_capability.json` and `coverage_matrix.json` from real runs."""
   words = selftest_evidence["elf_word_evidence"]
@@ -765,10 +782,7 @@ def build_capability_and_coverage(
       "oracle_kind": "ISA_REF",
       "status": "READY",
       "g2_blocking": False,
-      "evidence_bits": [
-        words["rv32i.alu_wrap"]["actual_u32"],
-        words["rv32i.compare_shift"]["actual_u32"],
-      ],
+      "evidence_bits": [words["rv32i.alu_wrap"]["actual_u32"], words["rv32i.compare_shift"]["actual_u32"]],
     },
     {
       "class_id": "rv32m.mul_div_rem",
@@ -903,6 +917,8 @@ def build_capability_and_coverage(
     "rvv.bf16_narrow_rne_and_widen_fma": "BOTH",
     "vme.matrix_tile_state_ops": "BOTH",
     "rvv.fp32_vector_ieee_and_flags": "BOTH",
+    "rvv.unit_stride_memory": "BOTH",
+    "rvv.vsetivli_config": "ISA_REF",
     "vme.region_decl_fsm": "BIT_ORACLE",
   }
 
@@ -1048,13 +1064,14 @@ def build_capability_and_coverage(
           "status": "READY",
           "known_deviation": g["known_deviation"],
           "evidence_bit_count": len((vme_ev.get("class_bits") or {}).get(g["class_id"]) or []),
-          "owner": "C047",
+          "owner": g["owner"],
         }
         for g in G3_C047_CLASSES
       ],
     },
   }
   return capability_doc, coverage_doc
+
 
 def write_generated_oracle_artifacts(work_dir: Path | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
   evidence = run_scalar_selftest(work_dir=work_dir)
@@ -1065,9 +1082,7 @@ def write_generated_oracle_artifacts(work_dir: Path | None = None) -> tuple[dict
 
 
 def compare_retire_and_memory(
-  *,
-  oracle_trace: dict[str, Any],
-  dut_trace: dict[str, Any],
+  *, oracle_trace: dict[str, Any], dut_trace: dict[str, Any]
 ) -> list[dict[str, Any]]:
   """Bitwise comparison of DUT retire records and memory bytes against the independent oracle.
 
@@ -1207,6 +1222,8 @@ def compare_retire_and_memory(
         )
         break
   return diffs
+
+
 def _parse_int(val: Any) -> int:
   if isinstance(val, int) and not isinstance(val, bool):
     return val
@@ -1216,14 +1233,7 @@ def _parse_int(val: Any) -> int:
 
 
 def _check_numeric_vme_rvv(
-  t_id: str,
-  rdir: Path,
-  inp: dict[str, Any],
-  *,
-  run_id: str,
-  scenario_id: str,
-  phase: str,
-  t_scope: str,
+  t_id: str, rdir: Path, inp: dict[str, Any], *, run_id: str, scenario_id: str, phase: str, t_scope: str
 ) -> dict[str, Any]:
   """Evaluate C047 VME/RVV/VLE/region numeric cases purely from sealed integer models."""
   dut_out_path = rdir / "dut_output.json"
@@ -1524,14 +1534,7 @@ def check(
       "t_id": t_id,
       "t_verdict": "BLOCKED",
       "phase": phase,
-      "checker": [
-        {
-          "name": "C4",
-          "status": "BLOCKED",
-          "reason": status_note,
-          "evidence": req_class,
-        }
-      ],
+      "checker": [{"name": "C4", "status": "BLOCKED", "reason": status_note, "evidence": req_class}],
       "evidence": [],
       "t_scope": t_scope,
       "notes": status_note,
@@ -1545,13 +1548,7 @@ def check(
 
   if inp.get("mode") == "numeric_vme_rvv" or "numeric_cases" in inp:
     return _check_numeric_vme_rvv(
-      t_id,
-      rdir,
-      inp,
-      run_id=run_id,
-      scenario_id=scenario_id,
-      phase=phase,
-      t_scope=t_scope,
+      t_id, rdir, inp, run_id=run_id, scenario_id=scenario_id, phase=phase, t_scope=t_scope
     )
 
   if not dut_path.is_file():
@@ -1694,6 +1691,16 @@ def main() -> int:
   gen = sub.add_parser("generate")
   gen.add_argument("--work-dir", default="")
   chk = sub.add_parser("check")
+  w5 = sub.add_parser(
+    "w5", help="verify (and optionally regenerate) the C048 cn_w5_vme_kernel_smoke/v1 scenario pins"
+  )
+  w5.add_argument("--scenario", default=str(H / "verification/scenarios/w5_matmul_smoke.yaml"))
+  w5.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
+  w5rvv = sub.add_parser(
+    "w5rvv", help="verify (and optionally regenerate) the C049 cn_w5_rvv_kernel_smoke/v1 scenario pins"
+  )
+  w5rvv.add_argument("--scenario", default=str(H / "verification/scenarios/w5_rvv_smoke.yaml"))
+  w5rvv.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   chk.add_argument("--t-id", required=True)
   chk.add_argument("--run-dir", required=True)
   args = parser.parse_args()
@@ -1709,6 +1716,78 @@ def main() -> int:
           "g2_ready": cap["summary"]["g2_ready"],
           "ready_scalar_classes": cap["summary"]["ready_scalar_classes"],
           "c047_blocked": len(cap["summary"]["c047_blocked_classes"]),
+        },
+        indent=2,
+        sort_keys=True,
+      )
+    )
+    return 0
+
+  if args.cmd == "w5rvv":
+    # C049 / W5 RVV: the twelve cases' expected bytes/flags are GENERATED HERE by replaying
+    # the declared canonical equations through the sealed C047 bitwise oracles. The oracle is
+    # the expectation producer only -- it never grades a DUT and never reads RTL.
+    import rvv_kernel_scenarios as w5rvv_mod
+
+    scenario = Path(args.scenario)
+    if args.write:
+      report = w5rvv_mod.write_scenario_files(scenario)
+      print(json.dumps({"written": str(scenario), "cases": sorted(report["cases"])}, indent=2))
+      return 0
+    document = yaml.safe_load(scenario.read_text(encoding="utf-8"))
+    report = w5rvv_mod.check_scenario_pins(document)
+    cases = w5rvv_mod.load_cases(scenario)
+    print(
+      json.dumps(
+        {
+          "scenario": str(scenario),
+          "schema": document["schema"],
+          "cases": {
+            c.name: {
+              "kernel": c.kernel,
+              "output_sha256": report["cases"][c.name]["output_sha256"],
+              "rvv_flags_delta": c.rvv_flags_delta,
+              "witness": c.witness,
+            }
+            for c in cases
+          },
+        },
+        indent=2,
+        sort_keys=True,
+      )
+    )
+    return 0
+
+  if args.cmd == "w5":
+    # C048 / W5-03: expected bytes/flags for the eight VME kernel smoke cases are GENERATED
+    # HERE (design: "expected bytes 经 oracle_main 生成嵌进场景") by replaying the declared
+    # tensor equations through the sealed C047 bitwise instruction oracles. The oracle is the
+    # expectation producer only -- it never grades a DUT and never reads RTL.
+    import vme_kernel_scenarios as w5s
+
+    scenario = Path(args.scenario)
+    if args.write:
+      report = w5s.write_scenario_files(scenario)
+      print(json.dumps({"written": str(scenario), "cases": sorted(report["cases"])}, indent=2))
+      return 0
+    document = yaml.safe_load(scenario.read_text(encoding="utf-8"))
+    report = w5s.check_scenario_pins(document)
+    cases = w5s.load_cases(scenario)
+    print(
+      json.dumps(
+        {
+          "scenario": str(scenario),
+          "schema": document["schema"],
+          "cases": {
+            c.name: {
+              "kernel": c.kernel,
+              "output_sha256": report["cases"][c.name]["output_sha256"],
+              "vme_flags_delta": c.vme_flags_delta,
+              "rvv_flags_delta": c.rvv_flags_delta,
+              "vtfmm_steps": c.vtfmm_steps,
+            }
+            for c in cases
+          },
         },
         indent=2,
         sort_keys=True,

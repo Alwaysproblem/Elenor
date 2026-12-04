@@ -1,0 +1,162 @@
+schema: cn_binding/v1
+kernel: rope_tail
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target:
+  tensor_input_bytes: 2
+  accumulator_bytes: 4
+  tensor_output_bytes: 2
+  rvv_vlen: 128
+  context_count: 2
+patch_mask: []
+manifest_kernel:
+  kernel_id: K-RVV-ROPE-TAIL
+  kernel_version: 1
+  source_node: rope_tail_0
+  equation: Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))
+  ins:
+    - handle: x
+      external: X
+      shape: [5, 2]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+      actual_view: l1:0
+    - handle: b
+      external: B
+      shape: [5, 2]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+      actual_view: l1:1
+  outs:
+    - handle: y
+      external: Y
+      shape: [5, 2]
+      dtype: bf16
+      layout: contiguous
+      permission: w
+      alias: null
+      actual_view: l1:2
+  initial: { method: none }
+  scratch:
+    - { name: "l1:3", bytes: 256, bound_source: static_analysis }
+  clobber:
+    [
+      t0,
+      t1,
+      t2,
+      t3,
+      t4,
+      t5,
+      t6,
+      v4,
+      v5,
+      v6,
+      v7,
+      v8,
+      v9,
+      v12,
+      v13,
+      v16,
+      v17,
+      v20,
+      v21,
+      v24,
+      v25,
+    ]
+  events: { completion: rope_tail_0.done }
+  numeric_profile: w3_bf16_fp32_rod_v1
+  mode_table: none
+  region: { start: false, end: false, chains: [] }
+  patch_mask: []
+  launch_descriptors:
+    - {
+        index: 0,
+        direction: l2_to_frame,
+        handle: x,
+        bytes: 20,
+        slot_offset: 0,
+        frame_offset: 0,
+      }
+    - {
+        index: 1,
+        direction: l2_to_frame,
+        handle: b,
+        bytes: 20,
+        slot_offset: 0,
+        frame_offset: 1024,
+      }
+    - {
+        index: 2,
+        direction: frame_to_l2,
+        handle: y,
+        bytes: 20,
+        slot_offset: 0,
+        frame_offset: 2048,
+      }
+  helpers:
+    - name: mfe_submit
+      csr: nexus.mfe.submit
+      observable: Move 20 bytes for x via descriptor 0 (l2_to_frame).
+      barrier: volatile_asm_memory_clobber
+      params: { index: 0 }
+      resources: { stack_bytes: 0 }
+    - name: wait
+      csr: nexus.event.wait
+      observable: Wait for the terminal event of descriptor 0.
+      barrier: volatile_asm_memory_clobber
+      params: { index: 0 }
+      resources: { stack_bytes: 0 }
+    - name: mfe_submit
+      csr: nexus.mfe.submit
+      observable: Move 20 bytes for b via descriptor 1 (l2_to_frame).
+      barrier: volatile_asm_memory_clobber
+      params: { index: 1 }
+      resources: { stack_bytes: 0 }
+    - name: wait
+      csr: nexus.event.wait
+      observable: Wait for the terminal event of descriptor 1.
+      barrier: volatile_asm_memory_clobber
+      params: { index: 1 }
+      resources: { stack_bytes: 0 }
+    - name: signal_phase
+      csr: nexus.phase.signal
+      observable: Release Group input views after all input transfers complete.
+      barrier: volatile_asm_memory_clobber
+      params: { phase: 0 }
+      resources: { stack_bytes: 0 }
+    - name: mfe_submit
+      csr: nexus.mfe.submit
+      observable: Move 20 bytes for y via descriptor 2 (frame_to_l2).
+      barrier: volatile_asm_memory_clobber
+      params: { index: 2 }
+      resources: { stack_bytes: 0 }
+    - name: wait
+      csr: nexus.event.wait
+      observable: Wait for the terminal event of descriptor 2.
+      barrier: volatile_asm_memory_clobber
+      params: { index: 2 }
+      resources: { stack_bytes: 0 }
+    - name: signal_phase
+      csr: nexus.phase.signal
+      observable: Publish the output only after the store transfer completes.
+      barrier: volatile_asm_memory_clobber
+      params: { phase: 1 }
+      resources: { stack_bytes: 0 }
+    - name: task_ret
+      csr: nexus.task.ret
+      observable: Stop issue and retire this Task after draining.
+      barrier: volatile_asm_memory_clobber
+      params: { code: 0 }
+      resources: { stack_bytes: 0 }
+  table_source:
+    format: bf16_le_interleaved_cos_sin
+    origin:
+      "cn_w5_rope_table/v1: theta_j = 2*pi*j/8 rad, j=0..N-1; pi = decimal 3.14159265358979323846264338327950288419716939937510582097494459230781640628620899862803482534211706798;
+      cos/sin by exact-rational Taylor (terms added until |term|<2^-420 and k>4, quadrant fold at pi); one RNE
+      rounding Fraction->bf16; pure integer/Fraction math, no host libm; produced by hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py"
+    bytes_hex: 803f0000353f353f0000803f35bf353f80bf0000
+    sha256: 91ed9f242308433cc2338d97f69c242165ea277331320348abd81655bf6035cc

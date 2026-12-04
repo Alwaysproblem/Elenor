@@ -20,7 +20,6 @@ import argparse
 import ast
 import hashlib
 import json
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -66,6 +65,7 @@ REQUIRED_INPUTS = (
   # C011/C012 numeric + VME declaration ABI
   "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml",
   "hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json",
+  "hardware/coral_nexus/protocol/w3_vme_decl_carrier_v2.json",
   "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json",
   # C013 memory contract + envelope
   "hardware/coral_nexus/protocol/w4_memory.contract.yaml",
@@ -73,6 +73,9 @@ REQUIRED_INPUTS = (
   "hardware/coral_nexus/configs/w4_capacity_decisions.yaml",
   # C014 package contract + the G1v5 scalar-helper ABI its scalar block references
   "hardware/coral_nexus/protocol/w5_package.contract.yaml",
+  # Authorized C048 G1 reopen: the separately sealed tm=12 tail template tables
+  # (binding_manifest.mode_table.additional_refs of the contract above).
+  "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json",
   "hardware/coral_nexus/protocol/scalar_helper_abi_v1.json",
   # C015/C016 event, terminal-reset and trace contracts
   "hardware/coral_nexus/protocol/w6_event_facility.contract.yaml",
@@ -347,7 +350,8 @@ def seal(out: Path | None = None, *, bump: bool = False) -> dict[str, Any]:
   generated = {rel: _sha(REPO / rel) for rel in REQUIRED_GENERATED}
   protocol_seq = 1
   if out.is_file():
-    previous = json.loads(out.read_text())
+    previous_bytes = out.read_bytes()
+    previous = json.loads(previous_bytes)
     if previous.get("inputs") == inputs and previous.get("generated") == generated:
       return previous  # idempotent: identical content re-seals to the same record
     if not bump:
@@ -356,7 +360,12 @@ def seal(out: Path | None = None, *, bump: bool = False) -> dict[str, Any]:
       )
     protocol_seq = int(previous.get("protocol_seq", 1)) + 1
     archive = out.with_name(f"PROTOCOL_FREEZE.v{protocol_seq - 1}.json")
-    shutil.copy2(out, archive)
+    try:
+      with archive.open("xb") as stream:
+        stream.write(previous_bytes)
+    except FileExistsError as exc:
+      if archive.read_bytes() != previous_bytes:
+        raise gp.GenError([f"refusing to overwrite historical seal: {archive}"]) from exc
   body = _seal_body(inputs, generated, protocol_seq)
   out.parent.mkdir(parents=True, exist_ok=True)
   out.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n")

@@ -202,12 +202,20 @@ def test_program_service_vme_policy_transport_reader_and_fail_closed(compiled_te
     ProgramServiceError,
     TrustedVmeProgramSetup,
   )
-  from pipeline_validator.cosim.run import trusted_setup_for, trusted_vme_setup_for
+  from pipeline_validator.cosim.run import (
+    CosimInputError,
+    scalar_launch_setup_for,
+    trusted_setup_for,
+    trusted_vme_setup_for,
+  )
   from pipeline_validator.cosim.tile_port import BoundaryMessage
 
   pkg = _base_vme_pkg(compiled_text)
   loaded = load_text(encode(pkg), compiled_text=compiled_text, **TARGET())
   words = loaded.vme_policy.to_setup_words()
+  # A legal package is not permission to discard its per-kernel policy on a scalar-only backend.
+  with pytest.raises(CosimInputError, match="VME_POLICY_TRANSPORT_UNAVAILABLE"):
+    scalar_launch_setup_for(loaded)
 
   # 1. trusted_vme_setup_for fails closed without program_id on an unlinked package,
   #    and succeeds with explicit program_id or with a C038 linked_slot package.

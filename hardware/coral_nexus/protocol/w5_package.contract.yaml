@@ -289,6 +289,128 @@ binding_manifest:
       phases: "every value of helper_operand.signal_phase appears in exactly one signal_phase"
       task_ret: "exactly one task_ret entry carries code 0 (normal_retire_drain)"
       rule: "the helper name set alone is not sufficient; the sealed operands must cover the declared table"
+  # VME kernel class launch rules (authorized C048 G1 reopen). Applies only when the kernel's
+  # registration in supported_kernels carries launch_rule vme_frame; the C014-era registration
+  # K-VME-BF16-ACC predates real sealed images and keeps its original rules (backward compatible).
+  vme:
+    launch_rule: vme_frame
+    launch_descriptors: forbidden
+    linked_slot: forbidden
+    frame_base_register: a0
+    declaration_carrier:
+      ref: protocol/w3_vme_decl_carrier_v2.json
+      form: csrrwi_x0_immediate
+      rule: "the only supported declaration form is csrrwi rd=x0, named CSR, uimm; the uimm is 0 for REGION_START/REGION_END and the sealed chain id (5-bit domain) for CHAIN_FIRST/CHAIN_CONTINUE/CHAIN_FINAL. No bitfield and no reserved bits are decoded. Any other CSR access form to a declaration CSR is DECL_ACCESS_FORM."
+      written_by: kernel_native_entry
+      audited_by: build_disassembly
+    frame_layout: "the wrapped CompiledProgram's Arena layout allocates l1:<index> in ins-then-outs order. Each additional live Frame buffer must be named in scratch with its exact logical byte count and a static bound. Operands and scratch must occupy disjoint byte ranges for the duration of the native call."
+    transfers:
+      group_channel: "the Group moves HBM<->L2 only (the C038 model); it never writes a Frame"
+      trusted_metadata: "the wrapped CompiledProgram's tile.load/tile.store MFE descriptors are the sealed statement of WHAT must move between the L2 views and the Frame buffers"
+      native_mover: tensor_launch_agent
+      native_mover_capability:
+        required_for: native_entry
+        approval: "the approved C048 tensor launch agent"
+        runtime_check: "the launch fails closed before execution when the capability is absent"
+        static_evidence: "the build proves only the two fixed slots, the verified link layout, the policy pin and the sealed asm ranges; it never claims the mover ran or that a Frame was filled or drained"
+        rule: "a native_entry launch requires the tensor_launch_agent capability; a verified static package is not runtime proof of the Frame move"
+      rule: "At entry the input Frame views must already contain their bound bytes and the output Frame views must be writable. The mover publishes the output only after the kernel has committed its stores and after the drain, and it fails closed when the tensor_launch_agent capability is absent. A preloaded Frame proves leaf arithmetic, not native launch. A vme_frame entry cannot issue scalar mfe_submit/wait (HELPER_WRONG_CLASS)."
+    view_rule: "ins then outs name the control plane's l2 formals in order, one view per formal. handle is the role actual the transfer program binds (the l2 slot name, e.g. a/b/c) and must be in the role's read set for an in and the write set for an out; the external HBM object is bound by the sealed control plane's l2.bind action and by release.launch_bindings, and shape/dtype/permission equal the formal's; actual_view is local Frame placement only: l1:<index> dense over ins+outs. Every view matches exactly one whole-buffer native MFE move (no duplicate, extra, offset, stride or wrong-formal transfer), and a swap of two same-shaped operands is rejected because the handle-to-role-actual chain is compared by identity, not by shape"
+    policy_pin:
+      required_for_launch_rule: vme_frame
+      written_by: build
+      required_fields: [table_sha256, policy_sha256]
+      rule: "the build writes the sha256 of the sealed mode-table file the kernel's mode_table name resolves to and the sha256 of the compiled policy setup-word stream; the Loader recomputes both from the sealed inputs and refuses POLICY_PIN_MISMATCH. The pin sits inside binding_manifest, hence inside package_hash: a policy change is a new package, never a same-hash swap. Scalar and legacy unlinked vme entries carry no policy_pin"
+    slot_pin:
+      required_for_launch_rule: vme_frame
+      written_by: build
+      required_fields: [slot, program_id, freeze_sha256]
+      slot_program_id_from: binding_manifest.scalar.linked_slot.slot_program_id
+      rule: "the build writes the fixed placement INTO the sealed entry: slot is one of the frozen identities with the one contract mapping slot -> program_id (A -> 1, B -> 2; slot_program_id above), never a sidecar's own claim; entry/link_layout/image digest must equal this package's own image, and freeze_sha256 is the canonical sha256 of the shared slot_freeze.json with the trailing packages mapping excluded. A vme_frame seal/load requires the slot_freeze sidecar and re-verifies row-vs-package AND slot-vs-contract-mapping, so editing the sidecar and the package the same way cannot forge an identity; an unlinked vme entry with neither linked_slot nor slot_pin has no install path and is refused"
+    native_entry:
+      required_for_launch_rule: vme_frame
+      written_by: build
+      required_fields: [asm_ranges]
+      carrier_ref: protocol/w3_vme_decl_carrier_v2.json
+      range:
+        unit: bytes
+        origin: text
+        half_open: true
+        alignment: 4
+        ordered: true
+        overlap: reject
+      symbols:
+        begin_prefix: "__cn_asm_begin_"
+        end_prefix: "__cn_asm_end_"
+        numbering: "0..N-1 contiguous decimal suffixes; one begin/end pair per controlled asm block"
+        source: "the linked image's own .symtab, read back by the Loader from the shipped ELF"
+      rule: "the build derives the text-relative half-open instruction ranges from the linked image's own .symtab __cn_asm_begin_<n>/__cn_asm_end_<n> symbols and seals them; the Loader re-reads the same .symtab from the shipped image and refuses a NATIVE_ENTRY_MISMATCH. Ranges are ordered, non-overlapping, 4-byte aligned (no compressed instruction) and inside the executable text; a vset* inside a range is a protocol fault, so inter-block vset* sites stay outside every range. The declarations are audited in the actual disassembly: REGION_START after the legal seed-mode mset and before the declared seed, one CHAIN_FIRST at the first MAC, CHAIN_CONTINUE at every middle MAC, CHAIN_FINAL at the final MAC, the controlled drain after FINAL, REGION_END after the final output store, and task_ret after END (END is never consumed as a return). A missing, extra or re-ordered declaration is a NATIVE_ENTRY_MISMATCH."
+    reject: [VME_VIEWS_MISMATCH, POLICY_PIN_MISMATCH, SLOT_PIN_MISMATCH, NATIVE_ENTRY_MISMATCH]
+  # RVV kernel class launch rules (authorized C049 G1 reopen). Applies only when the kernel's
+  # registration in supported_kernels carries launch_rule rvv_frame. An RVV kernel computes with
+  # the vector unit only: BF16 tensor views, no VME region, no mode table, no VME policy, no
+  # native asm ranges and no tensor_launch_agent. Its data movement is the SCALAR helper route
+  # unchanged: the kernel issues mfe_submit/wait per its sealed launch descriptors, signals
+  # INPUT_RELEASED, computes, moves the output back, signals OUTPUT_READY and retires.
+  rvv:
+    launch_rule: rvv_frame
+    shares_scalar_rules:
+      [launch_descriptors, linked_slot, helper_operand, wait_events, helpers_exact]
+    rule: "an rvv_frame entry reuses binding_manifest.scalar's launch_descriptors, linked_slot, helper_operand, wait_events and helpers_exact tables VERBATIM (same fields, same coverage rules, same slot identities); this block adds only what is RVV-specific. An rvv_frame entry MUST NOT carry policy_pin, slot_pin or native_entry"
+    mode_table: "none"
+    initial_method: "none"
+    region: { start: false, end: false, chains_empty: true }
+    view_dtypes: [bf16]
+    handles: { ins_one: [x], ins_two: [x, b], outs: [y] }
+    window_bytes:
+      on: "an ins view of an rvv entry (optional, rvv only)"
+      rule: "an explicit pin of the L2-side byte window a view's move spans: when present it EQUALS the view's logical extent 2*prod(shape) exactly (no pads travel with the package; tail pads beyond the logical tensor are scenario/HBM-side only, pinned by the oracle scenario, never by a sealed window). A load descriptor moves exactly window_bytes (the logical extent when absent) with slot_offset 0; a store descriptor moves exactly the logical extent. The sealed shape stays LOGICAL"
+    equations:
+      add: "Y[i] = narrow_rne(X[i] + B[i])"
+      relu: "Y[i] = narrow_rne(maxNum(X[i], +0.0))"
+      pow: "Y[i] = narrow_rne(X[i] * X[i])"
+      reduce_sum: "Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))"
+      rope: "Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))"
+      packing: "Y[c,i] = narrow_rne(widen(X[i,c]))"
+    equation_rule: "the sealed equation must EQUAL the canonical string of the kernel's family byte for byte (one string for full and _tail alike: shapes live in the views, never in the equation); any other string is EQUATION_MISMATCH. Operand letters bind X=ins[0], B=ins[1], Y=outs[0]"
+    equation_tokens:
+      narrow_rne: "operands widen exactly to FP32, every arithmetic operation rounds RNE in FP32, one final RNE narrow to BF16; no fusion"
+      maxNum: "IEEE maxNum selection (vfmax semantics): a selection, never arithmetic"
+      foldl: "left fold over ascending index order, seeded +0.0, one fadd_rne per step"
+      widen: "exact BF16->FP32 widening: packing is a bit-exact transpose"
+    signatures:
+      add: { ins: [[N], [N]], outs: [[N]] }
+      relu: { ins: [[N]], outs: [[N]] }
+      pow: { ins: [[N]], outs: [[N]] }
+      reduce_sum: { ins: [[N]], outs: [[1]] }
+      rope: { ins: [[N, 2], [N, 2]], outs: [[N, 2]] }
+      packing: { ins: [[N, 2]], outs: [[2, N]] }
+    signature_rule: "ins then outs must match the family signature exactly; N binds across every view of the entry (N >= 1); handles are exactly x (one in) or x, b (two ins) and y; actual_view is l1:<index> dense over ins+outs"
+    table_source:
+      required_for_family: [rope]
+      required_fields: [format, origin, bytes_hex, sha256]
+      format: bf16_le_interleaved_cos_sin
+      rule: "rope only, forbidden on every other family: bytes_hex is the canonical little-endian BF16 interleaved cos/sin table (N*4 bytes for the [N,2] second input; the _tail table is its own first-rows prefix with its own digest), sha256 is over the DECODED bytes. Seal and load recompute the digest, require the byte count to equal 2 * elements of ins[1] and require the pinned operand to be the b view; the canonical bytes themselves come from the pinned oracle source named by origin, never from this contract"
+    scratch_rule: "an rvv entry's scratch rows name the control-plane Arena scratch buffers that follow the operand buffers (l1:<k>, ...): bytes must equal the Arena logical bytes, and the scratch ranges are contiguous, disjoint from and placed after every operand range of the Frame"
+    instruction_coverage:
+      required_for_launch_rule: rvv_frame
+      written_by: build
+      required_fields: [table_sha256, instruction_count]
+      table_path: verification/oracle/oracle_capability.json
+      rule: "the build decodes the linked executable text and pins table_sha256, the sha256 of canonical JSON of the pinned table's {schema, classes} (the replayable class mapping ONLY: provenance fields stay outside the pin, so a seal can never feed its own authority), plus the exact decoded instruction count. The Loader re-decodes the shipped image's executable text with the shared decoder and the current table, refusing COVERAGE_TABLE_MISMATCH (stale authority), COVERAGE_COUNT_MISMATCH (text drifted), INSTRUCTION_NOT_COVERED (a form whose class is not READY, or UNKNOWN/NONE) and HELPER_CARRIER_FORM (a helper CSR outside the two ABI forms or an out-of-domain operand); a missing decoder module fails closed"
+    reject:
+      [
+        RVV_VIEWS_MISMATCH,
+        RVV_LAUNCH_MISMATCH,
+        EQUATION_MISMATCH,
+        RVV_SIGNATURE_MISMATCH,
+        TABLE_SOURCE_DIGEST,
+        TABLE_SOURCE_SHAPE,
+        COVERAGE_TABLE_MISMATCH,
+        COVERAGE_COUNT_MISMATCH,
+        INSTRUCTION_NOT_COVERED,
+        HELPER_CARRIER_FORM,
+      ]
   initial:
     methods: [vtzero, vtmv, tile_load]
     rule: "a FIRST chain with no seed is rejected; relying on undeclared mt residue is rejected"
@@ -308,9 +430,28 @@ binding_manifest:
     rule: "region and chain declarations are referenced by ABI kind; START/END positions and FIRST/CONTINUE/FINAL are declared per region"
   mode_table:
     ref: protocol/w3_vme_mode_tables_v1.json
+    # Authorized C048 G1 reopen: separately sealed per-template tables (the C048 tm=12 tail
+    # template) live here; the C012 file above stays byte-identical. The effective table set is
+    # the UNION of ref and additional_refs, loaded by contract path, never a second hardcoded
+    # location; a table name present in neither file is MODE_TABLE_UNKNOWN.
+    additional_refs:
+      - protocol/w5_c048_mode_tables_v1.json
     rule: "the table must be one the mode-table checker accepts and must belong to the same kernel; a table the sealed profile does not list is rejected. A scalar-class kernel names the literal 'none' and has no table"
   required_kernel_families:
-    [matmul, gather, scatter, softmax, norm, reduce_sum, pow, add, recurrence]
+    [
+      matmul,
+      gather,
+      scatter,
+      softmax,
+      norm,
+      reduce_sum,
+      pow,
+      add,
+      recurrence,
+      relu,
+      rope,
+      packing,
+    ]
   supported_kernels:
     - { id: K-VME-BF16-ACC, version: 1, family: matmul, class: vme, mode_table: reference }
     - { id: K-SCALAR-ADD7, version: 1, family: scalar, class: scalar }
@@ -319,7 +460,147 @@ binding_manifest:
     - { id: K-SCALAR-FLAGSCLR, version: 1, family: scalar, class: scalar }
     - { id: K-SCALAR-REDIRECT, version: 1, family: scalar, class: scalar }
     - { id: K-SCALAR-ISA, version: 1, family: scalar, class: scalar }
-  note: "only the kernels listed in supported_kernels are registered by THIS card; K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, and the rest of the families are required by the plan and are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules, scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
+    # Authorized C048 G1 reopen: the four C048 tensor families, one full kernel and one _tail
+    # kernel each. A full kernel runs the frozen C012 reference table; every _tail kernel runs the
+    # separately sealed C048 tm=12 template (protocol/w5_c048_mode_tables_v1.json), never a copy of
+    # the reference rows. launch_rule vme_frame binds an entry to binding_manifest.vme below; the
+    # registrations above carry no launch_rule and keep their original rules (backward compatible).
+    - {
+        id: K-MATMUL-KBLOCK,
+        version: 1,
+        family: matmul_kblock,
+        class: vme,
+        mode_table: reference,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-MATMUL-KBLOCK-TAIL,
+        version: 1,
+        family: matmul_kblock,
+        class: vme,
+        mode_table: c048_tm12,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-CONV-IM2COL,
+        version: 1,
+        family: conv_im2col,
+        class: vme,
+        mode_table: reference,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-CONV-IM2COL-TAIL,
+        version: 1,
+        family: conv_im2col,
+        class: vme,
+        mode_table: c048_tm12,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-QK-TRANSPOSE,
+        version: 1,
+        family: qk_transpose,
+        class: vme,
+        mode_table: reference,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-QK-TRANSPOSE-TAIL,
+        version: 1,
+        family: qk_transpose,
+        class: vme,
+        mode_table: c048_tm12,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-AV-PRODUCT,
+        version: 1,
+        family: av_product,
+        class: vme,
+        mode_table: reference,
+        launch_rule: vme_frame,
+      }
+    - {
+        id: K-AV-PRODUCT-TAIL,
+        version: 1,
+        family: av_product,
+        class: vme,
+        mode_table: c048_tm12,
+        launch_rule: vme_frame,
+      }
+    # Authorized C049 G1 reopen: the six RVV families, one full kernel and one _tail kernel each.
+    # class rvv binds each entry to binding_manifest.rvv (launch_rule rvv_frame): BF16 tensor
+    # views, scalar-helper data movement, the canonical equation, no mode table, no VME region.
+    - { id: K-RVV-ADD, version: 1, family: add, class: rvv, mode_table: none, launch_rule: rvv_frame }
+    - {
+        id: K-RVV-ADD-TAIL,
+        version: 1,
+        family: add,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - { id: K-RVV-RELU, version: 1, family: relu, class: rvv, mode_table: none, launch_rule: rvv_frame }
+    - {
+        id: K-RVV-RELU-TAIL,
+        version: 1,
+        family: relu,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - { id: K-RVV-POW, version: 1, family: pow, class: rvv, mode_table: none, launch_rule: rvv_frame }
+    - {
+        id: K-RVV-POW-TAIL,
+        version: 1,
+        family: pow,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-REDUCE-SUM,
+        version: 1,
+        family: reduce_sum,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-REDUCE-SUM-TAIL,
+        version: 1,
+        family: reduce_sum,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - { id: K-RVV-ROPE, version: 1, family: rope, class: rvv, mode_table: none, launch_rule: rvv_frame }
+    - {
+        id: K-RVV-ROPE-TAIL,
+        version: 1,
+        family: rope,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-PACKING,
+        version: 1,
+        family: packing,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-PACKING-TAIL,
+        version: 1,
+        family: packing,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+  note: "only the kernels listed in supported_kernels are registered: K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, the eight K-MATMUL-KBLOCK/K-CONV-IM2COL/K-QK-TRANSPOSE/K-AV-PRODUCT entries (full and _tail) by the authorized C048 G1 reopen, the twelve K-RVV-* entries (full and _tail) by the authorized C049 G1 reopen, and the remaining plan families are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules (launch_rule vme_frame additionally binds binding_manifest.vme), rvv entries follow binding_manifest.rvv (launch_rule rvv_frame), scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
 
 # ---------------------------------------------------------------------------
 # 6. Helpers. Each helper has observable semantics, a compiler-reordering barrier, parameter access and

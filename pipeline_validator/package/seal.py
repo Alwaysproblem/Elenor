@@ -11,6 +11,8 @@ over itself. Two rules make the seal more than a checksum:
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import struct
 from collections.abc import Mapping
 from itertools import pairwise
@@ -18,9 +20,15 @@ from typing import Any
 
 from ..compiled_program import parse_compiled_program
 from ..config import HardwareConfig, SimConfig
-from ..execution_ir import ExecTileGroupTask, ExecTileOp, GlobalBinding, launch_descriptors
+from ..execution_ir import (
+  ExecTileGroupTask,
+  ExecTileOp,
+  ExecTileRoleBinding,
+  GlobalBinding,
+  launch_descriptors,
+)
 from ..loader import load_program
-from .binding_ir import PackageError, canonical, contract, validate
+from .binding_ir import H, PackageError, canonical, contract, kernel_registration, validate
 from .slot_freeze import check_measurements
 
 
@@ -94,6 +102,113 @@ def _check_scalar_launch(kernel: dict, entry: Any) -> None:
     raise error
 
 
+def check_vme_launch(
+  kernel: dict, task: Any, *, code: str = "VME_VIEWS_MISMATCH"
+) -> ExecTileRoleBinding:
+  """Match every whole-buffer native operand to exactly one verified direct MFE move."""
+  error = PackageError(code, "$.binding_manifest.kernels")
+  if not isinstance(task, ExecTileGroupTask) or len(task.role_bindings) != 1:
+    raise error
+  role = next(iter(task.role_bindings.values()))
+  tile = role.tile_program
+  views = (*kernel["ins"], *kernel["outs"])
+  formals = [(i, formal) for i, formal in enumerate(tile.formals) if formal.space == "l2"]
+  if len(formals) != len(views) or len(role.actuals) != len(views):
+    raise error
+
+  if tile.layout is None:
+    raise error
+  frames = {row.buffer_id: row for row in tile.layout.buffer_layouts}
+  declared = {view["actual_view"] for view in views}
+  for scratch in kernel["scratch"]:
+    name = scratch["name"]
+    if name in declared or name not in frames or frames[name].logical_bytes != scratch["bytes"]:
+      raise error
+    declared.add(name)
+  if declared != frames.keys():
+    raise error
+  ranges = sorted((r.arena_offset, r.arena_offset + r.logical_bytes) for r in frames.values())
+  if any(end > start for (_, end), (start, _) in pairwise(ranges)):
+    raise error
+
+  pending = {}
+  for i, ((ordinal, formal), handle, view) in enumerate(zip(formals, role.actuals, views, strict=True)):
+    is_input = i < len(kernel["ins"])
+    if (
+      view["handle"] != handle
+      or view["actual_view"] != f"l1:{i}"
+      or tuple(view["shape"]) != formal.dims
+      or view["dtype"] != formal.dtype
+      or view["permission"] != ("r" if is_input else "w")
+      or (handle in role.read_actuals) != is_input
+      or (handle in role.write_actuals) == is_input
+    ):
+      raise error
+    pending[f"formal:{ordinal}"] = (view["actual_view"], formal, "load" if is_input else "store")
+
+  for inst in tile.insts:
+    if inst.op is not ExecTileOp.LAUNCH_MFE:
+      continue
+    desc = tile.descriptors[inst.args[0]]
+    move = desc.transfer
+    if move is None or desc.op not in ("load", "store"):
+      raise error
+    external, local = (move.src, move.dst) if desc.op == "load" else (move.dst, move.src)
+    expected = pending.pop(external.base, None)
+    if expected is None:
+      raise error
+    local_base, formal, op = expected
+    if (external.space, local.space, local.base, desc.op) != ("l2", "l1", local_base, op):
+      raise error
+    for endpoint in (external, local):
+      if (
+        endpoint.dtype != formal.dtype
+        or endpoint.dims != formal.dims
+        or endpoint.backing_dims != formal.dims
+        or any(endpoint.offsets)
+        or any(s != 1 for s in endpoint.strides)
+        or endpoint.task_dim is not None
+        or move.bytes != endpoint.bytes
+      ):
+        raise error
+  if pending:
+    raise error
+  return role
+
+
+def _check_rvv_launch(kernel: dict, task: Any) -> None:
+  """An rvv_frame entry's sealed launch table is exactly what the verified control plane's own
+  direct moves derive, and its scratch rows are the Arena scratch buffers placed contiguously
+  after the operand buffers (binding_manifest.rvv, the C049 control-plane half)."""
+  role = check_vme_launch(kernel, task, code="RVV_VIEWS_MISMATCH")
+  error = PackageError("RVV_LAUNCH_MISMATCH", "$.binding_manifest.launch_descriptors")
+  try:
+    observed = launch_descriptors(role)
+  except ValueError as exc:
+    raise error from exc
+  if observed != kernel["launch_descriptors"]:
+    raise error
+  # check_vme_launch above already refused a task without a Frame layout.
+  layout = role.tile_program.layout
+  assert layout is not None
+  frames = {row.buffer_id: row for row in layout.buffer_layouts}
+  cursor = max(
+    frames[view["actual_view"]].arena_offset + frames[view["actual_view"]].logical_bytes
+    for view in (*kernel["ins"], *kernel["outs"])
+  )
+  for row in sorted(
+    (frames[item["name"]] for item in kernel["scratch"]), key=lambda item: item.arena_offset
+  ):
+    stripe_round = row.stripe_bytes * row.banks
+    if row.arena_offset != (cursor + stripe_round - 1) // stripe_round * stripe_round:
+      raise PackageError(
+        "RVV_VIEWS_MISMATCH",
+        "$.binding_manifest.kernels",
+        f"scratch buffer {row.buffer_id!r} must sit contiguously after the operand Frame range",
+      )
+    cursor = row.arena_offset + row.logical_bytes
+
+
 def verify_control_plane(
   package: dict[str, Any],
   compiled_text: str,
@@ -123,9 +238,18 @@ def verify_control_plane(
     load_program(program, hw, sim, actual_bindings=actual_bindings)
   except (ValueError, TypeError) as exc:
     raise PackageError("CONTROL_PLANE_REJECTED", "$.control_plane", str(exc)) from exc
+  vme_launch_rule = contract()["binding_manifest"]["vme"]["launch_rule"]
   for kernel in package["binding_manifest"]["kernels"]:
-    if "linked_slot" in kernel:
+    registration = kernel_registration(str(kernel.get("kernel_id", "")))
+    kclass = (registration or {}).get("class", "vme")
+    if kclass == "scalar":
       _check_scalar_launch(kernel, program.entry)
+      continue
+    if kclass == "rvv":
+      _check_rvv_launch(kernel, program.entry)
+      continue
+    if (registration or {}).get("launch_rule") == vme_launch_rule:
+      check_vme_launch(kernel, program.entry)
   cp = package["control_plane"]
   actual = {
     "schema_version": program.schema_version,
@@ -240,6 +364,235 @@ def _elf_layout(image_bytes: bytes) -> dict[str, int | None]:
     "data_filesz": sum(f for _v, f, _m in data),
     "data_memsz": sum(m for _v, _f, m in data),
   }
+
+
+_SHT_SYMTAB = 2
+_ASM_BEGIN = re.compile(r"^__cn_asm_begin_(\d+)$")
+_ASM_END = re.compile(r"^__cn_asm_end_(\d+)$")
+
+
+def _elf_symbols(
+  image_bytes: bytes,
+) -> tuple[dict[str, dict[str, int]], list[dict[str, int]]]:
+  """Every symbol of a 32-bit LE ELF's SHT_SYMTAB (name -> value/size/section index), plus its
+  section table (index-aligned; fields name/type/flags/addr/offset/size)."""
+  if len(image_bytes) < 52 or image_bytes[:4] != b"\x7fELF" or image_bytes[4] != 1 or image_bytes[5] != 1:
+    raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "the native entry needs a 32-bit LE ELF")
+  shoff = struct.unpack_from("<I", image_bytes, 32)[0]
+  shentsize, shnum = struct.unpack_from("<HH", image_bytes, 46)
+  if shentsize < 40 or shoff + shnum * shentsize > len(image_bytes):
+    raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "section header table is outside the file")
+  sections = []
+  for index in range(shnum):
+    base = shoff + index * shentsize
+    name, kind, flags, addr, offset, size, link, _info, _align, entsize = struct.unpack_from(
+      "<IIIIIIIIII", image_bytes, base
+    )
+    sections.append(
+      {
+        "name": name,
+        "type": kind,
+        "flags": flags,
+        "addr": addr,
+        "offset": offset,
+        "size": size,
+        "link": link,
+        "entsize": entsize,
+      }
+    )
+  symtabs = [s for s in sections if s["type"] == _SHT_SYMTAB]
+  if len(symtabs) != 1:
+    raise PackageError(
+      "NATIVE_ENTRY_MISMATCH", "$.image", "the shipped ELF must carry exactly one SHT_SYMTAB"
+    )
+  table = symtabs[0]
+  if table["link"] >= len(sections):
+    raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "symtab strtab link is out of range")
+  strtab = sections[table["link"]]
+  if strtab["offset"] + strtab["size"] > len(image_bytes):
+    raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "strtab is outside the file")
+  strings = image_bytes[strtab["offset"] : strtab["offset"] + strtab["size"]]
+  entsize = table["entsize"] or 16
+  if entsize < 16 or table["offset"] + table["size"] > len(image_bytes):
+    raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "symtab is outside the file")
+  symbols: dict[str, dict[str, int]] = {}
+  for offset in range(table["offset"], table["offset"] + table["size"], entsize):
+    st_name, st_value, st_size, _info, _other, st_shndx = struct.unpack_from("<IIIBBH", image_bytes, offset)
+    if st_name == 0 or st_name >= len(strings):
+      continue
+    end = strings.find(b"\x00", st_name)
+    if end < 0:
+      raise PackageError("NATIVE_ENTRY_MISMATCH", "$.image", "unterminated symbol name")
+    name = strings[st_name:end].decode("ascii", "strict")
+    symbols[name] = {"value": st_value, "size": st_size, "shndx": st_shndx}
+  return symbols, sections
+
+
+_SHF_EXECINSTR = 0x4
+_SHT_NOBITS = 8
+
+
+def _section_is_exec_backed(
+  section: dict[str, int], text_base: int, text_filesz: int, text_offset: int
+) -> bool:
+  """A marker must be DEFINED in a real executable section that the executable PT_LOAD backs:
+  executable, PROGBITS (not NOBITS), inside the segment's memory range and its file range."""
+  if section["type"] == _SHT_NOBITS or not section["flags"] & _SHF_EXECINSTR:
+    return False
+  if section["size"] == 0:
+    return False
+  if section["addr"] < text_base or section["addr"] + section["size"] > text_base + text_filesz:
+    return False
+  return (
+    section["offset"] >= text_offset
+    and section["offset"] + section["size"] <= text_offset + text_filesz
+  )
+
+
+def verify_native_entry(package: dict[str, Any], image_bytes: bytes) -> None:
+  """The sealed ``native_entry.asm_ranges`` must be exactly what the shipped ELF's OWN
+  ``__cn_asm_begin_<n>``/``__cn_asm_end_<n>`` symbols say, relative to this image's text base.
+
+  The ranges are not a manifest claim the Loader trusts: a re-linked or edited image whose asm-block
+  symbols moved (or vanished) is refused, even when its bytes hash was recomputed, because the block
+  classification the runtime uses for ``vset*`` legality comes from these addresses.
+  """
+  entries = [
+    (index, kernel)
+    for index, kernel in enumerate(package["binding_manifest"]["kernels"])
+    if "native_entry" in kernel
+  ]
+  if not entries:
+    return
+  symbols, sections = _elf_symbols(image_bytes)
+  elf = _elf_layout(image_bytes)
+  text_base = int(elf["text_base"] or 0)
+  text_offset = int(elf["text_offset"] or 0)
+  text_filesz = int(elf["text_bytes"] or 0)
+  begins: dict[int, dict[str, int]] = {}
+  ends: dict[int, dict[str, int]] = {}
+  for name, symbol in symbols.items():
+    match = _ASM_BEGIN.match(name)
+    if match:
+      begins[int(match.group(1))] = symbol
+      continue
+    match = _ASM_END.match(name)
+    if match:
+      ends[int(match.group(1))] = symbol
+  if sorted(begins) != list(range(len(begins))) or sorted(ends) != list(range(len(ends))):
+    raise PackageError(
+      "NATIVE_ENTRY_MISMATCH",
+      "$.binding_manifest.kernels[0].native_entry.asm_ranges",
+      "asm-block symbols are numbered 0..N-1 contiguously",
+    )
+  if not begins or set(begins) != set(ends):
+    raise PackageError(
+      "NATIVE_ENTRY_MISMATCH",
+      "$.binding_manifest.kernels[0].native_entry.asm_ranges",
+      "each controlled block has one begin and one end symbol",
+    )
+  base = package["image"]["link_layout"]["text_base"]
+  text_bytes = package["image"]["text_bytes"]
+  measured = []
+  for index in range(len(begins)):
+    for prefix, symbol in (("__cn_asm_begin_", begins[index]), ("__cn_asm_end_", ends[index])):
+      shndx = symbol["shndx"]
+      section = sections[shndx] if 0 < shndx < len(sections) else None
+      if section is None or not _section_is_exec_backed(
+        section, text_base, text_filesz, text_offset
+      ):
+        raise PackageError(
+          "NATIVE_ENTRY_MISMATCH",
+          f"$.binding_manifest.kernels[0].native_entry.asm_ranges[{index}]",
+          f"{prefix}{index} is not defined in a section backed by the executable PT_LOAD "
+          f"(st_shndx={shndx})",
+        )
+    begin, end = begins[index]["value"] - base, ends[index]["value"] - base
+    if not 0 <= begin < end <= text_bytes:
+      raise PackageError(
+        "NATIVE_ENTRY_MISMATCH",
+        f"$.binding_manifest.kernels[0].native_entry.asm_ranges[{index}]",
+        f"symbols give [{begin}, {end}) outside this image's [{0}, {text_bytes}) text",
+      )
+    measured.append([begin, end])
+  for index, entry in entries:
+    sealed = [list(item) for item in entry["native_entry"]["asm_ranges"]]
+    if measured != sealed:
+      raise PackageError(
+        "NATIVE_ENTRY_MISMATCH",
+        f"$.binding_manifest.kernels[{index}].native_entry.asm_ranges",
+        f"sealed {sealed}, the shipped ELF's symbols give {measured}",
+      )
+
+def coverage_table_projection(table: Mapping[str, Any]) -> bytes:
+  """The canonical byte form of a class table's REPLAYABLE core: {schema, classes} only. Every
+  provenance field (pinned_sources, summary, card, scope) stays outside the pin, so a package
+  seal can never feed its own coverage authority (the C049 acyclicity rule)."""
+  return json.dumps(
+    {"schema": table.get("schema"), "classes": table.get("classes")},
+    sort_keys=True,
+    separators=(",", ":"),
+    allow_nan=False,
+  ).encode()
+
+
+def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
+  """binding_manifest.rvv.instruction_coverage (C049), load half: the shipped executable text is
+  re-decoded with the pinned class-table projection. A stale authority, a drifted text, an
+  uncovered form or an illegal helper carrier form each refuses the load by name; a missing
+  shared decoder module fails closed."""
+  rvv = [
+    (index, kernel)
+    for index, kernel in enumerate(package["binding_manifest"]["kernels"])
+    if (kernel_registration(str(kernel.get("kernel_id", ""))) or {}).get("class") == "rvv"
+  ]
+  if not rvv:
+    return
+  spec = contract()["binding_manifest"]["rvv"]["instruction_coverage"]
+  path = H / spec["table_path"]
+  try:
+    raw = path.read_bytes()
+  except OSError as exc:
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), str(exc)) from exc
+  try:
+    table = json.loads(raw)
+  except json.JSONDecodeError as exc:
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), str(exc)) from exc
+  digest = hashlib.sha256(coverage_table_projection(table)).hexdigest()
+  try:
+    from .instruction_coverage import (
+      InstructionCoverageError,
+      coverage_report,
+      verify_helper_sequence,
+    )
+  except ImportError as exc:
+    raise PackageError(
+      "COVERAGE_MODULE_MISSING", "$.binding_manifest.kernels", "the shared decoder module is absent"
+    ) from exc
+  layout = _elf_layout(image_bytes)
+  text_offset, text_len = layout["text_offset"], layout["text_bytes"]
+  assert isinstance(text_offset, int) and isinstance(text_len, int)
+  text = image_bytes[text_offset : text_offset + text_len]
+  for index, kernel in rvv:
+    pin = kernel["instruction_coverage"]
+    ppath = f"$.binding_manifest.kernels[{index}].instruction_coverage"
+    if pin["table_sha256"] != digest:
+      raise PackageError(
+        "COVERAGE_TABLE_MISMATCH", f"{ppath}.table_sha256", "the pinned class table is not the tree's table"
+      )
+    try:
+      report = coverage_report(text, table)
+      # The ACTUAL helper sequence (csr + operand + order) must be the sealed one: a real image
+      # that issues the right count of helpers for the wrong descriptor index is refused here.
+      verify_helper_sequence(report, kernel["helpers"])
+    except InstructionCoverageError as exc:
+      raise PackageError(exc.code, "$.image.text", str(exc)) from exc
+    if report["instruction_count"] != pin["instruction_count"]:
+      raise PackageError(
+        "COVERAGE_COUNT_MISMATCH",
+        f"{ppath}.instruction_count",
+        f"{pin['instruction_count']} pinned, {report['instruction_count']} decoded",
+      )
 
 
 def verify_image(package: dict[str, Any], image_bytes: bytes) -> memoryview:

@@ -1,14 +1,15 @@
 --- a/lsu_mslot.sv
 +++ b/lsu_mslot.sv
-@@ -609,9 +609,8 @@
+@@ -784,10 +784,9 @@
        // Scalar launch eligibility: the oldest SPM record that may launch
        // (launch gate, no older queued fence). It still waits behind an older
-       // bank record and behind a port owned by the second requester.
+       // bank record and behind a port owned by another requester.
 -      sl_elig[c] = issue_enable_i && (o_reg_spm[c] != NONE)
 -                   && !fence_blocks(c, o_reg_spm[c]);
--      bp_idx[c] = (sl_elig[c] && (b_act[c] == NONE) && !spm_own[c]) ? o_reg_spm[c] : NONE;
 +      sl_elig[c] = (o_reg_spm[c] != NONE);
-+      bp_idx[c] = (sl_elig[c] && !spm_own[c]) ? o_reg_spm[c] : NONE;
-       // Port arbitration on a free port only: per-Context round robin
-       // between the eligible scalar launch and a presented second-requester
-       // access. spm_own holds a port that already accepted one of them.
+       port_free = (b_act[c] == NONE) && !spm_own[c] && !vec_own[c];
+-      bp_idx[c] = (sl_elig[c] && port_free) ? o_reg_spm[c] : NONE;
++      bp_idx[c] = (sl_elig[c] && !spm_own[c] && !vec_own[c]) ? o_reg_spm[c] : NONE;
+       cand_sl = (bp_idx[c] != NONE);
+       cand_spm = port_free && spm_req_i[c].valid;
+       vec_elig[c] = issue_enable_i && (v_state[c] == V_ACQ)

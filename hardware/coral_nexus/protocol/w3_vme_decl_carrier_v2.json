@@ -1,0 +1,122 @@
+{
+  "schema": "cn_vme_decl_carrier/v2",
+  "version": 2,
+  "status": "draft",
+  "supersedes": "w3_vme_decl_abi_v1.json#carrier",
+  "note": "Resolves ONLY the instruction form of the W3 region/chain declaration carrier. It does not assign a bitfield, a CSR address, or a new declaration kind: the five logical CSRs are the C017-allocated ones, and their addresses live in protocol/generated/cn_layout.json. The ABI file stays byte-identical; this file is the versioned carrier a consumer may implement.",
+  "authority": {
+    "kinds": {
+      "file": "protocol/w3_vme_decl_abi_v1.json",
+      "pointer": "declaration.kinds"
+    },
+    "csr_names": {
+      "file": "protocol/csr_name_map.yaml",
+      "needle": "nexus.mregion.start"
+    },
+    "csr_addresses": {
+      "file": "protocol/generated/cn_layout.json",
+      "rule": "the C017 allocator output; never typed in a kernel source or a package manifest"
+    },
+    "chain_id_register": {
+      "file": "hardware/coral_nexus/rtl/vme/vme_decl_front.sv",
+      "line": 68,
+      "needle": "input  logic [CONTEXT_COUNT-1:0][7:0]                      decl_wr_chain_id_i"
+    }
+  },
+  "carrier": {
+    "kind": "csrrwi_x0_immediate",
+    "instruction": "csrrwi",
+    "encoding": {
+      "opcode": "0x73",
+      "funct3": "0b101",
+      "rd": "x0",
+      "rd_field": "bits[11:7]",
+      "csr_field": "bits[31:20]",
+      "uimm_field": "bits[19:15]"
+    },
+    "rd_rule": "rd is exactly x0; a carrier write that returns a value is not a declaration",
+    "only_form": true,
+    "rejected_forms": [
+      "csrrw",
+      "csrrs",
+      "csrrc",
+      "csrrsi",
+      "csrrci",
+      "csrr",
+      "any store or load of the logical CSR"
+    ],
+    "reject_code": "DECL_ACCESS_FORM",
+    "operands": {
+      "REGION_START": {
+        "csr": "nexus.mregion.start",
+        "uimm": 0,
+        "meaning": "arm the pending START; consumed by the first tile-touching instruction of the same Context"
+      },
+      "REGION_END": {
+        "csr": "nexus.mregion.end",
+        "uimm": 0,
+        "meaning": "the separate END acceptance; it is not a task return and does not free the region"
+      },
+      "CHAIN_FIRST": {
+        "csr": "nexus.mregion.first",
+        "uimm": "chain_id",
+        "meaning": "open the sealed chain whose id is the uimm; every destination tile was explicitly seeded"
+      },
+      "CHAIN_CONTINUE": {
+        "csr": "nexus.mregion.continue",
+        "uimm": "chain_id",
+        "meaning": "one accumulate step of the open chain; no re-seed"
+      },
+      "CHAIN_FINAL": {
+        "csr": "nexus.mregion.final",
+        "uimm": "chain_id",
+        "meaning": "close the sealed chain; only the sealed drain whitelist follows; FINAL never frees the region"
+      }
+    },
+    "chain_id": {
+      "encoding_bits": 5,
+      "encoding_source": "csrrwi uimm is a 5-bit immediate (RISC-V Zicsr encoding)",
+      "domain": [0, 31],
+      "resolved_from": "the package's binding_manifest.region.chains[].id (a policy chain table id)",
+      "rule": "the uimm is the chain id itself, never a packed bitfield; a chain id outside [0, 31] cannot be expressed by this carrier and is refused at build time",
+      "reject_code": "DECL_OPERAND_OUT_OF_DOMAIN"
+    },
+    "other_operands": "REGION_START and REGION_END accept only uimm 0; any non-zero uimm is DECL_OPERAND_OUT_OF_DOMAIN",
+    "no_bitfield": true,
+    "no_reserved_bits": true
+  },
+  "native_entry": {
+    "declaration_sequence": [
+      "REGION_START after the legal seed-mode mset and before the explicit seed",
+      "seed (declared initial.method)",
+      "CHAIN_FIRST on the first MAC",
+      "CHAIN_CONTINUE on every middle MAC",
+      "CHAIN_FINAL on the last MAC",
+      "controlled drain",
+      "REGION_END after the final output store",
+      "task_ret (its own helper, not part of this carrier)"
+    ],
+    "asm_block_cost": "a vset* inside a sealed asm block is PFLT_VSET_INSIDE_ASM_BLOCK; inter-block vset* is legal and must be followed by an mset* restore preamble",
+    "asm_block_symbols": {
+      "begin_prefix": "__cn_asm_begin_",
+      "end_prefix": "__cn_asm_end_",
+      "numbering": "0..N-1 contiguous decimal suffixes, one begin/end pair per controlled block"
+    }
+  },
+  "faults": [
+    {
+      "code": "DECL_ACCESS_FORM",
+      "group": "F6",
+      "kind": "declaration",
+      "static": true,
+      "text": "a declaration CSR is accessed by a form other than csrrwi x0, csr, uimm"
+    },
+    {
+      "code": "DECL_OPERAND_OUT_OF_DOMAIN",
+      "group": "F6",
+      "kind": "declaration",
+      "static": true,
+      "text": "START/END carry a non-zero uimm, or a chain id is outside the 5-bit uimm domain"
+    }
+  ]
+}

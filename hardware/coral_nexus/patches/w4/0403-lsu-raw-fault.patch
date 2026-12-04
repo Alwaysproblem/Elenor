@@ -1,0 +1,21 @@
+--- a/hdl/chisel/src/coralnpu/scalar/Lsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Lsu.scala
+@@ -57,6 +57,9 @@
+     val active        = Output(Bool())
+     val storeComplete = Output(Valid(new OwnerTag(p)))
+     val pipelineFlush = Input(Bool())
++    // C048: the raw (pre-flush-suppression) new fault of the legacy engine. Arbitration
++    // in NexusScalarLsu must see it without a combinational path through pipelineFlush.
++    val faultRaw = Option.when(p.enableRvv)(Output(Valid(new LsuFaultInfo(p))))
+   })
+ }
+ 
+@@ -2131,6 +2134,8 @@
+   // Fault output to core: strictly single-cycle, never re-faults while isFaulted or isFlushing
+   io.fault.valid := fireNewFault
+   io.fault.bits  := slot.io.fault.bits
++  // C048: raw fault for arbitration; reported io.fault keeps upstream flush suppression.
++  io.faultRaw.foreach(_ := slot.io.fault)
+ 
+   // Immediate RS flush on initial fault or pipeline flush
+   rs.io.flush := io.pipelineFlush || fireNewFault

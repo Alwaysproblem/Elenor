@@ -40,9 +40,9 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import abi as cn_abi, wire
 from .tile_port import (
@@ -53,6 +53,9 @@ from .tile_port import (
   BoundaryMessage,
   ChannelCreditLedger,
 )
+
+if TYPE_CHECKING:
+  from .program_service import TrustedVmeProgramSetup
 
 # Beats on the wire carry exactly the message bytes: the only padding ever allowed is inside
 # the final 64-bit word of a non-word-multiple blob (the RTL consumes those bytes as blob
@@ -293,6 +296,7 @@ class RtlTileBackend:
     incomplete_out_dir: Path | None = None,
     channel_capacities: Mapping[str, int] | None = None,
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
+    vme_setups: Sequence[TrustedVmeProgramSetup] = (),
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
     gate_notify_consumer: bool = True,
     g2t_not_before: Callable[[BoundaryMessage], int] | None = None,
@@ -304,15 +308,57 @@ class RtlTileBackend:
     self._inject_abort_at_tick = inject_abort_at_tick
     self._stub_flags = stub_flags
     self._incomplete_out_dir = incomplete_out_dir
-    self._setups = tuple(setups)
+    self._vme_setups = tuple(vme_setups)
+    if self._vme_setups and setups:
+      raise cn_abi.CnAbiError(
+        "VME_SETUP_CONFLICT",
+        "pass either vme_setups (which derives the v2 setups) or legacy setups, not both",
+      )
+    if self._vme_setups:
+      # The DUT task snapshot carries program_id/version/epoch/slot_address but not the
+      # package hash. Two carriers that differ only by hash would both be legal v2 setups
+      # (the v2 table dedups on the full five-tuple) yet be indistinguishable at result
+      # decode; refuse that ambiguity here instead of silently letting the last one win.
+      observed = [
+        (s.program_id, s.version, s.program_epoch, s.slot_address) for s in self._vme_setups
+      ]
+      if len(set(observed)) != len(observed):
+        raise cn_abi.CnAbiError(
+          "VME_SETUP_AMBIGUOUS",
+          "two vme_setups share program_id/version/program_epoch/slot_address; "
+          "the DUT snapshot cannot disambiguate package_hash",
+        )
+      # The independent CN_VME_NATIVE carriers are bound to the SAME five-tuple that the v2
+      # trusted setup table already carries; the v2 projection is derived, never restated.
+      derived: list[cn_abi.TrustedProgramSetup] = []
+      for setup in self._vme_setups:
+        try:
+          derived.append(setup.to_c039_setup())
+        except (TypeError, ValueError) as exc:
+          raise cn_abi.CnAbiError("VME_SETUP_INVALID", str(exc)) from exc
+      self._setups = tuple(derived)
+    else:
+      self._setups = tuple(setups)
     self._program_blob_max = int(program_blob_max)
     self.gate_notify_consumer = bool(gate_notify_consumer)
     self.g2t_not_before = g2t_not_before
     self.credits = ChannelCreditLedger(channel_capacities)
     self.abi = cn_abi.load(library)
+    self._vme_enabled = bool(self._vme_setups)
+    self._vme_results: deque[cn_abi.VmeTaskResult] = deque()
+    self._vme_by_identity: dict[tuple[int, int, int, int], TrustedVmeProgramSetup] = {}
+    if self._vme_enabled:
+      # Negotiate before allocating a session: a v2-only library must fail closed here.
+      self.abi.vme_abi_info()
 
     cfg = self._make_cfg()
     self.abi.begin(cfg, self._setups)
+    if self._vme_enabled:
+      try:
+        self._attach_vme()
+      except cn_abi.CnAbiError:
+        self.abi.destroy()
+        raise
     self.slot_specs = self.abi.layout()
     self._g2t_slot_by_ch: dict[str, int] = {}
     self._g2t_slot_len: dict[str, int] = {}
@@ -469,6 +515,42 @@ class RtlTileBackend:
       return None
     return self._retirements.popleft()
 
+  def read_vme_result(self) -> cn_abi.VmeTaskResult | None:
+    """Pop the next DUT-latched task snapshot (twin ledgers), or None when none is pending.
+
+    Raises VME_EXTENSION_UNAVAILABLE when this session was not opened with `vme_setups`; a
+    v2-only backend never fabricates a ledger value.
+    """
+    if not self._vme_enabled:
+      raise cn_abi.CnAbiError(
+        "VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups"
+      )
+    if not self._vme_results:
+      return None
+    return self._vme_results.popleft()
+
+  def vme_status(self) -> cn_abi.CnVmeStatus:
+    """Read-only extension status (DUT activation bits + real handshake counts)."""
+    if not self._vme_enabled:
+      raise cn_abi.CnAbiError(
+        "VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups"
+      )
+    return self.abi.vme_status()
+
+  def _attach_vme(self) -> None:
+    """Bind the derived carrier pair to the just-created v2 session (no clock advances)."""
+    carriers: list[cn_abi.VmeSetup] = []
+    for setup in self._vme_setups:
+      try:
+        carriers.append(setup.to_native_setup())
+      except (TypeError, ValueError) as exc:
+        raise cn_abi.CnAbiError("VME_RANGE_INVALID", str(exc)) from exc
+    self.abi.vme_attach(carriers)
+    self._vme_by_identity = {
+      (s.program_id, s.version, s.program_epoch, s.slot_address): s for s in self._vme_setups
+    }
+    self._vme_results.clear()
+
   def step(self, cycle: int, *, freeze_new_work: bool = False) -> None:
     """One `bp_drive -> bp_tick -> bp_collect` cycle.
 
@@ -563,6 +645,28 @@ class RtlTileBackend:
         self._obs_records.append(rec)
       if rec.kind == cn_abi.CN_REC_RETIRE:
         self._retirements.append(cn_abi.NativeRetirement.parse(rec))
+        continue
+      if rec.kind == cn_abi.CN_REC_VME_RESULT:
+        if not self._vme_enabled:
+          raise cn_abi.CnAbiError(
+            "VME_EXTENSION_UNAVAILABLE", "a v2-only session produced a VME result record"
+          )
+        result = cn_abi.VmeTaskResult.from_record(rec)
+        setup = self._vme_by_identity.get(
+          (
+            result.program_id,
+            result.program_version,
+            result.program_epoch,
+            result.slot_address,
+          )
+        )
+        if setup is None:
+          raise cn_abi.CnAbiError(
+            "VME_RESULT_IDENTITY_MISMATCH",
+            f"no attached setup for ids=({result.program_id},{result.program_version},"
+            f"{result.program_epoch},{result.slot_address:#x})",
+          )
+        self._vme_results.append(replace(result, package_hash=setup.package_hash))
         continue
       ch, d, ch_idx, dir_idx = self._ch_by_slot[rec.slot_id]
       if rec.kind == cn_abi.CN_REC_G2T_ACCEPT:
@@ -793,6 +897,12 @@ class RtlTileBackend:
     self.abi.destroy()
     self.abi = cn_abi.load(self.abi.path)
     self.abi.begin(self._make_cfg(), self._setups)
+    if self._vme_enabled:
+      try:
+        self._attach_vme()
+      except cn_abi.CnAbiError:
+        self.abi.destroy()
+        raise
     self.slot_specs = self.abi.layout()
     for q in self._g2t_queues.values():
       q.clear()
@@ -824,7 +934,7 @@ class RtlTileBackend:
 
   def snapshot(self) -> dict[str, Any]:
     st = self.abi.status()
-    return {
+    snap: dict[str, Any] = {
       "tile_id": self._tile_id,
       "backend_kind": self.backend_kind,
       "tick_count": int(st.tick_count),
@@ -839,3 +949,18 @@ class RtlTileBackend:
       "credits": self.credits.snapshot(),
       "fatal_incomplete": self.fatal_incomplete,
     }
+    if self._vme_enabled:
+      vst = self.abi.vme_status()
+      snap["vme"] = {
+        "setup_total": int(vst.setup_total),
+        "setup_attached": int(vst.setup_attached),
+        "policy_streams_complete": int(vst.policy_streams_complete),
+        "range_streams_complete": int(vst.range_streams_complete),
+        "policy_words_handshaken": int(vst.policy_words_handshaken),
+        "range_beats_handshaken": int(vst.range_beats_handshaken),
+        "policy_active": int(vst.policy_active),
+        "ranges_active": int(vst.ranges_active),
+        "results_observed": int(vst.results_observed),
+        "results_pending": len(self._vme_results),
+      }
+    return snap

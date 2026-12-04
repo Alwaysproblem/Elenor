@@ -357,3 +357,89 @@ cn gate --stage G1 --out "$EVIDENCE/gate"
   `protocol_seq=8`（SHA-256 `69599f46d95747b81e7d524d3cb2cd367e8b71e681cc4bd2c19071ebb97358f9`），
   `rtl/memory/c029_params_pkg.sv` 仅同步 `SEAL_SHA256` 一行，`oracle_capability.json`/`coverage_matrix.json` 同步重生成，
   G1 gate 复验 **8/8 PASS（exit 0）**。最终 C041 放行证据见 `out/coral_nexus/C041/g2-pass-qO4iMS/`。
+
+<a id="c048-g1-reopen"></a>
+
+## C048 版本化重开（seal v8 → v9；仅 W5 host 合同增补：C048 模式表 + 8 个 VME 内核注册）
+
+用户批准的 W5 host 合同重开：`v8` 原样归档为 `PROTOCOL_FREEZE.v8.json`，新 seal 为 `protocol_seq=9`
+（SHA-256 `3dd2c0d88781a923e506139e360f31cf61f58192ff056381396161614aea6e1d`），本条只记录协议面事实。
+C048 镜像侧仍是 host-only leaf compute 模板（零 CSR、无 native publish），其行为与数值证据归 C048
+主体与 W5 host-only 报告，不在本文件展开。
+
+- **新增封印输入**：`protocol/w5_c048_mode_tables_v1.json`（SHA-256
+  `bb2150ec2bf6eaa729ae06002beffa2cc4d0a93eba1f11eb537180e58f281b72`）承载 C048 tm=12 模板的两行——
+  `FP32-TAIL`（tm12/tk1/mtwiden1 = mtype 12321，vtype 0xD2）与 `BF16-TAIL`（tm12/tk1/mtwiden2 =
+  mtype 12322，vtype 0x1C9）。来源是 C045 policy store 已实测的同一组行（`rtl/vme/unit/tb_vme_policy.sv`
+  的 “C048-specific modes tm=12” 用例），不是新造位值。
+- **合同增量**：`protocol/w5_package.contract.yaml` 由 v8 记录的 `3be80f7e…` 变为
+  `bef30b394ae124686c766dd0af9525b4842635facde52e19290cc46655cef182`：`binding_manifest.supported_kernels`
+  增加 8 条 C048 VME 注册（`K-MATMUL-KBLOCK`、`K-MATMUL-KBLOCK-TAIL`、`K-CONV-IM2COL`、
+  `K-CONV-IM2COL-TAIL`、`K-QK-TRANSPOSE`、`K-QK-TRANSPOSE-TAIL`、`K-AV-PRODUCT`、`K-AV-PRODUCT-TAIL`，
+  version 1、class `vme`、`launch_rule: vme_frame`、`mode_table: reference|c048_tm12`），并把
+  `binding_manifest.vme` 的 Frame 规则写实（ins-then-outs 的 `l1:<index>`、scratch 以精确逻辑字节 +
+  `static_analysis` 界登记、操作数与 scratch 在 native call 期间字节区间不重叠）。
+- **不变项**：不新增消息号、helper、wire/CSR/ISA 字段；声明 carrier 仍为
+  `carrier.bit_positions/width_bits: unresolved`，因此 C048 镜像不写 REGION*START/END/CHAIN*\*；
+  `freeze_check.verify_generated()` 的 8 个 wire/CSR/layout/targets 生成物逐字节不变。
+- **生成消费者同步**：seal bump 后按 `scripts/lib/gen_memory_params.py` 重生成
+  `rtl/memory/c029_params_pkg.sv`；diff 仅 `SEAL_SHA256` 一行（`69599f46…` → `3dd2c0d8…`），
+  `C013_SHA256`、几何、容量与 profile 不变。
+- **校验**：`freeze_check.py verify` → `ok`（inputs 35，覆盖 `w5_c048_mode_tables_v1.json`）；
+  `test_w5_{package,vme_policy,scalar_package,program_prepare,vme_kernels}` = **85 passed**。
+- **边界**：8 个 `kernels/library/**.mlir`、`kernels/bindings/*.yaml` 与 `.S` 不是封印输入；其 Frame
+  几何由实际编译 Arena layout 决定（2 scratch 族 5120 B、1 scratch 族 4096 B、无 scratch 3072 B），
+  由 host-only 报告逐区间核对。
+
+## C048 定向重开：v9 → v10，matmul 原生入口
+
+[v9 原封印](../../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.v9.json) 与上述验收记录保留。v10 仅改变 `w5_package.contract.yaml` 并新增 `w3_vme_decl_carrier_v2.json`：用既有 CSR 地址上的 `csrrwi x0` 表达声明；原生入口的受控 asm 区间以最终 ELF 的 text 相对地址为准。仅 matmul full/tail 启用原生入口，由 launch agent 负责 Frame 输入与输出搬运。没有替换或新增 wire 消息，没有改数值表或 C ABI v2 布局。
+
+[v10 封印](../../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.v10.json) SHA-256 为 `7bba4138c9699ab948be5890e93ddc532d65fdc86c5916a30103f1d242d1913e`。正式 G1、合同回归和生产 Loader 的向后兼容证据见 [C048 验收记录](G3_compute.md#c048)；它们不裁定 oneTile 数值是否正确。
+
+<a id="c049-g1-reopen"></a>
+
+## C049 定向重开：v10 → v11，RVV host 合同（仅协议面）
+
+用户批准的 W5 host 合同重开：v10 原件保留为
+[v10 封印](../../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.v10.json)，新 seal 为 `protocol_seq=11`
+（SHA-256 `68e3720d15f0ea6906c69202f24264b3f8497244de9a0915c7702659e52a955d`），本条只记录协议面事实；
+RVV 十二个内核的数值与 oneTile 证据归 C049 主体（[G3_compute.md#c049](G3_compute.md#c049)），不在本文件展开。
+
+- **封印输入变化**：唯一变化的输入是 `w5_package.contract.yaml`
+  （`3e305611d64619bf…` → `018a73248d57c76b…`）；八份生成物逐字节不变
+  （`freeze_check.py verify_generated()` 全过）；`freeze_check.py verify` → `ok`。
+- **合同增量**：新增 `binding_manifest.rvv`（`launch_rule: rvv_frame`、`mode_table: none`、
+  initial `none`、空 region；`launch_descriptors`/`linked_slot`/helper 操作数/`wait_events`/
+  `helpers_exact` 逐字复用 scalar 块；BF16 视图；`equations` 六条权威串按 operator key 登记，
+  full 与 `_tail` 同串、形状只由视图绑定；`signatures` + handles `x`/`x,b`/`y` + `actual_view l1:<i>`；
+  可选 `window_bytes`（存在时必须等于逻辑 extent，包内不携带 pad）；rope-only `table_source`
+  （`bf16_le_interleaved_cos_sin`、小写 `bytes_hex`、解码后 sha256、`origin`）；build 写入的
+  `instruction_coverage`（`table_sha256` 为 `{schema,classes}` 投影、`instruction_count`））。
+  `supported_kernels` 增加 12 条 `K-RVV-*`（add/relu/pow/reduce_sum/rope/packing 各 full+`_tail`），
+  `required_kernel_families` 增加 relu/rope/packing。
+- **不变项**：不新增消息号、helper、wire/CSR/ISA 字段；C ABI v2 布局与数值 profile 不变；rvv 类不挂
+  VME policy、不使用 VME mover/region；vme_frame 与 scalar 类合同字节不变。
+- **生成消费者同步**：`scripts/lib/gen_memory_params.py` 重生成 `rtl/memory/c029_params_pkg.sv`，
+  diff 仅 `SEAL_SHA256` 一行（`7bba4138…` → `68e3720d…`）；`oracle_main.py generate` 以真实运行重生成
+  `oracle_capability.json`/`coverage_matrix.json`（20 个 class，其中两行 `owner=C049`：
+  `rvv.vsetivli_config` ISA_REF、`rvv.unit_stride_memory` BOTH；两文件与候选隔离树逐字节一致）。
+- **候选隔离验收**：`out/coral_nexus/C049/attempt-001/{g1-candidate-final,contracts-final,w5-final2}`
+  —— G1 **8/8 PASS**、contracts **1492 passed / 2 skipped**、w5 **275 passed**；候选 seal 与正式
+  v11 seal 逐字节相同。
+- **正式验收**：`out/coral_nexus/C049/attempt-001/` 下的 `g1-official`、`contracts-official`、
+  `w5-official-final` 和 `c014-official.json`：G1 **8/8 PASS（exit 0）**、contracts **1494 passed**、
+  w5 **305 passed**（含 RVV 原生驱动/判定 host 单测，不运行 Tile）、C014 合同 CLI `valid`（errors 0，anchors 10）。
+- **发布与兼容**：封印后重发布证据为 `out/coral_nexus/C049/attempt-001/packages-final/` 与其
+  `packages-final.log`（生产路径重发布 20 套 A/B：8 VME + 12 RVV；正式封印前后 40 个 slot 的 ELF 及
+  包哈希完全相同；另以生产 Loader 复核为 `release-reload-final/release-reload.json`）。
+  `release-reload-official/release-reload.json` 记录的是**候选包**（`packages-candidate/`）经生产
+  Loader 的重读，不冒充封印后重发布。每个包都通过 coverage/helper 序列/launch 表/scratch 核对；
+  15 个历史旧包真实重载与 C048 八个 release 的 16 个 A/B 哈希不变
+  （`compat-official/{legacy-loads.json,c048-baseline-check.json}`）。
+- **负例**：缺 `equation`/`table_source` 在 AUTHORED 指名拒绝、oracle 未覆盖指令（word `2a431257`）
+  在 MEASURED 拒绝且无 release（`build-negative-final/{equation,table_source,coverage}.log`）；
+  另有独立复跑的三类负例（`build-negatives/build-negatives.json`）。
+- **边界**：`kernels/library/**.mlir`、`kernels/bindings/*.yaml`、`.S` 与包产物不是封印输入；其
+  Frame/Arena 几何由实际编译布局核对。add、relu、pow、reduce_sum、rope、packing 的 scratch 分别为
+  64、64、32、64、256、96 B；full/tail 同额，RoPE 使用八个互不重叠的 32 B 窗口。

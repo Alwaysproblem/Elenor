@@ -173,7 +173,19 @@ case "$TARGET_NAME:$CTX_COUNT" in
   cs1_c2:2) VARIANT=c2 ;;
   *) echo "error: build: cs1 target '$TARGET_NAME' with context_count=$CTX_COUNT is not a frozen C019 target variant" >&2; exit 3 ;;
 esac
-BAZEL_TARGET="//sim/cabi:libcn_cosim_${VARIANT}.so"
+# Independent CN_VME_NATIVE variant: same frozen target, same v2 ABI, extra
+# negotiated carriers/snapshot pins. The scalar default is untouched.
+VME_NATIVE="${CN_BUILD_VME_NATIVE:-0}"
+case "$VME_NATIVE" in
+  0) BAZEL_TARGET="//sim/cabi:libcn_cosim_${VARIANT}.so" ;;
+  1)
+    if [[ "$VARIANT" != c2 ]]; then
+      echo "error: native VME oneTile is a C2 target; use cs1_c2.yaml" >&2
+      exit 3
+    fi
+    BAZEL_TARGET="//sim/cabi:libcn_cosim_vme_c2.so" ;;
+  *) echo "error: build: CN_BUILD_VME_NATIVE must be 0 or 1" >&2; exit 3 ;;
+esac
 
 # ---- offline caches (exit 3 when missing; never a network fallback)
 # CN_BUILD_SEED_ROOT overrides the cache location for tests of the fail-closed
@@ -250,6 +262,7 @@ sha256sum "$so" | awk -v p="$so" '{print $1"  "p}' > /out/bazel-artifact.sha256
 # dynamic-link smoke: the library must load and export the ABI v2 entry points.
 python3 - <<'PYEOF'
 import ctypes
+import os
 lib = ctypes.CDLL("/out/libcn_cosim.so")
 missing = []
 for sym in ("bp_abi_info", "bp_begin", "bp_layout", "bp_drive", "bp_tick",
@@ -260,6 +273,17 @@ for sym in ("bp_abi_info", "bp_begin", "bp_layout", "bp_drive", "bp_tick",
         missing.append(sym)
 if missing:
     raise SystemExit(f"missing exported ABI symbols: {missing}")
+if os.environ.get("CN_EXPECT_VME_NATIVE") == "1":
+    import ctypes as _ct
+    buf = (_ct.c_uint8 * 129)()
+    version = lib.bp_vme_abi_info(buf)
+    if version != 1:
+        raise SystemExit(f"CN_VME_NATIVE library reports extension version {version}, expected 1")
+    for sym in ("bp_vme_abi_info", "bp_vme_attach", "bp_vme_status"):
+        try:
+            getattr(lib, sym)
+        except AttributeError:
+            raise SystemExit(f"missing CN_VME_NATIVE entry point: {sym}")
 print("dlopen smoke: libcn_cosim.so loads and exports all 8 ABI v2 entry points")
 PYEOF
 INSIDE
@@ -268,6 +292,7 @@ chmod +x "$out/cosim_build_inside.sh"
 echo "[build] starting offline Bazel build of $BAZEL_TARGET inside $image (network=none)"
 docker run --rm --network=none --user "$(id -u):$(id -g)" \
   -e HOME=/tmp \
+  -e "CN_EXPECT_VME_NATIVE=$VME_NATIVE" \
   -v "$WORK:/work" -v "$out:/out" \
   -v "$SEED_ROOT/disk-cache:/bcache/disk" \
   -v "$SEED_ROOT/repo-cache:/bcache/repo" \
@@ -283,7 +308,7 @@ fi
 [ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
 LIB_SHA="$(cat "$out/library.sha256")"
 
-python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" <<'PY'
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" <<'PY'
 import json, sys
 from pathlib import Path
 
@@ -297,6 +322,7 @@ meta = {
     "bazel_target": bazel_target,
     "materialize_manifest_sha256": manifest_sha,
     "library_sha256": lib_sha,
+    "vme_native": sys.argv[11] == "1",
     "offline": {
         "network": "none",
         "disk_cache": "out/coral_nexus/C005/work-coralnpu/disk-cache",

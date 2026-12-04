@@ -1,0 +1,40 @@
+# C049 store-mask-only mutant: drop the v0.t mask from the packing row stores ONLY.
+# The masked narrow (vfncvtbf16.f.f.w ..., v0.t) is preserved, so the sNaN sentinel guard
+# stays quiet (NV clean) and the HBM output bytes can still look correct after the other
+# row rewrites its range; the defect is visible ONLY as extra committed Frame-store bytes:
+#   packing (N=8):      row0 enables 16 B (unchanged width), row1 16 B -- no tail overflow
+#   packing_tail (N=5): row0 enables 16 B instead of 10 B -> overwrites row 1's live bytes
+#                       Y+10..Y+16; row1 then enables 16 B instead of 10 B -> writes
+#                       Y+20..Y+26 past the exact Y extent.
+# Apply to an ISOLATED release only: patch -p1 < this file, rebuild the package, run with the
+# C049 store probe armed; the expected verdict is FAIL with store-enable violations.
+--- a/hardware/coral_nexus/kernels/library/packing/packing.S
++++ b/hardware/coral_nexus/kernels/library/packing/packing.S
+@@ -86,10 +86,10 @@
+   vfncvtbf16.f.f.w v25, v6, v0.t
+   li t1, 1024
+   add t1, a0, t1            /* Y row 0 */
+-  vse16.v v24, (t1), v0.t   /* exactly N logical elements */
++  vse16.v v24, (t1)   /* MUTANT: mask dropped */   /* exactly N logical elements */
+   li t4, 16                 /* 2N bytes = row stride */
+   add t4, t1, t4
+-  vse16.v v25, (t4), v0.t   /* Y row 1 */
++  vse16.v v25, (t4)   /* MUTANT: mask dropped */   /* Y row 1 */
+ 
+   CN_MFE_SUBMIT 1
+   CN_WAIT 1
+--- a/hardware/coral_nexus/kernels/library/packing/packing_tail.S
++++ b/hardware/coral_nexus/kernels/library/packing/packing_tail.S
+@@ -90,10 +90,10 @@
+   vfncvtbf16.f.f.w v25, v6, v0.t
+   li t1, 1024
+   add t1, a0, t1            /* Y row 0 */
+-  vse16.v v24, (t1), v0.t   /* exactly 5 logical elements = 10 B */
++  vse16.v v24, (t1)   /* MUTANT: mask dropped */   /* exactly 5 logical elements = 10 B */
+   li t4, 10                 /* 2N bytes = row stride */
+   add t4, t1, t4
+-  vse16.v v25, (t4), v0.t   /* Y row 1 */
++  vse16.v v25, (t4)   /* MUTANT: mask dropped */   /* Y row 1 */
+ 
+   CN_MFE_SUBMIT 1
+   CN_WAIT 1

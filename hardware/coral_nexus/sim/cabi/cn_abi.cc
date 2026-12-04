@@ -27,6 +27,14 @@
  *       If the P1-accepted record set would exceed the fixed ring capacity the
  * tick is REFUSED before any edge (`CN_ERR_RANGE`, drive stays frozen): the
  * caller collects and retries, so an overflow can never drop a record.
+ *   - CN_VME_NATIVE extension (cn_vme.h): `bp_vme_attach` binds an
+ * identity-matched policy-word stream and text-relative asm-range table to an
+ * already-counted v2 setup. `bp_tick` presents at most one word/interval per
+ * tick on the DUT's own valid&&ready handshake (no second clock, no sideband
+ * progress) and latches each DUT task snapshot once as a CN_REC_VME_RESULT.
+ * Policy/range activation is read back from the DUT's per-slot active pins,
+ * never inferred from host counters; a truncated stream never activates. The
+ * v2 structures, collect descriptor and retired-lane payload are unchanged.
  *   - bp_begin: validates the whole CnBeginCfg (tile_count == 1, known stub
  * flags, legacy/lifecycle fixture exclusivity, physical link tile_id range,
  * zeroed reserved fields, bounded counted setup table with representable
@@ -48,12 +56,16 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "cn_vme.h"
+
 #if (defined(CN_TILE_SCALAR_TOP) + defined(CN_ABI_TRANSPORT_PEER) + \
      defined(CN_CTRL_ENDPOINT_UNIT)) > 1
 #error "cn_abi.cc: the CnModel compile-time selection is mutually exclusive"
 #endif
 
 #if defined(CN_TILE_SCALAR_TOP)
+// One top module for both builds: CN_VME_NATIVE only adds the carrier and
+// snapshot ports (and the native Core instantiation) under the define.
 #include "Vcoral_tile_scalar_top.h"
 using CnModel = Vcoral_tile_scalar_top;
 #define CN_HAS_NATIVE_PINS 1
@@ -79,14 +91,26 @@ using CnModel = Vcn_protocol_stub;
 #ifndef CN_DBG_G2T_WORD0
 #define CN_DBG_G2T_WORD0(top) ((top)->dbg_last_g2t_word0)
 #endif
+#if defined(CN_VME_NATIVE) && !defined(CN_TILE_SCALAR_TOP)
+#error "CN_VME_NATIVE requires CN_TILE_SCALAR_TOP (production oneTile VME pins)"
+#endif
 #include "cn_slot_table.h"
 #include "verilated.h"
+
+#if defined(CN_VME_NATIVE)
+// The collect record's fixed payload buffer must hold one task snapshot; a
+// protocol/layout regeneration that shrinks the frame would otherwise
+// silently truncate the twin ledgers instead of failing the build.
+static_assert(CN_VME_RESULT_BYTES <= CN_MAX_FRAME_BYTES,
+              "CN_VME_RESULT_BYTES exceeds the collect record buffer");
+#endif
 
 #if defined(CN_TILE_SCALAR_TOP)
 // C041 verification probe: the read-only taps pinned by
 // rtl/top/c041_probe_inc.svh surface in the Verilator model root. Including
 // the root header is compile-checked: any probe wire missing from the model
 // fails this compilation loudly instead of being silently absent at runtime.
+// The same scalar top keeps these taps under CN_VME_NATIVE.
 #include "Vcoral_tile_scalar_top___024root.h"
 #define CN041_PROBE 1
 #endif
@@ -233,6 +257,135 @@ void apply_setup_pins(CnModel* top, const CnProgramSetup* setup) {
   write_digest_pin(&top->setup_text_digest_i256[0], setup->text_sha256);
   top->setup_entry_pc_i64 = setup->entry_pc;
 }
+
+#if defined(CN_VME_NATIVE)
+// ---------------------------------------------------------------------------
+// CN_VME_NATIVE carrier pins (production oneTile only). Every stream beat is
+// presented at the same sole P1 pre-edge sample as the v2 setup offer; the
+// cursor advances only on the DUT's own valid&&ready handshake at P3. There is
+// no second clock and no sideband progress.
+// ---------------------------------------------------------------------------
+
+void clear_vme_policy_pins(CnModel* top) {
+  static const uint8_t kZeroHash[32] = {};
+  top->policy_load_valid_i = 0;
+  top->load_program_id_i = 0;
+  top->load_version_i = 0;
+  write_digest_pin(&top->load_package_hash_i[0], kZeroHash);
+  top->load_program_epoch_i = 0;
+  top->load_slot_addr_i = 0;
+  top->policy_load_word_i = 0;
+}
+
+void apply_vme_policy_pins(CnModel* top, const CnVmeSetup* setup,
+                           uint64_t word) {
+  top->policy_load_valid_i = 1;
+  top->load_program_id_i = setup->program_id;
+  top->load_version_i = setup->version;
+  write_digest_pin(&top->load_package_hash_i[0], setup->package_hash);
+  top->load_program_epoch_i = setup->program_epoch;
+  top->load_slot_addr_i = setup->slot_address;
+  top->policy_load_word_i = word;
+}
+
+void clear_vme_range_pins(CnModel* top) {
+  static const uint8_t kZeroHash[32] = {};
+  top->range_load_valid_i = 0;
+  top->range_load_program_id_i = 0;
+  top->range_load_version_i = 0;
+  write_digest_pin(&top->range_load_package_hash_i[0], kZeroHash);
+  top->range_load_program_epoch_i = 0;
+  top->range_load_slot_addr_i = 0;
+  top->range_load_count_i = 0;
+  top->range_begin_i = 0;
+  top->range_end_i = 0;
+  top->range_first_i = 0;
+  top->range_last_i = 0;
+}
+
+void apply_vme_range_pins(CnModel* top, const CnVmeSetup* setup,
+                          const CnVmeRange& range, bool first, bool last) {
+  top->range_load_valid_i = 1;
+  top->range_load_program_id_i = setup->program_id;
+  top->range_load_version_i = setup->version;
+  write_digest_pin(&top->range_load_package_hash_i[0], setup->package_hash);
+  top->range_load_program_epoch_i = setup->program_epoch;
+  top->range_load_slot_addr_i = setup->slot_address;
+  top->range_load_count_i = setup->asm_range_count;
+  top->range_begin_i = range.begin;
+  top->range_end_i = range.end;
+  top->range_first_i = first ? 1 : 0;
+  top->range_last_i = last ? 1 : 0;
+}
+
+// One DUT-latched task snapshot. The level is held by the DUT until the next
+// Task start, so the sole P1 sample of the following bp_tick observes every
+// completed Task exactly once. No value here is derived by subtracting two
+// sticky accumulators.
+struct VmeSnapshot {
+  bool valid = false;
+  bool vme_valid = false;
+  bool task_valid = false;
+  uint64_t ctx_slot = 0;
+  uint64_t ctx_generation = 0;
+  uint64_t program_id = 0;
+  uint64_t program_version = 0;
+  uint64_t program_epoch = 0;
+  uint64_t slot_address = 0;
+  uint64_t task[5] = {};
+  uint32_t vme_flags = 0;
+  uint32_t rvv_flags = 0;
+};
+
+VmeSnapshot read_vme_snapshot(const CnModel* top) {
+  VmeSnapshot s;
+  s.valid = top->task_flags_valid_o != 0;
+  if (!s.valid) return s;
+  s.vme_valid = top->task_flags_vme_valid_o != 0;
+  s.ctx_slot = static_cast<uint64_t>(top->task_flags_ctx_slot_o);
+  s.ctx_generation = static_cast<uint64_t>(top->task_flags_ctx_generation_o);
+  s.program_id = static_cast<uint64_t>(top->task_flags_program_id_o);
+  s.program_version = static_cast<uint64_t>(top->task_flags_program_version_o);
+  s.program_epoch = static_cast<uint64_t>(top->task_flags_program_epoch_o);
+  s.slot_address = static_cast<uint64_t>(top->task_flags_slot_address_o);
+  s.vme_flags = static_cast<uint32_t>(top->task_flags_vme_fflags_o);
+  s.rvv_flags = static_cast<uint32_t>(top->task_flags_rvv_fflags_o);
+  s.task_valid = top->task_flags_task_valid_o != 0;
+  if (s.task_valid) {
+    s.task[0] = static_cast<uint64_t>(top->task_flags_task_launch_generation_o);
+    s.task[1] =
+        static_cast<uint64_t>(top->task_flags_task_root_launch_generation_o);
+    s.task[2] = static_cast<uint64_t>(top->task_flags_task_dispatch_ordinal_o);
+    s.task[3] = static_cast<uint64_t>(top->task_flags_task_task_id_o);
+    s.task[4] = static_cast<uint64_t>(top->task_flags_task_context_handle_o);
+  }
+  return s;
+}
+
+void write_vme_result_payload(uint8_t out[CN_VME_RESULT_BYTES],
+                              const VmeSnapshot& s, uint64_t edge) {
+  uint32_t w[CN_VME_RESULT_WORDS] = {};
+  auto put64 = [&w](uint32_t at, uint64_t v) { std::memcpy(&w[at], &v, 8u); };
+  w[0] = static_cast<uint32_t>(s.ctx_slot);
+  w[1] = static_cast<uint32_t>(s.ctx_generation);
+  w[2] = s.valid ? 1u : 0u;
+  w[3] = s.vme_flags;
+  w[4] = s.rvv_flags;
+  w[5] = s.task_valid ? 1u : 0u;
+  put64(6u, s.program_id);
+  put64(8u, s.program_epoch);
+  put64(10u, s.slot_address);
+  put64(12u, s.program_version);
+  put64(14u, s.task[0]);
+  put64(16u, s.task[1]);
+  put64(18u, s.task[2]);
+  put64(20u, s.task[3]);
+  put64(22u, s.task[4]);
+  put64(24u, edge);
+  w[26] = s.vme_valid ? 1u : 0u;
+  std::memcpy(out, w, sizeof(w));
+}
+#endif  // CN_VME_NATIVE
 #endif  // CN_HAS_NATIVE_PINS
 
 uint64_t uint64_limit(uint32_t bits) {
@@ -286,6 +439,29 @@ struct CnSim {
   CnBeginCfg cfg{};
   CnProgramSetup setups[CN_MAX_SETUPS]{};
   uint32_t setup_cursor = 0;
+  // ---- CN_VME_NATIVE extension state (independent of the v2 layout) ----
+  CnVmeSetup vme_setups[CN_MAX_SETUPS]{};
+  uint64_t vme_policy_words[CN_MAX_SETUPS][CN_VME_MAX_POLICY_WORDS]{};
+  CnVmeRange vme_ranges[CN_MAX_SETUPS][CN_VME_MAX_ASM_RANGES]{};
+  uint32_t vme_policy_cursor[CN_MAX_SETUPS]{};
+  uint32_t vme_range_cursor[CN_MAX_SETUPS]{};
+  // Locked stream index (CN_MAX_SETUPS = none). A carrier stream is never
+  // preempted mid-way: attach order is unrelated to the v2 setup order, so a
+  // later-eligible setup must wait for the current stream's final beat.
+  uint32_t vme_policy_stream = CN_MAX_SETUPS;
+  uint32_t vme_range_stream = CN_MAX_SETUPS;
+  uint32_t vme_setup_count = 0;
+  uint32_t vme_v2_index[CN_MAX_SETUPS]{};
+  bool vme_attached = false;
+  uint64_t vme_policy_words_handshaken = 0;
+  uint64_t vme_range_beats_handshaken = 0;
+  uint32_t vme_policy_streams_complete = 0;
+  uint32_t vme_range_streams_complete = 0;
+  uint32_t vme_policy_active = 0;
+  uint32_t vme_ranges_active = 0;
+  uint32_t vme_results = 0;
+  bool vme_result_seen[CN_VME_MAX_RESULT_LANES]{};
+  uint64_t vme_result_key[CN_VME_MAX_RESULT_LANES][5]{};
   VerilatedContext* ctx = nullptr;
   CnModel* top = nullptr;
   G2tChannelBuf g2t[kChannelCount]{};
@@ -631,6 +807,22 @@ int bp_tick(struct CnSim* sim) {
   if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
 
   CnModel* top = sim->top;
+#if defined(CN_VME_NATIVE)
+  uint32_t vme_policy_idx = 0;
+  bool vme_policy_valid = false;
+  uint32_t vme_range_idx = 0;
+  bool vme_range_valid = false;
+  bool vme_range_first = false;
+  bool vme_range_last = false;
+  VmeSnapshot vme_snapshot{};
+  bool vme_result_new = false;
+  uint32_t vme_result_lane = 0;
+  uint64_t vme_result_edge = 0;
+  uint64_t vme_result_key[5]{};
+  bool vme_result_range_error = false;
+  VmeSnapshot vme_post{};
+  bool vme_post_range_error = false;
+#endif
 #if CN_HAS_NATIVE_PINS
   const bool setup_incomplete = sim->setup_cursor < sim->cfg.setup_count;
 #else
@@ -665,6 +857,69 @@ int bp_tick(struct CnSim* sim) {
   apply_setup_pins(
       top, setup_incomplete ? &sim->setups[sim->setup_cursor] : nullptr);
 #endif
+#if defined(CN_VME_NATIVE)
+  // At most one policy word and one range beat per tick. A carrier is only
+  // offered after the v2 trusted setup it is bound to has actually
+  // handshaken, so an unbound stream can never be staged under a live slot.
+  // The selected stream is LOCKED until its final beat handshakes: attach
+  // order is unrelated to the v2 setup order, so re-scanning every tick would
+  // let a newly-eligible setup preempt a partially streamed first beat (the
+  // range table then faults F_SEQUENCE).
+  if (sim->vme_policy_stream != CN_MAX_SETUPS &&
+      sim->vme_policy_cursor[sim->vme_policy_stream] >=
+          sim->vme_setups[sim->vme_policy_stream].policy_word_count) {
+    sim->vme_policy_stream = CN_MAX_SETUPS;
+  }
+  if (sim->vme_policy_stream == CN_MAX_SETUPS) {
+    for (uint32_t i = 0; i < sim->vme_setup_count; ++i) {
+      if (sim->vme_v2_index[i] >= sim->setup_cursor) continue;
+      if (sim->vme_policy_cursor[i] >= sim->vme_setups[i].policy_word_count) {
+        continue;
+      }
+      sim->vme_policy_stream = i;
+      break;
+    }
+  }
+  if (sim->vme_policy_stream != CN_MAX_SETUPS) {
+    vme_policy_idx = sim->vme_policy_stream;
+    vme_policy_valid = true;
+    apply_vme_policy_pins(
+        top, &sim->vme_setups[vme_policy_idx],
+        sim->vme_policy_words[vme_policy_idx]
+                             [sim->vme_policy_cursor[vme_policy_idx]]);
+  } else {
+    clear_vme_policy_pins(top);
+  }
+
+  if (sim->vme_range_stream != CN_MAX_SETUPS &&
+      sim->vme_range_cursor[sim->vme_range_stream] >=
+          sim->vme_setups[sim->vme_range_stream].asm_range_count) {
+    sim->vme_range_stream = CN_MAX_SETUPS;
+  }
+  if (sim->vme_range_stream == CN_MAX_SETUPS) {
+    for (uint32_t i = 0; i < sim->vme_setup_count; ++i) {
+      if (sim->vme_v2_index[i] >= sim->setup_cursor) continue;
+      if (sim->vme_range_cursor[i] >= sim->vme_setups[i].asm_range_count) {
+        continue;
+      }
+      sim->vme_range_stream = i;
+      break;
+    }
+  }
+  if (sim->vme_range_stream != CN_MAX_SETUPS) {
+    vme_range_idx = sim->vme_range_stream;
+    vme_range_valid = true;
+    vme_range_first = sim->vme_range_cursor[vme_range_idx] == 0u;
+    vme_range_last = (sim->vme_range_cursor[vme_range_idx] + 1u ==
+                      sim->vme_setups[vme_range_idx].asm_range_count);
+    apply_vme_range_pins(
+        top, &sim->vme_setups[vme_range_idx],
+        sim->vme_ranges[vme_range_idx][sim->vme_range_cursor[vme_range_idx]],
+        vme_range_first, vme_range_last);
+  } else {
+    clear_vme_range_pins(top);
+  }
+#endif
   top->eval();
 
   bool p1_g2t_acc[kChannelCount]{};
@@ -686,6 +941,36 @@ int bp_tick(struct CnSim* sim) {
       for (uint32_t w = 0; w < 16u; ++w) {
         p1_retire_snapshot[lane][w] = top->retire_records_o[lane * 16u + w];
       }
+    }
+  }
+#endif
+#if defined(CN_VME_NATIVE)
+  const bool p1_policy_fire =
+      vme_policy_valid && (top->policy_load_ready_o != 0u);
+  const bool p1_range_fire = vme_range_valid && (top->range_load_ready_o != 0u);
+  // The snapshot is a DUT level latched after the Task's reliable completion
+  // window. The observing tick is one edge after that window; posedge_count
+  // at this P1 is exactly the completing edge ordinal.
+  vme_result_edge = static_cast<uint64_t>(top->posedge_count);
+  const bool p1_vme_collision = top->task_flags_collision_o != 0;
+  vme_snapshot = read_vme_snapshot(top);
+  if (sim->vme_attached && vme_snapshot.valid) {
+    if (vme_snapshot.ctx_slot >= CN_VME_MAX_RESULT_LANES) {
+      vme_result_range_error = true;
+    } else {
+      vme_result_lane = static_cast<uint32_t>(vme_snapshot.ctx_slot);
+      vme_result_key[0] = vme_snapshot.ctx_generation;
+      vme_result_key[1] = vme_snapshot.program_id;
+      vme_result_key[2] = vme_snapshot.program_epoch;
+      vme_result_key[3] = vme_snapshot.slot_address;
+      vme_result_key[4] = vme_snapshot.program_version;
+      bool same = sim->vme_result_seen[vme_result_lane];
+      for (uint32_t k = 0; k < 5u; ++k) {
+        if (sim->vme_result_key[vme_result_lane][k] != vme_result_key[k]) {
+          same = false;
+        }
+      }
+      vme_result_new = !same;
     }
   }
 #endif
@@ -731,6 +1016,13 @@ int bp_tick(struct CnSim* sim) {
     if ((p1_retire_valid >> lane) & 1u) n_retire += 1u;
   }
   n_records += n_retire;
+#endif
+#if defined(CN_VME_NATIVE)
+  if (vme_result_new) n_records += 1u;
+  // A Task may complete on THIS tick's edge (the final step of a run); its
+  // snapshot registers are visible only at P3, so reserve one slot for the
+  // post-edge sample. The reservation is conservative, never a drop.
+  if (sim->vme_attached) n_records += 1u;
 #endif
   if (sim->ring_count + n_records > kMaxCollectRecords) {
     // REFUSED before the edge: drive inputs stay frozen, the model is
@@ -814,6 +1106,18 @@ int bp_tick(struct CnSim* sim) {
     n_pend += 1u;
   }
 #endif
+#if defined(CN_VME_NATIVE)
+  if (vme_result_new) {
+    RingRec& rec = sim->ring[cursor + n_pend];
+    rec.slot_id = vme_result_lane;
+    rec.kind = CN_REC_VME_RESULT;
+    rec.byte_len = CN_VME_RESULT_BYTES;
+    rec.metadata_kind = CN_META_VME_RESULT_EDGE;
+    rec.metadata_value = vme_result_edge;
+    write_vme_result_payload(rec.bytes, vme_snapshot, vme_result_edge);
+    n_pend += 1u;
+  }
+#endif
 #if defined(CN041_PROBE)
   // C041 passive verification probe: read-only sample of real model state at
   // this exact P1 pre-edge point (the same instant the ABI samples the
@@ -830,6 +1134,43 @@ int bp_tick(struct CnSim* sim) {
   top->clk = 0;
   top->eval();
 
+#if defined(CN_VME_NATIVE)
+  // Carrier cursors advance only on the DUT's own P1 valid&&ready handshake.
+  if (p1_policy_fire) {
+    sim->vme_policy_cursor[vme_policy_idx] += 1u;
+    sim->vme_policy_words_handshaken += 1u;
+    if (sim->vme_policy_cursor[vme_policy_idx] ==
+        sim->vme_setups[vme_policy_idx].policy_word_count) {
+      sim->vme_policy_streams_complete += 1u;
+      sim->vme_policy_stream = CN_MAX_SETUPS;  // release the lock only here
+    }
+  }
+  if (p1_range_fire) {
+    sim->vme_range_cursor[vme_range_idx] += 1u;
+    sim->vme_range_beats_handshaken += 1u;
+    if (sim->vme_range_cursor[vme_range_idx] ==
+        sim->vme_setups[vme_range_idx].asm_range_count) {
+      sim->vme_range_streams_complete += 1u;
+      sim->vme_range_stream = CN_MAX_SETUPS;  // release the lock only here
+    }
+  }
+  // Activation is the DUT's own per-program-slot bit, never a host count: a
+  // truncated policy/range stream never reaches the RTL commit, so these stay
+  // 0 even after every supplied beat was handshaken.
+  sim->vme_policy_active = static_cast<uint32_t>(top->vme_policy_active_o);
+  sim->vme_ranges_active = static_cast<uint32_t>(top->vme_range_active_o);
+  // Collision is sticky until the next Task start, so sampling it here (after
+  // the edge) also catches a second successful snapshot latched by this tick.
+  const bool p3_vme_collision = top->task_flags_collision_o != 0;
+  if (vme_result_new) {
+    sim->vme_result_seen[vme_result_lane] = true;
+    for (uint32_t k = 0; k < 5u; ++k) {
+      sim->vme_result_key[vme_result_lane][k] = vme_result_key[k];
+    }
+    sim->vme_results += 1u;
+  }
+#endif
+
   // Retire metadata: the ACTUAL accepting edge ordinal, the DUT's own
   // posedge_count after this edge (a 1-based count of edges since reset).
   for (uint32_t i = 0; i < n_pend; ++i) {
@@ -838,6 +1179,42 @@ int bp_tick(struct CnSim* sim) {
       rec.metadata_value = top->posedge_count;
     }
   }
+#if defined(CN_VME_NATIVE)
+  // Post-edge snapshot: catches a Task that completed on this very tick's
+  // edge (the caller may stop after this tick). Same DUT register, same
+  // dedup key as the P1 sample; never a host-derived value.
+  vme_post = read_vme_snapshot(top);
+  if (sim->vme_attached && vme_post.valid) {
+    if (vme_post.ctx_slot >= CN_VME_MAX_RESULT_LANES) {
+      vme_post_range_error = true;
+    } else {
+      const uint32_t lane = static_cast<uint32_t>(vme_post.ctx_slot);
+      uint64_t key[5] = {vme_post.ctx_generation, vme_post.program_id,
+                         vme_post.program_epoch, vme_post.slot_address,
+                         vme_post.program_version};
+      bool same = sim->vme_result_seen[lane];
+      for (uint32_t k = 0; k < 5u; ++k) {
+        if (sim->vme_result_key[lane][k] != key[k]) same = false;
+      }
+      if (!same) {
+        const uint64_t edge = static_cast<uint64_t>(top->posedge_count);
+        RingRec& rec = sim->ring[cursor + n_pend];
+        rec.slot_id = lane;
+        rec.kind = CN_REC_VME_RESULT;
+        rec.byte_len = CN_VME_RESULT_BYTES;
+        rec.metadata_kind = CN_META_VME_RESULT_EDGE;
+        rec.metadata_value = edge;
+        write_vme_result_payload(rec.bytes, vme_post, edge);
+        n_pend += 1u;
+        sim->vme_result_seen[lane] = true;
+        for (uint32_t k = 0; k < 5u; ++k) {
+          sim->vme_result_key[lane][k] = key[k];
+        }
+        sim->vme_results += 1u;
+      }
+    }
+  }
+#endif
   sim->ring_count += n_pend;
   for (uint32_t i = 0; i < n_pend; ++i) {
     RingRec& rec = sim->ring[cursor + i];
@@ -848,6 +1225,15 @@ int bp_tick(struct CnSim* sim) {
   if ((p1_retire_valid & ~((1u << CN_RETIRE_LANES) - 1u)) != 0u) {
     proto_now = CN_EP_RETIRE_LANE_RANGE;
   }
+#if defined(CN_VME_NATIVE)
+  if ((vme_result_range_error || vme_post_range_error) &&
+      proto_now == CN_EP_NONE) {
+    proto_now = CN_EP_VME_RESULT_RANGE;
+  }
+  if ((p1_vme_collision || p3_vme_collision) && proto_now == CN_EP_NONE) {
+    proto_now = CN_EP_VME_SNAPSHOT_COLLISION;
+  }
+#endif
   const bool p1_prog_tv = ((p1_t2g_valid >> kProgramChannel) & 1u) != 0;
   if (p1_handle_valid != 0u && !p1_prog_tv) {
     // The sideband is contractually held stable alongside a complete
@@ -970,6 +1356,125 @@ int bp_status(struct CnSim* sim, struct CnStatus* out) {
   out->returned_beats = sim->returned;
   out->staged_pending = sim->staged_after_p3;
   out->retire_records = sim->retire_count;
+  return CN_OK;
+}
+
+uint32_t bp_vme_abi_info(uint8_t out_hash[129]) {
+  if (out_hash != nullptr) {
+    std::memcpy(out_hash, kAbiHash128, 129u);
+  }
+#if defined(CN_VME_NATIVE)
+  return CN_VME_ABI_VERSION;
+#else
+  return 0u;
+#endif
+}
+
+int bp_vme_attach(struct CnSim* sim, const struct CnVmeSetup* setups,
+                  uint32_t count) {
+  if (sim == nullptr) return CN_ERR_ARGS;
+  if (count > 0u && setups == nullptr) return CN_ERR_ARGS;
+  if (count > CN_MAX_SETUPS) return CN_ERR_ARGS;
+  if (sim->ticks != 0u || sim->posedges != 0u) return CN_ERR_STATE;
+#if !defined(CN_VME_NATIVE)
+  (void)setups;
+  (void)count;
+  return CN_ERR_ABI;  // capability 0: the v2-only library has no carriers
+#else
+  if (sim->vme_attached) return CN_ERR_STATE;
+  uint32_t v2_index[CN_MAX_SETUPS]{};
+  // Validate everything before mutating the session: a rejected attach leaves
+  // the v2 session untouched.
+  for (uint32_t i = 0; i < count; ++i) {
+    const CnVmeSetup& v = setups[i];
+    if (v.abi_version != CN_VME_ABI_VERSION || v.reserved0 != 0u) {
+      return CN_ERR_ARGS;
+    }
+    if (v.policy_words == nullptr || v.policy_word_count == 0u ||
+        v.policy_word_count > CN_VME_MAX_POLICY_WORDS) {
+      return CN_ERR_ARGS;
+    }
+    if (v.asm_ranges == nullptr || v.asm_range_count == 0u ||
+        v.asm_range_count > CN_VME_MAX_ASM_RANGES) {
+      return CN_ERR_ARGS;
+    }
+    // The carrier is bound to an ALREADY-counted v2 trusted setup on the full
+    // five-tuple plus the verified placement/digest/entry.
+    int match = -1;
+    for (uint32_t j = 0; j < sim->cfg.setup_count; ++j) {
+      const CnProgramSetup& s = sim->setups[j];
+      if (s.program_id == v.program_id && s.version == v.version &&
+          s.program_epoch == v.program_epoch &&
+          s.slot_address == v.slot_address &&
+          std::memcmp(s.package_hash, v.package_hash, 32u) == 0) {
+        match = static_cast<int>(j);
+        break;
+      }
+    }
+    if (match < 0) return CN_ERR_ABI;
+    const CnProgramSetup& s = sim->setups[match];
+    if (s.text_base != v.text_base || s.text_bytes != v.text_bytes ||
+        s.entry_pc != v.entry_pc ||
+        std::memcmp(s.text_sha256, v.text_sha256, 32u) != 0) {
+      return CN_ERR_ABI;
+    }
+    for (uint32_t j = 0; j < i; ++j) {
+      if (setups[j].program_id == v.program_id &&
+          setups[j].version == v.version &&
+          setups[j].program_epoch == v.program_epoch &&
+          setups[j].slot_address == v.slot_address &&
+          std::memcmp(setups[j].package_hash, v.package_hash, 32u) == 0) {
+        return CN_ERR_ARGS;
+      }
+    }
+    uint64_t prev_end = 0u;
+    for (uint32_t r = 0; r < v.asm_range_count; ++r) {
+      const CnVmeRange& range = v.asm_ranges[r];
+      if (range.begin >= range.end || range.end > v.text_bytes ||
+          range.begin < prev_end || (range.begin & 3u) != 0u ||
+          (range.end & 3u) != 0u) {
+        return CN_ERR_ARGS;  // text-relative, 4-byte aligned, ordered, disjoint
+      }
+      prev_end = range.end;
+    }
+    v2_index[i] = static_cast<uint32_t>(match);
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const CnVmeSetup& v = setups[i];
+    std::memcpy(sim->vme_policy_words[i], v.policy_words,
+                v.policy_word_count * sizeof(uint64_t));
+    std::memcpy(sim->vme_ranges[i], v.asm_ranges,
+                v.asm_range_count * sizeof(CnVmeRange));
+    sim->vme_setups[i] = v;  // scalars + identity bytes
+    sim->vme_setups[i].policy_words = sim->vme_policy_words[i];
+    sim->vme_setups[i].asm_ranges = sim->vme_ranges[i];
+    sim->vme_v2_index[i] = v2_index[i];
+  }
+  sim->vme_setup_count = count;
+  sim->vme_policy_stream = CN_MAX_SETUPS;
+  sim->vme_range_stream = CN_MAX_SETUPS;
+  sim->vme_attached = true;
+  return CN_OK;
+#endif
+}
+
+int bp_vme_status(struct CnSim* sim, struct CnVmeStatus* out) {
+  if (sim == nullptr || out == nullptr) return CN_ERR_ARGS;
+  std::memset(out, 0, sizeof(*out));
+  out->abi_version = CN_VME_ABI_VERSION;
+#if defined(CN_VME_NATIVE)
+  out->capability = CN_VME_CAPABILITY;
+  out->setup_total = sim->cfg.setup_count;
+  out->setup_attached = sim->vme_setup_count;
+  out->policy_streams_complete = sim->vme_policy_streams_complete;
+  out->range_streams_complete = sim->vme_range_streams_complete;
+  out->policy_active = sim->vme_policy_active;
+  out->ranges_active = sim->vme_ranges_active;
+  out->results_observed = sim->vme_results;
+  out->policy_words_handshaken = sim->vme_policy_words_handshaken;
+  out->range_beats_handshaken = sim->vme_range_beats_handshaken;
+  out->tick_count = sim->ticks;
+#endif
   return CN_OK;
 }
 

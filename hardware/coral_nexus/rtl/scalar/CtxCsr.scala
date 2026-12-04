@@ -56,6 +56,8 @@ class CtxCsrIO(p: Parameters) extends Bundle {
     val csr          = new CsrInOutIO(p)
     val req          = Flipped(Valid(new CsrCmd(p)))
     val reqOwner     = Input(new OwnerTag(p))
+    val reqPc        = Input(UInt(p.programCounterBits.W))
+    val vdecl        = Option.when(p.enableVme)(Output(Valid(new CsrDeclIO(p))))
     val rs1          = Flipped(new RegfileReadDataIO(p))
     val rd           = Output(Valid(new OwnedRegfileWriteDataIO(p)))
     val bru          = Flipped(new CsrBruIO(p))
@@ -190,6 +192,7 @@ class CtxCsr(p: Parameters) extends Module {
   // owner / source tags captured WITH a request must be pipelined by the same amount to
   // stay aligned with the beat in which the bank observes it (park export, DM bypass).
   val reqOwnerReg = RegNext(io.reqOwner, OwnerTag.zero(p))
+  val reqPcReg    = RegNext(io.reqPc, 0.U(p.programCounterBits.W))
   val reqFromDmReg = RegNext(io.reqFromDm, false.B)
   val nDeltaLanes = p.contextCount * p.retirementLanes
 
@@ -222,6 +225,11 @@ class CtxCsr(p: Parameters) extends Module {
     reqStale.asUInt +& bruStale.asUInt +& bruExecStale.asUInt +& fltStale.asUInt +&
     PopCount(deltaStaleVec)
   io.staleRejected := staleCounter
+  if (p.enableVme) {
+    val decls = banks.map(_.io.vdecl.get)
+    io.vdecl.get.valid := decls.map(_.valid).reduce(_ || _)
+    io.vdecl.get.bits  := Mux1H(decls.map(d => d.valid -> d.bits))
+  }
 
   // Per-Context attribution of the same stale events, keyed by the TARGET Context slot.
   // Each counter clears ONLY on its own Context's advanceGen (safe slot reuse, §8 step 7),
@@ -261,6 +269,12 @@ class CtxCsr(p: Parameters) extends Module {
     // park owner must ride the SAME pipeline: pass the owner captured at acceptance,
     // not the combinational input (which by then belongs to the next request).
     bank.io.reqOwner     := reqOwnerReg
+    bank.io.reqPc        := reqPcReg
+    // C048: dispatch-beat sideband for the declaration pulse (not the registered
+    // execute-beat owner/PC/DM used by the architectural CSR path).
+    bank.io.reqOwnerNow  := io.reqOwner
+    bank.io.reqPcNow     := io.reqPc
+    bank.io.reqFromDmNow := io.reqFromDm
     bank.io.reqFromDm    := reqFromDmReg
     bank.io.rs1          := io.rs1
     bank.io.counters.nRetired := io.perCtxNRetired(b)

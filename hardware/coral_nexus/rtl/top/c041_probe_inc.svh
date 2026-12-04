@@ -27,6 +27,31 @@
 // Nothing in this file advances the clock, evaluates logic, or re-samples:
 // the C++ probe reads these wires at the sole P1 pre-edge point of bp_tick.
 
+`ifdef CN_VME_NATIVE
+// Observe the very SRAM port that updates mem_data/mem_bval, not the
+// DBus offer: a suppressed byte has no effect even if the Core requested it.
+wire [CONTEXT_COUNT-1:0] cnpr_vec_wfire /*verilator public_flat*/;
+wire [31:0] cnpr_vec_en [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_vec_row [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_vec_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_vec_seq [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [15:0] cnpr_vec_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [7:0] cnpr_vec_sub [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_vec_bank [CONTEXT_COUNT] /*verilator public_flat*/;
+for (genvar c049 = 0; c049 < CONTEXT_COUNT; c049++) begin : g_c049_bank_observer
+  assign cnpr_vec_wfire[c049] = u_lsu.vec_own[c049] && u_lsu.ubank.wfire[c049]
+                               && !u_lsu.ubank.req_accept[c049];
+  assign cnpr_vec_en[c049] = u_lsu.ubank.wcur_en[c049];
+  // Both DBus rows and the current Frame stripe bases are bank-word aligned.
+  assign cnpr_vec_row[c049] = u_lsu.v_addr[c049];
+  assign cnpr_vec_pc[c049] = u_lsu.v_pc[c049];
+  assign cnpr_vec_seq[c049] = u_lsu.v_owner[c049].owner_op_seq;
+  assign cnpr_vec_gen[c049] = u_lsu.v_owner[c049].ctx_generation;
+  assign cnpr_vec_sub[c049] = u_lsu.v_owner[c049].subop_id;
+  assign cnpr_vec_bank[c049] = 32'(u_lsu.ubank.wcur_bank[c049]);
+end
+`endif
+
 // -------------------------------------------------------------------------
 // endpoint lifecycle command port (CMD_DRAIN / CMD_FINISH acceptance) and
 // the terminal store's actual stored-terminal resolution.

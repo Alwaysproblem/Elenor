@@ -226,12 +226,93 @@
 - **验证**：
   ```bash
   : "${EVIDENCE:?按总入口设置本卡新attempt}"
-  cn package --binding "$H/kernels/bindings/matmul_kblock.yaml" --config "$C2" --out "$EVIDENCE/package"   # package handler=C037
+  cn package --binding "$H/kernels/bindings/cs1_reference.yaml" --config "$C2" --out out/coral_nexus/C048/packages
   cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"        # runner=C019；本卡注册 VME kernel cases
+  CN_BUILD_VME_NATIVE=1 cn build --config "$C2" --out "$EVIDENCE/build"
   cn cosim --scenario "$H/verification/scenarios/w5_matmul_smoke.yaml" \
-       --backend rtl --rtl-tile-mask 0x1 --config "$C2" --out "$EVIDENCE/cosim"   # cosim 入口=C040；场景+schema 本卡生成（explicit package/input bindings/seed data，无 timing fallback）
+       --backend rtl --rtl-tile-mask 0x1 --config "$C2" --library "$EVIDENCE/build/libcn_cosim.so" --out "$EVIDENCE/cosim"
   ```
 - **通过/交接**：每族封印 package 可加载、binding 校验全过、每族 ≥1 精确正例 outputs+flags bitwise 过+尾块变体过；负例三拒留证；消费者 C052（资源复核/节点映射）、C053（全量交叉+区域）；W5-03 族由 C048..C051 合成，本卡后 VME 张量族完成。
+
+**验收边界**：W5 包合同与真实 oneTile 是两道门。[独立设计决策](C048_policy_transport_decision.md) 已获批准，第一批仅验收 `matmul_kblock` 和 `matmul_kblock_tail`。只有在生产 C2 RTL 上按 Task 核对 HBM 输出字节、退休流、VME/RVV 两套 flags 和资源闭包，才记 oneTile PASS。
+
+### 历史基线：G1 v9 通过，CS1 oneTile 尚无可安装包
+
+- [G1 v9](G1_contracts.md#c048-g1-reopen) 登记 matmul、conv、QK、AV 四族各两个 ID；尾块用 `c048_tm12` 自有表。正式 G1 gate 8/8，`cn unit --suite contracts` 1482 passed，`cn unit --suite w5` 225 passed。15 个历史包按原字节、原 hash 经生产 Loader 重载。
+- `cn package --binding …/cs1_reference.yaml` 对 8 个计算函数均生成双槽 ELF 和实测 Frame 账本；没有发布可安装包。用固定 Spike 执行实际 slot A ELF，8/8 正常返回，3056 个 BF16 输出字节对 C047 oracle 零差异。Spike 的合并 `fflags` 不是 DUT 的两套独立 flags。INT8 禁用行已在真实 `RvvCore` 单元复跑拒绝。
+- `cn package` 以 `NO_ABI`（exit 1）拒绝发布；`cn cosim` 以 `VME_POLICY_TRANSPORT_UNAVAILABLE`（exit 3）在启动前拒绝，没有 oneTile PASS。C048 不标 DONE，不向 C052/C053 提供虚构的 native release。
+- 可复核证据：`out/coral_nexus/C048/attempt-001/C048-w5-g1-evidence.tar.gz`，SHA-256 `5537014c8f2b9875332e39c06157497e2a4de40ba29ba65cebf715ef83be5173`。逐例输入、两槽映像、原始输出、门禁记录和摘要见同目录 `receipt.json` 及归档。
+
+### 首批 G1 v10 发布记录：matmul full / tail 原生包
+
+- W5 原生入口使用[声明载体 v2](../../../hardware/coral_nexus/protocol/w3_vme_decl_carrier_v2.json) 和最终链接 ELF 的半开指令区间。两个 binding 均可生成 A/B 两槽安装包并由生产 Loader 加载；tail 仍使用独立 `c048_tm12` 表，不回退到 reference。其余六个变体尚无原生入口。
+- `out/coral_nexus/C048/attempt-002/`：`g1.log` 记录 G1 8/8；contracts 回归 1494 passed，W5 回归 231 passed；`published-legacy-loads.json` 记录 15 个历史包的重载结果。v10 封印 SHA-256 `7bba4138c9699ab948be5890e93ddc532d65fdc86c5916a30103f1d242d1913e`；保留 v9 及 `attempt-001` 原证据。PROGRAM wire、数值 profile 及 C ABI v2 布局不变。
+- 可重载归档：`C048-matmul-g1-release-v10.tar.gz`，SHA-256 `d1fa8e6441e26c91f32136ce2908bb2845220545b76ed037d96b5e89912b69aa`；解包后，生产 Loader 从两个 `release.yaml` 验证四个映像。此归档不含 oneTile 数值验收。
+- oneTile 判据见 [`matmul_onetile.yaml`](../../../hardware/coral_nexus/verification/scenarios/matmul_onetile.yaml)。独立期望由 C047 提供；运行侧只播种输入。不以包加载、Core elaboration 或单元握手替代 DUT 结果。
+
+### C2 oneTile：matmul full / tail 通过（C048 部分验收）
+
+锁定容器内用 `build-017/libcn_cosim.so`（SHA-256 `42fa16589a0fd95e095d1fcb90f90ad5c3532ee85a94ad6a90f6e8441627cb91`）执行下列两个冷启动。两例都只播种输入；表中是从实际 HBM 读回的输出，不是 Frame 探针或 Spike 的结果。
+
+| 原生包               | 安装模式表  | HBM 对 C047    | 退休的 VTFMM / 全部指令 | VME OF/NV / RVV IEEE |
+| -------------------- | ----------- | -------------- | ----------------------- | -------------------- |
+| `matmul_kblock`      | `reference` | 512/512 B 一致 | 16 / 408                | `0x00` / `0x01`      |
+| `matmul_kblock_tail` | `c048_tm12` | 264/264 B 一致 | 5 / 246                 | `0x00` / `0x01`      |
+
+每例独立核对 TaskKey、Context/generation、包身份、退休流和两份 flags；自然结束，credit 与消息序号闭合，`unclosed=[]`。在各例实际采集记录的副本上，分别翻转输出位、VME 位和 RVV 位，六次均被判据拒绝。
+
+- 原始记录：`out/coral_nexus/C048/attempt-002/onetile-017/`。同级 `matmul-oneTile-receipt.json` 固定两份 `run_end.json`、输出和库摘要；可携归档 `C048-matmul-onetile-017.tar.gz` 的 SHA-256 为 `21d46d4fcc0ef1a46316264a34fd6f7964fa7e9372f035a5599570a1c394fc42`。
+- 当时的边界：`attempt-002` 未运行其余六例，错 seed 的 tail 包留有取消中的 ticket 和 program 引用（`negative-final/run/`，`INCOMPLETE_TIMEOUT`）。保留这次失败；修正后的端到端证据见下文。
+
+从仓库根目录复现这两个独立的冷启动。`$EVIDENCE` 用新的空目录以保留历史运行；`package_root` 由场景指定。
+
+```bash
+H=hardware/coral_nexus
+C2="$H/configs/cs1_c2.yaml"
+ROOT=out/coral_nexus/C048/native-matmul/native-release
+for k in matmul_kblock matmul_kblock_tail; do
+  cn package --binding "$H/kernels/bindings/$k.yaml" --config "$C2" --out "$ROOT/$k" || exit
+done
+CN_BUILD_VME_NATIVE=1 cn build --config "$C2" --out "$EVIDENCE/build" &&
+  cn cosim --scenario "$H/verification/scenarios/matmul_onetile.yaml" \
+    --backend rtl --rtl-tile-mask 0x1 --config "$C2" \
+    --library "$EVIDENCE/build/libcn_cosim.so" --out "$EVIDENCE/onetile"
+```
+
+### C2 oneTile：四族八例的数值验收
+
+`cs1_reference.yaml` 登记的 8 个 binding 均已生成 A/B 两槽原生包并通过生产 Loader；没有增加 Kernel ID 或改变 G1 v10。卷积在 Frame 中实际执行 im2col，QK 执行双转置，AV 转置概率矩阵之后使用原始 V。三族共享受控的 seed、MAC、drain 和 STOP 实现；full 卷积的第 27 个 K 元素单独运行 TK1，不补读第 28 个。暂存数据属于编译后的 Frame，不计作 DTCM slot scratch。
+
+`out/coral_nexus/C048/attempt-003/onetile-build017/` 使用上述 build-017 在 C2 上分别冷启动八次。下表为最终 HBM 与 C047 逐字节匹配数及实际退休的 VTFMM 指令数，不是 Spike 输出。
+
+| Kernel 族    | HBM full / tail（B） | VTFMM full / tail |
+| ------------ | -------------------- | ----------------- |
+| matmul       | 512 / 264            | 16 / 5            |
+| conv im2col  | 512 / 216            | 14 / 27           |
+| QK transpose | 512 / 264            | 16 / 5            |
+| AV product   | 512 / 264            | 8 / 5             |
+
+每例实测 VME OF/NV=`0x00`、RVV IEEE=`0x01`，匹配已接收的 TaskKey 和包身份；无 trap、未决票据或未释放资源。`baseline-receipt.json` 核验 16 个槽包、8 份运行封印及 24 个翻位负例。原始数据归档 `C048-eight-native-build017.tar.gz`，SHA-256 `75a5771af27f4fffc6874e2ccc5311ff827b3e8f2aa1d0bfa6e49c539ec85867`。这一收据只裁定正例，不裁定错 seed 后的取消回收。
+
+复现全部正例：用 `cn package --binding "$H/kernels/bindings/cs1_reference.yaml" --config "$C2" --out <package_root>` 生成集合；以 `verification/scenarios/w5_matmul_smoke.yaml` 作为 `cn cosim --scenario` 参数，指定 `--library`、C2 和 mask `0x1`。若包另存于新目录，复制场景，仅更改 `package_root` 为该目录的仓库相对路径；加载时重新验证全部 C047 期望。
+
+### C048 关闭：同库重放与拒绝回收
+
+**C048 DONE；不代表整个 W5-03 或 G3 gate 已通过。** `attempt-003/build-final/libcn_cosim.so`（SHA-256 `75a4b29171c703af4d635cc195c230fe3c231d5338b97981f0d7442bac160bf8`）重新跑完上表八例，并在同一库上执行三份由生产 Loader 接受的负包。下表的 fault 是独立只读探针采到的 RTL policy code，不是把超时翻译成拒绝。
+
+| 拒绝场景                                               | 首条 trap PC | 实际 RTL 判据                                          |
+| ------------------------------------------------------ | ------------ | ------------------------------------------------------ |
+| FP32 seed 写未对齐的 `mt1`                             | `0x20`       | `0x1c FIELD_BOUND_VIOL`：未产生 ZVT 工作，不记作已播种 |
+| seed 写合法对齐的 `mt4`，首个 MAC 使用未初始化的 `mt0` | `0x60`       | `0x14 UNSEEDED_DST_TILE`                               |
+| reference 表中已登记但禁用的 INT8 模式                 | `0x34`       | `0x1b DISABLED_MODE`                                   |
+
+三例均为受控 `FAIL`（exit 1）：没有 HBM 成功输出或 flags 快照，每例恰有实际故障记录。七阶段 reset 均收到真实 ACK，`unclosed=[]`、`residual_pending=[]`。取消后，只有在 Region 义务已结清且同代 Context 已取消或不能发射时，FAILED 才不再阻塞后端 drain；INVALIDATE 仍等程序引用、活动事件和 consumer pin，未来用量由授权的 abandon 释放，随后 REBUILD 再检查事件表已空。
+
+G1 封印维持 v10。W5 回归 236 passed（含 f32 伪装输出与缺失 ins/outs 的构建拒绝），contracts 1494 passed；C045 回归 4 passed，5/5 个 mutant 被检出。C052 可使用 `packages/<kernel>/slot_freeze.json` 与 `native_build_report.json` 核对两槽代码、DTCM 和 Frame 台账；C053 使用 `final/positive-receipt.json` 与 `final/` 下的 `seed1-receipt.json`、`seed4-receipt.json`、`int8-receipt.json`。
+
+范围：上述八个程序的 MAC 目的均为 `mt0`。未把 VTZERO 的分组对齐检查扩为所有 MAC 的新合同；`tb_chain_decl` 的 `mt1` / `mt2` 是逻辑 chain 测例，不是这些编号可用作物理 BF16 MAC 目的的证明。
+
+`out/coral_nexus/C048/attempt-003/C048-final-onetile.tar.gz`（SHA-256 `9eb0655fc5c434246a3fcb4aec44f7750e2660107c5e9d519c1a84716bdd2534`）包含所选 `.so`、物化清单、槽包、实际输出、退休流、策略故障采样及运行封印。从归档重新核验的正例与三份负例收据均与原件逐字节相同。
 
 <a id="c049"></a>
 
@@ -249,12 +330,42 @@
 - **验证**：
   ```bash
   : "${EVIDENCE:?按总入口设置本卡新attempt}"
-  cn package --binding "$H/kernels/bindings/reduce_sum.yaml" --config "$C2" --out "$EVIDENCE/package"    # package=C037
-  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"        # runner=C019；本卡注册 RVV kernel cases
-  cn cosim --scenario "$H/verification/scenarios/w5_rvv_smoke.yaml" \
-       --backend rtl --rtl-tile-mask 0x1 --config "$C2" --out "$EVIDENCE/cosim"   # 场景本卡生成
+  # 从仓库根目录执行，EVIDENCE 为仓库内新的相对路径。单个 reduce_sum 包不足以跑 12 例。
+  cn package --binding "$H/kernels/bindings/reduce_sum.yaml" --config "$C2" --out "$EVIDENCE/package"
+  cn package --binding "$H/kernels/bindings/cs1_reference.yaml" --config "$C2" --out "$EVIDENCE/packages"
+  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"
+  CN_BUILD_VME_NATIVE=1 cn build --config "$C2" --out "$EVIDENCE/build"
+  python - "$H/verification/scenarios/w5_rvv_smoke.yaml" "$EVIDENCE" <<'PY'
+  import sys
+  from pathlib import Path
+  import yaml
+  scenario, out = map(Path, sys.argv[1:])
+  plan = yaml.safe_load(scenario.read_bytes())
+  plan["package_root"] = str(out / "packages")
+  (out / "rvv.yaml").write_text(yaml.safe_dump(plan, sort_keys=False))
+  PY
+  cn cosim --scenario "$EVIDENCE/rvv.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --config "$C2" --library "$EVIDENCE/build/libcn_cosim.so" --out "$EVIDENCE/cosim"
   ```
 - **通过/交接**：四族封印可加载+每族 ≥1 精确正例 bitwise 过+尾块/掩码变体过；负例=binding 缺方程/表源字段→构建拒、使用 oracle 未覆盖指令→构建期拒；消费者 C050/C051（复用原语与 packing）、C052、C053。
+
+### C049 的包和 oneTile 证据
+
+`rvv_frame` 不是 VME launch。add 和 RoPE 有两项输入，其余四个算子只有一项；不得补虚拟输入以凑成三个 descriptor。输出在最后一项，传输范围等于 BF16 逻辑字节数。生产 C2 库启用 RVV 硬件，但本类包不安装 VME policy，也不启动 VME mover。`cs1_reference.yaml` 同时发布原有 VME 和新的 RVV 镜像；两槽都经过只读 Production Loader。
+
+验收分开检查三件事：
+
+- **算什么**：`pow` 是平方；`reduce_sum` 从 `+0` 按索引递增逐项 FP32 加法；RoPE 从封印的交错 cos/sin BF16 表读取第二操作数；packing 将 `[N,2]` 转置为 `[2,N]`。场景取 `N=8` 和 `N=5`。每例独立比较实际 HBM 字节和任务所属 RVV 退休流的 IEEE flags，而非 VME 的 OF/NV 账本。
+- **能否发布**：构建和 Loader 对真实 ELF 的可执行段做相同的指令覆盖检查。缺方程、缺 RoPE 表源、指令未获 oracle 覆盖都不能生成发布包。
+- **有没有越界写**：只读回 Y 不足以验证写掩码，因为输出 DMA 不传 Y 后面的 Frame 字节。原生探针在 L1 bank 实际写握手处取逐字节使能；packing 尾块两次 store 必须分别只写 10 字节。第一行误写第二行的活数据，即使随后被第二次 store 覆盖，也应失败。
+
+G1 已从 v10 定向重开为 v11（SHA-256 `68e3720d15f0ea6906c69202f24264b3f8497244de9a0915c7702659e52a955d`）。封印输入中只有 `w5_package.contract.yaml` 改变，八份生成物逐字节不变；v10 原件保存在 `protocol/PROTOCOL_FREEZE.v10.json`。正式 Loader 重读 15 个旧包，C048 的 16 个 A/B 包哈希与原验收相同。
+
+正式 C2 库 SHA-256 为 `b780bca09d486eb8e1ceb586c976917d0ece79cde51b08864e76c90629b8f1e3`。六种算子的 full/tail 共 12 例均冷启动成功，186 个实际 HBM 输出字节与 oracle 相同。add、reduce_sum、RoPE 的 RVV flags 为 `NX`，pow 为 `OF|NX`，ReLU 和 packing 为零。每次实际 SRAM 写使能均按所属退休 store 核对，而不是只取所有写地址的并集。同库 C048 八例、原生标量 C2 十二例均通过，含双 Context 同时执行；未把整个 G3 gate 标为完成。
+
+**C049 DONE；可向 C050/C051/C052/C053 交接。** 两个能被生产 Loader 接受的 `packing_tail` 缺陷包在同一库上给出互补证据：仅去掉两次收窄的 mask，HBM 和实际写使能仍正确，但多出 `NV`（`0x10`）；仅去掉两次 store 的 mask，HBM 与 flags 仍正确，但第一行多写第二行的 6 字节，第二行另越界 6 字节。两者均被拒绝。`out/coral_nexus/C049/attempt-001/acceptance/{receipt,negative-receipt}.json` 记录正反结果；`C049-acceptance.tar.gz` 包含正式模型、两槽发布包、实际输出、退休流与逐字节 SRAM 探针，供独立复核。
+
+正式封印后 G1 为 8/8，`contracts-official/` 为 1494 passed，最终 `w5-official-final/` 为 305 passed。归档 SHA-256 `a0ccf08ad623219f684b4f79aba06af71693dbf9522be7397d69bafd0ef520fb`；从归档中的 ELF、输出、退休流及 SRAM 探针重算的收据与 `acceptance/receipt.json` 逐字节相同。
 
 <a id="c050"></a>
 

@@ -56,6 +56,7 @@ def test_c045_artifacts_present() -> None:
   for name in (
     "0302-global-whitelist-bypass.patch",
     "0302-cleared-no-restore-check.patch",
+    "0302-vtzero-skip-mtd-align.patch",
     "0302-chain-skip-seed-check.patch",
     "0302-final-skip-drain-whitelist.patch",
   ):
@@ -87,6 +88,9 @@ def test_c045_policy_install_chain_and_table_driven_modes_pass(c045_report: dict
   c5 = cases["05_invalidate_bad_digest_and_c048_custom_template"]
   assert c5["pass"] is True and c5["inv_closed"] is True and c5["bad_digest_rej"] is True
   assert c5["c048_ok"] is True
+  c6 = cases["06_vtzero_mtd_alignment"]
+  assert c6["pass"] is True and c6["seed1_fp32_rej"] is True
+  assert c6["seed2_bf16_rej"] is True and c6["seed4_ok"] is True
 
 
 def test_c045_chain_decl_drain_whitelist_and_f1_to_f8_pass(c045_report: dict[str, Any]) -> None:
@@ -114,4 +118,5 @@ def test_c045_paired_mutants_all_killed(c045_report: dict[str, Any]) -> None:
   assert kills["cleared_no_restore_check"] is True
   assert kills["chain_skip_seed_check"] is True
   assert kills["final_skip_drain_whitelist"] is True
+  assert kills["vtzero_skip_mtd_align"] is True
   assert c045_report["overall_pass"] is True

@@ -247,7 +247,8 @@ module tb_scalar_helper_issue
     .DESC_COUNT(DESC_COUNT), .EVENTS(EVENTS), .OPERANDS(OPERANDS)
   ) adapter (
     .clk_i(clk), .rst_ni(rst_n),
-    .launch_desc_i(launch_desc), .wait_events_i(wait_events),
+     .launch_desc_i(launch_desc), .wait_events_i(wait_events),
+    .desc_count_i(32'(DESC_COUNT)),
     .instr_valid_i(instr_valid), .instr_ready_o(instr_ready),
     .instr_i(instr), .rs1_operand_i(rs1_op), .owner_i(owner),
     .op_seq_i(op_seq), .rsp_o(rsp),
@@ -348,6 +349,9 @@ module tb_scalar_helper_issue
     .outstanding_o(lsu_outstanding), .accepted_o(lsu_accepted), .terminal_o(lsu_terminal),
     .wait_bank_o(lsu_wait_bank), .wait_mshr_o(lsu_wait_mshr), .stale_o(lsu_stale),
     .spm_req_i(spm_req), .spm_rsp_o(spm_rsp),
+    .vec_req_valid_i('0), .vec_req_ready_o(), .vec_req_i(),
+    .vec_rsp_valid_o(), .vec_rsp_ready_i('0), .vec_rsp_o(),
+    .vec_accepted_o(), .vec_terminal_o(), .vec_fault_o(), .vec_busy_o(),
     .inv_valid_i('0), .inv_ready_o(), .inv_bank_i('0), .inv_addr_i('0), .inv_len_i('0),
     .inv_ack_o(), .inv_rej_o(), .inv_rej_code_o(),
     .spm_accepted_o(spm_acc), .spm_terminal_o(spm_term),

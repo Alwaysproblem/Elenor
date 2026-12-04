@@ -1,0 +1,34 @@
+--- a/hdl/verilog/rvv/design/rvv_backend_retire.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+@@ -352,16 +352,28 @@
+ endgenerate
+ 
+ // retire information for the RetirementBuffer
++  logic [`NUM_RT_UOP-1:0] rvvrob2rt_write_valid;
+   always_comb begin
+     for(int j=0;j<`NUM_RT_UOP;j++) begin
+-      rvvrob2rt_valid[j]        = rob2rt_write_valid[j] &
++      // C048: a vector store writes no register, so the register-write handshake never
++      // fires for it. Export the real last-uop retirement of a non-writing uop instead
++      // (a store's result only arrives after every beat). w_valid stays clear, so no VRF
++      // write is synthesized; the scalar ROB matches this pulse by its RobTag.
++      rvvrob2rt_write_valid[j]  = rob2rt_write_valid[j] &
+                                   rt2rob_write_ready[j] &
+                                   !rob2rt_write_data[j].cancelled &
+-                                  rob2rt_write_data[j].w_valid & 
++                                  rob2rt_write_data[j].w_valid &
+                                   rob2rt_write_data[j].res_updating_end;
++      rvvrob2rt_valid[j]        = rvvrob2rt_write_valid[j] |
++                                  (rob2rt_write_valid[j] &
++                                   rt2rob_write_ready[j] &
++                                   !rob2rt_write_data[j].cancelled &
++                                   !rob2rt_write_data[j].trap_flag &
++                                   !rob2rt_write_data[j].w_valid &
++                                   rob2rt_write_data[j].res_updating_end);
+ 
+       rvvrob2rt_data[j]         = rob2rt_write_data[j];
+-      rvvrob2rt_data[j].w_valid = rvvrob2rt_valid[j];  
++      rvvrob2rt_data[j].w_valid = rvvrob2rt_write_valid[j];
+ 
+     `ifdef RVVI_ON
+       if(rob2rt_write_data[j].w_type==VRF) begin

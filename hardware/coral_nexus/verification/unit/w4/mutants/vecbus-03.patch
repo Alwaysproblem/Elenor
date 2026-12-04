@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -1803,7 +1803,7 @@
+             end else if (v_cancel[c]) begin
+               vec_publish(c, v_owner[c], v_bmask[c], ISOLATED, ERR_NONE,
+                           v_row[c]);
+-            end else if ((v_bmask[c] & v_wmask[c]) != v_wmask[c]) begin
++            end else if (1'b0) begin
+               // A requested byte was never written: never invent data.
+               vec_publish(c, v_owner[c], v_bmask[c], FAULTED,
+                           ERR_UNINITIALIZED, '0);

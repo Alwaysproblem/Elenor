@@ -31,6 +31,7 @@ module coral_tile_scalar_top
   parameter int unsigned RETIRE_LANES = 8,
   localparam int unsigned BANKS = BANK_COUNT,
   localparam int unsigned NSLOTS = SLOT_COUNT,
+  localparam int unsigned PROG_SLOT_W = (PROG_SLOTS <= 1) ? 1 : $clog2(PROG_SLOTS),
   localparam int unsigned CTX_AW = (CONTEXT_COUNT <= 1) ? 1 : $clog2(CONTEXT_COUNT),
   localparam int unsigned BANK_IDX_W = (BANKS <= 1) ? 1 : $clog2(BANKS),
   localparam int unsigned BANK_ADDR_W = (BANK_BYTES <= 1) ? 1 : $clog2(BANK_BYTES),
@@ -92,8 +93,63 @@ module coral_tile_scalar_top
   // ---- native retirement stream: 16 slots x 512 bits (16 LE u32 words) ----
   output logic [15:0]    retire_valid_o,
   output logic [8191:0]  retire_records_o
+`ifdef CN_VME_NATIVE
+  ,
+  // ---- C048 native VME: trusted policy stream (C045; identity-bound) ----
+  input  logic          policy_load_valid_i,
+  output logic          policy_load_ready_o,
+  input  logic [63:0]   load_program_id_i,
+  input  logic [63:0]   load_version_i,
+  input  logic [255:0]  load_package_hash_i,
+  input  logic [63:0]   load_program_epoch_i,
+  input  logic [63:0]   load_slot_addr_i,
+  input  logic [63:0]   policy_load_word_i,
+
+  // ---- C048 native VME: sealed asm ranges (text-relative half-open) ----
+  input  logic          range_load_valid_i,
+  output logic          range_load_ready_o,
+  input  logic [63:0]   range_load_program_id_i,
+  input  logic [63:0]   range_load_version_i,
+  input  logic [255:0]  range_load_package_hash_i,
+  input  logic [63:0]   range_load_program_epoch_i,
+  input  logic [63:0]   range_load_slot_addr_i,
+  input  logic [31:0]   range_load_count_i,
+  input  logic [63:0]   range_begin_i,
+  input  logic [63:0]   range_end_i,
+  input  logic          range_first_i,
+  input  logic          range_last_i,
+  output logic [PROG_SLOTS-1:0] vme_policy_active_o,
+  output logic [PROG_SLOTS-1:0] vme_range_active_o,
+
+  // ---- C048 task-level two-ledger evidence (latched, level held) ----
+  output logic          task_flags_valid_o,
+  output logic          task_flags_vme_valid_o,
+  output logic          task_flags_collision_o,
+  output logic [63:0]   task_flags_ctx_slot_o,
+  output logic [63:0]   task_flags_ctx_generation_o,
+  output logic [63:0]   task_flags_program_id_o,
+  output logic [63:0]   task_flags_program_version_o,
+  output logic [31:0]   task_flags_program_epoch_o,
+  output logic [63:0]   task_flags_slot_address_o,
+  output logic [4:0]    task_flags_rvv_fflags_o,
+  output logic          task_flags_rvv_vxsat_o,
+  output logic [4:0]    task_flags_vme_fflags_o,
+  output logic          task_flags_task_valid_o,
+  output logic [63:0]   task_flags_task_launch_generation_o,
+  output logic [63:0]   task_flags_task_root_launch_generation_o,
+  output logic [63:0]   task_flags_task_dispatch_ordinal_o,
+  output logic [63:0]   task_flags_task_task_id_o,
+  output logic [63:0]   task_flags_task_context_handle_o
+`endif
 );
 
+`ifdef CN_VME_NATIVE
+  localparam int unsigned LC_DESC_SLOTS = 4;
+  localparam int unsigned MFE_LOCAL_BYTES = 4096;
+`else
+  localparam int unsigned LC_DESC_SLOTS = 2;
+  localparam int unsigned MFE_LOCAL_BYTES = 2048;
+`endif
   // frozen generated-header CSR constant widths; repo-convention waiver.
   // Included inside the module scope like every other endpoint module, so
   // compilation-unit leakage is never load-bearing here.
@@ -205,6 +261,90 @@ module coral_tile_scalar_top
     .warm_hit_count_o(), .inv_count_o()
   );
 
+
+
+`ifdef CN_VME_NATIVE
+  // ---- pending trusted setup placements (text_base/len by slot ADDRESS) ----
+  // Installed as soon as the trusted setup beat is accepted, independent of
+  // PROGRAM_READ/resident state, so an early range stream can stage against a
+  // real bounded text window without a circular wait. Resolution to a live
+  // program slot happens only when that slot's verified identity appears.
+  localparam int unsigned VMEPL_SLOTS = 8;
+  logic                   vmepl_valid [VMEPL_SLOTS];
+  logic [63:0]            vmepl_pid [VMEPL_SLOTS];
+  logic [63:0]            vmepl_ver [VMEPL_SLOTS];
+  logic [255:0]           vmepl_hash[VMEPL_SLOTS];
+  logic [63:0]            vmepl_epoch[VMEPL_SLOTS];
+  logic [63:0]            vmepl_slot[VMEPL_SLOTS];
+  logic [63:0]            vmepl_base[VMEPL_SLOTS];
+  logic [63:0]            vmepl_len [VMEPL_SLOTS];
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      for (int i = 0; i < VMEPL_SLOTS; i++) begin
+        vmepl_valid[i] <= 1'b0;
+        vmepl_pid[i] <= '0; vmepl_ver[i] <= '0; vmepl_hash[i] <= '0;
+        vmepl_epoch[i] <= '0; vmepl_slot[i] <= '0;
+        vmepl_base[i] <= '0; vmepl_len[i] <= '0;
+      end
+    end else if (setup_valid_i && setup_ready_o) begin
+      for (int i = 0; i < VMEPL_SLOTS; i++) begin
+        if (vmepl_valid[i] &&
+            vmepl_pid[i] == setup_program_id_i64 &&
+            vmepl_ver[i] == setup_version_i64 &&
+            vmepl_hash[i] == setup_package_hash_i256 &&
+            vmepl_epoch[i] == setup_program_epoch_i64 &&
+            vmepl_slot[i] == setup_slot_i64) begin
+          vmepl_base[i] <= setup_text_base_i64;
+          vmepl_len[i]  <= setup_text_len_i64;
+        end
+      end
+      for (int i = 0; i < VMEPL_SLOTS; i++) begin
+        if (!vmepl_valid[i]) begin
+          vmepl_valid[i] <= 1'b1;
+          vmepl_pid[i] <= setup_program_id_i64;
+          vmepl_ver[i] <= setup_version_i64;
+          vmepl_hash[i] <= setup_package_hash_i256;
+          vmepl_epoch[i] <= setup_program_epoch_i64;
+          vmepl_slot[i] <= setup_slot_i64;
+          vmepl_base[i] <= setup_text_base_i64;
+          vmepl_len[i]  <= setup_text_len_i64;
+          break;
+        end
+      end
+    end
+  end
+
+  logic [PROG_SLOTS-1:0] vme_slot_place_valid;
+  logic [PROG_SLOTS*64-1:0] vme_slot_text_base, vme_slot_text_len;
+  always_comb begin
+    vme_slot_place_valid = '0;
+    vme_slot_text_base   = '0;
+    vme_slot_text_len    = '0;
+    for (int s = 0; s < PROG_SLOTS; s++) begin
+      for (int i = 0; i < VMEPL_SLOTS; i++) begin
+        if (vmepl_valid[i] &&
+            ident_valid[s] && is_slot_valid[s] &&
+            vmepl_pid[i]   == ident_pid[s*64 +: 64] &&
+            vmepl_ver[i]   == ident_ver[s*64 +: 64] &&
+            vmepl_hash[i]  == ident_hash[s*256 +: 256] &&
+            vmepl_epoch[i] == ident_epoch[s*64 +: 64] &&
+            vmepl_slot[i]  == ident_addr[s*64 +: 64]) begin
+          vme_slot_place_valid[s] = 1'b1;
+          vme_slot_text_base[s*64 +: 64] = vmepl_base[i];
+          vme_slot_text_len [s*64 +: 64] = vmepl_len[i];
+        end
+      end
+    end
+  end
+`else
+  logic [PROG_SLOTS-1:0] vme_slot_place_valid;
+  logic [PROG_SLOTS*64-1:0] vme_slot_text_base, vme_slot_text_len;
+  assign vme_slot_place_valid = '0;
+  assign vme_slot_text_base = '0;
+  assign vme_slot_text_len = '0;
+`endif
+
   // ==================================================================
   // core wrapper
   // ==================================================================
@@ -229,6 +369,110 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0] core_backend_drained, core_tile_quiescent_x;
   logic [CONTEXT_COUNT-1:0] core_task_stop_valid, core_task_retired, core_exec_drained;
   logic [CONTEXT_COUNT*64-1:0] core_task_stop_owner;
+`ifdef CN_VME_NATIVE
+  // ---- native VME Core exports (wrapper flat names from CoreEmit) ----
+  localparam int unsigned VME_N = 4;
+  logic [CONTEXT_COUNT-1:0] vme_e1_req, vme_e1_allow, vme_e1_redirect, vme_e1_parked;
+  logic [CONTEXT_COUNT*32-1:0] vme_e1_head_seq;
+  logic [VME_N-1:0] vme_e2_valid, vme_e2_is_tile;
+  logic [VME_N-1:0][CTX_AW-1:0] vme_e2_ctx;
+  logic [VME_N-1:0][3:0] vme_e2_op_class;
+  logic [VME_N*64-1:0] vme_e2_tag_flat;
+  logic [VME_N-1:0] vs_valid, vs_fire, vs_clamp, vs_is_tn, vs_prev_vl_nz;
+  logic [VME_N*4-1:0] vs_op_class, vs_tile_idx;
+  logic [VME_N*2-1:0] vs_seed_kind;
+  logic [VME_N*3-1:0] vs_frm;
+  logic [VME_N*32-1:0] vs_vtype, vs_mtype, vs_pc;
+  logic [VME_N*16-1:0] vs_ctx_gen;
+  logic [15:0] e1_snap_vl;
+  logic [63:0] e1_snap_vtype, e1_snap_mtype;
+  logic [VME_N-1:0][CTX_AW-1:0] vs_ctx;
+  logic [VME_N-1:0][63:0] vs_robtag;
+  logic [VME_N*64-1:0] vs_rob_tag_flat;
+  logic [VME_N-1:0] vme_mode_reject;
+  logic [VME_N-1:0] rvv_fl_valid, rvv_fl_owner, zvt_fl_valid, zvt_fl_owner;
+  logic [VME_N*64-1:0] rvv_fl_tag_flat, zvt_fl_tag_flat;
+  logic [VME_N*5-1:0] rvv_fl_fflags, zvt_fl_fflags;
+  logic [VME_N-1:0] rvv_fl_vxsat;
+  logic [CONTEXT_COUNT*5-1:0] cn_ctx_fflags, cn_ctx_zvt_fflags;
+  logic [CONTEXT_COUNT-1:0] cn_ctx_vxsat;
+  logic zvt_compute_done, zvt_state_committed, zvt_busy, zvt_mode_fault, vme_lsu_owner_err;
+  logic [63:0] zvt_state_committed_tag;
+  logic zvt_vme_rt_valid;
+  logic [63:0] zvt_vme_rt_tag;
+  logic [CTX_AW-1:0] zvt_mode_fault_owner;
+  logic [63:0] zvt_mode_fault_tag;
+  logic [CONTEXT_COUNT-1:0] decl_valid;
+  logic [CONTEXT_COUNT*3-1:0] decl_kind;
+  logic [CONTEXT_COUNT*8-1:0] decl_chain;
+  logic [CONTEXT_COUNT*32-1:0] decl_pc, decl_owner_seq;
+  logic [CONTEXT_COUNT*16-1:0] decl_owner_gen;
+  logic [CONTEXT_COUNT*8-1:0] decl_owner_subop;
+  logic [CONTEXT_COUNT-1:0] decl_owner_slot;
+  logic [31:0] dbus_owner_slot, dbus_owner_seq;
+  logic [15:0] dbus_owner_gen;
+  logic [7:0] dbus_owner_subop;
+  // real vector DBus + per-Context vector channel
+  logic        vdbus_valid, vdbus_ready, vdbus_write;
+  logic [31:0] vdbus_pc, vdbus_addr, vdbus_wmask;
+  logic [5:0]  vdbus_size;
+  logic [255:0] vdbus_wdata, vdbus_rdata;
+  c031_lsu_pkg::owner_t vdbus_owner;
+  logic [CONTEXT_COUNT-1:0] vec_valid, vec_ready, vec_rsp_valid, vec_rsp_ready;
+  vec_request_t  vec_req  [CONTEXT_COUNT];
+  vec_response_t vec_rsp  [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] vec_cancel, vec_outstanding, vec_drain;
+  logic [CONTEXT_COUNT-1:0] vec_err_valid, vec_err_ready, vec_bridge_inv;
+  logic [3:0] vec_err_code [CONTEXT_COUNT];
+  c031_lsu_pkg::owner_t vec_err_owner [CONTEXT_COUNT];
+  // native mover hand-off
+  logic        mv_desc_valid, mv_desc_ready;
+  mfe_desc_t   mv_desc;
+  logic        mv_term_ready, mfe_term_fire_w;
+  logic [CONTEXT_COUNT-1:0] mv_inputs_ready, mv_output_ready;
+  logic [CONTEXT_COUNT*2-1:0] mv_input_done;
+  logic [CONTEXT_COUNT-1:0] mv_busy, mv_work_pending, mv_fault, mv_cancelled;
+  logic [CONTEXT_COUNT*3-1:0] mv_outstanding;
+  logic [CONTEXT_COUNT*4-1:0] mv_state;
+  logic        mv_cancel_valid; logic [31:0] mv_cancel_txn;
+  logic [CONTEXT_COUNT-1:0] mv_phase_valid, mv_phase_ready, mv_phase_dir;
+  owner_t [CONTEXT_COUNT-1:0] mv_phase_owner;
+  logic [CONTEXT_COUNT-1:0] final_store_visible_q, entry_start_pending_q;
+  logic [CONTEXT_COUNT-1:0] entry_start_gated_w;
+  logic        mfe_desc_mux_valid, mfe_desc_mux_ready;
+  logic [CONTEXT_COUNT-1:0] ep_launch_pending;
+  mfe_desc_t   mfe_desc_mux;
+  logic        lc_desc_fire;
+  logic        desc_arb_q;
+  logic        final_store_pending_q [CONTEXT_COUNT];
+  logic [31:0] lc_mfe_txn, lc_mfe_bid, lc_mfe_bgen, lc_mfe_boff, lc_mfe_loff, lc_mfe_bytes;
+  logic        lc_desc_dir_in;
+  logic [15:0] lsu_cancel_gen [CONTEXT_COUNT];
+  always_comb for (int c = 0; c < CONTEXT_COUNT; c++)
+    lsu_cancel_gen[c] = core_per_ctx_gen[c*16 +: 16];
+  // engine status
+  logic [CONTEXT_COUNT-1:0] native_region_busy, native_region_ended;
+  logic [CONTEXT_COUNT-1:0][2:0] native_lease_phase;
+  logic [CONTEXT_COUNT-1:0] native_lease_fault, native_lease_fault_valid;
+  logic [CONTEXT_COUNT-1:0][4:0] native_lease_fault_code;
+  logic native_engine_fault;
+  logic [7:0] native_engine_fault_code;
+  logic [CONTEXT_COUNT-1:0] sn_valid, sn_ok, sn_vme_valid;
+  logic [CONTEXT_COUNT-1:0][15:0] sn_gen;
+  logic [CONTEXT_COUNT-1:0][63:0] sn_pid, sn_ver, sn_slot;
+  logic [CONTEXT_COUNT-1:0][31:0] sn_epoch;
+  logic [CONTEXT_COUNT-1:0][4:0] sn_rvv, sn_vme;
+  logic [CONTEXT_COUNT-1:0] task_end_valid_w, task_end_ok_w;
+  logic [CONTEXT_COUNT-1:0][63:0] e1_snap64;
+  localparam int unsigned RV_RET_LANES = CONTEXT_COUNT*RETIRE_LANES;
+  logic [RV_RET_LANES-1:0] rv_ret_valid, rv_ret_vtmv;
+  logic [RV_RET_LANES-1:0][CTX_AW-1:0] rv_ret_ctx;
+  logic [RV_RET_LANES-1:0][15:0] rv_ret_gen;
+  logic [RV_RET_LANES-1:0][31:0] rv_ret_seq;
+  always_comb for (int c = 0; c < CONTEXT_COUNT; c++)
+    e1_snap64[c] = {e1_snap_mtype[c*32 +: 32], e1_snap_vl[c*8 +: 8], 24'd0};
+  logic [CONTEXT_COUNT-1:0] sn_xs;
+`endif
   // helper handshake: nx_issue_* is the Core's side, hx_adp_* the adapter's
   // side. Outside VERILATOR they are the same net; under VERILATOR the C041 T-11
   // test-only gate (after u_core, below) sits between them and is a
@@ -277,6 +521,8 @@ module coral_tile_scalar_top
   logic [15:0] core_sc_src_ctx_generation, core_sc_sink_ctx_generation;
   logic [31:0] core_sc_src_owner_op_seq, core_sc_sink_owner_op_seq;
   logic [2:0]  core_sc_src_carried;
+  // Scalar proof owner fields are always driven by the Core tap.
+  assign core_sc_src_carried = 3'b111;
 `ifdef VERILATOR
   // Test-only store-completion latency: an exact fixed-latency pipeline on the
   // single storeComplete stream. A pulse on the source at edge S leaves the
@@ -348,6 +594,7 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT*RETIRE_LANES*32-1:0] rt_owner_seq, rt_dbg_pc, rt_dbg_inst, rt_dbg_data;
   logic [CONTEXT_COUNT*RETIRE_LANES*16-1:0] rt_owner_gen;
   logic [CONTEXT_COUNT*RETIRE_LANES*8-1:0] rt_owner_subop;
+
   logic [CONTEXT_COUNT*RETIRE_LANES*7-1:0] rt_dbg_idx;
   logic [CONTEXT_COUNT*RETIRE_LANES-1:0] rt_dbg_valid, rt_dbg_trap;
   logic [CONTEXT_COUNT*RETIRE_LANES-1:0] rt_delta_valid;
@@ -368,85 +615,119 @@ module coral_tile_scalar_top
       rt_delta_rvx[gfp], rt_delta_rff[gfp], rt_delta_vxsat[gfp], rt_delta_fflags[gfp*5 +: 5]};
   end endgenerate
 
+  // Retire-debug DATA width per Context: the native RVV core's debug
+  // `data` field is rvvVlen (128); the scalar cores export xlen (32).
+  // The VME wrapper's flat bus is CONTEXT_COUNT*128 with Context c at
+  // bit 128*c (see generated/nexus_core_wrap_c2_vme.sv), so a 32-bit
+  // stride would fold Context 1's data out of Context 0's zero-extended
+  // word (all-zero ctx1 retire data, the nativescalar_c2 dual-context
+  // mismatch). The fold selects the LOW 32 bits of each Context's word.
+`ifdef CN_VME_NATIVE
+  localparam int unsigned DBG_DATA_W = 128;
+`else
+  localparam int unsigned DBG_DATA_W = 32;
+`endif
   // per-instruction-lane retire debug nets; the wrapper exposes one flat bus
   // per lane index (all contexts packed) and the record assembly wants one
   // flat bus per (context, lane), so the fold happens here.
   logic [CONTEXT_COUNT-1:0]      dbgi0_valid, dbgi0_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi0_pc, dbgi0_inst, dbgi0_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi0_pc, dbgi0_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi0_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi0_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi1_valid, dbgi1_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi1_pc, dbgi1_inst, dbgi1_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi1_pc, dbgi1_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi1_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi1_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi2_valid, dbgi2_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi2_pc, dbgi2_inst, dbgi2_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi2_pc, dbgi2_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi2_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi2_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi3_valid, dbgi3_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi3_pc, dbgi3_inst, dbgi3_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi3_pc, dbgi3_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi3_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi3_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi4_valid, dbgi4_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi4_pc, dbgi4_inst, dbgi4_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi4_pc, dbgi4_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi4_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi4_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi5_valid, dbgi5_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi5_pc, dbgi5_inst, dbgi5_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi5_pc, dbgi5_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi5_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi5_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi6_valid, dbgi6_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi6_pc, dbgi6_inst, dbgi6_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi6_pc, dbgi6_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi6_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi6_idx;
   logic [CONTEXT_COUNT-1:0]      dbgi7_valid, dbgi7_trap;
-  logic [CONTEXT_COUNT*32-1:0]   dbgi7_pc, dbgi7_inst, dbgi7_data;
+  logic [CONTEXT_COUNT*32-1:0]   dbgi7_pc, dbgi7_inst;
+  logic [CONTEXT_COUNT*DBG_DATA_W-1:0] dbgi7_data;
   logic [CONTEXT_COUNT*7-1:0]    dbgi7_idx;
   generate for (gfp = 0; gfp < CONTEXT_COUNT; gfp++) begin : gen_dbg_fold
     assign rt_dbg_valid[gfp*RETIRE_LANES+0] = dbgi0_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+0]  = dbgi0_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+0)*32 +: 32]   = dbgi0_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+0)*32 +: 32] = dbgi0_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+0)*32 +: 32] = dbgi0_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+0)*32 +: 32] = dbgi0_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+0)*7 +: 7]    = dbgi0_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+1] = dbgi1_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+1]  = dbgi1_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+1)*32 +: 32]   = dbgi1_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+1)*32 +: 32] = dbgi1_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+1)*32 +: 32] = dbgi1_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+1)*32 +: 32] = dbgi1_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+1)*7 +: 7]    = dbgi1_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+2] = dbgi2_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+2]  = dbgi2_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+2)*32 +: 32]   = dbgi2_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+2)*32 +: 32] = dbgi2_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+2)*32 +: 32] = dbgi2_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+2)*32 +: 32] = dbgi2_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+2)*7 +: 7]    = dbgi2_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+3] = dbgi3_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+3]  = dbgi3_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+3)*32 +: 32]   = dbgi3_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+3)*32 +: 32] = dbgi3_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+3)*32 +: 32] = dbgi3_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+3)*32 +: 32] = dbgi3_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+3)*7 +: 7]    = dbgi3_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+4] = dbgi4_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+4]  = dbgi4_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+4)*32 +: 32]   = dbgi4_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+4)*32 +: 32] = dbgi4_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+4)*32 +: 32] = dbgi4_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+4)*32 +: 32] = dbgi4_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+4)*7 +: 7]    = dbgi4_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+5] = dbgi5_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+5]  = dbgi5_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+5)*32 +: 32]   = dbgi5_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+5)*32 +: 32] = dbgi5_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+5)*32 +: 32] = dbgi5_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+5)*32 +: 32] = dbgi5_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+5)*7 +: 7]    = dbgi5_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+6] = dbgi6_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+6]  = dbgi6_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+6)*32 +: 32]   = dbgi6_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+6)*32 +: 32] = dbgi6_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+6)*32 +: 32] = dbgi6_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+6)*32 +: 32] = dbgi6_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+6)*7 +: 7]    = dbgi6_idx[gfp*7 +: 7];
     assign rt_dbg_valid[gfp*RETIRE_LANES+7] = dbgi7_valid[gfp];
     assign rt_dbg_trap[gfp*RETIRE_LANES+7]  = dbgi7_trap[gfp];
     assign rt_dbg_pc[(gfp*RETIRE_LANES+7)*32 +: 32]   = dbgi7_pc[gfp*32 +: 32];
     assign rt_dbg_inst[(gfp*RETIRE_LANES+7)*32 +: 32] = dbgi7_inst[gfp*32 +: 32];
-    assign rt_dbg_data[(gfp*RETIRE_LANES+7)*32 +: 32] = dbgi7_data[gfp*32 +: 32];
+    assign rt_dbg_data[(gfp*RETIRE_LANES+7)*32 +: 32] = dbgi7_data[gfp*DBG_DATA_W +: 32];
     assign rt_dbg_idx[(gfp*RETIRE_LANES+7)*7 +: 7]    = dbgi7_idx[gfp*7 +: 7];
   end endgenerate
 
-`ifdef NEXUS_CORE_C1
+  // Native Core registers use synchronous reset. bp_begin toggles rst_n
+  // without a clock: retain reset through the first actual Core edge.
+`ifdef CN_VME_NATIVE
+  logic core_reset;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) core_reset <= 1'b1;
+    else        core_reset <= 1'b0;
+  end
+`else
+  wire core_reset = ~rst_n;
+`endif
+
+`ifdef CN_VME_NATIVE
+  nexus_core_wrap_c2_vme
+`elsif NEXUS_CORE_C1
   nexus_core_wrap_c1
 `else
   nexus_core_wrap_c2
@@ -455,10 +736,7 @@ module coral_tile_scalar_top
   // the generator against the emitted core header; the two variants share
   // the port names and differ only in per-Context scaling)
   u_core (
-    // The Chisel core reset is synchronous active-high; the Tile's rst_n is
-    // asynchronous active-low. The inversion is exact because the core never
-    // samples rst_n asynchronously.
-    .clock(clk), .reset(~rst_n),
+    .clock(clk), .reset(core_reset),
     .io_halted(), .io_fault(), .io_wfi(),
     .io_ibus_valid(core_ibus_valid), .io_ibus_ready(core_ibus_ready),
     .io_ibus_addr(core_ibus_addr),
@@ -509,7 +787,11 @@ module coral_tile_scalar_top
     .io_ctx_perCtxBackendDrained_flat(core_backend_drained),
     .io_ctx_ctxAccepted_flat(core_ctx_accepted),
     .io_ctx_programReady_flat(core_program_ready),
+`ifdef CN_VME_NATIVE
+    .io_ctx_entryStart_valid_flat(entry_start_gated_w),
+`else
     .io_ctx_entryStart_valid_flat(core_entry_start_valid),
+`endif
     .io_ctx_entryStart_bits_flat(core_entry_pc),
     .io_ctx_perCtxFetchEpoch_flat(),
     .io_ctx_perCtxWaitReason_flat(),
@@ -563,12 +845,13 @@ module coral_tile_scalar_top
     .io_scalarMemory_rsp_bits_float_reg_flat(smem_rsp_flt),
     .io_scalarMemory_rsp_bits_final_state_flat(smem_rsp_final),
     .io_scalarMemory_rsp_bits_error_flat(smem_rsp_err),
-    // C041 storeComplete tap (source out, sink in; see the tap block above)
-    .io_sc_src_valid(core_sc_src_valid),
-    .io_sc_src_ctx_slot(core_sc_src_ctx_slot),
-    .io_sc_src_ctx_generation(core_sc_src_ctx_generation),
-    .io_sc_src_owner_op_seq(core_sc_src_owner_op_seq),
-    .io_sc_src_carried(core_sc_src_carried),
+    // C041 scalar-only proof source: the architectural merged storeComplete is
+    // restored in the Core for vector-store retirement; this proof tap is the
+    // C031 scalar store acceptance it actually joins against.
+    .io_scalarStoreComplete_valid(core_sc_src_valid),
+    .io_scalarStoreComplete_bits_ctx_slot(core_sc_src_ctx_slot),
+    .io_scalarStoreComplete_bits_ctx_generation(core_sc_src_ctx_generation),
+    .io_scalarStoreComplete_bits_owner_op_seq(core_sc_src_owner_op_seq),
     .io_sc_sink_valid(core_sc_sink_valid),
     .io_sc_sink_ctx_slot(core_sc_sink_ctx_slot),
     .io_sc_sink_ctx_generation(core_sc_sink_ctx_generation),
@@ -637,6 +920,113 @@ module coral_tile_scalar_top
     .io_retireDelta_replaceVxsat_flat(rt_delta_rvx),
     .io_retireDelta_commitsFrm_flat(),
     .io_retireDelta_frmValue_flat()
+`ifdef CN_VME_NATIVE
+    ,.io_ctx_vmeE1ReqValid_flat(vme_e1_req)
+    ,.io_ctx_vmeE1HeadOpSeq_flat(vme_e1_head_seq)
+    ,.io_ctx_vmeE1Allow_flat(vme_e1_allow)
+    ,.io_ctx_vmeE1RegionParked_flat(vme_e1_parked)
+    ,.io_ctx_vmeE1Redirect_flat(vme_e1_redirect)
+    ,.io_ctx_e1ModeSnapshotVl_flat(e1_snap_vl)
+    ,.io_ctx_e1ModeSnapshotVtype_flat(e1_snap_vtype)
+    ,.io_ctx_e1ModeSnapshotMtype_flat(e1_snap_mtype)
+    ,.io_ctx_vmeE2AcceptValid_flat(vme_e2_valid)
+    ,.io_ctx_vmeE2AcceptCtx_flat(vme_e2_ctx)
+    ,.io_ctx_vmeE2AcceptIsTile_flat(vme_e2_is_tile)
+    ,.io_ctx_vmeE2AcceptRobTag_flat(vme_e2_tag_flat)
+    ,.io_ctx_vmeE2AcceptOpClass_flat(vme_e2_op_class)
+    ,.io_ctx_vmeSettleValid_flat(vs_valid)
+    ,.io_ctx_vmeSettleFire_flat(vs_fire)
+    ,.io_ctx_vmeSettleClampViol_flat(vs_clamp)
+    ,.io_ctx_vmeSettleMsetIsTn_flat(vs_is_tn)
+    ,.io_ctx_vmeSettlePrevVlNz_flat(vs_prev_vl_nz)
+    ,.io_ctx_vmeSettleOpClass_flat(vs_op_class)
+    ,.io_ctx_vmeSettleSeedKind_flat(vs_seed_kind)
+    ,.io_ctx_vmeSettleFrm_flat(vs_frm)
+    ,.io_ctx_vmeSettleTileIdx_flat(vs_tile_idx)
+    ,.io_ctx_vmeSettleStateVtype_flat(vs_vtype)
+    ,.io_ctx_vmeSettleStateMtype_flat(vs_mtype)
+    ,.io_ctx_vmeSettlePc_flat(vs_pc)
+    ,.io_ctx_vmeSettleCtx_flat(vs_ctx)
+    ,.io_ctx_vmeSettleCtxGen_flat(vs_ctx_gen)
+    ,.io_ctx_vmeSettleStateVl_flat()
+    ,.io_ctx_vmeSettleRobTag_flat(vs_robtag)
+    ,.io_ctx_modePolicyReject_flat(vme_mode_reject)
+    ,.io_ctx_cnFlagsValid_flat(rvv_fl_valid)
+    ,.io_ctx_cnFlagsTag_flat(rvv_fl_tag_flat)
+    ,.io_ctx_cnFlagsFflags_flat(rvv_fl_fflags)
+    ,.io_ctx_cnFlagsVxsat_flat(rvv_fl_vxsat)
+    ,.io_ctx_cnFlagsOwnerCtx_flat(rvv_fl_owner)
+    ,.io_ctx_cnZvtFlagsValid_flat(zvt_fl_valid)
+    ,.io_ctx_cnZvtFlagsTag_flat(zvt_fl_tag_flat)
+    ,.io_ctx_cnZvtFlagsFflags_flat(zvt_fl_fflags)
+    ,.io_ctx_cnZvtFlagsOwnerCtx_flat(zvt_fl_owner)
+    ,.io_ctx_cnCtxFflags_flat(cn_ctx_fflags)
+    ,.io_ctx_cnCtxZvtFflags_flat(cn_ctx_zvt_fflags)
+    ,.io_ctx_cnCtxVxsat_flat(cn_ctx_vxsat)
+    ,.io_ctx_zvtComputeDone(zvt_compute_done)
+    ,.io_ctx_zvtStateCommitted(zvt_state_committed)
+    ,.io_ctx_vmeRtValid(zvt_vme_rt_valid)
+    ,.io_ctx_vmeRtRobTag(zvt_vme_rt_tag)
+    ,.io_ctx_zvtBusy(zvt_busy)
+    ,.io_ctx_zvtModeFault(zvt_mode_fault)
+    ,.io_ctx_zvtModeFaultOwner(zvt_mode_fault_owner)
+    ,.io_ctx_zvtModeFaultTag(zvt_mode_fault_tag)
+    ,.io_ctx_vmeLsuOwnerErr(vme_lsu_owner_err)
+    ,.io_ctx_declValid_flat(decl_valid)
+    ,.io_ctx_declKind_flat(decl_kind)
+    ,.io_ctx_declChainId_flat(decl_chain)
+    ,.io_ctx_declPc_flat(decl_pc)
+    ,.io_ctx_cnFlagsOwner_0_ctx_slot()
+    ,.io_ctx_cnFlagsOwner_0_ctx_generation()
+    ,.io_ctx_cnFlagsOwner_0_owner_op_seq()
+    ,.io_ctx_cnFlagsOwner_0_subop_id()
+    ,.io_ctx_cnFlagsOwner_1_ctx_slot()
+    ,.io_ctx_cnFlagsOwner_1_ctx_generation()
+    ,.io_ctx_cnFlagsOwner_1_owner_op_seq()
+    ,.io_ctx_cnFlagsOwner_1_subop_id()
+    ,.io_ctx_cnFlagsOwner_2_ctx_slot()
+    ,.io_ctx_cnFlagsOwner_2_ctx_generation()
+    ,.io_ctx_cnFlagsOwner_2_owner_op_seq()
+    ,.io_ctx_cnFlagsOwner_2_subop_id()
+    ,.io_ctx_cnFlagsOwner_3_ctx_slot()
+    ,.io_ctx_cnFlagsOwner_3_ctx_generation()
+    ,.io_ctx_cnFlagsOwner_3_owner_op_seq()
+    ,.io_ctx_cnFlagsOwner_3_subop_id()
+    ,.io_ctx_cnZvtFlagsOwner_0_ctx_slot()
+    ,.io_ctx_cnZvtFlagsOwner_0_ctx_generation()
+    ,.io_ctx_cnZvtFlagsOwner_0_owner_op_seq()
+    ,.io_ctx_cnZvtFlagsOwner_0_subop_id()
+    ,.io_ctx_cnZvtFlagsOwner_1_ctx_slot()
+    ,.io_ctx_cnZvtFlagsOwner_1_ctx_generation()
+    ,.io_ctx_cnZvtFlagsOwner_1_owner_op_seq()
+    ,.io_ctx_cnZvtFlagsOwner_1_subop_id()
+    ,.io_ctx_cnZvtFlagsOwner_2_ctx_slot()
+    ,.io_ctx_cnZvtFlagsOwner_2_ctx_generation()
+    ,.io_ctx_cnZvtFlagsOwner_2_owner_op_seq()
+    ,.io_ctx_cnZvtFlagsOwner_2_subop_id()
+    ,.io_ctx_cnZvtFlagsOwner_3_ctx_slot()
+    ,.io_ctx_cnZvtFlagsOwner_3_ctx_generation()
+    ,.io_ctx_cnZvtFlagsOwner_3_owner_op_seq()
+    ,.io_ctx_cnZvtFlagsOwner_3_subop_id()
+    ,.io_ctx_declOwnerCtx_flat()
+    ,.io_ctx_declOwnerGen_flat()
+    ,.io_ctx_declOwnerOpSeq_flat()
+    ,.io_ctx_declOwnerSubop_flat()
+    ,.io_dm_csr_bits_imm('0)
+    ,.io_dbus_valid(vdbus_valid)
+    ,.io_dbus_ready(vdbus_ready)
+    ,.io_dbus_write(vdbus_write)
+    ,.io_dbus_pc(vdbus_pc)
+    ,.io_dbus_addr(vdbus_addr)
+    ,.io_dbus_size(vdbus_size)
+    ,.io_dbus_wdata(vdbus_wdata)
+    ,.io_dbus_wmask(vdbus_wmask)
+    ,.io_dbus_rdata(vdbus_rdata)
+    ,.io_dbusOwner_ctx_slot(dbus_owner_slot)
+    ,.io_dbusOwner_ctx_generation(dbus_owner_gen)
+    ,.io_dbusOwner_owner_op_seq(dbus_owner_seq)
+    ,.io_dbusOwner_subop_id(dbus_owner_subop)
+`endif
   );
 
 `ifdef VERILATOR
@@ -778,6 +1168,7 @@ module coral_tile_scalar_top
   logic        ep_ctx_retired;
   logic [63:0] ep_retired_slot, ep_retired_generation, ep_retired_arena;
   logic [CONTEXT_COUNT-1:0] ep_launch_closed, ep_place_valid;
+  logic [CONTEXT_COUNT*64-1:0] ep_launch_count;
   logic [CONTEXT_COUNT*EP_DESC_SLOTS*EP_DESC_W-1:0] ep_launch_desc_flat;
   logic [CONTEXT_COUNT*BIND_ID_W*64-1:0] ep_launch_program_flat;
   logic [CONTEXT_COUNT*64-1:0] ep_place_ctx_gen, ep_place_arena_gen, ep_place_reserved, ep_place_stripe;
@@ -827,9 +1218,10 @@ module coral_tile_scalar_top
       endcase
     end
   end
-  // refs_zero is ANDed with real event-table liveness: the endpoint's
-  // INVALIDATE stage may never close while live event entries survive.
-  assign refs_zero = (exec_refs_live == 32'd0) && (ev_live_events == '0);
+  // INVALIDATE waits for program references and the table's abandon_ready
+  // (no pending event or consumer pin). Its fire releases unreachable future
+  // uses. Requiring an empty table *before* that fire deadlocks after MARK.
+  assign refs_zero = (exec_refs_live == 32'd0);
   assign tile_drain_evidence[0] = !any_lsu_outstanding;
   assign tile_drain_evidence[1] = !(mfe_mem_req_valid && mfe_mem_req_ready) &&
                                   !(cp_mem_req_valid && cp_mem_req_ready) &&
@@ -852,7 +1244,11 @@ module coral_tile_scalar_top
     .task_ret_ready_o(ep_stop_ready), .task_ret_reject_o(ep_stop_reject),
     .backend_drained_i(core_backend_drained),
     .backend_drained_generation_i(core_drained_generation),
+`ifdef CN_VME_NATIVE
+    .launch_pending_i(ep_launch_pending),
+`else
     .launch_pending_i(core_pending_launch),
+`endif
     .w6_idle_i(~core_wait_busy), .w4_old_inflight_i(~no_old_inflight),
     // polarity: the endpoint port counts outstanding old-epoch memory work
     // (1 = drain blocked); the tile-local projection `no_old_inflight` is the
@@ -879,7 +1275,7 @@ module coral_tile_scalar_top
     .mark_events_o(ep_mark_events), .mark_count_i(ev_mark_count),
     .invalidate_valid_o(), .invalidate_ready_i(1'b1),
     .refs_zero_i(refs_zero), .abandon_ready_i(ev_abandon_ready), .abandon_events_o(ep_abandon_events),
-    .rebuild_valid_o(), .rebuild_ready_i(1'b1),
+    .rebuild_valid_o(), .rebuild_ready_i(ev_live_events == '0),
     .issue_frozen_o(), .reset_active_o(ep_reset_active), .reset_done_o(ep_reset_done), .reset_failure_o(), .reset_ref_o(),
     .is_quiescent_snapshot_o(), .stale_cancels_o(), .cancel_fault_o(), .reset_req_reject_o(),
     // External-fault abort: the latched first fault is the owner. Severity 2
@@ -899,7 +1295,7 @@ module coral_tile_scalar_top
     .place_reserved_bytes_o(ep_place_reserved), .place_stripe_bytes_o(ep_place_stripe),
     .ctx_ledger_state_o(), .ctx_frame_state_o(),
     .launch_closed_o(ep_launch_closed), .launch_desc_flat_o(ep_launch_desc_flat),
-    .launch_count_o(), .launch_program_flat_o(ep_launch_program_flat),
+    .launch_count_o(ep_launch_count), .launch_program_flat_o(ep_launch_program_flat),
     .ctx_final_committed_o(ep_ctx_final), .ctx_accepted_o(ep_ctx_accepted),
     .ctx_executable_o(ep_ctx_executable), .ctx_cancelled_o(ep_ctx_cancelled),
     .ctx_owner_o(ep_ctx_owner),
@@ -956,7 +1352,11 @@ module coral_tile_scalar_top
   // generation, and unattributed engine faults carry ctx_slot 0 with
   // generation 0 as the documented tile-level fallback (the endpoint
   // treats the abort by severity, not by fabricated identity).
+`ifdef CN_VME_NATIVE
+  localparam int unsigned FAULT_SOURCES = 7;
+`else
   localparam int unsigned FAULT_SOURCES = 4;
+`endif
   logic [FAULT_SOURCES-1:0] flt_valid;
   fault_t [FAULT_SOURCES-1:0] flt_vec;
   logic        flt_rec_valid;
@@ -1014,6 +1414,47 @@ module coral_tile_scalar_top
     flt_vec[3].severity               = 64'd1;
     flt_vec[3].engine_id              = 64'd1;
     flt_vec[3].offending_addr         = 64'd0;
+`ifdef CN_VME_NATIVE
+    // source 4: vector DBus owner-exact error sideband (task-scoped)
+    flt_valid[4] = |vec_err_valid;
+    flt_vec[4] = '0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      if (vec_err_valid[c] && (flt_valid[4])) begin
+        flt_vec[4].owner.ctx.tile_id        = TILE_ID;
+        flt_vec[4].owner.ctx.ctx_slot       = 64'(c);
+        flt_vec[4].owner.ctx.ctx_generation = 64'(vec_err_owner[c].ctx_generation);
+        flt_vec[4].owner.task_key           = ep_ctx_owner[c].task_key;
+        flt_vec[4].op_seq                   = 64'(vec_err_owner[c].owner_op_seq);
+        flt_vec[4].code                     = {60'd0, vec_err_code[c]};
+        flt_vec[4].source_id                = 64'd5;
+        flt_vec[4].severity                 = 64'd1;
+        flt_vec[4].engine_id                = 64'd4;
+      end
+    end
+    // source 5: native mover validation/fault (task-scoped)
+    flt_valid[5] = |mv_fault;
+    flt_vec[5] = '0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      if (mv_fault[c] && flt_valid[5]) begin
+        flt_vec[5].owner.ctx.tile_id        = TILE_ID;
+        flt_vec[5].owner.ctx.ctx_slot       = 64'(c);
+        flt_vec[5].owner.ctx.ctx_generation = ep_ctx_owner[c].ctx.ctx_generation;
+        flt_vec[5].owner.task_key           = ep_ctx_owner[c].task_key;
+        flt_vec[5].code                     = 64'd6; // engine internal / descriptor set
+        flt_vec[5].source_id                = 64'd6;
+        flt_vec[5].severity                 = 64'd1;
+        flt_vec[5].engine_id                = 64'd5;
+      end
+    end
+    // source 6: native VME engine invariant (policy/range/settle/flags window)
+    flt_valid[6] = native_engine_fault;
+    flt_vec[6] = '0;
+    flt_vec[6].owner.ctx.tile_id = TILE_ID;
+    flt_vec[6].code       = {56'd0, native_engine_fault_code};
+    flt_vec[6].source_id  = 64'd7;
+    flt_vec[6].severity   = 64'd2;   // tile-scoped: internal invariant
+    flt_vec[6].engine_id  = 64'd6;
+`endif
   end
 
   first_fault_latch #(
@@ -1191,18 +1632,57 @@ module coral_tile_scalar_top
     assign smem_rsp_err[c*4 +: 4]    = delivered.error;
   end
 
+`ifdef CN_VME_NATIVE
+  always_comb vdbus_owner = '{ctx_slot: dbus_owner_slot,
+                              ctx_generation: dbus_owner_gen,
+                              owner_op_seq: dbus_owner_seq,
+                              subop_id: dbus_owner_subop};
+  assign vec_cancel = core_cancel_valid | ep_ctx_cancelled;
+  assign vec_err_ready = {CONTEXT_COUNT{1'b1}};
+  // The endpoint must retain the owner from STOP through the output transfer
+  // and accepted OUTPUT_READY, not just while an MFE descriptor is in flight.
+  // Do not feed this back into Core.execDrained: that starts the output move.
+  assign ep_launch_pending = core_pending_launch | mv_work_pending;
+
+  vec_dbus_bridge #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_vec_bridge (
+    .clk(clk), .rst_n(rst_n),
+    .vdbus_valid_i(vdbus_valid), .vdbus_ready_o(vdbus_ready),
+    .vdbus_write_i(vdbus_write), .vdbus_pc_i(vdbus_pc),
+    .vdbus_addr_i(vdbus_addr), .vdbus_size_i(vdbus_size),
+    .vdbus_wdata_i(vdbus_wdata), .vdbus_wmask_i(vdbus_wmask),
+    .vdbus_owner_i(vdbus_owner), .vdbus_rdata_o(vdbus_rdata),
+    .vec_valid_o(vec_valid), .vec_ready_i(vec_ready), .vec_req_o(vec_req),
+    .vec_rsp_valid_i(vec_rsp_valid), .vec_rsp_ready_o(vec_rsp_ready),
+    .vec_rsp_i(vec_rsp),
+    .cancel_i(vec_cancel), .outstanding_o(vec_outstanding),
+    .drain_o(vec_drain), .err_valid_o(vec_err_valid),
+    .err_ready_i(vec_err_ready), .err_code_o(vec_err_code),
+    .err_owner_o(vec_err_owner), .accepted_o(),
+    .completed_o(), .cancelled_o(),
+    .fault_o(), .invariant_error_o(vec_bridge_inv)
+  );
+`endif
+
   lsu_mslot #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .WINDOW_COUNT(NSLOTS)
   ) u_lsu (
     .clk, .rst_n,
     .req_valid_i(lsu_req_valid), .req_ready_o(lsu_req_ready), .req_i(lsu_req),
     .rsp_valid_o(lsu_rsp_valid), .rsp_ready_i(lsu_rsp_ready), .rsp_o(lsu_rsp),
+`ifdef CN_VME_NATIVE
+    .cancel_i(vec_cancel), .cancel_generation_i(lsu_cancel_gen),
+`else
     .cancel_i({CONTEXT_COUNT{1'b0}}), .cancel_generation_i('{default: '0}),
+`endif
     .config_valid_i(lsu_cfg_valid), .config_ready_o(lsu_cfg_ready),
     .config_reject_o(lsu_cfg_reject),
     .config_context_i(lsu_cfg_ctx), .config_generation_i(lsu_cfg_gen),
     .config_windows_i(lsu_windows),
+`ifdef CN_VME_NATIVE
+    .issue_enable_i(1'b1),
+`else
     .issue_enable_i(fc_gate_open),
+`endif
     .cp_i(cp_bank_req), .cp_o(cp_bank_rsp),
     .cache_quiescent_i(1'b1),
     .profile_valid_i(1'b0), .profile_index_i('0), .profile_generation_i('0),
@@ -1212,6 +1692,16 @@ module coral_tile_scalar_top
     .cache_rsp_valid_i(cache_rsp_valid), .cache_rsp_ready_o(cache_rsp_ready),
     .cache_rsp_i(cache_rsp),
     .spm_req_i(spm_req), .spm_rsp_o(spm_rsp),
+`ifdef CN_VME_NATIVE
+    .vec_req_valid_i(vec_valid), .vec_req_ready_o(vec_ready), .vec_req_i(vec_req),
+    .vec_rsp_valid_o(vec_rsp_valid), .vec_rsp_ready_i(vec_rsp_ready), .vec_rsp_o(vec_rsp),
+    .vec_accepted_o(), .vec_terminal_o(),
+    .vec_fault_o(), .vec_busy_o(),
+`else
+    .vec_req_valid_i('0), .vec_req_ready_o(), .vec_req_i(),
+    .vec_rsp_valid_o(), .vec_rsp_ready_i('0), .vec_rsp_o(),
+    .vec_accepted_o(), .vec_terminal_o(), .vec_fault_o(), .vec_busy_o(),
+`endif
     .inv_valid_i(ep_inv_valid), .inv_ready_o(ep_inv_ready),
     .inv_bank_i(ep_inv_bank), .inv_addr_i(ep_inv_addr), .inv_len_i(ep_inv_len),
     .inv_ack_o(ep_inv_ack), .inv_rej_o(ep_inv_rej), .inv_rej_code_o(),
@@ -1252,15 +1742,53 @@ module coral_tile_scalar_top
   // ==================================================================
   // scalar helper adapter (single shared issue point)
   // ==================================================================
-  scalar_desc_t hx_launch_desc [2];
-  event_key_t   hx_wait_events [2];
-  logic         hx_mfe_desc_valid, hx_mfe_desc_ready;
+  // C049: the adapter sees the launch table of the presenting Context at the
+  // tile's helper capacity (LC_DESC_SLOTS), so a 3-record RVV frame set
+  // (two inputs + one output) is selectable by index; the per-Task runtime
+  // domain stays the endpoint's own desc_count via desc_count_i.
+  scalar_desc_t hx_launch_desc [LC_DESC_SLOTS];
+  event_key_t   hx_wait_events [LC_DESC_SLOTS];
+  logic         hx_mfe_desc_valid, hx_mfe_desc_ready, mfe_hx_ready_raw;
   mfe_desc_t    hx_mfe_desc;
+
+  // C049 helper MFE_SUBMIT memory-order interlock. An accepted descriptor's
+  // local leg reads/writes Frame bytes through mfe_l1_port, a second
+  // requester on the same l1_bank as the kernel's scalar and vector stores.
+  // The Core presents the carrier at Dispatch with no memory-order term, so
+  // the adapter's own backpressure (the ABI's designated stall point) holds
+  // acceptance until every OLDER memory obligation of the presenting
+  // Context has genuinely settled: perCtxBackendDrained (ROB partition
+  // empty — vector stores retire only after their DBus emission and scalar
+  // stores on their transport storeComplete — plus RF/fetch/LSU-record
+  // drain) AND, in the native build, the vector DBus bridge drained with
+  // nothing outstanding. This is the same fact set the C048 native mover's
+  // final-store gate consumes; a momentary vec-busy=0 is never the check.
+  // Deadlock-free: retirement of older instructions never depends on the
+  // held head, and nothing new can allocate behind it (per-Context issue
+  // is in order).
+  logic [CONTEXT_COUNT-1:0] hx_mfe_drain_ok;
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+`ifdef CN_VME_NATIVE
+      hx_mfe_drain_ok[c] = core_backend_drained[c] && vec_drain[c] && !vec_outstanding[c];
+`else
+      hx_mfe_drain_ok[c] = core_backend_drained[c];
+`endif
+    end
+  end
+
   logic         hx_wait_valid, hx_wait_all, hx_wait_ready, hx_wait_reject;
   logic         hx_wait_dok, hx_wait_dfail, hx_wait_park;
   context_key_t hx_wait_ctx;
   word_t        hx_wait_count;
   event_key_t [3:0] hx_wait_keys;
+`ifdef CN_VME_NATIVE
+  logic       reg_wait_valid, reg_wait_all, reg_wait_ready, reg_wait_reject;
+  context_key_t reg_wait_ctx;
+  word_t      reg_wait_count;
+  event_key_t [3:0] reg_wait_keys;
+  logic       ev_wait_ready, ev_wait_reject, ev_wait_dok, ev_wait_dfail, ev_wait_park;
+`endif
   logic         hx_phase_valid, hx_phase_ready;
   c033_event_pkg::owner_t       hx_phase_owner;
   logic         hx_phase_dir;
@@ -1280,17 +1808,20 @@ module coral_tile_scalar_top
   c033_event_pkg::owner_t [CONTEXT_COUNT-1:0] hx_phase_owner_perctx;
 
   // launch table mux: the adapter sees the tables of the presenting context
-  logic [31:0] lc_desc_dir [CONTEXT_COUNT][2];
-  logic [31:0] lc_desc_bid [CONTEXT_COUNT][2];
-  logic [31:0] lc_desc_bgen [CONTEXT_COUNT][2];
-  logic [31:0] lc_desc_boff [CONTEXT_COUNT][2];
-  logic [31:0] lc_desc_loff [CONTEXT_COUNT][2];
-  logic [31:0] lc_desc_bytes [CONTEXT_COUNT][2];
-  event_key_t  lc_wait_events [CONTEXT_COUNT][2];
+  logic [31:0] lc_desc_dir [CONTEXT_COUNT][LC_DESC_SLOTS];
+  logic [31:0] lc_desc_bid [CONTEXT_COUNT][LC_DESC_SLOTS];
+  logic [31:0] lc_desc_bgen [CONTEXT_COUNT][LC_DESC_SLOTS];
+  logic [31:0] lc_desc_boff [CONTEXT_COUNT][LC_DESC_SLOTS];
+  logic [31:0] lc_desc_loff [CONTEXT_COUNT][LC_DESC_SLOTS];
+  logic [31:0] lc_desc_bytes [CONTEXT_COUNT][LC_DESC_SLOTS];
+  event_key_t  lc_wait_events [CONTEXT_COUNT][LC_DESC_SLOTS];
 
-  wire hx_ctx = CONTEXT_COUNT == 1 ? 1'b0 : nx_owner_ctx_slot;
+   wire hx_ctx = CONTEXT_COUNT == 1 ? 1'b0 : nx_owner_ctx_slot;
+  // the presenting Context's actual sealed table length (endpoint desc_count)
+  logic [31:0] hx_desc_count;
+  assign hx_desc_count = ep_launch_count[hx_ctx*64 +: 64][31:0];
   always_comb begin
-    for (int k = 0; k < 2; k++) begin
+    for (int k = 0; k < LC_DESC_SLOTS; k++) begin
       hx_launch_desc[k] = '{
         dir_in: lc_desc_dir[hx_ctx][k][0],
         binding_id: lc_desc_bid[hx_ctx][k],
@@ -1313,10 +1844,11 @@ module coral_tile_scalar_top
   end
 
   scalar_helper_issue #(
-    .DESC_COUNT(2), .EVENTS(2), .OPERANDS(4)
+    .DESC_COUNT(LC_DESC_SLOTS), .EVENTS(LC_DESC_SLOTS), .OPERANDS(4)
   ) u_helper (
     .clk_i(clk), .rst_ni(rst_n),
     .launch_desc_i(hx_launch_desc), .wait_events_i(hx_wait_events),
+    .desc_count_i(hx_desc_count),
     .instr_valid_i(hx_adp_valid), .instr_ready_o(hx_adp_ready),
     .instr_i(nx_instr), .rs1_operand_i(nx_rs1),
     .owner_i(hx_owner), .op_seq_i(64'(nx_owner_op_seq)), .rsp_o(nx_rsp),
@@ -1353,6 +1885,22 @@ module coral_tile_scalar_top
     .mfe_txn_seq_o()
   );
 
+  // C049 mfe.submit hint: presentation-independent, never owner-indexed.
+  // The owner-exact drain belongs to the real handshake only (hx_desc_offer
+  // and hx_mfe_desc_ready mask both sides of the actual transfer). The hint
+  // must be the raw MFE ingress capacity AND "some Context's drain permits a
+  // submit": an owner-indexed hint would oscillate against the grant that
+  // selects the owner (grant ctx0 -> ctx0's drain bit low -> helperHold ->
+  // no grant -> RR fallback -> ...), the same no-fixed-point the phase probe
+  // avoids. mfe_top's desc_ready_o is capacity (alloc slot + binding table),
+  // not a function of the presented descriptor.
+  logic hx_mfe_hint;
+`ifdef CN_VME_NATIVE
+  assign hx_mfe_hint = mfe_desc_mux_ready && (|hx_mfe_drain_ok);
+`else
+  assign hx_mfe_hint = mfe_hx_ready_raw && (|hx_mfe_drain_ok);
+`endif
+
   // helper ownerReady input of the Core: per-kind readiness probes
   // The probes are scheduling hints for the stalled-carrier re-presentation inside
   // the Core — presentation-independent state, never the valid-gated handshake
@@ -1368,16 +1916,23 @@ module coral_tile_scalar_top
                                        // indexing by the presented slot reads garbage precisely
                                        // when nothing is presented — the state the probe is for)
     hx_wait_ready || hx_wait_reject,   // event.wait
-    hx_mfe_desc_ready                  // mfe.submit
+    hx_mfe_hint                        // mfe.submit: presentation-independent capacity
   };
 
   // adapter single-channel STOP/phase outputs -> per-context endpoint inputs.
   // The adapter's owner identity names the context; the endpoint consumes
   // only when the owner matches, so a plain demux by owner slot is exact.
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_hxdemux
+`ifdef CN_VME_NATIVE
+    assign hx_phase_valid_perctx[c] = (hx_phase_valid && (hx_phase_owner.ctx.ctx_slot == 64'(c))) ||
+                                      mv_phase_valid[c];
+    assign hx_phase_owner_perctx[c] = mv_phase_valid[c] ? mv_phase_owner[c] : hx_phase_owner;
+    assign hx_phase_dir_perctx[c]   = mv_phase_valid[c] ? mv_phase_dir[c] : hx_phase_dir;
+`else
     assign hx_phase_valid_perctx[c] = hx_phase_valid && (hx_phase_owner.ctx.ctx_slot == 64'(c));
     assign hx_phase_owner_perctx[c] = hx_phase_owner;
     assign hx_phase_dir_perctx[c]   = hx_phase_dir;
+`endif
   end
   assign hx_phase_ready = ep_phase_req_ready[hx_ctx];
   assign hx_phase_seq = 64'd0;
@@ -1414,15 +1969,117 @@ module coral_tile_scalar_top
   logic mfe_bind_conflict;  // the launch's binding install conflicts with a live owner entry
   logic core_tile_freeze;
   logic core_issue_ctx;
+`ifdef CN_VME_NATIVE
+  // C049 helper MFE_SUBMIT memory-order interlock, gate BEFORE arbitration.
+  // A live helper instruction is never offered to mfe_top while an older
+  // memory obligation of its Context is unsettled, and BOTH sides of the
+  // one handshake are masked by the same fact (the T11 rule): the adapter
+  // sees no ready (so it holds, never consumes) and mfe_top sees no valid
+  // (so it cannot accept the same live descriptor early or repeatedly).
+  // The offer returns the instant the drain fact holds; the Core's
+  // owner-ready hint follows the same bit and re-presents the held carrier.
+  logic hx_desc_offer;
+  assign hx_desc_offer = hx_mfe_desc_valid && hx_mfe_drain_ok[hx_ctx];
+  // One descriptor is SELECTED before any ready is returned. This prevents
+  // the downstream mfe_top from firing while both upstream valid sources
+  // see ready=0. Fairness toggles on each real descriptor fire.
+  logic desc_both, desc_sel;
+  assign desc_both = hx_desc_offer && mv_desc_valid;
+  assign desc_sel  = desc_both ? desc_arb_q : mv_desc_valid;
+  assign mfe_desc_mux_valid = (hx_desc_offer || mv_desc_valid) &&
+                              (desc_sel ? mv_desc_valid : hx_desc_offer);
+  assign mfe_desc_mux       = desc_sel ? mv_desc : hx_mfe_desc;
+  assign hx_mfe_desc_ready  = mfe_desc_mux_ready && !desc_sel && hx_mfe_drain_ok[hx_ctx];
+  assign mv_desc_ready      = mfe_desc_mux_ready &&  desc_sel;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) desc_arb_q <= 1'b0;
+    else if (mfe_desc_mux_valid && mfe_desc_mux_ready) desc_arb_q <= ~desc_sel;
+  end
+  assign mfe_term_ready     = lc_term_ready && mv_term_ready;
+  assign mfe_term_fire_w    = mfe_term_valid && mfe_term_ready;
+  assign mv_phase_ready     = ep_phase_req_ready;
+  assign lc_desc_fire = mfe_desc_mux_valid && mfe_desc_mux_ready;
+  assign lc_mfe_txn    = mfe_desc_mux.txn_id;
+  assign lc_desc_dir_in = (mfe_desc_mux.src_kind == c032_mfe_pkg::KIND_EXT);
+  assign lc_mfe_bid    = mfe_desc_mux.binding_id;
+  assign lc_mfe_bgen    = mfe_desc_mux.binding_generation;
+  assign lc_mfe_boff    = mfe_desc_mux.binding_offset;
+  assign lc_mfe_loff    = mfe_desc_mux.local_offset;
+  assign lc_mfe_bytes   = mfe_desc_mux.bytes;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      entry_start_pending_q <= '0;
+      entry_start_gated_w   <= '0;
+      final_store_visible_q <= '0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) final_store_pending_q[c] <= 1'b0;
+    end else begin
+      entry_start_gated_w <= '0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (core_entry_start_valid[c]) begin
+          entry_start_pending_q[c] <= 1'b1;
+          final_store_visible_q[c] <= 1'b0;
+          final_store_pending_q[c] <= 1'b0;
+        end
+        if (entry_start_pending_q[c] &&
+            (!lc_ctx_native_vme[c] || mv_inputs_ready[c])) begin
+          entry_start_gated_w[c]  <= 1'b1;
+          entry_start_pending_q[c] <= 1'b0;
+        end
+        // STOP is an intent. The output move may start only after that
+        // Task's STOP retired, its generation still matches, execution is
+        // drained and no vector DBus obligation remains (real store visible).
+        if (ep_ctx_accepted[c] && !core_entry_start_valid[c] && core_task_retired[c] &&
+            !final_store_pending_q[c] && !final_store_visible_q[c] &&
+            (ts_owner_gen_flat[c*16 +: 16] == core_per_ctx_gen[c*16 +: 16]) &&
+            !ep_ctx_cancelled[c] && !core_cancel_valid[c])
+          final_store_pending_q[c] <= 1'b1;
+        if (final_store_pending_q[c] && core_exec_drained[c] &&
+            vec_drain[c] && !vec_outstanding[c] &&
+            !ep_ctx_cancelled[c] && !core_cancel_valid[c]) begin
+          final_store_visible_q[c] <= 1'b1;
+          final_store_pending_q[c] <= 1'b0;
+        end
+        if (core_cancel_valid[c] || ep_ctx_cancelled[c]) begin
+          final_store_visible_q[c] <= 1'b0;
+          final_store_pending_q[c] <= 1'b0;
+        end
+      end
+    end
+  end
+`else
+   assign mfe_term_ready  = lc_term_ready;
+   assign mfe_term_fire_w = mfe_term_valid && mfe_term_ready;
+  assign hx_mfe_desc_ready = mfe_hx_ready_raw && hx_mfe_drain_ok[hx_ctx];
+   assign lc_desc_fire = hx_mfe_desc_valid && hx_mfe_desc_ready;
+  assign lc_mfe_txn    = hx_mfe_desc.txn_id;
+  assign lc_desc_dir_in = (hx_mfe_desc.src_kind == c032_mfe_pkg::KIND_EXT);
+  assign lc_mfe_bid    = hx_mfe_desc.binding_id;
+  assign lc_mfe_bgen    = hx_mfe_desc.binding_generation;
+  assign lc_mfe_boff    = hx_mfe_desc.binding_offset;
+  assign lc_mfe_loff    = hx_mfe_desc.local_offset;
+  assign lc_mfe_bytes   = hx_mfe_desc.bytes;
+`endif
+
   mfe_top #(
-    .INFLIGHT(MFE_INFLIGHT), .LOCAL_BYTES(2048), .BINDINGS(4)
+    .INFLIGHT(MFE_INFLIGHT), .LOCAL_BYTES(MFE_LOCAL_BYTES), .BINDINGS(4)
   ) u_mfe (
     .clk, .rst_n,
-    .desc_valid_i(hx_mfe_desc_valid), .desc_ready_o(hx_mfe_desc_ready),
+`ifdef CN_VME_NATIVE
+    .desc_valid_i(mfe_desc_mux_valid), .desc_ready_o(mfe_desc_mux_ready),
+    .desc_i(mfe_desc_mux),
+`else
+     .desc_valid_i(hx_mfe_desc_valid && hx_mfe_drain_ok[hx_ctx]),
+    .desc_ready_o(mfe_hx_ready_raw),
     .desc_i(hx_mfe_desc),
+`endif
     .bind_valid_i(mfe_bind_valid), .bind_ready_o(mfe_bind_ready), .bind_i(mfe_bind),
     .rel_valid_i(ep_ctx_retired), .rel_i(mfe_rel),
+`ifdef CN_VME_NATIVE
+    .cancel_valid_i(mv_cancel_valid), .cancel_txn_i(mv_cancel_txn),
+`else
     .cancel_valid_i(1'b0), .cancel_txn_i(32'd0),
+`endif
     .isolation_failed_i(1'b0), .quiescent_reset_i(1'b0), .poisoned_o(mfe_poisoned),
     .term_valid_o(mfe_term_valid), .term_ready_i(mfe_term_ready), .term_o(mfe_term),
     .mem_req_valid_o(mfe_mem_req_valid), .mem_req_ready_i(mfe_mem_req_ready),
@@ -1515,16 +2172,30 @@ module coral_tile_scalar_top
   logic         lc_comp_valid, lc_comp_ready;
   logic [CONTEXT_COUNT-1:0] ev_armed, ev_wake_ok, ev_wake_fail;
 
+`ifdef CN_VME_NATIVE
+  localparam int unsigned EV_SOURCES = 3;
+`else
   localparam int unsigned EV_SOURCES = 2;
+`endif
   c033_event_pkg::completion_t [EV_SOURCES-1:0] ev_comp;
   logic [EV_SOURCES-1:0] ev_comp_valid, ev_comp_ready;
+  c033_event_pkg::completion_t region_comp;
+  logic region_comp_valid, region_comp_ready;
 
   always_comb begin
-    ev_comp_valid = {fc_notify_valid, lc_comp_valid};
+    ev_comp_valid = '0;
+    ev_comp = '{default: '0};
     ev_comp[0] = lc_comp;
     ev_comp[1] = fc_notify_comp;
+    ev_comp_valid[0] = lc_comp_valid;
+    ev_comp_valid[1] = fc_notify_valid;
     lc_comp_ready = ev_comp_ready[0];
     fc_notify_ready = ev_comp_ready[1];
+`ifdef CN_VME_NATIVE
+    ev_comp[2] = region_comp;
+    ev_comp_valid[2] = region_comp_valid;
+    region_comp_ready = ev_comp_ready[2];
+`endif
   end
 
   event_table #(
@@ -1537,10 +2208,20 @@ module coral_tile_scalar_top
     .alloc_future_i(ev_alloc_future),
     .alloc_ready_o(ev_alloc_ready), .alloc_reject_o(ev_alloc_reject),
     .comp_valid_i(ev_comp_valid), .comp_i(ev_comp), .comp_ready_o(ev_comp_ready),
+`ifdef CN_VME_NATIVE
+    .wait_valid_i(reg_wait_valid ? reg_wait_valid : hx_wait_valid),
+    .wait_all_i(reg_wait_valid ? reg_wait_all : hx_wait_all),
+    .wait_ctx_i(reg_wait_valid ? reg_wait_ctx : hx_wait_ctx),
+    .wait_count_i(reg_wait_valid ? reg_wait_count : hx_wait_count),
+    .wait_keys_i(reg_wait_valid ? reg_wait_keys : hx_wait_keys),
+    .wait_ready_o(ev_wait_ready), .wait_reject_o(ev_wait_reject),
+    .direct_ok_o(ev_wait_dok), .direct_fail_o(ev_wait_dfail), .park_o(ev_wait_park),
+`else
     .wait_valid_i(hx_wait_valid), .wait_all_i(hx_wait_all), .wait_ctx_i(hx_wait_ctx),
     .wait_count_i(hx_wait_count), .wait_keys_i(hx_wait_keys),
     .wait_ready_o(hx_wait_ready), .wait_reject_o(hx_wait_reject),
     .direct_ok_o(hx_wait_dok), .direct_fail_o(hx_wait_dfail), .park_o(hx_wait_park),
+`endif
     .armed_o(ev_armed), .wake_ok_o(ev_wake_ok), .wake_fail_o(ev_wake_fail),
     .fault_valid_i(ev_fault_valid), .fault_ctx_i(ev_fault_ctx),
     .query_key_i('0), .query_o(),
@@ -1549,6 +2230,16 @@ module coral_tile_scalar_top
     .abandon_events_i(ep_abandon_events), .abandon_ready_o(ev_abandon_ready),
     .live_events_o(ev_live_events)
   );
+
+`ifdef CN_VME_NATIVE
+  assign hx_wait_ready  = !reg_wait_valid && ev_wait_ready;
+  assign hx_wait_reject = !reg_wait_valid && ev_wait_reject;
+  assign hx_wait_dok    = !reg_wait_valid && ev_wait_dok;
+  assign hx_wait_dfail  = !reg_wait_valid && ev_wait_dfail;
+  assign hx_wait_park   = !reg_wait_valid && ev_wait_park;
+  assign reg_wait_ready  = reg_wait_valid && ev_wait_ready;
+  assign reg_wait_reject = reg_wait_valid && ev_wait_reject;
+`endif
 
   // ---- event table lifecycle wiring (C034 reset segment + fault voiding) ----
   // MARK/abandon are the reset endpoint's sole authority; the table's count
@@ -1611,8 +2302,26 @@ module coral_tile_scalar_top
   // mfe_term_ready is asserted only when the completion buffer can accept.
   logic         lc_term_ready;
 
+  // C048 native launch identity / install gate. In the scalar build these are
+  // held at zero, so launch_ctl behavior is unchanged.
+  logic                              native_mode;
+  logic [PROG_SLOTS-1:0]             vme_policy_active_w, vme_range_active_w, vme_slot_is_vme_w;
+   logic [CONTEXT_COUNT-1:0]          lc_ctx_program_valid, lc_ctx_native_vme;
+  logic [CONTEXT_COUNT-1:0]          lc_ctx_native_class;
+  logic [CONTEXT_COUNT-1:0]          lc_ctx_slot_valid, lc_native_gate_fault, lc_setup_ready;
+  logic [CONTEXT_COUNT*64-1:0]       lc_ctx_program_id, lc_ctx_program_version;
+  logic [CONTEXT_COUNT*32-1:0]       lc_ctx_program_epoch;
+  logic [CONTEXT_COUNT*64-1:0]       lc_ctx_program_slot, lc_ctx_program_text_base;
+  logic [CONTEXT_COUNT-1:0][PROG_SLOT_W-1:0] lc_ctx_slot;
+`ifndef CN_VME_NATIVE
+  assign native_mode = 1'b0;
+  assign vme_policy_active_w = '0;
+  assign vme_range_active_w  = '0;
+  assign vme_slot_is_vme_w   = '0;
+`endif
+
   launch_ctl #(
-    .CONTEXT_COUNT(CONTEXT_COUNT), .DESC_SLOTS(2), .EP_DESC_SLOTS(EP_DESC_SLOTS),
+    .CONTEXT_COUNT(CONTEXT_COUNT), .DESC_SLOTS(LC_DESC_SLOTS), .EP_DESC_SLOTS(EP_DESC_SLOTS),
     .WINDOW_COUNT(NSLOTS), .PROG_SLOTS(PROG_SLOTS), .SETUP_SLOTS(8),
     .SLOT_BYTES(SLOT_BYTES), .TILE_ID(TILE_ID)
   ) u_launch (
@@ -1630,16 +2339,29 @@ module coral_tile_scalar_top
     .ep_place_reserved_bytes_i(ep_place_reserved), .ep_place_stripe_bytes_i(ep_place_stripe),
     .is_ready_i(is_ready), .is_slot_valid_i(is_slot_valid),
     .ident_valid_i(ident_valid), .ident_pid_i(ident_pid), .ident_ver_i(ident_ver),
-    .ident_hash_i(ident_hash), .ident_epoch_i(ident_epoch),
+    .ident_hash_i(ident_hash), .ident_epoch_i(ident_epoch), .ident_addr_i(ident_addr),
     .setup_valid_i(setup_valid_i), .setup_ready_i(setup_ready_o),
     .setup_program_id_i(setup_program_id_i64), .setup_version_i(setup_version_i64),
     .setup_package_hash_i(setup_package_hash_i256),
     .setup_program_epoch_i(setup_program_epoch_i64), .setup_slot_i(setup_slot_i64),
-    .setup_entry_pc_i(setup_entry_pc_i64),
+    .setup_entry_pc_i(setup_entry_pc_i64), .setup_text_base_i(setup_text_base_i64),
     .ctx_accepted_o(core_ctx_accepted), .program_ready_o(core_program_ready),
     .launch_a0_valid_o(core_launch_a0_valid), .launch_a0_o(core_launch_a0_data),
     .entry_start_valid_o(core_entry_start_valid), .entry_start_pc_o(core_entry_pc),
     .pending_launch_o(lc_pending_launch), .advance_gen_o(core_advance_gen), .core_generation_flat_o(lc_gen_flat),
+    .native_mode_i(native_mode), .slot_policy_active_i(vme_policy_active_w),
+    .slot_range_active_i(vme_range_active_w), .slot_is_vme_i(vme_slot_is_vme_w),
+    .ctx_program_valid_o(lc_ctx_program_valid),
+    .ctx_program_id_o(lc_ctx_program_id),
+    .ctx_program_version_o(lc_ctx_program_version),
+    .ctx_program_epoch_o(lc_ctx_program_epoch),
+    .ctx_program_slot_o(lc_ctx_program_slot),
+    .ctx_program_text_base_o(lc_ctx_program_text_base),
+     .ctx_native_vme_o(lc_ctx_native_vme),
+    .ctx_native_class_o(lc_ctx_native_class),
+    .ctx_slot_valid_o(lc_ctx_slot_valid), .ctx_slot_o(lc_ctx_slot),
+    .native_gate_fault_o(lc_native_gate_fault),
+    .launch_setup_ready_o(lc_setup_ready),
     .exec_ref_inc_o(lc_exec_inc), .exec_ref_dec_o(lc_exec_dec),
     .exec_ref_prog_id_o(lc_exec_prog), .exec_ref_epoch_o(lc_exec_epoch),
     .placement_valid_o(lc_place_valid), .placement_ready_i(lc_place_ready),
@@ -1660,18 +2382,332 @@ module coral_tile_scalar_top
     .wait_events_o(lc_wait_events),
     .mfe_term_valid_i(mfe_term_valid), .mfe_term_ready_i(mfe_term_valid && lc_term_ready),
     .mfe_term_txn_i(mfe_term.txn_id),
-    .mfe_desc_fire_i(hx_mfe_desc_valid && hx_mfe_desc_ready),
-    .mfe_desc_txn_i(hx_mfe_desc.txn_id),
-    .mfe_desc_dir_in_i(hx_mfe_desc.src_kind == KIND_EXT),
-    .mfe_desc_binding_id_i(hx_mfe_desc.binding_id),
-    .mfe_desc_binding_generation_i(hx_mfe_desc.binding_generation),
-    .mfe_desc_binding_offset_i(hx_mfe_desc.binding_offset),
-    .mfe_desc_local_offset_i(hx_mfe_desc.local_offset),
-    .mfe_desc_bytes_i(hx_mfe_desc.bytes),
+    .mfe_desc_fire_i(lc_desc_fire),
+    .mfe_desc_txn_i(lc_mfe_txn),
+    .mfe_desc_dir_in_i(lc_desc_dir_in),
+    .mfe_desc_binding_id_i(lc_mfe_bid),
+    .mfe_desc_binding_generation_i(lc_mfe_bgen),
+    .mfe_desc_binding_offset_i(lc_mfe_boff),
+    .mfe_desc_local_offset_i(lc_mfe_loff),
+    .mfe_desc_bytes_i(lc_mfe_bytes),
     .comp_valid_o(lc_comp_valid), .comp_ready_i(lc_comp_ready), .comp_o(lc_comp),
     .mfe_term_final_i(mfe_term.final_state), .mfe_term_err_i(mfe_term.error),
     .invariant_error_o(lc_inv_err), .launch_count_o()
   );
+
+`ifdef CN_VME_NATIVE
+  // ==================================================================
+  // C048 VME engine: policy/declaration, range classification, lease,
+  // per-op settle, task flags, reliable region events and alloc arbitration.
+  // ==================================================================
+  always_comb begin
+    task_end_valid_w = '0;
+    task_end_ok_w    = '0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      // The endpoint retirement carries its own slot+generation; a
+      // scalar ep_ctx_retired must never widen to Context 0 only.
+      if (ep_ctx_retired && (ep_retired_slot == 64'(c)) &&
+          (ep_retired_generation[15:0] == core_per_ctx_gen[c*16 +: 16]))
+        task_end_valid_w[c] = 1'b1;
+      task_end_ok_w[c] = task_end_valid_w[c] && !ep_ctx_cancelled[c];
+    end
+  end
+
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      for (int l = 0; l < RETIRE_LANES; l++) begin
+        automatic int s;
+        automatic logic [31:0] inst;
+        s = c*RETIRE_LANES + l;
+        rv_ret_valid[s] = rt_owner_valid[s] && rt_dbg_valid[s] && !rt_dbg_trap[s];
+        rv_ret_ctx[s]   = CTX_AW'(c);
+        rv_ret_gen[s]   = rt_owner_gen[s*16 +: 16];
+        rv_ret_seq[s]   = rt_owner_seq[s*32 +: 32];
+        inst = rt_dbg_inst[s*32 +: 32];
+        // Architectural retirement carries the whole instruction; unlike
+        // RVVInstruction.bits, its field indices include the seven-bit opcode.
+        // vtmv.v.t: funct6=010000, vm=1, vs2=11111, funct3=110, OP-V.
+        rv_ret_vtmv[s] = inst[31:20] == 12'h43f && inst[14:12] == 3'b110 &&
+                         inst[6:0] == 7'h57;
+      end
+    end
+  end
+
+  vme_native_engine #(
+    .SLOTS(PROG_SLOTS), .SETUP_SLOTS(8), .CONTEXT_COUNT(CONTEXT_COUNT),
+    .N(VME_N), .RVV_LANES(VME_N), .VME_LANES(VME_N),
+    .RV_RETIRE_LANES(RV_RET_LANES),
+    .SLOT_BYTES(SLOT_BYTES), .MAX_RANGES(8), .TAG_W(64), .GEN_W(16),
+    .CTX_BITS(CTX_AW), .SLOT_W(PROG_SLOT_W), .TILE_ID(TILE_ID),
+    .PRODUCER_ID(64'd3)
+  ) u_vme_engine (
+    .clk_i(clk), .rst_ni(rst_n),
+    .policy_load_valid_i(policy_load_valid_i),
+    .policy_load_ready_o(policy_load_ready_o),
+    .load_program_id_i(load_program_id_i), .load_version_i(load_version_i),
+    .load_package_hash_i(load_package_hash_i),
+    .load_program_epoch_i(load_program_epoch_i),
+    .load_slot_addr_i(load_slot_addr_i), .policy_load_word_i(policy_load_word_i),
+    .range_load_valid_i(range_load_valid_i), .range_load_ready_o(range_load_ready_o),
+    .range_load_program_id_i(range_load_program_id_i),
+    .range_load_version_i(range_load_version_i),
+    .range_load_package_hash_i(range_load_package_hash_i),
+    .range_load_program_epoch_i(range_load_program_epoch_i),
+    .range_load_slot_addr_i(range_load_slot_addr_i),
+    .range_load_count_i(range_load_count_i),
+    .range_begin_i(range_begin_i), .range_end_i(range_end_i),
+    .range_first_i(range_first_i), .range_last_i(range_last_i),
+    .is_resident_i(is_resident), .is_ready_i(is_ready),
+    .is_slot_valid_i(is_slot_valid),
+    .slot_ident_valid_i(ident_valid),
+    .slot_ident_pid_i(ident_pid), .slot_ident_ver_i(ident_ver),
+    .slot_ident_hash_i(ident_hash), .slot_ident_epoch_i(ident_epoch),
+    .slot_ident_addr_i(ident_addr),
+    .slot_text_base_i(vme_slot_text_base), .slot_text_len_i(vme_slot_text_len),
+    .ctx_slot_valid_i(lc_ctx_slot_valid), .ctx_slot_i(lc_ctx_slot),
+    .ctx_gen_i(core_per_ctx_gen), .ctx_advance_gen_i(core_advance_gen),
+    .entry_program_id_i(lc_ctx_program_id),
+    .entry_program_version_i(lc_ctx_program_version),
+    .entry_program_epoch_i(lc_ctx_program_epoch),
+    .entry_slot_addr_i(lc_ctx_program_slot),
+    .e1_mode_snapshot_i(e1_snap64),
+    .policy_active_o(vme_policy_active_w), .slot_is_vme_o(vme_slot_is_vme_w),
+    .range_active_o(vme_range_active_w),
+    .policy_fault_o(), .policy_missing_fault_o(), .range_fault_o(),
+    .range_fault_code_o(),
+    .e1_req_valid_i(vme_e1_req), .e1_head_op_seq_i(vme_e1_head_seq),
+    .e1_redirect_i(vme_e1_redirect),
+    .e1_allow_o(vme_e1_allow), .e1_park_o(vme_e1_parked),
+    .e1_region_parked_o(),
+    .e2_accept_valid_i(vme_e2_valid), .e2_accept_ctx_i(vme_e2_ctx),
+    .e2_accept_is_tile_i(vme_e2_is_tile),
+    .e2_accept_tag_i(vme_e2_tag_flat),
+    .e2_accept_op_class_i(vme_e2_op_class),
+    .mc_inst_valid_i(vs_valid), .mc_op_class_i(vs_op_class),
+    .mc_ctx_i(vs_ctx), .mc_tile_idx_i(vs_tile_idx),
+    .mc_seed_kind_i(vs_seed_kind), .mc_frm_i(vs_frm),
+    .mc_clamp_viol_i(vs_clamp), .mc_mset_is_tn_i(vs_is_tn),
+    .mc_prev_vl_nz_i(vs_prev_vl_nz), .mc_settle_fire_i(vs_fire),
+    .mc_vtype_i(vs_vtype), .mc_mtype_i(vs_mtype),
+    .mc_pc_i(vs_pc), .mc_ctx_gen_i(vs_ctx_gen),
+    .settle_tag_i(vs_robtag),
+    .mode_policy_reject_o(vme_mode_reject),
+    .decl_valid_i(decl_valid), .decl_kind_i(decl_kind),
+    .decl_chain_i(decl_chain),
+    .decl_ready_o(),
+    .rvv_fl_valid_i(rvv_fl_valid), .rvv_fl_tag_i(rvv_fl_tag_flat),
+    .rvv_fl_ctx_i(rvv_fl_owner),
+    .rvv_fl_fflags_i(rvv_fl_fflags), .rvv_fl_vxsat_i(rvv_fl_vxsat),
+    .vme_fl_valid_i(zvt_fl_valid), .vme_fl_ctx_i(zvt_fl_owner),
+    .vme_fl_tag_i(zvt_fl_tag_flat),
+    .vme_fl_fflags_i(zvt_fl_fflags),
+    .vme_commit_valid_i(zvt_vme_rt_valid),
+    .vme_commit_tag_i(zvt_vme_rt_tag),
+    .rvv_retire_valid_i(rv_ret_valid), .rvv_retire_ctx_i(rv_ret_ctx),
+    .rvv_retire_gen_i(rv_ret_gen), .rvv_retire_op_seq_i(rv_ret_seq),
+    .rvv_retire_is_vtmv_i(rv_ret_vtmv),
+    .task_begin_valid_i(core_entry_start_valid),
+    .task_end_valid_i(task_end_valid_w),
+    .task_end_ok_i(task_end_ok_w),
+    .ctx_cancel_i(ep_ctx_cancelled), .ctx_reset_i(core_advance_gen),
+    .ctx_task_exit_i(core_task_retired),
+    // Region-local reclaim, NOT the task-retirement chain: STOP retirement
+    // waits on region_done, so state_free must not wait on exec_drained.
+    .engine_idle_i(w4_closed & {CONTEXT_COUNT{!zvt_busy}}),
+    .vec_drain_i(vec_drain), .mfe_quiescent_i(mfe_outstanding == '0),
+    .launch_alloc_valid_i(lc_alloc_valid), .launch_alloc_ready_o(lc_alloc_ready),
+    .launch_alloc_reject_o(lc_alloc_reject),
+    .launch_alloc_key_i(lc_alloc_key), .launch_alloc_kind_i(lc_alloc_kind),
+    .launch_alloc_producer_i(lc_alloc_producer),
+    .launch_alloc_future_i(lc_alloc_future),
+    .alloc_valid_o(ev_alloc_valid), .alloc_ready_i(ev_alloc_ready),
+    .alloc_reject_i(ev_alloc_reject), .alloc_key_o(ev_alloc_key),
+    .alloc_kind_o(ev_alloc_kind), .alloc_producer_o(ev_alloc_producer),
+    .alloc_future_o(ev_alloc_future),
+    .alloc_ack_side_o(), .alloc_reject_side_o(),
+    .region_comp_valid_o(region_comp_valid), .region_comp_ready_i(region_comp_ready),
+    .region_comp_o(region_comp),
+    .region_wait_valid_o(reg_wait_valid), .region_wait_ctx_o(reg_wait_ctx),
+    .region_wait_all_o(reg_wait_all), .region_wait_count_o(reg_wait_count),
+    .region_wait_keys_o(reg_wait_keys),
+    .region_wait_ready_i(reg_wait_ready), .region_wait_reject_i(reg_wait_reject),
+    .region_wait_fault_o(),
+    .snap_valid_o(sn_valid), .snap_ok_o(sn_ok),
+    .snap_vme_valid_o(sn_vme_valid), .snap_ctx_gen_o(sn_gen),
+    .snap_program_id_o(sn_pid), .snap_program_version_o(sn_ver),
+    .snap_program_epoch_o(sn_epoch), .snap_slot_addr_o(sn_slot),
+    .snap_rvv_fflags_o(sn_rvv), .snap_rvv_vxsat_o(sn_xs),
+    .snap_vme_fflags_o(sn_vme),
+    .lease_phase_o(native_lease_phase),
+    .lease_fault_valid_o(native_lease_fault_valid),
+    .lease_fault_code_o(native_lease_fault_code),
+    .region_busy_o(native_region_busy), .region_ended_o(native_region_ended),
+    .obligations_closed_o(),
+    .fault_o(native_engine_fault), .fault_code_o(native_engine_fault_code)
+  );
+  assign vme_policy_active_o = vme_policy_active_w;
+  assign vme_range_active_o  = vme_range_active_w;
+
+  // Task-level successful snapshot: first-win per Task window, held until
+  // the next Task start. A second successful Task arriving unobserved sets
+  // the collision sticky instead of silently replacing the first.
+  logic tf_valid_q, tf_vme_valid_q, tf_collision_q, tf_task_valid_q;
+  logic [63:0] tf_task_lg, tf_task_rlg, tf_task_do, tf_task_tid, tf_task_ch;
+  logic [63:0] tf_ctx_slot, tf_ctx_gen, tf_pid, tf_ver, tf_slot_addr;
+  logic [31:0] tf_epoch;
+  logic [4:0]  tf_rvv, tf_vme;
+  logic        tf_xs;
+  logic [CONTEXT_COUNT-1:0] sn_valid_q;
+  logic [CONTEXT_COUNT-1:0] snap_new_w;
+  int   snap_first_w;
+  logic snap_multi_w;
+  // C049: the Task-flags snapshot is VME-CLASS evidence (C048 two-ledger
+  // result carriers). The authenticated class is captured at the accepted
+  // entry edge (launch_ctl's identity-resolved slot class is combinational
+  // and only guaranteed while the launch identity is live). A Task without a
+  // VME carrier must never publish a VME extension result — its RVV flag
+  // deltas already ride the per-retirement records — and must never arm the
+  // single global snapshot latch. Without this gate two completing scalar/
+  // RVV Tasks in a C2 run latch two snapshots with no intervening entry and
+  // the first-win latch reports a false snapshot collision (the C ABI's
+  // proto_err=6 TICK_ERROR).
+  logic [CONTEXT_COUNT-1:0] task_vme_class_q;
+  // TaskKey captured at the accepted entry edge, same generation as the
+  // flags window. The endpoint owner may be released by the time the
+  // snapshot closes, so the snapshot NEVER reads live ep_ctx_owner.
+  logic [CONTEXT_COUNT-1:0] saved_owner_valid;
+  logic [CONTEXT_COUNT-1:0][15:0] saved_owner_gen;
+  logic [CONTEXT_COUNT-1:0][63:0] saved_lg, saved_rlg, saved_do, saved_tid, saved_ch;
+  always_comb begin
+    snap_new_w   = '0;
+    snap_first_w = CONTEXT_COUNT;
+    snap_multi_w = 1'b0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      snap_new_w[c] = sn_valid[c] && !sn_valid_q[c] && sn_ok[c] && task_vme_class_q[c];
+      if (snap_new_w[c]) begin
+        if (snap_first_w == CONTEXT_COUNT) snap_first_w = c;
+        else snap_multi_w = 1'b1;
+      end
+    end
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      tf_valid_q <= 1'b0; tf_vme_valid_q <= 1'b0; tf_collision_q <= 1'b0;
+      tf_task_valid_q <= 1'b0;
+      tf_task_lg <= '0; tf_task_rlg <= '0; tf_task_do <= '0;
+      tf_task_tid <= '0; tf_task_ch <= '0;
+      tf_ctx_slot <= '0; tf_ctx_gen <= '0; tf_pid <= '0; tf_ver <= '0;
+      tf_epoch <= '0; tf_slot_addr <= '0; tf_rvv <= '0; tf_vme <= '0;
+      tf_xs <= 1'b0; sn_valid_q <= '0;
+      task_vme_class_q <= '0;
+      saved_owner_valid <= '0; saved_owner_gen <= '0;
+      saved_lg <= '0; saved_rlg <= '0; saved_do <= '0; saved_tid <= '0; saved_ch <= '0;
+    end else begin
+      sn_valid_q <= sn_valid;
+      if (|core_entry_start_valid) begin
+        tf_valid_q <= 1'b0;
+        tf_vme_valid_q <= 1'b0;
+        tf_collision_q <= 1'b0;
+        tf_task_valid_q <= 1'b0;
+      end
+      // The endpoint's accepted bit establishes ownership. All five TaskKey
+      // fields may legitimately be zero for the first task of the first root.
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (core_entry_start_valid[c]) begin
+          task_vme_class_q[c] <= lc_ctx_native_class[c];
+          saved_owner_gen[c] <= ep_ctx_owner[c].ctx.ctx_generation[15:0];
+          saved_lg[c]  <= ep_ctx_owner[c].task_key.launch_generation;
+          saved_rlg[c] <= ep_ctx_owner[c].task_key.root_launch_generation;
+          saved_do[c]  <= ep_ctx_owner[c].task_key.dispatch_ordinal;
+          saved_tid[c] <= ep_ctx_owner[c].task_key.task_id;
+          saved_ch[c]  <= ep_ctx_owner[c].task_key.context_handle;
+          saved_owner_valid[c] <= ep_ctx_accepted[c] &&
+              (ep_ctx_owner[c].ctx.ctx_slot == 64'(c)) &&
+              (ep_ctx_owner[c].ctx.ctx_generation == 64'(core_per_ctx_gen[c*16 +: 16]));
+        end
+      end
+
+      // One winner per edge: first successful new snapshot wins; a second
+      // one in the same edge sets collision instead of overwriting it.
+      if (snap_first_w != CONTEXT_COUNT) begin
+        if (!tf_valid_q) begin
+          tf_valid_q     <= 1'b1;
+          tf_vme_valid_q <= sn_vme_valid[snap_first_w];
+          tf_ctx_slot    <= 64'(snap_first_w);
+          tf_ctx_gen     <= 64'(sn_gen[snap_first_w]);
+          tf_pid         <= sn_pid[snap_first_w];
+          tf_ver         <= sn_ver[snap_first_w];
+          tf_epoch       <= sn_epoch[snap_first_w];
+          tf_slot_addr   <= sn_slot[snap_first_w];
+          tf_rvv         <= sn_rvv[snap_first_w];
+          tf_xs          <= sn_xs[snap_first_w];
+          tf_vme         <= sn_vme[snap_first_w];
+          if (saved_owner_valid[snap_first_w] &&
+              (saved_owner_gen[snap_first_w] == sn_gen[snap_first_w])) begin
+            tf_task_valid_q <= 1'b1;
+            tf_task_lg  <= saved_lg[snap_first_w];
+            tf_task_rlg <= saved_rlg[snap_first_w];
+            tf_task_do  <= saved_do[snap_first_w];
+            tf_task_tid <= saved_tid[snap_first_w];
+            tf_task_ch  <= saved_ch[snap_first_w];
+          end else begin
+            tf_task_valid_q <= 1'b0;
+          end
+          if (snap_multi_w) tf_collision_q <= 1'b1;
+        end else begin
+          tf_collision_q <= 1'b1;
+        end
+      end
+    end
+  end
+
+  assign task_flags_valid_o      = tf_valid_q;
+  assign task_flags_vme_valid_o  = tf_vme_valid_q;
+  assign task_flags_collision_o  = tf_collision_q;
+  assign task_flags_ctx_slot_o   = tf_ctx_slot;
+  assign task_flags_ctx_generation_o = tf_ctx_gen;
+  assign task_flags_program_id_o = tf_pid;
+  assign task_flags_program_version_o = tf_ver;
+  assign task_flags_program_epoch_o = tf_epoch;
+  assign task_flags_slot_address_o = tf_slot_addr;
+  assign task_flags_rvv_fflags_o = tf_rvv;
+  assign task_flags_rvv_vxsat_o  = tf_xs;
+  assign task_flags_vme_fflags_o = tf_vme;
+  assign task_flags_task_valid_o = tf_task_valid_q;
+  assign task_flags_task_launch_generation_o = tf_task_lg;
+  assign task_flags_task_root_launch_generation_o = tf_task_rlg;
+  assign task_flags_task_dispatch_ordinal_o = tf_task_do;
+  assign task_flags_task_task_id_o = tf_task_tid;
+  assign task_flags_task_context_handle_o = tf_task_ch;
+
+  vme_launch_mover #(
+    .CONTEXT_COUNT(CONTEXT_COUNT), .DESC_COUNT(3), .EP_DESC_SLOTS(EP_DESC_SLOTS)
+  ) u_mover (
+    .clk(clk), .rst_n(rst_n),
+    .launch_closed_i(ep_launch_closed), .launch_count_i(ep_launch_count),
+    .launch_desc_flat_i(ep_launch_desc_flat),
+    .ctx_accepted_i(ep_ctx_accepted), .ctx_cancelled_i(ep_ctx_cancelled),
+    .setup_ready_i(lc_setup_ready), .place_valid_i(ep_place_valid),
+    .place_ctx_generation_i(ep_place_ctx_gen),
+    .place_arena_generation_i(ep_place_arena_gen),
+    .place_reserved_bytes_i(ep_place_reserved),
+     .ctx_owner_i(ep_ctx_owner),
+    .ctx_native_vme_i(lc_ctx_native_class),
+    .mfe_desc_valid_o(mv_desc_valid), .mfe_desc_ready_i(mv_desc_ready),
+    .mfe_desc_o(mv_desc),
+    .mfe_term_valid_i(mfe_term_valid), .mfe_term_fire_i(mfe_term_fire_w),
+    .mfe_term_ready_o(mv_term_ready), .mfe_term_i(mfe_term),
+    .mfe_cancel_valid_o(mv_cancel_valid),
+    .mfe_cancel_txn_o(mv_cancel_txn),
+    .final_store_visible_i(final_store_visible_q),
+    .inputs_ready_o(mv_inputs_ready), .input_done_o(mv_input_done),
+    .output_ready_o(mv_output_ready),
+    .phase_valid_o(mv_phase_valid), .phase_ready_i(mv_phase_ready),
+    .phase_owner_o(mv_phase_owner), .phase_direction_o(mv_phase_dir),
+    .busy_o(mv_busy), .work_pending_o(mv_work_pending), .outstanding_o(mv_outstanding),
+    .fault_o(mv_fault), .cancelled_o(mv_cancelled), .state_o(mv_state)
+  );
+`endif
 
   // placement/binding fanout (launch_ctl is the only driver)
   assign place_valid = lc_place_valid;
@@ -1684,6 +2720,7 @@ module coral_tile_scalar_top
   assign mfe_bind = lc_bind;
 
   // allocation fanout
+`ifndef CN_VME_NATIVE
   assign ev_alloc_valid = lc_alloc_valid;
   assign lc_alloc_ready = ev_alloc_ready;
   assign lc_alloc_reject = ev_alloc_reject;
@@ -1691,6 +2728,7 @@ module coral_tile_scalar_top
   assign ev_alloc_kind = lc_alloc_kind;
   assign ev_alloc_producer = lc_alloc_producer;
   assign ev_alloc_future = lc_alloc_future;
+`endif
 
   // exec refs fanout (launch_ctl is the only driver)
   assign is_exec_inc = lc_exec_inc;
@@ -1701,14 +2739,29 @@ module coral_tile_scalar_top
   // terminal consumption: only when the completion path can accept this cycle
   // or the completion buffer is empty (it fires the completion next cycle).
   assign lc_term_ready = !lc_comp_valid || lc_comp_ready;
+`ifndef CN_VME_NATIVE
   assign mfe_term_ready = lc_term_ready;
+`endif
 
   // ==================================================================
   // core context wiring
   // ==================================================================
   assign core_wait_busy = ev_armed;
+`ifdef CN_VME_NATIVE
+  // FAILED remains a fail-stop issue gate. Once its obligations have actually
+  // closed, it is not a backend resource: an unaccepted or cancelled owner
+  // already cannot issue, and must be able to drain through the endpoint.
+  for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_region_hold
+    wire cancel_live = core_cancel_valid[c] &&
+        (core_cancel_gen[c*16 +: 16] == core_per_ctx_gen[c*16 +: 16]);
+    assign core_region_busy[c] = native_region_busy[c] &&
+        !(native_region_ended[c] && (!core_ctx_accepted[c] || cancel_live));
+  end
+  assign region_ended = native_region_ended;
+`else
   assign core_region_busy = '0;
   assign region_ended = {CONTEXT_COUNT{1'b1}};
+`endif
   assign core_park = '0;
   assign core_park_gen = '0;
   assign core_cancel_valid = ep_ctx_cancelled;
@@ -1875,6 +2928,9 @@ module coral_tile_scalar_top
       if ((fatal_q == 32'd0) && mb_inv_err)   fatal_q <= 32'd4;
       if ((fatal_q == 32'd0) && cp_inv_err)   fatal_q <= 32'd5;
       if ((fatal_q == 32'd0) && mfe_inv_err)  fatal_q <= 32'd6;
+`ifdef CN_VME_NATIVE
+      if ((fatal_q == 32'd0) && vec_bridge_inv) fatal_q <= 32'd7;
+`endif
     end
   end
 
@@ -1886,6 +2942,8 @@ module coral_tile_scalar_top
 
 `ifndef SYNTHESIS
 `ifdef VERILATOR
+  // C048: the CN_VME_NATIVE C ABI enables the C041 probe too; the same taps exist
+  // on the VME top, so the probe include is not scalar-excluded.
   `include "c041_probe_inc.svh"
 `endif
 

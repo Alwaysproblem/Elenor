@@ -12,6 +12,7 @@ imported; the contract tests use it as an independent cross-check of this implem
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from functools import lru_cache
@@ -21,7 +22,8 @@ from typing import Any
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-PROTOCOL = REPO / "hardware/coral_nexus/protocol"
+H = REPO / "hardware/coral_nexus"  # the base every contract file reference is relative to
+PROTOCOL = H / "protocol"
 CONTRACT_PATH = PROTOCOL / "w5_package.contract.yaml"
 CSR_NAMES_PATH = PROTOCOL / "csr_name_map.yaml"
 ABI_PATH = PROTOCOL / "w3_vme_decl_abi_v1.json"
@@ -50,12 +52,60 @@ def contract() -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
+def _mode_catalog() -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
+  spec = contract()["binding_manifest"]["mode_table"]
+  # The effective table set is the UNION of the contract's ref and additional_refs (the C048
+  # reopen's separately sealed templates); every ref is hardware/coral_nexus-relative, exactly as
+  # the contract writes it, with no existence-based fallback.
+  tables: dict[str, Any] = {}
+  sources: dict[str, dict[str, str]] = {}
+  for ref in [spec["ref"], *spec.get("additional_refs", [])]:
+    path = H / ref
+    raw = path.read_bytes()
+    loaded = parse_strict(raw.decode("utf-8"))
+    if not isinstance(loaded, dict) or loaded.get("schema") != "cn_vme_mode_tables/v1":
+      raise PackageError("MODE_TABLE_FILE_SCHEMA", ref)
+    digest = hashlib.sha256(raw).hexdigest()
+    for name, table in loaded.items():
+      if name in ("schema", "status", "abi", "numeric_profile", "provenance"):
+        continue
+      if name in tables:
+        raise PackageError("MODE_TABLE_DUPLICATED", str(path), f"{name!r} in two table files")
+      tables[name] = table
+      sources[name] = {"file": ref, "sha256": digest}
+  return tables, sources
+
+
+@lru_cache(maxsize=1)
 def _references() -> tuple[dict[str, Any], dict[str, Any], set[str], dict[str, Any]]:
   abi = json.loads(ABI_PATH.read_text())
-  tables = json.loads(TABLES_PATH.read_text())
   names = {d["name"] for d in yaml.safe_load(CSR_NAMES_PATH.read_text())["declared"]}
-  profile = yaml.safe_load(PROFILE_PATH.read_text())
-  return abi, tables, names, profile
+  return abi, _mode_catalog()[0], names, yaml.safe_load(PROFILE_PATH.read_text())
+
+
+def mode_table_sources() -> dict[str, dict[str, str]]:
+  """The sealed file and its sha256 each known table name lives in (the policy pin's authority)."""
+  return _mode_catalog()[1]
+
+
+def kernel_registration(kernel_id: str) -> dict[str, Any] | None:
+  """The contract's registration row of a kernel id, or None when the id is not registered."""
+  spec = contract()["binding_manifest"]
+  for row in spec["supported_kernels"]:
+    if row["id"] == kernel_id:
+      return row
+  return None
+
+
+def mode_tables() -> dict[str, Any]:
+  """The sealed mode-table set: the union of the contract's ref and additional_refs."""
+  return _references()[1]
+
+
+def canonical_equations() -> dict[str, str]:
+  """The canonical per-operator equation strings (``binding_manifest.rvv.equations`` is the
+  authority; builders and validators read them from here, never from a second copy)."""
+  return dict(contract()["binding_manifest"]["rvv"]["equations"])
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -219,9 +269,14 @@ def _numeric(package: dict[str, Any], spec: dict[str, Any]) -> None:
     raise PackageError("NUMERIC_PROFILE_STATUS", str(PROFILE_PATH), str(profile["support_status"]))
 
 
-def _view(view: Any, path: str, spec: dict[str, Any]) -> None:
+def _view(view: Any, path: str, spec: dict[str, Any], *, extra: tuple[str, ...] = ()) -> None:
   rules = spec["view"]
-  _fields(view, spec["view_required_fields"], path)
+  _fields(
+    view,
+    spec["view_required_fields"],
+    path,
+    allowed=list(spec["view_required_fields"]) + list(extra),
+  )
   if not isinstance(view["handle"], str) or not view["handle"].strip():
     raise PackageError("WRONG_TYPE", f"{path}.handle")
   shape = view["shape"]
@@ -260,29 +315,33 @@ def _manifest(
   seen_events: set[str] = set()
   for index, entry in enumerate(kernels):
     path = f"$.binding_manifest.kernels[{index}]"
-    kclass = "vme"
-    if isinstance(entry, dict):
-      kclass = (registered.get(entry.get("kernel_id")) or {}).get("class", "vme")
-    allowed = list(spec["entry_required_fields"]) + (
-      ["launch_descriptors", "linked_slot"] if kclass == "scalar" else []
-    )
+    kid = entry.get("kernel_id") if isinstance(entry, dict) else None
+    reg = registered.get(kid) if isinstance(kid, str) else None
+    kclass = reg.get("class", "vme") if reg is not None else "vme"
+    extras: list[str] = []
+    if kclass == "scalar":
+      extras = ["launch_descriptors", "linked_slot"]
+    elif kclass == "rvv" and reg is not None:
+      extras = ["launch_descriptors", "linked_slot", "equation", "instruction_coverage"]
+      if reg["family"] in spec["rvv"]["table_source"]["required_for_family"]:
+        extras.append("table_source")
+    elif (reg or {}).get("launch_rule") == spec["vme"]["launch_rule"]:
+      extras = ["policy_pin", "slot_pin", "native_entry"]
+    allowed = list(spec["entry_required_fields"]) + extras
     _fields(entry, spec["entry_required_fields"], path, allowed=allowed)
-    reg = registered.get(entry["kernel_id"])
     if reg is None:
       raise PackageError("UNREGISTERED_KERNEL", f"{path}.kernel_id", f"{entry['kernel_id']!r}")
     if not _is_int(entry["kernel_version"]) or entry["kernel_version"] != reg["version"]:
       raise PackageError("KERNEL_VERSION_MISMATCH", f"{path}.kernel_version")
+    view_extra = ("window_bytes",) if kclass == "rvv" else ()
     for side in ("ins", "outs"):
       views = entry[side]
       if not isinstance(views, list) or not views:
         raise PackageError("MISSING_VIEWS", f"{path}.{side}", "a kernel needs explicit ins and outs")
       for j, view in enumerate(views):
-        _view(view, f"{path}.{side}[{j}]", spec)
+        _view(view, f"{path}.{side}[{j}]", spec, extra=view_extra)
     _aliases(entry, path)
-    if kclass != "scalar":
-      _dtype_rule(entry, path, spec)
-      desc_count = 0
-    else:
+    if kclass == "scalar":
       sspec = spec["scalar"]
       _scalar_dtypes(entry, path, sspec)
       for key in ("launch_descriptors", "linked_slot"):
@@ -290,6 +349,24 @@ def _manifest(
           raise PackageError("MISSING_FIELD", f"{path}.{key}")
       desc_count = _launch_descriptors(entry, path, sspec)
       _linked_slot(entry, path, sspec, image)
+    elif kclass == "rvv":
+      # Authored-field presence is named BEFORE any canonical comparison (the C048 ordering rule).
+      rspec = spec["rvv"]
+      for key in ("launch_descriptors", "linked_slot", "equation", "instruction_coverage"):
+        if key not in entry:
+          raise PackageError("MISSING_FIELD", f"{path}.{key}")
+      family = reg["family"]
+      if family in rspec["table_source"]["required_for_family"] and "table_source" not in entry:
+        raise PackageError("MISSING_FIELD", f"{path}.table_source")
+      _rvv_views(entry, path, rspec, family)
+      desc_count = _launch_descriptors(entry, path, spec["scalar"])
+      _linked_slot(entry, path, spec["scalar"], image)
+      _equation(entry, path, rspec, family)
+      _table_source(entry, path, rspec, family)
+      _instruction_coverage(entry, path, rspec)
+    else:
+      _dtype_rule(entry, path, spec)
+      desc_count = 0
     _initial(entry["initial"], path, spec, kclass)
     _scratch(entry["scratch"], path, spec)
     _events(entry["events"], path, spec, seen_events)
@@ -302,7 +379,129 @@ def _manifest(
     _mode_table(entry, path, reg, tables, spec, kclass)
     _region(entry["region"], path, abi, kclass)
     _helpers(entry["helpers"], path, spec_all, csr_names, kclass, desc_count)
+    if reg.get("launch_rule") == spec_all["binding_manifest"]["vme"]["launch_rule"]:
+      validate_vme_frame_views(entry, path, spec)
+      _vme_frame_policy_pin(entry, path)
+      _vme_frame_slot_pin(entry, path)
+      _vme_frame_native_entry(entry, path, image)
     _patch_mask_entry(entry["patch_mask"], path, spec_all)
+
+
+def slot_program_id_map() -> dict[str, int]:
+  """The one frozen slot identity mapping (A -> 1, B -> 2): the contract's own authority."""
+  spec = contract()["binding_manifest"]
+  mapping = spec["scalar"]["linked_slot"]["slot_program_id"]
+  return {str(k): int(v) for k, v in mapping.items()}
+
+
+def _vme_frame_slot_pin(entry: dict[str, Any], path: str) -> None:
+  """binding_manifest.vme.slot_pin (C048 reopen), structural half: present, well-formed, and the
+  program_id is the CONTRACT's slot mapping, never a sidecar's claim. The placement agreement with
+  the freeze rows is slot_freeze.check_measurements' (SLOT_PIN_MISMATCH)."""
+  pin = entry.get("slot_pin")
+  ppath = f"{path}.slot_pin"
+  if not isinstance(pin, dict) or set(pin) != {"slot", "program_id", "freeze_sha256"}:
+    raise PackageError(
+      "SLOT_PIN_MISMATCH", ppath, "a vme_frame entry carries {slot, program_id, freeze_sha256}"
+    )
+  if pin["slot"] not in ("A", "B"):
+    raise PackageError(
+      "SLOT_PIN_MISMATCH", f"{ppath}.slot", f"{pin['slot']!r} is not a frozen slot identity"
+    )
+  if not _is_int(pin["program_id"]) or pin["program_id"] != slot_program_id_map()[pin["slot"]]:
+    raise PackageError(
+      "SLOT_PIN_MISMATCH",
+      f"{ppath}.program_id",
+      f"slot {pin['slot']!r} is program_id {slot_program_id_map()[pin['slot']]} by the contract mapping",
+    )
+  _hex64(pin["freeze_sha256"], f"{ppath}.freeze_sha256")
+
+
+def _vme_frame_native_entry(entry: dict[str, Any], path: str, image: dict[str, Any]) -> None:
+  """binding_manifest.vme.native_entry (C048 native entry), static half: a non-empty ordered list
+  of text-relative half-open instruction ranges derived from the image's own asm-block symbols.
+  Symbol agreement with the shipped ELF is the Loader's (NATIVE_ENTRY_MISMATCH)."""
+  block = entry.get("native_entry")
+  npath = f"{path}.native_entry"
+  if not isinstance(block, dict) or set(block) != {"asm_ranges"}:
+    raise PackageError("NATIVE_ENTRY_MISMATCH", npath, "a vme_frame entry carries {asm_ranges}")
+  ranges = block["asm_ranges"]
+  if not isinstance(ranges, list) or not ranges:
+    raise PackageError("NATIVE_ENTRY_MISMATCH", f"{npath}.asm_ranges", "at least one asm block")
+  previous_end = 0
+  for index, item in enumerate(ranges):
+    rpath = f"{npath}.asm_ranges[{index}]"
+    if not isinstance(item, list) or len(item) != 2 or not all(_is_int(v) for v in item):
+      raise PackageError("NATIVE_ENTRY_MISMATCH", rpath, "a range is a [begin, end) integer pair")
+    begin, end = item
+    if begin < 0 or end <= begin:
+      raise PackageError("NATIVE_ENTRY_MISMATCH", rpath, "begin < end and both non-negative")
+    if begin % 4 or end % 4:
+      raise PackageError(
+        "NATIVE_ENTRY_MISMATCH", rpath, "endpoints are 4-byte instruction boundaries (.option norvc)"
+      )
+    if begin < previous_end:
+      raise PackageError(
+        "NATIVE_ENTRY_MISMATCH", rpath, "ranges are ordered and non-overlapping in text order"
+      )
+    previous_end = end
+  if previous_end > image["text_bytes"]:
+    raise PackageError(
+      "NATIVE_ENTRY_MISMATCH",
+      f"{npath}.asm_ranges[-1][1]",
+      f"range end {previous_end} is outside the {image['text_bytes']}-byte text",
+    )
+  for index, chain in enumerate(entry["region"]["chains"]):
+    cid = chain.get("id") if isinstance(chain, dict) else None
+    if type(cid) is not int or not 0 <= cid <= 31:
+      raise PackageError(
+        "DECL_OPERAND_OUT_OF_DOMAIN",
+        f"{path}.region.chains[{index}].id",
+        f"chain id {cid!r} is not expressible by the 5-bit csrrwi uimm carrier",
+      )
+
+
+def _vme_frame_policy_pin(entry: dict[str, Any], path: str) -> None:
+  """binding_manifest.vme.policy_pin (C048 reopen), static half: the pin is present, well-formed
+  and names the sealed table file the entry's mode_table resolves to. The compiled-policy half
+  (policy_sha256 vs the recomputed setup-word stream) is vme_policy.compile_vme_policy's."""
+  pin = entry.get("policy_pin")
+  ppath = f"{path}.policy_pin"
+  if not isinstance(pin, dict) or set(pin) != {"table_sha256", "policy_sha256"}:
+    raise PackageError(
+      "POLICY_PIN_MISMATCH", ppath, "a vme_frame entry carries {table_sha256, policy_sha256}"
+    )
+  _hex64(pin["table_sha256"], f"{ppath}.table_sha256")
+  _hex64(pin["policy_sha256"], f"{ppath}.policy_sha256")
+  source = mode_table_sources().get(entry["mode_table"])
+  if source is None or pin["table_sha256"] != source["sha256"]:
+    raise PackageError(
+      "POLICY_PIN_MISMATCH",
+      f"{ppath}.table_sha256",
+      f"mode_table {entry['mode_table']!r} does not resolve to the pinned sealed file",
+    )
+
+
+def validate_vme_frame_views(entry: dict[str, Any], path: str, spec: dict[str, Any]) -> None:
+  """binding_manifest.vme (C048 reopen), static half: actual_view names the Frame-backed l1 buffer
+  the transfer program binds, dense over ins+outs. The formals/descriptor agreement with the
+  wrapped CompiledProgram is seal.verify_control_plane's (control-plane half, same reject code)."""
+  ins = len(entry["ins"])
+  for index, view in enumerate((*entry["ins"], *entry["outs"])):
+    origin = "ins" if index < ins else "outs"
+    j = index if origin == "ins" else index - ins
+    want = f"l1:{index}"
+    tensor_type = spec["tensor_dtype_rule"]["tensor_in" if origin == "ins" else "tensor_out"]
+    if view["dtype"] != tensor_type:
+      raise PackageError("EXTERNAL_DTYPE_FORBIDDEN", f"{path}.{origin}[{j}].dtype")
+    if view["permission"] != ("r" if origin == "ins" else "w"):
+      raise PackageError("VME_VIEWS_MISMATCH", f"{path}.{origin}[{j}].permission")
+    if view["actual_view"] != want:
+      raise PackageError(
+        "VME_VIEWS_MISMATCH",
+        f"{path}.{origin}[{j}].actual_view",
+        f"a vme_frame kernel names its Frame buffer: {view['actual_view']!r} != {want!r}",
+      )
 
 
 def _aliases(entry: dict[str, Any], path: str) -> None:
@@ -397,7 +596,7 @@ def _launch_descriptors(entry: dict[str, Any], path: str, sspec: dict[str, Any])
           raise PackageError(
             "BAD_DESCRIPTOR", f"{dpath}.{key}", "offsets and length are whole elements of the view dtype"
           )
-    extent = width * math.prod(view["shape"])
+    extent = _view_slot_extent(view)
     if desc["slot_offset"] + desc["bytes"] > extent:
       raise PackageError(
         "BAD_DESCRIPTOR", f"{dpath}.slot_offset", "slot_offset+bytes exceeds the declared view extent"
@@ -406,9 +605,7 @@ def _launch_descriptors(entry: dict[str, Any], path: str, sspec: dict[str, Any])
   if need:
     for direction in spec["directions"]:
       if sum(1 for d in table if d["direction"] == direction) < need:
-        raise PackageError(
-          "BAD_DESCRIPTOR", tpath, f"at least {need} '{direction}' descriptor(s) required"
-        )
+        raise PackageError("BAD_DESCRIPTOR", tpath, f"at least {need} '{direction}' descriptor(s) required")
   return len(table)
 
 
@@ -446,12 +643,131 @@ def _linked_slot(entry: dict[str, Any], path: str, sspec: dict[str, Any], image:
   _hex64(link["freeze_sha256"], f"{lpath}.freeze_sha256")
 
 
+def _view_slot_extent(view: dict[str, Any]) -> int:
+  """The L2-side byte span a descriptor may address: the declared rvv input window when present,
+  else the view's logical extent."""
+  window = view.get("window_bytes")
+  if type(window) is int:
+    return window
+  return _DTYPE_BYTES.get(view["dtype"], 1) * math.prod(view["shape"])
+
+
+def _rvv_views(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv (C049 reopen), authored half: every view matches the family signature
+  exactly (dtype, permission, shape with one bound N, handle, actual_view, optional input window)."""
+  signature = rspec["signatures"][family]
+  error = "RVV_SIGNATURE_MISMATCH"
+  bound: dict[str, int] = {}
+  for side in ("ins", "outs"):
+    views = entry[side]
+    want_shapes = signature[side]
+    if len(views) != len(want_shapes):
+      raise PackageError(
+        error, f"{path}.{side}", f"the {family} operator takes {len(want_shapes)} view(s), got {len(views)}"
+      )
+    offset = 0 if side == "ins" else len(entry["ins"])
+    for j, (view, want) in enumerate(zip(views, want_shapes)):
+      vpath = f"{path}.{side}[{j}]"
+      if view["dtype"] not in rspec["view_dtypes"]:
+        raise PackageError(error, f"{vpath}.dtype", f"an rvv kernel's tensors are {rspec['view_dtypes']}")
+      if view["permission"] != ("r" if side == "ins" else "w"):
+        raise PackageError(error, f"{vpath}.permission")
+      if view["actual_view"] != f"l1:{offset + j}":
+        raise PackageError(
+          error, f"{vpath}.actual_view", f"an rvv kernel names its Frame buffer l1:{offset + j}"
+        )
+      shape = view["shape"]
+      if len(shape) != len(want):
+        raise PackageError(error, f"{vpath}.shape", f"rank {len(want)} for the {family} operator")
+      for dim, template in zip(shape, want):
+        if template == "N":
+          if "N" in bound and dim != bound["N"]:
+            raise PackageError(error, f"{vpath}.shape", f"N binds once per entry: {dim} != {bound['N']}")
+          bound["N"] = dim
+        elif dim != template:
+          raise PackageError(error, f"{vpath}.shape", f"{dim} != {template}")
+      if "window_bytes" in view:
+        if side != "ins":
+          raise PackageError("UNKNOWN_FIELD", f"{vpath}.window_bytes", "an input window only")
+        width = _DTYPE_BYTES[view["dtype"]]
+        window = view["window_bytes"]
+        if not _is_int(window) or window != width * math.prod(shape):
+          raise PackageError(
+            error,
+            f"{vpath}.window_bytes",
+            "when present it equals the logical extent exactly (no pads travel with the package)",
+          )
+  if "N" not in bound:
+    raise PackageError(error, f"{path}.ins", "the family signature binds N")
+  handles = rspec["handles"]
+  want_handles = handles["ins_two"] if len(entry["ins"]) == 2 else handles["ins_one"]
+  if [v["handle"] for v in entry["ins"]] != list(want_handles):
+    raise PackageError(error, f"{path}.ins", f"handles are exactly {list(want_handles)}")
+  if [v["handle"] for v in entry["outs"]] != list(handles["outs"]):
+    raise PackageError(error, f"{path}.outs", f"handles are exactly {list(handles['outs'])}")
+
+
+def _equation(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv.equations (C049): the sealed string equals the canonical family string
+  byte for byte; shapes live in the views, never in the equation."""
+  canonical = rspec["equations"][family]
+  got = entry["equation"]
+  if not isinstance(got, str) or got != canonical:
+    raise PackageError(
+      "EQUATION_MISMATCH", f"{path}.equation", f"must equal the canonical {family} equation {canonical!r}"
+    )
+
+
+def _table_source(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv.table_source (C049), authored half: rope's pinned BF16 table is
+  self-consistent (format, hex form, digest, byte count) and covers exactly the b view."""
+  spec = rspec["table_source"]
+  if family not in spec["required_for_family"]:
+    return  # presence on any other family is already rejected by the entry's allowed field set
+  source = entry["table_source"]
+  tpath = f"{path}.table_source"
+  _fields(source, spec["required_fields"], tpath)
+  if source["format"] != spec["format"]:
+    raise PackageError(
+      "TABLE_SOURCE_FORMAT", f"{tpath}.format", f"{source['format']!r} != {spec['format']!r}"
+    )
+  if not isinstance(source["origin"], str) or not source["origin"].strip():
+    raise PackageError("WRONG_TYPE", f"{tpath}.origin", "names the pinned oracle source")
+  blob = source["bytes_hex"]
+  bad_hex = not isinstance(blob, str) or not blob or len(blob) % 2
+  if bad_hex or any(c not in "0123456789abcdef" for c in blob):
+    raise PackageError("TABLE_SOURCE_HEX", f"{tpath}.bytes_hex", "non-empty lowercase hex bytes")
+  raw = bytes.fromhex(blob)
+  _hex64(source["sha256"], f"{tpath}.sha256")
+  if hashlib.sha256(raw).hexdigest() != source["sha256"]:
+    raise PackageError("TABLE_SOURCE_DIGEST", f"{tpath}.sha256", "not the digest of bytes_hex")
+  table_view = entry["ins"][1]
+  want = _DTYPE_BYTES[table_view["dtype"]] * math.prod(table_view["shape"])
+  if len(raw) != want:
+    raise PackageError(
+      "TABLE_SOURCE_SHAPE", f"{tpath}.bytes_hex", f"{len(raw)} bytes != the {want}-byte ins[1] view"
+    )
+
+
+def _instruction_coverage(entry: dict[str, Any], path: str, rspec: dict[str, Any]) -> None:
+  """binding_manifest.rvv.instruction_coverage (C049), authored half: the build-written pin names
+  the class-table projection digest and the exact decoded instruction count."""
+  spec = rspec["instruction_coverage"]
+  pin = entry["instruction_coverage"]
+  ppath = f"{path}.instruction_coverage"
+  _fields(pin, spec["required_fields"], ppath)
+  _hex64(pin["table_sha256"], f"{ppath}.table_sha256")
+  if not _is_int(pin["instruction_count"]) or pin["instruction_count"] <= 0:
+    raise PackageError("WRONG_TYPE", f"{ppath}.instruction_count", "a positive decoded count")
+
+
 def _initial(initial: Any, path: str, spec: dict[str, Any], kclass: str) -> None:
   _fields(initial, ["method"], f"{path}.initial", allowed=["method", "note"])
-  if kclass == "scalar":
-    if initial["method"] != spec["scalar"]["initial_method"]:
+  if kclass in ("scalar", "rvv"):
+    want = spec[kclass]["initial_method"]
+    if initial["method"] != want:
       raise PackageError(
-        "BAD_INITIAL", f"{path}.initial.method", f"a scalar kernel seeds nothing ({initial['method']!r})"
+        "BAD_INITIAL", f"{path}.initial.method", f"a {kclass} kernel seeds nothing ({initial['method']!r})"
       )
     return
   if initial["method"] not in spec["initial"]["methods"]:
@@ -498,10 +814,10 @@ def _mode_table(
   kclass: str,
 ) -> None:
   mode = entry["mode_table"]
-  if kclass == "scalar":
-    if mode != spec["scalar"]["mode_table"]:
+  if kclass in ("scalar", "rvv"):
+    if mode != spec[kclass]["mode_table"]:
       raise PackageError(
-        "MODE_TABLE_MISMATCH", f"{path}.mode_table", f"a scalar kernel has no mode table ({mode!r})"
+        "MODE_TABLE_MISMATCH", f"{path}.mode_table", f"a {kclass} kernel has no mode table ({mode!r})"
       )
     return
   if mode != reg["mode_table"]:
@@ -512,12 +828,12 @@ def _mode_table(
 
 def _region(region: Any, path: str, abi: dict[str, Any], kclass: str) -> None:
   _fields(region, ["start", "end", "chains"], f"{path}.region")
-  if kclass == "scalar":
+  if kclass in ("scalar", "rvv"):
     if region["start"] is not False or region["end"] is not False or region["chains"] != []:
       raise PackageError(
-        "SCALAR_REGION_FORBIDDEN",
+        "RVV_REGION_FORBIDDEN" if kclass == "rvv" else "SCALAR_REGION_FORBIDDEN",
         f"{path}.region",
-        "a scalar kernel declares no VME region: {start: false, end: false, chains: []}",
+        f"a {kclass} kernel declares no VME region: {{start: false, end: false, chains: []}}",
       )
     return
   if region["start"] is not True or region["end"] is not True:
@@ -565,12 +881,12 @@ def _helpers(
       raise PackageError("BAD_BARRIER", f"{hp}.barrier", f"{helper['barrier']!r}")
     if not isinstance(helper["observable"], str) or not helper["observable"].strip():
       raise PackageError("MISSING_OBSERVABLE", f"{hp}.observable")
-  if kclass == "scalar":
+  if kclass in ("scalar", "rvv"):
     if {h["name"] for h in helpers} != scalar_names:
       raise PackageError(
         "SCALAR_HELPER_SET",
         f"{path}.helpers",
-        f"a scalar kernel's helper names are exactly {sorted(scalar_names)}",
+        f"a {kclass} kernel's helper names are exactly {sorted(scalar_names)}",
       )
     _scalar_operands(helpers, path, desc_count, spec_all["binding_manifest"]["scalar"])
   elif any(h["name"] in scalar_names for h in helpers):
@@ -602,9 +918,7 @@ def _scalar_operands(helpers: list[Any], path: str, desc_count: int, sspec: dict
         )
     elif not _is_int(value) or value not in rules["values"]:
       raise PackageError(
-        "BAD_HELPER_OPERAND",
-        f"{hp}.params.{field}",
-        f"{value!r} not in {rules['values']}",
+        "BAD_HELPER_OPERAND", f"{hp}.params.{field}", f"{value!r} not in {rules['values']}"
       )
     if rules.get("unique_per_entry") is True:
       seen = seen_unique.setdefault(helper["name"], set())
@@ -616,10 +930,7 @@ def _scalar_operands(helpers: list[Any], path: str, desc_count: int, sspec: dict
   submitted = sum(1 for h in helpers if h["name"] == "mfe_submit")
   waited = sum(1 for h in helpers if h["name"] == "wait")
   if (
-    submitted != desc_count
-    or waited != desc_count
-    or submits != waits
-    or submits != set(range(desc_count))
+    submitted != desc_count or waited != desc_count or submits != waits or submits != set(range(desc_count))
   ):
     raise PackageError(
       "DESCRIPTOR_UNKNOWN",
@@ -634,9 +945,7 @@ def _scalar_operands(helpers: list[Any], path: str, desc_count: int, sspec: dict
       f"signal_phase must cover exactly {operand['signal_phase']['values']}",
     )
   if sum(1 for h in helpers if h["name"] == "task_ret") != 1:
-    raise PackageError(
-      "SCALAR_HELPER_SET", f"{path}.helpers", "exactly one task_ret retires the task"
-    )
+    raise PackageError("SCALAR_HELPER_SET", f"{path}.helpers", "exactly one task_ret retires the task")
 
 
 def _patch_mask_entry(mask: Any, path: str, spec_all: dict[str, Any]) -> None:

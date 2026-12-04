@@ -136,7 +136,8 @@ def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = 
   source_ranges = []
   for slot, loaded in packages.items():
     (kernel,) = loaded.view["binding_manifest"]["kernels"]
-    name = f"program:{kernel['linked_slot']['program_id']}:{kernel['kernel_version']}"
+    pin = kernel["linked_slot"] if "linked_slot" in kernel else kernel["slot_pin"]
+    name = f"program:{pin['program_id']}:{kernel['kernel_version']}"
     if name in bindings or hbm.get_handle(name) is not None:
       raise ValueError(f"program source binding already in use: {name}")
     source_ranges.append((scenario["slots"][slot]["hbm_iova"], len(loaded.text)))
@@ -153,13 +154,15 @@ def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = 
   images = {}
   for slot, loaded in packages.items():
     (kernel,) = loaded.view["binding_manifest"]["kernels"]
+    pin = kernel["linked_slot"] if "linked_slot" in kernel else kernel["slot_pin"]
     image = ProgramImage(
-      kernel["linked_slot"]["program_id"],
+      pin["program_id"],
       kernel["kernel_version"],
       bytes.fromhex(loaded.package_hash),
       0,
       loaded.text,
       loaded.vme_policy.to_setup_words(),
+      asm_ranges=tuple(tuple(r) for r in kernel.get("native_entry", {}).get("asm_ranges", ())),
     )
     service.register_image(image, hbm_iova=scenario["slots"][slot]["hbm_iova"])
     images[slot] = image

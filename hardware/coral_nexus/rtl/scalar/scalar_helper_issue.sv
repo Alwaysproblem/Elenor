@@ -56,8 +56,16 @@ module scalar_helper_issue
 
   // Sealed launch tables, expanded by the launch environment (immutable for
   // the Task's lifetime; the kernel names only an index into them).
-  input  scalar_desc_t   launch_desc_i [DESC_COUNT],
-  input  event_key_t     wait_events_i [EVENTS],
+   input  scalar_desc_t   launch_desc_i [DESC_COUNT],
+   input  event_key_t     wait_events_i [EVENTS],
+  // The presenting Context's ACTUAL sealed table length: the endpoint's
+  // TASK_BIND desc_count of the running Task (dense index rule). The ABI
+  // domain of mfe_submit/wait is 0 <= index < len(launch_descriptors) —
+  // the kernel's declared table — so the runtime bound is THIS value, not
+  // the tile-wide compile capacity: a legal 2-entry table must still reject
+  // index 2 (no phantom third descriptor/event), while the parameters stay
+  // the tile capacity upper bound.
+  input  logic [31:0]    desc_count_i,
 
   // Instruction issue front (Context-private Zicsr stream).
   input  logic           instr_valid_i,
@@ -185,7 +193,7 @@ module scalar_helper_issue
     sel_desc = launch_desc_i[0];
     for (int i = 0; i < DESC_COUNT; i++)
       if (desc_index == 32'(i)) sel_desc = launch_desc_i[i];
-    desc_ok = (desc_index < 32'(DESC_COUNT));
+    desc_ok = (desc_index < 32'(DESC_COUNT)) && (desc_index < desc_count_i);
   end
 
   assign mfe_desc_o = '{
@@ -269,7 +277,7 @@ module scalar_helper_issue
           rsp_c = RSP_OK;
         end
       end else if (hit_wait) begin
-        if (desc_index >= 32'(EVENTS)) begin
+        if (desc_index >= 32'(EVENTS) || desc_index >= desc_count_i) begin
           consumed = 1'b1;                     // OPERAND_OUT_OF_DOMAIN
           is_fault = 1'b1;
           rsp_c = RSP_FAULT;

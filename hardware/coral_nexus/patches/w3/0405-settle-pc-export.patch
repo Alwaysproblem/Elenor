@@ -1,0 +1,42 @@
+diff --git a/hdl/verilog/rvv/design/RvvFrontEnd.sv b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -160,6 +160,8 @@
+   output logic [N-1:0] mode_check_clamp_viol_o,
+   output logic [N-1:0] mode_check_mset_is_tn_o,
+   output logic [N-1:0] mode_check_prev_vl_nz_o,
++  output logic [N-1:0][`PC_WIDTH-1:0] mode_check_pc_o,
++  output logic [N-1:0][`ROB_TAG_WIDTH-1:0] mode_check_rob_tag_o,
+   output logic [N-1:0] mode_check_settle_fire_o,
+   output logic [N-1:0][3:0] e2_accept_op_class_o
+ );
+@@ -909,6 +911,8 @@
+ `endif
+       );
+       mode_check_inst_valid_o[i] = valid_inst_q[i];
++      mode_check_pc_o[i]         = inst_q[i].pc;
++      mode_check_rob_tag_o[i]    = inst_q[i].rob_tag;
+       mode_check_op_class_o[i]   = valid_inst_q[i] ? classify_vme_op(inst_q[i]) : 4'd0;
+       mode_check_frm_o[i]        = frm_q[i];
+       mode_check_prev_vl_nz_o[i] = (lane_in[i].vl != '0);
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -215,6 +215,8 @@
+   output logic [N-1:0]                                  mode_check_clamp_viol_o,
+   output logic [N-1:0]                                  mode_check_mset_is_tn_o,
+   output logic [N-1:0]                                  mode_check_prev_vl_nz_o,
++  output logic [N-1:0][`PC_WIDTH-1:0]                   mode_check_pc_o,
++  output logic [N-1:0][`ROB_TAG_WIDTH-1:0]              mode_check_rob_tag_o,
+   output logic [N-1:0]                                  mode_check_settle_fire_o,
+   output logic [N-1:0][3:0]                             e2_accept_op_class_o
+ );
+@@ -283,6 +285,8 @@
+       .mode_check_clamp_viol_o(mode_check_clamp_viol_o),
+       .mode_check_mset_is_tn_o(mode_check_mset_is_tn_o),
+       .mode_check_prev_vl_nz_o(mode_check_prev_vl_nz_o),
++      .mode_check_pc_o(mode_check_pc_o),
++      .mode_check_rob_tag_o(mode_check_rob_tag_o),
+       .mode_check_settle_fire_o(mode_check_settle_fire_o),
+       .e2_accept_op_class_o(e2_accept_op_class_o)
+   );

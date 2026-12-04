@@ -1,0 +1,7 @@
+schema: cn_vme_onetile/v1
+# This subset is an explicit milestone, not the eight-case C048 gate.
+# Expected bytes and flag deltas are independently re-derived by the C047 oracle.
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+package_root: out/coral_nexus/C048/native-matmul/native-release
+cases: [matmul_kblock, matmul_kblock_tail]
+max_cycles: 50000

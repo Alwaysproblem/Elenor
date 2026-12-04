@@ -191,6 +191,7 @@ module tb_vme_policy;
   logic [CTX-1:0][5:0]  df_fault_code;
   logic [CTX-1:0][3:0]  df_fault_group;
   logic [CTX-1:0][3:0]  df_mode_state;
+  logic [CTX-1:0][15:0] df_seeded;
   logic [31:0]          pmu_mchk, pmu_mtrans, pmu_mrest, pmu_mrej;
   logic [7:0][31:0]     pmu_fgrp;
 
@@ -226,7 +227,8 @@ module tb_vme_policy;
     .ctx_reset_i(ctx_reset), .ctx_gen_i(ctx_gen_64),
     .ctx_redirect_i('0), .ctx_cancel_i(ctx_cancel),
     .ctx_task_exit_i('0), .ctx_inside_asm_block_i(df_inside_asm),
-    .lease_phase_i(df_lease_phase),
+    .mode_check_inside_asm_block_i('0), .mode_check_inside_valid_i('0), .mode_check_range_missing_i('0),
+    .lease_phase_i(df_lease_phase), .e1_grant_i('0),
     .lease_fault_valid_i('0), .lease_fault_code_i('0),
     .decl_wr_valid_i('0), .decl_wr_kind_i('0), .decl_wr_chain_id_i('0),
     .end_accept_i('0),
@@ -253,7 +255,7 @@ module tb_vme_policy;
     .ctx_fault_pulse_o(df_fault_pulse), .ctx_failed_o(df_failed),
     .ctx_fault_code_o(df_fault_code), .ctx_fault_group_o(df_fault_group),
     .ctx_mode_state_o(df_mode_state),
-    .ctx_tile_seeded_o(), .ctx_chain_state_o(), .ctx_drain_active_o(),
+    .ctx_tile_seeded_o(df_seeded), .ctx_chain_state_o(), .ctx_drain_active_o(),
     .ctx_pending_valid_o(), .ctx_pending_kind_o(), .ctx_pending_chain_id_o(),
     .ctx_end_accepted_o(), .ctx_open_chain_any_o(), .ctx_final_drain_wl_o(),
     .pmu_policy_install_cnt_o(pmu_pol_inst_cnt),
@@ -552,6 +554,8 @@ module tb_vme_policy;
   bit c4_frdyn_rej, c4_arith_not_proto_fault;
   bit c5_inv_closed, c5_bad_digest_rej, c5_c048_ok;
   logic [4:0] c4_observed_fflags;
+  bit p06;
+  bit c6_seed1_fp32_rej, c6_seed2_bf16_rej, c6_seed4_ok;
 
   initial begin
     // Reset
@@ -783,10 +787,50 @@ module tb_vme_policy;
       p05 = c5_inv_closed && c5_bad_digest_rej && c5_c048_ok;
     end
 
+    // -----------------------------------------------------------------------
+    // Case 06: vtzero destination-tile alignment (de2 check_mtd_align mirror).
+    // A misaligned seed never issues a ZVT uop, so it must be rejected here
+    // with its own tag (PFLT_FIELD_BOUND_VIOL, F8) and must NOT mark the tile
+    // seeded; an aligned but different tile seeds normally.
+    // -----------------------------------------------------------------------
+    begin
+      int t0;
+      // (a) FP32-TAIL 12321 (SEW32/mtwiden1 -> EEW32): vtzero tile 1 REJECT
+      reset_ctx(1);
+      issue_one(1, RVV, enc_msetmtype(), 32'd12321, 32'd210);
+      t0 = trap_cnt;
+      issue_one(1, RVV, enc_vtzero(4'd1), 32'd0, 32'd0);
+      c6_seed1_fp32_rej = (trap_cnt > t0) && df_failed[1] &&
+                          (df_fault_code[1] == PFLT_FIELD_BOUND_VIOL) &&
+                          (df_fault_group[1] == FGRP_F8) &&
+                          (df_seeded[1] == 16'd0);
+
+      // (b) BF16-TAIL 12322 (SEW16/mtwiden2 -> EEW32): vtzero tile 2 REJECT
+      reset_ctx(1);
+      issue_one(1, RVV, enc_msetmtype(), 32'd12321, 32'd210);
+      issue_one(1, RVV, enc_msetmtype(), 32'd12322, 32'd457);
+      t0 = trap_cnt;
+      issue_one(1, RVV, enc_vtzero(4'd2), 32'd0, 32'd0);
+      c6_seed2_bf16_rej = (trap_cnt > t0) && df_failed[1] &&
+                          (df_fault_code[1] == PFLT_FIELD_BOUND_VIOL) &&
+                          (df_fault_group[1] == FGRP_F8) &&
+                          (df_seeded[1] == 16'd0);
+
+      // (c) Positive: tile 4 is EEW32-aligned and seeds normally (tile 4 only)
+      reset_ctx(1);
+      issue_one(1, RVV, enc_msetmtype(), 32'd12321, 32'd210);
+      t0 = trap_cnt;
+      issue_one(1, RVV, enc_vtzero(4'd4), 32'd0, 32'd0);
+      c6_seed4_ok = (trap_cnt == t0) && !df_failed[1] &&
+                    (df_seeded[1] == 16'h0010);
+
+      p06 = c6_seed1_fp32_rej && c6_seed2_bf16_rej && c6_seed4_ok;
+    end
+
     // Emit structured JSON report
     begin
       bit all_ok;
-      all_ok = p01 && p02 && p03 && p04 && p05;
+      all_ok = p01 && p02 && p03 && p04 && p05 && p06;
       $display("===C045_POLICY_JSON_BEGIN===");
       $display("{");
       $display("  \"overall_pass\": %s,", all_ok ? "true" : "false");
@@ -804,9 +848,12 @@ module tb_vme_policy;
                c4_clamp_rej ? "true" : "false", c4_narrow_ok ? "true" : "false",
                c4_narrow_bad_frm_rej ? "true" : "false", c4_frdyn_rej ? "true" : "false",
                c4_arith_not_proto_fault ? "true" : "false", int'(c4_observed_fflags));
-      $display("    \"05_invalidate_bad_digest_and_c048_custom_template\": {\"pass\": %s, \"inv_closed\": %s, \"bad_digest_rej\": %s, \"c048_ok\": %s}",
+      $display("    \"05_invalidate_bad_digest_and_c048_custom_template\": {\"pass\": %s, \"inv_closed\": %s, \"bad_digest_rej\": %s, \"c048_ok\": %s},",
                p05 ? "true" : "false", c5_inv_closed ? "true" : "false",
                c5_bad_digest_rej ? "true" : "false", c5_c048_ok ? "true" : "false");
+      $display("    \"06_vtzero_mtd_alignment\": {\"pass\": %s, \"seed1_fp32_rej\": %s, \"seed2_bf16_rej\": %s, \"seed4_ok\": %s}",
+               p06 ? "true" : "false", c6_seed1_fp32_rej ? "true" : "false",
+               c6_seed2_bf16_rej ? "true" : "false", c6_seed4_ok ? "true" : "false");
       $display("  },");
       $display("  \"pmu\": {");
       $display("    \"policy_install_cnt\": %0d,", int'(pmu_pol_inst_cnt));

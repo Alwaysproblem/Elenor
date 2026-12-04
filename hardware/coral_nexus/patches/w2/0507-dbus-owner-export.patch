@@ -1,0 +1,99 @@
+# W2 C048: carry the vector/tile DBus beat owner from SCore to the Core IO.
+#
+# Companion to w4/0501-vec-dbus-owner.patch (which owns Lsu.scala). Both are
+# Option-gated on externalScalarLsu, so legacy Core IO and emission are
+# unchanged. Requires the C048 overlay edit that forwards
+# NexusScalarLsu.io.dbusOwner from its legacy engine.
+#
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -55,6 +55,8 @@
+     // C040c: C031 private scalar-memory transport (per-Context request / completion
+     // channels) of the external-LSU variant; absent in the legacy variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
++    // C048: owner of the vector/tile beat currently presented on io.dbus.
++    val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
+     // C040e / W2-06: tagged fetch key of the IBus beat and per-Context native
+     // retirement lane exports (owner/debug/flags-delta; see SCore).
+     val fetchKeyValid = Option.when(p.externalScalarLsu)(Output(Bool()))
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -108,6 +108,7 @@
+   // ---------------------------------------------------------------------------
+   // Local Data Bus Port
+   io.dbus <> score.io.dbus
++  if (p.externalScalarLsu) io.dbusOwner.get := score.io.dbusOwner.get
+ }
+ 
+ object EmitCore extends App {
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -48,6 +48,9 @@
+     val nexus = new NexusHelperIO(p)
+     // C040c: C031 private scalar-memory transport of the external-LSU variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
++    // C048: owner of the vector/tile beat on io.dbus (the legacy engine's
++    // current super-slot instruction). Native-only; absent unless external.
++    val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
+     // C040e / W2-06: the tagged frontend key of the fetch request occupying the legacy
+     // IBus phase, exported in the same cycle the ibus beat carries it. The physical
+     // program port needs the key; only one frontend transaction occupies the phase at
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -1320,6 +1320,7 @@
+   // ---------------------------------------------------------------------------
+   // Local Data Bus Port
+   io.dbus <> lsu.io.dbus
++  lsu.io.dbusOwner.foreach(o => io.dbusOwner.foreach(_ := o))
+   io.ebus <> lsu.io.ebus
+ 
+   // ---------------------------------------------------------------------------
+
+# C048 follow-up: the vector store retires through vectorReady/writeDataVector,
+# not storeComplete, but the merged functional storeComplete is restored as
+# architectural (ROB scalar storeReady needs it). The C041 proof is fed by the
+# new Option-gated scalar-only io_scalarStoreComplete_valid/_bits_* (takeStore
+# + record owner); all OwnerTag fields are driven, so the top may set
+# carried=3'b111. No other behaviour changes.
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -57,6 +57,10 @@
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
+     // C048: owner of the vector/tile beat currently presented on io.dbus.
+     val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
++    // C048 proof: scalar-only store completion (valid + owner). The functional
++    // merged lsu.io.storeComplete stays architectural; every OwnerTag field is
++    // driven, so the top may treat the carried mask as 3'b111.
++    val scalarStoreComplete = Option.when(p.externalScalarLsu)(Output(Valid(new OwnerTag(p))))
+     // C040e / W2-06: tagged fetch key of the IBus beat and per-Context native
+     // retirement lane exports (owner/debug/flags-delta; see SCore).
+     val fetchKeyValid = Option.when(p.externalScalarLsu)(Output(Bool()))
+@@ -111,6 +115,7 @@
+   // Local Data Bus Port
+   io.dbus <> score.io.dbus
+   if (p.externalScalarLsu) io.dbusOwner.get := score.io.dbusOwner.get
++  if (p.externalScalarLsu) io.scalarStoreComplete.get := score.io.scalarStoreComplete.get
+ }
+ 
+ object EmitCore extends App {
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -51,6 +51,10 @@
+     // C048: owner of the vector/tile beat on io.dbus (the legacy engine's
+     // current super-slot instruction). Native-only; absent unless external.
+     val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
++    // C048 proof: scalar-only store completion (valid + owner). The functional
++    // merged lsu.io.storeComplete stays architectural; every OwnerTag field is
++    // driven, so the top may treat the carried mask as 3'b111.
++    val scalarStoreComplete = Option.when(p.externalScalarLsu)(Output(Valid(new OwnerTag(p))))
+     // C040e / W2-06: the tagged frontend key of the fetch request occupying the legacy
+     // IBus phase, exported in the same cycle the ibus beat carries it. The physical
+     // program port needs the key; only one frontend transaction occupies the phase at
+@@ -692,6 +696,7 @@
+   // record accounting joins the drain proof and its unmatched completions the stale count.
+   nexusLsu.foreach { n =>
+     io.scalarMemory.get <> n.nexus.memory
++    io.scalarStoreComplete.get := n.nexus.scalarStoreComplete
+     n.nexus.perCtxReset := safeAdvance
+     n.nexus.perCtxTrapRetired := rob_io.perCtxTrapRetired
+   }

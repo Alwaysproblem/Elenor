@@ -21,7 +21,7 @@ from typing import Any
 from ..config import HardwareConfig, SimConfig
 from ..execution_ir import GlobalBinding
 from .binding_ir import PackageError, parse_strict
-from .seal import verify, verify_control_plane, verify_image
+from .seal import verify, verify_control_plane, verify_image, verify_native_entry, verify_rvv_coverage
 from .slot_freeze import check_measurements
 from .vme_policy import VmePolicyPayload, compile_vme_policy
 
@@ -81,6 +81,8 @@ def load_text(
   check_measurements(package, slot_freeze)
   verify_control_plane(package, compiled_text, hw=hw, sim=sim, actual_bindings=actual_bindings)
   payload = verify_image(package, image_bytes)
+  verify_native_entry(package, image_bytes)
+  verify_rvv_coverage(package, image_bytes)
   check_target(package, target)
   policy = compile_vme_policy(package)
   return LoadedPackage(

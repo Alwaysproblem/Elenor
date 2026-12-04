@@ -193,3 +193,8 @@ coralnpu:w3/0302-vme-policy-store.patch
 #   hdl/verilog/rvv/design/rvv_backend.sv (wire ctx_cancel_active into zvt, add separate per-Context VME OF/NV flags ledger cn_ctx_zvt_fflags_o disjoint from RVV IEEE cn_ctx_fflags_o, export mode fault / T-62 / zvt_busy_o)
 #   hdl/verilog/rvv/design/RvvCore.sv (export C046 ZVT mode fault, T-62 ordering, zvt_busy_o, and cn_ctx_zvt_fflags_o with backward-compatible defaults)
 coralnpu:w3/0401-vme-bf16-gate-drain.patch
+#
+# [C048] Native controlled-asm lookup uses the settling lane's registered
+# instruction and original parent identity; not a fetch PC or live-generation guess.
+coralnpu:w3/0405-settle-pc-export.patch
+coralnpu:w3/0409-c048-rvv-store-retire.patch

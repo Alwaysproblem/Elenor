@@ -35,7 +35,7 @@ VERILATOR_ROOT_HOST="${CN_VERILATOR_ROOT:-$ROOT/out/coral_nexus/C017/build/veril
 # The SV consumes cn_offsets.svh via `include and the selftest driver includes
 # cn_messages.h, so both generated artifacts are recipe inputs: a protocol
 # regeneration must invalidate the cached .so, never reuse a stale object tree.
-RECIPE_SHA="$(sha256sum "$H/sim/cabi/cn_abi.h" "$H/sim/cabi/cn_abi.cc" "$H/sim/cabi/abi_selftest_driver.c" \
+RECIPE_SHA="$(sha256sum "$H/sim/cabi/cn_abi.h" "$H/sim/cabi/cn_abi.cc" "$H/sim/cabi/cn_vme.h" "$H/sim/cabi/abi_selftest_driver.c" \
   "$H/sim/unit/cn_protocol_stub.sv" "$H/scripts/lib/gen_slot_table.py" "$H/protocol/generated/cn_layout.json" \
   "$H/protocol/generated/cn_offsets.svh" "$H/protocol/generated/cn_messages.h" \
   "$H/protocol/cn_protocol_v1.yaml" "$0" | sha256sum | awk '{print $1}')"

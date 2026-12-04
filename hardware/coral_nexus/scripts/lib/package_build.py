@@ -51,8 +51,16 @@ def _sha(data: bytes) -> str:
   return hashlib.sha256(data).hexdigest()
 
 
+def _load_yaml(path: Path) -> Any:
+  """A malformed binding is an authored refusal, never an escaping parser exception."""
+  try:
+    return yaml.safe_load(path.read_text())
+  except yaml.YAMLError as exc:
+    raise BuildError("AUTHORED", "BAD_BINDING", f"{path}: {exc}") from exc
+
+
 def read_binding(path: Path) -> dict[str, Any]:
-  doc = yaml.safe_load(path.read_text())
+  doc = _load_yaml(path)
   if not isinstance(doc, dict) or doc.get("schema") != "cn_binding/v1":
     raise BuildError("AUTHORED", "BAD_BINDING", f"{path}: schema must be cn_binding/v1")
   for key in ("kernel", "layout", "manifest_kernel", "numeric_profile_id", "target"):
@@ -116,10 +124,13 @@ def independent_target(binding_target: dict[str, Any], config: dict[str, Any]) -
 
 
 def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
-  binding = read_binding(binding_path)
-  config = yaml.safe_load(config_path.read_text())
+  doc = _load_yaml(binding_path)
+  config = _load_yaml(config_path)
   if config.get("kind") != "cs1_target":
     raise BuildError("AUTHORED", "BAD_CONFIG", f"{config_path}: a cs1_target config is required")
+  if isinstance(doc, dict) and doc.get("schema") == "cn_binding_collection/v1":
+    return _build_collection(binding_path, doc, config, config_path, out)
+  binding = read_binding(binding_path)
   if binding["target"].get("context_count") != config["constraints"]["context_count"]:
     raise BuildError(
       "AUTHORED",
@@ -130,6 +141,7 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
   out.mkdir(parents=True, exist_ok=True)
 
   import scalar_kernel_build as scalar
+  import vme_kernel_build as vme
 
   registered = scalar.KERNEL_SOURCES.get(binding["kernel"])
   if registered is not None:
@@ -138,6 +150,17 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
     except mk.MeasureError as exc:
       raise BuildError("AUTHORED", exc.code, str(exc)) from exc
     return _build_scalar(binding, config, out, control_plane(binding["kernel"]))
+  from pipeline_validator.package import binding_ir
+
+  registration = binding_ir.kernel_registration(binding["manifest_kernel"].get("kernel_id", ""))
+  if (registration or {}).get("launch_rule") == binding_ir.contract()["binding_manifest"]["vme"][
+    "launch_rule"
+  ]:
+    return _build_vme(binding, config, binding_path, out, vme)
+  if (registration or {}).get("launch_rule") == binding_ir.contract()["binding_manifest"]["rvv"][
+    "launch_rule"
+  ]:
+    return _build_rvv(binding, config, out)
   control = control_plane(binding["kernel"])
   # COMPILED + MEASURED: the real ELF and the real resource record.
   try:
@@ -148,6 +171,138 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
   elf_path = out / "measure" / binding["layout"] / "bootstrap.elf"
   report, _ = _seal_image(binding, config, out, record, layout, elf_path, control)
   return report
+
+
+def _build_collection(
+  binding_path: Path, doc: dict, config: dict, config_path: Path, out: Path
+) -> dict[str, Any]:
+  """cs1_reference: build every registered binding into its own <out>/<kernel>/ directory."""
+  import vme_kernel_build as vme
+
+  try:
+    rows = vme.collection_rows(binding_path, launch_rule=None)
+  except mk.MeasureError as exc:
+    raise BuildError("AUTHORED", exc.code, str(exc)) from exc
+  out.mkdir(parents=True, exist_ok=True)
+  if any(out.iterdir()):
+    raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
+  reports = {}
+  failure: BuildError | None = None
+  for row in rows:
+    child = out / row["kernel"]
+    try:
+      reports[row["kernel"]] = build(binding_path.parent / row["binding"], config_path, child)
+    except BuildError as exc:
+      if failure is None:
+        failure = exc
+  if failure is not None:
+    raise failure
+  return {"collection": doc.get("name"), "packages": reports, "reload_identical": True}
+
+
+def _build_vme(binding: dict, config: dict, binding_path: Path, out: Path, vme: Any) -> dict[str, Any]:
+  """C048 VME kernels: leaf proof always, native package for the registered native variants.
+
+  A leaf alone cannot be installed. The W5 collection selects the source; the linked native
+  variant must pass its own carrier/range audit and the production Loader before publication.
+  """
+  out.mkdir(parents=True, exist_ok=True)
+  if any(out.iterdir()):
+    raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
+  try:
+    vme.verify_manifest(binding, config)
+    row = vme.row_for(binding)
+    resolved = vme.verify_compiled(binding, row)
+  except mk.MeasureError as exc:
+    raise BuildError("AUTHORED", exc.code, str(exc)) from exc
+  if row["binding_path"].resolve() != binding_path.resolve():
+    raise BuildError(
+      "AUTHORED",
+      "NOT_IN_COLLECTION",
+      f"{binding_path} is not the path cs1_reference registers for {row['kernel_id']} "
+      "(paths and identities are resolved from that one collection)",
+    )
+  try:
+    vme.host_only(binding, config, resolved, out)
+  except mk.MeasureError as exc:
+    raise BuildError("MEASURED", exc.code, str(exc)) from exc
+  try:
+    report = vme.build_native(binding, config, resolved, out)
+  except mk.MeasureError as exc:
+    state = "COMPILED" if exc.code in ("LINK_FAILED", "NATIVE_ENTRY_MISMATCH") else "SEALED"
+    raise BuildError(state, exc.code, str(exc)) from exc
+  return {**report, "reload_identical": True}
+
+
+AUTHORED_CODES = {
+  "BAD_LAYOUT",
+  "TARGET_MISMATCH",
+  "NUMERIC_PROFILE_MISMATCH",
+  "UNREGISTERED_KERNEL",
+  "REGISTRATION_MISMATCH",
+  "KERNEL_VERSION_MISMATCH",
+  "MODE_TABLE_MISMATCH",
+  "MISSING_FIELD",
+  "MISSING_VIEWS",
+  "BAD_DTYPE",
+  "BAD_PERMISSION",
+  "BAD_SHAPE",
+  "RVV_SIGNATURE_MISMATCH",
+  "RVV_VIEWS_MISMATCH",
+  "BAD_SCRATCH",
+  "PATCH_UNDECLARED",
+  "REGION_MISMATCH",
+  "BAD_INITIAL",
+  "MISSING_EVENT",
+  "BAD_DESCRIPTOR",
+  "HELPER_NAME",
+  "HELPER_CSR_MISMATCH",
+  "HELPER_ORDER",
+  "BAD_BINDING",
+  "EQUATION_MISMATCH",
+  "TABLE_SOURCE_FORMAT",
+  "TABLE_SOURCE_ORIGIN",
+  "TABLE_SOURCE_HEX",
+  "TABLE_SOURCE_DIGEST",
+  "TABLE_SOURCE_SHAPE",
+  "UNKNOWN_FIELD",
+  "NOT_IN_COLLECTION",
+  "IDENTITY_MISMATCH",
+}
+
+
+def _build_rvv(binding: dict, config: dict, out: Path) -> dict[str, Any]:
+  """C049 RVV kernels: one real image per fixed slot, audited, sealed and reloaded.
+
+  The class has no native/leaf split: the same helper-issuing image is the installable one. Its
+  instruction coverage, Frame scratch budget and sealed launch table are pinned into the entry.
+  """
+  import rvv_kernel_build as rvv
+
+  out.mkdir(parents=True, exist_ok=True)
+  if any(out.iterdir()):
+    raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
+  try:
+    report = rvv.build(binding, config, out)
+  except mk.MeasureError as exc:
+    if exc.code in AUTHORED_CODES:
+      state = "AUTHORED"
+    elif exc.code in ("RVV_LAUNCH_MISMATCH", "CONTROL_PLANE_REJECTED", "LINK_FAILED"):
+      state = "COMPILED"
+    elif exc.code in ("NO_SOURCE", "NO_TOOLCHAIN", "OUTPUT_NOT_EMPTY"):
+      state = "AUTHORED"
+    elif exc.code in ("TEXT_EXCEEDS_CAPACITY", "DATA_EXCEEDS_CAPACITY", "FRAME_OVER_CAPACITY",
+                      "BANK_CAPACITY", "IMAGE_DIFFERS_BETWEEN_SLOTS"):
+      state = "RECHECKED"
+    elif exc.code in ("COVERAGE_TABLE_MISMATCH", "COVERAGE_COUNT_MISMATCH", "INSTRUCTION_NOT_COVERED",
+                      "HELPER_CARRIER_FORM"):
+      state = "MEASURED"
+    elif exc.code == "SEAL_REFUSED":
+      state = "SEALED"
+    else:
+      state = "LOADED" if exc.code == "LOAD_REFUSED" else "MEASURED"
+    raise BuildError(state, exc.code, str(exc)) from exc
+  return {**report, "reload_identical": True}
 
 
 def _build_scalar(binding: dict, config: dict, out: Path, control: tuple) -> dict:

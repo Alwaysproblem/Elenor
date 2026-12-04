@@ -1,0 +1,1 @@
+../scalar_ctl_v1/slot_b.ld

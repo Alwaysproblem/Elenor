@@ -53,12 +53,23 @@ module vme_decl_front
   input  logic [CONTEXT_COUNT-1:0]                           ctx_cancel_i,
   input  logic [CONTEXT_COUNT-1:0]                           ctx_task_exit_i,
   input  logic [CONTEXT_COUNT-1:0]                           ctx_inside_asm_block_i,
+  // C048 lane-granular in-block classification: when valid, the lane's own
+  // settling-PC/owner/slot lookup owns the answer; the per-Context bit is the
+  // legacy fan-out only (unit benches leave valid low).
+  input  logic [N-1:0]                                       mode_check_inside_asm_block_i,
+  input  logic [N-1:0]                                       mode_check_inside_valid_i,
+  // Native mode: no installed/matching range table for this lane's slot is
+  // NOT "outside the block". Such a settling lane is rejected (fault), never
+  // classified by the legacy per-Context fallback.
+  input  logic [N-1:0]                                       mode_check_range_missing_i,
 
   // Active per-Context sealed policy from vme_policy_store
   input  slot_policy_t                                       ctx_policy_i [CONTEXT_COUNT],
 
   // C044 vme_region_lease status & fault integration
   input  logic [CONTEXT_COUNT-1:0][2:0]                      lease_phase_i,
+  // Real same-beat E1 grant for this Context (not e1_req, not IDLE).
+  input  logic [CONTEXT_COUNT-1:0]                           e1_grant_i,
   input  logic [CONTEXT_COUNT-1:0]                           lease_fault_valid_i,
   input  logic [CONTEXT_COUNT-1:0][4:0]                      lease_fault_code_i,
 
@@ -301,6 +312,7 @@ module vme_decl_front
       automatic logic [2:0]  c_idx;
       automatic logic        any_open, any_fin, in_final_drain;
       automatic logic        tile_in_finalized;
+      automatic logic        lane_inside_block;
       automatic logic        rej;
       automatic logic [5:0]  fcode;
 
@@ -312,6 +324,9 @@ module vme_decl_front
       tidx = mode_check_tile_idx_i[i];
       tbit = 16'd1 << tidx;
       pol  = ctx_policy_i[c];
+      lane_inside_block = mode_check_inside_valid_i[i]
+                          ? mode_check_inside_asm_block_i[i]
+                          : ctx_inside_asm_block_i[c];
 
       rej                  = 1'b0;
       fcode                = PFLT_NONE;
@@ -364,7 +379,19 @@ module vme_decl_front
           fcode = PFLT_FRM_ILLEGAL;
         end
 
-        // 3. Mode & configuration instruction checks (table-driven per slot!)
+        // 3. Native range-table absence is a hard rejection: a lane whose
+        // sealed asm-range lookup found no installed table is never treated
+        // as an inter-block instruction.
+        // Only a vset* class depends on the asm-block classification. A missing
+        // range table must not fault VTZERO/MAC/other settling lanes: launch
+        // eligibility is the launch gate's job.
+        if (!rej && mode_check_inside_valid_i[i] && mode_check_range_missing_i[i] &&
+            (cls == VME_OP_VSET)) begin
+          rej   = 1'b1;
+          fcode = PFLT_SLOT_NOT_RESIDENT;
+        end
+
+        // 4. Mode & configuration instruction checks (table-driven per slot!)
         if (!rej && (cls == VME_OP_MSET || cls == VME_OP_MSET_DIM)) begin
           lane_mode_check[i] = 1'b1;
           if (!pol.valid || !pol.is_vme) begin
@@ -415,7 +442,7 @@ module vme_decl_front
             if (mode_check_clamp_viol_i[i]) begin
               rej   = 1'b1;
               fcode = PFLT_FIELD_BOUND_VIOL;
-            end else if (ctx_inside_asm_block_i[c]) begin
+            end else if (lane_inside_block) begin
               rej   = 1'b1;
               fcode = PFLT_VSET_INSIDE_ASM_BLOCK;
             end else if (work_mode[c] >= MODE_ST_BASE) begin
@@ -467,6 +494,37 @@ module vme_decl_front
                 rej   = 1'b1;
                 fcode = PFLT_DISABLED_MODE;
               end
+            end
+          end
+
+          // 4b2. Destination-tile field alignment for the vtzero seed (mirror
+          // of the physical de2 VTZERO check_mtd_align gate): a vtzero whose
+          // mtd in rd[4:1] is not aligned to the effective matrix element
+          // width never issues a ZVT uop at all, so no real completion can
+          // ever settle its E2-accepted tag. Reject it here on its own
+          // settlement beat: the engine's reject returns exactly that lane's
+          // tag to the settle tracker (never a Context-wide clear), and the
+          // Context fails stop. A misaligned seed must not update the seed
+          // table either: the physical tile was never written. Seed methods
+          // that address a tile through TSS (vtmv.t.v/vtle) and MAC tiles are
+          // NOT covered: their chain/settle semantics belong to the sealed
+          // chain contract, not this encoding rule.
+          if (!rej && (cls == VME_OP_TILE_SEED) &&
+              (mode_check_seed_kind_i[i] == 2'd1)) begin
+            automatic logic mtd_align_ok;
+            // eew_mt from {sew, mtwiden} per rvv_backend_decode_unit_ari.sv
+            // (VTZERO arm): EEW16 requires tile[0]==0, EEW32 requires
+            // tile[1:0]==0; EEW8 sets no mtd alignment rule.
+            mtd_align_ok = 1'b1;
+            unique case ({mode_check_state_i[i].sew, mode_check_state_i[i].mtwiden})
+              {SEW8, 2'd1}: mtd_align_ok = 1'b1;
+              {SEW8, 2'd2}, {SEW16, 2'd1}: mtd_align_ok = ~tidx[0];
+              {SEW8, 2'd3}, {SEW16, 2'd2}, {SEW32, 2'd1}: mtd_align_ok = ~|tidx[1:0];
+              default: mtd_align_ok = 1'b1;
+            endcase
+            if (!mtd_align_ok) begin
+              rej   = 1'b1;
+              fcode = PFLT_FIELD_BOUND_VIOL;
             end
           end
 
@@ -716,7 +774,7 @@ module vme_decl_front
             if (pend_kind_q[c] == PDECL_REGION_START) begin
               if (lease_phase_i[c] == PHASE_PARKED)
                 e2_err = PFLT_ACCEPTED_WHILE_PARKED;
-              else if (lease_phase_i[c] != PHASE_GRANTED)
+              else if ((lease_phase_i[c] != PHASE_GRANTED) && !e1_grant_i[c])
                 e2_err = PFLT_ACCEPTED_WITHOUT_GRANT;
               else if ((e2_cls != VME_OP_TILE_SEED) && (e2_cls != VME_OP_TILE_MAC))
                 e2_err = PFLT_TARGET_CLASS_MISMATCH;

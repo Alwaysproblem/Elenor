@@ -1,0 +1,668 @@
+# C048 / W5-03 VME kernel smoke contract (eight cases: four families x full/_tail).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: every input block, expected output byte
+# and flags delta below is re-derived from the declared tensor equation + blocking by the
+# independent C047 integer oracle (hardware/.../oracle/vme_kernel_scenarios.py, pure
+# integer/Fraction math; it never reads DUT RTL and never observes a simulator). A PASS
+# exists only as a run-level seal written by cn cosim against real Tiles; this file never
+# claims one. Grading runs against these pins is the cosim checker's job.
+# Regenerate byte-identically: python oracle_main.py w5 --write <this path>.
+schema: cn_w5_vme_kernel_smoke/v1
+name: w5_matmul_smoke
+oracle:
+  module: hardware/coral_nexus/verification/oracle/vme_kernel_scenarios.py
+  entry: oracle_main w5
+  numeric_profile: w3_bf16_fp32_rod_v1
+  generator: cn_w5_bf16_lcg/v1
+package_root: out/coral_nexus/C048/packages
+expected_blob:
+  matmul_kblock:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 9ac62ac722c6104855c79f473d47214644c7b4c766c68945be472745b847e5c666c8f1c7ccc7de4642c71f450fc8bfc791c78c47a2c7f9c7d4477a46d24645483448b5c5a9c6b74463480d4796c727c70547d6c689462ec88c472ac7b3474b476947bd4607c797c75cc6f7c778478247bf45c0470ec81bc75d4835c815c827c7c8c6e847eec7a6c645c84d47f8c7cdc70cc7364705475c47c3c73d48d4466d47f5c70d48a3c7fac712483ec79748ce470446c947a7c708c801c853c7f1479ac730c7f3c6d74784c7b84717c436450647e6c78ac5b5c67fc778c6b44781c703c649483248c4474248aec74a471fc85647fa4603c890479847214834c84fc707477e48b4477248bac7c4c716c884c73647b3c5234804485948ee471e47f3c797c72247e44679c72bc6ea4700c79447b9c76a48cc46c3c6bf469ac718c8384713483c47284606c7934795c7c247fdc73948b1c67ec8eec769c61748fec7f6c724482147ee455a47a0461ec6f14757c71dc80ac810c68948c4c617481c485f4810c649c8e1c6a9c76947e34615488f46c7c6d2c794c7dac7cdc7a747a14726c7b545b3c73846f7c7e8c33ec8dec703c75947b1c78a47c3c61bc8e1c64147a3c6c4c7134625475a45b4466ac72cc7d9c74ac7d4c7eb4727c8f94677c694c43dc8234775c78648c9c726c8c54755c603450dc820c7ea4611c80ec8aac720c7a3c5fcc7
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  matmul_kblock_tail:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 44bfd046e846b446c93ec2c6fbbf15c7a63fb83f0e47efbe1dc0b7bc9abecd3ecc46ef4628c7d3be23c7ccbf4fc4b5c64e46a446833e9f472dc72b4753c797c7e946153f433fb53f033e0abf09c721c76247e73c5b47c63f2fc701466bc7abc6f63db846a63f0e4743470bc07bc74f471bc71347ad3f94be9546af46f6c667c7efc609470f462ec7f6c69cc588bedc4706c7a64781c794c771c54447bfc58a47d546b4bde5c6b0bf30c75ac7174095472f4703c7f946c73ffcbef73ee23fa0bf43c7743de8466f47ff46ac3fbbbf01bf71c7634761c701c75d473047343f933fb43fd03ef5bef3c60fc749476abe4347fd3fa6c43846bfc5fa46e53d74476fc78e476fc72ec73b47
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  conv_im2col:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 69c6dfc791c740c8cdc7aec6b747234734c6f3468fc6bf4578c74c47fc47824738c89d47864882440d45c5c67bc7aa472cc7a54697c63248cec79e4719474dc7ba4742c7414871c7d9473d4743c803c83c48b0c79446e147e1468b4782c7974701489d46b0c7e1479246e846ae4706c78647ce470d48264376c77f47da4609c6f94752c82bc72b488dc8fc471147dcc74f46e8c69c4741c82ec6114854c7c2c7fbc70d4769c64ec8964826c7e6c68c47264774c708480648fcc79b478d47ab4796c60248a2c793479b4745c71c48ae473bc819463f45b3c729c76cc746c73ec7294804c7efc70c46b24716c2e047064864c732c7c44752c7d2c7e9c6ad474446f14634c618483c48b0c701489ac752c71f489347c5c758473ac671c726c885c71ac6d347e1c7c3471ac76cc87f474d47bfc64fc7c4c706c71ec829c79d47b047c7c78c470ec7a7c7dcc6a7c7e8c4964735c8df4638c7b7c7494823c7f9c55ec79046df47a8c7b24498c724c78ac628c7934742c79fc71dc78dc716c897c730c639c77a47434777c71148d8c4a14658450848c9458d47e046f34601c89ac720453fc83d46a3c68ac769c886c78f46e5c7cdc73ac685c76c4721c63b47dfc5864791c7de47a34602c8d9475247d1c68146ec469fc7494746c63cc7e2c613c7f744cac7a04780479fc7ea4704c77ec77ec71a4766c79447a0c60748bbc7d6c73647
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  conv_im2col_tail:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 2ac744c762c7534603468cc64cc78247d5c6a7c501c507c7d34779472ac29cc67b4603c587c72fc84746e0c69cc716c78cc6cd4776477647eec416c68847ef474d47ff4670465f4711487cc5aec6ffc7edc62048a247fac7a9c746c696c608474e46d345ae4618488947234817c73c4839c47945d0c5c34701c8d0c76247a0c728471fc671c705c6d4c60c4711477e478947804715470d48d647d947c8c774c8fdc771c7ac4783c51fc34f47a5455fc807c80647b5478ec73747ddc7d644a74652483b47dac7c3c7eec6c4c7fec7d2c79ec766485e47c6c7
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  qk_transpose:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 99c77f47ad478a4798c53447ccc758c82147934691c7edc7604772c6f646abc7d4474fc88dc7c4c7fcc70bc679c73ec7f1c7d54701c75ec7eb4754482fc7db441ec8fd47a047f3c7cbc704c7e747854710c82b47c0c608488cc7c445cfc68cc702471947b247edc62448454759c7a94729c7d8c7e1c6ef471a4706c867c7eec7bbc7aa4570c8dfc70847aac7c247a4c603c8c1c74248fec754c66647dac72fc78ac7a7478e4705c71447204771472f478a4882c6e847184825477ac75748fbc70ec759472e489dc7bec76e488847fbc65a47aa4520c80fc752c830c8f5c6d0461a473546d34700c61e485ac80346d8c51e482d486a47bdc69ec62b48094828c8764779c891c51cc827c813c72ec856c795c8bbc794c70bc740c73448ddc57ac70dc83947bb466bc622c88b4790c705c795c77b4646c81f48c448af475c47ce47f54704c87447fa4615c799c75e47c446a3c6cd47a6c50048a64657c6b346dac68f47b1c74947e2479cc601c7c5c797c6e0c6a2468dc89bc6d8468f46dcc7b745a647e7c73b460cc8a6c717c584c79e46acc6cd47f54784478e472448f54792457d47c8c72b461b4889c5ffc73cc78b47e3c4cf47e14700488bc6c247984708c76f47f6468fc7604620c8eb4734c8e4c638c84447e9c7ffc6e347c74701c8e7472fc8fec67e4703c587c769456c4734471e47d6c7f3470947e9c7544787c7a1c6
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  qk_transpose_tail:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: f2be78bdd946f3c6d8c636479d3f16c7234727bf7b3fd1469dc61dc709475246a0c71ec776469dc6cb3ff93f1bc7a8c6b447743e94c6f3c66a47e7c6e146e7be6abfa546dabe0e4733470f476fbf10471dc760478fbf2fc7aac50fc03346c7c6dcc7904361c70bc663c58bbc6fc681c5eabec0c6fa4588c73ec755c70a4746c7483f1fc69347c9c685460a45bcc685465ac7dfc7014825be13c731c7d54695c7cac7fc46bf47a13f9747b7c74a3fcb474f3fe9467046644628c7334738400dc5da45dabf47c70cc7f9c689474ec74646d34553472bc72747a73e53471dc7f43fef46fc46e0463dc76c471c4729c7edbda13e0dc7ba3ff9c6f0c32b4550c791bf9447b6c7a03f0a47
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  av_product:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 15c61a48df47fb47acc72bc7b545fbc7d1c7c7c69947b0c5044814c55fc7b8473b470ec852c6b6478545bd47204701489bc630c65b4613c7eec625c83347d24778c74ec7e04732476244e54669c703c8e0c752476ac7f347e54685c58cc77b479ec786473847ff46e8c72246aec5fcc747c5b2c7134428c82e4732c7ec471fc5bbc7a9c718487244efc69a47e0c701481f4791478fc6a2473447544798c7ebc7ed47c24787c73047c746cbc78047fcc7b2c78247dc461047dbc6ad460bc8f6467ac7fdc75a4705c75cc61f47034710473147f7c644c812466347a4c7c5c77dc6a6473947dfc704461b4812460ec72cc78dc75d47a2c734c7e8c6cac61ec654c739c7bb471e4778c7b0c7c0c73d479c47b54785c79cc6b8c70c3ff9c7ebc634c715c5a1c6c6c743c78bc689c59f4633c7da4666c70f4602c892467cc7df4724c7c04791471ac7f147ba471c476ec7ccc7ddc71747b147bac78847ad463445f247d1c6ef46c347484764c7b9c6e5bf39c753bba347e247c2473dc77b4612c64a4799c7c8c707c7ddc7dbc60a482947ce478d4610c891c70bc80947e8c791475bc710c73648cf477bc667c7b5c7c3c5c3c7d4c587479746bd46e346c44616c888c7f4c61ac830c7bcc78d462c478dc3a647de4655c426c81047b5c754c7b3c7e3c626c563476dc714c7ebc7c3c7ef47f7c63f468cc798c74ec7bcc6dfc72cc710c7
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  av_product_tail:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 5e47cb46663ea94681c6fdc69cc6a9c6034778c61947e94796c73347af445747913f9a46a74693c7b4c744479a3ecf45373fc445e646b8c6b8c6c6c6be46044796463ac7fa4624bfc1463b47d3beb946c84655bf5845be46274708c8084732c78947e446bdbf803fb9c773c512c7a93f1547403eef46e446b6c67ebf90bfbd464e3e2847d84679c7c93e9745bc4625bf8dc699c6b6c6cb4619c72846ae47923c4846e7c6e3c6693f96be5647f6c693472ec77647993f15c717c7aa3fe53e83bf1247a43e0047594672470bc7604770c7ddc68dc699c67a47594620c628c7614719c75647b4c504c7f4c604c78f4797478dc6a3c62145d0463fc5d3479cc6a7bfa4bea1c587468847
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+cases:
+- name: matmul_kblock
+  family: matmul_kblock
+  variant: full
+  kernel: K-MATMUL-KBLOCK
+  mode_table: reference
+  launch:
+    slot: A
+  package_dir: matmul_kblock
+  equation: c[m][n] = sum_k a[m][k]*b[k][n]
+  shapes:
+    m: 16
+    n: 16
+    k: 32
+  blocking:
+    tile_m: 16
+    tile_n: 16
+    k_step: 2
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    MAT_A:
+      base_iova: 1048576
+      size_bytes: 1024
+      permissions: r
+    MAT_B:
+      base_iova: 1179648
+      size_bytes: 1024
+      permissions: r
+    MAT_C:
+      base_iova: 2097152
+      size_bytes: 512
+      permissions: w
+  input:
+    blocks:
+    - binding: MAT_A
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944065
+      count: 512
+      logical_shape:
+      - 32
+      - 16
+      storage: k_major
+      bytes: 1024
+      sha256: 8c949a49814650eb7476d65aa6122a79611706572363a1726cfcb822a7017f0c
+    - binding: MAT_B
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944066
+      count: 512
+      logical_shape:
+      - 32
+      - 16
+      storage: row_major
+      bytes: 1024
+      sha256: 6c854af42c42e1f65c8aa6044b012fbf0a489135b2bdaee4d453dea95be9018e
+  expect:
+    outcome: pass
+    output:
+      binding: MAT_C
+      bytes: 512
+      sha256: f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 16
+    kd01_cells: 0
+- name: matmul_kblock_tail
+  family: matmul_kblock
+  variant: tail
+  kernel: K-MATMUL-KBLOCK-TAIL
+  mode_table: c048_tm12
+  launch:
+    slot: A
+  package_dir: matmul_kblock_tail
+  equation: c[m][n] = sum_k a[m][k]*b[k][n]
+  shapes:
+    m: 12
+    n: 11
+    k: 5
+  blocking:
+    tile_m: 12
+    tile_n: 12
+    k_step: 1
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    MAT_A:
+      base_iova: 1048576
+      size_bytes: 120
+      permissions: r
+    MAT_B:
+      base_iova: 1179648
+      size_bytes: 110
+      permissions: r
+    MAT_C:
+      base_iova: 2097152
+      size_bytes: 264
+      permissions: w
+  input:
+    blocks:
+    - binding: MAT_A
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944321
+      count: 60
+      logical_shape:
+      - 5
+      - 12
+      storage: k_major
+      bytes: 120
+      sha256: 1b36881102f2aef0b852b106c779f802b9885ce75afa16609a31c32ed6a3c8ed
+    - binding: MAT_B
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944322
+      count: 55
+      logical_shape:
+      - 5
+      - 11
+      storage: row_major
+      bytes: 110
+      sha256: 6828cae9375be1051be129141d8ea410ce191511b778a13282522442ca39ff31
+  expect:
+    outcome: pass
+    output:
+      binding: MAT_C
+      bytes: 264
+      sha256: 789c96f2f0aed3c944a47942426d95d39422705e26d60349827e47fb4bf1b2f4
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 5
+    kd01_cells: 0
+- name: conv_im2col
+  family: conv_im2col
+  variant: full
+  kernel: K-CONV-IM2COL
+  mode_table: reference
+  launch:
+    slot: A
+  package_dir: conv_im2col
+  equation: c[o][p] = sum_{cin,kh,kw} w[o,cin,kh,kw]*x[cin,ho+kh,wo+kw], p=(ho,wo)
+  shapes:
+    cin: 3
+    cout: 16
+    h: 6
+    w: 6
+    kh: 3
+    kw: 3
+  blocking:
+    tile_m: 16
+    tile_n: 16
+    k_step: 2
+    odd_k: tk1_single
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    CNV_X:
+      base_iova: 1048576
+      size_bytes: 216
+      permissions: r
+    CNV_W:
+      base_iova: 1179648
+      size_bytes: 864
+      permissions: r
+    CNV_Y:
+      base_iova: 2097152
+      size_bytes: 512
+      permissions: w
+  input:
+    blocks:
+    - binding: CNV_X
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944067
+      count: 108
+      logical_shape:
+      - 3
+      - 6
+      - 6
+      storage: row_major
+      bytes: 216
+      sha256: f6510aa9c55864592a468970c3a4ac9ab5a62872daa442d42f6b7f16721e273f
+    - binding: CNV_W
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944068
+      count: 432
+      logical_shape:
+      - 16
+      - 3
+      - 3
+      - 3
+      storage: row_major
+      bytes: 864
+      sha256: 38d59f0df7409c0ee0626a129ac0ae747103560ecbceeccec07a9b999ff49f4d
+  expect:
+    outcome: pass
+    output:
+      binding: CNV_Y
+      bytes: 512
+      sha256: 3824c64ea30df25f3064fdba5a2c70ff969a35118020872d43a50adedd12216e
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 14
+    kd01_cells: 0
+- name: conv_im2col_tail
+  family: conv_im2col
+  variant: tail
+  kernel: K-CONV-IM2COL-TAIL
+  mode_table: c048_tm12
+  launch:
+    slot: A
+  package_dir: conv_im2col_tail
+  equation: c[o][p] = sum_{cin,kh,kw} w[o,cin,kh,kw]*x[cin,ho+kh,wo+kw], p=(ho,wo)
+  shapes:
+    cin: 3
+    cout: 12
+    h: 5
+    w: 5
+    kh: 3
+    kw: 3
+  blocking:
+    tile_m: 12
+    tile_n: 12
+    k_step: 1
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    CNV_X:
+      base_iova: 1048576
+      size_bytes: 150
+      permissions: r
+    CNV_W:
+      base_iova: 1179648
+      size_bytes: 648
+      permissions: r
+    CNV_Y:
+      base_iova: 2097152
+      size_bytes: 216
+      permissions: w
+  input:
+    blocks:
+    - binding: CNV_X
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944323
+      count: 75
+      logical_shape:
+      - 3
+      - 5
+      - 5
+      storage: row_major
+      bytes: 150
+      sha256: 82ab1306c5ee15e50155dcf4d8dbd52f4d4ad05002871a7d7365cfa7edb364a2
+    - binding: CNV_W
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944324
+      count: 324
+      logical_shape:
+      - 12
+      - 3
+      - 3
+      - 3
+      storage: row_major
+      bytes: 648
+      sha256: bd8c80a548252aeca1a95e77f49f48ea2d926f01ce35f7fe98e8e01a306d0d2a
+  expect:
+    outcome: pass
+    output:
+      binding: CNV_Y
+      bytes: 216
+      sha256: 221c5e4f6aad54f9f003927b621e7d2c1c1daa7dc51abb0999f361c7a9a04b99
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 27
+    kd01_cells: 0
+- name: qk_transpose
+  family: qk_transpose
+  variant: full
+  kernel: K-QK-TRANSPOSE
+  mode_table: reference
+  launch:
+    slot: A
+  package_dir: qk_transpose
+  equation: s[b][i][j] = sum_d q[b][i][d]*k[b][j][d]
+  shapes:
+    batch: 1
+    tq: 16
+    tk: 16
+    d: 32
+  blocking:
+    tile_m: 16
+    tile_n: 16
+    k_step: 2
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    QK_Q:
+      base_iova: 1048576
+      size_bytes: 1024
+      permissions: r
+    QK_K:
+      base_iova: 1179648
+      size_bytes: 1024
+      permissions: r
+    QK_S:
+      base_iova: 2097152
+      size_bytes: 512
+      permissions: w
+  input:
+    blocks:
+    - binding: QK_Q
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944069
+      count: 512
+      logical_shape:
+      - 1
+      - 16
+      - 32
+      storage: row_major
+      bytes: 1024
+      sha256: 414438865a7d421cb780e7bb0e30b8957a3ef2b4ef15b053f6c5d23326072bc6
+    - binding: QK_K
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944070
+      count: 512
+      logical_shape:
+      - 1
+      - 16
+      - 32
+      storage: row_major
+      bytes: 1024
+      sha256: bbdb1f8dc5b70a4caa907183c8f0aadfce6929e80a2f0f676b80b9f3ffa4de51
+  expect:
+    outcome: pass
+    output:
+      binding: QK_S
+      bytes: 512
+      sha256: 6f63f3f25379bede4ec6525222445613bb5401be5e75b5585ffa9a41d62d4e01
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 16
+    kd01_cells: 0
+- name: qk_transpose_tail
+  family: qk_transpose
+  variant: tail
+  kernel: K-QK-TRANSPOSE-TAIL
+  mode_table: c048_tm12
+  launch:
+    slot: A
+  package_dir: qk_transpose_tail
+  equation: s[b][i][j] = sum_d q[b][i][d]*k[b][j][d]
+  shapes:
+    batch: 1
+    tq: 12
+    tk: 11
+    d: 5
+  blocking:
+    tile_m: 12
+    tile_n: 12
+    k_step: 1
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    QK_Q:
+      base_iova: 1048576
+      size_bytes: 120
+      permissions: r
+    QK_K:
+      base_iova: 1179648
+      size_bytes: 110
+      permissions: r
+    QK_S:
+      base_iova: 2097152
+      size_bytes: 264
+      permissions: w
+  input:
+    blocks:
+    - binding: QK_Q
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944325
+      count: 60
+      logical_shape:
+      - 1
+      - 12
+      - 5
+      storage: row_major
+      bytes: 120
+      sha256: 72d871c97cbf202f15712450f8ab4cb2d95b8b0f793997d37d81ace5d70c3b67
+    - binding: QK_K
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944326
+      count: 55
+      logical_shape:
+      - 1
+      - 11
+      - 5
+      storage: row_major
+      bytes: 110
+      sha256: cc77be65e7e7a8f83aab28452a8f7403b416d0f5e6213793287b7398a66d7160
+  expect:
+    outcome: pass
+    output:
+      binding: QK_S
+      bytes: 264
+      sha256: 854eb26678865fb363e81e111f3a4b5609ca532f02b39d2169a3b5dceab5a50e
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 5
+    kd01_cells: 0
+- name: av_product
+  family: av_product
+  variant: full
+  kernel: K-AV-PRODUCT
+  mode_table: reference
+  launch:
+    slot: A
+  package_dir: av_product
+  equation: o[b][i][d] = sum_j p[b][i][j]*v[b][j][d]
+  shapes:
+    batch: 1
+    tq: 16
+    tk: 16
+    d: 16
+  blocking:
+    tile_m: 16
+    tile_n: 16
+    k_step: 2
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    AV_P:
+      base_iova: 1048576
+      size_bytes: 512
+      permissions: r
+    AV_V:
+      base_iova: 1179648
+      size_bytes: 512
+      permissions: r
+    AV_O:
+      base_iova: 2097152
+      size_bytes: 512
+      permissions: w
+  input:
+    blocks:
+    - binding: AV_P
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944071
+      count: 256
+      logical_shape:
+      - 1
+      - 16
+      - 16
+      storage: row_major
+      bytes: 512
+      sha256: 8b1f7626503bf52ef7c75d2408d7a5cf764e1f4b42dc16b5ba54651cec689d73
+    - binding: AV_V
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944072
+      count: 256
+      logical_shape:
+      - 1
+      - 16
+      - 16
+      storage: row_major
+      bytes: 512
+      sha256: 4e683d52fde42bb0ce6fc7422d6be30b9ce9aabc34c6822f35773913c1b8144f
+  expect:
+    outcome: pass
+    output:
+      binding: AV_O
+      bytes: 512
+      sha256: cc53bd22d6a297b8779a449823d7a2155ad0581916b5276630daa3d46f9dbbfc
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 8
+    kd01_cells: 0
+- name: av_product_tail
+  family: av_product
+  variant: tail
+  kernel: K-AV-PRODUCT-TAIL
+  mode_table: c048_tm12
+  launch:
+    slot: A
+  package_dir: av_product_tail
+  equation: o[b][i][d] = sum_j p[b][i][j]*v[b][j][d]
+  shapes:
+    batch: 1
+    tq: 12
+    tk: 5
+    d: 11
+  blocking:
+    tile_m: 12
+    tile_n: 12
+    k_step: 1
+    odd_k: none
+    seed: vtzero
+    drain: vtmv.v.t;vfncvtbf16.f.f.w;vse16
+    frm: 0
+  bindings:
+    AV_P:
+      base_iova: 1048576
+      size_bytes: 120
+      permissions: r
+    AV_V:
+      base_iova: 1179648
+      size_bytes: 110
+      permissions: r
+    AV_O:
+      base_iova: 2097152
+      size_bytes: 264
+      permissions: w
+  input:
+    blocks:
+    - binding: AV_P
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944327
+      count: 60
+      logical_shape:
+      - 1
+      - 12
+      - 5
+      storage: row_major
+      bytes: 120
+      sha256: 258fced907097d298bbae2ab7f4e08bb266549b0f4d39e0ed16f35abbe4a04b4
+    - binding: AV_V
+      generator: cn_w5_bf16_lcg/v1
+      seed: 3225944328
+      count: 55
+      logical_shape:
+      - 1
+      - 5
+      - 11
+      storage: row_major
+      bytes: 110
+      sha256: 615070282b9fb1a3cd1427eccf03c0af7d874cfcae34cffffc4259499e2dfa13
+  expect:
+    outcome: pass
+    output:
+      binding: AV_O
+      bytes: 264
+      sha256: 99a16647ca55262703af4c7485138b2938281c1d00a0f2d3928d20fdc3e3fe8e
+    vme_flags_delta:
+      nv: 0
+      of: 0
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    vtfmm_steps: 5
+    kd01_cells: 0
+budget:
+  max_cycles: 4000000

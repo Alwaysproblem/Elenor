@@ -1,0 +1,923 @@
+# C049 / W5 RVV kernel smoke contract (twelve cases: six families x full/_tail).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: every input block, expected output byte
+# and flags delta below is re-derived from the declared canonical equation by the
+# independent C047 integer oracle (hardware/.../oracle/rvv_kernel_scenarios.py, pure
+# integer/Fraction math; it never reads DUT RTL and never observes a simulator). A PASS
+# exists only as a run-level seal written by cn cosim against real Tiles; this file never
+# claims one. Grading runs against these pins is the cosim checker's job.
+# Binding windows are the EXACT logical extents; package_root is not a pin (the official
+# run may copy this file with a new archive root).
+# Regenerate byte-identically: python oracle_main.py w5rvv --write <this path>.
+schema: cn_w5_rvv_kernel_smoke/v1
+name: w5_rvv_smoke
+oracle:
+  module: hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py
+  entry: oracle_main w5rvv
+  numeric_profile: w3_bf16_fp32_rod_v1
+  generator: cn_w5_rvv_input/v1
+package_root: out/coral_nexus/C049/packages
+expected_blob:
+  add:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 0000803fb0c39c3ada4302c329c300c1
+    rvv_flags_delta: 1
+  add_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 0000803f6c42483a4f43
+    rvv_flags_delta: 1
+  relu:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 000000000000000000000000283b0000
+    rvv_flags_delta: 0
+  relu_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: '00000000000001430000'
+    rvv_flags_delta: 0
+  pow:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: f8362437be36807f33373847da467c37
+    rvv_flags_delta: 5
+  pow_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 484715371237807ff536
+    rvv_flags_delta: 5
+  reduce_sum:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: '8040'
+    rvv_flags_delta: 1
+  reduce_sum_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 803f
+    rvv_flags_delta: 1
+  rope:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 803f803f35b95ebb314335bfc942c94226c332bb1143114310bb303b75bb13b9
+    rvv_flags_delta: 1
+  rope_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 803f803fc6b99b3b213b35bf014301432abb10bb
+    rvv_flags_delta: 1
+  packing:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 6ac36ac338432343464345437dbb11bb63bb63435d3b173b354359c357c35fc3
+    rvv_flags_delta: 0
+  packing_tail:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 1abb0fc313c315c34a43583b3b434d433ebb1343
+    rvv_flags_delta: 0
+cases:
+- name: add
+  family: add
+  variant: full
+  kernel: K-RVV-ADD
+  launch:
+    slot: A
+  package_dir: rvv_add
+  equation: Y[i] = narrow_rne(X[i] + B[i])
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 16
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 16
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 16
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 8
+      logical_shape:
+      - 8
+      storage: row_major
+      bytes: 16
+      sha256: 36b8248ea5f3925c53c9e050e2b2ae56fe6c24d4f246b32bce88d513ccdbb115
+      seed: 3226009601
+      pinned:
+      - index: 0
+        bits: 3f80
+        why: exact +0 cancellation
+      - index: 1
+        bits: 3f7f
+        why: RNE midpoint tie
+    - binding: B
+      generator: cn_w5_rvv_input/v1
+      count: 8
+      logical_shape:
+      - 8
+      storage: row_major
+      bytes: 16
+      sha256: 37477c7e387f1fc0750cbf762edee5d4888bc3818a0734bbd02b9a32dfb89cd1
+      seed: 3226009602
+      pinned:
+      - index: 0
+        bits: bf80
+        why: exact +0 cancellation
+      - index: 1
+        bits: 3bc0
+        why: RNE midpoint tie
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 16
+      sha256: 3ac9be3866a7436099aaa94a66dccbd343826f1b3b68bc5b39415625db0fad8d
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 2
+      vse16.v: 1
+- name: add_tail
+  family: add
+  variant: tail
+  kernel: K-RVV-ADD-TAIL
+  launch:
+    slot: A
+  package_dir: rvv_add_tail
+  equation: Y[i] = narrow_rne(X[i] + B[i])
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 10
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 10
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 10
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 5
+      logical_shape:
+      - 5
+      storage: row_major
+      bytes: 10
+      sha256: fdcedaa633b11eabc16b73d1e02923d4c09c18dbec05ab036f1c2ee62d2737f9
+      seed: 3226009857
+      pinned:
+      - index: 0
+        bits: 3f80
+        why: exact +0 cancellation
+      - index: 1
+        bits: 3f7f
+        why: RNE midpoint tie
+    - binding: B
+      generator: cn_w5_rvv_input/v1
+      count: 5
+      logical_shape:
+      - 5
+      storage: row_major
+      bytes: 10
+      sha256: f4bd82b341937c60e6aefd2e0ab669ff7666628b9d743e754a781618477fa32e
+      seed: 3226009858
+      pinned:
+      - index: 0
+        bits: bf80
+        why: exact +0 cancellation
+      - index: 1
+        bits: 3bc0
+        why: RNE midpoint tie
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 10
+      sha256: 7dc6cf1cb32fd377262f4f494fe8f2a41e1a2a3685c45d5b8a5401f57e1f9523
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 2
+      vse16.v: 1
+- name: relu
+  family: relu
+  variant: full
+  kernel: K-RVV-RELU
+  launch:
+    slot: A
+  package_dir: rvv_relu
+  equation: Y[i] = narrow_rne(maxNum(X[i], +0.0))
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 16
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 16
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 8
+      logical_shape:
+      - 8
+      storage: row_major
+      bytes: 16
+      sha256: 15c464a9348f782bb55ab40e04b20e9779cee09025b70463c0152a8c4c2656eb
+      seed: 3226009603
+      pinned:
+      - index: 0
+        bits: '0000'
+        why: +0 identity
+      - index: 1
+        bits: '8000'
+        why: -0 -> +0
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 16
+      sha256: 9d0b3f499cdf87c2bdd86226b3a18a81ab11e657e62d7394c5e82812b4960d35
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 0
+      of: 0
+      uf: 0
+    witness:
+      vfmax.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 2
+      vse16.v: 1
+- name: relu_tail
+  family: relu
+  variant: tail
+  kernel: K-RVV-RELU-TAIL
+  launch:
+    slot: A
+  package_dir: rvv_relu_tail
+  equation: Y[i] = narrow_rne(maxNum(X[i], +0.0))
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 10
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 10
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 5
+      logical_shape:
+      - 5
+      storage: row_major
+      bytes: 10
+      sha256: 4f6ae4542f58e2aa900dec463b2d0191e915f59cd088f3c3b4ddc4ee2e194243
+      seed: 3226009859
+      pinned:
+      - index: 0
+        bits: '0000'
+        why: +0 identity
+      - index: 1
+        bits: '8000'
+        why: -0 -> +0
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 10
+      sha256: cf6d230ac829e078eb54a9bd0eaaab0892c6571d760ebdd749b60fdc34cb1ac1
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 0
+      of: 0
+      uf: 0
+    witness:
+      vfmax.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 2
+      vse16.v: 1
+- name: pow
+  family: pow
+  variant: full
+  kernel: K-RVV-POW
+  launch:
+    slot: A
+  package_dir: rvv_pow
+  equation: Y[i] = narrow_rne(X[i] * X[i])
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 16
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 16
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 32
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 8
+      logical_shape:
+      - 8
+      storage: row_major
+      bytes: 16
+      sha256: f5a5bc3378cb3041dde41209dfee02c608bc2618379eb61c5319312f1df20aff
+      seed: 3226009604
+      pinned:
+      - index: 3
+        bits: 7f00
+        why: x*x overflows -> +Inf/OF
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 16
+      sha256: d5224a08b8c83f3f527ca6c591e5ebaef5243b1a5f5fcf0b9b734353849a65d1
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 1
+      uf: 0
+    witness:
+      vfmul.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 1
+      vse16.v: 1
+- name: pow_tail
+  family: pow
+  variant: tail
+  kernel: K-RVV-POW-TAIL
+  launch:
+    slot: A
+  package_dir: rvv_pow_tail
+  equation: Y[i] = narrow_rne(X[i] * X[i])
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 10
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 10
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 32
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 5
+      logical_shape:
+      - 5
+      storage: row_major
+      bytes: 10
+      sha256: 48ddf4b72a5a1f981824a7b152659d3b9fb50f8f9953a77c314ab99ebc402f46
+      seed: 3226009860
+      pinned:
+      - index: 3
+        bits: 7f00
+        why: x*x overflows -> +Inf/OF
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 10
+      sha256: 122875acd74874c4e940c51b1dc48361598287c45e342d24a2de5c4a4917e6f7
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 1
+      uf: 0
+    witness:
+      vfmul.vv: 1
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 1
+      vse16.v: 1
+- name: reduce_sum
+  family: reduce_sum
+  variant: full
+  kernel: K-RVV-REDUCE-SUM
+  launch:
+    slot: A
+  package_dir: reduce_sum
+  equation: Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 16
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 2
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 8
+      logical_shape:
+      - 8
+      storage: row_major
+      bytes: 16
+      sha256: 47fae0f218c3b3aad153b790b5c135fc43e61049883022d938d6cd12d411b831
+      seed: 3226009605
+      pinned:
+      - index: 0
+        bits: 4b80
+        why: 2^23 magnitude ladder head
+      - index: 1
+        bits: 3f80
+        why: unit addend that the 2^23 accumulator swallows
+      - index: 2
+        bits: 3f80
+        why: unit addend that the 2^23 accumulator swallows
+      - index: 3
+        bits: cb80
+        why: '-2^23 order witness: ascending cancels to +0'
+      - index: 4
+        bits: 3f80
+        why: unit addend after the cancellation
+      - index: 5
+        bits: 3f80
+        why: unit addend after the cancellation
+      - index: 6
+        bits: 3f80
+        why: unit addend after the cancellation
+      - index: 7
+        bits: 3f80
+        why: unit addend after the cancellation
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 2
+      sha256: 607b306244cab5c6e8670d7525e1af04304b5d2c3a8a1ad791cb01de20e22117
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 8
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 9
+      vse16.v: 1
+- name: reduce_sum_tail
+  family: reduce_sum
+  variant: tail
+  kernel: K-RVV-REDUCE-SUM-TAIL
+  launch:
+    slot: A
+  package_dir: reduce_sum_tail
+  equation: Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 10
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 2
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 64
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 5
+      logical_shape:
+      - 5
+      storage: row_major
+      bytes: 10
+      sha256: e6a257faae4b8824dabc7eeb803ee7f023011e2e96b897a9ffe2d383b719a436
+      seed: 3226009861
+      pinned:
+      - index: 0
+        bits: 4b80
+        why: 2^23 magnitude ladder head
+      - index: 1
+        bits: 3f80
+        why: unit addend that the 2^23 accumulator swallows
+      - index: 2
+        bits: 3f80
+        why: unit addend that the 2^23 accumulator swallows
+      - index: 3
+        bits: cb80
+        why: '-2^23 order witness: ascending cancels to +0'
+      - index: 4
+        bits: 3f80
+        why: unit addend after the cancellation
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 2
+      sha256: b9c205bdac187f20bf876cea369cb6032ad1bf69043b31d716b36b8defbffdf2
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 5
+      vfncvtbf16.f.f.w: 1
+      vle32.v: 6
+      vse16.v: 1
+- name: rope
+  family: rope
+  variant: full
+  kernel: K-RVV-ROPE
+  launch:
+    slot: A
+  package_dir: rope
+  equation: Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 32
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 32
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 32
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 256
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 16
+      logical_shape:
+      - 16
+      storage: interleaved_row_major
+      bytes: 32
+      sha256: 18f7dfa1d181caac76311002c37ddaa4bedaf49289645830482582725656142d
+      seed: 3226009606
+      pinned:
+      - index: 0
+        bits: 3f80
+        why: identity row j=0 first element
+      - index: 1
+        bits: 3f80
+        why: identity row j=0 second element
+      - index: 4
+        bits: bf35
+        why: negative x0 under 90deg row
+    - binding: B
+      generator: cn_w5_rope_table/v1
+      count: 16
+      logical_shape:
+      - 16
+      storage: interleaved_row_major
+      bytes: 32
+      sha256: d90d5b341f8e1f93339820aa80f52dc3b4eb3afb963715269c3b4004c26616d3
+      table_source:
+        format: bf16_le_interleaved_cos_sin
+        origin: 'cn_w5_rope_table/v1: theta_j = 2*pi*j/8 rad, j=0..N-1; pi = decimal 3.14159265358979323846264338327950288419716939937510582097494459230781640628620899862803482534211706798;
+          cos/sin by exact-rational Taylor (terms added until |term|<2^-420 and k>4, quadrant fold at
+          pi); one RNE rounding Fraction->bf16; pure integer/Fraction math, no host libm; produced by
+          hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py'
+        bytes_hex: 803f0000353f353f0000803f35bf353f80bf000035bf35bf008080bf353f35bf
+        sha256: d90d5b341f8e1f93339820aa80f52dc3b4eb3afb963715269c3b4004c26616d3
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 32
+      sha256: cd50ea49e36e8743124c6d80c5fd25bbe5f0883cbaeb0df27a107f8d531383d4
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 2
+      vfmul.vv: 4
+      vfncvtbf16.f.f.w: 2
+      vle32.v: 8
+      vse16.v: 2
+- name: rope_tail
+  family: rope
+  variant: tail
+  kernel: K-RVV-ROPE-TAIL
+  launch:
+    slot: A
+  package_dir: rope_tail
+  equation: Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 20
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 20
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 20
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 256
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 10
+      logical_shape:
+      - 10
+      storage: interleaved_row_major
+      bytes: 20
+      sha256: f9eed8de000b53a444e00fa2da76074713b3506f7e6e79e2b5fb118878af57a1
+      seed: 3226009862
+      pinned:
+      - index: 0
+        bits: 3f80
+        why: identity row j=0 first element
+      - index: 1
+        bits: 3f80
+        why: identity row j=0 second element
+      - index: 4
+        bits: bf35
+        why: negative x0 under 90deg row
+    - binding: B
+      generator: cn_w5_rope_table/v1
+      count: 10
+      logical_shape:
+      - 10
+      storage: interleaved_row_major
+      bytes: 20
+      sha256: 91ed9f242308433cc2338d97f69c242165ea277331320348abd81655bf6035cc
+      table_source:
+        format: bf16_le_interleaved_cos_sin
+        origin: 'cn_w5_rope_table/v1: theta_j = 2*pi*j/8 rad, j=0..N-1; pi = decimal 3.14159265358979323846264338327950288419716939937510582097494459230781640628620899862803482534211706798;
+          cos/sin by exact-rational Taylor (terms added until |term|<2^-420 and k>4, quadrant fold at
+          pi); one RNE rounding Fraction->bf16; pure integer/Fraction math, no host libm; produced by
+          hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py'
+        bytes_hex: 803f0000353f353f0000803f35bf353f80bf0000
+        sha256: 91ed9f242308433cc2338d97f69c242165ea277331320348abd81655bf6035cc
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 20
+      sha256: 1cb4543fa63f8de8879105b8dac4c08fd811cbe87c0a56043f76f70cb5c564cd
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 2
+      vfmul.vv: 4
+      vfncvtbf16.f.f.w: 2
+      vle32.v: 8
+      vse16.v: 2
+- name: packing
+  family: packing
+  variant: full
+  kernel: K-RVV-PACKING
+  launch:
+    slot: A
+  package_dir: packing
+  equation: Y[c,i] = narrow_rne(widen(X[i,c]))
+  n: 8
+  blocking:
+    frm: 0
+    vl: 8
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 32
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 32
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 96
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 16
+      logical_shape:
+      - 16
+      storage: interleaved_row_major
+      bytes: 32
+      sha256: 9cd1181a49aa227beb7d3842f4b59f3c920c87a3a412775fbbdc8a915e656c66
+      seed: 3226009607
+      pinned: []
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 32
+      sha256: a9edebb8c5396784fd438c05054628ccee71958f07f5501561e31d4b5acae0f2
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 0
+      of: 0
+      uf: 0
+    witness:
+      vfncvtbf16.f.f.w.masked: 2
+      vle16.v: 1
+      vle32.v: 2
+      vse16.v.masked: 2
+- name: packing_tail
+  family: packing
+  variant: tail
+  kernel: K-RVV-PACKING-TAIL
+  launch:
+    slot: A
+  package_dir: packing_tail
+  equation: Y[c,i] = narrow_rne(widen(X[i,c]))
+  n: 5
+  blocking:
+    frm: 0
+    vl: 5
+    fold: ascending_left
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 20
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 20
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 96
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_rvv_input/v1
+      count: 10
+      logical_shape:
+      - 10
+      storage: interleaved_row_major
+      bytes: 20
+      sha256: f260806fa412f3a87d6fdde579653fac4afbff5a27fa3c38fac1ba1e1fa6ea8b
+      seed: 3226009863
+      pinned: []
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 20
+      sha256: 149e064a28ca9bd0af25ef9a48cd84e4de4b82ad54b8de9e70e0d92cd57d7514
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 0
+      of: 0
+      uf: 0
+    witness:
+      vfncvtbf16.f.f.w.masked: 2
+      vle16.v: 1
+      vle32.v: 2
+      vse16.v.masked: 2
+budget:
+  max_cycles: 4000000

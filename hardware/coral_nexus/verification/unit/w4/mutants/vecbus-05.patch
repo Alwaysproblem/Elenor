@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -759,7 +759,7 @@
+           if (cnt[p] > 0) begin
+             vec_pbank_c[c][p] = v_bank_l[c][first[p]];
+             vec_paddr_c[c][p] = v_baddr_l[c][first[p]];
+-            vec_plen_c[c][p] = BANK_LEN_W'(cnt[p]);
++            vec_plen_c[c][p] = BANK_LEN_W'(cnt[p] + 1);
+             vec_poff_c[c][p] = 5'(first[p]);
+           end
+         end

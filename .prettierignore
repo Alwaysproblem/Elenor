@@ -16,13 +16,17 @@
 /hardware/coral_nexus/protocol/PROTOCOL_FREEZE*.json
 # C012 declaration artifacts and field requests are generated or sealed byte-for-byte.
 /hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json
+/hardware/coral_nexus/protocol/w3_vme_decl_carrier_v2.json
 /hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.md
 /hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json
 /hardware/coral_nexus/protocol/field_requests/w3.yaml
 # G1 v5 scalar helper and package contracts are hashed as source bytes.
 /hardware/coral_nexus/protocol/scalar_helper_abi_v1.json
 /hardware/coral_nexus/protocol/w5_package.contract.yaml
+/hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json
 # Generated C021 oracle capability/coverage artifacts; byte-compared against fresh generation in suite w7
 /hardware/coral_nexus/verification/oracle/oracle_capability.json
+/hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+/hardware/coral_nexus/verification/scenarios/w5_rvv_smoke.yaml
 /hardware/coral_nexus/verification/oracle/coverage_matrix.json
 /hardware/coral_nexus/verification/oracle/selftest/scalar_vectors.json

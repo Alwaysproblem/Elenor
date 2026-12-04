@@ -1,0 +1,14 @@
+diff --git a/vme_decl_front.sv b/vme_decl_front.sv
+--- a/vme_decl_front.sv
++++ b/vme_decl_front.sv
+@@ -520,9 +520,9 @@
+               {SEW8, 2'd1}: mtd_align_ok = 1'b1;
+               {SEW8, 2'd2}, {SEW16, 2'd1}: mtd_align_ok = ~tidx[0];
+               {SEW8, 2'd3}, {SEW16, 2'd2}, {SEW32, 2'd1}: mtd_align_ok = ~|tidx[1:0];
+               default: mtd_align_ok = 1'b1;
+             endcase
+-            if (!mtd_align_ok) begin
++            if (1'b0 && !mtd_align_ok) begin // MUTANT: skip vtzero mtd alignment reject
+               rej   = 1'b1;
+               fcode = PFLT_FIELD_BOUND_VIOL;
+             end

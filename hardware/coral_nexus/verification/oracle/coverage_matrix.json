@@ -520,6 +520,24 @@
         "status": "READY"
       },
       {
+        "class_id": "rvv.unit_stride_memory",
+        "evidence_bit_count": 8,
+        "known_deviation": "NONE",
+        "oracle_kind": "BOTH",
+        "owner": "C049",
+        "rule_refs": "vle16.v,vle32.v,vse16.v,masked-vse16.v",
+        "status": "READY"
+      },
+      {
+        "class_id": "rvv.vsetivli_config",
+        "evidence_bit_count": 6,
+        "known_deviation": "NONE",
+        "oracle_kind": "ISA_REF",
+        "owner": "C049",
+        "rule_refs": "vsetivli-vl-vtype",
+        "status": "READY"
+      },
+      {
         "class_id": "vme.region_decl_fsm",
         "evidence_bit_count": 2,
         "known_deviation": "KD-04",

@@ -1,0 +1,119 @@
+# W4 C048: owner and READ byte mask of the vector/tile DBus beat.
+#
+# Two facts the memory side cannot reconstruct:
+#  1. The Core DBus has no requester identity. The external-LSU variant carries
+#     an OwnerTag on every LsuUOp and on the super-slot state, and it is the
+#     single instruction presenting the DBus beat; this exposes that exact
+#     owner next to io.dbus (route/check by identity, never by address).
+#  2. The upstream `wmask` value is the union of the lead-window cells only,
+#     but a READ beat consumes the bytes of every cell it actually starts
+#     (`started` = strict or normal set; reads include same-row cells outside
+#     the lead window). `BusReq.readMask` is the union over that real started
+#     set, captured with the beat, and selected on io.dbus.wmask for reads ONLY
+#     in the externalScalarLsu variant. Deriving it from `cellCanStart` would
+#     over-fetch on STRICT reads (cells outside windowStrict), so the strict
+#     `started` set is the source. Legacy variants keep `req.wmask` untouched.
+#     A runtime assertion (native only) checks every started read cell's bytes
+#     are covered by the beat mask.
+#
+# Option-gated on externalScalarLsu: legacy variants keep their exact IO shape
+# and DBus behavior.
+#
+# Companion overlay edit (NexusScalarLsu.scala, repo-owned, not an upstream
+# patch target): forward legacy.io.dbusOwner to io.dbusOwner; tie
+# OwnerTag.zero when the legacy engine is absent (RVV off).
+#
+--- a/hdl/chisel/src/coralnpu/scalar/Lsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Lsu.scala
+@@ -654,6 +654,11 @@
+   val write   = Bool()
+   val wdata   = UInt(p.lsuDataBits.W)
+   val wmask   = UInt(p.lsuDataBytes.W)
++  // C048: bytes this READ beat must fetch. `wmask` is the write mask; on a
++  // read the bus consumer ignores it, but a native external-LSU read must
++  // fetch every byte a started cell consumes (cells started outside the lead
++  // window included). Captured with the beat, not recomputed while pending.
++  val readMask = UInt(p.lsuDataBytes.W)
+ }
+ 
+ // Bus request tagged with transaction ID.
+@@ -945,6 +950,14 @@
+       val txOffset =
+         Mux(isFirstTx, OHToUInt(cells(0).mask) & ~(tx1Size - 1.U), 0.U(p.dbusOffsetBits.W))
+ 
++      val started    = Mux(strictMode, startedStrict, startedNormal)
++      // C048: the requested bytes of a READ beat are exactly the bytes of the
++      // cells this beat actually starts (`started`, which is the strict or the
++      // normal set). Deriving the mask from `cellCanStart` would over-fetch on
++      // a strict read (cells outside windowStrict). Writes keep the write mask.
++      val readMaskAll = (0 until nCells).map { i =>
++        Mux(started(i), cells(i).mask, 0.U)
++      }.reduce(_ | _)
+       val tx = MakeWireBundle[ValidIO[BusReq]](
+         Valid(new BusReq(p)),
+         _.valid        -> Mux(strictMode, reqValidStrict, reqValidNormal),
+@@ -954,9 +967,25 @@
+         _.bits.write   -> write,
+         // Write signals are junk when we're reading
+         _.bits.wdata -> Mux(strictMode, wDataStrict, wDataNormal),
+-        _.bits.wmask -> Mux(strictMode, wMaskStrict, wMaskNormal)
++        _.bits.wmask -> Mux(strictMode, wMaskStrict, wMaskNormal),
++        _.bits.readMask -> readMaskAll
+       )
+-      val started    = Mux(strictMode, startedStrict, startedNormal)
++      // C048 runtime witness (native external-LSU reads only): every cell this
++      // beat actually starts consumes its mask bytes, so the beat's read mask
++      // must cover all of them. This catches a window-bounded mask (the old
++      // value) on any indexed/reordered access without a crafted test input.
++      if (p.externalScalarLsu) {
++        when(tx.valid && !write) {
++          for (i <- 0 until nCells) {
++            when(started(i)) {
++              assert(
++                (cells(i).mask & readMaskAll) === cells(i).mask,
++                "C048: read beat mask misses a started cell's bytes"
++              )
++            }
++          }
++        }
++      }
+       val moveLeadOH = Mux(strictMode, moveLeadOHStrict.pad(windowSizeNormal + 1), moveLeadOHNormal)
+ 
+       (tx, Mux(tx.valid, started, 0.U), moveLeadOH)
+@@ -2160,7 +2189,13 @@
+   io.dbus.adrx  := addr
+   io.dbus.size  := p.lsuDataBytes.U
+   io.dbus.wdata := req.wdata
+-  io.dbus.wmask := req.wmask
++  if (p.externalScalarLsu) {
++    // Native external-LSU reads fetch the union of every started same-row
++    // cell; legacy variants keep the upstream write-mask value untouched.
++    io.dbus.wmask := Mux(req.write, req.wmask, req.readMask)
++  } else {
++    io.dbus.wmask := req.wmask
++  }
+   val dbusResp = RegNext(io.dbus.valid && io.dbus.ready, false.B)
+ 
+   val use_ebus = !(itcm || dtcm)
+--- a/hdl/chisel/src/coralnpu/scalar/Lsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Lsu.scala
+@@ -36,6 +36,9 @@
+     // Cached interface.
+     val ibus  = new IBusIO(p)
+     val dbus  = new DBusIO(p)
++    // C048: owner of the vector/tile beat presented on io.dbus (the super-slot
++    // instruction owns every beat it presents; never inferred from the address).
++    val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
+     val flush = new IFlushIO(p)
+     val fault = Valid(new LsuFaultInfo(p))
+ 
+@@ -2186,8 +2190,9 @@
+   if (p.externalScalarLsu) {
+     // Native external-LSU reads fetch the union of every started same-row
+     // cell; legacy variants keep the upstream write-mask value untouched.
+     io.dbus.wmask := Mux(req.write, req.wmask, req.readMask)
+   } else {
+     io.dbus.wmask := req.wmask
+   }
++  io.dbusOwner.foreach(_ := slot.io.owner)
+   val dbusResp = RegNext(io.dbus.valid && io.dbus.ready, false.B)

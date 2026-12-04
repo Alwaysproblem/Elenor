@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .binding_ir import ABI_PATH, TABLES_PATH, PackageError
+from .binding_ir import ABI_PATH, PackageError, kernel_registration, mode_tables
 
 # -----------------------------------------------------------------------------
 # Hardware container limits & setup-word opcodes (mirror vme_policy_store.sv)
@@ -46,7 +46,6 @@ SEED_VTLE = 1 << 2
 SEED_METHOD_BITS: dict[str, int] = {"vtzero": SEED_VTZERO, "vtmv": SEED_VTMV_TV, "tile_load": SEED_VTLE}
 
 _ABI_CACHE: dict[str, Any] | None = None
-_TABLES_CACHE: dict[str, Any] | None = None
 
 
 def _abi() -> dict[str, Any]:
@@ -57,10 +56,8 @@ def _abi() -> dict[str, Any]:
 
 
 def _sealed_tables() -> dict[str, Any]:
-  global _TABLES_CACHE
-  if _TABLES_CACHE is None:
-    _TABLES_CACHE = json.loads(TABLES_PATH.read_text())
-  return _TABLES_CACHE
+  """The sealed table set is the contract's union (C012 reference/tail + the C048 templates)."""
+  return mode_tables()
 
 
 def _limit_val(node: Any) -> Any:
@@ -309,14 +306,14 @@ def validate_mode_table_static(
   return tuple(modes), tuple(transitions), allow_interblock_vset
 
 
-def compile_vme_policy(
+def _compile_payload(
   package: Mapping[str, Any],
   *,
   custom_mode_tables: Mapping[str, Mapping[str, Any]] | None = None,
   chain_dst_masks: Mapping[int, int] | None = None,
   drain_whitelist_mask: int = DEFAULT_DRAIN_WHITELIST,
 ) -> VmePolicyPayload:
-  """Compile a verified `cn_package/v1` dict into a `VmePolicyPayload` for install setup.
+  """Compile a verified `cn_package/v1` dict into its policy payload (no pin verification).
 
   Supports both the frozen C012 tables (`reference`, `tail`) and separately-sealed
   custom template tables passed via `custom_mode_tables` (never a global whitelist).
@@ -425,7 +422,7 @@ def compile_vme_policy(
     if eidx < 16:
       wait_event_mask |= 1 << eidx
 
-  return VmePolicyPayload(
+  payload = VmePolicyPayload(
     is_vme=True,
     mode_table_name=mode_table_name,
     allow_interblock_vset=allow_interblock_vset,
@@ -436,6 +433,45 @@ def compile_vme_policy(
     wait_event_mask=wait_event_mask & 0xFFFF,
     seed_method_mask=seed_mask,
   )
+  return payload
+
+
+def compile_vme_policy(
+  package: Mapping[str, Any],
+  *,
+  custom_mode_tables: Mapping[str, Mapping[str, Any]] | None = None,
+  chain_dst_masks: Mapping[int, int] | None = None,
+  drain_whitelist_mask: int = DEFAULT_DRAIN_WHITELIST,
+) -> VmePolicyPayload:
+  """The production entry: compile the payload, then require the sealed policy pin to match it.
+
+  binding_manifest.vme.policy_pin (C048 reopen): a vme_frame kernel's package identity binds the
+  ACTUAL policy content; the pinned stream must be the stream these sealed inputs compile to.
+  """
+  payload = _compile_payload(
+    package,
+    custom_mode_tables=custom_mode_tables,
+    chain_dst_masks=chain_dst_masks,
+    drain_whitelist_mask=drain_whitelist_mask,
+  )
+  entry = package["binding_manifest"]["kernels"][0]
+  registration = kernel_registration(str(entry.get("kernel_id", "")))
+  if (registration or {}).get("launch_rule") == "vme_frame":
+    pin = entry.get("policy_pin")
+    if not isinstance(pin, dict) or pin.get("policy_sha256") != payload.policy_sha256():
+      raise PackageError(
+        "POLICY_PIN_MISMATCH",
+        "$.binding_manifest.kernels[0].policy_pin.policy_sha256",
+        "the pinned policy is not the policy these sealed inputs compile to",
+      )
+  return payload
+
+
+def policy_payload_for(package: Mapping[str, Any]) -> VmePolicyPayload:
+  """The ONE payload compiler the build and the C014 consumer call: it derives the payload from
+  the package's real kernel entry and accepts NO registry override; pin verification is the
+  production ``compile_vme_policy``'s step, which returns this same payload once the pin matches."""
+  return _compile_payload(package)
 
 
 def decode_policy_words(words: Sequence[int]) -> dict[str, Any]:

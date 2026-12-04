@@ -47,9 +47,7 @@ def selftest_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
   return om.run_scalar_selftest(work_dir=work)
 
 
-def test_committed_capability_and_coverage_match_fresh_generation(
-  selftest_run: dict[str, Any],
-) -> None:
+def test_committed_capability_and_coverage_match_fresh_generation(selftest_run: dict[str, Any]) -> None:
   cap, cov = om.build_capability_and_coverage(selftest_run)
   assert om.CAPABILITY_PATH.is_file() and om.COVERAGE_PATH.is_file()
   assert om.CAPABILITY_PATH.read_text() == om.canonical_json(cap)
@@ -70,12 +68,27 @@ def test_committed_capability_and_coverage_match_fresh_generation(
 
   # All G3 C047 classes are now READY with zero NONE mandatory classes.
   c047 = [c for c in cap["classes"] if c.get("owner") == "C047"]
-  assert len(c047) == len(om.G3_C047_CLASSES)
+  assert {c["class_id"] for c in c047} == {
+    c["class_id"] for c in om.G3_C047_CLASSES if c["owner"] == "C047"
+  }
   for cls in c047:
     assert cls["status"] == "READY"
     assert cls["oracle_kind"] in ("BIT_ORACLE", "BOTH")
     assert cls["g2_blocking"] is False
     assert cls["g3_blocking"] is False
+  io = {c["class_id"]: c for c in cap["classes"] if c.get("owner") == "C049"}
+  assert io["rvv.vsetivli_config"]["oracle_kind"] == "ISA_REF"
+  assert io["rvv.vsetivli_config"]["evidence_bits"] == [
+    "0x00000008",
+    "0x000000c8",
+    "0x00000004",
+    "0x000000d0",
+    "0x00000005",
+    "0x000000d1",
+  ]
+  assert io["rvv.unit_stride_memory"]["oracle_kind"] == "BOTH"
+  assert io["rvv.unit_stride_memory"]["evidence_bits"][4:6] == ["0xcccc1234", "0xeeee9abc"]
+
 
 def test_g2_mandatory_none_class_is_flagged_blocked_insufficient_evidence(
   selftest_run: dict[str, Any], tmp_path: Path
@@ -159,16 +172,12 @@ def test_fp32_rounding_and_flags_pinpoint_corrupted_rules() -> None:
   half_ulp = 0x33800000
   plus_tiny = 0x33800001  # slightly above half ULP
   assert bs.fadd_s(one, half_ulp, insn_rm=bs.FRM_RNE) == bs.Fp32Result(0x3F800000, bs.FLAG_NX, 1)
-  assert bs.fadd_s(0x3F800001, half_ulp, insn_rm=bs.FRM_RNE) == bs.Fp32Result(
-    0x3F800002, bs.FLAG_NX, 1
-  )
+  assert bs.fadd_s(0x3F800001, half_ulp, insn_rm=bs.FRM_RNE) == bs.Fp32Result(0x3F800002, bs.FLAG_NX, 1)
   assert bs.fadd_s(one, plus_tiny, insn_rm=bs.FRM_RNE) == bs.Fp32Result(0x3F800001, bs.FLAG_NX, 1)
   assert bs.fadd_s(one, half_ulp, insn_rm=bs.FRM_RMM) == bs.Fp32Result(0x3F800001, bs.FLAG_NX, 1)
   assert bs.fadd_s(one, half_ulp, insn_rm=bs.FRM_RUP) == bs.Fp32Result(0x3F800001, bs.FLAG_NX, 1)
   assert bs.fadd_s(one, half_ulp, insn_rm=bs.FRM_RTZ) == bs.Fp32Result(0x3F800000, bs.FLAG_NX, 1)
-  assert bs.fadd_s(0xBF800000, 0xB3800001, insn_rm=bs.FRM_RDN) == bs.Fp32Result(
-    0xBF800001, bs.FLAG_NX, 1
-  )
+  assert bs.fadd_s(0xBF800000, 0xB3800001, insn_rm=bs.FRM_RDN) == bs.Fp32Result(0xBF800001, bs.FLAG_NX, 1)
 
   # Subnormal tininess-after-rounding boundary: value rounds up to min normal 0x00800000 -> NX=1, UF=0.
   almost_min_norm = 0x007FFFFF
@@ -244,9 +253,7 @@ def test_nexus_extend_verifies_seal_and_enforces_c012_declaration_fsm(tmp_path: 
   ad.check_task_exit_clean()
 
 
-def test_oracle_check_runs_real_spike_and_pinpoints_single_bit_corruptions(
-  tmp_path: Path,
-) -> None:
+def test_oracle_check_runs_real_spike_and_pinpoints_single_bit_corruptions(tmp_path: Path) -> None:
   elf = om.build_asm_elf(
     om.SELFTEST_DIR / "scalar_core_selftest.S",
     om.SELFTEST_DIR / "scalar_selftest.ld",
@@ -327,8 +334,5 @@ def test_oracle_check_runs_real_spike_and_pinpoints_single_bit_corruptions(
   dut_mini["retirement_buffer_mode"] = "mini"
   diffs_mini = om.compare_retire_and_memory(oracle_trace=ref_trace, dut_trace=dut_mini)
   assert diffs_mini == [
-    {
-      "kind": "RETIREMENT_BUFFER_MODE",
-      "detail": "requires full RetirementBuffer, got 'mini'",
-    }
+    {"kind": "RETIREMENT_BUFFER_MODE", "detail": "requires full RetirementBuffer, got 'mini'"}
   ]

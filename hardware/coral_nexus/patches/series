@@ -26,3 +26,10 @@ coralnpu:w3/0202-rvv-cfg-flags-lsu-cancel.patch
 coralnpu:w3/0301-vme-region-lease.patch
 coralnpu:w3/0302-vme-policy-store.patch
 coralnpu:w3/0401-vme-bf16-gate-drain.patch
+coralnpu:w3/0405-settle-pc-export.patch
+coralnpu:w4/0403-lsu-raw-fault.patch
+coralnpu:w4/0501-vec-dbus-owner.patch
+coralnpu:w2/0507-dbus-owner-export.patch
+coralnpu:w3/0407-c048-rvv-interface.patch
+coralnpu:w2/0408-c048-scalar-interface.patch
+coralnpu:w3/0409-c048-rvv-store-retire.patch

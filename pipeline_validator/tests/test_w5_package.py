@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from pipeline_validator.package import (
 REPO = Path(__file__).resolve().parents[2]
 H = REPO / "hardware/coral_nexus"
 EXAMPLE = H / "kernels/bindings/examples/k_vme_bf16_acc.package.json"
+EXAMPLE_SCALAR = H / "kernels/bindings/examples/k_scalar_add7.package.json"
 BINDING = H / "kernels/bindings/selftest_roundtrip.yaml"
 CONFIG = H / "configs/cs1_c2.yaml"
 TOOLCHAIN = REPO / "out/coral_nexus/cache/toolchain/extracted/toolchain_coralnpu_v2/bin"
@@ -356,6 +358,19 @@ def test_negative_types_are_strict(good: dict[str, Any]) -> None:
   rejects(resealed(broken), "KERNEL_VERSION_MISMATCH", "kernel_version")
 
 
+@pytest.mark.parametrize("omit,code", [(True, "MISSING_FIELD"), (False, "UNREGISTERED_KERNEL")])
+def test_loader_rejects_missing_or_non_string_kernel_id(
+  good: dict[str, Any], compiled_text: str, omit: bool, code: str
+) -> None:
+  if omit:
+    del kernel(good)["kernel_id"]
+  else:
+    kernel(good)["kernel_id"] = []
+  with pytest.raises(PackageError) as caught:
+    load_text(json.dumps(resealed(good)), compiled_text=compiled_text, **TARGET())
+  assert (caught.value.code, caught.value.field) == (code, "$.binding_manifest.kernels[0].kernel_id")
+
+
 def test_negative_unregistered_kernel_and_events(good: dict[str, Any]) -> None:
   broken = copy.deepcopy(good)
   kernel(broken)["kernel_id"] = "K-NOT-REGISTERED"
@@ -462,7 +477,7 @@ def test_scalar_package_matches_the_c014_reference_consumer() -> None:
   """The scalar-class entry (K-SCALAR-ADD7) agrees with the reference consumer on every guard."""
   contract = ref.load_contract()
   good = json.loads(SCALAR_EXAMPLE.read_text())
-  k = lambda p: p["binding_manifest"]["kernels"][0]  # noqa: E731
+  k = lambda p: p["binding_manifest"]["kernels"][0]
 
   def drop_helper(name: str) -> Any:
     return lambda p: k(p).__setitem__(
@@ -842,7 +857,7 @@ def test_load_checks_pt_load_memory_not_just_manifest_spans(
   verify(package)  # Both manifests have the same disjoint declared text/data spans.
   args = {**TARGET(), "image_bytes": image}
   if extra_byte:
-    with pytest.raises(PackageError, match="PT_LOAD.*overlap") as caught:
+    with pytest.raises(PackageError, match=r"PT_LOAD.*overlap") as caught:
       load_text(encode(package), compiled_text=compiled_text, **args)
     assert caught.value.code == "IMAGE_NOT_ELF"
   else:
@@ -1058,3 +1073,427 @@ def test_the_package_command_is_registered_and_usage_errors_exit_two() -> None:
     ["bash", str(H / "scripts/cn.sh"), "package"], capture_output=True, text=True, timeout=60
   )
   assert proc.returncode == 2 and "--binding" in proc.stderr
+
+
+
+# ------------------------------------------------------------------------------------------ rvv class
+# C049 G1 reopen: the RVV class is BF16 tensor views + the scalar helper route + a canonical
+# equation (+ rope's pinned table). The authoritative equation strings are read from the contract,
+# never copied here: the test proves the sealed value must EQUAL that authority and that a drift,
+# a missing authored field, a bad table digest/shape or a foreign extra field is refused.
+_ShapeRows = list[tuple[str, list[str | int]]]
+_RVV_SHAPES: dict[str, tuple[_ShapeRows, _ShapeRows]] = {
+  "add": ([("x", ["N"]), ("b", ["N"])], [("y", ["N"])]),
+  "relu": ([("x", ["N"])], [("y", ["N"])]),
+  "pow": ([("x", ["N"])], [("y", ["N"])]),
+  "reduce_sum": ([("x", ["N"])], [("y", [1])]),
+  "rope": ([("x", ["N", 2]), ("b", ["N", 2])], [("y", ["N", 2])]),
+  "packing": ([("x", ["N", 2])], [("y", [2, "N"])]),
+}
+_RVV_KERNEL_ID = {
+  "add": "K-RVV-ADD",
+  "relu": "K-RVV-RELU",
+  "pow": "K-RVV-POW",
+  "reduce_sum": "K-RVV-REDUCE-SUM",
+  "rope": "K-RVV-ROPE",
+  "packing": "K-RVV-PACKING",
+}
+
+
+def _rvv_shapes(family: str, n: int) -> tuple[list[tuple[str, list[int]]], list[tuple[str, list[int]]]]:
+  ins, outs = _RVV_SHAPES[family]
+  scaled = lambda shape: [n if dim == "N" else dim for dim in shape]
+  return (
+    [(handle, scaled(shape)) for handle, shape in ins],
+    [(handle, scaled(shape)) for handle, shape in outs],
+  )
+
+
+def _rvv_view(handle: str, shape: list[int], side: str, index: int) -> dict[str, Any]:
+  return {
+    "handle": handle,
+    "shape": list(shape),
+    "dtype": "bf16",
+    "layout": "contiguous",
+    "permission": "r" if side == "ins" else "w",
+    "alias": None,
+    "actual_view": f"l1:{index}",
+  }
+
+
+def _rvv_helpers(count: int, base: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  prototypes = {item["name"]: item for item in base}
+  helpers: list[dict[str, Any]] = []
+  for index in range(count):
+    helpers.append({**copy.deepcopy(prototypes["mfe_submit"]), "params": {"index": index}})
+  for index in range(count):
+    helpers.append({**copy.deepcopy(prototypes["wait"]), "params": {"index": index}})
+  helpers.append({**copy.deepcopy(prototypes["signal_phase"]), "params": {"phase": 0}})
+  helpers.append({**copy.deepcopy(prototypes["signal_phase"]), "params": {"phase": 1}})
+  helpers.append({**copy.deepcopy(prototypes["task_ret"]), "params": {"code": 0}})
+  return helpers
+
+
+def rvv_package(
+  family: str = "pow",
+  n: int = 8,
+  *,
+  equation: Any = None,
+  table_source: Any = None,
+  instructions: Any = None,
+  scratch: Any = None,
+  window: int | None = None,
+) -> dict[str, Any]:
+  """A structurally sealed rvv package; `verify` needs no ELF bytes, so the image stays the
+  committed scalar example's self-consistent identity."""
+  from pipeline_validator.package import canonical_equations
+
+  package = copy.deepcopy(json.loads(EXAMPLE_SCALAR.read_text()))
+  ins_shape, outs_shape = _rvv_shapes(family, n)
+  ins = [_rvv_view(handle, shape, "ins", i) for i, (handle, shape) in enumerate(ins_shape)]
+  outs = [
+    _rvv_view(handle, shape, "outs", len(ins) + i) for i, (handle, shape) in enumerate(outs_shape)
+  ]
+  if window is not None:
+    ins[0]["window_bytes"] = window
+  descriptors: list[dict[str, Any]] = []
+  for handle, shape in ins_shape:
+    descriptors.append(
+      {
+        "index": len(descriptors),
+        "direction": "l2_to_frame",
+        "handle": handle,
+        "bytes": 2 * math.prod(shape),
+        "slot_offset": 0,
+        "frame_offset": 1024 * len(descriptors),
+      }
+    )
+  for handle, shape in outs_shape:
+    descriptors.append(
+      {
+        "index": len(descriptors),
+        "direction": "frame_to_l2",
+        "handle": handle,
+        "bytes": 2 * math.prod(shape),
+        "slot_offset": 0,
+        "frame_offset": 2048,
+      }
+    )
+  kernel = package["binding_manifest"]["kernels"][0]
+  kernel.update(
+    {
+      "kernel_id": _RVV_KERNEL_ID[family],
+      "source_node": f"rvv_{family}_0",
+      "ins": ins,
+      "outs": outs,
+      "initial": {"method": "none"},
+      "scratch": (
+        scratch
+        if scratch is not None
+        else [{"name": f"l1:{len(ins) + len(outs)}", "bytes": 32, "bound_source": "static_analysis"}]
+      ),
+      "mode_table": "none",
+      "region": {"start": False, "end": False, "chains": []},
+      "launch_descriptors": descriptors,
+      "helpers": _rvv_helpers(len(descriptors), kernel["helpers"]),
+      "equation": canonical_equations()[family] if equation is None else equation,
+      "instruction_coverage": (
+        {"table_sha256": "a" * 64, "instruction_count": 42}
+        if instructions is None
+        else instructions
+      ),
+    }
+  )
+  if family == "rope":
+    blob = bytes(range(2 * math.prod(ins_shape[1][1])))
+    kernel["table_source"] = (
+      {
+        "format": "bf16_le_interleaved_cos_sin",
+        "origin": "test:rvv_kernel_scenarios",
+        "bytes_hex": blob.hex(),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+      }
+      if table_source is None
+      else table_source
+    )
+  package["resource_manifest"]["scratch_bytes"] = sum(row["bytes"] for row in kernel["scratch"])
+  return resealed(package)
+
+
+def test_rvv_the_six_canonical_equations_seal_and_any_drift_is_refused() -> None:
+  from pipeline_validator.package import canonical_equations
+
+  equations = canonical_equations()
+  assert sorted(equations) == ["add", "packing", "pow", "reduce_sum", "relu", "rope"]
+  for family in _RVV_SHAPES:
+    for n in (8, 5):
+      good = rvv_package(family, n)
+      verify(good)
+      assert kernel(good)["equation"] == equations[family]
+      # one equation string serves full and _tail alike: shapes live in the views, not the string
+      bad = rvv_package(family, n, equation=equations[family] + " ")
+      rejects(bad, "EQUATION_MISMATCH", ".equation")
+
+
+def test_rvv_missing_authored_field_names_the_field_before_any_canonical_check() -> None:
+  bad = rvv_package("pow", equation="not canonical at all")
+  del kernel(bad)["instruction_coverage"]
+  rejects(resealed(bad), "MISSING_FIELD", ".instruction_coverage")
+  bad = rvv_package("pow", equation="not canonical at all")
+  del kernel(bad)["equation"]
+  rejects(resealed(bad), "MISSING_FIELD", ".equation")
+  bad = rvv_package("rope")
+  del kernel(bad)["table_source"]
+  rejects(resealed(bad), "MISSING_FIELD", ".table_source")
+
+
+def test_rvv_table_source_is_digest_shape_and_format_bound() -> None:
+  good = rvv_package("rope")
+  verify(good)
+  blob = bytes(range(2 * math.prod([8, 2])))
+  source = kernel(good)["table_source"]
+  assert source["sha256"] == hashlib.sha256(blob).hexdigest()
+  bad = rvv_package("rope", table_source={**source, "sha256": hashlib.sha256(b"x").hexdigest()})
+  rejects(bad, "TABLE_SOURCE_DIGEST", ".table_source.sha256")
+  half = blob[:20]
+  bad = rvv_package(
+    "rope", table_source={**source, "bytes_hex": half.hex(), "sha256": hashlib.sha256(half).hexdigest()}
+  )
+  rejects(bad, "TABLE_SOURCE_SHAPE", ".table_source.bytes_hex")
+  bad = rvv_package("rope", table_source={**source, "bytes_hex": blob.hex().upper()})
+  rejects(bad, "TABLE_SOURCE_HEX", ".table_source.bytes_hex")
+  bad = rvv_package("rope", table_source={**source, "format": "f32"})
+  rejects(bad, "TABLE_SOURCE_FORMAT", ".table_source.format")
+  # the tail table is its own first-rows prefix with its own digest and byte count
+  tail = rvv_package("rope", 5)
+  verify(tail)
+  assert len(bytes.fromhex(kernel(tail)["table_source"]["bytes_hex"])) == 20
+  # table_source is rope-only: it is an undeclared entry field on every other family.
+  bad = rvv_package("pow")
+  kernel(bad)["table_source"] = copy.deepcopy(source)
+  rejects(resealed(bad), "UNKNOWN_FIELD", ".table_source")
+
+
+def test_rvv_signature_window_and_foreign_pin_rules() -> None:
+  good = rvv_package("pow")
+  verify(good)
+  bad = rvv_package("pow")
+  kernel(bad)["ins"][0]["handle"] = "b"
+  rejects(resealed(bad), "RVV_SIGNATURE_MISMATCH", ".ins")
+  bad = rvv_package("pow")
+  kernel(bad)["outs"][0]["actual_view"] = "l1:0"
+  rejects(resealed(bad), "RVV_SIGNATURE_MISMATCH", ".actual_view")
+  # window_bytes pins the window explicitly and must equal the logical extent (no pads in a package)
+  verify(rvv_package("pow", 5, window=10))
+  rejects(rvv_package("pow", 5, window=16), "RVV_SIGNATURE_MISMATCH", ".window_bytes")
+  # a tail load cannot pretend to move more than its logical window
+  bad = rvv_package("pow", 5)
+  kernel(bad)["launch_descriptors"][0]["bytes"] = 16
+  rejects(resealed(bad), "BAD_DESCRIPTOR", ".slot_offset")
+  # vme pins are forbidden on an rvv entry: they are not in its allowed field set
+  for pin in ("policy_pin", "slot_pin", "native_entry"):
+    bad = rvv_package("pow")
+    kernel(bad)[pin] = {}
+    rejects(resealed(bad), "UNKNOWN_FIELD", f".{pin}")
+  # ... and the rvv extras are forbidden on a scalar entry
+  scalar = copy.deepcopy(json.loads(EXAMPLE_SCALAR.read_text()))
+  scalar["binding_manifest"]["kernels"][0]["equation"] = "Y[i] = narrow_rne(X[i] * X[i])"
+  rejects(resealed(scalar), "UNKNOWN_FIELD", ".equation")
+
+
+def test_rvv_instruction_coverage_pin_is_structural() -> None:
+  rejects(
+    rvv_package("pow", instructions={"table_sha256": "A" * 64, "instruction_count": 1}),
+    "BAD_HASH",
+    ".table_sha256",
+  )
+  rejects(
+    rvv_package("pow", instructions={"table_sha256": "a" * 64, "instruction_count": 0}),
+    "WRONG_TYPE",
+    ".instruction_count",
+  )
+  rejects(
+    rvv_package("pow", instructions={"table_sha256": "a" * 64}),
+    "MISSING_FIELD",
+    ".instruction_count",
+  )
+
+
+def test_rvv_matches_the_c014_reference_consumer() -> None:
+  contract = ref.load_contract()
+  accepted = [rvv_package(family, n) for family in _RVV_SHAPES for n in (8, 5)]
+  for package in accepted:
+    verify(package)
+    ref.validate_package(package, contract)
+  source = kernel(rvv_package("rope"))["table_source"]
+  refused: list[tuple[dict[str, Any], str]] = [
+    (rvv_package("pow", equation="Y[i] = X[i] * X[i]"), "EQUATION_MISMATCH"),
+    (rvv_package("rope", table_source={**source, "sha256": "b" * 64}), "TABLE_SOURCE_DIGEST"),
+    (rvv_package("pow", 5, window=16), "RVV_SIGNATURE_MISMATCH"),
+  ]
+  for package, want in refused:
+    with pytest.raises(PackageError) as mine:
+      verify(package)
+    with pytest.raises(ref.PackageError) as theirs:
+      ref.validate_package(package, contract)
+    assert mine.value.code == theirs.value.code == want, (mine.value.code, theirs.value.code)
+
+
+def test_rvv_coverage_projection_is_acyclic() -> None:
+  """The pinned digest covers {schema, classes} only: a regenerated provenance block (which can
+  mention current seals) never changes the coverage authority a package pins."""
+  from pipeline_validator.package import coverage_table_projection
+
+  table = json.loads((H / "verification/oracle/oracle_capability.json").read_text())
+  base = coverage_table_projection(table)
+  moved = {**table, "pinned_sources": {"sealed_contracts": {"x": "c" * 64}}, "summary": {"y": 1}}
+  assert coverage_table_projection(moved) == base
+  changed = {**table, "classes": table["classes"][1:]}
+  assert coverage_table_projection(changed) != base
+
+
+# ------------------------------------------------------------------------------------- rvv launch
+def _rvv_task(*, scratch_offset: int = 192, scratch_bytes: int = 32, swap: bool = False):
+  """A hand-built, REAL execution-IR task for an add-like rvv entry: x,b[8] -> y[8], l1:0..2
+  operands and one Arena scratch buffer, with the direct MFE moves the control plane derives."""
+  from pipeline_validator.execution_ir import (
+    ExecEngineDesc,
+    ExecMemoryView,
+    ExecTileFormal,
+    ExecTileGroupTask,
+    ExecTileInst,
+    ExecTileOp,
+    ExecTileProgram,
+    ExecTileRoleBinding,
+    ExecTransfer,
+  )
+  from pipeline_validator.profiles import ArenaLayout, BufferLayout
+
+  def view(space: str, base: str, dims: tuple[int, ...]) -> ExecMemoryView:
+    return ExecMemoryView(space, base, dims, dims, (0,) * len(dims), (1,) * len(dims), "bf16", 2, 16)
+
+  formals = (
+    ExecTileFormal("task", (), ""),
+    ExecTileFormal("l2", (8,), "bf16"),
+    ExecTileFormal("l2", (8,), "bf16"),
+    ExecTileFormal("l2", (8,), "bf16"),
+  )
+  frames = (
+    ("l1:0", 0, 16),
+    ("l1:1", 64, 16),
+    ("l1:2", 128, 16),
+    ("l1:3", scratch_offset, scratch_bytes),
+  )
+  layouts = tuple(
+    BufferLayout(buffer_id, logical, index, offset, 64, 1)
+    for index, (buffer_id, offset, logical) in enumerate(frames)
+  )
+  layout = ArenaLayout(
+    alignment=64,
+    stripe_bytes=64,
+    reserved_bytes=512,
+    per_bank_bytes=(512,),
+    buffer_layouts=layouts,
+    layout_hash="",
+  )
+  descriptors: dict[str, ExecEngineDesc] = {}
+  insts = []
+  order = [("x", "formal:1", "l1:0"), ("b", "formal:2", "l1:1"), ("y", "formal:3", "l1:2")]
+  for index, (handle, formal, local) in enumerate(order):
+    descriptors[f"d{index}"] = ExecEngineDesc(
+      name=f"d{index}",
+      kind="mfe",
+      op="load" if handle != "y" else "store",
+      params={},
+      transfer=ExecTransfer(
+        src=view("l2", formal, (8,)) if handle != "y" else view("l1", local, (8,)),
+        dst=view("l1", local, (8,)) if handle != "y" else view("l2", formal, (8,)),
+        bytes=16,
+      ),
+    )
+    insts.append(
+      ExecTileInst(
+        op=ExecTileOp.LAUNCH_MFE,
+        dst=None,
+        args=(f"d{3 - index if swap else index}",),
+        label=None,
+        comment="",
+        source_ref=None,
+        instruction_id=f"i{index}",
+      )
+    )
+  tile = ExecTileProgram(
+    name="rvv_add",
+    insts=tuple(insts),
+    descriptors=descriptors,
+    labels={},
+    program_id=1,
+    version=1,
+    program_hash=1,
+    formals=formals,
+    l1_buffers=(),
+    resource_contract=None,
+    layout=layout,
+    text_bytes=0,
+  )
+  role = ExecTileRoleBinding(
+    role_id=0,
+    tile_mask=1,
+    tile_program=tile,
+    in_stream=None,
+    out_stream=None,
+    context_id=0,
+    task_domain=None,
+    actuals=("x", "b", "y"),
+    global_actuals=(),
+    read_actuals=("x", "b"),
+    write_actuals=("y",),
+  )
+  task = ExecTileGroupTask(
+    name="rvv_add_0",
+    actions=(),
+    streams=(),
+    role_bindings={0: role},
+    completion_event="rvv_add_0.done",
+    global_inputs=(),
+    l2_buffers=(),
+    resource_contract=None,
+    layout=None,
+    binding_id="rvv_add_0",
+    event_uses={},
+    shared_inputs=(),
+  )
+  from pipeline_validator.execution_ir import launch_descriptors
+
+  return task, launch_descriptors(role)
+
+
+def test_rvv_launch_table_scratch_and_descriptor_equality_are_control_plane_bound() -> None:
+  from pipeline_validator.package.seal import _check_rvv_launch
+
+  task, observed = _rvv_task()
+  entry = kernel(rvv_package("add"))
+  entry["launch_descriptors"] = [dict(row) for row in observed]
+  entry["scratch"] = [{"name": "l1:3", "bytes": 32, "bound_source": "static_analysis"}]
+  _check_rvv_launch(entry, task)  # exact table, scratch after the operands at a stripe round
+  # a re-ordered descriptor table is not the control plane's own move order
+  swapped = copy.deepcopy(entry)
+  swapped["launch_descriptors"][0], swapped["launch_descriptors"][1] = (
+    swapped["launch_descriptors"][1],
+    swapped["launch_descriptors"][0],
+  )
+  with pytest.raises(PackageError) as caught:
+    _check_rvv_launch(swapped, task)
+  assert caught.value.code == "RVV_LAUNCH_MISMATCH"
+  # scratch must sit CONTIGUOUSLY after the operand Frame range
+  gapped = copy.deepcopy(entry)
+  gapped["scratch"] = [{"name": "l1:3", "bytes": 32, "bound_source": "static_analysis"}]
+  task_gap, observed_gap = _rvv_task(scratch_offset=256)
+  gapped["launch_descriptors"] = [dict(row) for row in observed_gap]
+  with pytest.raises(PackageError) as caught:
+    _check_rvv_launch(gapped, task_gap)
+  assert caught.value.code == "RVV_VIEWS_MISMATCH"
+  # the image cannot attach a different descriptor table than the one it moves
+  with pytest.raises(PackageError) as caught:
+    _check_rvv_launch({**entry, "launch_descriptors": observed[:2]}, task)
+  assert caught.value.code == "RVV_LAUNCH_MISMATCH"

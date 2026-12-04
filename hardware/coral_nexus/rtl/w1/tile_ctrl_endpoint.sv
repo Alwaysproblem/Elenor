@@ -1525,7 +1525,14 @@ module tile_ctrl_endpoint
       assign place_bank_bytes_o[(c*BANKS + b)*BYTE_AW +: BYTE_AW] = lg_dbg_cres_size[(c*BANKS + b)*BYTE_AW +: BYTE_AW];
     end
     for (genvar k = 0; k < DESC_SLOTS; k++) begin : desc
-      assign launch_desc_flat_o[(c*DESC_SLOTS + k)*DESC_W +: DESC_W] = ld_rec[c][k];
+      // C049: the export is the Task's DENSE table of exactly ld_count[c]
+      // records. Slots beyond the current count are masked to zero even if a
+      // previous Task on the same slot left ld_rec bytes there (the HOLD
+      // reply path clears the count, not every record), so a 3->2 same-slot
+      // reuse can never export a stale third record to the launch capture,
+      // its binding install or its event allocation.
+      assign launch_desc_flat_o[(c*DESC_SLOTS + k)*DESC_W +: DESC_W] =
+        (k < int'(ld_count[c])) ? ld_rec[c][k] : '0;
     end
   end
   always_comb begin : program_view

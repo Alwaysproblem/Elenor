@@ -27,7 +27,7 @@ from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package.binding_ir import PackageError
 from ..package.vme_policy import decode_policy_words
-from .abi import TrustedProgramSetup
+from .abi import TrustedProgramSetup, VmeSetup
 from .tile_port import BoundaryMessage
 
 CHUNK_BYTES = 64
@@ -50,6 +50,9 @@ class ProgramImage:
   program_epoch: int
   text: bytes
   vme_policy_words: tuple[int, ...] = ()
+  # Sealed text-relative asm-block intervals from binding_manifest.kernel.native_entry.
+  # The install projects these; a caller may never substitute its own ranges.
+  asm_ranges: tuple[tuple[int, int], ...] = ()
 
   def __post_init__(self) -> None:
     for name, val in (("program_id", self.program_id), ("version", self.version)):
@@ -69,6 +72,22 @@ class ProgramImage:
       type(w) is int for w in self.vme_policy_words
     ):
       raise TypeError("ProgramImage.vme_policy_words must be a tuple of ints")
+    if isinstance(self.asm_ranges, memoryview):
+      object.__setattr__(self, "asm_ranges", tuple(tuple(r) for r in self.asm_ranges))
+    if not isinstance(self.asm_ranges, tuple):
+      raise TypeError("ProgramImage.asm_ranges must be a tuple of (begin, end) pairs")
+    prev_end = 0
+    for interval in self.asm_ranges:
+      if not isinstance(interval, tuple) or len(interval) != 2:
+        raise ValueError("each asm range must be a (begin, end) tuple")
+      begin, end = interval
+      if type(begin) is not int or type(end) is not int or begin < 0 or begin >= end:
+        raise ValueError(f"invalid asm range {interval!r}")
+      if begin % 4 or end % 4:
+        raise ValueError("asm ranges must be 4-byte aligned (instruction boundaries)")
+      if end > len(self.text) or begin < prev_end:
+        raise ValueError("asm ranges must be ordered, non-overlapping and inside the image text")
+      prev_end = end
 
 
 @dataclass(frozen=True)
@@ -91,6 +110,7 @@ class TrustedVmeProgramSetup:
   text_sha256: bytes
   entry_pc: int
   vme_policy_words: tuple[int, ...]
+  asm_ranges: tuple[tuple[int, int], ...] = ()
 
   def __post_init__(self) -> None:
     _ = self.to_c039_setup()
@@ -102,6 +122,25 @@ class TrustedVmeProgramSetup:
       _ = decode_policy_words(self.vme_policy_words)
     except (PackageError, ValueError) as exc:
       raise ValueError(f"malformed vme_policy_words: {exc}") from exc
+    # `()` is accepted only so the legacy C045 unit adapter can still be constructed; the
+    # native oneTile path requires a real sealed range table (to_native_setup fails closed).
+    if isinstance(self.asm_ranges, memoryview):
+      object.__setattr__(self, "asm_ranges", tuple(tuple(r) for r in self.asm_ranges))
+    if not isinstance(self.asm_ranges, tuple):
+      raise TypeError("TrustedVmeProgramSetup.asm_ranges must be a tuple of (begin, end) pairs")
+    prev_end = 0
+    for interval in self.asm_ranges:
+      if not isinstance(interval, tuple) or len(interval) != 2:
+        raise ValueError("each asm range must be a (begin, end) tuple")
+      begin, end = interval
+      if type(begin) is not int or type(end) is not int or begin < 0 or begin >= end:
+        raise ValueError(f"invalid asm range {interval!r}")
+      if begin % 4 or end % 4:
+        raise ValueError("asm ranges must be 4-byte aligned (instruction boundaries)")
+      if end > self.text_bytes or begin < prev_end:
+        raise ValueError("asm ranges must be ordered, non-overlapping and inside the program text")
+      prev_end = end
+
   @property
   def is_vme(self) -> bool:
     return bool(decode_policy_words(self.vme_policy_words)["is_vme"])
@@ -125,6 +164,30 @@ class TrustedVmeProgramSetup:
       entry_pc=self.entry_pc,
     )
 
+  def to_native_setup(self) -> VmeSetup:
+    """Export the independent CN_VME_NATIVE carrier pair bound to the same v2 identity.
+
+    A native oneTile launch must carry the sealed asm-block interval table; an empty table is
+    not "no ranges", it is an unproven template and is refused before the Tile is touched.
+    """
+    if not self.asm_ranges:
+      raise ValueError(
+        "VME_RANGE_INVALID: CN_VME_NATIVE requires a non-empty sealed asm_ranges table"
+      )
+    return VmeSetup(
+      program_id=self.program_id,
+      version=self.version,
+      package_hash=self.package_hash,
+      program_epoch=self.program_epoch,
+      slot_address=self.slot_address,
+      text_base=self.text_base,
+      text_bytes=self.text_bytes,
+      text_sha256=self.text_sha256,
+      entry_pc=self.entry_pc,
+      policy_words=self.vme_policy_words,
+      asm_ranges=self.asm_ranges,
+    )
+
   def to_adapter_payload(self) -> dict[str, Any]:
     """Serialize the identity-bound C039 setup + C045 policy stream for `vme_program_policy_adapter`."""
     return {
@@ -140,6 +203,7 @@ class TrustedVmeProgramSetup:
       "is_vme": self.is_vme,
       "policy_sha256": self.policy_sha256,
       "vme_policy_words": self.vme_policy_words,
+      "asm_ranges": self.asm_ranges,
     }
 
 
@@ -389,6 +453,7 @@ class ProgramService:
         text_sha256=hashlib.sha256(image.text).digest(),
         entry_pc=entry,
         vme_policy_words=image.vme_policy_words,
+        asm_ranges=image.asm_ranges,
       )
     except ValueError as exc:
       self.stats["rejects"] += 1
