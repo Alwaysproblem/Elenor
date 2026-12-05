@@ -10,6 +10,14 @@
 4. [C045 RTL adapter](../../../hardware/coral_nexus/rtl/vme/vme_program_policy_adapter.sv) 要求真实的 `policy_load_valid_i/ready_o/word_i` 和相同安装身份。unit bench 可以驱动这些端口；它不证明生产 oneTile 能驱动。C ABI v2 的退休记录也只有一个 `fflags` 字段，不能把它同时充作 RVV 与 VME 两个独立账本。
 5. [C046 的 VME 账本](../../../hardware/coral_nexus/patches/w3/0401-vme-bf16-gate-drain.patch) 从 `cn_zvt_flags_valid_o` 和带 owner 的 delta 累计 OF/NV，按 Context reset 清零；它不是 v2 `CN_REC_RETIRE` 内的 `fflags`。单纯增加退休记录采样频率不能补这个缺口。
 
+## 启动门的信任边界
+
+`CN_VME_NATIVE` 表示库有执行能力，不表示所有 Task 都是 VME。对生产 Loader 验证的 VME 包，`bp_vme_attach` 在首个 tick 前，把策略和区间表绑定到 `bp_begin` 的一条确定 setup。**需要两张表**来自这次 attach 的身份；**两张表已经可用**来自 DUT 对相同驻留身份的实际激活。两者不可用同一个 `slot_is_vme` 位代替：若用「策略已激活」来决定「是否需要策略」，缺策略的情形恰好会绕过检查。同库的标量和普通 RVV 包仍走 v2 setup，不要求 VME 表。
+
+边界：裸 `CnProgramSetup` 没有 kernel class。若调用者只给 v2 字段、从未声明 VME attach，RTL 不能单凭哈希或 descriptor 数判断包应属于 VME。生产 Loader 已拒绝把 VME 包交给标量 launch 路径；这不等于裸 ABI 客户端也有同样保证。若要求在该边界外仍能在取第一条指令前拒绝，须独立评审带可信 class 的安装身份；不能复用保留位或把所有未 attach 的包判错。
+
+oneTile 对照（`out/coral_nexus/risk-review-8rICO6/attach-{full,truncated}/observation.json`）：同一份 `matmul_kblock` 的 text 安装均已 ACK，6 个 range beat 均到齐。完整 policy 的 21 字均握手后，实测一次 entry、408 条退休、HBM 输出正确；省去末尾 COMMIT 时，20 字已握手但 `policy_active=0`，至 Group cycle 5232 仍为零 entry、零退休。后者是**禁止执行、等待激活**，预算耗尽为 `INCOMPLETE_TIMEOUT`，不是受控 fault，也不是成功终态。单元覆盖还要求迟到的合法表可以解除等待，且等待不阻塞另一 Context 的非 VME Task。
+
 ## v9 的停线条件（历史基线）
 
 - 包层可登记 kernel 与自有表、检查 launch、校验 ELF 与资源。它只证明包是否合法；oneTile 运行时不得落回 `reference` 表，不得用编译期常量或测试文件驱动 DUT。

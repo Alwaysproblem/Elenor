@@ -26,6 +26,11 @@
 //   V9  (C2) cancel of a pending ctx0 store while the bank port is held: the
 //       cancelled store has no side effect, ctx0 drains, and ctx1's exact
 //       store/load are unaffected.
+//   V10 a gate close after the first bank compound of an accepted 32B
+//       multi-compound vector store (16-piece mask -> 4 compounds) must not
+//       strand it: the remaining compounds drain under the closed gate and
+//       the store stays byte-exact (C013: the gate never blocks completion
+//       of an accepted external write).
 //
 // Prints C048_PASS tb_vec_dbus_bridge only when every check passed.
 `timescale 1ns/1ps
@@ -472,6 +477,7 @@ module tb_vec_dbus_bridge
   logic [31:0] sd;
   logic [1:0] sf;
   int lat_plain, lat_hold, lat_cancel;
+  int n, m;
 
   initial begin
     clk = 1'b0;
@@ -701,6 +707,72 @@ module tb_vec_dbus_bridge
       row_b = ramp(8'h77);
       for (int b = 0; b < 32; b++) check_byte(got, b, row_b[8*b +: 8],
                                               "V9 peer context intact");
+    end
+
+    // ---------------------------------------------------------------- V10
+    // Gate close after the first bank compound of an accepted 32B
+    // multi-compound vector store. 16 single-byte pieces over two 16-byte
+    // stripes -> 4 bank compounds; the close lands while compound 1 owns the
+    // bank. The remaining compounds are the completion of an accepted
+    // external write, so they must drain while the gate stays closed.
+    while (!br_drain[0]) @(negedge clk);
+    cfg_install(0, 16'd1, 16, 2, "V10 ctx0 stripe16");
+    row_a = ramp(8'h40);
+    row_b = ramp(8'h90);
+    vec_beat(0, 16'd1, 32'd33, 1'b1, 32'h0001_0180, 32'hFFFF_FFFF,
+             row_a, got, lat_plain);
+    @(negedge clk);
+    vdbus_valid = 1'b1;
+    vdbus_write = 1'b1;
+    vdbus_pc = 32'h0000_2000;
+    vdbus_addr = 32'h0001_0180;
+    vdbus_size = 6'd32;
+    vdbus_wmask = 32'h5555_5555;
+    vdbus_wdata = row_b;
+    vdbus_owner.ctx_slot = 32'd0;
+    vdbus_owner.ctx_generation = 16'd1;
+    vdbus_owner.owner_op_seq = 32'd34;
+    vdbus_owner.subop_id = 8'd0;
+    // Bounded wait for the first compound to be accepted by the bank.
+    n = 0;
+    while (bank_busy_o == '0 && n < 200) begin
+      @(negedge clk);
+      n = n + 1;
+    end
+    checks = checks + 1;
+    if (bank_busy_o == '0) begin
+      errors = errors + 1;
+      $error("C048_ASSERT tb_vec_dbus_bridge V10 first compound never reached the bank");
+    end
+    issue_enable_i = 1'b0;
+    n = 0;
+    while (!vdbus_ready && n < 400) begin
+      @(negedge clk);
+      n = n + 1;
+    end
+    checks = checks + 1;
+    if (!vdbus_ready) begin
+      errors = errors + 1;
+      $error("C048_ASSERT tb_vec_dbus_bridge V10 accepted store stranded under the closed gate");
+    end
+    // The engine and the bridge must be idle while the gate is still closed.
+    m = 0;
+    while ((vec_busy_o[0] || !br_drain[0]) && m < 40) begin
+      @(negedge clk);
+      m = m + 1;
+    end
+    check_bit(vec_busy_o[0], 1'b0, "V10 vec engine drained under the closed gate");
+    check_bit(br_drain[0], 1'b1, "V10 bridge drained under the closed gate");
+    // Restore the gate; only a defective (stranded) request waits for this.
+    issue_enable_i = 1'b1;
+    while (!vdbus_ready) @(negedge clk);
+    @(negedge clk);
+    vdbus_valid = 1'b0;
+    vec_beat(0, 16'd1, 32'd35, 1'b0, 32'h0001_0180, 32'hFFFF_FFFF,
+             256'd0, got, lat_plain);
+    for (int b = 0; b < 32; b++) begin
+      if (b % 2 == 0) check_byte(got, b, row_b[8*b +: 8], "V10 even masked");
+      else check_byte(got, b, row_a[8*b +: 8], "V10 odd untouched");
     end
 
     // ---------------------------------------------------------------- end

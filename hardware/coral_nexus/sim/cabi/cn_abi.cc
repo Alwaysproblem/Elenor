@@ -445,6 +445,7 @@ struct CnSim {
   uint32_t vme_range_stream = CN_MAX_SETUPS;
   uint32_t vme_setup_count = 0;
   uint32_t vme_v2_index[CN_MAX_SETUPS]{};
+  bool setup_requires_vme[CN_MAX_SETUPS]{};
   bool vme_attached = false;
   uint64_t vme_policy_words_handshaken = 0;
   uint64_t vme_range_beats_handshaken = 0;
@@ -677,6 +678,9 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->t2g_ready = 0x1Fu;
 #if CN_HAS_NATIVE_PINS
   apply_setup_pins(sim->top, nullptr);
+#if defined(CN_VME_NATIVE)
+  sim->top->setup_vme_required_i = 0;
+#endif
 #endif
 #if !CN_TARGET_REAL
   sim->top->cfg_ready_seed = cfg->ready_seed;
@@ -844,6 +848,10 @@ int bp_tick(struct CnSim* sim) {
       top, setup_incomplete ? &sim->setups[sim->setup_cursor] : nullptr);
 #endif
 #if defined(CN_VME_NATIVE)
+  // Stable with the trusted setup beat, even before either carrier's first
+  // word. Native capability is per library; this requirement is per setup.
+  top->setup_vme_required_i =
+      setup_incomplete && sim->setup_requires_vme[sim->setup_cursor];
   // At most one policy word and one range beat per tick. A carrier is only
   // offered after the v2 trusted setup it is bound to has actually
   // handshaken, so an unbound stream can never be staged under a live slot.
@@ -1365,6 +1373,7 @@ int bp_vme_attach(struct CnSim* sim, const struct CnVmeSetup* setups,
     sim->vme_setups[i].policy_words = sim->vme_policy_words[i];
     sim->vme_setups[i].asm_ranges = sim->vme_ranges[i];
     sim->vme_v2_index[i] = v2_index[i];
+    sim->setup_requires_vme[v2_index[i]] = true;
   }
   sim->vme_setup_count = count;
   sim->vme_policy_stream = CN_MAX_SETUPS;

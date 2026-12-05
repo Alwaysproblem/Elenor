@@ -158,7 +158,12 @@ module launch_ctl
   input  logic [63:0]  setup_slot_i,
   input  logic [63:0]  setup_entry_pc_i,
   input  logic [63:0]  setup_text_base_i,   // C048: text-relative range/PC base
-
+  // C048 attach fact, riding the SAME trusted setup beat: 1 means this
+  // setup's five-tuple was authenticated as VME by the trusted extension
+  // attach (bp_vme_attach) BEFORE the first tick. Sampled into the setup
+  // mirror below like every other trusted field; a replay of the same
+  // identity with a different bit is the fail-closed mirror invariant.
+  input  logic         setup_vme_required_i,
   // ---- Core control outputs ----
   output logic [CONTEXT_COUNT-1:0]           ctx_accepted_o,       // gated: launch done
   output logic [CONTEXT_COUNT-1:0]           program_ready_o,
@@ -177,9 +182,19 @@ module launch_ctl
   output logic [CONTEXT_COUNT*16-1:0]        core_generation_flat_o, // per-context generation mirror
 
   // ---- C048 native (VME) launch identity + install gate ----
-  // Consumed only under the SAME five-tuple the policy/range streams were
-  // installed with. A VME slot without an active policy AND an active
-  // sealed-range table never launches.
+  // All native facts join on ONE resolved program slot: the install_service
+  // slot that is ready AND carries the Context's endpoint identity AND sits
+  // at the byte address the trusted setup mirror names for that identity —
+  // class/policy/range are never read from a substituted or re-addressed
+  // occupant. The Task's VME requirement is the mirror row's attach bit
+  // (setup_vme_required_i), independent of any policy word: a Task attached
+  // as VME with NO policy stream at all is still gated. A required-VME
+  // launch is HELD in LS_WAIT_INSTALL (no entry pulse, no fault, no
+  // invariant) until that same slot's policy is active AND its class is_vme
+  // AND its sealed range table is active — a legitimately late activation
+  // simply proceeds. An attached identity whose policy is ALREADY active
+  // with a non-VME class is a DEFINITE trusted-facts conflict (neither side
+  // can still change) and fails closed as a launch-setup invariant.
   input  logic                              native_mode_i,
   input  logic [PROG_SLOTS-1:0]             slot_policy_active_i,
   input  logic [PROG_SLOTS-1:0]             slot_range_active_i,
@@ -200,7 +215,11 @@ module launch_ctl
   output logic [CONTEXT_COUNT-1:0]          ctx_native_class_o,
   output logic [CONTEXT_COUNT-1:0]          ctx_slot_valid_o,
   output logic [CONTEXT_COUNT-1:0][PROG_SLOT_W-1:0] ctx_slot_o,
-  output logic [CONTEXT_COUNT-1:0]          native_gate_fault_o,
+  // per-context HELD status, not a fault: a required-VME launch attempt is
+  // waiting for its slot's policy/class/range activation. Cleared when the
+  // Context leaves or the launch is granted; a diagnostic for the reason a
+  // Task never launched — never a controlled rejection by itself.
+  output logic [CONTEXT_COUNT-1:0]          native_launch_held_o,
   // Mover hand-off: placement + every binding of this launch installed.
   output logic [CONTEXT_COUNT-1:0]          launch_setup_ready_o,
 
@@ -296,6 +315,9 @@ module launch_ctl
   logic [63:0] su_slot  [SETUP_SLOTS];
   logic [63:0] su_entry [SETUP_SLOTS];
   logic [63:0] su_base  [SETUP_SLOTS];
+  // C048 attach fact per mirrored identity (setup_vme_required_i): this
+  // Task class requirement is trusted setup data, sampled with the beat.
+  logic        su_vme_req [SETUP_SLOTS];
 
   // ==================================================================
   // per-context launch state
@@ -367,15 +389,44 @@ module launch_ctl
 
   int   lc_slot_idx [CONTEXT_COUNT];
   logic lc_native_slot [CONTEXT_COUNT];
+  logic lc_vme_required [CONTEXT_COUNT];
+  logic lc_class_conflict [CONTEXT_COUNT];
   logic lc_native_gate_ok [CONTEXT_COUNT];
   always_comb begin
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
-      lc_slot_idx[c] = setup_slot_index(c);
-      lc_native_slot[c] = (lc_slot_idx[c] < PROG_SLOTS) &&
-                          slot_is_vme_i[lc_slot_idx[c]];
-      lc_native_gate_ok[c] = !native_mode_i || (lc_slot_idx[c] >= PROG_SLOTS) ||
-                             !slot_is_vme_i[lc_slot_idx[c]] ||
-                             (slot_policy_active_i[lc_slot_idx[c]] &&
+      lc_slot_idx[c] = resolved_slot(c);
+      // the Task's VME requirement comes from the identity-joined trusted
+      // setup row, never from a policy word: attached and stream-less is a
+      // held launch, unattached and policy-less is an ordinary scalar/RVV.
+      lc_vme_required[c] = (setup_index(c) != SETUP_SLOTS) &&
+                           su_vme_req[setup_index(c)];
+      // the class every native consumer (launch mover, flags window) is
+      // qualified on: the FULL gate — trusted requirement AND the resolved
+      // identity's live policy class AND its sealed range table. A held Task
+      // never qualifies, so the mover cannot run input DMA or publish
+      // INPUT_RELEASED while a table is missing; the level rises by itself
+      // the cycle activation completes (the mover captures from S_IDLE on
+      // this level, never a latch).
+      lc_native_slot[c] = native_mode_i && lc_vme_required[c] &&
+                          (lc_slot_idx[c] < PROG_SLOTS) &&
+                          slot_policy_active_i[lc_slot_idx[c]] &&
+                          slot_is_vme_i[lc_slot_idx[c]] &&
+                          slot_range_active_i[lc_slot_idx[c]];
+      // DEFINITE bidirectional conflict between the two trusted class
+      // facts on the same resolved slot: the policy is ALREADY active and
+      // its class disagrees with the attach requirement (attached with a
+      // non-VME policy, or unattached with an active VME policy). Neither
+      // fact can change after this point, so this is not a late activation —
+      // it fails closed as a launch-setup invariant below, never a guessed
+      // class from one table alone.
+      lc_class_conflict[c] = native_mode_i &&
+                             (lc_slot_idx[c] < PROG_SLOTS) &&
+                             slot_policy_active_i[lc_slot_idx[c]] &&
+                             (slot_is_vme_i[lc_slot_idx[c]] != lc_vme_required[c]);
+      lc_native_gate_ok[c] = !native_mode_i || !lc_vme_required[c] ||
+                             ((lc_slot_idx[c] < PROG_SLOTS) &&
+                              slot_policy_active_i[lc_slot_idx[c]] &&
+                              slot_is_vme_i[lc_slot_idx[c]] &&
                               slot_range_active_i[lc_slot_idx[c]]);
      end
   end
@@ -463,10 +514,14 @@ module launch_ctl
     return r;
   endfunction
 
-  // program-slot index of the trusted setup's slot ADDRESS, qualified by the
-  // install service's ready/verified identity. Never inferred from a binding
-  // word or the currently issuing Context.
-  function automatic int setup_slot_index(input int c);
+  // program-slot join of the Context's launch: the ONE install slot that is
+  // ready AND carries the endpoint identity AND sits at the byte address the
+  // trusted setup mirror names for that identity. The trusted placement and
+  // the verified identity are checked on the SAME slot, so the native class,
+  // policy and range facts above can never be read from a substituted or
+  // re-addressed occupant. Returns PROG_SLOTS when no such slot exists (a
+  // still-running install, or a placement disagreement handled upstream).
+  function automatic int resolved_slot(input int c);
     int hit;
     int r;
     hit = setup_index(c);
@@ -474,7 +529,13 @@ module launch_ctl
     if (hit != SETUP_SLOTS) begin
       for (int s = 0; s < PROG_SLOTS; s++) begin
         if ((r == PROG_SLOTS) && ident_valid_i[s] && is_ready_i[s] &&
-            (ident_addr_i[s*64 +: 64] == su_slot[hit])) r = s;
+            (ident_pid_i[s*64 +: 64]   == ep_prog_word(c, 0)) &&
+            (ident_ver_i[s*64 +: 64]   == ep_prog_word(c, 1)) &&
+            (ident_hash_i[s*256 +: 256] ==
+                {ep_prog_word(c, 5), ep_prog_word(c, 4),
+                 ep_prog_word(c, 3), ep_prog_word(c, 2)}) &&
+            (ident_epoch_i[s*64 +: 64] == ep_prog_word(c, 6)) &&
+            (ident_addr_i[s*64 +: 64]  == su_slot[hit])) r = s;
       end
     end
     return r;
@@ -674,10 +735,13 @@ module launch_ctl
                       (native_gen[c] == ep_ctx_owner_i[c].ctx.ctx_generation[15:0]);
       advance_v[c]  = ep_ctx_accepted_i[c] && !gen_bad_v[c] && !gen_ok_v[c] &&
                       core_backend_drained_i[c] && !adv_wait[c];
-      // the launch grant needs the Core's native generation == the target
+      // the launch grant needs the Core's native generation == the target,
+      // a fully resolved identity+placement slot, and the native gate
       launch_want[c] = (ls_state[c] == LS_WAIT_INSTALL) && !abort_v[c] &&
                        ls_matched[c] && ls_found[c] && gen_ok_v[c] &&
-                       !setup_fault[c] && lc_native_gate_ok[c];
+                       (lc_slot_idx[c] < PROG_SLOTS) &&
+                       !setup_fault[c] && !lc_class_conflict[c] &&
+                       lc_native_gate_ok[c];
       launch_setup_ready_o[c] = (ls_state[c] != LS_IDLE) &&
                                 (ls_state[c] != LS_PLACE) &&
                                 (ls_state[c] != LS_BIND);
@@ -722,6 +786,7 @@ module launch_ctl
       launch_count_q <= '0;
       for (int e = 0; e < SETUP_SLOTS; e++) begin
         su_valid[e] <= 1'b0;
+        su_vme_req[e] <= 1'b0;
         su_pid[e] <= '0; su_ver[e] <= '0; su_hash[e] <= '0;
         su_epoch[e] <= '0; su_slot[e] <= '0; su_entry[e] <= '0; su_base[e] <= '0;
       end
@@ -732,7 +797,7 @@ module launch_ctl
         ctx_program_valid_o[c] <= 1'b0;
         ctx_slot_valid_o[c] <= 1'b0;
         ctx_native_vme_o[c] <= 1'b0;
-        native_gate_fault_o[c] <= 1'b0;
+        native_launch_held_o[c] <= 1'b0;
         ctx_program_id_o[c*64 +: 64] <= '0;
         ctx_program_version_o[c*64 +: 64] <= '0;
         ctx_program_epoch_o[c*32 +: 32] <= '0;
@@ -824,7 +889,8 @@ module launch_ctl
         end
         if (hit != SETUP_SLOTS) begin
           // A replay neither consumes another row nor changes the trusted entry point.
-          if (su_slot[hit] != setup_slot_i || su_entry[hit] != setup_entry_pc_i) inv_q <= 1'b1;
+          if (su_slot[hit] != setup_slot_i || su_entry[hit] != setup_entry_pc_i ||
+              su_vme_req[hit] != setup_vme_required_i) inv_q <= 1'b1;
         end else if (first_free != SETUP_SLOTS) begin
           su_valid[first_free] <= 1'b1;
           su_pid[first_free] <= setup_program_id_i;
@@ -834,6 +900,7 @@ module launch_ctl
           su_slot[first_free] <= setup_slot_i;
           su_entry[first_free] <= setup_entry_pc_i;
           su_base[first_free] <= setup_text_base_i;
+          su_vme_req[first_free] <= setup_vme_required_i;
         end else begin
           inv_q <= 1'b1;  // install_service accepted a setup our mirror could not hold
         end
@@ -986,6 +1053,7 @@ module launch_ctl
           ls_state[c] <= LS_IDLE;
           ls_started[c] <= 1'b0;
           setup_fault[c] <= 1'b0;
+          native_launch_held_o[c] <= 1'b0;
         end else begin
           case (ls_state[c])
             LS_IDLE: begin
@@ -1001,7 +1069,9 @@ module launch_ctl
                   desc_local_off_o[c][k]  <= ep_desc(c,k).frame_offset[31:0];
                   desc_bytes_o[c][k]      <= ep_desc(c,k).bytes[31:0];
                 end
-                launch_native[c] <= lc_native_slot[c];
+                // native VME tasks issue no helper event.wait: the ATTACH bit
+                // of the trusted setup decides, before any policy word exists
+                launch_native[c] <= lc_vme_required[c];
                 ls_started[c] <= 1'b1;
                 ls_step[c] <= '0;
                 ls_state[c] <= LS_PLACE;
@@ -1032,6 +1102,10 @@ module launch_ctl
 
             LS_WINDOW: begin
               if (win_fire && (int'(win_owner_q) == c)) begin
+                // re-capture with the freshest attach join before the only
+                // step that consumes it (an install that finished late must
+                // not leave a scalar event allocation on a VME Task)
+                launch_native[c] <= lc_vme_required[c];
                 ls_state[c] <= LS_ALLOC;
                 ls_step[c] <= '0;
               end
@@ -1065,9 +1139,30 @@ module launch_ctl
               if (ls_matched[c]) begin
                 if (!ls_found[c]) begin
                   inv_q <= 1'b1;   // endpoint identity without trusted setup: never guess
+                end else if (lc_slot_idx[c] >= PROG_SLOTS) begin
+                  // the identity is ready SOMEWHERE but not at the trusted
+                  // placement the setup mirror names: a host/setup protocol
+                  // disagreement. Never a guessed slot, never a borrowed
+                  // policy — the launch-setup invariant is the report.
+                  inv_q <= 1'b1;
+                end else if (lc_class_conflict[c]) begin
+                  // attached as VME while the same slot's policy is ALREADY
+                  // active with a non-VME class: a definite conflict between
+                  // two trusted facts that can no longer change. Fails
+                  // closed as a launch-setup invariant (never a hold, never
+                  // a guessed class).
+                  inv_q <= 1'b1;
                 end else if (!lc_native_gate_ok[c]) begin
-                  native_gate_fault_o[c] <= 1'b1;
-                  inv_q <= 1'b1;   // VME slot without active policy/ranges: refuse
+                  // a required-VME launch whose policy/class or sealed range
+                  // table is not live yet — a cold install may legitimately
+                  // still be streaming (the trusted carriers start after
+                  // their setup beat and drain one word/beat per tick).
+                  // HOLD: no entry pulse, no fault, no invariant; the launch
+                  // proceeds on its own the cycle activation completes. A
+                  // stream that never completes leaves the Task unlaunched
+                  // with native_launch_held_o as the standing reason — an
+                  // honest wait, never a controlled rejection.
+                  native_launch_held_o[c] <= 1'b1;
                 end else if (launch_gnt && (launch_gnt_c == c)) begin
                   entry_pc[c] <= setup_entry_pc(c);
                   ctx_program_valid_o[c] <= 1'b1;
@@ -1081,8 +1176,10 @@ module launch_ctl
                   ctx_slot_valid_o[c] <= (lc_slot_idx[c] < PROG_SLOTS);
                   ctx_slot_o[c] <= '0;
                   if (lc_slot_idx[c] < PROG_SLOTS) ctx_slot_o[c] <= PROG_SLOT_W'(lc_slot_idx[c]);
-                  ctx_native_vme_o[c] <=
-                      (lc_slot_idx[c] < PROG_SLOTS) ? slot_is_vme_i[lc_slot_idx[c]] : 1'b0;
+                  // same unified source as the mover's qualification
+                  ctx_native_vme_o[c] <= lc_native_slot[c];
+                  // the hold ended with this grant
+                  native_launch_held_o[c] <= 1'b0;
                   // the launch entry: a0 write and entryStart in one pulse.
                   // a0 = the Frame CPU base, the same value as window 0's
                   // base; carried as a separate output so the W2 injection
@@ -1120,6 +1217,7 @@ module launch_ctl
           ctx_native_vme_o[c] <= 1'b0;
           ls_step[c] <= '0;
           setup_fault[c] <= 1'b0;
+          native_launch_held_o[c] <= 1'b0;
           if (dec_gnt_c != c) begin
             dec_pend[c] <= 1'b1;
             dec_pend_prog[c] <= ref_prog[c];

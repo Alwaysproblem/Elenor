@@ -1,6 +1,6 @@
 --- a/lsu_mslot.sv
 +++ b/lsu_mslot.sv
-@@ -784,10 +784,9 @@
+@@ -787,10 +787,9 @@
        // Scalar launch eligibility: the oldest SPM record that may launch
        // (launch gate, no older queued fence). It still waits behind an older
        // bank record and behind a port owned by another requester.
@@ -12,4 +12,4 @@
 +      bp_idx[c] = (sl_elig[c] && !spm_own[c] && !vec_own[c]) ? o_reg_spm[c] : NONE;
        cand_sl = (bp_idx[c] != NONE);
        cand_spm = port_free && spm_req_i[c].valid;
-       vec_elig[c] = issue_enable_i && (v_state[c] == V_ACQ)
+       // The gate holds only the first compound of an accepted request: once

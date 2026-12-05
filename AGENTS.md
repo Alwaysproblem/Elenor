@@ -146,7 +146,9 @@ Dialects must not encroach on each other (BOA dialect never expresses event-wait
 │   ├── dialects/elenor.py          # xDSL custom dialects (tile.* / nest.* / nexus.*)
 │   ├── runtime/                    # group_port / event_table / program_table / reset / fault / host_session
 │   ├── memory/                     # arena / transfer / cache / allocator / noc / mshr / byte_store / l1_slot_frame
-│   ├── tests/                      # 548 pytest tests (compiler, runtime, memory, paged-attention, transformer, CLI)
+│   ├── cosim/                      # RTL oneTile drivers, admission, services, ABI and grading
+│   ├── package/                    # binding validation, seal and production Loader
+│   ├── tests/                      # pytest coverage for compiler, simulator, package, cosim and CLI
 │   ├── execution_verifier.py       # independent read-only semantic verifier (does not trust compiler)
 │   ├── compiled_program.py         # immutable package + strict codec
 │   ├── simulator.py                # cycle driver (only consumes LoadedProgram)
@@ -156,13 +158,13 @@ Dialects must not encroach on each other (BOA dialect never expresses event-wait
 ├── hardware/coral_nexus/           # Coral Nexus hardware verification workspace (CN-G0 onward)
 │   ├── upstream/                   # pinned submodules: coralnpu (RTL) + coralnpu-compiler
 │   ├── protocol/                   # gen_protocol.py, freeze_check.py, csr_*, wire_schema, generated/
-│   ├── verification/               # contracts/ (C009–C020), gates/ (G0/G1), numerics/, kernel_bootstrap/, matrix/
+│   ├── verification/               # contracts/, gates/, oracle/, scenarios/, unit/, matrix/ and checkers/
 │   ├── configs/                    # cs1_c1/c2.yaml, w4_memory_constraints.yaml, p0_*.yaml, params.d/
-│   ├── kernels/                    # bootstrap/, bindings/, p0/
+│   ├── kernels/                    # bootstrap/, bindings/, library/ (VME/RVV kernels), p0/
 │   ├── scripts/                    # cn.sh (host dispatcher), cn (container), commands.yaml, lib/, handlers/
 │   ├── env/                        # locked container image, overlay, seed_targets, offline-rebuild scripts
 │   ├── patches/                    # file_owners.yaml + series (single-owner enforced)
-│   ├── rtl/                        # targets.bzl, scalar/
+│   ├── rtl/                        # scalar/, memory/, vme/, top/, w1/, w5/, w6/, targets.bzl
 │   └── MAINTENANCE.md              # operational handbook for the workspace
 ├── examples/                       # runnable MLIR workloads + generators
 │   ├── workloads/                  # .mlir workload files (transformer prefill/decode, paged-attention, reduce, pow)
@@ -213,10 +215,12 @@ Dialects must not encroach on each other (BOA dialect never expresses event-wait
 conda env create -f pipeline_validator/environment.yml
 conda activate elenor-validator
 
-# Full suite (548 tests, parallel by default via pytest-xdist)
+# Full validator suite (parallel by default via pytest-xdist)
 python -m pytest pipeline_validator/tests/ -v
 # Serial:   python -m pytest pipeline_validator/tests/ -v -n0
 # Cap workers: python -m pytest pipeline_validator/tests/ -v -n 4
+# Current test inventory without running the suite:
+python -m pytest --collect-only -q -n0 pipeline_validator/tests/
 ```
 
 ### Validator — CLI
@@ -254,12 +258,14 @@ alias cn="$PWD/hardware/coral_nexus/scripts/cn.sh"
 
 cn env build                      # build locked container coral-nexus-builder:c002
 cn env verify --out <dir>          # verify container image
-cn sources verify                  # verify pinned source lock (19 checks)
+cn sources verify                  # verify pinned sources and patch ownership
 cn baseline --config <yaml> --out <dir>   # P0 workloads on unmodified upstream core
 cn bf16-baseline --out <dir>       # BF16 VME matmul KAT (~10 min, two-seed)
-cn gate --stage G0 --out <dir>     # run G0 gate (31 checks)
-cn gate --stage G1 --out <dir>     # run G1 gate (C009–C020 contract checks)
-cn unit --suite contracts          # run contract unit tests (C009–C020)
+cn gate --stage G0 --out <dir>     # environment and baseline gate
+cn gate --stage G1 --out <dir>     # contracts, budgets, generated artifacts and joint seal
+cn gate --stage G2 --evidence-index <index> --out <dir>  # native scalar evidence gate
+cn unit --suite contracts          # registered contract checks, including the scalar helper ABI
+cn unit --suite w5 --config hardware/coral_nexus/configs/cs1_c2.yaml --out <dir>
 ```
 
 Exit codes are part of the contract: `0` success, `1` checker/assertion failure,
@@ -416,29 +422,34 @@ conda run -n elenor-validator python -m pytest pipeline_validator/tests/ -v
 
 - **Parallel by default:** `pytest.ini` sets `addopts = -n auto`
   (`pytest-xdist`, one worker per CPU). Use `-n0` for serial or `-n N` to cap.
-  All tests write only to their own pytest `tmp_path`, so workers are isolated.
-- **Coverage:** 548 tests — unit tests (stream queue, IR builders, tracer,
-  transfer/cache, profiles) plus end-to-end simulations (built-in workloads,
-  transformer prefill/decode multicontext, paged-attention) and CLI/trace audits.
+  Use `cn unit --suite <name> --out <fresh-dir>` for hardware suites: the
+  handler runs pytest serially so xdist does not repeat shared RTL builds.
+- **Coverage:** compiler, runtime and memory tests, workload simulations, CLI/trace
+  audits, sealed-package validation and RTL cosim drivers. Use pytest collection
+  above for the current count; collected tests are not a PASS receipt.
 - **All tests must pass** before committing. Run `pre-commit run -a` first,
   then `pytest`.
 
 ### Coral Nexus contract & gate tests (`hardware/coral_nexus/`)
 
 ```bash
-cn unit --suite contracts           # C009–C020 contract validators
+cn unit --suite contracts           # authoritative file list: scripts/commands.yaml
 cn unit --suite kernel-bootstrap    # bounded bootstrap ELF resource checks
 cn unit --suite numeric-bootstrap   # directed BF16 numeric vectors
-cn gate --stage G0 --out <dir>      # G0 gate (31 checks, exit 0 = green)
-cn gate --stage G1 --out <dir>      # G1 gate (C009–C020, exit 14 = open budgets by design)
+cn gate --stage G0 --out <dir>      # exit 0 = green
+cn gate --stage G1 --out <dir>      # exit 0 = green; open budgets are a failure, not an expected pass
 ```
 
-Contract suites cover: native owner tags (C010), numeric bit semantics (C011),
-VME decl ABI (C012), memory ownership (C013), package image (C014), event/reset
-(C015), trace windows (C016), protocol codecs (C017), kernel bootstrap (C018),
-sourced targets (C019), G1 gate enforcement (C020). Gate failure classes 11–18;
-`gates/G1.yaml` mirrors `REQUIRED_G1_CHECKS` held in `verification/gates.py`
-(drift is its own exit 18).
+G1 covers the C009–C020 foundation. Later contracts and their tests are not
+limited to that card range: C041 adds G2 scalar checkers, and C048/C049 extend
+the W5 package contract for VME/RVV. Use `scripts/commands.yaml` to select
+`contracts` or the relevant W1–W7 suite; passing one does not certify the others.
+`verification/gates/G1.yaml` must match `REQUIRED_G1_CHECKS` in `verification/gates.py`.
+
+**RTL scope:** the scalar C1, scalar C2 and native VME C2 Bazel targets all build
+`rtl/top/coral_tile_scalar_top.sv`. C2 means two Contexts, not two Tiles. The
+current production cosim runs one RTL Tile; `four_tile_rtl` is an evidence tier
+reserved for C065, not a capability enabled by passing a larger Tile mask.
 
 ### Design doc review
 

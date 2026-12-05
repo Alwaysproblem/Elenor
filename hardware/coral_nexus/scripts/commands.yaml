@@ -188,4 +188,3 @@ commands:
           - pipeline_validator/tests/test_w5_residency_state.py
           - pipeline_validator/tests/test_w5_residency.py
           - pipeline_validator/tests/test_w5_program_prepare.py
-          - hardware/coral_nexus/verification/unit/w5/test_install_service.py

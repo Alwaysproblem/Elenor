@@ -73,6 +73,13 @@ module coral_tile_scalar_top
   input  logic [63:0]  setup_text_len_i64,
   input  logic [255:0] setup_text_digest_i256,
   input  logic [63:0]  setup_entry_pc_i64,
+`ifdef CN_VME_NATIVE
+  // C048 VME attach fact (bp_vme_attach, authenticated by the trusted
+  // extension against this same setup identity BEFORE the first tick),
+  // presented by the host on the SAME setup beat. Only a CN_VME_NATIVE
+  // build has the extension client that can drive it.
+  input  logic         setup_vme_required_i,
+`endif
 
   // ---- install ack handle sideband (actual install_service output, held) ----
   output logic         program_handle_valid_o,
@@ -1681,11 +1688,14 @@ module coral_tile_scalar_top
     .config_reject_o(lsu_cfg_reject),
     .config_context_i(lsu_cfg_ctx), .config_generation_i(lsu_cfg_gen),
     .config_windows_i(lsu_windows),
-`ifdef CN_VME_NATIVE
-    .issue_enable_i(1'b1),
-`else
+    // The L1 profile issue gate binds the native variant too (C036
+    // GATE_NOTIFY -> C040e gate consumer; C013: the profile gate only holds
+    // NEW data issue). It gates the launch of scalar window records, cache
+    // requests and vector acquires; an accepted in-flight owner keeps its
+    // bank port and drains, and the LSU request/config handshakes stay open.
+    // The begin_launch cold-sync opens the gate before any task work, so
+    // native execution does not depend on bypassing it.
     .issue_enable_i(fc_gate_open),
-`endif
     .cp_i(cp_bank_req), .cp_o(cp_bank_rsp),
     .cache_quiescent_i(1'b1),
     .profile_valid_i(1'b0), .profile_index_i('0), .profile_generation_i('0),
@@ -2306,12 +2316,20 @@ module coral_tile_scalar_top
   logic         lc_term_ready;
 
   // C048 native launch identity / install gate. In the scalar build these are
-  // held at zero, so launch_ctl behavior is unchanged.
+  // held at zero, so launch_ctl behavior is unchanged. In the CN_VME_NATIVE
+  // build native_mode is the build's own capability fact — DRIVEN, never
+  // left floating — so the launch gate is live: a Task whose trusted setup
+  // was attach-authenticated as VME (setup_vme_required_i) never launches
+  // until that same resolved slot's policy is active with class is_vme AND
+  // its sealed range table is active; an attach/policy class contradiction
+  // fails closed at the gate as a launch-setup invariant.
   logic                              native_mode;
   logic [PROG_SLOTS-1:0]             vme_policy_active_w, vme_range_active_w, vme_slot_is_vme_w;
+  logic [PROG_SLOTS-1:0]             vme_slot_policy_missing_w;
+  logic                              setup_vme_required;
    logic [CONTEXT_COUNT-1:0]          lc_ctx_program_valid, lc_ctx_native_vme;
   logic [CONTEXT_COUNT-1:0]          lc_ctx_native_class;
-  logic [CONTEXT_COUNT-1:0]          lc_ctx_slot_valid, lc_native_gate_fault, lc_setup_ready;
+  logic [CONTEXT_COUNT-1:0]          lc_ctx_slot_valid, lc_native_launch_held, lc_setup_ready;
   logic [CONTEXT_COUNT*64-1:0]       lc_ctx_program_id, lc_ctx_program_version;
   logic [CONTEXT_COUNT*32-1:0]       lc_ctx_program_epoch;
   logic [CONTEXT_COUNT*64-1:0]       lc_ctx_program_slot, lc_ctx_program_text_base;
@@ -2321,8 +2339,16 @@ module coral_tile_scalar_top
   assign vme_policy_active_w = '0;
   assign vme_range_active_w  = '0;
   assign vme_slot_is_vme_w   = '0;
+  assign vme_slot_policy_missing_w = '0;
+  assign setup_vme_required  = 1'b0;
 `endif
-
+`ifdef CN_VME_NATIVE
+  // the build's own capability fact: this Tile HAS the native VME engine, so
+  // launch_ctl's gate is live. The attach fact is the host's authenticated
+  // class statement carried on the trusted setup beat.
+  assign native_mode = 1'b1;
+  assign setup_vme_required = setup_vme_required_i;
+`endif
   launch_ctl #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .DESC_SLOTS(LC_DESC_SLOTS), .EP_DESC_SLOTS(EP_DESC_SLOTS),
     .WINDOW_COUNT(NSLOTS), .PROG_SLOTS(PROG_SLOTS), .SETUP_SLOTS(8),
@@ -2348,6 +2374,7 @@ module coral_tile_scalar_top
     .setup_package_hash_i(setup_package_hash_i256),
     .setup_program_epoch_i(setup_program_epoch_i64), .setup_slot_i(setup_slot_i64),
     .setup_entry_pc_i(setup_entry_pc_i64), .setup_text_base_i(setup_text_base_i64),
+    .setup_vme_required_i(setup_vme_required),
     .ctx_accepted_o(core_ctx_accepted), .program_ready_o(core_program_ready),
     .launch_a0_valid_o(core_launch_a0_valid), .launch_a0_o(core_launch_a0_data),
     .entry_start_valid_o(core_entry_start_valid), .entry_start_pc_o(core_entry_pc),
@@ -2363,7 +2390,7 @@ module coral_tile_scalar_top
      .ctx_native_vme_o(lc_ctx_native_vme),
     .ctx_native_class_o(lc_ctx_native_class),
     .ctx_slot_valid_o(lc_ctx_slot_valid), .ctx_slot_o(lc_ctx_slot),
-    .native_gate_fault_o(lc_native_gate_fault),
+    .native_launch_held_o(lc_native_launch_held),
     .launch_setup_ready_o(lc_setup_ready),
     .exec_ref_inc_o(lc_exec_inc), .exec_ref_dec_o(lc_exec_dec),
     .exec_ref_prog_id_o(lc_exec_prog), .exec_ref_epoch_o(lc_exec_epoch),
@@ -2476,7 +2503,7 @@ module coral_tile_scalar_top
     .e1_mode_snapshot_i(e1_snap64),
     .policy_active_o(vme_policy_active_w), .slot_is_vme_o(vme_slot_is_vme_w),
     .range_active_o(vme_range_active_w),
-    .policy_fault_o(), .policy_missing_fault_o(), .range_fault_o(),
+    .policy_fault_o(), .slot_policy_missing_o(vme_slot_policy_missing_w), .range_fault_o(),
     .range_fault_code_o(),
     .e1_req_valid_i(vme_e1_req), .e1_head_op_seq_i(vme_e1_head_seq),
     .e1_redirect_i(vme_e1_redirect),
@@ -2869,8 +2896,13 @@ module coral_tile_scalar_top
   // unused endpoint inputs wired above; the backend drain generation mirror
   // is the Core's own per-context generation, zero-extended.
   logic unused_ok;
+  // vme_slot_policy_missing_w is the policy store's per-slot DIAGNOSTIC level
+  // (normal for scalar/RVV installs) and lc_native_launch_held is launch_ctl's
+  // per-context hold status: both terminate here as diagnostics, never as
+  // fault inputs.
   assign unused_ok = &{1'b0, ep_ctx_executable, ep_ctx_final, lc_gen_flat,
-                       ep_inv_alloc[63:0], ep_inv_gen[63:0]};
+                       ep_inv_alloc[63:0], ep_inv_gen[63:0],
+                       vme_slot_policy_missing_w, lc_native_launch_held};
 
 `ifndef SYNTHESIS
 `ifdef VERILATOR

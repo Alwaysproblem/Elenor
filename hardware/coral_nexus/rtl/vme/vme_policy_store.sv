@@ -254,6 +254,12 @@ module vme_policy_store
   output logic [SLOTS-1:0][7:0]                  slot_drain_wl_o,
   output logic [SLOTS-1:0][15:0]                 slot_wait_ev_mask_o,
   output logic                                   policy_load_fault_o,
+  // Per-slot DIAGNOSTIC LEVEL, not a fault: high while a live, ready,
+  // identity-valid install has neither an active policy nor a complete
+  // staged policy for its exact identity. NORMAL for scalar/RVV slots (the
+  // v2 path carries no policy at all); a VME slot in this state is held at
+  // the launch gate and otherwise rejected at its first VME op. Never OR
+  // this into a task/engine fault output.
   output logic [SLOTS-1:0]                       policy_missing_fault_o,
   output logic [31:0]                            pmu_policy_install_cnt_o,
   output logic [31:0]                            pmu_policy_invalidate_cnt_o
@@ -366,7 +372,12 @@ module vme_policy_store
                   (active_pid_q[s]  == slot_ident_pid_i[s*64 +: 64]) &&
                   (active_ver_q[s]  == slot_ident_ver_i[s*64 +: 64]) &&
                   (active_hash_q[s] == slot_ident_hash_i[s*256 +: 256]) &&
-                  (active_ep_q[s]   == slot_ident_epoch_i[s*64 +: 64]);
+                  (active_ep_q[s]   == slot_ident_epoch_i[s*64 +: 64]) &&
+                  // the fifth identity element, verified on the SAME edge the
+                  // sequential sync compares it: without it a re-addressed
+                  // install could read the previous occupant's active table
+                  // for one beat (a stale policy under a new five-tuple).
+                  (active_addr_q[s] == slot_ident_addr_i[s*64 +: 64]);
       slot_policy_active_o[s] = slot_live;
       slot_is_vme_o[s]        = slot_live && active_pol_q[s].is_vme;
       slot_drain_wl_o[s]      = slot_live ? active_pol_q[s].drain_whitelist : 8'd0;

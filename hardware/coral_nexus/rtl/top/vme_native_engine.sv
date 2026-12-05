@@ -83,7 +83,10 @@ module vme_native_engine
   output logic [SLOTS-1:0]                  slot_is_vme_o,
   output logic [SLOTS-1:0]                  range_active_o,
   output logic                              policy_fault_o,
-  output logic [SLOTS-1:0]                  policy_missing_fault_o,
+  // per-slot diagnostic LEVEL (see vme_policy_store): a live install without
+  // an active or complete staged policy. NORMAL for scalar/RVV slots and NOT
+  // part of fault_o — a VME slot in this state is held at launch_ctl's gate.
+  output logic [SLOTS-1:0]                  slot_policy_missing_o,
   output logic                              range_fault_o,
   output logic [7:0]                        range_fault_code_o,
 
@@ -246,7 +249,7 @@ module vme_native_engine
     .slot_policy_active_o(policy_active_o), .slot_is_vme_o(slot_is_vme_o),
     .slot_drain_wl_o(), .slot_wait_ev_mask_o(),
     .policy_load_fault_o(policy_fault_o),
-    .policy_missing_fault_o(policy_missing_fault_o),
+    .policy_missing_fault_o(slot_policy_missing_o),
     .pmu_policy_install_cnt_o(), .pmu_policy_invalidate_cnt_o()
   );
   // ---- C049 lane-class qualification of the sealed asm-range lookup ----
@@ -660,6 +663,8 @@ module vme_native_engine
     .ack_side_o(alloc_ack_side_o), .reject_side_o(alloc_reject_side_o)
   );
 
+  // slot_policy_missing_o is deliberately NOT in this reduction: it is a
+  // per-slot diagnostic that is the NORMAL state of scalar/RVV installs.
   assign fault_o = st_fault | policy_fault_o | range_fault_o | flags_fault_w | region_wait_fault_o;
   assign fault_code_o = range_fault_o ? range_fault_code_o : 8'd1;
 

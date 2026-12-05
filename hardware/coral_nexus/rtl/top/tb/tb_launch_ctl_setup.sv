@@ -59,6 +59,7 @@ module tb_launch_ctl_setup
   localparam int unsigned PROG_SLOTS    = 3,
   localparam int unsigned SETUP_SLOTS   = 4,
   localparam int unsigned PROG_WORDS    = 7,   // launch_ctl BIND_ID_W default
+  localparam int unsigned PROG_SLOT_W   = (PROG_SLOTS <= 1) ? 1 : $clog2(PROG_SLOTS),
   // the trusted setup slot word is the pre-linked BYTE address of the
   // program slot (install_service: setup_slot_i == setup_text_base_i, the
   // slot-aligned SRAM write offset), never a slot index
@@ -101,6 +102,20 @@ module tb_launch_ctl_setup
   logic         setup_valid, setup_ready;
   logic [63:0]  setup_pid, setup_ver, setup_epoch, setup_slot, setup_entry;
   logic [255:0] setup_hash;
+  logic         setup_vme_required;
+  // the install identity's slot byte ADDRESS (install_service reports the
+  // residency address; launch_ctl joins identity AND address)
+  logic [PROG_SLOTS*64-1:0] ident_addr;
+  // C048 native-gate facts presented per program slot
+  logic                           native_mode;
+  logic [PROG_SLOTS-1:0]          slot_pol_active, slot_rng_active, slot_is_vme;
+  logic [CONTEXT_COUNT-1:0]       ctx_native_vme, ctx_native_class, ctx_slot_valid;
+  logic [CONTEXT_COUNT-1:0]       native_launch_held;
+  logic [CONTEXT_COUNT-1:0][PROG_SLOT_W-1:0] ctx_slot;
+  logic [CONTEXT_COUNT-1:0]       lc_ctx_program_valid, lc_setup_ready;
+  logic [CONTEXT_COUNT*64-1:0]    lc_ctx_program_id, lc_ctx_program_version;
+  logic [CONTEXT_COUNT*32-1:0]    lc_ctx_program_epoch;
+  logic [CONTEXT_COUNT*64-1:0]    lc_ctx_program_slot, lc_ctx_program_text_base;
 
   logic [CONTEXT_COUNT-1:0] ctx_accepted, program_ready, a0_valid, entry_valid;
   logic [31:0]              a0_data;
@@ -178,6 +193,20 @@ module tb_launch_ctl_setup
     .setup_program_id_i(setup_pid), .setup_version_i(setup_ver),
     .setup_package_hash_i(setup_hash), .setup_program_epoch_i(setup_epoch),
     .setup_slot_i(setup_slot), .setup_entry_pc_i(setup_entry),
+    .setup_vme_required_i(setup_vme_required),
+    .setup_text_base_i(setup_slot),
+    .ident_addr_i(ident_addr),
+    .native_mode_i(native_mode),
+    .slot_policy_active_i(slot_pol_active), .slot_range_active_i(slot_rng_active),
+    .slot_is_vme_i(slot_is_vme),
+    .ctx_program_valid_o(lc_ctx_program_valid),
+    .ctx_program_id_o(lc_ctx_program_id), .ctx_program_version_o(lc_ctx_program_version),
+    .ctx_program_epoch_o(lc_ctx_program_epoch),
+    .ctx_program_slot_o(lc_ctx_program_slot), .ctx_program_text_base_o(lc_ctx_program_text_base),
+    .ctx_native_vme_o(ctx_native_vme), .ctx_native_class_o(ctx_native_class),
+    .ctx_slot_valid_o(ctx_slot_valid), .ctx_slot_o(ctx_slot),
+    .native_launch_held_o(native_launch_held),
+    .launch_setup_ready_o(lc_setup_ready),
     .ctx_accepted_o(ctx_accepted), .program_ready_o(program_ready),
     .launch_a0_valid_o(a0_valid), .launch_a0_o(a0_data),
     .entry_start_valid_o(entry_valid), .entry_start_pc_o(entry_pc_flat),
@@ -428,6 +457,9 @@ module tb_launch_ctl_setup
   logic [63:0]  s_ver   [PROG_SLOTS];
   logic [255:0] s_hash  [PROG_SLOTS];
   logic [31:0]  s_epoch [PROG_SLOTS];
+  logic [63:0]  s_addr  [PROG_SLOTS];
+  // this context's program was ATTACH-authenticated as VME (setup beat fact)
+  bit           m_vme   [CONTEXT_COUNT];
 
   int  errors = 0;
   int  checks = 0;
@@ -616,12 +648,15 @@ module tb_launch_ctl_setup
       ident_ver[s*64 +: 64]    <= s_ver[s];
       ident_hash[s*256 +: 256] <= s_hash[s];
       ident_epoch[s*64 +: 64]  <= {32'd0, s_epoch[s]};
+      ident_addr[s*64 +: 64]   <= s_addr[s];
     end
   endtask
 
-  // one trusted setup beat (accepted by install_service in the same cycle)
+  // one trusted setup beat (accepted by install_service in the same cycle);
+  // vme_req rides it as the attach-authenticated class fact
   task automatic setup_beat(input logic [7:0] pid, input logic [63:0] ver, input logic [255:0] hash,
-                            input logic [31:0] epoch, input logic [63:0] slot, input logic [31:0] entry);
+                            input logic [31:0] epoch, input logic [63:0] slot, input logic [31:0] entry,
+                            input bit vme_req = 1'b0);
     setup_valid <= 1'b1;
     setup_ready <= 1'b1;
     setup_pid   <= {56'd0, pid};
@@ -630,9 +665,11 @@ module tb_launch_ctl_setup
     setup_epoch <= {32'd0, epoch};
     setup_slot  <= slot;
     setup_entry <= {32'd0, entry};
+    setup_vme_required <= vme_req;
     @(negedge clk);
     setup_valid <= 1'b0;
     setup_ready <= 1'b0;
+    setup_vme_required <= 1'b0;
   endtask
 
 
@@ -640,21 +677,25 @@ module tb_launch_ctl_setup
   // ready gates its ident_valid/is_ready) and its trusted setup beat is sent.
   // The endpoint program record epoch (m_epoch) is the SAME epoch the slot
   // identity carries: ident_match compares ep_prog[c][6] against the slot's
-  // ident_epoch, so an endpoint record without it never matches.
+  // ident_epoch, so an endpoint record without it never matches. vme=1 marks
+  // the beat attach-authenticated as VME (setup_vme_required_i).
   task automatic set_prog(input int c, input int s, input logic [7:0] pid,
-                          input logic [31:0] epoch, input logic [31:0] entry, input bit ready);
+                          input logic [31:0] epoch, input logic [31:0] entry, input bit ready,
+                          input bit vme = 1'b0);
     m_pid[c]   = pid;
     m_ver[c]   = 64'h3;
     m_hash[c]  = (256'(pid) << 200) | 256'hA5;
     m_epoch[c] = epoch;
     m_entry[c] = entry;
+    m_vme[c]   = vme;
     s_used[s]  = 1'b1;
     s_ready[s] = ready;
     s_pid[s]   = pid;
     s_ver[s]   = 64'h3;
     s_hash[s]  = m_hash[c];
     s_epoch[s] = epoch;
-    setup_beat(pid, 64'h3, m_hash[c], epoch, 64'(s) * 64'(SLOT_BYTES), entry);
+    s_addr[s]  = 64'(s) * 64'(SLOT_BYTES);
+    setup_beat(pid, 64'h3, m_hash[c], epoch, 64'(s) * 64'(SLOT_BYTES), entry, vme);
   endtask
 
   task automatic set_slot_ready(input int s, input bit ready);
@@ -846,7 +887,7 @@ module tb_launch_ctl_setup
           if (tb_bind_installs(ec, j) && !exp_used[ec][j]) begin
             fail_now($sformatf("Context %0d entry before its own binding for descriptor %0d was installed", ec, j));
           end
-          if ((m_desc[ec][j].bytes != 64'd0) && !ev_used[ec][j]) begin
+          if ((m_desc[ec][j].bytes != 64'd0) && !ev_used[ec][j] && !m_vme[ec]) begin
             fail_now($sformatf("Context %0d entry before its own event for descriptor %0d was allocated", ec, j));
           end
         end
@@ -941,6 +982,10 @@ module tb_launch_ctl_setup
   task automatic reset_all();
     rst_n           <= 1'b0;
     ep_accepted     <= '0;
+    native_mode      <= 1'b0;
+    slot_pol_active  <= '0;
+    slot_rng_active  <= '0;
+    slot_is_vme      <= '0;
     ep_cancelled    <= '0;
     ep_closed       <= '0;
     ep_place_valid  <= '0;
@@ -973,6 +1018,7 @@ module tb_launch_ctl_setup
       m_ver[c]   = '0;
       m_hash[c]  = '0;
       m_epoch[c] = '0;
+      m_vme[c]  = 1'b0;
       m_entry[c] = '0;
     end
     for (int j = 0; j < BIND_ENTRIES; j++) begin
@@ -987,6 +1033,7 @@ module tb_launch_ctl_setup
     ap_n    = 0;
     for (int s = 0; s < PROG_SLOTS; s++) begin
       s_used[s]  = 1'b0;
+      s_addr[s]  = 64'(s) * 64'(SLOT_BYTES);
       s_ready[s] = 1'b0;
       s_pid[s]   = '0;
       s_ver[s]   = '0;
@@ -1089,7 +1136,7 @@ module tb_launch_ctl_setup
           (d_loff[c][k] == m_desc[c][k].frame_offset[31:0]) &&
           (d_bytes[c][k] == m_desc[c][k].bytes[31:0]),
           $sformatf("Context %0d captured descriptor %0d exactly", c, k));
-      if (m_desc[c][k].bytes != 64'd0) begin
+      if ((m_desc[c][k].bytes != 64'd0) && !m_vme[c]) begin
         chk(d_wev[c][k] === exp_key(c, k),
             $sformatf("Context %0d wait_events[%0d] is its own allocation key", c, k));
       end
@@ -1681,10 +1728,264 @@ module tb_launch_ctl_setup
     scenario_done("S7_conflicting_replay");
   endtask
 
+  // ------------------------------------------------------------------
+  // S8: C048 native launch gate — attach identity vs policy/range joins,
+  //     hold-not-fault with a self-recovering late activation, the mover's
+  //     class qualification held low while any table is missing, definite
+  //     bidirectional class conflicts, same-library scalar pass-through and
+  //     trusted-placement fail-closed (every Context count)
+  // ------------------------------------------------------------------
+  task automatic s8_native_gate();
+    // S8a: ATTACHED with NO policy word at all (no first word, nothing
+    // staged): held — no entry, no ctx_accepted, no helper events, no
+    // invariant — and the mover qualification stays low. A late activation
+    // releases both by itself.
+    reset_all();
+    native_mode <= 1'b1;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h20, 32'h200, 32'h8000, 1'b1, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    wait_cycles(80);
+    chk((entry_n[0] == 0) && !ctx_accepted[0] && (ap_count[0] == 0),
+        "S8a: an attached-VME launch with no policy at all never enters and allocates no helper events");
+    chk(native_launch_held[0] && !ctx_native_class[0] && !inv_err,
+        "S8a: the hold is reported, the mover class stays low, and it is not an invariant");
+    // the policy lands with the VME class while the sealed range table is
+    // STILL missing — the exact half the original dead gate let escape
+    // (policy_active=1, class=VME, range=0): the launch must HOLD, take no
+    // exec reference, keep the mover unqualified and stay non-fatal
+    slot_pol_active <= 3'b001;
+    slot_is_vme     <= 3'b001;
+    wait_cycles(30);
+    chk((entry_n[0] == 0) && !ctx_accepted[0] && (inc_n == 0) && (dec_n == 0),
+        "S8a: policy/class live with the range table missing never enters and never takes an exec reference");
+    chk(native_launch_held[0] && !ctx_native_class[0] && !inv_err,
+        "S8a: the hold stands and the mover class stays low while the range table is missing");
+    // the sealed range table lands late: the launch qualifies by itself
+    slot_rng_active <= 3'b001;
+    wait_entry(0, 1, 40);
+    chk(!native_launch_held[0] && ctx_native_class[0] && ctx_slot_valid[0] &&
+        (int'(ctx_slot[0]) == 0) && ctx_native_vme[0],
+        "S8a: the grant ended the hold and captured the resolved slot's live VME class");
+    check_ctx(0);
+    close_ctx(0);
+    wait_cycles(4);
+    check_refs_clear("S8a");
+    scenario_done("S8a_attach_no_policy_hold");
+
+    // S8a2 (independent reset flow): the sealed range table lands FIRST and
+    // the policy stream is still missing — the other half of the same gate:
+    // nothing but an active policy with the VME class ever releases a
+    // required-VME launch
+    reset_all();
+    native_mode <= 1'b1;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h28, 32'h208, 32'h8800, 1'b1, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    slot_rng_active <= 3'b001;
+    wait_cycles(40);
+    chk((entry_n[0] == 0) && !ctx_accepted[0] && (inc_n == 0) &&
+        native_launch_held[0] && !ctx_native_class[0] && !inv_err,
+        "S8a2: the range table alone releases neither the gate nor the mover class");
+    slot_pol_active <= 3'b001;
+    slot_is_vme     <= 3'b001;
+    wait_entry(0, 1, 40);
+    check_ctx(0);
+    close_ctx(0);
+    wait_cycles(4);
+    check_refs_clear("S8a2");
+    scenario_done("S8a2_range_only_hold");
+
+    // S8b: ATTACHED while the policy is already active with a NON-VME class:
+    // a definite trusted-facts conflict — fail-closed invariant, never a hold
+    reset_all();
+    native_mode     <= 1'b1;
+    slot_pol_active <= 3'b001;
+    slot_is_vme     <= 3'b000;
+    slot_rng_active <= 3'b001;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h21, 32'h201, 32'h8100, 1'b1, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    wait_cycles(60);
+    chk(inv_err && (entry_n[0] == 0) && !ctx_accepted[0] && !native_launch_held[0],
+        "S8b: attached + active non-VME policy class is the fail-closed invariant, not a hold");
+    scenario_done("S8b_class_conflict_attached");
+
+    // S8b2: UNATTACHED while the same slot's policy is already active WITH
+    // the VME class: the disagreement in the other direction — also a
+    // definite conflict, never a mover launch off the policy table alone
+    reset_all();
+    native_mode     <= 1'b1;
+    slot_pol_active <= 3'b001;
+    slot_is_vme     <= 3'b001;
+    slot_rng_active <= 3'b001;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h27, 32'h207, 32'h8700, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    wait_cycles(60);
+    chk(inv_err && (entry_n[0] == 0) && !ctx_accepted[0] && !ctx_native_class[0],
+        "S8b2: unattached + active VME policy class is the fail-closed invariant in the other direction");
+    scenario_done("S8b2_class_conflict_unattached");
+
+    // S8b3: the HELD -> definite-conflict TRANSITION (S8b starts with the
+    // policy already active; this case reaches the conflict from a hold): a
+    // non-VME policy activates while the launch is already held. The
+    // sticky HELD bit is NOT cleared by the conflict branch — it only
+    // records that the Task waited; the launch-setup invariant (fatal=2)
+    // is the authoritative terminal reason and the entry never fires.
+    reset_all();
+    native_mode <= 1'b1;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h29, 32'h209, 32'h8900, 1'b1, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    wait_cycles(20);
+    chk(native_launch_held[0] && (entry_n[0] == 0) && !inv_err,
+        "S8b3: the Task is first held waiting for its tables");
+    slot_pol_active <= 3'b001;
+    slot_is_vme     <= 3'b000;
+    wait_cycles(30);
+    chk(inv_err && (entry_n[0] == 0) && !ctx_accepted[0],
+        "S8b3: a non-VME policy activating during the hold is the fail-closed invariant");
+    chk(native_launch_held[0],
+        "S8b3: the sticky HELD survives the transition and is historical only — the invariant is authoritative");
+    chk((inc_n == 0) && (dec_n == 0), "S8b3: no exec reference was ever taken");
+    scenario_done("S8b3_held_to_class_conflict");
+
+    // S8c: an unattached scalar/RVV launch of the same library is never
+    // gated — no attach bit, no policy, no range — even with live VME facts
+    // on OTHER slots; and with native_mode low the whole gate is inert
+    reset_all();
+    native_mode     <= 1'b0;
+    slot_pol_active <= 3'b110;
+    slot_rng_active <= 3'b110;
+    slot_is_vme     <= 3'b110;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h22, 32'h202, 32'h8200, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    admit(0);
+    wait_entry(0, 1, 60);
+    chk(!ctx_native_vme[0] && !ctx_native_class[0] && !native_launch_held[0] && !inv_err,
+        "S8c: an unattached scalar launch is never gated and never mover-qualified");
+    check_ctx(0);
+    close_ctx(0);
+    wait_cycles(4);
+    check_refs_clear("S8c");
+    scenario_done("S8c_scalar_ungated");
+
+    // S8d (dual): one Context's held VME launch never blocks the other
+    // Context's unattached scalar launch; the held one recovers on its own
+    if (DUAL) begin
+      reset_all();
+      native_mode <= 1'b1;
+      set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+      clear_descs(0);
+      set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+      set_prog(0, 0, 8'h23, 32'h203, 32'h8300, 1'b1);
+      set_ctx(PEER, 64'd0, 64'hB0, 64'd2048, 64'd32);
+      clear_descs(PEER);
+      set_desc(PEER, 0, 1'b1, 64'd4, 64'd2, 64'd0, 64'd64, 64'd0);
+      set_prog(PEER, 1, 8'h24, 32'h204, 32'h8400, 1'b1, 1'b1);
+      apply_endpoint();
+      apply_slots();
+      wait_cycles(1);
+      admit(0);
+      admit(PEER);
+      wait_entry(0, 1, 60);
+      wait_cycles(40);
+      chk((entry_n[PEER] == 0) && native_launch_held[PEER] && !ctx_native_class[PEER] &&
+          !native_launch_held[0] && !inv_err,
+          "S8d: one Context's held VME launch never blocks the other's scalar launch");
+      close_ctx(0);
+      // policy/class land first; the delayed range table keeps the hold
+      slot_pol_active <= 3'b010;
+      slot_is_vme     <= 3'b010;
+      wait_cycles(20);
+      chk((entry_n[PEER] == 0) && native_launch_held[PEER] && !ctx_native_class[PEER] &&
+          !inv_err,
+          "S8d: policy/class live with the range table still missing keeps the hold and the mover low");
+      slot_rng_active <= 3'b010;
+      wait_entry(PEER, 1, 40);
+      chk(ctx_slot_valid[PEER] && (int'(ctx_slot[PEER]) == 1) && ctx_native_vme[PEER] &&
+          ctx_native_class[PEER],
+          "S8d: the held Context launched on its own slot once activation completed");
+      check_ctx(PEER);
+      close_ctx(PEER);
+      wait_cycles(4);
+      check_refs_clear("S8d");
+      scenario_done("S8d_dual_hold_scalar_pass");
+    end
+
+    // S8e: the trusted placement is part of the join — a ready identity
+    // reporting another address never launches and never borrows another
+    // slot's policy/class
+    reset_all();
+    native_mode     <= 1'b1;
+    slot_pol_active <= 3'b001;
+    slot_rng_active <= 3'b001;
+    slot_is_vme     <= 3'b001;
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    clear_descs(0);
+    set_desc(0, 0, 1'b1, 64'd3, 64'd2, 64'd0, 64'd128, 64'd0);
+    set_prog(0, 0, 8'h25, 32'h205, 32'h8500, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    s_addr[0] = 64'(SLOT_BYTES);
+    apply_slots();
+    admit(0);
+    wait_cycles(60);
+    chk(inv_err && (entry_n[0] == 0) && !ctx_accepted[0] && !ctx_native_class[0],
+        "S8e: a ready identity off the trusted placement is the fail-closed invariant");
+    scenario_done("S8e_placement_mismatch");
+
+    // S8f: a replay of the same identity with a flipped attach bit is the
+    // mirror invariant (the attach fact is trusted setup data)
+    reset_all();
+    set_ctx(0, 64'd0, 64'hA0, 64'd4096, 64'd64);
+    set_prog(0, 0, 8'h26, 32'h206, 32'h8600, 1'b1, 1'b1);
+    apply_endpoint();
+    apply_slots();
+    wait_cycles(1);
+    chk(!inv_err, "S8f: clean attach before the conflicting replay");
+    setup_beat(8'h26, 64'h3, m_hash[0], 32'h206, 64'd0, 32'h8600);
+    wait_cycles(2);
+    chk(inv_err, "S8f: an attach-bit replay conflict is reported invariant");
+    scenario_done("S8f_attach_replay_conflict");
+  endtask
   initial begin
     s6_relaunch();
     s5_owner_exact_reject();
     s7_mirror_capacity();
+    s8_native_gate();
     if (DUAL) begin
       s1_dual_setup_race();
       s2_warm_start_edge();

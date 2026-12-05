@@ -128,7 +128,10 @@ module lsu_mslot
   input  logic [15:0] config_generation_i,
   input  window_t config_windows_i [WINDOW_COUNT],
 
-  // Global launch gate (data phases always drain).
+  // Global launch gate for NEW data issue (data phases always drain). A
+  // vector request whose first bank compound was already accepted (v_comp
+  // != 0) can no longer be isolated, so its remaining compounds drain under
+  // a closed gate as part of completing the accepted external write.
   input logic issue_enable_i,
 
   // C030 cache data port bridge into the owned l1_bank (refill/fill traffic
@@ -790,8 +793,13 @@ module lsu_mslot
       bp_idx[c] = (sl_elig[c] && port_free) ? o_reg_spm[c] : NONE;
       cand_sl = (bp_idx[c] != NONE);
       cand_spm = port_free && spm_req_i[c].valid;
-      vec_elig[c] = issue_enable_i && (v_state[c] == V_ACQ)
-                    && (int'(vec_np[c]) > 0);
+      // The gate holds only the first compound of an accepted request: once
+      // a compound reached the bank (v_comp != 0) the request can no longer
+      // be isolated (the V_ACQ cancel path requires v_comp == 0), so its
+      // remaining compounds must drain under a closed gate. A never-issued
+      // request (v_comp == 0) stays held and stays isolatable.
+      vec_elig[c] = (issue_enable_i || (v_comp[c] != 8'd0))
+                    && (v_state[c] == V_ACQ) && (int'(vec_np[c]) > 0);
       cand_vec = port_free && vec_elig[c];
       // Port arbitration on a free port only. With no vector bank access
       // pending this is exactly the C040d scalar/second-requester round
