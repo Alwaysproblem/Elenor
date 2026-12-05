@@ -1,8 +1,77 @@
 diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
-index 4dba9de..7d931ae 100644
+index 4dba9de..b041005 100644
 --- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
 +++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
-@@ -505,7 +505,8 @@ object GenerateCoreShimSource {
+@@ -140,6 +140,11 @@ object GenerateCoreShimSource {
+             |    input [${vlenMinus1}:0] lsu2rvv_${i}_bits_data,
+             |    input  lsu2rvv_${i}_bits_last,
+             |    input [${log2Ceil(p.rvvVlenb + 1) - 1}:0] lsu2rvv_${i}_bits_ff_tail_index,
++            |    input [${p.ctxBits - 1}:0] lsu2rvv_${i}_bits_txnOwner_ctxSlot,
++            |    input [${p.ctxGenerationBits - 1}:0] lsu2rvv_${i}_bits_txnOwner_ctxGeneration,
++            |    input [${p.ownerOpSeqBits - 1}:0] lsu2rvv_${i}_bits_txnOwner_ownerOpSeq,
++            |    input [${p.subopIdBits - 1}:0] lsu2rvv_${i}_bits_txnOwner_subopId,
++            |    input  lsu2rvv_${i}_bits_txnParentValid,
+             |    output lsu2rvv_${i}_ready,
+             |""".stripMargin
+     }
+@@ -152,6 +157,23 @@ object GenerateCoreShimSource {
+             |    input  [VLEN-1:0] lsu2vme_bits_data,
+             |    output lsu2vme_ready,
+             |""".stripMargin.replaceAll("VLEN", vlen.toString)
++      // C043: native parent-key return ports of the LSU->VME load channel.
++      // Kept as a separate s-interpolated append: the block above stays a
++      // plain string until W3-03 parameterizes it.
++      moduleInterface += s"""    input  [${p.ctxBits - 1}:0] lsu2vme_bits_txnOwner_ctxSlot,
++            |    input  [${p.ctxGenerationBits - 1}:0] lsu2vme_bits_txnOwner_ctxGeneration,
++            |    input  [${p.ownerOpSeqBits - 1}:0] lsu2vme_bits_txnOwner_ownerOpSeq,
++            |    input  [${p.subopIdBits - 1}:0] lsu2vme_bits_txnOwner_subopId,
++            |    input  lsu2vme_bits_txnParentValid,
++            |""".stripMargin
++    }
++
++    // C043: live per-Context generation into RvvCore (slot allocation and
++    // same-beat stale-return invalidation key on it; previously tied to 0).
++    // Port names ctxGeneration_${c} match the BlackBox Vec flattening.
++    for (c <- 0 until p.contextCount) {
++      moduleInterface += s"""    input [${p.ctxGenerationBits - 1}:0] ctxGeneration_${c},
++            |""".stripMargin
+     }
+ 
+     // Add CSR output
+@@ -395,7 +417,13 @@ object GenerateCoreShimSource {
+       |  logic  [2-1:0][${vlenMinus1}:0] uop_lsu_wdata_lsu2rvv;
+       |  logic  [2-1:0] uop_lsu_last_lsu2rvv;
+       |  logic  [2-1:0][${log2Ceil(p.rvvVlenb + 1) - 1}:0] uop_lsu_ff_tail_index_lsu2rvv;
+-      |  logic  [2-1:0] uop_lsu_ready_rvv2lsu;""".stripMargin
++      |  logic  [2-1:0][${p.ctxBits - 1}:0] uop_lsu_owner_id_lsu2rvv;
++      |  logic  [2-1:0][${p.ctxGenerationBits - 1}:0] uop_lsu_ctx_gen_lsu2rvv;
++      |  logic  [2-1:0][${p.ownerOpSeqBits - 1}:0] uop_lsu_owner_op_seq_lsu2rvv;
++      |  logic  [2-1:0][${p.subopIdBits - 1}:0] uop_lsu_subop_id_lsu2rvv;
++      |  logic  [2-1:0] uop_lsu_txn_parent_valid_lsu2rvv;
++      |  logic  [2-1:0] uop_lsu_ready_rvv2lsu;
++      |  logic  [${p.contextCount - 1}:0][${p.ctxGenerationBits - 1}:0] uop_lsu_ctx_gen_rvv;""".stripMargin
+     for (i <- 0 until 2) {
+       coreInstantiation += """
+           |  assign uop_lsu_valid_lsu2rvv[GENI] = lsu2rvv_GENI_valid;
+@@ -403,9 +431,17 @@ object GenerateCoreShimSource {
+           |  assign uop_lsu_wdata_lsu2rvv[GENI] = lsu2rvv_GENI_bits_data;
+           |  assign uop_lsu_last_lsu2rvv[GENI] = lsu2rvv_GENI_bits_last;
+           |  assign uop_lsu_ff_tail_index_lsu2rvv[GENI] = lsu2rvv_GENI_bits_ff_tail_index;
++          |  assign uop_lsu_owner_id_lsu2rvv[GENI] = lsu2rvv_GENI_bits_txnOwner_ctxSlot;
++          |  assign uop_lsu_ctx_gen_lsu2rvv[GENI] = lsu2rvv_GENI_bits_txnOwner_ctxGeneration;
++          |  assign uop_lsu_owner_op_seq_lsu2rvv[GENI] = lsu2rvv_GENI_bits_txnOwner_ownerOpSeq;
++          |  assign uop_lsu_subop_id_lsu2rvv[GENI] = lsu2rvv_GENI_bits_txnOwner_subopId;
++          |  assign uop_lsu_txn_parent_valid_lsu2rvv[GENI] = lsu2rvv_GENI_bits_txnParentValid;
+           |  assign lsu2rvv_GENI_ready = uop_lsu_ready_rvv2lsu[GENI];
+           |""".stripMargin.replaceAll("GENI", i.toString)
+     }
++    for (c <- 0 until p.contextCount) {
++      coreInstantiation += s"  assign uop_lsu_ctx_gen_rvv[$c] = ctxGeneration_$c;\n"
++    }
+ 
+     if (p.enableVme) {
+       coreInstantiation +=
+@@ -505,7 +541,8 @@ object GenerateCoreShimSource {
            |""".stripMargin
      }
  
@@ -12,7 +81,39 @@ index 4dba9de..7d931ae 100644
          |      .N (GENN),
          |      .CONTEXT_COUNT(CTXCOUNT),
          |      .CTX_BITS(CTXBITS),
-@@ -656,7 +657,8 @@ object GenerateCoreShimSource {
+@@ -515,6 +552,7 @@ object GenerateCoreShimSource {
+         |      .rstn(rstn),
+         |      .ctx_select(ctxSelect),
+         |      .ctx_reset(ctxReset),
++        |      .ctx_gen(uop_lsu_ctx_gen_rvv),
+         |      .vstart_update_valid(vstart_update_valid),
+         |      .vstart_update_data(vstart_update_data),
+         |      .vxrm(vxrm),
+@@ -566,6 +604,11 @@ object GenerateCoreShimSource {
+         |      .uop_lsu_wdata_lsu2rvv(uop_lsu_wdata_lsu2rvv),
+         |      .uop_lsu_last_lsu2rvv(uop_lsu_last_lsu2rvv),
+         |      .uop_lsu_ff_tail_index_lsu2rvv(uop_lsu_ff_tail_index_lsu2rvv),
++        |      .uop_lsu_owner_id_lsu2rvv(uop_lsu_owner_id_lsu2rvv),
++        |      .uop_lsu_ctx_gen_lsu2rvv(uop_lsu_ctx_gen_lsu2rvv),
++        |      .uop_lsu_owner_op_seq_lsu2rvv(uop_lsu_owner_op_seq_lsu2rvv),
++        |      .uop_lsu_subop_id_lsu2rvv(uop_lsu_subop_id_lsu2rvv),
++        |      .uop_lsu_txn_parent_valid_lsu2rvv(uop_lsu_txn_parent_valid_lsu2rvv),
+         |      .uop_lsu_ready_rvv2lsu(uop_lsu_ready_rvv2lsu),
+         |      .vcsr_valid(vcsr_valid),
+         |      .vector_csr(vector_csr),
+@@ -598,6 +641,11 @@ object GenerateCoreShimSource {
+           |      .uop_vme2lsu_ready(vme2lsu_ready),
+           |      .uop_lsu2vme_valid(lsu2vme_valid),
+           |      .uop_lsu2vme_data(lsu2vme_bits_data),
++          |      .uop_lsu2vme_owner_id(lsu2vme_bits_txnOwner_ctxSlot),
++          |      .uop_lsu2vme_ctx_gen(lsu2vme_bits_txnOwner_ctxGeneration),
++          |      .uop_lsu2vme_owner_op_seq(lsu2vme_bits_txnOwner_ownerOpSeq),
++          |      .uop_lsu2vme_subop_id(lsu2vme_bits_txnOwner_subopId),
++          |      .uop_lsu2vme_txn_parent_valid(lsu2vme_bits_txnParentValid),
+           |      .uop_lsu2vme_ready(lsu2vme_ready),
+           |      .vmeRtVld_o(vmeRtVld_o),
+           |      .vmeRt_o(vmeRt_o),
+@@ -656,7 +704,8 @@ object GenerateCoreShimSource {
        }
      }
  
@@ -22,8 +123,71 @@ index 4dba9de..7d931ae 100644
                             |  /* verilator lint_on WIDTHTRUNC */
                             |""".stripMargin
      for (i <- 0 until numRetireLanes) {
+@@ -829,6 +878,10 @@ class RvvCoreWrapper(p: Parameters)
+     val flush        = Input(Bool())
+     val ctxSelect = Input(UInt(p.ctxBits.W))
+     val ctxReset = Input(UInt(p.contextCount.W))
++    // C043: live per-Context generation feeding RvvCore's LSU slot
++    // allocation and stale-return invalidation (was tied to 0 in the
++    // generated wrapper's RvvCore instantiation).
++    val ctxGeneration = Input(Vec(p.contextCount, UInt(p.ctxGenerationBits.W)))
+ 
+     val inst = Vec(p.instructionLanes, Flipped(Decoupled(new RvvCompressedInstruction(p))))
+ 
+@@ -1113,6 +1166,7 @@ class RvvCoreShim(p: Parameters) extends Module {
+   rvvCoreWrapper.io.flush := io.flush
+   rvvCoreWrapper.io.ctxSelect := activeCtx
+   rvvCoreWrapper.io.ctxReset := io.ctxReset.asUInt
++  rvvCoreWrapper.io.ctxGeneration := io.ctxGeneration
+   rvvCoreWrapper.io.inst <> io.inst
+   rvvCoreWrapper.io.rs <> io.rs
+   for (i <- 0 until p.instructionLanes) {
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+index 70fe0ca..c18e3eb 100644
+--- a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+@@ -65,6 +65,10 @@ class Lsu2Rvv(p: Parameters) extends Bundle {
+   val data          = UInt(p.rvvVlen.W)
+   val last          = Bool()
+   val ff_tail_index = UInt(log2Ceil(p.rvvVlenb + 1).W)
++  // C043: native parent-key return identity carried by the scalar LSU. See
++  // `LsuTxnOwner`.
++  val txnOwner       = new LsuTxnOwner(p)
++  val txnParentValid = Bool()
+ }
+ 
+ class Rvv2Lsu(p: Parameters) extends Bundle {
+@@ -85,6 +89,28 @@ class Vme2Lsu(p: Parameters) extends Bundle {
+ 
+ class Lsu2Vme(p: Parameters) extends Bundle {
+   val data = UInt(p.rvvVlen.W)
++  // C043: native parent-key return identity carried by the scalar LSU. See
++  // `LsuTxnOwner`.
++  val txnOwner       = new LsuTxnOwner(p)
++  val txnParentValid = Bool()
++}
++
++/** C043: native parent-key return identity. The `OwnerTag` the scalar LSU
++  * captured at uop intake (`LsuSuperSlot.State.owner`, from `io.reqOwner`)
++  * rides unchanged on every completion beat of that instruction — for both
++  * `Lsu2Rvv` and `Lsu2Vme`. It is never recomputed from a live bus beat, the
++  * issuing Context, or the DBus owner of the current cycle. The RVV remap
++  * matches {ctxSlot, ctxGeneration, ownerOpSeq, subopId==0} (plus the exact
++  * load destination); the VME controller matches the same fields against the
++  * load uop's own opaque rob_tag slices. Widths mirror the SV
++  * `CN_OWNER_OP_SEQ_WIDTH`/`CN_SUBOP_ID_WIDTH`/`CN_CTX_GEN_TAG_WIDTH`
++  * defines and the `NativeRobIdentity.pack` field order.
++  */
++class LsuTxnOwner(p: Parameters) extends Bundle {
++  val ctxSlot       = UInt(p.ctxBits.W)
++  val ctxGeneration = UInt(p.ctxGenerationBits.W)
++  val ownerOpSeq    = UInt(p.ownerOpSeqBits.W)
++  val subopId       = UInt(p.subopIdBits.W)
+ }
+ 
+ class NativeScalarResult(p: Parameters) extends Bundle {
 diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
-index 604087a..edc0e14 100644
+index 604087a..be1273d 100644
 --- a/hdl/verilog/rvv/design/RvvCore.sv
 +++ b/hdl/verilog/rvv/design/RvvCore.sv
 @@ -122,9 +122,8 @@ module RvvCore #(parameter N = 4,
@@ -37,7 +201,7 @@ index 604087a..edc0e14 100644
    // VME to LSU (store data)
    output logic [`NUM_BLK-1:0] cn_zvt_flags_valid_o,
    output logic [`NUM_BLK-1:0][`ROB_TAG_WIDTH-1:0] cn_zvt_flags_tag_o,
-@@ -141,8 +140,56 @@ module RvvCore #(parameter N = 4,
+@@ -141,8 +140,68 @@ module RvvCore #(parameter N = 4,
    // VME retirement
    output logic vmeRtVld_o,
    output VMERT_t vmeRt_o,
@@ -54,6 +218,11 @@ index 604087a..edc0e14 100644
 +  input  logic [`ROB_TAG_WIDTH-1:0]       uop_lsu2vme_rob_tag = '0,
 +  input  logic [`ROB_DEPTH_WIDTH-1:0]     uop_lsu2vme_rob_entry = '0,
 +  input  logic [`CN_FLUSH_GEN_WIDTH-1:0]  uop_lsu2vme_flush_gen = '0,
++  // C043 native parent-key return (NexusScalarLsu/LsuV3): the OwnerTag the
++  // scalar LSU captured at uop intake. See UOP_LSU2VME_t field comments.
++  input  logic [`CN_OWNER_OP_SEQ_WIDTH-1:0]             uop_lsu2vme_owner_op_seq = '0,
++  input  logic [`CN_SUBOP_ID_WIDTH-1:0]                 uop_lsu2vme_subop_id = '0,
++  input  logic                                          uop_lsu2vme_txn_parent_valid = 1'b0,
 +  input  logic [15:0]                     uop_lsu2vme_ctx_gen = '0,
 +  input  logic                            uop_lsu2vme_txn_tag_valid = 1'b0,
 +  input  logic                            uop_lsu2vme_isolated = 1'b0,
@@ -87,6 +256,13 @@ index 604087a..edc0e14 100644
 +  input  logic [`NUM_LSU-1:0][15:0]                     uop_lsu_ctx_gen_lsu2rvv = '0,
 +  input  logic [`NUM_LSU-1:0]                           uop_lsu_txn_tag_valid_lsu2rvv = '0,
 +  input  logic [`NUM_LSU-1:0]                           uop_lsu_isolated_lsu2rvv = '0,
++  // C043 native parent-key return (NexusScalarLsu/LsuV3): the OwnerTag the
++  // scalar LSU captured at uop intake; matched by u_lsu_remap on
++  // {owner_id, owner_op_seq, ctx_generation, subop_id==0} plus the exact
++  // load destination. See UOP_LSU2RVV_t field comments.
++  input  logic [`NUM_LSU-1:0][`CN_OWNER_OP_SEQ_WIDTH-1:0] uop_lsu_owner_op_seq_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0][`CN_SUBOP_ID_WIDTH-1:0]     uop_lsu_subop_id_lsu2rvv = '0,
++  input  logic [`NUM_LSU-1:0]                           uop_lsu_txn_parent_valid_lsu2rvv = 1'b0,
 +  output logic [CONTEXT_COUNT-1:0][5:0]                 lsu_inflight_cnt_o,
 +  output logic [CONTEXT_COUNT-1:0]                      lsu_stale_gen_drop_o,
 +  output logic                                          lsu_unmatched_rsp_o,
@@ -95,7 +271,7 @@ index 604087a..edc0e14 100644
  );
    logic [N-1:0] frontend_cmd_valid;
    RVVCmd [N-1:0] frontend_cmd_data;
-@@ -188,7 +235,13 @@ module RvvCore #(parameter N = 4,
+@@ -188,7 +247,13 @@ module RvvCore #(parameter N = 4,
        .config_state(config_state),
        .vme_mtype_valid_o(vme_mtype_valid_o),
        .vme_mtype_data_o(vme_mtype_data_o),
@@ -110,7 +286,7 @@ index 604087a..edc0e14 100644
    );
  
    // Backpressure from backend fifo
-@@ -217,6 +270,12 @@ module RvvCore #(parameter N = 4,
+@@ -217,6 +282,12 @@ module RvvCore #(parameter N = 4,
          uop_lsu_vregfile_data_rvv2lsu[i] = uop_lsu_rvv2lsu[i].vregfile_read_data;
          uop_lsu_v0_valid_rvv2lsu[i] = uop_lsu_rvv2lsu[i].v0_valid;
          uop_lsu_v0_data_rvv2lsu[i] = uop_lsu_rvv2lsu[i].v0_data;
@@ -123,7 +299,7 @@ index 604087a..edc0e14 100644
        end
      end
  
-@@ -231,6 +290,12 @@ module RvvCore #(parameter N = 4,
+@@ -231,6 +302,15 @@ module RvvCore #(parameter N = 4,
          uop_lsu_lsu2rvv[i].ff_tail_index = uop_lsu_ff_tail_index_lsu2rvv[i];
          uop_lsu_lsu2rvv[i].lsu_vstore_last = (
              uop_lsu_valid_lsu2rvv[i] && uop_lsu_last_lsu2rvv[i]);
@@ -133,10 +309,13 @@ index 604087a..edc0e14 100644
 +        uop_lsu_lsu2rvv[i].ctx_generation = uop_lsu_ctx_gen_lsu2rvv[i];
 +        uop_lsu_lsu2rvv[i].txn_tag_valid  = uop_lsu_txn_tag_valid_lsu2rvv[i];
 +        uop_lsu_lsu2rvv[i].isolated       = uop_lsu_isolated_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].owner_op_seq   = uop_lsu_owner_op_seq_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].subop_id       = uop_lsu_subop_id_lsu2rvv[i];
++        uop_lsu_lsu2rvv[i].txn_parent_valid = uop_lsu_txn_parent_valid_lsu2rvv[i];
          `ifdef TB_SUPPORT
                uop_lsu_lsu2rvv[i].uop_pc = 0;
                uop_lsu_lsu2rvv[i].uop_index = 0;
-@@ -302,12 +367,24 @@ module RvvCore #(parameter N = 4,
+@@ -302,12 +382,27 @@ module RvvCore #(parameter N = 4,
    UOP_LSU2VME_t         uop_lsu2vme;
    logic                 uop_lsu2vme_rdy;
  
@@ -164,10 +343,13 @@ index 604087a..edc0e14 100644
 +  assign uop_lsu2vme.ctx_generation = uop_lsu2vme_ctx_gen;
 +  assign uop_lsu2vme.txn_tag_valid  = uop_lsu2vme_txn_tag_valid;
 +  assign uop_lsu2vme.isolated       = uop_lsu2vme_isolated;
++  assign uop_lsu2vme.owner_op_seq   = uop_lsu2vme_owner_op_seq;
++  assign uop_lsu2vme.subop_id       = uop_lsu2vme_subop_id;
++  assign uop_lsu2vme.txn_parent_valid = uop_lsu2vme_txn_parent_valid;
  `ifdef TB_SUPPORT
    assign uop_lsu2vme.uop_pc    = 0;
    assign uop_lsu2vme.uop_index = 0;
-@@ -324,8 +401,13 @@ module RvvCore #(parameter N = 4,
+@@ -324,8 +419,13 @@ module RvvCore #(parameter N = 4,
        .clk(clk),
        .rst_n(rstn),
        .ctx_select_i(ctx_select),
@@ -181,7 +363,7 @@ index 604087a..edc0e14 100644
        .insts_valid_rvs2cq(frontend_cmd_valid),
        .insts_rvs2cq(frontend_cmd_data),
        .insts_ready_cq2rvs(insts_ready_cq2rvs),
-@@ -334,11 +416,11 @@ module RvvCore #(parameter N = 4,
+@@ -334,11 +434,11 @@ module RvvCore #(parameter N = 4,
        .uop_lsu_valid_rvv2lsu(uop_lsu_valid_rvv2lsu),
        .uop_lsu_rvv2lsu(uop_lsu_rvv2lsu),
        .uop_lsu_ready_lsu2rvv(uop_lsu_ready_lsu2rvv),
@@ -194,7 +376,7 @@ index 604087a..edc0e14 100644
        .rt_rvs_rvv2rvs(rt_rvs_rvv2rvs),
        .rt_xrf_valid_rvv2rvs(rt_xrf_valid_rvv2rvs),
        .rt_rvs_ready_rvs2rvv(rt_rvs_ready_rvs2rvv),
-@@ -356,8 +438,16 @@ module RvvCore #(parameter N = 4,
+@@ -356,8 +456,16 @@ module RvvCore #(parameter N = 4,
  
        .cn_flags_valid_o(cn_flags_valid_o),
        .cn_flags_tag_o(cn_flags_tag_o),
@@ -211,7 +393,7 @@ index 604087a..edc0e14 100644
        .trap_valid_rvs2rvv(trap_valid_rvs2rvv),
        .trap_ready_rvv2rvs(trap_ready_rvv2rvs),
        .vcsr_valid(vcsr_valid),
-@@ -380,7 +470,8 @@ module RvvCore #(parameter N = 4,
+@@ -380,7 +488,8 @@ module RvvCore #(parameter N = 4,
        .vmeRtRdy(vmeRtRdy_i),
        .cn_zvt_flags_valid_o(cn_zvt_flags_valid_o),
        .cn_zvt_flags_tag_o(cn_zvt_flags_tag_o),
@@ -527,7 +709,7 @@ index 763153c..7c4faa7 100644
      .uop              (uop),
      .uopRdy           (uopRdy),
 diff --git a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
-index 5f59b7e..50a32dd 100644
+index 5f59b7e..ef80d7b 100644
 --- a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
 +++ b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
 @@ -2,9 +2,13 @@
@@ -554,7 +736,7 @@ index 5f59b7e..50a32dd 100644
    // 
    input  logic    [`ZVT_LMUL-1:0]   uopVld;
    input  ZVT_RS_t [`ZVT_LMUL-1:0]   uop;
-@@ -101,10 +107,18 @@ module zvt_ctrl (
+@@ -101,10 +107,34 @@ module zvt_ctrl (
    // decode
    logic                 isStore, isLoad, isMv2Rvv, isMv2Vme, isZero; 
    logic [`ZVT_LMUL-1:0] isPe;
@@ -567,14 +749,30 @@ index 5f59b7e..50a32dd 100644
    assign isStore = !peBusy && uopVld[0] && uop[0].is_lsu &&  uop[0].is_store && vmelsuRdy && (!uop[0].first_uop_valid || rtCmdRdy);
    assign isLoad  = !peBusy && uopVld[0] && uop[0].is_lsu && !uop[0].is_store && vmelsuresVld && (!uop[0].first_uop_valid || rtCmdRdy);
 -
-+  assign vme_load_owner_ok = !vmelsures.txn_tag_valid || (vmelsures.owner_id == uop[0].owner_id);
-+  assign vme_load_gen_ok   = !vmelsures.txn_tag_valid || (vmelsures.ctx_generation == ctx_gen_i[zvt_owner_slot(uop[0].owner_id)]);
++  // C043: microtag (txn_tag_valid) matches the exact rvv2lsu-beat identity as
++  // before. The native parent key (txn_parent_valid, carried by the scalar
++  // LSU from the OwnerTag captured at uop intake) is checked against THIS
++  // load uop's own opaque rob_tag slices, never against a live Context state
++  // guess; a nonzero subop_id is a foreign completion and never matches.
++  logic vme_load_parent_ok;
++  assign vme_load_parent_ok = !vmelsures.txn_parent_valid ||
++      ((vmelsures.owner_id == uop[0].owner_id) &&
++       (vmelsures.owner_op_seq == uop[0].rob_tag[`CN_TAG_OP_SEQ_MSB:`CN_TAG_OP_SEQ_LSB]) &&
++       (vmelsures.ctx_generation ==
++        uop[0].rob_tag[`CN_TAG_CTX_GEN_MSB:`CN_TAG_CTX_GEN_LSB]) &&
++       (vmelsures.subop_id == '0));
++  assign vme_load_owner_ok = (!vmelsures.txn_tag_valid || (vmelsures.owner_id == uop[0].owner_id)) &&
++                             vme_load_parent_ok;
++  assign vme_load_gen_ok   = (!vmelsures.txn_tag_valid ||
++                              (vmelsures.ctx_generation == ctx_gen_i[zvt_owner_slot(uop[0].owner_id)])) &&
++                             vme_load_parent_ok;
 +  assign vme_load_write_ok = vme_load_owner_ok && vme_load_gen_ok && !vmelsures.isolated;
-+  assign vme_lsu_owner_err_o = isLoad && vmelsures.txn_tag_valid && !vme_load_owner_ok;
++  assign vme_lsu_owner_err_o = isLoad &&
++      ((vmelsures.txn_tag_valid || vmelsures.txn_parent_valid) && !vme_load_owner_ok);
    always_comb begin
      isPe = 'b0;
  
-@@ -225,14 +239,19 @@ module zvt_ctrl (
+@@ -225,14 +255,19 @@ module zvt_ctrl (
          resVme2rvv.fpexp     = 'b0;
        `endif
        end
@@ -602,7 +800,7 @@ index 5f59b7e..50a32dd 100644
    end
  
    // Move and LSU access MT
-@@ -657,12 +676,12 @@ module zvt_ctrl (
+@@ -657,12 +692,12 @@ module zvt_ctrl (
          writeMtPc[3] = uop[0].uop_pc;
        `endif
          readMtIdx   = 'b0;
@@ -1083,7 +1281,7 @@ index 73ec571..0b503ca 100755
      // write back FRF.
      for(genvar i=0; i<`NUM_RT_UOP; i++) begin: gen_rt_frf
 diff --git a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
-index bbe9abc..ed9cc04 100755
+index bbe9abc..a3680f2 100755
 --- a/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
 +++ b/hdl/verilog/rvv/design/rvv_backend_dispatch.sv
 @@ -53,11 +53,12 @@ module rvv_backend_dispatch
@@ -1109,7 +1307,7 @@ index bbe9abc..ed9cc04 100755
  // Dispatch unit sends read request to VRF for vector data.
  // Dispatch unit to VRF unit
  // rd_data would be return from VRF at the current cycle.
-@@ -538,21 +539,27 @@ module rvv_backend_dispatch
+@@ -538,21 +539,33 @@ module rvv_backend_dispatch
              assign rs_dp2lsu[i].vregfile_read_valid = uop_uop2dp[i].vs3_valid;
              assign rs_dp2lsu[i].vregfile_read_addr  = uop_uop2dp[i].dst_index;
              assign rs_dp2lsu[i].vregfile_read_data  = uop_operand[i].vd;
@@ -1148,12 +1346,18 @@ index bbe9abc..ed9cc04 100755
 +           assign mapinfo_dp2lsu[i].owner_id            = uop_uop2dp[i].owner_id;
 +           assign mapinfo_dp2lsu[i].flush_gen           = flush_gen_rob2dp;
 +           assign mapinfo_dp2lsu[i].ctx_generation      = ctx_gen_dp;
-+           assign mapinfo_dp2lsu[i].has_rs              = uop_uop2dp[i].pshlsu_valid;
++           // C043: native parent-key slice of this uop's opaque rob_tag
++           // (NativeRobIdentity owner_op_seq). The LSU-side LsuV3 returns the
++           // OwnerTag it captured at uop intake; the remap matches on it for
++           // returns that carry no RVV microtag (unmasked unit loads never
++           // produce an rvv2lsu beat, so no request-side microtag exists).
++           assign mapinfo_dp2lsu[i].owner_op_seq         = uop_uop2dp[i].rob_tag[`CN_TAG_OP_SEQ_MSB:`CN_TAG_OP_SEQ_LSB];
++           assign mapinfo_dp2lsu[i].has_rs               = uop_uop2dp[i].pshlsu_valid;
            // ROB
            `ifdef TB_SUPPORT
              assign uop_dp2rob[i].uop_pc           = uop_uop2dp[i].uop_pc; 
 diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
-index 907101b..391f1d5 100644
+index 907101b..a966a8d 100644
 --- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
 +++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
 @@ -5,11 +5,39 @@
@@ -1201,7 +1405,7 @@ index 907101b..391f1d5 100644
    lsu_res_valid,
    lsu_res,
    pop_lsu_res,
-@@ -21,95 +49,368 @@ module rvv_backend_lsu_remap
+@@ -21,95 +49,427 @@ module rvv_backend_lsu_remap
    trap_rob_entry_rmp2rob,
    trap_owner_rmp2rob,
    trap_gen_rmp2rob,
@@ -1328,6 +1532,9 @@ index 907101b..391f1d5 100644
 +    logic [`REGIDX_WIDTH-1:0]         vregfile_write_addr;
 +    logic [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
 +    logic [15:0]                      ctx_generation;
++    // C043: native parent key (NativeRobIdentity owner_op_seq slice of the
++    // uop's opaque rob_tag) for matching native LSU parent-key returns.
++    logic [`CN_OWNER_OP_SEQ_WIDTH-1:0] owner_op_seq;
 +    logic [15:0]                      seq;
 +  } slot_t;
 +
@@ -1416,9 +1623,8 @@ index 907101b..391f1d5 100644
 +      for (int k = 0; k < MAP_DEPTH; k++) begin
 +        claimed[c][k] = 1'b0;
 +      end
-     end
--  endgenerate
- 
++    end
++
 +    rsp_matched          = '0;
 +    rsp_stale_gen        = '0;
 +    rsp_unmatched        = '0;
@@ -1442,7 +1648,23 @@ index 907101b..391f1d5 100644
 +      UOP_LSU2RVV_t r;
 +
 +      r = lsu_res[i].uop_lsu2rvv;
-+      rc = r.txn_tag_valid ? owner_slot(r.owner_id) : 0;
++      // C043 response identity classes:
++      //   txn_tag_valid    -> exact RVV microtag {owner_id, rob_entry,
++      //                      flush_gen, ctx_generation} exported on the
++      //                      rvv2lsu issue beat (unchanged C043 path).
++      //   txn_parent_valid -> native parent key {owner_id, owner_op_seq,
++      //                      ctx_generation, subop_id==0} carried by the
++      //                      scalar LSU from the OwnerTag it captured at uop
++      //                      intake (super-slot State.owner). Unmasked unit
++      //                      loads never produce an rvv2lsu beat, so only the
++      //                      parent key exists for them.
++      //   neither          -> legal legacy single-Context FIFO fallback.
++      // Both bits set is malformed and consumed as unmatched.
++      if (r.txn_tag_valid && r.txn_parent_valid) begin
++        rc = 0;
++      end else begin
++        rc = (r.txn_tag_valid || r.txn_parent_valid) ? owner_slot(r.owner_id) : 0;
++      end
 +      rsp_ctx[i] = rc;
 +      rsp_idx[i] = 0;
 +      best_k   = 0;
@@ -1450,7 +1672,12 @@ index 907101b..391f1d5 100644
 +      best_seq = 16'hFFFF;
 +
 +      if (lsu_res_valid[i]) begin
-+        if (r.txn_tag_valid && (r.ctx_generation != ctx_gen_i[rc])) begin
++        if (r.txn_tag_valid && r.txn_parent_valid) begin
++          rsp_unmatched[i]    = 1'b1;
++          lsu_unmatched_rsp_o = 1'b1;
++          pop_lsu_res[i]      = 1'b1;
++        end else if ((r.txn_tag_valid || r.txn_parent_valid) &&
++                     (r.ctx_generation != ctx_gen_i[rc])) begin
 +          // Same-beat stale ctx_generation drop: never touches ROB or VRF.
 +          rsp_stale_gen[i]         = 1'b1;
 +          lsu_stale_gen_drop_o[rc] = 1'b1;
@@ -1465,6 +1692,40 @@ index 907101b..391f1d5 100644
 +                  (slots[rc][k].ctx_generation == r.ctx_generation)) begin
 +                found_k = 1'b1;
 +                best_k  = k;
++              end
++            end
++          end else if (r.txn_parent_valid) begin
++            // Native parent-key match. Load beats require the exact
++            // destination vreg (a multi-beat load writes each uop's own
++            // vreg); two live slots indistinguishable under the full parent
++            // key + destination are rejected as ambiguous. Store beats select
++            // the OLDEST unclaimed same-parent store slot: beats of one store
++            // instruction address its uops in slot-seq (program) order.
++            int n_cand;
++            n_cand = 0;
++            if (r.subop_id != '0) begin
++              // Native parents carry subop_id==0; a nonzero subop never
++              // matches an RVV LSU slot (foreign subop completion).
++              found_k = 1'b0;
++            end else begin
++              for (int k = 0; k < MAP_DEPTH; k++) begin
++                if (slot_live[rc][k] && !claimed[rc][k] &&
++                    slots[rc][k].issued &&
++                    (slots[rc][k].owner_op_seq == r.owner_op_seq) &&
++                    (slots[rc][k].ctx_generation == r.ctx_generation) &&
++                    (slots[rc][k].lsu_is_store ||
++                     (slots[rc][k].vregfile_write_addr == r.vregfile_write_addr))) begin
++                  n_cand++;
++                  if (!found_k ||
++                      (signed'(slots[rc][k].seq - slots[rc][best_k].seq) < 0)) begin
++                    best_k = k;
++                  end
++                  found_k = 1'b1;
++                end
++              end
++              if (found_k && !slots[rc][best_k].lsu_is_store && (n_cand > 1)) begin
++                // Ambiguous load destination: refuse to guess.
++                found_k = 1'b0;
 +              end
 +            end
 +          end else begin
@@ -1526,8 +1787,9 @@ index 907101b..391f1d5 100644
 +          end
 +        end
 +      end
-+    end
-+
+     end
+-  endgenerate
+ 
 +    // Local drain for UNISSUED u_lsu_rs entries of a cancelled Context
 +    // (never touches already-issued external LSU transactions).
 +    cdrain_active        = 1'b0;
@@ -1639,6 +1901,7 @@ index 907101b..391f1d5 100644
 +            slots[dp_c][idx].vregfile_write_addr <= mapinfo_dp[m].vregfile_write_addr;
 +            slots[dp_c][idx].flush_gen           <= mapinfo_dp[m].flush_gen;
 +            slots[dp_c][idx].ctx_generation      <= mapinfo_dp[m].ctx_generation;
++            slots[dp_c][idx].owner_op_seq        <= mapinfo_dp[m].owner_op_seq;
 +            slots[dp_c][idx].seq                 <= next_seq;
 +            next_seq = next_seq + 16'd1;
 +          end
@@ -1706,7 +1969,7 @@ index 3c1d600..af2a5e6 100755
    `ifdef ZVT_ON
    // Every PE block carries its own pipelined parent tag. Four simultaneous
 diff --git a/hdl/verilog/rvv/inc/rvv_backend.svh b/hdl/verilog/rvv/inc/rvv_backend.svh
-index 02003a4..21a6409 100755
+index 02003a4..4a8b2bb 100755
 --- a/hdl/verilog/rvv/inc/rvv_backend.svh
 +++ b/hdl/verilog/rvv/inc/rvv_backend.svh
 @@ -469,7 +469,12 @@ typedef struct packed {
@@ -1723,18 +1986,21 @@ index 02003a4..21a6409 100755
  
   // FMA reservation station struct
  typedef struct packed {   
-@@ -532,7 +537,9 @@ typedef struct packed {
+@@ -532,7 +537,12 @@ typedef struct packed {
    logic	  [`REGIDX_WIDTH-1:0]         vregfile_write_addr;  
    logic   [`CN_OWNER_ID_WIDTH-1:0]    owner_id;
    logic   [`CN_FLUSH_GEN_WIDTH-1:0]   flush_gen;
 -} LSU_MAP_INFO_t; 
 +  logic   [15:0]                      ctx_generation;
++  // C043: native parent-key slice of the dispatching uop's opaque rob_tag
++  // (NativeRobIdentity owner_op_seq field) for matching native LSU returns.
++  logic   [`CN_OWNER_OP_SEQ_WIDTH-1:0] owner_op_seq;
 +  logic                               has_rs;
 +} LSU_MAP_INFO_t;
  
  // LSU feedback to RVV
  typedef struct packed {   
-@@ -549,7 +556,13 @@ typedef struct packed {
+@@ -549,7 +559,22 @@ typedef struct packed {
    logic   [$clog2(`VLENB):0]          ff_tail_index;
    // Store done signal to help ROB retire the store uop
    logic                               lsu_vstore_last;
@@ -1745,11 +2011,20 @@ index 02003a4..21a6409 100755
 +  logic   [15:0]                      ctx_generation;
 +  logic                               txn_tag_valid;
 +  logic                               isolated;
++  // C043 native parent-key return (NexusScalarLsu/LsuV3 path): identity of
++  // the instruction captured from io.reqOwner at LSU uop intake (the
++  // super-slot State.owner), never recomputed from a live bus beat. When
++  // txn_parent_valid=1 the remap matches on {owner_id, owner_op_seq,
++  // ctx_generation, subop_id==0} plus, for load beats, the exact
++  // vregfile_write_addr; stores complete same-parent slots in slot seq order.
++  logic   [`CN_OWNER_OP_SEQ_WIDTH-1:0] owner_op_seq;
++  logic   [`CN_SUBOP_ID_WIDTH-1:0]     subop_id;
++  logic                               txn_parent_valid;
 +} UOP_LSU2RVV_t;
  
  typedef struct packed {   
    UOP_LSU2RVV_t                       uop_lsu2rvv;
-@@ -668,6 +681,11 @@ typedef struct packed {
+@@ -668,6 +693,11 @@ typedef struct packed {
    logic [2:0]	                  uop_index;	
  `endif
    logic [`VLEN-1:0]   			    r_data;		
@@ -1761,7 +2036,7 @@ index 02003a4..21a6409 100755
  } UOP_VME2LSU_t;
  
  typedef struct packed {
-@@ -676,6 +694,13 @@ typedef struct packed {
+@@ -676,6 +706,17 @@ typedef struct packed {
    logic [2:0]	                  uop_index;	
  `endif
    logic [`VLEN-1:0]   			    w_data;		
@@ -1772,6 +2047,46 @@ index 02003a4..21a6409 100755
 +  logic [15:0]                    ctx_generation;
 +  logic                           txn_tag_valid;
 +  logic                           isolated;
++  // C043 native parent-key return, same semantics as UOP_LSU2RVV_t above.
++  logic [`CN_OWNER_OP_SEQ_WIDTH-1:0] owner_op_seq;
++  logic [`CN_SUBOP_ID_WIDTH-1:0]     subop_id;
++  logic                           txn_parent_valid;
  } UOP_LSU2VME_t;
  
  typedef struct packed {
+diff --git a/hdl/verilog/rvv/inc/rvv_backend_define.svh b/hdl/verilog/rvv/inc/rvv_backend_define.svh
+index a11369a..7f4396b 100755
+--- a/hdl/verilog/rvv/inc/rvv_backend_define.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_define.svh
+@@ -148,6 +148,31 @@
+ `ifndef CN_FLUSH_GEN_WIDTH
+   `define CN_FLUSH_GEN_WIDTH    4
+ `endif
++// C043 (W3-02) native parent-key return identity: field layout of the opaque
++// 64-bit `ROB_TAG_WIDTH instruction tag packed by NativeRobIdentity.pack as
++// Cat(ctx_generation, owner_op_seq, slot_generation, rob_slot, ctx_slot).
++// Widths mirror Parameters.{retirementBufferSize=16, slotGenerationBits=8,
++// ownerOpSeqBits=32, subopIdBits=8, ctxGenerationBits=16}; the packing width
++// is asserted at Chisel elaboration (NativeRobIdentity require).
++`ifndef CN_SCALAR_ROB_SLOT_WIDTH
++  `define CN_SCALAR_ROB_SLOT_WIDTH  4
++`endif
++`ifndef CN_SLOT_GEN_WIDTH
++  `define CN_SLOT_GEN_WIDTH         8
++`endif
++`ifndef CN_CTX_GEN_TAG_WIDTH
++  `define CN_CTX_GEN_TAG_WIDTH      16
++`endif
++`ifndef CN_OWNER_OP_SEQ_WIDTH
++  `define CN_OWNER_OP_SEQ_WIDTH     32
++`endif
++`ifndef CN_SUBOP_ID_WIDTH
++  `define CN_SUBOP_ID_WIDTH         8
++`endif
++`define CN_TAG_OP_SEQ_LSB   (((`CN_CONTEXT_COUNT <= 1) ? 1 : $clog2(`CN_CONTEXT_COUNT)) + `CN_SCALAR_ROB_SLOT_WIDTH + `CN_SLOT_GEN_WIDTH)
++`define CN_TAG_OP_SEQ_MSB   (`CN_TAG_OP_SEQ_LSB + `CN_OWNER_OP_SEQ_WIDTH - 1)
++`define CN_TAG_CTX_GEN_LSB  (`CN_TAG_OP_SEQ_MSB + 1)
++`define CN_TAG_CTX_GEN_MSB  (`CN_TAG_CTX_GEN_LSB + `CN_CTX_GEN_TAG_WIDTH - 1)
+ 
+ `define NUM_RT_UOP              4
+ `define PC_WIDTH                32

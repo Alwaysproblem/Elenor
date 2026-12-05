@@ -121,34 +121,37 @@ module coral_tile_scalar_top
   output logic [PROG_SLOTS-1:0] vme_policy_active_o,
   output logic [PROG_SLOTS-1:0] vme_range_active_o,
 
-  // ---- C048 task-level two-ledger evidence (latched, level held) ----
-  output logic          task_flags_valid_o,
-  output logic          task_flags_vme_valid_o,
+  // One observation lane per hardware Context; distinct completions can share an edge.
+  output logic [CONTEXT_COUNT-1:0] task_flags_valid_o,
+  output logic [CONTEXT_COUNT-1:0] task_flags_vme_valid_o,
   output logic          task_flags_collision_o,
-  output logic [63:0]   task_flags_ctx_slot_o,
-  output logic [63:0]   task_flags_ctx_generation_o,
-  output logic [63:0]   task_flags_program_id_o,
-  output logic [63:0]   task_flags_program_version_o,
-  output logic [31:0]   task_flags_program_epoch_o,
-  output logic [63:0]   task_flags_slot_address_o,
-  output logic [4:0]    task_flags_rvv_fflags_o,
-  output logic          task_flags_rvv_vxsat_o,
-  output logic [4:0]    task_flags_vme_fflags_o,
-  output logic          task_flags_task_valid_o,
-  output logic [63:0]   task_flags_task_launch_generation_o,
-  output logic [63:0]   task_flags_task_root_launch_generation_o,
-  output logic [63:0]   task_flags_task_dispatch_ordinal_o,
-  output logic [63:0]   task_flags_task_task_id_o,
-  output logic [63:0]   task_flags_task_context_handle_o
+  output logic [15:0]   task_flags_ctx_generation_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_program_id_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_program_version_o [CONTEXT_COUNT],
+  output logic [31:0]   task_flags_program_epoch_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_slot_address_o [CONTEXT_COUNT],
+  output logic [4:0]    task_flags_rvv_fflags_o [CONTEXT_COUNT],
+  output logic [CONTEXT_COUNT-1:0] task_flags_rvv_vxsat_o,
+  output logic [4:0]    task_flags_vme_fflags_o [CONTEXT_COUNT],
+  output logic [CONTEXT_COUNT-1:0] task_flags_task_valid_o,
+  output logic [63:0]   task_flags_task_launch_generation_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_task_root_launch_generation_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_task_dispatch_ordinal_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_task_task_id_o [CONTEXT_COUNT],
+  output logic [63:0]   task_flags_task_context_handle_o [CONTEXT_COUNT]
 `endif
 );
 
 `ifdef CN_VME_NATIVE
   localparam int unsigned LC_DESC_SLOTS = 4;
   localparam int unsigned MFE_LOCAL_BYTES = 4096;
+  // Every live native Task retains its external view bindings until retirement.
+  // Two three-view matrix Tasks cannot both reach entry in a four-entry table.
+  localparam int unsigned MFE_BINDINGS = CONTEXT_COUNT * LC_DESC_SLOTS;
 `else
   localparam int unsigned LC_DESC_SLOTS = 2;
   localparam int unsigned MFE_LOCAL_BYTES = 2048;
+  localparam int unsigned MFE_BINDINGS = 4;
 `endif
   // frozen generated-header CSR constant widths; repo-convention waiver.
   // Included inside the module scope like every other endpoint module, so
@@ -2062,7 +2065,7 @@ module coral_tile_scalar_top
 `endif
 
   mfe_top #(
-    .INFLIGHT(MFE_INFLIGHT), .LOCAL_BYTES(MFE_LOCAL_BYTES), .BINDINGS(4)
+    .INFLIGHT(MFE_INFLIGHT), .LOCAL_BYTES(MFE_LOCAL_BYTES), .BINDINGS(MFE_BINDINGS)
   ) u_mfe (
     .clk, .rst_n,
 `ifdef CN_VME_NATIVE
@@ -2548,68 +2551,29 @@ module coral_tile_scalar_top
   assign vme_policy_active_o = vme_policy_active_w;
   assign vme_range_active_o  = vme_range_active_w;
 
-  // Task-level successful snapshot: first-win per Task window, held until
-  // the next Task start. A second successful Task arriving unobserved sets
-  // the collision sticky instead of silently replacing the first.
-  logic tf_valid_q, tf_vme_valid_q, tf_collision_q, tf_task_valid_q;
-  logic [63:0] tf_task_lg, tf_task_rlg, tf_task_do, tf_task_tid, tf_task_ch;
-  logic [63:0] tf_ctx_slot, tf_ctx_gen, tf_pid, tf_ver, tf_slot_addr;
-  logic [31:0] tf_epoch;
-  logic [4:0]  tf_rvv, tf_vme;
-  logic        tf_xs;
-  logic [CONTEXT_COUNT-1:0] sn_valid_q;
-  logic [CONTEXT_COUNT-1:0] snap_new_w;
-  int   snap_first_w;
-  logic snap_multi_w;
-  // C049: the Task-flags snapshot is VME-CLASS evidence (C048 two-ledger
-  // result carriers). The authenticated class is captured at the accepted
-  // entry edge (launch_ctl's identity-resolved slot class is combinational
-  // and only guaranteed while the launch identity is live). A Task without a
-  // VME carrier must never publish a VME extension result — its RVV flag
-  // deltas already ride the per-retirement records — and must never arm the
-  // single global snapshot latch. Without this gate two completing scalar/
-  // RVV Tasks in a C2 run latch two snapshots with no intervening entry and
-  // the first-win latch reports a false snapshot collision (the C ABI's
-  // proto_err=6 TICK_ERROR).
-  logic [CONTEXT_COUNT-1:0] task_vme_class_q;
+  // vme_flags_window already latches both ledgers and the installed identity per
+  // Context until THAT Context's next entry. Export its valid rising edge instead
+  // of merging independent completions into a single first-winner register.
+  logic [CONTEXT_COUNT-1:0] sn_valid_q, task_vme_class_q;
   // TaskKey captured at the accepted entry edge, same generation as the
   // flags window. The endpoint owner may be released by the time the
   // snapshot closes, so the snapshot NEVER reads live ep_ctx_owner.
   logic [CONTEXT_COUNT-1:0] saved_owner_valid;
   logic [CONTEXT_COUNT-1:0][15:0] saved_owner_gen;
   logic [CONTEXT_COUNT-1:0][63:0] saved_lg, saved_rlg, saved_do, saved_tid, saved_ch;
-  always_comb begin
-    snap_new_w   = '0;
-    snap_first_w = CONTEXT_COUNT;
-    snap_multi_w = 1'b0;
-    for (int c = 0; c < CONTEXT_COUNT; c++) begin
-      snap_new_w[c] = sn_valid[c] && !sn_valid_q[c] && sn_ok[c] && task_vme_class_q[c];
-      if (snap_new_w[c]) begin
-        if (snap_first_w == CONTEXT_COUNT) snap_first_w = c;
-        else snap_multi_w = 1'b1;
-      end
-    end
-  end
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      tf_valid_q <= 1'b0; tf_vme_valid_q <= 1'b0; tf_collision_q <= 1'b0;
-      tf_task_valid_q <= 1'b0;
-      tf_task_lg <= '0; tf_task_rlg <= '0; tf_task_do <= '0;
-      tf_task_tid <= '0; tf_task_ch <= '0;
-      tf_ctx_slot <= '0; tf_ctx_gen <= '0; tf_pid <= '0; tf_ver <= '0;
-      tf_epoch <= '0; tf_slot_addr <= '0; tf_rvv <= '0; tf_vme <= '0;
-      tf_xs <= 1'b0; sn_valid_q <= '0;
+      task_flags_collision_o <= 1'b0;
+      sn_valid_q <= '0;
       task_vme_class_q <= '0;
       saved_owner_valid <= '0; saved_owner_gen <= '0;
       saved_lg <= '0; saved_rlg <= '0; saved_do <= '0; saved_tid <= '0; saved_ch <= '0;
     end else begin
       sn_valid_q <= sn_valid;
-      if (|core_entry_start_valid) begin
-        tf_valid_q <= 1'b0;
-        tf_vme_valid_q <= 1'b0;
-        tf_collision_q <= 1'b0;
-        tf_task_valid_q <= 1'b0;
-      end
+      // A second successful close of an already closed native window is still
+      // a protocol error. Simultaneous closes of DISTINCT windows are legal.
+      if (|(sn_valid & sn_ok & task_vme_class_q & task_end_ok_w))
+        task_flags_collision_o <= 1'b1;
       // The endpoint's accepted bit establishes ownership. All five TaskKey
       // fields may legitimately be zero for the first task of the first root.
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
@@ -2626,59 +2590,27 @@ module coral_tile_scalar_top
               (ep_ctx_owner[c].ctx.ctx_generation == 64'(core_per_ctx_gen[c*16 +: 16]));
         end
       end
-
-      // One winner per edge: first successful new snapshot wins; a second
-      // one in the same edge sets collision instead of overwriting it.
-      if (snap_first_w != CONTEXT_COUNT) begin
-        if (!tf_valid_q) begin
-          tf_valid_q     <= 1'b1;
-          tf_vme_valid_q <= sn_vme_valid[snap_first_w];
-          tf_ctx_slot    <= 64'(snap_first_w);
-          tf_ctx_gen     <= 64'(sn_gen[snap_first_w]);
-          tf_pid         <= sn_pid[snap_first_w];
-          tf_ver         <= sn_ver[snap_first_w];
-          tf_epoch       <= sn_epoch[snap_first_w];
-          tf_slot_addr   <= sn_slot[snap_first_w];
-          tf_rvv         <= sn_rvv[snap_first_w];
-          tf_xs          <= sn_xs[snap_first_w];
-          tf_vme         <= sn_vme[snap_first_w];
-          if (saved_owner_valid[snap_first_w] &&
-              (saved_owner_gen[snap_first_w] == sn_gen[snap_first_w])) begin
-            tf_task_valid_q <= 1'b1;
-            tf_task_lg  <= saved_lg[snap_first_w];
-            tf_task_rlg <= saved_rlg[snap_first_w];
-            tf_task_do  <= saved_do[snap_first_w];
-            tf_task_tid <= saved_tid[snap_first_w];
-            tf_task_ch  <= saved_ch[snap_first_w];
-          end else begin
-            tf_task_valid_q <= 1'b0;
-          end
-          if (snap_multi_w) tf_collision_q <= 1'b1;
-        end else begin
-          tf_collision_q <= 1'b1;
-        end
-      end
     end
   end
 
-  assign task_flags_valid_o      = tf_valid_q;
-  assign task_flags_vme_valid_o  = tf_vme_valid_q;
-  assign task_flags_collision_o  = tf_collision_q;
-  assign task_flags_ctx_slot_o   = tf_ctx_slot;
-  assign task_flags_ctx_generation_o = tf_ctx_gen;
-  assign task_flags_program_id_o = tf_pid;
-  assign task_flags_program_version_o = tf_ver;
-  assign task_flags_program_epoch_o = tf_epoch;
-  assign task_flags_slot_address_o = tf_slot_addr;
-  assign task_flags_rvv_fflags_o = tf_rvv;
-  assign task_flags_rvv_vxsat_o  = tf_xs;
-  assign task_flags_vme_fflags_o = tf_vme;
-  assign task_flags_task_valid_o = tf_task_valid_q;
-  assign task_flags_task_launch_generation_o = tf_task_lg;
-  assign task_flags_task_root_launch_generation_o = tf_task_rlg;
-  assign task_flags_task_dispatch_ordinal_o = tf_task_do;
-  assign task_flags_task_task_id_o = tf_task_tid;
-  assign task_flags_task_context_handle_o = tf_task_ch;
+  for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_native_result
+    assign task_flags_valid_o[c] = sn_valid[c] && !sn_valid_q[c] && sn_ok[c] && task_vme_class_q[c];
+    assign task_flags_vme_valid_o[c] = sn_vme_valid[c];
+    assign task_flags_ctx_generation_o[c] = sn_gen[c];
+    assign task_flags_program_id_o[c] = sn_pid[c];
+    assign task_flags_program_version_o[c] = sn_ver[c];
+    assign task_flags_program_epoch_o[c] = sn_epoch[c];
+    assign task_flags_slot_address_o[c] = sn_slot[c];
+    assign task_flags_rvv_fflags_o[c] = sn_rvv[c];
+    assign task_flags_rvv_vxsat_o[c] = sn_xs[c];
+    assign task_flags_vme_fflags_o[c] = sn_vme[c];
+    assign task_flags_task_valid_o[c] = saved_owner_valid[c] && saved_owner_gen[c] == sn_gen[c];
+    assign task_flags_task_launch_generation_o[c] = saved_lg[c];
+    assign task_flags_task_root_launch_generation_o[c] = saved_rlg[c];
+    assign task_flags_task_dispatch_ordinal_o[c] = saved_do[c];
+    assign task_flags_task_task_id_o[c] = saved_tid[c];
+    assign task_flags_task_context_handle_o[c] = saved_ch[c];
+  end
 
   vme_launch_mover #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .DESC_COUNT(3), .EP_DESC_SLOTS(EP_DESC_SLOTS)

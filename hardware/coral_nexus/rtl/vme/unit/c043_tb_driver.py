@@ -33,6 +33,7 @@ C042_DRIVER_PATH = H_ROOT / "rtl/vme/percontext/tb_driver.py"
 PATCH_0202 = H_ROOT / "patches/w3/0202-rvv-cfg-flags-lsu-cancel.patch"
 MUTANT_CANCEL = H_ROOT / "patches/w3/mutants/0202-cancel-clear-inflight.patch"
 MUTANT_OWNER = H_ROOT / "patches/w3/mutants/0202-strip-lsu-rsp-owner.patch"
+MUTANT_PARENT = H_ROOT / "patches/w3/mutants/0202-strip-parent-key.patch"
 MEM_RTL_DIR = H_ROOT / "rtl/memory"
 
 
@@ -255,11 +256,30 @@ def run_all(out_dir: Path, include_c1: bool = True, include_mutants: bool = True
         include_c031_mem=True,
       )
 
+    mutant_parent: dict[str, Any] | None = None
+    if include_mutants:
+      mp_src = tmp / "mutant_parent_src"
+      mp_build = tmp / "mutant_parent_build"
+      c042._materialize_coralnpu(mp_src, extra_patch=MUTANT_PARENT)
+      mutant_parent = _run_tb(
+        c042,
+        mp_src / "coralnpu",
+        mp_build,
+        out_dir,
+        top_module="tb_rvv_lsu_owner",
+        tb_rel_path="unit/tb_rvv_lsu_owner.sv",
+        begin_marker="LSU_OWNER_JSON_BEGIN",
+        end_marker="LSU_OWNER_JSON_END",
+        label="mutant_strip_parent_key",
+        include_c031_mem=True,
+      )
+
     summary = {
       "schema": "cn_w3_c043_summary/v1",
       "patch_0202_sha256": c042._sha256_file(PATCH_0202),
       "mutant_cancel_sha256": c042._sha256_file(MUTANT_CANCEL),
       "mutant_owner_sha256": c042._sha256_file(MUTANT_OWNER),
+      "mutant_parent_sha256": c042._sha256_file(MUTANT_PARENT),
       "materialize_manifest_sha256": c042._sha256_file(clean_src / "materialize_manifest.json"),
       "materialize_patches": clean_manifest.get("patches_applied", []),
       "cfg_flags_c2": cfg_flags_c2,
@@ -268,6 +288,7 @@ def run_all(out_dir: Path, include_c1: bool = True, include_mutants: bool = True
       "owner_cancel_c2": owner_cancel_c2,
       "mutant_cancel_clear_inflight": mutant_cancel,
       "mutant_strip_lsu_rsp_owner": mutant_owner,
+      "mutant_strip_parent_key": mutant_parent,
       "overall_pass": (
         bool(cfg_flags_c2.get("overall_pass"))
         and (cfg_flags_c1 is None or bool(cfg_flags_c1.get("overall_pass")))
@@ -287,6 +308,16 @@ def run_all(out_dir: Path, include_c1: bool = True, include_mutants: bool = True
             and (
               mutant_owner["cases"]["3b_bp_ooo"]["pass"] is False
               or mutant_owner["cases"]["3c_vme_lsu"]["pass"] is False
+            )
+          )
+        )
+        and (
+          mutant_parent is None
+          or (
+            mutant_parent.get("overall_pass") is False
+            and (
+              mutant_parent["cases"]["3f_parent_reject"]["pass"] is False
+              or mutant_parent["cases"]["3d_ctx1_parent"]["pass"] is False
             )
           )
         )

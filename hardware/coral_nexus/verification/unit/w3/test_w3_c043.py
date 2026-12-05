@@ -31,6 +31,7 @@ DRIVER_PATH = REPO_ROOT / "hardware/coral_nexus/rtl/vme/unit/c043_tb_driver.py"
 PATCH_0202 = REPO_ROOT / "hardware/coral_nexus/patches/w3/0202-rvv-cfg-flags-lsu-cancel.patch"
 MUTANT_CANCEL = REPO_ROOT / "hardware/coral_nexus/patches/w3/mutants/0202-cancel-clear-inflight.patch"
 MUTANT_OWNER = REPO_ROOT / "hardware/coral_nexus/patches/w3/mutants/0202-strip-lsu-rsp-owner.patch"
+MUTANT_PARENT = REPO_ROOT / "hardware/coral_nexus/patches/w3/mutants/0202-strip-parent-key.patch"
 
 
 def _load_driver() -> Any:
@@ -61,6 +62,7 @@ def test_c043_artifacts_present() -> None:
   assert (REPO_ROOT / "hardware/coral_nexus/rtl/vme/unit/tb_rvv_cfg_flags.sv").is_file()
   assert (REPO_ROOT / "hardware/coral_nexus/rtl/vme/unit/tb_rvv_lsu_owner.sv").is_file()
   assert (REPO_ROOT / "hardware/coral_nexus/rtl/vme/unit/tb_rvv_owner_cancel.sv").is_file()
+  assert MUTANT_PARENT.is_file()
 
 
 def test_c043_cfg_and_flags_c2_pass(c043_report: dict[str, Any]) -> None:
@@ -140,6 +142,22 @@ def test_c043_mutant_cancel_clear_inflight_fails(c043_report: dict[str, Any]) ->
   assert c4a["pass"] is False
   assert c4a["inflight_after_cancel"] == 0
   assert c4a["unmatched_rsp"] >= 1
+
+
+def test_c043_parent_key_round_trip_pass(c043_report: dict[str, Any]) -> None:
+  r = c043_report["lsu_owner_c2"]
+  cases = r["cases"]
+  assert cases["3d_ctx1_parent"]["pass"] is True
+  assert cases["3e_parent_ooo"]["pass"] is True
+  assert cases["3f_parent_reject"]["pass"] is True
+  assert cases["3g_parent_stale"]["pass"] is True
+  assert cases["3h_vme_parent"]["pass"] is True
+
+
+def test_c043_mutant_strip_parent_key_fails(c043_report: dict[str, Any]) -> None:
+  m = c043_report["mutant_strip_parent_key"]
+  assert m["overall_pass"] is False
+  assert m["cases"]["3f_parent_reject"]["pass"] is False
 
 
 def test_c043_mutant_strip_lsu_rsp_owner_fails(c043_report: dict[str, Any]) -> None:

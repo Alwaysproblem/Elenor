@@ -80,6 +80,10 @@ module tb_rvv_lsu_owner;
   logic [`NUM_LSU-1:0][15:0]                     uop_lsu_ctx_gen_lsu2rvv;
   logic [`NUM_LSU-1:0]                           uop_lsu_txn_tag_valid_lsu2rvv;
   logic [`NUM_LSU-1:0]                           uop_lsu_isolated_lsu2rvv;
+  // C043 native parent-key return identity (LSU OwnerTag captured at intake)
+  logic [`NUM_LSU-1:0][`CN_OWNER_OP_SEQ_WIDTH-1:0] uop_lsu_owner_op_seq_lsu2rvv;
+  logic [`NUM_LSU-1:0][`CN_SUBOP_ID_WIDTH-1:0]     uop_lsu_subop_id_lsu2rvv;
+  logic [`NUM_LSU-1:0]                           uop_lsu_txn_parent_valid_lsu2rvv;
   logic [`NUM_LSU-1:0]                     uop_lsu_ready_rvv2lsu;
 
   logic                                    rvv_idle;
@@ -110,6 +114,10 @@ module tb_rvv_lsu_owner;
   logic [15:0]                             uop_lsu2vme_ctx_gen;
   logic                                    uop_lsu2vme_txn_tag_valid;
   logic                                    uop_lsu2vme_isolated;
+  // C043 native parent-key return identity (LSU OwnerTag captured at intake)
+  logic [`CN_OWNER_OP_SEQ_WIDTH-1:0]       uop_lsu2vme_owner_op_seq;
+  logic [`CN_SUBOP_ID_WIDTH-1:0]           uop_lsu2vme_subop_id;
+  logic                                    uop_lsu2vme_txn_parent_valid;
   logic                                    vme_lsu_owner_err_o;
 `endif
 
@@ -168,6 +176,9 @@ module tb_rvv_lsu_owner;
     .uop_lsu_ctx_gen_lsu2rvv        (uop_lsu_ctx_gen_lsu2rvv),
     .uop_lsu_txn_tag_valid_lsu2rvv  (uop_lsu_txn_tag_valid_lsu2rvv),
     .uop_lsu_isolated_lsu2rvv       (uop_lsu_isolated_lsu2rvv),
+    .uop_lsu_owner_op_seq_lsu2rvv   (uop_lsu_owner_op_seq_lsu2rvv),
+    .uop_lsu_subop_id_lsu2rvv          (uop_lsu_subop_id_lsu2rvv),
+    .uop_lsu_txn_parent_valid_lsu2rvv (uop_lsu_txn_parent_valid_lsu2rvv),
     .uop_lsu_ready_rvv2lsu          (uop_lsu_ready_rvv2lsu),
     .vcsr_ready                     (1'b1),
     .rvv_idle                       (rvv_idle),
@@ -196,6 +207,9 @@ module tb_rvv_lsu_owner;
     .uop_lsu2vme_ctx_gen            (uop_lsu2vme_ctx_gen),
     .uop_lsu2vme_txn_tag_valid      (uop_lsu2vme_txn_tag_valid),
     .uop_lsu2vme_isolated           (uop_lsu2vme_isolated),
+    .uop_lsu2vme_owner_op_seq       (uop_lsu2vme_owner_op_seq),
+    .uop_lsu2vme_subop_id              (uop_lsu2vme_subop_id),
+    .uop_lsu2vme_txn_parent_valid   (uop_lsu2vme_txn_parent_valid),
     .vme_lsu_owner_err_o            (vme_lsu_owner_err_o),
     .vmeRtRdy_i                     (1'b1)
 `endif
@@ -308,6 +322,7 @@ module tb_rvv_lsu_owner;
 
   // Counters & monitors
   int          unmatched_rsp_cnt = 0;
+  int          stale_gen_cnt = 0;
   int          vme_owner_err_cnt = 0;
   logic [31:0] last_xrf [2];
   int          xrf_cnt [2];
@@ -317,6 +332,7 @@ module tb_rvv_lsu_owner;
   always @(posedge clk) begin
     if (rstn) begin
       if (lsu_unmatched_rsp_o) unmatched_rsp_cnt <= unmatched_rsp_cnt + 1;
+      if (lsu_stale_gen_drop_o[0] || lsu_stale_gen_drop_o[1]) stale_gen_cnt <= stale_gen_cnt + 1;
 `ifdef ZVT_ON
       if (vme_lsu_owner_err_o) vme_owner_err_cnt <= vme_owner_err_cnt + 1;
 `endif
@@ -536,6 +552,46 @@ module tb_rvv_lsu_owner;
     uop_lsu_valid_lsu2rvv[0] = 1'b0;
   endtask
 
+  // C043: 64-bit parent tag whose NativeRobIdentity slices are
+  // owner_op_seq = seq, ctx_generation = 1, low bits a distinct pc.
+  function automatic logic [63:0] ptag(input logic [31:0] seq, input int ctx);
+    return (64'(seq) << `CN_TAG_OP_SEQ_LSB) | (64'd1 << `CN_TAG_CTX_GEN_LSB) | 64'(ctx);
+  endfunction
+
+  // Native parent-key completion: the identity an LsuV3 super-slot would
+  // return from its State.owner (captured at uop intake). No microtag.
+  task automatic send_lsu_rsp_parent(
+    input int                                  owner,
+    input logic [`CN_OWNER_OP_SEQ_WIDTH-1:0]   op_seq,
+    input logic [15:0]                         cgen,
+    input logic [4:0]                          vd,
+    input logic [127:0]                        data,
+    input logic [`CN_SUBOP_ID_WIDTH-1:0]       subop = '0
+  );
+    int guard = 0;
+    uop_lsu_valid_lsu2rvv[0]            = 1'b1;
+    uop_lsu_addr_lsu2rvv[0]             = vd;
+    uop_lsu_wdata_lsu2rvv[0]            = data;
+    uop_lsu_last_lsu2rvv[0]             = 1'b0;
+    uop_lsu_ff_tail_index_lsu2rvv[0]    = '0;
+    uop_lsu_owner_id_lsu2rvv[0]         = owner[0];
+    uop_lsu_rob_entry_lsu2rvv[0]        = '0;
+    uop_lsu_flush_gen_lsu2rvv[0]        = '0;
+    uop_lsu_ctx_gen_lsu2rvv[0]          = cgen;
+    uop_lsu_txn_tag_valid_lsu2rvv[0]    = 1'b0;
+    uop_lsu_isolated_lsu2rvv[0]         = 1'b0;
+    uop_lsu_owner_op_seq_lsu2rvv[0]     = op_seq;
+    uop_lsu_subop_id_lsu2rvv[0]            = subop;
+    uop_lsu_txn_parent_valid_lsu2rvv[0] = 1'b1;
+    while (!uop_lsu_ready_rvv2lsu[0] && guard < 50) begin
+      tick();
+      guard++;
+    end
+    tick();
+    uop_lsu_valid_lsu2rvv[0]            = 1'b0;
+    uop_lsu_txn_parent_valid_lsu2rvv[0] = 1'b0;
+  endtask
+
   task automatic wait_idle(input int max_cyc = 200);
     int k = 0;
     while (!rvv_idle && k < max_cyc) begin
@@ -564,6 +620,9 @@ module tb_rvv_lsu_owner;
     uop_lsu_ctx_gen_lsu2rvv = '0;
     uop_lsu_txn_tag_valid_lsu2rvv = '0;
     uop_lsu_isolated_lsu2rvv = '0;
+    uop_lsu_owner_op_seq_lsu2rvv = '0;
+    uop_lsu_subop_id_lsu2rvv = '0;
+    uop_lsu_txn_parent_valid_lsu2rvv = '0;
 `ifdef ZVT_ON
     uop_vme2lsu_ready = 1'b0;
     uop_lsu2vme_valid = 1'b0;
@@ -575,6 +634,9 @@ module tb_rvv_lsu_owner;
     uop_lsu2vme_ctx_gen = '0;
     uop_lsu2vme_txn_tag_valid = 1'b0;
     uop_lsu2vme_isolated = 1'b0;
+    uop_lsu2vme_owner_op_seq = '0;
+    uop_lsu2vme_subop_id = '0;
+    uop_lsu2vme_txn_parent_valid = 1'b0;
 `endif
     lsu_req_valid = '0; lsu_rsp_ready = '0; lsu_cancel = '0;
     lsu_cancel_gen[0] = '0; lsu_cancel_gen[1] = '0;
@@ -585,6 +647,7 @@ module tb_rvv_lsu_owner;
     cfg_valid = 1'b0; cfg_ctx = '0; cfg_gen = '0;
     for (int w = 0; w < SLOT_COUNT; w++) cfg_win[w] = '0;
     unmatched_rsp_cnt = 0;
+    stale_gen_cnt = 0;
     vme_owner_err_cnt = 0;
     rstn = 1'b0;
     repeat (4) tick();
@@ -596,6 +659,11 @@ module tb_rvv_lsu_owner;
   bit pass_3a_rvv_masked = 1'b0;
   bit pass_3b_bp_ooo     = 1'b0;
   bit pass_3c_vme_lsu    = 1'b0;
+  bit pass_3d_ctx1_parent = 1'b0;
+  bit pass_3e_parent_ooo  = 1'b0;
+  bit pass_3f_parent_rej  = 1'b0;
+  bit pass_3g_parent_stale = 1'b0;
+  bit pass_3h_vme_parent  = 1'b0;
   logic [127:0] obs_3a_ctx0_vrf = '0;
   logic [127:0] obs_3a_ctx1_vrf = '0;
   bit           obs_3b_ctx1_first = 1'b0;
@@ -604,6 +672,19 @@ module tb_rvv_lsu_owner;
   logic [127:0] obs_3c_ctx0_vtse = '0;
   logic [127:0] obs_3c_ctx1_vtse = '0;
   int           obs_3c_foreign_err = 0;
+  logic [127:0] obs_3d_ctx1_vrf = '0;
+  logic [127:0] obs_3e_ctx0_vrf = '0;
+  logic [127:0] obs_3e_ctx1_vrf = '0;
+  int           obs_3f_unmatched = 0;
+  int           obs_3g_stale_drops = 0;
+  int           obs_3h_foreign_err = 0;
+  // C031 conservation is latched at the END of case 3c (before any later
+  // hard_reset wipes the mslot's accepted/terminal counters): the new
+  // direct-return cases 3d.. reset the DUT, so live counters would read a
+  // vacuous 0==0 at JSON time. The green criteria are unchanged.
+  int           cons_acc0 = 0, cons_term0 = 0, cons_acc1 = 0, cons_term1 = 0;
+  int           cons_out0 = 0, cons_out1 = 0;
+  bit           cons_inv = 1'b0;
 
   initial begin
     // =====================================================================
@@ -891,6 +972,191 @@ module tb_rvv_lsu_owner;
     pass_3c_vme_lsu = 1'b1;
 `endif
 
+    cons_acc0 = lsu_accepted[0]; cons_term0 = lsu_terminal[0];
+    cons_acc1 = lsu_accepted[1]; cons_term1 = lsu_terminal[1];
+    cons_out0 = lsu_outstanding[0]; cons_out1 = lsu_outstanding[1];
+    cons_inv  = lsu_inv_err;
+
+    // =====================================================================
+    // CASE 3d: ctx1 UNMASKED unit vle32.v (no rvv2lsu beat, born-issued
+    // remap slot) completed by a NATIVE PARENT-KEY return. This is the
+    // C043 oneTile deadlock path: identity comes only from the OwnerTag the
+    // scalar LSU captured at uop intake.
+    // =====================================================================
+    begin
+      automatic logic [127:0] pd = {4{32'hC1C1_0D0D}};
+      automatic int g;
+      hard_reset();
+      issue_one(0, 64'h4400, RVV, enc_vsetivli_e32_m1_vl4());
+      issue_one(1, 64'h4401, RVV, enc_vsetivli_e32_m1_vl4());
+      wait_idle();
+      issue_one(1, ptag(32'h41, 1), LOAD, enc_vle32_v(5'd8, 1'b1));
+      g = 0;
+      while ((lsu_inflight_cnt_o[1] == 0) && g < 100) begin tick(); g++; end
+      send_lsu_rsp_parent(1, 32'h41, 16'd1, 5'd8, pd);
+      wait_idle();
+      obs_3d_ctx1_vrf = last_vrf_ret[1];
+      pass_3d_ctx1_parent =
+        (vrf_ret_cnt[1] == 1) && (obs_3d_ctx1_vrf === pd) &&
+        (unmatched_rsp_cnt == 0) && (lsu_inflight_cnt_o[1] == 0);
+    end
+
+    // =====================================================================
+    // CASE 3e: dual-Context parent-key loads, ctx1 completion FIRST
+    // (out-of-order across Contexts on the native path).
+    // =====================================================================
+    begin
+      automatic logic [127:0] pa = {4{32'hE0E0_0A0A}};
+      automatic logic [127:0] pb = {4{32'hE1E1_0B0B}};
+      automatic int g;
+      hard_reset();
+      issue_one(0, 64'h4500, RVV, enc_vsetivli_e32_m1_vl4());
+      issue_one(1, 64'h4501, RVV, enc_vsetivli_e32_m1_vl4());
+      wait_idle();
+      issue_one(0, ptag(32'h51, 0), LOAD, enc_vle32_v(5'd9, 1'b1));
+      issue_one(1, ptag(32'h52, 1), LOAD, enc_vle32_v(5'd9, 1'b1));
+      g = 0;
+      while (((lsu_inflight_cnt_o[0] == 0) || (lsu_inflight_cnt_o[1] == 0)) && g < 100) begin
+        tick(); g++;
+      end
+      send_lsu_rsp_parent(1, 32'h52, 16'd1, 5'd9, pb);
+      send_lsu_rsp_parent(0, 32'h51, 16'd1, 5'd9, pa);
+      wait_idle();
+      obs_3e_ctx0_vrf = last_vrf_ret[0];
+      obs_3e_ctx1_vrf = last_vrf_ret[1];
+      pass_3e_parent_ooo =
+        (vrf_ret_cnt[0] == 1) && (vrf_ret_cnt[1] == 1) &&
+        (obs_3e_ctx0_vrf === pa) && (obs_3e_ctx1_vrf === pb) &&
+        (unmatched_rsp_cnt == 0) &&
+        (lsu_inflight_cnt_o[0] == 0) && (lsu_inflight_cnt_o[1] == 0);
+    end
+
+    // =====================================================================
+    // CASE 3f: foreign parent key (op_seq of a never-dispatched instruction)
+    // and a nonzero subop_id completion MUST be rejected without touching
+    // any live slot; the real completions then finish both Contexts.
+    // =====================================================================
+    begin
+      automatic logic [127:0] c0 = {4{32'hF0F0_1010}};
+      automatic logic [127:0] c1 = {4{32'hF1F1_1111}};
+      automatic int g;
+      automatic int unm_before;
+      hard_reset();
+      issue_one(0, 64'h4600, RVV, enc_vsetivli_e32_m1_vl4());
+      issue_one(1, 64'h4601, RVV, enc_vsetivli_e32_m1_vl4());
+      wait_idle();
+      issue_one(0, ptag(32'h61, 0), LOAD, enc_vle32_v(5'd10, 1'b1));
+      issue_one(1, ptag(32'h62, 1), LOAD, enc_vle32_v(5'd10, 1'b1));
+      g = 0;
+      while (((lsu_inflight_cnt_o[0] == 0) || (lsu_inflight_cnt_o[1] == 0)) && g < 100) begin
+        tick(); g++;
+      end
+      unm_before = unmatched_rsp_cnt;
+      send_lsu_rsp_parent(1, 32'h99, 16'd1, 5'd10, {4{32'hFAFA_9999}});
+      send_lsu_rsp_parent(1, 32'h62, 16'd1, 5'd10, {4{32'hFAFA_8888}}, 8'd3);
+      send_lsu_rsp_parent(1, 32'h62, 16'd1, 5'd10, c1);
+      send_lsu_rsp_parent(0, 32'h61, 16'd1, 5'd10, c0);
+      wait_idle();
+      obs_3f_unmatched = unmatched_rsp_cnt - unm_before;
+      pass_3f_parent_rej =
+        (obs_3f_unmatched == 2) &&
+        (vrf_ret_cnt[0] == 1) && (vrf_ret_cnt[1] == 1) &&
+        (last_vrf_ret[0] === c0) && (last_vrf_ret[1] === c1) &&
+        (lsu_inflight_cnt_o[0] == 0) && (lsu_inflight_cnt_o[1] == 0);
+    end
+
+`ifdef ZVT_ON
+    // =====================================================================
+    // CASE 3h: VME vtle32 via NATIVE PARENT-KEY lsu2vme return on ctx1
+    // (identity checked against the load uop's own rob_tag slices), plus a
+    // wrong-op_seq foreign return that must raise vme_lsu_owner_err_o and
+    // leave the tile untouched.
+    // =====================================================================
+    begin
+      automatic logic [127:0] good = {4{32'h5A5A_3C3C}};
+      automatic logic [127:0] rb = '0;
+      automatic int g;
+      automatic int err_before;
+      hard_reset();
+      issue_one(0, 64'h4700, RVV, enc_msetmtype(), (32'd16 << 10) | (32'd1 << 5) | 32'd1, 32'h0000_00D2);
+      issue_one(0, 64'h4704, RVV, enc_msettn(5'd3), 32'd4);
+      issue_one(1, 64'h4701, RVV, enc_msetmtype(), (32'd16 << 10) | (32'd1 << 5) | 32'd1, 32'h0000_00D2);
+      issue_one(1, 64'h4705, RVV, enc_msettn(5'd3), 32'd4);
+      wait_idle();
+
+      // Good parent-key tile load into ctx1 tile 5.
+      issue_one(1, ptag(32'h71, 1), LOAD, enc_vtle32(), 32'd0, mk_tss(4'd5, 1'b0, 4'd0));
+      uop_lsu2vme_valid           = 1'b1;
+      uop_lsu2vme_data            = good;
+      uop_lsu2vme_owner_id        = 1'b1;
+      uop_lsu2vme_rob_tag         = ptag(32'h71, 1);
+      uop_lsu2vme_ctx_gen         = 16'd1;
+      uop_lsu2vme_txn_tag_valid   = 1'b0;
+      uop_lsu2vme_isolated        = 1'b0;
+      uop_lsu2vme_owner_op_seq    = 32'h71;
+      uop_lsu2vme_subop_id        = '0;
+      uop_lsu2vme_txn_parent_valid = 1'b1;
+      g = 0; while (!uop_lsu2vme_ready && g < 50) begin tick(); g++; end
+      tick();
+      uop_lsu2vme_valid = 1'b0;
+      uop_lsu2vme_txn_parent_valid = 1'b0;
+      wait_idle();
+
+      // Foreign parent key (op_seq never dispatched) into the SAME tile:
+      // must be rejected with vme_lsu_owner_err_o and no tile corruption.
+      err_before = vme_owner_err_cnt;
+      issue_one(1, ptag(32'h72, 1), LOAD, enc_vtle32(), 32'd0, mk_tss(4'd5, 1'b0, 4'd0));
+      uop_lsu2vme_valid           = 1'b1;
+      uop_lsu2vme_data            = {4{32'hBAD2_BAD2}};
+      uop_lsu2vme_owner_id        = 1'b1;
+      uop_lsu2vme_rob_tag         = ptag(32'h72, 1);
+      uop_lsu2vme_ctx_gen         = 16'd1;
+      uop_lsu2vme_txn_tag_valid   = 1'b0;
+      uop_lsu2vme_isolated        = 1'b0;
+      uop_lsu2vme_owner_op_seq    = 32'h99;
+      uop_lsu2vme_subop_id        = '0;
+      uop_lsu2vme_txn_parent_valid = 1'b1;
+      g = 0; while (!uop_lsu2vme_ready && g < 50) begin tick(); g++; end
+      tick();
+      uop_lsu2vme_valid = 1'b0;
+      uop_lsu2vme_txn_parent_valid = 1'b0;
+      wait_idle();
+      obs_3h_foreign_err = vme_owner_err_cnt - err_before;
+
+      issue_one(1, ptag(32'h73, 1), STORE, enc_vtse32(), 32'd0, mk_tss(4'd5, 1'b0, 4'd0));
+      g = 0; while (!uop_vme2lsu_valid && g < 100) begin tick(); g++; end
+      if (uop_vme2lsu_valid) begin
+        rb = uop_vme2lsu_data;
+        uop_vme2lsu_ready = 1'b1; tick(); uop_vme2lsu_ready = 1'b0;
+      end
+      wait_idle();
+      pass_3h_vme_parent = (obs_3h_foreign_err >= 1) && (rb === good);
+    end
+`else
+    pass_3h_vme_parent = 1'b1;
+`endif
+
+    // =====================================================================
+    // CASE 3g: stale ctx_generation parent-key return (Context reuse) is
+    // dropped same-beat with lsu_stale_gen_drop_o and never writes the VRF.
+    // Kept last: the old-generation ROB entry intentionally never completes.
+    // =====================================================================
+    begin
+      automatic int g;
+      hard_reset();
+      issue_one(1, 64'h4801, RVV, enc_vsetivli_e32_m1_vl4());
+      wait_idle();
+      issue_one(1, ptag(32'h81, 1), LOAD, enc_vle32_v(5'd11, 1'b1));
+      g = 0;
+      while ((lsu_inflight_cnt_o[1] == 0) && g < 100) begin tick(); g++; end
+      ctx_gen[1] = 16'd2;  // Context reuse: live generation advances
+      tick();
+      send_lsu_rsp_parent(1, 32'h81, 16'd1, 5'd11, {4{32'h5757_01D0}});
+      repeat (8) tick();
+      obs_3g_stale_drops = stale_gen_cnt;
+      pass_3g_parent_stale = (obs_3g_stale_drops == 1) && (vrf_ret_cnt[1] == 0);
+    end
+
     $display("LSU_OWNER_JSON_BEGIN");
     $display("{");
     $display("  \"schema\": \"cn_w3_c043_lsu_owner/v1\",");
@@ -899,18 +1165,32 @@ module tb_rvv_lsu_owner;
              pass_3a_rvv_masked ? "true" : "false", obs_3a_ctx0_vrf, obs_3a_ctx1_vrf);
     $display("    \"3b_bp_ooo\": {\"pass\": %s, \"ctx1_first\": %s, \"unmatched_rsp\": %0d},",
              pass_3b_bp_ooo ? "true" : "false", obs_3b_ctx1_first ? "true" : "false", unmatched_rsp_cnt);
-    $display("    \"3c_vme_lsu\": {\"pass\": %s, \"foreign_owner_errs\": %0d, \"ctx0_vtse\": \"0x%032x\", \"ctx1_vtse\": \"0x%032x\"}",
+    $display("    \"3c_vme_lsu\": {\"pass\": %s, \"foreign_owner_errs\": %0d, \"ctx0_vtse\": \"0x%032x\", \"ctx1_vtse\": \"0x%032x\"},",
              pass_3c_vme_lsu ? "true" : "false", obs_3c_foreign_err, obs_3c_ctx0_vtse, obs_3c_ctx1_vtse);
+    $display("    \"3d_ctx1_parent\": {\"pass\": %s, \"ctx1_vrf\": \"0x%032x\"},",
+             pass_3d_ctx1_parent ? "true" : "false", obs_3d_ctx1_vrf);
+    $display("    \"3e_parent_ooo\": {\"pass\": %s, \"ctx0_vrf\": \"0x%032x\", \"ctx1_vrf\": \"0x%032x\"},",
+             pass_3e_parent_ooo ? "true" : "false", obs_3e_ctx0_vrf, obs_3e_ctx1_vrf);
+    $display("    \"3f_parent_reject\": {\"pass\": %s, \"foreign_unmatched\": %0d},",
+             pass_3f_parent_rej ? "true" : "false", obs_3f_unmatched);
+    $display("    \"3g_parent_stale\": {\"pass\": %s, \"stale_drops\": %0d},",
+             pass_3g_parent_stale ? "true" : "false", obs_3g_stale_drops);
+    $display("    \"3h_vme_parent\": {\"pass\": %s, \"foreign_errs\": %0d}",
+             pass_3h_vme_parent ? "true" : "false", obs_3h_foreign_err);
     $display("  },");
     $display("  \"c031_conservation\": {\"inv_err\": %s, \"out0\": %0d, \"out1\": %0d, \"acc0\": %0d, \"term0\": %0d, \"acc1\": %0d, \"term1\": %0d},",
-             lsu_inv_err ? "true" : "false", lsu_outstanding[0], lsu_outstanding[1],
-             lsu_accepted[0], lsu_terminal[0], lsu_accepted[1], lsu_terminal[1]);
+             cons_inv ? "true" : "false", cons_out0, cons_out1,
+             cons_acc0, cons_term0, cons_acc1, cons_term1);
     $display("  \"overall_pass\": %s",
-             (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu) ? "true" : "false");
+             (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu &&
+              pass_3d_ctx1_parent && pass_3e_parent_ooo && pass_3f_parent_rej &&
+              pass_3g_parent_stale && pass_3h_vme_parent) ? "true" : "false");
     $display("}");
     $display("LSU_OWNER_JSON_END");
 
-    if (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu) begin
+    if (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu &&
+        pass_3d_ctx1_parent && pass_3e_parent_ooo && pass_3f_parent_rej &&
+        pass_3g_parent_stale && pass_3h_vme_parent) begin
       $display("TB_RVV_LSU_OWNER: PASS");
       $finish(0);
     end else begin

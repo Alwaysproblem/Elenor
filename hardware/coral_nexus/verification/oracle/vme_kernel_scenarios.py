@@ -360,7 +360,7 @@ def plan_from_case(case: Mapping[str, Any]) -> CasePlan:
 @dataclass(frozen=True)
 class OperandBlock:
   binding: str
-  seed: int
+  seed: int | None
   count: int
   logical_shape: tuple[int, ...]
   storage: str
@@ -456,21 +456,32 @@ def _pair_operands(
   return (tensors["AV_P"][r * plan.problem.k + k], tensors["AV_V"][k * plan.problem.n + c])
 
 
-def replay_case(plan: CasePlan) -> CaseReplay:
-  """Execute the declared equation + blocking plan through the sealed C047 bitwise oracles."""
+def replay_case(plan: CasePlan, *, tensors: Mapping[str, Sequence[int]] | None = None) -> CaseReplay:
+  """Execute the declared equation + blocking plan through the sealed C047 bitwise oracles.
+
+  ``tensors`` optionally supplies explicit BF16 bit patterns per operand binding (the
+  dual-context scenario's exact dyadic role); generation then bypasses the LCG. The
+  default path is unchanged: patterns come from the declared per-binding seeds.
+  """
   if plan.kernel == "" or plan.mode_table == "":
     raise ScenarioError("MISSING_DECL", f"{plan.name}: kernel/mode_table must be declared")
-  tensors: dict[str, tuple[int, ...]] = {}
+  operands: dict[str, tuple[int, ...]] = {}
   blocks: list[OperandBlock] = []
   for binding, shape, storage in _operand_layout(plan):
     seed = plan.seeds.get(binding)
-    if not isinstance(seed, int):
-      raise ScenarioError("MISSING_SEED", f"{plan.name}.{binding}")
     count = 1
     for d in shape:
       count *= d
-    values = generate_bf16_tensor(seed, count)
-    tensors[binding] = values
+    if tensors is not None:
+      supplied = tensors.get(binding)
+      if not isinstance(supplied, Sequence) or len(supplied) != count:
+        raise ScenarioError("BAD_TENSOR_OVERRIDE", f"{plan.name}.{binding}")
+      values = tuple(supplied)
+    else:
+      if not isinstance(seed, int):
+        raise ScenarioError("MISSING_SEED", f"{plan.name}.{binding}")
+      values = generate_bf16_tensor(seed, count)
+    operands[binding] = values
     blocks.append(OperandBlock(binding, seed, count, shape, storage, values))
 
   p = plan.problem
@@ -488,10 +499,12 @@ def replay_case(plan: CasePlan) -> CaseReplay:
       # classification, so the loaded value never influences the result.
       lane_k = tuple(min(k0 + i, p.k - 1) for i in range(tk))
       a_rows = [
-        tuple(_pair_operands(plan, tensors, r0 + r, c0, lane_k[i])[0] for i in range(tk)) for r in range(tm)
+        tuple(_pair_operands(plan, operands, r0 + r, c0, lane_k[i])[0] for i in range(tk))
+        for r in range(tm)
       ]
       b_cols = [
-        tuple(_pair_operands(plan, tensors, r0, c0 + c, lane_k[i])[1] for i in range(tk)) for c in range(tn)
+        tuple(_pair_operands(plan, operands, r0, c0 + c, lane_k[i])[1] for i in range(tk))
+        for c in range(tn)
       ]
       lane_mask_grid = None
       if mask_grid is not None:

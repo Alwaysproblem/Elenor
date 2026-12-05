@@ -812,6 +812,10 @@ def _run_cosim_impl(
     from .native_vme import run_plan
 
     return run_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
+  if isinstance(document, dict) and document.get("schema") == "cn_vme_dual_onetile/v1":
+    from .native_vme_dual import run_plan as run_dual_plan
+
+    return run_dual_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
   if isinstance(document, dict) and document.get("schema") in (
     "cn_w5_rvv_kernel_smoke/v1",
     "cn_rvv_onetile/v1",

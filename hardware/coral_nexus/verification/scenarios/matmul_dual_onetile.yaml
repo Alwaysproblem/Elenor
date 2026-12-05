@@ -1,0 +1,10 @@
+schema: cn_vme_dual_onetile/v1
+# C043 dual-Context acceptance subset: the sealed matmul_kblock image dispatched once per
+# tile-local Context (ctx0 / ctx1 / both). Expected bytes and flag deltas are independently
+# re-derived by the C047 oracle from w5_matmul_dual.yaml (role ctx0 = canonical LCG case
+# with RVV NX=1; role ctx1 = exact-dyadic matrix with both ledgers zero).
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_matmul_dual.yaml
+package_root: out/coral_nexus/C049/attempt-001/packages-final
+case: matmul_kblock
+modes: [ctx0, ctx1, dual]
+max_cycles: 30000

@@ -318,12 +318,8 @@ void apply_vme_range_pins(CnModel* top, const CnVmeSetup* setup,
   top->range_last_i = last ? 1 : 0;
 }
 
-// One DUT-latched task snapshot. The level is held by the DUT until the next
-// Task start, so the sole P1 sample of the following bp_tick observes every
-// completed Task exactly once. No value here is derived by subtracting two
-// sticky accumulators.
+// One Context's DUT snapshot at its completion edge.
 struct VmeSnapshot {
-  bool valid = false;
   bool vme_valid = false;
   bool task_valid = false;
   uint64_t ctx_slot = 0;
@@ -337,27 +333,24 @@ struct VmeSnapshot {
   uint32_t rvv_flags = 0;
 };
 
-VmeSnapshot read_vme_snapshot(const CnModel* top) {
+VmeSnapshot read_vme_snapshot(const CnModel* top, uint32_t lane) {
   VmeSnapshot s;
-  s.valid = top->task_flags_valid_o != 0;
-  if (!s.valid) return s;
-  s.vme_valid = top->task_flags_vme_valid_o != 0;
-  s.ctx_slot = static_cast<uint64_t>(top->task_flags_ctx_slot_o);
-  s.ctx_generation = static_cast<uint64_t>(top->task_flags_ctx_generation_o);
-  s.program_id = static_cast<uint64_t>(top->task_flags_program_id_o);
-  s.program_version = static_cast<uint64_t>(top->task_flags_program_version_o);
-  s.program_epoch = static_cast<uint64_t>(top->task_flags_program_epoch_o);
-  s.slot_address = static_cast<uint64_t>(top->task_flags_slot_address_o);
-  s.vme_flags = static_cast<uint32_t>(top->task_flags_vme_fflags_o);
-  s.rvv_flags = static_cast<uint32_t>(top->task_flags_rvv_fflags_o);
-  s.task_valid = top->task_flags_task_valid_o != 0;
+  s.vme_valid = ((top->task_flags_vme_valid_o >> lane) & 1u) != 0;
+  s.ctx_slot = lane;
+  s.ctx_generation = top->task_flags_ctx_generation_o[lane];
+  s.program_id = top->task_flags_program_id_o[lane];
+  s.program_version = top->task_flags_program_version_o[lane];
+  s.program_epoch = top->task_flags_program_epoch_o[lane];
+  s.slot_address = top->task_flags_slot_address_o[lane];
+  s.vme_flags = top->task_flags_vme_fflags_o[lane];
+  s.rvv_flags = top->task_flags_rvv_fflags_o[lane];
+  s.task_valid = ((top->task_flags_task_valid_o >> lane) & 1u) != 0;
   if (s.task_valid) {
-    s.task[0] = static_cast<uint64_t>(top->task_flags_task_launch_generation_o);
-    s.task[1] =
-        static_cast<uint64_t>(top->task_flags_task_root_launch_generation_o);
-    s.task[2] = static_cast<uint64_t>(top->task_flags_task_dispatch_ordinal_o);
-    s.task[3] = static_cast<uint64_t>(top->task_flags_task_task_id_o);
-    s.task[4] = static_cast<uint64_t>(top->task_flags_task_context_handle_o);
+    s.task[0] = top->task_flags_task_launch_generation_o[lane];
+    s.task[1] = top->task_flags_task_root_launch_generation_o[lane];
+    s.task[2] = top->task_flags_task_dispatch_ordinal_o[lane];
+    s.task[3] = top->task_flags_task_task_id_o[lane];
+    s.task[4] = top->task_flags_task_context_handle_o[lane];
   }
   return s;
 }
@@ -368,7 +361,7 @@ void write_vme_result_payload(uint8_t out[CN_VME_RESULT_BYTES],
   auto put64 = [&w](uint32_t at, uint64_t v) { std::memcpy(&w[at], &v, 8u); };
   w[0] = static_cast<uint32_t>(s.ctx_slot);
   w[1] = static_cast<uint32_t>(s.ctx_generation);
-  w[2] = s.valid ? 1u : 0u;
+  w[2] = 1u;  // emitted only on this lane's DUT task_flags_valid_o strobe
   w[3] = s.vme_flags;
   w[4] = s.rvv_flags;
   w[5] = s.task_valid ? 1u : 0u;
@@ -460,8 +453,6 @@ struct CnSim {
   uint32_t vme_policy_active = 0;
   uint32_t vme_ranges_active = 0;
   uint32_t vme_results = 0;
-  bool vme_result_seen[CN_VME_MAX_RESULT_LANES]{};
-  uint64_t vme_result_key[CN_VME_MAX_RESULT_LANES][5]{};
   VerilatedContext* ctx = nullptr;
   CnModel* top = nullptr;
   G2tChannelBuf g2t[kChannelCount]{};
@@ -814,14 +805,9 @@ int bp_tick(struct CnSim* sim) {
   bool vme_range_valid = false;
   bool vme_range_first = false;
   bool vme_range_last = false;
-  VmeSnapshot vme_snapshot{};
-  bool vme_result_new = false;
-  uint32_t vme_result_lane = 0;
-  uint64_t vme_result_edge = 0;
-  uint64_t vme_result_key[5]{};
-  bool vme_result_range_error = false;
-  VmeSnapshot vme_post{};
-  bool vme_post_range_error = false;
+  constexpr uint32_t kResultLanes = sizeof(top->task_flags_program_id_o) /
+                                    sizeof(top->task_flags_program_id_o[0]);
+  static_assert(kResultLanes <= CN_VME_MAX_RESULT_LANES);
 #endif
 #if CN_HAS_NATIVE_PINS
   const bool setup_incomplete = sim->setup_cursor < sim->cfg.setup_count;
@@ -948,31 +934,6 @@ int bp_tick(struct CnSim* sim) {
   const bool p1_policy_fire =
       vme_policy_valid && (top->policy_load_ready_o != 0u);
   const bool p1_range_fire = vme_range_valid && (top->range_load_ready_o != 0u);
-  // The snapshot is a DUT level latched after the Task's reliable completion
-  // window. The observing tick is one edge after that window; posedge_count
-  // at this P1 is exactly the completing edge ordinal.
-  vme_result_edge = static_cast<uint64_t>(top->posedge_count);
-  const bool p1_vme_collision = top->task_flags_collision_o != 0;
-  vme_snapshot = read_vme_snapshot(top);
-  if (sim->vme_attached && vme_snapshot.valid) {
-    if (vme_snapshot.ctx_slot >= CN_VME_MAX_RESULT_LANES) {
-      vme_result_range_error = true;
-    } else {
-      vme_result_lane = static_cast<uint32_t>(vme_snapshot.ctx_slot);
-      vme_result_key[0] = vme_snapshot.ctx_generation;
-      vme_result_key[1] = vme_snapshot.program_id;
-      vme_result_key[2] = vme_snapshot.program_epoch;
-      vme_result_key[3] = vme_snapshot.slot_address;
-      vme_result_key[4] = vme_snapshot.program_version;
-      bool same = sim->vme_result_seen[vme_result_lane];
-      for (uint32_t k = 0; k < 5u; ++k) {
-        if (sim->vme_result_key[vme_result_lane][k] != vme_result_key[k]) {
-          same = false;
-        }
-      }
-      vme_result_new = !same;
-    }
-  }
 #endif
 
   // First pass: count the P1-accepted records so a ring that cannot hold the
@@ -1018,11 +979,9 @@ int bp_tick(struct CnSim* sim) {
   n_records += n_retire;
 #endif
 #if defined(CN_VME_NATIVE)
-  if (vme_result_new) n_records += 1u;
-  // A Task may complete on THIS tick's edge (the final step of a run); its
-  // snapshot registers are visible only at P3, so reserve one slot for the
-  // post-edge sample. The reservation is conservative, never a drop.
-  if (sim->vme_attached) n_records += 1u;
+  // Any subset of the native Contexts may close on this edge. Refuse before
+  // clocking unless their whole set of post-edge records will fit.
+  if (sim->vme_attached) n_records += kResultLanes;
 #endif
   if (sim->ring_count + n_records > kMaxCollectRecords) {
     // REFUSED before the edge: drive inputs stay frozen, the model is
@@ -1106,18 +1065,6 @@ int bp_tick(struct CnSim* sim) {
     n_pend += 1u;
   }
 #endif
-#if defined(CN_VME_NATIVE)
-  if (vme_result_new) {
-    RingRec& rec = sim->ring[cursor + n_pend];
-    rec.slot_id = vme_result_lane;
-    rec.kind = CN_REC_VME_RESULT;
-    rec.byte_len = CN_VME_RESULT_BYTES;
-    rec.metadata_kind = CN_META_VME_RESULT_EDGE;
-    rec.metadata_value = vme_result_edge;
-    write_vme_result_payload(rec.bytes, vme_snapshot, vme_result_edge);
-    n_pend += 1u;
-  }
-#endif
 #if defined(CN041_PROBE)
   // C041 passive verification probe: read-only sample of real model state at
   // this exact P1 pre-edge point (the same instant the ABI samples the
@@ -1159,16 +1106,6 @@ int bp_tick(struct CnSim* sim) {
   // 0 even after every supplied beat was handshaken.
   sim->vme_policy_active = static_cast<uint32_t>(top->vme_policy_active_o);
   sim->vme_ranges_active = static_cast<uint32_t>(top->vme_range_active_o);
-  // Collision is sticky until the next Task start, so sampling it here (after
-  // the edge) also catches a second successful snapshot latched by this tick.
-  const bool p3_vme_collision = top->task_flags_collision_o != 0;
-  if (vme_result_new) {
-    sim->vme_result_seen[vme_result_lane] = true;
-    for (uint32_t k = 0; k < 5u; ++k) {
-      sim->vme_result_key[vme_result_lane][k] = vme_result_key[k];
-    }
-    sim->vme_results += 1u;
-  }
 #endif
 
   // Retire metadata: the ACTUAL accepting edge ordinal, the DUT's own
@@ -1180,38 +1117,21 @@ int bp_tick(struct CnSim* sim) {
     }
   }
 #if defined(CN_VME_NATIVE)
-  // Post-edge snapshot: catches a Task that completed on this very tick's
-  // edge (the caller may stop after this tick). Same DUT register, same
-  // dedup key as the P1 sample; never a host-derived value.
-  vme_post = read_vme_snapshot(top);
-  if (sim->vme_attached && vme_post.valid) {
-    if (vme_post.ctx_slot >= CN_VME_MAX_RESULT_LANES) {
-      vme_post_range_error = true;
-    } else {
-      const uint32_t lane = static_cast<uint32_t>(vme_post.ctx_slot);
-      uint64_t key[5] = {vme_post.ctx_generation, vme_post.program_id,
-                         vme_post.program_epoch, vme_post.slot_address,
-                         vme_post.program_version};
-      bool same = sim->vme_result_seen[lane];
-      for (uint32_t k = 0; k < 5u; ++k) {
-        if (sim->vme_result_key[lane][k] != key[k]) same = false;
-      }
-      if (!same) {
-        const uint64_t edge = static_cast<uint64_t>(top->posedge_count);
-        RingRec& rec = sim->ring[cursor + n_pend];
-        rec.slot_id = lane;
-        rec.kind = CN_REC_VME_RESULT;
-        rec.byte_len = CN_VME_RESULT_BYTES;
-        rec.metadata_kind = CN_META_VME_RESULT_EDGE;
-        rec.metadata_value = edge;
-        write_vme_result_payload(rec.bytes, vme_post, edge);
-        n_pend += 1u;
-        sim->vme_result_seen[lane] = true;
-        for (uint32_t k = 0; k < 5u; ++k) {
-          sim->vme_result_key[lane][k] = key[k];
-        }
-        sim->vme_results += 1u;
-      }
+  // Completion strobes are created by THIS rising edge; a level held in the
+  // flags window is not a second event. No host-side identity deduplication.
+  const uint32_t result_mask = top->task_flags_valid_o;
+  if (sim->vme_attached) {
+    for (uint32_t lane = 0; lane < kResultLanes; ++lane) {
+      if (!(result_mask & (1u << lane))) continue;
+      const uint64_t edge = static_cast<uint64_t>(top->posedge_count);
+      RingRec& rec = sim->ring[cursor + n_pend++];
+      rec.slot_id = lane;
+      rec.kind = CN_REC_VME_RESULT;
+      rec.byte_len = CN_VME_RESULT_BYTES;
+      rec.metadata_kind = CN_META_VME_RESULT_EDGE;
+      rec.metadata_value = edge;
+      write_vme_result_payload(rec.bytes, read_vme_snapshot(top, lane), edge);
+      sim->vme_results += 1u;
     }
   }
 #endif
@@ -1226,11 +1146,7 @@ int bp_tick(struct CnSim* sim) {
     proto_now = CN_EP_RETIRE_LANE_RANGE;
   }
 #if defined(CN_VME_NATIVE)
-  if ((vme_result_range_error || vme_post_range_error) &&
-      proto_now == CN_EP_NONE) {
-    proto_now = CN_EP_VME_RESULT_RANGE;
-  }
-  if ((p1_vme_collision || p3_vme_collision) && proto_now == CN_EP_NONE) {
+  if (top->task_flags_collision_o && proto_now == CN_EP_NONE) {
     proto_now = CN_EP_VME_SNAPSHOT_COLLISION;
   }
 #endif

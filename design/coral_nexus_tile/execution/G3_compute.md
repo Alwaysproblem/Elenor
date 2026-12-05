@@ -71,6 +71,27 @@
   - **双成对负例（先红后绿）**：(1) `patches/w3/mutants/0202-cancel-clear-inflight.patch`（SHA-256 `9b3d7613e5038fdfde8ee265592d17a218fcc804b28b916a0655cbb4ecf82dba`，cancel 同拍清已发出在途槽位）在 `tb_rvv_owner_cancel` 触发 `4a_cancel_inflight` FAIL（`inflight_after_cancel=0`, `unmatched_rsp=1`, `ctx0_v4=0x00000000`, exit 1）；(2) `patches/w3/mutants/0202-strip-lsu-rsp-owner.patch`（SHA-256 `33b690f0159ed7f4742814b637240012f4481082f8c6b326412a33bae392c457`，剥离 LSU/VME 完成 `owner_id`）在 `tb_rvv_lsu_owner` 触发 `3a`/`3b`/`3c` 全部 FAIL（`unmatched_rsp=4`, `foreign_owner_errs=0`, `ctx1_vtse=0x0`, exit 1）。
 - **C041 标量闭环回归 PASS（C1 + C2 双目标独立离线重建）**：基于含 `0202` 补丁的同一最终物化树（manifest SHA-256 `83b81f12bb35c9cb720fd7e6ae40d0b3ece9e49bce9a3523c82aa29a21c385a4`）离线重建 `cs1_c2`（`out/coral_nexus/C043/attempt-003/build_c2/libcn_cosim.so`，SHA-256 `9acea779e54767a433e8e71ed5c760f406ef3fcb6b67eae6efb631292c0d6702`）与 `cs1_c1`（`out/coral_nexus/C043/attempt-003/build_c1/libcn_cosim.so`，SHA-256 `e55ea4cb8f5ebb0b238407fca40894cf2042a5cb926b1fc59ab3ede5a8a92d1a`），并重跑完整标量闭环：`nativescalar_c2.yaml`（`attempt-003/cosim-regress`，12/12 PASS，`report.json` SHA-256 `374136db1cf0bee0097c70e1dca60ae115e6ba497343d560b8c7ce678c0a2a6d`）与 `nativescalar_c1.yaml`（`attempt-003/cosim-regress-c1`，7/7 PASS，`report.json` SHA-256 `e92eda39072d79a6dd3a54f250f9782fc66410bf8bdae71f99b65c094f7d00a2`），零回归；W3-02 两卡代码与单测均已收齐，任务级 DONE 仍待端到端验收（C053）。
 
+### C043 oneTile 补验：双 Context `matmul_kblock`
+
+旧 C049 库上，ctx0 单跑退休 408 条；同一镜像固定在 ctx1 时，超时前仅退休 19 条，未产出 HBM 结果。原 C043 unit 直接给 RVV core 驱动带身份的响应，未覆盖真实 Chisel `LsuSuperSlot` 到 `RvvCoreWrapper` 的回包接线。无掩码 load 不一定有取 VRF 数据的请求；其返回身份必须来自 LSU 接受该指令时保存的 `OwnerTag`，不能从返回当拍的 DBus owner、目标寄存器或 ctx0 的 FIFO 推测。
+
+原生 C2 按 Context 采集已完成的 flags 窗口，每个结果仍用原 `CN_REC_VME_RESULT` 布局。直接搬运的 binding 保留至其 owner 退休，表容量按 `CONTEXT_COUNT × LC_DESC_SLOTS` 配置。只修回包而保持四项 binding 时，两个三视图 matmul 能各自算对，但 ctx1 直到 ctx0 退休后才能进入 Core；该版本未通过并发检查。
+
+`matmul_dual_onetile.yaml` 的三个模式各自冷启动。双跑使用同一份封印的 slot A 镜像、两组不同输入及不重叠的输出，分别对拍 C047 oracle。`attempt-004/build-002` 上，ctx0/ctx1 各退休 408 条（含 16 次 VTFMM）、各输出 512 B；RVV flags 分别为 `NX` 和 `0`，VME flags 均为 `0`。两者退休窗口分别为 DUT 上升沿 `1690–3219`、`1710–4740`；单 VME lease 仍是独占的，并非两条矩阵指令同时占用阵列。
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/C043/attempt-004
+"$H/scripts/cn.sh" cosim --scenario "$H/verification/scenarios/matmul_dual_onetile.yaml" \
+  --config "$H/configs/cs1_c2.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --library "$E/build-002/libcn_cosim.so" --out "$E/replay-new"
+```
+
+使用新的空输出目录。原始输出、归属到各自 Task 的快照和退休流见 `attempt-004/acceptance/{ctx0,ctx1,dual}/`。这是 C053 竞争场景的一项输入，不代替取消、故障或整个 G3 gate 验收。
+同一库上 C048 VME 八例、C049 RVV 十二例和原生标量 C2 十二例全部通过。`attempt-004/C043-onetile-dual-matmul.tar.gz` 保留本次三模式的模型、封印包及原始观测；解包后重算的 `receipt-final.json` 与原件逐字节相同。
+
+覆盖边界：该场景证明两个原生矩阵 Task 的生命周期和退休窗口均重叠，不证明任意两个 RVV store 同时向 LSU 送数据时的请求侧顺序。`LsuSuperSlot.vectorData.ready` 根据 `W_DATA` 和操作类型选择输入，不能用本次返回侧 `OwnerTag` 验收代替请求侧的多 owner 仲裁验证。
+
 <a id="c044"></a>
 
 ## C044 — E1 头部 lease 请求与 E2 一次消费
@@ -449,6 +470,7 @@ G1 已从 v10 定向重开为 v11（SHA-256 `68e3720d15f0ea6906c69202f24264b3f84
   2. 每场景真实 oneTile 执行，调用已实现的 C1–C3、C047 数值比较与本卡区域/终态判据。成功链检查 T-62 闭包顺序；取消/故障检查唯一失败终态、真实排空或隔离、不误发成功 region_done。超时未闭合不能通过。预期安全故障可以 case-PASS，但 DUT outcome 仍为故障，不要求它走成功输出链。
   3. 负例：每个合法场景配"去掉声明字段/缺 mset 前导恢复"变体必须被拒（Loader 或运行时 fault 二者之一，按合同定位）；对 checker 期望做 mutation（翻期望位）必须 FAIL，证明 checker 缺陷可检出。
   4. 尾块模板正例：C048 封印的参考表之外尾块模板——Loader 接受、运行时按其自有表通过、数值 bitwise 过，证明模式表非全局白名单；KD-01 向量按 oracle normative 判，raw Spike 差异记诊断不判 FAIL；任何 deviation 逐条列 KD，不静默。
+  5. 双 Context 竞争必须包含同一 Tile 上的 `matmul_kblock`：先固定 ctx1 单跑，再让 ctx0、ctx1 同时持有已接受的 Task，使用同一已封印镜像、不同输入和私有输出。两个 Context 的 HBM 字节、RVV/VME flags、退休记录和完成身份分别对拍；超时、丢结果、串 owner 或未归还资源均失败。N=1 的 VME lease 可以串行授予，不要求两个 Context 同拍占用 VME。
 - **验证**：
   ```bash
   : "${EVIDENCE:?按总入口设置本卡新attempt}"

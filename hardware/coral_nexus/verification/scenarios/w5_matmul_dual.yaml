@@ -1,0 +1,72 @@
+# C043 dual-Context VME acceptance contract (one sealed matmul_kblock kernel, two roles).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: role ctx0 IS the canonical C048
+# matmul_kblock case (LCG inputs, RNE drain inexact -> RVV NX=1); role ctx1 is an
+# independent exact-dyadic operand set (finite non-zero BF16 powers of two, 32-term K
+# accumulation, fully exact chain -> both flag ledgers zero). Both roles' bytes and
+# flags are re-derived by the independent C047 integer oracle; a PASS exists only as a
+# run-level seal written by cn cosim against real Tiles. Grading runs against these
+# pins is the cosim checker's job.
+# Regenerate byte-identically: python hardware/coral_nexus/verification/oracle/vme_dual_context_scenarios.py --write --scenario <this path>.
+schema: cn_w5_vme_dual_smoke/v1
+name: w5_matmul_dual
+oracle:
+  module: hardware/coral_nexus/verification/oracle/vme_dual_context_scenarios.py
+  entry: python hardware/coral_nexus/verification/oracle/vme_dual_context_scenarios.py --write
+  numeric_profile: w3_bf16_fp32_rod_v1
+  generators:
+  - cn_w5_bf16_lcg/v1
+  - cn_w5_bf16_dyadic/v1
+base_scenario: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+case: matmul_kblock
+package_root: out/coral_nexus/C049/attempt-001/packages-final
+second_input:
+  generator: cn_w5_bf16_dyadic/v1
+  bindings:
+    MAT_A1:
+      base_iova: 1310720
+      size_bytes: 1024
+      permissions: r
+    MAT_B1:
+      base_iova: 1441792
+      size_bytes: 1024
+      permissions: r
+    MAT_C1:
+      base_iova: 2162688
+      size_bytes: 512
+      permissions: w
+  blocks:
+  - binding: MAT_A1
+    rule: row_band
+    base_exp2: -6
+    row_mod: 4
+    count: 512
+    logical_shape:
+    - 32
+    - 16
+    storage: k_major
+    bytes: 1024
+    sha256: cca2c94baded5aea7e032378d0326d0b52df13aaf1c4122b4588fcdd00bbceea
+  - binding: MAT_B1
+    rule: constant
+    base_exp2: -6
+    row_mod: 4
+    count: 512
+    logical_shape:
+    - 32
+    - 16
+    storage: row_major
+    bytes: 1024
+    sha256: f43985ec28d95afedf6dd2354333599fff70a299ac8c0cd2a58edc057e998ec6
+expected_blob:
+  ctx0:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 9ac62ac722c6104855c79f473d47214644c7b4c766c68945be472745b847e5c666c8f1c7ccc7de4642c71f450fc8bfc791c78c47a2c7f9c7d4477a46d24645483448b5c5a9c6b74463480d4796c727c70547d6c689462ec88c472ac7b3474b476947bd4607c797c75cc6f7c778478247bf45c0470ec81bc75d4835c815c827c7c8c6e847eec7a6c645c84d47f8c7cdc70cc7364705475c47c3c73d48d4466d47f5c70d48a3c7fac712483ec79748ce470446c947a7c708c801c853c7f1479ac730c7f3c6d74784c7b84717c436450647e6c78ac5b5c67fc778c6b44781c703c649483248c4474248aec74a471fc85647fa4603c890479847214834c84fc707477e48b4477248bac7c4c716c884c73647b3c5234804485948ee471e47f3c797c72247e44679c72bc6ea4700c79447b9c76a48cc46c3c6bf469ac718c8384713483c47284606c7934795c7c247fdc73948b1c67ec8eec769c61748fec7f6c724482147ee455a47a0461ec6f14757c71dc80ac810c68948c4c617481c485f4810c649c8e1c6a9c76947e34615488f46c7c6d2c794c7dac7cdc7a747a14726c7b545b3c73846f7c7e8c33ec8dec703c75947b1c78a47c3c61bc8e1c64147a3c6c4c7134625475a45b4466ac72cc7d9c74ac7d4c7eb4727c8f94677c694c43dc8234775c78648c9c726c8c54755c603450dc820c7ea4611c80ec8aac720c7a3c5fcc7
+    vme_flags_delta: 0
+    rvv_flags_delta: 1
+  ctx1:
+    schema: cn_w5_vme_expected/v1
+    output_bf16_hex: 003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c003c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c803c003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d003d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d803d
+    vme_flags_delta: 0
+    rvv_flags_delta: 0
+budget:
+  max_cycles: 30000

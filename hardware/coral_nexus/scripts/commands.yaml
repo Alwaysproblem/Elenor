@@ -179,6 +179,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w5/test_scalar_decode.py
           - pipeline_validator/tests/test_w5_scalar_package.py
           - pipeline_validator/tests/test_w5_vme_kernels.py
+          - pipeline_validator/tests/test_w5_vme_dual_kernels.py
           - pipeline_validator/tests/test_w5_vme_build.py
           - pipeline_validator/tests/test_w5_rvv_kernels.py
           - pipeline_validator/tests/test_w5_rvv_build.py
