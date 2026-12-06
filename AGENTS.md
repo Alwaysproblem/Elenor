@@ -268,9 +268,55 @@ cn unit --suite contracts          # registered contract checks, including the s
 cn unit --suite w5 --config hardware/coral_nexus/configs/cs1_c2.yaml --out <dir>
 ```
 
-Exit codes are part of the contract: `0` success, `1` checker/assertion failure,
-`2` usage error, `3` unknown command/suite, `4` registered but not implemented.
-See `hardware/coral_nexus/MAINTENANCE.md` for the full bootstrap sequence.
+For dispatch errors, `2` means usage error, `3` unknown command/suite and `4`
+registered but not implemented. Do not apply these meanings to run verdicts:
+`cn cosim` returns `0` PASS, `1` FAIL/FAULT, `2` INCOMPLETE and `3` input/error.
+See [the maintenance guide](hardware/coral_nexus/MAINTENANCE.md) for bootstrap.
+
+#### Replaying the dual-Context matmul on RTL
+
+After the hardware workspace bootstrap, run from the repository root. The
+driver opens `package_root/matmul_kblock/release.yaml`. Build that release in
+a fresh directory and change only `package_root` in a copy of the
+[three-mode scenario](hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml).
+
+```bash
+H=hardware/coral_nexus
+mkdir -p out/coral_nexus
+E=$(mktemp -d out/coral_nexus/dual-matmul-XXXXXX)
+"$H/scripts/cn.sh" package --binding "$H/kernels/bindings/matmul_kblock.yaml" \
+  --config "$H/configs/cs1_c2.yaml" --out "$E/packages/matmul_kblock"
+python3 - "$H/verification/scenarios/matmul_dual_onetile.yaml" "$E" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+source, out = map(Path, sys.argv[1:])
+plan = yaml.safe_load(source.read_text())
+plan["package_root"] = str(out / "packages")
+(out / "scenario.yaml").write_text(yaml.safe_dump(plan, sort_keys=False))
+PY
+CN_BUILD_VME_NATIVE=1 "$H/scripts/cn.sh" build --config "$H/configs/cs1_c2.yaml" --out "$E/build"
+"$H/scripts/cn.sh" cosim --scenario "$E/scenario.yaml" \
+  --backend rtl --rtl-tile-mask 0x1 --config "$H/configs/cs1_c2.yaml" \
+  --library "$E/build/libcn_cosim.so" --out "$E/run"
+```
+
+When reusing a library, check its SHA-256 and target against `build_meta.json`.
+To establish that it matches **current sources**, verify the receipt's
+`materialize_manifest_sha256` against `build/work/materialize_manifest.json`,
+then compare its `work_tree_digest` with a fresh `sources_tool.py materialize`
+using the current lock, overlay and patch series. A matching `cs1_c2` label
+alone does not distinguish the scalar and native builds or an older RTL tree.
+
+The `ctx0`, `ctx1` and `dual` reports must each pass. For `dual`, check both
+private outputs and task-owned flags, overlapping retirement windows and empty
+`unclosed`/`residual_pending` lists. Overlap is not simultaneous use of the
+single VME. Preserve the original `report.json`, `run_end.json`,
+`retirements.jsonl` and `output_ctx*.bin`. Keep derived traces and disassembly
+beside them: `edge_ordinal` counts DUT rising edges, not Group `cycles`, and
+retirement alone does not tell you when an instruction issued. Decode the
+linked ELF with `llvm-objdump -d image.elf | python hardware/coral_nexus/scripts/zvt_disasm.py`.
 
 ### Pre-commit gate
 
@@ -451,6 +497,19 @@ the W5 package contract for VME/RVV. Use `scripts/commands.yaml` to select
 current production cosim runs one RTL Tile; `four_tile_rtl` is an evidence tier
 reserved for C065, not a capability enabled by passing a larger Tile mask.
 
+**Two gates to preserve in RTL changes:**
+
+- Native VME capability is a property of the library, not of every Task. The
+  trusted setup records which identity requires VME at attach time. Its core
+  entry and input mover must wait for **that same ready slot's** live VME
+  policy and range table. Missing tables mean wait, not a successful launch
+  or a controlled fault. A bare v2 setup has no kernel class. See the
+  [C048 transport decision](design/coral_nexus_tile/execution/C048_policy_transport_decision.md).
+- Closing the L1 issue gate blocks **new** LSU issues. Once the first bank
+  compound of a vector access has issued, the remaining compounds must drain.
+  Use `tb_vec_dbus_bridge.sv` V9/V10 to distinguish a cancelled, never-issued
+  store from an already-started masked store; a normal kernel PASS tests neither boundary.
+
 ### Design doc review
 
 The document review in `review/ELENOR_Document_Review.md` identified:
@@ -487,3 +546,10 @@ The document review in `review/ELENOR_Document_Review.md` identified:
 - **`.prettierrc` / `.prettierignore`** — formatter for Markdown/JSON/YAML + byte-pinned artifact exclusions.
 - **`pytest.ini`** — `addopts = -n auto` (parallel test execution).
 - **`.omp/skills/ai-chips/SKILL.md`** — a _persona prompt_ (compiler/RTL/chip/architecture expert) for how to answer hardware-design questions, not a procedural workflow.
+
+## rules
+
+- 读取当前持久化任务及其设计文档。
+- 检查当前工作区和验证记录，确认任务的真实执行状态。
+- 从尚未完成的步骤继续执行，不重复已完成的工作。
+- 完成后更新任务状态、验证证据和交接记录。
