@@ -184,6 +184,7 @@ commands:
           - pipeline_validator/tests/test_w5_rvv_kernels.py
           - pipeline_validator/tests/test_w5_rvv_build.py
           - pipeline_validator/tests/test_c049_native_rvv_run.py
+          - pipeline_validator/tests/test_w5_softmax_norm.py
           - hardware/coral_nexus/verification/unit/w5/test_install_service.py
           - pipeline_validator/tests/test_w5_residency_state.py
           - pipeline_validator/tests/test_w5_residency.py

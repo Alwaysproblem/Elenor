@@ -1701,6 +1701,12 @@ def main() -> int:
   )
   w5rvv.add_argument("--scenario", default=str(H / "verification/scenarios/w5_rvv_smoke.yaml"))
   w5rvv.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
+  w5sm = sub.add_parser(
+    "w5softmax",
+    help="verify (and optionally regenerate) the C050 cn_w5_softmax_kernel_smoke/v1 scenario pins",
+  )
+  w5sm.add_argument("--scenario", default=str(H / "verification/scenarios/w5_softmax_smoke.yaml"))
+  w5sm.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   chk.add_argument("--t-id", required=True)
   chk.add_argument("--run-dir", required=True)
   args = parser.parse_args()
@@ -1747,6 +1753,41 @@ def main() -> int:
               "kernel": c.kernel,
               "output_sha256": report["cases"][c.name]["output_sha256"],
               "rvv_flags_delta": c.rvv_flags_delta,
+              "witness": c.witness,
+            }
+            for c in cases
+          },
+        },
+        indent=2,
+        sort_keys=True,
+      )
+    )
+    return 0
+
+  if args.cmd == "w5softmax":
+    # C050 / W5 softmax, online softmax & LayerNorm: dual-layer (ISA bitwise + exact rational
+    # math sanity) expectations generated here; never grades a DUT and never reads RTL.
+    import softmax_norm_scenarios as w5sm_mod
+
+    scenario = Path(args.scenario)
+    if args.write:
+      report = w5sm_mod.write_scenario_files(scenario)
+      print(json.dumps({"written": str(scenario), "cases": sorted(report["cases"])}, indent=2))
+      return 0
+    document = yaml.safe_load(scenario.read_text(encoding="utf-8"))
+    report = w5sm_mod.check_scenario_pins(document)
+    cases = w5sm_mod.load_cases(scenario)
+    print(
+      json.dumps(
+        {
+          "scenario": str(scenario),
+          "schema": document["schema"],
+          "cases": {
+            c.name: {
+              "kernel": c.kernel,
+              "output_sha256": report["cases"][c.name]["output_sha256"],
+              "rvv_flags_delta": c.rvv_flags_delta,
+              "math_sanity_worst_abs_error": report["cases"][c.name]["math_sanity_worst_abs_error"],
               "witness": c.witness,
             }
             for c in cases

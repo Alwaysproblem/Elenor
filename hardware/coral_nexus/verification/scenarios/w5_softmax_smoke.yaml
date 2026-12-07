@@ -1,0 +1,854 @@
+# C050 / W5 softmax, online softmax & LayerNorm kernel smoke contract (six cases: three
+# families x full(N=16)/_tail(N=13)).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: every input block, expected output byte,
+# RVV IEEE flags delta and math-sanity bound below is re-derived by the independent C047/C050
+# pure-integer/Fraction oracle (hardware/.../oracle/softmax_norm_scenarios.py; zero float,
+# zero libm, never reads DUT RTL). A PASS exists only as a run-level seal written by cn cosim
+# against real Tiles; this file never claims one.
+# Binding windows are the EXACT logical extents; package_root is not a pin (the official run
+# copies this file with a new archive root).
+# Regenerate byte-identically: python oracle_main.py w5softmax --write --scenario <this path>.
+schema: cn_w5_softmax_kernel_smoke/v1
+name: w5_softmax_smoke
+oracle:
+  module: hardware/coral_nexus/verification/oracle/softmax_norm_scenarios.py
+  entry: oracle_main w5softmax
+  numeric_profile: w3_bf16_fp32_rod_v1
+  generator: cn_w5_softmax_input/v1
+package_root: out/coral_nexus/C050/packages
+expected_blob:
+  softmax:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: 3c3ed02fe43d8a3d283dcb3c8a3de43d283dcb3ce43d8a3d283d773ccb3c8a3d
+    rvv_flags_delta: 1
+  softmax_tail:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: 533ee92fff3d9b3d3c3de43c9b3dff3d3c3de43cff3d9b3d3c3d
+    rvv_flags_delta: 1
+  softmax_online:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: 8c3b2a3b5a3bce3a8c3b043b2a3b5a3baf3d6f3e113e553d3a3ee13d013d113e
+    rvv_flags_delta: 1
+  softmax_online_tail:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: c33b6c3b983b0f3bc33b383b6c3b983bf53da63e4a3e943d823e
+    rvv_flags_delta: 1
+  norm:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: c03fe0bf003fc03f40bf203f80bec0be00c01040103f00bf003f803fc0bf80be
+    rvv_flags_delta: 1
+  norm_tail:
+    schema: cn_w5_softmax_expected/v1
+    output_bf16_hex: 48be53432e437dc338bb173c1eba023b65c359c379c396c3643b
+    rvv_flags_delta: 1
+cases:
+- name: softmax
+  family: softmax
+  variant: full
+  kernel: K-RVV-SOFTMAX
+  launch:
+    slot: A
+  package_dir: softmax
+  equation: Y[i] = narrow_rne(exp_approx(X[i] - foldl(maxNum, -inf, X[0:N])) / foldl(fadd_rne, +0.0, exp_approx(X[0:N]
+    - foldl(maxNum, -inf, X[0:N]))))
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: &id001
+      x_min_bf16_hex: c380
+      x_max_bf16_hex: '4380'
+    initial_state: &id002
+      max_f32_hex: ff800000
+      sum_f32_hex: '00000000'
+  n: 16
+  blocking:
+    frm: 0
+    vl: 16
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 32
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 32
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468353
+      count: 16
+      logical_shape:
+      - 16
+      storage: row_major
+      bytes: 32
+      sha256: d9017ef8729d0d99ac475d02f1fe8a9fefe13c73a6f47a1dda87e3775f38f0b8
+      pinned:
+      - index: 0
+        bits: 42c8
+        why: +100.0 max-stability witness (naive exp overflows FP32)
+      - index: 1
+        bits: c2a0
+        why: -80.0 clamp witness (z=-180 clamps at z_floor=-20.0 -> +0.0)
+      - index: 2
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 3
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 4
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+      - index: 5
+        bits: 42c4
+        why: high-logit neighbor sharing probability mass
+      - index: 6
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 7
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 8
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+      - index: 9
+        bits: 42c4
+        why: high-logit neighbor sharing probability mass
+      - index: 10
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 11
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 12
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+      - index: 13
+        bits: 42c3
+        why: high-logit neighbor sharing probability mass
+      - index: 14
+        bits: 42c4
+        why: high-logit neighbor sharing probability mass
+      - index: 15
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 32
+      sha256: 2b0fb88519e07a6f008171039e4147cdc8d4fb4f678532c417c45b9e66279fa4
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 88
+      vfdiv.vv: 2
+      vfmax.vv: 34
+      vfmul.vv: 198
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 18
+      vle32.v: 144
+      vse16.v: 2
+  approximation:
+    algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1
+    z_floor_f32_hex: c1a00000
+    scale_f32_hex: 3c800000
+    squarings: 6
+    coefficients_f32_hex: &id003
+    - 3f800000
+    - 3f800000
+    - 3f000000
+    - 3e2aaaab
+    - 3d2aaaab
+    max_abs_error: &id004
+      numerator: 1
+      denominator: 256
+- name: softmax_tail
+  family: softmax
+  variant: tail
+  kernel: K-RVV-SOFTMAX-TAIL
+  launch:
+    slot: A
+  package_dir: softmax_tail
+  equation: Y[i] = narrow_rne(exp_approx(X[i] - foldl(maxNum, -inf, X[0:N])) / foldl(fadd_rne, +0.0, exp_approx(X[0:N]
+    - foldl(maxNum, -inf, X[0:N]))))
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: *id001
+    initial_state: *id002
+  n: 13
+  blocking:
+    frm: 0
+    vl: 13
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 26
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 26
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468609
+      count: 13
+      logical_shape:
+      - 13
+      storage: row_major
+      bytes: 26
+      sha256: adc1b0e116d2951cc3b2d54a668845712b0982adb9ecc6cb8652c7d195555bbf
+      pinned:
+      - index: 0
+        bits: 42c8
+        why: +100.0 max-stability witness (naive exp overflows FP32)
+      - index: 1
+        bits: c2a0
+        why: -80.0 clamp witness (z=-180 clamps at z_floor=-20.0 -> +0.0)
+      - index: 2
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 3
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 4
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+      - index: 5
+        bits: 42c4
+        why: high-logit neighbor sharing probability mass
+      - index: 6
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 7
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 8
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+      - index: 9
+        bits: 42c4
+        why: high-logit neighbor sharing probability mass
+      - index: 10
+        bits: 42c7
+        why: high-logit neighbor sharing probability mass
+      - index: 11
+        bits: 42c6
+        why: high-logit neighbor sharing probability mass
+      - index: 12
+        bits: 42c5
+        why: high-logit neighbor sharing probability mass
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 26
+      sha256: 123eafe92cbacde69ad3617a1ad5154f33664b548dcb721d77885bfcfddd9e77
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 73
+      vfdiv.vv: 2
+      vfmax.vv: 28
+      vfmul.vv: 165
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 15
+      vle32.v: 120
+      vse16.v: 2
+  approximation:
+    algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1
+    z_floor_f32_hex: c1a00000
+    scale_f32_hex: 3c800000
+    squarings: 6
+    coefficients_f32_hex: *id003
+    max_abs_error: *id004
+- name: softmax_online
+  family: softmax_online
+  variant: full
+  kernel: K-RVV-SOFTMAX-ONLINE
+  launch:
+    slot: A
+  package_dir: softmax_online
+  equation: Y[i] = narrow_rne(exp_approx(X[i] - online_max(X[0:N])) / online_sum(X[0:N]))
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: &id005
+      x_min_bf16_hex: c380
+      x_max_bf16_hex: '4380'
+    initial_state: &id006
+      running_max_f32_hex: ff800000
+      running_sum_f32_hex: '00000000'
+  n: 16
+  blocking:
+    frm: 0
+    vl: 16
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 32
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 32
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468354
+      count: 16
+      logical_shape:
+      - 16
+      storage: row_major
+      bytes: 32
+      sha256: aa621a6eb3fe63ef7f4a35cef2a43237991ccf95b8ec417d5a605169e9fb2a2d
+      pinned:
+      - index: 0
+        bits: '4000'
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 1
+        bits: 3fc0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 2
+        bits: 3fe0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 3
+        bits: 3f80
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 4
+        bits: '4000'
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 5
+        bits: 3fa0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 6
+        bits: 3fc0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 7
+        bits: 3fe0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 8
+        bits: 40a0
+        why: window 1 logit
+      - index: 9
+        bits: 40c0
+        why: window 1 peak m_1 = 6.0 forcing online rescale exp_approx(2.0 - 6.0)
+      - index: 10
+        bits: 40b0
+        why: window 1 logit
+      - index: 11
+        bits: '4090'
+        why: window 1 logit
+      - index: 12
+        bits: 40b8
+        why: window 1 logit
+      - index: 13
+        bits: 40a8
+        why: window 1 logit
+      - index: 14
+        bits: '4080'
+        why: window 1 logit
+      - index: 15
+        bits: 40b0
+        why: window 1 logit
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 32
+      sha256: 2fbb8aea34bb73fde1722b408aedb4292531db78c945ce1d2f3d1343b67f6874
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 98
+      vfdiv.vv: 2
+      vfmax.vv: 38
+      vfmul.vv: 222
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 20
+      vle32.v: 160
+      vse16.v: 2
+  approximation:
+    algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1
+    z_floor_f32_hex: c1a00000
+    scale_f32_hex: 3c800000
+    squarings: 6
+    coefficients_f32_hex: *id003
+    max_abs_error: *id004
+- name: softmax_online_tail
+  family: softmax_online
+  variant: tail
+  kernel: K-RVV-SOFTMAX-ONLINE-TAIL
+  launch:
+    slot: A
+  package_dir: softmax_online_tail
+  equation: Y[i] = narrow_rne(exp_approx(X[i] - online_max(X[0:N])) / online_sum(X[0:N]))
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: *id005
+    initial_state: *id006
+  n: 13
+  blocking:
+    frm: 0
+    vl: 13
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 26
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 26
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468610
+      count: 13
+      logical_shape:
+      - 13
+      storage: row_major
+      bytes: 26
+      sha256: 3942cc8e5f821d4a302dad4512446ac78f34caed85391f0618b889d13d6507b3
+      pinned:
+      - index: 0
+        bits: '4000'
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 1
+        bits: 3fc0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 2
+        bits: 3fe0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 3
+        bits: 3f80
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 4
+        bits: '4000'
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 5
+        bits: 3fa0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 6
+        bits: 3fc0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 7
+        bits: 3fe0
+        why: window 0 logit (local max m_0 = 2.0)
+      - index: 8
+        bits: 40a0
+        why: window 1 logit
+      - index: 9
+        bits: 40c0
+        why: window 1 peak m_1 = 6.0 forcing online rescale exp_approx(2.0 - 6.0)
+      - index: 10
+        bits: 40b0
+        why: window 1 logit
+      - index: 11
+        bits: '4090'
+        why: window 1 logit
+      - index: 12
+        bits: 40b8
+        why: window 1 logit
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 26
+      sha256: 4e35d977cbac78eb09e966a390329c1d0c2df550b10f29f823a2e71aae35e0b2
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 83
+      vfdiv.vv: 2
+      vfmax.vv: 32
+      vfmul.vv: 189
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 17
+      vle32.v: 136
+      vse16.v: 2
+  approximation:
+    algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1
+    z_floor_f32_hex: c1a00000
+    scale_f32_hex: 3c800000
+    squarings: 6
+    coefficients_f32_hex: *id003
+    max_abs_error: *id004
+- name: norm
+  family: norm
+  variant: full
+  kernel: K-RVV-NORM
+  launch:
+    slot: A
+  package_dir: norm
+  equation: Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N]))
+    + eps_f32)) * B[0,i] + B[1,i])
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: &id007
+      x_min_bf16_hex: c380
+      x_max_bf16_hex: '4380'
+    initial_state: &id008
+      mean_acc_f32_hex: '00000000'
+      var_acc_f32_hex: '00000000'
+      eps_f32_hex: '37800000'
+      heron_seed_f32_hex: 3f800000
+      heron_steps: 12
+  n: 16
+  blocking:
+    frm: 0
+    vl: 16
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 32
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 64
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 32
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468355
+      count: 16
+      logical_shape:
+      - 16
+      storage: row_major
+      bytes: 32
+      sha256: 3f8bea625d6f0738e73b01c7b64a1a182c82a998ed26fdb204c448b94af37db6
+      pinned:
+      - index: 0
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 1
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 2
+        bits: 3f80
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 3
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 4
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 5
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 6
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 7
+        bits: 3f80
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 8
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 9
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 10
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 11
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 12
+        bits: 3f80
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 13
+        bits: 3f81
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 14
+        bits: 3f7e
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+      - index: 15
+        bits: 3f80
+        why: 'exact zero-error LayerNorm: mean=1, var=3/65536, eps=1/65536, std=1/128'
+    - binding: B
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468356
+      count: 32
+      logical_shape:
+      - 2
+      - 16
+      storage: row_major
+      bytes: 64
+      sha256: 76c24b2b66f8fecfa35fd16323b7d3781c85687821182e22fd75e709b46ecfcb
+      pinned:
+      - index: 0
+        bits: 3fa0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 1
+        bits: 3fc0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 2
+        bits: 3fe0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 3
+        bits: '4000'
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 4
+        bits: 3f60
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 5
+        bits: 3f40
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 6
+        bits: 3f20
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 7
+        bits: 3f00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 8
+        bits: '4010'
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 9
+        bits: '4020'
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 10
+        bits: 3ee0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 11
+        bits: 3ec0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 12
+        bits: 3fa0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 13
+        bits: 3fc0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 14
+        bits: 3fe0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 15
+        bits: 3f40
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 16
+        bits: 3e80
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 17
+        bits: be80
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 18
+        bits: 3f00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 19
+        bits: bf00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 20
+        bits: 3e00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 21
+        bits: be00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 22
+        bits: 3ec0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 23
+        bits: bec0
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 24
+        bits: 3e80
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 25
+        bits: be80
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 26
+        bits: 3e00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 27
+        bits: be00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 28
+        bits: 3f00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 29
+        bits: bf00
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 30
+        bits: 3e80
+        why: exact zero-error LayerNorm affine scale/shift row
+      - index: 31
+        bits: be80
+        why: exact zero-error LayerNorm affine scale/shift row
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 32
+      sha256: a08aa7c7e2e92d3cda724c8e1f4a70229d1cb7c59100c1d0247f66e0a53929b6
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 47
+      vfdiv.vv: 16
+      vfmul.vv: 30
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 18
+      vle32.v: 44
+      vse16.v: 2
+- name: norm_tail
+  family: norm
+  variant: tail
+  kernel: K-RVV-NORM-TAIL
+  launch:
+    slot: A
+  package_dir: norm_tail
+  equation: Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N]))
+    + eps_f32)) * B[0,i] + B[1,i])
+  reduction_bounds:
+    max_sequence_len: 16
+    state_window: 8
+    domain: *id007
+    initial_state: *id008
+  n: 13
+  blocking:
+    frm: 0
+    vl: 13
+    state_window: 8
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 26
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 52
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 26
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 896
+  input:
+    blocks:
+    - binding: X
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468611
+      count: 13
+      logical_shape:
+      - 13
+      storage: row_major
+      bytes: 26
+      sha256: 919e05f2526d278c1e43cd3a61df2a256529a2623f35e30ab55d5e20fa55cba9
+      pinned:
+      - index: 0
+        bits: '4040'
+        why: +3.0 tail-window non-trivial spread
+      - index: 12
+        bits: c000
+        why: -2.0 last active tail lane
+    - binding: B
+      generator: cn_w5_softmax_input/v1
+      seed: 3226468612
+      count: 26
+      logical_shape:
+      - 2
+      - 13
+      storage: row_major
+      bytes: 52
+      sha256: b05038a1526e62fe18540bf9c7b6d30915ec0472fac5f28f19b7b656f405723f
+      pinned:
+      - index: 0
+        bits: 3fc0
+        why: scale[0]=1.5
+      - index: 13
+        bits: be80
+        why: shift[0]=-0.25
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 26
+      sha256: 1922b0f561606a701222dfda9640eda53d2f35859ca52abcf3486b3c3e37b814
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 41
+      vfdiv.vv: 16
+      vfmul.vv: 27
+      vfncvtbf16.f.f.w: 2
+      vfsub.vv: 15
+      vle32.v: 38
+      vse16.v: 2
+budget:
+  max_cycles: 4000000

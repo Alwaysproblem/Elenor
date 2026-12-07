@@ -372,12 +372,22 @@ binding_manifest:
       reduce_sum: "Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))"
       rope: "Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))"
       packing: "Y[c,i] = narrow_rne(widen(X[i,c]))"
+      softmax: "Y[i] = narrow_rne(exp_approx(X[i] - foldl(maxNum, -inf, X[0:N])) / foldl(fadd_rne, +0.0, exp_approx(X[0:N] - foldl(maxNum, -inf, X[0:N]))))"
+      softmax_online: "Y[i] = narrow_rne(exp_approx(X[i] - online_max(X[0:N])) / online_sum(X[0:N]))"
+      norm: "Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N])) + eps_f32)) * B[0,i] + B[1,i])"
     equation_rule: "the sealed equation must EQUAL the canonical string of the kernel's family byte for byte (one string for full and _tail alike: shapes live in the views, never in the equation); any other string is EQUATION_MISMATCH. Operand letters bind X=ins[0], B=ins[1], Y=outs[0]"
     equation_tokens:
       narrow_rne: "operands widen exactly to FP32, every arithmetic operation rounds RNE in FP32, one final RNE narrow to BF16; no fusion"
       maxNum: "IEEE maxNum selection (vfmax semantics): a selection, never arithmetic"
       foldl: "left fold over ascending index order, seeded +0.0, one fadd_rne per step"
       widen: "exact BF16->FP32 widening: packing is a bit-exact transpose"
+      exp_approx: "deterministic FP32 RNE clamped range-reduced Taylor-4 + 6-squaring exponential per binding_manifest.rvv.approximation"
+      online_max: "windowed running maximum over ascending state_window chunks seeded -inf"
+      online_sum: "windowed rescaled running sum over ascending state_window chunks seeded (-inf, +0.0): per chunk w, m_new = maxNum(m_w, m_loc), d_{w+1} = fadd_rne(fmul_rne(d_w, exp_approx(fsub_rne(m_w, m_new))), foldl(fadd_rne, +0.0, exp_approx(X_w - m_new)))"
+      mean_rne: "fdiv_rne(foldl(fadd_rne, +0.0, X[0:N]), float32(N))"
+      var_rne: "fdiv_rne(foldl(fadd_rne, +0.0, (X[0:N] - mean)^2), float32(N))"
+      sqrt_heron12_rne: "12-step FP32 RNE Heron square-root seeded s_0 = 1.0 (0x3f800000): s_{k+1} = fmul_rne(fadd_rne(s_k, fdiv_rne(v, s_k)), 0.5)"
+      eps_f32: "binding-sealed positive FP32 variance stabilization constant from reduction_bounds.eps_f32_hex"
     signatures:
       add: { ins: [[N], [N]], outs: [[N]] }
       relu: { ins: [[N]], outs: [[N]] }
@@ -385,12 +395,44 @@ binding_manifest:
       reduce_sum: { ins: [[N]], outs: [[1]] }
       rope: { ins: [[N, 2], [N, 2]], outs: [[N, 2]] }
       packing: { ins: [[N, 2]], outs: [[2, N]] }
+      softmax: { ins: [[N]], outs: [[N]] }
+      softmax_online: { ins: [[N]], outs: [[N]] }
+      norm: { ins: [[N], [2, N]], outs: [[N]] }
     signature_rule: "ins then outs must match the family signature exactly; N binds across every view of the entry (N >= 1); handles are exactly x (one in) or x, b (two ins) and y; actual_view is l1:<index> dense over ins+outs"
     table_source:
       required_for_family: [rope]
       required_fields: [format, origin, bytes_hex, sha256]
       format: bf16_le_interleaved_cos_sin
       rule: "rope only, forbidden on every other family: bytes_hex is the canonical little-endian BF16 interleaved cos/sin table (N*4 bytes for the [N,2] second input; the _tail table is its own first-rows prefix with its own digest), sha256 is over the DECODED bytes. Seal and load recompute the digest, require the byte count to equal 2 * elements of ins[1] and require the pinned operand to be the b view; the canonical bytes themselves come from the pinned oracle source named by origin, never from this contract"
+    approximation:
+      required_for_family: [softmax, softmax_online]
+      required_fields:
+        [algorithm, z_floor_f32_hex, scale_f32_hex, squarings, coefficients_f32_hex, max_abs_error]
+      algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1
+      z_floor_f32_hex: c1a00000
+      scale_f32_hex: 3c800000
+      squarings: 6
+      coefficients_f32_hex: [3f800000, 3f800000, 3f000000, 3e2aaaab, 3d2aaaab]
+      max_abs_error: { numerator: 1, denominator: 256 }
+      rule: "softmax and softmax_online only, forbidden on every other family: seals the deterministic RVV FP32 RNE exponential approximation (zc = maxNum(z, -20.0), u = zc * 1/64, degree-4 Horner polynomial [1, 1, 1/2, 1/6, 1/24], 6 RNE squarings) and its verifiable rational max_abs_error bound against exact mathematical softmax(X); any missing subfield is MISSING_FIELD and any drifted parameter or bound is APPROXIMATION_MISMATCH"
+    reduction_bounds:
+      required_for_family: [softmax, softmax_online, norm]
+      required_fields: [max_sequence_len, state_window, initial_state, domain]
+      max_sequence_len: 16
+      state_window: 8
+      domain: { x_min_bf16_hex: c380, x_max_bf16_hex: "4380" }
+      initial_state_by_family:
+        softmax: { max_f32_hex: ff800000, sum_f32_hex: "00000000" }
+        softmax_online: { running_max_f32_hex: ff800000, running_sum_f32_hex: "00000000" }
+        norm:
+          {
+            mean_acc_f32_hex: "00000000",
+            var_acc_f32_hex: "00000000",
+            eps_f32_hex: "37800000",
+            heron_seed_f32_hex: 3f800000,
+            heron_steps: 12,
+          }
+      rule: "softmax, softmax_online and norm only, forbidden on every other family: seals max_sequence_len, bounded online/SIMD state_window, finite input domain [-256.0, +256.0] and explicit reduction initial_state (plus norm eps/Heron parameters). Bound N of the views must satisfy 1 <= N <= max_sequence_len; any missing subfield is MISSING_FIELD and any drifted bound or out-of-range N is REDUCTION_BOUNDS_MISMATCH"
     scratch_rule: "an rvv entry's scratch rows name the control-plane Arena scratch buffers that follow the operand buffers (l1:<k>, ...): bytes must equal the Arena logical bytes, and the scratch ranges are contiguous, disjoint from and placed after every operand range of the Frame"
     instruction_coverage:
       required_for_launch_rule: rvv_frame
@@ -410,6 +452,8 @@ binding_manifest:
         COVERAGE_COUNT_MISMATCH,
         INSTRUCTION_NOT_COVERED,
         HELPER_CARRIER_FORM,
+        APPROXIMATION_MISMATCH,
+        REDUCTION_BOUNDS_MISMATCH,
       ]
   initial:
     methods: [vtzero, vtmv, tile_load]
@@ -443,6 +487,7 @@ binding_manifest:
       gather,
       scatter,
       softmax,
+      softmax_online,
       norm,
       reduce_sum,
       pow,
@@ -600,7 +645,56 @@ binding_manifest:
         mode_table: none,
         launch_rule: rvv_frame,
       }
-  note: "only the kernels listed in supported_kernels are registered: K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, the eight K-MATMUL-KBLOCK/K-CONV-IM2COL/K-QK-TRANSPOSE/K-AV-PRODUCT entries (full and _tail) by the authorized C048 G1 reopen, the twelve K-RVV-* entries (full and _tail) by the authorized C049 G1 reopen, and the remaining plan families are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules (launch_rule vme_frame additionally binds binding_manifest.vme), rvv entries follow binding_manifest.rvv (launch_rule rvv_frame), scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
+    # Authorized C050 G1 reopen: softmax, softmax_online and norm families (full and _tail).
+    - {
+        id: K-RVV-SOFTMAX,
+        version: 1,
+        family: softmax,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-SOFTMAX-TAIL,
+        version: 1,
+        family: softmax,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-SOFTMAX-ONLINE,
+        version: 1,
+        family: softmax_online,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-SOFTMAX-ONLINE-TAIL,
+        version: 1,
+        family: softmax_online,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-NORM,
+        version: 1,
+        family: norm,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-NORM-TAIL,
+        version: 1,
+        family: norm,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+  note: "only the kernels listed in supported_kernels are registered: K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, the eight K-MATMUL-KBLOCK/K-CONV-IM2COL/K-QK-TRANSPOSE/K-AV-PRODUCT entries (full and _tail) by the authorized C048 G1 reopen, the twelve K-RVV-* entries (full and _tail) by the authorized C049 G1 reopen, the six K-RVV-{SOFTMAX,SOFTMAX-ONLINE,NORM} entries (full and _tail) by the authorized C050 G1 reopen, and the remaining plan families are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules (launch_rule vme_frame additionally binds binding_manifest.vme), rvv entries follow binding_manifest.rvv (launch_rule rvv_frame), scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
 
 # ---------------------------------------------------------------------------
 # 6. Helpers. Each helper has observable semantics, a compiler-reordering barrier, parameter access and

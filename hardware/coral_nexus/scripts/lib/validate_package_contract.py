@@ -97,6 +97,7 @@ REQUIRED_FAMILIES = (
   "gather",
   "scatter",
   "softmax",
+  "softmax_online",
   "norm",
   "reduce_sum",
   "pow",
@@ -197,6 +198,31 @@ REQUIRED_KERNELS = {
   },
   "K-RVV-PACKING-TAIL": {
     "version": 1, "family": "packing", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  # Authorized C050 G1 reopen: softmax, softmax_online and norm families (full and _tail).
+  "K-RVV-SOFTMAX": {
+    "version": 1, "family": "softmax", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-SOFTMAX-TAIL": {
+    "version": 1, "family": "softmax", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-SOFTMAX-ONLINE": {
+    "version": 1, "family": "softmax_online", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-SOFTMAX-ONLINE-TAIL": {
+    "version": 1, "family": "softmax_online", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-NORM": {
+    "version": 1, "family": "norm", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-NORM-TAIL": {
+    "version": 1, "family": "norm", "class": "rvv",
     "mode_table": "none", "launch_rule": "rvv_frame",
   },
 }
@@ -344,6 +370,15 @@ REQUIRED_RVV_EQUATIONS = {
   "reduce_sum": "Y[0] = narrow_rne(foldl(fadd_rne, +0.0, X[0:N]))",
   "rope": "Y[j,0:2] = narrow_rne((X[j,0]*B[j,0] - X[j,1]*B[j,1], X[j,0]*B[j,1] + X[j,1]*B[j,0]))",
   "packing": "Y[c,i] = narrow_rne(widen(X[i,c]))",
+  "softmax": (
+    "Y[i] = narrow_rne(exp_approx(X[i] - foldl(maxNum, -inf, X[0:N])) / "
+    "foldl(fadd_rne, +0.0, exp_approx(X[0:N] - foldl(maxNum, -inf, X[0:N]))))"
+  ),
+  "softmax_online": "Y[i] = narrow_rne(exp_approx(X[i] - online_max(X[0:N])) / online_sum(X[0:N]))",
+  "norm": (
+    "Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / "
+    "sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N])) + eps_f32)) * B[0,i] + B[1,i])"
+  ),
 }
 REQUIRED_RVV_SIGNATURES = {
   "add": {"ins": [["N"], ["N"]], "outs": [["N"]]},
@@ -352,11 +387,49 @@ REQUIRED_RVV_SIGNATURES = {
   "reduce_sum": {"ins": [["N"]], "outs": [[1]]},
   "rope": {"ins": [["N", 2], ["N", 2]], "outs": [["N", 2]]},
   "packing": {"ins": [["N", 2]], "outs": [[2, "N"]]},
+  "softmax": {"ins": [["N"]], "outs": [["N"]]},
+  "softmax_online": {"ins": [["N"]], "outs": [["N"]]},
+  "norm": {"ins": [["N"], [2, "N"]], "outs": [["N"]]},
 }
 REQUIRED_RVV_TABLE_SOURCE = {
   "required_for_family": ["rope"],
   "required_fields": ["format", "origin", "bytes_hex", "sha256"],
   "format": "bf16_le_interleaved_cos_sin",
+}
+REQUIRED_RVV_APPROXIMATION: dict[str, Any] = {
+  "required_for_family": ["softmax", "softmax_online"],
+  "required_fields": [
+    "algorithm",
+    "z_floor_f32_hex",
+    "scale_f32_hex",
+    "squarings",
+    "coefficients_f32_hex",
+    "max_abs_error",
+  ],
+  "algorithm": "exp_taylor4_scale64_sq6_clamped_rne_v1",
+  "z_floor_f32_hex": "c1a00000",
+  "scale_f32_hex": "3c800000",
+  "squarings": 6,
+  "coefficients_f32_hex": ["3f800000", "3f800000", "3f000000", "3e2aaaab", "3d2aaaab"],
+  "max_abs_error": {"numerator": 1, "denominator": 256},
+}
+REQUIRED_RVV_REDUCTION_BOUNDS: dict[str, Any] = {
+  "required_for_family": ["softmax", "softmax_online", "norm"],
+  "required_fields": ["max_sequence_len", "state_window", "initial_state", "domain"],
+  "max_sequence_len": 16,
+  "state_window": 8,
+  "domain": {"x_min_bf16_hex": "c380", "x_max_bf16_hex": "4380"},
+  "initial_state_by_family": {
+    "softmax": {"max_f32_hex": "ff800000", "sum_f32_hex": "00000000"},
+    "softmax_online": {"running_max_f32_hex": "ff800000", "running_sum_f32_hex": "00000000"},
+    "norm": {
+      "mean_acc_f32_hex": "00000000",
+      "var_acc_f32_hex": "00000000",
+      "eps_f32_hex": "37800000",
+      "heron_seed_f32_hex": "3f800000",
+      "heron_steps": 12,
+    },
+  },
 }
 REQUIRED_RVV_COVERAGE = {
   "required_for_launch_rule": "rvv_frame",
@@ -375,6 +448,8 @@ REQUIRED_RVV_REJECT = (
   "COVERAGE_COUNT_MISMATCH",
   "INSTRUCTION_NOT_COVERED",
   "HELPER_CARRIER_FORM",
+  "APPROXIMATION_MISMATCH",
+  "REDUCTION_BOUNDS_MISMATCH",
 )
 REQUIRED_RVV_TEXT_NEEDLES = {
   "rule": ("VERBATIM", "MUST NOT carry policy_pin"),
@@ -875,7 +950,19 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
       _eq(errors, f"binding_manifest.rvv.{key}", rvv.get(key), want)
     _eq(errors, "binding_manifest.rvv.equations", rvv.get("equations"), REQUIRED_RVV_EQUATIONS)
     _eq(errors, "binding_manifest.rvv.signatures", rvv.get("signatures"), REQUIRED_RVV_SIGNATURES)
-    for key in ("narrow_rne", "maxNum", "foldl", "widen"):
+    for key in (
+      "narrow_rne",
+      "maxNum",
+      "foldl",
+      "widen",
+      "exp_approx",
+      "online_max",
+      "online_sum",
+      "mean_rne",
+      "var_rne",
+      "sqrt_heron12_rne",
+      "eps_f32",
+    ):
       if key not in (rvv.get("equation_tokens") or {}):
         errors.append(f"binding_manifest.rvv.equation_tokens.{key}: the token semantics are required")
     ts = rvv.get("table_source")
@@ -884,6 +971,22 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
     else:
       for key, want in REQUIRED_RVV_TABLE_SOURCE.items():
         _eq(errors, f"binding_manifest.rvv.table_source.{key}", ts.get(key), want)
+    approx = rvv.get("approximation")
+    if not isinstance(approx, dict):
+      errors.append("binding_manifest.rvv.approximation: required")
+    else:
+      for key, want in REQUIRED_RVV_APPROXIMATION.items():
+        _eq(errors, f"binding_manifest.rvv.approximation.{key}", approx.get(key), want)
+      if "APPROXIMATION_MISMATCH" not in str(approx.get("rule") or ""):
+        errors.append("binding_manifest.rvv.approximation.rule: must name APPROXIMATION_MISMATCH")
+    rb = rvv.get("reduction_bounds")
+    if not isinstance(rb, dict):
+      errors.append("binding_manifest.rvv.reduction_bounds: required")
+    else:
+      for key, want in REQUIRED_RVV_REDUCTION_BOUNDS.items():
+        _eq(errors, f"binding_manifest.rvv.reduction_bounds.{key}", rb.get(key), want)
+      if "REDUCTION_BOUNDS_MISMATCH" not in str(rb.get("rule") or ""):
+        errors.append("binding_manifest.rvv.reduction_bounds.rule: must name REDUCTION_BOUNDS_MISMATCH")
     cov = rvv.get("instruction_coverage")
     if not isinstance(cov, dict):
       errors.append("binding_manifest.rvv.instruction_coverage: required")
@@ -1113,6 +1216,60 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
           "origin": {"type": "string", "minLength": 1},
           "bytes_hex": {"type": "string", "minLength": 2, "pattern": "^[0-9a-f]+$"},
           "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        },
+      },
+      "approximation": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["rvv"]["approximation"]["required_fields"],
+        "properties": {
+          "algorithm": {"const": b["rvv"]["approximation"]["algorithm"]},
+          "z_floor_f32_hex": {"type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[0-9a-f]+$"},
+          "scale_f32_hex": {"type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[0-9a-f]+$"},
+          "squarings": {"type": "integer", "minimum": 1},
+          "coefficients_f32_hex": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[0-9a-f]+$"},
+          },
+          "max_abs_error": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["numerator", "denominator"],
+            "properties": {
+              "numerator": {"type": "integer", "minimum": 1},
+              "denominator": {"type": "integer", "minimum": 1},
+            },
+          },
+        },
+      },
+      "reduction_bounds": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["rvv"]["reduction_bounds"]["required_fields"],
+        "properties": {
+          "max_sequence_len": {"type": "integer", "minimum": 1},
+          "state_window": {"type": "integer", "minimum": 1},
+          "domain": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["x_min_bf16_hex", "x_max_bf16_hex"],
+            "properties": {
+              "x_min_bf16_hex": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": 4,
+                "pattern": "^[0-9a-f]+$",
+              },
+              "x_max_bf16_hex": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": 4,
+                "pattern": "^[0-9a-f]+$",
+              },
+            },
+          },
+          "initial_state": {"type": "object"},
         },
       },
       "instruction_coverage": {

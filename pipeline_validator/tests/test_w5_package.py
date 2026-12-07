@@ -1089,6 +1089,9 @@ _RVV_SHAPES: dict[str, tuple[_ShapeRows, _ShapeRows]] = {
   "reduce_sum": ([("x", ["N"])], [("y", [1])]),
   "rope": ([("x", ["N", 2]), ("b", ["N", 2])], [("y", ["N", 2])]),
   "packing": ([("x", ["N", 2])], [("y", [2, "N"])]),
+  "softmax": ([("x", ["N"])], [("y", ["N"])]),
+  "softmax_online": ([("x", ["N"])], [("y", ["N"])]),
+  "norm": ([("x", ["N"]), ("b", [2, "N"])], [("y", ["N"])]),
 }
 _RVV_KERNEL_ID = {
   "add": "K-RVV-ADD",
@@ -1097,6 +1100,9 @@ _RVV_KERNEL_ID = {
   "reduce_sum": "K-RVV-REDUCE-SUM",
   "rope": "K-RVV-ROPE",
   "packing": "K-RVV-PACKING",
+  "softmax": "K-RVV-SOFTMAX",
+  "softmax_online": "K-RVV-SOFTMAX-ONLINE",
+  "norm": "K-RVV-NORM",
 }
 
 
@@ -1140,13 +1146,19 @@ def rvv_package(
   *,
   equation: Any = None,
   table_source: Any = None,
+  approximation: Any = None,
+  reduction_bounds: Any = None,
   instructions: Any = None,
   scratch: Any = None,
   window: int | None = None,
 ) -> dict[str, Any]:
   """A structurally sealed rvv package; `verify` needs no ELF bytes, so the image stays the
   committed scalar example's self-consistent identity."""
-  from pipeline_validator.package import canonical_equations
+  from pipeline_validator.package import (
+    canonical_approximation,
+    canonical_equations,
+    canonical_reduction_bounds,
+  )
 
   package = copy.deepcopy(json.loads(EXAMPLE_SCALAR.read_text()))
   ins_shape, outs_shape = _rvv_shapes(family, n)
@@ -1216,6 +1228,12 @@ def rvv_package(
       if table_source is None
       else table_source
     )
+  if family in ("softmax", "softmax_online"):
+    kernel["approximation"] = canonical_approximation() if approximation is None else approximation
+  if family in ("softmax", "softmax_online", "norm"):
+    kernel["reduction_bounds"] = (
+      canonical_reduction_bounds(family) if reduction_bounds is None else reduction_bounds
+    )
   package["resource_manifest"]["scratch_bytes"] = sum(row["bytes"] for row in kernel["scratch"])
   return resealed(package)
 
@@ -1224,7 +1242,17 @@ def test_rvv_the_six_canonical_equations_seal_and_any_drift_is_refused() -> None
   from pipeline_validator.package import canonical_equations
 
   equations = canonical_equations()
-  assert sorted(equations) == ["add", "packing", "pow", "reduce_sum", "relu", "rope"]
+  assert sorted(equations) == [
+    "add",
+    "norm",
+    "packing",
+    "pow",
+    "reduce_sum",
+    "relu",
+    "rope",
+    "softmax",
+    "softmax_online",
+  ]
   for family in _RVV_SHAPES:
     for n in (8, 5):
       good = rvv_package(family, n)
@@ -1233,6 +1261,60 @@ def test_rvv_the_six_canonical_equations_seal_and_any_drift_is_refused() -> None
       # one equation string serves full and _tail alike: shapes live in the views, not the string
       bad = rvv_package(family, n, equation=equations[family] + " ")
       rejects(bad, "EQUATION_MISMATCH", ".equation")
+
+
+def test_rvv_c050_approximation_and_reduction_bounds_are_enforced() -> None:
+  from pipeline_validator.package import canonical_approximation, canonical_reduction_bounds
+
+  contract = ref.load_contract()
+  for family in ("softmax", "softmax_online", "norm"):
+    for n in (16, 13):
+      good = rvv_package(family, n)
+      verify(good)
+      ref.validate_package(good, contract)
+
+  # Missing authored fields name the field BEFORE canonical comparison.
+  for family in ("softmax", "softmax_online"):
+    bad = rvv_package(family, 16)
+    del kernel(bad)["approximation"]
+    rejects(resealed(bad), "MISSING_FIELD", ".approximation")
+    bad = rvv_package(family, 16)
+    del kernel(bad)["approximation"]["coefficients_f32_hex"]
+    rejects(resealed(bad), "MISSING_FIELD", ".approximation.coefficients_f32_hex")
+    bad = rvv_package(family, 16, approximation={**canonical_approximation(), "squarings": 5})
+    rejects(bad, "APPROXIMATION_MISMATCH", ".approximation.squarings")
+    bad = rvv_package(
+      family,
+      16,
+      approximation={**canonical_approximation(), "max_abs_error": {"numerator": 1, "denominator": 16}},
+    )
+    rejects(bad, "APPROXIMATION_MISMATCH", ".approximation.max_abs_error.denominator")
+
+  for family in ("softmax", "softmax_online", "norm"):
+    bad = rvv_package(family, 16)
+    del kernel(bad)["reduction_bounds"]
+    rejects(resealed(bad), "MISSING_FIELD", ".reduction_bounds")
+    bad = rvv_package(family, 16)
+    del kernel(bad)["reduction_bounds"]["state_window"]
+    rejects(resealed(bad), "MISSING_FIELD", ".reduction_bounds.state_window")
+    bad = rvv_package(
+      family, 16, reduction_bounds={**canonical_reduction_bounds(family), "state_window": 4}
+    )
+    rejects(bad, "REDUCTION_BOUNDS_MISMATCH", ".reduction_bounds.state_window")
+    # Sequence length above max_sequence_len is refused by both consumers.
+    over = rvv_package(family, 17)
+    rejects(over, "REDUCTION_BOUNDS_MISMATCH", ".ins[0].shape")
+    with pytest.raises(ref.PackageError) as ref_exc:
+      ref.validate_package(over, contract)
+    assert ref_exc.value.code == "REDUCTION_BOUNDS_MISMATCH"
+
+  # Foreign presence on non-target families is UNKNOWN_FIELD.
+  bad_norm = rvv_package("norm", 16)
+  kernel(bad_norm)["approximation"] = canonical_approximation()
+  rejects(resealed(bad_norm), "UNKNOWN_FIELD", ".approximation")
+  bad_pow = rvv_package("pow", 8)
+  kernel(bad_pow)["reduction_bounds"] = canonical_reduction_bounds("norm")
+  rejects(resealed(bad_pow), "UNKNOWN_FIELD", ".reduction_bounds")
 
 
 def test_rvv_missing_authored_field_names_the_field_before_any_canonical_check() -> None:

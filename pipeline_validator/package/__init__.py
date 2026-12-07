@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from .binding_ir import (
   PackageError,
+  canonical_approximation,
   canonical_equations,
+  canonical_reduction_bounds,
   encode,
   kernel_registration,
   layouts_coexist,
@@ -55,7 +57,9 @@ __all__ = [
   "RelocationEntry",
   "TransitionEntry",
   "VmePolicyPayload",
+  "canonical_approximation",
   "canonical_equations",
+  "canonical_reduction_bounds",
   "check_target",
   "compile_vme_policy",
   "coverage_table_projection",

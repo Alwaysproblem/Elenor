@@ -87,6 +87,7 @@ def test_rvv_build_refuses_missing_semantics(stem: str, field: str, tmp_path: Pa
     (0x4A0E9057, 0x4A0E1057),  # adjacent vs1 conversion opcode
     (0x480E9057, 0x48001057),  # masked narrowing vs a different arithmetic form
     (0x02001057, 0x2A431257),  # positively covered vfadd vs vfsgnjx
+    (0x82431257, 0x86431257),  # positively covered vfdiv.vv vs unmodelled adjacent funct6
   ],
 )
 def test_neighbor_encodings_do_not_inherit_coverage(accepted: int, rejected: int) -> None:

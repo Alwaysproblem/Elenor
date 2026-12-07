@@ -443,3 +443,45 @@ RVV 十二个内核的数值与 oneTile 证据归 C049 主体（[G3_compute.md#c
 - **边界**：`kernels/library/**.mlir`、`kernels/bindings/*.yaml`、`.S` 与包产物不是封印输入；其
   Frame/Arena 几何由实际编译布局核对。add、relu、pow、reduce_sum、rope、packing 的 scratch 分别为
   64、64、32、64、256、96 B；full/tail 同额，RoPE 使用八个互不重叠的 32 B 窗口。
+
+<a id="c050-g1-reopen"></a>
+
+## C050 定向重开：v11 → v12，softmax/online softmax/norm 合同（仅协议面）
+
+经批准的 W5 host 合同定向重开：v11 原件保留为
+[v11 封印](../../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.v11.json)（SHA-256
+`68e3720d15f0ea6906c69202f24264b3f8497244de9a0915c7702659e52a955d`），新 seal 为 `protocol_seq=12`
+（SHA-256 `7b7f967cae31a7f12e92a58e63b9d302ffd66bb7f5c01ac52b73a2942ca9dd6c`），本条只记录协议面事实；
+三族六个内核的双层数值判据与 oneTile 实跑证据归 C050 主体（[G3_compute.md#c050](G3_compute.md#c050)）。
+
+- **封印输入变化**：唯一变化的输入是 `w5_package.contract.yaml`
+  （`018a73248d57c76b…` → `23fcf8d34d456f83…`）；八份生成物逐字节不变
+  （`freeze_check.py verify_generated()` 全过）；`freeze_check.py verify` → `ok`。
+- **合同增量**：在 `binding_manifest.rvv` 中新增 `softmax`、`softmax_online`、`norm` 三条权威方程串
+  （full 与 `_tail` 共享，形状由视图绑定）与签名；新增 `softmax`/`softmax_online` 必需的
+  `approximation` 块（`algorithm: exp_taylor4_scale64_sq6_clamped_rne_v1`、`z_floor_f32_hex`、
+  `scale_f32_hex`、`squarings`、`coefficients_f32_hex`、`max_abs_error: {numerator: 1, denominator: 256}`）
+  与三族必需的 `reduction_bounds` 块（`max_sequence_len`、`state_window`、`domain`、`initial_state`），
+  缺字段或与封印值漂移在构建与 Loader 均以 `MISSING_FIELD` / `EQUATION_MISMATCH` /
+  `APPROXIMATION_MISMATCH` / `REDUCTION_BOUNDS_MISMATCH` 拒绝。`supported_kernels` 增加 6 条
+  `K-RVV-{SOFTMAX,SOFTMAX-ONLINE,NORM}{,-TAIL}`；`required_kernel_families` 增加
+  `softmax`/`softmax_online`/`norm`。
+- **不变项**：不新增消息号、helper、wire/CSR/ISA 字段；C ABI v2 布局与数值 profile 不变；
+  `vme_frame`、`scalar` 与 C049 的 12 条 RVV 合同规则不变。
+- **生成消费者同步**：`scripts/lib/gen_memory_params.py` 重生成 `rtl/memory/c029_params_pkg.sv`，
+  diff 仅 `SEAL_SHA256` 一行（`68e3720d…` → `7b7f967c…`）；`oracle_main.py generate` 刷新
+  `oracle_capability.json`（`07c4336d…`）与 `coverage_matrix.json`（`d8811a0b…`），其中
+  `coverage_table_projection` 摘要保持 `57e53e351f299ac8929400585a8173f34db5a842127160b8c392c2d6ad7978df`
+  逐字节不变。
+- **正式验收**：`out/coral_nexus/C050/attempt-002/`（`attempt-001` 原样保留，v12 封印与全部 52 槽包哈希不变）下的
+  `g1_final`（**8/8 PASS**）、`contracts`（**1495 passed**）、`w7_final`（**309 passed**）、
+  `unit`（W5 **347 passed**）；C014 合同校验 `valid: true`（errors 0，anchors 10）。
+- **发布与兼容**：`cs1_reference.yaml` 生产路径发布 26 套 A/B（52 槽包，全部 `reload_identical: true`）；
+  与 C049 验收基线比对，C048（16 槽）+ C049（24 槽）共 40 个历史槽包哈希 **0 差异**
+  （`compat/hash_check.json`）。
+- **负例**：7 类负例（缺 `equation`、`approximation`、`coefficients_f32_hex`、`reduction_bounds`、
+  `state_window`、`initial_state`，以及 `N > max_sequence_len` / 系数或界漂移）均在构建期退出 1
+  且零产物落盘（`negatives/negative_receipt.json`）。
+- **边界**：`kernels/library/{softmax,norm}/`、`kernels/library/c050_rvv.inc`、`kernels/bindings/*.yaml`
+  与包产物不是封印输入；softmax/softmax_online/norm 的 scratch 均为 896 B（full/tail 同额，每字写一次
+  且无 scratch 向量 store）。

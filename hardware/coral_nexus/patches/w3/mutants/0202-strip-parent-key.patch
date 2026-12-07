@@ -2,7 +2,7 @@ diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/d
 index a966a8d..f1b29c4 100644
 --- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
 +++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
-@@ -273,7 +273,7 @@ module rvv_backend_lsu_remap #(
+@@ -281,7 +281,7 @@ module rvv_backend_lsu_remap #(
                for (int k = 0; k < MAP_DEPTH; k++) begin
                  if (slot_live[rc][k] && !claimed[rc][k] &&
                      slots[rc][k].issued &&

@@ -1649,3 +1649,32 @@ def test_the_contract_stays_draft_and_assigns_no_slot_count_or_encoding(contract
   assert contract["image"]["slot_count"]["value"] == "unresolved"
   assert contract["image"]["slot_capacity"]["value"] == "unresolved"
   assert contract["helpers"]["hand_written_numeric_address"] == "forbidden"
+
+
+def test_c050_rvv_approximation_and_reduction_bounds_are_pinned(
+  contract: dict, request_doc: dict
+) -> None:
+  for mutate, needle in (
+    (lambda r: r.pop("approximation"), "binding_manifest.rvv.approximation"),
+    (
+      lambda r: r["approximation"].__setitem__("squarings", 4),
+      "binding_manifest.rvv.approximation.squarings",
+    ),
+    (
+      lambda r: r["approximation"].__setitem__("max_abs_error", {"numerator": 1, "denominator": 8}),
+      "binding_manifest.rvv.approximation.max_abs_error",
+    ),
+    (lambda r: r.pop("reduction_bounds"), "binding_manifest.rvv.reduction_bounds"),
+    (
+      lambda r: r["reduction_bounds"].__setitem__("max_sequence_len", 32),
+      "binding_manifest.rvv.reduction_bounds.max_sequence_len",
+    ),
+    (
+      lambda r: r["reduction_bounds"].__setitem__("state_window", 16),
+      "binding_manifest.rvv.reduction_bounds.state_window",
+    ),
+  ):
+    fresh = copy.deepcopy(contract)
+    mutate(fresh["binding_manifest"]["rvv"])
+    errors = _report(fresh, request_doc)["errors"]
+    assert any(needle in e for e in errors), (needle, errors)

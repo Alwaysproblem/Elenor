@@ -152,6 +152,9 @@ def test_c043_parent_key_round_trip_pass(c043_report: dict[str, Any]) -> None:
   assert cases["3f_parent_reject"]["pass"] is True
   assert cases["3g_parent_stale"]["pass"] is True
   assert cases["3h_vme_parent"]["pass"] is True
+  assert cases["3i_parent_predp_hold"]["pass"] is True
+  assert cases["3j_predp_foreign_head"]["pass"] is True
+  assert cases["3j_predp_foreign_head"]["foreign_unmatched"] == 1
 
 
 def test_c043_mutant_strip_parent_key_fails(c043_report: dict[str, Any]) -> None:

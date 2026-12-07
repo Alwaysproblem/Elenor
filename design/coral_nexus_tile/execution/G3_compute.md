@@ -404,12 +404,45 @@ G1 已从 v10 定向重开为 v11（SHA-256 `68e3720d15f0ea6906c69202f24264b3f84
 - **验证**：
   ```bash
   : "${EVIDENCE:?按总入口设置本卡新attempt}"
-  cn package --binding "$H/kernels/bindings/softmax_online.yaml" --config "$C2" --out "$EVIDENCE/package"  # package=C037
-  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"        # runner=C019；本卡注册 softmax/norm cases
-  cn cosim --scenario "$H/verification/scenarios/w5_softmax_smoke.yaml" \
-       --backend rtl --rtl-tile-mask 0x1 --config "$C2" --out "$EVIDENCE/cosim"   # 场景本卡生成
+  # 从仓库根目录执行，EVIDENCE 为仓库内新的相对路径。单个 softmax_online 包不足以跑 6 例。
+  cn package --binding "$H/kernels/bindings/softmax_online.yaml" --config "$C2" --out "$EVIDENCE/package"
+  cn package --binding "$H/kernels/bindings/cs1_reference.yaml" --config "$C2" --out "$EVIDENCE/packages"
+  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"
+  CN_BUILD_VME_NATIVE=1 cn build --config "$C2" --out "$EVIDENCE/build"
+  python - "$H/verification/scenarios/w5_softmax_smoke.yaml" "$EVIDENCE" <<'PY'
+  import sys
+  from pathlib import Path
+  import yaml
+  scenario, out = map(Path, sys.argv[1:])
+  plan = yaml.safe_load(scenario.read_bytes())
+  plan["package_root"] = str(out / "packages")
+  (out / "softmax.yaml").write_text(yaml.safe_dump(plan, sort_keys=False))
+  PY
+  cn cosim --scenario "$EVIDENCE/softmax.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --config "$C2" --library "$EVIDENCE/build/libcn_cosim.so" --out "$EVIDENCE/cosim"
   ```
 - **通过/交接**：softmax/online/norm 三族封印可加载+双层判据（bitwise+数学 sanity）过+负例（缺方程/系数/界字段→构建拒）留证；消费者 C052（族闭合）、C053（全量交叉）。
+
+### C050 的包、双层数值判据与 oneTile 证据
+
+三族六个内核（`softmax`、`softmax_tail`、`softmax_online`、`softmax_online_tail`、`norm`、`norm_tail`，`N=16` 双 8-lane 窗口与 `N=13` 的 `8+5` 尾块窗口）复用 C049 的 `rvv_frame` 契约，BF16 入出、FP32 内部算术、显式 RNE `vfncvtbf16.f.f.w` 收窄、零 scratch 向量 store。指令覆盖审计新增 `vfdiv.vv`（属既有 `READY` 类 `rvv.fp32_vector_ieee_and_flags`），未放宽未覆盖指令拒绝边界。
+
+双层数值判据由纯整数/`Fraction`（含 `math.isqrt`，零 `float`/`libm`）独立 oracle（`verification/oracle/softmax_norm_scenarios.py`，入口 `oracle_main.py w5softmax`）闭合，场景文件为 `verification/scenarios/w5_softmax_smoke.yaml`：
+
+- **(a) ISA 层**：按封印指令序逐条重放真实 RVV FP32 算术、RNE 收窄与 IEEE `fflags`，与 oneTile C2 RTL 实跑的 HBM 输出字节、任务所属 RVV 退休流 `fflags` 账本、逐指令退休 witness 计数及被动 L1 SRAM 写使能探针（`store_guard`）全量比对。
+- **(b) 数学 sanity 层**：独立计算高精度精确 `softmax(X)` 与精确 `LayerNorm(X, scale, shift)`，且 `check_input_domain` 强制核验全部输入有限且 `X` 落在声明域 `[-256, +256]` 内（即使重算全部 pin，超域 `X` 如全 `+512.0` 仍以 `INPUT_OUT_OF_DOMAIN` 拒绝）。`v12` 仅对 `softmax` / `softmax_online` 封印有理误差上界 `1/256 ≈ 0.00390625`（四例实测 `0.000135457`、`0.000432624`、`0.000479594`、`0.000975636`）；`norm`（`N=16` full）提供本卡要求的独立精确零误差正例（16 个 lane 精确有理误差全为 **`0`**）；`norm_tail` 在 `v12` 中无全域常数误差封印（两趟 FP32 `mean`/仿射相减在域内高杠杆抵消如 `X=[128]*12+[129], scale=256, shift=74` 时，FP32 均值舍入会按 `O((max|X|*|scale|/std)*2^-24)` 放大，实测 lane 0 误差 `0.003246852` 但与 C047 ISA oracle `0x3de2` 逐位一致），因此 `norm_tail` 采用第一性原理条件感知前向舍入界 `norm_fp32_bf16_forward_bound` 而非不成立的抵消后 `|e|` 启发式。反自洽单测同时证明篡改多项式系数（`c1=0`）、省略 online 重标定、篡改 `norm_tail` 输出或用 `cn_softmax_onetile/v1` 包装 C049 `w5_rvv_smoke.yaml`（如 `pow`）均会被对应判据或驱动直接拒绝（跨族 wrapper 退出码 `3` 且无 `cs1_manifest.json`）。
+
+G1 已从 v11 定向重开为 v12（SHA-256 `7b7f967cae31a7f12e92a58e63b9d302ffd66bb7f5c01ac52b73a2942ca9dd6c`；v11 原件保留为 `protocol/PROTOCOL_FREEZE.v11.json`），仅 `w5_package.contract.yaml` 变化，八份生成物与 `coverage_table_projection` 摘要逐字节不变；C048+C049 共 40 个历史槽包哈希 0 差异，`attempt-002` 全量重打包的 52 个槽包（104 份 `package.json`/`image.elf`）与 `attempt-001` 逐字节一致。
+
+**C043 集成缺陷修复（W3-02 真实 kernel 闭合）**：首次在 oneTile RTL 上实跑 `softmax` 时，未掩码 unit-stride `vle32.v` 在长依赖 `FALU` 链（`CN_EXP_APPROX`）之后从 `LsuV3` 提前返回 native parent-key 响应，而该指令仍排队在 `RvvCore` 的 `CQ/LCQ/UQ` 中尚未抵达 `rvv_backend_dispatch`，导致 `rvv_backend_lsu_remap.sv` 误判 `rsp_unmatched` 并弹出丢弃完成包。已在 `patches/w3/0202-rvv-cfg-flags-lsu-cancel.patch` 中为 `rvv_backend.sv` 暴露 `u_command_queue`/`u_legal_command_queue`/`u_uop_queue` 的 `fifo_data`/`entry_count`，按每个 LSU 响应 lane 的精确待发射父身份 `{owner_id, ctx_generation, owner_op_seq}`（并在 `UQ` 叠加方向与目的寄存器 `dst_index`）计算 `lsu_res_predp_hit`，由 `rvv_backend_lsu_remap.sv` 在 `u_lsu_res` 保持 `multi_fifo` 前缀弹出并仅在 `txn_parent_valid && !txn_tag_valid && subop_id==0 && n_cand==0 && lsu_res_predp_hit_i[i]` 时暂留早到响应——不再以粗粒度 Context 占用阻塞队头未匹配响应，也不改变 `3f_parent_reject` 外部非法 key 拒绝与 stale generation 丢弃语义。已在 `rtl/vme/unit/tb_rvv_lsu_owner.sv` / `verification/unit/w3/test_w3_c043.py` 新增永久回归 `3i_parent_predp_hold` 与 `3j_predp_foreign_head`（`u_lsu_res` 队头外来响应在 Context 0 持续忙且含 RAW 阻塞 `vfmul.vv` 时立即弹出记 `foreign_unmatched=1` 且不阻塞后续有效早到拍；`cn unit --suite w3`：**74 passed, 1 skipped**，3/3 C043 mutant 检出）。
+
+正式 C2 库 `out/coral_nexus/C050/attempt-002/build/libcn_cosim.so`（SHA-256 `d410db931cb0ca7d850ff9c2f8417924bcf3e3bb749ee42e8564a4d623e18592`，`materialize_manifest_sha256` `1ef41d17b2ed70d84f1949ee6e183bfa09d5c77c7dcaac5594e96be224ac74a1`，`work_tree_digest` `acf4386f8785016b8ca8da7e1ff21d6ed0334296099df1502fbd3ef458c3b688`；历史 `attempt-001` 完整保留未改）上按本卡已发布验证配方全量实跑结果：
+
+- **C050 六例（`attempt-002/softmax.yaml`）**：全部冷启动 **PASS**（exit 0，31s），共 174 字节实际 HBM 输出与 oracle 逐字节一致，RVV `fflags` 账本均为 `0x01`（`NX`），每例 `store_guard.status == "verified"`（精确两次 store 写使能，尾块第二窗精确 10 字节）、`unclosed == []`、`residual_pending == []`、`fault_records == []`。
+- **评审探针（同库）**：`wrong_family.yaml`（`cn_softmax_onetile/v1` + `w5_rvv_smoke.yaml` / `pow`）在启动前以 exit `3` 拒绝且无 `cs1_manifest.json`；域内仿射抵消 `norm_tail` 探针（`X=[128]*12+[129], scale=256, shift=74`）在真实 RTL 上 **PASS**（exit 0，lane 0 为 `0x3de2`，与 ISA oracle 逐位一致）。
+- **同库回归闭包**：C049 十二例（`w5_rvv_smoke.yaml`）、C048 八例（`w5_matmul_smoke.yaml`）、双 Context 并发 matmul（`matmul_dual_onetile.yaml`，`ctx0`/`ctx1`/`dual` 全过且生命周期与退休窗口重叠）均在同一 `.so` 上 **PASS**（exit 0）；未把整个 W5-03 或 G3 gate 标为完成。
+
+**C050 VERIFIED_NOT_COMMITTED；可向 C052/C053 交接。** 正式封印后 G1 为 **8/8 PASS**，`contracts` 为 **1495 passed**，`w7` 为 **309 passed**，`w3` 为 **74 passed / 1 skipped**，`w5` 为 **347 passed**。最新验收收据见 `out/coral_nexus/C050/attempt-002/acceptance/receipt.json`（SHA-256 `1b9f4cf7edb13d3751eec03f7fdb54aaad6b05a6fbe806361d71e6a302f88ad5`）；证据归档 `out/coral_nexus/C050/attempt-002/C050-acceptance.tar.gz`（SHA-256 `ed7783b47093726ba7ce4801031d18d141b5a128927d704cf959b5d3ae81c71a`）包含正式 `.so`、物化清单、两槽发布包、正反构建收据、六例实际输出/退休流/SRAM 探针、评审探针及同库回归摘要；`attempt-001`（收据 `bf733161…`、归档 `80874a01…`）原样保留。
 
 <a id="c051"></a>
 

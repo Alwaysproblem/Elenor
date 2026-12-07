@@ -29,5 +29,6 @@
 /hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
 /hardware/coral_nexus/verification/scenarios/w5_matmul_dual.yaml
 /hardware/coral_nexus/verification/scenarios/w5_rvv_smoke.yaml
+/hardware/coral_nexus/verification/scenarios/w5_softmax_smoke.yaml
 /hardware/coral_nexus/verification/oracle/coverage_matrix.json
 /hardware/coral_nexus/verification/oracle/selftest/scalar_vectors.json

@@ -19,7 +19,7 @@ package c029_params_pkg;
   localparam int unsigned LSU_CREDIT_CAP = 16;
   localparam int unsigned LSU_MSHR_WAITERS = 32;
   localparam string C013_SHA256 = "260c6652403ca36bb616944fb617dd2fb4eb519fcf2c252e0d88023a20896ef8";
-  localparam string SEAL_SHA256 = "68e3720d15f0ea6906c69202f24264b3f8497244de9a0915c7702659e52a955d";
+  localparam string SEAL_SHA256 = "7b7f967cae31a7f12e92a58e63b9d302ffd66bb7f5c01ac52b73a2942ca9dd6c";
   localparam int unsigned SPM_BYTES_PER_BANK [PROFILE_COUNT] = '{65536, 57344, 49152, 32768};
   localparam int unsigned CACHE_BYTES_PER_BANK [PROFILE_COUNT] = '{0, 8192, 16384, 32768};
 endpackage

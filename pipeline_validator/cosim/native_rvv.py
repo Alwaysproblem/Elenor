@@ -61,6 +61,16 @@ from .run import (
 
 SCHEMA = "cn_rvv_onetile/v1"
 FULL_SCHEMA = "cn_w5_rvv_kernel_smoke/v1"
+SOFTMAX_SCHEMA = "cn_softmax_onetile/v1"
+SOFTMAX_FULL_SCHEMA = "cn_w5_softmax_kernel_smoke/v1"
+
+
+def _unfreeze(value: Any) -> Any:
+  if isinstance(value, Mapping):
+    return {k: _unfreeze(v) for k, v in value.items()}
+  if isinstance(value, (list, tuple)):
+    return [_unfreeze(v) for v in value]
+  return value
 
 
 def grade_output(
@@ -195,6 +205,12 @@ def _run_case(
     blob = bytes.fromhex(ts["bytes_hex"])
     if blob != case.input_bytes["B"] or hashlib.sha256(blob).hexdigest() != ts["sha256"]:
       raise CosimInputError(f"{case.name}: the operand B fed to the DUT is not the pinned table bytes")
+  if getattr(case, "approximation", None) is not None:
+    if _unfreeze(kernel.get("approximation")) != case.approximation:
+      raise CosimInputError(f"{case.name}: sealed approximation differs from the scenario pin")
+  if getattr(case, "reduction_bounds", None) is not None:
+    if _unfreeze(kernel.get("reduction_bounds")) != case.reduction_bounds:
+      raise CosimInputError(f"{case.name}: sealed reduction_bounds differs from the scenario pin")
   out.mkdir(parents=True, exist_ok=True)
   _write_json(
     out / "manifest.json",
@@ -456,7 +472,17 @@ def run_plan(
   mask: int,
   out: Path,
 ) -> int:
-  full_suite = doc.get("schema") == FULL_SCHEMA
+  import sys
+
+  import yaml
+
+  schema = doc.get("schema")
+  if schema not in (SCHEMA, FULL_SCHEMA, SOFTMAX_SCHEMA, SOFTMAX_FULL_SCHEMA):
+    raise CosimInputError(f"unsupported RVV native scenario schema: {schema!r}")
+  full_suite = schema in (FULL_SCHEMA, SOFTMAX_FULL_SCHEMA)
+  want_oracle_schema = (
+    SOFTMAX_FULL_SCHEMA if schema in (SOFTMAX_SCHEMA, SOFTMAX_FULL_SCHEMA) else FULL_SCHEMA
+  )
   if not full_suite and set(doc) != {"schema", "oracle_scenario", "package_root", "cases", "max_cycles"}:
     raise CosimInputError("invalid RVV native scenario fields")
   if target["name"] != "cs1_c2" or mask != 1 or target["constraints"]["tile_count"] != 1:
@@ -465,6 +491,19 @@ def run_plan(
   if config.read_bytes() != canonical_config.read_bytes():
     raise CosimInputError("RVV evidence requires the canonical C2 target")
   oracle_path = scenario if full_suite else _path(doc["oracle_scenario"])
+  if not full_suite:
+    if not oracle_path.is_file():
+      raise CosimInputError(f"RVV oracle scenario not found: {doc['oracle_scenario']}")
+    try:
+      oracle_raw = yaml.safe_load(oracle_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+      raise CosimInputError(f"invalid RVV oracle scenario: {exc}") from exc
+    oracle_schema = oracle_raw.get("schema") if isinstance(oracle_raw, Mapping) else None
+    if oracle_schema != want_oracle_schema:
+      raise CosimInputError(
+        f"oracle scenario schema {oracle_schema!r} does not match wrapper {schema!r} "
+        f"(expected {want_oracle_schema!r})"
+      )
   if library is None:
     raise CosimInputError("pass --library with the native C2 oneTile build")
   if not library.is_file():
@@ -488,12 +527,14 @@ def run_plan(
     # attaches v2 trusted setups only (no VME policy/extension), so library capability does
     # not make the package a VME-class kernel.
     raise CosimInputError("library build receipt does not match the production C2 target")
-  import sys
 
   oracle_dir = str(REPO_ROOT / "hardware/coral_nexus/verification/oracle")
   if oracle_dir not in sys.path:
     sys.path.insert(0, oracle_dir)
-  from rvv_kernel_scenarios import ScenarioError, load_cases
+  if want_oracle_schema == SOFTMAX_FULL_SCHEMA:
+    from softmax_norm_scenarios import ScenarioError, load_cases
+  else:
+    from rvv_kernel_scenarios import ScenarioError, load_cases
 
   try:
     cases = {c.name: c for c in load_cases(oracle_path)}

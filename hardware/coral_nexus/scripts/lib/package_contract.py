@@ -91,6 +91,32 @@ def canonical_equations(loaded: dict[str, Any] | None = None) -> dict[str, str]:
   contract = loaded if loaded is not None else load_contract()
   return dict(contract["binding_manifest"]["rvv"]["equations"])
 
+
+def canonical_approximation(loaded: dict[str, Any] | None = None) -> dict[str, Any]:
+  """The canonical softmax/softmax_online exp approximation parameters from binding_manifest.rvv."""
+  contract = loaded if loaded is not None else load_contract()
+  spec = contract["binding_manifest"]["rvv"]["approximation"]
+  return {
+    "algorithm": spec["algorithm"],
+    "z_floor_f32_hex": spec["z_floor_f32_hex"],
+    "scale_f32_hex": spec["scale_f32_hex"],
+    "squarings": spec["squarings"],
+    "coefficients_f32_hex": list(spec["coefficients_f32_hex"]),
+    "max_abs_error": dict(spec["max_abs_error"]),
+  }
+
+
+def canonical_reduction_bounds(family: str, loaded: dict[str, Any] | None = None) -> dict[str, Any]:
+  """The canonical reduction_bounds object for softmax/softmax_online/norm from binding_manifest.rvv."""
+  contract = loaded if loaded is not None else load_contract()
+  spec = contract["binding_manifest"]["rvv"]["reduction_bounds"]
+  return {
+    "max_sequence_len": spec["max_sequence_len"],
+    "state_window": spec["state_window"],
+    "domain": dict(spec["domain"]),
+    "initial_state": dict(spec["initial_state_by_family"][family]),
+  }
+
 # ---------------------------------------------------------------------------
 # strict JSON
 # ---------------------------------------------------------------------------
@@ -348,6 +374,10 @@ def _check_manifest(
       allowed += ["launch_descriptors", "linked_slot", "equation", "instruction_coverage"]
       if reg is not None and reg["family"] in spec["rvv"]["table_source"]["required_for_family"]:
         allowed.append("table_source")
+      if reg is not None and reg["family"] in spec["rvv"]["approximation"]["required_for_family"]:
+        allowed.append("approximation")
+      if reg is not None and reg["family"] in spec["rvv"]["reduction_bounds"]["required_for_family"]:
+        allowed.append("reduction_bounds")
     elif launch_rule == "vme_frame":
       allowed += ["policy_pin", "slot_pin", "native_entry"]
     _need_fields(entry, spec["entry_required_fields"], path, allowed=allowed)
@@ -385,11 +415,17 @@ def _check_manifest(
       family = reg["family"]
       if family in rspec["table_source"]["required_for_family"] and "table_source" not in entry:
         raise PackageError("MISSING_FIELD", f"{path}.table_source")
+      if family in rspec["approximation"]["required_for_family"] and "approximation" not in entry:
+        raise PackageError("MISSING_FIELD", f"{path}.approximation")
+      if family in rspec["reduction_bounds"]["required_for_family"] and "reduction_bounds" not in entry:
+        raise PackageError("MISSING_FIELD", f"{path}.reduction_bounds")
       _check_rvv_views(entry, path, rspec, family)
       desc_count = _check_launch_descriptors(entry, path, spec["scalar"])
       _check_linked_slot(entry, path, spec["scalar"], image)
       _check_equation(entry, path, rspec, family)
       _check_table_source(entry, path, rspec, family)
+      _check_approximation(entry, path, rspec, family)
+      _check_reduction_bounds(entry, path, rspec, family)
       _check_instruction_coverage(entry, path, rspec)
     else:
       _check_dtype_rule(entry, path, spec)
@@ -840,6 +876,64 @@ def _check_table_source(entry: dict[str, Any], path: str, rspec: dict[str, Any],
   if len(raw) != want:
     raise PackageError(
       "TABLE_SOURCE_SHAPE", f"{tpath}.bytes_hex", f"{len(raw)} bytes != the {want}-byte ins[1] view"
+    )
+
+
+def _check_approximation(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv.approximation (C050): deterministic exp params and error bound."""
+  spec = rspec["approximation"]
+  if family not in spec["required_for_family"]:
+    return
+  approx = entry["approximation"]
+  apath = f"{path}.approximation"
+  _need_fields(approx, spec["required_fields"], apath)
+  _need_fields(approx["max_abs_error"], ["numerator", "denominator"], f"{apath}.max_abs_error")
+  for key in ("algorithm", "z_floor_f32_hex", "scale_f32_hex", "squarings", "coefficients_f32_hex"):
+    if approx[key] != spec[key] or (key == "squarings" and not _is_int(approx[key])):
+      raise PackageError("APPROXIMATION_MISMATCH", f"{apath}.{key}", f"{approx[key]!r} != {spec[key]!r}")
+  err_bound = approx["max_abs_error"]
+  for key in ("numerator", "denominator"):
+    if not _is_int(err_bound[key]) or err_bound[key] != spec["max_abs_error"][key]:
+      raise PackageError(
+        "APPROXIMATION_MISMATCH",
+        f"{apath}.max_abs_error.{key}",
+        f"{err_bound[key]!r} != {spec['max_abs_error'][key]!r}",
+      )
+
+
+def _check_reduction_bounds(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv.reduction_bounds (C050): sequence bound, window, domain and init."""
+  spec = rspec["reduction_bounds"]
+  if family not in spec["required_for_family"]:
+    return
+  rb = entry["reduction_bounds"]
+  bpath = f"{path}.reduction_bounds"
+  _need_fields(rb, spec["required_fields"], bpath)
+  _need_fields(rb["domain"], ["x_min_bf16_hex", "x_max_bf16_hex"], f"{bpath}.domain")
+  want_init = spec["initial_state_by_family"][family]
+  _need_fields(rb["initial_state"], list(want_init), f"{bpath}.initial_state")
+  for key in ("max_sequence_len", "state_window"):
+    if not _is_int(rb[key]) or rb[key] != spec[key]:
+      raise PackageError("REDUCTION_BOUNDS_MISMATCH", f"{bpath}.{key}", f"{rb[key]!r} != {spec[key]!r}")
+  for key in ("x_min_bf16_hex", "x_max_bf16_hex"):
+    if rb["domain"][key] != spec["domain"][key]:
+      raise PackageError(
+        "REDUCTION_BOUNDS_MISMATCH",
+        f"{bpath}.domain.{key}",
+        f"{rb['domain'][key]!r} != {spec['domain'][key]!r}",
+      )
+  for key, want_val in want_init.items():
+    got_val = rb["initial_state"][key]
+    if got_val != want_val or (type(want_val) is int and not _is_int(got_val)):
+      raise PackageError(
+        "REDUCTION_BOUNDS_MISMATCH", f"{bpath}.initial_state.{key}", f"{got_val!r} != {want_val!r}"
+      )
+  n_val = entry["ins"][0]["shape"][0]
+  if n_val > rb["max_sequence_len"]:
+    raise PackageError(
+      "REDUCTION_BOUNDS_MISMATCH",
+      f"{path}.ins[0].shape",
+      f"N={n_val} exceeds max_sequence_len={rb['max_sequence_len']}",
     )
 
 

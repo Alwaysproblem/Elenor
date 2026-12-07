@@ -46,6 +46,7 @@ def test_verified_zero_ledger_is_not_a_missing_snapshot() -> None:
     (0x02431257, "vfadd.vv"),
     (0x0A031257, "vfsub.vv"),
     (0x92431257, "vfmul.vv"),
+    (0x82431257, "vfdiv.vv"),
     (0x1A031257, "vfmax.vv"),
     (0x4A0E9057, "vfncvtbf16.f.f.w"),
     (0x480E9057, "vfncvtbf16.f.f.w.masked"),
@@ -299,3 +300,6 @@ def test_declared_ranges_are_relative_frame_offsets_in_program_order() -> None:
   assert guard.declared_ranges_for("rope", 5, 2048) == [(2048, 16), (2064, 4)]
   assert guard.declared_ranges_for("reduce_sum", 5, 1024) == [(1024, 2)]
   assert guard.declared_ranges_for("add", 5, 2048) == [(2048, 10)]
+  assert guard.declared_ranges_for("softmax", 16, 1024) == [(1024, 16), (1040, 16)]
+  assert guard.declared_ranges_for("softmax_online", 13, 1024) == [(1024, 16), (1040, 10)]
+  assert guard.declared_ranges_for("norm", 13, 2048) == [(2048, 16), (2064, 10)]

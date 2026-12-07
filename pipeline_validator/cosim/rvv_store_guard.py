@@ -183,6 +183,8 @@ def declared_ranges_for(family: str, n: int, out_offset: int) -> list[tuple[int,
     return [(out_offset, 16), (out_offset + 16, 4 if n == 5 else 16)]
   if family == "reduce_sum":
     return [(out_offset, 2)]
+  if family in ("softmax", "softmax_online", "norm"):
+    return [(out_offset, 16), (out_offset + 16, 2 * (n - 8))]
   return [(out_offset, row)]
 
 

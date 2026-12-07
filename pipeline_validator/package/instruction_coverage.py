@@ -40,6 +40,7 @@ _RULES = (
   ("vfadd.vv", 0xFE00707F, 0x02001057, _VEC),
   ("vfsub.vv", 0xFE00707F, 0x0A001057, _VEC),
   ("vfmul.vv", 0xFE00707F, 0x92001057, _VEC),
+  ("vfdiv.vv", 0xFE00707F, 0x82001057, _VEC),
   ("vfmax.vv", 0xFE00707F, 0x1A001057, _VEC),
   ("vfncvtbf16.f.f.w", 0xFE0FF07F, 0x4A0E9057, _NARROW),
   ("vfncvtbf16.f.f.w.masked", 0xFE0FF07F, 0x480E9057, _NARROW),

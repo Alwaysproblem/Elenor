@@ -16,6 +16,9 @@ required_families:
   - reduce_sum
   - rope
   - packing
+  - softmax
+  - softmax_online
+  - norm
 variants: [full, tail]
 bindings:
   - {
@@ -215,6 +218,66 @@ bindings:
       library: packing,
       kernel_id: K-RVV-PACKING-TAIL,
       family: packing,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: softmax,
+      binding: softmax.yaml,
+      source: softmax/softmax.S,
+      library: softmax,
+      kernel_id: K-RVV-SOFTMAX,
+      family: softmax,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: softmax_tail,
+      binding: softmax_tail.yaml,
+      source: softmax/softmax_tail.S,
+      library: softmax,
+      kernel_id: K-RVV-SOFTMAX-TAIL,
+      family: softmax,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: softmax_online,
+      binding: softmax_online.yaml,
+      source: softmax/softmax_online.S,
+      library: softmax,
+      kernel_id: K-RVV-SOFTMAX-ONLINE,
+      family: softmax_online,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: softmax_online_tail,
+      binding: softmax_online_tail.yaml,
+      source: softmax/softmax_online_tail.S,
+      library: softmax,
+      kernel_id: K-RVV-SOFTMAX-ONLINE-TAIL,
+      family: softmax_online,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: norm,
+      binding: norm.yaml,
+      source: norm/norm.S,
+      library: norm,
+      kernel_id: K-RVV-NORM,
+      family: norm,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: norm_tail,
+      binding: norm_tail.yaml,
+      source: norm/norm_tail.S,
+      library: norm,
+      kernel_id: K-RVV-NORM-TAIL,
+      family: norm,
       variant: tail,
       mode_table: none,
     }

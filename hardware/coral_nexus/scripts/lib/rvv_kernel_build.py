@@ -43,6 +43,7 @@ MeasureError = mk.MeasureError
 MARCH = "rv32imf_zve32f_zicsr_zifencei_zbb_zfbfmin_zvfbfmin_zvfbfwma"
 MABI = "ilp32"
 INCLUDE = "c049_rvv.inc"
+C050_INCLUDE = "c050_rvv.inc"
 HELPER_INCLUDE = "cn_csrs.inc"
 TABLE = H / "verification/oracle/oracle_capability.json"
 UPSTREAM_PARAMS = H / "configs/params.d/upstream_coralnpu.json"
@@ -244,6 +245,9 @@ def verify_manifest(binding: dict[str, Any], config: dict[str, Any]) -> dict[str
     raise MeasureError("EQUATION_MISMATCH", f"$.manifest_kernel.equation != the canonical {family} string")
   # table_source: rope only, self-consistent, covering exactly the b view.
   _check_table_source(binding, manifest, family, rspec, views)
+  # approximation & reduction_bounds: C050 softmax/softmax_online/norm contracts.
+  _check_approximation(manifest, family, rspec)
+  _check_reduction_bounds(manifest, family, rspec, bound["N"])
   return {"manifest": manifest, "registration": registration, "family": family, "bound": bound}
 
 
@@ -318,6 +322,104 @@ def _check_table_source(
   if len(raw) != want:
     raise MeasureError(
       "TABLE_SOURCE_SHAPE", f"{where}.bytes_hex: {len(raw)} bytes != the {want}-byte b view"
+    )
+
+
+def _check_approximation(manifest: dict[str, Any], family: str, rspec: dict[str, Any]) -> None:
+  spec = rspec["approximation"]
+  if family not in spec["required_for_family"]:
+    if "approximation" in manifest:
+      raise MeasureError(
+        "UNKNOWN_FIELD", "$.manifest_kernel.approximation: softmax/softmax_online only"
+      )
+    return
+  if "approximation" not in manifest:
+    raise MeasureError("MISSING_FIELD", "$.manifest_kernel.approximation")
+  approx = manifest["approximation"]
+  where = "$.manifest_kernel.approximation"
+  if not isinstance(approx, dict):
+    raise MeasureError("APPROXIMATION_MISMATCH", f"{where}: must be a mapping")
+  for key in spec["required_fields"]:
+    if key not in approx:
+      raise MeasureError("MISSING_FIELD", f"{where}.{key}")
+  unknown = set(approx) - set(spec["required_fields"])
+  if unknown:
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.{sorted(unknown)[0]}")
+  err = approx["max_abs_error"]
+  if not isinstance(err, dict):
+    raise MeasureError("APPROXIMATION_MISMATCH", f"{where}.max_abs_error: must be a mapping")
+  for key in ("numerator", "denominator"):
+    if key not in err:
+      raise MeasureError("MISSING_FIELD", f"{where}.max_abs_error.{key}")
+  if set(err) != {"numerator", "denominator"}:
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.max_abs_error")
+  for key in ("algorithm", "z_floor_f32_hex", "scale_f32_hex", "squarings", "coefficients_f32_hex"):
+    if approx[key] != spec[key] or (key == "squarings" and type(approx[key]) is not int):
+      raise MeasureError("APPROXIMATION_MISMATCH", f"{where}.{key}: {approx[key]!r} != {spec[key]!r}")
+  for key in ("numerator", "denominator"):
+    if type(err[key]) is not int or err[key] != spec["max_abs_error"][key]:
+      raise MeasureError(
+        "APPROXIMATION_MISMATCH",
+        f"{where}.max_abs_error.{key}: {err[key]!r} != {spec['max_abs_error'][key]!r}",
+      )
+
+
+def _check_reduction_bounds(
+  manifest: dict[str, Any], family: str, rspec: dict[str, Any], n_bound: int
+) -> None:
+  spec = rspec["reduction_bounds"]
+  if family not in spec["required_for_family"]:
+    if "reduction_bounds" in manifest:
+      raise MeasureError(
+        "UNKNOWN_FIELD", "$.manifest_kernel.reduction_bounds: softmax/softmax_online/norm only"
+      )
+    return
+  if "reduction_bounds" not in manifest:
+    raise MeasureError("MISSING_FIELD", "$.manifest_kernel.reduction_bounds")
+  rb = manifest["reduction_bounds"]
+  where = "$.manifest_kernel.reduction_bounds"
+  if not isinstance(rb, dict):
+    raise MeasureError("REDUCTION_BOUNDS_MISMATCH", f"{where}: must be a mapping")
+  for key in spec["required_fields"]:
+    if key not in rb:
+      raise MeasureError("MISSING_FIELD", f"{where}.{key}")
+  unknown = set(rb) - set(spec["required_fields"])
+  if unknown:
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.{sorted(unknown)[0]}")
+  dom = rb["domain"]
+  if not isinstance(dom, dict):
+    raise MeasureError("REDUCTION_BOUNDS_MISMATCH", f"{where}.domain: must be a mapping")
+  for key in ("x_min_bf16_hex", "x_max_bf16_hex"):
+    if key not in dom:
+      raise MeasureError("MISSING_FIELD", f"{where}.domain.{key}")
+  if set(dom) != {"x_min_bf16_hex", "x_max_bf16_hex"}:
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.domain")
+  want_init = spec["initial_state_by_family"][family]
+  init = rb["initial_state"]
+  if not isinstance(init, dict):
+    raise MeasureError("REDUCTION_BOUNDS_MISMATCH", f"{where}.initial_state: must be a mapping")
+  for key in want_init:
+    if key not in init:
+      raise MeasureError("MISSING_FIELD", f"{where}.initial_state.{key}")
+  if set(init) != set(want_init):
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.initial_state")
+  for key in ("max_sequence_len", "state_window"):
+    if type(rb[key]) is not int or rb[key] != spec[key]:
+      raise MeasureError("REDUCTION_BOUNDS_MISMATCH", f"{where}.{key}: {rb[key]!r} != {spec[key]!r}")
+  for key in ("x_min_bf16_hex", "x_max_bf16_hex"):
+    if dom[key] != spec["domain"][key]:
+      raise MeasureError(
+        "REDUCTION_BOUNDS_MISMATCH", f"{where}.domain.{key}: {dom[key]!r} != {spec['domain'][key]!r}"
+      )
+  for key, want_val in want_init.items():
+    if init[key] != want_val or (type(want_val) is int and type(init[key]) is not int):
+      raise MeasureError(
+        "REDUCTION_BOUNDS_MISMATCH", f"{where}.initial_state.{key}: {init[key]!r} != {want_val!r}"
+      )
+  if n_bound > rb["max_sequence_len"]:
+    raise MeasureError(
+      "REDUCTION_BOUNDS_MISMATCH",
+      f"$.manifest_kernel.ins[0].shape: N={n_bound} exceeds max_sequence_len={rb['max_sequence_len']}",
     )
 
 
@@ -487,12 +589,15 @@ def audit(body: bytes, table: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _provenance(source: Path, row: dict[str, Any]) -> dict[str, str]:
+  source_text = source.read_text()
   inputs = {
-    "source": source.read_text(),
+    "source": source_text,
     INCLUDE: (H / "kernels/library" / INCLUDE).read_text(),
     "cn_layout.json": (H / "protocol/generated/cn_layout.json").read_text(),
     "cn_messages.h": (H / "protocol/generated/cn_messages.h").read_text(),
   }
+  if f'"{C050_INCLUDE}"' in source_text:
+    inputs[C050_INCLUDE] = (H / "kernels/library" / C050_INCLUDE).read_text()
   for slot in ("a", "b"):
     inputs[f"slot_{slot}.ld"] = (row["library_dir"] / f"slot_{slot}.ld").read_text()
   return {
@@ -529,6 +634,8 @@ def measure(
     shutil.copyfile(source, build / source.name)
     shutil.copyfile(row["library_dir"] / f"slot_{slot['name'].lower()}.ld", build / "slot.ld")
     shutil.copyfile(H / "kernels/library" / INCLUDE, build / INCLUDE)
+    if f'"{C050_INCLUDE}"' in source.read_text():
+      shutil.copyfile(H / "kernels/library" / C050_INCLUDE, build / C050_INCLUDE)
     scalar._cut_csrs(build)
     obj = f"{source.stem}.o"
     image = f"{source.stem}.elf"

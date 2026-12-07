@@ -1,7 +1,7 @@
 diff --git a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
 --- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
 +++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
-@@ -351,6 +351,9 @@
+@@ -426,6 +426,9 @@
          for (int k = 0; k < MAP_DEPTH; k++) begin
            if (slots[c][k].valid && (slots[c][k].ctx_generation != ctx_gen_i[c])) begin
              slots[c][k].valid <= 1'b0;

@@ -360,6 +360,14 @@ module tb_rvv_lsu_owner;
   function automatic logic [24:0] enc_vsetivli_e32_m1_vl4();
     return {2'b11, 10'h0d0, 5'd4, 3'b111, 5'd0};
   endfunction
+  function automatic logic [24:0] enc_vsetivli_e32_m2_vl8();
+    return {2'b11, 10'h0d1, 5'd8, 3'b111, 5'd0};
+  endfunction
+  function automatic logic [24:0] enc_vfmul_vv(
+    input logic [4:0] vd, input logic [4:0] vs2, input logic [4:0] vs1
+  );
+    return {6'b100100, 1'b1, vs2, vs1, 3'b001, vd};
+  endfunction
   function automatic logic [24:0] enc_msetmtype();
     return {7'b1000010, 5'd2, 5'd1, 3'b111, 5'd0};
   endfunction
@@ -664,6 +672,8 @@ module tb_rvv_lsu_owner;
   bit pass_3f_parent_rej  = 1'b0;
   bit pass_3g_parent_stale = 1'b0;
   bit pass_3h_vme_parent  = 1'b0;
+  bit pass_3i_predp_hold  = 1'b0;
+  bit pass_3j_predp_foreign = 1'b0;
   logic [127:0] obs_3a_ctx0_vrf = '0;
   logic [127:0] obs_3a_ctx1_vrf = '0;
   bit           obs_3b_ctx1_first = 1'b0;
@@ -678,6 +688,12 @@ module tb_rvv_lsu_owner;
   int           obs_3f_unmatched = 0;
   int           obs_3g_stale_drops = 0;
   int           obs_3h_foreign_err = 0;
+  logic [127:0] obs_3i_vrf_hi = '0;
+  int           obs_3i_early_inflight = -1;
+  int           obs_3i_unmatched = -1;
+  logic [127:0] obs_3j_vrf_hi = '0;
+  int           obs_3j_early_inflight = -1;
+  int           obs_3j_unmatched = -1;
   // C031 conservation is latched at the END of case 3c (before any later
   // hard_reset wipes the mslot's accepted/terminal counters): the new
   // direct-return cases 3d.. reset the DUT, so live counters would read a
@@ -1137,6 +1153,79 @@ module tb_rvv_lsu_owner;
 `endif
 
     // =====================================================================
+    // CASE 3i: early native parent-key return arriving BEFORE the unmasked
+    // vle32.v clears RvvCore CQ/LCQ/UQ behind a dependent FALU chain MUST
+    // hold in u_lsu_res (never drop as unmatched) and retire both m2 beats.
+    // =====================================================================
+    begin
+      automatic logic [127:0] pd0 = {4{32'h3F80_0001}};
+      automatic logic [127:0] pd1 = {4{32'h4000_0002}};
+      automatic int vret_before;
+      hard_reset();
+      issue_one(0, 64'h4900, RVV, enc_vsetivli_e32_m2_vl8());
+      issue_one(0, 64'h4904, RVV, enc_vmv_v_x(5'd8), 32'h3F80_0000);
+      wait_idle();
+      vret_before = vrf_ret_cnt[0];
+      for (int m = 0; m < 6; m++) begin
+        issue_one(0, ptag(32'h88 + m, 0), RVV, enc_vfmul_vv(5'd8, 5'd8, 5'd8));
+      end
+      issue_one(0, ptag(32'h91, 0), LOAD, enc_vle32_v(5'd4, 1'b1));
+      // vle32.v is still in CQ/LCQ/UQ behind the 6 dependent m2 vfmuls.
+      obs_3i_early_inflight = int'(lsu_inflight_cnt_o[0]);
+      send_lsu_rsp_parent(0, 32'h91, 16'd1, 5'd4, pd0);
+      send_lsu_rsp_parent(0, 32'h91, 16'd1, 5'd5, pd1);
+      wait_idle(400);
+      obs_3i_vrf_hi = last_vrf_ret[0];
+      obs_3i_unmatched = unmatched_rsp_cnt;
+      pass_3i_predp_hold =
+        (obs_3i_early_inflight == 0) &&
+        (obs_3i_unmatched == 0) &&
+        (lsu_inflight_cnt_o[0] == 0) &&
+        ((vrf_ret_cnt[0] - vret_before) == 14) &&
+        (obs_3i_vrf_hi === pd1);
+    end
+
+    // =====================================================================
+    // CASE 3j: unmatched foreign parent-key response at u_lsu_res head while
+    // Context 0 stays busy (6 vfmuls + pre-dispatch vle32.v + RAW-dependent
+    // vfmul.vv waiting on the load) MUST pop immediately as unmatched without
+    // blocking the valid early beats behind it (proves hold keys on exact
+    // pending parent identity, never coarse Context occupancy).
+    // =====================================================================
+    begin
+      automatic logic [127:0] pd0 = {4{32'h4000_0000}}; // 2.0
+      automatic logic [127:0] pd1 = {4{32'h4040_0000}}; // 3.0
+      automatic logic [127:0] exp_sq = {4{32'h4110_0000}}; // 3.0 * 3.0 = 9.0
+      automatic int vret_before;
+      automatic int unm_before;
+      hard_reset();
+      issue_one(0, 64'h4A00, RVV, enc_vsetivli_e32_m2_vl8());
+      issue_one(0, 64'h4A04, RVV, enc_vmv_v_x(5'd8), 32'h3F80_0000);
+      wait_idle();
+      vret_before = vrf_ret_cnt[0];
+      unm_before  = unmatched_rsp_cnt;
+      for (int m = 0; m < 6; m++) begin
+        issue_one(0, ptag(32'hA0 + m, 0), RVV, enc_vfmul_vv(5'd8, 5'd8, 5'd8));
+      end
+      issue_one(0, ptag(32'hA8, 0), LOAD, enc_vle32_v(5'd4, 1'b1));
+      issue_one(0, ptag(32'hA9, 0), RVV, enc_vfmul_vv(5'd6, 5'd4, 5'd4));
+      obs_3j_early_inflight = int'(lsu_inflight_cnt_o[0]);
+      // Foreign parent key at u_lsu_res head, followed immediately by valid 0xA8 beats.
+      send_lsu_rsp_parent(0, 32'hDE, 16'd1, 5'd4, {4{32'hDEAD_BEEF}});
+      send_lsu_rsp_parent(0, 32'hA8, 16'd1, 5'd4, pd0);
+      send_lsu_rsp_parent(0, 32'hA8, 16'd1, 5'd5, pd1);
+      wait_idle(400);
+      obs_3j_vrf_hi = last_vrf_ret[0];
+      obs_3j_unmatched = unmatched_rsp_cnt - unm_before;
+      pass_3j_predp_foreign =
+        (obs_3j_early_inflight == 0) &&
+        (obs_3j_unmatched == 1) &&
+        (lsu_inflight_cnt_o[0] == 0) &&
+        ((vrf_ret_cnt[0] - vret_before) == 16) &&
+        (obs_3j_vrf_hi === exp_sq);
+    end
+
+    // =====================================================================
     // CASE 3g: stale ctx_generation parent-key return (Context reuse) is
     // dropped same-beat with lsu_stale_gen_drop_o and never writes the VRF.
     // Kept last: the old-generation ROB entry intentionally never completes.
@@ -1175,8 +1264,12 @@ module tb_rvv_lsu_owner;
              pass_3f_parent_rej ? "true" : "false", obs_3f_unmatched);
     $display("    \"3g_parent_stale\": {\"pass\": %s, \"stale_drops\": %0d},",
              pass_3g_parent_stale ? "true" : "false", obs_3g_stale_drops);
-    $display("    \"3h_vme_parent\": {\"pass\": %s, \"foreign_errs\": %0d}",
+    $display("    \"3h_vme_parent\": {\"pass\": %s, \"foreign_errs\": %0d},",
              pass_3h_vme_parent ? "true" : "false", obs_3h_foreign_err);
+    $display("    \"3i_parent_predp_hold\": {\"pass\": %s, \"early_inflight\": %0d, \"unmatched\": %0d, \"vrf_hi\": \"0x%032x\"},",
+             pass_3i_predp_hold ? "true" : "false", obs_3i_early_inflight, obs_3i_unmatched, obs_3i_vrf_hi);
+    $display("    \"3j_predp_foreign_head\": {\"pass\": %s, \"early_inflight\": %0d, \"foreign_unmatched\": %0d, \"vrf_hi\": \"0x%032x\"}",
+             pass_3j_predp_foreign ? "true" : "false", obs_3j_early_inflight, obs_3j_unmatched, obs_3j_vrf_hi);
     $display("  },");
     $display("  \"c031_conservation\": {\"inv_err\": %s, \"out0\": %0d, \"out1\": %0d, \"acc0\": %0d, \"term0\": %0d, \"acc1\": %0d, \"term1\": %0d},",
              cons_inv ? "true" : "false", cons_out0, cons_out1,
@@ -1184,13 +1277,15 @@ module tb_rvv_lsu_owner;
     $display("  \"overall_pass\": %s",
              (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu &&
               pass_3d_ctx1_parent && pass_3e_parent_ooo && pass_3f_parent_rej &&
-              pass_3g_parent_stale && pass_3h_vme_parent) ? "true" : "false");
+              pass_3g_parent_stale && pass_3h_vme_parent && pass_3i_predp_hold &&
+              pass_3j_predp_foreign) ? "true" : "false");
     $display("}");
     $display("LSU_OWNER_JSON_END");
 
     if (pass_3a_rvv_masked && pass_3b_bp_ooo && pass_3c_vme_lsu &&
         pass_3d_ctx1_parent && pass_3e_parent_ooo && pass_3f_parent_rej &&
-        pass_3g_parent_stale && pass_3h_vme_parent) begin
+        pass_3g_parent_stale && pass_3h_vme_parent && pass_3i_predp_hold &&
+        pass_3j_predp_foreign) begin
       $display("TB_RVV_LSU_OWNER: PASS");
       $finish(0);
     end else begin
