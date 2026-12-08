@@ -453,16 +453,17 @@ def check_binding(
   return descriptors, expected
 
 
-def bank_proof(config: dict[str, Any], frame_bytes: int) -> dict[str, Any]:
+def bank_proof(
+  config: dict[str, Any], frame_bytes: int, *, reserved_bytes: int | None = None
+) -> dict[str, Any]:
   """Per-bank capacity of the L1 Arena for the per-Context Frames.
 
   ``frame_bytes`` is the live envelope of one Context's Frame, the highest end of a descriptor. Every
   Arena placement consumes whole all-bank stripe rounds (compiler/resources.py ``layout_buffers``,
-  memory/arena.py), so the reservation is that envelope rounded up to a stripe round, one cache line
-  per bank, the smallest round the sealed geometry allows; under that striped layout each bank holds
-  reservation / banks per Context. Neither the control plane's buffer alignments (the stripe is their
-  LCM with the profile alignment) nor a non-striped placement is fixed by a sealed input, so the refusal
-  is the bound that holds for any placement: every Context's whole reservation on ONE bank must fit.
+  memory/arena.py), so the minimum stripe-aligned reservation is that envelope rounded up to a stripe
+  round. When ``reserved_bytes`` is supplied (from the compiled ``tile_program.layout.reserved_bytes``
+  that TASK_COMMIT actually sends), the proof uses that compiled reservation and enforces that it is a
+  whole multiple of the stripe round at least as large as the minimum stripe-aligned envelope.
   """
   constraints = config["constraints"]
   try:
@@ -486,7 +487,16 @@ def bank_proof(config: dict[str, Any], frame_bytes: int) -> dict[str, Any]:
       f"user {user} + reserved {reserved} != {bank_bytes} B per bank ({capacity} B L1 / {banks} banks)",
     )
   stripe = banks * line
-  reservation = -(-frame_bytes // stripe) * stripe
+  min_aligned = -(-frame_bytes // stripe) * stripe
+  if reserved_bytes is None:
+    reservation = min_aligned
+  else:
+    if type(reserved_bytes) is not int or reserved_bytes < min_aligned or reserved_bytes % stripe != 0:
+      raise MeasureError(
+        "FRAME_RESERVATION_MISMATCH",
+        f"compiled reserved_bytes {reserved_bytes!r} must be >= {min_aligned} and a multiple of {stripe}",
+      )
+    reservation = reserved_bytes
   contexts = constraints["context_count"]
   worst = contexts * reservation
   proof = {

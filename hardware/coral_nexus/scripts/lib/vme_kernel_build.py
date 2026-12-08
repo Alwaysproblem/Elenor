@@ -97,6 +97,38 @@ def _sha(data: bytes) -> str:
 FRAME_CLASSES = {"vme_frame": "vme", "rvv_frame": "rvv"}
 
 
+def contract_variant_map(wanted_rules: set[str] | None = None) -> dict[str, tuple[str, str]]:
+  """Authoritative kernel_id -> (family, variant) bijection from the sealed W5 contract.
+
+  Every registered frame family has exactly one full id (not ending in ``-TAIL``) and one tail id
+  (``<full_id>-TAIL``); vme_frame further requires ``mode_table == 'reference'`` for full and
+  ``'c048_tm12'`` for tail. Never trusts the collection's own ``variant`` label to prove itself.
+  """
+  rules = set(FRAME_CLASSES) if wanted_rules is None else set(wanted_rules)
+  by_family: dict[str, list[dict[str, Any]]] = {}
+  for entry in binding_ir.contract()["binding_manifest"]["supported_kernels"]:
+    if entry.get("launch_rule") in rules:
+      by_family.setdefault(str(entry["family"]), []).append(entry)
+  mapping: dict[str, tuple[str, str]] = {}
+  for family, entries in sorted(by_family.items()):
+    fulls = [e for e in entries if not str(e["id"]).endswith("-TAIL")]
+    tails = [e for e in entries if str(e["id"]).endswith("-TAIL")]
+    if len(fulls) != 1 or len(tails) != 1 or f"{fulls[0]['id']}-TAIL" != tails[0]["id"]:
+      raise MeasureError(
+        "REGISTRATION_MISMATCH",
+        f"family {family!r} contract registrations do not form a unique (full, -TAIL) pair",
+      )
+    if fulls[0].get("launch_rule") == "vme_frame":
+      if fulls[0].get("mode_table") != "reference" or tails[0].get("mode_table") != "c048_tm12":
+        raise MeasureError(
+          "REGISTRATION_MISMATCH",
+          f"vme family {family!r} full/tail mode tables do not match reference/c048_tm12",
+        )
+    mapping[str(fulls[0]["id"])] = (family, "full")
+    mapping[str(tails[0]["id"])] = (family, "tail")
+  return mapping
+
+
 def collection_rows(
   collection: Path = H / "kernels/bindings/cs1_reference.yaml", launch_rule: str | None = "vme_frame"
 ) -> list[dict[str, Any]]:
@@ -105,7 +137,9 @@ def collection_rows(
   ``launch_rule`` selects the class slice (the default keeps the C048 callers unchanged); ``None``
   resolves every frame row against its own registration, which is what a full-collection build
   needs. Families/variants are checked over the whole collection (a missing row is never silent),
-  and each class slice must cover exactly its own registered kernels once.
+  each row's variant is bound to its contract registration identity (swapping full/tail is refused),
+  every referenced source/library file must exist pre-compile, and each class slice must cover
+  exactly its own registered kernels once.
   """
   if launch_rule is not None and launch_rule not in FRAME_CLASSES:
     raise MeasureError("BAD_COLLECTION", f"unknown launch rule {launch_rule!r}")
@@ -114,6 +148,7 @@ def collection_rows(
     raise MeasureError("BAD_COLLECTION", "schema must be cn_binding_collection/v1")
   rows = doc.get("bindings") or []
   base = Path(collection).parent
+  all_variants = contract_variant_map()
   seen: dict[tuple[str, str], dict[str, Any]] = {}
   resolved = []
   for row in rows:
@@ -123,6 +158,16 @@ def collection_rows(
     registration = binding_ir.kernel_registration(row["kernel_id"])
     if registration is None:
       raise MeasureError("UNREGISTERED_KERNEL", row["kernel_id"])
+    if row["kernel_id"] in all_variants:
+      reg_family, reg_variant = all_variants[row["kernel_id"]]
+      if row["family"] != reg_family:
+        raise MeasureError("REGISTRATION_MISMATCH", f"{row['kernel_id']}: family={row['family']!r}")
+      if row["variant"] != reg_variant:
+        raise MeasureError(
+          "VARIANT_MISMATCH",
+          f"{row['kernel_id']}: registered variant is {reg_variant!r}, "
+          f"collection states {row['variant']!r}",
+        )
     if (row["family"], row["variant"]) in seen:
       raise MeasureError("BAD_COLLECTION", f"duplicate {row['family']}/{row['variant']}")
     seen[(row["family"], row["variant"])] = row
@@ -136,8 +181,18 @@ def collection_rows(
       continue
     binding_path = base / row["binding"]
     source_path = H / "kernels/library" / row["source"]
+    library_dir = H / "kernels/library" / row["library"]
     if not binding_path.is_file():
       raise MeasureError("BAD_COLLECTION", f"binding {binding_path} is absent")
+    if not source_path.is_file():
+      raise MeasureError("NO_SOURCE", f"source {source_path} is absent")
+    if source_path.stem != row["kernel"]:
+      raise MeasureError(
+        "IDENTITY_MISMATCH",
+        f"{row['kernel']}: collection source {row['source']!r} stem disagrees with kernel",
+      )
+    if not library_dir.is_dir():
+      raise MeasureError("NO_SOURCE", f"library {library_dir} is absent")
     want_class = FRAME_CLASSES[row_rule]
     for key, want in (("family", row["family"]), ("class", want_class), ("mode_table", row["mode_table"])):
       if registration.get(key) != want:
@@ -147,7 +202,7 @@ def collection_rows(
         **row,
         "binding_path": binding_path,
         "source_path": source_path,
-        "library_dir": H / "kernels/library" / row["library"],
+        "library_dir": library_dir,
         "registration": registration,
       }
     )
@@ -168,10 +223,11 @@ def collection_rows(
   return resolved
 
 
-def row_for(binding: dict[str, Any]) -> dict[str, Any]:
-  """The collection row of this binding's kernel id (paths live only in cs1_reference)."""
+def row_for(binding: dict[str, Any], collection: Path | None = None) -> dict[str, Any]:
+  """The collection row of this binding's kernel id (paths live only in the collection)."""
   kernel_id = binding["manifest_kernel"].get("kernel_id", "")
-  rows = [row for row in collection_rows() if row["kernel_id"] == kernel_id]
+  col_rows = collection_rows() if collection is None else collection_rows(collection)
+  rows = [row for row in col_rows if row["kernel_id"] == kernel_id]
   if len(rows) != 1:
     raise MeasureError(
       "NOT_IN_COLLECTION", f"{kernel_id!r} has {len(rows)} row(s) in cs1_reference.yaml (need exactly one)"

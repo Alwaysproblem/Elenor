@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -123,7 +124,13 @@ def independent_target(binding_target: dict[str, Any], config: dict[str, Any]) -
   }
 
 
-def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
+def build(
+  binding_path: Path,
+  config_path: Path,
+  out: Path,
+  *,
+  resolved_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   doc = _load_yaml(binding_path)
   config = _load_yaml(config_path)
   if config.get("kind") != "cs1_target":
@@ -149,18 +156,25 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
       scalar.kernel_spec(binding)  # exact identity/version and the source stem, before any link
     except mk.MeasureError as exc:
       raise BuildError("AUTHORED", exc.code, str(exc)) from exc
-    return _build_scalar(binding, config, out, control_plane(binding["kernel"]))
+    return _build_scalar(
+      binding,
+      config,
+      out,
+      control_plane(binding["kernel"]),
+      binding_path=binding_path,
+      resolved_row=resolved_row,
+    )
   from pipeline_validator.package import binding_ir
 
   registration = binding_ir.kernel_registration(binding["manifest_kernel"].get("kernel_id", ""))
   if (registration or {}).get("launch_rule") == binding_ir.contract()["binding_manifest"]["vme"][
     "launch_rule"
   ]:
-    return _build_vme(binding, config, binding_path, out, vme)
+    return _build_vme(binding, config, binding_path, out, vme, resolved_row=resolved_row)
   if (registration or {}).get("launch_rule") == binding_ir.contract()["binding_manifest"]["rvv"][
     "launch_rule"
   ]:
-    return _build_rvv(binding, config, out)
+    return _build_rvv(binding, config, out, resolved_row=resolved_row)
   control = control_plane(binding["kernel"])
   # COMPILED + MEASURED: the real ELF and the real resource record.
   try:
@@ -176,31 +190,65 @@ def build(binding_path: Path, config_path: Path, out: Path) -> dict[str, Any]:
 def _build_collection(
   binding_path: Path, doc: dict, config: dict, config_path: Path, out: Path
 ) -> dict[str, Any]:
-  """cs1_reference: build every registered binding into its own <out>/<kernel>/ directory."""
-  import vme_kernel_build as vme
+  """cs1_reference: build every registered compute & scalar binding and verify C052 closure."""
+  import library_closure
 
   try:
-    rows = vme.collection_rows(binding_path, launch_rule=None)
+    prevalidated = library_closure.validate_collection_manifest(binding_path, doc, config)
   except mk.MeasureError as exc:
     raise BuildError("AUTHORED", exc.code, str(exc)) from exc
   out.mkdir(parents=True, exist_ok=True)
   if any(out.iterdir()):
     raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
-  reports = {}
+  reports: dict[str, Any] = {}
   failure: BuildError | None = None
-  for row in rows:
+  for row in prevalidated["all_rows"]:
     child = out / row["kernel"]
     try:
-      reports[row["kernel"]] = build(binding_path.parent / row["binding"], config_path, child)
+      reports[row["kernel"]] = build(row["binding_path"], config_path, child, resolved_row=row)
     except BuildError as exc:
       if failure is None:
         failure = exc
   if failure is not None:
+    shutil.rmtree(out, ignore_errors=True)
     raise failure
-  return {"collection": doc.get("name"), "packages": reports, "reload_identical": True}
+  try:
+    closure = library_closure.verify_collection_closure(
+      binding_path, doc, config, config_path, out, reports, prevalidated=prevalidated
+    )
+  except mk.MeasureError as exc:
+    shutil.rmtree(out, ignore_errors=True)
+    state = (
+      "RECHECKED"
+      if exc.code
+      in (
+        "TEXT_EXCEEDS_CAPACITY",
+        "DATA_EXCEEDS_CAPACITY",
+        "BANK_CAPACITY",
+        "UPPER_BOUND_MISMATCH",
+        "STACK_BOUND_UNPROVEN",
+        "FRAME_RESERVATION_MISMATCH",
+      )
+      else "LOADED"
+    )
+    raise BuildError(state, exc.code, str(exc)) from exc
+  return {
+    "collection": doc.get("name"),
+    "packages": reports,
+    "closure": closure,
+    "reload_identical": True,
+  }
 
 
-def _build_vme(binding: dict, config: dict, binding_path: Path, out: Path, vme: Any) -> dict[str, Any]:
+def _build_vme(
+  binding: dict,
+  config: dict,
+  binding_path: Path,
+  out: Path,
+  vme: Any,
+  *,
+  resolved_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   """C048 VME kernels: leaf proof always, native package for the registered native variants.
 
   A leaf alone cannot be installed. The W5 collection selects the source; the linked native
@@ -211,7 +259,7 @@ def _build_vme(binding: dict, config: dict, binding_path: Path, out: Path, vme: 
     raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
   try:
     vme.verify_manifest(binding, config)
-    row = vme.row_for(binding)
+    row = resolved_row if resolved_row is not None else vme.row_for(binding)
     resolved = vme.verify_compiled(binding, row)
   except mk.MeasureError as exc:
     raise BuildError("AUTHORED", exc.code, str(exc)) from exc
@@ -271,10 +319,14 @@ AUTHORED_CODES = {
   "UNKNOWN_FIELD",
   "NOT_IN_COLLECTION",
   "IDENTITY_MISMATCH",
+  "VARIANT_MISMATCH",
+  "NO_SOURCE",
 }
 
 
-def _build_rvv(binding: dict, config: dict, out: Path) -> dict[str, Any]:
+def _build_rvv(
+  binding: dict, config: dict, out: Path, *, resolved_row: dict[str, Any] | None = None
+) -> dict[str, Any]:
   """C049 RVV kernels: one real image per fixed slot, audited, sealed and reloaded.
 
   The class has no native/leaf split: the same helper-issuing image is the installable one. Its
@@ -286,7 +338,7 @@ def _build_rvv(binding: dict, config: dict, out: Path) -> dict[str, Any]:
   if any(out.iterdir()):
     raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
   try:
-    report = rvv.build(binding, config, out)
+    report = rvv.build(binding, config, out, row=resolved_row)
   except mk.MeasureError as exc:
     if exc.code in AUTHORED_CODES:
       state = "AUTHORED"
@@ -315,18 +367,51 @@ def _build_rvv(binding: dict, config: dict, out: Path) -> dict[str, Any]:
   return {**report, "reload_identical": True}
 
 
-def _build_scalar(binding: dict, config: dict, out: Path, control: tuple) -> dict:
+def _build_scalar(
+  binding: dict,
+  config: dict,
+  out: Path,
+  control: tuple,
+  *,
+  binding_path: Path | None = None,
+  resolved_row: dict[str, Any] | None = None,
+) -> dict:
   import scalar_kernel_build as scalar
 
   if binding["layout"] != ["A", "B"] or "linked_slot" in binding["manifest_kernel"]:
     raise BuildError("AUTHORED", "BAD_LAYOUT", "select layouts [A,B]; linked_slot is build-derived")
+  source_dir: Path | None = None
+  if resolved_row is not None:
+    if binding_path is not None and resolved_row["binding_path"].resolve() != binding_path.resolve():
+      raise BuildError(
+        "AUTHORED",
+        "NOT_IN_COLLECTION",
+        f"{binding_path} is not the scalar binding registered by the collection",
+      )
+    spec = scalar.KERNEL_SOURCES.get(binding["kernel"], {})
+    src_path = Path(resolved_row["source_path"])
+    if not src_path.is_file():
+      raise BuildError("AUTHORED", "NO_SOURCE", f"scalar source {src_path} is absent")
+    expected_src = spec.get("source")
+    if (
+      resolved_row["kernel"] != binding["kernel"]
+      or resolved_row["kernel_id"] != binding["manifest_kernel"].get("kernel_id")
+      or expected_src is None
+      or src_path.name != Path(expected_src).name
+    ):
+      raise BuildError(
+        "AUTHORED",
+        "IDENTITY_MISMATCH",
+        f"scalar collection row {resolved_row['kernel']!r} disagrees with binding {binding['kernel']!r}",
+      )
+    source_dir = src_path.parent
   # Do not mix two attempts: the freeze is the publication point for C039/C040.
   if any(out.iterdir()):
     raise BuildError("AUTHORED", "OUTPUT_NOT_EMPTY", str(out))
   with TemporaryDirectory(dir=out) as scratch:
     stage = Path(scratch)
     try:
-      images = scalar.measure(binding, config, stage)
+      images = scalar.measure(binding, config, stage, source_dir=source_dir)
     except mk.MeasureError as exc:
       raise BuildError("RECHECKED", exc.code, str(exc)) from exc
     reports = {}

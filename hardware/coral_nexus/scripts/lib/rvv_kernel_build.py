@@ -67,10 +67,15 @@ def _sha(data: bytes) -> str:
 # ---------------------------------------------------------------------------------------------------
 # authored rules: presence first, each refusal names its input
 # ---------------------------------------------------------------------------------------------------
-def row_for(binding: dict[str, Any]) -> dict[str, Any]:
-  """The collection row of this binding's kernel id, from the rvv_frame rows of cs1_reference."""
+def row_for(binding: dict[str, Any], collection: Path | None = None) -> dict[str, Any]:
+  """The collection row of this binding's kernel id, from the rvv_frame rows of the collection."""
   kernel_id = binding["manifest_kernel"].get("kernel_id", "")
-  rows = [row for row in vme.collection_rows(launch_rule="rvv_frame") if row["kernel_id"] == kernel_id]
+  col_rows = (
+    vme.collection_rows(launch_rule="rvv_frame")
+    if collection is None
+    else vme.collection_rows(collection, launch_rule="rvv_frame")
+  )
+  rows = [row for row in col_rows if row["kernel_id"] == kernel_id]
   if len(rows) != 1:
     raise MeasureError(
       "NOT_IN_COLLECTION", f"{kernel_id!r} has {len(rows)} rvv_frame row(s) in cs1_reference.yaml"
@@ -793,7 +798,19 @@ def measure(
     raise MeasureError("TEXT_EXCEEDS_CAPACITY", f"{text_bytes} > {constraints['itcm_bytes']}")
   # scratch is a Frame budget, never DTCM: the data side is the proven stack only (zero here).
   frame = control["envelope_bytes"]
-  banks = scalar.bank_proof(config, frame)
+  reserved = int(control["reserved_bytes"])
+  per_bank = [int(x) for x in control["per_bank_bytes"]]
+  if sum(per_bank) != reserved:
+    raise MeasureError(
+      "FRAME_RESERVATION_MISMATCH",
+      f"sum(per_bank_bytes)={sum(per_bank)} != layout.reserved_bytes={reserved}",
+    )
+  banks = scalar.bank_proof(config, frame, reserved_bytes=reserved)
+  if len(per_bank) != banks["banks"]:
+    raise MeasureError(
+      "FRAME_RESERVATION_MISMATCH",
+      f"per_bank_bytes has {len(per_bank)} banks != {banks['banks']}",
+    )
   scratch_bytes = sum(int(item["bytes"]) for item in control["scratch_buffers"])
   freeze = {
     "schema": "cn_slot_freeze/v1",
@@ -1055,7 +1072,13 @@ def publish(
   }
 
 
-def build(binding: dict[str, Any], config: dict[str, Any], out: Path) -> dict[str, Any]:
+def build(
+  binding: dict[str, Any],
+  config: dict[str, Any],
+  out: Path,
+  *,
+  row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   """The whole C049 chain for one authored binding, published atomically.
 
   Same publication entry as the scalar class: everything is measured, sealed and reloaded inside a
@@ -1063,7 +1086,19 @@ def build(binding: dict[str, Any], config: dict[str, Any], out: Path) -> dict[st
   freeze cross-check succeed are the products moved into ``out``. A refusal at any step leaves the
   output directory as it was found (no A/B package, no release, no freeze behind).
   """
-  row = row_for(binding)
+  if row is None:
+    row = row_for(binding)
+  else:
+    if not Path(row["source_path"]).is_file():
+      raise MeasureError("NO_SOURCE", f"source {row['source_path']} is absent")
+    if (
+      binding["kernel"] != row["kernel"]
+      or Path(row["source_path"]).stem != row["kernel"]
+      or binding["manifest_kernel"].get("kernel_id") != row["kernel_id"]
+    ):
+      raise MeasureError(
+        "IDENTITY_MISMATCH", "binding kernel and collection source must name the same image"
+      )
   verified = verify_manifest(binding, config)
   control = compile_control(binding, row)
   control["family"] = verified["family"]

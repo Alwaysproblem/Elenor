@@ -1,10 +1,6 @@
 schema: cn_binding_collection/v1
-# The one collection entry the plan names (W5-03): every family registers here as its card lands,
-# and C052 closes the set (a missing family or a missing variant is a validation failure, never a
-# silent shrinkage). C048 contributes four VME tensor families; C049 adds the RVV operators.
-# Paths belong here, identities and class-specific rules to the sealed W5 contract.
 name: cs1_reference
-# Each algorithm has its own measured full and tail image.
+target: cs1_c2
 required_families:
   - matmul_kblock
   - conv_im2col
@@ -21,305 +17,1238 @@ required_families:
   - norm
   - recurrence
   - scan
-variants: [full, tail]
+variants:
+  - full
+  - tail
 bindings:
-  - {
-      kernel: matmul_kblock,
-      binding: matmul_kblock.yaml,
-      source: matmul/matmul_kblock.S,
-      library: matmul,
-      kernel_id: K-MATMUL-KBLOCK,
-      family: matmul_kblock,
-      variant: full,
-      mode_table: reference,
-    }
-  - {
-      kernel: matmul_kblock_tail,
-      binding: matmul_kblock_tail.yaml,
-      source: matmul/matmul_kblock_tail.S,
-      library: matmul,
-      kernel_id: K-MATMUL-KBLOCK-TAIL,
-      family: matmul_kblock,
-      variant: tail,
-      mode_table: c048_tm12,
-    }
-  - {
-      kernel: conv_im2col,
-      binding: conv_im2col.yaml,
-      source: conv/conv_im2col.S,
-      library: conv,
-      kernel_id: K-CONV-IM2COL,
-      family: conv_im2col,
-      variant: full,
-      mode_table: reference,
-    }
-  - {
-      kernel: conv_im2col_tail,
-      binding: conv_im2col_tail.yaml,
-      source: conv/conv_im2col_tail.S,
-      library: conv,
-      kernel_id: K-CONV-IM2COL-TAIL,
-      family: conv_im2col,
-      variant: tail,
-      mode_table: c048_tm12,
-    }
-  - {
-      kernel: qk_transpose,
-      binding: qk_transpose.yaml,
-      source: attention/qk_transpose.S,
-      library: attention,
-      kernel_id: K-QK-TRANSPOSE,
-      family: qk_transpose,
-      variant: full,
-      mode_table: reference,
-    }
-  - {
-      kernel: qk_transpose_tail,
-      binding: qk_transpose_tail.yaml,
-      source: attention/qk_transpose_tail.S,
-      library: attention,
-      kernel_id: K-QK-TRANSPOSE-TAIL,
-      family: qk_transpose,
-      variant: tail,
-      mode_table: c048_tm12,
-    }
-  - {
-      kernel: av_product,
-      binding: av_product.yaml,
-      source: attention/av_product.S,
-      library: attention,
-      kernel_id: K-AV-PRODUCT,
-      family: av_product,
-      variant: full,
-      mode_table: reference,
-    }
-  - {
-      kernel: av_product_tail,
-      binding: av_product_tail.yaml,
-      source: attention/av_product_tail.S,
-      library: attention,
-      kernel_id: K-AV-PRODUCT-TAIL,
-      family: av_product,
-      variant: tail,
-      mode_table: c048_tm12,
-    }
-  - {
-      kernel: rvv_add,
-      binding: rvv_add.yaml,
-      source: elementwise/rvv_add.S,
-      library: elementwise,
-      kernel_id: K-RVV-ADD,
-      family: add,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: rvv_add_tail,
-      binding: rvv_add_tail.yaml,
-      source: elementwise/rvv_add_tail.S,
-      library: elementwise,
-      kernel_id: K-RVV-ADD-TAIL,
-      family: add,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: rvv_relu,
-      binding: rvv_relu.yaml,
-      source: elementwise/rvv_relu.S,
-      library: elementwise,
-      kernel_id: K-RVV-RELU,
-      family: relu,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: rvv_relu_tail,
-      binding: rvv_relu_tail.yaml,
-      source: elementwise/rvv_relu_tail.S,
-      library: elementwise,
-      kernel_id: K-RVV-RELU-TAIL,
-      family: relu,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: rvv_pow,
-      binding: rvv_pow.yaml,
-      source: elementwise/rvv_pow.S,
-      library: elementwise,
-      kernel_id: K-RVV-POW,
-      family: pow,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: rvv_pow_tail,
-      binding: rvv_pow_tail.yaml,
-      source: elementwise/rvv_pow_tail.S,
-      library: elementwise,
-      kernel_id: K-RVV-POW-TAIL,
-      family: pow,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: reduce_sum,
-      binding: reduce_sum.yaml,
-      source: reduce/reduce_sum.S,
-      library: reduce,
-      kernel_id: K-RVV-REDUCE-SUM,
-      family: reduce_sum,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: reduce_sum_tail,
-      binding: reduce_sum_tail.yaml,
-      source: reduce/reduce_sum_tail.S,
-      library: reduce,
-      kernel_id: K-RVV-REDUCE-SUM-TAIL,
-      family: reduce_sum,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: rope,
-      binding: rope.yaml,
-      source: rope/rope.S,
-      library: rope,
-      kernel_id: K-RVV-ROPE,
-      family: rope,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: rope_tail,
-      binding: rope_tail.yaml,
-      source: rope/rope_tail.S,
-      library: rope,
-      kernel_id: K-RVV-ROPE-TAIL,
-      family: rope,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: packing,
-      binding: packing.yaml,
-      source: packing/packing.S,
-      library: packing,
-      kernel_id: K-RVV-PACKING,
-      family: packing,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: packing_tail,
-      binding: packing_tail.yaml,
-      source: packing/packing_tail.S,
-      library: packing,
-      kernel_id: K-RVV-PACKING-TAIL,
-      family: packing,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: softmax,
-      binding: softmax.yaml,
-      source: softmax/softmax.S,
-      library: softmax,
-      kernel_id: K-RVV-SOFTMAX,
-      family: softmax,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: softmax_tail,
-      binding: softmax_tail.yaml,
-      source: softmax/softmax_tail.S,
-      library: softmax,
-      kernel_id: K-RVV-SOFTMAX-TAIL,
-      family: softmax,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: softmax_online,
-      binding: softmax_online.yaml,
-      source: softmax/softmax_online.S,
-      library: softmax,
-      kernel_id: K-RVV-SOFTMAX-ONLINE,
-      family: softmax_online,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: softmax_online_tail,
-      binding: softmax_online_tail.yaml,
-      source: softmax/softmax_online_tail.S,
-      library: softmax,
-      kernel_id: K-RVV-SOFTMAX-ONLINE-TAIL,
-      family: softmax_online,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: norm,
-      binding: norm.yaml,
-      source: norm/norm.S,
-      library: norm,
-      kernel_id: K-RVV-NORM,
-      family: norm,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: norm_tail,
-      binding: norm_tail.yaml,
-      source: norm/norm_tail.S,
-      library: norm,
-      kernel_id: K-RVV-NORM-TAIL,
-      family: norm,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: recurrence_kv,
-      binding: recurrence_kv.yaml,
-      source: recurrence/recurrence_kv.S,
-      library: recurrence,
-      kernel_id: K-RVV-RECURRENCE,
-      family: recurrence,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: recurrence_kv_tail,
-      binding: recurrence_kv_tail.yaml,
-      source: recurrence/recurrence_kv_tail.S,
-      library: recurrence,
-      kernel_id: K-RVV-RECURRENCE-TAIL,
-      family: recurrence,
-      variant: tail,
-      mode_table: none,
-    }
-  - {
-      kernel: scan_prefix,
-      binding: scan_prefix.yaml,
-      source: recurrence/scan_prefix.S,
-      library: recurrence,
-      kernel_id: K-RVV-SCAN,
-      family: scan,
-      variant: full,
-      mode_table: none,
-    }
-  - {
-      kernel: scan_prefix_tail,
-      binding: scan_prefix_tail.yaml,
-      source: recurrence/scan_prefix_tail.S,
-      library: recurrence,
-      kernel_id: K-RVV-SCAN-TAIL,
-      family: scan,
-      variant: tail,
-      mode_table: none,
-    }
+  - kernel: matmul_kblock
+    binding: matmul_kblock.yaml
+    source: matmul/matmul_kblock.S
+    library: matmul
+    kernel_id: K-MATMUL-KBLOCK
+    family: matmul_kblock
+    variant: full
+    mode_table: reference
+  - kernel: matmul_kblock_tail
+    binding: matmul_kblock_tail.yaml
+    source: matmul/matmul_kblock_tail.S
+    library: matmul
+    kernel_id: K-MATMUL-KBLOCK-TAIL
+    family: matmul_kblock
+    variant: tail
+    mode_table: c048_tm12
+  - kernel: conv_im2col
+    binding: conv_im2col.yaml
+    source: conv/conv_im2col.S
+    library: conv
+    kernel_id: K-CONV-IM2COL
+    family: conv_im2col
+    variant: full
+    mode_table: reference
+  - kernel: conv_im2col_tail
+    binding: conv_im2col_tail.yaml
+    source: conv/conv_im2col_tail.S
+    library: conv
+    kernel_id: K-CONV-IM2COL-TAIL
+    family: conv_im2col
+    variant: tail
+    mode_table: c048_tm12
+  - kernel: qk_transpose
+    binding: qk_transpose.yaml
+    source: attention/qk_transpose.S
+    library: attention
+    kernel_id: K-QK-TRANSPOSE
+    family: qk_transpose
+    variant: full
+    mode_table: reference
+  - kernel: qk_transpose_tail
+    binding: qk_transpose_tail.yaml
+    source: attention/qk_transpose_tail.S
+    library: attention
+    kernel_id: K-QK-TRANSPOSE-TAIL
+    family: qk_transpose
+    variant: tail
+    mode_table: c048_tm12
+  - kernel: av_product
+    binding: av_product.yaml
+    source: attention/av_product.S
+    library: attention
+    kernel_id: K-AV-PRODUCT
+    family: av_product
+    variant: full
+    mode_table: reference
+  - kernel: av_product_tail
+    binding: av_product_tail.yaml
+    source: attention/av_product_tail.S
+    library: attention
+    kernel_id: K-AV-PRODUCT-TAIL
+    family: av_product
+    variant: tail
+    mode_table: c048_tm12
+  - kernel: rvv_add
+    binding: rvv_add.yaml
+    source: elementwise/rvv_add.S
+    library: elementwise
+    kernel_id: K-RVV-ADD
+    family: add
+    variant: full
+    mode_table: none
+  - kernel: rvv_add_tail
+    binding: rvv_add_tail.yaml
+    source: elementwise/rvv_add_tail.S
+    library: elementwise
+    kernel_id: K-RVV-ADD-TAIL
+    family: add
+    variant: tail
+    mode_table: none
+  - kernel: rvv_relu
+    binding: rvv_relu.yaml
+    source: elementwise/rvv_relu.S
+    library: elementwise
+    kernel_id: K-RVV-RELU
+    family: relu
+    variant: full
+    mode_table: none
+  - kernel: rvv_relu_tail
+    binding: rvv_relu_tail.yaml
+    source: elementwise/rvv_relu_tail.S
+    library: elementwise
+    kernel_id: K-RVV-RELU-TAIL
+    family: relu
+    variant: tail
+    mode_table: none
+  - kernel: rvv_pow
+    binding: rvv_pow.yaml
+    source: elementwise/rvv_pow.S
+    library: elementwise
+    kernel_id: K-RVV-POW
+    family: pow
+    variant: full
+    mode_table: none
+  - kernel: rvv_pow_tail
+    binding: rvv_pow_tail.yaml
+    source: elementwise/rvv_pow_tail.S
+    library: elementwise
+    kernel_id: K-RVV-POW-TAIL
+    family: pow
+    variant: tail
+    mode_table: none
+  - kernel: reduce_sum
+    binding: reduce_sum.yaml
+    source: reduce/reduce_sum.S
+    library: reduce
+    kernel_id: K-RVV-REDUCE-SUM
+    family: reduce_sum
+    variant: full
+    mode_table: none
+  - kernel: reduce_sum_tail
+    binding: reduce_sum_tail.yaml
+    source: reduce/reduce_sum_tail.S
+    library: reduce
+    kernel_id: K-RVV-REDUCE-SUM-TAIL
+    family: reduce_sum
+    variant: tail
+    mode_table: none
+  - kernel: rope
+    binding: rope.yaml
+    source: rope/rope.S
+    library: rope
+    kernel_id: K-RVV-ROPE
+    family: rope
+    variant: full
+    mode_table: none
+  - kernel: rope_tail
+    binding: rope_tail.yaml
+    source: rope/rope_tail.S
+    library: rope
+    kernel_id: K-RVV-ROPE-TAIL
+    family: rope
+    variant: tail
+    mode_table: none
+  - kernel: packing
+    binding: packing.yaml
+    source: packing/packing.S
+    library: packing
+    kernel_id: K-RVV-PACKING
+    family: packing
+    variant: full
+    mode_table: none
+  - kernel: packing_tail
+    binding: packing_tail.yaml
+    source: packing/packing_tail.S
+    library: packing
+    kernel_id: K-RVV-PACKING-TAIL
+    family: packing
+    variant: tail
+    mode_table: none
+  - kernel: softmax
+    binding: softmax.yaml
+    source: softmax/softmax.S
+    library: softmax
+    kernel_id: K-RVV-SOFTMAX
+    family: softmax
+    variant: full
+    mode_table: none
+  - kernel: softmax_tail
+    binding: softmax_tail.yaml
+    source: softmax/softmax_tail.S
+    library: softmax
+    kernel_id: K-RVV-SOFTMAX-TAIL
+    family: softmax
+    variant: tail
+    mode_table: none
+  - kernel: softmax_online
+    binding: softmax_online.yaml
+    source: softmax/softmax_online.S
+    library: softmax
+    kernel_id: K-RVV-SOFTMAX-ONLINE
+    family: softmax_online
+    variant: full
+    mode_table: none
+  - kernel: softmax_online_tail
+    binding: softmax_online_tail.yaml
+    source: softmax/softmax_online_tail.S
+    library: softmax
+    kernel_id: K-RVV-SOFTMAX-ONLINE-TAIL
+    family: softmax_online
+    variant: tail
+    mode_table: none
+  - kernel: norm
+    binding: norm.yaml
+    source: norm/norm.S
+    library: norm
+    kernel_id: K-RVV-NORM
+    family: norm
+    variant: full
+    mode_table: none
+  - kernel: norm_tail
+    binding: norm_tail.yaml
+    source: norm/norm_tail.S
+    library: norm
+    kernel_id: K-RVV-NORM-TAIL
+    family: norm
+    variant: tail
+    mode_table: none
+  - kernel: recurrence_kv
+    binding: recurrence_kv.yaml
+    source: recurrence/recurrence_kv.S
+    library: recurrence
+    kernel_id: K-RVV-RECURRENCE
+    family: recurrence
+    variant: full
+    mode_table: none
+  - kernel: recurrence_kv_tail
+    binding: recurrence_kv_tail.yaml
+    source: recurrence/recurrence_kv_tail.S
+    library: recurrence
+    kernel_id: K-RVV-RECURRENCE-TAIL
+    family: recurrence
+    variant: tail
+    mode_table: none
+  - kernel: scan_prefix
+    binding: scan_prefix.yaml
+    source: recurrence/scan_prefix.S
+    library: recurrence
+    kernel_id: K-RVV-SCAN
+    family: scan
+    variant: full
+    mode_table: none
+  - kernel: scan_prefix_tail
+    binding: scan_prefix_tail.yaml
+    source: recurrence/scan_prefix_tail.S
+    library: recurrence
+    kernel_id: K-RVV-SCAN-TAIL
+    family: scan
+    variant: tail
+    mode_table: none
+scalar_foundation:
+  required_families:
+    - scalar
+  bindings:
+    - kernel: scalar_ctl_v1
+      binding: scalar_ctl_v1.yaml
+      source: scalar_ctl_v1/scalar_ctl_v1.S
+      library: scalar_ctl_v1
+      kernel_id: K-SCALAR-ADD7
+      family: scalar
+      variant: base
+      class: scalar
+deferred_families:
+  - family: gather
+    owner_cards:
+      - C055
+      - C056
+    engine: mfe_indexed
+    status: deferred_to_g4
+  - family: scatter
+    owner_cards:
+      - C055
+      - C056
+    engine: mfe_indexed
+    status: deferred_to_g4
+slot_parameters:
+  program_slots: 2
+  itcm_origin: 0
+  itcm_bytes: 8192
+  text_bytes_per_slot: 4096
+  dtcm_origin: 65536
+  dtcm_bytes: 32768
+  data_bytes_per_slot: 16384
+  context_count: 2
+  l1_banks: 16
+  stripe_round_bytes: 1024
+  user_spm_per_bank: 63488
+  system_reserved_spm_per_bank: 2048
+  slot_map:
+    A:
+      program_id: 1
+      text_base: 0
+      text_bytes_per_slot: 4096
+      data_base: 65536
+      data_bytes_per_slot: 16384
+    B:
+      program_id: 2
+      text_base: 4096
+      text_bytes_per_slot: 4096
+      data_base: 81920
+      data_bytes_per_slot: 16384
+  library_upper_bounds:
+    max_text_bytes: 1412
+    max_static_data_bytes: 0
+    max_stack_bytes: 0
+    max_spill_bytes: 0
+    max_frame_scratch_bytes: 2048
+    max_frame_live_bytes_per_context: 5120
+    max_frame_reservation_bytes_per_context: 5120
+    max_worst_case_bytes_on_one_bank: 10240
+source_node_map:
+  matmul_kblock_0:
+    kernel: matmul_kblock
+    kernel_id: K-MATMUL-KBLOCK
+    kernel_version: 1
+    family: matmul_kblock
+    variant: full
+    class: vme
+    binding: matmul_kblock.yaml
+    binding_sha256: 22366048f1e6eeddb81e9892a6a979a17b17eab22c15370a1e28eaf772e9efac
+    entry_symbol: matmul_kblock
+    resource_bounds:
+      text_bytes: 288
+      instruction_count: 72
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 0
+      frame_live_bytes_per_context: 2560
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 2a9535509896c049835ff982b328af1c74604c3b129cc4fad4d8f14de3c873ee
+        package_hash: 98ff2953267be974271bad5c4726c68f4080dcae72f9842e6e1f049f59daa172
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 427b73424acc518accf262dec05b9c8cacc545d4ea47336a409ecd931d4db832
+        package_hash: 27f5d98f2511b68f2465aab45ac1c3941a0c35273c242fe1ff0cc3d3202ce26b
+  matmul_kblock_tail_0:
+    kernel: matmul_kblock_tail
+    kernel_id: K-MATMUL-KBLOCK-TAIL
+    kernel_version: 1
+    family: matmul_kblock
+    variant: tail
+    class: vme
+    binding: matmul_kblock_tail.yaml
+    binding_sha256: dbed727fa85deef7b202e0d07549ad5867265b996ede9ff8f62f15628ba98f36
+    entry_symbol: matmul_kblock_tail
+    resource_bounds:
+      text_bytes: 320
+      instruction_count: 80
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 0
+      frame_live_bytes_per_context: 2312
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: f02678e1eccb39d58cc85ee8a937adf54ca5cc204b776075207781a7230ac269
+        package_hash: a8840f293c40ba1d0d80af46e9f2130caafe09d246f0affc8edf3050c0033580
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: e8bece3da5bf7e36d4d9de9d19ba99347673672f7077357f760767c840aecf3c
+        package_hash: d3f239f4c6b75bbd412d0d4d869538be862314bfdc474846a14dbdd1209c4422
+  conv_im2col_0:
+    kernel: conv_im2col
+    kernel_id: K-CONV-IM2COL
+    kernel_version: 1
+    family: conv_im2col
+    variant: full
+    class: vme
+    binding: conv_im2col.yaml
+    binding_sha256: f3ecf7889fd71609169358306e0dbf5a476d1228d117e3f031096fb05d1ceef9
+    entry_symbol: conv_im2col
+    resource_bounds:
+      text_bytes: 488
+      instruction_count: 122
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 1728
+      frame_live_bytes_per_context: 4960
+      frame_reservation_bytes_per_context: 5120
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: d164f69d8892eed15e04fcdf9a0a55a3d0d93847141580c7df5b78590ccd885c
+        package_hash: bc44ff8f68fb94ac82b7fe0f8d0cdabbac156dfa3bb6ba55afdc37732adb789c
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 213b48a191fecfd93461fe34d6fa8161bee5aafa145d38205bc869445852bc0f
+        package_hash: e4cd194f00d7e5ad7beb373a458635abeb3278c3bebd44163cd94b8c7d4e987f
+  conv_im2col_tail_0:
+    kernel: conv_im2col_tail
+    kernel_id: K-CONV-IM2COL-TAIL
+    kernel_version: 1
+    family: conv_im2col
+    variant: tail
+    class: vme
+    binding: conv_im2col_tail.yaml
+    binding_sha256: 7393fbc33ef68e92224ab20923fd3fb2e3a7fa7af3584e720c414fcdbee477c3
+    entry_symbol: conv_im2col_tail
+    resource_bounds:
+      text_bytes: 520
+      instruction_count: 130
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 1134
+      frame_live_bytes_per_context: 4582
+      frame_reservation_bytes_per_context: 5120
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 820d586903ad650f2d67ac4c106c21e5e631f843dad2931ffd32600d2adcbdf3
+        package_hash: 09159619beefe037b1a270b5230d57a76ea9edc68d449772c50c18fe824785ae
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: c26d0646bb26e22b06f3c3228025ef52f2f859be41c5b812edddceb9055334fb
+        package_hash: 5e730720a04fd520d9963335869b7b39e5751a7ab48801f9164777251b5a2386
+  qk_transpose_0:
+    kernel: qk_transpose
+    kernel_id: K-QK-TRANSPOSE
+    kernel_version: 1
+    family: qk_transpose
+    variant: full
+    class: vme
+    binding: qk_transpose.yaml
+    binding_sha256: f03d089a0c16f83150b2ec2c1b7a8e0bfc80ce72046c5b1f8b0b8c38603e837a
+    entry_symbol: qk_transpose
+    resource_bounds:
+      text_bytes: 424
+      instruction_count: 106
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 2048
+      frame_live_bytes_per_context: 5120
+      frame_reservation_bytes_per_context: 5120
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 2ff82eb23ddb026aa210041662ce96ca33c1f6664d04da4ce8bc9f3a0cd5c941
+        package_hash: 619c8f260b63a9d546eaa69039a682a1f5100de9167c1e50fa14b6a48c3a3efd
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 1d63ee06a8189e9f8279bdad257249d045de214b580d0477b7b72bab68286ae3
+        package_hash: 373cdedf27fb6a1c898eca97a034abe7eddb55c7e58b89b166d86ac01523e352
+  qk_transpose_tail_0:
+    kernel: qk_transpose_tail
+    kernel_id: K-QK-TRANSPOSE-TAIL
+    kernel_version: 1
+    family: qk_transpose
+    variant: tail
+    class: vme
+    binding: qk_transpose_tail.yaml
+    binding_sha256: 0231660b1fe3060991e86e5a3875914f82254ee34d6795e38d3999a7047e3eb2
+    entry_symbol: qk_transpose_tail
+    resource_bounds:
+      text_bytes: 456
+      instruction_count: 114
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 230
+      frame_live_bytes_per_context: 4206
+      frame_reservation_bytes_per_context: 5120
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 43586e5a3a2ba0f69584bf477d4dc86da384852729ceec990db02b8f1532d5d8
+        package_hash: 24400294e0bdf2b6a467d1471249ba9815a90a571802a2c2a6ef0386983c9c8f
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: cad517e21283060426bb0afe6c59b739cefeb3d6a806163fa14645cd91322fed
+        package_hash: 1222404b687483ceee9d0511878f70d34ed18f19991bce0a83e06164223075de
+  av_product_0:
+    kernel: av_product
+    kernel_id: K-AV-PRODUCT
+    kernel_version: 1
+    family: av_product
+    variant: full
+    class: vme
+    binding: av_product.yaml
+    binding_sha256: a02c1be8e8622c52b16fd72225caa55f0af11868df82728f3b8612258cf16277
+    entry_symbol: av_product
+    resource_bounds:
+      text_bytes: 364
+      instruction_count: 91
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 512
+      frame_live_bytes_per_context: 3584
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: e9596ec1ffae49e8063b32e237ca1e92c1ea5e9300e1bf0ae3a5f57787fa66bf
+        package_hash: 09c3a2546cd601b8e9b6a827687f75c8148a87378d041c326ed28a16f3716cc7
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 8dabbd6bf2fe2c3c65b96609f40371765f12eb46b8375706b965ee9ebefd445f
+        package_hash: 419c6f1602265fe8f6a826c7d66eefd4e4ee20cb154502f76d95fb2ef8d854e7
+  av_product_tail_0:
+    kernel: av_product_tail
+    kernel_id: K-AV-PRODUCT-TAIL
+    kernel_version: 1
+    family: av_product
+    variant: tail
+    class: vme
+    binding: av_product_tail.yaml
+    binding_sha256: 545dca5a9fa3be6a8361548cf335e530497d67a84b790ec4d48817b5b3edc1d8
+    entry_symbol: av_product_tail
+    resource_bounds:
+      text_bytes: 396
+      instruction_count: 99
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 120
+      frame_live_bytes_per_context: 3192
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 48f56b99ab03294164726e4da29a50e22ee2a1cf80b6ce555c0a4f390c5978b1
+        package_hash: 1dd4ed370cb5ac09717e329aeec41947f1e30a29a2fe57ab40ebab540afd2b6e
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 66257e77df1196aa88ec73c58680720d363430d08de2dd63cab0abca24863894
+        package_hash: d55d083375137d2f5df210884ea7c455139fb6bfb110234b0f46a3416691b244
+  rvv_add_0:
+    kernel: rvv_add
+    kernel_id: K-RVV-ADD
+    kernel_version: 1
+    family: add
+    variant: full
+    class: rvv
+    binding: rvv_add.yaml
+    binding_sha256: b6ad2d4f756ca84e4c543870abd8a611dd16ee78c4093eb90cca874b45a5c074
+    entry_symbol: rvv_add
+    resource_bounds:
+      text_bytes: 176
+      instruction_count: 44
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 3136
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 27544a191d5c5d3fff1fed7ea837b5814644103f302f83c58208d8e9b79d7908
+        package_hash: 37f464bb7e626dabbdecb4430e17a577868f35609c4bb88fb487c00742d3c541
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 15741597202d1d66ec97c5096fa820776eaf05b220a9aff051a841680d5452e3
+        package_hash: 3d71c71c40ec60903f8e878022c25d6a6be9aff896670e64442db032ac650d9e
+  rvv_add_tail_0:
+    kernel: rvv_add_tail
+    kernel_id: K-RVV-ADD-TAIL
+    kernel_version: 1
+    family: add
+    variant: tail
+    class: rvv
+    binding: rvv_add_tail.yaml
+    binding_sha256: de458772766fbf51f28f365b37ce5ecb35e75dee6cab9acf6c11176bdb4c25a8
+    entry_symbol: rvv_add_tail
+    resource_bounds:
+      text_bytes: 176
+      instruction_count: 44
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 3136
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: b29b0681afa214fa5573eff0a07c09aa9b09ecf53f70321a3a6ecb2aca6f6a6d
+        package_hash: f6ebddebbdeea986315feed90141bde25c9ac383c24378d41958bee4b93dae04
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: a4d6b83e5d1e14e91aa6b87c6586aed6b133a4a0b7d7ca6f55b42705acd5575e
+        package_hash: df2c73296e4b4bcbced29c7546a6b4dd44fda826d55d7ad760c70d1b7a881904
+  rvv_relu_0:
+    kernel: rvv_relu
+    kernel_id: K-RVV-RELU
+    kernel_version: 1
+    family: relu
+    variant: full
+    class: rvv
+    binding: rvv_relu.yaml
+    binding_sha256: 5cf016aab62c7c00857ef96ebe4a9671709cd88c404cf05fba6d9450265d69ae
+    entry_symbol: rvv_relu
+    resource_bounds:
+      text_bytes: 152
+      instruction_count: 38
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 2112
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: f5a55025ff74a1c2865b18491e567da90d11b3eebd88cf7790ffbd51b7761067
+        package_hash: 715fe0bf3eeb17b38390fd14f4e7360a0cfa4be911c7b6101a2f4668b8532cd1
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 72e2ce5f6d7601848a7918915e1e4698b57fc4c1f9a4ae865978a63752e716e9
+        package_hash: 668acd840e537d9e1441d6566ac84821001657a8a8dec9c44204ce75800a0c10
+  rvv_relu_tail_0:
+    kernel: rvv_relu_tail
+    kernel_id: K-RVV-RELU-TAIL
+    kernel_version: 1
+    family: relu
+    variant: tail
+    class: rvv
+    binding: rvv_relu_tail.yaml
+    binding_sha256: f0fa577946c7343f0285f05c5cd09cf374639a32aee8c521f5a6809d4c678eeb
+    entry_symbol: rvv_relu_tail
+    resource_bounds:
+      text_bytes: 152
+      instruction_count: 38
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 2112
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 0c38aeb2f84efc94c8d5ace9399b3a09dd7e8466d4496e55deecfdb491f14b26
+        package_hash: af1d3799fff88c414037ea1123f008fd83624684b3f543c54ee841d88f7a0663
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: cd2f3d45ca9917c5bba181b2b6b77e1da64cdef4e68c9c4d63ee00b7c4355ca8
+        package_hash: c7ccce58c62b5110351cfb9bc06484b720d31adc42b82ea621a32b1c64a7eead
+  rvv_pow_0:
+    kernel: rvv_pow
+    kernel_id: K-RVV-POW
+    kernel_version: 1
+    family: pow
+    variant: full
+    class: rvv
+    binding: rvv_pow.yaml
+    binding_sha256: b627a3b93b27c0728d63e125b72f996e9f508e17010eede881497ae0e5ece575
+    entry_symbol: rvv_pow
+    resource_bounds:
+      text_bytes: 112
+      instruction_count: 28
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 32
+      frame_live_bytes_per_context: 2080
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: f6f4f6fd5b015323b9df396eab9b43ad4b39060e3732c259e9270eac78395d56
+        package_hash: eb07e2b9978adcbe2c4c2e4d371fe807d6e134816d54579df7d20cc394567e49
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 5b81e11776dc104e9df4f5d9d758c86efc406df5953a85d8b3ad3a3f28e70ec3
+        package_hash: 39bda557acbdbc5f4a34cc8498aac435ceeaf7c5eb065da35020a0ec5296aec8
+  rvv_pow_tail_0:
+    kernel: rvv_pow_tail
+    kernel_id: K-RVV-POW-TAIL
+    kernel_version: 1
+    family: pow
+    variant: tail
+    class: rvv
+    binding: rvv_pow_tail.yaml
+    binding_sha256: 6874ae76d99f1edb20559d875b3c8515945c4c94996c4457cf201bb97d741e09
+    entry_symbol: rvv_pow_tail
+    resource_bounds:
+      text_bytes: 112
+      instruction_count: 28
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 32
+      frame_live_bytes_per_context: 2080
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: bff7b0e02b9bc869e0ddb22f9e54d61a4719096f31885e50668d6c9b9b66faff
+        package_hash: c59e3362892d00aba32542baf793eb98ebfa42993465688a90911bc3a86799c1
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 53b5348161c6a998f604e2b5e3cef8da9908237c92880891e8ce761e1becb932
+        package_hash: e4bf100e378fc154ccac4ba933bb6fb414d556c9bece8bb1d7105a222a9ac19c
+  reduce_sum_0:
+    kernel: reduce_sum
+    kernel_id: K-RVV-REDUCE-SUM
+    kernel_version: 1
+    family: reduce_sum
+    variant: full
+    class: rvv
+    binding: reduce_sum.yaml
+    binding_sha256: f2a0a9f4b0dded12237f9b7d0dec595074c1546d61f44c194acbfcc7422f5202
+    entry_symbol: reduce_sum
+    resource_bounds:
+      text_bytes: 144
+      instruction_count: 36
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 2112
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 8cab08b02a7aafdefa70641d7a348bdc7e3119a70cb83405883f062f61f4c989
+        package_hash: 478dc8ca2093c3c4a3c083bc657d5fcbeaf192d91129d9402c20f8c408cc4767
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: d97468b0137a7d3c3ec420211829d221f271ffce0f203f78b9ee30acd6f1c20f
+        package_hash: 539d34d201c080c1b9c02aea1d77246a74423e13909bf9b79554701ed1733ca1
+  reduce_sum_tail_0:
+    kernel: reduce_sum_tail
+    kernel_id: K-RVV-REDUCE-SUM-TAIL
+    kernel_version: 1
+    family: reduce_sum
+    variant: tail
+    class: rvv
+    binding: reduce_sum_tail.yaml
+    binding_sha256: 310aa9654e7acd9a3873119ea0960efae1beeb0e1b8f262d64f0920e85cf01ad
+    entry_symbol: reduce_sum_tail
+    resource_bounds:
+      text_bytes: 144
+      instruction_count: 36
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 64
+      frame_live_bytes_per_context: 2112
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 5153bb9b0685cef743fe8b9574e6ac7f31e742f9290d2499c8bc8febdbd69d16
+        package_hash: 46bc1e63ccd08b7b62d7b045dee18a16171eae5a3d2dbe954b29e095577d4178
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 42edea16203b48b6abcff50873d7c5add735c4d3963ad9860c492b6694cf9876
+        package_hash: 873287dfe84a5e2352187fabd0e1d48c1b9df71763cd2a2d526996ce91e3ed50
+  rope_0:
+    kernel: rope
+    kernel_id: K-RVV-ROPE
+    kernel_version: 1
+    family: rope
+    variant: full
+    class: rvv
+    binding: rope.yaml
+    binding_sha256: 83df31581cea1e3eb9b806fda94b831fea71c0c1a747a1c2f4ca16647330d4b4
+    entry_symbol: rope
+    resource_bounds:
+      text_bytes: 608
+      instruction_count: 152
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 256
+      frame_live_bytes_per_context: 3328
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: a51b6888c47b33c33469020aa6a88ec3fc903f129cfb5037083f70dd3c362d86
+        package_hash: 01f4480585d7f1c82d07407accb6399f0581dd61040b9d239e2578675a7a8acc
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 15e271aced84e7cbaf2b180c1860a8f6ec6b96e12833df1020f040f07de80a90
+        package_hash: ec63834e4f36b00540af39ab00355321786eaa6c760647834f24843134d18d39
+  rope_tail_0:
+    kernel: rope_tail
+    kernel_id: K-RVV-ROPE-TAIL
+    kernel_version: 1
+    family: rope
+    variant: tail
+    class: rvv
+    binding: rope_tail.yaml
+    binding_sha256: ccb5b4cd607022f841cccb057c9bc848fa02654731eb9dbf1f818382a78af6f4
+    entry_symbol: rope_tail
+    resource_bounds:
+      text_bytes: 608
+      instruction_count: 152
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 256
+      frame_live_bytes_per_context: 3328
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 66c77955be2b4acea81d73248e08fcedaf78c8727f5d325c651bcd1fe54ea9a7
+        package_hash: 92118adec4cea5549d2ab44df442c3dfd252e5309b8570bc2298fd82da7372bf
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: a07835a7d5fedd43a32760fa59c15441f2347b00dd94f09cb05947b9d3052a02
+        package_hash: 31e465bbe92e279ca371ab70c9a33ca43f1b5747819f4d2444b514a0bd0ae376
+  packing_0:
+    kernel: packing
+    kernel_id: K-RVV-PACKING
+    kernel_version: 1
+    family: packing
+    variant: full
+    class: rvv
+    binding: packing.yaml
+    binding_sha256: cce7fe9f1246bc5e579d0715338aec517364fa474cf29037c460577e28b30155
+    entry_symbol: packing
+    resource_bounds:
+      text_bytes: 192
+      instruction_count: 48
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 96
+      frame_live_bytes_per_context: 2144
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: eed3adccfb96f931009e167aa03c061e0e90b1d1fd4f736b83ad5c477672ebdb
+        package_hash: 0752743a71b9dfe28e48ff0cce9500ca5e9263d717952dee9daa630d06aaa866
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 2455f15c475f9b455ed3d697acdfe6918e2b10d3d55d58a5b6dfd70844435ff7
+        package_hash: c2b9cfbccd5e64618902f7e2a6d2b0ce9bc792e69d62b6832b86fb3df2923643
+  packing_tail_0:
+    kernel: packing_tail
+    kernel_id: K-RVV-PACKING-TAIL
+    kernel_version: 1
+    family: packing
+    variant: tail
+    class: rvv
+    binding: packing_tail.yaml
+    binding_sha256: 85f03fa276aa9233a77b6d78f4d9553bb3ef712cb0c4550cbf73c258b7fdedc5
+    entry_symbol: packing_tail
+    resource_bounds:
+      text_bytes: 240
+      instruction_count: 60
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 96
+      frame_live_bytes_per_context: 2144
+      frame_reservation_bytes_per_context: 3072
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 32bc35e379927c88d9bd5c3246e2e0edee0995e2bc0e7823b9cb90311dd2e660
+        package_hash: 8e23885c10502572015861593e942ce9ae1eb1b1f72bb47f42dd363fd72b0d89
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 2add37fda07a14719ef7778a44e2298ca5434410fc603fb4eedcbed66cb79b21
+        package_hash: 0f3d0239186a272dccf924011344892f797fb783d70a6d2ad20b767656bded3c
+  softmax_0:
+    kernel: softmax
+    kernel_id: K-RVV-SOFTMAX
+    kernel_version: 1
+    family: softmax
+    variant: full
+    class: rvv
+    binding: softmax.yaml
+    binding_sha256: e65dda39746ca7248575c1f2c1280bc53761a117a1d3878a9410f3fe36f61513
+    entry_symbol: softmax
+    resource_bounds:
+      text_bytes: 940
+      instruction_count: 235
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 2944
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: c3fd0adb340e680ac418deab5fd3507f816cda854a366bb768acc80a6b446d22
+        package_hash: 6f62506a284ddf1afc13f06f4068f35d5cff4a0bec915033e91276bcd71287e8
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: fc25073e771693b7ce1e30a5d3036b6a7bed8535027377e4f128d68ec50a445e
+        package_hash: 97b9152bc7bc61dcc5093e90f69d0174854e342cd64f451ca4d75042279cedbf
+  softmax_tail_0:
+    kernel: softmax_tail
+    kernel_id: K-RVV-SOFTMAX-TAIL
+    kernel_version: 1
+    family: softmax
+    variant: tail
+    class: rvv
+    binding: softmax_tail.yaml
+    binding_sha256: 728ca5b5b918aa02745859f86da088c598d3f755e5fa9779298b99dc347a97a6
+    entry_symbol: softmax_tail
+    resource_bounds:
+      text_bytes: 952
+      instruction_count: 238
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 2944
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 1f49868b0159186df402a092b29eb7a55a59e592d3f9e9eac0bcf8beabfacc6a
+        package_hash: 2717dd7f78d6581059e28e8d76a08fed17be297ae2c51be43eb4afb1399bdc19
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: c3ec5490eb775bd1f2e5c1cfa959c577b7dd613b42f52bc4bdd6f9577c13eecb
+        package_hash: d369215283cf7baa7610cb8b7b35776dfcf024a29794975a9832a20f7a91cc04
+  softmax_online_0:
+    kernel: softmax_online
+    kernel_id: K-RVV-SOFTMAX-ONLINE
+    kernel_version: 1
+    family: softmax_online
+    variant: full
+    class: rvv
+    binding: softmax_online.yaml
+    binding_sha256: bdc2f800722f64e4f7b0704105828502b579fdd7a3c8817b78a749c52479c003
+    entry_symbol: softmax_online
+    resource_bounds:
+      text_bytes: 1400
+      instruction_count: 350
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 2944
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 7707773befc4adfb3a37a04c19c3690cbdc35b947a9414d2a416a86a3f1c98a0
+        package_hash: 79e2bf02beda0776a05242abe6373b498bfcd2a03cbe87ca800bc07c664ee734
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 96a1f86f5d45905479be0e2d3a845be3dfc0c7197cb4a9e61c534e20464ffba7
+        package_hash: 1d439e972229ca1caad6c657f1b5a5a95e5e39bd1af0660083331ff55e087a4c
+  softmax_online_tail_0:
+    kernel: softmax_online_tail
+    kernel_id: K-RVV-SOFTMAX-ONLINE-TAIL
+    kernel_version: 1
+    family: softmax_online
+    variant: tail
+    class: rvv
+    binding: softmax_online_tail.yaml
+    binding_sha256: c3a823128e4fdca9cc7341cc05430ff23666392fe13f985020f2f250458ca5b3
+    entry_symbol: softmax_online_tail
+    resource_bounds:
+      text_bytes: 1412
+      instruction_count: 353
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 2944
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 44383ca430479010d1d2d88d5f9d2fc9ca98ee96b0be8ebe3aa91f88f6169eba
+        package_hash: f0a0cd3a53c02f401cbf3bd1f89544432f555a8adb69a2845807b3af6ebe6c37
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 6671a70220d9d7d78ea2651667214394b3cb39dcf9fb100b8904742d5e64d54e
+        package_hash: 22eac575caf8df06b71d9fd0632de74eaaee035fabf4f5f5d28ec0123df4edfd
+  norm_0:
+    kernel: norm
+    kernel_id: K-RVV-NORM
+    kernel_version: 1
+    family: norm
+    variant: full
+    class: rvv
+    binding: norm.yaml
+    binding_sha256: b905bda25c02e76a09a86fed5ed555c1a2009ca923f08a2da057e35172528611
+    entry_symbol: norm
+    resource_bounds:
+      text_bytes: 684
+      instruction_count: 171
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 3968
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: c1dcb1d779e674e35392412227daededf187e7ce615142e5236faea7bd1088af
+        package_hash: a92e443dbdb67d57b02e137172564c72e05737b5e398797420b57abaa1f45a24
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 1752a4b8aaefe4cc64f5d21a1f59e2ffd9f6c6b97b73a7b54796ed269728d0fc
+        package_hash: 3ee43d30221f0c8cbac5660e95031bb4b92db83bc269a503de6ffe4e49bfad24
+  norm_tail_0:
+    kernel: norm_tail
+    kernel_id: K-RVV-NORM-TAIL
+    kernel_version: 1
+    family: norm
+    variant: tail
+    class: rvv
+    binding: norm_tail.yaml
+    binding_sha256: b4b8110085fc3594acb476e4a7a0463ed0abf819f66bc493b7a5461bea58c107
+    entry_symbol: norm_tail
+    resource_bounds:
+      text_bytes: 720
+      instruction_count: 180
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 896
+      frame_live_bytes_per_context: 3968
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: 8fe37631ce30fabf501cd98bca1808e5cc2889519f46a310dc36cc753c2c8aab
+        package_hash: 9306132886fd34802cdc6706659317f9c2b6ff5e97ddc70087445b0a3006d470
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 20eaad06158a525fb7ae0416d9c0fe144e041769986c1c7886477e2487962651
+        package_hash: 099037d253900ffb21e894dbae38d33b32ea1a467657c7e1b5061e85d9ff800a
+  recurrence_kv_0:
+    kernel: recurrence_kv
+    kernel_id: K-RVV-RECURRENCE
+    kernel_version: 1
+    family: recurrence
+    variant: full
+    class: rvv
+    binding: recurrence_kv.yaml
+    binding_sha256: ca811b11d1c14f2d6b73d5d1980c31469c75c3e91c3361b3615726a2783bc871
+    entry_symbol: recurrence_kv
+    resource_bounds:
+      text_bytes: 288
+      instruction_count: 72
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 544
+      frame_live_bytes_per_context: 3616
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: ea73428c245de411225b97495a3248ffffb3d9db7778d380d92039180f24aaf4
+        package_hash: 1f4a2ada268ee8f980b7ff9f8302e0684f9e46867ad6646bc912316d0013c08c
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: c097d332d83f7fca76a3bdb9be2dee4718d98dec796ca9ee1d01fac7c99cb88a
+        package_hash: 4428ba9e53f367b075e638a94997a30ff4361a6ee201586492131c5ab64859ce
+  recurrence_kv_tail_0:
+    kernel: recurrence_kv_tail
+    kernel_id: K-RVV-RECURRENCE-TAIL
+    kernel_version: 1
+    family: recurrence
+    variant: tail
+    class: rvv
+    binding: recurrence_kv_tail.yaml
+    binding_sha256: 9016067b105f98c754f087a9d45d55c79767b01844536608458baf88db23f73d
+    entry_symbol: recurrence_kv_tail
+    resource_bounds:
+      text_bytes: 408
+      instruction_count: 102
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 544
+      frame_live_bytes_per_context: 3616
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: d1c987f72969755562ba1bff1fa2f8c519a18b9ec4649249c283061331b4961a
+        package_hash: 54ea2f6f7797798ff8ec1c662dad9d03163459bafc5aee5120a2211048b94dc4
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 9fb8baa617c37a0625e89866c1ff2fa15f3750988f50bc301f78f3473e733c5e
+        package_hash: 09a7cf573d4239e5fcb637595c5a525763049b84f7c339e04cfa41d1c5b14409
+  scan_prefix_0:
+    kernel: scan_prefix
+    kernel_id: K-RVV-SCAN
+    kernel_version: 1
+    family: scan
+    variant: full
+    class: rvv
+    binding: scan_prefix.yaml
+    binding_sha256: 828cbc9ecc0daa45b9f8d98cb841671616198722bd83121fb95c9bbc7d4fe571
+    entry_symbol: scan_prefix
+    resource_bounds:
+      text_bytes: 180
+      instruction_count: 45
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 544
+      frame_live_bytes_per_context: 2592
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: c24e831d8b57ebcea17fadcccf13b823557e0b665f0a7b8c7e40ab89bc0917ec
+        package_hash: 62618633f45bd81ed0f89a9f448b2caba061d8b19c7e1d68bf2e246ba42575ed
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: dd3fe6ba1ee9d0dfaee4515ba9efe8b057ba46dcaaa92a49aa100b837dc57d0c
+        package_hash: fdf19e094a6ff5dca045a27d1663d1c0b13dd9d158ceb39264e39c692bc763b8
+  scan_prefix_tail_0:
+    kernel: scan_prefix_tail
+    kernel_id: K-RVV-SCAN-TAIL
+    kernel_version: 1
+    family: scan
+    variant: tail
+    class: rvv
+    binding: scan_prefix_tail.yaml
+    binding_sha256: f0be331760851b70e08a98636db60c0037f5cce1b3e098240cc4db3fd3b4d8f7
+    entry_symbol: scan_prefix_tail
+    resource_bounds:
+      text_bytes: 240
+      instruction_count: 60
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 544
+      frame_live_bytes_per_context: 2592
+      frame_reservation_bytes_per_context: 4096
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: f5e72fee1f698441414a5b31be2c65ddafc61cad5c36b211f2548cc3501a07c1
+        package_hash: 033fb7343f75a3f0e39bdf2cf385d5437395f078e4fdb5bec68e4f67c6bb6e6f
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: 41b1b4597fa92542f6c7d68649c5ea307bc0c6d0d1dc0e15e113f139cc554ec5
+        package_hash: 584990858fa5757159da09e13f190506335d97d7050a63e8062732165c52206e
+  scalar_add7_0:
+    kernel: scalar_ctl_v1
+    kernel_id: K-SCALAR-ADD7
+    kernel_version: 1
+    family: scalar
+    variant: base
+    class: scalar
+    binding: scalar_ctl_v1.yaml
+    binding_sha256: 91963574ef33490cd78e7b324dd4f37682e7d1d2638dc1ca40b77ed93917d89a
+    entry_symbol: _start
+    resource_bounds:
+      text_bytes: 144
+      instruction_count: 36
+      static_data_bytes: 0
+      stack_bytes: 0
+      spill_bytes: 0
+      frame_scratch_bytes: 0
+      frame_live_bytes_per_context: 1056
+      frame_reservation_bytes_per_context: 2048
+    slots:
+      A:
+        program_id: 1
+        entry: 0
+        image_sha256: a4df3790410228418027b44052cf0b64b4a4c7e3a05906eb4813256e6365d6a4
+        package_hash: cd223bc6b807da5eb57e66de5d948ef7abd40a0f3e50020b7a62505e1a53722f
+      B:
+        program_id: 2
+        entry: 4096
+        image_sha256: e0db486e5fdd8011c213092226d41319b4803b24855938d5b371527dadd708c7
+        package_hash: a454f48d23275993a055543a97b66cecf166b5cb6cf969717babd212d23ebec9
