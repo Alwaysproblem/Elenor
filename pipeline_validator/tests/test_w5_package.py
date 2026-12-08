@@ -1247,9 +1247,11 @@ def test_rvv_the_six_canonical_equations_seal_and_any_drift_is_refused() -> None
     "norm",
     "packing",
     "pow",
+    "recurrence",
     "reduce_sum",
     "relu",
     "rope",
+    "scan",
     "softmax",
     "softmax_online",
   ]

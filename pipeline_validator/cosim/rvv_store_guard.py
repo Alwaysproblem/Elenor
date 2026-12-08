@@ -185,6 +185,10 @@ def declared_ranges_for(family: str, n: int, out_offset: int) -> list[tuple[int,
     return [(out_offset, 2)]
   if family in ("softmax", "softmax_online", "norm"):
     return [(out_offset, 16), (out_offset + 16, 2 * (n - 8))]
+  if family == "recurrence":
+    return [(out_offset + row * t, row) for t in range(8)]
+  if family == "scan":
+    return [(out_offset + row * t, row) for t in range(16)]
   return [(out_offset, row)]
 
 

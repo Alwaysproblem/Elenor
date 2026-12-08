@@ -262,6 +262,7 @@ AUTHORED_CODES = {
   "EQUATION_MISMATCH",
   "APPROXIMATION_MISMATCH",
   "REDUCTION_BOUNDS_MISMATCH",
+  "RECURRENCE_BOUNDS_MISMATCH",
   "TABLE_SOURCE_FORMAT",
   "TABLE_SOURCE_ORIGIN",
   "TABLE_SOURCE_HEX",
@@ -296,8 +297,15 @@ def _build_rvv(binding: dict, config: dict, out: Path) -> dict[str, Any]:
     elif exc.code in ("TEXT_EXCEEDS_CAPACITY", "DATA_EXCEEDS_CAPACITY", "FRAME_OVER_CAPACITY",
                       "BANK_CAPACITY", "IMAGE_DIFFERS_BETWEEN_SLOTS"):
       state = "RECHECKED"
-    elif exc.code in ("COVERAGE_TABLE_MISMATCH", "COVERAGE_COUNT_MISMATCH", "INSTRUCTION_NOT_COVERED",
-                      "HELPER_CARRIER_FORM"):
+    elif exc.code in (
+      "COVERAGE_TABLE_MISMATCH",
+      "COVERAGE_COUNT_MISMATCH",
+      "INSTRUCTION_NOT_COVERED",
+      "HELPER_CARRIER_FORM",
+      "RECURRENCE_FP_COUNT_MISMATCH",
+      "UNCONTROLLED_CONTROL_FLOW",
+      "HELPER_IN_BRANCH",
+    ):
       state = "MEASURED"
     elif exc.code == "SEAL_REFUSED":
       state = "SEALED"

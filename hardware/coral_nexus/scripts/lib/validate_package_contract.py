@@ -103,6 +103,7 @@ REQUIRED_FAMILIES = (
   "pow",
   "add",
   "recurrence",
+  "scan",
   "relu",
   "rope",
   "packing",
@@ -223,6 +224,23 @@ REQUIRED_KERNELS = {
   },
   "K-RVV-NORM-TAIL": {
     "version": 1, "family": "norm", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  # Authorized C051 G1 reopen: bounded recurrence and scan families (full and _tail).
+  "K-RVV-RECURRENCE": {
+    "version": 1, "family": "recurrence", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-RECURRENCE-TAIL": {
+    "version": 1, "family": "recurrence", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-SCAN": {
+    "version": 1, "family": "scan", "class": "rvv",
+    "mode_table": "none", "launch_rule": "rvv_frame",
+  },
+  "K-RVV-SCAN-TAIL": {
+    "version": 1, "family": "scan", "class": "rvv",
     "mode_table": "none", "launch_rule": "rvv_frame",
   },
 }
@@ -379,6 +397,8 @@ REQUIRED_RVV_EQUATIONS = {
     "Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / "
     "sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N])) + eps_f32)) * B[0,i] + B[1,i])"
   ),
+  "recurrence": "Y[t,i] = narrow_rne(recurrence_fma_rne(s_init_f32, B[0:t+1,i], X[0:t+1,i]))",
+  "scan": "Y[t,i] = narrow_rne(scan_add_rne(s_init_f32, X[0:t+1,i]))",
 }
 REQUIRED_RVV_SIGNATURES = {
   "add": {"ins": [["N"], ["N"]], "outs": [["N"]]},
@@ -390,6 +410,8 @@ REQUIRED_RVV_SIGNATURES = {
   "softmax": {"ins": [["N"]], "outs": [["N"]]},
   "softmax_online": {"ins": [["N"]], "outs": [["N"]]},
   "norm": {"ins": [["N"], [2, "N"]], "outs": [["N"]]},
+  "recurrence": {"ins": [["T", "N"], ["T", "N"]], "outs": [["T", "N"]]},
+  "scan": {"ins": [["T", "N"]], "outs": [["T", "N"]]},
 }
 REQUIRED_RVV_TABLE_SOURCE = {
   "required_for_family": ["rope"],
@@ -431,6 +453,40 @@ REQUIRED_RVV_REDUCTION_BOUNDS: dict[str, Any] = {
     },
   },
 }
+REQUIRED_RVV_RECURRENCE_BOUNDS: dict[str, Any] = {
+  "required_for_family": ["recurrence", "scan"],
+  "required_fields": [
+    "max_steps",
+    "state_window",
+    "initial_state",
+    "domain",
+    "fp_ops_per_step",
+    "reassociation",
+  ],
+  "by_family": {
+    "recurrence": {
+      "max_steps": 8,
+      "state_window": 8,
+      "reassociation": "forbidden",
+      "domain": {
+        "x_min_bf16_hex": "c280",
+        "x_max_bf16_hex": "4280",
+        "alpha_min_bf16_hex": "bf80",
+        "alpha_max_bf16_hex": "3f80",
+      },
+      "initial_state": {"state_f32_hex": "00000000"},
+      "fp_ops_per_step": {"vfmacc.vv": 1, "vfncvtbf16.f.f.w": 1},
+    },
+    "scan": {
+      "max_steps": 16,
+      "state_window": 8,
+      "reassociation": "forbidden",
+      "domain": {"x_min_bf16_hex": "c380", "x_max_bf16_hex": "4380"},
+      "initial_state": {"state_f32_hex": "00000000"},
+      "fp_ops_per_step": {"vfadd.vv": 1, "vfncvtbf16.f.f.w": 1},
+    },
+  },
+}
 REQUIRED_RVV_COVERAGE = {
   "required_for_launch_rule": "rvv_frame",
   "written_by": "build",
@@ -450,6 +506,10 @@ REQUIRED_RVV_REJECT = (
   "HELPER_CARRIER_FORM",
   "APPROXIMATION_MISMATCH",
   "REDUCTION_BOUNDS_MISMATCH",
+  "RECURRENCE_BOUNDS_MISMATCH",
+  "RECURRENCE_FP_COUNT_MISMATCH",
+  "UNCONTROLLED_CONTROL_FLOW",
+  "HELPER_IN_BRANCH",
 )
 REQUIRED_RVV_TEXT_NEEDLES = {
   "rule": ("VERBATIM", "MUST NOT carry policy_pin"),
@@ -962,6 +1022,9 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
       "var_rne",
       "sqrt_heron12_rne",
       "eps_f32",
+      "recurrence_fma_rne",
+      "scan_add_rne",
+      "s_init_f32",
     ):
       if key not in (rvv.get("equation_tokens") or {}):
         errors.append(f"binding_manifest.rvv.equation_tokens.{key}: the token semantics are required")
@@ -987,6 +1050,15 @@ def check_required(contract: dict[str, Any], errors: list[str]) -> None:
         _eq(errors, f"binding_manifest.rvv.reduction_bounds.{key}", rb.get(key), want)
       if "REDUCTION_BOUNDS_MISMATCH" not in str(rb.get("rule") or ""):
         errors.append("binding_manifest.rvv.reduction_bounds.rule: must name REDUCTION_BOUNDS_MISMATCH")
+    recb = rvv.get("recurrence_bounds")
+    if not isinstance(recb, dict):
+      errors.append("binding_manifest.rvv.recurrence_bounds: required")
+    else:
+      for key, want in REQUIRED_RVV_RECURRENCE_BOUNDS.items():
+        _eq(errors, f"binding_manifest.rvv.recurrence_bounds.{key}", recb.get(key), want)
+      for needle in ("RECURRENCE_BOUNDS_MISMATCH", "RECURRENCE_FP_COUNT_MISMATCH"):
+        if needle not in str(recb.get("rule") or ""):
+          errors.append(f"binding_manifest.rvv.recurrence_bounds.rule: must name {needle}")
     cov = rvv.get("instruction_coverage")
     if not isinstance(cov, dict):
       errors.append("binding_manifest.rvv.instruction_coverage: required")
@@ -1270,6 +1342,22 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
             },
           },
           "initial_state": {"type": "object"},
+        },
+      },
+      "recurrence_bounds": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": b["rvv"]["recurrence_bounds"]["required_fields"],
+        "properties": {
+          "max_steps": {"type": "integer", "minimum": 1},
+          "state_window": {"type": "integer", "minimum": 1},
+          "reassociation": {"const": "forbidden"},
+          "domain": {"type": "object"},
+          "initial_state": {"type": "object"},
+          "fp_ops_per_step": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 1},
+          },
         },
       },
       "instruction_coverage": {

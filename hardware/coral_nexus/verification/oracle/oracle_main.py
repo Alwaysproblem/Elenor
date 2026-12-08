@@ -1707,6 +1707,12 @@ def main() -> int:
   )
   w5sm.add_argument("--scenario", default=str(H / "verification/scenarios/w5_softmax_smoke.yaml"))
   w5sm.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
+  w5rec = sub.add_parser(
+    "w5recurrence",
+    help="verify (and optionally regenerate) the C051 cn_w5_recurrence_kernel_smoke/v1 scenario pins",
+  )
+  w5rec.add_argument("--scenario", default=str(H / "verification/scenarios/w5_recurrence_smoke.yaml"))
+  w5rec.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   chk.add_argument("--t-id", required=True)
   chk.add_argument("--run-dir", required=True)
   args = parser.parse_args()
@@ -1777,6 +1783,41 @@ def main() -> int:
     document = yaml.safe_load(scenario.read_text(encoding="utf-8"))
     report = w5sm_mod.check_scenario_pins(document)
     cases = w5sm_mod.load_cases(scenario)
+    print(
+      json.dumps(
+        {
+          "scenario": str(scenario),
+          "schema": document["schema"],
+          "cases": {
+            c.name: {
+              "kernel": c.kernel,
+              "output_sha256": report["cases"][c.name]["output_sha256"],
+              "rvv_flags_delta": c.rvv_flags_delta,
+              "math_sanity_worst_abs_error": report["cases"][c.name]["math_sanity_worst_abs_error"],
+              "witness": c.witness,
+            }
+            for c in cases
+          },
+        },
+        indent=2,
+        sort_keys=True,
+      )
+    )
+    return 0
+
+  if args.cmd == "w5recurrence":
+    # C051 / W5 bounded recurrence & scan: ISA bitwise + exact rational trajectory expectations
+    # generated here; never grades a DUT and never reads RTL.
+    import recurrence_scenarios as w5rec_mod
+
+    scenario = Path(args.scenario)
+    if args.write:
+      report = w5rec_mod.write_scenario_files(scenario)
+      print(json.dumps({"written": str(scenario), "cases": sorted(report["cases"])}, indent=2))
+      return 0
+    document = yaml.safe_load(scenario.read_text(encoding="utf-8"))
+    report = w5rec_mod.check_scenario_pins(document)
+    cases = w5rec_mod.load_cases(scenario)
     print(
       json.dumps(
         {

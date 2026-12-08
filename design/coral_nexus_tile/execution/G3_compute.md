@@ -460,12 +460,50 @@ G1 已从 v11 定向重开为 v12（SHA-256 `7b7f967cae31a7f12e92a58e63b9d302ffd
 - **验证**：
   ```bash
   : "${EVIDENCE:?按总入口设置本卡新attempt}"
-  cn package --binding "$H/kernels/bindings/recurrence_kv.yaml" --config "$C2" --out "$EVIDENCE/package"  # package=C037
-  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"        # runner=C019；本卡注册 recurrence cases
-  cn cosim --scenario "$H/verification/scenarios/w5_recurrence_smoke.yaml" \
-       --backend rtl --rtl-tile-mask 0x1 --config "$C2" --out "$EVIDENCE/cosim"   # 场景本卡生成；PMU/engine 计数断言每步 FP 操作存在
+  # 从仓库根目录执行，EVIDENCE 为仓库内新的相对路径。单个 recurrence_kv 包不足以跑 4 例。
+  cn package --binding "$H/kernels/bindings/recurrence_kv.yaml" --config "$C2" --out "$EVIDENCE/package"
+  cn package --binding "$H/kernels/bindings/cs1_reference.yaml" --config "$C2" --out "$EVIDENCE/packages"
+  cn unit --suite w5 --config "$C2" --out "$EVIDENCE/unit"
+  CN_BUILD_VME_NATIVE=1 cn build --config "$C2" --out "$EVIDENCE/build"
+  python - "$H/verification/scenarios/w5_recurrence_smoke.yaml" "$EVIDENCE" <<'PY'
+  import sys
+  from pathlib import Path
+  import yaml
+  scenario, out = map(Path, sys.argv[1:])
+  plan = yaml.safe_load(scenario.read_bytes())
+  plan["package_root"] = str(out / "packages")
+  (out / "recurrence.yaml").write_text(yaml.safe_dump(plan, sort_keys=False))
+  PY
+  cn cosim --scenario "$EVIDENCE/recurrence.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --config "$C2" --library "$EVIDENCE/build/libcn_cosim.so" --out "$EVIDENCE/cosim"
   ```
 - **通过/交接**：方程声明+每步 FP 计数校验+精确正例 bitwise/方程一致过+搬运冒充负例 FAIL 留证；消费者 C052（族闭合）、C053（全量交叉）。
+
+### C051 的包、T-56 循环/FP 计数审计、双层数值判据与 oneTile 证据
+
+两族四个内核（`recurrence_kv` `T=8,N=8`、`recurrence_kv_tail` `T=8,N=5`、`scan_prefix` `T=16,N=8`、`scan_prefix_tail` `T=16,N=5`）复用 C049/C050 的 `rvv_frame` 契约，BF16 入出、FP32 内部状态维护（禁止中途截断回 BF16）、显式 RNE `vfncvtbf16.f.f.w` 收窄、零 scratch 向量 store（每例 scratch 均 544 B）。指令覆盖审计新增 `vfmacc.vv`（属既有 `READY` 类 `rvv.fp32_vector_ieee_and_flags`），未覆盖的 `vfnmacc.vv` 等仍以 `INSTRUCTION_NOT_COVERED` 拒收。
+
+**T-56 受控循环与反 KV 搬运审计（构建 + 只读 Loader + 运行时三道防线）**：
+
+- **静态受控循环审计（`audit_controlled_loops`）**：全段始终经过 `coverage_report` 指令白名单校验；仅允许互不重叠的后向 `bne reg, x0, header`、循环入口计数器静态常量证明（`1..4096`）、循环体内唯一 `addi reg, reg, -1`，且禁止任何 scalar helper CSR（`0x73`）出现在循环区间内，违规分别以 `UNCONTROLLED_CONTROL_FLOW` / `HELPER_IN_BRANCH` 拒收；循环出口健全保留未被循环体改写的常量寄存器（R3）；动态指令计数 `effective_forms` 严格仅累计从真实 `e_entry` 可达至首条 `nexus.task.ret` 终止符为止的区间，终止后尾段或入口前死代码贡献 `0` 次（R2）。
+- **反 KV 搬运与逐输出步计数门禁（`verify_recurrence_fp_ops` + `grade_recurrence_fp_steps`）**：根据可达区间静态证明的动态执行次数精确校验 `effective_forms[op] == T * fp_ops_per_step[op]`（`recurrence` 须恰有 8 次 `vfmacc.vv` + 8 次 `vfncvtbf16.f.f.w`；`scan` 须恰有 16 次 `vfadd.vv` + 16 次 `vfncvtbf16.f.f.w`）。真实 `clang + ld.bfd` 装配的纯 `vle16.v`/`vse16.v` KV 字节搬运 ELF 以及“`CN_TASK_RET` 前 7 步 + 终止后不可达 1 步补齐”ELF，在构建审计与独立只读 `Loader` 均对同一份链接产物以 `RECURRENCE_FP_COUNT_MISMATCH` 拒收（源码 `.S`、命令、`.elf`/`.dis` 与摘要均归档，R2/R6）；运行时 cosim 驱动同步按每次退休输出 store（`vse16.v`）切分步界核验每步精确 FP 计数并禁止末次 store 后的尾随 FP 操作（`per_step_fp_ops_match: true`、`observed_output_steps == steps`、`trailing_fp_ops_after_last_store: {}`，可拒绝 `[0, 2]` 相邻步拼批，R2）。
+
+双层数值判据由纯整数/`Fraction`（零 `float`/`numpy`/`libm`）独立 oracle（`verification/oracle/recurrence_scenarios.py`，入口 `oracle_main.py w5recurrence`）闭合，场景文件为 `verification/scenarios/w5_recurrence_smoke.yaml`：
+
+- **(a) ISA 层与身份绑定**：场景与 `plan_from_case` 强校验 `name == case_name_for(family, variant)`（严格绑定 `(family, variant, kernel, package_dir)`），且 `native_rvv.run_plan` 在检查/加载 RTL 库前先完成 schema 与全部 case 校验——保留 `recurrence_kv_tail` 名称但复制 full 内容的错标场景在加载 RTL 库前即以 `BAD_CASE_IDENTITY`（exit `3`）拒收且零成功收据（R1）。按封印指令序逐条重放 `bitwise_rvv_fp32.vfmacc_vv` / `vfadd_vv` / `vfncvtbf16_f_f_w` 与 IEEE `fflags`，与 oneTile C2 RTL 实跑的 HBM 输出字节、任务所属 RVV 退休 `fflags` 账本、逐指令退休 witness、逐输出步 `recurrence_fp_audit` 与被动 L1 SRAM 写使能探针（`store_guard`）全量比对。
+- **(b) 数学 sanity 与区分向量层**：`check_input_domain` 强制核验全部输入有限且位于声明域（`recurrence`：`X∈[-64,+64]`、`α∈[-1,+1]`；`scan`：`X∈[-256,+256]`；超域输入即使重算全部 pin 仍以 `INPUT_OUT_OF_DOMAIN` 拒收）；通用 `math_sanity_check` 按封印方程与第一性原理 FP32 递推 + BF16 RNE 前向舍入界 `recurrence_fp32_bf16_forward_bound` 判定任意合法域内输入（如 `α=0` 时 `Y==X` 或含舍入的 full scan `[1, 1/256, ...]` 均合法通过，R5）；“精确零误差”与“与搬运可区分（`Y != X`）”则通过 `check_canonical_vector_properties` 显式绑定到指定验收向量——`scan_prefix`（`16×8` 共 128 格）精确有理误差全为 **`0`**（`rvv_flags_delta == 0`），`recurrence_kv` Lane 1 第 2 步以域内 `α = 0.5 + 2^-8 (0x3f01)`、`x = -(0.5 + 2^-8) (0xbf01)` 实测 `0x3381`（同时区分非融合 `0x3380`、BF16 截断状态 `0x0000` 和 KV 搬运 `0xbf01`），`scan_prefix_tail` Lane 0 第 3 步实测 `0x0000`（严格区分重结合求和）。跨族 wrapper 单测同时断言实际/期望 schema 拒绝原因与正确配对对照（R4）。
+
+G1 已从 v12 定向重开为 v13（SHA-256 `9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939`；v12 原件保留为 `protocol/PROTOCOL_FREEZE.v12.json`），仅 `w5_package.contract.yaml` 变化，八份生成物与 `coverage_table_projection` 摘要逐字节不变；`attempt-002` 全量重打包的 60 槽包与 `attempt-001` 逐字节一致，C048+C049+C050 共 52 个历史槽包哈希 0 差异（`compat/hash_check.json`）。
+
+正式 C2 库 `out/coral_nexus/C051/attempt-002/build/libcn_cosim.so`（SHA-256 `d410db931cb0ca7d850ff9c2f8417924bcf3e3bb749ee42e8564a4d623e18592`，`materialize_manifest_sha256` `84228c1bd5665c5d67f6d05be199b59eacf1802ebd776ff255ebecfffa9bf8c6`，`work_tree_digest` `c56ff2c1d6236d2869a45b94df01351f7612c00c4f64c271646381e9bd5b7b01`，与新鲜 `sources_tool.py materialize` 一致；历史 `attempt-001` 与 `reviewer-duA015` 完整保留未改）上全量实跑结果：
+
+- **C051 四例（`attempt-002/recurrence.yaml`）**：全部冷启动 **PASS**（exit 0，11s），共 624 字节实际 HBM 输出与 oracle 逐字节一致（`recurrence_kv` 128 B / 4747 周期 / ledger `0x01`；`recurrence_kv_tail` 80 B / 4464 周期 / ledger `0x01`；`scan_prefix` 256 B / 4638 周期 / ledger `0x00`；`scan_prefix_tail` 160 B / 4210 周期 / ledger `0x01`），每例 `store_guard.status == "verified"`（含尾块跨 32 B 行边界的 10 B 步长写使能）、逐输出步 `recurrence_fp_audit.verified == true`（`per_step_fp_ops_match: true`，48/48 步完全吻合且无尾随 FP 操作）、`unclosed == []`、`residual_pending == []`、`fault_records == []`。
+- **评审负例探针（同库，`attempt-002/negatives/`）**：`mislabeled_tail_as_full.yaml`（R1）在加载 RTL 库前以 exit `3` / `BAD_CASE_IDENTITY` 拒收且无成功收据；`wrong_family.yaml`（R4）以 exit `3` 拒收且无 `cs1_manifest.json`；真实 `clang + ld.bfd` 装配的 `kv_byte_copy_slot_A.elf` 与 `post_task_ret_fp_pad_slot_A.elf`（R2/R6）均在构建审计与只读 Loader 双双以 `RECURRENCE_FP_COUNT_MISMATCH` 拒收；4 类缺字段/超步界构建负例全部退出 1 且零产物。
+- **同库回归闭包（`attempt-001` 同库基线）**：C050 六例（`w5_softmax_smoke.yaml`）、C049 十二例（`w5_rvv_smoke.yaml`）、C048 八例（`w5_matmul_smoke.yaml`）、双 Context 并发 matmul（`matmul_dual_onetile.yaml`，`ctx0`/`ctx1`/`dual` 全过）均在同一 `.so` 上 **PASS**（exit 0）。
+
+**C051 VERIFIED_NOT_COMMITTED；已响应 `review/C051_completion_review.md` R1–R6 并可向 C052/C053 交接。** 正式封印后 `cn sources verify` PASS，G1 为 **8/8 PASS**，`w5` 为 **374 passed**（`attempt-001` 基线 `contracts` **1496 passed**、`w7` **309 passed**）。最新验收收据见 `out/coral_nexus/C051/attempt-002/acceptance/receipt.json`（SHA-256 `8b908ab514f7f80b138db54e678423baa8bd0887d8ba055ab1cea31109683c6c`）；证据归档 `out/coral_nexus/C051/attempt-002/C051-acceptance.tar.gz`（SHA-256 `5f6f26704da432ea7df29a02f12b48a295240a44015fb814d69d498f6cab7a47`）包含正式 `.so`、物化清单、两槽发布包、可独立复现的负例材料（`.S`/`.elf`/`.dis`/错标场景/收据）、四例实际输出/退休流/SRAM 探针及 G1 报告；`attempt-001`（收据 `976880dc…`、归档 `9ae6a79a…`）与 `reviewer-duA015` 原样保留。
+
+**复审尾项闭合（`review/C051_attempt_002_rereview.md` N1/N2）**：`pipeline_validator/package/seal.py` 与 `instruction_coverage.py` 已补齐 `entry_addr == text_base` 强约束（与 Builder 对齐，违例报 `ENTRY_MISMATCH`）并对 `[0 .. 首条 nexus.task.ret]` 可达前缀及全段双检 `verify_helper_sequence`（N1）；`pipeline_validator/cosim/native_rvv.py` 仅在 `case.recurrence_bounds` 存在且指令位于被跟踪集合时累计 `retired_forms_in_order`（N2）。`test_w5_recurrence.py` **23/23 PASS**，补充收据见 `out/coral_nexus/C051/attempt-003/n1_n2_receipt.json`（`attempt-001`/`attempt-002` 原样保留）。
 
 <a id="c052"></a>
 

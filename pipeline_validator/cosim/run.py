@@ -821,6 +821,8 @@ def _run_cosim_impl(
     "cn_rvv_onetile/v1",
     "cn_w5_softmax_kernel_smoke/v1",
     "cn_softmax_onetile/v1",
+    "cn_w5_recurrence_kernel_smoke/v1",
+    "cn_recurrence_onetile/v1",
   ):
     from .native_rvv import run_plan as run_rvv_plan
 

@@ -562,8 +562,10 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
   try:
     from .instruction_coverage import (
       InstructionCoverageError,
+      audit_controlled_loops,
       coverage_report,
       verify_helper_sequence,
+      verify_recurrence_fp_ops,
     )
   except ImportError as exc:
     raise PackageError(
@@ -571,7 +573,19 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
     ) from exc
   layout = _elf_layout(image_bytes)
   text_offset, text_len = layout["text_offset"], layout["text_bytes"]
-  assert isinstance(text_offset, int) and isinstance(text_len, int)
+  entry_addr, text_base = layout["entry"], layout["text_base"]
+  assert (
+    isinstance(text_offset, int)
+    and isinstance(text_len, int)
+    and isinstance(entry_addr, int)
+    and isinstance(text_base, int)
+  )
+  if entry_addr != text_base:
+    raise PackageError(
+      "ENTRY_MISMATCH",
+      "$.image.entry",
+      f"rvv_frame entry {entry_addr:#x} != text_base {text_base:#x}",
+    )
   text = image_bytes[text_offset : text_offset + text_len]
   for index, kernel in rvv:
     pin = kernel["instruction_coverage"]
@@ -582,9 +596,15 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
       )
     try:
       report = coverage_report(text, table)
-      # The ACTUAL helper sequence (csr + operand + order) must be the sealed one: a real image
-      # that issues the right count of helpers for the wrong descriptor index is refused here.
+      loop_report = audit_controlled_loops(text, table, entry_offset=0, require_terminal=True)
+      # Both the reachable straight-line sequence (entry 0 through first TASK_RET) and the
+      # whole segment's helper sequence must equal the declared helper table (forbids skipped
+      # pre-entry helpers and extra post-TASK_RET helpers alike).
+      verify_helper_sequence(
+        {"helper_sequence": loop_report["reachable_helper_sequence"]}, kernel["helpers"]
+      )
       verify_helper_sequence(report, kernel["helpers"])
+      verify_recurrence_fp_ops(loop_report, kernel)
     except InstructionCoverageError as exc:
       raise PackageError(exc.code, "$.image.text", str(exc)) from exc
     if report["instruction_count"] != pin["instruction_count"]:

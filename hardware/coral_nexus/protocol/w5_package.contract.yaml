@@ -375,6 +375,8 @@ binding_manifest:
       softmax: "Y[i] = narrow_rne(exp_approx(X[i] - foldl(maxNum, -inf, X[0:N])) / foldl(fadd_rne, +0.0, exp_approx(X[0:N] - foldl(maxNum, -inf, X[0:N]))))"
       softmax_online: "Y[i] = narrow_rne(exp_approx(X[i] - online_max(X[0:N])) / online_sum(X[0:N]))"
       norm: "Y[i] = narrow_rne(((X[i] - mean_rne(X[0:N])) / sqrt_heron12_rne(var_rne(X[0:N], mean_rne(X[0:N])) + eps_f32)) * B[0,i] + B[1,i])"
+      recurrence: "Y[t,i] = narrow_rne(recurrence_fma_rne(s_init_f32, B[0:t+1,i], X[0:t+1,i]))"
+      scan: "Y[t,i] = narrow_rne(scan_add_rne(s_init_f32, X[0:t+1,i]))"
     equation_rule: "the sealed equation must EQUAL the canonical string of the kernel's family byte for byte (one string for full and _tail alike: shapes live in the views, never in the equation); any other string is EQUATION_MISMATCH. Operand letters bind X=ins[0], B=ins[1], Y=outs[0]"
     equation_tokens:
       narrow_rne: "operands widen exactly to FP32, every arithmetic operation rounds RNE in FP32, one final RNE narrow to BF16; no fusion"
@@ -388,6 +390,9 @@ binding_manifest:
       var_rne: "fdiv_rne(foldl(fadd_rne, +0.0, (X[0:N] - mean)^2), float32(N))"
       sqrt_heron12_rne: "12-step FP32 RNE Heron square-root seeded s_0 = 1.0 (0x3f800000): s_{k+1} = fmul_rne(fadd_rne(s_k, fdiv_rne(v, s_k)), 0.5)"
       eps_f32: "binding-sealed positive FP32 variance stabilization constant from reduction_bounds.eps_f32_hex"
+      recurrence_fma_rne: "strict ascending step-by-step (t = 0 .. T-1) IEEE-754 FP32 RNE fused multiply-add state update S_t[i] = fma_rne(widen(B[t,i]), S_{t-1}[i], widen(X[t,i])) (vfmacc.vv) from S_{-1}[i] = s_init_f32, keeping full FP32 state S_t[i] across steps and emitting Y[t,i] = narrow_rne(S_t[i]) at each step"
+      scan_add_rne: "strict ascending step-by-step (t = 0 .. T-1, no reassociation) IEEE-754 FP32 RNE prefix-sum state update S_t[i] = fadd_rne(S_{t-1}[i], widen(X[t,i])) (vfadd.vv) from S_{-1}[i] = s_init_f32, keeping full FP32 state S_t[i] across steps and emitting Y[t,i] = narrow_rne(S_t[i]) at each step"
+      s_init_f32: "binding-sealed initial FP32 state constant (+0.0, 0x00000000) from recurrence_bounds.initial_state.state_f32_hex"
     signatures:
       add: { ins: [[N], [N]], outs: [[N]] }
       relu: { ins: [[N]], outs: [[N]] }
@@ -398,7 +403,9 @@ binding_manifest:
       softmax: { ins: [[N]], outs: [[N]] }
       softmax_online: { ins: [[N]], outs: [[N]] }
       norm: { ins: [[N], [2, N]], outs: [[N]] }
-    signature_rule: "ins then outs must match the family signature exactly; N binds across every view of the entry (N >= 1); handles are exactly x (one in) or x, b (two ins) and y; actual_view is l1:<index> dense over ins+outs"
+      recurrence: { ins: [[T, N], [T, N]], outs: [[T, N]] }
+      scan: { ins: [[T, N]], outs: [[T, N]] }
+    signature_rule: "ins then outs must match the family signature exactly; N binds across every view of the entry (N >= 1, and T binds once across stepped 2-D stateful views); handles are exactly x (one in) or x, b (two ins) and y; actual_view is l1:<index> dense over ins+outs"
     table_source:
       required_for_family: [rope]
       required_fields: [format, origin, bytes_hex, sha256]
@@ -433,6 +440,32 @@ binding_manifest:
             heron_steps: 12,
           }
       rule: "softmax, softmax_online and norm only, forbidden on every other family: seals max_sequence_len, bounded online/SIMD state_window, finite input domain [-256.0, +256.0] and explicit reduction initial_state (plus norm eps/Heron parameters). Bound N of the views must satisfy 1 <= N <= max_sequence_len; any missing subfield is MISSING_FIELD and any drifted bound or out-of-range N is REDUCTION_BOUNDS_MISMATCH"
+    recurrence_bounds:
+      required_for_family: [recurrence, scan]
+      required_fields:
+        [max_steps, state_window, initial_state, domain, fp_ops_per_step, reassociation]
+      by_family:
+        recurrence:
+          max_steps: 8
+          state_window: 8
+          reassociation: forbidden
+          domain:
+            {
+              x_min_bf16_hex: c280,
+              x_max_bf16_hex: "4280",
+              alpha_min_bf16_hex: bf80,
+              alpha_max_bf16_hex: 3f80,
+            }
+          initial_state: { state_f32_hex: "00000000" }
+          fp_ops_per_step: { vfmacc.vv: 1, vfncvtbf16.f.f.w: 1 }
+        scan:
+          max_steps: 16
+          state_window: 8
+          reassociation: forbidden
+          domain: { x_min_bf16_hex: c380, x_max_bf16_hex: "4380" }
+          initial_state: { state_f32_hex: "00000000" }
+          fp_ops_per_step: { vfadd.vv: 1, vfncvtbf16.f.f.w: 1 }
+      rule: "required when and only when family is in [recurrence, scan]; every parameter must match the sealed family table, T <= max_steps, N <= state_window, and the linked text's statically proven T-56 controlled loop trip counts must execute steps * count of each fp_ops_per_step form (RECURRENCE_BOUNDS_MISMATCH / RECURRENCE_FP_COUNT_MISMATCH; pure vle/vse KV byte-copy is rejected)"
     scratch_rule: "an rvv entry's scratch rows name the control-plane Arena scratch buffers that follow the operand buffers (l1:<k>, ...): bytes must equal the Arena logical bytes, and the scratch ranges are contiguous, disjoint from and placed after every operand range of the Frame"
     instruction_coverage:
       required_for_launch_rule: rvv_frame
@@ -454,6 +487,10 @@ binding_manifest:
         HELPER_CARRIER_FORM,
         APPROXIMATION_MISMATCH,
         REDUCTION_BOUNDS_MISMATCH,
+        RECURRENCE_BOUNDS_MISMATCH,
+        RECURRENCE_FP_COUNT_MISMATCH,
+        UNCONTROLLED_CONTROL_FLOW,
+        HELPER_IN_BRANCH,
       ]
   initial:
     methods: [vtzero, vtmv, tile_load]
@@ -493,6 +530,7 @@ binding_manifest:
       pow,
       add,
       recurrence,
+      scan,
       relu,
       rope,
       packing,
@@ -694,7 +732,40 @@ binding_manifest:
         mode_table: none,
         launch_rule: rvv_frame,
       }
-  note: "only the kernels listed in supported_kernels are registered: K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, the eight K-MATMUL-KBLOCK/K-CONV-IM2COL/K-QK-TRANSPOSE/K-AV-PRODUCT entries (full and _tail) by the authorized C048 G1 reopen, the twelve K-RVV-* entries (full and _tail) by the authorized C049 G1 reopen, the six K-RVV-{SOFTMAX,SOFTMAX-ONLINE,NORM} entries (full and _tail) by the authorized C050 G1 reopen, and the remaining plan families are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules (launch_rule vme_frame additionally binds binding_manifest.vme), rvv entries follow binding_manifest.rvv (launch_rule rvv_frame), scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
+    # Authorized C051 G1 reopen: bounded recurrence and scan families (full and _tail).
+    - {
+        id: K-RVV-RECURRENCE,
+        version: 1,
+        family: recurrence,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-RECURRENCE-TAIL,
+        version: 1,
+        family: recurrence,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-SCAN,
+        version: 1,
+        family: scan,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+    - {
+        id: K-RVV-SCAN-TAIL,
+        version: 1,
+        family: scan,
+        class: rvv,
+        mode_table: none,
+        launch_rule: rvv_frame,
+      }
+  note: "only the kernels listed in supported_kernels are registered: K-SCALAR-FLAGSCLR, K-SCALAR-REDIRECT and K-SCALAR-ISA were added by the authorized C041 G1 reopen, the eight K-MATMUL-KBLOCK/K-CONV-IM2COL/K-QK-TRANSPOSE/K-AV-PRODUCT entries (full and _tail) by the authorized C048 G1 reopen, the twelve K-RVV-* entries (full and _tail) by the authorized C049 G1 reopen, the six K-RVV-{SOFTMAX,SOFTMAX-ONLINE,NORM} entries (full and _tail) by the authorized C050 G1 reopen, the four K-RVV-{RECURRENCE,SCAN} entries (full and _tail) by the authorized C051 G1 reopen, and the remaining plan families are added by later cards with their own tables. class picks the rule set: vme entries follow the chain/mode-table/region rules (launch_rule vme_frame additionally binds binding_manifest.vme), rvv entries follow binding_manifest.rvv (launch_rule rvv_frame), scalar entries follow binding_manifest.scalar. An unregistered kernel id is rejected."
 
 # ---------------------------------------------------------------------------
 # 6. Helpers. Each helper has observable semantics, a compiler-reordering barrier, parameter access and

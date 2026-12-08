@@ -19,6 +19,8 @@ required_families:
   - softmax
   - softmax_online
   - norm
+  - recurrence
+  - scan
 variants: [full, tail]
 bindings:
   - {
@@ -278,6 +280,46 @@ bindings:
       library: norm,
       kernel_id: K-RVV-NORM-TAIL,
       family: norm,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: recurrence_kv,
+      binding: recurrence_kv.yaml,
+      source: recurrence/recurrence_kv.S,
+      library: recurrence,
+      kernel_id: K-RVV-RECURRENCE,
+      family: recurrence,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: recurrence_kv_tail,
+      binding: recurrence_kv_tail.yaml,
+      source: recurrence/recurrence_kv_tail.S,
+      library: recurrence,
+      kernel_id: K-RVV-RECURRENCE-TAIL,
+      family: recurrence,
+      variant: tail,
+      mode_table: none,
+    }
+  - {
+      kernel: scan_prefix,
+      binding: scan_prefix.yaml,
+      source: recurrence/scan_prefix.S,
+      library: recurrence,
+      kernel_id: K-RVV-SCAN,
+      family: scan,
+      variant: full,
+      mode_table: none,
+    }
+  - {
+      kernel: scan_prefix_tail,
+      binding: scan_prefix_tail.yaml,
+      source: recurrence/scan_prefix_tail.S,
+      library: recurrence,
+      kernel_id: K-RVV-SCAN-TAIL,
+      family: scan,
       variant: tail,
       mode_table: none,
     }

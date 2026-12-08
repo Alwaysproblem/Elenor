@@ -1678,3 +1678,31 @@ def test_c050_rvv_approximation_and_reduction_bounds_are_pinned(
     mutate(fresh["binding_manifest"]["rvv"])
     errors = _report(fresh, request_doc)["errors"]
     assert any(needle in e for e in errors), (needle, errors)
+
+
+def test_c051_rvv_recurrence_bounds_are_pinned(contract: dict, request_doc: dict) -> None:
+  for mutate, needle in (
+    (lambda r: r.pop("recurrence_bounds"), "binding_manifest.rvv.recurrence_bounds"),
+    (
+      lambda r: r["recurrence_bounds"]["by_family"]["recurrence"].__setitem__("max_steps", 32),
+      "binding_manifest.rvv.recurrence_bounds.by_family",
+    ),
+    (
+      lambda r: r["recurrence_bounds"]["by_family"]["scan"].__setitem__("state_window", 16),
+      "binding_manifest.rvv.recurrence_bounds.by_family",
+    ),
+    (
+      lambda r: r["recurrence_bounds"]["by_family"]["recurrence"].__setitem__(
+        "fp_ops_per_step", {"vfmacc.vv": 0}
+      ),
+      "binding_manifest.rvv.recurrence_bounds.by_family",
+    ),
+    (
+      lambda r: r["recurrence_bounds"]["by_family"]["scan"].__setitem__("reassociation", "allowed"),
+      "binding_manifest.rvv.recurrence_bounds.by_family",
+    ),
+  ):
+    fresh = copy.deepcopy(contract)
+    mutate(fresh["binding_manifest"]["rvv"])
+    errors = _report(fresh, request_doc)["errors"]
+    assert any(needle in e for e in errors), (needle, errors)

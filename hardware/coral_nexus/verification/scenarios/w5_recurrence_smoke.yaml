@@ -1,0 +1,1557 @@
+# C051 / W5 bounded scan & recurrence state kernel smoke contract (four cases: recurrence_kv
+# T=8 full(N=8)/_tail(N=5) + scan_prefix T=16 full(N=8)/_tail(N=5)).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: every input block, expected output byte,
+# RVV IEEE flags delta, per-step FP witness and exact rational trajectory check below is
+# re-derived by the independent C047/C051 pure-integer/Fraction oracle
+# (hardware/.../oracle/recurrence_scenarios.py; zero float, zero libm, never reads DUT RTL).
+# A PASS exists only as a run-level seal written by cn cosim against real Tiles.
+# Regenerate byte-identically: python oracle_main.py w5recurrence --write --scenario <this path>.
+schema: cn_w5_recurrence_kernel_smoke/v1
+name: w5_recurrence_smoke
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target: cs1_c2
+package_root: out/coral_nexus/C051/packages
+budget:
+  max_cycles: 120000
+cases:
+- name: recurrence_kv
+  family: recurrence
+  variant: full
+  kernel: K-RVV-RECURRENCE
+  steps: 8
+  n: 8
+  package_dir: recurrence_kv
+  equation: Y[t,i] = narrow_rne(recurrence_fma_rne(s_init_f32, B[0:t+1,i], X[0:t+1,i]))
+  recurrence_bounds:
+    max_steps: 8
+    state_window: 8
+    reassociation: forbidden
+    domain:
+      x_min_bf16_hex: c280
+      x_max_bf16_hex: '4280'
+      alpha_min_bf16_hex: bf80
+      alpha_max_bf16_hex: 3f80
+    initial_state:
+      state_f32_hex: '00000000'
+    fp_ops_per_step:
+      vfmacc.vv: 1
+      vfncvtbf16.f.f.w: 1
+  launch:
+    slot: A
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 128
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 128
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 128
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 544
+  input:
+    generator: cn_w5_recurrence_input/v1
+    blocks:
+    - binding: X
+      seed: 20737
+      count: 64
+      bytes: 128
+      sha256: 29a2fa00bab68f194404535aba79b3a76bed954ba55073e71d13be284a696d2b
+      pinned:
+      - index: 0
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 1
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 2
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 3
+        bf16: '0xbf0f'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 4
+        bf16: '0xbf80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 5
+        bf16: '0xbf80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 6
+        bf16: '0x3f01'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 7
+        bf16: '0xc010'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 8
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 9
+        bf16: '0x3400'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 10
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 11
+        bf16: '0x0000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 12
+        bf16: '0xbf09'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 13
+        bf16: '0x4060'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 14
+        bf16: '0x4070'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 15
+        bf16: '0x3f01'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 16
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 17
+        bf16: '0xbf01'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 18
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 19
+        bf16: '0x4040'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 20
+        bf16: '0xbfe0'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 21
+        bf16: '0xbf0a'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 22
+        bf16: '0x4060'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 23
+        bf16: '0x4060'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 24
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 25
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 26
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 27
+        bf16: '0xbf0c'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 28
+        bf16: '0xc060'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 29
+        bf16: '0x4040'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 30
+        bf16: '0xbf0c'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 31
+        bf16: '0xc070'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 32
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 33
+        bf16: '0xbf00'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 34
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 35
+        bf16: '0xbe80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 36
+        bf16: '0x3f0a'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 37
+        bf16: '0x4030'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 38
+        bf16: '0xc060'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 39
+        bf16: '0xbf02'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 40
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 41
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 42
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 43
+        bf16: '0xc040'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 44
+        bf16: '0x3f00'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 45
+        bf16: '0x3f02'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 46
+        bf16: '0xbfa0'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 47
+        bf16: '0xc020'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 48
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 49
+        bf16: '0x3e80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 50
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 51
+        bf16: '0x3f09'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 52
+        bf16: '0xbfe0'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 53
+        bf16: '0x4010'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 54
+        bf16: '0x3f0e'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 55
+        bf16: '0xc040'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 56
+        bf16: '0x3f80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 57
+        bf16: '0xbf80'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 58
+        bf16: '0x4000'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 59
+        bf16: '0x4010'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 60
+        bf16: '0x3f04'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 61
+        bf16: '0xc010'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 62
+        bf16: '0xc010'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+      - index: 63
+        bf16: '0xbf07'
+        why: recurrence_kv_x_in_domain_with_exact_and_fma_lanes
+    - binding: B
+      seed: 20738
+      count: 64
+      bytes: 128
+      sha256: a69c405fe69f954975c9231ceb764e921493355f02b1e400f263f80cd965beaf
+      pinned:
+      - index: 0
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 1
+        bf16: '0x0000'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 2
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 3
+        bf16: '0x3f60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 4
+        bf16: '0xbec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 5
+        bf16: '0x3e80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 6
+        bf16: '0x3f20'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 7
+        bf16: '0xbe00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 8
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 9
+        bf16: '0x3f80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 10
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 11
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 12
+        bf16: '0x3ec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 13
+        bf16: '0x3f60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 14
+        bf16: '0x3e00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 15
+        bf16: '0x3e00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 16
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 17
+        bf16: '0x3f01'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 18
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 19
+        bf16: '0x0000'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 20
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 21
+        bf16: '0xbf20'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 22
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 23
+        bf16: '0xbe80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 24
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 25
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 26
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 27
+        bf16: '0x3e00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 28
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 29
+        bf16: '0x3ec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 30
+        bf16: '0x0000'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 31
+        bf16: '0xbf20'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 32
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 33
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 34
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 35
+        bf16: '0x0000'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 36
+        bf16: '0x3ec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 37
+        bf16: '0x3f60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 38
+        bf16: '0x3e00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 39
+        bf16: '0x3f60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 40
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 41
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 42
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 43
+        bf16: '0xbf60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 44
+        bf16: '0x3e80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 45
+        bf16: '0xbf20'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 46
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 47
+        bf16: '0xbec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 48
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 49
+        bf16: '0x3e80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 50
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 51
+        bf16: '0xbe80'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 52
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 53
+        bf16: '0xbec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 54
+        bf16: '0x3f40'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 55
+        bf16: '0xbf60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 56
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 57
+        bf16: '0x3f00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 58
+        bf16: '0xbf00'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 59
+        bf16: '0x3f20'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 60
+        bf16: '0xbf60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 61
+        bf16: '0xbf60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 62
+        bf16: '0xbec0'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+      - index: 63
+        bf16: '0x3f60'
+        why: recurrence_kv_alpha_in_domain_with_exact_and_fma_lanes
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 128
+      sha256: 09349aaad83031309371a08dbd0d8c6c293283418b891d1b2143bc143295dc66
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfmacc.vv: 8
+      vfncvtbf16.f.f.w: 8
+      vle32.v: 17
+      vse16.v: 8
+- name: recurrence_kv_tail
+  family: recurrence
+  variant: tail
+  kernel: K-RVV-RECURRENCE-TAIL
+  steps: 8
+  n: 5
+  package_dir: recurrence_kv_tail
+  equation: Y[t,i] = narrow_rne(recurrence_fma_rne(s_init_f32, B[0:t+1,i], X[0:t+1,i]))
+  recurrence_bounds:
+    max_steps: 8
+    state_window: 8
+    reassociation: forbidden
+    domain:
+      x_min_bf16_hex: c280
+      x_max_bf16_hex: '4280'
+      alpha_min_bf16_hex: bf80
+      alpha_max_bf16_hex: 3f80
+    initial_state:
+      state_f32_hex: '00000000'
+    fp_ops_per_step:
+      vfmacc.vv: 1
+      vfncvtbf16.f.f.w: 1
+  launch:
+    slot: A
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 80
+      permissions: r
+    B:
+      base_iova: 1179648
+      window_bytes: 80
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 80
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: 1024
+    out_offset: 2048
+    scratch_offset: 3072
+    scratch_bytes: 544
+  input:
+    generator: cn_w5_recurrence_input/v1
+    blocks:
+    - binding: X
+      seed: 20753
+      count: 40
+      bytes: 80
+      sha256: 246b2293b2ba383b747f9916412132d73592b62d392f366acb41b6a0fb188c4c
+      pinned:
+      - index: 0
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 1
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 2
+        bf16: '0x4020'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 3
+        bf16: '0x3f01'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 4
+        bf16: '0xc030'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 5
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 6
+        bf16: '0x3400'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 7
+        bf16: '0xc020'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 8
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 9
+        bf16: '0x3f03'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 10
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 11
+        bf16: '0xbf01'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 12
+        bf16: '0x3f0d'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 13
+        bf16: '0xbe80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 14
+        bf16: '0xc070'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 15
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 16
+        bf16: '0x4000'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 17
+        bf16: '0xc050'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 18
+        bf16: '0x3f03'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 19
+        bf16: '0xbfe0'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 20
+        bf16: '0x4040'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 21
+        bf16: '0xbf80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 22
+        bf16: '0x3fc0'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 23
+        bf16: '0xc000'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 24
+        bf16: '0xbf0d'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 25
+        bf16: '0x4040'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 26
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 27
+        bf16: '0x3f08'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 28
+        bf16: '0xc010'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 29
+        bf16: '0x3f40'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 30
+        bf16: '0x4040'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 31
+        bf16: '0x4020'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 32
+        bf16: '0xbfa0'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 33
+        bf16: '0xbf07'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 34
+        bf16: '0x4000'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 35
+        bf16: '0x4040'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 36
+        bf16: '0xbe80'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 37
+        bf16: '0x4040'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 38
+        bf16: '0x4070'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+      - index: 39
+        bf16: '0xbf0a'
+        why: recurrence_kv_tail_x_in_domain_with_reset_and_fma_lanes
+    - binding: B
+      seed: 20754
+      count: 40
+      bytes: 80
+      sha256: d4041712481fab733c1b615074ade6e13f9b548d24d20d68a5c7480c3b866d8c
+      pinned:
+      - index: 0
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 1
+        bf16: '0x0000'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 2
+        bf16: '0xbe80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 3
+        bf16: '0x3e00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 4
+        bf16: '0xbf20'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 5
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 6
+        bf16: '0x3f80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 7
+        bf16: '0xbf60'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 8
+        bf16: '0xbec0'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 9
+        bf16: '0x0000'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 10
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 11
+        bf16: '0x3f01'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 12
+        bf16: '0xbf00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 13
+        bf16: '0xbec0'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 14
+        bf16: '0xbe80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 15
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 16
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 17
+        bf16: '0xbf60'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 18
+        bf16: '0x3f60'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 19
+        bf16: '0x3e00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 20
+        bf16: '0x0000'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 21
+        bf16: '0xbf00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 22
+        bf16: '0x3ec0'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 23
+        bf16: '0xbf60'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 24
+        bf16: '0x3e00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 25
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 26
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 27
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 28
+        bf16: '0xbec0'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 29
+        bf16: '0xbf40'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 30
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 31
+        bf16: '0x3e80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 32
+        bf16: '0x3f20'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 33
+        bf16: '0xbf20'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 34
+        bf16: '0x3e00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 35
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 36
+        bf16: '0x3f00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 37
+        bf16: '0xbf00'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 38
+        bf16: '0xbe80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+      - index: 39
+        bf16: '0x3e80'
+        why: recurrence_kv_tail_alpha_in_domain_with_reset_and_fma_lanes
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 80
+      sha256: c2b1d4443c34654aa629d9da97a7ef08f9c3ada754502c00383d8f34c28990bb
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfmacc.vv: 8
+      vfncvtbf16.f.f.w: 8
+      vle32.v: 17
+      vse16.v: 8
+- name: scan_prefix
+  family: scan
+  variant: full
+  kernel: K-RVV-SCAN
+  steps: 16
+  n: 8
+  package_dir: scan_prefix
+  equation: Y[t,i] = narrow_rne(scan_add_rne(s_init_f32, X[0:t+1,i]))
+  recurrence_bounds:
+    max_steps: 16
+    state_window: 8
+    reassociation: forbidden
+    domain:
+      x_min_bf16_hex: c380
+      x_max_bf16_hex: '4380'
+    initial_state:
+      state_f32_hex: '00000000'
+    fp_ops_per_step:
+      vfadd.vv: 1
+      vfncvtbf16.f.f.w: 1
+  launch:
+    slot: A
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 256
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 256
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 544
+  input:
+    generator: cn_w5_recurrence_input/v1
+    blocks:
+    - binding: X
+      seed: 20768
+      count: 128
+      bytes: 256
+      sha256: 029953f6e08516d0a0ca3409fbfc022b4e1cfe522fb93dc0b1f830a37b866710
+      pinned:
+      - index: 0
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 1
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 2
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 3
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 4
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 5
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 6
+        bf16: '0x3fa0'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 7
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 8
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 9
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 10
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 11
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 12
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 13
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 14
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 15
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 16
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 17
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 18
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 19
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 20
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 21
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 22
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 23
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 24
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 25
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 26
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 27
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 28
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 29
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 30
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 31
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 32
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 33
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 34
+        bf16: '0x3fa0'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 35
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 36
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 37
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 38
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 39
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 40
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 41
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 42
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 43
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 44
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 45
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 46
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 47
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 48
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 49
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 50
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 51
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 52
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 53
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 54
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 55
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 56
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 57
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 58
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 59
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 60
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 61
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 62
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 63
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 64
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 65
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 66
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 67
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 68
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 69
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 70
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 71
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 72
+        bf16: '0xbf40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 73
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 74
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 75
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 76
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 77
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 78
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 79
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 80
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 81
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 82
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 83
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 84
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 85
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 86
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 87
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 88
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 89
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 90
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 91
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 92
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 93
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 94
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 95
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 96
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 97
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 98
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 99
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 100
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 101
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 102
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 103
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 104
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 105
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 106
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 107
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 108
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 109
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 110
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 111
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 112
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 113
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 114
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 115
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 116
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 117
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 118
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 119
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 120
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 121
+        bf16: '0x3e80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 122
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 123
+        bf16: '0xbe80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 124
+        bf16: '0x3f40'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 125
+        bf16: '0x3f00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 126
+        bf16: '0xbf00'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+      - index: 127
+        bf16: '0x3f80'
+        why: scan_prefix_exact_dyadic_zero_error_128_cells
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 256
+      sha256: 9b59ef89628f1b4b075a7fb610a82b7a6c510c168878a1ffeaf84d96b99c2d6b
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 0
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 16
+      vfncvtbf16.f.f.w: 16
+      vle32.v: 17
+      vse16.v: 16
+- name: scan_prefix_tail
+  family: scan
+  variant: tail
+  kernel: K-RVV-SCAN-TAIL
+  steps: 16
+  n: 5
+  package_dir: scan_prefix_tail
+  equation: Y[t,i] = narrow_rne(scan_add_rne(s_init_f32, X[0:t+1,i]))
+  recurrence_bounds:
+    max_steps: 16
+    state_window: 8
+    reassociation: forbidden
+    domain:
+      x_min_bf16_hex: c380
+      x_max_bf16_hex: '4380'
+    initial_state:
+      state_f32_hex: '00000000'
+    fp_ops_per_step:
+      vfadd.vv: 1
+      vfncvtbf16.f.f.w: 1
+  launch:
+    slot: A
+  bindings:
+    X:
+      base_iova: 1048576
+      window_bytes: 160
+      permissions: r
+    Y:
+      base_iova: 2097152
+      window_bytes: 160
+      permissions: w
+  frame:
+    in0_offset: 0
+    in1_offset: null
+    out_offset: 1024
+    scratch_offset: 2048
+    scratch_bytes: 544
+  input:
+    generator: cn_w5_recurrence_input/v1
+    blocks:
+    - binding: X
+      seed: 20769
+      count: 80
+      bytes: 160
+      sha256: 108c7a6d3a7dc620a2f1b7635fb1b696dfc96dd5e68ffcd1f18521cfded8f681
+      pinned:
+      - index: 0
+        bf16: '0x3f80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 1
+        bf16: '0x4020'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 2
+        bf16: '0xc070'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 3
+        bf16: '0x3f0a'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 4
+        bf16: '0xc050'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 5
+        bf16: '0x3380'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 6
+        bf16: '0xbf0b'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 7
+        bf16: '0xc080'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 8
+        bf16: '0xc060'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 9
+        bf16: '0x3f09'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 10
+        bf16: '0x3380'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 11
+        bf16: '0x4060'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 12
+        bf16: '0x3f06'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 13
+        bf16: '0xc080'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 14
+        bf16: '0x4060'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 15
+        bf16: '0xbf80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 16
+        bf16: '0xc050'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 17
+        bf16: '0xc050'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 18
+        bf16: '0xbf04'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 19
+        bf16: '0x4030'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 20
+        bf16: '0x4000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 21
+        bf16: '0x3f0b'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 22
+        bf16: '0x3f40'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 23
+        bf16: '0x3f00'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 24
+        bf16: '0x3f01'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 25
+        bf16: '0x3f00'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 26
+        bf16: '0x4040'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 27
+        bf16: '0xbf03'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 28
+        bf16: '0x3e80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 29
+        bf16: '0xbe80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 30
+        bf16: '0xbf40'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 31
+        bf16: '0x0000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 32
+        bf16: '0x4070'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 33
+        bf16: '0x3f0f'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 34
+        bf16: '0x3f40'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 35
+        bf16: '0x3f80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 36
+        bf16: '0x3f0e'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 37
+        bf16: '0xc060'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 38
+        bf16: '0x4040'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 39
+        bf16: '0x3f04'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 40
+        bf16: '0x3e80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 41
+        bf16: '0x3f00'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 42
+        bf16: '0x3f01'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 43
+        bf16: '0x4030'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 44
+        bf16: '0x3fe0'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 45
+        bf16: '0x4020'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 46
+        bf16: '0x3f40'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 47
+        bf16: '0x3f80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 48
+        bf16: '0x3f07'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 49
+        bf16: '0xbf80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 50
+        bf16: '0xbf80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 51
+        bf16: '0x3f07'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 52
+        bf16: '0xc050'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 53
+        bf16: '0x4030'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 54
+        bf16: '0xbf09'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 55
+        bf16: '0x3f40'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 56
+        bf16: '0xc000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 57
+        bf16: '0x3f0c'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 58
+        bf16: '0xc070'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 59
+        bf16: '0x0000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 60
+        bf16: '0x3fc0'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 61
+        bf16: '0x4070'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 62
+        bf16: '0x3e80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 63
+        bf16: '0x3f09'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 64
+        bf16: '0xbfc0'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 65
+        bf16: '0xbe80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 66
+        bf16: '0xbf05'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 67
+        bf16: '0xbf80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 68
+        bf16: '0x3f80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 69
+        bf16: '0x3f09'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 70
+        bf16: '0x4000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 71
+        bf16: '0x0000'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 72
+        bf16: '0xbf03'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 73
+        bf16: '0xbe80'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 74
+        bf16: '0x4050'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 75
+        bf16: '0xbf00'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 76
+        bf16: '0xbfa0'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 77
+        bf16: '0x4040'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 78
+        bf16: '0x3f0c'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+      - index: 79
+        bf16: '0x3fa0'
+        why: scan_prefix_tail_non_associative_order_distinguishing
+  expect:
+    outcome: pass
+    output:
+      binding: Y
+      bytes: 160
+      sha256: 911c276d787b7bb1b855764be113170f2c8a9dce153ef0a09d2f122639e1c234
+    rvv_flags_delta:
+      dz: 0
+      nv: 0
+      nx: 1
+      of: 0
+      uf: 0
+    witness:
+      vfadd.vv: 16
+      vfncvtbf16.f.f.w: 16
+      vle32.v: 17
+      vse16.v: 16
+expected_blob:
+  recurrence_kv:
+    schema: cn_w5_recurrence_expected/v1
+    output_bf16_hex: 803f803f00400fbf80bf80bf013f10c0c03f803f803fd6be69bf28407440643ee03f8133c03f40401cc00cc0cc405c40f03f803fa03f30be97c00c400cbfbdc0f83f0000b03f80be9dbf954064c0b6c0fc3f0040a83f32c0453e1ac07bc0bfbefe3f403fac3f9e3fcebf4a4019c02bc0ff3f20bfaa3f4140f63fa0c0adbf37c0
+    rvv_flags_delta: 1
+  recurrence_kv_tail:
+    schema: cn_w5_recurrence_expected/v1
+    output_bf16_hex: 803f803f2040013f30c0c03f803f96c09f3e033fe03f81333940bcbe78c0f03f0040b9c0433e0fc0404000c02bbf0bc055bf904000bf4a3eb8bfb03fa840184090bfbe3e0b40b440703f64406a407b3b
+    rvv_flags_delta: 1
+  scan_prefix:
+    schema: cn_w5_recurrence_expected/v1
+    output_bf16_hex: 003f003f803e403f403f00bfa03f80be803f803e803fa03f803e003f803f003f403f803fc03f403fa03f803ee03f80bec03fc03f803fe03f803f803f803f803e1040803f1040c03f0040803ee03f003fe03f004000401040a03f403f004000003040e03f3040c03fe03f803fc03f803f20402040004000400040003f2040403f6040e03f30401040e03fc03f3040a03f304010404040e03f3040a03f5040c03f50402040204030402040e03f604000406040004060402040404000408040e03f50404040704040406040204088402040884030408840504080401040a0404040804050409040704070404040b040204090406040a040604090406040a0406040
+    rvv_flags_delta: 0
+  scan_prefix_tail:
+    schema: cn_w5_recurrence_expected/v1
+    output_bf16_hex: 803f204070c00a3f50c0803ffa3ff8c03ec02ec0803faf40e7c0dfc0493f00000d4028c1efc06240004030401cc1dfc081402040b84024c1d7c07240e03fb840d0c0c5c091403040ca4020c14bc0a2404040da4018c1d6beda40b040f24008c1e03dba40904001413cc13740a940a840c34033c164bfa940d8401d412fc1b6be7140d04015413fc1253f8a400841154147c1ca3ef2400041014117c1713f0d41
+    rvv_flags_delta: 1

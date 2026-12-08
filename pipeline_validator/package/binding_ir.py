@@ -132,6 +132,19 @@ def canonical_reduction_bounds(family: str) -> dict[str, Any]:
   }
 
 
+def canonical_recurrence_bounds(family: str) -> dict[str, Any]:
+  """The canonical recurrence_bounds object for recurrence/scan from ``binding_manifest.rvv``."""
+  spec = contract()["binding_manifest"]["rvv"]["recurrence_bounds"]["by_family"][family]
+  return {
+    "max_steps": spec["max_steps"],
+    "state_window": spec["state_window"],
+    "reassociation": spec["reassociation"],
+    "domain": dict(spec["domain"]),
+    "initial_state": dict(spec["initial_state"]),
+    "fp_ops_per_step": dict(spec["fp_ops_per_step"]),
+  }
+
+
 # ---------------------------------------------------------------------------------------------------
 # strict JSON
 # ---------------------------------------------------------------------------------------------------
@@ -353,6 +366,8 @@ def _manifest(
         extras.append("approximation")
       if reg["family"] in spec["rvv"]["reduction_bounds"]["required_for_family"]:
         extras.append("reduction_bounds")
+      if reg["family"] in spec["rvv"]["recurrence_bounds"]["required_for_family"]:
+        extras.append("recurrence_bounds")
     elif (reg or {}).get("launch_rule") == spec["vme"]["launch_rule"]:
       extras = ["policy_pin", "slot_pin", "native_entry"]
     allowed = list(spec["entry_required_fields"]) + extras
@@ -390,6 +405,8 @@ def _manifest(
         raise PackageError("MISSING_FIELD", f"{path}.approximation")
       if family in rspec["reduction_bounds"]["required_for_family"] and "reduction_bounds" not in entry:
         raise PackageError("MISSING_FIELD", f"{path}.reduction_bounds")
+      if family in rspec["recurrence_bounds"]["required_for_family"] and "recurrence_bounds" not in entry:
+        raise PackageError("MISSING_FIELD", f"{path}.recurrence_bounds")
       _rvv_views(entry, path, rspec, family)
       desc_count = _launch_descriptors(entry, path, spec["scalar"])
       _linked_slot(entry, path, spec["scalar"], image)
@@ -397,6 +414,7 @@ def _manifest(
       _table_source(entry, path, rspec, family)
       _approximation(entry, path, rspec, family)
       _reduction_bounds(entry, path, rspec, family)
+      _recurrence_bounds(entry, path, rspec, family)
       _instruction_coverage(entry, path, rspec)
     else:
       _dtype_rule(entry, path, spec)
@@ -714,10 +732,12 @@ def _rvv_views(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: 
       if len(shape) != len(want):
         raise PackageError(error, f"{vpath}.shape", f"rank {len(want)} for the {family} operator")
       for dim, template in zip(shape, want):
-        if template == "N":
-          if "N" in bound and dim != bound["N"]:
-            raise PackageError(error, f"{vpath}.shape", f"N binds once per entry: {dim} != {bound['N']}")
-          bound["N"] = dim
+        if template in ("N", "T"):
+          if template in bound and dim != bound[template]:
+            raise PackageError(
+              error, f"{vpath}.shape", f"{template} binds once per entry: {dim} != {bound[template]}"
+            )
+          bound[template] = dim
         elif dim != template:
           raise PackageError(error, f"{vpath}.shape", f"{dim} != {template}")
       if "window_bytes" in view:
@@ -838,6 +858,64 @@ def _reduction_bounds(entry: dict[str, Any], path: str, rspec: dict[str, Any], f
       "REDUCTION_BOUNDS_MISMATCH",
       f"{path}.ins[0].shape",
       f"N={n_val} exceeds max_sequence_len={rb['max_sequence_len']}",
+    )
+
+
+def _recurrence_bounds(entry: dict[str, Any], path: str, rspec: dict[str, Any], family: str) -> None:
+  """binding_manifest.rvv.recurrence_bounds (C051): step bound, state window, init, domain & FP ops."""
+  spec = rspec["recurrence_bounds"]
+  if family not in spec["required_for_family"]:
+    return
+  want = spec["by_family"][family]
+  rb = entry["recurrence_bounds"]
+  bpath = f"{path}.recurrence_bounds"
+  _fields(rb, spec["required_fields"], bpath)
+  _fields(rb["domain"], list(want["domain"]), f"{bpath}.domain")
+  _fields(rb["initial_state"], list(want["initial_state"]), f"{bpath}.initial_state")
+  _fields(rb["fp_ops_per_step"], list(want["fp_ops_per_step"]), f"{bpath}.fp_ops_per_step")
+  for key in ("max_steps", "state_window"):
+    if not _is_int(rb[key]) or rb[key] != want[key]:
+      raise PackageError("RECURRENCE_BOUNDS_MISMATCH", f"{bpath}.{key}", f"{rb[key]!r} != {want[key]!r}")
+  if rb["reassociation"] != want["reassociation"]:
+    raise PackageError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"{bpath}.reassociation",
+      f"{rb['reassociation']!r} != {want['reassociation']!r}",
+    )
+  for key, want_val in want["domain"].items():
+    if rb["domain"][key] != want_val:
+      raise PackageError(
+        "RECURRENCE_BOUNDS_MISMATCH",
+        f"{bpath}.domain.{key}",
+        f"{rb['domain'][key]!r} != {want_val!r}",
+      )
+  for key, want_val in want["initial_state"].items():
+    if rb["initial_state"][key] != want_val:
+      raise PackageError(
+        "RECURRENCE_BOUNDS_MISMATCH",
+        f"{bpath}.initial_state.{key}",
+        f"{rb['initial_state'][key]!r} != {want_val!r}",
+      )
+  for key, want_val in want["fp_ops_per_step"].items():
+    got_val = rb["fp_ops_per_step"][key]
+    if not _is_int(got_val) or got_val != want_val:
+      raise PackageError(
+        "RECURRENCE_BOUNDS_MISMATCH",
+        f"{bpath}.fp_ops_per_step.{key}",
+        f"{got_val!r} != {want_val!r}",
+      )
+  t_val, n_val = entry["ins"][0]["shape"][0], entry["ins"][0]["shape"][1]
+  if t_val > rb["max_steps"]:
+    raise PackageError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"{path}.ins[0].shape",
+      f"T={t_val} exceeds max_steps={rb['max_steps']}",
+    )
+  if n_val > rb["state_window"]:
+    raise PackageError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"{path}.ins[0].shape",
+      f"N={n_val} exceeds state_window={rb['state_window']}",
     )
 
 

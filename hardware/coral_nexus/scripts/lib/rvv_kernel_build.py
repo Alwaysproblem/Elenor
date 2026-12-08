@@ -85,10 +85,10 @@ def _expect_signature(shape: list[int], template: list[Any], bound: dict[str, in
   if len(shape) != len(template):
     raise MeasureError("RVV_SIGNATURE_MISMATCH", f"{where}: rank {len(template)} required")
   for dim, want in zip(shape, template, strict=True):
-    if want == "N":
-      if "N" in bound and bound["N"] != dim:
-        raise MeasureError("RVV_SIGNATURE_MISMATCH", f"{where}: N binds once ({dim} != {bound['N']})")
-      bound["N"] = dim
+    if want in ("N", "T"):
+      if want in bound and bound[want] != dim:
+        raise MeasureError("RVV_SIGNATURE_MISMATCH", f"{where}: {want} binds once ({dim} != {bound[want]})")
+      bound[want] = dim
     elif dim != want:
       raise MeasureError("RVV_SIGNATURE_MISMATCH", f"{where}: {dim} != {want}")
 
@@ -248,6 +248,8 @@ def verify_manifest(binding: dict[str, Any], config: dict[str, Any]) -> dict[str
   # approximation & reduction_bounds: C050 softmax/softmax_online/norm contracts.
   _check_approximation(manifest, family, rspec)
   _check_reduction_bounds(manifest, family, rspec, bound["N"])
+  # recurrence_bounds: C051 bounded scan/recurrence contracts.
+  _check_recurrence_bounds(manifest, family, rspec, bound)
   return {"manifest": manifest, "registration": registration, "family": family, "bound": bound}
 
 
@@ -423,6 +425,77 @@ def _check_reduction_bounds(
     )
 
 
+def _check_recurrence_bounds(
+  manifest: dict[str, Any], family: str, rspec: dict[str, Any], bound: dict[str, int]
+) -> None:
+  spec = rspec["recurrence_bounds"]
+  if family not in spec["required_for_family"]:
+    if "recurrence_bounds" in manifest:
+      raise MeasureError("UNKNOWN_FIELD", "$.manifest_kernel.recurrence_bounds: recurrence/scan only")
+    return
+  if "recurrence_bounds" not in manifest:
+    raise MeasureError("MISSING_FIELD", "$.manifest_kernel.recurrence_bounds")
+  want = spec["by_family"][family]
+  rb = manifest["recurrence_bounds"]
+  where = "$.manifest_kernel.recurrence_bounds"
+  if not isinstance(rb, dict):
+    raise MeasureError("RECURRENCE_BOUNDS_MISMATCH", f"{where}: must be a mapping")
+  for key in spec["required_fields"]:
+    if key not in rb:
+      raise MeasureError("MISSING_FIELD", f"{where}.{key}")
+  unknown = set(rb) - set(spec["required_fields"])
+  if unknown:
+    raise MeasureError("UNKNOWN_FIELD", f"{where}.{sorted(unknown)[0]}")
+  for subkey in ("domain", "initial_state", "fp_ops_per_step"):
+    sub = rb[subkey]
+    want_sub = want[subkey]
+    if not isinstance(sub, dict):
+      raise MeasureError("RECURRENCE_BOUNDS_MISMATCH", f"{where}.{subkey}: must be a mapping")
+    for key in want_sub:
+      if key not in sub:
+        raise MeasureError("MISSING_FIELD", f"{where}.{subkey}.{key}")
+    extra = set(sub) - set(want_sub)
+    if extra:
+      raise MeasureError("UNKNOWN_FIELD", f"{where}.{subkey}.{sorted(extra)[0]}")
+  for key in ("max_steps", "state_window"):
+    if type(rb[key]) is not int or rb[key] != want[key]:
+      raise MeasureError("RECURRENCE_BOUNDS_MISMATCH", f"{where}.{key}: {rb[key]!r} != {want[key]!r}")
+  if rb["reassociation"] != want["reassociation"]:
+    raise MeasureError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"{where}.reassociation: {rb['reassociation']!r} != {want['reassociation']!r}",
+    )
+  for key, want_val in want["domain"].items():
+    if rb["domain"][key] != want_val:
+      raise MeasureError(
+        "RECURRENCE_BOUNDS_MISMATCH", f"{where}.domain.{key}: {rb['domain'][key]!r} != {want_val!r}"
+      )
+  for key, want_val in want["initial_state"].items():
+    if rb["initial_state"][key] != want_val:
+      raise MeasureError(
+        "RECURRENCE_BOUNDS_MISMATCH",
+        f"{where}.initial_state.{key}: {rb['initial_state'][key]!r} != {want_val!r}",
+      )
+  for key, want_val in want["fp_ops_per_step"].items():
+    got_val = rb["fp_ops_per_step"][key]
+    if type(got_val) is not int or got_val != want_val:
+      raise MeasureError(
+        "RECURRENCE_BOUNDS_MISMATCH", f"{where}.fp_ops_per_step.{key}: {got_val!r} != {want_val!r}"
+      )
+  t_bound = bound.get("T", 0)
+  n_bound = bound.get("N", 0)
+  if t_bound > rb["max_steps"]:
+    raise MeasureError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"$.manifest_kernel.ins[0].shape: T={t_bound} exceeds max_steps={rb['max_steps']}",
+    )
+  if n_bound > rb["state_window"]:
+    raise MeasureError(
+      "RECURRENCE_BOUNDS_MISMATCH",
+      f"$.manifest_kernel.ins[0].shape: N={n_bound} exceeds state_window={rb['state_window']}",
+    )
+
+
 # ---------------------------------------------------------------------------------------------------
 # the compiled control plane, the actual descriptor table and the Frame geometry
 # ---------------------------------------------------------------------------------------------------
@@ -569,16 +642,34 @@ def table_digest(table: Mapping[str, Any]) -> str:
   return _sha(coverage_table_projection(table))
 
 
-def audit(body: bytes, table: Mapping[str, Any]) -> dict[str, Any]:
+def audit(
+  body: bytes,
+  table: Mapping[str, Any],
+  *,
+  kernel: Mapping[str, Any] | None = None,
+  entry_offset: int = 0,
+) -> dict[str, Any]:
   from pipeline_validator.package import instruction_coverage as ic
 
   try:
     count = ic.audit_text(body, table)
+    loop_report = ic.audit_controlled_loops(
+      body, table, entry_offset=entry_offset, require_terminal=(kernel is not None)
+    )
+    if kernel is not None:
+      ic.verify_helper_sequence(
+        {"helper_sequence": loop_report["reachable_helper_sequence"]}, kernel["helpers"]
+      )
+      ic.verify_recurrence_fp_ops(loop_report, kernel)
   except ic.InstructionCoverageError as exc:
     raise MeasureError(exc.code, str(exc)) from exc
   if count != len(body) // 4:
     raise MeasureError("COVERAGE_COUNT_MISMATCH", f"decoded {count} != {len(body) // 4} words")
-  report: dict[str, Any] = {"instruction_count": count}
+  report: dict[str, Any] = {
+    "instruction_count": count,
+    "loops": loop_report["loops"],
+    "effective_forms": loop_report["effective_forms"],
+  }
   coverage_report = getattr(ic, "coverage_report", None)
   if coverage_report is not None:
     detail = coverage_report(body, table)
@@ -687,7 +778,7 @@ def measure(
     body = scalar.check_image(elf, slot, sections, kernel_id)
     dis = mk._run([str(tool / "llvm-objdump"), "-d", image], cwd=build)
     (build / f"{source.stem}.dis").write_text(dis)
-    audits[slot["name"]] = audit(body, table)
+    audits[slot["name"]] = audit(body, table, kernel=manifest)
     texts[slot["name"]] = body
     images[slot["name"]] = {"slot": slot, "elf": elf, "body": body, "image_sha256": _sha(elf)}
   if len(set(texts.values())) != 1:

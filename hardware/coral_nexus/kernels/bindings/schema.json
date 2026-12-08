@@ -329,6 +329,44 @@
               }
             }
           },
+          "recurrence_bounds": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "max_steps",
+              "state_window",
+              "initial_state",
+              "domain",
+              "fp_ops_per_step",
+              "reassociation"
+            ],
+            "properties": {
+              "max_steps": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "state_window": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "reassociation": {
+                "const": "forbidden"
+              },
+              "domain": {
+                "type": "object"
+              },
+              "initial_state": {
+                "type": "object"
+              },
+              "fp_ops_per_step": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
           "instruction_coverage": {
             "type": "object",
             "additionalProperties": false,

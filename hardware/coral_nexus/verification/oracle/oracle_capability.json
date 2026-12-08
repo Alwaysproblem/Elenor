@@ -380,7 +380,7 @@
       "hardware/coral_nexus/protocol/generated/cn_layout.json": "826dd8c370c4e9845444462c85337fbb426cef9de399f32380d8719e9ea61200",
       "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0",
       "hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json": "dacafbb4081c70c1408083894ccf6149b9a4fe51559b8903d33f33a6e09e70ff",
-      "hardware/coral_nexus/protocol/w5_package.contract.yaml": "23fcf8d34d456f83c26d6542d51e11d920b0703ba38a6121ecb2ff765b4ebf67"
+      "hardware/coral_nexus/protocol/w5_package.contract.yaml": "fa24d6b85017b525fe60d4f7ab3b71a3e7727b0da3328f6f1058a5e540c99727"
     },
     "spike_seed_sha256": "064f4c1f22005899fa5106b822bfdc7034ffc9babc2f5821771589047f028a66"
   },

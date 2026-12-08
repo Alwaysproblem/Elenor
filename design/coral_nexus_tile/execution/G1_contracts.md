@@ -485,3 +485,40 @@ RVV 十二个内核的数值与 oneTile 证据归 C049 主体（[G3_compute.md#c
 - **边界**：`kernels/library/{softmax,norm}/`、`kernels/library/c050_rvv.inc`、`kernels/bindings/*.yaml`
   与包产物不是封印输入；softmax/softmax_online/norm 的 scratch 均为 896 B（full/tail 同额，每字写一次
   且无 scratch 向量 store）。
+
+<a id="c051-g1-reopen"></a>
+
+## C051 定向重开：v12 → v13，有界 scan/recurrence 合同（仅协议面）
+
+经批准的 W5 host 合同定向重开：v12 原件保留为
+[v12 封印](../../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.v12.json)（SHA-256
+`7b7f967cae31a7f12e92a58e63b9d302ffd66bb7f5c01ac52b73a2942ca9dd6c`），新 seal 为 `protocol_seq=13`
+（SHA-256 `9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939`），本条只记录协议面事实；
+两族四个有界状态内核的 T-56 受控循环/FP 计数审计、双层数值判据与 oneTile 实跑证据归 C051 主体（[G3_compute.md#c051](G3_compute.md#c051)）。
+
+- **封印输入变化**：唯一变化的输入是 `w5_package.contract.yaml`
+  （`23fcf8d34d456f83…` → `fa24d6b85017b525…`）；八份生成物逐字节不变
+  （`freeze_check.py verify_generated()` 全过）；`freeze_check.py verify` → `ok`。
+- **合同增量**：在 `binding_manifest.rvv` 中新增 `recurrence`、`scan` 两条权威方程串
+  （full 与 `_tail` 共享，二维形状 `[T, N]` 由视图绑定）与 `equation_tokens`
+  （`recurrence_fma_rne`、`scan_add_rne`、`s_init_f32`）；新增两族必需的 `recurrence_bounds` 块
+  （`recurrence`：`max_steps=8`、`state_window=8`、`reassociation: forbidden`、域 `X∈[-64,+64]` /
+  `α∈[-1,+1]`、初值 `state_f32_hex: "00000000"`、`fp_ops_per_step: {vfmacc.vv: 1, vfncvtbf16.f.f.w: 1}`；
+  `scan`：`max_steps=16`、`state_window=8`、`reassociation: forbidden`、域 `X∈[-256,+256]`、
+  初值 `state_f32_hex: "00000000"`、`fp_ops_per_step: {vfadd.vv: 1, vfncvtbf16.f.f.w: 1}`），
+  新增 4 条拒收码 `RECURRENCE_BOUNDS_MISMATCH`、`RECURRENCE_FP_COUNT_MISMATCH`、
+  `UNCONTROLLED_CONTROL_FLOW`、`HELPER_IN_BRANCH`；`supported_kernels` 增加 4 条
+  `K-RVV-{RECURRENCE,SCAN}{,-TAIL}`；`required_kernel_families` 增加 `scan`（`recurrence` 已存在）。
+- **不变项**：不新增消息号、helper、wire/CSR/ISA 字段；C ABI v2 布局与数值 profile 不变；
+  `vme_frame`、`scalar` 及 C049/C050 既有 RVV 合同规则不变。
+- **生成消费者同步**：`scripts/lib/gen_memory_params.py` 重生成 `rtl/memory/c029_params_pkg.sv`，
+  diff 仅 `SEAL_SHA256` 一行（`7b7f967c…` → `9920b459…`）；`oracle_main.py generate` 刷新
+  `oracle_capability.json`（`68e8a10a…`）与 `coverage_matrix.json`（`d8811a0b…`），其中
+  `coverage_table_projection` 摘要保持 `57e53e351f299ac8929400585a8173f34db5a842127160b8c392c2d6ad7978df`
+  逐字节不变。
+- **正式验收**：`out/coral_nexus/C051/attempt-002/`（`attempt-001` 与 `reviewer-duA015` 原样保留，v13 封印与全部 60 槽包哈希不变）下的 `g1_final`（**8/8 PASS**）、`unit`（W5 **374 passed**）；`attempt-001` 基线 `contracts`（**1496 passed**）、`w7_final`（**309 passed**）；C014 合同校验 `valid: true`（errors 0，anchors 10）。
+- **发布与兼容**：`cs1_reference.yaml` 生产路径发布 30 套 A/B（60 槽包，全部 `reload_identical: true`）；
+  与 `attempt-001` 全部 60 槽及 C050 验收基线 52 个历史槽包比对均为 **0 差异**（`compat/hash_check.json`）。
+- **负例**：真实 `clang + ld.bfd` 装配的纯 `vle16.v`/`vse16.v` KV 字节搬运 ELF 与 `CN_TASK_RET` 后不可达 FP 补齐 ELF 在构建审计与只读 Loader 均以 `RECURRENCE_FP_COUNT_MISMATCH` 拒收（源码 `.S`、编译链接命令、`.elf`/`.dis` 及摘要一并归档于 `negatives/`）；错标 `recurrence_kv_tail` 复制 full 内容的场景在加载 RTL 库前以 `BAD_CASE_IDENTITY`（exit `3`）拒收；缺 `recurrence_bounds`/`fp_ops_per_step` 以及超步界（`T=9 > 8`、`T=17 > 16`）在构建期退出 1 且零产物落盘（`negatives/negative_receipt.json`）。
+- **边界**：`kernels/library/recurrence/`、`kernels/bindings/*.yaml` 与包产物不是封印输入；
+  `recurrence`/`scan` 的 scratch 均为 544 B（full/tail 同额，每字写一次且无 scratch 向量 store）。

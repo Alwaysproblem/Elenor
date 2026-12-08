@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from ..execution_ir import ExecTileGroupTask, GlobalBinding, launch_descriptors
 from ..loader import load_program
 from ..memory.allocator import MemoryInvariantError
 from ..memory.byte_store import ByteStore
+from ..package import binding_ir
 from ..tile_group import TileGroup
 from ..workload_ir import parse_workload_ir
 from . import rvv_store_guard as store_guard
@@ -63,6 +64,16 @@ SCHEMA = "cn_rvv_onetile/v1"
 FULL_SCHEMA = "cn_w5_rvv_kernel_smoke/v1"
 SOFTMAX_SCHEMA = "cn_softmax_onetile/v1"
 SOFTMAX_FULL_SCHEMA = "cn_w5_softmax_kernel_smoke/v1"
+RECURRENCE_SCHEMA = "cn_recurrence_onetile/v1"
+RECURRENCE_FULL_SCHEMA = "cn_w5_recurrence_kernel_smoke/v1"
+_SCHEMA_ORACLE_PAIR = {
+  SCHEMA: FULL_SCHEMA,
+  FULL_SCHEMA: FULL_SCHEMA,
+  SOFTMAX_SCHEMA: SOFTMAX_FULL_SCHEMA,
+  SOFTMAX_FULL_SCHEMA: SOFTMAX_FULL_SCHEMA,
+  RECURRENCE_SCHEMA: RECURRENCE_FULL_SCHEMA,
+  RECURRENCE_FULL_SCHEMA: RECURRENCE_FULL_SCHEMA,
+}
 
 
 def _unfreeze(value: Any) -> Any:
@@ -82,6 +93,64 @@ def grade_output(
   elif observed_ledger != expected_ledger:
     errors.append(f"RVV IEEE ledger: got {observed_ledger:#04x}, expected {expected_ledger:#04x}")
   return errors
+
+
+def grade_recurrence_fp_steps(
+  retired_forms: Sequence[str],
+  *,
+  steps: int,
+  fp_ops_per_step: Mapping[str, int],
+) -> tuple[list[str], dict[str, Any]]:
+  """Grade retired recurrence/scan FP operations both in total and per output-store step.
+
+  Each retired output store (`vse16.v` / `vse16.v.masked`) closes one step window. Every step must
+  retire the exact declared `fp_ops_per_step` counts (rejecting skipped/batched `[0, 2]` updates)
+  and zero recurrence FP ops may retire after the final output store.
+  """
+  want_per_step = {str(k): int(v) for k, v in fp_ops_per_step.items()}
+  expected_total = {op: steps * cnt for op, cnt in want_per_step.items()}
+  per_step_counts: list[dict[str, int]] = []
+  cur: Counter[str] = Counter()
+  total: Counter[str] = Counter()
+  for form in retired_forms:
+    if form in want_per_step:
+      cur[form] += 1
+      total[form] += 1
+    elif form in ("vse16.v", "vse16.v.masked"):
+      per_step_counts.append({op: int(cur.get(op, 0)) for op in want_per_step})
+      cur = Counter()
+  trailing = {op: int(cur[op]) for op in want_per_step if cur[op]}
+  observed_total = {op: int(total.get(op, 0)) for op in want_per_step}
+  errors: list[str] = []
+  if not all(observed_total[op] == expected_total[op] > 0 for op in want_per_step):
+    errors.append(
+      f"recurrence retired FP totals {observed_total} != expected {expected_total}"
+    )
+  if len(per_step_counts) != steps:
+    errors.append(
+      f"recurrence output-store step count {len(per_step_counts)} != declared steps {steps}"
+    )
+  bad_steps = [
+    (idx, got) for idx, got in enumerate(per_step_counts) if got != want_per_step
+  ]
+  if bad_steps:
+    errors.append(
+      f"per-step recurrence FP op retire counts violated at step(s) {bad_steps[:4]} "
+      f"(expected {want_per_step} per output store)"
+    )
+  if trailing:
+    errors.append(f"recurrence FP ops retired after final output store: {trailing}")
+  audit = {
+    "steps": steps,
+    "fp_ops_per_step": want_per_step,
+    "expected_total_fp_ops": expected_total,
+    "observed_retired_fp_ops": observed_total,
+    "observed_output_steps": len(per_step_counts),
+    "per_step_fp_ops_match": (len(per_step_counts) == steps and not bad_steps),
+    "trailing_fp_ops_after_last_store": trailing,
+    "verified": len(errors) == 0,
+  }
+  return errors, audit
 
 
 def _path(value: Any) -> Path:
@@ -118,6 +187,17 @@ def _run_case(
   (kernel,) = image.view["binding_manifest"]["kernels"]
   if kernel["kernel_id"] != case.kernel:
     raise CosimInputError(f"{case.name}: package kernel {kernel['kernel_id']!r} is not the case's")
+  registration = binding_ir.kernel_registration(str(kernel["kernel_id"]))
+  case_variant = getattr(case, "variant", "tail" if case.name.endswith("_tail") else "full")
+  if (
+    registration is None
+    or registration.get("family") != case.family
+    or kernel["kernel_id"].endswith("-TAIL") != (case_variant == "tail")
+  ):
+    raise CosimInputError(
+      f"{case.name}: package kernel {kernel['kernel_id']!r} disagrees with "
+      f"case identity ({case.family}/{case_variant})"
+    )
   if kernel.get("mode_table") != "none" or "native_entry" in kernel:
     raise CosimInputError(f"{case.name}: rvv class must carry no VME mode table / native entry")
   if "policy_pin" in kernel or "slot_pin" in kernel:
@@ -211,6 +291,9 @@ def _run_case(
   if getattr(case, "reduction_bounds", None) is not None:
     if _unfreeze(kernel.get("reduction_bounds")) != case.reduction_bounds:
       raise CosimInputError(f"{case.name}: sealed reduction_bounds differs from the scenario pin")
+  if getattr(case, "recurrence_bounds", None) is not None:
+    if _unfreeze(kernel.get("recurrence_bounds")) != case.recurrence_bounds:
+      raise CosimInputError(f"{case.name}: sealed recurrence_bounds differs from the scenario pin")
   out.mkdir(parents=True, exist_ok=True)
   _write_json(
     out / "manifest.json",
@@ -294,6 +377,13 @@ def _run_case(
   ledger_valid = True
   observed = 0
   forms: Counter[str] = Counter()
+  rec_bounds = getattr(case, "recurrence_bounds", None)
+  rec_tracked_forms = (
+    frozenset((*rec_bounds["fp_ops_per_step"], "vse16.v", "vse16.v.masked"))
+    if rec_bounds is not None
+    else frozenset()
+  )
+  retired_forms_in_order: list[str] = []
   retired_vse: set[tuple[int, int, int, int, int]] = set()
   text = image.text
   text_base = int(setup.text_base)
@@ -321,6 +411,8 @@ def _run_case(
     form = decode_form(word)
     if form is not None:
       forms[form] += 1
+      if form in rec_tracked_forms:
+        retired_forms_in_order.append(form)
       if form in ("vse16.v", "vse16.v.masked"):
         retired_vse.add(
           (
@@ -386,6 +478,13 @@ def _run_case(
     errors.append("expected one accepted task and clean natural completion")
   if witness_counts != case.witness:
     errors.append(f"op retire witnesses {witness_counts} != pinned {case.witness}")
+  recurrence_fp_audit: dict[str, Any] | None = None
+  if rec_bounds is not None:
+    steps = int(getattr(case, "steps", kernel["ins"][0]["shape"][0]))
+    fp_errors, recurrence_fp_audit = grade_recurrence_fp_steps(
+      retired_forms_in_order, steps=steps, fp_ops_per_step=rec_bounds["fp_ops_per_step"]
+    )
+    errors.extend(fp_errors)
   want_phases = ["input_released", "output_ready"]
   if len(phases) != 1:
     errors.append(f"expected exactly one dispatch grid with phase aggregates, saw {len(phases)}")
@@ -445,6 +544,7 @@ def _run_case(
       ],
       "witness_counts": witness_counts,
       "expected_witness": case.witness,
+      **({"recurrence_fp_audit": recurrence_fp_audit} if recurrence_fp_audit is not None else {}),
       "expected_output_sha256": hashlib.sha256(case.expected_output_bytes).hexdigest(),
       "actual_output_sha256": hashlib.sha256(actual).hexdigest() if actual is not None else None,
       "expected_rvv_flags": case.rvv_flags_delta,
@@ -477,12 +577,10 @@ def run_plan(
   import yaml
 
   schema = doc.get("schema")
-  if schema not in (SCHEMA, FULL_SCHEMA, SOFTMAX_SCHEMA, SOFTMAX_FULL_SCHEMA):
+  if schema not in _SCHEMA_ORACLE_PAIR:
     raise CosimInputError(f"unsupported RVV native scenario schema: {schema!r}")
-  full_suite = schema in (FULL_SCHEMA, SOFTMAX_FULL_SCHEMA)
-  want_oracle_schema = (
-    SOFTMAX_FULL_SCHEMA if schema in (SOFTMAX_SCHEMA, SOFTMAX_FULL_SCHEMA) else FULL_SCHEMA
-  )
+  full_suite = schema in (FULL_SCHEMA, SOFTMAX_FULL_SCHEMA, RECURRENCE_FULL_SCHEMA)
+  want_oracle_schema = _SCHEMA_ORACLE_PAIR[schema]
   if not full_suite and set(doc) != {"schema", "oracle_scenario", "package_root", "cases", "max_cycles"}:
     raise CosimInputError("invalid RVV native scenario fields")
   if target["name"] != "cs1_c2" or mask != 1 or target["constraints"]["tile_count"] != 1:
@@ -504,6 +602,35 @@ def run_plan(
         f"oracle scenario schema {oracle_schema!r} does not match wrapper {schema!r} "
         f"(expected {want_oracle_schema!r})"
       )
+  oracle_dir = str(REPO_ROOT / "hardware/coral_nexus/verification/oracle")
+  if oracle_dir not in sys.path:
+    sys.path.insert(0, oracle_dir)
+  if want_oracle_schema == SOFTMAX_FULL_SCHEMA:
+    from softmax_norm_scenarios import ScenarioError, load_cases
+  elif want_oracle_schema == RECURRENCE_FULL_SCHEMA:
+    from recurrence_scenarios import ScenarioError, load_cases
+  else:
+    from rvv_kernel_scenarios import ScenarioError, load_cases
+
+  try:
+    cases = {c.name: c for c in load_cases(oracle_path)}
+  except (OSError, ScenarioError) as exc:
+    raise CosimInputError(f"invalid RVV oracle scenario: {exc}") from exc
+  root = _path(doc["package_root"])
+  names = list(cases) if full_suite else doc["cases"]
+  budget = doc["budget"]["max_cycles"] if full_suite else doc["max_cycles"]
+  if (
+    type(budget) is not int
+    or budget < 1
+    or not isinstance(names, list)
+    or not names
+    or not all(isinstance(n, str) for n in names)
+    or len(names) != len(set(names))
+  ):
+    raise CosimInputError("invalid or duplicate RVV cases, or invalid run budget")
+  if not set(names) <= cases.keys():
+    raise CosimInputError("unknown RVV case")
+
   if library is None:
     raise CosimInputError("pass --library with the native C2 oneTile build")
   if not library.is_file():
@@ -527,33 +654,6 @@ def run_plan(
     # attaches v2 trusted setups only (no VME policy/extension), so library capability does
     # not make the package a VME-class kernel.
     raise CosimInputError("library build receipt does not match the production C2 target")
-
-  oracle_dir = str(REPO_ROOT / "hardware/coral_nexus/verification/oracle")
-  if oracle_dir not in sys.path:
-    sys.path.insert(0, oracle_dir)
-  if want_oracle_schema == SOFTMAX_FULL_SCHEMA:
-    from softmax_norm_scenarios import ScenarioError, load_cases
-  else:
-    from rvv_kernel_scenarios import ScenarioError, load_cases
-
-  try:
-    cases = {c.name: c for c in load_cases(oracle_path)}
-  except (OSError, ScenarioError) as exc:
-    raise CosimInputError(f"invalid RVV oracle scenario: {exc}") from exc
-  root = _path(doc["package_root"])
-  names = list(cases) if full_suite else doc["cases"]
-  budget = doc["budget"]["max_cycles"] if full_suite else doc["max_cycles"]
-  if (
-    type(budget) is not int
-    or budget < 1
-    or not isinstance(names, list)
-    or not names
-    or not all(isinstance(n, str) for n in names)
-    or len(names) != len(set(names))
-  ):
-    raise CosimInputError("invalid or duplicate RVV cases, or invalid run budget")
-  if not set(names) <= cases.keys():
-    raise CosimInputError("unknown RVV case")
   manifest = {
     "target": target["name"],
     "rtl_tile_mask": mask,

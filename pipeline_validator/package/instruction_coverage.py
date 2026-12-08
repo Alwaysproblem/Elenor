@@ -40,6 +40,7 @@ _RULES = (
   ("vfadd.vv", 0xFE00707F, 0x02001057, _VEC),
   ("vfsub.vv", 0xFE00707F, 0x0A001057, _VEC),
   ("vfmul.vv", 0xFE00707F, 0x92001057, _VEC),
+  ("vfmacc.vv", 0xFE00707F, 0xB2001057, _VEC),
   ("vfdiv.vv", 0xFE00707F, 0x82001057, _VEC),
   ("vfmax.vv", 0xFE00707F, 0x1A001057, _VEC),
   ("vfncvtbf16.f.f.w", 0xFE0FF07F, 0x4A0E9057, _NARROW),
@@ -170,3 +171,241 @@ def audit_text(
   if helpers is not None:
     verify_helper_sequence(report, helpers)
   return int(report["instruction_count"])
+
+
+_GPR_WRITE_FORMS = frozenset({"lui", "addi", "add", "xor", "slli", "lhu", "vsetivli"})
+_MAX_STATIC_TRIP = 4096
+
+
+def audit_controlled_loops(
+  exec_text: bytes,
+  table: Mapping[str, Any],
+  *,
+  entry_offset: int = 0,
+  require_terminal: bool = False,
+) -> dict[str, Any]:
+  """T-56 static audit of controlled RV32 text: straight-line lifecycle + bounded backward loops.
+
+  Every instruction word in `exec_text` must pass `coverage_report` (full-segment whitelist).
+  Dynamic execution counts (`effective_forms`) are accumulated strictly over the reachable range
+  from `entry_offset` through the first `nexus.task.ret` terminator (inclusive), so unreachable
+  instructions before `e_entry` or after `nexus.task.ret` contribute zero dynamic executions.
+  Loop-unmodified GPR constants are soundly preserved across non-overlapping bounded loops.
+  """
+  coverage_report(exec_text, table)
+  by_id = {row["class_id"]: row for row in table["classes"]}
+  csr_names = by_id.get(HELPER_CLASS, {}).get("csr_names", ())
+  layout = json.loads(LAYOUT_PATH.read_text())
+  helpers = {x["address"]: x["name"] for x in layout["csr"] if x["name"] in csr_names}
+  words = [w for (w,) in struct.iter_unpack("<I", exec_text)]
+
+  if not words:
+    if entry_offset != 0 or require_terminal:
+      raise InstructionCoverageError("UNCONTROLLED_CONTROL_FLOW", "empty executable text")
+    return {
+      "loops": [],
+      "effective_forms": {},
+      "effective_instruction_count": 0,
+      "reachable_range": [0, 0],
+      "unreachable_words": 0,
+      "reachable_helper_sequence": [],
+    }
+  if require_terminal and entry_offset != 0:
+    raise InstructionCoverageError(
+      "ENTRY_MISMATCH",
+      f"rvv_frame entry_offset {entry_offset:#x} must be 0",
+    )
+  if entry_offset < 0 or entry_offset >= len(exec_text) or entry_offset % 4:
+    raise InstructionCoverageError(
+      "UNCONTROLLED_CONTROL_FLOW",
+      f"entry_offset {entry_offset:#x} outside 4-byte aligned text [0, {len(exec_text):#x})",
+    )
+  start_idx = entry_offset // 4
+  ret_idx: int | None = None
+  for i in range(start_idx, len(words)):
+    wi = words[i]
+    if wi & 0x7F == 0x73 and helpers.get(wi >> 20) == "nexus.task.ret":
+      ret_idx = i
+      break
+  if ret_idx is not None:
+    end_idx = ret_idx + 1
+  elif require_terminal:
+    raise InstructionCoverageError(
+      "UNCONTROLLED_CONTROL_FLOW",
+      f"no reachable nexus.task.ret from entry_offset {entry_offset:#x}",
+    )
+  else:
+    end_idx = len(words)
+
+  raw_loops: list[tuple[int, int, int]] = []
+  prev_branch_pc = -1
+  stop_pc = 4 * end_idx
+  for i, w in enumerate(words):
+    if w & 0x707F == 0x1063:
+      pc = 4 * i
+      rs1 = (w >> 15) & 31
+      rs2 = (w >> 20) & 31
+      delta = _branch_delta(w)
+      target = pc + delta
+      if rs2 != 0 or rs1 == 0 or delta >= 0 or target < 0 or target >= pc or target % 4:
+        raise InstructionCoverageError(
+          "UNCONTROLLED_CONTROL_FLOW",
+          f"{pc:#x}: branch must be backward `bne reg, x0, header` (rs1=x{rs1}, rs2=x{rs2}, delta={delta})",
+        )
+      if target <= prev_branch_pc:
+        raise InstructionCoverageError(
+          "UNCONTROLLED_CONTROL_FLOW",
+          f"{pc:#x}: overlapping/nested loop [{target:#x}, {pc:#x}] "
+          f"crosses prior branch {prev_branch_pc:#x}",
+        )
+      prev_branch_pc = pc
+      if start_idx <= i < end_idx:
+        if target < entry_offset:
+          raise InstructionCoverageError(
+            "UNCONTROLLED_CONTROL_FLOW",
+            f"{pc:#x}: loop target {target:#x} precedes entry_offset {entry_offset:#x}",
+          )
+        raw_loops.append((target, pc, rs1))
+      elif i >= end_idx and target < stop_pc:
+        raise InstructionCoverageError(
+          "UNCONTROLLED_CONTROL_FLOW",
+          f"{pc:#x}: unreachable tail branch target {target:#x} enters reachable prefix < {stop_pc:#x}",
+        )
+
+  header_to_loop = {target: (target, branch_pc, reg) for target, branch_pc, reg in raw_loops}
+  branch_to_loop = {branch_pc: (target, branch_pc, reg) for target, branch_pc, reg in raw_loops}
+  clobbered_by_header: dict[int, set[int]] = {}
+  for target, branch_pc, _loop_reg in raw_loops:
+    clobbered: set[int] = set()
+    for j in range(target // 4, branch_pc // 4 + 1):
+      wj = words[j]
+      if wj & 0x7F == 0x73:
+        continue
+      rd_j = (wj >> 7) & 31
+      if rd_j and decode_form(wj) in _GPR_WRITE_FORMS:
+        clobbered.add(rd_j)
+    clobbered_by_header[target] = clobbered
+
+  pre_header_const: dict[int, dict[int, int]] = {}
+  const: dict[int, int] = {0: 0}
+  for i in range(start_idx, end_idx):
+    w = words[i]
+    pc = 4 * i
+    if pc in header_to_loop:
+      pre_header_const[pc] = dict(const)
+      for reg_clob in clobbered_by_header[pc]:
+        const.pop(reg_clob, None)
+      const[0] = 0
+    if w & 0x7F == 0x73:
+      continue
+    form = decode_form(w)
+    if form == "bne":
+      loop_target = branch_to_loop[pc][0]
+      killed = clobbered_by_header[loop_target]
+      const = {0: 0, **{r: v for r, v in pre_header_const[loop_target].items() if r not in killed}}
+      continue
+    rd = (w >> 7) & 31
+    rs = (w >> 15) & 31
+    if rd and form in _GPR_WRITE_FORMS:
+      a = const.get(rs)
+      b = const.get((w >> 20) & 31)
+      val = None
+      if form == "lui":
+        val = w & 0xFFFFF000
+      elif form == "addi" and a is not None:
+        val = a + (((w >> 20) ^ 0x800) - 0x800)
+      elif form == "add" and a is not None and b is not None:
+        val = a + b
+      elif form == "slli" and a is not None:
+        val = a << ((w >> 20) & 31)
+      if val is None:
+        const.pop(rd, None)
+      else:
+        const[rd] = val & 0xFFFFFFFF
+
+  loops: list[dict[str, int]] = []
+  pc_mult = [0] * len(words)
+  for i in range(start_idx, end_idx):
+    pc_mult[i] = 1
+  for target, branch_pc, loop_reg in raw_loops:
+    init_u32 = pre_header_const.get(target, {}).get(loop_reg)
+    if init_u32 is None:
+      raise InstructionCoverageError(
+        "UNCONTROLLED_CONTROL_FLOW",
+        f"{branch_pc:#x}: loop counter x{loop_reg} has no statically known entry constant at {target:#x}",
+      )
+    trip = (init_u32 ^ 0x80000000) - 0x80000000
+    if not 1 <= trip <= _MAX_STATIC_TRIP:
+      raise InstructionCoverageError(
+        "UNCONTROLLED_CONTROL_FLOW",
+        f"{branch_pc:#x}: loop trip count {trip} at {target:#x} is outside [1, {_MAX_STATIC_TRIP}]",
+      )
+    dec_count = 0
+    for j in range(target // 4, branch_pc // 4):
+      wj = words[j]
+      pc_j = 4 * j
+      if wj & 0x7F == 0x73:
+        raise InstructionCoverageError(
+          "HELPER_IN_BRANCH",
+          f"{pc_j:#x}: lifecycle helper CSR inside loop [{target:#x}, {branch_pc:#x}] violates T-56",
+        )
+      form_j = decode_form(wj)
+      rd_j = (wj >> 7) & 31
+      if form_j in _GPR_WRITE_FORMS and rd_j == loop_reg:
+        rs1_j = (wj >> 15) & 31
+        imm_j = ((wj >> 20) ^ 0x800) - 0x800
+        if form_j == "addi" and rs1_j == loop_reg and imm_j == -1:
+          dec_count += 1
+        else:
+          raise InstructionCoverageError(
+            "UNCONTROLLED_CONTROL_FLOW",
+            f"{pc_j:#x}: loop counter x{loop_reg} clobbered by {form_j} "
+            f"inside [{target:#x}, {branch_pc:#x}]",
+          )
+    if dec_count != 1:
+      raise InstructionCoverageError(
+        "UNCONTROLLED_CONTROL_FLOW",
+        f"{branch_pc:#x}: loop counter x{loop_reg} decremented {dec_count} time(s) (expected 1)",
+      )
+    loops.append({"header_offset": target, "branch_offset": branch_pc, "trip_count": trip})
+    for j in range(target // 4, branch_pc // 4 + 1):
+      pc_mult[j] = trip
+
+  effective: Counter[str] = Counter()
+  reachable_helpers: list[dict[str, Any]] = []
+  for i in range(start_idx, end_idx):
+    w = words[i]
+    if w & 0x7F == 0x73 and (name := helpers.get(w >> 20)) is not None:
+      form = f"helper:{name}"
+      reachable_helpers.append({"offset": 4 * i, "csr": name, "operand": (w >> 15) & 31})
+    else:
+      decoded = decode_form(w)
+      assert decoded is not None
+      form = decoded
+    effective[form] += pc_mult[i]
+  return {
+    "loops": loops,
+    "effective_forms": dict(sorted(effective.items())),
+    "effective_instruction_count": sum(effective.values()),
+    "reachable_range": [4 * start_idx, 4 * end_idx],
+    "unreachable_words": len(words) - (end_idx - start_idx),
+    "reachable_helper_sequence": reachable_helpers,
+  }
+
+
+def verify_recurrence_fp_ops(loop_report: Mapping[str, Any], kernel: Mapping[str, Any]) -> None:
+  """Verify statically proven per-step FP ops on recurrence/scan kernels (rejects KV byte-copy)."""
+  rb = kernel.get("recurrence_bounds")
+  if not isinstance(rb, Mapping):
+    return
+  steps = int(kernel["ins"][0]["shape"][0])
+  eff = loop_report["effective_forms"]
+  for op_form, per_step in rb["fp_ops_per_step"].items():
+    want = steps * int(per_step)
+    got = int(eff.get(op_form, 0))
+    if got != want:
+      raise InstructionCoverageError(
+        "RECURRENCE_FP_COUNT_MISMATCH",
+        f"recurrence requires {want} dynamic {op_form} op(s) ({steps} steps * {per_step}/step), "
+        f"static loop audit found {got}",
+      )
