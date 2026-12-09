@@ -1,11 +1,11 @@
 # Coral Nexus CS1：按 commit 拆分的执行 guide
 
-> 版本：执行拆分 v1。**76 个计划 commit，覆盖原计划全部 42 个任务；当前均未实施、未创建 Git commit。**
+> 本指南保留原计划的卡片与关闭条件。当前排期见 [§7.1](#onetile-priority)；实际完成状态以卡片的提交与验证收据为准。
 > 用途：把本文件及一个 commit 卡交给实现模型，按明确依赖完成代码、验证与交接。架构范围仍以用户已批准的[总体设计](Coral_Nexus_Tile_Design.md)与[总计划](plan.md)为准；本 guide 只细化施工顺序、文件边界与 commit 退出条件。
 
 ## 1. 从哪里开始
 
-1. 读本文件 §2～§6；按 §7 选择**前置已合入且证据有效**的最小编号 commit。
+1. 读本文件 §2～§6；按 §7 选择**前置已合入且证据有效**的最小编号 commit。领用 G4/G5 卡片时，另按[当前排期](#onetile-priority)确认本次可做的子项。
 2. 打开对应阶段页的完整卡片，阅读它引用的包计划/设计段与实际源码。不能只复制 commit 标题就开始写代码。
 3. 单次执行一个卡片。既有 source/API 行号会变化，开工时用当前源码核对；未来路径不存在是待创建目标，不是可直接执行的命令。
 4. 按 §3 的提交规则完成实现、实际 smoke、回归、证据归档。未授权实际 Git commit 时只交验证通过的变更，状态为 `VERIFIED_NOT_COMMITTED`，不能声称已提交。
@@ -28,7 +28,7 @@ CN-G0～CN-G5 是本项目执行阶段，不等于根需求 §20 的 G0～G6。C
 
 ```text
 目标：执行 design/coral_nexus_tile/execution_guide.md 中的 Cxxx。
-先读：总指南 §2–§6、该卡完整正文、卡片指定的包计划/设计段。
+先读：总指南 §7.1 当前排期、§2–§6、该卡完整正文、卡片指定的包计划/设计段。
 基线：集成分支的具体 commit SHA；前置卡 SHA 与证据 manifest 已提供。
 范围：仅该卡列出的文件与同步调用方；共享文件由指定集成 owner 统一修改。
 步骤：核对当前 API/配置 → 实现完整行为 → 正负例 → 实际 smoke → 提交门。
@@ -192,6 +192,19 @@ G5 产品门与实施流程关闭分开：C074 必须检查届时已齐备的全
 - 已合入卡发现缺陷：在独立修复 commit 中复现→修正→验证，关联原 `Commit-Guide` ID和所有受影响依赖；不要为隐藏失败重写已发布历史。
 - 若一张卡必须再拆，只允许拆成同样可编译可验证的子单元：先更新本 guide 的 ID/依赖/覆盖记录，确保 downstream 不消费半成品。不能机械按行数拆接口 producer/consumer。
 - 回退底层卡须同时回退/迁移其消费者闭包；本计划不承诺有依赖的任意 commit 都可孤立 revert。
+
+<a id="onetile-priority"></a>
+
+### 7.1 G4/G5 当前排期：只暂停多 Tile 和 gather，Profile 继续
+
+本节仅适用于 **G4 和 G5**，不是暂停两个阶段。**G3 按原计划执行**，不改变其卡片、顺序、依赖或验收条件。G4/G5 其他工作仍按原前置推进；只有确实需要多 Tile 或 gather 的子项等待，最终 CS1 范围和验收门槛不变。
+
+- **继续：oneTile 修复、集成与回归。** `cs1_c2` 是同一 Tile 的两个 Context，不是两块 Tile；除本阶段的 gather 新功能外，单 Tile 的 C1/C2 工作不因本次排期暂停。
+- **继续：Profile 与 profiling。** [C058](execution/G4_system.md#c058) 中不依赖 indexed 页授权的 Profile 切换、范围维护、gate 唤醒与 hold-retire 在 oneTile 上先做；PMU、probe、trace、Perfetto 和单 Tile 性能分析也继续。只等待确实需要暂停功能的联合用例，不停整条 Profile 路线。
+- **暂停：多 Tile 的新增实现、集成和专属验证。** 不启动 [C065](execution/G4_system.md#c065) 的四 Tile top、跨 Tile 路由、mixed bring-up，以及依赖该宿主的 C066–C068 验收。oneTile 或 mixed 结果不能替代 `four_tile_rtl` 证据。
+- **暂停：gather 新功能，包括 oneTile 上的 gather。** [C055](execution/G4_system.md#c055) 与 [C056](execution/G4_system.md#c056) 的 gather 求址、数据通路、端到端场景和专属性能测量暂不领用。C056 将 gather/scatter 合卡，不能用 scatter 单项关闭整卡；独立于 gather 的既有搬运、scatter 与通用回归不因此停用。C057 中依赖 C056 的页授权联合验收仍待原前置。
+
+**恢复条件：**用户确认 oneTile 更新完成并明确恢复后，再启动四 Tile 工作；gather 单独确认恢复，不随四 Tile 自动解禁。恢复时按原卡补齐依赖和证据。排期暂停不是 `PASS`、`DONE` 或 `DEFERRED_NOT_APPLICABLE`；仅完成 oneTile 子项时，记录对应范围与待补项，不关闭依赖它们的整卡或最终门。
 
 ## 8. 原 42 个任务到 commit 的关闭映射
 

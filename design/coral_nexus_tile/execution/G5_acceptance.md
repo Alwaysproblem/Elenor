@@ -5,6 +5,7 @@
 阶段总原则：
 
 - 本阶段依赖 C068 的完整功能证据，实施重放、度量、复现与出口裁决。发现功能缺陷必须回归所属模块做独立修复并重跑受影响闭包；不能以“本阶段不修功能”为由带病验收。
+- **G5 只暂停多 Tile 和 gather 相关子项**，包括依赖四 Tile 的验证和 `gather_perf` / PERF-04 测量。oneTile 的 Profile 操作及 PMU/trace/Perfetto 采集与分析继续；其他工作仍按原前置推进，不用 oneTile 数据替代 C068 或最终性能门的证据。见[当前排期](../execution_guide.md#onetile-priority)。
 - 性能比较口径：P1/PN 用同一 `cs1_c2.yaml` target、同一 RTL hash，仅活跃 Context 数不同（P1=1，PN=多）；P0 用 `p0_coral.yaml` 原核，是**另一 RTL hash**，仅 full RetirementBuffer 配置对齐（enableVerification 全量），P0 结果单列比较，禁止表述为"P0 同 RTL"。PS 只登记 `not_run` 占位。
 - makespan ＝ 登记的测量起点事件到**最终承诺完成**的 cycle 跨度——终点含 Group 输出写回（out-store）与 root done 完成语义，不只最后一个 Task 的 end；起点/终点事件名在 C071 登记并供 C072 提取器消费。取 CS1_LOG 原始整数 cycle，**不是**各任务 duration 之和；两类定义级反例：重叠任务（duration 之和＞span）与带空隙的串行（之和＜span）。W7 旧计划 §11.2 的 "sum(start..end)" 表述已修正（见文末澄清）。
 - 重放等价口径：跨模型替换对拍（VER-21，`--rtl-tile-mask 0x0` 纯 Python vs `0xf` RTL）允许"仅偏序、周期可不等"；**同 RTL hash 重放不允许沿用该例外**——同 bundle seed/延迟/背压下逐条 cycle 必须相等（确定性 RTL），否则 FAIL（W7 旧计划 §11.1 的"周期不要求相等"仅指跨模型场景，见文末澄清）。

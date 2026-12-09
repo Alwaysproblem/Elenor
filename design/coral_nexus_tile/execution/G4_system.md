@@ -1,6 +1,8 @@
 # CN-G4 执行页：四 RTL Tile 完整 CS1（C055–C068）
 
 > 本页把 W4-04/05/06、W6-03/04/05、W5-04/05、W7-03/04/06、W1-05 落为 14 个可直接执行的 commit 卡。共享语义、命令约定（`H`/`V`/`C1`/`C2`/`P0`/`cn`/`EVIDENCE`）见总入口 `execution_guide.md`；卡片格式与依赖以共享合同为准。所有 `cn` 命令为未来命令，可用性以前置卡交付为准；本页不创建任何代码。**证据与交接约定**：每卡示例用 `: "${EVIDENCE:?按总入口设置本卡新attempt}"` 取由总入口分配的新 attempt 目录，重试用更大的 N，不覆写旧证据；每个 `cn` run 的 `--out` 目录产 **run 级 `manifest.json`**，多 run 汇总为 **`cs1_manifest.json`**（aggregate）；`cn gate` 只从自身 out 目录的 `inputs.json` 显式读前置 run manifest 路径＋hash＋检查类型。**卡片 DONE ≠ 原 Wn-xx DONE**：原任务 DONE 遵循 master 关闭表（全部对应 commit 合入＋端到端 acceptance）。
+>
+> **G4 不整体暂停。** 按[执行指南 §7.1](../execution_guide.md#onetile-priority)，C055/C056 的 gather 工作暂停，C057 的 indexed 联合验收等待 C056；C065–C068 中依赖四 Tile 的集成与验收暂缓。其余工作按原前置推进；C058 的 oneTile Profile 先行范围与整卡关闭条件分列如下。
 
 <a id="c055"></a>
 
@@ -8,6 +10,7 @@
 
 - **任务**：W4-04
 - **前置**：C020, C032
+- **排期**：为 gather 新增的 indexed 求址与 mask 工作暂停，不因前置齐备而自动启动。
 - **建议 commit**：`feat(coral-w4): indexed segment resolver RTL with per-element mask semantics`
 - **输入/先读**：`../implementation/W4_Memory_Subsystem_Plan.md` §5.4（W4-04 机械步骤 1/2、不变量）；W4 设计 §3.2/§5.2；Python 参考语义 `pipeline_validator/memory/address_provider.py:20-73`（GAT-11 公式）、`pipeline_validator/engines.py:751-960`（segment 切分/错误码/bypass_forbidden）；`PROTOCOL_FREEZE.json`（C020 封印 hash）中 `w4_memory.contract.yaml` 的 descriptor 字段。
 - **修改边界**：H。新增 `hardware/coral_nexus/rtl/memory/segment_resolver.sv`＋`rtl/memory/tb/segment_resolver_tb.sv`（Verilator tb，含 mask 注入例）；在本卡的 w4 unit suite 注册表（C019 runner 入口）注册 tb case。不改 `lsu_mslot.sv`/`mfe_top.sv`（C031/C032/C056 owner）；Python 侧只读参考，不改 `address_provider.py`。
@@ -32,6 +35,7 @@
 
 - **任务**：W4-04
 - **前置**：C055, C032, C040
+- **排期**：gather 实现与配套场景暂停；保留原 gather/scatter 联合验收，不将整卡标为完成。
 - **建议 commit**：`feat(coral-w4): MFE gather/scatter FSM with real bytes, bounded windows and ordered scatter`
 - **输入/先读**：`../implementation/W4_Memory_Subsystem_Plan.md` §5.4（步骤 4/5、不变量、U4-a）；`engines.py:1483-1591/1677-1742`（`_tick_gather`/`_tick_scatter` 逐态）、`engines.py:781-811`（first-fault 锁存/bypass_forbidden）、`cache.py:36-45`（`CacheLineIdentity`）；C032 交付的 `mfe_top.sv` 直搬腿与逐事务结算；语料 `examples/workloads/indexed_gather_scatter.mlir`（`test_tile_indexed.py:28` FIXTURE）。
 - **修改边界**：H。扩展 `hardware/coral_nexus/rtl/memory/mfe_top.sv`（gather/scatter FSM）＋`rtl/memory/tb/mfe_gather_scatter_tb.sv`；w4 suite 注册 case。真实外侧腿经 C023/C024 `MemoryService`，不新写外部服务。V 不改。
@@ -77,6 +81,8 @@
 
 - **任务**：W4-05
 - **前置**：C030, C032, C036, C057
+- **oneTile Profile 先行范围**：以上前置用于整卡关闭。C030/C032/C036 的真实端点就绪即可推进不涉及 indexed 页授权的 12/9 步协议、范围 gate、唤醒和 hold-retire；oneTile 联调使用 C040 真实宿主。用非 indexed 流量验证范围内阻塞、范围外继续、脏行 clean 完成后才 ACK；不等待 gather 或四 Tile。
+- **仍待联合验收**：涉及 C057 的页授权引用、撤销与 clean/MSHR 联动须等真实授权路径；不得以直搬通过或假 grant 代替。先行结果只记 C058 的 oneTile 子项，不据此关闭 C058/W4-05 或满足下游整卡前置。
 - **建议 commit**：`feat(coral-w4): profile member 12/9-step FSM, range maintenance and hold-retire ledger`
 - **输入/先读**：`../implementation/W4_Memory_Subsystem_Plan.md` §5.5（步骤 1–5、U5-a..d）；`profiles.py:22-46`（`PROFILE_STEPS`/`MAINTENANCE_STEPS` 次序）；`profile_controller.py:473-491/1013-1043/1306-1358`（静止判定/range gate/维护 clean）；`arena.py:961-1022`；C030 bank/cache/MSHR 计数端口、C036 gate 事件唤醒。
 - **修改边界**：H＋V。H：新增 `rtl/memory/profile_member.sv`、扩展 `rtl/memory/arena_ledger.sv`（hold-retire）＋tb。V：**只改** `pipeline_validator/memory/profile_controller.py`（gate_open 事件驱动 retry 替代每 tick 轮询；member ack 收 `RTL_TILE_READY`；补 `range_issue_blocked` 真实消费点：范围 gate 期间重叠请求阻塞、非重叠继续）。**禁止在 `arena.py`/`tile.py` 建第二可执行 hold 账本**：hold/retire 的 Python 侧只读镜像归 W1 cosim ledger（仅由真实边界消息更新、不回驱 RTL）；`arena.py` 的 L2 Arena 语义不改。新 `tests/test_w4_hold_retire.py`（断言走 W1 只读 ledger 快照与 ProfileController 状态）。
@@ -235,6 +241,8 @@
 <a id="c065"></a>
 
 ## C065 — 四 RTL Tile 集成与 mixed 调试隔离
+
+**排期：暂停。** 本卡及 C066–C068 的四 Tile 证据在用户确认恢复后按下列原条件执行；不阻塞 oneTile 的 Profile 操作、测量和回归。
 
 - **任务**：W1-05
 - **前置**：C064

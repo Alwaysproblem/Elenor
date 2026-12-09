@@ -1,0 +1,27 @@
+# C051 修复复审：attempt-002
+
+**结论：接受当前四个封印内核向 C052/C053 交接。** [初审](C051_completion_review.md)的六项意见按原验收条件均已关闭，包括两个 P1：错标变体现在被明确拒绝；不可达浮点指令不再计入静态总数，运行时也开始按实际输出步检查。这个结论适用于 `e3a0aac` 上的当前工作树和 [attempt-002 收据](../out/coral_nexus/C051/attempt-002/acceptance/receipt.json)，不等于所有外部 ELF 的生命周期都已得到证明。
+
+## 原意见逐项裁决
+
+| 原项与评级                           | 复审 | 依据                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------ | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1 · P1 错标 full/tail               | 关闭 | [场景身份校验](../hardware/coral_nexus/verification/oracle/recurrence_scenarios.py#L913)从 family/variant 确定规范名称，并核对 kernel 和包目录。上轮“名为 tail、内容为 full”的用例这次在检查库前得到 `BAD_CASE_IDENTITY`，没有 `run_end.json` 或成功 manifest。                                                                                                                                                                                                   |
+| R2 · P1 不可达 FP / 总数冒充逐步计数 | 关闭 | [静态计数](../pipeline_validator/package/instruction_coverage.py#L368)只覆盖入口至首个 `TASK_RET`；白名单仍检查全段。构建默认入口偏移为零有[前置校验](../hardware/coral_nexus/scripts/lib/scalar_kernel_build.py#L793)，Loader 则从 ELF 计算偏移。[退休流检查](../pipeline_validator/cosim/native_rvv.py#L98)按每次输出 store 切步，能拒绝总数相同但相邻步为 `[0,2]` 的分布和末次 store 后的 FP 操作。正式四例 48/48 步通过。此项只证明次数，不单独证明数值正确。 |
+| R3 · P2 合法双循环误拒               | 关闭 | [循环出口](../pipeline_validator/package/instruction_coverage.py#L296)只保留入口已知且未被循环体改写的寄存器。提前初始化与就地初始化均证明次数 `[2,3]`，循环内改写下一计数器的反例仍拒绝。                                                                                                                                                                                                                                                                        |
+| R4 · P2 错配测试因缺库而假绿         | 关闭 | [四组错配与正对照](../pipeline_validator/tests/test_w5_recurrence.py#L907)检查实际/期望 schema、wrapper 名和错误原因；只有正确配对的无库对照到达 `pass --library`。不再只是比较同一个退出码。                                                                                                                                                                                                                                                                     |
+| R5 · P3 固定向量特征误作通用要求     | 关闭 | [通用数学检查](../hardware/coral_nexus/verification/oracle/recurrence_scenarios.py#L629)使用域和前向误差界；规范样本的额外断言按[实际输入值](../hardware/coral_nexus/verification/oracle/recurrence_scenarios.py#L660)识别。`α=0` 且 `Y=X`、以及 `257/256` 正确收窄为 `1` 两个对照均通过；规范 scan 仍检查零误差。                                                                                                                                                |
+| R6 · P3 真实 ELF 负例不可复核        | 关闭 | [负例收据](../out/coral_nexus/C051/attempt-002/negatives/negative_receipt.json)含源、编译链接命令、ELF 摘要和两个审计端的拒绝码。本次实际重建两个负例，均与归档 ELF **逐字节一致**。构建器与 Loader 的 `verify_rvv_coverage` 对同一 ELF 分别以 `RECURRENCE_FP_COUNT_MISMATCH` 拒绝；不是拿合成 ELF 代替真实产物。[重建比对](../out/coral_nexus/C051/re-review-xFEHmH/negative-rebuild.log)                                                                        |
+
+## 剩余意见（不重开原 P1）
+
+**N1 · P2：Loader 的 FP 计数与生命周期 helper 的顺序检查使用不同的范围。** [Loader](../pipeline_validator/package/seal.py#L592)对整个可执行段生成 `helper_sequence`，再单独对可达范围做 FP 审计；[helper 比较](../pipeline_validator/package/instruction_coverage.py#L159)只取 CSR 与操作数，没有使用指令偏移。对非零入口偏移的 ELF，“声明的 helper 在文件中按顺序出现”不能证明“从入口开始实际经过该顺序”。这是静态审查结论，不是已观测到正式包漏执行。当前 builder 强制入口等于段首，且本次核对[八个发布 ELF 的偏移均为零](../out/coral_nexus/C051/re-review-xFEHmH/check-entry.log)。建议在把 Loader 用于独立来源的映像前，统一对可达 helper 及其操作数来源做检查；若非零偏移不在支持范围，更简单的是在 Loader 与 builder 一致地拒绝它。
+
+**N2 · P3：逐步计数给不使用该检查的 RVV 用例也分配了完整指令列表。** [收集位置](../pipeline_validator/cosim/native_rvv.py#L377)为每条已解码的退休指令追加字符串，而[消费位置](../pipeline_validator/cosim/native_rvv.py#L473)仅在 `recurrence_bounds` 存在时使用它。对 C049/C050 这是随退休数增长的无用存储。建议只对 recurrence/scan 收集声明的 FP 类和 store，或在原遍历中按步计数。未测得性能回退，不作为交接门槛。
+
+## 独立验证
+
+- [C051 定向 pytest](../out/coral_nexus/C051/re-review-xFEHmH/pytest.log)：**23 passed，无跳过**；[改动文件 mypy](../out/coral_nexus/C051/re-review-xFEHmH/mypy.log) 通过。
+- [四例 oneTile 重放](../out/coral_nexus/C051/re-review-xFEHmH/rtl-summary.log)：624 字节，48 个输出步；四份输出、退休流和报告分别与 `attempt-002` 逐字节相同。输出和退休流亦与上次独立复审相同，可复用[相同退休流的轨迹和反汇编](../out/coral_nexus/C051/reviewer-duA015/derived/)。
+- 公共 RVV 驱动另抽跑 [C049 `packing_tail`](../out/coral_nexus/C051/re-review-xFEHmH/rvv/packing_tail/report.json) 和 [C050 `norm_tail`](../out/coral_nexus/C051/re-review-xFEHmH/softmax/norm_tail/report.json)，均 PASS，输出与原同库基线相同。未把这两例算作全量跨卡重跑。
+- [归档核对](../out/coral_nexus/C051/re-review-xFEHmH/receipt-check.log)：`attempt-002` 的收据与归档 SHA-256 符合任务记录；60 个槽的 ELF 和 `package.json` 与 `attempt-001` 一致。G1 PASS、W5 374 passed 为 `attempt-002` 已有结果；未重跑整套 G1/W5，也未把上一次 contracts/W7 计为本次结果。

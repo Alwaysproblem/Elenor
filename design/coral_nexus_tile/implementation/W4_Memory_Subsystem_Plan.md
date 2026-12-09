@@ -271,6 +271,7 @@ W1 权威接口对齐（按 PlanW1 计划）：协议冻结产物由 W1-01 单�
 ### 5.5 W4-05 Profile 12/9 步/维护/hold-retire/gate 双唤醒
 
 - **优先级**：P0（CN-G3/G4 关口）。**硬前置**：W4-02（bank/cache/MSHR 计数端口）；W4-03（真在途）；W4-04（真外写）。**并行窗口**：与 W3-05、W5-05 并行。
+- **G4 排期**：按 [C058](../execution/G4_system.md#c058) 使用真实直搬和本地计数端口推进 oneTile Profile，不等待 gather 或四 Tile。依赖 indexed 页授权的联合验证仍待原前置；先行工作不关闭整卡。
 - **输入**：W4 设计 §3.5/§3.6/§3.7、§4.7；`profile_controller.py:473-491/551-594/607-752/1013-1043/1306-1358/1385-1419`；`cache.py:441-519`；`arena.py:961-1022`。
 - **产物**：`profile_member.sv`、`arena_ledger.sv` 扩展（hold-retire）＋tb；`profile_controller.py`（gate_open 事件发出/事件驱动 retry，非 tick 轮询）＋`tile.py` L1ArenaManager Python 镜像＋`test_w4_hold_retire.py` 既有/新例。
 - **C029 边界**：仅实现下面第 3 步的本地 hold-retire 链及其 Python 参考回归；不新增 Python L1 执行账本，不将 Profile FSM、范围维护或 gate 双唤醒计为已完成。

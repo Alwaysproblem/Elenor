@@ -546,6 +546,7 @@ The document review in `review/ELENOR_Document_Review.md` identified:
 - **`.prettierrc` / `.prettierignore`** — formatter for Markdown/JSON/YAML + byte-pinned artifact exclusions.
 - **`pytest.ini`** — `addopts = -n auto` (parallel test execution).
 - **`.omp/skills/ai-chips/SKILL.md`** — a _persona prompt_ (compiler/RTL/chip/architecture expert) for how to answer hardware-design questions, not a procedural workflow.
+- **`.omp/skills/**/SKILL.md`** — a _persona prompt_ (compiler/RTL/chip/architecture expert) for how to answer hardware-design questions, not a procedural workflow.
 
 ## rules
 
