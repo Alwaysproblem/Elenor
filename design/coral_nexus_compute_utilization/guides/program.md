@@ -1,0 +1,23 @@
+# 逻辑 ABI v0：程序、Frame 和受检搬运
+
+面向 kernel 作者、包构建器/独立 Loader、W1 可信启动和 W2/W4。以下动作名用于设计、实现测试和反汇编对照，不是已分配的 CSR、RISC-V 助记符或当前 YAML 语法。字段身份见[数据模型](../data-model.md)。
+
+| 请求/边界                                                          | 必备输入                                                                                                                                     | 成功可观察结果；失败/等待                                                                                                                                                                |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SEAL/LOAD(cu_frame)`                                              | 实际 compiled control plane、两槽的实际 ELF/链接布局、entry、支持的指令/分支、Frame 总界与 L2 能力、phase/chain/事件预算、目标及数值 profile | 构建与 Loader 分别复算静态资源和控制流；以目标侧能力交叉核对。policy/range digest 绑定 program identity/slot；未知字段版本、重封坏图、超界、无合法进展证明均拒绝，不能发布可执行 release |
+| `ENTER`                                                            | Task 接纳、程序槽 ready、同代 policy/range、Frame window 和 MFE binding 就绪                                                                 | 初始化本 Task 的 PC 与 Frame 基址；**不等 mover 把输入填好**。缺任一信任前提则不启动。旧 `vme_frame` 仍等 mover，旧 `rvv_frame` 仍走其声明的 helper                                      |
+| `MOVE(direction, binding, l2_offset, frame_offset, length, token)` | 两端相对范围、owner、权限、有效 Frame 预算，token 槽已预留；可用预封印静态索引或有界运行时参数                                               | 只有 descriptor 被唯一 MFE 接受才记一次 inflight；无 credit 时请求稳定且 PC/序号不重复前进。对旧未解析别名等候；越界/错代/错向不产生数据面副作用                                         |
+| `WAIT(token)` / `PHASE`                                            | token 完整身份；等的是已受理且能自主完成的 producer                                                                                          | 已到达事件立即满足；检查并挂起原子化；只阻塞调用 Context。局部输入半区 token ≠ 整 Task `INPUT_RELEASED`；最终 Y 的远端写完成才允许 `OUTPUT_READY`                                        |
+| `END_CHAIN` / `TASK_RET`                                           | 前者关闭特定矩阵链，后者提交 Task 停止发令的意图                                                                                             | END 后同一 Frame 可运行普通 RVV 后处理；仍不可操作已经关闭的 AM。区分 STOP 指令退休、最终 Y 可见与 Task `RETIRE_READY`；STOP 本身不能发布成功或免除已接受的义务                          |
+
+**区间裁决**：用无溢出的比较（例如先 `offset ≤ limit`，再 `length ≤ limit-offset`）同时检查两端、方向与对齐。负长度/地址截断拒绝；零长度若所选 wire/class 不支持则在构建或提交边界显式拒绝，不发请求也不假报完成。动态 Frame 子区可以用于 scratch/原地变换，绝不等价于动态申请公共 L1。先取快照再按真实 accept 消费；多 Context 相邻配置写不得改已受理事务。区间身份基于实际 backing/Frame 及 generation，而非逻辑 buffer 名；两个不同名字指向同一字节不能逃过互锁。
+
+**参数如何交付**：静态动作以封印表的索引选择能力；动态动作采用同一能力索引加每 Context 的受保护参数记录 `{l2_offset, frame_offset, length, token}`。UCE 按序准备记录，submit 将能力、参数和 owner 一起快照；若下游未 ready，则保持快照不动；只在握手时生成 txn 和引用。一条部分准备的记录不能被别的 Context 看到；redirect/cancel 丢弃未接受记录但不得丢弃已接受事务。具体字段载体需 T002 核对真实编码空间后批准，不能用旧立即数假装已传完整地址。
+
+**同一 Context 怎样指定两条链**：在受信程序元数据中封印逻辑动作表：`逻辑执行槽、链名、输入组、输出 bank 的逻辑选择、可用 PC 区间、允许的 mode 与步骤种类`。新程序选择动作表项，不得写物理实例号；解码在对应动态指令被接受时锁存选择和配置快照，归属随 uop/子操作传到 feeder、PE、drain 和返回。不能在回包时重读 Context 的“当前槽”。重复执行同一个 PC 的有界循环，用动态 op_seq 和链 incarnation 区分。若先前动作尚未消费，不得覆盖其待用声明；FULL、park、redirect 均不能把 FIRST/FINAL 提前消费。软件可在下一条独立动作中选择另一逻辑槽；不是让 UCE 单拍发射三条指令。
+
+**局部顺序**：两读可并行；任一写与未完成的重叠读/写冲突。未知范围视为可能重叠，直到解析；不能用该 Context 的区间 guard 掩盖同一受授权 backing 的跨 owner 危险，跨 Task 共享仍须满足原有声明/独占写约束。新支持的无冲突路径只修改新类；旧 helper 的 backend/vector drain 保留。域内错代返回只结清旧义务，不写新 Frame。
+
+**ELF 可编程性**：在入口可达 CFG 内按 opcode/operand、受控区间、允许目的区、真实 writer/await 和有界后跳证明；不以算子名称为 allow-list。每个退出路径都必须结清声明的链/phase；分支合流不能把仅一条前驱产生的 token 当成必定可用。循环以静态界和不变量或等价展开证明；不能证明的栈/间接跳转不接纳。相同机制至少封印 matmul→ReLU 和非内置仿射程序，二者均使用正式包，禁止 runner 代搬、预填或补算。
+
+**兼容测试**：旧 release + 旧目标仍按旧合同运行；新包给旧库、旧 policy 给新包、slot A 的表配 slot B 的 text、以 mover 和 helper 双提交同一 move、篡改 byte_count 后重算包哈希，都不得通过。动作数、拒绝原因、外部写零副作用与实际输出 bytes 是验收，不以“报过错”替代。
