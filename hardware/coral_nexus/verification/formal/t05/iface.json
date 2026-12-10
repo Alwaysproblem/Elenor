@@ -1,0 +1,184 @@
+{
+  "module": "Arbiter6_OwnedRegfileWriteDataIO",
+  "timebase": "fullCycle",
+  "inputs": [
+    {
+      "name": "io_in_0_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_1_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_2_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_3_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_4_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_5_valid",
+      "width": 1
+    },
+    {
+      "name": "io_in_0_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_0_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_0_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_in_1_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_in_1_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_1_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_1_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_in_1_bits_owner_owner_op_seq",
+      "width": 32
+    },
+    {
+      "name": "io_in_2_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_in_2_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_2_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_2_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_in_2_bits_owner_owner_op_seq",
+      "width": 32
+    },
+    {
+      "name": "io_in_3_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_in_3_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_3_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_3_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_in_3_bits_owner_owner_op_seq",
+      "width": 32
+    },
+    {
+      "name": "io_in_4_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_in_4_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_4_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_4_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_in_4_bits_owner_owner_op_seq",
+      "width": 32
+    },
+    {
+      "name": "io_in_5_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_in_5_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_in_5_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_in_5_bits_owner_ctx_generation",
+      "width": 16
+    }
+  ],
+  "outputs": [
+    {
+      "name": "io_in_1_ready",
+      "width": 1
+    },
+    {
+      "name": "io_in_2_ready",
+      "width": 1
+    },
+    {
+      "name": "io_in_3_ready",
+      "width": 1
+    },
+    {
+      "name": "io_in_4_ready",
+      "width": 1
+    },
+    {
+      "name": "io_in_5_ready",
+      "width": 1
+    },
+    {
+      "name": "io_out_valid",
+      "width": 1
+    },
+    {
+      "name": "io_out_bits_addr",
+      "width": 5
+    },
+    {
+      "name": "io_out_bits_data",
+      "width": 32
+    },
+    {
+      "name": "io_out_bits_owner_ctx_slot",
+      "width": 1
+    },
+    {
+      "name": "io_out_bits_owner_ctx_generation",
+      "width": 16
+    },
+    {
+      "name": "io_out_bits_owner_owner_op_seq",
+      "width": 32
+    }
+  ]
+}

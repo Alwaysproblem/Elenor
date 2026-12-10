@@ -1,0 +1,10 @@
+C054/T05 necessary component only: native C2 SCore.Arbiter6_OwnedRegfileWriteDataIO.
+Priority is launch A0, MLU, DVU, native RVV scalar result, FP scalar result, debug.
+For arbitrary physical input values, valid is the disjunction of the six requests.
+Each exposed ready is the absence of any higher-priority valid request. Address,
+data, Context slot, generation and owner sequence all select the same winner.
+Idle payload selects input 5. Launch address is x10; launch and debug sequence
+are zero. All physical outputs are compared, including idle payload. There is
+no clock, storage, reset assumption, fairness assumption, or bounded horizon.
+This proves routing only. It assumes neither that an upstream tag is correct
+nor that any pending instruction will eventually write back or retire.

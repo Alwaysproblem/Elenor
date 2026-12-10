@@ -1233,7 +1233,15 @@ def _parse_int(val: Any) -> int:
 
 
 def _check_numeric_vme_rvv(
-  t_id: str, rdir: Path, inp: dict[str, Any], *, run_id: str, scenario_id: str, phase: str, t_scope: str
+  t_id: str,
+  rdir: Path,
+  inp: dict[str, Any],
+  *,
+  run_id: str,
+  scenario_id: str,
+  phase: str,
+  t_scope: str,
+  oracle_ref_path: Path,
 ) -> dict[str, Any]:
   """Evaluate C047 VME/RVV/VLE/region numeric cases purely from sealed integer models."""
   dut_out_path = rdir / "dut_output.json"
@@ -1547,7 +1555,6 @@ def _check_numeric_vme_rvv(
     "cases": oracle_cases,
     "kd01_diagnostics": kd01_diagnostics,
   }
-  oracle_ref_path = rdir / "oracle_reference.json"
   oracle_bytes = canonical_json(oracle_out).encode()
   oracle_ref_path.write_bytes(oracle_bytes)
 
@@ -1590,10 +1597,15 @@ def _check_numeric_vme_rvv(
 
 
 def check(
-  t_id: str, run_dir: Path | str, *, capability_doc: dict[str, Any] | None = None
+  t_id: str,
+  run_dir: Path | str,
+  *,
+  capability_doc: dict[str, Any] | None = None,
+  reference_dir: Path | None = None,
 ) -> dict[str, Any]:
   """C4 / C041 / C047 entry point `oracle.check(t_id, run_dir) -> verdict` (`cn_verdict/1` schema)."""
   rdir = Path(run_dir)
+  oracle_ref_path = (reference_dir if reference_dir is not None else rdir) / "oracle_reference.json"
   cap = capability_doc or json.loads(CAPABILITY_PATH.read_text())
   classes_by_id = {c["class_id"]: c for c in cap.get("classes") or []}
 
@@ -1662,7 +1674,14 @@ def check(
 
   if inp.get("mode") == "numeric_vme_rvv" or "numeric_cases" in inp:
     return _check_numeric_vme_rvv(
-      t_id, rdir, inp, run_id=run_id, scenario_id=scenario_id, phase=phase, t_scope=t_scope
+      t_id,
+      rdir,
+      inp,
+      run_id=run_id,
+      scenario_id=scenario_id,
+      phase=phase,
+      t_scope=t_scope,
+      oracle_ref_path=oracle_ref_path,
     )
 
   if not dut_path.is_file():
@@ -1716,7 +1735,6 @@ def check(
     combined_mem.update(trace["memory_bytes"])
 
   oracle_out = {"retire_stream": combined_retire, "memory_bytes": combined_mem}
-  oracle_ref_path = rdir / "oracle_reference.json"
   oracle_bytes = canonical_json(oracle_out).encode()
   oracle_ref_path.write_bytes(oracle_bytes)
 

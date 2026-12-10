@@ -62,6 +62,11 @@ case "$STAGE" in
     exec conda run --no-capture-output -n elenor-validator python \
       "$H/verification/g2_native_gate.py" "${args[@]}"
     ;;
+  G3)
+    args=(--out "$OUT")
+    [ -z "$EVIDENCE_INDEX" ] || args+=(--evidence-index "$EVIDENCE_INDEX")
+    exec bash "$here/gate_g3.sh" "${args[@]}"
+    ;;
   *)
     echo "error: gate stage '$STAGE' not implemented yet" >&2; exit 4
     ;;

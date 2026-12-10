@@ -44,16 +44,6 @@ def _resolve_path(raw: str, manifest_dir: Path) -> Path:
   return REPO / p
 
 
-def check_run_dir(
-  t_id: str,
-  run_dir: Path | str,
-  *,
-  capability_doc: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-  """Run C4 numeric/bitwise verification on one run directory via `oracle_main.check`."""
-  return om.check(t_id, Path(run_dir), capability_doc=capability_doc)
-
-
 def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str, Any]:
   """Verify a manifest's evidence files (existence + SHA-256) and execute all C4 numeric runs.
 
@@ -102,7 +92,7 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
 
   c4_results: list[dict[str, Any]] = []
   c4_entries = list(manifest.get("c4_numeric") or manifest.get("numeric_runs") or [])
-  for item in c4_entries:
+  for index, item in enumerate(c4_entries):
     t_id = str(item.get("t_id", "T-29"))
     rdir = _resolve_path(str(item["run_dir"]), mdir)
     if not rdir.is_dir():
@@ -133,7 +123,10 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
       continue
 
     try:
-      verdict = check_run_dir(t_id, rdir)
+      reference_dir = (out / "c4" / str(index)).resolve()
+      reference_dir.mkdir(parents=True, exist_ok=True)
+      verdict = om.check(t_id, rdir, reference_dir=reference_dir)
+      verdict["source_run_dir"] = str(rdir)
     except om.OracleError as exc:
       verified = False
       c4_results.append(

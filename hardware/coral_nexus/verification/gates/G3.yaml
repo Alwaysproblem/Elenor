@@ -1,0 +1,19 @@
+schema: cn_gate_config/v1
+stage: G3
+# The evaluator holds the same required set in code (verification/gates/g3_gate.py REQUIRED_G3_CHECKS)
+# and refuses a drifted spec: this file is the readable manifest, not the authority.
+required_checks:
+  - gate.spec # G3.yaml spec matches REQUIRED_G3_CHECKS and exit_codes
+  - inputs.manifest # explicit inputs.json (cn_g3_inputs/v1) re-hashed with all 40 run manifests
+  - c4.verify_rerun # live re-hash and re-run of c4_numeric.verify_manifest (C1-C4 + G3)
+  - engine.authenticity_and_precision # real RTL VME/RVV execution, BF16/FP32 ROD profile, no FP16/ULP/impersonation
+  - family.completeness # all 15 C052 compute families x [full, tail] + scalar_ctl_v1 PASS and ELF-matched
+  - t_rows.mandatory_and_not_empty # cn_verdict/1 G3 mandatory T-rows non-empty PASS + explicit CS2 deferrals
+  - window.c6_integrity # C6 window completeness across all 40 runs (no behavioral replay claimed; C069 deferred)
+  - kd.adjudication # strict KD-01..KD-04 registry from known_oracle_deviation.md with zero silent deviations
+  - mutations.paired_proof # final gate requires baseline-bound live G3 proof with each expected failure
+exit_codes:
+  0: all G3 mandatory checks, C052 compute families, C4/G3 live re-verification, C6 window integrity, KD adjudication, and paired mutation proofs verified
+  1: semantic, numeric, precision/FP16, engine-impersonation, family-completeness, policy, spec, or mutation check failed
+  2: required capability, oracle (oracle_kind == NONE), or run explicitly BLOCKED (never promoted to PASS)
+  3: missing inputs.json, missing or dangling evidence, SHA-256 hash mismatch, incomplete.json, or C6 NOT_FULLY_REPLAYABLE truncated window
