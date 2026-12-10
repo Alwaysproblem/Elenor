@@ -1,0 +1,9 @@
+schema: cn_vme_dual_onetile/v1
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_matmul_dual.yaml
+package_root: out/coral_nexus/C053/attempt-002/packages
+case: matmul_kblock
+modes:
+  - ctx1
+  - ctx0
+  - dual
+max_cycles: 40000

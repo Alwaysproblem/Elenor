@@ -15,4 +15,7 @@ done
 [ -n "$MANIFEST" ] || { echo "error: verify requires --manifest" >&2; exit 2; }
 if [ -f "$ROOT/$MANIFEST" ]; then MANIFEST_ABS="$ROOT/$MANIFEST"; else MANIFEST_ABS="$MANIFEST"; fi
 mkdir -p "$OUT"
+if command -v conda >/dev/null 2>&1 && ! python3 -c "import xdsl" >/dev/null 2>&1; then
+  exec conda run --no-capture-output -n elenor-validator python "$H/verification/checkers/c4_numeric.py" --manifest "$MANIFEST_ABS" --out "$OUT"
+fi
 exec python3 "$H/verification/checkers/c4_numeric.py" --manifest "$MANIFEST_ABS" --out "$OUT"

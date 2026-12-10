@@ -210,6 +210,11 @@ module vme_native_engine
   output logic [CONTEXT_COUNT-1:0][2:0]     lease_phase_o,
   output logic [CONTEXT_COUNT-1:0]          lease_fault_valid_o,
   output logic [CONTEXT_COUNT-1:0][4:0]     lease_fault_code_o,
+  output logic [CONTEXT_COUNT-1:0]          df_fault_pulse_o,
+  output logic [CONTEXT_COUNT-1:0]          df_failed_o,
+  output logic [CONTEXT_COUNT-1:0][5:0]     df_fault_code_o,
+  output logic [CONTEXT_COUNT-1:0][3:0]     df_fault_group_o,
+  output logic [CONTEXT_COUNT-1:0][31:0]    df_fault_op_seq_o,
   output logic [CONTEXT_COUNT-1:0]          region_busy_o,
   output logic [CONTEXT_COUNT-1:0]          region_ended_o,
   output logic [CONTEXT_COUNT-1:0]          obligations_closed_o,
@@ -663,9 +668,51 @@ module vme_native_engine
     .ack_side_o(alloc_ack_side_o), .reject_side_o(alloc_reject_side_o)
   );
 
+  // Align df_fault_pulse_o and rejecting op_seq to the registered cycle where
+  // vme_decl_front's fault_code_q and fault_group_q are valid (T+1 after the
+  // combinational df_fault_pulse / mode_reject_w beat).
+  logic [CONTEXT_COUNT-1:0]        df_fault_pulse_q;
+  logic [CONTEXT_COUNT-1:0][31:0]  df_fault_op_seq_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      df_fault_pulse_q  <= '0;
+      df_fault_op_seq_q <= '0;
+    end else begin
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (ctx_reset_i[c]) begin
+          df_fault_pulse_q[c]  <= 1'b0;
+          df_fault_op_seq_q[c] <= 32'd0;
+        end else begin
+          df_fault_pulse_q[c] <= df_fault_pulse[c];
+          if (df_fault_pulse[c]) begin
+            automatic logic found_seq;
+            automatic logic [31:0] rej_seq;
+            found_seq = 1'b0;
+            rej_seq   = 32'd0;
+            for (int i = 0; i < N; i++) begin
+              if (!found_seq && mc_inst_valid_i[i] && mode_reject_w[i] &&
+                  (32'(mc_ctx_i[i]) == c)) begin
+                found_seq = 1'b1;
+                rej_seq   = settle_tag_i[i][44:13];
+              end
+            end
+            df_fault_op_seq_q[c] <= rej_seq;
+          end
+        end
+      end
+    end
+  end
+  assign df_fault_pulse_o  = df_fault_pulse_q;
+  assign df_failed_o       = df_failed | df_fault_pulse;
+  assign df_fault_code_o   = df_fault_code;
+  assign df_fault_group_o  = df_fault_group;
+  assign df_fault_op_seq_o = df_fault_op_seq_q;
+
   // slot_policy_missing_o is deliberately NOT in this reduction: it is a
   // per-slot diagnostic that is the NORMAL state of scalar/RVV installs.
   assign fault_o = st_fault | policy_fault_o | range_fault_o | flags_fault_w | region_wait_fault_o;
-  assign fault_code_o = range_fault_o ? range_fault_code_o : 8'd1;
+  // Use sealed C017 CN_FAULT_CODE_ENGINE_INTERNAL_FAULT (6) for non-range
+  // internal invariant faults rather than UNSUPPORTED_ABI (1).
+  assign fault_code_o = range_fault_o ? range_fault_code_o : 8'd6;
 
 endmodule

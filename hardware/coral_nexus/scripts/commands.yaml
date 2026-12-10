@@ -103,6 +103,7 @@ commands:
           - pipeline_validator/tests/test_w7_oracle_bitwise.py
           - hardware/coral_nexus/verification/contracts/test_w7_c041_checkers.py
           - hardware/coral_nexus/verification/contracts/test_c041_g2_native_gate.py
+          - pipeline_validator/tests/test_w3_c053_e2e.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py
@@ -152,6 +153,7 @@ commands:
           - pipeline_validator/tests/test_c048_vme_native_abi.py
           - pipeline_validator/tests/test_c048_native_vme_run.py
           - pipeline_validator/tests/test_w5_vme_policy.py
+          - pipeline_validator/tests/test_w3_c053_e2e.py
       w4:
         tests:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c029.py

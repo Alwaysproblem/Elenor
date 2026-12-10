@@ -108,12 +108,7 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
     if not rdir.is_dir():
       verified = False
       c4_results.append(
-        {
-          "t_id": t_id,
-          "run_dir": str(rdir),
-          "t_verdict": "FAIL",
-          "reason": "MISSING_RUN_DIR",
-        }
+        {"t_id": t_id, "run_dir": str(rdir), "t_verdict": "FAIL", "reason": "MISSING_RUN_DIR"}
       )
       checks.append({"evidence": f"c4:{t_id}", "pass": False, "reason": "MISSING_RUN_DIR"})
       continue
@@ -133,9 +128,7 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
 
     if digest_fail is not None:
       verified = False
-      c4_results.append(
-        {"t_id": t_id, "run_dir": str(rdir), "t_verdict": "FAIL", "reason": digest_fail}
-      )
+      c4_results.append({"t_id": t_id, "run_dir": str(rdir), "t_verdict": "FAIL", "reason": digest_fail})
       checks.append({"evidence": f"c4:{t_id}", "pass": False, "reason": digest_fail})
       continue
 
@@ -170,6 +163,27 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
     if not ok:
       verified = False
 
+  g3_summary: dict[str, Any] | None = None
+  requires_g3 = (
+    manifest.get("schema") == "cn_w3_cs1_manifest/v1"
+    or manifest.get("card") == "C053"
+    or "matrix_ref" in manifest
+  )
+  if requires_g3 or "g3_runs" in manifest:
+    raw_g3 = manifest.get("g3_runs")
+    if not isinstance(raw_g3, list) or len(raw_g3) == 0:
+      verified = False
+      checks.append({"evidence": "g3:runs", "pass": False, "reason": "MISSING_G3_RUNS"})
+    else:
+      if str(HERE.parent) not in sys.path:
+        sys.path.insert(0, str(HERE.parent))
+      from checkers import g3_region_terminal as g3_chk
+
+      g3_ok, g3_checks, g3_summary = g3_chk.verify_g3_runs(manifest, mdir, out)
+      checks.extend(g3_checks)
+      if not g3_ok:
+        verified = False
+
   report: dict[str, Any] = {
     "schema": "cn_verify_report/v1",
     "manifest": str(mpath),
@@ -178,6 +192,8 @@ def verify_manifest(manifest_path: Path | str, out_dir: Path | str) -> dict[str,
   }
   if c4_results:
     report["c4_numeric"] = c4_results
+  if g3_summary is not None:
+    report["g3_summary"] = g3_summary
 
   (out / "verify_report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
   return report

@@ -1,0 +1,13 @@
+schema: cn_vme_onetile/v1
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+package_root: out/coral_nexus/C053/attempt-002/packages
+cases:
+  - matmul_kblock
+  - matmul_kblock_tail
+  - conv_im2col
+  - conv_im2col_tail
+  - qk_transpose
+  - qk_transpose_tail
+  - av_product
+  - av_product_tail
+max_cycles: 100000

@@ -811,6 +811,74 @@ end
 `endif
 
 
+`ifdef CN_VME_NATIVE
+// -------------------------------------------------------------------------
+// C053 R2 passive VME region/lease/mode/output probe taps (read-only).
+// Every wire taps a real internal handshake of u_vme_engine.u_lease,
+// u_vme_engine.u_mode, or top-level output visibility — never synthesized
+// from retirement records and zero functional perturbation.
+// -------------------------------------------------------------------------
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_e1_req /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_e1_grant /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_e1_park /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_wake_pulse /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_e2_accept /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_op_settle /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_decl_wr /*verilator public_flat*/;
+wire [CONTEXT_COUNT*3-1:0]    cnpr_vme_decl_kind_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*8-1:0]    cnpr_vme_decl_cid_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_end_accept /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_state_free /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_rdone_valid /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_rdone_ack /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_fail_valid /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_fail_ack /*verilator public_flat*/;
+wire [CONTEXT_COUNT*3-1:0]    cnpr_vme_lease_phase_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*64-1:0]   cnpr_vme_region_id_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*16-1:0]   cnpr_vme_ctx_gen_flat /*verilator public_flat*/;
+wire                          cnpr_vme_inst_busy /*verilator public_flat*/;
+wire [7:0]                    cnpr_vme_inst_owner /*verilator public_flat*/;
+wire [63:0]                   cnpr_vme_inst_region_id /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_df_fault_pulse /*verilator public_flat*/;
+wire [CONTEXT_COUNT*6-1:0]    cnpr_vme_df_fault_code_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*4-1:0]    cnpr_vme_df_fault_group_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*32-1:0]   cnpr_vme_df_fault_op_seq_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT*4-1:0]    cnpr_vme_df_mode_state_flat /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_final_store_visible /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0]      cnpr_vme_mv_output_ready /*verilator public_flat*/;
+
+assign cnpr_vme_e1_req             = u_vme_engine.u_lease.e1_req_valid_i;
+assign cnpr_vme_e1_grant           = u_vme_engine.u_lease.e1_grant_o;
+assign cnpr_vme_e1_park            = u_vme_engine.u_lease.e1_park_o;
+assign cnpr_vme_wake_pulse         = u_vme_engine.u_lease.wake_pulse_o;
+assign cnpr_vme_e2_accept          = u_vme_engine.u_lease.e2_accept_valid_i;
+assign cnpr_vme_op_settle          = u_vme_engine.u_lease.op_settle_valid_i;
+assign cnpr_vme_decl_wr            = u_vme_engine.u_lease.decl_wr_valid_i;
+assign cnpr_vme_end_accept         = u_vme_engine.u_lease.end_accept_i;
+assign cnpr_vme_state_free         = u_vme_engine.u_lease.state_free_i;
+assign cnpr_vme_rdone_valid        = u_vme_engine.u_lease.w6_region_done_valid_o;
+assign cnpr_vme_rdone_ack          = u_vme_engine.u_lease.w6_region_done_ack_i;
+assign cnpr_vme_fail_valid         = u_vme_engine.u_lease.w6_fail_term_valid_o;
+assign cnpr_vme_fail_ack           = u_vme_engine.u_lease.w6_fail_term_ack_i;
+assign cnpr_vme_ctx_gen_flat       = core_per_ctx_gen;
+assign cnpr_vme_inst_busy          = u_vme_engine.u_lease.inst_busy_o[0];
+assign cnpr_vme_inst_owner         = 8'(u_vme_engine.u_lease.inst_owner_o[0]);
+assign cnpr_vme_inst_region_id     = u_vme_engine.u_lease.inst_region_id_o[0];
+assign cnpr_vme_df_fault_pulse     = native_df_fault_pulse;
+assign cnpr_vme_final_store_visible = final_store_visible_q;
+assign cnpr_vme_mv_output_ready    = mv_output_ready;
+for (genvar vc = 0; vc < CONTEXT_COUNT; vc++) begin : g_probe_vme_region
+  assign cnpr_vme_decl_kind_flat[vc*3 +: 3]       = u_vme_engine.u_lease.decl_wr_kind_i[vc];
+  assign cnpr_vme_decl_cid_flat[vc*8 +: 8]        = u_vme_engine.u_lease.decl_wr_chain_id_i[vc];
+  assign cnpr_vme_lease_phase_flat[vc*3 +: 3]     = u_vme_engine.u_lease.phase_o[vc];
+  assign cnpr_vme_region_id_flat[vc*64 +: 64]     = u_vme_engine.u_lease.ctx_region_id_o[vc];
+  assign cnpr_vme_df_fault_code_flat[vc*6 +: 6]   = native_df_fault_code[vc];
+  assign cnpr_vme_df_fault_group_flat[vc*4 +: 4]  = native_df_fault_group[vc];
+  assign cnpr_vme_df_fault_op_seq_flat[vc*32 +: 32] = native_df_fault_op_seq[vc];
+  assign cnpr_vme_df_mode_state_flat[vc*4 +: 4]   = u_vme_engine.df_mode_state[vc];
+end
+`endif
+
 // fixed build facts as wires (the C++ probe reads them rather than guessing).
 wire [63:0] cnpr_tile_id /*verilator public_flat*/;
 wire [63:0] cnpr_context_count /*verilator public_flat*/;

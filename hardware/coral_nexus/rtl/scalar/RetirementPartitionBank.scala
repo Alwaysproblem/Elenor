@@ -29,9 +29,10 @@ import chisel3.util._
   *   - Trap flush (`trapRetired`) clears ONLY the faulting Context partition (`RET-06`).
   */
 class RetirementPartitionBankIO(p: Parameters) extends Bundle {
-    val activeCtx     = Input(UInt(p.ctxBits.W))
-    val perCtxGen     = Input(Vec(p.contextCount, UInt(p.ctxGenerationBits.W)))
-    val perCtxReset   = Input(Vec(p.contextCount, Bool()))
+    val activeCtx       = Input(UInt(p.ctxBits.W))
+    val perCtxGen       = Input(Vec(p.contextCount, UInt(p.ctxGenerationBits.W)))
+    val perCtxReset     = Input(Vec(p.contextCount, Bool()))
+    val perCtxCancelled = Input(Vec(p.contextCount, Bool()))
     val dispatchOpSeq = Input(Vec(p.instructionLanes, UInt(p.ownerOpSeqBits.W)))
 
     val inst            = Input(Vec(p.instructionLanes, Decoupled(new FetchInstruction(p))))
@@ -132,6 +133,7 @@ class RetirementPartitionBank(p: Parameters, mini: Boolean = false) extends Modu
     val isSel = (effActiveCtx === c.U) && !io.perCtxReset(c)
 
     part.io.ctxGeneration := io.perCtxGen(c)
+    part.io.ctxCancelled  := io.perCtxCancelled(c)
     part.io.dispatchOpSeq := io.dispatchOpSeq
 
     for (i <- 0 until p.instructionLanes) {

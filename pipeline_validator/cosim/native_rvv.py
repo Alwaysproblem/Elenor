@@ -59,6 +59,7 @@ from .run import (
   drive_group,
   trusted_setup_for,
 )
+from .w3_trace_capture import CosimTraceSession, trace_summary
 
 SCHEMA = "cn_rvv_onetile/v1"
 FULL_SCHEMA = "cn_w5_rvv_kernel_smoke/v1"
@@ -96,10 +97,7 @@ def grade_output(
 
 
 def grade_recurrence_fp_steps(
-  retired_forms: Sequence[str],
-  *,
-  steps: int,
-  fp_ops_per_step: Mapping[str, int],
+  retired_forms: Sequence[str], *, steps: int, fp_ops_per_step: Mapping[str, int]
 ) -> tuple[list[str], dict[str, Any]]:
   """Grade retired recurrence/scan FP operations both in total and per output-store step.
 
@@ -123,16 +121,10 @@ def grade_recurrence_fp_steps(
   observed_total = {op: int(total.get(op, 0)) for op in want_per_step}
   errors: list[str] = []
   if not all(observed_total[op] == expected_total[op] > 0 for op in want_per_step):
-    errors.append(
-      f"recurrence retired FP totals {observed_total} != expected {expected_total}"
-    )
+    errors.append(f"recurrence retired FP totals {observed_total} != expected {expected_total}")
   if len(per_step_counts) != steps:
-    errors.append(
-      f"recurrence output-store step count {len(per_step_counts)} != declared steps {steps}"
-    )
-  bad_steps = [
-    (idx, got) for idx, got in enumerate(per_step_counts) if got != want_per_step
-  ]
+    errors.append(f"recurrence output-store step count {len(per_step_counts)} != declared steps {steps}")
+  bad_steps = [(idx, got) for idx, got in enumerate(per_step_counts) if got != want_per_step]
   if bad_steps:
     errors.append(
       f"per-step recurrence FP op retire counts violated at step(s) {bad_steps[:4]} "
@@ -312,14 +304,35 @@ def _run_case(
   )
   store = ByteStore()
   probe_dir = out / "probe"
+  trace = CosimTraceSession(
+    out_dir=out / "trace",
+    probe_dir=probe_dir,
+    hw=hw,
+    run_id=f"rvv_{case.name}",
+    window_id="w0",
+    scenario_id=case.name,
+    t_id="T-31",
+    notes=f"native_rvv {case.name} family={case.family}",
+  )
   port = RtlTileBackend(0, library=library, is_unit_stub=False, setups=(setup,), incomplete_out_dir=out)
   owners: dict[tuple[int, int], dict[str, Any]] = {}
   phases_seen: dict[str, set[str]] = {}
+  pending: list[dict[str, Any]] = []
+  install: dict[str, Any] = {}
+  phases: dict[str, list[str]] = {}
   try:
     ports = {0: port}
     group = TileGroup(
-      hw, fidelity=sim.fidelity, context_count=2, byte_store=store, backend_kind="rtl", boundary_ports=ports
+      hw,
+      tracer=trace.tracer,
+      fidelity=sim.fidelity,
+      context_count=2,
+      memory_trace=True,
+      byte_store=store,
+      backend_kind="rtl",
+      boundary_ports=ports,
     )
+    trace.bind(ports)
     cycle = 0
     while not group.profile_controller.initialized:
       if cycle >= budget:
@@ -337,7 +350,8 @@ def _run_case(
     store.validate_seed_coverage()
     group.load_task(entry, input_bindings=bindings)
 
-    def sample_owner(_: int, machine: TileGroup) -> None:
+    def sample_owner(cur_cycle: int, machine: TileGroup) -> None:
+      trace.step(cur_cycle, machine)
       for t in machine.admission.tickets.values():
         if t.accepted and (t.ctx_slot, t.ctx_generation) not in owners:
           owners[t.ctx_slot, t.ctx_generation] = dict(t.key.to_wire_fields())
@@ -345,33 +359,43 @@ def _run_case(
         phases_seen.setdefault(str(grid), set()).update(state.completed_phases)
 
     window = drive_group(group, ports, cycle, min(budget, case.max_cycles), after_step=sample_owner)
-    if window.incomplete is not None:
-      (out / "retirements.jsonl").write_bytes(window.retire_bytes())
-      _write_json(
-        out / "native_diagnosis.json",
-        {
-          "accepted_tasks": list(owners.values()),
-          "program": prepared.service.stats,
-          "fault_records": _fault_records(group),
-          "reset_stage": group.reset_domain.state.name,
-          "tile_reset": group.reset_domain.tile_reset_observation(0),
-          "backend": window.status,
-          "manifest_sha256": _sha256_file(out / "manifest.json"),
-          "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
-        },
-      )
-      write_incomplete(out, window.incomplete)
-      return EXIT_INCOMPLETE
-    pending = _residual_pending(group, ports)
-    install = prepared.service.stats
-    phases = {grid: sorted(done) for grid, done in phases_seen.items()}
+    if window.incomplete is None:
+      pending = _residual_pending(group, ports)
+      install = prepared.service.stats
+      phases = {grid: sorted(done) for grid, done in phases_seen.items()}
   finally:
     port.close()
+
+  if window.incomplete is not None:
+    trace_res = trace.finish(end_cycle=window.end_cycle, fault_segment=True, run_checkers=True)
+    (out / "retirements.jsonl").write_bytes(window.retire_bytes())
+    _write_json(
+      out / "native_diagnosis.json",
+      {
+        "accepted_tasks": list(owners.values()),
+        "program": prepared.service.stats,
+        "fault_records": _fault_records(group),
+        "reset_stage": group.reset_domain.state.name,
+        "tile_reset": group.reset_domain.tile_reset_observation(0),
+        "backend": window.status,
+        "trace": trace_summary(trace_res),
+        "manifest_sha256": _sha256_file(out / "manifest.json"),
+        "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
+      },
+    )
+    write_incomplete(out, window.incomplete)
+    return EXIT_INCOMPLETE
 
   try:
     actual = store.read_hbm(bindings[case.output_binding].base_iova, len(case.expected_output_bytes))
   except MemoryInvariantError:
     actual = None
+  trace_res = trace.finish(
+    end_cycle=window.end_cycle,
+    fault_segment=bool(group.sequencer.faulted),
+    final_memory=actual,
+    run_checkers=True,
+  )
   # The RVV ledger is observed ONLY from retirements owned by the admitted task and matching
   # the sealed text; per-instruction fflags deltas accumulate by OR (the CSR never replaces).
   ledger_valid = True
@@ -464,7 +488,7 @@ def _run_case(
           *guard_errors,
           "probe store identities differ from retired vse16: "
           f"only-probe={sorted(probe_keys - retired_vse)[:4]} "
-          f"only-retire={sorted(retired_vse - probe_keys)[:4]}"
+          f"only-retire={sorted(retired_vse - probe_keys)[:4]}",
         ]
       guard_status = "verified" if not guard_errors else "failed"
       observed_writes = len(writes)
@@ -521,6 +545,7 @@ def _run_case(
       "sequencer_faulted": group.sequencer.faulted,
       "reset_stage": group.reset_domain.state.name,
       "tile_reset": group.reset_domain.tile_reset_observation(0),
+      "trace": trace_summary(trace_res),
       "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
       "observed_ledger": observed_ledger,
       # Guard scope: the C049 evidence is probe-MANDATORY. The committed Frame-store byte

@@ -465,6 +465,10 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0][2:0] native_lease_phase;
   logic [CONTEXT_COUNT-1:0] native_lease_fault, native_lease_fault_valid;
   logic [CONTEXT_COUNT-1:0][4:0] native_lease_fault_code;
+  logic [CONTEXT_COUNT-1:0] native_df_fault_pulse, native_df_failed;
+  logic [CONTEXT_COUNT-1:0][5:0] native_df_fault_code;
+  logic [CONTEXT_COUNT-1:0][3:0] native_df_fault_group;
+  logic [CONTEXT_COUNT-1:0][31:0] native_df_fault_op_seq;
   logic native_engine_fault;
   logic [7:0] native_engine_fault_code;
   logic [CONTEXT_COUNT-1:0] sn_valid, sn_ok, sn_vme_valid;
@@ -1363,7 +1367,7 @@ module coral_tile_scalar_top
   // generation 0 as the documented tile-level fallback (the endpoint
   // treats the abort by severity, not by fabricated identity).
 `ifdef CN_VME_NATIVE
-  localparam int unsigned FAULT_SOURCES = 7;
+  localparam int unsigned FAULT_SOURCES = 8;
 `else
   localparam int unsigned FAULT_SOURCES = 4;
 `endif
@@ -1374,9 +1378,69 @@ module coral_tile_scalar_top
   logic        flt_rep_valid, flt_rep_ready;
   logic [4:0]  flt_rep_words;
   logic [1087:0] flt_rep_frame;
+  // Latched first architectural/mode trap owner so core_tile_freeze never
+  // misattributes a trapping Context to the live round-robin core_issue_ctx.
+  logic        core_fault_owner_valid_q;
+  logic [63:0] core_fault_owner_ctx_q;
+  logic [15:0] core_fault_owner_gen_q;
+  logic [31:0] core_fault_owner_seq_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      core_fault_owner_valid_q <= 1'b0;
+      core_fault_owner_ctx_q   <= 64'd0;
+      core_fault_owner_gen_q   <= 16'd0;
+      core_fault_owner_seq_q   <= 32'd0;
+    end else if (ep_reset_done) begin
+      core_fault_owner_valid_q <= 1'b0;
+      core_fault_owner_ctx_q   <= 64'd0;
+      core_fault_owner_gen_q   <= 16'd0;
+      core_fault_owner_seq_q   <= 32'd0;
+    end else if (!core_fault_owner_valid_q) begin
+      automatic logic cap;
+      automatic logic [63:0] cap_ctx;
+      automatic logic [15:0] cap_gen;
+      automatic logic [31:0] cap_seq;
+      cap = 1'b0;
+      cap_ctx = 64'd0;
+      cap_gen = 16'd0;
+      cap_seq = 32'd0;
+`ifdef CN_VME_NATIVE
+      if (zvt_mode_fault) begin
+        cap     = 1'b1;
+        cap_ctx = 64'(zvt_mode_fault_owner);
+        cap_gen = zvt_mode_fault_tag[60:45];
+        cap_seq = zvt_mode_fault_tag[44:13];
+      end
+`endif
+      if (!cap) begin
+        for (int c = 0; c < CONTEXT_COUNT; c++) begin
+          for (int l = 0; l < RETIRE_LANES; l++) begin
+            automatic int s;
+            s = c * RETIRE_LANES + l;
+            if (!cap && rt_dbg_valid[s] && rt_owner_valid[s] && rt_dbg_trap[s]) begin
+              cap     = 1'b1;
+              cap_ctx = 64'(c);
+              cap_gen = rt_owner_gen[s*16 +: 16];
+              cap_seq = rt_owner_seq[s*32 +: 32];
+            end
+          end
+        end
+      end
+      if (cap) begin
+        core_fault_owner_valid_q <= 1'b1;
+        core_fault_owner_ctx_q   <= cap_ctx;
+        core_fault_owner_gen_q   <= cap_gen;
+        core_fault_owner_seq_q   <= cap_seq;
+      end
+    end
+  end
   // the helper fault pulse coincides with the consuming instruction edge, so
   // hx_owner/hx_ctx describe the faulting instruction's context exactly.
   always_comb begin
+    automatic logic [63:0] freeze_ctx_slot;
+    automatic logic [15:0] freeze_ctx_gen;
+    automatic logic [31:0] freeze_op_seq;
+    automatic logic        freeze_has_trap_now;
     flt_valid = '0;
     flt_vec   = '{default: '0};
     // source 0: memory bridge transport fault
@@ -1410,20 +1474,79 @@ module coral_tile_scalar_top
     flt_vec[2].severity               = 64'd2;   // tile-scoped: residency integrity
     flt_vec[2].engine_id              = 64'd3;
     flt_vec[2].offending_addr         = 64'd0;
-    // source 3: core architectural fault freeze. The sticky level captures
-    // exactly once in the latch; attribution is the live issuing Context
-    // (a faulting instruction belongs to the Context executing it) with
-    // its current generation mirror.
+    // source 3: core architectural fault freeze. Resolve owner from real
+    // trap/mode-fault attribution (never blindly from the live RR cursor).
+    freeze_has_trap_now = 1'b0;
+    freeze_ctx_slot     = 64'(core_issue_ctx);
+    freeze_ctx_gen      = lc_gen_flat[core_issue_ctx*16 +: 16];
+    freeze_op_seq       = 32'd0;
+    if (core_fault_owner_valid_q) begin
+      freeze_has_trap_now = 1'b1;
+      freeze_ctx_slot     = core_fault_owner_ctx_q;
+      freeze_ctx_gen      = core_fault_owner_gen_q;
+      freeze_op_seq       = core_fault_owner_seq_q;
+    end else begin
+`ifdef CN_VME_NATIVE
+      if (zvt_mode_fault) begin
+        freeze_has_trap_now = 1'b1;
+        freeze_ctx_slot     = 64'(zvt_mode_fault_owner);
+        freeze_ctx_gen      = zvt_mode_fault_tag[60:45];
+        freeze_op_seq       = zvt_mode_fault_tag[44:13];
+      end
+`endif
+      if (!freeze_has_trap_now) begin
+        for (int c = 0; c < CONTEXT_COUNT; c++) begin
+          for (int l = 0; l < RETIRE_LANES; l++) begin
+            automatic int s;
+            s = c * RETIRE_LANES + l;
+            if (!freeze_has_trap_now && rt_dbg_valid[s] && rt_owner_valid[s] && rt_dbg_trap[s]) begin
+              freeze_has_trap_now = 1'b1;
+              freeze_ctx_slot     = 64'(c);
+              freeze_ctx_gen      = rt_owner_gen[s*16 +: 16];
+              freeze_op_seq       = rt_owner_seq[s*32 +: 32];
+            end
+          end
+        end
+      end
+      if (!freeze_has_trap_now) begin
+        // If only one Context is accepted, attribute to that live Context
+        // rather than an idle peer selected by RR.
+        automatic int live_cnt;
+        automatic int live_idx;
+        live_cnt = 0;
+        live_idx = 0;
+        for (int c = 0; c < CONTEXT_COUNT; c++) begin
+          if (ep_ctx_accepted[c]) begin
+            live_cnt = live_cnt + 1;
+            live_idx = c;
+          end
+        end
+        if (live_cnt == 1) begin
+          freeze_ctx_slot = 64'(live_idx);
+          freeze_ctx_gen  = core_per_ctx_gen[live_idx*16 +: 16];
+        end
+      end
+    end
+`ifdef CN_VME_NATIVE
+    // When VME decl/mode front already owns this fault (source 7), mask the
+    // generic scalar freeze lane so first_fault_latch captures the exact
+    // VME protocol fault record with source_id=8 / engine_id=6 / op_seq.
+    flt_valid[3] = core_tile_freeze && !(|native_df_fault_pulse || |native_df_failed);
+`else
     flt_valid[3] = core_tile_freeze;
-    flt_vec[3].owner.ctx.tile_id      = TILE_ID;
-    flt_vec[3].owner.ctx.ctx_slot     = 64'(core_issue_ctx);
-    flt_vec[3].owner.ctx.ctx_generation = {48'd0, lc_gen_flat[core_issue_ctx*16 +: 16]};
-    flt_vec[3].op_seq                 = 64'd0;
-    flt_vec[3].code                   = 64'd6;   // FC_ENGINE_INTERNAL_FAULT
-    flt_vec[3].source_id              = 64'd4;   // tile-local: scalar core
-    flt_vec[3].severity               = 64'd1;
-    flt_vec[3].engine_id              = 64'd1;
-    flt_vec[3].offending_addr         = 64'd0;
+`endif
+    flt_vec[3].owner.ctx.tile_id        = TILE_ID;
+    flt_vec[3].owner.ctx.ctx_slot       = freeze_ctx_slot;
+    flt_vec[3].owner.ctx.ctx_generation = {48'd0, freeze_ctx_gen};
+    if (freeze_ctx_slot < 64'(CONTEXT_COUNT)) begin
+      flt_vec[3].owner.task_key         = ep_ctx_owner[int'(freeze_ctx_slot)].task_key;
+    end
+    flt_vec[3].op_seq                   = {32'd0, freeze_op_seq};
+    flt_vec[3].code                     = 64'd6;   // FC_ENGINE_INTERNAL_FAULT
+    flt_vec[3].source_id                = 64'd4;   // tile-local: scalar core
+    flt_vec[3].severity                 = 64'd1;
+    flt_vec[3].engine_id                = 64'd1;
+    flt_vec[3].offending_addr           = 64'd0;
 `ifdef CN_VME_NATIVE
     // source 4: vector DBus owner-exact error sideband (task-scoped)
     flt_valid[4] = |vec_err_valid;
@@ -1464,6 +1587,28 @@ module coral_tile_scalar_top
     flt_vec[6].source_id  = 64'd7;
     flt_vec[6].severity   = 64'd2;   // tile-scoped: internal invariant
     flt_vec[6].engine_id  = 64'd6;
+    // source 7: native VME mode/declaration protocol fault (F1..F8, task-scoped)
+    flt_valid[7] = |native_df_fault_pulse;
+    flt_vec[7] = '0;
+    begin
+      automatic logic df_picked;
+      df_picked = 1'b0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (!df_picked && native_df_fault_pulse[c]) begin
+          df_picked = 1'b1;
+          flt_vec[7].owner.ctx.tile_id        = TILE_ID;
+          flt_vec[7].owner.ctx.ctx_slot       = 64'(c);
+          flt_vec[7].owner.ctx.ctx_generation = {48'd0, core_per_ctx_gen[c*16 +: 16]};
+          flt_vec[7].owner.task_key           = ep_ctx_owner[c].task_key;
+          flt_vec[7].op_seq                   = {32'd0, native_df_fault_op_seq[c]};
+          flt_vec[7].code                     = 64'd6; // CN_FAULT_CODE_ENGINE_INTERNAL_FAULT
+          flt_vec[7].source_id                = 64'd8; // tile-local: VME mode/decl front
+          flt_vec[7].severity                 = 64'd1; // task-scoped abort
+          flt_vec[7].engine_id                = 64'd6; // VME engine
+          flt_vec[7].offending_addr           = {54'd0, native_df_fault_group[c], native_df_fault_code[c]};
+        end
+      end
+    end
 `endif
   end
 
@@ -1648,6 +1793,15 @@ module coral_tile_scalar_top
                               owner_op_seq: dbus_owner_seq,
                               subop_id: dbus_owner_subop};
   assign vec_cancel = core_cancel_valid | ep_ctx_cancelled;
+  // lsu_mslot.cancel_i is a one-cycle snapshot edge (refuses ingress on that
+  // single edge only); wiring sticky level-high vec_cancel would block already-
+  // dispatched scalar LSU beats forever during cancel drain.
+  logic [CONTEXT_COUNT-1:0] vec_cancel_q, lsu_cancel_pulse;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) vec_cancel_q <= '0;
+    else        vec_cancel_q <= vec_cancel;
+  end
+  assign lsu_cancel_pulse = vec_cancel & ~vec_cancel_q;
   assign vec_err_ready = {CONTEXT_COUNT{1'b1}};
   // The endpoint must retain the owner from STOP through the output transfer
   // and accepted OUTPUT_READY, not just while an MFE descriptor is in flight.
@@ -1680,7 +1834,7 @@ module coral_tile_scalar_top
     .req_valid_i(lsu_req_valid), .req_ready_o(lsu_req_ready), .req_i(lsu_req),
     .rsp_valid_o(lsu_rsp_valid), .rsp_ready_i(lsu_rsp_ready), .rsp_o(lsu_rsp),
 `ifdef CN_VME_NATIVE
-    .cancel_i(vec_cancel), .cancel_generation_i(lsu_cancel_gen),
+    .cancel_i(lsu_cancel_pulse), .cancel_generation_i(lsu_cancel_gen),
 `else
     .cancel_i({CONTEXT_COUNT{1'b0}}), .cancel_generation_i('{default: '0}),
 `endif
@@ -2571,6 +2725,11 @@ module coral_tile_scalar_top
     .lease_phase_o(native_lease_phase),
     .lease_fault_valid_o(native_lease_fault_valid),
     .lease_fault_code_o(native_lease_fault_code),
+    .df_fault_pulse_o(native_df_fault_pulse),
+    .df_failed_o(native_df_failed),
+    .df_fault_code_o(native_df_fault_code),
+    .df_fault_group_o(native_df_fault_group),
+    .df_fault_op_seq_o(native_df_fault_op_seq),
     .region_busy_o(native_region_busy), .region_ended_o(native_region_ended),
     .obligations_closed_o(),
     .fault_o(native_engine_fault), .fault_code_o(native_engine_fault_code)

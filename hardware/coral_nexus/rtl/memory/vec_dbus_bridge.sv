@@ -231,9 +231,15 @@ module vec_dbus_bridge
             end else begin
               c = unsigned'(vdbus_owner_i.ctx_slot);
               if (cancel_i[c]) begin
-                // A cancelled Context takes no new work; the Core flush is
-                // expected to withdraw this beat.
-                st <= B_IDLE;
+                // Cancelled Context takes no new bank work (zero side effect);
+                // isolate-complete the presented Core DBus beat with rdata=0 so
+                // a non-flushing Core LSU/ROB can drain cleanly after CANCEL_TASK.
+                canc_q[c] <= canc_q[c] + 64'd1;
+                rdata_q <= '0;
+                done_owner <= vdbus_owner_i;
+                done_addr <= vdbus_addr_i;
+                done_write <= vdbus_write_i;
+                st <= B_RESP;
               end else begin
                 cur <= c;
                 cur_owner <= vdbus_owner_i;
@@ -256,9 +262,20 @@ module vec_dbus_bridge
             acc_q[cur] <= acc_q[cur] + 64'd1;
             st <= B_WAIT;
           end else if (cancel_i[cur] || !vdbus_valid_i) begin
-            // Not accepted: no side effect and nothing reached the bank.
+            // Not accepted: no side effect and nothing reached the bank. If the
+            // Core still holds the beat valid under cancel, isolate-complete it
+            // via B_RESP so a non-flushing LSU/ROB can drain cleanly.
             busy_q[cur] <= 1'b0;
-            st <= B_IDLE;
+            if (cancel_i[cur] && vdbus_valid_i) begin
+              canc_q[cur] <= canc_q[cur] + 64'd1;
+              rdata_q <= '0;
+              done_owner <= cur_owner;
+              done_addr <= cur_addr;
+              done_write <= cur_write;
+              st <= B_RESP;
+            end else begin
+              st <= B_IDLE;
+            end
           end
         end
         B_WAIT: begin

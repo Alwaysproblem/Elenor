@@ -1,0 +1,10 @@
+schema: cn_w3_vme_e2e/v1
+name: w3_vme_bad_digest_fault
+kind: runtime_fault_bad_digest
+package_root: out/coral_nexus/C053/attempt-002/packages
+package_dir: matmul_kblock
+kernel: K-MATMUL-KBLOCK
+mode_table: reference
+launch_slot: A
+corrupt_byte_offset: 0
+max_cycles: 40000

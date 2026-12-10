@@ -1,0 +1,17 @@
+schema: cn_rvv_onetile/v1
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_rvv_smoke.yaml
+package_root: out/coral_nexus/C053/attempt-002/packages
+cases:
+  - add
+  - add_tail
+  - relu
+  - relu_tail
+  - pow
+  - pow_tail
+  - reduce_sum
+  - reduce_sum_tail
+  - rope
+  - rope_tail
+  - packing
+  - packing_tail
+max_cycles: 100000

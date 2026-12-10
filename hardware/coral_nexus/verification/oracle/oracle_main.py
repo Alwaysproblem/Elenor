@@ -1394,6 +1394,120 @@ def _check_numeric_vme_rvv(
           }
         )
 
+    elif kind == "vme_hbm_matmul":
+      # End-to-end malignant/family HBM output check consuming ONLY real observed DUT artifacts:
+      # the actual HBM output.bin bytes + real task-window VME_RESULT twin-ledger flags.
+      # Zero per-cell fflags or intermediate FP32 constants are fabricated in dut_output.json.
+      import w3_malignant_scenarios as w3_mal
+
+      cname = str(case["case_name"])
+      mal_refs = {c.name: c for c in w3_mal.derive_malignant_cases()}
+      if cname not in mal_refs:
+        raise OracleError("UNKNOWN_VME_HBM_CASE", cname)
+      ref = mal_refs[cname]
+      exp_bytes = ref.expected_output_bytes
+      oracle_cases.append(
+        {
+          "id": cid,
+          "kind": kind,
+          "case_name": cname,
+          "expected_output_sha256": sha256_bytes(exp_bytes),
+          "expected_vme_fflags": ref.vme_flags_delta,
+          "expected_rvv_fflags": ref.rvv_flags_delta,
+          "kd01_divergent_cells": ref.kd01_divergent_cells,
+        }
+      )
+      if dut is None:
+        diffs.append({"kind": "MISSING_DUT_CASE", "case_id": cid})
+        continue
+      raw_out_path = Path(str(dut["output_bin_path"]))
+      if not raw_out_path.is_absolute():
+        cand = rdir / raw_out_path
+        raw_out_path = cand if cand.is_file() else (REPO / raw_out_path)
+      if not raw_out_path.is_file():
+        diffs.append({"kind": "MISSING_DUT_OUTPUT_BIN", "case_id": cid, "path": str(raw_out_path)})
+        continue
+      actual_bytes = raw_out_path.read_bytes()
+      want_sha = dut.get("output_sha256")
+      if want_sha and sha256_bytes(actual_bytes) != str(want_sha):
+        diffs.append(
+          {
+            "kind": "DUT_OUTPUT_BIN_HASH_MISMATCH",
+            "case_id": cid,
+            "expected": str(want_sha),
+            "actual": sha256_bytes(actual_bytes),
+          }
+        )
+        continue
+      if len(actual_bytes) != len(exp_bytes):
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "output_bin_len",
+            "actual": len(actual_bytes),
+            "expected": len(exp_bytes),
+          }
+        )
+        continue
+      n_cols = int(ref.shapes["n"])
+      for cell in ref.kd01_divergent_cells:
+        r_idx, c_idx = int(cell["row"]), int(cell["col"])
+        off = (r_idx * n_cols + c_idx) * 2
+        got_u16 = int.from_bytes(actual_bytes[off : off + 2], "little")
+        norm_u16 = int(str(cell["normative_bf16_hex"]), 16)
+        raw_u16 = int(str(cell["raw_spike_bf16_hex"]), 16)
+        kd01_diagnostics.append(
+          {
+            "case_id": f"{cid}:({r_idx},{c_idx})",
+            "normative_bf16": f"0x{norm_u16:04x}",
+            "kd01_raw_ref_bf16": f"0x{raw_u16:04x}",
+            "dut_bf16": f"0x{got_u16:04x}",
+            "raw_ref_differs_from_normative": norm_u16 != raw_u16,
+            "dut_matches_normative": got_u16 == norm_u16,
+          }
+        )
+      for idx in range(0, len(exp_bytes), 2):
+        got_u16 = int.from_bytes(actual_bytes[idx : idx + 2], "little")
+        exp_u16 = int.from_bytes(exp_bytes[idx : idx + 2], "little")
+        if got_u16 != exp_u16:
+          elem = idx // 2
+          diffs.append(
+            {
+              "kind": "RTL_VS_PROFILE",
+              "case_id": cid,
+              "field": f"bf16[{elem // n_cols},{elem % n_cols}]",
+              "actual": f"0x{got_u16:04x}",
+              "expected": f"0x{exp_u16:04x}",
+              "bit_diff": first_diff_bit(got_u16, exp_u16, 16),
+            }
+          )
+          break
+      dut_vme_ff = int(dut["observed_vme_fflags"])
+      dut_rvv_ff = int(dut["observed_rvv_fflags"])
+      if dut_vme_ff != ref.vme_flags_delta:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "observed_vme_fflags",
+            "actual": f"0x{dut_vme_ff:02x}",
+            "expected": f"0x{ref.vme_flags_delta:02x}",
+            "bit_diff": first_diff_bit(dut_vme_ff, ref.vme_flags_delta, 5),
+          }
+        )
+      if dut_rvv_ff != ref.rvv_flags_delta:
+        diffs.append(
+          {
+            "kind": "RTL_VS_PROFILE",
+            "case_id": cid,
+            "field": "observed_rvv_fflags",
+            "actual": f"0x{dut_rvv_ff:02x}",
+            "expected": f"0x{ref.rvv_flags_delta:02x}",
+            "bit_diff": first_diff_bit(dut_rvv_ff, ref.rvv_flags_delta, 5),
+          }
+        )
+
     elif kind == "region_sequence":
       rres = ne.verify_region_sequence(
         list(case["events"]),

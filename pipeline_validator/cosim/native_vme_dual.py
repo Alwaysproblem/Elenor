@@ -64,6 +64,7 @@ from .run import (
   drive_group,
   trusted_vme_setup_for,
 )
+from .w3_trace_capture import CosimTraceSession, probe_env, trace_summary
 
 SCHEMA = "cn_vme_dual_onetile/v1"
 MODES = ("ctx0", "ctx1", "dual")
@@ -587,86 +588,120 @@ def _run_mode(
     },
   )
   store = ByteStore()
-  port = RtlTileBackend(0, library=library, is_unit_stub=False, vme_setups=(setup,), incomplete_out_dir=out)
+  probe_dir = out / "probe"
+  recorder = _LifecycleRecorder(hw)
+  trace = CosimTraceSession(
+    out_dir=out / "trace",
+    probe_dir=probe_dir,
+    hw=hw,
+    run_id=f"dual_{case.name}_{mode}",
+    window_id="w0",
+    scenario_id=f"{case.name}_{mode}",
+    t_id="T-68",
+    extra_tracer=recorder,
+    notes=f"native_vme_dual {case.name} mode={mode}",
+  )
   owners: dict[tuple[int, int], dict[str, Any]] = {}
+  results: list[Any] = []
+  installed: dict[str, Any] = {}
+  pending: list[dict[str, Any]] = []
 
-  def drain_results() -> list[Any]:
-    results = []
-    while True:
-      result = port.read_vme_result()
-      if result is None:
-        break
-      results.append(result)
-    return results
-
-  try:
-    ports = {0: port}
-    group = TileGroup(
-      hw, fidelity=sim.fidelity, context_count=2, byte_store=store, backend_kind="rtl", boundary_ports=ports
+  with probe_env(probe_dir):
+    port = RtlTileBackend(
+      0, library=library, is_unit_stub=False, vme_setups=(setup,), incomplete_out_dir=out
     )
-    recorder = _LifecycleRecorder(hw)
-    group.tracer = recorder
-    cycle = 0
-    while not group.profile_controller.initialized:
-      if cycle >= budget:
-        raise DualInputError("profile initialization exceeded run budget")
-      group.profile_controller.step(cycle)
-      cycle += 1
-    group.begin_launch(program, bindings)
-    prepared = prepare_program_release(release, hbm=group.hbm)
-    identity = prepared.attach(group.program_table, 0)[slot]
-    for _ordinal, _request, role in dispatches:
-      group.admission.register_launch(
-        entry.binding_id,
-        role_id=role.role_id,
-        identity=identity,
-        descriptors=tuple(launch_descriptors(role)),
-      )
-    for role in roles:
-      for name, data in role.input_bytes.items():
-        store.seed_hbm(bindings[name].base_iova, data)
-    store.validate_seed_coverage()
-    group.load_task(entry, input_bindings=bindings)
 
-    def sample_owner(_: int, machine: TileGroup) -> None:
-      for ticket in machine.admission.tickets.values():
-        if ticket.accepted and (ticket.ctx_slot, ticket.ctx_generation) not in owners:
-          owners[ticket.ctx_slot, ticket.ctx_generation] = {
-            "ctx_slot": ticket.ctx_slot,
-            "ctx_generation": ticket.ctx_generation,
-            "task_key": dict(ticket.key.to_wire_fields()),
-          }
+    def drain_results() -> list[Any]:
+      drained = []
+      while True:
+        result = port.read_vme_result()
+        if result is None:
+          break
+        drained.append(result)
+      return drained
 
-    window = drive_group(group, ports, cycle, min(budget, case.max_cycles), after_step=sample_owner)
-    if window.incomplete is not None:
-      # Preserve the actual pre-timeout history. No run_end/PASS seal exists on this path.
-      observed = drain_results()
-      stats, _ = check_retirements(window.retirements, owners, image.text, setup.text_base)
-      (out / "retirements.jsonl").write_bytes(window.retire_bytes())
-      _write_json(
-        out / "native_diagnosis.json",
-        {
-          "mode": mode,
-          "accepted_tasks": list(owners.values()),
-          "lifecycle_events": recorder.events,
-          "vme_results": [_vme_result_row(result) for result in observed],
-          "retirements_per_ctx": {f"ctx{c}": row for c, row in stats.items()},
-          "program": prepared.service.stats,
-          "fault_records": _fault_records(group),
-          "reset_stage": group.reset_domain.state.name,
-          "tile_reset": group.reset_domain.tile_reset_observation(0),
-          "backend": window.status,
-          "manifest_sha256": _sha256_file(out / "manifest.json"),
-          "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
-        },
+    try:
+      ports = {0: port}
+      group = TileGroup(
+        hw,
+        tracer=trace.tracer,
+        fidelity=sim.fidelity,
+        context_count=2,
+        memory_trace=True,
+        byte_store=store,
+        backend_kind="rtl",
+        boundary_ports=ports,
       )
-      write_incomplete(out, window.incomplete)
-      return EXIT_INCOMPLETE
-    results = drain_results()
-    installed = port.snapshot()["vme"]
-    pending = _residual_pending(group, ports)
-  finally:
-    port.close()
+      trace.bind(ports)
+      cycle = 0
+      while not group.profile_controller.initialized:
+        if cycle >= budget:
+          raise DualInputError("profile initialization exceeded run budget")
+        group.profile_controller.step(cycle)
+        cycle += 1
+      group.begin_launch(program, bindings)
+      prepared = prepare_program_release(release, hbm=group.hbm)
+      identity = prepared.attach(group.program_table, 0)[slot]
+      for _ordinal, _request, role in dispatches:
+        group.admission.register_launch(
+          entry.binding_id,
+          role_id=role.role_id,
+          identity=identity,
+          descriptors=tuple(launch_descriptors(role)),
+        )
+      for role in roles:
+        for name, data in role.input_bytes.items():
+          store.seed_hbm(bindings[name].base_iova, data)
+      store.validate_seed_coverage()
+      group.load_task(entry, input_bindings=bindings)
+
+      def sample_owner(cur_cycle: int, machine: TileGroup) -> None:
+        trace.step(cur_cycle, machine)
+        for ticket in machine.admission.tickets.values():
+          if ticket.accepted and (ticket.ctx_slot, ticket.ctx_generation) not in owners:
+            owners[ticket.ctx_slot, ticket.ctx_generation] = {
+              "ctx_slot": ticket.ctx_slot,
+              "ctx_generation": ticket.ctx_generation,
+              "task_key": dict(ticket.key.to_wire_fields()),
+            }
+
+      window = drive_group(group, ports, cycle, min(budget, case.max_cycles), after_step=sample_owner)
+      results = drain_results()
+      if window.incomplete is None:
+        installed = port.snapshot()["vme"]
+        pending = _residual_pending(group, ports)
+    finally:
+      port.close()
+
+  if window.incomplete is not None:
+    # Preserve the actual pre-timeout history. No run_end/PASS seal exists on this path.
+    trace_res = trace.finish(end_cycle=window.end_cycle, fault_segment=True, run_checkers=True)
+    stats, _ = check_retirements(window.retirements, owners, image.text, setup.text_base)
+    (out / "retirements.jsonl").write_bytes(window.retire_bytes())
+    _write_json(
+      out / "native_diagnosis.json",
+      {
+        "mode": mode,
+        "accepted_tasks": list(owners.values()),
+        "lifecycle_events": recorder.events,
+        "vme_results": [_vme_result_row(result) for result in results],
+        "retirements_per_ctx": {f"ctx{c}": row for c, row in stats.items()},
+        "program": prepared.service.stats,
+        "fault_records": _fault_records(group),
+        "reset_stage": group.reset_domain.state.name,
+        "tile_reset": group.reset_domain.tile_reset_observation(0),
+        "backend": window.status,
+        "trace": trace_summary(trace_res),
+        "manifest_sha256": _sha256_file(out / "manifest.json"),
+        "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
+      },
+    )
+    write_incomplete(out, window.incomplete)
+    return EXIT_INCOMPLETE
+
+  trace_res = trace.finish(
+    end_cycle=window.end_cycle, fault_segment=bool(group.sequencer.faulted), run_checkers=True
+  )
 
   flags, attribution = attribute_results(results, owners, setup, contexts)
   errors.extend(attribution)
@@ -747,6 +782,7 @@ def _run_mode(
       "sequencer_faulted": group.sequencer.faulted,
       "reset_stage": group.reset_domain.state.name,
       "tile_reset": group.reset_domain.tile_reset_observation(0),
+      "trace": trace_summary(trace_res),
       "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
       "schedule_sha256": hashlib.sha256(source.encode()).hexdigest(),
       "outputs": outputs,

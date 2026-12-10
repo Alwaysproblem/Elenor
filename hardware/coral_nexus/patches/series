@@ -33,3 +33,4 @@ coralnpu:w2/0507-dbus-owner-export.patch
 coralnpu:w3/0407-c048-rvv-interface.patch
 coralnpu:w2/0408-c048-scalar-interface.patch
 coralnpu:w3/0409-c048-rvv-store-retire.patch
+coralnpu:w2/0410-c053-rob-cancel-cf-drain.patch

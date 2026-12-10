@@ -1,0 +1,9 @@
+schema: cn_w3_vme_e2e/v1
+name: w3_vme_cancel
+kind: cancel_in_flight
+package_root: out/coral_nexus/C053/attempt-002/packages
+package_dir: matmul_kblock
+kernel: K-MATMUL-KBLOCK
+mode_table: reference
+launch_slot: A
+max_cycles: 40000

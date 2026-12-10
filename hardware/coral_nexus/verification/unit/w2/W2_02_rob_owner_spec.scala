@@ -42,6 +42,7 @@ class W2_02_RobOwnerSpec extends AnyFreeSpec with ChiselSim {
     for (c <- 0 until dut.io.perCtxGen.length) {
       dut.io.perCtxGen(c).poke(0.U)
       dut.io.perCtxReset(c).poke(false.B)
+      dut.io.perCtxCancelled(c).poke(false.B)
     }
     for (i <- 0 until dut.io.inst.length) {
       dut.io.dispatchOpSeq(i).poke(0.U)
@@ -385,6 +386,48 @@ class W2_02_RobOwnerSpec extends AnyFreeSpec with ChiselSim {
       dut.clock.step()
       idleInputs(dut)
       dut.io.perCtxEmpty(0).expect(true.B)
+    }
+  }
+
+  "Cancelled tail control-flow branch drains cleanly without waiting on flushed fetch" in {
+    val p = makeParams(2)
+    val BNE_BACK = "hfc0e1ae3".U(32.W)
+    simulate(new RetirementPartitionBank(p, mini = false)) { dut =>
+      dut.reset.poke(true.B)
+      idleInputs(dut)
+      dut.clock.step()
+      dut.reset.poke(false.B)
+      dut.clock.step()
+
+      // Dispatch a BNE branch as the sole (tail) entry in Context 0 and Context 1.
+      for (ctx <- 0 until 2) {
+        dut.io.activeCtx.poke(ctx.U)
+        dut.io.dispatchOpSeq(0).poke(10.U)
+        dut.io.inst(0).valid.poke(true.B)
+        dut.io.inst(0).bits.addr.poke("h00a4".U)
+        dut.io.inst(0).bits.inst.poke(BNE_BACK)
+        dut.io.branch(0).poke(true.B)
+        dut.io.targets(0).poke("h0078".U)
+        dut.clock.step()
+        idleInputs(dut)
+      }
+
+      // Neither Context has a successor instruction -> both hold their tail branch.
+      dut.io.perCtxEmpty(0).expect(false.B)
+      dut.io.perCtxEmpty(1).expect(false.B)
+      dut.io.perCtxDeqReady(0).expect(0.U)
+      dut.io.perCtxDeqReady(1).expect(0.U)
+
+      // Assert perCtxCancelled(0) only: Context 0's tail branch drains cleanly with no trap,
+      // while non-cancelled Context 1 stays held waiting for its real successor.
+      dut.io.perCtxCancelled(0).poke(true.B)
+      dut.io.perCtxDeqReady(0).expect(1.U)
+      dut.io.perCtxTrapRetired(0).expect(false.B)
+      dut.io.perCtxDeqReady(1).expect(0.U)
+      dut.clock.step()
+      idleInputs(dut)
+      dut.io.perCtxEmpty(0).expect(true.B)
+      dut.io.perCtxEmpty(1).expect(false.B)
     }
   }
 }

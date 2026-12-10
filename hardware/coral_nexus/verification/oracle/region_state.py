@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 H = HERE.parents[1]
 DECL_ABI_PATH = H / "protocol/w3_vme_decl_abi_v1.json"
 MODE_TABLES_PATH = H / "protocol/w3_vme_mode_tables_v1.json"
+C048_MODE_TABLES_PATH = H / "protocol/w5_c048_mode_tables_v1.json"
 
 DECL_KINDS = frozenset({"REGION_START", "REGION_END", "CHAIN_FIRST", "CHAIN_CONTINUE", "CHAIN_FINAL"})
 DRAIN_WHITELIST_OPS = frozenset({"vtmv.v.t", "vfncvtbf16.f.f.w", "vse16.v"})
@@ -89,11 +90,14 @@ class SealedModePolicy:
 def load_sealed_mode_policy(
   table_name: str = "reference", *, tables_path: Path = MODE_TABLES_PATH
 ) -> SealedModePolicy:
-  """Load one sealed mode table (`reference` or `tail`) from `w3_vme_mode_tables_v1.json`."""
-  doc = json.loads(tables_path.read_text())
-  if table_name not in doc or not isinstance(doc[table_name], dict):
-    raise RegionOracleFault("UNREGISTERED_MODE", f"mode table {table_name!r} not in {tables_path.name}")
-  return SealedModePolicy.from_table_dict(table_name, doc[table_name])
+  """Load one sealed mode table (`reference`, `tail`, or `c048_tm12`) from sealed protocol JSONs."""
+  for path in (tables_path, C048_MODE_TABLES_PATH):
+    if not path.is_file():
+      continue
+    doc = json.loads(path.read_text())
+    if table_name in doc and isinstance(doc[table_name], dict):
+      return SealedModePolicy.from_table_dict(table_name, doc[table_name])
+  raise RegionOracleFault("UNREGISTERED_MODE", f"mode table {table_name!r} not in sealed mode tables")
 
 
 def load_sealed_fault_catalog(*, abi_path: Path = DECL_ABI_PATH) -> dict[str, str]:

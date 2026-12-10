@@ -1,0 +1,665 @@
+schema: cn_w3_scenario_matrix/v1
+card: C053
+workstream: W3-05
+target: cs1_c2
+rtl_tile_mask: "0x1"
+numeric_profile: w3_bf16_fp32_rod_v1
+kd_refs:
+  - KD-01
+  - KD-02
+  - KD-03
+  - KD-04
+deferred_to_cs2:
+  - T-28/n2
+  - T-31/cs2_completion
+  - T-68/n2
+t_rows_covered:
+  - T-05
+  - T-06
+  - T-28/n1
+  - T-29
+  - T-31/cs1_subset
+  - T-32
+  - T-62
+  - T-68/n1
+family_coverage:
+  vme:
+    - matmul_kblock
+    - conv_im2col
+    - qk_transpose
+    - av_product
+  rvv:
+    - add
+    - relu
+    - pow
+    - reduce_sum
+    - rope
+    - packing
+  softmax_norm:
+    - softmax
+    - softmax_online
+    - norm
+  recurrence:
+    - recurrence_kv
+    - scan_prefix
+  scalar:
+    - scalar_ctl_v1
+scenarios:
+  - name: w3_vme_families
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_families.yaml
+    driver_schema: cn_vme_onetile/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-28/n1, T-29, T-62]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+    mode_tables: [reference, c048_tm12]
+    subcases:
+      - name: matmul_kblock
+        family: matmul_kblock
+        variant: full
+        package_dir: matmul_kblock
+        mode_table: reference
+      - name: matmul_kblock_tail
+        family: matmul_kblock
+        variant: tail
+        package_dir: matmul_kblock_tail
+        mode_table: c048_tm12
+      - name: conv_im2col
+        family: conv_im2col
+        variant: full
+        package_dir: conv_im2col
+        mode_table: reference
+      - name: conv_im2col_tail
+        family: conv_im2col
+        variant: tail
+        package_dir: conv_im2col_tail
+        mode_table: c048_tm12
+      - name: qk_transpose
+        family: qk_transpose
+        variant: full
+        package_dir: qk_transpose
+        mode_table: reference
+      - name: qk_transpose_tail
+        family: qk_transpose
+        variant: tail
+        package_dir: qk_transpose_tail
+        mode_table: c048_tm12
+      - name: av_product
+        family: av_product
+        variant: full
+        package_dir: av_product
+        mode_table: reference
+      - name: av_product_tail
+        family: av_product
+        variant: tail
+        package_dir: av_product_tail
+        mode_table: c048_tm12
+
+  - name: w3_vme_dual_contention
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_dual_contention.yaml
+    driver_schema: cn_vme_dual_onetile/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-28/n1, T-62, T-68/n1]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/w5_matmul_dual.yaml
+    mode_tables: [reference]
+    mode_order: [ctx1, ctx0, dual]
+    subcases:
+      - name: ctx1
+        family: matmul_kblock
+        variant: dual_solo_ctx1
+        package_dir: matmul_kblock
+        mode_table: reference
+      - name: ctx0
+        family: matmul_kblock
+        variant: dual_solo_ctx0
+        package_dir: matmul_kblock
+        mode_table: reference
+      - name: dual
+        family: matmul_kblock
+        variant: dual_concurrent
+        package_dir: matmul_kblock
+        mode_table: reference
+
+  - name: w3_vme_malignant_numeric
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_malignant_numeric.yaml
+    driver_schema: cn_w3_vme_e2e/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-29, T-62]
+    oracle_ref: hardware/coral_nexus/verification/oracle/w3_malignant_scenarios.py
+    mode_tables: [reference, c048_tm12]
+    kd_refs: [KD-01, KD-02, KD-03, KD-04]
+    subcases:
+      - name: matmul_kblock_malignant
+        family: matmul_kblock
+        variant: full_malignant
+        package_dir: matmul_kblock
+        mode_table: reference
+      - name: matmul_kblock_tail_malignant
+        family: matmul_kblock
+        variant: tail_malignant
+        package_dir: matmul_kblock_tail
+        mode_table: c048_tm12
+
+  - name: w3_rvv_families
+    path: hardware/coral_nexus/verification/scenarios/w3_rvv_families.yaml
+    driver_schema: cn_rvv_onetile/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-31/cs1_subset]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/w5_rvv_smoke.yaml
+    mode_tables: [none]
+    subcases:
+      - { name: add, family: add, variant: full, package_dir: add }
+      - { name: add_tail, family: add, variant: tail, package_dir: add_tail }
+      - { name: relu, family: relu, variant: full, package_dir: relu }
+      - { name: relu_tail, family: relu, variant: tail, package_dir: relu_tail }
+      - { name: pow, family: pow, variant: full, package_dir: pow }
+      - { name: pow_tail, family: pow, variant: tail, package_dir: pow_tail }
+      - {
+          name: reduce_sum,
+          family: reduce_sum,
+          variant: full,
+          package_dir: reduce_sum,
+        }
+      - {
+          name: reduce_sum_tail,
+          family: reduce_sum,
+          variant: tail,
+          package_dir: reduce_sum_tail,
+        }
+      - { name: rope, family: rope, variant: full, package_dir: rope }
+      - { name: rope_tail, family: rope, variant: tail, package_dir: rope_tail }
+      - { name: packing, family: packing, variant: full, package_dir: packing }
+      - {
+          name: packing_tail,
+          family: packing,
+          variant: tail,
+          package_dir: packing_tail,
+        }
+
+  - name: w3_softmax_norm_families
+    path: hardware/coral_nexus/verification/scenarios/w3_softmax_norm_families.yaml
+    driver_schema: cn_softmax_onetile/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-31/cs1_subset]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/w5_softmax_smoke.yaml
+    mode_tables: [none]
+    subcases:
+      - { name: softmax, family: softmax, variant: full, package_dir: softmax }
+      - {
+          name: softmax_tail,
+          family: softmax,
+          variant: tail,
+          package_dir: softmax_tail,
+        }
+      - {
+          name: softmax_online,
+          family: softmax_online,
+          variant: full,
+          package_dir: softmax_online,
+        }
+      - {
+          name: softmax_online_tail,
+          family: softmax_online,
+          variant: tail,
+          package_dir: softmax_online_tail,
+        }
+      - { name: norm, family: norm, variant: full, package_dir: norm }
+      - { name: norm_tail, family: norm, variant: tail, package_dir: norm_tail }
+
+  - name: w3_recurrence_families
+    path: hardware/coral_nexus/verification/scenarios/w3_recurrence_families.yaml
+    driver_schema: cn_recurrence_onetile/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-31/cs1_subset, T-32]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/w5_recurrence_smoke.yaml
+    mode_tables: [none]
+    subcases:
+      - {
+          name: recurrence_kv,
+          family: recurrence_kv,
+          variant: full,
+          package_dir: recurrence_kv,
+        }
+      - {
+          name: recurrence_kv_tail,
+          family: recurrence_kv,
+          variant: tail,
+          package_dir: recurrence_kv_tail,
+        }
+      - {
+          name: scan_prefix,
+          family: scan_prefix,
+          variant: full,
+          package_dir: scan_prefix,
+        }
+      - {
+          name: scan_prefix_tail,
+          family: scan_prefix,
+          variant: tail,
+          package_dir: scan_prefix_tail,
+        }
+
+  - name: w3_scalar_foundation
+    path: hardware/coral_nexus/verification/scenarios/w3_scalar_foundation.yaml
+    driver_schema: cn_one_tile_scalar_smoke/v1
+    class: positive
+    expected_outcome: PASS
+    expected_exit_code: 0
+    t_rows: [T-05, T-06]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+    mode_tables: [none]
+    subcases:
+      - {
+          name: ".",
+          family: scalar_ctl_v1,
+          variant: full,
+          package_dir: scalar_ctl_v1,
+        }
+
+  - name: w3_vme_cancel
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_cancel.yaml
+    driver_schema: cn_w3_vme_e2e/v1
+    class: negative_cancel
+    expected_outcome: CANCELLED
+    expected_exit_code: 1
+    t_rows: [T-62, T-68/n1]
+    oracle_ref: hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json
+    mode_tables: [reference]
+    subcases:
+      - {
+          name: ".",
+          family: matmul_kblock,
+          variant: cancel_in_flight,
+          package_dir: matmul_kblock,
+          mode_table: reference,
+        }
+
+  - name: w3_vme_bad_digest_fault
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_bad_digest_fault.yaml
+    driver_schema: cn_w3_vme_e2e/v1
+    class: negative_fault
+    expected_outcome: FAULT
+    expected_exit_code: 1
+    t_rows: [T-05, T-62]
+    oracle_ref: hardware/coral_nexus/protocol/cn_protocol_v1.yaml
+    mode_tables: [reference]
+    subcases:
+      - {
+          name: ".",
+          family: matmul_kblock,
+          variant: runtime_fault_bad_digest,
+          package_dir: matmul_kblock,
+          mode_table: reference,
+        }
+
+  - name: w3_vme_missing_mset_fault
+    path: hardware/coral_nexus/verification/scenarios/w3_vme_missing_mset_fault.yaml
+    driver_schema: cn_w3_vme_e2e/v1
+    class: negative_fault
+    expected_outcome: FAULT
+    expected_exit_code: 1
+    t_rows: [T-62]
+    oracle_ref: hardware/coral_nexus/protocol/w3_vme_decl_abi_v1.json
+    mode_tables: [reference]
+    subcases:
+      - {
+          name: ".",
+          family: matmul_kblock,
+          variant: runtime_fault_missing_mset,
+          package_dir: matmul_kblock,
+          mode_table: reference,
+        }
+
+  - name: w3_scalar_bad_digest_fault
+    path: hardware/coral_nexus/verification/scenarios/w3_scalar_bad_digest_fault.yaml
+    driver_schema: cn_one_tile_scalar_smoke/v1
+    class: negative_fault
+    expected_outcome: FAULT
+    expected_exit_code: 1
+    t_rows: [T-05]
+    oracle_ref: hardware/coral_nexus/verification/scenarios/t58_cold_warm.yaml
+    mode_tables: [none]
+    subcases:
+      - {
+          name: ".",
+          family: scalar_ctl_v1,
+          variant: runtime_fault_bad_digest,
+          package_dir: scalar_ctl_v1,
+        }
+
+# Explicit positive-to-negative pairing (C053 R9):
+# - Every VME template (all 8 full/tail templates) is paired with static loader negative checks
+#   (counted separately from RTL runtime faults) plus runtime fault/cancel coverage.
+# - RVV, softmax/norm, recurrence, and scalar rows carry explicit not_applicable notes for VME
+#   region/mode declarations and are paired with pre-install bad-digest fault coverage.
+negative_pairing:
+  vme_templates:
+    - template: matmul_kblock
+      mode_table: reference
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - { scenario: w3_vme_cancel, layer: runtime_cancel, reason: CANCELLED }
+        - {
+            scenario: w3_vme_bad_digest_fault,
+            layer: pre_install_fault,
+            reason: INVALID_DESCRIPTOR,
+          }
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+          }
+    - template: matmul_kblock_tail
+      mode_table: c048_tm12
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: conv_im2col
+      mode_table: reference
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: conv_im2col_tail
+      mode_table: c048_tm12
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: qk_transpose
+      mode_table: reference
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: qk_transpose_tail
+      mode_table: c048_tm12
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: av_product
+      mode_table: reference
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+    - template: av_product_tail
+      mode_table: c048_tm12
+      static_negatives:
+        - {
+            kind: corrupt_elf_text,
+            layer: loader_static,
+            reason: text_digest_mismatch,
+          }
+        - {
+            kind: bad_release_package_hash,
+            layer: loader_static,
+            reason: release_package_hash_mismatch,
+          }
+        - {
+            kind: bad_mode_table,
+            layer: loader_static,
+            reason: unregistered_or_disabled_mode_table,
+          }
+        - {
+            kind: bad_asm_ranges,
+            layer: loader_static,
+            reason: invalid_sealed_asm_ranges,
+          }
+        - {
+            kind: bad_policy_pin,
+            layer: loader_static,
+            reason: policy_pin_digest_mismatch,
+          }
+      runtime_negatives:
+        - {
+            scenario: w3_vme_missing_mset_fault,
+            layer: runtime_region_fault,
+            reason: F8:MISSING_RESTORE_PREAMBLE,
+            shared_mechanism: vme_decl_front,
+          }
+  non_vme_families:
+    - scenario: w3_rvv_families
+      vme_decl_negative: not_applicable (no VME region/mode declarations)
+      paired_runtime_negative:
+        {
+          scenario: w3_scalar_bad_digest_fault,
+          layer: pre_install_fault,
+          reason: INVALID_DESCRIPTOR,
+        }
+    - scenario: w3_softmax_norm_families
+      vme_decl_negative: not_applicable (no VME region/mode declarations)
+      paired_runtime_negative:
+        {
+          scenario: w3_scalar_bad_digest_fault,
+          layer: pre_install_fault,
+          reason: INVALID_DESCRIPTOR,
+        }
+    - scenario: w3_recurrence_families
+      vme_decl_negative: not_applicable (no VME region/mode declarations)
+      paired_runtime_negative:
+        {
+          scenario: w3_scalar_bad_digest_fault,
+          layer: pre_install_fault,
+          reason: INVALID_DESCRIPTOR,
+        }
+    - scenario: w3_scalar_foundation
+      vme_decl_negative: not_applicable (no VME region/mode declarations)
+      paired_runtime_negative:
+        {
+          scenario: w3_scalar_bad_digest_fault,
+          layer: pre_install_fault,
+          reason: INVALID_DESCRIPTOR,
+        }

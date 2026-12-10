@@ -211,6 +211,23 @@ module tb_c048_native_units
     step(); ctx_cancel[1] = 1'b0; te_valid[1] = 1'b0; step();
     chk(!fw_valid[1], "cancel publishes no success snapshot");
 
+    // C053 R3b: open -> cancel -> cancel drops (endpoint leaves T_RUNNING) -> RETIRE
+    // (task_end_valid) must close cleanly with zero fault and zero snapshot; a second
+    // unmatched task_end_valid must still fail closed with fw_fault=1.
+    tb_valid[1] = 1'b1; tb_gen[1] = 16'd4;
+    step(); tb_valid[1] = 1'b0;
+    ctx_cancel[1] = 1'b1;
+    step(); ctx_cancel[1] = 1'b0;
+    step();
+    te_valid[1] = 1'b1; te_ok[1] = 1'b1;
+    step(); te_valid[1] = 1'b0; te_ok[1] = 1'b0;
+    chk(!fw_fault && !fw_valid[1], "cancel-then-retire closes cleanly without spurious fault or snapshot");
+    // Unmatched second task_end_valid must still fault.
+    te_valid[1] = 1'b1; te_ok[1] = 1'b1;
+    step(); te_valid[1] = 1'b0; te_ok[1] = 1'b0;
+    chk(fw_fault, "second unmatched task_end_valid still faults");
+    step();
+
     // ---- settle tracker: exact tag match, out of order ----
     st_acc_valid[0] = 1'b1; st_acc_tile[0] = 1'b1; st_acc_ctx[0] = '0;
     st_acc_gen[0] = 16'd1; st_acc_tag[0] = (64'd34 << 13) | 64'haa;

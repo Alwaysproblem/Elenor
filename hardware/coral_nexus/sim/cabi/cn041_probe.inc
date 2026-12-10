@@ -171,6 +171,99 @@ void cn041_probe_tick(CnSim* sim) {
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_bank[c]));
     cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
   }
+  // ---- C053 R2 passive VME region/lease/mode/output hardware probe ----
+  if (sim->probe.vme_region != nullptr && !sim->probe.vme_region_err) {
+    const uint8_t ibusy = (uint8_t)(rp->coral_tile_scalar_top__DOT__cnpr_vme_inst_busy & 1u);
+    const uint8_t iown = (uint8_t)(rp->coral_tile_scalar_top__DOT__cnpr_vme_inst_owner & 0xFFu);
+    const uint64_t irid = (uint64_t)rp->coral_tile_scalar_top__DOT__cnpr_vme_inst_region_id;
+    if (!sim->probe.inst_state_init || ibusy != sim->probe.prev_inst_busy ||
+        iown != sim->probe.prev_inst_owner || irid != sim->probe.prev_inst_region_id) {
+      std::snprintf(line, sizeof(line),
+          "{\"edge\":%llu,\"event\":\"vme_inst_state\",\"inst_busy\":%u,"
+          "\"inst_owner\":%u,\"inst_region_id\":%llu}",
+          (unsigned long long)edge, (unsigned)ibusy, (unsigned)iown,
+          (unsigned long long)irid);
+      cn041_write(sim->probe.vme_region, sim->probe.vme_region_err,
+                  sim->probe.vme_region_records, line);
+      sim->probe.inst_state_init = true;
+      sim->probe.prev_inst_busy = ibusy;
+      sim->probe.prev_inst_owner = iown;
+      sim->probe.prev_inst_region_id = irid;
+    }
+    const uint8_t fsv_now = (uint8_t)rp->coral_tile_scalar_top__DOT__cnpr_vme_final_store_visible;
+    const uint8_t mvor_now = (uint8_t)rp->coral_tile_scalar_top__DOT__cnpr_vme_mv_output_ready;
+    for (uint32_t c = 0; c < nctx; ++c) {
+      const uint32_t mask = 1u << c;
+      const uint64_t cgen = cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_ctx_gen_flat, c * 16u, 16u);
+      const uint64_t rid = cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_region_id_flat, c * 64u, 64u);
+      const uint32_t phase = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_lease_phase_flat, c * 3u, 3u);
+      const uint32_t mstate = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_df_mode_state_flat, c * 4u, 4u);
+      auto emit_ev = [&](const char* ev_name, const char* extra) {
+        std::snprintf(line, sizeof(line),
+            "{\"edge\":%llu,\"event\":\"%s\",\"ctx\":%u,\"ctx_gen\":%llu,"
+            "\"region_id\":%llu,\"lease_phase\":%u,\"mode_state\":%u,"
+            "\"inst_busy\":%u,\"inst_owner\":%u,\"inst_region_id\":%llu%s}",
+            (unsigned long long)edge, ev_name, (unsigned)c, (unsigned long long)cgen,
+            (unsigned long long)rid, (unsigned)phase, (unsigned)mstate,
+            (unsigned)ibusy, (unsigned)iown, (unsigned long long)irid, extra);
+        cn041_write(sim->probe.vme_region, sim->probe.vme_region_err,
+                    sim->probe.vme_region_records, line);
+      };
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_decl_wr & mask) != 0u) {
+        char extra[96];
+        const uint32_t dk = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_decl_kind_flat, c * 3u, 3u);
+        const uint32_t cid = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_decl_cid_flat, c * 8u, 8u);
+        std::snprintf(extra, sizeof(extra), ",\"decl_kind\":%u,\"chain_id\":%u", dk, cid);
+        emit_ev("decl_wr", extra);
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_e1_grant & mask) != 0u) {
+        emit_ev("e1_grant", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_e1_park & mask) != 0u) {
+        emit_ev("e1_park", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_wake_pulse & mask) != 0u) {
+        emit_ev("wake_pulse", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_e2_accept & mask) != 0u) {
+        emit_ev("e2_accept", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_op_settle & mask) != 0u) {
+        emit_ev("op_settle", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_end_accept & mask) != 0u) {
+        emit_ev("end_accept", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_state_free & mask) != 0u) {
+        emit_ev("state_free", "");
+      }
+      if (((rp->coral_tile_scalar_top__DOT__cnpr_vme_rdone_valid &
+            rp->coral_tile_scalar_top__DOT__cnpr_vme_rdone_ack) & mask) != 0u) {
+        emit_ev("w6_region_done_ack", "");
+      }
+      if (((rp->coral_tile_scalar_top__DOT__cnpr_vme_fail_valid &
+            rp->coral_tile_scalar_top__DOT__cnpr_vme_fail_ack) & mask) != 0u) {
+        emit_ev("w6_fail_term_ack", "");
+      }
+      if ((rp->coral_tile_scalar_top__DOT__cnpr_vme_df_fault_pulse & mask) != 0u) {
+        char extra[128];
+        const uint32_t fc = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_df_fault_code_flat, c * 6u, 6u);
+        const uint32_t fg = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_df_fault_group_flat, c * 4u, 4u);
+        const uint32_t fseq = (uint32_t)cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_vme_df_fault_op_seq_flat, c * 32u, 32u);
+        std::snprintf(extra, sizeof(extra),
+            ",\"fault_code\":%u,\"fault_group\":%u,\"op_seq\":%u", fc, fg, fseq);
+        emit_ev("df_fault_pulse", extra);
+      }
+      if (((fsv_now & mask) != 0u) && ((sim->probe.prev_final_store_vis & mask) == 0u)) {
+        emit_ev("final_store_visible", "");
+      }
+      if (((mvor_now & mask) != 0u) && ((sim->probe.prev_mv_out_ready & mask) == 0u)) {
+        emit_ev("mv_output_ready", "");
+      }
+    }
+    sim->probe.prev_final_store_vis = fsv_now;
+    sim->probe.prev_mv_out_ready = mvor_now;
+  }
 #endif
   if (rp->coral_tile_scalar_top__DOT__cnpr_t09_req_fire) {
     std::snprintf(line, sizeof(line),
@@ -650,9 +743,12 @@ bool cn041_probe_open(CnSim* sim) {
     }
     return true;
   };
-  const bool ok = open_one("probes.txt", &sim->probe.life) &&
-                  open_one("arch_raw.jsonl", &sim->probe.arch) &&
-                  open_one("issue_raw.jsonl", &sim->probe.issue);
+  bool ok = open_one("probes.txt", &sim->probe.life) &&
+            open_one("arch_raw.jsonl", &sim->probe.arch) &&
+            open_one("issue_raw.jsonl", &sim->probe.issue);
+#if defined(CN_VME_NATIVE)
+  ok = ok && open_one("vme_region_raw.jsonl", &sim->probe.vme_region);
+#endif
   if (!ok) {
     // no half-open probe: close whatever opened so nothing partially written
     // can masquerade as evidence.
@@ -662,6 +758,12 @@ bool cn041_probe_open(CnSim* sim) {
         *f = nullptr;
       }
     }
+#if defined(CN_VME_NATIVE)
+    if (sim->probe.vme_region != nullptr) {
+      std::fclose(sim->probe.vme_region);
+      sim->probe.vme_region = nullptr;
+    }
+#endif
     return false;
   }
   auto* rp = sim->top->rootp;
@@ -681,7 +783,18 @@ bool cn041_probe_open(CnSim* sim) {
       "{\"schema\":\"cn_probe_issue/v1\",\"tile\":%llu,\"lanes\":4}",
       (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id);
   cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, hdr);
+#if defined(CN_VME_NATIVE)
+  std::snprintf(hdr, sizeof(hdr),
+      "{\"schema\":\"cn_probe_vme_region/v1\",\"tile\":%llu,\"contexts\":%llu,\"instances\":1}",
+      (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id,
+      (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_context_count);
+  cn041_write(sim->probe.vme_region, sim->probe.vme_region_err,
+              sim->probe.vme_region_records, hdr);
+  sim->probe.active = !sim->probe.life_err && !sim->probe.arch_err &&
+                      !sim->probe.issue_err && !sim->probe.vme_region_err;
+#else
   sim->probe.active = !sim->probe.life_err && !sim->probe.arch_err && !sim->probe.issue_err;
+#endif
   if (!sim->probe.active) {
     std::fprintf(stderr, "cn041 probe: header write failure, probe disabled\n");
   }
@@ -714,6 +827,11 @@ void cn041_probe_close(CnSim* sim) {
   finish(sim->probe.life, sim->probe.life_err, sim->probe.life_records, sim->probe.active);
   finish(sim->probe.arch, sim->probe.arch_err, sim->probe.arch_records, sim->probe.active);
   finish(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, sim->probe.active);
+#if defined(CN_VME_NATIVE)
+  finish(sim->probe.vme_region, sim->probe.vme_region_err,
+         sim->probe.vme_region_records, sim->probe.active);
+  sim->probe.vme_region = nullptr;
+#endif
   sim->probe.life = nullptr;
   sim->probe.arch = nullptr;
   sim->probe.issue = nullptr;

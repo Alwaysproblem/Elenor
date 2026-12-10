@@ -50,6 +50,7 @@ from .incomplete import build_incomplete_document, write_incomplete
 from .program_prepare import load_program_release, prepare_program_release
 from .program_service import TrustedVmeProgramSetup
 from .rtl_backend import RtlTileBackend
+from .w3_trace_capture import CosimTraceSession, probe_env, trace_summary
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCENARIO_SCHEMA = "cn_one_tile_scalar_smoke/v1"
@@ -439,11 +440,7 @@ def scalar_launch_setup_for(loaded: LoadedPackage) -> cn_abi.TrustedProgramSetup
 
 
 def trusted_vme_setup_for(
-  loaded: Any,
-  *,
-  program_epoch: int = 0,
-  program_id: int | None = None,
-  slot_address: int | None = None,
+  loaded: Any, *, program_epoch: int = 0, program_id: int | None = None, slot_address: int | None = None
 ) -> TrustedVmeProgramSetup:
   """Build the reusable trusted C039 + C045 setup adapter payload for one Loader-verified package."""
   (kernel,) = loaded.view["binding_manifest"]["kernels"]
@@ -494,6 +491,7 @@ def trusted_vme_setup_for(
     vme_policy_words=policy_words,
     asm_ranges=tuple(tuple(r) for r in native["asm_ranges"]) if native is not None else (),
   )
+
 
 # ---------------------------------------------------------------------------
 # target config
@@ -827,6 +825,10 @@ def _run_cosim_impl(
     from .native_rvv import run_plan as run_rvv_plan
 
     return run_rvv_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
+  if isinstance(document, dict) and document.get("schema") == "cn_w3_vme_e2e/v1":
+    from .native_vme_w3 import run_plan as run_w3_vme_plan
+
+    return run_w3_vme_plan(document, scenario_path, config_path, target, library, rtl_tile_mask, out_dir)
   scen = validate_scenario(document, source=str(scenario_path))
 
   library_path = Path(library) if library is not None else (REPO_ROOT / DEFAULT_LIBRARY)
@@ -919,72 +921,100 @@ def _run_cosim_impl(
 
   # ---- machine construction ------------------------------------------------------------------
   store = ByteStore()
-  ports = {
-    tile: RtlTileBackend(
-      tile, library=library_path, is_unit_stub=False, setups=(setup,), incomplete_out_dir=out_dir
-    )
-    for tile in rtl_tiles
-  }
-  group = TileGroup(
-    hw,
-    fidelity=sim.fidelity,
-    context_count=context_count,
-    byte_store=store,
-    backend_kind="rtl",
-    boundary_ports=ports,
+  probe_dir = out_dir / "probe"
+  inject_ref = (
+    "bad_digest"
+    if scen.inject_program_byte_offset is not None
+    else ("suppress_retire" if scen.suppress_retire_authorization else "none")
+  )
+  trace = CosimTraceSession(
+    out_dir=out_dir / "trace",
+    probe_dir=probe_dir,
+    hw=hw,
+    run_id=f"scalar_{scen.name}",
+    window_id="w0",
+    scenario_id=scen.name,
+    t_id="T-05",
+    config_refs={"inject_plan_ref": inject_ref},
+    notes=f"scalar_smoke {scen.name} slot={scen.launch_slot}",
   )
   tier = evidence_tier(num_tiles, rtl_tile_mask, backend)
-
-  cycle = 0
-  init_limit = 10000
-  while not group.profile_controller.initialized:
-    if cycle >= init_limit:
-      raise CosimInputError("the Group profile controller never initialized")
-    group.profile_controller.step(cycle)
-    cycle += 1
-
-  group.begin_launch(program, bindings)
-
-  prepared = prepare_program_release(release, hbm=group.hbm)
-  manager = group.program_table
-  identities = {}
-  for tile in rtl_tiles:
-    identities = prepared.attach(manager, tile)
-  identity = identities[scen.launch_slot]
-  for role_id, role in sorted(entry.role_bindings.items()):
-    group.admission.register_launch(
-      entry.binding_id, role_id=role_id, identity=identity, descriptors=tuple(launch_descriptors(role))
-    )
-
-  # ---- deterministic corruption (negative scenarios only, before any execution) ---------------
-  if scen.inject_program_byte_offset is not None:
-    if scen.inject_program_byte_offset >= len(launched.text):
-      raise CosimInputError(
-        f"inject offset {scen.inject_program_byte_offset} is outside the {len(launched.text)}-byte text"
+  reset_evidence: dict[str, Any] | None = None
+  with probe_env(probe_dir):
+    ports = {
+      tile: RtlTileBackend(
+        tile, library=library_path, is_unit_stub=False, setups=(setup,), incomplete_out_dir=out_dir
       )
-    source_iova = int(release.scenario["slots"][scen.launch_slot]["hbm_iova"])
-    address = source_iova + scen.inject_program_byte_offset
-    original = store.read_hbm(address, 1)
-    store.seed_hbm(address, bytes([original[0] ^ 0xFF]))
+      for tile in rtl_tiles
+    }
+    try:
+      group = TileGroup(
+        hw,
+        tracer=trace.tracer,
+        fidelity=sim.fidelity,
+        context_count=context_count,
+        memory_trace=True,
+        byte_store=store,
+        backend_kind="rtl",
+        boundary_ports=ports,
+      )
+      trace.bind(ports)
 
-  input_binding = bindings[scen.input_binding]
-  store.seed_hbm(input_binding.base_iova, scen.input_bytes)
-  output_binding = bindings[scen.output_binding]
-  store.validate_seed_coverage()
+      cycle = 0
+      init_limit = 10000
+      while not group.profile_controller.initialized:
+        if cycle >= init_limit:
+          raise CosimInputError("the Group profile controller never initialized")
+        group.profile_controller.step(cycle)
+        cycle += 1
 
-  group.load_task(entry, input_bindings=bindings)
+      group.begin_launch(program, bindings)
 
-  # ---- execution -----------------------------------------------------------------------------
-  # Negative injection: the RETIRE authorization wire is disconnected. The RTL retires every
-  # instruction natively and RETIRE_READY may still bind, but the coordinator's advance() grants
-  # nothing, so the admission ticket never closes and the budget must expire as INCOMPLETE.
-  if scen.suppress_retire_authorization:
-    group.retirement.suppress_authorization = True
-  observed = drive_group(group, ports, cycle, scen.max_cycles)
-  cycle, retirements, status = observed.end_cycle, observed.retirements, observed.status
-  credit_closed, seq_closed = observed.credit_closed, observed.seq_closed
-  staged_clear, unclosed = observed.staged_clear, observed.unclosed
+      prepared = prepare_program_release(release, hbm=group.hbm)
+      manager = group.program_table
+      identities = {}
+      for tile in rtl_tiles:
+        identities = prepared.attach(manager, tile)
+      identity = identities[scen.launch_slot]
+      for role_id, role in sorted(entry.role_bindings.items()):
+        group.admission.register_launch(
+          entry.binding_id, role_id=role_id, identity=identity, descriptors=tuple(launch_descriptors(role))
+        )
+
+      # ---- deterministic corruption (negative scenarios only, before any execution) ---------------
+      if scen.inject_program_byte_offset is not None:
+        if scen.inject_program_byte_offset >= len(launched.text):
+          raise CosimInputError(
+            f"inject offset {scen.inject_program_byte_offset} is outside the {len(launched.text)}-byte text"
+          )
+        source_iova = int(release.scenario["slots"][scen.launch_slot]["hbm_iova"])
+        address = source_iova + scen.inject_program_byte_offset
+        original = store.read_hbm(address, 1)
+        store.seed_hbm(address, bytes([original[0] ^ 0xFF]))
+
+      input_binding = bindings[scen.input_binding]
+      store.seed_hbm(input_binding.base_iova, scen.input_bytes)
+      output_binding = bindings[scen.output_binding]
+      store.validate_seed_coverage()
+
+      group.load_task(entry, input_bindings=bindings)
+
+      # ---- execution -----------------------------------------------------------------------------
+      # Negative injection: the RETIRE authorization wire is disconnected. The RTL retires every
+      # instruction natively and RETIRE_READY may still bind, but the coordinator's advance() grants
+      # nothing, so the admission ticket never closes and the budget must expire as INCOMPLETE.
+      if scen.suppress_retire_authorization:
+        group.retirement.suppress_authorization = True
+      observed = drive_group(group, ports, cycle, scen.max_cycles, after_step=trace.step)
+      cycle, retirements, status = observed.end_cycle, observed.retirements, observed.status
+      credit_closed, seq_closed = observed.credit_closed, observed.seq_closed
+      staged_clear, unclosed = observed.staged_clear, observed.unclosed
+    finally:
+      for port in ports.values():
+        port.close()
+
   if observed.incomplete is not None:
+    trace.finish(end_cycle=cycle, fault_segment=True, run_checkers=True)
     doc = observed.incomplete
     path = write_incomplete(out_dir, doc)
     suffix = "; negative outcome satisfied" if scen.negative else ""
@@ -996,6 +1026,12 @@ def _run_cosim_impl(
     output_actual: bytes | None = store.read_hbm(output_binding.base_iova, len(scen.output_bytes))
   except MemoryInvariantError:
     output_actual = None
+  trace_res = trace.finish(
+    end_cycle=cycle,
+    fault_segment=(scen.negative or bool(group.sequencer.faulted)),
+    final_memory=output_actual,
+    run_checkers=True,
+  )
   byte_failures = compare_bytes_exact(scen.output_bytes, output_actual)
   golden_failures = list(byte_failures)
   if scen.expect_retire_records is not None and len(retirements) != scen.expect_retire_records:
@@ -1019,7 +1055,6 @@ def _run_cosim_impl(
   out_dir.mkdir(parents=True, exist_ok=True)
   (out_dir / "retirements.jsonl").write_bytes(retire_bytes)
 
-  reset_evidence: dict[str, Any] | None = None
   if scen.negative:
     reset_evidence = _post_reset_closure(group)
 
@@ -1107,6 +1142,7 @@ def _run_cosim_impl(
       "failures": golden_failures,
     },
     "reset_closure": reset_evidence,
+    "trace": trace_summary(trace_res),
     "native_services": group.native_services.snapshot()["stats"],
   }
   _write_json(out_dir / "report.json", report)

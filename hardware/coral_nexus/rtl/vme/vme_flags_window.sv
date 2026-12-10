@@ -68,7 +68,8 @@ module vme_flags_window #(
   output logic                              fault_o
 );
 
-  logic                       open_q   [CONTEXT_COUNT];
+  logic                       open_q     [CONTEXT_COUNT];
+  logic                       cancelled_q[CONTEXT_COUNT];
   logic [GEN_W-1:0]           win_gen_q[CONTEXT_COUNT];
   logic [63:0]                win_pid_q[CONTEXT_COUNT];
   logic [63:0]                win_ver_q[CONTEXT_COUNT];
@@ -113,6 +114,7 @@ module vme_flags_window #(
       fault_q <= 1'b0;
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         open_q[c]      <= 1'b0;
+        cancelled_q[c] <= 1'b0;
         win_gen_q[c]   <= '0;
         win_pid_q[c]   <= '0;
         win_ver_q[c]   <= '0;
@@ -145,7 +147,8 @@ module vme_flags_window #(
         // A Context reset closes the open window but preserves latched evidence:
         // the snapshot is latched before reset can clear the Core ledgers.
         if (ctx_reset_i[c]) begin
-          open_q[c] <= 1'b0;
+          open_q[c]      <= 1'b0;
+          cancelled_q[c] <= 1'b0;
         end
 
         // Task start: clear the previous snapshot (held until this edge) and
@@ -153,6 +156,7 @@ module vme_flags_window #(
         if (task_begin_valid_i[c] && !ctx_reset_i[c]) begin
           if (open_q[c]) fault_q <= 1'b1;  // overlapping Task: never merge windows
           open_q[c]      <= 1'b1;
+          cancelled_q[c] <= 1'b0;
           win_gen_q[c]   <= task_begin_ctx_gen_i[c];
           win_pid_q[c]   <= task_begin_program_id_i[c];
           win_ver_q[c]   <= task_begin_program_version_i[c];
@@ -167,7 +171,11 @@ module vme_flags_window #(
         end
 
         // Cancel isolation: close without publishing a success snapshot.
+        // Remember that this window was cancelled so the matching RETIRE
+        // pulse (after endpoint leaves T_RUNNING and drops ctx_cancel_i)
+        // retires silently without raising a spurious unmatched-end fault.
         if (ctx_cancel_i[c] && !ctx_reset_i[c]) begin
+          if (open_q[c]) cancelled_q[c] <= 1'b1;
           open_q[c] <= 1'b0;
         end
 
@@ -196,19 +204,25 @@ module vme_flags_window #(
 
         // C033 reliable completion/end-drain: latch once; then close.
         if (task_end_valid_i[c] && !ctx_reset_i[c] && !ctx_cancel_i[c]) begin
-          if (!open_q[c]) fault_q <= 1'b1;
-          snap_valid_q[c] <= 1'b1;
-          snap_ok_q[c]    <= task_end_ok_i[c] && open_q[c];
-          snap_vme_q[c]   <= task_end_ok_i[c] && open_q[c];
-          snap_gen_q[c]   <= win_gen_q[c];
-          snap_pid_q[c]   <= win_pid_q[c];
-          snap_ver_q[c]   <= win_ver_q[c];
-          snap_ep_q[c]    <= win_ep_q[c];
-          snap_addr_q[c]  <= win_addr_q[c];
-          snap_rvv_q[c]   <= rvv_next;
-          snap_xs_q[c]    <= sat_next;
-          snap_vme_q_f[c] <= vme_next;
-          open_q[c]       <= 1'b0;
+          if (cancelled_q[c]) begin
+            // Legitimate RETIRE of an already-cancelled window: consume the
+            // cancel record cleanly without publishing a snapshot or faulting.
+            cancelled_q[c] <= 1'b0;
+          end else begin
+            if (!open_q[c]) fault_q <= 1'b1;
+            snap_valid_q[c] <= 1'b1;
+            snap_ok_q[c]    <= task_end_ok_i[c] && open_q[c];
+            snap_vme_q[c]   <= task_end_ok_i[c] && open_q[c];
+            snap_gen_q[c]   <= win_gen_q[c];
+            snap_pid_q[c]   <= win_pid_q[c];
+            snap_ver_q[c]   <= win_ver_q[c];
+            snap_ep_q[c]    <= win_ep_q[c];
+            snap_addr_q[c]  <= win_addr_q[c];
+            snap_rvv_q[c]   <= rvv_next;
+            snap_xs_q[c]    <= sat_next;
+            snap_vme_q_f[c] <= vme_next;
+            open_q[c]       <= 1'b0;
+          end
         end
       end
     end

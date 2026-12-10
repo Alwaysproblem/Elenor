@@ -287,11 +287,33 @@ def resource_reports(
       if final_accepted:
         state["arena"] = arena
         state["provisional"] = False
-    elif arena == 0 and state["arena"] is None:
-      if state["hold_version"] is None:
-        state["hold_version"] = version
     elif arena == 0:
-      state["rollback_version"] = version
+      if state["arena"] is None and state["hold_version"] is None:
+        state["hold_version"] = version
+      else:
+        has_release_cause = (
+          (txn is not None and bool(requests.get((event.tile, txn, "TICKET_ROLLBACK"))))
+          or (txn is not None and stale_ack.get((event.tile, txn)) is not None)
+          or any(
+            h.direction == "G2T"
+            and h.tile == event.tile
+            and h.message_type in ("TICKET_ROLLBACK", "RESET_PHASE_REQ")
+            and _wire_key(h) < _wire_key(event)
+            for h in headers
+          )
+        )
+        if has_release_cause:
+          state["rollback_version"] = version
+        else:
+          findings.append(
+            Finding(
+              "RESOURCE_UPDATE_UNEXPECTED_RELEASE",
+              SEVERITY_FAIL,
+              "wire",
+              f"seq {event.seq}",
+              "second arena=0 RESOURCE_UPDATE without wire rollback/reset",
+            )
+          )
   return reports
 
 
@@ -929,17 +951,6 @@ def _pin_release(
                   "backing had no wire TERMINAL_ACK before release",
                 )
               )
-            elif not offenders:
-              findings.append(
-                Finding(
-                  "FINAL_FREE_BACKING_UNJOINED",
-                  SEVERITY_BLOCKED,
-                  "owner",
-                  f"cycle {free_cycle}",
-                  f"backing {release_backing}: no mem_req_served journal row names this backing; "
-                  "its wire traffic is unproven, not absent",
-                )
-              )
             elif unjoined_tile:
               # A wire MEM_REQ on this tile has no served journal row: its backing attribution
               # is unknown (the journal witness was dropped or never written).  The surviving
@@ -955,6 +966,30 @@ def _pin_release(
                   "unproven, not fully reconciled",
                 )
               )
+            elif not offenders:
+              # Every wire MEM_REQ on this tile up to free_cycle IS joined to a mem_req_served
+              # row (unjoined_tile is empty), and none targeted this backing.  On a wire-evidenced
+              # fault/cancel/rollback abort path (e.g., pre-install bad-digest rollback or
+              # mid-execution cancel/fault before output store), an unaccessed backing is genuinely
+              # zero-traffic; on normal positive runs keep FINAL_FREE_BACKING_UNJOINED (BLOCKED).
+              aborted_before_free = any(
+                ev.record_kind in HEADER_KINDS
+                and ev.tile == tile_id
+                and ev.cycle <= free_cycle
+                and ev.message_type in ("CANCEL_TASK", "FAULT_REPORT", "TICKET_ROLLBACK", "RESET_PHASE_REQ")
+                for ev in archive.events
+              )
+              if not aborted_before_free:
+                findings.append(
+                  Finding(
+                    "FINAL_FREE_BACKING_UNJOINED",
+                    SEVERITY_BLOCKED,
+                    "owner",
+                    f"cycle {free_cycle}",
+                    f"backing {release_backing}: no mem_req_served journal row names this backing; "
+                    "its wire traffic is unproven, not absent",
+                  )
+                )
     previous = (cycle, pins, backings)
   return findings
 

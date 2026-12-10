@@ -39,6 +39,7 @@ from .run import (
   drive_group,
   trusted_vme_setup_for,
 )
+from .w3_trace_capture import CosimTraceSession, probe_env, trace_summary
 
 SCHEMA = "cn_vme_onetile/v1"
 
@@ -127,65 +128,102 @@ def _run_case(
     },
   )
   store = ByteStore()
-  port = RtlTileBackend(0, library=library, is_unit_stub=False, vme_setups=(setup,), incomplete_out_dir=out)
+  probe_dir = out / "probe"
+  trace = CosimTraceSession(
+    out_dir=out / "trace",
+    probe_dir=probe_dir,
+    hw=hw,
+    run_id=f"vme_{case.name}",
+    window_id="w0",
+    scenario_id=case.name,
+    t_id="T-29",
+    notes=f"native_vme {case.name} slot={slot}",
+  )
   owners: dict[tuple[int, int], dict[str, Any]] = {}
-  try:
-    ports = {0: port}
-    group = TileGroup(
-      hw, fidelity=sim.fidelity, context_count=2, byte_store=store, backend_kind="rtl", boundary_ports=ports
+  result = None
+  extra_result = None
+  installed: dict[str, Any] = {}
+  pending: list[dict[str, Any]] = []
+  with probe_env(probe_dir):
+    port = RtlTileBackend(
+      0, library=library, is_unit_stub=False, vme_setups=(setup,), incomplete_out_dir=out
     )
-    cycle = 0
-    while not group.profile_controller.initialized:
-      if cycle >= budget:
-        raise CosimInputError("profile initialization exceeded run budget")
-      group.profile_controller.step(cycle)
-      cycle += 1
-    group.begin_launch(program, bindings)
-    prepared = prepare_program_release(release, hbm=group.hbm)
-    identity = prepared.attach(group.program_table, 0)[slot]
-    group.admission.register_launch(
-      entry.binding_id, role_id=role.role_id, identity=identity, descriptors=tuple(descriptors)
-    )
-    for name, data in case.input_bytes.items():
-      store.seed_hbm(bindings[name].base_iova, data)
-    store.validate_seed_coverage()
-    group.load_task(entry, input_bindings=bindings)
-
-    def sample_owner(_: int, machine: TileGroup) -> None:
-      for t in machine.admission.tickets.values():
-        if t.accepted and (t.ctx_slot, t.ctx_generation) not in owners:
-          owners[t.ctx_slot, t.ctx_generation] = dict(t.key.to_wire_fields())
-
-    window = drive_group(group, ports, cycle, min(budget, case.max_cycles), after_step=sample_owner)
-    if window.incomplete is not None:
-      # Preserve the actual pre-timeout history. No run_end/PASS seal exists on this path.
-      (out / "retirements.jsonl").write_bytes(window.retire_bytes())
-      _write_json(
-        out / "native_diagnosis.json",
-        {
-          "accepted_tasks": list(owners.values()),
-          "program": prepared.service.stats,
-          "fault_records": _fault_records(group),
-          "reset_stage": group.reset_domain.state.name,
-          "tile_reset": group.reset_domain.tile_reset_observation(0),
-          "backend": window.status,
-          "manifest_sha256": _sha256_file(out / "manifest.json"),
-          "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
-        },
+    try:
+      ports = {0: port}
+      group = TileGroup(
+        hw,
+        tracer=trace.tracer,
+        fidelity=sim.fidelity,
+        context_count=2,
+        memory_trace=True,
+        byte_store=store,
+        backend_kind="rtl",
+        boundary_ports=ports,
       )
-      write_incomplete(out, window.incomplete)
-      return EXIT_INCOMPLETE
-    result = port.read_vme_result()
-    extra_result = port.read_vme_result() if result is not None else None
-    installed = port.snapshot()["vme"]
-    pending = _residual_pending(group, ports)
-  finally:
-    port.close()
+      trace.bind(ports)
+      cycle = 0
+      while not group.profile_controller.initialized:
+        if cycle >= budget:
+          raise CosimInputError("profile initialization exceeded run budget")
+        group.profile_controller.step(cycle)
+        cycle += 1
+      group.begin_launch(program, bindings)
+      prepared = prepare_program_release(release, hbm=group.hbm)
+      identity = prepared.attach(group.program_table, 0)[slot]
+      group.admission.register_launch(
+        entry.binding_id, role_id=role.role_id, identity=identity, descriptors=tuple(descriptors)
+      )
+      for name, data in case.input_bytes.items():
+        store.seed_hbm(bindings[name].base_iova, data)
+      store.validate_seed_coverage()
+      group.load_task(entry, input_bindings=bindings)
+
+      def sample_owner(cur_cycle: int, machine: TileGroup) -> None:
+        trace.step(cur_cycle, machine)
+        for t in machine.admission.tickets.values():
+          if t.accepted and (t.ctx_slot, t.ctx_generation) not in owners:
+            owners[t.ctx_slot, t.ctx_generation] = dict(t.key.to_wire_fields())
+
+      window = drive_group(group, ports, cycle, min(budget, case.max_cycles), after_step=sample_owner)
+      if window.incomplete is None:
+        result = port.read_vme_result()
+        extra_result = port.read_vme_result() if result is not None else None
+        installed = port.snapshot()["vme"]
+        pending = _residual_pending(group, ports)
+    finally:
+      port.close()
+
+  if window.incomplete is not None:
+    # Preserve the actual pre-timeout history. No run_end/PASS seal exists on this path.
+    trace_res = trace.finish(end_cycle=window.end_cycle, fault_segment=True, run_checkers=True)
+    (out / "retirements.jsonl").write_bytes(window.retire_bytes())
+    _write_json(
+      out / "native_diagnosis.json",
+      {
+        "accepted_tasks": list(owners.values()),
+        "program": prepared.service.stats,
+        "fault_records": _fault_records(group),
+        "reset_stage": group.reset_domain.state.name,
+        "tile_reset": group.reset_domain.tile_reset_observation(0),
+        "backend": window.status,
+        "trace": trace_summary(trace_res),
+        "manifest_sha256": _sha256_file(out / "manifest.json"),
+        "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
+      },
+    )
+    write_incomplete(out, window.incomplete)
+    return EXIT_INCOMPLETE
 
   try:
     actual = store.read_hbm(bindings[case.output_binding].base_iova, len(case.expected_output_bytes))
   except MemoryInvariantError:
     actual = None
+  trace_res = trace.finish(
+    end_cycle=window.end_cycle,
+    fault_segment=bool(group.sequencer.faulted),
+    final_memory=actual,
+    run_checkers=True,
+  )
   flags = (
     (result.vme_flags, result.rvv_flags)
     if result is not None and result.flags_valid and result.vme_valid
@@ -275,6 +313,7 @@ def _run_case(
       "sequencer_faulted": group.sequencer.faulted,
       "reset_stage": group.reset_domain.state.name,
       "tile_reset": group.reset_domain.tile_reset_observation(0),
+      "trace": trace_summary(trace_res),
       "retirements_sha256": _sha256_file(out / "retirements.jsonl"),
       "macs": macs,
       "expected_output_sha256": hashlib.sha256(case.expected_output_bytes).hexdigest(),

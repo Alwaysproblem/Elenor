@@ -67,6 +67,7 @@ BLOB_DIR = "blobs"
 KIND_BODY = "BODY_BEAT"
 KIND_STALL = "STALLED_VALID"
 KIND_RETIRE = "RETIRE_RECORD"
+KIND_VME_RESULT = "VME_RESULT"
 KIND_RUN_END = "RUN_END"
 KIND_CAPTURE_END = "CAPTURE_END"
 
@@ -508,7 +509,9 @@ class C041TraceObserver:
         self._t2g_beat(common, self._channel_of(tile, rec.slot_id), rec, index in body_beats)
       elif rec.kind == cn_abi.CN_REC_RETIRE:
         self._retire_lane(common, rec)
-      else:  # the ABI has no other kind today; keep whatever arrives instead of dropping it
+      elif rec.kind == cn_abi.CN_REC_VME_RESULT:
+        self._vme_result(common, rec)
+      else:  # unknown ABI record kind; keep whatever arrives instead of dropping it
         self._emit(
           **common,
           protocol="DEBUG",
@@ -666,6 +669,35 @@ class C041TraceObserver:
         "edge_ordinal": lane.edge_ordinal,
         "record_kind": "retire_lane",
         "lane": lane.lane,
+        "metadata_kind": rec.metadata_kind,
+        "metadata_value": rec.metadata_value,
+      },
+    )
+
+  def _vme_result(self, common: dict[str, Any], rec: cn_abi.CollectedRecord) -> None:
+    res = cn_abi.VmeTaskResult.from_record(rec)
+    identity: dict[str, Any] = {
+      "tile_id": common["tile"],
+      "ctx_slot": res.ctx_slot,
+      "ctx_generation": res.ctx_generation,
+    }
+    if res.task_key is not None:
+      identity.update(res.task_key.to_wire_fields())
+    self._emit(
+      **common,
+      protocol="CTRL",
+      direction="T2G",
+      port=f"tile{common['tile']}.VME_RESULT",
+      valid=True,
+      ready=True,
+      kind=KIND_VME_RESULT,
+      payload=rec.data,
+      message_seq=None,
+      identity=identity,
+      meta={
+        "edge_ordinal": res.edge_ordinal,
+        "record_kind": "abi_other",
+        "abi_kind": rec.kind,
         "metadata_kind": rec.metadata_kind,
         "metadata_value": rec.metadata_value,
       },

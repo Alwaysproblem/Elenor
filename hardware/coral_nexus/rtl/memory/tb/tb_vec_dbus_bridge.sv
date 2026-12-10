@@ -775,6 +775,216 @@ module tb_vec_dbus_bridge
       else check_byte(got, b, row_a[8*b +: 8], "V10 odd untouched");
     end
 
+    // ---------------------------------------------------------------- V11
+    // C053 regression: non-withdrawn Core DBus beats under sticky level-high
+    // cancel_i[0]=1 (SCore stops new dispatch on CANCEL_TASK without flushing
+    // already-accepted LSU/RVV beats). Both a cancelled store and a cancelled
+    // load must receive vdbus_ready with rdata=0, zero SRAM side effect,
+    // br_drain[0]=1, and peer ctx1 unaffected.
+    if (CONTEXT_COUNT > 1) begin
+      logic [63:0] canc_before, acc_before, term_before;
+      while (!br_drain[0]) @(negedge clk);
+      row_a = ramp(8'h33);
+      row_b = ramp(8'hCC);
+      vec_beat(0, 16'd1, 32'd36, 1'b1, 32'h0001_01C0, 32'hFFFF_FFFF,
+               row_a, got, lat_plain);
+      canc_before = br_cancelled[0];
+      // Hold br_cancel[0]=1 continuously; present a store without withdrawing it.
+      @(negedge clk);
+      br_cancel[0] = 1'b1;
+      vdbus_valid = 1'b1;
+      vdbus_write = 1'b1;
+      vdbus_pc = 32'h0000_2100;
+      vdbus_addr = 32'h0001_01C0;
+      vdbus_size = 6'd32;
+      vdbus_wmask = 32'hFFFF_FFFF;
+      vdbus_wdata = row_b;
+      vdbus_owner.ctx_slot = 32'd0;
+      vdbus_owner.ctx_generation = 16'd1;
+      vdbus_owner.owner_op_seq = 32'd37;
+      vdbus_owner.subop_id = 8'd0;
+      n = 0;
+      while (!vdbus_ready && n < 20) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      check_bit(vdbus_ready, 1'b1, "V11 cancelled non-withdrawn store completes ready");
+      @(negedge clk);
+      // Immediately present a cancelled load while br_cancel[0] stays 1.
+      vdbus_write = 1'b0;
+      vdbus_wdata = 256'd0;
+      vdbus_owner.owner_op_seq = 32'd38;
+      n = 0;
+      while (!vdbus_ready && n < 20) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      check_bit(vdbus_ready, 1'b1, "V11 cancelled non-withdrawn load completes ready");
+      @(negedge clk);
+      vdbus_valid = 1'b0;
+      got = vdbus_rdata;
+      for (int b = 0; b < 32; b++)
+        check_byte(got, b, 8'h00, "V11 cancelled load returns zero");
+      check_bit(br_drain[0], 1'b1, "V11 ctx0 drained under sticky cancel");
+      checks = checks + 1;
+      if (br_cancelled[0] < canc_before + 64'd2) begin
+        errors = errors + 1;
+        $error("C048_ASSERT tb_vec_dbus_bridge V11 cancelled counter did not advance");
+      end
+      // Peer ctx1 still works while ctx0 cancel is asserted.
+      vec_beat(1, 16'd2, 32'd39, 1'b1, 32'h0001_0240, 32'hFFFF_FFFF,
+               ramp(8'h5A), got, lat_plain);
+      vec_beat(1, 16'd2, 32'd40, 1'b0, 32'h0001_0240, 32'hFFFF_FFFF,
+               256'd0, got, lat_plain);
+      row_b = ramp(8'h5A);
+      for (int b = 0; b < 32; b++)
+        check_byte(got, b, row_b[8*b +: 8], "V11 peer ctx1 intact while ctx0 cancelled");
+      // Release ctx0 cancel and verify SRAM still holds row_a (zero store side effect).
+      @(negedge clk);
+      br_cancel[0] = 1'b0;
+      vec_beat(0, 16'd1, 32'd41, 1'b0, 32'h0001_01C0, 32'hFFFF_FFFF,
+               256'd0, got, lat_plain);
+      for (int b = 0; b < 32; b++)
+        check_byte(got, b, row_a[8*b +: 8], "V11 cancelled store had zero SRAM side effect");
+
+      // ---------------------------------------------------------------- V12
+      // C053 R8: real cancel boundary coverage (actual br_cancel[0]=1, NOT
+      // issue_enable_i): (a) multi-compound store cancelled after first bank
+      // compound is already in-flight; (b) cancel asserted on the exact same
+      // edge as a bank completion response (vec_rsp_valid_o[0]).
+      while (!br_drain[0]) @(negedge clk);
+      row_a = ramp(8'h44);
+      row_b = ramp(8'hB5);
+      vec_beat(0, 16'd1, 32'd42, 1'b1, 32'h0001_0200, 32'hFFFF_FFFF,
+               row_a, got, lat_plain);
+      // V12a: multi-compound 32B store (16-piece alternating mask -> 4 compounds)
+      acc_before  = br_accepted[0];
+      term_before = br_completed[0] + br_cancelled[0] + br_fault[0];
+      @(negedge clk);
+      vdbus_valid = 1'b1;
+      vdbus_write = 1'b1;
+      vdbus_pc = 32'h0000_2200;
+      vdbus_addr = 32'h0001_0200;
+      vdbus_size = 6'd32;
+      vdbus_wmask = 32'h5555_5555;
+      vdbus_wdata = row_b;
+      vdbus_owner.ctx_slot = 32'd0;
+      vdbus_owner.ctx_generation = 16'd1;
+      vdbus_owner.owner_op_seq = 32'd43;
+      vdbus_owner.subop_id = 8'd0;
+      // Wait until the first compound is genuinely in-flight at a bank.
+      n = 0;
+      while (bank_busy_o == '0 && n < 200) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      checks = checks + 1;
+      if (bank_busy_o == '0) begin
+        errors = errors + 1;
+        $error("C048_ASSERT tb_vec_dbus_bridge V12a first compound never reached bank");
+      end
+      // Assert REAL br_cancel[0]=1 while issue_enable_i stays 1.
+      br_cancel[0] = 1'b1;
+      n = 0;
+      while (!vdbus_ready && n < 400) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      check_bit(vdbus_ready, 1'b1, "V12a in-flight multi-compound store drains under br_cancel");
+      @(negedge clk);
+      vdbus_valid = 1'b0;
+      m = 0;
+      while ((vec_busy_o[0] || !br_drain[0]) && m < 80) begin
+        @(negedge clk);
+        m = m + 1;
+      end
+      check_bit(vec_busy_o[0], 1'b0, "V12a vec engine idle after in-flight cancel");
+      check_bit(br_drain[0], 1'b1, "V12a bridge drained after in-flight cancel");
+      check_val64(br_accepted[0] - acc_before, 64'd1,
+                  "V12a bridge accepted delta == 1");
+      check_val64((br_completed[0] + br_cancelled[0] + br_fault[0]) - term_before, 64'd1,
+                  "V12a bridge terminal delta == 1");
+      check_val64(vec_accepted_o[0], vec_terminal_o[0],
+                  "V12a exact LSU vec terminal accounting");
+      // Peer ctx1 still makes clean progress while ctx0 remains cancelled.
+      vec_beat(1, 16'd2, 32'd44, 1'b1, 32'h0001_0280, 32'hFFFF_FFFF,
+               ramp(8'h6C), got, lat_plain);
+      vec_beat(1, 16'd2, 32'd45, 1'b0, 32'h0001_0280, 32'hFFFF_FFFF,
+               256'd0, got, lat_plain);
+      for (int b = 0; b < 32; b++)
+        check_byte(got, b, 8'h6C + 8'(b), "V12a peer ctx1 intact during ctx0 in-flight cancel");
+      // Release cancel and verify SRAM bytes: odd (unmasked) bytes untouched,
+      // even bytes are cleanly either old row_a or committed row_b (never corrupt).
+      @(negedge clk);
+      br_cancel[0] = 1'b0;
+      vec_beat(0, 16'd1, 32'd46, 1'b0, 32'h0001_0200, 32'hFFFF_FFFF,
+               256'd0, got, lat_plain);
+      for (int b = 0; b < 32; b++) begin
+        if (b % 2 == 1) begin
+          check_byte(got, b, row_a[8*b +: 8], "V12a odd unmasked byte untouched");
+        end else begin
+          checks = checks + 1;
+          if ((got[8*b +: 8] !== row_a[8*b +: 8]) && (got[8*b +: 8] !== row_b[8*b +: 8])) begin
+            errors = errors + 1;
+            $error("C048_ASSERT tb_vec_dbus_bridge V12a even byte %0d corrupt: 0x%0h",
+                   b, got[8*b +: 8]);
+          end
+        end
+      end
+
+      // V12b: br_cancel[0] asserted on the exact same edge as bank completion (vec_rsp_valid_o[0]).
+      acc_before  = br_accepted[0];
+      term_before = br_completed[0] + br_cancelled[0] + br_fault[0];
+      @(negedge clk);
+      vdbus_valid = 1'b1;
+      vdbus_write = 1'b0;
+      vdbus_pc = 32'h0000_2240;
+      vdbus_addr = 32'h0001_0200;
+      vdbus_size = 6'd32;
+      vdbus_wmask = 32'hFFFF_FFFF;
+      vdbus_wdata = 256'd0;
+      vdbus_owner.ctx_slot = 32'd0;
+      vdbus_owner.ctx_generation = 16'd1;
+      vdbus_owner.owner_op_seq = 32'd47;
+      vdbus_owner.subop_id = 8'd0;
+      n = 0;
+      while (!vec_rsp_valid_o[0] && n < 200) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      check_bit(vec_rsp_valid_o[0], 1'b1, "V12b reached bank completion edge");
+      // Drive br_cancel[0]=1 on the exact completion edge.
+      br_cancel[0] = 1'b1;
+      n = 0;
+      while (!vdbus_ready && n < 40) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      check_bit(vdbus_ready, 1'b1, "V12b same-edge cancel+completion finishes cleanly");
+      @(negedge clk);
+      vdbus_valid = 1'b0;
+      br_cancel[0] = 1'b0;
+      m = 0;
+      while ((vec_busy_o[0] || !br_drain[0]) && m < 40) begin
+        @(negedge clk);
+        m = m + 1;
+      end
+      check_bit(br_drain[0], 1'b1, "V12b bridge drained");
+      check_val64(br_accepted[0] - acc_before, 64'd1,
+                  "V12b bridge accepted delta == 1");
+      check_val64((br_completed[0] + br_cancelled[0] + br_fault[0]) - term_before, 64'd1,
+                  "V12b bridge terminal delta == 1 (no double-count)");
+      check_val64(vec_accepted_o[0], vec_terminal_o[0],
+                  "V12b exact LSU vec terminal accounting");
+      // Subsequent clean beat on ctx0 succeeds.
+      vec_beat(0, 16'd1, 32'd48, 1'b1, 32'h0001_0200, 32'hFFFF_FFFF,
+               row_a, got, lat_plain);
+      vec_beat(0, 16'd1, 32'd49, 1'b0, 32'h0001_0200, 32'hFFFF_FFFF,
+               256'd0, got, lat_plain);
+      for (int b = 0; b < 32; b++)
+        check_byte(got, b, row_a[8*b +: 8], "V12b post-cancel ctx0 beat succeeds");
+    end
+
     // ---------------------------------------------------------------- end
     repeat (4) @(negedge clk);
     check_bit(br_invariant_error, 1'b0, "bridge invariant");

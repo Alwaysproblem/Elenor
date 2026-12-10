@@ -416,6 +416,17 @@ struct Cn041ProbeState {
   uint64_t arch_records = 0;
   uint64_t issue_records = 0;
   uint64_t life_records = 0;
+#if defined(CN_VME_NATIVE)
+  FILE* vme_region = nullptr;
+  bool vme_region_err = false;
+  uint64_t vme_region_records = 0;
+  uint8_t prev_final_store_vis = 0;
+  uint8_t prev_mv_out_ready = 0;
+  bool inst_state_init = false;
+  uint8_t prev_inst_busy = 0;
+  uint8_t prev_inst_owner = 0;
+  uint64_t prev_inst_region_id = 0;
+#endif
   uint64_t prev_pool_version = 0;
   bool ledger_baseline_written = false;
   bool first_issue_done[4]{};

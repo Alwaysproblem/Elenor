@@ -1,0 +1,48 @@
+--- a/hdl/chisel/src/coralnpu/RetirementBuffer.scala
++++ b/hdl/chisel/src/coralnpu/RetirementBuffer.scala
+@@ -21,6 +21,7 @@
+ 
+ class RetirementBufferIO(p: Parameters) extends Bundle {
+   val ctxGeneration   = Input(UInt(p.ctxGenerationBits.W))
++  val ctxCancelled    = Input(Bool())
+   val dispatchOpSeq   = Input(Vec(p.instructionLanes, UInt(p.ownerOpSeqBits.W)))
+   val inst            = Input(Vec(p.instructionLanes, Decoupled(new FetchInstruction(p))))
+   val targets         = Input(Vec(p.instructionLanes, UInt(p.programCounterBits.W)))
+@@ -714,16 +715,22 @@
+       )
+     ) === fallthrough)
+ 
+-    val cfMatch = nextAddrValid && (targetMatch || (isBranch && fallthroughMatch))
+-    // CF instructions wait for the next instruction to be valid.
+-    // They are ready if matched, or if they mismatch (which leads to trap).
+-    val cfReady = !isControlFlow || nextAddrValid
+-
+     // Update state:
+     // We update valid (Data Done) if previously done, or if new data arrives.
+     // We update cfDone if previously done, or if new CF check passes.
+     val prevDataDone = resultBuffer(i).valid
+     val prevCfDone   = resultBuffer(i).valid && resultBuffer(i).bits.cfDone
++
++    // C053: when the owning Context is cancelled and this CF instruction is the
++    // tail of the ROB (no younger entry exists), PerCtxFetchMux has flushed and
++    // disarmed fetch so io.inst(0).valid will never assert again. Once its own
++    // data side effects (if any, e.g. JAL rd) are ready, allow the tail CF
++    // entry to drain cleanly without deadlocking ROB empty or trapping.
++    val cancelTailCf = io.ctxCancelled && !nextValid && (prevDataDone || dataReady)
++    val cfMatch = (nextAddrValid && (targetMatch || (isBranch && fallthroughMatch))) || cancelTailCf
++    // CF instructions wait for the next instruction to be valid.
++    // They are ready if matched, or if they mismatch (which leads to trap).
++    val cfReady = !isControlFlow || nextAddrValid || cancelTailCf
+ 
+     // Only allow new data/cf updates if the entry is actually valid in instBuffer
+     val newCfDone = validBufferEntry && cfReady
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -253,6 +253,7 @@
+   dispatch.io.csrFrmPending := csr.io.perCtxFrmPending(activeCtx)
+   rob_io.perCtxGen       := perCtxGenWire
+   rob_io.perCtxReset     := safeAdvance
++  rob_io.perCtxCancelled := cancelVec
+   rob_io.dispatchOpSeq   := laneOpSeq
+   rob_io.inst            := dispatch.io.inst
+   rob_io.jump            := dispatch.io.jump

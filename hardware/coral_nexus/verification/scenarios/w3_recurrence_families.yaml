@@ -1,0 +1,9 @@
+schema: cn_recurrence_onetile/v1
+oracle_scenario: hardware/coral_nexus/verification/scenarios/w5_recurrence_smoke.yaml
+package_root: out/coral_nexus/C053/attempt-002/packages
+cases:
+  - recurrence_kv
+  - recurrence_kv_tail
+  - scan_prefix
+  - scan_prefix_tail
+max_cycles: 120000
