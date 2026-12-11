@@ -21,3 +21,13 @@
 **ELF 可编程性**：在入口可达 CFG 内按 opcode/operand、受控区间、允许目的区、真实 writer/await 和有界后跳证明；不以算子名称为 allow-list。每个退出路径都必须结清声明的链/phase；分支合流不能把仅一条前驱产生的 token 当成必定可用。循环以静态界和不变量或等价展开证明；不能证明的栈/间接跳转不接纳。相同机制至少封印 matmul→ReLU 和非内置仿射程序，二者均使用正式包，禁止 runner 代搬、预填或补算。
 
 **兼容测试**：旧 release + 旧目标仍按旧合同运行；新包给旧库、旧 policy 给新包、slot A 的表配 slot B 的 text、以 mover 和 helper 双提交同一 move、篡改 byte_count 后重算包哈希，都不得通过。动作数、拒绝原因、外部写零副作用与实际输出 bytes 是验收，不以“报过错”替代。
+
+### T003 已实现的包接口（仅装载）
+
+`cn package` 以 `manifest_kernel.entry_class=cu_frame` 选择 [W5 CU 合同](../../../hardware/coral_nexus/protocol/w5_cu_package.contract.yaml)，不以算子名选择实现。两槽各自链接；每一槽的真实 ELF、编译控制面、`frame_envelope`、`setup_policy` 与 `{version, sha256}` 进展报告一起封印。Loader 从配置、已验证的控制面和 ELF 重建这些约束；构建日志不能代替复算。`cu_staging_commit` 将已装载身份和本代策略交给 [T002 staging 接口](../../../pipeline_validator/cosim/cu_abi.py)，不授予执行权。
+
+`static_index` 选择已封印的搬运记录；`dynamic_range` 在同一 Context 准备四个寄存器参数，submit 时作为一次提交消费。名字和编码来自 [CU carrier 向量](../../../hardware/coral_nexus/protocol/cu_carriers_known_vectors_v1.json)，动作/事件字段遵循 [策略验证器](../../../pipeline_validator/package/cu_policy_contract.py)。WAIT 不能依赖本 Context 将来的发射，包括被同方向 credit 挡住的 submit。链的终结顺序是 drain C → END → WAIT → RVV 读 C、写 Y；最后一次写 Y 后还要完成对应的输出搬运，才能发布 OUTPUT_READY。
+
+发布必须有两份独立的静态证明：Frame 输出区最后一次写入之后已搬出；每个可写 binding 从零到 `byte_length` 的 **L2 目的字节**都由相应 WAIT 结算过。审计记录每次 submit 锁存的真实两端偏移和长度；重复写同一 L2 半区不补另一半的缺口。该证明检查覆盖，不替代 T005 对输出内容与顺序的数值验证。
+
+目前 ELF 审计支持直线代码和互不嵌套、已知界的倒计数循环；动态偏移逐迭代核对。未知跳转、间接返回、未知栈深及未建立的 producer 一律拒绝。`LOADED` 不是 RTL 执行或数值正确性的证据；这两项分别由 T004/T005 交付。

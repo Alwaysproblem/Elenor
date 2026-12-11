@@ -1209,11 +1209,90 @@ def check_scalar_helper_abi(errors: list[str]) -> None:
 
 # ---------------------------------------------------------------------------------------------------
 SCHEMA_COMMENT = (
-  "DERIVED from protocol/w5_package.contract.yaml (the authority). It is a structural aid for tools that "
-  "have a schema library; the strict consumer in scripts/lib/package_contract.py is what the tests run, "
-  "because this environment has no jsonschema package. Cross-field rules (alias target, unique events, "
-  "mode table, chain order) are NOT expressible here and live in the consumer."
+  "Derived from the CS1 W5 package contract and the additive W5 CU package contract. "
+  "Structural validation does not verify the compiled control plane, ELF or slot sidecar."
 )
+
+
+def _cu_schema(legacy: dict[str, Any]) -> dict[str, Any]:
+  """W5 CU companion; the CS1 contract and its entry schema are not widened."""
+  protocol = H / "protocol"
+  cu = yaml.safe_load((protocol / "w5_cu_package.contract.yaml").read_bytes())
+  policy = yaml.safe_load((protocol / cu["policy_contract"]).read_bytes())
+  budget = yaml.safe_load((protocol / cu["target_contract"]).read_bytes())["budget"]
+  small = {"type": "integer", "minimum": 0, "maximum": (1 << 32) - 1}
+  positive = {**small, "minimum": 1}
+  name = {"type": "string", "minLength": 1}
+  digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+
+  def record(fields: list[str], **properties: Any) -> dict[str, Any]:
+    if set(fields) != set(properties):
+      raise ValueError(
+        f"CU schema fields disagree with the declared contract: {set(fields) ^ set(properties)}"
+      )
+    return {"type": "object", "additionalProperties": False, "required": fields, "properties": properties}
+
+  def array(item: dict, **limits: Any) -> dict:
+    return {"type": "array", "items": item, **limits}
+
+  s = policy["sections"]
+  actions = s["actions"]
+  move = record(
+    actions["move"],
+    kind={"const": "move"},
+    carrier={"enum": actions["carriers"]},
+    binding=small,
+    direction={"enum": actions["directions"]},
+    l2_offset=small,
+    frame_offset=small,
+    byte_length=positive,
+    event=small,
+  )
+  phase = record(actions["phase"], kind={"const": "phase"}, instances=positive, event=small)
+  chain = record(actions["chain"], kind={"const": "chain"}, logical_slot=small, bank=small, event=small)
+  policy_obj = record(
+    policy["header_fields"],
+    schema={"const": policy["schema"]},
+    target_sha256=digest,
+    frame_bytes=positive,
+    bindings=array(
+      record(
+        s["bindings"]["fields"],
+        name=name,
+        access={"enum": ["r", "w", "rw"]},
+        byte_length={**positive, "maximum": 1 << 32},
+      )
+    ),
+    actions=array({"oneOf": [move, phase, chain]}, maxItems=budget["action_table_entries"]),
+    task_pairs=small,
+    events=array(
+      record(s["events"]["fields"], after=array(small, uniqueItems=True)),
+      maxItems=budget["event_table_entries"],
+    ),
+  )
+  frame = cu["frame_envelope"]
+  region = record(
+    frame["region_fields"], name=name, kind={"enum": frame["kinds"]}, offset=small, size_bytes=positive
+  )
+  legacy_view = legacy["properties"]["ins"]["items"]
+  view = {
+    **legacy_view,
+    "properties": {k: v for k, v in legacy_view["properties"].items() if k != "window_bytes"},
+  }
+  views = array(view, minItems=1)
+  return record(
+    cu["entry_fields"],
+    entry_class={"const": cu["entry_class"]},
+    kernel_id=name,
+    kernel_version=positive,
+    source_node=name,
+    ins=views,
+    outs=views,
+    linked_slot={"$ref": "#/$defs/cs1Entry/properties/linked_slot"},
+    setup_policy=policy_obj,
+    frame_envelope=record(frame["fields"], reserved_bytes=positive, regions=array(region, minItems=1)),
+    cu_progress=record(cu["progress"]["fields"], version=name, sha256=digest),
+  )
 
 
 def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
@@ -1457,10 +1536,17 @@ def derive_schema(contract: dict[str, Any]) -> dict[str, Any]:
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "cn_package/v1 binding manifest",
     "$comment": SCHEMA_COMMENT,
+    "$defs": {"cs1Entry": entry, "cuEntry": _cu_schema(entry)},
     "type": "object",
     "additionalProperties": False,
     "required": ["kernels"],
-    "properties": {"kernels": {"type": "array", "minItems": 1, "items": entry}},
+    "properties": {
+      "kernels": {
+        "type": "array", "minItems": 1,
+        "items": {"oneOf": [{"$ref": "#/$defs/cs1Entry"}, {"$ref": "#/$defs/cuEntry"}]},
+        "if": {"contains": {"required": ["entry_class"]}}, "then": {"maxItems": 1},
+      }
+    },
   }
 
 

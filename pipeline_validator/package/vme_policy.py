@@ -322,7 +322,7 @@ def _compile_payload(
   if not kernels:
     raise PackageError("EMPTY_MANIFEST", "$.binding_manifest.kernels")
   entry = kernels[0]
-  mode_table_name = str(entry["mode_table"])
+  mode_table_name = "none" if entry.get("entry_class") == "cu_frame" else str(entry["mode_table"])
 
   # Scalar kernels carry no VME mode table: emit non-VME policy (fail-closed on VME ops).
   if mode_table_name == "none":

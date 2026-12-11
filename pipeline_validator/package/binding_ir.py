@@ -349,6 +349,13 @@ def _manifest(
   if not isinstance(kernels, list) or not kernels:
     raise PackageError("EMPTY_MANIFEST", "$.binding_manifest.kernels")
   registered = {k["id"]: k for k in spec["supported_kernels"]}
+  if any(isinstance(k, dict) and "entry_class" in k for k in kernels):
+    from .cu_frame import validate_entry
+
+    if len(kernels) != 1 or kernels[0].get("entry_class") != "cu_frame":
+      raise PackageError("CU_CLASS_MIXING", "$.binding_manifest.kernels")
+    validate_entry(kernels[0], "$.binding_manifest.kernels[0]", spec, image)
+    return
   seen_events: set[str] = set()
   for index, entry in enumerate(kernels):
     path = f"$.binding_manifest.kernels[{index}]"
@@ -1159,7 +1166,24 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
     )
   tf = package["target_fingerprint"]
   fp = ["tensor_input_bytes", "accumulator_bytes", "tensor_output_bytes", "rvv_vlen", "context_count"]
-  _fields(tf, fp, "$.target_fingerprint")
+  cu = package["binding_manifest"]["kernels"][0].get("entry_class") == "cu_frame"
+  _fields(tf, [*fp, "target_name", "capabilities_sha256"] if cu else fp, "$.target_fingerprint")
+  if cu:
+    from .cu_policy_contract import TARGETS, validate_setup_policy
+
+    name = tf["target_name"]
+    if not isinstance(name, str) or name not in TARGETS:
+      raise PackageError("CU_TARGET", "$.target_fingerprint.target_name")
+    _hex64(tf["capabilities_sha256"], "$.target_fingerprint.capabilities_sha256")
+    p = package["binding_manifest"]["kernels"][0]["setup_policy"]
+    if p.get("target_sha256") != tf["capabilities_sha256"] or package["patch_mask"]:
+      raise PackageError("CU_POLICY_IDENTITY", "$.binding_manifest")
+    # Structural check against the named profile; Loader independently checks the supplied device target.
+    validate_setup_policy(
+      p,
+      target=yaml.safe_load((H / f"configs/{name}.yaml").read_bytes()),
+      expected_sha256=hashlib.sha256(canonical(p)).hexdigest(),
+    )
   for key in fp:
     if not _is_int(tf[key]) or tf[key] <= 0:
       raise PackageError("WRONG_TYPE", f"$.target_fingerprint.{key}")

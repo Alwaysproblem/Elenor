@@ -1,0 +1,274 @@
+"""CU-only program checks shared by the W5 seal and the read-only package Loader."""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from typing import Any
+
+import yaml
+
+from ..execution_ir import ExecGroupActionOp, ExecTileGroupTask, ExecTileRoleBinding, launch_descriptors
+from .binding_ir import (
+  H,
+  PackageError,
+  _fields,
+  _hex64,
+  _linked_slot,
+  _view,
+  canonical,
+  slot_program_id_map,
+)
+from .cu_policy_contract import TARGETS
+from .cu_progress import audit_cu_progress, report_digest
+
+
+@lru_cache(maxsize=1)
+def _rules() -> dict:
+  return yaml.safe_load((H / "protocol/w5_cu_package.contract.yaml").read_bytes())
+
+
+@lru_cache(maxsize=1)
+def _policy_capacity() -> int:
+  env = json.loads((H / "protocol/cu_setup_v1.json").read_bytes())["envelope"]
+  return env["max_bytes"] - env["header_bytes"]
+
+
+def target_fingerprint(config: dict) -> dict[str, Any]:
+  name = config.get("name")
+  if (
+    not isinstance(name, str)
+    or name not in TARGETS
+    or canonical(config) != canonical(yaml.safe_load((H / f"configs/{name}.yaml").read_bytes()))
+  ):
+    raise PackageError("CU_TARGET", "$.target", "an independent canonical CU configuration is required")
+  p = config["capabilities"]
+  sizes = p["block_geometry"]
+  params = json.loads((H / "configs/params.d/upstream_coralnpu.json").read_bytes())["params"]
+  return {
+    "target_name": name,
+    "capabilities_sha256": config["capabilities_sha256"],
+    "context_count": p["context_count"],
+    "tensor_input_bytes": sizes["operand_element_bytes"],
+    "tensor_output_bytes": sizes["operand_element_bytes"],
+    "accumulator_bytes": sizes["accumulator_bytes"],
+    "rvv_vlen": next(x["value"] for x in params if x["name"] == "rvv_vlen_bits"),
+  }
+
+
+def cu_kernel(package: dict) -> dict | None:
+  rows = package["binding_manifest"]["kernels"]
+  return rows[0] if rows and rows[0].get("entry_class") == "cu_frame" else None
+
+
+def validate_entry(entry: dict, path: str, base: dict, image: dict) -> None:
+  spec = _rules()
+  _fields(entry, spec["entry_fields"], path)
+  if (
+    any(not isinstance(entry[k], str) or not entry[k].strip() for k in ("kernel_id", "source_node"))
+    or type(entry["kernel_version"]) is not int
+    or entry["kernel_version"] < 1
+  ):
+    raise PackageError("CU_PROGRAM_IDENTITY", path)
+  if entry["kernel_id"] in {r["id"] for r in base["supported_kernels"]}:
+    raise PackageError("CU_CLASS_MIXING", path, "cannot relabel a legacy kernel identity")
+  for side in ("ins", "outs"):
+    if not isinstance(entry[side], list) or not entry[side]:
+      raise PackageError("MISSING_VIEWS", path + "." + side)
+    for idx, v in enumerate(entry[side]):
+      _view(v, f"{path}.{side}[{idx}]", base)
+      if (
+        v["alias"] is not None or v["dtype"] != "bf16" or v["permission"] != ("r" if side == "ins" else "w")
+      ):
+        raise PackageError(
+          "CU_VIEW", path + "." + side, "BF16 external input/output capabilities must be disjoint"
+        )
+  _linked_slot(entry, path, base["scalar"], image)
+  _fields(entry["cu_progress"], spec["progress"]["fields"], path + ".cu_progress")
+  _hex64(entry["cu_progress"]["sha256"], path + ".cu_progress.sha256")
+  if not isinstance(entry["cu_progress"]["version"], str):
+    raise PackageError("CU_PROGRESS_VERSION", path)
+  env = entry["frame_envelope"]
+  _fields(env, spec["frame_envelope"]["fields"], path + ".frame_envelope")
+  if (
+    type(env["reserved_bytes"]) is not int
+    or env["reserved_bytes"] < 1
+    or not isinstance(env["regions"], list)
+    or not env["regions"]
+  ):
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
+  names = set()
+  end = 0
+  for r in env["regions"]:
+    _fields(r, spec["frame_envelope"]["region_fields"], path + ".regions")
+    if (
+      not isinstance(r["name"], str)
+      or not r["name"]
+      or r["name"] in names
+      or r["kind"] not in spec["frame_envelope"]["kinds"]
+      or type(r["offset"]) is not int
+      or r["offset"] < end
+      or type(r["size_bytes"]) is not int
+      or r["size_bytes"] < 1
+    ):
+      raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
+    names.add(r["name"])
+    end = r["offset"] + r["size_bytes"]
+  if end > env["reserved_bytes"] or not isinstance(entry["setup_policy"], dict):
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
+  if len(canonical(entry["setup_policy"])) > _policy_capacity():
+    raise PackageError("CU_POLICY_CAPACITY", path + ".setup_policy", "cannot fit the T002 envelope")
+
+
+def derive_cu_frame(role: ExecTileRoleBinding) -> dict:
+  layout = role.tile_program.layout
+  if layout is None:
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope", "no compiled Frame")
+  try:
+    desc = launch_descriptors(role)
+  except ValueError as exc:
+    raise PackageError("CU_MOVE_UNBOUND", "$.control_plane", str(exc)) from exc
+  kinds = {
+    (d["frame_offset"], d["bytes"]): ("input" if d["direction"] == "l2_to_frame" else "output")
+    for d in desc
+  }
+  rows = [
+    {
+      "name": b.buffer_id,
+      "kind": kinds.get((b.arena_offset, b.logical_bytes), "scratch"),
+      "offset": b.arena_offset,
+      "size_bytes": b.logical_bytes,
+    }
+    for b in sorted(layout.buffer_layouts, key=lambda b: (b.arena_offset, b.buffer_id))
+  ]
+  return {"reserved_bytes": layout.reserved_bytes, "regions": rows}
+
+
+def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
+  from .seal import check_vme_launch
+
+  if not isinstance(task, ExecTileGroupTask) or len(task.role_bindings) != 1:
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.control_plane")
+  role = next(iter(task.role_bindings.values()))
+  env = derive_cu_frame(role)
+  p = entry["setup_policy"]
+  if canonical(env) != canonical(entry["frame_envelope"]) or env["reserved_bytes"] != p.get("frame_bytes"):
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope", "not the compiled Frame")
+  scratch = [
+    {"name": r["name"], "bytes": r["size_bytes"]} for r in env["regions"] if r["kind"] == "scratch"
+  ]
+  check_vme_launch(
+    {**entry, "scratch": scratch}, task, code="CU_MOVE_UNBOUND"
+  )  # validated direct views, not a VME policy
+  desc = launch_descriptors(role)
+  by_handle = {d["handle"]: d for d in desc}
+  global_map = {}
+  for action in task.actions:
+    if action.op in (ExecGroupActionOp.DMA_PREFETCH, ExecGroupActionOp.DMA_STORE):
+      transfer = action.args[1]
+      inbound = action.op == ExecGroupActionOp.DMA_PREFETCH
+      glob, local = (transfer.src, transfer.dst) if inbound else (transfer.dst, transfer.src)
+      if (
+        glob.space != "global"
+        or local.space != "l2"
+        or not glob.base.startswith("global:")
+        or local.base in global_map
+        or any(glob.offsets)
+        or any(local.offsets)
+        or any(v != 1 for v in (*glob.strides, *local.strides))
+      ):
+        raise PackageError("CU_MOVE_UNBOUND", "$.control_plane", "unsupported external transfer")
+      global_map[local.base] = (glob.base[7:], transfer.bytes, "r" if inbound else "w")
+  views = [*entry["ins"], *entry["outs"]]
+  expected = []
+  for v in views:
+    if v["handle"] not in global_map:
+      raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.bindings")
+    name, size, access = global_map[v["handle"]]
+    d = by_handle[v["handle"]]
+    if d["bytes"] != size or access != v["permission"]:
+      raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.bindings")
+    expected.append({"name": name, "access": access, "byte_length": size})
+  if canonical(expected) != canonical(p.get("bindings")):
+    raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.bindings")
+  moves = set()
+  for row in p["actions"]:
+    if row["kind"] != "move":
+      continue
+    idx = row["binding"]
+    d = by_handle[views[idx]["handle"]]
+    moves.add(idx)
+    if (
+      row["direction"] != d["direction"]
+      or row["frame_offset"] < d["frame_offset"]
+      or row["frame_offset"] + row["byte_length"] > d["frame_offset"] + d["bytes"]
+      or row["l2_offset"] < d["slot_offset"]
+      or row["l2_offset"] + row["byte_length"] > d["slot_offset"] + d["bytes"]
+      or (row["l2_offset"] | row["frame_offset"] | row["byte_length"]) & 1
+    ):
+      raise PackageError(
+        "CU_MOVE_RANGE", "$.setup_policy.actions", "outside the matched compiled L2/Frame operand"
+      )
+  if moves != set(range(len(views))):
+    raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.actions", "unrepresented view")
+  return role
+
+
+def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: dict | None) -> None:
+  entry = cu_kernel(package)
+  assert entry is not None
+  fp = target_fingerprint(target)
+  if canonical(fp) != canonical(package["target_fingerprint"]):
+    raise PackageError("CU_TARGET", "$.target_fingerprint")
+  p = entry["setup_policy"]
+  link = entry["linked_slot"]
+  layout = package["image"]["link_layout"]
+  slots = slot_program_id_map()
+  idx = tuple(slots).index(link["slot"])
+  n = len(slots)
+  mem = target["memory"]
+  # Origins are read from the measured and G1-pinned baseline, not from the supplied index.
+  baseline = json.loads((H / "verification/kernel_bootstrap/kernel_measurement.json").read_bytes())
+  origin = next(s for s in baseline["candidate_layouts"] if s["name"] == "A")
+  geometry = {k: mem[k] for k in ("itcm_bytes", "dtcm_bytes")}
+  geometry.update(
+    program_slots=n,
+    itcm_origin=origin["text_base"],
+    dtcm_origin=origin["data_base"],
+    text_bytes_per_slot=mem["itcm_bytes"] // n,
+    data_bytes_per_slot=mem["dtcm_bytes"] // n,
+  )
+  if (
+    not isinstance(freeze, dict)
+    or not isinstance(freeze.get("slot_geometry"), dict)
+    or any(
+      type(freeze["slot_geometry"].get(k)) is not int or freeze["slot_geometry"][k] != v
+      for k, v in geometry.items()
+    )
+    or layout["text_base"] != geometry["itcm_origin"] + idx * geometry["text_bytes_per_slot"]
+    or layout["data_base"] != geometry["dtcm_origin"] + idx * geometry["data_bytes_per_slot"]
+    or layout["text_bytes"] > geometry["text_bytes_per_slot"]
+    or layout["data_bytes"] != 0
+  ):
+    raise PackageError("CU_SLOT_LAYOUT", "$.linked_slot")
+  if entry["frame_envelope"]["reserved_bytes"] * fp["context_count"] > mem["user_spm_per_bank"]:
+    raise PackageError("CU_FRAME_RESOURCE", "$.frame_envelope", "does not fit the target per-bank bound")
+  report = audit_cu_progress(
+    bytes(payload),
+    entry_offset=package["image"]["entry"] - layout["text_base"],
+    policy=p,
+    frame_envelope=entry["frame_envelope"],
+  )
+  pin = {"version": report["version"], "sha256": report_digest(report)}
+  if canonical(entry["cu_progress"]) != canonical(pin):
+    raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "not the linked ELF proof")
+  rm = package["resource_manifest"]
+  actual_scratch = sum(
+    r["size_bytes"] for r in entry["frame_envelope"]["regions"] if r["kind"] == "scratch"
+  )
+  if (
+    rm["stack_bytes"] != report["stack_bytes"]
+    or rm["scratch_bytes"] != actual_scratch - report["stack_bytes"]
+    or rm["bound_source"] != "static_analysis"
+  ):
+    raise PackageError("CU_FRAME_RESOURCE", "$.resource_manifest")

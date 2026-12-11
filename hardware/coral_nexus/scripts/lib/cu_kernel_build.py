@@ -1,0 +1,342 @@
+"""Publish a cu_frame W5 program only after both independent fixed-slot Loader replays."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+import measure_kernel as mk
+import rvv_kernel_build as rvv
+import scalar_kernel_build as scalar
+import vme_kernel_build as vme
+import yaml
+from cu_carriers import allocate
+from package_build_state import STATES, BuildError
+
+from pipeline_validator.compiled_program import serialize_compiled_program
+from pipeline_validator.compiler import compile_program
+from pipeline_validator.config import HardwareConfig, SimConfig
+from pipeline_validator.execution_ir import ExecTileGroupTask, GlobalBinding
+from pipeline_validator.package import PackageError, encode, load_file, seal
+from pipeline_validator.package.binding_ir import H, _fields, canonical, slot_program_id_map
+from pipeline_validator.package.cu_frame import check_cu_launch, derive_cu_frame, target_fingerprint
+from pipeline_validator.package.cu_policy_contract import validate_setup_policy
+from pipeline_validator.package.cu_progress import audit_cu_progress, report_digest
+from pipeline_validator.package.slot_freeze import freeze_digest, verify_slot_freeze
+from pipeline_validator.workload_ir import parse_workload_ir
+
+LIB = H / "kernels/library"
+
+
+def _write(path: Path, obj: Any) -> None:
+  path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+
+
+def build(binding: dict, config: dict, out: Path) -> dict:
+  # The public dispatcher has already selected the entry class, not a kernel allow-list.
+
+  state = "AUTHORED"
+  try:
+    fp = target_fingerprint(config)
+    stem = binding["kernel"]
+    authored = binding["manifest_kernel"]
+    _fields(
+      binding,
+      ["schema", "kernel", "layout", "numeric_profile_id", "target", "patch_mask", "manifest_kernel"],
+      "$",
+    )
+    _fields(
+      authored,
+      ["entry_class", "kernel_id", "kernel_version", "source_node", "ins", "outs", "setup_policy"],
+      "$.manifest_kernel",
+    )
+    if (
+      not isinstance(stem, str)
+      or not re.fullmatch(r"[A-Za-z_]\w*", stem, re.ASCII)
+      or binding["layout"] != ["A", "B"]
+      or binding["patch_mask"] != []
+    ):
+      raise PackageError(
+        "CU_BINDING", "$", "two fixed slots, a source stem and no runtime patching are required"
+      )
+    if (
+      binding["target"] != config["name"]
+      or binding["numeric_profile_id"] != config["capabilities"]["numeric_profile_id"]
+    ):
+      raise PackageError("CU_TARGET", "$.target")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+      raise PackageError("OUTPUT_NOT_EMPTY", str(out))
+    directory = LIB / "cu"
+    source = directory / f"{stem}.S"
+    mlir = directory / f"{stem}.mlir"
+    slots_config = {
+      "constraints": {
+        **config["memory"],
+        "context_count": fp["context_count"],
+        "program_slots": len(slot_program_id_map()),
+      }
+    }
+    slots = vme.slot_table(slots_config)
+    vme.check_link_scripts({"library_dir": directory}, slots)
+    tool = rvv._toolchain()
+    hw, sim = HardwareConfig(), SimConfig(fidelity="runtime")
+    state = "COMPILED"
+    prog = compile_program(parse_workload_ir(mlir.read_text()), hw, sim)
+    task = prog.entry
+    if not isinstance(task, ExecTileGroupTask) or len(task.role_bindings) != 1:
+      raise PackageError("CU_CONTROL_PLANE", str(mlir))
+    role = next(iter(task.role_bindings.values()))
+    frame = derive_cu_frame(role)
+    target_hash = fp["capabilities_sha256"]
+    bindings = {}
+    views = []
+    limits = []
+    gs = {g.name: g for g in task.global_inputs}
+    for side in ("ins", "outs"):
+      if not isinstance(authored[side], list) or not authored[side]:
+        raise PackageError("CU_VIEW", side)
+      for j, v in enumerate(authored[side]):
+        if not isinstance(v, dict) or not isinstance(v.get("external"), str) or v["external"] not in gs:
+          raise PackageError("CU_MOVE_UNBOUND", side)
+        g = gs[v["external"]]
+        access = "r" if side == "ins" else "w"
+        if (
+          g.name in bindings
+          or v.get("permission") != access
+          or tuple(v.get("shape", [])) != g.dims
+          or v.get("dtype") != g.dtype
+        ):
+          raise PackageError("CU_MOVE_UNBOUND", side)
+        bindings[g.name] = GlobalBinding(
+          g.name, rvv.HBM_BASE[side] + j * rvv.HBM_STRIDE, g.size_bytes, access
+        )
+        limits.append({"name": g.name, "byte_length": g.size_bytes, "access": access})
+        views.append({k: x for k, x in v.items() if k != "external"})
+    _fields(authored["setup_policy"], ["task_pairs", "actions", "events"], "$.manifest_kernel.setup_policy")
+    policy = {
+      **authored["setup_policy"],
+      "schema": "cn_cu_setup_policy/v1",
+      "target_sha256": target_hash,
+      "frame_bytes": frame["reserved_bytes"],
+      "bindings": limits,
+    }
+    validate_setup_policy(
+      policy, target=config, expected_sha256=hashlib.sha256(canonical(policy)).hexdigest()
+    )
+    ni = len(authored["ins"])
+    entry = {
+      **authored,
+      "ins": views[:ni],
+      "outs": views[ni:],
+      "setup_policy": policy,
+      "frame_envelope": frame,
+    }
+    check_cu_launch(entry, task)
+    field_pin = {
+      "schema_version": prog.schema_version,
+      "compiler_abi": prog.compiler_abi,
+      "artifact_hash": prog.artifact_hash,
+      "source_hash": prog.source_hash,
+    }
+    compiled = serialize_compiled_program(prog)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent, prefix=".cu-package-") as temp:
+      stage = Path(temp) / "release"
+      stage.mkdir()
+      images = {}
+      reports = {}
+      rows = []
+      csrs, _ = allocate()
+      csr_text = "".join(
+        f"#define CN_CSR_{r['name'].upper().replace('.', '_')} {r['address']}\n"
+        for r in csrs
+        if r["name"].startswith("nexus.cu.")
+      )
+      inputs = [
+        source,
+        mlir,
+        LIB / "vme_zvt.inc",
+        LIB / "c049_rvv.inc",
+        *(directory / f"slot_{s['name'].lower()}.ld" for s in slots),
+        H / "protocol/generated/cn_messages.h",
+      ]
+      hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
+      hashes["cu_csrs.inc"] = hashlib.sha256(csr_text.encode()).hexdigest()
+      provenance = {
+        "builder": json.loads((H / "env/image.lock").read_bytes())["tag"],
+        "toolchain_lock_sha256": json.loads((H / "env/tools.lock").read_bytes())["rv32_toolchain"][
+          "sha256"
+        ],
+        "source_sha256": hashlib.sha256(canonical(hashes)).hexdigest(),
+      }
+      state = "MEASURED"
+      for slot in slots:
+        label = slot["name"]
+        work = stage / "measure" / label
+        work.mkdir(parents=True)
+        dest = stage / label
+        dest.mkdir()
+        shutil.copyfile(source, work / source.name)
+        shutil.copyfile(directory / f"slot_{label.lower()}.ld", work / "slot.ld")
+        scalar._cut_csrs(work)
+        (work / "cu_csrs.inc").write_text(csr_text)
+        for inc in ("vme_zvt.inc", "c049_rvv.inc"):
+          shutil.copyfile(LIB / inc, work / inc)
+        elf, text = rvv.link_slot_text(source, work, slot, authored["kernel_id"], tool)
+        rep = audit_cu_progress(text, entry_offset=0, policy=policy, frame_envelope=frame)
+        reports[label] = rep
+        images[label] = elf
+        (dest / "image.elf").write_bytes(elf)
+        (dest / "compiled_program.json").write_text(compiled)
+        _write(dest / "cu_progress.json", rep)
+        rows.append(
+          {
+            "name": label,
+            "program_id": slot["program_id"],
+            "entry": slot["text_base"],
+            "text_base": slot["text_base"],
+            "text_bytes": len(text),
+            "data_base": slot["data_base"],
+            "data_bytes": 0,
+            "image_sha256": hashlib.sha256(elf).hexdigest(),
+          }
+        )
+      state = "RECHECKED"
+      live = max(r["offset"] + r["size_bytes"] for r in frame["regions"])
+      banks = scalar.bank_proof(slots_config, live, reserved_bytes=frame["reserved_bytes"])
+      memory = config["memory"]
+      geom = {
+        "itcm_origin": mk.ITCM_ORIGIN,
+        "dtcm_origin": mk.DTCM_ORIGIN,
+        "itcm_bytes": memory["itcm_bytes"],
+        "dtcm_bytes": memory["dtcm_bytes"],
+        "program_slots": len(slots),
+        "text_bytes_per_slot": slots[0]["text_bytes_per_slot"],
+        "data_bytes_per_slot": slots[0]["data_bytes_per_slot"],
+      }
+      freeze = {
+        "schema": "cn_slot_freeze/v1",
+        "kernel": stem,
+        "kernel_id": entry["kernel_id"],
+        "kernel_version": entry["kernel_version"],
+        "slots": rows,
+        "slot_geometry": geom,
+        "bank_capacity": banks,
+        "provenance": provenance,
+      }
+      pin = freeze_digest(freeze)
+      loaded = {}
+      index = {}
+      scratch = sum(r["size_bytes"] for r in frame["regions"] if r["kind"] == "scratch")
+      for row in rows:
+        label = row["name"]
+        rep = reports[label]
+        layout = {k: row[k] for k in ("text_base", "text_bytes", "data_base", "data_bytes")}
+        link = {k: v for k, v in row.items() if k != "name"} | {"slot": label, "freeze_sha256": pin}
+        k = {
+          **entry,
+          "linked_slot": link,
+          "cu_progress": {"version": rep["version"], "sha256": report_digest(rep)},
+        }
+        body = {
+          "package_schema": "cn_package/v1",
+          "control_plane": field_pin,
+          "image": {
+            "bytes_sha256": row["image_sha256"],
+            "entry": row["entry"],
+            "text_bytes": row["text_bytes"],
+            "link_layout": layout,
+            "provenance": provenance,
+          },
+          "target_fingerprint": fp,
+          "numeric_profile_id": binding["numeric_profile_id"],
+          "binding_manifest": {"kernels": [k]},
+          "patch_mask": [],
+          "resource_manifest": {
+            "text_bytes": row["text_bytes"],
+            "static_data_bytes": 0,
+            "stack_bytes": rep["stack_bytes"],
+            "scratch_bytes": scratch - rep["stack_bytes"],
+            "bound_source": "static_analysis",
+          },
+        }
+        state = "SEALED"
+        pkg = seal(
+          body,
+          compiled_text=compiled,
+          hw=hw,
+          sim=sim,
+          actual_bindings=bindings,
+          slot_freeze=freeze,
+          image_bytes=images[label],
+          target=config,
+        )
+        path = stage / label / "package.json"
+        path.write_text(encode(pkg))
+        index[label] = {
+          "path": f"{label}/package.json",
+          "program_id": row["program_id"],
+          "version": entry["kernel_version"],
+          "package_hash": pkg["package_hash"],
+          "image_sha256": row["image_sha256"],
+        }
+      freeze["packages"] = index
+      _write(stage / "slot_freeze.json", freeze)
+      state = "LOADED"
+      for label in index:
+        dest = stage / label
+        loaded[label] = load_file(
+          dest / "package.json",
+          compiled_path=dest / "compiled_program.json",
+          hw=hw,
+          sim=sim,
+          actual_bindings=bindings,
+          image_path=dest / "image.elf",
+          target=config,
+          slot_freeze=freeze,
+        )
+      verify_slot_freeze(freeze, loaded)
+      release = {
+        "schema": "cn_program_scenario/v1",
+        "name": stem,
+        "slot_freeze": "slot_freeze.json",
+        "slots": {
+          r["name"]: {
+            "package": index[r["name"]]["path"],
+            "package_hash": index[r["name"]]["package_hash"],
+            "hbm_iova": rvv.HBM_PROGRAM_BASE + r["text_base"],
+          }
+          for r in rows
+        },
+        "launch_bindings": {
+          n: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
+          for n, b in bindings.items()
+        },
+        "release": {"freeze_sha256": pin, "image_sha256": {r["name"]: r["image_sha256"] for r in rows}},
+      }
+      (stage / "release.yaml").write_text(yaml.safe_dump(release, sort_keys=False))
+      report = {
+        "schema": "cn_cu_package_build/v1",
+        "states": list(STATES),
+        "packages": index,
+        "reload_identical": all(
+          encode(p.to_dict()) == (stage / s / "package.json").read_text() for s, p in loaded.items()
+        ),
+        "target_sha256": target_hash,
+      }
+      if not report["reload_identical"]:
+        raise PackageError("CU_RELOAD_MISMATCH", "$.slots")
+      _write(stage / "cu_build_report.json", report)
+      stage.rename(out)
+      return report
+  except PackageError as exc:
+    raise BuildError(state, exc.code, str(exc)) from exc
+  except mk.MeasureError as exc:
+    raise BuildError(state, exc.code, exc.detail) from exc
+  except OSError as exc:
+    raise BuildError(state, "CU_BUILD_IO", str(exc)) from exc

@@ -1,0 +1,67 @@
+{
+  "schema": "cn_cu_package_acceptance/v1",
+  "card": "T003",
+  "decision": "PASS",
+  "revision": 2,
+  "progress_auditor": "cn_cu_progress_audit/v2",
+  "supersedes": {
+    "decision": "WITHDRAWN",
+    "archive_sha256": "a0199b32ab37134807cd9a35bdc8b2114f2f0776e13cb7f2047f59af6aaa4320",
+    "reason": "The v1 auditor accepted two affine egress moves to the same L2 half: Frame cleanliness alone did not prove destination coverage."
+  },
+  "scope": "oneTile cu_c2_n1 program construction, seal, independent Loader replay and trusted staging metadata only",
+  "not_claimed": [
+    "DUT execution",
+    "RTL refinement",
+    "numerical equivalence",
+    "performance",
+    "multi-Tile or gather"
+  ],
+  "predecessors": {
+    "T001_commit": "5d7b3fdb",
+    "T002_commit": "e969d8e4",
+    "cu_seal_r2": "636c440c9b8f1556ea1543aa0c79111cde14599824d595f7563eca1fecdd6d92"
+  },
+  "target": "hardware/coral_nexus/configs/cu_c2_n1.yaml",
+  "attempt": "out/coral_nexus/T003/l2-coverage-y27ebB",
+  "evidence": {
+    "archive": "T003-package-evidence.tar.gz",
+    "sha256": "c33f4f011950e2ba9b014e9216f3556fa8c8c8c59efb41a62c61e221b0df9d70",
+    "bytes": 637040,
+    "retained_copy": "$XDG_DATA_HOME/coral-nexus/archives/T003/<sha256>.tar.gz (default $HOME/.local/share)",
+    "inputs": ["source-sha256.txt", "source-inputs.tar.gz"],
+    "results": [
+      "matrix.json",
+      "replay_acceptance.py",
+      "historical-control.json",
+      "historical-negative.elf",
+      "replay_guard.py",
+      "cu-final.xml",
+      "final-results.xml",
+      "quality.log",
+      "guard-removed.log",
+      "schema.log",
+      "contracts/pytest.log",
+      "final-g1/g1_gate_report.json"
+    ],
+    "releases": [
+      "packages/cu_fuse_matmul_relu/release.yaml",
+      "packages/cu_affine_frame/release.yaml"
+    ]
+  },
+  "checks": {
+    "public_package_rebuild": "Two fresh releases per program; both slot trees identical byte-for-byte. All four packages passed read-only Loader replay.",
+    "eight_directed_negative_classes": "PASS; matrix.json includes the real linked affine repeated-destination refusal. Damaged builder inputs published no partial release.",
+    "settled_l2_destinations": "Both A/B releases cover [0,32) for affine Y and [0,512) for fusion Y. Static interleaved bindings cannot borrow one another's output coverage.",
+    "independent_positive": "An unregistered program identity, with in-place matrix C and final Y, built and reloaded both slots.",
+    "guard_sensitivity": "The old auditor loaded the malformed ELF. The current Loader refuses the same bytes at ELF.text+0x140: CU_L2_OUTPUT_INCOMPLETE, settled [0,16) versus required [0,32). Removing only this guard makes the real-ELF regression fail (DID NOT RAISE).",
+    "legacy": "Rebuilt CS1 matmul_kblock: both ELF, compiled programs, packages, slot index and release byte-identical to T001 (8 files).",
+    "focused_tests_passed": 133,
+    "contract_tests_passed": 1634,
+    "contract_tests_skipped": 24,
+    "schema_manifests_validated": 6,
+    "ruff_mypy_files": 15,
+    "scoped_g1_exit_code": 0
+  },
+  "handoff": "T004 supplies the RTL execution path; T005 consumes the two actual releases and supplies the independent numerical oracle. Legacy setup and upload do not execute cu_frame."
+}

@@ -1,0 +1,42 @@
+schema: cn_w5_cu_package/v1
+package_schema: cn_package/v1
+entry_class: cu_frame
+scope: one linked program per package; package-level loading does not authorize PROGRAM execution
+legacy_contract: w5_package.contract.yaml
+policy_contract: cu_program_policy_v1.yaml
+carrier_contract: cu_carriers.yaml
+target_contract: cu_target_v1.yaml
+entry_fields:
+  [
+    entry_class,
+    kernel_id,
+    kernel_version,
+    source_node,
+    ins,
+    outs,
+    linked_slot,
+    setup_policy,
+    frame_envelope,
+    cu_progress,
+  ]
+frame_envelope:
+  fields: [reserved_bytes, regions]
+  region_fields: [name, kind, offset, size_bytes]
+  kinds: [input, output, scratch]
+  rule: each named half-open interval and the total reservation must match the verified compiled role's Frame, including unused alignment gaps; distinct regions do not overlap
+policy:
+  carrier_forms: use the current allocator-backed CU submit and parameter forms; legacy wait, phase and return retain their own forms
+  static_index: the selected action fixes the trusted two-ended move range and event
+  dynamic_range: the selected action bounds the offsets and length; versioned, per-Context parameters including token are complete and snapshotted at submit
+  visibility: OUTPUT_READY requires both a settled move after the last write to each Frame output byte and complete settled L2 destination coverage of every writable binding, using actual per-incarnation offsets, not action bounds
+  limits: action and event tables must fit the approved CU target; no group or terminal credit inferred from the static table length
+progress:
+  fields: [version, sha256]
+  canonical: SHA-256 of the complete linked-byte audit report serialized with binding_ir.canonical
+  replay: seal and Loader independently decode the actual ELF entry and instruction bytes; a manifest or an assembler annotation is never proof of reachability
+  wait_rule: a reachable wait needs an already submitted autonomous producer of the same event incarnation; pending stages and unclosed chains cannot be turned into progress by a timeout
+  stack_rule: reject unproved stack placement, unbounded writes and unproved control transfers; the two shipped programs use no stack
+identity:
+  target: an independent canonical CU config; compare name, capabilities digest, fixed numeric requirements, RVV VLEN and Context count, in both cross-target directions
+  slots: reuse verified A/B placement and slot_freeze sidecar; all execution-relevant CU entry fields are in binding_manifest and therefore covered by the outer seal
+  control_plane: parse and semantically reload the actual compiled body with independent bindings; rehashing the package, progress report or sidecar is not sufficient

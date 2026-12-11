@@ -240,6 +240,11 @@ def verify_control_plane(
     raise PackageError("CONTROL_PLANE_REJECTED", "$.control_plane", str(exc)) from exc
   vme_launch_rule = contract()["binding_manifest"]["vme"]["launch_rule"]
   for kernel in package["binding_manifest"]["kernels"]:
+    if kernel.get("entry_class") == "cu_frame":
+      from .cu_frame import check_cu_launch
+
+      check_cu_launch(kernel, program.entry)
+      continue
     registration = kernel_registration(str(kernel.get("kernel_id", "")))
     kclass = (registration or {}).get("class", "vme")
     if kclass == "scalar":
@@ -275,6 +280,8 @@ def seal(
   sim: SimConfig,
   actual_bindings: Mapping[str, GlobalBinding],
   slot_freeze: dict | None = None,
+  image_bytes: bytes | None = None,
+  target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Return a copy carrying its ``package_hash``; validated first, checked against the wrapped
   CompiledProgram by the codec and the semantic Loader, and never mutated."""
@@ -282,6 +289,12 @@ def seal(
   validate({**body, "package_hash": "0" * 64})
   check_measurements(body, slot_freeze)
   verify_control_plane(body, compiled_text, hw=hw, sim=sim, actual_bindings=actual_bindings)
+  from .cu_frame import certify, cu_kernel
+
+  if cu_kernel(body) is not None:
+    if target is None or image_bytes is None:
+      raise PackageError("CU_SEAL_INPUT", "$.image", "ELF bytes and independent CU target required")
+    certify(body, target, verify_image(body, image_bytes), slot_freeze)
   return {**body, "package_hash": package_hash(body)}
 
 
@@ -301,7 +314,7 @@ _PT_LOAD, _PF_X, _PF_W = 1, 1, 2
 _EM_RISCV = 243
 
 
-def _elf_layout(image_bytes: bytes) -> dict[str, int | None]:
+def _elf_layout(image_bytes: bytes, *, text_only: bool = False) -> dict[str, int | None]:
   """The execution-relevant identity of a linked RV32 ELF, from its header and PT_LOAD segments only.
 
   Nothing here analyses machine code: it reads ``e_entry`` and the loaded segments' addresses and
@@ -344,6 +357,8 @@ def _elf_layout(image_bytes: bytes) -> dict[str, int | None]:
       raise fail(f"PT_LOAD {index}: [{vaddr:#x}, +{memsz}) leaves the 32-bit address space")
     if memsz == 0:
       continue
+    if text_only and (flags != 5 or vaddr != _paddr or memsz != filesz):
+      raise PackageError("CU_UNDECLARED_DATA", "$.image", "CU requires file-backed read/execute text only")
     load_ranges.append((vaddr, vaddr + memsz))
     if flags & _PF_X:
       text.append((vaddr, filesz, offset))
@@ -628,7 +643,9 @@ def verify_image(package: dict[str, Any], image_bytes: bytes) -> memoryview:
     raise PackageError(
       "IMAGE_BYTES_MISMATCH", "$.image.bytes_sha256", f"image bytes hash to {actual[:12]}…"
     )
-  elf = _elf_layout(image_bytes)
+  kernels = package.get("binding_manifest", {}).get("kernels", ())
+  cu = any(k.get("entry_class") == "cu_frame" for k in kernels)
+  elf = _elf_layout(image_bytes, text_only=cu)
   layout = image["link_layout"]
   checks = (
     ("$.image.entry", image["entry"], elf["entry"], "ENTRY_MISMATCH", "e_entry"),
@@ -649,7 +666,7 @@ def verify_image(package: dict[str, Any], image_bytes: bytes) -> memoryview:
   text = memoryview(image_bytes)[offset : offset + image["text_bytes"]]
   resource = package["resource_manifest"]
   if elf["data_base"] is None:
-    if layout["data_bytes"] or resource["static_data_bytes"] or resource["stack_bytes"]:
+    if layout["data_bytes"] or resource["static_data_bytes"] or (not cu and resource["stack_bytes"]):
       raise PackageError(
         "LAYOUT_MISMATCH",
         "$.image.link_layout.data_base",

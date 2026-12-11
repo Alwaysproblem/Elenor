@@ -417,6 +417,8 @@ def evidence_tier(num_tiles: int, rtl_tile_mask: int, backend: str) -> str:
 def trusted_setup_for(loaded: Any) -> cn_abi.TrustedProgramSetup:
   """Build the C ABI trusted setup of one Loader-verified package; nothing here is wire data."""
   (kernel,) = loaded.view["binding_manifest"]["kernels"]
+  if kernel.get("entry_class") == "cu_frame":
+    raise CosimInputError("CU_EXECUTION_UNAVAILABLE: cu_frame cannot be projected to bare v2 launch")
   linked = kernel["linked_slot"]
   text = loaded.text
   return cn_abi.TrustedProgramSetup(

@@ -705,6 +705,61 @@ def _provenance(source: Path, row: dict[str, Any]) -> dict[str, str]:
   }
 
 
+def link_slot_text(
+  source: Path, build: Path, slot: dict[str, Any], kernel_id: str, tool: Path
+) -> tuple[bytes, bytes]:
+  """Assemble staged source and link one independently checked, fixed RV32 slot."""
+  obj, image = f"{source.stem}.o", f"{source.stem}.elf"
+  mk._run(
+    [
+      str(tool / "clang"),
+      "--target=riscv32-unknown-elf",
+      f"-march={MARCH}",
+      f"-mabi={MABI}",
+      "-mcmodel=medany",
+      "-ffreestanding",
+      "-fno-builtin",
+      "-Wa,--no-warn",
+      "-I.",
+      "-c",
+      source.name,
+      "-o",
+      obj,
+    ],
+    cwd=build,
+  )
+  readelf = str(tool / "riscv64-unknown-elf-readelf")
+  scalar.text_bytes_of(
+    scalar.section_table(mk._run([readelf, "-SW", obj], cwd=build)),
+    slot,
+    f"slot {slot['name']} object",
+    kernel_id,
+  )
+  try:
+    mk._run(
+      [
+        str(tool / "riscv64-unknown-elf-ld.bfd"),
+        "-m",
+        "elf32lriscv",
+        "-T",
+        "slot.ld",
+        f"--entry={source.stem}",
+        "-o",
+        image,
+        obj,
+      ],
+      cwd=build,
+    )
+  except MeasureError as exc:
+    raise MeasureError("LINK_FAILED", f"slot {slot['name']}: {exc.detail}") from exc
+  sections = mk._run([readelf, "-SW", "-l", image], cwd=build)
+  elf = (build / image).read_bytes()
+  scalar.check_relocatable(elf, build)
+  body = scalar.check_image(elf, slot, sections, kernel_id)
+  (build / f"{source.stem}.dis").write_text(mk._run([str(tool / "llvm-objdump"), "-d", image], cwd=build))
+  return elf, body
+
+
 def measure(
   binding: dict[str, Any], config: dict[str, Any], row: dict[str, Any], control: dict[str, Any], out: Path
 ) -> dict[str, Any]:
@@ -733,56 +788,7 @@ def measure(
     if f'"{C050_INCLUDE}"' in source.read_text():
       shutil.copyfile(H / "kernels/library" / C050_INCLUDE, build / C050_INCLUDE)
     scalar._cut_csrs(build)
-    obj = f"{source.stem}.o"
-    image = f"{source.stem}.elf"
-    mk._run(
-      [
-        str(tool / "clang"),
-        "--target=riscv32-unknown-elf",
-        f"-march={MARCH}",
-        f"-mabi={MABI}",
-        "-mcmodel=medany",
-        "-ffreestanding",
-        "-fno-builtin",
-        "-Wa,--no-warn",
-        "-I.",
-        "-c",
-        source.name,
-        "-o",
-        obj,
-      ],
-      cwd=build,
-    )
-    readelf = str(tool / "riscv64-unknown-elf-readelf")
-    scalar.text_bytes_of(
-      scalar.section_table(mk._run([readelf, "-SW", obj], cwd=build)),
-      slot,
-      f"slot {slot['name']} object",
-      kernel_id,
-    )
-    try:
-      mk._run(
-        [
-          str(tool / "riscv64-unknown-elf-ld.bfd"),
-          "-m",
-          "elf32lriscv",
-          "-T",
-          "slot.ld",
-          f"--entry={source.stem}",
-          "-o",
-          image,
-          obj,
-        ],
-        cwd=build,
-      )
-    except MeasureError as exc:
-      raise MeasureError("LINK_FAILED", f"slot {slot['name']}: {exc.detail}") from exc
-    sections = mk._run([readelf, "-SW", "-l", image], cwd=build)
-    elf = (build / image).read_bytes()
-    scalar.check_relocatable(elf, build)
-    body = scalar.check_image(elf, slot, sections, kernel_id)
-    dis = mk._run([str(tool / "llvm-objdump"), "-d", image], cwd=build)
-    (build / f"{source.stem}.dis").write_text(dis)
+    elf, body = link_slot_text(source, build, slot, kernel_id, tool)
     audits[slot["name"]] = audit(body, table, kernel=manifest)
     texts[slot["name"]] = body
     images[slot["name"]] = {"slot": slot, "elf": elf, "body": body, "image_sha256": _sha(elf)}

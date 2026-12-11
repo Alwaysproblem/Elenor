@@ -21,6 +21,7 @@ from typing import Any
 from ..config import HardwareConfig, SimConfig
 from ..execution_ir import GlobalBinding
 from .binding_ir import PackageError, parse_strict
+from .cu_frame import certify, cu_kernel, target_fingerprint
 from .seal import verify, verify_control_plane, verify_image, verify_native_entry, verify_rvv_coverage
 from .slot_freeze import check_measurements
 from .vme_policy import VmePolicyPayload, compile_vme_policy
@@ -51,6 +52,10 @@ class LoadedPackage:
 def check_target(package: dict[str, Any], target: dict[str, Any]) -> None:
   """A package is bound to one target fingerprint; any differing field refuses the load by name."""
   want = package["target_fingerprint"]
+  if cu_kernel(package) is not None:
+    target = target_fingerprint(target)
+  elif target.get("kind") == "cu_target":
+    raise PackageError("TARGET_MISMATCH", "$.target_fingerprint", "legacy package on a CU target")
   for key in sorted(want):
     if key not in target:
       raise PackageError(
@@ -84,6 +89,16 @@ def load_text(
   verify_native_entry(package, image_bytes)
   verify_rvv_coverage(package, image_bytes)
   check_target(package, target)
+  if cu_kernel(package) is not None:
+    if (
+      not slot_freeze
+      or not isinstance(slot_freeze.get("packages"), dict)
+      or set(slot_freeze["packages"]) != {"A", "B"}
+    ):
+      raise PackageError(
+        "SLOT_SET_MISMATCH", "$.packages", "CU installation requires the final two-slot index"
+      )
+    certify(package, target, payload, slot_freeze)
   policy = compile_vme_policy(package)
   return LoadedPackage(
     view=_freeze(package),

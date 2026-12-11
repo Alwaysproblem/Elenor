@@ -16,8 +16,11 @@ from ..execution_ir import GlobalBinding
 from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package import LoadedPackage, PackageError, load_file, parse_strict
-from ..package.slot_freeze import verify_slot_freeze
+from ..package.binding_ir import canonical, slot_program_id_map
+from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
+from .abi import TrustedProgramSetup
+from .cu_abi import CuSetupIdentity, CuTrustedCommit
 from .program_service import ProgramImage, ProgramService
 
 H = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
@@ -65,16 +68,21 @@ def load_program_release(scenario_path: Path, package_root: Path, *, config_path
     raise ValueError("unrecognized freeze reference")
   freeze = parse_strict((package_root / scenario["slot_freeze"]).read_text())
   config = yaml.safe_load(config_path.read_text())
-  if config.get("kind") != "cs1_target":
-    raise ValueError("a CS1 target is required")
-  params = json.loads((H / "configs/params.d/upstream_coralnpu.json").read_text())["params"]
-  target = {
-    "rvv_vlen": next(p["value"] for p in params if p["name"] == "rvv_vlen_bits"),
-    "context_count": config["constraints"]["context_count"],
-    "tensor_input_bytes": 2,
-    "accumulator_bytes": 4,
-    "tensor_output_bytes": 2,
-  }
+  is_cu = config.get("kind") == "cu_target"
+  if is_cu:
+    # The CU Loader validates the full independent config against the canonical target.
+    target = config
+  elif config.get("kind") == "cs1_target":
+    params = json.loads((H / "configs/params.d/upstream_coralnpu.json").read_text())["params"]
+    target = {
+      "rvv_vlen": next(p["value"] for p in params if p["name"] == "rvv_vlen_bits"),
+      "context_count": config["constraints"]["context_count"],
+      "tensor_input_bytes": 2,
+      "accumulator_bytes": 4,
+      "tensor_output_bytes": 2,
+    }
+  else:
+    raise ValueError("a CS1 or CU target is required")
   hw, sim = HardwareConfig(), SimConfig(fidelity="runtime")
   bindings = {
     name: GlobalBinding(name=name, **fields) for name, fields in scenario["launch_bindings"].items()
@@ -99,10 +107,56 @@ def load_program_release(scenario_path: Path, package_root: Path, *, config_path
     packages[slot] = loaded
   verify_slot_freeze(freeze, packages)
   geometry = freeze["slot_geometry"]
+  if is_cu:
+    release_pin = {
+      "freeze_sha256": freeze_digest(freeze),
+      "image_sha256": {slot: pkg.view["image"]["bytes_sha256"] for slot, pkg in packages.items()},
+    }
+    if scenario.get("release") != release_pin:
+      raise PackageError("CU_RELEASE_IDENTITY", "$.release", "index differs from the verified pair")
+    a, b = (packages[slot].view for slot in ("A", "B"))
+    ka, kb = (pkg["binding_manifest"]["kernels"][0] for pkg in (a, b))
+    if a["control_plane"] != b["control_plane"] or any(
+      ka[k] != kb[k] for k in ka if k not in ("linked_slot", "cu_progress")
+    ):
+      raise PackageError("CU_RELEASE_IDENTITY", "$.slots", "slots do not describe the same program")
+    limits = {**config["memory"], "program_slots": len(slot_program_id_map())}
+  else:
+    limits = config["constraints"]
   for field in ("itcm_bytes", "dtcm_bytes", "program_slots"):
-    if config["constraints"][field] != geometry[field]:
+    if limits[field] != geometry[field]:
       raise PackageError("TARGET_MISMATCH", f"$.slot_geometry.{field}")
   return ProgramRelease(scenario, packages, bindings, ResidencyStorage.from_slot_freeze(freeze))
+
+
+def cu_staging_commit(
+  loaded: LoadedPackage, *, target: dict[str, Any], program_epoch: int
+) -> CuTrustedCommit:
+  """Project an independently loaded package to T002 metadata, never to a legacy launch setup."""
+  (entry,) = loaded.to_dict()["binding_manifest"]["kernels"]
+  if entry.get("entry_class") != "cu_frame":
+    raise PackageError("CU_ENTRY_CLASS", "$.binding_manifest", "not a CU program")
+  link = entry["linked_slot"]
+  setup = TrustedProgramSetup(
+    link["program_id"],
+    entry["kernel_version"],
+    bytes.fromhex(loaded.package_hash),
+    program_epoch,
+    link["text_base"],
+    link["text_base"],
+    len(loaded.text),
+    hashlib.sha256(loaded.text).digest(),
+    link["entry"],
+  )
+  policy = canonical(entry["setup_policy"])
+  return CuTrustedCommit(
+    CuSetupIdentity.from_trusted_setup(setup.to_c()),
+    target["name"],
+    canonical(target["capabilities"]),
+    policy,
+    target,
+    hashlib.sha256(policy).hexdigest(),
+  )
 
 
 def prepare_programs(
@@ -116,6 +170,14 @@ def prepare_programs(
 def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = None) -> PreparedPrograms:
   """Upload a verified release into the actual Group HBM after constructing the Tile port."""
   scenario, packages, bindings = release.scenario, release.packages, release.bindings
+  if any(
+    k.get("entry_class") == "cu_frame"
+    for p in packages.values()
+    for k in p.view["binding_manifest"]["kernels"]
+  ):
+    raise PackageError(
+      "CU_EXECUTION_UNAVAILABLE", "$.binding_manifest", "legacy PROGRAM upload cannot run cu_frame"
+    )
   hw = HardwareConfig()
   owns_hbm = hbm is None
   if hbm is None:

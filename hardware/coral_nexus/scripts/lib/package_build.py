@@ -25,6 +25,7 @@ sys.path.insert(0, str(LIB))
 sys.path.insert(0, str(REPO))
 
 import measure_kernel as mk  # noqa: E402
+from package_build_state import STATES, BuildError  # noqa: E402
 
 from pipeline_validator.package import (  # noqa: E402
   PackageError,
@@ -34,18 +35,6 @@ from pipeline_validator.package import (  # noqa: E402
   verify_image,
 )
 from pipeline_validator.package.slot_freeze import freeze_digest, verify_slot_freeze  # noqa: E402
-
-STATES = ("AUTHORED", "COMPILED", "MEASURED", "RECHECKED", "SEALED", "LOADED")
-
-
-class BuildError(Exception):
-  """A build refusal: ``state`` is the step that failed; the build then returns to AUTHORED."""
-
-  def __init__(self, state: str, code: str, detail: str) -> None:
-    super().__init__(f"{state}: {code}: {detail}")
-    self.state = state
-    self.code = code
-    self.detail = detail
 
 
 def _sha(data: bytes) -> str:
@@ -133,6 +122,13 @@ def build(
 ) -> dict[str, Any]:
   doc = _load_yaml(binding_path)
   config = _load_yaml(config_path)
+  manifest = doc.get("manifest_kernel") if isinstance(doc, dict) else None
+  if isinstance(manifest, dict) and manifest.get("entry_class") == "cu_frame":
+    import cu_kernel_build
+
+    return cu_kernel_build.build(read_binding(binding_path), config, out)
+  if config.get("kind") == "cu_target":
+    raise BuildError("AUTHORED", "TARGET_MISMATCH", "a CU target requires a cu_frame program")
   if config.get("kind") != "cs1_target":
     raise BuildError("AUTHORED", "BAD_CONFIG", f"{config_path}: a cs1_target config is required")
   if isinstance(doc, dict) and doc.get("schema") == "cn_binding_collection/v1":
