@@ -45,6 +45,7 @@ REPO = H.parents[1]
 sys.path.insert(0, str(H / "scripts/lib"))
 sys.path.insert(0, str(H / "protocol"))
 
+import cu_targets  # noqa: E402  (T002 CU family; renders configs/cu_c2_*.yaml)
 import measure_kernel as mkr  # noqa: E402  (region bases are the measurer's pinned constants)
 import validate_constraints as vc  # noqa: E402
 import validate_protocol as vp  # noqa: E402
@@ -60,6 +61,10 @@ OUTPUTS = {
   "cs1_c2": CONFIGS / "cs1_c2.yaml",
   "params": CONFIGS / "params.d/coral_cs1.json",
   "targets": H / "rtl/targets.bzl",
+  "cu_c2_n1": CONFIGS / "cu_c2_n1.yaml",
+  "cu_c2_n2": CONFIGS / "cu_c2_n2.yaml",
+  "cu_c2_n3": CONFIGS / "cu_c2_n3.yaml",
+  "cu_c2_n3_rvv": CONFIGS / "cu_c2_n3_rvv.yaml",
 }
 
 # The confirmed decisions, each with a needle the generator reads back from the decision document.
@@ -288,6 +293,14 @@ def build(measurement_path: Path = MEASUREMENT, contract_path: Path | None = Non
   # C1/C2 degradation direction and everything-but-context equality (C008 rule, re-checked here)
   _check_pair(targets["cs1_c1"]["constraints"], targets["cs1_c2"]["constraints"])
 
+  # T002 CU family: the four canonical configs render from their own authority and independent
+  # sources (see cu_targets). They join the checked output set; the unit-only N=4 probe never
+  # renders, and params.d / targets.bzl stay byte-identical (no Bazel variant exists for CU).
+  try:
+    cu_texts = cu_targets.render_texts()
+  except cu_targets.CuTargetError as exc:
+    raise TargetError(exc.code, exc.detail) from exc
+
   params_doc = {
     "schema": "cn_params/v1",
     "source": {
@@ -356,6 +369,7 @@ def build(measurement_path: Path = MEASUREMENT, contract_path: Path | None = Non
     "cs1_c2": yaml.safe_dump(targets["cs1_c2"], sort_keys=False, width=1000),
     "params": json.dumps(params_doc, indent=2) + "\n",
     "targets": "\n".join(bzl),
+    **cu_texts,
   }
   _reject_freeze_references(rendered)
   return {OUTPUTS[key]: value for key, value in rendered.items()}
@@ -399,9 +413,23 @@ def check(measurement_path: Path = MEASUREMENT) -> list[str]:
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--measurement", default=str(MEASUREMENT))
-  parser.add_argument("--check", action="store_true")
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument("--check", action="store_true")
+  mode.add_argument("--cu-review-out", type=Path, help="emit non-executable CU review data to a new file")
+  mode.add_argument("--check-cu-review", type=Path, help="audit a CU proposal against independent inputs")
   args = parser.parse_args()
   try:
+    if args.cu_review_out is not None or args.check_cu_review is not None:
+      import cu_target_review
+
+      try:
+        if args.cu_review_out is not None:
+          cu_target_review.emit(args.cu_review_out)
+        else:
+          cu_target_review.audit(json.loads(args.check_cu_review.read_bytes()))
+      except (OSError, ValueError, TypeError, KeyError) as exc:
+        parser.exit(1, f"gen_targets: CU review rejected: {exc}\n")
+      return
     if args.check:
       errors = check(Path(args.measurement))
       if errors:

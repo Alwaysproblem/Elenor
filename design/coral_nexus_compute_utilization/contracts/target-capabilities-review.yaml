@@ -1,0 +1,143 @@
+schema: cn_cu_target_review/v1
+status: proposed_not_sealed
+scope: oneTile; review data only, not an executable target or a G1 successor
+legacy:
+  seal_seq: 13
+  seal_sha256: 9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939
+  config: hardware/coral_nexus/configs/cs1_c2.yaml
+  config_sha256: cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960
+  session_abi: 2
+  vme_extension_abi: 1
+  mutate_program_wire: false
+  mutate_existing_packages: false
+capability_query:
+  proposed_symbol: bp_cu_caps
+  direction: library_to_host
+  header: [abi_version, struct_bytes]
+  required:
+    [
+      target_identity,
+      physical_instance_count,
+      numeric_profile_id,
+      block_geometry,
+      am_banks_and_bytes_per_instance,
+      operand_groups_and_bytes_per_instance,
+      rvv_service_variant,
+      supported_entry_classes,
+      action_and_event_budgets,
+      observation_version,
+    ]
+  independent_authorities:
+    [
+      canonical_generated_CU_target,
+      elaborated_library_capabilities,
+      sealed_package_requirements,
+    ]
+  reject_before_attach:
+    [
+      missing_symbol,
+      unknown_version,
+      truncated_struct,
+      digest_mismatch,
+      unsupported_capability,
+    ]
+trusted_setup:
+  proposed_symbol: bp_cu_attach
+  direction: host_to_library
+  header: [abi_version, struct_bytes]
+  program_identity:
+    [program_id, version, package_hash, program_epoch, slot_address]
+  sections:
+    [
+      frame_bounds,
+      l2_binding_permissions,
+      action_table,
+      task_pair_budget,
+      event_dependencies,
+    ]
+  activation: same resident text and ready slot, complete lengths and final commit; truncated or wrong-generation setup cannot activate
+  producer: W5 validated policy via W1; no bytes appended to PROGRAM text
+  on_cancel: reject new actions; retain accepted operation identities until confirmation
+profiles:
+  cu_c2_n1: { instance_count: 1, task_limit: 1, rvv_service: original }
+  cu_c2_n2: { instance_count: 2, task_limit: 1, rvv_service: original }
+  cu_c2_n3: { instance_count: 3, task_limit: 2, rvv_service: original }
+  cu_c2_n3_rvv: { instance_count: 3, task_limit: 2, rvv_service: enhanced }
+  n4_unit_only: { instance_count: 4, task_limit: 2, rvv_service: original }
+geometry:
+  logical_output_mn: [16, 16]
+  mac_k_step: 2
+  accumulator_bytes: 4
+  operand_element_bytes: 2
+  independent_am_banks_per_instance: 2
+  independent_operand_groups_per_instance: 2
+  # Payload minima only: not SRAM macro sizes, queue depths or proof of simultaneous service.
+  capacity_source: legacy matmul_kblock shape/blocking and frozen BF16/FP32 numeric profile; CU-04/06 double buffering
+reuse_and_backpressure:
+  group:
+    {
+      owner: W3,
+      key: [task_key, ctx_generation, phase_generation],
+      live_rule: one nonpartially-held group per active Task,
+      release: old group drained and terminal stored,
+    }
+  chain:
+    {
+      owner: W3,
+      key: [group, logical_chain, incarnation],
+      live_rule: one per live AM bank,
+      release: final visible and old accesses settled,
+    }
+  am:
+    {
+      owner: W3,
+      key: [group, physical_instance, bank, chain],
+      live_rule: two independent states per granted instance,
+      release: old reads and stores closed,
+    }
+  move:
+    {
+      owner: W4,
+      key:
+        [
+          task_key,
+          tile_id,
+          ctx_slot,
+          ctx_generation,
+          move_seq,
+          frame_generation,
+          binding_generation,
+        ],
+      live_rule: bound separately from channel credits,
+      release: local close and required remote terminal,
+    }
+  operand:
+    {
+      owner: W3/W4,
+      key: [group, instance, group_generation, block, beat],
+      live_rule: both A and B ready before consume,
+      release: last old read and consumer done,
+    }
+  terminal:
+    {
+      owner: W6,
+      key:
+        [
+          task_key,
+          tile_id,
+          ctx_slot,
+          ctx_generation,
+          token_kind,
+          logical_slot,
+          incarnation,
+        ],
+      live_rule: reserve before accepting a non-stallable result,
+      release: durable record consumed,
+    }
+  wrap_rule: quiesce before reusing an identity with a potentially live late return; timeout never grants reuse
+approval_required:
+  - binary layout, version numbers and allocator-backed CSR allocation plus independent known vectors
+  - per-owner outstanding move bound, per-stage non-stallable burst, per-return FIFO depths and total terminal reservation under worst backpressure
+  - operand-group physical size/ports after mapping, RVV service width and observation retention capacity
+  - cross-language capabilities and setup checks on a real new library including generation, truncation and old ABI rejection
+  - independent review, scoped G1 reseal and byte-identical legacy regression; separate W7 performance threshold approval

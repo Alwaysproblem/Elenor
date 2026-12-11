@@ -482,12 +482,15 @@ def main() -> None:
 
   parser = argparse.ArgumentParser(description="CN stage gates")
   parser.add_argument("--stage", default=G0_STAGE)
+  parser.add_argument("--scope", choices=["cu"], help="also require the separately sealed CU interface")
   parser.add_argument("--evidence-index", required=False)
   parser.add_argument("--out", required=False)
   parser.add_argument("--pin", required=False, default=str(DEFAULT_PIN_PATH))
   parser.add_argument("--build-manifest", action="store_true")
   parser.add_argument("--write-pin", action="store_true")
   args = parser.parse_args()
+  if args.scope and (args.stage != G1_STAGE or args.write_pin or args.build_manifest):
+    parser.error("--scope cu is only valid for the G1 gate")
 
   if args.stage == G1_STAGE and not args.out:
     print("error: --out is required", file=sys.stderr)
@@ -511,6 +514,17 @@ def main() -> None:
     raise SystemExit(2)
   if args.stage == G1_STAGE:
     report = G1Gate(Path.cwd()).run()
+    if args.scope == "cu":
+      import cu_freeze
+
+      try:
+        seal = cu_freeze.run("verify")
+      except (ValueError, OSError) as exc:
+        report["checks"].append({"check": "cu.seal", "ok": False, "detail": str(exc)})
+        report.update({"pass": False, "exit_code": report["exit_code"] or REQUIRED_G1_CHECKS["seal.joint"]})
+      else:
+        report["checks"].append({"check": "cu.seal", "ok": True, "detail": seal["candidate_sha256"]})
+      report["scope"] = "cu"
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "g1_gate_report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

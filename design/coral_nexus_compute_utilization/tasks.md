@@ -1,14 +1,16 @@
 # CU 实现任务与交接顺序
 
-**截至设计交付：0/13 实现卡验收。** 不要按文件是否存在更新勾选。分派时给开发者本页、对应 `guides/Tnnn.md`、[数据模型](data-model.md)、相关合同和前置卡的真实收据。路径默认相对仓库根；`hardware/coral_nexus/` 下的简称见各指南。下述脚本、目标或 schema 若标为拟新增，必须由该卡交付，不是今天就能运行的生产能力。
+**当前验收：2/13。** T001 有效，T002 已按验收修订 2 重新封印。T003、T004、T006、T012 A 段可按依赖领取；oneTile profile 继续，物理 N 路执行与候选性能未获验收。
 
 ## Phase 1：建立对照（1 卡）
 
-- [ ] T001 以 `hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml` 建立可重放 A，准备独立测量登记、范围变更与恢复清单。[开发指南](guides/T001.md)
+- [x] T001 旧 N=1 原生 `matmul_kblock` 的 ctx0、ctx1、dual 均通过并在新 attempt 重放；两次输出、退休流与分账 flags 一致。已登记实验和范围边界，未运行候选。[开发指南](guides/T001.md) · [验收收据](../../out/coral_nexus/T001/attempt-oef9tY/receipt.json) · [T002 接口评审输入](guides/T002_freeze_review.md)
 
 ## Phase 2：冻结接口（1 卡）
 
-- [ ] T002 以 `hardware/coral_nexus/scripts/lib/gen_targets.py`、`hardware/coral_nexus/protocol/` 建新版目标族、独立能力证明与兼容门；落实 [data-model.md](data-model.md) 的 `TargetCaps.instance_count`、`TargetCaps.profile` 和版本/容量来源。[开发指南](guides/T002.md)
+- [x] T002 oneTile CU 目标与版本化 PROGRAM 元数据接口。原生接收器修正未知 entry class 判别，修复版重新构建、独立复批和公开门禁通过。[复跑指南](guides/T002.md)
+
+  **PASS（仅接口，修订 2）。** [生效 seal](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json) · [独立复批](../../hardware/coral_nexus/verification/contracts/cu_t002_signoff.v2.json) · [修订证据](../../hardware/coral_nexus/verification/contracts/cu_t002_evidence.v2.json) · [G1 --scope cu](../../out/coral_nexus/T002/class-fix-JaZSgf/scoped-g1/g1_gate_report.json)。第一版 PASS 已撤回；这里的修订号不是 wire 版本。
 
 ## Phase 3：US1 可编程搬运与融合（3 卡）
 

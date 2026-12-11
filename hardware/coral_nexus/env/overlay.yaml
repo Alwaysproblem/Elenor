@@ -173,6 +173,10 @@ entries:
     dst: nexus/protocol/cn_protocol_v1.yaml
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_setup_v1.json
+    dst: nexus/protocol/cu_setup_v1.json
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/memory/c029_params_pkg.sv
     dst: nexus/memory/c029_params_pkg.sv
     mode: add
@@ -359,6 +363,22 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/scripts/lib/gen_slot_table.py
     dst: sim/cabi/cn_slot_table_gen.py
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_cu.h
+    dst: sim/cabi/cn_cu.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_sha256.h
+    dst: sim/cabi/cn_sha256.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_provider_caps_c2.json
+    dst: sim/cabi/cu_provider_caps_c2.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/scripts/lib/gen_cu_caps_table.py
+    dst: sim/cabi/cn_cu_table_gen.py
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/rtl/top/generated/nexus_core_wrap_c2_vme.sv

@@ -1,0 +1,25 @@
+{
+  "candidate": {
+    "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+    "members": {
+      "hardware/coral_nexus/configs/cu_c2_n1.yaml": "fa3e94ae1fa717883a833003c7f5333c7f866b78bfc5060476425c397cb6523c",
+      "hardware/coral_nexus/configs/cu_c2_n2.yaml": "5cdcbb2f1e8a3d62ed8f0b2470a81ed1d5be6d9a8319330405c22c6cef9d8f31",
+      "hardware/coral_nexus/configs/cu_c2_n3.yaml": "27b1ba95bd4a1471f42410ccce69f1418d6f8e8aa88cab4c92db807b60b2eb6c",
+      "hardware/coral_nexus/configs/cu_c2_n3_rvv.yaml": "891f7611b547da9277151036522736a54ec9a1d60005ef604955b03285628030",
+      "hardware/coral_nexus/protocol/cu_carriers.yaml": "0b93dcd9d56c558c71dcf2b2eaf59e068f70fa1577c2099a050efa5998fbdb39",
+      "hardware/coral_nexus/protocol/cu_carriers_known_vectors_v1.json": "31630bf566cf1b1f50f5b3a729d228ed0c600d3977a100a74da92e31c20744a0",
+      "hardware/coral_nexus/protocol/cu_program_policy_v1.yaml": "f833b24afa280113c509f0d0aabb7384a7ef32283af41aaf9afd969ea15af24f",
+      "hardware/coral_nexus/protocol/cu_setup_v1.json": "f510ef0255d5e621c551f487de332b5ddf4d0872e911f061cc1e06b0978f76a3",
+      "hardware/coral_nexus/protocol/cu_target_v1.yaml": "d884aef224d263cf1794bb57473d3f036725930df3a67d60b65bd4561543873c",
+      "hardware/coral_nexus/sim/cabi/cn_cu.h": "3fe2f9aa736f72c528f28f931e916801795a31c64c78871186bde497f57621f7",
+      "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json": "76c2b94a748afba08fecf67d3059afed30b42d1c5a97650f2035d776f6e7f8e6",
+      "hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v1.yaml": "200a08226ad7669cc4267b55016d32ccae8d59e7991eab8bb641321440193cdb",
+      "hardware/coral_nexus/verification/formal/cu/CapacityReview.lean": "9036944ef68e17b3409d88cba4aac85ae6d990924ca39ccf778968578a999ad2"
+    },
+    "schema": "cn_cu_g1_candidate/v1"
+  },
+  "candidate_sha256": "bd1eee598accb74ad393a2b2ca4c37242d4213ca8c79d78433e76bc2122bab43",
+  "decision_sha256": "7b42ab0f9c5a1ab67714887a13441c6b24f1864c143e4588e8d7c0c9579f3d34",
+  "schema": "cn_cu_g1_freeze/v1",
+  "scope": "oneTile CU interface; not execution, physical N or performance"
+}

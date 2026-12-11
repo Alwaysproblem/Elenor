@@ -16,7 +16,10 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "cn_abi.h",
     "cn_abi.cc",
+    "cn_cu.h",
+    "cn_sha256.h",
     "cn_vme.h",
+    "cu_provider_caps_c2.json",
 ])
 
 # cn_slot_table.h is derived strictly from the sealed protocol artifacts
@@ -32,6 +35,25 @@ genrule(
           "$(location //nexus:protocol/cn_layout.json) " +
           "$(location //nexus:protocol/cn_protocol_v1.yaml) $@",
     tools = ["cn_slot_table_gen.py"],
+)
+
+# cn_cu_table.h seals the CU negotiation identity for the CN_CU_NATIVE build:
+# sha256(cu_setup_v1.json) (the contract) plus sha256(canonical provider caps
+# JSON) (the ACTUAL build shape). The generator fail-closes on a caps file
+# that claims execution or unsupported entry classes.
+genrule(
+    name = "cn_cu_table_gen",
+    srcs = [
+        "//nexus:protocol/cn_layout.json",
+        "//nexus:protocol/cu_setup_v1.json",
+        "cu_provider_caps_c2.json",
+    ],
+    outs = ["cn_cu_table.h"],
+    cmd = "python3 $(location cn_cu_table_gen.py) " +
+          "$(location //nexus:protocol/cu_setup_v1.json) " +
+          "$(location cu_provider_caps_c2.json) " +
+          "$(location //nexus:protocol/cn_layout.json) $@",
+    tools = ["cn_cu_table_gen.py"],
 )
 
 # c++17 is not a preference but a hard requirement: @verilator//:libverilator
@@ -54,6 +76,8 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn_cu.h",
+        "cn_sha256.h",
         "cn_vme.h",
         "cn041_probe.inc",
         ":cn_slot_table_gen",
@@ -81,6 +105,8 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn_cu.h",
+        "cn_sha256.h",
         "cn_vme.h",
         "cn041_probe.inc",
         ":cn_slot_table_gen",
@@ -110,6 +136,8 @@ cc_library(
     srcs = ["cn_abi.cc"],
     hdrs = [
         "cn_abi.h",
+        "cn_cu.h",
+        "cn_sha256.h",
         "cn_vme.h",
         "cn041_probe.inc",
         ":cn_slot_table_gen",
@@ -127,4 +155,46 @@ cc_binary(
     name = "libcn_cosim_vme_c2.so",
     linkshared = True,
     deps = [":cn_abi_vme_c2"],
+)
+
+# ---- CN_CU_NATIVE: CU capability/setup negotiation transport (T002) --------
+# Same frozen cs1_c2 target and v2 ABI as vme_c2, plus the separately
+# negotiated bp_cu_* extension. The receiver stages versioned PROGRAM setup
+# envelopes ATOMICALLY and grants no execution (class 2 fails closed). The
+# -D facts below must equal the linked top's actual geometry AND the sealed
+# provider caps JSON; the evidence driver recomputes the canonical caps
+# digest from the CnCuCaps struct readback and cross-checks build_meta.
+cc_library(
+    name = "cn_abi_cu_c2",
+    srcs = ["cn_abi.cc"],
+    hdrs = [
+        "cn_abi.h",
+        "cn_cu.h",
+        "cn_sha256.h",
+        "cn_vme.h",
+        "cn041_probe.inc",
+        ":cn_slot_table_gen",
+        ":cn_cu_table_gen",
+    ],
+    copts = _CABI_COPTS + [
+        "-DCN_TILE_SCALAR_TOP",
+        "-DCN_VME_NATIVE",
+        "-DCN_CU_NATIVE",
+        "-DCN_CU_CONTEXT_COUNT=2u",
+        "-DCN_CU_VME_INSTANCES=1u",
+        "-DCN_CU_PROG_SLOTS=2u",
+        "-DCN_CU_NUMERIC_PROFILE_ID=\\\"w3_bf16_fp32_rod_v1\\\"",
+    ],
+    includes = ["."],
+    alwayslink = True,
+    deps = [
+        "//nexus:coral_tile_scalar_top_vme_c2",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_cu_c2.so",
+    linkshared = True,
+    deps = [":cn_abi_cu_c2"],
 )

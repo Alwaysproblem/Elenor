@@ -24,6 +24,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "protocol/cn_layout.json",
     "protocol/cn_protocol_v1.yaml",
+    "protocol/cu_setup_v1.json",
     "top/gen_core_store_tap.py",
 ])
 

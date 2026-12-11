@@ -421,8 +421,22 @@ def main() -> None:
   v.add_argument("--record")
   s = sub.add_parser("seal")
   s.add_argument("--out", default=str(SEAL_PATH))
+  cu = sub.add_parser("cu", help="candidate, seal or verify the separately versioned T002 G1 scope")
+  cu.add_argument("operation", choices=["candidate", "seal", "verify"])
   s.add_argument("--bump", action="store_true")
   args = parser.parse_args()
+  if args.cmd == "cu":
+    import cu_freeze
+
+    legacy_errors = verify_seal()
+    if legacy_errors:
+      parser.exit(1, "\n".join(legacy_errors) + "\n")
+    try:
+      result = cu_freeze.run(args.operation)
+    except (ValueError, OSError) as exc:
+      parser.exit(1, f"CU G1 {args.operation}: {exc}\n")
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return
   if args.cmd == "collect":
     try:
       record = collect()

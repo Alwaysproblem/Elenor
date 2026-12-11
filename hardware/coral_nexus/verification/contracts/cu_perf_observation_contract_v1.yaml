@@ -1,0 +1,172 @@
+schema: cn_cu_observation/v1
+version: 1
+status: draft
+# T002 W7 versioned CU observation and perf-policy boundary. Semantic authority is
+# design/coral_nexus_compute_utilization/contracts/evidence.md; this contract fixes the stream
+# schema name, exact identity/row fields, counter widths and the bounded host-capture rules
+# for T012 (Phase A) to implement. It grants NO performance approval, sets NO threshold, and
+# does not modify or replace perf_gates_contract_v1.yaml (cn_perf_gates/v1): the legacy
+# P0/P1/PN/PS rows, gate_rejects and forbidden claims stay in force until a separately
+# approved CU perf revision.
+supersedes: none
+does_not_supersede:
+  - hardware/coral_nexus/verification/contracts/perf_gates_contract_v1.yaml
+leaves_unchanged:
+  [cn_probe/v1, cn_probe_issue/v1, cn_vme_onetile/v1, cn_vme_decl_carrier/v2]
+g1_note: >-
+  entering this file into the G1 hash set is a separate approval (T002 freeze review, W7 row);
+  until then it is a reviewed draft, and no evidence may cite it as sealed.
+scenario_schema:
+  name: cn_cu_onetile/v1
+  defined_here: false
+  supplied_by: "T005/T012 scenario registration (supplied externally; deliberately not duplicated)"
+
+stream:
+  schema: cn_cu_edges/v1
+  authority: "contracts/evidence.md sampling table + strict intersection (T012 implements, never redefines)"
+  format:
+    dense: exactly one record per probe tick per instance; edge ordinals monotonically dense within the captured window
+    serialization: decimal JSON, LF-terminated
+    header:
+      fields: [schema, run_identity_digest, capture_request_digest]
+      run_identity_digest: "digest over the evidence.md run-identity manifest (source/tree digests, RTL build receipt, independent target, release/slot ELF digests, program/task/frame generation, scenario and input-byte digests, oracle/profile version, cold/hot, normal/observation mode, threshold-registration digest); the manifest is referenced by digest, never copied into the stream"
+    trailer:
+      fields: [complete, records]
+      write_failure: "a failed write leaves no trailer; the consumer must reject the whole stream — no partial data is ever accepted"
+    same_edge: L/M/D records can coexist on one edge; a single-select reason code must not drop the other kinds (evidence.md)
+  group_key: [run, tile, instance, owner, phase_generation]
+  row_fields:
+    common: [edge, run, tile, instance, phase_generation, owner]
+    owner_fields: [task_key, tile_id, ctx_slot, ctx_generation]
+    per_kind:
+      L: [operand_group, block, valid_bytes]
+      M: [logical_chain, am_bank, k_step, valid_lanes, work_id]
+      D: [am_bank, row_beat, logical_chain]
+      transport: [stage, move_key, credit_delta]
+      terminal: [token_kind, logical_slot, incarnation, terminal_state]
+    stall_bucket: [none, no_input_group, no_am_slot, port]
+    fire_rule: "transport rows sample valid && ready on the same edge; internal MAC/write enable samples the effective edge as enable && valid_lane && !killed or an equivalent conjunction — no invented handshakes, no registered echo, no counting a repeated valid during a stall (T012 4.1)"
+  counters:
+    width_bits: 32
+    signedness: unsigned
+    applies_to:
+      [
+        edge,
+        l_fires,
+        m_fires,
+        d_fires,
+        m_valid_lanes,
+        transport_events,
+        terminal_events,
+        "|L∩M|",
+        "|M∩D|",
+        "|L∩M∩D|",
+      ]
+    at_max: "a counter reading 2^32-1 is a legal observed count and is accepted"
+    overflow: >-
+      the 2^32-th increment is OVERFLOW: the counter must not wrap; the affected window and the
+      run's observation verdict become INCOMPLETE. The checker enforces the strict upper bound
+      (exactly 2^32-1 fires accepted, the 2^32-th rejected) with dedicated at-max and overflow
+      fixtures (T012 4.3/5).
+    bound_justification: >-
+      no cycle budget bounds these counters: valid MAC lanes can exceed one per edge per
+      instance, so max_cycles (a Python-validator run knob, pipeline_validator/config.py:496)
+      is NOT an upper bound for any counter or for DUT edges. Every counter is fail-closed on
+      its own width (2^32-1 accepted, the 2^32-th fire OVERFLOW -> INCOMPLETE, never a wrap),
+      and the per-run edge cap is the explicitly negotiated capture-request max_edges below;
+      an OVERFLOW therefore always indicates a violation or an undersized negotiated request,
+      never data, and never wraps silently.
+
+capture:
+  rule: no unbounded trace is ever produced or accepted
+  negotiated_before_run:
+    request_schema: cn_cu_capture_request/v1
+    required_fields:
+      [run, max_edges, max_edge_records, max_row_bytes, max_total_bytes]
+    max_edges_rule: >-
+      max_edges is the explicit per-run edge-ordinal cap: a row whose edge ordinal reaches it
+      is refused, the capture is sealed overflow/incomplete and the observation verdict is
+      INCOMPLETE. Edge ordinals are never bounded by any cycle budget.
+    acceptance: >-
+      the capture facility either accepts the request before the first row — echoing the
+      effective bounds and the request digest into the stream header — or rejects it. A
+      request arriving after the first row, or a second request, is CU_CAPTURE_REQUEST_LATE.
+    unbounded_rejected: >-
+      a missing, zero or null bound is CU_CAPTURE_REQUEST_UNBOUNDED; capture then stays off
+      and every subsequent row is a fault (CU_CAPTURE_NO_REQUEST), never a best-effort trace.
+  per_edge_capacity: # explicit capacities from the approved full-block budget (T002 freeze review)
+    dense_rows_per_edge: "one per instance; instances <= N <= 4 (N=4 is the quota boundary, unit-only)"
+    transport_rows_live: "at most one read move and one write move per Context (2 Contexts)"
+    terminal_rows_live: "at most 2N+8 outstanding reliable terminals before any reuse"
+  overflow:
+    behavior: >-
+      when a negotiated bound is reached the facility stops accepting rows of that kind, seals
+      the capture with overflow=true / incomplete=true and retains the already-captured rows
+      for diagnosis. Observation never backpressresses the functional path.
+    verdict: INCOMPLETE
+    silent_truncation: forbidden
+  release:
+    host_release: "host capture memory is freed only after the sealed buffer and its manifest digests are persisted"
+    append_after_seal: CU_CAPTURE_SEALED
+
+intersection:
+  rule: DUT edge-number SETS per group key, never start/end intervals and never cross-run or cross-instance aggregation
+  outputs:
+    ["|L∩M|", "|M∩D|", "|L∩M∩D|", common_edges, three traceable raw records]
+  pass_needs: "at least one triple-common edge with all three blocks numerically correct and old state safely recycled (evidence.md)"
+  pairwise_nonzero_is_not_a_pass: true
+  counterexample: "edge 10 L+M, edge 11 M+D: both pairwise counts nonzero, triple empty -> FAIL"
+  wrong_instance_or_generation: "a D row attributed to another instance or phase_generation is a different group key -> FAIL"
+
+verdicts:
+  INCOMPLETE:
+    [
+      missing raw stream,
+      truncated stream,
+      missing trailer,
+      capture overflow,
+      missing-or-late capture request,
+      unknown attribution,
+      missing observation for a metric row,
+    ]
+  input_error: wrong input identity
+  FAIL:
+    [
+      functional error,
+      wrong-instance or wrong-generation attribution,
+      cross-run stitching,
+    ]
+  facts_only: "without a registered threshold no run receives a perf PASS or FAIL; facts are reported (T012 E0-E2 grading; E3 needs a registered threshold)"
+  no_row_dropping: "a failing row is never removed to rescue a verdict (evidence.md)"
+
+attribution:
+  design_declared:
+    field: rvv_service_variant
+    values: [original, enhanced]
+    meaning: >-
+      a target-identity DESIGN declaration only. For N=3 the C and D targets (cu_c2_n3,
+      cu_c2_n3_rvv) differ only in this design requirement: D declares the intent to raise
+      effective FP service parallelism (T011 candidates D1 arbitration generalization, D2
+      physical FALU widening, D3 intra-unit parallel service; today the fixed two-way FALU
+      priority can structurally leave 1 of 2 FALU units unserviced). It is not evidence of
+      service and not a throughput number.
+  measured:
+    sources: >-
+      T011 Phase A readback taps — dispatch acceptance, FALU RS-to-unit issue blocking, unit
+      result return blocking — plus this stream's per-edge valid-lane rows. Never inferred
+      from retirement, never from a busy level, never from queue occupancy.
+    rule: >-
+      every service/throughput claim must cite measured rows of cn_cu_edges/v1; a claim keyed
+      only on rvv_service_variant, a target digest or a design document is rejected
+      (CU_DESIGN_AS_MEASURED). If throughput changed because more work queued rather than
+      execution service changed, that is not a CU-07 result (T012/T011 wording).
+  c_d_rows_share_measurement: "C and D rows are measured on the same stream with the same counters; only the design variant differs between them"
+
+threshold_policy:
+  value: unresolved
+  owner: measuring_card
+  registration: "registered before any candidate measurement, with a stated reason (mirrors cn_perf_gates/v1 pre_registration; register, then measure)"
+  zero_placeholder: forbidden
+  chosen_after_data: forbidden
+  perf_approval_by_this_contract: false
+  legacy_gates_unchanged: "P0/P1/PN/PS, workload classes, gate_rejects and forbidden claims of cn_perf_gates/v1 remain authoritative for the legacy paths; this contract adds the CU observation boundary beside them, it does not amend them"

@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cn_cu_onetile/v1: one physical tile, requirements only",
+  "description": "T005 owns execution. A scenario references package-owned ranges and never supplies new permissions, expected RTL output, a physical instance ID or an executable target override. The consumer resolves all paths within the repository, checks actual file hashes and both half-open ranges against the sealed package before use; JSON validation alone does not authorize a launch.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "case",
+    "target",
+    "package_root",
+    "oracle_scenario",
+    "modes",
+    "max_cycles",
+    "carrier",
+    "bindings"
+  ],
+  "properties": {
+    "schema": { "const": "cn_cu_onetile/v1" },
+    "case": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]*$" },
+    "target": { "enum": ["cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"] },
+    "package_root": { "$ref": "#/$defs/path" },
+    "oracle_scenario": { "$ref": "#/$defs/path" },
+    "modes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["ctx0", "ctx1", "dual"] }
+    },
+    "max_cycles": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Group watchdog; never a terminal credit, proof of rejection, or DUT timing."
+    },
+    "carrier": { "enum": ["static_index", "dynamic_range"] },
+    "bindings": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/binding" }
+    },
+    "inject": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/injection" }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binding",
+        "frame_view",
+        "direction",
+        "l2_offset",
+        "frame_offset",
+        "byte_length"
+      ],
+      "properties": {
+        "binding": { "type": "string", "minLength": 1 },
+        "frame_view": { "type": "string", "minLength": 1 },
+        "direction": { "enum": ["l2_to_frame", "frame_to_l2"] },
+        "l2_offset": { "$ref": "#/$defs/offset" },
+        "frame_offset": { "$ref": "#/$defs/offset" },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "injection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "mode"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "delay_read",
+            "delay_write",
+            "out_of_range",
+            "stale_generation",
+            "write_readonly",
+            "overlap",
+            "missing_policy"
+          ]
+        },
+        "mode": { "enum": ["ctx0", "ctx1", "dual"] },
+        "binding": { "type": "string", "minLength": 1 },
+        "edges": { "type": "integer", "minimum": 1 }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "enum": ["delay_read", "delay_write"] } }
+          },
+          "then": { "required": ["edges", "binding"] },
+          "else": { "not": { "required": ["edges"] } }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": { "enum": ["out_of_range", "write_readonly", "overlap"] }
+            }
+          },
+          "then": { "required": ["binding"] }
+        }
+      ]
+    }
+  }
+}

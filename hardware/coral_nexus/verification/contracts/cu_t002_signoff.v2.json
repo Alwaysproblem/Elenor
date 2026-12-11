@@ -1,0 +1,33 @@
+{
+  "schema": "cn_cu_independent_review/v1",
+  "candidate_sha256": "636c440c9b8f1556ea1543aa0c79111cde14599824d595f7563eca1fecdd6d92",
+  "evidence_sha256": "65e698cc38cb7ca5204a89a2772f1d77e3fda8fc030750d1eb904d444f97fb2f",
+  "verdict": "APPROVED",
+  "blockers": [],
+  "reviewer": "R2ClassReview (native receiver/W5) and R2SealReview (governance and legacy compatibility)",
+  "supersedes_seal_sha256": "d05f45b09cc869d04e87ff5c570d7a656092c787e3b9d8b6699062ddd6914065",
+  "decisions": [
+    {
+      "reviewer": "R2ClassReview",
+      "verdict": "APPROVED",
+      "finding": "P1 closed: exact full-width class selection; pending class kept distinct. Verified current native library SHA, true rejection with zero functional change including class 33, and two-slot ready/invalidation evidence."
+    },
+    {
+      "reviewer": "R2SealReview",
+      "verdict": "APPROVED",
+      "finding": "Prior seal/approvals preserved but not accepted for revision two. Verified unchanged normative members, implementation and materialization pins, both actual builds, three-mode legacy byte comparison, fail-closed gate and all 26 archive members."
+    }
+  ],
+  "nonblocking": [
+    {
+      "rating": "P3",
+      "note": "The pytest text log does not itself name the library; the native driver independently records and verifies the exact binary SHA and class results."
+    }
+  ],
+  "not_approved": [
+    "CU program execution",
+    "physical N>1",
+    "performance",
+    "whole-Tile RTL refinement"
+  ]
+}

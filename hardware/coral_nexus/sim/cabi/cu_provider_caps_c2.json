@@ -1,0 +1,15 @@
+{
+  "context_count": 2,
+  "cu_execute_grant": 0,
+  "cu_transport_version": 1,
+  "envelope_max_bytes": 8192,
+  "max_envelopes": 8,
+  "numeric_profile_id": "w3_bf16_fp32_rod_v1",
+  "physical_instance_count": 1,
+  "session_abi_version": 2,
+  "supported_entry_classes": [
+    "cu_capability_setup"
+  ],
+  "tile_count": 1,
+  "vme_ext_version": 1
+}

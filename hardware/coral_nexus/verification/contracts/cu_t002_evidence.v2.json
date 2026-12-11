@@ -1,0 +1,169 @@
+{
+  "additional_test_sha256": {
+    "pipeline_validator/tests/test_cu_setup_abi.py": "101578738cfd5f6c22e7dfeede15ce8cbf33e696e7589977c258df885966a135"
+  },
+  "archive_members": 26,
+  "archive_sha256": "b3700502676c936afbabc741aaeca2c8a013fafac76f84feb9a10d82806c03b9",
+  "candidate_sha256": "636c440c9b8f1556ea1543aa0c79111cde14599824d595f7563eca1fecdd6d92",
+  "checksums": {
+    "abi-pytest.log": "cd8d0d4e20acef2c052a88cb70631a96cf93d4a5e3e701b2835ab51a54bb8455",
+    "candidate.json": "b9dacc352c81e934e55d3049a55613f24291a476e850e180f7edf10fbab1c3ce",
+    "contracts/pytest.log": "952c2e439b9aeb5ca48f6f23c4f11f4228e4e4d8b3a46fb46417badffd6facd0",
+    "contracts/summary.json": "c7eea15f3192ecef5ea5116031805f55f5718601071a6cabe9a69591d60b3164",
+    "current-materialization.json": "75aed28805c442f1bd1605fb63b7833f624fe4d2b1bd0bca485719e7a7022239",
+    "historical-approval-rejected.txt": "c10b80320592e0934b7ebe1162325ec949b3c83db13242c5af825f9e84591ae7",
+    "legacy-build/build_meta.json": "ec59452da1937c4a0f8dc547f4ae92f817a9a7eb0d4bce6fd6edda9f2deba79f",
+    "legacy-build/work/materialize_manifest.json": "75aed28805c442f1bd1605fb63b7833f624fe4d2b1bd0bca485719e7a7022239",
+    "legacy-g1/g1_gate_report.json": "2229b1de4c50abb77288dd2703fbc4ab26d4195946ca38788080a69e199e4dfa",
+    "legacy-run/ctx0/output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+    "legacy-run/ctx0/retirements.jsonl": "5d2c9a92394efe23f295d19a07a110c6f54ea70c25ddbfab0d0c3bec14de601c",
+    "legacy-run/ctx0/run_end.json": "c788d865b2bd45708cc1898b1c7a73ecbf4c51694bbb56ebeb0edaaf7b672979",
+    "legacy-run/ctx1/output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+    "legacy-run/ctx1/retirements.jsonl": "06b4e22b85a8e5e680ee2c07b5498a020a0244fd28c96abf8f5a78ada5fecec5",
+    "legacy-run/ctx1/run_end.json": "b87107e27fc8fd3ad9b11a506b178ecef9cdb127b5160ff917ed751b60bc8384",
+    "legacy-run/dual/output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+    "legacy-run/dual/output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+    "legacy-run/dual/retirements.jsonl": "9579ce0416999fdfa7cd3d6cc6e698357929f8835244dfa11df58d6c7c523954",
+    "legacy-run/dual/run_end.json": "1e5924d9815ce8d50d75e5cb8a0de6e8807a81c6a6bc349ea475bbe57702342d",
+    "native/build_meta.json": "ecf250c50eaab4b7ce4d0203306dd31270d6bb6e1ee62dd6057e77fb8885cd53",
+    "native/work/materialize_manifest.json": "75aed28805c442f1bd1605fb63b7833f624fe4d2b1bd0bca485719e7a7022239",
+    "replay/cu_setup_evidence.json": "1d9278c82845c7f875334700e4bbc7cd71414c612a711fce17665524f16f2014",
+    "replay/residency.json": "8560176fb4b8df9a7d674fa008b5988d888b11e6627849f4c8a3392120e1d165",
+    "sources/sources_report.json": "4eef5f922bf95ccfb107bffef74dca428432a8b17980a4c369d33390efd6eef5",
+    "static.log": "c907f8bb33fb9fe76b4e19de84767d27bd660b167877932a9189621c62854370",
+    "unapproved/g1_gate_report.json": "a421461218a7e716b5166ce0688fb0a5f2fa37a193414bfeba9bce540b91a620"
+  },
+  "corrected_source_paths": [
+    "hardware/coral_nexus/protocol/cu_freeze.py",
+    "hardware/coral_nexus/sim/cabi/cn_abi.cc",
+    "hardware/coral_nexus/sim/cabi/in_container_cu_setup_verify.py"
+  ],
+  "historical_r1": {
+    "archive_sha256": "0e57604dee34feacd6b29e3705a9a1c7b6280b98e60df4ac95f1023fb97e3799",
+    "evidence_sha256": "c987ce9f609d827eafe752048404889648399f392c22d4ddcd78b421d6447d06",
+    "retained_scope": "unchanged normative CU member bytes, target/CSR/Lean evidence only; old receiver approval withdrawn"
+  },
+  "implementation": {
+    "hardware/coral_nexus/env/overlay.yaml": "c69b52f1db8d606f185b94f03810d04d6a4daf78b5b369e6f34b6974c6329309",
+    "hardware/coral_nexus/env/overlay/coralnpu/nexus/BUILD.bazel": "4d12513644e372c5460f727dcdea8df8544dcf8b5ac14a3375998df23bee0d71",
+    "hardware/coral_nexus/protocol/cu_freeze.py": "c8864febd668662e998ad97332a9b184c38ba6a305301c4fe755acf3a5e1d49f",
+    "hardware/coral_nexus/scripts/cu_t002_transport.sh": "e45268792cbade298c06ce58e0657c86e758da0d2f0fb022ec60d9a2d0ce3c68",
+    "hardware/coral_nexus/scripts/handlers/build_config_stage.sh": "0abc56684955aeef290a848ae8e6a87bf99e0957a04a6b599b81cbed59f2631c",
+    "hardware/coral_nexus/scripts/lib/cu_carriers.py": "871e63acda9bc18a8562c008195d27b56af8dfb9a5472034d867aa9a515f9c29",
+    "hardware/coral_nexus/scripts/lib/cu_targets.py": "df237937708aae7f4e706f634fbcb04d5a5bb0c173bf256fc8b3d421eed9aab0",
+    "hardware/coral_nexus/scripts/lib/gen_cu_caps_table.py": "b97314b0066e3cd7f09cd922f1626d81571eb702084cb9329ebc060b7d0f82a7",
+    "hardware/coral_nexus/scripts/lib/gen_targets.py": "2c9c9f3c82ddd78fc54a53f6f1902977e12ca93d88436070d4a43b9381d0bc79",
+    "hardware/coral_nexus/sim/cabi/BUILD.bazel": "ec2773c93fa441a0616802f9fef9aab0582a59f8b56799a96ac801235ac3cf09",
+    "hardware/coral_nexus/sim/cabi/cn_abi.cc": "1461b9b399dd1fc3f8550539777a4f7b308ec9df0c4d65c723eb8d04ba864138",
+    "hardware/coral_nexus/sim/cabi/cn_sha256.h": "d8ab90a06fe7b2ffaedea7ba7ffe7849ea996fc1435881f67f44c32dd1b83213",
+    "hardware/coral_nexus/sim/cabi/cu_provider_caps_c2.json": "be6d71df1834fac4c9031b5407c692e63bb16a50547664069ca8d32500bc7b59",
+    "hardware/coral_nexus/sim/cabi/in_container_cu_setup_verify.py": "9f49ffc1c5e37967145ad8d01b34e22b51c2434e77c1c12c4fdee5c1f05e35b7",
+    "hardware/coral_nexus/verification/contracts/cu_perf_observation_v1.py": "33b436da7f4d29e19a5fd97b8d4f61de56f782e6384175881646629ac913ba85",
+    "hardware/coral_nexus/verification/contracts/cu_residency_replay.py": "c59c935c2e09c086df2e1ffb5a7e4b8d1a4d997c221b1dc3d0d7be6c25d07e2e",
+    "pipeline_validator/cosim/cu_abi.py": "a91eb93369ac916db5180aa128252b340f64bffbcc0c62c3fa4afff2303cd721",
+    "pipeline_validator/package/cu_policy_contract.py": "c697ed31d84fa801da2c6bc3e10cdd4ea1e1f1bc9a3b8b95f0c043378020aaf8"
+  },
+  "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+  "materialized_tree": "eda408da4d7e3c78fd509229c389f09e8d09b0b0f03bf4ec3020324508c303c9",
+  "native_pytest": "37 passed",
+  "pending_class_2": {
+    "error": "CU_ATTACH_REJECTED: CLASS_EXECUTE_PENDING",
+    "zero_side_effect": true
+  },
+  "preseal_gate_sha256": "2229b1de4c50abb77288dd2703fbc4ab26d4195946ca38788080a69e199e4dfa",
+  "preseal_verdict": "PASS",
+  "provider_build_sha256": "2fb72e6186a1a9fe9cd078c678f4cc88dcd95ce709ea81cc98155642f8058eb5",
+  "provider_caps": {
+    "abi_version": 1,
+    "capability": 827671363,
+    "context_count": 2,
+    "contract_sha256": "f510ef0255d5e621c551f487de332b5ddf4d0872e911f061cc1e06b0978f76a3",
+    "cu_execute_grant": 0,
+    "cu_transport_version": 1,
+    "envelope_max_bytes": 8192,
+    "max_envelopes": 8,
+    "numeric_profile_id": "w3_bf16_fp32_rod_v1",
+    "physical_instance_count": 1,
+    "provider_caps_sha256": "23c38b88121c06c2947b09c85ee3bbd86d10c8313370c3bae3695d306fcbe4c4",
+    "session_abi_version": 2,
+    "supported_entry_class_mask": 2,
+    "tile_count": 1,
+    "vme_ext_version": 1
+  },
+  "provider_contract_sha256": "f510ef0255d5e621c551f487de332b5ddf4d0872e911f061cc1e06b0978f76a3",
+  "raw_evidence_path": "out/coral_nexus/T002/class-fix-JaZSgf/T002-r2-preseal.tar.gz",
+  "ready_slots": [
+    [],
+    [],
+    [
+      "A"
+    ],
+    [
+      "A"
+    ],
+    [
+      "A",
+      "B"
+    ],
+    [
+      "B"
+    ],
+    []
+  ],
+  "rebuilt_legacy_sha256": "63f1528b7a68e8e46ec9280ed133f6252479756b2f7459e0f728089335292bd6",
+  "registered_contracts": {
+    "exit_code": 0,
+    "failed": 0,
+    "passed": 1634,
+    "schema": "cn_unit_summary/v1",
+    "suite": "contracts"
+  },
+  "registered_skips": 24,
+  "retirements_during_staging": 0,
+  "review_revision": 2,
+  "schema": "cn_t002_preseal_evidence/v1",
+  "signed_scope": "CU requirements and PROGRAM metadata transport only; no CU execution, physical N>1 or performance verdict",
+  "supersedes_seal_sha256": "d05f45b09cc869d04e87ff5c570d7a656092c787e3b9d8b6699062ddd6914065",
+  "three_mode_byte_compare": {
+    "ctx0": {
+      "output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+      "retirements.jsonl": "5d2c9a92394efe23f295d19a07a110c6f54ea70c25ddbfab0d0c3bec14de601c"
+    },
+    "ctx1": {
+      "output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+      "retirements.jsonl": "06b4e22b85a8e5e680ee2c07b5498a020a0244fd28c96abf8f5a78ada5fecec5"
+    },
+    "dual": {
+      "output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+      "output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+      "retirements.jsonl": "9579ce0416999fdfa7cd3d6cc6e698357929f8835244dfa11df58d6c7c523954"
+    }
+  },
+  "transport_cases": 47,
+  "unknown_class_checks": {
+    "0": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    },
+    "31": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    },
+    "32": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    },
+    "33": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    },
+    "65535": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    },
+    "9": {
+      "error": "CU_ATTACH_REJECTED: CLASS_UNSUPPORTED",
+      "zero_side_effect": true
+    }
+  }
+}

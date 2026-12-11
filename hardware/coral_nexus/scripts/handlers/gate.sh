@@ -14,12 +14,14 @@ H="$(cd "$here/../.." && pwd)"
 ROOT="$(cd "$H/../.." && pwd)"
 
 STAGE=""
+SCOPE=""
 OUT="${OUT:-out/coral_nexus/C007/gate}"
 EVIDENCE_INDEX=""
 PIN=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --stage) STAGE="$2"; shift 2 ;;
+    --scope) SCOPE="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --evidence-index) EVIDENCE_INDEX="$2"; shift 2 ;;
     --pin) PIN="$2"; shift 2 ;;
@@ -27,6 +29,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$STAGE" ] || { echo "error: gate requires --stage" >&2; exit 2; }
+if [ -n "$SCOPE" ] && { [ "$STAGE" != G1 ] || [ "$SCOPE" != cu ]; }; then
+  echo "error: the only explicit gate scope is --stage G1 --scope cu" >&2; exit 2
+fi
 mkdir -p "$OUT"
 
 case "$STAGE" in
@@ -54,7 +59,9 @@ case "$STAGE" in
   G1)
     # CN-G1 joint-contract gate (C020): re-validates the actual contracts, budgets, generated
     # artifacts, measured resources and the joint seal. No evidence-index pin: the artifacts are it.
-    exec python3 "$H/verification/gates.py" --stage G1 --out "$OUT"
+    args=(--stage G1 --out "$OUT")
+    [ -z "$SCOPE" ] || args+=(--scope "$SCOPE")
+    exec python3 "$H/verification/gates.py" "${args[@]}"
     ;;
   G2)
     args=(--out "$OUT")

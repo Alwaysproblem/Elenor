@@ -1,0 +1,377 @@
+{
+  "schema": "cn_cu_carrier_vectors/v1",
+  "status": "checked-in binary corpus (independently encoded)",
+  "encoding_note": "Every word was produced once by direct integer arithmetic from the RISC-V Zicsr encodings (word = csr[11:0]<<20 | src[4:0]<<15 | funct3[2:0]<<12 | rd[4:0]<<7 | 0x73; csrrw funct3=0b001, csrrwi funct3=0b101), independent of scripts/lib/cu_carriers.py. The audit re-derives every field with its own decoder, and the module encoder must reproduce each positive word bit-exactly. The corpus pins the allocation it was encoded for: address drift fails closed (VECTOR_ALLOCATION_DRIFT) instead of being silently re-encoded.",
+  "reference_bounds": {
+    "action_table_size": 16,
+    "chain_table_size": 8,
+    "note": "corpus-local reference bounds (16/8), used only to give the out-of-domain vectors meaning; they sit inside the target upper bound action_table_entries = 32 (protocol/cu_target_v1.yaml). A program's sealed action table may be shorter; the sealed length governs real builds (T003)."
+  },
+  "expected_addresses": {
+    "nexus.cu.action.submit": "0x7d4",
+    "nexus.cu.param.l2_offset": "0x7d5",
+    "nexus.cu.param.frame_offset": "0x7d6",
+    "nexus.cu.param.length": "0x7d7",
+    "nexus.cu.param.token": "0x7d8",
+    "nexus.cu.chain.end": "0x7d9"
+  },
+  "vectors": [
+    {
+      "id": "v01_csrrwi_submit_idx3",
+      "kind": "positive",
+      "word": "0x7d41d073",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 3,
+      "rd": 0,
+      "expect": "accept",
+      "note": "static/dynamic submit of sealed action-table index 3"
+    },
+    {
+      "id": "v02_csrrwi_chain_end_id2",
+      "kind": "positive",
+      "word": "0x7d915073",
+      "csr": "0x7d9",
+      "csr_name": "nexus.cu.chain.end",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 2,
+      "rd": 0,
+      "expect": "accept",
+      "note": "END_CHAIN of sealed logical chain selector 2"
+    },
+    {
+      "id": "v03_csrrw_l2_x7",
+      "kind": "positive",
+      "word": "0x7d539073",
+      "csr": "0x7d5",
+      "csr_name": "nexus.cu.param.l2_offset",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 7,
+      "rd": 0,
+      "expect": "accept",
+      "note": "stage l2_offset from x7"
+    },
+    {
+      "id": "v04_csrrw_frame_x8",
+      "kind": "positive",
+      "word": "0x7d641073",
+      "csr": "0x7d6",
+      "csr_name": "nexus.cu.param.frame_offset",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 8,
+      "rd": 0,
+      "expect": "accept",
+      "note": "stage frame_offset from x8"
+    },
+    {
+      "id": "v05_csrrw_length_x9",
+      "kind": "positive",
+      "word": "0x7d749073",
+      "csr": "0x7d7",
+      "csr_name": "nexus.cu.param.length",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 9,
+      "rd": 0,
+      "expect": "accept",
+      "note": "stage length from x9"
+    },
+    {
+      "id": "v06_csrrw_token_x10",
+      "kind": "positive",
+      "word": "0x7d851073",
+      "csr": "0x7d8",
+      "csr_name": "nexus.cu.param.token",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 10,
+      "rd": 0,
+      "expect": "accept",
+      "note": "stage token from x10"
+    },
+    {
+      "id": "v07_csrrwi_submit_idx15",
+      "kind": "positive",
+      "word": "0x7d47d073",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 15,
+      "rd": 0,
+      "expect": "accept",
+      "note": "highest in-domain index under the corpus-local bound 16"
+    },
+    {
+      "id": "n01_rd_not_x0",
+      "kind": "negative",
+      "word": "0x7d41d0f3",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 3,
+      "rd": 1,
+      "expect": "reject",
+      "code": "CU_CARRIER_FORM",
+      "note": "a carrier write that returns a value is not a CU action"
+    },
+    {
+      "id": "n02_csrrs_form",
+      "kind": "negative",
+      "word": "0x7d41a073",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrs",
+      "funct3": 2,
+      "src": 3,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_CARRIER_FORM",
+      "note": "set/clear forms are not the declared carrier form"
+    },
+    {
+      "id": "n03_index_via_register",
+      "kind": "negative",
+      "word": "0x7d419073",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 3,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_CARRIER_FORM",
+      "note": "capability selection is a sealed immediate, never a runtime register"
+    },
+    {
+      "id": "n04_param_via_imm",
+      "kind": "negative",
+      "word": "0x7d52d073",
+      "csr": "0x7d5",
+      "csr_name": "nexus.cu.param.l2_offset",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 5,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_CARRIER_FORM",
+      "note": "a 5-bit immediate can never stage a parameter; no truncation path exists"
+    },
+    {
+      "id": "n05_index_out_of_domain",
+      "kind": "negative",
+      "word": "0x7d485073",
+      "csr": "0x7d4",
+      "csr_name": "nexus.cu.action.submit",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 16,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_INDEX_OUT_OF_DOMAIN",
+      "note": "index == corpus-local action_table_size"
+    },
+    {
+      "id": "n06_chain_out_of_domain",
+      "kind": "negative",
+      "word": "0x7d945073",
+      "csr": "0x7d9",
+      "csr_name": "nexus.cu.chain.end",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 8,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_INDEX_OUT_OF_DOMAIN",
+      "note": "chain selector == corpus-local chain_table_size"
+    },
+    {
+      "id": "n07_legacy_mfe_submit",
+      "kind": "negative",
+      "word": "0x7d005073",
+      "csr": "0x7d0",
+      "csr_name": "nexus.mfe.submit",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 0,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_NOT_A_CU_CSR",
+      "note": "a legacy helper CSR is not a CU carrier; the legacy path consumes it unchanged"
+    },
+    {
+      "id": "n08_legacy_window_csr",
+      "kind": "negative",
+      "word": "0x7c829073",
+      "csr": "0x7c8",
+      "csr_name": "nexus.mctx.dispatch_snapshot",
+      "form": "csrrw",
+      "funct3": 1,
+      "src": 5,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_NOT_A_CU_CSR",
+      "note": "first legacy window address; CU decode must not touch it"
+    },
+    {
+      "id": "n09_unallocated_free_addr",
+      "kind": "negative",
+      "word": "0x7da05073",
+      "csr": "0x7da",
+      "csr_name": null,
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 0,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_ADDRESS_UNALLOCATED",
+      "note": "inside the window, free in the tree, allocated to nobody; free is not allocated"
+    },
+    {
+      "id": "n10_upstream_occupied",
+      "kind": "negative",
+      "word": "0x3000d073",
+      "csr": "0x300",
+      "csr_name": "MSTATUS",
+      "form": "csrrwi",
+      "funct3": 5,
+      "src": 1,
+      "rd": 0,
+      "expect": "reject",
+      "code": "CU_NOT_A_CU_CSR",
+      "note": "upstream-occupied CSR (upstream_csr_occupied.json: MSTATUS at 0x300); the independent collision audit keeps CU names off every such address"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "s01_dynamic_submit_ok",
+      "kind": "positive",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "stage", "field": "frame_offset", "value": 64, "epoch": 6 },
+        { "op": "stage", "field": "length", "value": 2048, "epoch": 6 },
+        { "op": "stage", "field": "token", "value": 3, "epoch": 6 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 6 }
+      ],
+      "expect": {
+        "verdict": "accept",
+        "snapshot_epoch": 6,
+        "snapshot_params_complete": true
+      }
+    },
+    {
+      "id": "s02_partial_record_rejected",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "stage", "field": "frame_offset", "value": 64, "epoch": 6 },
+        { "op": "stage", "field": "length", "value": 2048, "epoch": 6 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 6 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_PARAM_INCOMPLETE" },
+      "note": "token never staged"
+    },
+    {
+      "id": "s03_stale_epoch_submit",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "stage", "field": "frame_offset", "value": 64, "epoch": 6 },
+        { "op": "stage", "field": "length", "value": 2048, "epoch": 6 },
+        { "op": "stage", "field": "token", "value": 3, "epoch": 6 },
+        { "op": "advance_epoch", "epoch": 7 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 6 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_EPOCH_STALE" },
+      "note": "submitter still on the retired epoch; no data-plane effect"
+    },
+    {
+      "id": "s03b_cleared_record_after_epoch_bump",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "stage", "field": "frame_offset", "value": 64, "epoch": 6 },
+        { "op": "advance_epoch", "epoch": 7 },
+        { "op": "stage", "field": "length", "value": 2048, "epoch": 7 },
+        { "op": "stage", "field": "token", "value": 3, "epoch": 7 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 7 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_PARAM_INCOMPLETE" },
+      "note": "epoch change cleared the old-epoch staging; a correct-epoch submit must re-stage everything"
+    },
+    {
+      "id": "s04_static_submit_ok",
+      "kind": "positive",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "submit", "index": 0, "entry_class": "static", "epoch": 6 }
+      ],
+      "expect": {
+        "verdict": "accept",
+        "snapshot_epoch": 6,
+        "snapshot_params_complete": false
+      }
+    },
+    {
+      "id": "s05_record_consumed_by_accept",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "stage", "field": "frame_offset", "value": 64, "epoch": 6 },
+        { "op": "stage", "field": "length", "value": 2048, "epoch": 6 },
+        { "op": "stage", "field": "token", "value": 3, "epoch": 6 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 6 },
+        { "op": "submit", "index": 5, "entry_class": "dynamic", "epoch": 6 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_PARAM_INCOMPLETE" },
+      "note": "the accepted submit consumed the record; re-submit requires full re-staging"
+    },
+    {
+      "id": "s06_chain_end_stale",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [{ "op": "chain_end", "chain_id": 2, "epoch": 5 }],
+      "expect": { "verdict": "reject", "code": "CU_EPOCH_STALE" }
+    },
+    {
+      "id": "s07_param_out_of_domain",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "length", "value": 4294967296, "epoch": 6 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_PARAM_OUT_OF_DOMAIN" },
+      "note": "2^32 does not fit an RV32 GPR; rejected, never truncated"
+    },
+    {
+      "id": "s08_stage_wrong_epoch",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [{ "op": "stage", "field": "token", "value": 1, "epoch": 5 }],
+      "expect": { "verdict": "reject", "code": "CU_EPOCH_STALE" }
+    },
+    {
+      "id": "s09_static_submit_clears_stale_partial_record",
+      "kind": "negative",
+      "start_epoch": 6,
+      "ops": [
+        { "op": "stage", "field": "l2_offset", "value": 4096, "epoch": 6 },
+        { "op": "submit", "index": 0, "entry_class": "static", "epoch": 6 },
+        { "op": "submit", "index": 2, "entry_class": "dynamic", "epoch": 6 }
+      ],
+      "expect": { "verdict": "reject", "code": "CU_PARAM_INCOMPLETE" },
+      "note": "any accepted submit clears the staged record, so a stale partial record cannot survive"
+    }
+  ]
+}

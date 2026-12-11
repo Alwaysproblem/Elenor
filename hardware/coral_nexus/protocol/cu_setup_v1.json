@@ -1,0 +1,502 @@
+{
+  "schema": "cn_cu_setup/v1",
+  "title": "CN CU capability/setup negotiation contract (T002 transport receiver v1)",
+  "authority": [
+    "hardware/coral_nexus/sim/cabi/cn_cu.h (declarations)",
+    "hardware/coral_nexus/sim/cabi/cn_abi.cc (receiver, CN_CU_NATIVE)",
+    "this file (wire/header/manifest semantics + known vector)"
+  ],
+  "scope": {
+    "is": "versioned PROGRAM capability/setup envelope negotiated over new C ABI entry points; staging only",
+    "is_not": [
+      "execution of any CU program (no cu_frame, no DUT launch)",
+      "a change to any legacy v2 frame, PROGRAM v1 wire, package or Loader path",
+      "metadata embedded in program text",
+      "a physical CU capability claim (multi-VME build/readback/cosim is T007)"
+    ],
+    "trust_split": "the envelope is an untrusted stream; trust originates ONLY in (a) the bp_begin-counted trusted setup table and (b) the separately bound Loader-side commitment table (bp_cu_bind_commits), whose entries the receiver re-hashes and pins to counted setups. No digest field inside an envelope packet is ever believed on its own.",
+    "build_gating": "only libraries compiled with CN_CU_NATIVE (bazel //sim/cabi:libcn_cosim_cu_c2.so, built via cs1_c2.yaml + CN_BUILD_CU_TRANSPORT=1) have a CU receiver; every other build reports capability 0 and fails closed"
+  },
+  "negotiation": {
+    "phases": [
+      {
+        "step": 1,
+        "call": "bp_cu_caps",
+        "role": "version+size-checked capability query; caller passes expected ABI version and byte capacities; any mismatch writes NOTHING"
+      },
+      {
+        "step": 2,
+        "call": "bp_cu_bind_commits",
+        "role": "Loader binds, per counted v2 trusted setup, the trusted target commitment (canonical cu_target capabilities bytes + digest) and setup-policy commitment (typed policy bytes + digest); receiver re-derives both digests; atomic all-or-nothing; before first tick; once per session"
+      },
+      {
+        "step": 3,
+        "call": "bp_cu_attach",
+        "role": "untrusted envelope table; every field cross-checked; complete-table atomic commit; once per session; requires a prior successful bind"
+      },
+      {
+        "step": 4,
+        "call": "bp_cu_status",
+        "role": "version+size-checked read-only readback of caps-independent session state"
+      }
+    ],
+    "signatures": {
+      "bp_cu_caps": "int bp_cu_caps(uint32_t expected_abi_version, struct CnCuCaps* out_caps, uint32_t out_caps_bytes, uint8_t* out_hash, uint32_t out_hash_bytes, uint32_t* out_version)",
+      "bp_cu_bind_commits": "int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version, uint32_t commit_struct_bytes, const struct CnCuTrustedCommit* commits, uint32_t count)",
+      "bp_cu_attach": "int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version, uint32_t envelope_struct_bytes, const struct CnCuEnvelope* envelopes, uint32_t count)",
+      "bp_cu_status": "int bp_cu_status(struct CnSim* sim, uint32_t expected_abi_version, struct CnCuStatus* out, uint32_t out_bytes)",
+      "bp_cu_set_transport_only": "int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version)"
+    },
+    "version_size_rule": "expected_abi_version must equal 1; struct byte capacities must cover the compiled struct (>= for outputs, == for input structs); out_hash needs 129 bytes; on ANY disagreement the call returns CN_ERR_ABI/CN_ERR_ARGS/CN_ERR_RANGE and writes not a single byte (canary-testable). *out_version of bp_cu_caps is 1 only on a CN_CU_NATIVE build; 0 means the library has no CU receiver and its hash output is the base v2 identity, never a CU authority.",
+    "mandatory_transport_only": "explicitly arm before any drive or tick. A staged CTRL offer prohibits arming even if the drive was not ticked. Bind requires an armed session; a failed bind never arms a session. A bound identity therefore cannot launch through v2. The v2 legacy libraries are unaffected."
+  },
+  "envelope": {
+    "header_bytes": 304,
+    "max_bytes": 8192,
+    "max_envelopes": 8,
+    "endianness": "little",
+    "magic": "CNCU",
+    "fields": [
+      {
+        "offset": 0,
+        "size": 4,
+        "name": "magic",
+        "type": "bytes",
+        "constraint": "== 'CNCU' (0x43 0x4E 0x43 0x55)"
+      },
+      {
+        "offset": 4,
+        "size": 4,
+        "name": "envelope_version",
+        "type": "u32",
+        "constraint": "== 1"
+      },
+      {
+        "offset": 8,
+        "size": 4,
+        "name": "total_bytes",
+        "type": "u32",
+        "constraint": "== 304 + body_bytes == buffer byte_len exactly"
+      },
+      {
+        "offset": 12,
+        "size": 2,
+        "name": "entry_class",
+        "type": "u16",
+        "constraint": "1 capability_setup (only accepted); 2 uce (pending, fail-closed); other -> unsupported"
+      },
+      {
+        "offset": 14,
+        "size": 2,
+        "name": "flags",
+        "type": "u16",
+        "constraint": "== 0"
+      },
+      {
+        "offset": 16,
+        "size": 8,
+        "name": "program_id",
+        "type": "u64",
+        "constraint": "trusted-setup identity"
+      },
+      {
+        "offset": 24,
+        "size": 8,
+        "name": "program_version",
+        "type": "u64",
+        "constraint": "trusted-setup identity"
+      },
+      {
+        "offset": 32,
+        "size": 32,
+        "name": "package_hash",
+        "type": "bytes",
+        "constraint": "trusted-setup identity (independent package digest)"
+      },
+      {
+        "offset": 64,
+        "size": 8,
+        "name": "program_epoch",
+        "type": "u64",
+        "constraint": "generation; must equal the counted setup's epoch"
+      },
+      {
+        "offset": 72,
+        "size": 8,
+        "name": "slot_address",
+        "type": "u64",
+        "constraint": "must equal the counted setup's slot"
+      },
+      {
+        "offset": 80,
+        "size": 8,
+        "name": "text_base",
+        "type": "u64",
+        "constraint": "placement"
+      },
+      {
+        "offset": 88,
+        "size": 8,
+        "name": "text_bytes",
+        "type": "u64",
+        "constraint": "placement"
+      },
+      {
+        "offset": 96,
+        "size": 32,
+        "name": "text_sha256",
+        "type": "bytes",
+        "constraint": "placement"
+      },
+      {
+        "offset": 128,
+        "size": 8,
+        "name": "entry_pc",
+        "type": "u64",
+        "constraint": "placement"
+      },
+      {
+        "offset": 136,
+        "size": 64,
+        "name": "expected_library_identity",
+        "type": "bytes",
+        "constraint": "sha256 over RAW FILE BYTES of protocol/cn_protocol_v1.yaml (32) ++ protocol/generated/cn_layout.json (32)"
+      },
+      {
+        "offset": 200,
+        "size": 32,
+        "name": "provider_caps_sha256",
+        "type": "bytes",
+        "constraint": "sha256 of canonical provider caps JSON; must equal the build-sealed digest"
+      },
+      {
+        "offset": 232,
+        "size": 32,
+        "name": "target_caps_sha256",
+        "type": "bytes",
+        "constraint": "must equal the separately bound trusted commitment's target digest (never self-certified)"
+      },
+      {
+        "offset": 264,
+        "size": 32,
+        "name": "policy_sha256",
+        "type": "bytes",
+        "constraint": "== sha256(body) AND == the bound commitment's policy digest"
+      },
+      {
+        "offset": 296,
+        "size": 4,
+        "name": "body_bytes",
+        "type": "u32",
+        "constraint": "== byte_len - 304; >= 1"
+      },
+      {
+        "offset": 300,
+        "size": 4,
+        "name": "reserved0",
+        "type": "u32",
+        "constraint": "== 0"
+      },
+      {
+        "offset": 304,
+        "size": null,
+        "name": "body",
+        "type": "bytes",
+        "constraint": "canonical typed setup-policy JSON (cu_policy_contract.validate_setup_policy output); opaque to the receiver"
+      }
+    ]
+  },
+  "entry_classes": {
+    "1": {
+      "name": "cu_capability_setup",
+      "accepted_by_receiver_v1": true
+    },
+    "2": {
+      "name": "uce",
+      "accepted_by_receiver_v1": false,
+      "note": "pending T003/T004/T007; fail-closed BEFORE digest/identity checks"
+    },
+    "supported_mask": 2,
+    "mask_semantics": "bit b accepts class code b; bit 0 clear (class 0 is not a class)"
+  },
+  "reject_matrix": [
+    {
+      "code": 0,
+      "reason": "NONE"
+    },
+    {
+      "code": 1,
+      "reason": "ARGS",
+      "phase": "any",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "null pointers, count 0/overflow, struct-bytes mismatch, reserved nonzero"
+    },
+    {
+      "code": 2,
+      "reason": "STATE",
+      "phase": "bind/attach",
+      "returns": "CN_ERR_STATE",
+      "trigger": "a tick advanced; second bind; second attach; bind after attach"
+    },
+    {
+      "code": 3,
+      "reason": "TRUNCATED",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "byte_len outside [304, 8192]; total_bytes/body_bytes disagree with byte_len"
+    },
+    {
+      "code": 4,
+      "reason": "MAGIC",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "magic != 'CNCU'"
+    },
+    {
+      "code": 5,
+      "reason": "VERSION",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "envelope_version != 1"
+    },
+    {
+      "code": 6,
+      "reason": "FLAGS",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "flags or reserved0 nonzero"
+    },
+    {
+      "code": 7,
+      "reason": "CLASS_UNSUPPORTED",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "unknown entry class code"
+    },
+    {
+      "code": 8,
+      "reason": "CLASS_EXECUTE_PENDING",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "entry class 2 (uce): execution not implemented; fail closed before any other check"
+    },
+    {
+      "code": 9,
+      "reason": "IDENTITY",
+      "phase": "bind/attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "no counted trusted setup matches (program_id, version, package_hash)"
+    },
+    {
+      "code": 10,
+      "reason": "SLOT",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "identity triple matches but no setup carries the envelope's slot_address"
+    },
+    {
+      "code": 11,
+      "reason": "GENERATION",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "slot matches but program_epoch differs"
+    },
+    {
+      "code": 12,
+      "reason": "PLACEMENT",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "text_base/text_bytes/text_sha256/entry_pc mismatch"
+    },
+    {
+      "code": 13,
+      "reason": "LIBRARY_DIGEST",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "expected_library_identity != sealed sha256(cn_protocol_v1.yaml)||sha256(cn_layout.json)"
+    },
+    {
+      "code": 14,
+      "reason": "PROVIDER_CAPS_DIGEST",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "provider_caps_sha256 != build-sealed canonical caps digest"
+    },
+    {
+      "code": 15,
+      "reason": "BODY_DIGEST",
+      "phase": "attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "sha256(body) != policy_sha256 header field"
+    },
+    {
+      "code": 16,
+      "reason": "DUPLICATE",
+      "phase": "bind/attach",
+      "returns": "CN_ERR_ARGS",
+      "trigger": "two entries bind/claim the same counted setup"
+    },
+    {
+      "code": 17,
+      "reason": "COMMIT_TARGET_DIGEST",
+      "phase": "bind",
+      "returns": "CN_ERR_ABI",
+      "trigger": "receiver re-hash of target capabilities bytes != supplied digest"
+    },
+    {
+      "code": 18,
+      "reason": "COMMIT_POLICY_DIGEST",
+      "phase": "bind",
+      "returns": "CN_ERR_ABI",
+      "trigger": "receiver re-hash of policy bytes != supplied digest"
+    },
+    {
+      "code": 19,
+      "reason": "COMMIT_UNBOUND",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "no commitment bound (or none pinned to the matched setup): the envelope would be self-certifying"
+    },
+    {
+      "code": 20,
+      "reason": "TARGET_UNBOUND",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "target_caps_sha256 != the matched commitment's target digest"
+    },
+    {
+      "code": 21,
+      "reason": "POLICY_MISMATCH",
+      "phase": "attach",
+      "returns": "CN_ERR_ABI",
+      "trigger": "policy_sha256 != the matched commitment's policy digest"
+    },
+    {
+      "code": 22,
+      "reason": "TRANSPORT_ONLY",
+      "phase": "bind or drive",
+      "returns": "CN_ERR_STATE on unarmed bind; CN_ERR_ARGS on launch in an armed session",
+      "trigger": "a trusted bind without an armed guard or a launch-class CTRL offer on an armed transport"
+    }
+  ],
+  "zero_side_effect": "every rejected query/bind/attach leaves all functional state untouched: no commitment, no envelope commit, no v2 state change, tick/posedge counts unchanged. The reject bookkeeping (attach_calls/reject_count/last_reject_reason) is diagnostics, explicitly not functional state. Short/oversized or wrong-version outputs write nothing.",
+  "atomicity": "bind and attach validate the ENTIRE table before committing any entry; a single bad entry rejects the whole call (no partial holds, mirroring the W1 full-block rule). One successful bind and one successful attach per session.",
+  "canonicalization": {
+    "rule": "json.dumps(obj, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+    "authority": "hardware/coral_nexus/protocol/cu_target_v1.yaml (byte-identical on both the cu_target and provider sides)",
+    "applies_to": [
+      "cu_target capabilities object",
+      "provider caps object",
+      "setup-policy document"
+    ]
+  },
+  "digests": {
+    "library_identity": {
+      "preimage": "raw file bytes of protocol/cn_protocol_v1.yaml followed by raw file bytes of protocol/generated/cn_layout.json",
+      "length": 64
+    },
+    "cu_extension_identity": {
+      "preimage": "128 hex chars: sha256(cn_protocol_v1.yaml) ++ sha256(this file, raw bytes), sealed at build time by scripts/lib/gen_cu_caps_table.py",
+      "note": "changes whenever this contract file changes; stale envelopes fail LIBRARY_DIGEST-independent of this field via contract digest in caps readback"
+    },
+    "provider_caps": {
+      "file": "hardware/coral_nexus/sim/cabi/cu_provider_caps_c2.json",
+      "digest_input": "canonical form of the file's JSON object"
+    },
+    "commitment": {
+      "target": "canonical cu_target capabilities bytes (Loader-supplied, re-hashed by receiver)",
+      "policy": "canonical typed setup-policy bytes from pipeline_validator/package/cu_policy_contract.py validate_setup_policy (Loader-supplied, re-hashed by receiver)"
+    }
+  },
+  "provider_caps": {
+    "schema": "flat JSON object; exactly the key set below; canonical digest binds all of it",
+    "keys": [
+      "context_count",
+      "cu_execute_grant",
+      "cu_transport_version",
+      "envelope_max_bytes",
+      "max_envelopes",
+      "numeric_profile_id",
+      "physical_instance_count",
+      "session_abi_version",
+      "supported_entry_classes",
+      "tile_count",
+      "vme_ext_version"
+    ],
+    "invariants": [
+      "cu_execute_grant must be 0 (build fails otherwise: execution is not implemented)",
+      "supported_entry_classes may only name classes the receiver accepts (cu_capability_setup)",
+      "the caps describe the ACTUAL build shape, never a future capacity"
+    ],
+    "struct_mapping": "CnCuCaps fields map 1:1 to the keys (supported_entry_class_mask <-> supported_entry_classes by class code; provider_caps_sha256/contract_sha256/abi_version/capability are readback-only and excluded from the digest). Evidence must recompute the canonical digest from the struct readback and find it equal to the sealed digest.",
+    "independent_cross_checks": [
+      "build_meta.json context_count/target",
+      "target config yaml",
+      "bp_abi_info/bp_vme_abi_info readback"
+    ]
+  },
+  "commitment_manifest": {
+    "struct": "CnCuTrustedCommit: full trusted-setup identity (program_id, program_version, package_hash, program_epoch=generation, slot_address) + target_name + target capabilities bytes/digest + policy bytes/digest",
+    "validation": [
+      "receiver re-hashes both byte streams",
+      "identity must match a bp_begin-counted setup on the full five-tuple",
+      "duplicate setup binding rejected"
+    ],
+    "policy_body": "the envelope body carries the SAME canonical policy bytes; cu_policy_contract.validate_setup_policy(policy, target=<full canonical cu_target doc>, expected_sha256=<independent trusted hexdigest>) produces them and raises PackageError on any mismatch; the body's target_sha256 field must equal the target's capabilities_sha256 (validated Python-side; the C receiver never parses the body)"
+  },
+  "readback": {
+    "status": "CnCuStatus returns the target, policy and provider digests separately. v2_setup_handshaken is the DUT setup-offer cursor, not residency or readiness.",
+    "no_dut_launch": "The accepted table grants no execution. Binding is permitted only in an explicitly armed transport-only session.",
+    "slot_facts": "envelope_active requires a matching full program identity, is_slot_valid, is_resident and is_ready in the same actual slot. Staging and a verified install ACK alone are insufficient. PROGRAM_READY activates the matching envelope; invalidation deactivates it."
+  },
+  "scope_gaps": [
+    "Typed policy SEMANTICS (frame bounds, L2 permissions, action tables, task pairs, events) are validated on the Python side only; RTL enforcement lands with T003 (program policy/binding_ir), T004 (move/launch), T006/T007 (pool/instances). Receiver v1 binds digests and identity only.",
+    "DUT execution eligibility is NOT granted by anything in this contract.",
+    "cu_target requirement documents (cu_c2_n1/n2/n3/n3_rvv) exist as requirements only; no library may claim them (provider caps are the actual shape). Physical N-way build/readback/cosim belongs to T007.",
+    "G1: this contract does not modify the LEGACY JOINT G1 seal; the CU negotiation is a separate, scoped G1 inventory item requiring its own signoff."
+  ],
+  "known_vector": {
+    "description": "independently derived: every value below is recomputable from repo artifacts and the field table alone; the envelope bytes were constructed with a standalone struct.pack implementation, not the transport module",
+    "trusted_setup": {
+      "program_id": 7,
+      "program_version": 3,
+      "package_sha256": "11 repeated 32 times",
+      "program_epoch": 5,
+      "slot_address": 4096,
+      "text_base": 4096,
+      "text_bytes": 64,
+      "text_sha256": "22 repeated 32 times",
+      "entry_pc": 4096
+    },
+    "entry_class": 1,
+    "library_identity_sha256_hex": "cf413745d5186406bcec6c5091658381514cdb0f903a4f0285e3e01bbb519e5e826dd8c370c4e9845444462c85337fbb426cef9de399f32380d8719e9ea61200",
+    "provider_caps_sha256_hex": "23c38b88121c06c2947b09c85ee3bbd86d10c8313370c3bae3695d306fcbe4c4",
+    "target_caps_sha256_hex": "2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c",
+    "policy_sha256_hex": "6a8d2efeab4aad451475e3e2078a374c9e9ee7b7825d17280f42604e99506c0b",
+    "policy_body_canonical": "{\"actions\":[{\"binding\":0,\"byte_length\":32,\"carrier\":\"static_index\",\"direction\":\"l2_to_frame\",\"event\":0,\"frame_offset\":0,\"kind\":\"move\",\"l2_offset\":0}],\"bindings\":[{\"access\":\"r\",\"byte_length\":64,\"name\":\"X\"}],\"events\":[{\"after\":[]}],\"frame_bytes\":64,\"schema\":\"cn_cu_setup_policy/v1\",\"target_sha256\":\"2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c\",\"task_pairs\":0}",
+    "envelope_total_bytes": 682,
+    "envelope_sha256_hex": "478a412bd97b6dea0eb4225f99ecf0e62aeef3aac1597725f7ecbef0e51e432e",
+    "expected_commit": {
+      "execution_granted": 0,
+      "entry_class": 1,
+      "target_and_policy_digests": "bound from the separately bound commitment; the vector's commitment uses the provider-shape target (requirements == actual shape) and this exact policy body"
+    },
+    "envelope_hex": "434e435501000000aa02000001000000070000000000000003000000000000001111111111111111111111111111111111111111111111111111111111111111050000000000000000100000000000000010000000000000400000000000000022222222222222222222222222222222222222222222222222222222222222220010000000000000cf413745d5186406bcec6c5091658381514cdb0f903a4f0285e3e01bbb519e5e826dd8c370c4e9845444462c85337fbb426cef9de399f32380d8719e9ea6120023c38b88121c06c2947b09c85ee3bbd86d10c8313370c3bae3695d306fcbe4c42c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c6a8d2efeab4aad451475e3e2078a374c9e9ee7b7825d17280f42604e99506c0b7a010000000000007b22616374696f6e73223a5b7b2262696e64696e67223a302c22627974655f6c656e677468223a33322c2263617272696572223a227374617469635f696e646578222c22646972656374696f6e223a226c325f746f5f6672616d65222c226576656e74223a302c226672616d655f6f6666736574223a302c226b696e64223a226d6f7665222c226c325f6f6666736574223a307d5d2c2262696e64696e6773223a5b7b22616363657373223a2272222c22627974655f6c656e677468223a36342c226e616d65223a2258227d5d2c226576656e7473223a5b7b226166746572223a5b5d7d5d2c226672616d655f6279746573223a36342c22736368656d61223a22636e5f63755f73657475705f706f6c6963792f7631222c227461726765745f736861323536223a2232633234643363366235613564363533323061636164323062393434363037663238616134653761623338336131353331346366336238323363373336383963222c227461736b5f7061697273223a307d",
+    "target": {
+      "name": "cu_c2_n1",
+      "capabilities_sha256": "2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c",
+      "note": "real canonical cu_target (CuTargets-generated), independent of the provider caps"
+    }
+  },
+  "v2_fallback": {
+    "statement": "CU staging has NO fallback into v2 execution, in either direction:",
+    "facts": [
+      "No code path exists from cu_committed/cu_commits state to any DUT pin, launch_ctl, MFE, carrier or wire mutation: the receiver section of cn_abi.cc references only its own CnSim state and read-only mirrors (grep-verifiable: no top->/launch/mfe/g2t/t2g/vme_ writes inside the CN_CU_NATIVE section).",
+      "The receiver exposes no execute entry point at all; a committed envelope cannot be turned into any launch through the extension.",
+      "The current oneTile DUT physically has no CU task route: the frozen v2 TASK_COMMIT encodes no CU class and no UCE entry exists in RTL (INSTANCES(1)), so a CU task cannot be submitted to v2 routing today.",
+      "Legacy VME/execute behaviour is untouched and un-gated: the extension can neither enable nor disable it."
+    ],
+    "downstream_requirement": "When T003/T004 add the UCE entry, the RTL launch path MUST fail closed unless the launching setup has a committed CU envelope with matching identity and bound digests (the CnSim-level binding demonstrated here is the reference shape). Until then, execution eligibility is not granted by anything in this contract.",
+    "probe": "in_container_cu_setup_verify.py runs a direct A/B probe: identical v2 drive/tick sequences with and without a staged envelope must produce byte-identical v2 status counters and collect records (v2_equivalence_with_staged_envelope)."
+  }
+}

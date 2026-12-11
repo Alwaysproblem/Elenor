@@ -12,6 +12,10 @@
 # Generated CS1 targets (C019); freeze/staleness is byte-compared by scripts/lib/gen_targets.py --check
 /hardware/coral_nexus/configs/cs1_c1.yaml
 /hardware/coral_nexus/configs/cs1_c2.yaml
+# CU prepare-only configs and its additive G1 seal/receipts are byte-verified.
+/hardware/coral_nexus/configs/cu_c2_*.yaml
+/hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE*.json
+/hardware/coral_nexus/verification/contracts/cu_t002_evidence*.json
 /hardware/coral_nexus/configs/params.d/coral_cs1.json
 /hardware/coral_nexus/protocol/PROTOCOL_FREEZE*.json
 # C012 declaration artifacts and field requests are generated or sealed byte-for-byte.

@@ -1,0 +1,49 @@
+schema: cn_cu_setup_policy/v1
+scope: PROGRAM setup staging; never an ELF verification or a cu_frame execution grant
+encoding: compact sorted-key UTF-8 JSON as in pipeline_validator.package.binding_ir.canonical; reject duplicate keys on decode
+commitment: SHA-256 of the complete policy bytes compared to a prior trusted commitment for the same counted program identity and placement, not just a digest supplied by the same incoming envelope
+header_fields:
+  [schema, target_sha256, frame_bytes, bindings, actions, task_pairs, events]
+sections:
+  target_sha256: canonical CU target capabilities digest; the target comes from independent generation, not the package
+  frame_bytes: positive uint32 count; upper bound for relative Frame accesses, not a physical base or proof a Frame is reserved
+  bindings:
+    index: zero-based ordinal
+    fields: [name, access, byte_length]
+    semantics: unique nonempty name; access r/w/rw; positive extent at most 2^32 bytes; IDs, physical backing and live generations are assigned at trusted Task binding, not by this packet
+  actions:
+    index: zero-based uimm5 selector, at most 32 actions; one producer per event means at most 32 static event slots. Body and tables must also fit the negotiated envelope.
+    move:
+      [
+        kind,
+        carrier,
+        binding,
+        direction,
+        l2_offset,
+        frame_offset,
+        byte_length,
+        event,
+      ]
+    carriers: [static_index, dynamic_range]
+    directions: [l2_to_frame, frame_to_l2]
+    move_semantics: for static_index the two half-open intervals are exact; for dynamic_range they are maxima for the submit-time subintervals. Relative offsets and nonzero length are uint32. Both ends must fit their own extent, and direction must match binding access. Live recheck is T004.
+    phase: [kind, instances, event]
+    phase_semantics: instances between one and the current Task pair budget inclusive; request is whole or parked
+    chain: [kind, logical_slot, bank, event]
+    chain_semantics: logical_slot belongs to Task pair envelope; bank is a logical bank selector within an instance, not a physical instance number
+  task_pairs: integer zero through the approved per-Task limit, inclusive
+  events:
+    index: zero-based logical event slot; static declaration, not a terminal credit
+    fields: [after]
+    semantics: each slot has one declared producer and zero or more distinct dependency indices; unknown indices and cycles refuse staging. Acyclic static names do not prove all CFG paths make progress. Dynamic incarnation and retirement are separate.
+consumer: pipeline_validator/package/cu_policy_contract.py
+reject_before_staging:
+  [
+    unknown_field,
+    wrong_target_or_prior_digest,
+    unsupported_kind_or_carrier,
+    invalid_range_or_direction,
+    excess_pairs_or_slot,
+    undefined_or_duplicate_producer,
+    dependency_cycle,
+  ]

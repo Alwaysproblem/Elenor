@@ -1,0 +1,315 @@
+schema: cn_cu_carriers/v1
+status: draft
+# T002 CU action/parameter ISA carrier contract. Logical names, carrier instruction forms,
+# acceptance/epoch semantics and the allocation-manifest rules ONLY. It assigns no bitfield
+# beyond allocator-issued CSR addresses, implements no RTL (T004/T006), no compiler/package
+# path (T003) and no observation stream (verification/contracts/cu_perf_observation_contract_v1.yaml).
+# Legacy contract inputs and artifacts stay byte-identical; nothing here edits csr_name_map.yaml,
+# generated/*, wire.py, cn_vme.h, the freeze records or any sealed input.
+authority:
+  program_abi: design/coral_nexus_compute_utilization/guides/program.md
+  data_model: design/coral_nexus_compute_utilization/data-model.md
+  freeze_review: design/coral_nexus_compute_utilization/guides/T002_freeze_review.md
+  legacy_csr_names: protocol/csr_name_map.yaml # read-only input, never merged or edited
+  csr_addresses: >-
+    generated only: protocol/csr_allocator.py over the legacy 12-name prefix followed by this
+    file's cu_declared (appended); the prefix is cross-checked against
+    protocol/generated/cn_layout.json. A handwritten numeric address anywhere is a contract fault.
+  upstream_occupancy: protocol/upstream_csr_occupied.json
+  reject_code_domain: >-
+    CU_* reject codes are a new, separate domain (T003 guide: independent of the legacy
+    vme_frame/rvv_frame/scalar reject lists); mapping into any wire fault_code enum is an
+    implementation detail and is not assigned here.
+
+allocation:
+  rule: >-
+    csr_allocator.allocate over {allocation_window (the legacy window, unchanged),
+    declared: legacy declared (prefix) + cu_declared (appended)}. First-fit ascending in
+    declared order, so appending CU names can never move a legacy address.
+  prefix_guarantee: verified, not assumed (scripts/lib/cu_carriers.py re-allocates the legacy map alone and compares).
+  prefix_cross_check: the first 12 rows must equal the csr addresses in protocol/generated/cn_layout.json.
+  independent_audit: >-
+    cu_carriers.audit re-derives the whole allocation with its own first-fit walk and re-checks
+    upstream collisions; the allocator is never the only witness (T002 guide item 2: 冲突审计).
+  spare_addresses: >-
+    window addresses left free after the CU names stay unassigned; free is not allocated
+    (freeze review: 空闲不等于已分配). An access to one is CU_ADDRESS_UNALLOCATED, never a silent alias.
+
+# Additive CU declarations ONLY. These names do not exist in csr_name_map.yaml and are never
+# merged into it; they are declared here in their own additive list (T002 freeze boundary).
+cu_declared:
+  - {
+      name: nexus.cu.action.submit,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "submit one CU action; uimm5 selects a sealed logical action-table entry (static index; MOVE direction comes from the entry, never from the carrier)",
+      source: "program.md#参数如何交付",
+      consumers: [T003 seal, T004 accept, T006 admission],
+    }
+  - {
+      name: nexus.cu.param.l2_offset,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "stage dynamic-record field l2_offset (RV32 relative offset into the authorized L2 binding)",
+      source: "program.md#MOVE",
+      consumers: [T004 range check],
+    }
+  - {
+      name: nexus.cu.param.frame_offset,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "stage dynamic-record field frame_offset (RV32 relative offset into the Task Frame)",
+      source: "program.md#MOVE",
+      consumers: [T004 range check],
+    }
+  - {
+      name: nexus.cu.param.length,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "stage dynamic-record field length (RV32 byte count; zero-length policy is the selected class's, applied at build or submit)",
+      source: "program.md#MOVE, program.md#区间裁决",
+      consumers: [T003 build policy, T004 range check],
+    }
+  - {
+      name: nexus.cu.param.token,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "stage dynamic-record field token (logical event/token slot identity; domain bounded by event_table_entries = 32, each declared event has exactly one producer)",
+      source: "program.md#MOVE",
+      consumers: [T006 event-slot reservation, T010 terminal identity],
+    }
+  - {
+      name: nexus.cu.chain.end,
+      owner: T002,
+      scope: per_context,
+      access: write,
+      purpose: "END_CHAIN: close one logical matrix chain selected by uimm5; not a task return and frees nothing",
+      source: "program.md#END_CHAIN",
+      consumers: [T008 chain close, T010 terminal],
+    }
+
+carrier_forms:
+  index_csrs:
+    csrs: [nexus.cu.action.submit, nexus.cu.chain.end]
+    instruction: csrrwi
+    encoding:
+      {
+        opcode: "0x73",
+        funct3: "0b101",
+        rd: x0,
+        rd_field: "bits[11:7]",
+        csr_field: "bits[31:20]",
+        uimm_field: "bits[19:15]",
+      }
+    only_form: true
+    rejected_forms:
+      [
+        csrrw,
+        csrrs,
+        csrrc,
+        csrrsi,
+        csrrci,
+        csrr,
+        "any load/store of the logical CSR",
+      ]
+    reject_code: CU_CARRIER_FORM
+    rd_rule: rd is exactly x0; a carrier write that returns a value is not a CU action
+    uimm_rule: >-
+      the uimm is the sealed table index itself, never a packed bitfield and never a runtime
+      register. The target upper bound is action_table_entries = 32 (protocol/cu_target_v1.yaml
+      budget; five immediate bits select immutable actions), so domain [0, 31] at the widest; a
+      program's actual sealed action table may be SHORTER, and the sealed length is what T003
+      validates indices against. Out of the sealed domain is CU_INDEX_OUT_OF_DOMAIN, refused at
+      build for unrepresentable indices (w3 carrier chain-id precedent). The known-vector corpus
+      uses corpus-local reference bounds (16/8) that sit inside the target bound.
+  param_csrs:
+    csrs:
+      [
+        nexus.cu.param.l2_offset,
+        nexus.cu.param.frame_offset,
+        nexus.cu.param.length,
+        nexus.cu.param.token,
+      ]
+    instruction: csrrw
+    encoding:
+      {
+        opcode: "0x73",
+        funct3: "0b001",
+        rd: x0,
+        rd_field: "bits[11:7]",
+        csr_field: "bits[31:20]",
+        rs1_field: "bits[19:15]",
+      }
+    only_form: true
+    rejected_forms:
+      [
+        csrrwi,
+        csrrs,
+        csrrc,
+        csrrsi,
+        csrrci,
+        csrr,
+        "any load/store of the logical CSR",
+      ]
+    reject_code: CU_CARRIER_FORM
+    rs1_rule: rs1 carries the staged value register; a 5-bit immediate can never stage a parameter (no truncation path exists)
+  readback:
+    rule: no CU logical CSR is readable; any read leg (rd != x0, csrr, or a load) is CU_CARRIER_FORM
+    precedent: protocol/scalar_helper_abi_v1.json (a read result of a helper CSR is never observable)
+
+rv32_gpr_carriage:
+  rule: staged values live in RV32 GPRs; the architectural domain of every param field is [0, 2^32-1]
+  out_of_domain: >-
+    a program constant or build-time value outside the domain is rejected
+    (CU_PARAM_OUT_OF_DOMAIN) at build or at stage; it is NEVER truncated into the register.
+  separation: >-
+    wide/absolute addressing never rides the GPR record. Absolute L2 addresses come from the
+    sealed binding table (wide, T003) plus the trusted-setup Frame base; the record carries
+    only relative offsets, length and token (program.md 参数如何交付). A table-resolved address
+    never flows back through the staged record; the GPR carriage bound and the in-table wide
+    addresses stay two separate mechanisms.
+
+snapshot_semantics:
+  staged_record:
+    fields: [l2_offset, frame_offset, length, token]
+    scope: per_context
+    visibility: a partially prepared record is never visible to another Context (program.md 参数如何交付)
+    consumption: consumed by any accepting nexus.cu.action.submit; cleared on epoch change; a second dynamic submit requires full re-staging (CU_PARAM_INCOMPLETE otherwise)
+  submit:
+    rule: one accepting submit snapshots {capability index, staged record (dynamic class), owner, epoch} together; without credit the request stays stable and PC/sequence do not advance (program.md MOVE row)
+    dynamic_class: >-
+      entry class comes from the sealed table, not from the carrier: a dynamic-class submit
+      requires the complete staged record (CU_PARAM_INCOMPLETE); a static-class submit selects
+      by index alone and still clears any staged fields, so no stale record can survive.
+  epoch:
+    latch: trusted setup program_epoch (bp_cu_attach) plus the W1-admission Frame/binding generation current at accept
+    stage_rule: params are staged under the current epoch; a stage or submit whose epoch is not the live one is CU_EPOCH_STALE and has no data-plane effect
+    snapshot_rule: "the epoch rides the accepted identity to feeder/PE/drain/return (program.md 同一 Context 怎样指定两条链: selection latched at accept, never re-read at return)"
+    late_returns: a late completion settles only the old epoch's obligations (data-model Move.key frame_generation/binding_generation, Terminal.key incarnation; T002 identity review review-keys-DGPpvw)
+  direction_privilege:
+    direction: write_only (host-to-device submit/stage); no readback
+    privilege_domain: >-
+      the same helper-CSR access domain as the legacy window CSRs (the 0x7c8.. allocation
+      window of csr_name_map.yaml); this contract creates no new privilege mode and invents no
+      privilege bits — access stays exactly what the declaring map records (csr_allocator:
+      nothing there invents one).
+
+# How the carrier identities are consumed downstream. Mapping ONLY: T003/T004/T006 own the
+# implementations; nothing below exists in RTL or tooling yet, and this file creates none of it.
+downstream_consumers:
+  static_selector:
+    carrier: nexus.cu.action.submit uimm (sealed action-table index)
+    T003: seals the logical action table (logical execution slot, chain name, input group, output-bank logical choice, PC range, allowed modes/step kinds) into the binding_manifest cu block and validates the index at seal
+    T004: latches the selection and configuration snapshot at accept; never re-reads the Context's current slot at return
+    T006: maps the logical execution slot to a physical instance at PhaseGrant; the physical index is for device and observation only (data-model PhaseGrant)
+  dynamic_record:
+    carrier: nexus.cu.param.* staged record
+    T003: build-time range policy (class zero-length rule, RV32 domain check without truncation)
+    T004: MOVE.range as two checked half-open ranges with the overflow-free compare (offset <= limit, then length <= limit-offset), direction and permission, all before any data-plane effect (program.md 区间裁决)
+  token:
+    carrier: nexus.cu.param.token
+    T006: event-slot reservation before any non-stallable accept; WAIT joins through the existing legacy nexus.event.wait helper (not re-declared here)
+    T010: Terminal.key = owner + token kind + logical slot + incarnation (data-model Terminal)
+  epoch:
+    carrier: none (latched, never an operand)
+    T003: "ProgramPolicy.identity epoch; T004: Move.key frame/binding generation; T006: TaskBudget.owner ctx_generation"
+
+faults:
+  - {
+      code: CU_CARRIER_FORM,
+      meaning: "access outside the single declared form of a CU CSR (incl. any read leg)",
+    }
+  - {
+      code: CU_INDEX_OUT_OF_DOMAIN,
+      meaning: "uimm index/selector outside the sealed table",
+    }
+  - {
+      code: CU_PARAM_OUT_OF_DOMAIN,
+      meaning: "staged value outside the RV32 domain; rejected, never truncated",
+    }
+  - {
+      code: CU_PARAM_INCOMPLETE,
+      meaning: "dynamic-class submit without the complete staged record",
+    }
+  - {
+      code: CU_EPOCH_STALE,
+      meaning: "stage/submit under an epoch that is not the live one; no data-plane effect",
+    }
+  - {
+      code: CU_NOT_A_CU_CSR,
+      meaning: "the decoded address is a legacy or upstream CSR, not a CU carrier",
+    }
+  - {
+      code: CU_ADDRESS_UNALLOCATED,
+      meaning: "address inside the window but allocated to nobody; free is not allocated",
+    }
+
+known_vectors:
+  file: protocol/cu_carriers_known_vectors_v1.json
+  rules: >-
+    independently encoded, checked-in binary corpus; cu_carriers.audit re-derives every word
+    with its own decoder, requires the module encoder to reproduce each positive word exactly,
+    and pins the allocation the corpus was encoded for — address drift fails closed
+    (VECTOR_ALLOCATION_DRIFT) instead of silently re-encoding.
+
+coverage:
+  program.md:
+    - {
+        row: MOVE,
+        carrier: "nexus.cu.param.* + nexus.cu.action.submit (dynamic class)",
+        note: "direction from the sealed entry; range/direction/permission checks are T004's",
+      }
+    - {
+        row: WAIT/PHASE,
+        carrier: none,
+        note: "legacy nexus.event.wait / nexus.phase.signal are reused unchanged; not re-declared",
+      }
+    - { row: END_CHAIN, carrier: nexus.cu.chain.end, note: "" }
+    - {
+        row: TASK_RET,
+        carrier: none,
+        note: "legacy nexus.task.ret is reused unchanged",
+      }
+    - {
+        row: ENTER,
+        carrier: none,
+        note: "trusted setup (bp_cu_attach) + W1 admission; not a CSR",
+      }
+    - {
+        row: 区间裁决,
+        carrier: "rv32_gpr_carriage + downstream_consumers.dynamic_record",
+        note: "overflow-free compare is downstream; staging itself never truncates",
+      }
+    - {
+        row: 参数如何交付,
+        carrier: "carrier_forms + snapshot_semantics",
+        note: "static index vs protected per-Context record",
+      }
+    - {
+        row: 同一 Context 两条链,
+        carrier: static_selector,
+        note: "sealed logical action table; no physical instance numbers in programs",
+      }
+  evidence.md:
+    - {
+        row: "L/M/D/transport/terminal records",
+        carrier: none,
+        note: "owned by verification/contracts/cu_perf_observation_contract_v1.yaml (cn_cu_edges/v1)",
+      }
+    - { row: strict intersection, carrier: none, note: "same W7 contract" }
+    - {
+        row: perf gates,
+        carrier: none,
+        note: "no threshold here; the measuring card registers per the W7 contract",
+      }
+
+not_in_scope:
+  - wire-struct bits or widths beyond allocator-issued CSR addresses (no bits appended to any legacy struct: data-model header)
+  - PROGRAM text changes or any new table appended to old PROGRAM text (W5 boundary)
+  - downstream RTL, compiler, package or loader implementation
+  - observation stream semantics or any performance threshold

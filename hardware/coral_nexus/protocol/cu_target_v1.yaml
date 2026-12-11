@@ -1,0 +1,158 @@
+schema: cn_cu_target_authority/v1
+status: requirements_not_provider_claims
+# T002 authority for the versioned CU target family. Every number below is a REQUIREMENT on a
+# future provider/RTL (physical N-way elaboration is T007), never a claim about an existing
+# library, SRAM macro or built Tile. Consumers render configs/ via scripts/lib/gen_targets.py
+# (backed by scripts/lib/cu_targets.py) and audit them against sources that are NOT this file:
+# the T001-registered variants, the real scenario blocking, the frozen numeric profile, the
+# committed cs1_c2 target and the approved full-block decision text in
+# design/coral_nexus_compute_utilization/guides/T002_freeze_review.md.
+scope: one physical Tile; no physical N-way, SRAM macro port count or simultaneity is claimed
+legacy_baseline:
+  seal_seq: 13
+  seal_sha256: 9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939
+  config: hardware/coral_nexus/configs/cs1_c2.yaml
+  config_sha256: cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960
+  session_abi: 2
+  vme_extension_abi: 1
+  mutate_program_wire_v1: false
+  mutate_existing_packages: false
+topology:
+  tile_count: 1
+  context_count: 2
+  max_representable_instances: 4
+geometry:
+  # Approved full-block payload minima (T002 freeze review). Payload bytes, not macro sizes.
+  logical_output_mn: [16, 16]
+  mac_k_step: 2
+  accumulator_bytes: 4
+  operand_element_bytes: 2
+  k_block: 32
+  am_banks_per_instance: 2
+  am_payload_bytes_per_bank: 1024
+  operand_groups_per_instance: 2
+  operand_group_payload_bytes: 2048
+  # A K-step's A/B payload is a SEPARATE 128 B quantity: it is not the group capacity and must
+  # never be recorded as (or confused with) the 2048 B group total.
+  operand_payload_bytes_per_k_step: 128
+  drain_rows_per_instance: 16
+  drain_row_bytes: 32
+budget:
+  # Per Context: at most one read move and one write move in flight.
+  moves_per_context: { read: 1, write: 1 }
+  # Five immediate bits select immutable actions. Each declared event has exactly one producer.
+  action_table_entries: 32
+  event_table_entries: 32
+  # Physical target terminal capacity: 2*N + 8 reliable terminal records, not reused until all
+  # are returned. One record per live chain, per move, per phase and per Task.
+  terminal_capacity_formula: 2*N + 8
+  # Reserve all 16 drain rows once, before starting one non-stallable full drain.
+  drain_reserve_rows_per_instance: 16
+  # Per-Task concurrent instance quota. N=1 is the compatibility exception, not min(2, N-1).
+  task_limit_formula: "N == 1 ? 1 : min(2, N - 1)"
+identity_carriers:
+  # Logical generation/sequence/frame/token/beat values travel in FIXED little-endian 64-bit
+  # containers. No rate/lifetime derivation has been approved, so there is no narrower legal
+  # encoding: overflow must be REFUSED, never truncated or wrapped.
+  container_bits: 64
+  byte_order: little-endian
+  overflow: refuse_not_truncate
+  # A narrower HARDWARE width is a separate target that requires a quiescence and injectivity
+  # derivation (formalization and G1 linkage owned by the parent); none is approved here.
+  hardware_narrowing: requires_quiescence_and_injectivity_derivation
+  terminal_accounting: reserved_plus_occupied_until_consumed
+  terminal_accounting_note: >-
+    the 2*N + 8 capacity bounds reserved + occupied records together, held until the durable
+    record is consumed -- never a count of live banks or chains alone.
+completion_identities:
+  # Logical identity, not a wire layout. Owner is shared by every keyed completion.
+  owner: [task_key, tile_id, ctx_slot, ctx_generation]
+  move_key:
+    [
+      task_key,
+      tile_id,
+      ctx_slot,
+      ctx_generation,
+      move_seq,
+      frame_generation,
+      binding_generation,
+    ]
+  terminal_key:
+    [
+      task_key,
+      tile_id,
+      ctx_slot,
+      ctx_generation,
+      token_kind,
+      logical_slot,
+      incarnation,
+    ]
+  operand_key:
+    [
+      task_key,
+      tile_id,
+      ctx_slot,
+      ctx_generation,
+      phase_generation,
+      logical_execution_slot,
+      side,
+      block,
+      group_generation,
+      beat,
+    ]
+  rules:
+    - an ACK carried by an old binding_generation must not release a move of a new binding
+    - completing one logical_slot must not consume the record of another slot of the same Task, token kind and incarnation
+    - the A-side and B-side returns of the SAME block and beat are two distinct completions and must not alias or settle each other
+    - a physical instance appearing in an operand completion is the slot-to-instance mapping LATCHED at grant time, never a read of the current grant mux
+    - timeout never grants identity reuse; only quiescence evidence does
+targets:
+  cu_c2_n1:
+    {
+      physical_instance_count: 1,
+      rvv_service_variant: original,
+      entry_class: uce,
+      roles: [B],
+    }
+  cu_c2_n2:
+    {
+      physical_instance_count: 2,
+      rvv_service_variant: original,
+      entry_class: uce,
+      roles: [pool_control],
+    }
+  cu_c2_n3:
+    {
+      physical_instance_count: 3,
+      rvv_service_variant: original,
+      entry_class: uce,
+      roles: [C],
+    }
+  cu_c2_n3_rvv:
+    {
+      physical_instance_count: 3,
+      rvv_service_variant: enhanced,
+      entry_class: uce,
+      roles: [D],
+    }
+unit_only_targets:
+  # Quota-boundary probe for tests only: never rendered into configs/, never built, never sealed.
+  n4_unit_only:
+    {
+      physical_instance_count: 4,
+      rvv_service_variant: original,
+      entry_class: uce,
+    }
+abi:
+  # Default supported names, as proposed. Versioned + sized query/attach; legacy entries unchanged.
+  capability_query_symbol: bp_cu_caps
+  trusted_setup_symbol: bp_cu_attach
+  session_abi: 2
+  observation_version: cn_cu_edges/v1
+cross_check:
+  registered_variants: hardware/coral_nexus/verification/matrix/cu_prereg.yaml
+  scenario_blocking: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+  numeric_profile: hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml
+  w5_package_contract: hardware/coral_nexus/protocol/w5_package.contract.yaml
+  legacy_tile_config: hardware/coral_nexus/configs/cs1_c2.yaml
+  approved_budget_text: design/coral_nexus_compute_utilization/guides/T002_freeze_review.md
