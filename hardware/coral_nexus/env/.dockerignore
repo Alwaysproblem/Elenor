@@ -1,0 +1,6 @@
+# cn env build uses this directory, not the repository root, as its context.
+**
+!Dockerfile
+!verify_inside.sh
+!host_probe.c
+!rv32_probe.S

@@ -1,0 +1,148 @@
+schema: cn_cu_prereg/v1
+scope: one_physical_tile
+requirements_sha256: 8570c60334020eebfef692d8d3973892914b2c4f74d8f41f114946214280687e
+legacy_perf_contract_sha256: 0a5089dfd0d518d4fa5ec9e38c7c70e18dbea50bba02199a427a8569793f14b1
+# This registration authorizes the functional A control only, not candidate timing or a new G1 seal.
+approval:
+  performance: pending_independent_review
+  owner: W7 measurement owner and integration reviewer
+  required_before_candidate_measurement:
+    [
+      signed_threshold_file_sha256,
+      workload_set_sha256,
+      approved_target_capabilities_sha256,
+    ]
+  minimum_throughput_gain: null
+  minimum_effective_mac_utilization: null
+  maximum_short_tail_regression: null
+  threshold_source: No approved CU threshold; the legacy contract forbids this claim. Null is not zero or a pass.
+variants:
+  A: { target: cs1_c2, vme: 1, moves: automatic, rvv: original }
+  B: { target: cu_c2_n1, vme: 1, moves: uce, rvv: original }
+  C: { target: cu_c2_n3, vme: 3, moves: uce, rvv: original }
+  D: { target: cu_c2_n3_rvv, vme: 3, moves: uce, rvv: enhanced }
+  pool_control: { target: cu_c2_n2, vme: 2, per_task_limit: 1 }
+base_run:
+  scenario: hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml
+  scenario_sha256: 03ae433bf3dd973728ba4569b475355b9c26cdcf27b00dd7eec3849f8e8bfde6
+  oracle: hardware/coral_nexus/verification/scenarios/w5_matmul_dual.yaml
+  oracle_sha256: 4d3d6e46683ebf80b6bce281697bcbd53bf0f3f6a680b5ccd7c4826b4150976b
+  config_sha256: cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960
+  modes: [ctx0, ctx1, dual]
+  cold_starts_per_mode: 1
+  budget_group_cycles: 30000
+  mask: all_16_by_16_outputs_all_32_k_terms
+  shape_mnk: [16, 16, 32]
+  useful_macs_per_role: 8192
+  input_bytes_per_role: [1024, 1024]
+  output_bytes_per_role: 512
+  precision: BF16 inputs, frozen FP32 accumulation/ROD, BF16 RNE drain; VME/RVV flags graded separately
+  memory:
+    {
+      user_spm_bytes_per_bank: 63488,
+      reserved_bytes_per_bank: 2048,
+      itcm_bytes: 8192,
+      dtcm_bytes: 32768,
+    }
+  wheels:
+    immutabledict-4.3.1-py3-none-any.whl: c9facdc0ff30fdb8e35bd16532026cac472a549e182c94fa201b51b25e4bf7bf
+    ordered_set-4.1.0-py3-none-any.whl: 046e1132c71fcf3330438a539928932caf51ddbc582496833e23de611de14562
+    typing_extensions-4.16.0-py3-none-any.whl: 481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+    xdsl-0.69.0-py3-none-any.whl: 40445d6a63d8539ba9527ffea30e5c47138fd9fa19b5f2c4eae978b5450ce76b
+workloads:
+  - {
+      id: dense_steady,
+      m: 16,
+      n: 16,
+      k: 256,
+      output_blocks: 16,
+      mask: full,
+      precision: BF16,
+      useful_macs_per_block: 65536,
+    }
+  - {
+      id: short_tail,
+      m: 12,
+      n: 11,
+      k: 5,
+      mask: logical_extent_only,
+      oracle_case: matmul_kblock_tail,
+      useful_macs_per_block: 660,
+    }
+  - {
+      id: rvv_steady,
+      operation: independent_BF16_add,
+      elements: 4096,
+      mask: full,
+      compare: [C, D],
+      metric: useful_elements_per_dut_edge,
+    }
+  - {
+      id: fused,
+      m: 16,
+      n: 16,
+      k: 32,
+      output_blocks: 3,
+      mask: full,
+      epilogue: relu,
+      compare: same_final_Y_nonfused_A,
+      log_extra_l2_bytes_and_tasks: true,
+    }
+  - {
+      id: dual_contention,
+      roles: [lcg_ctx0, dyadic_ctx1],
+      source: base_run,
+      compare: [A, B, pool_control, C, D],
+    }
+controls:
+  fixed_across_comparisons:
+    [
+      input_bytes,
+      masked_useful_work,
+      numeric_profile,
+      ports,
+      bandwidth,
+      frame_budget,
+      cold_or_warm_class,
+    ]
+  fixed_instance_count_ablations:
+    [serial, operand_double_only, am_double_only, both_double]
+  repetitions:
+    {
+      cold: 3,
+      warm: 3,
+      aggregation: median_with_all_individual_samples,
+      discard_failures: false,
+    }
+  warm_definition: same resident program identity and epoch; exclude cold install; never group fresh cosim processes as warm
+  task_window: first admission to final Y visible at L2; map actual remote write ACK to a DUT edge before reporting throughput
+  batch_window: first admission to last required output visibility; report enqueue delay separately
+  steady_window: first through last complete interior block; record count and endpoints; do not estimate missing boundaries
+  A_observable:
+    [
+      bitwise_output_by_context,
+      task_owned_flags,
+      physical_retirement_edges,
+      retirement_overlap,
+      group_lifetime_cycles,
+      terminal_closure,
+    ]
+  A_not_measured:
+    [
+      PE_effective_MAC_edges,
+      operand_fill_edges,
+      AM_drain_edges,
+      L_intersect_M_intersect_D,
+      multi_vme_utilization,
+      silicon_PPA,
+    ]
+  reject:
+    [
+      wrong_library,
+      stale_budget,
+      missing_oracle,
+      swapped_output_identity,
+      mixed_attempt,
+      incomplete_window,
+      unsigned_performance_threshold,
+    ]
