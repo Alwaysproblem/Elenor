@@ -5,6 +5,7 @@
 ### R1　版本和能力身份
 
 - **Decision**：保留 `cs1_c1/c2`、旧 `vme_frame`/`rvv_frame` 及封印包；在同一生成链增加 CU 目标族（N=1/2/3，N=4 做边界），增加新入口类 `cu_frame` 和版本化 capability。Loader 用独立目标核对包；RTL trusted setup 在**命中同一 ready 程序槽**时才选择新模式。
+- **后续决策**：保留原边界探针作为负控，新增 [T014](guides/T014.md) 的独立 N=4 执行目标。N=3 不能同时兑现两份双实例请求；双 Context 的 `2+2` 需要四台真实 VME，并须验证第 4 路的返回、flags 和回收。
 - **Rationale**：[gen_targets](../../hardware/coral_nexus/scripts/lib/gen_targets.py) 和 [完整构建入口](../../hardware/coral_nexus/scripts/handlers/build_config_stage.sh) 都显式识别旧目标，仅改 YAML 会被拒；[C048 决议](../coral_nexus_tile/execution/C048_policy_transport_decision.md) 已区分文本、策略、槽与执行许可。
 - **Alternatives considered**：用旧包名偷偷换搬运 owner；按描述符数猜 class；手改 byte-pinned YAML。均破坏重放或造成重复提交。
 

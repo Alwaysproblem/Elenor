@@ -23,3 +23,5 @@
 5. **故障**：owner 被禁止发新动作但仍能退休旧操作和返回 credit；不靠 timeout 清 ID。`accepted = completed + confirmed_cancelled + outstanding`（按 owner、资源种类）；已产生外部写不算可回滚。将迟到、重复和不同代响应分别计账。Task/global fail-stop、冻结新发射、可靠错误回执、重新准入顺序沿用 W6；恢复后重新 seed。ID 将回绕且旧身份仍可能返回时停止复用，直到有 quiescence 证据。
 
 举例：N=3，A 预算两对，B 一对，分别阶段申请 2/1，三台可同时工作；A 只剩一条 ready 链不意味着 B 可夺取其仍有未结清读出的实例。若 A 的 WAIT 依赖其 WAIT 后才发出的 END，拒绝该程序顺序；FIFO 公平和多一份 AM 都不能解这种环。
+
+N=4 的双 Context 满载例：A、B 各预留两对，合计四对。两个阶段各申请二，要求同拍持有的两个实例集合各有两个成员、交集为空、并集覆盖整个池。每边的逻辑槽号都可以是 0、1；它们不能替代 owner 或物理实例号。只归还 A 的一个 AM bank 不会释放 B 的任何信用，也不允许 A 再申请第三台。具体证据见 [T014](guides/T014.md)。

@@ -1,6 +1,6 @@
 # 实现设计：Coral Nexus 单 Tile 有效算力
 
-**分支**：`coral-nexus` ｜ **设计基线**：`aa73d64` 的源码及 [spec.md](spec.md) 指定的工作区需求 ｜ **日期**：2026-12-09。本文止于设计；卡片均未实施。任务分派从 [tasks.md](tasks.md) 开始；运行与判读见 [quickstart.md](quickstart.md)。
+**分支**：`coral-nexus` ｜ **原始设计基线**：`aa73d64` 与 [spec.md](spec.md) 指定的需求 ｜ **初版**：2026-12-09。实施状态与交接顺序以 [tasks.md](tasks.md) 为准；运行与判读见 [quickstart.md](quickstart.md)。
 
 ## 1. 定位、目标和首版边界（Summary）
 
@@ -17,7 +17,7 @@
 | 数据面    | W4 Frame/L1/LSU/MFE；W3 patched RVV/Zvt、BF16 PE、AM 和操作数组；新的集成仍在同一物理 Tile              | 不造 Python shadow AM，不让 mover 和 helper 代发同一笔动作 |
 | 验证      | 既有 `cn` 注册表、Verilator/Bazel 锁定构建、Python cosim、独立 C047 oracle、pytest 与硬件 testbench     | 不以 Group 周期、退休窗或 Python 生成的张量冒充 DUT 结果   |
 
-外部依赖版本取 `hardware/coral_nexus/env/{image.lock,sources.lock}` 与对应 build receipt；不允许环境“最新版”成为输入。配置尺度：1 物理 Tile，C2 为常用 Context 配置；A 为原生 N=1，新增 `cu_c2_n1`、`cu_c2_n2`、`cu_c2_n3`、`cu_c2_n3_rvv`；N=4 亦验证配额可共同用满（参数化 unit）。存储包括 Program SRAM、任务私有 Frame、L2 绑定与每实例操作数/AM 状态；不引入独立服务或数据库。性能目标、计数单位和不可作出的声明见[证据合同](contracts/evidence.md)。
+外部依赖版本取 `hardware/coral_nexus/env/{image.lock,sources.lock}` 与对应 build receipt。配置尺度固定为一台物理 Tile、两个驻留 Context。保留原生 A 和 `cu_c2_n1`、`cu_c2_n2`、`cu_c2_n3`、`cu_c2_n3_rvv`。新增 [T014](guides/T014.md)，将 `cu_c2_n4` 列为必验的正式执行目标，覆盖两个 Context 各持两台 VME；现有 N=4 单元探针不授权执行。存储仍为 Program SRAM、任务私有 Frame、L2 绑定与每实例操作数/AM 状态；不引入独立服务或数据库。性能口径见[证据合同](contracts/evidence.md)。
 
 ## 3. 微架构与状态机
 
@@ -37,6 +37,7 @@ Task 接纳/Frame 授权 ──> UCE 程序（每 Context 按序，显式请求/
 ```
 
 - **配额与状态分别算。** `q(1)=1`；N≥2 时 `q(N)=min(2,N-1)`。Context 准入承诺能保有的完整块数，阶段真正开始才请求执行实例。推荐成组授予 1/2 个实例：配额、空闲实例、本阶段所需的 AM/输入组及完成记录预算在一个决定中检查；等待不持部分组。采用可实现的保守基线：每实例两份完整本地状态；每个需双 AM 的 Context 准入时从容量账本预留一个**配对容量信用**，需要两实例均双缓冲的程序声明两对。授予将该 owner 的预留映射到空闲实例的实际 bank，不二次扣容量、不在准入时预绑实例。整对是分配单位，禁止将仍 live 的 bank 分散在已转交实例上；请求不得超过自己的预算，空闲时可让其他具备预算的 owner 用池。此方案牺牲部分装箱率，换取不依赖搬迁的容量证明。详细守恒、短 stage 与退休见[数据模型](data-model.md)。
+- **双 Context 满载。** N=3 和 N=4 都限制单 Task 最多持有两台。N=3 检验 `2+1` 竞争和第二个双实例请求在容量不足时的行为；N=4 检验 `2+2` 整组并存、四条链独立算完并分别结算。共用同一套参数化池、互锁与返回逻辑，不按 Context 固定划分，也不把四路持有等同于四路同拍 MAC。
 - **算、存、交接分开。** 同一组内可以开始下一输出块，不等上一块的 drain；不跨 owner 调用该旧槽。双 AM 在同一实例允许两条独立块状态，不能用跨实例分摊达标。组的最终交接仍等已接受读写/flags/输出结清、W6 可靠记录；软件是否已经消费事件不阻止安全回收。归属按请求保存，不按返回当拍的当前 Context 反推。
 - **程序序也是资源依赖。** 不只查事件图是否成环；静态路径按 PC 检查 WAIT 之前，产生所等事件的命令及其必须的后续提交是否已可独立前进。阻塞前不能把自己的生产者挡在后面；持有阶段不等其他未准入阶段。等待其他人释放的 fresh 请求 FIFO、公平服务已受理工作、下游最终应答是进展论证的前提；永久背压只允安全停顿，不凭超时释放。
 
@@ -62,7 +63,7 @@ Task 接纳/Frame 授权 ──> UCE 程序（每 Context 按序，显式请求/
 
 ## 7. 项目结构与实施入口（Project Structure）
 
-本新目录只放规划：`spec.md` 是权威需求指针；`research.md` 记录取舍；`data-model.md` 与 `contracts/` 定共同语言；`guides/T001.md` 至 `T013.md` 各承包一个可验收单元；[tasks.md](tasks.md) 定顺序、并行边界与责任。修改入口按仓库根：`pipeline_validator/{package,cosim,tests}`；`hardware/coral_nexus/{protocol,configs,rtl,patches,kernels,sim/cabi,scripts,verification}`。第三方 `upstream/` 不直接改，采用归属到单一 owner 的编号 patch；targets、wire 等生成物以生成器为权威。
+`spec.md` 是权威需求指针；`research.md` 记录取舍；`data-model.md` 与 `contracts/` 定共同语言；`guides/T001.md` 至 `T014.md` 各承包一个可验收单元；[tasks.md](tasks.md) 定顺序、并行边界与责任。修改入口按仓库根：`pipeline_validator/{package,cosim,tests}`；`hardware/coral_nexus/{protocol,configs,rtl,patches,kernels,sim/cabi,scripts,verification}`。第三方 `upstream/` 不直接改，采用归属到单一 owner 的编号 patch；targets、wire 等生成物以生成器为权威。
 
 ## 8. 验证、bring-up 与 Constitution Check
 
@@ -73,7 +74,7 @@ Task 接纳/Frame 授权 ──> UCE 程序（每 Context 按序，显式请求/
 | 真实执行与可证伪性     | 数值须独立，时序须为 DUT edge；不得以窗口重叠代替算术并行                                      | 每个 AT 有正/负例与责任卡；三交集检验、错误时不报成功、非扰动对照均有独立门            |
 | 进展与性能预登记       | 配额非无死锁证明，旧性能合同不放行新口径                                                       | 整组、程序序、完成信用与排空前提已明确；未批准新合同或未登记阈值，不得进入候选性能运行 |
 
-审查结论：**文档设计门满足，无越过章程/仓库约束的例外；实现、数值、性能门未运行。** 正式变更在各层相应 testbench、既有套件及同版本 RTL cosim 留证，不用本计划代替授权。快速起点为 [quickstart](quickstart.md) 的 N=1 历史路径；完整验收从 T013 的矩阵进入。
+原设计门不替代目标批准。N=4 从边界测试升级为生产目标，须重开 T002 目标评审；未签前保持不可执行。各卡在对应 testbench、注册套件和同版本 RTL cosim 留证，完整验收从 T013 的矩阵进入。
 
 ## 9. 风险、取舍与停止条件
 
