@@ -61,8 +61,8 @@ class CuExecEarlyObligations(p: Parameters, depth: Int = 32) extends Module {
     val storeComplete = Input(Valid(new OwnerTag(p)))
     /** Native per-Context retirement lanes (the ROB partition dequeue view). */
     val retire = Vec(nCtx, Vec(p.retirementLanes, Input(Valid(new OwnerTag(p)))))
-    /** Lifecycle: a trap of the Context, a live cancel, and a drain-proven generation
-      * advance (safeAdvance asserts the backend drained before it fires). */
+    /** In CU_MULTI cancelled is the physical isolation receipt, not the cancel
+      * request. Other targets keep the original live-cancel semantics. */
     val trapRetired = Vec(nCtx, Input(Bool()))
     val cancelled = Vec(nCtx, Input(Bool()))
     val safeAdvance = Vec(nCtx, Input(Bool()))
@@ -106,14 +106,14 @@ class CuExecEarlyObligations(p: Parameters, depth: Int = 32) extends Module {
     if (dir == 1) rsp || st || ret else rsp || ret
   }
 
-  // A trap or a live cancel voids read and vector obligations of that Context: a dead
-  // load consumes nothing and a flushed vector op presents no further beats. Accepted
-  // scalar STORES are kept: their bytes may still land, and only the real settlement
-  // (or the drain-proven safeAdvance) releases them.
+  // A live cancel alone cannot void a scalar store. CU_MULTI supplies a stronger
+  // receipt: every accepted C031 transaction settled and no queued request can
+  // issue. Only then may a never-issued store lose its early range as well.
   private def entryCleared(ctx: Int, dir: Int, e: Entry): Bool = {
     val lifecycle = io.trapRetired(ctx) || io.cancelled(ctx)
     val voidNow = if (dir == 0) lifecycle else lifecycle && e.vec
-    voidNow || io.safeAdvance(ctx)
+    val isolated = if (p.cuMulti.nonEmpty) io.cancelled(ctx) else false.B
+    voidNow || isolated || io.safeAdvance(ctx)
   }
 
   // ---------------------------------------------------------------------------

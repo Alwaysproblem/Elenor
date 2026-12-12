@@ -1,7 +1,11 @@
 // Directed stage-boundary exercise. The instruction and response buses are
 // independently driven. No testbench arithmetic is substituted for the DUT.
 `timescale 1ns/1ps
+`ifdef CN_CU_TERMINALS
+module tb_cu_terminals;
+`else
 module tb_cu_inst;
+`endif
   import c033_event_pkg::*;
   import c038_scalar_pkg::*;
   import vme_policy_pkg::*;
@@ -36,6 +40,24 @@ module tb_cu_inst;
   wire c033_event_pkg::completion_t terminal;
   c033_event_pkg::completion_t [1:0] offered_terminal;
   bit bad_incarnation;
+  bit [1:0] entry,stale_cancel,tracker_reset;
+  bit [3:0] extra_e2;
+  bit [15:0] issue_gen_xor;
+  bit [3:0] corruption;
+  bit rival_valid,replay_valid;
+  c033_event_pkg::completion_t rival,replay;
+  event_key_t query_key;
+  wire event_view_t queried;
+  wire counts_t [1:0] counts;
+  wire [1:0] w6_live,mfe_inflight,overflow;
+  wire [1:0][4:0] late_delta;
+  wire alloc_ready,refused,collision;
+  wire word_t live_count;
+  wire mfe_valid,mfe_ready,term_valid,term_ready,cancel_valid;
+  wire [31:0] cancel_txn;
+  wire c032_mfe_pkg::mfe_desc_t desc;
+  wire c032_mfe_pkg::mfe_terminal_t term;
+  context_key_t [1:0] cancel_owner;
   bit [1:0][4:0][31:0] transactions;
   bit [1:0][4:0] banks;
   bit [1:0][15:0] isolate_gen;
@@ -55,6 +77,8 @@ module tb_cu_inst;
   word_t [1:0] epoch;
   int checks;
   localparam logic [15:0] GEN=16'h815b;
+  bit [1:0][15:0] rv_gen={2{GEN}};
+  wire [15:0] issue_gen=owners[ctx].ctx.ctx_generation[15:0] ^ issue_gen_xor;
   for(genvar i=0;i<4;i++) begin
     assign move[i]=step[i]==VME_OP_TILE_DRAIN_MV;
     assign accepted_ctx[i]=tag[i][0];
@@ -67,11 +91,16 @@ module tb_cu_inst;
   for(genvar c=0;c<2;c++) assign accepted_route[c]=route[c][2:0];
   wire [1:0] engine_closed=idle & {outstanding[1]==0,outstanding[0]==0};
   bit [1:0] end_drain=2'b11;
-  wire c040_endpoint_pkg::launch_desc_t [63:0] empty_views;
-  for(genvar k=0;k<64;k++) assign empty_views[k]='0;
+  c040_endpoint_pkg::launch_desc_t [63:0] views;
+  task automatic clear_views;
+    for(int i=0;i<$size(views);i++) views[i]='0;
+  endtask
+  bit [1:0][5:0] desc_count;
+  bit [2:0][63:0] binding;
+  word_t [1:0] frame_size,frame_gen;
   cu_tile_issue #(.INSTANCES(3)) dut(
     .clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(ctx),.inst_i(inst),.rs_i('0),.frame_cpu_i('0),
-    .current_i(2'b11),.entry_i('0),.cancel_i(cancel),.engine_closed_i(engine_closed),.task_pairs_i({2'd1,2'd2}),
+    .current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i(engine_closed),.task_pairs_i({2'd1,2'd2}),
     .end_drain_i(end_drain),
     .select_i(selecting),.operation_valid_i(1'b1),.operation_i(operation),.select_pc_i(32'd16),.issue_seq_i(seqno),
     .text_base_i('0),.redirect_i(redirect),.busy_i(busy),.accept_i(accept),.accept_ctx_i(accepted_ctx),
@@ -82,49 +111,69 @@ module tb_cu_inst;
     .selected_block_o(selected_block),.phase_id_o(),.mapping_o(),.consumed_o(),.input_offer_o(),
     .input_allow_i(1'b1),.operands_closed_i(operands_closed),
     .release_txn_o(release_txn),
-    .reject_o(reject),.select_fire_o(select_fire),.owner_i(owners),.issue_gen_i(GEN),.program_epoch_i(epoch),
-    .frame_gen_i('0),.frame_size_i('0),.action_valid_i(1'b1),.a(action),.bind_cap_i('0),.chain_ordinal_i(ordinal),
-    .input_mask_i('0),.output_mask_i('0),.descs_i(empty_views),.desc_count_i('0),.early_live_i('0),.early_known_i('0),
+    .reject_o(reject),.select_fire_o(select_fire),.owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i(epoch),
+    .frame_gen_i(frame_gen),.frame_size_i(frame_size),.action_valid_i(1'b1),.a(action),.bind_cap_i(binding),.chain_ordinal_i(ordinal),
+    .input_mask_i('0),.output_mask_i('0),.descs_i(views),.desc_count_i(desc_count),.early_live_i('0),.early_known_i('0),
     .early_start_i('0),.early_len_i('0),.bridge_live_i('0),.bridge_write_i('0),.bridge_ctx_i('0),.bridge_addr_i('0),
     .bridge_len_i('0),.legacy_fire_i(1'b0),.legacy_pass_o(),.ready_o(ready),.fault_o(fault),.rsp_o(),
-    .mfe_valid_o(),.mfe_ready_i(1'b1),.mfe_o(),.term_valid_i(1'b0),.term_i('0),.term_ready_o(),.cancel_valid_o(),
-    .cancel_txn_o(),.alloc_valid_o(alloc),.alloc_can_i(alloc_can),.alloc_reject_i(alloc_reject),
+    .mfe_valid_o(mfe_valid),.mfe_ready_i(mfe_ready),.mfe_o(desc),.mfe_inflight_o(mfe_inflight),
+    .term_valid_i(term_valid),.term_i(term),.term_ready_o(term_ready),.cancel_valid_o(cancel_valid),
+    .cancel_txn_o(cancel_txn),.alloc_valid_o(alloc),.alloc_can_i(alloc_can),.alloc_reject_i(alloc_reject),
     .alloc_key_o(alloc_key),.alloc_kind_o(alloc_kind),.comp_valid_o(comp_valid),.comp_ready_i(stored),.comp_o(terminal),
     .wait_valid_o(can_wait),.wait_key_o(wait_key),.wait_ready_i(wait_ready),.wait_reject_i(wait_reject),
     .wait_park_i(wait_park),.wait_dok_i(dok),.wait_dfail_i(dfail),.armed_i(w6_armed),.wake_ok_i(wake_ok),
     .wake_fail_i(wake_fail),.outstanding_o(),.chain_active_o(),.any_protocol_error_o(protocol_error));
 
-  // Corrupt just the transported sequence, not the producer's key. A W6
-  // bus grant that updates only diagnostics must not release physical AM.
+  // Corrupt only the delivered payload. The producer still holds its exact
+  // key, and cannot treat a bus grant that updated diagnostics as storage.
   always_comb begin
-    offered_terminal='0;
-    offered_terminal[0]=terminal;
+    cancel_owner={owners[1].ctx,owners[0].ctx};
+    for(int c=0;c<2;c++) if(stale_cancel[c]) cancel_owner[c].ctx_generation=64'(GEN);
+    offered_terminal[0]=replay_valid ? replay : terminal;
+    offered_terminal[1]=rival;
+    case(corruption)
+      1: offered_terminal[0].key.ctx.ctx_generation[63]=!terminal.key.ctx.ctx_generation[63];
+      2: offered_terminal[0].key.ctx.tile_id[63]=!terminal.key.ctx.tile_id[63];
+      3: offered_terminal[0].key.ctx.ctx_slot[63]=!terminal.key.ctx.ctx_slot[63];
+      4: offered_terminal[0].key.local_event_id[63]=!terminal.key.local_event_id[63];
+      5: offered_terminal[0].key.event_generation[63]=!terminal.key.event_generation[63];
+      6: offered_terminal[0].key.scope=EV_SCOPE_TILE_SHARED;
+      7: offered_terminal[0].producer_id[63]=!terminal.producer_id[63];
+      8: offered_terminal[0].status=EV_PENDING;
+      default: ;
+    endcase
     if(bad_incarnation) offered_terminal[0].key.seq[63]=!terminal.key.seq[63];
   end
   event_table #(.CONTEXT_COUNT(2),.FRONTIER(6),.OPERANDS(1),.SOURCES(2),.COUNTER_BITS(16)) events(
-    .clk_i(clk),.rst_ni(rst_n),.cu_alloc_can_o(alloc_can),.cu_cancel_i(cancel),
-    .cu_cancel_ctx_i({owners[1].ctx,owners[0].ctx}),.cu_comp_stored_o(stored),
+    .clk_i(clk),.rst_ni(rst_n),.cu_alloc_can_o(alloc_can),.cu_cancel_i(cancel | stale_cancel),
+    .cu_cancel_ctx_i(cancel_owner),.cu_comp_stored_o(stored),.cu_live_events_o(w6_live),
+    .cu_comp_refused_o(refused),.cu_comp_collision_o(collision),
     .alloc_valid_i(alloc),.alloc_key_i(alloc_key),.alloc_kind_i(alloc_kind),.alloc_future_i(64'd1),
-    .alloc_producer_i(64'h1_0000_0007),.alloc_ready_o(),.alloc_reject_o(alloc_reject),
-    .comp_valid_i({1'b0,comp_valid && publish_ready}),.comp_i(offered_terminal),.comp_ready_o(transport),
+    .alloc_producer_i(64'h1_0000_0007),.alloc_ready_o(alloc_ready),.alloc_reject_o(alloc_reject),
+    .comp_valid_i({rival_valid,replay_valid || (comp_valid && publish_ready)}),.comp_i(offered_terminal),.comp_ready_o(transport),
     .wait_valid_i(can_wait),.wait_all_i(1'b0),.wait_count_i(64'd1),.wait_ctx_i(owners[ctx].ctx),
     .wait_keys_i(wait_key),.wait_ready_o(wait_ready),.wait_reject_o(wait_reject),
     .direct_ok_o(dok),.direct_fail_o(dfail),.park_o(wait_park),.armed_o(w6_armed),
     .wake_ok_o(wake_ok),.wake_fail_o(wake_fail),.fault_valid_i(1'b0),.fault_ctx_i('0),
-    .query_key_i('0),.query_o(),.counts_o(),.counts_seen_o(),.mark_events_i(1'b0),.mark_count_o(),
-    .abandon_events_i(1'b0),.abandon_ready_o(),.live_events_o());
+    .query_key_i(query_key),.query_o(queried),.counts_o(counts),.counts_seen_o(),.mark_events_i(1'b0),.mark_count_o(),
+    .abandon_events_i(1'b0),.abandon_ready_o(),.live_events_o(live_count));
 
   vme_settle_tracker #(.COMPLETE_LANES(3),.RV_RETIRE_LANES(2)) tracker(
-    .clk_i(clk),.rst_ni(rst_n),.e2_accept_valid_i(accept),.e2_accept_is_tile_i(accept),
+    .clk_i(clk),.rst_ni(rst_n),.e2_accept_valid_i(accept | extra_e2),.e2_accept_is_tile_i(accept | extra_e2),
     .e2_accept_ctx_i(accepted_ctx),.e2_accept_gen_i(accepted_gen),.e2_accept_tag_i(tag),
     .route_i(accepted_route),.drain_i(move),.completion_valid_i(commit),.completion_ctx_i(complete_ctx),
     .isolate_i(cancel & idle & end_drain),.isolate_gen_i(isolate_gen),
     .isolated_o(isolated),.isolated_tag_o(isolated_tag),
     .completion_gen_i(complete_gen),.completion_tag_i(returned),.rvv_valid_i(rv_done),.rvv_ctx_i(2'b10),
-    .rvv_gen_i({2{GEN}}),.rvv_op_seq_i(rv_seq),.rvv_is_vtmv_i(rv_done),.reject_valid_i(reject),
-    .reject_ctx_i(accepted_ctx),.reject_gen_i(accepted_gen),.reject_tag_i(tag),.ctx_reset_i('0),
+    .rvv_gen_i(rv_gen),.rvv_op_seq_i(rv_seq),.rvv_is_vtmv_i(rv_done),.reject_valid_i(reject),
+    .reject_ctx_i(accepted_ctx),.reject_gen_i(accepted_gen),.reject_tag_i(tag),.ctx_reset_i(entry | tracker_reset),
     .settle_valid_o(),.settle_count_o(settled),.outstanding_o(outstanding),.stale_completion_o(stale),
-    .overflow_o(),.fault_o(settle_fault));
+    .overflow_o(overflow),.late_delta_o(late_delta),.fault_o(settle_fault));
+
+`ifndef CN_CU_TERMINALS
+  assign mfe_ready=1;
+  assign term_valid=0;
+  assign term='0;
 
   // Arbitration under pressure at the actual W3 return endpoint.
   bit [2:0] heads;
@@ -154,10 +203,15 @@ module tb_cu_inst;
     .snap_ctx_gen_o(),.snap_program_id_o(),.snap_program_version_o(),.snap_program_epoch_o(),
     .snap_slot_addr_o(),.snap_rvv_fflags_o(),.snap_rvv_vxsat_o(),.snap_vme_fflags_o(observed_flags),
     .window_open_o(),.fault_o(flags_fault));
+`endif
 
   task automatic tick; #2;clk=1;#2;clk=0;#1;endtask
   task automatic ck(input logic ok,input string msg);
+`ifdef CN_CU_TERMINALS
+    if(ok !== 1'b1) $fatal(1,"T010_ASSERT %s seq=%0d",msg,seqno);
+`else
     if(ok !== 1'b1) $fatal(1,"T007_ASSERT %s seq=%0d",msg,seqno);
+`endif
     checks++;
   endtask
   function automatic logic [31:0] imm(input logic [11:0] csr,input logic [4:0] idx);
@@ -195,7 +249,7 @@ module tb_cu_inst;
       ck(selected_block[c]==6'(slot),"operand block");
       tick();
     end
-    step[1]=cls;tag[1]={3'd0,GEN,seqno+1'b1,8'd1,seqno[4:1],c};pc[1]=20;
+    step[1]=cls;tag[1]={3'd0,issue_gen,seqno+1'b1,8'd1,seqno[4:1],c};pc[1]=20;
     mtype[1]=operation[6][31:0];vtype[1]=operation[7][31:0];mt[1]=4;drain[1]=(4<<27)|row;
     accept=2;tick();accept=0;settle=2;fire=2;#1;
     ck(!armed[c] && route[c]==0,"one shot");ck(!protocol_error && reject==0,"matched settlement");
@@ -204,8 +258,8 @@ module tb_cu_inst;
       rv_seq[c]=seqno+1'b1;rv_done[c]=1;tick();rv_done=0;ck(!settle_fault,"row return");
     end else returned[p]=tag[1];
   endtask
-  task automatic wait_stored(input int event_id);
-    ctx=0;valid=1;inst=imm(12'(CN_CSR_NEXUS_EVENT_WAIT),5'(event_id));#1;
+  task automatic wait_stored(input int event_id,input bit c=0);
+    ctx=c;valid=1;inst=imm(12'(CN_CSR_NEXUS_EVENT_WAIT),5'(event_id));#1;
     ck(can_wait && !fault && ready && wait_key.local_event_id==64'(event_id),"matching terminal");
     tick();valid=0;
   endtask
@@ -230,8 +284,12 @@ module tb_cu_inst;
     else ck(dut.phase_release[0]==last,"postprocessing held grant");
     tick();end_drain[0]=1;tick();
   endtask
+`ifdef CN_CU_TERMINALS
+  `include "tb_cu_terminals.svh"
+`else
   initial begin
     owners='0;epoch='0;seqno=32'h8000_0100;
+    clear_views();frame_gen='0;frame_size='0;isolate_gen={2{GEN}};
     for(int c=0;c<2;c++) begin
       owners[c].ctx.ctx_slot=64'(c);owners[c].ctx.ctx_generation=64'(GEN);
       owners[c].task_key.task_id=64'h1_0000_0033+64'(c);
@@ -319,4 +377,5 @@ module tb_cu_inst;
     ck(!protocol_error && !release_valid && dut.active==0 && dut.outstanding_o==0,"bank closure");
     $display("T007_PASS tb_cu_inst checks=%0d",checks);$finish;
   end
+`endif
 endmodule

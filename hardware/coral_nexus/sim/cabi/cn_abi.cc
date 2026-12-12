@@ -529,6 +529,9 @@ struct CnSim {
   uint32_t exec_table_cursor[2] = {};
   uint64_t exec_table_words_fired = 0;
   CuEdgeCapture* cu_capture = nullptr;  // absent in normal runs
+#if defined(CN_CU_MULTI)
+  bool cu_closure_pending = false;
+#endif
 #endif
 #endif
   VerilatedContext* ctx = nullptr;
@@ -1261,7 +1264,7 @@ int bp_tick(struct CnSim* sim) {
   cn041_probe_tick(sim);
 #endif
 #if defined(CN_CU_EXEC_N1)
-  if (sim->cu_capture) cu_capture_tick(sim);
+  cu_capture_tick(sim);
 #endif
 
   // ---- P2: single rising clock edge ----

@@ -209,3 +209,6 @@ coralnpu:w3/0702-cu-am-transport.patch
 #
 # T009: authenticated vector responses into per-instance TK2 operand groups.
 coralnpu:w3/0801-cu-operand-transport.patch
+#
+# T010: owner-scoped quiescence, native LSU isolation receipts and canceled epoch drain.
+coralnpu:w3/0901-cu-physical-quiet.patch

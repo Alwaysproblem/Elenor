@@ -196,7 +196,9 @@ def bench(inputs, outputs, count):
       src.extend([f"wire [{bits - 1}:0] {name};", f"wire [{bits - 1}:0] seen_{name}={name};"])
     src.append(f"logic [{bits - 1}:0] expect_{name};")
   src += [
-    "cu_move_ledger #(.CONTEXTS(2),.EVENTS(32)) dut(.*);",
+    # The T004 oracle models completion-ready local producers. The T010 W6
+    # bench separately holds a canceled local publisher behind real work.
+    "cu_move_ledger #(.CONTEXTS(2),.EVENTS(32)) dut(.local_settled_i('1),.*);",
     "initial begin",
     'if (!$value$plusargs("stim=%s",input_file) || !$value$plusargs("gold=%s",gold_file)) $fatal;',
     'stim=$fopen(input_file,"r");gold=$fopen(gold_file,"r");if(stim==0 || gold==0) $fatal;',

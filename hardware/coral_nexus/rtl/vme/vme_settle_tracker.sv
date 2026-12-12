@@ -6,8 +6,9 @@
 // of the accepted VME tile-op tags (pushed at E2 with the accepted instruction's
 // own rob_tag and Context generation) and clears exactly the entry whose tag
 // and generation a real completion beat names. A completion with no accepted
-// entry is a protocol fault (SETTLE_WITHOUT_ACCEPT), not a settle; an accept
-// with no free entry is an overflow fault and is never silently dropped.
+// entry is a protocol fault (SETTLE_WITHOUT_ACCEPT), except for an exact echo
+// of a confirmed isolation on CU. An accept with no free entry is an overflow
+// fault and is never silently dropped.
 //
 // Ordering is irrelevant: each accepted op is found by exact tag+generation
 // match, so out-of-order block completion cannot settle the wrong op.
@@ -43,9 +44,11 @@ module vme_settle_tracker
   // queues are drained. A canceled parent may no longer have a VMERT or
   // architectural retirement. Account for one such identity per edge.
   input logic [CONTEXT_COUNT-1:0] isolate_i,
+  // Current non-wrapping Context generation, also valid outside isolation.
   input logic [CONTEXT_COUNT-1:0][GEN_W-1:0] isolate_gen_i,
   output logic [CONTEXT_COUNT-1:0] isolated_o,
   output logic [CONTEXT_COUNT-1:0][TAG_W-1:0] isolated_tag_o,
+  output logic [CONTEXT_COUNT-1:0][4:0] late_delta_o,
 `endif
 
   // Real VME block completions (C046 per-block fnpexp valid + tag).
@@ -85,6 +88,39 @@ module vme_settle_tracker
   logic [GEN_W-1:0]     ent_gen   [CONTEXT_COUNT][DEPTH];
 `ifdef CN_CU_MULTI
   logic [COMPLETE_LANES-1:0] ent_route [CONTEXT_COUNT][DEPTH];
+
+  // A cancellation stops new E2s, so at most DEPTH parents can require
+  // isolation. Keep that exact set across reuse, separate from live slots.
+  // A later cancellation replaces the set on its first confirmed isolation;
+  // older, no longer authenticated traffic then faults rather than settling.
+  logic [CONTEXT_COUNT-1:0][DEPTH-1:0] isolated_valid_q;
+  logic [CONTEXT_COUNT-1:0][GEN_W-1:0] isolated_gen_q;
+  logic [CONTEXT_COUNT-1:0] advanced_q;
+  logic [TAG_W-1:0] isolated_tag_q [CONTEXT_COUNT][DEPTH];
+  logic [COMPLETE_LANES-1:0] isolated_route_q [CONTEXT_COUNT][DEPTH];
+  logic bad_accept [CONTEXT_COUNT][ACCEPT_LANES];
+
+  // Called only for a valid completion for c which did not settle a live
+  // parent. VMERT carries a full tag on a physical lane; a drain returns
+  // only (Context, generation, owner_op_seq) at architectural retirement.
+  function automatic logic late_match(input int c, input int k);
+    if (isolated_gen_q[c] > isolate_gen_i[c]) return 1'b0;
+    if (isolated_gen_q[c] != isolate_gen_i[c] && !advanced_q[c] &&
+        !(ctx_reset_i[c] && outstanding_o[c] == '0)) return 1'b0;
+    if (k < COMPLETE_LANES) begin
+      if (completion_gen_i[k] != isolated_gen_q[c]) return 1'b0;
+      for (int i = 0; i < DEPTH; i++)
+        if (isolated_valid_q[c][i] && isolated_route_q[c][i][k] &&
+            completion_tag_i[k] == isolated_tag_q[c][i]) return 1'b1;
+    end else begin
+      automatic int r = k - COMPLETE_LANES;
+      if (rvv_gen_i[r] != isolated_gen_q[c]) return 1'b0;
+      for (int i = 0; i < DEPTH; i++)
+        if (isolated_valid_q[c][i] && !(|isolated_route_q[c][i]) &&
+            rvv_op_seq_i[r] == isolated_tag_q[c][i][13 +: 32]) return 1'b1;
+    end
+    return 1'b0;
+  endfunction
 `endif
 
   // ---------------------------------------------------------------- insert
@@ -141,6 +177,16 @@ module vme_settle_tracker
       for (int l = 0; l < ACCEPT_LANES; l++) begin
         ins_ok[c][l]  = 1'b0;
         ins_idx[c][l] = DEPTH;
+`ifdef CN_CU_MULTI
+        // No tag (including a drain's abbreviated key) can become live
+        // again in the isolated generation. Both advance and a fresh
+        // generation are required. Only drains use the zero return route.
+        bad_accept[c][l] = ctx_reset_i[c] || isolate_i[c] ||
+            e2_accept_gen_i[l] != isolate_gen_i[c] ||
+            (!drain_i[l] && !$onehot(route_i[c])) ||
+            ((|isolated_valid_q[c]) && (!advanced_q[c] || isolate_gen_i[c] <= isolated_gen_q[c]));
+        if (bad_accept[c][l]) continue;
+`endif
         if (e2_accept_valid_i[l] && e2_accept_is_tile_i[l] &&
             (32'(e2_accept_ctx_i[l]) == c)) begin
           for (int i = 0; i < DEPTH; i++) begin
@@ -162,6 +208,10 @@ module vme_settle_tracker
 `ifdef CN_CU_MULTI
       isolated_o <= '0;
       isolated_tag_o <= '0;
+      late_delta_o <= '0;
+      isolated_valid_q <= '0;
+      isolated_gen_q <= '0;
+      advanced_q <= '0;
 `endif
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         settle_valid_o[c]     <= 1'b0;
@@ -183,9 +233,13 @@ module vme_settle_tracker
       for (int c = 0; c < CONTEXT_COUNT; c++) begin : ctx_state
         automatic logic [2:0] settled;
         automatic logic       stale;
+`ifdef CN_CU_MULTI
+        automatic logic [4:0] late = '0;
+`endif
         settled = 3'd0;
         stale   = 1'b0;
 
+`ifndef CN_CU_MULTI
         if (ctx_reset_i[c]) begin
           for (int i = 0; i < DEPTH; i++) ent_valid[c][i] <= 1'b0;
           outstanding_o[c]      <= '0;
@@ -193,10 +247,23 @@ module vme_settle_tracker
           overflow_o[c]         <= 1'b0;
           settle_valid_o[c]     <= 1'b0;
           settle_count_o[c]     <= '0;
-        end else begin
+        end else
+`endif
+        begin
           // clear the exact accepted entry for each real completion; an
           // already-cleared index can never match a second completion.
           automatic logic clr [DEPTH];
+`ifdef CN_CU_MULTI
+          // Advance is a reuse barrier, not a flush. Even on the barrier
+          // edge, classify each completion and preserve any live debt.
+          if (ctx_reset_i[c]) begin
+            if (outstanding_o[c] != '0) fault_o <= 1'b1;
+            else begin
+              advanced_q[c] <= 1'b1;
+              overflow_o[c] <= 1'b0;
+            end
+          end
+`endif
           for (int i = 0; i < DEPTH; i++) clr[i] = 1'b0;
           for (int k = 0; k < ALL_LANES; k++) begin
             if (completion_for_ctx(c, k)) begin
@@ -210,6 +277,9 @@ module vme_settle_tracker
                 end
               end
               if (matched) settled = (settled == 3'd7) ? 3'd7 : settled + 3'd1;
+`ifdef CN_CU_MULTI
+              else if (late_match(c, k)) late = late + 5'd1;
+`endif
               else begin
                 stale = 1'b1;
                 fault_o <= 1'b1;
@@ -237,6 +307,7 @@ module vme_settle_tracker
           end
 
 `ifdef CN_CU_MULTI
+          late_delta_o[c] <= late;
           // The regular exact-tag completions above win races. Isolation
           // cannot acknowledge another generation or a fresh insertion.
           if (isolate_i[c]) begin
@@ -248,6 +319,12 @@ module vme_settle_tracker
                 ent_valid[c][i] <= 1'b0;
                 isolated_o[c] <= 1'b1;
                 isolated_tag_o[c] <= ent_tag[c][i];
+                isolated_valid_q[c] <= (isolated_gen_q[c] == ent_gen[c][i] ?
+                    isolated_valid_q[c] : '0) | (DEPTH'(1) << i);
+                isolated_gen_q[c] <= ent_gen[c][i];
+                advanced_q[c] <= 1'b0;
+                isolated_tag_q[c][i] <= ent_tag[c][i];
+                isolated_route_q[c][i] <= ent_route[c][i];
                 settled = (settled == 3'd7) ? 3'd7 : settled + 3'd1;
               end
             end
@@ -257,6 +334,10 @@ module vme_settle_tracker
           for (int l = 0; l < ACCEPT_LANES; l++) begin
             if (e2_accept_valid_i[l] && e2_accept_is_tile_i[l] &&
                 (32'(e2_accept_ctx_i[l]) == c)) begin
+`ifdef CN_CU_MULTI
+              if (bad_accept[c][l]) fault_o <= 1'b1;
+              else
+`endif
               if (ins_ok[c][l]) begin
                 ent_valid[c][ins_idx[c][l]] <= 1'b1;
                 ent_tag[c][ins_idx[c][l]]   <= e2_accept_tag_i[l];

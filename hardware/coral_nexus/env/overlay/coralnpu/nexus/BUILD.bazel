@@ -294,6 +294,7 @@ verilator_cc_library(
 # fed by the cu_exec RTL below and the cu_exec_n1 core emission.
 # ---------------------------------------------------------------------------
 _NEXUS_CU_EXEC_RTL_MODULES = [
+    "vme/cu_owner_gate.sv",
     "vme/vme_phase_select.sv",
     "vme/vme_phase_group.sv",
     "top/cu_entry_class_gate.sv",

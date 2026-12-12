@@ -119,7 +119,11 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
 
   // ROB trap retirement depends on this cycle's writeback. Only its registered result
   // may gate writeback/ready, otherwise the retirement feedback is a combinational loop.
-  private val ctxTrapped = trapped
+  // CU cancellation is qualified by SCore's live generation. Reuse the
+  // trapped-owner drain: no new request or architectural write, but every
+  // accepted C031 record still needs its exact response, including now.
+  private def cancelled(c: Int): Bool = io.cuCancel.map(_(c)).getOrElse(false.B)
+  private val ctxTrapped = VecInit.tabulate(nCtx)(c => trapped(c) || cancelled(c))
 
   // ---------------------------------------------------------------------------
   // Lane classification from the decoded LsuCmd the legacy LSU would have consumed.
@@ -151,6 +155,9 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     if (legacy.isDefined) legacy.get.io.req(i).ready else true.B
 
   legacy.foreach { leg =>
+    leg.io.cuCancel.foreach(_ := io.cuCancel.get)
+    io.cuLsuQuiet.foreach(_ := leg.io.cuLsuQuiet.get)
+    io.cuLsuOperandReady.foreach(_ := leg.io.cuLsuOperandReady.get)
     for (i <- 0 until lanes) {
       leg.io.req(i).valid := io.req(i).valid && laneToLegacy(i)
       leg.io.req(i).bits := io.req(i).bits
@@ -495,7 +502,11 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
       faultSeen(c) := false.B
       faultReported(c) := false.B
       trapped(c) := false.B
-    }.elsewhen(nexus.perCtxTrapRetired(c)) {
+    }.elsewhen(nexus.perCtxTrapRetired(c) || cancelled(c)) {
+      when(cancelled(c)) {
+        faultSeen(c) := false.B
+        faultReported(c) := false.B
+      }
       // Preserve each outstanding owner, including its generation, until its own response.
       // A simultaneous matching response has already settled through the branch above.
       for (j <- 0 until depth) {

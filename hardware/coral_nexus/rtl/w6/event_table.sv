@@ -98,9 +98,9 @@ module event_table
   output logic cu_alloc_can_o,
   input logic [CONTEXT_COUNT-1:0] cu_cancel_i,
   input context_key_t [CONTEXT_COUNT-1:0] cu_cancel_ctx_i,
-`ifdef CN_CU_MULTI
   output logic cu_comp_stored_o,
-`endif
+  output logic cu_comp_refused_o, cu_comp_collision_o,
+  output logic [CONTEXT_COUNT-1:0] cu_live_events_o,
 `endif
   // event registration (producer bound here, kind fixed)
   input  logic                        alloc_valid_i,
@@ -252,6 +252,12 @@ module event_table
                       == comp_g.key.event_generation;
       comp_seq_ok   = tbl_q[comp_bank][comp_slot].key.seq == comp_g.key.seq;
       comp_prod_ok  = tbl_q[comp_bank][comp_slot].producer_id == comp_g.producer_id;
+`ifdef CN_CU_EXEC_N1
+      // A forwarded notification cannot impersonate the local ledger even
+      // if its payload repeats every field of a private completion.
+      if (comp_g.key.scope == EV_SCOPE_TASK_PRIVATE && comp_g.producer_id == CU_ACTION_PRODUCER)
+        comp_prod_ok &= comp_ready_o[0];
+`endif
       comp_not_dup  = tbl_q[comp_bank][comp_slot].status == EV_PENDING;
     end
   end
@@ -259,10 +265,26 @@ module event_table
   assign comp_apply = comp_fire && comp_status_ok && comp_route_ok && comp_name_hit &&
                       comp_ctx_ok && comp_scope_ok && comp_evgen_ok && comp_seq_ok &&
                       comp_prod_ok && comp_not_dup;
-`ifdef CN_CU_MULTI
+`ifdef CN_CU_EXEC_N1
   // Source zero owns the CU completion channel. A grant alone can also
   // increment a rejection counter, in which case no bank may be released.
   assign cu_comp_stored_o = comp_apply && comp_ready_o[0];
+  assign cu_comp_refused_o = comp_ready_o[0] && !comp_apply;
+  always_comb begin
+    cu_comp_collision_o = 1'b0;
+    for (int i = 0; i < SOURCES; i++) begin
+      for (int j = i+1; j < SOURCES; j++) begin
+        if (comp_valid_i[i] && comp_valid_i[j] && comp_i[i].key == comp_i[j].key)
+          cu_comp_collision_o = 1'b1;
+      end
+    end
+    // Include sticky slots with a remaining consumer, even across cancel.
+    cu_live_events_o = '0;
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      for (int f = 0; f < FRONTIER; f++)
+        cu_live_events_o[c] |= tbl_q[c][f].live && tbl_q[c][f].key.scope == EV_SCOPE_TASK_PRIVATE;
+    end
+  end
 `endif
 
   // ------------------------------------------------------------------

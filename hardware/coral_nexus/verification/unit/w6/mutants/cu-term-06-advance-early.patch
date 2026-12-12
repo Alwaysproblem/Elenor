@@ -1,0 +1,10 @@
+--- a/top/launch_ctl.sv
++++ b/top/launch_ctl.sv
+@@ -770,7 +770,6 @@
+                       (native_gen[c] == ep_ctx_owner_i[c].ctx.ctx_generation[15:0]);
+       advance_v[c]  = ep_ctx_accepted_i[c] && !gen_bad_v[c] && !gen_ok_v[c] &&
+ `ifdef CN_CU_EXEC_N1
+-                      (!cu_exec_session_i || cu_reuse_ok_i[c]) &&
+ `endif
+                       core_backend_drained_i[c] && !adv_wait[c];
+       // the launch grant needs the Core's native generation == the target,

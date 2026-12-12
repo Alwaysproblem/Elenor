@@ -67,6 +67,9 @@ package c033_event_pkg;
   localparam logic [1:0] EV_KIND_STORE_DONE    = 2'd2;
   localparam logic [1:0] EV_KIND_REGION_DONE   = 2'd3;
 
+  // Tile-local producer shared by the CU action ledger and W6 source zero.
+  localparam word_t CU_ACTION_PRODUCER = 64'h1_0000_0007;
+
   // Physical context address: which Tile, which Context slot, which
   // generation of that slot. All identities are FULL words (upper bits
   // included in every compare).

@@ -239,6 +239,9 @@ module tile_ctrl_endpoint
   output logic [CONTEXT_COUNT-1:0] ctx_cancelled_o,
 `ifdef CN_CU_EXEC_N1
   input logic cu_exec_session_i,
+  // Additional owner evidence at DRAIN, not an alternative STOP source.
+  input  logic [CONTEXT_COUNT-1:0] cu_finish_ok_i,
+  output logic [CONTEXT_COUNT-1:0] cu_old_terminal_o,
   // Native P0 reads the real pre-FINAL ticket, never infers authorization from an enqueued BIND.
   output logic [CONTEXT_COUNT-1:0] cu_final_valid_o,
   output logic [CONTEXT_COUNT*7*64-1:0] cu_final_key_o,
@@ -524,7 +527,13 @@ module tile_ctrl_endpoint
   function automatic int ticket_in_slot(input int s);
     ticket_in_slot = -1;
     for (int i = 0; i < TICKET_ENTRIES; i++)
-      if (tk_state[i] != T_FREE && tk_state[i] != T_PLANNED && int'(tk_slot[i]) == s)
+      if (tk_state[i] != T_FREE && tk_state[i] != T_PLANNED &&
+`ifdef CN_CU_EXEC_N1
+          // A competing HOLD is not an owner. In particular it must not
+          // steal a stalled terminal's slot or its COMPLETION_ACK ticket.
+          (!cu_exec_session_i || tk_state[i] != T_HOLDING) &&
+`endif
+          int'(tk_slot[i]) == s)
         ticket_in_slot = i;
   endfunction
   function automatic owner_t ticket_owner(input int t);
@@ -569,6 +578,12 @@ module tile_ctrl_endpoint
     c = int'(tk_slot[t]);
     return (tk_ret_intent[t] || tk_cancel[t] || ts_aborted[c]) && backend_drained_i[c] &&
            (backend_drained_generation_i[c*64 +: 64] == tk_gen[t]) &&
+`ifdef CN_CU_EXEC_N1
+           // Capture closure while the RUNNING owner still supplies it.
+           // A pre-START cancel must reach the store's abort writer before
+           // RETIRE can withdraw that writer's ticket.
+           (!cu_exec_session_i || (cu_finish_ok_i[c] && (!tk_cancel[t] || ts_aborted[c]))) &&
+`endif
            !launch_pending_i[c] && w6_idle_i[c] && !w4_old_inflight_i[c] && region_ended_i[c] &&
            !ts_phase_pending[c] && !(ts_phase_in_valid && (int'(ph_sel) == c) && ts_phase_in_ready);
   endfunction
@@ -1516,7 +1531,12 @@ module tile_ctrl_endpoint
 `ifdef CN_CU_EXEC_N1
       cu_final_valid_o[c] = 1'b0;
       cu_final_key_o[c*448+:448] = '0;
+      cu_old_terminal_o[c] = 1'b0;
       if (t >= 0) begin
+        // DRAIN accepted through external TASK_COMPLETION and the ledger's
+        // COMPLETION_ACK reply. A fresh START awaiting its first advance
+        // also has a live terminal-store slot, but owes no old terminal.
+        cu_old_terminal_o[c] = tk_drain_issued[t];
         cu_final_valid_o[c] = tk_state[t]==T_BOUND && ld_closed[c] && !ld_bind_err[c] && !tk_rollback_req[t];
         cu_final_key_o[c*448+:448] = {tk_gen[t],tk_hold_txn[t],ticket_owner(t).task_key.context_handle,
           ticket_owner(t).task_key.task_id,ticket_owner(t).task_key.dispatch_ordinal,
@@ -1528,8 +1548,6 @@ module tile_ctrl_endpoint
                                     tk_state[t] == T_RECLAIMING);
         ctx_accepted_o[c] = (tk_state[t] == T_RUNNING);
         ctx_cancelled_o[c] = ctx_accepted_o[c] && (tk_cancel[t] || ts_aborted[c]);
-        ctx_executable_o[c] = ctx_accepted_o[c] && !tk_cancel[t] && !ts_aborted[c] &&
-                              program_ready_i[c] && fetch_gate_open_i[c] && !ep_issue_frozen;
         place_ctx_generation_o[c*64 +: 64] = tk_gen[t];
         place_arena_generation_o[c*64 +: 64] = tk_arena[t];
         place_reserved_bytes_o[c*64 +: 64] = tk_reserved[t];
@@ -1539,7 +1557,6 @@ module tile_ctrl_endpoint
         ctx_final_committed_o[c] = 1'b0;
         ctx_accepted_o[c] = 1'b0;
         ctx_cancelled_o[c] = 1'b0;
-        ctx_executable_o[c] = 1'b0;
         place_ctx_generation_o[c*64 +: 64] = 64'd0;
         place_arena_generation_o[c*64 +: 64] = 64'd0;
         place_reserved_bytes_o[c*64 +: 64] = 64'd0;
@@ -1555,6 +1572,10 @@ module tile_ctrl_endpoint
     end
   end
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : placement
+    // Launch resolves program_ready from acceptance. Keep the reverse
+    // dependency out of the ticket/owner projection.
+    assign ctx_executable_o[c] = ctx_accepted_o[c] && !ctx_cancelled_o[c] &&
+        program_ready_i[c] && fetch_gate_open_i[c] && !ep_issue_frozen;
     for (genvar b = 0; b < BANKS; b++) begin : bank
       assign place_bank_base_o[(c*BANKS + b)*BYTE_AW +: BYTE_AW] = lg_dbg_cres_start[(c*BANKS + b)*BYTE_AW +: BYTE_AW];
       assign place_bank_bytes_o[(c*BANKS + b)*BYTE_AW +: BYTE_AW] = lg_dbg_cres_size[(c*BANKS + b)*BYTE_AW +: BYTE_AW];

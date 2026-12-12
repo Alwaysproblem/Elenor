@@ -1,0 +1,226 @@
+--- a/hdl/chisel/src/coralnpu/scalar/Lsu.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Lsu.scala
+@@ -39,6 +39,11 @@
+     // C048: owner of the vector/tile beat presented on io.dbus (the super-slot
+     // instruction owns every beat it presents; never inferred from the address).
+     val dbusOwner = Option.when(p.externalScalarLsu)(Output(new OwnerTag(p)))
++    // The Core qualifies cancellation by generation and keeps it asserted
++    // until the old occupant (including this engine) is physically drained.
++    val cuCancel          = p.cuMulti.map(_ => Input(Vec(p.contextCount, Bool())))
++    val cuLsuQuiet        = p.cuMulti.map(_ => Output(Vec(p.contextCount, Bool())))
++    val cuLsuOperandReady = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
+     val flush = new IFlushIO(p)
+     val fault = Valid(new LsuFaultInfo(p))
+ 
+@@ -1859,13 +1864,15 @@
+     val vmeWriteback    = Option.when(p.enableVme)(Decoupled(new Lsu2Vme(p)))
+     val pc              = UInt(p.programCounterBits.W)
+     val owner           = Output(new OwnerTag(p))
++    val cuCancel        = p.cuMulti.map(_ => Input(Bool()))
+     val active          = Bool()
+     val storeComplete   = Bool()
+     val fault           = Output(Valid(new LsuFaultInfo(p)))
+   })
+ 
+   val state    = RegInit(State())
+-  val newFault = io.busResp.valid && io.busResp.bits.fault
++  val cancelled = io.cuCancel.getOrElse(false.B)
++  val newFault = io.busResp.valid && io.busResp.bits.fault && !cancelled
+ 
+   val leadWindow = VectorWindow.mux4(
+     state.cells,
+@@ -1877,9 +1884,11 @@
+   val (tx, starts, moveLeadOH) = state.maybeStart(leadWindow)
+   val txidAllocator            = Module(new IndexAllocatorShifting(p.lsuSlotTxidEntries))
+ 
++  // Stop only NEW offers. The bridge can already own a bank transaction
++  // while ready is low: txPending must still win and complete normally.
+   val txWithTxid = MakeWireBundle[ValidIO[BusReqWithTxid]](
+     Valid(new BusReqWithTxid(p)),
+-    _.valid     -> (tx.valid && txidAllocator.io.alloc.valid),
++    _.valid     -> (tx.valid && txidAllocator.io.alloc.valid && !cancelled),
+     _.bits.txid -> txidAllocator.io.alloc.bits,
+     _.bits.req  -> tx.bits
+   )
+@@ -1943,6 +1952,16 @@
+   val busRespCellIndex = respEntry.cellIndex
+ 
+   val (writebackReq, writebacks) = state.maybeWriteback()
++  // A held return already belongs to the RVV/VME receiver. Keep its cells,
++  // writeback cursor and original parent key until the receiver takes it.
++  // Cancellation isolates subsequent beats locally, not by inventing data
++  // for a mask, index or store operand that will never be dispatched.
++  val heldReturn = p.cuMulti.map { _ =>
++    val rvv = io.vectorWriteback.get
++    val vme = io.vmeWriteback.get
++    RegNext((rvv.valid && !rvv.ready) || (vme.valid && !vme.ready), false.B)
++  }.getOrElse(false.B)
++  val offerReturn = !cancelled || heldReturn
+   io.intWriteback.valid     := writebackReq.integer.valid
+   io.intWriteback.bits.addr := state.rd
+   io.intWriteback.bits.data := writebackReq.integer.bits
+@@ -1953,7 +1972,7 @@
+   }
+ 
+   io.vectorWriteback.foreach { x =>
+-    x.valid := writebackReq.vector.get.valid && !state.vector
++    x.valid := offerReturn && writebackReq.vector.get.valid && !state.vector
+       .map(_.isVme.getOrElse(false.B))
+       .getOrElse(false.B)
+     val faultLimit  = Mux(state.faulted, state.vector.get.faultingCell, busRespCellIndex.get)
+@@ -1967,7 +1986,7 @@
+   }
+ 
+   io.vmeWriteback.foreach { x =>
+-    x.valid     := writebackReq.vector.get.valid && state.vector.get.isVme.get
++    x.valid     := offerReturn && writebackReq.vector.get.valid && state.vector.get.isVme.get
+     x.bits.data := writebackReq.vector.get.bits.data
+     // C043: same native parent-key identity as the vector writeback above.
+     x.bits.txnOwner       := writebackReq.vector.get.bits.txnOwner
+@@ -2003,13 +2022,13 @@
+     ),
+     leadWindow = leadWindow,
+     vectorData = io.vectorData.map { x =>
+-      MakeValid(x.valid, x.bits)
++      MakeValid(if (p.cuMulti.nonEmpty) x.fire else x.valid, x.bits)
+     },
+     vmeData = io.vmeData.map { x =>
+-      MakeValid(x.valid, x.bits)
++      MakeValid(if (p.cuMulti.nonEmpty) x.fire else x.valid, x.bits)
+     }
+   )
+-  io.uop.ready := stateFromAction.isDone
++  io.uop.ready := stateFromAction.isDone && !(cancelled && io.active)
+   state        := Mux(io.uop.fire, stateFromUop, stateFromAction)
+   // Scalar store init on io.uop.fire for cells 0..3 is already folded into the early
+   // holdOrVecData branch inside stateFromAction (before the final Mux1H), and cells >= 4
+@@ -2020,11 +2039,37 @@
+     state.cells(i).data := stateFromAction.cells(i).data
+   }
+ 
+-  io.active := !state.cells.forall { x =>
+-    x.state === LsuCellState.DONE
++  if (p.cuMulti.nonEmpty) {
++    // IndexAllocatorShifting accepts a free exactly while at least one
++    // txid is allocated. This covers the response cycle *after* DBus ready,
++    // including the case where the bridge has already dropped its busy bit.
++    val inFlight = txPending.valid || txidAllocator.io.free.ready || heldReturn
++    io.active := !state.isDone || inFlight
++    when(cancelled && !state.isDone && !inFlight) {
++      // Only local work remains. Invalidate control, not the bus tracker;
++      // the next uop initializes all live cells under its own owner.
++      state.cells.foreach(_.state := LsuCellState.DONE)
++      state.vector.get.writebackActiveCells.valid := false.B
++      state.isDone := true.B
++    }
++    if (p.enableVerification) {
++      val previousOwner = RegNext(state.owner)
++      when(inFlight) {
++        assert(OwnerTag.matchesExact(state.owner, previousOwner),
++          "CU LSU: owner changed with an outstanding request or return")
++      }
++      when(cancelled) {
++        assert(!io.busReq.valid || txPending.valid, "CU LSU: fresh beat after cancellation")
++        assert(!io.storeComplete && !io.fault.valid, "CU LSU: cancelled architectural result")
++      }
++    }
++  } else {
++    io.active := !state.cells.forall { x =>
++      x.state === LsuCellState.DONE
++    }
+   }
+   // storeComplete is raised iff we've completed all cells and writebacks
+-  io.storeComplete := state.write && !state.cells.forall { x =>
++  io.storeComplete := !cancelled && state.write && !state.cells.forall { x =>
+     x.state === LsuCellState.DONE
+   } && stateFromAction.cells.forall { x =>
+     x.state === LsuCellState.DONE
+@@ -2033,15 +2078,15 @@
+   io.owner := state.owner
+ 
+   io.vectorData.map { x =>
+-    x.ready := state.cells.map(_.state === LsuCellState.W_DATA).reduce(_ || _) &&
++    x.ready := !cancelled && state.cells.map(_.state === LsuCellState.W_DATA).reduce(_ || _) &&
+       !state.vector.map(_.isVme.getOrElse(false.B)).getOrElse(false.B)
+   }
+   io.vmeData.map { x =>
+-    x.ready := state.cells.map(_.state === LsuCellState.W_DATA).reduce(_ || _) &&
++    x.ready := !cancelled && state.cells.map(_.state === LsuCellState.W_DATA).reduce(_ || _) &&
+       state.vector.get.isVme.get
+   }
+ 
+-  val isNewFault = io.busResp.valid && io.busResp.bits.fault && !state.faulted
++  val isNewFault = newFault && !state.faulted
+ 
+   val rawFault = MakeWireBundle[ValidIO[FaultInfo]](
+     Valid(new FaultInfo(p)),
+@@ -2085,9 +2130,8 @@
+ 
+ class LsuV3(p: Parameters) extends Lsu(p) {
+   // Reserve station. TODO: consider making a wrapper?
+-  val rs = Module(
+-    new CircularBufferMulti(new LsuUOp(p), p.instructionLanes, math.max(4, p.instructionLanes))
+-  )
++  val rsDepth = math.max(4, p.instructionLanes)
++  val rs = Module(new CircularBufferMulti(new LsuUOp(p), p.instructionLanes, rsDepth))
+ 
+   // Flush state
+   val flushCmd = RegInit(MakeInvalid(new FlushCmd))
+@@ -2121,7 +2165,18 @@
+   // Internals
+   val slot = Module(new LsuSuperSlot(p))
+   slot.io.uop.bits := rs.io.dataOut(0)
+-  rs.io.deqReady   := slot.io.uop.fire
++  // Unissued entries have no bus or return obligations. Pop cancelled
++  // heads independently of slot readiness, never flush a peer's entries.
++  val dropHead = io.cuCancel.map { cancel =>
++    rs.io.nEnqueued =/= 0.U && cancel(rs.io.dataOut(0).owner.ctx_slot)
++  }.getOrElse(false.B)
++  rs.io.deqReady := slot.io.uop.fire || dropHead
++  slot.io.cuCancel.foreach(_ := io.cuCancel.get(slot.io.owner.ctx_slot))
++  io.cuLsuOperandReady.foreach { eligible =>
++    // The RVV operand channel is untagged. Select only the matching RS;
++    // slot ready depends on registered W_DATA cells, not operand valid.
++    eligible := Mux(slot.io.vectorData.get.ready, UIntToOH(slot.io.owner.ctx_slot, p.contextCount), 0.U)
++  }
+   if (p.enableRvv) {
+     slot.io.vectorData.get <> io.rvv2lsu.get(0)
+     io.rvv2lsu.get(1).ready := false.B
+@@ -2185,7 +2240,7 @@
+ 
+   // Block dispatch from rs while faulted or flushing
+   val canDispatch = !isFaulted && !isFlushing && !io.pipelineFlush
+-  slot.io.uop.valid := (rs.io.nEnqueued > 0.U) && !rs.io.flush && canDispatch
++  slot.io.uop.valid := (rs.io.nEnqueued > 0.U) && !dropHead && !rs.io.flush && canDispatch
+ 
+   flushCmd := MuxCase(
+     flushCmd,
+@@ -2272,6 +2327,28 @@
+   io.active := rs.io.nEnqueued > 0.U || !slotsIdle || flushCmd.valid || isFaulted || isFlushing
+   io.storeComplete := MakeValid(slot.io.storeComplete, slot.io.owner)
+ 
++  io.cuLsuQuiet.foreach { quiet =>
++    // Pre-edge obligations, including the entire resident FIFO in dequeue
++    // order. An entry transfers directly from the FIFO to the registered
++    // slot; never infer ownership from the currently selected issue lane.
++    require(rs.io.dataOut.length == rsDepth, "CU LSU: incomplete reservation window")
++    for (c <- 0 until p.contextCount) {
++      val queued = rs.io.dataOut.zipWithIndex.map { case (op, i) =>
++        i.U < rs.io.nEnqueued && op.owner.ctx_slot === c.U
++      }.reduce(_ || _)
++      quiet(c) := !queued && !(slot.io.active && slot.io.owner.ctx_slot === c.U)
++    }
++    if (p.enableVerification) {
++      when(slot.io.busReq.valid || slot.io.busResp.valid ||
++        slot.io.vectorWriteback.get.valid || slot.io.vmeWriteback.get.valid) {
++        assert(!quiet(slot.io.owner.ctx_slot), "CU LSU: quiet with a physical beat")
++      }
++      when(slot.io.uop.fire) {
++        assert(!io.cuCancel.get(slot.io.uop.bits.owner.ctx_slot), "CU LSU: cancelled slot dispatch")
++      }
++    }
++  }
++
+   io.flush.valid  := flushCmd.valid
+   io.flush.pcNext := flushCmd.bits.pcNext
+ 

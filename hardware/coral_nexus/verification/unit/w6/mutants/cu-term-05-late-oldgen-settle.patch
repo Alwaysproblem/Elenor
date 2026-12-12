@@ -1,0 +1,11 @@
+--- a/vme/vme_settle_tracker.sv
++++ b/vme/vme_settle_tracker.sv
+@@ -154,7 +154,7 @@
+ `ifdef CN_CU_MULTI
+       if(|ent_route[c][idx]) return 1'b0;
+ `endif
+-      return (rvv_gen_i[r] == ent_gen[c][idx]) && (ent_tag[c][idx][13 +: 32] == rvv_op_seq_i[r]);
++      return (ent_tag[c][idx][13 +: 32] == rvv_op_seq_i[r]);
+     end
+   endfunction
+   localparam int unsigned ALL_LANES = COMPLETE_LANES + RV_RETIRE_LANES;

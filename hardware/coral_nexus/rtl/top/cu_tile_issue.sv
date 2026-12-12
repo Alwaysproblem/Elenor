@@ -42,16 +42,15 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   output logic comp_valid_o,input logic comp_ready_i,output c033_event_pkg::completion_t comp_o,
   output logic wait_valid_o,output event_key_t wait_key_o,input logic wait_ready_i,wait_reject_i,wait_park_i,wait_dok_i,wait_dfail_i,
   input logic [C-1:0] armed_i,wake_ok_i,wake_fail_i,
-  output logic [C-1:0] outstanding_o,chain_active_o,output logic any_protocol_error_o);
+  output logic [C-1:0] outstanding_o,chain_active_o,mfe_inflight_o,output logic any_protocol_error_o);
   `include "cu_exec_carriers.svh"
-  localparam int ROWS=C*32;
-  localparam word_t PRODUCER=64'h1_0000_0007;
+  localparam int EVENTS=32,ROWS=C*EVENTS;
 `ifdef CN_CU_MULTI
   localparam int CHAINS=4; // {AM bank, logical slot}
 `else
   localparam int CHAINS=2; // one chain per logical slot
 `endif
-  logic [C-1:0] cancelling,phase_failed;
+  logic [C-1:0] cancelling,cancel_seen,phase_failed,transfer_closed,abort_ready;
   wire [11:0] csr=inst_i[31:20];wire [4:0] index=inst_i[19:15];
   wire present=exec_i && valid_i && rst_n && !cancelling[ctx_i];
   wire live=current_i[ctx_i] && issue_gen_i==owner_i[ctx_i].ctx.ctx_generation[15:0];
@@ -77,12 +76,13 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
        a[7]-view.frame_offset<=view.bytes && a[8]<=view.bytes-(a[7]-view.frame_offset);
   logic [C-1:0] move_offer,move_ready,move_fault;
   logic [C-1:0][31:0] ext,loc,bytes;
-  event_key_t comp_key;logic comp_ok;
+  event_key_t comp_key;logic comp_ok,ledger_publish,ledger_success;
+  owner_t publish_owner;
   logic accept,ledger_fault,ledger_wait_ok,ledger_wait_fault,reserve_offer,desc_offer,ordered;
   logic [31:0] tag,local_tag;
   logic local_valid,local_ok;
   logic [C-1:0] active,grant,phase_fire,phase_release,phase_reject,fail_stored;
-  logic [C-1:0][1:0] budget,slot_fire,slot_consume,slot_running,slot_end,slot_stored,settled;
+  logic [C-1:0][1:0] budget,slot_fire,slot_consume,slot_running,slot_end,slot_stored,settled,group_ready;
   logic [C-1:0][1:0][INSTANCES-1:0] mapping,slot_routes;
   logic [C-1:0][CHAINS-1:0][INSTANCES-1:0] routes;
   logic [C-1:0][INSTANCES-1:0] owned;
@@ -186,22 +186,29 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire wait_taken=wait_valid_o && wait_ready_i && !wait_reject_i;
   wire direct=wait_taken && (wait_dok_i || wait_dfail_i);
   for(genvar c=0;c<C;c++) begin : g_ref
-    wire park_done=pending_park[c] && (wake_ok_i[c] || wake_fail_i[c] || !armed_i[c]);
+    // Only a descriptor still in FLIGHT owns a physical transfer. A
+    // pending W6 acknowledgement is not another transfer or an END fence.
+    assign mfe_inflight_o[c]=|m_live[c*EVENTS+:EVENTS];
+    assign transfer_closed[c]=engine_closed_i[c] && end_drain_i[c] && !mfe_inflight_o[c];
+    assign abort_ready[c]=transfer_closed[c] && operands_closed_i[c];
+    wire park_cancel=cancelling[c] && park_key[c].ctx==owner_i[c].ctx;
+    wire park_done=pending_park[c] && (park_cancel || wake_ok_i[c] || wake_fail_i[c] || !armed_i[c]);
     assign release_valid[c]=park_done || (direct && ctx_i==1'(c));
-    assign wait_success[c]=release_valid[c] && ((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]);
+    assign wait_success[c]=release_valid[c] && !cancelling[c] &&
+                           ((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]);
     assign release_key[c]=park_done ? park_key[c] : wait_key_o;
-`ifdef CN_CU_MULTI
-    // The group's failure latch survives a cancel pulse while old work drains.
-    // Never carry a latched cancellation into another owner's ledger.
-    assign cancelling[c]=cancel_i[c] || (phase_failed[c] && grant_owner[c]==owner_i[c]);
-`else
-    assign cancelling[c]=cancel_i[c];
-`endif
+    // A pulse also cancels a move-only owner. Entry changes ownership
+    // only after every old action has drained, including parked references.
+    assign cancelling[c]=cancel_i[c] || (cancel_seen[c] && !entry_i[c]) ||
+                         (phase_failed[c] && grant_owner[c]==owner_i[c]);
     assign live_lease[c]=active[c] && current_i[c] && grant_owner[c]==owner_i[c] && !cancelling[c];
     assign chain_active_o[c]=live_lease[c] && |(started[c] & ~chain_closing[c]);
     always_ff @(posedge clk) begin
-      if(!rst_n || entry_i[c]) begin pending_park[c]<=0;issued[c]<=0;consumed[c]<=0;phases[c]<=0;end
+      if(!rst_n || entry_i[c]) begin
+        pending_park[c]<=0;issued[c]<=0;consumed[c]<=0;phases[c]<=0;cancel_seen[c]<=0;
+      end
       else begin
+        cancel_seen[c]<=cancelling[c] && outstanding_o[c];
         if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=0;end
         if(release_valid[c]) begin pending_park[c]<=0;
           if(wait_success[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
@@ -214,7 +221,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign term_ready_o=!term_local;
   logic [C-1:0] ledger_occupied;
   logic [31:0] depword;assign depword=a[13][31:0];
-  cu_move_ledger #(.CONTEXTS(C),.EVENTS(32),.INSTANCES(INSTANCES)) u_ledger(.clk,.rst_n,.submit_valid_i(cu_submit_valid),
+  cu_move_ledger #(.CONTEXTS(C),.EVENTS(EVENTS),.INSTANCES(INSTANCES)) u_ledger(.clk,.rst_n,.submit_valid_i(cu_submit_valid),
+    // The withdrawal edge is never itself a failure offer. Re-arbitrate
+    // after cancel so a revoked local result cannot pin a ready peer.
+    .local_settled_i(abort_ready & cancel_seen),
     .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancelling),.release_context_i(release_valid),
     .live_owner_i(owner_i),.context_release_key_i(release_key),.reserve_request_o(reserve_offer),
     .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),
@@ -225,13 +235,23 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .desc_valid_o(desc_offer),.accept_o(accept),.txn_o(tag),.alloc_key_o,
     .terminal_i(local_valid || (term_valid_i && term_ready_o)),.terminal_txn_i(term_local ? local_tag : term_i.txn_id),
     .terminal_ok_i(term_local ? local_ok : term_i.final_state==MFE_COMPLETED),.stale_terminal_o(ledger_error),
-    .publish_valid_o(comp_valid_o),.publish_ready_i(comp_ready_i),.publish_key_o(comp_key),.publish_owner_o(),
-    .publish_program_epoch_o(),.publish_frame_gen_o(),.publish_binding_gen_o(),.publish_ok_o(comp_ok),
+    .publish_valid_o(ledger_publish),.publish_ready_i(comp_valid_o && comp_ready_i),.publish_key_o(comp_key),
+    .publish_owner_o(publish_owner),.publish_program_epoch_o(),.publish_frame_gen_o(),.publish_binding_gen_o(),
+    .publish_ok_o(ledger_success),
     .wait_valid_i(waiting && live && !wait_before_end),.w6_wait_accept_i(wait_taken),.wait_owner_i(owner_i[ctx_i]),.wait_event_i(index),
     .wait_fault_o(ledger_wait_fault),.wait_can_issue_o(ledger_wait_ok),.wait_key_o,.cancel_valid_o,.cancel_ready_i(1'b1),
     .cancel_txn_o,.occupied_o(ledger_occupied),.range_live_o(m_live),.range_write_o(m_write),
     .range_backing_o(m_back),.range_start_o(m_first),.range_bytes_o(m_bytes));
-  assign comp_o='{key:comp_key,status:comp_ok?EV_DONE:EV_ERROR,producer_id:PRODUCER,error_code:comp_ok?0:64'(ERR_PROTOCOL)};
+  // The physical result in the ledger is immutable. Cancel revokes an
+  // unacknowledged success offer, not the action: withdraw VALID on that
+  // edge, then offer only failure under the same key. An already stored
+  // terminal is never selected again. Only W6 application retires an offer.
+  wire publish_ctx=comp_key.ctx.ctx_slot[0];
+  wire revoke=ledger_success && cancelling[publish_ctx];
+  assign comp_valid_o=ledger_publish && publish_owner==owner_i[publish_ctx] &&
+                      !(revoke && !cancel_seen[publish_ctx]);
+  assign comp_ok=ledger_success && !revoke;
+  assign comp_o='{key:comp_key,status:comp_ok?EV_DONE:EV_ERROR,producer_id:CU_ACTION_PRODUCER,error_code:comp_ok?0:64'(ERR_PROTOCOL)};
   assign alloc_valid_o=reserve_offer && physical_ready;
   assign alloc_kind_o=is_move ? EV_KIND_TRANSFER_DONE : EV_KIND_REGION_DONE;
   assign wait_valid_o=ledger_wait_ok;
@@ -241,7 +261,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     local_offset:loc[ctx_i],bytes:bytes[ctx_i],ctx_slot:32'(ctx_i),ctx_generation:owner_i[ctx_i].ctx.ctx_generation[31:0],
     arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
   // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.
-  wire end_ready=live && valid_end && engine_closed_i[ctx_i] && end_drain_i[ctx_i] && !local_valid;
+  wire end_ready=live && valid_end && transfer_closed[ctx_i] && !local_valid;
   // W1 reserves the entire Task budget before admission. Thus an inactive
   // owner's legal request always fits, and grant and W6 allocation are atomic.
   // Cancellation uses the same local terminal port as END, one record at a time.
@@ -251,7 +271,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     abort_chain='0;
     for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++) begin
       if(!busy && active[c] && cancelling[c] && grant_owner[c]==owner_i[c] && started[c][s] && !chain_closing[c][s] &&
-         engine_closed_i[c] && end_drain_i[c]) begin
+         abort_ready[c]) begin
         abort_chain[c][s]=1;
         busy=1;
       end
@@ -263,13 +283,12 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign budget[c]=2'(task_pairs_i[c]);
     assign phase_fire[c]=selected && control_fire && phase_req;
     assign phase_ack[c]=terminal && comp_key==phase_keys[c];
-`ifdef CN_CU_MULTI
-    assign fail_stored[c]=active[c] && cancelling[c] && (phase_stored[c] || phase_ack[c]) &&
+    // The phase's own W6 record can trail a chain (e.g. a dependent
+    // producer). Track the last durable edge, not the order of the offers.
+    wire phase_durable=phase_stored[c] || phase_ack[c];
+    assign group_ready[c]=settled[c] & {2{phase_durable}};
+    assign fail_stored[c]=active[c] && cancelling[c] && abort_ready[c] && phase_durable &&
                           !(|(started[c] & ~(chain_published[c] | terminal_ack[c])));
-`else
-    assign fail_stored[c]=active[c] && cancel_i[c] && phase_stored[c] &&
-                          ((chain_published[c] & started[c])==started[c]);
-`endif
     for(genvar s=0;s<CHAINS;s++) begin : g_chain
 `ifdef CN_CU_MULTI
       // The group owns the instance mapping. Keep each bank's observation
@@ -308,7 +327,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .clk,.rst_n,.live_i(current_i),.cancel_i,.request_i(phase_fire),.producers_ready_i({C{producers_ready}}),
     .fail_stored_i(fail_stored),.owner_i,.request_owner_i(owner_i),.completion_owner_i(owner_i),
     .pairs_i(budget),.demand_i({C{a[9][1:0]}}),.phase_i({C{64'(tag)+64'd1}}),.completion_phase_i(grant_id),
-    .available_i('1),.chain_i(slot_fire),.end_i(slot_end),.stored_i(slot_stored),.settled_i(settled),
+    .available_i(~(owned[0] | owned[1])),.chain_i(slot_fire),.end_i(slot_end),.stored_i(slot_stored),.settled_i(group_ready),
     .grant_o(grant),.park_o(),.wake_o(),.reject_o(phase_reject),.release_o(phase_release),.stale_o(),
     .consume_o(slot_consume),.active_o(active),.waiting_o(),.failed_o(phase_failed),.instances_o(owned),.mapping_o(mapping),
     .route_o(slot_routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner));

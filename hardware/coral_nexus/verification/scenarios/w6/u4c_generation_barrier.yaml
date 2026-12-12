@@ -1,0 +1,15 @@
+# Corrupt only the submitted generation for the A2 refill, not its sealed policy.
+case: U4-c
+inject:
+  plan: hardware/coral_nexus/verification/scenarios/cu_pipeline3_onetile.yaml
+  plan_sha256: 5da2043f5505c5bf204aac7fdbf1e89bd9d099c3d6c20cb657e5636178af7640
+  package_root: out/coral_nexus/T010/packages
+  release_sha256: 655017aac821cb042ec014c51e1f61e0645c2b76ff2861337e4ddb909092f639
+  oracle_sha256: eee24219b71a3b0d8526c70ae8df886a259db06cba36fa8b87d04582be05037f
+  mode: ctx0
+  trigger: stale_a2
+  ctx: 0
+  hold_cycles: 4
+expect:
+  native: { terminals: 1, late_drops: 0, fault_reports: 1 }
+  unit: { failed_chains: 1, late_drops: 0 }

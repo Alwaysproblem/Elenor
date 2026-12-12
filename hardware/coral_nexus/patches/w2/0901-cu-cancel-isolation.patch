@@ -1,0 +1,571 @@
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -1189,6 +1189,7 @@
+ 
+ chisel_test(
+     name = "w2_06_cu_exec_carrier_spec",
++    size = "large",
+     srcs = ["verification/w2/W2_06_cu_exec_carrier_spec.scala"],
+     deps = [":coralnpu", ":coralnpu_base", ":coralnpu_float", ":coralnpu_scalar", ":coralnpu_rvv", "//hdl/chisel/src/common:testing"],
+ )
+--- a/hdl/chisel/src/coralnpu/RetirementBuffer.scala
++++ b/hdl/chisel/src/coralnpu/RetirementBuffer.scala
+@@ -22,6 +22,7 @@
+ class RetirementBufferIO(p: Parameters) extends Bundle {
+   val ctxGeneration   = Input(UInt(p.ctxGenerationBits.W))
+   val ctxCancelled    = Input(Bool())
++  val cuIsolate       = p.cuMulti.map(_ => Input(Bool()))
+   val dispatchOpSeq   = Input(Vec(p.instructionLanes, UInt(p.ownerOpSeqBits.W)))
+   val inst            = Input(Vec(p.instructionLanes, Decoupled(new FetchInstruction(p))))
+   val targets         = Input(Vec(p.instructionLanes, UInt(p.programCounterBits.W)))
+@@ -150,6 +151,7 @@
+     )
+   )
+   io.empty := instBuffer.io.nEnqueued === 0.U
++  val cuCancelled = if (p.cuMulti.nonEmpty) io.ctxCancelled else false.B
+   // Check that we see no instructions fire after the first non-fire.
+   val instFires  = io.inst.map(_.fire)
+   val seenFalseV = (instFires.scanLeft(false.B) { (acc, curr) => acc || !curr }).drop(1)
+@@ -157,7 +159,7 @@
+     !(seenFalseV.zip(instFires).map({ case (seenFalse, fire) => seenFalse && fire }).reduce(_ | _))
+   )
+ 
+-  val decodeFaultValid = (io.fault.valid && io.fault.bits.decode)
++  val decodeFaultValid = io.fault.valid && io.fault.bits.decode && !cuCancelled
+   // Valid decode fault, no fire: non-decode faults (load/store/fetch) are handled separately
+   val noFire0Fault = (decodeFaultValid && !io
+     .inst(0)
+@@ -800,7 +802,10 @@
+       resultUpdate(i).bits.cfDone && cfgReady
+   }
+ 
+-  val deqReady = {
++  // Canceled native parents can lose their result altogether. Keep the real
++  // readiness scan (including config parking) intact, but publish nothing from
++  // this partition, even when an old result arrives in the cancellation beat.
++  val deqReady = Mux(cuCancelled, 0.U, {
+     val blockRetire = VecInit
+       .tabulate(p.retirementLanes) { i =>
+         if (i == 0) {
+@@ -811,12 +816,12 @@
+       }
+       .asUInt
+     Ctz(blockRetire)
+-  }
++  })
+ 
+   instBuffer.io.deqReady := deqReady
+   io.deqReadyOut         := deqReady
+ 
+-  val trapRetired = {
++  val trapRetired = !cuCancelled && {
+     // Prefix eligibility is shared with dequeue, including config readiness.
+     val laneCanTrap = entryCanRetire.take(p.retirementLanes).scanLeft(true.B)(_ && _).drop(1)
+     VecInit
+@@ -826,15 +831,18 @@
+       .reduce(_ || _)
+   }
+ 
+-  instBuffer.io.flush := trapRetired
+-  when(trapRetired) {
++  // A confirmed cancellation invalidates the same local storage as a trap,
++  // without signaling a trap, advancing generation, or dequeuing an instruction.
++  val flushPartition = trapRetired || (cuCancelled && io.cuIsolate.getOrElse(false.B))
++  instBuffer.io.flush := flushPartition
++  when(flushPartition) {
+     regAfterFlush := true.B
+   }.elsewhen(hasFire) {
+     regAfterFlush := false.B
+   }
+ 
+-  accEnqPtr := Mux(trapRetired, 0.U, accEnqPtr + instBuffer.io.enqValid)
+-  accDeqPtr := Mux(trapRetired, 0.U, accDeqPtr + deqReady)
++  accEnqPtr := Mux(flushPartition, 0.U, accEnqPtr + instBuffer.io.enqValid)
++  accDeqPtr := Mux(flushPartition, 0.U, accDeqPtr + deqReady)
+   for (x <- 0 until bufferSize) {
+     val isRetiringSlot = (0 until p.retirementLanes)
+       .map { k =>
+@@ -842,7 +850,7 @@
+         (k.U < deqReady) && (x.U === dIdx)
+       }
+       .reduce(_ || _)
+-    when(trapRetired || isRetiringSlot) {
++    when(flushPartition || isRetiringSlot) {
+       slotGen(x) := slotGen(x) + 1.U
+     }
+   }
+@@ -939,7 +947,7 @@
+     }
+     // Slot lifecycle clears — placed AFTER the park writes above so last-connect-wins
+     // never resurrects an entry that is simultaneously leaving the buffer:
+-    //   trapRetired flushes the WHOLE partition (all parked deltas of this Context die);
++    //   trap or confirmed isolation flushes all parked deltas of this Context;
+     //   re-allocation of a physical slot clears any residue of its previous occupant.
+     val isEnqueuingSlot = (0 until p.instructionLanes)
+       .map { k =>
+@@ -947,7 +955,7 @@
+         (k.U < instBuffer.io.enqValid) && (x.U === slotIdx)
+       }
+       .reduce(_ || _)
+-    when(trapRetired || isEnqueuingSlot) {
++    when(flushPartition || isEnqueuingSlot) {
+       parked(x) := 0.U.asTypeOf(new ParkedEntry)
+     }
+   }
+@@ -1039,25 +1047,25 @@
+           .reduce(_ || _)
+         if (!mini) {
+           vectorWriteAccumulator.get(x) := Mux(
+-            trapRetired || isEnqueuing,
++            flushPartition || isEnqueuing,
+             0.U.asTypeOf(vectorWriteAccumulator.get(0)),
+             vectorAccumulatorNext.get(x)
+           )
+         }
+         if (p.enableVme) {
+           mtypeAccValid.get(x) := Mux(
+-            trapRetired || isEnqueuing,
++            flushPartition || isEnqueuing,
+             false.B,
+             mtypeWbDone.get(x)
+           )
+           if (!mini && p.enableVerification) {
+             mtypeAccumulator.get(x) := Mux(
+-              trapRetired || isEnqueuing,
++              flushPartition || isEnqueuing,
+               0.U,
+               debugMtypeData.get(x)
+             )
+             tileWriteAccumulator.get(x) := Mux(
+-              trapRetired || isEnqueuing,
++              flushPartition || isEnqueuing,
+               0.U.asTypeOf(tileWriteAccumulator.get(0)),
+               tileAccumulatorNext.get(x)
+             )
+@@ -1112,7 +1120,7 @@
+         (k.U < instBuffer.io.enqValid) && (slot.U === slotIdx)
+       }
+       .reduce(_ || _)
+-    when(trapRetired || isEnqueuingCfg) {
++    when(flushPartition || isEnqueuingCfg) {
+       parkedCfg(slot) := 0.U.asTypeOf(new ParkedConfigIO(p))
+     }
+   }
+@@ -1155,7 +1163,7 @@
+   }
+ 
+   resultBuffer := Mux(
+-    trapRetired,
++    flushPartition,
+     VecInit(Seq.fill(bufferSize)(MakeInvalid(new InstructionUpdate))),
+     ShiftVectorRight(resultUpdate, deqReady)
+   )
+@@ -1172,9 +1180,29 @@
+     ).asUInt
+   )
+   io.nRetired    := deqReady_reg - retiredEcalls
+-  io.trapPending := RegNext(hasTrap && !trapRetired, false.B)
++  io.trapPending := RegNext(hasTrap && !flushPartition, false.B) && !cuCancelled
+   io.trapRetired := trapRetired
+ 
++  if (p.cuMulti.nonEmpty && p.enableVerification) {
++    when(cuCancelled) {
++      assert(!hasFire && !deqReady.orR && !trapRetired && !io.retiredConfig.valid &&
++        !io.retiredDelta.map(_.valid).reduce(_ || _) && !io.clearVstart.get,
++        "CU cancel must not consume, retire or commit from this partition")
++    }
++    when(io.cuIsolate.get) {
++      assert(cuCancelled && !instBuffer.io.enqValid.orR)
++      for (i <- 0 until bufferSize) {
++        when(i.U < instBuffer.io.nEnqueued) {
++          assert(OwnerTag.sameContext(instBuffer.io.dataOut(i).owner, ctxSlotU, io.ctxGeneration))
++        }
++      }
++    }
++    when(RegNext(io.cuIsolate.get, false.B)) {
++      assert(io.empty && !io.liveMask.orR && !io.parkedFlagsPresent &&
++        !parkedCfg.map(_.valid).reduce(_ || _), "CU isolation left a live ROB obligation")
++    }
++  }
++
+   io.debug.foreach { debug =>
+     for (i <- 0 until p.retirementLanes) {
+       val valid = (i.U < instBuffer.io.deqReady)
+--- a/hdl/chisel/src/coralnpu/scalar/Regfile.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Regfile.scala
+@@ -83,6 +83,7 @@
+     val writeMask =
+       Vec(p.instructionLanes + extraWritePorts, new Bundle { val valid = Input(Bool()) })
+     val pipelineFlush = Input(Bool())
++    val cuDiscard = p.cuMulti.map(_ => Input(UInt(p.scalarRegCount.W)))
+     val scoreboard    = new Bundle {
+       val regd = Output(UInt(p.scalarRegCount.W))
+       val comb = Output(UInt(p.scalarRegCount.W))
+@@ -132,6 +133,15 @@
+       0.U(1.W)
+     )
+   }
++  // Isolation is neither writeback nor forwarding. Only remove confirmed orphan
++  // reservations, including ones that a prior trap moved to the flushed set.
++  io.cuDiscard.foreach { mask =>
++    when(mask.orR) {
++      assert(!scoreboard_set.orR && (mask & ~(scoreboard | flushed_scoreboard)) === 0.U)
++      scoreboard := scoreboard & ~(scoreboard_clr | mask)
++      flushed_scoreboard := flushed_scoreboard & ~(scoreboard_clr | mask)
++    }
++  }
+ 
+   io.scoreboard.regd := scoreboard
+   io.scoreboard.comb := scoreboard & ~scoreboard_clr
+--- a/hdl/chisel/src/coralnpu/scalar/FRegfile.scala
++++ b/hdl/chisel/src/coralnpu/scalar/FRegfile.scala
+@@ -25,6 +25,8 @@
+     val dm_write_valid = Input(Bool())
+ 
+     val pipelineFlush  = Input(Bool())
++    val cuCancel  = p.cuMulti.map(_ => Input(Bool()))
++    val cuDiscard = p.cuMulti.map(_ => Input(UInt(p.floatRegCount.W)))
+     val scoreboard_set = Input(UInt(p.floatRegCount.W))
+     val scoreboard     = Output(UInt(p.floatRegCount.W))
+     val outstanding    = Output(UInt(p.floatRegCount.W))
+@@ -50,6 +52,14 @@
+     scoreboard         := (scoreboard & ~scoreboard_clr) | io.scoreboard_set
+     flushed_scoreboard := flushed_scoreboard & ~scoreboard_clr
+   }
++  io.cuDiscard.foreach { mask =>
++    when(mask.orR) {
++      assert(io.cuCancel.get && !io.scoreboard_set.orR &&
++        (mask & ~(scoreboard | flushed_scoreboard)) === 0.U)
++      scoreboard := scoreboard & ~(scoreboard_clr | mask)
++      flushed_scoreboard := flushed_scoreboard & ~(scoreboard_clr | mask)
++    }
++  }
+   io.scoreboard := scoreboard
+   io.outstanding := scoreboard | flushed_scoreboard
+ 
+@@ -65,7 +75,7 @@
+     val valid = io.write_ports.map(x => x.valid & x.addr === i.U)
+     val data  = PriorityMux(valid, io.write_ports.map(_.data))
+     register_write_error(i) := PopCount(valid) > 1.U
+-    when(valid.reduce(_ | _)) {
++    when(valid.reduce(_ | _) && !io.cuCancel.getOrElse(false.B)) {
+       fregfile(i) := data
+     }
+   }
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -106,6 +106,10 @@
+   val parked = Wire(Vec(p.contextCount, Bool()))
+   val parkHold = Wire(Vec(p.contextCount, Bool()))
+   val cancelVec = Wire(Vec(p.contextCount, Bool()))
++  private val cuIsolate = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
++  private val cuVectorTail = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
++  private def cuCancelled(slot: UInt): Bool =
++    if (p.cuMulti.nonEmpty) cancelVec(slot) else false.B
+   val staleControls = Wire(Vec(p.contextCount, UInt(2.W)))
+   val staleControlCount = RegInit(VecInit.fill(p.contextCount)(0.U(16.W)))
+   val failStop = RegInit(false.B)
+@@ -136,7 +140,8 @@
+   for (c <- 0 until p.contextCount) {
+     val cancelMatches = io.ctx.cancelGen(c) === perCtxGenWire(c)
+     val parkMatches = io.ctx.parkGen(c) === perCtxGenWire(c)
+-    cancelLive(c) := io.ctx.cancelValid(c) && cancelMatches
++    val cancelRequest = io.ctx.cancelValid(c) || io.ctx.cuCancel.map(_(c)).getOrElse(false.B)
++    cancelLive(c) := cancelRequest && cancelMatches
+     // Park holds stop NEW issue only (never accepted work); `parked` keeps the
+     // C027 projection semantics (includes the W6/W3 waitBusy/regionBusy holds) and adds
+     // the two C040b helper holds: an accepted WAIT park and an accepted TASK_RET stop.
+@@ -172,6 +177,7 @@
+   regfile.io.perCtxGen   := perCtxGenWire
+   regfile.io.perCtxReset := safeAdvance
+   regfile.io.perCtxFlush := rob_io.perCtxTrapRetired
++  regfile.io.cuCancel.foreach(_ := cancelVec)
+ 
+   // ---- C040b helper bookkeeping (state declared above, ahead of the Context projections) --
+   val helperReq = dispatch.io.nexusHelper.req
+@@ -300,6 +306,7 @@
+   rob_io.perCtxGen       := perCtxGenWire
+   rob_io.perCtxReset     := safeAdvance
+   rob_io.perCtxCancelled := cancelVec
++  rob_io.cuIsolate.foreach(_ := cuIsolate.get)
+   rob_io.dispatchOpSeq   := laneOpSeq
+   rob_io.inst            := dispatch.io.inst
+   rob_io.jump            := dispatch.io.jump
+@@ -363,6 +370,16 @@
+       VecInit(io.rvvcore.get.rd_rob2rt_o.map(_.valid))
+     )
+     rvvRdPipedBits := io.rvvcore.get.rd_rob2rt_o
++    // The W3 empty projection stops at the shim; its final return may still
++    // occupy this W2 register. Use the return tag, never the selected Context.
++    cuVectorTail.foreach { tail =>
++      for (c <- 0 until p.contextCount) {
++        tail(c) := (0 until p.rvvRetireLanes).map { i =>
++          val key = NativeRobIdentity.unpack(p)(rvvRdPipedBits(i).rob_tag)
++          rvvRdPipedValid(i) && OwnerTag.sameContext(key.owner, c.U, perCtxGenWire(c))
++        }.reduce(_ || _)
++      }
++    }
+     (0 until p.rvvRetireLanes).foreach(i => {
+       val rawTag = rvvRdPipedBits(i).rob_tag
+       val identity = NativeRobIdentity.unpack(p)(rawTag)
+@@ -403,8 +420,10 @@
+         }
+       }
+       dispatch.io.mstatusMs.get := csr.io.mstatus_ms.get
+-      val vmeEventValid = !(rob_io.trapRetired || rvvFlushReg.get || io.rvvcore.get.trap.valid)
+-      csr.io.vmeOwner.get := RegNext(laneOwners(0), OwnerTag.zero(p))
++      val vmeOwner = RegNext(laneOwners(0), OwnerTag.zero(p))
++      val vmeEventValid = !(rob_io.trapRetired || rvvFlushReg.get || io.rvvcore.get.trap.valid ||
++        cuCancelled(vmeOwner.ctx_slot))
++      csr.io.vmeOwner.get := vmeOwner
+       csr.io.vme_discard.get  := RegNext(dispatch.io.vmeDiscard.get, false.B) && vmeEventValid
+       csr.io.vme_ms_dirty.get := RegNext(dispatch.io.vmeMsDirty.get, false.B) && vmeEventValid
+       csr.io.vme_vs_dirty.get := RegNext(dispatch.io.vmeVsDirty.get, false.B) && vmeEventValid
+@@ -475,6 +494,9 @@
+         dbgRedirect             -> csr.io.dm.debug_pc
+       )
+     )
++    if (p.cuMulti.nonEmpty) {
++      when(cancelVec(c)) { redirectWire(c).valid := false.B }
++    }
+   }
+   fetch.io.redirect := redirectWire
+   // The per-Context redirect always accepts in its beat (the mux drops the owner's
+@@ -551,6 +573,12 @@
+     val pending = io.ctx.cuPending.get
+     val flight = Module(new CuParentFlight(p))
+     io.ctx.connectCu(rvv)
++    rvv.cuCancel.get := cancelVec.asUInt
++    lsu.io.cuCancel.get := cancelVec
++    rvv.cuLsuQuiet.get := lsu.io.cuLsuQuiet.get.asUInt
++    rvv.cuLsuOperandReady.get := lsu.io.cuLsuOperandReady.get.asUInt
++    io.ctx.cuLsuQuiet.get := lsu.io.cuLsuQuiet.get.asUInt
++    io.ctx.cuScalarIsolate.get := cuIsolate.get.asUInt
+     io.ctx.cuSelectPc.get := dispatch.io.inst(0).bits.addr
+     scheduler.io.cuPending.get := pending
+     dispatch.io.cuPending.get := pending(activeCtx)
+@@ -567,10 +595,9 @@
+         rvv.vmeE2AcceptCtx.get(i) === NativeRobIdentity.unpack(p)(tag).ctx_slot
+     }
+     for (c <- 0 until p.contextCount) {
+-      val cancel = cancelVec(c) || io.ctx.cuCancel.get(c)
+-      flight.io.clear(c) := cancel || safeAdvance(c) || rob_io.perCtxTrapRetired(c) ||
++      flight.io.clear(c) := cancelVec(c) || safeAdvance(c) || rob_io.perCtxTrapRetired(c) ||
+         redirectWire(c).valid
+-      scheduler.io.parked(c) := parkHold(c) || flight.io.hold(c) || io.ctx.cuCancel.get(c)
++      scheduler.io.parked(c) := parkHold(c) || flight.io.hold(c) || cancelVec(c)
+     }
+     if (p.enableVerification) {
+       val issued = dispatch.io.inst.map(_.fire)
+@@ -722,11 +749,16 @@
+     fault_manager.io.in.jal(i).target  := dispatch.io.bruTarget(i)
+   }
+   fault_manager.io.in.memory_fault := lsu.io.fault
++  if (p.cuMulti.nonEmpty) {
++    fault_manager.io.in.memory_fault.valid := lsu.io.fault.valid &&
++      !cuCancelled(lsu.io.fault.bits.owner.ctx_slot)
++  }
+   if (p.enableRvv) {
+     val trapKey = NativeRobIdentity.unpack(p)(io.rvvcore.get.trap.bits.rob_tag)
+     val trapGood = nativeLive(io.rvvcore.get.trap.bits.rob_tag)
+     rejectNative(io.rvvcore.get.trap.bits.rob_tag, io.rvvcore.get.trap.valid, trapGood)
+-    fault_manager.io.in.rvv_fault.get.valid := io.rvvcore.get.trap.valid && trapGood
++    fault_manager.io.in.rvv_fault.get.valid := io.rvvcore.get.trap.valid && trapGood &&
++      !cuCancelled(trapKey.ctx_slot)
+     fault_manager.io.in.rvv_fault.get.bits.mepc   := io.rvvcore.get.trap.bits.pc
+     fault_manager.io.in.rvv_fault.get.bits.mcause := 2.U(32.W)
+     fault_manager.io.in.rvv_fault.get.bits.mtval  :=
+@@ -774,7 +806,11 @@
+   csr.io.perCtxNRetired := rob_io.perCtxNRetired
+   // A trap flush of any Context kills that Context's parked/pending writers: CtxCsr
+   // drops the frm shadow and the ROB partitions clear their parked arrays.
+-  csr.io.perCtxTrapRetired := rob_io.perCtxTrapRetired
++  // CtxCsr consumes this local flush solely for its unretired frm shadow.
++  // Isolation never asserts an architectural trap or creates a retirement.
++  csr.io.perCtxTrapRetired := VecInit((0 until p.contextCount).map { c =>
++    rob_io.perCtxTrapRetired(c) || cuIsolate.map(_(c)).getOrElse(false.B)
++  })
+   // Retire-point config commit pulses (vset/mset writers and C-class CSR writes):
+   // CtxCsr latches the architectural per-Context config values at these beats.
+   csr.io.perCtxRetiredConfig := rob_io.perCtxRetiredConfig
+@@ -894,7 +930,7 @@
+       t.io.scalarRspBits(c) := io.scalarMemory.get.rsp(c).bits
+       t.io.retire(c) := rob_io.perCtxRetiredOwner(c)
+       t.io.trapRetired(c) := rob_io.perCtxTrapRetired(c)
+-      t.io.cancelled(c) := cancelVec(c)
++      t.io.cancelled(c) := cuIsolate.map(_(c)).getOrElse(cancelVec(c))
+       t.io.safeAdvance(c) := safeAdvance(c)
+     }
+     t.io.storeComplete := io.scalarStoreComplete.get
+@@ -1030,6 +1066,7 @@
+     fRegfile.get.io.perCtxGen   := perCtxGenWire
+     fRegfile.get.io.perCtxReset := safeAdvance
+     fRegfile.get.io.perCtxFlush := rob_io.perCtxTrapRetired
++    fRegfile.get.io.cuCancel.foreach(_ := cancelVec)
+     lsu.io.busPort_flt.get      := fRegfile.get.io.busPort
+     fRegfile.get.io.busPortAddr := dispatch.io.fbusPortAddr.get
+     fRegfile.get.io.scoreboard_set :=
+@@ -1166,7 +1203,9 @@
+       rob_io.writeDataFloat.get(i).bits.data  := fRegfile.get.io.write_ports(i).data.asWord
+       rob_io.writeDataFloat.get(i).bits.owner := fRegfile.get.io.write_ports(i).owner
+     })
+-    csr.io.float_dirty.get := fRegfile.get.io.write_ports.map(_.valid).reduce(_ || _)
++    csr.io.float_dirty.get := fRegfile.get.io.write_ports.map { w =>
++      w.valid && !cuCancelled(w.owner.ctx_slot)
++    }.reduce(_ || _)
+   }
+ 
+   def wrapOwnedDecoupled(
+@@ -1284,7 +1323,9 @@
+     io.rvvcore.get.ctxSelect := activeCtx
+     io.rvvcore.get.ctxReset := safeAdvance
+     io.rvvcore.get.ctxGeneration := perCtxGenWire
+-    io.rvvcore.get.nativeControlAccept := nativeLive(io.rvvcore.get.nativeControl.bits)
++    val controlTag = io.rvvcore.get.nativeControl.bits
++    io.rvvcore.get.nativeControlAccept := nativeLive(controlTag) &&
++      !cuCancelled(NativeRobIdentity.unpack(p)(controlTag).ctx_slot)
+     val tagWidth = math.max(1, log2Ceil(p.retirementBufferSize))
+     for (i <- 0 until p.instructionLanes) {
+       val prevFires = PopCount((0 until i).map(j => dispatch.io.inst(j).fire))
+@@ -1332,13 +1373,20 @@
+     // separate from a simultaneous CSR write by another Context.
+     val faultVstart = fault_manager.io.out.bits.vstart.get
+     val faultVstartValid = fault_manager.io.out.valid && faultVstart.valid
+-    io.rvvcore.get.csr.faultVstart.valid := RegNext(faultVstartValid, false.B)
++    val faultOwner = RegEnable(fault_manager.io.out.bits.owner, OwnerTag.zero(p), faultVstartValid)
++    io.rvvcore.get.csr.faultVstart.valid := RegNext(faultVstartValid, false.B) &&
++      !cuCancelled(faultOwner.ctx_slot)
+     io.rvvcore.get.csr.faultVstart.bits := RegEnable(faultVstart.bits, 0.U, faultVstartValid)
+-    io.rvvcore.get.csr.faultOwner :=
+-      RegEnable(fault_manager.io.out.bits.owner, OwnerTag.zero(p), faultVstartValid)
++    io.rvvcore.get.csr.faultOwner := faultOwner
+     io.rvvcore.get.csr.vstart_write := csr.io.rvv.get.vstart_write
+     io.rvvcore.get.csr.writeOwner := csr.io.rvv.get.writeOwner
+     io.rvvcore.get.csr.vxrm_write <> csr.io.rvv.get.vxrm_write
++    if (p.cuMulti.nonEmpty) {
++      when(cuCancelled(csr.io.rvv.get.writeOwner.ctx_slot)) {
++        io.rvvcore.get.csr.vstart_write.valid := false.B
++        io.rvvcore.get.csr.vxrm_write.valid := false.B
++      }
++    }
+     for (i <- 0 until p.nativeFlagLanes) {
+       rob_io.flagsDelta(1 + i) := io.rvvcore.get.nativeFlags(i)
+     }
+@@ -1363,7 +1411,7 @@
+         record.valid && identity.ctx_slot === c.U &&
+           identity.ctx_generation === perCtxGenWire(c)
+       }
+-      csr.io.perCtxRvvDirty.get(c) := dirty.reduce(_ || _)
++      csr.io.perCtxRvvDirty.get(c) := dirty.reduce(_ || _) && !cuCancelled(c.U)
+     }
+   }
+   val floatIdleC = if (p.enableFloat) fRegfile.get.io.perCtxScoreboard
+@@ -1373,7 +1421,7 @@
+   // here. The fetch-fault qualification is per Context: only the faulting Context's
+   // scoreboard, frontend buffer and redirect state participate.
+   val fetchFaultCands = VecInit((0 until p.contextCount).map { c =>
+-    fetch.io.fault(c).valid &&
++    fetch.io.fault(c).valid && !cuCancelled(c.U) &&
+       !branchTakenOfCtx(c) &&                   // Branches and jumps
+       (regfile.io.perCtxScoreboardRegd(c) === 0.U) && // Pending scalar operation
+       (floatIdleC(c) === 0.U) &&                // Pending float operation
+@@ -1430,6 +1478,63 @@
+   when(fault_manager.io.out.valid && faultOwnerLive) {
+     failStop := true.B // recovery is Group reset, never another Context's admission
+   }
++
++  // A canceled load or native GPR/FPR producer can be physically isolated
++  // without ever returning data. Remember the producer CLASS of the latest
++  // reservation, not a second scoreboard. A later scalar mark to the same
++  // register (including same-beat forwarding) replaces this classification.
++  // Intersect only with the bank's own real outstanding bits, including traps.
++  private val cuScalarQuiet = p.cuMulti.map { _ =>
++    val transport = (0 until p.instructionLanes).map(i =>
++      dispatch.io.lsu(i).fire || io.rvvcore.get.inst(i).fire)
++    def classify(marks: Seq[RegfileWriteAddrIO], width: Int): Vec[UInt] = {
++      val classes = RegInit(VecInit.fill(p.contextCount)(0.U(width.W)))
++      val masks = marks.map(m => MuxOR(m.valid, UIntToOH(m.addr, width)))
++      val marked = masks.reduce(_ | _)
++      val external = masks.zipWithIndex.map { case (mask, i) => MuxOR(transport(i), mask) }
++      when(marked.orR) {
++        classes(activeCtx) := (classes(activeCtx) & ~marked) | external.reduce(_ | _)
++      }
++      classes
++    }
++    val gpr = classify(dispatch.io.rdMark.toSeq, p.scalarRegCount)
++    val fpr = dispatch.io.rdMark_flt.map(m => classify(Seq(m), p.floatRegCount))
++
++    // x0 has no scoreboard bit. Count queued arithmetic through its actual
++    // return handshake too: a losing shared-port offer is still outstanding.
++    val launched = PopCount(mlu.io.req.map(_.fire) ++ Seq(dvu.io.req.fire) ++
++      floatCore.toSeq.map(_.io.inst.fire))
++    VecInit((0 until p.contextCount).map { c =>
++      def mine(owner: OwnerTag): Bool = OwnerTag.sameContext(owner, c.U, perCtxGenWire(c))
++      val returns = Seq(mlu.io.rd.fire && mine(mlu.io.rdOwner),
++        dvu.io.rd.fire && mine(dvu.io.rdOwner)) ++ floatCore.toSeq.flatMap { fp =>
++        Seq(fp.io.write_ports(0).valid && mine(fp.io.writeOwner(0)),
++          fp.io.scalar_rd.fire && mine(fp.io.scalarRdOwner))
++      }
++      val pending = RegInit(0.U(log2Ceil(p.retirementBufferSize + 1).W))
++      val done = PopCount(returns)
++      val next = (pending +& Mux(activeCtx === c.U, launched, 0.U)) - done
++      assert(done <= pending && next <= p.retirementBufferSize.U,
++        "CU queued arithmetic owner accounting violated")
++      pending := next
++
++      // Include the registered scalar return/fault tail. Observe the owning
++      // C031 channel: a canceled response need not generate storeComplete.
++      val boundary = RegNext(
++        (activeCtx === c.U && dispatch.io.inst.map(_.fire).reduce(_ || _)) ||
++        io.scalarMemory.get.rsp(c).fire ||
++        (fault_manager.io.out.valid && mine(fault_manager.io.out.bits.owner)), false.B)
++      val gBusy = regfile.io.perCtxOutstanding(c)
++      val isolate = cuIsolate.get(c)
++      regfile.io.cuDiscard.get(c) := MuxOR(isolate, gBusy & gpr(c))
++      val fBusy = fRegfile.map { rf =>
++        val busy = rf.io.perCtxOutstanding(c)
++        rf.io.cuDiscard.get(c) := MuxOR(isolate, busy & fpr.get(c))
++        (busy & ~fpr.get(c)).orR
++      }.getOrElse(false.B)
++      !boundary && !pending.orR && !(gBusy & ~gpr(c)).orR && !fBusy
++    })
++  }
+   for (c <- 0 until p.contextCount) {
+     val rfDrained = regfile.io.perCtxOutstanding(c) === 0.U &&
+       fRegfile.map(_.io.perCtxOutstanding(c) === 0.U).getOrElse(true.B)
+@@ -1441,9 +1546,34 @@
+     // they are discardable at reuse (cancel/start drop them by epoch).
+     val fetchDrained = fetch.io.outstanding(c) === 0.U &&
+       !(fetch.io.request.valid && fetch.io.request.bits.key.ctx_slot === c.U)
+-    val drained = rob_io.perCtxEmpty(c) && rfDrained && fetchDrained &&
++    val servicesDrained = fetchDrained &&
+       !io.ctx.pendingLaunch(c) && !ctxWaitBusy(c) && !io.ctx.regionBusy(c) &&
+       lsuRecordsDrained(c)
++    val cancelClosed = cuIsolate.map { pulses =>
++      val physical = io.rvvcore.get.cuVectorQuiet.get(c) && lsu.io.cuLsuQuiet.get(c) &&
++        !cuVectorTail.get(c) && cuScalarQuiet.get(c)
++      val rangesLive = cuEarlyTracker.map { t =>
++        t.io.groups(2 * c).live || t.io.groups(2 * c + 1).live
++      }.getOrElse(false.B)
++      val shadow = csr.io.perCtxFrmPending(c) || rangesLive
++      val residue = !rob_io.perCtxEmpty(c) || !rfDrained || shadow
++      pulses(c) := cancelVec(c) && servicesDrained && physical && residue
++      if (p.enableVerification) {
++        when(cancelVec(c)) {
++          assert(!(activeCtx === c.U && (dispatch.io.inst.map(_.fire).reduce(_ || _) ||
++            dispatch.io.lsu.map(_.fire).reduce(_ || _))), "CU canceled owner reissued")
++        }
++        when(pulses(c)) {
++          assert(!safeAdvance(c) && !rob_io.perCtxTrapRetired(c) &&
++            !rob_io.perCtxDeqReady(c).orR, "CU isolation raced reuse or retirement")
++        }
++        when(RegNext(pulses(c), false.B)) {
++          assert(!residue, "CU isolation failed to remove canceled bookkeeping")
++        }
++      }
++      !cancelVec(c) || (physical && !shadow)
++    }.getOrElse(true.B)
++    val drained = rob_io.perCtxEmpty(c) && rfDrained && servicesDrained && cancelClosed
+     io.ctx.perCtxBackendDrained(c) := drained
+     // C040b terminal projections: a STOP is drained only once its own entry retired
+     // natively AND the real backend-drained projection holds. Never tied high.

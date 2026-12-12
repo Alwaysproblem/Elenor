@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -306,7 +306,7 @@
+       assign chain_fire[c][s]=selected && control_fire && chain_req && chain_index==$bits(chain_index)'(s);
+       assign consume[c][s]=chain_fire[c][s] && (slot_consume[c][s%2] || |slot_routes[c][s%2]);
+       assign chain_end[c][s]=selected && ending && end_ready && selected_end[s];
+-      assign terminal_ack[c][s]=terminal && chain_closing[c][s] && !chain_published[c][s] && comp_key==chain_keys[c][s];
++      assign terminal_ack[c][s]=chain_end[c][s] || abort_chain[c][s];
+     end
+     // The group sees one first-open, one last-END and one last-W6 per slot.
+     // An earlier bank terminal cannot close a running sibling's slot.

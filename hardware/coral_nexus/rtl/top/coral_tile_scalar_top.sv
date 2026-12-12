@@ -176,18 +176,28 @@ module coral_tile_scalar_top
 
 `ifdef CN_CU_EXEC_N1
   localparam int unsigned LC_DESC_SLOTS=32, MFE_LOCAL_BYTES=31744, MFE_BINDINGS=CONTEXT_COUNT*LC_DESC_SLOTS;
+  logic cu_comp_stored,cu_comp_refused,cu_comp_collision;
+  logic cu_abort_sent,cu_abort_ready;
+  logic [CONTEXT_COUNT-1:0] cu_stop_seen,cu_fail_stop,cu_old_terminal,cu_w6_live,cu_ledger_mfe;
+  logic [CONTEXT_COUNT-1:0] cu_end_drained;
+  logic [CONTEXT_COUNT-1:0] cu_late_closed,cu_drained,cu_finish_ok,cu_reuse_ok;
+  logic [CONTEXT_COUNT-1:0] cu_owner_idle,cu_operands_closed;
 `ifdef CN_CU_MULTI
   localparam int CU_INSTANCES=`CN_CU_INSTANCES;
   logic [2:0] cu_instance_count,cu_helper_kind;
-  logic [1:0] cu_pending,cu_intervene,cu_selected_group,cu_owner_idle;
+  logic [1:0] cu_pending,cu_intervene,cu_selected_group;
+  logic [1:0][4:0] cu_late_delta;
+  logic [1:0][31:0] cu_late_count;
+  logic [1:0][7:0] cu_matrix_count;
+  logic [1:0] cu_isolate_fire;
+  logic [1:0][63:0] cu_isolate_tag;
   logic [1:0][4:0] cu_selected_row;
   logic [7:0] cu_phy_route;
   logic [1:0] cu_phy_bank;
   logic [1:0][31:0] cu_phy_txn;
   logic cu_release_valid;
   logic [31:0] cu_release_txn;
-  logic cu_comp_stored;
-  logic [1:0] cu_stream,cu_half_busy,cu_operands_closed;
+  logic [1:0] cu_stream,cu_half_busy;
   logic [1:0][5:0] cu_selected_block;
   logic [1:0][63:0] cu_phase_id;
   logic [1:0][1:0][3:0] cu_mapping;
@@ -202,6 +212,7 @@ module coral_tile_scalar_top
   logic [255:0] cu_fill_data;
   c031_lsu_pkg::owner_t cu_vec_owner;
   logic [3:0] cu_phy_busy,cu_phy_commit_valid,cu_route_reject;
+  logic [CONTEXT_COUNT-1:0] cu_vector_quiet,cu_lsu_quiet,cu_scalar_isolate;
   logic [255:0] cu_phy_commit_tag;
   logic [15:0] cu_phy_flag_valid;
   logic [1023:0] cu_phy_flag_tag;
@@ -865,7 +876,7 @@ module coral_tile_scalar_top
     .io_ctx_launchA0Data(core_launch_a0_data),
 `ifdef CN_CU_EXEC_N1
 `ifdef CN_CU_MULTI
-    .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(ep_ctx_cancelled),
+    .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
     .io_ctx_cuReleaseValid(cu_release_valid),.io_ctx_cuReleaseTxn(cu_release_txn),
     .io_ctx_cuStream(cu_stream),.io_ctx_cuGroup(cu_selected_group),
@@ -877,6 +888,8 @@ module coral_tile_scalar_top
     .io_ctx_cuFillRow(cu_fill_row),.io_ctx_cuFillData(cu_fill_data),
     .io_ctx_cuOperandBusy(cu_operand_busy),.io_ctx_cuHoldSeq(cu_test_value_i),
     .io_ctx_cuHoldCycles(cu_consume_hold_i),
+    .io_ctx_cuVectorQuiet(cu_vector_quiet),.io_ctx_cuLsuQuiet(cu_lsu_quiet),
+    .io_ctx_cuScalarIsolate(cu_scalar_isolate),
     .io_ctx_cuBusy(cu_phy_busy),.io_ctx_cuCommitValid(cu_phy_commit_valid),.io_ctx_cuCommitTag(cu_phy_commit_tag),
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
     .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),.io_ctx_cuSelectPc(cu_select_pc),
@@ -1379,7 +1392,15 @@ module coral_tile_scalar_top
                                   !(cp_mem_req_valid && cp_mem_req_ready) &&
                                   !mb_t2g_valid;
   assign tile_drain_evidence[2] = !any_mshr_wait;
+`ifdef CN_CU_EXEC_N1
+  // C034 DRAIN precedes MARK. A CU transfer/grant with a producer still
+  // owing W6 its result is not quiescent: MARK would consume the key first.
+  // This is NOT a wait for all PENDING events or unused future references.
+  assign tile_drain_evidence[3] = (mfe_outstanding == '0) &&
+                                  (!cu_exec_session_i || !(|cu_outstanding));
+`else
   assign tile_drain_evidence[3] = (mfe_outstanding == '0);
+`endif
   assign tile_drain_evidence[4] = 1'b1;  // no debug transport exists in this tile
 
   tile_ctrl_endpoint #(
@@ -1420,7 +1441,7 @@ module coral_tile_scalar_top
     // accepted work outstanding anywhere; bit1 queue-empty = no MFE or
     // cache-path memory request presented to the bridge in flight;
     // bit2 mshr-empty = no miss-path waiter count nonzero in any context;
-    // bit3 transfer-quiescent = MFE inflight counter at zero;
+    // bit3 transfer-quiescent = MFE and any CU action publishers drained;
     // bit4 no-pending-debug = the tile exposes no debug transport, so the
     // held-low DM inputs are the exact evidence.
     .drain_evidence_i(tile_drain_evidence), .post_event_clear_i(!mb_t2g_valid),
@@ -1434,9 +1455,15 @@ module coral_tile_scalar_top
     // (tile-scoped) faults abort with TS_ERROR regardless of attribution;
     // severity 1 aborts the attributed task. The reference is the live
     // first-fault sequence (suppressed counter + capture presence).
-    .fault_abort_valid_i(flt_rec_valid), .fault_abort_owner_i(flt_rec.owner),
+`ifdef CN_CU_EXEC_N1
+    .fault_abort_valid_i(flt_rec_valid && (!cu_exec_session_i || !cu_abort_sent)),
+    .fault_abort_ready_o(cu_abort_ready),
+`else
+    .fault_abort_valid_i(flt_rec_valid), .fault_abort_ready_o(),
+`endif
+    .fault_abort_owner_i(flt_rec.owner),
     .fault_abort_status_i(TS_ERROR),
-    .fault_abort_ref_i(flt_rec.code), .fault_abort_ready_o(),
+    .fault_abort_ref_i(flt_rec.code),
     .inv_valid_o(ep_inv_valid), .inv_ready_i(ep_inv_ready),
     .inv_bank_o(ep_inv_bank), .inv_addr_o(ep_inv_addr), .inv_len_o(ep_inv_len),
     .inv_ack_i(ep_inv_ack), .inv_rej_i(ep_inv_rej), .inv_rej_code_i('0),
@@ -1452,6 +1479,7 @@ module coral_tile_scalar_top
     .ctx_executable_o(ep_ctx_executable), .ctx_cancelled_o(ep_ctx_cancelled),
 `ifdef CN_CU_EXEC_N1
     .cu_exec_session_i,.cu_final_valid_o,.cu_final_key_o,
+    .cu_finish_ok_i(cu_finish_ok),.cu_old_terminal_o(cu_old_terminal),
 `endif
     .ctx_owner_o(ep_ctx_owner),
     .ctx_retired_o(ep_ctx_retired),
@@ -1514,6 +1542,7 @@ module coral_tile_scalar_top
 `endif
   logic [FAULT_SOURCES-1:0] flt_valid;
   fault_t [FAULT_SOURCES-1:0] flt_vec;
+  logic        flt_clear_ready;
   logic        flt_rec_valid;
   fault_t      flt_rec;
   logic        flt_rep_valid, flt_rep_ready;
@@ -1725,6 +1754,12 @@ module coral_tile_scalar_top
     flt_vec[6] = '0;
     flt_vec[6].owner.ctx.tile_id = TILE_ID;
     flt_vec[6].code       = {56'd0, native_engine_fault_code};
+`ifdef CN_CU_EXEC_N1
+    if (cu_exec_session_i && (cu_comp_refused || cu_comp_collision || cu_stale_terminal)) begin
+      flt_valid[6] = 1'b1;
+      flt_vec[6].code = c034_reset_pkg::FC_ENGINE_INTERNAL_FAULT;
+    end
+`endif
     flt_vec[6].source_id  = 64'd7;
     flt_vec[6].severity   = 64'd2;   // tile-scoped: internal invariant
     flt_vec[6].engine_id  = 64'd6;
@@ -1768,7 +1803,7 @@ module coral_tile_scalar_top
     // FAULT_ACK frame actually carries: the frame's tile rides the pulse
     // (never the local TILE_ID, which would accept a wrong-tile ack).
     .ack_valid_i(fc_fault_ack), .ack_tile_i(fc_fault_ack_tile),
-    .priv_clear_i(1'b0), .clear_ready_o(),
+    .priv_clear_i(1'b0), .clear_ready_o(flt_clear_ready),
     .suppressed_o(), .suppressed_seen_o()
   );
 
@@ -2602,14 +2637,13 @@ module coral_tile_scalar_top
   ) u_events (
     .clk_i(clk), .rst_ni(rst_n),
 `ifdef CN_CU_EXEC_N1
-    .cu_alloc_can_o(cu_alloc_can),.cu_cancel_i(ep_ctx_cancelled & {CONTEXT_COUNT{cu_exec_session_i}}),.cu_cancel_ctx_i(cu_cancel_ctx),
-`ifdef CN_CU_MULTI
+    .cu_alloc_can_o(cu_alloc_can),.cu_cancel_i(cu_fail_stop & {CONTEXT_COUNT{cu_exec_session_i}}),.cu_cancel_ctx_i(cu_cancel_ctx),
     .cu_comp_stored_o(cu_comp_stored),
-`endif
+    .cu_comp_refused_o(cu_comp_refused),.cu_comp_collision_o(cu_comp_collision),.cu_live_events_o(cu_w6_live),
     .alloc_valid_i(cu_exec_session_i ? cu_alloc_valid : ev_alloc_valid),
     .alloc_key_i(cu_exec_session_i ? cu_alloc_key : ev_alloc_key),
     .alloc_kind_i(cu_exec_session_i ? cu_alloc_kind : ev_alloc_kind),
-    .alloc_producer_i(cu_exec_session_i ? 64'h1_0000_0007 : ev_alloc_producer),
+    .alloc_producer_i(cu_exec_session_i ? CU_ACTION_PRODUCER : ev_alloc_producer),
     .alloc_future_i(cu_exec_session_i ? 64'd1 : ev_alloc_future),
 `else
     .alloc_valid_i(ev_alloc_valid), .alloc_key_i(ev_alloc_key),
@@ -2688,7 +2722,11 @@ module coral_tile_scalar_top
       ev_fault_ctx_q   <= '0;
     end else begin
       ev_fault_valid_q <= 1'b0;
+`ifdef CN_CU_EXEC_N1
+      if ((cu_exec_session_i ? cu_comp_stored : ev_comp_ready[0]) && ev_comp_valid[0] &&
+`else
       if (ev_comp_valid[0] && ev_comp_ready[0] &&
+`endif
           ((ev_comp[0].status == EV_ERROR) || (ev_comp[0].status == EV_TIMEOUT))) begin
         ev_fault_valid_q <= 1'b1;
         ev_fault_ctx_q   <= ev_comp[0].key.ctx;
@@ -2762,6 +2800,7 @@ module coral_tile_scalar_top
     .clk, .rst_n,
 `ifdef CN_CU_EXEC_N1
     .cu_exec_session_i,.cu_policy_active_i(cu_active_cam),.cu_frame_bytes_i(cu_frame_bytes),
+    .cu_reuse_ok_i(cu_reuse_ok),
     .cu_bindings_i(cu_binding_counts),.ep_desc_count_i(ep_launch_count),
 `endif
     .core_backend_drained_i(core_backend_drained),
@@ -2890,9 +2929,10 @@ module coral_tile_scalar_top
     .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
 `ifdef CN_CU_MULTI
     .cu_route_i(cu_phy_route),.cu_reject_i(cu_route_reject),.cu_instances_i(cu_instance_count),
-    .cu_fault_i(cu_phy_fault || cu_stale_terminal || cu_fill_fault || |cu_intervene ||
-                (cu_exec_session_i && cu_comp_valid && ev_comp_ready[0] && !cu_comp_stored)),
-    .cu_isolated_i(cu_owner_idle & cu_operands_closed & core_backend_drained & vec_drain & ~vec_outstanding),
+    .cu_fault_i(cu_phy_fault || cu_fill_fault || |cu_intervene),
+    .cu_late_delta_o(cu_late_delta),.cu_matrix_count_o(cu_matrix_count),
+    .cu_isolate_fire_o(cu_isolate_fire),.cu_isolate_tag_o(cu_isolate_tag),
+    .cu_isolated_i(cu_owner_idle & cu_operands_closed & core_backend_drained & cu_late_closed),
     .cu_commit_i(cu_phy_commit_valid),.cu_commit_tag_i(cu_phy_commit_tag),
     .cu_flag_valid_i(cu_phy_flag_valid),.cu_flag_tag_i(cu_phy_flag_tag),.cu_flag_bits_i(cu_phy_flag_bits),
 `endif
@@ -2964,7 +3004,7 @@ module coral_tile_scalar_top
     .task_begin_valid_i(core_entry_start_valid),
     .task_end_valid_i(task_end_valid_w),
     .task_end_ok_i(task_end_ok_w),
-    .ctx_cancel_i(ep_ctx_cancelled), .ctx_reset_i(core_advance_gen),
+    .ctx_cancel_i(core_cancel_valid), .ctx_reset_i(core_advance_gen),
     .ctx_task_exit_i(core_task_retired),
     // Region-local reclaim, NOT the task-retirement chain: STOP retirement
     // waits on region_done, so state_free must not wait on exec_drained.
@@ -3178,16 +3218,21 @@ module coral_tile_scalar_top
 `endif
   assign core_park = '0;
   assign core_park_gen = '0;
+`ifdef CN_CU_EXEC_N1
+  assign core_cancel_valid = cu_fail_stop;
+`else
   assign core_cancel_valid = ep_ctx_cancelled;
+`endif
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_ctxwire
     assign core_cancel_gen[c*16 +: 16] = ep_ctx_owner[c].ctx.ctx_generation[15:0];
     // w4 closure: no outstanding LSU records AND no MFE inflight for the context
 `ifdef CN_CU_EXEC_N1
-    assign w4_closed[c] = (lsu_outstanding[c]==0) && !(cu_exec_session_i && (cu_outstanding[c] || vec_outstanding[c]));
+    assign no_old_inflight[c] = cu_exec_session_i ? cu_late_closed[c] : lsu_outstanding[c]==0;
+    assign w4_closed[c] = no_old_inflight[c] && !(cu_exec_session_i && cu_outstanding[c]);
 `else
     assign w4_closed[c] = (lsu_outstanding[c] == 32'd0);
-`endif
     assign no_old_inflight[c] = (lsu_outstanding[c] == 32'd0);
+`endif
   end
   logic [CONTEXT_COUNT-1:0] lc_pending_launch;
   assign core_pending_launch = lc_pending_launch;

@@ -1,0 +1,617 @@
+--- a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+@@ -157,6 +157,10 @@
+ 
+   val rvv2lsu = Vec(2, Decoupled(new Rvv2Lsu(p)))
+   val lsu2rvv = Vec(2, Flipped(Decoupled(new Lsu2Rvv(p))))
++  // Internal W4 -> W3 evidence: the operand consumer and the set of
++  // physically closed LSU owners are distinct, not complements.
++  val cuLsuOperandReady = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
++  val cuLsuQuiet = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+ 
+   val vme2lsu = Option.when(p.enableVme)(Decoupled(new Vme2Lsu(p)))
+   val lsu2vme = Option.when(p.enableVme)(Flipped(Decoupled(new Lsu2Vme(p))))
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -388,6 +388,9 @@
+         |    input cuReleaseValid,
+         |    input [31:0] cuReleaseTxn,
+         |    input [${p.contextCount - 1}:0] cuCancel,
++        |    input [${p.contextCount - 1}:0] cuLsuOperandReady,
++        |    input [${p.contextCount - 1}:0] cuLsuQuiet,
++        |    output [${p.contextCount - 1}:0] cuVectorQuiet,
+         |    output [${m.slots - 1}:0] cuBusy,
+         |    output [${m.slots - 1}:0] cuCommitValid,
+         |    output [${m.slots * p.nativeRobTagBits - 1}:0] cuCommitTag,
+@@ -812,6 +815,9 @@
+             |      .cu_release_valid_i(cuReleaseValid),
+             |      .cu_release_txn_i(cuReleaseTxn),
+             |      .cu_cancel_i(cuCancel),
++            |      .uop_lsu_ctx_ready_lsu2rvv(cuLsuOperandReady),
++            |      .cu_lsu_quiet_i(cuLsuQuiet),
++            |      .cu_vector_quiet_o(cuVectorQuiet),
+             |      .cu_busy_o(cuBusy),
+             |      .cu_commit_valid_o(cuCommitValid),
+             |      .cu_commit_tag_o(cuCommitTag),
+@@ -1088,6 +1094,8 @@
+     with HasBlackBoxInline
+     with HasBlackBoxResource {
+   val io = IO(new CuMultiPorts(p) {
++    val cuLsuOperandReady = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
++    val cuLsuQuiet = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+     val clk  = Input(Clock())
+     val rstn = Input(AsyncReset())
+ 
+@@ -1418,6 +1426,13 @@
+   val rstn           = (!reset.asBool).asAsyncReset
+   val rvvCoreWrapper = Module(new RvvCoreWrapper(p))
+   io.connectCu(rvvCoreWrapper.io)
++  val clearPending = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
++  p.cuMulti.foreach { _ =>
++    rvvCoreWrapper.io.cuLsuOperandReady.get := io.cuLsuOperandReady.get
++    rvvCoreWrapper.io.cuLsuQuiet.get := io.cuLsuQuiet.get
++    // The registered retirement clear is the last write in this shim.
++    io.cuVectorQuiet.get := rvvCoreWrapper.io.cuVectorQuiet.get & ~clearPending.get.asUInt
++  }
+   rvvCoreWrapper.io.clk   := clock
+   rvvCoreWrapper.io.rstn  := rstn
+   rvvCoreWrapper.io.flush := io.flush
+@@ -1615,6 +1630,7 @@
+     val controlUpdate = faultMatch || (csrMatch && io.csr.vstart_write.valid) || nativeMatch
+     val clearWins = io.clear_vstart(c) && !controlUpdate && !io.ctxReset(c)
+     val nativeClear = RegNext(clearWins, false.B)
++    clearPending.foreach(pending => pending(c) := nativeClear)
+     val update = rvvCoreWrapper.io.vstartUpdate(c)
+     update.valid := controlUpdate || (nativeClear && !io.ctxReset(c))
+     update.bits := Mux(faultMatch, io.csr.faultVstart.bits,
+--- a/hdl/verilog/rvv/design/RvvFrontEnd.sv
++++ b/hdl/verilog/rvv/design/RvvFrontEnd.sv
+@@ -75,6 +75,9 @@
+   input logic [CTX_BITS-1:0]          ctx_select_i,
+   input logic [CONTEXT_COUNT-1:0]     ctx_reset_i,
+   input logic [CONTEXT_COUNT-1:0]     ctx_flush_i = '0,
++`ifdef CN_CU_MULTI
++  output logic [CONTEXT_COUNT-1:0]    cu_fe_pending_o,
++`endif
+ 
+   // Instruction input.
+   input logic [N-1:0] inst_valid_i,
+@@ -175,6 +178,7 @@
+ 
+   // Instructions to assemble into commands
+   logic [N-1:0] valid_inst_q;     // If the instruction in this slot is valid
++  logic [N-1:0] valid_slot_q;
+   count_t valid_inst_count_q;     // The sum of valid_inst_q
+   RVVInstruction inst_q [N-1:0];  // The instruction in the slot
+ 
+@@ -206,6 +210,22 @@
+                                                           : int'(tag[CTX_BITS-1:0]));
+   endfunction
+ 
++`ifdef CN_CU_MULTI
++  // Still count a captured lane on its cancellation edge, but it cannot
++  // change working config, write a register, trap or enter the backend.
++  always_comb begin
++    cu_fe_pending_o = '0;
++    for (int i = 0; i < N; i++) begin
++      int c;
++      c = ctx_of(inst_q[i].rob_tag);
++      if (valid_slot_q[i]) cu_fe_pending_o[c] = 1'b1;
++      valid_inst_q[i] = valid_slot_q[i] && !ctx_flush_i[c];
++    end
++  end
++`else
++  assign valid_inst_q = valid_slot_q;
++`endif
++
+   // Context of the instruction registered in each lane.
+   int lane_ctx [N-1:0];
+ 
+@@ -313,17 +333,17 @@
+   always_ff @(posedge clk or negedge rstn) begin
+     if (!rstn) begin
+       for (int i = 0; i < N; i++) begin
+-        valid_inst_q[i] <= 0;
++        valid_slot_q[i] <= 0;
+       end
+       valid_inst_count_q <= 0;
+     end else if (flush_i) begin
+       for (int i = 0; i < N; i++) begin
+-        valid_inst_q[i] <= 0;
++        valid_slot_q[i] <= 0;
+       end
+       valid_inst_count_q <= 0;
+     end else begin
+       for (int i = 0; i < N; i++) begin
+-        valid_inst_q[i] <= inst_accepted[i];
++        valid_slot_q[i] <= inst_accepted[i];
+       end
+       valid_inst_count_q <= valid_inst_count_d;
+     end
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -61,6 +61,8 @@
+   input  logic          cu_release_valid_i,
+   input  logic [31:0]   cu_release_txn_i,
+   input  logic [1:0]    cu_cancel_i,
++  input  logic [CONTEXT_COUNT-1:0] cu_lsu_quiet_i,
++  output logic [CONTEXT_COUNT-1:0] cu_vector_quiet_o,
+   output logic [3:0]    cu_busy_o,
+   output logic [3:0]    cu_commit_valid_o,
+   output logic [255:0]  cu_commit_tag_o,
+@@ -272,7 +274,15 @@
+   logic [CONTEXT_COUNT-1:0] cancel_mask;
+ `ifdef CN_CU_MULTI
+   logic [N-1:0][3:0] cu_e2_class;
+-  assign cancel_mask = ctx_cancel | cu_cancel_i;
++  logic [CONTEXT_COUNT-1:0] cu_fe_pending, cu_backend_quiet, cu_cancel_pending_q;
++  assign cu_vector_quiet_o = cu_backend_quiet & ~cu_fe_pending;
++  // A canceled unmasked load can have a held W4 return and no RVV ROB
++  // entry at all. Keep the fence through both sides of that handoff.
++  assign cancel_mask = ctx_cancel | cu_cancel_i | cu_cancel_pending_q;
++  always_ff @(posedge clk or negedge rstn) begin
++    if (!rstn) cu_cancel_pending_q <= '0;
++    else cu_cancel_pending_q <= cancel_mask & ~(cu_vector_quiet_o & cu_lsu_quiet_i);
++  end
+   for (genvar k = 0; k < N; k++) begin : g_cu_lane
+     // PC belongs to the incoming E2 beat; rs1 is read for the registered
+     // instruction one cycle later, in the original (pre-aligner) settle lane.
+@@ -300,6 +310,9 @@
+       .frm_i(frm),
+       .flush_i(flush),
+       .ctx_flush_i(ctx_flush | cancel_mask),
++`ifdef CN_CU_MULTI
++      .cu_fe_pending_o(cu_fe_pending),
++`endif
+       .inst_valid_i(inst_valid),
+       .inst_data_i(inst_data),
+       .inst_ready_o(inst_ready),
+@@ -554,6 +567,8 @@
+       .cu_operand_busy_o(cu_operand_busy_o),
+       .cu_release_valid_i(cu_release_valid_i),
+       .cu_release_txn_i(cu_release_txn_i),
++      .cu_lsu_quiet_i(cu_lsu_quiet_i),
++      .cu_vector_quiet_o(cu_backend_quiet),
+       .cu_busy_o(cu_busy_o),
+       .cu_commit_valid_o(cu_commit_valid_o),
+       .cu_commit_tag_o(cu_commit_tag_o),
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -44,6 +44,8 @@
+     cu_operand_busy_o,
+     cu_release_valid_i,
+     cu_release_txn_i,
++    cu_lsu_quiet_i,
++    cu_vector_quiet_o,
+     cu_busy_o,
+     cu_commit_valid_o,
+     cu_commit_tag_o,
+@@ -176,6 +178,8 @@
+     output  logic [3:0]                                 cu_operand_busy_o;
+     input   logic                                       cu_release_valid_i;
+     input   logic [31:0]                                cu_release_txn_i;
++    input   logic [CONTEXT_COUNT-1:0]                   cu_lsu_quiet_i;
++    output  logic [CONTEXT_COUNT-1:0]                   cu_vector_quiet_o;
+     output  logic [3:0]                                 cu_busy_o;
+     output  logic [3:0]                                 cu_commit_valid_o;
+     output  logic [3:0][`ROB_TAG_WIDTH-1:0]             cu_commit_tag_o;
+@@ -807,6 +811,7 @@
+     cu_parent_t [CU_SLOTS-1:0] cu_parent_q, cu_parent_d;
+     logic [CU_N-1:0][`CN_OWNER_ID_WIDTH-1:0] cu_owner_q, cu_owner_d;
+     logic [CONTEXT_COUNT-1:0] cu_owner_busy, cu_head_full;
++    logic [CONTEXT_COUNT-1:0] cu_route_busy, cu_owner_busy_q;
+     logic [CONTEXT_COUNT-1:0] zvt_cancel_latch_q, zvt_cancel_eff;
+     logic [CU_N-1:0][`NUM_DP_UOP-1:0] cu_rs_almost_full;
+     cu_mask_t cu_pending, cu_instance_fault;
+@@ -1211,7 +1216,11 @@
+     // the scalar handshake or the final VRF retirement, not just execution.
+     always_comb begin
+       cu_pending = '0;
+-      for (int s = 0; s < CU_SLOTS; s++) cu_pending |= cu_parent_q[s].route;
++      cu_route_busy = '0;
++      for (int s = 0; s < CU_SLOTS; s++) begin
++        cu_pending |= cu_parent_q[s].route;
++        if (|cu_parent_q[s].route) cu_route_busy[s % CONTEXT_COUNT] = 1'b1;
++      end
+     end
+     always_comb begin
+       cu_owner_busy = '0;
+@@ -1222,6 +1231,16 @@
+       end
+     end
+ 
++    // The E2 route covers entry into the engine. Sample physical occupancy
++    // with its owner *before* the reuse edge: phy_busy also depends on
++    // combinational launch/kill (including ctx_reset_i, derived from quiet).
++    // The owner sample outlives a canceled route through the last child,
++    // held return or VMERT. A retained, inactive AM lease is not work.
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) cu_owner_busy_q <= '0;
++      else cu_owner_busy_q <= cu_owner_busy;
++    end
++
+     always_comb begin
+       logic [CONTEXT_COUNT-1:0] consumed;
+       cu_mask_t claimed;
+@@ -1587,7 +1606,12 @@
+     assign zvtFpexpTag = '0;
+     assign uop_vme2lsu_vld = 1'b0;
+     assign uop_vme2lsu = '0;
+-    assign uop_lsu2vme_rdy = 1'b0;
++    // VMELSU is still an error in CU. A previously presented native beat
++    // must nevertheless be drainable when its own parent is canceled.
++    assign uop_lsu2vme_rdy = uop_lsu2vme_vld && uop_lsu2vme.txn_parent_valid &&
++        !uop_lsu2vme.txn_tag_valid && uop_lsu2vme.subop_id == '0 &&
++        (ctx_cancel_i[uop_lsu2vme.owner_id] ||
++         uop_lsu2vme.ctx_generation != ctx_gen_i[uop_lsu2vme.owner_id]);
+     assign vme_lsu_owner_err_o = |cu_lsu_err || uop_lsu2vme_vld;
+     assign zvtBusy = |cu_busy_o;
+     assign zvt_compute_done_o = |cu_compute_done;
+@@ -1802,6 +1826,34 @@
+     assign uop_lsu_ready_rvv2lsu = is_trapping ? 'b0 : uop_lsu_ready;
+ `endif
+ 
++`ifdef CN_CU_MULTI
++    // The return FIFO is shared. Looking at its head alone misses a held
++    // beat behind a peer's pre-dispatch VLE. Use the actual ordered slots.
++    localparam int CU_RSP_DEPTH = 2 * `NUM_LSU;
++    UOP_LSU_t [CU_RSP_DEPTH-1:0] cu_rsp_data;
++    logic [$clog2(CU_RSP_DEPTH):0] cu_rsp_count;
++    logic [CONTEXT_COUNT-1:0] cu_rsp_busy, cu_map_empty, cu_epoch_empty;
++    logic [CONTEXT_COUNT-1:0] cu_isolate_valid;
++    logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] cu_isolate_entry;
++    logic [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0] cu_isolate_gen;
++    always_comb begin
++      cu_rsp_busy = '0;
++      for (int k = 0; k < CU_RSP_DEPTH; k++) begin
++        if (k < int'(cu_rsp_count)) cu_rsp_busy[cu_rsp_data[k].uop_lsu2rvv.owner_id] = 1'b1;
++      end
++      for (int k = 0; k < `NUM_LSU; k++) begin
++        if (uop_lsu_valid[k]) cu_rsp_busy[uop_lsu[k].uop_lsu2rvv.owner_id] = 1'b1;
++      end
++      if (uop_lsu2vme_vld) cu_rsp_busy[uop_lsu2vme.owner_id] = 1'b1;
++    end
++
++    // The ROB epoch ledger follows each CU arithmetic uop from RS push
++    // through the PU, return shim and arbiter, even after a directed flush.
++    // Include LSU children without ROB slots, and all non-ROB Zvt work.
++    assign cu_vector_quiet_o = cq_empty_ctx & lcq_empty_ctx & uq_empty_ctx &
++        rob_empty_ctx & cu_epoch_empty & lsu_rs_empty_ctx & cu_map_empty &
++        ~cu_rsp_busy & ~cu_route_busy & ~cu_owner_busy_q;
++`endif
+     multi_fifo #(
+         .T            (UOP_LSU_t),
+         .M            (`NUM_LSU),
+@@ -1825,10 +1877,15 @@
+         .empty        (),
+         .almost_empty (lsu_res_almost_empty),
+         .clear        (trap_flush_rvv),
++`ifdef CN_CU_MULTI
++        .fifo_data    (cu_rsp_data),
++        .entry_count  (cu_rsp_count),
++`else
+         .fifo_data    (),
++        .entry_count  (),
++`endif
+         .wptr         (),
+-        .rptr         (),
+-        .entry_count  ()
++        .rptr         ()
+     );
+ 
+   // PU, Process unit
+@@ -2089,6 +2146,13 @@
+       .ctx_flush_i                  (ctx_flush_rob),
+       .ctx_cancel_i                 (ctx_cancel_i),
+       .ctx_cancel_active_i          (ctx_cancel_active),
++`ifdef CN_CU_MULTI
++      .cu_lsu_closed_i              (cu_lsu_quiet_i & lsu_rs_empty_ctx & ~cu_rsp_busy),
++      .cu_map_empty_o               (cu_map_empty),
++      .cu_isolate_valid_o           (cu_isolate_valid),
++      .cu_isolate_entry_o           (cu_isolate_entry),
++      .cu_isolate_gen_o             (cu_isolate_gen),
++`endif
+       .ctx_gen_i                    (ctx_gen_i),
+       .ctx_flush_gen_i              (ctx_flush_gen),
+       .lsu_res_predp_hit_i          (lsu_res_predp_hit),
+@@ -2242,6 +2306,12 @@
+         .uop_ready_rob2dp       (uop_ready_rob2dp),
+         .rob_empty              (rob_empty),
+         .rob_empty_ctx          (rob_empty_ctx),
++`ifdef CN_CU_MULTI
++        .cu_epoch_empty_o       (cu_epoch_empty),
++        .cu_isolate_valid_i     (cu_isolate_valid),
++        .cu_isolate_entry_i     (cu_isolate_entry),
++        .cu_isolate_gen_i       (cu_isolate_gen),
++`endif
+         .rob_full_ctx           (rob_full_ctx),
+         .rob_entry_rob2dp       (rob_entry_rob2dp),
+       // PU to ROB
+--- a/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_lsu_remap.sv
+@@ -23,6 +23,13 @@
+   ctx_flush_i,
+   ctx_cancel_i,
+   ctx_cancel_active_i,
++`ifdef CN_CU_MULTI
++  cu_lsu_closed_i,
++  cu_map_empty_o,
++  cu_isolate_valid_o,
++  cu_isolate_entry_o,
++  cu_isolate_gen_o,
++`endif
+   ctx_gen_i,
+   ctx_flush_gen_i,
+   lsu_res_predp_hit_i,
+@@ -63,6 +70,13 @@
+   input   logic [CONTEXT_COUNT-1:0]                            ctx_flush_i;
+   input   logic [CONTEXT_COUNT-1:0]                            ctx_cancel_i;
+   input   logic [CONTEXT_COUNT-1:0]                            ctx_cancel_active_i;
++`ifdef CN_CU_MULTI
++  input   logic [CONTEXT_COUNT-1:0]                            cu_lsu_closed_i;
++  output  logic [CONTEXT_COUNT-1:0]                            cu_map_empty_o;
++  output  logic [CONTEXT_COUNT-1:0]                            cu_isolate_valid_o;
++  output  logic [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0]      cu_isolate_entry_o;
++  output  logic [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0]  cu_isolate_gen_o;
++`endif
+   input   logic [CONTEXT_COUNT-1:0][15:0]                      ctx_gen_i;
+   input   logic [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0]   ctx_flush_gen_i;
+   input   logic [`NUM_LSU-1:0]                                 lsu_res_predp_hit_i;
+@@ -147,6 +161,40 @@
+     end
+   end
+ 
++`ifdef CN_CU_MULTI
++  // W4 can isolate the unpresented tail of a canceled native instruction.
++  // Only after *both* the physical slot/bus and all accepted returns have
++  // drained do we know which dispatched microtags will have no response.
++  // Return one exact isolation receipt per owner and edge, independently
++  // of peer response traffic. This is not a synthetic LSU write or trap.
++  always_comb begin
++    cu_map_empty_o = '1;
++    for (int c = 0; c < CONTEXT_COUNT; c++) begin
++      for (int k = 0; k < MAP_DEPTH; k++) begin
++        if (slots[c][k].valid) cu_map_empty_o[c] = 1'b0;
++      end
++    end
++  end
++  int cu_isolate_idx [CONTEXT_COUNT];
++  always_comb begin
++    cu_isolate_valid_o = '0;
++    cu_isolate_entry_o = '0;
++    cu_isolate_gen_o = '0;
++    for (int c = 0; c < CONTEXT_COUNT; c++) begin
++      cu_isolate_idx[c] = 0;
++      for (int k = 0; k < MAP_DEPTH; k++) begin
++        if (slot_live[c][k] && !cu_isolate_valid_o[c] && cu_lsu_closed_i[c] &&
++            (ctx_cancel_i[c] || ctx_cancel_active_i[c]) && !ctx_flush_i[c] && !trap_flush_rvv) begin
++          cu_isolate_valid_o[c] = 1'b1;
++          cu_isolate_idx[c] = k;
++          cu_isolate_entry_o[c] = slots[c][k].rob_entry;
++          cu_isolate_gen_o[c] = slots[c][k].flush_gen;
++        end
++      end
++    end
++  end
++`endif
++
+   // Dispatch slot availability & free-slot assignment for dp_ctx_sel
+   int   dp_c;
+   int   dp_free_idx [`NUM_DP_UOP];
+@@ -176,10 +224,12 @@
+   logic [`NUM_LSU-1:0] rsp_unmatched;
+   int                  rsp_ctx  [`NUM_LSU];
+   int                  rsp_idx  [`NUM_LSU];
++`ifndef CN_CU_MULTI
+   logic                cdrain_active;
+   logic                cdrain_matched;
+   int                  cdrain_ctx;
+   int                  cdrain_idx;
++`endif
+ 
+   always_comb begin
+     logic claimed [CONTEXT_COUNT][MAP_DEPTH];
+@@ -211,6 +261,9 @@
+       int best_k;
+       logic found_k;
+       logic hold_predp;
++`ifdef CN_CU_MULTI
++      logic isolate_predp;
++`endif
+       logic lane_pop;
+       logic [15:0] best_seq;
+       UOP_LSU2RVV_t r;
+@@ -238,6 +291,9 @@
+       best_k     = 0;
+       found_k    = 1'b0;
+       hold_predp = 1'b0;
++`ifdef CN_CU_MULTI
++      isolate_predp = 1'b0;
++`endif
+       lane_pop   = 1'b0;
+       best_seq   = 16'hFFFF;
+ 
+@@ -296,6 +352,14 @@
+               if (found_k && !slots[rc][best_k].lsu_is_store && (n_cand > 1)) begin
+                 // Ambiguous load destination: refuse to guess.
+                 found_k = 1'b0;
++`ifdef CN_CU_MULTI
++              end else if (!found_k && n_cand == 0 && (ctx_cancel_i[rc] || ctx_cancel_active_i[rc]) &&
++                           !lsu_res[i].trap_valid && (r.vregfile_write_valid ^ r.lsu_vstore_last)) begin
++                // The same-generation native parent was accepted by W4,
++                // but cancellation can remove it before RVV dispatch.
++                // Consume this beat without fabricating a ROB completion.
++                isolate_predp = 1'b1;
++`endif
+               end else if (!found_k && (n_cand == 0) && lsu_res_predp_hit_i[i]) begin
+                 // Unmasked unit load/store finished in LsuV3 while its exact
+                 // parent instruction is still in rvs2cq/CQ/LCQ/UQ awaiting dispatch.
+@@ -353,6 +417,10 @@
+               ff_tail_index[i]       = r.ff_tail_index;
+               lane_pop               = ok && result_ready[i];
+             end
++`ifdef CN_CU_MULTI
++          end else if (isolate_predp) begin
++            lane_pop = 1'b1;
++`endif
+           end else if (hold_predp) begin
+             // Hold in u_lsu_res until the parent uop dispatches or flushes.
+             lane_pop = 1'b0;
+@@ -368,6 +436,12 @@
+       prev_lane_pop = lane_pop;
+     end
+ 
++`ifdef CN_CU_MULTI
++    // An RS operand need not have a ROB entry (e.g. an indexed child).
++    // Remove only the selected canceled operand. The remap itself owns
++    // the exact ROB receipts, after W4 confirms it can no longer return.
++    cancel_drain_ready_o = cancel_drain_valid_i;
++`else
+     // Local drain for UNISSUED u_lsu_rs entries of a cancelled Context
+     // (never touches already-issued external LSU transactions).
+     cdrain_active        = 1'b0;
+@@ -399,6 +473,7 @@
+       ff_tail_index[0]       = '0;
+       cancel_drain_ready_o   = result_ready[0];
+     end
++`endif
+   end
+ 
+   // Sequential state update
+@@ -457,9 +532,15 @@
+           slots[rsp_ctx[i]][rsp_idx[i]].valid <= 1'b0;
+         end
+       end
++`ifdef CN_CU_MULTI
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        if (cu_isolate_valid_o[c]) slots[c][cu_isolate_idx[c]].valid <= 1'b0;
++      end
++`else
+       if (cdrain_active && cdrain_matched && cancel_drain_ready_o) begin
+         slots[cdrain_ctx][cdrain_idx].valid <= 1'b0;
+       end
++`endif
+ 
+       // 4. Allocate new slots dispatched this cycle (skip if Context is flushing/cancelling)
+       if (!ctx_flush_i[dp_c] && !ctx_cancel_i[dp_c] && !ctx_cancel_active_i[dp_c]) begin
+--- a/hdl/verilog/rvv/design/rvv_backend_rob.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_rob.sv
+@@ -21,6 +21,12 @@
+     uop_ready_rob2dp,
+     rob_empty,
+     rob_empty_ctx,
++`ifdef CN_CU_MULTI
++    cu_epoch_empty_o,
++    cu_isolate_valid_i,
++    cu_isolate_entry_i,
++    cu_isolate_gen_i,
++`endif
+     rob_full_ctx,
+     rob_entry_rob2dp,
+     wr_valid_pu2rob,
+@@ -63,6 +69,12 @@
+     output  logic     [`NUM_DP_UOP-1:0]                          uop_ready_rob2dp;
+     output  logic                                                rob_empty;
+     output  logic     [CONTEXT_COUNT-1:0]                        rob_empty_ctx;
++`ifdef CN_CU_MULTI
++    output  logic     [CONTEXT_COUNT-1:0]                        cu_epoch_empty_o;
++    input   logic     [CONTEXT_COUNT-1:0]                        cu_isolate_valid_i;
++    input   logic     [CONTEXT_COUNT-1:0][`ROB_DEPTH_WIDTH-1:0] cu_isolate_entry_i;
++    input   logic     [CONTEXT_COUNT-1:0][`CN_FLUSH_GEN_WIDTH-1:0] cu_isolate_gen_i;
++`endif
+     output  logic     [CONTEXT_COUNT-1:0]                        rob_full_ctx;
+     output  logic     [`ROB_DEPTH_WIDTH-1:0]                     rob_entry_rob2dp;
+ 
+@@ -198,6 +210,13 @@
+       logic     [`ROB_DEPTH-1:0][$clog2(`VLENB):0] c_rt_ff_tail_index;
+       logic     [`ROB_DEPTH-1:0][`VLENB-1:0]       c_rt_ff_strobe;
+       logic     [`ROB_DEPTH-1:0]                   c_is_ff;
++`ifdef CN_CU_MULTI
++      wire [`ROB_DEPTH_WIDTH-1:0] iso_entry = cu_isolate_entry_i[c];
++      wire [`CN_FLUSH_GEN_WIDTH-1:0] iso_gen = cu_isolate_gen_i[c];
++      wire iso_live = cu_isolate_valid_i[c] && c_entry_valid_idx[iso_entry] &&
++                      c_entry_gen_idx[iso_entry] == iso_gen;
++      assign cu_epoch_empty_o[c] = !(|c_epoch_inflight);
++`endif
+ 
+       assign ctx_trap_in[c] = rt_any_valid && (rt_ctx_sel == c) &&
+                               c_uop_valid_rob2rt[0] &&
+@@ -307,6 +326,12 @@
+               next_epoch_inflight[trap_gen_rmp2rob] =
+                 next_epoch_inflight[trap_gen_rmp2rob] - 6'd1;
+           end
++`ifdef CN_CU_MULTI
++          // A flushed epoch still owes its own credit, but must never
++          // complete a different epoch's occupant of the same slot.
++          if (cu_isolate_valid_i[c] && next_epoch_inflight[iso_gen] != '0)
++            next_epoch_inflight[iso_gen] -= 6'd1;
++`endif
+         end
+       end
+ 
+@@ -371,6 +396,9 @@
+         end else if (slice_clear) begin
+           c_uop_done <= '0;
+         end else begin
++`ifdef CN_CU_MULTI
++          if (iso_live) c_uop_done[iso_entry] <= 1'b1;
++`endif
+           for (int k = 0; k < `NUM_RT_UOP; k++) begin
+             if (c_rt_pop[k])
+               c_uop_done[c_wind_rptr[k]] <= 1'b0;
+@@ -390,11 +418,18 @@
+           c_trap_flag <= '0;
+         end else if (slice_clear) begin
+           c_trap_flag <= '0;
+-        end else if (trap_valid_rmp2rob && trap_ready_rob2rmp &&
++        end else begin
++`ifdef CN_CU_MULTI
++          for (int k = 0; k < `NUM_RT_UOP; k++) begin
++            if (c_rt_pop[k]) c_trap_flag[c_wind_rptr[k]] <= 1'b0;
++          end
++`endif
++          if (trap_valid_rmp2rob && trap_ready_rob2rmp &&
+                      (owner_slot(trap_owner_rmp2rob) == c) &&
+                      c_entry_valid_idx[trap_rob_entry_rmp2rob] &&
+                      (c_entry_gen_idx[trap_rob_entry_rmp2rob] == trap_gen_rmp2rob)) begin
+-          c_trap_flag[trap_rob_entry_rmp2rob] <= 1'b1;
++            c_trap_flag[trap_rob_entry_rmp2rob] <= 1'b1;
++          end
+         end
+       end
+ 
+@@ -406,13 +441,20 @@
+         end else begin
+           logic [`ROB_DEPTH-1:0] next_canc;
+           next_canc = c_cancelled_flag;
++`ifdef CN_CU_MULTI
++          // Pop wins over a sticky cancel. Otherwise the last canceled
++          // entry poisons the same physical ROB slot on its next use.
++          if (ctx_cancel_i[c]) next_canc |= c_entry_valid_idx;
++`endif
+           for (int k = 0; k < `NUM_RT_UOP; k++) begin
+             if (c_rt_pop[k])
+               next_canc[c_wind_rptr[k]] = 1'b0;
+           end
++`ifndef CN_CU_MULTI
+           if (ctx_cancel_i[c]) begin
+             next_canc = next_canc | c_entry_valid_idx;
+           end
++`endif
+           c_cancelled_flag <= next_canc;
+         end
+       end
+@@ -455,7 +497,13 @@
+       `ifdef ZVE32F_ON
+         assign slice_rd_data[c][i].fpexp            = c_res_mem[c_wind_rptr[i]].fpexp;
+       `endif
++`ifdef CN_CU_MULTI
++        // Suppress architectural writes, flags and traps on the cancel
++        // edge itself. The retire unit can still drain completed entries.
++        assign slice_rd_data[c][i].cancelled = ctx_cancel_i[c] || c_cancelled_flag[c_wind_rptr[i]];
++`else
+         assign slice_rd_data[c][i].cancelled        = c_cancelled_flag[c_wind_rptr[i]];
++`endif
+         assign slice_rd_data[c][i].owner_id         = (`CN_OWNER_ID_WIDTH)'(c);
+ 
+         always_comb begin

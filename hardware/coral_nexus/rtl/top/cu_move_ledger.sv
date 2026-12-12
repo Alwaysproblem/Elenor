@@ -8,6 +8,7 @@ module cu_move_ledger import c033_event_pkg::*; #(
   // Non-MFE actions reserve the same reliable terminal resource at their physical grant/open.
   input logic submit_move_i, input logic [31:0] dependencies_i,
   input logic [CONTEXTS-1:0] cancel_context_i, release_context_i,
+  input logic [CONTEXTS-1:0] local_settled_i,
   input owner_t [CONTEXTS-1:0] live_owner_i,
   input event_key_t [CONTEXTS-1:0] context_release_key_i,
   output logic reserve_request_o,
@@ -46,6 +47,10 @@ module cu_move_ledger import c033_event_pkg::*; #(
   function automatic logic dep_ready(input int idx);
     logic ok;
     ok=1;
+    // A canceled END or phase may have reached COMPLETING before the
+    // abort fence closed. It must not pin the publication port while
+    // its owner drains. An MFE result already has its own terminal.
+    if(cancelled[idx] && !is_move[idx] && !local_settled_i[idx/EVENTS]) return 0;
     for(int j=0;j<EVENTS;j++) if(deps[idx][j] &&
       (delivered_owner[(idx/EVENTS)*EVENTS+j]!=owner[idx] ||
        delivered[(idx/EVENTS)*EVENTS+j]<ordinal[idx])) ok=0;
@@ -147,7 +152,10 @@ module cu_move_ledger import c033_event_pkg::*; #(
         state[tr]<=COMPLETING;
         success[tr]<=terminal_ok_i && !cancelled[tr] && !cancel_hit(tr);
       end
-      if(publish_valid_o && !publish_ready_i) begin pub_hold<=1;pub_hold_slot<=$bits(pub_hold_slot)'(pr);end
+      if(publish_valid_o && !publish_ready_i) begin
+        pub_hold<=is_move[pr] || cancelled[pr] || !cancel_hit(pr) || local_settled_i[pr/EVENTS];
+        pub_hold_slot<=$bits(pub_hold_slot)'(pr);
+      end
       else if(publish_valid_o) begin
         pub_hold<=0;
         delivered[pr]<=ordinal[pr];delivered_owner[pr]<=owner[pr];

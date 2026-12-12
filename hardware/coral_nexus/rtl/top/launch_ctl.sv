@@ -79,7 +79,8 @@
 // accepted endpoint owner's generation: a slot whose native generation is
 // behind (an earlier Task closed, or a ticket was compensated before it ran)
 // is advanced one single-cycle pulse at a time, each only while the Core
-// reports that Context drained and each followed by waiting for the native
+// reports that Context drained, and, for a CU launch, its prior physical
+// and terminal obligations are closed. Each pulse waits for the native
 // increment to be observed (never a second pulse on the control latency).
 // Nothing is advanced for a generation no accepted Task requires; a target
 // outside the native 16-bit width or behind the native generation is an
@@ -122,6 +123,7 @@ module launch_ctl
 ) (
 `ifdef CN_CU_EXEC_N1
   input logic cu_exec_session_i,
+  input logic [CONTEXT_COUNT-1:0] cu_reuse_ok_i,
   input logic [PROG_SLOTS-1:0] cu_policy_active_i,
   input logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes_i,
   input logic [PROG_SLOTS-1:0][5:0] cu_bindings_i,
@@ -451,10 +453,11 @@ module launch_ctl
         lc_native_slot[c]=1'b0;
         lc_class_conflict[c]=lc_vme_required[c];
         lc_native_gate_ok[c]=1'b0;
-        if(lc_slot_idx[c]<PROG_SLOTS) begin
-          int phys;
-          phys=int'(ident_addr_i[64*lc_slot_idx[c]+:64]/SLOT_BYTES);
-          if(phys>=0 && phys<PROG_SLOTS) begin
+        // The CAM index and physical PROGRAM slot need not be the same.
+        // Match the whole aligned address; never truncate a quotient to int.
+        for (int phys=0; phys<PROG_SLOTS; phys++) begin
+          if (lc_slot_idx[c]<PROG_SLOTS &&
+              ident_addr_i[64*lc_slot_idx[c]+:64]==64'(phys)*64'(SLOT_BYTES)) begin
             lc_native_gate_ok[c]=cu_policy_active_i[lc_slot_idx[c]];
             if(lc_native_gate_ok[c] && (ep_place_reserved_bytes_i[c*64+:64]!=64'(cu_frame_bytes_i[phys]) ||
                 ep_desc_count_i[c*64+:64]!=64'(cu_bindings_i[phys]))) lc_class_conflict[c]=1'b1;
@@ -767,6 +770,9 @@ module launch_ctl
       gen_ok_v[c]   = ep_ctx_accepted_i[c] && !gen_bad_v[c] &&
                       (native_gen[c] == ep_ctx_owner_i[c].ctx.ctx_generation[15:0]);
       advance_v[c]  = ep_ctx_accepted_i[c] && !gen_bad_v[c] && !gen_ok_v[c] &&
+`ifdef CN_CU_EXEC_N1
+                      (!cu_exec_session_i || cu_reuse_ok_i[c]) &&
+`endif
                       core_backend_drained_i[c] && !adv_wait[c];
       // the launch grant needs the Core's native generation == the target,
       // a fully resolved identity+placement slot, and the native gate

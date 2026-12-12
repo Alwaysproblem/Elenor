@@ -36,6 +36,8 @@ class BankedRf(p: Parameters, extraWritePorts: Int = 2) extends Module {
     val perCtxGen   = Input(Vec(p.contextCount, UInt(p.ctxGenerationBits.W)))
     val perCtxReset = Input(Vec(p.contextCount, Bool()))
     val perCtxFlush = Input(Vec(p.contextCount, Bool()))
+    val cuCancel  = p.cuMulti.map(_ => Input(Vec(p.contextCount, Bool())))
+    val cuDiscard = p.cuMulti.map(_ => Input(Vec(p.contextCount, UInt(p.scalarRegCount.W))))
 
     // Decode cycle (selected Context).
     val readAddr  = Vec(p.instructionLanes * 2, new RegfileReadAddrIO(p))
@@ -139,6 +141,7 @@ class BankedRf(p: Parameters, extraWritePorts: Int = 2) extends Module {
     bank.io.debugBusPort.idx := io.debugBusPort.idx
     bank.io.debugWriteValid  := (effDmCtx === b.U) && io.debugWriteValid
     bank.io.pipelineFlush    := io.perCtxFlush(b)
+    bank.io.cuDiscard.foreach(_ := io.cuDiscard.get(b))
 
     for (j <- 0 until totalWritePorts) {
       val ownerMatch = (io.writeData(j).bits.owner.ctx_slot === b.U) &&
@@ -147,7 +150,8 @@ class BankedRf(p: Parameters, extraWritePorts: Int = 2) extends Module {
       bank.io.writeData(j).bits.addr  := io.writeData(j).bits.addr
       bank.io.writeData(j).bits.data  := io.writeData(j).bits.data
       // Single-bank Regfile stores per-bank GPRs/scoreboard; owner routing was validated above.
-      bank.io.writeMask(j).valid      := io.writeMask(j).valid
+      // Mask the write, not the return: scalar work still clears its scoreboard.
+      bank.io.writeMask(j).valid := io.writeMask(j).valid || io.cuCancel.map(_(b)).getOrElse(false.B)
     }
 
     io.perCtxScoreboardRegd(b) := bank.io.scoreboard.regd
@@ -174,6 +178,8 @@ class BankedFRegfile(p: Parameters, n_read: Int, n_write: Int) extends Module {
     val perCtxGen    = Input(Vec(p.contextCount, UInt(p.ctxGenerationBits.W)))
     val perCtxReset  = Input(Vec(p.contextCount, Bool()))
     val perCtxFlush  = Input(Vec(p.contextCount, Bool()))
+    val cuCancel  = p.cuMulti.map(_ => Input(Vec(p.contextCount, Bool())))
+    val cuDiscard = p.cuMulti.map(_ => Input(Vec(p.contextCount, UInt(p.floatRegCount.W))))
 
     val read_ports     = Vec(n_read, new FRegfileRead(p))
     val write_ports    = Vec(n_write, new OwnedFRegfileWrite(p))
@@ -253,6 +259,8 @@ class BankedFRegfile(p: Parameters, n_read: Int, n_write: Int) extends Module {
 
     bank.io.dm_write_valid := (effDmCtx === b.U) && io.dm_write_valid
     bank.io.pipelineFlush  := io.perCtxFlush(b)
+    bank.io.cuCancel.foreach(_ := io.cuCancel.get(b))
+    bank.io.cuDiscard.foreach(_ := io.cuDiscard.get(b))
     bank.io.scoreboard_set := Mux(isDispSel, io.scoreboard_set, 0.U)
     bank.io.busPortAddr    := io.busPortAddr
     io.perCtxScoreboard(b) := bank.io.scoreboard

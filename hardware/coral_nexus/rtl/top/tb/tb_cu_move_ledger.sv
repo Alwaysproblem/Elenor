@@ -10,6 +10,7 @@ module tb_cu_move_ledger;
   bit move_kind=1; bit [31:0] dependencies;
   event_key_t held[8]; logic [31:0] base_tag;
   cu_move_ledger dut(.clk,.rst_n(rst),.submit_valid_i(sv),.mfe_ready_i(ready),.reserve_ready_i(credit),
+    .local_settled_i('1),
     .submit_move_i(move_kind),.dependencies_i(dependencies),.cancel_context_i({1'b0,can}),
     .live_owner_i({owner_t'('0),co}),.release_context_i({1'b0,release_wait}),
     .context_release_key_i({event_key_t'('0),rk}),.reserve_request_o(),

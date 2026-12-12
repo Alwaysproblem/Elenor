@@ -39,6 +39,13 @@
     .inbound_events_o(cu_input_events),.outbound_events_o(cu_output_events),.chain_ordinal_o(cu_chain_ordinal));
   logic [CONTEXT_COUNT-1:0][63:0] cu_epoch_full;
   logic [CONTEXT_COUNT-1:0][5:0] cu_desc_counts;
+  // The first fault remains sticky until recovery. Transfer its abort
+  // exactly once even if FAULT_REPORT is backpressured for many cycles.
+  always_ff @(posedge clk) begin
+    if (!rst_n || !flt_rec_valid || (fc_fault_ack && fc_fault_ack_tile==TILE_ID && flt_clear_ready))
+      cu_abort_sent <= 1'b0;
+    else if (cu_abort_ready) cu_abort_sent <= 1'b1;
+  end
   for(genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_eligible
     wire [PROG_SLOT_W-1:0] cam=lc_ctx_slot[c];
     wire [447:0] identity=ep_launch_program_flat[c*448+:448];
@@ -52,12 +59,41 @@
     assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
     assign cu_operands_closed[c]=!cu_half_busy[c] &&
         !(|(cu_operand_busy & (cu_mapping[c][0] | cu_mapping[c][1])));
+    wire [32:0] next_late={1'b0,cu_late_count[c]}+33'(cu_late_delta[c]);
+    always_ff @(posedge clk) begin
+      if (!rst_n) cu_late_count[c]<='0;
+      else cu_late_count[c]<=next_late[32] ? '1 : next_late[31:0];
+    end
+`else
+    assign cu_owner_idle[c]=!zvt_busy;
+    assign cu_operands_closed[c]=1'b1;
 `endif
+    // The registered first fault freezes the matching owner before the
+    // endpoint consumes its abort. A canceled waiter still owes its credits.
+    assign cu_fail_stop[c]=ep_ctx_cancelled[c] || (cu_exec_session_i && ep_ctx_accepted[c] &&
+        flt_rec_valid && (flt_rec.severity==2 || flt_rec.owner==ep_ctx_owner[c]));
+    always_ff @(posedge clk) begin
+      if (!rst_n || !ep_ctx_accepted[c] || core_entry_start_valid[c]) cu_stop_seen[c]<=0;
+      else if (core_task_retired[c] && ep_ctx_owner[c].ctx.ctx_generation==64'(core_per_ctx_gen[c*16+:16]))
+        cu_stop_seen[c]<=1;
+    end
+    assign cu_end_drained[c]=core_backend_drained[c] && vec_drain[c] &&
+                             !vec_outstanding[c] && lsu_outstanding[c]==0;
+    cu_owner_gate u_close(
+      .mfe_busy_i(cu_ledger_mfe[c]),.lsu_busy_i(lsu_outstanding[c]!=0),
+      .vec_busy_i(!vec_drain[c] || vec_outstanding[c]),
+      .engine_busy_i(!cu_engine_closed[c] || !cu_owner_idle[c]),
+      .operand_busy_i(!cu_operands_closed[c]),.ledger_busy_i(cu_outstanding[c]),
+      .w6_busy_i(cu_w6_live[c] || ev_armed[c]),.endpoint_busy_i(cu_old_terminal[c]),
+      .backend_busy_i(!core_backend_drained[c]),.cancel_i(cu_fail_stop[c]),
+      .stop_i(cu_stop_seen[c]),.visible_i(final_store_visible_q[c]),
+      .late_closed_o(cu_late_closed[c]),.drained_o(cu_drained[c]),
+      .finish_o(cu_finish_ok[c]),.reuse_o(cu_reuse_ok[c]));
     assign cu_epoch_full[c]=identity[384+:64];
     assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
     assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
-      .invalidate_i(ep_ctx_cancelled[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
+      .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
       .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam]),.program_ready_i(is_ready[cam] && is_resident[cam]),
       .task_setup_ready_i(lc_setup_ready[c] && ep_place_valid[c] && ep_ctx_accepted[c] &&
         cu_frame_bytes[phys]==ep_place_reserved[c*64+:64] && cu_stack_tops[phys]<=cu_frame_bytes[phys] &&
@@ -86,7 +122,7 @@
       vec_rsp[cu_vctx[0]].owner==cu_vec_owner && vec_rsp[cu_vctx[0]].final_state==c031_lsu_pkg::COMPLETED &&
       (&vec_rsp[cu_vctx[0]].bmask);
   cu_operand_ingress u_cu_ingress(
-    .clk,.rst_n,.live_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
+    .clk,.rst_n,.live_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(cu_fail_stop),
     .stream_i(cu_stream),.generation_i(core_per_ctx_gen),.phase_i(cu_phase_id),.mapping_i(cu_mapping),
     .offer_i(cu_input_offer && cu_input_match),.accepted_i(cu_input_accept),.ctx_i(hx_ctx),
     .slot_i(cu_input_slot),.group_i(cu_input_group),.side_i(cu_input_side),.block_i(cu_input_block),
@@ -105,9 +141,9 @@
 `endif
   cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS),.INSTANCES(CU_INSTANCES)) u_cu_issue(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(cu_request_rs),
-    .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
+    .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(cu_fail_stop),
     .task_pairs_i(cu_task_pairs),
-    .end_drain_i(core_backend_drained & vec_drain & ~vec_outstanding),
+    .end_drain_i(cu_end_drained),
 `ifdef CN_CU_MULTI
     // W2 appends the seventh, immediate-only kind after the six T004 carriers.
     .select_i(new_head && cu_helper_kind==3'd6),.operation_valid_i(cu_operation_valid),.operation_i(cu_operation),
@@ -124,10 +160,8 @@
     .consumed_o(cu_consumed),.input_offer_o(cu_input_offer),.input_allow_i(cu_input_allow),
     .operands_closed_i(cu_operands_closed),
     .release_valid_o(cu_release_valid),.release_txn_o(cu_release_txn),
-    .engine_closed_i(cu_engine_closed & cu_owner_idle),
-`else
-    .engine_closed_i(cu_engine_closed & {CONTEXT_COUNT{!zvt_busy}}),
 `endif
+    .engine_closed_i(cu_engine_closed & cu_owner_idle),
     .owner_i(ep_ctx_owner),.issue_gen_i(cu_request_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
     .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_enabled),.a(cu_request_action),.bind_cap_i(cu_binding),
     .chain_ordinal_i(cu_chain_ordinal),.input_mask_i(cu_input_events),.output_mask_i(cu_output_events),
@@ -141,14 +175,11 @@
     .term_i(mfe_term),.term_ready_o(cu_term_ready),.cancel_valid_o(cu_cancel_valid),.cancel_txn_o(cu_cancel_txn),
     .alloc_valid_o(cu_alloc_valid),.alloc_can_i(cu_alloc_can),.alloc_reject_i(ev_alloc_reject),.alloc_key_o(cu_alloc_key),
     .alloc_kind_o(cu_alloc_kind),.comp_valid_o(cu_comp_valid),.comp_o(cu_comp),
-`ifdef CN_CU_MULTI
     .comp_ready_i(cu_comp_stored),
-`else
-    .comp_ready_i(ev_comp_ready[0]),
-`endif
     .wait_valid_o(cu_wait_valid),.wait_key_o(cu_wait_key),.wait_ready_i(ev_wait_ready),.wait_reject_i(ev_wait_reject),
     .wait_park_i(ev_wait_park),.wait_dok_i(ev_wait_dok),.wait_dfail_i(ev_wait_dfail),
     .armed_i(ev_armed),.wake_ok_i(ev_wake_ok),.wake_fail_i(ev_wake_fail),.outstanding_o(cu_outstanding),
+    .mfe_inflight_o(cu_ledger_mfe),
     .chain_active_o(cu_chain_active),.any_protocol_error_o(cu_stale_terminal));
   assign hx_adp_ready=cu_exec_session_i && !cu_legacy_pass ? cu_issue_ready : cu_legacy_ready;
   assign nx_rsp=cu_exec_session_i && !cu_legacy_pass ? cu_issue_rsp : cu_legacy_rsp;

@@ -1,0 +1,24 @@
+{
+  "module": "cu_owner_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "mfe_busy_i", "width": 1 },
+    { "name": "lsu_busy_i", "width": 1 },
+    { "name": "vec_busy_i", "width": 1 },
+    { "name": "engine_busy_i", "width": 1 },
+    { "name": "operand_busy_i", "width": 1 },
+    { "name": "ledger_busy_i", "width": 1 },
+    { "name": "w6_busy_i", "width": 1 },
+    { "name": "endpoint_busy_i", "width": 1 },
+    { "name": "backend_busy_i", "width": 1 },
+    { "name": "cancel_i", "width": 1 },
+    { "name": "stop_i", "width": 1 },
+    { "name": "visible_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "late_closed_o", "width": 1 },
+    { "name": "drained_o", "width": 1 },
+    { "name": "finish_o", "width": 1 },
+    { "name": "reuse_o", "width": 1 }
+  ]
+}

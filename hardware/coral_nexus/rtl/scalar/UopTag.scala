@@ -380,6 +380,7 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   val cuReleaseTxn   = p.cuMulti.map(_ => Input(UInt(32.W)))
   val cuCancel      = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
   val cuBusy        = p.cuMulti.map(m => Output(UInt(m.slots.W)))
+  val cuVectorQuiet = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
   val cuCommitValid = p.cuMulti.map(m => Output(UInt(m.slots.W)))
   val cuCommitTag   = p.cuMulti.map(m => Output(UInt((m.slots * p.nativeRobTagBits).W)))
   val cuFlagValid   = p.cuMulti.map(m => Output(UInt(m.flags.W)))
@@ -417,6 +418,7 @@ class CuMultiPorts(p: Parameters) extends Bundle {
     child.cuReleaseTxn.get := cuReleaseTxn.get
     child.cuCancel.get := cuCancel.get
     cuBusy.get := child.cuBusy.get
+    cuVectorQuiet.get := child.cuVectorQuiet.get
     cuCommitValid.get := child.cuCommitValid.get
     cuCommitTag.get := child.cuCommitTag.get
     cuFlagValid.get := child.cuFlagValid.get
@@ -434,6 +436,8 @@ class CoreContextIO(p: Parameters) extends CuMultiPorts(p) {
   val cuSelectPc  = p.cuMulti.map(_ => Output(UInt(p.programCounterBits.W)))
   val cuPending   = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
   val cuIntervene = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
+  val cuScalarIsolate = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
+  val cuLsuQuiet = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
   val ctxSelect = Input(UInt(p.ctxBits.W)) // DM/debug bank ownership ONLY (C027):
   // routes DM CSR/GPR/FPR debug accesses and debug-mode entry to the selected bank.
   // It NEVER steers instruction issue — `issueCtx` observes the RR selection.

@@ -21,7 +21,8 @@ wire cncu_publish /*verilator public_flat*/ = cu_comp_valid && u_cu_issue.comp_r
 wire [511:0] cncu_pub_owner /*verilator public_flat*/ = `CU_LED.publish_owner_o;
 wire [63:0] cncu_pub_slot /*verilator public_flat*/ = cu_comp.key.local_event_id;
 wire [63:0] cncu_pub_inc /*verilator public_flat*/ = cu_comp.key.seq;
-wire cncu_pub_ok /*verilator public_flat*/ = `CU_LED.publish_ok_o;
+// A previously held ledger candidate can be cancelled before W6 accepts it.
+wire cncu_pub_ok /*verilator public_flat*/ = cu_comp.status == c033_event_pkg::EV_DONE;
 wire cncu_phase_fire /*verilator public_flat*/ = u_cu_issue.signal_phase &&
     u_cu_issue.legacy_pass_o && u_cu_issue.legacy_fire_i;
 wire [4:0] cncu_phase_index /*verilator public_flat*/ = u_cu_issue.index;
@@ -149,10 +150,18 @@ for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_wait
   assign cncu_wait_frame[c] = u_cu_issue.release_key[c].event_generation;
 end
 wire [RV_RET_LANES-1:0] cncu_rv_done /*verilator public_flat*/ = rv_ret_valid & rv_ret_vtmv;
+wire [RV_RET_LANES-1:0] cncu_stop /*verilator public_flat*/;
 wire cncu_rv_ctx [RV_RET_LANES] /*verilator public_flat*/;
 wire [15:0] cncu_rv_gen [RV_RET_LANES] /*verilator public_flat*/;
 wire [31:0] cncu_rv_seq [RV_RET_LANES] /*verilator public_flat*/;
 for (genvar r=0;r<RV_RET_LANES;r++) begin : g_cu_probe_vtmv
+  // The Core's taskRetRetired is sticky. Match the saved STOP owner to
+  // the real retirement beat, not the earlier CSR fire or a later drain.
+  localparam int C = r / RETIRE_LANES;
+  assign cncu_stop[r] = core_task_stop_valid[C] && rt_owner_valid[r] &&
+      rt_owner_gen[r*16+:16] == ts_owner_gen_flat[C*16+:16] &&
+      rt_owner_seq[r*32+:32] == ts_owner_seq_flat[C*32+:32] &&
+      rt_owner_subop[r*8+:8] == ts_owner_subop_flat[C*8+:8];
   assign cncu_rv_ctx[r] = rv_ret_ctx[r];
   assign cncu_rv_gen[r] = rv_ret_gen[r];
   assign cncu_rv_seq[r] = rv_ret_seq[r];
@@ -208,6 +217,10 @@ wire [CONTEXT_COUNT-1:0] cncu_active /*verilator public_flat*/ = u_cu_issue.acti
 wire [CONTEXT_COUNT-1:0] cncu_phase_release /*verilator public_flat*/ = u_cu_issue.phase_release;
 wire [CONTEXT_COUNT-1:0] cncu_settled /*verilator public_flat*/ = u_cu_issue.engine_closed_i;
 wire [511:0] cncu_lease_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_lease_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_phase_ack /*verilator public_flat*/ = u_cu_issue.phase_ack;
+wire cncu_bank_release /*verilator public_flat*/ = cu_release_valid;
+wire [31:0] cncu_release_txn /*verilator public_flat*/ = cu_release_txn;
 wire [63:0] cncu_phase [CONTEXT_COUNT] /*verilator public_flat*/;
 wire [3:0] cncu_map [2*CONTEXT_COUNT] /*verilator public_flat*/;
 // The grant is per logical slot. Its two independently reusable bank routes
@@ -217,11 +230,13 @@ wire [5:0] cncu_chain [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire [31:0] cncu_chain_tag [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire cncu_am_bank [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire cncu_end [4*CONTEXT_COUNT] /*verilator public_flat*/;
+wire cncu_abort_chain [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire cncu_closing [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire cncu_published [4*CONTEXT_COUNT] /*verilator public_flat*/;
 wire cncu_ack [4*CONTEXT_COUNT] /*verilator public_flat*/;
 for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_phase
   assign cncu_lease_owner[c] = u_cu_issue.grant_owner[c];
+  assign cncu_lease_gen[c] = u_cu_issue.grant_owner[c].ctx.ctx_generation;
   assign cncu_phase[c] = u_cu_issue.grant_id[c];
   for (genvar s=0;s<2;s++) begin : g_slot
     assign cncu_map[2*c+s] = 4'(u_cu_issue.mapping[c][s]);
@@ -233,12 +248,134 @@ for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_phase
       assign cncu_chain_tag[I] = u_cu_issue.chain_tags[c][S];
       assign cncu_am_bank[I] = u_cu_issue.chain_banks[c][S];
       assign cncu_end[I] = u_cu_issue.chain_end[c][S];
+      assign cncu_abort_chain[I] = u_cu_issue.abort_chain[c][S];
       assign cncu_closing[I] = u_cu_issue.chain_closing[c][S];
       assign cncu_published[I] = u_cu_issue.chain_published[c][S];
       assign cncu_ack[I] = u_cu_issue.terminal_ack[c][S];
     end
   end
 end
+
+// Observe reservation, source offer, transfer and sticky application on
+// their own buses. The accepted txn lives in the selected ledger record;
+// neither the current descriptor nor a helper-head slot identifies it.
+localparam int CU_KEY_W = $bits(c033_event_pkg::event_key_t);
+wire cncu_alloc /*verilator public_flat*/ = u_events.alloc_fire;
+wire [31:0] cncu_alloc_tag /*verilator public_flat*/ = `CU_LED.txn_o;
+wire [CU_KEY_W-1:0] cncu_alloc_key /*verilator public_flat*/ = u_events.alloc_key_i;
+wire [63:0] cncu_alloc_prod /*verilator public_flat*/ = u_events.alloc_producer_i;
+wire [1:0] cncu_alloc_kind /*verilator public_flat*/ = u_events.alloc_kind_i;
+wire cncu_offer /*verilator public_flat*/ = cu_comp_valid;
+wire [CU_KEY_W-1:0] cncu_offer_key /*verilator public_flat*/ = cu_comp.key;
+wire [63:0] cncu_offer_prod /*verilator public_flat*/ = cu_comp.producer_id;
+wire [2:0] cncu_offer_status /*verilator public_flat*/ = cu_comp.status;
+wire [63:0] cncu_offer_error /*verilator public_flat*/ = cu_comp.error_code;
+wire cncu_pub_selected /*verilator public_flat*/ = `CU_LED.pr >= 0;
+wire [31:0] cncu_pub_tag /*verilator public_flat*/ =
+    cncu_pub_selected ? `CU_LED.tag[`CU_LED.pr] : '0;
+wire cncu_tx /*verilator public_flat*/ = u_events.comp_valid_i[0] && u_events.comp_ready_o[0];
+wire cncu_stored /*verilator public_flat*/ = cu_comp_stored;
+wire cncu_refused /*verilator public_flat*/ = cu_comp_refused;
+wire cncu_collision /*verilator public_flat*/ = cu_comp_collision;
+wire cncu_w6_fire /*verilator public_flat*/ = u_events.comp_fire;
+wire [EV_SOURCES-1:0] cncu_w6_source /*verilator public_flat*/ = u_events.comp_ready_o;
+wire [CU_KEY_W-1:0] cncu_w6_key /*verilator public_flat*/ = u_events.comp_g.key;
+wire [63:0] cncu_w6_prod /*verilator public_flat*/ = u_events.comp_g.producer_id;
+wire [2:0] cncu_w6_status /*verilator public_flat*/ = u_events.comp_g.status;
+wire [63:0] cncu_w6_error /*verilator public_flat*/ = u_events.comp_g.error_code;
+wire cncu_w6_apply /*verilator public_flat*/ = u_events.comp_apply;
+wire cncu_wait /*verilator public_flat*/ = u_cu_issue.wait_taken;
+wire [CU_KEY_W-1:0] cncu_wait_key /*verilator public_flat*/ = u_events.wait_keys_i[0];
+wire cncu_wait_park /*verilator public_flat*/ = ev_wait_park;
+wire cncu_wait_ok /*verilator public_flat*/ = ev_wait_dok;
+wire cncu_wait_fail /*verilator public_flat*/ = ev_wait_dfail;
+wire [CONTEXT_COUNT-1:0] cncu_wait_release /*verilator public_flat*/ = u_cu_issue.release_valid;
+wire [CONTEXT_COUNT-1:0] cncu_wait_release_ok /*verilator public_flat*/ = u_cu_issue.wait_success;
+wire [CU_KEY_W-1:0] cncu_release_key [CONTEXT_COUNT] /*verilator public_flat*/;
+
+// Keep the registered tracker receipts in their observed cycle. A reject
+// can clear an accepted parent without producing VMERT or RVV retirement.
+`define CU_TRACK u_vme_engine.u_settle
+wire cncu_tracker_fault /*verilator public_flat*/ = `CU_TRACK.fault_o;
+wire [VME_N-1:0] cncu_reject /*verilator public_flat*/ = `CU_TRACK.reject_valid_i;
+wire cncu_reject_ctx [VME_N] /*verilator public_flat*/;
+wire [15:0] cncu_reject_gen [VME_N] /*verilator public_flat*/;
+wire [63:0] cncu_reject_tag [VME_N] /*verilator public_flat*/;
+for (genvar l=0;l<VME_N;l++) begin : g_cu_probe_reject
+  assign cncu_reject_ctx[l] = `CU_TRACK.reject_ctx_i[l];
+  assign cncu_reject_gen[l] = `CU_TRACK.reject_gen_i[l];
+  assign cncu_reject_tag[l] = `CU_TRACK.reject_tag_i[l];
+end
+wire [CONTEXT_COUNT-1:0] cncu_isolate /*verilator public_flat*/ = cu_isolate_fire;
+wire [63:0] cncu_isolate_tag [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [7:0] cncu_matrix_count [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [2:0] cncu_settle_count [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [4:0] cncu_late_delta [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_late_count [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_ticket_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [15:0] cncu_core_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [8:0] cncu_close_busy [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [30:0] cncu_close_flags [CONTEXT_COUNT] /*verilator public_flat*/;
+for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_closure
+  `define CU_GATE g_cu_eligible[c].u_close
+  assign cncu_release_key[c] = u_cu_issue.release_key[c];
+  assign cncu_ticket_gen[c] = ep_ctx_owner[c].ctx.ctx_generation;
+  assign cncu_core_gen[c] = core_per_ctx_gen[c*16+:16];
+  assign cncu_matrix_count[c] = cu_matrix_count[c];
+  assign cncu_settle_count[c] = `CU_TRACK.settle_count_o[c];
+  assign cncu_late_delta[c] = cu_late_delta[c];
+  assign cncu_late_count[c] = cu_late_count[c];
+  assign cncu_isolate_tag[c] = cu_isolate_tag[c];
+  // Sample gate inputs even when entry authorization was already revoked.
+  assign cncu_close_busy[c] = {`CU_GATE.endpoint_busy_i, `CU_GATE.backend_busy_i,
+      `CU_GATE.w6_busy_i, `CU_GATE.ledger_busy_i, `CU_GATE.operand_busy_i,
+      `CU_GATE.engine_busy_i, `CU_GATE.vec_busy_i, `CU_GATE.lsu_busy_i, `CU_GATE.mfe_busy_i};
+  assign cncu_close_flags[c][3:0] = {cu_reuse_ok[c], cu_finish_ok[c], cu_drained[c], cu_late_closed[c]};
+  assign cncu_close_flags[c][7:4] = {core_advance_gen[c], ep_ctx_accepted[c], ep_ctx_cancelled[c], cu_fail_stop[c]};
+  assign cncu_close_flags[c][11:8] = {core_backend_drained[c], w4_closed[c], final_store_visible_q[c], cu_stop_seen[c]};
+  assign cncu_close_flags[c][15:12] = {u_cu_issue.pending_park[c], u_endpoint.ts_aborted[c],
+      u_endpoint.ts_active[c], cu_live[c]};
+  assign cncu_close_flags[c][19:16] = {u_cu_issue.phase_failed[c], ev_wake_fail[c], ev_wake_ok[c], ev_armed[c]};
+  assign cncu_close_flags[c][23:20] = {u_cu_issue.cancelling[c], `CU_TRACK.overflow_o[c],
+      `CU_TRACK.stale_completion_o[c], `CU_TRACK.isolate_i[c]};
+  assign cncu_close_flags[c][27:24] = {core_exec_drained[c], u_cu_issue.operands_closed_i[c],
+      u_cu_issue.engine_closed_i[c], u_cu_issue.end_drain_i[c]};
+  assign cncu_close_flags[c][30:28] = {cu_scalar_isolate[c], cu_lsu_quiet[c], cu_vector_quiet[c]};
+  `undef CU_GATE
+end
+`undef CU_TRACK
+
+// The endpoint's terminal emitter is acknowledged at the external link,
+// not at enqueue. Its ticket stays reserved through the later ledger ACK.
+`define CU_TS u_endpoint.terminals
+wire cncu_task_start /*verilator public_flat*/ = `CU_TS.acc_start;
+wire cncu_task_drain /*verilator public_flat*/ = `CU_TS.acc_drain;
+wire cncu_task_retire /*verilator public_flat*/ = `CU_TS.acc_retire;
+wire cncu_task_finish /*verilator public_flat*/ = `CU_TS.acc_finish;
+wire [63:0] cncu_task_seq /*verilator public_flat*/ = `CU_TS.drain_evidence_seq_i;
+wire cncu_task_reclaimed /*verilator public_flat*/ = `CU_TS.local_reclaimed_i;
+wire cncu_task_w4 /*verilator public_flat*/ = `CU_TS.w4_closed_i;
+// Only the first abort writes status/ref. A later matching cancel can hit
+// the same live record, but cannot change the failure selected by FINISH.
+wire cncu_task_abort /*verilator public_flat*/ = `CU_TS.abort_hit && !`CU_TS.aborted_o[`CU_TS.sel_abort];
+wire [511:0] cncu_abort_owner /*verilator public_flat*/ = `CU_TS.abort_owner_i;
+wire [1:0] cncu_abort_status /*verilator public_flat*/ = `CU_TS.abort_status_i;
+wire [63:0] cncu_abort_ref /*verilator public_flat*/ = `CU_TS.abort_ref_i;
+wire cncu_task_msg /*verilator public_flat*/ = `CU_TS.msg_valid_o;
+wire cncu_msg_ready /*verilator public_flat*/ = `CU_TS.msg_ready_i;
+wire [511:0] cncu_msg_owner /*verilator public_flat*/ = `CU_TS.msg_o.owner;
+wire cncu_msg_completion /*verilator public_flat*/ = `CU_TS.msg_o.is_completion;
+wire [1:0] cncu_msg_status /*verilator public_flat*/ = `CU_TS.msg_o.status;
+wire [63:0] cncu_msg_ref /*verilator public_flat*/ = `CU_TS.msg_o.first_fault_ref;
+wire [63:0] cncu_msg_seq /*verilator public_flat*/ = `CU_TS.msg_o.drain_evidence_seq;
+`undef CU_TS
+wire cncu_retired /*verilator public_flat*/ = ep_ctx_retired;
+wire [63:0] cncu_retired_slot /*verilator public_flat*/ = ep_retired_slot;
+wire [63:0] cncu_retired_gen /*verilator public_flat*/ = ep_retired_generation;
+wire [63:0] cncu_retired_frame /*verilator public_flat*/ = ep_retired_arena;
+wire cncu_task_clear /*verilator public_flat*/ = u_endpoint.reply_fire &&
+    u_endpoint.lc_op == c040_endpoint_pkg::L_COMPLETION_ACK && u_endpoint.lg_rsp_code == c040_endpoint_pkg::L_OK;
+wire [CTX_AW-1:0] cncu_clear_ctx /*verilator public_flat*/ = u_endpoint.lg_rsp_ctx;
 
 localparam int CU_PROBE_N = `CN_CU_INSTANCES;
 wire [3:0] cncu_busy /*verilator public_flat*/ = cu_phy_busy;

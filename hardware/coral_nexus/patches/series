@@ -44,3 +44,6 @@ coralnpu:w3/0602-cu-rvv-route-bridge.patch
 coralnpu:w3/0701-cu-am-datapath.patch
 coralnpu:w3/0702-cu-am-transport.patch
 coralnpu:w3/0801-cu-operand-transport.patch
+coralnpu:w4/0901-cu-lsu-quiet.patch
+coralnpu:w3/0901-cu-physical-quiet.patch
+coralnpu:w2/0901-cu-cancel-isolation.patch

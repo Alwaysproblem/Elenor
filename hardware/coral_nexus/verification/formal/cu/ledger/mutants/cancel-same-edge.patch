@@ -1,11 +1,11 @@
 --- a/top/cu_move_ledger.sv
 +++ b/top/cu_move_ledger.sv
-@@ -142,7 +142,7 @@
+@@ -150,7 +150,7 @@
        end
        if(terminal_i && tr>=0) begin
          state[tr]<=COMPLETING;
 -        success[tr]<=terminal_ok_i && !cancelled[tr] && !cancel_hit(tr);
 +        success[tr]<=terminal_ok_i && !cancelled[tr];
        end
-       if(publish_valid_o && !publish_ready_i) begin pub_hold<=1;pub_hold_slot<=$bits(pub_hold_slot)'(pr);end
-       else if(publish_valid_o) begin
+       if(publish_valid_o && !publish_ready_i) begin
+         pub_hold<=is_move[pr] || cancelled[pr] || !cancel_hit(pr) || local_settled_i[pr/EVENTS];

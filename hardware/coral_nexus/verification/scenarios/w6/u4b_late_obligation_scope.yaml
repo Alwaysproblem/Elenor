@@ -1,0 +1,15 @@
+# Cancel one pinned owner after both have retired MACs. The Group stops its peer.
+case: U4-b
+inject:
+  plan: hardware/coral_nexus/verification/scenarios/cu_pair_task_onetile.yaml
+  plan_sha256: 9b8972f7745b8edf92d8d1e9f90f44e1135094d7eb904e1dca0c59bd83fc7efe
+  package_root: out/coral_nexus/T010/packages
+  release_sha256: 4a118817fdafea9b090303e468755e4c3dddbe742d1440a3f3ddb71a5f2d73f3
+  oracle_sha256: eee24219b71a3b0d8526c70ae8df886a259db06cba36fa8b87d04582be05037f
+  mode: dual
+  trigger: dual_mac
+  ctx: 0
+  hold_cycles: 5
+expect:
+  native: { terminals: 2, late_drops: 0, fault_reports: 0 }
+  unit: { failed_chains: 1, late_drops: 0 }

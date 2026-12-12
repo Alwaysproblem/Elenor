@@ -457,6 +457,10 @@ entries:
     dst: nexus/vme/cu_operand_store.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_owner_gate.sv
+    dst: nexus/vme/cu_owner_gate.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/vme_settle_tracker.sv
     dst: nexus/vme/vme_settle_tracker.sv
     mode: add

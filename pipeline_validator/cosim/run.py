@@ -672,6 +672,7 @@ def drive_group(
   *,
   before_step: Callable[[int], None] | None = None,
   after_step: Callable[[int, TileGroup], None] | None = None,
+  closure_pending: Callable[[], bool] | None = None,
 ) -> ExecutionWindow:
   """One clock authority for the scalar smoke and the observed native loop."""
   ordered_ports = sorted(ports.items())
@@ -701,6 +702,10 @@ def drive_group(
     if done and group.sequencer.faulted and not group.reset_domain.is_done:
       # TileGroup.step reports task completion, not completion of the fail-stop reset FSM.
       done = False
+    if done and closure_pending is not None:
+      # Group completion can precede the final Tile-local credit. Keep the
+      # same clock, observers and original deadline through that receipt.
+      done = not closure_pending()
     collect_retirements()
     if after_step is not None:
       after_step(cycle, group)
@@ -800,6 +805,13 @@ def _run_cosim_impl(
     from .native_cu import run_plan as run_cu
 
     return run_cu(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
+  if isinstance(document, dict) and "schema" not in document and isinstance(document.get("case"), str):
+    from .cu_terminals import CASES
+
+    if document["case"] in CASES:
+      from .native_cu import run_plan as run_cu
+
+      return run_cu(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
   target = load_cs1_target(config_path)
   constraints = target["constraints"]
   num_tiles = int(constraints["tile_count"])

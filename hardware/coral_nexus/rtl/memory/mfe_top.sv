@@ -523,7 +523,8 @@ module mfe_top
     else begin
       if (r_dir_in[slot] ? !bind_r[bi] : !bind_w[bi]) code = ERR_PERMISSION;
       if (code == ERR_NONE &&
-          (r_boff[slot] > bind_size[bi] || r_bytes[slot] > bind_size[bi] - r_boff[slot]))
+          (mfe_extent_t'(r_boff[slot]) > bind_size[bi] ||
+           mfe_extent_t'(r_bytes[slot]) > bind_size[bi] - mfe_extent_t'(r_boff[slot])))
         code = ERR_RANGE;
     end
     if (code == ERR_NONE && (r_local[slot] > 32'(LOCAL_BYTES) ||
@@ -552,7 +553,7 @@ module mfe_top
       end
       for (int j = 0; j < BINDINGS; j++) begin
         bind_live_gated[j] <= 1'b0; bind_id[j] <= 32'd0; bind_gen[j] <= 32'd0;
-        bind_size[j] <= 32'd0; bind_r[j] <= 1'b0; bind_w[j] <= 1'b0;
+        bind_size[j] <= '0; bind_r[j] <= 1'b0; bind_w[j] <= 1'b0;
         bind_ctx[j] <= 32'd0; bind_cgen[j] <= 32'd0; bind_arena[j] <= 32'd0;
       end
       bind_released <= 64'd0; bind_refused <= 64'd0;

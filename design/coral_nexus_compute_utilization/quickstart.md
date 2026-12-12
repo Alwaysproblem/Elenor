@@ -81,6 +81,25 @@ sed -n "${line}p" "$d/passive/edges.jsonl" | jq '{edge, instance, owner, phase_g
 
 取同一行的 C2 操作数写入、C1 有效 PE 接受与 C0 读出。另查 `witnesses.pipeline.mfe_read_edges` 验证第一级重叠。`ctx0` 下还有迟到输入、旧读延迟和末次消费延迟三个独立冷启动窗口，不能用它们补齐基线缺失的交集。判定条件见 [T009](guides/T009.md)。
 
+## 取消、故障和旧代信用
+
+沿用前两节的 `E`、三份 package 与两份库。每例只改副本的 `inject.package_root`；基准计划、触发指令和期望值由 [W6 场景](../../hardware/coral_nexus/verification/scenarios/w6/)固定。每次执行使用新目录。
+
+```bash
+for src in "$H"/verification/scenarios/w6/u4?_*.yaml; do
+  id=$(basename "$src" .yaml)
+  case "$id" in u4b_*) n=2 ;; *) n=3 ;; esac
+  sed "s|^  package_root: .*|  package_root: $E/packages|" "$src" > "$E/$id.yaml"
+  "$CN" cosim --scenario "$E/$id.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --config "$H/configs/cu_c2_n$n.yaml" --library "$E/build$n/libcn_cosim.so" --out "$E/$id"
+  jq -e '.verdict == "PASS" and all(.runs[].witnesses.counts;
+    .accepted == .stored and .bank_releases == .sf and .failed_chains > 0)' "$E/$id/report.json"
+done
+"$CN" unit --suite w6 --config "$H/configs/cs1_c2.yaml" --out "$E/unit-w6"
+```
+
+这里的 `PASS` 表示正确处理了预期失败，不是算出了正常的 Y。`normal/services.json` 和 `passive/services.json` 记录收发链路；`passive/edges.jsonl` 中实例 0 的 `closure` 给出全 Tile 的 W6 实际存储、逐 Context 未清义务、Task 终态和最后一笔本地信用归还。换代与迟到重放在连续运行的 RTL bench 中验证，不能把两次冷启动当成复用。见 [T010](guides/T010.md)。
+
 ## N=4 双 Context（待 T014 正式目标）
 
 现有 `n4_unit_only` 不可构建。目标审批与接线完成后，按 [T014](guides/T014.md) 重建四实例库和包，分别运行 `ctx0`、`ctx1`、`dual`。双跑必须在同一 Tile 上同时持有两组互不重叠的双实例映射，逐链核对结果和回收。不能把上面的 N=3 命令只改一个数字当成支持。

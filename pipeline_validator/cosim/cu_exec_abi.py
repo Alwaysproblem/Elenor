@@ -31,8 +31,6 @@ from typing import Any
 
 import yaml
 
-from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
-
 from .abi import CN_ABI_VERSION, CnAbi, CnAbiError, CnBeginCfg, CnProgramSetup
 from .cu_abi import CnCuError, CuSetupIdentity, canonical_bytes
 
@@ -244,6 +242,10 @@ def verify_exec_receipt(library: Path | str, *, target: dict[str, Any] | None = 
   if manifest_sha != meta.get("materialize_manifest_sha256"):
     raise CuExecError("MANIFEST_DIGEST", "materialize manifest != receipt binding")
   if instances != 1:
+    # The C025 transport-only backend loads this module without the
+    # hardware tree on sys.path. Only a multi build has a source receipt.
+    from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
+
     try:
       source_sha = source_receipt(REPO, json.loads(manifest_bytes))
     except (ValueError, OSError) as exc:

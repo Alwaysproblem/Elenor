@@ -1,0 +1,11 @@
+--- a/vme/vme_settle_tracker.sv
++++ b/vme/vme_settle_tracker.sv
+@@ -281,8 +281,6 @@
+               else if (late_match(c, k)) late = late + 5'd1;
+ `endif
+               else begin
+-                stale = 1'b1;
+-                fault_o <= 1'b1;
+               end
+             end
+           end

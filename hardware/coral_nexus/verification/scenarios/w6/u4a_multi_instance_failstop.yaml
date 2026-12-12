@@ -1,0 +1,15 @@
+# Two slots in one Task. The unit bench also keeps a peer on the third instance.
+case: U4-a
+inject:
+  plan: hardware/coral_nexus/verification/scenarios/cu_dual_chain_onetile.yaml
+  plan_sha256: c09fe2c41027a79d9b577f4a45afaffb2b27d2d27ab2185cf1320dbf0228a46b
+  package_root: out/coral_nexus/T010/packages
+  release_sha256: f2ae180808b1081a7ec95847a13418d6b26dacec9045923a8c8bb7703804ebc3
+  oracle_sha256: eee24219b71a3b0d8526c70ae8df886a259db06cba36fa8b87d04582be05037f
+  mode: ctx0
+  trigger: first_vtmv
+  ctx: 0
+  hold_cycles: 6
+expect:
+  native: { terminals: 1, late_drops: 0, fault_reports: 0 }
+  unit: { failed_chains: 3, late_drops: 0 }

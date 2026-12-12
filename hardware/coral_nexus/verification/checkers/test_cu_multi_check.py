@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from hardware.coral_nexus.verification.checkers.cu_closure import _REUSE, _VISIBLE
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts, read_pair
 from hardware.coral_nexus.verification.checkers.cu_multi_check import (
   _compute,
@@ -323,6 +324,22 @@ def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
   change("wrong_rs_transaction", "pipeline", "rs_pop", "move_key")
   change("missing_drain_retirement", "frontend", "rv_done")
   change("wrong_terminal", "terminal", "w6_store", "incarnation")
+  change("missing_stop", "closure", "stop")
+  change("wrong_stop_owner", "closure", "stop", "op_seq")
+  change("missing_local_credit", "closure", "task_clear")
+  change("unreclaimed_frame", "closure", "task_finish", "local_reclaimed")
+  change("missing_w6_apply", "closure", "w6", "apply")
+  for name, stage, flag in (
+    ("lost_final_store", "task_drain", _VISIBLE),
+    ("premature_reuse", "task_finish", _REUSE),
+  ):
+    i = next(i for i, row in enumerate(rows) if any(e["stage"] == stage for e in row.get("closure", ())))
+    mutated = deepcopy(rows[i])
+    events = mutated["closure"]
+    ctx = next(e["owner"]["ctx_slot"] for e in events if e["stage"] == stage)
+    state = next(e for e in events if e["stage"] == "state" and e["ctx_slot"] == ctx)
+    state["flags"] ^= flag
+    reject(name, {i: mutated}, reason="premature finish/reuse")
   i = next(i for i, r in enumerate(rows) if r["D"])
   row = rows[i]
   word = row["D"][0]

@@ -12,6 +12,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hardware.coral_nexus.verification.checkers.cu_closure import check_success
 from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   CaptureError,
   Counts,
@@ -73,6 +74,7 @@ _TILE = _INSTANCE.union(
     "terminal",
     "phase_signal",
     "frontend",
+    "closure",
     "active_mask",
     "release_mask",
     "busy_mask",
@@ -189,8 +191,7 @@ def _frontend(
         or uint(e, "mt_index", 4) != matrix.mt
         or _modes().get((uint(e, "mtype", 32), uint(e, "vtype", 32))) != matrix.mode
         or (
-          matrix.step == "drain"
-          and decode_tss(uint(e, "drain_row", 32)) != (matrix.mt, matrix.drain_row)
+          matrix.step == "drain" and decode_tss(uint(e, "drain_row", 32)) != (matrix.mt, matrix.drain_row)
         )
       ):
         fail("rejected, repeated or mismatched matrix mode/row")
@@ -354,7 +355,7 @@ class _Instance:
         parent is None
         or not parent.checked
         or chain is None
-        or chain.ended
+        or 0 < chain.ended <= edge
         or parent.matrix.binding != chain.binding
       ):
         fail(f"{stage} without matching checked parent on this instance at edge {edge}")
@@ -385,9 +386,7 @@ class _Instance:
             or uint(item, "move_key", 32) != chain.entry["move_key"]
           ):
             fail("RS child owner, bank or transaction differs from E2")
-          if step == "mac" and (
-            uint(item, "vl", 8) != parent.tn or parent.final_leading_strip != edge
-          ):
+          if step == "mac" and (uint(item, "vl", 8) != parent.tn or parent.final_leading_strip != edge):
             fail("MAC extent or final leading strip differs from RS dequeue")
           if step == "drain":
             if lane != 0 or uint(item, "row", 8) != parent.matrix.drain_row:
@@ -502,12 +501,7 @@ def _check_bank(row: dict, chain: Chain, releasing: bool, busy: int) -> None:
       fail("missing or wrong END before W6")
     chain.ended = edge
   if releasing:
-    if (
-      not chain.ended
-      or not settled
-      or busy & (1 << binding.instance)
-      or chain.entry["published"] > edge
-    ):
+    if not chain.ended or not settled or busy & (1 << binding.instance) or chain.entry["published"] > edge:
       fail("phase released before all own obligations closed")
 
 
@@ -803,7 +797,7 @@ def _vectors(
   matrix = [v for v in accesses if v["accepted"] <= ready]
   post = [v for v in accesses if v["accepted"] > ready]
   count = len(phase.chains)
-  for m in (() if phase.stream else inputs):
+  for m in () if phase.stream else inputs:
     size = m["length"] // count
     for ordinal, chain in phase.chains.items():
       start = m["frame_offset"] + ordinal * size
@@ -885,8 +879,10 @@ def check_multi(
       uint(snapshot, "ctx_generation", 16)
       uint(snapshot, "vme", 5)
       uint(snapshot, "rvv", 5)
-    if instances == 2 and len(cases) == 2 and (
-      cases[0].inputs == cases[1].inputs or cases[0].outputs == cases[1].outputs
+    if (
+      instances == 2
+      and len(cases) == 2
+      and (cases[0].inputs == cases[1].inputs or cases[0].outputs == cases[1].outputs)
     ):
       fail("dual ownership requires distinguishable inputs and outputs")
     phases: dict[int, Phase] = {}
@@ -967,8 +963,10 @@ def check_multi(
         )
     chains = [c for p in phases.values() for c in p.chains.values()]
     shared = [] if stream else _intersection(chains, instances)
+    closure = check_success(common, phases, window["admissions"], facts["actions"], progress)
     return {
       **report,
+      "closure": closure,
       "instances": instances,
       "tasks": reports,
       "counts": {**facts["counts"], **counts.values},

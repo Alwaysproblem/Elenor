@@ -111,13 +111,15 @@ class _Move:
       self.done_bytes += self.size
       self.segment = None
 
-  def close(self, event: dict, edge: int) -> None:
+  def close(self, event: dict, edge: int, *, scoped: bool = False) -> None:
     if self.segment is not None:
       _missing("descriptor closed with a segment outstanding")
     if self.legs and max(self.legs[-1].get(k, 0) for k in ("remote_ack", "isolated")) >= edge:
       fail("descriptor terminal before wire settlement")
     status = uint(event, "status", 2)
-    if self.cancel is not None:
+    # A late mark can lose to a completed descriptor. The effect cannot be
+    # rolled back; require the full successful byte proof in that case.
+    if self.cancel is not None and not (scoped and status == 0):
       if status != 1 or not self.submit["inbound"]:
         fail("expected an isolated inbound cancellation")
     elif status != 0:
@@ -151,7 +153,13 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
 
 
 def _check_services(
-  rows: list[dict], admissions: list[dict], *, work: dict[int, int], outcome: str, multi: bool
+  rows: list[dict],
+  admissions: list[dict],
+  *,
+  work: dict[int, int],
+  outcome: str,
+  multi: bool,
+  cancel_edges: dict[int, int] | None = None,
 ) -> dict:
   """Check the once-per-Tile W1/MFE/vector/W6 buses, sampled on instance zero.
 
@@ -170,6 +178,13 @@ def _check_services(
     or set(work) != {o[1] for o in tasks}
   ):
     fail("ambiguous owner or expected work set")
+  scoped = cancel_edges is not None
+  if scoped and (not multi or outcome == "done" or set(cancel_edges or ()) != work.keys()):
+    fail("invalid scoped cancellation window")
+
+  def cancelled(ctx: int, edge: int) -> bool:
+    return cancel_edges is not None and edge >= cancel_edges[ctx]
+
   entered: dict[tuple, int] = {}
   ops: dict[int, dict] = {}
   credits: dict[tuple, int] = {}
@@ -231,7 +246,7 @@ def _check_services(
     generation = uint(row, "phase_generation") if lease is not None else row["phase_generation"]
     if not multi and (lease != live_chain or generation != (phase[lease] if lease is not None else None)):
       fail("wrong chain owner or phase generation")
-    for item in (() if multi else events(row, "compute")):
+    for item in () if multi else events(row, "compute"):
       if stored_chain is not None:
         fail("PE work after durable chain result")
       if item.get("stage") != "bf16_pe_accept" or lease is None:
@@ -309,11 +324,12 @@ def _check_services(
       if move is None or move.terminal is not None or move.accepted >= edge:
         fail("service has no live descriptor")
       if stage == "cancel":
-        if move.cancel is not None or outcome != "cancel":
+        allowed = cancelled(move.owner[1], edge) if scoped else outcome == "cancel"
+        if move.cancel is not None or not allowed:
           fail("unexpected or duplicate move cancellation")
         move.cancel = edge
       elif stage == "move_terminal":
-        move.close(event, edge)
+        move.close(event, edge, scoped=scoped)
         inflight.remove((move.owner, move.submit["inbound"]))
       elif stage in _IN or stage in _OUT:
         move.leg(event, edge, segments)
@@ -351,9 +367,14 @@ def _check_services(
         held_store = None
         vector = {**v, "accepted": edge}
       elif v.get("stage") == "response" and vector is not None:
-        if key != tuple(vector[k] for k in _VECTOR_KEY) or uint(v, "matched", 1) != 1 or uint(v, "status"):
+        status = uint(v, "status")
+        if (
+          key != tuple(vector[k] for k in _VECTOR_KEY)
+          or uint(v, "matched", 1) != 1
+          or (status != 0 and not (status == 1 and cancelled(key[0], edge)))
+        ):
           fail("vector settlement for a different owner, extent or outcome")
-        vectors.append({**vector, "closed": edge})
+        vectors.append({**vector, "closed": edge, **({"status": status} if scoped else {})})
         vector = None
       else:
         _missing("vector request/response mismatch")
@@ -368,7 +389,7 @@ def _check_services(
       op = ops[tag]
       if op["accepted"] >= edge:
         fail("publication before acceptance")
-      expected = "done"
+      expected = "error" if cancelled(o[1], edge) else "done"
       if tag in moves:
         move = moves[tag]
         if move.terminal is None or move.terminal >= edge:
@@ -410,13 +431,18 @@ def _check_services(
     _missing(f"PE work differs from reference: {pairs} != {work}")
   if outcome == "done" and (not moves or not vectors):
     _missing("no move or vector evidence")
-  if (outcome == "cancel") != any(m.cancel is not None for m in moves.values()):
+  if not scoped and (outcome == "cancel") != any(m.cancel is not None for m in moves.values()):
     fail("missing or unexpected descriptor cancellation")
   if sum(item["stage"] == "fault" for item in helpers) != int(outcome == "fault"):
     fail("wrong number of helper faults")
   for o in entered:
     signals = [p["index"] for p in phases if owner_key(p["owner"]) == o]
-    if signals != ([0, 1] if outcome == "done" else []):
+    if scoped:
+      if signals not in ([], [0]) or any(
+        owner_key(p["owner"]) == o and cancelled(o[1], p["edge"]) for p in phases
+      ):
+        fail("phase signal after cancellation or premature output")
+    elif signals != ([0, 1] if outcome == "done" else []):
       fail("missing, early or repeated phase signal")
   for tag, move in moves.items():
     ops[tag].update(legs=move.legs, cancel=move.cancel, terminal=move.terminal)

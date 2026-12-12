@@ -90,6 +90,169 @@ void cu_frontend(std::ostream& out, Root* root) {
   out << ']';
 }
 
+// P1 sample: inputs and handshakes refer to this edge, registered outputs
+// to state already visible at it. Never infer a completion from a count drop.
+template <typename Root>
+void cu_closure(std::ostream& out, Root* root) {
+  out << ",\"closure\":[";
+  bool comma = false;
+  auto start = [&](const char* stage) {
+    out << (comma ? "," : "") << "{\"stage\":\"" << stage << '"';
+    comma = true;
+  };
+  // c033_event_pkg::event_key_t: scope in the low two bits, then six
+  // full words from seq up to tile_id. Do not narrow a generation to a tag.
+  auto event = [&](const char* stage, const auto& key) {
+    start(stage);
+    auto word = [&](unsigned i) { return cn041_bits(key, 2 + i * 64, 64); };
+    out << ",\"tile_id\":" << word(5) << ",\"ctx_slot\":" << word(4)
+        << ",\"ctx_generation\":" << word(3) << ",\"logical_slot\":" << word(2)
+        << ",\"frame_generation\":" << word(1) << ",\"incarnation\":" << word(0)
+        << ",\"scope\":" << cn041_bits(key, 0, 2);
+  };
+  const size_t routes_per_ctx = TAP(route).size() / TAP(ticket_gen).size();
+  const size_t slots_per_ctx = TAP(map).size() / TAP(ticket_gen).size();
+  for (size_t c = 0; c < TAP(ticket_gen).size(); ++c) {
+    const unsigned bit = 1U << c;
+    start("state");
+    out << ",\"ctx_slot\":" << c << ",\"ctx_generation\":" << TAP(ticket_gen)[c]
+        << ",\"core_generation\":" << TAP(core_gen)[c] << ",\"busy\":" << TAP(close_busy)[c]
+        << ",\"rob_space\":" << cn041_bits(root->coral_tile_scalar_top__DOT__cnpr_robspace_flat, 5 * c, 5)
+        << ",\"flags\":" << TAP(close_flags)[c] << ",\"matrix_count\":" << +TAP(matrix_count)[c]
+        << ",\"settle_count\":" << +TAP(settle_count)[c] << ",\"late_delta\":" << +TAP(late_delta)[c]
+        << ",\"late_count\":" << TAP(late_count)[c] << '}';
+    if (TAP(isolate) & bit) {
+      start("isolate");
+      out << ",\"ctx_slot\":" << c << ",\"tag\":" << TAP(isolate_tag)[c] << '}';
+    }
+    if (TAP(wait_release) & bit) {
+      event("wait_release", TAP(release_key)[c]);
+      out << ",\"ok\":" << ((TAP(wait_release_ok) >> c) & 1U) << '}';
+    }
+    auto phase = [&](const char* stage) {
+      start(stage);
+      out << ",\"ctx_slot\":" << c << ",\"ctx_generation\":" << TAP(lease_gen)[c]
+          << ",\"phase_generation\":" << TAP(phase)[c];
+    };
+    if (TAP(phase_ack) & bit) {
+      phase("phase_ack");
+      out << '}';
+    }
+    // Walk source slots, not mapped instances: an orphaned END/abort
+    // must remain visible to the checker even if its route is zero.
+    for (size_t s = 0; s < routes_per_ctx; ++s) {
+      const size_t i = routes_per_ctx * c + s;
+      auto close = [&](unsigned abort) {
+        phase("sf");
+        out << ",\"logical_chain\":" << +TAP(chain)[i] << ",\"logical_slot\":" << s % slots_per_ctx
+            << ",\"am_bank\":" << +TAP(am_bank)[i] << ",\"instance_mask\":" << +TAP(route)[i]
+            << ",\"move_key\":" << TAP(chain_tag)[i] << ",\"abort\":" << abort << '}';
+      };
+      if (TAP(end)[i]) close(0);
+      if (TAP(abort_chain)[i]) close(1);
+    }
+  }
+  if (TAP(tracker_fault)) {
+    start("tracker_fault");
+    out << '}';
+  }
+  for (size_t l = 0; l < TAP(reject_tag).size(); ++l) {
+    if (!(TAP(reject) & (1U << l))) continue;
+    start("reject");
+    out << ",\"lane\":" << l << ",\"ctx_slot\":" << +TAP(reject_ctx)[l]
+        << ",\"ctx_generation\":" << TAP(reject_gen)[l] << ",\"tag\":" << TAP(reject_tag)[l] << '}';
+  }
+  if (TAP(bank_release)) {
+    start("bank_release");
+    out << ",\"move_key\":" << TAP(release_txn) << '}';
+  }
+  if (TAP(alloc)) {
+    event("alloc", TAP(alloc_key));
+    out << ",\"producer\":" << TAP(alloc_prod) << ",\"move_key\":" << TAP(alloc_tag)
+        << ",\"kind\":" << +TAP(alloc_kind) << '}';
+  }
+  auto completion = [&](uint64_t producer, unsigned status, uint64_t error, bool source_zero) {
+    out << ",\"producer\":" << producer << ",\"status\":" << status << ",\"error_code\":" << error
+        << ",\"move_key\":";
+    if (source_zero && TAP(offer) && TAP(pub_selected)) out << TAP(pub_tag);
+    else out << "null";
+  };
+  if (TAP(offer) || TAP(stored) || TAP(refused) || TAP(collision)) {
+    event("offer", TAP(offer_key));
+    completion(TAP(offer_prod), TAP(offer_status), TAP(offer_error), true);
+    out << ",\"tx\":" << +TAP(tx) << ",\"stored\":" << +TAP(stored)
+        << ",\"refused\":" << +TAP(refused) << ",\"collision\":" << +TAP(collision) << '}';
+  }
+  if (TAP(w6_fire)) {
+    event("w6", TAP(w6_key));
+    completion(TAP(w6_prod), TAP(w6_status), TAP(w6_error), TAP(w6_source) == 1);
+    out << ",\"source_mask\":" << +TAP(w6_source) << ",\"apply\":" << +TAP(w6_apply) << '}';
+  }
+  if (TAP(wait)) {
+    event("wait", TAP(wait_key));
+    out << ",\"park\":" << +TAP(wait_park) << ",\"ok\":" << +TAP(wait_ok)
+        << ",\"fail\":" << +TAP(wait_fail) << '}';
+  }
+  for (size_t r = 0; r < TAP(rv_seq).size(); ++r) {
+    if (!(TAP(stop) & (1U << r))) continue;
+    start("stop");
+    out << ",\"ctx_slot\":" << +TAP(rv_ctx)[r] << ",\"ctx_generation\":" << TAP(rv_gen)[r]
+        << ",\"op_seq\":" << TAP(rv_seq)[r] << '}';
+  }
+
+#define CU_EP_TAP(name) root->coral_tile_scalar_top__DOT__cnpr_ep_##name
+  auto task = [&](const char* stage, const auto& owner, unsigned offset = 0) {
+    start(stage);
+    out << ",\"owner\":";
+    cu_owner(out, owner, offset);
+  };
+  auto command = [&](const char* stage) { task(stage, CU_EP_TAP(cmd_owner_flat)); };
+  if (TAP(task_start)) {
+    command("task_start");
+    out << '}';
+  }
+  if (TAP(task_drain)) {
+    command("task_drain");
+    out << ",\"drain_seq\":" << TAP(task_seq) << ",\"exec_drained\":" << +CU_EP_TAP(cmd_exec_drained)
+        << ",\"no_old_inflight\":" << +CU_EP_TAP(cmd_no_old_inflight)
+        << ",\"region_ended\":" << +CU_EP_TAP(cmd_region_ended) << '}';
+  }
+  if (TAP(task_retire)) {
+    command("task_retire");
+    out << '}';
+  }
+  if (TAP(task_finish)) {
+    command("task_finish");
+    out << ",\"status\":" << +CU_EP_TAP(fin_status) << ",\"first_fault_ref\":" << CU_EP_TAP(fin_ref)
+        << ",\"local_reclaimed\":" << +TAP(task_reclaimed) << ",\"w4_closed\":" << +TAP(task_w4) << '}';
+  }
+  if (CU_EP_TAP(cmd_reject)) {
+    command("task_reject");
+    out << '}';
+  }
+  if (TAP(task_abort)) {
+    task("task_abort", TAP(abort_owner));
+    out << ",\"status\":" << +TAP(abort_status) << ",\"first_fault_ref\":" << TAP(abort_ref) << '}';
+  }
+  if (TAP(task_msg)) {
+    task("task_msg", TAP(msg_owner));
+    out << ",\"completion\":" << +TAP(msg_completion) << ",\"status\":" << +TAP(msg_status)
+        << ",\"first_fault_ref\":" << TAP(msg_ref) << ",\"drain_seq\":" << TAP(msg_seq)
+        << ",\"fire\":" << +TAP(msg_ready) << '}';
+  }
+  if (TAP(retired)) {
+    start("retired");
+    out << ",\"ctx_slot\":" << TAP(retired_slot) << ",\"ctx_generation\":" << TAP(retired_gen)
+        << ",\"frame_generation\":" << TAP(retired_frame) << '}';
+  }
+  if (TAP(task_clear)) {
+    task("task_clear", CU_EP_TAP(ctx_owner_flat), 512U * TAP(clear_ctx));
+    out << '}';
+  }
+#undef CU_EP_TAP
+  out << ']';
+}
+
 template <typename Root>
 void cu_operands(std::ostream& out, Root* root, size_t p) {
   const unsigned bit = 1U << p;
@@ -171,7 +334,7 @@ void cu_instance(std::ostream& out, Root* root, size_t p) {
       const size_t i = route(s, b);
       if (TAP(route)[i]) {
         if (TAP(route)[i] != TAP(map)[s] || TAP(am_bank)[i] != b) conflict = true;
-      } else if (TAP(end)[i] || TAP(closing)[i] || TAP(ack)[i] || TAP(published)[i]) {
+      } else if (TAP(end)[i] || TAP(abort_chain)[i] || TAP(closing)[i] || TAP(ack)[i] || TAP(published)[i]) {
         conflict = true;
       }
     }
@@ -305,6 +468,7 @@ void cu_shared(std::ostream& out, Root* root) {
 #ifdef CN_CU_MULTI
   out << ']';
   cu_frontend(out, root);
+  cu_closure(out, root);
   out << ",\"transport\":[";
 #else
   out << "],\"compute\":[";
@@ -440,10 +604,18 @@ void cu_shared(std::ostream& out, Root* root) {
 }
 
 void cu_capture_tick(CnSim* sim) {
+  auto* root = sim->top->rootp;
+#ifdef CN_CU_MULTI
+  // Sample the same P1 in both runs. TASK_COMPLETION crosses the link
+  // before the endpoint has received its final local credit.
+  sim->cu_closure_pending = false;
+  for (size_t i = 0; i < TAP(close_busy).size(); ++i)
+    sim->cu_closure_pending |= TAP(close_busy)[i] != 0;
+#endif
+  if (!sim->cu_capture) return;
   auto& c = *sim->cu_capture;
   if (c.io_error || c.overflow) return;
   const uint64_t edge = sim->posedges + 1;  // identical P1 ordinal to cn041_probe_tick
-  auto* root = sim->top->rootp;
 #ifdef CN_CU_MULTI
   const size_t instances = TAP(vmert_tag).size();
 #else
@@ -493,6 +665,16 @@ void cu_capture_close(CnSim* sim) {
   sim->cu_capture = nullptr;
 }
 }  // namespace
+
+#ifdef CN_CU_MULTI
+// Read-only verification extension, not an execution command or credit.
+extern "C" int bp_cu_closure_pending_v1(CnSim* sim, uint32_t* pending) {
+  if (!sim || !pending) return CN_ERR_ARGS;
+  if (!sim->exec_session || !sim->posedges) return CN_ERR_STATE;
+  *pending = sim->cu_closure_pending;
+  return CN_OK;
+}
+#endif
 
 // Negotiation is handle-local, before the first accepted drive/tick. No change to the
 // sealed functional ABI. The digest in the header binds the *effective* numeric limits.

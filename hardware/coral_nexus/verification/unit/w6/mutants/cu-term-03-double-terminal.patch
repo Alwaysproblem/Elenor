@@ -1,0 +1,11 @@
+--- a/w6/event_table.sv
++++ b/w6/event_table.sv
+@@ -264,7 +264,7 @@
+ 
+   assign comp_apply = comp_fire && comp_status_ok && comp_route_ok && comp_name_hit &&
+                       comp_ctx_ok && comp_scope_ok && comp_evgen_ok && comp_seq_ok &&
+-                      comp_prod_ok && comp_not_dup;
++                      comp_prod_ok;
+ `ifdef CN_CU_EXEC_N1
+   // Source zero owns the CU completion channel. A grant alone can also
+   // increment a rejection counter, in which case no bank may be released.

@@ -392,6 +392,172 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     tag.subop_id.poke(0)
   }
 
+  "T010 owner cancellation preserves accepted scalar, DBus and RVV responses, not queued work" in {
+    val p = makeP()
+    p.cuMulti = Some(new CuMultiLayout(p))
+    simulate(new NexusScalarLsu(p)) { dut =>
+      val lsu = dut.io
+      val mem = dut.nexus.memory
+      lsu.pipelineFlush.poke(false.B)
+      lsu.flush.ready.poke(true.B)
+      lsu.ibus.ready.poke(false.B)
+      lsu.ibus.fault.valid.poke(false.B)
+      lsu.dbus.ready.poke(false.B)
+      lsu.ebus.dbus.ready.poke(false.B)
+      lsu.ebus.fault.valid.poke(false.B)
+      lsu.rvvState.get.valid.poke(false.B)
+      lsu.rvv2lsu.get.foreach(_.valid.poke(false.B))
+      lsu.vme2lsu.get.valid.poke(false.B)
+      lsu.lsu2rvv.get.foreach(_.ready.poke(true.B))
+      lsu.lsu2vme.get.ready.poke(true.B)
+      lsu.req.foreach(_.valid.poke(false.B))
+      for (c <- 0 until p.contextCount) {
+        dut.nexus.perCtxReset(c).poke(false.B)
+        dut.nexus.perCtxTrapRetired(c).poke(false.B)
+        lsu.cuCancel.get(c).poke(false.B)
+        mem.req(c).ready.poke(false.B)
+        mem.rsp(c).valid.poke(false.B)
+      }
+      // Same PC, op_seq and rd: the peer must win a shared writeback
+      // even when the canceled channel has higher arbitration priority.
+      def request(ctx: Int, store: Boolean, vector: Boolean = false, gen: Int = 3): Unit = {
+        val lane = lsu.req(0)
+        lane.valid.poke(true.B)
+        val op = if (vector) {
+          if (store) LsuOp.VSTORE_UNIT else LsuOp.VLOAD_UNIT
+        } else if (store) LsuOp.SW else LsuOp.LW
+        lane.bits.op.poke(op)
+        lane.bits.store.poke(store.B)
+        lane.bits.pc.poke(64.U)
+        lane.bits.addr.poke(7.U)
+        lane.bits.elemWidth.get.poke(6.U)
+        lane.bits.nfields.get.poke(0.U)
+        lane.bits.bit24To20.get.poke(0.U)
+        lane.bits.vm.get.poke(true.B)
+        lane.bits.vstartCleared.get.poke(true.B)
+        pokeOwner(lsu.reqOwner(0), ctx, gen, if (store) 12 else 11)
+        lsu.busPort.addr(0).poke((128 + ctx * 4).U)
+        lsu.busPort.data(0).poke(42.U)
+        lane.ready.expect(true.B)
+        dut.clock.step()
+        lane.valid.poke(false.B)
+      }
+      request(0, store = false)
+      request(0, store = true)
+      request(1, store = false)
+      for (c <- 0 until p.contextCount) {
+        mem.req(c).valid.expect(true.B)
+        mem.req(c).bits.owner.owner_op_seq.expect(11.U)
+        mem.req(c).ready.poke(true.B)
+        val rsp = mem.rsp(c).bits
+        rsp.owner.ctx_slot.poke(c.U)
+        rsp.owner.ctx_generation.poke(3.U)
+        rsp.owner.owner_op_seq.poke(11.U)
+        rsp.owner.subop_id.poke(0.U)
+        rsp.pc.poke(64.U)
+        rsp.data.poke((34 + c).U)
+        rsp.rd.poke(7.U)
+        rsp.write.poke(false.B)
+        rsp.float_reg.poke(false.B)
+        rsp.final_state.poke(NexusScalarLsuParams.FINAL_COMPLETED.U)
+        rsp.error.poke(0.U)
+      }
+      dut.clock.step()
+      dut.nexus.perCtxOutstanding(0).expect(2.U)
+      lsu.cuCancel.get(0).poke(true.B)
+      dut.clock.step(2)
+      dut.nexus.perCtxOutstanding(0).expect(1.U)
+      dut.nexus.perCtxOutstanding(1).expect(1.U)
+      for (rsp <- mem.rsp) rsp.valid.poke(true.B)
+      mem.rsp.foreach(_.ready.expect(true.B))
+      lsu.rd.valid.expect(true.B)
+      lsu.rdOwner.ctx_slot.expect(1.U)
+      lsu.rd.bits.data.expect(35.U)
+      dut.clock.step()
+      mem.rsp.foreach(_.valid.poke(false.B))
+      dut.nexus.perCtxOutstanding.foreach(_.expect(0.U))
+      dut.nexus.unmatched.expect(0.U)
+      mem.req(0).valid.expect(false.B)
+      lsu.storeComplete.valid.expect(false.B)
+      lsu.rd.valid.expect(false.B)
+      lsu.fault.valid.expect(false.B)
+
+      // With no RS operand a canceled VSE may never touch the bus. A VLE
+      // queued behind it by the other Context must still get through.
+      def reuse(ctx: Int): Unit = {
+        dut.nexus.perCtxOutstanding(ctx).expect(0.U)
+        lsu.cuLsuQuiet.get(ctx).expect(true.B)
+        dut.nexus.perCtxReset(ctx).poke(true.B)
+        dut.clock.step()
+        dut.nexus.perCtxReset(ctx).poke(false.B)
+        lsu.cuCancel.get(ctx).poke(false.B)
+      }
+      def until(signal: Bool): Unit = {
+        var remaining = p.rvvVlenb
+        while (!signal.peek().litToBoolean && remaining > 0) {
+          dut.clock.step()
+          remaining -= 1
+        }
+        signal.expect(true.B)
+      }
+      reuse(0)
+      val cfg = lsu.rvvState.get
+      cfg.valid.poke(true.B)
+      cfg.bits.sew.poke(2.U)
+      cfg.bits.vl.poke(1.U)
+      cfg.bits.vstart.poke(0.U)
+      cfg.bits.lmul.poke(0.U)
+      cfg.bits.lmul_orig.poke(0.U)
+      cfg.bits.vill.poke(false.B)
+      lsu.dbus.rdata.poke(123.U)
+      request(1, store = true, vector = true)
+      request(0, store = false, vector = true, gen = 4)
+      until(lsu.rvv2lsu.get(0).ready)
+      lsu.cuLsuOperandReady.get.expect(2.U)
+      lsu.cuLsuQuiet.get.foreach(_.expect(false.B))
+      lsu.dbus.valid.expect(false.B)
+      lsu.cuCancel.get(1).poke(true.B)
+      lsu.cuLsuOperandReady.get.expect(0.U)
+      until(lsu.dbus.valid)
+      lsu.cuLsuQuiet.get(1).expect(true.B)
+      lsu.dbus.write.expect(false.B)
+      lsu.dbusOwner.get.ctx_slot.expect(0.U)
+      dut.clock.step()
+      lsu.cuCancel.get(0).poke(true.B)
+      dut.clock.step(2)
+      lsu.dbus.valid.expect(true.B)
+      lsu.dbusOwner.get.ctx_generation.expect(4.U)
+      lsu.dbus.ready.poke(true.B)
+      dut.clock.step()
+      lsu.cuLsuQuiet.get(0).expect(false.B) // response still due
+      until(lsu.cuLsuQuiet.get(0))
+      lsu.lsu2rvv.get(0).valid.expect(false.B)
+
+      // The response was already presented when this generation was
+      // canceled. Backpressure must preserve both data and parent identity.
+      reuse(0)
+      val wb = lsu.lsu2rvv.get(0)
+      wb.ready.poke(false.B)
+      request(0, store = false, vector = true, gen = 5)
+      until(wb.valid)
+      val value = wb.bits.data.peek().litValue
+      assert((value & 0xffffffffL) == 123)
+      dut.clock.step()
+      lsu.cuCancel.get(0).poke(true.B)
+      dut.clock.step(2)
+      lsu.cuLsuQuiet.get(0).expect(false.B)
+      wb.valid.expect(true.B)
+      wb.bits.txnParentValid.expect(true.B)
+      wb.bits.txnOwner.ctxGeneration.expect(5.U)
+      wb.bits.txnOwner.ownerOpSeq.expect(11.U)
+      wb.bits.data.expect(value.U)
+      wb.ready.poke(true.B)
+      dut.clock.step()
+      until(lsu.cuLsuQuiet.get(0))
+      wb.valid.expect(false.B)
+    }
+  }
+
   "the early obligation table tracks acceptance to real settlement only" in {
     val p = makeP()
     simulate(new CuExecEarlyObligations(p, depth = 8)) { dut =>

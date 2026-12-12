@@ -41,6 +41,10 @@ module vme_native_engine
   input logic [3:0] cu_commit_i, input logic [3:0][TAG_W-1:0] cu_commit_tag_i,
   input logic [15:0] cu_flag_valid_i, input logic [15:0][TAG_W-1:0] cu_flag_tag_i,
   input logic [15:0][4:0] cu_flag_bits_i,
+  output logic [CONTEXT_COUNT-1:0][4:0] cu_late_delta_o,
+  output logic [CONTEXT_COUNT-1:0][7:0] cu_matrix_count_o,
+  output logic [CONTEXT_COUNT-1:0] cu_isolate_fire_o,
+  output logic [CONTEXT_COUNT-1:0][63:0] cu_isolate_tag_o,
 `endif
 `endif
   input  logic                              clk_i,
@@ -661,6 +665,11 @@ module vme_native_engine
   logic [CONTEXT_COUNT-1:0][$clog2(16+1)-1:0] st_outstanding;
 `ifdef CN_CU_EXEC_N1
   for(genvar c=0;c<CONTEXT_COUNT;c++) assign cu_engine_closed_o[c]=st_outstanding[c]==0;
+`ifdef CN_CU_MULTI
+  // Same registered E2/VMERT/VTMV table as the closure gate, independent
+  // of whether the issuing Context still has an active execution window.
+  for(genvar c=0;c<CONTEXT_COUNT;c++) assign cu_matrix_count_o[c]=8'(st_outstanding[c]);
+`endif
 `endif
   logic [CONTEXT_COUNT-1:0] st_stale, st_overflow;
   logic st_fault;
@@ -680,7 +689,8 @@ module vme_native_engine
 `ifdef CN_CU_MULTI
     .route_i(captured_route),.drain_i(drain),
     .isolate_i(ctx_cancel_i & cu_isolated_i & {CONTEXT_COUNT{cu_exec_session_i}}),
-    .isolate_gen_i(ctx_gen_i),.isolated_o(),.isolated_tag_o(),
+    .isolate_gen_i(ctx_gen_i),.isolated_o(cu_isolate_fire_o),
+    .isolated_tag_o(cu_isolate_tag_o),.late_delta_o(cu_late_delta_o),
 `endif
     .completion_valid_i(comp_valid_w), .completion_ctx_i(comp_ctx_w),
     .completion_gen_i(comp_gen_w), .completion_tag_i(comp_tag_w),
