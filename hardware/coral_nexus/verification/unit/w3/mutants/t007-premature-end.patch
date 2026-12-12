@@ -1,6 +1,6 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -196,7 +196,7 @@
+@@ -224,7 +224,7 @@
      local_offset:loc[ctx_i],bytes:bytes[ctx_i],ctx_slot:32'(ctx_i),ctx_generation:owner_i[ctx_i].ctx.ctx_generation[31:0],
      arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
    // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.

@@ -1,0 +1,11 @@
+--- a/vme/cu_parent_route.sv
++++ b/vme/cu_parent_route.sv
+@@ -44,7 +44,7 @@
+   } selection_t;
+   selection_t sel;
+ `ifdef CN_CU_MULTI
+-  assign selected_bank_o=sel.bank;
++  assign selected_bank_o=1'b0;
+   assign selected_txn_o=sel.transaction;
+ `endif
+   logic [CHAINS-1:0] match_slot, seeded, accumulated, drain_allowed;

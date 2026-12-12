@@ -179,6 +179,11 @@ module coral_tile_scalar_top
   logic [1:0] cu_pending,cu_intervene,cu_selected_group,cu_owner_idle;
   logic [1:0][4:0] cu_selected_row;
   logic [7:0] cu_phy_route;
+  logic [1:0] cu_phy_bank;
+  logic [1:0][31:0] cu_phy_txn;
+  logic cu_release_valid;
+  logic [31:0] cu_release_txn;
+  logic cu_comp_stored;
   logic [3:0] cu_phy_busy,cu_phy_commit_valid,cu_route_reject;
   logic [255:0] cu_phy_commit_tag;
   logic [15:0] cu_phy_flag_valid;
@@ -844,6 +849,8 @@ module coral_tile_scalar_top
 `ifdef CN_CU_EXEC_N1
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(ep_ctx_cancelled),
+    .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
+    .io_ctx_cuReleaseValid(cu_release_valid),.io_ctx_cuReleaseTxn(cu_release_txn),
     .io_ctx_cuBusy(cu_phy_busy),.io_ctx_cuCommitValid(cu_phy_commit_valid),.io_ctx_cuCommitTag(cu_phy_commit_tag),
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
     .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),.io_ctx_cuSelectPc(cu_select_pc),
@@ -2560,6 +2567,9 @@ module coral_tile_scalar_top
     .clk_i(clk), .rst_ni(rst_n),
 `ifdef CN_CU_EXEC_N1
     .cu_alloc_can_o(cu_alloc_can),.cu_cancel_i(ep_ctx_cancelled & {CONTEXT_COUNT{cu_exec_session_i}}),.cu_cancel_ctx_i(cu_cancel_ctx),
+`ifdef CN_CU_MULTI
+    .cu_comp_stored_o(cu_comp_stored),
+`endif
     .alloc_valid_i(cu_exec_session_i ? cu_alloc_valid : ev_alloc_valid),
     .alloc_key_i(cu_exec_session_i ? cu_alloc_key : ev_alloc_key),
     .alloc_kind_i(cu_exec_session_i ? cu_alloc_kind : ev_alloc_kind),
@@ -2844,7 +2854,9 @@ module coral_tile_scalar_top
     .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
 `ifdef CN_CU_MULTI
     .cu_route_i(cu_phy_route),.cu_reject_i(cu_route_reject),.cu_instances_i(cu_instance_count),
-    .cu_fault_i(cu_phy_fault || cu_stale_terminal || |cu_intervene),
+    .cu_fault_i(cu_phy_fault || cu_stale_terminal || |cu_intervene ||
+                (cu_exec_session_i && cu_comp_valid && ev_comp_ready[0] && !cu_comp_stored)),
+    .cu_isolated_i(cu_owner_idle & core_backend_drained & vec_drain & ~vec_outstanding),
     .cu_commit_i(cu_phy_commit_valid),.cu_commit_tag_i(cu_phy_commit_tag),
     .cu_flag_valid_i(cu_phy_flag_valid),.cu_flag_tag_i(cu_phy_flag_tag),.cu_flag_bits_i(cu_phy_flag_bits),
 `endif

@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -334,7 +334,7 @@
+   always_comb begin
+     release_txn_o='0;
+     for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++)
+-      if(terminal_ack[c][s]) release_txn_o=chain_tags[c][s];
++      if(terminal_ack[c][s]) release_txn_o=chain_tags[c][0];
+   end
+   assign select_fire_o=selecting && live && can_select[ctx_i] && !select_error[ctx_i];
+   assign reject_o=reject[0] | reject[1];

@@ -28,6 +28,10 @@ OPERATION_SCHEMA = "cn_cu_setup_policy/v2"
 _PARENTS = {"vtzero": "seed", "vtfmm.alt.tvv": "mac", "vtmv.v.t": "drain"}
 _SELECT = "nexus.cu.chain.select"
 _Owner = tuple[int, int]  # action index and event incarnation within this Context
+# The full-block FP32→BF16 drain geometry of the supported reference modes.
+_DRAIN_ROWS = 16
+_ROW_BYTES = 32
+_BLOCK_BYTES = _DRAIN_ROWS * _ROW_BYTES
 U32 = (1 << 32) - 1
 
 
@@ -195,6 +199,7 @@ class _Chain:
   owner: _Owner
   binding: ChainBinding | None
   last: str = "open"
+  read_rows: int = 0
   stored: int = 0
   base: int | None = None
 
@@ -227,16 +232,27 @@ class _MatrixProof:
   def open(self, action: int, incarnation: int, pc: int) -> None:
     row = self.actions[action]
     slot = row["logical_slot"]
-    if slot not in self.unopened or (self.live and self.selector is None):
-      _fail("CU_CHAIN_ORDER", pc, "chain requires a fresh slot of the granted phase")
+    # Only a still-issuing sibling can keep a started slot open. END may release
+    # the last lease before the next instruction, even if WAIT has not run yet.
+    if slot not in self.unopened and not any(
+      c.binding is not None and c.binding.logical_slot == slot and c.last != "end"
+      for c in self.live.values()
+    ):
+      _fail("CU_CHAIN_ORDER", pc, "slot not granted or already closed")
+    if self.selector is None and self.live:
+      _fail("CU_CHAIN_ORDER", pc, "legacy execution requires a single live chain")
     binding = None
     if self.selector is not None:
       assert self.grant is not None
       binding = ChainBinding(
         self.grant, self.chains.index(action), incarnation, slot, row["bank"], self.grant.instances[slot]
       )
-      self.selector.open(binding)
-    self.unopened.remove(slot)
+      try:
+        # A bank remains bound through END until the matching WAIT calls complete.
+        self.selector.open(binding)
+      except PackageError as exc:
+        _fail(exc.code, pc, exc.field)
+    self.unopened.discard(slot)
     self.live[action] = _Chain((action, incarnation), binding)
 
   def select(self, index: int, pc: int, seq: int, mode: str) -> None:
@@ -265,6 +281,16 @@ class _MatrixProof:
       except PackageError as exc:
         _fail(exc.code, pc, exc.field)
       assert receipt is not None
+      if step == "drain":
+        # The selector proved this row distinct. Count VTMVs, not later BF16
+        # stores: a second stream could block the first one's remaining requests.
+        slot = chain.binding.logical_slot
+        if not chain.read_rows and any(
+          c.binding is not None and c.binding.logical_slot == slot and 0 < c.read_rows < _DRAIN_ROWS
+          for c in self.live.values()
+        ):
+          _fail("CU_DRAIN_BUSY", pc, "another bank still needs this slot's drain buffer")
+        chain.read_rows += 1
       self.parents[receipt.operation, pc, mt, vl] += 1
       self.selected = None
     else:
@@ -284,11 +310,11 @@ class _MatrixProof:
       or chain.owner != owner
       or chain.last != "drain"
       or row is None
-      or length != 32
+      or length != _ROW_BYTES
       or chain.stored & (1 << row)
     ):
       _fail("CU_DRAIN", pc, "duplicate, stale or invalid drain row")
-    base = start - 32 * row
+    base = start - _ROW_BYTES * row
     if chain.base is not None and chain.base != base:
       _fail("CU_DRAIN", pc, "one chain's rows do not form one ordered output")
     chain.base = base
@@ -297,7 +323,7 @@ class _MatrixProof:
 
   def end(self, ordinal: int, pc: int) -> None:
     chain = self.live.get(self.chains[ordinal]) if ordinal < len(self.chains) else None
-    if chain is None or chain.last != "drain" or chain.stored != (1 << 16) - 1:
+    if chain is None or chain.last != "drain" or chain.stored != (1 << _DRAIN_ROWS) - 1:
       _fail("CU_CHAIN_ORDER", pc, "END before complete matrix drain or wrong chain")
     if self.selector is not None:
       assert chain.binding is not None
@@ -315,12 +341,18 @@ class _MatrixProof:
     # Independently prove final Frame and L2 coverage in each incarnation's C coordinates.
     # Neither postprocessing a peer twice nor copying the same stripe twice fills a hole.
     covered: dict[_Owner, list[tuple[int, int]]] = {}
+    size = 0
     for lo, hi, value in parts:
       if value.tag != "post" or value.owner not in self.complete or value.n is None:
         _fail("CU_OUTPUT_ORDER", pc, f"{space} contains an unprocessed or unsettled block")
       assert value.owner is not None
+      size += hi - lo
       _settle(covered.setdefault(value.owner, []), lo - value.n, hi - value.n)
-    if covered.keys() != self.complete or any(ranges != [(0, 16 * 32)] for ranges in covered.values()):
+    if (
+      covered.keys() != self.complete
+      or size != len(self.complete) * _BLOCK_BYTES
+      or any(ranges != [(0, _BLOCK_BYTES)] for ranges in covered.values())
+    ):
       _fail("CU_CHAIN_OUTPUT_INCOMPLETE", pc, f"{space} does not cover each completed C block")
 
 
@@ -479,6 +511,34 @@ def inspect_cu_progress(
         del vector[k]
     vector[reg] = (group, width, lanes, val)
 
+  def check_frame(start: int, length: int, source: Value | None = None) -> None:
+    if multi:
+      # The first drain store fixes the whole C destination, including rows
+      # still to come. Only that incarnation may write it until its WAIT.
+      owner = None
+      if source is not None and source.tag == "drain":
+        assert source.n is not None
+        owner = source.owner
+        start -= _ROW_BYTES * source.n
+        length = _BLOCK_BYTES
+        memory.region(start, length, pc)
+      for chain in matrix.live.values():
+        base = chain.base
+        if (
+          base is not None
+          and owner != chain.owner
+          and start < base + _BLOCK_BYTES
+          and base < start + length
+        ):
+          _fail("CU_CHAIN_NOT_CLOSED", pc, "Frame access overlaps an unsettled matrix output")
+    for e, move in pending.items():
+      if (
+        a[event_action[e]]["kind"] == "move"
+        and start < move.frame_offset + move.length
+        and move.frame_offset < start + length
+      ):
+        _fail("CU_MOVE_IN_FLIGHT", pc, "Frame access before matching move settled")
+
   def address(reg: int, delta: int, length: int, align: int) -> tuple[int, dict[str, Any]]:
     v = gpr[reg]
     if v.tag != "frame" or v.n is None:
@@ -494,13 +554,6 @@ def inspect_cu_progress(
       touched_nonstack.add(r["name"])
     if start % align:
       _fail("CU_ALIGNMENT", pc, "unaligned access")
-    for e, move in pending.items():
-      if (
-        a[event_action[e]]["kind"] == "move"
-        and start < move.frame_offset + move.length
-        and move.frame_offset < start + length
-      ):
-        _fail("CU_MOVE_IN_FLIGHT", pc, "Frame access before matching move settled")
     s = spans.setdefault(
       pc, {"pc": pc, "op": op, "region": r["name"], "min": start, "end": start + length, "count": 0}
     )
@@ -513,6 +566,7 @@ def inspect_cu_progress(
 
   def load(reg: int, delta: int, length: int, align: int) -> Value:
     start, _ = address(reg, delta, length, align)
+    check_frame(start, length)
     v = memory.get(start, start + length, pc)
     if v.tag == "C":
       if v.owner is not None:
@@ -531,6 +585,7 @@ def inspect_cu_progress(
   def store(reg: int, delta: int, length: int, align: int, v: Value) -> None:
     nonlocal c_stores, post_stores
     start, r = address(reg, delta, length, align)
+    check_frame(start, length, v)
     if r["kind"] == "input" or v.tag in ("unknown", "frame"):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
     if v.tag == "Cbf16":
@@ -565,8 +620,13 @@ def inspect_cu_progress(
         continue
       seen.add(dep)
       producer = event_action[dep]
+      # A newer open incarnation cannot invalidate a dependency whose
+      # required ordinal already passed WAIT, or satisfy a later one early.
       if issued[dep] < issued[event] or (
-        producer in matrix.live and matrix.live[producer].last != "end" and not (opening and dep == event)
+        waited[dep] < issued[event]
+        and producer in matrix.live
+        and matrix.live[producer].last != "end"
+        and not (opening and dep == event)
       ):
         _fail("CU_WAIT_BEFORE_PRODUCER", pc, "completion depends on future issue")
       todo.extend(events[dep]["after"])
@@ -684,6 +744,7 @@ def inspect_cu_progress(
           r = memory.region(off, size, pc)
           if r["kind"] != ("input" if incoming else "output"):
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
+          check_frame(off, size)
           if not incoming:
             if multi:
               for _, _, output in memory.parts(off, off + size, pc):
@@ -693,13 +754,6 @@ def inspect_cu_progress(
               v = memory.get(off, off + size, pc)
               if matrix.chains and v.tag != "post":
                 _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
-          for e2, move in pending.items():
-            if (
-              a[event_action[e2]]["kind"] == "move"
-              and off < move.frame_offset + move.length
-              and move.frame_offset < off + size
-            ):
-              _fail("CU_MOVE_IN_FLIGHT", pc, "overlapping pending move")
         elif kind == "phase":
           if matrix.unopened or matrix.live or buffered_phase is not None or (multi and 1 in phases):
             _fail("CU_PHASE_ORDER", pc, "overlapping group lifetime")
@@ -829,8 +883,10 @@ def inspect_cu_progress(
         v = Value("const", 0, pc)
       elif op == "slli" and x.tag == "Cbf16" and rt == 16:
         v = Value("Cread", x.n, pc, x.owner)
-      elif op == "slli" and x.tag in ("input", "Cread", "computed", "post") and rt == 16:
-        v = Value(x.tag, x.n if x.owner is not None else None, pc, x.owner)
+      elif (
+        op == "slli" and rt == 16 and x.owner is None and x.tag in ("input", "Cread", "computed", "post")
+      ):
+        v = Value(x.tag, None, pc)
       if v.tag in ("frame", "const") and v.n is not None and not 0 <= v.n <= U32:
         _fail("CU_OVERFLOW", pc, "no wrapped scalar/pointer derivations")
       if rd == 2:

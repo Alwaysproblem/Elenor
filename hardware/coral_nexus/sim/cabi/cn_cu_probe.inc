@@ -49,7 +49,8 @@ void cu_frontend(std::ostream& out, Root* root) {
           << ",\"tag\":" << TAP(e2_tag)[l] << ",\"ctx_slot\":" << +TAP(e2_ctx)[l]
           << ",\"pc\":" << TAP(e2_pc)[l] << ",\"class\":" << +TAP(e2_class)[l]
           << ",\"armed\":" << +TAP(e2_armed)[l] << ",\"operation\":" << +TAP(e2_select)[l]
-          << ",\"operand_group\":" << +TAP(e2_group)[l] << ",\"instance_mask\":" << +TAP(e2_route)[l] << '}';
+          << ",\"operand_group\":" << +TAP(e2_group)[l] << ",\"instance_mask\":" << +TAP(e2_route)[l]
+          << ",\"am_bank\":" << +TAP(e2_bank)[l] << ",\"move_key\":" << TAP(e2_txn)[l] << '}';
       comma = true;
     }
     if ((TAP(mode) >> l) & 1U) {
@@ -77,28 +78,55 @@ void cu_instance(std::ostream& out, Root* root, size_t p) {
   const unsigned bit = 1U << p;
   size_t slot = TAP(map).size();
   bool conflict = false;
+  auto route = [](size_t s, size_t bank) { return 4 * (s / 2) + 2 * bank + s % 2; };
   for (size_t s = 0; s < TAP(map).size(); ++s) {
-    if (TAP(route)[s] && TAP(route)[s] != TAP(map)[s]) conflict = true;
+    for (size_t b = 0; b < 2; ++b) {
+      const size_t i = route(s, b);
+      if (TAP(route)[i]) {
+        if (TAP(route)[i] != TAP(map)[s] || TAP(am_bank)[i] != b) conflict = true;
+      } else if (TAP(end)[i] || TAP(closing)[i] || TAP(ack)[i] || TAP(published)[i]) {
+        conflict = true;
+      }
+    }
     if (!(TAP(map)[s] & bit)) continue;
     if (slot != TAP(map).size() || TAP(map)[s] != bit) conflict = true;
     slot = s;
   }
   const bool mapped = slot != TAP(map).size();
-  const bool live = mapped && TAP(route)[slot];
   const size_t ctx = slot / 2;
   if (mapped) cu_owner(out, TAP(lease_owner)[ctx]); else out << "null";
   out << ",\"phase_generation\":";
   if (mapped) out << TAP(phase)[ctx]; else out << "null";
   out << ",\"logical_slot\":";
   if (mapped) out << slot % 2; else out << "null";
-  out << ",\"chain\":";
-  if (live) {
-    out << "{\"logical_chain\":" << +TAP(chain)[slot] << ",\"am_bank\":" << +TAP(am_bank)[slot]
-        << ",\"move_key\":" << TAP(chain_tag)[slot] << ",\"end\":" << +TAP(end)[slot];
-    if (TAP(end)[slot]) out << ",\"op_seq\":" << TAP(helper_seq);
+  out << ",\"chains\":[";
+  for (size_t b = 0; b < 2; ++b) {
+    if (b) out << ',';
+    const size_t i = route(slot, b);
+    if (!mapped || !TAP(route)[i]) {
+      out << "null";
+      continue;
+    }
+    out << "{\"logical_chain\":" << +TAP(chain)[i] << ",\"am_bank\":" << +TAP(am_bank)[i]
+        << ",\"move_key\":" << TAP(chain_tag)[i] << ",\"end\":" << +TAP(end)[i]
+        << ",\"closing\":" << +TAP(closing)[i] << ",\"terminal_ack\":" << +TAP(ack)[i]
+        << ",\"published\":" << +TAP(published)[i];
+    if (TAP(end)[i]) out << ",\"op_seq\":" << TAP(helper_seq);
     out << ",\"settled\":" << ((TAP(settled) >> ctx) & 1U) << '}';
-  } else out << "null";
-  out << ",\"conflict\":" << conflict << ",\"compute\":[";
+  }
+  out << "],\"bank_live\":" << +TAP(bank_live)[p] << ",\"conflict\":" << conflict
+      << ",\"d_valid\":" << ((TAP(d_valid) >> p) & 1U) << ",\"d_ready\":" << ((TAP(d_ready) >> p) & 1U)
+      << ",\"D\":[";
+  if (TAP(d_fire) & bit) {
+    const size_t i = route(slot, TAP(d_bank)[p]);
+    out << "{\"am_bank\":" << +TAP(d_bank)[p] << ",\"move_key\":" << TAP(d_txn)[p]
+        << ",\"row\":" << +TAP(d_row)[p] << ",\"column\":" << +TAP(d_col)[p]
+        << ",\"row_beat\":" << +TAP(d_beat)[p] << ",\"data\":" << TAP(d_data)[p]
+        << ",\"logical_chain\":";
+    if (mapped && TAP(route)[i]) out << +TAP(chain)[i]; else out << "null";
+    out << '}';
+  }
+  out << "],\"compute\":[";
   bool comma = false;
   for (size_t b = 0; b < TAP(lanes)[p].size(); ++b) {
     if (!TAP(pe_mask)[p][b]) continue;
@@ -123,12 +151,19 @@ void cu_instance(std::ostream& out, Root* root, size_t p) {
     if (!(TAP(pop)[p] & (1U << k))) continue;
     start("rs_pop", TAP(pop_tag)[p][k]);
     out << ",\"lane\":" << k << ",\"child\":" << +TAP(pop_child)[p][k]
+        << ",\"am_bank\":" << +TAP(pop_bank)[p] << ",\"move_key\":" << TAP(pop_txn)[p]
         << ",\"vl\":" << +TAP(pop_vl)[p][k] << ",\"row\":" << +TAP(pop_row)[p][k]
         << ",\"rob_key\":" << TAP(pop_key)[p][k] << '}';
   }
-  if (TAP(drain) & bit) {
-    start("drain", TAP(drain_tag)[p]);
-    out << ",\"child\":" << +TAP(drain_child)[p] << ",\"rob_key\":" << TAP(drain_key)[p] << '}';
+  auto payload = [&](unsigned write, const auto& data) {
+    out << ",\"write\":" << write << ",\"data\":[" << data[0] << ',' << data[1]
+        << ',' << data[2] << ',' << data[3] << "]}";
+  };
+  if (TAP(drain_valid) & bit) {
+    start((TAP(drain_ready) & bit) ? "drain" : "drain_hold", TAP(drain_tag)[p]);
+    out << ",\"child\":" << +TAP(drain_child)[p] << ",\"last\":" << +TAP(drain_last)[p]
+        << ",\"rob_key\":" << TAP(drain_key)[p];
+    payload(TAP(drain_write)[p], TAP(drain_data)[p]);
   }
   auto tagged = [&](const char* stage, unsigned mask, uint64_t tag) {
     if (!(mask & bit)) return;
@@ -137,7 +172,8 @@ void cu_instance(std::ostream& out, Root* root, size_t p) {
   };
   if (TAP(writeback) & bit) {
     start("writeback", TAP(writeback_tag)[p]);
-    out << ",\"rob_key\":" << TAP(writeback_key)[p] << '}';
+    out << ",\"rob_key\":" << TAP(writeback_key)[p];
+    payload(TAP(writeback_write)[p], TAP(writeback_data)[p]);
   }
   tagged("vmert", TAP(vmert), TAP(vmert_tag)[p]);
   tagged("commit", TAP(commit), TAP(commit_tag)[p]);

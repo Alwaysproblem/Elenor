@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/Zvt/zvt_mt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_mt.sv
+@@ -87,7 +87,7 @@
+         // A blind "last writer wins" assignment lets those zero entries stomp
+         // the valid write from a lower (i,j). Guard on writeEn so only entries
+         // actually requesting a write contribute.
+-        if (|writeEn[i][j]) begin
++        begin
+           wen[  writeMtIdx[i][j]][writeSubIdx[i][j]] = writeEn[i][j];
+           wdata[writeMtIdx[i][j]][writeSubIdx[i][j]] = writeData[i][j];
+         end

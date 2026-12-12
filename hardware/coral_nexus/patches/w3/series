@@ -202,3 +202,7 @@ coralnpu:w3/0409-c048-rvv-store-retire.patch
 # T007: per-instance Zvt queues and tagged completions, plus the multi-only RVV boundary.
 coralnpu:w3/0601-cu-zvt-pool.patch
 coralnpu:w3/0602-cu-rvv-route-bridge.patch
+#
+# T008: per-bank command ownership, MT word read port and decoupled child responses.
+coralnpu:w3/0701-cu-am-datapath.patch
+coralnpu:w3/0702-cu-am-transport.patch

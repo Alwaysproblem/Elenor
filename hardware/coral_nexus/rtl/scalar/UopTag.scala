@@ -351,6 +351,12 @@ class SchedulerStallCounters extends Bundle {
   */
 class CuMultiPorts(p: Parameters) extends Bundle {
   val cuRoute       = p.cuMulti.map(m => Input(UInt((p.contextCount * m.slots).W)))
+  // Each E2 route selects one AM bank and a cu_move_ledger transaction.
+  // W6 returns the same 32-bit transaction on a single broadcast channel.
+  val cuBank         = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+  val cuTxn          = p.cuMulti.map(_ => Input(UInt((p.contextCount * 32).W)))
+  val cuReleaseValid = p.cuMulti.map(_ => Input(Bool()))
+  val cuReleaseTxn   = p.cuMulti.map(_ => Input(UInt(32.W)))
   val cuCancel      = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
   val cuBusy        = p.cuMulti.map(m => Output(UInt(m.slots.W)))
   val cuCommitValid = p.cuMulti.map(m => Output(UInt(m.slots.W)))
@@ -365,6 +371,10 @@ class CuMultiPorts(p: Parameters) extends Bundle {
 
   def connectCu(child: CuMultiPorts): Unit = p.cuMulti.foreach { _ =>
     child.cuRoute.get := cuRoute.get
+    child.cuBank.get := cuBank.get
+    child.cuTxn.get := cuTxn.get
+    child.cuReleaseValid.get := cuReleaseValid.get
+    child.cuReleaseTxn.get := cuReleaseTxn.get
     child.cuCancel.get := cuCancel.get
     cuBusy.get := child.cuBusy.get
     cuCommitValid.get := child.cuCommitValid.get

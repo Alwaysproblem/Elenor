@@ -83,6 +83,8 @@
     .settle_mtype_i(vs_mtype),.settle_vtype_i(vs_vtype),.settle_mt_i(vs_tile_idx),.settle_drain_i(cu_phy_drain_row),
     .route_o(cu_phy_route),.pending_o(cu_pending),.idle_o(cu_owner_idle),.select_fire_o(cu_select_fire),
     .selected_row_o(cu_selected_row),.selected_group_o(cu_selected_group),.reject_o(cu_route_reject),
+    .selected_bank_o(cu_phy_bank),.selected_txn_o(cu_phy_txn),
+    .release_valid_o(cu_release_valid),.release_txn_o(cu_release_txn),
     .engine_closed_i(cu_engine_closed & cu_owner_idle),
 `else
     .engine_closed_i(cu_engine_closed & {CONTEXT_COUNT{!zvt_busy}}),
@@ -99,7 +101,12 @@
     .mfe_valid_o(cu_desc_valid),.mfe_ready_i(mfe_desc_mux_ready),.mfe_o(cu_desc),.term_valid_i(mfe_term_valid),
     .term_i(mfe_term),.term_ready_o(cu_term_ready),.cancel_valid_o(cu_cancel_valid),.cancel_txn_o(cu_cancel_txn),
     .alloc_valid_o(cu_alloc_valid),.alloc_can_i(cu_alloc_can),.alloc_reject_i(ev_alloc_reject),.alloc_key_o(cu_alloc_key),
-    .alloc_kind_o(cu_alloc_kind),.comp_valid_o(cu_comp_valid),.comp_ready_i(ev_comp_ready[0]),.comp_o(cu_comp),
+    .alloc_kind_o(cu_alloc_kind),.comp_valid_o(cu_comp_valid),.comp_o(cu_comp),
+`ifdef CN_CU_MULTI
+    .comp_ready_i(cu_comp_stored),
+`else
+    .comp_ready_i(ev_comp_ready[0]),
+`endif
     .wait_valid_o(cu_wait_valid),.wait_key_o(cu_wait_key),.wait_ready_i(ev_wait_ready),.wait_reject_i(ev_wait_reject),
     .wait_park_i(ev_wait_park),.wait_dok_i(ev_wait_dok),.wait_dfail_i(ev_wait_dfail),
     .armed_i(ev_armed),.wake_ok_i(ev_wake_ok),.wake_fail_i(ev_wake_fail),.outstanding_o(cu_outstanding),

@@ -1,0 +1,11 @@
+--- a/nexus/vme/cu_am_readout.sv
++++ b/nexus/vme/cu_am_readout.sv
+@@ -112,7 +112,7 @@
+   assign res_child_o = head.child;
+   assign res_meta_o = head.meta;
+   assign res_data_o = res_valid_o ? slots[{head.row, head.child[0]}] : '0;
+-  assign pop = res_valid_o && res_ready_i;
++  assign pop = res_valid_o;
+ 
+   // Cancel fences new children and speculative reads, but must still return
+   // every accepted ROB obligation and settle a previously held MT request.

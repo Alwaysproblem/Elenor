@@ -390,6 +390,8 @@ genrule(
 verilog_library(
     name = "nexus_cu_multi_routes",
     srcs = [
+        "vme/cu_am_gate.sv",
+        "vme/cu_am_readout.sv",
         "vme/cu_parent_route.sv",
         "vme/cu_route_gate.sv",
     ],

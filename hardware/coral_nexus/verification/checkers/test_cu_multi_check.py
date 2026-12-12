@@ -29,10 +29,10 @@ from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 
 
-def _chain(ctx: int, slot: int, n: int) -> Chain:
+def _chain(ctx: int, slot: int, n: int, bank: int = 0) -> Chain:
   routes = (ctx,) if n == 2 else (0, 2)
   grant = PhaseGrant(TaskKey(1, 1, ctx, ctx), ContextKey(0, ctx, 7), 9, 5, routes)
-  return Chain(ChainBinding(grant, slot, 1, slot, 0, routes[slot]), {})
+  return Chain(ChainBinding(grant, slot, 1, slot, bank, routes[slot]), {"move_key": 10 + ctx + slot})
 
 
 def _parent(chain: Chain, step: str, seq: int, row: int = 1) -> Parent:
@@ -63,14 +63,14 @@ def test_drain_selector_keeps_aligned_tile_separate_from_row(mt: int) -> None:
 
 
 def test_equal_popcount_cannot_replace_the_actual_tail_columns() -> None:
-  chain = _chain(0, 1, 3)
+  chain = _chain(0, 1, 3, bank=1)
   parent = _parent(chain, "mac", 15)
   tag = parent.tag
   assert tag is not None
   beat = {
     "stage": "bf16_pe_accept",
     "tag": tag,
-    "mt_index": 0,
+    "mt_index": 4,
     "pe_block": 3,
     "strip": 0,
     "mask": 0x0000FFFF0000FFFF,
@@ -78,6 +78,8 @@ def test_equal_popcount_cannot_replace_the_actual_tail_columns() -> None:
   }
   _compute(31, [beat], chain, {tag: parent}, Counts())
   assert chain.macs == {31: 16}
+  with pytest.raises(CaptureError, match="masked PE"):
+    _compute(32, [beat | {"strip": 1, "mt_index": 0}], chain, {tag: parent}, Counts())
   with pytest.raises(CaptureError, match="masked PE"):
     _compute(32, [beat | {"strip": 1, "mask": 0xFFFF0000FFFF0000}], chain, {tag: parent}, Counts())
 
@@ -103,6 +105,7 @@ def test_missing_lane_cannot_be_replaced_by_a_peer_completion(lost: str) -> None
     assert tag is not None
     pipe.rs.append((tag, 0))
     pop = {"stage": "rs_pop", "tag": tag, "child": 0, "lane": 0, "rob_key": ctx}
+    pop.update(am_bank=0, move_key=chain.entry["move_key"])
     pipe.check(40, [pop], chain, {tag: parent})
     assert not pipe.closed()
     events = [{"stage": s, "tag": tag} for s in ("vmert", "commit", "settle") if not ctx or s != lost]
@@ -178,7 +181,8 @@ def test_release_cannot_wait_for_postprocessing_or_stop() -> None:
       _release_fence(51, stop, chains)
 
 
-def test_drain_cannot_reuse_a_different_child_of_the_same_parent() -> None:
+@pytest.mark.parametrize("lost", ["tag", "child", "rob_key", "last", "data", "held", "writeback"])
+def test_async_drain_must_keep_the_accepted_child_and_all_four_words(lost: str) -> None:
   chain = _chain(0, 0, 2)
   parent = _parent(chain, "drain", 31)
   tag = parent.tag
@@ -186,14 +190,45 @@ def test_drain_cannot_reuse_a_different_child_of_the_same_parent() -> None:
   pipe = _Instance()
   pipe.rs.append((tag, 0))
   common = {"tag": tag, "child": 0, "rob_key": 10}
+  pop = {"stage": "rs_pop", "lane": 0, "row": 1, "am_bank": 0, "move_key": chain.entry["move_key"]}
+  tags = {tag: parent}
+  pipe.check(29, [common | pop], chain, tags)
+  data = [0x80000000, 0, 0x3F800000, 0x40400000]
+  for col, word in enumerate(data):
+    pipe.word(
+      30 + col,
+      {
+        "move_key": chain.entry["move_key"],
+        "logical_chain": 0,
+        "am_bank": 0,
+        "row": 1,
+        "column": col,
+        "row_beat": 16 + col,
+        "data": word,
+      },
+      chain,
+    )
+  result: dict = common | {"stage": "drain", "last": 0, "write": 1, "data": data}
+  # A different child has left the RS when the older response is still held.
+  pipe.rs.append((tag, 1))
   pipe.check(
-    29,
-    [common | {"stage": "rs_pop", "lane": 0, "row": 1}, common | {"stage": "drain"}],
+    35,
+    [pop | {"tag": tag, "child": 1, "rob_key": 12}, result | {"stage": "drain_hold"}],
     chain,
-    {tag: parent},
+    tags,
   )
-  with pytest.raises(CaptureError, match="vector drain writeback"):
-    pipe.check(30, [{"tag": tag, "stage": "writeback", "rob_key": 12}], chain, {tag: parent})
+  if lost == "writeback":
+    pipe.check(36, [result], chain, tags)
+    bad = {"tag": tag, "stage": "writeback", "rob_key": 12, "write": 1, "data": data}
+    with pytest.raises(CaptureError, match="vector drain writeback"):
+      pipe.check(37, [bad], chain, tags)
+  else:
+    if lost == "data":
+      result["data"] = data[::-1]
+    elif lost != "held":
+      result[lost] ^= 1
+    with pytest.raises(CaptureError, match=r"drain response|drain payload|matching checked parent"):
+      pipe.check(36, [] if lost == "held" else [result], chain, tags)
 
 
 @pytest.mark.parametrize("n", [2, 3])
@@ -281,8 +316,66 @@ def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
   change("lost_settlement", "pipeline", "settle", edge=commits[0] if commits else None)
   change("missing_flags", "pipeline", "flags", edge=flags[0] if flags else None)
   change("wrong_drain_child", "pipeline", "writeback", "rob_key", 1)
+  change("wrong_drain_parent", "pipeline", "drain", "tag", 1)
+  change("wrong_response_child", "pipeline", "drain", "child")
+  change("wrong_response_rob", "pipeline", "drain", "rob_key", 1)
+  change("wrong_response_last", "pipeline", "drain", "last")
+  change("wrong_e2_bank", "frontend", "e2", "am_bank")
+  change("wrong_rs_transaction", "pipeline", "rs_pop", "move_key")
   change("missing_drain_retirement", "frontend", "rv_done")
   change("wrong_terminal", "terminal", "w6_store", "incarnation")
+  i = next(i for i, r in enumerate(rows) if r["D"])
+  row = rows[i]
+  word = row["D"][0]
+  handshake = "MT-to-staging handshake"
+  reject("missing_d", {i: row | {"D": []}}, reason=handshake)
+  reject("double_d", {i: row | {"D": [word, word]}}, reason=handshake)
+  reject("false_d_backpressure", {i: row | {"d_ready": 0}}, reason=handshake)
+  # Even changing the handshake too cannot conceal a missing or replayed
+  # column. The reader services a row monotonically, but may interleave rows.
+  reject("missing_d_column", {i: row | {"D": [], "d_valid": 0}}, reason="D column")
+  j = next(
+    j
+    for j in range(i + 1, len(rows))
+    if rows[j]["instance"] == row["instance"]
+    and rows[j]["D"]
+    and rows[j]["D"][0]["row"] == word["row"]
+  )
+  reject("duplicate_d_column", {j: rows[j] | {"D": [word]}}, reason="D column")
+  for key in ("am_bank", "move_key", "logical_chain", "row", "column", "row_beat", "data"):
+    reason = "D column" if key in ("row", "column", "row_beat") else "active drain identity"
+    if key == "data":
+      reason = "drain payload"
+    bad_word = word | {key: word[key] ^ 1}
+    reject(f"wrong_d_{key}", {i: row | {"D": [bad_word]}}, reason=reason)
+  reject("early_am_free", {i: row | {"bank_live": 0}}, reason="physical AM lifetime")
+  reject(
+    "unknown_d_event",
+    {i: row | {"D": [word | {"stage": "drain"}]}},
+    reason="active drain identity",
+  )
+  idle = next(j for j, r in enumerate(rows) if r["owner"] is None)
+  reject(
+    "unowned_d",
+    {idle: rows[idle] | {"D": [word], "d_valid": 1, "d_ready": 1}},
+    reason="unowned physical work",
+  )
+  # Replay one authentic, already accepted response on a later empty result port.
+  for i, row in enumerate(rows):
+    response = next((e for e in row["pipeline"] if e["stage"] == "drain"), None)
+    if response is None:
+      continue
+    j = next(j for j in range(i + 1, len(rows)) if rows[j]["instance"] == row["instance"])
+    if any(e["stage"] in ("drain", "drain_hold") for e in rows[j]["pipeline"]):
+      continue
+    reject(
+      "stale_drain_response",
+      {j: rows[j] | {"pipeline": [*rows[j]["pipeline"], response]}},
+      reason="drain response differs from accepted Zvt request",
+    )
+    break
+  else:
+    raise AssertionError("no uncontended result edge after a genuine drain response")
   index = next(i for i, row in enumerate(rows) if row["edge"] == concurrent and row["compute"])
   changed = deepcopy(rows[index])
   changed["owner"]["task_key"]["task_id"] ^= 1
@@ -372,11 +465,16 @@ def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
   bit = 1 << ctx
   tile = tile_index(released)
   lo = (released - first) * n
-  lease = {
-    r["instance"]: {k: r[k] for k in ("owner", "phase_generation", "logical_slot", "chain")}
-    for r in rows[lo : lo + n]
-    if r["owner"] == task["owner"]
-  }
+  lease = {}
+  for r in rows[lo : lo + n]:
+    if r["owner"] != task["owner"]:
+      continue
+    state = {k: r[k] for k in ("owner", "phase_generation", "logical_slot")}
+    # Keep each old route visible, but do not replay its one-edge W6 ACK.
+    state["chains"] = [
+      None if b is None else b | {"terminal_ack": 0, "published": 1} for b in r["chains"]
+    ]
+    lease[r["instance"]] = state
   for name, target, reason in (
     ("delayed_phase_release", released + 1, "final W6"),
     ("release_after_stop", task["stop_retired"] + 1, "after STOP"),

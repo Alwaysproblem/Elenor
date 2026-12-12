@@ -41,3 +41,5 @@ coralnpu:w2/0511-rvv-flag-export-without-vme.patch
 coralnpu:w2/0601-cu-route-bridge.patch
 coralnpu:w3/0601-cu-zvt-pool.patch
 coralnpu:w3/0602-cu-rvv-route-bridge.patch
+coralnpu:w3/0701-cu-am-datapath.patch
+coralnpu:w3/0702-cu-am-transport.patch

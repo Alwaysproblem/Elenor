@@ -1,6 +1,6 @@
 --- a/vme/vme_settle_tracker.sv
 +++ b/vme/vme_settle_tracker.sv
-@@ -88,7 +88,7 @@
+@@ -95,7 +95,7 @@
  
    function automatic logic completion_for_ctx(input int c, input int k);
      if (k < COMPLETE_LANES)

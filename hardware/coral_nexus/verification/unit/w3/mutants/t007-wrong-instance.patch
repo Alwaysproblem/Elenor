@@ -1,6 +1,6 @@
 --- a/vme/vme_settle_tracker.sv
 +++ b/vme/vme_settle_tracker.sv
-@@ -102,7 +102,7 @@
+@@ -109,7 +109,7 @@
      if (!completion_for_ctx(c, k)) return 1'b0;
      if (k < COMPLETE_LANES) begin
  `ifdef CN_CU_MULTI

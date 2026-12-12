@@ -1,7 +1,7 @@
 diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
 --- a/hdl/verilog/rvv/design/Zvt/zvt.sv
 +++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
-@@ -723,9 +723,9 @@
+@@ -979,9 +979,9 @@
    `endif
  `endif // RVVI_ON
  
@@ -11,6 +11,6 @@ diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.
 +  // MUTANT: reverse T-62 ordering (state_committed before compute_done)
 +  assign zvt_compute_done_o    = vmeRtVld;
 +  assign zvt_state_committed_o = !cu_clear && blkRtVld[3];
-   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
- 
+   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty
  `ifdef CN_CU_MULTI
+                  || cu_execute || (|cu_pending) || cu_read_busy || cu_drop_valid

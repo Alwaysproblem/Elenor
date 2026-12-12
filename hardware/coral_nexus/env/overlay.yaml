@@ -437,6 +437,14 @@ entries:
     dst: nexus/vme/cu_parent_route.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_am_gate.sv
+    dst: nexus/vme/cu_am_gate.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_am_readout.sv
+    dst: nexus/vme/cu_am_readout.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/vme_settle_tracker.sv
     dst: nexus/vme/vme_settle_tracker.sv
     mode: add

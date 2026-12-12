@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -101,7 +101,7 @@
+ `endif
+   // W6 storage releases the physical bank. Reopening it in this phase also
+   // requires consumption of that exact terminal and a still-open sibling.
+-  wire [C-1:0][CHAINS-1:0] reusable=chain_published & chain_waited;
++  wire [C-1:0][CHAINS-1:0] reusable=chain_published;
+   wire can_open=(!(|slot_routes[ctx_i][slot]) || slot_running[ctx_i][slot]) &&
+                 (!started[ctx_i][chain_index] || reusable[ctx_i][chain_index]);
+   wire [2:0] reserved=(current_i[0] ? {1'b0,budget[0]} : 3'd0) +

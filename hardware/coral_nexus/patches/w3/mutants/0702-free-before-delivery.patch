@@ -1,0 +1,9 @@
+--- a/nexus/vme/cu_am_gate.sv
++++ b/nexus/vme/cu_am_gate.sv
+@@ -10,5 +10,5 @@
+   assign seed_o = !live_i && !kill_i;
+   assign mac_o = active && !draining_i;
+   assign drain_o = active && accumulated_i && !pending_i && !output_done_i;
+-  assign free_o = live_i && !pending_i && output_done_i && release_i;
++  assign free_o = live_i && !pending_i && (draining_i || release_i);
+ endmodule

@@ -98,6 +98,9 @@ module event_table
   output logic cu_alloc_can_o,
   input logic [CONTEXT_COUNT-1:0] cu_cancel_i,
   input context_key_t [CONTEXT_COUNT-1:0] cu_cancel_ctx_i,
+`ifdef CN_CU_MULTI
+  output logic cu_comp_stored_o,
+`endif
 `endif
   // event registration (producer bound here, kind fixed)
   input  logic                        alloc_valid_i,
@@ -256,6 +259,11 @@ module event_table
   assign comp_apply = comp_fire && comp_status_ok && comp_route_ok && comp_name_hit &&
                       comp_ctx_ok && comp_scope_ok && comp_evgen_ok && comp_seq_ok &&
                       comp_prod_ok && comp_not_dup;
+`ifdef CN_CU_MULTI
+  // Source zero owns the CU completion channel. A grant alone can also
+  // increment a rejection counter, in which case no bank may be released.
+  assign cu_comp_stored_o = comp_apply && comp_ready_o[0];
+`endif
 
   // ------------------------------------------------------------------
   // C034 reset segment: MARK_EVENTS and INVALIDATE-residency abandon.

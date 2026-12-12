@@ -35,6 +35,7 @@ module vme_native_engine
   output logic [31:0] cu_instances_o32,
 `ifdef CN_CU_MULTI
   input logic [CONTEXT_COUNT-1:0][3:0] cu_route_i,
+  input logic [CONTEXT_COUNT-1:0] cu_isolated_i,
   input logic [N-1:0] cu_reject_i,
   input logic [2:0] cu_instances_i, input logic cu_fault_i,
   input logic [3:0] cu_commit_i, input logic [3:0][TAG_W-1:0] cu_commit_tag_i,
@@ -678,6 +679,8 @@ module vme_native_engine
     .e2_accept_tag_i(e2_accept_tag_i),
 `ifdef CN_CU_MULTI
     .route_i(captured_route),.drain_i(drain),
+    .isolate_i(ctx_cancel_i & cu_isolated_i & {CONTEXT_COUNT{cu_exec_session_i}}),
+    .isolate_gen_i(ctx_gen_i),.isolated_o(),.isolated_tag_o(),
 `endif
     .completion_valid_i(comp_valid_w), .completion_ctx_i(comp_ctx_w),
     .completion_gen_i(comp_gen_w), .completion_tag_i(comp_tag_w),

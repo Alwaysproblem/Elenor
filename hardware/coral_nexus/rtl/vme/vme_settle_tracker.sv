@@ -39,6 +39,13 @@ module vme_settle_tracker
   // accidentally carries an otherwise current parent tag.
   input logic [CONTEXT_COUNT-1:0][COMPLETE_LANES-1:0] route_i,
   input logic [ACCEPT_LANES-1:0] drain_i,
+  // Issuing is stopped, the owner's backend and all physical response
+  // queues are drained. A canceled parent may no longer have a VMERT or
+  // architectural retirement. Account for one such identity per edge.
+  input logic [CONTEXT_COUNT-1:0] isolate_i,
+  input logic [CONTEXT_COUNT-1:0][GEN_W-1:0] isolate_gen_i,
+  output logic [CONTEXT_COUNT-1:0] isolated_o,
+  output logic [CONTEXT_COUNT-1:0][TAG_W-1:0] isolated_tag_o,
 `endif
 
   // Real VME block completions (C046 per-block fnpexp valid + tag).
@@ -152,6 +159,10 @@ module vme_settle_tracker
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       fault_o <= 1'b0;
+`ifdef CN_CU_MULTI
+      isolated_o <= '0;
+      isolated_tag_o <= '0;
+`endif
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         settle_valid_o[c]     <= 1'b0;
         settle_count_o[c]     <= '0;
@@ -166,6 +177,9 @@ module vme_settle_tracker
       end
     end else begin
       fault_o <= 1'b0;
+`ifdef CN_CU_MULTI
+      isolated_o <= '0;
+`endif
       for (int c = 0; c < CONTEXT_COUNT; c++) begin : ctx_state
         automatic logic [2:0] settled;
         automatic logic       stale;
@@ -222,6 +236,23 @@ module vme_settle_tracker
             end
           end
 
+`ifdef CN_CU_MULTI
+          // The regular exact-tag completions above win races. Isolation
+          // cannot acknowledge another generation or a fresh insertion.
+          if (isolate_i[c]) begin
+            automatic logic found = 1'b0;
+            for (int i=0; i<DEPTH; i++) begin
+              if (!found && ent_valid[c][i] && !clr[i] && ent_gen[c][i]==isolate_gen_i[c]) begin
+                found = 1'b1;
+                clr[i] = 1'b1;
+                ent_valid[c][i] <= 1'b0;
+                isolated_o[c] <= 1'b1;
+                isolated_tag_o[c] <= ent_tag[c][i];
+                settled = (settled == 3'd7) ? 3'd7 : settled + 3'd1;
+              end
+            end
+          end
+`endif
           // insert this cycle's accepted tile ops
           for (int l = 0; l < ACCEPT_LANES; l++) begin
             if (e2_accept_valid_i[l] && e2_accept_is_tile_i[l] &&

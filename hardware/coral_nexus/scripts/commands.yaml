@@ -170,6 +170,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c046.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_cu_group.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_cu_inst.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_cu_dual_am.py
           - pipeline_validator/tests/test_cu_exec_multi_abi.py
           - pipeline_validator/tests/test_cu_admission.py
           - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py

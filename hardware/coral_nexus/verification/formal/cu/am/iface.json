@@ -1,0 +1,21 @@
+{
+  "module": "cu_am_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "live_i", "width": 1 },
+    { "name": "same_i", "width": 1 },
+    { "name": "seeded_i", "width": 1 },
+    { "name": "accumulated_i", "width": 1 },
+    { "name": "draining_i", "width": 1 },
+    { "name": "pending_i", "width": 1 },
+    { "name": "output_done_i", "width": 1 },
+    { "name": "release_i", "width": 1 },
+    { "name": "kill_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "seed_o", "width": 1 },
+    { "name": "mac_o", "width": 1 },
+    { "name": "drain_o", "width": 1 },
+    { "name": "free_o", "width": 1 }
+  ]
+}

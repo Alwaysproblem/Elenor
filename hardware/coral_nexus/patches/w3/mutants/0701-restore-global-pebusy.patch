@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -303,7 +303,7 @@
+   logic cu_d_valid, cu_d_ready, cu_d_bank, cu_d_hazard;
+   logic [31:0] cu_d_txn, cu_d_data;
+   logic [3:0] cu_d_row, cu_d_col;
+-  assign cu_d_ready = !cu_clear && !cu_d_hazard && cu_held[cu_d_bank] &&
++  assign cu_d_ready = !(peBusy || (|peCmdVld)) && !cu_clear && !cu_d_hazard && cu_held[cu_d_bank] &&
+                       cu_q[cu_d_bank].live && cu_q[cu_d_bank].draining &&
+                       cu_q[cu_d_bank].key.txn == cu_d_txn && !cu_pending[cu_d_bank];
+   wire cu_d_fire = cu_d_valid && cu_d_ready;

@@ -82,6 +82,9 @@ class Chain:
   ended: int = 0
   parents: list[Parent] = field(default_factory=list)
   macs: dict[int, int] = field(default_factory=dict)
+  # Actual accepted raw words in per-row column order, before RVV narrowing.
+  drain_words: list[list[int]] = field(default_factory=lambda: [[] for _ in range(16)])
+  drain_edges: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -147,7 +150,7 @@ def bind_phase(
       ordinal in chains
       or chain_actions[ordinal] != a["action"]
       or slot >= demand
-      or uint(a, "slot_mask", 2) != 1 << slot
+      or uint(a, "slot_mask", 4) != 1 << (2 * rule["bank"] + slot)
       or uint(a, "grant_generation") != grant.phase_generation
     ):
       fail("wrong chain ordinal, logical slot or phase generation")

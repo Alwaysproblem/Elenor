@@ -1,11 +1,11 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -275,7 +275,7 @@
+@@ -340,7 +340,7 @@
    assign reject_o=reject[0] | reject[1];
    assign any_protocol_error_o=ledger_error || |route_fault;
    for(genvar c=0;c<C;c++) begin : g_parent
 -    assign idle_o[c]=!(|(owned[c] & busy_i[INSTANCES-1:0]));
 +    assign idle_o[c]=!(|busy_i);
-     cu_parent_route #(.INSTANCES(INSTANCES)) u_route(
+     cu_parent_route #(.INSTANCES(INSTANCES),.CHAINS(CHAINS)) u_route(
        .clk,.rst_n,.live_i(live_lease[c]),.cancel_i(cancel_i[c]),.redirect_i(redirect_i[c]),.release_i(phase_release[c]),
        .epoch_i(program_epoch_i[c]),.phase_i(grant_id[c]),.text_base_i(text_base_i[c]),

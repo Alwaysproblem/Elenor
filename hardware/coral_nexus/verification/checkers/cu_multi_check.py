@@ -1,4 +1,4 @@
-"""T007: authenticate per-instance accepted work and closure on one cold P1 window.
+"""T007/T008: authenticate per-instance accepted work and closure on one cold P1 window.
 
 Tile-wide service and frontend buses occur once, on row zero. All instance
 rows for an edge are simultaneous. Only the intersection of effective PE
@@ -49,7 +49,11 @@ _INSTANCE = frozenset(
     "owner",
     "phase_generation",
     "logical_slot",
-    "chain",
+    "chains",
+    "bank_live",
+    "d_valid",
+    "d_ready",
+    "D",
     "conflict",
     "compute",
     "pipeline",
@@ -71,6 +75,12 @@ _TILE = _INSTANCE.union(
     "flag_mask",
   )
 )
+_D_WORD = frozenset(("move_key", "logical_chain", "am_bank", "row", "column", "row_beat", "data"))
+_BANK = frozenset(
+  ("logical_chain", "am_bank", "move_key", "end", "closing", "published", "terminal_ack", "settled")
+)
+_WRITEBACK = frozenset(("stage", "tag", "rob_key", "write", "data"))
+_RESPONSE = _WRITEBACK.union(("child", "last"))
 
 
 def _window(rows: list[dict], first: int, last: int, n: int) -> list[dict]:
@@ -138,6 +148,8 @@ def _frontend(
         or uint(e, "operation", 5) != parent.operation
         or uint(e, "operand_group", 1) != parent.group
         or uint(e, "instance_mask", 4) != 1 << binding.instance
+        or uint(e, "am_bank", 1) != binding.bank
+        or uint(e, "move_key", 32) != chain.entry["move_key"]
       ):
         fail(f"unauthorized E2 owner, selector or route at edge {edge}")
       phase.next_parent += 1
@@ -199,7 +211,7 @@ def _compute(
       or parent.strips[block] != strip
       or parent.pushed != parent.children
       or parent.vmert
-      or parent.matrix.mt != uint(e, "mt_index", 4)
+      or uint(e, "mt_index", 4) != 4 * chain.binding.bank
       or not lanes
       or mask != _mask(parent.tn, block)
       or mask.bit_count() != lanes * 2
@@ -226,7 +238,80 @@ class _Instance:
   rs: deque[tuple[int, int]] = field(default_factory=deque)
   awaiting_vmert: deque[int] = field(default_factory=deque)
   vmert: deque[int] = field(default_factory=deque)
-  drain: deque[tuple[int, int]] = field(default_factory=deque)
+  # RS -> readout and readout -> RVV are distinct FIFOs. The same ROB slot
+  # can be recycled, so keep the complete parent tag and child at both hops.
+  requests: deque[tuple[int, int, int, int]] = field(default_factory=deque)
+  drain: deque[tuple[int, int, int, int]] = field(default_factory=deque)
+  draining: bool = False
+  holding: bool = False
+  sent: list[int] = field(default_factory=lambda: [0] * 16)
+
+  def word(self, edge: int, item: dict, chain: Chain) -> None:
+    """One accepted raw D beat. Prefetch can precede the VTMV for its row."""
+    if (
+      not self.draining
+      or item.keys() != _D_WORD
+      or uint(item, "move_key", 32) != chain.entry["move_key"]
+      or uint(item, "logical_chain", 6) != chain.binding.chain
+      or uint(item, "am_bank", 1) != chain.binding.bank
+    ):
+      fail("D without a matching active drain identity")
+    row, col = uint(item, "row", 4), uint(item, "column", 4)
+    beat = uint(item, "row_beat", 8)
+    words = chain.drain_words[row]
+    if beat != 16 * row + col or col != len(words):
+      fail("missing, repeated or reordered D column")
+    if col >= 8 and self.sent[row] < 2:
+      fail("D overwrote an undelivered half-row")
+    words.append(uint(item, "data", 32))
+    chain.drain_edges[edge] = beat
+
+  def _response(self, edge: int, item: dict, chain: Chain, parent: Parent) -> None:
+    row = parent.matrix.drain_row
+    tag, key = item["tag"], uint(item, "rob_key", 32)
+    if row is None:
+      fail("drain response for a non-drain parent")
+    if item["stage"] == "writeback":
+      child = parent.written
+      if (
+        not self.drain
+        or self.drain[0][:3] != (tag, child, key)
+        or self.drain[0][3] >= edge
+        or child >= parent.popped
+      ):
+        fail("dropped, reordered or duplicate vector drain writeback")
+      self.drain.popleft()
+      parent.written += 1
+    else:
+      child = uint(item, "child", 2)
+      if (
+        not self.requests
+        or self.requests[0][:3] != (tag, child, key)
+        or self.requests[0][3] >= edge
+        or uint(item, "last", 1) != int(child == parent.children - 1)
+        or child != self.sent[row]
+      ):
+        fail("drain response differs from accepted Zvt request")
+      self.holding = item["stage"] == "drain_hold"
+      if not self.holding:
+        self.requests.popleft()
+        self.drain.append((tag, child, key, edge))
+        self.sent[row] += 1
+    # No same-edge bypass from MT. Check the actual 128-bit response and
+    # serialized write against the four previously staged words, in lane order.
+    start = child * 4
+    data = item["data"]
+    data_fields = _WRITEBACK if item["stage"] == "writeback" else _RESPONSE
+    if (
+      data_fields != item.keys()
+      or not uint(item, "write", 1)
+      or not isinstance(data, list)
+      or len(data) != 4
+      or any(type(word) is not int for word in data)
+      or chain.drain_edges.get(edge) == 16 * row + start + 3
+      or data != chain.drain_words[row][start : start + 4]
+    ):
+      fail("drain payload differs from previously staged D words")
 
   def check(
     self, edge: int, items: list[dict], chain: Chain, tags: dict[int, Parent]
@@ -235,7 +320,6 @@ class _Instance:
     source: dict[int, tuple[int, int]] = {}
     flags: dict[int, tuple[int, int]] = {}
     seen: set[tuple[str, int]] = set()
-    drain_pop = None
     for item in items:
       stage = item["stage"]
       tag = uint(item, "tag")
@@ -263,8 +347,12 @@ class _Instance:
           if not self.rs or self.rs.popleft() != (tag, child) or parent.popped != child:
             fail("Zvt consumed the wrong RS entry")
           rob_key = uint(item, "rob_key", 32)
-          if rob_key & 1 != tag & 1:
-            fail("RS child owner differs from E2")
+          if (
+            rob_key & 1 != tag & 1
+            or uint(item, "am_bank", 1) != chain.binding.bank
+            or uint(item, "move_key", 32) != chain.entry["move_key"]
+          ):
+            fail("RS child owner, bank or transaction differs from E2")
           if step == "mac" and (
             uint(item, "vl", 8) != parent.tn or parent.final_leading_strip != edge
           ):
@@ -272,22 +360,18 @@ class _Instance:
           if step == "drain":
             if lane != 0 or uint(item, "row", 8) != parent.matrix.drain_row:
               fail("drain selected a different row or lane")
-            drain_pop = (tag, child, rob_key)
+            if not self.draining:
+              if any(p.matrix.step != "drain" and not p.vmert for p in chain.parents):
+                fail("drain started before final matrix commit")
+              self.draining = True
+            self.requests.append((tag, child, rob_key, edge))
           parent.popped += 1
           if step != "drain" and parent.popped == parent.children:
             self.awaiting_vmert.append(tag)
-      elif stage == "drain":
-        child = uint(item, "child", 2)
-        rob_key = uint(item, "rob_key", 32)
-        if drain_pop != (tag, child, rob_key):
-          fail("drain enqueue without matching Zvt consumption")
-        drain_pop = None
-        self.drain.append((tag, rob_key))
-      elif stage == "writeback":
-        key = tag, uint(item, "rob_key", 32)
-        if not self.drain or self.drain.popleft() != key or parent.written >= parent.popped:
-          fail("dropped, reordered or duplicate vector drain writeback")
-        parent.written += 1
+      elif stage in ("drain", "drain_hold", "writeback"):
+        self._response(edge, item, chain, parent)
+        if stage == "drain_hold":
+          stage = "drain"  # One response port, held or accepted, never both.
       elif stage in ("vmert", "commit", "settle"):
         commits[stage] = tag
         if stage == "vmert":
@@ -322,8 +406,8 @@ class _Instance:
       if (stage, lane) in seen:
         fail("duplicate physical lane on one edge")
       seen.add((stage, lane))
-    if drain_pop is not None:
-      fail("Zvt consumed a drain without enqueuing its response")
+    if self.holding and ("drain", 0) not in seen:
+      fail("held drain response disappeared under backpressure")
     if commits and (commits.keys() != {"vmert", "commit", "settle"} or len(set(commits.values())) != 1):
       fail("VMERT, exported commit and settlement lane disagree")
     if source != flags:
@@ -331,7 +415,7 @@ class _Instance:
     return int(bool(commits)), sum(1 << b for b in flags)
 
   def closed(self) -> bool:
-    return not (self.rs or self.awaiting_vmert or self.vmert or self.drain)
+    return not (self.rs or self.awaiting_vmert or self.vmert or self.requests or self.drain)
 
 
 def _check_slot(row: dict, phase: Phase, chain: Chain, releasing: bool, busy: int) -> bool:
@@ -342,25 +426,38 @@ def _check_slot(row: dict, phase: Phase, chain: Chain, releasing: bool, busy: in
     or uint(row, "logical_slot", 1) != binding.logical_slot
   ):
     fail("grant owner, phase or slot changed while live")
-  state = row["chain"]
+  # T007 workloads open one chain per instance. The physical transport
+  # exposes both bank slots; never silently select one of two live routes.
+  if row["chains"][1 - binding.bank] is not None:
+    fail("undeclared second AM route")
+  state = row["chains"][binding.bank]
+  published = chain.entry["published"]
+  resident = chain.parents[0].popped and edge <= published
+  if row["bank_live"] != (1 << binding.bank if resident else 0):
+    fail("physical AM lifetime differs from seed admission through W6")
   if edge <= chain.entry["accepted"]:
     if state is not None or releasing or busy & (1 << binding.instance):
       fail("route active before chain open")
     return False
   if (
     not isinstance(state, dict)
+    or state.keys() != (_BANK | {"op_seq"} if uint(state, "end", 1) else _BANK)
     or uint(state, "logical_chain", 6) != binding.chain
     or uint(state, "am_bank", 1) != binding.bank
     or uint(state, "move_key", 32) != chain.entry["move_key"]
+    or uint(state, "closing", 1) != int(bool(chain.ended))
+    or uint(state, "terminal_ack", 1) != int(edge == published)
+    or uint(state, "published", 1) != int(edge > published)
   ):
     fail("chain/AM mapping or incarnation changed")
-  if uint(state, "end", 1):
+  settled = uint(state, "settled", 1)
+  if state["end"]:
     if (
       chain.ended
       or uint(state, "op_seq", 32) != chain.end_seq
       or edge > chain.end_retired
       or edge >= chain.entry["published"]
-      or not uint(state, "settled", 1)
+      or not settled
       or busy & (1 << binding.instance)
       or any(not p.delivered for p in chain.parents)
     ):
@@ -369,7 +466,7 @@ def _check_slot(row: dict, phase: Phase, chain: Chain, releasing: bool, busy: in
   if releasing:
     if (
       not chain.ended
-      or not uint(state, "settled", 1)
+      or not settled
       or busy & (1 << binding.instance)
       or chain.entry["published"] > edge
     ):
@@ -429,30 +526,48 @@ def _physical(
       if uint(row, "conflict", 1):
         fail("ambiguous route or mapping")
       pipeline, compute = events(row, "pipeline"), events(row, "compute")
+      if not isinstance(row["chains"], list) or len(row["chains"]) != 2:
+        fail("missing or malformed bank routes")
+      live = uint(row, "bank_live", 2)
+      d_valid, d_ready = uint(row, "d_valid", 1), uint(row, "d_ready", 1)
+      words = events(row, "D")
+      if len(words) != (d_valid & d_ready):
+        fail("D beat count differs from MT-to-staging handshake")
+      work = bool(pipeline or compute or d_valid)
       if p not in leased:
-        if any(row[k] is not None for k in ("owner", "phase_generation", "logical_slot", "chain")):
+        if any(b is not None for b in row["chains"]) or any(
+          row[k] is not None for k in ("owner", "phase_generation", "logical_slot")
+        ):
           fail("ungranted instance claims an owner")
-        if pipeline or compute or busy & (1 << p):
+        if work or live or busy & (1 << p):
           fail("unowned physical work")
         continue
       phase, chain = leased[p]
       closing = phase.released == edge
       if not _check_slot(row, phase, chain, closing, busy):
-        if pipeline or compute:
+        if work:
           fail("work before chain open")
         continue
-      if (pipeline or compute) and chain.ended:
+      if work and chain.ended:
         fail("physical work after END")
-      if (pipeline or compute or not instances[p].closed()) and not busy & (1 << p):
+      pipe = instances[p]
+      if (work or not pipe.closed()) and not busy & (1 << p):
         fail("physical work on an instance reported idle")
       if compute:
+        if not chain.parents[0].vmert or pipe.draining:
+          fail("MAC without a committed seed or after drain started")
         _compute(edge, compute, chain, tags, counts)
-      if pipeline:
-        committed, flags = instances[p].check(edge, pipeline, chain, tags)
+      if d_valid and not pipe.draining:
+        fail("MT read before first accepted drain request")
+      if words:
+        pipe.word(edge, words[0], chain)
+        counts.add("d_fires")
+      if pipeline or pipe.holding:
+        committed, flags = pipe.check(edge, pipeline, chain, tags)
         commit_mask |= committed << p
         flag_mask |= flags << (4 * p)
-      if closing and not instances[p].closed():
-        fail("phase released with pending RS or response entries")
+      if closing and (not pipe.closed() or any(sent != 4 for sent in pipe.sent)):
+        fail("phase released with pending RS, staging or response entries")
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
     if (commit_mask or flag_mask) and (witness := _simultaneous_return(edge, commit_mask, flag_mask)):
@@ -475,6 +590,8 @@ def _release_fence(released: int, stop: int, chains: dict[int, Chain]) -> None:
 
 
 def _chain_report(chain: Chain, pairs: int, flags: int, last_tn: int) -> dict:
+  if any(len(words) != 16 for words in chain.drain_words):
+    fail("incomplete D row coverage")
   macs = [p for p in chain.parents if p.matrix.step == "mac"]
   if not macs or macs[-1].tn != last_tn or any(p.tn != 16 for p in macs[:-1]):
     fail("MAC tail location differs from the independent chain reference")
@@ -497,11 +614,13 @@ def _chain_report(chain: Chain, pairs: int, flags: int, last_tn: int) -> dict:
     "logical_slot": chain.binding.logical_slot,
     "instance": chain.binding.instance,
     "am_bank": chain.binding.bank,
+    "physical_mt_index": 4 * chain.binding.bank,
     "entry": chain.entry,
     "end": chain.ended,
     "pairs": pairs,
     "flags": observed,
     "mac_edges": list(chain.macs),
+    "d_edges": list(chain.drain_edges),
     "parents": [
       {
         "step": p.matrix.step,
@@ -643,6 +762,19 @@ def _vectors(
   return {"drain_stores": stores, "postprocessing": _post(post, y, ready, scratch, stripe=stripes[0])}
 
 
+def _drain_digest(chains: dict[int, Chain]) -> str:
+  # The CU runner loads the independent oracle before grading. Check C, not
+  # only post-ReLU Y, which can hide a misplaced negative column.
+  from bitwise_rvv_fp32 import vfncvtbf16_f_f_w
+  from vme_kernel_scenarios import bf16_bytes
+
+  digest = hashlib.sha256()
+  for i in range(len(chains)):
+    for words in chains[i].drain_words:
+      digest.update(bf16_bytes(vfncvtbf16_f_f_w(words).lanes))
+  return digest.hexdigest()
+
+
 def check_multi(
   rows: list[dict],
   window: dict,
@@ -726,6 +858,9 @@ def check_multi(
         _chain_report(chain, case.chain_pairs[i], case.chain_vme_flags[i], case.chain_last_tn[i])
         for i, chain in phase.chains.items()
       ]
+      task_report["drain_sha256"] = _drain_digest(phase.chains)
+      if task_report["drain_sha256"] != case.drain_sha256:
+        fail("staged D columns differ from independent pre-ReLU C")
       vectors = [v for v in facts["vectors"] if v["ctx_slot"] == ctx]
       base = facts["frame_bases"][ctx]
       row_bytes = programs[ctx].target["capabilities"]["drain_buffer_per_instance"]["row_bytes"]

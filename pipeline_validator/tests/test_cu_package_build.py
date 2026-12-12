@@ -381,7 +381,7 @@ def test_operation_replay_rejects_rehashed_metadata_and_instruction_mutations(op
   sites = {(r["csr"], r["operand"]): r["pc"] for r in report["helper_sites"]}
   for defect, code in (
     ("smaller_grant", "CU_CHAIN_ORDER"),
-    ("already_open_slot", "CU_CHAIN_ORDER"),
+    ("busy_bank", "CU_OPERATION_BANK_BUSY"),
     ("unopened", "CU_OPERATION_BINDING"),
     ("missing_select", "CU_SELECT_MISSING"),
     ("intervene", "CU_SELECT_PENDING"),
@@ -403,7 +403,7 @@ def test_operation_replay_rejects_rehashed_metadata_and_instruction_mutations(op
     drain = next(op for op in ops if op["chain"] == 1 and op["step"] == "drain")
     if defect == "smaller_grant":
       next(row for row in actions if row["kind"] == "phase")["instances"] = 1
-    elif defect == "already_open_slot":
+    elif defect == "busy_bank":
       actions[chains[1]]["logical_slot"] = actions[chains[0]]["logical_slot"]
     elif defect == "wrong_window":
       seed["pc_end"] = seed["pc_begin"]
@@ -560,3 +560,182 @@ def test_late_wait_cannot_borrow_the_task_or_peer_terminal_reservation(operation
     with pytest.raises(PackageError, match="CU_TERMINAL_CAPACITY") as error:
       replay(batch)
     assert error.value.field == f"ELF.text+{5 * 4:#x}"
+
+
+def test_two_banks_in_one_granted_slot_reload_and_project(operation_packages):
+  pkg, args = _load_args(*operation_packages[3])
+  entry = pkg["binding_manifest"]["kernels"][0]
+  policy = entry["setup_policy"]
+  # The N3 ELF already uses mt0 on both chains. Keep the bytes, target and
+  # progress pin; change only the charged demand and logical destinations.
+  policy["task_pairs"] = policy["actions"][2]["instances"] = 1
+  policy["actions"][4].update(logical_slot=0, bank=1)
+  _renew_index(pkg, args["slot_freeze"])
+  loaded = load_text(encode(seal(pkg, **args)), **args)
+  projected = project_exec(loaded, target=args["target"], program_epoch=7)
+  assert projected.task_pairs == 1
+  first = 8 * (7 + 3 * len(policy["bindings"]))
+  actions = projected.table_bytes[first : first + 14 * 8 * len(policy["actions"])]
+  assert [a[10:12] for a in struct.iter_unpack("<14Q", actions) if a[3]] == [(0, 0), (0, 1)]
+
+
+def _linked_blocks(operation_packages, n):
+  root, config = operation_packages[n]
+  pkg, args = _load_args(root, config)
+  entry = pkg["binding_manifest"]["kernels"][0]
+  words = [w for (w,) in struct.iter_unpack("<I", verify_image(pkg, args["image_bytes"]))]
+  proof = json.loads((root / "A/cu_progress.json").read_bytes())
+  sites = {(s["csr"], s["operand"]): s["pc"] // 4 for s in proof["helper_sites"]}
+  signal = sites["nexus.phase.signal", 0]
+  headers = [loop["header_offset"] // 4 for loop in proof["loops"] if loop["header_offset"] > 4 * signal]
+  return entry, args["target"], words, sites, signal, headers
+
+
+def _replay_blocks(entry, target, words):
+  # Directed word-level proofs, not new installable kernels. Overlapping PC
+  # permissions are legal: the actual one-shot selector must still match.
+  text = struct.pack(f"<{len(words)}I", *words)
+  for op in entry["setup_policy"]["operations"]:
+    op.update(pc_begin=4, pc_end=len(text))
+  return audit_cu_progress(
+    text, entry_offset=0, policy=entry["setup_policy"], frame_envelope=entry["frame_envelope"], target=target
+  )
+
+
+def _addi(rd, rs, delta):
+  return ((delta & 4095) << 20) | (rs << 15) | (rd << 7) | 0x13
+
+
+def test_drain_reservation_is_per_instance_and_protects_the_whole_c(operation_packages):
+  entry, target, words, sites, signal, (first, second, _) = _linked_blocks(operation_packages, 3)
+  end = sites["nexus.cu.chain.end", 0]
+  wait = sites["nexus.event.wait", 3]
+  # Split the first CU_CLOSE countdown around the second one: issue C0 row 0,
+  # all C1 rows, then C0 rows 1..15. Keep both original drain loop bodies.
+  t0, t1, t3 = 5, 6, 28
+  setup = words[signal + 1 : first - 2]
+  loop = words[first:end]
+  head = words[: first - 1] + [_addi(t3, 0, 1)] + loop
+  tail = setup + [_addi(t1, t1, 32), _addi(t0, 0, 1), _addi(t3, 0, 15)] + loop
+  tail += [words[end], *words[wait:]]
+  split = head + words[end + 1 : wait] + tail
+  result = _replay_blocks(entry, target, split)
+  assert result["c_y_witness"]["matrix_drain_stores"] == 32
+  # Even though C0 row 15 has not yet been written, it belongs to C0, not C1.
+  overlap = head + words[end + 1 : second] + [_addi(t1, t1, -32)] + words[second:wait] + tail
+  with pytest.raises(PackageError, match="CU_CHAIN_NOT_CLOSED"):
+    _replay_blocks(entry, target, overlap)
+  policy = entry["setup_policy"]
+  policy["task_pairs"] = policy["actions"][2]["instances"] = 1
+  policy["actions"][4].update(logical_slot=0, bank=1)
+  with pytest.raises(PackageError, match="CU_DRAIN_BUSY"):
+    _replay_blocks(entry, target, split)
+  # Starting C1 after C0's final VTMV is legal even before C0's END and WAIT.
+  ordered = words[:end] + words[end + 1 : wait] + [words[end], *words[wait:]]
+  assert _replay_blocks(entry, target, ordered)["c_y_witness"] == result["c_y_witness"]
+
+
+def _rolling_blocks(operation_packages, *, dual):
+  entry, target, src, sites, signal, (drain, relu) = _linked_blocks(operation_packages, 2)
+  phase, opening, egress = (sites["nexus.cu.action.submit", i] for i in (2, 3, 4))
+  end = sites["nexus.cu.chain.end", 0]
+  wait = sites["nexus.event.wait", 3]
+  selects = {src[sites["nexus.cu.chain.select", i]] for i in range(3)}
+  policy = entry["setup_policy"]
+  # Use the same full K loop, drain and ReLU three times. Y grows from one
+  # to three blocks; C0 aliases the last Y block, C1/C2 reuse adjacent scratch.
+  y, c = entry["frame_envelope"]["regions"][2:4]
+  y["size_bytes"] = policy["actions"][4]["byte_length"] = policy["bindings"][2]["byte_length"] = 1536
+  c["offset"] += 512
+  # The input WAITs precede every phase. Do not depend on a nonexistent second
+  # input or (with both banks) a second grant to publish the next incarnation.
+  policy["events"][2]["after"] = []
+  if dual:
+    policy["events"][3]["after"] = []
+    policy["actions"].append({**policy["actions"][3], "event": 5, "bank": 1})
+    policy["events"].append({"after": [2]})
+    policy["operations"] += [{**op, "chain": 1} for op in policy["operations"]]
+  t0, t1 = 5, 6
+  words = src[:phase]
+  for block in range(3):
+    bank = int(dual and block == 1)
+    if not dual or block == 0:
+      words.extend(src[phase : opening + 1])
+    adjust = 3 * bank << 15
+    words.extend(w + adjust if w in selects else w for w in src[opening + 1 : signal])
+    if dual and block < 2:  # open the successor while the previous chain is still issuing
+      words.append(src[opening] + ((2 if block == 0 else 0) << 15))
+    bias = 512 if block else 0
+    words.extend(src[signal + 1 : drain])
+    words.append(_addi(t1, t1, bias))
+    words.extend(w + adjust if w in selects else w for w in src[drain:end])
+    words.extend((src[end] + (bank << 15), src[wait] + (2 * bank << 15)))
+    words.extend(src[wait + 1 : relu])
+    words.extend((_addi(t0, t0, bias), _addi(t1, t1, 512 * block)))
+    words.extend(src[relu:egress])
+  words.extend((src[signal], *src[egress:]))
+  return entry, target, words, src[opening], src[end], src[wait]
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_three_outputs_one_paid_pair_single_and_double_bank(operation_packages, dual):
+  entry, target, words, *_ = _rolling_blocks(operation_packages, dual=dual)
+  result = _replay_blocks(entry, target, words)
+  assert result["event_incarnations"] == (
+    {"0": 1, "1": 1, "2": 1, "3": 2, "4": 1, "5": 1}
+    if dual
+    else {"0": 1, "1": 1, "2": 3, "3": 3, "4": 1}
+  )
+  assert result["c_y_witness"] == {"matrix_drain_stores": 48, "final_output_stores": 96}
+  assert result["settled_l2_outputs"] == {"Y": [[0, 1536]]}
+
+
+def test_rolling_slot_cannot_reopen_or_borrow_the_previous_incarnation(operation_packages):
+  entry, target, words, opening, end, wait = _rolling_blocks(operation_packages, dual=True)
+  late = words.copy()
+  peer = opening + (2 << 15)
+  late.remove(peer)
+  late.insert(late.index(end) + 1, peer)
+  with pytest.raises(PackageError, match="CU_CHAIN_ORDER"):
+    _replay_blocks(entry, target, late)
+  early = words.copy()
+  early.pop(early.index(opening, early.index(wait)))
+  early.insert(early.index(wait), opening)
+  with pytest.raises(PackageError, match="CU_DUPLICATE_SUBMIT"):
+    _replay_blocks(entry, target, early)
+  corrupt = words.copy()
+  corrupt.insert(corrupt.index(wait), 0xFE032E23)  # sw zero,-4(t1) after END, before WAIT
+  with pytest.raises(PackageError, match="CU_CHAIN_NOT_CLOSED"):
+    _replay_blocks(entry, target, corrupt)
+  stale = words.copy()
+  last_wait = stale.index(wait, stale.index(wait) + 1)
+  stale[stale.index(_addi(5, 5, 512), last_wait)] = 0x13
+  # The last ReLU now reads C0, not C2. Byte counts and chain ordinal still match.
+  with pytest.raises(PackageError, match="CU_CHAIN_OUTPUT_INCOMPLETE"):
+    _replay_blocks(entry, target, stale)
+  entry["setup_policy"]["events"][3]["after"] = [2]
+  with pytest.raises(PackageError, match="CU_WAIT_BEFORE_PRODUCER"):
+    _replay_blocks(entry, target, words)
+
+
+def test_new_chain_ordinal_cannot_take_an_ended_bank_before_wait(operation_packages):
+  entry, target, words, opening, end, wait = _rolling_blocks(operation_packages, dual=True)
+  policy = entry["setup_policy"]
+  # Give C2 its own action and event so the event-slot duplicate check cannot
+  # mask premature reuse of physical bank 0. C1 remains open on bank 1.
+  policy["actions"].append({**policy["actions"][3], "event": 6})
+  policy["events"].append({"after": [2]})
+  policy["operations"].extend({**op, "chain": 2} for op in policy["operations"][:3])
+  start = words.index(opening, words.index(wait))
+  words[start] = opening + (3 << 15)
+  words[words.index(end, start)] = end + (2 << 15)
+  words[words.index(wait, start)] = wait + (3 << 15)
+  selector = json.loads((H / "protocol/cu_operation_known_vectors_v2.json").read_bytes())["address"]
+  for pos in range(start, len(words)):
+    word = words[pos]
+    if word & 0xFFF07FFF == (selector << 20) | (5 << 12) | 0x73 and (word >> 15) & 31 < 3:
+      words[pos] += 6 << 15
+  assert _replay_blocks(entry, target, words)["event_incarnations"]["6"] == 1
+  words.insert(words.index(wait), words.pop(start))
+  with pytest.raises(PackageError, match="CU_OPERATION_BANK_BUSY"):
+    _replay_blocks(entry, target, words)

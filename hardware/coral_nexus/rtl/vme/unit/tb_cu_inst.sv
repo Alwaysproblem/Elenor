@@ -23,6 +23,22 @@ module tb_cu_inst;
   wire [1:0][3:0] route;
   wire [3:0] reject;
   wire ready,fault,select_fire,protocol_error;
+  bit publish_ready=1;
+  wire release_valid,can_wait,alloc;
+  wire [31:0] release_txn;
+  wire [1:0] selected_bank;
+  wire [1:0][31:0] selected_txn;
+  wire event_key_t wait_key,alloc_key;
+  wire alloc_can,alloc_reject,comp_valid,stored,wait_ready,wait_reject,wait_park,dok,dfail;
+  wire [1:0] alloc_kind,transport,w6_armed,wake_ok,wake_fail;
+  wire c033_event_pkg::completion_t terminal;
+  c033_event_pkg::completion_t [1:0] offered_terminal;
+  bit bad_incarnation;
+  bit [1:0][4:0][31:0] transactions;
+  bit [1:0][4:0] banks;
+  bit [1:0][15:0] isolate_gen;
+  wire [1:0] isolated;
+  wire [1:0][63:0] isolated_tag;
   wire [1:0][4:0] outstanding;
   wire [1:0][2:0] settled;
   wire [1:0] stale;
@@ -60,21 +76,46 @@ module tb_cu_inst;
     .accept_tag_i(tag),.accept_step_i(step),.accept_pc_i(pc),.settle_i(settle),.settle_fire_i(fire),
     .settle_ctx_i(accepted_ctx),.settle_tag_i(tag),.settle_mt_i(mt),.settle_mtype_i(mtype),.settle_vtype_i(vtype),
     .settle_drain_i(drain),.route_o(route),.pending_o(armed),.idle_o(idle),.selected_row_o(),.selected_group_o(),
+    .selected_bank_o(selected_bank),.selected_txn_o(selected_txn),.release_valid_o(release_valid),
+    .release_txn_o(release_txn),
     .reject_o(reject),.select_fire_o(select_fire),.owner_i(owners),.issue_gen_i(GEN),.program_epoch_i(epoch),
     .frame_gen_i('0),.frame_size_i('0),.action_valid_i(1'b1),.a(action),.bind_cap_i('0),.chain_ordinal_i(ordinal),
     .input_mask_i('0),.output_mask_i('0),.descs_i(empty_views),.desc_count_i('0),.early_live_i('0),.early_known_i('0),
     .early_start_i('0),.early_len_i('0),.bridge_live_i('0),.bridge_write_i('0),.bridge_ctx_i('0),.bridge_addr_i('0),
     .bridge_len_i('0),.legacy_fire_i(1'b0),.legacy_pass_o(),.ready_o(ready),.fault_o(fault),.rsp_o(),
     .mfe_valid_o(),.mfe_ready_i(1'b1),.mfe_o(),.term_valid_i(1'b0),.term_i('0),.term_ready_o(),.cancel_valid_o(),
-    .cancel_txn_o(),.alloc_valid_o(),.alloc_can_i(1'b1),.alloc_reject_i(1'b0),.alloc_key_o(),.alloc_kind_o(),
-    .comp_valid_o(),.comp_ready_i(1'b1),.comp_o(),.wait_valid_o(),.wait_key_o(),.wait_ready_i(1'b0),
-    .wait_reject_i(1'b0),.wait_park_i(1'b0),.wait_dok_i(1'b0),.wait_dfail_i(1'b0),.armed_i('0),.wake_ok_i('0),
-    .wake_fail_i('0),.outstanding_o(),.chain_active_o(),.any_protocol_error_o(protocol_error));
+    .cancel_txn_o(),.alloc_valid_o(alloc),.alloc_can_i(alloc_can),.alloc_reject_i(alloc_reject),
+    .alloc_key_o(alloc_key),.alloc_kind_o(alloc_kind),.comp_valid_o(comp_valid),.comp_ready_i(stored),.comp_o(terminal),
+    .wait_valid_o(can_wait),.wait_key_o(wait_key),.wait_ready_i(wait_ready),.wait_reject_i(wait_reject),
+    .wait_park_i(wait_park),.wait_dok_i(dok),.wait_dfail_i(dfail),.armed_i(w6_armed),.wake_ok_i(wake_ok),
+    .wake_fail_i(wake_fail),.outstanding_o(),.chain_active_o(),.any_protocol_error_o(protocol_error));
+
+  // Corrupt just the transported sequence, not the producer's key. A W6
+  // bus grant that updates only diagnostics must not release physical AM.
+  always_comb begin
+    offered_terminal='0;
+    offered_terminal[0]=terminal;
+    if(bad_incarnation) offered_terminal[0].key.seq[63]=!terminal.key.seq[63];
+  end
+  event_table #(.CONTEXT_COUNT(2),.FRONTIER(6),.OPERANDS(1),.SOURCES(2),.COUNTER_BITS(16)) events(
+    .clk_i(clk),.rst_ni(rst_n),.cu_alloc_can_o(alloc_can),.cu_cancel_i(cancel),
+    .cu_cancel_ctx_i({owners[1].ctx,owners[0].ctx}),.cu_comp_stored_o(stored),
+    .alloc_valid_i(alloc),.alloc_key_i(alloc_key),.alloc_kind_i(alloc_kind),.alloc_future_i(64'd1),
+    .alloc_producer_i(64'h1_0000_0007),.alloc_ready_o(),.alloc_reject_o(alloc_reject),
+    .comp_valid_i({1'b0,comp_valid && publish_ready}),.comp_i(offered_terminal),.comp_ready_o(transport),
+    .wait_valid_i(can_wait),.wait_all_i(1'b0),.wait_count_i(64'd1),.wait_ctx_i(owners[ctx].ctx),
+    .wait_keys_i(wait_key),.wait_ready_o(wait_ready),.wait_reject_o(wait_reject),
+    .direct_ok_o(dok),.direct_fail_o(dfail),.park_o(wait_park),.armed_o(w6_armed),
+    .wake_ok_o(wake_ok),.wake_fail_o(wake_fail),.fault_valid_i(1'b0),.fault_ctx_i('0),
+    .query_key_i('0),.query_o(),.counts_o(),.counts_seen_o(),.mark_events_i(1'b0),.mark_count_o(),
+    .abandon_events_i(1'b0),.abandon_ready_o(),.live_events_o());
 
   vme_settle_tracker #(.COMPLETE_LANES(3),.RV_RETIRE_LANES(2)) tracker(
     .clk_i(clk),.rst_ni(rst_n),.e2_accept_valid_i(accept),.e2_accept_is_tile_i(accept),
     .e2_accept_ctx_i(accepted_ctx),.e2_accept_gen_i(accepted_gen),.e2_accept_tag_i(tag),
     .route_i(accepted_route),.drain_i(move),.completion_valid_i(commit),.completion_ctx_i(complete_ctx),
+    .isolate_i(cancel & idle & end_drain),.isolate_gen_i(isolate_gen),
+    .isolated_o(isolated),.isolated_tag_o(isolated_tag),
     .completion_gen_i(complete_gen),.completion_tag_i(returned),.rvv_valid_i(rv_done),.rvv_ctx_i(2'b10),
     .rvv_gen_i({2{GEN}}),.rvv_op_seq_i(rv_seq),.rvv_is_vtmv_i(rv_done),.reject_valid_i(reject),
     .reject_ctx_i(accepted_ctx),.reject_gen_i(accepted_gen),.reject_tag_i(tag),.ctx_reset_i('0),
@@ -118,10 +159,17 @@ module tb_cu_inst;
   function automatic logic [31:0] imm(input logic [11:0] csr,input logic [4:0] idx);
     return {csr,idx,3'b101,5'd0,7'h73};
   endfunction
-  task automatic begin_action(input bit c,phase,input int slot);
+  task automatic begin_action(input bit c,phase,input int chain,input bit bank=0,input bit denied=0);
     ctx=c;valid=1;action='0;action[phase?2:3]=1;action[9]=phase ? (c ? 1 : 2) : 0;
-    action[10]=phase?0:64'(slot);action[12]=phase?0:64'(slot+1);ordinal=6'(slot);
-    inst=imm(CU_CSR_ACTION_SUBMIT,action[12][4:0]);#1;ck(ready && !fault,"group admission");tick();
+    action[10]=phase ? 0 : 64'(chain%2);action[11]=64'(bank);
+    action[12]=phase ? 0 : 64'(chain+1);ordinal=6'(chain);
+    inst=imm(CU_CSR_ACTION_SUBMIT,action[12][4:0]);#1;
+    if(denied) ck(ready && fault && !alloc,"occupied AM accepted C2");
+    else begin
+      ck(ready && !fault && alloc,"group admission");
+      if(!phase) begin transactions[c][chain]=dut.tag;banks[c][chain]=bank;end
+    end
+    tick();
     valid=0;tick();tick();
   endtask
   task automatic arm(input bit c, input int slot,input logic [3:0] cls);
@@ -130,32 +178,50 @@ module tb_cu_inst;
     operation[2][0]=cls==VME_OP_TILE_MAC;operation[3][0]=cls==VME_OP_TILE_DRAIN_MV;
     operation[4]=20;operation[5]=24;operation[6]=64'(cls==VME_OP_TILE_MAC ? CU_BF16_TK2_MTYPE : CU_FP32_MTYPE);
     operation[7]=64'(cls==VME_OP_TILE_MAC ? CU_BF16_TK2_VTYPE : CU_FP32_VTYPE);
-    operation[8]=cls==VME_OP_TILE_MAC ? 64'(slot) : 0;seqno+=2;#1;
+    operation[8]=cls==VME_OP_TILE_MAC ? 64'(slot%2) : 0;seqno+=2;#1;
     ck(ready && !fault && select_fire,"select");tick();
     valid=0;selecting=0;#1;
   endtask
-  task automatic parent(input bit c,input int slot,input logic [3:0] cls,input int row,input int p);
+  task automatic parent(input bit c,input int slot,input logic [3:0] cls,input int row,input int p,
+                        input bit hold_retirement=0);
     arm(c,slot,cls);
     repeat(3) begin
-      ck(armed[c],"stall retained");ck(route[c]==(4'd1<<p),"mapped destination");tick();
+      ck(armed[c],"stall retained");ck(route[c]==(4'd1<<p),"mapped destination");
+      ck(selected_bank[c]==banks[c][slot] && selected_txn[c]==transactions[c][slot],"AM transaction");
+      tick();
     end
     step[1]=cls;tag[1]={3'd0,GEN,seqno+1'b1,8'd1,seqno[4:1],c};pc[1]=20;
     mtype[1]=operation[6][31:0];vtype[1]=operation[7][31:0];mt[1]=4;drain[1]=(4<<27)|row;
     accept=2;tick();accept=0;settle=2;fire=2;#1;
     ck(!armed[c] && route[c]==0,"one shot");ck(!protocol_error && reject==0,"matched settlement");
     tick();settle=0;fire=0;
-    if(cls==VME_OP_TILE_DRAIN_MV) begin
+    if(cls==VME_OP_TILE_DRAIN_MV && !hold_retirement) begin
       rv_seq[c]=seqno+1'b1;rv_done[c]=1;tick();rv_done=0;ck(!settle_fault,"row return");
     end else returned[p]=tag[1];
   endtask
-  task automatic end_slot(input int slot);
+  task automatic wait_stored(input int event_id);
+    ctx=0;valid=1;inst=imm(12'(CN_CSR_NEXUS_EVENT_WAIT),5'(event_id));#1;
+    ck(can_wait && !fault && ready && wait_key.local_event_id==64'(event_id),"matching terminal");
+    tick();valid=0;
+  endtask
+  task automatic end_slot(input int slot,input bit last,input bit hold=0);
+    publish_ready=!hold;
     valid=1;ctx=0;inst=imm(CU_CSR_CHAIN_END,5'(slot));end_drain[0]=0;
     #1;ck(!ready && !fault,"older store");tick();end_drain[0]=1;
     #1;ck(ready && !fault,"end");tick();valid=0;
     // Unrelated postprocessing starts immediately and keeps the core busy
     // through W6. It cannot retroactively turn an accepted END into a stall.
     end_drain[0]=0;tick();
-    if(slot==0) ck(dut.terminal_ack[0][0] && dut.phase_release[0],"postprocessing held grant");
+    if(hold) begin
+      ck(!release_valid && !dut.phase_release[0],"END bypassed W6");
+      begin_action(0,0,4,0,1);
+      ck(!release_valid && !dut.phase_release[0],"lost blocked terminal");
+      bad_incarnation=1;publish_ready=1;#1;
+      ck(transport[0] && !release_valid && !stored,"transport without storage");tick();
+      bad_incarnation=0;#1;
+    end
+    ck(release_valid && release_txn==transactions[0][slot],"W6 released wrong AM");
+    ck(dut.phase_release[0]==last,"postprocessing held grant");
     tick();end_drain[0]=1;tick();
   endtask
   initial begin
@@ -198,10 +264,49 @@ module tb_cu_inst;
     parent(0,0,VME_OP_TILE_MAC,0,0);parent(0,1,VME_OP_TILE_MAC,0,1);commit=3;tick();commit=0;
     ck(!settle_fault && settled[0]==2,"mac return");
     for(int i=0;i<16;i++) for(int s=0;s<2;s++) parent(0,s,VME_OP_TILE_DRAIN_MV,i,s);
-    busy=4;#1;ck(idle==1,"unrelated busy");end_slot(1);ck(dut.active==3,"partial release");
-    end_slot(0);ck(dut.active==2 && dut.owned[1]==4,"owner release");
-    cancel=2;repeat(4) tick();ck(dut.active==2,"busy cancel");busy=0;repeat(6) tick();
+    busy=4;#1;ck(idle==1,"unrelated busy");end_slot(1,0);ck(dut.active==3,"partial release");
+    end_slot(0,1);ck(dut.active==2 && dut.owned[1]==4,"owner release");
+    // No architectural success will be returned for these two accepted
+    // parents. A stale fence or an undrained response must not erase them.
+    parent(1,0,VME_OP_TILE_MAC,0,2);
+    parent(1,0,VME_OP_TILE_DRAIN_MV,0,2,1);
+    isolate_gen={2{GEN}};cancel=2;repeat(4) tick();
+    ck(dut.active==2 && outstanding[1]==2 && isolated==0,"busy cancel");
+    busy=0;isolate_gen[1]^=16'h8000;tick();
+    ck(outstanding[1]==2 && isolated==0,"foreign isolation");
+    isolate_gen[1]=GEN;tick();
+    ck(isolated==2 && isolated_tag[1][44:13]==seqno-1 && outstanding[1]==1,"MAC isolation");
+    tick();
+    ck(isolated==2 && isolated_tag[1]==tag[1] && outstanding[1]==0,"drain isolation");
+    repeat(6) tick();
     ck(dut.active==0,"cancel drained");
+
+    // Two grants, both banks on each. Rotate only slot 0 while slot 1 is
+    // still computing. Reusing architectural mt4 must not alias a live bank.
+    rst_n=0;cancel=0;tick();rst_n=1;
+    begin_action(0,1,0);wait_stored(0);
+    for(int j=0;j<4;j++) begin_action(0,0,j,j>=2);
+    begin_action(0,0,4,0,1);
+    for(int j=0;j<5;j++) begin
+      if(j==4) begin
+        begin_action(0,0,j);
+        ck(transactions[0][0]!=transactions[0][4],"recycled AM transaction");
+      end
+      parent(0,j,VME_OP_TILE_SEED,0,j%2);commit=3'(1<<(j%2));tick();commit=0;
+      parent(0,j,VME_OP_TILE_MAC,0,j%2);commit=3'(1<<(j%2));tick();commit=0;
+      ck(!settle_fault && outstanding==0,"bank settlement");
+      if(j==3) begin
+        for(int row=0;row<16;row++) parent(0,0,VME_OP_TILE_DRAIN_MV,row,0);
+        end_slot(0,0,1);
+        begin_action(0,0,4,0,1);
+        wait_stored(1);
+      end
+    end
+    for(int j=1;j<5;j++) begin
+      for(int row=0;row<16;row++) parent(0,j,VME_OP_TILE_DRAIN_MV,row,j%2);
+      end_slot(j,j==4);wait_stored(j+1);
+    end
+    ck(!protocol_error && !release_valid && dut.active==0 && dut.outstanding_o==0,"bank closure");
     $display("T007_PASS tb_cu_inst checks=%0d",checks);$finish;
   end
 endmodule

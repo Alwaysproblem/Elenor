@@ -1,0 +1,206 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -364,6 +364,10 @@
+     p.cuMulti.foreach { m =>
+       moduleInterface += s"""
+         |    input [${p.contextCount * m.slots - 1}:0] cuRoute,
++        |    input [${p.contextCount - 1}:0] cuBank,
++        |    input [${p.contextCount * 32 - 1}:0] cuTxn,
++        |    input cuReleaseValid,
++        |    input [31:0] cuReleaseTxn,
+         |    input [${p.contextCount - 1}:0] cuCancel,
+         |    output [${m.slots - 1}:0] cuBusy,
+         |    output [${m.slots - 1}:0] cuCommitValid,
+@@ -765,6 +769,10 @@
+       if (p.cuMulti.nonEmpty) {
+         coreInstantiation +=
+           """      ,.cu_route_i(cuRoute),
++            |      .cu_bank_i(cuBank),
++            |      .cu_txn_i(cuTxn),
++            |      .cu_release_valid_i(cuReleaseValid),
++            |      .cu_release_txn_i(cuReleaseTxn),
+             |      .cu_cancel_i(cuCancel),
+             |      .cu_busy_o(cuBusy),
+             |      .cu_commit_valid_o(cuCommitValid),
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -37,6 +37,10 @@
+   input logic [CONTEXT_COUNT-1:0] ctx_cancel = '0,
+ `ifdef CN_CU_MULTI
+   input  logic [7:0]    cu_route_i,
++  input  logic [1:0]    cu_bank_i,
++  input  logic [63:0]   cu_txn_i,
++  input  logic          cu_release_valid_i,
++  input  logic [31:0]   cu_release_txn_i,
+   input  logic [1:0]    cu_cancel_i,
+   output logic [3:0]    cu_busy_o,
+   output logic [3:0]    cu_commit_valid_o,
+@@ -508,6 +512,10 @@
+       .cu_e2_tag_i(e2_accept_rob_tag_o),
+       .cu_e2_class_i(cu_e2_class),
+       .cu_route_i(cu_route_i),
++      .cu_bank_i(cu_bank_i),
++      .cu_txn_i(cu_txn_i),
++      .cu_release_valid_i(cu_release_valid_i),
++      .cu_release_txn_i(cu_release_txn_i),
+       .cu_busy_o(cu_busy_o),
+       .cu_commit_valid_o(cu_commit_valid_o),
+       .cu_commit_tag_o(cu_commit_tag_o),
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -21,6 +21,10 @@
+     cu_e2_tag_i,
+     cu_e2_class_i,
+     cu_route_i,
++    cu_bank_i,
++    cu_txn_i,
++    cu_release_valid_i,
++    cu_release_txn_i,
+     cu_busy_o,
+     cu_commit_valid_o,
+     cu_commit_tag_o,
+@@ -130,6 +134,10 @@
+     input   logic [`ISSUE_LANE-1:0][`ROB_TAG_WIDTH-1:0] cu_e2_tag_i;
+     input   logic [`ISSUE_LANE-1:0][3:0]                cu_e2_class_i;
+     input   logic [CONTEXT_COUNT-1:0][3:0]              cu_route_i;
++    input   logic [CONTEXT_COUNT-1:0]                   cu_bank_i;
++    input   logic [CONTEXT_COUNT-1:0][31:0]             cu_txn_i;
++    input   logic                                       cu_release_valid_i;
++    input   logic [31:0]                                cu_release_txn_i;
+     output  logic [3:0]                                 cu_busy_o;
+     output  logic [3:0]                                 cu_commit_valid_o;
+     output  logic [3:0][`ROB_TAG_WIDTH-1:0]             cu_commit_tag_o;
+@@ -736,10 +744,19 @@
+     typedef struct packed {
+       cu_tag_t tag;
+       cu_mask_t route;
++      logic bank;
++      logic [31:0] txn;
+       logic mac, drain, dispatched, arrived;
+     } cu_parent_t;
+     typedef struct packed {
+       cu_tag_t tag;
++      logic [`ROB_DEPTH_WIDTH-1:0] rob_entry;
++      logic [`CN_FLUSH_GEN_WIDTH-1:0] flush_gen;
++      logic [$clog2(`EMUL_MAX)-1:0] child;
++      logic last;
++    } cu_drain_key_t;
++    typedef struct packed {
++      cu_tag_t tag;
+       PU2ROB_t result;
+     } cu_drain_t;
+ 
+@@ -1189,6 +1206,8 @@
+                   cu_owner_d[i] = (`CN_OWNER_ID_WIDTH)'(c);
+                   cu_parent_d[s].tag = cu_e2_tag_i[k];
+                   cu_parent_d[s].route = cu_mask_t'(route);
++                  cu_parent_d[s].bank = cu_bank_i[c];
++                  cu_parent_d[s].txn = cu_txn_i[c];
+                   cu_parent_d[s].mac = cu_e2_class_i[k] == CU_MAC;
+                   cu_parent_d[s].drain = cu_e2_class_i[k] == CU_DRAIN;
+                   cu_parent_d[s].dispatched = 1'b0;
+@@ -1260,13 +1279,15 @@
+       // children from different commands just because their mt index agrees.
+       cu_parent_t head_parent;
+       logic head_match, head_bad;
++      logic child_ready, child_empty, child_push;
+       assign head_parent = cu_parent_q[cu_slot_t'(rs_head[0].rob_tag)];
+       assign head_match = cu_lookup(rs_head[0].rob_tag) == (cu_mask_t'(1) << i) &&
+                           rs_head[0].owner_id == cu_owner_q[i];
+       for (genvar k = 0; k < `ZVT_LMUL; k++) begin : g_child
+-        assign rs_valid[k] = !rs_empty[k] && (canceled ||
+-          (head_match && rs_head[k].rob_tag == rs_head[0].rob_tag &&
+-           rs_head[k].owner_id == cu_owner_q[i]));
++        // A full child ledger stalls only a drain, never the other bank's MAC.
++        assign rs_valid[k] = !rs_empty[k] && (!head_parent.drain || child_ready) &&
++          (canceled || head_match) && rs_head[k].rob_tag == rs_head[0].rob_tag &&
++          rs_head[k].owner_id == cu_owner_q[i];
+       end
+       assign head_bad = !rs_empty[0] && !canceled &&
+         (!head_match || (head_parent.mac && !(|rs_empty) && !(&rs_valid)));
+@@ -1328,27 +1349,46 @@
+       assign cu_retire_data[i] = retire_head;
+       assign retire_pop = cu_retire_pop[i] || (!retire_empty && canceled);
+ 
+-      // A drain is a backpressurable stream of ROB child writes. Preserve
+-      // the parent identity alongside the original child slot and epoch.
+-      // Canceled children still settle the ROB's inflight accounting.
+-      logic drain_vld, drain_rdy, drain_ready, drain_empty, drain_pop;
+-      logic drain_match, drain_head_match;
++      // One key per accepted VTMV child. The response can arrive long after
++      // the RS has advanced, including during a different bank's PE launch.
++      // Owner cancel still owes the original ROB entry an isolated response.
++      cu_drain_key_t child_in, child_head;
++      logic drain_vld, drain_rdy, drain_fire, drain_ready, drain_empty, drain_pop;
++      logic drain_match, drain_head_match, drain_child_ok, drain_last;
++      logic [1:0] drain_child;
+       cu_drain_t drain_in, drain_head;
+-      logic drain_child_ok;
+-      assign drain_in.tag = rs_head[0].rob_tag;
+-      assign drain_child_ok = drain_in.result.owner_id == cu_owner_q[i] &&
+-                              drain_in.result.rob_entry == rs_head[0].rob_entry &&
+-                              drain_in.result.flush_gen == rs_head[0].flush_gen;
++      cu_parent_t drain_parent;
++      assign child_push = rs_valid[0] && rs_pop[0] && head_parent.drain;
++      assign child_in = '{tag: rs_head[0].rob_tag, rob_entry: rs_head[0].rob_entry,
++                          flush_gen: rs_head[0].flush_gen, child: rs_head[0].uop_index,
++                          last: rs_head[0].last_uop_valid};
++      multi_fifo #(
++        .T(cu_drain_key_t), .M(1), .N(1), .DEPTH(`ZVT_LMUL), .ASYNC_RSTN(1'b1)
++      ) u_drain_expected (
++        .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++        .push(child_push), .pushRdy(child_ready), .datain(child_in),
++        .pop(drain_fire), .dataout(child_head), .empty(child_empty), .entry_count(),
++        .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
++      );
++      assign drain_parent = cu_parent_q[cu_slot_t'(drain_in.tag)];
++      assign drain_child_ok = !child_empty && drain_in.tag == child_head.tag &&
++        int'(drain_child) == int'(child_head.child) && drain_last == child_head.last &&
++        drain_in.result.owner_id == child_head.tag[`CN_OWNER_ID_WIDTH-1:0] &&
++        drain_in.result.owner_id == cu_owner_q[i] &&
++        drain_in.result.rob_entry == child_head.rob_entry &&
++        drain_in.result.flush_gen == child_head.flush_gen;
+       assign drain_match = drain_child_ok &&
+-                           (canceled || (head_match && head_parent.drain && !head_parent.arrived));
++        (canceled || (cu_lookup(drain_in.tag) == (cu_mask_t'(1) << i) &&
++                      drain_parent.drain && !drain_parent.arrived && drain_in.result.w_valid));
+       assign drain_rdy = drain_ready && drain_match;
+-      assign cu_drain_last[i] = drain_vld && drain_rdy && !canceled && rs_head[0].last_uop_valid;
++      assign drain_fire = drain_vld && drain_rdy;
++      assign cu_drain_last[i] = drain_fire && !canceled && drain_last;
+       assign cu_drain_tag[i] = drain_in.tag;
+       multi_fifo #(
+         .T(cu_drain_t), .M(1), .N(1), .DEPTH(`ZVT_LMUL), .ASYNC_RSTN(1'b1)
+       ) u_drain (
+         .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
+-        .push(drain_vld && drain_rdy), .pushRdy(drain_ready), .datain(drain_in),
++        .push(drain_fire), .pushRdy(drain_ready), .datain(drain_in),
+         .pop(drain_pop), .dataout(drain_head), .empty(drain_empty), .entry_count(),
+         .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
+       );
+@@ -1377,6 +1417,9 @@
+       zvt #(.CONTEXT_COUNT(CONTEXT_COUNT)) vme (
+         .clk(clk), .rst_n(rst_n), .ctx_gen_i(ctx_gen_i), .ctx_cancel_active_i(zvt_cancel_eff),
+         .cu_rt_credit_i(rt_credit), .cu_rt_admit_o(rt_admit), .cu_rt_fault_o(rt_fault),
++        .cu_bank_i(head_parent.bank), .cu_txn_i(head_parent.txn),
++        .cu_release_valid_i(cu_release_valid_i), .cu_release_txn_i(cu_release_txn_i),
++        .cu_drain_tag_o(drain_in.tag), .cu_drain_child_o(drain_child), .cu_drain_last_o(drain_last),
+         .vme_lsu_owner_err_o(lsu_err), .zvt_mode_fault_o(cu_mode_fault[i]),
+         .zvt_mode_fault_owner_o(), .zvt_mode_fault_tag_o(cu_mode_tag[i]),
+         .zvt_compute_done_o(cu_compute_done[i]), .zvt_state_committed_o(),
+@@ -1390,9 +1433,10 @@
+       );
+       assign cu_lsu_err[i] = lsu_valid || lsu_err;
+       assign cu_busy_o[i] = cu_pending[i] || !rs_empty[0] || phy_busy || !expected_empty ||
+-                            !retire_empty || !drain_empty || retire_vld || |flag_vld;
++                            !retire_empty || !child_empty || !drain_empty || retire_vld || |flag_vld;
+       assign cu_instance_fault[i] = rt_fault || cu_mode_fault[i] || |flag_bad || head_bad ||
+-        |(rs_push & ~rs_ready) || |(rs_pop & rs_empty) || (rt_admit && !expected_ready) ||
++        |(rs_push & ~rs_ready) || |(rs_pop & ~rs_valid) || (rt_admit && !expected_ready) ||
++        (child_push && (|rs_pop[`ZVT_LMUL-1:1] || child_in.last != (int'(child_in.child) == `ZVT_LMUL-1))) ||
+         int'(reserved) + int'(occupied) > CU_RETURN_DEPTH ||
+         (retire_vld && !retire_rdy) || (!retire_empty && !canceled && !retire_head_match) ||
+         (drain_vld && !drain_match) || (!drain_empty && !drain_head_match);

@@ -62,6 +62,10 @@ module cu_move_ledger import c033_event_pkg::*; #(
     assign range_live_o[j]=state[j]==FLIGHT && is_move[j];
     assign range_write_o[j]=inbound[j];
   end
+  // W6 computes ready/reject from our offer and key. Neither of those
+  // depends on the response, only the irreversible descriptor acceptance.
+  assign desc_valid_o=reserve_request && reserve_ready_i;
+  assign accept_o=desc_valid_o && mfe_ready_i;
   always_comb begin
     int claims;
     claims=0;
@@ -90,8 +94,6 @@ module cu_move_ledger import c033_event_pkg::*; #(
     if(claims>=2*INSTANCES+3*CONTEXTS ||
        (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;
     reserve_request_o=reserve_request;
-    desc_valid_o=reserve_request && reserve_ready_i;
-    accept_o=desc_valid_o && mfe_ready_i;
     txn_o=next_tag;
     alloc_key_o='{ctx:submit_owner_i.ctx,local_event_id:64'(submit_event_i),
                   event_generation:frame_gen_i,seq:incarnation[sr]+64'd1,scope:EV_SCOPE_TASK_PRIVATE};

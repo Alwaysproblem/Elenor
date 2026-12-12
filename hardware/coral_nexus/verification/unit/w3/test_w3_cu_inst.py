@@ -1,4 +1,4 @@
-"""T007 production chain issue, E2 routing and simultaneous physical settlement."""
+"""Production CU chain issue, AM rotation, E2 routing and physical settlement."""
 
 from __future__ import annotations
 
@@ -24,10 +24,18 @@ KILLS = {
   "t007-last-flag.patch": "flag fold",
   "t007-tail-hold.patch": "postprocessing held grant",
   "t007-premature-end.patch": "older store",
+  "t008-bank-select.patch": "AM transaction",
+  "t008-terminal-borrow.patch": "W6 released wrong AM",
+  "t008-no-wait-reuse.patch": "occupied AM accepted C2",
+  "t008-foreign-isolation.patch": "foreign isolation",
+  "t008-transport-not-storage.patch": "transport without storage",
 }
 SOURCES = (
   "memory/c029_params_pkg.sv",
   "w6/c033_event_pkg.sv",
+  "w6/completion_bus.sv",
+  "w6/wait_record.sv",
+  "w6/event_table.sv",
   "memory/c032_mfe_pkg.sv",
   "w1/c040_endpoint_pkg.sv",
   "scalar/c038_scalar_pkg.sv",
@@ -85,6 +93,7 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
       corpus,
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "patches/w3/0601-cu-zvt-pool.patch",
+      H / "patches/w3/0702-cu-am-transport.patch",
     ),
     assert_markers=("T007_ASSERT",),
   )

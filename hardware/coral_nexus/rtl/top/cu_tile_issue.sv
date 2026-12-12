@@ -17,6 +17,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic [3:0][31:0] accept_pc_i,settle_mtype_i,settle_vtype_i,settle_drain_i,
   output logic [C-1:0][3:0] route_o,output logic [C-1:0] pending_o,idle_o,
   output logic [C-1:0][4:0] selected_row_o,output logic [C-1:0] selected_group_o,
+  output logic [C-1:0] selected_bank_o,output logic [C-1:0][31:0] selected_txn_o,
+  output logic release_valid_o,output logic [31:0] release_txn_o,
   output logic [3:0] reject_o,output logic select_fire_o,
 `endif
   input owner_t [C-1:0] owner_i,input logic [15:0] issue_gen_i,input word_t [C-1:0] program_epoch_i,frame_gen_i,frame_size_i,
@@ -38,8 +40,14 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   `include "cu_exec_carriers.svh"
   localparam int ROWS=C*32;
   localparam word_t PRODUCER=64'h1_0000_0007;
+`ifdef CN_CU_MULTI
+  localparam int CHAINS=4; // {AM bank, logical slot}
+`else
+  localparam int CHAINS=2; // one chain per logical slot
+`endif
+  logic [C-1:0] cancelling,phase_failed;
   wire [11:0] csr=inst_i[31:20];wire [4:0] index=inst_i[19:15];
-  wire present=exec_i && valid_i && rst_n && !cancel_i[ctx_i];
+  wire present=exec_i && valid_i && rst_n && !cancelling[ctx_i];
   wire live=current_i[ctx_i] && issue_gen_i==owner_i[ctx_i].ctx.ctx_generation[15:0];
   wire iw=inst_i[6:0]==7'h73 && inst_i[11:7]==0 && inst_i[14:12]==3'b101;
   wire rw=inst_i[6:0]==7'h73 && inst_i[11:7]==0 && inst_i[14:12]==3'b001;
@@ -68,31 +76,43 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [31:0] tag,local_tag;
   logic local_valid,local_ok;
   logic [C-1:0] active,grant,phase_fire,phase_release,phase_reject,fail_stored;
-  logic [C-1:0][1:0] budget,chain_fire,chain_end,chain_stored,settled,consume;
-  logic [C-1:0][1:0][INSTANCES-1:0] routes,mapping;
+  logic [C-1:0][1:0] budget,slot_fire,slot_consume,slot_running,slot_end,slot_stored,settled;
+  logic [C-1:0][1:0][INSTANCES-1:0] mapping,slot_routes;
+  logic [C-1:0][CHAINS-1:0][INSTANCES-1:0] routes;
   logic [C-1:0][INSTANCES-1:0] owned;
-  logic [C-1:0][1:0] started,chain_closing,chain_published,chain_banks,drained;
-  logic [C-1:0][1:0][5:0] chain_numbers;
-  logic [C-1:0][1:0][31:0] chain_tags;
-  event_key_t [C-1:0][1:0] chain_keys;
+  logic [C-1:0][CHAINS-1:0] started,chain_closing,chain_published,chain_waited,chain_banks,drained;
+  logic [C-1:0][CHAINS-1:0] chain_fire,consume,chain_end,terminal_ack,abort_chain;
+  logic [C-1:0][CHAINS-1:0][5:0] chain_numbers;
+  logic [C-1:0][CHAINS-1:0][31:0] chain_tags;
+  event_key_t [C-1:0][CHAINS-1:0] chain_keys;
   event_key_t [C-1:0] phase_keys;
-  logic [C-1:0] phase_stored,live_lease;
-  logic [C-1:0][1:0] terminal_ack,abort_chain;
-  logic [1:0] selected_end,wait_block,already_open;
+  logic [C-1:0] phase_stored,phase_ack,live_lease;
+  logic [CHAINS-1:0] selected_end,wait_block,already_open;
   logic ledger_error;
   logic [C-1:0][63:0] grant_id;
   owner_t [C-1:0] grant_owner;
   wire own_lease=live_lease[ctx_i];
   wire slot=a[10][0];
+`ifdef CN_CU_MULTI
+  wire [1:0] chain_index={a[11][0],slot};
+`else
+  wire chain_index=slot;
+  assign chain_waited='0;
+`endif
+  // W6 storage releases the physical bank. Reopening it in this phase also
+  // requires consumption of that exact terminal and a still-open sibling.
+  wire [C-1:0][CHAINS-1:0] reusable=chain_published & chain_waited;
+  wire can_open=(!(|slot_routes[ctx_i][slot]) || slot_running[ctx_i][slot]) &&
+                (!started[ctx_i][chain_index] || reusable[ctx_i][chain_index]);
   wire [2:0] reserved=(current_i[0] ? {1'b0,budget[0]} : 3'd0) +
                       (current_i[1] ? {1'b0,budget[1]} : 3'd0);
-  for(genvar s=0;s<2;s++) begin : g_lookup
+  for(genvar s=0;s<CHAINS;s++) begin : g_lookup
     wire opened=own_lease && started[ctx_i][s];
     assign selected_end[s]=opened && !chain_closing[ctx_i][s] && drained[ctx_i][s] &&
                            {1'b0,index}==chain_numbers[ctx_i][s];
     assign wait_block[s]=opened && !chain_closing[ctx_i][s] &&
                          chain_keys[ctx_i][s].local_event_id==64'(index);
-    assign already_open[s]=opened && chain_ordinal_i==chain_numbers[ctx_i][s];
+    assign already_open[s]=opened && !reusable[ctx_i][s] && chain_ordinal_i==chain_numbers[ctx_i][s];
   end
   wire phase_req=submit && a[2][0];wire chain_req=submit && a[3][0];
   wire funded=int'(reserved)<=INSTANCES && a[9]>0 && a[9]<=64'(budget[ctx_i]) &&
@@ -105,13 +125,13 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire control_legal=live && action_valid_i &&
       ((phase_req && funded && producers_ready && !active[ctx_i]) ||
        (chain_req && own_lease && a[10]<2 && a[11]<2 && |mapping[ctx_i][slot] &&
-        !started[ctx_i][slot] && !(|already_open)));
+        can_open && !(|already_open)));
   wire valid_end=$onehot(selected_end);
   wire physical_ready=is_move ? mfe_ready_i : !local_valid;
   wire control_fire=accept && !is_move;
   wire cu_submit_valid=move_offer[ctx_i] || (control_legal && (phase_req || chain_req));
   for(genvar c=0;c<C;c++) begin : g_stage
-    cu_move_submit u_move(.clk_i(clk),.reset_ni(rst_n),.kill_i(cancel_i[c]),.context_live_i(current_i[c]),
+    cu_move_submit u_move(.clk_i(clk),.reset_ni(rst_n),.kill_i(cancelling[c]),.context_live_i(current_i[c]),
       .owner_changed_i(entry_i[c]),.stage_valid_i(stage && live && ctx_i==1'(c)),.stage_field_i(field),.rs1_i(rs_i),
       .submit_valid_i(submit && live && is_move && ctx_i==1'(c)),.other_submit_fire_i(control_fire && ctx_i==1'(c)),
       .action_ok_i(live && action_valid_i),.dynamic_i(a[4][0]),.inbound_i(inbound),.event_i(event_id),
@@ -144,7 +164,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .mfe_i({{(2+2*C){1'b0}},{ROWS{1'b1}}}),.backing_known_old_i({bridge_ctx_known,{(ROWS+2*C){1'b1}}}),
     .interval_known_i({bridge_known,early_known_i,{ROWS{1'b1}}}),
     .backing_old_i(backing_bus),.start_old_i(start_bus),.length_old_i(len_bus),.safe_o(ordered),.desc_valid_o(),.desc_ready_o());
-  logic [C-1:0] pending_park,release_valid;event_key_t [C-1:0] park_key,release_key;
+  logic [C-1:0] pending_park,release_valid,wait_success;event_key_t [C-1:0] park_key,release_key;
   logic [C-1:0][31:0] consumed;
   logic [C-1:0][1:0] phases;
   wire wait_taken=wait_valid_o && wait_ready_i && !wait_reject_i;
@@ -152,15 +172,23 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   for(genvar c=0;c<C;c++) begin : g_ref
     wire park_done=pending_park[c] && (wake_ok_i[c] || wake_fail_i[c] || !armed_i[c]);
     assign release_valid[c]=park_done || (direct && ctx_i==1'(c));
+    assign wait_success[c]=release_valid[c] && ((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]);
     assign release_key[c]=park_done ? park_key[c] : wait_key_o;
-    assign live_lease[c]=active[c] && current_i[c] && grant_owner[c]==owner_i[c] && !cancel_i[c];
+`ifdef CN_CU_MULTI
+    // The group's failure latch survives a cancel pulse while old work drains.
+    // Never carry a latched cancellation into another owner's ledger.
+    assign cancelling[c]=cancel_i[c] || (phase_failed[c] && grant_owner[c]==owner_i[c]);
+`else
+    assign cancelling[c]=cancel_i[c];
+`endif
+    assign live_lease[c]=active[c] && current_i[c] && grant_owner[c]==owner_i[c] && !cancelling[c];
     assign chain_active_o[c]=live_lease[c] && |(started[c] & ~chain_closing[c]);
     always_ff @(posedge clk) begin
       if(!rst_n || entry_i[c]) begin pending_park[c]<=0;issued[c]<=0;consumed[c]<=0;phases[c]<=0;end
       else begin
         if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=0;end
         if(release_valid[c]) begin pending_park[c]<=0;
-          if((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
+          if(wait_success[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
         if(wait_taken && wait_park_i && ctx_i==1'(c)) begin pending_park[c]<=1;park_key[c]<=wait_key_o;end
         if(legacy_pass_o && legacy_fire_i && signal_phase && ctx_i==1'(c)) phases[c][index[0]]<=1;
       end
@@ -171,7 +199,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [C-1:0] ledger_occupied;
   logic [31:0] depword;assign depword=a[13][31:0];
   cu_move_ledger #(.CONTEXTS(C),.EVENTS(32),.INSTANCES(INSTANCES)) u_ledger(.clk,.rst_n,.submit_valid_i(cu_submit_valid),
-    .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancel_i),.release_context_i(release_valid),
+    .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancelling),.release_context_i(release_valid),
     .live_owner_i(owner_i),.context_release_key_i(release_key),.reserve_request_o(reserve_offer),
     .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),.order_ok_i(!is_move || ordered),
     .submit_owner_i(owner_i[ctx_i]),.program_epoch_i(program_epoch_i[ctx_i]),.frame_gen_i(frame_gen_i[ctx_i]),
@@ -204,8 +232,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     logic busy;
     busy=local_valid || (ending && end_ready) || (control_fire && phase_req);
     abort_chain='0;
-    for(int c=0;c<C;c++) for(int s=0;s<2;s++) begin
-      if(!busy && active[c] && cancel_i[c] && started[c][s] && !chain_closing[c][s] &&
+    for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++) begin
+      if(!busy && active[c] && cancelling[c] && grant_owner[c]==owner_i[c] && started[c][s] && !chain_closing[c][s] &&
          engine_closed_i[c] && end_drain_i[c]) begin
         abort_chain[c][s]=1;
         busy=1;
@@ -217,14 +245,43 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     wire terminal=active[c] && comp_valid_o && comp_ready_i;
     assign budget[c]=2'(task_pairs_i[c]);
     assign phase_fire[c]=selected && control_fire && phase_req;
+    assign phase_ack[c]=terminal && comp_key==phase_keys[c];
+`ifdef CN_CU_MULTI
+    assign fail_stored[c]=active[c] && cancelling[c] && (phase_stored[c] || phase_ack[c]) &&
+                          !(|(started[c] & ~(chain_published[c] | terminal_ack[c])));
+`else
     assign fail_stored[c]=active[c] && cancel_i[c] && phase_stored[c] &&
                           ((chain_published[c] & started[c])==started[c]);
-    for(genvar s=0;s<2;s++) begin : g_chain
+`endif
+    for(genvar s=0;s<CHAINS;s++) begin : g_chain
+`ifdef CN_CU_MULTI
+      // The group owns the instance mapping. Keep each bank's observation
+      // visible through its terminal, until recycle or whole-group release.
+      assign routes[c][s]=started[c][s] ? slot_routes[c][s%2] : '0;
+      always_ff @(posedge clk) begin
+        if(!rst_n || phase_release[c]) begin started[c][s]<=0;chain_waited[c][s]<=0;end
+        else if(consume[c][s]) begin started[c][s]<=1;chain_waited[c][s]<=0;end
+        else if(wait_success[c] && started[c][s] && release_key[c]==chain_keys[c][s]) chain_waited[c][s]<=1;
+      end
+`else
+      assign routes[c][s]=slot_routes[c][s];
       assign started[c][s]=|routes[c][s];
-      assign chain_fire[c][s]=selected && control_fire && chain_req && slot==1'(s);
+`endif
+      assign chain_fire[c][s]=selected && control_fire && chain_req && chain_index==$bits(chain_index)'(s);
+      assign consume[c][s]=chain_fire[c][s] && (slot_consume[c][s%2] || |slot_routes[c][s%2]);
       assign chain_end[c][s]=selected && ending && end_ready && selected_end[s];
-      assign terminal_ack[c][s]=terminal && chain_closing[c][s] && comp_key==chain_keys[c][s];
-      assign chain_stored[c][s]=terminal_ack[c][s] && comp_ok && !cancel_i[c];
+      assign terminal_ack[c][s]=terminal && chain_closing[c][s] && !chain_published[c][s] && comp_key==chain_keys[c][s];
+    end
+    // The group sees one first-open, one last-END and one last-W6 per slot.
+    // An earlier bank terminal cannot close a running sibling's slot.
+    for(genvar s=0;s<2;s++) begin : g_slot
+      localparam logic [CHAINS-1:0] MASK=CHAINS'(4'b0101) << s;
+      wire [CHAINS-1:0] running=MASK & started[c] & ~chain_closing[c];
+      wire [CHAINS-1:0] owed=MASK & started[c] & ~chain_published[c];
+      assign slot_running[c][s]=|running;
+      assign slot_fire[c][s]=|(MASK & chain_fire[c]) && !(|slot_routes[c][s]);
+      assign slot_end[c][s]=|running && !(|(running & ~chain_end[c]));
+      assign slot_stored[c][s]=|owed && !(|(owed & ~terminal_ack[c])) && comp_ok && !cancelling[c];
       // Prior stores were already fenced by END. A subsequent RVV instruction
       // cannot lengthen the old lease or make the next legal phase look nested.
       assign settled[c][s]=engine_closed_i[c];
@@ -234,10 +291,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .clk,.rst_n,.live_i(current_i),.cancel_i,.request_i(phase_fire),.producers_ready_i({C{producers_ready}}),
     .fail_stored_i(fail_stored),.owner_i,.request_owner_i(owner_i),.completion_owner_i(owner_i),
     .pairs_i(budget),.demand_i({C{a[9][1:0]}}),.phase_i({C{64'(tag)+64'd1}}),.completion_phase_i(grant_id),
-    .available_i('1),.chain_i(chain_fire),.end_i(chain_end),.stored_i(chain_stored),.settled_i(settled),
+    .available_i('1),.chain_i(slot_fire),.end_i(slot_end),.stored_i(slot_stored),.settled_i(settled),
     .grant_o(grant),.park_o(),.wake_o(),.reject_o(phase_reject),.release_o(phase_release),.stale_o(),
-    .consume_o(consume),.active_o(active),.waiting_o(),.failed_o(),.instances_o(owned),.mapping_o(mapping),
-    .route_o(routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner));
+    .consume_o(slot_consume),.active_o(active),.waiting_o(),.failed_o(phase_failed),.instances_o(owned),.mapping_o(mapping),
+    .route_o(slot_routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner));
   always_ff @(posedge clk) begin
     if(!rst_n) begin
       chain_numbers<='0;chain_banks<='0;chain_tags<='0;chain_keys<='0;phase_keys<='0;
@@ -246,14 +303,16 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     else begin
       local_valid<=0;
       assert ((grant==phase_fire) && (consume==chain_fire) && !(|phase_reject));
+      assert ($onehot0(terminal_ack));
       for(int c=0;c<C;c++) begin
         if(grant[c]) begin
           phase_keys[c]<=alloc_key_o;phase_stored[c]<=0;
           local_valid<=1;local_ok<=1;local_tag<=tag;
         end
-        if(active[c] && comp_valid_o && comp_ready_i && comp_key==phase_keys[c]) phase_stored[c]<=1;
-        for(int s=0;s<2;s++) begin
+        if(phase_ack[c]) phase_stored[c]<=1;
+        for(int s=0;s<CHAINS;s++) begin
           if(consume[c][s]) begin
+            chain_closing[c][s]<=0;chain_published[c][s]<=0;
             chain_keys[c][s]<=alloc_key_o;chain_tags[c][s]<=tag;
             chain_numbers[c][s]<=chain_ordinal_i;chain_banks[c][s]<=a[11][0];
           end
@@ -271,12 +330,18 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire selecting=present && select_i;
   logic [C-1:0] can_select,select_error,route_fault;
   logic [C-1:0][3:0] reject;
+  assign release_valid_o=|terminal_ack;
+  always_comb begin
+    release_txn_o='0;
+    for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++)
+      if(terminal_ack[c][s]) release_txn_o=chain_tags[c][s];
+  end
   assign select_fire_o=selecting && live && can_select[ctx_i] && !select_error[ctx_i];
   assign reject_o=reject[0] | reject[1];
   assign any_protocol_error_o=ledger_error || |route_fault;
   for(genvar c=0;c<C;c++) begin : g_parent
     assign idle_o[c]=!(|(owned[c] & busy_i[INSTANCES-1:0]));
-    cu_parent_route #(.INSTANCES(INSTANCES)) u_route(
+    cu_parent_route #(.INSTANCES(INSTANCES),.CHAINS(CHAINS)) u_route(
       .clk,.rst_n,.live_i(live_lease[c]),.cancel_i(cancel_i[c]),.redirect_i(redirect_i[c]),.release_i(phase_release[c]),
       .epoch_i(program_epoch_i[c]),.phase_i(grant_id[c]),.text_base_i(text_base_i[c]),
       .generation_i(owner_i[c].ctx.ctx_generation[15:0]),.open_i(consume[c]),.closing_i(chain_closing[c]),
@@ -285,6 +350,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .row_i(index),.operation_i,.select_pc_i,.select_seq_i(issue_seq_i),
       .select_ready_o(can_select[c]),.select_error_o(select_error[c]),.armed_o(pending_o[c]),
       .row_o(selected_row_o[c]),.group_o(selected_group_o[c]),.route_o(route_o[c]),
+      .selected_bank_o(selected_bank_o[c]),.selected_txn_o(selected_txn_o[c]),
       .accept_i(accept_i & ~(accept_ctx_i ^ {4{1'(c)}})),.step_i(accept_step_i),.tag_i(accept_tag_i),.pc_i(accept_pc_i),
       .settle_i(settle_i & ~(settle_ctx_i ^ {4{1'(c)}})),.settle_fire_i,.settle_tag_i,
       .mtype_i(settle_mtype_i),.vtype_i(settle_vtype_i),.drain_i(settle_drain_i),.mt_i(settle_mt_i),

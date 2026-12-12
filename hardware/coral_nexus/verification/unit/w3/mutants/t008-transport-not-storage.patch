@@ -1,0 +1,11 @@
+--- a/w6/event_table.sv
++++ b/w6/event_table.sv
+@@ -262,7 +262,7 @@
+ `ifdef CN_CU_MULTI
+   // Source zero owns the CU completion channel. A grant alone can also
+   // increment a rejection counter, in which case no bank may be released.
+-  assign cu_comp_stored_o = comp_apply && comp_ready_o[0];
++  assign cu_comp_stored_o = comp_ready_o[0];
+ `endif
+ 
+   // ------------------------------------------------------------------
