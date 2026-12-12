@@ -6,17 +6,14 @@ end-to-end mutation receipt use regrade_run on an already closed native pair.
 
 from __future__ import annotations
 
-import hashlib
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
-import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_closure import _REUSE, _VISIBLE
-from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts, fail, read_pair
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts
 from hardware.coral_nexus.verification.checkers.cu_multi_check import (
   _compute,
   _drain_fence,
@@ -29,8 +26,8 @@ from hardware.coral_nexus.verification.checkers.cu_multi_check import (
   check_multi,
 )
 from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, decode_tss
+from hardware.coral_nexus.verification.checkers.cu_regrade import authenticate_multi_case
 from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
-from pipeline_validator.package.binding_ir import canonical, parse_strict
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 
 
@@ -737,236 +734,15 @@ def _mutations(rows: list[dict], window: dict, positive: dict, **kwargs) -> dict
   return result
 
 
-def _quad_admissions(program: Any, pins: tuple[int, ...], window: dict, services: dict) -> None:
-  """Reconcile ordered dispatches with W1, irrespective of physical arbitration."""
-  from pipeline_validator.cosim.cu_tasks import check_reservation
-  from pipeline_validator.cosim.native_vme_dual import collect_dispatches
-
-  tasks = window["admissions"]
-  dispatches = collect_dispatches(program.entry)
-  expected = [(i, role.context_id) for i, _, role in dispatches]
-  actual = [(t["owner"]["task_key"]["dispatch_ordinal"], t["owner"]["ctx_slot"]) for t in tasks]
-  if sorted(actual) != expected or tuple(ctx for _, ctx in expected) != pins:
-    fail("quad admissions differ from ordered pinned dispatches")
-  private = services["private_l2"]
-  authorized = {
-    (t["owner"]["ctx_slot"], t["owner"]["ctx_generation"], b["binding_id"], b["binding_generation"])
-    for t in tasks
-    for b in t["bindings"]
-  }
-  backing = {(b["ctx_slot"], b["ctx_generation"], b["binding_id"], b["generation"]) for b in private}
-  if (
-    len(private) != len(authorized)
-    or len({b["backing_id"] for b in private if b["backing_id"] and b["allocation_id"]}) != len(private)
-    or backing != authorized
-  ):
-    fail("missing or aliased quad private L2 backing")
-  capacity = services["capacity"]
-  live, closed = capacity["admitted"], capacity["closed"]
-  refs = services["program"]["admitted"]
-  count = len(tasks)
-  pairs = program.target["capabilities"]["task_limit"]
-  if (
-    len(live) != count
-    or len(refs) != count
-    or len(live[-1]["holders"]) != count
-    or live[-1]["used_pairs"] != pairs * count
-    or len({h["txn_id"] for h in live[-1]["holders"]}) != count
-    or closed["holders"]
-    or closed["used_pairs"]
-    or closed["used_terminals"]
-    or closed["reserves"] != count
-    or closed["releases"] != count
-    or services["program"]["releases"] != count
-  ):
-    fail("incomplete quad W1 or PROGRAM capacity closure")
-  setup = program.setup
-  for task, snapshot, ref in zip(tasks, live, refs, strict=True):
-    owner = task["owner"]
-    holders = [h for h in live[-1]["holders"] if h["owner"] == owner and h["state"] == "accepted"]
-    if (
-      len(holders) != 1
-      or ref["owner"] != owner
-      or ref["epoch"] != setup.program_epoch
-      or ref["slot_address"] != setup.slot_address
-      or ref["bytes_served"] != setup.text_bytes
-      or not 1 <= ref["refs"] <= count
-    ):
-      fail("wrong admitted quad owner or PROGRAM pin")
-    check_reservation(snapshot, owner, setup, program.target, pairs, holders[0]["txn_id"])
-
-
 def regrade_run(scenario: Path, dest: Path) -> dict:
-  """Read-only regrade. Set PYTHONPATH=.:hardware/coral_nexus/verification/oracle."""
-  return _regrade_pair(scenario, dest, reference_only=False)
-
-
-def _regrade_pair(scenario: Path, dest: Path, *, reference_only: bool) -> dict:
-  from cu_scenarios import load_task_case
-
-  from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import CONTRACT
-  from pipeline_validator.cosim.cu_capture import file_sha256
-  from pipeline_validator.cosim.cu_execution import compile_cu
-  from pipeline_validator.cosim.cu_plan import MODE_PINS, check_bindings, resolve_plan
-  from pipeline_validator.cosim.cu_tasks import check_task_events, task_inputs
-  from pipeline_validator.package.binding_ir import H
-  from pipeline_validator.package.cu_operand import operand_stream
-
-  doc = yaml.safe_load(scenario.read_bytes())
-  root, oracle = resolve_plan(doc)
-  config = H / "configs" / f"{doc['target']}.yaml"
-  target = yaml.safe_load(config.read_bytes())
-  n = target["capabilities"]["physical_instance_count"]
-  mode = dest.parent.name
-  if mode not in doc["modes"]:
-    fail("unscheduled multi-instance launch mode")
-  pins = MODE_PINS[mode]
-  base = None
-  if n == 4 and dest.name != "base":
-    if mode != "dual" or dest.name not in ("reversed", "hold"):
-      fail("unknown quad cold launch")
-    # Rebuild the base before loading the variant, keeping just one dense
-    # capture in memory. A report by itself cannot authorize the perturbation.
-    base = _regrade_pair(scenario, dest.with_name("base"), reference_only=True)
-    if dest.name == "reversed":
-      pins = pins[::-1]
-  normal, passive = dest / "normal", dest / "passive"
-  rows, window = read_pair(normal, passive, instances=n)
-  identity = parse_strict((passive / "manifest.json").read_text())
-  schedule = identity["scenario"]
-  program = compile_cu(root, "A", config, target, 0, pins=pins)
-  kernel = program.image.to_dict()["binding_manifest"]["kernels"][0]
-  check_bindings(doc, kernel)
-  progress = parse_strict((root / program.slot / "cu_progress.json").read_text())
-  cases = {c: load_task_case(oracle, doc["case"], c, quad=n == 4) for c in pins}
-  inputs = task_inputs(program, cases, kernel)
-  services = parse_strict((passive / "services.json").read_text())
-  admissions = {
-    (a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]
-  }
-  check_task_events(services["task_events"], admissions)
-  edges = file_sha256(passive / "edges.jsonl")
-  report = parse_strict((dest / "report.json").read_text())
-  digests = {
-    str(Path(run) / name): file_sha256(dest / run / name)
-    for run in ("normal", "passive")
-    for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
-  }
-  if n == 4:
-    digests["passive/request.json"] = file_sha256(passive / "request.json")
-  if (
-    identity["target_sha256"] != file_sha256(config)
-    or identity["release_sha256"] != file_sha256(root / "release.yaml")
-    or identity["oracle_sha256"] != file_sha256(oracle)
-    or identity["inputs_sha256"] != {k: hashlib.sha256(b).hexdigest() for k, b in inputs.items()}
-    or schedule["scenario_sha256"] != file_sha256(scenario)
-    or schedule["package_hash"] != program.image.package_hash
-    or schedule["schedule_sha256"] != program.program.source_hash
-    or canonical(schedule["pins"]) != canonical(pins)
-    or schedule["mode"] != mode
-    or schedule["instances"] != n
-    or services != parse_strict((normal / "services.json").read_text())
-    or report["edges_sha256"] != edges
-    or report["evidence_sha256"] != digests
-  ):
-    fail("capture, service journal or workload differs from native admission")
-  grade = regrade_mutations
-  injection = None
-  if n == 4:
-    _quad_admissions(program, pins, window, services)
-    inject = schedule["inject"]
-    if base is not None and any(
-      identity[k] != base["identity"][k]
-      for k in ("library_sha256", "build_sha256", "work_tree_digest", "source")
-    ):
-      fail("quad control and base do not share the same native build")
-    if dest.name == "hold":
-      from pipeline_validator.cosim.native_cu import _quad_hold
-
-      if base is None or canonical(inject) != canonical(_quad_hold(base)):
-        fail("quad hold differs from the first drain E2 of the authenticated base")
-      injection = inject
-    elif inject != {}:
-      fail("unscheduled quad stimulus")
-    bindings = {
-      name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
-      for name, b in program.bindings.items()
-    }
-    if (
-      schedule["bindings"] != bindings
-      or schedule["case"] != program.release.scenario["name"]
-      or schedule["case"] != doc["case"]
-      or schedule["slot"] != program.slot
-      or schedule["schema"] != doc["schema"]
-      or schedule["oracle_source"] != file_sha256(H / "verification/oracle/cu_scenarios.py")
-      or identity["program_epoch"] != program.setup.program_epoch
-      or identity["residency"] != "cold"
-      or identity["observation_contract_sha256"] != file_sha256(CONTRACT)
-      or identity["numeric_profile_sha256"] != file_sha256(H / "protocol/w3_numeric_profile_v1.yaml")
-      or identity["elf_sha256"] != {s: file_sha256(root / s / "image.elf") for s in ("A", "B")}
-      or report["verdict"] != "PASS"
-      or report["inject"] != inject
-      or report["admissions"] != window["admissions"]
-      or report["flags"] != window["flags"]
-      or report["outputs"] != window["outputs"]
-      or report["retirement_identity_sha256"] != services["retirement_identity_sha256"]
-      or report["retirements"] != services["retirements"]
-      or services["retirements"] != len(pins) * sum(progress["effective_forms"].values())
-      or services["cycles"] != window["group_end_cycle"]
-      or report["cycles"] != services["cycles"]
-      or report["withheld"] != services["withheld"]
-      or any(services[k] for k in ("delays", "withheld", "faults", "residual_pending", "unclosed"))
-    ):
-      fail("quad schedule, workload or closed service transcript differs from native capture")
-  elif operand_stream(kernel["setup_policy"]):
+  """Read-only regrade and mutation sweep. Set PYTHONPATH=.:hardware/coral_nexus/verification/oracle."""
+  auth = authenticate_multi_case(scenario, dest)
+  if auth.stream:
     from hardware.coral_nexus.verification.checkers.test_cu_pipeline_check import regrade_pipeline
-    from pipeline_validator.cosim.native_cu import _stimuli
 
-    expected = dict(_stimuli(doc, kernel, mode))[dest.name]
-    inject = schedule["inject"]
-    if expected.get("kind") == "overlap":
-      # check_multi derives the target op_seq afresh from the admitted ELF.
-      expected["operand"] = inject["operand"]
-    if (
-      inject != expected
-      or mode not in doc["modes"]
-      or report["inject"] != inject
-      or report["admissions"] != window["admissions"]
-      or report["retirement_identity_sha256"] != services["retirement_identity_sha256"]
-      or schedule["case"] != doc["case"]
-      or schedule["slot"] != program.slot
-      or identity["program_epoch"] != program.setup.program_epoch
-    ):
-      fail("stream stimulus or admission differs from the sealed run")
-    injection = inject | {"delays": services["delays"], "withheld": services["withheld"]}
-    grade = regrade_pipeline
-  args: dict[str, Any] = {
-    "instances": n,
-    "programs": dict.fromkeys(pins, program),
-    "kernels": dict.fromkeys(pins, kernel),
-    "cases": cases,
-    "progress": dict.fromkeys(pins, progress),
-    "external": services["requests"],
-    "retirements": passive / "retirements.jsonl",
-    "injection": injection,
-  }
-  if n == 4:
-    positive = check_multi(rows, window, **args)
-    if (
-      canonical(positive) != canonical(report["witnesses"])
-      or positive["quad"]["retirement_identity_sha256"] != services["retirement_identity_sha256"]
-    ):
-      fail("published witnesses or retirement identity differ from authenticated capture")
-    observed = report | {"witnesses": positive}
-    if reference_only:
-      return observed | {"identity": identity}
-    if base is not None:
-      from pipeline_validator.cosim.native_cu import _compare_quad
-
-      _compare_quad(base, observed, dest.name)
-    result = _mutations(rows, window, positive, **args)
-    if base is not None:
-      result["base_edges_sha256"] = base["edges_sha256"]
+    result = regrade_pipeline(auth.rows, auth.window, **auth.check_args)
   else:
-    result = grade(rows, window, **args)
-  return result | {"edges_sha256": edges, "retirements_sha256": file_sha256(passive / "retirements.jsonl")}
+    result = _mutations(auth.rows, auth.window, auth.positive, **auth.check_args)
+    if auth.instances == 4 and auth.base_edges_sha256 is not None:
+      result["base_edges_sha256"] = auth.base_edges_sha256
+  return result | {"edges_sha256": auth.edges_sha256, "retirements_sha256": auth.retirements_sha256}

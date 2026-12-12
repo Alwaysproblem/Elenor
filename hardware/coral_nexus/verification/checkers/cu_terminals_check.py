@@ -74,7 +74,7 @@ _ACTION = {"move": "submit", "phase": "phase_open", "chain": "chain_open"}
 
 
 @dataclass(slots=True)
-class _Capture:
+class TerminalCapture:
   rows: list[dict]
   window: dict
   services: dict
@@ -88,7 +88,7 @@ class _Capture:
   case: dict
 
 
-def _read_capture(normal: Path, passive: Path, **kwargs) -> _Capture:
+def read_terminal_capture(normal: Path, passive: Path, **kwargs) -> TerminalCapture:
   identity = kwargs["identity"]
   n = uint(identity["scenario"], "instances")
   rows, window = read_pair(normal, passive, instances=n)
@@ -103,7 +103,7 @@ def _read_capture(normal: Path, passive: Path, **kwargs) -> _Capture:
     fail("passive observer changed the accepted service journal")
   with (passive / "retirements.jsonl").open() as stream:
     retired = [parse_strict(line) for line in stream]
-  return _Capture(rows, window, parse_strict(service_bytes.decode()), retired, **kwargs)
+  return TerminalCapture(rows, window, parse_strict(service_bytes.decode()), retired, **kwargs)
 
 
 def regrade_terminals(
@@ -120,7 +120,7 @@ def regrade_terminals(
 ) -> dict:
   """Read-only replay with independently resolved inputs; never consumes report.json."""
   try:
-    capture = _read_capture(
+    capture = read_terminal_capture(
       normal,
       passive,
       identity=identity,
@@ -150,7 +150,7 @@ class _Frame:
   data: bytearray = field(default_factory=bytearray)
 
 
-def _wire(c: _Capture, first: int, last: int) -> dict[str, list[_Frame]]:
+def _wire(c: TerminalCapture, first: int, last: int) -> dict[str, list[_Frame]]:
   """Replay C017 per link. A header alone does not settle a read or install."""
   frames: dict[str, list[_Frame]] = defaultdict(list)
   pending: dict[tuple, tuple[_Frame, int]] = {}
@@ -227,7 +227,7 @@ def _wire(c: _Capture, first: int, last: int) -> dict[str, list[_Frame]]:
   return frames
 
 
-def _closure(c: _Capture, frames: dict, count: int) -> None:
+def _closure(c: TerminalCapture, frames: dict, count: int) -> None:
   s = c.services
   status = c.window["status"]["0"]
   if (
@@ -320,7 +320,7 @@ def _closure(c: _Capture, frames: dict, count: int) -> None:
     previous = ack.edge
 
 
-def _admission(c: _Capture, frames: dict, tasks: dict[int, dict]) -> None:
+def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None:
   """Rebuild W1 authority from PROGRAM, immutable bindings, FINAL and arena update."""
   scenario = c.identity["scenario"]
   policy = c.kernel["setup_policy"]
@@ -452,7 +452,7 @@ def _admission(c: _Capture, frames: dict, tasks: dict[int, dict]) -> None:
     fail("cold PROGRAM install before first accepted TASK_BIND")
 
 
-def _memory(c: _Capture, frames: dict, task: dict, moves: list[dict]) -> None:
+def _memory(c: TerminalCapture, frames: dict, task: dict, moves: list[dict]) -> None:
   ctx = task["owner"]["ctx_slot"]
   requests = [f for f in frames["MEM_REQ"] if f.fields["ctx_slot"] == ctx]
   _pair_requests(moves, task, {}, [f.fields | {"payload_hex": ""} for f in requests])
@@ -486,7 +486,7 @@ def _memory(c: _Capture, frames: dict, task: dict, moves: list[dict]) -> None:
 class _Program:
   """Resolve the prefix by the audited loop map, including accepted but unretired parents."""
 
-  def __init__(self, c: _Capture, trace: _Trace, tasks: dict, reports: dict):
+  def __init__(self, c: TerminalCapture, trace: _Trace, tasks: dict, reports: dict):
     self.text, self.base = c.text, c.base
     # Do not expand the output/postprocessing loops a failed Task never runs.
     self._pcs = _pcs(c.text, c.progress["loops"])
@@ -577,7 +577,7 @@ class _Program:
     return (word >> 15) & 31
 
 
-def _stimulus(c: _Capture, frames: dict, program: _Program, reports: dict, facts: dict) -> int:
+def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict, facts: dict) -> int:
   """Bind the trigger to a real retiring instruction or rejected A2 descriptor."""
   cfg, s = c.case["inject"], c.services
   ctx = cfg["ctx"]
@@ -643,7 +643,7 @@ def _stimulus(c: _Capture, frames: dict, program: _Program, reports: dict, facts
 
 
 def _actions(
-  c: _Capture, trace: _Trace, program: _Program, facts: dict, tasks: dict, reports: dict
+  c: TerminalCapture, trace: _Trace, program: _Program, facts: dict, tasks: dict, reports: dict
 ) -> dict[int, Chain]:
   policy = c.kernel["setup_policy"]
   n = c.identity["scenario"]["instances"]
@@ -738,7 +738,9 @@ def _actions(
   return chains
 
 
-def _parent(e: dict, edge: int, c: _Capture, program: _Program, trace: _Trace, chain: Chain) -> Parent:
+def _parent(
+  e: dict, edge: int, c: TerminalCapture, program: _Program, trace: _Trace, chain: Chain
+) -> Parent:
   """Authorization comes from the adjacent selector in the audited dynamic ELF."""
   tag = uint(e, "tag")
   ctx, gen, seq = _tag_key(tag)
@@ -933,7 +935,7 @@ def _after_cancel(edge: int, pipe: _ClosingPipe, items: list[dict], tags: dict[i
 
 
 def _operands(
-  c: _Capture,
+  c: TerminalCapture,
   row: dict,
   tile: dict,
   ctx: int,
@@ -1055,7 +1057,7 @@ def _banks(row: dict, pipe: _Instance, ctx: int, trace: _Trace, program: _Progra
 
 
 def _physical(
-  c: _Capture,
+  c: TerminalCapture,
   common: list[dict],
   trace: _Trace,
   program: _Program,
@@ -1277,7 +1279,13 @@ def _physical(
 
 
 def _quad_cancel(
-  c: _Capture, common: list[dict], trace: _Trace, frames: dict, reports: dict, chains: dict, anchor: int
+  c: TerminalCapture,
+  common: list[dict],
+  trace: _Trace,
+  frames: dict,
+  reports: dict,
+  chains: dict,
+  anchor: int,
 ) -> dict:
   """Join the first wire cancellation to four *simultaneously* live AM leases."""
   target = uint(c.case["inject"], "ctx", 1)
@@ -1375,7 +1383,7 @@ def _quad_cancel(
   return {"target_ctx": target, "cancel_edge": first.edge, "peer_cancel_edge": peer.edge, "routes": routes}
 
 
-def _grade(c: _Capture) -> dict:
+def _grade(c: TerminalCapture) -> dict:
   scenario, expected = c.identity["scenario"], c.case["expect"]["native"]
   injection = c.case["inject"]
   trigger = injection["trigger"]

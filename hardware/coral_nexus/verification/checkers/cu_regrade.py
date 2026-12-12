@@ -1,0 +1,1127 @@
+"""Read-only offline regrade for sealed cn_cu_onetile/v1 and W6 terminal runs.
+
+Never treats report.json as an oracle: recomputes witnesses, outputs, flags,
+retirements, admissions and control comparisons from the raw paired captures,
+scenario, canonical target config, Loader-verified package and independent
+C047 oracle, then compares published reports against the recomputation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail, read_pair, uint
+from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution
+from hardware.coral_nexus.verification.checkers.cu_multi_check import check_multi
+from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
+from hardware.coral_nexus.verification.checkers.cu_terminals_check import (
+  TerminalCapture,
+  read_terminal_capture,
+  regrade_terminals,
+)
+from pipeline_validator.config import _StrictHwYamlLoader
+from pipeline_validator.cosim import abi
+from pipeline_validator.cosim.cu_capture import EVIDENCE, PASSIVE_ONLY, evidence_digests, file_sha256
+from pipeline_validator.cosim.cu_execution import CuProgram
+from pipeline_validator.cosim.cu_launch import CuLaunch, CuSchedule, stimuli, terminal_kwargs
+from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
+from pipeline_validator.cosim.cu_tasks import check_reservation, check_task_events
+from pipeline_validator.cosim.cu_terminals import NATIVE_CASES, resolve_case, stimulus
+from pipeline_validator.cosim.native_vme import grade_output
+from pipeline_validator.cosim.native_vme_dual import check_retirements, collect_dispatches
+from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
+from pipeline_validator.package import PackageError, parse_strict
+from pipeline_validator.package.binding_ir import canonical
+from pipeline_validator.package.cu_operand import operand_stream
+
+REGRADE_SCHEMA = "cn_cu_regrade/v1"
+RUN_END_SCHEMA = "cn_cu_run_end/v1"
+REJECT_KINDS = frozenset({"out_of_range", "stale_generation", "write_readonly"})
+
+_RUN_END_KEYS = frozenset({"schema", "verdict", "report_sha256", "manifest_sha256"})
+_MANIFEST_KEYS = frozenset(
+  {"scenario_sha256", "library_sha256", "config_sha256", "release_sha256", "oracle_sha256"}
+)
+_BUILD_KEYS = ("library_sha256", "build_sha256", "work_tree_digest", "source")
+
+
+def same_json(left: Any, right: Any) -> bool:
+  """Equality in the published JSON form. A recomputed witness still has int keys while the
+  published one was read from disk; ten or more int keys also sort differently once strings."""
+  left_form = canonical(parse_strict(canonical(left).decode()))
+  right_form = canonical(parse_strict(canonical(right).decode()))
+  return left_form == right_form
+
+
+def retirement_identity(retirements: Sequence[tuple[int, abi.NativeRetirement]]) -> str:
+  """Preserve architectural order, not the edge/lane packing affected by a stall."""
+  digest = hashlib.sha256()
+  for tile, record in retirements:
+    digest.update(
+      struct.pack(
+        "<7I",
+        tile,
+        record.field("ctx_slot"),
+        record.field("ctx_generation"),
+        record.field("op_seq"),
+        record.field("subop_id"),
+        record.field("pc"),
+        record.field("instruction"),
+      )
+    )
+  return digest.hexdigest()
+
+
+def target_access(witness: dict[str, Any], inject: dict[str, Any]) -> dict[str, Any]:
+  """Choose a dynamic instruction, not an edge, from the unperturbed order."""
+  if inject["stimulus"] == "hold_write":
+    return witness["blocks"][-1]["postprocessing"][-1]["store"]
+  keys = {m["move_key"] for m in witness["moves"] if m["name"] == inject["binding"]}
+  for block in witness["blocks"]:
+    for group in block.get("operands", ()):
+      if group["move_key"] in keys and group["refetches"]:
+        return group["reads"][-1]
+  raise CosimInputError("overlap needs a sealed re-fetch of the requested input")
+
+
+def resolve_overlap_inject(
+  inject: dict[str, Any], base_witnesses: dict[str, Any], *, stream: bool
+) -> dict[str, Any]:
+  if inject.get("kind") != "overlap":
+    return inject
+  operand = (
+    base_witnesses["pipeline"]["targets"][inject["stimulus"]]
+    if stream
+    else target_access(base_witnesses, inject)["op_seq"]
+  )
+  return inject | {"operand": operand}
+
+
+def check_hold(witness: dict[str, Any], holds: list[dict[str, Any]], inject: dict[str, Any]) -> None:
+  access = target_access(witness, inject)
+  if len(holds) != inject["hold"] or any(
+    h["op_seq"] != inject["operand"]
+    or any(
+      h[k] != access[k]
+      for k in ("ctx_slot", "ctx_generation", "op_seq", "subop", "address", "length", "write")
+    )
+    for h in holds
+  ):
+    fail("missing or misattributed vector backpressure")
+  edges = [h["edge"] for h in holds]
+  if edges[-1] - edges[0] + 1 != len(edges):
+    fail("interrupted vector hold")
+  waits: list[int] = []
+  for move in witness["moves"]:
+    if move["inbound"] == access["write"]:
+      continue
+    if not move["frame_offset"] <= access["offset"] < move["frame_offset"] + move["length"]:
+      continue
+    waits.extend(set(move["order_wait_edges"]).intersection(edges))
+  if not waits:
+    fail("no conflicting helper waited during the old vector hold")
+  witness["backpressure"] = {"held": edges, "order_wait": sorted(waits), "op_seq": access["op_seq"]}
+
+
+def grade_n1(
+  rows: list[dict[str, Any]],
+  window: dict[str, Any],
+  cases: dict[int, Any],
+  kernel: dict[str, Any],
+  actual: dict[str, Any],
+  progress: dict[str, Any],
+  inject: dict[str, Any],
+) -> dict[str, Any]:
+  """Shared N=1 grader for both online run_plan and offline regrade."""
+  ((ctx, case),) = cases.items()
+  expected_reject = inject.get("kind") in REJECT_KINDS
+  faults = actual["faults"]
+  rejected = bool(faults)
+  if rejected != expected_reject:
+    fail(f"fault outcome mismatch: expected_reject={expected_reject}, faults={faults}")
+  facts = check_n1(
+    rows,
+    window["admissions"],
+    work={ctx: 0 if rejected else case.pairs},
+    outcome="fault" if rejected else "done",
+  )
+  if rejected:
+    if (
+      len(faults) != 1
+      or faults[0]["code"] != "INVALID_DESCRIPTOR"
+      or actual["requests"]
+      or window["flags"]
+      or window["outputs"]
+    ):
+      fail(f"expected pre-accept descriptor rejection, got {faults}, requests={len(actual['requests'])}")
+    fault = facts["helpers"][-1]
+    if (
+      facts["actions"]
+      or facts["vectors"]
+      or fault["stage"] != "fault"
+      or fault["action"] != inject["action"]
+      or fault["op_seq"] != faults[0]["aux0"]
+    ):
+      fail("rejected descriptor affected the Frame or faulted at another site")
+    return {"rejected": fault, "faults": faults}
+  witnesses = check_execution(
+    facts,
+    window["admissions"][0],
+    kernel,
+    blocks=case.blocks,
+    inplace=case.inplace,
+    outputs=case.outputs,
+    external=actual["requests"],
+    incarnations=progress["event_incarnations"],
+  )
+  if inject.get("kind") == "overlap":
+    check_hold(witnesses, facts["holds"], inject)
+  elif facts["holds"]:
+    fail("unsolicited testbench hold")
+  return witnesses
+
+
+def check_delay_services(inject: dict[str, Any], services: dict[str, Any]) -> None:
+  """Verify persisted memory delay and withheld-beat evidence against the scheduled inject."""
+  delay_edges = inject.get("edges", 0)
+  delays = services["delays"]
+  withheld = services["withheld"]
+  if delay_edges:
+    if not delays or not withheld:
+      fail("scheduled memory backpressure did not reach the link")
+    for entry in delays:
+      if entry["release"] != entry["first"] + delay_edges:
+        fail("wrong release deadline in persisted memory delay journal")
+    if "l2_offset" in inject and (
+      withheld < delay_edges
+      or any("accepted" not in d or "edge" not in d or d["accepted"] < d["release"] for d in delays)
+    ):
+      fail("incomplete pipeline input delay or missing P1 acceptance")
+  elif delays or withheld:
+    fail("unexpected memory delay or withheld beat on unperturbed run")
+
+
+def check_pipeline_replay(base: dict[str, Any], run: dict[str, Any]) -> None:
+  for field in ("admissions", "retirements", "retirement_identity_sha256", "outputs", "flags"):
+    if run[field] != base[field]:
+      fail(f"pipeline perturbation changed {field}")
+  pipeline = run["witnesses"]["pipeline"]
+  baseline = base["witnesses"]["pipeline"]
+  targets, original = pipeline["targets"], baseline["targets"]
+  if any(targets[key] != original[key] for key in ("hold_read", "hold_consume")):
+    fail("old operand operation changed under backpressure")
+  if run["inject"]["kind"] == "delay_read" and targets["delay_read"] <= original["delay_read"]:
+    fail("late input did not delay the final block's L1 completion")
+  # A hold counter alone does not prove that the actual old reader or PE
+  # was delayed. In particular, a MAC can be waiting on internal Zvt state.
+  stimulus_name = run["inject"].get("stimulus")
+  if stimulus_name == "hold_read":
+    if pipeline["halves"][0]["last_response"] <= baseline["halves"][0]["last_response"]:
+      fail("held A0 response did not delay half release")
+  elif stimulus_name == "hold_consume":
+    old, held = baseline["groups"][0], pipeline["groups"][0]
+    if held["first_pe"][-1] <= old["first_pe"][-1] or held["release"] <= old["release"]:
+      fail("held final C0 MAC did not delay PE acceptance and group release")
+
+
+def quad_hold(base: dict[str, Any]) -> dict[str, Any]:
+  # The first drain E2 wins the one-shot stimulus. Derive the dynamic sequence
+  # from the cold run, not the ELF address or a fixed physical allocation.
+  drains = [
+    (parent["e2"], int(ctx), chain["entry"]["action"], parent["op_seq"])
+    for ctx, task in base["witnesses"]["tasks"].items()
+    for chain in task["chains"]
+    for parent in chain["parents"]
+    if parent["step"] == "drain"
+  ]
+  edge, ctx, action, seq = min(drains)
+  if sum(first == edge for first, *_ in drains) != 1:
+    raise CosimInputError("quad drain hold is ambiguous: two first drains were accepted together")
+  return {"kind": "hold_drain", "ctx": ctx, "action": action, "operand": seq, "hold": QUAD_DRAIN_HOLD}
+
+
+def compare_quad(base: dict[str, Any], control: dict[str, Any], name: str) -> None:
+  def grants(result: dict[str, Any]) -> list[int]:
+    tasks = result["witnesses"]["tasks"]
+    return sorted(
+      (int(c) for c in tasks), key=lambda c: tasks[c if c in tasks else str(c)]["phase"]["accepted"]
+    )
+
+  def flags(result: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {row["ctx_slot"]: row for row in result["flags"]}
+
+  if (
+    control["outputs"] != base["outputs"]
+    or control["retirements"] != base["retirements"]
+    or flags(control) != flags(base)
+  ):
+    fail("quad perturbation changed the workload, output or architectural flags")
+  if name == "hold":
+    inject = control["inject"]
+
+    def delivered(result: dict[str, Any]) -> int:
+      task = next(t for c, t in result["witnesses"]["tasks"].items() if int(c) == inject["ctx"])
+      return next(
+        p["delivered"]
+        for chain in task["chains"]
+        for p in chain["parents"]
+        if p["step"] == "drain" and p["op_seq"] == inject["operand"]
+      )
+
+    # A stimulus that left timing alone proves nothing about backpressure.
+    if delivered(control) <= delivered(base):
+      fail("the held drain was not delayed relative to the baseline")
+  elif name == "reversed":
+    if grants(control) != grants(base)[::-1]:
+      fail("reversing the dispatch did not reverse the actual phase grants")
+    base_tasks = base["witnesses"]["tasks"]
+    control_tasks = control["witnesses"]["tasks"]
+    for c, task in base_tasks.items():
+      other = control_tasks[c if c in control_tasks else str(c)]
+      if set(task["phase"]["mapping"]) == set(other["phase"]["mapping"]):
+        fail("a fixed Context partition survived reversal of the phase grants")
+  else:
+    fail(f"quad perturbation without a dedicated comparison: {name}")
+
+
+def check_admissions(
+  program: CuProgram,
+  pins: tuple[int, ...],
+  window: dict[str, Any],
+  services: dict[str, Any],
+  *,
+  multi: bool,
+) -> None:
+  """Reconcile ordered dispatches with W1 capacity, private L2 backing and PROGRAM pins."""
+  tasks = window["admissions"]
+  dispatches = collect_dispatches(program.entry)
+  expected = [(i, role.context_id) for i, _, role in dispatches]
+  actual = [(t["owner"]["task_key"]["dispatch_ordinal"], t["owner"]["ctx_slot"]) for t in tasks]
+  if sorted(actual) != expected or tuple(ctx for _, ctx in expected) != pins:
+    fail("admissions differ from ordered pinned dispatches")
+  if multi:
+    private = services["private_l2"]
+    authorized = {
+      (t["owner"]["ctx_slot"], t["owner"]["ctx_generation"], b["binding_id"], b["binding_generation"])
+      for t in tasks
+      for b in t["bindings"]
+    }
+    backing = {(b["ctx_slot"], b["ctx_generation"], b["binding_id"], b["generation"]) for b in private}
+    if (
+      len(private) != len(authorized)
+      or len({b["backing_id"] for b in private if b["backing_id"] and b["allocation_id"]}) != len(private)
+      or backing != authorized
+    ):
+      fail("missing or aliased private L2 backing")
+  capacity = services["capacity"]
+  live, closed = capacity["admitted"], capacity["closed"]
+  count = len(tasks)
+  pairs = program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
+  if (
+    len(live) != count
+    or len(live[-1]["holders"]) != count
+    or live[-1]["used_pairs"] != pairs * count
+    or len({h["txn_id"] for h in live[-1]["holders"]}) != count
+    or closed["holders"]
+    or closed["used_pairs"]
+    or closed["used_terminals"]
+    or closed["reserves"] != count
+    or closed["releases"] != count
+  ):
+    fail("incomplete W1 capacity closure")
+  refs: list[dict[str, Any]] | None = None
+  if multi:
+    prog = services["program"]
+    refs = prog["admitted"]
+    if len(refs) != count or prog["releases"] != count:
+      fail("incomplete PROGRAM reference closure")
+  setup = program.setup
+  for index, (task, snapshot) in enumerate(zip(tasks, live, strict=True)):
+    owner = task["owner"]
+    holders = [h for h in live[-1]["holders"] if h["owner"] == owner and h["state"] == "accepted"]
+    if len(holders) != 1:
+      fail("wrong admitted owner in W1 capacity snapshot")
+    if refs is not None:
+      ref = refs[index]
+      if (
+        ref["owner"] != owner
+        or ref["epoch"] != setup.program_epoch
+        or ref["slot_address"] != setup.slot_address
+        or ref["bytes_served"] != setup.text_bytes
+        or not 1 <= ref["refs"] <= count
+      ):
+        fail("wrong admitted owner or PROGRAM pin")
+    check_reservation(snapshot, owner, setup, program.target, pairs, holders[0]["txn_id"])
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+  if not path.is_file():
+    raise CaptureError("INCOMPLETE", f"missing artifact: {path}")
+  try:
+    doc = parse_strict(path.read_text())
+  except (OSError, UnicodeDecodeError, PackageError) as exc:
+    raise CaptureError("INCOMPLETE", f"malformed JSON {path}: {exc}") from exc
+  if not isinstance(doc, dict):
+    raise CaptureError("INCOMPLETE", f"expected JSON object in {path}")
+  return doc
+
+
+def _read_retirements(path: Path) -> list[tuple[int, abi.NativeRetirement]]:
+  if not path.is_file():
+    raise CaptureError("INCOMPLETE", f"missing retirements stream: {path}")
+  try:
+    raw_lines = path.read_text().splitlines()
+  except (OSError, UnicodeDecodeError) as exc:
+    raise CaptureError("INCOMPLETE", f"unreadable retirements stream {path}: {exc}") from exc
+  records: list[tuple[int, abi.NativeRetirement]] = []
+  for lineno, line in enumerate(raw_lines, 1):
+    try:
+      row = parse_strict(line)
+      if not isinstance(row, dict):
+        raise CaptureError("INCOMPLETE", f"{path}:{lineno}: expected JSON object")
+      tile = uint(row, "tile")
+      lane = uint(row, "lane", 4)
+      edge = uint(row, "edge_ordinal")
+      words = row["words"]
+      if (
+        type(words) is not list
+        or len(words) != len(abi.CN_RETIRE_WORD_NAMES)
+        or any(type(w) is not int or not 0 <= w < 1 << 32 for w in words)
+      ):
+        fail(f"{path}:{lineno}: invalid retirement words")
+      records.append((tile, abi.NativeRetirement(lane=lane, edge_ordinal=edge, words=tuple(words))))
+    except CaptureError:
+      raise
+    except (KeyError, TypeError, ValueError, PackageError) as exc:
+      raise CaptureError("INCOMPLETE", f"{path}:{lineno}: malformed retirement record: {exc}") from exc
+  return records
+
+
+def _load_scenario_doc(scenario: Path) -> dict[str, Any]:
+  if not scenario.is_file():
+    raise CaptureError("INCOMPLETE", f"missing scenario: {scenario}")
+  try:
+    # The strict loader the runner and the W6 case loader already use. Line numbers in config.py
+    # are sealed protocol anchors, so this must not add a helper above them.
+    doc = yaml.load(scenario.read_bytes(), Loader=_StrictHwYamlLoader)
+  except (OSError, ValueError, yaml.YAMLError) as exc:
+    raise CaptureError("input_error", f"invalid scenario {scenario}: {exc}") from exc
+  if not isinstance(doc, dict):
+    raise CaptureError("input_error", f"expected scenario mapping in {scenario}")
+  if doc.get("schema") == "cn_cu_onetile/v1":
+    return doc
+  if "schema" not in doc and isinstance(doc.get("case"), str) and doc["case"] in NATIVE_CASES:
+    return doc
+  raise CaptureError("input_error", f"unsupported scenario schema in {scenario}")
+
+
+def _build_schedule(
+  scenario: Path, *, library: Path | None, config: Path | None = None, require_library: bool
+) -> CuSchedule:
+  doc = _load_scenario_doc(scenario)
+  try:
+    if "schema" in doc:
+      plan_doc = doc
+    else:
+      plan_doc, _, _ = resolve_case(doc)
+    target_name = plan_doc.get("target")
+    if not isinstance(target_name, str) or not target_name:
+      raise CosimInputError(f"invalid target in {scenario}")
+    resolved_config = (
+      REPO_ROOT / "hardware/coral_nexus/configs" / f"{target_name}.yaml" if config is None else config
+    )
+    return CuSchedule(doc, scenario, resolved_config, library, 1, require_library=require_library)
+  except CosimInputError as exc:
+    raise CaptureError("input_error", str(exc)) from exc
+  except (OSError, PackageError) as exc:
+    raise CaptureError("INCOMPLETE", f"missing or malformed scenario artifact: {exc}") from exc
+
+
+def _check_run_seal(out: Path) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+  if not out.is_dir():
+    raise CaptureError("INCOMPLETE", f"missing run directory: {out}")
+  incomplete = out / "incomplete.json"
+  if incomplete.exists():
+    raise CaptureError("INCOMPLETE", f"incomplete run marker present: {incomplete}")
+  run_end_path = out / "run_end.json"
+  run_end = _read_json_object(run_end_path)
+  if run_end.get("schema") != RUN_END_SCHEMA:
+    raise CaptureError(
+      "input_error", f"{run_end_path}: wrong schema {run_end.get('schema')!r}, expected {RUN_END_SCHEMA!r}"
+    )
+  missing_keys = sorted(_RUN_END_KEYS - set(run_end))
+  if missing_keys:
+    raise CaptureError("INCOMPLETE", f"{run_end_path}: missing fields {', '.join(missing_keys)}")
+  extra_keys = sorted(set(run_end) - _RUN_END_KEYS)
+  if extra_keys:
+    raise CaptureError("input_error", f"{run_end_path}: unexpected fields {', '.join(extra_keys)}")
+  verdict = run_end["verdict"]
+  if verdict == "INCOMPLETE":
+    raise CaptureError("INCOMPLETE", f"{run_end_path}: run verdict is INCOMPLETE")
+  if verdict != "PASS":
+    fail(f"{run_end_path}: run verdict is {verdict!r}, expected 'PASS'")
+  report_path = out / "report.json"
+  manifest_path = out / "manifest.json"
+  for required in (report_path, manifest_path):
+    if not required.is_file():
+      raise CaptureError("INCOMPLETE", f"missing sealed run file: {required}")
+  report_sha = file_sha256(report_path)
+  manifest_sha = file_sha256(manifest_path)
+  if run_end["report_sha256"] != report_sha:
+    raise CaptureError("input_error", f"{run_end_path}: report_sha256 does not match {report_path}")
+  if run_end["manifest_sha256"] != manifest_sha:
+    raise CaptureError("input_error", f"{run_end_path}: manifest_sha256 does not match {manifest_path}")
+  top_report = _read_json_object(report_path)
+  top_manifest = _read_json_object(manifest_path)
+  top_verdict = top_report.get("verdict")
+  if top_verdict == "INCOMPLETE":
+    raise CaptureError("INCOMPLETE", f"{report_path}: verdict is INCOMPLETE")
+  if top_verdict != "PASS":
+    fail(f"{report_path}: verdict is {top_verdict!r}, expected 'PASS'")
+  if not isinstance(top_report.get("runs"), dict):
+    raise CaptureError("INCOMPLETE", f"{report_path}: missing or invalid 'runs' mapping")
+  missing_manifest = sorted(_MANIFEST_KEYS - set(top_manifest))
+  if missing_manifest:
+    raise CaptureError("INCOMPLETE", f"{manifest_path}: missing fields {', '.join(missing_manifest)}")
+  extra_manifest = sorted(set(top_manifest) - _MANIFEST_KEYS)
+  if extra_manifest:
+    raise CaptureError("input_error", f"{manifest_path}: unexpected fields {', '.join(extra_manifest)}")
+  return top_manifest, top_report, report_sha, manifest_sha
+
+
+def _check_evidence_files(dest: Path) -> dict[str, str]:
+  for run in ("normal", "passive"):
+    for member in EVIDENCE:
+      path = dest / run / member
+      if not path.is_file():
+        raise CaptureError("INCOMPLETE", f"missing raw evidence file: {path}")
+  for member in PASSIVE_ONLY:
+    path = dest / "passive" / member
+    if not path.is_file():
+      raise CaptureError("INCOMPLETE", f"missing raw evidence file: {path}")
+  return evidence_digests(dest)
+
+
+def _check_published_digests(
+  report: dict[str, Any], report_path: Path, dest: Path, actual_evidence: dict[str, str]
+) -> None:
+  if "edges_sha256" not in report or "evidence_sha256" not in report:
+    raise CaptureError("INCOMPLETE", f"{report_path}: missing edges_sha256 or evidence_sha256")
+  published_evidence = report["evidence_sha256"]
+  if not isinstance(published_evidence, dict):
+    raise CaptureError("INCOMPLETE", f"{report_path}: invalid evidence_sha256 mapping")
+  actual_edges = actual_evidence["passive/edges.jsonl"]
+  if report["edges_sha256"] != actual_edges:
+    raise CaptureError(
+      "input_error", f"{dest / 'passive/edges.jsonl'}: digest differs from {report_path} edges_sha256"
+    )
+  missing_members = sorted(set(actual_evidence) - set(published_evidence))
+  if missing_members:
+    raise CaptureError(
+      "INCOMPLETE", f"{report_path}: incomplete evidence_sha256 missing {', '.join(missing_members)}"
+    )
+  extra_members = sorted(set(published_evidence) - set(actual_evidence))
+  if extra_members:
+    raise CaptureError(
+      "input_error", f"{report_path}: unexpected evidence_sha256 keys {', '.join(extra_members)}"
+    )
+  for member, digest in actual_evidence.items():
+    if published_evidence[member] != digest:
+      raise CaptureError(
+        "input_error", f"{dest / member}: digest differs from {report_path} evidence_sha256[{member!r}]"
+      )
+
+
+def _extract_identity(manifest_path: Path) -> dict[str, Any]:
+  manifest = _read_json_object(manifest_path)
+  for field in ("mode", "admissions", "nonce"):
+    if field not in manifest:
+      raise CaptureError("INCOMPLETE", f"{manifest_path}: missing field {field!r}")
+    del manifest[field]
+  return manifest
+
+
+def _build_identity(identity: dict[str, Any]) -> dict[str, Any]:
+  return {key: identity[key] for key in _BUILD_KEYS}
+
+
+def _resolve_base_identity(
+  resolved_base: dict[str, Any] | None, base_identity: dict[str, Any] | None, dest: Path
+) -> dict[str, Any] | None:
+  if base_identity is not None:
+    return base_identity
+  if resolved_base is None:
+    return None
+  candidate = resolved_base.get("build_identity")
+  if isinstance(candidate, dict):
+    missing = [key for key in _BUILD_KEYS if not candidate.get(key)]
+    if missing:
+      raise CaptureError(
+        "INCOMPLETE", f"{dest}: base build_identity missing field(s): {', '.join(missing)}"
+      )
+    return candidate
+  sibling_manifest = dest.with_name("base") / "passive/manifest.json"
+  base_ev = resolved_base.get("evidence_sha256")
+  base_manifest_sha = base_ev.get("passive/manifest.json") if isinstance(base_ev, dict) else None
+  if (
+    isinstance(base_manifest_sha, str)
+    and sibling_manifest.is_file()
+    and file_sha256(sibling_manifest) == base_manifest_sha
+  ):
+    return _extract_identity(sibling_manifest)
+  raise CaptureError(
+    "INCOMPLETE", f"{dest}: base result lacks authenticated build_identity for cross-run verification"
+  )
+
+
+def _check_build_match(identity: dict[str, Any], base_identity: dict[str, Any] | None, dest: Path) -> None:
+  if base_identity is None:
+    return
+  for key in _BUILD_KEYS:
+    if identity.get(key) != base_identity.get(key):
+      fail(f"{dest}: cross-run stitching detected: {key!r} differs from base capture")
+
+
+def _authenticate_identity(
+  schedule: CuSchedule,
+  mode: str,
+  launch: CuLaunch,
+  inject: dict[str, Any],
+  dest: Path,
+  *,
+  base_identity: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+  normal_id = _extract_identity(dest / "normal/manifest.json")
+  passive_id = _extract_identity(dest / "passive/manifest.json")
+  if not same_json(normal_id, passive_id):
+    raise CaptureError("input_error", f"{dest}: normal and passive manifest identities differ")
+  for key in _BUILD_KEYS:
+    if key not in passive_id or not passive_id[key]:
+      raise CaptureError("INCOMPLETE", f"{dest / 'passive/manifest.json'}: missing build field {key!r}")
+  _check_build_match(passive_id, base_identity, dest)
+  if schedule.library is not None:
+    expected = schedule.identity(mode, launch, inject)
+  else:
+    expected = schedule.identity_without_library(mode, launch, inject, passive_id)
+  if set(passive_id) != set(expected):
+    missing = sorted(set(expected) - set(passive_id))
+    if missing:
+      raise CaptureError(
+        "INCOMPLETE", f"{dest / 'passive/manifest.json'}: missing identity fields {', '.join(missing)}"
+      )
+    extra = sorted(set(passive_id) - set(expected))
+    raise CaptureError(
+      "input_error", f"{dest / 'passive/manifest.json'}: unexpected identity fields {', '.join(extra)}"
+    )
+  for field, expected_val in expected.items():
+    if not same_json(passive_id[field], expected_val):
+      raise CaptureError(
+        "input_error",
+        f"{dest / 'passive/manifest.json'}: identity field {field!r} differs from resolved plan",
+      )
+  return expected, passive_id
+
+
+def _check_n1_outputs_and_retirements(
+  dest: Path,
+  launch: CuLaunch,
+  window: dict[str, Any],
+  retirements: Sequence[tuple[int, abi.NativeRetirement]],
+) -> None:
+  admissions = {(a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]}
+  image = launch.program.image
+  text_base = image.view["image"]["link_layout"]["text_base"]
+  stats, errors = check_retirements(retirements, admissions, image.text, text_base)
+  if errors or stats.keys() != launch.cases.keys():
+    fail(f"{dest}: missing or invalid sealed retirement: {errors}")
+  ((_ctx, oracle),) = launch.cases.items()
+  flags = window["flags"]
+  owner = window["admissions"][0]["owner"]
+  if (
+    len(flags) != 1
+    or flags[0]["ctx_slot"] != owner["ctx_slot"]
+    or flags[0]["ctx_generation"] != owner["ctx_generation"]
+  ):
+    fail(f"{dest}: flag snapshot differs from admitted owner")
+  actual_flags = (flags[0]["vme"], flags[0]["rvv"])
+  if set(window["outputs"]) != set(oracle.outputs):
+    fail(f"{dest}: output bindings differ from independent oracle")
+  for out_name, expected_bytes in oracle.outputs.items():
+    out_path = dest / "passive" / f"{out_name}.bin"
+    if not out_path.is_file():
+      raise CaptureError("INCOMPLETE", f"missing output bytes: {out_path}")
+    actual_bytes = out_path.read_bytes()
+    out_errors = grade_output(
+      expected_bytes, actual_bytes, (oracle.vme_flags, oracle.rvv_flags), actual_flags
+    )
+    if out_errors:
+      fail(f"{dest}: {out_name}: {out_errors[:3]}")
+
+
+def _check_published_case(
+  report: dict[str, Any],
+  report_path: Path,
+  *,
+  witnesses: dict[str, Any],
+  window: dict[str, Any],
+  services: dict[str, Any],
+  inject: dict[str, Any],
+  require_extended: bool,
+) -> None:
+  for field in ("witnesses", "flags", "outputs", "retirements", "cycles", "withheld"):
+    if field not in report:
+      raise CaptureError("INCOMPLETE", f"{report_path}: missing required field {field!r}")
+  if not same_json(report["witnesses"], witnesses):
+    fail(f"{report_path}: published witnesses differ from recomputed capture")
+  if report["flags"] != window["flags"]:
+    fail(f"{report_path}: published flags differ from window.json")
+  if report["outputs"] != window["outputs"]:
+    fail(f"{report_path}: published outputs differ from window.json")
+  if report["retirements"] != services["retirements"]:
+    fail(f"{report_path}: published retirements differ from services.json")
+  if report["cycles"] != services["cycles"]:
+    fail(f"{report_path}: published cycles differ from services.json")
+  if report["withheld"] != services["withheld"]:
+    fail(f"{report_path}: published withheld differs from services.json")
+  if require_extended:
+    for field in ("admissions", "inject", "retirement_identity_sha256"):
+      if field not in report:
+        raise CaptureError("INCOMPLETE", f"{report_path}: missing required field {field!r}")
+  if "admissions" in report and report["admissions"] != window["admissions"]:
+    fail(f"{report_path}: published admissions differ from window.json")
+  if "inject" in report and not same_json(report["inject"], inject):
+    fail(f"{report_path}: published inject differs from resolved schedule")
+  if "retirement_identity_sha256" in report and report["retirement_identity_sha256"] != services.get(
+    "retirement_identity_sha256"
+  ):
+    fail(f"{report_path}: published retirement_identity_sha256 differs from services.json")
+
+
+def _regrade_missing_policy(
+  dest: Path, inject: dict[str, Any], *, published_top: dict[str, Any] | None
+) -> dict[str, Any]:
+  report_path = dest / "report.json"
+  report = _read_json_object(report_path)
+  if published_top is not None and not same_json(published_top, report):
+    fail(f"{report_path}: case report differs from top-level report.json")
+  expected = {
+    "kind": "missing_policy",
+    "drive_rc": abi.CN_ERR_STATE,
+    "posedge_count": 0,
+    "verdict": "REJECTED_BEFORE_DRIVE",
+  }
+  if report != expected:
+    fail(f"{report_path}: missing_policy report differs from pre-drive refusal contract")
+  return {
+    "kind": "missing_policy",
+    "verdict": "REJECTED_BEFORE_DRIVE",
+    "drive_rc": abi.CN_ERR_STATE,
+    "posedge_count": 0,
+    "evidence_sha256": {},
+    "inject": inject,
+  }
+
+
+@dataclass(slots=True)
+class AuthenticatedMulti:
+  """Authenticated raw multi-instance pair and recomputed witnesses for mutation sweeps."""
+
+  rows: list[dict[str, Any]]
+  window: dict[str, Any]
+  positive: dict[str, Any]
+  check_args: dict[str, Any]
+  edges_sha256: str
+  retirements_sha256: str
+  base_edges_sha256: str | None
+  stream: bool
+  instances: int
+
+
+def _regrade_case_inner(
+  schedule: CuSchedule,
+  mode: str,
+  name: str,
+  dest: Path,
+  *,
+  launch: CuLaunch | None = None,
+  inject: dict[str, Any] | None = None,
+  base: dict[str, Any] | None = None,
+  base_identity: dict[str, Any] | None = None,
+  published_top: dict[str, Any] | None = None,
+  retain_multi: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None, AuthenticatedMulti | None]:
+  if mode not in schedule.modes:
+    raise CaptureError("input_error", f"{dest}: unscheduled mode {mode!r}")
+  if not dest.is_dir():
+    raise CaptureError("INCOMPLETE", f"missing case directory: {dest}")
+  for marker in (
+    dest / "incomplete.json",
+    dest / "normal/incomplete.json",
+    dest / "passive/incomplete.json",
+  ):
+    if marker.exists():
+      raise CaptureError("INCOMPLETE", f"incomplete capture marker present: {marker}")
+
+  instances = schedule.instances
+  multi = instances > 1
+  w6 = schedule.w6
+
+  # Resolve launch, inject and base dependence independently of report.json.
+  resolved_base = base
+  resolved_base_identity = base_identity
+  try:
+    if launch is None or inject is None:
+      if w6 is not None:
+        if name != w6["case"]:
+          raise CaptureError("input_error", f"{dest}: unexpected W6 case {name!r}")
+        launch = schedule.compile(mode) if launch is None else launch
+        inject = stimulus(w6, launch.kernel)
+      elif instances == 4 and mode == "dual" and name in ("hold", "reversed"):
+        if resolved_base is None:
+          base_dest = dest.with_name("base")
+          if not base_dest.is_dir():
+            raise CaptureError("INCOMPLETE", f"missing base case {base_dest} required for {dest}")
+          resolved_base, resolved_base_identity, _ = _regrade_case_inner(schedule, mode, "base", base_dest)
+        if name == "hold":
+          launch = schedule.compile(mode) if launch is None else launch
+          inject = quad_hold(resolved_base)
+        else:
+          launch = schedule.compile(mode, reverse=True)
+          inject = {}
+      else:
+        launch = schedule.compile(mode) if launch is None else launch
+        planned = dict(stimuli(schedule.doc, launch.kernel, mode))
+        if name not in planned:
+          raise CaptureError("input_error", f"{dest}: unscheduled case {mode}/{name}")
+        inject = dict(planned[name])
+        stream = operand_stream(launch.kernel["setup_policy"])
+        needs_base = inject.get("kind") == "overlap" or (stream and name != "base")
+        if needs_base and resolved_base is None:
+          base_dest = dest.with_name("base")
+          if not base_dest.is_dir():
+            raise CaptureError("INCOMPLETE", f"missing base case {base_dest} required for {dest}")
+          resolved_base, resolved_base_identity, _ = _regrade_case_inner(
+            schedule, mode, "base", base_dest, launch=launch
+          )
+        if inject.get("kind") == "overlap":
+          assert resolved_base is not None
+          inject = resolve_overlap_inject(inject, resolved_base["witnesses"], stream=stream)
+  except CosimInputError as exc:
+    raise CaptureError("input_error", str(exc)) from exc
+
+  if inject.get("kind") == "missing_policy":
+    return _regrade_missing_policy(dest, inject, published_top=published_top), None, None
+
+  resolved_base_identity = _resolve_base_identity(resolved_base, resolved_base_identity, dest)
+  # Authenticate case report presence and raw evidence digests before parsing edges.jsonl,
+  # so a tampered byte in edges.jsonl or any raw member surfaces as input_error.
+  report_path = dest / "report.json"
+  report = _read_json_object(report_path)
+  actual_evidence = _check_evidence_files(dest)
+  _check_published_digests(report, report_path, dest, actual_evidence)
+  if published_top is not None:
+    _check_published_digests(published_top, dest.parents[1] / "report.json", dest, actual_evidence)
+  verdict = report.get("verdict")
+  if verdict == "INCOMPLETE":
+    raise CaptureError("INCOMPLETE", f"{report_path}: case verdict is INCOMPLETE")
+  if verdict != "PASS":
+    fail(f"{report_path}: case verdict is {verdict!r}, expected 'PASS'")
+
+  expected_identity, passive_identity = _authenticate_identity(
+    schedule, mode, launch, inject, dest, base_identity=resolved_base_identity
+  )
+
+  normal, passive = dest / "normal", dest / "passive"
+  normal_services = _read_json_object(normal / "services.json")
+  services = _read_json_object(passive / "services.json")
+  if not same_json(normal_services, services):
+    fail(f"{dest}: passive observation changed services.json")
+
+  stream = operand_stream(launch.kernel["setup_policy"])
+  require_extended = stream or w6 is not None or instances == 4
+  pins = tuple(launch.cases)
+
+  # Grade raw capture pair through the production checkers.
+  retained: AuthenticatedMulti | None = None
+  if w6 is not None:
+    witnesses = regrade_terminals(normal, passive, **launch.grading_inputs(expected_identity, w6))
+    window = _read_json_object(passive / "window.json")
+    rows: list[dict[str, Any]] | None = None
+  else:
+    rows, window = read_pair(normal, passive, instances=instances)
+
+  try:
+    if services["residual_pending"] or services["unclosed"]:
+      raise CaptureError(
+        "INCOMPLETE",
+        f"{passive / 'services.json'}: residual_pending={services['residual_pending']} "
+        f"unclosed={services['unclosed']}",
+      )
+    if services["cycles"] != window["group_end_cycle"]:
+      fail(f"{dest}: services.json cycles differs from window.json group_end_cycle")
+    retirements = _read_retirements(passive / "retirements.jsonl")
+    if (
+      services["retirements"] != len(retirements)
+      or services["retirements"] != window["status"]["0"]["retire_records"]
+    ):
+      fail(f"{dest}: retirement count differs across services.json, window.json and retirements.jsonl")
+    if require_extended:
+      actual_ret_id = retirement_identity(retirements)
+      if services.get("retirement_identity_sha256") != actual_ret_id:
+        fail(f"{dest}: services.json retirement_identity_sha256 differs from retirements.jsonl")
+    check_admissions(launch.program, pins, window, services, multi=multi)
+    check_delay_services(inject, services)
+
+    if w6 is not None:
+      if window["flags"] or window["outputs"]:
+        fail(f"{dest}: cancelled W6 Task emitted flags or outputs")
+    elif not multi:
+      expected_reject = inject.get("kind") in REJECT_KINDS
+      if not expected_reject:
+        if services["faults"]:
+          fail(f"{dest}: unexpected DUT fault: {services['faults']}")
+        _check_n1_outputs_and_retirements(dest, launch, window, retirements)
+      assert rows is not None
+      witnesses = grade_n1(rows, window, launch.cases, launch.kernel, services, launch.progress, inject)
+    else:
+      if services["faults"]:
+        fail(f"{dest}: unexpected DUT fault: {services['faults']}")
+      admissions_map = {
+        (a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]
+      }
+      check_task_events(services["task_events"], admissions_map)
+      if instances == 4 and services["retirements"] != len(pins) * sum(
+        launch.progress["effective_forms"].values()
+      ):
+        fail(f"{dest}: quad retirement count differs from effective ELF forms")
+      injection = (
+        inject | {"delays": services["delays"], "withheld": services["withheld"]}
+        if stream
+        else inject or None
+      )
+      check_args: dict[str, Any] = {
+        "instances": instances,
+        "programs": dict.fromkeys(pins, launch.program),
+        "kernels": dict.fromkeys(pins, launch.kernel),
+        "cases": launch.cases,
+        "progress": dict.fromkeys(pins, launch.progress),
+        "external": services["requests"],
+        "retirements": passive / "retirements.jsonl",
+        "injection": injection,
+      }
+      assert rows is not None
+      witnesses = check_multi(rows, window, **check_args)
+      if (
+        instances == 4
+        and witnesses["quad"]["retirement_identity_sha256"] != services["retirement_identity_sha256"]
+      ):
+        fail(f"{dest}: quad retirement identity differs from services.json")
+      if retain_multi:
+        retained = AuthenticatedMulti(
+          rows=rows,
+          window=window,
+          positive=witnesses,
+          check_args=check_args,
+          edges_sha256=actual_evidence["passive/edges.jsonl"],
+          retirements_sha256=actual_evidence["passive/retirements.jsonl"],
+          base_edges_sha256=None if resolved_base is None else resolved_base["edges_sha256"],
+          stream=stream,
+          instances=instances,
+        )
+  except CaptureError:
+    raise
+  except (KeyError, IndexError, TypeError, ValueError) as exc:
+    raise CaptureError("INCOMPLETE", f"{dest}: missing or malformed persisted field: {exc}") from exc
+
+  if published_top is not None and not same_json(published_top, report):
+    fail(f"{report_path}: case report differs from top-level report.json")
+  _check_published_case(
+    report,
+    report_path,
+    witnesses=witnesses,
+    window=window,
+    services=services,
+    inject=inject,
+    require_extended=require_extended,
+  )
+
+  result: dict[str, Any] = {
+    "witnesses": witnesses,
+    "evidence_sha256": actual_evidence,
+    "edges_sha256": actual_evidence["passive/edges.jsonl"],
+    "outputs": window["outputs"],
+    "flags": window["flags"],
+    "cycles": services["cycles"],
+    "retirements": services["retirements"],
+    "inject": inject,
+    "withheld": services["withheld"],
+    "admissions": window["admissions"],
+    "build_identity": _build_identity(passive_identity),
+  }
+  if require_extended:
+    result["retirement_identity_sha256"] = services["retirement_identity_sha256"]
+  if stream and inject and w6 is None:
+    if resolved_base is None:
+      raise CaptureError("INCOMPLETE", f"{dest}: missing base result for pipeline control comparison")
+    check_pipeline_replay(resolved_base, result)
+  if instances == 4 and w6 is None and name != "base":
+    if resolved_base is None:
+      raise CaptureError("INCOMPLETE", f"{dest}: missing base result for quad control comparison")
+    compare_quad(resolved_base, result, name)
+
+  return result, passive_identity, retained
+
+
+def regrade_case(
+  scenario: Path, dest: Path, *, base: dict[str, Any] | None = None, library: Path | None = None
+) -> dict[str, Any]:
+  """Read-only regrade of one case directory (<run>/<mode>/<name>)."""
+  schedule = _build_schedule(scenario, library=library, require_library=library is not None)
+  result, _, _ = _regrade_case_inner(schedule, dest.parent.name, dest.name, dest, base=base)
+  return result
+
+
+def authenticate_multi_case(
+  scenario: Path, dest: Path, *, base: dict[str, Any] | None = None, library: Path | None = None
+) -> AuthenticatedMulti:
+  """Authenticate a multi-instance pair and retain its rows for mutation sweeps."""
+  schedule = _build_schedule(scenario, library=library, require_library=library is not None)
+  if schedule.instances <= 1 or schedule.w6 is not None:
+    raise CaptureError("input_error", f"{scenario}: expected a multi-instance oneTile scenario")
+  _, _, retained = _regrade_case_inner(
+    schedule, dest.parent.name, dest.name, dest, base=base, retain_multi=True
+  )
+  assert retained is not None
+  return retained
+
+
+def authenticate_terminal_case(
+  scenario: Path, config: Path, library: Path, dest: Path
+) -> tuple[TerminalCapture, dict[str, Any]]:
+  """Authenticate a W6 terminal pair through production regrade and return capture for mutations."""
+  schedule = _build_schedule(scenario, library=library, config=config, require_library=True)
+  if schedule.w6 is None:
+    raise CaptureError("input_error", f"{scenario}: expected a W6 terminal scenario")
+  graded, _, _ = _regrade_case_inner(schedule, dest.parent.name, dest.name, dest)
+  kwargs = terminal_kwargs(scenario, config, library)
+  capture = read_terminal_capture(dest / "normal", dest / "passive", **kwargs)
+  return capture, graded
+
+
+def regrade_plan(scenario: Path, out: Path, *, library: Path) -> dict[str, Any]:
+  """Read-only regrade of one sealed cn_cu_onetile/v1 or W6 run directory."""
+  top_manifest, top_report, report_sha, manifest_sha = _check_run_seal(out)
+  if not library.is_file():
+    raise CaptureError("input_error", f"missing library: {library}")
+  schedule = _build_schedule(scenario, library=library, require_library=True)
+  actual_lib_sha = file_sha256(library)
+  if schedule.meta is None or schedule.meta.get("library_sha256") != actual_lib_sha:
+    raise CaptureError("input_error", f"{library}: digest differs from build receipt")
+  expected_manifest = {
+    "scenario_sha256": schedule.scenario_sha256,
+    "library_sha256": actual_lib_sha,
+    "config_sha256": file_sha256(schedule.config),
+    "release_sha256": file_sha256(schedule.root / "release.yaml"),
+    "oracle_sha256": file_sha256(schedule.oracle_path),
+  }
+  for field, expected_digest in expected_manifest.items():
+    if top_manifest[field] != expected_digest:
+      raise CaptureError(
+        "input_error", f"{out / 'manifest.json'}: {field} differs from independently recomputed digest"
+      )
+
+  # Derive expected cases strictly from the scenario and schedule, never from report.json.
+  launches: dict[str, CuLaunch] = {}
+  expected_keys: list[str] = []
+  for mode in schedule.modes:
+    try:
+      launch = schedule.compile(mode)
+    except CosimInputError as exc:
+      raise CaptureError("input_error", str(exc)) from exc
+    launches[mode] = launch
+    if schedule.w6 is not None:
+      expected_keys.append(f"{mode}/{schedule.w6['case']}")
+    else:
+      try:
+        names = [name for name, _ in stimuli(schedule.doc, launch.kernel, mode)]
+      except CosimInputError as exc:
+        raise CaptureError("input_error", str(exc)) from exc
+      expected_keys.extend(f"{mode}/{name}" for name in names)
+      if schedule.instances == 4 and mode == "dual":
+        expected_keys.extend(("dual/hold", "dual/reversed"))
+
+  published_runs: dict[str, Any] = top_report["runs"]
+  missing_cases = [k for k in expected_keys if k not in published_runs]
+  if missing_cases:
+    raise CaptureError(
+      "INCOMPLETE", f"{out / 'report.json'}: missing expected case(s): {', '.join(missing_cases)}"
+    )
+  expected_set = set(expected_keys)
+  extra_cases = sorted(set(published_runs) - expected_set)
+  if extra_cases:
+    raise CaptureError(
+      "input_error", f"{out / 'report.json'}: unexpected extra case(s): {', '.join(extra_cases)}"
+    )
+
+  expected_modes = set(schedule.modes)
+  for child in sorted(out.iterdir()):
+    if not child.is_dir():
+      continue
+    if child.name not in expected_modes:
+      raise CaptureError("input_error", f"{child}: unexpected mode directory outside schedule")
+    for sub in sorted(child.iterdir()):
+      if sub.is_dir() and f"{child.name}/{sub.name}" not in expected_set:
+        raise CaptureError("input_error", f"{sub}: unexpected case directory outside schedule")
+  for key in expected_keys:
+    if not (out / key).is_dir():
+      raise CaptureError("INCOMPLETE", f"missing expected case directory: {out / key}")
+
+  cases: dict[str, dict[str, Any]] = {}
+  identities: dict[str, dict[str, Any] | None] = {}
+  for mode in schedule.modes:
+    try:
+      variant_iter = schedule.variants(mode, launch=launches[mode])
+      for name, inject, launch in variant_iter:
+        key = f"{mode}/{name}"
+        stream = operand_stream(launch.kernel["setup_policy"])
+        if inject.get("kind") == "overlap":
+          inject = resolve_overlap_inject(inject, cases[f"{mode}/base"]["witnesses"], stream=stream)
+        elif inject.get("kind") == "hold_drain":
+          inject = quad_hold(cases["dual/base"])
+        published_case = published_runs[key]
+        if not isinstance(published_case, dict):
+          raise CaptureError("INCOMPLETE", f"{out / 'report.json'}: runs[{key!r}] is not an object")
+        base_result = None if name == "base" else cases.get(f"{mode}/base")
+        base_id = None if name == "base" else identities.get(f"{mode}/base")
+        graded, passive_id, _ = _regrade_case_inner(
+          schedule,
+          mode,
+          name,
+          out / key,
+          launch=launch,
+          inject=inject,
+          base=base_result,
+          base_identity=base_id,
+          published_top=published_case,
+        )
+        cases[key] = graded
+        identities[key] = passive_id
+    except CosimInputError as exc:
+      raise CaptureError("input_error", str(exc)) from exc
+
+  return {
+    "schema": REGRADE_SCHEMA,
+    "verdict": "PASS",
+    "target": schedule.target_name,
+    "instances": schedule.instances,
+    "cases": cases,
+    "report_sha256": report_sha,
+    "manifest_sha256": manifest_sha,
+  }

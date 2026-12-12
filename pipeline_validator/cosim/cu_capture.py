@@ -35,6 +35,20 @@ def file_sha256(path: Path) -> str:
     return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+EVIDENCE = ("manifest.json", "window.json", "services.json", "retirements.jsonl")
+PASSIVE_ONLY = ("request.json", "edges.jsonl")
+
+
+def evidence_digests(dest: Path) -> dict[str, str]:
+  """Digest every raw member of one observed pair. The runner publishes exactly this list and an
+  offline regrade recomputes it, so neither side keeps a private idea of what the evidence is."""
+  digests = {
+    f"{run}/{name}": file_sha256(dest / run / name) for run in ("normal", "passive") for name in EVIDENCE
+  }
+  digests.update({f"passive/{name}": file_sha256(dest / "passive" / name) for name in PASSIVE_ONLY})
+  return digests
+
+
 def admission_record(ticket: AdmissionTicket) -> dict[str, Any]:
   """Use W1's real FINAL and RESOURCE_UPDATE, not guessed cold generation numbers."""
   return {

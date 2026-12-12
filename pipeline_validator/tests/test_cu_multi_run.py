@@ -8,20 +8,20 @@ import pytest
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.cu_regrade import (
+  check_pipeline_replay,
+  compare_quad,
+  quad_hold,
+  retirement_identity,
+)
 from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, NativeRetirement, VmeTaskResult
 from pipeline_validator.cosim.cu_abi import CuSetupIdentity
+from pipeline_validator.cosim.cu_launch import stimuli
 from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD, check_bindings, resolve_plan
 from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
 from pipeline_validator.cosim.cu_tasks import _scheduled_chains, check_task_events, task_flags
-from pipeline_validator.cosim.native_cu import (
-  _check_pipeline_replay,
-  _quad_hold,
-  _compare_quad,
-  _retirement_identity,
-  _stimuli,
-)
 from pipeline_validator.cosim.native_vme_dual import collect_dispatches, verify_case_roles
 from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.cosim.tile_port import TaskKey
@@ -127,7 +127,7 @@ def test_quad_requires_both_cold_controls_and_does_not_authorize_a_physical_rout
   with pytest.raises(CosimInputError, match="unknown fields"):
     resolve_plan(doc | {"physical_instance": 3})
   for target in ("n4_unit_only", "cu_c2_n4_rvv"):
-    with pytest.raises(CosimInputError, match="scenario.target"):
+    with pytest.raises(CosimInputError, match=r"scenario\.target"):
       resolve_plan(doc | {"target": target})
 
 
@@ -139,10 +139,9 @@ def test_reverse_order_cannot_hide_fixed_context_partitions():
   groups = ([1, 4], [2, 8])
   base = window((10, 20), groups)
   with pytest.raises(CaptureError, match="actual phase grants"):
-    _compare_quad(base, window((10, 20), groups[::-1]), "reversed")
+    compare_quad(base, window((10, 20), groups[::-1]), "reversed")
   with pytest.raises(CaptureError, match="fixed Context partition"):
-    _compare_quad(base, window((20, 10), ([4, 1], [8, 2])), "reversed")
-
+    compare_quad(base, window((20, 10), ([4, 1], [8, 2])), "reversed")
 
 def test_quad_drain_hold_targets_the_unique_first_drain():
   def base(edges: dict[int, tuple[int, int]]) -> dict:
@@ -163,28 +162,29 @@ def test_quad_drain_hold_targets_the_unique_first_drain():
       }
     }
 
-  first = _quad_hold(base({0: (60, 70), 1: (50, 80)}))
+  first = quad_hold(base({0: (60, 70), 1: (50, 80)}))
   assert first == {"kind": "hold_drain", "ctx": 1, "action": 3, "operand": 17, "hold": QUAD_DRAIN_HOLD}
   with pytest.raises(CosimInputError, match="ambiguous"):
-    _quad_hold(base({0: (50, 70), 1: (50, 80)}))
-
+    quad_hold(base({0: (50, 70), 1: (50, 80)}))
 
 def test_quad_hold_must_delay_its_drain_and_each_variant_has_its_own_check():
   def window(delivered: int, inject: dict) -> dict:
     tasks: dict = {
-      c: {"phase": {"accepted": 10 * (c + 1), "mapping": [c, 1]}, "chains": [{"parents": [{"step": "mac"}]}]}
+      c: {
+        "phase": {"accepted": 10 * (c + 1), "mapping": [c, 1]},
+        "chains": [{"parents": [{"step": "mac"}]}],
+      }
       for c in (0, 1)
     }
     tasks[1]["chains"].append({"parents": [{"step": "drain", "op_seq": 17, "delivered": delivered}]})
     return {"witnesses": {"tasks": tasks}, "flags": [], "outputs": {}, "retirements": 2, "inject": inject}
 
   inject = {"kind": "hold_drain", "ctx": 1, "action": 3, "operand": 17, "hold": QUAD_DRAIN_HOLD}
-  _compare_quad(window(90, {}), window(151, inject), "hold")
+  compare_quad(window(90, {}), window(151, inject), "hold")
   with pytest.raises(CaptureError, match="not delayed"):
-    _compare_quad(window(90, {}), window(90, inject), "hold")
+    compare_quad(window(90, {}), window(90, inject), "hold")
   with pytest.raises(CaptureError, match="without a dedicated comparison"):
-    _compare_quad(window(90, {}), window(120, inject), "relaxed")
-
+    compare_quad(window(90, {}), window(120, inject), "relaxed")
 
 def _schedule(case):
   doc = yaml.safe_load((H / f"verification/scenarios/{case}_onetile.yaml").read_bytes())
@@ -224,11 +224,11 @@ def test_pipeline_stress_follows_dependencies_not_move_table_order():
   resolve_plan(doc)
   check_bindings(doc, kernel)
   assert _scheduled_chains(policy, target, {0}) == 3
-  stimuli = dict(_stimuli(doc, kernel, "ctx0"))
-  delayed = stimuli["0-delay_read"]
+  planned = dict(stimuli(doc, kernel, "ctx0"))
+  delayed = planned["0-delay_read"]
   assert (delayed["action"], delayed["l2_offset"], delayed["byte_length"]) == (early, 2048, 1024)
-  assert stimuli["1-overlap-read"]["action"] == late
-  consumer = actions[stimuli["1-overlap-consume"]["action"]]
+  assert planned["1-overlap-read"]["action"] == late
+  consumer = actions[planned["1-overlap-consume"]["action"]]
   assert consumer["kind"] == "chain"
   assert actions[late]["event"] in policy["events"][consumer["event"]]["after"]
   with pytest.raises(CosimInputError, match="one N3 slot"):
@@ -285,21 +285,19 @@ def test_hold_must_delay_the_target_not_just_a_later_stage(stimulus, last_read, 
     }
 
   with pytest.raises(CaptureError, match="did not delay"):
-    _check_pipeline_replay(window(62, 110, 130), window(last_read, first_pe, release))
-
+    check_pipeline_replay(window(62, 110, 130), window(last_read, first_pe, release))
 
 def test_retiming_may_repack_lanes_but_cannot_change_retired_identity():
   fields = {"ctx_generation": 3, "op_seq": 7, "pc": 28, "instruction": 0x13}
   words = tuple(fields.get(name, 0) for name in CN_RETIRE_WORD_NAMES)
   original = NativeRetirement(lane=1, edge_ordinal=20, words=words)
   delayed = replace(original, lane=0, edge_ordinal=29)
-  expected = _retirement_identity([(0, original)])
-  assert _retirement_identity([(0, delayed)]) == expected
+  expected = retirement_identity([(0, original)])
+  assert retirement_identity([(0, delayed)]) == expected
   for field in ("ctx_slot", "ctx_generation", "op_seq", "subop_id", "pc", "instruction"):
     changed = list(words)
     changed[CN_RETIRE_WORD_NAMES.index(field)] ^= 1
-    assert _retirement_identity([(0, replace(delayed, words=tuple(changed)))]) != expected
-
+    assert retirement_identity([(0, replace(delayed, words=tuple(changed)))]) != expected
 
 def _key(ctx):
   # Both dispatches run logical task zero at identical PCs in the same program epoch.

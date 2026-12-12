@@ -29,17 +29,15 @@ from hardware.coral_nexus.verification.checkers.cu_closure import (
 )
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts
 from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent
+from hardware.coral_nexus.verification.checkers.cu_regrade import authenticate_terminal_case
 from hardware.coral_nexus.verification.checkers.cu_terminals_check import (
+  TerminalCapture,
   _after_cancel,
-  _Capture,
   _ClosingPipe,
   _grade,
-  _read_capture,
 )
 from pipeline_validator.cosim import wire
-from pipeline_validator.cosim.cu_capture import file_sha256
 from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
-from pipeline_validator.package.binding_ir import canonical, parse_strict
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 
 
@@ -121,13 +119,13 @@ def test_cancellation_cannot_publish_a_vmert_still_draining() -> None:
       _after_cancel(6, pipe, [{"stage": stage, "tag": tag}], {tag: mac})
 
 
-def _mutations(c: _Capture, grade: dict) -> dict:
+def _mutations(c: TerminalCapture, grade: dict) -> dict:
   """Break one independently observable condition at a time. Never edit the archive."""
   evidence = {}
   rows = c.rows.copy()
   attempt = replace(c, rows=rows)
 
-  def reject(name: str, reason: str, sample: _Capture = attempt, **where) -> None:
+  def reject(name: str, reason: str, sample: TerminalCapture = attempt, **where) -> None:
     try:
       _grade(sample)
     except CaptureError as exc:
@@ -463,31 +461,12 @@ def _mutations(c: _Capture, grade: dict) -> dict:
 
 def regrade_run(scenario: Path, config: Path, library: Path, dest: Path) -> dict:
   """Rebuild the independent plan, authenticate both runs and sacrifice real observations."""
-  from pipeline_validator.cosim.native_cu import terminal_kwargs
-
-  kwargs = terminal_kwargs(scenario, config, library)
-  capture = _read_capture(dest / "normal", dest / "passive", **kwargs)
-  grade = _grade(capture)
-  report = parse_strict((dest / "report.json").read_text())
-  edges = file_sha256(dest / "passive/edges.jsonl")
-  digests = {
-    f"{mode}/{name}": file_sha256(dest / mode / name)
-    for mode in ("normal", "passive")
-    for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
-  }
-  digests["passive/request.json"] = file_sha256(dest / "passive/request.json")
-  if (
-    report["edges_sha256"] != edges
-    or report["evidence_sha256"] != digests
-    or canonical(report["witnesses"]) != canonical(grade)
-    or report["inject"] != capture.identity["scenario"]["inject"]
-    or report["admissions"] != capture.window["admissions"]
-  ):
-    raise AssertionError("published evidence differs from independently replayed native pair")
+  capture, graded = authenticate_terminal_case(scenario, config, library, dest)
+  grade = graded["witnesses"]
   return {
     "case": grade["case"],
     "counts": grade["counts"],
-    "edges_sha256": edges,
-    "evidence_sha256": digests,
+    "edges_sha256": graded["edges_sha256"],
+    "evidence_sha256": graded["evidence_sha256"],
     "mutations": _mutations(capture, grade),
   }

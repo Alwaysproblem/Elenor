@@ -1,0 +1,289 @@
+"""CU oneTile schedule, stimuli and independent launch resolution.
+
+Shared by the native RTL runner (``native_cu``) and the offline regrade
+(``cu_regrade``) without importing any checker module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import CONTRACT
+
+from ..package import parse_strict
+from ..package.cu_operand import operand_moves, operand_stream
+from ..package.cu_progress import report_digest
+from .cu_capture import capture_inputs, file_sha256
+from .cu_exec_abi import CuExecError, verify_exec_receipt
+from .cu_execution import CuProgram, compile_cu
+from .cu_plan import MODE_PINS, check_bindings, resolve_plan
+from .cu_tasks import task_inputs
+from .cu_terminals import load_case, resolve_case, stimulus
+from .run import REPO_ROOT, CosimInputError
+
+_NUMERIC_PROFILE = CONTRACT.parents[2] / "protocol/w3_numeric_profile_v1.yaml"
+
+
+def _pipeline_stimuli(
+  injections: list[dict[str, Any]], kernel: dict[str, Any]
+) -> Iterator[tuple[str, dict[str, Any]]]:
+  policy = kernel["setup_policy"]
+  actions = policy["actions"]
+  blocks = operand_moves(policy)
+  first_a, late_a = blocks[0][0], blocks[-1][0]
+  first_chain = next(i for i, row in enumerate(actions) if row["kind"] == "chain")
+  late = actions[late_a]
+  hold = next(i["edges"] for i in injections if i["kind"] == "delay_read")
+  for i, item in enumerate(injections):
+    name = f"{i}-{item['kind']}"
+    if item["kind"] == "delay_read":
+      yield (
+        name,
+        item
+        | {
+          "action": late_a,
+          "handle": kernel["ins"][late["binding"]]["handle"],
+          "l2_offset": late["l2_offset"],
+          "byte_length": late["byte_length"],
+        },
+      )
+    else:
+      for target, action in (("read", first_a), ("consume", first_chain)):
+        yield f"{name}-{target}", item | {"stimulus": f"hold_{target}", "hold": hold, "action": action}
+
+
+def stimuli(doc: dict[str, Any], kernel: dict[str, Any], mode: str) -> Iterator[tuple[str, dict[str, Any]]]:
+  yield "base", {}
+  policy = kernel["setup_policy"]
+  if operand_stream(policy):
+    yield from _pipeline_stimuli(doc["inject"], kernel)
+    return
+  for i, item in enumerate(doc.get("inject", [])):
+    if item["mode"] != mode:
+      continue
+    name = f"{i}-{item['kind']}"
+    kind = item["kind"]
+    if kind == "missing_policy":
+      yield name, item
+      continue
+    idx = next((j for j, b in enumerate(policy["bindings"]) if b["name"] == item.get("binding")), 0)
+    view = (*kernel["ins"], *kernel["outs"])[idx]
+    actions = [(n, a) for n, a in enumerate(policy["actions"]) if a.get("binding") == idx]
+    action, move = actions[0]
+    if kind.startswith("delay_"):
+      yield name, item | {"handle": view["handle"]}
+    elif kind == "out_of_range":
+      for field, limit in (
+        ("frame_offset", policy["frame_bytes"]),
+        ("l2_offset", policy["bindings"][idx]["byte_length"]),
+        ("length", move["byte_length"] + 2),
+      ):
+        yield f"{name}-{field}", item | {"stimulus": field, "operand": limit, "action": action}
+    elif kind == "overlap":
+      for direction in ("read", "write"):
+        holds = [
+          p["edges"] for p in doc["inject"] if p["mode"] == mode and p["kind"] == f"delay_{direction}"
+        ]
+        if not holds or max(holds) >= 1 << 32:
+          raise CosimInputError("overlap requires finite read and write stress durations")
+        yield (
+          f"{name}-{direction}",
+          item | {"stimulus": f"hold_{direction}", "hold": max(holds), "action": action},
+        )
+    else:
+      yield name, item | {"stimulus": kind, "action": action, "operand": 0}
+
+
+@dataclass(frozen=True)
+class CuLaunch:
+  program: CuProgram
+  cases: dict[int, Any]
+  kernel: dict[str, Any]
+  inputs: dict[str, bytes]
+  progress: dict[str, Any]
+
+  def grading_inputs(self, identity: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+    image = self.program.image
+    return {
+      "case": case,
+      "identity": identity,
+      "inputs": self.inputs,
+      "kernel": self.kernel,
+      "progress": self.progress,
+      "text": image.text,
+      "base": image.view["image"]["link_layout"]["text_base"],
+    }
+
+
+class CuSchedule:
+  """Resolve launch and offline replay through the same target, Loader and oracle checks."""
+
+  def __init__(
+    self,
+    doc: dict[str, Any],
+    scenario: Path,
+    config: Path,
+    library: Path | None,
+    mask: int = 1,
+    *,
+    require_library: bool = True,
+  ):
+    self.w6: dict[str, Any] | None = None
+    if "schema" in doc:
+      self.root, self.oracle_path = resolve_plan(doc)
+      self.modes: list[str] = doc["modes"]
+    else:
+      self.w6 = doc
+      doc, self.root, self.oracle_path = resolve_case(doc)
+      self.modes = [self.w6["inject"]["mode"]]
+    self.doc = doc
+    self.target_name: str = doc["target"]
+    canonical_cfg = REPO_ROOT / "hardware/coral_nexus/configs" / f"{self.target_name}.yaml"
+    if (
+      mask != 1
+      or (require_library and library is None)
+      or not canonical_cfg.is_file()
+      or not config.is_file()
+      or config.read_bytes() != canonical_cfg.read_bytes()
+    ):
+      raise CosimInputError("CU requires Tile 0, the matching canonical target and an explicit library")
+    self.library: Path | None = library
+    self.config = config
+    self.target: dict[str, Any] = yaml.safe_load(config.read_bytes())
+    self.instances: int = self.target["capabilities"]["physical_instance_count"]
+    self.meta: dict[str, Any] | None = None
+    if library is not None:
+      try:
+        self.meta = verify_exec_receipt(library, target=self.target)
+      except CuExecError as exc:
+        raise CosimInputError(str(exc)) from exc
+    oracle_dir = REPO_ROOT / "hardware/coral_nexus/verification/oracle"
+    if str(oracle_dir) not in sys.path:
+      sys.path.insert(0, str(oracle_dir))
+    self.oracle_source = file_sha256(oracle_dir / "cu_scenarios.py")
+    self.scenario_sha256 = file_sha256(scenario)
+    scheduled = sorted({c for mode in self.modes for c in MODE_PINS[mode]})
+    if self.instances > 1:
+      from cu_scenarios import load_task_case
+
+      self.references: dict[int, Any] = {
+        c: load_task_case(self.oracle_path, doc["case"], c, quad=self.instances == 4) for c in scheduled
+      }
+    else:
+      from cu_scenarios import load_case as load_n1
+
+      self.references = dict.fromkeys(scheduled, load_n1(self.oracle_path, doc["case"]))
+
+  def require_library(self) -> Path:
+    if self.library is None:
+      raise CosimInputError("CU requires an explicit library")
+    return self.library
+
+  def compile(self, mode: str, *, reverse: bool = False) -> CuLaunch:
+    pins = MODE_PINS[mode][::-1] if reverse else MODE_PINS[mode]
+    if self.instances > 1:
+      # Deliberately share the linked image, including PCs, across all pins.
+      # Neither PC nor program identity can substitute for the Task key.
+      program = compile_cu(self.root, "A", self.config, self.target, 0, pins=pins)
+    else:
+      (ctx,) = pins
+      program = compile_cu(self.root, ("A", "B")[ctx], self.config, self.target, 0, ctx)
+    cases = {ctx: self.references[ctx] for ctx in pins}
+    kernel = program.image.to_dict()["binding_manifest"]["kernels"][0]
+    if program.release.scenario["name"] != self.doc["case"]:
+      raise CosimInputError("case and release identities differ")
+    check_bindings(self.doc, kernel)
+    inputs = task_inputs(program, cases, kernel)
+    progress = parse_strict((self.root / program.slot / "cu_progress.json").read_text())
+    if report_digest(progress) != kernel["cu_progress"]["sha256"]:
+      raise CosimInputError("progress report differs from the Loader-verified ELF audit")
+    return CuLaunch(program, cases, kernel, inputs, progress)
+
+  def variants(
+    self, mode: str, *, launch: CuLaunch | None = None
+  ) -> Iterator[tuple[str, dict[str, Any], CuLaunch]]:
+    compiled = self.compile(mode) if launch is None else launch
+    if self.w6 is not None:
+      yield self.w6["case"], stimulus(self.w6, compiled.kernel), compiled
+      return
+    for name, inject in stimuli(self.doc, compiled.kernel, mode):
+      yield name, inject, compiled
+    if self.instances == 4 and mode == "dual":
+      yield "hold", {"kind": "hold_drain"}, compiled
+      yield "reversed", {}, self.compile(mode, reverse=True)
+
+  def schedule_identity(self, mode: str, launch: CuLaunch, inject: dict[str, Any]) -> dict[str, Any]:
+    program = launch.program
+    schedule: dict[str, Any] = {
+      "schema": self.doc["schema"],
+      "case": self.doc["case"],
+      "scenario_sha256": self.scenario_sha256,
+      "mode": mode,
+      "slot": program.slot,
+      "inject": inject,
+      "oracle_source": self.oracle_source,
+    }
+    if self.instances > 1:
+      schedule.update(
+        schedule_sha256=program.program.source_hash,
+        package_hash=program.image.package_hash,
+        instances=self.instances,
+        pins=list(launch.cases),
+        bindings={
+          name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
+          for name, b in program.bindings.items()
+        },
+      )
+    if self.w6 is not None:
+      schedule.update(w6=self.w6["case"], expect=self.w6["expect"], plan_sha256=inject["plan_sha256"])
+    return schedule
+
+  def identity(self, mode: str, launch: CuLaunch, inject: dict[str, Any]) -> dict[str, Any]:
+    return capture_inputs(
+      self.require_library(),
+      self.config,
+      self.root,
+      launch.program.setup.program_epoch,
+      launch.inputs,
+      self.schedule_identity(mode, launch, inject),
+      self.oracle_path,
+    )
+
+  def identity_without_library(
+    self, mode: str, launch: CuLaunch, inject: dict[str, Any], build: dict[str, Any]
+  ) -> dict[str, Any]:
+    return {
+      "schema": "cn_cu_run_identity/v1",
+      "source": build["source"],
+      "work_tree_digest": build["work_tree_digest"],
+      "library_sha256": build["library_sha256"],
+      "build_sha256": build["build_sha256"],
+      "target_sha256": file_sha256(self.config),
+      "observation_contract_sha256": file_sha256(CONTRACT),
+      "release_sha256": file_sha256(self.root / "release.yaml"),
+      "elf_sha256": {slot: file_sha256(self.root / slot / "image.elf") for slot in ("A", "B")},
+      "program_epoch": launch.program.setup.program_epoch,
+      "scenario": self.schedule_identity(mode, launch, inject),
+      "inputs_sha256": {key: hashlib.sha256(data).hexdigest() for key, data in launch.inputs.items()},
+      "oracle_sha256": file_sha256(self.oracle_path),
+      "numeric_profile_sha256": file_sha256(_NUMERIC_PROFILE),
+      "residency": "cold",
+      "threshold_registration_sha256": None,
+    }
+
+
+def terminal_kwargs(scenario: Path, config: Path, library: Path) -> dict[str, Any]:
+  """Recompute the W6 checker's inputs independently of the recorded manifest and report."""
+  case = load_case(scenario)
+  schedule = CuSchedule(case, scenario, config, library, 1)
+  (mode,) = schedule.modes
+  launch = schedule.compile(mode)
+  identity = schedule.identity(mode, launch, stimulus(case, launch.kernel))
+  return launch.grading_inputs(identity, case)

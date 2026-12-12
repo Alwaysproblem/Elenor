@@ -129,6 +129,28 @@ jq '.runs["dual/base"].witnesses | {quad, cross:(.common_mac_edges|length)}' \
 
 正常计划包含 `ctx0/base`、`ctx1/base`、`dual/base`、`dual/hold`、`dual/reversed` 五次冷启动，各有独立 normal/passive 对照。`full_grant` 是四台同时获授，`by_context` 是各 Task 内双链共同 MAC 拍，`cross` 是两 Task 均有有效 MAC 的拍数；只有 `all_four` 非空才有四路同拍计算。两次取消分别先停一个 owner，再检查对端的 Group fail-stop。仅修改 `package_root`；若重建的包、场景或 oracle 摘要变化，不得手改取消场景的期望值绕过校验。
 
+## 离线复评与门审计
+
+[T012](guides/T012.md) 的 B 段把复评和分级做成只读入口，不另建 runner。先按前几节取得已封印的运行，再写索引 `cn_cu_gates_inputs/v1`：每行引用一个运行目录的 `run_end.json`、场景副本和库，路径相对索引文件；`configuration` 取 `A`、`B`、`C`、`D`、`N2`、`N4`、`terminal` 之一，`kind` 取 `cu_run`。旧 N=1 mover 的行用 `kind: legacy_run`、`configuration: A`，不带 `library`，它的 CU 指标恒为 `N/A`。
+
+```bash
+set -euo pipefail
+E=<前面各节共用的证据目录>
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+cat > "$E/index.json" <<JSON
+{"schema": "cn_cu_gates_inputs/v1", "required": ["B", "N4"],
+ "rows": [
+  {"id": "fuse", "configuration": "B", "kind": "cu_run",
+   "run": {"path": "runs/fuse", "sha256": "$(sha "$E/runs/fuse/run_end.json")"},
+   "scenario": {"path": "scenarios/fuse.yaml", "sha256": "$(sha "$E/scenarios/fuse.yaml")"},
+   "library": {"path": "build-n1/libcn_cosim.so", "sha256": "$(sha "$E/build-n1/libcn_cosim.so")"}}
+ ]}
+JSON
+python3 hardware/coral_nexus/verification/cu_gates.py --index "$E/index.json" --out "$E/gate.json"
+```
+
+其余运行各加一行。退出码 0 为 PASS、1 为 FAIL、2 为 INCOMPLETE、3 为 input error。`gate.json` 的每行给出 `grade`、`levels` 和 `facts`：复评通过即 E0、E1，该配置所欠的结构见证成立才是 E2；E3 在登记阈值之前恒为 `NOT_EVALUATED`。`required` 里的配置缺行时整体为 INCOMPLETE；C 与 D 还要求至少一行出现三块流水的三交集共同拍。
+
 ## T013 交付后：同一条生产链验证性能候选
 
 新增场景的路由由 T005 接入 `cn_cu_onetile/v1`；未来的各目标/包/库必须是同一个受控变体。T013 提供下列薄运行脚本，负责从仓库已签的矩阵产生合法相对路径、调用既有 dispatcher、保存完整日志。**不是现在已有的 cn 子命令**；不得借用历史 C043 的 verdict，或把仅有 A 的运行算作整组通过。
