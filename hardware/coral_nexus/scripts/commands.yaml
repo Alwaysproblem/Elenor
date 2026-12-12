@@ -96,6 +96,10 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_targets.py
           - hardware/coral_nexus/verification/contracts/test_cu_carriers.py
           - hardware/coral_nexus/verification/contracts/test_cu_freeze.py
+          - hardware/coral_nexus/verification/contracts/test_cu_operation_carrier.py
+          - hardware/coral_nexus/verification/contracts/test_cu_operation_transport.py
+          - pipeline_validator/tests/test_cu_operation_policy.py
+          - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py
           - hardware/coral_nexus/verification/contracts/test_g1_c020.py

@@ -145,6 +145,7 @@ import yaml
 cfg_path, out, H, ROOT = (Path(p) for p in sys.argv[1:5])
 vbin, vroot, image = sys.argv[5:8]
 sys.path.insert(0, str(H / "scripts/lib"))
+import cu_operation_consumers
 import cu_targets
 
 doc = yaml.safe_load(cfg_path.read_bytes())
@@ -161,6 +162,7 @@ files = {
     f"{name}_cu_target_pkg.sv": cu_targets.sv_package(doc),
     f"{name}_cu_target_consumer.sv": cu_targets.sv_consumer(name),
 }
+operation = cu_operation_consumers.emit(doc, files)
 for fname, text in files.items():
     (out / fname).write_text(text)
 MARCH = "rv32imf_zve32f_zicsr_zifencei_zbb_zfbfmin_zvfbfmin_zvfbfwma"
@@ -209,6 +211,8 @@ verdict = {
     "full_build": "rejected pending T007; no Bazel variant, no libcn_cosim.so path, no fake fallback",
     "provider_facts": "none claimed: target fields are requirements (protocol/cu_target_v1.yaml), not library readback",
 }
+if operation is not None:
+    verdict["operation_selection"] = operation
 (out / "prepare_only_verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
 if c_proc.returncode != 0:
     print(c_proc.stderr, file=sys.stderr)

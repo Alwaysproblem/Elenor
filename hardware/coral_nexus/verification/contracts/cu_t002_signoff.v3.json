@@ -1,0 +1,39 @@
+{
+  "schema": "cn_cu_independent_review/v1",
+  "candidate_sha256": "dcdba0ebb7b019034e1f8ba3de4dbd5df968dbea668af91a10d38f3da468d56d",
+  "evidence_sha256": "2b5619a7e6a14cfa92995f23dbab7dc4540b3f250c88338edada4b100c167c0a",
+  "reviewer": "independent-operations-reviewer and T002R3CompatibilityReview",
+  "verdict": "APPROVED",
+  "blockers": [],
+  "extends_seal_sha256": "882446385a01e3bc75b4eb8a4eaf9a408108de071e972c6df9963980577b9d81",
+  "decisions": [
+    {
+      "reviewer": "independent-operations-reviewer",
+      "scope": "operations",
+      "candidate_sha256": "dcdba0ebb7b019034e1f8ba3de4dbd5df968dbea668af91a10d38f3da468d56d",
+      "evidence_sha256": "2b5619a7e6a14cfa92995f23dbab7dc4540b3f250c88338edada4b100c167c0a",
+      "verdict": "APPROVED",
+      "blockers": [],
+      "finding": "Independently verified exact candidate_sha256 (all 17 candidate members, legacy v13 seal, and R2 seal unchanged; no v3 seal/signoff present) and cu_t002_evidence.v3.json raw SHA-256 (all 28 implementation file digests and all 131 raw evidence checksums in out/coral_nexus/T002/selection-kEfe24 match disk). Verified: (1) authority version separation across cu_operation_v2.yaml, cu_policy_contract.py (v1 validate_setup_policy vs v2 validate_operation_policy), cu_abi.py (CuTrustedCommit vs explicit opt-in CuOperationCommit), binding_ir.py/cu_frame.py (still v1-only), and cu_operation_consumers.py (skips cu_c2_n1, enforces cu_c2_n2/n3/n3_rvv); (2) deterministic CSR allocation of nexus.cu.chain.select at 2010 (0x7da) via csr_allocator.py and independent first-fit walk with 0 upstream collisions, unchanged 12-entry legacy prefix matching cn_layout.json, unchanged 6-entry v1 prefix (0x7d4..0x7d9), 0x7da remaining spare/CU_ADDRESS_UNALLOCATED in v1, 13/13 bit-exact v2 corpus vectors matching selector.json, and 32/32 bit-exact assembled RV32 words in mutations/selectors.bin; (3) one-shot pending selection in cu_operation.py and abstract theorems in OperationSelection.lean (E1/stalled-E2 consult without consumption, held-parent stability, single E2 acceptance, no second select/intervening instruction, redirect/cancel isolation preserving settlement); (4) alias and stale ownership checks (same 4-aligned mt<16 across distinct chains, bank exclusion across chain ordinals held past END until complete(), monotonic per-chain incarnation, full unsigned 64-bit owner/grant/binding checks with no wrap); (5) ordered operations rows committed under canonical SHA-256 with duplicate rejection, per-chain seed/mac/drain completeness, overlapping PC tolerance without implicit PC routing, and 16 distinct drain rows before END; (6) operand mode and operand_group bounds against enabled w3_vme_mode_tables_v1.json reference modes; (7) half-open 4-aligned parent PC [pc_begin, pc_end) in [4, text_bytes] bounded by one ITCM slot (4096 B) and selector_pc + 4 / op_seq + 1 matching; (8) capacity limit (<= 7888 B envelope payload and <= 32 rows), byte-identical prepare-a/prepare-b generated C/SV/object/verdict artifacts across all 4 targets (only Verilator walltime/memory telemetry differs in sv_lint.log), 6/6 paired mutant kills in mutations.json, and JUnit XML results (170 targeted, 60 callers, 1758 registered contracts + 24 container residual = 0 uncovered, 0 failed). Explicit limits: this approval covers ONLY the T002 r3 metadata-only selection interface, allocation, static policy contract, C/SV compile-time vector consumers, and reference trace consumer; it makes no claim of cu_frame execution authorization (cu_execute_grant=0), ELF/CFG proof (T003), physical multi-VME RTL or hardware comparator refinement (T007/T008), or performance."
+    },
+    {
+      "reviewer": "T002R3CompatibilityReview",
+      "scope": "compatibility",
+      "candidate_sha256": "dcdba0ebb7b019034e1f8ba3de4dbd5df968dbea668af91a10d38f3da468d56d",
+      "evidence_sha256": "2b5619a7e6a14cfa92995f23dbab7dc4540b3f250c88338edada4b100c167c0a",
+      "verdict": "APPROVED",
+      "blockers": [],
+      "finding": "Independently verified candidate_sha256 (dcdba0eb..., live cu_freeze.run('candidate') == candidate.json, frozen=false, 17 members) and cu_t002_evidence.v3.json raw SHA-256 (2b5619a7...); read-only replay of out/coral_nexus/T002/selection-kEfe24/measure.py matched cu_t002_evidence.v3.json byte-for-byte across all 131 checksums and 28 implementation hashes. Verified cu_freeze.py pins legacy CS1 v13 (9920b459..., protocol_seq=13) and R2 seal (88244638...), leaves R1/R2 seals/signoffs/evidences unchanged vs HEAD (53a414b), rejects R2 approval for R3 (CU_REVIEW_REQUIRED), enforces two distinct operations/compatibility approvals, and rechecks implementation + raw measurements at first seal. Audited cu_abi.py, cu_residency_replay.py, cu_t002_transport.sh, and build_config_stage.sh: CuOperationCommit is frozen, explicitly opts into cn_cu_setup_policy/v2, rejects v1 and cu_c2_n1, and keeps CuTrustedCommit strictly v1; cu_c2_n1 prepare-only omits CU_SELECT_CSR while cu_c2_n2/n3/n3_rvv remain prepare-only (executable_claimed=false, deterministic across prepare-a/b). Verified native setup evidence (47/47 PASS: cu_execute_grant=0, physical_instance_count=1, supported_entry_class_mask=2, provider caps SHA matches repo cu_provider_caps_c2.json, classes 0/9/31/32/33/65535 -> CLASS_UNSUPPORTED and class 2 -> CLASS_EXECUTE_PENDING with zero_side_effect=true, launch_refused_under_staged_binding=TRANSPORT_ONLY, legacy_library_reports_no_cu) and 4 residency replays (residency.json + cu_c2_n2/n3/n3_rvv.operations.json: 0 retirements, execution_granted=0 across all 7 boundaries, independently recomputed per-slot policy_sha256 and atomic POLICY_MISMATCH altered_policy_sha256). Verified 3-mode legacy compare (ctx0/ctx1/dual via legacy-build 80d8ccc8...): raw output_ctx{0,1}.bin, retirements.jsonl (408/408/816), and probe/issue_raw.jsonl are byte-identical to T001 with matching VME/RVV flags and dual overlap; derived artifacts are verified separately rather than byte-identical to T001 (R3 derived/edges.perfetto.json records issue+retirement points plus metadata rows—818/818/1636 incl. 2/2/4 ph=M—edge-aligned with raw streams vs T001 dual-retire.perfetto.json's 816 retirement-only events; R3 derived/disasm.txt has vtfmm/no <unknown> and differs from T001 matmul_kblock-A.disasm.txt only by omitting the leading /repo/ prefix on the ELF path). Verified preseal G1 (legacy-g1 8/8 PASS exit 0; unapproved cu.seal FAIL exit 17; live verify fails closed on missing signoff.v3), registered contracts (1734 host + exact 24 skipped test_cu_setup_abi.py refilled in residual.xml, 0 uncovered, all 24 commands.yaml files covered, 60/60 callers passed), and provenance (186/186 sources_report checks pass; all modified/new T002 files accounted for; 0 RTL/overlay/patch/sim/cabi/configs diffs vs HEAD; identical materialize_manifest.json 30806806... and work_tree_digest b477350c... across remat, fresh transport build, and reused legacy-build). Explicit limits: staging-only compatibility, predecessor isolation, and gate/receipt binding only; grants no CU execution, no physical N>1 RTL/build/executability, no RTL refinement, and no performance claims, and does not cover scope=operations."
+    }
+  ],
+  "nonblocking": [
+    "The 1758 registered nodes include the 24 replays, not 1782 distinct nodes. The native report, not JUnit, attests the loaded library. The legacy build was reused after materialization equality.",
+    "Selector macros are compile-time corpus consumers for valid table sizes, not decoders for untrusted lengths. ELF alignment is the Loader responsibility. After all drain rows, a further drain cannot be accepted at present()."
+  ],
+  "not_approved": [
+    "New execution or package authority",
+    "Physical N>1",
+    "RTL refinement",
+    "Performance"
+  ]
+}

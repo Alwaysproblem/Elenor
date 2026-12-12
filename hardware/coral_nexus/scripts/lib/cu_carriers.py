@@ -11,6 +11,9 @@ Known vectors are the independently encoded, checked-in binary corpus
 decoder, the module encoder must reproduce each positive word bit-exactly, and the corpus
 pins the allocation it was encoded for — address drift fails closed.
 
+``operation_address`` and ``audit_operation`` opt into the v2 one-shot selector. The
+original manifest, corpus and prepare-only artifacts never include this allocation.
+
 Not a production loader, not RTL, not a compiler: the T002 carrier-contract checker only.
 """
 
@@ -29,6 +32,9 @@ H = Path(__file__).resolve().parents[2]  # hardware/coral_nexus
 PROTOCOL = H / "protocol"
 CARRIERS_YAML = PROTOCOL / "cu_carriers.yaml"
 VECTORS_JSON = PROTOCOL / "cu_carriers_known_vectors_v1.json"
+OPERATION_YAML = PROTOCOL / "cu_operation_v2.yaml"
+OPERATION_VECTORS_JSON = PROTOCOL / "cu_operation_known_vectors_v2.json"
+OPERATION_CSR = "nexus.cu.chain.select"
 CSR_MAP = PROTOCOL / "csr_name_map.yaml"
 UPSTREAM = PROTOCOL / "upstream_csr_occupied.json"
 LAYOUT = PROTOCOL / "generated/cn_layout.json"
@@ -520,6 +526,168 @@ def audit(manifest_doc: dict[str, Any]) -> None:
     raise CarrierError("PERF_CONTRACT_SCHEMA", str(perf.get("schema")))
   if perf.get("stream", {}).get("schema") != "cn_cu_edges/v1":
     raise CarrierError("PERF_STREAM_SCHEMA", str(perf.get("stream", {}).get("schema")))
+
+
+def _operation_allocation() -> tuple[int, dict[str, Any]]:
+  """Allocate one additional CSR, never reinterpreting a v1 spare in the v1 map."""
+  try:
+    contract = yaml.safe_load(OPERATION_YAML.read_bytes())
+    carrier = contract["carrier"]
+    if (
+      contract["schema"] != "cn_cu_operation/v2"
+      or carrier["name"] != OPERATION_CSR
+      or carrier["owner"] != "T002"
+      or carrier["scope"] != "per_context"
+      or carrier["access"] != "write"
+      or carrier["form"] != f"csrrwi x0, {OPERATION_CSR}, uimm5"
+      or carrier["vectors"] != "protocol/cu_operation_known_vectors_v2.json"
+    ):
+      raise CarrierError("OPERATION_DECLARATION", "expected the per-Context write-only selector")
+    vectors = json.loads(OPERATION_VECTORS_JSON.read_bytes())
+    if (
+      vectors["schema"] != "cn_cu_operation_vectors/v2"
+      or vectors["csr"] != OPERATION_CSR
+      or type(vectors["address"]) is not int
+    ):
+      raise CarrierError("OPERATION_CORPUS", "invalid selector corpus header")
+
+    legacy, v1, upstream = load_legacy(), load_contract(), load_upstream()
+    extended = {"cu_declared": [*v1["cu_declared"], carrier]}
+    rows = csr_allocator.allocate(combined_map(extended, legacy), upstream)
+    low, high = csr_allocator.window_of(legacy)
+    occupied = {int(entry["address"]): entry["name"] for entry in upstream["occupied"]}
+    allocated = {row["name"]: row["address"] for row in rows}
+    check_collisions(allocated, occupied, low, high)
+    if [(row["name"], row["address"]) for row in rows] != independent_first_fit(extended, legacy, upstream):
+      raise CarrierError("INDEPENDENT_ALLOCATION_MISMATCH", "selector allocation differs from first fit")
+
+    # Check both pre-existing maps, not just the last address. A changed upstream
+    # occupancy may move a pinned address even when the allocator is perfectly correct.
+    prefix = csr_allocator.allocate(combined_map(v1, legacy), upstream)
+    original = csr_allocator.allocate(legacy, upstream)
+    if rows[:-1] != prefix or prefix[: len(original)] != original:
+      raise CarrierError("PREFIX_MOVED", "selector moved a v1 or legacy row")
+    if layout_addresses() != {row["name"]: row["address"] for row in original}:
+      raise CarrierError("PREFIX_LAYOUT_DRIFT", "generated layout is not exactly the legacy prefix")
+    expected = load_vectors()["expected_addresses"]
+    if not isinstance(expected, dict) or {name: int(addr, 16) for name, addr in expected.items()} != {
+      row["name"]: row["address"] for row in prefix[len(original) :]
+    }:
+      raise CarrierError("VECTOR_ALLOCATION_DRIFT", "v1 carrier prefix changed")
+    check_collisions({OPERATION_CSR: vectors["address"]}, occupied, low, high)
+    if vectors["address"] != allocated[OPERATION_CSR]:
+      raise CarrierError("VECTOR_ALLOCATION_DRIFT", "selector address changed")
+    return allocated[OPERATION_CSR], vectors
+  except csr_allocator.CsrAllocError as exc:
+    raise CarrierError(exc.code, exc.detail) from exc
+  except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+    raise CarrierError("OPERATION_INPUT", str(exc)) from exc
+
+
+def operation_address() -> int:
+  """Return the allocator-issued selector address for the v2 contract only."""
+  return _operation_allocation()[0]
+
+
+def _operation_reject(fields: dict[str, int], address: int, size: int, v1_code: str | None) -> str | None:
+  if fields["opcode"] != SYSTEM_OPCODE:
+    return "CU_CARRIER_FORM"
+  if fields["csr"] != address:
+    # A valid v1 action/parameter is still not a selector.
+    return v1_code or "CU_NOT_OPERATION_CSR"
+  if fields["rd"] != 0 or fields["funct3"] != CSRRWI_FUNCT3:
+    return "CU_CARRIER_FORM"
+  if fields["src"] >= size:
+    return "CU_INDEX_OUT_OF_DOMAIN"
+  return None
+
+
+def audit_operation() -> dict[str, Any]:
+  """Check literal application words against the v2 and unextended v1 decoders."""
+  address, corpus = _operation_allocation()
+  try:
+    old = manifest()["allocation"]
+    if address not in old["spare_addresses_unassigned"]:
+      raise CarrierError("V1_SELECTOR_LEAK", "selector is not a spare in the v1 manifest")
+    bounds = load_vectors()["reference_bounds"]
+    cu_addresses = {r["address"]: r["name"] for r in old["cu_carriers"]}
+    legacy_addresses = {r["address"]: r["name"] for r in old["legacy_prefix"]}
+    window = (old["window"]["low"], old["window"]["high"])
+  except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+    raise CarrierError("OPERATION_INPUT", f"v1 manifest or bounds: {exc}") from exc
+  positives = 0
+  covered: set[str] = set()
+  ids: set[str] = set()
+  try:
+    for vector in corpus["vectors"]:
+      key = vector["id"]
+      size = vector["operation_table_size"]
+      word = int(vector["word"], 16)
+      if not isinstance(key, str) or not key or key in ids or type(size) is not int or not 1 <= size <= 32:
+        raise CarrierError("OPERATION_CORPUS", f"invalid id or operations length: {key!r}/{size!r}")
+      ids.add(key)
+      if not 0 <= word <= RV32_MAX or vector["word"] != f"0x{word:08x}":
+        raise CarrierError("VECTOR_DECODE_MISMATCH", f"{key}: not an RV32 word")
+      verdict, old_code, fields = classify(
+        word,
+        cu_addresses=cu_addresses,
+        legacy_addresses=legacy_addresses,
+        window=window,
+        action_table_size=bounds["action_table_size"],
+        chain_table_size=bounds["chain_table_size"],
+      )
+      if vector["csr"] != f"0x{fields['csr']:03x}" or any(
+        type(vector[k]) is not int or vector[k] != fields[k] for k in ("opcode", "funct3", "src", "rd")
+      ):
+        raise CarrierError("VECTOR_DECODE_MISMATCH", key)
+      if fields["csr"] == address and fields["opcode"] == SYSTEM_OPCODE:
+        if (verdict, old_code) != ("reject", "CU_ADDRESS_UNALLOCATED"):
+          raise CarrierError("V1_SELECTOR_LEAK", key)
+      code = _operation_reject(fields, address, size, old_code)
+      if code is None:
+        positives += 1
+        covered.add(f"row:{fields['src']}")
+        if encode(address, CSRRWI_FUNCT3, vector["src"]) != word:
+          raise CarrierError("VECTOR_ENCODE_MISMATCH", key)
+        expected: tuple[str, str, str | None] = ("positive", "accept", None)
+      else:
+        expected = ("negative", "reject", code)
+        if code == "CU_CARRIER_FORM" and fields["csr"] == address:
+          if fields["opcode"] != SYSTEM_OPCODE:
+            covered.add("opcode")
+          elif fields["funct3"] != CSRRWI_FUNCT3:
+            covered.add("form")
+          elif fields["rd"] != 0:
+            covered.add("read")
+        else:
+          covered.add(code)
+      if (vector["kind"], vector["expect"], vector.get("code")) != expected:
+        raise CarrierError("VECTOR_CLASSIFY_MISMATCH", f"{key}: {expected}")
+  except (KeyError, TypeError, ValueError) as exc:
+    raise CarrierError("OPERATION_CORPUS", str(exc)) from exc
+  required = {
+    "row:0",
+    "row:31",
+    "opcode",
+    "form",
+    "read",
+    "CU_INDEX_OUT_OF_DOMAIN",
+    "CU_ADDRESS_UNALLOCATED",
+    "CU_NOT_OPERATION_CSR",
+    "CU_NOT_A_CU_CSR",
+  }
+  if missing := required - covered:
+    raise CarrierError("OPERATION_COVERAGE", str(sorted(missing)))
+  return {
+    "schema": "cn_cu_operation_audit/v2",
+    "result": "ok",
+    "csr": OPERATION_CSR,
+    "address": address,
+    "corpus_sha256": _sha(OPERATION_VECTORS_JSON),
+    "positives": positives,
+    "negatives": len(ids) - positives,
+    "v1_reject": "CU_ADDRESS_UNALLOCATED",
+  }
 
 
 def emit(directory: Path) -> dict[str, Path]:

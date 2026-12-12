@@ -8,9 +8,9 @@
 
 ## Phase 2：冻结接口（1 卡）
 
-- [x] T002 oneTile CU 目标与版本化 PROGRAM 元数据接口。原生接收器修正未知 entry class 判别，修复版重新构建、独立复批和公开门禁通过。[复跑指南](guides/T002.md)
+- [x] T002 oneTile CU 目标与版本化 PROGRAM 元数据接口。修订 3 在修订 2 之上追加逐操作选链，旧 N=1 执行身份和旧 CS1 G1 v13 不变。[复跑指南](guides/T002.md) · [使用约束](guides/program.md)
 
-  **PASS（仅接口，修订 2）。** [生效 seal](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json) · [独立复批](../../hardware/coral_nexus/verification/contracts/cu_t002_signoff.v2.json) · [修订证据](../../hardware/coral_nexus/verification/contracts/cu_t002_evidence.v2.json) · [G1 --scope cu](../../out/coral_nexus/T002/class-fix-JaZSgf/scoped-g1/g1_gate_report.json)。第一版 PASS 已撤回；这里的修订号不是 wire 版本。
+  **PASS（仅接口，修订 3）。** [生效 seal](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json) · [双域独立复批](../../hardware/coral_nexus/verification/contracts/cu_t002_signoff.v3.json) · [签前证据](../../hardware/coral_nexus/verification/contracts/cu_t002_evidence.v3.json) · [G1 --scope cu](../../out/coral_nexus/T002/selection-kEfe24/scoped-g1/g1_gate_report.json)。`cn_cu_setup_policy/v2` 仅授权暂存；真实 N=2/3 数据面、E2 接线和回包归属须由 T007 另验。
 
 ## Phase 3：US1 可编程搬运与融合（3 卡）
 
@@ -56,7 +56,7 @@
 | T004 | T002                                                | T005、T009                                  |
 | T005 | T003、T004、T012 的 A 段；不等完整流水探针          | T007 的整机签收、T010、T013                 |
 | T006 | T002                                                | T007                                        |
-| T007 | T006；整机签收需 T005 正式程序/runner               | T008                                        |
+| T007 | T002 修订 3、T006；整机签收需 T005 正式程序/runner  | T008                                        |
 | T008 | T007                                                | T009                                        |
 | T009 | T004、T008                                          | T010、T011                                  |
 | T010 | T005、T009                                          | T013                                        |

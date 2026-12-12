@@ -16,6 +16,10 @@
 
 **同一 Context 怎样指定两条链**：在受信程序元数据中封印逻辑动作表：`逻辑执行槽、链名、输入组、输出 bank 的逻辑选择、可用 PC 区间、允许的 mode 与步骤种类`。新程序选择动作表项，不得写物理实例号；解码在对应动态指令被接受时锁存选择和配置快照，归属随 uop/子操作传到 feeder、PE、drain 和返回。不能在回包时重读 Context 的“当前槽”。重复执行同一个 PC 的有界循环，用动态 op_seq 和链 incarnation 区分。若先前动作尚未消费，不得覆盖其待用声明；FULL、park、redirect 均不能把 FIRST/FINAL 提前消费。软件可在下一条独立动作中选择另一逻辑槽；不是让 UCE 单拍发射三条指令。
 
+**T002 修订 3 已分配的选链载体**（只冻结接口，不是可执行库）：`cu_c2_n2/n3/n3_rvv` 显式选择 [v2 策略](../../../hardware/coral_nexus/protocol/cu_operation_v2.yaml)，在原有逻辑动作表外增加有序 `operations`。先配置 mode，再发 `csrrwi x0, 0x7da, uimm5`，紧接同 Context 的一条获准矩阵父指令。立即数选的是整张操作表中的行；行内 `chain` 是所有 `kind=chain` 动作中的序号，不是整张动作表索引。选链指令在 ELF 中，授权表不在 ELF text 中。
+
+例如两个已打开的链都可用 `mt0`，也可共用同一段 MAC 代码。选择行给出链、步骤、mode、输入组及父指令 PC 范围；链动作确定逻辑槽和 bank；实际 grant 确定实例。E1 或受阻的 E2 不消费，只有匹配的 E2 才生成一次不可变回执。下一条若为 WAIT、END 或另一次选择，不能挂起或覆盖。详见[参考消费者](../../../pipeline_validator/package/cu_operation.py)和[已分配向量](../../../hardware/coral_nexus/protocol/cu_operation_known_vectors_v2.json)。旧 v1 仍把该 CSR 判为未分配；`CuOperationCommit` 不能替代 T003 的 ELF/进展审核，也不签发执行权。
+
 **局部顺序**：两读可并行；任一写与未完成的重叠读/写冲突。未知范围视为可能重叠，直到解析；不能用该 Context 的区间 guard 掩盖同一受授权 backing 的跨 owner 危险，跨 Task 共享仍须满足原有声明/独占写约束。新支持的无冲突路径只修改新类；旧 helper 的 backend/vector drain 保留。域内错代返回只结清旧义务，不写新 Frame。
 
 **ELF 可编程性**：在入口可达 CFG 内按 opcode/operand、受控区间、允许目的区、真实 writer/await 和有界后跳证明；不以算子名称为 allow-list。每个退出路径都必须结清声明的链/phase；分支合流不能把仅一条前驱产生的 token 当成必定可用。循环以静态界和不变量或等价展开证明；不能证明的栈/间接跳转不接纳。相同机制至少封印 matmul→ReLU 和非内置仿射程序，二者均使用正式包，禁止 runner 代搬、预填或补算。

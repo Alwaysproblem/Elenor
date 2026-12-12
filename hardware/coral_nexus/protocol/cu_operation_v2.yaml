@@ -1,0 +1,42 @@
+schema: cn_cu_operation/v2
+scope: T002 revision 3; metadata and one-shot carrier, not an execution grant
+predecessor: protocol/CU_PROTOCOL_FREEZE.v2.json
+compatibility:
+  targets: [cu_c2_n2, cu_c2_n3, cu_c2_n3_rvv]
+  old_setup: cn_cu_setup_policy/v1 and its six carriers continue unchanged; no fallback or inferred upgrade
+  program: no metadata in PROGRAM text; new programs issue real selector instructions; no new fields in old messages or physical instance IDs in software
+  transport: the existing cn_cu_setup/v1 envelope carries canonical policy bytes and their trusted digest; explicitly choose the v2 validator before binding, never infer permission from the envelope
+carrier:
+  name: nexus.cu.chain.select
+  owner: T002
+  scope: per_context
+  access: write
+  purpose: select one authorized matrix parent by zero-based operation row, not action or physical instance
+  form: csrrwi x0, nexus.cu.chain.select, uimm5
+  allocation: append after all declarations of protocol/cu_carriers.yaml in protocol/csr_name_map.yaml allocation_window; check protocol/upstream_csr_occupied.json
+  vectors: protocol/cu_operation_known_vectors_v2.json
+policy:
+  schema: cn_cu_setup_policy/v2
+  base: protocol/cu_program_policy_v1.yaml
+  additional_fields: [operations]
+  operations: nonempty ordered list; uimm5 addresses at most 32 entries, also bounded by target action_table_entries and serialized setup size
+  fields: [chain, step, pc_begin, pc_end, mode, operand_group]
+  chain: zero-based ordinal among chain actions (as for chain.end); that action owns logical_slot, logical bank and event
+  step: { seed: vtzero, mac: vtfmm.alt.tvv, drain: vtmv.v.t }
+  mode: exact enabled reference name from protocol/w3_vme_mode_tables_v1.json; seed/drain FP32-MAC, mac BF16-MAC-TK2 or BF16-MAC-TK1
+  operand_group: zero-based index within target operand_groups_and_bytes_per_instance.groups; must be zero for seed and drain
+  pc: half-open byte offsets from linked text base, 4-aligned, 4 <= pc_begin < pc_end <= actual text length; the parent, not the selector, lies in this interval
+  completeness: each declared logical chain has seed, mac and drain permissions; no duplicate rows; overlapping PC intervals confer no implicit selection
+  commitment: canonical sorted compact JSON over the complete policy incl. operations and target_sha256, authenticated against a prior trusted digest bound to the exact program, epoch and linked placement
+  bounds: policy bytes fit protocol/cu_setup_v1.json envelope.max_bytes minus envelope.header_bytes; linked text fits the target ITCM slot
+execution:
+  parent: the next 32-bit instruction of that Context at selector PC + 4 and selector op_seq + 1 must be the authorized matrix step; configuration precedes select
+  reuse: independent logical chains may use the same aligned architectural mt name; neither mt nor live Context selects an instance
+  bind: select requires a live chain in this phase; match owner, program_epoch, phase_generation, chain incarnation, authorized slot and bank and captured grant before accepting
+  pending: at most one unconsumed selection per Context; a second select, END, WAIT, other intervening instruction, missing or stale selection faults before side effects or park
+  stable: E1 consults but never consumes; retain row, operand and destination snapshot under stalls; consume exactly once on matched E2 parent acceptance, not per sub-operation
+  downstream: carry the accepted parent identity and its captured destination to every uop, flags and terminal; never read a current selection to classify a return
+  redirect: discard only unconsumed selection; accepted parents must settle even on cancellation or invalidation
+  counters: logical identities retain the unsigned 64-bit, no silent wrap rule in protocol/cu_target_v1.yaml; no inference of lifetime from timeout
+  ordering: one live chain per granted instance and bank; seed before MAC, MAC before drain, no MAC after drain, END after all distinct rows, settlement before reuse; no implicit grant, seed or close on select
+  unready: no setup authorization before complete atomic install on the same identity, no fallback to v1

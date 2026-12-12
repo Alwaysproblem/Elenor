@@ -372,12 +372,16 @@ class CuTrustedCommit:
         "TARGET_CAPS_MISMATCH", "target_capabilities must be the canonical form of target['capabilities']"
       )
     from ..package.binding_ir import PackageError
-    from ..package.cu_policy_contract import validate_setup_policy
 
     try:
-      validate_setup_policy(policy_obj, target=self.target, expected_sha256=self.expected_policy_sha256)
+      self._validate_policy(policy_obj)
     except PackageError as exc:
       raise CnCuError("POLICY_TYPED_INVALID", str(exc)) from exc
+
+  def _validate_policy(self, policy: dict[str, Any]) -> None:
+    from ..package.cu_policy_contract import validate_setup_policy
+
+    validate_setup_policy(policy, target=self.target, expected_sha256=self.expected_policy_sha256)
 
   @property
   def target_caps_sha256(self) -> bytes:
@@ -386,6 +390,20 @@ class CuTrustedCommit:
   @property
   def policy_sha256(self) -> bytes:
     return hashlib.sha256(self.policy).digest()
+
+
+class CuOperationCommit(CuTrustedCommit):
+  """Explicit opt-in to the r3 policy body. Still transport-only; not an execution permit."""
+
+  def _validate_policy(self, policy: dict[str, Any]) -> None:
+    from ..package.cu_policy_contract import validate_operation_policy
+
+    validate_operation_policy(
+      policy,
+      target=self.target,
+      expected_sha256=self.expected_policy_sha256,
+      text_bytes=self.identity.text_bytes,
+    )
 
 
 def provider_caps_from_struct(caps: CnCuCaps) -> dict[str, Any]:

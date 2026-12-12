@@ -11,7 +11,14 @@ from typing import Any
 
 import yaml
 
-from pipeline_validator.cosim.cu_abi import CuSetupEnvelope, CuSetupIdentity, CuTransport, CuTrustedCommit
+from pipeline_validator.cosim.cu_abi import (
+  CnCuError,
+  CuOperationCommit,
+  CuSetupEnvelope,
+  CuSetupIdentity,
+  CuTransport,
+  CuTrustedCommit,
+)
 from pipeline_validator.cosim.program_prepare import load_program_release, prepare_program_release
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend
 from pipeline_validator.cosim.run import trusted_vme_setup_for
@@ -19,7 +26,40 @@ from pipeline_validator.cosim.tile_port import BoundaryMessage
 from pipeline_validator.package.binding_ir import H, canonical
 
 
-def replay(package: Path, library: Path, target_path: Path) -> dict[str, Any]:
+def operation_policy(base: dict, target: dict, text_bytes: int) -> dict[str, Any]:
+  """Exercise the full logical quota. This is a staging fixture, not a proof of this ELF."""
+  pairs = target["capabilities"]["task_limit"]
+  actions = [*base["actions"]]
+  events = [*base["events"]]
+  phase = len(events)
+  actions.append({"kind": "phase", "instances": pairs, "event": phase})
+  events.append({"after": [base["actions"][0]["event"]]})
+  operations = []
+  for slot in range(pairs):
+    actions.append({"kind": "chain", "logical_slot": slot, "bank": 0, "event": len(events)})
+    events.append({"after": [phase]})
+    for step in ("seed", "mac", "drain"):
+      operations.append(
+        {
+          "chain": slot,
+          "step": step,
+          "pc_begin": 4,
+          "pc_end": text_bytes,
+          "mode": "BF16-MAC-TK2" if step == "mac" else "FP32-MAC",
+          "operand_group": slot if step == "mac" else 0,
+        }
+      )
+  return base | {
+    "schema": "cn_cu_setup_policy/v2",
+    "target_sha256": target["capabilities_sha256"],
+    "task_pairs": pairs,
+    "actions": actions,
+    "events": events,
+    "operations": operations,
+  }
+
+
+def replay(package: Path, library: Path, target_path: Path, *, operations: bool = False) -> dict[str, Any]:
   release = load_program_release(package / "release.yaml", package, config_path=H / "configs/cs1_c2.yaml")
   prepared = prepare_program_release(release)
   service = prepared.service
@@ -41,30 +81,32 @@ def replay(package: Path, library: Path, target_path: Path) -> dict[str, Any]:
         raise ValueError("trusted setup does not bind the linked text")
       # Test policy uses different Frame ranges per slot. Its digest is pinned here on the
       # trusted side before constructing any transport bytes. It is not an executable CU package.
-      policy = canonical(
-        {
-          "schema": "cn_cu_setup_policy/v1",
-          "target_sha256": target["capabilities_sha256"],
-          "frame_bytes": 64,
-          "bindings": [{"name": "MAT_A", "byte_length": 64, "access": "r"}],
-          "task_pairs": 0,
-          "events": [{"after": []}],
-          "actions": [
-            {
-              "kind": "move",
-              "carrier": "static_index",
-              "direction": "l2_to_frame",
-              "binding": 0,
-              "l2_offset": index * 32,
-              "frame_offset": 0,
-              "byte_length": 32,
-              "event": 0,
-            }
-          ],
-        }
-      )
+      policy_obj = {
+        "schema": "cn_cu_setup_policy/v1",
+        "target_sha256": target["capabilities_sha256"],
+        "frame_bytes": 64,
+        "bindings": [{"name": "MAT_A", "byte_length": 64, "access": "r"}],
+        "task_pairs": 0,
+        "events": [{"after": []}],
+        "actions": [
+          {
+            "kind": "move",
+            "carrier": "static_index",
+            "direction": "l2_to_frame",
+            "binding": 0,
+            "l2_offset": index * 32,
+            "frame_offset": 0,
+            "byte_length": 32,
+            "event": 0,
+          }
+        ],
+      }
       identity = CuSetupIdentity.from_trusted_setup(setup.to_c())
-      commit = CuTrustedCommit(
+      if operations:
+        policy_obj = operation_policy(policy_obj, target, identity.text_bytes)
+      policy = canonical(policy_obj)
+      commit_type = CuOperationCommit if operations else CuTrustedCommit
+      commit = commit_type(
         identity,
         target["name"],
         caps,
@@ -76,6 +118,29 @@ def replay(package: Path, library: Path, target_path: Path) -> dict[str, Any]:
       envelopes.append(CuSetupEnvelope(identity, body=policy, target_caps_sha256=commit.target_caps_sha256))
     transport.set_transport_only()
     transport.bind_commits(commits)
+    if operations:
+      # An individually valid permutation changes the meaning of uimm5.
+      # The receiver must not retain even the valid A prefix.
+      altered = json.loads(envelopes[1].body)
+      altered["operations"].reverse()
+      before = CuTransport.status_facts(transport.status())
+      try:
+        transport.attach([envelopes[0], replace(envelopes[1], body=canonical(altered))])
+      except CnCuError as exc:
+        if "POLICY_MISMATCH" not in str(exc):
+          raise
+      else:
+        raise ValueError("rehashed foreign operation table accepted")
+      after = CuTransport.status_facts(transport.status())
+      for field in ("commitments", "committed", "envelope_active", "envelope_committed"):
+        if before[field] != after[field]:
+          raise ValueError(f"partial attach changed {field}")
+      rejection = {
+        "last_reject_reason": after["last_reject_reason"],
+        "altered_policy_sha256": hashlib.sha256(canonical(altered)).hexdigest(),
+        "committed_before": before["envelope_committed"],
+        "committed_after": after["envelope_committed"],
+      }
     transport.attach(envelopes)
 
     def message(slot_name: str, kind: str, **extra: Any) -> BoundaryMessage:
@@ -130,6 +195,8 @@ def replay(package: Path, library: Path, target_path: Path) -> dict[str, Any]:
       ):
         raise ValueError(f"{name}: wrong live residency: {st}")
       for row, (slot_name, setup) in zip(st["committed"], setups.items(), strict=True):
+        if row["policy_sha256"] != commits[row["v2_setup_index"]].policy_sha256.hex():
+          raise ValueError(f"{name}: wrong per-slot policy digest")
         if row["slot_address"] != setup.slot_address or bool(row["envelope_active"]) != (
           slot_name in expected_slots
         ):
@@ -179,6 +246,7 @@ def replay(package: Path, library: Path, target_path: Path) -> dict[str, Any]:
       "library_sha256": library_sha256,
       "text_sha256": {s: k.text_sha256.hex() for s, k in setups.items()},
       "policy_sha256": [c.policy_sha256.hex() for c in commits],
+      **({"changed_operation_order": rejection} if operations else {}),
       "boundaries": boundaries,
       "service": service.stats,
       "retirements": int(port.abi.status().retire_records),
@@ -191,8 +259,9 @@ if __name__ == "__main__":
   parser = argparse.ArgumentParser(description=__doc__)
   for key in ("package", "library", "target", "out"):
     parser.add_argument(f"--{key}", type=Path, required=True)
+  parser.add_argument("--operations", action="store_true")
   args = parser.parse_args()
-  result = replay(args.package, args.library, args.target)
+  result = replay(args.package, args.library, args.target, operations=args.operations)
   with args.out.open("x") as stream:
     json.dump(result, stream, indent=2)
     stream.write("\n")

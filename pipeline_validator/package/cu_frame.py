@@ -19,19 +19,13 @@ from .binding_ir import (
   canonical,
   slot_program_id_map,
 )
-from .cu_policy_contract import TARGETS
+from .cu_policy_contract import TARGETS, policy_capacity
 from .cu_progress import audit_cu_progress, report_digest
 
 
 @lru_cache(maxsize=1)
 def _rules() -> dict:
   return yaml.safe_load((H / "protocol/w5_cu_package.contract.yaml").read_bytes())
-
-
-@lru_cache(maxsize=1)
-def _policy_capacity() -> int:
-  env = json.loads((H / "protocol/cu_setup_v1.json").read_bytes())["envelope"]
-  return env["max_bytes"] - env["header_bytes"]
 
 
 def target_fingerprint(config: dict) -> dict[str, Any]:
@@ -116,7 +110,7 @@ def validate_entry(entry: dict, path: str, base: dict, image: dict) -> None:
     end = r["offset"] + r["size_bytes"]
   if end > env["reserved_bytes"] or not isinstance(entry["setup_policy"], dict):
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
-  if len(canonical(entry["setup_policy"])) > _policy_capacity():
+  if len(canonical(entry["setup_policy"])) > policy_capacity():
     raise PackageError("CU_POLICY_CAPACITY", path + ".setup_policy", "cannot fit the T002 envelope")
 
 

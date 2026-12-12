@@ -35,4 +35,9 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHON
     "$py" hardware/coral_nexus/sim/cabi/in_container_cu_setup_verify.py --library "$1" --legacy-library "$2" \
       --targets-dir /repo/hardware/coral_nexus/configs --out /evidence
     "$py" hardware/coral_nexus/verification/contracts/cu_residency_replay.py --library "$1" --package "$3" \
-      --target /repo/hardware/coral_nexus/configs/cu_c2_n3.yaml --out /evidence/residency.json' -- "$cu" "$legacy" "$pkg"
+      --target /repo/hardware/coral_nexus/configs/cu_c2_n3.yaml --out /evidence/residency.json
+    for name in cu_c2_n2 cu_c2_n3 cu_c2_n3_rvv; do
+      "$py" hardware/coral_nexus/verification/contracts/cu_residency_replay.py --operations \
+        --library "$1" --package "$3" --target "/repo/hardware/coral_nexus/configs/$name.yaml" \
+        --out "/evidence/$name.operations.json"
+    done' -- "$cu" "$legacy" "$pkg"
