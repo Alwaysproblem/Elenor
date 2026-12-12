@@ -11,6 +11,7 @@ import hashlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from hardware.coral_nexus.verification.checkers.cu_closure import check_success
 from hardware.coral_nexus.verification.checkers.cu_edges_check import (
@@ -38,7 +39,13 @@ from hardware.coral_nexus.verification.checkers.cu_multi_program import (
   replay_instructions,
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
-from hardware.coral_nexus.verification.checkers.cu_pipeline_check import check_pipeline
+from hardware.coral_nexus.verification.checkers.cu_pipeline_check import (
+  _LINE,
+  _SIDE,
+  _numeric,
+  _words,
+  check_pipeline,
+)
 from pipeline_validator.package import PackageError
 from pipeline_validator.package.cu_operand import operand_stream
 
@@ -529,6 +536,7 @@ def _physical(
   drains: dict[tuple[int, ...], Parent] = {}
   instances = [_Instance() for _ in range(n)]
   returns: list[dict] = []
+  full_grant = None
   opens: dict[int, list[Chain]] = {}
   for phase in phases.values():
     for chain in phase.chains.values():
@@ -632,13 +640,33 @@ def _physical(
         fail("phase released with pending RS, staging or response entries")
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
+    if n == 4 and len(leased) == n and full_grant is None:
+      # Only after *all* simultaneous physical rows matched the live grants.
+      full_grant = {
+        "edge": edge,
+        "instances": [
+          {
+            "instance": rows[j]["instance"],
+            "ctx_slot": rows[j]["owner"]["ctx_slot"],
+            "logical_slot": rows[j]["logical_slot"],
+            "phase_generation": rows[j]["phase_generation"],
+            "line": j + 2,  # one-based edges.jsonl, including the header
+          }
+          for j in range(index * n, (index + 1) * n)
+        ],
+      }
     if (commit_mask or flag_mask) and (witness := _simultaneous_return(edge, commit_mask, flag_mask)):
       returns.append(witness)
   if drains or any(not p.released or p.next_parent != len(p.parents) for p in phases.values()):
     _missing("missing E2, drain retirement or phase release")
   for phase in phases.values():
     _release_fence(phase.released, phase.stop_retired, phase.chains)
-  return {"accepted_parents": len(tags), "simultaneous_returns": returns}
+  report: dict = {"accepted_parents": len(tags), "simultaneous_returns": returns}
+  if n == 4:
+    if len(phases) == 2 and full_grant is None:
+      _missing("no single edge with two simultaneous two-instance grants")
+    report["quad"] = {"full_grant": full_grant}
+  return report
 
 
 def _release_fence(released: int, stop: int, chains: dict[int, Chain]) -> None:
@@ -724,22 +752,158 @@ def _intersection(chains: list[Chain], n: int) -> list[dict]:
   hits = sorted(chains[0].macs.keys() & chains[1].macs.keys())
   if not hits:
     _missing("no same-DUT-edge useful MAC intersection")
+  return [_mac_witness(edge, chains) for edge in hits]
+
+
+def _mac_witness(edge: int, chains: list[Chain]) -> dict:
+  return {
+    "edge": edge,
+    "instances": [
+      {
+        "instance": c.binding.instance,
+        "ctx_slot": c.binding.grant.context.ctx_slot,
+        "phase_generation": c.binding.grant.phase_generation,
+        "logical_chain": c.binding.chain,
+        "valid_lanes": c.macs[edge],
+      }
+      for c in chains
+      if edge in c.macs
+    ],
+  }
+
+
+def _quad_intersection(rows: list[dict], chains: list[Chain], quad: dict) -> list[dict]:
+  """Two per-Task intersections, then the intersection of their *unions*."""
+  groups: dict[int, list[Chain]] = {}
+  for chain in chains:
+    groups.setdefault(chain.binding.grant.context.ctx_slot, []).append(chain)
+  if (
+    len({c.binding.instance for c in chains}) != len(chains)
+    or len({c.binding.grant.task_key for c in chains}) != len(groups)
+  ):
+    fail("quad chains require private physical instances and distinct Tasks")
+  by_context = {}
+  work = {}
+  for ctx, pair in groups.items():
+    if len(pair) != 2 or pair[0].binding.grant != pair[1].binding.grant:
+      fail("expected two chains on one Task grant")
+    left, right = (c.macs.keys() for c in pair)
+    by_context[ctx] = sorted(left & right)
+    if not by_context[ctx]:
+      _missing(f"no same-Task useful MAC intersection for ctx{ctx}")
+    work[ctx] = left | right
+  dual = len(groups) == 2
+  hits = sorted(work[0] & work[1]) if dual else next(iter(by_context.values()))
+  if not hits:
+    _missing("no cross-Task useful MAC intersection")
+  shared = []
+  all_four = []
+  for edge in hits:
+    witness = _mac_witness(edge, chains)
+    start = (edge - rows[0]["edge"]) * 4
+    lines = {rows[j]["instance"]: j + 2 for j in range(start, start + 4)}
+    for item in witness["instances"]:
+      item["line"] = lines[item["instance"]]
+    if len(witness["instances"]) == 4:
+      all_four.append(edge)  # raw lines are on this exact common_mac_edges witness
+    shared.append(witness)
+  quad.update(by_context=by_context, all_four=all_four)
+  return shared
+
+
+def _held_edges(rows: list[dict], instance: int, tag: int | None) -> list[int]:
+  """Edges on which a drain's own response (not a child) was withheld."""
   return [
-    {
-      "edge": edge,
-      "instances": [
-        {
-          "instance": c.binding.instance,
-          "ctx_slot": c.binding.grant.context.ctx_slot,
-          "phase_generation": c.binding.grant.phase_generation,
-          "logical_chain": c.binding.chain,
-          "valid_lanes": c.macs[edge],
-        }
-        for c in chains
-      ],
-    }
-    for edge in hits
+    row["edge"]
+    for row in rows
+    if row["instance"] == instance
+    for item in row["pipeline"]
+    if item["stage"] == "drain_hold" and item["tag"] == tag and not item["child"]
   ]
+
+
+def _peer_progress(rows: list[dict], held: list[int], ctx: int) -> dict | None:
+  """First compute, D or return-queue activity of another owner between the held edges."""
+  base = rows[0]["edge"]
+  for j in range((held[0] - base) * 4, (held[-1] + 1 - base) * 4):
+    row = rows[j]
+    if not row["owner"] or row["owner"]["ctx_slot"] == ctx:
+      continue
+    stage = "compute" if row["compute"] else "D" if row["D"] else None
+    if not stage:
+      stage = next(
+        (e["stage"] for e in row["pipeline"] if e["stage"] in ("vmert", "drain", "writeback")), None
+      )
+    if stage:
+      return {
+        "edge": row["edge"],
+        "ctx_slot": row["owner"]["ctx_slot"],
+        "instance": row["instance"],
+        "stage": stage,
+        "line": j + 2,
+      }
+  return None
+
+
+def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict) -> dict:
+  """The first E2 drain of either chain selects the owner, not a preassigned instance."""
+  from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
+
+  if phases.keys() != {0, 1} or set(inject) != {"kind", "ctx", "action", "operand", "hold"}:
+    fail("invalid quad drain exercise")
+  firsts = {
+    owner: min(
+      ((slot, p) for slot, ch in ph.chains.items() for p in ch.parents if p.matrix.step == "drain"),
+      key=lambda item: item[1].accepted,
+    )
+    for owner, ph in phases.items()
+  }
+  ctx = min(firsts, key=lambda owner: firsts[owner][1].accepted)
+  peer = next(owner for owner in firsts if owner != ctx)
+  slot, parent = firsts[ctx]
+  other = firsts[peer][1]
+  binding = parent.matrix.binding
+  if (
+    other.accepted == parent.accepted
+    or binding.grant.context.ctx_slot != ctx
+    or inject["kind"] != "hold_drain"
+    or uint(inject, "ctx", 1) != ctx
+    or uint(inject, "action", 5) != phases[ctx].chains[slot].entry["action"]
+    or uint(inject, "operand", 32) != parent.matrix.op_seq
+    or uint(inject, "hold", 32) != QUAD_DRAIN_HOLD
+  ):
+    fail("drain hold differs from the first accepted VTMV or scheduled duration")
+  # The one-shot stimulus must not have reached the peer's own first drain.
+  if _held_edges(rows, other.matrix.binding.instance, other.tag):
+    fail("peer drain held by the single-owner stimulus")
+  # _Instance has already checked the continuous valid, ROB key, ordered
+  # child, four staged words, actual return and eventual writeback.
+  base = rows[0]["edge"]
+  held, accepted = [], None
+  for j in range((parent.accepted - base) * 4, (parent.delivered - base) * 4):
+    row = rows[j]
+    if row["instance"] != binding.instance:
+      continue
+    for item in row["pipeline"]:
+      if item["stage"] in ("drain_hold", "drain") and item["tag"] == parent.tag and not item["child"]:
+        if item["stage"] == "drain":
+          accepted = row["edge"]
+        else:
+          held.append(row["edge"])
+  if len(held) != inject["hold"] or accepted != held[0] + len(held):
+    fail("first drain child not continuously held through the scheduled release")
+  progress = _peer_progress(rows, held, ctx)
+  if progress is None:
+    _missing("no independent peer progress during the held drain")
+  return {
+    **inject,
+    "instance": binding.instance,
+    "tag": parent.tag,
+    "first": held[0],
+    "last": held[-1],
+    "accepted": accepted,
+    "peer_progress": progress,
+  }
 
 
 def _drain_fence(
@@ -837,6 +1001,73 @@ def _drain_digest(chains: dict[int, Chain]) -> str:
   return digest.hexdigest()
 
 
+def _quad_numeric(
+  common: list[dict], phase: Phase, case: Any, vectors: list[dict], report: dict, base: int
+) -> list[dict]:
+  """Original RVV path: tie each TK2 input to its retired VLE and W4 response.
+
+  Unlike the T009 stream there is no operand RAM fill. Reuse its C047
+  comparisons of every raw FP32 D word, TK2 flag delta and pre-ReLU stripe.
+  """
+  reads = [r for r in vectors if not r["write"]]
+  pre = [r for r in reads if r["accepted"] <= phase.released]
+  by_seq = {r["op_seq"]: r for r in pre}
+  inputs = 2 * len(phase.chains) * (_SIDE // _LINE.size)
+  stripes_per_chain = 32  # 16 x 16 FP32 words, eight per vector
+  stripes_expected = stripes_per_chain * len(phase.chains)
+  if (
+    len(pre) != inputs
+    or len(by_seq) != len(pre)
+    or by_seq.keys() != phase.loads.keys()
+    or len(reads) != inputs + 1 + stripes_expected
+  ):
+    fail("quad requires distinct TK2 input producers and complete postprocessing")
+  first = common[0]["edge"]
+  for read in reads:
+    response = common[read["closed"] - first]["vector"]
+    if read["subop"] or read["length"] != _LINE.size or uint(response, "mask", 32) != 0xFFFFFFFF:
+      fail("incomplete quad vector response")
+  post = [common[r["closed"] - first]["vector"] for r in reads if r["accepted"] > phase.released]
+  _words(post[0], "data", (0,) * 8)
+  stripes = post[1:]
+  if any(
+    r["op_seq"] != s["read"]["op_seq"] for r, s in zip(stripes, report["postprocessing"], strict=True)
+  ):
+    fail("quad ReLU did not read the ordered C stripes")
+  moves = {m["name"]: m for m in report["moves"] if m["inbound"]}
+  numeric = []
+  for i, chain in phase.chains.items():
+    macs = [p for p in chain.parents if p.matrix.step == "mac"]
+    payload = []
+    for side, name in enumerate(("A", "B")):
+      start = i * _SIDE
+      data = case.inputs[name][start : start + _SIDE]
+      payload.append(data)
+      for row in range(32):
+        seq = macs[row // 2].sources[2 * side + row % 2]
+        read = by_seq.pop(seq)
+        offset = row * _LINE.size
+        if (
+          read["address"] != base + moves[name]["frame_offset"] + start + offset
+          or read["closed"] > phase.loads[seq]
+        ):
+          fail("quad operand differs from the retired TK2 producer or K row")
+        _words(common[read["closed"] - first]["vector"], "data", _LINE.unpack_from(data, offset))
+    y = case.outputs["Y"][512 * i : 512 * (i + 1)]
+    numeric.append(_numeric(case, chain, macs, tuple(payload), y, stripes))
+    rvv = 0
+    for p in chain.parents:
+      if p.matrix.step == "mac" and phase.retired_flags.pop(p.matrix.op_seq, 0) != p.flags:
+        fail("retired VME flags differ from physical TK2 parent")
+      if p.narrow_seq is not None:
+        rvv |= phase.retired_flags.pop(p.narrow_seq, 0)
+    if rvv != case.chain_rvv_flags[i]:
+      fail("retired RVV flags differ from own chain narrowing")
+  if by_seq or phase.retired_flags:
+    fail("unconsumed quad input or unattributed retirement flags")
+  return numeric
+
+
 def check_multi(
   rows: list[dict],
   window: dict,
@@ -854,12 +1085,13 @@ def check_multi(
   try:
     first = uint(window, "first_edge", 32)
     last = uint(window["status"]["0"], "posedge_count", 32)
-    if instances not in (2, 3) or (instances == 3 and len(cases) != 1):
-      fail("unsupported T007 physical configuration or owner count")
+    quad = instances == 4
+    if instances not in (2, 3, 4) or (instances == 3 and len(cases) != 1):
+      fail("unsupported multi-instance physical configuration or owner count")
     stream = any(operand_stream(kernels[c]["setup_policy"]) for c in cases)
     if stream and (instances != 3 or set(cases) != {0}):
       fail("the operand stream witness requires N3 and only Context zero")
-    if not stream and injection:
+    if not stream and not quad and injection:
       fail("unscheduled injection on a multi-instance workload")
     common = _window(rows, first, last, instances)
     work = {ctx: case.pairs for ctx, case in cases.items()}
@@ -880,7 +1112,7 @@ def check_multi(
       uint(snapshot, "vme", 5)
       uint(snapshot, "rvv", 5)
     if (
-      instances == 2
+      instances in (2, 4)
       and len(cases) == 2
       and (cases[0].inputs == cases[1].inputs or cases[0].outputs == cases[1].outputs)
     ):
@@ -897,7 +1129,8 @@ def check_multi(
         "rvv": case.rvv_flags,
       } not in flags:
         fail("flag snapshot differs from admitted owner or independent oracle")
-      if case.blocks != (3 if stream else instances - 1) or sum(case.chain_pairs) != case.pairs:
+      expected_blocks = 3 if stream else programs[ctx].target["capabilities"]["task_limit"]
+      if case.blocks != expected_blocks or sum(case.chain_pairs) != case.pairs:
         fail("wrong reference chain count or operand extent")
       subset: dict = {
         key: [a for a in facts[key] if a["owner"]["ctx_slot"] == ctx]
@@ -927,9 +1160,13 @@ def check_multi(
         "signals": subset["phases"],
         "requests": _pair_requests(moves, task, case.outputs, requests),
       }
-    replay_instructions(retirements, phases, programs, kernels, progress, first, last)
+    identity = replay_instructions(retirements, phases, programs, kernels, progress, first, last)
     counts = Counts()
     report = _physical(rows, common, phases, instances, counts)
+    if quad:
+      report["quad"]["retirement_identity_sha256"] = identity
+      if injection is not None:
+        report["quad"]["hold"] = _quad_hold(rows, phases, injection)
     for ctx, phase in phases.items():
       case = cases[ctx]
       task_report = reports[ctx]
@@ -948,6 +1185,8 @@ def check_multi(
       task_report.update(
         _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes)
       )
+      if quad:
+        task_report["numeric"] = _quad_numeric(common, phase, case, vectors, task_report, base)
       if stream:
         report["pipeline"] = check_pipeline(
           rows,
@@ -962,7 +1201,10 @@ def check_multi(
           counts,
         )
     chains = [c for p in phases.values() for c in p.chains.values()]
-    shared = [] if stream else _intersection(chains, instances)
+    if quad:
+      shared = _quad_intersection(rows, chains, report["quad"])
+    else:
+      shared = [] if stream else _intersection(chains, instances)
     closure = check_success(common, phases, window["admissions"], facts["actions"], progress)
     return {
       **report,

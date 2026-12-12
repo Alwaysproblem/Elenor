@@ -1,4 +1,4 @@
-"""T010: replay a *partial* CU instruction window, not a truncated success verdict.
+"""Replay a *partial* CU instruction window, not a truncated success verdict.
 
 The normal run fixes W1, wire service and retirement. The passive P1 stream
 must independently explain every reservation, accepted E2 and publication.
@@ -21,6 +21,7 @@ from hardware.coral_nexus.verification.checkers.cu_closure import (
   _LEDGER,
   _LIVE,
   _MFE,
+  _PHYSICAL,
   _VEC,
   _chain_fences,
   _context,
@@ -59,6 +60,7 @@ from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_servic
 from hardware.coral_nexus.verification.checkers.cu_pipeline_check import _FIELDS, _LINE, _words
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, CnAbiError
+from pipeline_validator.cosim.cu_budget import CuCapacity
 from pipeline_validator.cosim.cu_schedule import global_name
 from pipeline_validator.cosim.reset_phase import DRAIN_EVIDENCE_FULL_MASK
 from pipeline_validator.cosim.rtl_backend import beat_payload_bytes
@@ -1084,7 +1086,11 @@ def _physical(
       fail(f"{kind}: duplicate, foreign or unaccepted parent")
     unsettled[ctx].remove(tag)
     delta[ctx] += 1
-    dispositions.append({"tag": tag, "ctx": ctx, "edge": edge, "kind": kind})
+    disposition = {"tag": tag, "ctx": ctx, "edge": edge, "kind": kind}
+    if n == 4:
+      parent = tags[tag]
+      disposition.update(instance=parent.matrix.binding.instance, accepted=parent.accepted)
+    dispositions.append(disposition)
 
   for index, tile in enumerate(common):
     edge = tile["edge"]
@@ -1249,6 +1255,8 @@ def _physical(
         fail("physical release with old responses outstanding")
     if uint(tile, "commit_mask", n) != commit or uint(tile, "flag_mask", 4 * n) != flags:
       fail("commit or flag projection differs from physical lanes")
+  if n == 4 and any(pipe.awaiting_vmert or pipe.vmert for pipe in pipes):
+    fail("quad cancellation lost an expected VMERT or a queued serializer return")
   if any(unsettled) or any(delta) or any(mfe) or len(dispositions) != len(tags):
     _missing("terminal window ended with unclosed transactions")
   for op in _PARENTS:
@@ -1268,6 +1276,105 @@ def _physical(
   return counts.values
 
 
+def _quad_cancel(
+  c: _Capture, common: list[dict], trace: _Trace, frames: dict, reports: dict, chains: dict, anchor: int
+) -> dict:
+  """Join the first wire cancellation to four *simultaneously* live AM leases."""
+  target = uint(c.case["inject"], "ctx", 1)
+  cancels = frames["CANCEL_TASK"]
+  stats = c.services["admission_stats"]
+  if (
+    c.case["case"] != f"Q4-{target}"
+    or c.case["inject"]["trigger"] != "dual_mac"
+    or c.identity["scenario"]["pins"] != [0, 1]
+    or len(cancels) != len(reports)
+    or uint(stats, "tickets_cancelled") != len(reports)
+    or uint(stats, "tickets_faulted")
+    or uint(stats, "tickets_compensated")
+  ):
+    fail("missing pinned dual cancellation or wrong W1 cancellation accounting")
+  first, peer = cancels
+  # Group cancels the peer in response to the targeted Task's failed
+  # completion. Neither the second cancellation nor its timing is injected.
+  if peer.edge <= reports[target]["task_completion"] or any(
+    not f.edge <= reports[ctx]["abort"] <= trace.freeze[ctx]
+    for f in cancels
+    for ctx in (f.fields["ctx_slot"],)
+  ):
+    fail("cancellation did not follow owner-local Group fail-stop")
+  issued = c.services["cancel"]["issued_cycle"]
+  if any((b["edge"] <= anchor) != (b["cycle"] <= issued) for b in c.services["link"]):
+    fail("cancel issue cycle contradicts the retirement trigger")
+
+  policy = c.kernel["setup_policy"]
+  budget = CuCapacity.for_target(bytes.fromhex(policy["target_sha256"]))
+  n = c.identity["scenario"]["instances"]
+  capacity = c.services["capacity"]
+  full = capacity["admitted"][-1]
+  if (
+    budget.pair_capacity != n
+    or full["used_pairs"] != n
+    or full["used_terminals"] != budget.terminal_capacity
+    or any(
+      live["terminal_capacity"] != budget.terminal_capacity or live["task_limit"] != budget.task_limit
+      for live in (*capacity["admitted"], capacity["closed"])
+    )
+    or any(
+      h["pairs"] != budget.task_limit
+      or (h["terminal_records"], h["am_payload_bytes"]) != budget.charges(h["pairs"])
+      for live in capacity["admitted"]
+      for h in live["holders"]
+    )
+  ):
+    fail("incomplete quad W1 reservation or misattributed terminal credit")
+  for edge, item in trace.bus["isolate"]:
+    ctx = item["ctx_slot"]
+    prev = common[edge - trace.first - 1]
+    # The tracker itself still owes this parent on the isolation edge.
+    # Check physical busy separately, on this owner's actual routes only.
+    if (
+      edge <= trace.freeze[ctx]
+      or trace.state(ctx, edge - 1)["busy"] & (_PHYSICAL & ~_ENGINE)
+      or any(prev["busy_mask"] & m for m in reports[ctx]["phase"]["mapping"])
+    ):
+      fail("isolation before owner-local physical quiescence")
+
+  by_instance = {ch.binding.instance: ch for ch in chains.values()}
+  if (
+    len(chains) != n
+    or len(by_instance) != n
+    or sum(e["status"] == 2 for _, e in trace.bus["w6"]) != n
+  ):
+    fail("expected one failed chain per physical instance")
+  routes = []
+  start = (first.edge - trace.first) * n
+  for j in range(start, start + n):
+    row = c.rows[j]
+    ch = by_instance[row["instance"]]
+    b = ch.binding
+    ctx = b.grant.context.ctx_slot
+    if (
+      not ch.entry["accepted"] < anchor < first.edge <= trace.freeze[ctx] <= ch.ended
+      or not ch.macs
+      or min(ch.macs) > anchor
+      or ch.entry["terminal_state"] != "error"
+      or not row["bank_live"] & (1 << b.bank)
+    ):
+      fail("quad cancellation missed an active AM or its failure terminal")
+    routes.append(
+      {
+        "line": j + 2,  # One-based edges.jsonl line, including the stream header.
+        "instance": b.instance,
+        "ctx_slot": ctx,
+        "logical_slot": b.logical_slot,
+        "move_key": ch.entry["move_key"],
+        "bank": b.bank,
+        "first_mac": min(ch.macs),
+      }
+    )
+  return {"target_ctx": target, "cancel_edge": first.edge, "peer_cancel_edge": peer.edge, "routes": routes}
+
+
 def _grade(c: _Capture) -> dict:
   scenario, expected = c.identity["scenario"], c.case["expect"]["native"]
   injection = c.case["inject"]
@@ -1281,7 +1388,8 @@ def _grade(c: _Capture) -> dict:
   n = uint(scenario, "instances")
   tasks = {owner_key(a["owner"])[1]: a for a in events(c.window, "admissions")}
   if (
-    n not in (2, 3)
+    n not in (2, 3, 4)
+    or (n == 4) != c.case["case"].startswith("Q4-")
     or set(scenario["pins"]) != tasks.keys()
     or len(tasks) != expected["terminals"]
     or len(tasks) != len(c.window["admissions"])
@@ -1297,7 +1405,7 @@ def _grade(c: _Capture) -> dict:
     or set(c.window["status"]) != {"0"}
     or any(t["owner"]["tile_id"] != 0 for t in tasks.values())
   ):
-    fail("unapproved U4 schedule, admission, stimulus or workload")
+    fail("unapproved W6 schedule, admission, stimulus or workload")
   common = _window(c.rows, first, last, n)
   trace = _Trace(common, tasks)
   frames = _wire(c, first, last)
@@ -1430,7 +1538,7 @@ def _grade(c: _Capture) -> dict:
     and not counts.get("l_fires"))
   ):
     fail("stimulus missed its required live chain, PE, load or drain witness")
-  return {
+  result = {
     "case": c.case["case"],
     "instances": n,
     "trigger": trigger,
@@ -1457,3 +1565,6 @@ def _grade(c: _Capture) -> dict:
       "terminal_acks": len(frames["TERMINAL_ACK"]),
     },
   }
+  if n == 4:
+    result["quad"] = _quad_cancel(c, common, trace, frames, reports, chains, anchor)
+  return result

@@ -24,6 +24,7 @@ from pipeline_validator.compiled_program import (
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.cu_abi import CuOperationCommit
 from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
+from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.cu_plan import check_bindings
 from pipeline_validator.cosim.program_prepare import (
   cu_staging_commit,
@@ -292,12 +293,34 @@ def test_affine_repeated_l2_destination_rejects_linked_elf_before_publication(tm
 def operation_packages(tmp_path_factory: pytest.TempPathFactory) -> dict[int, tuple[Path, Path]]:
   root = tmp_path_factory.mktemp("cu-operations")
   result = {}
-  for n, name in ((2, "cu_pair_task"), (3, "cu_dual_chain")):
+  for n, name in ((2, "cu_pair_task"), (3, "cu_dual_chain"), (4, "cu_quad")):
     target = H / f"configs/cu_c2_n{n}.yaml"
     proc = build(name, target, root / name)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     result[n] = root / name, target
   return result
+
+
+@pytest.mark.parametrize("assembly", ["../cu_dual_chain", "cu_quad.S", 4])
+def test_schedule_requires_a_local_assembly_stem(tmp_path, monkeypatch, assembly):
+  monkeypatch.syspath_prepend(str(H / "scripts/lib"))
+  import cu_kernel_build as builder
+
+  binding = yaml.safe_load((H / "kernels/bindings/cu_quad.yaml").read_bytes())
+  target = yaml.safe_load((H / "configs/cu_c2_n4.yaml").read_bytes())
+  with pytest.raises(builder.BuildError) as error:
+    builder.build(binding | {"assembly": assembly}, target, tmp_path / "quad")
+  assert error.value.code == "CU_BINDING"
+
+
+@pytest.mark.parametrize(("origin", "device"), [(3, 4), (4, 3)])
+def test_shared_dual_chain_frame_does_not_authorize_cross_target_load(operation_packages, origin, device):
+  root, _ = operation_packages[origin]
+  _, config = operation_packages[device]
+  with pytest.raises(PackageError, match="TARGET"):
+    release(root, config)
+  with pytest.raises(CosimInputError, match="TARGET_MISMATCH"):
+    compile_cu(root, "A", config, yaml.safe_load(config.read_bytes()), 0, pins=(0,))
 
 
 def test_operation_projection_binds_both_placements_and_actual_parent_sites(operation_packages):
@@ -323,7 +346,7 @@ def test_operation_projection_binds_both_placements_and_actual_parent_sites(oper
         project_exec_n1(pkg, target=target, program_epoch=91)
       data = projection.table_bytes
       frame, low, high, demand, bindings, actions, count = struct.unpack_from("<7Q", data)
-      assert (frame, low, high, demand) == (entry["frame_envelope"]["reserved_bytes"], 0, 0, n - 1)
+      assert (frame, low, high, demand) == (entry["frame_envelope"]["reserved_bytes"], 0, 0, min(2, n - 1))
       assert projection.task_pairs == demand
       assert (bindings, actions, count) == (3, len(policy["actions"]), 3 * demand)
       first = 8 * (7 + bindings * 3 + actions * 14)

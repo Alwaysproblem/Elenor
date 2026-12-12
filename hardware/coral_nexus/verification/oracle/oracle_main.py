@@ -1847,7 +1847,9 @@ def main() -> int:
   w5rec.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   cu = sub.add_parser("cu", help="verify or regenerate the independent CU oracle pins")
   cu.add_argument("--scenario")
-  cu.add_argument("--tasks", action="store_true", help="use independent multi-instance Task/chain pins")
+  corpus = cu.add_mutually_exclusive_group()
+  corpus.add_argument("--tasks", action="store_true", help="use independent multi-instance Task/chain pins")
+  corpus.add_argument("--quad", action="store_true", help="use the N=4 two-Task, four-chain pins")
   cu.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   chk.add_argument("--t-id", required=True)
   chk.add_argument("--run-dir", required=True)
@@ -1875,9 +1877,10 @@ def main() -> int:
     import cu_scenarios
 
     try:
-      default = "cu_multi_oracle.yaml" if args.tasks else "cu_oracle.yaml"
+      suffix = "_quad" if args.quad else "_multi" if args.tasks else ""
+      default = f"cu{suffix}_oracle.yaml"
       path = Path(args.scenario) if args.scenario is not None else H / "verification/scenarios" / default
-      report = cu_scenarios.scenario_report(path, write=args.write, tasks=args.tasks)
+      report = cu_scenarios.scenario_report(path, write=args.write, tasks=args.tasks, quad=args.quad)
     except (OSError, ValueError) as exc:
       parser.error(str(exc))
     print(canonical_json(report), end="")

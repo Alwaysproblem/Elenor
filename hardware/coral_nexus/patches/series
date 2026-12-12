@@ -47,3 +47,4 @@ coralnpu:w3/0801-cu-operand-transport.patch
 coralnpu:w4/0901-cu-lsu-quiet.patch
 coralnpu:w3/0901-cu-physical-quiet.patch
 coralnpu:w2/0901-cu-cancel-isolation.patch
+coralnpu:w3/1001-cu-drain-backpressure.patch

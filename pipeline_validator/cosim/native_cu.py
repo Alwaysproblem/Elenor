@@ -25,7 +25,7 @@ from . import abi
 from .cu_capture import N1_LIMITS, admission_record, capture_inputs, file_sha256, save_window, start_passive
 from .cu_exec_abi import CuExecError, CuExecSession, verify_exec_receipt
 from .cu_execution import CuProgram, compile_cu
-from .cu_plan import MODE_PINS, check_bindings, resolve_plan
+from .cu_plan import MODE_PINS, QUAD_DRAIN_HOLD, check_bindings, resolve_plan
 from .cu_schedule import global_name
 from .cu_tasks import check_reservation, check_task_events, private_storage, task_flags, task_inputs
 from .cu_terminals import TerminalJournal, load_case, resolve_case, stimulus
@@ -234,6 +234,10 @@ def _run(
       start_passive(port.abi, directory, normal, identity, limits)
     if reject or kind == "overlap":
       _exercise(port, inject["stimulus"], inject["action"], inject["operand"], inject.get("hold", 0))
+    elif kind == "hold_drain":
+      # The same verification input can stall consumption of a matching MAC
+      # or drain. Only E2 chooses the owner, never the host or the instance ID.
+      _exercise(port, "hold_consume", inject["action"], inject["operand"], inject["hold"])
     elif inject.get("trigger") == "stale_a2":
       _exercise(port, "stale_generation", inject["action"], 0, 0)
     group, prepared, cycle = program.launch(port, store, inputs, budget)
@@ -411,7 +415,7 @@ def _run(
     }
     if port.terminal is not None:
       report.update(port.terminal.services(group, port, window))
-    if stream or port.terminal is not None:
+    if stream or port.terminal is not None or instances == 4:
       report["retirement_identity_sha256"] = _retirement_identity(window.retirements)
     if multi:
       released = group.admission.stats["program_references_released"]
@@ -591,6 +595,62 @@ def _check_pipeline_replay(base: dict, run: dict) -> None:
       fail("held final C0 MAC did not delay PE acceptance and group release")
 
 
+def _quad_hold(base: dict) -> dict:
+  # The first drain E2 wins the one-shot stimulus. Derive the dynamic sequence
+  # from the cold run, not the ELF address or a fixed physical allocation.
+  drains = [
+    (parent["e2"], ctx, chain["entry"]["action"], parent["op_seq"])
+    for ctx, task in base["witnesses"]["tasks"].items()
+    for chain in task["chains"]
+    for parent in chain["parents"]
+    if parent["step"] == "drain"
+  ]
+  edge, ctx, action, seq = min(drains)
+  if sum(first == edge for first, *_ in drains) != 1:
+    raise CosimInputError("quad drain hold is ambiguous: two first drains were accepted together")
+  return {"kind": "hold_drain", "ctx": ctx, "action": action, "operand": seq, "hold": QUAD_DRAIN_HOLD}
+
+
+def _compare_quad(base: dict, control: dict, name: str) -> None:
+  def grants(result: dict) -> list[int]:
+    tasks = result["witnesses"]["tasks"]
+    return sorted(tasks, key=lambda c: tasks[c]["phase"]["accepted"])
+
+  def flags(result: dict) -> dict:
+    return {row["ctx_slot"]: row for row in result["flags"]}
+
+  if (
+    control["outputs"] != base["outputs"]
+    or control["retirements"] != base["retirements"]
+    or flags(control) != flags(base)
+  ):
+    fail("quad perturbation changed the workload, output or architectural flags")
+  if name == "hold":
+    inject = control["inject"]
+
+    def delivered(result: dict) -> int:
+      task = next(t for c, t in result["witnesses"]["tasks"].items() if int(c) == inject["ctx"])
+      return next(
+        p["delivered"]
+        for chain in task["chains"]
+        for p in chain["parents"]
+        if p["step"] == "drain" and p["op_seq"] == inject["operand"]
+      )
+
+    # A stimulus that left timing alone proves nothing about backpressure.
+    if delivered(control) <= delivered(base):
+      fail("the held drain was not delayed relative to the baseline")
+  elif name == "reversed":
+    if grants(control) != grants(base)[::-1]:
+      fail("reversing the dispatch did not reverse the actual phase grants")
+    for c, task in base["witnesses"]["tasks"].items():
+      other = control["witnesses"]["tasks"][c]
+      if set(task["phase"]["mapping"]) == set(other["phase"]["mapping"]):
+        fail("a fixed Context partition survived reversal of the phase grants")
+  else:
+    fail(f"quad perturbation without a dedicated comparison: {name}")
+
+
 @dataclass(frozen=True)
 class _Launch:
   program: CuProgram
@@ -644,14 +704,16 @@ class _Schedule:
     if self.instances > 1:
       from cu_scenarios import load_task_case
 
-      self.references = {c: load_task_case(self.oracle_path, doc["case"], c) for c in scheduled}
+      self.references = {
+        c: load_task_case(self.oracle_path, doc["case"], c, quad=self.instances == 4) for c in scheduled
+      }
     else:
       from cu_scenarios import load_case as load_n1
 
       self.references = dict.fromkeys(scheduled, load_n1(self.oracle_path, doc["case"]))
 
-  def compile(self, mode: str) -> _Launch:
-    pins = MODE_PINS[mode]
+  def compile(self, mode: str, *, reverse: bool = False) -> _Launch:
+    pins = MODE_PINS[mode][::-1] if reverse else MODE_PINS[mode]
     if self.instances > 1:
       # Deliberately share the linked image, including PCs, across all pins.
       # Neither PC nor program identity can substitute for the Task key.
@@ -670,6 +732,17 @@ class _Schedule:
       raise CosimInputError("progress report differs from the Loader-verified ELF audit")
     return _Launch(program, cases, kernel, inputs, progress)
 
+  def variants(self, mode: str, results: dict):
+    launch = self.compile(mode)
+    if self.w6 is not None:
+      yield self.w6["case"], stimulus(self.w6, launch.kernel), launch
+      return
+    for name, inject in _stimuli(self.doc, launch.kernel, mode):
+      yield name, inject, launch
+    if self.instances == 4 and mode == "dual":
+      yield "hold", _quad_hold(results["dual/base"]), launch
+      yield "reversed", {}, self.compile(mode, reverse=True)
+
   def identity(self, mode: str, launch: _Launch, inject: dict) -> dict:
     program = launch.program
     schedule: dict[str, Any] = {
@@ -686,7 +759,7 @@ class _Schedule:
         schedule_sha256=program.program.source_hash,
         package_hash=program.image.package_hash,
         instances=self.instances,
-        pins=list(MODE_PINS[mode]),
+        pins=list(launch.cases),
         bindings={
           name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
           for name, b in program.bindings.items()
@@ -723,12 +796,10 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
   results: dict[str, dict] = {}
   try:
     for mode in schedule.modes:
-      pins = MODE_PINS[mode]
-      launch = schedule.compile(mode)
-      program, cases, kernel = launch.program, launch.cases, launch.kernel
-      stream = operand_stream(kernel["setup_policy"])
-      stimuli = [(w6["case"], stimulus(w6, kernel))] if w6 is not None else _stimuli(doc, kernel, mode)
-      for name, inject in stimuli:
+      for name, inject, launch in schedule.variants(mode, results):
+        program, cases, kernel = launch.program, launch.cases, launch.kernel
+        pins = tuple(cases)
+        stream = operand_stream(kernel["setup_policy"])
         key = f"{mode}/{name}"
         dest = out / key
         if inject.get("kind") == "overlap":
@@ -774,7 +845,7 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
               retirements=dest / "passive/retirements.jsonl",
               injection=inject | {"delays": actual["delays"], "withheld": actual["withheld"]}
               if stream
-              else None,
+              else inject or None,
             )
           else:
             witnesses = _grade_n1(rows, window, cases, kernel, actual, launch.progress, inject)
@@ -789,21 +860,23 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           "flags": window["flags"],
           "edges_sha256": file_sha256(dest / "passive/edges.jsonl"),
         }
-        if stream or w6 is not None:
+        if stream or w6 is not None or instances == 4:
           results[key].update(
             inject=inject,
             admissions=window["admissions"],
             retirement_identity_sha256=actual["retirement_identity_sha256"],
           )
-          if inject and w6 is None:
+          if stream and inject and w6 is None:
             _check_pipeline_replay(results[f"{mode}/base"], results[key])
+          if instances == 4 and w6 is None and name != "base":
+            _compare_quad(results[f"{mode}/base"], results[key], name)
         if multi:
           results[key]["evidence_sha256"] = {
             str(Path(run) / name): file_sha256(dest / run / name)
             for run in ("normal", "passive")
             for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
           }
-        if w6 is not None:
+        if w6 is not None or instances == 4:
           request = "passive/request.json"
           results[key]["evidence_sha256"][request] = file_sha256(dest / request)
         _write_json(dest / "report.json", results[key])

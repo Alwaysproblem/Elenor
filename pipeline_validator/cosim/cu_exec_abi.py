@@ -1,7 +1,7 @@
 """Host records for the dedicated CU execution providers, never bare bp_begin.
 
 The LP64 carrier is shared. Projection selection is explicit: N1 uses its
-original v1 contract, while N2 and N3 require the R3-bound v2 projection.
+original v1 contract, N2 and N3 use v2 at R3, and N4 binds that same layout to R4.
 
 - ``verify_exec_receipt`` re-hashes the ACTUAL library file and checks it
   against the same-source build receipt (``build_meta.json`` +
@@ -44,7 +44,7 @@ FREEZE_V2_JSON = H / "protocol/CU_PROTOCOL_FREEZE.v2.json"
 CU_TARGET_CFG = H / "configs/cu_c2_n1.yaml"
 MULTI_JSON = H / "protocol/cu_exec_multi.json"
 FREEZE_V3_JSON = H / "protocol/CU_PROTOCOL_FREEZE.v3.json"
-_EXEC_INSTANCES = {f"cu_c2_n{n}": n for n in (1, 2, 3)}
+_EXEC_INSTANCES = {f"cu_c2_n{n}": n for n in (1, 2, 3, 4)}
 
 EXEC_LIBRARY_CANDIDATES = (
   REPO / "out/coral_nexus/T004/exec-n1/libcn_cosim.so",
@@ -132,18 +132,28 @@ def _multi_digests(cfg: dict[str, Any], path: Path) -> dict[str, bytes]:
   seal = json.loads(FREEZE_V3_JSON.read_bytes())
   candidate = seal["candidate"]
   subject = hashlib.sha256((json.dumps(candidate, indent=2, sort_keys=True) + "\n").encode()).digest()
+  quad = _instances(cfg) == 4
   if (
     contract.get("schema") != "cn_cu_exec_multi/v2"
     or contract["host"]["setup_version"] != 2
     or contract["host"]["drive_version"] != 1
-    or cfg["name"] not in contract["targets"]
+    or (not quad and cfg["name"] not in contract["targets"])
     or seal.get("schema") != "cn_cu_g1_freeze/v1"
     or candidate.get("review_revision") != 3
     or subject.hex() != seal.get("candidate_sha256")
     or subject.hex() != contract.get("t002_candidate_sha256")
   ):
     raise CuExecError("EXEC_T002_PREDECESSOR", "requires the exact T002 r3 operation contract")
-  for member in (path, H / "protocol/cu_operation_v2.yaml", H / "protocol/w3_vme_mode_tables_v1.json"):
+  if quad:
+    from ..package.binding_ir import PackageError
+    from ..package.cu_frame import quad_execution
+
+    try:
+      raw, subject = quad_execution()
+    except (PackageError, OSError, ValueError) as exc:
+      raise CuExecError("EXEC_T002_PREDECESSOR", str(exc)) from exc
+  inherited = (H / "protocol/cu_operation_v2.yaml", H / "protocol/w3_vme_mode_tables_v1.json")
+  for member in inherited if quad else (*inherited, path):
     expected = candidate["members"].get(member.relative_to(REPO).as_posix())
     if hashlib.sha256(member.read_bytes()).hexdigest() != expected:
       raise CuExecError("EXEC_T002_MEMBER", str(member))
@@ -226,7 +236,7 @@ def verify_exec_receipt(library: Path | str, *, target: dict[str, Any] | None = 
     or meta.get("target") != f"cu_c2_n{instances}"
     or meta.get("context_count") != 2
     or meta.get("constraints_sha256") != expect["target"].hex()
-    or any(meta.get(f"cu_exec_n{n}") for n in (1, 2, 3) if n != instances)
+    or any(meta.get(f"cu_exec_n{n}") for n in _EXEC_INSTANCES.values() if n != instances)
     or "mutation" in meta
   ):
     raise CuExecError("RECEIPT_TARGET", str(meta.get("bazel_target")))

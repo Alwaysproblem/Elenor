@@ -45,6 +45,15 @@ def _generate(n: int, target: Path, modes: Path = MODES, contract: Path = MULTI_
     H / "protocol/cu_operation_v2.yaml",
     modes,
     H / "sim/cabi/cu_provider_caps_c2.json",
+    *(
+      (
+        H / "protocol/cu_exec_quad.json",
+        H / "protocol/CU_PROTOCOL_FREEZE.v4.json",
+        H / "protocol/cu_quad_v1.json",
+      )
+      if n == 4
+      else ()
+    ),
   )
 
 
@@ -72,6 +81,17 @@ def test_rehashed_foreign_target_and_changed_modes_refused(tmp_path: Path) -> No
   changed.write_text(json.dumps(contract))
   with pytest.raises(ValueError, match="projection order"):
     _generate(3, _target(3), contract=changed)
+
+
+def test_quad_requires_its_own_seal_and_exact_inherited_projection(tmp_path: Path) -> None:
+  with pytest.raises(ValueError, match="member mismatch"):
+    _generate(4, _target(3))
+  changed = tmp_path / MULTI_JSON.name
+  changed.write_bytes(MULTI_JSON.read_bytes() + b" ")
+  with pytest.raises(ValueError, match="projection"):
+    _generate(4, _target(4), contract=changed)
+  three, four = (expected_exec_digests(target=yaml.safe_load(_target(n).read_bytes())) for n in (3, 4))
+  assert all(three[key] != four[key] for key in ("target", "contract", "t002"))
 
 
 def test_same_paths_do_not_authenticate_stale_source_bytes(tmp_path: Path) -> None:
@@ -114,7 +134,7 @@ def test_same_paths_do_not_authenticate_stale_source_bytes(tmp_path: Path) -> No
     source_receipt(tmp_path, {**manifest, "patches_applied": []})
 
 
-@pytest.fixture(scope="module", params=[2, 3])
+@pytest.fixture(scope="module", params=[2, 3, 4])
 def native(request, tmp_path_factory):
   n = request.param
   root = tmp_path_factory.mktemp(f"exec-n{n}")
@@ -203,13 +223,13 @@ def _transaction(n: int, rows: list[list[int]]):
 
 def test_counted_setup_and_atomic_retry(native) -> None:
   n, receive = native
-  caps, cfg, commits, uploads = _transaction(n, _table(n - 1))
+  caps, cfg, commits, uploads = _transaction(n, _table(min(2, n - 1)))
   assert receive(caps, cfg, commits, uploads) == CN_OK
   for field in ("target_sha256", "contract_sha256", "t002_candidate_sha256"):
     wrong = CnCuExecCapsV1.from_buffer_copy(caps)
     getattr(wrong, field)[7] ^= 1
     assert receive(wrong, cfg, commits, uploads) == CN_ERR_ABI
-  for field, value in (("version", 1), ("physical_instance_count", 5 - n)):
+  for field, value in (("version", 1), ("physical_instance_count", 3 if n == 4 else 4)):
     wrong = CnCuExecCapsV1.from_buffer_copy(caps)
     setattr(wrong, field, value)
     assert receive(wrong, cfg, commits, uploads) == CN_ERR_ABI
@@ -247,7 +267,7 @@ def test_counted_setup_and_atomic_retry(native) -> None:
 )
 def test_rehashed_second_table_rejected(native, row, field, value) -> None:
   n, receive = native
-  rows = _table(n - 1)
+  rows = _table(min(2, n - 1))
   rows[row][field] = value
   assert receive(*_transaction(n, rows)) == CN_ERR_RANGE
 
@@ -258,11 +278,11 @@ def test_no_implicit_upgrade_or_permission_borrowing(native) -> None:
   rows[0].pop()
   del rows[-3:]
   assert receive(*_transaction(n, rows)) == CN_ERR_ABI
-  rows = _table(n - 1)
+  rows = _table(min(2, n - 1))
   rows.append(rows[-1])
   rows[0][-1] += 1
   assert receive(*_transaction(n, rows)) == CN_ERR_RANGE
-  rows = _table(n - 1)
+  rows = _table(min(2, n - 1))
   rows[-1] = [*rows[-3][:4], 8, *rows[-3][5:]]  # legal extra seed, missing drain
   assert receive(*_transaction(n, rows)) == CN_ERR_RANGE
   if n == 2:

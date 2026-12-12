@@ -99,7 +99,13 @@ def _retire(run, port, ticket, status="DONE"):
 
 @pytest.mark.parametrize(
   ("name", "charges"),
-  [("cu_c2_n1", (1, 0)), ("cu_c2_n2", (1, 1)), ("cu_c2_n3", (2, 1)), ("cu_c2_n3_rvv", (1, 2))],
+  [
+    ("cu_c2_n1", (1, 0)),
+    ("cu_c2_n2", (1, 1)),
+    ("cu_c2_n3", (2, 1)),
+    ("cu_c2_n3_rvv", (1, 2)),
+    ("cu_c2_n4", (2, 2)),
+  ],
 )
 def test_full_tile_budget_is_per_task_and_bound_program(name, charges):
   run = start(module=two_roles_module(), ports={0: ServicePort()})

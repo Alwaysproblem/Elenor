@@ -9,8 +9,9 @@ from functools import cache
 
 import yaml
 
-from ..package.binding_ir import REPO, H, canonical
-from ..package.cu_policy_contract import TARGETS
+from ..package.binding_ir import REPO, H, PackageError, canonical
+from ..package.cu_frame import quad_execution
+from ..package.cu_policy_contract import QUAD_TARGET, TARGETS
 from ..runtime.program_table import ProgramIdentity
 
 
@@ -45,17 +46,18 @@ class CuCapacity:
         return capacity
     raise ValueError("CU_EXEC_TARGET: unknown capability digest")
 
-  def budget(self, identity: ProgramIdentity, epoch: int, pairs: int) -> CuTaskBudget:
-    if type(pairs) is not int or not 0 <= pairs <= self.task_limit:
-      raise ValueError(f"CU_TASK_LIMIT: task_pairs={pairs}, limit={self.task_limit}")
-    # One chain terminal per bank, in addition to the Context's move, phase and Task records.
-    return CuTaskBudget(
-      identity,
-      epoch,
-      pairs,
+  def charges(self, pairs: int) -> tuple[int, int]:
+    """Records and AM bytes one holder owes: one chain terminal per bank, plus the Context's own."""
+    return (
       self.terminals_per_context + pairs * self.banks_per_pair,
       pairs * self.am_payload_bytes_per_pair,
     )
+
+  def budget(self, identity: ProgramIdentity, epoch: int, pairs: int) -> CuTaskBudget:
+    if type(pairs) is not int or not 0 <= pairs <= self.task_limit:
+      raise ValueError(f"CU_TASK_LIMIT: task_pairs={pairs}, limit={self.task_limit}")
+    terminals, payload = self.charges(pairs)
+    return CuTaskBudget(identity, epoch, pairs, terminals, payload)
 
   def fits(self, budget: CuTaskBudget, used_pairs: int, used_terminals: int) -> bool:
     return (
@@ -69,10 +71,17 @@ def _approved_capacity(name: str) -> CuCapacity:
   # Never depend on a raw scenario or the target generator's development inputs.
   path = H / f"configs/{name}.yaml"
   raw = path.read_bytes()
-  freeze = json.loads((H / "protocol/CU_PROTOCOL_FREEZE.v3.json").read_bytes())
-  members = freeze["candidate"]["members"]
-  if hashlib.sha256(raw).hexdigest() != members.get(str(path.relative_to(REPO))):
-    raise ValueError(f"CU_EXEC_TARGET: {name} differs from the approved configuration")
+  try:
+    if name == QUAD_TARGET:
+      quad_execution()
+    else:
+      freeze = json.loads((H / "protocol/CU_PROTOCOL_FREEZE.v3.json").read_bytes())
+      members = freeze["candidate"]["members"]
+      if hashlib.sha256(raw).hexdigest() != members.get(str(path.relative_to(REPO))):
+        raise ValueError(f"CU_EXEC_TARGET: {name} differs from the approved configuration")
+  except (PackageError, KeyError, TypeError) as exc:
+    # for_target promises ValueError; admission maps only that to a typed refusal.
+    raise ValueError(f"CU_EXEC_TARGET: {name}: {exc}") from exc
   target = yaml.safe_load(raw)
   caps = target["capabilities"]
   am = caps["am_banks_and_bytes_per_instance"]

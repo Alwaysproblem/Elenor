@@ -76,20 +76,22 @@ def build(binding: dict, config: dict, out: Path) -> dict:
   try:
     fp = target_fingerprint(config)
     stem = binding["kernel"]
+    assembly = binding.get("assembly", stem)
     authored = binding["manifest_kernel"]
-    _fields(
-      binding,
-      ["schema", "kernel", "layout", "numeric_profile_id", "target", "patch_mask", "manifest_kernel"],
-      "$",
-    )
+    required = [
+      "schema", "kernel", "layout", "numeric_profile_id", "target", "patch_mask", "manifest_kernel"
+    ]
+    _fields(binding, required, "$", allowed=[*required, "assembly"])
     _fields(
       authored,
       ["entry_class", "kernel_id", "kernel_version", "source_node", "ins", "outs", "setup_policy"],
       "$.manifest_kernel",
     )
     if (
-      not isinstance(stem, str)
-      or not re.fullmatch(r"[A-Za-z_]\w*", stem, re.ASCII)
+      any(
+        not isinstance(s, str) or not re.fullmatch(r"[A-Za-z_]\w*", s, re.ASCII)
+        for s in (stem, assembly)
+      )
       or binding["layout"] != ["A", "B"]
       or binding["patch_mask"] != []
     ):
@@ -104,7 +106,9 @@ def build(binding: dict, config: dict, out: Path) -> dict:
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
       raise PackageError("OUTPUT_NOT_EMPTY", str(out))
     directory = LIB / "cu"
-    source = directory / f"{stem}.S"
+    # Different schedules can share a control plane. The linked text, its inputs
+    # and the freshly derived selector windows are still independently sealed.
+    source = directory / f"{assembly}.S"
     mlir = directory / f"{stem}.mlir"
     slots_config = {
       "constraints": {

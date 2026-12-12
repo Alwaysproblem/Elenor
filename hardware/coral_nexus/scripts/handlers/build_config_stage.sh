@@ -8,7 +8,7 @@
 #   of the target constants -- the C one with the pinned C004 RV32 toolchain, the SV one with
 #   the pinned C017 Verilator 5.052 inside the locked builder image (elaboration-time $error).
 #   Prepare-only does not produce or authorize a library. Full builds exist for the
-#   original RVV service at N=1,2,3; enhanced RVV is a separate target.
+#   original RVV service at N=1,2,3,4; enhanced RVV is a separate target.
 #
 # --prepare-only with a cs1_target: generate + validate one cs1 target WITHOUT claiming any
 #   full Tile compile. It (1) re-renders every target from its sources and byte-compares the
@@ -117,14 +117,13 @@ PY
 
 python3 "$H/scripts/lib/gen_targets.py" --check || { echo "error: committed targets are stale or hand-edited" >&2; exit 1; }
 
-# ---- CU targets (T002/T004/T007) ----------------------------------------------
+# ---- CU targets (T002/T004/T007/T014) -----------------------------------------
 CU_EXEC_N=0
 if [ "$KIND" = "cu_target" ]; then
   CU_NAME="$(python3 -c "import yaml,sys;print(yaml.safe_load(open(sys.argv[1]))['name'])" "$CFG_ABS")"
   if [ "$prepare_only" != "1" ]; then
     case "$CU_NAME" in
-      cu_c2_n1|cu_c2_n2|cu_c2_n3) CU_EXEC_N="${CU_NAME##*_n}" ;;
-      cu_c2_n4) echo "error: build: full CU build refused for $CU_NAME: T014 is prepare-only" >&2; exit 3 ;;
+      cu_c2_n1|cu_c2_n2|cu_c2_n3|cu_c2_n4) CU_EXEC_N="${CU_NAME##*_n}" ;;
       *) echo "error: build: full CU build refused for $CU_NAME: enhanced RVV is pending T011" >&2; exit 3 ;;
     esac
     if [ -n "$mutant" ] || [ "${CN_BUILD_VME_NATIVE:-0}" != 0 ] || [ "${CN_BUILD_CU_TRANSPORT:-0}" != 0 ]; then
@@ -656,9 +655,21 @@ if caps_fn(version, ctypes.byref(caps), ctypes.sizeof(Caps)) != 0 or caps.versio
   raise SystemExit("exec smoke: caps query failed")
 
 protocol = Path("/work/coralnpu/nexus/protocol")
-candidate = protocol / ("cu_exec_n1_candidate.json" if instances == 1 else "cu_exec_multi.json")
-cand = json.loads(candidate.read_bytes())
-freeze = json.loads((protocol / f"CU_PROTOCOL_FREEZE.v{version+1}.json").read_bytes())
+if instances == 4:
+  identity, revision = "cu_exec_quad.json", 4
+elif instances == 1:
+  identity, revision = "cu_exec_n1_candidate.json", 2
+else:
+  identity, revision = "cu_exec_multi.json", 3
+candidate = (protocol / identity).read_bytes()
+cand = json.loads(candidate)
+seal = (protocol / f"CU_PROTOCOL_FREEZE.v{revision}.json").read_bytes()
+freeze = json.loads(seal)
+if instances == 4:
+  projection = (protocol / "cu_exec_multi.json").read_bytes()
+  if (cand["target"] != "cu_c2_n4" or cand["t002_seal_sha256"] != hashlib.sha256(seal).hexdigest()
+      or cand["projection_sha256"] != hashlib.sha256(projection).hexdigest()):
+    raise SystemExit("exec smoke: N4 requires the exact T002 r4 seal and inherited v2 projection")
 cfg_doc = yaml.safe_load((protocol / f"cu_c2_n{instances}.yaml").read_bytes())
 target = hashlib.sha256(json.dumps(cfg_doc["capabilities"], sort_keys=True, separators=(",", ":")).encode()).digest()
 if target.hex() != cfg_doc["capabilities_sha256"] or (instances == 1 and target.hex() != cand["target_caps_sha256"]):
@@ -666,7 +677,7 @@ if target.hex() != cfg_doc["capabilities_sha256"] or (instances == 1 and target.
 if cand["t002_candidate_sha256"] != freeze["candidate_sha256"]:
   raise SystemExit("exec smoke: stale T002 predecessor")
 digests = {
-  "contract_sha256": hashlib.sha256(candidate.read_bytes()).digest(),
+  "contract_sha256": hashlib.sha256(candidate).digest(),
   "target_sha256": target,
   "t002_candidate_sha256": bytes.fromhex(freeze["candidate_sha256"]),
 }
@@ -763,13 +774,27 @@ attach_fn.restype = ctypes.c_int
 attach_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(Upload), ctypes.c_uint32, ctypes.c_uint32]
 
 sim = ctypes.c_void_p()
-# hardware readback is authoritative: a wrong expected shape must be refused
-wrong = Caps.from_buffer_copy(caps)
-wrong.tile_count = 2
-if bind_fn(version, ctypes.byref(wrong), ctypes.sizeof(Caps), ctypes.byref(cfg),
-           ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
-           ctypes.byref(sim)) != 4 or sim.value:
-  raise SystemExit("exec smoke: bind must refuse a wrong cu_hw shape (readback, not self-report)")
+# A shared v2 layout is not a shared identity. Change one field at a time,
+# retaining valid N4 commitments and requiring refusal before session creation.
+foreign = {"tile_count": 2}
+if instances == 4:
+  n3 = yaml.safe_load((protocol / "cu_c2_n3.yaml").read_bytes())
+  foreign.update(
+    physical_instance_count=3,
+    target_sha256=bytes.fromhex(n3["capabilities_sha256"]),
+    contract_sha256=hashlib.sha256(projection).digest(),
+    t002_candidate_sha256=bytes.fromhex(json.loads(projection)["t002_candidate_sha256"]),
+  )
+for field, value in foreign.items():
+  wrong = Caps.from_buffer_copy(caps)
+  if isinstance(value, bytes):
+    getattr(wrong, field)[:] = value
+  else:
+    setattr(wrong, field, value)
+  if bind_fn(version, ctypes.byref(wrong), ctypes.sizeof(Caps), ctypes.byref(cfg),
+             ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
+             ctypes.byref(sim)) != 4 or sim.value:
+    raise SystemExit(f"exec smoke: bind did not refuse foreign {field} without creating a session")
 rc = bind_fn(version, ctypes.byref(caps), ctypes.sizeof(Caps), ctypes.byref(cfg),
              ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
              ctypes.byref(sim))
@@ -829,6 +854,7 @@ facts = {
   "refusals": [
     "wrong-version/short caps writes nothing",
     "bind with wrong cu_hw shape refused (CN_ERR_ABI)",
+    *[f"bind with N3 {field} refused (CN_ERR_ABI)" for field in foreign if field != "tile_count"],
     "bare bp_drive on exec handle refused (CN_ERR_STATE)",
     "v1 bp_cu_attach on exec handle refused",
     "tick before attach refused (CN_ERR_STATE)",

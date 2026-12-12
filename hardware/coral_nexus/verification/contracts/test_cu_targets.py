@@ -24,7 +24,7 @@ What is proven here:
   pinned C017 Verilator inside the locked builder image, sha256 pins on every emitted file,
   and NO executability claim; tampering an emitted numeric string (header, package or
   consumer) fails compilation or breaks the verdict pin;
-* the handler refuses: quad before T014, enhanced RVV before T011, review-only family documents,
+* the handler refuses: enhanced RVV before T011, review-only family documents,
   byte-tampered copies, non-plain target names (path injection), and unknown targets;
 * the provider readback invariants the full build asserts (bp_abi_info == 2 fail-closed,
   bp_vme_abi_info == 1 only under CN_BUILD_VME_NATIVE, bp_cu_* export facts with the frozen
@@ -734,12 +734,11 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(name: str, tmp_path:
   assert hashlib.sha256(pkg.read_bytes()).hexdigest() != sha
 
 
-@pytest.mark.parametrize(("name", "card"), [("cu_c2_n3_rvv", "T011"), (QUAD, "T014")])
-def test_full_build_refuses_unapproved_target(name: str, card: str, tmp_path: Path) -> None:
+def test_full_build_refuses_unapproved_target(tmp_path: Path) -> None:
   out = tmp_path / "out"
-  proc = run_handler("--config", str(CONFIGS / f"{name}.yaml"), out=out)
+  proc = run_handler("--config", str(CONFIGS / "cu_c2_n3_rvv.yaml"), out=out)
   assert proc.returncode == 3
-  assert card in proc.stderr
+  assert "T011" in proc.stderr
   # nothing was materialized and no library was faked
   assert not (out / "libcn_cosim.so").exists()
   assert not (out / "work").exists()
@@ -761,6 +760,7 @@ def cu_targets_review_family(path: Path) -> Path:
     ("review_only", lambda tmp: cu_targets_review_family(tmp / "review.yaml")),
     ("foreign_basename", lambda tmp: shutil.copy(CONFIGS / "cu_c2_n3.yaml", tmp / "not_the_name.yaml")),
     ("n3_as_n4", lambda tmp: shutil.copy(CONFIGS / "cu_c2_n3.yaml", tmp / "cu_c2_n4.yaml")),
+    ("n4_as_n3", lambda tmp: shutil.copy(CONFIGS / "cu_c2_n4.yaml", tmp / "cu_c2_n3.yaml")),
     (
       "unit_only",
       lambda tmp: _write(

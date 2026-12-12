@@ -1,6 +1,6 @@
 # 验证手册：现在能跑什么，CU 实现后如何签收
 
-从仓库根运行。旧 `cs1_c2` 和 CU 的 `cu_c2_n1/n2/n3` 均有单 Tile 执行路径；后面的 T013 性能矩阵不是功能验收命令。首次环境准备见[维护手册](../../hardware/coral_nexus/MAINTENANCE.md)。需要锁定 builder、对应离线 Bazel/toolchain/wheel seed、主机 conda `elenor-validator`、仓库内空间；无 seed 时先按手册恢复，不换未固定依赖。输入 scenario、config、库必须在仓库内；每次证据输出使用新目录。
+从仓库根运行。旧 `cs1_c2` 和 CU 的 `cu_c2_n1/n2/n3/n4` 均有单 Tile 执行路径；后面的 T013 性能矩阵不是功能验收命令。首次环境准备见[维护手册](../../hardware/coral_nexus/MAINTENANCE.md)。需要锁定 builder、对应离线 Bazel/toolchain/wheel seed、主机 conda `elenor-validator`、仓库内空间；无 seed 时先按手册恢复，不换未固定依赖。输入 scenario、config、库必须在仓库内；每次证据输出使用新目录。
 
 ## 今天：一条真实基线路径
 
@@ -100,9 +100,34 @@ done
 
 这里的 `PASS` 表示正确处理了预期失败，不是算出了正常的 Y。`normal/services.json` 和 `passive/services.json` 记录收发链路；`passive/edges.jsonl` 中实例 0 的 `closure` 给出全 Tile 的 W6 实际存储、逐 Context 未清义务、Task 终态和最后一笔本地信用归还。换代与迟到重放在连续运行的 RTL bench 中验证，不能把两次冷启动当成复用。见 [T010](guides/T010.md)。
 
-## N=4 双 Context（仅接口已签封）
+## N=4 双 Context 各两台 VME
 
-`cn build --prepare-only --config hardware/coral_nexus/configs/cu_c2_n4.yaml --out <新目录>` 只生成并检查消费者。`n4_unit_only` 不可构建。[T014](guides/T014.md) 须用独立四实例库和包，分别运行 `ctx0`、`ctx1`、`dual`。双跑必须在同一 Tile 上同时持有两组互不重叠的双实例映射，逐链核对结果和回收。
+[T014](guides/T014.md) 用 `cu_quad` 绑定重建 `cu_dual_chain` 的两槽包。`assembly` 只选构建时的汇编源，不改变共享的控制程序、运行时权限或每 Task 配额。`n4_unit_only` 不是可执行配置；`--prepare-only` 也不产生执行库。
+
+```bash
+set -euo pipefail
+H=hardware/coral_nexus
+CN="$H/scripts/cn.sh"
+CFG="$H/configs/cu_c2_n4.yaml"
+mkdir -p out/coral_nexus/T014
+E=$(mktemp -d out/coral_nexus/T014/paired-XXXXXX)
+"$CN" package --binding "$H/kernels/bindings/cu_quad.yaml" \
+  --config "$CFG" --out "$E/packages/cu_dual_chain"
+"$CN" build --config "$CFG" --out "$E/build"
+jq -e '.caps | [.tile_count,.context_count,.physical_instance_count] == [1,2,4]' \
+  "$E/build/cu_exec_n4_readback.json"
+for src in "$H/verification/scenarios/cu_quad_onetile.yaml" "$H"/verification/scenarios/w6/q4_ctx?_cancel.yaml; do
+  id=$(basename "$src" .yaml)
+  sed "s|package_root: .*|package_root: $E/packages|" "$src" > "$E/$id.yaml"
+  "$CN" cosim --scenario "$E/$id.yaml" --config "$CFG" --backend rtl \
+    --rtl-tile-mask 0x1 --library "$E/build/libcn_cosim.so" --out "$E/$id"
+  jq -e '.verdict=="PASS"' "$E/$id/run_end.json"
+done
+jq '.runs["dual/base"].witnesses | {quad, cross:(.common_mac_edges|length)}' \
+  "$E/cu_quad_onetile/report.json"
+```
+
+正常计划包含 `ctx0/base`、`ctx1/base`、`dual/base`、`dual/hold`、`dual/reversed` 五次冷启动，各有独立 normal/passive 对照。`full_grant` 是四台同时获授，`by_context` 是各 Task 内双链共同 MAC 拍，`cross` 是两 Task 均有有效 MAC 的拍数；只有 `all_four` 非空才有四路同拍计算。两次取消分别先停一个 owner，再检查对端的 Group fail-stop。仅修改 `package_root`；若重建的包、场景或 oracle 摘要变化，不得手改取消场景的期望值绕过校验。
 
 ## T013 交付后：同一条生产链验证性能候选
 

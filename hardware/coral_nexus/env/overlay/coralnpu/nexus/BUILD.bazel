@@ -31,8 +31,12 @@ exports_files([
     "protocol/cu_c2_n1.yaml",
     "protocol/cu_exec_multi.json",
     "protocol/CU_PROTOCOL_FREEZE.v3.json",
+    "protocol/cu_exec_quad.json",
+    "protocol/CU_PROTOCOL_FREEZE.v4.json",
+    "protocol/cu_quad_v1.json",
     "protocol/cu_c2_n2.yaml",
     "protocol/cu_c2_n3.yaml",
+    "protocol/cu_c2_n4.yaml",
     "protocol/cu_operation_v2.yaml",
     "protocol/w3_vme_mode_tables_v1.json",
     "top/gen_core_store_tap.py",
@@ -362,8 +366,8 @@ verilog_library(
     ],
 )
 
-# The multi emission adds packed physical ports. Both sizes share its Chisel
-# artifact and wrapper; the Verilator elaboration selects the actual pool.
+# The multi emission shares packed physical ports and one Chisel wrapper.
+# Each Verilator elaboration selects the actual Zvt pool size.
 genrule(
     name = "nexus_scalar_core_cu_exec_multi_store_tap",
     srcs = ["//hdl/chisel/src/coralnpu:cu_exec_multi/NexusScalarCoreC2.sv"],
@@ -451,22 +455,15 @@ verilator_cc_library(
     vopts = _CU_EXEC_VOPTS,
 )
 
-verilator_cc_library(
-    name = "coral_tile_scalar_top_cu_exec_n2",
-    module = ":nexus_tile_cu_exec_multi_verilog",
-    module_top = "coral_tile_scalar_top",
-    systemc = False,
-    trace = False,
-    copts = ["-fPIC"],
-    vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=2"],
-)
-
-verilator_cc_library(
-    name = "coral_tile_scalar_top_cu_exec_n3",
-    module = ":nexus_tile_cu_exec_multi_verilog",
-    module_top = "coral_tile_scalar_top",
-    systemc = False,
-    trace = False,
-    copts = ["-fPIC"],
-    vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=3"],
-)
+[
+    verilator_cc_library(
+        name = "coral_tile_scalar_top_cu_exec_n%d" % n,
+        module = ":nexus_tile_cu_exec_multi_verilog",
+        module_top = "coral_tile_scalar_top",
+        systemc = False,
+        trace = False,
+        copts = ["-fPIC"],
+        vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=%d" % n],
+    )
+    for n in [2, 3, 4]
+]

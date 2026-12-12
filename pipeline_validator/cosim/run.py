@@ -806,9 +806,9 @@ def _run_cosim_impl(
 
     return run_cu(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
   if isinstance(document, dict) and "schema" not in document and isinstance(document.get("case"), str):
-    from .cu_terminals import CASES
+    from .cu_terminals import NATIVE_CASES
 
-    if document["case"] in CASES:
+    if document["case"] in NATIVE_CASES:
       from .native_cu import run_plan as run_cu
 
       return run_cu(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)

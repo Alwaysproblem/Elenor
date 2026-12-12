@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：10/14。** T001–T010 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3 已实跑；N=4 已完成目标合同签封，由 T014 交付正式双 Context `2+2` 执行。均非多 Tile 或性能签收。
+**当前签收：11/14。** T001–T010、T014 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3/4 均已实跑，其中 N=4 为双 Context `2+2`。均非多 Tile 或性能签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -32,7 +32,7 @@
 - [x] T008 [US2] 双 Zvt 各自在旧 AM 读出时向另一 bank 累加，单 AM 对照数值相同且无交集；W6 匹配存储和 WAIT 后轮回。定向试验与整机程序回归分开签收。[开发指南](guides/T008.md) · [验收收据](../../out/coral_nexus/T008/banks-9Lz99H/receipt.json)
 - [x] T009 [US2] 两级输入分别归还；三块基线在同一实例的 5765–5772 拍同时装 C2、算 C1、排 C0。迟到输入、末读延迟、末次消费延迟均与基线数值和指令身份一致。断网解包复算通过，七项缺件均拒绝。[开发指南](guides/T009.md) · [验收收据](../../out/coral_nexus/T009/operands-wUdLeh/receipt.json)
 - [x] T010 [P] [US2] 四个原生取消/故障窗口中 25 次动作受理与 W6 持久存储逐键一致，7 条失败链、5 个 Task 终态均已结清。连续换代 bench 检出三次隔离后的迟到回波；十个 RTL 变异和 257 个中断记录变异全部检出。仅 owner 组合门为 `PROVED`，时序另验。[开发指南](guides/T010.md) · [验收收据](../../out/coral_nexus/T010/settle-97IWTD/receipt.json)
-- [ ] T014 [US2] 新增正式 N=4 目标：一台 Tile、两个 Context、两个 Task 各获两台 VME。重开 T002 目标评审后接入生成、构建、Loader、RTL、cosim 和四路证据，验证背压、单侧取消和旧代回包。保留既有卡号，实施顺序在 T010 之后、T012 B 段与 T013 签收之前。[开发指南](guides/T014.md)
+- [x] T014 [US2] 原版 RVV 的正式 N=4 目标 `cu_c2_n4`：一台 C2 Tile 上两个 Task 各持两台 VME。双跑一拍授出四台，四条链独立算完并与 C047 逐字一致；两个 Task 有 52 个共同 MAC 拍，四路同拍为 0。分别取消两侧均保留 fail-stop、唯一 W6 终态和信用结清；连续 bench 另证单侧取消时对端算完并只发布自己的 flags。43 个记录变异、五个 RTL 变异和六种跨目标混用均被拒；三个叶级固定目标 `PROVED`，其余时序另验。[开发指南](guides/T014.md) · [验收收据](../../out/coral_nexus/T014/paired-wjfr1k/receipt.json)
 
 ## Phase 5：US3 向量吞吐与可信测量（2 卡）
 

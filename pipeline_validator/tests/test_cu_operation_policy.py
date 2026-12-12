@@ -101,12 +101,11 @@ def test_v1_cannot_receive_or_infer_operation_authority() -> None:
     validate_setup_policy(p, target=t, expected_sha256=_digest(p))
 
 
-def test_quad_transport_is_neither_v1_nor_a_package_or_w1_budget() -> None:
+def test_quad_execution_capacity_does_not_authorize_v1() -> None:
   target, policy = _case("cu_c2_n4")
-  with pytest.raises(PackageError, match="CU_TARGET"):
-    target_fingerprint(target)
-  with pytest.raises(ValueError, match="CU_EXEC_TARGET"):
-    CuCapacity.for_target(bytes.fromhex(target["capabilities_sha256"]))
+  digest = target_fingerprint(target)["capabilities_sha256"]
+  pool = CuCapacity.for_target(bytes.fromhex(digest))
+  assert (pool.pair_capacity, pool.task_limit, pool.terminal_capacity) == (4, 2, 16)
   policy["schema"] = "cn_cu_setup_policy/v1"
   with pytest.raises(PackageError, match="CU_POLICY_IDENTITY"):
     _reseal(target, policy)
@@ -115,6 +114,47 @@ def test_quad_transport_is_neither_v1_nor_a_package_or_w1_budget() -> None:
     validate_setup_policy(policy, target=target, expected_sha256=_digest(policy))
   with pytest.raises(PackageError, match="MISSING_FIELD"):
     _reseal(target, policy)
+
+
+def test_a_broken_quad_seal_is_a_typed_refusal_for_every_target(monkeypatch) -> None:
+  from pipeline_validator.cosim import cu_budget
+
+  def tampered() -> None:
+    raise PackageError("CU_TARGET", "cu_c2_n4", "seal changed")
+
+  monkeypatch.setattr(cu_budget, "quad_execution", tampered)
+  cu_budget._approved_capacity.cache_clear()
+  try:
+    with pytest.raises(ValueError, match="CU_EXEC_TARGET: cu_c2_n4"):
+      CuCapacity.for_target(bytes(32))
+  finally:
+    cu_budget._approved_capacity.cache_clear()
+
+
+def test_quad_execution_rejects_a_seal_with_duplicate_keys(tmp_path, monkeypatch) -> None:
+  import shutil
+
+  from pipeline_validator.package import cu_frame
+  from pipeline_validator.package.cu_policy_contract import quad_profile
+
+  root = tmp_path / "coral_nexus"
+  names = [
+    "protocol/cu_exec_quad.json",
+    "protocol/CU_PROTOCOL_FREEZE.v4.json",
+    "protocol/cu_exec_multi.json",
+    "protocol/cu_quad_v1.json",
+    "protocol/w3_vme_mode_tables_v1.json",
+    "configs/cu_c2_n4.yaml",
+    *quad_profile()["extends"].values(),
+  ]
+  for name in names:
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(H / name, root / name)
+  seal = root / "protocol/CU_PROTOCOL_FREEZE.v4.json"
+  seal.write_text(seal.read_text().rstrip()[:-1] + ',"schema":"cn_cu_g1_freeze/v1"}\n')
+  monkeypatch.setattr(cu_frame, "H", root)
+  with pytest.raises(PackageError):
+    cu_frame.quad_execution()
 
 
 @pytest.mark.parametrize(

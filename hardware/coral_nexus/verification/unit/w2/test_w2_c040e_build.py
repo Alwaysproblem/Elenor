@@ -14,6 +14,7 @@ import ast
 import re
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "lib"))
@@ -134,25 +135,49 @@ def test_bazel_loads_resolve_in_upstream() -> None:
       assert path in upstream, f"{name}: load of missing upstream file {path}"
 
 
+class _BindInstance(ast.NodeTransformer):
+  """Expand only the string interpolation used by the CU build matrix."""
+
+  def __init__(self, variable: str, count: int) -> None:
+    self.variable = variable
+    self.count = count
+
+  def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+    if isinstance(node.op, ast.Mod):
+      assert isinstance(node.right, ast.Name) and node.right.id == self.variable
+      return ast.Constant(ast.literal_eval(node.left) % self.count)
+    return self.generic_visit(node)
+
+
 def _rules(text: str, kind: str) -> dict[str, dict[str, ast.expr]]:
-  """Named top-level rules in these BUILD files (their declarations use Python-compatible Starlark)."""
+  """Resolve literal declarations and simple per-instance rules without executing Starlark."""
   rules = {}
   for stmt in ast.parse(text).body:
-    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+    if not isinstance(stmt, ast.Expr):
       continue
-    call = stmt.value
-    if isinstance(call.func, ast.Name) and call.func.id == kind:
-      args = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    expr = stmt.value
+    call = expr.elt if isinstance(expr, ast.ListComp) else expr
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == kind):
+      continue
+    arguments = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    variants = [arguments]
+    if isinstance(expr, ast.ListComp):
+      (loop,) = expr.generators
+      assert isinstance(loop.target, ast.Name) and not loop.ifs
+      variants = []
+      for count in _literal_list(text, loop.iter):
+        assert type(count) is int
+        expand = _BindInstance(loop.target.id, count)
+        variants.append({k: expand.visit(deepcopy(v)) for k, v in arguments.items()})
+    for args in variants:
       name = ast.literal_eval(args["name"])
       assert name not in rules, f"duplicate {kind}({name})"
       rules[name] = args
   return rules
 
 
-def _flags(text: str, expr: ast.expr) -> list[str]:
-  """Expand literal flag lists and their shared Starlark prefixes without eval."""
-  if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-    return _flags(text, expr.left) + _flags(text, expr.right)
+def _literal_list(text: str, expr: ast.expr) -> list:
+  """Resolve a literal list or named constant in this file."""
   if isinstance(expr, ast.Name):
     for stmt in ast.parse(text).body:
       if (
@@ -160,9 +185,15 @@ def _flags(text: str, expr: ast.expr) -> list[str]:
         and isinstance(stmt.targets[0], ast.Name)
         and stmt.targets[0].id == expr.id
       ):
-        return _flags(text, stmt.value)
+        return _literal_list(text, stmt.value)
     raise AssertionError(f"undefined flag list {expr.id}")
   return ast.literal_eval(expr)
+
+
+def _flags(text: str, expr: ast.expr) -> list[str]:
+  if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+    return _flags(text, expr.left) + _flags(text, expr.right)
+  return _literal_list(text, expr)
 
 
 def test_cabi_variant_macro_exclusivity() -> None:
@@ -177,7 +208,7 @@ def test_cabi_variant_macro_exclusivity() -> None:
     "cu_exec_n1": ("cu_exec_n1", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1"}),
     **{
       f"cu_exec_n{n}": (f"cu_exec_n{n}", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1", "CN_CU_MULTI"})
-      for n in (2, 3)
+      for n in (2, 3, 4)
     },
   }
   libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
@@ -225,7 +256,7 @@ def test_nexus_variant_flags() -> None:
     "cu_exec_n1": (":nexus_core_wrap_cu_exec_n1_gen", "cu_exec_n1", 2),
     **{
       f"cu_exec_n{n}": (":nexus_core_wrap_cu_exec_multi_gen", "cu_exec_multi", 2)
-      for n in (2, 3)
+      for n in (2, 3, 4)
     },
   }
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}

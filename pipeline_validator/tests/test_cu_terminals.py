@@ -6,7 +6,14 @@ import pytest
 import yaml
 
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, NativeRetirement
-from pipeline_validator.cosim.cu_terminals import CASES, TerminalJournal, load_case, resolve_case, stimulus
+from pipeline_validator.cosim.cu_terminals import (
+  CASES,
+  NATIVE_CASES,
+  TerminalJournal,
+  load_case,
+  resolve_case,
+  stimulus,
+)
 from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 
 
@@ -30,6 +37,33 @@ def test_case_cannot_borrow_a_single_pin_or_weaken_closure(section, changes):
   target = case["inject"] if section == "inject" else case["expect"][section]
   target.update(changes)
   with pytest.raises(CosimInputError, match="W6"):
+    resolve_case(case)
+
+
+@pytest.mark.parametrize("ctx", [0, 1])
+def test_quad_cancel_cannot_be_redirected_to_its_peer_or_borrow_the_u4_plan(ctx):
+  case = load_case(NATIVE_CASES[f"Q4-{ctx}"])
+  case["inject"]["ctx"] = 1 - ctx
+  with pytest.raises(CosimInputError, match="W6 stimulus"):
+    resolve_case(case)
+  other = load_case(CASES["U4-b"])
+  case["inject"] = other["inject"] | {"ctx": ctx}
+  with pytest.raises(CosimInputError, match="W6 stimulus"):
+    resolve_case(case)
+
+
+@pytest.mark.parametrize("ctx", [0, 1])
+def test_a_native_quad_cancel_has_no_bench_hold_input(ctx):
+  case = load_case(NATIVE_CASES[f"Q4-{ctx}"])
+  case["inject"]["hold_cycles"] = 5
+  with pytest.raises(CosimInputError, match="W6 stimulus"):
+    resolve_case(case)
+
+
+def test_bench_cases_keep_their_hold_input():
+  case = load_case(CASES["U4-a"])
+  del case["inject"]["hold_cycles"]
+  with pytest.raises(CosimInputError, match="W6 stimulus"):
     resolve_case(case)
 
 

@@ -1,0 +1,18 @@
+{
+  "module": "cn_cu_drain_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "valid_i", "width": 1 },
+    { "name": "match_i", "width": 1 },
+    { "name": "ready_i", "width": 1 },
+    { "name": "cancel_i", "width": 1 },
+    { "name": "selected_i", "width": 1 },
+    { "name": "first_i", "width": 1 },
+    { "name": "remaining_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "ready_o", "width": 1 },
+    { "name": "fire_o", "width": 1 },
+    { "name": "charge_o", "width": 1 }
+  ]
+}

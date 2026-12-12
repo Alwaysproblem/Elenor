@@ -1,13 +1,16 @@
 // Included by tb_cu_inst under CN_CU_TERMINALS. The same issue, routing,
 // settlement and WAIT drivers exercise the production W3/W6 interfaces.
-// External reads are deliberately cancelled AFTER a real MFE MEM_REQ fire.
-// No local leg is legal for these reads, not even while returning their data.
+// A cancelled wire read must never produce a local write. T014 also
+// drives a successful read of the same binding after Context reuse.
   import c032_mfe_pkg::*;
   bit bind_valid,mem_rsp_valid,ack_ready,rel_valid;
-  wire bind_ready,mem_req_valid,mem_rsp_ready,ack_valid,lreq_valid,poisoned,mfe_error;
+  wire bind_ready,mem_req_valid,mem_rsp_ready,local_rsp_ready,ack_valid,lreq_valid,poisoned,mfe_error;
   wire [3:0] bind_live;
   wire [2:0] transfers;
-  wire [63:0] sent,responses,acks,absorbed,local_sent,move_terminals;
+  wire [63:0] sent,responses,acks,absorbed,stale_responses,local_sent,local_rsps,move_terminals;
+  wire mfe_local_req_t local_req;
+  mfe_local_rsp_t local_rsp;
+  bit local_rsp_valid,write_due;
   wire mfe_mem_req_t mem_req;
   wire mfe_term_ack_t ack;
   mfe_binding_t bind_row;
@@ -24,10 +27,10 @@
     .mem_req_valid_o(mem_req_valid),.mem_req_ready_i(1'b1),.mem_req_o(mem_req),
     .mem_rsp_valid_i(mem_rsp_valid),.mem_rsp_ready_o(mem_rsp_ready),.mem_rsp_i(mem_rsp),
     .term_ack_valid_o(ack_valid),.term_ack_ready_i(ack_ready),.term_ack_o(ack),
-    .local_req_valid_o(lreq_valid),.local_req_ready_i(1'b1),.local_req_o(),
-    .local_rsp_valid_i(1'b0),.local_rsp_ready_o(),.local_rsp_i('0),.outstanding_o(transfers),
-    .sent_o(sent),.rsps_o(responses),.acks_o(acks),.absorbed_o(absorbed),.stale_rsp_o(),
-    .local_sent_o(local_sent),.local_rsps_o(),.local_stale_o(),.local_fault_o(),.local_retracted_o(),
+    .local_req_valid_o(lreq_valid),.local_req_ready_i(1'b1),.local_req_o(local_req),
+    .local_rsp_valid_i(local_rsp_valid),.local_rsp_ready_o(local_rsp_ready),.local_rsp_i(local_rsp),.outstanding_o(transfers),
+    .sent_o(sent),.rsps_o(responses),.acks_o(acks),.absorbed_o(absorbed),.stale_rsp_o(stale_responses),
+    .local_sent_o(local_sent),.local_rsps_o(local_rsps),.local_stale_o(),.local_fault_o(),.local_retracted_o(),
     .tracker_terminals_o(move_terminals),.tracker_stale_cancel_o(),.tracker_refused_o(),
     .err_code_o(),.invariant_error_o(mfe_error));
 
@@ -69,6 +72,7 @@
   int cycles,issued_count,stored_count,releases,failed_chains,late_drops;
   int holds,hold_cycles;
   string scenario;
+  localparam string CARD=N==4 ? "T014" : "T010";
   always @(posedge clk) begin : observe
     int c,e;
     cycles++;
@@ -82,7 +86,7 @@
         report_owed=1;saved_fault=decoded;
       end
       if(report_valid && report_ready) report_owed=0;
-      ck(!protocol_error && !poisoned && !mfe_error && !lreq_valid,"unexpected protocol or local write");
+      ck(!protocol_error && !poisoned && !mfe_error && lreq_valid==write_due,"unexpected protocol or local write");
       ck(!(|((wake_ok | wake_fail) & cancel)),"cancel woke waiter");
       ck(!release_valid || stored,"release-on-state-free");
       ck(!stored || (events.comp_apply && transport[0]),"release-on-transport-ack");
@@ -104,7 +108,7 @@
           if(terminal.status==EV_ERROR) failed_chains++;
         end
         pending[c][e]=0;stored_count++;
-        $display("T010_STORE %s edge=%0d ctx=%0d task=%h gen=%0d event=%0d seq=%0d status=%0d release=%b txn=%0d phase=%b",
+        $display("%s_STORE %s edge=%0d ctx=%0d task=%h gen=%0d event=%0d seq=%0d status=%0d release=%b txn=%0d phase=%b",CARD,
                  scenario,cycles,c,owners[c].task_key.task_id,terminal.key.ctx.ctx_generation,e,terminal.key.seq,
                  terminal.status,release_valid,release_txn,dut.phase_release[c]);
       end
@@ -122,14 +126,14 @@
         end
         late_drops+=int'(late_delta[k]);
         if(isolated[k] || late_delta[k]!=0 || stale[k])
-          $display("T010_SETTLE %s edge=%0d ctx=%0d gen=%0d isolate=%b tag=%h late=%0d stale=%b live=%0d",
+          $display("%s_SETTLE %s edge=%0d ctx=%0d gen=%0d isolate=%b tag=%h late=%0d stale=%b live=%0d",CARD,
                    scenario,cycles-1,k,isolate_gen[k],isolated[k],isolated_tag[k],late_delta[k],stale[k],outstanding[k]);
       end
       if(refused || collision || (comp_valid && !publish_ready))
-        $display("T010_SERVICE %s edge=%0d grant=%b collision=%b refused=%b apply=%b release=%b event=%0d",
+        $display("%s_SERVICE %s edge=%0d grant=%b collision=%b refused=%b apply=%b release=%b event=%0d",CARD,
                  scenario,cycles,transport,collision,refused,events.comp_apply,release_valid,events.comp_g.key.local_event_id);
       if(transfer_active())
-        $display("T010_FLIGHT %s edge=%0d ctx_mask=%b outstanding=%0d sent=%0d ack=%0d end=%b cancel=%b",
+        $display("%s_FLIGHT %s edge=%0d ctx_mask=%b outstanding=%0d sent=%0d ack=%0d end=%b cancel=%b",CARD,
                  scenario,cycles,mfe_inflight,transfers,sent,acks,dut.chain_end,cancel);
     end
   end
@@ -150,15 +154,16 @@
     tick();rst_n=1;tick();
   endtask
 
-  task automatic close_window;
+  task automatic close_window(input int writes=0,echoes=0);
     // Service stays enabled; expiry cannot erase an outstanding action.
     for(int n=0;n<32 && drained!=3;n++) tick();
     tick();
     ck(!comp_valid && !release_valid && pending==0 && issued_count==stored_count,"action conservation");
     ck(w6_live==0 && live_count==0 && w6_armed==0 && dut.pending_park==0 && dut.outstanding_o==0,"live reference");
     ck(outstanding==0 && dut.active==0 && mfe_inflight==0 && drained==3 && reuse_ok==3 && finish_ok==cancel,"unclosed owner");
-    ck(transfers==0 && !term_valid && sent==responses && sent==acks && sent==absorbed && sent==move_terminals && local_sent==0,
-       "wire conservation");
+    ck(transfers==0 && !term_valid && sent+64'(echoes)==responses && stale_responses==64'(echoes) &&
+       sent==acks && sent==absorbed+64'(writes) && sent==move_terminals &&
+       local_sent==64'(writes) && local_rsps==local_sent,"wire conservation");
     if(|bind_live) begin rel_valid=1;tick();rel_valid=0;ck(bind_live==0,"retire binding");end
     if(report_owed) begin
       ck(report_valid && first.owner==owners[0] && first.event_id==5,"lost first fault");
@@ -177,19 +182,23 @@
     ck(first_valid && report_valid && first.owner==owners[0] && first.event_id==5,"missing decoded fault");
   endtask
   task automatic start_read(input bit c);
-    ctx=c;bind_row='{id:4,generation:71,size:33'd64,ctx_slot:32'(c),ctx_generation:32'(GEN),
+    logic [31:0] generation;
+    logic [63:0] sent0,rsps0,acks0;
+    generation=owners[c].ctx.ctx_generation[31:0];sent0=sent;rsps0=responses;acks0=acks;
+    ctx=c;bind_row='{id:4,generation:71,size:33'd64,ctx_slot:32'(c),ctx_generation:generation,
                      arena_generation:frame_gen[c][31:0],readable:1,writable:0};
-    rel_owner='{ctx_slot:32'(c),ctx_generation:32'(GEN),arena_generation:frame_gen[c][31:0]};
+    rel_owner='{ctx_slot:32'(c),ctx_generation:generation,arena_generation:frame_gen[c][31:0]};
     bind_valid=1;#1;ck(bind_ready,"binding install");tick();bind_valid=0;
     action='0;action[0]=1;action[8]=32;action[12]=5;valid=1;inst=imm(CU_CSR_ACTION_SUBMIT,5);#1;
     ck(ready && !fault && alloc_ready && mfe_valid && mfe_ready && desc.ctx_slot==32'(c),"MOVE not accepted");
     move_txn=desc.txn_id;tick();valid=0;
     for(int n=0;n<12 && !mem_req_valid;n++) tick();
-    ck(mem_req_valid && mem_req.ctx_slot==32'(c) && mem_req.ctx_generation==32'(GEN) &&
+    ck(mem_req_valid && mem_req.ctx_slot==32'(c) && mem_req.ctx_generation==generation &&
        mem_req.arena_generation==frame_gen[c][31:0] && mem_req.length==32 && !mem_req.write,"no wire read");
     mem_rsp='0;mem_rsp.txn_id=mem_req.txn_id;mem_rsp.binding_generation=mem_req.binding_generation;
     mem_rsp.data='1;tick();
-    ck(sent==1 && responses==0 && acks==0 && transfers==1 && mfe_inflight==(2'd1<<c) && !late_closed[c],"no FLIGHT");
+    ck(sent==sent0+1 && responses==rsps0 && acks==acks0 && transfers==1 &&
+       mfe_inflight==(2'd1<<c) && !late_closed[c],"no FLIGHT");
   endtask
   task automatic finish_read(input bit c);
     ck(cancel[c] && mfe_inflight[c] && !late_closed[c] && mem_rsp_ready,"cancel lost read");
@@ -203,7 +212,16 @@
     ck(term_valid && term_ready && term.txn_id==move_txn && term.final_state==MFE_ISOLATED && mfe_inflight[c],"MOVE isolation");
     tick();ck(!mfe_inflight[c] && late_closed[c] && w6_live[c] && !drained[c],"lost pending terminal");
   endtask
+  task automatic issue_end(input bit c,input int s);
+    ctx=c;valid=1;inst=imm(CU_CSR_CHAIN_END,5'(s));#1;
+    if(!c && mfe_inflight==2) ck(ready && !fault,"global-mfe-gate");
+    ck(ready && !fault && dut.chain_end[c][s],"END not accepted");tick();valid=0;until_offer();
+    ck(terminal.key==reservation[c][s+1] && terminal.status==EV_DONE,"END identity");
+  endtask
 
+`ifdef CN_CU_QUAD
+  `include "tb_cu_quad.svh"
+`else
   task automatic seed_mac(input bit c,input int slot,p,input bit defer_mac=0);
     parent(c,slot,VME_OP_TILE_SEED,0,p);commit=3'd1<<p;tick();commit=0;
     ck(!settle_fault && settled[c]==1,"seed settlement");
@@ -218,12 +236,6 @@
       begin_action(0,0,s);seed_mac(0,s,s);
       for(int r=0;r<16;r++) parent(0,s,VME_OP_TILE_DRAIN_MV,r,s);
     end
-  endtask
-  task automatic issue_end(input bit c,input int s);
-    ctx=c;valid=1;inst=imm(CU_CSR_CHAIN_END,5'(s));#1;
-    if(!c && mfe_inflight==2) ck(ready && !fault,"global-mfe-gate");
-    ck(ready && !fault && dut.chain_end[c][s],"END not accepted");tick();valid=0;until_offer();
-    ck(terminal.key==reservation[c][s+1] && terminal.status==EV_DONE,"END identity");
   endtask
 
   task automatic failstop;
@@ -425,3 +437,4 @@
     end
     $fclose(fd);capacity();$display("T010_PASS tb_cu_terminals checks=%0d",checks);$finish;
   end
+`endif

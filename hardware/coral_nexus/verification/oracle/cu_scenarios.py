@@ -136,6 +136,21 @@ def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
   return operands
 
 
+def _inexact_tail(block_id: int, last_tn: int) -> dict[str, list[int]]:
+  operands = _operands(block_id)
+  p = _MATMUL.problem
+  a, b = operands["MAT_A"], operands["MAT_B"]
+  # Row zero straddles TN with 64 + 1/64 (NX on narrowing) and exactly 60.
+  # Poison the second K lane, not the first as in the other Task's tail.
+  a[0 :: p.m] = [BF16_TWO] * p.k
+  for col in range(last_tn - 1, p.n):
+    b[col :: p.n] = [BF16_ONE] * p.k
+    if col >= last_tn:
+      b[(p.k - 1) * p.n + col] = BF16_SNAN
+  b[last_tn - 1] = BF16_ONE + 1
+  return operands
+
+
 def _matmul(operands: dict[str, list[int]], last_tn: int) -> tuple[tuple[int, ...], int, int]:
   p = _MATMUL.problem
   if last_tn == p.n:
@@ -237,23 +252,38 @@ def _case_document(case: CuCase) -> dict[str, Any]:
   }
 
 
-@cache
-def _replay(*, tasks: bool = False) -> tuple[dict[str, CuCase], dict[str, Any]]:
-  if tasks:
-    full, tail = _MATMUL.problem.n, 12
-    cases = {
-      "cu_pair_task.ctx0": _fusion(_active_nan(4)),
-      "cu_pair_task.ctx1": _fusion(_overflow_operands(0xC007_0001, full)),
+def _task_cases(*, quad: bool) -> dict[str, CuCase]:
+  full, tail = _MATMUL.problem.n, 12
+  if quad:
+    # Both owners execute the same ELF (TN=16,12). Their (VME,RVV) ledgers
+    # distinguish all four chains: (NV,NX), (OF,0), (0,0), (0,NX).
+    return {
       "cu_dual_chain.ctx0": _fusion(
-        _active_nan(5), _overflow_operands(0xC007_0003, tail), final_tns=(full, tail)
+        _active_nan(7), _overflow_operands(0xC014_0001, tail), final_tns=(full, tail)
       ),
-      "cu_pipeline3.ctx0": _fusion(
-        _active_nan(6),
-        _overflow_operands(0xC009_0001, tail),
-        _unit_operands(0xC009_0003, 8),
-        final_tns=(full, tail, 8),
+      "cu_dual_chain.ctx1": _fusion(
+        _unit_operands(0xC014_0003, full), _inexact_tail(8, tail), final_tns=(full, tail)
       ),
     }
+  return {
+    "cu_pair_task.ctx0": _fusion(_active_nan(4)),
+    "cu_pair_task.ctx1": _fusion(_overflow_operands(0xC007_0001, full)),
+    "cu_dual_chain.ctx0": _fusion(
+      _active_nan(5), _overflow_operands(0xC007_0003, tail), final_tns=(full, tail)
+    ),
+    "cu_pipeline3.ctx0": _fusion(
+      _active_nan(6),
+      _overflow_operands(0xC009_0001, tail),
+      _unit_operands(0xC009_0003, 8),
+      final_tns=(full, tail, 8),
+    ),
+  }
+
+
+@cache
+def _replay(*, tasks: bool = False, quad: bool = False) -> tuple[dict[str, CuCase], dict[str, Any]]:
+  if tasks:
+    cases = _task_cases(quad=quad)
     pins = {name: _case_document(case) for name, case in cases.items()}
     for name, case in cases.items():
       pins[name]["equation"]["formula"] = (
@@ -270,7 +300,11 @@ def _replay(*, tasks: bool = False) -> tuple[dict[str, CuCase], dict[str, Any]]:
       }
     return cases, {
       "schema": TASK_SCHEMA,
-      "oracle": {"entry": "oracle_main cu --tasks", "numeric_profile": vme.NUMERIC_PROFILE, "frm": FRM_RNE},
+      "oracle": {
+        "entry": "oracle_main cu --quad" if quad else "oracle_main cu --tasks",
+        "numeric_profile": vme.NUMERIC_PROFILE,
+        "frm": FRM_RNE,
+      },
       "cases": pins,
     }
   cases = {
@@ -306,12 +340,12 @@ def _compare(actual: object, expected: object, path: str) -> None:
   raise ValueError(f"CU oracle pin mismatch: {path}")
 
 
-def _checked(path: Path, *, tasks: bool = False) -> dict[str, CuCase]:
+def _checked(path: Path, *, tasks: bool = False, quad: bool = False) -> dict[str, CuCase]:
   try:
     document = yaml.load(path.read_text(encoding="utf-8"), Loader=_PinLoader)
   except yaml.YAMLError as exc:
     raise ValueError(f"invalid CU oracle YAML: {exc}") from exc
-  cases, expected = _replay(tasks=tasks)
+  cases, expected = _replay(tasks=tasks, quad=quad)
   _compare(document, expected, "$")
   return cases
 
@@ -328,24 +362,27 @@ def load_case(path: Path, name: str) -> CuCase:
   return _copy_case(_checked(path), name)
 
 
-def load_task_case(path: Path, name: str, ctx: int) -> CuCase:
+def load_task_case(path: Path, name: str, ctx: int, *, quad: bool = False) -> CuCase:
   """Select independent input bytes and expectations by logical role, never by physical instance."""
   if type(ctx) is not int or ctx not in (0, 1):
     raise ValueError(f"invalid CU Context: {ctx!r}")
-  return _copy_case(_checked(path, tasks=True), f"{name}.ctx{ctx}")
+  return _copy_case(_checked(path, tasks=True, quad=quad), f"{name}.ctx{ctx}")
 
 
-def scenario_report(path: Path, *, write: bool = False, tasks: bool = False) -> dict[str, Any]:
+def scenario_report(
+  path: Path, *, write: bool = False, tasks: bool = False, quad: bool = False
+) -> dict[str, Any]:
+  tasks = tasks or quad
   if write:
-    cases, document = _replay(tasks=tasks)
+    cases, document = _replay(tasks=tasks, quad=quad)
     path.parent.mkdir(parents=True, exist_ok=True)
-    option = " --tasks" if tasks else ""
+    option = " --quad" if quad else " --tasks" if tasks else ""
     header = (
       f"# C047 expectations only. Regenerate: python oracle_main.py cu{option} --scenario <path> --write\n"
     )
     path.write_text(header + yaml.safe_dump(document, sort_keys=False, width=100), encoding="utf-8")
   else:
-    cases = _checked(path, tasks=tasks)
+    cases = _checked(path, tasks=tasks, quad=quad)
   return {
     "written" if write else "scenario": str(path),
     "schema": TASK_SCHEMA if tasks else SCENARIO_SCHEMA,

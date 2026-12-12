@@ -25,6 +25,9 @@ CASES = {
   "U4-c": W6 / "u4c_generation_barrier.yaml",
   "U4-d": W6 / "u4d_cancel_reuse.yaml",
 }
+# The W6 RTL bench consumes only the U4 catalog. Q4 runs two independent
+# native launches of the same dual plan, varying the first CANCEL_TASK owner.
+NATIVE_CASES = CASES | {f"Q4-{ctx}": W6 / f"q4_ctx{ctx}_cancel.yaml" for ctx in MODE_PINS["dual"]}
 
 
 def _document(data: bytes) -> dict:
@@ -41,12 +44,12 @@ def _validate_case(case: dict) -> None:
   # The checked-in W6 stimulus is the authority. Only the location of the
   # independently rebuilt, byte-identical two-slot release may change.
   name, inject = case.get("case"), case.get("inject")
-  if not isinstance(name, str) or name not in CASES or not isinstance(inject, dict):
+  if not isinstance(name, str) or name not in NATIVE_CASES or not isinstance(inject, dict):
     raise CosimInputError("unknown W6 terminal case")
-  hold, root = inject.get("hold_cycles"), inject.get("package_root")
-  if type(hold) is not int or not 1 <= hold <= 64 or not isinstance(root, str) or not root:
-    raise CosimInputError("invalid W6 hold or package root")
-  reference = _document(CASES[name].read_bytes())
+  root = inject.get("package_root")
+  if not isinstance(root, str) or not root:
+    raise CosimInputError("invalid W6 package root")
+  reference = _document(NATIVE_CASES[name].read_bytes())
   reference["inject"]["package_root"] = root
   try:
     matches = canonical_bytes(reference) == canonical_bytes(case)

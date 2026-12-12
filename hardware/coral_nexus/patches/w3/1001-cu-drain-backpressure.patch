@@ -1,0 +1,86 @@
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -1241,11 +1241,15 @@
+       else cu_owner_busy_q <= cu_owner_busy;
+     end
+ 
++    // One verification stimulus per cold session. Two Tasks can execute the
++    // same op_seq: only the first matching drain accepted at E2 is targeted.
++    logic drain_selected_q, drain_selected_d;
+     always_comb begin
+       logic [CONTEXT_COUNT-1:0] consumed;
+       cu_mask_t claimed;
+       consumed = '0;
+       claimed = '0;
++      drain_selected_d = drain_selected_q;
+       cu_parent_d = cu_parent_q;
+       cu_owner_d = cu_owner_q;
+       cu_parent_fault = 1'b0;
+@@ -1283,6 +1287,10 @@
+                     cu_e2_tag_i[k][`CN_TAG_OP_SEQ_MSB:`CN_TAG_OP_SEQ_LSB] == cu_hold_seq_i;
+                   cu_parent_d[s].mac = cu_e2_class_i[k] == CU_MAC;
+                   cu_parent_d[s].drain = cu_e2_class_i[k] == CU_DRAIN;
++                  if (cu_parent_d[s].drain && cu_parent_d[s].hold) begin
++                    cu_parent_d[s].hold = !drain_selected_d;
++                    drain_selected_d = 1'b1;
++                  end
+                   cu_parent_d[s].dispatched = 1'b0;
+                   cu_parent_d[s].arrived = 1'b0;
+                 end
+@@ -1323,6 +1331,7 @@
+ 
+     always_ff @(posedge clk or negedge rst_n) begin
+       if (!rst_n) begin
++        drain_selected_q <= 1'b0;
+         cu_parent_q <= '0;
+         cu_owner_q <= '0;
+         zvt_cancel_latch_q <= '0;
+@@ -1333,6 +1342,7 @@
+         zvt_cancel_latch_q <= '0;
+       end else begin
+         cu_parent_q <= cu_parent_d;
++        drain_selected_q <= drain_selected_d;
+         cu_owner_q <= cu_owner_d;
+         zvt_cancel_latch_q <= zvt_cancel_eff & cu_owner_busy;
+         if (cu_parent_fault || cu_dp_fault || |cu_instance_fault || vme_lsu_owner_err_o ||
+@@ -1515,8 +1525,21 @@
+       assign drain_match = drain_child_ok &&
+         (canceled || (cu_lookup(drain_in.tag) == (cu_mask_t'(1) << i) &&
+                       drain_parent.drain && !drain_parent.arrived && drain_in.result.w_valid));
+-      assign drain_rdy = drain_ready && drain_match;
+-      assign drain_fire = drain_vld && drain_rdy;
++      // Withhold ready on the first real child, never change payload/valid
++      // or block another instance. Cancellation always wins over the hold.
++      logic [31:0] drain_age_q;
++      wire drain_charge;
++      cn_cu_drain_gate u_response_gate (
++        .valid_i(drain_vld), .match_i(drain_match), .ready_i(drain_ready),
++        .cancel_i(canceled), .selected_i(drain_parent.hold), .first_i(drain_child == '0),
++        .remaining_i(drain_age_q < cu_hold_cycles_i), .ready_o(drain_rdy),
++        .fire_o(drain_fire), .charge_o(drain_charge)
++      );
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) drain_age_q <= '0;
++        else if (trap_flush_rvv || canceled || drain_fire) drain_age_q <= '0;
++        else if (drain_charge) drain_age_q <= drain_age_q + 1'b1;
++      end
+       assign cu_drain_last[i] = drain_fire && !canceled && drain_last;
+       assign cu_drain_tag[i] = drain_in.tag;
+       multi_fifo #(
+@@ -2534,6 +2557,16 @@
+ endmodule
+ 
+ `ifdef CN_CU_MULTI
++module cn_cu_drain_gate (
++  input wire valid_i, match_i, ready_i, cancel_i, selected_i, first_i, remaining_i,
++  output wire ready_o, fire_o, charge_o
++);
++  wire hold = selected_i && first_i && remaining_i && !cancel_i;
++  assign ready_o = ready_i && match_i && !hold;
++  assign fire_o = valid_i && ready_o;
++  assign charge_o = valid_i && ready_i && match_i && hold;
++endmodule
++
+ // One arbitration domain per architectural endpoint. A stalled transfer
+ // pins the search origin to its non-popping FIFO head. Advance only on
+ // handshake, skipping empty lanes (including non-power-of-two pools).

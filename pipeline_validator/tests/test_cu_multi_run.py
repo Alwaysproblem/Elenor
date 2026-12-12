@@ -12,10 +12,16 @@ from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, NativeRetirement, VmeTaskResult
 from pipeline_validator.cosim.cu_abi import CuSetupIdentity
-from pipeline_validator.cosim.cu_plan import check_bindings, resolve_plan
+from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD, check_bindings, resolve_plan
 from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
 from pipeline_validator.cosim.cu_tasks import _scheduled_chains, check_task_events, task_flags
-from pipeline_validator.cosim.native_cu import _check_pipeline_replay, _retirement_identity, _stimuli
+from pipeline_validator.cosim.native_cu import (
+  _check_pipeline_replay,
+  _quad_hold,
+  _compare_quad,
+  _retirement_identity,
+  _stimuli,
+)
 from pipeline_validator.cosim.native_vme_dual import collect_dispatches, verify_case_roles
 from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.cosim.tile_port import TaskKey
@@ -33,6 +39,8 @@ H = REPO_ROOT / "hardware/coral_nexus"
     ("cu_pair_task", (1,)),
     ("cu_pair_task", (0, 1)),
     ("cu_dual_chain", (0,)),
+    ("cu_dual_chain", (0, 1)),
+    ("cu_dual_chain", (1, 0)),
     ("cu_pipeline3", (0,)),
   ],
 )
@@ -105,16 +113,77 @@ def test_partial_or_unimplemented_schedule_is_not_a_multi_pass(change):
     resolve_plan(doc | change)
 
 
-def test_quad_schema_does_not_authorize_a_launch_or_a_physical_route():
-  doc = yaml.safe_load((H / "verification/scenarios/cu_pair_task_onetile.yaml").read_bytes())
-  doc["target"] = "cu_c2_n4"
-  with pytest.raises(CosimInputError, match="no CU execution provider"):
-    resolve_plan(doc)
+def test_quad_requires_both_cold_controls_and_does_not_authorize_a_physical_route():
+  doc, kernel = _schedule("cu_quad")
+  for modes in (["ctx0", "ctx1"], ["dual"], ["dual", "ctx0", "ctx1"]):
+    with pytest.raises(CosimInputError, match="cold controls"):
+      resolve_plan(doc | {"modes": modes})
+  t = yaml.safe_load((H / "configs/cu_c2_n4.yaml").read_bytes())
+  actions = kernel["setup_policy"]["actions"]
+  chains = [a for a in actions if a["kind"] == "chain"]
+  chains[1].update(logical_slot=chains[0]["logical_slot"], bank=1)
+  with pytest.raises(CosimInputError, match="per granted slot"):
+    _scheduled_chains(kernel["setup_policy"], t, {0, 1})
   with pytest.raises(CosimInputError, match="unknown fields"):
     resolve_plan(doc | {"physical_instance": 3})
   for target in ("n4_unit_only", "cu_c2_n4_rvv"):
     with pytest.raises(CosimInputError, match="scenario.target"):
       resolve_plan(doc | {"target": target})
+
+
+def test_reverse_order_cannot_hide_fixed_context_partitions():
+  def window(order, mapping):
+    tasks = {c: {"phase": {"accepted": order[c], "mapping": mapping[c]}} for c in (0, 1)}
+    return {"witnesses": {"tasks": tasks}, "flags": [], "outputs": {}, "retirements": 2}
+
+  groups = ([1, 4], [2, 8])
+  base = window((10, 20), groups)
+  with pytest.raises(CaptureError, match="actual phase grants"):
+    _compare_quad(base, window((10, 20), groups[::-1]), "reversed")
+  with pytest.raises(CaptureError, match="fixed Context partition"):
+    _compare_quad(base, window((20, 10), ([4, 1], [8, 2])), "reversed")
+
+
+def test_quad_drain_hold_targets_the_unique_first_drain():
+  def base(edges: dict[int, tuple[int, int]]) -> dict:
+    return {
+      "witnesses": {
+        "tasks": {
+          ctx: {
+            "chains": [
+              {
+                "entry": {"action": 3 + slot},
+                "parents": [{"step": "drain", "e2": edge, "op_seq": 7 + 10 * ctx + slot}],
+              }
+              for slot, edge in enumerate(edges[ctx])
+            ]
+          }
+          for ctx in (0, 1)
+        }
+      }
+    }
+
+  first = _quad_hold(base({0: (60, 70), 1: (50, 80)}))
+  assert first == {"kind": "hold_drain", "ctx": 1, "action": 3, "operand": 17, "hold": QUAD_DRAIN_HOLD}
+  with pytest.raises(CosimInputError, match="ambiguous"):
+    _quad_hold(base({0: (50, 70), 1: (50, 80)}))
+
+
+def test_quad_hold_must_delay_its_drain_and_each_variant_has_its_own_check():
+  def window(delivered: int, inject: dict) -> dict:
+    tasks: dict = {
+      c: {"phase": {"accepted": 10 * (c + 1), "mapping": [c, 1]}, "chains": [{"parents": [{"step": "mac"}]}]}
+      for c in (0, 1)
+    }
+    tasks[1]["chains"].append({"parents": [{"step": "drain", "op_seq": 17, "delivered": delivered}]})
+    return {"witnesses": {"tasks": tasks}, "flags": [], "outputs": {}, "retirements": 2, "inject": inject}
+
+  inject = {"kind": "hold_drain", "ctx": 1, "action": 3, "operand": 17, "hold": QUAD_DRAIN_HOLD}
+  _compare_quad(window(90, {}), window(151, inject), "hold")
+  with pytest.raises(CaptureError, match="not delayed"):
+    _compare_quad(window(90, {}), window(90, inject), "hold")
+  with pytest.raises(CaptureError, match="without a dedicated comparison"):
+    _compare_quad(window(90, {}), window(120, inject), "relaxed")
 
 
 def _schedule(case):

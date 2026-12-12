@@ -7,6 +7,7 @@ its mode. The versioned selector consumer checks each actual select/parent pair.
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from collections import Counter
 from collections.abc import Iterator
@@ -104,6 +105,7 @@ class Phase:
   stream: bool = False
   waits: dict[int, dict] = field(default_factory=dict)
   loads: dict[int, int] = field(default_factory=dict)
+  retired_flags: dict[int, int] = field(default_factory=dict)
 
 
 def bind_phase(
@@ -189,6 +191,7 @@ def _pcs(text: bytes, loops: list[dict]) -> Iterator[int]:
 class _Replay:
   def __init__(self, phase: Phase, program: Any, kernel: dict, progress: dict):
     self.phase = phase
+    self.quad = program.target["capabilities"]["physical_instance_count"] == 4
     self.text = program.image.text
     self.pcs = _pcs(self.text, progress["loops"])
     self.operations = kernel["setup_policy"]["operations"]
@@ -222,6 +225,11 @@ class _Replay:
     ):
       fail(f"retirement differs from loaded instruction/owner stream at op_seq={seq}")
     self.seq += 1
+    if self.quad:
+      if uint(r, "replace_fflags", 1):
+        fail("unexpected flag replacement in dual-chain program")
+      if uint(r, "flags_valid", 1) and (bits := uint(r, "fflags", 5)):
+        phase.retired_flags[seq] = bits
     op = _form(word, multi=True)
     rs = (word >> 15) & 31
     value = self.gpr[rs]
@@ -248,7 +256,7 @@ class _Replay:
       phase.waits[rs] = {"action": action, "op_seq": seq, "retired": edge}
       if action["stage"] == "chain_open":
         selector.complete(phase.chains[action["logical_chain"]].binding)
-    elif op == "vle16.v" and phase.stream:
+    elif op == "vle16.v" and (phase.stream or self.quad):
       self.inputs[(word >> 7) & 31] = seq
       phase.loads[seq] = edge
     elif op == "nexus.cu.chain.end":
@@ -291,7 +299,7 @@ class _Replay:
       self.selection = None
       if matrix.step == "drain":
         self.wide_rows[(word >> 7) & 31] = parent
-      if matrix.step == "mac" and phase.stream:
+      if matrix.step == "mac" and (phase.stream or self.quad):
         vs2 = (word >> 20) & 31
         parent.sources = tuple(self.inputs.pop(reg) for reg in (vs2, vs2 + 4, rs, rs + 4))
     elif op == "vfncvtbf16.f.f.w":
@@ -329,8 +337,9 @@ def replay_instructions(
   progress: dict,
   first: int,
   last: int,
-) -> None:
+) -> str | None:
   tasks = {c: _Replay(p, programs[c], kernels[c], progress[c]) for c, p in phases.items()}
+  identity = hashlib.sha256() if any(task.quad for task in tasks.values()) else None
   previous = (first, -1)
   with path.open("rb") as stream:
     for line in stream:
@@ -347,7 +356,11 @@ def replay_instructions(
       ):
         fail("invalid native retirement or edge/lane order")
       previous = edge, lane
+      if identity is not None:
+        # Native order, not per-owner order or a hash of the reported summary.
+        identity.update(struct.pack("<7I", 0, *words[:6]))
       retirement = dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))
       tasks[retirement["ctx_slot"]].accept(retirement, edge)
   for task in tasks.values():
     task.finish()
+  return identity.hexdigest() if identity is not None else None

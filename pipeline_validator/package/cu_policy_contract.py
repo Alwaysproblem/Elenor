@@ -28,11 +28,12 @@ from .binding_ir import (
 
 SCHEMA = "cn_cu_setup_policy/v1"
 OPERATION_SCHEMA = "cn_cu_setup_policy/v2"
-# This set also gates cu_frame packages and W1 budgets. A staging extension is not an admission.
-TARGETS = frozenset({"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"})
+# The R4 target is operation-only. Never add it to the legacy body or infer v2 from a digest.
+V1_TARGETS = frozenset({"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"})
 U32 = (1 << 32) - 1
 _HEADER = ["schema", "target_sha256", "frame_bytes", "bindings", "actions", "task_pairs", "events"]
 QUAD_TARGET = "cu_c2_n4"
+TARGETS = V1_TARGETS | {QUAD_TARGET}
 _QUAD = H / "protocol/cu_quad_v1.json"
 _EXTENDS = {
   "geometry": "protocol/cu_target_v1.yaml",
@@ -91,7 +92,7 @@ def operation_targets() -> tuple[str, ...]:
   if (
     spec["schema"] != "cn_cu_operation/v2"
     or spec["policy"]["schema"] != OPERATION_SCHEMA
-    or set(names) != TARGETS - {"cu_c2_n1"}
+    or set(names) != V1_TARGETS - {"cu_c2_n1"}
   ):
     raise PackageError("CU_OPERATION_VERSION", _EXTENDS["operations"])
   return (*names, QUAD_TARGET)
@@ -280,7 +281,7 @@ def _committed_bytes(policy: dict[str, Any], expected_sha256: str) -> bytes:
 
 def validate_setup_policy(policy: dict[str, Any], *, target: dict[str, Any], expected_sha256: str) -> bytes:
   """Return the checked v1 bytes to stage; never infer an upgrade from the body."""
-  normative = _verified_target(target, TARGETS)
+  normative = _verified_target(target, V1_TARGETS)
   _fields(policy, _HEADER, "$")
   _validate_sections(policy, normative, SCHEMA)
   return _committed_bytes(policy, expected_sha256)

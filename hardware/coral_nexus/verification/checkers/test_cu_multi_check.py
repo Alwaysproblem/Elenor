@@ -1,4 +1,4 @@
-"""T007 narrow checker controls and differential regrading of real passive captures.
+"""CU multi-instance controls and differential regrading of real passive captures.
 
 The unit-level lane tests below do not construct an execution witness. For an
 end-to-end mutation receipt use regrade_run on an already closed native pair.
@@ -7,31 +7,37 @@ end-to-end mutation receipt use regrade_run on an already closed native pair.
 from __future__ import annotations
 
 import hashlib
-import json
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_closure import _REUSE, _VISIBLE
-from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts, read_pair
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts, fail, read_pair
 from hardware.coral_nexus.verification.checkers.cu_multi_check import (
   _compute,
   _drain_fence,
   _Instance,
   _intersection,
+  _quad_hold,
+  _quad_intersection,
   _release_fence,
   _simultaneous_return,
   check_multi,
 )
 from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, decode_tss
 from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
+from pipeline_validator.package.binding_ir import canonical, parse_strict
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 
 
 def _chain(ctx: int, slot: int, n: int, bank: int = 0) -> Chain:
   routes = (ctx,) if n == 2 else (0, 2)
+  if n == 4:
+    routes = ((3, 1), (0, 2))[ctx]
   grant = PhaseGrant(TaskKey(1, 1, ctx, ctx), ContextKey(0, ctx, 7), 9, 5, routes)
   return Chain(ChainBinding(grant, slot, 1, slot, bank, routes[slot]), {"move_key": 10 + ctx + slot})
 
@@ -52,6 +58,8 @@ def test_simultaneous_flags_must_cross_instances_not_just_pe_blocks() -> None:
   witness = _simultaneous_return(19, 0, 0x0403)
   assert witness is not None
   assert (witness["flag_instances"], witness["flag_mask"]) == (0b101, 0x0403)
+  fourth = _simultaneous_return(20, 0, 0x8001)
+  assert fourth is not None and fourth["flag_instances"] == 0b1001
 
 
 @pytest.mark.parametrize("mt", [0, 4, 8, 12])
@@ -249,12 +257,205 @@ def test_only_actual_edge_sets_count_even_if_both_windows_overlap(n: int) -> Non
   assert [item["valid_lanes"] for item in hits[0]["instances"]] == [32, 16]
 
 
+def test_quad_cross_task_work_need_not_include_both_pairs_at_once() -> None:
+  chains = [_chain(ctx, slot, 4) for ctx in (0, 1) for slot in (0, 1)]
+  a, b, c, d = chains
+  a.macs = {11: 32, 12: 16}
+  b.macs = {11: 32}
+  c.macs = {13: 32}
+  d.macs = {12: 32, 13: 16}
+  rows = [{"edge": e, "instance": p} for e in range(11, 14) for p in (3, 0, 2, 1)]
+  quad: dict = {}
+  hits = _quad_intersection(rows, chains, quad)
+  assert quad == {"by_context": {0: [11], 1: [13]}, "all_four": []}
+  assert [hit["edge"] for hit in hits] == [12]
+  assert [(i["instance"], i["line"]) for i in hits[0]["instances"]] == [(3, 6), (2, 8)]
+  b.macs[12] = c.macs[12] = 16
+  hits = _quad_intersection(rows, chains, quad)
+  assert quad["all_four"] == [12]
+  assert {i["line"] for i in hits[0]["instances"]} == {6, 7, 8, 9}
+  assert [h["edge"] for h in _quad_intersection(rows, [c, d], quad)] == [12, 13]
+  assert quad["all_four"] == []
+
+
+def test_quad_cannot_stitch_serial_tasks_or_substitute_a_peer_for_own_pair() -> None:
+  chains = [_chain(ctx, slot, 4) for ctx in (0, 1) for slot in (0, 1)]
+  for chain, edge in zip(chains, (11, 11, 12, 12), strict=True):
+    chain.macs[edge] = 32
+  with pytest.raises(CaptureError, match="cross-Task"):
+    _quad_intersection([], chains, {})
+  chains[1].macs = {12: 32}
+  for scope in (chains[:2], chains):
+    with pytest.raises(CaptureError, match="same-Task"):
+      _quad_intersection([], scope, {})
+  with pytest.raises(CaptureError, match="private physical"):
+    _quad_intersection([], [chains[0], chains[0], *chains[2:]], {})
+
+
+def _quad_drain_phases() -> tuple[dict, Parent, Parent]:
+  """Two Contexts on instances (0, 1) and (2, 3); the earliest drain sits in chain 1."""
+  phases, drains = {}, []
+  for ctx, routes in enumerate(((0, 1), (2, 3))):
+    chains = {}
+    for slot in (0, 1):
+      grant = PhaseGrant(TaskKey(1, 1, ctx, ctx), ContextKey(0, ctx, 7), 9, 5, routes)
+      chains[slot] = Chain(ChainBinding(grant, slot, 1, slot, 0, routes[slot]), {"action": 3 + slot})
+      drains.append(_parent(chains[slot], "drain", 101 + 10 * ctx + slot, 0))
+    phases[ctx] = SimpleNamespace(chains=chains)
+  for parent, accepted in zip(drains, (40, 30, 50, 60), strict=True):
+    parent.accepted, parent.delivered = accepted, 150
+  return phases, drains[1], drains[2]
+
+
+def _quad_rows(*items: tuple[int, int, str, int | None]) -> list[dict]:
+  rows: list[dict] = [
+    {"edge": edge, "instance": p, "owner": {"ctx_slot": p // 2}, "pipeline": [], "compute": [], "D": []}
+    for edge in range(1, 201)
+    for p in range(4)
+  ]
+  for edge, instance, stage, tag in items:
+    rows[(edge - 1) * 4 + instance]["pipeline"].append({"stage": stage, "tag": tag, "child": 0})
+  return rows
+
+
+def test_quad_hold_follows_the_first_drain_of_either_chain_and_spares_the_peer() -> None:
+  phases, victim, peer = _quad_drain_phases()
+  rows = _quad_rows(
+    *[(edge, 1, "drain_hold", victim.tag) for edge in range(40, 104)], (104, 1, "drain", victim.tag)
+  )
+  rows[40 * 4 + 2]["compute"] = [{}]
+  inject: dict = {"kind": "hold_drain", "ctx": 0, "action": 4, "operand": victim.matrix.op_seq, "hold": 64}
+  hold = _quad_hold(rows, phases, inject)
+  assert (hold["instance"], hold["first"], hold["last"], hold["accepted"]) == (1, 40, 103, 104)
+  assert hold["peer_progress"] == {
+    "edge": 41, "ctx_slot": 1, "instance": 2, "stage": "compute", "line": 164
+  }
+  for field, value in (("ctx", 1), ("action", 3), ("operand", inject["operand"] + 1), ("hold", 63)):
+    with pytest.raises(CaptureError, match="drain hold differs"):
+      _quad_hold(rows, phases, inject | {field: value})
+  with pytest.raises(CaptureError, match="peer drain held"):
+    _quad_hold(_quad_rows((45, 2, "drain_hold", peer.tag)), phases, inject)
+  quiet = deepcopy(rows)
+  quiet[40 * 4 + 2]["compute"] = []
+  with pytest.raises(CaptureError, match="no independent peer progress"):
+    _quad_hold(quiet, phases, inject)
+  peer.accepted = victim.accepted
+  with pytest.raises(CaptureError, match="drain hold differs"):
+    _quad_hold(rows, phases, inject)
+
+
+def _quad_mutations(rows: list[dict], positive: dict, reject) -> None:
+  tasks = positive["tasks"]
+  hold = positive["quad"].get("hold")
+  if hold:
+    for offset, name, reason in (
+      (0, "short_hold", "scheduled release"),
+      (1, "lost_pending_child", "held drain response disappeared"),
+      (2, "changed_held_payload", "drain payload"),
+    ):
+      i = next(
+        j for j, r in enumerate(rows)
+        if r["edge"] == hold["first"] + offset and r["instance"] == hold["instance"]
+      )
+      changed = deepcopy(rows[i])
+      item = next(e for e in changed["pipeline"] if e["stage"] == "drain_hold")
+      if offset == 2:
+        item["data"][0] ^= 1
+      else:
+        changed["pipeline"].remove(item)
+      reject(name, {i: changed}, reason=reason)
+    keys = ("kind", "ctx", "action", "operand", "hold")
+    for field, value in (
+      ("kind", "operand_hold"),
+      ("ctx", 1 - hold["ctx"]),
+      ("action", hold["action"] + 1),
+      ("operand", hold["operand"] + 1),
+      ("hold", hold["hold"] + 1),
+    ):
+      alien = {k: hold[k] for k in keys} | {field: value}
+      reject(f"alien_hold_{field}", {0: rows[0]}, inject=alien, reason="drain hold differs")
+    return
+
+  if len(tasks) == 1:
+    i = next(
+      j for j, r in enumerate(rows)
+      if (v := r.get("vector")) and v["stage"] == "response" and not v["write"]
+    )
+    changed = deepcopy(rows[i])
+    changed["vector"]["data"][0] ^= 1
+    reject("wrong_w4_operand", {i: changed}, reason="wrong response data")
+    return
+
+  # The physical lane is fixed by the fault, not its owner, slot or chain.
+  i = next(j for j, r in enumerate(rows) if r["instance"] == 3 and r["compute"])
+  reject("missing_fourth_lane", {i: rows[i]}, omit_lane=True, reason="incomplete physical edge window")
+  ctx = rows[i]["owner"]["ctx_slot"]
+  peer = tasks[1 - ctx]
+  reject("borrowed_owner", {i: rows[i] | {"owner": peer["owner"]}}, reason="grant owner")
+  k = next(
+    j for j, r in enumerate(rows)
+    if any(e["stage"] == "e2" and e["instance_mask"] == 8 for e in r.get("frontend", ()))
+  )
+  changed = deepcopy(rows[k])
+  grant = next(e for e in changed["frontend"] if e["stage"] == "e2" and e["instance_mask"] == 8)
+  grant["instance_mask"] = 1 << (3 & 1)
+  reject("folded_instance_3", {k: changed}, reason="unauthorized E2")
+  k = next(j for j, r in enumerate(rows) if r.get("commit_mask", 0) & 8)
+  reject(
+    "missing_fourth_commit",
+    {k: rows[k] | {"commit_mask": rows[k]["commit_mask"] & 7}},
+    reason="missing simultaneous commit",
+  )
+  k = next(j for j, r in enumerate(rows) if r["instance"] == 3 and r["D"])
+  row = rows[k]
+  d = row["D"][0]
+  reject("early_am_free", {k: row | {"bank_live": 0}}, reason="physical AM lifetime")
+  reject(
+    "wrong_d_bank",
+    {k: row | {"D": [d | {"am_bank": 1 - d["am_bank"]}]}},
+    reason="active drain identity",
+  )
+
+  def response(owner: int) -> tuple[int, dict]:
+    chain = next(c for c in tasks[owner]["chains"] if c["logical_chain"] == d["logical_chain"])
+    tag = next(p["tag"] for p in chain["parents"] if p["drain_row"] == d["row"])
+    return next(
+      (j, e) for j, r in enumerate(rows) for e in r["pipeline"]
+      if e["tag"] == tag and e["stage"] == "drain" and e["child"] == 0
+    )
+
+  k, original = response(ctx)
+  other, borrowed = response(1 - ctx)
+  changed = rows[k] | {"pipeline": [borrowed if e is original else e for e in rows[k]["pipeline"]]}
+  reject(
+    "borrowed_drain",
+    {k: changed},
+    reason="without matching checked parent",
+    peer_line=other + 2,
+    original_tag=original["tag"],
+    borrowed_tag=borrowed["tag"],
+  )
+  # One Task may legitimately raise no VME flags. Exercise the high flag
+  # bits only on a launch in which a nonzero physical delta was present.
+  flag_row = next((j for j, r in enumerate(rows) if r.get("flag_mask", 0) & 0xF000), None)
+  if flag_row is not None:
+    reject(
+      "truncated_fourth_flags",
+      {flag_row: rows[flag_row] | {"flag_mask": rows[flag_row]["flag_mask"] & 0xFFF}},
+      reason="missing simultaneous commit or flag lane",
+    )
+
+
 def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
   """Mutate one obligation at a time without altering source captures or retirements."""
-  positive = check_multi(rows, window, **kwargs)
+  return _mutations(rows, window, check_multi(rows, window, **kwargs), **kwargs)
+
+
+def _mutations(rows: list[dict], window: dict, positive: dict, **kwargs) -> dict:
+  quad = positive.get("quad")
   shared = positive["common_mac_edges"]
   if not shared:
-    raise ValueError("need the N2 dual or N3 same-mt positive control")
+    raise ValueError("need a genuine multi-instance MAC intersection")
   concurrent = shared[0]["edge"]
   returns = positive["simultaneous_returns"]
   commits = [r["edge"] for r in returns if r["commit_mask"].bit_count() >= 2]
@@ -262,25 +463,48 @@ def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
   evidence = {}
   attempt = rows.copy()
 
-  def reject(name: str, changes: dict[int, dict], *, reason: str = "", **details) -> None:
+  def reject(
+    name: str,
+    changes: dict[int, dict],
+    *,
+    reason: str = "",
+    omit_lane: bool = False,
+    inject: dict | None = None,
+    **details,
+  ) -> None:
     index = next(iter(changes))
     changed = changes[index]
     for i, replacement in changes.items():
       attempt[i] = replacement
     try:
-      check_multi(attempt, window, **kwargs)
+      candidate = [r for r in rows if r["instance"] != changed["instance"]] if omit_lane else attempt
+      check_multi(candidate, window, **(kwargs if inject is None else kwargs | {"injection": inject}))
     except CaptureError as exc:
       if exc.verdict not in ("FAIL", "INCOMPLETE"):
         raise
-      if reason and (exc.verdict != "FAIL" or reason not in str(exc)):
+      expected = "INCOMPLETE" if omit_lane else "FAIL"
+      if reason and (exc.verdict != expected or reason not in str(exc)):
         raise AssertionError(f"{name} failed for the wrong reason: {exc}") from exc
       evidence[name] = {"edge": changed["edge"], "instance": changed["instance"], "reason": str(exc)}
+      if quad is not None:
+        evidence[name]["line"] = index + 2
       evidence[name].update(details)
     else:
       raise AssertionError(f"real-row mutation survived: {name}")
     finally:
       for i in changes:
         attempt[i] = rows[i]
+
+  result = {
+    "run": rows[0]["run"],
+    "common_mac_edges": len(shared),
+    "simultaneous_commit_edges": commits,
+    "simultaneous_flag_edges": flags,
+    "rejected": evidence,
+  }
+  if quad is not None:
+    _quad_mutations(rows, positive, reject)
+    return result | {"quad": quad}
 
   def change(name: str, field: str, stage: str, key: str = "", bit: int = 0, edge: int | None = None):
     for i, row in enumerate(rows):
@@ -510,25 +734,81 @@ def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
           replacement["release_mask"] |= bit
       replacements[i] = replacement
     reject(name, replacements, reason=reason, to_edge=target, ctx_slot=ctx)
-  return {
-    "run": rows[0]["run"],
-    "common_mac_edges": len(shared),
-    "simultaneous_commit_edges": commits,
-    "simultaneous_flag_edges": flags,
-    "rejected": evidence,
+  return result
+
+
+def _quad_admissions(program: Any, pins: tuple[int, ...], window: dict, services: dict) -> None:
+  """Reconcile ordered dispatches with W1, irrespective of physical arbitration."""
+  from pipeline_validator.cosim.cu_tasks import check_reservation
+  from pipeline_validator.cosim.native_vme_dual import collect_dispatches
+
+  tasks = window["admissions"]
+  dispatches = collect_dispatches(program.entry)
+  expected = [(i, role.context_id) for i, _, role in dispatches]
+  actual = [(t["owner"]["task_key"]["dispatch_ordinal"], t["owner"]["ctx_slot"]) for t in tasks]
+  if sorted(actual) != expected or tuple(ctx for _, ctx in expected) != pins:
+    fail("quad admissions differ from ordered pinned dispatches")
+  private = services["private_l2"]
+  authorized = {
+    (t["owner"]["ctx_slot"], t["owner"]["ctx_generation"], b["binding_id"], b["binding_generation"])
+    for t in tasks
+    for b in t["bindings"]
   }
+  backing = {(b["ctx_slot"], b["ctx_generation"], b["binding_id"], b["generation"]) for b in private}
+  if (
+    len(private) != len(authorized)
+    or len({b["backing_id"] for b in private if b["backing_id"] and b["allocation_id"]}) != len(private)
+    or backing != authorized
+  ):
+    fail("missing or aliased quad private L2 backing")
+  capacity = services["capacity"]
+  live, closed = capacity["admitted"], capacity["closed"]
+  refs = services["program"]["admitted"]
+  count = len(tasks)
+  pairs = program.target["capabilities"]["task_limit"]
+  if (
+    len(live) != count
+    or len(refs) != count
+    or len(live[-1]["holders"]) != count
+    or live[-1]["used_pairs"] != pairs * count
+    or len({h["txn_id"] for h in live[-1]["holders"]}) != count
+    or closed["holders"]
+    or closed["used_pairs"]
+    or closed["used_terminals"]
+    or closed["reserves"] != count
+    or closed["releases"] != count
+    or services["program"]["releases"] != count
+  ):
+    fail("incomplete quad W1 or PROGRAM capacity closure")
+  setup = program.setup
+  for task, snapshot, ref in zip(tasks, live, refs, strict=True):
+    owner = task["owner"]
+    holders = [h for h in live[-1]["holders"] if h["owner"] == owner and h["state"] == "accepted"]
+    if (
+      len(holders) != 1
+      or ref["owner"] != owner
+      or ref["epoch"] != setup.program_epoch
+      or ref["slot_address"] != setup.slot_address
+      or ref["bytes_served"] != setup.text_bytes
+      or not 1 <= ref["refs"] <= count
+    ):
+      fail("wrong admitted quad owner or PROGRAM pin")
+    check_reservation(snapshot, owner, setup, program.target, pairs, holders[0]["txn_id"])
 
 
 def regrade_run(scenario: Path, dest: Path) -> dict:
   """Read-only regrade. Set PYTHONPATH=.:hardware/coral_nexus/verification/oracle."""
+  return _regrade_pair(scenario, dest, reference_only=False)
+
+
+def _regrade_pair(scenario: Path, dest: Path, *, reference_only: bool) -> dict:
   from cu_scenarios import load_task_case
 
-  from hardware.coral_nexus.verification.checkers.cu_edges_check import fail
+  from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import CONTRACT
   from pipeline_validator.cosim.cu_capture import file_sha256
   from pipeline_validator.cosim.cu_execution import compile_cu
   from pipeline_validator.cosim.cu_plan import MODE_PINS, check_bindings, resolve_plan
   from pipeline_validator.cosim.cu_tasks import check_task_events, task_inputs
-  from pipeline_validator.package import parse_strict
   from pipeline_validator.package.binding_ir import H
   from pipeline_validator.package.cu_operand import operand_stream
 
@@ -538,7 +818,18 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
   target = yaml.safe_load(config.read_bytes())
   n = target["capabilities"]["physical_instance_count"]
   mode = dest.parent.name
+  if mode not in doc["modes"]:
+    fail("unscheduled multi-instance launch mode")
   pins = MODE_PINS[mode]
+  base = None
+  if n == 4 and dest.name != "base":
+    if mode != "dual" or dest.name not in ("reversed", "hold"):
+      fail("unknown quad cold launch")
+    # Rebuild the base before loading the variant, keeping just one dense
+    # capture in memory. A report by itself cannot authorize the perturbation.
+    base = _regrade_pair(scenario, dest.with_name("base"), reference_only=True)
+    if dest.name == "reversed":
+      pins = pins[::-1]
   normal, passive = dest / "normal", dest / "passive"
   rows, window = read_pair(normal, passive, instances=n)
   identity = parse_strict((passive / "manifest.json").read_text())
@@ -547,7 +838,7 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
   kernel = program.image.to_dict()["binding_manifest"]["kernels"][0]
   check_bindings(doc, kernel)
   progress = parse_strict((root / program.slot / "cu_progress.json").read_text())
-  cases = {c: load_task_case(oracle, doc["case"], c) for c in pins}
+  cases = {c: load_task_case(oracle, doc["case"], c, quad=n == 4) for c in pins}
   inputs = task_inputs(program, cases, kernel)
   services = parse_strict((passive / "services.json").read_text())
   admissions = {
@@ -555,7 +846,14 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
   }
   check_task_events(services["task_events"], admissions)
   edges = file_sha256(passive / "edges.jsonl")
-  report = json.loads((dest / "report.json").read_bytes())
+  report = parse_strict((dest / "report.json").read_text())
+  digests = {
+    str(Path(run) / name): file_sha256(dest / run / name)
+    for run in ("normal", "passive")
+    for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
+  }
+  if n == 4:
+    digests["passive/request.json"] = file_sha256(passive / "request.json")
   if (
     identity["target_sha256"] != file_sha256(config)
     or identity["release_sha256"] != file_sha256(root / "release.yaml")
@@ -564,22 +862,63 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
     or schedule["scenario_sha256"] != file_sha256(scenario)
     or schedule["package_hash"] != program.image.package_hash
     or schedule["schedule_sha256"] != program.program.source_hash
-    or schedule["pins"] != list(pins)
+    or canonical(schedule["pins"]) != canonical(pins)
     or schedule["mode"] != mode
     or schedule["instances"] != n
     or services != parse_strict((normal / "services.json").read_text())
     or report["edges_sha256"] != edges
-    or report["evidence_sha256"]
-    != {
-      str(Path(run) / name): file_sha256(dest / run / name)
-      for run in ("normal", "passive")
-      for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
-    }
+    or report["evidence_sha256"] != digests
   ):
     fail("capture, service journal or workload differs from native admission")
   grade = regrade_mutations
   injection = None
-  if operand_stream(kernel["setup_policy"]):
+  if n == 4:
+    _quad_admissions(program, pins, window, services)
+    inject = schedule["inject"]
+    if base is not None and any(
+      identity[k] != base["identity"][k]
+      for k in ("library_sha256", "build_sha256", "work_tree_digest", "source")
+    ):
+      fail("quad control and base do not share the same native build")
+    if dest.name == "hold":
+      from pipeline_validator.cosim.native_cu import _quad_hold
+
+      if base is None or canonical(inject) != canonical(_quad_hold(base)):
+        fail("quad hold differs from the first drain E2 of the authenticated base")
+      injection = inject
+    elif inject != {}:
+      fail("unscheduled quad stimulus")
+    bindings = {
+      name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
+      for name, b in program.bindings.items()
+    }
+    if (
+      schedule["bindings"] != bindings
+      or schedule["case"] != program.release.scenario["name"]
+      or schedule["case"] != doc["case"]
+      or schedule["slot"] != program.slot
+      or schedule["schema"] != doc["schema"]
+      or schedule["oracle_source"] != file_sha256(H / "verification/oracle/cu_scenarios.py")
+      or identity["program_epoch"] != program.setup.program_epoch
+      or identity["residency"] != "cold"
+      or identity["observation_contract_sha256"] != file_sha256(CONTRACT)
+      or identity["numeric_profile_sha256"] != file_sha256(H / "protocol/w3_numeric_profile_v1.yaml")
+      or identity["elf_sha256"] != {s: file_sha256(root / s / "image.elf") for s in ("A", "B")}
+      or report["verdict"] != "PASS"
+      or report["inject"] != inject
+      or report["admissions"] != window["admissions"]
+      or report["flags"] != window["flags"]
+      or report["outputs"] != window["outputs"]
+      or report["retirement_identity_sha256"] != services["retirement_identity_sha256"]
+      or report["retirements"] != services["retirements"]
+      or services["retirements"] != len(pins) * sum(progress["effective_forms"].values())
+      or services["cycles"] != window["group_end_cycle"]
+      or report["cycles"] != services["cycles"]
+      or report["withheld"] != services["withheld"]
+      or any(services[k] for k in ("delays", "withheld", "faults", "residual_pending", "unclosed"))
+    ):
+      fail("quad schedule, workload or closed service transcript differs from native capture")
+  elif operand_stream(kernel["setup_policy"]):
     from hardware.coral_nexus.verification.checkers.test_cu_pipeline_check import regrade_pipeline
     from pipeline_validator.cosim.native_cu import _stimuli
 
@@ -601,16 +940,33 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
       fail("stream stimulus or admission differs from the sealed run")
     injection = inject | {"delays": services["delays"], "withheld": services["withheld"]}
     grade = regrade_pipeline
-  result = grade(
-    rows,
-    window,
-    instances=n,
-    programs=dict.fromkeys(pins, program),
-    kernels=dict.fromkeys(pins, kernel),
-    cases=cases,
-    progress=dict.fromkeys(pins, progress),
-    external=services["requests"],
-    retirements=passive / "retirements.jsonl",
-    injection=injection,
-  )
+  args: dict[str, Any] = {
+    "instances": n,
+    "programs": dict.fromkeys(pins, program),
+    "kernels": dict.fromkeys(pins, kernel),
+    "cases": cases,
+    "progress": dict.fromkeys(pins, progress),
+    "external": services["requests"],
+    "retirements": passive / "retirements.jsonl",
+    "injection": injection,
+  }
+  if n == 4:
+    positive = check_multi(rows, window, **args)
+    if (
+      canonical(positive) != canonical(report["witnesses"])
+      or positive["quad"]["retirement_identity_sha256"] != services["retirement_identity_sha256"]
+    ):
+      fail("published witnesses or retirement identity differ from authenticated capture")
+    observed = report | {"witnesses": positive}
+    if reference_only:
+      return observed | {"identity": identity}
+    if base is not None:
+      from pipeline_validator.cosim.native_cu import _compare_quad
+
+      _compare_quad(base, observed, dest.name)
+    result = _mutations(rows, window, positive, **args)
+    if base is not None:
+      result["base_edges_sha256"] = base["edges_sha256"]
+  else:
+    result = grade(rows, window, **args)
   return result | {"edges_sha256": edges, "retirements_sha256": file_sha256(passive / "retirements.jsonl")}

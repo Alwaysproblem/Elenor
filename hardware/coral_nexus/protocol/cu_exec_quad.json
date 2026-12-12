@@ -1,0 +1,7 @@
+{
+  "schema": "cn_cu_exec_quad/v1",
+  "target": "cu_c2_n4",
+  "t002_candidate_sha256": "8c13d371eeaae9f24f481ad01a2a1aabc6bc228d700c922dae9179de18c474d8",
+  "t002_seal_sha256": "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705",
+  "projection_sha256": "9b138be276e25836cac8f075c2704796ed9f2dc0412453a30160f8aa5fc5e2e3"
+}

@@ -1,0 +1,11 @@
+--- a/memory/mfe_top.sv
++++ b/memory/mfe_top.sv
+@@ -419,7 +419,7 @@
+   always_comb begin
+     rsp_match = 1'b0; rsp_idx = '0;
+     for (int i = 0; i < INFLIGHT; i++)
+-      if (rstate[i] == S_WAIT && r_wtxn[i] == mem_rsp_i.txn_id && mem_rsp_i.slice_id == 32'd0 &&
++      if (rstate[i] == S_WAIT && mem_rsp_i.slice_id == 32'd0 &&
+           r_bgen[i] == mem_rsp_i.binding_generation && !rsp_match) begin
+         rsp_match = 1'b1; rsp_idx = SW'(i);
+       end

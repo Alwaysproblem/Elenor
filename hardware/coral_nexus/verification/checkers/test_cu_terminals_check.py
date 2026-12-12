@@ -1,4 +1,4 @@
-"""Isolated cancellation invariants and read-only U4 regrading of actual cold pairs.
+"""Isolated cancellation invariants and read-only W6 regrading of actual cold pairs.
 
 The small tests exercise queue transitions, not a fabricated execution. Only
 regrade_run can produce the paired native mutation receipt.
@@ -176,6 +176,83 @@ def _mutations(c: _Capture, grade: dict) -> dict:
 
   def failed(item: dict) -> bool:
     return item["status"] == 2
+
+  if grade["instances"] == 4:
+    quad = grade["quad"]
+    last = grade["instances"] - 1
+    route = next(r for r in quad["routes"] if r["instance"] == last)
+    fourth_tag = next(
+      s["tag"]
+      for s in grade["tasks"][route["ctx_slot"]]["settlements"]
+      if s["instance"] == last and s["kind"] == "commit"
+    )
+    event("lost_fourth_failure", "w6", "w6:", match=lambda e: e["move_key"] == route["move_key"])
+    event("lost_move_credit", "submit", "descriptor credit", "credit_delta", bus="transport")
+    event("false_late_credit", "state", "old-generation", "late_delta")
+    event(
+      "lost_peer_completion",
+      "task_msg",
+      "TASK_COMPLETION",
+      "fire",
+      match=lambda e: e["completion"] and e["fire"] and e["owner"]["ctx_slot"] != quad["target_ctx"],
+    )
+    event(
+      "fourth_return_wrong_tag",
+      "settle",
+      "matching checked parent",
+      "tag",
+      bus="pipeline",
+      bit=45,
+      match=lambda e: e["tag"] == fourth_tag,
+    )
+    tag_row = next(
+      i
+      for i, row in enumerate(c.rows)
+      if any(e["stage"] == "e2" and e["tag"] == fourth_tag for e in row.get("frontend", ()))
+    )
+
+    def fold_route(row: dict) -> None:
+      e2 = next(e for e in row["frontend"] if e["stage"] == "e2" and e["tag"] == fourth_tag)
+      e2["instance_mask"] = 1 << (last % (grade["instances"] // 2))
+
+    change("fold_fourth_route", tag_row, fold_route, "unauthorized E2")
+    target = grade["tasks"][quad["target_ctx"]]
+    idx = next(i for i, r in enumerate(c.rows) if not r["instance"] and r["edge"] == target["clear"])
+
+    def early_credit(row: dict) -> None:
+      state = next(
+        e for e in row["closure"] if e["stage"] == "state" and e["ctx_slot"] == quad["target_ctx"]
+      )
+      state["busy"] &= ~_OLD
+      state["flags"] |= _REUSE
+
+    change("early_endpoint_credit", idx, early_credit, "old endpoint credit")
+    # Keep the total unchanged while borrowing a reserved record from the peer.
+    capacity = deepcopy(c.services["capacity"])
+    a, b = capacity["admitted"][-1]["holders"]
+    a["terminal_records"] -= 1
+    b["terminal_records"] += 1
+    reject(
+      "borrowed_terminal_credit",
+      "terminal credit",
+      replace(c, services=c.services | {"capacity": capacity}),
+    )
+    # Swap real owner payloads on both the wire and the Group journal,
+    # preserving each beat's sequence and time. Both keys are still legal.
+    cancel = c.services["cancel"]
+    commands = cancel["accepted"]
+    swapped = [a | {"fields": b["fields"]} for a, b in zip(commands, reversed(commands), strict=True)]
+    changed = c.services["link"].copy()
+    replacements = iter(swapped)
+    for index, beat in enumerate(changed):
+      if not beat["body"] and beat["channel"] == "CTRL" and beat["direction"] == "G2T":
+        msg = wire.unpack(bytes.fromhex(beat["hex"]))
+        if msg.message == "CANCEL_TASK":
+          payload = wire.pack(msg.message, next(replacements)["fields"], msg.message_seq)
+          changed[index] = beat | {"hex": payload.hex()}
+    services = c.services | {"cancel": cancel | {"accepted": swapped}, "link": changed}
+    reject("redirected_cancel", "owner cancel", replace(c, services=services))
+    return evidence
 
   for field in (
     "tile_id",

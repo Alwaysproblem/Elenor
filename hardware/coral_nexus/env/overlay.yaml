@@ -571,6 +571,18 @@ entries:
     dst: nexus/protocol/CU_PROTOCOL_FREEZE.v3.json
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_exec_quad.json
+    dst: nexus/protocol/cu_exec_quad.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json
+    dst: nexus/protocol/CU_PROTOCOL_FREEZE.v4.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_quad_v1.json
+    dst: nexus/protocol/cu_quad_v1.json
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/protocol/cu_operation_v2.yaml
     dst: nexus/protocol/cu_operation_v2.yaml
     mode: add
@@ -585,6 +597,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/configs/cu_c2_n3.yaml
     dst: nexus/protocol/cu_c2_n3.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/configs/cu_c2_n4.yaml
+    dst: nexus/protocol/cu_c2_n4.yaml
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cu_exec_n1_provider.inc

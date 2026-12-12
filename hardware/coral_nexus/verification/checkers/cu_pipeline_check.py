@@ -18,7 +18,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import Counts, fa
 from hardware.coral_nexus.verification.checkers.cu_execution_check import _missing
 from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, Phase
 
-# cu_c2_n3: 16x16 BF16 TK2, 32 K rows in each of two 1024 B sides.
+# Shared CU full-block geometry: 16x16 BF16 TK2, 32 K rows in each 1024 B side.
 _LINE = struct.Struct("<8I")
 _SIDE = 32 * _LINE.size
 _KEY = frozenset(("ctx_slot", "ctx_generation", "phase_generation", "block", "operand_group"))
@@ -43,7 +43,7 @@ def _words(item: dict, key: str, expected: tuple[int, ...]) -> None:
     fail(f"wrong {item.get('stage', 'operand RAM')} {key} words")
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _reference(a: bytes, b: bytes, last_tn: int) -> tuple:
   """C047, keyed only by the immutable inputs and independent oracle tail.
 

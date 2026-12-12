@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from functools import lru_cache
 from typing import Any
@@ -10,6 +11,7 @@ import yaml
 
 from ..execution_ir import ExecGroupActionOp, ExecTileGroupTask, ExecTileRoleBinding, launch_descriptors
 from .binding_ir import (
+  REPO,
   H,
   PackageError,
   _fields,
@@ -17,15 +19,55 @@ from .binding_ir import (
   _linked_slot,
   _view,
   canonical,
+  parse_strict,
   slot_program_id_map,
 )
-from .cu_policy_contract import TARGETS, policy_capacity
+from .cu_policy_contract import QUAD_TARGET, TARGETS, policy_capacity, quad_profile
 from .cu_progress import audit_cu_progress, report_digest
 
 
 @lru_cache(maxsize=1)
 def _rules() -> dict:
   return yaml.safe_load((H / "protocol/w5_cu_package.contract.yaml").read_bytes())
+
+
+def quad_execution() -> tuple[bytes, bytes]:
+  """Authenticate the R4 extension of the v2 projection before W5, W1 or ABI use."""
+  protocol = H / "protocol"
+  raw = (protocol / "cu_exec_quad.json").read_bytes()
+  seal = (protocol / "CU_PROTOCOL_FREEZE.v4.json").read_bytes()
+  freeze = parse_strict(seal.decode())
+  candidate = freeze.get("candidate") if isinstance(freeze, dict) else None
+  candidate = candidate if isinstance(candidate, dict) else {}
+  document = parse_strict(raw.decode())
+  subject = hashlib.sha256((json.dumps(candidate, sort_keys=True, indent=2) + "\n").encode()).digest()
+  profile = quad_profile()
+  if (
+    freeze["schema"] != "cn_cu_g1_freeze/v1"
+    or freeze.get("candidate_sha256") != subject.hex()
+    or candidate.get("schema") != "cn_cu_g1_candidate/v1"
+    or candidate.get("review_revision") != 4
+    or candidate.get("extends_seal_sha256") != profile["extends_seal_sha256"]
+    or document
+    != {
+      "schema": "cn_cu_exec_quad/v1",
+      "target": QUAD_TARGET,
+      "t002_candidate_sha256": subject.hex(),
+      "t002_seal_sha256": hashlib.sha256(seal).hexdigest(),
+      "projection_sha256": hashlib.sha256((protocol / "cu_exec_multi.json").read_bytes()).hexdigest(),
+    }
+  ):
+    raise PackageError("CU_TARGET", QUAD_TARGET, "quad execution requires the R4-bound v2 projection")
+  for path in (
+    H / f"configs/{QUAD_TARGET}.yaml",
+    protocol / "cu_quad_v1.json",
+    protocol / "w3_vme_mode_tables_v1.json",
+    *(H / rel for rel in profile["extends"].values()),
+  ):
+    key = path.relative_to(REPO).as_posix()
+    if hashlib.sha256(path.read_bytes()).hexdigest() != candidate["members"].get(key):
+      raise PackageError("CU_TARGET", str(path), "not a member of the accepted quad profile")
+  return raw, subject
 
 
 def target_fingerprint(config: dict) -> dict[str, Any]:
@@ -36,6 +78,8 @@ def target_fingerprint(config: dict) -> dict[str, Any]:
     or canonical(config) != canonical(yaml.safe_load((H / f"configs/{name}.yaml").read_bytes()))
   ):
     raise PackageError("CU_TARGET", "$.target", "an independent canonical CU configuration is required")
+  if name == QUAD_TARGET:
+    quad_execution()
   p = config["capabilities"]
   sizes = p["block_geometry"]
   params = json.loads((H / "configs/params.d/upstream_coralnpu.json").read_bytes())["params"]

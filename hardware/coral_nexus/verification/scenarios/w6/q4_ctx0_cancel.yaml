@@ -1,0 +1,13 @@
+# Both Tasks have live MACs. Cancel Context 0; the Group also stops its peer.
+case: Q4-0
+inject:
+  plan: hardware/coral_nexus/verification/scenarios/cu_quad_onetile.yaml
+  plan_sha256: d1faacf8ecf8226abbff887007a28cabbe2375000e89a09a2cd11bb995687361
+  package_root: out/coral_nexus/T014/packages
+  release_sha256: afff7ef62ce1b75fa1e507c02cd8cbbba111f9467c87f7ad4d6589c3d8f68d67
+  oracle_sha256: 47b95e9d51b8564c24f7077533d51d992af4bc87cfa1bd4e061bc7bf3f14238a
+  mode: dual
+  trigger: dual_mac
+  ctx: 0
+expect:
+  native: { terminals: 2, late_drops: 0, fault_reports: 0 }

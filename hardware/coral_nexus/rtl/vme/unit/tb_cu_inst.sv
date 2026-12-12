@@ -1,7 +1,15 @@
 // Directed stage-boundary exercise. The instruction and response buses are
 // independently driven. No testbench arithmetic is substituted for the DUT.
 `timescale 1ns/1ps
-`ifdef CN_CU_TERMINALS
+// The quad schedule extends the terminal bench, never the N=3 single-Task body.
+`ifdef CN_CU_QUAD
+`ifndef CN_CU_TERMINALS
+`define CN_CU_TERMINALS
+`endif
+`endif
+`ifdef CN_CU_QUAD
+module tb_cu_quad;
+`elsif CN_CU_TERMINALS
 module tb_cu_terminals;
 `else
 module tb_cu_inst;
@@ -10,6 +18,8 @@ module tb_cu_inst;
   import c038_scalar_pkg::*;
   import vme_policy_pkg::*;
   `include "cu_exec_carriers.svh"
+  localparam int N=`CN_CU_INSTANCES, FLAG_LANES=4*N;
+  localparam logic [1:0][1:0] PAIRS={N==4 ? 2'd2 : 2'd1,2'd2};
   bit clk,rst_n,valid,ctx,selecting;
   bit [31:0] inst,seqno;
   bit [1:0] cancel,redirect;
@@ -21,8 +31,8 @@ module tb_cu_inst;
   bit [3:0][3:0] step,mt;
   bit [3:0][31:0] pc,mtype,vtype,drain;
   bit [3:0][63:0] tag;
-  bit [2:0] commit;
-  bit [2:0][63:0] returned;
+  bit [N-1:0] commit;
+  bit [N-1:0][63:0] returned;
   wire [1:0] armed,idle;
   wire [1:0][3:0] route;
   wire [3:0] reject;
@@ -69,9 +79,9 @@ module tb_cu_inst;
   wire settle_fault;
   bit [1:0] rv_done;
   bit [1:0][31:0] rv_seq;
-  logic [1:0][2:0] accepted_route;
-  wire [2:0][15:0] complete_gen;
-  wire [2:0] complete_ctx;
+  wire [1:0][N-1:0] accepted_route;
+  wire [N-1:0][15:0] complete_gen;
+  wire [N-1:0] complete_ctx;
   wire [3:0] accepted_ctx,move;
   wire [3:0][15:0] accepted_gen;
   word_t [1:0] epoch;
@@ -84,11 +94,11 @@ module tb_cu_inst;
     assign accepted_ctx[i]=tag[i][0];
     assign accepted_gen[i]=tag[i][60:45];
   end
-  for(genvar i=0;i<3;i++) begin
+  for(genvar i=0;i<N;i++) begin
     assign complete_ctx[i]=returned[i][0];
     assign complete_gen[i]=returned[i][60:45];
   end
-  for(genvar c=0;c<2;c++) assign accepted_route[c]=route[c][2:0];
+  for(genvar c=0;c<2;c++) assign accepted_route[c]=route[c][N-1:0];
   wire [1:0] engine_closed=idle & {outstanding[1]==0,outstanding[0]==0};
   bit [1:0] end_drain=2'b11;
   c040_endpoint_pkg::launch_desc_t [63:0] views;
@@ -98,9 +108,9 @@ module tb_cu_inst;
   bit [1:0][5:0] desc_count;
   bit [2:0][63:0] binding;
   word_t [1:0] frame_size,frame_gen;
-  cu_tile_issue #(.INSTANCES(3)) dut(
+  cu_tile_issue #(.INSTANCES(N)) dut(
     .clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(ctx),.inst_i(inst),.rs_i('0),.frame_cpu_i('0),
-    .current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i(engine_closed),.task_pairs_i({2'd1,2'd2}),
+    .current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i(engine_closed),.task_pairs_i(PAIRS),
     .end_drain_i(end_drain),
     .select_i(selecting),.operation_valid_i(1'b1),.operation_i(operation),.select_pc_i(32'd16),.issue_seq_i(seqno),
     .text_base_i('0),.redirect_i(redirect),.busy_i(busy),.accept_i(accept),.accept_ctx_i(accepted_ctx),
@@ -158,7 +168,7 @@ module tb_cu_inst;
     .query_key_i(query_key),.query_o(queried),.counts_o(counts),.counts_seen_o(),.mark_events_i(1'b0),.mark_count_o(),
     .abandon_events_i(1'b0),.abandon_ready_o(),.live_events_o(live_count));
 
-  vme_settle_tracker #(.COMPLETE_LANES(3),.RV_RETIRE_LANES(2)) tracker(
+  vme_settle_tracker #(.COMPLETE_LANES(N),.RV_RETIRE_LANES(2)) tracker(
     .clk_i(clk),.rst_ni(rst_n),.e2_accept_valid_i(accept | extra_e2),.e2_accept_is_tile_i(accept | extra_e2),
     .e2_accept_ctx_i(accepted_ctx),.e2_accept_gen_i(accepted_gen),.e2_accept_tag_i(tag),
     .route_i(accepted_route),.drain_i(move),.completion_valid_i(commit),.completion_ctx_i(complete_ctx),
@@ -174,40 +184,43 @@ module tb_cu_inst;
   assign mfe_ready=1;
   assign term_valid=0;
   assign term='0;
+`endif
 
   // Arbitration under pressure at the actual W3 return endpoint.
-  bit [2:0] heads;
-  bit [2:0][63:0] payload;
+  bit [N-1:0] heads;
+  bit [N-1:0][63:0] payload;
   bit sink_ready,flush;
-  wire [2:0] pop;
+  wire [N-1:0] pop;
   wire offered;
   wire [63:0] response;
-  cn_cu_return_mux #(.T(logic [63:0]),.LANES(3)) mux(
+  cn_cu_return_mux #(.T(logic [63:0]),.LANES(N)) mux(
     .clk,.rst_n,.clear(flush),.valid_i(heads),.data_i(payload),.pop_o(pop),
     .valid_o(offered),.data_o(response),.ready_i(sink_ready));
   bit [1:0] window_start,window_end;
-  bit [11:0] flags_valid,flags_ctx;
-  bit [11:0][15:0] flags_gen;
-  bit [11:0][4:0] flags_bits;
-  wire [1:0] window_ok;
+  bit [FLAG_LANES-1:0] flags_valid,flags_ctx;
+  bit [FLAG_LANES-1:0][15:0] flags_gen;
+  bit [FLAG_LANES-1:0][4:0] flags_bits;
+  wire [1:0] window_ok,window_open,window_valid;
+  wire [1:0][15:0] window_gen;
   wire [1:0][4:0] observed_flags;
   wire flags_fault;
-  vme_flags_window #(.VME_LANES(12)) flags(
+  vme_flags_window #(.VME_LANES(FLAG_LANES)) flags(
     .clk_i(clk),.rst_ni(rst_n),.rvv_delta_valid_i('0),.rvv_delta_ctx_i('0),
     .rvv_delta_gen_i('0),.rvv_delta_fflags_i('0),.rvv_delta_vxsat_i('0),
     .vme_delta_valid_i(flags_valid),.vme_delta_ctx_i(flags_ctx),.vme_delta_gen_i(flags_gen),
-    .vme_delta_fflags_i(flags_bits),.task_begin_valid_i(window_start),.task_begin_ctx_gen_i({2{GEN}}),
+    .vme_delta_fflags_i(flags_bits),.task_begin_valid_i(window_start),.task_begin_ctx_gen_i(isolate_gen),
     .task_begin_program_id_i('0),.task_begin_program_version_i('0),.task_begin_program_epoch_i('0),
     .task_begin_slot_addr_i('0),.task_end_valid_i(window_end),.task_end_ok_i('1),
-    .ctx_cancel_i(cancel),.ctx_reset_i('0),.snap_valid_o(),.snap_ok_o(window_ok),.snap_vme_valid_o(),
-    .snap_ctx_gen_o(),.snap_program_id_o(),.snap_program_version_o(),.snap_program_epoch_o(),
+    .ctx_cancel_i(cancel),.ctx_reset_i(entry),.snap_valid_o(window_valid),.snap_ok_o(window_ok),.snap_vme_valid_o(),
+    .snap_ctx_gen_o(window_gen),.snap_program_id_o(),.snap_program_version_o(),.snap_program_epoch_o(),
     .snap_slot_addr_o(),.snap_rvv_fflags_o(),.snap_rvv_vxsat_o(),.snap_vme_fflags_o(observed_flags),
-    .window_open_o(),.fault_o(flags_fault));
-`endif
+    .window_open_o(window_open),.fault_o(flags_fault));
 
   task automatic tick; #2;clk=1;#2;clk=0;#1;endtask
   task automatic ck(input logic ok,input string msg);
-`ifdef CN_CU_TERMINALS
+`ifdef CN_CU_QUAD
+    if(ok !== 1'b1) $fatal(1,"T014_ASSERT %s seq=%0d",msg,seqno);
+`elsif CN_CU_TERMINALS
     if(ok !== 1'b1) $fatal(1,"T010_ASSERT %s seq=%0d",msg,seqno);
 `else
     if(ok !== 1'b1) $fatal(1,"T007_ASSERT %s seq=%0d",msg,seqno);
@@ -218,7 +231,7 @@ module tb_cu_inst;
     return {csr,idx,3'b101,5'd0,7'h73};
   endfunction
   task automatic begin_action(input bit c,phase,input int chain,input bit bank=0,input bit denied=0);
-    ctx=c;valid=1;action='0;action[phase?2:3]=1;action[9]=phase ? (c ? 1 : 2) : 0;
+    ctx=c;valid=1;action='0;action[phase?2:3]=1;action[9]=phase ? 64'(PAIRS[c]) : 0;
     action[10]=phase ? 0 : 64'(chain%2);action[11]=64'(bank);
     action[12]=phase ? 0 : 64'(chain+1);ordinal=6'(chain);
     inst=imm(CU_CSR_ACTION_SUBMIT,action[12][4:0]);#1;

@@ -15,6 +15,8 @@ from ..config import HardwareConfig, SimConfig
 from ..execution_ir import ExecTileGroupTask, GlobalBinding, launch_descriptors
 from ..loader import load_program
 from ..memory.byte_store import ByteStore
+from ..package import PackageError
+from ..package.cu_policy_contract import QUAD_TARGET
 from ..tile_group import TileGroup
 from ..workload_ir import parse_workload_ir
 from .cu_exec_projection import CuExecProjection, project_exec
@@ -98,17 +100,18 @@ def compile_cu(
     if target["name"] != "cu_c2_n1":
       raise CosimInputError("multi-instance CU execution requires explicit pins")
   else:
-    modes = MULTI_MODES.get(target["name"], set())
-    if (
-      ctx is not None
-      or any(type(c) is not int for c in pins)
-      or pins not in {MODE_PINS[mode] for mode in modes}
-    ):
+    plans = {MODE_PINS[mode] for mode in MULTI_MODES.get(target["name"], ())}
+    if target["name"] == QUAD_TARGET:
+      plans.add(MODE_PINS["dual"][::-1])
+    if ctx is not None or any(type(c) is not int for c in pins) or pins not in plans:
       raise CosimInputError("unsupported CU target or pin combination")
-  release = load_program_release(root / "release.yaml", root, config_path=config)
-  projections = tuple(
-    project_exec(p, target=target, program_epoch=epoch) for p in release.packages.values()
-  )
+  try:
+    release = load_program_release(root / "release.yaml", root, config_path=config)
+    projections = tuple(
+      project_exec(p, target=target, program_epoch=epoch) for p in release.packages.values()
+    )
+  except PackageError as exc:
+    raise CosimInputError(str(exc)) from exc
   image = release.packages[slot]
   sealed = parse_compiled_program((root / slot / "compiled_program.json").read_text())
   if sealed.artifact_hash != image.view["control_plane"]["artifact_hash"] or not isinstance(

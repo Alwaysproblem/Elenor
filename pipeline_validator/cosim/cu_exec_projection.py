@@ -9,7 +9,7 @@ from typing import Any
 
 from ..package import LoadedPackage, PackageError, package_hash
 from ..package.binding_ir import mode_tables
-from ..package.cu_policy_contract import OPERATION_SCHEMA, SCHEMA
+from ..package.cu_policy_contract import OPERATION_SCHEMA, QUAD_TARGET, SCHEMA
 from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.loader import check_target
 from .cu_abi import CuSetupIdentity
@@ -21,7 +21,7 @@ HEADER_V2 = struct.Struct("<7Q")
 BINDING = struct.Struct("<3Q")
 ACTION = struct.Struct("<14Q")
 OPERATION = struct.Struct("<9Q")
-_MULTI_TARGETS = ("cu_c2_n2", "cu_c2_n3")
+_MULTI_TARGETS = ("cu_c2_n2", "cu_c2_n3", QUAD_TARGET)
 
 
 @dataclass(frozen=True, slots=True)

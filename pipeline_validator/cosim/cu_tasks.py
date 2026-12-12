@@ -7,6 +7,7 @@ from typing import Any
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 
 from ..package.cu_operand import operand_stream
+from ..package.cu_policy_contract import QUAD_TARGET
 from .abi import VmeTaskResult
 from .admission import AdmissionTicket
 from .cu_abi import CuSetupIdentity
@@ -23,6 +24,10 @@ def _scheduled_chains(policy: dict, target: dict, contexts: set[int]) -> int:
     demand = target["capabilities"]["task_limit"]
     if policy["task_pairs"] != demand or demand not in phases:
       raise CosimInputError("CU schedule does not exercise its sealed per-Task phase demand")
+    if target["name"] == QUAD_TARGET:
+      slots = [a["logical_slot"] for a in policy["actions"] if a["kind"] == "chain"]
+      if phases != [demand] or sorted(slots) != list(range(demand)):
+        raise CosimInputError("quad requires one independent chain per granted slot")
     return demand
 
   chains = [a for a in policy["actions"] if a["kind"] == "chain"]
@@ -74,6 +79,27 @@ def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict
         or (a.vme_flags, a.rvv_flags) == (b.vme_flags, b.rvv_flags)
       ):
         raise CosimInputError("non-discriminating dual Task oracle")
+      if program.target["name"] == QUAD_TARGET:
+        # The two Tasks share PCs and the same TN schedule. Each block must still
+        # discriminate a crossed response, even between equal logical slots.
+        count = chains * len(cases)
+        for left, right in ((a.inputs, b.inputs), (a.outputs, b.outputs)):
+          for name, block in left.items():
+            span = len(block) // chains
+            distinct = {
+              memoryview(data)[off : off + span]
+              for data in (block, right[name])
+              for off in range(0, len(data), span)
+            }
+            if len(distinct) != count:
+              raise CosimInputError(f"aliased quad {name} block")
+        deltas = {
+          flag
+          for case in cases.values()
+          for flag in zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True)
+        }
+        if len(deltas) != count:
+          raise CosimInputError("quad flags cannot discriminate all owners and chains")
   return inputs
 
 

@@ -1,0 +1,11 @@
+--- a/vme/vme_settle_tracker.sv
++++ b/vme/vme_settle_tracker.sv
+@@ -310,7 +310,7 @@
+           late_delta_o[c] <= late;
+           // The regular exact-tag completions above win races. Isolation
+           // cannot acknowledge another generation or a fresh insertion.
+-          if (isolate_i[c]) begin
++          if (|isolate_i) begin
+             automatic logic found = 1'b0;
+             for (int i=0; i<DEPTH; i++) begin
+               if (!found && ent_valid[c][i] && !clr[i] && ent_gen[c][i]==isolate_gen_i[c]) begin

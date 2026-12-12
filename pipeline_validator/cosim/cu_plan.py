@@ -17,7 +17,9 @@ CONTRACT = REPO_ROOT / "hardware/coral_nexus/verification/contracts/cu_onetile_s
 # A two-Task schedule includes both single-pin controls. N3 has two distinct
 # single-Task schedules, disambiguated by the Loader-verified policy below.
 MODE_PINS: dict[str, tuple[int, ...]] = {"ctx0": (0,), "ctx1": (1,), "dual": (0, 1)}
-MULTI_MODES = {"cu_c2_n2": {"ctx0", "ctx1", "dual"}, "cu_c2_n3": {"ctx0"}}
+MULTI_MODES = {"cu_c2_n2": set(MODE_PINS), "cu_c2_n3": {"ctx0"}, QUAD_TARGET: set(MODE_PINS)}
+# One bounded perturbation of a real child return, not a time limit on forward progress.
+QUAD_DRAIN_HOLD = 64
 
 
 def _validate(value: Any, rule: dict, defs: dict, field: str) -> None:
@@ -66,7 +68,10 @@ def resolve_plan(doc: dict) -> tuple[Path, Path]:
   contract = json.loads(CONTRACT.read_bytes())
   # R4 adds one identity to the frozen schema, not a new source of execution grants.
   if isinstance(doc, dict) and doc.get("target") == QUAD_TARGET:
-    contract["properties"]["target"]["enum"].append(quad_profile()["target"])
+    profile = quad_profile()
+    contract["properties"]["target"]["enum"].append(profile["target"])
+    if doc.get("modes") != profile["modes"] or doc.get("carrier") != "static_index":
+      raise CosimInputError("quad execution requires both cold controls before dual, using static moves")
   _validate(doc, contract, contract["$defs"], "scenario")
   root = (REPO_ROOT / doc["package_root"] / doc["case"]).resolve()
   oracle = (REPO_ROOT / doc["oracle_scenario"]).resolve()

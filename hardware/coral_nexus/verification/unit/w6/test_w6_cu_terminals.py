@@ -51,6 +51,13 @@ KILLS = {
     start=1,
   )
 }
+QUAD_KILLS = {
+  "cu-quad-01-lane-loss.patch": "four-way-return",
+  "cu-quad-02-tag-alias.patch": "old-tag-alias",
+  "cu-quad-03-flag-alias.patch": "old-flag-alias",
+  "cu-quad-04-write-alias.patch": "old-write-alias",
+  "cu-quad-05-cross-cancel.patch": "cancel isolated peer",
+}
 CASE_RE = re.compile(
   r"^T010_CASE (U4-[a-d]) hold=(\d+) failed_chains=(\d+) late_drops=(\d+) "
   r"accepted=(\d+) stored=(\d+) releases=(\d+) live=(\d+)$",
@@ -111,29 +118,41 @@ def _accept(
   host_sources: tuple[Path, ...] = (),
 ) -> tuple[Path, str, dict[str, Any]]:
   reuse = bench.top == "tb_cu_reuse"
-  mutations = tuple(p for p, reason in KILLS.items() if (reason == "advance-early") == reuse)
+  quad = bench.top == "tb_cu_quad"
+  card = "T014" if quad else "T010"
+  reasons = QUAD_KILLS if quad else {p: r for p, r in KILLS.items() if (r == "advance-early") == reuse}
+  mutations = tuple(reasons)
   fragments = w6_scenario_io.fragment_receipts(FRAGMENTS, SEAL, REPO)
-  vectors = w6_scenario_io.vectors(rows, ("hold_cycles",), UNIT_KEYS, seed_name="inject")
+  vectors = w6_scenario_io.vectors(rows, ("hold_cycles",), UNIT_KEYS, seed_name="inject") if rows else ""
 
   @contextmanager
   def stage(out: Path, _labels: Sequence[str]) -> Iterator[None]:
     for header in headers:
       (out / header.name).write_bytes(header.read_bytes())
-    (out / "t010-vectors.txt").write_text(vectors)
-    (out / "t010-scenarios.json").write_text(json.dumps(rows, indent=2) + "\n")
+    if rows:
+      (out / "t010-vectors.txt").write_text(vectors)
+      (out / "t010-scenarios.json").write_text(json.dumps(rows, indent=2) + "\n")
     yield
-    assert (out / "t010-vectors.txt").read_text() == vectors
+    if rows:
+      assert (out / "t010-vectors.txt").read_text() == vectors
     for header in headers:
       assert _digest(out / header.name) == _digest(header)
 
   evidence = run_slice(
     Slice(
-      name="t010-reuse" if reuse else "t010-terminals",
+      name="t014-quad" if quad else "t010-reuse" if reuse else "t010-terminals",
       benches=(bench,),
       mutant_globs=mutations,
       mutant_bench=bench,
       min_mutants=len(mutations),
-      assert_markers=("T010_ASSERT",),
+      assert_markers=(f"{card}_ASSERT",),
+      post_toolchain_steps=()
+      if reuse
+      else (
+        "sed -n '/^module cn_cu_return_mux /,/^endmodule/p' "
+        "hdl/verilog/rvv/design/rvv_backend.sv > /out/return_mux.sv",
+        "test -s /out/return_mux.sv",
+      ),
       rtl_dir=H / "rtl",
       mutants_dir=W6 / "mutants",
       service=stage,
@@ -144,14 +163,14 @@ def _accept(
         REPO / "pipeline_validator/cosim/cu_terminals.py",
         SEAL,
         *FRAGMENTS,
-        *CASES.values(),
+        *(CASES[row["case"]] for row in rows),
         *headers,
         *host_sources,
       ),
     ),
     tmp_path_factory,
   )
-  check_verdicts(evidence, pass_marker="T010_PASS")
+  check_verdicts(evidence, pass_marker=f"{card}_PASS")
   root: Path = evidence["path"]
   inputs = json.loads((root / "source-sha256.json").read_bytes())
   assert all(inputs[row["file"]] == row["sha256"] for row in rows)
@@ -159,7 +178,7 @@ def _accept(
   kills = {}
   for case in evidence["negative"]:
     patch, label = case["patch"], case["label"]
-    marker = f"T010_ASSERT {KILLS[patch]} "
+    marker = f"{card}_ASSERT {reasons[patch]} "
     log = (root / f"{label}.log").read_text()
     hits = [s for s in log.splitlines() if ("%Error:" in s or "%Fatal:" in s) and marker in s]
     assert hits, f"{patch}: expected {marker}\n{log[-2000:]}"
@@ -181,11 +200,12 @@ def _accept(
   )
 
 
-def test_cu_terminals(tmp_path_factory: pytest.TempPathFactory) -> None:
-  rows = _scenarios()
+def _terminals(
+  tmp_path_factory: pytest.TempPathFactory, *, quad: bool
+) -> tuple[Path, str, dict[str, Any]]:
   address = json.loads(CORPUS.read_bytes())["address"]
   bench = Bench(
-    "tb_cu_terminals",
+    "tb_cu_quad" if quad else "tb_cu_terminals",
     (
       *SOURCES[:-1],
       "memory/transfer_cancel_tracker.sv",
@@ -198,23 +218,36 @@ def test_cu_terminals(tmp_path_factory: pytest.TempPathFactory) -> None:
     extra_sources=(
       "+define+CN_CU_EXEC_N1",
       "+define+CN_CU_MULTI",
-      "+define+CN_CU_INSTANCES=3",
+      f"+define+CN_CU_INSTANCES={4 if quad else 3}",
+      *(("+define+CN_CU_QUAD",) if quad else ()),
       "+define+CN_CU_TERMINALS",
       f"+define+CN_SELECT_ADDRESS={address}",
       "-I/out",
       "-I/rtl/w6/tb",
+      "/out/return_mux.sv",
       "-MAKEFLAGS",
       "OPT_FAST=-O0 OPT_SLOW=-O0",
     ),
-    run_args=("+VECTORS=/out/t010-vectors.txt",),
+    run_args=() if quad else ("+VECTORS=/out/t010-vectors.txt",),
   )
-  root, text, receipt = _accept(
+  return _accept(
     tmp_path_factory,
     bench,
-    rows,
+    [] if quad else _scenarios(),
     (CARRIERS, OFFSETS),
-    (W3 / "test_w3_cu_inst.py", CORPUS, H / "rtl/w6/tb/tb_cu_terminals.svh"),
+    (
+      W3 / "test_w3_cu_inst.py",
+      CORPUS,
+      H / "patches/w3/0601-cu-zvt-pool.patch",
+      H / "rtl/w6/tb/tb_cu_terminals.svh",
+      *((H / "rtl/w6/tb/tb_cu_quad.svh",) if quad else ()),
+    ),
   )
+
+
+def test_cu_terminals(tmp_path_factory: pytest.TempPathFactory) -> None:
+  root, text, receipt = _terminals(tmp_path_factory, quad=False)
+  rows = _scenarios()
   assert re.search(r"^T010_PASS tb_cu_terminals checks=[1-9]\d*$", text, re.M)
   assert "T010_CAPACITY stalls=1 overflow=1 released=4 live=0" in text
   observed = []
@@ -226,6 +259,29 @@ def test_cu_terminals(tmp_path_factory: pytest.TempPathFactory) -> None:
     observed.append(match.group())
   receipt["observed"] = observed
   (root / "terminals.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+
+def test_cu_quad(tmp_path_factory: pytest.TempPathFactory) -> None:
+  root, text, receipt = _terminals(tmp_path_factory, quad=True)
+  passed = re.search(
+    r"^T014_PASS tb_cu_quad accepted=28 stored=28 released=16 failed=8 late=6 stale_rsp=1 writes=2 "
+    r"checks=[1-9]\d*$",
+    text,
+    re.M,
+  )
+  assert passed, text[-2000:]
+  observations = re.findall(r"^T014_REPLAY lane=(\d+) old=([0-9a-f]+) fresh=([0-9a-f]+)$", text, re.M)
+  assert [lane for lane, _, _ in observations] == list("0123")
+  for _, old, fresh in observations:
+    assert int(fresh, 16) == int(old, 16) + (1 << 45)
+  pattern = r"^T014_SINGLE high=([01]) victim=([01]) peer=([01]) peer_flags=(\d+)"
+  single = re.findall(pattern + r" read=(isolated|completed)$", text, re.M)
+  assert [row[0] for row in single] == ["1", "0"], single
+  for high, victim, peer, flags, read in single:
+    assert {victim, peer} == {"0", "1"}
+    assert (read, int(flags)) == (("isolated", 4) if high == "1" else ("completed", 20))
+  receipt["observed"] = {"replay": observations, "single": single, "pass": passed.group()}
+  (root / "quad.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
 
 
 def test_cu_reuse(tmp_path_factory: pytest.TempPathFactory) -> None:
