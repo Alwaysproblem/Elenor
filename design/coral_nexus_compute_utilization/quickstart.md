@@ -62,6 +62,25 @@ jq -e '.runs["ctx0/base"].witnesses.common_mac_edges | length > 0' "$E/run3/repo
 
 每个 `base` 目录有 normal/passive 两个独立窗口。N=2 另需 `ctx0` 和 `ctx1` 单跑均正确；两个 Context 的输入、输出和 flags 必须可区分。N=3 同一 Task 只持两个实例，不要求其独占第三个。对照 `build_meta.json` 中的实际 capability 和 `passive/edges.jsonl` 的有效 PE 掩码；不以退休窗重叠代替同拍证据。[T007](guides/T007.md) 列出采样点、判拒原因和归档。
 
+## 同一实例的三块流水
+
+用上一节构建的 N=3 库，新增一个**只申请一个槽**的 Task。不拼接前两个场景的证据。
+
+```bash
+cfg="$H/configs/cu_c2_n3.yaml"
+"$CN" package --binding "$H/kernels/bindings/cu_pipeline3.yaml" \
+  --config "$cfg" --out "$E/packages/cu_pipeline3"
+sed "s|^package_root: .*|package_root: $E/packages|" \
+  "$H/verification/scenarios/cu_pipeline3_onetile.yaml" > "$E/pipeline.yaml"
+"$CN" cosim --scenario "$E/pipeline.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --config "$cfg" --library "$E/build3/libcn_cosim.so" --out "$E/pipeline"
+d="$E/pipeline/ctx0/base"
+line=$(jq -er '.witnesses.pipeline.indexes[0].line' "$d/report.json")
+sed -n "${line}p" "$d/passive/edges.jsonl" | jq '{edge, instance, owner, phase_generation, L, compute, D}'
+```
+
+取同一行的 C2 操作数写入、C1 有效 PE 接受与 C0 读出。另查 `witnesses.pipeline.mfe_read_edges` 验证第一级重叠。`ctx0` 下还有迟到输入、旧读延迟和末次消费延迟三个独立冷启动窗口，不能用它们补齐基线缺失的交集。判定条件见 [T009](guides/T009.md)。
+
 ## T013 交付后：同一条生产链验证性能候选
 
 新增场景的路由由 T005 接入 `cn_cu_onetile/v1`；未来的各目标/包/库必须是同一个受控变体。T013 提供下列薄运行脚本，负责从仓库已签的矩阵产生合法相对路径、调用既有 dispatcher、保存完整日志。**不是现在已有的 cn 子命令**；不得借用历史 C043 的 verdict，或把仅有 A 的运行算作整组通过。

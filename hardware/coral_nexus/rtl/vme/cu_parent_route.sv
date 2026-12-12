@@ -21,6 +21,7 @@ module cu_parent_route import vme_policy_pkg::*; #(
   output logic [4:0] row_o, output logic group_o,
 `ifdef CN_CU_MULTI
   output logic selected_bank_o, output logic [31:0] selected_txn_o,
+  output logic [5:0] selected_block_o,
 `endif
   output logic [3:0] route_o,
   input logic [LANES-1:0] accept_i,
@@ -37,6 +38,7 @@ module cu_parent_route import vme_policy_pkg::*; #(
   typedef struct packed {
     logic [INDEX_W-1:0] slot;
     logic bank;
+    logic [5:0] block_id;
     logic [3:0] route, step;
     logic [31:0] transaction, pc, seq, mtype, vtype;
     logic [63:0] phase_id, epoch;
@@ -46,6 +48,7 @@ module cu_parent_route import vme_policy_pkg::*; #(
 `ifdef CN_CU_MULTI
   assign selected_bank_o=sel.bank;
   assign selected_txn_o=sel.transaction;
+  assign selected_block_o=sel.block_id;
 `endif
   logic [CHAINS-1:0] match_slot, seeded, accumulated, drain_allowed;
   logic [CHAINS-1:0][3:0] tile;
@@ -109,6 +112,7 @@ module cu_parent_route import vme_policy_pkg::*; #(
       else if(select_i && select_ready_o && !select_error_o) begin
         armed_o<=1;row_o<=row_i;group_o<=operation_i[8][0];
         sel<='{slot:slot,bank:bank_i[slot],route:4'(routes_i[slot]),step:step,
+               block_id:ordinal_i[slot],
                transaction:transaction_i[slot],pc:parent_pc[31:0],seq:select_seq_i+1'b1,
                mtype:operation_i[6][31:0],vtype:operation_i[7][31:0],
                phase_id:phase_i,epoch:epoch_i,generation:generation_i};

@@ -84,6 +84,9 @@ module coral_tile_scalar_top
   input logic cu_bad_generation_i,cu_bad_direction_i,
   input logic [4:0] cu_test_action_i,
   input logic [31:0] cu_test_value_i,cu_read_hold_i,cu_write_hold_i,
+`ifdef CN_CU_MULTI
+  input logic [31:0] cu_consume_hold_i,
+`endif
   input logic [9:0] cu_table_index_i,cu_table_count_i,
   input logic [63:0] cu_table_word_i64,
   output logic cu_table_ready_o,
@@ -184,6 +187,20 @@ module coral_tile_scalar_top
   logic cu_release_valid;
   logic [31:0] cu_release_txn;
   logic cu_comp_stored;
+  logic [1:0] cu_stream,cu_half_busy,cu_operands_closed;
+  logic [1:0][5:0] cu_selected_block;
+  logic [1:0][63:0] cu_phase_id;
+  logic [1:0][1:0][3:0] cu_mapping;
+  logic [1:0][31:0] cu_consumed;
+  logic [3:0] cu_operand_busy,cu_fill_route;
+  logic cu_fill_ready,cu_fill_stall,cu_fill_fault,cu_fill_ctx,cu_fill_group,cu_fill_side;
+  logic [15:0] cu_fill_gen;
+  logic [63:0] cu_fill_phase;
+  logic [31:0] cu_fill_txn,cu_fill_seq;
+  logic [5:0] cu_fill_block;
+  logic [4:0] cu_fill_row;
+  logic [255:0] cu_fill_data;
+  c031_lsu_pkg::owner_t cu_vec_owner;
   logic [3:0] cu_phy_busy,cu_phy_commit_valid,cu_route_reject;
   logic [255:0] cu_phy_commit_tag;
   logic [15:0] cu_phy_flag_valid;
@@ -851,6 +868,15 @@ module coral_tile_scalar_top
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(ep_ctx_cancelled),
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
     .io_ctx_cuReleaseValid(cu_release_valid),.io_ctx_cuReleaseTxn(cu_release_txn),
+    .io_ctx_cuStream(cu_stream),.io_ctx_cuGroup(cu_selected_group),
+    .io_ctx_cuBlock(cu_selected_block),.io_ctx_cuPhase(cu_phase_id),
+    .io_ctx_cuFillRoute(cu_fill_route),.io_ctx_cuFillReady(cu_fill_ready),
+    .io_ctx_cuFillCtx(cu_fill_ctx),.io_ctx_cuFillGen(cu_fill_gen),.io_ctx_cuFillPhase(cu_fill_phase),
+    .io_ctx_cuFillTxn(cu_fill_txn),.io_ctx_cuFillSeq(cu_fill_seq),.io_ctx_cuFillBlock(cu_fill_block),
+    .io_ctx_cuFillGroup(cu_fill_group),.io_ctx_cuFillSide(cu_fill_side),
+    .io_ctx_cuFillRow(cu_fill_row),.io_ctx_cuFillData(cu_fill_data),
+    .io_ctx_cuOperandBusy(cu_operand_busy),.io_ctx_cuHoldSeq(cu_test_value_i),
+    .io_ctx_cuHoldCycles(cu_consume_hold_i),
     .io_ctx_cuBusy(cu_phy_busy),.io_ctx_cuCommitValid(cu_phy_commit_valid),.io_ctx_cuCommitTag(cu_phy_commit_tag),
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
     .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),.io_ctx_cuSelectPc(cu_select_pc),
@@ -1939,6 +1965,13 @@ module coral_tile_scalar_top
   wire cu_wait_write=cu_hold_target && cu_vwrite;
   wire cu_hold_rsp=cu_wait_read && cu_read_age<cu_read_hold_i;
   wire cu_hold_req=cu_wait_write && cu_write_age<cu_write_hold_i;
+`ifdef CN_CU_MULTI
+  // One irrevocable response, two consumers. Withhold the transfer from
+  // both until the authorized operand ingress can accept this exact row.
+  wire cu_wait_rsp=cu_hold_rsp || cu_fill_stall;
+`else
+  wire cu_wait_rsp=cu_hold_rsp;
+`endif
   always_ff @(posedge clk) begin
     if(!rst_n || !cu_wait_write) cu_write_age<=0;
     else if(cu_hold_req) cu_write_age<=cu_write_age+1;
@@ -1946,7 +1979,7 @@ module coral_tile_scalar_top
     else cu_read_age<=cu_read_age+1;
   end
   assign vec_valid=cu_hold_req ? '0 : cu_bridge_valid;
-  assign vec_rsp_ready=cu_hold_rsp ? '0 : cu_bridge_ready;
+  assign vec_rsp_ready=cu_wait_rsp ? '0 : cu_bridge_ready;
 `endif
   vec_dbus_bridge #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_vec_bridge (
     .clk(clk), .rst_n(rst_n),
@@ -1957,7 +1990,7 @@ module coral_tile_scalar_top
     .vdbus_owner_i(vdbus_owner), .vdbus_rdata_o(vdbus_rdata),
 `ifdef CN_CU_EXEC_N1
     .vec_valid_o(cu_bridge_valid), .vec_ready_i(cu_hold_req ? '0 : vec_ready), .vec_req_o(vec_req),
-    .vec_rsp_valid_i(cu_hold_rsp ? '0 : vec_rsp_valid), .vec_rsp_ready_o(cu_bridge_ready),
+    .vec_rsp_valid_i(cu_wait_rsp ? '0 : vec_rsp_valid), .vec_rsp_ready_o(cu_bridge_ready),
 `else
     .vec_valid_o(vec_valid), .vec_ready_i(vec_ready), .vec_req_o(vec_req),
     .vec_rsp_valid_i(vec_rsp_valid), .vec_rsp_ready_o(vec_rsp_ready),
@@ -1966,6 +1999,9 @@ module coral_tile_scalar_top
 `ifdef CN_CU_EXEC_N1
     .cu_held_valid_o(cu_vheld),.cu_held_write_o(cu_vwrite),.cu_held_ctx_o(cu_vctx),
     .cu_held_addr_o(cu_vaddr),.cu_held_bytes_o(cu_vbytes),
+`ifdef CN_CU_MULTI
+    .cu_held_owner_o(cu_vec_owner),
+`endif
 `endif
     .cancel_i(vec_cancel), .outstanding_o(vec_outstanding),
     .drain_o(vec_drain), .err_valid_o(vec_err_valid),
@@ -2854,9 +2890,9 @@ module coral_tile_scalar_top
     .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
 `ifdef CN_CU_MULTI
     .cu_route_i(cu_phy_route),.cu_reject_i(cu_route_reject),.cu_instances_i(cu_instance_count),
-    .cu_fault_i(cu_phy_fault || cu_stale_terminal || |cu_intervene ||
+    .cu_fault_i(cu_phy_fault || cu_stale_terminal || cu_fill_fault || |cu_intervene ||
                 (cu_exec_session_i && cu_comp_valid && ev_comp_ready[0] && !cu_comp_stored)),
-    .cu_isolated_i(cu_owner_idle & core_backend_drained & vec_drain & ~vec_outstanding),
+    .cu_isolated_i(cu_owner_idle & cu_operands_closed & core_backend_drained & vec_drain & ~vec_outstanding),
     .cu_commit_i(cu_phy_commit_valid),.cu_commit_tag_i(cu_phy_commit_tag),
     .cu_flag_valid_i(cu_phy_flag_valid),.cu_flag_tag_i(cu_phy_flag_tag),.cu_flag_bits_i(cu_phy_flag_bits),
 `endif

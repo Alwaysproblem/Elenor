@@ -7,13 +7,14 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..package.cu_operand import operand_moves, operand_stream
 from .run import REPO_ROOT, CosimInputError
 
 SCHEMA = "cn_cu_onetile/v1"
 CONTRACT = REPO_ROOT / "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json"
 
-# Multi-instance evidence includes the two single-pin controls for a two-Task
-# run. A single Task using both of its logical slots is a different schedule.
+# A two-Task schedule includes both single-pin controls. N3 has two distinct
+# single-Task schedules, disambiguated by the Loader-verified policy below.
 MODE_PINS: dict[str, tuple[int, ...]] = {"ctx0": (0,), "ctx1": (1,), "dual": (0, 1)}
 MULTI_MODES = {"cu_c2_n2": {"ctx0", "ctx1", "dual"}, "cu_c2_n3": {"ctx0"}}
 
@@ -73,8 +74,15 @@ def resolve_plan(doc: dict) -> tuple[Path, Path]:
     required = MULTI_MODES[doc["target"]]
     if set(doc["modes"]) != required:
       raise CosimInputError(f"{doc['target']} requires modes {sorted(required)}")
-    if doc.get("inject"):
-      raise CosimInputError("multi-instance plans do not support N1 exercise injections")
+    injections = doc.get("inject", [])
+    if injections and (
+      doc["target"] != "cu_c2_n3"
+      or doc["carrier"] != "static_index"
+      or len(injections) != 2
+      or {i["kind"] for i in injections} != {"delay_read", "overlap"}
+      or any(i.get("edges", 0) >= 1 << 32 for i in injections)
+    ):
+      raise CosimInputError("unsupported multi-instance exercise plan")
   elif "dual" in doc["modes"]:
     raise CosimInputError("the N1 CU schedule requires a single pinned Task per launch")
   for item in doc.get("inject", []):
@@ -99,6 +107,30 @@ def check_bindings(doc: dict, kernel: dict) -> None:
       expected.append(ref)
   if len(doc["bindings"]) != len(expected) or any(row not in expected for row in doc["bindings"]):
     raise CosimInputError("scenario does not match sealed binding and Frame intervals")
+  if operand_stream(policy):
+    if doc["target"] != "cu_c2_n3" or not doc.get("inject"):
+      raise CosimInputError("the operand pipeline requires both N3 stress experiments")
+    blocks = operand_moves(policy)
+    if len(blocks) != 3:
+      raise CosimInputError("the operand pipeline requires three independent chains")
+    # The first and final A share a Frame half, never a source range. A
+    # binding-only perturbation would also delay the old reader's input.
+    old, other, late = (policy["actions"][a] for a, _ in blocks)
+    name = policy["bindings"][old["binding"]]["name"]
+    if (
+      any(i["binding"] != name for i in doc["inject"])
+      or not old["binding"] == other["binding"] == late["binding"]
+      or old["frame_offset"] != late["frame_offset"]
+      or other["frame_offset"] == old["frame_offset"]
+      or any(
+        m["l2_offset"] < late["l2_offset"] + late["byte_length"]
+        and late["l2_offset"] < m["l2_offset"] + m["byte_length"]
+        for m in (old, other)
+      )
+    ):
+      raise CosimInputError("stress requires the reused first operand half and a unique late source")
+  elif doc["target"] != "cu_c2_n1" and doc.get("inject"):
+    raise CosimInputError("only a verified operand stream can use multi-instance injections")
   for item in doc.get("inject", []):
     kind = item["kind"]
     if "binding" not in item:

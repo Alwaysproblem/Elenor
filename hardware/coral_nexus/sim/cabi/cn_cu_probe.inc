@@ -35,6 +35,16 @@ void cu_owner(std::ostream& out, const T& flat, unsigned base = 0) {
 
 #define TAP(name) root->coral_tile_scalar_top__DOT__cncu_##name
 #ifdef CN_CU_MULTI
+template <typename Words>
+void cu_words(std::ostream& out, const Words& words) {
+  out << '[';
+  for (size_t w = 0; w < words.size(); ++w) {
+    if (w) out << ',';
+    out << words[w];
+  }
+  out << ']';
+}
+
 // Tile-wide buses appear once on instance zero, independently of their target.
 // In particular a zero or multiply selected E2 route cannot vanish by filtering.
 template <typename Root>
@@ -69,6 +79,83 @@ void cu_frontend(std::ostream& out, Root* root) {
         << ",\"ctx_slot\":" << +TAP(rv_ctx)[r] << ",\"ctx_generation\":" << +TAP(rv_gen)[r]
         << ",\"op_seq\":" << TAP(rv_seq)[r] << '}';
     comma = true;
+  }
+  for (size_t c = 0; c < TAP(wait_ctx).size(); ++c) {
+    if (!(TAP(wait_success) & (1U << c))) continue;
+    out << (comma ? "," : "") << "{\"stage\":\"wait_success\",\"ctx_slot\":" << TAP(wait_ctx)[c]
+        << ",\"ctx_generation\":" << TAP(wait_gen)[c] << ",\"logical_slot\":" << TAP(wait_slot)[c]
+        << ",\"incarnation\":" << TAP(wait_inc)[c] << ",\"frame_generation\":" << TAP(wait_frame)[c] << '}';
+    comma = true;
+  }
+  out << ']';
+}
+
+template <typename Root>
+void cu_operands(std::ostream& out, Root* root, size_t p) {
+  const unsigned bit = 1U << p;
+  auto key = [&](unsigned ctx, unsigned gen, uint64_t phase, unsigned block, unsigned group) {
+    out << "\"ctx_slot\":" << ctx << ",\"ctx_generation\":" << gen
+        << ",\"phase_generation\":" << phase << ",\"block\":" << block
+        << ",\"operand_group\":" << group;
+  };
+  auto producer = [&](uint32_t txn, unsigned side, unsigned row, uint32_t seq) {
+    out << ",\"move_key\":" << txn << ",\"side\":" << side << ",\"row\":" << row << ",\"op_seq\":" << seq;
+  };
+  out << ",\"l_fire\":" << ((TAP(write_fire) >> p) & 1U) << ",\"L\":[";
+  if (TAP(l_fire) & bit) {
+    out << '{';
+    key(TAP(l_ctx)[p], TAP(l_gen)[p], TAP(l_phase)[p], TAP(l_block)[p], TAP(l_group)[p]);
+    producer(TAP(l_txn)[p], TAP(l_side)[p], TAP(l_row)[p], TAP(l_seq)[p]);
+    out << ",\"word\":" << +TAP(l_word)[p] << ",\"data\":" << TAP(l_data)[p]
+        << ",\"valid_bytes\":" << TAP(l_bytes)[p] << '}';
+  }
+  out << "],\"operand\":[";
+  bool comma = false;
+  auto start = [&](const char* stage) {
+    out << (comma ? "," : "") << "{\"stage\":\"" << stage << "\",";
+    comma = true;
+  };
+  if (TAP(fill_fire) & bit) {
+    start("fill");
+    key(TAP(fill_ctx)[p], TAP(fill_gen)[p], TAP(fill_phase)[p], TAP(fill_block)[p], TAP(fill_group)[p]);
+    producer(TAP(fill_txn)[p], TAP(fill_side)[p], TAP(fill_row)[p], TAP(fill_seq)[p]);
+    out << ",\"half_release\":" << +TAP(half_release) << ",\"data\":";
+    cu_words(out, TAP(fill_data)[p]);
+    out << '}';
+  }
+  auto mac = [&](const char* stage) {
+    start(stage);
+    key(TAP(mac_ctx)[p], TAP(mac_gen)[p], TAP(mac_phase)[p], TAP(mac_block)[p], TAP(mac_group)[p]);
+    out << ",\"tag\":" << TAP(mac_tag)[p] << ",\"move_key\":" << TAP(mac_txn)[p]
+        << ",\"step\":" << +TAP(mac_step)[p];
+  };
+  auto sources = [&](size_t g) {
+    out << ",\"a_move_key\":" << TAP(group_a_txn)[p][g] << ",\"b_move_key\":" << TAP(group_b_txn)[p][g];
+  };
+  if ((TAP(operand_hold) | TAP(operand_wait)) & bit) {
+    mac("hold");
+    out << ",\"injected\":" << ((TAP(operand_hold) >> p) & 1U) << '}';
+  }
+  if (TAP(operand_consume) & bit) {
+    mac("consume");
+    sources(TAP(mac_group)[p]);
+    out << ",\"a\":";
+    cu_words(out, TAP(mac_a)[p]);
+    out << ",\"b\":";
+    cu_words(out, TAP(mac_b)[p]);
+    out << ",\"vrf_a\":";
+    cu_words(out, TAP(vrf_a)[p]);
+    out << ",\"vrf_b\":";
+    cu_words(out, TAP(vrf_b)[p]);
+    out << '}';
+  }
+  for (size_t g = 0; g < TAP(group_tag)[p].size(); ++g) {
+    if (!(TAP(operand_release)[p] & (1U << g))) continue;
+    start("release");
+    key(TAP(group_ctx)[p][g], TAP(group_gen)[p][g], TAP(group_phase)[p][g], TAP(group_block)[p][g], g);
+    out << ",\"tag\":" << TAP(group_tag)[p][g];
+    sources(g);
+    out << '}';
   }
   out << ']';
 }
@@ -126,14 +213,23 @@ void cu_instance(std::ostream& out, Root* root, size_t p) {
     if (mapped && TAP(route)[i]) out << +TAP(chain)[i]; else out << "null";
     out << '}';
   }
-  out << "],\"compute\":[";
+  out << ']';
+  cu_operands(out, root, p);
+  out << ",\"compute\":[";
   bool comma = false;
   for (size_t b = 0; b < TAP(lanes)[p].size(); ++b) {
     if (!TAP(pe_mask)[p][b]) continue;
     out << (comma ? "," : "") << "{\"stage\":\"bf16_pe_accept\",\"pe_block\":" << b
         << ",\"strip\":" << TAP(pe_strip)[p][b] << ",\"mt_index\":" << TAP(pe_mt)[p][b]
         << ",\"tag\":" << TAP(pe_tag)[p][b] << ",\"mask\":" << TAP(pe_mask)[p][b]
-        << ",\"valid_lanes\":" << TAP(lanes)[p][b] << '}';
+        << ",\"valid_lanes\":" << TAP(lanes)[p][b];
+    if (TAP(pe_stream)[p][b]) {
+      out << ",\"a\":";
+      cu_words(out, TAP(pe_a)[p][b]);
+      out << ",\"b\":";
+      cu_words(out, TAP(pe_b)[p][b]);
+    }
+    out << '}';
     comma = true;
   }
   out << "],\"pipeline\":[";
@@ -302,12 +398,27 @@ void cu_shared(std::ostream& out, Root* root) {
         << +TAP(vec_write) << ",\"ctx_slot\":" << TAP(vec_slot) << ",\"ctx_generation\":" << TAP(vec_gen)
         << ",\"op_seq\":" << TAP(vec_seq) << ",\"subop\":" << +TAP(vec_subop)
         << ",\"address\":" << TAP(vec_addr) << ",\"length\":" << TAP(vec_size);
-    if (TAP(vec_rsp)) out << ",\"matched\":" << +TAP(vec_match) << ",\"status\":" << +TAP(vec_state);
+#ifdef CN_CU_MULTI
+    if (!TAP(vec_write) && (TAP(vec_rsp) || TAP(vec_blocked))) {
+      out << ",\"mask\":" << TAP(vec_mask) << ",\"data\":";
+      cu_words(out, TAP(vec_data));
+      if (TAP(vec_blocked)) out << ",\"injected\":" << +TAP(vec_injected);
+    }
+    if (TAP(vec_rsp) || (!TAP(vec_write) && TAP(vec_blocked)))
+#else
+    if (TAP(vec_rsp))
+#endif
+      out << ",\"matched\":" << +TAP(vec_match) << ",\"status\":" << +TAP(vec_state);
     out << '}';
   } else out << "null";
   out << ",\"helper\":";
-  if (TAP(order_wait) || TAP(fault)) {
-    out << "{\"stage\":\"" << (TAP(fault) ? "fault" : "order_wait") << "\",\"op_seq\":" << TAP(helper_seq)
+  const char* helper = TAP(order_wait) ? "order_wait" : nullptr;
+#ifdef CN_CU_MULTI
+  if (TAP(half_wait)) helper = "half_wait";
+#endif
+  if (TAP(fault)) helper = "fault";
+  if (helper) {
+    out << "{\"stage\":\"" << helper << "\",\"op_seq\":" << TAP(helper_seq)
         << ",\"action\":" << +TAP(phase_index) << ",\"owner\":";
     cu_owner(out, TAP(submit_owner));
     out << '}';

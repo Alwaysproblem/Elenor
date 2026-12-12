@@ -65,6 +65,9 @@ module vec_dbus_bridge
 `ifdef CN_CU_EXEC_N1
   output logic cu_held_valid_o,cu_held_write_o,
   output logic [31:0] cu_held_ctx_o,cu_held_addr_o,cu_held_bytes_o,
+`ifdef CN_CU_MULTI
+  output owner_t cu_held_owner_o,
+`endif
 `endif
   // Task cancel / drain / owner-exact error sideband.
   input  logic [CONTEXT_COUNT-1:0] cancel_i,
@@ -125,6 +128,9 @@ module vec_dbus_bridge
   assign cu_held_ctx_o=cur_owner.ctx_slot;
   assign cu_held_addr_o=cur_addr;
   assign cu_held_bytes_o=32'(cur_size);
+`ifdef CN_CU_MULTI
+  assign cu_held_owner_o=cur_owner;
+`endif
 `endif
   // ---------------------------------------------------- combinational
   logic launch_fire;

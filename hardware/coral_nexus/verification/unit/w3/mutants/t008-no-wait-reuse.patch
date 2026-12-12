@@ -1,6 +1,6 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -101,7 +101,7 @@
+@@ -107,7 +107,7 @@
  `endif
    // W6 storage releases the physical bank. Reopening it in this phase also
    // requires consumption of that exact terminal and a still-open sibling.

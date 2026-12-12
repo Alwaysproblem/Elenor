@@ -19,6 +19,9 @@ module cu_exec_tables #(
   output logic [SLOTS-1:0][5:0] bindings_o,actions_o,output logic [SLOTS-1:0][PAIR_W-1:0] pairs_o,
 `ifdef CN_CU_MULTI
   output logic [8:0][63:0] operation_o, output logic operation_valid_o,
+  output logic [SLOTS-1:0] stream_o,
+  output logic input_match_o,input_slot_o,input_group_o,input_side_o,
+  output logic [5:0] input_block_o,
 `endif
   output logic [31:0] inbound_events_o,outbound_events_o,
   output logic [5:0] chain_ordinal_o
@@ -28,6 +31,18 @@ module cu_exec_tables #(
   localparam int HEADER=7, MAX_WORDS=HEADER+(3+14+9)*ROWS;
   logic [SLOTS-1:0][5:0] lengths;
   logic [8:0][63:0] operations[SLOTS][ROWS];
+  // R3 action order defines block numbers; dependency bits name EVENTS,
+  // not action indices. Project chain fanout once as each row arrives.
+  typedef struct packed {
+    logic [31:0] deps;
+    logic [5:0] ordinal;
+    logic slot;
+  } consumer_t;
+  consumer_t consumer[SLOTS][ROWS];
+  logic [SLOTS-1:0][5:0] chain_count;
+  logic [SLOTS-1:0][31:0] chain_deps,shared_deps,static_inputs;
+  logic [4:0] input_binding[SLOTS][ROWS];
+  logic [SLOTS-1:0][ROWS-1:0][1:0] mac_groups;
 `else
   localparam int HEADER=6, MAX_WORDS=HEADER+(3+14)*ROWS;
 `endif
@@ -55,6 +70,7 @@ module cu_exec_tables #(
       counted<='0;complete<='0;seen_live<='0;revoked<='0;fault_o<=0;
 `ifdef CN_CU_MULTI
       lengths<='0;
+      chain_count<='0;chain_deps<='0;shared_deps<='0;static_inputs<='0;mac_groups<='0;
 `endif
       for(int s=0;s<SLOTS;s++) begin cursor[s]<=0;total[s]<=0;frame_o[s]<=0;stack_top_o[s]<=0;
         bindings_o[s]<=0;actions_o[s]<=0;pairs_o[s]<=0;input_mask[s]<=0;output_mask[s]<=0;end
@@ -94,7 +110,15 @@ module cu_exec_tables #(
           end
           if(idx>=opbase && idx>=HEADER) begin
             ai=(idx-opbase)/9;field=(idx-opbase)%9;
-            if(ai<ROWS) operations[slot_i][ai][field]<=word_i;else fault_o<=1;
+            if(ai<ROWS) begin
+              operations[slot_i][ai][field]<=word_i;
+              // Only MAC permissions select the operand group. Multiple
+              // permissions for the same block must agree on that group.
+              if(field==8 && operations[slot_i][ai][2][0] && operations[slot_i][ai][0]<64'(ROWS)) begin
+                if(word_i<2) mac_groups[slot_i][operations[slot_i][ai][0][4:0]][word_i[0]]<=1;
+                else fault_o<=1;
+              end
+            end else fault_o<=1;
           end
 `endif
           if(idx>=HEADER && idx<base) begin bi=(idx-HEADER)/3;field=(idx-HEADER)%3;
@@ -105,6 +129,27 @@ module cu_exec_tables #(
                 if(actions[slot_i][ai][0][0]) input_mask[slot_i][word_i[4:0]]<=1;
                 if(actions[slot_i][ai][1][0]) output_mask[slot_i][word_i[4:0]]<=1;
               end
+`ifdef CN_CU_MULTI
+              if(field==12 && word_i<64'(ROWS) && actions[slot_i][ai][0][0]) begin
+                logic [13:0][63:0] move;
+                logic [2:0][63:0] cap;
+                move=actions[slot_i][ai];
+                cap=bindings[slot_i][move[5][4:0]];
+                input_binding[slot_i][word_i[4:0]]<=move[5][4:0];
+                static_inputs[slot_i][word_i[4:0]]<=move[4]==0 && move[8]==1024 &&
+                    move[5]<64'(bindings_o[slot_i]) && cap[0][0] &&
+                    move[6]<=64'hffff_fc00 && move[6]+1024<=cap[2] &&
+                    move[7][4:0]==0 && move[7]<=64'hffff_fc00 && move[7]+1024<=64'(frame_o[slot_i]);
+              end
+              if(field==13 && actions[slot_i][ai][3][0]) begin
+                chain_deps[slot_i]<=chain_deps[slot_i] | word_i[31:0];
+                shared_deps[slot_i]<=shared_deps[slot_i] | (chain_deps[slot_i] & word_i[31:0]);
+                for(int e=0;e<ROWS;e++) if(word_i[e])
+                  consumer[slot_i][e]<='{deps:word_i[31:0],ordinal:chain_count[slot_i],
+                                         slot:actions[slot_i][ai][10][0]};
+                chain_count[slot_i]<=chain_count[slot_i]+1'b1;
+              end
+`endif
             end else fault_o<=1;end
           cursor[slot_i]<=index_i+1'b1;
           if(index_i+1'b1==count_i) complete[slot_i]<=1;
@@ -127,4 +172,36 @@ module cu_exec_tables #(
     chain_ordinal_o=0;
     for(int i=0;i<ROWS;i++) if(i<int'(query_action_i) && actions[query_slot_i][i][3][0]) chain_ordinal_o++;
   end
+`ifdef CN_CU_MULTI
+  // Physical slot indexes match query_slot_i, not the order of the CAM.
+  // No direct chain -> inbound MOVE edge means the original VRF path.
+  for(genvar s=0;s<SLOTS;s++) begin : g_stream
+    assign stream_o[s]=exec_i && complete[s] && live_physical[s] && !revoked[s] &&
+                       !fault_o && |(chain_deps[s] & input_mask[s]);
+  end
+  always_comb begin : project_input
+    logic [4:0] event_id,peer_binding;
+    logic [31:0] inputs,peer;
+    logic [1:0] groups;
+    consumer_t target;
+    event_id=action_o[12][4:0];
+    target=consumer[query_slot_i][event_id];
+    inputs=target.deps & input_mask[query_slot_i];
+    peer=inputs & ~(32'b1 << event_id);
+    peer_binding='0;
+    for(int e=0;e<ROWS;e++) if(peer[e]) peer_binding=input_binding[query_slot_i][e];
+    groups=mac_groups[query_slot_i][target.ordinal[4:0]];
+    // Both sides must be unique static inputs. Binding order identifies
+    // A/B even when events and action rows are in different permutations.
+    input_match_o=action_valid_o && stream_o[query_slot_i] && action_o[0][0] &&
+                  action_o[12]<64'(ROWS) && chain_deps[query_slot_i][event_id] &&
+                  inputs[event_id] && $onehot(peer) && $onehot(groups) &&
+                  !(|(inputs & (shared_deps[query_slot_i] | ~static_inputs[query_slot_i]))) &&
+                  action_o[5][4:0]!=peer_binding;
+    input_slot_o=input_match_o && target.slot;
+    input_group_o=input_match_o && groups[1];
+    input_block_o=input_match_o ? target.ordinal : '0;
+    input_side_o=input_match_o && action_o[5][4:0]>peer_binding;
+  end
+`endif
 endmodule

@@ -355,6 +355,27 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   // W6 returns the same 32-bit transaction on a single broadcast channel.
   val cuBank         = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
   val cuTxn          = p.cuMulti.map(_ => Input(UInt((p.contextCount * 32).W)))
+  // The MAC selection is captured at E2. A VLE fill is independent of
+  // that selection: it can target a future block before its AM seed.
+  val cuStream       = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+  val cuGroup        = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+  val cuBlock        = p.cuMulti.map(_ => Input(UInt((p.contextCount * 6).W)))
+  val cuPhase        = p.cuMulti.map(_ => Input(UInt((p.contextCount * 64).W)))
+  val cuFillRoute    = p.cuMulti.map(m => Input(UInt(m.slots.W)))
+  val cuFillReady    = p.cuMulti.map(_ => Output(UInt(1.W)))
+  val cuFillCtx      = p.cuMulti.map(_ => Input(UInt(p.ctxBits.W)))
+  val cuFillGen      = p.cuMulti.map(_ => Input(UInt(p.ctxGenerationBits.W)))
+  val cuFillPhase    = p.cuMulti.map(_ => Input(UInt(64.W)))
+  val cuFillTxn      = p.cuMulti.map(_ => Input(UInt(32.W)))
+  val cuFillSeq      = p.cuMulti.map(_ => Input(UInt(p.ownerOpSeqBits.W)))
+  val cuFillBlock    = p.cuMulti.map(_ => Input(UInt(6.W)))
+  val cuFillGroup    = p.cuMulti.map(_ => Input(UInt(1.W)))
+  val cuFillSide     = p.cuMulti.map(_ => Input(UInt(1.W)))
+  val cuFillRow      = p.cuMulti.map(_ => Input(UInt(5.W)))
+  val cuFillData     = p.cuMulti.map(_ => Input(UInt(256.W)))
+  val cuHoldSeq      = p.cuMulti.map(_ => Input(UInt(p.ownerOpSeqBits.W)))
+  val cuHoldCycles   = p.cuMulti.map(_ => Input(UInt(32.W)))
+  val cuOperandBusy  = p.cuMulti.map(m => Output(UInt(m.slots.W)))
   val cuReleaseValid = p.cuMulti.map(_ => Input(Bool()))
   val cuReleaseTxn   = p.cuMulti.map(_ => Input(UInt(32.W)))
   val cuCancel      = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
@@ -373,6 +394,25 @@ class CuMultiPorts(p: Parameters) extends Bundle {
     child.cuRoute.get := cuRoute.get
     child.cuBank.get := cuBank.get
     child.cuTxn.get := cuTxn.get
+    child.cuStream.get := cuStream.get
+    child.cuGroup.get := cuGroup.get
+    child.cuBlock.get := cuBlock.get
+    child.cuPhase.get := cuPhase.get
+    child.cuFillRoute.get := cuFillRoute.get
+    cuFillReady.get := child.cuFillReady.get
+    child.cuFillCtx.get := cuFillCtx.get
+    child.cuFillGen.get := cuFillGen.get
+    child.cuFillPhase.get := cuFillPhase.get
+    child.cuFillTxn.get := cuFillTxn.get
+    child.cuFillSeq.get := cuFillSeq.get
+    child.cuFillBlock.get := cuFillBlock.get
+    child.cuFillGroup.get := cuFillGroup.get
+    child.cuFillSide.get := cuFillSide.get
+    child.cuFillRow.get := cuFillRow.get
+    child.cuFillData.get := cuFillData.get
+    child.cuHoldSeq.get := cuHoldSeq.get
+    child.cuHoldCycles.get := cuHoldCycles.get
+    cuOperandBusy.get := child.cuOperandBusy.get
     child.cuReleaseValid.get := cuReleaseValid.get
     child.cuReleaseTxn.get := cuReleaseTxn.get
     child.cuCancel.get := cuCancel.get

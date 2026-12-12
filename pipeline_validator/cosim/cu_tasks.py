@@ -6,6 +6,7 @@ from typing import Any
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 
+from ..package.cu_operand import operand_stream
 from .abi import VmeTaskResult
 from .admission import AdmissionTicket
 from .cu_abi import CuSetupIdentity
@@ -13,6 +14,29 @@ from .cu_execution import CuProgram
 from .cu_schedule import global_name
 from .run import CosimInputError
 from .tile_port import TaskKey
+
+
+def _scheduled_chains(policy: dict, target: dict, contexts: set[int]) -> int:
+  """A phase reserves instances, not the number of chains over its lifetime."""
+  phases = [a["instances"] for a in policy["actions"] if a["kind"] == "phase"]
+  if not operand_stream(policy):
+    demand = target["capabilities"]["task_limit"]
+    if policy["task_pairs"] != demand or demand not in phases:
+      raise CosimInputError("CU schedule does not exercise its sealed per-Task phase demand")
+    return demand
+
+  chains = [a for a in policy["actions"] if a["kind"] == "chain"]
+  groups = {(o["chain"], o["operand_group"]) for o in policy["operations"] if o["step"] == "mac"}
+  if (
+    target["name"] != "cu_c2_n3"
+    or contexts != {0}
+    or policy["task_pairs"] != 1
+    or phases != [1]
+    or [(a["logical_slot"], a["bank"]) for a in chains] != [(0, 0), (0, 1), (0, 0)]
+    or groups != {(0, 0), (1, 1), (2, 0)}
+  ):
+    raise CosimInputError("expected one N3 slot with three alternating AM and operand groups")
+  return len(chains)
 
 
 def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:
@@ -32,16 +56,15 @@ def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict
         if access == "r":
           inputs[name] = data[key]
   if program.scheduled_bindings is not None:
-    demand = program.target["capabilities"]["task_limit"]
-    phases = [a["instances"] for a in policy["actions"] if a["kind"] == "phase"]
-    if policy["task_pairs"] != demand or demand not in phases:
-      raise CosimInputError("CU schedule does not exercise its sealed per-Task phase demand")
+    chains = _scheduled_chains(policy, program.target, set(cases))
     for case in cases.values():
       work = case.chain_pairs
-      if len(work) != demand or min(work) <= 0 or sum(work) != case.pairs:
+      if case.blocks != chains or len(work) != chains or min(work) <= 0 or sum(work) != case.pairs:
         raise CosimInputError("oracle work differs from the scheduled logical chains")
-      flags = tuple(zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True))
-      if len(flags) != demand or len(set(flags)) != demand:
+      if len(case.chain_vme_flags) != chains or len(case.chain_rvv_flags) != chains:
+        raise CosimInputError("missing per-chain oracle flags")
+      flags = set(zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True))
+      if len(flags) != chains:
         raise CosimInputError("oracle flags cannot distinguish the logical chains")
     if len(cases) == 2:
       a, b = cases.values()

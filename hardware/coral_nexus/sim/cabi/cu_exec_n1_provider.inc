@@ -176,6 +176,9 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
   sim->top->cu_test_value_i = 0;
   sim->top->cu_read_hold_i = 0;
   sim->top->cu_write_hold_i = 0;
+#if defined(CN_CU_MULTI)
+  sim->top->cu_consume_hold_i = 0;
+#endif
   cu_exec_clear_table_pins(sim->top);
   sim->top->rst_n = 1;
   sim->top->eval();
@@ -211,6 +214,9 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
   auto* top = sim->top;
   if (top->cu_bad_param_i || top->cu_bad_generation_i || top->cu_bad_direction_i ||
       top->cu_read_hold_i || top->cu_write_hold_i) return CN_ERR_STATE;
+#if defined(CN_CU_MULTI)
+  if (top->cu_consume_hold_i) return CN_ERR_STATE;
+#endif
   if (std::strcmp(kind, "l2_offset") == 0) top->cu_bad_param_i = 1;
   else if (std::strcmp(kind, "frame_offset") == 0) top->cu_bad_param_i = 2;
   else if (std::strcmp(kind, "length") == 0) top->cu_bad_param_i = 4;
@@ -218,6 +224,9 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
   else if (std::strcmp(kind, "write_readonly") == 0) top->cu_bad_direction_i = 1;
   else if (hold_cycles && std::strcmp(kind, "hold_read") == 0) top->cu_read_hold_i = hold_cycles;
   else if (hold_cycles && std::strcmp(kind, "hold_write") == 0) top->cu_write_hold_i = hold_cycles;
+#if defined(CN_CU_MULTI)
+  else if (hold_cycles && std::strcmp(kind, "hold_consume") == 0) top->cu_consume_hold_i = hold_cycles;
+#endif
   else return CN_ERR_ARGS;
   top->cu_test_action_i = action;
   top->cu_test_value_i = value;

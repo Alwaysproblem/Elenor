@@ -28,6 +28,7 @@ def _bind(
   parts: int,
   *,
   grouped: bool = False,
+  stream: bool = False,
 ) -> tuple[list[dict], list[dict]]:
   """Join action selectors to policy ordinals and then to W1's live binding IDs."""
   owner = owner_key(admission["owner"])
@@ -55,7 +56,11 @@ def _bind(
   if [p["index"] for p in signals] != [0, 1] or signals[0]["edge"] >= signals[1]["edge"]:
     fail("invalid INPUT_RELEASED/OUTPUT_READY sequence")
   waits: dict[tuple[int, int], list[int]] = defaultdict(list)
+  half_waits: dict[tuple[int, int], list[int]] = defaultdict(list)
   for h in facts["helpers"]:
+    if stream and h["stage"] == "half_wait":
+      half_waits[h["op_seq"], h["action"]].append(h["edge"])
+      continue
     if h["stage"] != "order_wait":
       fail("unexpected helper fault on positive run")
     waits[h["op_seq"], h["action"]].append(h["edge"])
@@ -87,13 +92,17 @@ def _bind(
 
     ordinal = rule["binding"]
     binding, view = bindings[ordinal], views[ordinal]
-    size, remainder = divmod(view["bytes"], parts)
+    buffered = stream and bool(view["dir_in"])
+    size, remainder = divmod(view["bytes"], blocks if buffered else parts)
     if remainder or not size or action["length"] != size:
       fail("move does not cover one complete logical subrange")
     # Static moves fix both ends. Dynamic moves must actually traverse the adjacent
     # subranges, not repeatedly copy one half of either the source or destination.
     delta = 0 if blocks else (counts[slot] - 1) * size
     offset = action["l2_offset"] - view["binding_offset"]
+    # The K-major L2 view is linear. The two live Frame halves are
+    # independently recycled; the third input overwrites the first half.
+    local = offset % (2 * size) if buffered else offset
     if (
       action["binding"] != view["binding_id"]
       or action["binding_generation"] != view["binding_generation"]
@@ -103,7 +112,7 @@ def _bind(
       or rule["byte_length"] != (size if blocks else view["bytes"])
       or action["l2_offset"] != rule["l2_offset"] + delta
       or action["frame_offset"] != rule["frame_offset"] + delta
-      or action["frame_offset"] != view["frame_offset"] + offset
+      or action["frame_offset"] != view["frame_offset"] + local
       or not 0 <= offset <= view["bytes"] - size
       or offset % size
     ):
@@ -115,6 +124,13 @@ def _bind(
     if waiting and waiting[-1] >= action["accepted"]:
       fail("order wait after submit")
     moves.append({**action, "name": binding["name"], "block": offset // size, "order_wait_edges": waiting})
+    if stream:
+      held = half_waits.pop((action["op_seq"], idx), [])
+      if held and (not buffered or held[-1] >= action["accepted"]):
+        fail("half wait outside inbound move offer")
+      moves[-1]["half_wait_edges"] = held
+  if waits or half_waits:
+    fail("unmatched helper stall")
   if counts != incarnations:
     _missing("missing sealed event incarnations")
   if len(phases) != (1 if grouped else blocks) or len(chains) != blocks:

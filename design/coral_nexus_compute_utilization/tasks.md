@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：8/13。** T001–T008 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3 已实跑；N=4 仅验证准入和仲裁。均非多 Tile 或性能签收。
+**当前签收：9/13。** T001–T009 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3 已实跑；N=4 仅做准入、仲裁和选择器验证。均非多 Tile 或性能签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -30,7 +30,7 @@
 - [x] T006 [P] [US2] W1 按封印的 Task 持有量预留，阶段选择器和链映射接入 N=1 执行；N=1/2/3/4 独立仲裁验证通过。组合选择器 `PROVED`，组状态机时序为有限差分，不是无界证明。[开发指南](guides/T006.md) · [验收收据](../../out/coral_nexus/T006/grant-MgXrcJ/receipt.json)
 - [x] T007 [US2] 一台 C2 Tile 上 N=2 双 Task、N=3 同 Task 双链均以独立 Zvt 交付数值、分账 flags 和真实共同 MAC 拍。实例归属、结算与 W6 交接通过；不代签单实例双 bank。[开发指南](guides/T007.md) · [验收收据](../../out/coral_nexus/T007/pool-kMqO6N/receipt.json)
 - [x] T008 [US2] 双 Zvt 各自在旧 AM 读出时向另一 bank 累加，单 AM 对照数值相同且无交集；W6 匹配存储和 WAIT 后轮回。定向试验与整机程序回归分开签收。[开发指南](guides/T008.md) · [验收收据](../../out/coral_nexus/T008/banks-9Lz99H/receipt.json)
-- [ ] T009 [US2] 在 `hardware/coral_nexus/rtl/memory/` 和 W3 frontend/backend 连两级输入脱耦，落实 [data-model.md](data-model.md) 的 `OperandGroup.binding`，交付三块的 L/M/D 原始流水见证。[开发指南](guides/T009.md)
+- [x] T009 [US2] 两级输入分别归还；三块基线在同一实例的 5765–5772 拍同时装 C2、算 C1、排 C0。迟到输入、末读延迟、末次消费延迟均与基线数值和指令身份一致。断网解包复算通过，七项缺件均拒绝。[开发指南](guides/T009.md) · [验收收据](../../out/coral_nexus/T009/operands-wUdLeh/receipt.json)
 - [ ] T010 [P] [US2] 在 `hardware/coral_nexus/rtl/w6/` 连通 W1/W2/W3/W4 的旧代结算与唯一 W6 终态，落实 [data-model.md](data-model.md) 的 `Terminal.key` 和 Task 安全退休。[开发指南](guides/T010.md)
 
 ## Phase 5：US3 向量吞吐与可信测量（2 卡）

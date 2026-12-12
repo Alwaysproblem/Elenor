@@ -29,6 +29,8 @@ KILLS = {
   "t008-no-wait-reuse.patch": "occupied AM accepted C2",
   "t008-foreign-isolation.patch": "foreign isolation",
   "t008-transport-not-storage.patch": "transport without storage",
+  "t009-lost-block.patch": "operand block",
+  "t009-release-occupied.patch": "occupied group released",
 }
 SOURCES = (
   "memory/c029_params_pkg.sv",
@@ -94,6 +96,7 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "patches/w3/0601-cu-zvt-pool.patch",
       H / "patches/w3/0702-cu-am-transport.patch",
+      H / "patches/w3/0801-cu-operand-transport.patch",
     ),
     assert_markers=("T007_ASSERT",),
   )

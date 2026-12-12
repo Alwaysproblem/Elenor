@@ -28,6 +28,8 @@ module tb_cu_inst;
   wire [31:0] release_txn;
   wire [1:0] selected_bank;
   wire [1:0][31:0] selected_txn;
+  wire [1:0][5:0] selected_block;
+  bit [1:0] operands_closed=2'b11;
   wire event_key_t wait_key,alloc_key;
   wire alloc_can,alloc_reject,comp_valid,stored,wait_ready,wait_reject,wait_park,dok,dfail;
   wire [1:0] alloc_kind,transport,w6_armed,wake_ok,wake_fail;
@@ -77,6 +79,8 @@ module tb_cu_inst;
     .settle_ctx_i(accepted_ctx),.settle_tag_i(tag),.settle_mt_i(mt),.settle_mtype_i(mtype),.settle_vtype_i(vtype),
     .settle_drain_i(drain),.route_o(route),.pending_o(armed),.idle_o(idle),.selected_row_o(),.selected_group_o(),
     .selected_bank_o(selected_bank),.selected_txn_o(selected_txn),.release_valid_o(release_valid),
+    .selected_block_o(selected_block),.phase_id_o(),.mapping_o(),.consumed_o(),.input_offer_o(),
+    .input_allow_i(1'b1),.operands_closed_i(operands_closed),
     .release_txn_o(release_txn),
     .reject_o(reject),.select_fire_o(select_fire),.owner_i(owners),.issue_gen_i(GEN),.program_epoch_i(epoch),
     .frame_gen_i('0),.frame_size_i('0),.action_valid_i(1'b1),.a(action),.bind_cap_i('0),.chain_ordinal_i(ordinal),
@@ -188,6 +192,7 @@ module tb_cu_inst;
     repeat(3) begin
       ck(armed[c],"stall retained");ck(route[c]==(4'd1<<p),"mapped destination");
       ck(selected_bank[c]==banks[c][slot] && selected_txn[c]==transactions[c][slot],"AM transaction");
+      ck(selected_block[c]==6'(slot),"operand block");
       tick();
     end
     step[1]=cls;tag[1]={3'd0,GEN,seqno+1'b1,8'd1,seqno[4:1],c};pc[1]=20;
@@ -221,7 +226,8 @@ module tb_cu_inst;
       bad_incarnation=0;#1;
     end
     ck(release_valid && release_txn==transactions[0][slot],"W6 released wrong AM");
-    ck(dut.phase_release[0]==last,"postprocessing held grant");
+    if(!operands_closed[0]) ck(!dut.phase_release[0],"occupied group released");
+    else ck(dut.phase_release[0]==last,"postprocessing held grant");
     tick();end_drain[0]=1;tick();
   endtask
   initial begin
@@ -304,8 +310,12 @@ module tb_cu_inst;
     end
     for(int j=1;j<5;j++) begin
       for(int row=0;row<16;row++) parent(0,j,VME_OP_TILE_DRAIN_MV,row,j%2);
+      if(j==4) operands_closed[0]=0;
       end_slot(j,j==4);wait_stored(j+1);
     end
+    ck(dut.active==1 && !release_valid,"terminal replayed with outstanding operands");
+    operands_closed[0]=1;#1;ck(dut.phase_release==1,"phase did not release after last consumer");
+    tick();
     ck(!protocol_error && !release_valid && dut.active==0 && dut.outstanding_o==0,"bank closure");
     $display("T007_PASS tb_cu_inst checks=%0d",checks);$finish;
   end

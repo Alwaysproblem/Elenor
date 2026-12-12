@@ -12,6 +12,9 @@
 `ifdef CN_CU_MULTI
   logic [8:0][63:0] cu_operation;
   logic cu_operation_valid;
+  logic [PROG_SLOTS-1:0] cu_stream_slots;
+  logic cu_input_allow,cu_input_offer,cu_input_match,cu_input_slot,cu_input_group,cu_input_side;
+  logic [5:0] cu_input_block;
   logic [3:0] cu_matrix_settle;
   for(genvar l=0;l<4;l++) begin : g_cu_settle
     assign cu_matrix_settle[l]=vs_valid[l] && vs_op_class[l*4+:4] inside
@@ -28,6 +31,8 @@
     .active_o(cu_active_cam),.fault_o(cu_table_fault),.query_slot_i(cu_phys_query),.query_action_i(nx_instr[19:15]),
 `ifdef CN_CU_MULTI
     .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
+    .stream_o(cu_stream_slots),.input_match_o(cu_input_match),.input_slot_o(cu_input_slot),
+    .input_group_o(cu_input_group),.input_side_o(cu_input_side),.input_block_o(cu_input_block),
 `endif
     .action_o(cu_action),.binding_o(cu_binding),.action_valid_o(cu_action_valid),.frame_o(cu_frame_bytes),
     .stack_top_o(cu_stack_tops),.bindings_o(cu_binding_counts),.actions_o(),.pairs_o(cu_slot_pairs),
@@ -43,6 +48,11 @@
       ident_addr[cam*64+:64]==lc_ctx_program_slot[c*64+:64];
     wire phys=lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES);
     assign cu_task_pairs[c]=cu_slot_pairs[phys];
+`ifdef CN_CU_MULTI
+    assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
+    assign cu_operands_closed[c]=!cu_half_busy[c] &&
+        !(|(cu_operand_busy & (cu_mapping[c][0] | cu_mapping[c][1])));
+`endif
     assign cu_epoch_full[c]=identity[384+:64];
     assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
     assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
@@ -67,6 +77,32 @@
       cu_request_action[1]=1;
     end
   end
+`ifdef CN_CU_MULTI
+  wire cu_input_accept=cu_desc_valid && mfe_desc_mux_ready && cu_input_offer && cu_input_match;
+  wire [31:0] cu_input_base=core_launch_a0_data+cu_desc.local_offset;
+  wire cu_line_valid=cu_vheld && !cu_vwrite && !cu_hold_rsp &&
+                     vec_rsp_valid[cu_vctx[0]] && cu_bridge_ready[cu_vctx[0]];
+  wire cu_line_match=cu_vctx<CONTEXT_COUNT && cu_vbytes==32 &&
+      vec_rsp[cu_vctx[0]].owner==cu_vec_owner && vec_rsp[cu_vctx[0]].final_state==c031_lsu_pkg::COMPLETED &&
+      (&vec_rsp[cu_vctx[0]].bmask);
+  cu_operand_ingress u_cu_ingress(
+    .clk,.rst_n,.live_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
+    .stream_i(cu_stream),.generation_i(core_per_ctx_gen),.phase_i(cu_phase_id),.mapping_i(cu_mapping),
+    .offer_i(cu_input_offer && cu_input_match),.accepted_i(cu_input_accept),.ctx_i(hx_ctx),
+    .slot_i(cu_input_slot),.group_i(cu_input_group),.side_i(cu_input_side),.block_i(cu_input_block),
+    .move_txn_i(cu_desc.txn_id),.base_i(cu_input_base),.event_i(cu_action[12][4:0]),
+    .consumed_i(cu_consumed),.allow_o(cu_input_allow),
+    .vec_valid_i(cu_line_valid),.vec_ctx_i(cu_vctx[0]),.vec_match_i(cu_line_match),
+    .vec_gen_i(cu_vec_owner.ctx_generation),.vec_seq_i(cu_vec_owner.owner_op_seq),.vec_addr_i(cu_vaddr),
+    .vec_data_i(vec_rsp[cu_vctx[0]].data),.stall_o(cu_fill_stall),.fault_o(cu_fill_fault),.busy_o(cu_half_busy),
+    .fill_route_o(cu_fill_route),.fill_ready_i(cu_fill_ready),.fill_ctx_o(cu_fill_ctx),
+    .fill_gen_o(cu_fill_gen),.fill_phase_o(cu_fill_phase),.fill_txn_o(cu_fill_txn),.fill_seq_o(cu_fill_seq),
+    .fill_block_o(cu_fill_block),.fill_group_o(cu_fill_group),.fill_side_o(cu_fill_side),
+    .fill_row_o(cu_fill_row),.fill_data_o(cu_fill_data));
+  wire cu_action_enabled=cu_action_valid && (!cu_stream[hx_ctx] || !cu_action[0][0] || cu_input_match);
+`else
+  wire cu_action_enabled=cu_action_valid;
+`endif
   cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS),.INSTANCES(CU_INSTANCES)) u_cu_issue(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(cu_request_rs),
     .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
@@ -84,13 +120,16 @@
     .route_o(cu_phy_route),.pending_o(cu_pending),.idle_o(cu_owner_idle),.select_fire_o(cu_select_fire),
     .selected_row_o(cu_selected_row),.selected_group_o(cu_selected_group),.reject_o(cu_route_reject),
     .selected_bank_o(cu_phy_bank),.selected_txn_o(cu_phy_txn),
+    .selected_block_o(cu_selected_block),.phase_id_o(cu_phase_id),.mapping_o(cu_mapping),
+    .consumed_o(cu_consumed),.input_offer_o(cu_input_offer),.input_allow_i(cu_input_allow),
+    .operands_closed_i(cu_operands_closed),
     .release_valid_o(cu_release_valid),.release_txn_o(cu_release_txn),
     .engine_closed_i(cu_engine_closed & cu_owner_idle),
 `else
     .engine_closed_i(cu_engine_closed & {CONTEXT_COUNT{!zvt_busy}}),
 `endif
     .owner_i(ep_ctx_owner),.issue_gen_i(cu_request_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
-    .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_request_action),.bind_cap_i(cu_binding),
+    .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_enabled),.a(cu_request_action),.bind_cap_i(cu_binding),
     .chain_ordinal_i(cu_chain_ordinal),.input_mask_i(cu_input_events),.output_mask_i(cu_output_events),
     .descs_i(ep_launch_desc_flat),.desc_count_i(cu_desc_counts),.early_live_i(cu_early_live),.early_known_i(cu_early_known),
     .early_start_i(cu_early_start),.early_len_i(cu_early_len),.legacy_fire_i(hx_adp_valid && cu_legacy_ready && !cu_legacy_fault),

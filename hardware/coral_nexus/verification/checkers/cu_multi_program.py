@@ -64,6 +64,8 @@ class Parent:
   pairs: int = 0
   narrow_seq: int | None = None
   store_seq: int | None = None
+  # Architectural VLE producers, in vs2[K, K+1], vs1[K, K+1] order.
+  sources: tuple[int, ...] = ()
 
   @property
   def children(self) -> int:
@@ -99,12 +101,23 @@ class Phase:
   stop_retired: int = 0
   next_parent: int = 0
   parents: list[Parent] = field(default_factory=list)
+  stream: bool = False
+  waits: dict[int, dict] = field(default_factory=dict)
+  loads: dict[int, int] = field(default_factory=dict)
 
 
 def bind_phase(
-  task: dict, actions: list[dict], kernel: dict, program: Any, progress: dict, instances: int, demand: int
+  task: dict,
+  actions: list[dict],
+  kernel: dict,
+  program: Any,
+  progress: dict,
+  instances: int,
+  demand: int,
+  *,
+  stream: bool = False,
 ) -> Phase:
-  """Resolve the actual two onehot arbitration winners, not an assumed allocation order."""
+  """Resolve physical arbitration winners, not an assumed allocation order."""
   owner = task["owner"]
   context = ContextKey(owner["tile_id"], owner["ctx_slot"], owner["ctx_generation"])
   policy = kernel["setup_policy"]
@@ -157,9 +170,9 @@ def bind_phase(
     binding = ChainBinding(grant, ordinal, a["incarnation"], slot, rule["bank"], grant.instances[slot])
     chains[ordinal] = Chain(binding, a)
   by_seq = {a["op_seq"]: a for a in actions}
-  if len(by_seq) != len(actions) or set(chains) != set(range(demand)):
+  if len(by_seq) != len(actions) or set(chains) != set(range(3 if stream else demand)):
     fail("missing logical chain or duplicate helper sequence")
-  return Phase(grant, entry, identity.text_base, selector, chains, by_seq)
+  return Phase(grant, entry, identity.text_base, selector, chains, by_seq, stream=stream)
 
 
 def _pcs(text: bytes, loops: list[dict]) -> Iterator[int]:
@@ -184,6 +197,8 @@ class _Replay:
     # consumer register operands to bind each row to its dynamic store.
     self.wide_rows: dict[int, Parent] = {}
     self.narrow_rows: dict[int, Parent] = {}
+    self.inputs: dict[int, int] = {}
+    self.pending: dict[int, dict] = {}
     self.mtype = self.vtype = self.tn = 0
     self.selection: int | None = None
     self.seq = 0
@@ -217,9 +232,25 @@ class _Replay:
       action = phase.actions.pop(seq, None)
       if action is None or action["action"] != rs or action["accepted"] > edge:
         fail("accepted action does not match retired helper")
+      event = action["logical_slot"]
+      if event in self.pending:
+        fail("event reused without a retired WAIT")
+      self.pending[event] = action
       for chain in phase.chains.values():
         if chain.entry["op_seq"] == seq:
           selector.open(chain.binding)
+    elif op == "nexus.event.wait":
+      action = self.pending.pop(rs, None)
+      if action is None or rs in phase.waits:
+        fail("missing or repeated WAIT producer")
+      # Reuse needs the actual WAIT as well as W6 publication. Physical
+      # timing (including delayed wakeups) is joined to these ordinals later.
+      phase.waits[rs] = {"action": action, "op_seq": seq, "retired": edge}
+      if action["stage"] == "chain_open":
+        selector.complete(phase.chains[action["logical_chain"]].binding)
+    elif op == "vle16.v" and phase.stream:
+      self.inputs[(word >> 7) & 31] = seq
+      phase.loads[seq] = edge
     elif op == "nexus.cu.chain.end":
       chain = phase.chains[rs]
       selector.end(chain.binding)
@@ -260,6 +291,9 @@ class _Replay:
       self.selection = None
       if matrix.step == "drain":
         self.wide_rows[(word >> 7) & 31] = parent
+      if matrix.step == "mac" and phase.stream:
+        vs2 = (word >> 20) & 31
+        parent.sources = tuple(self.inputs.pop(reg) for reg in (vs2, vs2 + 4, rs, rs + 4))
     elif op == "vfncvtbf16.f.f.w":
       source = self.wide_rows.pop((word >> 20) & 31, None)
       if source is not None:
@@ -274,7 +308,12 @@ class _Replay:
       self.gpr[register] = r["scalar_data_low32"]
 
   def finish(self) -> None:
-    if next(self.pcs, None) is not None or self.phase.actions or self.selection is not None:
+    if (
+      next(self.pcs, None) is not None
+      or self.phase.actions
+      or self.pending
+      or self.selection is not None
+    ):
       _missing("incomplete retired instruction or helper stream")
     if not self.phase.stop_retired:
       _missing("missing native STOP retirement")

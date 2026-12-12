@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -110,7 +110,7 @@
+   assign stall_o=|fill_route_o && !fill_ready_i;
+   wire fill_fire=|fill_route_o && fill_ready_i;
+   wire [31:0] rows_after=selected.rows | (32'b1 << fill_row_o);
+-  wire half_release=fill_fire && (&rows_after);
++  wire half_release=fill_fire;
+ 
+   for(genvar c=0;c<2;c++) begin : g_context
+     for(genvar h=0;h<4;h++) begin : g_half

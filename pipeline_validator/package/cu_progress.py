@@ -19,6 +19,7 @@ from typing import Any, NoReturn
 
 from ..cosim.tile_port import ContextKey, TaskKey
 from .binding_ir import H, PackageError, canonical, mode_tables
+from .cu_operand import OperandProof, operand_stream
 from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
 from .cu_policy_contract import validate_operation_policy
 from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
@@ -451,6 +452,7 @@ def inspect_cu_progress(
   waited: Counter[int] = Counter()
   event_action = {row["event"]: n for n, row in enumerate(a)}
   matrix = _MatrixProof(policy, checked)
+  stream = OperandProof(policy, matrix.chains) if multi and operand_stream(policy) else None
   seq = 0
   modes: tuple[int, int] | None = None
   mode_name = "NONE"
@@ -568,6 +570,12 @@ def inspect_cu_progress(
     start, _ = address(reg, delta, length, align)
     check_frame(start, length)
     v = memory.get(start, start + length, pc)
+    if stream is not None and v.tag == "input":
+      if op != "vle16.v" or lmul != 2 or vl != 16:
+        _fail("CU_OPERAND_LOAD", pc, "a full e16,m2 row is required even for a masked MAC")
+      assert v.owner is not None
+      row = stream.load(v.owner[0], start, waited, pc)
+      return Value("operand", row, owner=v.owner)
     if v.tag == "C":
       if v.owner is not None:
         if v.owner not in matrix.complete or align != 2 or v.n is None:
@@ -586,7 +594,7 @@ def inspect_cu_progress(
     nonlocal c_stores, post_stores
     start, r = address(reg, delta, length, align)
     check_frame(start, length, v)
-    if r["kind"] == "input" or v.tag in ("unknown", "frame"):
+    if r["kind"] == "input" or v.tag in ("unknown", "frame", "operand"):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
     if v.tag == "Cbf16":
       _fail("CU_DATA_PROVENANCE", pc, "unwidened C cannot initialize a postprocessing stripe")
@@ -706,6 +714,8 @@ def inspect_cu_progress(
         off = ext = size = 0
         if e in pending:
           _fail("CU_DUPLICATE_SUBMIT", pc, "previous incarnation has not been consumed")
+        if stream is not None and issued[e] and row.get("direction") != "frame_to_l2":
+          _fail("CU_OPERAND_REUSE", pc, "stream inputs, phase and chain ordinals are single-use")
         # A response may return a mover credit, but STORED still claims a terminal
         # until WAIT. A blocked submit cannot depend on a later WAIT freeing one.
         if terminal_limit is not None and len(pending) >= terminal_limit:
@@ -745,6 +755,8 @@ def inspect_cu_progress(
           if r["kind"] != ("input" if incoming else "output"):
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
           check_frame(off, size)
+          if incoming and stream is not None:
+            stream.submit(rs, pc)
           if not incoming:
             if multi:
               for _, _, output in memory.parts(off, off + size, pc):
@@ -787,7 +799,8 @@ def inspect_cu_progress(
         site["depends_on"] = sorted(seen - {rs})
         waited[rs] += 1
         if row["kind"] == "move" and row["direction"] == "l2_to_frame":
-          memory.put(off, off + size, Value("input"))
+          source = (producer, waited[rs]) if stream is not None else None
+          memory.put(off, off + size, Value("input", owner=source))
         if row["kind"] == "move" and row["direction"] == "frame_to_l2":
           egress.put(off, off + size, Value("settled"))
           _settle(settled_l2[row["binding"]], completed.l2_offset, completed.l2_offset + size)
@@ -973,12 +986,17 @@ def inspect_cu_progress(
       if not vl or modes != (mac_mode if step == "mac" else acc_mode):
         _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "matrix mode not configured")
       owner = matrix.parent(step, pc, seq, mode_name, vl, mt, rowid)
-      if step == "mac":
+      if step == "mac" and stream is not None:
+        # VTFMM_ALT: A is vs2 (bits 24:20), B is vs1 (19:15).
+        stream.mac(owner[0], rt, rs, vread, pc)
+      elif step == "mac":
         # TK2 consumes both preloaded groups on each side, even for a final masked N.
         for reg in (rs, rs + 4, rt, rt + 4):
           if vread(reg, 16, 16).tag != "input":
             _fail("CU_MATRIX_INPUT", pc, "matrix operand must be a loaded input")
       elif step == "drain":
+        if stream is not None:
+          stream.drain(owner[0], pc)
         vwrite(rd, 4, 32, 16, Value("row", rowid, owner=owner))
     elif op == "vfncvtbf16.f.f.w":
       if not vl or sew != 16:

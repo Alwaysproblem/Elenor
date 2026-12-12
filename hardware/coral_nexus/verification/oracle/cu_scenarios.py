@@ -99,9 +99,9 @@ def _active_nan(block_id: int) -> dict[str, list[int]]:
   return operands
 
 
-def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
-  # Outside the directed overflow, signed unit and double-unit products keep
-  # every partial sum in [-128,128], so the BF16 drain is exact.
+def _unit_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
+  # Signed unit and double-unit products keep every partial sum in [-128,128],
+  # so the BF16 drain is exact. Only an unmasked poison can raise NV.
   def signed_units(key: int, count: int) -> list[int]:
     return [
       (word & 0x8000) | (BF16_TWO if word & 1 else BF16_ONE)
@@ -112,9 +112,20 @@ def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
   a = signed_units(seed, p.k * p.m)
   b = signed_units(seed + 1, p.k * p.n)
   a[0 :: p.m] = [BF16_ONE] * p.k
-  # Neighbours spanning the TN=12 boundary show 32 vs 30 in row zero.
-  for col in (11, 12):
+  # Row zero shows 32 vs 30 across the tail boundary. The full-width control
+  # retains the same marked columns as its TN=12 counterpart.
+  boundary = 12 if last_tn == p.n else last_tn
+  for col in (boundary - 1, boundary):
     b[col :: p.n] = [BF16_ONE] * p.k
+  for col in range(last_tn, p.n):
+    b[(p.k - _MATMUL.k_step) * p.n + col] = BF16_SNAN
+  return {"MAT_A": a, "MAT_B": b}
+
+
+def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
+  operands = _unit_operands(seed, last_tn)
+  p = _MATMUL.problem
+  a, b = operands["MAT_A"], operands["MAT_B"]
   # OVF-MUL-01: the first TK2 tree overflows at (1,1) from finite inputs.
   # Zero the other k=0 crosses so no other cell overflows. Later terms are
   # finite and cannot cancel +Inf. Restore row zero's unit sum at k=1.
@@ -122,9 +133,7 @@ def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
   b[: p.n] = [BF16_POS_ZERO] * p.n
   a[1] = b[1] = BF16_MAX
   a[p.m] = BF16_TWO
-  for col in range(last_tn, p.n):
-    b[(p.k - _MATMUL.k_step) * p.n + col] = BF16_SNAN
-  return {"MAT_A": a, "MAT_B": b}
+  return operands
 
 
 def _matmul(operands: dict[str, list[int]], last_tn: int) -> tuple[tuple[int, ...], int, int]:
@@ -237,6 +246,12 @@ def _replay(*, tasks: bool = False) -> tuple[dict[str, CuCase], dict[str, Any]]:
       "cu_pair_task.ctx1": _fusion(_overflow_operands(0xC007_0001, full)),
       "cu_dual_chain.ctx0": _fusion(
         _active_nan(5), _overflow_operands(0xC007_0003, tail), final_tns=(full, tail)
+      ),
+      "cu_pipeline3.ctx0": _fusion(
+        _active_nan(6),
+        _overflow_operands(0xC009_0001, tail),
+        _unit_operands(0xC009_0003, 8),
+        final_tns=(full, tail, 8),
       ),
     }
     pins = {name: _case_document(case) for name, case in cases.items()}

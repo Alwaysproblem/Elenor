@@ -1,9 +1,9 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -340,7 +340,7 @@
-   assign reject_o=reject[0] | reject[1];
-   assign any_protocol_error_o=ledger_error || |route_fault;
+@@ -359,7 +359,7 @@
    for(genvar c=0;c<C;c++) begin : g_parent
+     assign phase_id_o[c]=active[c] ? grant_id[c] : '0;
+     for(genvar s=0;s<2;s++) assign mapping_o[c][s]=4'(mapping[c][s]);
 -    assign idle_o[c]=!(|(owned[c] & busy_i[INSTANCES-1:0]));
 +    assign idle_o[c]=!(|busy_i);
      cu_parent_route #(.INSTANCES(INSTANCES),.CHAINS(CHAINS)) u_route(

@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -61,7 +61,7 @@
+   wire fill_fire = fill_valid_i && fill_ready_o;
+   wire consume_fire = consume_i && mac_ready_o;
+   wire stage_live = stage_valid_q && current(l_ctx, l_gen, l_phase);
+-  wire write_fire = stage_live;
++  wire write_fire = stage_live && !consume_fire;
+   wire l_fire = write_fire;
+   assign busy_o = stage_valid_q || |live_q;
+ 

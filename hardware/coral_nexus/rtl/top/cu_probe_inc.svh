@@ -103,9 +103,25 @@ end
 // A previously issued vector read is closed on the real owner-matched bank
 // response, not on the presentation of a new DBus request or its retirement.
 wire cncu_vec_start /*verilator public_flat*/ = u_vec_bridge.launch_fire;
+`ifdef CN_CU_MULTI
+// Observe W4 before the withholding gates. A waiting bridge alone is not a
+// held response: the selected producer must actually be offering a beat.
+wire cncu_vec_rsp /*verilator public_flat*/ = |(vec_rsp_valid & vec_rsp_ready);
+wire cncu_vec_blocked /*verilator public_flat*/ =
+    (cu_hold_req && |cu_bridge_valid) || |(cu_bridge_ready & vec_rsp_valid & ~vec_rsp_ready);
+wire cncu_vec_injected /*verilator public_flat*/ = cu_hold_rsp;
+wire [31:0] cncu_vec_mask /*verilator public_flat*/ = vec_rsp[u_vec_bridge.cur].bmask;
+wire [31:0] cncu_vec_data [8] /*verilator public_flat*/;
+for (genvar w=0;w<8;w++) begin : g_cu_probe_vector
+  assign cncu_vec_data[w] = vec_rsp[u_vec_bridge.cur].data[32*w+:32];
+end
+wire cncu_half_wait /*verilator public_flat*/ = cu_input_offer && !cu_input_allow;
+wire cncu_half_release /*verilator public_flat*/ = u_cu_ingress.half_release;
+`else
 wire cncu_vec_rsp /*verilator public_flat*/ = u_vec_bridge.resp_fire;
 wire cncu_vec_blocked /*verilator public_flat*/ =
     (cu_hold_req && |cu_bridge_valid) || (cu_hold_rsp && |cu_bridge_ready);
+`endif
 wire cncu_vec_match /*verilator public_flat*/ =
     u_vec_bridge.vec_rsp_i[u_vec_bridge.cur].owner == u_vec_bridge.cur_owner;
 wire [1:0] cncu_vec_state /*verilator public_flat*/ = u_vec_bridge.vec_rsp_i[u_vec_bridge.cur].final_state;
@@ -118,6 +134,20 @@ wire [31:0] cncu_vec_slot /*verilator public_flat*/ = u_vec_bridge.cur_owner.ctx
 wire [15:0] cncu_vec_gen /*verilator public_flat*/ = u_vec_bridge.cur_owner.ctx_generation;
 
 `ifdef CN_CU_MULTI
+// A parked WAIT can succeed while another Context owns the helper head.
+wire [CONTEXT_COUNT-1:0] cncu_wait_success /*verilator public_flat*/ = u_cu_issue.wait_success & cu_stream;
+wire [63:0] cncu_wait_ctx [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_wait_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_wait_slot [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_wait_inc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_wait_frame [CONTEXT_COUNT] /*verilator public_flat*/;
+for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_wait
+  assign cncu_wait_ctx[c] = u_cu_issue.release_key[c].ctx.ctx_slot;
+  assign cncu_wait_gen[c] = u_cu_issue.release_key[c].ctx.ctx_generation;
+  assign cncu_wait_slot[c] = u_cu_issue.release_key[c].local_event_id;
+  assign cncu_wait_inc[c] = u_cu_issue.release_key[c].seq;
+  assign cncu_wait_frame[c] = u_cu_issue.release_key[c].event_generation;
+end
 wire [RV_RET_LANES-1:0] cncu_rv_done /*verilator public_flat*/ = rv_ret_valid & rv_ret_vtmv;
 wire cncu_rv_ctx [RV_RET_LANES] /*verilator public_flat*/;
 wire [15:0] cncu_rv_gen [RV_RET_LANES] /*verilator public_flat*/;
@@ -222,6 +252,54 @@ wire [63:0] cncu_vmert_tag [CU_PROBE_N] /*verilator public_flat*/;
 wire [CU_PROBE_N-1:0] cncu_retire /*verilator public_flat*/;
 wire [63:0] cncu_retire_tag [CU_PROBE_N] /*verilator public_flat*/;
 wire [1:0] cncu_bank_live [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_fill_fire /*verilator public_flat*/;
+wire cncu_fill_ctx [CU_PROBE_N] /*verilator public_flat*/;
+wire [15:0] cncu_fill_gen [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_fill_phase [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_fill_block [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_fill_group [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_fill_txn [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_fill_side [CU_PROBE_N] /*verilator public_flat*/;
+wire [4:0] cncu_fill_row [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_fill_seq [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_fill_data [CU_PROBE_N][8] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_write_fire /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_l_fire /*verilator public_flat*/;
+wire [31:0] cncu_l_bytes [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_l_ctx [CU_PROBE_N] /*verilator public_flat*/;
+wire [15:0] cncu_l_gen [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_l_phase [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_l_block [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_l_group [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_l_txn [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_l_side [CU_PROBE_N] /*verilator public_flat*/;
+wire [4:0] cncu_l_row [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_l_seq [CU_PROBE_N] /*verilator public_flat*/;
+wire [2:0] cncu_l_word [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_l_data [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_operand_wait /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_operand_hold /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_operand_consume /*verilator public_flat*/;
+wire cncu_mac_ctx [CU_PROBE_N] /*verilator public_flat*/;
+wire [15:0] cncu_mac_gen [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_mac_phase [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_mac_block [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_mac_group [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_mac_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_mac_txn [CU_PROBE_N] /*verilator public_flat*/;
+wire [3:0] cncu_mac_step [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_mac_a [CU_PROBE_N][`TE] /*verilator public_flat*/;
+wire [31:0] cncu_mac_b [CU_PROBE_N][`TE] /*verilator public_flat*/;
+wire [31:0] cncu_vrf_a [CU_PROBE_N][`TE] /*verilator public_flat*/;
+wire [31:0] cncu_vrf_b [CU_PROBE_N][`TE] /*verilator public_flat*/;
+wire [1:0] cncu_operand_release [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_group_ctx [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [15:0] cncu_group_gen [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [63:0] cncu_group_phase [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [5:0] cncu_group_block [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [31:0] cncu_group_a_txn [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [31:0] cncu_group_b_txn [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [63:0] cncu_group_tag [CU_PROBE_N][2] /*verilator public_flat*/;
 wire [CU_PROBE_N-1:0] cncu_d_valid /*verilator public_flat*/;
 wire [CU_PROBE_N-1:0] cncu_d_ready /*verilator public_flat*/;
 wire [CU_PROBE_N-1:0] cncu_d_fire /*verilator public_flat*/;
@@ -266,6 +344,9 @@ wire [63:0] cncu_pe_mask [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_lanes [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_strip [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_mt [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire cncu_pe_stream [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [31:0] cncu_pe_a [CU_PROBE_N][`NUM_BLK][`TE/2*`COMPRATIO] /*verilator public_flat*/;
+wire [31:0] cncu_pe_b [CU_PROBE_N][`NUM_BLK][`TE/2] /*verilator public_flat*/;
 for (genvar k=0;k<`NUM_DP_UOP;k++) begin : g_cu_probe_dispatch
   assign cncu_push_tag[k] = `CU_BACKEND.rs_dp2zvt[k].rob_tag;
   assign cncu_push_child[k] = 8'(`CU_BACKEND.rs_dp2zvt[k].uop_index);
@@ -273,6 +354,61 @@ end
 for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
   `define CU_ZVT `CU_BACKEND.g_cu_zvt[p]
   `define CU_VME `CU_ZVT.vme
+  `define CU_OP `CU_ZVT.u_operands
+  // The W3 receiver accepts a line; the RAM writes individual words on
+  // later edges. Keep the physical write enable independent of L reporting.
+  assign cncu_fill_fire[p] = `CU_OP.fill_fire;
+  assign cncu_fill_ctx[p] = `CU_OP.fill_ctx_i;
+  assign cncu_fill_gen[p] = `CU_OP.fill_gen_i;
+  assign cncu_fill_phase[p] = `CU_OP.fill_phase_i;
+  assign cncu_fill_block[p] = `CU_OP.fill_block_i;
+  assign cncu_fill_group[p] = `CU_OP.fill_group_i;
+  assign cncu_fill_txn[p] = `CU_OP.fill_txn_i;
+  assign cncu_fill_side[p] = `CU_OP.fill_side_i;
+  assign cncu_fill_row[p] = `CU_OP.fill_row_i;
+  assign cncu_fill_seq[p] = `CU_OP.fill_seq_i;
+  for (genvar w=0;w<8;w++) begin : g_fill_word
+    assign cncu_fill_data[p][w] = `CU_OP.fill_data_i[32*w+:32];
+  end
+  assign cncu_write_fire[p] = `CU_OP.write_fire;
+  assign cncu_l_fire[p] = `CU_OP.l_fire;
+  assign cncu_l_bytes[p] = $bits(`CU_OP.l_data)/`BYTE_WIDTH;
+  assign cncu_l_ctx[p] = `CU_OP.l_ctx;
+  assign cncu_l_gen[p] = `CU_OP.l_gen;
+  assign cncu_l_phase[p] = `CU_OP.l_phase;
+  assign cncu_l_block[p] = `CU_OP.l_block;
+  assign cncu_l_group[p] = `CU_OP.l_group;
+  assign cncu_l_txn[p] = `CU_OP.l_txn;
+  assign cncu_l_side[p] = `CU_OP.l_side;
+  assign cncu_l_row[p] = `CU_OP.l_row;
+  assign cncu_l_seq[p] = `CU_OP.l_seq;
+  assign cncu_l_word[p] = `CU_OP.l_word;
+  assign cncu_l_data[p] = `CU_OP.l_data;
+
+  // The next MAC can be at the head when the last old VMERT arrives.
+  // Attribute releases to the retained group, never to that new head.
+  assign cncu_operand_wait[p] = `CU_ZVT.operand_wait;
+  assign cncu_operand_hold[p] = `CU_ZVT.operand_hold;
+  assign cncu_operand_consume[p] = `CU_OP.consume_fire;
+  assign cncu_mac_ctx[p] = `CU_OP.mac_ctx_i;
+  assign cncu_mac_gen[p] = `CU_OP.mac_gen_i;
+  assign cncu_mac_phase[p] = `CU_OP.mac_phase_i;
+  assign cncu_mac_block[p] = `CU_OP.mac_block_i;
+  assign cncu_mac_group[p] = `CU_OP.mac_group_i;
+  assign cncu_mac_tag[p] = `CU_OP.mac_tag_i;
+  assign cncu_mac_txn[p] = `CU_OP.mac_txn_i;
+  assign cncu_mac_step[p] = `CU_OP.step_o;
+  assign cncu_operand_release[p] = `CU_OP.release_fire;
+  for (genvar g=0;g<2;g++) begin : g_operand_group
+    assign cncu_group_ctx[p][g] = `CU_OP.ctx_q[g];
+    assign cncu_group_gen[p][g] = `CU_OP.gen_q[g];
+    assign cncu_group_phase[p][g] = `CU_OP.phase_q[g];
+    assign cncu_group_block[p][g] = `CU_OP.block_q[g];
+    assign cncu_group_a_txn[p][g] = `CU_OP.txn_q[g][0];
+    assign cncu_group_b_txn[p][g] = `CU_OP.txn_q[g][1];
+    assign cncu_group_tag[p][g] = `CU_OP.last_tag_q[g];
+  end
+  `undef CU_OP
   assign cncu_push[p] = `CU_ZVT.rs_push & `CU_ZVT.rs_ready;
   assign cncu_pop[p] = `CU_VME.uopVld & `CU_VME.uopRdy;
   assign cncu_pop_bank[p] = `CU_VME.cu_bank_i;
@@ -284,6 +420,14 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
     assign cncu_pop_row[p][k] = 8'(`CU_VME.uop[k].tss.index);
     assign cncu_pop_key[p][k] = 32'({`CU_VME.uop[k].flush_gen, `CU_VME.uop[k].rob_entry,
                                      `CU_VME.uop[k].owner_id});
+    // Before and after the stream source mux, in physical child order.
+    for (genvar w=0;w<`VLEN/32;w++) begin : g_mac_word
+      localparam int W = k*(`VLEN/32)+w;
+      assign cncu_vrf_a[p][W] = `CU_ZVT.rs_head[k].vs2_data[32*w+:32];
+      assign cncu_vrf_b[p][W] = `CU_ZVT.rs_head[k].vs1_data[32*w+:32];
+      assign cncu_mac_a[p][W] = `CU_VME.uop[k].vs2_data[32*w+:32];
+      assign cncu_mac_b[p][W] = `CU_VME.uop[k].vs1_data[32*w+:32];
+    end
   end
   assign cncu_vmert[p] = `CU_VME.vmeRtVld && `CU_VME.vmeRtRdy;
   assign cncu_vmert_tag[p] = `CU_VME.vmeRt.rob_tag;
@@ -335,6 +479,13 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
     assign cncu_pe_tag[p][b] = tag;
     assign cncu_pe_strip[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtId);
     assign cncu_pe_mt[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtIdx);
+    assign cncu_pe_stream[p][b] = cu_stream[tag[`CN_OWNER_ID_WIDTH-1:0]];
+    for (genvar i=0;i<`TE/2*`COMPRATIO;i++) begin : g_pe_a
+      assign cncu_pe_a[p][b][i] = `CU_BLK.blkCmd.vaInfo.va[i];
+    end
+    for (genvar j=0;j<`TE/2;j++) begin : g_pe_b
+      assign cncu_pe_b[p][b][j] = `CU_BLK.blkCmd.vbInfo.vb[j];
+    end
     assign cncu_fpexp[p][b] = `CU_VME.fpexpVld[b] && `CU_VME.fpexpRdy[b];
     assign cncu_fpexp_tag[p][b] = `CU_VME.fpexpTag[b];
     assign cncu_fpexp_owner[p][b] = `CU_FP.owner_id;

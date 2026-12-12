@@ -206,3 +206,6 @@ coralnpu:w3/0602-cu-rvv-route-bridge.patch
 # T008: per-bank command ownership, MT word read port and decoupled child responses.
 coralnpu:w3/0701-cu-am-datapath.patch
 coralnpu:w3/0702-cu-am-transport.patch
+#
+# T009: authenticated vector responses into per-instance TK2 operand groups.
+coralnpu:w3/0801-cu-operand-transport.patch

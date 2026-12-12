@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -115,7 +115,7 @@
+ 
+   // One immutable MOVE binding per side. The only partially written row
+   // is in the return slot, so no per-word bitmap or read bypass is needed.
+-  wire allocated = live_q[fill_group_i];
++  wire allocated = live_q[fill_group_i] && !last_pending_q[fill_group_i];
+   wire append_row = block_q[fill_group_i] == fill_block_i &&
+       !rows_q[fill_group_i][fill_side_i][fill_row_i] &&
+       (!(|rows_q[fill_group_i][fill_side_i]) || txn_q[fill_group_i][fill_side_i] == fill_txn_i) &&

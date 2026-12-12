@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
 from ..memory.allocator import MemoryInvariantError
 from ..memory.byte_store import ByteStore
 from ..package import parse_strict
+from ..package.cu_operand import operand_moves, operand_stream
 from ..package.cu_progress import report_digest
 from . import abi
 from .cu_capture import N1_LIMITS, admission_record, capture_inputs, file_sha256, save_window, start_passive
@@ -49,6 +52,11 @@ class _Port(RtlTileBackend):
     self.delays: list[dict] = []
     self._delay = injection.get("edges", 0)
     self._direction = injection.get("kind") == "delay_write"
+    self._span = None
+    if "l2_offset" in injection:
+      start = injection["l2_offset"]
+      self._span = (start, start + injection["byte_length"])
+    self._pending: dict[int, dict] = {}
     self._index = next(
       (v["index"] for v in program.descriptors if v["handle"] == injection.get("handle")), None
     )
@@ -68,6 +76,14 @@ class _Port(RtlTileBackend):
   def _observe(self, tick: TickObservation) -> None:
     self._cycle = tick.cycle
     self.withheld += sum(ch == "MEMORY" for ch, _ in tick.withheld)
+    if self._pending:
+      for beat in tick.g2t_accepted:
+        if beat.message_type != "MEM_RSP" or beat.beat_index or not beat.not_before:
+          continue
+        delay = self._pending.pop(beat.message_seq)
+        if beat.not_before != delay["release"] or tick.cycle < beat.not_before:
+          fail("wrong release of withheld MEMORY header")
+        delay.update(accepted=tick.cycle, edge=tick.posedge)
 
   def pop_inbound(self):
     msg = super().pop_inbound()
@@ -86,12 +102,28 @@ class _Port(RtlTileBackend):
         and req["binding_id"] == self.delay_binding
         and bool(req["mem_op"]) == self._direction
       ):
+        if self._span is not None:
+          start, end = self._span
+          if not start <= req["binding_offset"] <= end - req["length"]:
+            return 0
         first = self._cycle + 1
-        self.delays.append({"segment": txn, "first": first, "release": first + self._delay})
+        delay = {"segment": txn, "first": first, "release": first + self._delay}
+        if self._span is not None:
+          # Follow the actual header through P1, even if a queued response
+          # could not reach the head until after its not-before deadline.
+          delay["message_seq"] = msg.message_seq
+          self._pending[msg.message_seq] = delay
+        self.delays.append(delay)
         return first + self._delay
     return 0
 
   delay_binding: int | None = None
+
+  def check_delay(self) -> None:
+    if self._delay and (not self.delays or not self.withheld):
+      fail("scheduled memory backpressure did not reach the link")
+    if self._span is not None and (self._pending or self.withheld < self._delay):
+      fail("incomplete pipeline input delay or missing P1 acceptance")
 
 
 def _require_policy(program: CuProgram, library: Path) -> dict:
@@ -117,13 +149,34 @@ def _require_policy(program: CuProgram, library: Path) -> dict:
 
 
 def _exercise(port: _Port, kind: str, action: int, operand: int, hold: int) -> None:
+  if not 0 <= action < 32 or not 0 <= operand < 1 << 32 or not 0 <= hold < 1 << 32:
+    raise CosimInputError("CU stimulus exceeds its native field")
   fn = getattr(port.abi._lib, "bp_cu_exercise_v1", None)
   if fn is None:
-    raise CaptureError("INCOMPLETE", "no N1 verification stimulus provider")
+    raise CaptureError("INCOMPLETE", "no CU verification stimulus provider")
   fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
   fn.restype = ctypes.c_int
   if fn(port.abi._sim, kind.encode(), action, operand, hold) != abi.CN_OK:
     raise CosimInputError("rejected CU stimulus")
+
+
+def _retirement_identity(retirements: list[tuple[int, abi.NativeRetirement]]) -> str:
+  """Preserve architectural order, not the edge/lane packing affected by a stall."""
+  digest = hashlib.sha256()
+  for tile, record in retirements:
+    digest.update(
+      struct.pack(
+        "<7I",
+        tile,
+        record.field("ctx_slot"),
+        record.field("ctx_generation"),
+        record.field("op_seq"),
+        record.field("subop_id"),
+        record.field("pc"),
+        record.field("instruction"),
+      )
+    )
+  return digest.hexdigest()
 
 
 def _run(
@@ -134,6 +187,7 @@ def _run(
   inputs: dict[str, bytes],
   budget: int,
   inject: dict,
+  stream: bool,
   directory: Path,
   normal: Path | None,
 ) -> dict:
@@ -213,7 +267,9 @@ def _run(
             )
           reservations.append(live)
           if port._index is not None:
-            port.delay_binding = record["bindings"][port._index]["binding_id"]
+            port.delay_binding = next(
+              b["binding_id"] for b in record["bindings"] if b["desc_index"] == port._index
+            )
 
     window = drive_group(group, {0: port}, cycle, budget, after_step=observe)
     if window.incomplete is not None:
@@ -285,8 +341,7 @@ def _run(
           )
           if errors:
             fail(f"{label}: {errors[:3]}")
-    if inject.get("edges") and (not port.delays or not port.withheld):
-      fail("scheduled memory backpressure did not reach the link")
+    port.check_delay()
     save_window(
       directory,
       passive=normal is not None,
@@ -308,6 +363,8 @@ def _run(
       "unclosed": window.unclosed,
       "cycles": window.end_cycle,
     }
+    if stream:
+      report["retirement_identity_sha256"] = _retirement_identity(window.retirements)
     if multi:
       released = group.admission.stats["program_references_released"]
       resident = group.program_table.view(prepared.images[program.slot], port.tile_id)
@@ -324,9 +381,34 @@ def _run(
     port.close()
 
 
+def _pipeline_stimuli(injections: list[dict], kernel: dict):
+  policy = kernel["setup_policy"]
+  actions = policy["actions"]
+  blocks = operand_moves(policy)
+  first_a, late_a = blocks[0][0], blocks[-1][0]
+  first_chain = next(i for i, row in enumerate(actions) if row["kind"] == "chain")
+  late = actions[late_a]
+  hold = next(i["edges"] for i in injections if i["kind"] == "delay_read")
+  for i, item in enumerate(injections):
+    name = f"{i}-{item['kind']}"
+    if item["kind"] == "delay_read":
+      yield name, item | {
+        "action": late_a,
+        "handle": kernel["ins"][late["binding"]]["handle"],
+        "l2_offset": late["l2_offset"],
+        "byte_length": late["byte_length"],
+      }
+    else:
+      for target, action in (("read", first_a), ("consume", first_chain)):
+        yield f"{name}-{target}", item | {"stimulus": f"hold_{target}", "hold": hold, "action": action}
+
+
 def _stimuli(doc: dict, kernel: dict, mode: str):
   yield "base", {}
   policy = kernel["setup_policy"]
+  if operand_stream(policy):
+    yield from _pipeline_stimuli(doc["inject"], kernel)
+    return
   for i, item in enumerate(doc.get("inject", [])):
     if item["mode"] != mode:
       continue
@@ -438,6 +520,29 @@ def _grade_n1(rows, window, cases, kernel, actual, progress, inject):
   return witnesses
 
 
+def _check_pipeline_replay(base: dict, run: dict) -> None:
+  for field in ("admissions", "retirements", "retirement_identity_sha256", "outputs", "flags"):
+    if run[field] != base[field]:
+      fail(f"pipeline perturbation changed {field}")
+  pipeline = run["witnesses"]["pipeline"]
+  baseline = base["witnesses"]["pipeline"]
+  targets, original = pipeline["targets"], baseline["targets"]
+  if any(targets[key] != original[key] for key in ("hold_read", "hold_consume")):
+    fail("old operand operation changed under backpressure")
+  if run["inject"]["kind"] == "delay_read" and targets["delay_read"] <= original["delay_read"]:
+    fail("late input did not delay the final block's L1 completion")
+  # A hold counter alone does not prove that the actual old reader or PE
+  # was delayed. In particular, a MAC can be waiting on internal Zvt state.
+  stimulus = run["inject"].get("stimulus")
+  if stimulus == "hold_read":
+    if pipeline["halves"][0]["last_response"] <= baseline["halves"][0]["last_response"]:
+      fail("held A0 response did not delay half release")
+  elif stimulus == "hold_consume":
+    old, held = baseline["groups"][0], pipeline["groups"][0]
+    if held["first_pe"][-1] <= old["first_pe"][-1] or held["release"] <= old["release"]:
+      fail("held final C0 MAC did not delay PE acceptance and group release")
+
+
 def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
   root, oracle_path = resolve_plan(doc)
   canonical = REPO_ROOT / "hardware/coral_nexus/configs" / f"{doc['target']}.yaml"
@@ -483,11 +588,17 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
       progress = parse_strict((root / program.slot / "cu_progress.json").read_text())
       if report_digest(progress) != kernel["cu_progress"]["sha256"]:
         raise CosimInputError("progress report differs from the Loader-verified ELF audit")
+      stream = operand_stream(kernel["setup_policy"])
       for name, inject in _stimuli(doc, kernel, mode):
         key = f"{mode}/{name}"
         dest = out / key
         if inject.get("kind") == "overlap":
-          inject["operand"] = _target_access(results[f"{mode}/base"]["witnesses"], inject)["op_seq"]
+          witness = results[f"{mode}/base"]["witnesses"]
+          inject["operand"] = (
+            witness["pipeline"]["targets"][inject["stimulus"]]
+            if stream
+            else _target_access(witness, inject)["op_seq"]
+          )
         if inject.get("kind") == "missing_policy":
           results[key] = _require_policy(program, library)
           _write_json(dest / "report.json", results[key])
@@ -521,7 +632,7 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           schedule,
           oracle_path,
         )
-        args = (program, library, cases, identity, inputs, doc["max_cycles"], inject)
+        args = (program, library, cases, identity, inputs, doc["max_cycles"], inject, stream)
         baseline = _run(*args, dest / "normal", None)
         actual = _run(*args, dest / "passive", dest / "normal")
         if baseline != actual:
@@ -540,9 +651,13 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
             progress=dict.fromkeys(pins, progress),
             external=actual["requests"],
             retirements=dest / "passive/retirements.jsonl",
+            injection=inject | {"delays": actual["delays"], "withheld": actual["withheld"]}
+            if stream
+            else None,
           )
         else:
           witnesses = _grade_n1(rows, window, cases, kernel, actual, progress, inject)
+        del rows
         results[key] = {
           "verdict": "PASS",
           "witnesses": witnesses,
@@ -553,6 +668,14 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           "flags": window["flags"],
           "edges_sha256": file_sha256(dest / "passive/edges.jsonl"),
         }
+        if stream:
+          results[key].update(
+            inject=inject,
+            admissions=window["admissions"],
+            retirement_identity_sha256=actual["retirement_identity_sha256"],
+          )
+          if inject:
+            _check_pipeline_replay(results[f"{mode}/base"], results[key])
         if multi:
           results[key]["evidence_sha256"] = {
             str(Path(run) / name): file_sha256(dest / run / name)

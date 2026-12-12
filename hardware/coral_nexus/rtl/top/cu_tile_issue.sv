@@ -18,6 +18,12 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   output logic [C-1:0][3:0] route_o,output logic [C-1:0] pending_o,idle_o,
   output logic [C-1:0][4:0] selected_row_o,output logic [C-1:0] selected_group_o,
   output logic [C-1:0] selected_bank_o,output logic [C-1:0][31:0] selected_txn_o,
+  output logic [C-1:0][5:0] selected_block_o,
+  output logic [C-1:0][63:0] phase_id_o,
+  output logic [C-1:0][1:0][3:0] mapping_o,
+  output logic [C-1:0][31:0] consumed_o,
+  input logic input_allow_i, input logic [C-1:0] operands_closed_i,
+  output logic input_offer_o,
   output logic release_valid_o,output logic [31:0] release_txn_o,
   output logic [3:0] reject_o,output logic select_fire_o,
 `endif
@@ -121,6 +127,13 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   // waiting for an unissued producer. The sealed audit checks the incarnation.
   logic [C-1:0][31:0] issued;
   wire producers_ready=(a[13][31:0] & ~issued[ctx_i])==0;
+`ifdef CN_CU_MULTI
+  wire input_allowed=input_allow_i;
+  assign input_offer_o=inbound && move_offer[ctx_i];
+`else
+  localparam bit input_allowed=1'b1;
+  localparam logic [C-1:0] operands_closed_i='1;
+`endif
   wire wait_before_end=|wait_block;
   wire control_legal=live && action_valid_i &&
       ((phase_req && funded && producers_ready && !active[ctx_i]) ||
@@ -166,6 +179,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .backing_old_i(backing_bus),.start_old_i(start_bus),.length_old_i(len_bus),.safe_o(ordered),.desc_valid_o(),.desc_ready_o());
   logic [C-1:0] pending_park,release_valid,wait_success;event_key_t [C-1:0] park_key,release_key;
   logic [C-1:0][31:0] consumed;
+`ifdef CN_CU_MULTI
+  assign consumed_o=consumed;
+`endif
   logic [C-1:0][1:0] phases;
   wire wait_taken=wait_valid_o && wait_ready_i && !wait_reject_i;
   wire direct=wait_taken && (wait_dok_i || wait_dfail_i);
@@ -201,7 +217,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   cu_move_ledger #(.CONTEXTS(C),.EVENTS(32),.INSTANCES(INSTANCES)) u_ledger(.clk,.rst_n,.submit_valid_i(cu_submit_valid),
     .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancelling),.release_context_i(release_valid),
     .live_owner_i(owner_i),.context_release_key_i(release_key),.reserve_request_o(reserve_offer),
-    .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),.order_ok_i(!is_move || ordered),
+    .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),
+    .order_ok_i(!is_move || (ordered && (!inbound || input_allowed))),
     .submit_owner_i(owner_i[ctx_i]),.program_epoch_i(program_epoch_i[ctx_i]),.frame_gen_i(frame_gen_i[ctx_i]),
     .binding_gen_i(view.binding_generation),.submit_event_i(event_id),.inbound_i(inbound),.backing_i(64'(ctx_i)),
     .range_start_i(frame_cpu_i+loc[ctx_i]),.range_bytes_i(bytes[ctx_i]),.submit_fault_o(ledger_fault),
@@ -284,7 +301,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       assign slot_stored[c][s]=|owed && !(|(owed & ~terminal_ack[c])) && comp_ok && !cancelling[c];
       // Prior stores were already fenced by END. A subsequent RVV instruction
       // cannot lengthen the old lease or make the next legal phase look nested.
-      assign settled[c][s]=engine_closed_i[c];
+      assign settled[c][s]=engine_closed_i[c] && operands_closed_i[c];
     end
   end
   vme_phase_group #(.INSTANCES(INSTANCES)) u_group(
@@ -340,6 +357,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign reject_o=reject[0] | reject[1];
   assign any_protocol_error_o=ledger_error || |route_fault;
   for(genvar c=0;c<C;c++) begin : g_parent
+    assign phase_id_o[c]=active[c] ? grant_id[c] : '0;
+    for(genvar s=0;s<2;s++) assign mapping_o[c][s]=4'(mapping[c][s]);
     assign idle_o[c]=!(|(owned[c] & busy_i[INSTANCES-1:0]));
     cu_parent_route #(.INSTANCES(INSTANCES),.CHAINS(CHAINS)) u_route(
       .clk,.rst_n,.live_i(live_lease[c]),.cancel_i(cancel_i[c]),.redirect_i(redirect_i[c]),.release_i(phase_release[c]),
@@ -351,6 +370,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .select_ready_o(can_select[c]),.select_error_o(select_error[c]),.armed_o(pending_o[c]),
       .row_o(selected_row_o[c]),.group_o(selected_group_o[c]),.route_o(route_o[c]),
       .selected_bank_o(selected_bank_o[c]),.selected_txn_o(selected_txn_o[c]),
+      .selected_block_o(selected_block_o[c]),
       .accept_i(accept_i & ~(accept_ctx_i ^ {4{1'(c)}})),.step_i(accept_step_i),.tag_i(accept_tag_i),.pc_i(accept_pc_i),
       .settle_i(settle_i & ~(settle_ctx_i ^ {4{1'(c)}})),.settle_fire_i,.settle_tag_i,
       .mtype_i(settle_mtype_i),.vtype_i(settle_vtype_i),.drain_i(settle_drain_i),.mt_i(settle_mt_i),

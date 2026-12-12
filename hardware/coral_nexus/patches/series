@@ -43,3 +43,4 @@ coralnpu:w3/0601-cu-zvt-pool.patch
 coralnpu:w3/0602-cu-rvv-route-bridge.patch
 coralnpu:w3/0701-cu-am-datapath.patch
 coralnpu:w3/0702-cu-am-transport.patch
+coralnpu:w3/0801-cu-operand-transport.patch

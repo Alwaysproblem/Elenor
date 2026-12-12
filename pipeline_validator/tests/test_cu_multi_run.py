@@ -10,11 +10,12 @@ import yaml
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
 from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
-from pipeline_validator.cosim.abi import VmeTaskResult
+from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, NativeRetirement, VmeTaskResult
 from pipeline_validator.cosim.cu_abi import CuSetupIdentity
-from pipeline_validator.cosim.cu_plan import resolve_plan
+from pipeline_validator.cosim.cu_plan import check_bindings, resolve_plan
 from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
-from pipeline_validator.cosim.cu_tasks import check_task_events, task_flags
+from pipeline_validator.cosim.cu_tasks import _scheduled_chains, check_task_events, task_flags
+from pipeline_validator.cosim.native_cu import _check_pipeline_replay, _retirement_identity, _stimuli
 from pipeline_validator.cosim.native_vme_dual import collect_dispatches, verify_case_roles
 from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.cosim.tile_port import TaskKey
@@ -27,7 +28,13 @@ H = REPO_ROOT / "hardware/coral_nexus"
 
 @pytest.mark.parametrize(
   ("case", "contexts"),
-  [("cu_pair_task", (0,)), ("cu_pair_task", (1,)), ("cu_pair_task", (0, 1)), ("cu_dual_chain", (0,))],
+  [
+    ("cu_pair_task", (0,)),
+    ("cu_pair_task", (1,)),
+    ("cu_pair_task", (0, 1)),
+    ("cu_dual_chain", (0,)),
+    ("cu_pipeline3", (0,)),
+  ],
 )
 def test_each_dispatch_keeps_its_sealed_role_and_own_endpoints(case, contexts):
   template = compile_program(
@@ -96,6 +103,121 @@ def test_partial_or_unimplemented_schedule_is_not_a_multi_pass(change):
   doc = yaml.safe_load((H / "verification/scenarios/cu_pair_task_onetile.yaml").read_bytes())
   with pytest.raises(CosimInputError):
     resolve_plan(doc | change)
+
+
+def _schedule(case):
+  doc = yaml.safe_load((H / f"verification/scenarios/{case}_onetile.yaml").read_bytes())
+  kernel = yaml.safe_load((H / f"kernels/bindings/{case}.yaml").read_bytes())["manifest_kernel"]
+  kernel["setup_policy"]["bindings"] = [{"name": v["external"]} for v in kernel["ins"] + kernel["outs"]]
+  return doc, kernel
+
+
+def test_same_slot_dual_am_does_not_satisfy_dual_instance_demand():
+  doc, kernel = _schedule("cu_dual_chain")
+  target = yaml.safe_load((H / "configs/cu_c2_n3.yaml").read_bytes())
+  policy = kernel["setup_policy"]
+  assert _scheduled_chains(policy, target, {0}) == 2
+  policy["task_pairs"] = 1
+  next(a for a in policy["actions"] if a["kind"] == "phase")["instances"] = 1
+  second = next(a for a in policy["actions"] if a.get("logical_slot") == 1)
+  second.update(logical_slot=0, bank=1)
+  with pytest.raises(CosimInputError, match="phase demand"):
+    _scheduled_chains(policy, target, {0})
+  doc["inject"] = _schedule("cu_pipeline3")[0]["inject"]
+  with pytest.raises(CosimInputError, match="verified operand stream"):
+    check_bindings(doc, kernel)
+
+
+def test_pipeline_stress_follows_dependencies_not_move_table_order():
+  doc, kernel = _schedule("cu_pipeline3")
+  target = yaml.safe_load((H / "configs/cu_c2_n3.yaml").read_bytes())
+  policy = kernel["setup_policy"]
+  actions = policy["actions"]
+  # Keep every dependency and both Frame halves, but put C2's MOVE first.
+  early, _, late = sorted(
+    (i for i, a in enumerate(actions) if a.get("binding") == 0),
+    key=lambda i: actions[i]["l2_offset"],
+  )
+  actions[early], actions[late] = actions[late], actions[early]
+  doc["bindings"].reverse()
+  resolve_plan(doc)
+  check_bindings(doc, kernel)
+  assert _scheduled_chains(policy, target, {0}) == 3
+  stimuli = dict(_stimuli(doc, kernel, "ctx0"))
+  delayed = stimuli["0-delay_read"]
+  assert (delayed["action"], delayed["l2_offset"], delayed["byte_length"]) == (early, 2048, 1024)
+  assert stimuli["1-overlap-read"]["action"] == late
+  consumer = actions[stimuli["1-overlap-consume"]["action"]]
+  assert consumer["kind"] == "chain"
+  assert actions[late]["event"] in policy["events"][consumer["event"]]["after"]
+  with pytest.raises(CosimInputError, match="one N3 slot"):
+    _scheduled_chains(policy, target, {1})
+
+
+@pytest.mark.parametrize("change", ["missing", "partial", "write", "overflow", "other_operand"])
+def test_pipeline_requires_both_supported_stresses_on_first_operand(change):
+  doc, kernel = _schedule("cu_pipeline3")
+  if change == "missing":
+    del doc["inject"]
+  elif change == "partial":
+    doc["inject"].pop()
+  elif change == "write":
+    doc["inject"][0].update(kind="delay_write", binding="Y")
+  elif change == "overflow":
+    doc["inject"][0]["edges"] = 1 << 32
+  else:
+    for item in doc["inject"]:
+      item["binding"] = "B"
+  with pytest.raises(CosimInputError):
+    resolve_plan(doc)
+    check_bindings(doc, kernel)
+
+
+def test_aliasing_late_read_would_perturb_the_earlier_block():
+  doc, kernel = _schedule("cu_pipeline3")
+  for rows, binding in ((doc["bindings"], "A"), (kernel["setup_policy"]["actions"], 0)):
+    late = max((r for r in rows if r.get("binding") == binding), key=lambda r: r["l2_offset"])
+    late["l2_offset"] -= 32
+  with pytest.raises(CosimInputError, match="unique late source"):
+    check_bindings(doc, kernel)
+
+
+@pytest.mark.parametrize(
+  ("stimulus", "last_read", "first_pe", "release"),
+  [("hold_read", 62, 170, 190), ("hold_consume", 62, 110, 190), ("hold_consume", 62, 170, 130)],
+)
+def test_hold_must_delay_the_target_not_just_a_later_stage(stimulus, last_read, first_pe, release):
+  def window(read, pe, end):
+    pipeline = {
+      "targets": {"hold_read": 8, "hold_consume": 10},
+      "halves": [{"last_response": read}],
+      "groups": [{"first_pe": [40, pe], "release": end}],
+    }
+    return {
+      "admissions": [],
+      "retirements": 11,
+      "retirement_identity_sha256": "same",
+      "outputs": {},
+      "flags": [],
+      "inject": {"kind": "overlap", "stimulus": stimulus},
+      "witnesses": {"pipeline": pipeline},
+    }
+
+  with pytest.raises(CaptureError, match="did not delay"):
+    _check_pipeline_replay(window(62, 110, 130), window(last_read, first_pe, release))
+
+
+def test_retiming_may_repack_lanes_but_cannot_change_retired_identity():
+  fields = {"ctx_generation": 3, "op_seq": 7, "pc": 28, "instruction": 0x13}
+  words = tuple(fields.get(name, 0) for name in CN_RETIRE_WORD_NAMES)
+  original = NativeRetirement(lane=1, edge_ordinal=20, words=words)
+  delayed = replace(original, lane=0, edge_ordinal=29)
+  expected = _retirement_identity([(0, original)])
+  assert _retirement_identity([(0, delayed)]) == expected
+  for field in ("ctx_slot", "ctx_generation", "op_seq", "subop_id", "pc", "instruction"):
+    changed = list(words)
+    changed[CN_RETIRE_WORD_NAMES.index(field)] ^= 1
+    assert _retirement_identity([(0, replace(delayed, words=tuple(changed)))]) != expected
 
 
 def _key(ctx):

@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -184,7 +184,7 @@
+           end
+           if (!(|rows_q[g][l_side])) txn_q[g][l_side] <= l_txn;
+         end
+-        if (write_fire && l_group == G && &l_word) rows_q[g][l_side][l_row] <= 1'b1;
++        if (fill_fire && fill_group_i == G) begin rows_q[g][fill_side_i][fill_row_i] <= 1'b1; txn_q[g][fill_side_i] <= fill_txn_i; end
+         if (consume_fire && mac_group_i == G) begin
+           if (step_q[g] == 0) chain_q[g] <= mac_txn_i;
+           last_tag_q[g] <= mac_tag_i;

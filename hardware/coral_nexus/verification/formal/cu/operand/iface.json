@@ -1,0 +1,19 @@
+{
+  "module": "cu_operand_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "live_i", "width": 1 },
+    { "name": "match_i", "width": 1 },
+    { "name": "valid_a0_i", "width": 1 },
+    { "name": "valid_a1_i", "width": 1 },
+    { "name": "valid_b0_i", "width": 1 },
+    { "name": "valid_b1_i", "width": 1 },
+    { "name": "last_pending_i", "width": 1 },
+    { "name": "kill_i", "width": 1 },
+    { "name": "commit_match_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "ready_o", "width": 1 },
+    { "name": "release_o", "width": 1 }
+  ]
+}

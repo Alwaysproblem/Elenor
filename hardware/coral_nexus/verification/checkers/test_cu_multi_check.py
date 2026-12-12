@@ -76,12 +76,12 @@ def test_equal_popcount_cannot_replace_the_actual_tail_columns() -> None:
     "mask": 0x0000FFFF0000FFFF,
     "valid_lanes": 16,
   }
-  _compute(31, [beat], chain, {tag: parent}, Counts())
+  _compute(31, [beat], {1: chain}, {tag: parent}, Counts())
   assert chain.macs == {31: 16}
   with pytest.raises(CaptureError, match="masked PE"):
-    _compute(32, [beat | {"strip": 1, "mt_index": 0}], chain, {tag: parent}, Counts())
+    _compute(32, [beat | {"strip": 1, "mt_index": 0}], {1: chain}, {tag: parent}, Counts())
   with pytest.raises(CaptureError, match="masked PE"):
-    _compute(32, [beat | {"strip": 1, "mask": 0xFFFF0000FFFF0000}], chain, {tag: parent}, Counts())
+    _compute(32, [beat | {"strip": 1, "mask": 0xFFFF0000FFFF0000}], {1: chain}, {tag: parent}, Counts())
 
 
 def test_same_mt_and_op_seq_on_other_owner_do_not_authorize_a_beat() -> None:
@@ -92,7 +92,7 @@ def test_same_mt_and_op_seq_on_other_owner_do_not_authorize_a_beat() -> None:
   tag = parent.tag
   assert tag is not None
   with pytest.raises(CaptureError, match="own accepted MAC"):
-    _compute(31, [{"tag": tag}], right, {tag: parent}, Counts())
+    _compute(31, [{"tag": tag}], {0: right}, {tag: parent}, Counts())
 
 
 @pytest.mark.parametrize("lost", ["settle", "commit", "vmert"])
@@ -100,20 +100,20 @@ def test_missing_lane_cannot_be_replaced_by_a_peer_completion(lost: str) -> None
   a, b = _chain(0, 0, 2), _chain(1, 0, 2)
   for ctx, chain in enumerate((a, b)):
     parent = _parent(chain, "seed", 10)
-    pipe = _Instance()
+    pipe = _Instance(chains={0: chain})
     tag = parent.tag
     assert tag is not None
     pipe.rs.append((tag, 0))
     pop = {"stage": "rs_pop", "tag": tag, "child": 0, "lane": 0, "rob_key": ctx}
     pop.update(am_bank=0, move_key=chain.entry["move_key"])
-    pipe.check(40, [pop], chain, {tag: parent})
+    pipe.check(40, [pop], {tag: parent})
     assert not pipe.closed()
     events = [{"stage": s, "tag": tag} for s in ("vmert", "commit", "settle") if not ctx or s != lost]
     if not ctx:
-      assert pipe.check(44, events, chain, {tag: parent}) == (1, 0)
+      assert pipe.check(44, events, {tag: parent}) == (1, 0)
     else:
       with pytest.raises(CaptureError, match="settlement lane disagree"):
-        pipe.check(44, events, chain, {tag: parent})
+        pipe.check(44, events, {tag: parent})
 
 
 def test_flag_cutoff_is_physical_commit_not_scalar_delivery() -> None:
@@ -125,10 +125,10 @@ def test_flag_cutoff_is_physical_commit_not_scalar_delivery() -> None:
   assert tag is not None
   delta = {"tag": tag, "pe_block": 0, "bits": 4}
   pair: list[dict] = [delta | {"stage": "fpexp", "ctx_slot": 1}, delta | {"stage": "flags"}]
-  pipe = _Instance()
-  assert pipe.check(36, pair, chain, {tag: parent}) == (0, 1)
+  pipe = _Instance(chains={0: chain})
+  assert pipe.check(36, pair, {tag: parent}) == (0, 1)
   with pytest.raises(CaptureError, match="without active PE work"):
-    pipe.check(37, pair, chain, {tag: parent})
+    pipe.check(37, pair, {tag: parent})
 
 
 @pytest.mark.parametrize("which", [0, 1])
@@ -187,12 +187,12 @@ def test_async_drain_must_keep_the_accepted_child_and_all_four_words(lost: str) 
   parent = _parent(chain, "drain", 31)
   tag = parent.tag
   assert tag is not None
-  pipe = _Instance()
+  pipe = _Instance(chains={0: chain})
   pipe.rs.append((tag, 0))
   common = {"tag": tag, "child": 0, "rob_key": 10}
   pop = {"stage": "rs_pop", "lane": 0, "row": 1, "am_bank": 0, "move_key": chain.entry["move_key"]}
   tags = {tag: parent}
-  pipe.check(29, [common | pop], chain, tags)
+  pipe.check(29, [common | pop], tags)
   data = [0x80000000, 0, 0x3F800000, 0x40400000]
   for col, word in enumerate(data):
     pipe.word(
@@ -214,21 +214,20 @@ def test_async_drain_must_keep_the_accepted_child_and_all_four_words(lost: str) 
   pipe.check(
     35,
     [pop | {"tag": tag, "child": 1, "rob_key": 12}, result | {"stage": "drain_hold"}],
-    chain,
     tags,
   )
   if lost == "writeback":
-    pipe.check(36, [result], chain, tags)
+    pipe.check(36, [result], tags)
     bad = {"tag": tag, "stage": "writeback", "rob_key": 12, "write": 1, "data": data}
     with pytest.raises(CaptureError, match="vector drain writeback"):
-      pipe.check(37, [bad], chain, tags)
+      pipe.check(36, [bad], tags)
   else:
     if lost == "data":
       result["data"] = data[::-1]
     elif lost != "held":
       result[lost] ^= 1
     with pytest.raises(CaptureError, match=r"drain response|drain payload|matching checked parent"):
-      pipe.check(36, [] if lost == "held" else [result], chain, tags)
+      pipe.check(36, [] if lost == "held" else [result], tags)
 
 
 @pytest.mark.parametrize("n", [2, 3])
@@ -514,6 +513,7 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
   from pipeline_validator.cosim.cu_tasks import check_task_events, task_inputs
   from pipeline_validator.package import parse_strict
   from pipeline_validator.package.binding_ir import H
+  from pipeline_validator.package.cu_operand import operand_stream
 
   doc = yaml.safe_load(scenario.read_bytes())
   root, oracle = resolve_plan(doc)
@@ -538,6 +538,7 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
   }
   check_task_events(services["task_events"], admissions)
   edges = file_sha256(passive / "edges.jsonl")
+  report = json.loads((dest / "report.json").read_bytes())
   if (
     identity["target_sha256"] != file_sha256(config)
     or identity["release_sha256"] != file_sha256(root / "release.yaml")
@@ -550,10 +551,40 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
     or schedule["mode"] != mode
     or schedule["instances"] != n
     or services != parse_strict((normal / "services.json").read_text())
-    or json.loads((dest / "report.json").read_bytes())["edges_sha256"] != edges
+    or report["edges_sha256"] != edges
+    or report["evidence_sha256"]
+    != {
+      str(Path(run) / name): file_sha256(dest / run / name)
+      for run in ("normal", "passive")
+      for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
+    }
   ):
     fail("capture, service journal or workload differs from native admission")
-  result = regrade_mutations(
+  grade = regrade_mutations
+  injection = None
+  if operand_stream(kernel["setup_policy"]):
+    from hardware.coral_nexus.verification.checkers.test_cu_pipeline_check import regrade_pipeline
+    from pipeline_validator.cosim.native_cu import _stimuli
+
+    expected = dict(_stimuli(doc, kernel, mode))[dest.name]
+    inject = schedule["inject"]
+    if expected.get("kind") == "overlap":
+      # check_multi derives the target op_seq afresh from the admitted ELF.
+      expected["operand"] = inject["operand"]
+    if (
+      inject != expected
+      or mode not in doc["modes"]
+      or report["inject"] != inject
+      or report["admissions"] != window["admissions"]
+      or report["retirement_identity_sha256"] != services["retirement_identity_sha256"]
+      or schedule["case"] != doc["case"]
+      or schedule["slot"] != program.slot
+      or identity["program_epoch"] != program.setup.program_epoch
+    ):
+      fail("stream stimulus or admission differs from the sealed run")
+    injection = inject | {"delays": services["delays"], "withheld": services["withheld"]}
+    grade = regrade_pipeline
+  result = grade(
     rows,
     window,
     instances=n,
@@ -563,5 +594,6 @@ def regrade_run(scenario: Path, dest: Path) -> dict:
     progress=dict.fromkeys(pins, progress),
     external=services["requests"],
     retirements=passive / "retirements.jsonl",
+    injection=injection,
   )
   return result | {"edges_sha256": edges, "retirements_sha256": file_sha256(passive / "retirements.jsonl")}

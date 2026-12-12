@@ -1,4 +1,4 @@
-"""T007/T008: authenticate per-instance accepted work and closure on one cold P1 window.
+"""Authenticate CU per-instance accepted work and closure on one cold P1 window.
 
 Tile-wide service and frontend buses occur once, on row zero. All instance
 rows for an edge are simultaneous. Only the intersection of effective PE
@@ -37,7 +37,9 @@ from hardware.coral_nexus.verification.checkers.cu_multi_program import (
   replay_instructions,
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
+from hardware.coral_nexus.verification.checkers.cu_pipeline_check import check_pipeline
 from pipeline_validator.package import PackageError
+from pipeline_validator.package.cu_operand import operand_stream
 
 _CLASS = {"seed": 4, "mac": 5, "drain": 6}
 _INSTANCE = frozenset(
@@ -52,6 +54,9 @@ _INSTANCE = frozenset(
     "chains",
     "bank_live",
     "d_valid",
+    "l_fire",
+    "L",
+    "operand",
     "d_ready",
     "D",
     "conflict",
@@ -119,12 +124,27 @@ def _frontend(
   edge = row["edge"]
   seen = set()
   for e in events(row, "frontend"):
-    stage, lane = e["stage"], uint(e, "lane", 4)
+    stage = e["stage"]
+    ctx = uint(e, "ctx_slot", 1)
+    phase = phases[ctx]
+    if stage == "wait_success":
+      wait = phase.waits.get(uint(e, "logical_slot"))
+      if (
+        not phase.stream
+        or wait is None
+        or "success" in wait
+        or edge < wait["action"]["published"]
+        or uint(e, "ctx_generation", 16) != phase.grant.context.ctx_generation
+        or uint(e, "frame_generation") != wait["action"]["frame_generation"]
+        or uint(e, "incarnation") != wait["action"]["incarnation"]
+      ):
+        fail("stale, premature or unissued WAIT success")
+      wait["success"] = edge
+      continue
+    lane = uint(e, "lane", 4)
     if (stage, lane) in seen:
       fail("duplicate frontend lane")
     seen.add((stage, lane))
-    ctx = uint(e, "ctx_slot", 1)
-    phase = phases[ctx]
     if stage == "rv_done":
       key = (ctx, uint(e, "ctx_generation", 16), uint(e, "op_seq", 32))
       parent = drains.pop(key, None)
@@ -195,12 +215,18 @@ def _mask(tn: int, block: int) -> int:
 
 
 def _compute(
-  edge: int, events_in: list[dict], chain: Chain, tags: dict[int, Parent], counts: Counts
+  edge: int, events_in: list[dict], chains: dict[int, Chain], tags: dict[int, Parent], counts: Counts
 ) -> None:
   blocks = 0
   for e in events_in:
     parent = tags.get(uint(e, "tag"))
-    if parent is None or parent.matrix.binding != chain.binding or parent.matrix.step != "mac":
+    chain = chains.get(parent.matrix.binding.chain) if parent else None
+    if (
+      parent is None
+      or chain is None
+      or parent.matrix.binding != chain.binding
+      or parent.matrix.step != "mac"
+    ):
       fail("PE beat lacks its own accepted MAC parent")
     block, strip = uint(e, "pe_block", 2), uint(e, "strip", 2)
     mask = uint(e, "mask")
@@ -242,14 +268,15 @@ class _Instance:
   # can be recycled, so keep the complete parent tag and child at both hops.
   requests: deque[tuple[int, int, int, int]] = field(default_factory=deque)
   drain: deque[tuple[int, int, int, int]] = field(default_factory=deque)
-  draining: bool = False
+  draining: Chain | None = None
+  chains: dict[int, Chain] = field(default_factory=dict)
   holding: bool = False
   sent: list[int] = field(default_factory=lambda: [0] * 16)
 
   def word(self, edge: int, item: dict, chain: Chain) -> None:
     """One accepted raw D beat. Prefetch can precede the VTMV for its row."""
     if (
-      not self.draining
+      self.draining is not chain
       or item.keys() != _D_WORD
       or uint(item, "move_key", 32) != chain.entry["move_key"]
       or uint(item, "logical_chain", 6) != chain.binding.chain
@@ -313,9 +340,7 @@ class _Instance:
     ):
       fail("drain payload differs from previously staged D words")
 
-  def check(
-    self, edge: int, items: list[dict], chain: Chain, tags: dict[int, Parent]
-  ) -> tuple[int, int]:
+  def check(self, edge: int, items: list[dict], tags: dict[int, Parent]) -> tuple[int, int]:
     commits: dict[str, int] = {}
     source: dict[int, tuple[int, int]] = {}
     flags: dict[int, tuple[int, int]] = {}
@@ -324,7 +349,14 @@ class _Instance:
       stage = item["stage"]
       tag = uint(item, "tag")
       parent = tags.get(tag)
-      if parent is None or not parent.checked or parent.matrix.binding != chain.binding:
+      chain = self.chains.get(parent.matrix.binding.chain) if parent else None
+      if (
+        parent is None
+        or not parent.checked
+        or chain is None
+        or chain.ended
+        or parent.matrix.binding != chain.binding
+      ):
         fail(f"{stage} without matching checked parent on this instance at edge {edge}")
       step = parent.matrix.step
       lane = 0
@@ -360,10 +392,12 @@ class _Instance:
           if step == "drain":
             if lane != 0 or uint(item, "row", 8) != parent.matrix.drain_row:
               fail("drain selected a different row or lane")
-            if not self.draining:
+            if self.draining is None:
               if any(p.matrix.step != "drain" and not p.vmert for p in chain.parents):
                 fail("drain started before final matrix commit")
-              self.draining = True
+              self.draining = chain
+            elif self.draining is not chain:
+              fail("two AM readout streams share one instance")
             self.requests.append((tag, child, rob_key, edge))
           parent.popped += 1
           if step != "drain" and parent.popped == parent.children:
@@ -418,27 +452,31 @@ class _Instance:
     return not (self.rs or self.awaiting_vmert or self.vmert or self.requests or self.drain)
 
 
-def _check_slot(row: dict, phase: Phase, chain: Chain, releasing: bool, busy: int) -> bool:
+def _check_slot(row: dict, pipe: _Instance, releasing: bool, busy: int) -> None:
+  """Check both resident routes, including a closed bank awaiting WAIT/recycle."""
+  live = present = 0
+  for chain in pipe.chains.values():
+    bank = chain.binding.bank
+    present |= 1 << bank
+    if chain.parents[0].popped and row["edge"] <= chain.entry["published"]:
+      live |= 1 << bank
+    _check_bank(row, chain, releasing, busy)
+    if chain.ended == row["edge"]:
+      if pipe.draining is not chain or not pipe.closed() or any(sent != 4 for sent in pipe.sent):
+        fail("END with pending RS, staging or response entries")
+      pipe.sent = [0] * 16
+      pipe.draining = None
+  if any(state is not None and not present & (1 << i) for i, state in enumerate(row["chains"])):
+    fail("undeclared AM route")
+  if row["bank_live"] != live:
+    fail("physical AM lifetime differs from seed admission through W6")
+
+
+def _check_bank(row: dict, chain: Chain, releasing: bool, busy: int) -> None:
   edge, binding = row["edge"], chain.binding
-  if (
-    owner_key(row["owner"]) != owner_key(phase.entry["owner"])
-    or uint(row, "phase_generation") != phase.grant.phase_generation
-    or uint(row, "logical_slot", 1) != binding.logical_slot
-  ):
-    fail("grant owner, phase or slot changed while live")
-  # T007 workloads open one chain per instance. The physical transport
-  # exposes both bank slots; never silently select one of two live routes.
-  if row["chains"][1 - binding.bank] is not None:
-    fail("undeclared second AM route")
+  # Route metadata survives the terminal until reuse or phase release.
   state = row["chains"][binding.bank]
   published = chain.entry["published"]
-  resident = chain.parents[0].popped and edge <= published
-  if row["bank_live"] != (1 << binding.bank if resident else 0):
-    fail("physical AM lifetime differs from seed admission through W6")
-  if edge <= chain.entry["accepted"]:
-    if state is not None or releasing or busy & (1 << binding.instance):
-      fail("route active before chain open")
-    return False
   if (
     not isinstance(state, dict)
     or state.keys() != (_BANK | {"op_seq"} if uint(state, "end", 1) else _BANK)
@@ -471,8 +509,6 @@ def _check_slot(row: dict, phase: Phase, chain: Chain, releasing: bool, busy: in
       or chain.entry["published"] > edge
     ):
       fail("phase released before all own obligations closed")
-    phase.selector.complete(binding)
-  return True
 
 
 def _simultaneous_return(edge: int, commit_mask: int, flag_mask: int) -> dict | None:
@@ -499,26 +535,38 @@ def _physical(
   drains: dict[tuple[int, ...], Parent] = {}
   instances = [_Instance() for _ in range(n)]
   returns: list[dict] = []
+  opens: dict[int, list[Chain]] = {}
+  for phase in phases.values():
+    for chain in phase.chains.values():
+      opens.setdefault(chain.entry["accepted"] + 1, []).append(chain)
   for index, tile in enumerate(common):
     edge = tile["edge"]
     active, releasing = uint(tile, "active_mask", 2), uint(tile, "release_mask", 2)
     busy = uint(tile, "busy_mask", n)
-    leased: dict[int, tuple[Phase, Chain]] = {}
+    leased: dict[int, tuple[Phase, int]] = {}
     expected_active = 0
     for ctx, phase in phases.items():
       if phase.entry["accepted"] >= edge or phase.released:
         continue
       expected_active |= 1 << ctx
-      for chain in phase.chains.values():
-        p = chain.binding.instance
+      for slot, p in enumerate(phase.grant.instances):
         if p in leased:
           fail("overlapping grants to one physical instance")
-        leased[p] = phase, chain
+        leased[p] = phase, slot
       if releasing & (1 << ctx):
         phase.released = edge
     if active != expected_active or releasing & ~active:
       fail("missing, early or repeated group release")
     _frontend(tile, phases, tags, drains)
+    for new in opens.get(edge, ()):
+      slots = instances[new.binding.instance].chains
+      old = next((c for c in slots.values() if c.binding.bank == new.binding.bank), None)
+      if old is not None:
+        wait = leased[new.binding.instance][0].waits[old.entry["logical_slot"]]
+        if not old.ended or wait["success"] >= new.entry["accepted"]:
+          fail("AM bank recycled before successful WAIT")
+        del slots[old.binding.chain]
+      slots[new.binding.chain] = new
     commit_mask = flag_mask = 0
     for j in range(index * n, (index + 1) * n):
       row = rows[j]
@@ -526,6 +574,11 @@ def _physical(
       if uint(row, "conflict", 1):
         fail("ambiguous route or mapping")
       pipeline, compute = events(row, "pipeline"), events(row, "compute")
+      loads, operands = events(row, "L"), events(row, "operand")
+      if len(loads) != uint(row, "l_fire", 1):
+        fail("L beat count differs from RAM write enable")
+      if (loads or operands) and (p not in leased or not leased[p][0].stream):
+        fail("operand work without a granted stream instance")
       if not isinstance(row["chains"], list) or len(row["chains"]) != 2:
         fail("missing or malformed bank routes")
       live = uint(row, "bank_live", 2)
@@ -542,31 +595,46 @@ def _physical(
         if work or live or busy & (1 << p):
           fail("unowned physical work")
         continue
-      phase, chain = leased[p]
-      closing = phase.released == edge
-      if not _check_slot(row, phase, chain, closing, busy):
-        if work:
-          fail("work before chain open")
-        continue
-      if work and chain.ended:
-        fail("physical work after END")
+      phase, slot = leased[p]
+      if (
+        owner_key(row["owner"]) != owner_key(phase.entry["owner"])
+        or uint(row, "phase_generation") != phase.grant.phase_generation
+        or uint(row, "logical_slot", 1) != slot
+      ):
+        fail("grant owner, phase or slot changed while live")
       pipe = instances[p]
+      closing = phase.released == edge
+      _check_slot(row, pipe, closing, busy)
+      for op in operands:
+        if op["stage"] == "hold" and (
+          len(pipe.rs) < 4 or any(pipe.rs[k] != (op["tag"], k) for k in range(4))
+        ):
+          fail("operand stall without its four live MAC RS children")
+      if (work or busy & (1 << p)) and not any(not c.ended for c in pipe.chains.values()):
+        fail("physical work outside a live chain")
       if (work or not pipe.closed()) and not busy & (1 << p):
         fail("physical work on an instance reported idle")
       if compute:
-        if not chain.parents[0].vmert or pipe.draining:
-          fail("MAC without a committed seed or after drain started")
-        _compute(edge, compute, chain, tags, counts)
+        for event in compute:
+          parent = tags.get(uint(event, "tag"))
+          mac = pipe.chains.get(parent.matrix.binding.chain) if parent else None
+          if mac is None or mac.ended or not mac.parents[0].vmert or pipe.draining is mac:
+            fail("MAC without a committed seed or after drain started")
+          if not phase.stream and ("a" in event or "b" in event):
+            fail("stream operand payload on a non-stream MAC")
+        _compute(edge, compute, pipe.chains, tags, counts)
       if d_valid and not pipe.draining:
         fail("MT read before first accepted drain request")
       if words:
-        pipe.word(edge, words[0], chain)
+        if pipe.draining is None:
+          fail("D without active drain identity")
+        pipe.word(edge, words[0], pipe.draining)
         counts.add("d_fires")
       if pipeline or pipe.holding:
-        committed, flags = pipe.check(edge, pipeline, chain, tags)
+        committed, flags = pipe.check(edge, pipeline, tags)
         commit_mask |= committed << p
         flag_mask |= flags << (4 * p)
-      if closing and (not pipe.closed() or any(sent != 4 for sent in pipe.sent)):
+      if closing and (not pipe.closed() or pipe.draining is not None):
         fail("phase released with pending RS, staging or response entries")
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
@@ -726,7 +794,7 @@ def _vectors(
   """TK2 preload, per-chain drain stores and postprocessing use different Frame spans."""
   inputs = [m for m in moves if m["inbound"]]
   outputs = [m for m in moves if not m["inbound"]]
-  if len(inputs) != 2 or len(outputs) != 1 or len({m["name"] for m in moves}) != 3:
+  if len(inputs) != (6 if phase.stream else 2) or len(outputs) != 1 or len({m["name"] for m in moves}) != 3:
     fail("expected exactly one full transfer per sealed view")
   y = outputs[0]
   ready = max(c.entry["published"] for c in phase.chains.values())
@@ -735,7 +803,7 @@ def _vectors(
   matrix = [v for v in accesses if v["accepted"] <= ready]
   post = [v for v in accesses if v["accepted"] > ready]
   count = len(phase.chains)
-  for m in inputs:
+  for m in (() if phase.stream else inputs):
     size = m["length"] // count
     for ordinal, chain in phase.chains.items():
       start = m["frame_offset"] + ordinal * size
@@ -786,6 +854,7 @@ def check_multi(
   progress: dict,
   external: list[dict],
   retirements: Path,
+  injection: dict | None = None,
 ) -> dict:
   """Grade a normal/passive pair authenticated by read_pair(instances=...)."""
   try:
@@ -793,10 +862,15 @@ def check_multi(
     last = uint(window["status"]["0"], "posedge_count", 32)
     if instances not in (2, 3) or (instances == 3 and len(cases) != 1):
       fail("unsupported T007 physical configuration or owner count")
+    stream = any(operand_stream(kernels[c]["setup_policy"]) for c in cases)
+    if stream and (instances != 3 or set(cases) != {0}):
+      fail("the operand stream witness requires N3 and only Context zero")
+    if not stream and injection:
+      fail("unscheduled injection on a multi-instance workload")
     common = _window(rows, first, last, instances)
     work = {ctx: case.pairs for ctx, case in cases.items()}
     facts = _check_services(common, window["admissions"], work=work, outcome="done", multi=True)
-    if facts["holds"] or any(uint(r, "ctx_slot") not in cases for r in external):
+    if (facts["holds"] and not stream) or any(uint(r, "ctx_slot") not in cases for r in external):
       fail("unsolicited vector hold or foreign external request")
     outputs = {
       f"ctx{ctx}_{name}": hashlib.sha256(data).hexdigest()
@@ -827,16 +901,27 @@ def check_multi(
         "rvv": case.rvv_flags,
       } not in flags:
         fail("flag snapshot differs from admitted owner or independent oracle")
-      if case.blocks != instances - 1 or sum(case.chain_pairs) != case.pairs:
-        fail("wrong T007 reference chain count or operand extent")
+      if case.blocks != (3 if stream else instances - 1) or sum(case.chain_pairs) != case.pairs:
+        fail("wrong reference chain count or operand extent")
       subset: dict = {
         key: [a for a in facts[key] if a["owner"]["ctx_slot"] == ctx]
         for key in ("actions", "phases", "helpers")
       }
       subset["frame_bases"] = {ctx: facts["frame_bases"][ctx]}
       audit = progress[ctx]
-      moves, _ = _bind(subset, task, kernel, audit["event_incarnations"], case.blocks, 1, grouped=True)
-      phase = bind_phase(task, subset["actions"], kernel, programs[ctx], audit, instances, case.blocks)
+      moves, _ = _bind(
+        subset, task, kernel, audit["event_incarnations"], case.blocks, 1, grouped=True, stream=stream
+      )
+      phase = bind_phase(
+        task,
+        subset["actions"],
+        kernel,
+        programs[ctx],
+        audit,
+        instances,
+        1 if stream else case.blocks,
+        stream=stream,
+      )
       phases[ctx] = phase
       requests = [r for r in external if r["ctx_slot"] == ctx]
       reports[ctx] = {
@@ -867,12 +952,27 @@ def check_multi(
       task_report.update(
         _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes)
       )
+      if stream:
+        report["pipeline"] = check_pipeline(
+          rows,
+          common,
+          phase,
+          case,
+          kernels[ctx]["setup_policy"],
+          task_report,
+          facts,
+          injection or {},
+          uint(window, "group_end_cycle"),
+          counts,
+        )
+    chains = [c for p in phases.values() for c in p.chains.values()]
+    shared = [] if stream else _intersection(chains, instances)
     return {
       **report,
       "instances": instances,
       "tasks": reports,
       "counts": {**facts["counts"], **counts.values},
-      "common_mac_edges": _intersection([c for p in phases.values() for c in p.chains.values()], instances),
+      "common_mac_edges": shared,
     }
   except CaptureError:
     raise

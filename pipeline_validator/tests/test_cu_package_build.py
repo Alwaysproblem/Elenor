@@ -24,6 +24,7 @@ from pipeline_validator.compiled_program import (
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.cu_abi import CuOperationCommit
 from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
+from pipeline_validator.cosim.cu_plan import check_bindings
 from pipeline_validator.cosim.program_prepare import (
   cu_staging_commit,
   load_program_release,
@@ -43,6 +44,7 @@ from pipeline_validator.package import (
   verify_image,
 )
 from pipeline_validator.package.binding_ir import H, canonical
+from pipeline_validator.package.cu_operand import operand_moves, operand_stream
 from pipeline_validator.package.cu_policy_contract import validate_setup_policy
 from pipeline_validator.package.cu_progress import audit_cu_progress
 from pipeline_validator.package.instruction_coverage import decode_form
@@ -309,6 +311,7 @@ def test_operation_projection_binds_both_placements_and_actual_parent_sites(oper
     for slot, pkg in programs.items():
       (entry,) = pkg.to_dict()["binding_manifest"]["kernels"]
       policy, link = entry["setup_policy"], entry["linked_slot"]
+      assert not operand_stream(policy)  # MOVE → phase → chain is not a direct stream dependency.
       setup = cu_staging_commit(pkg, target=target, program_epoch=91)
       assert isinstance(setup, CuOperationCommit) and setup.policy == canonical(policy)
       projection = project_exec(pkg, target=target, program_epoch=91)
@@ -739,3 +742,215 @@ def test_new_chain_ordinal_cannot_take_an_ended_bank_before_wait(operation_packa
   words.insert(words.index(wait), words.pop(start))
   with pytest.raises(PackageError, match="CU_OPERATION_BANK_BUSY"):
     _replay_blocks(entry, target, words)
+
+
+@pytest.fixture(scope="module")
+def pipeline_package(tmp_path_factory):
+  root = tmp_path_factory.mktemp("cu-stream") / "pipeline"
+  config = H / "configs/cu_c2_n3.yaml"
+  result = build("cu_pipeline3", config, root)
+  assert result.returncode == 0, result.stdout + result.stderr
+  return root, config
+
+
+def test_stream_three_chains_reuse_halves_and_group_under_one_grant(pipeline_package):
+  root, config = pipeline_package
+  target = yaml.safe_load(config.read_bytes())
+  for slot, package in release(root, config).packages.items():
+    assert project_exec(package, target=target, program_epoch=9).task_pairs == 1
+    policy = package.to_dict()["binding_manifest"]["kernels"][0]["setup_policy"]
+    assert operand_stream(policy)
+    moves = [[policy["actions"][i] for i in pair] for pair in operand_moves(policy)]
+    for side in (0, 1):
+      a, b, c = (pair[side] for pair in moves)
+      assert a["binding"] == b["binding"] == c["binding"] == side
+      assert [m["l2_offset"] for m in (a, b, c)] == [0, 1024, 2048]
+      assert a["frame_offset"] == c["frame_offset"] == b["frame_offset"] - 1024
+    proof = json.loads((root / slot / "cu_progress.json").read_bytes())
+    assert proof["effective_forms"]["vle16.v"] == 3 * 2 * 32
+    assert proof["settled_l2_outputs"] == {"Y": [[0, 1536]]}
+    for block, tail in enumerate((16, 12, 8)):
+      pairs = []
+      for parent in proof["matrix_parents"]:
+        operation = policy["operations"][parent["operation"]]
+        if operation["step"] == "mac" and operation["chain"] == block:
+          assert operation["operand_group"] == block % 2
+          pairs.extend([parent["tn"]] * parent["count"])
+      assert sorted(pairs) == [tail] + [16] * 15
+
+
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("implicit", "CU_OPERAND_PROFILE"),
+    ("shared", "CU_OPERAND_PROFILE"),
+    ("same_binding", "CU_OPERAND_PROFILE"),
+    ("dynamic", "CU_OPERAND_MOVE"),
+    ("short", "CU_OPERAND_MOVE"),
+    ("mixed_group", "CU_OPERAND_GROUP"),
+    ("busy_group", "CU_OPERAND_GROUP_BUSY"),
+    ("busy_bank", "CU_OPERATION_BANK_BUSY"),
+    ("swapped_sides", "CU_OPERAND_SOURCE"),
+    ("duplicate_read", "CU_OPERAND_ROW"),
+    ("early_refill", "CU_OPERAND_REFILL"),
+    ("third_half", "CU_OPERAND_CAPACITY"),
+  ],
+)
+def test_stream_rehashed_loader_refuses_bad_lifetimes_and_sources(pipeline_package, defect, code):
+  root, config = pipeline_package
+  pkg, args = _load_args(root, config)
+  policy = pkg["binding_manifest"]["kernels"][0]["setup_policy"]
+  actions, events = policy["actions"], policy["events"]
+  chains = [a for a in actions if a["kind"] == "chain"]
+  (a0, b0), (a1, _), (a2, _) = operand_moves(policy)
+  macs = [op for op in policy["operations"] if op["step"] == "mac"]
+  deps = events[chains[1]["event"]]["after"]
+  if defect == "implicit":
+    deps.remove(actions[a1]["event"])
+  elif defect == "shared":
+    deps[deps.index(actions[a1]["event"])] = actions[a0]["event"]
+  elif defect == "same_binding":
+    actions[b0].update(binding=actions[a0]["binding"], frame_offset=actions[a0]["frame_offset"])
+  elif defect == "dynamic":
+    actions[a0]["carrier"] = "dynamic_range"
+  elif defect == "short":
+    actions[a0]["byte_length"] -= 32
+  elif defect == "mixed_group":
+    policy["operations"].append({**macs[0], "operand_group": 1 - macs[0]["operand_group"]})
+  elif defect == "busy_group":
+    # C2 preloads while C1 still needs its group, even though C2 has no AM yet.
+    for op in macs:
+      if op["chain"] == 2:
+        op["operand_group"] = 1
+  elif defect == "busy_bank":
+    chains[1]["bank"] = chains[0]["bank"]
+  else:
+    proof = json.loads((root / "A/cu_progress.json").read_bytes())
+    submits = {
+      s["operand"]: s["pc"] // 4 for s in proof["helper_sites"] if s["csr"] == "nexus.cu.action.submit"
+    }
+    words = [w for (w,) in struct.iter_unpack("<I", verify_image(pkg, args["image_bytes"]))]
+    if defect == "swapped_sides":
+      i = next(op["pc_begin"] // 4 for op in macs if op["chain"] == 0)
+      diff = ((words[i] >> 15) ^ (words[i] >> 20)) & 31
+      words[i] ^= (diff << 15) | (diff << 20)
+    elif defect == "duplicate_read":
+      i = next(s["pc"] // 4 for s in proof["memory_spans"] if s["op"] == "vle16.v")
+      words[i + 1] = words[i]
+    elif defect == "early_refill":
+      # The valid ELF submits A2 immediately *after* the last A0 read but before MAC15.
+      i = submits[a2]
+      assert decode_form(words[i - 1]) == "vle16.v"
+      words[i - 1], words[i] = words[i], words[i - 1]
+    else:
+      assert defect == "third_half"
+      # A disjoint Frame range is not sufficient: with both A records occupied,
+      # even an independent third MOVE blocks the reads which could release them.
+      actions[a2]["frame_offset"] = actions[a0]["frame_offset"] + 2048
+      words[submits[a1] + 1] = words[submits[a2]]
+    _replace_text(pkg, args, struct.pack(f"<{len(words)}I", *words))
+  _renew_index(pkg, args["slot_freeze"])
+  verify(pkg)
+  with pytest.raises(PackageError, match=code):
+    seal(pkg, **args)
+  with pytest.raises(PackageError, match=code):
+    load_text(encode(pkg), **args)
+
+
+def test_stream_single_group_uses_consecutive_k_pairs_not_just_valid_registers(operation_packages):
+  root, config = operation_packages[2]
+  pkg, args = _load_args(root, config)
+  policy = pkg["binding_manifest"]["kernels"][0]["setup_policy"]
+  # Give the single-chain program explicit inputs. The transitive WAIT graph
+  # and linked instructions are unchanged. Dependency order is not side order.
+  policy["events"][3]["after"] = [1, 2, 0]
+  _renew_index(pkg, args["slot_freeze"])
+  loaded = load_text(encode(seal(pkg, **args)), **args)
+  assert project_exec(loaded, target=args["target"], program_epoch=7).task_pairs == 1
+  proof = json.loads((root / "A/cu_progress.json").read_bytes())
+  macs = sorted(
+    row["pc"] for row in proof["matrix_parents"] if policy["operations"][row["operation"]]["step"] == "mac"
+  )
+  # Both final register sets are still live. Reusing K28/29 for K30/31
+  # leaves every VLE, all 16 MACs and every byte count intact.
+  text = bytearray(loaded.text)
+  text[macs[-1] : macs[-1] + 4] = text[macs[-2] : macs[-2] + 4]
+  _replace_text(pkg, args, bytes(text))
+  _renew_index(pkg, args["slot_freeze"])
+  verify(pkg)
+  with pytest.raises(PackageError, match="CU_OPERAND_SOURCE"):
+    load_text(encode(pkg), **args)
+
+
+def test_stream_distinguishes_equal_group_and_k_on_two_slots(operation_packages):
+  entry, target, words, sites, _, _ = _linked_blocks(operation_packages, 3)
+  policy = entry["setup_policy"]
+  actions = policy["actions"]
+  # Split the two 2048-byte inputs into four independent 1024-byte MOVEs.
+  # Number the new events in reverse order relative to their action indices.
+  submit, wait = (words[sites[name, 0]] for name in ("nexus.cu.action.submit", "nexus.event.wait"))
+  for side in range(2):
+    a = actions[side]
+    a["byte_length"] = 1024
+    actions.append({**a, "event": 7 - side, "l2_offset": 1024, "frame_offset": a["frame_offset"] + 1024})
+    policy["events"].append({"after": []})
+  policy["events"][3]["after"] = [2, 0, 1]
+  policy["events"][4]["after"] = [2, 6, 7]
+  assert operand_moves(policy) == ((0, 1), (6, 7))
+  phase = sites["nexus.cu.action.submit", 2]
+  words[phase:phase] = [submit | (i << 15) for i in (6, 7)] + [wait | (i << 15) for i in (7, 6)]
+  proof = _replay_blocks(entry, target, words)
+  assert proof["settled_l2_outputs"] == {"Y": [[0, 1024]]}
+  # At C0 MAC0 both chains have preloaded K0/1 in disjoint registers.
+  # Selecting C1's values must fail even with identical K, side and group.
+  parents = [row["pc"] // 4 for row in proof["matrix_parents"] if row["operation"] in (2, 3)]
+  first, second = sorted(parents)[:2]
+  words[first] = words[second]
+  with pytest.raises(PackageError, match="CU_OPERAND_SOURCE"):
+    _replay_blocks(entry, target, words)
+
+
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("unsettled_peer", "CU_OPERAND_WAIT"),
+    ("repeated_submit", "CU_OPERAND_REUSE"),
+    ("partial_vle", "CU_OPERAND_LOAD"),
+    ("short", "CU_OPERAND_COUNT"),
+    ("extra", "CU_OPERAND_COUNT"),
+  ],
+)
+def test_stream_needs_both_waits_full_rows_and_exact_final_consumer(operation_packages, defect, code):
+  entry, target, words, sites, signal, _ = _linked_blocks(operation_packages, 2)
+  entry["setup_policy"]["events"][3]["after"] = [1, 2, 0]
+  if defect == "unsettled_peer":
+    # A has completed, but B's terminal has not been consumed when the first A load arrives.
+    del words[sites["nexus.event.wait", 1]]
+  elif defect == "repeated_submit":
+    words.insert(sites["nexus.cu.action.submit", 2], words[sites["nexus.cu.action.submit", 0]])
+  elif defect == "partial_vle":
+    # Use the linked e16,m2 configuration, with AVL 8 instead of 16.
+    clear = words[sites["nexus.cu.action.submit", 3] + 1]
+    first = next(i for i, word in enumerate(words) if decode_form(word) == "vle16.v")
+    words.insert(first, clear | (8 << 15))
+  elif defect == "short":
+    del words[signal - 2 : signal]
+  else:
+    assert defect == "extra"
+    words[signal:signal] = words[signal - 2 : signal]
+  with pytest.raises(PackageError, match=code):
+    _replay_blocks(entry, target, words)
+
+
+def test_legacy_direct_move_edge_does_not_require_stream_execution(packages):
+  pkg, args = _load_args(packages["cu_fuse_matmul_relu"])
+  policy = pkg["binding_manifest"]["kernels"][0]["setup_policy"]
+  # A0 already precedes the phase. Adding the same producer to the chain's
+  # dependencies changes neither the transitive WAIT proof nor the N1 ABI.
+  policy["events"][3]["after"].append(0)
+  _renew_index(pkg, args["slot_freeze"])
+  loaded = load_text(encode(seal(pkg, **args)), **args)
+  kernel = loaded.to_dict()["binding_manifest"]["kernels"][0]
+  assert not operand_stream(kernel["setup_policy"])
+  assert project_exec_n1(loaded, target=args["target"], program_epoch=7).table_version == 1
+  check_bindings(yaml.safe_load((H / "verification/scenarios/cu_fuse_onetile.yaml").read_bytes()), kernel)

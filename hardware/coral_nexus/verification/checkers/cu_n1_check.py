@@ -183,6 +183,7 @@ def _check_services(
   vectors: list[dict] = []
   vector: dict[str, Any] | None = None
   held_store: tuple | None = None
+  held_read: dict | None = None
   holds: list[dict] = []
   mac_edges: dict[int, list[int]] = {c: [] for c in work}
   phases: list[dict] = []
@@ -318,7 +319,16 @@ def _check_services(
         move.leg(event, edge, segments)
       else:
         _missing(f"unknown service stage {stage}")
-    if (v := row["vector"]) is not None:
+    v = row["vector"]
+    if held_read is not None:
+      if (
+        not isinstance(v, dict)
+        or v.get("stage") not in ("response", "held")
+        or any(held_read[k] != v[k] for k in ("matched", "status", "data", "mask"))
+      ):
+        fail("held read response disappeared or changed before acceptance")
+      held_read = None
+    if v is not None:
       if not isinstance(v, dict):
         _missing("invalid vector access")
       key = tuple(uint(v, k) for k in _VECTOR_KEY)
@@ -331,6 +341,9 @@ def _check_services(
           held_store = key
         elif vector is None or tuple(vector[k] for k in _VECTOR_KEY) != key:
           fail("read response held without a matching live request")
+        elif multi:
+          uint(v, "injected", 1)
+          held_read = v
         holds.append({**v, "edge": edge})
       elif v.get("stage") == "request" and vector is None:
         if held_store is not None and held_store != key:
@@ -384,7 +397,9 @@ def _check_services(
         if name == "phase_signal":
           uint(item, "index", 1)
         else:
-          if item.get("stage") not in ("order_wait", "fault"):
+          if item.get("stage") not in ("order_wait", "fault") and not (
+            multi and item.get("stage") == "half_wait"
+          ):
             _missing("unknown helper diagnostic")
           uint(item, "action")
           uint(item, "op_seq")

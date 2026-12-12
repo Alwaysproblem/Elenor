@@ -1,11 +1,11 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -284,7 +284,7 @@
+@@ -301,7 +301,7 @@
        assign slot_stored[c][s]=|owed && !(|(owed & ~terminal_ack[c])) && comp_ok && !cancelling[c];
        // Prior stores were already fenced by END. A subsequent RVV instruction
        // cannot lengthen the old lease or make the next legal phase look nested.
--      assign settled[c][s]=engine_closed_i[c];
-+      assign settled[c][s]=engine_closed_i[c] && end_drain_i[c];
+-      assign settled[c][s]=engine_closed_i[c] && operands_closed_i[c];
++      assign settled[c][s]=engine_closed_i[c] && operands_closed_i[c] && end_drain_i[c];
      end
    end
    vme_phase_group #(.INSTANCES(INSTANCES)) u_group(
