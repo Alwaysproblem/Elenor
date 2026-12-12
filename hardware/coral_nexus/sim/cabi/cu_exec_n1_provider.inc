@@ -1,9 +1,9 @@
-// cu_exec_n1_provider.inc — dedicated N=1 execution provider (T004).
+// Shared execution provider: T004 N1 or the separately compiled T007 model.
 //
 // Textually included at file scope in cn_abi.cc and compiled ONLY under
-// CN_CU_EXEC_N1 (the separate library //sim/cabi:libcn_cosim_cu_exec_n1.so).
-// It implements the four reviewed public symbols of
-// verification/contracts/cu_exec_n1_candidate.h and the session discipline the
+// CN_CU_EXEC_N1. CN_CU_MULTI selects projection v2 (never inferred from table
+// contents); both use the LP64 records in cu_exec_n1_candidate.h and the
+// same exec-qualified P0. This preserves the session discipline the
 // interface review authorized:
 //
 //   * bp_cu_exec_caps_v1   — sealed digests from the generated identity table;
@@ -14,7 +14,7 @@
 //   * bp_cu_exec_bind_v1   — dedicated construction of an EXEC session. The
 //     full 64-bit program_epoch survives (the N1 install path widened it); the
 //     fixed A/B program ids, slot origin/geometry, text bounds and entry stay
-//     strict. The signed cu_exec_n1::ShadowTables owns the atomic bijective
+//     strict. The selected ShadowTables owns the atomic bijective
 //     commit binding; on any failure *out and every state stay untouched. No
 //     RTL launch happens here.
 //   * bp_cu_exec_attach_v1 — untrusted upload: deep copy, re-hash, full
@@ -42,6 +42,17 @@
 namespace {
 
 constexpr unsigned kCuExecSlots = cu_exec_n1::kProgramSlots;  // A/B
+#if defined(CN_CU_MULTI)
+constexpr unsigned kCuExecVersion = cu_exec_multi::kVersion;
+constexpr unsigned kCuExecContexts = cu_exec_multi::kContexts;
+constexpr unsigned kCuExecTiles = cu_exec_multi::kTiles;
+constexpr unsigned kCuExecInstances = cu_exec_multi::kInstances;
+#else
+constexpr unsigned kCuExecVersion = 1u;
+constexpr unsigned kCuExecContexts = CN_CU_EXEC_N1_CONTEXTS;
+constexpr unsigned kCuExecTiles = CN_CU_EXEC_N1_TILES;
+constexpr unsigned kCuExecInstances = CN_CU_EXEC_N1_INSTANCES;
+#endif
 
 void cu_exec_clear_table_pins(CnModel* top) {
   top->cu_table_valid_i = 0;
@@ -62,22 +73,28 @@ uint64_t cu_exec_table_word(const CnSim* sim, unsigned slot, uint32_t index) {
 // Real Tile port shape readback: combinational cu_hw_*_o32 after a settled
 // eval. Never the config's self-report, never a compile-time define alone.
 bool cu_exec_hw_shape_matches(const CnModel* top) {
-  return top->cu_hw_tiles_o32 == CN_CU_EXEC_N1_TILES &&
-         top->cu_hw_contexts_o32 == CN_CU_EXEC_N1_CONTEXTS &&
-         top->cu_hw_instances_o32 == CN_CU_EXEC_N1_INSTANCES;
+  return top->cu_hw_tiles_o32 == kCuExecTiles &&
+         top->cu_hw_contexts_o32 == kCuExecContexts &&
+         top->cu_hw_instances_o32 == kCuExecInstances;
 }
 
 // The actual provider caps: sealed digests + the build's sealed shape. The
 // caller's expectation is compared against THIS (never believed).
 CnCuExecCapsV1 cu_exec_actual_caps() {
   CnCuExecCapsV1 caps{};
-  caps.version = 1u;
-  caps.tile_count = CN_CU_EXEC_N1_TILES;
-  caps.context_count = CN_CU_EXEC_N1_CONTEXTS;
-  caps.physical_instance_count = CN_CU_EXEC_N1_INSTANCES;
+  caps.version = kCuExecVersion;
+  caps.tile_count = kCuExecTiles;
+  caps.context_count = kCuExecContexts;
+  caps.physical_instance_count = kCuExecInstances;
+#if defined(CN_CU_MULTI)
+  std::memcpy(caps.target_sha256, cu_exec_multi::kTarget, 32u);
+  std::memcpy(caps.contract_sha256, cu_exec_multi::kContract, 32u);
+  std::memcpy(caps.t002_candidate_sha256, cu_exec_multi::kPredecessor, 32u);
+#else
   std::memcpy(caps.target_sha256, kCuExecN1TargetCapsSha256, 32u);
   std::memcpy(caps.contract_sha256, kCuExecN1ContractSha256, 32u);
   std::memcpy(caps.t002_candidate_sha256, kCuExecN1T002CandidateSha256, 32u);
+#endif
   return caps;
 }
 
@@ -93,7 +110,7 @@ bool cu_exec_final_matches(const CnSim* sim, const uint8_t* frame, uint32_t len)
     return v;
   };
   const uint64_t c = u64at(offsetof(cn_task_commit_final_t, ctx_slot));
-  if (c >= CN_CU_EXEC_N1_CONTEXTS || !(sim->top->cu_final_valid_o & (1u << c))) return false;
+  if (c >= kCuExecContexts || !(sim->top->cu_final_valid_o & (1u << c))) return false;
   const uint64_t key[] = {
       u64at(offsetof(cn_task_commit_final_t, launch_generation)),
       u64at(offsetof(cn_task_commit_final_t, root_launch_generation)),
@@ -210,7 +227,7 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
 int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
                        uint32_t out_bytes) {
   // Version+size discipline: on ANY disagreement nothing is written.
-  if (version != 1u) return CN_ERR_ABI;
+  if (version != kCuExecVersion) return CN_ERR_ABI;
   if (out == nullptr) return CN_ERR_ARGS;
   if (out_bytes != sizeof(struct CnCuExecCapsV1)) return CN_ERR_RANGE;
   // Counts come from a REAL transient model's ports, cross-checked against the
@@ -242,7 +259,7 @@ int bp_cu_exec_bind_v1(uint32_t version, const struct CnCuExecCapsV1* expected,
                        uint32_t commit_stride, struct CnSim** out) {
   if (out == nullptr) return CN_ERR_ARGS;
   // Nothing is written on any failure — neither *out nor any session state.
-  if (version != 1u) return CN_ERR_ABI;
+  if (version != kCuExecVersion) return CN_ERR_ABI;
   if (expected == nullptr || expected_bytes != sizeof(struct CnCuExecCapsV1)) {
     return CN_ERR_ABI;
   }
@@ -279,6 +296,10 @@ int bp_cu_exec_bind_v1(uint32_t version, const struct CnCuExecCapsV1* expected,
   // The signed store owns the atomic bijective binding: geometry (fixed A/B
   // program ids and origins), target/contract/predecessor digests, trusted
   // table lengths and the full counted identity.
+#if defined(CN_CU_MULTI)
+  cu_exec_multi::Commitments tables;
+  int rc = CuExecTables::bind(*cfg, commits, count, commit_stride, *expected, tables);
+#else
   CnCuExecCapsV1 actual = cu_exec_actual_caps();
   std::array<cu_exec_n1::SlotGeometry, kCuExecSlots> geometry{{
       {CN_CU_EXEC_N1_PROG_ID_A, 0, CN_CU_EXEC_N1_SLOT_BYTES},
@@ -287,13 +308,18 @@ int bp_cu_exec_bind_v1(uint32_t version, const struct CnCuExecCapsV1* expected,
   cu_exec_n1::ShadowTables tables;
   int rc = tables.bind(*cfg, commits, count, commit_stride, geometry, actual,
                        *expected, CN_CU_EXEC_N1_FRAME_LIMIT);
+#endif
   if (rc != CN_OK) return rc;
   CnSim* sim = cu_exec_new_session(cfg);
   if (sim == nullptr) return CN_ERR_FATAL_DUT;
+#if defined(CN_CU_MULTI)
+  sim->exec_tables.install(tables);
+#else
   sim->exec_tables = tables;  // publish the validated commitments
+#endif
   for (unsigned s = 0; s < kCuExecSlots; ++s) {
     sim->exec_v2_index[s] = CN_MAX_SETUPS;
-    const CnCuExecCommitV1* c = tables.commit(s);
+    const CnCuExecCommitV1* c = sim->exec_tables.commit(s);
     if (c == nullptr) continue;
     for (uint32_t j = 0; j < sim->cfg.setup_count; ++j) {
       if (cu_exec_n1::same(c->setup, sim->setups[j])) {
@@ -314,7 +340,7 @@ int bp_cu_exec_attach_v1(struct CnSim* sim, uint32_t version,
   if (!sim->exec_session) {
     return CN_ERR_STATE;  // legacy/transport-only handles never transition
   }
-  if (version != 1u) return CN_ERR_ABI;
+  if (version != kCuExecVersion) return CN_ERR_ABI;
   int rc = sim->exec_tables.attach(rows, count, row_stride);
   if (rc == CN_OK) {
     // The shadow tables are installed, not launched: the word stream starts

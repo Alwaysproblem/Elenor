@@ -1,0 +1,124 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -17,6 +17,7 @@
+ import chisel3._
+ import chisel3.util._
+ import coralnpu.{
++  CuMultiPorts,
+   MtypeWriteDataIO, NativeRobIdentity, Parameters, ParkedFlagsDeltaIO,
+   RegfileReadDataIO, RegfileWriteDataIO
+ }
+@@ -360,6 +361,21 @@
+            |    output [${robTagMsb}:0] zvtModeFaultTag,
+            |    output vmeLsuOwnerErr,""".stripMargin
+     }
++    p.cuMulti.foreach { m =>
++      moduleInterface += s"""
++        |    input [${p.contextCount * m.slots - 1}:0] cuRoute,
++        |    input [${p.contextCount - 1}:0] cuCancel,
++        |    output [${m.slots - 1}:0] cuBusy,
++        |    output [${m.slots - 1}:0] cuCommitValid,
++        |    output [${m.slots * p.nativeRobTagBits - 1}:0] cuCommitTag,
++        |    output [${m.flags - 1}:0] cuFlagValid,
++        |    output [${m.flags * p.nativeRobTagBits - 1}:0] cuFlagTag,
++        |    output [${m.flags * 5 - 1}:0] cuFlagBits,
++        |    output cuFault,
++        |    output [${log2Ceil(m.slots + 1) - 1}:0] cuInstances,
++        |    output [${instructionLanes * p.programCounterBits - 1}:0] cuE2Pc,
++        |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,""".stripMargin
++    }
+ 
+     moduleInterface = moduleInterface.trim.stripSuffix(",") + "\n);\n"
+ 
+@@ -746,6 +762,22 @@
+           |      .zvt_busy_o(zvtBusy),
+           |      .vme_lsu_owner_err_o(vmeLsuOwnerErr)
+           |""".stripMargin
++      if (p.cuMulti.nonEmpty) {
++        coreInstantiation +=
++          """      ,.cu_route_i(cuRoute),
++            |      .cu_cancel_i(cuCancel),
++            |      .cu_busy_o(cuBusy),
++            |      .cu_commit_valid_o(cuCommitValid),
++            |      .cu_commit_tag_o(cuCommitTag),
++            |      .cu_flag_valid_o(cuFlagValid),
++            |      .cu_flag_tag_o(cuFlagTag),
++            |      .cu_flag_bits_o(cuFlagBits),
++            |      .cu_fault_o(cuFault),
++            |      .cu_instances_o(cuInstances),
++            |      .cu_e2_pc_o(cuE2Pc),
++            |      .cu_drain_row_o(cuDrainRow)
++            |""".stripMargin
++      }
+       coreInstantiation +=
+         """`ifdef ZVT_ON
+           |      ,.uop_vme2lsu_valid(vme2lsu_valid),
+@@ -1009,7 +1041,7 @@
+     extends BlackBox
+     with HasBlackBoxInline
+     with HasBlackBoxResource {
+-  val io = IO(new Bundle {
++  val io = IO(new CuMultiPorts(p) {
+     val clk  = Input(Clock())
+     val rstn = Input(AsyncReset())
+ 
+@@ -1339,6 +1371,7 @@
+ 
+   val rstn           = (!reset.asBool).asAsyncReset
+   val rvvCoreWrapper = Module(new RvvCoreWrapper(p))
++  io.connectCu(rvvCoreWrapper.io)
+   rvvCoreWrapper.io.clk   := clock
+   rvvCoreWrapper.io.rstn  := rstn
+   rvvCoreWrapper.io.flush := io.flush
+@@ -1396,8 +1429,19 @@
+     decodeFlags(io.nativeFlags(i), rvvCoreWrapper.io.nativeFlags(i))
+   }
+   if (p.enableVme) {
+-    for (i <- 0 until p.nativeMatrixFlagLanes) {
+-      decodeFlags(io.matrixFlags.get(i), rvvCoreWrapper.io.matrixFlags.get(i))
++    for (i <- 0 until p.matrixFlagPorts) {
++      val source = if (p.cuMulti.nonEmpty) {
++        // Each accepted block has its own opaque parent key. Feed all arrivals
++        // into the ordered ROB fold in this beat, never the legacy flags too.
++        val packet = Wire(Valid(new NativeFlagPacket(p)))
++        val width = p.nativeRobTagBits
++        packet.valid := io.cuFlagValid.get(i)
++        packet.bits.tag := io.cuFlagTag.get((i + 1) * width - 1, i * width)
++        packet.bits.fflags := io.cuFlagBits.get((i + 1) * 5 - 1, i * 5)
++        packet.bits.vxsat := false.B
++        packet
++      } else rvvCoreWrapper.io.matrixFlags.get(i)
++      decodeFlags(io.matrixFlags.get(i), source)
+     }
+   }
+   for (i <- 0 until p.configDeltaPorts) {
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvInterface.scala
+@@ -17,6 +17,7 @@
+ import chisel3._
+ import chisel3.util._
+ import coralnpu.{
++  CuMultiPorts,
+   MtypeWriteDataIO,
+   ParkedConfigIO,
+   ParkedFlagsDeltaIO,
+@@ -135,7 +136,7 @@
+   val mtype = UInt(p.xlen.W)
+ }
+ 
+-class RvvCoreIO(p: Parameters) extends Bundle {
++class RvvCoreIO(p: Parameters) extends CuMultiPorts(p) {
+   // Decode Cycle.
+   val inst = Vec(p.instructionLanes, Flipped(Decoupled(new RvvCompressedInstruction(p))))
+   val ctxSelect = Input(UInt(p.ctxBits.W))
+@@ -146,7 +147,7 @@
+   val nativeControlAccept = Input(Bool())
+   val nativeFlags = Output(Vec(p.nativeFlagLanes, Valid(new ParkedFlagsDeltaIO(p))))
+   val matrixFlags = Option.when(p.enableVme)(
+-    Output(Vec(p.nativeMatrixFlagLanes, Valid(new ParkedFlagsDeltaIO(p)))))
++    Output(Vec(p.matrixFlagPorts, Valid(new ParkedFlagsDeltaIO(p)))))
+   val configDelta = Output(Vec(p.configDeltaPorts, Valid(new ParkedConfigIO(p))))
+ 
+   // Execute cycle.

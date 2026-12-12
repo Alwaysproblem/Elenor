@@ -1,8 +1,9 @@
-// N1 execution tables. The trusted native projection is copied in order, once per counted physical
+// Execution tables. The trusted native projection is copied in order, once per counted physical
 // A/B slot. No partial stream is visible. PROGRAM CAM indices need not equal linked slot indices.
 `timescale 1ns/1ps
 module cu_exec_tables #(
-  parameter int SLOTS=2, SLOT_BYTES=4096
+  parameter int SLOTS=2, SLOT_BYTES=4096, INSTANCES=1,
+  localparam int PAIR_W=INSTANCES==1 ? 1 : 2
 )(
   input logic clk,rst_n,exec_i,
   input logic setup_fire_i, input logic [63:0] setup_pid_i,setup_ver_i,setup_epoch_i,setup_addr_i,
@@ -15,11 +16,21 @@ module cu_exec_tables #(
   input logic query_slot_i,input logic [4:0] query_action_i,
   output logic [13:0][63:0] action_o,output logic [2:0][63:0] binding_o,
   output logic action_valid_o,output logic [SLOTS-1:0][31:0] frame_o,stack_top_o,
-  output logic [SLOTS-1:0][5:0] bindings_o,actions_o,output logic [SLOTS-1:0] pairs_o,
+  output logic [SLOTS-1:0][5:0] bindings_o,actions_o,output logic [SLOTS-1:0][PAIR_W-1:0] pairs_o,
+`ifdef CN_CU_MULTI
+  output logic [8:0][63:0] operation_o, output logic operation_valid_o,
+`endif
   output logic [31:0] inbound_events_o,outbound_events_o,
   output logic [5:0] chain_ordinal_o
 );
-  localparam int ROWS=32, MAX_WORDS=6+3*ROWS+14*ROWS;
+  localparam int ROWS=32;
+`ifdef CN_CU_MULTI
+  localparam int HEADER=7, MAX_WORDS=HEADER+(3+14+9)*ROWS;
+  logic [SLOTS-1:0][5:0] lengths;
+  logic [8:0][63:0] operations[SLOTS][ROWS];
+`else
+  localparam int HEADER=6, MAX_WORDS=HEADER+(3+14)*ROWS;
+`endif
   logic [SLOTS-1:0] counted,complete,seen_live,revoked;
   logic [63:0] expected_pid[SLOTS],expected_ver[SLOTS],expected_epoch[SLOTS];
   logic [255:0] expected_hash[SLOTS];
@@ -42,6 +53,9 @@ module cu_exec_tables #(
   always_ff @(posedge clk) begin
     if(!rst_n) begin
       counted<='0;complete<='0;seen_live<='0;revoked<='0;fault_o<=0;
+`ifdef CN_CU_MULTI
+      lengths<='0;
+`endif
       for(int s=0;s<SLOTS;s++) begin cursor[s]<=0;total[s]<=0;frame_o[s]<=0;stack_top_o[s]<=0;
         bindings_o[s]<=0;actions_o[s]<=0;pairs_o[s]<=0;input_mask[s]<=0;output_mask[s]<=0;end
     end else begin
@@ -55,21 +69,37 @@ module cu_exec_tables #(
         end
       end
       if(valid_i && ready_o) begin
-        int idx,base,ai,bi,field;
-        idx=int'(index_i);base=6+3*int'(bindings_o[slot_i]);
+        int idx,base,ai,bi,field,opbase;
+        idx=int'(index_i);base=HEADER+3*int'(bindings_o[slot_i]);
+        opbase=base+14*int'(actions_o[slot_i]);
         if(index_i!=cursor[slot_i] || count_i<23 || int'(count_i)>MAX_WORDS ||
            (index_i!=0 && total[slot_i]!=count_i)) fault_o<=1;
         else begin
           if(idx==0) begin total[slot_i]<=count_i; frame_o[slot_i]<=word_i[31:0];
             if(word_i==0 || word_i>64'hffff_ffff) fault_o<=1;end
           if(idx==2) stack_top_o[slot_i]<=word_i[31:0];
-          if(idx==3) pairs_o[slot_i]<=word_i[0];
+          if(idx==3) begin
+            if(word_i>(INSTANCES<=2 ? 64'd1 : 64'd2)) fault_o<=1;
+            pairs_o[slot_i]<=word_i[PAIR_W-1:0];
+          end
           if(idx==4) begin bindings_o[slot_i]<=word_i[5:0];if(word_i==0 || word_i>64'(ROWS)) fault_o<=1;end
           if(idx==5) begin actions_o[slot_i]<=word_i[5:0];
-            if(word_i==0 || word_i>64'(ROWS) || int'(count_i)!=base+14*int'(word_i)) fault_o<=1;end
-          if(idx>=6 && idx<base) begin bi=(idx-6)/3;field=(idx-6)%3;
+            if(word_i==0 || word_i>64'(ROWS)) fault_o<=1;
+            if(HEADER==6 && int'(count_i)!=base+14*int'(word_i)) fault_o<=1;
+          end
+`ifdef CN_CU_MULTI
+          if(idx==6) begin
+            lengths[slot_i]<=word_i[5:0];
+            if(word_i==0 || word_i>64'(ROWS) || int'(count_i)!=opbase+9*int'(word_i)) fault_o<=1;
+          end
+          if(idx>=opbase && idx>=HEADER) begin
+            ai=(idx-opbase)/9;field=(idx-opbase)%9;
+            if(ai<ROWS) operations[slot_i][ai][field]<=word_i;else fault_o<=1;
+          end
+`endif
+          if(idx>=HEADER && idx<base) begin bi=(idx-HEADER)/3;field=(idx-HEADER)%3;
             if(bi<ROWS) bindings[slot_i][bi][field]<=word_i;else fault_o<=1;end
-          if(idx>=base && idx>=6) begin ai=(idx-base)/14;field=(idx-base)%14;
+          if(idx>=base && idx<opbase) begin ai=(idx-base)/14;field=(idx-base)%14;
             if(ai<ROWS) begin actions[slot_i][ai][field]<=word_i;
               if(field==12 && word_i<64'(ROWS)) begin
                 if(actions[slot_i][ai][0][0]) input_mask[slot_i][word_i[4:0]]<=1;
@@ -85,6 +115,11 @@ module cu_exec_tables #(
   always_comb begin
     action_valid_o=exec_i && complete[query_slot_i] && live_physical[query_slot_i] &&
                    !revoked[query_slot_i] && !fault_o && {1'b0,query_action_i}<actions_o[query_slot_i];
+`ifdef CN_CU_MULTI
+    operation_valid_o=exec_i && complete[query_slot_i] && live_physical[query_slot_i] &&
+                      !revoked[query_slot_i] && !fault_o && {1'b0,query_action_i}<lengths[query_slot_i];
+    operation_o=operations[query_slot_i][query_action_i];
+`endif
     action_o=actions[query_slot_i][query_action_i];
     binding_o=bindings[query_slot_i][action_o[5][4:0]];
     inbound_events_o=input_mask[query_slot_i];outbound_events_o=output_mask[query_slot_i];

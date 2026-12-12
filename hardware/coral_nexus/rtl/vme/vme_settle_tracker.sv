@@ -34,6 +34,12 @@ module vme_settle_tracker
   input  logic [ACCEPT_LANES-1:0][CTX_BITS-1:0] e2_accept_ctx_i,
   input  logic [ACCEPT_LANES-1:0][GEN_W-1:0] e2_accept_gen_i,
   input  logic [ACCEPT_LANES-1:0][TAG_W-1:0] e2_accept_tag_i,
+`ifdef CN_CU_MULTI
+  // A VMERT from another physical instance is not a completion, even if it
+  // accidentally carries an otherwise current parent tag.
+  input logic [CONTEXT_COUNT-1:0][COMPLETE_LANES-1:0] route_i,
+  input logic [ACCEPT_LANES-1:0] drain_i,
+`endif
 
   // Real VME block completions (C046 per-block fnpexp valid + tag).
   input  logic [COMPLETE_LANES-1:0]         completion_valid_i,
@@ -70,6 +76,9 @@ module vme_settle_tracker
   logic                 ent_valid [CONTEXT_COUNT][DEPTH];
   logic [TAG_W-1:0]     ent_tag   [CONTEXT_COUNT][DEPTH];
   logic [GEN_W-1:0]     ent_gen   [CONTEXT_COUNT][DEPTH];
+`ifdef CN_CU_MULTI
+  logic [COMPLETE_LANES-1:0] ent_route [CONTEXT_COUNT][DEPTH];
+`endif
 
   // ---------------------------------------------------------------- insert
   // Combinational insertion slots, computed against the occupied set after
@@ -92,10 +101,16 @@ module vme_settle_tracker
   );
     if (!completion_for_ctx(c, k)) return 1'b0;
     if (k < COMPLETE_LANES) begin
+`ifdef CN_CU_MULTI
+      if(!ent_route[c][idx][k]) return 1'b0;
+`endif
       return completion_tag_i[k] == ent_tag[c][idx] && completion_gen_i[k] == ent_gen[c][idx];
     end else begin : rvv_ret
       automatic int r;
       r = k - COMPLETE_LANES;
+`ifdef CN_CU_MULTI
+      if(|ent_route[c][idx]) return 1'b0;
+`endif
       return (rvv_gen_i[r] == ent_gen[c][idx]) && (ent_tag[c][idx][13 +: 32] == rvv_op_seq_i[r]);
     end
   endfunction
@@ -215,6 +230,9 @@ module vme_settle_tracker
                 ent_valid[c][ins_idx[c][l]] <= 1'b1;
                 ent_tag[c][ins_idx[c][l]]   <= e2_accept_tag_i[l];
                 ent_gen[c][ins_idx[c][l]]   <= e2_accept_gen_i[l];
+`ifdef CN_CU_MULTI
+                ent_route[c][ins_idx[c][l]] <= drain_i[l] ? '0 : route_i[c];
+`endif
               end else begin
                 overflow_o[c] <= 1'b1;
                 fault_o       <= 1'b1;

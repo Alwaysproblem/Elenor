@@ -300,6 +300,7 @@ class RtlTileBackend:
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
     vme_setups: Sequence[TrustedVmeProgramSetup] = (),
     exec_projections: Sequence[CuExecProjection] = (),
+    exec_target: dict[str, Any] | None = None,
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
     gate_notify_consumer: bool = True,
     g2t_not_before: Callable[[BoundaryMessage], int] | None = None,
@@ -313,11 +314,14 @@ class RtlTileBackend:
     self._incomplete_out_dir = incomplete_out_dir
     self._vme_setups = tuple(vme_setups)
     self._exec_projections = tuple(exec_projections)
+    self._exec_target = exec_target
     self._exec_bound = False
     if self._exec_projections:
       if is_unit_stub or setups or vme_setups or tile_id != 0:
         raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "a dedicated oneTile session is required")
-      verify_exec_receipt(library)
+      verify_exec_receipt(library, target=exec_target)
+    elif exec_target is not None:
+      raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "an execution target requires bound CU projections")
     if self._vme_setups and setups:
       raise cn_abi.CnAbiError(
         "VME_SETUP_CONFLICT",
@@ -912,7 +916,7 @@ class RtlTileBackend:
 
   def _begin(self) -> None:
     if self._exec_projections:
-      bind_exec_session(self.abi, self._exec_projections, cfg=self._make_cfg())
+      bind_exec_session(self.abi, self._exec_projections, cfg=self._make_cfg(), target=self._exec_target)
       self._exec_bound = True
       self._vme_results.clear()
     else:

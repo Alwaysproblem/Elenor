@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -196,7 +196,7 @@
+     local_offset:loc[ctx_i],bytes:bytes[ctx_i],ctx_slot:32'(ctx_i),ctx_generation:owner_i[ctx_i].ctx.ctx_generation[31:0],
+     arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
+   // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.
+-  wire end_ready=live && valid_end && engine_closed_i[ctx_i] && end_drain_i[ctx_i] && !local_valid;
++  wire end_ready=live && valid_end && engine_closed_i[ctx_i] && !local_valid;
+   // W1 reserves the entire Task budget before admission. Thus an inactive
+   // owner's legal request always fits, and grant and W6 allocation are atomic.
+   // Cancellation uses the same local terminal port as END, one record at a time.

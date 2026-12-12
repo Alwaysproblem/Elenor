@@ -429,6 +429,14 @@ entries:
     dst: nexus/vme/vme_phase_group.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_route_gate.sv
+    dst: nexus/vme/cu_route_gate.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_parent_route.sv
+    dst: nexus/vme/cu_parent_route.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/vme_settle_tracker.sv
     dst: nexus/vme/vme_settle_tracker.sv
     mode: add
@@ -499,6 +507,10 @@ entries:
     dst: hdl/chisel/src/coralnpu/scalar/CuExecCarrierParams.scala
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/CuExecSelectorParams.scala
+    dst: hdl/chisel/src/coralnpu/scalar/CuExecSelectorParams.scala
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/scalar/CuExecCarriers.scala
     dst: hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala
     mode: add
@@ -525,6 +537,30 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/configs/cu_c2_n1.yaml
     dst: nexus/protocol/cu_c2_n1.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_exec_multi.json
+    dst: nexus/protocol/cu_exec_multi.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json
+    dst: nexus/protocol/CU_PROTOCOL_FREEZE.v3.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_operation_v2.yaml
+    dst: nexus/protocol/cu_operation_v2.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json
+    dst: nexus/protocol/w3_vme_mode_tables_v1.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/configs/cu_c2_n2.yaml
+    dst: nexus/protocol/cu_c2_n2.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/configs/cu_c2_n3.yaml
+    dst: nexus/protocol/cu_c2_n3.yaml
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cu_exec_n1_provider.inc
@@ -557,4 +593,16 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/scripts/lib/gen_cu_exec_n1_table.py
     dst: sim/cabi/cn_cu_exec_n1_table_gen.py
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/contracts/cu_exec_multi_store.h
+    dst: sim/cabi/cu_exec_multi_store.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/contracts/cu_exec_multi_table.h
+    dst: sim/cabi/cu_exec_multi_table.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/scripts/lib/gen_cu_exec_multi_table.py
+    dst: sim/cabi/cn_cu_exec_multi_table_gen.py
     mode: add

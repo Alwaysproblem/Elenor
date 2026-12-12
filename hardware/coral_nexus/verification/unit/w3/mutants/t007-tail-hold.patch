@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -227,7 +227,7 @@
+       assign chain_stored[c][s]=terminal_ack[c][s] && comp_ok && !cancel_i[c];
+       // Prior stores were already fenced by END. A subsequent RVV instruction
+       // cannot lengthen the old lease or make the next legal phase look nested.
+-      assign settled[c][s]=engine_closed_i[c];
++      assign settled[c][s]=engine_closed_i[c] && end_drain_i[c];
+     end
+   end
+   vme_phase_group #(.INSTANCES(INSTANCES)) u_group(

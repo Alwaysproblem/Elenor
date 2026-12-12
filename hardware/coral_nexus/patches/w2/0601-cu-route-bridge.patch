@@ -1,0 +1,248 @@
+diff --git a/hdl/chisel/src/coralnpu/BUILD b/hdl/chisel/src/coralnpu/BUILD
+--- a/hdl/chisel/src/coralnpu/BUILD
++++ b/hdl/chisel/src/coralnpu/BUILD
+@@ -452,6 +452,7 @@
+         # T004 CU exec N1: generated carrier constants (allocator output pinned by the
+         # checked-in known-vector corpus) and the W2 decode/tracker consumers.
+         "scalar/CuExecCarrierParams.scala",
++        "scalar/CuExecSelectorParams.scala",
+         "scalar/CuExecCarriers.scala",
+         "scalar/CuExecEarlyObligations.scala",
+         "scalar/NexusScalarLsu.scala",
+@@ -1168,7 +1169,7 @@
+ 
+ # T004 CU exec N1: the production CU carrier Core. Same frozen cs1_c2 target and RVV+VME
+ # configuration as the native emission, plus --enableCuExecN1: the six nexus.cu.* CSR
+-# carriers decode and the early in-flight obligation observation exist ONLY here. The
++# carriers decode and the early in-flight obligation observation are enabled.
+ # C1/C2/native targets and their parameter headers are unchanged.
+ genrule(
+     name = "nexus_scalar_core_cu_exec_n1_emit_verilog",
+@@ -1177,10 +1178,19 @@
+     tools = [":nexus_scalar_core_emit_binary", "@coralnpu_hw//third_party/llvm-firtool:firtool"],
+ )
+ 
++# T007 multi providers share this emission. N is a backend elaboration constant,
++# not a new scalar target or a selector argument in the guest program.
++genrule(
++    name = "nexus_scalar_core_cu_exec_multi_emit_verilog",
++    outs = ["cu_exec_multi/NexusScalarCoreC2.sv", "cu_exec_multi/VNexusScalarCoreC2_parameters.h"],
++    cmd = "CHISEL_FIRTOOL_PATH=$$(dirname $(execpath @coralnpu_hw//third_party/llvm-firtool:firtool)) $(location :nexus_scalar_core_emit_binary) --target-dir=$(RULEDIR)/cu_exec_multi --target=cs1_c2 --enableRvv=true --enableVme=true --enableCuExecN1=true --enableCuMulti=true",
++    tools = [":nexus_scalar_core_emit_binary", "@coralnpu_hw//third_party/llvm-firtool:firtool"],
++)
++
+ chisel_test(
+     name = "w2_06_cu_exec_carrier_spec",
+     srcs = ["verification/w2/W2_06_cu_exec_carrier_spec.scala"],
+-    deps = [":coralnpu", ":coralnpu_base", ":coralnpu_scalar", ":coralnpu_rvv", "//hdl/chisel/src/common:testing"],
++    deps = [":coralnpu", ":coralnpu_base", ":coralnpu_float", ":coralnpu_scalar", ":coralnpu_rvv", "//hdl/chisel/src/common:testing"],
+ )
+ 
+ chisel_test(
+diff --git a/hdl/chisel/src/coralnpu/Parameters.scala b/hdl/chisel/src/coralnpu/Parameters.scala
+--- a/hdl/chisel/src/coralnpu/Parameters.scala
++++ b/hdl/chisel/src/coralnpu/Parameters.scala
+@@ -20,6 +20,14 @@
+ 
+ import bus.TLULParameters
+ 
++// Parameters is built both standalone and with the scalar base bundles.
++final class CuMultiLayout(p: Parameters) {
++  require(p.enableVme && p.enableRvv && p.contextCount == 2 && p.instructionLanes == 4)
++  require(p.nativeRobTagBits == 64 && p.xlen == 32 && p.programCounterBits == 32)
++  val slots = 4
++  val flags = slots * p.nativeMatrixFlagLanes
++}
++
+ object MemoryRegionType extends ChiselEnum {
+   val IMEM       = Value
+   val DMEM       = Value
+@@ -160,8 +168,11 @@
+   val nativeRobTagBits = 64
+   def nativeFlagLanes: Int = instructionLanes // NUM_RT_UOP in rvv_backend_define.svh
+   def nativeMatrixFlagLanes: Int = 4 // NUM_BLK in rvv_backend_define.svh
++  // Elaboration-only layout, not an Int/Boolean parameter-header field.
++  var cuMulti: Option[CuMultiLayout] = None
++  def matrixFlagPorts: Int = cuMulti.map(_.flags).getOrElse(nativeMatrixFlagLanes)
+   def flagsDeltaPorts: Int =
+-    1 + (if (enableRvv) nativeFlagLanes else 0) + (if (enableVme) nativeMatrixFlagLanes else 0)
++    1 + (if (enableRvv) nativeFlagLanes else 0) + (if (enableVme) matrixFlagPorts else 0)
+   def configDeltaPorts: Int = instructionLanes
+   def retirementBufferIdxWidth: Int = {
+     val activeFloatRegCount = (if (enableFloat) { floatRegCount }
+@@ -228,6 +239,10 @@
+     newP.enableVerification = this.enableVerification
+     newP.rawExposeDebugPorts = this.rawExposeDebugPorts
+     newP.enableRvv = this.enableRvv
++    if (cuMulti.nonEmpty) {
++      newP.enableVme = enableVme
++      newP.cuMulti = cuMulti
++    }
+     newP.enableFloat = this.enableFloat
+     newP.enableZfbfmin = this.enableZfbfmin
+     newP.enableVectorBf16 = this.enableVectorBf16
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -400,6 +400,8 @@
+     // the accepting handshake; a fault verdict is consumed-with-fault through csrFault.
+     // Any other access to one of the six addresses is an illegal carrier (CU_CARRIER_FORM)
+     // and keeps the illegal-instruction fault.
++    val cuPending = p.cuMulti.map(_ => Input(Bool()))
++    val cuIntervene = p.cuMulti.map(_ => Output(Bool()))
+     val cuCarrier = if (cuExecN1) Some(new Bundle {
+       val req      = Output(Valid(new NexusCuCarrier(p)))
+       val ready    = Input(Bool())
+@@ -575,7 +577,12 @@
+     if (i == 0) {
+       true.B
+     } else {
+-      !decodedInsts(0).forceSlot0Only() && !decodedInsts(i).forceSlot0Only()
++      // A matrix parent must reach the head for E1. Nothing can issue behind
++      // it, even a non-vector suffix in its successful dispatch beat.
++      val cuOk = if (p.cuMulti.nonEmpty)
++        !decodedInsts(0).accessesTile() && !decodedInsts(i).accessesTile()
++      else true.B
++      cuOk && !decodedInsts(0).forceSlot0Only() && !decodedInsts(i).forceSlot0Only()
+     }
+   )
+ 
+@@ -823,10 +830,16 @@
+   // ---------------------------------------------------------------------------
+   // Combine above rules. This variable represents which instructions can be
+   // dispatched before in-orderness and back-pressure are considered.
++  val illegalCuHead = io.cuPending.map(CuMatrixParent.illegal(decodedInsts(0), _))
++  io.cuIntervene.foreach { fault =>
++    fault := illegalCuHead.get && io.inst(0).valid && !io.halted && !io.interlock &&
++      !io.branchTaken && !io.retirement_buffer_trap_pending && io.retirement_buffer_nSpace.orR
++  }
+   val canDispatch = (0 until p.instructionLanes).map(i =>
+     !io.halted &&                 // Don't dispatch if halted
+       !io.interlock &&            // Don't dispatch when interlocked
+       io.inst(i).valid &&         // Instruction should be valid to dispatch
++      !illegalCuHead.getOrElse(false.B) &&
+       !jumped(i) &&               // Don't dispatch after a jump
+       !readAfterWrite(i) &&       // Avoid RAW hazards
+       !writeAfterWrite(i) &&      // Avoid WAW hazards
+@@ -854,7 +867,9 @@
+   )
+ 
+   io.undefFault := (0 until p.instructionLanes).map(i =>
+-    if (i == 0) { canDispatch(0) && decodedInsts(0).undef }
++    if (i == 0) {
++      (canDispatch(0) && decodedInsts(0).undef) || io.cuIntervene.getOrElse(false.B)
++    }
+     else { false.B }
+   )
+ 
+@@ -1135,7 +1150,8 @@
+       // T004: a decoded nexus.cu.* address belongs to the CU carrier path in this
+       // variant, never to the architectural CSR unit; a LEGAL carrier is presented on
+       // io.cuCarrier, every other access keeps the illegal-carrier fault.
+-      val cuDecoded = if (cuExecN1) Some(CuExecCarrierDecode(io.inst(0).bits.inst)) else None
++      val cuDecoded = Option.when(cuExecN1)(
++        CuExecCarrierDecode(io.inst(0).bits.inst, p.cuMulti.nonEmpty))
+       val cuHit   = cuDecoded.map(_.isCu).getOrElse(false.B)
+       val cuLegal = cuDecoded.map(_.legal).getOrElse(false.B)
+       val csr_op_valid     = csr_address_valid && !helper.isHelper && !cuHit &&
+@@ -1269,6 +1285,7 @@
+ 
+                                io.inst(0)
+                                  .valid && (invalidVstart || invalidVill || invalidMs || invalidVillVtdiscard || invalidVme) &&
++                               !illegalCuHead.getOrElse(false.B) &&
+                                (0.U < io.retirement_buffer_nSpace) &&
+                                !io.retirement_buffer_trap_pending
+                              } else {
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -259,7 +259,7 @@
+         !cuClear
+       cuStallInst(c) := Mux(presented, cuReq.bits.inst, cuStallInst(c))
+       cuStallPc(c) := Mux(presented, dispatch.io.inst(0).bits.addr, cuStallPc(c))
+-      val headCu = CuExecCarrierDecode(fetch.io.inst(c)(0).bits.inst)
++      val headCu = CuExecCarrierDecode(fetch.io.inst(c)(0).bits.inst, p.cuMulti.nonEmpty)
+       cuHold(c) := cuStalled(c) && headCu.legal &&
+         cuStallInst(c) === fetch.io.inst(c)(0).bits.inst &&
+         cuStallPc(c) === fetch.io.inst(c)(0).bits.addr
+@@ -510,9 +510,11 @@
+     cu.issue.bits.instr := d.req.bits.inst
+     cu.issue.bits.kind := d.req.bits.kind
+     cu.issue.bits.uimm := d.req.bits.uimm
+-    val isImmKind = d.req.bits.kind === CuExecCarrierParams.KIND_ACTION_SUBMIT.U ||
++    val index = d.req.bits.kind === CuExecCarrierParams.KIND_ACTION_SUBMIT.U ||
+       d.req.bits.kind === CuExecCarrierParams.KIND_CHAIN_END.U
+-    cu.issue.bits.rs1Operand := Mux(isImmKind,
++    val isImm = if (p.cuMulti.nonEmpty) index || d.req.bits.kind === CuExecSelectorParams.kind.U
++                else index
++    cu.issue.bits.rs1Operand := Mux(isImm,
+       d.req.bits.uimm.pad(p.xlen), regfile.io.decodeRs1(0))
+     cu.issue.bits.owner := laneOwners(0)
+   }
+@@ -544,7 +546,46 @@
+   scheduler.io.accepted       := io.ctx.ctxAccepted
+   scheduler.io.programReady   := io.ctx.programReady
+   scheduler.io.advanceGen     := safeAdvance
+-  scheduler.io.parked         := parkHold
++  if (p.cuMulti.nonEmpty) {
++    val rvv = io.rvvcore.get
++    val pending = io.ctx.cuPending.get
++    val flight = Module(new CuParentFlight(p))
++    io.ctx.connectCu(rvv)
++    io.ctx.cuSelectPc.get := dispatch.io.inst(0).bits.addr
++    scheduler.io.cuPending.get := pending
++    dispatch.io.cuPending.get := pending(activeCtx)
++    io.ctx.cuIntervene.get := Mux(dispatch.io.cuIntervene.get, scheduler.io.selOH.asUInt, 0.U)
++
++    // The dispatched parent is always lane zero, but its E2 observation is
++    // matched across *all* lanes by the full native key, never live issueCtx.
++    flight.io.dispatch.valid := rvv.inst(0).fire && pending(activeCtx)
++    flight.io.dispatch.bits := rvv.inst(0).bits.rob_tag
++    for (i <- 0 until p.instructionLanes) {
++      val tag = rvv.vmeE2AcceptRobTag.get(i)
++      flight.io.e2(i).bits := tag
++      flight.io.e2(i).valid := rvv.vmeE2AcceptValid.get(i) && rvv.vmeE2AcceptIsTile.get(i) &&
++        rvv.vmeE2AcceptCtx.get(i) === NativeRobIdentity.unpack(p)(tag).ctx_slot
++    }
++    for (c <- 0 until p.contextCount) {
++      val cancel = cancelVec(c) || io.ctx.cuCancel.get(c)
++      flight.io.clear(c) := cancel || safeAdvance(c) || rob_io.perCtxTrapRetired(c) ||
++        redirectWire(c).valid
++      scheduler.io.parked(c) := parkHold(c) || flight.io.hold(c) || io.ctx.cuCancel.get(c)
++    }
++    if (p.enableVerification) {
++      val issued = dispatch.io.inst.map(_.fire)
++      when(dispatch.io.cuIntervene.get) {
++        assert(!issued.reduce(_ || _) && !helperReq.valid && !dispatch.io.cuCarrier.get.req.valid &&
++          !dispatch.io.lsu.map(_.valid).reduce(_ || _) && !rvv.inst.map(_.valid).reduce(_ || _),
++          "T007: an illegal selector/parent pair reached a unit")
++      }
++      when(flight.io.dispatch.valid) {
++        assert(!issued.tail.reduce(_ || _), "T007: a younger lane issued with a parent")
++      }
++    }
++  } else {
++    scheduler.io.parked := parkHold
++  }
+   scheduler.io.cancelled      := cancelVec
+   scheduler.io.halted         := csr.io.perCtxHalted
+   scheduler.io.tileIssueFreeze := io.ctx.tileIssueFreeze
+@@ -655,7 +696,8 @@
+     }
+     for (i <- 0 until p.nativeMatrixFlagLanes) {
+       val f = io.rvvcore.get.matrixFlags.get(i)
+-      io.ctx.cnZvtFlagsValid.get(i)      := f.valid
++      // Multi exports the complete packed group, not a partial second receipt.
++      io.ctx.cnZvtFlagsValid.get(i)      := (if (p.cuMulti.nonEmpty) false.B else f.valid)
+       io.ctx.cnZvtFlagsTag.get(i)        := f.bits.rob_tag.asUInt
+       io.ctx.cnZvtFlagsFflags.get(i)     := f.bits.fflags
+       io.ctx.cnZvtFlagsOwner.get(i)      := f.bits.owner
+@@ -1301,7 +1343,7 @@
+       rob_io.flagsDelta(1 + i) := io.rvvcore.get.nativeFlags(i)
+     }
+     if (p.enableVme) {
+-      for (i <- 0 until p.nativeMatrixFlagLanes) {
++      for (i <- 0 until p.matrixFlagPorts) {
+         rob_io.flagsDelta(1 + p.nativeFlagLanes + i) := io.rvvcore.get.matrixFlags.get(i)
+       }
+     }

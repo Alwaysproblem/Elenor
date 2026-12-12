@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -15,7 +16,7 @@ import rvv_kernel_build as rvv
 import scalar_kernel_build as scalar
 import vme_kernel_build as vme
 import yaml
-from cu_carriers import allocate
+from cu_carriers import OPERATION_CSR, CarrierError, allocate, operation_address
 from package_build_state import STATES, BuildError
 
 from pipeline_validator.compiled_program import serialize_compiled_program
@@ -25,8 +26,8 @@ from pipeline_validator.execution_ir import ExecTileGroupTask, GlobalBinding
 from pipeline_validator.package import PackageError, encode, load_file, seal
 from pipeline_validator.package.binding_ir import H, _fields, canonical, slot_program_id_map
 from pipeline_validator.package.cu_frame import check_cu_launch, derive_cu_frame, target_fingerprint
-from pipeline_validator.package.cu_policy_contract import validate_setup_policy
-from pipeline_validator.package.cu_progress import audit_cu_progress, report_digest
+from pipeline_validator.package.cu_policy_contract import SCHEMA, validate_setup_policy
+from pipeline_validator.package.cu_progress import OPERATION_SCHEMA, audit_cu_progress, report_digest
 from pipeline_validator.package.slot_freeze import freeze_digest, verify_slot_freeze
 from pipeline_validator.workload_ir import parse_workload_ir
 
@@ -35,6 +36,37 @@ LIB = H / "kernels/library"
 
 def _write(path: Path, obj: Any) -> None:
   path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+
+
+def _linked_operations(text: bytes, address: int, operations: Any) -> list[dict]:
+  """Seal each authored row's smallest half-open span of actual adjacent parent sites.
+
+  Selectors, not PC order or a kernel-specific symbol map, identify the permissions.
+  The separate progress replay checks the parent and every dynamic use of each row.
+  """
+  if not isinstance(operations, list) or not 1 <= len(operations) <= 32:
+    raise PackageError("CU_TABLE_EXTENT", "operations")
+  linked = []
+  for i, row in enumerate(operations):
+    _fields(row, ["chain", "step", "mode", "operand_group"], f"operations[{i}]")
+    linked.append({**row, "pc_begin": len(text), "pc_end": 0})
+  if len(text) % 4:
+    raise PackageError("CU_ENTRY", "ELF.text", "unaligned CU image")
+  selector = address << 20 | 5 << 12 | 0x73
+  for i, (word,) in enumerate(struct.iter_unpack("<I", text)):
+    if word & 0xFFF07FFF != selector:
+      continue
+    index = (word >> 15) & 31
+    if index >= len(linked):
+      raise PackageError("CU_SELECT_ROW", f"ELF.text+{4 * i:#x}")
+    parent = (i + 1) * 4
+    permission = linked[index]
+    permission["pc_begin"] = min(permission["pc_begin"], parent)
+    permission["pc_end"] = parent + 4
+  for i, row in enumerate(linked):
+    if not row["pc_end"]:
+      raise PackageError("CU_OPERATION_UNUSED", f"operations[{i}]")
+  return linked
 
 
 def build(binding: dict, config: dict, out: Path) -> dict:
@@ -117,17 +149,23 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         )
         limits.append({"name": g.name, "byte_length": g.size_bytes, "access": access})
         views.append({k: x for k, x in v.items() if k != "external"})
-    _fields(authored["setup_policy"], ["task_pairs", "actions", "events"], "$.manifest_kernel.setup_policy")
+    setup = authored["setup_policy"]
+    operation = isinstance(setup, dict) and setup.get("schema") == OPERATION_SCHEMA
+    required = ["task_pairs", "actions", "events"]
+    if operation:
+      required.extend(("schema", "operations"))
+    _fields(setup, required, "$.manifest_kernel.setup_policy")
     policy = {
-      **authored["setup_policy"],
-      "schema": "cn_cu_setup_policy/v1",
+      "schema": SCHEMA,
+      **setup,
       "target_sha256": target_hash,
       "frame_bytes": frame["reserved_bytes"],
       "bindings": limits,
     }
-    validate_setup_policy(
-      policy, target=config, expected_sha256=hashlib.sha256(canonical(policy)).hexdigest()
-    )
+    if not operation:
+      validate_setup_policy(
+        policy, target=config, expected_sha256=hashlib.sha256(canonical(policy)).hexdigest()
+      )
     ni = len(authored["ins"])
     entry = {
       **authored,
@@ -136,7 +174,8 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       "setup_policy": policy,
       "frame_envelope": frame,
     }
-    check_cu_launch(entry, task)
+    if not operation:
+      check_cu_launch(entry, task)
     field_pin = {
       "schema_version": prog.schema_version,
       "compiler_abi": prog.compiler_abi,
@@ -150,8 +189,12 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       stage.mkdir()
       images = {}
       reports = {}
+      policies = {}
       rows = []
       csrs, _ = allocate()
+      selector = operation_address() if operation else None
+      if selector is not None:
+        csrs.append({"name": OPERATION_CSR, "address": selector})
       csr_text = "".join(
         f"#define CN_CSR_{r['name'].upper().replace('.', '_')} {r['address']}\n"
         for r in csrs
@@ -190,7 +233,15 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         for inc in includes:
           shutil.copyfile(inc, work / inc.name)
         elf, text = rvv.link_slot_text(source, work, slot, authored["kernel_id"], tool)
-        rep = audit_cu_progress(text, entry_offset=0, policy=policy, frame_envelope=frame)
+        linked = policy
+        if selector is not None:
+          linked = {**policy, "operations": _linked_operations(text, selector, setup["operations"])}
+        rep = audit_cu_progress(
+          text, entry_offset=0, policy=linked, frame_envelope=frame, target=config
+        )
+        if operation:
+          check_cu_launch({**entry, "setup_policy": linked}, task)
+        policies[label] = linked
         reports[label] = rep
         images[label] = elf
         (dest / "image.elf").write_bytes(elf)
@@ -242,6 +293,7 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         link = {k: v for k, v in row.items() if k != "name"} | {"slot": label, "freeze_sha256": pin}
         k = {
           **entry,
+          "setup_policy": policies[label],
           "linked_slot": link,
           "cu_progress": {"version": rep["version"], "sha256": report_digest(rep)},
         }
@@ -338,7 +390,7 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       return report
   except PackageError as exc:
     raise BuildError(state, exc.code, str(exc)) from exc
-  except mk.MeasureError as exc:
+  except (mk.MeasureError, CarrierError) as exc:
     raise BuildError(state, exc.code, exc.detail) from exc
   except OSError as exc:
     raise BuildError(state, "CU_BUILD_IO", str(exc)) from exc

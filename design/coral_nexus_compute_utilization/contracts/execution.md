@@ -12,7 +12,7 @@
 
 **对实现的约束**：逻辑 phase 内多个输出有独立链/终态，不用一份 `current_region[ctx]` 解释所有返回。复用同一 execute slot 的 C0/C1 时采用不同 bank 和 chain generation；C2 的输入组可以先装，不必先占第三份 AM。MAC 读改写当前 bank，读出端只取 FINAL 已提交的旧 bank。分开 input fill、compute 和 drain 的握手与有界队列；同一物理端口无法同时执行的操作必须仲裁。每个已受理且不可撤销的结果计入保留额度，`occupied + reserved ≤ capacity`；到达是 reserved→occupied，不是释放。writeback/flags/终态多源同时到达时保留全部身份或背压，不能 last-writer-wins。
 
-**接线不能止于 allocator。** [当前顶层](../../../hardware/coral_nexus/rtl/top/vme_native_engine.sv#L419-L451)未消费 `e1_grant_inst_o`/`wake_inst_o`，且[提交适配](../../../hardware/coral_nexus/rtl/top/vme_native_engine.sv#L538-L547)只填 completion lane 0。新路径须把映射锁入旧操作的 tag，一直带到返回、flags、取消和 trace。保证同拍多个实例的返回可同时入账，或使用有界缓冲和可靠仲裁；不能仅扩大 `INSTANCES`。旧[策略生成](../../../pipeline_validator/package/vme_policy.py#L394-L401)默认以 chain ID 选择 mt 位，不是独立 AM 分配算法。首版可复用当前形状下两组物理不重叠且对齐的 mt，必须再提供并发读出端口及握手；不得默认 `mt0`、`mt1` 就是两个独立 FP32 块。
+**接线不能止于 allocator。** 旧 `cs1_c2` 的区域路径是单实例，不能凭修改 `INSTANCES` 把它解释成多路。[T007](../guides/T007.md) 的 CU 多实例路径按 E2 接受的选择和完整父 tag 跟踪到实际实例、回包、flags 和观测；同拍返回先在各自实例落队。END 之前排空较早的向量写，最后一条链的终态在 W6 可靠存储、该 owner 的 VME 义务结清即释放，不等待后续标量或 RVV 后处理。互相独立的执行实例仍不能证明同一实例内有两份 AM。旧[策略生成](../../../pipeline_validator/package/vme_policy.py#L394-L401)默认以 chain ID 选择 mt 位，不是独立 AM 分配算法；即使复用两组物理不重叠且对齐的 mt，也须提供并发读出端口及握手，不得默认 `mt0`、`mt1` 就是两个独立 FP32 块。
 
 **发射顺序例**：先提交使输入 A0/B0 ready 的 move，再 WAIT；为 C0 提交 drain 与它必需的生产者后才等 C0 完成。同时在同实例上的另一 bank 可为 C1 执行 MAC；C2 的下一组输入走独立 preload。在这个例子中，先 WAIT C0 完成、后才提交 C0 必需的 END 不合法。队列绕开无关 head 不得违反本程序 PC 顺序——使已提交的不同路径独立前进，而不是替 UCE 发未来指令。
 

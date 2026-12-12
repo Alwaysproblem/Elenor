@@ -1,0 +1,184 @@
+"""Reconcile the CU oneTile schedule with real W1 reservations and terminal messages."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
+
+from .abi import VmeTaskResult
+from .admission import AdmissionTicket
+from .cu_abi import CuSetupIdentity
+from .cu_execution import CuProgram
+from .cu_schedule import global_name
+from .run import CosimInputError
+from .tile_port import TaskKey
+
+
+def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:
+  """No expected output is seeded. Names come from the authenticated policy, not the plan."""
+  policy = kernel["setup_policy"]
+  inputs = {}
+  for ctx, case in cases.items():
+    for access, data in (("r", case.inputs), ("w", case.outputs)):
+      sizes = {v["name"]: v["byte_length"] for v in policy["bindings"] if v["access"] == access}
+      if {k: len(v) for k, v in data.items()} != sizes:
+        raise CosimInputError(f"ctx{ctx}: oracle globals differ from sealed views")
+      for key, size in sizes.items():
+        name = global_name(ctx, key) if program.scheduled_bindings is not None else key
+        binding = program.bindings[name]
+        if binding.permissions != access or binding.size_bytes != size:
+          raise CosimInputError(f"ctx{ctx}: incompatible launch binding {key}")
+        if access == "r":
+          inputs[name] = data[key]
+  if program.scheduled_bindings is not None:
+    demand = program.target["capabilities"]["task_limit"]
+    phases = [a["instances"] for a in policy["actions"] if a["kind"] == "phase"]
+    if policy["task_pairs"] != demand or demand not in phases:
+      raise CosimInputError("CU schedule does not exercise its sealed per-Task phase demand")
+    for case in cases.values():
+      work = case.chain_pairs
+      if len(work) != demand or min(work) <= 0 or sum(work) != case.pairs:
+        raise CosimInputError("oracle work differs from the scheduled logical chains")
+      flags = tuple(zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True))
+      if len(flags) != demand or len(set(flags)) != demand:
+        raise CosimInputError("oracle flags cannot distinguish the logical chains")
+    if len(cases) == 2:
+      a, b = cases.values()
+      if (
+        a.inputs == b.inputs
+        or a.outputs == b.outputs
+        or (a.vme_flags, a.rvv_flags) == (b.vme_flags, b.rvv_flags)
+      ):
+        raise CosimInputError("non-discriminating dual Task oracle")
+  return inputs
+
+
+def check_reservation(
+  live: dict | None, owner: dict, setup: CuSetupIdentity, target: dict, pairs: int, txn_id: int
+) -> None:
+  if live is None:
+    fail("accepted Task without a W1 capacity reservation")
+  caps = target["capabilities"]
+  am = caps["am_banks_and_bytes_per_instance"]
+  events = caps["action_and_event_budgets"]
+  banks = am["banks"] * pairs
+  holders = live["holders"]
+  matching = [h for h in holders if h["owner"] == owner]
+  if (
+    len(matching) != 1
+    or matching[0]["txn_id"] != txn_id
+    or matching[0]["program_id"] != setup.program_id
+    or matching[0]["version"] != setup.program_version
+    or matching[0]["package_hash"] != setup.package_hash.hex()
+    or matching[0]["program_epoch"] != setup.program_epoch
+    or matching[0]["pairs"] != pairs
+    or matching[0]["am_payload_bytes"] != banks * am["payload_bytes_per_bank"]
+    or matching[0]["terminal_records"] != banks + sum(events["moves_per_context"].values()) + 2
+    or live["target_sha256"] != target["capabilities_sha256"]
+    or live["pair_capacity"] != caps["physical_instance_count"]
+    or live["task_limit"] != caps["task_limit"]
+    or live["terminal_capacity"] != events["terminal_capacity"]
+    or live["used_pairs"] != sum(h["pairs"] for h in holders)
+    or live["used_terminals"] != sum(h["terminal_records"] for h in holders)
+    or live["used_pairs"] > live["pair_capacity"]
+    or live["used_terminals"] > live["terminal_capacity"]
+  ):
+    fail("W1 capacity charge differs from admitted owner or sealed policy")
+
+
+def private_storage(ticket: AdmissionTicket, used: set[str]) -> list[dict]:
+  """binding_id is local to one Task. Compare real pinned L2 backing identities instead."""
+  storage = []
+  for desc in ticket.bind_descs or ():
+    handle = ticket.memory_bindings[desc["binding_id"]]
+    if (
+      not handle.backing_id
+      or handle.backing_id in used
+      or handle.generation != desc["binding_generation"]
+      or handle.size_bytes != desc["binding_bytes"]
+    ):
+      fail("aliased or stale private CU storage")
+    used.add(handle.backing_id)
+    storage.append(
+      {
+        "binding_id": desc["binding_id"],
+        "ctx_slot": ticket.ctx_slot,
+        "ctx_generation": ticket.ctx_generation,
+        "allocation_id": handle.allocation_id,
+        "backing_id": handle.backing_id,
+        "generation": handle.generation,
+      }
+    )
+  if not storage or len(storage) != len(ticket.route.binding.actuals):
+    fail("missing private CU storage")
+  return storage
+
+
+def check_task_events(events: list[dict], admissions: dict[tuple[int, int], dict]) -> None:
+  """Require the actual T2G phase and retirement frames, not a host-synthesized DONE."""
+  owners = {TaskKey(**record["owner"]["task_key"]): slot for slot, record in admissions.items()}
+  if len(owners) != len(admissions):
+    fail("Task key reused across Contexts")
+  order = ("input_released", "output_ready", "RETIRE_READY", "TASK_COMPLETION")
+  positions = dict.fromkeys(owners, 0)
+  previous = 0
+  for event in events:
+    fields = event["fields"]
+    cycle = event["cycle"]
+    if type(cycle) is not int or cycle < previous:
+      fail("out-of-order firmware cycle")
+    previous = cycle
+    key = TaskKey(**{field: fields[field] for field in TaskKey.__dataclass_fields__})
+    name = event["type"]
+    if name == "PHASE_SIGNAL":
+      name = fields["direction"]
+    if key not in positions or name not in order or order.index(name) < positions[key]:
+      fail("duplicate or unowned Task event")
+    if name != order[positions[key]] or (event["type"] == "PHASE_SIGNAL") != (positions[key] < 2):
+      fail("out-of-order Task event")
+    if name == "RETIRE_READY" and owners[key] != (fields["ctx_slot"], fields["ctx_generation"]):
+      fail("RETIRE_READY from wrong Context")
+    if name == "TASK_COMPLETION" and (
+      fields["status"] != "DONE"
+      or type(fields.get("first_fault_ref")) is not int
+      or fields["first_fault_ref"] != 0
+    ):
+      fail("unsuccessful Task completion")
+    positions[key] += 1
+  if any(position != len(order) for position in positions.values()):
+    fail("incomplete firmware phase or retirement transcript")
+
+
+def task_flags(
+  results: list[VmeTaskResult], admissions: dict[tuple[int, int], dict], setup: CuSetupIdentity
+) -> list[dict]:
+  """Use the entire identity; Context, PC, op_seq or arrival order alone is not an owner."""
+  flags = []
+  remaining = set(admissions)
+  for result in results:
+    owner = (result.ctx_slot, result.ctx_generation)
+    if result.task_key is None or not result.flags_valid or not result.vme_valid:
+      raise CaptureError("INCOMPLETE", "missing terminal snapshot")
+    if (
+      owner not in remaining
+      or result.task_key.to_wire_fields() != admissions[owner]["owner"]["task_key"]
+      or result.program_id != setup.program_id
+      or result.program_version != setup.program_version
+      or result.package_hash != setup.package_hash
+      or result.program_epoch != setup.program_epoch
+      or result.slot_address != setup.slot_address
+    ):
+      fail("terminal ownership or multiplicity mismatch")
+    remaining.remove(owner)
+    flags.append(
+      {
+        "ctx_slot": result.ctx_slot,
+        "ctx_generation": result.ctx_generation,
+        "vme": result.vme_flags,
+        "rvv": result.rvv_flags,
+      }
+    )
+  if remaining:
+    raise CaptureError("INCOMPLETE", "missing terminal snapshot")
+  return flags

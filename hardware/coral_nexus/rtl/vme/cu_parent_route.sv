@@ -1,0 +1,114 @@
+// One Context, up to two logical slots. The selector holds capabilities, not a second
+// lease. The frontend registers accepted instructions in place, so the next-cycle
+// mode check can use the receipt of that exact lane even if another slot is selected.
+`timescale 1ns/1ps
+module cu_parent_route import vme_policy_pkg::*; #(
+  parameter int INSTANCES=2, LANES=4
+)(
+  input logic clk, rst_n, live_i, cancel_i, redirect_i, release_i,
+  input logic [63:0] epoch_i, phase_i, text_base_i,
+  input logic [15:0] generation_i,
+  input logic [1:0] open_i, closing_i, bank_i,
+  input logic [1:0][INSTANCES-1:0] routes_i,
+  input logic [1:0][5:0] ordinal_i,
+  input logic [1:0][31:0] transaction_i,
+  input logic select_i, authorized_i,
+  input logic [4:0] row_i,
+  input logic [8:0][63:0] operation_i,
+  input logic [31:0] select_pc_i, select_seq_i,
+  output logic select_ready_o, select_error_o, armed_o,
+  output logic [4:0] row_o, output logic group_o,
+  output logic [3:0] route_o,
+  input logic [LANES-1:0] accept_i,
+  input logic [LANES-1:0][3:0] step_i,
+  input logic [LANES-1:0][63:0] tag_i,
+  input logic [LANES-1:0][31:0] pc_i,
+  input logic [LANES-1:0] settle_i, settle_fire_i,
+  input logic [LANES-1:0][63:0] settle_tag_i,
+  input logic [LANES-1:0][31:0] mtype_i, vtype_i, drain_i,
+  input logic [LANES-1:0][3:0] mt_i,
+  output logic [LANES-1:0] reject_o,
+  output logic [1:0] drained_o, output logic fault_o
+);
+  typedef struct packed {
+    logic slot, bank;
+    logic [3:0] route, step;
+    logic [31:0] transaction, pc, seq, mtype, vtype;
+    logic [63:0] phase_id, epoch;
+    logic [15:0] generation;
+  } selection_t;
+  selection_t sel;
+  logic [1:0] match_slot, seeded, accumulated;
+  logic [1:0][3:0] tile;
+  logic [1:0][15:0] drained;
+  for(genvar s=0;s<2;s++) begin : g_slot
+    assign match_slot[s]=|routes_i[s] && !closing_i[s] && 64'(ordinal_i[s])==operation_i[0];
+    assign drained_o[s]=&drained[s];
+  end
+  wire slot=match_slot[1];
+  wire [63:0] parent_pc=64'(select_pc_i)+4;
+  wire [63:0] offset=parent_pc-text_base_i;
+  wire [2:0] kind={operation_i[3][0],operation_i[2][0],operation_i[1][0]};
+  wire [3:0] step=kind[0] ? VME_OP_TILE_SEED : (kind[1] ? VME_OP_TILE_MAC : VME_OP_TILE_DRAIN_MV);
+  wire order_ok=kind[0] ? !seeded[slot] : (kind[1] ? seeded[slot] && !(|drained[slot]) :
+                                              accumulated[slot] && !drained_o[slot]);
+  wire legal=authorized_i && live_i && !cancel_i && !redirect_i && !armed_o && $onehot(match_slot) &&
+             $onehot(kind) && select_pc_i[1:0]==0 && !parent_pc[32] && !(&select_seq_i) &&
+             parent_pc>=text_base_i && offset>=operation_i[4] && offset<operation_i[5];
+  // A selector immediately behind a parent can observe its settled chain state
+  // on the following cycle. Never treat this structural stall as a new grant.
+  logic [LANES-1:0] receipt;
+  logic [LANES-1:0][63:0] accepted_tag;
+  assign select_ready_o=!(|receipt);
+  assign select_error_o=select_i && select_ready_o && (!legal || !order_ok);
+  wire bound=live_i && !closing_i[sel.slot] && !cancel_i && !redirect_i && !release_i &&
+             sel.phase_id==phase_i && sel.epoch==epoch_i && sel.generation==generation_i &&
+             sel.transaction==transaction_i[sel.slot] && sel.bank==bank_i[sel.slot] &&
+             sel.route==4'(routes_i[sel.slot]);
+  logic consume, reject;
+  cu_route_gate gate(.mask_i(sel.route),.armed_i(armed_o),.bound_i(bound),.accept_i(|accept_i),
+    .route_o,.consume_o(consume),.reject_o(reject));
+  logic [LANES-1:0] matched;
+  for(genvar i=0;i<LANES;i++) begin : g_lane
+    assign matched[i]=consume && $onehot(accept_i) && accept_i[i] && sel.generation==tag_i[i][60:45] &&
+        sel.seq==tag_i[i][44:13] && sel.pc==pc_i[i] && sel.step==step_i[i];
+    // RvvFrontEnd exposes the actual architectural rs1 at settlement, not E1.
+    // The TSS high tile field is checked separately from the low row index.
+    wire bad_row=sel.step==VME_OP_TILE_DRAIN_MV &&
+        ((drain_i[i] & 32'h87ff_fff0)!=0 || drained[sel.slot][drain_i[i][3:0]]);
+    assign reject_o[i]=settle_i[i] && (!receipt[i] || settle_tag_i[i]!=accepted_tag[i] ||
+        sel.mtype!=mtype_i[i] || sel.vtype!=vtype_i[i] || mt_i[i][1:0]!=0 ||
+        (sel.step!=VME_OP_TILE_SEED && mt_i[i]!=tile[sel.slot]) || bad_row);
+  end
+  always_ff @(posedge clk) begin
+    if(!rst_n || release_i) begin
+      armed_o<=0;receipt<='0;seeded<=0;accumulated<=0;drained<='0;tile<='0;
+      row_o<=0;group_o<=0;sel<='0;accepted_tag<='0;fault_o<=0;
+    end else begin
+      receipt<=matched;
+      fault_o<=reject || (consume && !(|matched));
+      if(!live_i || cancel_i || redirect_i || consume) armed_o<=0;
+      else if(select_i && select_ready_o && !select_error_o) begin
+        armed_o<=1;row_o<=row_i;group_o<=operation_i[8][0];
+        sel<='{slot:slot,bank:bank_i[slot],route:4'(routes_i[slot]),step:step,
+               transaction:transaction_i[slot],pc:parent_pc[31:0],seq:select_seq_i+1'b1,
+               mtype:operation_i[6][31:0],vtype:operation_i[7][31:0],
+               phase_id:phase_i,epoch:epoch_i,generation:generation_i};
+      end
+      for(int s=0;s<2;s++) if(open_i[s]) begin
+        seeded[s]<=0;accumulated[s]<=0;drained[s]<=0;
+      end
+      for(int i=0;i<LANES;i++) begin
+        if(matched[i]) accepted_tag[i]<=tag_i[i];
+        if(receipt[i] && settle_i[i] && settle_fire_i[i] && !reject_o[i]) begin
+          case(sel.step)
+            VME_OP_TILE_SEED: begin seeded[sel.slot]<=1;tile[sel.slot]<=mt_i[i];end
+            VME_OP_TILE_MAC: accumulated[sel.slot]<=1;
+            VME_OP_TILE_DRAIN_MV: drained[sel.slot][drain_i[i][3:0]]<=1;
+            default: fault_o<=1;
+          endcase
+        end
+      end
+    end
+  end
+endmodule

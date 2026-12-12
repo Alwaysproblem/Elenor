@@ -25,6 +25,8 @@ exports_files([
     "cu_exec_n1_candidate.h",
     "cu_exec_n1_table.h",
     "cu_exec_n1_store.h",
+    "cu_exec_multi_table.h",
+    "cu_exec_multi_store.h",
     "cu_provider_caps_c2.json",
 ])
 
@@ -89,6 +91,43 @@ genrule(
           "$(location //nexus:protocol/cu_c2_n1.yaml) $@",
     tools = ["cn_cu_exec_n1_table_gen.py"],
 )
+
+# Generate a distinct execution identity AND a matching staging-only v1
+# identity. The legacy transport's fixed one-instance digest is never reused.
+[
+    genrule(
+        name = "cn_cu_exec_n%d_table_gen" % n,
+        srcs = [
+            "//nexus:protocol/cu_exec_multi.json",
+            "//nexus:protocol/CU_PROTOCOL_FREEZE.v3.json",
+            "//nexus:protocol/cu_c2_n%d.yaml" % n,
+            "//nexus:protocol/cu_operation_v2.yaml",
+            "//nexus:protocol/w3_vme_mode_tables_v1.json",
+            "//nexus:protocol/cu_setup_v1.json",
+            "//nexus:protocol/cn_layout.json",
+            "cu_provider_caps_c2.json",
+        ],
+        outs = [
+            "cu_exec_n%d/cn_cu_exec_multi_table.h" % n,
+            "cu_exec_n%d/cn_cu_multi_transport.h" % n,
+            "cu_exec_n%d/transport.json" % n,
+        ],
+        cmd = ("out=$(RULEDIR)/cu_exec_n%d; " % n +
+               "python3 $(location cn_cu_exec_multi_table_gen.py) %d " % n +
+               "$(location //nexus:protocol/cu_exec_multi.json) " +
+               "$(location //nexus:protocol/CU_PROTOCOL_FREEZE.v3.json) " +
+               "$(location //nexus:protocol/cu_c2_n%d.yaml) " % n +
+               "$(location //nexus:protocol/cu_operation_v2.yaml) " +
+               "$(location //nexus:protocol/w3_vme_mode_tables_v1.json) " +
+               "$(location cu_provider_caps_c2.json) " +
+               "$$out/cn_cu_exec_multi_table.h $$out/transport.json && " +
+               "python3 $(location cn_cu_table_gen.py) " +
+               "$(location //nexus:protocol/cu_setup_v1.json) $$out/transport.json " +
+               "$(location //nexus:protocol/cn_layout.json) $$out/cn_cu_multi_transport.h"),
+        tools = ["cn_cu_exec_multi_table_gen.py", "cn_cu_table_gen.py"],
+    )
+    for n in [2, 3]
+]
 
 # c++17 is not a preference but a hard requirement: @verilator//:libverilator
 # propagates its VM_SC define into this compilation, and the accellera_systemc
@@ -234,7 +273,7 @@ cc_binary(
 )
 
 # ---- CN_CU_EXEC_N1: the dedicated N=1 execution provider (T004) -----------
-# The ONLY library exporting bp_cu_exec_caps/bind/attach/drive_v1. It links
+# Host record layouts are shared across the execution-only builds. N1 links
 # the cu_exec_n1 oneTile model (same top file, +define+CN_CU_EXEC_N1 adds the
 # exec session/table/final-key ports) and compiles cn_abi.cc with the exec
 # extension plus the VME carriers and the v1 receiver (whose mutators refuse
@@ -290,4 +329,78 @@ cc_binary(
     name = "libcn_cosim_cu_exec_n1.so",
     linkshared = True,
     deps = [":cn_abi_cu_exec_n1"],
+)
+
+_CU_MULTI_HEADERS = [
+    "cn_abi.h",
+    "cn_cu.h",
+    "cn_sha256.h",
+    "cn_vme.h",
+    "cn041_probe.inc",
+    "cn_cu_probe.inc",
+    "cu_exec_n1_provider.inc",
+    "cu_exec_n1_candidate.h",
+    "cu_exec_n1_table.h",
+    "cu_exec_n1_store.h",
+    "cu_exec_multi_table.h",
+    "cu_exec_multi_store.h",
+    ":cn_slot_table_gen",
+    ":cn_messages_copy",
+]
+
+_CU_MULTI_COPTS = [
+    "-DCN_TILE_SCALAR_TOP",
+    "-DCN_VME_NATIVE",
+    "-DCN_CU_NATIVE",
+    "-DCN_CU_EXEC_N1",
+    "-DCN_CU_MULTI",
+    "-DCN_CU_CONTEXT_COUNT=2u",
+    "-DCN_CU_PROG_SLOTS=2u",
+    "-DCN_CU_NUMERIC_PROFILE_ID=\\\"w3_bf16_fp32_rod_v1\\\"",
+]
+
+cc_library(
+    name = "cn_abi_cu_exec_n2",
+    srcs = ["cn_abi.cc"],
+    hdrs = _CU_MULTI_HEADERS + [
+        "cu_exec_n2/cn_cu_exec_multi_table.h",
+        "cu_exec_n2/cn_cu_multi_transport.h",
+    ],
+    copts = _CABI_COPTS + _CU_MULTI_COPTS + ["-DCN_CU_INSTANCES=2", "-DCN_CU_VME_INSTANCES=2u"],
+    includes = [".", "cu_exec_n2"],
+    alwayslink = True,
+    deps = [
+        ":cu_exec_bind_check",
+        "//nexus:coral_tile_scalar_top_cu_exec_n2",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_cu_exec_n2.so",
+    linkshared = True,
+    deps = [":cn_abi_cu_exec_n2"],
+)
+
+cc_library(
+    name = "cn_abi_cu_exec_n3",
+    srcs = ["cn_abi.cc"],
+    hdrs = _CU_MULTI_HEADERS + [
+        "cu_exec_n3/cn_cu_exec_multi_table.h",
+        "cu_exec_n3/cn_cu_multi_transport.h",
+    ],
+    copts = _CABI_COPTS + _CU_MULTI_COPTS + ["-DCN_CU_INSTANCES=3", "-DCN_CU_VME_INSTANCES=3u"],
+    includes = [".", "cu_exec_n3"],
+    alwayslink = True,
+    deps = [
+        ":cu_exec_bind_check",
+        "//nexus:coral_tile_scalar_top_cu_exec_n3",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_cu_exec_n3.so",
+    linkshared = True,
+    deps = [":cn_abi_cu_exec_n3"],
 )

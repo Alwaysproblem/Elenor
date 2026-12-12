@@ -1,0 +1,102 @@
+"""T007 production chain issue, E2 routing and simultaneous physical settlement."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+W3 = Path(__file__).resolve().parent
+H = W3.parents[2]
+sys.path.insert(0, str(W3.parent / "w4"))
+from w4_rtl_harness import Bench, Slice, check_verdicts, run_slice  # noqa: E402
+
+KILLS = {
+  "t007-current-slot.patch": "mapped destination",
+  "t007-early-consume.patch": "stall retained",
+  "t007-table-epoch.patch": "epoch changed",
+  "t007-wrong-instance.patch": "foreign instance",
+  "t007-old-tag.patch": "stale generation",
+  "t007-single-return.patch": "simultaneous return",
+  "t007-global-busy.patch": "unrelated busy",
+  "t007-last-flag.patch": "flag fold",
+  "t007-tail-hold.patch": "postprocessing held grant",
+  "t007-premature-end.patch": "older store",
+}
+SOURCES = (
+  "memory/c029_params_pkg.sv",
+  "w6/c033_event_pkg.sv",
+  "memory/c032_mfe_pkg.sv",
+  "w1/c040_endpoint_pkg.sv",
+  "scalar/c038_scalar_pkg.sv",
+  "scalar/cu_move_span.sv",
+  "scalar/cu_move_submit.sv",
+  "top/helper_mfe_order.sv",
+  "top/cu_move_ledger.sv",
+  "vme/vme_region_lease.sv",
+  "vme/vme_policy_store.sv",
+  "vme/vme_phase_select.sv",
+  "vme/vme_phase_group.sv",
+  "vme/cu_route_gate.sv",
+  "vme/cu_parent_route.sv",
+  "vme/vme_settle_tracker.sv",
+  "vme/vme_flags_window.sv",
+  "top/cu_tile_issue.sv",
+  "vme/unit/tb_cu_inst.sv",
+)
+
+
+def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
+  corpus = H / "protocol/cu_operation_known_vectors_v2.json"
+  address = json.loads(corpus.read_bytes())["address"]
+  bench = Bench(
+    "tb_cu_inst",
+    SOURCES,
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "+define+CN_CU_MULTI",
+      "+define+CN_CU_INSTANCES=3",
+      f"+define+CN_SELECT_ADDRESS={address}",
+      "-I/work/coralnpu/nexus/protocol",
+      "-I/work/coralnpu/nexus/scalar",
+      "/out/return_mux.sv",
+      "-MAKEFLAGS",
+      "OPT_FAST=-O0 OPT_SLOW=-O0",
+    ),
+  )
+  spec = Slice(
+    "t007-routes",
+    (bench,),
+    tuple(KILLS),
+    bench,
+    min_mutants=len(KILLS),
+    rtl_dir=H / "rtl",
+    mutants_dir=W3 / "mutants",
+    # Compile the actual patched module, not a second arbitration model.
+    post_toolchain_steps=(
+      "sed -n '/^module cn_cu_return_mux /,/^endmodule/p' "
+      "hdl/verilog/rvv/design/rvv_backend.sv > /out/return_mux.sv",
+      "test -s /out/return_mux.sv",
+    ),
+    host_sources=(
+      Path(__file__),
+      corpus,
+      H / "protocol/generated/cu_exec_carriers.svh",
+      H / "patches/w3/0601-cu-zvt-pool.patch",
+    ),
+    assert_markers=("T007_ASSERT",),
+  )
+  evidence = run_slice(spec, tmp_path_factory)
+  check_verdicts(evidence, pass_marker="T007_PASS")
+  root = evidence["path"]
+  matrix = {}
+  for case in evidence["negative"]:
+    label, patch = case["label"], case["patch"]
+    marker = f"T007_ASSERT {KILLS[patch]} "
+    log = (root / f"{label}.log").read_text()
+    lines = [s for s in log.splitlines() if ("%Error:" in s or "%Fatal:" in s) and marker in s]
+    assert lines, f"{patch}: {marker} not exercised: {log[-2000:]}"
+    matrix[patch] = {"label": label, "assertion": lines[0]}
+  (root / "routes.json").write_text(json.dumps(matrix, indent=2, sort_keys=True) + "\n")

@@ -3,7 +3,7 @@
 // Cold reset is legal only with a quiescent MFE/link; never use it for a Task cancellation.
 `timescale 1ns/1ps
 module cu_move_ledger import c033_event_pkg::*; #(
-  parameter int CONTEXTS=2, parameter int EVENTS=32
+  parameter int CONTEXTS=2, parameter int EVENTS=32, parameter int INSTANCES=1
 )(
   // Non-MFE actions reserve the same reliable terminal resource at their physical grant/open.
   input logic submit_move_i, input logic [31:0] dependencies_i,
@@ -86,8 +86,9 @@ module cu_move_ledger import c033_event_pkg::*; #(
     submit_fault_o=rst_n && submit_valid_i && (submit_owner_i.ctx.ctx_slot>=64'(CONTEXTS) ||
           32'(submit_event_i)>=EVENTS || state[sr]!=EMPTY || exhausted);
     reserve_request=rst_n && submit_valid_i && !submit_fault_o && !dir_busy && order_ok_i;
-    // Two Task terminals are reserved by W1; 2*N+8-2 remaining records on N1.
-    if(claims>=8 || (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;
+    // Do not lend the Task terminal reserved for each Context to an action.
+    if(claims>=2*INSTANCES+3*CONTEXTS ||
+       (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;
     reserve_request_o=reserve_request;
     desc_valid_o=reserve_request && reserve_ready_i;
     accept_o=desc_valid_o && mfe_ready_i;

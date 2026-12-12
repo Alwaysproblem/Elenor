@@ -1,0 +1,217 @@
+"""CU multi schedules: real compiler/Loader, private windows and owner-qualified closure."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import yaml
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from pipeline_validator.compiler import compile_program
+from pipeline_validator.config import HardwareConfig, SimConfig
+from pipeline_validator.cosim.abi import VmeTaskResult
+from pipeline_validator.cosim.cu_abi import CuSetupIdentity
+from pipeline_validator.cosim.cu_plan import resolve_plan
+from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
+from pipeline_validator.cosim.cu_tasks import check_task_events, task_flags
+from pipeline_validator.cosim.native_vme_dual import collect_dispatches, verify_case_roles
+from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
+from pipeline_validator.cosim.tile_port import TaskKey
+from pipeline_validator.execution_ir import ExecGroupActionOp, ExecTileGroupTask, GlobalBinding
+from pipeline_validator.loader import load_program
+from pipeline_validator.workload_ir import parse_workload_ir
+
+H = REPO_ROOT / "hardware/coral_nexus"
+
+
+@pytest.mark.parametrize(
+  ("case", "contexts"),
+  [("cu_pair_task", (0,)), ("cu_pair_task", (1,)), ("cu_pair_task", (0, 1)), ("cu_dual_chain", (0,))],
+)
+def test_each_dispatch_keeps_its_sealed_role_and_own_endpoints(case, contexts):
+  template = compile_program(
+    parse_workload_ir((H / f"kernels/library/cu/{case}.mlir").read_text()),
+    HardwareConfig(),
+    SimConfig(fidelity="runtime"),
+  )
+  kernel = yaml.safe_load((H / f"kernels/bindings/{case}.yaml").read_text())["manifest_kernel"]
+  views = [*kernel["ins"], *kernel["outs"]]
+  kernel["setup_policy"]["bindings"] = [{"name": v["external"]} for v in views]
+  assert isinstance(template.entry, ExecTileGroupTask)
+  (reference,) = template.entry.role_bindings.values()
+  source = build_schedule(template.source_ir, template.entry, kernel, contexts)
+  permissions = {v["external"]: v["permission"] for v in views}
+  originals = {
+    g.name: GlobalBinding(g.name, i * 4096, g.size_bytes, permissions[g.name])
+    for i, g in enumerate(template.entry.global_inputs)
+  }
+  bindings = private_bindings(originals, 16384, contexts)
+  hw = HardwareConfig().with_overrides(num_tiles=1)
+  sim = SimConfig(fidelity="full_memory", context_count=2)
+  compiled = compile_program(parse_workload_ir(source), hw, sim, binding_assumptions=bindings)
+  entry = load_program(compiled, hw, sim, actual_bindings=bindings).compiled.entry
+  assert isinstance(entry, ExecTileGroupTask)
+  dispatches = collect_dispatches(entry)
+  assert verify_case_roles(dispatches, reference, contexts) == []
+  endpoints = {}
+  for action in entry.actions:
+    if action.op not in (ExecGroupActionOp.DMA_PREFETCH, ExecGroupActionOp.DMA_STORE):
+      continue
+    transfer = action.args[1]
+    read = action.op == ExecGroupActionOp.DMA_PREFETCH
+    outer, inner = (transfer.src, transfer.dst) if read else (transfer.dst, transfer.src)
+    assert inner.base not in endpoints
+    endpoints[inner.base] = (outer.base, transfer.bytes, read)
+  for _, _, role in dispatches:
+    ctx = role.context_id
+    for slot, view in zip(role.actuals, views, strict=True):
+      name = view["external"] if ctx == 0 else f"ctx{ctx}_{view['external']}"
+      assert endpoints[slot] == (f"global:{name}", bindings[name].size_bytes, view["permission"] == "r")
+      if ctx == 1:
+        assert bindings[name].base_iova >= 16384
+  if len(contexts) == 2:
+    assert set(dispatches[0][2].actuals).isdisjoint(dispatches[1][2].actuals)
+    for name, control in private_bindings(originals, 16384, (1,)).items():
+      assert bindings[name] == control
+
+
+def test_relocation_cannot_overwrite_a_sealed_global():
+  bindings = {"A": GlobalBinding("A", 0, 32, "r"), "ctx1_A": GlobalBinding("ctx1_A", 32, 32, "w")}
+  with pytest.raises(CosimInputError, match="duplicate CU global"):
+    private_bindings(bindings, 128, (0, 1))
+
+
+@pytest.mark.parametrize(
+  "change",
+  [
+    {"modes": ["ctx0", "ctx1"]},
+    {"modes": ["dual"]},
+    {"target": "cu_c2_n3"},
+    {"target": "cu_c2_n3_rvv", "modes": ["ctx0"]},
+    {"inject": [{"mode": "dual", "kind": "missing_policy"}]},
+  ],
+)
+def test_partial_or_unimplemented_schedule_is_not_a_multi_pass(change):
+  doc = yaml.safe_load((H / "verification/scenarios/cu_pair_task_onetile.yaml").read_bytes())
+  with pytest.raises(CosimInputError):
+    resolve_plan(doc | change)
+
+
+def _key(ctx):
+  # Both dispatches run logical task zero at identical PCs in the same program epoch.
+  return TaskKey(launch_generation=3, root_launch_generation=3, dispatch_ordinal=ctx, task_id=0)
+
+
+def _admissions():
+  return {
+    (c, 5): {
+      "owner": {"tile_id": 0, "ctx_slot": c, "ctx_generation": 5, "task_key": _key(c).to_wire_fields()}
+    }
+    for c in (0, 1)
+  }
+
+
+def test_out_of_order_results_must_still_name_their_exact_task():
+  setup = CuSetupIdentity(2, 7, bytes(range(32)), 9, 4096, 4096, 4, bytes(32), 4096)
+  first = VmeTaskResult(0, 5, 2, 7, 9, 4096, setup.package_hash, 16, 1, True, True, _key(0), 501)
+  second = replace(first, ctx_slot=1, task_key=_key(1), vme_flags=0, rvv_flags=0, edge_ordinal=499)
+  flags = task_flags([second, first], _admissions(), setup)
+  assert {f["ctx_slot"]: (f["vme"], f["rvv"]) for f in flags} == {0: (16, 1), 1: (0, 0)}
+  for wrong in (
+    replace(second, task_key=_key(0)),
+    replace(second, ctx_generation=4),
+    replace(second, program_epoch=8),
+    replace(second, program_version=8),
+    replace(second, package_hash=bytes(32)),
+    first,
+  ):
+    with pytest.raises(CaptureError, match="FAIL: terminal ownership"):
+      task_flags([first, wrong], _admissions(), setup)
+  with pytest.raises(CaptureError, match="INCOMPLETE: missing terminal"):
+    task_flags([first], _admissions(), setup)
+
+
+def _events(c):
+  key = _key(c).to_wire_fields()
+  return [
+    {"cycle": 1, "type": "PHASE_SIGNAL", "fields": key | {"direction": "input_released"}},
+    {"cycle": 2, "type": "PHASE_SIGNAL", "fields": key | {"direction": "output_ready"}},
+    {"cycle": 3, "type": "RETIRE_READY", "fields": key | {"ctx_slot": c, "ctx_generation": 5}},
+    {"cycle": 4, "type": "TASK_COMPLETION", "fields": key | {"status": "DONE", "first_fault_ref": 0}},
+  ]
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_phase_or_completion_cannot_be_borrowed_from_the_other_task(index):
+  a, b = _events(0), _events(1)
+  b[index]["fields"]["dispatch_ordinal"] = 0
+  with pytest.raises(CaptureError, match="duplicate or unowned Task event"):
+    check_task_events(sorted(a + b, key=lambda e: e["cycle"]), _admissions())
+
+
+@pytest.mark.parametrize("i", [0, 1, 2])
+def test_earlier_task_event_is_mandatory_even_with_both_owners_present(i):
+  events = sorted(_events(0) + _events(1), key=lambda e: e["cycle"])
+  check_task_events(events, _admissions())
+  a, b = events[2 * i], events[2 * i + 2]
+  a["type"], b["type"] = b["type"], a["type"]
+  a["fields"], b["fields"] = b["fields"], a["fields"]
+  with pytest.raises(CaptureError, match="out-of-order Task"):
+    check_task_events(events, _admissions())
+
+
+def test_done_cannot_hide_a_fault_or_reverse_the_clock():
+  events = sorted(_events(0) + _events(1), key=lambda e: e["cycle"])
+  events[-1]["fields"]["first_fault_ref"] = 7
+  with pytest.raises(CaptureError, match="unsuccessful Task"):
+    check_task_events(events, _admissions())
+  events[-1]["fields"]["first_fault_ref"] = 0
+  events[-1]["cycle"] = 2
+  with pytest.raises(CaptureError, match="out-of-order firmware"):
+    check_task_events(events, _admissions())
+
+
+def test_wrong_per_task_charge_is_not_hidden_by_the_right_tile_total():
+  from pipeline_validator.cosim.cu_budget import CuCapacity
+  from pipeline_validator.cosim.cu_tasks import check_reservation
+  from pipeline_validator.runtime.program_table import ProgramIdentity
+
+  target = yaml.safe_load((H / "configs/cu_c2_n2.yaml").read_bytes())
+  digest = target["capabilities_sha256"]
+  capacity = CuCapacity.for_target(bytes.fromhex(digest))
+  setup = CuSetupIdentity(2, 7, bytes(range(32)), 9, 4096, 4096, 4, bytes(32), 4096)
+  image = ProgramIdentity(setup.program_id, setup.program_version, setup.package_hash)
+  budget = capacity.budget(image, setup.program_epoch, 1)
+  holders = [
+    {
+      "owner": row["owner"],
+      "txn_id": ctx + 1,
+      "program_id": image.program_id,
+      "version": image.version,
+      "package_hash": image.package_hash.hex(),
+      "program_epoch": setup.program_epoch,
+      "pairs": budget.pairs,
+      "am_payload_bytes": budget.am_payload_bytes,
+      "terminal_records": budget.terminal_records,
+    }
+    for (ctx, _), row in _admissions().items()
+  ]
+  live = {
+    "target_sha256": digest,
+    "pair_capacity": capacity.pair_capacity,
+    "task_limit": capacity.task_limit,
+    "terminal_capacity": capacity.terminal_capacity,
+    "used_pairs": 2,
+    "used_terminals": 2 * budget.terminal_records,
+    "holders": holders,
+  }
+  owner = holders[0]["owner"]
+  check_reservation(live, owner, setup, target, 1, 1)
+  for field in ("pairs", "am_payload_bytes", "terminal_records"):
+    original = holders[0][field]
+    holders[0][field] = 0
+    holders[1][field] = 2 * original
+    with pytest.raises(CaptureError, match="W1 capacity charge"):
+      check_reservation(live, owner, setup, target, 1, 1)
+    holders[0][field] = holders[1][field] = original

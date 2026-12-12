@@ -1,0 +1,944 @@
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -35,6 +35,20 @@
+   input logic flush,
+   input logic [CONTEXT_COUNT-1:0] ctx_flush = '0,
+   input logic [CONTEXT_COUNT-1:0] ctx_cancel = '0,
++`ifdef CN_CU_MULTI
++  input  logic [7:0]    cu_route_i,
++  input  logic [1:0]    cu_cancel_i,
++  output logic [3:0]    cu_busy_o,
++  output logic [3:0]    cu_commit_valid_o,
++  output logic [255:0]  cu_commit_tag_o,
++  output logic [15:0]   cu_flag_valid_o,
++  output logic [1023:0] cu_flag_tag_o,
++  output logic [79:0]   cu_flag_bits_o,
++  output logic          cu_fault_o,
++  output logic [2:0]    cu_instances_o,
++  output logic [127:0]  cu_e2_pc_o,
++  output logic [127:0]  cu_drain_row_o,
++`endif
+ 
+   // Instruction input.
+   input logic [N-1:0] inst_valid,
+@@ -232,6 +246,21 @@
+   output logic [N-1:0]                                  mode_check_settle_fire_o,
+   output logic [N-1:0][3:0]                             e2_accept_op_class_o
+ );
++  logic [CONTEXT_COUNT-1:0] cancel_mask;
++`ifdef CN_CU_MULTI
++  logic [N-1:0][3:0] cu_e2_class;
++  assign cancel_mask = ctx_cancel | cu_cancel_i;
++  for (genvar k = 0; k < N; k++) begin : g_cu_lane
++    // PC belongs to the incoming E2 beat; rs1 is read for the registered
++    // instruction one cycle later, in the original (pre-aligner) settle lane.
++    assign cu_e2_pc_o[32*k +: 32] = inst_data[k].pc;
++    assign cu_drain_row_o[32*k +: 32] = reg_read_data[2*k];
++    // VTLE shares the seed class, but the CU path never accepts Zvt LSU.
++    assign cu_e2_class[k] = inst_data[k].opcode == RVV ? e2_accept_op_class_o[k] : '0;
++  end
++`else
++  assign cancel_mask = ctx_cancel;
++`endif
+   logic [N-1:0] frontend_cmd_valid;
+   RVVCmd [N-1:0] frontend_cmd_data;
+   logic [$clog2(2*N + 1)-1:0] queue_capacity_internal;
+@@ -247,7 +276,7 @@
+       .vxsat_i(vxsat),
+       .frm_i(frm),
+       .flush_i(flush),
+-      .ctx_flush_i(ctx_flush | ctx_cancel),
++      .ctx_flush_i(ctx_flush | cancel_mask),
+       .inst_valid_i(inst_valid),
+       .inst_data_i(inst_data),
+       .inst_ready_o(inst_ready),
+@@ -473,7 +502,21 @@
+       .ctx_select_i(ctx_select),
+       .ctx_reset_i(ctx_reset),
+       .ctx_flush_i(ctx_flush),
+-      .ctx_cancel_i(ctx_cancel),
++      .ctx_cancel_i(cancel_mask),
++`ifdef CN_CU_MULTI
++      .cu_e2_valid_i(e2_accept_valid_o & e2_accept_is_tile_o),
++      .cu_e2_tag_i(e2_accept_rob_tag_o),
++      .cu_e2_class_i(cu_e2_class),
++      .cu_route_i(cu_route_i),
++      .cu_busy_o(cu_busy_o),
++      .cu_commit_valid_o(cu_commit_valid_o),
++      .cu_commit_tag_o(cu_commit_tag_o),
++      .cu_flag_valid_o(cu_flag_valid_o),
++      .cu_flag_tag_o(cu_flag_tag_o),
++      .cu_flag_bits_o(cu_flag_bits_o),
++      .cu_fault_o(cu_fault_o),
++      .cu_instances_o(cu_instances_o),
++`endif
+       .ctx_gen_i(ctx_gen),
+       .ctx_fcsr_wr_valid_i(ctx_fcsr_wr_valid),
+       .ctx_fcsr_wr_fflags_i(ctx_fcsr_wr_fflags),
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -12,6 +12,11 @@
+   rst_n,
+   ctx_gen_i,
+   ctx_cancel_active_i,
++`ifdef CN_CU_MULTI
++  cu_rt_credit_i,
++  cu_rt_admit_o,
++  cu_rt_fault_o,
++`endif
+   vme_lsu_owner_err_o,
+   zvt_mode_fault_o,
+   zvt_mode_fault_owner_o,
+@@ -46,6 +51,11 @@
+   input  logic                    rst_n;
+   input  logic [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
+   input  logic [CONTEXT_COUNT-1:0] ctx_cancel_active_i;
++`ifdef CN_CU_MULTI
++  input  logic                    cu_rt_credit_i;
++  output logic                    cu_rt_admit_o;
++  output logic                    cu_rt_fault_o;
++`endif
+   output logic                    vme_lsu_owner_err_o;
+   output logic                    zvt_mode_fault_o;
+   output logic [`CN_OWNER_ID_WIDTH-1:0] zvt_mode_fault_owner_o;
+@@ -82,6 +92,13 @@
+   output logic                    zvtBusy;
+ 
+ // -------------- code start --------------------
++  // A global CU flush invalidates the return markers on the same edge as
++  // their command and MT FIFOs. Owner-directed cancellation instead drains.
++`ifdef CN_CU_MULTI
++  wire cu_clear = flush;
++`else
++  localparam bit cu_clear = 1'b0;
++`endif
+   // VME2LSU
+   logic                 vmelsuVld;
+   UOP_VME2LSU_t         vmelsu;
+@@ -96,6 +113,8 @@
+   logic                 vmelsuresAempty;
+   // PE array
+   logic [`ZVT_LMUL-1:0] peCmdVld;
++  logic [`NUM_BLK-1:0] peFlagValid;
++  assign fpexpVld = cu_clear ? '0 : peFlagValid;
+   logic [`ZVT_LMUL-1:0] peCmdRdy;
+   logic                 peCmdDropped;
+   logic                 peBusy;
+@@ -121,6 +140,14 @@
+   logic                 rtCmdVld;
+   VME_RTCMD_t           rtCmd;
+   logic                 rtCmdRdy;
++`ifdef CN_CU_MULTI
++  // The PE completion pulse cannot be stalled once launched. Reserve the
++  // external VMERT slot at the same boundary as the internal command slot.
++  // One command occupies the head throughout a multi-cycle launch.
++  logic rtCmdQueueRdy;
++  assign rtCmdRdy = rtCmdQueueRdy && cu_rt_credit_i;
++  assign cu_rt_admit_o = rtCmdVld && rtCmdRdy;
++`endif
+   logic                 miscRtVld;
+   logic [`NUM_BLK-1:0]  peRtVld;
+   logic                 miscRtVldD1;
+@@ -136,9 +163,12 @@
+   ) zvtCtrl (
+     .clk              (clk),
+     .rst_n            (rst_n),
++`ifdef CN_CU_MULTI
++    .cu_clear_i       (cu_clear),
++`endif
+     .ctx_gen_i        (ctx_gen_i),
+     .vme_lsu_owner_err_o (vme_lsu_owner_err_o),
+-    .uopVld           (uopVld),
++    .uopVld           (cu_clear ? '0 : uopVld),
+     .uop              (uop),
+     .uopRdy           (uopRdy),
+     .resVme2rvvVld    (res_vme2rvv_vld),
+@@ -261,7 +291,7 @@
+     .writeMtIdx   (peWriteMtIdx),
+     .writeSubIdx  (peWriteSubIdx),
+     .writeData    (peWriteData),
+-    .fpexpVld     (fpexpVld),
++    .fpexpVld     (peFlagValid),
+     .fpexp        (fpexp),
+     .fpexpTag     (fpexpTag),
+     .fpexpRdy     (fpexpRdy),
+@@ -293,7 +323,11 @@
+     .rst_n        (rst_n),
+     .push         (rtCmdVld),
+     .datain       (rtCmd),
++`ifdef CN_CU_MULTI
++    .pushRdy      (rtCmdQueueRdy),
++`else
+     .pushRdy      (rtCmdRdy),
++`endif
+     .pop          (vmeRtCmdPop),   
+     .dataout      (vmeRtCmd),
+     .full         (),
+@@ -307,7 +341,7 @@
+     .clear        (flush)
+   );
+ 
+-  assign vmeRtCmdVld = ~rtCmdAempty;
++  assign vmeRtCmdVld = !cu_clear && !rtCmdAempty;
+ 
+   always_comb begin
+     if(vmeRtCmdVld) 
+@@ -317,14 +351,14 @@
+   end
+   
+   // delay 1 cycle for retiring.
+-  dff                     regVmeRtCmdVldD1 (.q(vmeRtCmdVldD1), .d(vmeRtCmdPop), .clk(clk), .rst_n(rst_n));
++  dff regVmeRtCmdVldD1 (.q(vmeRtCmdVldD1), .d(!cu_clear && vmeRtCmdPop), .clk(clk), .rst_n(rst_n));
+   edff #(.T(VME_RTCMD_t)) regVmeRtCmdD1    (.q(vmeRtCmdD1), .d(vmeRtCmd), .e(vmeRtCmdPop), .clk(clk), .rst_n(rst_n));
+ 
+   // register rt valid
+-  dff regMiscRtVld (.q(miscRtVldD1), .clk(clk), .rst_n(rst_n), .d(miscRtVld));
+-  dff regBlk0RtVld (.q(blkRtVld[0]), .clk(clk), .rst_n(rst_n), .d(peRtVld[0]));
+-  dff regBlk1RtVld (.q(blkRtVld[1]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[0]));
+-  dff regBlk3RtVld (.q(blkRtVld[3]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[1]));
++  dff regMiscRtVld (.q(miscRtVldD1), .clk(clk), .rst_n(rst_n), .d(!cu_clear && miscRtVld));
++  dff regBlk0RtVld (.q(blkRtVld[0]), .clk(clk), .rst_n(rst_n), .d(!cu_clear && peRtVld[0]));
++  dff regBlk1RtVld (.q(blkRtVld[1]), .clk(clk), .rst_n(rst_n), .d(!cu_clear && blkRtVld[0]));
++  dff regBlk3RtVld (.q(blkRtVld[3]), .clk(clk), .rst_n(rst_n), .d(!cu_clear && blkRtVld[1]));
+ 
+   assign blkRtVld[2] = blkRtVld[1];
+ 
+@@ -559,7 +593,7 @@
+     .rvviSubIdx     (rvviSubIdx),
+     .rvviReadData   (rvviMtData),
+   `endif 
+-    .writeEn        (writeEn), 
++    .writeEn        (cu_clear ? '0 : writeEn),
+     .writeMtIdx     (writeMtIdx),
+     .writeSubIdx    (writeSubIdx),
+     .writeData      (writeData) 
+@@ -573,7 +607,7 @@
+   logic     [`NUM_BLK-1:0] mtInfoAempty;
+ 
+   for (genvar i=0; i<`NUM_BLK; i++) begin
+-    assign mtInfo[i].Vld        = blkRtVld[i] || miscRtVldD1;
++    assign mtInfo[i].Vld        = !cu_clear && (blkRtVld[i] || miscRtVldD1);
+ 
+   `ifdef RVVI_ON
+     assign mtInfo[i].inst_pc    = miscRtVldD1 ? miscRtInfoPcD1 : pcBlkD1[i];
+@@ -619,7 +653,7 @@
+   end
+ 
+   // all info is ready
+-  assign vmeRtVld = vmeRtCmdVldD1 && (&mtRtInfoVld);
++  assign vmeRtVld = !cu_clear && vmeRtCmdVldD1 && (&mtRtInfoVld);
+ 
+ `ifdef TB_SUPPORT
+   assign vmeRt.inst_pc = vmeRtCmdD1.inst_pc;
+@@ -690,8 +724,18 @@
+ `endif // RVVI_ON
+ 
+   // C046 (W3-04): T-62 ordering exports (compute_done <= state_committed) and busy
+-  assign zvt_compute_done_o    = blkRtVld[3];
++  assign zvt_compute_done_o    = !cu_clear && blkRtVld[3];
+   assign zvt_state_committed_o = vmeRtVld;
+   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
+ 
++`ifdef CN_CU_MULTI
++  always_comb begin
++    cu_rt_fault_o = (rtCmdVld && !rtCmdRdy) ||
++                    (vmeRtCmdVldD1 && (!vmeRtVld || !vmeRtRdy));
++    for (int b = 0; b < `NUM_BLK; b++) begin
++      if (mtInfo[b].Vld && !mtInfoRdy[b]) cu_rt_fault_o = 1'b1;
++    end
++    if (cu_clear) cu_rt_fault_o = 1'b0;
++  end
++`endif
+ endmodule
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_ctrl.sv
+@@ -7,6 +7,9 @@
+ ) (
+   clk,
+   rst_n,
++`ifdef CN_CU_MULTI
++  cu_clear_i,
++`endif
+   ctx_gen_i,
+   vme_lsu_owner_err_o,
+   uopVld,
+@@ -54,6 +57,11 @@
+ // interface signals
+   input  logic                      clk;
+   input  logic                      rst_n;
++`ifdef CN_CU_MULTI
++  input  logic                      cu_clear_i;
++`else
++  localparam bit cu_clear_i = 1'b0;
++`endif
+   input  logic [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
+   output logic                      vme_lsu_owner_err_o;
+   // 
+@@ -480,7 +488,8 @@
+   assign cntEn  = isZero;
+ 
+   cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
+-  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
++  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr || cu_clear_i),
++           .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+ 
+   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        zeroWriteEn;  
+   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      zeroWriteMtIdx;
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt_pe_array.sv
+@@ -264,9 +264,15 @@
+                     !((cnt == '0) && (vtfmm_illegal_fmt || pe_owner_cancelled));
+   assign peCmdRdy = pe_cancel_drop_mask |
+                     {4{(canStart && cntCr) || ((cnt == '0) && pe_cmd_head_vld && vtfmm_illegal_fmt)}};
++`ifdef CN_CU_MULTI
++  wire cu_clear = flush;
++`else
++  localparam bit cu_clear = 1'b0;
++`endif
+   // counter
+   cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
+-  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
++  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr || cu_clear),
++           .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+   
+   assign tmsub1   = peCmd[0].tm - 'd1;
+   assign tnsub1   = peCmd[0].vl - 'd1;
+@@ -368,12 +374,12 @@
+   assign vbInfoHi.vbMask = vbMaskHi;
+   
+   // systolic pipeline register
+-  dff regLaVld  (.q(pipeLaVld ), .clk(clk), .rst_n(rst_n), .d(pipeLaEn));
+-  dff regHa0Vld (.q(pipeHa0Vld), .clk(clk), .rst_n(rst_n), .d(pipeHa0En));
+-  dff regHa1Vld (.q(pipeHa1Vld), .clk(clk), .rst_n(rst_n), .d(pipeHa1En));
+-  dff regLbVld  (.q(pipeLbVld ), .clk(clk), .rst_n(rst_n), .d(pipeLbEn));
+-  dff regHb0Vld (.q(pipeHb0Vld), .clk(clk), .rst_n(rst_n), .d(pipeHb0En));
+-  dff regHb1Vld (.q(pipeHb1Vld), .clk(clk), .rst_n(rst_n), .d(pipeHb1En));
++  dff regLaVld  (.q(pipeLaVld ), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeLaEn));
++  dff regHa0Vld (.q(pipeHa0Vld), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeHa0En));
++  dff regHa1Vld (.q(pipeHa1Vld), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeHa1En));
++  dff regLbVld  (.q(pipeLbVld ), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeLbEn));
++  dff regHb0Vld (.q(pipeHb0Vld), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeHb0En));
++  dff regHb1Vld (.q(pipeHb1Vld), .clk(clk), .rst_n(rst_n), .d(!cu_clear && pipeHb1En));
+ 
+   edff #(.T(PEVAINFO_t)) regLaData  (.q(vaInfoLoD1), .clk(clk), .rst_n(rst_n), .e(pipeLaEn ), .d(vaInfoLo));
+   edff #(.T(PEVAINFO_t)) regHa0Data (.q(vaInfoHiD1), .clk(clk), .rst_n(rst_n), .e(pipeHa0En), .d(vaInfoHi));
+@@ -383,10 +389,10 @@
+   edff #(.T(PEVBINFO_t)) regHb1Data (.q(vbInfoHiD2), .clk(clk), .rst_n(rst_n), .e(pipeHb1En && (cnt=='d1)), .d(vbInfoHiD1));
+ 
+   // Block Command
+-  assign blkCmdVld[0] = canStart   && blkCmdRdy[0];
+-  assign blkCmdVld[1] = pipeLaVld  && pipeHb0Vld && blkCmdRdy[1];
+-  assign blkCmdVld[2] = pipeHa0Vld && pipeLbVld  && blkCmdRdy[2];
+-  assign blkCmdVld[3] = pipeHa1Vld && pipeHb1Vld && blkCmdRdy[3];
++  assign blkCmdVld[0] = !cu_clear && canStart   && blkCmdRdy[0];
++  assign blkCmdVld[1] = !cu_clear && pipeLaVld  && pipeHb0Vld && blkCmdRdy[1];
++  assign blkCmdVld[2] = !cu_clear && pipeHa0Vld && pipeLbVld  && blkCmdRdy[2];
++  assign blkCmdVld[3] = !cu_clear && pipeHa1Vld && pipeHb1Vld && blkCmdRdy[3];
+ 
+   assign blkCmd[0].vaInfo = vaInfoLo;
+   assign blkCmd[0].vbInfo = vbInfoLo;
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -16,6 +16,20 @@
+     ctx_reset_i,
+     ctx_flush_i,
+     ctx_cancel_i,
++`ifdef CN_CU_MULTI
++    cu_e2_valid_i,
++    cu_e2_tag_i,
++    cu_e2_class_i,
++    cu_route_i,
++    cu_busy_o,
++    cu_commit_valid_o,
++    cu_commit_tag_o,
++    cu_flag_valid_o,
++    cu_flag_tag_o,
++    cu_flag_bits_o,
++    cu_fault_o,
++    cu_instances_o,
++`endif
+     ctx_gen_i,
+     ctx_fcsr_wr_valid_i,
+     ctx_fcsr_wr_fflags_i,
+@@ -111,6 +125,20 @@
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_reset_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_flush_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_cancel_i;
++`ifdef CN_CU_MULTI
++    input   logic [`ISSUE_LANE-1:0]                     cu_e2_valid_i;
++    input   logic [`ISSUE_LANE-1:0][`ROB_TAG_WIDTH-1:0] cu_e2_tag_i;
++    input   logic [`ISSUE_LANE-1:0][3:0]                cu_e2_class_i;
++    input   logic [CONTEXT_COUNT-1:0][3:0]              cu_route_i;
++    output  logic [3:0]                                 cu_busy_o;
++    output  logic [3:0]                                 cu_commit_valid_o;
++    output  logic [3:0][`ROB_TAG_WIDTH-1:0]             cu_commit_tag_o;
++    output  logic [3:0][`NUM_BLK-1:0]                   cu_flag_valid_o;
++    output  logic [3:0][`NUM_BLK-1:0][`ROB_TAG_WIDTH-1:0] cu_flag_tag_o;
++    output  logic [3:0][`NUM_BLK-1:0][4:0]              cu_flag_bits_o;
++    output  logic                                       cu_fault_o;
++    output  logic [2:0]                                 cu_instances_o;
++`endif
+     input   logic         [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_fcsr_wr_valid_i;
+     input   logic         [CONTEXT_COUNT-1:0][4:0] ctx_fcsr_wr_fflags_i;
+@@ -271,7 +299,9 @@
+ `endif
+ `ifdef ZVT_ON
+     // ZVT_RS
++`ifndef CN_CU_MULTI
+     logic         [`NUM_DP_UOP-1:0]       zvt_rs_almost_full;
++`endif
+     logic         [`NUM_DP_UOP-1:0]       rs_valid_dp2zvt;
+     ZVT_RS_t      [`NUM_DP_UOP-1:0]       rs_dp2zvt;
+     logic         [`NUM_DP_UOP-1:0]       rs_ready_zvt2dp;
+@@ -320,12 +350,14 @@
+     logic         [`NUM_FALU-1:0]         fifo_almost_empty_rs2falu;
+ `endif
+ `ifdef ZVT_ON
++`ifndef CN_CU_MULTI
+   // ZVT_RS to ZVT
+     logic         [`ZVT_LMUL-1:0]         pop_zvt2rs;
+     logic         [`ZVT_LMUL-1:0]         uop_valid_rs2zvt;
+     ZVT_RS_t      [`ZVT_LMUL-1:0]         uop_rs2zvt;
+     logic         [`ZVT_LMUL-1:0]         fifo_almost_empty_rs2zvt;
+ `endif
++`endif
+   // LSU mapinfo
+     logic         [`NUM_LSU-1:0]          mapinfo_valid;
+     LSU_MAP_INFO_t  [`NUM_LSU-1:0]        mapinfo;
+@@ -692,6 +724,68 @@
+ 
+     assign uq_empty = &uq_empty_ctx;
+ 
++`ifdef CN_CU_MULTI
++    localparam int CU_N = `CN_CU_INSTANCES;
++    localparam int CU_SLOT_W = `CN_SCALAR_ROB_SLOT_WIDTH + `CN_OWNER_ID_WIDTH;
++    localparam int CU_SLOTS = 1 << CU_SLOT_W;
++    localparam logic [3:0] CU_SEED = 4'd4, CU_MAC = 4'd5, CU_DRAIN = 4'd6;
++    localparam int CU_RETURN_DEPTH = `ZVT_RS_DEPTH;
++    typedef logic [`ROB_TAG_WIDTH-1:0] cu_tag_t;
++    typedef logic [CU_SLOT_W-1:0] cu_slot_t;
++    typedef logic [CU_N-1:0] cu_mask_t;
++    typedef struct packed {
++      cu_tag_t tag;
++      cu_mask_t route;
++      logic mac, drain, dispatched, arrived;
++    } cu_parent_t;
++    typedef struct packed {
++      cu_tag_t tag;
++      PU2ROB_t result;
++    } cu_drain_t;
++
++    // Private E2 scoreboard, not the RVV ROB. Context + scalar ROB slot
++    // selects a candidate only. Every use compares all 64 bits (including
++    // both generations); a still-live entry can never be overwritten.
++    cu_parent_t [CU_SLOTS-1:0] cu_parent_q, cu_parent_d;
++    logic [CU_N-1:0][`CN_OWNER_ID_WIDTH-1:0] cu_owner_q, cu_owner_d;
++    logic [CONTEXT_COUNT-1:0] cu_owner_busy, cu_head_full;
++    logic [CONTEXT_COUNT-1:0] zvt_cancel_latch_q, zvt_cancel_eff;
++    logic [CU_N-1:0][`NUM_DP_UOP-1:0] cu_rs_almost_full;
++    cu_mask_t cu_pending, cu_instance_fault;
++    cu_mask_t [`NUM_DP_UOP-1:0] cu_dp_route;
++    logic cu_dp_fault, cu_parent_fault;
++
++    function automatic logic cu_generation_ok(input cu_tag_t tag);
++      return tag[`CN_TAG_CTX_GEN_MSB:`CN_TAG_CTX_GEN_LSB] ==
++             ctx_gen_i[tag[`CN_OWNER_ID_WIDTH-1:0]];
++    endfunction
++
++    function automatic cu_mask_t cu_lookup(input cu_tag_t tag);
++      cu_parent_t p;
++      p = cu_parent_q[cu_slot_t'(tag)];
++      return (p.tag == tag && cu_generation_ok(tag)) ? p.route : '0;
++    endfunction
++
++    initial begin
++      if (CONTEXT_COUNT != 2 || CU_N < 2 || CU_N > 4)
++        $fatal(1, "CU multi requires C2 and two to four Zvt instances");
++    end
++    assign cu_instances_o = 3'(CU_N);
++
++    // Skip a blocked owner before granting the shared dispatch stage. Do
++    // not reorder within a Context; all already-issued queues run freely.
++    for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_cu_head
++      wire [CU_N-1:0] dest = cu_lookup(uq_dataout_ctx[c][0].rob_tag);
++      always_comb begin
++        cu_head_full[c] = 1'b0;
++        for (int i = 0; i < CU_N; i++) begin
++          if (uq_dataout_ctx[c][0].uop_exe_unit == VME && dest[i] && cu_rs_almost_full[i][0])
++            cu_head_full[c] = 1'b1;
++        end
++      end
++    end
++`endif
++
+   // Dispatch RR arbitration across per-Context Uop Queues:
+   // Skips full ROB slices and rotates every cycle so an intra-Context RAW stall
+   // on Context c NEVER head-of-line blocks peer Contexts.
+@@ -705,7 +799,11 @@
+       for (int off = 0; off < CONTEXT_COUNT; off++) begin
+         int cand;
+         cand = (int'(dp_rr_ptr) + off) % CONTEXT_COUNT;
+-        if (!dp_any_elig && !uq_empty_ctx[cand] && !rob_full_ctx[cand] && !ctx_fe_clear[cand]) begin
++        if (!dp_any_elig && !uq_empty_ctx[cand] && !rob_full_ctx[cand] && !ctx_fe_clear[cand]
++`ifdef CN_CU_MULTI
++            && !cu_head_full[cand]
++`endif
++        ) begin
+           dp_any_elig = 1'b1;
+           dp_ctx      = cand;
+         end
+@@ -1005,6 +1103,343 @@
+   `endif
+ 
+   `ifdef ZVT_ON
++  `ifdef CN_CU_MULTI
++    // Count earlier lanes targeting the SAME physical FIFO. The dispatch
++    // unit separately enforces prefix, RAW and ROB hazards. No ready->push
++    // combinational dependency is fed back into this rank calculation.
++    always_comb begin
++      int rank [CU_N];
++      for (int i = 0; i < CU_N; i++) rank[i] = 0;
++      cu_dp_fault = 1'b0;
++      cu_dp_route = '0;
++      rs_ready_zvt2dp = '0;
++      for (int k = 0; k < `NUM_DP_UOP; k++) begin
++        cu_parent_t p;
++        p = cu_parent_q[cu_slot_t'(uop_uop2dp[k].rob_tag)];
++        if (uop_valid_uop2dp[k] && (uop_uop2dp[k].uop_exe_unit inside {VME, VMELSU})) begin
++          if (uop_uop2dp[k].uop_exe_unit != VME || p.dispatched ||
++              uop_uop2dp[k].owner_id != p.tag[`CN_OWNER_ID_WIDTH-1:0] ||
++              uop_uop2dp[k].pshrob_valid != p.drain ||
++              !$onehot(cu_lookup(uop_uop2dp[k].rob_tag))) begin
++            cu_dp_fault = 1'b1;
++          end else begin
++            cu_dp_route[k] = p.route;
++            for (int i = 0; i < CU_N; i++) begin
++              if (p.route[i]) begin
++                rs_ready_zvt2dp[k] = !cu_rs_almost_full[i][rank[i]];
++                rank[i]++;
++              end
++            end
++          end
++        end
++      end
++    end
++
++    cu_mask_t cu_retire_valid, cu_retire_pop, cu_drain_valid, cu_drain_pop;
++    VMERT_t [CU_N-1:0] cu_retire_data;
++    PU2ROB_t [CU_N-1:0] cu_drain_data;
++    cu_mask_t cu_drain_last, cu_mode_fault, cu_lsu_err, cu_compute_done;
++    cu_tag_t [CU_N-1:0] cu_drain_tag, cu_mode_tag;
++    logic [CU_N-1:0][CONTEXT_COUNT-1:0][5:0] cu_cleared;
++
++    // One independent lifetime per E2 parent. Keep the route pinned through
++    // the scalar handshake or the final VRF retirement, not just execution.
++    always_comb begin
++      cu_pending = '0;
++      for (int s = 0; s < CU_SLOTS; s++) cu_pending |= cu_parent_q[s].route;
++    end
++    always_comb begin
++      cu_owner_busy = '0;
++      zvt_rs_cleared_rob = '0;
++      for (int i = 0; i < CU_N; i++) begin
++        if (cu_busy_o[i]) cu_owner_busy[cu_owner_q[i]] = 1'b1;
++        for (int c = 0; c < CONTEXT_COUNT; c++) zvt_rs_cleared_rob[c] += cu_cleared[i][c];
++      end
++    end
++
++    always_comb begin
++      logic [CONTEXT_COUNT-1:0] consumed;
++      cu_mask_t claimed;
++      consumed = '0;
++      claimed = '0;
++      cu_parent_d = cu_parent_q;
++      cu_owner_d = cu_owner_q;
++      cu_parent_fault = 1'b0;
++      for (int k = 0; k < `ISSUE_LANE; k++) begin
++        cu_slot_t s;
++        int c;
++        logic [3:0] route;
++        s = cu_slot_t'(cu_e2_tag_i[k]);
++        c = owner_slot(cu_e2_tag_i[k][`CN_OWNER_ID_WIDTH-1:0]);
++        route = cu_route_i[c];
++        if (cu_e2_valid_i[k]) begin
++          if (consumed[c] || !$onehot(route) || (route >> CU_N) != '0 ||
++              |(claimed & cu_mask_t'(route)) || |cu_parent_q[s].route ||
++              !cu_generation_ok(cu_e2_tag_i[k]) || zvt_cancel_eff[c] ||
++              !(cu_e2_class_i[k] inside {CU_SEED, CU_MAC, CU_DRAIN})) begin
++            cu_parent_fault = 1'b1;
++          end else begin
++            consumed[c] = 1'b1;
++            claimed |= cu_mask_t'(route);
++            for (int i = 0; i < CU_N; i++) begin
++              if (route[i]) begin
++                if (cu_busy_o[i] && int'(cu_owner_q[i]) != c) begin
++                  cu_parent_fault = 1'b1;
++                end else begin
++                  cu_owner_d[i] = (`CN_OWNER_ID_WIDTH)'(c);
++                  cu_parent_d[s].tag = cu_e2_tag_i[k];
++                  cu_parent_d[s].route = cu_mask_t'(route);
++                  cu_parent_d[s].mac = cu_e2_class_i[k] == CU_MAC;
++                  cu_parent_d[s].drain = cu_e2_class_i[k] == CU_DRAIN;
++                  cu_parent_d[s].dispatched = 1'b0;
++                  cu_parent_d[s].arrived = 1'b0;
++                end
++              end
++            end
++          end
++        end
++      end
++      for (int k = 0; k < `NUM_DP_UOP; k++) begin
++        cu_slot_t s;
++        s = cu_slot_t'(rs_dp2zvt[k].rob_tag);
++        if (rs_valid_dp2zvt[k]) begin
++          if (cu_parent_d[s].dispatched || cu_dp_route[k] != cu_lookup(rs_dp2zvt[k].rob_tag))
++            cu_parent_fault = 1'b1;
++          if (rs_dp2zvt[k].last_uop_valid) cu_parent_d[s].dispatched = 1'b1;
++        end
++      end
++      for (int i = 0; i < CU_N; i++) begin
++        if (cu_commit_valid_o[i]) cu_parent_d[cu_slot_t'(cu_commit_tag_o[i])].arrived = 1'b1;
++        if (cu_drain_last[i]) cu_parent_d[cu_slot_t'(cu_drain_tag[i])].arrived = 1'b1;
++        if (cu_retire_pop[i]) cu_parent_d[cu_slot_t'(cu_retire_data[i].rob_tag)].route = '0;
++      end
++      for (int k = 0; k < `NUM_RT_UOP; k++) begin
++        cu_slot_t s;
++        s = cu_slot_t'(rd_rob2rt[k].rob_tag);
++        if (rd_valid_rob2rt[k] && rd_ready_rt2rob[k] && rd_rob2rt[k].last_uop_valid &&
++            |cu_lookup(rd_rob2rt[k].rob_tag)) begin
++          if (!cu_parent_q[s].drain || !cu_parent_q[s].arrived) cu_parent_fault = 1'b1;
++          else cu_parent_d[s].route = '0;
++        end
++      end
++      for (int s = 0; s < CU_SLOTS; s++) begin
++        if (zvt_cancel_eff[s % CONTEXT_COUNT]) cu_parent_d[s].route = '0;
++        else if (|cu_parent_q[s].route && !cu_generation_ok(cu_parent_q[s].tag))
++          cu_parent_fault = 1'b1;
++      end
++    end
++
++    always_ff @(posedge clk or negedge rst_n) begin
++      if (!rst_n) begin
++        cu_parent_q <= '0;
++        cu_owner_q <= '0;
++        zvt_cancel_latch_q <= '0;
++        cu_fault_o <= 1'b0;
++      end else if (trap_flush_rvv) begin
++        cu_parent_q <= '0;
++        cu_owner_q <= '0;
++        zvt_cancel_latch_q <= '0;
++      end else begin
++        cu_parent_q <= cu_parent_d;
++        cu_owner_q <= cu_owner_d;
++        zvt_cancel_latch_q <= zvt_cancel_eff & cu_owner_busy;
++        if (cu_parent_fault || cu_dp_fault || |cu_instance_fault || vme_lsu_owner_err_o)
++          cu_fault_o <= 1'b1;
++      end
++    end
++    assign zvt_cancel_eff = zvt_cancel_latch_q | ctx_cancel_i | ctx_cancel_active |
++                            ctx_flush_rob | ctx_reset_i;
++
++    for (genvar i = 0; i < CU_N; i++) begin : g_cu_zvt
++      logic [`NUM_DP_UOP-1:0] rs_push, rs_ready;
++      logic [`ZVT_LMUL-1:0] rs_pop, rs_empty, rs_valid;
++      ZVT_RS_t [`ZVT_LMUL-1:0] rs_head;
++      logic phy_busy, lsu_valid, lsu_err, canceled;
++      assign canceled = zvt_cancel_eff[cu_owner_q[i]];
++      // PE launch consumes a complete same-parent group. Never concatenate
++      // children from different commands just because their mt index agrees.
++      cu_parent_t head_parent;
++      logic head_match, head_bad;
++      assign head_parent = cu_parent_q[cu_slot_t'(rs_head[0].rob_tag)];
++      assign head_match = cu_lookup(rs_head[0].rob_tag) == (cu_mask_t'(1) << i) &&
++                          rs_head[0].owner_id == cu_owner_q[i];
++      for (genvar k = 0; k < `ZVT_LMUL; k++) begin : g_child
++        assign rs_valid[k] = !rs_empty[k] && (canceled ||
++          (head_match && rs_head[k].rob_tag == rs_head[0].rob_tag &&
++           rs_head[k].owner_id == cu_owner_q[i]));
++      end
++      assign head_bad = !rs_empty[0] && !canceled &&
++        (!head_match || (head_parent.mac && !(|rs_empty) && !(&rs_valid)));
++      for (genvar k = 0; k < `NUM_DP_UOP; k++) begin : g_push
++        assign rs_push[k] = rs_valid_dp2zvt[k] && cu_dp_route[k][i];
++      end
++      multi_fifo_owner #(
++        .T(ZVT_RS_t), .M(`NUM_DP_UOP), .N(`ZVT_LMUL), .DEPTH(`ZVT_RS_DEPTH),
++        .CONTEXT_COUNT(CONTEXT_COUNT), .CHAOS_PUSH(1'b1)
++      ) u_zvt_rs (
++        .clk(clk), .rst_n(rst_n), .push(rs_push), .pushRdy(rs_ready),
++        .datain(rs_dp2zvt), .ownerin(dp_owner_vec), .has_rob_in(dp_pshrob_vec),
++        .pop(rs_pop), .dataout(rs_head), .ownerout(), .full(),
++        .almost_full(cu_rs_almost_full[i]), .empty(), .almost_empty(rs_empty),
++        .clear(trap_flush_rvv), .clear_owner(ctx_flush_rob),
++        .entry_count(), .cleared_rob_count(cu_cleared[i])
++      );
++
++      // rtCmd admission reserves the eventual non-stallable VMERT. Its
++      // arrival transfers that reservation to a FIFO entry, not free space.
++      // The tag FIFO is also the independent in-order return check.
++      logic rt_credit, rt_admit, rt_fault, expected_empty, expected_ready;
++      logic retire_vld, retire_rdy, retire_empty, retire_ready, retire_pop, retire_fire;
++      logic retire_match, retire_head_match;
++      logic [$clog2(CU_RETURN_DEPTH):0] reserved, occupied;
++      cu_tag_t expected_tag;
++      VMERT_t retire_in, retire_head;
++      assign rt_credit = (int'(reserved) + int'(occupied)) < CU_RETURN_DEPTH;
++      multi_fifo #(
++        .T(cu_tag_t), .M(1), .N(1), .DEPTH(CU_RETURN_DEPTH), .ASYNC_RSTN(1'b1)
++      ) u_expected (
++        .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++        .push(rt_admit), .pushRdy(expected_ready), .datain(rs_head[0].rob_tag),
++        .pop(retire_fire), .dataout(expected_tag), .empty(expected_empty), .entry_count(reserved),
++        .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
++      );
++      cu_parent_t retire_parent;
++      assign retire_parent = cu_parent_q[cu_slot_t'(retire_in.rob_tag)];
++      assign retire_match = cu_lookup(retire_in.rob_tag) == (cu_mask_t'(1) << i) &&
++                            !retire_in.isStore && !retire_parent.drain &&
++                            retire_parent.dispatched && !retire_parent.arrived;
++      assign retire_rdy = !expected_empty && expected_tag == retire_in.rob_tag &&
++                          (canceled || (retire_ready && retire_match));
++      assign retire_fire = retire_vld && retire_rdy;
++      assign cu_commit_valid_o[i] = retire_fire && !canceled;
++      assign cu_commit_tag_o[i] = cu_commit_valid_o[i] ? retire_in.rob_tag : '0;
++      multi_fifo #(
++        .T(VMERT_t), .M(1), .N(1), .DEPTH(CU_RETURN_DEPTH), .ASYNC_RSTN(1'b1)
++      ) u_retire (
++        .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++        .push(cu_commit_valid_o[i]), .pushRdy(retire_ready), .datain(retire_in),
++        .pop(retire_pop), .dataout(retire_head), .empty(retire_empty), .entry_count(occupied),
++        .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
++      );
++      assign retire_head_match = cu_lookup(retire_head.rob_tag) == (cu_mask_t'(1) << i) &&
++                                 !cu_parent_q[cu_slot_t'(retire_head.rob_tag)].drain &&
++                                 cu_parent_q[cu_slot_t'(retire_head.rob_tag)].arrived;
++      assign cu_retire_valid[i] = !retire_empty && !canceled && retire_head_match;
++      assign cu_retire_data[i] = retire_head;
++      assign retire_pop = cu_retire_pop[i] || (!retire_empty && canceled);
++
++      // A drain is a backpressurable stream of ROB child writes. Preserve
++      // the parent identity alongside the original child slot and epoch.
++      // Canceled children still settle the ROB's inflight accounting.
++      logic drain_vld, drain_rdy, drain_ready, drain_empty, drain_pop;
++      logic drain_match, drain_head_match;
++      cu_drain_t drain_in, drain_head;
++      logic drain_child_ok;
++      assign drain_in.tag = rs_head[0].rob_tag;
++      assign drain_child_ok = drain_in.result.owner_id == cu_owner_q[i] &&
++                              drain_in.result.rob_entry == rs_head[0].rob_entry &&
++                              drain_in.result.flush_gen == rs_head[0].flush_gen;
++      assign drain_match = drain_child_ok &&
++                           (canceled || (head_match && head_parent.drain && !head_parent.arrived));
++      assign drain_rdy = drain_ready && drain_match;
++      assign cu_drain_last[i] = drain_vld && drain_rdy && !canceled && rs_head[0].last_uop_valid;
++      assign cu_drain_tag[i] = drain_in.tag;
++      multi_fifo #(
++        .T(cu_drain_t), .M(1), .N(1), .DEPTH(`ZVT_LMUL), .ASYNC_RSTN(1'b1)
++      ) u_drain (
++        .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++        .push(drain_vld && drain_rdy), .pushRdy(drain_ready), .datain(drain_in),
++        .pop(drain_pop), .dataout(drain_head), .empty(drain_empty), .entry_count(),
++        .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
++      );
++      assign drain_head_match = drain_head.result.owner_id == cu_owner_q[i] &&
++        (canceled || (cu_lookup(drain_head.tag) == (cu_mask_t'(1) << i) &&
++                      cu_parent_q[cu_slot_t'(drain_head.tag)].drain));
++      assign cu_drain_valid[i] = !drain_empty && drain_head_match;
++      assign cu_drain_data[i] = drain_head.result;
++      assign drain_pop = cu_drain_pop[i];
++
++      logic [`NUM_BLK-1:0] flag_vld, flag_bad;
++      RVFEXP_t [`NUM_BLK-1:0] flags;
++      cu_tag_t [`NUM_BLK-1:0] flag_tag;
++      for (genvar b = 0; b < `NUM_BLK; b++) begin : g_flag
++        cu_parent_t p;
++        assign p = cu_parent_q[cu_slot_t'(flag_tag[b])];
++        assign flag_bad[b] = flag_vld[b] && !canceled &&
++          (cu_lookup(flag_tag[b]) != (cu_mask_t'(1) << i) || !p.mac || !p.dispatched || p.arrived ||
++           flags[b].owner_id != cu_owner_q[i]);
++        assign cu_flag_valid_o[i][b] = flag_vld[b] && !canceled && !flag_bad[b];
++        assign cu_flag_tag_o[i][b] = cu_flag_valid_o[i][b] ? flag_tag[b] : '0;
++        assign cu_flag_bits_o[i][b] = cu_flag_valid_o[i][b] ?
++          {flags[b].nv, flags[b].dz, flags[b].of, flags[b].uf, flags[b].nx} : '0;
++      end
++
++      zvt #(.CONTEXT_COUNT(CONTEXT_COUNT)) vme (
++        .clk(clk), .rst_n(rst_n), .ctx_gen_i(ctx_gen_i), .ctx_cancel_active_i(zvt_cancel_eff),
++        .cu_rt_credit_i(rt_credit), .cu_rt_admit_o(rt_admit), .cu_rt_fault_o(rt_fault),
++        .vme_lsu_owner_err_o(lsu_err), .zvt_mode_fault_o(cu_mode_fault[i]),
++        .zvt_mode_fault_owner_o(), .zvt_mode_fault_tag_o(cu_mode_tag[i]),
++        .zvt_compute_done_o(cu_compute_done[i]), .zvt_state_committed_o(),
++        .uopVld(rs_valid), .uop(rs_head), .uopRdy(rs_pop),
++        .res_vme2rvv_vld(drain_vld), .res_vme2rvv(drain_in.result), .res_vme2rvv_rdy(drain_rdy),
++        .uop_vme2lsu_vld(lsu_valid), .uop_vme2lsu(), .uop_vme2lsu_rdy(1'b0),
++        .uop_lsu2vme_vld(1'b0), .uop_lsu2vme('0), .uop_lsu2vme_rdy(),
++        .vmeRtVld(retire_vld), .vmeRt(retire_in), .vmeRtRdy(retire_rdy),
++        .fpexpVld(flag_vld), .fpexp(flags), .fpexpRdy('1), .fpexpTag(flag_tag),
++        .flush(trap_flush_rvv), .zvtBusy(phy_busy)
++      );
++      assign cu_lsu_err[i] = lsu_valid || lsu_err;
++      assign cu_busy_o[i] = cu_pending[i] || !rs_empty[0] || phy_busy || !expected_empty ||
++                            !retire_empty || !drain_empty || retire_vld || |flag_vld;
++      assign cu_instance_fault[i] = rt_fault || cu_mode_fault[i] || |flag_bad || head_bad ||
++        |(rs_push & ~rs_ready) || |(rs_pop & rs_empty) || (rt_admit && !expected_ready) ||
++        int'(reserved) + int'(occupied) > CU_RETURN_DEPTH ||
++        (retire_vld && !retire_rdy) || (!retire_empty && !canceled && !retire_head_match) ||
++        (drain_vld && !drain_match) || (!drain_empty && !drain_head_match);
++    end
++
++    for (genvar i = CU_N; i < 4; i++) begin : g_cu_unused
++      assign cu_busy_o[i] = 1'b0;
++      assign cu_commit_valid_o[i] = 1'b0;
++      assign cu_commit_tag_o[i] = '0;
++      assign cu_flag_valid_o[i] = '0;
++      assign cu_flag_tag_o[i] = '0;
++      assign cu_flag_bits_o[i] = '0;
++    end
++
++    cn_cu_return_mux #(.T(VMERT_t), .LANES(CU_N)) u_cu_retire_mux (
++      .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++      .valid_i(cu_retire_valid), .data_i(cu_retire_data), .pop_o(cu_retire_pop),
++      .valid_o(vmeRtVld), .data_o(vmeRt), .ready_i(vmeRtRdy)
++    );
++    cn_cu_return_mux #(.T(PU2ROB_t), .LANES(CU_N)) u_cu_drain_mux (
++      .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
++      .valid_i(cu_drain_valid), .data_i(cu_drain_data), .pop_o(cu_drain_pop),
++      .valid_o(res_vme2rvv_vld), .data_o(res_vme2rvv), .ready_i(res_vme2rvv_rdy)
++    );
++
++    // The four legacy flag taps must not deliver a second copy to W2.
++    // Multi consumes all cu_flag_* slots in parallel, including in the
++    // per-Context ledger below. Zvt LSU is outside the CU operation ABI.
++    assign zvtFpexpVld = '0;
++    assign zvtFpexp = '0;
++    assign zvtFpexpTag = '0;
++    assign uop_vme2lsu_vld = 1'b0;
++    assign uop_vme2lsu = '0;
++    assign uop_lsu2vme_rdy = 1'b0;
++    assign vme_lsu_owner_err_o = |cu_lsu_err || uop_lsu2vme_vld;
++    assign zvtBusy = |cu_busy_o;
++    assign zvt_compute_done_o = |cu_compute_done;
++    assign zvt_state_committed_o = |cu_commit_valid_o;
++    assign zvt_mode_fault_o = |cu_mode_fault;
++    always_comb begin
++      zvt_mode_fault_tag_o = '0;
++      for (int i = CU_N-1; i >= 0; i--) begin
++        if (cu_mode_fault[i]) zvt_mode_fault_tag_o = cu_mode_tag[i];
++      end
++    end
++    assign zvt_mode_fault_owner_o = zvt_mode_fault_tag_o[`CN_OWNER_ID_WIDTH-1:0];
++  `else
+     // ZVT RS
+     multi_fifo_owner #(
+         .T             (ZVT_RS_t),
+@@ -1036,6 +1471,7 @@
+ 
+     assign rs_ready_zvt2dp  = ~zvt_rs_almost_full;
+   `endif
++  `endif
+ 
+     // Per-Context LSU RS (C043 W3-02): eliminates cross-Context HoL/credit
+     // contention. Eligible-head RR arbiter skips backpressured Contexts
+@@ -1330,6 +1766,7 @@
+    `endif
+ 
+   `ifdef ZVT_ON
++  `ifndef CN_CU_MULTI
+     // C046 (W3-04): Per-Context ZVT cancel latch. VME PE instructions (vtfmm) do not occupy
+     // RVV ROB entries, so a single-cycle ctx_cancel_i[c] pulse stays latched until ZVT
+     // pipeline & ZVT_RS drain (or ctx_reset_i[c] clears it).
+@@ -1390,6 +1827,7 @@
+       .flush                        (trap_flush_rvv),
+       .zvtBusy                      (zvtBusy)
+     );
++  `endif
+    `endif
+ 
+     // LSU remap (C043 W3-02: per-Context owner/txn/generation tracking table)
+@@ -1782,6 +2220,15 @@
+           end else begin
+             logic [4:0] next_zff;
+             next_zff = ctx_zvt_fflags_ledger_q[c];
++`ifdef CN_CU_MULTI
++            for (int i = 0; i < CU_N; i++) begin
++              for (int b = 0; b < `NUM_BLK; b++) begin
++                if (cu_flag_valid_o[i][b] &&
++                    owner_slot(cu_flag_tag_o[i][b][`CN_OWNER_ID_WIDTH-1:0]) == c)
++                  next_zff |= cu_flag_bits_o[i][b] & 5'b10100;
++              end
++            end
++`else
+             for (int b = 0; b < `NUM_BLK; b++) begin
+               if (cn_zvt_flags_valid_o[b] &&
+                   (owner_slot(cn_zvt_flags_tag_o[b][`CN_OWNER_ID_WIDTH-1:0]) == c)) begin
+@@ -1789,6 +2236,7 @@
+                 next_zff = next_zff | (cn_zvt_fflags_o[b] & 5'b10100);
+               end
+             end
++`endif
+             ctx_zvt_fflags_ledger_q[c] <= next_zff;
+           end
+         end
+@@ -1844,8 +2292,56 @@
+   // rvv_backend IDLE 
+   assign rvv_idle = fifo_empty_cq2de&fifo_empty_lcq2de&uq_empty&rob_empty
+                   `ifdef ZVT_ON
++                  `ifdef CN_CU_MULTI
++                    &(!zvtBusy)
++                  `else
+                     &fifo_almost_empty_rs2zvt[0]&(!zvtBusy) 
+                   `endif
++                  `endif
+                     ;
+ 
+ endmodule
++
++`ifdef CN_CU_MULTI
++// One arbitration domain per architectural endpoint. A stalled transfer
++// pins the search origin to its non-popping FIFO head. Advance only on
++// handshake, skipping empty lanes (including non-power-of-two pools).
++module cn_cu_return_mux #(
++  parameter type T = logic,
++  parameter int LANES = `CN_CU_INSTANCES
++) (
++  input  logic clk, rst_n, clear,
++  input  logic [LANES-1:0] valid_i,
++  input  T     [LANES-1:0] data_i,
++  output logic [LANES-1:0] pop_o,
++  output logic valid_o,
++  output T data_o,
++  input  logic ready_i
++);
++  localparam int W = $clog2(LANES);
++  logic [W-1:0] first_q, pick;
++  always_comb begin
++    pick = first_q;
++    valid_o = 1'b0;
++    data_o = '0;
++    for (int off = 0; off < LANES; off++) begin
++      int lane;
++      lane = (int'(first_q) + off) % LANES;
++      if (!clear && !valid_o && valid_i[lane]) begin
++        pick = W'(lane);
++        valid_o = 1'b1;
++        data_o = data_i[lane];
++      end
++    end
++  end
++  always_comb begin
++    pop_o = '0;
++    if (valid_o && ready_i) pop_o[pick] = 1'b1;
++  end
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) first_q <= '0;
++    else if (clear) first_q <= '0;
++    else if (valid_o) first_q <= ready_i ? W'((int'(pick) + 1) % LANES) : pick;
++  end
++endmodule
++`endif

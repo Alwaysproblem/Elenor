@@ -3,7 +3,7 @@
 // each handshake, then the immutable ledger owner. Never use the currently issuing Context.
 `include "rvv_backend_define.svh"
 `define CU_LED u_cu_issue.u_ledger
-`define CU_PE u_core.u_core.rvvCore.rvvCoreWrapper.core.backend.vme.zvtPeArray
+`define CU_BACKEND u_core.u_core.rvvCore.rvvCoreWrapper.core.backend
 wire cncu_submit /*verilator public_flat*/ = cu_desc_valid && mfe_desc_mux_ready;
 wire [31:0] cncu_submit_tag /*verilator public_flat*/ = cu_desc.txn_id;
 wire [511:0] cncu_submit_owner /*verilator public_flat*/ = `CU_LED.submit_owner_i;
@@ -33,7 +33,16 @@ end
 wire cncu_open_phase /*verilator public_flat*/ = |u_cu_issue.grant;
 wire cncu_control /*verilator public_flat*/ = cncu_open_phase || |u_cu_issue.consume;
 wire [63:0] cncu_grant_id /*verilator public_flat*/ = u_cu_issue.u_group.phase_i[hx_ctx];
+`ifdef CN_CU_MULTI
+wire [3:0] cncu_first /*verilator public_flat*/ = u_cu_issue.u_group.first;
+wire [3:0] cncu_second /*verilator public_flat*/ = u_cu_issue.u_group.second;
+wire [63:0] cncu_epoch /*verilator public_flat*/ = u_cu_issue.program_epoch_i[hx_ctx];
+wire [1:0] cncu_consume /*verilator public_flat*/ = u_cu_issue.consume[hx_ctx];
+wire [63:0] cncu_grant_phase /*verilator public_flat*/ = u_cu_issue.grant_id[hx_ctx];
+wire [5:0] cncu_ordinal /*verilator public_flat*/ = u_cu_issue.chain_ordinal_i;
+`else
 wire cncu_grant_mask /*verilator public_flat*/ = u_cu_issue.u_group.instances_o[hx_ctx];
+`endif
 wire [63:0] cncu_event /*verilator public_flat*/ = cu_alloc_key.local_event_id;
 wire [63:0] cncu_inc /*verilator public_flat*/ = cu_alloc_key.seq;
 wire cncu_cancel /*verilator public_flat*/ = cu_cancel_valid;
@@ -108,6 +117,181 @@ wire [31:0] cncu_vec_size /*verilator public_flat*/ = 32'(u_vec_bridge.cur_size)
 wire [31:0] cncu_vec_slot /*verilator public_flat*/ = u_vec_bridge.cur_owner.ctx_slot;
 wire [15:0] cncu_vec_gen /*verilator public_flat*/ = u_vec_bridge.cur_owner.ctx_generation;
 
+`ifdef CN_CU_MULTI
+wire [RV_RET_LANES-1:0] cncu_rv_done /*verilator public_flat*/ = rv_ret_valid & rv_ret_vtmv;
+wire cncu_rv_ctx [RV_RET_LANES] /*verilator public_flat*/;
+wire [15:0] cncu_rv_gen [RV_RET_LANES] /*verilator public_flat*/;
+wire [31:0] cncu_rv_seq [RV_RET_LANES] /*verilator public_flat*/;
+for (genvar r=0;r<RV_RET_LANES;r++) begin : g_cu_probe_vtmv
+  assign cncu_rv_ctx[r] = rv_ret_ctx[r];
+  assign cncu_rv_gen[r] = rv_ret_gen[r];
+  assign cncu_rv_seq[r] = rv_ret_seq[r];
+end
+// Use the accepted E2 lane and the independently observed mode-check lane. A
+// malformed route (including zero) must remain visible even if no RS sees it.
+wire [VME_N-1:0] cncu_e2 /*verilator public_flat*/ = vme_e2_valid & vme_e2_is_tile;
+wire [VME_N-1:0] cncu_mode /*verilator public_flat*/;
+wire [63:0] cncu_e2_tag [VME_N] /*verilator public_flat*/;
+wire [31:0] cncu_e2_pc [VME_N] /*verilator public_flat*/;
+wire [3:0] cncu_e2_class [VME_N] /*verilator public_flat*/;
+wire cncu_e2_ctx [VME_N] /*verilator public_flat*/;
+wire [3:0] cncu_e2_route [VME_N] /*verilator public_flat*/;
+wire [4:0] cncu_e2_select [VME_N] /*verilator public_flat*/;
+wire cncu_e2_group [VME_N] /*verilator public_flat*/;
+wire cncu_e2_armed [VME_N] /*verilator public_flat*/;
+wire [63:0] cncu_mode_tag [VME_N] /*verilator public_flat*/;
+wire [31:0] cncu_mode_pc [VME_N] /*verilator public_flat*/;
+wire [3:0] cncu_mode_class [VME_N] /*verilator public_flat*/;
+wire cncu_mode_ctx [VME_N] /*verilator public_flat*/;
+wire [3:0] cncu_mode_mt [VME_N] /*verilator public_flat*/;
+wire [31:0] cncu_mtype [VME_N] /*verilator public_flat*/;
+wire [31:0] cncu_vtype [VME_N] /*verilator public_flat*/;
+wire [31:0] cncu_drain_row [VME_N] /*verilator public_flat*/;
+wire [VME_N-1:0] cncu_mode_ok /*verilator public_flat*/ = vs_fire & ~vme_mode_reject;
+for (genvar l=0;l<VME_N;l++) begin : g_cu_probe_lane
+  wire c = vme_e2_ctx[l];
+  assign cncu_e2_tag[l] = vme_e2_tag_flat[64*l+:64];
+  assign cncu_e2_pc[l] = cu_phy_e2_pc[32*l+:32];
+  assign cncu_e2_class[l] = vme_e2_op_class[l];
+  assign cncu_e2_ctx[l] = c;
+  assign cncu_e2_route[l] = cu_phy_route[4*c+:4];
+  assign cncu_e2_select[l] = cu_selected_row[c];
+  assign cncu_e2_group[l] = cu_selected_group[c];
+  assign cncu_e2_armed[l] = cu_pending[c];
+  assign cncu_mode[l] = vs_valid[l] && (vs_op_class[4*l+:4] inside {[4'd4:4'd8]});
+  assign cncu_mode_class[l] = vs_op_class[4*l+:4];
+  assign cncu_mode_tag[l] = vs_robtag[l];
+  assign cncu_mode_pc[l] = vs_pc[32*l+:32];
+  assign cncu_mode_ctx[l] = vs_ctx[l];
+  assign cncu_mode_mt[l] = vs_tile_idx[4*l+:4];
+  assign cncu_mtype[l] = vs_mtype[32*l+:32];
+  assign cncu_vtype[l] = vs_vtype[32*l+:32];
+  assign cncu_drain_row[l] = cu_phy_drain_row[32*l+:32];
+end
+
+// Grant->chain state and releases are per owner, not the scalar helper head.
+wire [CONTEXT_COUNT-1:0] cncu_active /*verilator public_flat*/ = u_cu_issue.active;
+wire [CONTEXT_COUNT-1:0] cncu_phase_release /*verilator public_flat*/ = u_cu_issue.phase_release;
+wire [CONTEXT_COUNT-1:0] cncu_settled /*verilator public_flat*/ = u_cu_issue.engine_closed_i;
+wire [511:0] cncu_lease_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_phase [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0] cncu_map [2*CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0] cncu_route [2*CONTEXT_COUNT] /*verilator public_flat*/;
+wire [5:0] cncu_chain [2*CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_chain_tag [2*CONTEXT_COUNT] /*verilator public_flat*/;
+wire cncu_am_bank [2*CONTEXT_COUNT] /*verilator public_flat*/;
+wire cncu_end [2*CONTEXT_COUNT] /*verilator public_flat*/;
+for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_phase
+  assign cncu_lease_owner[c] = u_cu_issue.grant_owner[c];
+  assign cncu_phase[c] = u_cu_issue.grant_id[c];
+  for (genvar s=0;s<2;s++) begin : g_slot
+    assign cncu_map[2*c+s] = 4'(u_cu_issue.mapping[c][s]);
+    assign cncu_route[2*c+s] = 4'(u_cu_issue.routes[c][s]);
+    assign cncu_chain[2*c+s] = u_cu_issue.chain_numbers[c][s];
+    assign cncu_chain_tag[2*c+s] = u_cu_issue.chain_tags[c][s];
+    assign cncu_am_bank[2*c+s] = u_cu_issue.chain_banks[c][s];
+    assign cncu_end[2*c+s] = u_cu_issue.chain_end[c][s];
+  end
+end
+
+localparam int CU_PROBE_N = `CN_CU_INSTANCES;
+wire [3:0] cncu_busy /*verilator public_flat*/ = cu_phy_busy;
+wire [3:0] cncu_commit /*verilator public_flat*/ = cu_phy_commit_valid;
+wire [15:0] cncu_flags /*verilator public_flat*/ = cu_phy_flag_valid;
+wire [63:0] cncu_commit_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_settle /*verilator public_flat*/;
+wire [63:0] cncu_settle_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_vmert /*verilator public_flat*/;
+wire [63:0] cncu_vmert_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_retire /*verilator public_flat*/;
+wire [63:0] cncu_retire_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_drain /*verilator public_flat*/;
+wire [63:0] cncu_drain_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [7:0] cncu_drain_child [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_drain_key [CU_PROBE_N] /*verilator public_flat*/;
+wire [CU_PROBE_N-1:0] cncu_writeback /*verilator public_flat*/;
+wire [63:0] cncu_writeback_tag [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_writeback_key [CU_PROBE_N] /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cncu_push [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_push_tag [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [7:0] cncu_push_child [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [`ZVT_LMUL-1:0] cncu_pop [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_pop_tag [CU_PROBE_N][`ZVT_LMUL] /*verilator public_flat*/;
+wire [7:0] cncu_pop_child [CU_PROBE_N][`ZVT_LMUL] /*verilator public_flat*/;
+wire [7:0] cncu_pop_vl [CU_PROBE_N][`ZVT_LMUL] /*verilator public_flat*/;
+wire [7:0] cncu_pop_row [CU_PROBE_N][`ZVT_LMUL] /*verilator public_flat*/;
+wire [31:0] cncu_pop_key [CU_PROBE_N][`ZVT_LMUL] /*verilator public_flat*/;
+wire [63:0] cncu_flags_tag [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [4:0] cncu_flags_bits [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [`NUM_BLK-1:0] cncu_fpexp [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_fpexp_tag [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire cncu_fpexp_owner [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [4:0] cncu_fpexp_bits [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [63:0] cncu_pe_tag [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [63:0] cncu_pe_mask [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [31:0] cncu_lanes [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [31:0] cncu_pe_strip [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+wire [31:0] cncu_pe_mt [CU_PROBE_N][`NUM_BLK] /*verilator public_flat*/;
+for (genvar k=0;k<`NUM_DP_UOP;k++) begin : g_cu_probe_dispatch
+  assign cncu_push_tag[k] = `CU_BACKEND.rs_dp2zvt[k].rob_tag;
+  assign cncu_push_child[k] = 8'(`CU_BACKEND.rs_dp2zvt[k].uop_index);
+end
+for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
+  `define CU_ZVT `CU_BACKEND.g_cu_zvt[p]
+  `define CU_VME `CU_ZVT.vme
+  assign cncu_push[p] = `CU_ZVT.rs_push & `CU_ZVT.rs_ready;
+  assign cncu_pop[p] = `CU_VME.uopVld & `CU_VME.uopRdy;
+  for (genvar k=0;k<`ZVT_LMUL;k++) begin : g_pop
+    assign cncu_pop_tag[p][k] = `CU_VME.uop[k].rob_tag;
+    assign cncu_pop_child[p][k] = 8'(`CU_VME.uop[k].uop_index);
+    assign cncu_pop_vl[p][k] = 8'(`CU_VME.uop[k].vl);
+    assign cncu_pop_row[p][k] = 8'(`CU_VME.uop[k].tss.index);
+    assign cncu_pop_key[p][k] = 32'({`CU_VME.uop[k].flush_gen, `CU_VME.uop[k].rob_entry,
+                                     `CU_VME.uop[k].owner_id});
+  end
+  assign cncu_vmert[p] = `CU_VME.vmeRtVld && `CU_VME.vmeRtRdy;
+  assign cncu_vmert_tag[p] = `CU_VME.vmeRt.rob_tag;
+  assign cncu_commit_tag[p] = cu_phy_commit_tag[64*p+:64];
+  assign cncu_settle[p] = u_vme_engine.u_settle.completion_valid_i[p];
+  assign cncu_settle_tag[p] = u_vme_engine.u_settle.completion_tag_i[p];
+  assign cncu_retire[p] = `CU_ZVT.retire_pop;
+  assign cncu_retire_tag[p] = `CU_ZVT.retire_head.rob_tag;
+  assign cncu_drain[p] = `CU_VME.res_vme2rvv_vld && `CU_VME.res_vme2rvv_rdy;
+  assign cncu_drain_tag[p] = `CU_VME.uop[0].rob_tag;
+  assign cncu_drain_child[p] = 8'(`CU_VME.uop[0].uop_index);
+  assign cncu_drain_key[p] = 32'({`CU_VME.res_vme2rvv.flush_gen, `CU_VME.res_vme2rvv.rob_entry,
+                                  `CU_VME.res_vme2rvv.owner_id});
+  assign cncu_writeback[p] = `CU_ZVT.drain_pop;
+  assign cncu_writeback_tag[p] = `CU_ZVT.drain_head.tag;
+  assign cncu_writeback_key[p] = 32'({`CU_ZVT.drain_head.result.flush_gen,
+      `CU_ZVT.drain_head.result.rob_entry, `CU_ZVT.drain_head.result.owner_id});
+  for (genvar b=0;b<`NUM_BLK;b++) begin : g_block
+    `define CU_BLK `CU_VME.zvtPeArray.peBlkID[b].peBlock
+    `define CU_FP `CU_VME.fpexp[b]
+    localparam int F = p*`NUM_BLK+b;
+    wire [63:0] tag = `CU_BLK.blkCmd.vaInfo.rob_tag;
+    wire accepted = `CU_BLK.blkCmdVld && `CU_BLK.blkCmdRdy && !`CU_BLK.flush &&
+        !`CU_BLK.ctx_cancel_active_i[tag[`CN_OWNER_ID_WIDTH-1:0]] &&
+        `CU_BLK.blkCmd.vaInfo.fsrcFmt == fpnew_pkg::FP16ALT;
+    assign cncu_pe_mask[p][b] = accepted ? `CU_BLK.maskIn : '0;
+    assign cncu_lanes[p][b] = $countones(cncu_pe_mask[p][b])/(`HWORD_WIDTH/`BYTE_WIDTH);
+    assign cncu_pe_tag[p][b] = tag;
+    assign cncu_pe_strip[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtId);
+    assign cncu_pe_mt[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtIdx);
+    assign cncu_fpexp[p][b] = `CU_VME.fpexpVld[b] && `CU_VME.fpexpRdy[b];
+    assign cncu_fpexp_tag[p][b] = `CU_VME.fpexpTag[b];
+    assign cncu_fpexp_owner[p][b] = `CU_FP.owner_id;
+    assign cncu_fpexp_bits[p][b] = {`CU_FP.nv,`CU_FP.dz,`CU_FP.of,`CU_FP.uf,`CU_FP.nx};
+    assign cncu_flags_tag[p][b] = cu_phy_flag_tag[64*F+:64];
+    assign cncu_flags_bits[p][b] = cu_phy_flag_bits[5*F+:5];
+    `undef CU_FP
+    `undef CU_BLK
+  end
+  `undef CU_VME
+  `undef CU_ZVT
+end
+`else
+`define CU_PE `CU_BACKEND.vme.zvtPeArray
 // All four PE blocks belong to ONE physical matrix instance. Sample each actual
 // input separately: the stripmined blocks need not process the same strip this edge.
 wire [511:0] cncu_lease_owner /*verilator public_flat*/ = u_cu_issue.lease_owner;
@@ -140,4 +324,6 @@ for (genvar b=0;b<`NUM_BLK;b++) begin : g_cu_probe_mac
   `undef CU_BLK
 end
 `undef CU_PE
+`endif
+`undef CU_BACKEND
 `undef CU_LED

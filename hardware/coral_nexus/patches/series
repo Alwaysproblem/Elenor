@@ -38,3 +38,6 @@ coralnpu:w2/0508-cu-exec-n1-carrier-decode.patch
 coralnpu:w2/0509-cu-exec-n1-core-issue.patch
 coralnpu:w2/0510-cu-exec-n1-emit-build.patch
 coralnpu:w2/0511-rvv-flag-export-without-vme.patch
+coralnpu:w2/0601-cu-route-bridge.patch
+coralnpu:w3/0601-cu-zvt-pool.patch
+coralnpu:w3/0602-cu-rvv-route-bridge.patch

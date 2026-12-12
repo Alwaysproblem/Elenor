@@ -1,4 +1,5 @@
-// Included only by the dedicated CN_CU_EXEC_N1 concrete Tile. All facts below are functional pins.
+// Execution-provider pins. END drains prior work; lease release tracks only this owner's VME.
+  localparam int CU_PAIR_W=CU_INSTANCES==1 ? 1 : 2;
   assign cu_hw_tiles_o32=1; assign cu_hw_contexts_o32=CONTEXT_COUNT;
   wire cu_phys_query=(lc_ctx_program_slot[hx_ctx*64+:64]==64'(SLOT_BYTES));
   logic [13:0][63:0] cu_action;
@@ -6,9 +7,18 @@
   logic [31:0] cu_input_events,cu_output_events;
   logic [5:0] cu_chain_ordinal;
   logic cu_action_valid;
-  logic [PROG_SLOTS-1:0] cu_slot_pairs;
-  logic [CONTEXT_COUNT-1:0] cu_task_pairs;
-  cu_exec_tables #(.SLOTS(PROG_SLOTS),.SLOT_BYTES(SLOT_BYTES)) u_cu_tables(
+  logic [PROG_SLOTS-1:0][CU_PAIR_W-1:0] cu_slot_pairs;
+  logic [CONTEXT_COUNT-1:0][CU_PAIR_W-1:0] cu_task_pairs;
+`ifdef CN_CU_MULTI
+  logic [8:0][63:0] cu_operation;
+  logic cu_operation_valid;
+  logic [3:0] cu_matrix_settle;
+  for(genvar l=0;l<4;l++) begin : g_cu_settle
+    assign cu_matrix_settle[l]=vs_valid[l] && vs_op_class[l*4+:4] inside
+        {vme_policy_pkg::VME_OP_TILE_SEED,vme_policy_pkg::VME_OP_TILE_MAC,vme_policy_pkg::VME_OP_TILE_DRAIN_MV};
+  end
+`endif
+  cu_exec_tables #(.SLOTS(PROG_SLOTS),.SLOT_BYTES(SLOT_BYTES),.INSTANCES(CU_INSTANCES)) u_cu_tables(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.setup_fire_i(setup_valid_i && setup_ready_o),
     .setup_pid_i(setup_program_id_i64),.setup_ver_i(setup_version_i64),.setup_epoch_i(setup_program_epoch_i64),
     .setup_addr_i(setup_slot_i64),.setup_hash_i(setup_package_hash_i256),.valid_i(cu_table_valid_i),
@@ -16,6 +26,9 @@
     .word_i(cu_table_word_i64),.resident_i(is_resident),.ready_i(is_ready),.ident_valid_i(ident_valid & is_slot_valid),
     .pid_i(ident_pid),.ver_i(ident_ver),.epoch_i(ident_epoch),.addr_i(ident_addr),.hash_i(ident_hash),
     .active_o(cu_active_cam),.fault_o(cu_table_fault),.query_slot_i(cu_phys_query),.query_action_i(nx_instr[19:15]),
+`ifdef CN_CU_MULTI
+    .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
+`endif
     .action_o(cu_action),.binding_o(cu_binding),.action_valid_o(cu_action_valid),.frame_o(cu_frame_bytes),
     .stack_top_o(cu_stack_tops),.bindings_o(cu_binding_counts),.actions_o(),.pairs_o(cu_slot_pairs),
     .inbound_events_o(cu_input_events),.outbound_events_o(cu_output_events),.chain_ordinal_o(cu_chain_ordinal));
@@ -54,11 +67,26 @@
       cu_request_action[1]=1;
     end
   end
-  cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS)) u_cu_issue(
+  cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS),.INSTANCES(CU_INSTANCES)) u_cu_issue(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(cu_request_rs),
     .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
     .task_pairs_i(cu_task_pairs),
-    .engine_closed_i(cu_engine_closed & core_backend_drained & vec_drain & ~vec_outstanding & {CONTEXT_COUNT{!zvt_busy}}),
+    .end_drain_i(core_backend_drained & vec_drain & ~vec_outstanding),
+`ifdef CN_CU_MULTI
+    // W2 appends the seventh, immediate-only kind after the six T004 carriers.
+    .select_i(new_head && cu_helper_kind==3'd6),.operation_valid_i(cu_operation_valid),.operation_i(cu_operation),
+    .select_pc_i(cu_select_pc),.issue_seq_i(nx_owner_op_seq),.text_base_i(lc_ctx_program_text_base),
+    .redirect_i(vme_e1_redirect),.busy_i(cu_phy_busy),
+    .accept_i(vme_e2_valid & vme_e2_is_tile),.accept_ctx_i(vme_e2_ctx),.accept_tag_i(vme_e2_tag_flat),
+    .accept_step_i(vme_e2_op_class),.accept_pc_i(cu_phy_e2_pc),
+    .settle_i(cu_matrix_settle),.settle_ctx_i(vs_ctx),.settle_fire_i(vs_fire),.settle_tag_i(vs_robtag),
+    .settle_mtype_i(vs_mtype),.settle_vtype_i(vs_vtype),.settle_mt_i(vs_tile_idx),.settle_drain_i(cu_phy_drain_row),
+    .route_o(cu_phy_route),.pending_o(cu_pending),.idle_o(cu_owner_idle),.select_fire_o(cu_select_fire),
+    .selected_row_o(cu_selected_row),.selected_group_o(cu_selected_group),.reject_o(cu_route_reject),
+    .engine_closed_i(cu_engine_closed & cu_owner_idle),
+`else
+    .engine_closed_i(cu_engine_closed & {CONTEXT_COUNT{!zvt_busy}}),
+`endif
     .owner_i(ep_ctx_owner),.issue_gen_i(cu_request_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
     .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_request_action),.bind_cap_i(cu_binding),
     .chain_ordinal_i(cu_chain_ordinal),.input_mask_i(cu_input_events),.output_mask_i(cu_output_events),

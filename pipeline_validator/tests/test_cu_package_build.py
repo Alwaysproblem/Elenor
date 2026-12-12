@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import json
 import shutil
+import struct
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +22,8 @@ from pipeline_validator.compiled_program import (
   serialize_compiled_program,
 )
 from pipeline_validator.config import HardwareConfig, SimConfig
+from pipeline_validator.cosim.cu_abi import CuOperationCommit
+from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
 from pipeline_validator.cosim.program_prepare import (
   cu_staging_commit,
   load_program_release,
@@ -30,7 +33,15 @@ from pipeline_validator.cosim.run import CosimInputError, scalar_launch_setup_fo
 from pipeline_validator.execution_ir import ExecTileGroupTask, GlobalBinding
 from pipeline_validator.memory.byte_store import ByteStore
 from pipeline_validator.memory.hbm_region import HBMRegion
-from pipeline_validator.package import PackageError, encode, load_text, package_hash, verify
+from pipeline_validator.package import (
+  PackageError,
+  encode,
+  load_text,
+  package_hash,
+  seal,
+  verify,
+  verify_image,
+)
 from pipeline_validator.package.binding_ir import H, canonical
 from pipeline_validator.package.cu_policy_contract import validate_setup_policy
 from pipeline_validator.package.cu_progress import audit_cu_progress
@@ -150,13 +161,13 @@ def test_independent_release_target_is_not_interchangeable(
   assert "TARGET" in error.value.code
 
 
-def _load_args(root: Path) -> tuple[dict, dict[str, Any]]:
+def _load_args(root: Path, config: Path = CU) -> tuple[dict, dict[str, Any]]:
   side = root / "A"
   index = yaml.safe_load((root / "release.yaml").read_bytes())
   args = {
     "compiled_text": (side / "compiled_program.json").read_text(),
     "image_bytes": (side / "image.elf").read_bytes(),
-    "target": yaml.safe_load(CU.read_bytes()),
+    "target": yaml.safe_load(config.read_bytes()),
     "hw": HardwareConfig(),
     "sim": SimConfig(fidelity="runtime"),
     "actual_bindings": {n: GlobalBinding(name=n, **v) for n, v in index["launch_bindings"].items()},
@@ -273,3 +284,279 @@ def test_affine_repeated_l2_destination_rejects_linked_elf_before_publication(tm
     )
   assert rejected.value.code == "CU_L2_OUTPUT_INCOMPLETE"
   assert not out.exists()
+
+
+@pytest.fixture(scope="module")
+def operation_packages(tmp_path_factory: pytest.TempPathFactory) -> dict[int, tuple[Path, Path]]:
+  root = tmp_path_factory.mktemp("cu-operations")
+  result = {}
+  for n, name in ((2, "cu_pair_task"), (3, "cu_dual_chain")):
+    target = H / f"configs/cu_c2_n{n}.yaml"
+    proc = build(name, target, root / name)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result[n] = root / name, target
+  return result
+
+
+def test_operation_projection_binds_both_placements_and_actual_parent_sites(operation_packages):
+  modes = json.loads((H / "protocol/w3_vme_mode_tables_v1.json").read_bytes())["reference"]["modes"]
+  pairs = {row["name"]: (row["mtype"], row["vtype"]) for row in modes if row["enabled"]}
+  selector = json.loads((H / "protocol/cu_operation_known_vectors_v2.json").read_bytes())["address"]
+  for n, (root, config) in operation_packages.items():
+    target = yaml.safe_load(config.read_bytes())
+    programs = release(root, config).packages
+    identities = set()
+    for slot, pkg in programs.items():
+      (entry,) = pkg.to_dict()["binding_manifest"]["kernels"]
+      policy, link = entry["setup_policy"], entry["linked_slot"]
+      setup = cu_staging_commit(pkg, target=target, program_epoch=91)
+      assert isinstance(setup, CuOperationCommit) and setup.policy == canonical(policy)
+      projection = project_exec(pkg, target=target, program_epoch=91)
+      assert projection.identity == setup.identity
+      assert projection.identity.text_sha256 == hashlib.sha256(pkg.text).digest()
+      identities.add((projection.identity.program_id, projection.identity.text_base))
+      assert projection.identity.text_base == link["text_base"]
+      with pytest.raises(PackageError, match="CU_EXEC_TARGET"):
+        project_exec_n1(pkg, target=target, program_epoch=91)
+      data = projection.table_bytes
+      frame, low, high, demand, bindings, actions, count = struct.unpack_from("<7Q", data)
+      assert (frame, low, high, demand) == (entry["frame_envelope"]["reserved_bytes"], 0, 0, n - 1)
+      assert projection.task_pairs == demand
+      assert (bindings, actions, count) == (3, len(policy["actions"]), 3 * demand)
+      first = 8 * (7 + bindings * 3 + actions * 14)
+      words = [word for (word,) in struct.iter_unpack("<I", pkg.text)]
+      rows = list(struct.iter_unpack("<9Q", data[first:]))
+      for index, (op, raw) in enumerate(zip(policy["operations"], rows, strict=True)):
+        select = (selector << 20) | (index << 15) | (5 << 12) | 0x73
+        parents = [4 * (i + 1) for i, word in enumerate(words) if word == select]
+        assert raw == (
+          op["chain"],
+          op["step"] == "seed",
+          op["step"] == "mac",
+          op["step"] == "drain",
+          min(parents),
+          max(parents) + 4,
+          *pairs[op["mode"]],
+          op["operand_group"],
+        )
+      with pytest.raises(ValueError, match="CU_EXEC_TABLE"):
+        _ = replace(projection, table_bytes=data[:-8]).task_pairs
+      with pytest.raises(ValueError, match="CU_EXEC_TABLE"):
+        _ = replace(projection, table_version=1).task_pairs
+      proof = json.loads((root / slot / "cu_progress.json").read_bytes())
+      assert proof["text_sha256"] == projection.identity.text_sha256.hex()
+      assert proof["settled_l2_outputs"] == {"Y": [[0, 512 * demand]]}
+      for i, op in enumerate(policy["operations"]):
+        parents = [p for p in proof["matrix_parents"] if p["operation"] == i]
+        assert {p["mt"] for p in parents} == {0}
+        assert sum(p["count"] for p in parents) == (1 if op["step"] == "seed" else 16)
+        tail = op["chain"] == 1 and op["step"] == "mac"
+        assert sum(p["count"] for p in parents if p["tn"] == 12) == int(tail)
+    assert len(identities) == 2
+    rvv = yaml.safe_load((H / "configs/cu_c2_n3_rvv.yaml").read_bytes())
+    with pytest.raises(PackageError, match="CU_EXEC_TARGET"):
+      project_exec(programs["A"], target=rvv, program_epoch=91)
+
+
+def _replace_text(package: dict, args: dict, text: bytes) -> None:
+  """Update every ELF, placement and index digest, leaving semantic replay as the deciding check."""
+  image = args["image_bytes"]
+  original = bytes(verify_image(package, image))
+  assert len(text) == len(original) and text != original
+  start = image.index(original)
+  args["image_bytes"] = image[:start] + text + image[start + len(text) :]
+  sha = hashlib.sha256(args["image_bytes"]).hexdigest()
+  package["image"]["bytes_sha256"] = sha
+  link = package["binding_manifest"]["kernels"][0]["linked_slot"]
+  link["image_sha256"] = sha
+  freeze = args["slot_freeze"]
+  next(row for row in freeze["slots"] if row["name"] == link["slot"])["image_sha256"] = sha
+  freeze["packages"][link["slot"]]["image_sha256"] = sha
+  link["freeze_sha256"] = freeze_digest(freeze)
+
+
+def test_operation_replay_rejects_rehashed_metadata_and_instruction_mutations(operation_packages):
+  root, config = operation_packages[3]
+  report = json.loads((root / "A/cu_progress.json").read_bytes())
+  sites = {(r["csr"], r["operand"]): r["pc"] for r in report["helper_sites"]}
+  for defect, code in (
+    ("smaller_grant", "CU_CHAIN_ORDER"),
+    ("already_open_slot", "CU_CHAIN_ORDER"),
+    ("unopened", "CU_OPERATION_BINDING"),
+    ("missing_select", "CU_SELECT_MISSING"),
+    ("intervene", "CU_SELECT_PENDING"),
+    ("wrong_window", "CU_SELECT_PC"),
+    ("wrong_mode", "CU_SELECT_MODE"),
+    ("changed_mt", "CU_OPERATION_MT"),
+    ("duplicate_row", "CU_OPERATION_DRAIN"),
+    ("wrong_end", "CU_CHAIN_ORDER"),
+    ("wait_before_end", "CU_WAIT_BEFORE_PRODUCER"),
+    ("repeat_first_stripe", "CU_CHAIN_OUTPUT_INCOMPLETE"),
+    ("downgrade", "CU_UNPROVED_INSTRUCTION"),
+  ):
+    pkg, args = _load_args(root, config)
+    policy = pkg["binding_manifest"]["kernels"][0]["setup_policy"]
+    actions, ops = policy["actions"], policy["operations"]
+    chains = [i for i, row in enumerate(actions) if row["kind"] == "chain"]
+    seed = next(op for op in ops if op["chain"] == 1 and op["step"] == "seed")
+    mac = next(op for op in ops if op["chain"] == 1 and op["step"] == "mac")
+    drain = next(op for op in ops if op["chain"] == 1 and op["step"] == "drain")
+    if defect == "smaller_grant":
+      next(row for row in actions if row["kind"] == "phase")["instances"] = 1
+    elif defect == "already_open_slot":
+      actions[chains[1]]["logical_slot"] = actions[chains[0]]["logical_slot"]
+    elif defect == "wrong_window":
+      seed["pc_end"] = seed["pc_begin"]
+      seed["pc_begin"] -= 4  # covers the selector instead of the parent
+    elif defect == "wrong_mode":
+      mac["mode"] = "BF16-MAC-TK1"  # signed permission, but not the actual configured TK2
+    elif defect == "downgrade":
+      policy["schema"] = "cn_cu_setup_policy/v1"
+      del policy["operations"]
+    else:
+      text = bytearray(verify_image(pkg, args["image_bytes"]))
+      change = 0x13  # addi x0,x0,0
+      if defect == "unopened":
+        at = sites["nexus.cu.action.submit", chains[1]]
+      elif defect == "missing_select":
+        at = seed["pc_begin"] - 4
+      elif defect == "intervene":
+        at = seed["pc_begin"]
+      elif defect == "changed_mt":
+        at = mac["pc_begin"]
+        change = struct.unpack_from("<I", text, at)[0] | (4 << 8)
+      elif defect == "duplicate_row":
+        at = drain["pc_begin"]
+        change = struct.unpack_from("<I", text, at)[0] & ~(31 << 15)  # always drain row zero
+      elif defect == "wrong_end":
+        at = sites["nexus.cu.chain.end", 0]
+        change = struct.unpack_from("<I", text, sites["nexus.cu.chain.end", 1])[0]
+      elif defect == "wait_before_end":
+        at = sites["nexus.cu.chain.end", 1]
+        wait = sites["nexus.event.wait", actions[chains[1]]["event"]]
+        change = struct.unpack_from("<I", text, wait)[0]
+      else:
+        # Keep all C drains, RVV operations, Y stores and L2 coverage. Only stop advancing
+        # the C read pointer: the second chain would have no output despite full byte counts.
+        assert defect == "repeat_first_stripe"
+        loads = [s["pc"] for s in report["memory_spans"] if s["op"] == "lhu"]
+        pointer = (struct.unpack_from("<I", text, max(loads))[0] >> 15) & 31
+        # Find the actual positive addi ptr,ptr,step in the linked loop.
+        at = next(
+          offset
+          for offset in range(max(loads) + 4, len(text), 4)
+          if (word := struct.unpack_from("<I", text, offset)[0]) & 0xFFFFF
+          == (pointer << 15) | (pointer << 7) | 0x13
+          and 0 < word >> 20 < 2048
+        )
+      struct.pack_into("<I", text, at, change)
+      _replace_text(pkg, args, bytes(text))
+    _renew_index(pkg, args["slot_freeze"])
+    verify(pkg)
+    with pytest.raises(PackageError) as rejected:
+      seal(pkg, **args)
+    assert rejected.value.code == code, (defect, rejected.value)
+    with pytest.raises(PackageError) as rejected:
+      load_text(encode(pkg), **args)
+    assert rejected.value.code == code, (defect, rejected.value)
+
+
+def test_selector_permutation_and_a_different_aligned_mt_are_real_elf_choices(operation_packages):
+  root, config = operation_packages[2]
+  pkg, args = _load_args(root, config)
+  entry = pkg["binding_manifest"]["kernels"][0]
+  policy = entry["setup_policy"]
+  text = bytearray(verify_image(pkg, args["image_bytes"]))
+  selector = json.loads((H / "protocol/cu_operation_known_vectors_v2.json").read_bytes())["address"]
+  policy["operations"].reverse()
+  for pos in range(0, len(text), 4):
+    word = struct.unpack_from("<I", text, pos)[0]
+    if word & 0xFFF07FFF != (selector << 20) | (5 << 12) | 0x73:
+      continue
+    index = len(policy["operations"]) - 1 - ((word >> 15) & 31)
+    struct.pack_into("<I", text, pos, (word & 0xFFF07FFF) | (index << 15))
+    parent = struct.unpack_from("<I", text, pos + 4)[0]
+    if policy["operations"][index]["step"] == "drain":
+      # Replace the real row-counter initializer with lui tss, (mt4 << 27) >> 12.
+      tss = (parent >> 15) & 31
+      init = next(
+        pc
+        for pc in range(pos - 4, -1, -4)
+        if struct.unpack_from("<I", text, pc)[0] == (tss << 7) | 0x13
+      )
+      struct.pack_into("<I", text, init, (4 << 27) | (tss << 7) | 0x37)
+    else:
+      struct.pack_into("<I", text, pos + 4, parent | (4 << 8))
+  _replace_text(pkg, args, bytes(text))
+  report = audit_cu_progress(
+    bytes(text),
+    entry_offset=0,
+    policy=policy,
+    frame_envelope=entry["frame_envelope"],
+    target=args["target"],
+  )
+  assert {p["mt"] for p in report["matrix_parents"]} == {4}
+  entry["cu_progress"]["sha256"] = hashlib.sha256(canonical(report)).hexdigest()
+  _renew_index(pkg, args["slot_freeze"])
+  reloaded = load_text(encode(seal(pkg, **args)), **args)
+  projected = project_exec(reloaded, target=args["target"], program_epoch=7)
+  rows = struct.iter_unpack("<9Q", projected.table_bytes[-len(policy["operations"]) * 9 * 8 :])
+  assert [(seed, mac, drain) for _, seed, mac, drain, *_ in rows] == [(0, 0, 1), (0, 1, 0), (1, 0, 0)]
+
+
+def test_late_wait_cannot_borrow_the_task_or_peer_terminal_reservation(operation_packages):
+  root, config = operation_packages[2]
+  package, args = _load_args(root, config)
+  entry = package["binding_manifest"]["kernels"][0]
+  policy = entry["setup_policy"]
+  words = [word for (word,) in struct.iter_unpack("<I", verify_image(package, args["image_bytes"]))]
+  sites = json.loads((root / "A/cu_progress.json").read_bytes())["helper_sites"]
+  pcs = {s["csr"]: s["pc"] // 4 for s in sites if s["operand"] == 0}
+  submit, wait = pcs["nexus.cu.action.submit"], pcs["nexus.event.wait"]
+  suffix = [word for i, word in enumerate(words) if i not in (submit, wait)]
+
+  # Split one actual input into eleven disjoint, dependency-free actions. Keep the
+  # other input, all selected matrix operations, and the entire output path intact.
+  actions, events = policy["actions"], policy["events"]
+  move = actions[0]
+  size = move["byte_length"]
+  move["byte_length"] = 32
+  indices = [0]
+  for start in range(32, 321, 32):
+    idx = len(actions)
+    indices.append(idx)
+    actions.append(
+      {
+        **move,
+        "frame_offset": move["frame_offset"] + start,
+        "l2_offset": move["l2_offset"] + start,
+        "byte_length": size - start if start == 320 else 32,
+        "event": idx,
+      }
+    )
+    events.append({"after": []})
+  shift = 8 * (len(indices) - 1)
+  for op in policy["operations"]:
+    op["pc_begin"] += shift
+    op["pc_end"] += shift
+
+  def replay(batch: int) -> dict:
+    prefix: list[int] = []
+    for start in range(0, len(indices), batch):
+      group = indices[start : start + batch]
+      prefix.extend(words[submit] | (idx << 15) for idx in group)
+      prefix.extend(words[wait] | (idx << 15) for idx in group)
+    return audit_cu_progress(
+      struct.pack(f"<{len(prefix) + len(suffix)}I", *prefix, *suffix),
+      entry_offset=0,
+      policy=policy,
+      frame_envelope=entry["frame_envelope"],
+      target=args["target"],
+    )
+
+  # N2: six records for this Task including TASK_RET. Five may await consumption.
+  assert replay(5)["event_incarnations"] == {str(i): 1 for i in range(len(actions))}
+  for batch in (6, 11):
+    with pytest.raises(PackageError, match="CU_TERMINAL_CAPACITY") as error:
+      replay(batch)
+    assert error.value.field == f"ELF.text+{5 * 4:#x}"

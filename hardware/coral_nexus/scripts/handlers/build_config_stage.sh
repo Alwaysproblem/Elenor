@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build handler: CS1 libraries, CU requirements-only preparation and the separate N1 execution provider.
+# build handler: CS1 libraries, CU preparation and separately negotiated execution providers.
 #
 # --prepare-only with a cu_target (T002): strict requirements-only validation. It re-renders
 #   and byte-checks the committed CU configs, audits the target against sources independent of
@@ -7,8 +7,8 @@
 #   approved full-block decision text), then compiles GENERATED C and SV compile-time consumers
 #   of the target constants -- the C one with the pinned C004 RV32 toolchain, the SV one with
 #   the pinned C017 Verilator 5.052 inside the locked builder image (elaboration-time $error).
-#   Prepare-only does not produce or authorize a library. The full build exists for
-#   cu_c2_n1 only; physical N-way elaboration remains T007.
+#   Prepare-only does not produce or authorize a library. Full builds exist for the
+#   original RVV service at N=1,2,3; enhanced RVV is a separate target.
 #
 # --prepare-only with a cs1_target: generate + validate one cs1 target WITHOUT claiming any
 #   full Tile compile. It (1) re-renders every target from its sources and byte-compares the
@@ -117,21 +117,22 @@ PY
 
 python3 "$H/scripts/lib/gen_targets.py" --check || { echo "error: committed targets are stale or hand-edited" >&2; exit 1; }
 
-# ---- CU targets (T002/T004) ---------------------------------------------------
-# cu_c2_n1 (T004) is the ONLY cu_target with a full build: the dedicated N=1
-# execution provider library. Every other cu target stays prepare-only — the
-# full build is refused because physical N-way elaboration is T007.
-CU_EXEC_N1=0
+# ---- CU targets (T002/T004/T007) ----------------------------------------------
+CU_EXEC_N=0
 if [ "$KIND" = "cu_target" ]; then
   CU_NAME="$(python3 -c "import yaml,sys;print(yaml.safe_load(open(sys.argv[1]))['name'])" "$CFG_ABS")"
-  if [ "$prepare_only" != "1" ] && [ "$CU_NAME" = "cu_c2_n1" ]; then
-    CU_EXEC_N1=1  # fall through to the full build below
-  elif [ "$prepare_only" != "1" ]; then
-    echo "error: build: full CU build refused for $CU_NAME: physical N-way elaboration is T007; cu_c2_n1 is the only cu_target with an execution provider (prepare-only is the other real consumer)" >&2
-    exit 3
+  if [ "$prepare_only" != "1" ]; then
+    case "$CU_NAME" in
+      cu_c2_n1|cu_c2_n2|cu_c2_n3) CU_EXEC_N="${CU_NAME##*_n}" ;;
+      *) echo "error: build: full CU build refused for $CU_NAME: enhanced RVV is pending T011" >&2; exit 3 ;;
+    esac
+    if [ -n "$mutant" ] || [ "${CN_BUILD_VME_NATIVE:-0}" != 0 ] || [ "${CN_BUILD_CU_TRANSPORT:-0}" != 0 ]; then
+      echo "error: build: execution providers cannot be combined with CS1 variants or mutants" >&2
+      exit 3
+    fi
   fi
 fi
-if [ "$KIND" = "cu_target" ] && [ "$CU_EXEC_N1" != "1" ]; then
+if [ "$KIND" = "cu_target" ] && [ "$prepare_only" = "1" ]; then
   VBIN="$ROOT/out/coral_nexus/C017/build/verilator-5.052/bin/verilator_bin"
   VROOT="$ROOT/out/coral_nexus/C017/build/verilator-5.052"
   CU_IMAGE="$(python3 -c "import json;print(json.load(open('$H/env/image.lock'))['tag'])")"
@@ -208,7 +209,7 @@ verdict = {
     },
     "emitted_sha256": {fname: hashlib.sha256(text.encode()).hexdigest() for fname, text in files.items()},
     "executable_claimed": False,
-    "full_build": "rejected pending T007; no Bazel variant, no libcn_cosim.so path, no fake fallback",
+    "full_build": "not requested; prepare-only creates no library or execution receipt",
     "provider_facts": "none claimed: target fields are requirements (protocol/cu_target_v1.yaml), not library readback",
 }
 if operation is not None:
@@ -225,25 +226,30 @@ PY
   exit $?
 fi
 
-if [ "$CU_EXEC_N1" = "1" ]; then
-  # The dedicated N1 execution provider: same frozen oneTile c2 top, plus the
-  # CN_CU_EXEC_N1 exec extension (never renamed onto an old library).
-  read -r TARGET_NAME CTX_COUNT CONSTRAINTS_SHA <<<"$(python3 - "$CFG_ABS" <<'PY'
+if [ "$CU_EXEC_N" != "0" ]; then
+  EXEC_TARGET="$(python3 - "$CFG_ABS" "$H" "$CU_EXEC_N" <<'PY'
 import sys
 from pathlib import Path
 import yaml
+sys.path.insert(0, str(Path(sys.argv[2]) / "scripts/lib"))
+import cu_targets
 cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
-print(cfg["name"], cfg["capabilities"]["context_count"], cfg["capabilities_sha256"])
+cu_targets.validate(cfg)
+caps = cfg["capabilities"]
+if caps["physical_instance_count"] != int(sys.argv[3]) or caps["rvv_service_variant"] != "original":
+    raise SystemExit("error: full CU execution requires the selected N and original RVV service")
+print(cfg["name"], caps["context_count"], cfg["capabilities_sha256"])
 PY
-)"
-  if [ "$TARGET_NAME" != "cu_c2_n1" ]; then
-    echo "error: build: exec provider selected for non-cu_c2_n1 target '$TARGET_NAME'" >&2
+)" || exit 3
+  read -r TARGET_NAME CTX_COUNT CONSTRAINTS_SHA <<<"$EXEC_TARGET"
+  if [ "$TARGET_NAME" != "cu_c2_n$CU_EXEC_N" ]; then
+    echo "error: build: execution provider does not match target '$TARGET_NAME'" >&2
     exit 3
   fi
   VARIANT=c2
   VME_NATIVE=0
   CU_TRANSPORT=0
-  BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_n1.so"
+  BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_n${CU_EXEC_N}.so"
 else
 
 
@@ -385,6 +391,17 @@ bash "$H/scripts/lib/materialize.sh" \
   --sources coralnpu > "$out/materialize.log" 2>&1 || {
   echo "error: build: materialize failed; see $out/materialize.log" >&2; exit 1; }
 MANIFEST_SHA="$(sha256sum "$WORK/materialize_manifest.json" | awk '{print $1}')"
+EXEC_SOURCE_SHA=""
+if [ "$CU_EXEC_N" -gt 1 ]; then
+  EXEC_SOURCE_SHA="$(python3 - "$ROOT" "$WORK/materialize_manifest.json" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
+print(source_receipt(Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes())))
+PY
+)" || exit 1
+fi
 echo "[build] materialized fresh work root: $WORK (manifest sha256 $MANIFEST_SHA)"
 mutation_sha=""
 if [ -n "$mutant" ]; then
@@ -554,7 +571,7 @@ fi
 [ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
 LIB_SHA="$(cat "$out/library.sha256")"
 
-python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" "$CU_EXEC_N1" <<'PY' || exit 1
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" "$CU_EXEC_N" "$EXEC_SOURCE_SHA" <<'PY' || exit 1
 import json, sys
 from pathlib import Path
 
@@ -578,6 +595,9 @@ meta = {
         "vendor_dir": "out/coral_nexus/C005/work-coralnpu/vendor-cache",
     },
 }
+if int(sys.argv[13]) > 1:
+    meta[f"cu_exec_n{sys.argv[13]}"] = True
+    meta["cu_source_sha256"] = sys.argv[14]
 if sys.argv[9]:
     meta["mutation"] = {"name": sys.argv[9], "sha256": sys.argv[10]}
 # The in-container dlopen smoke wrote REAL provider facts next to the library; bind them into
@@ -595,17 +615,18 @@ print(json.dumps(meta, indent=2, sort_keys=True))
 PY
 echo "[build] libcn_cosim.so ($TARGET_NAME, sha256 $LIB_SHA) at $out/libcn_cosim.so"
 
-# ---- CN_CU_EXEC_N1 (T004): the dedicated N=1 execution provider smoke. Real
-# facts only: exported symbols, sealed digest agreement with the overlaid
-# artifacts, version/size canaries, the cross-mode refusals and a positive
-# bind/attach from the signed candidate vectors on a real session.
-if [ "$CU_EXEC_N1" = "1" ]; then
+# Real-model execution readback: exact version/size, digests, shape,
+# counted A/B construction, atomic attach and both cross-mode refusals.
+if [ "$CU_EXEC_N" -gt 0 ]; then
 docker run --rm -i --network=none --user "$(id -u):$(id -g)" \
-  -v "$WORK:/work:ro" -v "$out:/out" "$image" python3 - <<'PYEOF' || exit 1
-import ctypes, hashlib, json, struct
+  -e "CU_EXEC_N=$CU_EXEC_N" -v "$WORK:/work:ro" -v "$out:/out" "$image" python3 - <<'PYEOF' || exit 1
+import ctypes, hashlib, json, os, struct, yaml
 from pathlib import Path
 
 out = Path("/out")
+instances = int(os.environ["CU_EXEC_N"])
+version = 1 if instances == 1 else 2
+provider = f"cu_exec_n{instances}"
 lib = ctypes.CDLL(str(out / "libcn_cosim.so"))
 
 class Caps(ctypes.Structure):
@@ -623,33 +644,54 @@ caps_fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(Caps), ctypes.c_uint32]
 # canary: wrong version / short output write NOTHING
 bad = Caps()
 bad.version = 0xDEAD
-if caps_fn(2, ctypes.byref(bad), ctypes.sizeof(Caps)) == 0 or bad.version != 0xDEAD:
+if caps_fn(3 - version, ctypes.byref(bad), ctypes.sizeof(Caps)) == 0 or bad.version != 0xDEAD:
   raise SystemExit("exec smoke: wrong-version caps query must refuse without writing")
-if caps_fn(1, ctypes.byref(bad), ctypes.sizeof(Caps) - 1) == 0 or bad.version != 0xDEAD:
+if caps_fn(version, ctypes.byref(bad), ctypes.sizeof(Caps) - 1) == 0 or bad.version != 0xDEAD:
   raise SystemExit("exec smoke: short caps output must refuse without writing")
 
 caps = Caps()
-if caps_fn(1, ctypes.byref(caps), ctypes.sizeof(Caps)) != 0:
+if caps_fn(version, ctypes.byref(caps), ctypes.sizeof(Caps)) != 0 or caps.version != version:
   raise SystemExit("exec smoke: caps query failed")
 
-work = Path("/work/coralnpu")
-cand = json.loads((work / "nexus/protocol/cu_exec_n1_candidate.json").read_bytes())
-freeze = json.loads((work / "nexus/protocol/CU_PROTOCOL_FREEZE.v2.json").read_bytes())
+protocol = Path("/work/coralnpu/nexus/protocol")
+candidate = protocol / ("cu_exec_n1_candidate.json" if instances == 1 else "cu_exec_multi.json")
+cand = json.loads(candidate.read_bytes())
+freeze = json.loads((protocol / f"CU_PROTOCOL_FREEZE.v{version+1}.json").read_bytes())
+cfg_doc = yaml.safe_load((protocol / f"cu_c2_n{instances}.yaml").read_bytes())
+target = hashlib.sha256(json.dumps(cfg_doc["capabilities"], sort_keys=True, separators=(",", ":")).encode()).digest()
+if target.hex() != cfg_doc["capabilities_sha256"] or (instances == 1 and target.hex() != cand["target_caps_sha256"]):
+  raise SystemExit("exec smoke: inconsistent target digest")
+if cand["t002_candidate_sha256"] != freeze["candidate_sha256"]:
+  raise SystemExit("exec smoke: stale T002 predecessor")
 digests = {
-  "contract_sha256": hashlib.sha256((work / "nexus/protocol/cu_exec_n1_candidate.json").read_bytes()).digest(),
-  "target_sha256": bytes.fromhex(cand["target_caps_sha256"]),
+  "contract_sha256": hashlib.sha256(candidate.read_bytes()).digest(),
+  "target_sha256": target,
   "t002_candidate_sha256": bytes.fromhex(freeze["candidate_sha256"]),
 }
 for field, expect in digests.items():
   got = bytes(getattr(caps, field))
   if got != expect:
     raise SystemExit(f"exec smoke: caps {field} {got.hex()} != overlaid artifact {expect.hex()}")
-if (caps.tile_count, caps.context_count, caps.physical_instance_count) != (1, 2, 1):
-  raise SystemExit("exec smoke: cu_hw readback shape is not 1/2/1")
+if (caps.tile_count, caps.context_count, caps.physical_instance_count) != (1, 2, instances):
+  raise SystemExit(f"exec smoke: cu_hw readback shape is not 1/2/{instances}")
 
-# Positive bind/attach from the SIGNED candidate vectors (independent tables;
-# synthetic-but-strictly-geometric setups — the Loader's real ELF identity is
-# the host acceptance's job, not this container smoke's).
+# Structural inputs, not execution evidence. Reuse the signed action vector;
+# v2 appends independently selected overlapping operation permissions.
+if instances == 1:
+  vectors = [cand["vectors"][name] for name in ("cu_affine_frame", "cu_fuse_matmul_relu")]
+else:
+  base = json.loads((protocol / "cu_exec_n1_candidate.json").read_bytes())
+  actions = base["vectors"]["cu_fuse_matmul_relu"]
+  ref = json.loads((protocol / "w3_vme_mode_tables_v1.json").read_bytes())["reference"]
+  modes = {r["name"]: (r["mtype"], r["vtype"]) for r in ref["modes"] if r["enabled"] is True}
+  vectors = []
+  for mode in ("BF16-MAC-TK1", "BF16-MAC-TK2"):
+    ops = [
+      [0, 1, 0, 0, 4, 328, *modes["FP32-MAC"], 0],
+      [0, 0, 1, 0, 4, 328, *modes[mode], 1],
+      [0, 0, 0, 1, 4, 328, *modes["FP32-MAC"], 0],
+    ]
+    vectors.append([[*actions[0], len(ops)], *actions[1:], *ops])
 class Setup(ctypes.Structure):
   _fields_ = [
     ("program_id", ctypes.c_uint64), ("version", ctypes.c_uint64),
@@ -687,18 +729,18 @@ setups = (Setup * 2)()
 commits = (Commit * 2)()
 uploads = (Upload * 2)()
 tables = []
-for j, name in enumerate(("cu_affine_frame", "cu_fuse_matmul_relu")):
-  blob = b"".join(struct.pack("<Q", w) for row in cand["vectors"][name] for w in row)
+for j, vector in enumerate(vectors):
+  blob = b"".join(struct.pack("<Q", w) for row in vector for w in row)
   tables.append((ctypes.c_uint8 * len(blob)).from_buffer_copy(blob))
   s = setups[j]
   s.program_id, s.version, s.program_epoch = j + 1, 1, EPOCH64 + j
-  s.slot_address = s.text_base = j * 4096
+  s.slot_address = s.text_base = j * (cfg_doc["memory"]["itcm_bytes"] // 2)
   s.text_bytes, s.entry_pc = 328, s.text_base
   for arr in (s.package_hash, s.text_sha256):
     for k in range(32):
       arr[k] = (j * 31 + k) & 0xFF
   commits[j].setup = s
-  commits[j].target_sha256[:] = bytes.fromhex(cand["target_caps_sha256"])
+  commits[j].target_sha256[:] = target
   commits[j].table_sha256[:] = hashlib.sha256(blob).digest()
   commits[j].table_bytes = len(blob)
   uploads[j].setup = s
@@ -722,11 +764,11 @@ sim = ctypes.c_void_p()
 # hardware readback is authoritative: a wrong expected shape must be refused
 wrong = Caps.from_buffer_copy(caps)
 wrong.tile_count = 2
-if bind_fn(1, ctypes.byref(wrong), ctypes.sizeof(Caps), ctypes.byref(cfg),
+if bind_fn(version, ctypes.byref(wrong), ctypes.sizeof(Caps), ctypes.byref(cfg),
            ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
            ctypes.byref(sim)) != 4 or sim.value:
   raise SystemExit("exec smoke: bind must refuse a wrong cu_hw shape (readback, not self-report)")
-rc = bind_fn(1, ctypes.byref(caps), ctypes.sizeof(Caps), ctypes.byref(cfg),
+rc = bind_fn(version, ctypes.byref(caps), ctypes.sizeof(Caps), ctypes.byref(cfg),
              ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
              ctypes.byref(sim))
 if rc != 0 or not sim.value:
@@ -742,9 +784,15 @@ lib.bp_tick.restype = ctypes.c_int
 lib.bp_tick.argtypes = [ctypes.c_void_p]
 if lib.bp_tick(sim) != 2:
   raise SystemExit("exec smoke: tick before attach/frozen exec drive must refuse")
-if attach_fn(sim, 1, uploads, 2, ctypes.sizeof(Upload)) != 0:
-  raise SystemExit("exec smoke: attach from the signed vectors failed")
-if attach_fn(sim, 1, uploads, 2, ctypes.sizeof(Upload)) != 2:
+uploads[1].setup.program_epoch ^= 1 << 40
+if attach_fn(sim, version, uploads, 2, ctypes.sizeof(Upload)) != 4:
+  raise SystemExit("exec smoke: uncounted second-slot high epoch bits were accepted")
+uploads[1].setup.program_epoch ^= 1 << 40
+if attach_fn(sim, 3 - version, uploads, 2, ctypes.sizeof(Upload)) != 4:
+  raise SystemExit("exec smoke: wrong projection version accepted")
+if attach_fn(sim, version, uploads, 2, ctypes.sizeof(Upload)) != 0:
+  raise SystemExit("exec smoke: atomic retry with both correct vectors failed")
+if attach_fn(sim, version, uploads, 2, ctypes.sizeof(Upload)) != 2:
   raise SystemExit("exec smoke: a second attach must be refused")
 lib.bp_destroy.argtypes = [ctypes.c_void_p]
 lib.bp_destroy.restype = None
@@ -759,13 +807,13 @@ legacy = lib.bp_begin(ctypes.byref(BeginCfg(abi_version=2, tile_count=1,
 if not legacy:
   raise SystemExit("exec smoke: legacy bp_begin failed")
 legacy_h = ctypes.c_void_p(legacy)
-if attach_fn(legacy_h, 1, uploads, 2, ctypes.sizeof(Upload)) != 2:
+if attach_fn(legacy_h, version, uploads, 2, ctypes.sizeof(Upload)) != 2:
   raise SystemExit("exec smoke: exec attach must refuse a legacy handle")
 lib.bp_destroy(legacy_h)
 
 facts = {
-  "schema": "cn_cu_exec_n1_readback/v1",
-  "method": "in-container dlopen of the built cu_exec_n1 provider",
+  "schema": f"cn_{provider}_readback/v{version}",
+  "method": f"in-container dlopen of the built {provider} provider",
   "caps": {
     "version": int(caps.version),
     "tile_count": int(caps.tile_count),
@@ -782,34 +830,37 @@ facts = {
     "bare bp_drive on exec handle refused (CN_ERR_STATE)",
     "v1 bp_cu_attach on exec handle refused",
     "tick before attach refused (CN_ERR_STATE)",
+    "wrong high epoch in second slot and wrong projection version refused before atomic retry",
     "second attach refused",
     "exec attach on legacy bp_begin handle refused (CN_ERR_STATE)",
   ],
-  "positive": "caps digests == overlaid artifacts; signed-vector bind+attach on a real session",
+  "positive": "caps digests == overlaid artifacts; two-slot structural bind+attach on a real session",
   "program_epoch_64bit_preserved": True,
 }
-(out / "cu_exec_n1_readback.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
-print("cu_exec_n1 readback: " + json.dumps(facts["caps"], sort_keys=True))
+(out / f"{provider}_readback.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
+print(f"{provider} readback: " + json.dumps(facts["caps"], sort_keys=True))
 PYEOF
 fi
 
 # The exec provider smoke ran after the receipt above; bind its REAL readback
 # facts into the same receipt (fail closed when the flag says they must exist).
-if [ "$CU_EXEC_N1" = "1" ]; then
-python3 - "$out" <<'PY' || exit 1
+if [ "$CU_EXEC_N" -gt 0 ]; then
+python3 - "$out" "$CU_EXEC_N" <<'PY' || exit 1
 import json, sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
 meta = json.loads((out / "build_meta.json").read_text())
-readback = out / "cu_exec_n1_readback.json"
+key = f"cu_exec_n{sys.argv[2]}_readback"
+version = 1 if sys.argv[2] == "1" else 2
+readback = out / f"{key}.json"
 if not readback.is_file():
-    raise SystemExit("cu_exec_n1 readback missing: the exec build receipt must carry real provider facts")
+    raise SystemExit(f"{key} missing: the exec build receipt must carry real provider facts")
 facts = json.loads(readback.read_text())
-if facts.get("schema") != "cn_cu_exec_n1_readback/v1":
-    raise SystemExit("cu_exec_n1_readback.json carries an unknown schema")
-meta["cu_exec_n1_readback"] = facts
+if facts.get("schema") != f"cn_{key}/v{version}":
+    raise SystemExit(f"{key}.json carries an unknown schema")
+meta[key] = facts
 (out / "build_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
-print("build_meta bound with cu_exec_n1_readback")
+print(f"build_meta bound with {key}")
 PY
 fi

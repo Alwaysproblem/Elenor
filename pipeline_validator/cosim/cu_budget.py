@@ -69,7 +69,7 @@ def _approved_capacity(name: str) -> CuCapacity:
   # Never depend on a raw scenario or the target generator's development inputs.
   path = H / f"configs/{name}.yaml"
   raw = path.read_bytes()
-  freeze = json.loads((H / "protocol/CU_PROTOCOL_FREEZE.v2.json").read_bytes())
+  freeze = json.loads((H / "protocol/CU_PROTOCOL_FREEZE.v3.json").read_bytes())
   members = freeze["candidate"]["members"]
   if hashlib.sha256(raw).hexdigest() != members.get(str(path.relative_to(REPO))):
     raise ValueError(f"CU_EXEC_TARGET: {name} differs from the approved configuration")

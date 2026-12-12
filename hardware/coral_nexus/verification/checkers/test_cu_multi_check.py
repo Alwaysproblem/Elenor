@@ -1,0 +1,469 @@
+"""T007 narrow checker controls and differential regrading of real passive captures.
+
+The unit-level lane tests below do not construct an execution witness. For an
+end-to-end mutation receipt use regrade_run on an already closed native pair.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+import yaml
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts, read_pair
+from hardware.coral_nexus.verification.checkers.cu_multi_check import (
+  _compute,
+  _drain_fence,
+  _Instance,
+  _intersection,
+  _release_fence,
+  _simultaneous_return,
+  check_multi,
+)
+from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, decode_tss
+from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
+from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
+
+
+def _chain(ctx: int, slot: int, n: int) -> Chain:
+  routes = (ctx,) if n == 2 else (0, 2)
+  grant = PhaseGrant(TaskKey(1, 1, ctx, ctx), ContextKey(0, ctx, 7), 9, 5, routes)
+  return Chain(ChainBinding(grant, slot, 1, slot, 0, routes[slot]), {})
+
+
+def _parent(chain: Chain, step: str, seq: int, row: int = 1) -> Parent:
+  tag = (7 << 45) | (seq << 13) | chain.binding.grant.context.ctx_slot
+  mode = "BF16-MAC-TK2" if step == "mac" else "FP32-MAC"
+  matrix = MatrixParent(chain.binding, seq, 32, step, mode, 0, row if step == "drain" else None)
+  parent = Parent(matrix, 0, 0, 12 if step == "mac" else 16, 32, 80, tag, accepted=20, checked=21)
+  parent.pushed = parent.children
+  chain.parents.append(parent)
+  return parent
+
+
+def test_simultaneous_flags_must_cross_instances_not_just_pe_blocks() -> None:
+  assert _simultaneous_return(18, 0, 0x0003) is None
+  assert _simultaneous_return(18, 0, 0x00F0) is None
+  witness = _simultaneous_return(19, 0, 0x0403)
+  assert witness is not None
+  assert (witness["flag_instances"], witness["flag_mask"]) == (0b101, 0x0403)
+
+
+@pytest.mark.parametrize("mt", [0, 4, 8, 12])
+def test_drain_selector_keeps_aligned_tile_separate_from_row(mt: int) -> None:
+  tss = (mt << 27) | 11
+  assert decode_tss(tss) == (mt, 11)
+  for bit in (4, 24, 31):
+    with pytest.raises(CaptureError, match="invalid drain TSS"):
+      decode_tss(tss | (1 << bit))
+
+
+def test_equal_popcount_cannot_replace_the_actual_tail_columns() -> None:
+  chain = _chain(0, 1, 3)
+  parent = _parent(chain, "mac", 15)
+  tag = parent.tag
+  assert tag is not None
+  beat = {
+    "stage": "bf16_pe_accept",
+    "tag": tag,
+    "mt_index": 0,
+    "pe_block": 3,
+    "strip": 0,
+    "mask": 0x0000FFFF0000FFFF,
+    "valid_lanes": 16,
+  }
+  _compute(31, [beat], chain, {tag: parent}, Counts())
+  assert chain.macs == {31: 16}
+  with pytest.raises(CaptureError, match="masked PE"):
+    _compute(32, [beat | {"strip": 1, "mask": 0xFFFF0000FFFF0000}], chain, {tag: parent}, Counts())
+
+
+def test_same_mt_and_op_seq_on_other_owner_do_not_authorize_a_beat() -> None:
+  left = _chain(0, 0, 2)
+  right = _chain(1, 0, 2)
+  parent = _parent(left, "mac", 42)
+  _parent(right, "mac", 42)
+  tag = parent.tag
+  assert tag is not None
+  with pytest.raises(CaptureError, match="own accepted MAC"):
+    _compute(31, [{"tag": tag}], right, {tag: parent}, Counts())
+
+
+@pytest.mark.parametrize("lost", ["settle", "commit", "vmert"])
+def test_missing_lane_cannot_be_replaced_by_a_peer_completion(lost: str) -> None:
+  a, b = _chain(0, 0, 2), _chain(1, 0, 2)
+  for ctx, chain in enumerate((a, b)):
+    parent = _parent(chain, "seed", 10)
+    pipe = _Instance()
+    tag = parent.tag
+    assert tag is not None
+    pipe.rs.append((tag, 0))
+    pop = {"stage": "rs_pop", "tag": tag, "child": 0, "lane": 0, "rob_key": ctx}
+    pipe.check(40, [pop], chain, {tag: parent})
+    assert not pipe.closed()
+    events = [{"stage": s, "tag": tag} for s in ("vmert", "commit", "settle") if not ctx or s != lost]
+    if not ctx:
+      assert pipe.check(44, events, chain, {tag: parent}) == (1, 0)
+    else:
+      with pytest.raises(CaptureError, match="settlement lane disagree"):
+        pipe.check(44, events, chain, {tag: parent})
+
+
+def test_flag_cutoff_is_physical_commit_not_scalar_delivery() -> None:
+  chain = _chain(1, 0, 2)
+  parent = _parent(chain, "mac", 23)
+  parent.vmert = 36
+  parent.strips[0] = 4
+  tag = parent.tag
+  assert tag is not None
+  delta = {"tag": tag, "pe_block": 0, "bits": 4}
+  pair: list[dict] = [delta | {"stage": "fpexp", "ctx_slot": 1}, delta | {"stage": "flags"}]
+  pipe = _Instance()
+  assert pipe.check(36, pair, chain, {tag: parent}) == (0, 1)
+  with pytest.raises(CaptureError, match="without active PE work"):
+    pipe.check(37, pair, chain, {tag: parent})
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_drain_store_fenced_by_own_row_and_own_end(which: int) -> None:
+  chain = _chain(0, 0, 2)
+  chain.macs[25] = 32
+  chain.ended, chain.end_seq = 64, 23
+  chain.entry["published"] = 66
+  # The instruction order is not a substitute for the row index.
+  high = _parent(chain, "drain", 14, row=1)
+  low = _parent(chain, "drain", 18, row=0)
+  high.delivered, high.narrow_seq, high.store_seq = 30, 15, 21
+  low.delivered, low.narrow_seq, low.store_seq = 40, 19, 20
+  stores = [
+    {"offset": 128, "length": 32, "op_seq": 20, "accepted": 41, "closed": 46},
+    {"offset": 160, "length": 32, "op_seq": 21, "accepted": 52, "closed": 63},
+  ]
+
+  def grade() -> None:
+    _drain_fence(stores, {0: chain}, start=128, block_bytes=64, row_bytes=32)
+
+  grade()
+  assert [(s["drain_row"], s["rv_done"]) for s in stores] == [(0, 40), (1, 30)]
+  store = stores[which]
+  seq = store["op_seq"]
+  store["op_seq"] = store["narrow_seq"]
+  with pytest.raises(CaptureError, match="retired vse16"):
+    grade()
+  store["op_seq"] = seq
+  accepted = store["accepted"]
+  store["accepted"] = store["rv_done"]
+  with pytest.raises(CaptureError, match="before own row retirement"):
+    grade()
+  store["accepted"] = accepted
+  for late in (chain.ended, chain.ended + 1):
+    store["closed"] = late
+    with pytest.raises(CaptureError, match="before END"):
+      grade()
+
+
+def test_release_cannot_wait_for_postprocessing_or_stop() -> None:
+  chains = {i: _chain(0, i, 3) for i in (0, 1)}
+  chains[0].entry["published"] = 51
+  chains[1].entry["published"] = 43
+  for released in (43, 52):
+    with pytest.raises(CaptureError, match="final W6"):
+      _release_fence(released, 109, chains)
+  for stop in (50, 51):
+    with pytest.raises(CaptureError, match="STOP"):
+      _release_fence(51, stop, chains)
+
+
+def test_drain_cannot_reuse_a_different_child_of_the_same_parent() -> None:
+  chain = _chain(0, 0, 2)
+  parent = _parent(chain, "drain", 31)
+  tag = parent.tag
+  assert tag is not None
+  pipe = _Instance()
+  pipe.rs.append((tag, 0))
+  common = {"tag": tag, "child": 0, "rob_key": 10}
+  pipe.check(
+    29,
+    [common | {"stage": "rs_pop", "lane": 0, "row": 1}, common | {"stage": "drain"}],
+    chain,
+    {tag: parent},
+  )
+  with pytest.raises(CaptureError, match="vector drain writeback"):
+    pipe.check(30, [{"tag": tag, "stage": "writeback", "rob_key": 12}], chain, {tag: parent})
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_only_actual_edge_sets_count_even_if_both_windows_overlap(n: int) -> None:
+  a = _chain(0, 0, n)
+  b = _chain(1, 0, n) if n == 2 else _chain(0, 1, n)
+  _parent(a, "mac", 12)
+  _parent(b, "mac", 12 if n == 2 else 14)
+  a.macs = {35: 32, 37: 32}
+  b.macs = {36: 32, 38: 32}
+  if n == 2:
+    assert _intersection([a], n) == []
+  with pytest.raises(CaptureError, match="no same-DUT-edge"):
+    _intersection([a, b], n)
+  b.macs[37] = 16
+  hits = _intersection([a, b], n)
+  assert [h["edge"] for h in hits] == [37]
+  assert [item["valid_lanes"] for item in hits[0]["instances"]] == [32, 16]
+
+
+def regrade_mutations(rows: list[dict], window: dict, **kwargs) -> dict:
+  """Mutate one obligation at a time without altering source captures or retirements."""
+  positive = check_multi(rows, window, **kwargs)
+  shared = positive["common_mac_edges"]
+  if not shared:
+    raise ValueError("need the N2 dual or N3 same-mt positive control")
+  concurrent = shared[0]["edge"]
+  returns = positive["simultaneous_returns"]
+  commits = [r["edge"] for r in returns if r["commit_mask"].bit_count() >= 2]
+  flags = [r["edge"] for r in returns if r["flag_instances"].bit_count() >= 2]
+  evidence = {}
+  attempt = rows.copy()
+
+  def reject(name: str, changes: dict[int, dict], *, reason: str = "", **details) -> None:
+    index = next(iter(changes))
+    changed = changes[index]
+    for i, replacement in changes.items():
+      attempt[i] = replacement
+    try:
+      check_multi(attempt, window, **kwargs)
+    except CaptureError as exc:
+      if exc.verdict not in ("FAIL", "INCOMPLETE"):
+        raise
+      if reason and (exc.verdict != "FAIL" or reason not in str(exc)):
+        raise AssertionError(f"{name} failed for the wrong reason: {exc}") from exc
+      evidence[name] = {"edge": changed["edge"], "instance": changed["instance"], "reason": str(exc)}
+      evidence[name].update(details)
+    else:
+      raise AssertionError(f"real-row mutation survived: {name}")
+    finally:
+      for i in changes:
+        attempt[i] = rows[i]
+
+  def change(name: str, field: str, stage: str, key: str = "", bit: int = 0, edge: int | None = None):
+    for i, row in enumerate(rows):
+      if edge is not None and edge != row["edge"]:
+        continue
+      for j, event in enumerate(row.get(field, ())):
+        if event["token_kind" if field == "terminal" else "stage"] != stage:
+          continue
+        if key == "drain_row" and event["class"] != 6:
+          continue
+        changed = deepcopy(row)
+        if key:
+          changed[field][j][key] ^= 1 << bit
+        else:
+          changed[field].pop(j)
+        reject(name, {i: changed})
+        return
+    raise AssertionError(f"missing genuine source for {name}")
+
+  change("missing_e2", "frontend", "e2")
+  change("foreign_pc", "frontend", "e2", "pc", 2)
+  change("wrong_operation", "frontend", "e2", "operation")
+  change("misrouted_parent", "frontend", "e2", "instance_mask")
+  change("wrong_generation", "frontend", "e2", "tag", 45)
+  change("wrong_mode", "frontend", "mode", "mtype")
+  change("wrong_drain_mt", "frontend", "mode", "drain_row", 29)
+  change("wrong_drain_row", "frontend", "mode", "drain_row")
+  change("wrong_drain_pattern", "frontend", "mode", "drain_row", 24)
+  change("missing_dispatch", "pipeline", "rs_push")
+  change("missing_pe", "compute", "bf16_pe_accept", edge=concurrent)
+  change("other_rob_slot", "compute", "bf16_pe_accept", "tag", 1, concurrent)
+  change("wrong_mask", "compute", "bf16_pe_accept", "mask", 0, concurrent)
+  change("lost_settlement", "pipeline", "settle", edge=commits[0] if commits else None)
+  change("missing_flags", "pipeline", "flags", edge=flags[0] if flags else None)
+  change("wrong_drain_child", "pipeline", "writeback", "rob_key", 1)
+  change("missing_drain_retirement", "frontend", "rv_done")
+  change("wrong_terminal", "terminal", "w6_store", "incarnation")
+  index = next(i for i, row in enumerate(rows) if row["edge"] == concurrent and row["compute"])
+  changed = deepcopy(rows[index])
+  changed["owner"]["task_key"]["task_id"] ^= 1
+  reject("wrong_task", {index: changed})
+  reject("wrong_phase", {index: rows[index] | {"phase_generation": rows[index]["phase_generation"] + 1}})
+
+  n = positive["instances"]
+  first = window["first_edge"]
+
+  def tile_index(edge: int) -> int:
+    lo = (edge - first) * n
+    return next(i for i in range(lo, lo + n) if not rows[i]["instance"])
+
+  # Only move a single real handshake across otherwise empty vector bus
+  # cycles. An unrelated request/response ordering error earns no credit.
+  def retime_store(early: bool) -> None:
+    for ctx, task in positive["tasks"].items():
+      for store in task["drain_stores"]:
+        if early:
+          source, target = store["accepted"], store["rv_done"]
+          name, reason = "early_drain_request", "before own row retirement"
+        else:
+          source, target = store["closed"], store["chain_end"] + 1
+          name, reason = "late_drain_response", "before END"
+        if any(
+          rows[tile_index(e)]["vector"] is not None
+          for e in range(min(source, target), max(source, target) + 1)
+          if e != source
+        ):
+          continue
+        old, new = tile_index(source), tile_index(target)
+        reject(
+          name,
+          {old: rows[old] | {"vector": None}, new: rows[new] | {"vector": rows[old]["vector"]}},
+          reason=reason,
+          to_edge=target,
+          ctx_slot=ctx,
+          logical_chain=store["logical_chain"],
+          drain_row=store["drain_row"],
+          op_seq=store["op_seq"],
+        )
+        return
+    raise AssertionError("no uncontended measured drain handshake to retime")
+
+  retime_store(True)
+  retime_store(False)
+  # Relabel both halves with a genuine intervening narrowing sequence.
+  # Owner, address, edge and request/response pairing remain unchanged.
+  store = next(iter(positive["tasks"].values()))["drain_stores"][0]
+  retagged = {}
+  for edge in (store["accepted"], store["closed"]):
+    i = tile_index(edge)
+    retagged[i] = rows[i] | {"vector": rows[i]["vector"] | {"op_seq": store["narrow_seq"]}}
+  reject(
+    "wrong_drain_store_seq",
+    retagged,
+    reason="retired vse16.v",
+    op_seq=store["op_seq"],
+    replaced_by=store["narrow_seq"],
+    response_edge=store["closed"],
+    address=store["address"],
+  )
+
+  # Model an instance-zero-only export, then the stronger loss of both
+  # source and delivered flags. Keep the Tile valid mask consistent in both.
+  for drop_source in (False, True):
+    removed = {"flags", "fpexp"} if drop_source else {"flags"}
+    replacements = {}
+    for i, row in enumerate(rows):
+      if not row["instance"] or not any(e["stage"] in removed for e in row["pipeline"]):
+        continue
+      replacements[i] = row | {"pipeline": [e for e in row["pipeline"] if e["stage"] not in removed]}
+      t = tile_index(row["edge"])
+      replacements[t] = rows[t] | {"flag_mask": rows[t]["flag_mask"] & 0xF}
+    if not replacements:
+      raise AssertionError("no genuine nonzero-instance flags to mute")
+    reject(
+      "missing_nonzero_flag_source" if drop_source else "muted_nonzero_flags",
+      replacements,
+      reason="chain flags" if drop_source else "per-block flag delivery",
+    )
+
+  # Retain the authentic owner/chain on every intervening edge. Keep all
+  # unrelated buses and any peer release intact, including on row zero.
+  ctx, task = max(positive["tasks"].items(), key=lambda pair: pair[1]["released"])
+  released = task["released"]
+  bit = 1 << ctx
+  tile = tile_index(released)
+  lo = (released - first) * n
+  lease = {
+    r["instance"]: {k: r[k] for k in ("owner", "phase_generation", "logical_slot", "chain")}
+    for r in rows[lo : lo + n]
+    if r["owner"] == task["owner"]
+  }
+  for name, target, reason in (
+    ("delayed_phase_release", released + 1, "final W6"),
+    ("release_after_stop", task["stop_retired"] + 1, "after STOP"),
+  ):
+    if target > window["status"]["0"]["posedge_count"]:
+      raise AssertionError("no retained edge after STOP")
+    replacements = {tile: rows[tile] | {"release_mask": rows[tile]["release_mask"] & ~bit}}
+    for i in range(lo + n, (target - first + 1) * n):
+      row = rows[i]
+      p = row["instance"]
+      if p and p not in lease:
+        continue
+      replacement = row | lease.get(p, {})
+      if not p:
+        replacement["active_mask"] |= bit
+        if row["edge"] == target:
+          replacement["release_mask"] |= bit
+      replacements[i] = replacement
+    reject(name, replacements, reason=reason, to_edge=target, ctx_slot=ctx)
+  return {
+    "run": rows[0]["run"],
+    "common_mac_edges": len(shared),
+    "simultaneous_commit_edges": commits,
+    "simultaneous_flag_edges": flags,
+    "rejected": evidence,
+  }
+
+
+def regrade_run(scenario: Path, dest: Path) -> dict:
+  """Read-only regrade. Set PYTHONPATH=.:hardware/coral_nexus/verification/oracle."""
+  from cu_scenarios import load_task_case
+
+  from hardware.coral_nexus.verification.checkers.cu_edges_check import fail
+  from pipeline_validator.cosim.cu_capture import file_sha256
+  from pipeline_validator.cosim.cu_execution import compile_cu
+  from pipeline_validator.cosim.cu_plan import MODE_PINS, check_bindings, resolve_plan
+  from pipeline_validator.cosim.cu_tasks import check_task_events, task_inputs
+  from pipeline_validator.package import parse_strict
+  from pipeline_validator.package.binding_ir import H
+
+  doc = yaml.safe_load(scenario.read_bytes())
+  root, oracle = resolve_plan(doc)
+  config = H / "configs" / f"{doc['target']}.yaml"
+  target = yaml.safe_load(config.read_bytes())
+  n = target["capabilities"]["physical_instance_count"]
+  mode = dest.parent.name
+  pins = MODE_PINS[mode]
+  normal, passive = dest / "normal", dest / "passive"
+  rows, window = read_pair(normal, passive, instances=n)
+  identity = parse_strict((passive / "manifest.json").read_text())
+  schedule = identity["scenario"]
+  program = compile_cu(root, "A", config, target, 0, pins=pins)
+  kernel = program.image.to_dict()["binding_manifest"]["kernels"][0]
+  check_bindings(doc, kernel)
+  progress = parse_strict((root / program.slot / "cu_progress.json").read_text())
+  cases = {c: load_task_case(oracle, doc["case"], c) for c in pins}
+  inputs = task_inputs(program, cases, kernel)
+  services = parse_strict((passive / "services.json").read_text())
+  admissions = {
+    (a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]
+  }
+  check_task_events(services["task_events"], admissions)
+  edges = file_sha256(passive / "edges.jsonl")
+  if (
+    identity["target_sha256"] != file_sha256(config)
+    or identity["release_sha256"] != file_sha256(root / "release.yaml")
+    or identity["oracle_sha256"] != file_sha256(oracle)
+    or identity["inputs_sha256"] != {k: hashlib.sha256(b).hexdigest() for k, b in inputs.items()}
+    or schedule["scenario_sha256"] != file_sha256(scenario)
+    or schedule["package_hash"] != program.image.package_hash
+    or schedule["schedule_sha256"] != program.program.source_hash
+    or schedule["pins"] != list(pins)
+    or schedule["mode"] != mode
+    or schedule["instances"] != n
+    or services != parse_strict((normal / "services.json").read_text())
+    or json.loads((dest / "report.json").read_bytes())["edges_sha256"] != edges
+  ):
+    fail("capture, service journal or workload differs from native admission")
+  result = regrade_mutations(
+    rows,
+    window,
+    instances=n,
+    programs=dict.fromkeys(pins, program),
+    kernels=dict.fromkeys(pins, kernel),
+    cases=cases,
+    progress=dict.fromkeys(pins, progress),
+    external=services["requests"],
+    retirements=passive / "retirements.jsonl",
+  )
+  return result | {"edges_sha256": edges, "retirements_sha256": file_sha256(passive / "retirements.jsonl")}

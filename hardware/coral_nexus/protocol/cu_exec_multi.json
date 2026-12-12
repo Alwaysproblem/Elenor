@@ -1,0 +1,55 @@
+{
+  "schema": "cn_cu_exec_multi/v2",
+  "scope": "Internal Loader-to-provider projection only. No PROGRAM, session or CSR layout change. Not a capability grant.",
+  "t002_candidate_sha256": "dcdba0ebb7b019034e1f8ba3de4dbd5df968dbea668af91a10d38f3da468d56d",
+  "targets": ["cu_c2_n2", "cu_c2_n3"],
+  "policy": "cn_cu_setup_policy/v2",
+  "host": {
+    "records": "verification/contracts/cu_exec_n1_candidate.h",
+    "setup_version": 2,
+    "drive_version": 1,
+    "negotiation": "Unchanged LP64 host records and function signatures. caps, bind and attach require version 2, exact sizes and matching target, contract and T002 digests. Drive remains the exec-qualified P0 over the established transport. No inferred upgrade or fallback.",
+    "commitment": "One trusted SHA-256 of the complete table per exact counted setup including both hashes, linked placement, full epoch and text length. Validate all uploads before publishing any shadow slot."
+  },
+  "table": {
+    "encoding": "Concatenated little-endian uint64 words, no padding, no trailing bytes. Ordered binding, action and operation ordinals. All v1 binding/action extent, permission, stack and event checks apply with the selected target's task_limit, phase demand and logical slot bounds.",
+    "header": [
+      "frame_bytes",
+      "stack_low",
+      "stack_top",
+      "task_pairs",
+      "binding_count",
+      "action_count",
+      "operation_count"
+    ],
+    "bindings": ["readable", "writable", "byte_length"],
+    "actions": [
+      "inbound",
+      "outbound",
+      "phase",
+      "chain",
+      "dynamic_range",
+      "binding",
+      "l2_offset",
+      "frame_offset",
+      "byte_length",
+      "instances",
+      "logical_slot",
+      "bank",
+      "event",
+      "depends_mask"
+    ],
+    "operations": [
+      "chain",
+      "is_seed",
+      "is_mac",
+      "is_drain",
+      "pc_begin",
+      "pc_end",
+      "mtype",
+      "vtype",
+      "operand_group"
+    ],
+    "operation_rules": "cu_operation_v2.yaml: chain ordinal among chain actions, exactly one step bit, aligned half-open byte offsets relative to linked text, enabled reference mode from w3_vme_mode_tables_v1.json, no duplicates, all three steps per chain. No physical routing information."
+  }
+}

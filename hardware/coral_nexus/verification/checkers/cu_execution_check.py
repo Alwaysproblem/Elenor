@@ -20,7 +20,14 @@ def _missing(reason: str) -> NoReturn:
 
 
 def _bind(
-  facts: dict, admission: dict, kernel: dict, incarnations: dict[str, int], blocks: int, parts: int
+  facts: dict,
+  admission: dict,
+  kernel: dict,
+  incarnations: dict[str, int],
+  blocks: int,
+  parts: int,
+  *,
+  grouped: bool = False,
 ) -> tuple[list[dict], list[dict]]:
   """Join action selectors to policy ordinals and then to W1's live binding IDs."""
   owner = owner_key(admission["owner"])
@@ -110,10 +117,10 @@ def _bind(
     moves.append({**action, "name": binding["name"], "block": offset // size, "order_wait_edges": waiting})
   if counts != incarnations:
     _missing("missing sealed event incarnations")
-  if len(phases) != blocks or len(chains) != blocks:
+  if len(phases) != (1 if grouped else blocks) or len(chains) != blocks:
     fail("matrix lease count differs from expected blocks")
-  for phase, chain in zip(phases, chains, strict=True):
-    if phase["published"] >= chain["accepted"]:
+  for index, chain in enumerate(chains):
+    if phases[0 if grouped else index]["published"] >= chain["accepted"]:
       fail("chain before phase grant")
   return moves, chains
 
@@ -221,16 +228,26 @@ def _matrix(
   return {"chain": chain, "mac_edges": mac, "operands": witnesses, "drain_stores": stores}
 
 
-def _post(rows: list[dict], y: dict, ready: int, scratch: list[dict]) -> list[dict]:
+def _post(
+  rows: list[dict], y: dict, ready: int, scratch: list[dict], *, stripe: dict | None = None
+) -> list[dict]:
   # The sealed programs widen BF16 with scalar loads/stores. The P1 vector tap
   # sees FP32 scratch reads and aligned store *bus spans*, not scalar accesses or
   # active byte masks. Check the containing span and pair each narrowing store
   # with its own fresh read. Only the wire/output comparison proves actual bytes.
-  wide_size = 2 * y["length"]
-  wide = [r["offset"] for r in scratch if r["size_bytes"] >= wide_size]
-  if len(wide) != 1:
-    fail("ambiguous FP32 work area")
-  start = wide[0]
+  if stripe is None:
+    wide_size = 2 * y["length"]
+    wide = [r["offset"] for r in scratch if r["size_bytes"] >= wide_size]
+    if len(wide) != 1:
+      fail("ambiguous FP32 work area")
+    start = wide[0]
+  else:
+    # A strip-mined kernel reuses one small work area for every fresh
+    # narrowing. Its bounds and visit count come from the audited ELF.
+    start = stripe["min"]
+    wide_size = stripe["end"] - start
+    if not any(r["offset"] == start and r["size_bytes"] == wide_size for r in scratch):
+      fail("stripe is not the sealed FP32 work area")
   reads: list[dict] = []
   pairs: list[dict] = []
   cursor = y["frame_offset"]
@@ -255,7 +272,12 @@ def _post(rows: list[dict], y: dict, ready: int, scratch: list[dict]) -> list[di
       fail("Y egress before final vector store closed (RAW)")
     pairs.append({"read": read, "store": row})
     cursor += size
-  _cover(reads, start, wide_size, "postprocessing")
+  if stripe is None:
+    _cover(reads, start, wide_size, "postprocessing")
+  elif len(reads) != stripe["count"] or any(
+    r["offset"] != start or r["length"] != wide_size for r in reads
+  ):
+    fail("postprocessing stripe address, length or count changed")
   if len(pairs) != len(reads) or cursor != y["frame_offset"] + y["length"]:
     _missing("missing Y store closure")
   return pairs

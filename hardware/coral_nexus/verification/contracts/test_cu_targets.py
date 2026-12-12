@@ -24,7 +24,7 @@ What is proven here:
   pinned C017 Verilator inside the locked builder image, sha256 pins on every emitted file,
   and NO executability claim; tampering an emitted numeric string (header, package or
   consumer) fails compilation or breaks the verdict pin;
-* the handler refuses: full CU build (T007), review-only family documents, foreign basenames,
+* the handler refuses: enhanced RVV before T011, review-only family documents, foreign basenames,
   byte-tampered copies, non-plain target names (path injection), and unknown targets;
 * the provider readback invariants the full build asserts (bp_abi_info == 2 fail-closed,
   bp_vme_abi_info == 1 only under CN_BUILD_VME_NATIVE, bp_cu_* export facts with the frozen
@@ -458,7 +458,7 @@ def test_prepare_only_compiles_c_and_sv_consumers(name: str, tmp_path: Path) -> 
   assert verdict["c_consumer"]["march"] == MARCH
   assert verdict["sv_consumer"]["compiled"] is True
   assert verdict["executable_claimed"] is False
-  assert "T007" in verdict["full_build"]
+  assert "not requested" in verdict["full_build"]
   # every emitted file is pinned by sha256 in the verdict (tamper-evident emission)
   for fname, sha in verdict["emitted_sha256"].items():
     assert hashlib.sha256((out / fname).read_bytes()).hexdigest() == sha
@@ -567,11 +567,11 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(tmp_path: Path) -> N
   assert hashlib.sha256(pkg.read_bytes()).hexdigest() != sha
 
 
-def test_full_build_refused_pending_t007(tmp_path: Path) -> None:
+def test_full_build_refuses_unimplemented_enhanced_rvv(tmp_path: Path) -> None:
   out = tmp_path / "out"
-  proc = run_handler("--config", str(CONFIGS / "cu_c2_n3.yaml"), out=out)
+  proc = run_handler("--config", str(CONFIGS / "cu_c2_n3_rvv.yaml"), out=out)
   assert proc.returncode == 3
-  assert "T007" in proc.stderr
+  assert "T011" in proc.stderr
   # nothing was materialized and no library was faked
   assert not (out / "libcn_cosim.so").exists()
   assert not (out / "work").exists()

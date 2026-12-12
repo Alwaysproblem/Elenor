@@ -56,8 +56,10 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     val io = IO(new Bundle {
       val inst = Input(UInt(32.W))
       val d = Output(new CuExecCarrierDecoded)
+      val multi = Output(new CuExecCarrierDecoded(multi = true))
     })
     io.d := CuExecCarrierDecode(io.inst)
+    io.multi := CuExecCarrierDecode(io.inst, multi = true)
   }
 
   "CuExecCarrierDecode holds the only-form rule of cu_carriers.yaml" in {
@@ -89,6 +91,185 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
       }
       val (legalAlu, isCuAlu, _) = check(addi0)
       assert(!legalAlu && !isCuAlu)
+    }
+  }
+
+  "T007 selector is a multi-only, write-immediate, rd=x0 carrier" in {
+    simulate(new CuDecodeBench) { dut =>
+      val address = CuExecSelectorParams.csrAddress
+      for (f <- 0 until 8; rd <- Seq(0, 1, 31); row <- Seq(0, 1, 31)) {
+        dut.io.inst.poke(iType(f, rd, row, address, 0x73))
+        dut.io.d.isCu.expect(false.B)
+        dut.io.multi.isCu.expect(true.B)
+        dut.io.multi.kind.expect(CuExecCarrierParams.count.U)
+        dut.io.multi.legal.expect((f == 5 && rd == 0).B)
+      }
+      dut.io.inst.poke(iType(5, 0, 1, address, 0x13))
+      dut.io.multi.isCu.expect(false.B)
+    }
+  }
+
+  private class CuDispatchBench(p: Parameters) extends Module {
+    val io = IO(new Bundle {
+      val words = Input(Vec(p.instructionLanes, UInt(32.W)))
+      val pending = Input(Bool())
+      val ready = Input(Bool())
+      val pop = Output(UInt(p.instructionLanes.W))
+      val cu = Output(Bool())
+      val helper = Output(Bool())
+      val mem = Output(Bool())
+      val rvv = Output(Bool())
+      val fault = Output(Bool())
+      val intervene = Output(Bool())
+    })
+    val dispatch = Module(new DispatchV2(p, cuExecN1 = true))
+    val d = dispatch.io
+    d.cuPending.get := io.pending
+    d.cuCarrier.get.ready := io.ready
+    d.cuCarrier.get.rsp := NexusHelperRsp.OK.asUInt
+    d.nexusHelper.ready := true.B
+    d.nexusHelper.rsp := NexusHelperRsp.PARK.asUInt
+    d.halted := false.B
+    d.lsuActive := false.B
+    d.lsuQueueCapacity := 7.U
+    d.scoreboard.regd := 0.U
+    d.scoreboard.comb := 0.U
+    d.fscoreboard.get := 0.U
+    d.branchTaken := false.B
+    d.interlock := false.B
+    d.single_step := false.B
+    d.debug_mode := false.B
+    d.float.get.ready := true.B
+    d.csrFrm.get := 0.U
+    d.rvvIdle.get := false.B
+    d.rvvQueueCapacity.get := 8.U
+    d.rvvState.get.valid := true.B
+    d.rvvState.get.bits := 0.U.asTypeOf(new RvvConfigState(p))
+    d.mstatusMs.get := 3.U
+    d.retirement_buffer_nSpace := p.instructionLanes.U
+    d.retirement_buffer_empty := false.B
+    d.retirement_buffer_trap_pending := false.B
+    d.csrFlagsPending := false.B
+    d.csrConfigPending := false.B
+    d.csrFrmPending := false.B
+    d.rvvOrderedPending := false.B
+    for (i <- 0 until p.instructionLanes) {
+      d.inst(i).valid := true.B
+      d.inst(i).bits.inst := io.words(i)
+      d.inst(i).bits.addr := (0x1000 + 4 * i).U
+      d.inst(i).bits.brchFwd := false.B
+      d.jalrTarget(i).data := 0.U
+      d.lsu(i).ready := true.B
+      d.mlu(i).ready := true.B
+      d.dvu(i).ready := true.B
+      d.rvv.get(i).ready := io.ready
+    }
+    io.pop := VecInit(d.inst.map(_.fire)).asUInt
+    io.cu := d.cuCarrier.get.req.valid
+    io.helper := d.nexusHelper.req.valid
+    io.mem := d.lsu.map(_.valid).reduce(_ || _)
+    io.rvv := d.rvv.get.map(_.valid).reduce(_ || _)
+    io.intervene := d.cuIntervene.get
+    io.fault := d.undefFault(0) || d.csrFault(0)
+  }
+
+  "T007 Dispatch enforces one parent, rejects intervention before park or issue" in {
+    val p = makeP()
+    p.cuMulti = Some(new CuMultiLayout(p))
+    simulate(new CuDispatchBench(p)) { dut =>
+      val select = csrrwi(0, CuExecSelectorParams.csrAddress, 31)
+      val end = csrrwi(0, CuExecCarrierParams.csrAddresses(CuExecCarrierParams.KIND_CHAIN_END), 0)
+      val waitWord = csrrwi(0, NexusHelperParams.csrAddresses(NexusHelperKind.WAIT.litValue.toInt), 0)
+      val seed = BigInt("43e06057", 16)
+      val mac = BigInt("f20010f7", 16)
+      val drain = BigInt("43f06057", 16)
+      val mset = BigInt("84007057", 16)
+      def head(inst: BigInt, pending: Boolean): Unit = {
+        dut.io.pending.poke(pending.B)
+        dut.io.ready.poke(true.B)
+        dut.io.words.foreach(_.poke(addi0))
+        dut.io.words(0).poke(inst)
+      }
+      head(select, false)
+      dut.io.words(1).poke(seed)
+      dut.io.cu.expect(true.B)
+      dut.io.pop.expect(1.U)
+      dut.io.rvv.expect(false.B)
+      dut.io.ready.poke(false.B)
+      dut.io.pop.expect(0.U)
+      dut.io.fault.expect(false.B)
+      for (word <- Seq(seed, mac, drain)) {
+        head(word, true)
+        dut.io.rvv.expect(true.B)
+        dut.io.pop.expect(1.U)
+        dut.io.fault.expect(false.B)
+        dut.io.ready.poke(false.B)
+        dut.io.pop.expect(0.U)
+        dut.io.intervene.expect(false.B)
+      }
+      for (word <- Seq(waitWord, select, end, addi0, mset, BigInt("0020a023", 16),
+                       mac ^ 0x20, mac ^ 0x80)) {
+        head(word, true)
+        dut.io.fault.expect(true.B)
+        dut.io.intervene.expect(true.B)
+        dut.io.pop.expect(0.U)
+        dut.io.cu.expect(false.B)
+        dut.io.helper.expect(false.B)
+        dut.io.mem.expect(false.B)
+        dut.io.rvv.expect(false.B)
+      }
+      head(mset, false)
+      dut.io.intervene.expect(false.B)
+      dut.io.rvv.expect(true.B)
+      head(seed, false)
+      dut.io.intervene.expect(true.B)
+      dut.io.pop.expect(0.U)
+      for (word <- Seq(seed, select)) {
+        head(addi0, false)
+        dut.io.words(1).poke(word)
+        dut.io.pop.expect(1.U)
+        dut.io.intervene.expect(false.B)
+        dut.io.rvv.expect(false.B)
+        dut.io.cu.expect(false.B)
+      }
+    }
+  }
+
+  "T007 exact E2 release and per-Context redirect" in {
+    val p = makeP()
+    simulate(new CuParentFlight(p)) { dut =>
+      val a = BigInt("1060a0005841240", 16)
+      val b = a | 1
+      dut.io.clear.foreach(_.poke(false.B))
+      dut.io.e2.foreach { e => e.valid.poke(false.B); e.bits.poke(0.U) }
+      dut.io.dispatch.valid.poke(true.B)
+      dut.io.dispatch.bits.poke(a)
+      dut.clock.step()
+      dut.io.hold(0).expect(true.B)
+      dut.io.hold(1).expect(false.B)
+      dut.io.dispatch.bits.poke(b)
+      dut.io.e2(3).valid.poke(true.B)
+      dut.io.e2(3).bits.poke(b)
+      dut.clock.step()
+      dut.io.hold(0).expect(true.B)
+      dut.io.hold(1).expect(false.B)
+      dut.io.dispatch.valid.poke(false.B)
+      for (bit <- Seq(1, 6, 14, 48)) {
+        dut.io.e2(3).bits.poke(a ^ (BigInt(1) << bit))
+        dut.clock.step()
+        dut.io.hold(0).expect(true.B)
+      }
+      dut.io.dispatch.valid.poke(true.B)
+      dut.io.e2(3).bits.poke(a)
+      dut.clock.step()
+      dut.io.hold(0).expect(false.B)
+      dut.io.hold(1).expect(true.B)
+      dut.io.e2(3).valid.poke(false.B)
+      dut.io.dispatch.bits.poke(a)
+      dut.io.clear(1).poke(true.B)
+      dut.clock.step()
+      dut.io.hold(0).expect(true.B)
+      dut.io.hold(1).expect(false.B)
     }
   }
 

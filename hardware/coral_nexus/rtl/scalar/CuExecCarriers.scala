@@ -5,8 +5,8 @@ package coralnpu
 import chisel3._
 import chisel3.util._
 
-/** T004 CU exec N1 carrier decode, issue bundles and the early in-flight range
-  * observation group (W2; only in the `cu_exec_n1` emission).
+/** CU carrier decode, issue bundles and early in-flight range observation.
+  * The multi variant additionally accepts the r3 CSRRWI-only selector.
   *
   * The six `nexus.cu.*` CSRs reach the Core only through the GENERATED
   * `CuExecCarrierParams` (allocator output pinned by the checked-in known-vector corpus);
@@ -29,18 +29,20 @@ object CuExecCarrierDecode {
   val CSRRWI_FUNCT3 = 0x5
 
   /** Pure decode of one 32-bit word against the generated CU carrier table. */
-  def apply(inst: UInt): CuExecCarrierDecoded = {
-    val d = Wire(new CuExecCarrierDecoded)
+  def apply(inst: UInt, multi: Boolean = false): CuExecCarrierDecoded = {
+    val d = Wire(new CuExecCarrierDecoded(multi))
+    val addresses = CuExecCarrierParams.csrAddresses ++ Option.when(multi)(CuExecSelectorParams.csrAddress)
+    val immediate = CuExecCarrierParams.csrrwiOnly ++ Option.when(multi)(true)
     val isZicsr = inst(6, 0) === "b1110011".U
     val funct3 = inst(14, 12)
     val csr = inst(31, 20)
-    d.kindOH := VecInit(CuExecCarrierParams.csrAddresses.map(a => a.U(12.W) === csr))
+    d.kindOH := VecInit(addresses.map(a => a.U(12.W) === csr))
     d.isCu := isZicsr && d.kindOH.reduce(_ || _)
     // The per-address only-form rule of cu_carriers.yaml: index carriers take the
     // immediate form, parameter carriers the register form; rd is exactly x0.
     val formOk = VecInit(
-      CuExecCarrierParams.csrNames.indices.map(k =>
-        d.kindOH(k) && (if (CuExecCarrierParams.csrrwiOnly(k)) funct3 === CSRRWI_FUNCT3.U
+      addresses.indices.map(k =>
+        d.kindOH(k) && (if (immediate(k)) funct3 === CSRRWI_FUNCT3.U
                         else funct3 === CSRRW_FUNCT3.U)
       )
     ).reduce(_ || _)
@@ -52,12 +54,59 @@ object CuExecCarrierDecode {
 }
 
 /** One instruction word decoded against the generated CU carrier table. */
-class CuExecCarrierDecoded extends Bundle {
-  val kindOH = Vec(CuExecCarrierParams.count, Bool())
+class CuExecCarrierDecoded(multi: Boolean = false) extends Bundle {
+  val kindOH = Vec(CuExecCarrierParams.count + (if (multi) 1 else 0), Bool())
   val kind = UInt(3.W)
   val isCu = Bool()
   val rdIsX0 = Bool()
   val legal = Bool()
+}
+
+/** The three v2 parent forms. In the compressed encoding bit 18 is vm and
+  * bit 0 is the low bit of vd (zero for VTZERO, one for VTFMM.ALT).
+  * Config, tile LSU, discard and ordinary RVV instructions cannot consume a row.
+  */
+object CuMatrixParent {
+  def apply(head: DecodedInstruction): Bool = {
+    val r = head.rvv.get
+    val d = r.bits
+    // Compression maps both OP-V and OP-VE to RVVALU. The ALT form needs
+    // the original extension opcode as well as the function and vm bits.
+    val alt = head.inst(6, 0) === "b1110111".U && d.isVtfmm() && d.bits(18) && d.bits(0)
+    r.valid && ((d.isVtzero() && !d.bits(0)) || alt || d.isVtmvVT())
+  }
+
+  def illegal(head: DecodedInstruction, pending: Bool): Bool =
+    // The coarse tile decoder also recognizes funct6 on OP-V config words;
+    // vset/mset are never tile parents, even if their immediate aliases it.
+    Mux(pending, !apply(head), head.accessesTile() && !head.rvv.get.bits.isVset())
+}
+
+/** A dispatched parent owns the issue boundary until its exact E2 handshake.
+  * The frontend can accept on the dispatch edge itself; do not insert a bubble
+  * in that case. A delayed handshake must not consume another slot/generation.
+  */
+class CuParentFlight(p: Parameters) extends Module {
+  val io = IO(new Bundle {
+    val dispatch = Input(Valid(UInt(p.nativeRobTagBits.W)))
+    val e2 = Input(Vec(p.instructionLanes, Valid(UInt(p.nativeRobTagBits.W))))
+    val clear = Input(Vec(p.contextCount, Bool()))
+    val hold = Output(Vec(p.contextCount, Bool()))
+  })
+  val waiting = RegInit(VecInit.fill(p.contextCount)(false.B))
+  val tags = Reg(Vec(p.contextCount, UInt(p.nativeRobTagBits.W)))
+  val slot = NativeRobIdentity.unpack(p)(io.dispatch.bits).ctx_slot
+  for (c <- 0 until p.contextCount) {
+    val sent = io.dispatch.valid && slot === c.U
+    val expected = Mux(waiting(c), tags(c), io.dispatch.bits)
+    val accepted = io.e2.map(e => e.valid && e.bits === expected).reduce(_ || _)
+    when(sent) { tags(c) := io.dispatch.bits }
+    waiting(c) := !io.clear(c) && (waiting(c) || sent) && !accepted
+    if (p.enableVerification) {
+      assert(!(waiting(c) && sent), "T007: a second parent dispatched before E2")
+    }
+  }
+  io.hold := waiting
 }
 
 /** A legal CU carrier presented by the decoder (lane 0 only), pre-operand. */

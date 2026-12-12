@@ -149,6 +149,22 @@ def _rules(text: str, kind: str) -> dict[str, dict[str, ast.expr]]:
   return rules
 
 
+def _flags(text: str, expr: ast.expr) -> list[str]:
+  """Expand literal flag lists and their shared Starlark prefixes without eval."""
+  if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+    return _flags(text, expr.left) + _flags(text, expr.right)
+  if isinstance(expr, ast.Name):
+    for stmt in ast.parse(text).body:
+      if (
+        isinstance(stmt, ast.Assign)
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == expr.id
+      ):
+        return _flags(text, stmt.value)
+    raise AssertionError(f"undefined flag list {expr.id}")
+  return ast.literal_eval(expr)
+
+
 def test_cabi_variant_macro_exclusivity() -> None:
   text = _cabi_build()
   # The legacy providers remain scalar-only. Transport and execution may share the
@@ -159,19 +175,29 @@ def test_cabi_variant_macro_exclusivity() -> None:
     "vme_c2": ("vme_c2", {"CN_VME_NATIVE"}),
     "cu_c2": ("vme_c2", {"CN_VME_NATIVE", "CN_CU_NATIVE"}),
     "cu_exec_n1": ("cu_exec_n1", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1"}),
+    **{
+      f"cu_exec_n{n}": (f"cu_exec_n{n}", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1", "CN_CU_MULTI"})
+      for n in (2, 3)
+    },
   }
   libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
   providers = {n for n, lib in libraries.items() if "cn_abi.cc" in ast.literal_eval(lib["srcs"])}
   assert providers == {f"cn_abi_{variant}" for variant in expected}
   settings = {"CN_CU_CONTEXT_COUNT", "CN_CU_VME_INSTANCES", "CN_CU_PROG_SLOTS", "CN_CU_NUMERIC_PROFILE_ID"}
+  settings.add("CN_CU_INSTANCES")
+  base = _flags(text, ast.Name(id="_CABI_COPTS", ctx=ast.Load()))
   for variant, (model, extensions) in expected.items():
     name = f"cn_abi_{variant}"
     lib = libraries[name]
     assert "cn_abi.cc" in ast.literal_eval(lib["srcs"])
-    copts = lib["copts"]
-    assert isinstance(copts, ast.BinOp) and isinstance(copts.op, ast.Add)
-    assert isinstance(copts.left, ast.Name) and copts.left.id == "_CABI_COPTS"
-    defines = [s[2:].split("=", 1)[0] for s in ast.literal_eval(copts.right) if s.startswith("-D")]
+    copts = _flags(text, lib["copts"])
+    assert copts[:len(base)] == base
+    count = [s for s in copts if s.startswith("-DCN_CU_INSTANCES=")]
+    multi = "CN_CU_MULTI" in extensions
+    assert count == ([f"-DCN_CU_INSTANCES={variant[-1]}"] if multi else [])
+    if multi:
+      assert f"-DCN_CU_VME_INSTANCES={variant[-1]}u" in copts
+    defines = [s[2:].split("=", 1)[0] for s in copts if s.startswith("-D")]
     modes = [s for s in defines if s not in settings]
     assert sorted(modes) == sorted({"CN_TILE_SCALAR_TOP", *extensions}), name
     deps = [d for d in ast.literal_eval(lib["deps"]) if d.startswith("//nexus:")]
@@ -197,6 +223,10 @@ def test_nexus_variant_flags() -> None:
     "c2": ("top/generated/nexus_core_wrap_c2.sv", "c2", 2),
     "vme_c2": ("top/generated/nexus_core_wrap_c2_vme.sv", "c2_native", 2),
     "cu_exec_n1": (":nexus_core_wrap_cu_exec_n1_gen", "cu_exec_n1", 2),
+    **{
+      f"cu_exec_n{n}": (":nexus_core_wrap_cu_exec_multi_gen", "cu_exec_multi", 2)
+      for n in (2, 3)
+    },
   }
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
   for variant, (wrapper, core, contexts) in variants.items():
@@ -205,11 +235,15 @@ def test_nexus_variant_flags() -> None:
     assert set(ast.literal_eval(module["srcs"])) == {wrapper, "top/coral_tile_scalar_top.sv"}, variant
     taps = [d for d in ast.literal_eval(module["deps"]) if d.endswith("_verilog_store_tap")]
     assert taps == [f":nexus_scalar_core_{core}_verilog_store_tap"], variant
-    flags = ast.literal_eval(model["vopts"])
+    flags = _flags(text, model["vopts"])
     assert [s for s in flags if s.startswith("-GCONTEXT_COUNT=")] == [f"-GCONTEXT_COUNT={contexts}"]
     assert ("+define+NEXUS_CORE_C1" in flags) == (contexts == 1)
-    assert ("+define+CN_VME_NATIVE" in flags) == (variant in ("vme_c2", "cu_exec_n1"))
-    assert ("+define+CN_CU_EXEC_N1" in flags) == (variant == "cu_exec_n1")
+    assert ("+define+CN_VME_NATIVE" in flags) == (variant == "vme_c2" or variant.startswith("cu_exec_"))
+    assert ("+define+CN_CU_EXEC_N1" in flags) == variant.startswith("cu_exec_")
+    multi = core == "cu_exec_multi"
+    assert ("+define+CN_CU_MULTI" in flags) == multi
+    count = [s for s in flags if s.startswith("+define+CN_CU_INSTANCES=")]
+    assert count == ([f"+define+CN_CU_INSTANCES={variant[-1]}"] if multi else [])
     assert ast.literal_eval(model["systemc"]) is False and ast.literal_eval(model["trace"]) is False
     assert "-fPIC" in ast.literal_eval(model["copts"])
     assert "-Inexus/protocol" in flags and "--pins-bv" not in flags

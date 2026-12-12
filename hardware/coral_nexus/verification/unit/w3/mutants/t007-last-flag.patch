@@ -1,0 +1,11 @@
+--- a/vme/vme_flags_window.sv
++++ b/vme/vme_flags_window.sv
+@@ -194,7 +194,7 @@
+                 (32'(vme_delta_ctx_i[l]) == c) &&
+                 (vme_delta_gen_i[l] == win_gen_q[c])) begin
+               // FLG-01: VME exports OF (bit 2) and NV (bit 4) only.
+-              vme_next |= vme_delta_fflags_i[l] & 5'b10100;
++              vme_next = vme_delta_fflags_i[l] & 5'b10100;
+             end
+           end
+           rvv_acc_q[c]   <= rvv_next;

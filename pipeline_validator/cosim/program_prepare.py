@@ -17,11 +17,12 @@ from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package import LoadedPackage, PackageError, load_file, parse_strict
 from ..package.binding_ir import canonical, slot_program_id_map
+from ..package.cu_progress import OPERATION_SCHEMA
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
 from .abi import TrustedProgramSetup
-from .cu_abi import CuSetupIdentity, CuTrustedCommit
-from .cu_exec_projection import project_exec_n1
+from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit
+from .cu_exec_projection import project_exec
 from .program_service import ProgramImage, ProgramService
 
 if TYPE_CHECKING:
@@ -154,7 +155,8 @@ def cu_staging_commit(
     link["entry"],
   )
   policy = canonical(entry["setup_policy"])
-  return CuTrustedCommit(
+  commit = CuOperationCommit if entry["setup_policy"]["schema"] == OPERATION_SCHEMA else CuTrustedCommit
+  return commit(
     CuSetupIdentity.from_trusted_setup(setup.to_c()),
     target["name"],
     canonical(target["capabilities"]),
@@ -201,7 +203,7 @@ def prepare_exec_program_release(
     if pid not in committed:
       continue  # A one-slot session does not stage the release's other, unbound program.
     attested = committed.pop(pid)
-    if project_exec_n1(loaded, target=target, program_epoch=attested.identity.program_epoch) != attested:
+    if project_exec(loaded, target=target, program_epoch=attested.identity.program_epoch) != attested:
       raise PackageError("CU_EXEC_IDENTITY", f"$.slots.{slot}", "not this session's table and linked text")
     epochs[pid] = attested.identity.program_epoch
     packages[slot] = loaded

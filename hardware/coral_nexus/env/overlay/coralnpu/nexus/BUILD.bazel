@@ -29,6 +29,12 @@ exports_files([
     "protocol/cu_exec_n1_candidate.json",
     "protocol/CU_PROTOCOL_FREEZE.v2.json",
     "protocol/cu_c2_n1.yaml",
+    "protocol/cu_exec_multi.json",
+    "protocol/CU_PROTOCOL_FREEZE.v3.json",
+    "protocol/cu_c2_n2.yaml",
+    "protocol/cu_c2_n3.yaml",
+    "protocol/cu_operation_v2.yaml",
+    "protocol/w3_vme_mode_tables_v1.json",
     "top/gen_core_store_tap.py",
     "top/gen_core_wrap.py",
 ])
@@ -355,6 +361,80 @@ verilog_library(
     ],
 )
 
+# The multi emission adds packed physical ports. Both sizes share its Chisel
+# artifact and wrapper; the Verilator elaboration selects the actual pool.
+genrule(
+    name = "nexus_scalar_core_cu_exec_multi_store_tap",
+    srcs = ["//hdl/chisel/src/coralnpu:cu_exec_multi/NexusScalarCoreC2.sv"],
+    outs = ["core_store_tap_cu_exec_multi/NexusScalarCoreC2.sv"],
+    cmd = ("python3 $(location top/gen_core_store_tap.py) --module NexusScalarCoreC2 " +
+           "$(location //hdl/chisel/src/coralnpu:cu_exec_multi/NexusScalarCoreC2.sv) $@"),
+    tools = ["top/gen_core_store_tap.py"],
+)
+
+verilog_library(
+    name = "nexus_scalar_core_cu_exec_multi_verilog_store_tap",
+    srcs = [":nexus_scalar_core_cu_exec_multi_store_tap"],
+)
+
+genrule(
+    name = "nexus_core_wrap_cu_exec_multi_gen",
+    srcs = [":nexus_scalar_core_cu_exec_multi_store_tap"],
+    outs = ["generated/multi/nexus_core_wrap_cu_exec_n1.sv"],
+    cmd = ("python3 $(location top/gen_core_wrap.py) --core-sv " +
+           "$(location :nexus_scalar_core_cu_exec_multi_store_tap) " +
+           "--variant c2 --flavor cu_exec_n1 --out $@"),
+    tools = ["top/gen_core_wrap.py"],
+)
+
+verilog_library(
+    name = "nexus_cu_multi_routes",
+    srcs = [
+        "vme/cu_parent_route.sv",
+        "vme/cu_route_gate.sv",
+    ],
+    deps = [":nexus_cu_exec_rtl"],
+)
+
+verilog_library(
+    name = "nexus_tile_cu_exec_multi_verilog",
+    srcs = [
+        ":nexus_core_wrap_cu_exec_multi_gen",
+        "top/coral_tile_scalar_top.sv",
+    ],
+    hdrs = [
+        "//hdl/verilog/rvv/inc:rvv_backend.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_define.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_opcode.svh",
+    ],
+    deps = [
+        ":nexus_cu_multi_routes",
+        ":nexus_vme_rtl",
+        ":nexus_scalar_core_cu_exec_multi_verilog_store_tap",
+    ],
+)
+
+_CU_EXEC_VOPTS = [
+    "--assert",
+    "-Wno-fatal",
+    "-Inexus/protocol",
+    "-Inexus/top",
+    "-Inexus/scalar",
+    "-Ihdl/verilog/rvv/inc",
+    "+define+NEXUS_CORE_C2",
+    "+define+CN_VME_NATIVE",
+    "+define+CN_CU_EXEC_N1",
+    "+define+VLEN_128",
+    "+define+TB_SUPPORT",
+    "+define+ZVE32F_ON",
+    "+define+ZVFBFWMA_ON",
+    "+define+ZVT_ON",
+    "+define+ZVTBF16FMM_ON",
+    "+define+DISPATCH3",
+    "+define+CN_CONTEXT_COUNT=2",
+    "-GCONTEXT_COUNT=2",
+]
+
 verilator_cc_library(
     name = "coral_tile_scalar_top_cu_exec_n1",
     module = ":nexus_tile_cu_exec_n1_verilog",
@@ -362,24 +442,25 @@ verilator_cc_library(
     systemc = False,
     trace = False,
     copts = ["-fPIC"],
-    vopts = [
-        "--assert",
-        "-Wno-fatal",
-        "-Inexus/protocol",
-        "-Inexus/top",
-        "-Inexus/scalar",
-        "-Ihdl/verilog/rvv/inc",
-        "+define+NEXUS_CORE_C2",
-        "+define+CN_VME_NATIVE",
-        "+define+CN_CU_EXEC_N1",
-        "+define+VLEN_128",
-        "+define+TB_SUPPORT",
-        "+define+ZVE32F_ON",
-        "+define+ZVFBFWMA_ON",
-        "+define+ZVT_ON",
-        "+define+ZVTBF16FMM_ON",
-        "+define+DISPATCH3",
-        "+define+CN_CONTEXT_COUNT=2",
-        "-GCONTEXT_COUNT=2",
-    ],
+    vopts = _CU_EXEC_VOPTS,
+)
+
+verilator_cc_library(
+    name = "coral_tile_scalar_top_cu_exec_n2",
+    module = ":nexus_tile_cu_exec_multi_verilog",
+    module_top = "coral_tile_scalar_top",
+    systemc = False,
+    trace = False,
+    copts = ["-fPIC"],
+    vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=2"],
+)
+
+verilator_cc_library(
+    name = "coral_tile_scalar_top_cu_exec_n3",
+    module = ":nexus_tile_cu_exec_multi_verilog",
+    module_top = "coral_tile_scalar_top",
+    systemc = False,
+    trace = False,
+    copts = ["-fPIC"],
+    vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=3"],
 )

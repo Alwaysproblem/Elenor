@@ -1,6 +1,6 @@
 # 验证手册：现在能跑什么，CU 实现后如何签收
 
-以下命令从仓库根运行。第一部分是**已有**的 N=1 oneTile 基线；第二部分是**实施任务必须交出的运行接口**，当前运行不会得到 CU PASS。首次环境准备见[维护手册](../../hardware/coral_nexus/MAINTENANCE.md)。需要锁定 builder、对应离线 Bazel/toolchain/wheel seed、主机 conda `elenor-validator`、仓库内空间；无 seed 时先按手册恢复，不换未固定依赖。输入 scenario、config、库必须在仓库内；每次证据输出使用新目录。
+从仓库根运行。旧 `cs1_c2` 和 CU 的 `cu_c2_n1/n2/n3` 均有单 Tile 执行路径；后面的 T013 性能矩阵不是功能验收命令。首次环境准备见[维护手册](../../hardware/coral_nexus/MAINTENANCE.md)。需要锁定 builder、对应离线 Bazel/toolchain/wheel seed、主机 conda `elenor-validator`、仓库内空间；无 seed 时先按手册恢复，不换未固定依赖。输入 scenario、config、库必须在仓库内；每次证据输出使用新目录。
 
 ## 今天：一条真实基线路径
 
@@ -35,7 +35,34 @@ for ctx in 0 1; do test "$(wc -c < "$E/run/dual/output_ctx$ctx.bin")" -eq 512; d
 
 `cosim` 结果码：0 PASS，1 FAIL/FAULT，2 INCOMPLETE，3 输入/环境错误。负例要对照预期原因；超时不等于观察到受控故障。`cn unit` 返回测试命令自己的状态，不能按 cosim 的表解释。
 
-## 实现交付后：同一条生产链验证候选
+## 真实 CU 实例池：两 Task 与同 Task 双链
+
+N=1 的融合、仿射和双缓冲见 [T005](guides/T005.md)。以下两个场景分别使用 [N=2 双 Task](../../hardware/coral_nexus/verification/scenarios/cu_pair_task_onetile.yaml) 和 [N=3 双链](../../hardware/coral_nexus/verification/scenarios/cu_dual_chain_onetile.yaml) 的正式包。只在场景副本中更换 `package_root`，不要重写目标、权限、oracle 或期望值。
+
+```bash
+set -euo pipefail
+H=hardware/coral_nexus
+CN="$H/scripts/cn.sh"
+mkdir -p out/coral_nexus/T007
+E=$(mktemp -d out/coral_nexus/T007/pool-XXXXXX)
+for item in 2:cu_pair_task 3:cu_dual_chain; do
+  n=${item%:*}
+  k=${item#*:}
+  cfg="$H/configs/cu_c2_n$n.yaml"
+  "$CN" package --binding "$H/kernels/bindings/$k.yaml" --config "$cfg" --out "$E/packages/$k"
+  "$CN" build --config "$cfg" --out "$E/build$n"
+  sed "s|^package_root: .*|package_root: $E/packages|" \
+    "$H/verification/scenarios/${k}_onetile.yaml" > "$E/$k.yaml"
+  "$CN" cosim --scenario "$E/$k.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --config "$cfg" --library "$E/build$n/libcn_cosim.so" --out "$E/run$n"
+done
+jq -e '.runs["dual/base"].witnesses.common_mac_edges | length > 0' "$E/run2/report.json"
+jq -e '.runs["ctx0/base"].witnesses.common_mac_edges | length > 0' "$E/run3/report.json"
+```
+
+每个 `base` 目录有 normal/passive 两个独立窗口。N=2 另需 `ctx0` 和 `ctx1` 单跑均正确；两个 Context 的输入、输出和 flags 必须可区分。N=3 同一 Task 只持两个实例，不要求其独占第三个。对照 `build_meta.json` 中的实际 capability 和 `passive/edges.jsonl` 的有效 PE 掩码；不以退休窗重叠代替同拍证据。[T007](guides/T007.md) 列出采样点、判拒原因和归档。
+
+## T013 交付后：同一条生产链验证性能候选
 
 新增场景的路由由 T005 接入 `cn_cu_onetile/v1`；未来的各目标/包/库必须是同一个受控变体。T013 提供下列薄运行脚本，负责从仓库已签的矩阵产生合法相对路径、调用既有 dispatcher、保存完整日志。**不是现在已有的 cn 子命令**；不得借用历史 C043 的 verdict，或把仅有 A 的运行算作整组通过。
 
@@ -61,4 +88,4 @@ conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --
 | 范围与取消     | 不相交的 next-load 提前提交；改为与旧未可见 store 同范围；cancel 后同槽新代 | 第一例真实搬运重叠；后两例不读旧 Y、不写新代，闭包无残留                                   |
 | 收益           | 完整 A/B/C/D 及四格消融，记录短尾回退                                       | 有预登记、可比输入/资源、有效元素/有效 MAC、共同拍号和端到端输出时刻；无数值一致性则不排名 |
 
-本轮仅交付设计，未运行上述构建或仿真。实施时将每张卡的成功和失败原件放在 `out/coral_nexus/Tnnn/<fresh-attempt>/`，把归档摘要、库和包身份及复跑路径写入可版本化收据；不得覆盖之前的 attempt，也不能把计划当作验证记录。
+验收状态见[任务表](tasks.md)。每张卡的成功和失败原件放在 `out/coral_nexus/Tnnn/<fresh-attempt>/`，归档摘要、库和包身份及复跑路径写入收据；不得覆盖之前的 attempt，也不能把计划当作验证记录。

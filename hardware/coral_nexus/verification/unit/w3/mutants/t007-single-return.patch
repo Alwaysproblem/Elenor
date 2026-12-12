@@ -1,0 +1,11 @@
+--- a/vme/vme_settle_tracker.sv
++++ b/vme/vme_settle_tracker.sv
+@@ -88,7 +88,7 @@
+ 
+   function automatic logic completion_for_ctx(input int c, input int k);
+     if (k < COMPLETE_LANES)
+-      return completion_valid_i[k] && (int'(completion_ctx_i[k]) == c);
++      return (k==0 || !completion_valid_i[0]) && completion_valid_i[k] && (int'(completion_ctx_i[k]) == c);
+     else begin
+       automatic int r = k - COMPLETE_LANES;
+       return rvv_valid_i[r] && rvv_is_vtmv_i[r] && (int'(rvv_ctx_i[r]) == c);

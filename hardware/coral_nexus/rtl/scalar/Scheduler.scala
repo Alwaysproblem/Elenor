@@ -116,6 +116,7 @@ class Scheduler(p: Parameters) extends Module {
     // C044 (W3-03): E1 pre-queue VME region lease request/allow gate.
     // Gated on p.enableVme so scalar-only builds keep identical IO.
     val vmeE1Allow = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
+    val cuPending = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
     val vmeE1ReqValid = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
     val vmeE1HeadOpSeq =
       Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.ownerOpSeqBits.W))))
@@ -248,13 +249,24 @@ class Scheduler(p: Parameters) extends Module {
     lsuGate || mluGate || dvuGate || fltGate || rvvGate || fenceGate
   }
 
-  val headVmeE1Blocked = (0 until p.contextCount).map { c =>
-    io.vmeE1Allow.map(allow => heads(c).accessesTile() && !allow(c)).getOrElse(false.B)
+  // A missing selector or intervening operation is a scalar fault, not an E1
+  // request. In particular an unarmed tile head cannot wait for a future grant
+  // that this Context can now never request.
+  val illegalCuHead = io.cuPending.map { pending =>
+    heads.indices.map(c => CuMatrixParent.illegal(heads(c), pending(c)))
   }
-  val headBlocked = (0 until p.contextCount).map(c =>
-    headCsrBlocked(c) || headRawWaw(c) || headDestBlocked(c) || headEngineBlocked(c) ||
-      headRvvOrderedBlocked(c) || headVmeE1Blocked(c) || io.helperHold(c)
-  )
+  def requestsE1(c: Int): Bool = illegalCuHead match {
+    case Some(bad) => io.cuPending.get(c) && !bad(c)
+    case None => heads(c).accessesTile()
+  }
+  val headVmeE1Blocked = (0 until p.contextCount).map { c =>
+    io.vmeE1Allow.map(allow => requestsE1(c) && !allow(c)).getOrElse(false.B)
+  }
+  val headBlocked = (0 until p.contextCount).map { c =>
+    val blocked = headCsrBlocked(c) || headRawWaw(c) || headDestBlocked(c) ||
+      headEngineBlocked(c) || headRvvOrderedBlocked(c) || headVmeE1Blocked(c) || io.helperHold(c)
+    illegalCuHead.map(bad => Mux(bad(c), headDestBlocked(c), blocked)).getOrElse(blocked)
+  }
 
   // ---------------------------------------------------------------------------
   // Bounded round-robin arbitration (C027 ContextIssueArbiter, unchanged semantics).
@@ -317,7 +329,7 @@ class Scheduler(p: Parameters) extends Module {
   io.perCtxOpSeq := perCtxOpSeqReg
   if (p.enableVme) {
     for (c <- 0 until p.contextCount) {
-      io.vmeE1ReqValid.get(c) := eligible(c) && heads(c).accessesTile()
+      io.vmeE1ReqValid.get(c) := eligible(c) && requestsE1(c)
       io.vmeE1HeadOpSeq.get(c) := perCtxOpSeqReg(c)
     }
   }

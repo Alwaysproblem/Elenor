@@ -252,6 +252,7 @@ def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: di
     entry_offset=package["image"]["entry"] - layout["text_base"],
     policy=p,
     frame_envelope=entry["frame_envelope"],
+    target=target,
   )
   pin = {"version": report["version"], "sha256": report_digest(report)}
   if canonical(entry["cu_progress"]) != canonical(pin):

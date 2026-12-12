@@ -37,6 +37,7 @@ object EmitNexusScalarCore extends App {
     // obligation observation exist ONLY in this variant (constructor-threaded, never a
     // Parameters field, so the C1/C2/native parameter headers stay byte-identical).
     enableCuExecN1: Boolean = false,
+    enableCuMulti: Boolean = false,
     fetchDataBits: Int = 256,
     lsuDataBits: Int = 256
   )
@@ -62,6 +63,8 @@ object EmitNexusScalarCore extends App {
         cfg = cfg.copy(enableVectorBf16 = value(arg).toBoolean)
       } else if (arg.startsWith("--enableCuExecN1=")) {
         cfg = cfg.copy(enableCuExecN1 = value(arg).toBoolean)
+      } else if (arg.startsWith("--enableCuMulti=")) {
+        cfg = cfg.copy(enableCuMulti = value(arg).toBoolean)
       } else if (arg.startsWith("--fetchDataBits=")) {
         cfg = cfg.copy(fetchDataBits = value(arg).toInt)
       } else if (arg.startsWith("--lsuDataBits=")) {
@@ -96,6 +99,8 @@ object EmitNexusScalarCore extends App {
     // CU kernels' vector loads/stores and, with VME, tile ops are part of the tracked
     // obligation surface).
     require(!cfg.enableCuExecN1 || cfg.enableRvv, "--enableCuExecN1 requires --enableRvv")
+    require(!cfg.enableCuMulti || (cfg.enableCuExecN1 && cfg.enableVme && count == 2),
+      "--enableCuMulti requires cs1_c2, --enableCuExecN1 and --enableVme")
     val p = new Parameters(m = Seq(new MemoryRegion(0x0, 0x400000, MemoryRegionType.DMEM)))
     p.contextCount = count
     p.externalScalarLsu = true
@@ -109,6 +114,7 @@ object EmitNexusScalarCore extends App {
     p.enableVectorBf16 = cfg.enableVectorBf16 || cfg.enableVme
     p.fetchDataBits = cfg.fetchDataBits
     p.lsuDataBits = cfg.lsuDataBits
+    p.cuMulti = Option.when(cfg.enableCuMulti)(new CuMultiLayout(p))
     (p, s"NexusScalarCoreC$count")
   }
 

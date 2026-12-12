@@ -1,0 +1,11 @@
+--- a/vme/cu_parent_route.sv
++++ b/vme/cu_parent_route.sv
+@@ -62,7 +62,7 @@
+   assign select_ready_o=!(|receipt);
+   assign select_error_o=select_i && select_ready_o && (!legal || !order_ok);
+   wire bound=live_i && !closing_i[sel.slot] && !cancel_i && !redirect_i && !release_i &&
+-             sel.phase_id==phase_i && sel.epoch==epoch_i && sel.generation==generation_i &&
++             sel.phase_id==phase_i && sel.epoch[31:0]==epoch_i[31:0] && sel.generation==generation_i &&
+              sel.transaction==transaction_i[sel.slot] && sel.bank==bank_i[sel.slot] &&
+              sel.route==4'(routes_i[sel.slot]);
+   logic consume, reject;

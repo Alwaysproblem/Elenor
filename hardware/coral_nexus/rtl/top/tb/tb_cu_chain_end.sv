@@ -23,7 +23,7 @@ module tb_cu_chain_end;
   localparam logic [4:0] CHAIN = 5'd0;
 
   cu_tile_issue dut(.clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(1'b1),.inst_i(inst),.rs_i('0),
-    .frame_cpu_i('0),.current_i(2'b10),.entry_i('0),.cancel_i('0),.engine_closed_i(drained),
+    .frame_cpu_i('0),.current_i(2'b10),.entry_i('0),.cancel_i('0),.engine_closed_i(drained),.end_drain_i('1),
     .task_pairs_i(pairs),
     .owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i('0),.frame_gen_i('0),.frame_size_i('0),
     .action_valid_i(1'b1),.a(action),.bind_cap_i('0),.chain_ordinal_i({1'b0,CHAIN}),

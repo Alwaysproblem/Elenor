@@ -122,6 +122,7 @@ commands:
           - pipeline_validator/tests/test_w7_g3_gate.py
           - hardware/coral_nexus/verification/checkers/test_cu_edges_check.py
           - hardware/coral_nexus/verification/checkers/test_cu_n1_check.py
+          - hardware/coral_nexus/verification/checkers/test_cu_multi_check.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py
@@ -168,6 +169,8 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c045.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c046.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_cu_group.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_cu_inst.py
+          - pipeline_validator/tests/test_cu_exec_multi_abi.py
           - pipeline_validator/tests/test_cu_admission.py
           - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py
           - pipeline_validator/tests/test_c048_vme_native_abi.py
@@ -200,8 +203,10 @@ commands:
           - pipeline_validator/tests/test_cu_progress.py
           - pipeline_validator/tests/test_cu_package_build.py
           - pipeline_validator/tests/test_cu_onetile_run.py
+          - pipeline_validator/tests/test_cu_multi_run.py
           - pipeline_validator/tests/test_cu_execution_check.py
           - pipeline_validator/tests/test_cu_scenarios.py
+          - pipeline_validator/tests/test_cu_multi_scenarios.py
           - hardware/coral_nexus/verification/unit/w5/test_scalar_kernel.py
           - hardware/coral_nexus/verification/unit/w5/test_scalar_decode.py
           - pipeline_validator/tests/test_w5_scalar_package.py

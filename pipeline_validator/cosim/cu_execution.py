@@ -12,12 +12,14 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 from ..compiled_program import parse_compiled_program
 from ..compiler import compile_program
 from ..config import HardwareConfig, SimConfig
-from ..execution_ir import ExecTileGroupTask, launch_descriptors
+from ..execution_ir import ExecTileGroupTask, GlobalBinding, launch_descriptors
 from ..loader import load_program
 from ..memory.byte_store import ByteStore
 from ..tile_group import TileGroup
 from ..workload_ir import parse_workload_ir
-from .cu_exec_projection import CuExecProjection, project_exec_n1
+from .cu_exec_projection import CuExecProjection, project_exec
+from .cu_plan import MODE_PINS, MULTI_MODES
+from .cu_schedule import build_schedule, private_bindings
 from .native_vme_dual import collect_dispatches, verify_case_roles
 from .program_prepare import ProgramRelease, load_program_release, prepare_exec_program_release
 from .rtl_backend import RtlTileBackend
@@ -34,6 +36,16 @@ class CuProgram:
   program: Any
   entry: ExecTileGroupTask
   descriptors: tuple
+  scheduled_bindings: dict[str, GlobalBinding] | None = None
+
+  @property
+  def bindings(self) -> dict[str, GlobalBinding]:
+    return self.release.bindings if self.scheduled_bindings is None else self.scheduled_bindings
+
+  @property
+  def setup(self):
+    digest = bytes.fromhex(self.image.package_hash)
+    return next(p.identity for p in self.projections if p.identity.package_hash == digest)
 
   @property
   def image(self):
@@ -53,29 +65,49 @@ class CuProgram:
         raise CaptureError("INCOMPLETE", "INCOMPLETE_TIMEOUT: profile initialization")
       group.profile_controller.step(cycle)
       cycle += 1
-    group.begin_launch(self.program, self.release.bindings)
+    group.begin_launch(self.program, self.bindings)
     prepared = prepare_exec_program_release(self.release, port=port, target=self.target, hbm=group.hbm)
     identity = prepared.attach(group.program_table, 0)[self.slot]
-    (role,) = self.entry.role_bindings.values()
-    group.admission.register_launch(
-      self.entry.binding_id, role_id=role.role_id, identity=identity, descriptors=self.descriptors
-    )
+    for role in self.entry.role_bindings.values():
+      # Relocation changes the schedule's L2 names, never the sealed program identity.
+      descriptors = self.descriptors if self.scheduled_bindings is None else tuple(launch_descriptors(role))
+      group.admission.register_launch(
+        self.entry.binding_id, role_id=role.role_id, identity=identity, descriptors=descriptors
+      )
     for name, data in inputs.items():
-      binding = self.release.bindings[name]
+      binding = self.bindings[name]
       if binding.permissions != "r" or len(data) != binding.size_bytes:
         raise CosimInputError(f"incorrect input permissions or extent for {name}")
       store.seed_hbm(binding.base_iova, data)
     store.validate_seed_coverage()
-    group.load_task(self.entry, input_bindings=self.release.bindings)
+    group.load_task(self.entry, input_bindings=self.bindings)
     return group, prepared, cycle
 
 
 def compile_cu(
-  root: Path, slot: str, config: Path, target: dict, epoch: int, ctx: int | None = None
+  root: Path,
+  slot: str,
+  config: Path,
+  target: dict,
+  epoch: int,
+  ctx: int | None = None,
+  *,
+  pins: tuple[int, ...] | None = None,
 ) -> CuProgram:
+  if pins is None:
+    if target["name"] != "cu_c2_n1":
+      raise CosimInputError("multi-instance CU execution requires explicit pins")
+  else:
+    modes = MULTI_MODES.get(target["name"], set())
+    if (
+      ctx is not None
+      or any(type(c) is not int for c in pins)
+      or pins not in {MODE_PINS[mode] for mode in modes}
+    ):
+      raise CosimInputError("unsupported CU target or pin combination")
   release = load_program_release(root / "release.yaml", root, config_path=config)
   projections = tuple(
-    project_exec_n1(p, target=target, program_epoch=epoch) for p in release.packages.values()
+    project_exec(p, target=target, program_epoch=epoch) for p in release.packages.values()
   )
   image = release.packages[slot]
   sealed = parse_compiled_program((root / slot / "compiled_program.json").read_text())
@@ -87,33 +119,45 @@ def compile_cu(
   hw = HardwareConfig().with_overrides(num_tiles=caps["tile_count"])
   sim = SimConfig(fidelity="full_memory", context_count=caps["context_count"])
   source = sealed.source_ir
-  if ctx is not None:
+  scheduled = None
+  if pins is not None:
+    kernel = image.view["binding_manifest"]["kernels"][0]
+    source = build_schedule(source, sealed.entry, kernel, pins)
+    text_end = max(
+      release.scenario["slots"][s]["hbm_iova"] + len(p.text) for s, p in release.packages.items()
+    )
+    scheduled = private_bindings(release.bindings, text_end, pins)
+  elif ctx is not None:
     # T003 seals a single unpinned dispatch. Only the outer schedule may choose
     # residency; re-check all lowered Tile instructions and moves below.
     source, requests = re.subn(
       r"requested_contexts_per_tile\s*=\s*\d+", f"requested_contexts_per_tile = {ctx + 1}", source
     )
-    source, pins = re.subn(
+    source, pinned = re.subn(
       r"(nest\.dispatch\.tasks\.async\s+@\w+\s+l1_mode\s*=\s*\d+)\s+tasks\(",
       rf"\1 context = {ctx} tasks(",
       source,
     )
-    if (requests, pins) != (1, 1):
+    if (requests, pinned) != (1, 1):
       raise CosimInputError("expected one unpinned CU dispatch")
-  program = compile_program(parse_workload_ir(source), hw, sim, binding_assumptions=release.bindings)
-  entry = load_program(program, hw, sim, actual_bindings=release.bindings).compiled.entry
+  bindings = release.bindings if scheduled is None else scheduled
+  program = compile_program(parse_workload_ir(source), hw, sim, binding_assumptions=bindings)
+  entry = load_program(program, hw, sim, actual_bindings=bindings).compiled.entry
   if not isinstance(entry, ExecTileGroupTask):
     raise CosimInputError("expected a standalone sealed Group program")
-  (role,) = entry.role_bindings.values()
+  dispatches = collect_dispatches(entry)
   (sealed_role,) = sealed.entry.role_bindings.values()
-  descs = tuple(launch_descriptors(role))
-  if (
-    descs != tuple(launch_descriptors(sealed_role))
-    or role.tile_program.layout != sealed_role.tile_program.layout
-  ):
-    raise CosimInputError("the oneTile target changed the sealed placement or descriptors")
-  if ctx is not None:
-    errors = verify_case_roles(collect_dispatches(entry), sealed_role, [ctx])
+  descs = tuple(launch_descriptors(sealed_role))
+  if pins is None:
+    (role,) = entry.role_bindings.values()
+    if (
+      descs != tuple(launch_descriptors(role))
+      or role.tile_program.layout != sealed_role.tile_program.layout
+    ):
+      raise CosimInputError("the oneTile target changed the sealed placement or descriptors")
+  contexts = pins if pins is not None else (() if ctx is None else (ctx,))
+  if contexts:
+    errors = verify_case_roles(dispatches, sealed_role, contexts)
     if errors:
       raise CosimInputError("; ".join(errors))
-  return CuProgram(target, release, slot, projections, hw, program, entry, descs)
+  return CuProgram(target, release, slot, projections, hw, program, entry, descs, scheduled)

@@ -1,0 +1,15 @@
+{
+  "module": "cu_route_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "mask_i", "width": 4 },
+    { "name": "armed_i", "width": 1 },
+    { "name": "bound_i", "width": 1 },
+    { "name": "accept_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "route_o", "width": 4 },
+    { "name": "consume_o", "width": 1 },
+    { "name": "reject_o", "width": 1 }
+  ]
+}

@@ -1,4 +1,4 @@
-"""T005: independent C047 expectations for the one-Tile CU programs, not DUT evidence.
+"""Independent C047 expectations for the one-Tile CU programs, not DUT evidence.
 
 The checked-in YAML is a pin, not a source of trusted answers. Recreate inputs,
 intermediate drains, outputs and both flag ledgers without a package or simulator.
@@ -13,11 +13,14 @@ from pathlib import Path
 from typing import Any
 
 import bitwise_rvv_fp32 as rvv
+import bitwise_vme_matmul as matrix
 import vme_kernel_scenarios as vme
 import yaml
 from bitwise_scalar import FRM_RNE
+from w3_malignant_scenarios import BF16_MAX, BF16_ONE, BF16_POS_ZERO, BF16_SNAN, BF16_TWO
 
 SCENARIO_SCHEMA = "cn_cu_oracle/v1"
+TASK_SCHEMA = "cn_cu_task_oracle/v1"
 EXPECTED_SCHEMA = "cn_cu_expected/v1"
 
 # The full C048 equation already specifies K-major A[k,m], B[k,n], ascending
@@ -43,6 +46,10 @@ class CuCase:
   blocks: int
   inplace: bool
   drain_sha256: str | None = None  # C is private to the Frame, never an output binding.
+  chain_pairs: tuple[int, ...] = ()
+  chain_vme_flags: tuple[int, ...] = ()
+  chain_rvv_flags: tuple[int, ...] = ()
+  chain_last_tn: tuple[int, ...] = ()
 
 
 def _affine() -> CuCase:
@@ -83,33 +90,102 @@ def _operands(block_id: int) -> dict[str, list[int]]:
   return {"MAT_A": a, "MAT_B": b}
 
 
-def _fusion(*block_ids: int, inplace: bool = False) -> CuCase:
+def _active_nan(block_id: int) -> dict[str, list[int]]:
+  operands = _operands(block_id)
+  # The full-width role must take NV in its last MAC. The drain contains
+  # quiet NaNs in this column; vfmax with a numeric zero returns +0.
+  p = _MATMUL.problem
+  operands["MAT_B"][(p.k - _MATMUL.k_step) * p.n + 12] = BF16_SNAN
+  return operands
+
+
+def _overflow_operands(seed: int, last_tn: int) -> dict[str, list[int]]:
+  # Outside the directed overflow, signed unit and double-unit products keep
+  # every partial sum in [-128,128], so the BF16 drain is exact.
+  def signed_units(key: int, count: int) -> list[int]:
+    return [
+      (word & 0x8000) | (BF16_TWO if word & 1 else BF16_ONE)
+      for word in vme.generate_bf16_tensor(key, count)
+    ]
+
+  p = _MATMUL.problem
+  a = signed_units(seed, p.k * p.m)
+  b = signed_units(seed + 1, p.k * p.n)
+  a[0 :: p.m] = [BF16_ONE] * p.k
+  # Neighbours spanning the TN=12 boundary show 32 vs 30 in row zero.
+  for col in (11, 12):
+    b[col :: p.n] = [BF16_ONE] * p.k
+  # OVF-MUL-01: the first TK2 tree overflows at (1,1) from finite inputs.
+  # Zero the other k=0 crosses so no other cell overflows. Later terms are
+  # finite and cannot cancel +Inf. Restore row zero's unit sum at k=1.
+  a[: p.m] = [BF16_POS_ZERO] * p.m
+  b[: p.n] = [BF16_POS_ZERO] * p.n
+  a[1] = b[1] = BF16_MAX
+  a[p.m] = BF16_TWO
+  for col in range(last_tn, p.n):
+    b[(p.k - _MATMUL.k_step) * p.n + col] = BF16_SNAN
+  return {"MAT_A": a, "MAT_B": b}
+
+
+def _matmul(operands: dict[str, list[int]], last_tn: int) -> tuple[tuple[int, ...], int, int]:
+  p = _MATMUL.problem
+  if last_tn == p.n:
+    mat = vme.replay_case(_MATMUL, tensors=operands)
+    return mat.output_values, mat.vme_flags_delta, mat.rvv_flags_delta
+
+  # TIL-01: the shorter final MAC preserves the previous FP32 accumulator
+  # outside TN. Neither zero-padding nor narrowing the entire drain models it.
+  a, b = operands["MAT_A"], operands["MAT_B"]
+  acc = ((0,) * p.n,) * p.m
+  flags = 0
+  for k, tk, _ in _MATMUL.k_steps():
+    tn = last_tn if k + tk == p.k else p.n
+    rows = [a[k * p.m + r : (k + tk) * p.m : p.m] for r in range(p.m)]
+    cols = [b[k * p.n + c : (k + tk) * p.n : p.n] for c in range(tn)]
+    step = matrix.vtfmm_tile(acc, rows, cols, tm=p.m, tn=tn, tk=tk, frm=FRM_RNE)
+    acc = step.tile
+    flags |= step.fflags_delta
+  drain = rvv.vfncvtbf16_f_f_w([value for row in acc for value in row], frm=FRM_RNE)
+  return drain.lanes, flags, drain.fflags_delta
+
+
+def _fusion(
+  *blocks: dict[str, list[int]], inplace: bool = False, final_tns: tuple[int, ...] = ()
+) -> CuCase:
   a, b, y = bytearray(), bytearray(), bytearray()
   drains = hashlib.sha256()
   vme_flags = rvv_flags = 0
-  for block_id in block_ids:
+  p = _MATMUL.problem
+  final_tns = final_tns or (p.n,) * len(blocks)
+  pairs, vme_by_chain, rvv_by_chain = [], [], []
+  for operands, last_tn in zip(blocks, final_tns, strict=True):
     # Each independent block seeds +0, not the preceding block's accumulator.
-    mat = vme.replay_case(_MATMUL, tensors=_operands(block_id))
-    lhs, rhs = mat.inputs
-    a.extend(vme.bf16_bytes(lhs.values))
-    b.extend(vme.bf16_bytes(rhs.values))
-    drains.update(mat.output_bytes)
-    wide = [bits << 16 for bits in mat.output_values]
+    values, matrix_flags, drain_flags = _matmul(operands, last_tn)
+    a.extend(vme.bf16_bytes(operands["MAT_A"]))
+    b.extend(vme.bf16_bytes(operands["MAT_B"]))
+    drains.update(vme.bf16_bytes(values))
+    wide = [bits << 16 for bits in values]
     relu = rvv.vfmax_vv(wide, [0] * len(wide))
     out = rvv.vfncvtbf16_f_f_w(relu.lanes, frm=FRM_RNE)
     y.extend(vme.bf16_bytes(out.lanes))
-    vme_flags |= mat.vme_flags_delta
-    rvv_flags |= mat.rvv_flags_delta | relu.fflags_delta | out.fflags_delta
-  p = _MATMUL.problem
+    pairs.append(p.m * (p.n * (p.k - _MATMUL.k_step) + last_tn * _MATMUL.k_step))
+    vme_by_chain.append(matrix_flags)
+    rvv_by_chain.append(drain_flags | relu.fflags_delta | out.fflags_delta)
+    vme_flags |= matrix_flags
+    rvv_flags |= rvv_by_chain[-1]
   return CuCase(
     {"A": bytes(a), "B": bytes(b)},
     {"Y": bytes(y)},
     vme_flags,
     rvv_flags,
-    pairs=len(block_ids) * p.m * p.n * p.k,
-    blocks=len(block_ids),
+    pairs=sum(pairs),
+    blocks=len(blocks),
     inplace=inplace,
     drain_sha256=drains.hexdigest(),
+    chain_pairs=tuple(pairs),
+    chain_vme_flags=tuple(vme_by_chain),
+    chain_rvv_flags=tuple(rvv_by_chain),
+    chain_last_tn=final_tns,
   )
 
 
@@ -153,12 +229,40 @@ def _case_document(case: CuCase) -> dict[str, Any]:
 
 
 @cache
-def _replay() -> tuple[dict[str, CuCase], dict[str, Any]]:
+def _replay(*, tasks: bool = False) -> tuple[dict[str, CuCase], dict[str, Any]]:
+  if tasks:
+    full, tail = _MATMUL.problem.n, 12
+    cases = {
+      "cu_pair_task.ctx0": _fusion(_active_nan(4)),
+      "cu_pair_task.ctx1": _fusion(_overflow_operands(0xC007_0001, full)),
+      "cu_dual_chain.ctx0": _fusion(
+        _active_nan(5), _overflow_operands(0xC007_0003, tail), final_tns=(full, tail)
+      ),
+    }
+    pins = {name: _case_document(case) for name, case in cases.items()}
+    for name, case in cases.items():
+      pins[name]["equation"]["formula"] = (
+        "C[m,n] = BF16(sum_k A[k,m]*B[k,n]); omit final TK2 if n >= last_tn; Y = max(C,+0)"
+      )
+      pins[name]["chains"] = {
+        f"chain{i}": {
+          "last_tn": tn,
+          "pairs": case.chain_pairs[i],
+          "vme_flags": case.chain_vme_flags[i],
+          "rvv_flags": case.chain_rvv_flags[i],
+        }
+        for i, tn in enumerate(case.chain_last_tn)
+      }
+    return cases, {
+      "schema": TASK_SCHEMA,
+      "oracle": {"entry": "oracle_main cu --tasks", "numeric_profile": vme.NUMERIC_PROFILE, "frm": FRM_RNE},
+      "cases": pins,
+    }
   cases = {
     "cu_affine_frame": _affine(),
-    "cu_fuse_matmul_relu": _fusion(0),
-    "cu_fuse_inplace": _fusion(1, inplace=True),
-    "cu_fuse_pingpong": _fusion(2, 3),
+    "cu_fuse_matmul_relu": _fusion(_operands(0)),
+    "cu_fuse_inplace": _fusion(_operands(1), inplace=True),
+    "cu_fuse_pingpong": _fusion(_operands(2), _operands(3)),
   }
   return cases, {
     "schema": SCENARIO_SCHEMA,
@@ -187,36 +291,49 @@ def _compare(actual: object, expected: object, path: str) -> None:
   raise ValueError(f"CU oracle pin mismatch: {path}")
 
 
-def _checked(path: Path) -> dict[str, CuCase]:
+def _checked(path: Path, *, tasks: bool = False) -> dict[str, CuCase]:
   try:
     document = yaml.load(path.read_text(encoding="utf-8"), Loader=_PinLoader)
   except yaml.YAMLError as exc:
     raise ValueError(f"invalid CU oracle YAML: {exc}") from exc
-  cases, expected = _replay()
+  cases, expected = _replay(tasks=tasks)
   _compare(document, expected, "$")
   return cases
 
 
-def load_case(path: Path, name: str) -> CuCase:
-  """Verify the entire file on every launch. Never expose mutable cached maps."""
-  cases = _checked(path)
+def _copy_case(cases: dict[str, CuCase], name: str) -> CuCase:
   if name not in cases:
     raise ValueError(f"unknown CU oracle case: {name}")
   case = cases[name]
   return replace(case, inputs=case.inputs.copy(), outputs=case.outputs.copy())
 
 
-def scenario_report(path: Path, *, write: bool = False) -> dict[str, Any]:
+def load_case(path: Path, name: str) -> CuCase:
+  """Verify the entire file on every launch. Never expose mutable cached maps."""
+  return _copy_case(_checked(path), name)
+
+
+def load_task_case(path: Path, name: str, ctx: int) -> CuCase:
+  """Select independent input bytes and expectations by logical role, never by physical instance."""
+  if type(ctx) is not int or ctx not in (0, 1):
+    raise ValueError(f"invalid CU Context: {ctx!r}")
+  return _copy_case(_checked(path, tasks=True), f"{name}.ctx{ctx}")
+
+
+def scenario_report(path: Path, *, write: bool = False, tasks: bool = False) -> dict[str, Any]:
   if write:
-    cases, document = _replay()
+    cases, document = _replay(tasks=tasks)
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = "# C047 expectations only. Regenerate: python oracle_main.py cu --scenario <path> --write\n"
+    option = " --tasks" if tasks else ""
+    header = (
+      f"# C047 expectations only. Regenerate: python oracle_main.py cu{option} --scenario <path> --write\n"
+    )
     path.write_text(header + yaml.safe_dump(document, sort_keys=False, width=100), encoding="utf-8")
   else:
-    cases = _checked(path)
+    cases = _checked(path, tasks=tasks)
   return {
     "written" if write else "scenario": str(path),
-    "schema": SCENARIO_SCHEMA,
+    "schema": TASK_SCHEMA if tasks else SCENARIO_SCHEMA,
     "cases": {
       name: {
         "output_sha256": hashlib.sha256(case.outputs["Y"]).hexdigest(),

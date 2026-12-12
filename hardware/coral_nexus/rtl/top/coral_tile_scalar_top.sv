@@ -173,6 +173,23 @@ module coral_tile_scalar_top
 
 `ifdef CN_CU_EXEC_N1
   localparam int unsigned LC_DESC_SLOTS=32, MFE_LOCAL_BYTES=31744, MFE_BINDINGS=CONTEXT_COUNT*LC_DESC_SLOTS;
+`ifdef CN_CU_MULTI
+  localparam int CU_INSTANCES=`CN_CU_INSTANCES;
+  logic [2:0] cu_instance_count,cu_helper_kind;
+  logic [1:0] cu_pending,cu_intervene,cu_selected_group,cu_owner_idle;
+  logic [1:0][4:0] cu_selected_row;
+  logic [7:0] cu_phy_route;
+  logic [3:0] cu_phy_busy,cu_phy_commit_valid,cu_route_reject;
+  logic [255:0] cu_phy_commit_tag;
+  logic [15:0] cu_phy_flag_valid;
+  logic [1023:0] cu_phy_flag_tag;
+  logic [79:0] cu_phy_flag_bits;
+  logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
+  logic [31:0] cu_select_pc;
+  logic cu_phy_fault,cu_select_fire;
+`else
+  localparam int CU_INSTANCES=1;
+`endif
   localparam int unsigned INSTALL_EPOCH_BITS=64;
   logic [PROG_SLOTS-1:0] cu_active_cam;
   logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes,cu_stack_tops;
@@ -825,11 +842,23 @@ module coral_tile_scalar_top
     .io_ctx_rfDebugAddr(5'd0),
     .io_ctx_launchA0Data(core_launch_a0_data),
 `ifdef CN_CU_EXEC_N1
+`ifdef CN_CU_MULTI
+    .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(ep_ctx_cancelled),
+    .io_ctx_cuBusy(cu_phy_busy),.io_ctx_cuCommitValid(cu_phy_commit_valid),.io_ctx_cuCommitTag(cu_phy_commit_tag),
+    .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
+    .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),.io_ctx_cuSelectPc(cu_select_pc),
+    .io_ctx_cuIntervene(cu_intervene),.io_ctx_cuInstances(cu_instance_count),.io_ctx_cuFault(cu_phy_fault),
+`endif
     .io_cuExec_issue_valid(new_valid),.io_cuExec_issue_ready(new_head && nx_issue_ready),
     .io_cuExec_rsp(new_head ? nx_rsp : RSP_PASS),.io_cuExec_issue_bits_instr(new_inst),
     .io_cuExec_issue_bits_rs1Operand(new_rs),.io_cuExec_issue_bits_owner_ctx_slot(new_ctx),
     .io_cuExec_issue_bits_owner_ctx_generation(new_gen),.io_cuExec_issue_bits_owner_owner_op_seq(new_seq),
-    .io_cuExec_issue_bits_owner_subop_id(new_sub),.io_cuExec_issue_bits_kind(),.io_cuExec_issue_bits_uimm(),
+    .io_cuExec_issue_bits_owner_subop_id(new_sub),.io_cuExec_issue_bits_uimm(),
+`ifdef CN_CU_MULTI
+    .io_cuExec_issue_bits_kind(cu_helper_kind),
+`else
+    .io_cuExec_issue_bits_kind(),
+`endif
     .io_nexus_issue_valid(old_valid),.io_nexus_issue_ready(!new_head && nx_issue_ready),
     .io_nexus_rsp(new_head ? RSP_PASS : nx_rsp),.io_nexus_issue_bits_instr(old_inst),
     .io_nexus_issue_bits_rs1Operand(old_rs),.io_nexus_issue_bits_owner_ctx_slot(old_ctx),
@@ -2813,6 +2842,12 @@ module coral_tile_scalar_top
 `ifdef CN_CU_EXEC_N1
     .cu_exec_session_i,.cu_live_i(cu_live),.cu_chain_i(cu_chain_active),
     .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
+`ifdef CN_CU_MULTI
+    .cu_route_i(cu_phy_route),.cu_reject_i(cu_route_reject),.cu_instances_i(cu_instance_count),
+    .cu_fault_i(cu_phy_fault || cu_stale_terminal || |cu_intervene),
+    .cu_commit_i(cu_phy_commit_valid),.cu_commit_tag_i(cu_phy_commit_tag),
+    .cu_flag_valid_i(cu_phy_flag_valid),.cu_flag_tag_i(cu_phy_flag_tag),.cu_flag_bits_i(cu_phy_flag_bits),
+`endif
 `endif
     .policy_load_valid_i(policy_load_valid_i),
     .policy_load_ready_o(policy_load_ready_o),
@@ -2885,7 +2920,11 @@ module coral_tile_scalar_top
     .ctx_task_exit_i(core_task_retired),
     // Region-local reclaim, NOT the task-retirement chain: STOP retirement
     // waits on region_done, so state_free must not wait on exec_drained.
+`ifdef CN_CU_MULTI
+    .engine_idle_i(w4_closed & cu_owner_idle),
+`else
     .engine_idle_i(w4_closed & {CONTEXT_COUNT{!zvt_busy}}),
+`endif
     .vec_drain_i(vec_drain), .mfe_quiescent_i(mfe_outstanding == '0),
     .launch_alloc_valid_i(lc_alloc_valid), .launch_alloc_ready_o(lc_alloc_ready),
     .launch_alloc_reject_o(lc_alloc_reject),

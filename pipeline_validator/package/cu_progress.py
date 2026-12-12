@@ -1,4 +1,4 @@
-"""T003 static proof over linked RV32 words. No DUT, compiler annotations or source-name oracle.
+"""Static proof over linked RV32 words. No DUT, compiler annotations or source-name oracle.
 
 Only straight-line code and disjoint proved countdown loops have an execution path here.
 The interpreter unrolls their bounded iterations, not an inferred timing schedule. Unknown data
@@ -12,14 +12,22 @@ import json
 import struct
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, NoReturn
 
-from .binding_ir import H, PackageError, canonical
+from ..cosim.tile_port import ContextKey, TaskKey
+from .binding_ir import H, PackageError, canonical, mode_tables
+from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
+from .cu_policy_contract import validate_operation_policy
 from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
 
 VERSION = "cn_cu_progress_audit/v2"
+OPERATION_SCHEMA = "cn_cu_setup_policy/v2"
+_PARENTS = {"vtzero": "seed", "vtfmm.alt.tvv": "mac", "vtmv.v.t": "drain"}
+_SELECT = "nexus.cu.chain.select"
+_Owner = tuple[int, int]  # action index and event incarnation within this Context
 U32 = (1 << 32) - 1
 
 
@@ -27,28 +35,51 @@ def _fail(code: str, pc: int, message: str) -> NoReturn:
   raise PackageError(code, f"ELF.text+{pc:#x}", message)
 
 
-@lru_cache(maxsize=1)
-def _csrs() -> dict[int, str]:
+@lru_cache(maxsize=2)
+def _csrs(multi: bool = False) -> dict[int, str]:
   # The T002 allocator audit cross-checks the checked-in vectors' entire address map.
   p = H / "protocol"
   legacy = json.loads((p / "generated/cn_layout.json").read_bytes())["csr"]
   extra = json.loads((p / "cu_carriers_known_vectors_v1.json").read_bytes())["expected_addresses"]
-  return {**{r["address"]: r["name"] for r in legacy}, **{int(v, 16): k for k, v in extra.items()}}
+  addresses = {**{r["address"]: r["name"] for r in legacy}, **{int(v, 16): k for k, v in extra.items()}}
+  if multi:
+    vector = json.loads((p / "cu_operation_known_vectors_v2.json").read_bytes())
+    addresses[vector["address"]] = vector["csr"]
+  return addresses
 
 
 @lru_cache(maxsize=1)
 def _reference_modes() -> tuple[tuple[int, int], tuple[int, int]]:
-  path = H / "protocol/w3_vme_mode_tables_v1.json"
+  # Only the full-M reference modes with TK2 input pairs are executable here.
   modes = {
     r["name"]: (r["mtype"], r["vtype"])
-    for r in json.loads(path.read_bytes())["reference"]["modes"]
+    for r in mode_tables()["reference"]["modes"]
     if r["enabled"]
   }
   return modes["FP32-MAC"], modes["BF16-MAC-TK2"]
 
 
+@lru_cache(maxsize=1)
+def _reference_transitions() -> frozenset[tuple[str, str]]:
+  return frozenset(
+    (row["from"], row["to"])
+    for row in mode_tables()["reference"]["transitions"]
+    if row["from"] != "CLEARED" or row.get("restore") is True
+  )
+
+
 def report_digest(report: dict[str, Any]) -> str:
   return hashlib.sha256(canonical(report)).hexdigest()
+
+
+def check_operation_policy(policy: dict, target: dict, text_bytes: int) -> bytes:
+  """Revalidate the package-bound policy against an independent target and linked extent."""
+  return validate_operation_policy(
+    policy,
+    target=target,
+    text_bytes=text_bytes,
+    expected_sha256=hashlib.sha256(canonical(policy)).hexdigest(),
+  )
 
 
 @dataclass(frozen=True)
@@ -56,6 +87,7 @@ class Value:
   tag: str
   n: int | None = None
   writer: int = -1
+  owner: _Owner | None = None
 
 
 ZERO = Value("const", 0)
@@ -95,27 +127,34 @@ class Memory:
       else:
         self.runs.append((lo, hi, old))
 
-  def get(self, a: int, b: int, pc: int) -> Value:
+  def parts(self, a: int, b: int, pc: int) -> Iterator[tuple[int, int, Value]]:
     cursor = a
-    result: Value | None = None
+    # A move can span distinct postprocessed outputs; a register load cannot.
     for lo, hi, v in self.runs:
       if hi <= cursor:
         continue
       if lo > cursor:
         break
-      if result is None:
-        result = v
-      elif (result.tag, result.n) != (v.tag, v.n):
-        _fail("CU_DATA_PROVENANCE", pc, "one load spans distinct logical values")
+      yield cursor, min(hi, b), v
       cursor = min(hi, b)
       if cursor == b:
-        return result
+        return
     _fail("CU_UNINITIALIZED_READ", pc, f"unwritten Frame bytes at {cursor}")
 
+  def get(self, a: int, b: int, pc: int) -> Value:
+    result: Value | None = None
+    for _, _, v in self.parts(a, b, pc):
+      if result is None:
+        result = v
+      elif (result.tag, result.n, result.owner) != (v.tag, v.n, v.owner):
+        _fail("CU_DATA_PROVENANCE", pc, "one load spans distinct logical values")
+    assert result is not None
+    return result
 
-def _form(w: int) -> str | None:
+
+def _form(w: int, multi: bool = False) -> str | None:
   if w & 127 == 0x73:
-    return _csrs().get(w >> 20)
+    return _csrs(multi).get(w >> 20)
   if w & 0xFFFFF0FF == 0x43E06057:
     return "vtzero"
   if w & 0xFFF0707F == 0x43F06057:
@@ -151,11 +190,150 @@ def _settle(ranges: list[tuple[int, int]], start: int, end: int) -> None:
   ranges[first:last] = [(start, end)]
 
 
+@dataclass(slots=True)
+class _Chain:
+  owner: _Owner
+  binding: ChainBinding | None
+  last: str = "open"
+  stored: int = 0
+  base: int | None = None
+
+
+class _MatrixProof:
+  """Replay actual program order. Phase slots and chain ordinals are different namespaces."""
+
+  def __init__(self, policy: dict, checked: bytes | None):
+    self.actions = policy["actions"]
+    self.chains = [i for i, row in enumerate(self.actions) if row["kind"] == "chain"]
+    self.checked = checked
+    self.operations = policy["operations"] if checked is not None else ()
+    self.unopened: set[int] = set()
+    self.live: dict[int, _Chain] = {}
+    self.complete: set[_Owner] = set()
+    self.grant: PhaseGrant | None = None
+    self.selector: OperationSelector | None = None
+    self.selected: _Chain | None = None
+    self.parents: Counter[tuple[int, int, int, int]] = Counter()
+
+  def begin(self, demand: int, seq: int) -> None:
+    self.unopened = set(range(demand))
+    if self.checked is not None:
+      # Static alpha-renaming: the ELF cannot name a physical instance, Task, Context or
+      # epoch. Any injective grant is equivalent up to permutation for this proof. Never
+      # serialize these representative names or use them to authorize a runtime route.
+      self.grant = PhaseGrant(TaskKey(0, 0, 0, 0), ContextKey(0, 0, 0), 0, seq, tuple(range(demand)))
+      self.selector = OperationSelector(self.checked, self.grant)
+
+  def open(self, action: int, incarnation: int, pc: int) -> None:
+    row = self.actions[action]
+    slot = row["logical_slot"]
+    if slot not in self.unopened or (self.live and self.selector is None):
+      _fail("CU_CHAIN_ORDER", pc, "chain requires a fresh slot of the granted phase")
+    binding = None
+    if self.selector is not None:
+      assert self.grant is not None
+      binding = ChainBinding(
+        self.grant, self.chains.index(action), incarnation, slot, row["bank"], self.grant.instances[slot]
+      )
+      self.selector.open(binding)
+    self.unopened.remove(slot)
+    self.live[action] = _Chain((action, incarnation), binding)
+
+  def select(self, index: int, pc: int, seq: int, mode: str) -> None:
+    if index >= len(self.operations):
+      _fail("CU_SELECT_ROW", pc, "operation index outside the sealed table")
+    action = self.chains[self.operations[index]["chain"]]
+    chain = self.live.get(action)
+    if self.selector is None or chain is None or chain.binding is None:
+      _fail("CU_OPERATION_BINDING", pc, "selected chain is not live in this phase")
+    try:
+      self.selector.select(chain.binding, row=index, pc=pc, op_seq=seq, mode=mode)
+    except PackageError as exc:
+      _fail(exc.code, pc, exc.field)
+    self.selected = chain
+
+  def parent(
+    self, step: str, pc: int, seq: int, mode: str, vl: int, mt: int, row: int | None
+  ) -> _Owner:
+    if self.checked is not None:
+      chain = self.selected
+      if chain is None or chain.binding is None or self.selector is None:
+        _fail("CU_SELECT_MISSING", pc, "matrix parent requires an adjacent selector")
+      parent = MatrixParent(chain.binding, seq, pc, step, mode, mt, row)
+      try:
+        receipt = self.selector.present(parent, stage="E2", ready=True)
+      except PackageError as exc:
+        _fail(exc.code, pc, exc.field)
+      assert receipt is not None
+      self.parents[receipt.operation, pc, mt, vl] += 1
+      self.selected = None
+    else:
+      # Legacy N1 has no selector; exactly one chain and mt0 are legal.
+      chain = next(iter(self.live.values()), None)
+      prior = {"seed": ("open",), "mac": ("seed", "mac"), "drain": ("mac", "drain")}
+      if chain is None or mt or chain.last not in prior[step]:
+        _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "invalid chain step or tile")
+    chain.last = step
+    return chain.owner
+
+  def store_row(self, value: Value, start: int, length: int, pc: int) -> Value:
+    owner, row = value.owner, value.n
+    chain = self.live.get(owner[0]) if owner is not None else None
+    if (
+      chain is None
+      or chain.owner != owner
+      or chain.last != "drain"
+      or row is None
+      or length != 32
+      or chain.stored & (1 << row)
+    ):
+      _fail("CU_DRAIN", pc, "duplicate, stale or invalid drain row")
+    base = start - 32 * row
+    if chain.base is not None and chain.base != base:
+      _fail("CU_DRAIN", pc, "one chain's rows do not form one ordered output")
+    chain.base = base
+    chain.stored |= 1 << row
+    return Value("C", base, owner=owner) if self.checked is not None else Value("C")
+
+  def end(self, ordinal: int, pc: int) -> None:
+    chain = self.live.get(self.chains[ordinal]) if ordinal < len(self.chains) else None
+    if chain is None or chain.last != "drain" or chain.stored != (1 << 16) - 1:
+      _fail("CU_CHAIN_ORDER", pc, "END before complete matrix drain or wrong chain")
+    if self.selector is not None:
+      assert chain.binding is not None
+      self.selector.end(chain.binding)
+    chain.last = "end"
+
+  def wait(self, action: int) -> None:
+    chain = self.live.pop(action)
+    if self.selector is not None:
+      assert chain.binding is not None
+      self.selector.complete(chain.binding)
+      self.complete.add(chain.owner)
+
+  def check_y(self, parts: Iterator[tuple[int, int, Value]], pc: int, space: str) -> None:
+    # Independently prove final Frame and L2 coverage in each incarnation's C coordinates.
+    # Neither postprocessing a peer twice nor copying the same stripe twice fills a hole.
+    covered: dict[_Owner, list[tuple[int, int]]] = {}
+    for lo, hi, value in parts:
+      if value.tag != "post" or value.owner not in self.complete or value.n is None:
+        _fail("CU_OUTPUT_ORDER", pc, f"{space} contains an unprocessed or unsettled block")
+      assert value.owner is not None
+      _settle(covered.setdefault(value.owner, []), lo - value.n, hi - value.n)
+    if covered.keys() != self.complete or any(ranges != [(0, 16 * 32)] for ranges in covered.values()):
+      _fail("CU_CHAIN_OUTPUT_INCOMPLETE", pc, f"{space} does not cover each completed C block")
+
+
 def audit_cu_progress(
-  text: bytes, *, entry_offset: int, policy: dict[str, Any], frame_envelope: dict[str, Any]
+  text: bytes,
+  *,
+  entry_offset: int,
+  policy: dict[str, Any],
+  frame_envelope: dict[str, Any],
+  target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   return inspect_cu_progress(
-    text, entry_offset=entry_offset, policy=policy, frame_envelope=frame_envelope
+    text, entry_offset=entry_offset, policy=policy, frame_envelope=frame_envelope, target=target
   ).report
 
 
@@ -167,17 +345,38 @@ class CuProgressInspection:
 
 
 def inspect_cu_progress(
-  text: bytes, *, entry_offset: int, policy: dict[str, Any], frame_envelope: dict[str, Any]
+  text: bytes,
+  *,
+  entry_offset: int,
+  policy: dict[str, Any],
+  frame_envelope: dict[str, Any],
+  target: dict[str, Any] | None = None,
 ) -> CuProgressInspection:
   """Replay the ELF proof, retaining its SP interval without changing the T003 report."""
   if not text or len(text) % 4 or entry_offset != 0:
     _fail("CU_ENTRY", entry_offset, "CU accepts an aligned, text-only image starting at its verified entry")
+  multi = policy.get("schema") == OPERATION_SCHEMA
+  checked = None
+  terminal_limit = None
+  if multi:
+    from ..cosim.cu_budget import CuCapacity
+
+    if target is None:
+      raise PackageError("CU_TARGET", "$.target", "operation replay needs an independent target")
+    checked = check_operation_policy(policy, target, len(text))
+    try:
+      capacity = CuCapacity.for_target(bytes.fromhex(policy["target_sha256"]))
+    except ValueError as exc:
+      raise PackageError("CU_TARGET", "$.target", str(exc)) from exc
+    # Use only this Task's W1 charge, not spare credits from another Context.
+    # The Task terminal itself cannot be lent to a move, phase or chain.
+    terminal_limit = capacity.terminals_per_context + policy["task_pairs"] * capacity.banks_per_pair - 1
   words = [w for (w,) in struct.iter_unpack("<I", text)]
   forms = []
   loops: dict[int, tuple[int, int]] = {}
   last_tail = -1
   for i, w in enumerate(words):
-    op = _form(w)
+    op = _form(w, multi)
     pc = 4 * i
     if op is None or op in ("vse16.v.masked", "vfncvtbf16.f.f.w.masked"):
       _fail("CU_UNPROVED_INSTRUCTION", pc, f"unsupported word {w:#010x}")
@@ -219,21 +418,13 @@ def inspect_cu_progress(
   issued: Counter[int] = Counter()
   waited: Counter[int] = Counter()
   event_action = {row["event"]: n for n, row in enumerate(a)}
-  chains = [idx for idx, row in enumerate(a) if row["kind"] == "chain"]
-  chain = None
-  ended: set[int] = set()
-  phase_grant = 0
-  unclosed_slots: set[int] = set()
-  seeded = False
-  macs = 0
-  draining = False
-  drain_rows: set[int] = set()
-  drain_base = None
+  matrix = _MatrixProof(policy, checked)
+  seq = 0
   modes: tuple[int, int] | None = None
+  mode_name = "NONE"
   vl = 0
   sew = 0
   lmul = 0
-  saw_matrix = False
   post_stores = 0
   c_stores = 0
   phases: set[int] = set()
@@ -250,9 +441,15 @@ def inspect_cu_progress(
   settled_l2: dict[int, list[tuple[int, int]]] = {
     i: [] for i, binding in enumerate(policy["bindings"]) if "w" in binding["access"]
   }
+  destinations = {idx: Memory(frame_envelope) for idx in settled_l2} if multi else {}
   scalar_sources: dict[int, set[int]] = {}
   stack_region: str | None = None
   touched_nonstack: set[str] = set()
+
+  def transition(new: str) -> str:
+    if multi and (mode_name, new) not in _reference_transitions():
+      _fail("CU_MATRIX_MODE", pc, f"unapproved transition {mode_name} -> {new}")
+    return new
 
   def number(v: Value, error: str) -> int:
     if v.tag != "const" or v.n is None or not 0 <= v.n <= U32:
@@ -318,28 +515,37 @@ def inspect_cu_progress(
     start, _ = address(reg, delta, length, align)
     v = memory.get(start, start + length, pc)
     if v.tag == "C":
-      if chain is not None or not saw_matrix:
+      if v.owner is not None:
+        if v.owner not in matrix.complete or align != 2 or v.n is None:
+          _fail("CU_CHAIN_NOT_CLOSED", pc, "expected BF16 C from a settled chain")
+        return Value("Cbf16", (start - v.n) // 2, owner=v.owner)
+      if matrix.live or not matrix.chains:
         _fail("CU_CHAIN_NOT_CLOSED", pc, "postprocessing before chain completion")
       return Value("Cread")
+    if v.owner is not None and v.tag in ("Cread", "post"):
+      if v.n is None or align != (4 if v.tag == "Cread" else 2):
+        _fail("CU_DATA_PROVENANCE", pc, "invalid width for postprocessing load")
+      return Value(v.tag, (start - v.n) // align, owner=v.owner)
     return v
 
   def store(reg: int, delta: int, length: int, align: int, v: Value) -> None:
-    nonlocal drain_base, c_stores, post_stores
+    nonlocal c_stores, post_stores
     start, r = address(reg, delta, length, align)
     if r["kind"] == "input" or v.tag in ("unknown", "frame"):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
+    if v.tag == "Cbf16":
+      _fail("CU_DATA_PROVENANCE", pc, "unwidened C cannot initialize a postprocessing stripe")
+    if v.owner is not None and v.tag in ("Cread", "post"):
+      # In registers n is an element ordinal; in memory it is the address bias
+      # of element zero. Adjacent widened elements therefore merge into one run.
+      if v.n is None or align != (4 if v.tag == "Cread" else 2):
+        _fail("CU_DATA_PROVENANCE", pc, "invalid width for postprocessing store")
+      v = Value(v.tag, start - align * v.n, owner=v.owner)
     if v.tag == "drain":
-      if chain is None or chain in ended or v.n is None or length != 32 or v.n in drain_rows:
-        _fail("CU_DRAIN", pc, "duplicate or invalid drain row")
-      base = start - 32 * v.n
-      if drain_base is not None and drain_base != base:
-        _fail("CU_DRAIN", pc, "rows do not form one ordered output")
-      drain_base = base
-      drain_rows.add(v.n)
-      v = Value("C")
+      v = matrix.store_row(v, start, length, pc)
       c_stores += 1
     elif r["kind"] == "output":
-      if 1 in phases or (chains and (v.tag != "post" or chain is not None)):
+      if 1 in phases or (matrix.chains and (v.tag != "post" or (matrix.live and not multi))):
         _fail("CU_OUTPUT_ORDER", pc, "final Y must be computed from C after END and before publication")
       if v.tag in ("Cread", "C", "row"):
         _fail("CU_OUTPUT_ORDER", pc, "intermediate matrix value is not Y")
@@ -350,7 +556,7 @@ def inspect_cu_progress(
       egress.put(start, start + length, Value("dirty"))
     memory.put(start, start + length, v)
 
-  def autonomous(event: int) -> set[int]:
+  def autonomous(event: int, *, opening: bool = False) -> set[int]:
     todo = [event]
     seen: set[int] = set()
     while todo:
@@ -360,7 +566,7 @@ def inspect_cu_progress(
       seen.add(dep)
       producer = event_action[dep]
       if issued[dep] < issued[event] or (
-        a[producer]["kind"] == "chain" and dep in pending and producer not in ended
+        producer in matrix.live and matrix.live[producer].last != "end" and not (opening and dep == event)
       ):
         _fail("CU_WAIT_BEFORE_PRODUCER", pc, "completion depends on future issue")
       todo.extend(events[dep]["after"])
@@ -370,6 +576,11 @@ def inspect_cu_progress(
     pc = i * 4
     w = words[i]
     op = forms[i]
+    seq += 1
+    if matrix.selected is not None and op not in _PARENTS:
+      _fail("CU_SELECT_PENDING", pc, "only the adjacent matrix parent can consume a selector")
+    if multi and op in ("msetmtype", "msettn") and not any(c.last != "end" for c in matrix.live.values()):
+      _fail("CU_OPERATION_BINDING", pc, "matrix configuration without an open chain")
     rd = (w >> 7) & 31
     rs = (w >> 15) & 31
     rt = (w >> 20) & 31
@@ -424,6 +635,8 @@ def inspect_cu_progress(
         )
         src["min"] = min(src["min"], val)
         src["max"] = max(src["max"], val)
+      elif op == _SELECT:
+        matrix.select(rs, pc, seq, mode_name)
       elif op == "nexus.cu.action.submit":
         if rs >= len(a):
           _fail("CU_INDEX_OUT_OF_DOMAIN", pc, "no sealed action")
@@ -433,6 +646,10 @@ def inspect_cu_progress(
         off = ext = size = 0
         if e in pending:
           _fail("CU_DUPLICATE_SUBMIT", pc, "previous incarnation has not been consumed")
+        # A response may return a mover credit, but STORED still claims a terminal
+        # until WAIT. A blocked submit cannot depend on a later WAIT freeing one.
+        if terminal_limit is not None and len(pending) >= terminal_limit:
+          _fail("CU_TERMINAL_CAPACITY", pc, f"{terminal_limit} unconsumed action terminals")
         if kind == "move":
           incoming = row["direction"] == "l2_to_frame"
           if (0 if incoming else 1) in phases:
@@ -468,12 +685,14 @@ def inspect_cu_progress(
           if r["kind"] != ("input" if incoming else "output"):
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
           if not incoming:
-            v = memory.get(off, off + size, pc)
-            # A disjoint, already postprocessed block may leave while the next
-            # chain computes. Only stores after END can establish "post" in an
-            # output region; a later drain overwrites that provenance with "C".
-            if chains and v.tag != "post":
-              _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
+            if multi:
+              for _, _, output in memory.parts(off, off + size, pc):
+                if output.tag != "post" or output.owner not in matrix.complete:
+                  _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
+            else:
+              v = memory.get(off, off + size, pc)
+              if matrix.chains and v.tag != "post":
+                _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
           for e2, move in pending.items():
             if (
               a[event_action[e2]]["kind"] == "move"
@@ -482,36 +701,22 @@ def inspect_cu_progress(
             ):
               _fail("CU_MOVE_IN_FLIGHT", pc, "overlapping pending move")
         elif kind == "phase":
-          if unclosed_slots or chain is not None or buffered_phase is not None:
+          if matrix.unopened or matrix.live or buffered_phase is not None or (multi and 1 in phases):
             _fail("CU_PHASE_ORDER", pc, "overlapping group lifetime")
           buffered_phase = rs
-          phase_grant = 0
         elif kind == "chain":
-          if chain is not None or row["logical_slot"] not in unclosed_slots:
-            _fail("CU_CHAIN_ORDER", pc, "chain outside granted phase")
-          chain = rs
-          # Stale register contents cannot serve as a fresh row from the next AM incarnation.
-          for reg, (_, _, _, value) in list(vector.items()):
-            if value.tag in ("row", "drain"):
-              del vector[reg]
-          ended.discard(rs)
-          seeded = False
-          macs = 0
-          draining = False
-          drain_rows = set()
-          drain_base = None
-          saw_matrix = True
+          matrix.open(rs, issued[e] + 1, pc)
         pending[e] = Pending(pc, iteration, off, ext, size)
         issued[e] += 1
         if kind == "phase":
           # WAIT may occur much later. A group cannot be granted while an
           # input producer for this generation is still a future instruction.
           autonomous(e)
+        elif multi and kind == "chain":
+          autonomous(e, opening=True)
         stages.clear()
       elif op == "nexus.cu.chain.end":
-        if rs >= len(chains) or chain != chains[rs] or chain in ended or len(drain_rows) != 16:
-          _fail("CU_CHAIN_ORDER", pc, "END before complete matrix drain or wrong chain")
-        ended.add(chain)
+        matrix.end(rs, pc)
       elif op == "nexus.event.wait":
         if rs not in pending:
           _fail("CU_WAIT_BEFORE_PRODUCER", pc, "no accepted producer of this event incarnation")
@@ -532,13 +737,19 @@ def inspect_cu_progress(
         if row["kind"] == "move" and row["direction"] == "frame_to_l2":
           egress.put(off, off + size, Value("settled"))
           _settle(settled_l2[row["binding"]], completed.l2_offset, completed.l2_offset + size)
+          if multi:
+            delta = completed.l2_offset - off
+            for lo, hi, output in memory.parts(off, off + size, pc):
+              assert output.n is not None
+              # The outstanding move excluded every Frame access to this source.
+              destinations[row["binding"]].put(
+                lo + delta, hi + delta, Value("post", output.n + delta, owner=output.owner)
+              )
         if row["kind"] == "phase":
-          phase_grant = row["instances"]
-          unclosed_slots = set(range(phase_grant))
+          matrix.begin(row["instances"], seq)
           buffered_phase = None
         if row["kind"] == "chain":
-          unclosed_slots.remove(row["logical_slot"])
-          chain = None
+          matrix.wait(producer)
       elif op == "nexus.phase.signal":
         if rs not in (0, 1) or rs in phases:
           _fail("CU_PHASE_ORDER", pc, "invalid or duplicate publication")
@@ -547,7 +758,7 @@ def inspect_cu_progress(
         if (
           not targets
           or any(not waited[e] or e in pending for e in targets)
-          or (rs == 1 and (0 not in phases or chain is not None))
+          or (rs == 1 and (0 not in phases or matrix.live or matrix.unopened or buffered_phase is not None))
         ):
           _fail("CU_PHASE_ORDER", pc, "phase precedes a required terminal")
         if rs == 1:
@@ -565,6 +776,15 @@ def inspect_cu_progress(
                 pc,
                 f"{binding['name']}: settled {ranges}, expected [0,{binding['byte_length']})",
               )
+          if multi:
+            frame_outputs = (
+              part
+              for region in memory.regions
+              if region["kind"] == "output"
+              for part in memory.parts(region["offset"], region["offset"] + region["size_bytes"], pc)
+            )
+            matrix.check_y(frame_outputs, pc, "Frame")
+            matrix.check_y((run for dest in destinations.values() for run in dest.runs), pc, "L2")
         phases.add(rs)
       elif op == "nexus.task.ret":
         if (
@@ -573,8 +793,8 @@ def inspect_cu_progress(
           or phases != {0, 1}
           or pending
           or stages
-          or chain is not None
-          or unclosed_slots
+          or matrix.live
+          or matrix.unopened
           or (stack_top is not None and gpr[2].n != stack_top)
           or any(not waited[e] for e in event_action)
         ):
@@ -607,8 +827,10 @@ def inspect_cu_progress(
         v = Value("const", x.n << rt, pc)
       elif op == "xor" and rs == rt:
         v = Value("const", 0, pc)
+      elif op == "slli" and x.tag == "Cbf16" and rt == 16:
+        v = Value("Cread", x.n, pc, x.owner)
       elif op == "slli" and x.tag in ("input", "Cread", "computed", "post") and rt == 16:
-        v = Value(x.tag, None, pc)
+        v = Value(x.tag, x.n if x.owner is not None else None, pc, x.owner)
       if v.tag in ("frame", "const") and v.n is not None and not 0 <= v.n <= U32:
         _fail("CU_OVERFLOW", pc, "no wrapped scalar/pointer derivations")
       if rd == 2:
@@ -641,7 +863,8 @@ def inspect_cu_progress(
     elif op == "lhu":
       v = load(rs, imm, 2, 2)
       if rd:
-        gpr[rd] = Value(v.tag, None, pc)  # never infer a concrete GPR from memory data
+        # An ordinal is provenance, never a concrete GPR value.
+        gpr[rd] = Value(v.tag, v.n if v.owner is not None else None, pc, v.owner)
     elif op in ("sw", "sh"):
       simm = ((w >> 25) << 5) | rd
       length = 4 if op == "sw" else 2
@@ -653,19 +876,24 @@ def inspect_cu_progress(
       if rs > 128 * lmul // sew:
         _fail("CU_VECTOR_MODE", pc, "AVL exceeds target VLMAX; exact VL is not statically assumed")
       vl = rs
-      modes = None
+      if modes is not None:
+        mode_name = transition("CLEARED")
+        modes = None
       if rd:
         gpr[rd] = Value("const", vl, pc)
     elif op == "msetmtype":
       modes = (number(gpr[rs], "CU_MATRIX_MODE"), number(gpr[rt], "CU_MATRIX_MODE"))
       if modes not in (acc_mode, mac_mode):
         _fail("CU_MATRIX_MODE", pc, "not a full-block reference mode")
+      mode_name = transition("FP32-MAC" if modes == acc_mode else "BF16-MAC-TK2")
       sew, lmul = (32, 4) if modes == acc_mode else (16, 2)
       vl = 0
     elif op == "msettn":
+      if modes is not None and vl:
+        transition(mode_name)
       vl = number(gpr[rs], "CU_MATRIX_MODE")
-      if modes is None or vl != 16:
-        _fail("CU_MATRIX_MODE", pc, "full-block N must be configured")
+      if modes is None or (vl != 16 and not (multi and modes == mac_mode and vl in (8, 12))):
+        _fail("CU_MATRIX_MODE", pc, "unproved matrix N extent")
       if rd:
         gpr[rd] = UNKNOWN
     elif op in ("vle16.v", "vle32.v", "vse16.v"):
@@ -677,56 +905,49 @@ def inspect_cu_progress(
         store(rs, 0, length, 2, vread(rd, width, vl))
       else:
         vwrite(rd, lmul, width, vl, load(rs, 0, length, width // 8))
-    elif op == "vtzero":
-      if chain is None or chain in ended or seeded or (w >> 8) & 15 or modes != acc_mode or vl != 16:
-        _fail("CU_CHAIN_ORDER", pc, "invalid seed, mode or tile")
-      seeded = True
-    elif op == "vtfmm.alt.tvv":
-      if (
-        chain is None
-        or chain in ended
-        or not seeded
-        or draining
-        or (w >> 8) & 15
-        or modes != mac_mode
-        or vl != 16
-      ):
-        _fail("CU_CHAIN_ORDER", pc, "MAC outside seeded chain/mode")
-      for reg in (rs, rs + 4, rt, rt + 4):
-        if vread(reg, 16, 16).tag != "input":
-          _fail("CU_MATRIX_INPUT", pc, "matrix operand must be a loaded input")
-      macs += 1
-    elif op == "vtmv.v.t":
-      rowid = number(gpr[rs], "CU_DRAIN")
-      if chain is None or chain in ended or not macs or rowid >= 16 or modes != acc_mode or vl != 16:
-        _fail("CU_DRAIN", pc, "unproved matrix row/configuration")
-      draining = True
-      vwrite(rd, 4, 32, 16, Value("row", rowid))
+    elif op in _PARENTS:
+      step = _PARENTS[op]
+      mt = (w >> 8) & 15
+      rowid = None
+      if step == "drain":
+        tss = number(gpr[rs], "CU_DRAIN")
+        if tss & ~((15 << 27) | 15):
+          _fail("CU_DRAIN", pc, "invalid tile-row selector")
+        mt, rowid = tss >> 27, tss & 15
+      if not vl or modes != (mac_mode if step == "mac" else acc_mode):
+        _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "matrix mode not configured")
+      owner = matrix.parent(step, pc, seq, mode_name, vl, mt, rowid)
+      if step == "mac":
+        # TK2 consumes both preloaded groups on each side, even for a final masked N.
+        for reg in (rs, rs + 4, rt, rt + 4):
+          if vread(reg, 16, 16).tag != "input":
+            _fail("CU_MATRIX_INPUT", pc, "matrix operand must be a loaded input")
+      elif step == "drain":
+        vwrite(rd, 4, 32, 16, Value("row", rowid, owner=owner))
     elif op == "vfncvtbf16.f.f.w":
       if not vl or sew != 16:
         _fail("CU_VECTOR_MODE", pc, "BF16 narrowing requires known 16-bit configuration")
       v = vread(rt, 32, vl)
-      vwrite(rd, lmul, 16, vl, Value("drain", v.n) if v.tag == "row" else v)
+      vwrite(rd, lmul, 16, vl, Value("drain", v.n, owner=v.owner) if v.tag == "row" else v)
     elif op in ("vfmax.vv", "vfmul.vv", "vfadd.vv", "vfsub.vv", "vfdiv.vv", "vfmacc.vv"):
       if sew != 32 or not vl:
         _fail("CU_VECTOR_MODE", pc, "expected nonempty FP32 vector")
-      tags = {vread(k, 32, vl).tag for k in ((rs, rt, rd) if op == "vfmacc.vv" else (rs, rt))}
+      regs = (rs, rt, rd) if op == "vfmacc.vv" else (rs, rt)
+      operands = [vread(k, 32, vl) for k in regs]
+      tags = {value.tag for value in operands}
       if not tags <= {"const", "input", "Cread", "post", "computed"}:
         _fail("CU_DATA_PROVENANCE", pc, "not an initialized arithmetic operand")
-      vwrite(
-        rd,
-        lmul,
-        32,
-        vl,
-        Value(
-          "post" if tags & {"Cread", "post"} else "computed" if tags & {"input", "computed"} else "const"
-        ),
-      )
+      origins = {(value.owner, value.n) for value in operands if value.owner is not None}
+      if len(origins) > 1:
+        _fail("CU_DATA_PROVENANCE", pc, "mixing independent chain results")
+      tag = "post" if tags & {"Cread", "post"} else "computed" if tags & {"input", "computed"} else "const"
+      origin, ordinal = next(iter(origins), (None, None))
+      vwrite(rd, lmul, 32, vl, Value(tag, ordinal, owner=origin))
     else:
       _fail("CU_UNPROVED_INSTRUCTION", pc, op)
     i += 1
   report = {
-    "version": VERSION,
+    "version": "cn_cu_progress_audit/v3" if multi else VERSION,
     "instruction_count": len(words),
     "effective_forms": dict(sorted(counts.items())),
     "loops": [
@@ -743,4 +964,12 @@ def inspect_cu_progress(
     "c_y_witness": {"matrix_drain_stores": c_stores, "final_output_stores": post_stores},
     "event_incarnations": {str(k): v for k, v in sorted(waited.items())},
   }
+  if multi:
+    if len({index for index, *_ in matrix.parents}) != len(matrix.operations):
+      _fail("CU_OPERATION_UNUSED", pc, "the ELF did not consume every sealed operation")
+    report["text_sha256"] = hashlib.sha256(text).hexdigest()
+    report["matrix_parents"] = [
+      {"operation": index, "pc": parent_pc, "mt": mt, "tn": tn, "count": count}
+      for (index, parent_pc, mt, tn), count in sorted(matrix.parents.items())
+    ]
   return CuProgressInspection(report, stack_min or 0, stack_top or 0)

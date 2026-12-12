@@ -12,6 +12,11 @@ from .run import REPO_ROOT, CosimInputError
 SCHEMA = "cn_cu_onetile/v1"
 CONTRACT = REPO_ROOT / "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json"
 
+# Multi-instance evidence includes the two single-pin controls for a two-Task
+# run. A single Task using both of its logical slots is a different schedule.
+MODE_PINS: dict[str, tuple[int, ...]] = {"ctx0": (0,), "ctx1": (1,), "dual": (0, 1)}
+MULTI_MODES = {"cu_c2_n2": {"ctx0", "ctx1", "dual"}, "cu_c2_n3": {"ctx0"}}
+
 
 def _validate(value: Any, rule: dict, defs: dict, field: str) -> None:
   # The locked offline runtime has no jsonschema distribution. Resolve this sealed
@@ -63,7 +68,15 @@ def resolve_plan(doc: dict) -> tuple[Path, Path]:
   if not root.is_relative_to(REPO_ROOT) or not oracle.is_relative_to(REPO_ROOT):
     raise CosimInputError("CU input outside repository")
   if doc["target"] != "cu_c2_n1":
-    raise CosimInputError("only one physical VME is implemented")
+    if doc["target"] not in MULTI_MODES:
+      raise CosimInputError("no CU execution provider for this target")
+    required = MULTI_MODES[doc["target"]]
+    if set(doc["modes"]) != required:
+      raise CosimInputError(f"{doc['target']} requires modes {sorted(required)}")
+    if doc.get("inject"):
+      raise CosimInputError("multi-instance plans do not support N1 exercise injections")
+  elif "dual" in doc["modes"]:
+    raise CosimInputError("the N1 CU schedule requires a single pinned Task per launch")
   for item in doc.get("inject", []):
     if item["mode"] not in doc["modes"]:
       raise CosimInputError("injection mode is not scheduled")

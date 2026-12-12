@@ -26,7 +26,7 @@ object CuExecCarrierParams {
   val bf16Tk2Mtype: Int = 0x00004042
   val bf16Tk2Vtype: Int = 0x000001c9
   // Provenance of this rendering; drift in any of them is a regeneration event.
-  val cuCarriersPySha256: String = "871e63acda9bc18a8562c008195d27b56af8dfb9a5472034d867aa9a515f9c29"
+  val cuCarriersPySha256: String = "f7955d22cc41a8aa6094f479d3d2e0c6bd2fe644095882f2a6c7f1da464c6e8a"
   val cuCarriersYamlSha256: String = "0b93dcd9d56c558c71dcf2b2eaf59e068f70fa1577c2099a050efa5998fbdb39"
   val knownVectorsSha256: String = "31630bf566cf1b1f50f5b3a729d228ed0c600d3977a100a74da92e31c20744a0"
   val csrNameMapSha256: String = "42ebcac2be23bb64109fdbba119374d8fd50ca49fc992112aa1425e4ba10550c"

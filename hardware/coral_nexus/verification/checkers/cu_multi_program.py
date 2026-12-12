@@ -1,0 +1,311 @@
+"""Independent T007 parent stream: loaded ELF + native retirement + granted phase.
+
+Reconstruct the dynamic PC stream from the Loader's counted loops. Neither a
+reported E2 route nor a PE tag can create a parent, pick its chain or authorize
+its mode. The versioned selector consumer checks each actual select/parent pair.
+"""
+
+from __future__ import annotations
+
+import struct
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import fail, uint
+from hardware.coral_nexus.verification.checkers.cu_execution_check import _missing
+from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES
+from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
+from pipeline_validator.package.binding_ir import canonical, mode_tables, parse_strict
+from pipeline_validator.package.cu_operation import (
+  ChainBinding,
+  MatrixParent,
+  OperationSelector,
+  PhaseGrant,
+)
+from pipeline_validator.package.cu_progress import _PARENTS, _form, report_digest
+
+
+@cache
+def _modes() -> dict[tuple[int, int], str]:
+  table = mode_tables()
+  return {(m["mtype"], m["vtype"]): m["name"] for m in table["reference"]["modes"] if m["enabled"]}
+
+
+def decode_tss(value: int) -> tuple[int, int]:
+  """TSS tile and row are disjoint. This profile permits only row addressing."""
+  if value & ~((15 << 27) | 15):
+    fail("invalid drain TSS pattern or reserved bits")
+  return value >> 27, value & 15
+
+
+@dataclass
+class Parent:
+  matrix: MatrixParent
+  operation: int
+  group: int
+  tn: int
+  pc: int
+  retired: int
+  tag: int | None = None
+  accepted: int = 0
+  checked: int = 0
+  pushed: int = 0
+  popped: int = 0
+  written: int = 0
+  vmert: int = 0
+  final_leading_strip: int = 0
+  delivered: int = 0
+  strips: list[int] = field(default_factory=lambda: [0] * 4)
+  flags: int = 0
+  pairs: int = 0
+  narrow_seq: int | None = None
+  store_seq: int | None = None
+
+  @property
+  def children(self) -> int:
+    # W3 FP32 VTZERO has no vector result. TK2 and the FP32 moveto-vector
+    # drain use all four RS entries, regardless of TN masking.
+    return 1 if self.matrix.step == "seed" else 4
+
+
+@dataclass
+class Chain:
+  binding: ChainBinding
+  entry: dict
+  end_seq: int | None = None
+  end_retired: int = 0
+  dispatch_index: int = 0
+  ended: int = 0
+  parents: list[Parent] = field(default_factory=list)
+  macs: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class Phase:
+  grant: PhaseGrant
+  entry: dict
+  base: int
+  selector: OperationSelector
+  chains: dict[int, Chain]
+  actions: dict[int, dict]
+  released: int = 0
+  stop_retired: int = 0
+  next_parent: int = 0
+  parents: list[Parent] = field(default_factory=list)
+
+
+def bind_phase(
+  task: dict, actions: list[dict], kernel: dict, program: Any, progress: dict, instances: int, demand: int
+) -> Phase:
+  """Resolve the actual two onehot arbitration winners, not an assumed allocation order."""
+  owner = task["owner"]
+  context = ContextKey(owner["tile_id"], owner["ctx_slot"], owner["ctx_generation"])
+  policy = kernel["setup_policy"]
+  entry = next(a for a in actions if a["stage"] == "phase_open")
+  mapping = entry["mapping"]
+  if (
+    type(mapping) is not list
+    or len(mapping) != 2
+    or any(type(m) is not int or not 0 <= m < 1 << instances for m in mapping)
+    or any(m.bit_count() != int(i < demand) for i, m in enumerate(mapping))
+    or policy["actions"][entry["action"]]["instances"] != demand
+    or uint(entry, "grant_generation") != uint(entry, "move_key", 32) + 1
+    or program.target["capabilities"]["physical_instance_count"] != instances
+  ):
+    fail("invalid physical phase grant or demand")
+  grant = PhaseGrant(
+    TaskKey(**owner["task_key"]),
+    context,
+    uint(entry, "program_epoch"),
+    entry["grant_generation"],
+    tuple(m.bit_length() - 1 for m in mapping[:demand]),
+  )
+  image = program.image
+  identity = program.setup
+  if (
+    identity.program_epoch != grant.program_epoch
+    or identity.text_base != kernel["linked_slot"]["text_base"]
+    or identity.text_sha256.hex() != progress["text_sha256"]
+    or report_digest(progress) != kernel["cu_progress"]["sha256"]
+    or kernel != image.to_dict()["binding_manifest"]["kernels"][0]
+  ):
+    fail("phase epoch, checked progress or policy differs from loaded program")
+  selector = OperationSelector(canonical(policy), grant)
+  chain_actions = [i for i, a in enumerate(policy["actions"]) if a["kind"] == "chain"]
+  chains: dict[int, Chain] = {}
+  for a in actions:
+    if a["stage"] != "chain_open":
+      continue
+    rule = policy["actions"][a["action"]]
+    ordinal = uint(a, "logical_chain", 6)
+    slot = rule["logical_slot"]
+    if (
+      ordinal in chains
+      or chain_actions[ordinal] != a["action"]
+      or slot >= demand
+      or uint(a, "slot_mask", 2) != 1 << slot
+      or uint(a, "grant_generation") != grant.phase_generation
+    ):
+      fail("wrong chain ordinal, logical slot or phase generation")
+    binding = ChainBinding(grant, ordinal, a["incarnation"], slot, rule["bank"], grant.instances[slot])
+    chains[ordinal] = Chain(binding, a)
+  by_seq = {a["op_seq"]: a for a in actions}
+  if len(by_seq) != len(actions) or set(chains) != set(range(demand)):
+    fail("missing logical chain or duplicate helper sequence")
+  return Phase(grant, entry, identity.text_base, selector, chains, by_seq)
+
+
+def _pcs(text: bytes, loops: list[dict]) -> Iterator[int]:
+  offset = 0
+  for loop in loops:
+    start, end = loop["header_offset"], loop["branch_offset"] + 4
+    yield from range(offset, start, 4)
+    for _ in range(loop["trip_count"]):
+      yield from range(start, end, 4)
+    offset = end
+  yield from range(offset, len(text), 4)
+
+
+class _Replay:
+  def __init__(self, phase: Phase, program: Any, kernel: dict, progress: dict):
+    self.phase = phase
+    self.text = program.image.text
+    self.pcs = _pcs(self.text, progress["loops"])
+    self.operations = kernel["setup_policy"]["operations"]
+    self.gpr = [0] * 32
+    # The Loader proves register liveness. Follow the actual producer and
+    # consumer register operands to bind each row to its dynamic store.
+    self.wide_rows: dict[int, Parent] = {}
+    self.narrow_rows: dict[int, Parent] = {}
+    self.mtype = self.vtype = self.tn = 0
+    self.selection: int | None = None
+    self.seq = 0
+    self.counts: Counter[tuple[int, ...]] = Counter()
+    self.expected = {
+      (r["operation"], r["pc"], r["mt"], r["tn"]): r["count"] for r in progress["matrix_parents"]
+    }
+
+  def accept(self, r: dict, edge: int) -> None:
+    phase = self.phase
+    offset = next(self.pcs, None)
+    word, seq = r["instruction"], r["op_seq"]
+    if (
+      offset is None
+      or r["ctx_generation"] != phase.grant.context.ctx_generation
+      or seq != self.seq
+      or r["trap"]
+      or r["subop_id"]
+      or r["pc"] != phase.base + offset
+      or word != struct.unpack_from("<I", self.text, offset)[0]
+    ):
+      fail(f"retirement differs from loaded instruction/owner stream at op_seq={seq}")
+    self.seq += 1
+    op = _form(word, multi=True)
+    rs = (word >> 15) & 31
+    value = self.gpr[rs]
+    selector = phase.selector
+    if op not in _PARENTS:
+      selector.other_instruction()
+    if op == "nexus.cu.action.submit":
+      action = phase.actions.pop(seq, None)
+      if action is None or action["action"] != rs or action["accepted"] > edge:
+        fail("accepted action does not match retired helper")
+      for chain in phase.chains.values():
+        if chain.entry["op_seq"] == seq:
+          selector.open(chain.binding)
+    elif op == "nexus.cu.chain.end":
+      chain = phase.chains[rs]
+      selector.end(chain.binding)
+      chain.end_seq = seq
+      chain.end_retired = edge
+    elif op == "nexus.task.ret":
+      phase.stop_retired = edge
+    elif op == "msetmtype":
+      self.mtype, self.vtype = value, self.gpr[(word >> 20) & 31]
+      self.tn = 0
+    elif op == "msettn":
+      self.tn = value
+    elif op == "nexus.cu.chain.select":
+      chain = phase.chains[self.operations[rs]["chain"]]
+      selector.select(chain.binding, row=rs, pc=offset, op_seq=seq, mode=_modes()[self.mtype, self.vtype])
+      self.selection = rs
+    elif op in _PARENTS:
+      if self.selection is None:
+        fail("retired matrix parent without an authentic selector")
+      chain = phase.chains[self.operations[self.selection]["chain"]]
+      mt, row = decode_tss(value) if op == "vtmv.v.t" else ((word >> 8) & 15, None)
+      matrix = MatrixParent(
+        chain.binding,
+        seq,
+        offset,
+        _PARENTS[op],
+        _modes()[self.mtype, self.vtype],
+        mt,
+        row,
+      )
+      accepted = selector.present(matrix, stage="E2", ready=True)
+      if accepted is None:
+        fail("selector refused retired parent")
+      parent = Parent(matrix, accepted.operation, accepted.operand_group, self.tn, r["pc"], edge)
+      self.counts[accepted.operation, offset, mt, self.tn] += 1
+      phase.parents.append(parent)
+      chain.parents.append(parent)
+      self.selection = None
+      if matrix.step == "drain":
+        self.wide_rows[(word >> 7) & 31] = parent
+    elif op == "vfncvtbf16.f.f.w":
+      source = self.wide_rows.pop((word >> 20) & 31, None)
+      if source is not None:
+        source.narrow_seq = seq
+        self.narrow_rows[(word >> 7) & 31] = source
+    elif op == "vse16.v":
+      source = self.narrow_rows.pop((word >> 7) & 31, None)
+      if source is not None:
+        source.store_seq = seq
+    register = r["raw_debug_idx"]
+    if 0 < register < len(self.gpr):
+      self.gpr[register] = r["scalar_data_low32"]
+
+  def finish(self) -> None:
+    if next(self.pcs, None) is not None or self.phase.actions or self.selection is not None:
+      _missing("incomplete retired instruction or helper stream")
+    if not self.phase.stop_retired:
+      _missing("missing native STOP retirement")
+    if self.counts != self.expected or any(c.end_seq is None for c in self.phase.chains.values()):
+      fail("matrix parents or END differ from Loader audit")
+
+
+def replay_instructions(
+  path: Path,
+  phases: dict[int, Phase],
+  programs: dict,
+  kernels: dict,
+  progress: dict,
+  first: int,
+  last: int,
+) -> None:
+  tasks = {c: _Replay(p, programs[c], kernels[c], progress[c]) for c, p in phases.items()}
+  previous = (first, -1)
+  with path.open("rb") as stream:
+    for line in stream:
+      record = parse_strict(line.decode())
+      edge = uint(record, "edge_ordinal")
+      lane = uint(record, "lane", 4)
+      words = record["words"]
+      if (
+        uint(record, "tile") != 0
+        or (edge, lane) <= previous
+        or edge > last
+        or len(words) != len(CN_RETIRE_WORD_NAMES)
+        or any(type(w) is not int or not 0 <= w < 1 << 32 for w in words)
+      ):
+        fail("invalid native retirement or edge/lane order")
+      previous = edge, lane
+      retirement = dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))
+      tasks[retirement["ctx_slot"]].accept(retirement, edge)
+  for task in tasks.values():
+    task.finish()

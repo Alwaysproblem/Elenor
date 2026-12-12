@@ -265,7 +265,7 @@ def _sha(path: Path) -> str:
     return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_pair(normal: Path, passive: Path) -> tuple[list[dict], dict]:
+def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[dict], dict]:
   """Authenticate both runs, including their independently observed P1 endpoints, after destroy."""
   try:
     digest = _sha(passive / "manifest.json")
@@ -301,7 +301,7 @@ def read_pair(normal: Path, passive: Path) -> tuple[list[dict], dict]:
       identity_digest=digest,
       first_edge=window["first_edge"],
       last_edge=status["posedge_count"],
-      instances=1,
+      instances=instances,
     )
   except CaptureError:
     raise

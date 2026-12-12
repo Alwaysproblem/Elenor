@@ -346,8 +346,44 @@ class SchedulerStallCounters extends Bundle {
   val engineQueue = UInt(16.W)
 }
 
+/** Flat fields are inherited at each bridge so the external pins are UInt,
+  * not per-element Vec ports. Lane zero is the least significant slice.
+  */
+class CuMultiPorts(p: Parameters) extends Bundle {
+  val cuRoute       = p.cuMulti.map(m => Input(UInt((p.contextCount * m.slots).W)))
+  val cuCancel      = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+  val cuBusy        = p.cuMulti.map(m => Output(UInt(m.slots.W)))
+  val cuCommitValid = p.cuMulti.map(m => Output(UInt(m.slots.W)))
+  val cuCommitTag   = p.cuMulti.map(m => Output(UInt((m.slots * p.nativeRobTagBits).W)))
+  val cuFlagValid   = p.cuMulti.map(m => Output(UInt(m.flags.W)))
+  val cuFlagTag     = p.cuMulti.map(m => Output(UInt((m.flags * p.nativeRobTagBits).W)))
+  val cuFlagBits    = p.cuMulti.map(m => Output(UInt((m.flags * 5).W)))
+  val cuFault       = p.cuMulti.map(_ => Output(Bool()))
+  val cuInstances   = p.cuMulti.map(m => Output(UInt(log2Ceil(m.slots + 1).W)))
+  val cuE2Pc        = p.cuMulti.map(_ => Output(UInt((p.instructionLanes * p.programCounterBits).W)))
+  val cuDrainRow    = p.cuMulti.map(_ => Output(UInt((p.instructionLanes * p.xlen).W)))
+
+  def connectCu(child: CuMultiPorts): Unit = p.cuMulti.foreach { _ =>
+    child.cuRoute.get := cuRoute.get
+    child.cuCancel.get := cuCancel.get
+    cuBusy.get := child.cuBusy.get
+    cuCommitValid.get := child.cuCommitValid.get
+    cuCommitTag.get := child.cuCommitTag.get
+    cuFlagValid.get := child.cuFlagValid.get
+    cuFlagTag.get := child.cuFlagTag.get
+    cuFlagBits.get := child.cuFlagBits.get
+    cuFault.get := child.cuFault.get
+    cuInstances.get := child.cuInstances.get
+    cuE2Pc.get := child.cuE2Pc.get
+    cuDrainRow.get := child.cuDrainRow.get
+  }
+}
+
 /** Per-Context control/observability interface exposed by `SCore` and `Core` (C026 / W2-02). */
-class CoreContextIO(p: Parameters) extends Bundle {
+class CoreContextIO(p: Parameters) extends CuMultiPorts(p) {
+  val cuSelectPc  = p.cuMulti.map(_ => Output(UInt(p.programCounterBits.W)))
+  val cuPending   = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+  val cuIntervene = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
   val ctxSelect = Input(UInt(p.ctxBits.W)) // DM/debug bank ownership ONLY (C027):
   // routes DM CSR/GPR/FPR debug accesses and debug-mode entry to the selected bank.
   // It NEVER steers instruction issue — `issueCtx` observes the RR selection.

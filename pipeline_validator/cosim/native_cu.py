@@ -1,4 +1,4 @@
-"""One physical Tile, one pinned Task at a time. A scenario selects a schedule, never an operator."""
+"""One real CU Tile. Scenarios select pinned schedules, never DUT operations or results."""
 
 from __future__ import annotations
 
@@ -13,16 +13,19 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution
 from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
 
+from ..memory.allocator import MemoryInvariantError
 from ..memory.byte_store import ByteStore
 from ..package import parse_strict
 from ..package.cu_progress import report_digest
 from . import abi
 from .cu_capture import N1_LIMITS, admission_record, capture_inputs, file_sha256, save_window, start_passive
-from .cu_exec_abi import CU_TARGET_CFG, CuExecSession, verify_exec_receipt
+from .cu_exec_abi import CuExecError, CuExecSession, verify_exec_receipt
 from .cu_execution import CuProgram, compile_cu
-from .cu_plan import check_bindings, resolve_plan
+from .cu_plan import MODE_PINS, check_bindings, resolve_plan
+from .cu_schedule import global_name
+from .cu_tasks import check_reservation, check_task_events, private_storage, task_flags, task_inputs
 from .native_vme import grade_output
-from .native_vme_dual import check_retirements
+from .native_vme_dual import check_retirements, collect_dispatches
 from .rtl_backend import RtlTileBackend, TickObservation
 from .run import (
   EXIT_FAIL,
@@ -42,6 +45,7 @@ class _Port(RtlTileBackend):
 
   def __init__(self, program: CuProgram, library: Path, out: Path, injection: dict):
     self.requests: list[dict] = []
+    self.task_events: list[dict] = []
     self.delays: list[dict] = []
     self._delay = injection.get("edges", 0)
     self._direction = injection.get("kind") == "delay_write"
@@ -55,6 +59,7 @@ class _Port(RtlTileBackend):
       library=library,
       is_unit_stub=False,
       exec_projections=program.projections,
+      exec_target=program.target,
       incomplete_out_dir=out,
       g2t_not_before=self._not_before,
     )
@@ -68,6 +73,8 @@ class _Port(RtlTileBackend):
     msg = super().pop_inbound()
     if msg is not None and msg.message_type == "MEM_REQ":
       self.requests.append({**msg.fields, "payload_hex": msg.payload.hex()})
+    elif msg is not None and msg.message_type in ("PHASE_SIGNAL", "RETIRE_READY", "TASK_COMPLETION"):
+      self.task_events.append({"type": msg.message_type, "cycle": self._cycle, "fields": msg.fields})
     return msg
 
   def _not_before(self, msg) -> int:
@@ -90,7 +97,7 @@ class _Port(RtlTileBackend):
 def _require_policy(program: CuProgram, library: Path) -> dict:
   handle = abi.load(library)
   try:
-    session = CuExecSession(handle)
+    session = CuExecSession(handle, target=program.target)
     session.bind(
       program.projections,
       cfg=abi.CnBeginCfg(tile_count=1, inject_abort_at_tick=-1, inject_fatal_at_tick=-1),
@@ -122,9 +129,9 @@ def _exercise(port: _Port, kind: str, action: int, operand: int, hold: int) -> N
 def _run(
   program: CuProgram,
   library: Path,
-  oracle: Any,
+  cases: dict[int, Any],
   identity: dict,
-  ctx: int,
+  inputs: dict[str, bytes],
   budget: int,
   inject: dict,
   directory: Path,
@@ -133,38 +140,77 @@ def _run(
   directory.mkdir(parents=True)
   kind = inject.get("kind")
   reject = kind in {"out_of_range", "stale_generation", "write_readonly"}
+  instances = program.target["capabilities"]["physical_instance_count"]
+  multi = instances > 1
+  dispatches = {r.context_id: (ordinal, r.role_id) for ordinal, _, r in collect_dispatches(program.entry)}
+  setup = program.setup
+  pairs = program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
   port = _Port(program, library, directory, inject)
   store = ByteStore()
   try:
     first = int(port.abi.status().posedge_count) + 1
     if normal is not None:
-      start_passive(port.abi, directory, normal, identity, N1_LIMITS)
+      limits = N1_LIMITS | {
+        "max_edge_records": instances * N1_LIMITS["max_edge_records"],
+        "max_total_bytes": instances * N1_LIMITS["max_total_bytes"],
+        "max_row_bytes": instances * N1_LIMITS["max_row_bytes"],
+      }
+      start_passive(port.abi, directory, normal, identity, limits)
     if reject or kind == "overlap":
       _exercise(port, inject["stimulus"], inject["action"], inject["operand"], inject.get("hold", 0))
-    group, _, cycle = program.launch(port, store, oracle.inputs, budget)
+    group, prepared, cycle = program.launch(port, store, inputs, budget)
     admissions: dict[tuple[int, int], dict] = {}
     reservations: list[dict] = []
+    storage: list[dict] = []
+    pins: list[dict] = []
+    used: set[str] = set()
 
     def observe(_cycle, machine):
       for ticket in machine.admission.tickets.values():
         key = (ticket.ctx_slot, ticket.ctx_generation)
         if ticket.accepted and key not in admissions and ticket.arena_alloc_gen is not None:
           record = admission_record(ticket)
+          if (
+            ticket.ctx_slot not in cases
+            or dispatches[ticket.ctx_slot] != (ticket.key.dispatch_ordinal, ticket.route.binding.role_id)
+            or any(ctx == ticket.ctx_slot for ctx, _ in admissions)
+          ):
+            fail("Task admitted outside its unique pinned dispatch")
           admissions[key] = record
           live = machine.admission.cu_budget_snapshot(ticket.tile_id)
-          if live is None or len(live["holders"]) != 1:
-            fail("accepted Task without an exclusive W1 capacity record")
-          holder = live["holders"][0]
-          kernel = program.image.view["binding_manifest"]["kernels"][0]
-          if (
-            holder["owner"] != record["owner"]
-            or holder["package_hash"] != program.image.package_hash
-            or holder["program_epoch"] != identity["program_epoch"]
-            or holder["pairs"] != kernel["setup_policy"]["task_pairs"]
-            or live["used_pairs"] != holder["pairs"]
-            or live["used_terminals"] != holder["terminal_records"]
-          ):
-            fail("W1 capacity charge differs from admitted owner or sealed policy")
+          check_reservation(live, record["owner"], setup, program.target, pairs, ticket.txn_id)
+          if len(admissions) == len(cases):
+            holders = [row["owner"] for row in live["holders"]]
+            if len(holders) != len(cases) or any(r["owner"] not in holders for r in admissions.values()):
+              fail("pinned Tasks never held their W1 capacity simultaneously")
+          if multi:
+            storage.extend(private_storage(ticket, used))
+            # A shared pending install and a later warm hit are both legal, but
+            # each accepted ticket must own a distinct reference to this image.
+            view = machine.program_table.view(prepared.images[program.slot], ticket.tile_id)
+            if (
+              view is None
+              or not ticket.program_ref_owned
+              or view.epoch != setup.program_epoch
+              or view.slot_address != setup.slot_address
+              or view.bytes_served != setup.text_bytes
+              or not len(admissions) <= view.refs <= len(cases)
+              or ticket.bind_program != {**view.identity.wire_fields(), "program_epoch": view.epoch}
+            ):
+              fail("accepted Task without its own Loader-verified PROGRAM reference")
+            ready = machine.program_ready_wire_seq(ticket.tile_id, view.identity, view.epoch)
+            if ready is None or ready > port.g2t_accepted_seq("PROGRAM"):
+              fail("accepted Task before PROGRAM_READY crossed the link")
+            pins.append(
+              {
+                "owner": record["owner"],
+                "ready_seq": ready,
+                "refs": view.refs,
+                "bytes_served": view.bytes_served,
+                "slot_address": view.slot_address,
+                "epoch": view.epoch,
+              }
+            )
           reservations.append(live)
           if port._index is not None:
             port.delay_binding = record["bindings"][port._index]["binding_id"]
@@ -172,10 +218,12 @@ def _run(
     window = drive_group(group, {0: port}, cycle, budget, after_step=observe)
     if window.incomplete is not None:
       _write_json(directory / "incomplete.json", window.incomplete)
+      (directory / "retirements.jsonl").write_bytes(window.retire_bytes())
+      _write_json(directory / "services.json", {"requests": port.requests, "task_events": port.task_events})
       raise CaptureError("INCOMPLETE", str(window.incomplete["verdict"]))
     faults = _fault_records(group)
     residual = _residual_pending(group, {0: port})
-    if port.observer_errors or residual or len(admissions) != 1:
+    if port.observer_errors or residual or len(admissions) != len(cases):
       raise CaptureError("INCOMPLETE", f"admission or closure: {port.observer_errors} {residual}")
     final = group.admission.cu_budget_snapshot(port.tile_id)
     if (
@@ -187,16 +235,12 @@ def _run(
       or final["reserves"] != len(reservations)
     ):
       fail("W1 capacity reservation or release imbalance")
-    (owner,) = admissions
-    if owner[0] != ctx:
-      fail("Task retired on a different Context")
     image = program.image
     base = image.view["image"]["link_layout"]["text_base"]
     flags = []
     outputs = {}
-    result = port.read_vme_result()
-    for name, expected in oracle.inputs.items():
-      b = program.release.bindings[name]
+    for name, expected in inputs.items():
+      b = program.bindings[name]
       if store.read_hbm(b.base_iova, b.size_bytes) != expected:
         fail("input canary changed")
     if reject:
@@ -205,9 +249,10 @@ def _run(
         or len(faults) != 1
         or faults[0]["code"] != "INVALID_DESCRIPTOR"
         or port.requests
-        or result is not None
+        or port.read_vme_result() is not None
       ):
         fail(f"expected pre-accept descriptor rejection, got {faults}, requests={len(port.requests)}")
+      (oracle,) = cases.values()
       for name in oracle.outputs:
         binding = program.release.bindings[name]
         if any(store._read_relaxed("hbm", binding.base_iova, binding.size_bytes)[1]):
@@ -216,34 +261,30 @@ def _run(
       if faults or group.sequencer.faulted:
         fail(f"unexpected DUT fault: {faults}")
       stats, errors = check_retirements(window.retirements, admissions, image.text, base)
-      if errors or ctx not in stats:
+      if errors or stats.keys() != cases.keys():
         fail(f"missing or invalid sealed retirement: {errors}")
-      if result is None or result.task_key is None or not result.flags_valid or not result.vme_valid:
-        raise CaptureError("INCOMPLETE", "missing terminal snapshot")
-      if (
-        (result.ctx_slot, result.ctx_generation) != owner
-        or result.task_key.to_wire_fields() != admissions[owner]["owner"]["task_key"]
-        or result.package_hash.hex() != image.package_hash
-        or result.program_epoch != identity["program_epoch"]
-        or result.slot_address != base
-        or port.read_vme_result() is not None
-      ):
-        fail("terminal ownership or multiplicity mismatch")
-      actual_flags = (result.vme_flags, result.rvv_flags)
-      flags.append(
-        {
-          "ctx_slot": result.ctx_slot,
-          "ctx_generation": result.ctx_generation,
-          "vme": result.vme_flags,
-          "rvv": result.rvv_flags,
-        }
-      )
-      for name, expected in oracle.outputs.items():
-        b = program.release.bindings[name]
-        outputs[name] = store.read_hbm(b.base_iova, b.size_bytes)
-        errors = grade_output(expected, outputs[name], (oracle.vme_flags, oracle.rvv_flags), actual_flags)
-        if errors:
-          fail(f"{name}: {errors[:3]}")
+      results = []
+      while (result := port.read_vme_result()) is not None:
+        results.append(result)
+      flags = task_flags(results, admissions, setup)
+      if multi:
+        check_task_events(port.task_events, admissions)
+      for snapshot in flags:
+        ctx = snapshot["ctx_slot"]
+        oracle = cases[ctx]
+        actual_flags = (snapshot["vme"], snapshot["rvv"])
+        for name, expected in oracle.outputs.items():
+          b = program.bindings[global_name(ctx, name) if multi else name]
+          label = f"ctx{ctx}_{name}" if multi else name
+          try:
+            outputs[label] = store.read_hbm(b.base_iova, b.size_bytes)
+          except MemoryInvariantError as exc:
+            fail(f"{label}: missing final HBM bytes: {exc}")
+          errors = grade_output(
+            expected, outputs[label], (oracle.vme_flags, oracle.rvv_flags), actual_flags
+          )
+          if errors:
+            fail(f"{label}: {errors[:3]}")
     if inject.get("edges") and (not port.delays or not port.withheld):
       fail("scheduled memory backpressure did not reach the link")
     save_window(
@@ -267,6 +308,16 @@ def _run(
       "unclosed": window.unclosed,
       "cycles": window.end_cycle,
     }
+    if multi:
+      released = group.admission.stats["program_references_released"]
+      resident = group.program_table.view(prepared.images[program.slot], port.tile_id)
+      if released != len(cases) or (resident is not None and resident.refs):
+        fail("unbalanced PROGRAM references")
+      report.update(
+        task_events=port.task_events,
+        private_l2=storage,
+        program={"admitted": pins, "releases": released},
+      )
     _write_json(directory / "services.json", report)
     return report
   finally:
@@ -350,32 +401,85 @@ def _check_hold(witness: dict, holds: list[dict], inject: dict) -> None:
   witness["backpressure"] = {"held": edges, "order_wait": sorted(waits), "op_seq": access["op_seq"]}
 
 
+def _grade_n1(rows, window, cases, kernel, actual, progress, inject):
+  ((ctx, case),) = cases.items()
+  rejected = bool(actual["faults"])
+  facts = check_n1(
+    rows,
+    window["admissions"],
+    work={ctx: 0 if rejected else case.pairs},
+    outcome="fault" if rejected else "done",
+  )
+  if rejected:
+    fault = facts["helpers"][-1]
+    if (
+      facts["actions"]
+      or facts["vectors"]
+      or fault["stage"] != "fault"
+      or fault["action"] != inject["action"]
+      or fault["op_seq"] != actual["faults"][0]["aux0"]
+    ):
+      fail("rejected descriptor affected the Frame or faulted at another site")
+    return {"rejected": fault, "faults": actual["faults"]}
+  witnesses = check_execution(
+    facts,
+    window["admissions"][0],
+    kernel,
+    blocks=case.blocks,
+    inplace=case.inplace,
+    outputs=case.outputs,
+    external=actual["requests"],
+    incarnations=progress["event_incarnations"],
+  )
+  if inject.get("kind") == "overlap":
+    _check_hold(witnesses, facts["holds"], inject)
+  elif facts["holds"]:
+    fail("unsolicited testbench hold")
+  return witnesses
+
+
 def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
   root, oracle_path = resolve_plan(doc)
-  if mask != 1 or library is None or config.read_bytes() != CU_TARGET_CFG.read_bytes():
-    raise CosimInputError("CU requires exactly Tile 0, the canonical N1 target and an explicit library")
-  if "dual" in doc["modes"]:
-    raise CosimInputError("the N1 CU schedule requires a single pinned Task per launch")
-  meta = verify_exec_receipt(library)
-  if meta.get("target") != doc["target"] or "mutation" in meta:
-    raise CosimInputError("wrong CU build")
+  canonical = REPO_ROOT / "hardware/coral_nexus/configs" / f"{doc['target']}.yaml"
+  if mask != 1 or library is None or config.read_bytes() != canonical.read_bytes():
+    raise CosimInputError("CU requires Tile 0, the matching canonical target and an explicit library")
+  target = yaml.safe_load(config.read_bytes())
+  instances = target["capabilities"]["physical_instance_count"]
+  multi = instances > 1
+  try:
+    meta = verify_exec_receipt(library, target=target)
+  except CuExecError as exc:
+    raise CosimInputError(str(exc)) from exc
   oracle_dir = REPO_ROOT / "hardware/coral_nexus/verification/oracle"
   if str(oracle_dir) not in sys.path:
     sys.path.insert(0, str(oracle_dir))
-  from cu_scenarios import load_case
+  if multi:
+    from cu_scenarios import load_task_case
 
-  case = load_case(oracle_path, doc["case"])
-  target = yaml.safe_load(config.read_bytes())
+    scheduled = {c for mode in doc["modes"] for c in MODE_PINS[mode]}
+    references = {c: load_task_case(oracle_path, doc["case"], c) for c in sorted(scheduled)}
+  else:
+    from cu_scenarios import load_case
+
+    case = load_case(oracle_path, doc["case"])
   results: dict[str, dict] = {}
   try:
     for mode in doc["modes"]:
-      ctx = int(mode.removeprefix("ctx"))
-      # Exercise both independent link placements when both pins are requested.
-      program = compile_cu(root, ("A", "B")[ctx], config, target, 0, ctx)
+      pins = MODE_PINS[mode]
+      if multi:
+        # Deliberately share the linked image, including PCs, across all pins.
+        # Neither PC nor program identity can substitute for the Task key.
+        program = compile_cu(root, "A", config, target, 0, pins=pins)
+        cases = {ctx: references[ctx] for ctx in pins}
+      else:
+        (ctx,) = pins
+        program = compile_cu(root, ("A", "B")[ctx], config, target, 0, ctx)
+        cases = {ctx: case}
       kernel = program.image.to_dict()["binding_manifest"]["kernels"][0]
       if program.release.scenario["name"] != doc["case"]:
         raise CosimInputError("case and release identities differ")
       check_bindings(doc, kernel)
+      inputs = task_inputs(program, cases, kernel)
       progress = parse_strict((root / program.slot / "cu_progress.json").read_text())
       if report_digest(progress) != kernel["cu_progress"]["sha256"]:
         raise CosimInputError("progress report differs from the Loader-verified ELF audit")
@@ -388,62 +492,57 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           results[key] = _require_policy(program, library)
           _write_json(dest / "report.json", results[key])
           continue
+        schedule: dict[str, Any] = {
+          "schema": doc["schema"],
+          "case": doc["case"],
+          "scenario_sha256": file_sha256(scenario),
+          "mode": mode,
+          "slot": program.slot,
+          "inject": inject,
+          "oracle_source": file_sha256(oracle_dir / "cu_scenarios.py"),
+        }
+        if multi:
+          schedule.update(
+            schedule_sha256=program.program.source_hash,
+            package_hash=program.image.package_hash,
+            instances=instances,
+            pins=list(pins),
+            bindings={
+              name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
+              for name, b in program.bindings.items()
+            },
+          )
         identity = capture_inputs(
           library,
           config,
           root,
-          program.projections[0].identity.program_epoch,
-          case.inputs,
-          {
-            "schema": doc["schema"],
-            "case": doc["case"],
-            "scenario_sha256": file_sha256(scenario),
-            "mode": mode,
-            "slot": program.slot,
-            "inject": inject,
-            "oracle_source": file_sha256(oracle_dir / "cu_scenarios.py"),
-          },
+          program.setup.program_epoch,
+          inputs,
+          schedule,
           oracle_path,
         )
-        args = (program, library, case, identity, ctx, doc["max_cycles"], inject)
+        args = (program, library, cases, identity, inputs, doc["max_cycles"], inject)
         baseline = _run(*args, dest / "normal", None)
         actual = _run(*args, dest / "passive", dest / "normal")
         if baseline != actual:
           fail("observation changed the service transcript")
-        rows, window = read_pair(dest / "normal", dest / "passive")
-        rejected = bool(actual["faults"])
-        facts = check_n1(
-          rows,
-          window["admissions"],
-          work={ctx: 0 if rejected else case.pairs},
-          outcome="fault" if rejected else "done",
-        )
-        if rejected:
-          fault = facts["helpers"][-1]
-          if (
-            facts["actions"]
-            or facts["vectors"]
-            or fault["stage"] != "fault"
-            or fault["action"] != inject["action"]
-            or fault["op_seq"] != actual["faults"][0]["aux0"]
-          ):
-            fail("rejected descriptor affected the Frame or faulted at another site")
-          witnesses = {"rejected": fault, "faults": actual["faults"]}
-        else:
-          witnesses = check_execution(
-            facts,
-            window["admissions"][0],
-            kernel,
-            blocks=case.blocks,
-            inplace=case.inplace,
-            outputs=case.outputs,
+        rows, window = read_pair(dest / "normal", dest / "passive", instances=instances)
+        if multi:
+          from hardware.coral_nexus.verification.checkers.cu_multi_check import check_multi
+
+          witnesses = check_multi(
+            rows,
+            window,
+            instances=instances,
+            programs=dict.fromkeys(pins, program),
+            kernels=dict.fromkeys(pins, kernel),
+            cases=cases,
+            progress=dict.fromkeys(pins, progress),
             external=actual["requests"],
-            incarnations=progress["event_incarnations"],
+            retirements=dest / "passive/retirements.jsonl",
           )
-          if inject.get("kind") == "overlap":
-            _check_hold(witnesses, facts["holds"], inject)
-          elif facts["holds"]:
-            fail("unsolicited testbench hold")
+        else:
+          witnesses = _grade_n1(rows, window, cases, kernel, actual, progress, inject)
         results[key] = {
           "verdict": "PASS",
           "witnesses": witnesses,
@@ -454,6 +553,12 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           "flags": window["flags"],
           "edges_sha256": file_sha256(dest / "passive/edges.jsonl"),
         }
+        if multi:
+          results[key]["evidence_sha256"] = {
+            str(Path(run) / name): file_sha256(dest / run / name)
+            for run in ("normal", "passive")
+            for name in ("manifest.json", "window.json", "services.json", "retirements.jsonl")
+          }
         _write_json(dest / "report.json", results[key])
   except CaptureError as exc:
     if exc.verdict == "input_error":

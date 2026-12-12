@@ -147,6 +147,18 @@ def _check_authority(admission: dict, submit: dict) -> None:
 
 def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], outcome: str) -> dict:
   """Validate one cold window. `work` is the independent BF16 operand-pair count per Context."""
+  return _check_services(rows, admissions, work=work, outcome=outcome, multi=False)
+
+
+def _check_services(
+  rows: list[dict], admissions: list[dict], *, work: dict[int, int], outcome: str, multi: bool
+) -> dict:
+  """Check the once-per-Tile W1/MFE/vector/W6 buses, sampled on instance zero.
+
+  N1 additionally has an exclusive chain on this same row. Multi-instance
+  grants, PE work and release require all simultaneous rows, checked together
+  by cu_multi_check rather than projecting them onto a fictitious N1 lease.
+  """
   if not rows or not admissions:
     _missing("missing edge or admission records")
   if outcome not in ("done", "cancel", "fault"):
@@ -192,7 +204,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
     edge = uint(row, "edge", counts.width)
     if row["run"] != rows[0]["run"] or row["tile"] != 0 or row["instance"] != 0:
       fail("cross-run or non-N1 attribution")
-    if row.keys() != {
+    if not multi and row.keys() != {
       "run",
       "edge",
       "tile",
@@ -216,9 +228,9 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
     # P1 retains the mapping through release, possibly beyond W6 storage.
     lease = admitted(row) if row["owner"] is not None else None
     generation = uint(row, "phase_generation") if lease is not None else row["phase_generation"]
-    if lease != live_chain or generation != (phase[lease] if lease is not None else None):
+    if not multi and (lease != live_chain or generation != (phase[lease] if lease is not None else None)):
       fail("wrong chain owner or phase generation")
-    for item in events(row, "compute"):
+    for item in (() if multi else events(row, "compute")):
       if stored_chain is not None:
         fail("PE work after durable chain result")
       if item.get("stage") != "bf16_pe_accept" or lease is None:
@@ -246,7 +258,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       delta = event.get("credit_delta")
       if type(delta) is not int or delta != int(stage == "submit") - int(stage == "move_terminal"):
         fail("unbalanced descriptor credit")
-      if stage == "phase_release":
+      if not multi and stage == "phase_release":
         if (
           release_tag is not None
           or lease is None
@@ -276,6 +288,8 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
             fail("multiple live moves in one direction")
           inflight.add(direction)
           moves[tag] = _Move(event, edge, o, beat_bytes)
+        elif multi:
+          continue  # Multi grants and opens are matched against all instance lanes.
         elif stage == "phase_open":
           if phase:
             fail("overlapping phases on a single instance")
@@ -348,7 +362,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
           fail("W6 publication before move terminal")
         if move.cancel is not None:
           expected = "error"
-      elif op["stage"] == "chain_open":
+      elif not multi and op["stage"] == "chain_open":
         if live_chain != o:
           fail("wrong lease released")
         stored_chain = tag
@@ -377,7 +391,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
         target.append({**item, "edge": edge})
   if entered.keys() != tasks.keys() or credits or vector is not None or held_store is not None or phase:
     _missing("incomplete launch, W6, vector or lease closure")
-  if pairs != work:
+  if not multi and pairs != work:
     _missing(f"PE work differs from reference: {pairs} != {work}")
   if outcome == "done" and (not moves or not vectors):
     _missing("no move or vector evidence")

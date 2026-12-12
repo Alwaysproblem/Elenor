@@ -58,24 +58,33 @@
 
 #include "cn_cu.h"
 #include "cn_sha256.h"
-#if defined(CN_CU_NATIVE)
+#if defined(CN_CU_MULTI)
+#include "cn_cu_multi_transport.h"
+#elif defined(CN_CU_NATIVE)
 #include "cn_cu_table.h"
 #endif
 #if defined(CN_CU_EXEC_N1)
-// The dedicated N1 execution provider: the signed shadow-table store, the
-// generated sealed identity table and the wire bind decoder. The four public
-// bp_cu_exec_*_v1 symbols are defined in cu_exec_n1_provider.inc, included
-// after the probe and before extern "C".
+// Dedicated execution providers share the host records and P0 transport.
+// Only the matching shadow reader and projection identity may be selected.
 #if !defined(CN_VME_NATIVE) || !defined(CN_CU_NATIVE)
 #error \
     "CN_CU_EXEC_N1 requires CN_VME_NATIVE (carriers) and CN_CU_NATIVE (v1 receiver guards)"
 #endif
 #include <new>
 
-#include "cn_cu_exec_n1_table.h"
 #include "cn_messages.h"
 #include "cu_exec_bind_check.h"
+#if defined(CN_CU_MULTI)
+#include "cu_exec_multi_store.h"
+static_assert(CN_CU_INSTANCES == cu_exec_multi::kInstances &&
+              CN_CU_VME_INSTANCES == cu_exec_multi::kInstances &&
+              CN_CU_CONTEXT_COUNT == cu_exec_multi::kContexts);
+using CuExecTables = cu_exec_multi::ShadowTables;
+#else
+#include "cn_cu_exec_n1_table.h"
 #include "cu_exec_n1_store.h"
+using CuExecTables = cu_exec_n1::ShadowTables;
+#endif
 #endif
 #include "cn_vme.h"
 #if (defined(CN_TILE_SCALAR_TOP) + defined(CN_ABI_TRANSPORT_PEER) + \
@@ -514,7 +523,7 @@ struct CnSim {
   // before the handle escapes; no session ever transitions in either
   // direction. The shadow tables hold the deep-copied A/B streams.
   bool exec_session = false;
-  cu_exec_n1::ShadowTables exec_tables{};
+  CuExecTables exec_tables{};
   uint32_t exec_v2_index[2] = {};  // geometry slot -> counted v2 setup index
   uint32_t exec_table_stream = 2;  // locked stream; 2 = none
   uint32_t exec_table_cursor[2] = {};
@@ -636,8 +645,7 @@ uint32_t serialized_collect_bytes(const CnSim* sim) {
 #include "cn041_probe.inc"
 #endif
 #if defined(CN_CU_EXEC_N1)
-// The dedicated N1 execution provider: the four public bp_cu_exec_*_v1
-// symbols plus their session discipline.
+// Host entry points shared by the execution variants.
 extern "C" {
 static uint32_t cu_ld32(const uint8_t* p);
 static int stage_drive_batch(CnSim* sim, const CnIoVec* vec);

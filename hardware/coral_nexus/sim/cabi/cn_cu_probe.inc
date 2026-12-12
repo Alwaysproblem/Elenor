@@ -33,22 +33,133 @@ void cu_owner(std::ostream& out, const T& flat, unsigned base = 0) {
       << ",\"task_id\":" << w[1] << ",\"context_handle\":" << w[0] << "}}";
 }
 
-void cu_capture_tick(CnSim* sim) {
-  auto& c = *sim->cu_capture;
-  if (c.io_error || c.overflow) return;
-  const uint64_t edge = sim->posedges + 1;  // identical P1 ordinal to cn041_probe_tick
-  if (edge >= c.edges || edge > UINT32_MAX || c.count >= c.records) {
-    c.overflow = true;
-    return;
-  }
-  auto* root = sim->top->rootp;
 #define TAP(name) root->coral_tile_scalar_top__DOT__cncu_##name
-  std::ostringstream out;
-  out << "{\"edge\":" << edge << ",\"run\":\"" << c.run << "\",\"tile\":"
-      << root->coral_tile_scalar_top__DOT__cnpr_tile_id << ",\"instance\":0,\"owner\":";
-  if (TAP(chain_live)) cu_owner(out, TAP(lease_owner)); else out << "null";
+#ifdef CN_CU_MULTI
+// Tile-wide buses appear once on instance zero, independently of their target.
+// In particular a zero or multiply selected E2 route cannot vanish by filtering.
+template <typename Root>
+void cu_frontend(std::ostream& out, Root* root) {
+  out << ",\"active_mask\":" << +TAP(active) << ",\"release_mask\":" << +TAP(phase_release)
+      << ",\"commit_mask\":" << +TAP(commit) << ",\"flag_mask\":" << +TAP(flags)
+      << ",\"busy_mask\":" << +TAP(busy) << ",\"frontend\":[";
+  bool comma = false;
+  for (size_t l = 0; l < TAP(e2_tag).size(); ++l) {
+    if ((TAP(e2) >> l) & 1U) {
+      out << (comma ? "," : "") << "{\"stage\":\"e2\",\"lane\":" << l
+          << ",\"tag\":" << TAP(e2_tag)[l] << ",\"ctx_slot\":" << +TAP(e2_ctx)[l]
+          << ",\"pc\":" << TAP(e2_pc)[l] << ",\"class\":" << +TAP(e2_class)[l]
+          << ",\"armed\":" << +TAP(e2_armed)[l] << ",\"operation\":" << +TAP(e2_select)[l]
+          << ",\"operand_group\":" << +TAP(e2_group)[l] << ",\"instance_mask\":" << +TAP(e2_route)[l] << '}';
+      comma = true;
+    }
+    if ((TAP(mode) >> l) & 1U) {
+      out << (comma ? "," : "") << "{\"stage\":\"mode\",\"lane\":" << l
+          << ",\"tag\":" << TAP(mode_tag)[l] << ",\"ctx_slot\":" << +TAP(mode_ctx)[l]
+          << ",\"pc\":" << TAP(mode_pc)[l] << ",\"class\":" << +TAP(mode_class)[l]
+          << ",\"accepted\":" << ((TAP(mode_ok) >> l) & 1U) << ",\"mt_index\":" << +TAP(mode_mt)[l]
+          << ",\"mtype\":" << TAP(mtype)[l] << ",\"vtype\":" << TAP(vtype)[l]
+          << ",\"drain_row\":" << TAP(drain_row)[l] << '}';
+      comma = true;
+    }
+  }
+  for (size_t r = 0; r < TAP(rv_seq).size(); ++r) {
+    if (!(TAP(rv_done) & (1U << r))) continue;
+    out << (comma ? "," : "") << "{\"stage\":\"rv_done\",\"lane\":" << r
+        << ",\"ctx_slot\":" << +TAP(rv_ctx)[r] << ",\"ctx_generation\":" << +TAP(rv_gen)[r]
+        << ",\"op_seq\":" << TAP(rv_seq)[r] << '}';
+    comma = true;
+  }
+  out << ']';
+}
+
+template <typename Root>
+void cu_instance(std::ostream& out, Root* root, size_t p) {
+  const unsigned bit = 1U << p;
+  size_t slot = TAP(map).size();
+  bool conflict = false;
+  for (size_t s = 0; s < TAP(map).size(); ++s) {
+    if (TAP(route)[s] && TAP(route)[s] != TAP(map)[s]) conflict = true;
+    if (!(TAP(map)[s] & bit)) continue;
+    if (slot != TAP(map).size() || TAP(map)[s] != bit) conflict = true;
+    slot = s;
+  }
+  const bool mapped = slot != TAP(map).size();
+  const bool live = mapped && TAP(route)[slot];
+  const size_t ctx = slot / 2;
+  if (mapped) cu_owner(out, TAP(lease_owner)[ctx]); else out << "null";
   out << ",\"phase_generation\":";
-  if (TAP(chain_live)) out << TAP(phase); else out << "null";
+  if (mapped) out << TAP(phase)[ctx]; else out << "null";
+  out << ",\"logical_slot\":";
+  if (mapped) out << slot % 2; else out << "null";
+  out << ",\"chain\":";
+  if (live) {
+    out << "{\"logical_chain\":" << +TAP(chain)[slot] << ",\"am_bank\":" << +TAP(am_bank)[slot]
+        << ",\"move_key\":" << TAP(chain_tag)[slot] << ",\"end\":" << +TAP(end)[slot];
+    if (TAP(end)[slot]) out << ",\"op_seq\":" << TAP(helper_seq);
+    out << ",\"settled\":" << ((TAP(settled) >> ctx) & 1U) << '}';
+  } else out << "null";
+  out << ",\"conflict\":" << conflict << ",\"compute\":[";
+  bool comma = false;
+  for (size_t b = 0; b < TAP(lanes)[p].size(); ++b) {
+    if (!TAP(pe_mask)[p][b]) continue;
+    out << (comma ? "," : "") << "{\"stage\":\"bf16_pe_accept\",\"pe_block\":" << b
+        << ",\"strip\":" << TAP(pe_strip)[p][b] << ",\"mt_index\":" << TAP(pe_mt)[p][b]
+        << ",\"tag\":" << TAP(pe_tag)[p][b] << ",\"mask\":" << TAP(pe_mask)[p][b]
+        << ",\"valid_lanes\":" << TAP(lanes)[p][b] << '}';
+    comma = true;
+  }
+  out << "],\"pipeline\":[";
+  comma = false;
+  auto start = [&](const char* stage, uint64_t tag) {
+    out << (comma ? "," : "") << "{\"stage\":\"" << stage << "\",\"tag\":" << tag;
+    comma = true;
+  };
+  for (size_t k = 0; k < TAP(push_tag).size(); ++k) {
+    if (!(TAP(push)[p] & (1U << k))) continue;
+    start("rs_push", TAP(push_tag)[k]);
+    out << ",\"lane\":" << k << ",\"child\":" << +TAP(push_child)[k] << '}';
+  }
+  for (size_t k = 0; k < TAP(pop_tag)[p].size(); ++k) {
+    if (!(TAP(pop)[p] & (1U << k))) continue;
+    start("rs_pop", TAP(pop_tag)[p][k]);
+    out << ",\"lane\":" << k << ",\"child\":" << +TAP(pop_child)[p][k]
+        << ",\"vl\":" << +TAP(pop_vl)[p][k] << ",\"row\":" << +TAP(pop_row)[p][k]
+        << ",\"rob_key\":" << TAP(pop_key)[p][k] << '}';
+  }
+  if (TAP(drain) & bit) {
+    start("drain", TAP(drain_tag)[p]);
+    out << ",\"child\":" << +TAP(drain_child)[p] << ",\"rob_key\":" << TAP(drain_key)[p] << '}';
+  }
+  auto tagged = [&](const char* stage, unsigned mask, uint64_t tag) {
+    if (!(mask & bit)) return;
+    start(stage, tag);
+    out << '}';
+  };
+  if (TAP(writeback) & bit) {
+    start("writeback", TAP(writeback_tag)[p]);
+    out << ",\"rob_key\":" << TAP(writeback_key)[p] << '}';
+  }
+  tagged("vmert", TAP(vmert), TAP(vmert_tag)[p]);
+  tagged("commit", TAP(commit), TAP(commit_tag)[p]);
+  tagged("settle", TAP(settle), TAP(settle_tag)[p]);
+  tagged("retire", TAP(retire), TAP(retire_tag)[p]);
+  for (size_t b = 0; b < TAP(fpexp_tag)[p].size(); ++b) {
+    if (TAP(fpexp)[p] & (1U << b)) {
+      start("fpexp", TAP(fpexp_tag)[p][b]);
+      out << ",\"pe_block\":" << b << ",\"bits\":" << +TAP(fpexp_bits)[p][b]
+          << ",\"ctx_slot\":" << +TAP(fpexp_owner)[p][b] << '}';
+    }
+    if (TAP(flags) & (1U << (p * TAP(fpexp_tag)[p].size() + b))) {
+      start("flags", TAP(flags_tag)[p][b]);
+      out << ",\"pe_block\":" << b << ",\"bits\":" << +TAP(flags_bits)[p][b] << '}';
+    }
+  }
+  out << ']';
+}
+#endif
+
+template <typename Root>
+void cu_shared(std::ostream& out, Root* root) {
   out << ",\"entries\":[";
   bool comma = false;
   for (size_t slot = 0; slot < TAP(arena).size(); ++slot) {
@@ -59,6 +170,11 @@ void cu_capture_tick(CnSim* sim) {
         << root->coral_tile_scalar_top__DOT__cnpr_launch_a0_data << '}';
     comma = true;
   }
+#ifdef CN_CU_MULTI
+  out << ']';
+  cu_frontend(out, root);
+  out << ",\"transport\":[";
+#else
   out << "],\"compute\":[";
   comma = false;
   for (size_t b = 0; b < TAP(lanes).size(); ++b) {
@@ -71,6 +187,7 @@ void cu_capture_tick(CnSim* sim) {
     comma = true;
   }
   out << "],\"transport\":[";
+#endif
   comma = false;
   auto start = [&](const char* stage, uint32_t tag, int delta) {
     out << (comma ? "," : "") << "{\"stage\":\"" << stage << "\",\"move_key\":" << tag
@@ -91,8 +208,15 @@ void cu_capture_tick(CnSim* sim) {
           << ",\"frame_offset\":" << TAP(submit_local) << ",\"inbound\":" << +TAP(submit_in);
     } else if (TAP(open_phase)) {
       out << ",\"grant_generation\":" << TAP(grant_id);
+#ifdef CN_CU_MULTI
+      out << ",\"program_epoch\":" << TAP(epoch) << ",\"mapping\":[" << +TAP(first) << ',' << +TAP(second) << ']';
+    } else {
+      out << ",\"grant_generation\":" << TAP(grant_phase) << ",\"slot_mask\":" << +TAP(consume)
+          << ",\"logical_chain\":" << +TAP(ordinal);
+#else
     } else {
       out << ",\"grant_generation\":" << TAP(phase) << ",\"instance_mask\":" << +TAP(grant_mask);
+#endif
     }
     out << '}';
   }
@@ -128,11 +252,13 @@ void cu_capture_tick(CnSim* sim) {
     start("move_terminal", TAP(term_tag), -1);
     out << ",\"status\":" << +TAP(term_state) << '}';
   }
+#ifndef CN_CU_MULTI
   // A durable W6 result can precede the last backend obligation.
   if (TAP(phase_release)) {
     start("phase_release", TAP(chain_tag), 0);
     out << ",\"grant_generation\":" << TAP(phase) << ",\"settled\":" << +TAP(settled) << '}';
   }
+#endif
   out << "],\"vector\":";
   if (TAP(vec_start) || TAP(vec_rsp) || TAP(vec_blocked)) {
     const char* stage = TAP(vec_blocked) ? "held" : (TAP(vec_start) ? "request" : "response");
@@ -164,14 +290,45 @@ void cu_capture_tick(CnSim* sim) {
     cu_owner(out, TAP(submit_owner));
     out << '}';
   } else out << "null";
-  out << '}';
-#undef TAP
-  const auto line = out.str();
-  if (line.size() > c.row_bytes || line.size() > c.remaining) {
+}
+
+void cu_capture_tick(CnSim* sim) {
+  auto& c = *sim->cu_capture;
+  if (c.io_error || c.overflow) return;
+  const uint64_t edge = sim->posedges + 1;  // identical P1 ordinal to cn041_probe_tick
+  auto* root = sim->top->rootp;
+#ifdef CN_CU_MULTI
+  const size_t instances = TAP(vmert_tag).size();
+#else
+  constexpr size_t instances = 1;
+#endif
+  if (edge >= c.edges || edge > UINT32_MAX || instances > c.records - c.count) {
     c.overflow = true;
-  } else if (std::fwrite(line.data(), 1, line.size(), c.file) != line.size() || std::fputc('\n', c.file) == EOF) {
-    c.io_error = true;
-  } else {
+    return;
+  }
+  for (size_t p = 0; p < instances; ++p) {
+    std::ostringstream out;
+    out << "{\"edge\":" << edge << ",\"run\":\"" << c.run << "\",\"tile\":"
+        << root->coral_tile_scalar_top__DOT__cnpr_tile_id << ",\"instance\":" << p << ",\"owner\":";
+#ifdef CN_CU_MULTI
+    cu_instance(out, root, p);
+#else
+    if (TAP(chain_live)) cu_owner(out, TAP(lease_owner)); else out << "null";
+    out << ",\"phase_generation\":";
+    if (TAP(chain_live)) out << TAP(phase); else out << "null";
+#endif
+    if (!p) cu_shared(out, root);
+    out << '}';
+#undef TAP
+    const auto line = out.str();
+    if (line.size() > c.row_bytes || line.size() > c.remaining) {
+      c.overflow = true;
+      return;
+    }
+    if (std::fwrite(line.data(), 1, line.size(), c.file) != line.size() || std::fputc('\n', c.file) == EOF) {
+      c.io_error = true;
+      return;
+    }
     ++c.count;
     c.remaining -= line.size();
   }

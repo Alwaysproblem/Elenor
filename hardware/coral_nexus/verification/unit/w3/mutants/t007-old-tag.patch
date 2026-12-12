@@ -1,0 +1,11 @@
+--- a/vme/vme_settle_tracker.sv
++++ b/vme/vme_settle_tracker.sv
+@@ -104,7 +104,7 @@
+ `ifdef CN_CU_MULTI
+       if(!ent_route[c][idx][k]) return 1'b0;
+ `endif
+-      return completion_tag_i[k] == ent_tag[c][idx] && completion_gen_i[k] == ent_gen[c][idx];
++      return completion_tag_i[k][44:0] == ent_tag[c][idx][44:0];
+     end else begin : rvv_ret
+       automatic int r;
+       r = k - COMPLETE_LANES;

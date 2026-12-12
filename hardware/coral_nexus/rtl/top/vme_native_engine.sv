@@ -33,6 +33,14 @@ module vme_native_engine
   input logic [CONTEXT_COUNT-1:0] cu_live_i,cu_chain_i,
   output logic [CONTEXT_COUNT-1:0] cu_engine_closed_o,
   output logic [31:0] cu_instances_o32,
+`ifdef CN_CU_MULTI
+  input logic [CONTEXT_COUNT-1:0][3:0] cu_route_i,
+  input logic [N-1:0] cu_reject_i,
+  input logic [2:0] cu_instances_i, input logic cu_fault_i,
+  input logic [3:0] cu_commit_i, input logic [3:0][TAG_W-1:0] cu_commit_tag_i,
+  input logic [15:0] cu_flag_valid_i, input logic [15:0][TAG_W-1:0] cu_flag_tag_i,
+  input logic [15:0][4:0] cu_flag_bits_i,
+`endif
 `endif
   input  logic                              clk_i,
   input  logic                              rst_ni,
@@ -235,7 +243,15 @@ module vme_native_engine
     return tag[45 +: GEN_W];
   endfunction
 
-  localparam int PHYSICAL_VME_INSTANCES=1;
+`ifdef CN_CU_MULTI
+  localparam int PHYSICAL_VME_INSTANCES=`CN_CU_INSTANCES;
+  localparam int RETURN_LANES=PHYSICAL_VME_INSTANCES;
+  localparam int FLAG_LANES=4*PHYSICAL_VME_INSTANCES;
+  wire route_fault=cu_fault_i || cu_instances_i!=3'(PHYSICAL_VME_INSTANCES);
+`else
+  localparam int PHYSICAL_VME_INSTANCES=1,RETURN_LANES=VME_LANES,FLAG_LANES=VME_LANES;
+  wire route_fault=1'b0;
+`endif
 `ifdef CN_CU_EXEC_N1
   `include "cu_exec_carriers.svh"
   logic [CONTEXT_COUNT-1:0] legacy_e1_allow, legacy_e1_park;
@@ -243,7 +259,11 @@ module vme_native_engine
   // The W3 settlement bus uses 1 for VTZERO (0302 RvvFrontEnd); SEED_BIT_VTZERO=0
   // is the index in the authorization mask, not a value carried by the execution lane.
   localparam logic [1:0] SETTLE_SEED_VTZERO=2'd1;
+`ifdef CN_CU_MULTI
+  assign cu_instances_o32=32'(cu_instances_i);
+`else
   assign cu_instances_o32=PHYSICAL_VME_INSTANCES;
+`endif
   assign e1_allow_o=cu_exec_session_i ? (cu_live_i & cu_chain_i) : legacy_e1_allow;
   assign e1_park_o=cu_exec_session_i ? (e1_req_valid_i & ~e1_allow_o) : legacy_e1_park;
   always_comb begin
@@ -258,10 +278,17 @@ module vme_native_engine
       pc_ok=ctx_slot_valid_i[c] && 64'(mc_pc_i[i])>=slot_text_base_i[s*64+:64] &&
             64'(mc_pc_i[i])-slot_text_base_i[s*64+:64]<slot_text_len_i[s*64+:64];
       exec_reject[i]=mc_inst_valid_i[i] && (!cu_live_i[c] || mc_ctx_gen_i[i]!=ctx_gen_i[c] || !pc_ok ||
-        (matrix_op && (!cu_chain_i[c] || mc_clamp_viol_i[i] || !(fp_mode || mac_mode) ||
+        (matrix_op && (!cu_chain_i[c] || mc_clamp_viol_i[i] ||
+`ifdef CN_CU_MULTI
+          // Compare the settled mode and tile with this parent's accepted authorization.
+          cu_reject_i[i] ||
+`else
+          !(fp_mode || mac_mode) ||
           ((cls inside {VME_OP_TILE_SEED,VME_OP_TILE_DRAIN_MV,VME_OP_TILE_MAC}) && mc_tile_idx_i[i]!=0) ||
+          (cls==VME_OP_TILE_MAC && !mac_mode) ||
+`endif
           (cls==VME_OP_TILE_SEED && (!fp_mode || mc_seed_kind_i[i]!=SETTLE_SEED_VTZERO || mc_frm_i[i]!=0)) ||
-          (cls==VME_OP_TILE_DRAIN_MV && !fp_mode) || (cls==VME_OP_TILE_MAC && !mac_mode) ||
+          (cls==VME_OP_TILE_DRAIN_MV && !fp_mode) ||
           cls inside {VME_OP_TILE_STORE,VME_OP_TILE_DISCARD})));
     end
   end
@@ -583,16 +610,36 @@ module vme_native_engine
   end
 
   // ---- per-op settlement: E2 accepted tag <-> real completion tag ----
-  logic [VME_LANES-1:0] comp_valid_w;
-  logic [VME_LANES-1:0][CTX_BITS-1:0] comp_ctx_w;
-  logic [VME_LANES-1:0][GEN_W-1:0] comp_gen_w;
-  logic [VME_LANES-1:0][TAG_W-1:0] comp_tag_w;
+  logic [RETURN_LANES-1:0] comp_valid_w;
+  logic [RETURN_LANES-1:0][CTX_BITS-1:0] comp_ctx_w;
+  logic [RETURN_LANES-1:0][GEN_W-1:0] comp_gen_w;
+  logic [RETURN_LANES-1:0][TAG_W-1:0] comp_tag_w;
+  logic [FLAG_LANES-1:0][GEN_W-1:0] flag_gen_w;
+  logic [FLAG_LANES-1:0][CTX_BITS-1:0] flag_ctx_w;
+`ifdef CN_CU_MULTI
+  logic [CONTEXT_COUNT-1:0][RETURN_LANES-1:0] captured_route;
+  logic [N-1:0] drain;
+  for(genvar c=0;c<CONTEXT_COUNT;c++) assign captured_route[c]=cu_route_i[c][RETURN_LANES-1:0];
+  for(genvar i=0;i<N;i++) assign drain[i]=e2_accept_op_class_i[i]==VME_OP_TILE_DRAIN_MV;
+`endif
   logic [N-1:0][GEN_W-1:0] e2_accept_gen_w;
   logic [RVV_LANES-1:0][GEN_W-1:0] rvv_gen_w;
 
   always_comb begin
     for (int i = 0; i < N; i++) e2_accept_gen_w[i] = rob_tag_gen(e2_accept_tag_i[i]);
     for (int i = 0; i < RVV_LANES; i++) rvv_gen_w[i] = rob_tag_gen(rvv_fl_tag_i[i]);
+`ifdef CN_CU_MULTI
+    for(int p=0;p<RETURN_LANES;p++) begin
+      comp_valid_w[p]=cu_commit_i[p];
+      comp_ctx_w[p]=cu_commit_tag_i[p][CTX_BITS-1:0];
+      comp_gen_w[p]=rob_tag_gen(cu_commit_tag_i[p]);
+      comp_tag_w[p]=cu_commit_tag_i[p];
+    end
+    for(int b=0;b<FLAG_LANES;b++) begin
+      flag_gen_w[b]=rob_tag_gen(cu_flag_tag_i[b]);
+      flag_ctx_w[b]=cu_flag_tag_i[b][CTX_BITS-1:0];
+    end
+`else
     comp_valid_w   = '0;
     comp_ctx_w     = '0;
     comp_gen_w     = '0;
@@ -603,6 +650,9 @@ module vme_native_engine
       comp_gen_w[0]   = rob_tag_gen(vme_commit_tag_i);
       comp_tag_w[0]   = vme_commit_tag_i;
     end
+    flag_ctx_w=vme_fl_ctx_i;
+    for(int b=0;b<FLAG_LANES;b++) flag_gen_w[b]=rob_tag_gen(vme_fl_tag_i[b]);
+`endif
   end
 
   logic [CONTEXT_COUNT-1:0] st_settle_valid;
@@ -617,7 +667,7 @@ module vme_native_engine
 
   vme_settle_tracker #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .ACCEPT_LANES(N),
-    .COMPLETE_LANES(VME_LANES), .DEPTH(16), .TAG_W(TAG_W),
+    .COMPLETE_LANES(RETURN_LANES), .DEPTH(16), .TAG_W(TAG_W),
     .GEN_W(GEN_W), .CTX_BITS(CTX_BITS), .RV_RETIRE_LANES(RV_RETIRE_LANES)
   ) u_settle (
     .clk_i(clk_i), .rst_ni(rst_ni),
@@ -626,6 +676,9 @@ module vme_native_engine
     .e2_accept_ctx_i(e2_accept_ctx_i),
     .e2_accept_gen_i(e2_accept_gen_w),
     .e2_accept_tag_i(e2_accept_tag_i),
+`ifdef CN_CU_MULTI
+    .route_i(captured_route),.drain_i(drain),
+`endif
     .completion_valid_i(comp_valid_w), .completion_ctx_i(comp_ctx_w),
     .completion_gen_i(comp_gen_w), .completion_tag_i(comp_tag_w),
     .rvv_valid_i(rvv_retire_valid_i), .rvv_ctx_i(rvv_retire_ctx_i),
@@ -644,14 +697,18 @@ module vme_native_engine
   // ---- task-window flag evidence ----
   vme_flags_window #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .RVV_LANES(RVV_LANES),
-    .VME_LANES(VME_LANES), .GEN_W(GEN_W), .CTX_BITS(CTX_BITS)
+    .VME_LANES(FLAG_LANES), .GEN_W(GEN_W), .CTX_BITS(CTX_BITS)
   ) u_flags (
     .clk_i(clk_i), .rst_ni(rst_ni),
     .rvv_delta_valid_i(rvv_fl_valid_i), .rvv_delta_ctx_i(rvv_fl_ctx_i),
     .rvv_delta_gen_i(rvv_gen_w), .rvv_delta_fflags_i(rvv_fl_fflags_i),
     .rvv_delta_vxsat_i(rvv_fl_vxsat_i),
-    .vme_delta_valid_i(vme_fl_valid_i), .vme_delta_ctx_i(vme_fl_ctx_i),
-    .vme_delta_gen_i(comp_gen_w), .vme_delta_fflags_i(vme_fl_fflags_i),
+    .vme_delta_ctx_i(flag_ctx_w),.vme_delta_gen_i(flag_gen_w),
+`ifdef CN_CU_MULTI
+    .vme_delta_valid_i(cu_flag_valid_i[FLAG_LANES-1:0]),.vme_delta_fflags_i(cu_flag_bits_i[FLAG_LANES-1:0]),
+`else
+    .vme_delta_valid_i(vme_fl_valid_i), .vme_delta_fflags_i(vme_fl_fflags_i),
+`endif
     .task_begin_valid_i(task_begin_valid_i),
     .task_begin_ctx_gen_i(ctx_gen_i),
     .task_begin_program_id_i(entry_program_id_i),
@@ -779,7 +836,7 @@ module vme_native_engine
 
   // slot_policy_missing_o is deliberately NOT in this reduction: it is a
   // per-slot diagnostic that is the NORMAL state of scalar/RVV installs.
-  assign fault_o = st_fault | policy_fault_o | range_fault_o | flags_fault_w | region_wait_fault_o;
+  assign fault_o = route_fault | st_fault | policy_fault_o | range_fault_o | flags_fault_w | region_wait_fault_o;
   // Use sealed C017 CN_FAULT_CODE_ENGINE_INTERNAL_FAULT (6) for non-range
   // internal invariant faults rather than UNSUPPORTED_ABI (1).
   assign fault_code_o = range_fault_o ? range_fault_code_o : 8'd6;

@@ -1170,6 +1170,7 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
   _fields(tf, [*fp, "target_name", "capabilities_sha256"] if cu else fp, "$.target_fingerprint")
   if cu:
     from .cu_policy_contract import TARGETS, validate_setup_policy
+    from .cu_progress import OPERATION_SCHEMA, check_operation_policy
 
     name = tf["target_name"]
     if not isinstance(name, str) or name not in TARGETS:
@@ -1179,11 +1180,11 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
     if p.get("target_sha256") != tf["capabilities_sha256"] or package["patch_mask"]:
       raise PackageError("CU_POLICY_IDENTITY", "$.binding_manifest")
     # Structural check against the named profile; Loader independently checks the supplied device target.
-    validate_setup_policy(
-      p,
-      target=yaml.safe_load((H / f"configs/{name}.yaml").read_bytes()),
-      expected_sha256=hashlib.sha256(canonical(p)).hexdigest(),
-    )
+    target = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
+    if p.get("schema") == OPERATION_SCHEMA:
+      check_operation_policy(p, target, package["image"]["text_bytes"])
+    else:
+      validate_setup_policy(p, target=target, expected_sha256=hashlib.sha256(canonical(p)).hexdigest())
   for key in fp:
     if not _is_int(tf[key]) or tf[key] <= 0:
       raise PackageError("WRONG_TYPE", f"$.target_fingerprint.{key}")
