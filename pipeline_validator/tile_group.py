@@ -381,6 +381,9 @@ class TileGroup:
     self.reset_domain = ResetDomain(cfg)
     self.event_service = EventService(self)
     self.admission = AdmissionCoordinator(self, context_count)
+    for tile_id, port in self.boundary_ports.items():
+      if projections := getattr(port, "bound_exec_projections", ()):
+        self.admission.restrict_exec_programs(tile_id, projections)
     self.retirement = RetirementCoordinator(self)
     self.gate_wake = GateWakeCoordinator(self)
     self.l2_sram = ArenaPool(l2_profile, trace=self.memory_trace)

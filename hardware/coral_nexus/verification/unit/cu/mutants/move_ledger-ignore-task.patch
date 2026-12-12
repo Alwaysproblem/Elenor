@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -105,7 +105,7 @@
+     cancel_valid_o=rst_n && cr>=0 && state[cr]==FLIGHT;cancel_txn_o=0;
+     if(cr>=0) cancel_txn_o=tag[cr];
+     wait_fault_o=rst_n && wait_valid_i && (wait_owner_i.ctx.ctx_slot>=64'(CONTEXTS) ||
+-          32'(wait_event_i)>=EVENTS || state[wr]==EMPTY || owner[wr]!=wait_owner_i || cancelled[wr] ||
++          32'(wait_event_i)>=EVENTS || state[wr]==EMPTY || owner[wr].ctx!=wait_owner_i.ctx || cancelled[wr] ||
+           cancel_hit(wr) || wait_ref[wr]);
+     wait_can_issue_o=rst_n && wait_valid_i && !wait_fault_o;
+     wait_key_o=key[wr];

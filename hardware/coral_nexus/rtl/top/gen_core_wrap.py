@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """gen_core_wrap.py - C040e emitted-Core uniform wrapper generator.
 
+Flavors: `scalar` (legacy buses tied off), `vme` (vector/tile DBus on the
+boundary) and `cu_exec_n1` (c2 only: the `vme` boundary plus the CU early
+in-flight obligation groups, renamed to the agreed cu_early_<field>_flat
+buses; wrapper module `nexus_core_wrap_cu_exec_n1`).
+
 Parses the post-store-tap Verilog module header of NexusScalarCoreC1/C2
 (Chisel flattening already turned every vector element into a literal
 port name) and writes a wrapper module that:
@@ -180,8 +185,8 @@ def collect_groups(ports):
 def emit_wrapper(module_name, core_name, ports, out, flavor="scalar"):
     scalars, groups = collect_groups(ports)
 
-    # The native VME flavor carries the vector/tile DBus to the bridge; the scalar
-    # flavor keeps the legacy buses tied off exactly as before.
+    # The native VME and CU exec N1 flavors carry the vector/tile DBus to the bridge;
+    # the scalar flavor keeps the legacy buses tied off exactly as before.
     _DBUS_TIE_INPUTS = {"io_dbus_ready", "io_dbus_rdata", "io_ebus_dbus_ready", "io_ebus_dbus_rdata"}
     _DBUS_DROP_OUTPUTS = {
         "io_dbus_valid", "io_dbus_write", "io_dbus_pc", "io_dbus_addr", "io_dbus_adrx",
@@ -190,8 +195,9 @@ def emit_wrapper(module_name, core_name, ports, out, flavor="scalar"):
         "io_ebus_dbus_addr", "io_ebus_dbus_adrx", "io_ebus_dbus_size",
         "io_ebus_dbus_wdata", "io_ebus_dbus_wmask", "io_ebus_internal",
     }
-    tie_inputs = TIE_OFF_INPUTS - (_DBUS_TIE_INPUTS if flavor == "vme" else set())
-    drop_outputs = DROP_OUTPUTS - (_DBUS_DROP_OUTPUTS if flavor == "vme" else set())
+    keep_dbus = flavor in ("vme", "cu_exec_n1")
+    tie_inputs = TIE_OFF_INPUTS - (_DBUS_TIE_INPUTS if keep_dbus else set())
+    drop_outputs = DROP_OUTPUTS - (_DBUS_DROP_OUTPUTS if keep_dbus else set())
 
     def dropped(name, d):
         if d == "input":
@@ -219,6 +225,11 @@ def emit_wrapper(module_name, core_name, ports, out, flavor="scalar"):
         nctx = max(k[0] for k in elems) + 1
         ninner = max((k[1] for k in elems if len(k) > 1), default=-1) + 1
         bus = (prefix + leaf + "_flat").replace("__", "_")
+        # CU exec N1 boundary naming agreed with the tile top: the early in-flight
+        # obligation groups appear as cu_early_<field>_flat (idx = 2*ctx + write),
+        # not under the Chisel io_ prefix.
+        if flavor == "cu_exec_n1" and bus.startswith("io_cuEarly_"):
+            bus = "cu_early_" + bus[len("io_cuEarly_"):]
         total = width * nctx * (ninner or 1)
         flat_groups[(prefix, leaf)] = (d, width, nctx, elems, bus, ninner)
         boundary.append((d, total, bus, prefix))
@@ -227,7 +238,7 @@ def emit_wrapper(module_name, core_name, ports, out, flavor="scalar"):
     # fields OwnerCtx/Gen/OpSeq/Subop and consumes the per-element owner pins.
     owner_alias_specs = []
     owner_alias_assigns = []
-    if flavor == "vme":
+    if keep_dbus:
         suffix = {"ctx_slot": "Ctx", "ctx_generation": "Gen",
                   "owner_op_seq": "OpSeq", "subop_id": "Subop"}
         for (prefix, leaf), (dd, width, nctx, elems, bus, ninner) in flat_groups.items():
@@ -361,16 +372,22 @@ def main():
     ap.add_argument("--core-sv", required=True)
     ap.add_argument("--core-module", default=None)
     ap.add_argument("--variant", required=True, choices=["c1", "c2"])
-    ap.add_argument("--flavor", choices=["scalar", "vme"], default="scalar")
+    ap.add_argument("--flavor", choices=["scalar", "vme", "cu_exec_n1"], default="scalar")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.flavor == "cu_exec_n1" and args.variant != "c2":
+        print("error: --flavor cu_exec_n1 requires --variant c2", file=sys.stderr)
+        return 1
     text = open(args.core_sv).read()
     core_mod = args.core_module or ("NexusScalarCoreC1" if args.variant == "c1" else "NexusScalarCoreC2")
     ports = parse_ports(text, core_mod)
     if not ports:
         print(f"error: no ports parsed from {args.core_sv} module {core_mod}", file=sys.stderr)
         return 1
-    wrap_mod = f"nexus_core_wrap_{args.variant}" + ("_vme" if args.flavor == "vme" else "")
+    if args.flavor == "cu_exec_n1":
+        wrap_mod = "nexus_core_wrap_cu_exec_n1"
+    else:
+        wrap_mod = f"nexus_core_wrap_{args.variant}" + ("_vme" if args.flavor == "vme" else "")
     with open(args.out, "w") as f:
         nb, _ = emit_wrapper(wrap_mod, core_mod, ports, f, flavor=args.flavor)
     print(f"written {args.out}: {len(ports)} core ports -> {nb} wrapper boundary ports")

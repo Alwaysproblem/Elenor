@@ -1,0 +1,11 @@
+--- a/cu_move_submit.sv
++++ b/cu_move_submit.sv
+@@ -34,7 +34,7 @@
+                      .extent_i({1'b0,frame_bytes_i}),.inside_o(frame_inside));
+   wire legal = current && action_ok_i && binding_match_i && (inbound_i ? readable_i : writable_i) &&
+                (!dynamic_i || ((&fresh) && param[3]=={27'd0,event_i})) &&
+-               !l2_offset_o[0] && !frame_offset_o[0] && !length_o[0] && l2_inside && frame_inside;
++               !l2_offset_o[0] && !frame_offset_o[0] && !length_o[0] && l2_inside;
+   // A cancelled task drains its old obligations elsewhere; cancellation never creates a fresh fault/offer.
+   assign fault_o = reset_ni && !kill_i && ((stage_valid_i && (!current || !stage_form || submit_valid_i)) ||
+                               (submit_valid_i && !legal));

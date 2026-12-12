@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前验收：3/13。** T001 基线、T002 修订 2 接口和 T003 包级装载已通过。T004、T006、T012 A 段可继续；oneTile profile 不停。新程序的 DUT 执行、多 VME 并行和候选性能尚未验收。
+**当前签收：4/13。** T001–T004 已通过。T004 关闭的是 oneTile、双 Context、单 VME 的执行与受检搬运；T005 仍需 T012 A 段的实际观测输入。T006、T012 A 段及 oneTile profile 继续；本次不解锁多 Tile，也不代表多 VME 已验收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -17,7 +17,10 @@
 独立出口：在一台 VME 上，从真实 package、Loader 和 UCE 执行到 L2 最终 Y；两种不同程序无需为算式增设例外，并证明错绑定、错范围和过早发布被拒。
 
 - [x] T003 [US1] `cu_frame` 包级验收通过（修订 2；第一版误收重复写同一 L2 半区的 ELF，已撤回）。两程序、双槽独立 Loader 重放和逐字节重建；`OUTPUT_READY` 同时证明 Frame 搬出与每个可写 L2 binding 的目的字节覆盖。`LOADED` 不授权执行。[开发指南](guides/T003.md) · [验收收据](../../hardware/coral_nexus/verification/contracts/cu_t003_package_receipt.json)
-- [ ] T004 [P] [US1] 连接 `hardware/coral_nexus/rtl/{scalar/scalar_helper_issue,top/launch_ctl,memory/mfe_top}.sv` 的新启动和受检搬运路径，实现 [data-model.md](data-model.md) 的 `Move.key`、`Move.range` 及子区读写依赖。[开发指南](guides/T004.md)
+- [x] T004 [P] [US1] 单 Tile 的 N=1 启动、受检搬运、区间依赖及取消通过验收。[开发指南](guides/T004.md) · [验收收据](../../hardware/coral_nexus/verification/contracts/cu_t004_acceptance.json)
+
+  完整注册 W2：19 个文件、244 项通过，零失败、错误或跳过。最终源码重建的执行库通过仿射、融合及在途取消；注册 CU 套件 11 项通过，含错代 `CHAIN_END` 不结算。两项叶级固定目标为 `PROVED`；生产账本按[独立时序收据](../../out/coral_nexus/T004/integrated-DRvLdg/ledger-timing/receipt.json)验收，不宣称无界证明。
+
 - [ ] T005 [US1] 在 `pipeline_validator/cosim/run.py` 与 `hardware/coral_nexus/kernels/library/` 集成 N=1 正式融合和非内置程序，交付新场景、运行产物、独立输出与旧包对照。[开发指南](guides/T005.md)
 
 ## Phase 4：US2 真实实例池和三段流水（5 卡）

@@ -1,0 +1,12 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/CuExecEarlyObligations.scala b/hdl/chisel/src/coralnpu/scalar/CuExecEarlyObligations.scala
+--- a/hdl/chisel/src/coralnpu/scalar/CuExecEarlyObligations.scala
++++ b/hdl/chisel/src/coralnpu/scalar/CuExecEarlyObligations.scala
+@@ -281,7 +281,7 @@
+         )
+       )
+ 
+-      val contiguous = !(isIndexed || isStrided)
++      val contiguous = !(isIndexed && isStrided) // MUTANT: mutually exclusive classes treated as contiguous
+       val start33 = Cat(0.U(1.W), addr) + Mux(isVector, startOff, 0.U).pad(32)
+       val end33 = Cat(0.U(1.W), addr) + Mux(isVector, endOff, scalarBytes).pad(32)
+       val inWindow = !start33(32) && !end33(32)

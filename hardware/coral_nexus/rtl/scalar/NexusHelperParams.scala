@@ -21,5 +21,5 @@ object NexusHelperParams {
   val layoutSha256: String = "826dd8c370c4e9845444462c85337fbb426cef9de399f32380d8719e9ea61200"
   val abiSha256: String = "6b3f456fe2bb21ec2ec8382e9f9df32e237099ece745f9a322e8e4298a7cb805"
   val adapterPkgSha256: String = "09166ff6032504a2ba8b9ed4a17ba0e2ae5e205416d98d93b8bd7dc666cb3d19"
-  val sealSha256: String = "53c7d0aeff8418f20182d09946edb21f4c78fd96081651a23935e11191aa48d1"
+  val sealSha256: String = "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939"
 }

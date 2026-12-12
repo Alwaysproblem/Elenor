@@ -10,6 +10,7 @@ itself; these tests never claim a build.
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 import sys
@@ -133,11 +134,51 @@ def test_bazel_loads_resolve_in_upstream() -> None:
       assert path in upstream, f"{name}: load of missing upstream file {path}"
 
 
+def _rules(text: str, kind: str) -> dict[str, dict[str, ast.expr]]:
+  """Named top-level rules in these BUILD files (their declarations use Python-compatible Starlark)."""
+  rules = {}
+  for stmt in ast.parse(text).body:
+    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+      continue
+    call = stmt.value
+    if isinstance(call.func, ast.Name) and call.func.id == kind:
+      args = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+      name = ast.literal_eval(args["name"])
+      assert name not in rules, f"duplicate {kind}({name})"
+      rules[name] = args
+  return rules
+
+
 def test_cabi_variant_macro_exclusivity() -> None:
   text = _cabi_build()
-  # exactly two variant cc_library targets, each with exactly CN_TILE_SCALAR_TOP
-  tile_defs = re.findall(r'"-DCN_TILE_SCALAR_TOP"', text)
-  assert len(tile_defs) == 2, f"expected CN_TILE_SCALAR_TOP on exactly the two variants: {len(tile_defs)}"
+  # The legacy providers remain scalar-only. Transport and execution may share the
+  # native C2 model only where their independent capability contracts allow it.
+  expected = {
+    "c1": ("c1", set()),
+    "c2": ("c2", set()),
+    "vme_c2": ("vme_c2", {"CN_VME_NATIVE"}),
+    "cu_c2": ("vme_c2", {"CN_VME_NATIVE", "CN_CU_NATIVE"}),
+    "cu_exec_n1": ("cu_exec_n1", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1"}),
+  }
+  libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
+  providers = {n for n, lib in libraries.items() if "cn_abi.cc" in ast.literal_eval(lib["srcs"])}
+  assert providers == {f"cn_abi_{variant}" for variant in expected}
+  settings = {"CN_CU_CONTEXT_COUNT", "CN_CU_VME_INSTANCES", "CN_CU_PROG_SLOTS", "CN_CU_NUMERIC_PROFILE_ID"}
+  for variant, (model, extensions) in expected.items():
+    name = f"cn_abi_{variant}"
+    lib = libraries[name]
+    assert "cn_abi.cc" in ast.literal_eval(lib["srcs"])
+    copts = lib["copts"]
+    assert isinstance(copts, ast.BinOp) and isinstance(copts.op, ast.Add)
+    assert isinstance(copts.left, ast.Name) and copts.left.id == "_CABI_COPTS"
+    defines = [s[2:].split("=", 1)[0] for s in ast.literal_eval(copts.right) if s.startswith("-D")]
+    modes = [s for s in defines if s not in settings]
+    assert sorted(modes) == sorted({"CN_TILE_SCALAR_TOP", *extensions}), name
+    deps = [d for d in ast.literal_eval(lib["deps"]) if d.startswith("//nexus:")]
+    assert deps == [f"//nexus:coral_tile_scalar_top_{model}"], name
+    so = binaries[f"libcn_cosim_{variant}.so"]
+    assert ast.literal_eval(so["linkshared"]) is True
+    assert ast.literal_eval(so["deps"]) == [f":{name}"]
   for banned in ("-DCN_ABI_TRANSPORT_PEER", "-DCN_CTRL_ENDPOINT_UNIT", "CN_TARGET_REAL"):
     assert banned not in text, f"forbidden macro in cabi BUILD: {banned}"
   # real variants depend on the full top model, never on the stub
@@ -148,24 +189,30 @@ def test_cabi_variant_macro_exclusivity() -> None:
 
 def test_nexus_variant_flags() -> None:
   text = _nexus_build()
-  c1 = re.search(r'name = "coral_tile_scalar_top_c1".*?(?=\n# |\nverilog_library|\Z)', text, re.S)
-  c2 = re.search(r'name = "coral_tile_scalar_top_c2".*?(?=\n# |\nverilog_library|\Z)', text, re.S)
-  assert c1 and c2, "both variant verilator_cc_library targets must exist"
-  c1t, c2t = c1.group(0), c2.group(0)
-  assert '"+define+NEXUS_CORE_C1"' in c1t, "c1 must define NEXUS_CORE_C1"
-  assert '"-GCONTEXT_COUNT=1"' in c1t
-  assert "NEXUS_CORE_C1" not in c2t, "c2 must NOT define NEXUS_CORE_C1 (else-branch wrapper)"
-  assert '"-GCONTEXT_COUNT=2"' in c2t
-  for t in (c1t, c2t):
-    assert "systemc = False" in t
-    assert "trace = False" in t
-    assert '"-fPIC"' in t
-    assert '"-Inexus/protocol"' in t, "cn_offsets.svh include dir required"
-    assert "--pins-bv" not in t, "pins-bv would break scalar pin access in cn_abi.cc"
-  # the two core variants never share one verilog library
-  assert "nexus_scalar_core_c1_verilog" in text and "nexus_scalar_core_c2_verilog" in text
-  wrap_lines = [ln for ln in text.splitlines() if "nexus_core_wrap" in ln and ln.strip().startswith('"')]
-  assert len(wrap_lines) == 2, "exactly the two committed generated wrappers are inputs"
+  tops, modules = _rules(text, "verilator_cc_library"), _rules(text, "verilog_library")
+  # Follow each model's own module edge. No wrapper or core emission from another ABI
+  # may appear alongside its own, including the generated (not checked-in) N1 wrapper.
+  variants = {
+    "c1": ("top/generated/nexus_core_wrap_c1.sv", "c1", 1),
+    "c2": ("top/generated/nexus_core_wrap_c2.sv", "c2", 2),
+    "vme_c2": ("top/generated/nexus_core_wrap_c2_vme.sv", "c2_native", 2),
+    "cu_exec_n1": (":nexus_core_wrap_cu_exec_n1_gen", "cu_exec_n1", 2),
+  }
+  assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
+  for variant, (wrapper, core, contexts) in variants.items():
+    model = tops[f"coral_tile_scalar_top_{variant}"]
+    module = modules[ast.literal_eval(model["module"]).removeprefix(":")]
+    assert set(ast.literal_eval(module["srcs"])) == {wrapper, "top/coral_tile_scalar_top.sv"}, variant
+    taps = [d for d in ast.literal_eval(module["deps"]) if d.endswith("_verilog_store_tap")]
+    assert taps == [f":nexus_scalar_core_{core}_verilog_store_tap"], variant
+    flags = ast.literal_eval(model["vopts"])
+    assert [s for s in flags if s.startswith("-GCONTEXT_COUNT=")] == [f"-GCONTEXT_COUNT={contexts}"]
+    assert ("+define+NEXUS_CORE_C1" in flags) == (contexts == 1)
+    assert ("+define+CN_VME_NATIVE" in flags) == (variant in ("vme_c2", "cu_exec_n1"))
+    assert ("+define+CN_CU_EXEC_N1" in flags) == (variant == "cu_exec_n1")
+    assert ast.literal_eval(model["systemc"]) is False and ast.literal_eval(model["trace"]) is False
+    assert "-fPIC" in ast.literal_eval(model["copts"])
+    assert "-Inexus/protocol" in flags and "--pins-bv" not in flags
 
 
 def test_nexus_rtl_closure_files_listed() -> None:

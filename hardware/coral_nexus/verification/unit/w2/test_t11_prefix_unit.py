@@ -7,6 +7,7 @@ patch and the pristine Decode.scala of the sources lock. Every test then breaks 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -166,9 +167,14 @@ def receipt(tmp_path: Path, production_decode: bytes) -> Path:
     f"{unit._sha256_file(patch)}  /mutants/{unit.MUTANT_NAME}.patch\n"
   )
   (out / "sources/Decode.before.scala").write_bytes(decode.read_bytes())
-  subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=tree, check=True)
+  # cn unit places this scratch tree under the live checkout. Match the real runner:
+  # git must not discover the outer repository and silently skip subdirectory paths.
+  patch_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tree.parent.resolve())}
+  subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=tree, env=patch_env, check=True)
   (out / "sources/Decode.after.scala").write_bytes(decode.read_bytes())
-  subprocess.run(["git", "apply", "-R", "--whitespace=nowarn", str(patch)], cwd=tree, check=True)
+  subprocess.run(
+    ["git", "apply", "-R", "--whitespace=nowarn", str(patch)], cwd=tree, env=patch_env, check=True
+  )
   (out / "sources/Decode.restored.scala").write_bytes(decode.read_bytes())
   (out / "inside.sh").write_text(unit._inside_script(), encoding="utf-8")
   (out / "materialize.log").write_text("materialized synthetic tree\n")

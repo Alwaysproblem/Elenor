@@ -55,8 +55,15 @@ package c032_mfe_pkg;
   // descriptor carrying exactly this owner, a second Context may hold its
   // own independently permitted entry for the same read-only view, and only
   // the matched, already-drained local retire of this owner releases it.
+  // N1 accepts a 32-bit offset to the last byte, so the exclusive extent can be 2^32.
+`ifdef CN_CU_EXEC_N1
+  typedef logic [32:0] mfe_extent_t;
+`else
+  typedef logic [31:0] mfe_extent_t;
+`endif
   typedef struct packed {
-    logic [31:0] id, generation, size;
+    logic [31:0] id, generation;
+    mfe_extent_t size;
     logic [31:0] ctx_slot, ctx_generation, arena_generation;
     logic readable, writable;
   } mfe_binding_t;

@@ -61,6 +61,21 @@
 #if defined(CN_CU_NATIVE)
 #include "cn_cu_table.h"
 #endif
+#if defined(CN_CU_EXEC_N1)
+// The dedicated N1 execution provider: the signed shadow-table store, the
+// generated sealed identity table and the wire bind decoder. The four public
+// bp_cu_exec_*_v1 symbols are defined in cu_exec_n1_provider.inc, included
+// after the probe and before extern "C".
+#if !defined(CN_VME_NATIVE) || !defined(CN_CU_NATIVE)
+#error \
+    "CN_CU_EXEC_N1 requires CN_VME_NATIVE (carriers) and CN_CU_NATIVE (v1 receiver guards)"
+#endif
+#include <new>
+#include "cn_cu_exec_n1_table.h"
+#include "cn_messages.h"
+#include "cu_exec_bind_check.h"
+#include "cu_exec_n1_store.h"
+#endif
 #include "cn_vme.h"
 #if (defined(CN_TILE_SCALAR_TOP) + defined(CN_ABI_TRANSPORT_PEER) + \
      defined(CN_CTRL_ENDPOINT_UNIT)) > 1
@@ -489,6 +504,18 @@ struct CnSim {
   uint32_t cu_reject_count = 0;
   uint32_t cu_last_reject = CN_CU_REJ_NONE;
   bool cu_transport_only = false;
+#if defined(CN_CU_EXEC_N1)
+  // ---- CN_CU_EXEC_N1 extension state (dedicated exec sessions only) ----
+  // exec_session is set ONLY by bp_cu_exec_bind_v1's dedicated construction,
+  // before the handle escapes; no session ever transitions in either
+  // direction. The shadow tables hold the deep-copied A/B streams.
+  bool exec_session = false;
+  cu_exec_n1::ShadowTables exec_tables{};
+  uint32_t exec_v2_index[2] = {};  // geometry slot -> counted v2 setup index
+  uint32_t exec_table_stream = 2;  // locked stream; 2 = none
+  uint32_t exec_table_cursor[2] = {};
+  uint64_t exec_table_words_fired = 0;
+#endif
 #endif
   VerilatedContext* ctx = nullptr;
   CnModel* top = nullptr;
@@ -602,6 +629,15 @@ uint32_t serialized_collect_bytes(const CnSim* sim) {
 // The probe implementation shares this translation unit's anonymous
 // namespace by textual inclusion; it reads only real observed model state.
 #include "cn041_probe.inc"
+#endif
+#if defined(CN_CU_EXEC_N1)
+// The dedicated N1 execution provider: the four public bp_cu_exec_*_v1
+// symbols plus their session discipline.
+extern "C" {
+static uint32_t cu_ld32(const uint8_t* p);
+static int stage_drive_batch(CnSim* sim, const CnIoVec* vec);
+}
+#include "cu_exec_n1_provider.inc"
 #endif
 
 extern "C" {
@@ -779,7 +815,10 @@ int bp_layout(struct CnSim* sim, struct CnSlotLayout* slabs, uint32_t count) {
 static uint32_t cu_ld32(const uint8_t* p);  // defined in the CU section
 #endif
 
-int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
+// The v2 P0 staging path, shared verbatim by bp_drive and the exec-qualified
+// bp_cu_exec_drive_v1 (which only adds a zero-side-effect pre-scan): freeze
+// per-slot inputs into the preallocated channel buffers without eval().
+static int stage_drive_batch(CnSim* sim, const struct CnIoVec* vec) {
   if (sim == nullptr || vec == nullptr) return CN_ERR_ARGS;
   if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
   if (vec->slot_count > 0 && vec->slots == nullptr) return CN_ERR_ARGS;
@@ -858,10 +897,18 @@ int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
       }
     }
   }
-
   sim->drive_frozen = true;
   sim->drives += 1;
   return CN_OK;
+}
+
+int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
+#if defined(CN_CU_EXEC_N1)
+  // Bare v2 P0 refuses an exec handle: normal launches in an exec session go
+  // through the exec-qualified bp_cu_exec_drive_v1 only.
+  if (sim != nullptr && sim->exec_session) return CN_ERR_STATE;
+#endif
+  return stage_drive_batch(sim, vec);
 }
 
 int bp_tick(struct CnSim* sim) {
@@ -880,6 +927,15 @@ int bp_tick(struct CnSim* sim) {
   constexpr uint32_t kResultLanes = sizeof(top->task_flags_program_id_o) /
                                     sizeof(top->task_flags_program_id_o[0]);
   static_assert(kResultLanes <= CN_VME_MAX_RESULT_LANES);
+#if defined(CN_CU_EXEC_N1)
+  const bool collect_task_flags = sim->vme_attached || sim->exec_session;
+#else
+  const bool collect_task_flags = sim->vme_attached;
+#endif
+#if defined(CN_CU_EXEC_N1)
+  uint32_t exec_table_slot = 0;
+  bool exec_table_valid = false;
+#endif
 #endif
 #if CN_HAS_NATIVE_PINS
   const bool setup_incomplete = sim->setup_cursor < sim->cfg.setup_count;
@@ -982,6 +1038,45 @@ int bp_tick(struct CnSim* sim) {
     clear_vme_range_pins(top);
   }
 #endif
+#if defined(CN_CU_EXEC_N1)
+  // cu_exec_session_i is stable from construction, before the first setup
+  // beat; a legacy session in this library holds it deasserted. The A/B
+  // table stream offers at most one word per tick and only after that slot's
+  // counted setup beat (cu_exec_tables counts a slot from its setup fire).
+  top->cu_exec_session_i = sim->exec_session ? 1 : 0;
+  if (sim->exec_session && sim->exec_tables.attached()) {
+    if (sim->exec_table_stream < 2 &&
+        sim->exec_table_cursor[sim->exec_table_stream] >=
+            sim->exec_tables.table_words(sim->exec_table_stream)) {
+      sim->exec_table_stream = 2;
+    }
+    if (sim->exec_table_stream == 2) {
+      for (unsigned s = 0; s < 2; ++s) {
+        if (sim->exec_tables.table_words(s) == 0) continue;  // no table bound
+        if (sim->exec_table_cursor[s] >= sim->exec_tables.table_words(s)) {
+          continue;  // fully streamed
+        }
+        if (sim->exec_v2_index[s] >= sim->setup_cursor) continue;
+        sim->exec_table_stream = s;
+        break;
+      }
+    }
+    if (sim->exec_table_stream < 2) {
+      exec_table_slot = sim->exec_table_stream;
+      exec_table_valid = true;
+      top->cu_table_valid_i = 1;
+      top->cu_table_slot_i = exec_table_slot;
+      top->cu_table_index_i = sim->exec_table_cursor[exec_table_slot];
+      top->cu_table_count_i = sim->exec_tables.table_words(exec_table_slot);
+      top->cu_table_word_i64 = cu_exec_table_word(
+          sim, exec_table_slot, sim->exec_table_cursor[exec_table_slot]);
+    } else {
+      cu_exec_clear_table_pins(top);
+    }
+  } else {
+    cu_exec_clear_table_pins(top);
+  }
+#endif
   top->eval();
 
   bool p1_g2t_acc[kChannelCount]{};
@@ -1010,6 +1105,10 @@ int bp_tick(struct CnSim* sim) {
   const bool p1_policy_fire =
       vme_policy_valid && (top->policy_load_ready_o != 0u);
   const bool p1_range_fire = vme_range_valid && (top->range_load_ready_o != 0u);
+#if defined(CN_CU_EXEC_N1)
+  const bool p1_exec_table_fire =
+      exec_table_valid && (top->cu_table_ready_o != 0u);
+#endif
 #endif
 
   // First pass: count the P1-accepted records so a ring that cannot hold the
@@ -1057,7 +1156,7 @@ int bp_tick(struct CnSim* sim) {
 #if defined(CN_VME_NATIVE)
   // Any subset of the native Contexts may close on this edge. Refuse before
   // clocking unless their whole set of post-edge records will fit.
-  if (sim->vme_attached) n_records += kResultLanes;
+  if (collect_task_flags) n_records += kResultLanes;
 #endif
   if (sim->ring_count + n_records > kMaxCollectRecords) {
     // REFUSED before the edge: drive inputs stay frozen, the model is
@@ -1177,6 +1276,17 @@ int bp_tick(struct CnSim* sim) {
       sim->vme_range_stream = CN_MAX_SETUPS;  // release the lock only here
     }
   }
+#if defined(CN_CU_EXEC_N1)
+  // The table cursor advances only on the DUT's own P1 valid&&ready fire.
+  if (p1_exec_table_fire) {
+    sim->exec_table_cursor[exec_table_slot] += 1u;
+    sim->exec_table_words_fired += 1u;
+    if (sim->exec_table_cursor[exec_table_slot] >=
+        sim->exec_tables.table_words(exec_table_slot)) {
+      sim->exec_table_stream = 2;  // release the lock only here
+    }
+  }
+#endif
   // Activation is the DUT's own per-program-slot bit, never a host count: a
   // truncated policy/range stream never reaches the RTL commit, so these stay
   // 0 even after every supplied beat was handshaken.
@@ -1196,7 +1306,7 @@ int bp_tick(struct CnSim* sim) {
   // Completion strobes are created by THIS rising edge; a level held in the
   // flags window is not a second event. No host-side identity deduplication.
   const uint32_t result_mask = top->task_flags_valid_o;
-  if (sim->vme_attached) {
+  if (collect_task_flags) {
     for (uint32_t lane = 0; lane < kResultLanes; ++lane) {
       if (!(result_mask & (1u << lane))) continue;
       const uint64_t edge = static_cast<uint64_t>(top->posedge_count);
@@ -1368,6 +1478,9 @@ int bp_vme_attach(struct CnSim* sim, const struct CnVmeSetup* setups,
   if (count > 0u && setups == nullptr) return CN_ERR_ARGS;
   if (count > CN_MAX_SETUPS) return CN_ERR_ARGS;
   if (sim->ticks != 0u || sim->posedges != 0u) return CN_ERR_STATE;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_STATE;  // carriers refuse exec handles
+#endif
 #if !defined(CN_VME_NATIVE)
   (void)setups;
   (void)count;
@@ -1658,6 +1771,9 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
                        const struct CnCuTrustedCommit* commits,
                        uint32_t count) {
   if (sim == nullptr) return CN_ERR_ARGS;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_ARGS;  // v1 mutator on an exec handle
+#endif
 #if !defined(CN_CU_NATIVE)
   (void)expected_abi_version;
   (void)commit_struct_bytes;
@@ -1762,6 +1878,9 @@ int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
                  uint32_t envelope_struct_bytes,
                  const struct CnCuEnvelope* envelopes, uint32_t count) {
   if (sim == nullptr) return CN_ERR_ARGS;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_ARGS;  // v1 mutator on an exec handle
+#endif
 #if !defined(CN_CU_NATIVE)
   (void)expected_abi_version;
   (void)envelope_struct_bytes;
@@ -1982,6 +2101,9 @@ int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version) {
   return CN_ERR_ABI;  // capability 0: no CU guard in this build
 #else
   if (expected_abi_version != CN_CU_ABI_VERSION) return CN_ERR_ABI;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_STATE;  // exec sessions never arm this
+#endif
   // A drive can stage a launch before the first edge. Never arm over such an
   // offer, including a valid CTRL slot left by a partially rejected v2 batch.
   if (sim->ticks || sim->posedges || sim->drives || sim->g2t[0].valid)

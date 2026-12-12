@@ -23,9 +23,14 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "protocol/cn_layout.json",
+    "protocol/cn_messages.h",
     "protocol/cn_protocol_v1.yaml",
     "protocol/cu_setup_v1.json",
+    "protocol/cu_exec_n1_candidate.json",
+    "protocol/CU_PROTOCOL_FREEZE.v2.json",
+    "protocol/cu_c2_n1.yaml",
     "top/gen_core_store_tap.py",
+    "top/gen_core_wrap.py",
 ])
 
 # ---------------------------------------------------------------------------
@@ -264,6 +269,106 @@ verilator_cc_library(
         "-Ihdl/verilog/rvv/inc",
         "+define+NEXUS_CORE_C2",
         "+define+CN_VME_NATIVE",
+        "+define+VLEN_128",
+        "+define+TB_SUPPORT",
+        "+define+ZVE32F_ON",
+        "+define+ZVFBFWMA_ON",
+        "+define+ZVT_ON",
+        "+define+ZVTBF16FMM_ON",
+        "+define+DISPATCH3",
+        "+define+CN_CONTEXT_COUNT=2",
+        "-GCONTEXT_COUNT=2",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# CN_CU_EXEC_N1 (T004): the dedicated N=1 execution Tile. Same frozen top file
+# as vme_c2; +define+CN_CU_EXEC_N1 adds the exec session pin, the cu_table
+# word channel, the cu_hw_*_o32 shape readback and the cu_final W1 key export,
+# fed by the cu_exec RTL below and the cu_exec_n1 core emission.
+# ---------------------------------------------------------------------------
+_NEXUS_CU_EXEC_RTL_MODULES = [
+    "top/cu_entry_class_gate.sv",
+    "top/cu_move_ledger.sv",
+    "top/helper_mfe_order.sv",
+    "top/cu_exec_tables.sv",
+    "top/cu_tile_issue.sv",
+    "scalar/cu_move_span.sv",
+    "scalar/cu_move_submit.sv",
+]
+
+verilog_library(
+    name = "nexus_cu_exec_rtl",
+    srcs = _NEXUS_CU_EXEC_RTL_MODULES,
+    hdrs = _NEXUS_RTL_HDRS + [
+        "top/cu_exec_integration.svh",
+        "scalar/cu_exec_carriers.svh",
+    ],
+    deps = [":nexus_tile_shared_rtl"],
+)
+
+genrule(
+    name = "nexus_scalar_core_cu_exec_n1_store_tap",
+    srcs = ["//hdl/chisel/src/coralnpu:cu_exec_n1/NexusScalarCoreC2.sv"],
+    outs = ["core_store_tap_cu_exec_n1/NexusScalarCoreC2.sv"],
+    cmd = ("python3 $(location top/gen_core_store_tap.py) --module NexusScalarCoreC2 " +
+           "$(location //hdl/chisel/src/coralnpu:cu_exec_n1/NexusScalarCoreC2.sv) $@"),
+    tools = ["top/gen_core_store_tap.py"],
+)
+
+verilog_library(
+    name = "nexus_scalar_core_cu_exec_n1_verilog_store_tap",
+    srcs = [":nexus_scalar_core_cu_exec_n1_store_tap"],
+)
+
+# The cu_exec_n1 wrapper is GENERATED from the real store-tap emission (same
+# recipe as the checked-in c1/c2 wrappers; never a renamed legacy wrapper and
+# never a pre-baked overlay copy, so materialize cannot chicken-and-egg).
+genrule(
+    name = "nexus_core_wrap_cu_exec_n1_gen",
+    srcs = [":nexus_scalar_core_cu_exec_n1_store_tap"],
+    outs = ["generated/nexus_core_wrap_cu_exec_n1.sv"],
+    cmd = ("python3 $(location top/gen_core_wrap.py) --core-sv " +
+           "$(location :nexus_scalar_core_cu_exec_n1_store_tap) " +
+           "--variant c2 --flavor cu_exec_n1 --out $@"),
+    tools = ["top/gen_core_wrap.py"],
+)
+
+verilog_library(
+    name = "nexus_tile_cu_exec_n1_verilog",
+    srcs = [
+        ":nexus_core_wrap_cu_exec_n1_gen",
+        "top/coral_tile_scalar_top.sv",
+    ],
+    hdrs = [
+        "//hdl/verilog/rvv/inc:rvv_backend.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_define.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_opcode.svh",
+    ],
+    deps = [
+        ":nexus_cu_exec_rtl",
+        ":nexus_vme_rtl",
+        ":nexus_scalar_core_cu_exec_n1_verilog_store_tap",
+    ],
+)
+
+verilator_cc_library(
+    name = "coral_tile_scalar_top_cu_exec_n1",
+    module = ":nexus_tile_cu_exec_n1_verilog",
+    module_top = "coral_tile_scalar_top",
+    systemc = False,
+    trace = False,
+    copts = ["-fPIC"],
+    vopts = [
+        "--assert",
+        "-Wno-fatal",
+        "-Inexus/protocol",
+        "-Inexus/top",
+        "-Inexus/scalar",
+        "-Ihdl/verilog/rvv/inc",
+        "+define+NEXUS_CORE_C2",
+        "+define+CN_VME_NATIVE",
+        "+define+CN_CU_EXEC_N1",
         "+define+VLEN_128",
         "+define+TB_SUPPORT",
         "+define+ZVE32F_ON",

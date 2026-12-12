@@ -237,6 +237,12 @@ module tile_ctrl_endpoint
   output logic [CONTEXT_COUNT-1:0] ctx_accepted_o,
   output logic [CONTEXT_COUNT-1:0] ctx_executable_o,
   output logic [CONTEXT_COUNT-1:0] ctx_cancelled_o,
+`ifdef CN_CU_EXEC_N1
+  input logic cu_exec_session_i,
+  // Native P0 reads the real pre-FINAL ticket, never infers authorization from an enqueued BIND.
+  output logic [CONTEXT_COUNT-1:0] cu_final_valid_o,
+  output logic [CONTEXT_COUNT*7*64-1:0] cu_final_key_o,
+`endif
   output owner_t [CONTEXT_COUNT-1:0] ctx_owner_o,
 
   // ---- physical retirement fact (C041): the matched local RETIRE ----
@@ -284,7 +290,11 @@ module tile_ctrl_endpoint
             BIND_HASH_W == CN_OFF_TASK_BIND_PROGRAM_EPOCH - CN_OFF_TASK_BIND_PACKAGE_HASH)
       else $fatal(1, "C040A_ASSERT endpoint TASK_BIND geometry left the generated layout");
     assert (TICKET_ENTRIES >= CONTEXT_COUNT && TICKET_ENTRIES <= 64 &&
+`ifdef CN_CU_EXEC_N1
+            DESC_SLOTS >= 1 && DESC_SLOTS <= 32)
+`else
             DESC_SLOTS >= 1 && DESC_SLOTS <= SLOTS)
+`endif
       else $fatal(1, "C040A_ASSERT endpoint table bounds");
   end
 
@@ -988,6 +998,13 @@ module tile_ctrl_endpoint
                  (v_dir <= 64'd1) && (v_rd <= 64'd1) && (v_wr <= 64'd1) &&
                  ((v_dir == 64'd1) ? (v_rd == 64'd1) : (v_wr == 64'd1)) &&
                  extent_fits(v_bytes, v_foff, tk_reserved[t]) && extent_fits(v_bytes, v_boff, v_bbytes);
+`ifdef CN_CU_EXEC_N1
+            if (cu_exec_session_i) begin
+              ok = ok && v_bbytes <= (64'd1 << 32) && tk_reserved[t] <= 64'hffff_ffff &&
+                   stage_word(CN_OFF_TASK_BIND_DESC_BINDING_ID) <= 64'hffff_ffff &&
+                   stage_word(CN_OFF_TASK_BIND_DESC_BINDING_GENERATION) <= 64'hffff_ffff;
+            end
+`endif
             if (ok) begin
               dsp_desc_wr = 1'b1;
               dsp_desc_idx = ld_count[dsp_slot][DESC_AW-1:0];
@@ -1479,6 +1496,14 @@ module tile_ctrl_endpoint
     lg_rec_slot = (lc_op == L_PREPARE) ? (SLOT_AW + 1)'(lc_rec_idx) : '0;
     lg_rec_arena_offset = (lc_op == L_PREPARE) ? ADDR_AW'(ld_rec[tk_slot[t]][k].frame_offset) : '0;
     lg_rec_logical = (lc_op == L_PREPARE) ? ADDR_AW'(ld_rec[tk_slot[t]][k].bytes) : '0;
+`ifdef CN_CU_EXEC_N1
+    // CU records are transfer capabilities, not physical Frame slots. W1 reserves the whole
+    // private Frame once; the verified program table and the live binding bound every move.
+    if(cu_exec_session_i && lc_op==L_PREPARE) begin
+      lg_cmd_layout_count=64'd1;lc_rec_count=1;lg_rec_slot='0;lg_rec_arena_offset='0;
+      lg_rec_logical=ADDR_AW'(tk_reserved[t]);
+    end
+`endif
   end
 
   // ------------------------------------------------------------------
@@ -1488,6 +1513,16 @@ module tile_ctrl_endpoint
     int t;
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
       t = ticket_in_slot(c);
+`ifdef CN_CU_EXEC_N1
+      cu_final_valid_o[c] = 1'b0;
+      cu_final_key_o[c*448+:448] = '0;
+      if (t >= 0) begin
+        cu_final_valid_o[c] = tk_state[t]==T_BOUND && ld_closed[c] && !ld_bind_err[c] && !tk_rollback_req[t];
+        cu_final_key_o[c*448+:448] = {tk_gen[t],tk_hold_txn[t],ticket_owner(t).task_key.context_handle,
+          ticket_owner(t).task_key.task_id,ticket_owner(t).task_key.dispatch_ordinal,
+          ticket_owner(t).task_key.root_launch_generation,ticket_owner(t).task_key.launch_generation};
+      end
+`endif
       if (t >= 0) begin
         ctx_final_committed_o[c] = (tk_state[t] == T_AUTHORIZED || tk_state[t] == T_RUNNING ||
                                     tk_state[t] == T_RECLAIMING);

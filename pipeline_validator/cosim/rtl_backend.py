@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import abi as cn_abi, wire
+from .cu_exec_abi import bind_exec_session, verify_exec_receipt
 from .tile_port import (
   MEM_OP_WRITE,
   MEMORY_BLOB_MAX_BYTES,
@@ -55,6 +56,7 @@ from .tile_port import (
 )
 
 if TYPE_CHECKING:
+  from .cu_exec_projection import CuExecProjection
   from .program_service import TrustedVmeProgramSetup
 
 # Beats on the wire carry exactly the message bytes: the only padding ever allowed is inside
@@ -297,6 +299,7 @@ class RtlTileBackend:
     channel_capacities: Mapping[str, int] | None = None,
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
     vme_setups: Sequence[TrustedVmeProgramSetup] = (),
+    exec_projections: Sequence[CuExecProjection] = (),
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
     gate_notify_consumer: bool = True,
     g2t_not_before: Callable[[BoundaryMessage], int] | None = None,
@@ -309,6 +312,12 @@ class RtlTileBackend:
     self._stub_flags = stub_flags
     self._incomplete_out_dir = incomplete_out_dir
     self._vme_setups = tuple(vme_setups)
+    self._exec_projections = tuple(exec_projections)
+    self._exec_bound = False
+    if self._exec_projections:
+      if is_unit_stub or setups or vme_setups or tile_id != 0:
+        raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "a dedicated oneTile session is required")
+      verify_exec_receipt(library)
     if self._vme_setups and setups:
       raise cn_abi.CnAbiError(
         "VME_SETUP_CONFLICT",
@@ -346,13 +355,16 @@ class RtlTileBackend:
     self.abi = cn_abi.load(library)
     self._vme_enabled = bool(self._vme_setups)
     self._vme_results: deque[cn_abi.VmeTaskResult] = deque()
-    self._vme_by_identity: dict[tuple[int, int, int, int], TrustedVmeProgramSetup] = {}
+    self._result_hashes = {
+      (i.program_id, i.program_version, i.program_epoch, i.slot_address): i.package_hash
+      for p in self._exec_projections
+      for i in (p.identity,)
+    }
     if self._vme_enabled:
       # Negotiate before allocating a session: a v2-only library must fail closed here.
       self.abi.vme_abi_info()
 
-    cfg = self._make_cfg()
-    self.abi.begin(cfg, self._setups)
+    self._begin()
     if self._vme_enabled:
       try:
         self._attach_vme()
@@ -521,7 +533,7 @@ class RtlTileBackend:
     Raises VME_EXTENSION_UNAVAILABLE when this session was not opened with `vme_setups`; a
     v2-only backend never fabricates a ledger value.
     """
-    if not self._vme_enabled:
+    if not (self._vme_enabled or self._exec_bound):
       raise cn_abi.CnAbiError(
         "VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups"
       )
@@ -546,8 +558,8 @@ class RtlTileBackend:
       except (TypeError, ValueError) as exc:
         raise cn_abi.CnAbiError("VME_RANGE_INVALID", str(exc)) from exc
     self.abi.vme_attach(carriers)
-    self._vme_by_identity = {
-      (s.program_id, s.version, s.program_epoch, s.slot_address): s for s in self._vme_setups
+    self._result_hashes = {
+      (s.program_id, s.version, s.program_epoch, s.slot_address): s.package_hash for s in self._vme_setups
     }
     self._vme_results.clear()
 
@@ -590,7 +602,8 @@ class RtlTileBackend:
         if ch in self._t2g_ready_override:
           drive_items.append((int(spec["slot_id"]), bytes([self._t2g_ready_override[ch]])))
 
-    drc = self.abi.drive(drive_items)
+    drive = self.abi.exec_drive if self._exec_bound else self.abi.drive
+    drc = drive(drive_items)
     if drc != cn_abi.CN_OK:
       raise cn_abi.CnAbiError("DRIVE_ERROR", f"rc={drc}")
 
@@ -613,7 +626,7 @@ class RtlTileBackend:
         if data and self._ch_by_slot[sid][1] == "G2T"
       )
       # bp_tick keeps PROGRAM input off the DUT pins until the trusted setup table is complete.
-      program_gated = self._obs_setup_committed < len(self._setups)
+      program_gated = self._obs_setup_committed < (len(self._exec_projections) or len(self._setups))
 
     st = self.abi.status()
     if int(st.posedge_count) != self._last_posedge + 1:
@@ -647,12 +660,12 @@ class RtlTileBackend:
         self._retirements.append(cn_abi.NativeRetirement.parse(rec))
         continue
       if rec.kind == cn_abi.CN_REC_VME_RESULT:
-        if not self._vme_enabled:
+        if not (self._vme_enabled or self._exec_bound):
           raise cn_abi.CnAbiError(
             "VME_EXTENSION_UNAVAILABLE", "a v2-only session produced a VME result record"
           )
         result = cn_abi.VmeTaskResult.from_record(rec)
-        setup = self._vme_by_identity.get(
+        digest = self._result_hashes.get(
           (
             result.program_id,
             result.program_version,
@@ -660,13 +673,13 @@ class RtlTileBackend:
             result.slot_address,
           )
         )
-        if setup is None:
+        if digest is None:
           raise cn_abi.CnAbiError(
             "VME_RESULT_IDENTITY_MISMATCH",
             f"no attached setup for ids=({result.program_id},{result.program_version},"
             f"{result.program_epoch},{result.slot_address:#x})",
           )
-        self._vme_results.append(replace(result, package_hash=setup.package_hash))
+        self._vme_results.append(replace(result, package_hash=digest))
         continue
       ch, d, ch_idx, dir_idx = self._ch_by_slot[rec.slot_id]
       if rec.kind == cn_abi.CN_REC_G2T_ACCEPT:
@@ -893,10 +906,22 @@ class RtlTileBackend:
   def request_cancel(self, cycle: int) -> None:
     _ = cycle
 
+  @property
+  def bound_exec_projections(self) -> tuple[CuExecProjection, ...]:
+    return self._exec_projections if self._exec_bound else ()
+
+  def _begin(self) -> None:
+    if self._exec_projections:
+      bind_exec_session(self.abi, self._exec_projections, cfg=self._make_cfg())
+      self._exec_bound = True
+      self._vme_results.clear()
+    else:
+      self.abi.begin(self._make_cfg(), self._setups)
+
   def reset(self) -> None:
-    self.abi.destroy()
+    self.close()
     self.abi = cn_abi.load(self.abi.path)
-    self.abi.begin(self._make_cfg(), self._setups)
+    self._begin()
     if self._vme_enabled:
       try:
         self._attach_vme()
@@ -927,6 +952,7 @@ class RtlTileBackend:
     self.fatal_incomplete = None
 
   def close(self) -> None:
+    self._exec_bound = False
     self.abi.destroy()
 
   def credit_invariant_holds(self) -> bool:

@@ -223,7 +223,8 @@ module mfe_top
 
   // ---- binding table: one owner-keyed entry per (owner, id, generation) ----
   logic [BINDINGS-1:0] bind_live_gated;
-  logic [31:0] bind_id [BINDINGS], bind_gen [BINDINGS], bind_size [BINDINGS];
+  logic [31:0] bind_id [BINDINGS], bind_gen [BINDINGS];
+  mfe_extent_t bind_size [BINDINGS];
   logic [31:0] bind_ctx [BINDINGS], bind_cgen [BINDINGS], bind_arena [BINDINGS];
   logic bind_r [BINDINGS], bind_w [BINDINGS];
   logic [63:0] bind_released, bind_refused;

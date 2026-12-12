@@ -1,0 +1,151 @@
+"""T004 CU leaf evidence. No production core, policy install, LSU or MFE integration claim."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+H = HERE.parents[2]
+sys.path.insert(0, str(H / "scripts/lib"))
+sys.path.insert(0, str(H / "protocol"))
+sys.path.insert(0, str(HERE.parent / "w4"))
+
+import cu_freeze  # noqa: E402
+from cu_targets import validate  # noqa: E402
+from w4_rtl_harness import Bench, Slice, check_verdicts, run_slice  # noqa: E402
+
+
+def _n1():
+  path = Path(os.environ.get("CN_UNIT_CONFIG") or H / "configs/cu_c2_n1.yaml")
+  cfg = yaml.safe_load(path.read_bytes())
+  assert cfg["name"] == "cu_c2_n1" and path.read_bytes() == (H / "configs/cu_c2_n1.yaml").read_bytes()
+  validate(cfg)
+  cu_freeze.run("check")
+  return cfg, cfg["capabilities"]["context_count"]
+
+
+def test_entry_class_truth_table(tmp_path_factory):
+  b = Bench("tb_cu_entry_class", ("cu_entry_class_gate.sv", "tb/tb_cu_entry_class.sv"))
+  spec = Slice(
+    "t004-entry",
+    [b],
+    ("entry-*.patch",),
+    b,
+    min_mutants=3,
+    rtl_dir=H / "rtl/top",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=("CU_ENTRY_ASSERT",),
+    host_sources=(Path(__file__), H / "configs/cu_c2_n1.yaml", cu_freeze.SEAL),
+  )
+  ev = run_slice(spec, tmp_path_factory)
+  check_verdicts(ev, pass_marker="T004_PASS")
+  log = (ev["path"] / "green-tb_cu_entry_class.log").read_text()
+  assert len(re.findall(r"^T004_PASS tb_cu_entry_class checks=256 cu=2 legacy=16$", log, re.M)) == 1, log
+
+
+def test_static_dynamic_bounds_and_side_effect_before_credit(tmp_path_factory):
+  top = "tb_cu_dynamic_range"
+  b = Bench(top, ("cu_move_span.sv", "cu_move_submit.sv", f"tb/{top}.sv"))
+  spec = Slice(
+    "t004-range",
+    [b],
+    ("range-*.patch",),
+    b,
+    min_mutants=4,
+    rtl_dir=H / "rtl/scalar",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=("CU_RANGE_ASSERT",),
+    host_sources=(Path(__file__), cu_freeze.SEAL),
+  )
+  ev = run_slice(spec, tmp_path_factory)
+  check_verdicts(ev, pass_marker="T004_PASS")
+  log = (ev["path"] / f"green-{top}.log").read_text()
+  counts = re.findall(rf"^T004_PASS {top} checks=(\d+) accepted=2$", log, re.M)
+  assert len(counts) == 1 and int(counts[0]) > 0, log
+
+
+def _remaining(name, sources, marker, minimum, tmp_path_factory, *, extra_sources=(), headers=()):
+  top = f"tb_cu_{name}"
+  b = Bench(top, sources, extra_sources=extra_sources)
+  spec = Slice(
+    "t004-" + name,
+    [b],
+    (f"{name}-*.patch",),
+    b,
+    min_mutants=minimum,
+    rtl_dir=H / "rtl",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=(marker,),
+    host_sources=(Path(__file__), cu_freeze.SEAL, *headers),
+  )
+  ev = run_slice(spec, tmp_path_factory)
+  check_verdicts(ev, pass_marker="T004_PASS")
+  text = (ev["path"] / f"green-{top}.log").read_text()
+  counts = re.findall(rf"^T004_PASS {top} checks=(\d+)(?: accepts=\d+)?$", text, re.M)
+  assert len(counts) == 1 and int(counts[0]) > 0, text
+
+
+def test_older_read_write_obligations(tmp_path_factory):
+  _remaining(
+    "helper_order",
+    ("top/helper_mfe_order.sv", "top/tb/tb_cu_helper_order.sv"),
+    "CU_ORDER_ASSERT",
+    4,
+    tmp_path_factory,
+  )
+
+
+def test_move_terminal_incarnation_and_wait_reference(tmp_path_factory):
+  _remaining(
+    "move_ledger",
+    ("w6/c033_event_pkg.sv", "top/cu_move_ledger.sv", "top/tb/tb_cu_move_ledger.sv"),
+    "CU_LEDGER_ASSERT",
+    4,
+    tmp_path_factory,
+  )
+
+
+def test_physical_table_cam_identity_and_revocation(tmp_path_factory):
+  _remaining(
+    "exec_tables",
+    ("top/cu_exec_tables.sv", "top/tb/tb_cu_exec_tables.sv"),
+    "CU_TABLE_ASSERT",
+    2,
+    tmp_path_factory,
+  )
+
+
+def test_stale_generation_cannot_end_drained_live_chain(tmp_path_factory):
+  _remaining(
+    "chain_end",
+    (
+      "memory/c029_params_pkg.sv",
+      "w6/c033_event_pkg.sv",
+      "memory/c032_mfe_pkg.sv",
+      "w1/c040_endpoint_pkg.sv",
+      "scalar/c038_scalar_pkg.sv",
+      "scalar/cu_move_span.sv",
+      "scalar/cu_move_submit.sv",
+      "top/helper_mfe_order.sv",
+      "top/cu_move_ledger.sv",
+      "top/cu_tile_issue.sv",
+      "top/tb/tb_cu_chain_end.sv",
+    ),
+    "CU_END_ASSERT stale END",
+    1,
+    tmp_path_factory,
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "-I/work/coralnpu/nexus/protocol",
+      "-I/work/coralnpu/nexus/scalar",
+    ),
+    headers=tuple(H / "protocol/generated" / name for name in ("cu_exec_carriers.svh", "cn_offsets.svh")),
+  )

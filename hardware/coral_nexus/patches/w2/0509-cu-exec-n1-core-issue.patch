@@ -1,0 +1,191 @@
+diff --git a/hdl/chisel/src/coralnpu/Core.scala b/hdl/chisel/src/coralnpu/Core.scala
+--- a/hdl/chisel/src/coralnpu/Core.scala
++++ b/hdl/chisel/src/coralnpu/Core.scala
+@@ -28,7 +28,8 @@
+   }
+ }
+ 
+-class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncReset {
++class Core(p: Parameters, moduleName: String, cuExecN1: Boolean = false)
++    extends Module with RequireAsyncReset {
+   override val desiredName = moduleName
+   val io                   = IO(new Bundle {
+     val csr          = new CsrInOutIO(p)
+@@ -52,6 +53,10 @@
+     // C040b: native scalar-helper handshake with the Nexus adapter and the Context-local
+     // terminal projections of the retire chain.
+     val nexus = new NexusHelperIO(p)
++    // T004 CU exec N1 (this variant only): CU carrier issue handshake to the tile's
++    // CU issue path and the early in-flight obligation groups (idx = 2*ctx + write).
++    val cuExec  = if (cuExecN1) Some(new NexusCuExecIO(p)) else None
++    val cuEarly = if (cuExecN1) Some(Output(Vec(p.contextCount * 2, new CuEarlyRangeGroup))) else None
+     // C040c: C031 private scalar-memory transport (per-Context request / completion
+     // channels) of the external-LSU variant; absent in the legacy variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
+@@ -71,7 +76,7 @@
+     val debug = Option.when(p.shouldExposeDebugPorts)(new DebugIO(p))
+   })
+ 
+-  val score   = SCore(p)
++  val score   = Module(new SCore(p, cuExecN1))
+   val rvvCore = Option.when(p.enableRvv)(RvvCore(p))
+   if (p.enableRvv) {
+     rvvCore.get.io <> score.io.rvvcore.get
+@@ -92,6 +97,9 @@
+   score.io.dm <> io.dm
+   io.ctx <> score.io.ctx
+   io.nexus <> score.io.nexus
++  // T004 CU exec N1: pure pass-through, exactly like the helper handshake above.
++  io.cuExec.zip(score.io.cuExec).foreach { case (outer, inner) => outer <> inner }
++  io.cuEarly.zip(score.io.cuEarly).foreach { case (outer, inner) => outer := inner }
+   // C040c: the Nexus scalar-memory port exists only in the external-LSU variant (both sides
+   // are derived from the same p.externalScalarLsu, like the debug ports below).
+   io.scalarMemory.zip(score.io.scalarMemory).foreach { case (ioMemory, scoreMemory) =>
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -27,7 +27,7 @@
+   }
+ }
+ 
+-class SCore(p: Parameters) extends Module {
++class SCore(p: Parameters, cuExecN1: Boolean = false) extends Module {
+   val io = IO(new Bundle {
+     val csr          = new CsrInOutIO(p)
+     val halted       = Output(Bool())
+@@ -46,6 +46,11 @@
+ 
+     val ctx   = new CoreContextIO(p)
+     val nexus = new NexusHelperIO(p)
++    // T004 CU exec N1 (this variant only): the CU carrier issue handshake to the tile's
++    // CU issue path, and the early in-flight obligation groups (idx = 2*ctx + write;
++    // core-flat CPU byte addresses — the Frame translation belongs to the consumer).
++    val cuExec  = if (cuExecN1) Some(new NexusCuExecIO(p)) else None
++    val cuEarly = if (cuExecN1) Some(Output(Vec(p.contextCount * 2, new CuEarlyRangeGroup))) else None
+     // C040c: C031 private scalar-memory transport of the external-LSU variant.
+     val scalarMemory = Option.when(p.externalScalarLsu)(new NexusScalarMemoryIO(p))
+     // C048: owner of the vector/tile beat on io.dbus (the legacy engine's
+@@ -84,7 +89,7 @@
+   val fetch = Module(new PerCtxFetchMux(p, C028TargetParams.fetchOutstandingPerContext))
+ 
+   val csr      = Module(new CtxCsr(p))
+-  val dispatch = Module(new DispatchV2(p))
++  val dispatch = Module(new DispatchV2(p, cuExecN1))
+   // C028 scheduler: real head predecode, eligible round-robin over Contexts and the
+   // selected bank's continuous prefix into DispatchV2. Issue identity
+   // (owner_op_seq / OwnerTag per lane) is computed here, for the granted Context.
+@@ -232,6 +237,47 @@
+       "C040b: a younger lane issued through a helper carrier")
+   }
+ 
++  // ---------------------------------------------------------------------------
++  // Give the peer one arbitration opportunity after a rejected CU offer.
++  // CU ready is an acceptance of the PRESENTED head, not a free-running
++  // availability probe. Waiting for it while withholding that head would
++  // deadlock whenever two successive inputs need the same move credit.
++  // Re-presentation is not acceptance: allocation, data movement and ROB
++  // pop still require this instruction's real valid && ready handshake.
++  // Clear on a redirect, trap, cancel or slot reuse.
++  val cuHold = Wire(Vec(p.contextCount, Bool()))
++  val cuStalled = RegInit(VecInit.fill(p.contextCount)(false.B))
++  val cuStallInst = RegInit(VecInit.fill(p.contextCount)(0.U(p.instructionBits.W)))
++  val cuStallPc = RegInit(VecInit.fill(p.contextCount)(0.U(p.fetchAddrBits.W)))
++  if (cuExecN1) {
++    val cuReq = dispatch.io.cuCarrier.get.req
++    for (c <- 0 until p.contextCount) {
++      val selected = activeCtx === c.U
++      val presented = cuReq.valid && selected
++      val cuClear = safeAdvance(c) || cancelVec(c) || rob_io.perCtxTrapRetired(c)
++      cuStalled(c) := presented && !dispatch.io.cuCarrier.get.ready &&
++        !cuClear
++      cuStallInst(c) := Mux(presented, cuReq.bits.inst, cuStallInst(c))
++      cuStallPc(c) := Mux(presented, dispatch.io.inst(0).bits.addr, cuStallPc(c))
++      val headCu = CuExecCarrierDecode(fetch.io.inst(c)(0).bits.inst)
++      cuHold(c) := cuStalled(c) && headCu.legal &&
++        cuStallInst(c) === fetch.io.inst(c)(0).bits.inst &&
++        cuStallPc(c) === fetch.io.inst(c)(0).bits.addr
++      // Lifecycle clears are sampled above, not fed back into scheduler arbitration.
++    }
++    if (p.enableVerification) {
++      val youngerFired = (1 until p.instructionLanes).map(i => dispatch.io.inst(i).fire)
++      assert(!cuReq.valid || dispatch.io.cuCarrier.get.ready || !dispatch.io.inst(0).fire,
++        "T004: a stalled CU carrier consumed its native lane")
++      assert(!dispatch.io.cuCarrier.get.accepted || !youngerFired.reduce(_ || _),
++        "T004: a younger lane issued through a CU carrier")
++    }
++  } else {
++    for (c <- 0 until p.contextCount) {
++      cuHold(c) := false.B
++    }
++  }
++
+   rob_io.activeCtx       := activeCtx
+   // Every producer has a dedicated port; simultaneous native lanes are lossless.
+   for (j <- 0 until p.flagsDeltaPorts) {
+@@ -451,6 +497,25 @@
+   io.nexus.issue.bits.rs1Operand := Mux(dispatch.io.nexusHelper.req.bits.isImm,
+     dispatch.io.nexusHelper.req.bits.uimm.pad(p.xlen), regfile.io.decodeRs1(0))
+   io.nexus.issue.bits.owner := laneOwners(0)
++  // T004 CU exec N1: the CU carrier rides the real adapter handshake exactly like the
++  // C040b helpers. The operand is the architectural value of the presented carrier:
++  // the decode-beat rs1 register view for the four CSRRW parameter carriers, the
++  // zero-extended uimm5 for the two CSRRWI index carriers (kind pinned by the
++  // generated CuExecCarrierParams, never re-derived from funct3 here).
++  io.cuExec.foreach { cu =>
++    val d = dispatch.io.cuCarrier.get
++    d.ready := cu.issue.ready
++    d.rsp := cu.rsp
++    cu.issue.valid := d.req.valid
++    cu.issue.bits.instr := d.req.bits.inst
++    cu.issue.bits.kind := d.req.bits.kind
++    cu.issue.bits.uimm := d.req.bits.uimm
++    val isImmKind = d.req.bits.kind === CuExecCarrierParams.KIND_ACTION_SUBMIT.U ||
++      d.req.bits.kind === CuExecCarrierParams.KIND_CHAIN_END.U
++    cu.issue.bits.rs1Operand := Mux(isImmKind,
++      d.req.bits.uimm.pad(p.xlen), regfile.io.decodeRs1(0))
++    cu.issue.bits.owner := laneOwners(0)
++  }
+   dispatch.io.halted := !scheduler.io.selValid || csr.io.dm.debug_mode ||
+     csr.io.dm.entering_debug_mode
+   dispatch.io.lsuActive        := lsu.io.active
+@@ -484,7 +549,8 @@
+   scheduler.io.halted         := csr.io.perCtxHalted
+   scheduler.io.tileIssueFreeze := io.ctx.tileIssueFreeze
+   scheduler.io.waitBusy       := ctxWaitBusy
+-  scheduler.io.helperHold      := helperHold
++  // T004: a stalled CU carrier holds its Context exactly like a stalled helper.
++  scheduler.io.helperHold := VecInit((0 until p.contextCount).map(c => helperHold(c) || cuHold(c)))
+   scheduler.io.regionBusy     := io.ctx.regionBusy
+   scheduler.io.perCtxGen      := perCtxGenWire
+   scheduler.io.scoreboardRegd := regfile.io.perCtxScoreboardRegd
+@@ -768,6 +834,30 @@
+     lsuRecordsDrained(c) := nexusLsu.map(_.nexus.perCtxOutstanding(c) === 0.U).getOrElse(true.B)
+   }
+ 
++  // T004 CU exec N1: the early in-flight obligation tracker observes ONLY — the real
++  // dispatch handshakes, the real completion/retirement views and the lifecycle terms
++  // already in hand. It never gates any functional path.
++  private val cuEarlyTracker = if (cuExecN1) Some(Module(new CuExecEarlyObligations(p))) else None
++  cuEarlyTracker.foreach { t =>
++    for (i <- 0 until p.instructionLanes) {
++      t.io.lane(i).fire := dispatch.io.lsu(i).fire
++      t.io.lane(i).cmd := dispatch.io.lsu(i).bits
++      t.io.lane(i).owner := laneOwners(i)
++      t.io.lane(i).addr := regfile.io.busPort.addr(i)
++    }
++    t.io.rvvState := io.rvvcore.get.configState
++    for (c <- 0 until p.contextCount) {
++      t.io.scalarRspFire(c) := io.scalarMemory.get.rsp(c).fire
++      t.io.scalarRspBits(c) := io.scalarMemory.get.rsp(c).bits
++      t.io.retire(c) := rob_io.perCtxRetiredOwner(c)
++      t.io.trapRetired(c) := rob_io.perCtxTrapRetired(c)
++      t.io.cancelled(c) := cancelVec(c)
++      t.io.safeAdvance(c) := safeAdvance(c)
++    }
++    t.io.storeComplete := io.scalarStoreComplete.get
++    io.cuEarly.get := t.io.groups
++  }
++
+   // ---------------------------------------------------------------------------
+   // Multiplier Unit
+   for (i <- 0 until p.instructionLanes) {

@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -84,7 +84,7 @@
+     if(pub_hold) pr=int'(pub_hold_slot);
+     if(can_hold) cr=int'(can_hold_slot);
+     submit_fault_o=rst_n && submit_valid_i && (submit_owner_i.ctx.ctx_slot>=64'(CONTEXTS) ||
+-          32'(submit_event_i)>=EVENTS || state[sr]!=EMPTY || exhausted);
++          32'(submit_event_i)>=EVENTS || (state[sr]!=EMPTY && state[sr]!=STORED) || exhausted);
+     reserve_request=rst_n && submit_valid_i && !submit_fault_o && !dir_busy && order_ok_i;
+     // Two Task terminals are reserved by W1; 2*N+8-2 remaining records on N1.
+     if(claims>=8 || (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;

@@ -1,0 +1,229 @@
+{
+  "module": "cu_move_ledger",
+  "timebase": "fullCycle",
+  "inputs": [
+    {
+      "name": "submit_move_i",
+      "width": 1
+    },
+    {
+      "name": "dependencies_i",
+      "width": 32
+    },
+    {
+      "name": "cancel_context_i",
+      "width": 2
+    },
+    {
+      "name": "release_context_i",
+      "width": 2
+    },
+    {
+      "name": "live_owner_i",
+      "width": 1024
+    },
+    {
+      "name": "context_release_key_i",
+      "width": 772
+    },
+    {
+      "name": "clk",
+      "width": 1,
+      "role": "clock"
+    },
+    {
+      "name": "rst_n",
+      "width": 1
+    },
+    {
+      "name": "submit_valid_i",
+      "width": 1
+    },
+    {
+      "name": "mfe_ready_i",
+      "width": 1
+    },
+    {
+      "name": "reserve_ready_i",
+      "width": 1
+    },
+    {
+      "name": "order_ok_i",
+      "width": 1
+    },
+    {
+      "name": "submit_owner_i",
+      "width": 512
+    },
+    {
+      "name": "program_epoch_i",
+      "width": 64
+    },
+    {
+      "name": "frame_gen_i",
+      "width": 64
+    },
+    {
+      "name": "binding_gen_i",
+      "width": 64
+    },
+    {
+      "name": "submit_event_i",
+      "width": 5
+    },
+    {
+      "name": "inbound_i",
+      "width": 1
+    },
+    {
+      "name": "backing_i",
+      "width": 64
+    },
+    {
+      "name": "range_start_i",
+      "width": 32
+    },
+    {
+      "name": "range_bytes_i",
+      "width": 32
+    },
+    {
+      "name": "terminal_i",
+      "width": 1
+    },
+    {
+      "name": "terminal_txn_i",
+      "width": 32
+    },
+    {
+      "name": "terminal_ok_i",
+      "width": 1
+    },
+    {
+      "name": "publish_ready_i",
+      "width": 1
+    },
+    {
+      "name": "wait_valid_i",
+      "width": 1
+    },
+    {
+      "name": "w6_wait_accept_i",
+      "width": 1
+    },
+    {
+      "name": "wait_owner_i",
+      "width": 512
+    },
+    {
+      "name": "wait_event_i",
+      "width": 5
+    },
+    {
+      "name": "cancel_ready_i",
+      "width": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "reserve_request_o",
+      "width": 1
+    },
+    {
+      "name": "submit_fault_o",
+      "width": 1
+    },
+    {
+      "name": "desc_valid_o",
+      "width": 1
+    },
+    {
+      "name": "accept_o",
+      "width": 1
+    },
+    {
+      "name": "txn_o",
+      "width": 32
+    },
+    {
+      "name": "alloc_key_o",
+      "width": 386
+    },
+    {
+      "name": "stale_terminal_o",
+      "width": 1
+    },
+    {
+      "name": "publish_valid_o",
+      "width": 1
+    },
+    {
+      "name": "publish_key_o",
+      "width": 386
+    },
+    {
+      "name": "publish_owner_o",
+      "width": 512
+    },
+    {
+      "name": "publish_program_epoch_o",
+      "width": 64
+    },
+    {
+      "name": "publish_frame_gen_o",
+      "width": 64
+    },
+    {
+      "name": "publish_binding_gen_o",
+      "width": 64
+    },
+    {
+      "name": "publish_ok_o",
+      "width": 1
+    },
+    {
+      "name": "wait_fault_o",
+      "width": 1
+    },
+    {
+      "name": "wait_can_issue_o",
+      "width": 1
+    },
+    {
+      "name": "wait_key_o",
+      "width": 386
+    },
+    {
+      "name": "cancel_valid_o",
+      "width": 1
+    },
+    {
+      "name": "cancel_txn_o",
+      "width": 32
+    },
+    {
+      "name": "occupied_o",
+      "width": 2
+    },
+    {
+      "name": "range_live_o",
+      "width": 64
+    },
+    {
+      "name": "range_write_o",
+      "width": 64
+    },
+    {
+      "name": "range_backing_o",
+      "width": 4096
+    },
+    {
+      "name": "range_start_o",
+      "width": 2048
+    },
+    {
+      "name": "range_bytes_o",
+      "width": 2048
+    }
+  ]
+}

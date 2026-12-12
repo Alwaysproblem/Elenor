@@ -33,6 +33,10 @@ object EmitNexusScalarCore extends App {
     enableRvv: Boolean = false,
     enableVme: Boolean = false,
     enableVectorBf16: Boolean = false,
+    // T004 CU exec N1: the six nexus.cu.* carriers decode and the early in-flight
+    // obligation observation exist ONLY in this variant (constructor-threaded, never a
+    // Parameters field, so the C1/C2/native parameter headers stay byte-identical).
+    enableCuExecN1: Boolean = false,
     fetchDataBits: Int = 256,
     lsuDataBits: Int = 256
   )
@@ -56,6 +60,8 @@ object EmitNexusScalarCore extends App {
         cfg = cfg.copy(enableVme = value(arg).toBoolean)
       } else if (arg.startsWith("--enableVectorBf16=")) {
         cfg = cfg.copy(enableVectorBf16 = value(arg).toBoolean)
+      } else if (arg.startsWith("--enableCuExecN1=")) {
+        cfg = cfg.copy(enableCuExecN1 = value(arg).toBoolean)
       } else if (arg.startsWith("--fetchDataBits=")) {
         cfg = cfg.copy(fetchDataBits = value(arg).toInt)
       } else if (arg.startsWith("--lsuDataBits=")) {
@@ -86,6 +92,10 @@ object EmitNexusScalarCore extends App {
     require(count >= 1 && count <= 8, s"C040c: unsupported Context count $count")
     require(!cfg.enableVme || cfg.enableRvv, "--enableVme requires --enableRvv")
     require(!cfg.enableVectorBf16 || cfg.enableRvv, "--enableVectorBf16 requires --enableRvv")
+    // T004 CU exec N1 rides the external-LSU Core and needs the RVV datapath (the
+    // CU kernels' vector loads/stores and, with VME, tile ops are part of the tracked
+    // obligation surface).
+    require(!cfg.enableCuExecN1 || cfg.enableRvv, "--enableCuExecN1 requires --enableRvv")
     val p = new Parameters(m = Seq(new MemoryRegion(0x0, 0x400000, MemoryRegionType.DMEM)))
     p.contextCount = count
     p.externalScalarLsu = true
@@ -127,5 +137,5 @@ object EmitNexusScalarCore extends App {
     extraFilesGen = Some(name => Map(s"V${name}_parameters.h" -> EmitParametersHeader(p))),
     emitZip = false
   )
-  common.ChiselEmitter.emit(new Core(p, moduleName), chiselArgs, options)
+  common.ChiselEmitter.emit(new Core(p, moduleName, cfg.enableCuExecN1), chiselArgs, options)
 }

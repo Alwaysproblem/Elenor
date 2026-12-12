@@ -1,0 +1,208 @@
+{
+  "schema": "cn_cu_t004_acceptance/v1",
+  "card": "T004",
+  "verdict": "PASS",
+  "scope": "oneTile / C2 / N=1 only; no N>=2, four-Tile, performance, or whole-Tile temporal certificate",
+  "w2": {
+    "command": "hardware/coral_nexus/scripts/cn.sh unit --suite w2 --config hardware/coral_nexus/configs/cs1_c2.yaml --out out/coral_nexus/T004/w2-final-Aw4N8E/w2",
+    "registered_files": 19,
+    "testcases_by_file": {
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c026.py": 3,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c027.py": 3,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c028.py": 2,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c040b.py": 3,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c040c.py": 1,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c040e_build.py": 11,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c040e_gate_consumer.py": 1,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c041_native_loop.py": 22,
+      "hardware/coral_nexus/verification/unit/w2/test_c041_negative.py": 30,
+      "hardware/coral_nexus/verification/unit/w2/test_t11_prefix_unit.py": 20,
+      "hardware/coral_nexus/verification/unit/w2/test_banked_owner_unit.py": 9,
+      "pipeline_validator/tests/test_native_banked_register.py": 17,
+      "hardware/coral_nexus/verification/unit/w2/test_ordered_flags_unit.py": 5,
+      "pipeline_validator/tests/test_native_flags_clear.py": 20,
+      "pipeline_validator/tests/test_native_scalar_capture.py": 11,
+      "pipeline_validator/tests/test_native_partial_accept.py": 22,
+      "hardware/coral_nexus/verification/unit/w2/test_w2_c041_launch.py": 1,
+      "pipeline_validator/tests/test_native_retire_head.py": 5,
+      "pipeline_validator/tests/test_native_store_completion.py": 58
+    },
+    "rc": 0,
+    "passed": 244,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0,
+    "registry_sha256": "ff84772b676082f39b292c46696fbe84a800d2489a5d03a7eabc911d85830f3f",
+    "config_sha256": "cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960",
+    "junit_sha256": "9ceb3a086c977c800973287f001a2130e31a53671f8e4599bc95f25488f31b03",
+    "summary_sha256": "5fa59680cd5aed2ffb0ed461c5ee69c5f2cb4bc8fc0db5a42105a3ef34afe65b",
+    "started": "2026-12-12T00:29:06Z",
+    "finished": "2026-12-12T02:14:59Z"
+  },
+  "cu_passed": 11,
+  "inherited_registered_regressions": {
+    "w4": {
+      "schema": "cn_unit_summary/v1",
+      "suite": "w4",
+      "exit_code": 0,
+      "passed": 41,
+      "failed": 0
+    },
+    "w5": {
+      "schema": "cn_unit_summary/v1",
+      "suite": "w5",
+      "exit_code": 0,
+      "passed": 412,
+      "failed": 0
+    }
+  },
+  "current_materialized_tree": "ce7d3c848662e72c8dcec11f2f4be62d97e17adfc61512ed364f3528e8492198",
+  "current_exec_library": "790b54ad9e271823c3433ae77ba5726614b75da6fed0473b5888c9daaa148089",
+  "one_tile": {
+    "affine": {
+      "pass": true,
+      "receipt_sha256": "d370447e7748ae3deb03d3e2a1f703c039e9d9a4c3f27dd83e94c20597670742",
+      "retired": 133,
+      "program_epoch": 0,
+      "output_bytes": 32,
+      "pre_clock_refusals": {
+        "bare_drive": 2,
+        "program_id": 1,
+        "version": 1,
+        "program_epoch": 1,
+        "package_hash": 1,
+        "premature_final": 1,
+        "other_ctx_final": 1
+      },
+      "cancel": null,
+      "chain_end_baseline_bytes_and_trace_equal": true
+    },
+    "fused": {
+      "pass": true,
+      "receipt_sha256": "c71ebb520fcc40b3d33fe451e69ac8752f6777c1c1fbe1595e693547d85eb452",
+      "retired": 2588,
+      "program_epoch": 1099511627783,
+      "output_bytes": 512,
+      "pre_clock_refusals": {
+        "bare_drive": 2,
+        "program_id": 1,
+        "version": 1,
+        "program_epoch": 1,
+        "package_hash": 1,
+        "premature_final": 1,
+        "other_ctx_final": 1
+      },
+      "cancel": null,
+      "chain_end_baseline_bytes_and_trace_equal": true
+    },
+    "cancel": {
+      "pass": true,
+      "receipt_sha256": "c8ede9f7f2c4850f4114e71820d94592854e1d87c9476f85315f7892c59b7257",
+      "retired": 1,
+      "program_epoch": 1099511627783,
+      "output_bytes": 0,
+      "pre_clock_refusals": {
+        "bare_drive": 2,
+        "program_id": 1,
+        "version": 1,
+        "program_epoch": 1,
+        "package_hash": 1,
+        "premature_final": 1,
+        "other_ctx_final": 1
+      },
+      "cancel": {
+        "trigger_mem_req_edge": 1446,
+        "issued_cycle": 1477,
+        "accepted": 1,
+        "terminals": [
+          [
+            "RESET",
+            0
+          ]
+        ],
+        "external_writes": 0,
+        "observer_errors": []
+      },
+      "chain_end_baseline_bytes_and_trace_equal": true
+    }
+  },
+  "rvv_only_emit_outputs": [
+    "8bc0c23517cb7dc9bf14ef816397ebd0e204722b7be6bbe24f2c657bba35f5f9  bazel-out/k8-opt/bin/hdl/chisel/src/coralnpu/RvvCoreMiniTlul.sv",
+    "0c71a8c2edc69a2703c17ed18415d016af268c1771818554daecd17242eb3b15  bazel-out/k8-opt/bin/hdl/chisel/src/coralnpu/VRvvCoreMiniTlul_parameters.h",
+    "5988015179d268bcdf7bf4be947114396a71ff05f15da7804fd07db2c410cd74  bazel-out/k8-opt/bin/hdl/chisel/src/coralnpu/RvvCoreMiniTlul.zip"
+  ],
+  "independent_temporal": {
+    "classification": "PASS_FINITE_DIFFERENTIAL",
+    "edges": 1727,
+    "port_samples": 43175,
+    "behavioral_mutants_killed": 6,
+    "input_contract_sha256": "87f404db2b629218980b6da720e7ec406122bf58cf67f9c00efdb48cda9afa8c",
+    "unbounded": false
+  },
+  "formal": {
+    "proved": [
+      "cu_entry_class_gate",
+      "cu_move_span"
+    ],
+    "system_import": "UNSUPPORTED",
+    "v2lean_source_hashes_unchanged": 35
+  },
+  "previous_evidence": {
+    "out/coral_nexus/T004/chain-end-6GJpeX/receipt.json": "00b0ec4ca73a0deead3cc12a7e2c941c97be62c61b32fac1dc499091f87bd878",
+    "out/coral_nexus/T004/integrated-DRvLdg/ledger-timing/receipt.json": "b603c06ac21b4342123d7a14744ec6654fe8e3fe2b58be1d7480a43f142240be",
+    "out/coral_nexus/T004/integrated-DRvLdg/formal-entry/cold/result.json": "65ed9ffebeeb580d4ece66373b2f8fc91d385a5aace8a3c692b4d7378d473436",
+    "out/coral_nexus/T004/integrated-DRvLdg/formal-span/cold/result.json": "f028ea80b718283a8d2b0a800a5348ce092093d3ade81d0e436d6e4b8d05fa30",
+    "out/coral_nexus/T004/integrated-DRvLdg/full-w4/summary.json": "bf204f6ea2ea370adb15a50d8ff04d8953bb130358d9e3fc292dcf33abef164b",
+    "out/coral_nexus/T004/integrated-DRvLdg/full-w5/summary.json": "66a8d8918ae0959dafd44fb16c4983d48ee026c7274c89694422494fc39a276c",
+    "out/coral_nexus/T004/integrated-DRvLdg/legacy/verified-baseline.json": "df562351123b51b758b64e00ee39222b72a55bbe24d188ceeaa43396f0d2954c",
+    "out/coral_nexus/T004/integrated-DRvLdg/framework-unchanged.json": "44381aa1f475913e8428b788306fa9292f2cdf05a532d6ea61fdd2d0087eac1b"
+  },
+  "cs1_comparison": {
+    "ctx0": {
+      "exact": [
+        "output_ctx0.bin",
+        "retirements.jsonl"
+      ],
+      "window_sha256": "3c9e328ab1f4dacb11b98aafda49aeff1f6ff8eff58d25008bc14dbe2b70b045",
+      "checker_statuses": {
+        "C1": "PASS",
+        "C2": "PASS",
+        "C3": "PASS"
+      }
+    },
+    "ctx1": {
+      "exact": [
+        "output_ctx1.bin",
+        "retirements.jsonl"
+      ],
+      "window_sha256": "4b599e9096983e0bbdec65a6000a5532a67dc2102869b9940946d56a9e602c6e",
+      "checker_statuses": {
+        "C1": "PASS",
+        "C2": "PASS",
+        "C3": "PASS"
+      }
+    },
+    "dual": {
+      "exact": [
+        "output_ctx0.bin",
+        "output_ctx1.bin",
+        "retirements.jsonl"
+      ],
+      "window_sha256": "720d06b155b4ddc26cc89235721e610b4eb4c4c38beda40bc5d55c223e8a1524",
+      "checker_statuses": {
+        "C1": "PASS",
+        "C2": "PASS",
+        "C3": "PASS"
+      }
+    }
+  },
+  "cleanup": {
+    "freed_allocated_bytes": 61254524928,
+    "directories": 352,
+    "records": [
+      "cleanup-extra.json",
+      "cleanup.json"
+    ]
+  },
+  "next": "T004 prerequisite satisfied. T005 is not accepted and also requires T003 and T012-A."
+}

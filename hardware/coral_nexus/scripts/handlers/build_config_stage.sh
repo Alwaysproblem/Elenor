@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build handler (C019 prepare-only + C040e full build + T002 CU prepare-only).
+# build handler: CS1 libraries, CU requirements-only preparation and the separate N1 execution provider.
 #
 # --prepare-only with a cu_target (T002): strict requirements-only validation. It re-renders
 #   and byte-checks the committed CU configs, audits the target against sources independent of
@@ -7,8 +7,8 @@
 #   approved full-block decision text), then compiles GENERATED C and SV compile-time consumers
 #   of the target constants -- the C one with the pinned C004 RV32 toolchain, the SV one with
 #   the pinned C017 Verilator 5.052 inside the locked builder image (elaboration-time $error).
-#   It claims NO executability: the full CU build is refused (physical N-way is T007) and no
-#   fake .so is ever produced.
+#   Prepare-only does not produce or authorize a library. The full build exists for
+#   cu_c2_n1 only; physical N-way elaboration remains T007.
 #
 # --prepare-only with a cs1_target: generate + validate one cs1 target WITHOUT claiming any
 #   full Tile compile. It (1) re-renders every target from its sources and byte-compares the
@@ -117,14 +117,21 @@ PY
 
 python3 "$H/scripts/lib/gen_targets.py" --check || { echo "error: committed targets are stale or hand-edited" >&2; exit 1; }
 
-# ---- CU targets (T002): requirements-only family. Strict prepare-only; the full build is
-# refused because physical N-way elaboration, queues and routable completions are T007. There
-# is no Bazel variant, no libcn_cosim.so path and deliberately no fake fallback library.
+# ---- CU targets (T002/T004) ---------------------------------------------------
+# cu_c2_n1 (T004) is the ONLY cu_target with a full build: the dedicated N=1
+# execution provider library. Every other cu target stays prepare-only — the
+# full build is refused because physical N-way elaboration is T007.
+CU_EXEC_N1=0
 if [ "$KIND" = "cu_target" ]; then
-  if [ "$prepare_only" != "1" ]; then
-    echo "error: build: full CU build refused: physical N-way elaboration is T007; the CU target family has no Bazel variant and no .so path (prepare-only is the only real consumer today)" >&2
+  CU_NAME="$(python3 -c "import yaml,sys;print(yaml.safe_load(open(sys.argv[1]))['name'])" "$CFG_ABS")"
+  if [ "$prepare_only" != "1" ] && [ "$CU_NAME" = "cu_c2_n1" ]; then
+    CU_EXEC_N1=1  # fall through to the full build below
+  elif [ "$prepare_only" != "1" ]; then
+    echo "error: build: full CU build refused for $CU_NAME: physical N-way elaboration is T007; cu_c2_n1 is the only cu_target with an execution provider (prepare-only is the other real consumer)" >&2
     exit 3
   fi
+fi
+if [ "$KIND" = "cu_target" ] && [ "$CU_EXEC_N1" != "1" ]; then
   VBIN="$ROOT/out/coral_nexus/C017/build/verilator-5.052/bin/verilator_bin"
   VROOT="$ROOT/out/coral_nexus/C017/build/verilator-5.052"
   CU_IMAGE="$(python3 -c "import json;print(json.load(open('$H/env/image.lock'))['tag'])")"
@@ -213,6 +220,27 @@ print(json.dumps(verdict, indent=2))
 PY
   exit $?
 fi
+
+if [ "$CU_EXEC_N1" = "1" ]; then
+  # The dedicated N1 execution provider: same frozen oneTile c2 top, plus the
+  # CN_CU_EXEC_N1 exec extension (never renamed onto an old library).
+  read -r TARGET_NAME CTX_COUNT CONSTRAINTS_SHA <<<"$(python3 - "$CFG_ABS" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
+print(cfg["name"], cfg["capabilities"]["context_count"], cfg["capabilities_sha256"])
+PY
+)"
+  if [ "$TARGET_NAME" != "cu_c2_n1" ]; then
+    echo "error: build: exec provider selected for non-cu_c2_n1 target '$TARGET_NAME'" >&2
+    exit 3
+  fi
+  VARIANT=c2
+  VME_NATIVE=0
+  CU_TRANSPORT=0
+  BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_n1.so"
+else
 
 
 if [ "$prepare_only" = "1" ]; then
@@ -322,6 +350,7 @@ case "$VME_NATIVE:$CU_TRANSPORT" in
     echo "error: build: CN_BUILD_VME_NATIVE and CN_BUILD_CU_TRANSPORT are mutually exclusive; each must be 0 or 1" >&2
     exit 3 ;;
 esac
+fi
 
 # ---- offline caches (exit 3 when missing; never a network fallback)
 # CN_BUILD_SEED_ROOT overrides the cache location for tests of the fail-closed
@@ -521,7 +550,7 @@ fi
 [ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
 LIB_SHA="$(cat "$out/library.sha256")"
 
-python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" <<'PY' || exit 1
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" "$CU_EXEC_N1" <<'PY' || exit 1
 import json, sys
 from pathlib import Path
 
@@ -537,6 +566,7 @@ meta = {
     "library_sha256": lib_sha,
     "vme_native": sys.argv[11] == "1",
     "cu_transport": sys.argv[12] == "1",
+    "cu_exec_n1": sys.argv[13] == "1",
     "offline": {
         "network": "none",
         "disk_cache": "out/coral_nexus/C005/work-coralnpu/disk-cache",
@@ -560,3 +590,222 @@ else:
 print(json.dumps(meta, indent=2, sort_keys=True))
 PY
 echo "[build] libcn_cosim.so ($TARGET_NAME, sha256 $LIB_SHA) at $out/libcn_cosim.so"
+
+# ---- CN_CU_EXEC_N1 (T004): the dedicated N=1 execution provider smoke. Real
+# facts only: exported symbols, sealed digest agreement with the overlaid
+# artifacts, version/size canaries, the cross-mode refusals and a positive
+# bind/attach from the signed candidate vectors on a real session.
+if [ "$CU_EXEC_N1" = "1" ]; then
+docker run --rm -i --network=none --user "$(id -u):$(id -g)" \
+  -v "$WORK:/work:ro" -v "$out:/out" "$image" python3 - <<'PYEOF' || exit 1
+import ctypes, hashlib, json, struct
+from pathlib import Path
+
+out = Path("/out")
+lib = ctypes.CDLL(str(out / "libcn_cosim.so"))
+
+class Caps(ctypes.Structure):
+  _fields_ = [
+    ("version", ctypes.c_uint32), ("tile_count", ctypes.c_uint32),
+    ("context_count", ctypes.c_uint32), ("physical_instance_count", ctypes.c_uint32),
+    ("target_sha256", ctypes.c_uint8 * 32), ("contract_sha256", ctypes.c_uint8 * 32),
+    ("t002_candidate_sha256", ctypes.c_uint8 * 32),
+  ]
+
+caps_fn = lib.bp_cu_exec_caps_v1
+caps_fn.restype = ctypes.c_int
+caps_fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(Caps), ctypes.c_uint32]
+
+# canary: wrong version / short output write NOTHING
+bad = Caps()
+bad.version = 0xDEAD
+if caps_fn(2, ctypes.byref(bad), ctypes.sizeof(Caps)) == 0 or bad.version != 0xDEAD:
+  raise SystemExit("exec smoke: wrong-version caps query must refuse without writing")
+if caps_fn(1, ctypes.byref(bad), ctypes.sizeof(Caps) - 1) == 0 or bad.version != 0xDEAD:
+  raise SystemExit("exec smoke: short caps output must refuse without writing")
+
+caps = Caps()
+if caps_fn(1, ctypes.byref(caps), ctypes.sizeof(Caps)) != 0:
+  raise SystemExit("exec smoke: caps query failed")
+
+work = Path("/work/coralnpu")
+cand = json.loads((work / "nexus/protocol/cu_exec_n1_candidate.json").read_bytes())
+freeze = json.loads((work / "nexus/protocol/CU_PROTOCOL_FREEZE.v2.json").read_bytes())
+digests = {
+  "contract_sha256": hashlib.sha256((work / "nexus/protocol/cu_exec_n1_candidate.json").read_bytes()).digest(),
+  "target_sha256": bytes.fromhex(cand["target_caps_sha256"]),
+  "t002_candidate_sha256": bytes.fromhex(freeze["candidate_sha256"]),
+}
+for field, expect in digests.items():
+  got = bytes(getattr(caps, field))
+  if got != expect:
+    raise SystemExit(f"exec smoke: caps {field} {got.hex()} != overlaid artifact {expect.hex()}")
+if (caps.tile_count, caps.context_count, caps.physical_instance_count) != (1, 2, 1):
+  raise SystemExit("exec smoke: cu_hw readback shape is not 1/2/1")
+
+# Positive bind/attach from the SIGNED candidate vectors (independent tables;
+# synthetic-but-strictly-geometric setups — the Loader's real ELF identity is
+# the host acceptance's job, not this container smoke's).
+class Setup(ctypes.Structure):
+  _fields_ = [
+    ("program_id", ctypes.c_uint64), ("version", ctypes.c_uint64),
+    ("package_hash", ctypes.c_uint8 * 32), ("program_epoch", ctypes.c_uint64),
+    ("slot_address", ctypes.c_uint64), ("text_base", ctypes.c_uint64),
+    ("text_bytes", ctypes.c_uint64), ("text_sha256", ctypes.c_uint8 * 32),
+    ("entry_pc", ctypes.c_uint64),
+  ]
+
+class Commit(ctypes.Structure):
+  _fields_ = [
+    ("setup", Setup), ("target_sha256", ctypes.c_uint8 * 32),
+    ("table_sha256", ctypes.c_uint8 * 32),
+    ("table_bytes", ctypes.c_uint32), ("reserved_zero", ctypes.c_uint32),
+  ]
+
+class Upload(ctypes.Structure):
+  _fields_ = [
+    ("setup", Setup), ("table", ctypes.POINTER(ctypes.c_uint8)),
+    ("table_bytes", ctypes.c_uint32), ("reserved_zero", ctypes.c_uint32),
+  ]
+
+class BeginCfg(ctypes.Structure):
+  _fields_ = [
+    ("abi_version", ctypes.c_uint32), ("tile_count", ctypes.c_uint32),
+    ("ready_seed", ctypes.c_uint32), ("inject_fatal_at_tick", ctypes.c_int32),
+    ("inject_abort_at_tick", ctypes.c_int32), ("trace", ctypes.c_uint8),
+    ("stub_flags", ctypes.c_uint8), ("cfg_reserved", ctypes.c_uint16),
+    ("tile_id", ctypes.c_uint32), ("setup_count", ctypes.c_uint32),
+    ("cfg_reserved2", ctypes.c_uint32), ("setups", ctypes.POINTER(Setup)),
+  ]
+
+EPOCH64 = (1 << 40) + 7  # prove the 64-bit epoch survives (a 32-bit cap would drop it)
+setups = (Setup * 2)()
+commits = (Commit * 2)()
+uploads = (Upload * 2)()
+tables = []
+for j, name in enumerate(("cu_affine_frame", "cu_fuse_matmul_relu")):
+  blob = b"".join(struct.pack("<Q", w) for row in cand["vectors"][name] for w in row)
+  tables.append((ctypes.c_uint8 * len(blob)).from_buffer_copy(blob))
+  s = setups[j]
+  s.program_id, s.version, s.program_epoch = j + 1, 1, EPOCH64 + j
+  s.slot_address = s.text_base = j * 4096
+  s.text_bytes, s.entry_pc = 328, s.text_base
+  for arr in (s.package_hash, s.text_sha256):
+    for k in range(32):
+      arr[k] = (j * 31 + k) & 0xFF
+  commits[j].setup = s
+  commits[j].target_sha256[:] = bytes.fromhex(cand["target_caps_sha256"])
+  commits[j].table_sha256[:] = hashlib.sha256(blob).digest()
+  commits[j].table_bytes = len(blob)
+  uploads[j].setup = s
+  uploads[j].table = ctypes.cast(tables[j], ctypes.POINTER(ctypes.c_uint8))
+  uploads[j].table_bytes = len(blob)
+
+cfg = BeginCfg(abi_version=2, tile_count=1, inject_fatal_at_tick=-1,
+               inject_abort_at_tick=-1, setup_count=2, setups=setups)
+bind_fn = lib.bp_cu_exec_bind_v1
+bind_fn.restype = ctypes.c_int
+bind_fn.argtypes = [
+  ctypes.c_uint32, ctypes.POINTER(Caps), ctypes.c_uint32, ctypes.POINTER(BeginCfg),
+  ctypes.c_uint32, ctypes.POINTER(Commit), ctypes.c_uint32, ctypes.c_uint32,
+  ctypes.POINTER(ctypes.c_void_p),
+]
+attach_fn = lib.bp_cu_exec_attach_v1
+attach_fn.restype = ctypes.c_int
+attach_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(Upload), ctypes.c_uint32, ctypes.c_uint32]
+
+sim = ctypes.c_void_p()
+# hardware readback is authoritative: a wrong expected shape must be refused
+wrong = Caps.from_buffer_copy(caps)
+wrong.tile_count = 2
+if bind_fn(1, ctypes.byref(wrong), ctypes.sizeof(Caps), ctypes.byref(cfg),
+           ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
+           ctypes.byref(sim)) != 4 or sim.value:
+  raise SystemExit("exec smoke: bind must refuse a wrong cu_hw shape (readback, not self-report)")
+rc = bind_fn(1, ctypes.byref(caps), ctypes.sizeof(Caps), ctypes.byref(cfg),
+             ctypes.sizeof(BeginCfg), commits, 2, ctypes.sizeof(Commit),
+             ctypes.byref(sim))
+if rc != 0 or not sim.value:
+  raise SystemExit(f"exec smoke: positive bind failed rc={rc}")
+lib.bp_drive.restype = ctypes.c_int
+lib.bp_drive.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+if lib.bp_drive(sim, None) != 2:
+  raise SystemExit("exec smoke: bare bp_drive must refuse an exec handle")
+lib.bp_cu_attach.restype = ctypes.c_int
+if lib.bp_cu_attach(sim, 1, 0, None, 0) not in (1, 2):
+  raise SystemExit("exec smoke: v1 bp_cu_attach must refuse an exec handle")
+lib.bp_tick.restype = ctypes.c_int
+lib.bp_tick.argtypes = [ctypes.c_void_p]
+if lib.bp_tick(sim) != 2:
+  raise SystemExit("exec smoke: tick before attach/frozen exec drive must refuse")
+if attach_fn(sim, 1, uploads, 2, ctypes.sizeof(Upload)) != 0:
+  raise SystemExit("exec smoke: attach from the signed vectors failed")
+if attach_fn(sim, 1, uploads, 2, ctypes.sizeof(Upload)) != 2:
+  raise SystemExit("exec smoke: a second attach must be refused")
+lib.bp_destroy.argtypes = [ctypes.c_void_p]
+lib.bp_destroy.restype = None
+lib.bp_destroy(sim)
+
+# the reverse direction: a legacy bp_begin session never reaches exec entries
+lib.bp_begin.argtypes = [ctypes.POINTER(BeginCfg)]
+lib.bp_begin.restype = ctypes.c_void_p
+legacy = lib.bp_begin(ctypes.byref(BeginCfg(abi_version=2, tile_count=1,
+                                            inject_fatal_at_tick=-1,
+                                            inject_abort_at_tick=-1)))
+if not legacy:
+  raise SystemExit("exec smoke: legacy bp_begin failed")
+legacy_h = ctypes.c_void_p(legacy)
+if attach_fn(legacy_h, 1, uploads, 2, ctypes.sizeof(Upload)) != 2:
+  raise SystemExit("exec smoke: exec attach must refuse a legacy handle")
+lib.bp_destroy(legacy_h)
+
+facts = {
+  "schema": "cn_cu_exec_n1_readback/v1",
+  "method": "in-container dlopen of the built cu_exec_n1 provider",
+  "caps": {
+    "version": int(caps.version),
+    "tile_count": int(caps.tile_count),
+    "context_count": int(caps.context_count),
+    "physical_instance_count": int(caps.physical_instance_count),
+    "hw_shape_source": "cu_hw_tiles_o32/cu_hw_contexts_o32/cu_hw_instances_o32 of a real model",
+    "contract_sha256": bytes(caps.contract_sha256).hex(),
+    "target_caps_sha256": bytes(caps.target_sha256).hex(),
+    "t002_candidate_sha256": bytes(caps.t002_candidate_sha256).hex(),
+  },
+  "refusals": [
+    "wrong-version/short caps writes nothing",
+    "bind with wrong cu_hw shape refused (CN_ERR_ABI)",
+    "bare bp_drive on exec handle refused (CN_ERR_STATE)",
+    "v1 bp_cu_attach on exec handle refused",
+    "tick before attach refused (CN_ERR_STATE)",
+    "second attach refused",
+    "exec attach on legacy bp_begin handle refused (CN_ERR_STATE)",
+  ],
+  "positive": "caps digests == overlaid artifacts; signed-vector bind+attach on a real session",
+  "program_epoch_64bit_preserved": True,
+}
+(out / "cu_exec_n1_readback.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
+print("cu_exec_n1 readback: " + json.dumps(facts["caps"], sort_keys=True))
+PYEOF
+fi
+
+# The exec provider smoke ran after the receipt above; bind its REAL readback
+# facts into the same receipt (fail closed when the flag says they must exist).
+if [ "$CU_EXEC_N1" = "1" ]; then
+python3 - "$out" <<'PY' || exit 1
+import json, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+meta = json.loads((out / "build_meta.json").read_text())
+readback = out / "cu_exec_n1_readback.json"
+if not readback.is_file():
+    raise SystemExit("cu_exec_n1 readback missing: the exec build receipt must carry real provider facts")
+facts = json.loads(readback.read_text())
+if facts.get("schema") != "cn_cu_exec_n1_readback/v1":
+    raise SystemExit("cu_exec_n1_readback.json carries an unknown schema")
+meta["cu_exec_n1_readback"] = facts
+(out / "build_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+print("build_meta bound with cu_exec_n1_readback")
+PY
+fi

@@ -126,6 +126,7 @@ class W2_04_CsrConfigSpec extends AnyFreeSpec with ChiselSim {
     csr.io.dmCtx := io.sel
     csr.io.advanceGen := io.advance
     csr.io.req := dispatch.io.csr
+    csr.io.reqPc := dispatch.io.inst(0).bits.addr
     csr.io.reqOwner := owner
     csr.io.reqFromDm := false.B
     csr.io.rs1.valid := true.B

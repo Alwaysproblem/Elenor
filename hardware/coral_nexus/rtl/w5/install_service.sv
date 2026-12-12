@@ -702,7 +702,8 @@ module install_service
               raise_fault(FC_INVALID_DESCRIPTOR);   // no trusted setup: closed
             end else if (sl != su_base[si] || sl != su_sadr[si]) begin
               raise_fault(FC_INVALID_DESCRIPTOR);   // wire slot != trusted base
-            end else if (p >= 64'd1 << PROG_ID_W || e >= 64'd1 << EPOCH_W) begin
+            end else if ((PROG_ID_W < 64 && p >= (64'd1 << PROG_ID_W)) ||
+                         (EPOCH_W < 64 && e >= (64'd1 << EPOCH_W))) begin
               // The identity must fit the C030 port's narrower containers;
               // otherwise the byte-owner tag would alias another program.
               raise_fault(FC_ADDRESS_FAULT);

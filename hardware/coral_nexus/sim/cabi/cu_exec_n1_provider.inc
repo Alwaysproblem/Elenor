@@ -1,0 +1,336 @@
+// cu_exec_n1_provider.inc — dedicated N=1 execution provider (T004).
+//
+// Textually included at file scope in cn_abi.cc and compiled ONLY under
+// CN_CU_EXEC_N1 (the separate library //sim/cabi:libcn_cosim_cu_exec_n1.so).
+// It implements the four reviewed public symbols of
+// verification/contracts/cu_exec_n1_candidate.h and the session discipline the
+// interface review authorized:
+//
+//   * bp_cu_exec_caps_v1   — sealed digests from the generated identity table;
+//     the Tile/Context/instance counts are READ BACK from a real transient
+//     model's cu_hw_*_o32 ports and cross-checked against the sealed build
+//     constants (never the config's self-report). Wrong version/length writes
+//     nothing.
+//   * bp_cu_exec_bind_v1   — dedicated construction of an EXEC session. The
+//     full 64-bit program_epoch survives (the N1 install path widened it); the
+//     fixed A/B program ids, slot origin/geometry, text bounds and entry stay
+//     strict. The signed cu_exec_n1::ShadowTables owns the atomic bijective
+//     commit binding; on any failure *out and every state stay untouched. No
+//     RTL launch happens here.
+//   * bp_cu_exec_attach_v1 — untrusted upload: deep copy, re-hash, full
+//     structural validation, atomic publish of the shadow tables only.
+//   * bp_cu_exec_drive_v1  — the exec-qualified P0. TASK_BIND frames are
+//     identity-checked against the counted setups byte-for-byte
+//     (cu_exec_bind_check.c) and TASK_COMMIT_FINAL frames against the real
+//     cu_final_valid_o/cu_final_key_o W1 readback; a wrong one is refused with
+//     zero side effect and never reaches RTL. Staging then reuses the exact
+//     v2 drive path.
+//
+// Cross-mode isolation: bare bp_drive, bp_vme_attach and the v1 CU mutators
+// refuse an exec handle (guards in their own bodies); these entries refuse
+// every legacy/staging handle. The deep-copied A/B tables stream to the DUT on
+// its own cu_table_* handshake, one word per tick, advancing ONLY on the real
+// P1 valid&&ready fire, after the slot's counted setup beat.
+//
+// Headers are included from cn_abi.cc's CN_CU_EXEC_N1 block; this file is
+// pure code, included after the C041 probe and before extern "C".
+
+#if !defined(CN_CU_EXEC_N1)
+#error "cu_exec_n1_provider.inc must only be compiled under CN_CU_EXEC_N1"
+#endif
+
+namespace {
+
+constexpr unsigned kCuExecSlots = cu_exec_n1::kProgramSlots;  // A/B
+
+void cu_exec_clear_table_pins(CnModel* top) {
+  top->cu_table_valid_i = 0;
+  top->cu_table_slot_i = 0;
+  top->cu_table_index_i = 0;
+  top->cu_table_count_i = 0;
+  top->cu_table_word_i64 = 0;
+}
+
+// The Frame-relative LE word stream of one slot's deep-copied table.
+uint64_t cu_exec_table_word(const CnSim* sim, unsigned slot, uint32_t index) {
+  const uint8_t* p = sim->exec_tables.shadow(slot);
+  uint64_t v = 0;
+  for (unsigned b = 0; b < 8; ++b) v |= uint64_t(p[8u * index + b]) << (8u * b);
+  return v;
+}
+
+// Real Tile port shape readback: combinational cu_hw_*_o32 after a settled
+// eval. Never the config's self-report, never a compile-time define alone.
+bool cu_exec_hw_shape_matches(const CnModel* top) {
+  return top->cu_hw_tiles_o32 == CN_CU_EXEC_N1_TILES &&
+         top->cu_hw_contexts_o32 == CN_CU_EXEC_N1_CONTEXTS &&
+         top->cu_hw_instances_o32 == CN_CU_EXEC_N1_INSTANCES;
+}
+
+// The actual provider caps: sealed digests + the build's sealed shape. The
+// caller's expectation is compared against THIS (never believed).
+CnCuExecCapsV1 cu_exec_actual_caps() {
+  CnCuExecCapsV1 caps{};
+  caps.version = 1u;
+  caps.tile_count = CN_CU_EXEC_N1_TILES;
+  caps.context_count = CN_CU_EXEC_N1_CONTEXTS;
+  caps.physical_instance_count = CN_CU_EXEC_N1_INSTANCES;
+  std::memcpy(caps.target_sha256, kCuExecN1TargetCapsSha256, 32u);
+  std::memcpy(caps.contract_sha256, kCuExecN1ContractSha256, 32u);
+  std::memcpy(caps.t002_candidate_sha256, kCuExecN1T002CandidateSha256, 32u);
+  return caps;
+}
+
+// FINAL ticket: cn_task_commit_final_t's 7 identity words in the cu_final_key
+// order (ctx_slot is carried by the frame but not by the W1 key).
+bool cu_exec_final_matches(const CnSim* sim, const uint8_t* frame, uint32_t len) {
+  const uint32_t header = CN_HEADER_WORDS * CN_WORD_BYTES;
+  if (frame == nullptr || len != header + sizeof(cn_task_commit_final_t)) return false;
+  const uint8_t* body = frame + header;
+  auto u64at = [body](uint32_t off) {
+    uint64_t v = 0;
+    for (unsigned b = 0; b < 8; ++b) v |= uint64_t(body[off + b]) << (8u * b);
+    return v;
+  };
+  const uint64_t c = u64at(offsetof(cn_task_commit_final_t, ctx_slot));
+  if (c >= CN_CU_EXEC_N1_CONTEXTS || !(sim->top->cu_final_valid_o & (1u << c))) return false;
+  const uint64_t key[] = {
+      u64at(offsetof(cn_task_commit_final_t, launch_generation)),
+      u64at(offsetof(cn_task_commit_final_t, root_launch_generation)),
+      u64at(offsetof(cn_task_commit_final_t, dispatch_ordinal)),
+      u64at(offsetof(cn_task_commit_final_t, task_id)),
+      u64at(offsetof(cn_task_commit_final_t, context_handle)),
+      u64at(offsetof(cn_task_commit_final_t, txn_id)),
+      u64at(offsetof(cn_task_commit_final_t, ctx_generation)),
+  };
+  for (unsigned j = 0; j < 7; ++j) {
+    if (cn041_bits(sim->top->cu_final_key_o, (c * 7u + j) * 64u, 64u) != key[j]) return false;
+  }
+  return true;
+}
+
+// Dedicated construction: mirrors bp_begin's allocation tail (deep-copied cfg,
+// private context/model/ring, channel init, reset dance, opt-in probe) plus
+// the exec-mode pins, held stable from construction — before any setup beat.
+CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
+  auto* sim = new (std::nothrow) CnSim();
+  if (sim == nullptr) return nullptr;
+  sim->cfg = *cfg;
+  if (cfg->setup_count > 0u) {
+    std::memcpy(sim->setups, cfg->setups, cfg->setup_count * sizeof(CnProgramSetup));
+  }
+  sim->cfg.setups = sim->setups;  // the retained copy, never a caller pointer
+  sim->ctx = new (std::nothrow) VerilatedContext();
+  sim->top = new (std::nothrow) CnModel(sim->ctx);
+  sim->ring = new (std::nothrow) RingRec[kMaxCollectRecords]();
+  if (sim->ctx == nullptr || sim->top == nullptr || sim->ring == nullptr) {
+    bp_destroy(sim);
+    return nullptr;
+  }
+  sim->ctx->debug(0);
+  sim->ctx->randReset(0);
+  for (uint32_t c = 0; c < kChannelCount; ++c) {
+    sim->g2t[c].slot_id = slot_for_link(c, 0u);
+    sim->t2g_ready_cfg[c] = 1u;
+  }
+  sim->top->clk = 0;
+#if defined(CN041_PROBE)
+  sim->top->t09_hold_load_cycles_i = 0;
+  sim->top->store_completion_delay_cycles_i = 0;
+  sim->top->t11_issue_ready_jitter_cycles_i = 0;
+  sim->top->t11_issue_ready_jitter_seed_i = 0;
+#endif
+  sim->top->g2t_valid = 0;
+  sim->top->g2t_words_flat = 0;
+  for (uint32_t i = 0; i < kChannelCount * kWords32PerChannel; ++i) {
+    sim->top->g2t_frame_flat[i] = 0u;
+  }
+  sim->top->t2g_ready = 0x1Fu;
+  apply_setup_pins(sim->top, nullptr);
+#if defined(CN_VME_NATIVE)
+  sim->top->setup_vme_required_i = 0;
+#endif
+  // Exec-mode pins: stable from construction, before the first setup beat.
+  sim->top->cu_exec_session_i = 1;
+  cu_exec_clear_table_pins(sim->top);
+  sim->top->rst_n = 1;
+  sim->top->eval();
+  sim->top->rst_n = 0;
+  sim->top->eval();
+  sim->top->rst_n = 1;
+  sim->top->eval();
+  if (!cu_exec_hw_shape_matches(sim->top)) {
+    bp_destroy(sim);
+    return nullptr;  // the real Tile disagrees with the sealed shape: fail closed
+  }
+#if defined(CN041_PROBE)
+  if (!cn041_probe_open(sim)) {
+    bp_destroy(sim);
+    return nullptr;
+  }
+#endif
+  sim->exec_session = true;
+  return sim;
+}
+
+}  // namespace
+
+extern "C" {
+
+int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
+                       uint32_t out_bytes) {
+  // Version+size discipline: on ANY disagreement nothing is written.
+  if (version != 1u) return CN_ERR_ABI;
+  if (out == nullptr) return CN_ERR_ARGS;
+  if (out_bytes != sizeof(struct CnCuExecCapsV1)) return CN_ERR_RANGE;
+  // Counts come from a REAL transient model's ports, cross-checked against the
+  // sealed build constants; digests come from the generated identity table.
+  VerilatedContext ctx;
+  ctx.debug(0);
+  ctx.randReset(0);
+  CnModel top(&ctx);
+  top.clk = 0;
+  top.rst_n = 1;
+  top.eval();
+  top.rst_n = 0;
+  top.eval();
+  top.rst_n = 1;
+  top.eval();
+  if (!cu_exec_hw_shape_matches(&top)) return CN_ERR_ABI;
+  CnCuExecCapsV1 caps = cu_exec_actual_caps();
+  caps.tile_count = top.cu_hw_tiles_o32;
+  caps.context_count = top.cu_hw_contexts_o32;
+  caps.physical_instance_count = top.cu_hw_instances_o32;
+  *out = caps;
+  return CN_OK;
+}
+
+int bp_cu_exec_bind_v1(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuExecCommitV1* commits, uint32_t count,
+                       uint32_t commit_stride, struct CnSim** out) {
+  if (out == nullptr) return CN_ERR_ARGS;
+  // Nothing is written on any failure — neither *out nor any session state.
+  if (version != 1u) return CN_ERR_ABI;
+  if (expected == nullptr || expected_bytes != sizeof(struct CnCuExecCapsV1)) {
+    return CN_ERR_ABI;
+  }
+  if (cfg == nullptr || cfg_bytes != sizeof(struct CnBeginCfg)) return CN_ERR_ABI;
+  if (commits == nullptr || count == 0u || count > kCuExecSlots) {
+    return CN_ERR_ARGS;
+  }
+  // A real production target session: no stub fixtures, no injection, no tile
+  // identity, and the counted setup table covers every commit bijectively.
+  if (cfg->abi_version != CN_ABI_VERSION || cfg->tile_count != 1u ||
+      cfg->stub_flags != 0u || cfg->tile_id != 0u || cfg->ready_seed != 0u ||
+      cfg->inject_fatal_at_tick != -1 || cfg->inject_abort_at_tick != -1 ||
+      cfg->trace != 0u || cfg->cfg_reserved != 0u || cfg->cfg_reserved2 != 0u ||
+      cfg->setups == nullptr || cfg->setup_count != count) {
+    return CN_ERR_ARGS;
+  }
+  // Strict per-setup validation with the FULL 64-bit program_epoch preserved
+  // (the N1 install path carries it end to end; the legacy 32-bit CS1 pin
+  // limit must NOT silently drop a signed epoch). Ids, slot origin/geometry,
+  // text bounds and entry stay strict.
+  for (uint32_t i = 0; i < count; ++i) {
+    const CnProgramSetup& su = cfg->setups[i];
+    if (su.program_id == 0u) return CN_ERR_RANGE;
+    if (su.text_base % CN_SETUP_SLOT_BYTES != 0u) return CN_ERR_RANGE;
+    if (su.slot_address != su.text_base) return CN_ERR_RANGE;
+    if (su.text_bytes == 0u || su.text_bytes > CN_SETUP_SLOT_BYTES ||
+        (su.text_bytes & 3u) != 0u) {
+      return CN_ERR_RANGE;
+    }
+    if (su.entry_pc < su.text_base || su.entry_pc - su.text_base >= su.text_bytes) {
+      return CN_ERR_RANGE;
+    }
+  }
+  // The signed store owns the atomic bijective binding: geometry (fixed A/B
+  // program ids and origins), target/contract/predecessor digests, trusted
+  // table lengths and the full counted identity.
+  CnCuExecCapsV1 actual = cu_exec_actual_caps();
+  std::array<cu_exec_n1::SlotGeometry, kCuExecSlots> geometry{{
+      {CN_CU_EXEC_N1_PROG_ID_A, 0, CN_CU_EXEC_N1_SLOT_BYTES},
+      {CN_CU_EXEC_N1_PROG_ID_B, CN_CU_EXEC_N1_SLOT_BYTES, CN_CU_EXEC_N1_SLOT_BYTES},
+  }};
+  cu_exec_n1::ShadowTables tables;
+  int rc = tables.bind(*cfg, commits, count, commit_stride, geometry, actual,
+                       *expected, CN_CU_EXEC_N1_FRAME_LIMIT);
+  if (rc != CN_OK) return rc;
+  CnSim* sim = cu_exec_new_session(cfg);
+  if (sim == nullptr) return CN_ERR_FATAL_DUT;
+  sim->exec_tables = tables;  // publish the validated commitments
+  for (unsigned s = 0; s < kCuExecSlots; ++s) {
+    sim->exec_v2_index[s] = CN_MAX_SETUPS;
+    const CnCuExecCommitV1* c = tables.commit(s);
+    if (c == nullptr) continue;
+    for (uint32_t j = 0; j < sim->cfg.setup_count; ++j) {
+      if (cu_exec_n1::same(c->setup, sim->setups[j])) {
+        sim->exec_v2_index[s] = j;  // unique: the store proved bijectivity
+        break;
+      }
+    }
+  }
+  sim->exec_table_stream = kCuExecSlots;
+  *out = sim;
+  return CN_OK;
+}
+
+int bp_cu_exec_attach_v1(struct CnSim* sim, uint32_t version,
+                         const struct CnCuExecUploadV1* rows, uint32_t count,
+                         uint32_t row_stride) {
+  if (sim == nullptr) return CN_ERR_ARGS;
+  if (!sim->exec_session) {
+    return CN_ERR_STATE;  // legacy/transport-only handles never transition
+  }
+  if (version != 1u) return CN_ERR_ABI;
+  int rc = sim->exec_tables.attach(rows, count, row_stride);
+  if (rc == CN_OK) {
+    // The shadow tables are installed, not launched: the word stream starts
+    // from zero and only ever advances on the DUT's own handshake.
+    sim->exec_table_stream = kCuExecSlots;
+    for (unsigned s = 0; s < kCuExecSlots; ++s) sim->exec_table_cursor[s] = 0u;
+  }
+  return rc;
+}
+
+int bp_cu_exec_drive_v1(struct CnSim* sim, uint32_t version,
+                        const struct CnIoVec* io, uint32_t io_bytes) {
+  if (sim == nullptr || io == nullptr) return CN_ERR_ARGS;
+  if (!sim->exec_session) return CN_ERR_STATE;  // refuses old/staging handles
+  if (version != 1u || io_bytes != sizeof(struct CnIoVec)) return CN_ERR_ABI;
+  if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
+  if (!sim->exec_tables.attached()) {
+    return CN_ERR_STATE;  // attach once, before the first drive/tick
+  }
+  if (io->slot_count > 0 && io->slots == nullptr) return CN_ERR_ARGS;
+  // Zero-side-effect pre-scan of every CTRL header beat in the batch. A wrong
+  // BIND identity or a FINAL ticket the real W1 never bound is refused before
+  // anything is staged; PLAN/HOLD stay compensable (group-side precheck and
+  // TICKET_ROLLBACK own that path).
+  for (uint32_t i = 0; i < io->slot_count; ++i) {
+    const struct CnSlot* s = &io->slots[i];
+    const int gidx = find_slot(s->slot_id);
+    if (gidx < 0) return CN_ERR_ARGS;
+    const CnSlotSpec& gspec = cn_slot_table[gidx];
+    if (s->len > 0u && s->bytes == nullptr) return CN_ERR_ARGS;
+    if (gspec.channel_index != 0u || gspec.dir_index != 0u || s->len < 8u) {
+      continue;  // only CTRL G2T header beats carry a message type
+    }
+    const uint32_t msg_type = cu_ld32(s->bytes);
+    if (msg_type == CN_MSG_TASK_BIND) {
+      if (cn_exec_match_bind(s->bytes, s->len, sim->setups,
+                             sim->cfg.setup_count) != CN_OK) {
+        return CN_ERR_ARGS;  // wrong BIND never reaches RTL
+      }
+    } else if (msg_type == CN_MSG_TASK_COMMIT_FINAL) {
+      if (!cu_exec_final_matches(sim, s->bytes, s->len)) {
+        return CN_ERR_ARGS;  // only a ticket the real W1 actually bound
+      }
+    }
+  }
+  return stage_drive_batch(sim, io);
+}
+
+}  // extern "C"

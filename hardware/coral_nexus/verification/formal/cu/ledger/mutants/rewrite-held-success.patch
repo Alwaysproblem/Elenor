@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -99,7 +99,7 @@
+     publish_key_o='0;publish_owner_o='0;publish_frame_gen_o='0;publish_binding_gen_o='0;publish_program_epoch_o='0;publish_ok_o=0;
+     if(pr>=0) begin
+       publish_key_o=key[pr];publish_owner_o=owner[pr];publish_frame_gen_o=fg[pr];publish_binding_gen_o=bg[pr];
+-      publish_program_epoch_o=epoch[pr];publish_ok_o=success[pr];
++      publish_program_epoch_o=epoch[pr];publish_ok_o=success[pr] && !cancelled[pr];
+     end
+     cancel_valid_o=rst_n && cr>=0 && state[cr]==FLIGHT;cancel_txn_o=0;
+     if(cr>=0) cancel_txn_o=tag[cr];

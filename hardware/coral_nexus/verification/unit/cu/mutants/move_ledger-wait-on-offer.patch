@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -110,7 +110,7 @@
+     wait_can_issue_o=rst_n && wait_valid_i && !wait_fault_o;
+     wait_key_o=key[wr];
+   end
+-  wire wait_taken = wait_can_issue_o && w6_wait_accept_i;
++  wire wait_taken = wait_can_issue_o;
+   always_ff @(posedge clk) begin
+     if(!rst_n) begin
+       next_tag<=0;exhausted<=0;pub_hold<=0;can_hold<=0;pub_hold_slot<=0;can_hold_slot<=0;

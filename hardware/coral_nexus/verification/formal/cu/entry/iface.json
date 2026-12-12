@@ -1,0 +1,15 @@
+{
+  "module": "cu_entry_class_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "exec_session_i", "width": 1},
+    {"name": "transport_only_i", "width": 1},
+    {"name": "invalidate_i", "width": 1},
+    {"name": "legacy_eligible_i", "width": 1},
+    {"name": "slot_identity_match_i", "width": 1},
+    {"name": "slot_tables_live_i", "width": 1},
+    {"name": "program_ready_i", "width": 1},
+    {"name": "task_setup_ready_i", "width": 1}
+  ],
+  "outputs": [{"name": "cu_entry_o", "width": 1}, {"name": "legacy_entry_o", "width": 1}]
+}

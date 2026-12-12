@@ -68,6 +68,7 @@ module l1_program_port
   parameter int unsigned REF_SLOTS = 8,
   parameter int unsigned PROG_ID_W = 8,
   parameter int unsigned EPOCH_W = 32,
+  parameter int unsigned INSTALL_EPOCH_W = EPOCH_W,
   parameter int unsigned GEN_W = 16,
   parameter int unsigned SEQ_W = 32,
   parameter int unsigned ADDR_W = 32,
@@ -88,12 +89,12 @@ module l1_program_port
   input  logic [WORD_BYTES*8-1:0] ins_data,
   input  logic [WORD_BYTES-1:0] ins_be,
   input  logic [PROG_ID_W-1:0] ins_prog_id,
-  input  logic [EPOCH_W-1:0] ins_epoch,
+  input  logic [INSTALL_EPOCH_W-1:0] ins_epoch,
   output logic ins_rsp_valid,
   input  logic ins_rsp_ready,
   output logic [2:0] ins_rsp_code,
   output logic [PROG_ID_W-1:0] ins_rsp_prog_id,
-  output logic [EPOCH_W-1:0] ins_rsp_epoch,
+  output logic [INSTALL_EPOCH_W-1:0] ins_rsp_epoch,
 
   // Per-Context fetch channels (requesters 1..CONTEXT_COUNT).
   input  logic fet_valid [CONTEXT_COUNT],
@@ -115,7 +116,7 @@ module l1_program_port
   input  logic ref_inc_valid,
   input  logic ref_dec_valid,
   input  logic [PROG_ID_W-1:0] ref_prog_id,
-  input  logic [EPOCH_W-1:0] ref_epoch,
+  input  logic [INSTALL_EPOCH_W-1:0] ref_epoch,
 
   // Honest counters and observability.
   output logic [63:0] fetch_accepted_o,
@@ -139,12 +140,12 @@ module l1_program_port
   logic [7:0] mem [SRAM_BYTES];
   logic byte_valid [SRAM_BYTES];
   logic [PROG_ID_W-1:0] byte_pid [SRAM_BYTES];
-  logic [EPOCH_W-1:0] byte_ep [SRAM_BYTES];
+  logic [INSTALL_EPOCH_W-1:0] byte_ep [SRAM_BYTES];
 
   // Execution reference counts per program identity (bounded model).
   logic [15:0] ref_cnt [REF_SLOTS];
   logic [PROG_ID_W-1:0] ref_pid [REF_SLOTS];
-  logic [EPOCH_W-1:0] ref_ep [REF_SLOTS];
+  logic [INSTALL_EPOCH_W-1:0] ref_ep [REF_SLOTS];
 
   // Registered response queues (held under backpressure).
   logic [KEY_W-1:0] rsp_q_key [RSP_DEPTH];
@@ -153,7 +154,7 @@ module l1_program_port
   int unsigned rsp_count;
   logic [2:0] ins_q_code [INS_RSP_DEPTH];
   logic [PROG_ID_W-1:0] ins_q_pid [INS_RSP_DEPTH];
-  logic [EPOCH_W-1:0] ins_q_ep [INS_RSP_DEPTH];
+  logic [INSTALL_EPOCH_W-1:0] ins_q_ep [INS_RSP_DEPTH];
   int unsigned ins_count;
 
   // Response outputs come straight from the registered queue heads: they are
@@ -191,7 +192,7 @@ module l1_program_port
 
   // Total live execution references for one program identity.
   function automatic logic [15:0] ref_of(input logic [PROG_ID_W-1:0] pid,
-                                         input logic [EPOCH_W-1:0] ep);
+                                         input logic [INSTALL_EPOCH_W-1:0] ep);
     logic [15:0] r;
     r = '0;
     for (int i = 0; i < REF_SLOTS; i++)

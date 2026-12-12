@@ -41,7 +41,11 @@ module coral_tile_scalar_top
   // endpoint launch-table slots per context: the endpoint is instantiated
   // with its default DESC_SLOTS = SLOT_COUNT, and launch_ctl consumes the
   // same shape, so the value is fixed here once rather than restated.
+`ifdef CN_CU_EXEC_N1
+  localparam int unsigned EP_DESC_SLOTS = 32,
+`else
   localparam int unsigned EP_DESC_SLOTS = SLOT_COUNT,
+`endif
   localparam int unsigned BIND_ID_W = 7
 ) (
   input  logic clk,
@@ -73,6 +77,15 @@ module coral_tile_scalar_top
   input  logic [63:0]  setup_text_len_i64,
   input  logic [255:0] setup_text_digest_i256,
   input  logic [63:0]  setup_entry_pc_i64,
+`ifdef CN_CU_EXEC_N1
+  input logic cu_exec_session_i,cu_table_valid_i,cu_table_slot_i,
+  input logic [9:0] cu_table_index_i,cu_table_count_i,
+  input logic [63:0] cu_table_word_i64,
+  output logic cu_table_ready_o,
+  output logic [31:0] cu_hw_tiles_o32,cu_hw_contexts_o32,cu_hw_instances_o32,
+  output logic [CONTEXT_COUNT-1:0] cu_final_valid_o,
+  output logic [CONTEXT_COUNT*448-1:0] cu_final_key_o,
+`endif
 `ifdef CN_VME_NATIVE
   // C048 VME attach fact (bp_vme_attach, authenticated by the trusted
   // extension against this same setup identity BEFORE the first tick),
@@ -135,7 +148,11 @@ module coral_tile_scalar_top
   output logic [15:0]   task_flags_ctx_generation_o [CONTEXT_COUNT],
   output logic [63:0]   task_flags_program_id_o [CONTEXT_COUNT],
   output logic [63:0]   task_flags_program_version_o [CONTEXT_COUNT],
+`ifdef CN_CU_EXEC_N1
+  output logic [63:0] task_flags_program_epoch_o [CONTEXT_COUNT],
+`else
   output logic [31:0]   task_flags_program_epoch_o [CONTEXT_COUNT],
+`endif
   output logic [63:0]   task_flags_slot_address_o [CONTEXT_COUNT],
   output logic [4:0]    task_flags_rvv_fflags_o [CONTEXT_COUNT],
   output logic [CONTEXT_COUNT-1:0] task_flags_rvv_vxsat_o,
@@ -149,7 +166,28 @@ module coral_tile_scalar_top
 `endif
 );
 
-`ifdef CN_VME_NATIVE
+`ifdef CN_CU_EXEC_N1
+  localparam int unsigned LC_DESC_SLOTS=32, MFE_LOCAL_BYTES=31744, MFE_BINDINGS=CONTEXT_COUNT*LC_DESC_SLOTS;
+  localparam int unsigned INSTALL_EPOCH_BITS=64;
+  logic [PROG_SLOTS-1:0] cu_active_cam;
+  logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes,cu_stack_tops;
+  logic [PROG_SLOTS-1:0][5:0] cu_binding_counts;
+  logic [CONTEXT_COUNT-1:0] cu_live,cu_outstanding,cu_chain_active,cu_engine_closed,cu_legacy_eligible;
+  logic [2*CONTEXT_COUNT-1:0] cu_early_live,cu_early_known;
+  logic [64*CONTEXT_COUNT-1:0] cu_early_start,cu_early_len;
+  logic cu_alloc_valid,cu_alloc_can,cu_wait_valid,cu_comp_valid,cu_desc_valid,cu_cancel_valid,cu_term_ready;
+  event_key_t cu_alloc_key,cu_wait_key;
+  context_key_t [CONTEXT_COUNT-1:0] cu_cancel_ctx;
+  logic [1:0] cu_alloc_kind;
+  c033_event_pkg::completion_t cu_comp;
+  mfe_desc_t cu_desc; logic [31:0] cu_cancel_txn;
+  logic cu_issue_ready,cu_issue_fault,cu_legacy_pass,cu_legacy_ready,cu_legacy_fault,cu_stale_terminal,cu_table_fault;
+  logic [2:0] cu_issue_rsp,cu_legacy_rsp;
+  logic [63:0] cu_legacy_fault_code,cu_legacy_fault_opseq;
+  logic cu_vheld,cu_vwrite;
+  logic [31:0] cu_vctx,cu_vaddr,cu_vbytes;
+  logic [3:0] cu_legacy_fault_abi;logic [11:0] cu_legacy_fault_csr;
+`elsif CN_VME_NATIVE
   localparam int unsigned LC_DESC_SLOTS = 4;
   localparam int unsigned MFE_LOCAL_BYTES = 4096;
   // Every live native Task retains its external view bindings until retirement.
@@ -159,6 +197,9 @@ module coral_tile_scalar_top
   localparam int unsigned LC_DESC_SLOTS = 2;
   localparam int unsigned MFE_LOCAL_BYTES = 2048;
   localparam int unsigned MFE_BINDINGS = 4;
+`endif
+`ifndef CN_CU_EXEC_N1
+  localparam int unsigned INSTALL_EPOCH_BITS=32;
 `endif
   // frozen generated-header CSR constant widths; repo-convention waiver.
   // Included inside the module scope like every other endpoint module, so
@@ -225,14 +266,14 @@ module coral_tile_scalar_top
   logic [31:0] ins_addr, ins_data;
   logic [3:0]  ins_be;
   logic [7:0]  ins_prog_id;
-  logic [31:0] ins_epoch;
+  logic [INSTALL_EPOCH_BITS-1:0] ins_epoch;
   logic        ins_rsp_valid, ins_rsp_ready;
   logic [2:0]  ins_rsp_code;
   logic [7:0]  ins_rsp_prog_id;
-  logic [31:0] ins_rsp_epoch;
+  logic [INSTALL_EPOCH_BITS-1:0] ins_rsp_epoch;
   logic        is_exec_inc, is_exec_dec;
   logic [7:0]  is_exec_prog;
-  logic [31:0] is_exec_epoch;
+  logic [INSTALL_EPOCH_BITS-1:0] is_exec_epoch;
   logic [31:0] is_fetch_addr;
   logic        is_fetch_allow;
   logic [PROG_SLOTS-1:0] is_resident, is_ready, is_slot_valid;
@@ -241,7 +282,7 @@ module coral_tile_scalar_top
 
   install_service #(
     .SLOTS(PROG_SLOTS), .SLOT_BYTES(SLOT_BYTES), .SRAM_BYTES(SRAM_BYTES),
-    .SETUP_SLOTS(8), .WORD_BYTES(4), .LINE_BYTES(32), .PROG_ID_W(8), .EPOCH_W(32)
+    .SETUP_SLOTS(8), .WORD_BYTES(4), .LINE_BYTES(32), .PROG_ID_W(8), .EPOCH_W(INSTALL_EPOCH_BITS)
   ) u_install (
     .clk, .rst_n,
     .setup_valid_i(setup_valid_i), .setup_ready_o(setup_ready_o),
@@ -499,6 +540,17 @@ module coral_tile_scalar_top
   logic [7:0]  nx_owner_subop;
   logic        nx_owner_ctx_slot;
   logic [2:0]  nx_rsp;
+`ifdef CN_CU_EXEC_N1
+  // W2 selects one instruction head. Merge its two disjoint carrier decoders BEFORE the
+  // existing T11 valid/ready gate, retaining the owner and operand from the selected lane.
+  logic old_valid,old_ctx,new_valid,new_ctx;
+  logic [31:0] old_inst,old_rs,old_seq,new_inst,new_rs,new_seq;
+  logic [15:0] old_gen,new_gen; logic [7:0] old_sub,new_sub;
+  wire new_head=cu_exec_session_i && new_valid;
+  assign nx_issue_valid=new_head || old_valid;
+  assign {nx_instr,nx_rs1,nx_owner_op_seq,nx_owner_ctx_gen,nx_owner_subop,nx_owner_ctx_slot}=
+    new_head ? {new_inst,new_rs,new_seq,new_gen,new_sub,new_ctx} : {old_inst,old_rs,old_seq,old_gen,old_sub,old_ctx};
+`endif
   // nx_owner_ready_phys: the per-kind readiness probes; nx_owner_ready: the
   // bits the Core is given (the same outside VERILATOR).
   logic [3:0]  nx_owner_ready, nx_owner_ready_phys;
@@ -739,7 +791,9 @@ module coral_tile_scalar_top
   wire core_reset = ~rst_n;
 `endif
 
-`ifdef CN_VME_NATIVE
+`ifdef CN_CU_EXEC_N1
+  nexus_core_wrap_cu_exec_n1
+`elsif CN_VME_NATIVE
   nexus_core_wrap_c2_vme
 `elsif NEXUS_CORE_C1
   nexus_core_wrap_c1
@@ -765,6 +819,18 @@ module coral_tile_scalar_top
     .io_ctx_fetchStaleRejected(),
     .io_ctx_rfDebugAddr(5'd0),
     .io_ctx_launchA0Data(core_launch_a0_data),
+`ifdef CN_CU_EXEC_N1
+    .io_cuExec_issue_valid(new_valid),.io_cuExec_issue_ready(new_head && nx_issue_ready),
+    .io_cuExec_rsp(new_head ? nx_rsp : RSP_PASS),.io_cuExec_issue_bits_instr(new_inst),
+    .io_cuExec_issue_bits_rs1Operand(new_rs),.io_cuExec_issue_bits_owner_ctx_slot(new_ctx),
+    .io_cuExec_issue_bits_owner_ctx_generation(new_gen),.io_cuExec_issue_bits_owner_owner_op_seq(new_seq),
+    .io_cuExec_issue_bits_owner_subop_id(new_sub),.io_cuExec_issue_bits_kind(),.io_cuExec_issue_bits_uimm(),
+    .io_nexus_issue_valid(old_valid),.io_nexus_issue_ready(!new_head && nx_issue_ready),
+    .io_nexus_rsp(new_head ? RSP_PASS : nx_rsp),.io_nexus_issue_bits_instr(old_inst),
+    .io_nexus_issue_bits_rs1Operand(old_rs),.io_nexus_issue_bits_owner_ctx_slot(old_ctx),
+    .io_nexus_issue_bits_owner_ctx_generation(old_gen),.io_nexus_issue_bits_owner_owner_op_seq(old_seq),
+    .io_nexus_issue_bits_owner_subop_id(old_sub),
+`else
     .io_nexus_issue_ready(nx_issue_ready),
     .io_nexus_issue_valid(nx_issue_valid),
     .io_nexus_issue_bits_instr(nx_instr),
@@ -774,6 +840,7 @@ module coral_tile_scalar_top
     .io_nexus_issue_bits_owner_owner_op_seq(nx_owner_op_seq),
     .io_nexus_issue_bits_owner_subop_id(nx_owner_subop),
     .io_nexus_rsp(nx_rsp),
+`endif
     // packed fetch key, MSB-first exactly as the C030 port expects it:
     // [81]=ctx_slot (zero bit in C1), [80:65]=generation, [64:33]=epoch,
     // [32:1]=reqid, [0] spare zero. fet_key uses [81:1].
@@ -937,6 +1004,10 @@ module coral_tile_scalar_top
 `ifdef CN_VME_NATIVE
     ,.io_ctx_vmeE1ReqValid_flat(vme_e1_req)
     ,.io_ctx_vmeE1HeadOpSeq_flat(vme_e1_head_seq)
+`ifdef CN_CU_EXEC_N1
+    ,.cu_early_live_flat(cu_early_live),.cu_early_known_flat(cu_early_known)
+    ,.cu_early_start_flat(cu_early_start),.cu_early_len_flat(cu_early_len)
+`endif
     ,.io_ctx_vmeE1Allow_flat(vme_e1_allow)
     ,.io_ctx_vmeE1RegionParked_flat(vme_e1_parked)
     ,.io_ctx_vmeE1Redirect_flat(vme_e1_redirect)
@@ -1245,7 +1316,7 @@ module coral_tile_scalar_top
   assign tile_drain_evidence[4] = 1'b1;  // no debug transport exists in this tile
 
   tile_ctrl_endpoint #(
-    .CONTEXT_COUNT(CONTEXT_COUNT), .TILE_ID(TILE_ID), .TICKET_ENTRIES(TICKET_ENTRIES)
+    .CONTEXT_COUNT(CONTEXT_COUNT), .TILE_ID(TILE_ID), .TICKET_ENTRIES(TICKET_ENTRIES), .DESC_SLOTS(EP_DESC_SLOTS)
   ) u_endpoint (
     .clk, .rst_n,
     .g2t_valid_i(g2t_valid[1:0]), .g2t_ready_o(g2t_ready[1:0]),
@@ -1312,6 +1383,9 @@ module coral_tile_scalar_top
     .launch_count_o(ep_launch_count), .launch_program_flat_o(ep_launch_program_flat),
     .ctx_final_committed_o(ep_ctx_final), .ctx_accepted_o(ep_ctx_accepted),
     .ctx_executable_o(ep_ctx_executable), .ctx_cancelled_o(ep_ctx_cancelled),
+`ifdef CN_CU_EXEC_N1
+    .cu_exec_session_i,.cu_final_valid_o,.cu_final_key_o,
+`endif
     .ctx_owner_o(ep_ctx_owner),
     .ctx_retired_o(ep_ctx_retired),
     .ctx_retired_slot_o(ep_retired_slot),
@@ -1806,7 +1880,11 @@ module coral_tile_scalar_top
   // The endpoint must retain the owner from STOP through the output transfer
   // and accepted OUTPUT_READY, not just while an MFE descriptor is in flight.
   // Do not feed this back into Core.execDrained: that starts the output move.
+`ifdef CN_CU_EXEC_N1
+  assign ep_launch_pending = core_pending_launch | mv_work_pending | cu_outstanding;
+`else
   assign ep_launch_pending = core_pending_launch | mv_work_pending;
+`endif
 
   vec_dbus_bridge #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_vec_bridge (
     .clk(clk), .rst_n(rst_n),
@@ -1818,6 +1896,10 @@ module coral_tile_scalar_top
     .vec_valid_o(vec_valid), .vec_ready_i(vec_ready), .vec_req_o(vec_req),
     .vec_rsp_valid_i(vec_rsp_valid), .vec_rsp_ready_o(vec_rsp_ready),
     .vec_rsp_i(vec_rsp),
+`ifdef CN_CU_EXEC_N1
+    .cu_held_valid_o(cu_vheld),.cu_held_write_o(cu_vwrite),.cu_held_ctx_o(cu_vctx),
+    .cu_held_addr_o(cu_vaddr),.cu_held_bytes_o(cu_vbytes),
+`endif
     .cancel_i(vec_cancel), .outstanding_o(vec_outstanding),
     .drain_o(vec_drain), .err_valid_o(vec_err_valid),
     .err_ready_i(vec_err_ready), .err_code_o(vec_err_code),
@@ -2016,9 +2098,14 @@ module coral_tile_scalar_top
     .clk_i(clk), .rst_ni(rst_n),
     .launch_desc_i(hx_launch_desc), .wait_events_i(hx_wait_events),
     .desc_count_i(hx_desc_count),
+`ifdef CN_CU_EXEC_N1
+    .instr_valid_i(hx_adp_valid && (!cu_exec_session_i || cu_legacy_pass)), .instr_ready_o(cu_legacy_ready),
+    .instr_i(nx_instr), .rs1_operand_i(nx_rs1), .owner_i(hx_owner), .op_seq_i(64'(nx_owner_op_seq)), .rsp_o(cu_legacy_rsp),
+`else
     .instr_valid_i(hx_adp_valid), .instr_ready_o(hx_adp_ready),
     .instr_i(nx_instr), .rs1_operand_i(nx_rs1),
     .owner_i(hx_owner), .op_seq_i(64'(nx_owner_op_seq)), .rsp_o(nx_rsp),
+`endif
     .arena_generation_i(ep_place_arena_gen[hx_ctx*64 +: 64][31:0]),
     .scope_epoch_i(32'd0),
     .mfe_desc_valid_o(hx_mfe_desc_valid), .mfe_desc_ready_i(hx_mfe_desc_ready),
@@ -2047,8 +2134,13 @@ module coral_tile_scalar_top
     .w4_closed_i(w4_closed[hx_ctx]),
     .drain_evidence_seq_i({59'd0, tile_drain_evidence}),
     .first_fault_ref_i(flt_rec_valid ? flt_rec.code : 64'd0),
+`ifdef CN_CU_EXEC_N1
+    .fault_o(cu_legacy_fault),.fault_code_o(cu_legacy_fault_code),.fault_abi_o(cu_legacy_fault_abi),
+    .fault_csr_o(cu_legacy_fault_csr),.fault_op_seq_o(cu_legacy_fault_opseq),
+`else
     .fault_o(hx_fault), .fault_code_o(hx_fault_code), .fault_abi_o(hx_fault_abi),
     .fault_csr_o(hx_fault_csr), .fault_op_seq_o(hx_fault_opseq),
+`endif
     .mfe_txn_seq_o()
   );
 
@@ -2063,7 +2155,12 @@ module coral_tile_scalar_top
   // not a function of the presented descriptor.
   logic hx_mfe_hint;
 `ifdef CN_VME_NATIVE
+`ifdef CN_CU_EXEC_N1
+  // In exec mode a held head must re-present even an invalid action while MFE has no credits.
+  assign hx_mfe_hint = cu_exec_session_i || (mfe_desc_mux_ready && (|hx_mfe_drain_ok));
+`else
   assign hx_mfe_hint = mfe_desc_mux_ready && (|hx_mfe_drain_ok);
+`endif
 `else
   assign hx_mfe_hint = mfe_hx_ready_raw && (|hx_mfe_drain_ok);
 `endif
@@ -2153,19 +2250,32 @@ module coral_tile_scalar_top
   logic desc_both, desc_sel;
   assign desc_both = hx_desc_offer && mv_desc_valid;
   assign desc_sel  = desc_both ? desc_arb_q : mv_desc_valid;
+`ifdef CN_CU_EXEC_N1
+  assign mfe_desc_mux_valid = cu_exec_session_i ? cu_desc_valid : (hx_desc_offer || mv_desc_valid);
+  assign mfe_desc_mux = cu_exec_session_i ? cu_desc : (desc_sel ? mv_desc : hx_mfe_desc);
+`else
   assign mfe_desc_mux_valid = (hx_desc_offer || mv_desc_valid) &&
                               (desc_sel ? mv_desc_valid : hx_desc_offer);
   assign mfe_desc_mux       = desc_sel ? mv_desc : hx_mfe_desc;
+`endif
   assign hx_mfe_desc_ready  = mfe_desc_mux_ready && !desc_sel && hx_mfe_drain_ok[hx_ctx];
   assign mv_desc_ready      = mfe_desc_mux_ready &&  desc_sel;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) desc_arb_q <= 1'b0;
     else if (mfe_desc_mux_valid && mfe_desc_mux_ready) desc_arb_q <= ~desc_sel;
   end
-  assign mfe_term_ready     = lc_term_ready && mv_term_ready;
+`ifdef CN_CU_EXEC_N1
+  assign mfe_term_ready = cu_exec_session_i ? cu_term_ready : lc_term_ready && mv_term_ready;
+`else
+  assign mfe_term_ready = lc_term_ready && mv_term_ready;
+`endif
   assign mfe_term_fire_w    = mfe_term_valid && mfe_term_ready;
   assign mv_phase_ready     = ep_phase_req_ready;
+`ifdef CN_CU_EXEC_N1
+  assign lc_desc_fire = !cu_exec_session_i && mfe_desc_mux_valid && mfe_desc_mux_ready;
+`else
   assign lc_desc_fire = mfe_desc_mux_valid && mfe_desc_mux_ready;
+`endif
   assign lc_mfe_txn    = mfe_desc_mux.txn_id;
   assign lc_desc_dir_in = (mfe_desc_mux.src_kind == c032_mfe_pkg::KIND_EXT);
   assign lc_mfe_bid    = mfe_desc_mux.binding_id;
@@ -2189,7 +2299,11 @@ module coral_tile_scalar_top
           final_store_pending_q[c] <= 1'b0;
         end
         if (entry_start_pending_q[c] &&
+`ifdef CN_CU_EXEC_N1
+            (cu_live[c] || cu_legacy_eligible[c])) begin
+`else
             (!lc_ctx_native_vme[c] || mv_inputs_ready[c])) begin
+`endif
           entry_start_gated_w[c]  <= 1'b1;
           entry_start_pending_q[c] <= 1'b0;
         end
@@ -2243,7 +2357,12 @@ module coral_tile_scalar_top
     .bind_valid_i(mfe_bind_valid), .bind_ready_o(mfe_bind_ready), .bind_i(mfe_bind),
     .rel_valid_i(ep_ctx_retired), .rel_i(mfe_rel),
 `ifdef CN_VME_NATIVE
+`ifdef CN_CU_EXEC_N1
+    .cancel_valid_i(cu_exec_session_i ? cu_cancel_valid : mv_cancel_valid),
+    .cancel_txn_i(cu_exec_session_i ? cu_cancel_txn : mv_cancel_txn),
+`else
     .cancel_valid_i(mv_cancel_valid), .cancel_txn_i(mv_cancel_txn),
+`endif
 `else
     .cancel_valid_i(1'b0), .cancel_txn_i(32'd0),
 `endif
@@ -2357,6 +2476,9 @@ module coral_tile_scalar_top
     ev_comp_valid[0] = lc_comp_valid;
     ev_comp_valid[1] = fc_notify_valid;
     lc_comp_ready = ev_comp_ready[0];
+`ifdef CN_CU_EXEC_N1
+    if(cu_exec_session_i) begin ev_comp[0]=cu_comp;ev_comp_valid[0]=cu_comp_valid;lc_comp_ready=0;end
+`endif
     fc_notify_ready = ev_comp_ready[1];
 `ifdef CN_VME_NATIVE
     ev_comp[2] = region_comp;
@@ -2366,21 +2488,44 @@ module coral_tile_scalar_top
   end
 
   event_table #(
-    .CONTEXT_COUNT(CONTEXT_COUNT), .FRONTIER(16), .OPERANDS(4),
+    .CONTEXT_COUNT(CONTEXT_COUNT),
+`ifdef CN_CU_EXEC_N1
+    .FRONTIER(32),
+`else
+    .FRONTIER(16),
+`endif
+    .OPERANDS(4),
     .SOURCES(EV_SOURCES), .COUNTER_BITS(32), .TILE_ID(TILE_ID)
   ) u_events (
     .clk_i(clk), .rst_ni(rst_n),
+`ifdef CN_CU_EXEC_N1
+    .cu_alloc_can_o(cu_alloc_can),.cu_cancel_i(ep_ctx_cancelled & {CONTEXT_COUNT{cu_exec_session_i}}),.cu_cancel_ctx_i(cu_cancel_ctx),
+    .alloc_valid_i(cu_exec_session_i ? cu_alloc_valid : ev_alloc_valid),
+    .alloc_key_i(cu_exec_session_i ? cu_alloc_key : ev_alloc_key),
+    .alloc_kind_i(cu_exec_session_i ? cu_alloc_kind : ev_alloc_kind),
+    .alloc_producer_i(cu_exec_session_i ? 64'h1_0000_0007 : ev_alloc_producer),
+    .alloc_future_i(cu_exec_session_i ? 64'd1 : ev_alloc_future),
+`else
     .alloc_valid_i(ev_alloc_valid), .alloc_key_i(ev_alloc_key),
     .alloc_kind_i(ev_alloc_kind), .alloc_producer_i(ev_alloc_producer),
     .alloc_future_i(ev_alloc_future),
+`endif
     .alloc_ready_o(ev_alloc_ready), .alloc_reject_o(ev_alloc_reject),
     .comp_valid_i(ev_comp_valid), .comp_i(ev_comp), .comp_ready_o(ev_comp_ready),
 `ifdef CN_VME_NATIVE
+`ifdef CN_CU_EXEC_N1
+    .wait_valid_i(cu_exec_session_i ? cu_wait_valid : (reg_wait_valid || hx_wait_valid)),
+    .wait_all_i(!cu_exec_session_i && (reg_wait_valid ? reg_wait_all : hx_wait_all)),
+    .wait_ctx_i(cu_exec_session_i ? ep_ctx_owner[hx_ctx].ctx : (reg_wait_valid ? reg_wait_ctx : hx_wait_ctx)),
+    .wait_count_i(cu_exec_session_i ? 64'd1 : (reg_wait_valid ? reg_wait_count : hx_wait_count)),
+    .wait_keys_i(cu_exec_session_i ? {{3*$bits(event_key_t){1'b0}},cu_wait_key} : (reg_wait_valid ? reg_wait_keys : hx_wait_keys)),
+`else
     .wait_valid_i(reg_wait_valid ? reg_wait_valid : hx_wait_valid),
     .wait_all_i(reg_wait_valid ? reg_wait_all : hx_wait_all),
     .wait_ctx_i(reg_wait_valid ? reg_wait_ctx : hx_wait_ctx),
     .wait_count_i(reg_wait_valid ? reg_wait_count : hx_wait_count),
     .wait_keys_i(reg_wait_valid ? reg_wait_keys : hx_wait_keys),
+`endif
     .wait_ready_o(ev_wait_ready), .wait_reject_o(ev_wait_reject),
     .direct_ok_o(ev_wait_dok), .direct_fail_o(ev_wait_dfail), .park_o(ev_wait_park),
 `else
@@ -2461,7 +2606,7 @@ module coral_tile_scalar_top
   word_t        lc_alloc_producer, lc_alloc_future;
   logic         lc_exec_inc, lc_exec_dec;
   logic [7:0]   lc_exec_prog;
-  logic [31:0]  lc_exec_epoch;
+  logic [INSTALL_EPOCH_BITS-1:0] lc_exec_epoch;
   logic [CONTEXT_COUNT*16-1:0] lc_gen_flat;
   logic         lc_inv_err;
 
@@ -2509,6 +2654,10 @@ module coral_tile_scalar_top
     .SLOT_BYTES(SLOT_BYTES), .TILE_ID(TILE_ID)
   ) u_launch (
     .clk, .rst_n,
+`ifdef CN_CU_EXEC_N1
+    .cu_exec_session_i,.cu_policy_active_i(cu_active_cam),.cu_frame_bytes_i(cu_frame_bytes),
+    .cu_bindings_i(cu_binding_counts),.ep_desc_count_i(ep_launch_count),
+`endif
     .core_backend_drained_i(core_backend_drained),
     .core_ctx_generation_flat_i(core_per_ctx_gen),
     .ep_ctx_accepted_i(ep_ctx_accepted), .ep_ctx_cancelled_i(ep_ctx_cancelled),
@@ -2564,7 +2713,11 @@ module coral_tile_scalar_top
     .desc_binding_gen_o(lc_desc_bgen), .desc_binding_off_o(lc_desc_boff),
     .desc_local_off_o(lc_desc_loff), .desc_bytes_o(lc_desc_bytes),
     .wait_events_o(lc_wait_events),
+`ifdef CN_CU_EXEC_N1
+    .mfe_term_valid_i(!cu_exec_session_i && mfe_term_valid),.mfe_term_ready_i(!cu_exec_session_i && mfe_term_valid && lc_term_ready),
+`else
     .mfe_term_valid_i(mfe_term_valid), .mfe_term_ready_i(mfe_term_valid && lc_term_ready),
+`endif
     .mfe_term_txn_i(mfe_term.txn_id),
     .mfe_desc_fire_i(lc_desc_fire),
     .mfe_desc_txn_i(lc_mfe_txn),
@@ -2626,6 +2779,10 @@ module coral_tile_scalar_top
     .PRODUCER_ID(64'd3)
   ) u_vme_engine (
     .clk_i(clk), .rst_ni(rst_n),
+`ifdef CN_CU_EXEC_N1
+    .cu_exec_session_i,.cu_live_i(cu_live),.cu_chain_i(cu_chain_active),
+    .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
+`endif
     .policy_load_valid_i(policy_load_valid_i),
     .policy_load_ready_o(policy_load_ready_o),
     .load_program_id_i(load_program_id_i), .load_version_i(load_version_i),
@@ -2747,11 +2904,17 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0] saved_owner_valid;
   logic [CONTEXT_COUNT-1:0][15:0] saved_owner_gen;
   logic [CONTEXT_COUNT-1:0][63:0] saved_lg, saved_rlg, saved_do, saved_tid, saved_ch;
+`ifdef CN_CU_EXEC_N1
+  logic [CONTEXT_COUNT-1:0][63:0] saved_exec_epoch;
+`endif
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       task_flags_collision_o <= 1'b0;
       sn_valid_q <= '0;
       task_vme_class_q <= '0;
+`ifdef CN_CU_EXEC_N1
+      saved_exec_epoch <= '0;
+`endif
       saved_owner_valid <= '0; saved_owner_gen <= '0;
       saved_lg <= '0; saved_rlg <= '0; saved_do <= '0; saved_tid <= '0; saved_ch <= '0;
     end else begin
@@ -2765,6 +2928,10 @@ module coral_tile_scalar_top
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         if (core_entry_start_valid[c]) begin
           task_vme_class_q[c] <= lc_ctx_native_class[c];
+`ifdef CN_CU_EXEC_N1
+          if(cu_exec_session_i) task_vme_class_q[c]<=cu_live[c];
+          saved_exec_epoch[c]<=ep_launch_program_flat[(c*BIND_ID_W+6)*64+:64];
+`endif
           saved_owner_gen[c] <= ep_ctx_owner[c].ctx.ctx_generation[15:0];
           saved_lg[c]  <= ep_ctx_owner[c].task_key.launch_generation;
           saved_rlg[c] <= ep_ctx_owner[c].task_key.root_launch_generation;
@@ -2779,13 +2946,20 @@ module coral_tile_scalar_top
     end
   end
 
+`ifdef CN_CU_EXEC_N1
+  `include "cu_exec_integration.svh"
+`endif
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_native_result
     assign task_flags_valid_o[c] = sn_valid[c] && !sn_valid_q[c] && sn_ok[c] && task_vme_class_q[c];
     assign task_flags_vme_valid_o[c] = sn_vme_valid[c];
     assign task_flags_ctx_generation_o[c] = sn_gen[c];
     assign task_flags_program_id_o[c] = sn_pid[c];
     assign task_flags_program_version_o[c] = sn_ver[c];
+`ifdef CN_CU_EXEC_N1
+    assign task_flags_program_epoch_o[c]=cu_exec_session_i ? saved_exec_epoch[c] : 64'(sn_epoch[c]);
+`else
     assign task_flags_program_epoch_o[c] = sn_epoch[c];
+`endif
     assign task_flags_slot_address_o[c] = sn_slot[c];
     assign task_flags_rvv_fflags_o[c] = sn_rvv[c];
     assign task_flags_rvv_vxsat_o[c] = sn_xs[c];
@@ -2813,7 +2987,11 @@ module coral_tile_scalar_top
     .ctx_native_vme_i(lc_ctx_native_class),
     .mfe_desc_valid_o(mv_desc_valid), .mfe_desc_ready_i(mv_desc_ready),
     .mfe_desc_o(mv_desc),
+`ifdef CN_CU_EXEC_N1
+    .mfe_term_valid_i(!cu_exec_session_i && mfe_term_valid), .mfe_term_fire_i(!cu_exec_session_i && mfe_term_fire_w),
+`else
     .mfe_term_valid_i(mfe_term_valid), .mfe_term_fire_i(mfe_term_fire_w),
+`endif
     .mfe_term_ready_o(mv_term_ready), .mfe_term_i(mfe_term),
     .mfe_cancel_valid_o(mv_cancel_valid),
     .mfe_cancel_txn_o(mv_cancel_txn),
@@ -2886,7 +3064,11 @@ module coral_tile_scalar_top
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_ctxwire
     assign core_cancel_gen[c*16 +: 16] = ep_ctx_owner[c].ctx.ctx_generation[15:0];
     // w4 closure: no outstanding LSU records AND no MFE inflight for the context
+`ifdef CN_CU_EXEC_N1
+    assign w4_closed[c] = (lsu_outstanding[c]==0) && !(cu_exec_session_i && (cu_outstanding[c] || vec_outstanding[c]));
+`else
     assign w4_closed[c] = (lsu_outstanding[c] == 32'd0);
+`endif
     assign no_old_inflight[c] = (lsu_outstanding[c] == 32'd0);
   end
   logic [CONTEXT_COUNT-1:0] lc_pending_launch;
@@ -2944,7 +3126,7 @@ module coral_tile_scalar_top
 
   l1_program_port #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .FETCH_OUTSTANDING(2), .SRAM_BYTES(SRAM_BYTES),
-    .FETCH_BYTES(32), .WORD_BYTES(4), .PROG_ID_W(8), .EPOCH_W(32)
+    .FETCH_BYTES(32), .WORD_BYTES(4), .PROG_ID_W(8), .EPOCH_W(32), .INSTALL_EPOCH_W(INSTALL_EPOCH_BITS)
   ) u_prog_port (
     .clk, .rst_n,
     .ins_valid(ins_valid), .ins_ready(ins_ready), .ins_addr(ins_addr),
@@ -3046,6 +3228,9 @@ module coral_tile_scalar_top
       if ((fatal_q == 32'd0) && mb_inv_err)   fatal_q <= 32'd4;
       if ((fatal_q == 32'd0) && cp_inv_err)   fatal_q <= 32'd5;
       if ((fatal_q == 32'd0) && mfe_inv_err)  fatal_q <= 32'd6;
+`ifdef CN_CU_EXEC_N1
+      if ((fatal_q==0) && cu_table_fault) fatal_q<=32'd8;
+`endif
 `ifdef CN_VME_NATIVE
       if ((fatal_q == 32'd0) && vec_bridge_inv) fatal_q <= 32'd7;
 `endif

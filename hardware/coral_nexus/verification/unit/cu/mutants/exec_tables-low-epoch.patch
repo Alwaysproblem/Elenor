@@ -1,0 +1,11 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -32,7 +32,7 @@
+     for(int cam=0;cam<SLOTS;cam++) for(int s=0;s<SLOTS;s++) begin
+       if(counted[s] && ident_valid_i[cam] && resident_i[cam] && ready_i[cam] &&
+          addr_i[64*cam+:64]==64'(s*SLOT_BYTES) && pid_i[64*cam+:64]==expected_pid[s] &&
+-         ver_i[64*cam+:64]==expected_ver[s] && epoch_i[64*cam+:64]==expected_epoch[s] &&
++         ver_i[64*cam+:64]==expected_ver[s] && epoch_i[64*cam+:32]==expected_epoch[s][31:0] &&
+          hash_i[256*cam+:256]==expected_hash[s]) begin
+         live_physical[s]=1; active_o[cam]=exec_i && complete[s] && !revoked[s] && !fault_o;
+       end

@@ -1,0 +1,1 @@
+{"module":"cu_move_span","timebase":"fullCycle","inputs":[{"name":"base_i","width":32},{"name":"span_i","width":32},{"name":"offset_i","width":32},{"name":"length_i","width":32},{"name":"extent_i","width":33}],"outputs":[{"name":"inside_o","width":1}]}

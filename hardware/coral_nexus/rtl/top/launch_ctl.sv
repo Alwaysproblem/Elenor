@@ -120,6 +120,13 @@ module launch_ctl
   localparam int unsigned BIND_ID_W = 7,
   localparam int unsigned PROG_SLOT_W = (PROG_SLOTS <= 1) ? 1 : $clog2(PROG_SLOTS)
 ) (
+`ifdef CN_CU_EXEC_N1
+  input logic cu_exec_session_i,
+  input logic [PROG_SLOTS-1:0] cu_policy_active_i,
+  input logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes_i,
+  input logic [PROG_SLOTS-1:0][5:0] cu_bindings_i,
+  input logic [CONTEXT_COUNT*64-1:0] ep_desc_count_i,
+`endif
   input  logic clk,
   input  logic rst_n,
 
@@ -227,7 +234,11 @@ module launch_ctl
   output logic         exec_ref_inc_o,
   output logic         exec_ref_dec_o,
   output logic [7:0]   exec_ref_prog_id_o,
+`ifdef CN_CU_EXEC_N1
+  output logic [63:0] exec_ref_epoch_o,
+`else
   output logic [31:0]  exec_ref_epoch_o,
+`endif
 
   // ---- mfe_l1_port placement install ----
   output logic         placement_valid_o,
@@ -326,19 +337,26 @@ module launch_ctl
     LS_IDLE, LS_PLACE, LS_BIND, LS_WINDOW, LS_ALLOC, LS_ENTRY, LS_WAIT_INSTALL, LS_DONE
   } ls_e;
   ls_e    ls_state [CONTEXT_COUNT];
-  logic [3:0]  ls_step [CONTEXT_COUNT];      // descriptor index within BIND/ALLOC
+  localparam int unsigned STEP_COUNT_W = (DESC_SLOTS < 15) ? 4 : $clog2(DESC_SLOTS+1);
+  logic [STEP_COUNT_W-1:0] ls_step [CONTEXT_COUNT];
   logic        ls_started [CONTEXT_COUNT];
   logic [63:0] entry_pc [CONTEXT_COUNT];
   logic [15:0] gen16 [CONTEXT_COUNT];
   logic        launched [CONTEXT_COUNT];     // entry pulse done; close pending
   logic        launch_native [CONTEXT_COUNT]; // task class captured at launch
   logic [7:0]  ref_prog [CONTEXT_COUNT];     // program identity of the launch
+`ifdef CN_CU_EXEC_N1
+  logic [63:0] ref_epoch [CONTEXT_COUNT], dec_pend_epoch [CONTEXT_COUNT];
+`else
   logic [31:0] ref_epoch [CONTEXT_COUNT];
+`endif
   // dec owed to install_service by a closed Context whose pulse slot was
   // taken by an inc or by an older dec; it carries the identity the launch had.
   logic        dec_pend [CONTEXT_COUNT];
   logic [7:0]  dec_pend_prog [CONTEXT_COUNT];
+`ifndef CN_CU_EXEC_N1
   logic [31:0] dec_pend_epoch [CONTEXT_COUNT];
+`endif
   // reuse edge: an advance pulse was issued for c and its native increment
   // is not yet observed (adv_base = native generation when it was issued)
   logic        adv_wait [CONTEXT_COUNT];
@@ -428,6 +446,22 @@ module launch_ctl
                               slot_policy_active_i[lc_slot_idx[c]] &&
                               slot_is_vme_i[lc_slot_idx[c]] &&
                               slot_range_active_i[lc_slot_idx[c]]);
+`ifdef CN_CU_EXEC_N1
+      if(cu_exec_session_i) begin
+        lc_native_slot[c]=1'b0;
+        lc_class_conflict[c]=lc_vme_required[c];
+        lc_native_gate_ok[c]=1'b0;
+        if(lc_slot_idx[c]<PROG_SLOTS) begin
+          int phys;
+          phys=int'(ident_addr_i[64*lc_slot_idx[c]+:64]/SLOT_BYTES);
+          if(phys>=0 && phys<PROG_SLOTS) begin
+            lc_native_gate_ok[c]=cu_policy_active_i[lc_slot_idx[c]];
+            if(lc_native_gate_ok[c] && (ep_place_reserved_bytes_i[c*64+:64]!=64'(cu_frame_bytes_i[phys]) ||
+                ep_desc_count_i[c*64+:64]!=64'(cu_bindings_i[phys]))) lc_class_conflict[c]=1'b1;
+          end
+        end
+      end
+`endif
      end
   end
 
@@ -556,11 +590,11 @@ module launch_ctl
   // table entries make the index ambiguous and are a protocol fault
   // (invariant), because the ABI pairing desc i <-> wait_events[i] is
   // positional; the kernel ABI tables are distinct-entry by construction.
-  function automatic logic [3:0] desc_index_of(
+  function automatic logic [STEP_COUNT_W-1:0] desc_index_of(
       input int c, input logic dir_in, input logic [31:0] bid, input logic [31:0] bgen,
       input logic [31:0] boff, input logic [31:0] loff, input logic [31:0] bytes,
       output logic found, output logic dup);
-    logic [3:0] idx;
+    logic [STEP_COUNT_W-1:0] idx;
     idx = '0;
     found = 1'b0;
     dup = 1'b0;
@@ -572,7 +606,7 @@ module launch_ctl
           desc_bytes_o[c][k] == bytes) begin
         if (found) dup = 1'b1;
         found = 1'b1;
-        idx = 4'(k);
+        idx = STEP_COUNT_W'(k);
       end
     end
     return idx;
@@ -626,13 +660,12 @@ module launch_ctl
     return r;
   endfunction
 
-  function automatic logic [31:0] bind_key_size(input int c, input int k);
-    logic [31:0] r;
-    logic [31:0] ext;
-    r = 32'd0;
+  function automatic mfe_extent_t bind_key_size(input int c, input int k);
+    mfe_extent_t r, ext;
+    r = '0;
     for (int j = 0; j < DESC_SLOTS; j++) begin
       if (bind_same_key(c, j, k)) begin
-        ext = desc_binding_off_o[c][j] + desc_bytes_o[c][j];
+        ext = mfe_extent_t'(desc_binding_off_o[c][j]) + mfe_extent_t'(desc_bytes_o[c][j]);
         if (ext > r) r = ext;
       end
     end
@@ -719,10 +752,10 @@ module launch_ctl
       dec_due_v[c] = dec_pend[c] || close_v[c];
       place_want[c] = (ls_state[c] == LS_PLACE) && !abort_v[c];
       bind_want[c]  = (ls_state[c] == LS_BIND) && !abort_v[c] &&
-                      (ls_step[c] < 4'(DESC_SLOTS)) && bind_installs(c, k);
+                      (ls_step[c] < STEP_COUNT_W'(DESC_SLOTS)) && bind_installs(c, k);
       win_want[c]   = (ls_state[c] == LS_WINDOW) && !abort_v[c];
       alloc_want[c] = (ls_state[c] == LS_ALLOC) && !abort_v[c] &&
-                      (ls_step[c] < 4'(DESC_SLOTS)) && (desc_bytes_o[c][k] != 32'd0) &&
+                      (ls_step[c] < STEP_COUNT_W'(DESC_SLOTS)) && (desc_bytes_o[c][k] != 32'd0) &&
                       !(alloc_backoff_q && (int'(alloc_backoff_owner_q) == c)) &&
                       !launch_native[c];
       ls_matched[c] = ident_matched(c);
@@ -778,7 +811,7 @@ module launch_ctl
   // table; the event key is the launch-time allocation of that descriptor.
   logic [3:0]  term_fifo_rd [CONTEXT_COUNT];
   logic [3:0]  term_fifo_wr [CONTEXT_COUNT];
-  logic [3:0]  txn_desc_fifo [CONTEXT_COUNT][16];  // desc index per accepted txn, FIFO order
+  logic [STEP_COUNT_W-1:0] txn_desc_fifo [CONTEXT_COUNT][16];
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -922,7 +955,7 @@ module launch_ctl
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         if (mfe_desc_fire_i && mfe_desc_txn_i[31:24] == 8'(c)) begin
           logic found, dup;
-          logic [3:0] midx;
+          logic [STEP_COUNT_W-1:0] midx;
           midx = desc_index_of(c, mfe_desc_dir_in_i, mfe_desc_binding_id_i,
                                mfe_desc_binding_generation_i, mfe_desc_binding_offset_i,
                                mfe_desc_local_offset_i, mfe_desc_bytes_i, found, dup);
@@ -1090,7 +1123,7 @@ module launch_ctl
               // install the distinct binding keys of the descriptor table,
               // one per handshake; zero-length entries and repeats of an
               // already-installed key need no presenter and step at once.
-              if (ls_step[c] >= 4'(DESC_SLOTS)) begin
+              if (ls_step[c] >= STEP_COUNT_W'(DESC_SLOTS)) begin
                 ls_state[c] <= LS_WINDOW;
                 ls_step[c] <= '0;
               end else if (!bind_installs(c, int'(ls_step[c][STEP_AW-1:0]))) begin
@@ -1106,7 +1139,11 @@ module launch_ctl
                 // step that consumes it (an install that finished late must
                 // not leave a scalar event allocation on a VME Task)
                 launch_native[c] <= lc_vme_required[c];
+`ifdef CN_CU_EXEC_N1
+                ls_state[c] <= cu_exec_session_i ? LS_WAIT_INSTALL : LS_ALLOC;
+`else
                 ls_state[c] <= LS_ALLOC;
+`endif
                 ls_step[c] <= '0;
               end
             end
@@ -1118,7 +1155,7 @@ module launch_ctl
                 // consumer, and would collide with region event names.
                 ls_state[c] <= LS_WAIT_INSTALL;
                 ls_step[c] <= '0;
-              end else if (ls_step[c] >= 4'(DESC_SLOTS)) begin
+              end else if (ls_step[c] >= STEP_COUNT_W'(DESC_SLOTS)) begin
                 ls_state[c] <= LS_WAIT_INSTALL;
                 ls_step[c] <= '0;
               end else if (desc_bytes_o[c][ls_step[c][STEP_AW-1:0]] == 32'd0) begin
@@ -1231,9 +1268,9 @@ module launch_ctl
       if (launch_gnt) begin
         exec_ref_inc_o <= 1'b1;
         exec_ref_prog_id_o <= ep_prog_word(launch_gnt_c, 0)[7:0];
-        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0];
+        exec_ref_epoch_o <= $bits(exec_ref_epoch_o)'(ep_prog_word(launch_gnt_c, 6));
         ref_prog[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 0)[7:0];
-        ref_epoch[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 6)[31:0];
+        ref_epoch[launch_gnt_c] <= $bits(exec_ref_epoch_o)'(ep_prog_word(launch_gnt_c, 6));
       end else if (dec_gnt_c >= 0) begin
         exec_ref_dec_o <= 1'b1;
         exec_ref_prog_id_o <= dec_pend[dec_gnt_c] ? dec_pend_prog[dec_gnt_c]

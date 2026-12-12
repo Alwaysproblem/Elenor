@@ -1,0 +1,9 @@
+--- a/cu_move_span.sv
++++ b/cu_move_span.sv
+@@ -8,5 +8,5 @@
+   wire [32:0] cap_end = {1'b0,base_i} + {1'b0,span_i};
+   wire [32:0] move_end = {1'b0,offset_i} + {1'b0,length_i};
+   assign inside_o = (length_i != 0) && (base_i <= offset_i) && (move_end <= cap_end) &&
+-                    (cap_end <= extent_i) && (extent_i <= 33'h1_0000_0000);
++                    ({1'b0,cap_end[31:0]} <= extent_i) && (extent_i <= 33'h1_0000_0000);
+ endmodule

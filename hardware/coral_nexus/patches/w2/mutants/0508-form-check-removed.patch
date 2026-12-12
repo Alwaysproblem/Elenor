@@ -1,0 +1,12 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala b/hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala
+--- a/hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala
++++ b/hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala
+@@ -45,7 +45,7 @@
+       )
+     ).reduce(_ || _)
+     d.rdIsX0 := inst(11, 7) === 0.U
+-    d.legal := d.isCu && formOk && d.rdIsX0
++    d.legal := d.isCu && (formOk || d.rdIsX0) // MUTANT: either condition incorrectly suffices
+     d.kind := PriorityEncoder(d.kindOH)
+     d
+   }

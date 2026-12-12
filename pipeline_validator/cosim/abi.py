@@ -647,6 +647,17 @@ class CnAbi:
     if self._vme_status is not None:
       self._vme_status.restype = ctypes.c_int
       self._vme_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(CnVmeStatus)]
+    # The dedicated N1 execution provider extension (negotiated, never
+    # assumed): present only in libcn_cosim_cu_exec_n1.so builds.
+    self._cu_exec_drive = getattr(lib, "bp_cu_exec_drive_v1", None)
+    if self._cu_exec_drive is not None:
+      self._cu_exec_drive.restype = ctypes.c_int
+      self._cu_exec_drive.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(CnIoVec),
+        ctypes.c_uint32,
+      ]
 
   def abi_info(self) -> str:
     buf = (ctypes.c_uint8 * 129)()
@@ -705,12 +716,11 @@ class CnAbi:
         )
     return list(self._slot_specs)
 
-  def drive(self, items: list[tuple[int, bytes | memoryview]]) -> int:
-    """Execute P0 `bp_drive` using preallocated staging buffers (zero per-tick heap allocation)."""
+  def _stage_drive(self, items: list[tuple[int, bytes | memoryview]]) -> bool:
     if self._sim is None:
       raise CnAbiError("NOT_BEGUN")
     if len(items) > len(self._slot_specs):
-      return CN_ERR_ARGS
+      return False
     for idx, (slot_id, data) in enumerate(items):
       mv = memoryview(data)
       n = len(mv)
@@ -729,7 +739,24 @@ class CnAbi:
         self._drive_slots[idx].bytes = ctypes.cast(tmp, ctypes.POINTER(ctypes.c_uint8))
         self._drive_slots[idx].len = n
     self._iov.slot_count = len(items)
+    return True
+
+  def drive(self, items: list[tuple[int, bytes | memoryview]]) -> int:
+    """Execute legacy P0 without granting access to the separate exec namespace."""
+    if not self._stage_drive(items):
+      return CN_ERR_ARGS
     return int(self._lib.bp_drive(self._sim, ctypes.byref(self._iov)))
+
+  def exec_drive(self, items: list[tuple[int, bytes | memoryview]]) -> int:
+    """The exec-qualified P0 over a bp_cu_exec_bind_v1 session: identical
+    staging to `drive`, routed through bp_cu_exec_drive_v1 (whose C-side
+    pre-scan refuses a wrong BIND identity or an unqualified FINAL with zero
+    side effect before anything reaches the DUT)."""
+    if self._cu_exec_drive is None:
+      raise CnAbiError("EXEC_EXTENSION_UNAVAILABLE")
+    if not self._stage_drive(items):
+      return CN_ERR_ARGS
+    return int(self._cu_exec_drive(self._sim, 1, ctypes.byref(self._iov), ctypes.sizeof(CnIoVec)))
 
   def tick(self) -> int:
     if self._sim is None:

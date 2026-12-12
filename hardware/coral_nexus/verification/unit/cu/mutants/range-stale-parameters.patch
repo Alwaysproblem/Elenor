@@ -1,0 +1,11 @@
+--- a/cu_move_submit.sv
++++ b/cu_move_submit.sv
+@@ -43,7 +43,7 @@
+   assign fire_o = eligible && desc_ready_i;
+   assign instr_ready_o = fault_o || (current && stage_valid_i && !submit_valid_i && stage_form) || fire_o;
+   always @(posedge clk_i) begin
+-    if (!current || fire_o || other_submit_fire_i || fault_o) begin
++    if (!current || other_submit_fire_i || fault_o) begin
+       fresh <= 0;
+     end else if (stage_valid_i && instr_ready_o) begin
+       fresh <= fresh | stage_field_i;

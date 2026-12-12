@@ -1,0 +1,68 @@
+// Included only by the dedicated CN_CU_EXEC_N1 concrete Tile. All facts below are functional pins.
+  assign cu_hw_tiles_o32=1; assign cu_hw_contexts_o32=CONTEXT_COUNT;
+  wire cu_phys_query=(lc_ctx_program_slot[hx_ctx*64+:64]==64'(SLOT_BYTES));
+  logic [13:0][63:0] cu_action;
+  logic [2:0][63:0] cu_binding;
+  logic [31:0] cu_input_events,cu_output_events;
+  logic [5:0] cu_chain_ordinal;
+  logic cu_action_valid;
+  cu_exec_tables #(.SLOTS(PROG_SLOTS),.SLOT_BYTES(SLOT_BYTES)) u_cu_tables(
+    .clk,.rst_n,.exec_i(cu_exec_session_i),.setup_fire_i(setup_valid_i && setup_ready_o),
+    .setup_pid_i(setup_program_id_i64),.setup_ver_i(setup_version_i64),.setup_epoch_i(setup_program_epoch_i64),
+    .setup_addr_i(setup_slot_i64),.setup_hash_i(setup_package_hash_i256),.valid_i(cu_table_valid_i),
+    .ready_o(cu_table_ready_o),.slot_i(cu_table_slot_i),.index_i(cu_table_index_i),.count_i(cu_table_count_i),
+    .word_i(cu_table_word_i64),.resident_i(is_resident),.ready_i(is_ready),.ident_valid_i(ident_valid & is_slot_valid),
+    .pid_i(ident_pid),.ver_i(ident_ver),.epoch_i(ident_epoch),.addr_i(ident_addr),.hash_i(ident_hash),
+    .active_o(cu_active_cam),.fault_o(cu_table_fault),.query_slot_i(cu_phys_query),.query_action_i(nx_instr[19:15]),
+    .action_o(cu_action),.binding_o(cu_binding),.action_valid_o(cu_action_valid),.frame_o(cu_frame_bytes),
+    .stack_top_o(cu_stack_tops),.bindings_o(cu_binding_counts),.actions_o(),.pairs_o(),
+    .inbound_events_o(cu_input_events),.outbound_events_o(cu_output_events),.chain_ordinal_o(cu_chain_ordinal));
+  logic [CONTEXT_COUNT-1:0][63:0] cu_epoch_full;
+  logic [CONTEXT_COUNT-1:0][5:0] cu_desc_counts;
+  for(genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_eligible
+    wire [PROG_SLOT_W-1:0] cam=lc_ctx_slot[c];
+    wire [447:0] identity=ep_launch_program_flat[c*448+:448];
+    wire same_slot=lc_ctx_slot_valid[c] && ident_valid[cam] && is_slot_valid[cam] &&
+      ident_pid[cam*64+:64]==identity[0+:64] && ident_ver[cam*64+:64]==identity[64+:64] &&
+      ident_hash[cam*256+:256]==identity[128+:256] && ident_epoch[cam*64+:64]==identity[384+:64] &&
+      ident_addr[cam*64+:64]==lc_ctx_program_slot[c*64+:64];
+    wire phys=lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES);
+    assign cu_epoch_full[c]=identity[384+:64];
+    assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
+    assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
+    cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
+      .invalidate_i(ep_ctx_cancelled[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
+      .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam]),.program_ready_i(is_ready[cam] && is_resident[cam]),
+      .task_setup_ready_i(lc_setup_ready[c] && ep_place_valid[c] && ep_ctx_accepted[c] &&
+        cu_frame_bytes[phys]==ep_place_reserved[c*64+:64] && cu_stack_tops[phys]<=cu_frame_bytes[phys] &&
+        (cu_stack_tops[phys][3:0]==0) && ep_place_ctx_gen[c*64+:64]==ep_ctx_owner[c].ctx.ctx_generation),
+      .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
+  end
+  cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS)) u_cu_issue(
+    .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(nx_rs1),
+    .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
+    .engine_closed_i(cu_engine_closed & core_backend_drained & vec_drain & ~vec_outstanding & {CONTEXT_COUNT{!zvt_busy}}),
+    .owner_i(ep_ctx_owner),.issue_gen_i(nx_owner_ctx_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
+    .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_action),.bind_cap_i(cu_binding),
+    .chain_ordinal_i(cu_chain_ordinal),.input_mask_i(cu_input_events),.output_mask_i(cu_output_events),
+    .descs_i(ep_launch_desc_flat),.desc_count_i(cu_desc_counts),.early_live_i(cu_early_live),.early_known_i(cu_early_known),
+    .early_start_i(cu_early_start),.early_len_i(cu_early_len),.legacy_fire_i(hx_adp_valid && cu_legacy_ready && !cu_legacy_fault),
+    .bridge_live_i({cu_vheld,vdbus_valid}),.bridge_write_i({cu_vwrite,vdbus_write}),
+    .bridge_ctx_i({cu_vctx,32'(vdbus_owner.ctx_slot)}),.bridge_addr_i({cu_vaddr,vdbus_addr}),
+    .bridge_len_i({cu_vbytes,32'(vdbus_size)}),
+    .legacy_pass_o(cu_legacy_pass),.ready_o(cu_issue_ready),.fault_o(cu_issue_fault),.rsp_o(cu_issue_rsp),
+    .mfe_valid_o(cu_desc_valid),.mfe_ready_i(mfe_desc_mux_ready),.mfe_o(cu_desc),.term_valid_i(mfe_term_valid),
+    .term_i(mfe_term),.term_ready_o(cu_term_ready),.cancel_valid_o(cu_cancel_valid),.cancel_txn_o(cu_cancel_txn),
+    .alloc_valid_o(cu_alloc_valid),.alloc_can_i(cu_alloc_can),.alloc_reject_i(ev_alloc_reject),.alloc_key_o(cu_alloc_key),
+    .alloc_kind_o(cu_alloc_kind),.comp_valid_o(cu_comp_valid),.comp_ready_i(ev_comp_ready[0]),.comp_o(cu_comp),
+    .wait_valid_o(cu_wait_valid),.wait_key_o(cu_wait_key),.wait_ready_i(ev_wait_ready),.wait_reject_i(ev_wait_reject),
+    .wait_park_i(ev_wait_park),.wait_dok_i(ev_wait_dok),.wait_dfail_i(ev_wait_dfail),
+    .armed_i(ev_armed),.wake_ok_i(ev_wake_ok),.wake_fail_i(ev_wake_fail),.outstanding_o(cu_outstanding),
+    .chain_active_o(cu_chain_active),.any_protocol_error_o(cu_stale_terminal));
+  assign hx_adp_ready=cu_exec_session_i && !cu_legacy_pass ? cu_issue_ready : cu_legacy_ready;
+  assign nx_rsp=cu_exec_session_i && !cu_legacy_pass ? cu_issue_rsp : cu_legacy_rsp;
+  assign hx_fault=cu_issue_fault || cu_legacy_fault;
+  assign hx_fault_code=cu_issue_fault ? 64'(c034_reset_pkg::FC_INVALID_DESCRIPTOR) : cu_legacy_fault_code;
+  assign hx_fault_abi=cu_issue_fault ? FAB_OPERAND_DOMAIN : cu_legacy_fault_abi;
+  assign hx_fault_csr=cu_issue_fault ? nx_instr[31:20] : cu_legacy_fault_csr;
+  assign hx_fault_opseq=cu_issue_fault ? 64'(nx_owner_op_seq) : cu_legacy_fault_opseq;

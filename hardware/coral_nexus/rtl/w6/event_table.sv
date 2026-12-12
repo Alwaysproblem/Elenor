@@ -94,6 +94,11 @@ module event_table
   input  logic                        clk_i,
   input  logic                        rst_ni,
 
+`ifdef CN_CU_EXEC_N1
+  output logic cu_alloc_can_o,
+  input logic [CONTEXT_COUNT-1:0] cu_cancel_i,
+  input context_key_t [CONTEXT_COUNT-1:0] cu_cancel_ctx_i,
+`endif
   // event registration (producer bound here, kind fixed)
   input  logic                        alloc_valid_i,
   input  event_key_t                  alloc_key_i,
@@ -397,6 +402,9 @@ module event_table
   assign alloc_full     = alloc_route_ok && !alloc_dup_live && !alloc_free_ok;
   assign alloc_fire     = alloc_valid_i && alloc_route_ok && !alloc_dup_live && alloc_free_ok
                           && !seg_freeze;  // no new allocation on MARK/abandon
+`ifdef CN_CU_EXEC_N1
+  assign cu_alloc_can_o = alloc_route_ok && !alloc_dup_live && alloc_free_ok && !seg_freeze;
+`endif
   assign alloc_ready_o  = alloc_fire;  // full is a plain stall, never a reject
   assign alloc_reject_o = alloc_valid_i && (!alloc_route_ok || alloc_dup_live);
 
@@ -502,6 +510,9 @@ module event_table
     for (int unsigned c = 0; c < CONTEXT_COUNT; c++) begin
       rec_issue_valid[c] = wait_go && !seg_freeze && (int'(c) == wait_bank);
       rec_fault_valid[c] = fault_route_ok && (int'(c) == fault_bank);
+`ifdef CN_CU_EXEC_N1
+      if (cu_cancel_i[c]) rec_fault_valid[c] = 1'b1;
+`endif
     end
   end
 
@@ -560,7 +571,11 @@ module event_table
       .wake_fail_o    (rec_wake_fail[gc]),
       .release_o      (rec_release[gc]),
       .fault_valid_i  (rec_fault_valid[gc]),
+`ifdef CN_CU_EXEC_N1
+      .fault_gen_i    (cu_cancel_i[gc] ? cu_cancel_ctx_i[gc].ctx_generation : fault_ctx_i.ctx_generation)
+`else
       .fault_gen_i    (fault_ctx_i.ctx_generation)
+`endif
     );
   end
 
@@ -656,6 +671,15 @@ module event_table
             if (dec_fut[b][f]) begin
               tbl_q[b][f].future_uses <= tbl_q[b][f].future_uses - word_t'(1);
             end
+`ifdef CN_CU_EXEC_N1
+            // Cancel voids only this private owner's unused declaration, after a real terminal.
+            // A registered waiter still owns its reference until wait_record actually releases it.
+            if(cu_cancel_i[b] && tbl_q[b][f].live && tbl_q[b][f].key.scope==EV_SCOPE_TASK_PRIVATE &&
+               tbl_q[b][f].key.ctx==cu_cancel_ctx_i[b] && status_is_terminal(eff_status(int'(b),int'(f))) &&
+               int'(tbl_q[b][f].consumer_refs)+dref[b][f]==0) begin
+              tbl_q[b][f].future_uses<='0; tbl_q[b][f].live<=1'b0;
+            end
+`endif
             if (abandon_fire && tbl_q[b][f].live && (tbl_q[b][f].status != EV_PENDING) &&
                 (tbl_q[b][f].consumer_refs == '0)) begin
               tbl_q[b][f].future_uses <= word_t'(0);  // dead future declarations

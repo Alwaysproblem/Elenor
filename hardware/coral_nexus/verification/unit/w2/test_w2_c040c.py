@@ -46,8 +46,18 @@ def _pins() -> dict[str, str]:
 
 def check_evidence(evidence: Path) -> None:
   """Grade executed JUnit cases, never compiler failures or assertion-message wording."""
-  green = list(ET.parse(evidence / "green.xml").getroot().iter("testcase"))
-  assert len(green) == 2 and all(case.find("failure") is None for case in green)
+  c2 = "C2 real Core same-PC same-rd ownership and credit reuse"
+  mask = "C048 normal read beat mask covers same-row cells outside the lead window"
+  expected = {c2, "C1 real Core same-PC same-rd ownership and credit reuse", mask}
+
+  def bank_cases(xml: str) -> dict[str, ET.Element]:
+    cases = list(ET.parse(evidence / xml).iter("testcase"))
+    by_name = {case.attrib["name"]: case for case in cases}
+    assert set(by_name) == expected and len(cases) == len(expected), xml
+    assert all(case.find("error") is None and case.find("skipped") is None for case in cases), xml
+    return by_name
+
+  assert all(case.find("failure") is None for case in bank_cases("green.xml").values())
   log = (evidence / "green.log").read_text()
   for n in (1, 2):
     assert f"C040C_BANK_PASS contexts={n} requests={21*n} retired={27*n}" in log
@@ -63,8 +73,12 @@ def check_evidence(evidence: Path) -> None:
   assert "C040C_FLOAT_PASS cases=3" in (evidence / "float.log").read_text()
   for index, name in enumerate(MUTANTS):
     assert int((evidence / f"red-{index}.rc").read_text()) != 0, f"escaped mutant: {name}"
-    cases = list(ET.parse(evidence / f"red-{index}.xml").getroot().iter("testcase"))
-    assert len(cases) == 2 and any(case.find("failure") is not None for case in cases), name
+    cases = bank_cases(f"red-{index}.xml")
+    failure = cases[c2].find("failure")
+    assert failure is not None and failure.attrib["type"].endswith(
+      ("FailedExpectationException", "AssertionFailed", "TestFailedException")
+    ), name
+    assert cases[mask].find("failure") is None, name
     assert "C040C_BANK_PASS contexts=2 " not in (evidence / f"red-{index}.log").read_text(), name
 
 

@@ -437,3 +437,108 @@ entries:
     dst: nexus/top/c033_alloc_arbiter.sv
     mode: add
   # Pinned RVV include closure for the native VME closure (rvv_backend.svh et al.).
+  # ---------------------------------------------------------------------------
+  # T004 CN_CU_EXEC_N1: the dedicated N=1 execution provider closure. RTL is
+  # Main-owned; the provider/build wiring is ProviderBuild-owned. Every dst is
+  # absent upstream (mode add).
+  # ---------------------------------------------------------------------------
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_entry_class_gate.sv
+    dst: nexus/top/cu_entry_class_gate.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_move_ledger.sv
+    dst: nexus/top/cu_move_ledger.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/helper_mfe_order.sv
+    dst: nexus/top/helper_mfe_order.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_exec_tables.sv
+    dst: nexus/top/cu_exec_tables.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_tile_issue.sv
+    dst: nexus/top/cu_tile_issue.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_exec_integration.svh
+    dst: nexus/top/cu_exec_integration.svh
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/cu_move_span.sv
+    dst: nexus/scalar/cu_move_span.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/cu_move_submit.sv
+    dst: nexus/scalar/cu_move_submit.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/generated/cu_exec_carriers.svh
+    dst: nexus/scalar/cu_exec_carriers.svh
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/gen_core_wrap.py
+    dst: nexus/top/gen_core_wrap.py
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/CuExecCarrierParams.scala
+    dst: hdl/chisel/src/coralnpu/scalar/CuExecCarrierParams.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/CuExecCarriers.scala
+    dst: hdl/chisel/src/coralnpu/scalar/CuExecCarriers.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/CuExecEarlyObligations.scala
+    dst: hdl/chisel/src/coralnpu/scalar/CuExecEarlyObligations.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/unit/w2/W2_06_cu_exec_carrier_spec.scala
+    dst: hdl/chisel/src/coralnpu/verification/w2/W2_06_cu_exec_carrier_spec.scala
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/generated/cn_messages.h
+    dst: nexus/protocol/cn_messages.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_exec_n1_candidate.json
+    dst: nexus/protocol/cu_exec_n1_candidate.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json
+    dst: nexus/protocol/CU_PROTOCOL_FREEZE.v2.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/configs/cu_c2_n1.yaml
+    dst: nexus/protocol/cu_c2_n1.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_exec_n1_provider.inc
+    dst: sim/cabi/cu_exec_n1_provider.inc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_exec_bind_check.c
+    dst: sim/cabi/cu_exec_bind_check.c
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_exec_bind_check.h
+    dst: sim/cabi/cu_exec_bind_check.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/contracts/cu_exec_n1_candidate.h
+    dst: sim/cabi/cu_exec_n1_candidate.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/contracts/cu_exec_n1_table.h
+    dst: sim/cabi/cu_exec_n1_table.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/verification/contracts/cu_exec_n1_store.h
+    dst: sim/cabi/cu_exec_n1_store.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/scripts/lib/gen_cu_exec_n1_table.py
+    dst: sim/cabi/cn_cu_exec_n1_table_gen.py
+    mode: add

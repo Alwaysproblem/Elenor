@@ -34,3 +34,7 @@ coralnpu:w3/0407-c048-rvv-interface.patch
 coralnpu:w2/0408-c048-scalar-interface.patch
 coralnpu:w3/0409-c048-rvv-store-retire.patch
 coralnpu:w2/0410-c053-rob-cancel-cf-drain.patch
+coralnpu:w2/0508-cu-exec-n1-carrier-decode.patch
+coralnpu:w2/0509-cu-exec-n1-core-issue.patch
+coralnpu:w2/0510-cu-exec-n1-emit-build.patch
+coralnpu:w2/0511-rvv-flag-export-without-vme.patch

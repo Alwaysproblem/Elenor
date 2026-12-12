@@ -34,9 +34,8 @@
 //      lane-state aliasing).
 //  10. An idle successor lane retaining a foreign-Context tag does not alias
 //      lane 0's payload.
-//  11. A trap in one Context stops the whole batch: younger lanes of OTHER
-//      Contexts are suppressed AND do not publish to their working snapshot
-//      (global trap prefix for emission and publication alike).
+//  11. A trap stops later lanes of its own Context, not the peer Context:
+//      configuration emission, register writeback and snapshot publication agree.
 //
 // Built and executed with the locked toolchain by test_w2_c027.py.
 `timescale 1ns/1ps
@@ -758,11 +757,9 @@ module tb_native_config;
     settle();
     check_ctx_state(0, 1'b1, 32'd9, 32'(SEW8), 1'b0, "A after idle-successor");
 
-    // ---- 11. A trap in one Context stops the whole batch: lane 0's A op
-    //          traps (vill), lane 1's B vset is suppressed AND must not
-    //          publish to B's working snapshot (global trap-prefix for both
-    //          emission and publication — no shadow advance without emit).
-    $display("TB_NATIVE_CONFIG: trap stops batch globally");
+    // ---- 11. W3 0202 made the settlement trap prefix per Context. This is
+    //          local settlement of already captured lanes, not new issue after fail-stop.
+    $display("TB_NATIVE_CONFIG: trap isolates only its own Context");
     // Reuse Context A: reset its snapshot so it is vill again.
     @(negedge clk);
     ctx_reset_i = 2'b01;
@@ -777,15 +774,33 @@ module tb_native_config;
         3'd0);
     check_bit(trap_valid_o, 1'b1, "mixed trap valid");
     check_val(trap_data_o.rob_tag, KEY_A3, "mixed trap rob_tag");
-    check_bit(cfg_valid_o[1], 1'b0, "mixed trap lane1 cfg suppressed");
-    check_bit(reg_write_valid_o[1], 1'b0, "mixed trap lane1 reg_write suppressed");
+    check_bit(cfg_valid_o[0], 1'b0, "faulting A lane cannot publish config");
+    check_bit(reg_write_valid_o[0], 1'b0, "faulting A lane cannot write rd");
+    check_bit(cfg_valid_o[1], 1'b1, "B config survives A trap");
+    check_val(cfg_tag_o[1], KEY_B2, "peer config belongs to B");
+    check_val(32'(cfg_vl_o[1]), 32'd6, "peer B config payload");
+    check_bit(reg_write_valid_o[1], 1'b1, "B rd survives A trap");
+    check_val(reg_write_tag_o[1], KEY_B2, "peer writeback belongs to B");
+    check_val(32'(reg_write_addr_o[1]), 32'd5, "peer B rd index");
+    check_val(reg_write_data_o[1], 32'd6, "peer B rd data");
     check_bit(cmd_valid_o[0], 1'b0, "mixed trap lane0 cmd suppressed");
-    check_bit(cmd_valid_o[1], 1'b0, "mixed trap lane1 cmd suppressed");
+    check_bit(cmd_valid_o[1], 1'b0, "vset has no backend arithmetic command");
     settle();
-    // B's working snapshot must be UNCHANGED (vl=4 SEW32 from the prime):
-    // publication stopped at the trap exactly like emission did.
-    check_ctx_state(1, 1'b1, 32'd4, 32'(SEW32), 1'b0, "B shadow unchanged after trap");
+    check_ctx_state(1, 1'b1, 32'd6, 32'(SEW8), 1'b0, "B published its own configuration");
     check_ctx_state(0, 1'b1, 32'd0, 32'(SEW8), 1'b1, "A stays reset after mixed trap");
+
+    // Identical instructions and drain conditions; only lane 1's owner changes to A.
+    // Removing trap-prefix suppression entirely would incorrectly publish this vset.
+    dispatch_dual(make_inst(KEY_A3, vadd_vv_bits(5'd1, 5'd2, 5'd3)),
+                  make_inst(KEY_A2, vsetvli_bits(5'd5, 5'd5, SEW8, LMUL1, 1'b1, 1'b1)), 3'd0);
+    check_bit(trap_valid_o, 1'b1, "same-owner trap valid");
+    check_val(trap_data_o.rob_tag, KEY_A3, "same-owner trap tag");
+    check_bit(cfg_valid_o[1], 1'b0, "A trap blocks younger A config");
+    check_bit(reg_write_valid_o[1], 1'b0, "A trap blocks younger A writeback");
+    check_bit(|cmd_valid_o, 1'b0, "no same-owner backend command escapes trap");
+    settle();
+    check_ctx_state(0, 1'b1, 32'd0, 32'(SEW8), 1'b1, "A trap blocks younger snapshot");
+    check_ctx_state(1, 1'b1, 32'd6, 32'(SEW8), 1'b0, "B unchanged by same-owner trap");
 
     if (errors == 0) begin
       $display("TB_NATIVE_CONFIG ALL PASS");

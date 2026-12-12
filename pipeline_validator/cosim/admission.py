@@ -60,6 +60,7 @@ from .tile_port import BoundaryMessage, TaskKey, wire_message_seq
 if TYPE_CHECKING:  # tile_group imports this module at module scope; stay import-cycle free
   from ..tile import TileAdmission
   from ..tile_group import TileGroup, _GridRoute
+  from .cu_exec_projection import CuExecProjection
 
 # Legal ACK outcomes per issued stage (native endpoint contract).  An outcome
 # outside a stage's set is malformed and authorizes nothing.
@@ -183,6 +184,7 @@ class AdmissionCoordinator:
     # external Task with no registered launch is a configuration fault, never
     # a silent default.
     self._launches: dict[tuple[str, int], _LaunchRegistration] = {}
+    self._exec_programs: dict[int, frozenset[tuple[ProgramIdentity, int]]] = {}
     # An optional host scheduling policy can delay an otherwise legal FINAL. It cannot
     # bypass program readiness, change its owner, or block cancellation/cleanup.
     self.final_issue_policy: Callable[[AdmissionTicket, int], bool] | None = None
@@ -1097,6 +1099,26 @@ class AdmissionCoordinator:
 
   # ---- v6 launch binding ---------------------------------------------------
 
+  def restrict_exec_programs(self, tile: int, programs: tuple[CuExecProjection, ...]) -> None:
+    """Install the Group's pre-enqueue *restriction* once, before admission. It grants no DUT entry.
+
+    The exec provider must bind the same projections to its native session and recheck the bytes at
+    P0. Checking here as well means an unauthorized BIND does not spend a CTRL sequence or credit:
+    the held ticket goes through the ordinary keyed ROLLBACK/COMPENSATED exchange instead.
+    """
+    if self._next_txn_id != 1 or tile in self._exec_programs:
+      raise AdmissionProtocolError("CU_EXEC_MODE_LOCKED: install before the first ticket")
+    keys = frozenset(
+      (
+        ProgramIdentity(p.identity.program_id, p.identity.program_version, p.identity.package_hash),
+        p.identity.program_epoch,
+      )
+      for p in programs
+    )
+    if not keys or len(keys) != len(programs):
+      raise AdmissionProtocolError("CU_EXEC_IDENTITY: expected distinct Loader program commitments")
+    self._exec_programs[tile] = keys
+
   def register_launch(
     self,
     binding_id: str,
@@ -1255,6 +1277,16 @@ class AdmissionCoordinator:
         raise ValueError("launch descriptors disagree with the compiled control plane")
       entries = launch_descriptors(route.binding, logical_task_id=ticket.task.task_id)
       epoch = self.group.program_table.program_epoch(launch.identity, ticket.tile_id)
+      exec_programs = self._exec_programs.get(ticket.tile_id)
+      if exec_programs is not None and (launch.identity, epoch) not in exec_programs:
+        raise ValueError("CU_EXEC_BIND_UNAUTHORIZED: program identity is not bound to this exec session")
+      if exec_programs is not None:
+        # On the CU path binding ordinals mean sealed formal order, not the order a tile program
+        # first moved each view. Verify the exact bijection before reserving a wire sequence.
+        by_handle = {d["handle"]: d for d in entries}
+        if len(by_handle) != len(entries) or set(by_handle) != set(route.binding.actuals):
+          raise ValueError("CU_EXEC_BIND_UNAUTHORIZED: live moves are not a bijection onto the CU views")
+        entries = [{**by_handle[handle], "index": i} for i, handle in enumerate(route.binding.actuals)]
       layout = route.binding.tile_program.layout
       assert layout is not None
       records: list[dict[str, int]] = []

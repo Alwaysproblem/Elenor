@@ -60,9 +60,7 @@ def build(name: str, config: Path, out: Path) -> subprocess.CompletedProcess[str
   )
 
 
-@pytest.fixture(scope="module")
-def packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-  root = tmp_path_factory.mktemp("cu-programs")
+def build_releases(root: Path) -> dict[str, Path]:
   result = {}
   for name in (*NAMES, "rvv_add"):
     out = root / name
@@ -70,6 +68,11 @@ def packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     result[name] = out
   return result
+
+
+@pytest.fixture(scope="module")
+def packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+  return build_releases(tmp_path_factory.mktemp("cu-programs"))
 
 
 def release(root: Path, target: Path = CU):

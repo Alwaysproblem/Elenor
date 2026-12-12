@@ -1,0 +1,98 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -326,7 +326,7 @@
+   }
+ }
+ 
+-class Dispatch(p: Parameters) extends Module {
++class Dispatch(p: Parameters, cuExecN1: Boolean = false) extends Module {
+   val io = IO(new Bundle {
+     // Core controls.
+     val halted    = Input(Bool())
+@@ -393,6 +393,21 @@
+       val fault    = Output(Bool())
+     }
+ 
++    // T004 CU exec N1 (this variant only): the six nexus.cu.* carriers. Exactly the
++    // nexusHelper discipline — `req.valid` presents a LEGAL CU carrier (only-form rule
++    // of cu_carriers.yaml: CSRRWI rd=x0 for the two index carriers, CSRRW rd=x0 for the
++    // four parameter carriers) instead of the architectural CSR unit; the lane pops on
++    // the accepting handshake; a fault verdict is consumed-with-fault through csrFault.
++    // Any other access to one of the six addresses is an illegal carrier (CU_CARRIER_FORM)
++    // and keeps the illegal-instruction fault.
++    val cuCarrier = if (cuExecN1) Some(new Bundle {
++      val req      = Output(Valid(new NexusCuCarrier(p)))
++      val ready    = Input(Bool())
++      val rsp      = Input(UInt(NexusHelperRsp().getWidth.W))
++      val accepted = Output(Bool())
++      val fault    = Output(Bool())
++    }) else None
++
+     // LSU interface.
+     val lsu              = Vec(p.instructionLanes, Decoupled(new LsuCmd(p)))
+     val lsuQueueCapacity = Input(UInt(3.W))
+@@ -447,7 +462,7 @@
+   })
+ }
+ 
+-class DispatchV2(p: Parameters) extends Dispatch(p) {
++class DispatchV2(p: Parameters, cuExecN1: Boolean = false) extends Dispatch(p, cuExecN1) {
+   // Decode instructions
+   val decodedInsts = (0 until p.instructionLanes).map(i =>
+     DecodeInstruction(p, i, io.inst(i).bits.addr, io.inst(i).bits.inst, io.csrFrm.getOrElse(0.U))
+@@ -1117,7 +1132,13 @@
+       val declCarrierOk = if (!p.enableVme) true.B else (!isDeclAddr ||
+         (csr.valid && csr.bits === CsrOp.CSRRW && isDeclImm && rdAddr(i) === 0.U &&
+           (!isDeclStartEnd || rs1Addr(0) === 0.U)))
+-      val csr_op_valid     = csr_address_valid && !helper.isHelper &&
++      // T004: a decoded nexus.cu.* address belongs to the CU carrier path in this
++      // variant, never to the architectural CSR unit; a LEGAL carrier is presented on
++      // io.cuCarrier, every other access keeps the illegal-carrier fault.
++      val cuDecoded = if (cuExecN1) Some(CuExecCarrierDecode(io.inst(0).bits.inst)) else None
++      val cuHit   = cuDecoded.map(_.isCu).getOrElse(false.B)
++      val cuLegal = cuDecoded.map(_.legal).getOrElse(false.B)
++      val csr_op_valid     = csr_address_valid && !helper.isHelper && !cuHit &&
+         !(is_csr_write && is_csr_read_only) && declCarrierOk
+       // W2-04 (CFG-05): the old cross-Context `rvvIdle` read gate for vxsat/vcsr/mtype
+       // is DELETED, and so is the global FloatCore-queue-ready term: a CSR access never
+@@ -1131,8 +1152,8 @@
+       io.csr.bits.rs1   := rs1Addr(i)
+       io.csr.bits.op    := csr.bits
+       io.csr.bits.imm   := io.inst(0).bits.inst(14)
+-      io.csrFault(0)    := (csr.valid && !csr_op_valid && tryDispatch && !helper.legal) ||
+-        io.nexusHelper.fault
++      io.csrFault(0)    := (csr.valid && !csr_op_valid && tryDispatch && !helper.legal && !cuLegal) ||
++        io.nexusHelper.fault || io.cuCarrier.map(_.fault).getOrElse(false.B)
+       io.nexusHelper.req.valid     := tryDispatch && csr.valid && helper.legal
+       io.nexusHelper.req.bits.inst := io.inst(0).bits.inst
+       io.nexusHelper.req.bits.kind := helper.kind
+@@ -1144,6 +1165,19 @@
+         !NexusHelperVerdict.accepting(io.nexusHelper.rsp)
+       io.nexusHelper.accepted := io.nexusHelper.req.valid && io.nexusHelper.ready &&
+         NexusHelperVerdict.accepting(io.nexusHelper.rsp)
++      // T004: same verdict discipline for the CU carriers. The operand rides the SCore
++      // issue payload (architectural rs1 value for CSRRW params, uimm5 for CSRRWI index
++      // carriers); the decode here only carries the instruction, kind and uimm.
++      io.cuCarrier.foreach { cu =>
++        cu.req.valid     := tryDispatch && csr.valid && cuLegal
++        cu.req.bits.inst := io.inst(0).bits.inst
++        cu.req.bits.kind := cuDecoded.get.kind
++        cu.req.bits.uimm := io.inst(0).bits.inst(19, 15)
++        cu.fault := cu.req.valid && cu.ready &&
++          !NexusHelperVerdict.accepting(cu.rsp)
++        cu.accepted := cu.req.valid && cu.ready &&
++          NexusHelperVerdict.accepting(cu.rsp)
++      }
+     } else {
+       io.csrFault(i) := false.B
+     }
+@@ -1179,6 +1213,8 @@
+         // C040b: an accepted helper carrier is a dispatched lane (it pops exactly once, on
+         // the genuine adapter handshake); a stalled or faulted one is not.
+         Option.when(i == 0)(Seq(io.csr.valid, io.nexusHelper.accepted, fenceValid)).getOrElse(Seq()) ++
++        // T004: an accepted CU carrier pops its lane exactly once, the same way.
++        Option.when(i == 0 && cuExecN1)(Seq(io.cuCarrier.get.accepted)).getOrElse(Seq()) ++
+         Option.when(p.enableRvv)(Seq(io.rvv.get(i).fire)).getOrElse(Seq()) ++
+         Option.when(p.enableFloat && i == 0)(Seq(io.float.get.fire)).getOrElse(Seq())
+     // C028 NEGATIVE MUTANT SITE (non-prefix dispatch).

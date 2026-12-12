@@ -19,6 +19,12 @@ exports_files([
     "cn_cu.h",
     "cn_sha256.h",
     "cn_vme.h",
+    "cu_exec_n1_provider.inc",
+    "cu_exec_bind_check.c",
+    "cu_exec_bind_check.h",
+    "cu_exec_n1_candidate.h",
+    "cu_exec_n1_table.h",
+    "cu_exec_n1_store.h",
     "cu_provider_caps_c2.json",
 ])
 
@@ -54,6 +60,34 @@ genrule(
           "$(location cu_provider_caps_c2.json) " +
           "$(location //nexus:protocol/cn_layout.json) $@",
     tools = ["cn_cu_table_gen.py"],
+)
+
+# cu_exec bind decode: the wire TASK_BIND identity checker compiled into the
+# dedicated N1 provider (pure C, no DUT).
+genrule(
+    name = "cn_messages_copy",
+    srcs = ["//nexus:protocol/cn_messages.h"],
+    outs = ["cn_messages.h"],
+    cmd = "cp $(location //nexus:protocol/cn_messages.h) $@",
+)
+
+# cn_cu_exec_n1_table.h seals the dedicated N1 provider identity: the raw
+# candidate contract digest, the canonical cu_c2_n1 target capabilities digest
+# and the sealed T002 r2 predecessor, plus the fixed A/B slot geometry and the
+# Frame limit. Every disagreement between the artifacts fails the build.
+genrule(
+    name = "cn_cu_exec_n1_table_gen",
+    srcs = [
+        "//nexus:protocol/cu_exec_n1_candidate.json",
+        "//nexus:protocol/CU_PROTOCOL_FREEZE.v2.json",
+        "//nexus:protocol/cu_c2_n1.yaml",
+    ],
+    outs = ["cn_cu_exec_n1_table.h"],
+    cmd = "python3 $(location cn_cu_exec_n1_table_gen.py) " +
+          "$(location //nexus:protocol/cu_exec_n1_candidate.json) " +
+          "$(location //nexus:protocol/CU_PROTOCOL_FREEZE.v2.json) " +
+          "$(location //nexus:protocol/cu_c2_n1.yaml) $@",
+    tools = ["cn_cu_exec_n1_table_gen.py"],
 )
 
 # c++17 is not a preference but a hard requirement: @verilator//:libverilator
@@ -197,4 +231,62 @@ cc_binary(
     name = "libcn_cosim_cu_c2.so",
     linkshared = True,
     deps = [":cn_abi_cu_c2"],
+)
+
+# ---- CN_CU_EXEC_N1: the dedicated N=1 execution provider (T004) -----------
+# The ONLY library exporting bp_cu_exec_caps/bind/attach/drive_v1. It links
+# the cu_exec_n1 oneTile model (same top file, +define+CN_CU_EXEC_N1 adds the
+# exec session/table/final-key ports) and compiles cn_abi.cc with the exec
+# extension plus the VME carriers and the v1 receiver (whose mutators refuse
+# exec handles and vice versa). Legacy builds are untouched: no old .so is
+# renamed or redefined.
+cc_library(
+    name = "cu_exec_bind_check",
+    srcs = ["cu_exec_bind_check.c"],
+    hdrs = ["cu_exec_bind_check.h", "cn_abi.h", ":cn_messages_copy"],
+    includes = ["."],
+    copts = ["-Wall", "-Wextra", "-fPIC"],
+)
+
+cc_library(
+    name = "cn_abi_cu_exec_n1",
+    srcs = ["cn_abi.cc"],
+    hdrs = [
+        "cn_abi.h",
+        "cn_cu.h",
+        "cn_sha256.h",
+        "cn_vme.h",
+        "cn041_probe.inc",
+        "cu_exec_n1_provider.inc",
+        "cu_exec_n1_candidate.h",
+        "cu_exec_n1_table.h",
+        "cu_exec_n1_store.h",
+        ":cn_slot_table_gen",
+        ":cn_cu_table_gen",
+        ":cn_messages_copy",
+        ":cn_cu_exec_n1_table_gen",
+    ],
+    copts = _CABI_COPTS + [
+        "-DCN_TILE_SCALAR_TOP",
+        "-DCN_VME_NATIVE",
+        "-DCN_CU_NATIVE",
+        "-DCN_CU_EXEC_N1",
+        "-DCN_CU_CONTEXT_COUNT=2u",
+        "-DCN_CU_VME_INSTANCES=1u",
+        "-DCN_CU_PROG_SLOTS=2u",
+        "-DCN_CU_NUMERIC_PROFILE_ID=\\\"w3_bf16_fp32_rod_v1\\\"",
+    ],
+    includes = ["."],
+    alwayslink = True,
+    deps = [
+        ":cu_exec_bind_check",
+        "//nexus:coral_tile_scalar_top_cu_exec_n1",
+        "@verilator//:libverilator",
+    ],
+)
+
+cc_binary(
+    name = "libcn_cosim_cu_exec_n1.so",
+    linkshared = True,
+    deps = [":cn_abi_cu_exec_n1"],
 )

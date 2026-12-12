@@ -1,7 +1,7 @@
 diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
 --- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
 +++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
-@@ -1131,7 +1131,8 @@ class DispatchV2(p: Parameters) extends Dispatch(p) {
+@@ -1163,7 +1163,8 @@
        // and every unused encoding never accept the carrier.
        io.nexusHelper.fault := io.nexusHelper.req.valid && io.nexusHelper.ready &&
          !NexusHelperVerdict.accepting(io.nexusHelper.rsp)
@@ -9,5 +9,5 @@ diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coraln
 +      // C040b MUTANT ready-ignored: the lane pops without the adapter handshake.
 +      io.nexusHelper.accepted := io.nexusHelper.req.valid &&
          NexusHelperVerdict.accepting(io.nexusHelper.rsp)
-     } else {
-       io.csrFault(i) := false.B
+       // T004: same verdict discipline for the CU carriers. The operand rides the SCore
+       // issue payload (architectural rs1 value for CSRRW params, uimm5 for CSRRWI index

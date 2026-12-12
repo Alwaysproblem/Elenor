@@ -1,0 +1,30 @@
+{
+  "schema": "cn_cu_exec_n1_interface_candidate/v1",
+  "status": "PRESEAL_NO_EXECUTION_AUTHORITY",
+  "target": "cu_c2_n1",
+  "target_caps_sha256": "2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c",
+  "t002_candidate_sha256": "636c440c9b8f1556ea1543aa0c79111cde14599824d595f7563eca1fecdd6d92",
+  "host_header": "verification/contracts/cu_exec_n1_candidate.h",
+  "library": "dedicated N1 provider only; authenticate the loaded file against a build receipt and materialized sources before querying its symbols; do not fall back to a CS1 library",
+  "contract_sha256": "sha256 of the raw bytes of this document; the reviewed candidate separately pins the exact public header, native reader and Loader projection",
+  "host_abi": {"version": 1, "size_rule": "exact sizeof of each host record on the negotiated LP64 ABI; reserved fields zero; no struct padding or pointer hashed", "call_order": "new exec session with counted trusted commits -> untrusted attach before first drive/tick -> exec-qualified drive -> shared tick/collect; old handles cannot transition to exec"},
+  "table": {
+    "encoding": "little-endian unsigned 64-bit words in the order shown; no padding or trailing bytes",
+    "header": ["frame_bytes", "stack_low", "stack_top", "task_pairs", "binding_count", "action_count"],
+    "bindings": ["readable", "writable", "byte_length"],
+    "actions": ["inbound", "outbound", "phase", "chain", "dynamic_range", "binding", "l2_offset", "frame_offset", "byte_length", "instances", "logical_slot", "bank", "event", "depends_mask"],
+    "authority": "separate trusted digest per counted full program identity; the upload never supplies its own expected digest. Loader re-hashes the package, exact executable bytes and linked-byte progress, checks canonical target and derives action maxima from T003-verified policy. Binding ordinal refers to trusted per-Task binding order, never a physical slot chosen by the program.",
+    "budget": "At most 32 actions/events per T002; T003 requires at least one move per binding so at most 32 bindings. The table length is exactly 8*(6+3*binding_count+14*action_count), bounded by 4400 bytes. The 1 read/1 write per Context and 10 terminal credits are run-time admission obligations, not implied by table length."
+  },
+  "vectors": {
+    "cu_affine_frame": [[3072,0,0,0,2,2],[1,0,32],[0,1,32],[1,0,0,0,1,0,0,0,32,0,0,0,0,0],[0,1,0,0,1,1,0,1024,32,0,0,0,1,1]],
+    "cu_fuse_matmul_relu": [[6144,0,0,1,3,5],[1,0,1024],[1,0,1024],[0,1,512],[1,0,0,0,0,0,0,0,1024,0,0,0,0,0],[1,0,0,0,0,1,0,1024,1024,0,0,0,1,0],[0,0,1,0,0,0,0,0,0,1,0,0,2,3],[0,0,0,1,0,0,0,0,0,0,0,0,3,4],[0,1,0,0,0,2,0,2048,512,0,0,0,4,8]]
+  },
+  "zero_side_effect_rejections": {
+    "discover": ["wrong ABI version or struct size", "wrong library artifact", "different contract, target or T002 predecessor", "wrong Tile, Context or instance count", "v1 only"],
+    "bind": ["not a fresh construction", "legacy package or wrong target", "uncounted identity", "slot placement mismatch", "duplicate or overlapping placement", "missing counted program", "excess rows or unsupported stride"],
+    "attach": ["legacy or transport-only session", "already attached", "first CTRL or tick already accepted", "wrong identity or table digest", "length/permission/wrap or Frame/stack overlap", "unknown, duplicate or cyclic event", "partial two-slot update"],
+    "mode": ["exec handle used for v1 arm/bind/attach or bare v2 drive", "v1/legacy handle used for exec attach/drive", "attempt to start unqualified old launch in exec session", "retry after invalidation without matching new generation"],
+    "scope": "isolated native table validation is not evidence of these public symbols or their enforcement in a running library"
+  }
+}

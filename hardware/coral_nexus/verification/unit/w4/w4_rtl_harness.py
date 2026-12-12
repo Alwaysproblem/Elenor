@@ -92,6 +92,8 @@ class Slice:
   # duplicating this runner.
   rtl_dir: Path = RTL
   mutants_dir: Path = MUTANTS
+  # New target families supply their own independent seal check and Context count.
+  target_contexts: Callable[[], tuple[dict[str, Any], int]] | None = None
 
 
 def selected_target() -> dict[str, Any]:
@@ -135,10 +137,14 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
   assert shutil.which("docker"), "C030 requires the locked Docker builder"
   memory_params.check()
   params = memory_params.parameters()
-  target = selected_target()
-  requested = int(target["constraints"]["context_count"])
-  # C2 also proves the C019 same-RTL C1 degradation direction.
-  counts = sorted({int(params["C1_CONTEXTS"]), requested})
+  if spec.target_contexts is None:
+    target = selected_target()
+    requested = int(target["constraints"]["context_count"])
+    # C2 also proves the C019 same-RTL C1 degradation direction.
+    counts = sorted({int(params["C1_CONTEXTS"]), requested})
+  else:
+    target, requested = spec.target_contexts()
+    counts = [requested]
   root = tmp_path_factory.mktemp(spec.name)
   evidence, work = root / "evidence", root / "work"
   evidence.mkdir()
@@ -151,9 +157,9 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
     assert matched, f"{spec.name}: mutant glob {glob!r} matches no patch"
     mutants.extend(matched)
   assert len(mutants) >= spec.min_mutants, f"{spec.name}: expected >= {spec.min_mutants} mutants"
-  required = {
-    spec.rtl_dir / s for b in [*spec.benches, spec.mutant_bench] for s in b.sources
-  } | set(mutants)
+  required = {spec.rtl_dir / s for b in [*spec.benches, spec.mutant_bench] for s in b.sources} | set(
+    mutants
+  )
   required.update(spec.host_sources)
   before = _sha(sorted(required))
   (evidence / "source-sha256.json").write_text(json.dumps(before, indent=2) + "\n")
@@ -233,9 +239,7 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
   ]
   cases: list[dict[str, Any]] = [*negative, *positive]
   labels = [case["label"] for case in cases]
-  service: AbstractContextManager[None] = (
-    spec.service(evidence, labels) if spec.service else nullcontext()
-  )
+  service: AbstractContextManager[None] = spec.service(evidence, labels) if spec.service else nullcontext()
   with service:
     run = subprocess.run(command, capture_output=True, text=True, check=False, timeout=3600)
   (evidence / "runner.log").write_text(run.stdout + run.stderr)

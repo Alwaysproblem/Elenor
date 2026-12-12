@@ -1,0 +1,9 @@
+--- a/cu_entry_class_gate.sv
++++ b/cu_entry_class_gate.sv
+@@ -15,5 +15,5 @@
+   wire enabled = !transport_only_i && !invalidate_i;
+   assign cu_entry_o = enabled && exec_session_i && slot_identity_match_i &&
+                       slot_tables_live_i && program_ready_i && task_setup_ready_i;
+-  assign legacy_entry_o = enabled && !exec_session_i && legacy_eligible_i;
++  assign legacy_entry_o = enabled && legacy_eligible_i;
+ endmodule

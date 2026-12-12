@@ -154,6 +154,22 @@ def _settle(ranges: list[tuple[int, int]], start: int, end: int) -> None:
 def audit_cu_progress(
   text: bytes, *, entry_offset: int, policy: dict[str, Any], frame_envelope: dict[str, Any]
 ) -> dict[str, Any]:
+  return inspect_cu_progress(
+    text, entry_offset=entry_offset, policy=policy, frame_envelope=frame_envelope
+  ).report
+
+
+@dataclass(frozen=True, slots=True)
+class CuProgressInspection:
+  report: dict[str, Any]
+  stack_low: int
+  stack_top: int
+
+
+def inspect_cu_progress(
+  text: bytes, *, entry_offset: int, policy: dict[str, Any], frame_envelope: dict[str, Any]
+) -> CuProgressInspection:
+  """Replay the ELF proof, retaining its SP interval without changing the T003 report."""
   if not text or len(text) % 4 or entry_offset != 0:
     _fail("CU_ENTRY", entry_offset, "CU accepts an aligned, text-only image starting at its verified entry")
   words = [w for (w,) in struct.iter_unpack("<I", text)]
@@ -702,7 +718,7 @@ def audit_cu_progress(
     else:
       _fail("CU_UNPROVED_INSTRUCTION", pc, op)
     i += 1
-  return {
+  report = {
     "version": VERSION,
     "instruction_count": len(words),
     "effective_forms": dict(sorted(counts.items())),
@@ -720,3 +736,4 @@ def audit_cu_progress(
     "c_y_witness": {"matrix_drain_stores": c_stores, "final_output_stores": post_stores},
     "event_incarnations": {str(k): v for k, v in sorted(waited.items())},
   }
+  return CuProgressInspection(report, stack_min or 0, stack_top or 0)

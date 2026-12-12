@@ -462,6 +462,7 @@ class W2_03_CoreIssueSpec extends AnyFreeSpec with ChiselSim {
     csr.io.advanceGen.foreach(_ := false.B)
     csr.io.csr.in.value.foreach(_ := 0.U)
     csr.io.req := io.write
+    csr.io.reqPc := 0.U // DM-only CSR writes have no dispatched instruction PC.
     csr.io.reqOwner := io.writeOwner
     csr.io.reqFromDm := true.B
     csr.io.rs1.valid := true.B
@@ -515,6 +516,7 @@ class W2_03_CoreIssueSpec extends AnyFreeSpec with ChiselSim {
       d.io.write.bits.index.poke(0.U)
       d.io.write.bits.addr.poke(0.U)
       d.io.write.bits.rs1.poke(1.U)
+      d.io.write.bits.imm.poke(false.B)
       d.io.writeData.poke(0.U)
       owner(d.io.writeOwner, 0)
       d.io.branch.valid.poke(false.B)

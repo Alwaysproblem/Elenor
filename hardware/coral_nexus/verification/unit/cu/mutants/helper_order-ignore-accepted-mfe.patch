@@ -1,0 +1,11 @@
+--- a/top/helper_mfe_order.sv
++++ b/top/helper_mfe_order.sv
+@@ -18,7 +18,7 @@
+     wire disjoint=named && ((backing_i!=backing_old_i[64*i +: 64]) ||
+       (interval_known_i[i] && bytes!=0 &&
+        ((req_end<={1'b0,first}) || (old_end<={1'b0,start_i}))));
+-    assign hazard[i]=live_i[i] && (inbound_i || write_i[i] || mfe_i[i]) && !disjoint;
++    assign hazard[i]=live_i[i] && (inbound_i || write_i[i]) && !disjoint;
+   end
+   assign safe_o=(length_i!=0) && !(|hazard);
+   assign desc_valid_o=offer_i && safe_o;

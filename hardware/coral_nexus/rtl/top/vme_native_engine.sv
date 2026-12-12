@@ -28,6 +28,12 @@ module vme_native_engine
   parameter word_t      TILE_ID          = 64'd0,
   parameter word_t      PRODUCER_ID      = 64'd3
 ) (
+`ifdef CN_CU_EXEC_N1
+  input logic cu_exec_session_i,
+  input logic [CONTEXT_COUNT-1:0] cu_live_i,cu_chain_i,
+  output logic [CONTEXT_COUNT-1:0] cu_engine_closed_o,
+  output logic [31:0] cu_instances_o32,
+`endif
   input  logic                              clk_i,
   input  logic                              rst_ni,
 
@@ -229,6 +235,45 @@ module vme_native_engine
     return tag[45 +: GEN_W];
   endfunction
 
+  localparam int PHYSICAL_VME_INSTANCES=1;
+`ifdef CN_CU_EXEC_N1
+  `include "cu_exec_carriers.svh"
+  logic [CONTEXT_COUNT-1:0] legacy_e1_allow, legacy_e1_park;
+  logic [N-1:0] exec_reject;
+  // The W3 settlement bus uses 1 for VTZERO (0302 RvvFrontEnd); SEED_BIT_VTZERO=0
+  // is the index in the authorization mask, not a value carried by the execution lane.
+  localparam logic [1:0] SETTLE_SEED_VTZERO=2'd1;
+  assign cu_instances_o32=PHYSICAL_VME_INSTANCES;
+  assign e1_allow_o=cu_exec_session_i ? (cu_live_i & cu_chain_i) : legacy_e1_allow;
+  assign e1_park_o=cu_exec_session_i ? (e1_req_valid_i & ~e1_allow_o) : legacy_e1_park;
+  always_comb begin
+    for(int i=0;i<N;i++) begin
+      int c,s;
+      logic [3:0] cls;
+      logic matrix_op,fp_mode,mac_mode,pc_ok;
+      c=int'(mc_ctx_i[i]); s=int'(ctx_slot_i[c]);cls=mc_op_class_i[i];
+      matrix_op=cls inside {VME_OP_MSET,VME_OP_MSET_DIM,VME_OP_TILE_SEED,VME_OP_TILE_MAC,VME_OP_TILE_DRAIN_MV,VME_OP_TILE_STORE,VME_OP_TILE_DISCARD};
+      fp_mode=mc_mtype_i[i]==CU_FP32_MTYPE && mc_vtype_i[i]==CU_FP32_VTYPE;
+      mac_mode=mc_mtype_i[i]==CU_BF16_TK2_MTYPE && mc_vtype_i[i]==CU_BF16_TK2_VTYPE;
+      pc_ok=ctx_slot_valid_i[c] && 64'(mc_pc_i[i])>=slot_text_base_i[s*64+:64] &&
+            64'(mc_pc_i[i])-slot_text_base_i[s*64+:64]<slot_text_len_i[s*64+:64];
+      exec_reject[i]=mc_inst_valid_i[i] && (!cu_live_i[c] || mc_ctx_gen_i[i]!=ctx_gen_i[c] || !pc_ok ||
+        (matrix_op && (!cu_chain_i[c] || mc_clamp_viol_i[i] || !(fp_mode || mac_mode) ||
+          ((cls inside {VME_OP_TILE_SEED,VME_OP_TILE_DRAIN_MV,VME_OP_TILE_MAC}) && mc_tile_idx_i[i]!=0) ||
+          (cls==VME_OP_TILE_SEED && (!fp_mode || mc_seed_kind_i[i]!=SETTLE_SEED_VTZERO || mc_frm_i[i]!=0)) ||
+          (cls==VME_OP_TILE_DRAIN_MV && !fp_mode) || (cls==VME_OP_TILE_MAC && !mac_mode) ||
+          cls inside {VME_OP_TILE_STORE,VME_OP_TILE_DISCARD})));
+    end
+  end
+  logic [CONTEXT_COUNT-1:0] exec_mode_fault;
+  always_comb begin
+    exec_mode_fault='0;
+    for(int i=0;i<N;i++) if(cu_exec_session_i && exec_reject[i]) exec_mode_fault[mc_ctx_i[i]]=1;
+  end
+  wire legacy_path=!cu_exec_session_i;
+`else
+  wire legacy_path=1'b1;
+`endif
   vme_policy_pkg::slot_policy_t ctx_policy_w [CONTEXT_COUNT];
 
   // ---- policy store ----
@@ -422,7 +467,7 @@ module vme_native_engine
     end
   end
   vme_region_lease #(
-    .CONTEXT_COUNT(CONTEXT_COUNT), .INSTANCES(1), .GEN_BITS(64),
+    .CONTEXT_COUNT(CONTEXT_COUNT), .INSTANCES(PHYSICAL_VME_INSTANCES), .GEN_BITS(64),
     .OP_SEQ_BITS(64), .REGION_ID_BITS(64), .MODE_SNAP_BITS(64),
     .TICK_BITS(64), .CHAIN_ID_BITS(8)
   ) u_lease (
@@ -433,12 +478,16 @@ module vme_native_engine
     .ctx_fault_i(df_fault_pulse),
     .decl_wr_valid_i(decl_wr_valid), .decl_wr_kind_i(decl_wr_kind),
     .decl_wr_chain_id_i(decl_wr_cid), .end_accept_i(decl_end),
-    .e1_req_valid_i(e1_req_valid_i), .e1_head_op_seq_i(e1_head_seq64_w),
+    .e1_req_valid_i(e1_req_valid_i & {CONTEXT_COUNT{legacy_path}}), .e1_head_op_seq_i(e1_head_seq64_w),
     .e1_mode_snapshot_i(e1_mode_snapshot_i),
+`ifdef CN_CU_EXEC_N1
+    .e1_grant_o(e1_grant_w), .e1_park_o(legacy_e1_park), .e1_allow_o(legacy_e1_allow),
+`else
     .e1_grant_o(e1_grant_w), .e1_park_o(e1_park_o), .e1_allow_o(e1_allow_o),
+`endif
     .e1_grant_inst_o(), .e1_grant_region_id_o(),
-    .e2_accept_valid_i(e2_valid_c), .e2_accept_count_i(e2_count_c),
-    .op_settle_valid_i(settle_valid_c), .op_settle_count_i(settle_count_c),
+    .e2_accept_valid_i(e2_valid_c & {CONTEXT_COUNT{legacy_path}}), .e2_accept_count_i(e2_count_c),
+    .op_settle_valid_i(settle_valid_c & {CONTEXT_COUNT{legacy_path}}), .op_settle_count_i(settle_count_c),
     .state_free_i(state_free_ack_w), .region_done_req_i(rdone_req_c),
     .w6_region_done_valid_o(w6_rdone_valid),
     .w6_region_done_id_o(w6_rdone_id), .w6_region_done_gen_o(w6_rdone_gen),
@@ -489,12 +538,12 @@ module vme_native_engine
     .lease_fault_code_i(lease_fault_code_w),
     .decl_wr_valid_i(decl_wr_valid), .decl_wr_kind_i(decl_wr_kind),
     .decl_wr_chain_id_i(decl_wr_cid), .end_accept_i(decl_end),
-    .e2_accept_valid_i(e2_accept_valid_i),
+    .e2_accept_valid_i(e2_accept_valid_i & {N{legacy_path}}),
     .e2_accept_ctx_i(e2_accept_ctx_i),
     .e2_accept_op_class_i(e2_accept_op_class_i),
     .e2_accept_is_tile_i(e2_accept_is_tile_i),
     .e2_parked_accept_err_i(e2_parked_err_w),
-    .mc_inst_valid_i(mc_inst_valid_i), .mc_op_class_i(mc_op_class_i),
+    .mc_inst_valid_i(mc_inst_valid_i & {N{legacy_path}}), .mc_op_class_i(mc_op_class_i),
     .mc_ctx_i(mc_ctx_i), .mc_tile_idx_i(mc_tile_idx_i),
     .mc_seed_kind_i(mc_seed_kind_i), .mc_frm_i(mc_frm_i),
     .mc_clamp_viol_i(mc_clamp_viol_i), .mc_mset_is_tn_i(mc_mset_is_tn_i),
@@ -517,14 +566,18 @@ module vme_native_engine
     .pmu_redirect_sticky_cnt_o()
   );
 
+`ifdef CN_CU_EXEC_N1
+  assign mode_policy_reject_o = cu_exec_session_i ? exec_reject : mode_reject_w;
+`else
   assign mode_policy_reject_o = mode_reject_w;
+`endif
   // A tile op that was E2-accepted but will never execute must return its own
   // E2 tag: policy-reject at this settlement beat, or frontend isolation
   // (walk_trap_seen / flush) where settle_fire is low. Never a ctx-wide clear.
   always_comb begin
     for (int i = 0; i < N; i++) begin
       reject_settle_w[i] = mc_inst_valid_i[i] &&
-                           (mode_reject_w[i] || !mc_settle_fire_i[i]);
+                           (mode_policy_reject_o[i] || !mc_settle_fire_i[i]);
       reject_settle_gen_w[i] = rob_tag_gen(settle_tag_i[i]);
     end
   end
@@ -555,6 +608,9 @@ module vme_native_engine
   logic [CONTEXT_COUNT-1:0] st_settle_valid;
   logic [CONTEXT_COUNT-1:0][2:0] st_settle_count;
   logic [CONTEXT_COUNT-1:0][$clog2(16+1)-1:0] st_outstanding;
+`ifdef CN_CU_EXEC_N1
+  for(genvar c=0;c<CONTEXT_COUNT;c++) assign cu_engine_closed_o[c]=st_outstanding[c]==0;
+`endif
   logic [CONTEXT_COUNT-1:0] st_stale, st_overflow;
   logic st_fault;
   logic flags_fault_w;
@@ -683,14 +739,19 @@ module vme_native_engine
           df_fault_pulse_q[c]  <= 1'b0;
           df_fault_op_seq_q[c] <= 32'd0;
         end else begin
+`ifdef CN_CU_EXEC_N1
+          df_fault_pulse_q[c] <= df_fault_pulse[c] || exec_mode_fault[c];
+          if (df_fault_pulse[c] || exec_mode_fault[c]) begin
+`else
           df_fault_pulse_q[c] <= df_fault_pulse[c];
           if (df_fault_pulse[c]) begin
+`endif
             automatic logic found_seq;
             automatic logic [31:0] rej_seq;
             found_seq = 1'b0;
             rej_seq   = 32'd0;
             for (int i = 0; i < N; i++) begin
-              if (!found_seq && mc_inst_valid_i[i] && mode_reject_w[i] &&
+              if (!found_seq && mc_inst_valid_i[i] && mode_policy_reject_o[i] &&
                   (32'(mc_ctx_i[i]) == c)) begin
                 found_seq = 1'b1;
                 rej_seq   = settle_tag_i[i][44:13];
@@ -703,9 +764,17 @@ module vme_native_engine
     end
   end
   assign df_fault_pulse_o  = df_fault_pulse_q;
+`ifdef CN_CU_EXEC_N1
+  assign df_failed_o = cu_exec_session_i ? (exec_mode_fault | df_fault_pulse_q) : (df_failed | df_fault_pulse);
+  for(genvar c=0;c<CONTEXT_COUNT;c++) begin
+    assign df_fault_code_o[c] = cu_exec_session_i ? PFLT_MODE_NOT_IN_TABLE : df_fault_code[c];
+    assign df_fault_group_o[c] = cu_exec_session_i ? pflt_group(PFLT_MODE_NOT_IN_TABLE) : df_fault_group[c];
+  end
+`else
   assign df_failed_o       = df_failed | df_fault_pulse;
   assign df_fault_code_o   = df_fault_code;
   assign df_fault_group_o  = df_fault_group;
+`endif
   assign df_fault_op_seq_o = df_fault_op_seq_q;
 
   // slot_policy_missing_o is deliberately NOT in this reduction: it is a

@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -21,7 +21,12 @@ from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
 from .abi import TrustedProgramSetup
 from .cu_abi import CuSetupIdentity, CuTrustedCommit
+from .cu_exec_projection import project_exec_n1
 from .program_service import ProgramImage, ProgramService
+
+if TYPE_CHECKING:
+  from .rtl_backend import RtlTileBackend
+
 
 H = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
 
@@ -169,7 +174,7 @@ def prepare_programs(
 
 def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = None) -> PreparedPrograms:
   """Upload a verified release into the actual Group HBM after constructing the Tile port."""
-  scenario, packages, bindings = release.scenario, release.packages, release.bindings
+  packages = release.packages
   if any(
     k.get("entry_class") == "cu_frame"
     for p in packages.values()
@@ -178,6 +183,37 @@ def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = 
     raise PackageError(
       "CU_EXECUTION_UNAVAILABLE", "$.binding_manifest", "legacy PROGRAM upload cannot run cu_frame"
     )
+  return _upload(release, packages, hbm, {})
+
+
+def prepare_exec_program_release(
+  release: ProgramRelease, *, port: RtlTileBackend, target: dict[str, Any], hbm: HBMRegion
+) -> PreparedPrograms:
+  """Authorize upload against a successfully bound native exec session, not just a package class."""
+  committed = {p.identity.program_id: p for p in port.bound_exec_projections}
+  if not committed:
+    raise PackageError("CU_EXEC_SESSION", "$.slots")
+  epochs: dict[int, int] = {}
+  packages: dict[str, LoadedPackage] = {}
+  for slot, loaded in release.packages.items():
+    (entry,) = loaded.view["binding_manifest"]["kernels"]
+    pid = entry.get("linked_slot", {}).get("program_id")
+    if pid not in committed:
+      continue  # A one-slot session does not stage the release's other, unbound program.
+    attested = committed.pop(pid)
+    if project_exec_n1(loaded, target=target, program_epoch=attested.identity.program_epoch) != attested:
+      raise PackageError("CU_EXEC_IDENTITY", f"$.slots.{slot}", "not this session's table and linked text")
+    epochs[pid] = attested.identity.program_epoch
+    packages[slot] = loaded
+  if committed:
+    raise PackageError("CU_EXEC_IDENTITY", "$.slots", "bound setup not supplied by this release")
+  return _upload(release, packages, hbm, epochs)
+
+
+def _upload(
+  release: ProgramRelease, packages: dict[str, LoadedPackage], hbm: HBMRegion | None, epochs: dict[int, int]
+) -> PreparedPrograms:
+  scenario, bindings = release.scenario, release.bindings
   hw = HardwareConfig()
   owns_hbm = hbm is None
   if hbm is None:
@@ -221,7 +257,7 @@ def prepare_program_release(release: ProgramRelease, *, hbm: HBMRegion | None = 
       pin["program_id"],
       kernel["kernel_version"],
       bytes.fromhex(loaded.package_hash),
-      0,
+      epochs.get(pin["program_id"], 0),
       loaded.text,
       loaded.vme_policy.to_setup_words(),
       asm_ranges=tuple(tuple(r) for r in kernel.get("native_entry", {}).get("asm_ranges", ())),

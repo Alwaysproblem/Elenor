@@ -1,0 +1,18 @@
+{
+  "schema": "cn_cu_exec_n1_interface_review/v1",
+  "card": "T004",
+  "reviewer": "ExecInterfaceReview",
+  "verdict": "APPROVED_FOR_INTEGRATION_ONLY",
+  "reviewer_verbatim": "签：批准「可以连接实现」（接口增量签核通过）。",
+  "candidate_manifest_sha256": "7fec84903f93403288f0818a56236688ece456d3b8b5d57938ead326cda2ebcb",
+  "reviewed_tree_manifest_sha256": "25871b16726db92bc2ca4a4eb899de666f8606c2298f4acbabf63c114fc15f3e",
+  "review_evidence_manifest_sha256": "6fb06d906524ebbd1706cbd5e543a30cf96db1740e4236d8f0ec5fc5b2b4712e",
+  "predecessor_cu_candidate_sha256": "636c440c9b8f1556ea1543aa0c79111cde14599824d595f7563eca1fecdd6d92",
+  "attempt": "out/coral_nexus/T004/intake-2vGVg8",
+  "tree_entries": 28,
+  "evidence_entries": 18,
+  "exclusion": "The user's pre-existing staged AGENTS.md rule was not part of the candidate or consumed evidence.",
+  "leaf_review": "ExecProofReview approved equivalence of the isolated cu_entry_class_gate only, not the upstream slot/session facts or Tile.",
+  "not_approved": ["production CU execution", "whole-Tile refinement", "N>=2", "performance"],
+  "production_gate_requires": ["actual separate provider and hardware readback", "qualified P0 and cross-session refusal on live handles", "UCE/MFE/ledger/WAIT/cancel integration", "four directed benches and negative controls", "CS1 regressions and formal replay"]
+}

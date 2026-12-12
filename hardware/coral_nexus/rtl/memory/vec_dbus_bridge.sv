@@ -62,6 +62,10 @@ module vec_dbus_bridge
   output logic [CONTEXT_COUNT-1:0] vec_rsp_ready_o,
   input  vec_response_t vec_rsp_i [CONTEXT_COUNT],
 
+`ifdef CN_CU_EXEC_N1
+  output logic cu_held_valid_o,cu_held_write_o,
+  output logic [31:0] cu_held_ctx_o,cu_held_addr_o,cu_held_bytes_o,
+`endif
   // Task cancel / drain / owner-exact error sideband.
   input  logic [CONTEXT_COUNT-1:0] cancel_i,
   output logic [CONTEXT_COUNT-1:0] outstanding_o,
@@ -114,6 +118,14 @@ module vec_dbus_bridge
     canc_q [CONTEXT_COUNT], flt_q [CONTEXT_COUNT];
   logic inv_q;
 
+`ifdef CN_CU_EXEC_N1
+  // A started bank compound must drain even after the native ROB cancelled its row.
+  assign cu_held_valid_o=(st==B_LAUNCH || st==B_WAIT);
+  assign cu_held_write_o=cur_write;
+  assign cu_held_ctx_o=cur_owner.ctx_slot;
+  assign cu_held_addr_o=cur_addr;
+  assign cu_held_bytes_o=32'(cur_size);
+`endif
   // ---------------------------------------------------- combinational
   logic launch_fire;
   logic resp_fire;

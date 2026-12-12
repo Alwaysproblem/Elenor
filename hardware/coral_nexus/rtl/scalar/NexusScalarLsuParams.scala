@@ -40,8 +40,8 @@ object NexusScalarLsuParams {
     "cs1_c2" -> "8a0108cfec4e3b28d5b8e3aa4ab1dbda92ee160f7f6103b09ac6b1296fca3b8f"
   )
   // Provenance of this rendering; drift in any of them is a regeneration event.
-  val lsuPkgSha256: String = "951d9e42b7edb91657b3c08dde05a35a3a03b2fa1f663f3daddaafdb50b34a2c"
-  val paramsPkgSha256: String = "532e5addfe8142d2afd37961acb3374497e218bd8bb90b9a2a6b19be55c46ce2"
+  val lsuPkgSha256: String = "90b595024339efced7ba14a6faf93b833e5092ea78c9f892a8228fbae5931abe"
+  val paramsPkgSha256: String = "518b0e27f1fee0eef52cc013453899caf34da0f244d3453a56442135197f9038"
   val decisionsSha256: String = "d25189d134b5ebf53fe0bb902fdc2cec1f5d5b0418b57285ce0a3c7d21d3b316"
-  val sealSha256: String = "53c7d0aeff8418f20182d09946edb21f4c78fd96081651a23935e11191aa48d1"
+  val sealSha256: String = "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939"
 }

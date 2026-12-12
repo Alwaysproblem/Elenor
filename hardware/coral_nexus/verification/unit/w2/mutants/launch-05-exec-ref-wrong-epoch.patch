@@ -7,9 +7,9 @@
 # program'), at every Context count.
 --- a/top/launch_ctl.sv
 +++ b/top/launch_ctl.sv
-@@ -1005,4 +1005,4 @@
+@@ -1269,4 +1269,4 @@
          exec_ref_inc_o <= 1'b1;
          exec_ref_prog_id_o <= ep_prog_word(launch_gnt_c, 0)[7:0];
--        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0];
-+        exec_ref_epoch_o <= ep_prog_word(launch_gnt_c, 6)[31:0] + 32'd1;
+-        exec_ref_epoch_o <= $bits(exec_ref_epoch_o)'(ep_prog_word(launch_gnt_c, 6));
++        exec_ref_epoch_o <= $bits(exec_ref_epoch_o)'(ep_prog_word(launch_gnt_c, 6)) + 1'b1;
          ref_prog[launch_gnt_c] <= ep_prog_word(launch_gnt_c, 0)[7:0];

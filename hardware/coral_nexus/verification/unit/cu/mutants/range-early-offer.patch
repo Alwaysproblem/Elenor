@@ -1,0 +1,11 @@
+--- a/cu_move_submit.sv
++++ b/cu_move_submit.sv
+@@ -39,7 +39,7 @@
+   assign fault_o = reset_ni && !kill_i && ((stage_valid_i && (!current || !stage_form || submit_valid_i)) ||
+                               (submit_valid_i && !legal));
+   wire eligible = submit_valid_i && !stage_valid_i && legal && order_ok_i && credit_i;
+-  assign desc_valid_o = eligible;
++  assign desc_valid_o = submit_valid_i && !stage_valid_i && legal;
+   assign fire_o = eligible && desc_ready_i;
+   assign instr_ready_o = fault_o || (current && stage_valid_i && !submit_valid_i && stage_form) || fire_o;
+   always @(posedge clk_i) begin
