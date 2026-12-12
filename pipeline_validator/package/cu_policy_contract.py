@@ -15,13 +15,31 @@ from typing import Any
 
 import yaml
 
-from .binding_ir import H, PackageError, _fields, canonical, mode_tables, slot_program_id_map
+from .binding_ir import (
+  REPO,
+  H,
+  PackageError,
+  _fields,
+  canonical,
+  mode_tables,
+  parse_strict,
+  slot_program_id_map,
+)
 
 SCHEMA = "cn_cu_setup_policy/v1"
+OPERATION_SCHEMA = "cn_cu_setup_policy/v2"
+# This set also gates cu_frame packages and W1 budgets. A staging extension is not an admission.
 TARGETS = frozenset({"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"})
 U32 = (1 << 32) - 1
 _HEADER = ["schema", "target_sha256", "frame_bytes", "bindings", "actions", "task_pairs", "events"]
-_OPERATION_TARGETS = frozenset({"cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"})
+QUAD_TARGET = "cu_c2_n4"
+_QUAD = H / "protocol/cu_quad_v1.json"
+_EXTENDS = {
+  "geometry": "protocol/cu_target_v1.yaml",
+  "operations": "protocol/cu_operation_v2.yaml",
+  "scenario": "verification/contracts/cu_onetile_schema_v1.json",
+  "observation": "verification/contracts/cu_perf_observation_contract_v1.yaml",
+}
 _OPERATION_FIELDS = ["chain", "step", "pc_begin", "pc_end", "mode", "operand_group"]
 _STEP_MODES = {"seed": ("FP32-MAC",), "mac": ("BF16-MAC-TK2", "BF16-MAC-TK1"), "drain": ("FP32-MAC",)}
 
@@ -65,11 +83,111 @@ def _event_graph(events: list[Any]) -> None:
     raise PackageError("CU_EVENT_CYCLE", "events")
 
 
-def _verified_target(target: dict[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
+@lru_cache(maxsize=1)
+def operation_targets() -> tuple[str, ...]:
+  """Names to resolve for v2 only. The additional target still requires its own profile."""
+  spec = yaml.safe_load((H / _EXTENDS["operations"]).read_bytes())
+  names = spec["compatibility"]["targets"]
+  if (
+    spec["schema"] != "cn_cu_operation/v2"
+    or spec["policy"]["schema"] != OPERATION_SCHEMA
+    or set(names) != TARGETS - {"cu_c2_n1"}
+  ):
+    raise PackageError("CU_OPERATION_VERSION", _EXTENDS["operations"])
+  return (*names, QUAD_TARGET)
+
+
+@lru_cache(maxsize=1)
+def _quad_baseline() -> tuple[str, dict[str, Any], dict[str, Any]]:
+  """Use only the prior sealed interface, not generator inputs or an as-yet-unapproved seal."""
+  raw = (H / "protocol/CU_PROTOCOL_FREEZE.v3.json").read_bytes()
+  members = json.loads(raw)["candidate"]["members"]
+
+  def member(name: str) -> bytes:
+    path = H / name
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != members.get(path.relative_to(REPO).as_posix()):
+      raise PackageError("CU_QUAD_PREDECESSOR", name)
+    return data
+
+  caps = yaml.safe_load(member("configs/cu_c2_n3.yaml"))["capabilities"]
+  scenario = json.loads(member(_EXTENDS["scenario"]))["properties"]
+  operations = yaml.safe_load(member(_EXTENDS["operations"]))
+  if operations["schema"] != "cn_cu_operation/v2" or operations["policy"]["schema"] != OPERATION_SCHEMA:
+    raise PackageError("CU_OPERATION_VERSION", _EXTENDS["operations"])
+  return hashlib.sha256(raw).hexdigest(), caps, scenario
+
+
+def quad_profile() -> dict[str, Any]:
+  """Resolve the additive C2 pair-per-Context profile, never an execution or measurement grant."""
+  profile: dict[str, Any] = parse_strict(_QUAD.read_text())
+  predecessor, base, scenario = _quad_baseline()
+  pairs = [base["task_limit"]] * base["context_count"]
+  count = sum(pairs)
+  banks = base["am_banks_and_bytes_per_instance"]["banks"]
+  extra = count - base["physical_instance_count"]
+  expected = {
+    "schema": "cn_cu_quad/v1",
+    "extends_seal_sha256": predecessor,
+    "scope": "oneTile_functional",
+    "target": QUAD_TARGET,
+    "physical_instance_count": count,
+    "rvv_service_variant": base["rvv_service_variant"],
+    "entry_class": base["supported_entry_classes"][0],
+    "pairs_per_context": pairs,
+    "capacity": {
+      "am_banks": count * banks,
+      "operand_groups": count * base["operand_groups_and_bytes_per_instance"]["groups"],
+      "drain_rows": count * base["drain_buffer_per_instance"]["rows"],
+      "terminal_records": base["action_and_event_budgets"]["terminal_capacity"] + extra * banks,
+    },
+    "extends": _EXTENDS,
+    "policy": OPERATION_SCHEMA,
+    "scenario_schema": scenario["schema"]["const"],
+    "modes": scenario["modes"]["items"]["enum"],
+    "observation_version": base["observation_version"],
+    "rows_per_edge": count,
+  }
+  _fields(profile, [*expected, "extension_rule"], str(_QUAD))
+  if not isinstance(profile["extension_rule"], str) or not profile["extension_rule"].strip():
+    raise PackageError("CU_QUAD_PROFILE", "extension_rule")
+  for key, value in expected.items():
+    if canonical(profile[key]) != canonical(value):
+      raise PackageError("CU_QUAD_PROFILE", key)
+  return profile
+
+
+def _policy_target(name: str) -> dict[str, Any]:
+  """Read an allowlisted config independently of the incoming body or grant."""
+  doc: dict[str, Any] = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
+  if name == QUAD_TARGET:
+    profile = quad_profile()
+    _, base, _ = _quad_baseline()
+    # Only these three capability fields differ from the original-RVV C2 predecessor.
+    expected = base | {
+      "target_identity": name,
+      "physical_instance_count": profile["physical_instance_count"],
+      "action_and_event_budgets": base["action_and_event_budgets"]
+      | {"terminal_capacity": profile["capacity"]["terminal_records"]},
+    }
+    encoded = canonical(expected)
+    if (
+      doc["name"] != name
+      or doc["authority"] != _QUAD.relative_to(REPO).as_posix()
+      or doc["support"]["unit_only"] is not False
+      or doc["support"]["executable"] is not False
+      or canonical(doc["capabilities"]) != encoded
+      or doc["capabilities_sha256"] != hashlib.sha256(encoded).hexdigest()
+    ):
+      raise PackageError("CU_TARGET", name, "not the additive operation profile")
+  return doc
+
+
+def _verified_target(target: dict[str, Any], allowed: frozenset[str] | tuple[str, ...]) -> dict[str, Any]:
   name = target.get("name") if isinstance(target, dict) else None
   if not isinstance(name, str) or name not in allowed:
     raise PackageError("CU_TARGET", "target.name")
-  normative = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
+  normative = _policy_target(name)
   # Structural equality alone would let True replace 1. Check the canonical types too.
   try:
     matches = target == normative and canonical(target) == canonical(normative)
@@ -182,9 +300,9 @@ def validate_operation_policy(
   The caller supplies the actual linked length and a prior commitment for that
   program, epoch and placement. Neither is recovered from the incoming policy.
   """
-  normative = _verified_target(target, _OPERATION_TARGETS)
+  normative = _verified_target(target, operation_targets())
   _fields(policy, [*_HEADER, "operations"], "$")
-  chains = _validate_sections(policy, normative, "cn_cu_setup_policy/v2")
+  chains = _validate_sections(policy, normative, OPERATION_SCHEMA)
   slot_bytes = normative["memory"]["itcm_bytes"] // len(slot_program_id_map())
   _uint(text_bytes, slot_bytes, "text_bytes", 8)  # at least a selector and its parent
   caps = normative["capabilities"]

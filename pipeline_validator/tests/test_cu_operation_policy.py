@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from pipeline_validator.cosim.cu_budget import CuCapacity
+from pipeline_validator.package import cu_policy_contract
 from pipeline_validator.package.binding_ir import H, PackageError, canonical, mode_tables
+from pipeline_validator.package.cu_frame import target_fingerprint
 from pipeline_validator.package.cu_policy_contract import validate_operation_policy, validate_setup_policy
 
 
@@ -64,7 +68,7 @@ def _reseal(target: dict[str, Any], policy: dict[str, Any], text_bytes: int = 64
   )
 
 
-@pytest.mark.parametrize("name", ["cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"])
+@pytest.mark.parametrize("name", ["cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv", "cu_c2_n4"])
 def test_overlapping_permissions_are_ordered_independent_selectors(name: str) -> None:
   t, p = _case(name)
   rows = p["operations"]
@@ -95,6 +99,71 @@ def test_v1_cannot_receive_or_infer_operation_authority() -> None:
   p["schema"] = "cn_cu_setup_policy/v2"
   with pytest.raises(PackageError, match="CU_POLICY_IDENTITY"):
     validate_setup_policy(p, target=t, expected_sha256=_digest(p))
+
+
+def test_quad_transport_is_neither_v1_nor_a_package_or_w1_budget() -> None:
+  target, policy = _case("cu_c2_n4")
+  with pytest.raises(PackageError, match="CU_TARGET"):
+    target_fingerprint(target)
+  with pytest.raises(ValueError, match="CU_EXEC_TARGET"):
+    CuCapacity.for_target(bytes.fromhex(target["capabilities_sha256"]))
+  policy["schema"] = "cn_cu_setup_policy/v1"
+  with pytest.raises(PackageError, match="CU_POLICY_IDENTITY"):
+    _reseal(target, policy)
+  del policy["operations"]
+  with pytest.raises(PackageError, match="CU_TARGET"):
+    validate_setup_policy(policy, target=target, expected_sha256=_digest(policy))
+  with pytest.raises(PackageError, match="MISSING_FIELD"):
+    _reseal(target, policy)
+
+
+@pytest.mark.parametrize(
+  ("field", "bad"),
+  [
+    ("target", "n4_unit_only"),
+    ("entry_class", "cu_capability_setup"),
+    ("policy", "cn_cu_setup_policy/v1"),
+    ("rvv_service_variant", "enhanced"),
+    ("physical_instance_count", 4.0),
+    ("pairs_per_context", [3, 1]),
+    ("extends_seal_sha256", "0" * 64),
+  ],
+)
+def test_quad_transport_requires_the_additive_profile(
+  field: str, bad: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  target, policy = _case("cu_c2_n4")
+  fragment = json.loads((H / "protocol/cu_quad_v1.json").read_bytes())
+  fragment[field] = bad
+  path = tmp_path / "cu_quad_v1.json"
+  path.write_bytes(canonical(fragment))
+  monkeypatch.setattr(cu_policy_contract, "_QUAD", path)
+  with pytest.raises(PackageError, match=f"CU_QUAD_PROFILE at {field}"):
+    _reseal(target, policy)
+
+
+@pytest.mark.parametrize("slot", [2, 3])
+def test_quad_task_still_has_only_two_logical_slots(slot: int) -> None:
+  target, policy = _case("cu_c2_n4")
+  policy["actions"][2]["logical_slot"] = slot
+  with pytest.raises(PackageError, match=r"CU_RANGE at actions\[2\].logical_slot"):
+    _reseal(target, policy)
+  policy["task_pairs"] = slot + 1
+  with pytest.raises(PackageError, match="CU_RANGE at task_pairs"):
+    _reseal(target, policy)
+  target["capabilities"]["task_limit"] = slot + 1
+  policy["target_sha256"] = target["capabilities_sha256"] = _digest(target["capabilities"])
+  with pytest.raises(PackageError, match="CU_TARGET"):
+    _reseal(target, policy)
+
+
+@pytest.mark.parametrize("name", ["n4_unit_only", "cu_c2_n4_rvv", "cu_c2_n3"])
+def test_relabelled_quad_is_not_an_operation_target(name: str) -> None:
+  target, policy = _case("cu_c2_n4")
+  target["name"] = target["capabilities"]["target_identity"] = name
+  policy["target_sha256"] = target["capabilities_sha256"] = _digest(target["capabilities"])
+  with pytest.raises(PackageError, match="CU_TARGET"):
+    _reseal(target, policy)
 
 
 @pytest.mark.parametrize(

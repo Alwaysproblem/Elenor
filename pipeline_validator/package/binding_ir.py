@@ -1169,8 +1169,8 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
   cu = package["binding_manifest"]["kernels"][0].get("entry_class") == "cu_frame"
   _fields(tf, [*fp, "target_name", "capabilities_sha256"] if cu else fp, "$.target_fingerprint")
   if cu:
-    from .cu_policy_contract import TARGETS, validate_setup_policy
-    from .cu_progress import OPERATION_SCHEMA, check_operation_policy
+    from .cu_policy_contract import OPERATION_SCHEMA, TARGETS, validate_setup_policy
+    from .cu_progress import check_operation_policy
 
     name = tf["target_name"]
     if not isinstance(name, str) or name not in TARGETS:

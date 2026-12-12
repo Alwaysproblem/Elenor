@@ -12,20 +12,18 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any, Literal
 
-import yaml
-
 from ..cosim.tile_port import ContextKey, TaskKey
-from .binding_ir import PROTOCOL, H, PackageError, parse_strict
+from .binding_ir import PackageError, parse_strict
+from .cu_policy_contract import OPERATION_SCHEMA, _policy_target, operation_targets
 from .vme_policy import MAX_TILES
 
-_SPEC = yaml.safe_load((PROTOCOL / "cu_operation_v2.yaml").read_bytes())
 _PREDECESSORS = {"seed": ("open",), "mac": ("seed", "mac"), "drain": ("mac", "drain")}
 
 
 @cache
 def _capabilities(digest: str) -> dict[str, Any]:
-  for name in _SPEC["compatibility"]["targets"]:
-    target = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
+  for name in operation_targets():
+    target = _policy_target(name)
     if digest == target["capabilities_sha256"]:
       caps: dict[str, Any] = target["capabilities"]
       return caps
@@ -110,13 +108,14 @@ class _Selection:
 class OperationSelector:
   def __init__(self, checked_policy: bytes, grant: PhaseGrant) -> None:
     policy = parse_strict(checked_policy.decode())
-    if policy["schema"] != _SPEC["policy"]["schema"]:
+    if policy["schema"] != OPERATION_SCHEMA:
       raise PackageError("CU_OPERATION_VERSION", "schema")
     caps = _capabilities(policy["target_sha256"])
     routes = grant.instances
     if (
       grant.context.tile_id >= caps["tile_count"]
       or grant.context.ctx_slot >= caps["context_count"]
+      or not 1 <= len(routes) <= min(policy["task_pairs"], caps["task_limit"])
       or len(set(routes)) != len(routes)
       or any(i >= caps["physical_instance_count"] for i in routes)
       or not any(a["kind"] == "phase" and a["instances"] == len(routes) for a in policy["actions"])

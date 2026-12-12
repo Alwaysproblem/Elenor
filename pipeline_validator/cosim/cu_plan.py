@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..package.cu_operand import operand_moves, operand_stream
+from ..package.cu_policy_contract import QUAD_TARGET, quad_profile
 from .run import REPO_ROOT, CosimInputError
 
 SCHEMA = "cn_cu_onetile/v1"
@@ -63,6 +64,9 @@ def _validate(value: Any, rule: dict, defs: dict, field: str) -> None:
 
 def resolve_plan(doc: dict) -> tuple[Path, Path]:
   contract = json.loads(CONTRACT.read_bytes())
+  # R4 adds one identity to the frozen schema, not a new source of execution grants.
+  if isinstance(doc, dict) and doc.get("target") == QUAD_TARGET:
+    contract["properties"]["target"]["enum"].append(quad_profile()["target"])
   _validate(doc, contract, contract["$defs"], "scenario")
   root = (REPO_ROOT / doc["package_root"] / doc["case"]).resolve()
   oracle = (REPO_ROOT / doc["oracle_scenario"]).resolve()

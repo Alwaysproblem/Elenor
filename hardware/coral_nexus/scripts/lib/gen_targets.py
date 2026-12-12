@@ -18,6 +18,7 @@ Outputs (rendered in memory, written atomically; a refused run writes nothing):
   fingerprint (sha256 over the canonical constraints map, never over a file that contains the fingerprint);
 * configs/params.d/coral_cs1.json -- the CS1 parameter contribution, same numbers as the targets;
 * rtl/targets.bzl -- the generated target registry keyed by the same fingerprints.
+* configs/cu_c2_*.yaml -- CU requirements, including the separate functional 2+2 target.
 
 Refusal classes: MISSING_MEASUREMENT, MISSING_SOURCE (a provenance needle that does not read back),
 CONFLICT (two sources disagree), ZERO_WIDTH (C1 must still index its single Context with >= 1 bit),
@@ -61,10 +62,7 @@ OUTPUTS = {
   "cs1_c2": CONFIGS / "cs1_c2.yaml",
   "params": CONFIGS / "params.d/coral_cs1.json",
   "targets": H / "rtl/targets.bzl",
-  "cu_c2_n1": CONFIGS / "cu_c2_n1.yaml",
-  "cu_c2_n2": CONFIGS / "cu_c2_n2.yaml",
-  "cu_c2_n3": CONFIGS / "cu_c2_n3.yaml",
-  "cu_c2_n3_rvv": CONFIGS / "cu_c2_n3_rvv.yaml",
+  **{name: CONFIGS / f"{name}.yaml" for name in cu_targets.CANONICAL},
 }
 
 # The confirmed decisions, each with a needle the generator reads back from the decision document.
@@ -293,9 +291,8 @@ def build(measurement_path: Path = MEASUREMENT, contract_path: Path | None = Non
   # C1/C2 degradation direction and everything-but-context equality (C008 rule, re-checked here)
   _check_pair(targets["cs1_c1"]["constraints"], targets["cs1_c2"]["constraints"])
 
-  # T002 CU family: the four canonical configs render from their own authority and independent
-  # sources (see cu_targets). They join the checked output set; the unit-only N=4 probe never
-  # renders, and params.d / targets.bzl stay byte-identical (no Bazel variant exists for CU).
+  # CU requirements join the checked output set, not the CS1 Bazel registry. The original
+  # N=4 unit-only quota probe is not a config, including after the T014 extension.
   try:
     cu_texts = cu_targets.render_texts()
   except cu_targets.CuTargetError as exc:
@@ -389,9 +386,12 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def generate(measurement_path: Path = MEASUREMENT, out: dict[Path, Path] | None = None) -> dict[Path, str]:
+  """Generate all targets by default, or only the explicitly mapped outputs."""
   rendered = build(measurement_path)
+  if out is not None:
+    rendered = {path: rendered[path] for path in out}
   for path, text in rendered.items():
-    _atomic_write((out or {}).get(path, path), text)
+    _atomic_write(path if out is None else out[path], text)
   return rendered
 
 

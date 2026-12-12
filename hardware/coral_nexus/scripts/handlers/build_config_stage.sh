@@ -124,6 +124,7 @@ if [ "$KIND" = "cu_target" ]; then
   if [ "$prepare_only" != "1" ]; then
     case "$CU_NAME" in
       cu_c2_n1|cu_c2_n2|cu_c2_n3) CU_EXEC_N="${CU_NAME##*_n}" ;;
+      cu_c2_n4) echo "error: build: full CU build refused for $CU_NAME: T014 is prepare-only" >&2; exit 3 ;;
       *) echo "error: build: full CU build refused for $CU_NAME: enhanced RVV is pending T011" >&2; exit 3 ;;
     esac
     if [ -n "$mutant" ] || [ "${CN_BUILD_VME_NATIVE:-0}" != 0 ] || [ "${CN_BUILD_CU_TRANSPORT:-0}" != 0 ]; then
@@ -156,6 +157,7 @@ except cu_targets.CuTargetError as exc:
     print(f"error: build: CU target refused by the independent audit: {exc}", file=sys.stderr)
     raise SystemExit(3)
 name = doc["name"]
+authority = ROOT / doc["authority"]
 toolchain = ROOT / "out/coral_nexus/cache/toolchain/extracted/toolchain_coralnpu_v2/bin"
 files = {
     f"{name}_cu_params.h": cu_targets.c_header(doc),
@@ -194,7 +196,7 @@ verdict = {
     "config": str(cfg_path),
     "target": name,
     "capabilities_sha256": doc["capabilities_sha256"],
-    "authority_sha256": hashlib.sha256((H / "protocol/cu_target_v1.yaml").read_bytes()).hexdigest(),
+    "authority_sha256": hashlib.sha256(authority.read_bytes()).hexdigest(),
     "c_consumer": {
         "compiled": c_proc.returncode == 0,
         "compiler": "toolchain_coralnpu_v2 (locked RV32)",
@@ -210,7 +212,7 @@ verdict = {
     "emitted_sha256": {fname: hashlib.sha256(text.encode()).hexdigest() for fname, text in files.items()},
     "executable_claimed": False,
     "full_build": "not requested; prepare-only creates no library or execution receipt",
-    "provider_facts": "none claimed: target fields are requirements (protocol/cu_target_v1.yaml), not library readback",
+    "provider_facts": f"none claimed: target fields are requirements ({authority.relative_to(H)}), not library readback",
 }
 if operation is not None:
     verdict["operation_selection"] = operation

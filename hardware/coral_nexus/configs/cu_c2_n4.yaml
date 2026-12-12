@@ -1,0 +1,72 @@
+schema: cn_cu_target/v1
+kind: cu_target
+name: cu_c2_n4
+generated_by: hardware/coral_nexus/scripts/lib/gen_targets.py
+authority: hardware/coral_nexus/protocol/cu_quad_v1.json
+capabilities:
+  target_identity: cu_c2_n4
+  physical_instance_count: 4
+  tile_count: 1
+  context_count: 2
+  task_limit: 2
+  instance_index_bits_min: 2
+  numeric_profile_id: w3_bf16_fp32_rod_v1
+  block_geometry:
+    logical_output_mn:
+    - 16
+    - 16
+    mac_k_step: 2
+    accumulator_bytes: 4
+    operand_element_bytes: 2
+    k_block: 32
+  am_banks_and_bytes_per_instance:
+    banks: 2
+    payload_bytes_per_bank: 1024
+  operand_groups_and_bytes_per_instance:
+    groups: 2
+    payload_bytes_per_group: 2048
+    payload_bytes_per_k_step: 128
+  drain_buffer_per_instance:
+    rows: 16
+    row_bytes: 32
+    reserve_rows_before_drain: 16
+  action_and_event_budgets:
+    moves_per_context:
+      read: 1
+      write: 1
+    action_table_entries: 32
+    event_table_entries: 32
+    terminal_capacity: 16
+    terminal_accounting: reserved_plus_occupied_until_consumed
+  rvv_service_variant: original
+  supported_entry_classes:
+  - uce
+  observation_version: cn_cu_edges/v1
+capabilities_sha256: 0044fb9c7bdbc9db2c9e69e1112816cdbc5ea0bdcb22a0e43864eef39c257d7d
+abi:
+  session_abi: 2
+  capability_query_symbol: bp_cu_caps
+  trusted_setup_symbol: bp_cu_attach
+  identity_carriers:
+    container_bits: 64
+    byte_order: little-endian
+    overflow: refuse_not_truncate
+    hardware_narrowing: requires_quiescence_and_injectivity_derivation
+    terminal_accounting: reserved_plus_occupied_until_consumed
+memory:
+  user_spm_per_bank: 63488
+  system_reserved_spm_per_bank: 2048
+  itcm_bytes: 8192
+  dtcm_bytes: 32768
+support:
+  executable: false
+  unit_only: false
+  full_build: rejected pending T014 (physical N-way elaboration); no Bazel variant, no .so path
+  note: requirements on a future provider/RTL, not claims about an existing library or Tile
+provenance:
+  authority: hardware/coral_nexus/protocol/cu_quad_v1.json
+  base_run: hardware/coral_nexus/verification/matrix/cu_prereg.yaml
+  scenario_blocking: hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml
+  numeric_profile: hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml
+  legacy_tile_baseline: hardware/coral_nexus/configs/cs1_c2.yaml
+  approved_budget_text: design/coral_nexus_compute_utilization/guides/T002_freeze_review.md

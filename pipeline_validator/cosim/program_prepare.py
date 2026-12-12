@@ -17,7 +17,7 @@ from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package import LoadedPackage, PackageError, load_file, parse_strict
 from ..package.binding_ir import canonical, slot_program_id_map
-from ..package.cu_progress import OPERATION_SCHEMA
+from ..package.cu_policy_contract import OPERATION_SCHEMA
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
 from .abi import TrustedProgramSetup

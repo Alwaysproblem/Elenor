@@ -1,4 +1,4 @@
-"""R3 operations are bound to the actual setup identity, never inferred from v1."""
+"""Operation tables are bound to the actual setup identity, never inferred from v1."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _setup(name: str, operations: bool) -> dict:
   }
 
 
-@pytest.mark.parametrize("target", ["cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv"])
+@pytest.mark.parametrize("target", ["cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv", "cu_c2_n4"])
 def test_body_version_is_not_a_transparent_upgrade(target):
   v2 = _setup(target, True)
   commit = CuOperationCommit(**v2)
@@ -64,6 +64,36 @@ def test_body_version_is_not_a_transparent_upgrade(target):
     CuTrustedCommit(**v2)
   with pytest.raises(CnCuError, match="POLICY_TYPED_INVALID"):
     CuOperationCommit(**_setup(target, False))
+
+
+def test_quad_commit_stages_a_full_pair_only_with_v2():
+  quad = _setup("cu_c2_n4", True)
+  policy = json.loads(CuOperationCommit(**quad).policy)
+  assert policy["task_pairs"] == 2
+  assert [a["instances"] for a in policy["actions"] if a["kind"] == "phase"] == [2]
+  assert [a["logical_slot"] for a in policy["actions"] if a["kind"] == "chain"] == [0, 1]
+  assert {(r["chain"], r["step"]) for r in policy["operations"]} == {
+    (chain, step) for chain in (0, 1) for step in ("seed", "mac", "drain")
+  }
+  with pytest.raises(CnCuError, match="CU_TARGET"):
+    CuTrustedCommit(**_setup("cu_c2_n4", False))
+
+
+@pytest.mark.parametrize(("source", "dest"), [("cu_c2_n3", "cu_c2_n4"), ("cu_c2_n4", "cu_c2_n3")])
+def test_resealed_peer_policy_cannot_change_the_trusted_target(source, dest):
+  peer = _setup(source, True)
+  args = _setup(dest, True)
+  args["policy"] = peer["policy"]
+  args["expected_policy_sha256"] = peer["expected_policy_sha256"]
+  with pytest.raises(CnCuError, match="POLICY_TARGET_MISMATCH"):
+    CuOperationCommit(**args)
+  args["target_capabilities"] = peer["target_capabilities"]
+  with pytest.raises(CnCuError, match="TARGET_CAPS_MISMATCH"):
+    CuOperationCommit(**args)
+  args["target"]["capabilities"] = peer["target"]["capabilities"]
+  args["target"]["capabilities_sha256"] = peer["target"]["capabilities_sha256"]
+  with pytest.raises(CnCuError, match="CU_TARGET"):
+    CuOperationCommit(**args)
 
 
 def test_checked_pc_uses_own_counted_text_and_commitment():

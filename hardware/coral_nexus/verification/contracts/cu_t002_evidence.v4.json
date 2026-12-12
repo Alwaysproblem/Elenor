@@ -1,0 +1,663 @@
+{
+  "caller_cases": 199,
+  "candidate_sha256": "8c13d371eeaae9f24f481ad01a2a1aabc6bc228d700c922dae9179de18c474d8",
+  "checksums": {
+    "callers.xml": "5b05c7a1ce0763148bee34d2132a05823ede9b5b7fde23c41220c81d6a205b76",
+    "candidate.json": "acfa9ebfac89e070b7a9dc9a78a0d1b59e2f245f6a1c1eee9f6590e46ec6ada1",
+    "compare.py": "59a1853724fdb6e7b575741c6ba2f6881754d5e01b3745bd91940620530d7368",
+    "contracts.xml": "411519754f842b70056ee4a4643440901625d115edd64a30b43293728a5c9fcb",
+    "contracts/pytest.log": "8901dafdb652120a2b90a3efd3228c3053d5f813432d97cbfea489ff996757d8",
+    "contracts/summary.json": "13436c95d0be2e9e2ec32a0729f885b5fc31541ceae73f81874d376c61a413b0",
+    "derive.log": "a01d05d46494ef5a2c36bffcdc804a8a8546eeca61d64c4b6b834acdfd6db66c",
+    "derive.py": "6c7d8c511e4019dd91ca11078e3db811e1db067c51a6c101f0bca772fd666d84",
+    "exercise.py": "f0a9c733828308ca6dfd4308e3b0faf57f183613b9a363cec10df79931e31681",
+    "hooks.log": "9cd520d1072c2aab280ca05aa33017ceff020b4498781d633db1fa83c3cc44a3",
+    "immutable.sha256": "085fd271f3765110efc93f93ef43fe99b13d46b30a1e1da0445a106b83cf31a4",
+    "imports.xml": "e4d08dfffb2eaeed8b156041263c9c92d35f24e85fa10ef57bbd076962b8ff6f",
+    "legacy-build/build_meta.json": "03690ee35b4587d6d09a70d927f930b805979b1262019a8f52cee1bce258d700",
+    "legacy-build/libcn_cosim.so": "92bd27a5f1e2d0e6d00c69157c116dcf7c737322f9ed6fdcf6a1f0d231a44caa",
+    "legacy-build/origin": "727a13e08684535741b8790756f87f7e3f6aa2d6c59a5e053d225388fae9cb81",
+    "legacy-build/work/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "legacy-compare.json": "ca1de949b60d37ad10d2279d5b09bd12c054f620877234d56b70cee300abf1df",
+    "legacy-g1/g1_gate_report.json": "262ca0a139251698545f5ab1d4fb230d009f545e9de94d62f0913ad927841127",
+    "legacy-run/ctx0/derived/disasm.txt": "3cf20d7992df8458e09b6cd148a891ae855284c4855d55431890e861d5f54ab1",
+    "legacy-run/ctx0/derived/edges.perfetto.json": "8725c45b9fb1094c3398f22ab9ed52253b5187b8d8c50d51170558340433c115",
+    "legacy-run/ctx0/derived/parser.log": "9503ca648323b832667236cacf06b5f269c0d842dbe8f0d92404b75b51e97ce1",
+    "legacy-run/ctx0/manifest.json": "b9e73075f3b41c046dd1e88e906af3ca8ff4cbcfe11c2ceda5e1f823fe46a8d5",
+    "legacy-run/ctx0/output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+    "legacy-run/ctx0/probe/issue_raw.jsonl": "26ba6ccf50f030487e72be873a51c70cedf81f3962e417a0167ec15f613b2d68",
+    "legacy-run/ctx0/report.json": "fb318723bed63b2b2c7bb65d4357c2e39086dc4fb40ecdcdf097884d19327a8f",
+    "legacy-run/ctx0/retirements.jsonl": "5d2c9a92394efe23f295d19a07a110c6f54ea70c25ddbfab0d0c3bec14de601c",
+    "legacy-run/ctx0/run_end.json": "96cc3f5bf75c3800d5a494244524f0df629fe7539993ea4c88bb0d0c66006867",
+    "legacy-run/ctx1/derived/disasm.txt": "3cf20d7992df8458e09b6cd148a891ae855284c4855d55431890e861d5f54ab1",
+    "legacy-run/ctx1/derived/edges.perfetto.json": "e4e72427217ab016a7de9aea0b2aad7f0114e6f2f02382428c8caec6a48ec1dc",
+    "legacy-run/ctx1/derived/parser.log": "a8d204f1c0316956bc577b4374a8f7f42743c810a44877a62c11a306a08e1e1d",
+    "legacy-run/ctx1/manifest.json": "106c8269d077699351c99ed80aaa1a17050fb9addfdb43e8f920fca35334ff76",
+    "legacy-run/ctx1/output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+    "legacy-run/ctx1/probe/issue_raw.jsonl": "1e611299310b90ddbb7bf2e6370876d9de157335798347da13daf8ef753e9021",
+    "legacy-run/ctx1/report.json": "10b38715770f2e5638eb7ff4bffbbea4d0487aa4233bb547f8d635f297cc9c80",
+    "legacy-run/ctx1/retirements.jsonl": "06b4e22b85a8e5e680ee2c07b5498a020a0244fd28c96abf8f5a78ada5fecec5",
+    "legacy-run/ctx1/run_end.json": "46e0136449ff73029e868fa8362e9586c4d8a61f05b275185a6a32218a464bb6",
+    "legacy-run/dual/derived/disasm.txt": "3cf20d7992df8458e09b6cd148a891ae855284c4855d55431890e861d5f54ab1",
+    "legacy-run/dual/derived/edges.perfetto.json": "f14cae9555f77ce39a49a5f98afa4cf812e0985e1ec9cb3d464e202a88b479d5",
+    "legacy-run/dual/derived/parser.log": "e5a3852a5546a39c4dcef9605ce9df1966827bb1cda50d75933de0909adb67f5",
+    "legacy-run/dual/manifest.json": "1b8704e2156340d07d023bb6cbc76e5eedc3117a84cd9a2d847a3f81ff93aff3",
+    "legacy-run/dual/output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+    "legacy-run/dual/output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+    "legacy-run/dual/probe/issue_raw.jsonl": "0418d902ea802ac7b024c25900dcd9cabbee69e5832ca51ceadcd07a8b92fe5c",
+    "legacy-run/dual/report.json": "e26a461a112ecb21d0ee73599eddbebf4683d769533606bd6b8fefaa875e08bc",
+    "legacy-run/dual/retirements.jsonl": "9579ce0416999fdfa7cd3d6cc6e698357929f8835244dfa11df58d6c7c523954",
+    "legacy-run/dual/run_end.json": "f50646015ec15288c5f8be6099c89d6f7783532c4426cf723990571583284fdb",
+    "measure.py": "da150398f9caa0e14297ddea832d431ab4714e3baf8b3b99fb876e6d7b1b7d9e",
+    "mutations.json": "9bd01836d9eed7fdf2b1d23ec1c012d7fb3c1eec97e78e8a5c6131b6b8b2678b",
+    "mutations/base-c.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mutations/base-sv.log": "cdb2a37343f3b8bada77dfff2fbd85ed08467cdb1d3a5c7c440f95e66d0f9ff6",
+    "mutations/cu_c2_n4_base_consumer.sv": "807c6e9a71f0aa897d5ce40cf82acaab948bc29b6d4fac46b3181908f8b4de26",
+    "mutations/cu_c2_n4_omit-bound_consumer.sv": "0cc03683679796de30783d5e5f0ea3932ec47daf54b84141bc354ccb04f924a8",
+    "mutations/digest_reordered-base.log": "59907462a8d5fd93406cdf4c7d1eb2f7b7a96664ae85c4ec202693d419cd019e",
+    "mutations/digest_reordered-red.log": "44bbd81f679b7d1a036213f1f6e9bccc30d7be0e87f137715c4a47bfed21d0c7",
+    "mutations/e1_consumption-base.log": "4e8b6c5a89da44bf05d17100903172be04033067c113a6831bdfafbd42b7da52",
+    "mutations/e1_consumption-red.log": "ea8193eab48f4771b4dab499e4d6d8524d4512a9dc8f752417608b42d7e97f7e",
+    "mutations/end_frees_bank-base.log": "59907462a8d5fd93406cdf4c7d1eb2f7b7a96664ae85c4ec202693d419cd019e",
+    "mutations/end_frees_bank-red.log": "861543b94e41e3280ef736dffa2d6e00eaf07985cd8a463b456b01d884d6136f",
+    "mutations/independent_target-base.log": "35d86279d96ed65491ba8ff0748e1c8e7891711531404dc5d4b9cd6ae33de3ec",
+    "mutations/independent_target-red.log": "98894c307370c78f6acf5d4e180cd8aff01f12bcaece4957d055aad7cf69a6ee",
+    "mutations/omit-bound-c.log": "5a7d4a1301001e79d72c1ae53e9f195d2938fc303f77203ccd397441363f3e36",
+    "mutations/omit-bound-sv.log": "c94033790d47c79667c50f05d29e3a5e257bedec7d89c09447139f005e97bf6f",
+    "mutations/selectors.S": "0955a67954bbfc62a53da56f595d2dcee9ffbf04997d02638bf9675dbfde8bc3",
+    "mutations/selectors.bin": "1d76237c0b8c71272d2928a50420282114888214d834a3ad94a84cec778ea52a",
+    "mutations/selectors.o": "284a8b74d192c20c981df270832bf7b30bee541d0530d5dfd033a583a9b3b73c",
+    "n1/ctx0/0-delay_read/derived/disasm.txt": "90976892abb138df91c7f3bd0537493e83204ee0d8e08194f8c9d67876d74a61",
+    "n1/ctx0/0-delay_read/derived/edges.perfetto.json": "2272008552aaac4ce7922cf789f62798e2da4b186fdd5b105c75b92b21a939bb",
+    "n1/ctx0/0-delay_read/derived/parser.log": "262006b60b74cca82d29593334a0c15c13d98301ab3f61cdc21299ee729796b0",
+    "n1/ctx0/0-delay_read/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/0-delay_read/normal/retirements.jsonl": "9df7e74e626a692d39be28de869636a2ebbac0f02e56adcb4663cd3cd84f8597",
+    "n1/ctx0/0-delay_read/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/0-delay_read/passive/edges.jsonl": "aaebe779204abc647764abda682e47acb77128f987095f80a1423b8ee232e169",
+    "n1/ctx0/0-delay_read/passive/manifest.json": "d1920a3d03f2ed7e32145440b7f766ecb725d245d8c8ec29ce45fb3565722acf",
+    "n1/ctx0/0-delay_read/passive/request.json": "b649a9df38613a82f13d86338df0154ceafa9e6dd5102d11c1c372c590e99353",
+    "n1/ctx0/0-delay_read/passive/retirements.jsonl": "9df7e74e626a692d39be28de869636a2ebbac0f02e56adcb4663cd3cd84f8597",
+    "n1/ctx0/0-delay_read/passive/window.json": "fe28021d1f0cdb378e9ac8c62454b2a5732bd6bf9ea1a4d0f3db8db099165505",
+    "n1/ctx0/1-delay_write/derived/disasm.txt": "90976892abb138df91c7f3bd0537493e83204ee0d8e08194f8c9d67876d74a61",
+    "n1/ctx0/1-delay_write/derived/edges.perfetto.json": "fa3c6afe850cd639895b9c6b059b5326a304668efe07819c9eb336d8f0184c66",
+    "n1/ctx0/1-delay_write/derived/parser.log": "0a8411db5a4066da7945307470f835a7b80c767581722dd785624756d7ed0279",
+    "n1/ctx0/1-delay_write/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/1-delay_write/normal/retirements.jsonl": "d5998de5dd9ddb66a41a8f1662211943967687f6afe1e8432cd8f71f29777519",
+    "n1/ctx0/1-delay_write/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/1-delay_write/passive/edges.jsonl": "ea31d2d1d255904ce9aeacd42c2c61fa59dec28345efc594b97bfc6a3a203be3",
+    "n1/ctx0/1-delay_write/passive/manifest.json": "83cb910e39f2e8ccc4cf89e16cafd7de4f9d5cfdd889125d8dafede4882dae9d",
+    "n1/ctx0/1-delay_write/passive/request.json": "d565aba3e5ff984a7034f0a252f8e0db02f5527af909fffb797d9e1ae18f08e8",
+    "n1/ctx0/1-delay_write/passive/retirements.jsonl": "d5998de5dd9ddb66a41a8f1662211943967687f6afe1e8432cd8f71f29777519",
+    "n1/ctx0/1-delay_write/passive/window.json": "81e80c10154f596cf966feb3c16264010d17325847f1bbda46480c6c6f58a92d",
+    "n1/ctx0/base/derived/disasm.txt": "90976892abb138df91c7f3bd0537493e83204ee0d8e08194f8c9d67876d74a61",
+    "n1/ctx0/base/derived/edges.perfetto.json": "d513f57877c0a48341804086d737ad17a2cce3cdb8110aa719d19f3a37de57db",
+    "n1/ctx0/base/derived/parser.log": "629cfa5d0f00c4047402a7181052e60c663332a2e0cb05fba430848d23098579",
+    "n1/ctx0/base/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/base/normal/retirements.jsonl": "e9a7ca0b2902caa3671e78e356f937f9da39a8582b056b345da92eba0685c914",
+    "n1/ctx0/base/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "n1/ctx0/base/passive/edges.jsonl": "f194a1f7b5cf44a2de73d5da77d34cebf5ec641aaad9851ee12c2621f2f25600",
+    "n1/ctx0/base/passive/manifest.json": "f14ffeaf14c4fcda47709ebf7c1d5df70e18cd8a48ad13b034befe4a0cdcf285",
+    "n1/ctx0/base/passive/request.json": "d971c16134e65562675de8ce3fa93beccae311d1a60f4f82860a1f43411b1b79",
+    "n1/ctx0/base/passive/retirements.jsonl": "e9a7ca0b2902caa3671e78e356f937f9da39a8582b056b345da92eba0685c914",
+    "n1/ctx0/base/passive/window.json": "1d2c100a9dbd1a6b6a64f955b3858a11feb43670923ef9b712ae26187630f055",
+    "n1/report.json": "89557064a256188c065fe93a9d23d495350eecc00b75458e99c821ffbf873328",
+    "n2/ctx0/base/derived/disasm.txt": "b99b581d7e6ccf915c917754ce74cba6917152be84ba8c8470bcbf11cba76dd0",
+    "n2/ctx0/base/derived/edges.perfetto.json": "fb0bdfcb4fdd9edbe9d1e739ab2add43adb67624c06adea7d3c382a047be1727",
+    "n2/ctx0/base/derived/parser.log": "e08ff8b5d8d376ca0cfe217b6939fc2c61ae47b3917d753a8a5bacfce34375d7",
+    "n2/ctx0/base/normal/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "n2/ctx0/base/normal/retirements.jsonl": "15ebc0e7e2937949acea76868ac3a493f507fa006e937894edb0f6327e4eb066",
+    "n2/ctx0/base/passive/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "n2/ctx0/base/passive/edges.jsonl": "166924197db7fe2b2482c3ca35caf81ceb6d5585cb313b4da3544c08bea1990a",
+    "n2/ctx0/base/passive/manifest.json": "ecb0bbcd27cd9a06a2d99edbd7716ec1478ea7023c7e4dde987757385d788a31",
+    "n2/ctx0/base/passive/request.json": "91124fc78ea2f0ab414b91c1184754483e352b6c349acf2104b77ddabd31df68",
+    "n2/ctx0/base/passive/retirements.jsonl": "15ebc0e7e2937949acea76868ac3a493f507fa006e937894edb0f6327e4eb066",
+    "n2/ctx0/base/passive/window.json": "8f218aa8ffba6ae9e211fb6291ec69d06de371bee6ee0277fb079de5cc8a3b3f",
+    "n2/ctx1/base/derived/disasm.txt": "b99b581d7e6ccf915c917754ce74cba6917152be84ba8c8470bcbf11cba76dd0",
+    "n2/ctx1/base/derived/edges.perfetto.json": "d684221dfbafe8c66f640c7522b6132815ef217da3d3f1552b1d0dcdf175e81f",
+    "n2/ctx1/base/derived/parser.log": "2f3167a7e13f4b77c544a25d69b078a69c86617fc8623a3eb3ffffe22a961412",
+    "n2/ctx1/base/normal/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "n2/ctx1/base/normal/retirements.jsonl": "0024af088c3f13e94e472e5eb665005dcb7ac870931d8e64becbf41e4eb304b7",
+    "n2/ctx1/base/passive/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "n2/ctx1/base/passive/edges.jsonl": "b6c3bfc02b1d6c6f845cc06e8b47a1de183781260a821705724ec7828886fc77",
+    "n2/ctx1/base/passive/manifest.json": "65a12c308bf84355e34eb34b192d8d23f7809c3ea679192cccd601e295d31aef",
+    "n2/ctx1/base/passive/request.json": "7501bbedbe931d787a90f4df27a40e2baa6816484cd9a53a38cbbd957526a3d9",
+    "n2/ctx1/base/passive/retirements.jsonl": "0024af088c3f13e94e472e5eb665005dcb7ac870931d8e64becbf41e4eb304b7",
+    "n2/ctx1/base/passive/window.json": "7feb4005309b8c49e422e438c5a4f844ce512a988d5aa686e8d5c3847cabf9ab",
+    "n2/dual/base/derived/disasm.txt": "b99b581d7e6ccf915c917754ce74cba6917152be84ba8c8470bcbf11cba76dd0",
+    "n2/dual/base/derived/edges.perfetto.json": "e9b48b3b087d93ac92dbb7f0441315400bb39549665b775913283c6f07e367db",
+    "n2/dual/base/derived/parser.log": "1d15e9a4cb3a638f6ee509c86b60f172048c8b4fdd8f2a9f5d6fa7a248f231f0",
+    "n2/dual/base/normal/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "n2/dual/base/normal/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "n2/dual/base/normal/retirements.jsonl": "dffa05efb80f1859624116180488c2249af3f6fcebcc10b77d4f145c5a88e264",
+    "n2/dual/base/passive/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "n2/dual/base/passive/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "n2/dual/base/passive/edges.jsonl": "147cdc850ee84e16469825fed26af694a35ac9c4bd043593ff3f381d99ad978f",
+    "n2/dual/base/passive/manifest.json": "1ed523a2db2d6022942e9ef4e719cbf7756be96d4da64954ade493e4be3dfd3c",
+    "n2/dual/base/passive/request.json": "f7f0c4e03a3b95af307341eee80ba51481ca11573d3919c8598e8fb3b654b75b",
+    "n2/dual/base/passive/retirements.jsonl": "dffa05efb80f1859624116180488c2249af3f6fcebcc10b77d4f145c5a88e264",
+    "n2/dual/base/passive/window.json": "b543668da40593b87784a4d130bc05c9657e208bca53ec736db273aff708fe25",
+    "n2/report.json": "5b9a88952696d191c179c9173210265d23320e03ea7d4bf6957d193a1b8e5514",
+    "n3/ctx0/base/derived/disasm.txt": "67db924b4fd77a7d31b8b4837686501d27bc53670fe298da01adb7eab141cb13",
+    "n3/ctx0/base/derived/edges.perfetto.json": "8c32676c4680dcc365fe23f1c5818d46774f710a4e20e1b5bad655f3a68a30d9",
+    "n3/ctx0/base/derived/parser.log": "caa7c53399039e3ef25982127389906ef583505f0cee067dfd94880abd2c8c10",
+    "n3/ctx0/base/normal/ctx0_Y.bin": "9b8fe218c15362f1db41ccd5b32456ae6abb083105f500493081252dedf8d8de",
+    "n3/ctx0/base/normal/retirements.jsonl": "b7f63ff1ad930746c63b92df6c7d324e25923a3ec89f07d7aa4294fee6db87b0",
+    "n3/ctx0/base/passive/ctx0_Y.bin": "9b8fe218c15362f1db41ccd5b32456ae6abb083105f500493081252dedf8d8de",
+    "n3/ctx0/base/passive/edges.jsonl": "bff40be8d3559a64c78f7f7a27b6d4f01663c478cdb63525f1630fba0860a984",
+    "n3/ctx0/base/passive/manifest.json": "dc0d8839eccdec30faa29368290097dd203879158eb935873b4958f42b2fab41",
+    "n3/ctx0/base/passive/request.json": "51c76dcd77ffd47789298052bfce9c833619ecbc0117656cdb84c877ff44cac1",
+    "n3/ctx0/base/passive/retirements.jsonl": "b7f63ff1ad930746c63b92df6c7d324e25923a3ec89f07d7aa4294fee6db87b0",
+    "n3/ctx0/base/passive/window.json": "934ef8f73132aa78a158bb9aadafc4e50b47032c6a5c1868160bb6a326b19250",
+    "n3/report.json": "38e5777df863d9f56f2416a04eef8446a6f351135e43a53be5897a442005cad6",
+    "plans/cu_dual_chain.yaml": "af3b99e22b9a59785daeb363046e984f16e7f408c25e013ef908bc9043887e3f",
+    "plans/cu_fuse_matmul_relu.yaml": "b5c2a34df3d1bffb9d7ef1aa26501903bdaf8fe65b0420c85b84416a098c930a",
+    "plans/cu_pair_task.yaml": "00f2b83ba7b75bf7f0010b7f73b79fada00e710a4c0b6240ec04af64c30cb863",
+    "prepare-a/cu_c2_n1/cu_c2_n1_cu_consumer.c": "2509a1a296b22cea748611e093a04fcf51e5f47cf9ed649485ef87e22ef1a8e7",
+    "prepare-a/cu_c2_n1/cu_c2_n1_cu_consumer.o": "1aa9cf47534edc9b90222c87c2e41ae8ee2275499049f608d927b3cbc32b233d",
+    "prepare-a/cu_c2_n1/cu_c2_n1_cu_params.h": "2b5de741fa5b3e811340a828529e374679edc480d005e7a1399759fee27c0637",
+    "prepare-a/cu_c2_n1/cu_c2_n1_cu_target_consumer.sv": "88452cbfc830c99812d09a67eb5a5d5be7f83b59ac3a90c1baee5eee1eda97e7",
+    "prepare-a/cu_c2_n1/cu_c2_n1_cu_target_pkg.sv": "20e6f1cabc89a6ba10601d90fc4ec51dcc34d039e97e084f052c4b40cc32ce2a",
+    "prepare-a/cu_c2_n1/prepare_only_verdict.json": "1adbaf8865586d914ad46b4017944a0f6d86adef3f526b8c84d71cfeed6e3f73",
+    "prepare-a/cu_c2_n1/sv_lint.log": "c15de8c64770aa1289609095cc4bab1f5781c8a152c35ba4187261057af842c7",
+    "prepare-a/cu_c2_n2/cu_c2_n2_cu_consumer.c": "69a515fd2ac4d4bedb405c2a38283516339d3f3c1f47235a6caaffe05fadaf20",
+    "prepare-a/cu_c2_n2/cu_c2_n2_cu_consumer.o": "ee7eb9ac7061dcc52da3bbf3fa70aafe830c67613c1011af570f91662eb89094",
+    "prepare-a/cu_c2_n2/cu_c2_n2_cu_params.h": "cb20c6d875523c7a30824cdafc9d0f0238c4a4311b60db038c37554a2557ba5d",
+    "prepare-a/cu_c2_n2/cu_c2_n2_cu_target_consumer.sv": "1905435cb0dec135c2af55a7b7bc12c05ef5ddf5c01549f15c2a6783fb3f56e1",
+    "prepare-a/cu_c2_n2/cu_c2_n2_cu_target_pkg.sv": "65086ddae25003d790b2b025cae6f40b2adb4f6e10bb6a41fd74d57aa092cbbb",
+    "prepare-a/cu_c2_n2/prepare_only_verdict.json": "a9058b4a9847dd8f818f38eab3c3fa460b337ac1977d8b80d18dbe9aa43da707",
+    "prepare-a/cu_c2_n2/sv_lint.log": "df6d428877892154db29524043897641550ef8c1105694c7da5c514dfd3c362d",
+    "prepare-a/cu_c2_n3/cu_c2_n3_cu_consumer.c": "5ae64cd40b2e4fcae4481cfdae66bf91a4ce0d151de885183c0af8f35051a184",
+    "prepare-a/cu_c2_n3/cu_c2_n3_cu_consumer.o": "0efcb002d5c367fcc8c5562701814c9a1b12b11f4cbe2024f7681fc3b9b291fe",
+    "prepare-a/cu_c2_n3/cu_c2_n3_cu_params.h": "e940b8c894bc8da2a329b5a0cdd5e550fd9b520c3679f3eeb59b0fd5d9d270c6",
+    "prepare-a/cu_c2_n3/cu_c2_n3_cu_target_consumer.sv": "b65e8a693e5368e427f0215d05f19b342754ad7d7f1c647c0b77f7fdf91fe10d",
+    "prepare-a/cu_c2_n3/cu_c2_n3_cu_target_pkg.sv": "4b1029e4b70c1fe6c9b05fa1a1de4c4820e943b159c5fac9df2d26243207cceb",
+    "prepare-a/cu_c2_n3/prepare_only_verdict.json": "b5bc1c7e3519b3e32f9a669db83370c8976c31bbc067752967453c0acf606662",
+    "prepare-a/cu_c2_n3/sv_lint.log": "b5cb3ca18fad5e7fef16a163a6ec15818463b04cfba3b617015b1af4b9959d5c",
+    "prepare-a/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_consumer.c": "b94bb2d09aa1f8c68563085251a60f5e51f80b726b6b60cb552bbd5cf0079fcf",
+    "prepare-a/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_consumer.o": "3fcbec1a1b5fcf6f29c2a497c2f00cf5e8e0a01bae0725db61d6cbaa930e0095",
+    "prepare-a/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_params.h": "dce1a34377050d35e03755caf5374f8f13bbeb2e81a5a12509a526caf338c475",
+    "prepare-a/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_target_consumer.sv": "e0d50aa834e2eb1a0159dcbd83fb20befc675f5789c9700e67543b13dbded5d8",
+    "prepare-a/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_target_pkg.sv": "c19e9a3515519c472821e6d30877ec54920e0b4c5284f233012bdb0f3af633dc",
+    "prepare-a/cu_c2_n3_rvv/prepare_only_verdict.json": "0c8f30fc3355007fa79f44b092b3445ada63c332d64590de51baac06ac230985",
+    "prepare-a/cu_c2_n3_rvv/sv_lint.log": "bbb5529ba7807b8f8e956e8bcca84e8644f84dc0bbb1a36ca2407a92b2cfed93",
+    "prepare-a/cu_c2_n4/cu_c2_n4_cu_consumer.c": "ab394f7b318875adc22830d531fcf6b834287b3fc493ed508b990d1e965f092b",
+    "prepare-a/cu_c2_n4/cu_c2_n4_cu_consumer.o": "f2eca599d70997025fb548dd82659b702d036d8639bd0d042afcf0d7161afb60",
+    "prepare-a/cu_c2_n4/cu_c2_n4_cu_params.h": "5b59d2aa2ab4444d7cd5a1ee4e26291633ef96d4bf90ae71fb05e90bf6b98992",
+    "prepare-a/cu_c2_n4/cu_c2_n4_cu_target_consumer.sv": "807c6e9a71f0aa897d5ce40cf82acaab948bc29b6d4fac46b3181908f8b4de26",
+    "prepare-a/cu_c2_n4/cu_c2_n4_cu_target_pkg.sv": "ec922f590038623e98f8bdc5fa17fe5f637e8c1daeef88e29f3929870f716009",
+    "prepare-a/cu_c2_n4/prepare_only_verdict.json": "1b1cdbf89347c4d1198d5ca10584a0f5fbb727f906d70c48b095bc6b299538aa",
+    "prepare-a/cu_c2_n4/sv_lint.log": "cb64f48498cea64f663cc93e30da4726f4fbc8547ca09a1e134d27ab22f96dc5",
+    "prepare-b/cu_c2_n1/cu_c2_n1_cu_consumer.c": "2509a1a296b22cea748611e093a04fcf51e5f47cf9ed649485ef87e22ef1a8e7",
+    "prepare-b/cu_c2_n1/cu_c2_n1_cu_consumer.o": "1aa9cf47534edc9b90222c87c2e41ae8ee2275499049f608d927b3cbc32b233d",
+    "prepare-b/cu_c2_n1/cu_c2_n1_cu_params.h": "2b5de741fa5b3e811340a828529e374679edc480d005e7a1399759fee27c0637",
+    "prepare-b/cu_c2_n1/cu_c2_n1_cu_target_consumer.sv": "88452cbfc830c99812d09a67eb5a5d5be7f83b59ac3a90c1baee5eee1eda97e7",
+    "prepare-b/cu_c2_n1/cu_c2_n1_cu_target_pkg.sv": "20e6f1cabc89a6ba10601d90fc4ec51dcc34d039e97e084f052c4b40cc32ce2a",
+    "prepare-b/cu_c2_n1/prepare_only_verdict.json": "1adbaf8865586d914ad46b4017944a0f6d86adef3f526b8c84d71cfeed6e3f73",
+    "prepare-b/cu_c2_n1/sv_lint.log": "29740b32c05b69722c25599bd1e4f48e0128d0816c1c379e3b364fc9dab45d94",
+    "prepare-b/cu_c2_n2/cu_c2_n2_cu_consumer.c": "69a515fd2ac4d4bedb405c2a38283516339d3f3c1f47235a6caaffe05fadaf20",
+    "prepare-b/cu_c2_n2/cu_c2_n2_cu_consumer.o": "ee7eb9ac7061dcc52da3bbf3fa70aafe830c67613c1011af570f91662eb89094",
+    "prepare-b/cu_c2_n2/cu_c2_n2_cu_params.h": "cb20c6d875523c7a30824cdafc9d0f0238c4a4311b60db038c37554a2557ba5d",
+    "prepare-b/cu_c2_n2/cu_c2_n2_cu_target_consumer.sv": "1905435cb0dec135c2af55a7b7bc12c05ef5ddf5c01549f15c2a6783fb3f56e1",
+    "prepare-b/cu_c2_n2/cu_c2_n2_cu_target_pkg.sv": "65086ddae25003d790b2b025cae6f40b2adb4f6e10bb6a41fd74d57aa092cbbb",
+    "prepare-b/cu_c2_n2/prepare_only_verdict.json": "a9058b4a9847dd8f818f38eab3c3fa460b337ac1977d8b80d18dbe9aa43da707",
+    "prepare-b/cu_c2_n2/sv_lint.log": "a703e1295e040e2704b4aa3ddef466f6c50787d98880c011adbdba70124ff9c9",
+    "prepare-b/cu_c2_n3/cu_c2_n3_cu_consumer.c": "5ae64cd40b2e4fcae4481cfdae66bf91a4ce0d151de885183c0af8f35051a184",
+    "prepare-b/cu_c2_n3/cu_c2_n3_cu_consumer.o": "0efcb002d5c367fcc8c5562701814c9a1b12b11f4cbe2024f7681fc3b9b291fe",
+    "prepare-b/cu_c2_n3/cu_c2_n3_cu_params.h": "e940b8c894bc8da2a329b5a0cdd5e550fd9b520c3679f3eeb59b0fd5d9d270c6",
+    "prepare-b/cu_c2_n3/cu_c2_n3_cu_target_consumer.sv": "b65e8a693e5368e427f0215d05f19b342754ad7d7f1c647c0b77f7fdf91fe10d",
+    "prepare-b/cu_c2_n3/cu_c2_n3_cu_target_pkg.sv": "4b1029e4b70c1fe6c9b05fa1a1de4c4820e943b159c5fac9df2d26243207cceb",
+    "prepare-b/cu_c2_n3/prepare_only_verdict.json": "b5bc1c7e3519b3e32f9a669db83370c8976c31bbc067752967453c0acf606662",
+    "prepare-b/cu_c2_n3/sv_lint.log": "458fd3e435701715d81d33913c5e2c92a878ab419be050bd11a150f560eb7215",
+    "prepare-b/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_consumer.c": "b94bb2d09aa1f8c68563085251a60f5e51f80b726b6b60cb552bbd5cf0079fcf",
+    "prepare-b/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_consumer.o": "3fcbec1a1b5fcf6f29c2a497c2f00cf5e8e0a01bae0725db61d6cbaa930e0095",
+    "prepare-b/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_params.h": "dce1a34377050d35e03755caf5374f8f13bbeb2e81a5a12509a526caf338c475",
+    "prepare-b/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_target_consumer.sv": "e0d50aa834e2eb1a0159dcbd83fb20befc675f5789c9700e67543b13dbded5d8",
+    "prepare-b/cu_c2_n3_rvv/cu_c2_n3_rvv_cu_target_pkg.sv": "c19e9a3515519c472821e6d30877ec54920e0b4c5284f233012bdb0f3af633dc",
+    "prepare-b/cu_c2_n3_rvv/prepare_only_verdict.json": "0c8f30fc3355007fa79f44b092b3445ada63c332d64590de51baac06ac230985",
+    "prepare-b/cu_c2_n3_rvv/sv_lint.log": "fb42f49953603e0e5808ecbfddd2065f2052c35fd94dd6a1ff0dff9478000e32",
+    "prepare-b/cu_c2_n4/cu_c2_n4_cu_consumer.c": "ab394f7b318875adc22830d531fcf6b834287b3fc493ed508b990d1e965f092b",
+    "prepare-b/cu_c2_n4/cu_c2_n4_cu_consumer.o": "f2eca599d70997025fb548dd82659b702d036d8639bd0d042afcf0d7161afb60",
+    "prepare-b/cu_c2_n4/cu_c2_n4_cu_params.h": "5b59d2aa2ab4444d7cd5a1ee4e26291633ef96d4bf90ae71fb05e90bf6b98992",
+    "prepare-b/cu_c2_n4/cu_c2_n4_cu_target_consumer.sv": "807c6e9a71f0aa897d5ce40cf82acaab948bc29b6d4fac46b3181908f8b4de26",
+    "prepare-b/cu_c2_n4/cu_c2_n4_cu_target_pkg.sv": "ec922f590038623e98f8bdc5fa17fe5f637e8c1daeef88e29f3929870f716009",
+    "prepare-b/cu_c2_n4/prepare_only_verdict.json": "1b1cdbf89347c4d1198d5ca10584a0f5fbb727f906d70c48b095bc6b299538aa",
+    "prepare-b/cu_c2_n4/sv_lint.log": "89c031c2a8bf90335449fde3226d961d06cefa7578e3b7469669b1780ccfccd8",
+    "quad.json": "79cb9ca4fcefb3efd0c78bd071a4da4acd2c285f58041e42ba131b9f0d07bc15",
+    "quad.lean.log": "9ad41a30d7383caba2b3085cf3539803027d33b7e95c22b71eb9d0a5e7711637",
+    "remat/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "replay/cu_c2_n2.operations.json": "1e8d6a7852050f92eaa19ea0c677978c24e4f9a8d480d01d7294271c7481ca3e",
+    "replay/cu_c2_n3.operations.json": "75f79b455a1979d6d4b7804087dfb5e8ba0e48941c77f9aec19351d6a08bcb88",
+    "replay/cu_c2_n3_rvv.operations.json": "e197736f466dde50eee8bc851a41f3fd60d00965fd1e223acdd30f28313a5993",
+    "replay/cu_c2_n4.operations.json": "008432acc80013a8ae96a0b5b7f6be544feab23141720a062916c75d1dbb4c32",
+    "replay/cu_setup_evidence.json": "ac096a8ffe46cc5aa2660e5df99cd72deefe499d649884d9c9b0612300404ce9",
+    "replay/residency.json": "382e4887c27933d4be4f2894d019e9c1ebd72c3732958bd7ee000b2316e459ad",
+    "residual.log": "161ce765cb00505df43ac068c0c532cf00299471b1c564c55878e8df434f6449",
+    "residual.xml": "a149f23fa9baebdc828f0dc2f78a264bdf139f57209dc74c088854e5a15e96bd",
+    "scope.paths": "a701d114ce89fd797ec33c5d64f520e20dd96329999214e2d9772f59d4da3d11",
+    "selection.lean.log": "eccf47a39d39c8a3dcbad9adac92662bc782adfe8f365583d0c49e5acfbf5ee9",
+    "selector.json": "49e55f7bf22c11b966d6247f400417c83d45aed43d8b98961429bb9b11c21209",
+    "sources/sources_report.json": "9975a0188c2316d2420634019146c7abd7a746eb8a703cdccb19f8f845b766da",
+    "transport/build_meta.json": "75e3470c93da60243b0e8bbe428a4241e5edb54fbf79614e4e325446d8255834",
+    "transport/libcn_cosim.so": "b62bba0713504e4c91a96795647111d18f4514036716f7bb34c9d2b4c981eeb9",
+    "transport/work/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "unapproved/g1_gate_report.json": "bf6d944e98d7ecb1c063064310952d1b04b37c77bd937ee346ad15cd5b9f5c8d",
+    "unimplemented.log": "2ec4aa204d7844647f016aac1f603eff802e99f2a0b460c168ce93a2ced35947",
+    "unimplemented.rc": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+  },
+  "extends_seal_sha256": "0295f46dc61769d10c4251509b797f3441b1b0259d0e7e507013e45b6074bce7",
+  "implementation": {
+    "hardware/coral_nexus/env/overlay.yaml": "a00342b28c86da78e906da8254e645e1090b8e093e40cda15881334b61b8fa0f",
+    "hardware/coral_nexus/env/overlay/coralnpu/nexus/BUILD.bazel": "2a0cfd13dac4109dd9cfc0ae8d83e73efbdab926c73791b5d7f706633f473fc0",
+    "hardware/coral_nexus/protocol/csr_allocator.py": "018f6e4ecdebceb4d10191d1ebca173511db8f0d0db6a69ea05437c41ca4fe6d",
+    "hardware/coral_nexus/protocol/cu_freeze.py": "a2c33ef6c1d2160ab2f3b1c93a059bc7bfe751c514cb08a57a183ec6e404c910",
+    "hardware/coral_nexus/scripts/commands.yaml": "dd7e67158ac96d191a76b7491b4f6fb774e85455bb7e647deff85275414406af",
+    "hardware/coral_nexus/scripts/cu_t002_transport.sh": "cff621e138d6f03b0413d933e748ef66fc23305c2ad122fcef4e654f774bbe01",
+    "hardware/coral_nexus/scripts/handlers/build_config_stage.sh": "708a03e2194dd987191162f6ea2c1553e867ffa5b21d52f087e05621db8da707",
+    "hardware/coral_nexus/scripts/lib/cu_carriers.py": "f7955d22cc41a8aa6094f479d3d2e0c6bd2fe644095882f2a6c7f1da464c6e8a",
+    "hardware/coral_nexus/scripts/lib/cu_kernel_build.py": "3ba912764cea68562ef16d66b5ddd352d3f139a1fef78ad36a1b71ae507a39c0",
+    "hardware/coral_nexus/scripts/lib/cu_operation_consumers.py": "29976fdb7138cadb5e1812b00e43a5282622b1fde4e2c6f37b49b6a629c52d0d",
+    "hardware/coral_nexus/scripts/lib/cu_targets.py": "5e3ef79ca2a1cf817f908e1a3fef8f656e4f7b5601940ff76a140d84887fb3f9",
+    "hardware/coral_nexus/scripts/lib/gen_cu_caps_table.py": "b97314b0066e3cd7f09cd922f1626d81571eb702084cb9329ebc060b7d0f82a7",
+    "hardware/coral_nexus/scripts/lib/gen_targets.py": "13a21229ef74c7bbe329e28a8a598b681ade2e6974942b39b48159b4287aade5",
+    "hardware/coral_nexus/scripts/lib/package_contract.py": "343213500d0be0a8264402c81bf26802f3eec4a585df9cc1ab2090650cbac960",
+    "hardware/coral_nexus/sim/cabi/BUILD.bazel": "68168f962b211887a908fd7c392e92e31905ca14bf8d5d1702794301bcc5b385",
+    "hardware/coral_nexus/sim/cabi/cn_abi.cc": "e0690ee256ae281b2a4edd0c989fba2af390a3e8b2a9fbf5a848c6b5d7d4e52e",
+    "hardware/coral_nexus/sim/cabi/cn_sha256.h": "d8ab90a06fe7b2ffaedea7ba7ffe7849ea996fc1435881f67f44c32dd1b83213",
+    "hardware/coral_nexus/sim/cabi/cu_provider_caps_c2.json": "be6d71df1834fac4c9031b5407c692e63bb16a50547664069ca8d32500bc7b59",
+    "hardware/coral_nexus/sim/cabi/in_container_cu_setup_verify.py": "9f49ffc1c5e37967145ad8d01b34e22b51c2434e77c1c12c4fdee5c1f05e35b7",
+    "hardware/coral_nexus/verification/checkers/cu_edges_check.py": "e06f1afc2e9ebd72a59f56951b641e9b51d5c327fc3c515db06f17c0560047b9",
+    "hardware/coral_nexus/verification/checkers/test_cu_edges_check.py": "54dc26f7a61d7f344c6137935c24ca504e560eaaa35942eb1dd5eb7dd7d2f9fc",
+    "hardware/coral_nexus/verification/contracts/cu_perf_observation_v1.py": "33b436da7f4d29e19a5fd97b8d4f61de56f782e6384175881646629ac913ba85",
+    "hardware/coral_nexus/verification/contracts/cu_residency_replay.py": "3a3efef108c660b67827cf8a7e8d9375eb9bf30ed1d6f5b72700885e3e309254",
+    "hardware/coral_nexus/verification/contracts/test_cu_freeze.py": "1608b5530902f4d5b99a041f8ed29dd84e85b2b7587985d9464c84608d80c1c8",
+    "hardware/coral_nexus/verification/contracts/test_cu_operation_carrier.py": "4be4b10163c5db394cc1176af3f16be088a754ae058f20b32940a661a6eb4308",
+    "hardware/coral_nexus/verification/contracts/test_cu_operation_transport.py": "7a7eb8a7d1158bd7bc28f9a663aaa660df93ed4bce489829a9ca769728a4218f",
+    "hardware/coral_nexus/verification/contracts/test_cu_targets.py": "dfa0da7bc5a8d972fa08e301f7227fd5c7e1ba60ea924562f606785e26fc786e",
+    "pipeline_validator/cosim/cu_abi.py": "ed4e05bbad2a4a933deb7d6976254cdf5a5fe04b5c7297ed6a8ad0f9de48be50",
+    "pipeline_validator/cosim/cu_exec_projection.py": "c21a7a19b250c1bb313b505da0962913ceee5e771d1263bd823c9728a3512473",
+    "pipeline_validator/cosim/cu_plan.py": "5fda7a98ea8a9f42c709370e4e621c172f496a1d89c2c53a13ae34ba588c28e9",
+    "pipeline_validator/cosim/program_prepare.py": "792a75740d92af12ee699159c4dab0c7e290564b4dd4b01580b5557f4a8af42e",
+    "pipeline_validator/package/binding_ir.py": "e310c751c38adb5b6c25d7efdefbb8274a13dc0975d31bb894a5c07e8cea595f",
+    "pipeline_validator/package/cu_frame.py": "b82fa2439e5936cab29a213003a339fbf1c8d9515b3e3977a930c89629ebc956",
+    "pipeline_validator/package/cu_operation.py": "769890f73a1084d0d24a3c8bfb5f9edf6ad7995a587603770ea3d0fa25436231",
+    "pipeline_validator/package/cu_policy_contract.py": "e1e1c17fd373b7db200bee73ec3d2c486ea35c4a7c13af633d88ecb6b9f8dda5",
+    "pipeline_validator/package/cu_progress.py": "ff5dfdf9f8c42f613de2c41cfb6436664dd255520b796f146e32b146bbf1605f",
+    "pipeline_validator/tests/test_cu_multi_run.py": "46faeb5135b8b3d6856ca09ac730e365cf458f267e7ab8c9381662c56d8f6aca",
+    "pipeline_validator/tests/test_cu_operation.py": "91db50be55c5175fe2d0c716709af89f96ec83568896a41b6218782d7d469fcb",
+    "pipeline_validator/tests/test_cu_operation_policy.py": "31e8e90218e69992ceec6429a92214291850a87346904605ad01f853954ba624"
+  },
+  "lean": "abstract contracts only: capacity/one-shot/quad, no RTL equivalence",
+  "legacy_compare": {
+    "ctx0": {
+      "flags": [
+        {
+          "ctx": 0,
+          "rvv": 1,
+          "vme": 0
+        }
+      ],
+      "identical_to_t001": {
+        "output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+        "retirements.jsonl": "5d2c9a92394efe23f295d19a07a110c6f54ea70c25ddbfab0d0c3bec14de601c"
+      },
+      "retired": 408,
+      "trace_points": 816
+    },
+    "ctx1": {
+      "flags": [
+        {
+          "ctx": 1,
+          "rvv": 0,
+          "vme": 0
+        }
+      ],
+      "identical_to_t001": {
+        "output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+        "retirements.jsonl": "06b4e22b85a8e5e680ee2c07b5498a020a0244fd28c96abf8f5a78ada5fecec5"
+      },
+      "retired": 408,
+      "trace_points": 816
+    },
+    "dual": {
+      "flags": [
+        {
+          "ctx": 0,
+          "rvv": 1,
+          "vme": 0
+        },
+        {
+          "ctx": 1,
+          "rvv": 0,
+          "vme": 0
+        }
+      ],
+      "identical_to_t001": {
+        "output_ctx0.bin": "f36dc1091084dcb210237a0c67e19b253e3d85e3d1838083f77cb380efe51d95",
+        "output_ctx1.bin": "dc10bb82ab07aabdfdc8b17b8dd0916cbcdc6b49b5a856361bfbf924cfd4cf14",
+        "retirements.jsonl": "9579ce0416999fdfa7cd3d6cc6e698357929f8835244dfa11df58d6c7c523954"
+      },
+      "retired": 816,
+      "trace_points": 1632
+    }
+  },
+  "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+  "materialized_tree": "1cbe2c549e51d22ab4c8d943f4505f8c0f37b58ea4d76fe19a8b86ac7cbe3b6a",
+  "native_builds": {
+    "legacy-build": "92bd27a5f1e2d0e6d00c69157c116dcf7c737322f9ed6fdcf6a1f0d231a44caa",
+    "transport": "b62bba0713504e4c91a96795647111d18f4514036716f7bb34c9d2b4c981eeb9"
+  },
+  "old_runs": {
+    "cu_dual_chain": {
+      "ctx0/base": {
+        "dense_rows": 59454,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 20
+          }
+        ],
+        "outputs": {
+          "ctx0_Y": "9b8fe218c15362f1db41ccd5b32456ae6abb083105f500493081252dedf8d8de"
+        },
+        "retired": 3118
+      }
+    },
+    "cu_fuse_matmul_relu": {
+      "ctx0/0-delay_read": {
+        "dense_rows": 11083,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 0
+          }
+        ],
+        "outputs": {
+          "Y": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113"
+        },
+        "retired": 2588
+      },
+      "ctx0/1-delay_write": {
+        "dense_rows": 10995,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 0
+          }
+        ],
+        "outputs": {
+          "Y": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113"
+        },
+        "retired": 2588
+      },
+      "ctx0/base": {
+        "dense_rows": 10811,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 0
+          }
+        ],
+        "outputs": {
+          "Y": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113"
+        },
+        "retired": 2588
+      }
+    },
+    "cu_pair_task": {
+      "ctx0/base": {
+        "dense_rows": 21774,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 16
+          }
+        ],
+        "outputs": {
+          "ctx0_Y": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5"
+        },
+        "retired": 1577
+      },
+      "ctx1/base": {
+        "dense_rows": 21550,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 1,
+            "rvv": 0,
+            "vme": 4
+          }
+        ],
+        "outputs": {
+          "ctx1_Y": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921"
+        },
+        "retired": 1577
+      },
+      "dual/base": {
+        "dense_rows": 24444,
+        "flags": [
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 0,
+            "rvv": 1,
+            "vme": 16
+          },
+          {
+            "ctx_generation": 0,
+            "ctx_slot": 1,
+            "rvv": 0,
+            "vme": 4
+          }
+        ],
+        "outputs": {
+          "ctx0_Y": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+          "ctx1_Y": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921"
+        },
+        "retired": 3154
+      }
+    }
+  },
+  "paired_mutants": 6,
+  "policy_digests": {
+    "cu_c2_n2": [
+      "ea4db58378e631ae02833e7e64e5dcff8e99537b90452002c2e1c305ccaf5ef3",
+      "96d3244cabc3e16a5506a459ee28bd2bad745fa997f951db1dedd42ff9fa36ff"
+    ],
+    "cu_c2_n3": [
+      "46717f6eaad67151a4ae5b850b91e0a323f943fe171e60d7896ff41bfa07a012",
+      "158cc8603d8ac30ea3b11a8956649009ad1720ccf13a3a860d7501e04fe454ee"
+    ],
+    "cu_c2_n3_rvv": [
+      "bd63982eb444e86056d539074c4b5a58d455d8b0905fb956a56c4699c37544d1",
+      "de7d7b7c19b66a112fb8dab1ee4e0ea046c495be7506398828b5863658b0e55f"
+    ],
+    "cu_c2_n4": [
+      "5f15e3e311ece38b1fdf4dc827a89208307c9913e2175d94b02be93836c5a0f9",
+      "a72b5ab3ec8db0d5f1d810131fc9b19e3332327d597d16c7705f3c0ceef1e682"
+    ],
+    "residency": [
+      "506159b5827cf573f9f0f8f346224f67af515dca5362b384ca6197bb4b7333ab",
+      "e4fbeccd3877680654fdd83a90f0efe0dfbf5be33983511687527691456d134e"
+    ]
+  },
+  "preseal_verdict": "PASS",
+  "provider_caps": {
+    "abi_version": 1,
+    "capability": 827671363,
+    "context_count": 2,
+    "contract_sha256": "f510ef0255d5e621c551f487de332b5ddf4d0872e911f061cc1e06b0978f76a3",
+    "cu_execute_grant": 0,
+    "cu_transport_version": 1,
+    "envelope_max_bytes": 8192,
+    "max_envelopes": 8,
+    "numeric_profile_id": "w3_bf16_fp32_rod_v1",
+    "physical_instance_count": 1,
+    "provider_caps_sha256": "23c38b88121c06c2947b09c85ee3bbd86d10c8313370c3bae3695d306fcbe4c4",
+    "session_abi_version": 2,
+    "supported_entry_class_mask": 2,
+    "tile_count": 1,
+    "vme_ext_version": 1
+  },
+  "quad": {
+    "axioms": [
+      "'CU.QuadReview.pair_after_pair' depends on axioms: [propext, Classical.choice, Quot.sound]",
+      "'CU.QuadReview.cannot_borrow_third' depends on axioms: [propext]",
+      "'CU.QuadReview.full_cover' depends on axioms: [propext, Quot.sound]",
+      "'CU.QuadReview.saturated_domains' depends on axioms: [propext, Classical.choice, Quot.sound]",
+      "'CU.QuadReview.exact_pool' depends on axioms: [propext, Quot.sound]",
+      "'CU.QuadReview.dense_rows' depends on axioms: [propext, Classical.choice, Quot.sound]"
+    ],
+    "context_quota": [
+      2,
+      2
+    ],
+    "counts": {
+      "am_banks": 8,
+      "drain_rows": 64,
+      "operand_groups": 8,
+      "terminal_records": 16
+    },
+    "dense_rows_per_edge": 4,
+    "full_window_address_bits": 34,
+    "grant_bits": 4,
+    "instance_count_bits": 3,
+    "instance_index_bits": 2,
+    "phase": "metadata only; no measurement or execution approval",
+    "terminal_count_bits": 5,
+    "width_bits": 32
+  },
+  "raw_evidence_path": "out/coral_nexus/T002/quad-Muq3vh",
+  "ready_slots": [
+    [],
+    [],
+    [
+      "A"
+    ],
+    [
+      "A"
+    ],
+    [
+      "A",
+      "B"
+    ],
+    [
+      "B"
+    ],
+    []
+  ],
+  "references": {
+    "out/coral_nexus/T005/one-JRj4TZ/final-packages/cu_fuse_matmul_relu/A/image.elf": "5e5cbcb2ba3d739bea09fb09b8e34e8485055b12b484416cee39b3c4fe51d524",
+    "out/coral_nexus/T005/one-JRj4TZ/final-packages/cu_fuse_matmul_relu/B/image.elf": "4e6891dd67b336ccfcb18e809c89a7788afbd07813bc753ea9cbb623c602ab4f",
+    "out/coral_nexus/T005/one-JRj4TZ/final-packages/cu_fuse_matmul_relu/release.yaml": "b15589fdd03f63c57020ace5876f61df78272f310609f346b08a42a7d66aee2d",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/normal/ctx0_Y.bin": "9b8fe218c15362f1db41ccd5b32456ae6abb083105f500493081252dedf8d8de",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/normal/retirements.jsonl": "b7f63ff1ad930746c63b92df6c7d324e25923a3ec89f07d7aa4294fee6db87b0",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/ctx0_Y.bin": "9b8fe218c15362f1db41ccd5b32456ae6abb083105f500493081252dedf8d8de",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/edges.jsonl": "30a4345de0b28b80df2899200a386f813308c6bfedfd5f5b41c22c9ae153134e",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/manifest.json": "889ddb6cc18597a9ff6bfc335ca29d655a0e3366f3de5135f6242c74a8c87a17",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/request.json": "c547271b491b50c455f597069d73903229793a2217ee1523cbbf1ad748d81a19",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/retirements.jsonl": "b7f63ff1ad930746c63b92df6c7d324e25923a3ec89f07d7aa4294fee6db87b0",
+    "out/coral_nexus/T010/settle-97IWTD/dual/ctx0/base/passive/window.json": "934ef8f73132aa78a158bb9aadafc4e50b47032c6a5c1868160bb6a326b19250",
+    "out/coral_nexus/T010/settle-97IWTD/dual/report.json": "03a68f18b704597a1d9ddfb0cd74346d553cfa304f63498906b50391cba1dc31",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/normal/retirements.jsonl": "9df7e74e626a692d39be28de869636a2ebbac0f02e56adcb4663cd3cd84f8597",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/edges.jsonl": "d646114b05bc8baea28f197a56ee4ce746cfad24ef1ccc2df506f15db4361eb0",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/manifest.json": "63bfac7380ac1b7d7d8f23e5ea0d24333cabed9d3a76f0e32925cf66a9a54e13",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/request.json": "6d9c83b89165552239cf5dd03b4a80323e1d8b76570bea96c3f9cb2d345d6764",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/retirements.jsonl": "9df7e74e626a692d39be28de869636a2ebbac0f02e56adcb4663cd3cd84f8597",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/0-delay_read/passive/window.json": "fe28021d1f0cdb378e9ac8c62454b2a5732bd6bf9ea1a4d0f3db8db099165505",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/normal/retirements.jsonl": "d5998de5dd9ddb66a41a8f1662211943967687f6afe1e8432cd8f71f29777519",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/edges.jsonl": "ac19a5c48981a6e15fad75012bf2c5c5a1412e5558442361facfbf329fb91186",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/manifest.json": "e0cd1719842b995ad7e2deba15122745ece616f1df9a9a609092783b40ae9302",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/request.json": "5c9dac87009006ef3b3f6fdbce940f07d0839b4478b4b0c0b96f9e87c93856c2",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/retirements.jsonl": "d5998de5dd9ddb66a41a8f1662211943967687f6afe1e8432cd8f71f29777519",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/1-delay_write/passive/window.json": "81e80c10154f596cf966feb3c16264010d17325847f1bbda46480c6c6f58a92d",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/normal/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/normal/retirements.jsonl": "e9a7ca0b2902caa3671e78e356f937f9da39a8582b056b345da92eba0685c914",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/Y.bin": "59b84082253e1525f2b705d49c666b03c277db1c9a21518fffec8e762288d113",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/edges.jsonl": "60298155ce026337d40d40b3b999395fc336c8f387737115e3c8b4fe35ef7d1f",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/manifest.json": "7d8ca4a6682e57acfed614d0d8e105a2a7859b5ad1406e647713b9f923f3532c",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/request.json": "77c70a6cc0efe4fdb6cbdb8e83ec1771077877a6ca1cdec5750597bf93903f53",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/retirements.jsonl": "e9a7ca0b2902caa3671e78e356f937f9da39a8582b056b345da92eba0685c914",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/ctx0/base/passive/window.json": "1d2c100a9dbd1a6b6a64f955b3858a11feb43670923ef9b712ae26187630f055",
+    "out/coral_nexus/T010/settle-97IWTD/p6-fuse/report.json": "d0a99791f68a671eda5d8f9006a0f09a15cd724c811175bdd503657d25aa6b7f",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n1/build_meta.json": "844b31a7a6f733451b793174388e4966a26c53d065a120248c7f6082fbd2ac94",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n1/cu_exec_n1_readback.json": "76df0f69ea2ac5abf6d087cf55906c9ed6205621b997460593fc1c21278005c1",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n1/libcn_cosim.so": "abc4d684c707af2f12424d86c74a788ff459736ca18e14cd7ed6bd199415798c",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n1/work/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n2/build_meta.json": "1218f63f3348aac61c0a0bed3a654bd2686f682968dd8a47b47268c011299172",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n2/cu_exec_n2_readback.json": "e9ebd1741c1197081db877ed9c2f515a5e59a1add2ca558fef5b3ebbad6cb300",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n2/libcn_cosim.so": "65cd49c2abac7a5c8ac92ac9a057712c7b7d0899aea93deaa4b8fae6d5f7bf35",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n2/work/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n3/build_meta.json": "ff69f20f9b065554ca425f63f7c6f8f62cbacbdf0c78be881873dbc530764301",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n3/cu_exec_n3_readback.json": "90ae0b6ceda8c3ffbee022dc17f6fc143d99d3215f11b742c1cb1ecef8a5422e",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n3/libcn_cosim.so": "d6aa166d4695f72544acb8ba1d3d777938338b7b87bedb55ec34f74c8e7d7bcb",
+    "out/coral_nexus/T010/settle-97IWTD/p6-n3/work/materialize_manifest.json": "72428a923589ace0601b1608414d57fe6008d72de015988e01cb7345e66c2290",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_dual_chain/A/image.elf": "bf0d7113ed7bfe42d03ffb8862923bb1910932f1191f8d61fb6f3b1b2058a128",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_dual_chain/B/image.elf": "6575176256dcc4e9851bf2298e412f13e14118897a32e42be2f801c305f07919",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_dual_chain/release.yaml": "f2ae180808b1081a7ec95847a13418d6b26dacec9045923a8c8bb7703804ebc3",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_pair_task/A/image.elf": "8d2facdcfd3291c04043437f5b6200a4031a6d8a34f986981b60f211f3288aa7",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_pair_task/B/image.elf": "fa18829cc941dcf8737855256d33a66ca13a61ce614a760af5ce0112ba47f45b",
+    "out/coral_nexus/T010/settle-97IWTD/packages/cu_pair_task/release.yaml": "4a118817fdafea9b090303e468755e4c3dddbe742d1440a3f3ddb71a5f2d73f3",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/normal/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/normal/retirements.jsonl": "15ebc0e7e2937949acea76868ac3a493f507fa006e937894edb0f6327e4eb066",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/edges.jsonl": "eb11e97b6af0feeda9cae5ed78cada432c78442d691b3d8cd0c24ecac9c6146a",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/manifest.json": "ef22e964564e9d2f311c15955c0f1aa2131d46bb0388193fdaac2ceaa1409df4",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/request.json": "1aeadd205ae2f757fbacba56a1e990efa279ab49a32dd0e2ed67f6338772614a",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/retirements.jsonl": "15ebc0e7e2937949acea76868ac3a493f507fa006e937894edb0f6327e4eb066",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx0/base/passive/window.json": "8f218aa8ffba6ae9e211fb6291ec69d06de371bee6ee0277fb079de5cc8a3b3f",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/normal/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/normal/retirements.jsonl": "0024af088c3f13e94e472e5eb665005dcb7ac870931d8e64becbf41e4eb304b7",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/edges.jsonl": "1855235da3afbc9cd01e6d817d6b6e9060c6f94eaac16785af0e03b72abac3d6",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/manifest.json": "c93d1e3dceacda96d8cf124bc01c430bd5cf819acf38510848c4def98e962616",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/request.json": "8da15812ac6f94687a473a8e95c61fd134c6db8767b7e31e32f982154c5d2e02",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/retirements.jsonl": "0024af088c3f13e94e472e5eb665005dcb7ac870931d8e64becbf41e4eb304b7",
+    "out/coral_nexus/T010/settle-97IWTD/pair/ctx1/base/passive/window.json": "7feb4005309b8c49e422e438c5a4f844ce512a988d5aa686e8d5c3847cabf9ab",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/normal/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/normal/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/normal/retirements.jsonl": "dffa05efb80f1859624116180488c2249af3f6fcebcc10b77d4f145c5a88e264",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/ctx0_Y.bin": "0f2d47dbbbe10f72a4a1bc49309a4fd5b4c9db91b7fbd37ed2a690cc3d5c2be5",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/ctx1_Y.bin": "475345b91b3d7e13ed80fa77c86debd264693d09ce486139cac0dd0e44903921",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/edges.jsonl": "c54055febadecb2888016d2656f64f526e09ce22099abff9daec5b7ff575b54a",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/manifest.json": "dda5f523440fbc6b8a9bbdfde6a20ef36c6e26c95a6289421c6436c6f7372c10",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/request.json": "a4d5be39dbbfaf7f56fca9fe35584e70a7ffd5f06fcf12f191ef1c125599a545",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/retirements.jsonl": "dffa05efb80f1859624116180488c2249af3f6fcebcc10b77d4f145c5a88e264",
+    "out/coral_nexus/T010/settle-97IWTD/pair/dual/base/passive/window.json": "b543668da40593b87784a4d130bc05c9657e208bca53ec736db273aff708fe25",
+    "out/coral_nexus/T010/settle-97IWTD/pair/report.json": "1f416143884f3c0801aa05a8a13883437afb1d5cfdb3b35ccabfa1dba2f54906"
+  },
+  "registered_contracts": {
+    "host": 1803,
+    "locked_container": 24,
+    "total": 1827,
+    "uncovered": 0
+  },
+  "retirements_during_staging": 0,
+  "review_revision": 4,
+  "rv32_assembled": 32,
+  "schema": "cn_t002_preseal_evidence/v1",
+  "selector": {
+    "address": 2010,
+    "corpus_sha256": "e78cc525c3eca1cd9cde4f6d99eb370b4ee8bf546dc1c8262db85d632c461609",
+    "csr": "nexus.cu.chain.select",
+    "negatives": 10,
+    "positives": 3,
+    "result": "ok",
+    "schema": "cn_cu_operation_audit/v2",
+    "v1_reject": "CU_ADDRESS_UNALLOCATED"
+  },
+  "signed_scope": "C2 quad profile, capacity and v2 setup transport only; no execution of the new target, RTL refinement or performance",
+  "transport_cases": 47
+}

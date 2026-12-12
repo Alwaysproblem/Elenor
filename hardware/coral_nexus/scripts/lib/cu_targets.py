@@ -1,9 +1,8 @@
 """Canonical CU target family (T002): render, audit and refuse.
 
-The four committed configs configs/cu_c2_{n1,n2,n3,n3_rvv}.yaml are REQUIREMENTS on a future
-provider/RTL (physical N-way elaboration is T007), never claims about an existing library, SRAM
-macro or built Tile. They are rendered from the authority protocol/cu_target_v1.yaml and audited
-against sources that are NOT that file:
+The committed configs are REQUIREMENTS, never claims about an existing library, SRAM macro
+or built Tile. The T001 variants come from protocol/cu_target_v1.yaml. The T014 functional
+2+2 target alone extends that geometry via protocol/cu_quad_v1.json. Independent inputs:
 
 * the T001-registered variants and base run (verification/matrix/cu_prereg.yaml);
 * the real scenario blocking (verification/scenarios/w5_matmul_smoke.yaml, case matmul_kblock);
@@ -31,12 +30,16 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from package_contract import PackageError, parse_strict
 
 H = Path(__file__).resolve().parents[2]
 ROOT = H.parents[1]
 
 SCHEMA = "cn_cu_target/v1"
+GENERATOR = "hardware/coral_nexus/scripts/lib/gen_targets.py"
 AUTHORITY = H / "protocol/cu_target_v1.yaml"
+QUAD = H / "protocol/cu_quad_v1.json"
+R3 = H / "protocol/CU_PROTOCOL_FREEZE.v3.json"
 REG = H / "verification/matrix/cu_prereg.yaml"
 SCENARIO = H / "verification/scenarios/w5_matmul_smoke.yaml"
 NUMERIC = H / "protocol/w3_numeric_profile_v1.yaml"
@@ -47,7 +50,9 @@ DECISION_TEXT = ROOT / "design/coral_nexus_compute_utilization/guides/T002_freez
 CN_ABI_HEADER = H / "sim/cabi/cn_abi.h"
 CN_VME_HEADER = H / "sim/cabi/cn_vme.h"
 
-CANONICAL = ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv")
+REGISTERED = ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv")
+QUAD_TARGET = "cu_c2_n4"
+CANONICAL = (*REGISTERED, QUAD_TARGET)
 UNIT_ONLY = "n4_unit_only"
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -126,6 +131,10 @@ def independent() -> dict[str, Any]:
   prereg = yaml.safe_load(REG.read_bytes())
   base = prereg["base_run"]
   variants = prereg["variants"]
+  if set(variants) != {"A", "B", "C", "D", "pool_control"} or {
+    v["target"] for v in variants.values()
+  } != {"cs1_c2", *REGISTERED}:
+    raise CuTargetError("CONFLICT", "T001 variants cannot register a functional qualification target")
   scenario = yaml.safe_load(SCENARIO.read_bytes())
   case = next(c for c in scenario["cases"] if c["name"] == "matmul_kblock")
   m, n = int(case["shapes"]["m"]), int(case["shapes"]["n"])
@@ -179,7 +188,9 @@ def independent() -> dict[str, Any]:
       if str(entry["target"]) != "cs1_c2" or str(entry["moves"]) != "automatic":
         raise CuTargetError("CONFLICT", "the registered legacy control A must stay cs1_c2/automatic")
       continue
-    count = int(entry["vme"])
+    count = entry["vme"]
+    if type(count) is not int or not 1 <= count <= 3:
+      raise CuTargetError("CONFLICT", f"invalid T001 instance count for {role}")
     if "per_task_limit" in entry and int(entry["per_task_limit"]) != TASK_LIMIT[count]:
       raise CuTargetError(
         "CONFLICT", f"registered per_task_limit for {role} disagrees with the quota formula"
@@ -192,6 +203,81 @@ def independent() -> dict[str, Any]:
       "rvv": str(entry.get("rvv", "original")),
     }
   return derived
+
+
+def _quad_profile(ind: dict[str, Any]) -> dict[str, Any]:
+  """Check the additive record against R3 and two independently quota-limited C2 Tasks."""
+  try:
+    profile = parse_strict(QUAD.read_text())
+    predecessor = R3.read_bytes()
+  except (OSError, UnicodeError, PackageError) as exc:
+    raise CuTargetError("INVALID_HEADER", f"cannot read CU extension: {exc}") from exc
+  if (
+    not isinstance(profile, dict)
+    or not isinstance(profile.get("extension_rule"), str)
+    or not profile["extension_rule"].strip()
+  ):
+    raise CuTargetError("INVALID_HEADER", "missing quad extension rule")
+  if profile.get("extends_seal_sha256") != hashlib.sha256(predecessor).hexdigest():
+    raise CuTargetError("STALE_BASELINE", "quad extension requires the revision three seal")
+  extends = {
+    "geometry": "protocol/cu_target_v1.yaml",
+    "operations": "protocol/cu_operation_v2.yaml",
+    "scenario": "verification/contracts/cu_onetile_schema_v1.json",
+    "observation": "verification/contracts/cu_perf_observation_contract_v1.yaml",
+  }
+  members = json.loads(predecessor)["candidate"]["members"]
+  for rel in extends.values():
+    path = H / rel
+    if hashlib.sha256(path.read_bytes()).hexdigest() != members.get(path.relative_to(ROOT).as_posix()):
+      raise CuTargetError("STALE_BASELINE", f"{rel} is not the R3 member")
+
+  # Keep the original C service and per-Task quota. This is not an extra performance role,
+  # nor does the existence of the unit-only boundary case grant a target identity.
+  c = ind["variants"]["C"]
+  if (ind["tile_count"], ind["context_count"]) != (1, 2) or c != {
+    "target": "cu_c2_n3",
+    "count": 3,
+    "entry": "uce",
+    "rvv": "original",
+  }:
+    raise CuTargetError("CONFLICT", "quad requires one C2 Tile and the unchanged T001 C service")
+  quota = min(2, c["count"] - 1)
+  count = ind["context_count"] * quota
+  if TASK_LIMIT[count] != quota:
+    raise CuTargetError("CONFLICT", "the functional target must preserve the per-Task quota")
+  expected = {
+    "schema": "cn_cu_quad/v1",
+    "extends_seal_sha256": profile["extends_seal_sha256"],
+    "scope": "oneTile_functional",
+    "target": QUAD_TARGET,
+    "physical_instance_count": count,
+    "rvv_service_variant": c["rvv"],
+    "entry_class": c["entry"],
+    "pairs_per_context": [quota] * ind["context_count"],
+    "capacity": {
+      "am_banks": 2 * count,
+      "operand_groups": 2 * count,
+      "drain_rows": ind["drain_rows"] * count,
+      # Two chain obligations per instance, plus moves, phase and Task per Context.
+      "terminal_records": 2 * count + ind["context_count"] * (sum(ind["moves_per_context"].values()) + 2),
+    },
+    "extends": extends,
+    "policy": "cn_cu_setup_policy/v2",
+    "scenario_schema": "cn_cu_onetile/v1",
+    "modes": ["ctx0", "ctx1", "dual"],
+    "observation_version": "cn_cu_edges/v1",
+    "rows_per_edge": count,
+    "extension_rule": profile["extension_rule"],
+  }
+  if canonical_bytes(profile) != canonical_bytes(expected):
+    raise CuTargetError("CONFLICT", "quad record does not describe the functional C2 2+2 extension")
+  return profile
+
+
+def quad_profile() -> dict[str, Any]:
+  """Return the validated, non-executing T014 extension; no R4 seal is needed for review."""
+  return _quad_profile(independent())
 
 
 def expected_capabilities(
@@ -334,28 +420,50 @@ def _audit_authority(authority: dict[str, Any], ind: dict[str, Any]) -> dict[str
       or str(spec["entry_class"]) != reg["entry"]
     ):
       raise CuTargetError("CONFLICT", f"{name} disagrees with the T001-registered variant {role}")
-    if name not in CANONICAL:
+    if name not in REGISTERED:
       raise CuTargetError("NOT_CANONICAL", f"{name} is not a canonical config name")
     if name not in by_name:
       raise CuTargetError("NOT_CANONICAL", f"{name} has no registered variant at all")
-  if set(authority["targets"]) != set(CANONICAL):
-    raise CuTargetError("NOT_CANONICAL", "the canonical target set is exactly the four configs")
+  if set(authority["targets"]) != set(REGISTERED):
+    raise CuTargetError("NOT_CANONICAL", "the v1 authority must retain the four T001 variants")
   unit = authority["unit_only_targets"]
   if set(unit) != {UNIT_ONLY} or int(unit[UNIT_ONLY]["physical_instance_count"]) != 4:
-    raise CuTargetError("NOT_CANONICAL", "N=4 exists only as the unit-only quota boundary")
+    raise CuTargetError("NOT_CANONICAL", "the unit-only quota probe must remain distinct")
   return by_name
 
 
-def _doc(
-  name: str, count: int, entry: str, rvv: str, ind: dict[str, Any], unit_only: bool
-) -> dict[str, Any]:
+def _provenance(name: str) -> dict[str, str]:
+  quad = name == QUAD_TARGET
+  return {
+    "authority": (QUAD if quad else AUTHORITY).relative_to(ROOT).as_posix(),
+    # Only the base workload geometry, not a performance registration, applies to T014.
+    "base_run" if quad else "registered_variants": REG.relative_to(ROOT).as_posix(),
+    "scenario_blocking": SCENARIO.relative_to(ROOT).as_posix(),
+    "numeric_profile": NUMERIC.relative_to(ROOT).as_posix(),
+    "legacy_tile_baseline": LEGACY.relative_to(ROOT).as_posix(),
+    "approved_budget_text": DECISION_TEXT.relative_to(ROOT).as_posix(),
+  }
+
+
+def _support(name: str) -> dict[str, Any]:
+  card = "T014" if name == QUAD_TARGET else "T007"
+  return {
+    "executable": False,
+    "unit_only": name == UNIT_ONLY,
+    "full_build": f"rejected pending {card} (physical N-way elaboration); no Bazel variant, no .so path",
+    "note": "requirements on a future provider/RTL, not claims about an existing library or Tile",
+  }
+
+
+def _doc(name: str, count: int, entry: str, rvv: str, ind: dict[str, Any]) -> dict[str, Any]:
   caps = expected_capabilities(name, count, entry, rvv, ind)
+  provenance = _provenance(name)
   return {
     "schema": SCHEMA,
     "kind": "cu_target",
     "name": name,
-    "generated_by": "hardware/coral_nexus/scripts/lib/gen_targets.py",
-    "authority": "hardware/coral_nexus/protocol/cu_target_v1.yaml",
+    "generated_by": GENERATOR,
+    "authority": provenance["authority"],
     "capabilities": caps,
     "capabilities_sha256": capabilities_digest(caps),
     "abi": {
@@ -365,54 +473,37 @@ def _doc(
       "identity_carriers": {k: IDENTITY_CARRIERS[k] for k in IDENTITY_CARRIERS},
     },
     "memory": dict(ind["memory"]),
-    "support": {
-      "executable": False,
-      "unit_only": unit_only,
-      "full_build": "rejected pending T007 (physical N-way elaboration); no Bazel variant, no .so path",
-      "note": "requirements on a future provider/RTL, not claims about an existing library or Tile",
-    },
-    "provenance": {
-      "authority": "hardware/coral_nexus/protocol/cu_target_v1.yaml",
-      "registered_variants": "hardware/coral_nexus/verification/matrix/cu_prereg.yaml",
-      "scenario_blocking": "hardware/coral_nexus/verification/scenarios/w5_matmul_smoke.yaml",
-      "numeric_profile": "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml",
-      "legacy_tile_baseline": "hardware/coral_nexus/configs/cs1_c2.yaml",
-      "approved_budget_text": ("design/coral_nexus_compute_utilization/guides/T002_freeze_review.md"),
-    },
+    "support": _support(name),
+    "provenance": provenance,
   }
 
 
 def render_family() -> dict[str, dict[str, Any]]:
-  """Render the full family (four canonical configs plus the unit-only N=4 probe)."""
+  """Render the canonical targets and the separate, non-config N=4 quota probe."""
   authority = yaml.safe_load(AUTHORITY.read_bytes())
   if authority.get("schema") != "cn_cu_target_authority/v1":
     raise CuTargetError("INVALID_HEADER", "authority schema drifted")
   ind = independent()
   _audit_authority(authority, ind)
+  specs = {
+    **authority["targets"],
+    QUAD_TARGET: _quad_profile(ind),
+    UNIT_ONLY: authority["unit_only_targets"][UNIT_ONLY],
+  }
   family: dict[str, dict[str, Any]] = {}
-  for name, spec in authority["targets"].items():
+  for name, spec in specs.items():
     family[name] = _doc(
       name,
-      int(spec["physical_instance_count"]),
-      str(spec["entry_class"]),
-      str(spec["rvv_service_variant"]),
+      spec["physical_instance_count"],
+      spec["entry_class"],
+      spec["rvv_service_variant"],
       ind,
-      unit_only=False,
     )
-  unit = authority["unit_only_targets"][UNIT_ONLY]
-  family[UNIT_ONLY] = _doc(
-    UNIT_ONLY,
-    int(unit["physical_instance_count"]),
-    str(unit["entry_class"]),
-    str(unit["rvv_service_variant"]),
-    ind,
-    unit_only=True,
-  )
   return family
 
 
 def render_texts() -> dict[str, str]:
-  """YAML texts of the four canonical configs (the unit-only probe is never rendered)."""
+  """YAML texts of the canonical configs (the unit-only probe is never rendered)."""
   family = render_family()
   return {name: yaml.safe_dump(family[name], sort_keys=False, width=1000) for name in CANONICAL}
 
@@ -427,9 +518,8 @@ def validate(doc: dict[str, Any]) -> None:
   if name == UNIT_ONLY:
     raise CuTargetError("NOT_CANONICAL", "the N=4 probe is unit-only; it is never a config")
   ind = independent()
-  reg = {v["target"]: v for v in ind["variants"].values()}
-  if name not in CANONICAL or name not in reg:
-    raise CuTargetError("NOT_CANONICAL", f"{name} is not one of the four canonical CU targets")
+  if name not in CANONICAL:
+    raise CuTargetError("NOT_CANONICAL", f"{name} is not a canonical CU target")
   if set(doc) != {
     "schema",
     "kind",
@@ -444,8 +534,21 @@ def validate(doc: dict[str, Any]) -> None:
     "provenance",
   }:
     raise CuTargetError("INVALID_HEADER", f"{name}: unexpected top-level field set")
-  r = reg[name]
-  want = expected_capabilities(name, r["count"], r["entry"], r["rvv"], ind)
+  provenance = _provenance(name)
+  if (
+    doc["generated_by"] != GENERATOR
+    or doc["authority"] != provenance["authority"]
+    or doc["provenance"] != provenance
+  ):
+    raise CuTargetError("INVALID_HEADER", f"{name}: wrong target authority or provenance")
+  if name == QUAD_TARGET:
+    quad = _quad_profile(ind)
+    want = expected_capabilities(
+      name, quad["physical_instance_count"], quad["entry_class"], quad["rvv_service_variant"], ind
+    )
+  else:
+    r = next(v for v in ind["variants"].values() if v["target"] == name)
+    want = expected_capabilities(name, r["count"], r["entry"], r["rvv"], ind)
   caps = doc["capabilities"]
   if not isinstance(caps, dict) or set(caps) != set(want):
     raise CuTargetError("CAPABILITY_FIELDS", f"{name}: capability field set drifted")
@@ -475,22 +578,17 @@ def validate(doc: dict[str, Any]) -> None:
   }:
     raise CuTargetError("INVALID_HEADER", f"{name}: abi field set drifted")
   if (
-    abi["session_abi"] != 2
+    type(abi["session_abi"]) is not int
+    or abi["session_abi"] != 2
     or abi["capability_query_symbol"] != "bp_cu_caps"
     or abi["trusted_setup_symbol"] != "bp_cu_attach"
   ):
     raise CuTargetError("INVALID_HEADER", f"{name}: abi symbols must stay the proposed defaults")
-  for field, expected_value in IDENTITY_CARRIERS.items():
-    if abi["identity_carriers"].get(field) != expected_value:
-      raise CuTargetError("BAD_IDENTITY_CARRIER", f"{name}:{field}")
-  if doc["memory"] != ind["memory"]:
+  if canonical_bytes(abi["identity_carriers"]) != canonical_bytes(IDENTITY_CARRIERS):
+    raise CuTargetError("BAD_IDENTITY_CARRIER", f"{name}: carrier policy drifted")
+  if canonical_bytes(doc["memory"]) != canonical_bytes(ind["memory"]):
     raise CuTargetError("BAD_MEMORY", f"{name}: memory envelope disagrees with cs1_c2/W5")
-  support = doc["support"]
-  if (
-    support.get("executable") is not False
-    or support.get("unit_only") is not False
-    or "T007" not in str(support.get("full_build", ""))
-  ):
+  if canonical_bytes(doc["support"]) != canonical_bytes(_support(name)):
     raise CuTargetError("INVALID_HEADER", f"{name}: support block must refuse executability")
 
 
@@ -499,6 +597,23 @@ def validate(doc: dict[str, Any]) -> None:
 # FROZEN approved full-block literals, so a tampered config value fails compilation even when
 # every relation inside the config is internally consistent.
 #
+
+
+def _occupancy_widths(doc: dict[str, Any]) -> dict[str, int]:
+  """Preparation constants, not wire fields. Full occupancy includes the endpoint."""
+  if doc["name"] != QUAD_TARGET:
+    return {}
+  caps = doc["capabilities"]
+  n = caps["physical_instance_count"]
+  return {
+    "INSTANCE_COUNT_BITS_MIN": n.bit_length(),
+    "AM_BANK_COUNT_BITS_MIN": (n * caps["am_banks_and_bytes_per_instance"]["banks"]).bit_length(),
+    "OPERAND_GROUP_COUNT_BITS_MIN": (
+      n * caps["operand_groups_and_bytes_per_instance"]["groups"]
+    ).bit_length(),
+    "DRAIN_ROW_COUNT_BITS_MIN": (n * caps["drain_buffer_per_instance"]["rows"]).bit_length(),
+    "TERMINAL_COUNT_BITS_MIN": caps["action_and_event_budgets"]["terminal_capacity"].bit_length(),
+  }
 
 
 def c_header(doc: dict[str, Any]) -> str:
@@ -519,6 +634,7 @@ def c_header(doc: dict[str, Any]) -> str:
     f"#define {macro}_CONTEXT_COUNT {caps['context_count']}",
     f"#define {macro}_TASK_LIMIT {caps['task_limit']}",
     f"#define {macro}_INSTANCE_INDEX_BITS_MIN {caps['instance_index_bits_min']}",
+    *(f"#define {macro}_{key} {value}" for key, value in _occupancy_widths(doc).items()),
     f"#define {macro}_LOGICAL_M {bg['logical_output_mn'][0]}",
     f"#define {macro}_LOGICAL_N {bg['logical_output_mn'][1]}",
     f"#define {macro}_MAC_K_STEP {bg['mac_k_step']}",
@@ -549,6 +665,18 @@ def c_header(doc: dict[str, Any]) -> str:
 
 def c_consumer(name: str) -> str:
   m = f"CN_{name.upper()}"
+  quad = ""
+  if name == QUAD_TARGET:
+    quad = f"""_Static_assert({m}_PHYSICAL_INSTANCE_COUNT == 4 &&
+               {m}_PHYSICAL_INSTANCE_COUNT == {m}_CONTEXT_COUNT * {m}_TASK_LIMIT,
+               "quad requires two atomic pairs");
+_Static_assert(__builtin_strcmp({m}_TARGET_IDENTITY, "{name}") == 0 &&
+               __builtin_strcmp({m}_RVV_SERVICE, "original") == 0, "quad identity");
+_Static_assert({m}_INSTANCE_INDEX_BITS_MIN == 2 && {m}_INSTANCE_COUNT_BITS_MIN == 3 &&
+               {m}_AM_BANK_COUNT_BITS_MIN == 4 && {m}_OPERAND_GROUP_COUNT_BITS_MIN == 4 &&
+               {m}_DRAIN_ROW_COUNT_BITS_MIN == 7 && {m}_TERMINAL_COUNT_BITS_MIN == 5,
+               "quad index and full occupancy widths");
+"""
   return f"""/* GENERATED compile-time consumer of the {name} target (T002). The literals on the
  * right-hand sides are the APPROVED full-block budget, independent of the config: a tampered
  * config value fails compilation even if the config is internally consistent. */
@@ -590,7 +718,7 @@ _Static_assert({m}_ACTION_TABLE_ENTRIES == (1u << 5) && {m}_EVENT_TABLE_ENTRIES 
 _Static_assert({m}_TERMINAL_CAPACITY == 2 * {m}_PHYSICAL_INSTANCE_COUNT + 8,
                "physical terminal capacity is 2N + 8 (reserved + occupied until consumed)");
 
-int cn_cu_target_consumer(void) {{ return {m}_TERMINAL_CAPACITY; }}
+{quad}int cn_cu_target_consumer(void) {{ return {m}_TERMINAL_CAPACITY; }}
 """
 
 
@@ -601,6 +729,13 @@ def sv_package(doc: dict[str, Any]) -> str:
   og = caps["operand_groups_and_bytes_per_instance"]
   drain = caps["drain_buffer_per_instance"]
   budgets = caps["action_and_event_budgets"]
+  quad = ""
+  if doc["name"] == QUAD_TARGET:
+    quad = (
+      f'  localparam string TARGET_IDENTITY = "{caps["target_identity"]}";\n'
+      f'  localparam string RVV_SERVICE = "{caps["rvv_service_variant"]}";\n'
+    )
+    quad += "".join(f"  localparam int {k} = {v};\n" for k, v in _occupancy_widths(doc).items())
   return f"""// GENERATED consumer constants of the {doc["name"]} target (T002); do not edit.
 // Carried identity values (generation/sequence/frame/token/beat) use fixed little-endian
 // 64-bit containers and REFUSE overflow; narrower hardware widths need a quiescence and
@@ -611,7 +746,7 @@ package {doc["name"]}_target_pkg;
   localparam int CONTEXT_COUNT = {caps["context_count"]};
   localparam int TASK_LIMIT = {caps["task_limit"]};
   localparam int INSTANCE_INDEX_BITS_MIN = {caps["instance_index_bits_min"]};
-  localparam int LOGICAL_M = {bg["logical_output_mn"][0]};
+{quad}  localparam int LOGICAL_M = {bg["logical_output_mn"][0]};
   localparam int LOGICAL_N = {bg["logical_output_mn"][1]};
   localparam int MAC_K_STEP = {bg["mac_k_step"]};
   localparam int ACCUMULATOR_BYTES = {bg["accumulator_bytes"]};
@@ -634,6 +769,16 @@ endpackage
 
 
 def sv_consumer(name: str) -> str:
+  quad = ""
+  if name == QUAD_TARGET:
+    quad = f"""  if (PHYSICAL_INSTANCE_COUNT != 4 || PHYSICAL_INSTANCE_COUNT != CONTEXT_COUNT * TASK_LIMIT)
+    $error("quad requires two atomic pairs");
+  if (TARGET_IDENTITY != "{name}" || RVV_SERVICE != "original") $error("quad identity");
+  if (INSTANCE_INDEX_BITS_MIN != 2 || INSTANCE_COUNT_BITS_MIN != 3 ||
+      AM_BANK_COUNT_BITS_MIN != 4 || OPERAND_GROUP_COUNT_BITS_MIN != 4 ||
+      DRAIN_ROW_COUNT_BITS_MIN != 7 || TERMINAL_COUNT_BITS_MIN != 5)
+    $error("quad index and full occupancy widths");
+"""
   return f"""// GENERATED compile-time consumer of the {name} target (T002). Every $error compares a
 // generated localparam against an APPROVED full-block literal: a tampered value fails
 // elaboration even if the config is internally consistent.
@@ -668,5 +813,5 @@ module {name}_target_consumer;
     $error("per Context: one read move and one write move");
   if (TERMINAL_CAPACITY != 2 * PHYSICAL_INSTANCE_COUNT + 8)
     $error("physical terminal capacity is 2N + 8 (reserved + occupied until consumed)");
-endmodule
+{quad}endmodule
 """

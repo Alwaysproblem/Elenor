@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 
 from pipeline_validator.cosim.cu_abi import (
+  CN_CU_CLASS_CAPABILITY_SETUP,
   CnCuError,
   CuOperationCommit,
   CuSetupEnvelope,
@@ -24,6 +25,7 @@ from pipeline_validator.cosim.rtl_backend import RtlTileBackend
 from pipeline_validator.cosim.run import trusted_vme_setup_for
 from pipeline_validator.cosim.tile_port import BoundaryMessage
 from pipeline_validator.package.binding_ir import H, canonical
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA
 
 
 def operation_policy(base: dict, target: dict, text_bytes: int) -> dict[str, Any]:
@@ -50,7 +52,7 @@ def operation_policy(base: dict, target: dict, text_bytes: int) -> dict[str, Any
         }
       )
   return base | {
-    "schema": "cn_cu_setup_policy/v2",
+    "schema": OPERATION_SCHEMA,
     "target_sha256": target["capabilities_sha256"],
     "task_pairs": pairs,
     "actions": actions,
@@ -65,6 +67,8 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
   service = prepared.service
   setups = {k: trusted_vme_setup_for(release.packages[k]).to_c039_setup() for k in ("A", "B")}
   target = yaml.safe_load(target_path.read_bytes())
+  if target_path.stem != target["name"]:
+    raise ValueError("target filename and independent configuration identity disagree")
   caps = canonical(target["capabilities"])
   port = RtlTileBackend(0, library=library, setups=list(setups.values()), is_unit_stub=False)
   boundaries = []
@@ -119,25 +123,35 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
     transport.set_transport_only()
     transport.bind_commits(commits)
     if operations:
-      # An individually valid permutation changes the meaning of uimm5.
-      # The receiver must not retain even the valid A prefix.
-      altered = json.loads(envelopes[1].body)
+      # A valid A prefix must not land if B has a different owner, slot, epoch or ordered table.
+      a, b = envelopes
+      stale = replace(b.identity, program_epoch=b.identity.program_epoch ^ 1)
+      altered = json.loads(b.body)
       altered["operations"].reverse()
+      reordered = canonical(altered)
       before = CuTransport.status_facts(transport.status())
-      try:
-        transport.attach([envelopes[0], replace(envelopes[1], body=canonical(altered))])
-      except CnCuError as exc:
-        if "POLICY_MISMATCH" not in str(exc):
-          raise
-      else:
-        raise ValueError("rehashed foreign operation table accepted")
-      after = CuTransport.status_facts(transport.status())
-      for field in ("commitments", "committed", "envelope_active", "envelope_committed"):
-        if before[field] != after[field]:
-          raise ValueError(f"partial attach changed {field}")
+      for reason, bad in (
+        ("IDENTITY", replace(b, identity=replace(b.identity, program_id=a.identity.program_id))),
+        ("SLOT", replace(b, identity=replace(b.identity, slot_address=a.identity.slot_address))),
+        ("GENERATION", replace(b, identity=stale)),
+        ("POLICY_MISMATCH", replace(b, body=reordered)),
+      ):
+        try:
+          transport.attach([a, bad])
+        except CnCuError as exc:
+          if exc.code != "CU_ATTACH_REJECTED" or exc.detail != reason:
+            raise
+        else:
+          raise ValueError(f"accepted mismatched operation setup: {reason}")
+        after = CuTransport.status_facts(transport.status())
+        if after["last_reject_reason"] != reason:
+          raise ValueError(f"wrong rejection for {reason}")
+        for field in before.keys() - {"reject_count", "attach_calls", "last_reject_reason"}:
+          if before[field] != after[field]:
+            raise ValueError(f"{reason}: partial attach changed {field}")
       rejection = {
         "last_reject_reason": after["last_reject_reason"],
-        "altered_policy_sha256": hashlib.sha256(canonical(altered)).hexdigest(),
+        "altered_policy_sha256": hashlib.sha256(reordered).hexdigest(),
         "committed_before": before["envelope_committed"],
         "committed_after": after["envelope_committed"],
       }
@@ -194,14 +208,34 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
         2,
       ):
         raise ValueError(f"{name}: wrong live residency: {st}")
-      for row, (slot_name, setup) in zip(st["committed"], setups.items(), strict=True):
-        if row["policy_sha256"] != commits[row["v2_setup_index"]].policy_sha256.hex():
-          raise ValueError(f"{name}: wrong per-slot policy digest")
-        if row["slot_address"] != setup.slot_address or bool(row["envelope_active"]) != (
-          slot_name in expected_slots
+      for i, (row, bound, slot_name) in enumerate(
+        zip(st["committed"], st["commitments"], setups, strict=True)
+      ):
+        commit = commits[i]
+        identity = commit.identity
+        if (
+          bound["target_name"] != commit.target_name
+          or bound["v2_setup_index"] != i
+          or row["v2_setup_index"] != i
+          or row["program_id"] != identity.program_id
+          or row["package_hash"] != identity.package_hash.hex()
+          or row["program_epoch"] != identity.program_epoch
+          or row["slot_address"] != identity.slot_address
+          or row["entry_class"] != CN_CU_CLASS_CAPABILITY_SETUP
+          or bool(row["envelope_active"]) != (slot_name in expected_slots)
         ):
           raise ValueError(f"{name}: wrong identity or per-slot activity: {row}")
-      if not st["transport_only_armed"] or any(x["execution_granted"] for x in st["committed"]):
+        for record in (bound, row):
+          if (
+            record["target_caps_sha256"] != target["capabilities_sha256"]
+            or record["policy_sha256"] != commit.expected_policy_sha256
+          ):
+            raise ValueError(f"{name}: wrong per-slot target or operation commitment")
+      if (
+        not st["transport_only_armed"]
+        or st["execute_grant_supported"]
+        or any(x["execution_granted"] for x in st["committed"])
+      ):
         raise ValueError(f"{name}: staging granted execution")
       boundaries.append(
         {

@@ -1,0 +1,28 @@
+{
+  "schema": "cn_cu_quad/v1",
+  "extends_seal_sha256": "0295f46dc61769d10c4251509b797f3441b1b0259d0e7e507013e45b6074bce7",
+  "scope": "oneTile_functional",
+  "target": "cu_c2_n4",
+  "physical_instance_count": 4,
+  "rvv_service_variant": "original",
+  "entry_class": "uce",
+  "pairs_per_context": [2, 2],
+  "capacity": {
+    "am_banks": 8,
+    "operand_groups": 8,
+    "drain_rows": 64,
+    "terminal_records": 16
+  },
+  "extends": {
+    "geometry": "protocol/cu_target_v1.yaml",
+    "operations": "protocol/cu_operation_v2.yaml",
+    "scenario": "verification/contracts/cu_onetile_schema_v1.json",
+    "observation": "verification/contracts/cu_perf_observation_contract_v1.yaml"
+  },
+  "policy": "cn_cu_setup_policy/v2",
+  "scenario_schema": "cn_cu_onetile/v1",
+  "modes": ["ctx0", "ctx1", "dual"],
+  "observation_version": "cn_cu_edges/v1",
+  "rows_per_edge": 4,
+  "extension_rule": "For this target only, extend the operation compatibility list and scenario target enum, and admit four physical observation rows. No other field, pin, authorization, limit or prior target changes. n4_unit_only remains a non-executable quota probe. The matrix registration and all candidate performance gates remain unchanged."
+}

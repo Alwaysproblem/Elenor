@@ -21,11 +21,10 @@ from ..cosim.tile_port import ContextKey, TaskKey
 from .binding_ir import H, PackageError, canonical, mode_tables
 from .cu_operand import OperandProof, operand_stream
 from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
-from .cu_policy_contract import validate_operation_policy
+from .cu_policy_contract import OPERATION_SCHEMA, validate_operation_policy
 from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
 
 VERSION = "cn_cu_progress_audit/v2"
-OPERATION_SCHEMA = "cn_cu_setup_policy/v2"
 _PARENTS = {"vtzero": "seed", "vtfmm.alt.tvv": "mac", "vtmv.v.t": "drain"}
 _SELECT = "nexus.cu.chain.select"
 _Owner = tuple[int, int]  # action index and event incarnation within this Context

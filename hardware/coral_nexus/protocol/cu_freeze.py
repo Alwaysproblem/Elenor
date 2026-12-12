@@ -10,11 +10,12 @@ from typing import Any
 H = Path(__file__).resolve().parents[1]
 ROOT = H.parents[1]
 BASE = "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939"
-# R3 extends R2. R2 remains the independent pin of the N1 execution provider.
+# Each provider retains its own pin: N1 uses R2, N2/3 use R3.
 R2_SEAL = "882446385a01e3bc75b4eb8a4eaf9a408108de071e972c6df9963980577b9d81"
-SEAL = H / "protocol/CU_PROTOCOL_FREEZE.v3.json"
-DECISION = H / "verification/contracts/cu_t002_signoff.v3.json"
-EVIDENCE = H / "verification/contracts/cu_t002_evidence.v3.json"
+R3_SEAL = "0295f46dc61769d10c4251509b797f3441b1b0259d0e7e507013e45b6074bce7"
+SEAL = H / "protocol/CU_PROTOCOL_FREEZE.v4.json"
+DECISION = H / "verification/contracts/cu_t002_signoff.v4.json"
+EVIDENCE = H / "verification/contracts/cu_t002_evidence.v4.json"
 # A fixed inventory: deleting a target or producer fragment cannot silently shrink the gate.
 MEMBERS = (
   "protocol/cu_target_v1.yaml",
@@ -34,6 +35,11 @@ OPERATION_MEMBERS = (
   "protocol/w3_vme_mode_tables_v1.json",
   "verification/formal/cu/OperationSelection.lean",
 )
+QUAD_MEMBERS = (
+  "protocol/cu_quad_v1.json",
+  "configs/cu_c2_n4.yaml",
+  "verification/formal/cu/QuadReview.lean",
+)
 
 # The tested implementation is pinned at signing time, not forever: T003-T012 may
 # extend consumers without silently changing the frozen interface or retagging old evidence.
@@ -43,9 +49,14 @@ IMPLEMENTATION = (
   "scripts/lib/cu_targets.py",
   "protocol/csr_allocator.py",
   "scripts/lib/cu_operation_consumers.py",
+  "scripts/lib/cu_kernel_build.py",
+  "scripts/lib/package_contract.py",
   "verification/contracts/test_cu_operation_carrier.py",
   "verification/contracts/test_cu_operation_transport.py",
   "verification/contracts/test_cu_freeze.py",
+  "verification/contracts/test_cu_targets.py",
+  "verification/checkers/cu_edges_check.py",
+  "verification/checkers/test_cu_edges_check.py",
   "scripts/commands.yaml",
   "scripts/lib/gen_targets.py",
   "scripts/lib/gen_cu_caps_table.py",
@@ -74,27 +85,31 @@ def _bytes(obj: object) -> bytes:
 def candidate() -> dict[str, Any]:
   if _hash((H / "protocol/PROTOCOL_FREEZE.json").read_bytes()) != BASE:
     raise ValueError("CU_BASE_CHANGED: reopen the CU scope against the new legacy joint seal")
-  hashes = {(H / rel).relative_to(ROOT).as_posix(): _hash((H / rel).read_bytes()) for rel in MEMBERS}
-  raw = (H / "protocol/CU_PROTOCOL_FREEZE.v2.json").read_bytes()
-  if _hash(raw) != R2_SEAL:
-    raise ValueError("CU_PREDECESSOR_CHANGED: not the accepted revision two")
-  prior = json.loads(raw)
-  if (
-    prior["candidate"]["members"] != hashes
-    or reviewed(
-      prior["candidate"],
-      json.loads((H / "verification/contracts/cu_t002_signoff.v2.json").read_bytes()),
-      (H / "verification/contracts/cu_t002_evidence.v2.json").read_bytes(),
-    )
-    != prior
-  ):
-    raise ValueError("CU_PREDECESSOR_CHANGED: R2 members or approval differ")
-  for rel in OPERATION_MEMBERS:
+  hashes: dict[str, str] = {}
+  for revision, pin, additions in ((2, R2_SEAL, MEMBERS), (3, R3_SEAL, OPERATION_MEMBERS)):
+    for rel in additions:
+      hashes[(H / rel).relative_to(ROOT).as_posix()] = _hash((H / rel).read_bytes())
+    raw = (H / f"protocol/CU_PROTOCOL_FREEZE.v{revision}.json").read_bytes()
+    if _hash(raw) != pin:
+      raise ValueError(f"CU_PREDECESSOR_CHANGED: R{revision} seal")
+    prior = json.loads(raw)
+    contracts = H / "verification/contracts"
+    if (
+      prior["candidate"]["members"] != hashes
+      or reviewed(
+        prior["candidate"],
+        json.loads((contracts / f"cu_t002_signoff.v{revision}.json").read_bytes()),
+        (contracts / f"cu_t002_evidence.v{revision}.json").read_bytes(),
+      )
+      != prior
+    ):
+      raise ValueError(f"CU_PREDECESSOR_CHANGED: R{revision} members or approval differ")
+  for rel in QUAD_MEMBERS:
     hashes[(H / rel).relative_to(ROOT).as_posix()] = _hash((H / rel).read_bytes())
   return {
     "schema": "cn_cu_g1_candidate/v1",
-    "review_revision": 3,
-    "extends_seal_sha256": R2_SEAL,
+    "review_revision": 4,
+    "extends_seal_sha256": R3_SEAL,
     "legacy_seal_sha256": BASE,
     "members": hashes,
   }
@@ -103,6 +118,12 @@ def candidate() -> dict[str, Any]:
 def implementation() -> dict[str, str]:
   files = [H / rel for rel in IMPLEMENTATION] + [
     ROOT / "pipeline_validator/cosim/cu_abi.py",
+    ROOT / "pipeline_validator/cosim/cu_plan.py",
+    ROOT / "pipeline_validator/cosim/cu_exec_projection.py",
+    ROOT / "pipeline_validator/cosim/program_prepare.py",
+    ROOT / "pipeline_validator/package/binding_ir.py",
+    ROOT / "pipeline_validator/package/cu_progress.py",
+    ROOT / "pipeline_validator/tests/test_cu_multi_run.py",
     ROOT / "pipeline_validator/package/cu_policy_contract.py",
     ROOT / "pipeline_validator/package/cu_frame.py",
     ROOT / "pipeline_validator/package/cu_operation.py",
@@ -131,7 +152,9 @@ def reviewed(candidate_record: dict[str, Any], decision: dict[str, Any], evidenc
     or receipt.get("preseal_verdict") != "PASS"
   ):
     raise ValueError("CU_REVIEW_REQUIRED: no independent approval for these exact inputs")
-  if candidate_record.get("review_revision") == 3:
+  revision = candidate_record.get("review_revision")
+  if revision in (3, 4):
+    scope = "capacity" if revision == 4 else "operations"
     votes = decision.get("decisions")
     if (
       not isinstance(votes, list)
@@ -144,13 +167,13 @@ def reviewed(candidate_record: dict[str, Any], decision: dict[str, Any], evidenc
         and vote.get("blockers") == []
         and vote.get("candidate_sha256") == subject
         and vote.get("evidence_sha256") == decision["evidence_sha256"]
-        and vote.get("scope") in ("operations", "compatibility")
+        and vote.get("scope") in (scope, "compatibility")
         for vote in votes
       )
       or votes[0]["reviewer"].strip().casefold() == votes[1]["reviewer"].strip().casefold()
       or votes[0]["scope"] == votes[1]["scope"]
     ):
-      raise ValueError("CU_REVIEW_REQUIRED: separate operation and compatibility approvals required")
+      raise ValueError(f"CU_REVIEW_REQUIRED: separate {scope} and compatibility approvals required")
   return {
     "schema": "cn_cu_g1_freeze/v1",
     "scope": "oneTile CU interface; not execution, physical N or performance",
@@ -178,6 +201,17 @@ def _verify_measurements(receipt: dict[str, Any], record: dict[str, Any]) -> Non
     "mutations.json",
     *(f"replay/{name}.operations.json" for name in ("cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv")),
   }
+  if record["review_revision"] == 4:
+    required.update(
+      {
+        "quad.lean.log",
+        "quad.json",
+        "replay/cu_c2_n4.operations.json",
+        "prepare-a/cu_c2_n4/prepare_only_verdict.json",
+        "prepare-b/cu_c2_n4/prepare_only_verdict.json",
+        "unimplemented.log",
+      }
+    )
   if not isinstance(checksums, dict) or not required.issubset(checksums):
     raise ValueError("CU_EVIDENCE_MISSING: incomplete measurement inventory")
   folder = (ROOT / receipt["raw_evidence_path"]).resolve()
@@ -206,7 +240,7 @@ def run(mode: str) -> dict[str, Any]:
     receipt = json.loads(evidence)
     if receipt.get("implementation") != implementation():
       raise ValueError("CU_SOURCE_DRIFT: implementation changed after the reviewed measurements")
-    if record.get("review_revision") == 3:
+    if record.get("review_revision") in (3, 4):
       _verify_measurements(receipt, record)
     try:
       with SEAL.open("xb") as out:

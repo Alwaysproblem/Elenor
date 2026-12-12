@@ -26,8 +26,8 @@ from pipeline_validator.execution_ir import ExecTileGroupTask, GlobalBinding
 from pipeline_validator.package import PackageError, encode, load_file, seal
 from pipeline_validator.package.binding_ir import H, _fields, canonical, slot_program_id_map
 from pipeline_validator.package.cu_frame import check_cu_launch, derive_cu_frame, target_fingerprint
-from pipeline_validator.package.cu_policy_contract import SCHEMA, validate_setup_policy
-from pipeline_validator.package.cu_progress import OPERATION_SCHEMA, audit_cu_progress, report_digest
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA, SCHEMA, validate_setup_policy
+from pipeline_validator.package.cu_progress import audit_cu_progress, report_digest
 from pipeline_validator.package.slot_freeze import freeze_digest, verify_slot_freeze
 from pipeline_validator.workload_ir import parse_workload_ir
 

@@ -1,4 +1,4 @@
-"""T002 r3: issue observations on a checked policy, not physical execution evidence."""
+"""T002: issue observations on a checked policy, not physical execution evidence."""
 
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ _ROWS = (
 )
 
 
-def _policy(second_slot: int, second_bank: int) -> bytes:
-  target = yaml.safe_load((H / "configs/cu_c2_n3.yaml").read_bytes())
+def _policy(second_slot: int, second_bank: int, *, name: str = "cu_c2_n3") -> bytes:
+  target = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
   data = {
     "schema": "cn_cu_setup_policy/v2",
     "target_sha256": target["capabilities_sha256"],
@@ -154,6 +154,33 @@ def test_no_implicit_grant_or_software_instance(policy: bytes) -> None:
       s.open(bad)
   with pytest.raises(PackageError, match="CU_OPERATION_VERSION"):
     OperationSelector(b'{"schema":"cn_cu_setup_policy/v1"}', _GRANT)
+
+
+def test_fourth_instance_is_a_route_not_a_logical_slot() -> None:
+  policy = _policy(0, 1, name="cu_c2_n4")
+  grant = replace(_GRANT, instances=(1, 3))
+  for routes in ((1, 4), (3, 3), (1, 2, 3)):
+    with pytest.raises(PackageError, match="CU_OPERATION_GRANT"):
+      OperationSelector(policy, replace(grant, instances=routes))
+  selector = OperationSelector(policy, grant)
+  fourth = replace(_A, grant=grant, instance=3)
+  for bad in (replace(fourth, logical_slot=3), replace(fourth, instance=1)):
+    with pytest.raises(PackageError, match="CU_OPERATION_BINDING"):
+      selector.open(bad)
+  selector.open(fourth)
+  selector.select(fourth, row=0, pc=4, op_seq=0, mode=_FP)
+  parent = MatrixParent(fourth, 1, 8, "seed", _FP, 4)
+  for stale in (
+    replace(grant, task_key=replace(_TASK, task_id=12)),
+    replace(grant, context=replace(_CTX, ctx_slot=0)),
+    replace(grant, context=replace(_CTX, ctx_generation=2)),
+    replace(grant, program_epoch=3),
+    replace(grant, phase_generation=4),
+  ):
+    with pytest.raises(PackageError, match="CU_OPERATION_BINDING"):
+      _accept(selector, replace(parent, binding=replace(fourth, grant=stale)))
+  assert selector.accepted_count == 0
+  assert _accept(selector, parent).parent.binding == fourth
 
 
 def test_selector_and_parent_pc_kind_mode_and_sequence(pair: OperationSelector) -> None:

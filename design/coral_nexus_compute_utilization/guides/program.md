@@ -20,6 +20,8 @@
 
 例如两个已打开的链都可用 `mt0`，也可共用同一段 MAC 代码。选择行给出链、步骤、mode、输入组及父指令 PC 范围；链动作确定逻辑槽和 bank；实际 grant 确定实例。E1 或受阻的 E2 不消费，只有匹配的 E2 才生成一次不可变回执。下一条若为 WAIT、END 或另一次选择，不能挂起或覆盖。详见[参考消费者](../../../pipeline_validator/package/cu_operation.py)和[已分配向量](../../../hardware/coral_nexus/protocol/cu_operation_known_vectors_v2.json)。旧 v1 仍把该 CSR 判为未分配；`CuOperationCommit` 不能替代 T003 的 ELF/进展审核，也不签发执行权。
 
+[修订 4](../../../hardware/coral_nexus/protocol/cu_quad_v1.json) 为 `cu_c2_n4` 沿用上述 v2 选链与原版 RVV。每个 Context 各自可选逻辑槽 0、1；物理实例 3 必须由实际授予得到，不能在程序中把逻辑槽扩到 3。仅 v1 的策略不能为这个目标暂存。
+
 **局部顺序**：两读可并行；任一写与未完成的重叠读/写冲突。未知范围视为可能重叠，直到解析；不能用该 Context 的区间 guard 掩盖同一受授权 backing 的跨 owner 危险，跨 Task 共享仍须满足原有声明/独占写约束。新支持的无冲突路径只修改新类；旧 helper 的 backend/vector drain 保留。域内错代返回只结清旧义务，不写新 Frame。
 
 **ELF 可编程性**：在入口可达 CFG 内按 opcode/operand、受控区间、允许目的区、真实 writer/await 和有界后跳证明；不以算子名称为 allow-list。每个退出路径都必须结清声明的链/phase；分支合流不能把仅一条前驱产生的 token 当成必定可用。循环以静态界和不变量或等价展开证明；不能证明的栈/间接跳转不接纳。相同机制至少封印 matmul→ReLU 和非内置仿射程序，二者均使用正式包，禁止 runner 代搬、预填或补算。

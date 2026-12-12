@@ -12,18 +12,23 @@ from pathlib import Path
 from typing import Any
 
 import cu_carriers as carriers
+import cu_targets
 import yaml
 
 PROTOCOL = Path(__file__).resolve().parents[2] / "protocol"
 
 
 def emit(doc: dict[str, Any], files: dict[str, str]) -> dict[str, Any] | None:
-  if doc["capabilities"]["physical_instance_count"] == 1:
+  if doc["name"] == "cu_c2_n1":
     return None
   name = doc["name"]
   contract = (PROTOCOL / "cu_operation_v2.yaml").read_bytes()
   rules = yaml.safe_load(contract)
-  if name not in rules["compatibility"]["targets"]:
+  if name == cu_targets.QUAD_TARGET:
+    profile = cu_targets.quad_profile()
+    if profile["policy"] != rules["policy"]["schema"]:
+      raise ValueError("quad extension must use the unchanged operation policy")
+  elif name not in rules["compatibility"]["targets"]:
     raise ValueError(f"unapproved operation target: {name}")
   audit = carriers.audit_operation()
   csr = audit["address"]
@@ -54,10 +59,13 @@ def emit(doc: dict[str, Any], files: dict[str, str]) -> dict[str, Any] | None:
   source = f"{name}_cu_target_consumer.sv"
   head, end = files[source].rsplit("endmodule", 1)
   files[source] = head + "\n".join([*sv, "endmodule"]) + end
-  return {
+  receipt = {
     "policy": rules["policy"]["schema"],
     "csr": csr,
     "vectors": len(cases),
     "contract_sha256": hashlib.sha256(contract).hexdigest(),
     "corpus_sha256": audit["corpus_sha256"],
   }
+  if name == cu_targets.QUAD_TARGET:
+    receipt["extension_sha256"] = hashlib.sha256(cu_targets.QUAD.read_bytes()).hexdigest()
+  return receipt

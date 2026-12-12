@@ -77,11 +77,12 @@ def test_review_is_bound_to_exact_evidence_and_complete_subject(
     assert cu.SEAL.read_bytes() == before
 
 
+@pytest.mark.parametrize(("revision", "scope"), [(3, "operations"), (4, "capacity")])
 @pytest.mark.parametrize(
   "change", ["missing", "same_person", "same_scope", "old_subject", "old_report", "blocked"]
 )
-def test_operation_revision_needs_two_distinct_bound_approvals(change: str) -> None:
-  subject = {"review_revision": 3, "members": {"operation": "fixture"}}
+def test_revision_needs_two_distinct_bound_approvals(change: str, revision: int, scope: str) -> None:
+  subject = {"review_revision": revision, "members": {scope: "fixture"}}
   digest = hashlib.sha256(encoded(subject)).hexdigest()
   evidence = encoded(
     {"schema": "cn_t002_preseal_evidence/v1", "candidate_sha256": digest, "preseal_verdict": "PASS"}
@@ -92,11 +93,15 @@ def test_operation_revision_needs_two_distinct_bound_approvals(change: str) -> N
     "verdict": "APPROVED",
     "blockers": [],
   }
-  first = vote | {"reviewer": "test-one", "scope": "operations"}
+  first = vote | {"reviewer": "test-one", "scope": scope}
   second = vote | {"reviewer": "test-two", "scope": "compatibility"}
   votes = [first, second]
   decision = vote | {"schema": "cn_cu_independent_review/v1", "reviewer": "test", "decisions": votes}
   assert cu.reviewed(subject, decision, evidence)["candidate_sha256"] == digest
+  first["scope"] = "operations" if revision == 4 else "capacity"
+  with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
+    cu.reviewed(subject, decision, evidence)
+  first["scope"] = scope
   if change == "missing":
     votes.pop()
   elif change == "same_person":
@@ -113,11 +118,12 @@ def test_operation_revision_needs_two_distinct_bound_approvals(change: str) -> N
     cu.reviewed(subject, decision, evidence)
 
 
-def test_old_approval_cannot_authorize_operation_extension() -> None:
+@pytest.mark.parametrize("revision", [2, 3])
+def test_old_approval_cannot_authorize_quad_extension(revision: int) -> None:
   old = cu.H / "verification/contracts"
   with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
     cu.reviewed(
       cu.candidate(),
-      json.loads((old / "cu_t002_signoff.v2.json").read_bytes()),
-      (old / "cu_t002_evidence.v2.json").read_bytes(),
+      json.loads((old / f"cu_t002_signoff.v{revision}.json").read_bytes()),
+      (old / f"cu_t002_evidence.v{revision}.json").read_bytes(),
     )

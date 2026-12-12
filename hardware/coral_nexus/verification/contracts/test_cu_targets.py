@@ -2,7 +2,7 @@
 
 What is proven here:
 
-* the four committed configs/cu_c2_{n1,n2,n3,n3_rvv}.yaml equal a fresh render through
+* the T001 variants and the distinct T014 functional 2+2 config equal a fresh render through
   gen_targets (twice byte-identical) while EVERY pre-existing byte target (cs1_c1, cs1_c2,
   params.d contribution, rtl/targets.bzl) stays byte-identical -- the CU family regresses
   nothing and registers no Bazel variant (no fake .so path);
@@ -24,7 +24,7 @@ What is proven here:
   pinned C017 Verilator inside the locked builder image, sha256 pins on every emitted file,
   and NO executability claim; tampering an emitted numeric string (header, package or
   consumer) fails compilation or breaks the verdict pin;
-* the handler refuses: enhanced RVV before T011, review-only family documents, foreign basenames,
+* the handler refuses: quad before T014, enhanced RVV before T011, review-only family documents,
   byte-tampered copies, non-plain target names (path injection), and unknown targets;
 * the provider readback invariants the full build asserts (bp_abi_info == 2 fail-closed,
   bp_vme_abi_info == 1 only under CN_BUILD_VME_NATIVE, bp_cu_* export facts with the frozen
@@ -56,7 +56,9 @@ import gen_targets  # noqa: E402
 
 HANDLER = H / "scripts/handlers/build_config_stage.sh"
 CONFIGS = H / "configs"
-TARGETS = ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv")
+REGISTERED = ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n3_rvv")
+QUAD = "cu_c2_n4"
+TARGETS = (*REGISTERED, QUAD)
 TOOLCHAIN = REPO_ROOT / "out/coral_nexus/cache/toolchain/extracted/toolchain_coralnpu_v2/bin"
 VERILATOR = REPO_ROOT / "out/coral_nexus/C017/build/verilator-5.052/bin/verilator_bin"
 IMAGE_LOCK = H / "env/image.lock"
@@ -115,7 +117,11 @@ def _expected(name: str) -> tuple[dict[str, Any], dict[str, Any]]:
   w5 = yaml.safe_load((H / "protocol/w5_package.contract.yaml").read_bytes())["image"]["capacities"]
   a_bytes, b_bytes = (int(x) for x in base["input_bytes_per_role"][:2])
   elem = a_bytes // (m * k_block)
-  count = int(roles[name]["vme"])
+  role = roles["cu_c2_n3"] if name == QUAD else roles[name]
+  count = int(role["vme"])
+  if name == QUAD:
+    assert name not in roles
+    count = cs1["context_count"] * min(2, count - 1)
   caps = {
     "target_identity": name,
     "physical_instance_count": count,
@@ -145,8 +151,8 @@ def _expected(name: str) -> tuple[dict[str, Any], dict[str, Any]]:
       "terminal_capacity": 2 * count + 8,
       "terminal_accounting": "reserved_plus_occupied_until_consumed",
     },
-    "rvv_service_variant": roles[name].get("rvv", "original"),
-    "supported_entry_classes": [roles[name].get("moves", "uce")],
+    "rvv_service_variant": role.get("rvv", "original"),
+    "supported_entry_classes": [role.get("moves", "uce")],
     "observation_version": "cn_cu_edges/v1",
   }
   memory = {
@@ -172,6 +178,18 @@ def test_check_clean_and_render_byte_stable() -> None:
     text = first[gen_targets.OUTPUTS[name]]
     assert second[gen_targets.OUTPUTS[name]] == text
     assert path.read_text() == text
+
+
+def test_quad_generation_only_writes_the_selected_output(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  # Redirect even unselected outputs: an accidental write must not touch sealed files.
+  outputs = {name: tmp_path / path.name for name, path in gen_targets.OUTPUTS.items()}
+  monkeypatch.setattr(gen_targets, "OUTPUTS", outputs)
+  path = tmp_path / "selected.yaml"
+  gen_targets.generate(out={outputs[QUAD]: path})
+  assert list(tmp_path.iterdir()) == [path]
+  assert path.read_bytes() == (CONFIGS / f"{QUAD}.yaml").read_bytes()
 
 
 def test_old_byte_targets_are_not_regressed() -> None:
@@ -230,7 +248,8 @@ def test_registered_variants_and_w5_geometry_cross_check() -> None:
   variants = yaml.safe_load((H / "verification/matrix/cu_prereg.yaml").read_bytes())["variants"]
   by_target = {v["target"]: v for v in variants.values()}
   assert variants["A"] == {"target": "cs1_c2", "vme": 1, "moves": "automatic", "rvv": "original"}
-  for name in TARGETS:
+  assert QUAD not in by_target
+  for name in REGISTERED:
     caps = _load(name)["capabilities"]
     reg = by_target[name]
     assert caps["physical_instance_count"] == reg["vme"]
@@ -241,9 +260,40 @@ def test_registered_variants_and_w5_geometry_cross_check() -> None:
     memory = _load(name)["memory"]
     assert memory["user_spm_per_bank"] == cs1["user_spm_per_bank"]
     assert memory["itcm_bytes"] == cs1["itcm_bytes"] and memory["dtcm_bytes"] == cs1["dtcm_bytes"]
-  # the four digests are pairwise distinct: N and the RVV service variant are target identity
+  # N and the RVV service variant are target identity.
   digests = {_load(name)["capabilities_sha256"] for name in TARGETS}
-  assert len(digests) == 4
+  assert len(digests) == len(TARGETS)
+
+
+def test_quad_is_a_separate_functional_extension_of_r3() -> None:
+  old = H / "protocol/CU_PROTOCOL_FREEZE.v3.json"
+  path = H / "protocol/cu_quad_v1.json"
+  profile = json.loads(path.read_bytes())
+  previous = old.read_bytes()
+  assert profile["extends_seal_sha256"] == hashlib.sha256(previous).hexdigest()
+  members = json.loads(previous)["candidate"]["members"]
+  for name in REGISTERED:
+    config = CONFIGS / f"{name}.yaml"
+    pin = members[config.relative_to(REPO_ROOT).as_posix()]
+    assert hashlib.sha256(config.read_bytes()).hexdigest() == pin
+  doc = _load(QUAD)
+  assert doc["authority"] == doc["provenance"]["authority"] == path.relative_to(REPO_ROOT).as_posix()
+  assert "registered_variants" not in doc["provenance"]
+  assert "T014" in doc["support"]["full_build"]
+  caps = doc["capabilities"]
+  assert caps["context_count"] == caps["task_limit"] == 2
+  assert caps["physical_instance_count"] == profile["rows_per_edge"] == 4
+  assert profile["pairs_per_context"] == [2, 2]
+  assert caps["instance_index_bits_min"] == 2
+  assert caps["rvv_service_variant"] == "original"
+  assert profile["capacity"] == {
+    "am_banks": 8,
+    "operand_groups": 8,
+    "drain_rows": 64,
+    "terminal_records": 16,
+  }
+  assert caps["action_and_event_budgets"]["terminal_capacity"] == profile["capacity"]["terminal_records"]
+  cu_targets.validate(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +374,99 @@ def test_recomputed_digest_is_not_an_oracle() -> None:
     cu_targets.validate(doc)
 
 
+@pytest.mark.parametrize(
+  ("field", "bad"),
+  [
+    ("physical_instance_count", 3),
+    ("physical_instance_count", 4.0),
+    ("task_limit", 3),
+    ("instance_index_bits_min", 1),
+    ("instance_index_bits_min", 3),
+    ("rvv_service_variant", "enhanced"),
+    ("target_identity", "n4_unit_only"),
+    ("target_identity", "cu_c2_n3"),
+    ("action_and_event_budgets.terminal_capacity", 15),
+    ("action_and_event_budgets.terminal_capacity", 16.0),
+    ("action_and_event_budgets.moves_per_context.write", True),
+  ],
+)
+def test_rehashed_quad_must_still_match_independent_requirements(field: str, bad: Any) -> None:
+  doc = _load(QUAD)
+  path = field.split(".")
+  node = doc["capabilities"]
+  for part in path[:-1]:
+    node = node[part]
+  node[path[-1]] = bad
+  doc["capabilities_sha256"] = cu_targets.capabilities_digest(doc["capabilities"])
+  with pytest.raises(cu_targets.CuTargetError, match="CAPABILITY_MISMATCH"):
+    cu_targets.validate(doc)
+
+
+@pytest.mark.parametrize(
+  ("field", "bad"),
+  [
+    ("extends_seal_sha256", "0" * 64),
+    ("scope", "performance"),
+    ("target", "n4_unit_only"),
+    ("target", "cu_c2_n4_rvv"),
+    ("physical_instance_count", 3),
+    ("physical_instance_count", 4.0),
+    ("rvv_service_variant", "enhanced"),
+    ("pairs_per_context", [3, 1]),
+    ("pairs_per_context", [2.0, 2]),
+    ("capacity.am_banks", 7),
+    ("capacity.operand_groups", 9),
+    ("capacity.drain_rows", 63),
+    ("capacity.terminal_records", 16.0),
+    ("rows_per_edge", 3),
+    ("policy", "cn_cu_setup_policy/v1"),
+    ("extends.operations", "protocol/cu_program_policy_v1.yaml"),
+    ("modes", ["dual"]),
+    ("variant", "C"),
+  ],
+)
+def test_quad_extension_is_not_self_authorizing(
+  field: str, bad: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  source = json.loads(cu_targets.QUAD.read_bytes())
+  parent, _, key = field.rpartition(".")
+  (source[parent] if parent else source)[key] = bad
+  path = _write(tmp_path / "quad.json", json.dumps(source))
+  monkeypatch.setattr(cu_targets, "QUAD", path)
+  with pytest.raises(cu_targets.CuTargetError, match=r"CONFLICT|STALE_BASELINE"):
+    cu_targets.render_family()
+
+
+def test_quad_duplicate_target_does_not_alias_the_probe(tmp_path: Path, monkeypatch) -> None:
+  source = cu_targets.QUAD.read_text()
+  path = _write(tmp_path / "quad.json", '{"target":"n4_unit_only",' + source.lstrip()[1:])
+  monkeypatch.setattr(cu_targets, "QUAD", path)
+  with pytest.raises(cu_targets.CuTargetError, match="DUPLICATE_KEY"):
+    cu_targets.quad_profile()
+
+
+@pytest.mark.parametrize("role", ["C", "extra"])
+def test_quad_cannot_replace_or_join_preregistered_targets(
+  role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  registration = yaml.safe_load(cu_targets.REG.read_bytes())
+  registration["variants"][role] = {**registration["variants"]["C"], "target": QUAD, "vme": 4}
+  path = _write(tmp_path / "registry.yaml", yaml.safe_dump(registration))
+  monkeypatch.setattr(cu_targets, "REG", path)
+  with pytest.raises(cu_targets.CuTargetError, match="CONFLICT"):
+    cu_targets.render_family()
+
+
+@pytest.mark.parametrize("other", ["cu_c2_n3", "n4_unit_only"])
+def test_relabelled_target_is_not_the_quad_config(other: str) -> None:
+  doc = cu_targets.render_family()[other]
+  doc["name"] = doc["capabilities"]["target_identity"] = QUAD
+  doc["capabilities_sha256"] = cu_targets.capabilities_digest(doc["capabilities"])
+  doc["support"] = _load(QUAD)["support"]
+  with pytest.raises(cu_targets.CuTargetError, match="authority or provenance"):
+    cu_targets.validate(doc)
+
+
 def test_full_legacy_copy_is_not_a_cu_target() -> None:
   # A copy of the legacy cs1_c2 config relabelled as a CU target: neither the capability
   # field set nor the legacy constraints can satisfy the CU audit.
@@ -342,6 +485,7 @@ def test_unit_only_n4_is_never_a_config() -> None:
   assert probe["support"]["unit_only"] is True
   assert probe["capabilities"]["physical_instance_count"] == 4
   assert probe["capabilities"]["task_limit"] == 2
+  assert probe["capabilities_sha256"] != family[QUAD]["capabilities_sha256"]
   assert set(cu_targets.render_texts()) == set(TARGETS)
   assert not (CONFIGS / "n4_unit_only.yaml").exists()
   assert sorted(p.name for p in CONFIGS.glob("cu_c2_*.yaml")) == sorted(f"{t}.yaml" for t in TARGETS)
@@ -453,6 +597,19 @@ def test_prepare_only_compiles_c_and_sv_consumers(name: str, tmp_path: Path) -> 
   assert verdict["schema"] == "cn_cu_build_prepare_only/v1"
   assert verdict["target"] == name
   assert verdict["capabilities_sha256"] == _load(name)["capabilities_sha256"]
+  authority = H / "protocol" / ("cu_quad_v1.json" if name == QUAD else "cu_target_v1.yaml")
+  assert verdict["authority_sha256"] == hashlib.sha256(authority.read_bytes()).hexdigest()
+  if name == "cu_c2_n1":
+    assert "operation_selection" not in verdict
+  else:
+    selection = verdict["operation_selection"]
+    operations = H / "protocol/cu_operation_v2.yaml"
+    assert selection["contract_sha256"] == hashlib.sha256(operations.read_bytes()).hexdigest()
+    assert selection["policy"] == "cn_cu_setup_policy/v2"
+    if name == QUAD:
+      assert selection["extension_sha256"] == verdict["authority_sha256"]
+    else:
+      assert "extension_sha256" not in selection
   assert verdict["c_consumer"]["compiled"] is True
   assert verdict["c_consumer"]["compiler"] == "toolchain_coralnpu_v2 (locked RV32)"
   assert verdict["c_consumer"]["march"] == MARCH
@@ -474,9 +631,10 @@ def test_prepare_only_compiles_c_and_sv_consumers(name: str, tmp_path: Path) -> 
 
 @DOCKER_GATED
 @TOOLCHAIN_GATED
-def test_tampered_emitted_numerics_fail_compilation_or_pins(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["cu_c2_n3", QUAD])
+def test_tampered_emitted_numerics_fail_compilation_or_pins(name: str, tmp_path: Path) -> None:
   out = tmp_path / "out"
-  proc = run_handler("--prepare-only", "--config", str(CONFIGS / "cu_c2_n3.yaml"), out=out)
+  proc = run_handler("--prepare-only", "--config", str(CONFIGS / f"{name}.yaml"), out=out)
   assert proc.returncode == 0, proc.stderr
   verdict = json.loads((out / "prepare_only_verdict.json").read_text())
 
@@ -494,7 +652,7 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(tmp_path: Path) -> N
         "-Wextra",
         "-Werror",
         "-c",
-        str(out / "cu_c2_n3_cu_consumer.c"),
+        str(out / f"{name}_cu_consumer.c"),
         "-o",
         str(tmp_path / "t.o"),
       ],
@@ -521,21 +679,30 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(tmp_path: Path) -> N
         f"/repo/{VERILATOR.relative_to(REPO_ROOT)}",
         _image(),
         "--lint-only",
-        "cu_c2_n3_cu_target_pkg.sv",
-        "cu_c2_n3_cu_target_consumer.sv",
+        f"{name}_cu_target_pkg.sv",
+        f"{name}_cu_target_consumer.sv",
       ],
       capture_output=True,
       text=True,
     )
 
-  header = out / "cu_c2_n3_cu_params.h"
-  pkg = out / "cu_c2_n3_cu_target_pkg.sv"
-  consumer_sv = out / "cu_c2_n3_cu_target_consumer.sv"
+  header = out / f"{name}_cu_params.h"
+  pkg = out / f"{name}_cu_target_pkg.sv"
+  consumer_sv = out / f"{name}_cu_target_consumer.sv"
   original_header, original_pkg, original_consumer = (
     header.read_text(),
     pkg.read_text(),
     consumer_sv.read_text(),
   )
+  if name == QUAD:
+    # Truncating the full count to the index width loses the fourth grant or the 16th record.
+    for key, bits in (("INSTANCE_COUNT_BITS_MIN", 3), ("TERMINAL_COUNT_BITS_MIN", 5)):
+      header.write_text(original_header.replace(f"{key} {bits}", f"{key} {bits - 1}"))
+      pkg.write_text(original_pkg.replace(f"{key} = {bits};", f"{key} = {bits - 1};"))
+      for result in (compile_c(), lint_sv()):
+        assert result.returncode != 0
+        assert "quad index and full occupancy widths" in result.stdout + result.stderr
+    return
   # 1. tamper the generated header numeric: the frozen-literal _Static_asserts must fail
   header.write_text(
     original_header.replace(
@@ -567,11 +734,12 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(tmp_path: Path) -> N
   assert hashlib.sha256(pkg.read_bytes()).hexdigest() != sha
 
 
-def test_full_build_refuses_unimplemented_enhanced_rvv(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("name", "card"), [("cu_c2_n3_rvv", "T011"), (QUAD, "T014")])
+def test_full_build_refuses_unapproved_target(name: str, card: str, tmp_path: Path) -> None:
   out = tmp_path / "out"
-  proc = run_handler("--config", str(CONFIGS / "cu_c2_n3_rvv.yaml"), out=out)
+  proc = run_handler("--config", str(CONFIGS / f"{name}.yaml"), out=out)
   assert proc.returncode == 3
-  assert "T011" in proc.stderr
+  assert card in proc.stderr
   # nothing was materialized and no library was faked
   assert not (out / "libcn_cosim.so").exists()
   assert not (out / "work").exists()
@@ -592,6 +760,13 @@ def cu_targets_review_family(path: Path) -> Path:
   [
     ("review_only", lambda tmp: cu_targets_review_family(tmp / "review.yaml")),
     ("foreign_basename", lambda tmp: shutil.copy(CONFIGS / "cu_c2_n3.yaml", tmp / "not_the_name.yaml")),
+    ("n3_as_n4", lambda tmp: shutil.copy(CONFIGS / "cu_c2_n3.yaml", tmp / "cu_c2_n4.yaml")),
+    (
+      "unit_only",
+      lambda tmp: _write(
+        tmp / "n4_unit_only.yaml", yaml.safe_dump(cu_targets.render_family()["n4_unit_only"])
+      ),
+    ),
     (
       "tampered_copy",
       lambda tmp: _write(

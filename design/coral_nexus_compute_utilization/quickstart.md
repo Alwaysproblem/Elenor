@@ -100,9 +100,9 @@ done
 
 这里的 `PASS` 表示正确处理了预期失败，不是算出了正常的 Y。`normal/services.json` 和 `passive/services.json` 记录收发链路；`passive/edges.jsonl` 中实例 0 的 `closure` 给出全 Tile 的 W6 实际存储、逐 Context 未清义务、Task 终态和最后一笔本地信用归还。换代与迟到重放在连续运行的 RTL bench 中验证，不能把两次冷启动当成复用。见 [T010](guides/T010.md)。
 
-## N=4 双 Context（待 T014 正式目标）
+## N=4 双 Context（仅接口已签封）
 
-现有 `n4_unit_only` 不可构建。目标审批与接线完成后，按 [T014](guides/T014.md) 重建四实例库和包，分别运行 `ctx0`、`ctx1`、`dual`。双跑必须在同一 Tile 上同时持有两组互不重叠的双实例映射，逐链核对结果和回收。不能把上面的 N=3 命令只改一个数字当成支持。
+`cn build --prepare-only --config hardware/coral_nexus/configs/cu_c2_n4.yaml --out <新目录>` 只生成并检查消费者。`n4_unit_only` 不可构建。[T014](guides/T014.md) 须用独立四实例库和包，分别运行 `ctx0`、`ctx1`、`dual`。双跑必须在同一 Tile 上同时持有两组互不重叠的双实例映射，逐链核对结果和回收。
 
 ## T013 交付后：同一条生产链验证性能候选
 

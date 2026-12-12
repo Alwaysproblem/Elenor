@@ -105,6 +105,18 @@ def test_partial_or_unimplemented_schedule_is_not_a_multi_pass(change):
     resolve_plan(doc | change)
 
 
+def test_quad_schema_does_not_authorize_a_launch_or_a_physical_route():
+  doc = yaml.safe_load((H / "verification/scenarios/cu_pair_task_onetile.yaml").read_bytes())
+  doc["target"] = "cu_c2_n4"
+  with pytest.raises(CosimInputError, match="no CU execution provider"):
+    resolve_plan(doc)
+  with pytest.raises(CosimInputError, match="unknown fields"):
+    resolve_plan(doc | {"physical_instance": 3})
+  for target in ("n4_unit_only", "cu_c2_n4_rvv"):
+    with pytest.raises(CosimInputError, match="scenario.target"):
+      resolve_plan(doc | {"target": target})
+
+
 def _schedule(case):
   doc = yaml.safe_load((H / f"verification/scenarios/{case}_onetile.yaml").read_bytes())
   kernel = yaml.safe_load((H / f"kernels/bindings/{case}.yaml").read_bytes())["manifest_kernel"]

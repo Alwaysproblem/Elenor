@@ -86,6 +86,20 @@ def test_instance_order_is_not_time_or_identity(tmp_path: Path) -> None:
     _read(path, req, instances=2)
 
 
+@pytest.mark.parametrize("change", ["omit", "fold", "short_budget", "wrong_count"])
+def test_quad_window_requires_all_four_rows_even_on_idle_edges(tmp_path: Path, change: str) -> None:
+  path = tmp_path / "edges.jsonl"
+  rows = [_row(edge, i) for edge in (10, 11) for i in (3, 0, 2, 1)]
+  assert _read(path, _window(path, rows), instances=4) == rows
+  if change == "omit":
+    del rows[4]
+  elif change == "fold":
+    rows[4]["instance"] &= 1
+  bounds = {"max_edge_records": 7} if change == "short_budget" else {}
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    _read(path, _window(path, rows, **bounds), instances=3 if change == "wrong_count" else 4)
+
+
 @pytest.mark.parametrize("edges", [[9, 10], [11, 12], [10, 12], [11, 10], [10, 10], [10]])
 def test_missing_boundary_gap_reordering_or_short_self_consistent_tail(
   tmp_path: Path, edges: list[int]

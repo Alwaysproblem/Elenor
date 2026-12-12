@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：10/14。** T001–T010 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3 已实跑；N=4 目前仅做准入、仲裁和选择器验证，由 T014 交付正式双 Context `2+2` 执行。均非多 Tile 或性能签收。
+**当前签收：10/14。** T001–T010 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3 已实跑；N=4 已完成目标合同签封，由 T014 交付正式双 Context `2+2` 执行。均非多 Tile 或性能签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -8,9 +8,9 @@
 
 ## Phase 2：冻结接口（1 卡）
 
-- [x] T002 oneTile CU 目标与版本化 PROGRAM 元数据接口。修订 3 在修订 2 之上追加逐操作选链，旧 N=1 执行身份和旧 CS1 G1 v13 不变。[复跑指南](guides/T002.md) · [使用约束](guides/program.md)
+- [x] T002 oneTile CU 目标与版本化 PROGRAM 元数据接口。修订 4 增加原版 RVV 的双 Context 四实例配置，不改修订 2、3 的执行身份和旧 CS1 G1 v13。[复跑指南](guides/T002.md) · [使用约束](guides/program.md)
 
-  **PASS（仅接口，修订 3）。** [生效 seal](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json) · [双域独立复批](../../hardware/coral_nexus/verification/contracts/cu_t002_signoff.v3.json) · [签前证据](../../hardware/coral_nexus/verification/contracts/cu_t002_evidence.v3.json) · [G1 --scope cu](../../out/coral_nexus/T002/selection-kEfe24/scoped-g1/g1_gate_report.json)。`cn_cu_setup_policy/v2` 仅授权暂存；真实 N=2/3 数据面、E2 接线和回包归属须由 T007 另验。
+  **PASS（仅接口，修订 4）。** [生效 seal](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json) · [双域独立复批](../../hardware/coral_nexus/verification/contracts/cu_t002_signoff.v4.json) · [签前证据](../../hardware/coral_nexus/verification/contracts/cu_t002_evidence.v4.json) · [G1 --scope cu](../../out/coral_nexus/T002/quad-Muq3vh/scoped-g1/g1_gate_report.json)。`cn_cu_setup_policy/v2` 暂存不授予执行权；四实例需另验真实数据面。
 
 ## Phase 3：US1 可编程搬运与融合（3 卡）
 
