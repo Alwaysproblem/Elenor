@@ -38,12 +38,25 @@
         (cu_stack_tops[phys][3:0]==0) && ep_place_ctx_gen[c*64+:64]==ep_ctx_owner[c].ctx.ctx_generation),
       .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
   end
+  // Negative controls perturb the caller side only. No changes to the
+  // authenticated table, authority, readiness or the checker's verdict.
+  wire cu_selected=nx_instr[19:15]==cu_test_action_i && u_cu_issue.submit;
+  wire [15:0] cu_request_gen=nx_owner_ctx_gen ^ 16'(cu_selected && cu_bad_generation_i);
+  wire [31:0] cu_request_rs=|(u_cu_issue.field[2:0] & cu_bad_param_i) ? cu_test_value_i : nx_rs1;
+  logic [13:0][63:0] cu_request_action;
+  always_comb begin
+    cu_request_action=cu_action;
+    if(cu_selected && cu_bad_direction_i) begin
+      cu_request_action[0]=0;
+      cu_request_action[1]=1;
+    end
+  end
   cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS)) u_cu_issue(
-    .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(nx_rs1),
+    .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(cu_request_rs),
     .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
     .engine_closed_i(cu_engine_closed & core_backend_drained & vec_drain & ~vec_outstanding & {CONTEXT_COUNT{!zvt_busy}}),
-    .owner_i(ep_ctx_owner),.issue_gen_i(nx_owner_ctx_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
-    .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_action),.bind_cap_i(cu_binding),
+    .owner_i(ep_ctx_owner),.issue_gen_i(cu_request_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
+    .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_request_action),.bind_cap_i(cu_binding),
     .chain_ordinal_i(cu_chain_ordinal),.input_mask_i(cu_input_events),.output_mask_i(cu_output_events),
     .descs_i(ep_launch_desc_flat),.desc_count_i(cu_desc_counts),.early_live_i(cu_early_live),.early_known_i(cu_early_known),
     .early_start_i(cu_early_start),.early_len_i(cu_early_len),.legacy_fire_i(hx_adp_valid && cu_legacy_ready && !cu_legacy_fault),

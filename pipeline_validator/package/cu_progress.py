@@ -469,7 +469,10 @@ def inspect_cu_progress(
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
           if not incoming:
             v = memory.get(off, off + size, pc)
-            if chains and (v.tag != "post" or chain is not None):
+            # A disjoint, already postprocessed block may leave while the next
+            # chain computes. Only stores after END can establish "post" in an
+            # output region; a later drain overwrites that provenance with "C".
+            if chains and v.tag != "post":
               _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
           for e2, move in pending.items():
             if (

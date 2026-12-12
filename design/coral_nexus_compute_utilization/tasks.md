@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：4/13。** T001–T004 已通过。T012 A 段已提供单 Tile、双 Context、单 VME 的拍级采样；T005 负责生产执行与重叠判定。仍限 oneTile，不解锁多 Tile 或多 VME。
+**当前签收：5/13。** T001–T005 已通过；T012 A 段已交付单 Tile 拍级观测。US1 的正式执行限 C2、N=1，两个 Context 分别冷启动，未解锁多 Tile、多 VME 或性能门。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -21,7 +21,7 @@
 
   完整注册 W2：19 个文件、244 项通过，零失败、错误或跳过。最终源码重建的执行库通过仿射、融合及在途取消；注册 CU 套件 11 项通过，含错代 `CHAIN_END` 不结算。两项叶级固定目标为 `PROVED`；生产账本按[独立时序收据](../../out/coral_nexus/T004/integrated-DRvLdg/ledger-timing/receipt.json)验收，不宣称无界证明。
 
-- [ ] T005 [US1] 在 `pipeline_validator/cosim/run.py` 与 `hardware/coral_nexus/kernels/library/` 集成 N=1 正式融合和非内置程序，交付新场景、运行产物、独立输出与旧包对照。[开发指南](guides/T005.md)
+- [x] T005 [US1] N=1 正式执行通过。仿射、分离与原地融合、双缓冲均经真实 package、Loader、UCE 和外部 MEMORY；双缓冲基线的输入/输出 bank 服务与有效 PE 工作分别有 14/4 个共同拍。非法提交、旧读/写背压、提前发布与旧包对照见[开发指南](guides/T005.md)和[验收收据](../../out/coral_nexus/T005/one-JRj4TZ/receipt.json)。
 
 ## Phase 4：US2 真实实例池和三段流水（5 卡）
 

@@ -93,6 +93,8 @@ end
 // response, not on the presentation of a new DBus request or its retirement.
 wire cncu_vec_start /*verilator public_flat*/ = u_vec_bridge.launch_fire;
 wire cncu_vec_rsp /*verilator public_flat*/ = u_vec_bridge.resp_fire;
+wire cncu_vec_blocked /*verilator public_flat*/ =
+    (cu_hold_req && |cu_bridge_valid) || (cu_hold_rsp && |cu_bridge_ready);
 wire cncu_vec_match /*verilator public_flat*/ =
     u_vec_bridge.vec_rsp_i[u_vec_bridge.cur].owner == u_vec_bridge.cur_owner;
 wire [1:0] cncu_vec_state /*verilator public_flat*/ = u_vec_bridge.vec_rsp_i[u_vec_bridge.cur].final_state;

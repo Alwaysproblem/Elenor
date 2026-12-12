@@ -170,6 +170,8 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
   pairs = dict.fromkeys(work, 0)
   vectors: list[dict] = []
   vector: dict[str, Any] | None = None
+  held_store: tuple | None = None
+  holds: list[dict] = []
   mac_edges: dict[int, list[int]] = {c: [] for c in work}
   phases: list[dict] = []
   helpers: list[dict] = []
@@ -288,7 +290,18 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       key = tuple(uint(v, k) for k in _VECTOR_KEY)
       if key[:2] not in {o[1:3] for o in entered} or key[-1] > 1 or not key[-2]:
         fail("invalid vector owner or span")
-      if v.get("stage") == "request" and vector is None:
+      if v.get("stage") == "held":
+        if key[-1]:
+          if vector is not None or (held_store is not None and held_store != key):
+            fail("backpressured store changed before acceptance")
+          held_store = key
+        elif vector is None or tuple(vector[k] for k in _VECTOR_KEY) != key:
+          fail("read response held without a matching live request")
+        holds.append({**v, "edge": edge})
+      elif v.get("stage") == "request" and vector is None:
+        if held_store is not None and held_store != key:
+          fail("accepted a different store after backpressure")
+        held_store = None
         vector = {**v, "accepted": edge}
       elif v.get("stage") == "response" and vector is not None:
         if key != tuple(vector[k] for k in _VECTOR_KEY) or uint(v, "matched", 1) != 1 or uint(v, "status"):
@@ -337,7 +350,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
           uint(item, "action")
           uint(item, "op_seq")
         target.append({**item, "edge": edge})
-  if entered.keys() != tasks.keys() or credits or vector is not None or phase:
+  if entered.keys() != tasks.keys() or credits or vector is not None or held_store is not None or phase:
     _missing("incomplete launch, W6, vector or lease closure")
   if pairs != work:
     _missing(f"PE work differs from reference: {pairs} != {work}")
@@ -360,6 +373,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
     "counts": counts.values,
     "actions": list(ops.values()),
     "vectors": vectors,
+    "holds": holds,
     "phases": phases,
     "helpers": helpers,
   }

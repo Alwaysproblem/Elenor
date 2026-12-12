@@ -11,6 +11,19 @@ _start:
 cu_affine_frame:
   li s0,2048 /* scratch W, then vectors of FP32 2.0 and 1.0 */
   add s0,a0,s0
+  /* Do not initialize even private scratch before the first checked load.
+   * Both subranges still source their offsets from the running GPR. */
+  .set block,0
+  li t6,0
+  .rept 2
+  li t4,16
+  csrrw x0,CN_CSR_NEXUS_CU_PARAM_L2_OFFSET,t6
+  csrrw x0,CN_CSR_NEXUS_CU_PARAM_FRAME_OFFSET,t6
+  csrrw x0,CN_CSR_NEXUS_CU_PARAM_LENGTH,t4
+  csrrw x0,CN_CSR_NEXUS_CU_PARAM_TOKEN,x0
+  csrrwi x0,CN_CSR_NEXUS_CU_ACTION_SUBMIT,0
+  CN_WAIT 0
+  .if block == 0
   li t0,0x40000000
   li t1,0x3f800000
   .set j,0
@@ -24,16 +37,7 @@ cu_affine_frame:
   vle32.v v8,(t2)
   addi t2,s0,64
   vle32.v v12,(t2)
-  li t3,2
-  li t6,0
-.Lblock:
-  li t4,16
-  csrrw x0,CN_CSR_NEXUS_CU_PARAM_L2_OFFSET,t6
-  csrrw x0,CN_CSR_NEXUS_CU_PARAM_FRAME_OFFSET,t6
-  csrrw x0,CN_CSR_NEXUS_CU_PARAM_LENGTH,t4
-  csrrw x0,CN_CSR_NEXUS_CU_PARAM_TOKEN,x0
-  csrrwi x0,CN_CSR_NEXUS_CU_ACTION_SUBMIT,0
-  CN_WAIT 0
+  .endif
   add t2,a0,t6
   .set j,0
   .rept 8
@@ -59,8 +63,8 @@ cu_affine_frame:
   csrrwi x0,CN_CSR_NEXUS_CU_ACTION_SUBMIT,1
   CN_WAIT 1
   addi t6,t6,16
-  addi t3,t3,-1
-  bne t3,x0,.Lblock
+  .set block,block+1
+  .endr
   CN_SIGNAL_PHASE 0
   CN_SIGNAL_PHASE 1
   CN_TASK_RET

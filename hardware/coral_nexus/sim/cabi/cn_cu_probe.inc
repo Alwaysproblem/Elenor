@@ -125,8 +125,9 @@ void cu_capture_tick(CnSim* sim) {
     out << ",\"status\":" << +TAP(term_state) << '}';
   }
   out << "],\"vector\":";
-  if (TAP(vec_start) || TAP(vec_rsp)) {
-    out << "{\"stage\":\"" << (TAP(vec_start) ? "request" : "response") << "\",\"write\":"
+  if (TAP(vec_start) || TAP(vec_rsp) || TAP(vec_blocked)) {
+    const char* stage = TAP(vec_blocked) ? "held" : (TAP(vec_start) ? "request" : "response");
+    out << "{\"stage\":\"" << stage << "\",\"write\":"
         << +TAP(vec_write) << ",\"ctx_slot\":" << TAP(vec_slot) << ",\"ctx_generation\":" << TAP(vec_gen)
         << ",\"op_seq\":" << TAP(vec_seq) << ",\"subop\":" << +TAP(vec_subop)
         << ",\"address\":" << TAP(vec_addr) << ",\"length\":" << TAP(vec_size);

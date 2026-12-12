@@ -37,7 +37,7 @@ from typing import Any
 import yaml
 
 from ..compiler import compile_program
-from ..config import HardwareConfig, SimConfig
+from ..config import HardwareConfig, SimConfig, _StrictHwYamlLoader
 from ..execution_ir import ExecTileGroupTask, launch_descriptors
 from ..loader import load_program
 from ..memory.allocator import MemoryInvariantError
@@ -792,6 +792,14 @@ def _run_cosim_impl(
     raise CosimInputError(f"backend must be 'rtl' (the only non-stub cosim backend), got {backend!r}")
   if isinstance(rtl_tile_mask, bool) or not isinstance(rtl_tile_mask, int) or rtl_tile_mask < 1:
     raise CosimInputError(f"rtl tile mask must be a positive int, got {rtl_tile_mask!r}")
+  try:
+    document = yaml.load(scenario_path.read_text(), Loader=_StrictHwYamlLoader)
+  except (OSError, ValueError, yaml.YAMLError) as exc:
+    raise CosimInputError(f"scenario {scenario_path}: {exc}") from exc
+  if isinstance(document, dict) and document.get("schema") == "cn_cu_onetile/v1":
+    from .native_cu import run_plan as run_cu
+
+    return run_cu(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
   target = load_cs1_target(config_path)
   constraints = target["constraints"]
   num_tiles = int(constraints["tile_count"])
@@ -801,10 +809,6 @@ def _run_cosim_impl(
     raise CosimInputError(
       f"rtl tile mask {rtl_tile_mask:#x} names tiles outside the {num_tiles}-tile target {target['name']}"
     )
-  try:
-    document = yaml.safe_load(scenario_path.read_text())
-  except OSError as exc:
-    raise CosimInputError(f"scenario {scenario_path}: {exc}") from exc
   if isinstance(document, dict) and document.get("schema") in (
     "cn_vme_onetile/v1",
     "cn_w5_vme_kernel_smoke/v1",

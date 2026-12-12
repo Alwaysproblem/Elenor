@@ -1845,6 +1845,9 @@ def main() -> int:
   )
   w5rec.add_argument("--scenario", default=str(H / "verification/scenarios/w5_recurrence_smoke.yaml"))
   w5rec.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
+  cu = sub.add_parser("cu", help="verify or regenerate the independent CU oracle pins")
+  cu.add_argument("--scenario", default=str(H / "verification/scenarios/cu_oracle.yaml"))
+  cu.add_argument("--write", action="store_true", help="rewrite the scenario from the oracle model")
   chk.add_argument("--t-id", required=True)
   chk.add_argument("--run-dir", required=True)
   args = parser.parse_args()
@@ -1865,6 +1868,16 @@ def main() -> int:
         sort_keys=True,
       )
     )
+    return 0
+
+  if args.cmd == "cu":
+    import cu_scenarios
+
+    try:
+      report = cu_scenarios.scenario_report(Path(args.scenario), write=args.write)
+    except (OSError, ValueError) as exc:
+      parser.error(str(exc))
+    print(canonical_json(report), end="")
     return 0
 
   if args.cmd == "w5rvv":

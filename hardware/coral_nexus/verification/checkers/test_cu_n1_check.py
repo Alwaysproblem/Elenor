@@ -98,6 +98,23 @@ def test_descriptor_and_segment_have_distinct_keys_and_release_points() -> None:
   assert (facts["vectors"][0]["accepted"], facts["vectors"][0]["closed"]) == (11, 12)
 
 
+@pytest.mark.parametrize("write", [0, 1])
+def test_backpressure_preserves_original_owner_and_span(write: int) -> None:
+  rows, tasks = _transfer()
+  for i in (11, 12):
+    rows[i]["vector"]["write"] = write
+  hold = rows[11]["vector"] | {"stage": "held"}
+  at = 11 if write else 12
+  rows.insert(at, rows[1] | {"transport": [], "vector": hold})
+  for edge, row in enumerate(rows):
+    row["edge"] = edge
+  facts = check_n1(rows, tasks, work={1: 0}, outcome="done")
+  assert facts["holds"] == [hold | {"edge": at}]
+  hold["op_seq"] += 1
+  with pytest.raises(CaptureError, match=r"matching live request|different store"):
+    check_n1(rows, tasks, work={1: 0}, outcome="done")
+
+
 @pytest.mark.parametrize(
   "edge,field",
   [

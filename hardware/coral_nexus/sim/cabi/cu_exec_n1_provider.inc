@@ -152,6 +152,13 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
 #endif
   // Exec-mode pins: stable from construction, before the first setup beat.
   sim->top->cu_exec_session_i = 1;
+  sim->top->cu_bad_param_i = 0;
+  sim->top->cu_bad_generation_i = 0;
+  sim->top->cu_bad_direction_i = 0;
+  sim->top->cu_test_action_i = 0;
+  sim->top->cu_test_value_i = 0;
+  sim->top->cu_read_hold_i = 0;
+  sim->top->cu_write_hold_i = 0;
   cu_exec_clear_table_pins(sim->top);
   sim->top->rst_n = 1;
   sim->top->eval();
@@ -176,6 +183,29 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
 }  // namespace
 
 extern "C" {
+
+// Verification-only, one directed input experiment per fresh exec session.
+// No access to DUT state, traces, functional credits or program storage.
+int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
+                      uint32_t value, uint32_t hold_cycles) {
+  if (!sim || !kind || action >= 32) return CN_ERR_ARGS;
+  if (!sim->exec_session || !sim->exec_tables.attached() || sim->ticks || sim->drives ||
+      sim->drive_frozen) return CN_ERR_STATE;
+  auto* top = sim->top;
+  if (top->cu_bad_param_i || top->cu_bad_generation_i || top->cu_bad_direction_i ||
+      top->cu_read_hold_i || top->cu_write_hold_i) return CN_ERR_STATE;
+  if (std::strcmp(kind, "l2_offset") == 0) top->cu_bad_param_i = 1;
+  else if (std::strcmp(kind, "frame_offset") == 0) top->cu_bad_param_i = 2;
+  else if (std::strcmp(kind, "length") == 0) top->cu_bad_param_i = 4;
+  else if (std::strcmp(kind, "stale_generation") == 0) top->cu_bad_generation_i = 1;
+  else if (std::strcmp(kind, "write_readonly") == 0) top->cu_bad_direction_i = 1;
+  else if (hold_cycles && std::strcmp(kind, "hold_read") == 0) top->cu_read_hold_i = hold_cycles;
+  else if (hold_cycles && std::strcmp(kind, "hold_write") == 0) top->cu_write_hold_i = hold_cycles;
+  else return CN_ERR_ARGS;
+  top->cu_test_action_i = action;
+  top->cu_test_value_i = value;
+  return CN_OK;
+}
 
 int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
                        uint32_t out_bytes) {

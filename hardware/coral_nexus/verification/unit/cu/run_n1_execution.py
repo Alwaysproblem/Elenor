@@ -10,9 +10,6 @@ from pathlib import Path
 
 import yaml
 
-from pipeline_validator.compiled_program import parse_compiled_program
-from pipeline_validator.compiler import compile_program
-from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_ERR_ARGS, CN_ERR_STATE, CN_REC_T2G_BEAT
 from pipeline_validator.cosim.cu_capture import (
@@ -22,15 +19,11 @@ from pipeline_validator.cosim.cu_capture import (
   save_window,
   start_passive,
 )
-from pipeline_validator.cosim.cu_exec_projection import project_exec_n1
-from pipeline_validator.cosim.program_prepare import load_program_release, prepare_exec_program_release
+from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend, TickObservation
 from pipeline_validator.cosim.run import _fault_records, _residual_pending, drive_group
-from pipeline_validator.execution_ir import ExecTileGroupTask, launch_descriptors
-from pipeline_validator.loader import load_program
 from pipeline_validator.memory.byte_store import ByteStore
 from pipeline_validator.tile_group import TileGroup
-from pipeline_validator.workload_ir import parse_workload_ir
 
 
 def bf16(values):
@@ -106,30 +99,8 @@ def run(
   limits: dict[str, int] | None = None,
 ) -> bool:
   target = yaml.safe_load(config.read_bytes())
-  release = load_program_release(root / "release.yaml", root, config_path=config)
-  projections = tuple(
-    project_exec_n1(p, target=target, program_epoch=epoch) for p in release.packages.values()
-  )
-  image = release.packages[slot]
-  sealed = parse_compiled_program((root / slot / "compiled_program.json").read_text())
-  if sealed.artifact_hash != image.view["control_plane"]["artifact_hash"]:
-    raise ValueError("control program is not the Loader-verified image's companion")
-  hw = HardwareConfig().with_overrides(num_tiles=1)
-  sim = SimConfig(fidelity="full_memory", context_count=2)
-  program = compile_program(
-    parse_workload_ir(sealed.source_ir), hw, sim, binding_assumptions=release.bindings
-  )
-  entry = load_program(program, hw, sim, actual_bindings=release.bindings).compiled.entry
-  if not isinstance(entry, ExecTileGroupTask) or not isinstance(sealed.entry, ExecTileGroupTask):
-    raise ValueError("expected a standalone sealed Group program")
-  (role,) = entry.role_bindings.values()
-  (sealed_role,) = sealed.entry.role_bindings.values()
-  descs = tuple(launch_descriptors(role))
-  if (
-    descs != tuple(launch_descriptors(sealed_role))
-    or role.tile_program.layout != sealed_role.tile_program.layout
-  ):
-    raise ValueError("the oneTile target changed the sealed placement or descriptors")
+  plan = compile_cu(root, slot, config, target, epoch)
+  release, image, projections = plan.release, plan.image, plan.projections
   inputs, expected = vectors(release.scenario["name"])
   out.mkdir(parents=True, exist_ok=False)
   store = ByteStore()
@@ -151,25 +122,7 @@ def run(
       start_passive(port.abi, out, normal, identity_fields, N1_LIMITS if limits is None else limits)
     refusals = rejected_before_clock(port, projections[0].identity)
     ports = {0: port}
-    group = TileGroup(hw, context_count=2, backend_kind="rtl", byte_store=store, boundary_ports=ports)
-    cycle = 0
-    while not group.profile_controller.initialized:
-      if cycle == budget:
-        raise ValueError("oneTile profile initialization did not finish")
-      group.profile_controller.step(cycle)
-      cycle += 1
-    group.begin_launch(program, release.bindings)
-    prepared = prepare_exec_program_release(release, port=port, target=target, hbm=group.hbm)
-    identity = prepared.attach(group.program_table, 0)[slot]
-    group.admission.register_launch(
-      entry.binding_id, role_id=role.role_id, identity=identity, descriptors=descs
-    )
-    for name, data in inputs.items():
-      if len(data) != release.bindings[name].size_bytes:
-        raise ValueError(f"incorrect input extent for {name}")
-      store.seed_hbm(release.bindings[name].base_iova, data)
-    store.validate_seed_coverage()
-    group.load_task(entry, input_bindings=release.bindings)
+    group, prepared, cycle = plan.launch(port, store, inputs, budget)
     owners = {}
     admissions: dict[tuple[int, int], dict] = {}
     trigger_edge = None

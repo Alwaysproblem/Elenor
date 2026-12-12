@@ -79,6 +79,11 @@ module coral_tile_scalar_top
   input  logic [63:0]  setup_entry_pc_i64,
 `ifdef CN_CU_EXEC_N1
   input logic cu_exec_session_i,cu_table_valid_i,cu_table_slot_i,
+  // Testbench stimulus is independent of passive P1 capture. Zero is transparent.
+  input logic [2:0] cu_bad_param_i,
+  input logic cu_bad_generation_i,cu_bad_direction_i,
+  input logic [4:0] cu_test_action_i,
+  input logic [31:0] cu_test_value_i,cu_read_hold_i,cu_write_hold_i,
   input logic [9:0] cu_table_index_i,cu_table_count_i,
   input logic [63:0] cu_table_word_i64,
   output logic cu_table_ready_o,
@@ -1886,6 +1891,27 @@ module coral_tile_scalar_top
   assign ep_launch_pending = core_pending_launch | mv_work_pending;
 `endif
 
+`ifdef CN_CU_EXEC_N1
+  // Backpressure the return of an old read, or the FIRST acceptance of
+  // a store. Once accepted, every store compound drains without a gate.
+  logic [CONTEXT_COUNT-1:0] cu_bridge_ready,cu_bridge_valid;
+  logic [31:0] cu_read_age,cu_write_age;
+  // Target the old vector operation by its dynamic program sequence, not
+  // by cycle or by assuming how long the earlier MAC stream takes.
+  wire cu_hold_target=cu_vheld && u_vec_bridge.cur_owner.owner_op_seq==cu_test_value_i;
+  wire cu_wait_read=cu_hold_target && !cu_vwrite && |vec_rsp_valid;
+  wire cu_wait_write=cu_hold_target && cu_vwrite;
+  wire cu_hold_rsp=cu_wait_read && cu_read_age<cu_read_hold_i;
+  wire cu_hold_req=cu_wait_write && cu_write_age<cu_write_hold_i;
+  always_ff @(posedge clk) begin
+    if(!rst_n || !cu_wait_write) cu_write_age<=0;
+    else if(cu_hold_req) cu_write_age<=cu_write_age+1;
+    if(!rst_n || !cu_hold_rsp) cu_read_age<=0;
+    else cu_read_age<=cu_read_age+1;
+  end
+  assign vec_valid=cu_hold_req ? '0 : cu_bridge_valid;
+  assign vec_rsp_ready=cu_hold_rsp ? '0 : cu_bridge_ready;
+`endif
   vec_dbus_bridge #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_vec_bridge (
     .clk(clk), .rst_n(rst_n),
     .vdbus_valid_i(vdbus_valid), .vdbus_ready_o(vdbus_ready),
@@ -1893,8 +1919,13 @@ module coral_tile_scalar_top
     .vdbus_addr_i(vdbus_addr), .vdbus_size_i(vdbus_size),
     .vdbus_wdata_i(vdbus_wdata), .vdbus_wmask_i(vdbus_wmask),
     .vdbus_owner_i(vdbus_owner), .vdbus_rdata_o(vdbus_rdata),
+`ifdef CN_CU_EXEC_N1
+    .vec_valid_o(cu_bridge_valid), .vec_ready_i(cu_hold_req ? '0 : vec_ready), .vec_req_o(vec_req),
+    .vec_rsp_valid_i(cu_hold_rsp ? '0 : vec_rsp_valid), .vec_rsp_ready_o(cu_bridge_ready),
+`else
     .vec_valid_o(vec_valid), .vec_ready_i(vec_ready), .vec_req_o(vec_req),
     .vec_rsp_valid_i(vec_rsp_valid), .vec_rsp_ready_o(vec_rsp_ready),
+`endif
     .vec_rsp_i(vec_rsp),
 `ifdef CN_CU_EXEC_N1
     .cu_held_valid_o(cu_vheld),.cu_held_write_o(cu_vwrite),.cu_held_ctx_o(cu_vctx),

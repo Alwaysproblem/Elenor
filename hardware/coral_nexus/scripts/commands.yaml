@@ -193,6 +193,9 @@ commands:
           - pipeline_validator/tests/test_w5_package.py
           - pipeline_validator/tests/test_cu_progress.py
           - pipeline_validator/tests/test_cu_package_build.py
+          - pipeline_validator/tests/test_cu_onetile_run.py
+          - pipeline_validator/tests/test_cu_execution_check.py
+          - pipeline_validator/tests/test_cu_scenarios.py
           - hardware/coral_nexus/verification/unit/w5/test_scalar_kernel.py
           - hardware/coral_nexus/verification/unit/w5/test_scalar_decode.py
           - pipeline_validator/tests/test_w5_scalar_package.py

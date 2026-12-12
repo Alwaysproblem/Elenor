@@ -1,0 +1,36 @@
+schema: cn_cu_onetile/v1
+case: cu_fuse_matmul_relu
+target: cu_c2_n1
+package_root: out/coral_nexus/T005/packages
+oracle_scenario: hardware/coral_nexus/verification/scenarios/cu_oracle.yaml
+modes: [ctx0]
+max_cycles: 50000
+carrier: static_index
+bindings:
+  - {
+      binding: A,
+      frame_view: "l1:0",
+      direction: l2_to_frame,
+      l2_offset: 0,
+      frame_offset: 0,
+      byte_length: 1024,
+    }
+  - {
+      binding: B,
+      frame_view: "l1:1",
+      direction: l2_to_frame,
+      l2_offset: 0,
+      frame_offset: 1024,
+      byte_length: 1024,
+    }
+  - {
+      binding: Y,
+      frame_view: "l1:2",
+      direction: frame_to_l2,
+      l2_offset: 0,
+      frame_offset: 2048,
+      byte_length: 512,
+    }
+inject:
+  - { mode: ctx0, kind: delay_read, binding: B, edges: 17 }
+  - { mode: ctx0, kind: delay_write, binding: Y, edges: 23 }

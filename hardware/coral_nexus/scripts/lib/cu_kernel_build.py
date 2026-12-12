@@ -157,11 +157,13 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         for r in csrs
         if r["name"].startswith("nexus.cu.")
       )
+      source_text = source.read_text()
+      includes = [LIB / "vme_zvt.inc", LIB / "c049_rvv.inc"]
+      includes.extend(p for p in directory.glob("*.inc") if f'"{p.name}"' in source_text)
       inputs = [
         source,
         mlir,
-        LIB / "vme_zvt.inc",
-        LIB / "c049_rvv.inc",
+        *includes,
         *(directory / f"slot_{s['name'].lower()}.ld" for s in slots),
         H / "protocol/generated/cn_messages.h",
       ]
@@ -185,8 +187,8 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         shutil.copyfile(directory / f"slot_{label.lower()}.ld", work / "slot.ld")
         scalar._cut_csrs(work)
         (work / "cu_csrs.inc").write_text(csr_text)
-        for inc in ("vme_zvt.inc", "c049_rvv.inc"):
-          shutil.copyfile(LIB / inc, work / inc)
+        for inc in includes:
+          shutil.copyfile(inc, work / inc.name)
         elf, text = rvv.link_slot_text(source, work, slot, authored["kernel_id"], tool)
         rep = audit_cu_progress(text, entry_offset=0, policy=policy, frame_envelope=frame)
         reports[label] = rep
