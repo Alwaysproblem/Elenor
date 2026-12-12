@@ -189,6 +189,8 @@ def declared_ranges_for(family: str, n: int, out_offset: int) -> list[tuple[int,
     return [(out_offset + row * t, row) for t in range(8)]
   if family == "scan":
     return [(out_offset + row * t, row) for t in range(16)]
+  if family == "add" and n > 8:
+    return [(out_offset + offset, min(16, row - offset)) for offset in range(0, row, 16)]
   return [(out_offset, row)]
 
 

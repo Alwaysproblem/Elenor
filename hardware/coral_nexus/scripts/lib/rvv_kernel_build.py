@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import sys
 from collections.abc import Mapping
@@ -67,14 +68,94 @@ def _sha(data: bytes) -> str:
 # ---------------------------------------------------------------------------------------------------
 # authored rules: presence first, each refusal names its input
 # ---------------------------------------------------------------------------------------------------
+def _sealed_numeric_profile_id() -> str:
+  return str(binding_ir.contract()["package"]["numeric_profile"]["must_equal_id"])
+
+
+def _is_standalone_rvv(manifest: Mapping[str, Any]) -> bool:
+  return "entry_class" in manifest
+
+
+def _standalone_row(
+  binding: dict[str, Any], col_rows: list[dict[str, Any]], *, collection: Path | None
+) -> dict[str, Any]:
+  """Resolve a standalone non-collection rvv_frame binding against the sealed registry."""
+  if collection is not None:
+    raise MeasureError("IDENTITY_MISMATCH", "standalone rvv_frame bindings cannot resolve in a collection")
+  manifest = binding["manifest_kernel"]
+  if manifest.get("entry_class") != "rvv_frame":
+    raise MeasureError(
+      "REGISTRATION_MISMATCH", f"entry_class={manifest.get('entry_class')!r} != 'rvv_frame'"
+    )
+  kernel = binding.get("kernel", "")
+  if not isinstance(kernel, str) or not re.fullmatch(r"[A-Za-z_]\w*", kernel, re.ASCII):
+    raise MeasureError("IDENTITY_MISMATCH", f"invalid standalone kernel name {kernel!r}")
+  if any(row["kernel"] == kernel for row in col_rows):
+    raise MeasureError("IDENTITY_MISMATCH", f"{kernel!r} belongs to cs1_reference.yaml, not standalone")
+  kernel_id = manifest.get("kernel_id", "")
+  registration = binding_ir.kernel_registration(kernel_id)
+  if registration is None:
+    raise MeasureError("UNREGISTERED_KERNEL", f"{kernel_id!r} is not in the sealed contract")
+  if registration.get("launch_rule") != "rvv_frame" or registration.get("class") != "rvv":
+    raise MeasureError("REGISTRATION_MISMATCH", "the registration is not an rvv_frame entry")
+  if manifest.get("kernel_version") != registration.get("version"):
+    raise MeasureError("KERNEL_VERSION_MISMATCH", f"{manifest.get('kernel_version')!r}")
+  if "equation" in manifest:
+    raise MeasureError(
+      "EQUATION_MISMATCH",
+      "standalone rvv_frame binding must not carry equation; it is derived from the sealed registry",
+    )
+  if "numeric_profile" in manifest:
+    raise MeasureError(
+      "NUMERIC_PROFILE_MISMATCH",
+      "standalone rvv_frame binding must not carry numeric_profile; it is derived from the sealed registry",
+    )
+  if binding.get("numeric_profile_id") != _sealed_numeric_profile_id():
+    raise MeasureError("NUMERIC_PROFILE_MISMATCH", str(binding.get("numeric_profile_id")))
+  source_node = manifest.get("source_node")
+  if not isinstance(source_node, str) or not source_node.strip():
+    raise MeasureError("MISSING_FIELD", "$.manifest_kernel.source_node")
+  ref_doc = yaml.safe_load((H / "kernels/bindings/cs1_reference.yaml").read_text())
+  if source_node in (ref_doc.get("source_node_map") or {}):
+    raise MeasureError(
+      "IDENTITY_MISMATCH", f"standalone source_node {source_node!r} collides with cs1_reference.yaml"
+    )
+  ref_rows = [row for row in col_rows if row["kernel_id"] == kernel_id]
+  if len(ref_rows) != 1:
+    raise MeasureError(
+      "NOT_IN_COLLECTION", f"{kernel_id!r} has {len(ref_rows)} rvv_frame row(s) in cs1_reference.yaml"
+    )
+  ref_row = ref_rows[0]
+  source_path = ref_row["library_dir"] / f"{kernel}.S"
+  if not source_path.is_file():
+    raise MeasureError("NO_SOURCE", f"standalone source {source_path} is absent")
+  return {
+    "kernel": kernel,
+    "binding": f"{kernel}.yaml",
+    "source": f"{ref_row['library']}/{kernel}.S",
+    "library": ref_row["library"],
+    "kernel_id": kernel_id,
+    "family": registration["family"],
+    "variant": ref_row["variant"],
+    "mode_table": registration["mode_table"],
+    "source_path": source_path,
+    "library_dir": ref_row["library_dir"],
+    "registration": registration,
+    "standalone": True,
+  }
+
+
 def row_for(binding: dict[str, Any], collection: Path | None = None) -> dict[str, Any]:
   """The collection row of this binding's kernel id, from the rvv_frame rows of the collection."""
-  kernel_id = binding["manifest_kernel"].get("kernel_id", "")
+  manifest = binding["manifest_kernel"]
   col_rows = (
     vme.collection_rows(launch_rule="rvv_frame")
     if collection is None
     else vme.collection_rows(collection, launch_rule="rvv_frame")
   )
+  if _is_standalone_rvv(manifest):
+    return _standalone_row(binding, col_rows, collection=collection)
+  kernel_id = manifest.get("kernel_id", "")
   rows = [row for row in col_rows if row["kernel_id"] == kernel_id]
   if len(rows) != 1:
     raise MeasureError(
@@ -109,10 +190,16 @@ def verify_manifest(binding: dict[str, Any], config: dict[str, Any]) -> dict[str
       raise MeasureError("TARGET_MISMATCH", f"target.{key} must stay {want} (BF16 in / FP32 / BF16 out)")
   if binding["target"].get("rvv_vlen") != 128:
     raise MeasureError("TARGET_MISMATCH", "rvv_vlen must stay 128")
-  if binding.get("numeric_profile_id") != "w3_bf16_fp32_rod_v1":
+  sealed_profile = _sealed_numeric_profile_id()
+  if binding.get("numeric_profile_id") != sealed_profile:
     raise MeasureError("NUMERIC_PROFILE_MISMATCH", str(binding.get("numeric_profile_id")))
 
   manifest = binding["manifest_kernel"]
+  standalone = _is_standalone_rvv(manifest)
+  if standalone and manifest.get("entry_class") != "rvv_frame":
+    raise MeasureError(
+      "REGISTRATION_MISMATCH", f"entry_class={manifest.get('entry_class')!r} != 'rvv_frame'"
+    )
   registration = binding_ir.kernel_registration(manifest.get("kernel_id", ""))
   if registration is None:
     raise MeasureError(
@@ -136,10 +223,23 @@ def verify_manifest(binding: dict[str, Any], config: dict[str, Any]) -> dict[str
     raise MeasureError("MISSING_VIEWS", "$.manifest_kernel.ins")
   if not isinstance(manifest["outs"], list) or not manifest["outs"]:
     raise MeasureError("MISSING_VIEWS", "$.manifest_kernel.outs")
-  for key in ("equation", "launch_descriptors", "scratch", "clobber", "helpers"):
+  if standalone:
+    if "equation" in manifest:
+      raise MeasureError(
+        "EQUATION_MISMATCH",
+        "standalone rvv_frame binding must not carry equation; it is derived from the sealed registry",
+      )
+    if "numeric_profile" in manifest:
+      raise MeasureError(
+        "NUMERIC_PROFILE_MISMATCH",
+        "standalone rvv_frame binding must not carry numeric_profile (derived from sealed registry)",
+      )
+    required_manifest_keys: tuple[str, ...] = ("launch_descriptors", "scratch", "clobber", "helpers")
+  else:
+    required_manifest_keys = ("equation", "launch_descriptors", "scratch", "clobber", "helpers")
+  for key in required_manifest_keys:
     if key not in manifest:
       raise MeasureError("MISSING_FIELD", f"$.manifest_kernel.{key}")
-
   rspec = binding_ir.contract()["binding_manifest"]["rvv"]
   family = registration["family"]
   if family not in rspec["signatures"]:
@@ -244,11 +344,10 @@ def verify_manifest(binding: dict[str, Any], config: dict[str, Any]) -> dict[str
   # helpers: exactly the four scalar helpers, covering the table in the kernel emission order.
   _check_helpers(manifest, descriptors)
 
-  # equation: presence was checked above; now the canonical family string (byte for byte).
+  # equation: derived from the sealed registry for standalone rvv_frame; byte-checked for collection.
   canonical = binding_ir.canonical_equations()[family]
-  if manifest["equation"] != canonical:
+  if not standalone and manifest["equation"] != canonical:
     raise MeasureError("EQUATION_MISMATCH", f"$.manifest_kernel.equation != the canonical {family} string")
-  # table_source: rope only, self-consistent, covering exactly the b view.
   _check_table_source(binding, manifest, family, rspec, views)
   # approximation & reduction_bounds: C050 softmax/softmax_online/norm contracts.
   _check_approximation(manifest, family, rspec)
@@ -924,6 +1023,10 @@ def publish(
   freeze = measured["freeze"]
   commitment = freeze_digest(freeze)
   manifest = binding["manifest_kernel"]
+  standalone = _is_standalone_rvv(manifest)
+  sealed_profile = _sealed_numeric_profile_id()
+  family = str(control["family"])
+  sealed_equation = binding_ir.canonical_equations()[family]
   provenance = measured["provenance"]
   compiled_text = serialize_compiled_program(control["program"])
   reports: dict[str, dict[str, Any]] = {}
@@ -931,8 +1034,10 @@ def publish(
   for slot in vme.slot_table(config):
     image = measured["images"][slot["name"]]
     body = image["body"]
+    entry_base = {k: v for k, v in manifest.items() if k != "entry_class"} if standalone else manifest
     entry = {
-      **manifest,
+      **entry_base,
+      **({"equation": sealed_equation, "numeric_profile": sealed_profile} if standalone else {}),
       "ins": [{k: v for k, v in view.items() if k != "external"} for view in manifest["ins"]],
       "outs": [{k: v for k, v in view.items() if k != "external"} for view in manifest["outs"]],
       "linked_slot": {
@@ -973,7 +1078,7 @@ def publish(
         "bound_source": resource["bound_source"],
       },
       "target_fingerprint": binding["target"],
-      "numeric_profile_id": binding["numeric_profile_id"],
+      "numeric_profile_id": sealed_profile if standalone else binding["numeric_profile_id"],
       "patch_mask": [],
     }
     try:

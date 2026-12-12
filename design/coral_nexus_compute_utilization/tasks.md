@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：11/14。** T001–T010、T014 已通过；T012 A 段已交付单 Tile 拍级观测。C2 的 N=1/2/3/4 均已实跑，其中 N=4 为双 Context `2+2`。均非多 Tile 或性能签收。
+**当前签收：11/14。** T001–T010、T014 已通过；T012 A 段已交付单 Tile 拍级观测；T011 的 Phase A 已归档为负载受限的负面结果，D 变体等 W7 的新 perf 合同。C2 的 N=1/2/3/4 均已实跑，其中 N=4 为双 Context `2+2`。均非多 Tile 或性能签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -39,6 +39,9 @@
 独立出口：纯向量和融合场景都产生真实数据与有效元素计数；错实例、错拍、只出 retire、缺 overflow 边界或错 oracle 的证据不能获签。
 
 - [ ] T011 [P] [US3] 通过 `hardware/coral_nexus/patches/w3/` 提升 RVV 算术实际服务率，联动 dispatch/VRF/ROB，在不同 owner 下保护 mask、配置和 flags。[开发指南](guides/T011.md)
+
+  **Phase A 已记录，D 变体未实施。** 原版 RVV 上新增只读 FALU 服务流 `cn_probe_rvv_service/v1` 和微基准 `rvv_fadd_stream`。两台 unit 的 ready 向量全程为 `15/15`，队头等待、RS 背压和返回阻塞均为 0：负载受限，是负面结果，D1 没有可修的结构损失，D2、D3 无法判定。隔离计算上限需要登记更长的独立算术流和新的 oracle 方程串；连同 `cu_c2_n3_rvv` 身份、阈值与候选测量，都以 W7 的新 perf 合同为前置。[Phase A 收据](../../out/coral_nexus/T011/phase-a-FiV8Ol/phase-a-receipt.json)
+
 - [ ] T012 [P] [US3] 在 `hardware/coral_nexus/verification/checkers/`、`hardware/coral_nexus/sim/cabi/` 实现新证据流及离线 grader，落实 [data-model.md](data-model.md) 的 `EdgeRecord.edge`、`EdgeRecord.kind` 与跨实例/错拍拒绝。[开发指南](guides/T012.md)
 
   **A 段通过，B 段未签收。** [N1 采样回执](../../out/coral_nexus/T012/passive-1HI7gX/receipt.json)：正常与观测模式的仿射、融合、在途取消三组窗口一致，W7 439 项通过，六项变异检出。供 T005 读取真实服务拍和有效计算拍；不代签 AT-05 或 L/M/D。

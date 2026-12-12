@@ -124,6 +124,7 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_cu_n1_check.py
           - hardware/coral_nexus/verification/checkers/test_cu_multi_check.py
           - hardware/coral_nexus/verification/checkers/test_cu_terminals_check.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_service_check.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py

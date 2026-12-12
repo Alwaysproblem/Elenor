@@ -468,6 +468,14 @@ struct Cn041ProbeState {
   bool t11 = false;
   bool banked_register = false;
 };
+
+struct CnRvvServiceProbeState {
+  FILE* file = nullptr;
+  bool err = false;
+  uint64_t records = 0;
+  uint32_t dp_lanes = 0;
+  uint32_t rs_lanes = 0;
+};
 #endif
 
 // Defined at global scope to match `struct CnSim` forward declaration in
@@ -564,6 +572,7 @@ struct CnSim {
   uint64_t staged_after_p3 = 0;
 #if defined(CN041_PROBE)
   Cn041ProbeState probe{};
+  CnRvvServiceProbeState rvv_service{};
 #endif
 };
 
@@ -645,7 +654,13 @@ uint32_t serialized_collect_bytes(const CnSim* sim) {
 #if defined(CN041_PROBE)
 // The probe implementation shares this translation unit's anonymous
 // namespace by textual inclusion; it reads only real observed model state.
+namespace {
+bool cn_rvv_service_open(CnSim* sim, const char* dir);
+void cn_rvv_service_write_header(CnSim* sim);
+void cn_rvv_service_close(CnSim* sim);
+}  // namespace
 #include "cn041_probe.inc"
+#include "cn_rvv_service_probe.inc"
 #endif
 #if defined(CN_CU_EXEC_N1)
 // Host entry points shared by the execution variants.
@@ -1262,6 +1277,7 @@ int bp_tick(struct CnSim* sim) {
   // this exact P1 pre-edge point (the same instant the ABI samples the
   // retire lanes). Never advances the clock, never writes DUT state.
   cn041_probe_tick(sim);
+  cn_rvv_service_tick(sim);
 #endif
 #if defined(CN_CU_EXEC_N1)
   cu_capture_tick(sim);

@@ -3416,6 +3416,7 @@ module coral_tile_scalar_top
   // C048: the CN_VME_NATIVE C ABI enables the C041 probe too; the same taps exist
   // on the VME top, so the probe include is not scalar-excluded.
   `include "c041_probe_inc.svh"
+  `include "rvv_service_probe_inc.svh"
 `ifdef CN_CU_EXEC_N1
   `include "cu_probe_inc.svh"
 `endif

@@ -309,6 +309,10 @@ entries:
     dst: nexus/top/c041_probe_inc.svh
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/rvv_service_probe_inc.svh
+    dst: nexus/top/rvv_service_probe_inc.svh
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/gen_core_store_tap.py
     dst: nexus/top/gen_core_store_tap.py
     mode: add
@@ -355,6 +359,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cn041_probe.inc
     dst: sim/cabi/cn041_probe.inc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_rvv_service_probe.inc
+    dst: sim/cabi/cn_rvv_service_probe.inc
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/BUILD.bazel

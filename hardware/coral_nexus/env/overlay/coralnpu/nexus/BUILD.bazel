@@ -102,6 +102,7 @@ _NEXUS_RTL_MODULES = [
 _NEXUS_RTL_HDRS = [
     "protocol/cn_offsets.svh",
     "top/c041_probe_inc.svh",
+    "top/rvv_service_probe_inc.svh",
 ]
 
 # Shared RTL of the integration without the variant-selected pieces.

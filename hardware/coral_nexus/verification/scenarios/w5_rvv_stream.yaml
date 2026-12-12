@@ -1,0 +1,104 @@
+# T011 Phase A RVV pure arithmetic stream contract (add_stream: N=384, 6 batches x 64 elems).
+# ORACLE-PRODUCED EXPECTATIONS, NOT RUN EVIDENCE: every input block, expected output byte
+# and flags delta below is re-derived from the sealed add equation by the independent C047
+# integer oracle (hardware/.../oracle/rvv_kernel_scenarios.py, pure integer/Fraction math).
+# Binding windows are the EXACT logical extents; package_root is not a pin.
+schema: cn_w5_rvv_kernel_smoke/v1
+name: w5_rvv_stream
+oracle:
+  module: hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py
+  entry: oracle_main w5rvv
+  numeric_profile: w3_bf16_fp32_rod_v1
+  generator: cn_w5_rvv_input/v1
+package_root: out/coral_nexus/T011/packages
+expected_blob:
+  add_stream:
+    schema: cn_w5_rvv_expected/v1
+    output_bf16_hex: 0000803f20c3b03bcabb30ba46c30041d143f8c2c14327c34cba6b4322c3ad3b08c3c63b0442ef3b13c328c3cd434943bac320435e43b6bbaebb6cc37d4361c349c392bbe04354ba3ec360415143c243a6bbd63b00b980b7d8bb6fc3a03a284319434943a2bab4c31a4338c364c35ac3c04388395c43b0415ac357c32cc34843283ae8392b436cc39eba5ac349436041384366c32bc368c31443284310b90ec3e44369437a43883958ba9abb55c380c0b8bb88c23cba784398394cc301c357c3c63a59437d436e43e0b845c3acbb8839c4bb37431a436f432ac30543debb32c3b6bb42c348c320c264c3f0b95d439e3b54c36ac35b433ec3000011c3de3a28c3794300ba18c351c386ba45c33ec344c3f8c1ca3b97bb3243aabac2c32c42b2bb1bc3194352430ac3643ac0bbdc4318435a43a3bb5d43b8b905432b436b435243f5c3a03980c103c3debbdc436a43b843cc3b4a4398ba883a05c3f8c37f43aa3b6fc3803ad0436f4348c2bc43e040bfc306430f435c422543884186bab8436f4300b80e43b8ba6ec30f43f8392b432a4300006343d8c33643cdc3684318ba34430c43dfc34ec3274341432243e23a3cba7bc349c32bc3b8414d437543164398bae0b978c323c30cba19c366c32743364324c3564360c3aac370c3da3b29c338427cc244c36c43184215436039be431ac37cc3414333c390396d437a43543a4243a03b25c3ac3b2d43224360434843d6bb0ec35b4322c38a4301c35c43ec42abbb04431fc36c3a7dc3094354c3103a8aba1ac31c421dc34343c0b80ac3d43b30c1d03b183a71430443af3bc03b824270c2784240c107c39ac3aa43ed3b4bc3ee3b40c01e43eb3bb43a7d4325c31cc334427643a24368c2a843e13b38c31cc35443364348c3ca4374c305431ac33dc3f43b6dc35f434cba19c3e040664304c2b042e04113c32243b03bf1bb5dc31d4378c351437dc3b23b26c3003859c34f432a436ac37cc3c94300410c432543ab430543d2c3d63bf0c310437d438c3a7943ba3b96423843b243a0b83bc354c363c3843a4443acba264320c20bc3024321c378ba
+    rvv_flags_delta: 1
+cases:
+  - name: add_stream
+    family: add
+    variant: stream
+    kernel: K-RVV-ADD
+    launch:
+      slot: A
+    package_dir: rvv_fadd_stream
+    equation: Y[i] = narrow_rne(X[i] + B[i])
+    n: 384
+    blocking:
+      frm: 0
+      vl: 384
+      fold: ascending_left
+    bindings:
+      X:
+        base_iova: 1048576
+        window_bytes: 768
+        permissions: r
+      B:
+        base_iova: 1179648
+        window_bytes: 768
+        permissions: r
+      Y:
+        base_iova: 2097152
+        window_bytes: 768
+        permissions: w
+    frame:
+      in0_offset: 0
+      in1_offset: 1024
+      out_offset: 2048
+      scratch_offset: 3072
+      scratch_bytes: 3072
+    input:
+      blocks:
+        - binding: X
+          generator: cn_w5_rvv_input/v1
+          count: 384
+          logical_shape:
+            - 384
+          storage: row_major
+          bytes: 768
+          sha256: b7dbeac5aa19bae0dda7d1767251d702707f2fc18b2d9ea20c5dd2333d6e7f9d
+          seed: 3226013697
+          pinned:
+            - index: 0
+              bits: 3f80
+              why: exact +0 cancellation
+            - index: 1
+              bits: 3f7f
+              why: RNE midpoint tie
+        - binding: B
+          generator: cn_w5_rvv_input/v1
+          count: 384
+          logical_shape:
+            - 384
+          storage: row_major
+          bytes: 768
+          sha256: dfa6f96f948d5ddffed1765a14a92dcb55c7ac3ca30c07e4aa4b23d69cf6884b
+          seed: 3226013698
+          pinned:
+            - index: 0
+              bits: bf80
+              why: exact +0 cancellation
+            - index: 1
+              bits: 3bc0
+              why: RNE midpoint tie
+    expect:
+      outcome: pass
+      output:
+        binding: Y
+        bytes: 768
+        sha256: aa9ce2050c1672da3bcf3388187d52c3638ed5f1857d5edc58d97fe094b56011
+      rvv_flags_delta:
+        dz: 0
+        nv: 0
+        nx: 1
+        of: 0
+        uf: 0
+      witness:
+        vfadd.vv: 48
+        vfncvtbf16.f.f.w: 48
+        vle32.v: 96
+        vse16.v: 48
+budget:
+  max_cycles: 4000000

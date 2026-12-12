@@ -766,6 +766,11 @@ bool cn041_probe_open(CnSim* sim) {
 #endif
     return false;
   }
+  // The RVV service stream is a diagnostic sidecar: its own trailer reports a
+  // failure, and it never disables the C041 sidecars.
+  if (!cn_rvv_service_open(sim, dir)) {
+    std::fprintf(stderr, "cn041 probe: rvv_service.jsonl not captured\n");
+  }
   auto* rp = sim->top->rootp;
   char hdr[256];
   std::snprintf(hdr, sizeof(hdr),
@@ -790,9 +795,11 @@ bool cn041_probe_open(CnSim* sim) {
       (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_context_count);
   cn041_write(sim->probe.vme_region, sim->probe.vme_region_err,
               sim->probe.vme_region_records, hdr);
+  cn_rvv_service_write_header(sim);
   sim->probe.active = !sim->probe.life_err && !sim->probe.arch_err &&
                       !sim->probe.issue_err && !sim->probe.vme_region_err;
 #else
+  cn_rvv_service_write_header(sim);
   sim->probe.active = !sim->probe.life_err && !sim->probe.arch_err && !sim->probe.issue_err;
 #endif
   if (!sim->probe.active) {
@@ -809,7 +816,7 @@ bool cn041_probe_open(CnSim* sim) {
 void cn041_probe_close(CnSim* sim) {
   if (!sim->probe.active &&
       sim->probe.life == nullptr && sim->probe.arch == nullptr &&
-      sim->probe.issue == nullptr) {
+      sim->probe.issue == nullptr && sim->rvv_service.file == nullptr) {
     return;
   }
   auto finish = [&](FILE* f, bool err, uint64_t count, bool active) {
@@ -832,6 +839,7 @@ void cn041_probe_close(CnSim* sim) {
          sim->probe.vme_region_records, sim->probe.active);
   sim->probe.vme_region = nullptr;
 #endif
+  cn_rvv_service_close(sim);
   sim->probe.life = nullptr;
   sim->probe.arch = nullptr;
   sim->probe.issue = nullptr;

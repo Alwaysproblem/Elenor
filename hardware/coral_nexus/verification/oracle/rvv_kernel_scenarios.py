@@ -63,9 +63,13 @@ TABLE_GENERATOR = "cn_w5_rope_table/v1"
 NUMERIC_PROFILE = "w3_bf16_fp32_rod_v1"
 SCENARIO_NAME = "w5_rvv_smoke"
 DEFAULT_PACKAGE_ROOT = "out/coral_nexus/C049/packages"
+STREAM_SCENARIO_NAME = "w5_rvv_stream"
+STREAM_DEFAULT_PACKAGE_ROOT = "out/coral_nexus/T011/packages"
 
 N_FULL = 8
 N_TAIL = 5
+N_STREAM = 384
+STREAM_SCRATCH_BYTES = 3072
 RVV_FFLAGS_MASK = FLAG_NV | FLAG_DZ | FLAG_OF | FLAG_UF | FLAG_NX
 # Per-family scratch reservation measured from the actual sealed ELFs (Main, C049): the
 # kernel staging/column maps use these frames, same bound for full and tail.
@@ -91,7 +95,15 @@ PACKAGE_STEM: dict[str, str] = {
 
 
 def package_dir_for(family: str, variant: str) -> str:
+  if family == "add" and variant == "stream":
+    return "rvv_fadd_stream"
   return PACKAGE_STEM[family] + ("" if variant == "full" else "_tail")
+
+
+def scratch_bytes_for(family: str, variant: str = "full") -> int:
+  if family == "add" and variant == "stream":
+    return STREAM_SCRATCH_BYTES
+  return SCRATCH_BYTES[family]
 
 
 FAMILIES = ("add", "relu", "pow", "reduce_sum", "rope", "packing")
@@ -128,7 +140,10 @@ WITNESS: dict[str, dict[str, int]] = {
 }
 
 
-def witness_for(family: str, n: int) -> dict[str, int]:
+def witness_for(family: str, n: int, *, variant: str = "full") -> dict[str, int]:
+  if family == "add" and variant == "stream":
+    vecs = n // 8
+    return {"vfadd.vv": vecs, "vfncvtbf16.f.f.w": vecs, "vle32.v": 2 * vecs, "vse16.v": vecs}
   table = dict(WITNESS[family])
   if family == "reduce_sum":
     # one vfadd.vv step per ascending element, one vle32.v of the next element per step, plus
@@ -503,8 +518,35 @@ CASE_TABLE: tuple[dict[str, Any], ...] = (
   },
 )
 
+STREAM_CASE_TABLE: tuple[dict[str, Any], ...] = (
+  {
+    "name": "add_stream",
+    "family": "add",
+    "variant": "stream",
+    "kernel": "K-RVV-ADD",
+    "inputs": (
+      InputSpec(
+        "X",
+        0xC049_1001,
+        N_STREAM,
+        _pinned({0: 0x3F80, 1: 0x3F7F}),
+        ((0, "exact +0 cancellation"), (1, "RNE midpoint tie")),
+      ),
+      InputSpec(
+        "B",
+        0xC049_1002,
+        N_STREAM,
+        _pinned({0: 0xBF80, 1: 0x3BC0}),
+        ((0, "exact +0 cancellation"), (1, "RNE midpoint tie")),
+      ),
+    ),
+  },
+)
+
 
 def family_n(family: str, variant: str) -> int:
+  if family == "add" and variant == "stream":
+    return N_STREAM
   return N_FULL if variant == "full" else N_TAIL
 
 
@@ -803,14 +845,14 @@ def build_case_document(replay: CaseReplay) -> dict[str, Any]:
       "in1_offset": FRAME_IN1 if plan_family in ("add", "rope") else None,
       "out_offset": out_offset,
       "scratch_offset": out_offset + 1024,
-      "scratch_bytes": SCRATCH_BYTES[plan_family],
+      "scratch_bytes": scratch_bytes_for(plan_family, replay.variant),
     },
     "input": {"blocks": inputs},
     "expect": {
       "outcome": "pass",
       "output": {"binding": "Y", "bytes": len(out_bytes), "sha256": replay.output_sha256},
       "rvv_flags_delta": dict(sorted(replay.rvv_flags_breakdown.items())),
-      "witness": dict(sorted(witness_for(plan_family, n).items())),
+      "witness": dict(sorted(witness_for(plan_family, n, variant=replay.variant).items())),
     },
   }
 
@@ -837,6 +879,34 @@ def build_scenario_document() -> dict[str, Any]:
       "generator": INPUT_GENERATOR,
     },
     "package_root": DEFAULT_PACKAGE_ROOT,
+    "expected_blob": expected,
+    "cases": cases,
+    "budget": {"max_cycles": 4000000},
+  }
+
+
+def build_stream_scenario_document() -> dict[str, Any]:
+  """Generate the T011 Phase A RVV stream scenario from STREAM_CASE_TABLE using the sealed add equation."""
+  cases = []
+  expected = {}
+  for case in STREAM_CASE_TABLE:
+    replay = replay_case(case)
+    cases.append(build_case_document(replay))
+    expected[replay.name] = {
+      "schema": EXPECTED_SCHEMA,
+      "output_bf16_hex": replay.output_bytes.hex(),
+      "rvv_flags_delta": replay.rvv_flags_delta,
+    }
+  return {
+    "schema": SCENARIO_SCHEMA,
+    "name": STREAM_SCENARIO_NAME,
+    "oracle": {
+      "module": "hardware/coral_nexus/verification/oracle/rvv_kernel_scenarios.py",
+      "entry": "oracle_main w5rvv",
+      "numeric_profile": NUMERIC_PROFILE,
+      "generator": INPUT_GENERATOR,
+    },
+    "package_root": STREAM_DEFAULT_PACKAGE_ROOT,
     "expected_blob": expected,
     "cases": cases,
     "budget": {"max_cycles": 4000000},
@@ -888,10 +958,15 @@ def plan_from_case(case: Mapping[str, Any]) -> dict[str, Any]:
   if family not in FAMILIES:
     raise ScenarioError("UNKNOWN_FAMILY", repr(family))
   variant = case.get("variant")
-  if variant not in ("full", "tail"):
+  if variant == "stream":
+    if family != "add":
+      raise ScenarioError("BAD_VARIANT", repr(variant))
+    want = "add_stream"
+  elif variant in ("full", "tail"):
+    want = family if variant == "full" else f"{family}_tail"
+  else:
     raise ScenarioError("BAD_VARIANT", repr(variant))
   name = case.get("name")
-  want = family if variant == "full" else f"{family}_tail"
   if name != want:
     raise ScenarioError("BAD_CASE_NAME", f"{name!r} must be {want!r}")
   n = case.get("n")
@@ -929,8 +1004,10 @@ def validate_scenario(document: Any) -> list[dict[str, Any]]:
     raise ScenarioError("UNKNOWN_FIELD", f"${sorted(unknown)}")
   if document.get("schema") != SCENARIO_SCHEMA:
     raise ScenarioError("BAD_SCHEMA", repr(document.get("schema")))
-  if document.get("name") != SCENARIO_NAME:
-    raise ScenarioError("BAD_NAME", repr(document.get("name")))
+  doc_name = document.get("name")
+  if doc_name not in (SCENARIO_NAME, STREAM_SCENARIO_NAME):
+    raise ScenarioError("BAD_NAME", repr(doc_name))
+  is_stream = doc_name == STREAM_SCENARIO_NAME
   root = document.get("package_root")
   if not isinstance(root, str) or not root or root.startswith("/"):
     raise ScenarioError("BAD_PACKAGE_ROOT", repr(root))
@@ -947,7 +1024,12 @@ def validate_scenario(document: Any) -> list[dict[str, Any]]:
   ):
     raise ScenarioError("BAD_BUDGET", repr(budget))
   cases = document.get("cases")
-  if not isinstance(cases, list) or len(cases) != 2 * len(FAMILIES):
+  want = (
+    {c["name"] for c in STREAM_CASE_TABLE}
+    if is_stream
+    else ({f"{fam}" for fam in FAMILIES} | {f"{fam}_tail" for fam in FAMILIES})
+  )
+  if not isinstance(cases, list) or len(cases) != len(want):
     raise ScenarioError("BAD_CASE_COUNT", repr(None if cases is None else len(cases)))
   plans: list[dict[str, Any]] = []
   seen: set[str] = set()
@@ -975,13 +1057,16 @@ def validate_scenario(document: Any) -> list[dict[str, Any]]:
       blocking["frm"] != FRM_RNE or blocking["fold"] != "ascending_left" or blocking["vl"] != case.get("n")
     ):
       raise ScenarioError("BAD_BLOCKING_VALUES", f"$cases[{index}].blocking")
+    if is_stream and case.get("variant") != "stream":
+      raise ScenarioError("BAD_VARIANT", repr(case.get("variant")))
+    if not is_stream and case.get("variant") not in ("full", "tail"):
+      raise ScenarioError("BAD_VARIANT", repr(case.get("variant")))
     plan = plan_from_case(case)
     if plan["name"] in seen:
       raise ScenarioError("DUPLICATE_CASE", plan["name"])
     seen.add(plan["name"])
     _validate_case_geometry(index, case, plan)
     plans.append(plan)
-  want = {f"{fam}" for fam in FAMILIES} | {f"{fam}_tail" for fam in FAMILIES}
   if seen != want:
     raise ScenarioError("MISSING_CASES", str(sorted(want - seen)))
   return plans
@@ -1072,7 +1157,7 @@ def _validate_case_geometry(index: int, case: Mapping[str, Any], plan: Mapping[s
     or frame["in1_offset"] != (FRAME_IN1 if binary else None)
     or frame["out_offset"] != out_offset
     or frame["scratch_offset"] != out_offset + 1024
-    or frame["scratch_bytes"] != SCRATCH_BYTES[family]
+    or frame["scratch_bytes"] != scratch_bytes_for(family, plan["variant"])
   ):
     raise ScenarioError("BAD_FRAME_LAYOUT", f"{path}.frame")
   expect = case.get("expect")
@@ -1146,7 +1231,9 @@ def check_scenario_pins(document: Mapping[str, Any]) -> dict[str, Any]:
       raise ScenarioError("OUTPUT_PIN_MISMATCH", replay.name)
     if expect["rvv_flags_delta"] != dict(sorted(replay.rvv_flags_breakdown.items())):
       raise ScenarioError("RVV_FLAGS_PIN_MISMATCH", replay.name)
-    if expect["witness"] != dict(sorted(witness_for(plan["family"], replay.n).items())):
+    if expect["witness"] != dict(
+      sorted(witness_for(plan["family"], replay.n, variant=plan["variant"]).items())
+    ):
       raise ScenarioError("WITNESS_PIN_MISMATCH", replay.name)
     blob = expected_blob[replay.name]
     if not isinstance(blob, dict) or blob.get("schema") != EXPECTED_SCHEMA:
@@ -1345,12 +1432,17 @@ __all__ = [
   "INPUT_GENERATOR",
   "NUMERIC_PROFILE",
   "N_FULL",
+  "N_STREAM",
   "N_TAIL",
   "PACKAGE_STEM",
   "ROPE_TABLE_ORIGIN",
   "SCENARIO_NAME",
   "SCENARIO_SCHEMA",
   "SCRATCH_BYTES",
+  "STREAM_CASE_TABLE",
+  "STREAM_DEFAULT_PACKAGE_ROOT",
+  "STREAM_SCENARIO_NAME",
+  "STREAM_SCRATCH_BYTES",
   "TABLE_GENERATOR",
   "WITNESS",
   "X_BASE",
@@ -1364,6 +1456,7 @@ __all__ = [
   "bf16_bytes",
   "build_case_document",
   "build_scenario_document",
+  "build_stream_scenario_document",
   "check_scenario_pins",
   "equation_error_bound",
   "exact_cell_value",
@@ -1374,6 +1467,7 @@ __all__ = [
   "plan_from_case",
   "replay_case",
   "rope_table",
+  "scratch_bytes_for",
   "validate_scenario",
   "witness_for",
   "write_scenario_files",
