@@ -467,6 +467,10 @@ entries:
     dst: nexus/top/cu_exec_integration.svh
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_probe_inc.svh
+    dst: nexus/top/cu_probe_inc.svh
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/scalar/cu_move_span.sv
     dst: nexus/scalar/cu_move_span.sv
     mode: add
@@ -517,6 +521,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cu_exec_n1_provider.inc
     dst: sim/cabi/cu_exec_n1_provider.inc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_cu_probe.inc
+    dst: sim/cabi/cn_cu_probe.inc
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cu_exec_bind_check.c

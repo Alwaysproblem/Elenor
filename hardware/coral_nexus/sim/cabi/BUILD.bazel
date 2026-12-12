@@ -257,6 +257,7 @@ cc_library(
         "cn_sha256.h",
         "cn_vme.h",
         "cn041_probe.inc",
+        "cn_cu_probe.inc",
         "cu_exec_n1_provider.inc",
         "cu_exec_n1_candidate.h",
         "cu_exec_n1_table.h",

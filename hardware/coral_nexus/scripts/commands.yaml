@@ -116,6 +116,8 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_c041_g2_native_gate.py
           - pipeline_validator/tests/test_w3_c053_e2e.py
           - pipeline_validator/tests/test_w7_g3_gate.py
+          - hardware/coral_nexus/verification/checkers/test_cu_edges_check.py
+          - hardware/coral_nexus/verification/checkers/test_cu_n1_check.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py

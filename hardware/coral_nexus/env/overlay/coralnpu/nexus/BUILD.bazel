@@ -302,6 +302,7 @@ verilog_library(
     srcs = _NEXUS_CU_EXEC_RTL_MODULES,
     hdrs = _NEXUS_RTL_HDRS + [
         "top/cu_exec_integration.svh",
+        "top/cu_probe_inc.svh",
         "scalar/cu_exec_carriers.svh",
     ],
     deps = [":nexus_tile_shared_rtl"],

@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：4/13。** T001–T004 已通过。T004 关闭的是 oneTile、双 Context、单 VME 的执行与受检搬运；T005 仍需 T012 A 段的实际观测输入。T006、T012 A 段及 oneTile profile 继续；本次不解锁多 Tile，也不代表多 VME 已验收。
+**当前签收：4/13。** T001–T004 已通过。T012 A 段已提供单 Tile、双 Context、单 VME 的拍级采样；T005 负责生产执行与重叠判定。仍限 oneTile，不解锁多 Tile 或多 VME。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -39,6 +39,8 @@
 
 - [ ] T011 [P] [US3] 通过 `hardware/coral_nexus/patches/w3/` 提升 RVV 算术实际服务率，联动 dispatch/VRF/ROB，在不同 owner 下保护 mask、配置和 flags。[开发指南](guides/T011.md)
 - [ ] T012 [P] [US3] 在 `hardware/coral_nexus/verification/checkers/`、`hardware/coral_nexus/sim/cabi/` 实现新证据流及离线 grader，落实 [data-model.md](data-model.md) 的 `EdgeRecord.edge`、`EdgeRecord.kind` 与跨实例/错拍拒绝。[开发指南](guides/T012.md)
+
+  **A 段通过，B 段未签收。** [N1 采样回执](../../out/coral_nexus/T012/passive-1HI7gX/receipt.json)：正常与观测模式的仿射、融合、在途取消三组窗口一致，W7 439 项通过，六项变异检出。供 T005 读取真实服务拍和有效计算拍；不代签 AT-05 或 L/M/D。
 
 ## 最终集成（1 卡）
 

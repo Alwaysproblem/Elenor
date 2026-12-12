@@ -1,0 +1,139 @@
+"""Hand-authored N1 traces; no fixture relies on the producer's counters or timing."""
+
+from __future__ import annotations
+
+import pytest
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
+
+
+def _transfer() -> tuple[list[dict], list[dict]]:
+  owner = {
+    "tile_id": 0,
+    "ctx_slot": 1,
+    "ctx_generation": 3,
+    "task_key": {
+      "launch_generation": 7,
+      "root_launch_generation": 6,
+      "dispatch_ordinal": 4,
+      "task_id": 9,
+      "context_handle": 2,
+    },
+  }
+  view = {
+    "binding_id": 8,
+    "binding_generation": 6,
+    "dir_in": 1,
+    "readable": 1,
+    "writable": 0,
+    "frame_offset": 0,
+    "binding_offset": 0,
+    "bytes": 256,
+  }
+  admissions = [{"owner": owner, "bindings": [view], "frame_generation": 4}]
+  vector = {
+    "ctx_slot": 1,
+    "ctx_generation": 3,
+    "op_seq": 12,
+    "subop": 0,
+    "address": 1024,
+    "length": 32,
+    "write": 0,
+  }
+  rows: list[dict] = [
+    {
+      "run": "cold",
+      "edge": edge,
+      "tile": 0,
+      "instance": 0,
+      "owner": None,
+      "phase_generation": None,
+      "entries": [],
+      "compute": [],
+      "transport": [],
+      "vector": None,
+      "terminal": [],
+      "helper": None,
+      "phase_signal": None,
+    }
+    for edge in range(15)
+  ]
+  rows[0]["entries"] = [{"owner": owner, "frame_generation": 4, "frame_base": 1024}]
+  header = {"binding": 8, "binding_generation": 6, "inbound": 1, "frame_generation": 4, "move_key": 53}
+  token = {"owner": owner, "logical_slot": 12, "incarnation": 9}
+  extent = {"length": 64, "frame_offset": 0, "l2_offset": 32}
+  rows[1]["transport"] = [
+    header | token | extent | {"stage": "submit", "action": 5, "op_seq": 10, "credit_delta": 1}
+  ]
+  for n, kind in enumerate(
+    ("remote_req", "remote_rsp", "local_req", "frame_write", "frame_write", "local_rsp", "remote_ack"), 2
+  ):
+    leg = header | {
+      "stage": kind,
+      "segment": 71,
+      "ctx_slot": 1,
+      "ctx_generation": 3,
+      "credit_delta": 0,
+      "status": 0,
+    }
+    rows[n]["transport"] = [leg | extent if kind.endswith("_req") else leg]
+  rows[9]["transport"] = [{"move_key": 53, "stage": "move_terminal", "status": 0, "credit_delta": -1}]
+  rows[10]["terminal"] = [token | {"token_kind": "w6_store", "terminal_state": "done"}]
+  rows[11]["vector"] = vector | {"stage": "request"}
+  rows[12]["vector"] = vector | {"stage": "response", "matched": 1, "status": 0}
+  for index in (0, 1):
+    rows[13 + index]["phase_signal"] = {"owner": owner, "index": index}
+  return rows, admissions
+
+
+def test_descriptor_and_segment_have_distinct_keys_and_release_points() -> None:
+  rows, tasks = _transfer()
+  facts = check_n1(rows, tasks, work={1: 0}, outcome="done")
+  (move,) = facts["actions"]
+  (piece,) = move["legs"]
+  assert (move["move_key"], piece["segment"]) == (53, 71)
+  assert piece["beats"] == [5, 6]
+  assert [piece["local_rsp"], piece["remote_ack"], move["terminal"], move["published"]] == [7, 8, 9, 10]
+  assert (facts["vectors"][0]["accepted"], facts["vectors"][0]["closed"]) == (11, 12)
+
+
+@pytest.mark.parametrize(
+  "edge,field",
+  [
+    (1, "ctx_generation"),
+    (2, "segment"),
+    (3, "binding_generation"),
+    (4, "frame_offset"),
+    (6, "frame_generation"),
+    (8, "move_key"),
+    (9, "credit_delta"),
+    (10, "incarnation"),
+    (12, "subop"),
+  ],
+)
+def test_foreign_credit_or_owner_does_not_close_our_transfer(edge: int, field: str) -> None:
+  rows, tasks = _transfer()
+  row = rows[edge]
+  item = row["vector"] or (row["transport"] or row["terminal"])[0]
+  if edge == 1:
+    item["owner"] = item["owner"] | {field: 4}
+  else:
+    item[field] += 1
+  with pytest.raises(CaptureError):
+    check_n1(rows, tasks, work={1: 0}, outcome="done")
+
+
+@pytest.mark.parametrize("edge", [3, 6, 7, 8, 9, 10, 12])
+def test_removing_a_single_accepted_beat_cannot_pass(edge: int) -> None:
+  rows, tasks = _transfer()
+  rows[edge].update(transport=[], terminal=[], vector=None)
+  with pytest.raises(CaptureError):
+    check_n1(rows, tasks, work={1: 0}, outcome="done")
+
+
+def test_w6_cannot_precede_terminal_even_with_correct_final_bytes() -> None:
+  rows, tasks = _transfer()
+  rows[8]["terminal"], rows[10]["terminal"] = rows[10]["terminal"], []
+  with pytest.raises(CaptureError, match="W6 publication before move terminal"):
+    check_n1(rows, tasks, work={1: 0}, outcome="done")

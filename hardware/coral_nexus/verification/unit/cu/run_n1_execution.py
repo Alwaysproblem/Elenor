@@ -15,6 +15,13 @@ from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_ERR_ARGS, CN_ERR_STATE, CN_REC_T2G_BEAT
+from pipeline_validator.cosim.cu_capture import (
+  N1_LIMITS,
+  admission_record,
+  capture_inputs,
+  save_window,
+  start_passive,
+)
 from pipeline_validator.cosim.cu_exec_projection import project_exec_n1
 from pipeline_validator.cosim.program_prepare import load_program_release, prepare_exec_program_release
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend, TickObservation
@@ -87,7 +94,16 @@ def rejected_before_clock(port, identity):
 
 
 def run(
-  root: Path, slot: str, config: Path, library: Path, out: Path, epoch: int, budget: int, cancel=False
+  root: Path,
+  slot: str,
+  config: Path,
+  library: Path,
+  out: Path,
+  epoch: int,
+  budget: int,
+  cancel: bool = False,
+  normal: Path | None = None,
+  limits: dict[str, int] | None = None,
 ) -> bool:
   target = yaml.safe_load(config.read_bytes())
   release = load_program_release(root / "release.yaml", root, config_path=config)
@@ -121,6 +137,18 @@ def run(
     0, library=library, is_unit_stub=False, exec_projections=projections, incomplete_out_dir=out
   )
   try:
+    identity_fields = capture_inputs(
+      library,
+      config,
+      root,
+      epoch,
+      inputs,
+      {"slot": slot, "budget": budget, "cancel_on_mem_req": cancel, "name": release.scenario["name"]},
+      Path(__file__),
+    )
+    first_edge = int(port.abi.status().posedge_count) + 1
+    if normal is not None:
+      start_passive(port.abi, out, normal, identity_fields, N1_LIMITS if limits is None else limits)
     refusals = rejected_before_clock(port, projections[0].identity)
     ports = {0: port}
     group = TileGroup(hw, context_count=2, backend_kind="rtl", byte_store=store, boundary_ports=ports)
@@ -143,6 +171,7 @@ def run(
     store.validate_seed_coverage()
     group.load_task(entry, input_bindings=release.bindings)
     owners = {}
+    admissions: dict[tuple[int, int], dict] = {}
     trigger_edge = None
     cancel_cycle = None
     accepted_cancels = 0
@@ -189,18 +218,19 @@ def run(
             raise AssertionError("a valid W1 ticket authorized FINAL for a different physical Context")
         if ticket.accepted:
           owners[ticket.ctx_slot, ticket.ctx_generation] = ticket.key
+          key = (ticket.ctx_slot, ticket.ctx_generation)
+          if key not in admissions and ticket.arena_alloc_gen is not None:
+            admissions[key] = admission_record(ticket)
           if cancel and trigger_edge is not None and cancel_cycle is None:
             machine.admission.cancel(ticket.tile_id, ticket.key, _cycle)
             cancel_cycle = _cycle
 
     window = drive_group(group, ports, cycle, budget, after_step=observe_owner)
-    (out / "retirements.jsonl").write_bytes(window.retire_bytes())
     faults = _fault_records(group)
     pending = _residual_pending(group, ports)
     actual = None
     if window.incomplete is None and not faults and not group.sequencer.faulted:
       actual = store.read_hbm(release.bindings["Y"].base_iova, release.bindings["Y"].size_bytes)
-      (out / "Y.bin").write_bytes(actual)
     base = image.view["image"]["link_layout"]["text_base"]
     retired = [r for _, r in window.retirements]
     text_matches = bool(retired) and all(
@@ -220,6 +250,25 @@ def run(
       and owners.get((result.ctx_slot, result.ctx_generation)) == result.task_key
       and result.rvv_flags == result.vme_flags == 0
       and port.read_vme_result() is None
+    )
+    save_window(
+      out,
+      passive=normal is not None,
+      inputs=identity_fields,
+      admissions=list(admissions.values()),
+      first_edge=first_edge,
+      window=window,
+      flags=[]
+      if result is None
+      else [
+        {
+          "ctx_slot": result.ctx_slot,
+          "ctx_generation": result.ctx_generation,
+          "rvv": result.rvv_flags,
+          "vme": result.vme_flags,
+        }
+      ],
+      outputs={} if actual is None else {"Y": actual},
     )
     outcome_ok = (
       trigger_edge is not None
@@ -289,6 +338,8 @@ if __name__ == "__main__":
   parser.add_argument("--epoch", type=int, default=0)
   parser.add_argument("--budget", type=int, default=16000)
   parser.add_argument("--cancel-on-mem-req", action="store_true")
+  parser.add_argument("--observe-against", type=Path, help="cold reference window for a passive replay")
+  parser.add_argument("--capture-limits", type=Path, help="four bounded native capture limits (JSON)")
   args = parser.parse_args()
   raise SystemExit(
     0
@@ -301,6 +352,8 @@ if __name__ == "__main__":
       args.epoch,
       args.budget,
       args.cancel_on_mem_req,
+      args.observe_against,
+      None if args.capture_limits is None else json.loads(args.capture_limits.read_bytes()),
     )
     else 1
   )

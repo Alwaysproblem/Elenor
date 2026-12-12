@@ -71,6 +71,7 @@
     "CN_CU_EXEC_N1 requires CN_VME_NATIVE (carriers) and CN_CU_NATIVE (v1 receiver guards)"
 #endif
 #include <new>
+
 #include "cn_cu_exec_n1_table.h"
 #include "cn_messages.h"
 #include "cu_exec_bind_check.h"
@@ -462,6 +463,9 @@ struct Cn041ProbeState {
 
 // Defined at global scope to match `struct CnSim` forward declaration in
 // `cn_abi.h`.
+#if defined(CN_CU_EXEC_N1)
+struct CuEdgeCapture;
+#endif
 struct CnSim {
   CnBeginCfg cfg{};
   CnProgramSetup setups[CN_MAX_SETUPS]{};
@@ -515,6 +519,7 @@ struct CnSim {
   uint32_t exec_table_stream = 2;  // locked stream; 2 = none
   uint32_t exec_table_cursor[2] = {};
   uint64_t exec_table_words_fired = 0;
+  CuEdgeCapture* cu_capture = nullptr;  // absent in normal runs
 #endif
 #endif
   VerilatedContext* ctx = nullptr;
@@ -637,6 +642,7 @@ extern "C" {
 static uint32_t cu_ld32(const uint8_t* p);
 static int stage_drive_batch(CnSim* sim, const CnIoVec* vec);
 }
+#include "cn_cu_probe.inc"
 #include "cu_exec_n1_provider.inc"
 #endif
 
@@ -1245,6 +1251,9 @@ int bp_tick(struct CnSim* sim) {
   // this exact P1 pre-edge point (the same instant the ABI samples the
   // retire lanes). Never advances the clock, never writes DUT state.
   cn041_probe_tick(sim);
+#endif
+#if defined(CN_CU_EXEC_N1)
+  if (sim->cu_capture) cu_capture_tick(sim);
 #endif
 
   // ---- P2: single rising clock edge ----
@@ -2116,6 +2125,9 @@ int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version) {
 
 void bp_destroy(struct CnSim* sim) {
   if (sim == nullptr) return;
+#if defined(CN_CU_EXEC_N1)
+  cu_capture_close(sim);
+#endif
 #if defined(CN041_PROBE)
   cn041_probe_close(sim);
 #endif
