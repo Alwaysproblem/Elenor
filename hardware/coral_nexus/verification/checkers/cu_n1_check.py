@@ -178,7 +178,9 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
   counts = Counts()
   beat_bytes = int(bounds_env(load_constraints())["l1_bank_bytes_per_cycle"])
   live_chain: tuple | None = None
+  stored_chain: int | None = None
   phase: dict[tuple, int] = {}
+  previous_grant: dict[tuple, int] = {}
 
   def admitted(item: dict) -> tuple[int, ...]:
     key = owner_key(item.get("owner"))
@@ -211,12 +213,14 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       if o in entered or o not in tasks or uint(entry, "frame_generation") != tasks[o]["frame_generation"]:
         fail("entry does not match independent W1 Task and Frame generation")
       entered[o] = uint(entry, "frame_base", 32)
-    # P1 sees the old lease through the edge storing its terminal, not an allocation on this edge.
+    # P1 retains the mapping through release, possibly beyond W6 storage.
     lease = admitted(row) if row["owner"] is not None else None
     generation = uint(row, "phase_generation") if lease is not None else row["phase_generation"]
     if lease != live_chain or generation != (phase[lease] if lease is not None else None):
       fail("wrong chain owner or phase generation")
     for item in events(row, "compute"):
+      if stored_chain is not None:
+        fail("PE work after durable chain result")
       if item.get("stage") != "bf16_pe_accept" or lease is None:
         _missing("compute has no live PE source")
       if (uint(item, "ctx_slot"), uint(item, "ctx_generation")) != lease[1:3]:
@@ -232,6 +236,7 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       pairs[lease[1]] += lanes
       if not mac_edges[lease[1]] or mac_edges[lease[1]][-1] != edge:
         mac_edges[lease[1]].append(edge)
+    release_tag = None
     for event in events(row, "transport"):
       counts.add("transport_events")
       stage = event.get("stage")
@@ -241,6 +246,16 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       delta = event.get("credit_delta")
       if type(delta) is not int or delta != int(stage == "submit") - int(stage == "move_terminal"):
         fail("unbalanced descriptor credit")
+      if stage == "phase_release":
+        if (
+          release_tag is not None
+          or lease is None
+          or uint(event, "grant_generation") != generation
+          or not uint(event, "settled", 1)
+        ):
+          fail("stale, duplicate or unsettled phase release")
+        release_tag = tag
+        continue
       if stage in ("submit", "phase_open", "chain_open"):
         o = admitted(event)
         if tag in ops or uint(event, "frame_generation") != tasks[o]["frame_generation"]:
@@ -264,10 +279,15 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
         elif stage == "phase_open":
           if phase:
             fail("overlapping phases on a single instance")
-          phase[o] = token[-1]
+          grant = uint(event, "grant_generation")
+          if grant <= previous_grant.get(o, 0):
+            fail("stale phase grant")
+          phase[o] = previous_grant[o] = grant
         else:
           if o not in phase or live_chain is not None:
             fail("chain opened without the exclusive phase")
+          if uint(event, "grant_generation") != phase[o] or uint(event, "instance_mask") != 1:
+            fail("chain not bound to the live N1 phase mapping")
           live_chain = o
         continue
       move = moves.get(tag)
@@ -331,11 +351,16 @@ def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], 
       elif op["stage"] == "chain_open":
         if live_chain != o:
           fail("wrong lease released")
-        live_chain = None
-        del phase[o]
+        stored_chain = tag
       if token_row.get("terminal_state") != expected:
         fail("W6 outcome differs from descriptor settlement")
       op.update(published=edge, terminal_state=expected)
+    if release_tag is not None:
+      if stored_chain != release_tag or live_chain is None:
+        fail("phase released before matching W6 storage")
+      ops[release_tag]["released"] = edge
+      del phase[live_chain]
+      stored_chain = live_chain = None
     for name, target in (("phase_signal", phases), ("helper", helpers)):
       item = row[name]
       if item is not None:

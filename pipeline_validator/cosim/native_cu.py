@@ -143,6 +143,7 @@ def _run(
       _exercise(port, inject["stimulus"], inject["action"], inject["operand"], inject.get("hold", 0))
     group, _, cycle = program.launch(port, store, oracle.inputs, budget)
     admissions: dict[tuple[int, int], dict] = {}
+    reservations: list[dict] = []
 
     def observe(_cycle, machine):
       for ticket in machine.admission.tickets.values():
@@ -150,6 +151,21 @@ def _run(
         if ticket.accepted and key not in admissions and ticket.arena_alloc_gen is not None:
           record = admission_record(ticket)
           admissions[key] = record
+          live = machine.admission.cu_budget_snapshot(ticket.tile_id)
+          if live is None or len(live["holders"]) != 1:
+            fail("accepted Task without an exclusive W1 capacity record")
+          holder = live["holders"][0]
+          kernel = program.image.view["binding_manifest"]["kernels"][0]
+          if (
+            holder["owner"] != record["owner"]
+            or holder["package_hash"] != program.image.package_hash
+            or holder["program_epoch"] != identity["program_epoch"]
+            or holder["pairs"] != kernel["setup_policy"]["task_pairs"]
+            or live["used_pairs"] != holder["pairs"]
+            or live["used_terminals"] != holder["terminal_records"]
+          ):
+            fail("W1 capacity charge differs from admitted owner or sealed policy")
+          reservations.append(live)
           if port._index is not None:
             port.delay_binding = record["bindings"][port._index]["binding_id"]
 
@@ -161,6 +177,16 @@ def _run(
     residual = _residual_pending(group, {0: port})
     if port.observer_errors or residual or len(admissions) != 1:
       raise CaptureError("INCOMPLETE", f"admission or closure: {port.observer_errors} {residual}")
+    final = group.admission.cu_budget_snapshot(port.tile_id)
+    if (
+      final is None
+      or final["holders"]
+      or final["used_pairs"]
+      or final["used_terminals"]
+      or final["reserves"] != final["releases"]
+      or final["reserves"] != len(reservations)
+    ):
+      fail("W1 capacity reservation or release imbalance")
     (owner,) = admissions
     if owner[0] != ctx:
       fail("Task retired on a different Context")
@@ -231,6 +257,7 @@ def _run(
       outputs=outputs,
     )
     report = {
+      "capacity": {"admitted": reservations, "closed": final},
       "requests": port.requests,
       "delays": port.delays,
       "withheld": port.withheld,

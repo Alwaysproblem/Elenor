@@ -1,11 +1,11 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -151,7 +151,7 @@
+@@ -167,7 +167,7 @@
      local_offset:loc[ctx_i],bytes:bytes[ctx_i],ctx_slot:32'(ctx_i),ctx_generation:owner_i[ctx_i].ctx.ctx_generation[31:0],
      arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
    // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.
 -  wire end_ready=live && valid_end && engine_closed_i[ctx_i] && !local_valid;
 +  wire end_ready=valid_end && engine_closed_i[ctx_i] && !local_valid;
-   always_ff @(posedge clk) begin
-     if(!rst_n) begin lease_busy<=0;lease_chain<=0;lease_owner<='0;lease_ctx<=0;chain_number<=0;
-       lease_closing<=0;phase_stored<=0;lease_phase_key<='0;lease_chain_key<='0;
+   // N1 has one W1 pair and one helper head. A phase is requested exactly
+   // when its W6 reservation commits. No second copy of physical ownership:
+   // the group arbiter feeds both the chain gate and the retirement holds.

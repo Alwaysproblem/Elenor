@@ -421,6 +421,14 @@ entries:
     dst: nexus/vme/vme_region_lease.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_phase_select.sv
+    dst: nexus/vme/vme_phase_select.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/vme_phase_group.sv
+    dst: nexus/vme/vme_phase_group.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/vme_settle_tracker.sv
     dst: nexus/vme/vme_settle_tracker.sv
     mode: add

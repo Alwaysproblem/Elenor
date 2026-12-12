@@ -28,7 +28,10 @@ Parent accounting is exact and reversible: PARENT_PREP takes L2 pins, one R
 lease slot (cap-checked), and one ``EventTable.acquire_participant`` reference
 on the root's already-bound dispatch event (per-root quota reused, never
 re-billed); failures unwind in reverse and the ticket is kept until the exact
-release proof.  ACKs match only a stage this coordinator issued on the SAME
+release proof. CU exec sessions also reserve Task capacity at PARENT_PREP.
+These credits stay with the slot until COMPENSATED or actual retirement,
+not just until parent unwind, a phase boundary or a cancel request.
+ACKs match only a stage this coordinator issued on the SAME
 link whose frame crossed ``port.g2t_accepted_seq('CTRL')``; illegal outcomes,
 foreign links and forged stages raise ``AdmissionProtocolError`` with zero
 effects.  Enqueued CTRL frames drain FIFO under freeze: ``advance`` keeps
@@ -60,6 +63,7 @@ from .tile_port import BoundaryMessage, TaskKey, wire_message_seq
 if TYPE_CHECKING:  # tile_group imports this module at module scope; stay import-cycle free
   from ..tile import TileAdmission
   from ..tile_group import TileGroup, _GridRoute
+  from .cu_budget import CuCapacity, CuTaskBudget
   from .cu_exec_projection import CuExecProjection
 
 # Legal ACK outcomes per issued stage (native endpoint contract).  An outcome
@@ -97,6 +101,14 @@ class AdmissionState(enum.Enum):
 class _LaunchRegistration:
   identity: ProgramIdentity
   descriptors: tuple[Mapping[str, Any], ...]
+
+
+@dataclass
+class _ExecPrograms:
+  capacity: CuCapacity
+  budgets: dict[tuple[ProgramIdentity, int], CuTaskBudget]
+  reserves: int = 0
+  releases: int = 0
 
 
 @dataclass
@@ -139,6 +151,7 @@ class AdmissionTicket:
   # generated was accepted on this link; a warm hit carries no new frame.
   program_ref_owned: bool = False
   program_wire_ready_required: bool = False
+  cu_budget: CuTaskBudget | None = None  # held through keyed rollback or retirement
 
   @property
   def can_retire(self) -> bool:
@@ -184,7 +197,7 @@ class AdmissionCoordinator:
     # external Task with no registered launch is a configuration fault, never
     # a silent default.
     self._launches: dict[tuple[str, int], _LaunchRegistration] = {}
-    self._exec_programs: dict[int, frozenset[tuple[ProgramIdentity, int]]] = {}
+    self._exec_programs: dict[int, _ExecPrograms] = {}
     # An optional host scheduling policy can delay an otherwise legal FINAL. It cannot
     # bypass program readiness, change its owner, or block cancellation/cleanup.
     self.final_issue_policy: Callable[[AdmissionTicket, int], bool] | None = None
@@ -486,7 +499,7 @@ class AdmissionCoordinator:
             if not port.outbox_ready("CTRL"):
               continue  # never take parent books while unable to proceed this Tick
             if not self._acquire_parent(ticket, cycle):
-              continue  # wait-closed or faulted; the ticket is gone
+              continue  # parked for CU capacity or unwinding through compensation
           if port.outbox_ready("CTRL"):
             layout = ticket.route.binding.tile_program.layout
             assert layout is not None  # checked when the Grid Route was registered
@@ -808,7 +821,7 @@ class AdmissionCoordinator:
   # ---- parent acquisition / release (exact, reversible) ------------------
 
   def _acquire_parent(self, ticket: AdmissionTicket, cycle: int) -> bool:
-    """PARENT_PREP: L2 pins -> R lease -> dispatch participant. False = closed."""
+    """PARENT_PREP: check capacity, then commit all parent obligations together."""
     group = self.group
     route, task = ticket.route, ticket.task
     seq = route.sequencer
@@ -820,6 +833,20 @@ class AdmissionCoordinator:
       # metadata does -- compensate it out before a fresh retry may re-plan.
       self._begin_compensation(ticket, cycle, wait_reason="WAIT_CONTEXT_LIMIT")
       return False
+    programs = self._exec_programs.get(ticket.tile_id)
+    budget = None
+    if programs is not None:
+      # Invalid/missing launches still reach the T004 pre-BIND refusal after HOLD_READY.
+      # They may never spend CU credit, issue a descriptor or authorize a FINAL.
+      launch = self._launches.get((route.request.binding_id, route.binding.role_id))
+      if launch is not None:
+        epoch = group.program_table.program_epoch(launch.identity, ticket.tile_id)
+        budget = programs.budgets.get((launch.identity, epoch))
+      if budget is not None and not programs.capacity.fits(budget, *self._cu_usage(ticket.tile_id)):
+        # Keep just the accepted PLAN metadata. No pins, lease, participant or Tile hold;
+        # advance retries this same ticket, and a cancel still owes the keyed rollback.
+        route.wait_reasons[ticket.tile_id] = ticket.wait_reason = "WAIT_CAPACITY"
+        return False
     try:
       group._pin_grid_l2(route.grid, route.binding, task, cycle)
     except (MemoryInvariantError, ValueError) as exc:
@@ -842,6 +869,12 @@ class AdmissionCoordinator:
       )
       return False
     ticket.parent_held = True
+    if programs is not None and budget is not None:
+      ticket.cu_budget = budget
+      programs.reserves += 1
+      if ticket.wait_reason == "WAIT_CAPACITY":
+        ticket.wait_reason = None
+        route.wait_reasons.pop(ticket.tile_id, None)
     # The R lease is the ledger truth; public acceptance is traced separately
     # at the FINAL ACCEPTED point.
     group._trace_task_lease(
@@ -1042,6 +1075,9 @@ class AdmissionCoordinator:
     owners = self._slot_owner.get(ticket.tile_id)
     if owners is not None and owners.get(ticket.ctx_slot) is ticket:
       del owners[ticket.ctx_slot]
+      if ticket.cu_budget is not None:
+        self._exec_programs[ticket.tile_id].releases += 1
+        ticket.cu_budget = None
       slot_key = (ticket.tile_id, ticket.ctx_slot)
       if ticket.resolved.get("TASK_COMMIT") == "STALE" and ticket.pool_report is not None:
         self._stale_reports[slot_key] = ticket.pool_report  # version drift never occupied this Context
@@ -1108,16 +1144,82 @@ class AdmissionCoordinator:
     """
     if self._next_txn_id != 1 or tile in self._exec_programs:
       raise AdmissionProtocolError("CU_EXEC_MODE_LOCKED: install before the first ticket")
-    keys = frozenset(
-      (
-        ProgramIdentity(p.identity.program_id, p.identity.program_version, p.identity.package_hash),
-        p.identity.program_epoch,
+    from .cu_budget import CuCapacity
+
+    if type(tile) is not int or tile not in self.group.boundary_ports:
+      raise AdmissionProtocolError("CU_EXEC_TILE: expected an external Tile")
+    if not programs:
+      raise AdmissionProtocolError("CU_EXEC_IDENTITY: expected Loader program commitments")
+    try:
+      capacity = CuCapacity.for_target(programs[0].target_sha256)
+      if capacity.context_count != self.context_count:
+        raise ValueError("CU_EXEC_TARGET: Context count mismatch")
+      budgets = {}
+      for projection in programs:
+        if projection.target_sha256 != capacity.target_sha256:
+          raise ValueError("CU_EXEC_TARGET: mixed capability digests on one Tile")
+        setup = projection.identity
+        identity = ProgramIdentity(setup.program_id, setup.program_version, setup.package_hash)
+        key = (identity, setup.program_epoch)
+        if key in budgets:
+          raise ValueError("CU_EXEC_IDENTITY: expected distinct Loader program commitments")
+        budgets[key] = capacity.budget(identity, setup.program_epoch, projection.task_pairs)
+    except (ValueError, ResidencyError) as exc:
+      raise AdmissionProtocolError(str(exc)) from exc
+    self._exec_programs[tile] = _ExecPrograms(capacity, budgets)
+
+  def _cu_usage(self, tile: int) -> tuple[int, int]:
+    """The bounded slot owners are the only ledger, including while closing."""
+    pairs = terminals = 0
+    for ticket in self._slot_owner.get(tile, {}).values():
+      if (budget := ticket.cu_budget) is not None:
+        pairs += budget.pairs
+        terminals += budget.terminal_records
+    return pairs, terminals
+
+  def cu_budget_snapshot(self, tile: int) -> dict[str, Any] | None:
+    """Detached W1 evidence for an after-step observer. None on a non-CU link."""
+    programs = self._exec_programs.get(tile)
+    if programs is None:
+      return None
+    capacity = programs.capacity
+    pairs, terminals = self._cu_usage(tile)
+    holders = []
+    for ticket in self._slot_owner.get(tile, {}).values():
+      budget = ticket.cu_budget
+      if budget is None:
+        continue
+      holders.append(
+        {
+          "owner": {
+            "task_key": ticket.key.to_wire_fields(),
+            "tile_id": tile,
+            "ctx_slot": ticket.ctx_slot,
+            "ctx_generation": ticket.ctx_generation,
+          },
+          "txn_id": ticket.txn_id,
+          "state": ticket.state.value,
+          "program_id": budget.identity.program_id,
+          "version": budget.identity.version,
+          "package_hash": budget.identity.package_hash.hex(),
+          "program_epoch": budget.program_epoch,
+          "pairs": budget.pairs,
+          "am_payload_bytes": budget.am_payload_bytes,
+          "terminal_records": budget.terminal_records,
+        }
       )
-      for p in programs
-    )
-    if not keys or len(keys) != len(programs):
-      raise AdmissionProtocolError("CU_EXEC_IDENTITY: expected distinct Loader program commitments")
-    self._exec_programs[tile] = keys
+    return {
+      "tile_id": tile,
+      "target_sha256": capacity.target_sha256.hex(),
+      "task_limit": capacity.task_limit,
+      "pair_capacity": capacity.pair_capacity,
+      "terminal_capacity": capacity.terminal_capacity,
+      "used_pairs": pairs,
+      "used_terminals": terminals,
+      "reserves": programs.reserves,
+      "releases": programs.releases,
+      "holders": holders,
+    }
 
   def register_launch(
     self,
@@ -1278,7 +1380,10 @@ class AdmissionCoordinator:
       entries = launch_descriptors(route.binding, logical_task_id=ticket.task.task_id)
       epoch = self.group.program_table.program_epoch(launch.identity, ticket.tile_id)
       exec_programs = self._exec_programs.get(ticket.tile_id)
-      if exec_programs is not None and (launch.identity, epoch) not in exec_programs:
+      if exec_programs is not None and (
+        ticket.cu_budget is None
+        or ticket.cu_budget is not exec_programs.budgets.get((launch.identity, epoch))
+      ):
         raise ValueError("CU_EXEC_BIND_UNAUTHORIZED: program identity is not bound to this exec session")
       if exec_programs is not None:
         # On the CU path binding ordinals mean sealed formal order, not the order a tile program

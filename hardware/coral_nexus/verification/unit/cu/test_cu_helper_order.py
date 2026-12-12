@@ -136,6 +136,8 @@ def test_stale_generation_cannot_end_drained_live_chain(tmp_path_factory):
       "scalar/cu_move_submit.sv",
       "top/helper_mfe_order.sv",
       "top/cu_move_ledger.sv",
+      "vme/vme_phase_select.sv",
+      "vme/vme_phase_group.sv",
       "top/cu_tile_issue.sv",
       "top/tb/tb_cu_chain_end.sv",
     ),

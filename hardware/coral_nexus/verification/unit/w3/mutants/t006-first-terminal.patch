@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -55,3 +55,3 @@
+     assign release_o[c] = rst_n && key_ok && (settled_i[c] & slots) == slots &&
+-                          (cancel[c] ? fail_ack[c] : next_stored[c] == slots);
++                          (cancel[c] ? fail_ack[c] : |next_stored[c]);
+     assign stale_o[c] = rst_n && ((chain_i[c] != consume_o[c]) ||

@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -121,3 +121,3 @@
+           for (int s=0; s<2; s++) begin
+-            if (consume_o[c][s]) route_o[c][s] <= mapping_o[c][s];
++            if (consume_o[c][s]) route_o[c][s] <= mapping_o[c][0];
+           end

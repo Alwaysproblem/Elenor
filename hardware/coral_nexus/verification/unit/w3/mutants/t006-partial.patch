@@ -1,0 +1,7 @@
+--- a/vme_phase_select.sv
++++ b/vme_phase_select.sv
+@@ -11,3 +11,3 @@
+   wire [3:0] second = rest & (~rest + 4'd1);
+-  assign slot0_o = (two_i && second == 0) ? 4'b0 : first;
++  assign slot0_o = first;
+   assign slot1_o = two_i ? second : 4'b0;

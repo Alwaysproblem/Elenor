@@ -30,8 +30,10 @@ wire [63:0] cncu_arena [CONTEXT_COUNT] /*verilator public_flat*/;
 for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_placement
   assign cncu_arena[c] = ep_place_arena_gen[c*64+:64];
 end
-wire cncu_control /*verilator public_flat*/ = u_cu_issue.control_fire;
-wire cncu_open_phase /*verilator public_flat*/ = u_cu_issue.phase_req;
+wire cncu_open_phase /*verilator public_flat*/ = |u_cu_issue.grant;
+wire cncu_control /*verilator public_flat*/ = cncu_open_phase || |u_cu_issue.consume;
+wire [63:0] cncu_grant_id /*verilator public_flat*/ = u_cu_issue.u_group.phase_i[hx_ctx];
+wire cncu_grant_mask /*verilator public_flat*/ = u_cu_issue.u_group.instances_o[hx_ctx];
 wire [63:0] cncu_event /*verilator public_flat*/ = cu_alloc_key.local_event_id;
 wire [63:0] cncu_inc /*verilator public_flat*/ = cu_alloc_key.seq;
 wire cncu_cancel /*verilator public_flat*/ = cu_cancel_valid;
@@ -110,7 +112,10 @@ wire [15:0] cncu_vec_gen /*verilator public_flat*/ = u_vec_bridge.cur_owner.ctx_
 // input separately: the stripmined blocks need not process the same strip this edge.
 wire [511:0] cncu_lease_owner /*verilator public_flat*/ = u_cu_issue.lease_owner;
 wire cncu_chain_live /*verilator public_flat*/ = u_cu_issue.lease_busy && u_cu_issue.lease_chain;
-wire [63:0] cncu_phase /*verilator public_flat*/ = u_cu_issue.lease_phase_key.seq;
+wire [63:0] cncu_phase /*verilator public_flat*/ = u_cu_issue.grant_id[u_cu_issue.lease_ctx];
+wire cncu_phase_release /*verilator public_flat*/ = |u_cu_issue.phase_release;
+wire cncu_settled /*verilator public_flat*/ = u_cu_issue.engine_closed_i[u_cu_issue.lease_ctx];
+wire [31:0] cncu_chain_tag /*verilator public_flat*/ = u_cu_issue.chain_tag;
 wire [5:0] cncu_chain /*verilator public_flat*/ = u_cu_issue.chain_number;
 wire [31:0] cncu_lanes [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_seq [`NUM_BLK] /*verilator public_flat*/;

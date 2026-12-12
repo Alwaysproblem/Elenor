@@ -503,6 +503,10 @@ def inspect_cu_progress(
           saw_matrix = True
         pending[e] = Pending(pc, iteration, off, ext, size)
         issued[e] += 1
+        if kind == "phase":
+          # WAIT may occur much later. A group cannot be granted while an
+          # input producer for this generation is still a future instruction.
+          autonomous(e)
         stages.clear()
       elif op == "nexus.cu.chain.end":
         if rs >= len(chains) or chain != chains[rs] or chain in ended or len(drain_rows) != 16:

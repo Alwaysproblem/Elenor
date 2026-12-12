@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -73,3 +73,3 @@
+     for (int c=0; c<2; c++) begin
+-      if (!release_o[c]) free_mask &= ~instances_o[c];
++      if (!release_o[c]) free_mask &= ~(route_o[c][0] | route_o[c][1]);
+     end

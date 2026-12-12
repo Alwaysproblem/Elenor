@@ -5,6 +5,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   parameter int C=2,D=32
 )(input logic clk,rst_n,exec_i,valid_i,ctx_i,input logic [31:0] inst_i,rs_i,frame_cpu_i,
   input logic [C-1:0] current_i,entry_i,cancel_i,engine_closed_i,
+  input logic [C-1:0] task_pairs_i,
   input owner_t [C-1:0] owner_i,input logic [15:0] issue_gen_i,input word_t [C-1:0] program_epoch_i,frame_gen_i,frame_size_i,
   input logic action_valid_i,input logic [13:0][63:0] a,input logic [2:0][63:0] bind_cap_i,
   input logic [5:0] chain_ordinal_i,input logic [31:0] input_mask_i,output_mask_i,
@@ -52,14 +53,29 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   event_key_t comp_key;logic comp_ok;
   logic accept,ledger_fault,ledger_wait_ok,ledger_wait_fault,reserve_offer,desc_offer,ordered;
   logic [31:0] tag,local_tag,chain_tag;
-  logic local_valid,local_ok,lease_busy,lease_chain,lease_ctx;
-  owner_t lease_owner;
+  logic local_valid,local_ok;
+  logic [C-1:0] active,grant,phase_fire,phase_release,phase_reject,fail_stored;
+  logic [C-1:0][1:0] budget,chain_fire,chain_end,chain_stored,settled,consume;
+  logic [C-1:0][1:0][0:0] routes;
+  logic [C-1:0][63:0] grant_id;
+  owner_t [C-1:0] grant_owner;
+  wire lease_busy=|active;
+  wire lease_ctx=active[1];
+  wire lease_chain=routes[lease_ctx][0][0];
+  wire owner_t lease_owner=grant_owner[lease_ctx];
   event_key_t lease_phase_key,lease_chain_key;
   logic phase_stored,lease_closing;
   logic [5:0] chain_number;
   wire own_lease=lease_busy && lease_ctx==ctx_i && lease_owner==owner_i[ctx_i];
   wire phase_req=submit && a[2][0];wire chain_req=submit && a[3][0];
-  wire control_legal=live && action_valid_i && ((phase_req && a[9]==1 && !own_lease) ||
+  wire funded=task_pairs_i[ctx_i] && $onehot(current_i & task_pairs_i);
+  // A phase may overlap the input fills, but cannot hold an instance while
+  // waiting for an unissued producer. The sealed audit checks the incarnation.
+  logic [C-1:0][31:0] issued;
+  wire producers_ready=(a[13][31:0] & ~issued[ctx_i])==0;
+  wire wait_before_end=own_lease && lease_chain && !lease_closing &&
+                       lease_chain_key.local_event_id==64'(index);
+  wire control_legal=live && action_valid_i && ((phase_req && a[9]==1 && funded && producers_ready && !own_lease) ||
                      (chain_req && own_lease && !lease_chain && a[10]==0 && a[11]<2));
   wire valid_end=own_lease && lease_chain && !lease_closing && {1'b0,index}==chain_number;
   wire physical_ready=is_move ? mfe_ready_i : (phase_req ? !lease_busy && !local_valid :
@@ -111,9 +127,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign release_key[c]=park_done ? park_key[c] : wait_key_o;
     assign chain_active_o[c]=lease_chain && !lease_closing && lease_busy && lease_ctx==1'(c) && lease_owner==owner_i[c] && !cancel_i[c];
     always_ff @(posedge clk) begin
-      if(!rst_n || entry_i[c]) begin pending_park[c]<=0;consumed[c]<=0;phases[c]<=0;end
+      if(!rst_n || entry_i[c]) begin pending_park[c]<=0;issued[c]<=0;consumed[c]<=0;phases[c]<=0;end
       else begin
-        if(accept && ctx_i==1'(c)) consumed[c][event_id]<=0;
+        if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=0;end
         if(release_valid[c]) begin pending_park[c]<=0;
           if((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
         if(wait_taken && wait_park_i && ctx_i==1'(c)) begin pending_park[c]<=1;park_key[c]<=wait_key_o;end
@@ -137,7 +153,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .terminal_ok_i(term_local ? local_ok : term_i.final_state==MFE_COMPLETED),.stale_terminal_o(any_protocol_error_o),
     .publish_valid_o(comp_valid_o),.publish_ready_i(comp_ready_i),.publish_key_o(comp_key),.publish_owner_o(),
     .publish_program_epoch_o(),.publish_frame_gen_o(),.publish_binding_gen_o(),.publish_ok_o(comp_ok),
-    .wait_valid_i(waiting && live),.w6_wait_accept_i(wait_taken),.wait_owner_i(owner_i[ctx_i]),.wait_event_i(index),
+    .wait_valid_i(waiting && live && !wait_before_end),.w6_wait_accept_i(wait_taken),.wait_owner_i(owner_i[ctx_i]),.wait_event_i(index),
     .wait_fault_o(ledger_wait_fault),.wait_can_issue_o(ledger_wait_ok),.wait_key_o,.cancel_valid_o,.cancel_ready_i(1'b1),
     .cancel_txn_o,.occupied_o(ledger_occupied),.range_live_o(m_live),.range_write_o(m_write),
     .range_backing_o(m_back),.range_start_o(m_first),.range_bytes_o(m_bytes));
@@ -152,27 +168,49 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
   // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.
   wire end_ready=live && valid_end && engine_closed_i[ctx_i] && !local_valid;
+  // N1 has one W1 pair and one helper head. A phase is requested exactly
+  // when its W6 reservation commits. No second copy of physical ownership:
+  // the group arbiter feeds both the chain gate and the retirement holds.
+  // The command tag is unique until ledger exhaustion; zero is not a phase.
+  for(genvar c=0;c<C;c++) begin : g_phase
+    wire selected=ctx_i==1'(c);
+    wire terminal=active[c] && comp_valid_o && comp_ready_i;
+    wire ack=terminal && lease_closing && comp_key==lease_chain_key;
+    assign budget[c]={1'b0,task_pairs_i[c]};
+    assign phase_fire[c]=selected && control_fire && phase_req;
+    assign chain_fire[c]={1'b0,selected && control_fire && chain_req};
+    assign chain_end[c]={1'b0,selected && ending && end_ready};
+    assign chain_stored[c]={1'b0,ack && comp_ok};
+    assign settled[c]={1'b0,engine_closed_i[c]};
+    assign fail_stored[c]=active[c] && cancel_i[c] && (lease_chain ? ack : phase_stored);
+  end
+  vme_phase_group #(.INSTANCES(1)) u_group(
+    .clk,.rst_n,.live_i(current_i),.cancel_i,.request_i(phase_fire),.producers_ready_i({C{producers_ready}}),
+    .fail_stored_i(fail_stored),.owner_i,.request_owner_i(owner_i),.completion_owner_i(owner_i),
+    .pairs_i(budget),.demand_i({C{2'd1}}),.phase_i({C{64'(tag)+64'd1}}),.completion_phase_i(grant_id),
+    .available_i(1'b1),.chain_i(chain_fire),.end_i(chain_end),.stored_i(chain_stored),.settled_i(settled),
+    .grant_o(grant),.park_o(),.wake_o(),.reject_o(phase_reject),.release_o(phase_release),.stale_o(),
+    .consume_o(consume),.active_o(active),.waiting_o(),.failed_o(),.instances_o(),.mapping_o(),
+    .route_o(routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner));
   always_ff @(posedge clk) begin
-    if(!rst_n) begin lease_busy<=0;lease_chain<=0;lease_owner<='0;lease_ctx<=0;chain_number<=0;
+    if(!rst_n) begin chain_number<=0;
       lease_closing<=0;phase_stored<=0;lease_phase_key<='0;lease_chain_key<='0;
       local_valid<=0;local_ok<=0;local_tag<=0;chain_tag<=0;end
     else begin
       local_valid<=0;
-      if(control_fire && phase_req) begin lease_busy<=1;lease_ctx<=ctx_i;lease_owner<=owner_i[ctx_i];
+      assert ((grant==phase_fire) && (consume==chain_fire) && !(|phase_reject));
+      if(|grant) begin
         lease_phase_key<=alloc_key_o;phase_stored<=0;lease_closing<=0;
         local_valid<=1;local_ok<=1;local_tag<=tag;end
-      if(control_fire && chain_req) begin lease_chain<=1;lease_chain_key<=alloc_key_o;
+      if(|consume) begin lease_chain_key<=alloc_key_o;
         chain_tag<=tag;chain_number<=chain_ordinal_i;end
       // END submits the real drain result; the physical owner remains until W6 accepts it.
       if(ending && end_ready) begin local_valid<=1;local_ok<=1;local_tag<=chain_tag;lease_closing<=1;end
       if(lease_busy && cancel_i[lease_ctx] && engine_closed_i[lease_ctx] && !local_valid && !lease_closing) begin
         if(lease_chain) begin lease_closing<=1;local_valid<=1;local_ok<=0;local_tag<=chain_tag;end
-        else if(phase_stored) lease_busy<=0;
       end
-      if(lease_busy && comp_valid_o && comp_ready_i) begin
-        if(comp_key==lease_phase_key) phase_stored<=1;
-        if(lease_closing && comp_key==lease_chain_key) begin lease_chain<=0;lease_closing<=0;lease_busy<=0;end
-      end
+      if(lease_busy && comp_valid_o && comp_ready_i && comp_key==lease_phase_key) phase_stored<=1;
+      if(|phase_release) lease_closing<=0;
     end
   end
   for(genvar c=0;c<C;c++) assign outstanding_o[c]=ledger_occupied[c] || (lease_busy && lease_ctx==1'(c));
@@ -185,7 +223,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
         fault_o=!action_valid_i || (is_move ? move_fault[ctx_i] : !control_legal) || ledger_fault || alloc_reject_i;
         ready_o=accept;
       end else if(ending) begin fault_o=!valid_end;ready_o=end_ready;end
-      else if(waiting) begin fault_o=ledger_wait_fault || wait_reject_i || wait_dfail_i;
+      else if(waiting) begin fault_o=wait_before_end || ledger_wait_fault || wait_reject_i || wait_dfail_i;
         ready_o=wait_taken;rsp_o=wait_park_i ? RSP_PARK : RSP_OK;end
       else if(signal_phase) begin
         if(index>1 || phases[ctx_i][index[0]] || (index[0] && !phases[ctx_i][0]) ||

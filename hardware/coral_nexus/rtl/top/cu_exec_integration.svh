@@ -6,6 +6,8 @@
   logic [31:0] cu_input_events,cu_output_events;
   logic [5:0] cu_chain_ordinal;
   logic cu_action_valid;
+  logic [PROG_SLOTS-1:0] cu_slot_pairs;
+  logic [CONTEXT_COUNT-1:0] cu_task_pairs;
   cu_exec_tables #(.SLOTS(PROG_SLOTS),.SLOT_BYTES(SLOT_BYTES)) u_cu_tables(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.setup_fire_i(setup_valid_i && setup_ready_o),
     .setup_pid_i(setup_program_id_i64),.setup_ver_i(setup_version_i64),.setup_epoch_i(setup_program_epoch_i64),
@@ -15,7 +17,7 @@
     .pid_i(ident_pid),.ver_i(ident_ver),.epoch_i(ident_epoch),.addr_i(ident_addr),.hash_i(ident_hash),
     .active_o(cu_active_cam),.fault_o(cu_table_fault),.query_slot_i(cu_phys_query),.query_action_i(nx_instr[19:15]),
     .action_o(cu_action),.binding_o(cu_binding),.action_valid_o(cu_action_valid),.frame_o(cu_frame_bytes),
-    .stack_top_o(cu_stack_tops),.bindings_o(cu_binding_counts),.actions_o(),.pairs_o(),
+    .stack_top_o(cu_stack_tops),.bindings_o(cu_binding_counts),.actions_o(),.pairs_o(cu_slot_pairs),
     .inbound_events_o(cu_input_events),.outbound_events_o(cu_output_events),.chain_ordinal_o(cu_chain_ordinal));
   logic [CONTEXT_COUNT-1:0][63:0] cu_epoch_full;
   logic [CONTEXT_COUNT-1:0][5:0] cu_desc_counts;
@@ -27,6 +29,7 @@
       ident_hash[cam*256+:256]==identity[128+:256] && ident_epoch[cam*64+:64]==identity[384+:64] &&
       ident_addr[cam*64+:64]==lc_ctx_program_slot[c*64+:64];
     wire phys=lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES);
+    assign cu_task_pairs[c]=cu_slot_pairs[phys];
     assign cu_epoch_full[c]=identity[384+:64];
     assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
     assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
@@ -54,6 +57,7 @@
   cu_tile_issue #(.C(CONTEXT_COUNT),.D(EP_DESC_SLOTS)) u_cu_issue(
     .clk,.rst_n,.exec_i(cu_exec_session_i),.valid_i(hx_adp_valid && fc_gate_open),.ctx_i(hx_ctx),.inst_i(nx_instr),.rs_i(cu_request_rs),
     .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(ep_ctx_cancelled),
+    .task_pairs_i(cu_task_pairs),
     .engine_closed_i(cu_engine_closed & core_backend_drained & vec_drain & ~vec_outstanding & {CONTEXT_COUNT{!zvt_busy}}),
     .owner_i(ep_ctx_owner),.issue_gen_i(cu_request_gen),.program_epoch_i(cu_epoch_full),.frame_gen_i(ep_place_arena_gen),
     .frame_size_i(ep_place_reserved),.action_valid_i(cu_action_valid),.a(cu_request_action),.bind_cap_i(cu_binding),

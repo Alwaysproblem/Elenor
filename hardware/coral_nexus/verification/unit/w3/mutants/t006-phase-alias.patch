@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -40,3 +40,3 @@
+     wire key_ok = active_o[c] && granted_owner_o[c] == completion_owner_i[c] &&
+-                  granted_phase_o[c] == completion_phase_i[c];
++                  granted_phase_o[c][31:0] == completion_phase_i[c][31:0];
+     wire same = live_i[c] && owner_i[c] == granted_owner_o[c];

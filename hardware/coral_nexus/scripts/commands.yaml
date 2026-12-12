@@ -163,6 +163,8 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_c044.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c045.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_c046.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_cu_group.py
+          - pipeline_validator/tests/test_cu_admission.py
           - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py
           - pipeline_validator/tests/test_c048_vme_native_abi.py
           - pipeline_validator/tests/test_c048_native_vme_run.py

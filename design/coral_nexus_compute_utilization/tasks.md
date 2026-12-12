@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：5/13。** T001–T005 已通过；T012 A 段已交付单 Tile 拍级观测。US1 的正式执行限 C2、N=1，两个 Context 分别冷启动，未解锁多 Tile、多 VME 或性能门。
+**当前签收：6/13。** T001–T006 已通过；T012 A 段已交付单 Tile 拍级观测。真实执行限 C2、N=1；N=2/3/4 已验证准入与成组仲裁，不代表多实例数据面、四 Tile 或性能门。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -27,7 +27,7 @@
 
 独立出口：N=2 两 Task、N=3 同 Task 双链均通过真实计算验证；每实例及每已准入双槽 Context 的容量兑现；取消换代不污染，能指出一个同实例的三方共同 DUT edge。
 
-- [ ] T006 [P] [US2] 在 `hardware/coral_nexus/rtl/vme/vme_region_lease.sv` 及 W1 准入路径实现 [data-model.md](data-model.md) 的 `TaskBudget.owner`、`TaskBudget.pairs`、`PhaseGrant.demand`、`PhaseGrant.instances`，覆盖无法成组、坏 WAIT 等反例。[开发指南](guides/T006.md)
+- [x] T006 [P] [US2] W1 按封印的 Task 持有量预留，阶段选择器和链映射接入 N=1 执行；N=1/2/3/4 独立仲裁验证通过。组合选择器 `PROVED`，组状态机时序为有限差分，不是无界证明。[开发指南](guides/T006.md) · [验收收据](../../out/coral_nexus/T006/grant-MgXrcJ/receipt.json)
 - [ ] T007 [US2] 在 `hardware/coral_nexus/rtl/top/vme_native_engine.sv` 与 W3 编号 patch 物化真正的 N 路 Zvt、队列及可追溯回包，集成新 target 完整构建。[开发指南](guides/T007.md)
 - [ ] T008 [US2] 将 `hardware/coral_nexus/rtl/vme/` 与 Zvt patch 的 AM、MAC、读出互锁拆分，实例内实现 [data-model.md](data-model.md) 的 `OutputChain.key` 与双 bank 回收。[开发指南](guides/T008.md)
 - [ ] T009 [US2] 在 `hardware/coral_nexus/rtl/memory/` 和 W3 frontend/backend 连两级输入脱耦，落实 [data-model.md](data-model.md) 的 `OperandGroup.binding`，交付三块的 L/M/D 原始流水见证。[开发指南](guides/T009.md)

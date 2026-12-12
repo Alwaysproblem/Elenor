@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -49,3 +49,3 @@
+     assign fail_ack[c] = fail_seen[c] || (key_ok && cancel[c] && fail_stored_i[c]);
+-    assign consume_o[c] = rst_n && key_ok && !cancel[c] ? chain_i[c] & slots & ~started : '0;
++    assign consume_o[c] = rst_n && key_ok && !cancel[c] ? chain_i[c] & slots & ~started : (waiting_o[c] ? chain_i[c] : '0);
+     assign next_end[c] = ended[c] | (key_ok && !cancel[c] ? ending : '0);

@@ -98,6 +98,59 @@ def test_descriptor_and_segment_have_distinct_keys_and_release_points() -> None:
   assert (facts["vectors"][0]["accepted"], facts["vectors"][0]["closed"]) == (11, 12)
 
 
+def test_phase_reuse_waits_for_storage_and_engine_settlement() -> None:
+  rows, tasks = _transfer()
+  owner = tasks[0]["owner"]
+
+  def control(stage, tag):
+    return {
+      "stage": stage,
+      "owner": owner,
+      "credit_delta": 0,
+      "frame_generation": 4,
+      "logical_slot": tag,
+      "action": tag,
+      "incarnation": 1,
+      "move_key": tag,
+      "op_seq": tag,
+      "grant_generation": 7,
+    }
+
+  def store(tag):
+    return {
+      "owner": owner,
+      "token_kind": "w6_store",
+      "terminal_state": "done",
+      "logical_slot": tag,
+      "incarnation": 1,
+    }
+
+  rows[2]["transport"].append(control("phase_open", 1))
+  rows[3]["terminal"] = [store(1)]
+  rows[4]["transport"].append(control("chain_open", 2) | {"instance_mask": 1})
+  for row in rows[5:9]:
+    row.update(owner=owner, phase_generation=7)
+  rows[6]["terminal"] = [store(2)]
+  release = {
+    "stage": "phase_release",
+    "move_key": 2,
+    "credit_delta": 0,
+    "grant_generation": 7,
+    "settled": 1,
+  }
+  rows[8]["transport"].append(release)
+  facts = check_n1(rows, tasks, work={1: 0}, outcome="done")
+  chain = facts["actions"][-1]
+  assert (chain["published"], chain["released"]) == (6, 8)
+  for field in ("grant_generation", "settled"):
+    rows[8]["transport"][-1] = release | {field: 0}
+    with pytest.raises(CaptureError, match="phase release"):
+      check_n1(rows, tasks, work={1: 0}, outcome="done")
+  rows[5]["transport"].append(release)
+  with pytest.raises(CaptureError, match="before matching W6"):
+    check_n1(rows, tasks, work={1: 0}, outcome="done")
+
+
 @pytest.mark.parametrize("write", [0, 1])
 def test_backpressure_preserves_original_owner_and_span(write: int) -> None:
   rows, tasks = _transfer()

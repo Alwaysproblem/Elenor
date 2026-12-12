@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -20,3 +20,3 @@
+ );
+-  localparam int LIMIT = INSTANCES <= 2 ? 1 : 2;
++  localparam int LIMIT = INSTANCES <= 1 ? 1 : 2;
+   initial assert (INSTANCES >= 1 && INSTANCES <= 4);

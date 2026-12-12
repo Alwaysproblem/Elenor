@@ -89,6 +89,10 @@ void cu_capture_tick(CnSim* sim) {
       out << ",\"binding\":" << TAP(submit_binding) << ",\"binding_generation\":" << TAP(submit_bgen)
           << ",\"length\":" << TAP(submit_length) << ",\"l2_offset\":" << TAP(submit_l2)
           << ",\"frame_offset\":" << TAP(submit_local) << ",\"inbound\":" << +TAP(submit_in);
+    } else if (TAP(open_phase)) {
+      out << ",\"grant_generation\":" << TAP(grant_id);
+    } else {
+      out << ",\"grant_generation\":" << TAP(phase) << ",\"instance_mask\":" << +TAP(grant_mask);
     }
     out << '}';
   }
@@ -123,6 +127,11 @@ void cu_capture_tick(CnSim* sim) {
   if (TAP(term)) {
     start("move_terminal", TAP(term_tag), -1);
     out << ",\"status\":" << +TAP(term_state) << '}';
+  }
+  // A durable W6 result can precede the last backend obligation.
+  if (TAP(phase_release)) {
+    start("phase_release", TAP(chain_tag), 0);
+    out << ",\"grant_generation\":" << TAP(phase) << ",\"settled\":" << +TAP(settled) << '}';
   }
   out << "],\"vector\":";
   if (TAP(vec_start) || TAP(vec_rsp) || TAP(vec_blocked)) {

@@ -29,6 +29,16 @@ class CuExecProjection:
   def table_sha256(self) -> bytes:
     return hashlib.sha256(self.table_bytes).digest()
 
+  @property
+  def task_pairs(self) -> int:
+    """Read the T002 charge from the same T004 commitment sent to the provider."""
+    if len(self.table_bytes) < HEADER.size:
+      raise ValueError("CU_EXEC_TABLE: truncated header")
+    _, _, _, pairs, bindings, actions = HEADER.unpack_from(self.table_bytes)
+    if len(self.table_bytes) != HEADER.size + bindings * BINDING.size + actions * ACTION.size:
+      raise ValueError("CU_EXEC_TABLE: invalid table extent")
+    return pairs
+
 
 def project_exec_n1(
   loaded: LoadedPackage, *, target: dict[str, Any], program_epoch: int

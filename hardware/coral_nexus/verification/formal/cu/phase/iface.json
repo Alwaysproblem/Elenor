@@ -1,0 +1,12 @@
+{
+  "module": "vme_phase_select",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "free_i", "width": 4 },
+    { "name": "two_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "slot0_o", "width": 4 },
+    { "name": "slot1_o", "width": 4 }
+  ]
+}

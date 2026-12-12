@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -76,3 +76,3 @@
+     pending = queued | fresh;
+-    if (&queued) head = head_q;
++    if (&queued) head = 1'b0;
+     else if (|queued) head = queued[1];

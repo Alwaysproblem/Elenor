@@ -232,6 +232,15 @@ def test_real_fused_elf_rejects_unprocessed_c_and_same_credit_deadlock(packages:
   text[at : at + 4] = (0x13).to_bytes(4, "little")  # omit ReLU: C cannot be substituted for final Y
   with pytest.raises(PackageError, match="CU_OUTPUT_ORDER"):
     audit_cu_progress(bytes(text), entry_offset=0, policy=policy, frame_envelope=env)
+  # Move the actual phase request before the first input. Its eventual WAIT
+  # would see both producers, but the earlier reservation must already fail.
+  original = bytes(loaded.text)
+  sites = json.loads((packages[NAMES[0]] / "A/cu_progress.json").read_bytes())["helper_sites"]
+  phase = next(i for i, a in enumerate(policy["actions"]) if a["kind"] == "phase")
+  pc = next(s["pc"] for s in sites if s["csr"] == "nexus.cu.action.submit" and s["operand"] == phase)
+  reordered = original[pc : pc + 4] + original[:pc] + original[pc + 4 :]
+  with pytest.raises(PackageError, match="CU_WAIT_BEFORE_PRODUCER"):
+    audit_cu_progress(reordered, entry_offset=0, policy=policy, frame_envelope=env)
   policy["events"][0]["after"] = [1]  # first input holds the credit needed by its future producer
   with pytest.raises(PackageError, match="CU_WAIT_BEFORE_PRODUCER"):
     audit_cu_progress(bytes(loaded.text), entry_offset=0, policy=policy, frame_envelope=env)
