@@ -424,32 +424,76 @@ def _create_legacy_run(
   seal_schema: str = "cn_cosim_run_end/v1",
   controlled_completion: bool = True,
   extra_report: dict[str, Any] | None = None,
-  nested_scenario_sha: bool = False,
   manifest_override: dict[str, Any] | None = None,
   write_seal: bool = True,
 ) -> dict[str, Any]:
   scenario_path = root / "scenarios" / f"{name}.yaml"
   run_dir = root / "runs" / name
-  _write_yaml(scenario_path, {"schema": "cn_vme_onetile/v1", "target": "cs1_c2", "case": name})
+  # Use the checked-in W5 pins, not the grader's oracle implementation, to make a small
+  # complete case. Never depend on a local build or a previous execution under out/.
+  verification = CU_GATES_SCRIPT.parent
+  scenario = yaml.safe_load((verification / "scenarios/matmul_onetile.yaml").read_bytes())
+  _write_yaml(scenario_path, scenario)
+  oracle = verification.parents[2] / scenario["oracle_scenario"]
+  pins = yaml.safe_load(oracle.read_bytes())
+  case = next(c for c in pins["cases"] if c["name"] == "matmul_kblock_tail")
+  blob = pins["expected_blob"][case["name"]]
   run_dir.mkdir(parents=True, exist_ok=True)
+  (run_dir / "output.bin").write_bytes(bytes.fromhex(blob["output_bf16_hex"]))
+  retirements = run_dir / "retirements.jsonl"
+  retirements.write_bytes(b'{"tile":0,"edge_ordinal":1,"lane":0}\n')
   scen_sha = _sha_file(scenario_path)
-  manifest: dict[str, Any] = (
-    {"target": "cs1_c2", "scenario": {"case": name, "sha256": scen_sha}}
-    if nested_scenario_sha
-    else {"target": "cs1_c2", "scenario_sha256": scen_sha}
-  )
+  manifest: dict[str, Any] = {
+    "schema": "cn_cosim_manifest/v1",
+    "target": "cs1_c2",
+    "backend": "rtl",
+    "rtl_tile_mask": 1,
+    "config_sha256": _sha_file(verification.parent / "configs/cs1_c2.yaml"),
+    "library_sha256": _fake_sha("native"),
+    "scenario_sha256": scen_sha,
+    "oracle_sha256": _sha_file(oracle),
+    "case": case["name"],
+    "inputs": {b["binding"]: b["sha256"] for b in case["input"]["blocks"]},
+  }
   if manifest_override:
     manifest.update(manifest_override)
   _write_json(run_dir / "manifest.json", manifest)
 
+  task = {
+    "task_id": 0,
+    "dispatch_ordinal": 0,
+    "launch_generation": 0,
+    "root_launch_generation": 0,
+    "context_handle": 0,
+  }
   # Include legitimate legacy native_vme fields (macs, cycles, accepted_tasks, observed_flags.edge).
   report: dict[str, Any] = {
+    "schema": "cn_cosim_report/v1",
     "verdict": "PASS",
     "cycles": 2500,
-    "macs": 256,
-    "accepted_tasks": [{"ctx_slot": 0}],
-    "observed_flags": {"edge": 1200, "vme": 0, "rvv": 1},
+    "macs": case["expect"]["vtfmm_steps"],
+    "accepted_tasks": [task],
+    "observed_flags": {
+      "ctx_slot": 0,
+      "task_key": task,
+      "vme_valid": True,
+      "flags_valid": True,
+      "edge": 1200,
+      "vme": blob["vme_flags_delta"],
+      "rvv": blob["rvv_flags_delta"],
+    },
+    "expected_vme_flags": blob["vme_flags_delta"],
+    "expected_rvv_flags": blob["rvv_flags_delta"],
+    "expected_output_sha256": case["expect"]["output"]["sha256"],
+    "actual_output_sha256": _sha_file(run_dir / "output.bin"),
+    "retirements_sha256": _sha_file(retirements),
     "credit_ok": True,
+    "seq_closed": True,
+    "unclosed": [],
+    "residual_pending": [],
+    "failures": [],
+    "fault_records": [],
+    "sequencer_faulted": False,
   }
   if extra_report:
     report.update(extra_report)
@@ -745,10 +789,8 @@ def test_n3_pipeline_is_owed_by_the_configuration_not_by_every_row(
   ]
 
 
-def test_b_affine_and_legacy_plan_seal_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  ref_a = _create_legacy_run(
-    tmp_path, "legacy_plan", seal_schema="cn_native_run_end/v1", nested_scenario_sha=True
-  )
+def test_legacy_aggregate_cannot_replace_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  ref_a = _create_legacy_run(tmp_path, "legacy_plan", seal_schema="cn_native_run_end/v1")
   ref_b, rg_b = _create_cu_run(
     tmp_path,
     "b_affine",
@@ -774,9 +816,78 @@ def test_b_affine_and_legacy_plan_seal_pass(tmp_path: Path, monkeypatch: pytest.
   )
   result = gate.evaluate(index_path)
   _assert_output_clean(result)
-  assert result["verdict"] == "PASS"
-  assert result["rows"][0]["facts"]["seal_schema"] == "cn_native_run_end/v1"
+  assert result["verdict"] == "input_error"
+  assert [r["verdict"] for r in result["rows"]] == ["input_error", "PASS"]
   assert result["rows"][1]["grade"] == "E2"
+
+
+def _legacy_mutation(tmp_path: Path, mutation: str) -> dict[str, Any]:
+  ref = _create_legacy_run(tmp_path, mutation)
+  folder = tmp_path / ref["run"]["path"]
+  output = folder / "output.bin"
+  retire = folder / "retirements.jsonl"
+  report = json.loads((folder / "report.json").read_bytes())
+  manifest = json.loads((folder / "manifest.json").read_bytes())
+  if mutation == "missing_output":
+    output.unlink()
+  elif mutation == "missing_retirements":
+    retire.unlink()
+  elif mutation == "lost_retirement":
+    retire.write_bytes(b"")
+  elif mutation in ("output_bit", "relabelled_output"):
+    data = bytearray(output.read_bytes())
+    data[-1] ^= 1
+    output.write_bytes(data)
+    if mutation == "relabelled_output":
+      report["actual_output_sha256"] = report["expected_output_sha256"] = _sha_file(output)
+  elif mutation == "relabelled_flags":
+    report["observed_flags"]["rvv"] ^= 1
+    report["expected_rvv_flags"] = report["observed_flags"]["rvv"]
+  elif mutation == "unclosed":
+    report["unclosed"] = ["outstanding"]
+  elif mutation == "oracle_digest":
+    manifest["oracle_sha256"] = _fake_sha("different oracle")
+  elif mutation == "input_digest":
+    manifest["inputs"]["MAT_A"] = manifest["inputs"]["MAT_B"]
+  elif mutation == "invalid_cases":
+    scenario = tmp_path / ref["scenario"]["path"]
+    _write_yaml(scenario, {**yaml.safe_load(scenario.read_bytes()), "cases": [[]]})
+    ref["scenario"]["sha256"] = manifest["scenario_sha256"] = _sha_file(scenario)
+
+  # Republish both digests and the index. A stale seal must not explain the refusal.
+  seal = json.loads((folder / "run_end.json").read_bytes())
+  for name, body in (("report", report), ("manifest", manifest)):
+    path = folder / f"{name}.json"
+    _write_json(path, body)
+    seal[f"{name}_sha256"] = _sha_file(path)
+  _write_json(folder / "run_end.json", seal)
+  ref["run"]["sha256"] = _sha_file(folder / "run_end.json")
+  return {"id": mutation, "configuration": "A", "kind": "legacy_run", **ref}
+
+
+def test_legacy_rechecks_raw_evidence_and_oracle(tmp_path: Path) -> None:
+  expected = {
+    "control": "PASS",
+    "missing_output": "INCOMPLETE",
+    "invalid_cases": "input_error",
+    "missing_retirements": "INCOMPLETE",
+    "lost_retirement": "FAIL",
+    "output_bit": "FAIL",
+    "relabelled_output": "FAIL",
+    "relabelled_flags": "FAIL",
+    "unclosed": "FAIL",
+    "oracle_digest": "input_error",
+    "input_digest": "input_error",
+  }
+  rows = [_legacy_mutation(tmp_path, name) for name in expected]
+  index = tmp_path / "index.json"
+  _write_json(index, {"schema": "cn_cu_gates_inputs/v1", "required": ["A"], "rows": rows})
+  result = gate.evaluate(index)
+  assert result["verdict"] == "input_error"
+  assert {r["id"]: r["verdict"] for r in result["rows"]} == expected
+  reasons = {r["id"]: " ".join(r["reasons"]) for r in result["rows"]}
+  assert "output.bin" in reasons["missing_output"]
+  assert "retirements.jsonl" in reasons["missing_retirements"]
 
 
 # ---------------------------------------------------------------------------------------------------

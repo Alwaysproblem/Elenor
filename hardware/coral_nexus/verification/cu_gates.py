@@ -723,9 +723,12 @@ def _eval_legacy_row(
   index_dir: Path,
   contracts: _Contracts,
   row_violations: list[tuple[str, str]],
+  oracle_cache: dict[Any, Any],
 ) -> dict[str, Any]:
   _ensure_root_on_path()
   from hardware.coral_nexus.verification import g2_native_gate as g2
+  from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+  from hardware.coral_nexus.verification.checkers.cu_legacy_vme_check import verify_legacy_vme_run
 
   report_sha: str | None = None
   manifest_sha: str | None = None
@@ -757,7 +760,7 @@ def _eval_legacy_row(
   report_sha = g2.digest(report_path) if report_path.is_file() else None
   try:
     seal = _read_json_strict(seal_path)
-    manifest, report = g2.sealed(manifest_path)
+    manifest, report = g2.sealed(manifest_path, expected_schema=g2.CASE_SEAL)
   except g2.Missing as exc:
     return done("FAIL", fail_row) if fail_row else done("INCOMPLETE", [f"missing_blob: {exc}"])
   except g2.Rejected as exc:
@@ -784,9 +787,23 @@ def _eval_legacy_row(
   }
   if _is_nonneg_int(report.get("cycles")):
     facts["group_cycles"] = report["cycles"]
+  fail_policy = [r for v, r in violations if v == "FAIL"]
+  if fail_policy:
+    return done("FAIL", fail_policy, facts=facts)
+
+  try:
+    verify_legacy_vme_run(
+      run_dir, refs["scenario"], scenario_sha, manifest, report, cache=oracle_cache
+    )
+  except CaptureError as exc:
+    verdict = exc.verdict if exc.verdict in ("input_error", "FAIL", "INCOMPLETE") else "FAIL"
+    reasons = [str(exc)]
+    if verdict == "INCOMPLETE" and violations:
+      reasons.extend(r for _, r in violations)
+    return done(verdict, reasons, facts=facts)
+
   if violations:
-    verdict = "FAIL" if any(v == "FAIL" for v, _ in violations) else "INCOMPLETE"
-    return done(verdict, [r for _, r in violations], facts=facts)
+    return done("INCOMPLETE", [r for _, r in violations], facts=facts)
   return done("PASS", [], facts=facts)
 
 
@@ -909,6 +926,7 @@ def _eval_cu_row(
 def evaluate(index_path: Path) -> dict[str, Any]:
   """Audit every row of a ``cn_cu_gates_inputs/v1`` index without dropping any row."""
   contracts = _contracts()
+  legacy_cache: dict[Any, Any] = {}
   rows_out: list[dict[str, Any]] = []
   errors: list[str] = []
   index_input_error = False
@@ -1014,7 +1032,7 @@ def evaluate(index_path: Path) -> dict[str, Any]:
     if row_errors:
       result = _row_result(row_id, cfg, kind, "input_error", row_errors)
     elif kind == "legacy_run":
-      result = _eval_legacy_row(row_id, cfg, raw_row, index_dir, contracts, row_policy)
+      result = _eval_legacy_row(row_id, cfg, raw_row, index_dir, contracts, row_policy, legacy_cache)
     else:
       result = _eval_cu_row(row_id, cfg, raw_row, index_dir, contracts, row_policy)
 

@@ -46,6 +46,8 @@
 
   **A、B 两段均已签收。** [N1 采样回执](../../out/coral_nexus/T012/passive-1HI7gX/receipt.json)：正常与观测模式的仿射、融合、在途取消三组窗口一致，W7 439 项通过，六项变异检出。B 段的 `cu_regrade` 从原始件离线复评已封印的 CU 运行，`cu_gates --index` 给 A 行 `N/A`、其余配置 E2，E3 恒不评估：15 个新运行全部通过，17 个破坏副本按类拒绝，W7 575 项通过。不产生任何性能判定。
 
+  **A 行复核**：旧 B 段收据只覆盖旧 A 的封印和禁报项，不能证明 `output*.bin` 和退休流完整。当前验收另查 [C047 逐角色复评与破坏对照](../../out/coral_nexus/T013/audit-4o1tmh/owners/verdicts.json)：`control` 行须通过，交换结果、改 flags 或同时篡改实际与期望摘要须失败，缺件须为 `INCOMPLETE`。这些行仍不分配 CU 性能等级。
+
 ## 最终集成（1 卡）
 
 - [ ] T013 在 `hardware/coral_nexus/scripts/lib/cu_validation_cases.py` 汇合 N=1/2/3/4、融合、双缓冲消融、取消和 A/B/C/D 性能门，重跑旧回归并交付独立可判的归档。[开发指南](guides/T013.md)
