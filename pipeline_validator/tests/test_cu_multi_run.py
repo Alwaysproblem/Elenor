@@ -55,7 +55,8 @@ def test_each_dispatch_keeps_its_sealed_role_and_own_endpoints(case, contexts):
   kernel["setup_policy"]["bindings"] = [{"name": v["external"]} for v in views]
   assert isinstance(template.entry, ExecTileGroupTask)
   (reference,) = template.entry.role_bindings.values()
-  source = build_schedule(template.source_ir, template.entry, kernel, contexts)
+  layout = (0, 1) if case == "cu_dual_chain" else None
+  source = build_schedule(template.source_ir, template.entry, kernel, contexts, layout=layout)
   permissions = {v["external"]: v["permission"] for v in views}
   originals = {
     g.name: GlobalBinding(g.name, i * 4096, g.size_bytes, permissions[g.name])
@@ -78,6 +79,11 @@ def test_each_dispatch_keeps_its_sealed_role_and_own_endpoints(case, contexts):
     outer, inner = (transfer.src, transfer.dst) if read else (transfer.dst, transfer.src)
     assert inner.base not in endpoints
     endpoints[inner.base] = (outer.base, transfer.bytes, read)
+  if layout is not None:
+    # A reversed dispatch cannot win arbitration if its inputs still prefetch last.
+    assert [outer for outer, _, read in endpoints.values() if read] == [
+      f"global:{'ctx1_' if ctx else ''}{v['external']}" for ctx in contexts for v in kernel["ins"]
+    ]
   for _, _, role in dispatches:
     ctx = role.context_id
     for slot, view in zip(role.actuals, views, strict=True):

@@ -42,6 +42,7 @@ from pipeline_validator.package.binding_ir import canonical
 from pipeline_validator.package.cu_operand import operand_stream
 
 REGRADE_SCHEMA = "cn_cu_regrade/v1"
+ASYMMETRIC_SCHEMA = "cn_cu_asymmetric_onetile/v1"
 RUN_END_SCHEMA = "cn_cu_run_end/v1"
 REJECT_KINDS = frozenset({"out_of_range", "stale_generation", "write_readonly"})
 
@@ -248,12 +249,6 @@ def quad_hold(base: dict[str, Any]) -> dict[str, Any]:
 
 
 def compare_quad(base: dict[str, Any], control: dict[str, Any], name: str) -> None:
-  def grants(result: dict[str, Any]) -> list[int]:
-    tasks = result["witnesses"]["tasks"]
-    return sorted(
-      (int(c) for c in tasks), key=lambda c: tasks[c if c in tasks else str(c)]["phase"]["accepted"]
-    )
-
   def flags(result: dict[str, Any]) -> dict[int, dict[str, Any]]:
     return {row["ctx_slot"]: row for row in result["flags"]}
 
@@ -263,11 +258,20 @@ def compare_quad(base: dict[str, Any], control: dict[str, Any], name: str) -> No
     or flags(control) != flags(base)
   ):
     fail("quad perturbation changed the workload, output or architectural flags")
-  if name == "hold":
-    inject = control["inject"]
+  _compare_pool_control(base["witnesses"], control["witnesses"], name, control.get("inject", {}))
 
+
+def _compare_pool_control(base: dict, control: dict, name: str, inject: dict) -> None:
+  """Compare actual grants and returns, never just the order of dispatch requests."""
+  def grants(result: dict) -> list[int]:
+    tasks = result["tasks"]
+    return sorted(
+      (int(c) for c in tasks), key=lambda c: tasks[c if c in tasks else str(c)]["phase"]["accepted"]
+    )
+
+  if name == "hold":
     def delivered(result: dict[str, Any]) -> int:
-      task = next(t for c, t in result["witnesses"]["tasks"].items() if int(c) == inject["ctx"])
+      task = next(t for c, t in result["tasks"].items() if int(c) == inject["ctx"])
       return next(
         p["delivered"]
         for chain in task["chains"]
@@ -281,8 +285,8 @@ def compare_quad(base: dict[str, Any], control: dict[str, Any], name: str) -> No
   elif name == "reversed":
     if grants(control) != grants(base)[::-1]:
       fail("reversing the dispatch did not reverse the actual phase grants")
-    base_tasks = base["witnesses"]["tasks"]
-    control_tasks = control["witnesses"]["tasks"]
+    base_tasks = base["tasks"]
+    control_tasks = control["tasks"]
     for c, task in base_tasks.items():
       other = control_tasks[c if c in control_tasks else str(c)]
       if set(task["phase"]["mapping"]) == set(other["phase"]["mapping"]):
@@ -298,6 +302,7 @@ def check_admissions(
   services: dict[str, Any],
   *,
   multi: bool,
+  programs: dict[int, CuProgram] | None = None,
 ) -> None:
   """Reconcile ordered dispatches with W1 capacity, private L2 backing and PROGRAM pins."""
   tasks = window["admissions"]
@@ -323,11 +328,23 @@ def check_admissions(
   capacity = services["capacity"]
   live, closed = capacity["admitted"], capacity["closed"]
   count = len(tasks)
-  pairs = program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
+  if programs is not None and (
+    not multi
+    or tuple(programs) != pins
+    or program.slots_by_context != {c: p.slot for c, p in programs.items()}
+    or len({p.setup.slot_address for p in programs.values()}) != count
+    or len({p.image.package_hash for p in programs.values()}) != count
+  ):
+    fail("composite dispatch does not bind a distinct PROGRAM to each owner")
+  selected = programs if programs is not None else dict.fromkeys(pins, program)
+  pairs = {
+    ctx: p.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
+    for ctx, p in selected.items()
+  }
   if (
     len(live) != count
     or len(live[-1]["holders"]) != count
-    or live[-1]["used_pairs"] != pairs * count
+    or live[-1]["used_pairs"] != sum(pairs.values())
     or len({h["txn_id"] for h in live[-1]["holders"]}) != count
     or closed["holders"]
     or closed["used_pairs"]
@@ -342,9 +359,12 @@ def check_admissions(
     refs = prog["admitted"]
     if len(refs) != count or prog["releases"] != count:
       fail("incomplete PROGRAM reference closure")
-  setup = program.setup
+    if programs is not None and len({uint(ref, "ready_seq") for ref in refs}) != count:
+      fail("distinct PROGRAM installs require independent READY messages")
   for index, (task, snapshot) in enumerate(zip(tasks, live, strict=True)):
     owner = task["owner"]
+    ctx = owner["ctx_slot"]
+    setup = selected[ctx].setup
     holders = [h for h in live[-1]["holders"] if h["owner"] == owner and h["state"] == "accepted"]
     if len(holders) != 1:
       fail("wrong admitted owner in W1 capacity snapshot")
@@ -355,10 +375,15 @@ def check_admissions(
         or ref["epoch"] != setup.program_epoch
         or ref["slot_address"] != setup.slot_address
         or ref["bytes_served"] != setup.text_bytes
-        or not 1 <= ref["refs"] <= count
+        or not 1 <= uint(ref, "refs") <= (1 if programs is not None else count)
       ):
         fail("wrong admitted owner or PROGRAM pin")
-    check_reservation(snapshot, owner, setup, program.target, pairs, holders[0]["txn_id"])
+    txn = holders[0]["txn_id"]
+    check_reservation(snapshot, owner, setup, program.target, pairs[ctx], txn)
+    if programs is not None and snapshot is not live[-1]:
+      # The first Task's acceptance alone cannot prove its original charge
+      # was still held when the other, differently-sized Task was admitted.
+      check_reservation(live[-1], owner, setup, program.target, pairs[ctx], txn)
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
@@ -404,7 +429,7 @@ def _read_retirements(path: Path) -> list[tuple[int, abi.NativeRetirement]]:
   return records
 
 
-def _load_scenario_doc(scenario: Path) -> dict[str, Any]:
+def _read_scenario(scenario: Path) -> dict[str, Any]:
   if not scenario.is_file():
     raise CaptureError("INCOMPLETE", f"missing scenario: {scenario}")
   try:
@@ -415,17 +440,23 @@ def _load_scenario_doc(scenario: Path) -> dict[str, Any]:
     raise CaptureError("input_error", f"invalid scenario {scenario}: {exc}") from exc
   if not isinstance(doc, dict):
     raise CaptureError("input_error", f"expected scenario mapping in {scenario}")
-  if doc.get("schema") == "cn_cu_onetile/v1":
-    return doc
-  if "schema" not in doc and isinstance(doc.get("case"), str) and doc["case"] in NATIVE_CASES:
-    return doc
-  raise CaptureError("input_error", f"unsupported scenario schema in {scenario}")
+  return doc
 
 
 def _build_schedule(
-  scenario: Path, *, library: Path | None, config: Path | None = None, require_library: bool
+  scenario: Path,
+  *,
+  library: Path | None,
+  config: Path | None = None,
+  require_library: bool,
+  doc: dict[str, Any] | None = None,
 ) -> CuSchedule:
-  doc = _load_scenario_doc(scenario)
+  if doc is None:
+    doc = _read_scenario(scenario)
+  if doc.get("schema") != "cn_cu_onetile/v1" and not (
+    "schema" not in doc and isinstance(doc.get("case"), str) and doc["case"] in NATIVE_CASES
+  ):
+    raise CaptureError("input_error", f"unsupported scenario schema in {scenario}")
   try:
     if "schema" in doc:
       plan_doc = doc
@@ -444,7 +475,9 @@ def _build_schedule(
     raise CaptureError("INCOMPLETE", f"missing or malformed scenario artifact: {exc}") from exc
 
 
-def _check_run_seal(out: Path) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+def _check_run_seal(
+  out: Path, *, manifest_keys: frozenset[str] = _MANIFEST_KEYS
+) -> tuple[dict[str, Any], dict[str, Any], str, str]:
   if not out.is_dir():
     raise CaptureError("INCOMPLETE", f"missing run directory: {out}")
   incomplete = out / "incomplete.json"
@@ -487,10 +520,10 @@ def _check_run_seal(out: Path) -> tuple[dict[str, Any], dict[str, Any], str, str
     fail(f"{report_path}: verdict is {top_verdict!r}, expected 'PASS'")
   if not isinstance(top_report.get("runs"), dict):
     raise CaptureError("INCOMPLETE", f"{report_path}: missing or invalid 'runs' mapping")
-  missing_manifest = sorted(_MANIFEST_KEYS - set(top_manifest))
+  missing_manifest = sorted(manifest_keys - set(top_manifest))
   if missing_manifest:
     raise CaptureError("INCOMPLETE", f"{manifest_path}: missing fields {', '.join(missing_manifest)}")
-  extra_manifest = sorted(set(top_manifest) - _MANIFEST_KEYS)
+  extra_manifest = sorted(set(top_manifest) - manifest_keys)
   if extra_manifest:
     raise CaptureError("input_error", f"{manifest_path}: unexpected fields {', '.join(extra_manifest)}")
   return top_manifest, top_report, report_sha, manifest_sha
@@ -744,6 +777,18 @@ class AuthenticatedMulti:
   instances: int
 
 
+def _check_case_directory(dest: Path) -> None:
+  if not dest.is_dir():
+    raise CaptureError("INCOMPLETE", f"missing case directory: {dest}")
+  for marker in (
+    dest / "incomplete.json",
+    dest / "normal/incomplete.json",
+    dest / "passive/incomplete.json",
+  ):
+    if marker.exists():
+      raise CaptureError("INCOMPLETE", f"incomplete capture marker present: {marker}")
+
+
 def _regrade_case_inner(
   schedule: CuSchedule,
   mode: str,
@@ -759,15 +804,7 @@ def _regrade_case_inner(
 ) -> tuple[dict[str, Any], dict[str, Any] | None, AuthenticatedMulti | None]:
   if mode not in schedule.modes:
     raise CaptureError("input_error", f"{dest}: unscheduled mode {mode!r}")
-  if not dest.is_dir():
-    raise CaptureError("INCOMPLETE", f"missing case directory: {dest}")
-  for marker in (
-    dest / "incomplete.json",
-    dest / "normal/incomplete.json",
-    dest / "passive/incomplete.json",
-  ):
-    if marker.exists():
-      raise CaptureError("INCOMPLETE", f"incomplete capture marker present: {marker}")
+  _check_case_directory(dest)
 
   instances = schedule.instances
   multi = instances > 1
@@ -1015,12 +1052,45 @@ def authenticate_terminal_case(
   return capture, graded
 
 
+def _check_run_members(out: Path, top_report: dict, expected_keys: list[str]) -> None:
+  published_runs: dict[str, Any] = top_report["runs"]
+  missing_cases = [k for k in expected_keys if k not in published_runs]
+  if missing_cases:
+    raise CaptureError(
+      "INCOMPLETE", f"{out / 'report.json'}: missing expected case(s): {', '.join(missing_cases)}"
+    )
+  expected_set = set(expected_keys)
+  extra_cases = sorted(set(published_runs) - expected_set)
+  if extra_cases:
+    raise CaptureError(
+      "input_error", f"{out / 'report.json'}: unexpected extra case(s): {', '.join(extra_cases)}"
+    )
+
+  expected_modes = {key.partition("/")[0] for key in expected_keys}
+  for child in sorted(out.iterdir()):
+    if not child.is_dir():
+      continue
+    if child.name not in expected_modes:
+      raise CaptureError("input_error", f"{child}: unexpected mode directory outside schedule")
+    for sub in sorted(child.iterdir()):
+      if sub.is_dir() and f"{child.name}/{sub.name}" not in expected_set:
+        raise CaptureError("input_error", f"{sub}: unexpected case directory outside schedule")
+  for key in expected_keys:
+    if not (out / key).is_dir():
+      raise CaptureError("INCOMPLETE", f"missing expected case directory: {out / key}")
+
+
 def regrade_plan(scenario: Path, out: Path, *, library: Path) -> dict[str, Any]:
-  """Read-only regrade of one sealed cn_cu_onetile/v1 or W6 run directory."""
+  """Read-only regrade of a sealed oneTile, asymmetric AT-02 or W6 run directory."""
+  doc = _read_scenario(scenario)
+  if doc.get("schema") == ASYMMETRIC_SCHEMA:
+    from hardware.coral_nexus.verification.checkers import cu_asymmetric_check
+
+    return cu_asymmetric_check.regrade_plan(scenario, out, library=library)
   top_manifest, top_report, report_sha, manifest_sha = _check_run_seal(out)
   if not library.is_file():
     raise CaptureError("input_error", f"missing library: {library}")
-  schedule = _build_schedule(scenario, library=library, require_library=True)
+  schedule = _build_schedule(scenario, library=library, require_library=True, doc=doc)
   actual_lib_sha = file_sha256(library)
   if schedule.meta is None or schedule.meta.get("library_sha256") != actual_lib_sha:
     raise CaptureError("input_error", f"{library}: digest differs from build receipt")
@@ -1057,31 +1127,8 @@ def regrade_plan(scenario: Path, out: Path, *, library: Path) -> dict[str, Any]:
       if schedule.instances == 4 and mode == "dual":
         expected_keys.extend(("dual/hold", "dual/reversed"))
 
-  published_runs: dict[str, Any] = top_report["runs"]
-  missing_cases = [k for k in expected_keys if k not in published_runs]
-  if missing_cases:
-    raise CaptureError(
-      "INCOMPLETE", f"{out / 'report.json'}: missing expected case(s): {', '.join(missing_cases)}"
-    )
-  expected_set = set(expected_keys)
-  extra_cases = sorted(set(published_runs) - expected_set)
-  if extra_cases:
-    raise CaptureError(
-      "input_error", f"{out / 'report.json'}: unexpected extra case(s): {', '.join(extra_cases)}"
-    )
-
-  expected_modes = set(schedule.modes)
-  for child in sorted(out.iterdir()):
-    if not child.is_dir():
-      continue
-    if child.name not in expected_modes:
-      raise CaptureError("input_error", f"{child}: unexpected mode directory outside schedule")
-    for sub in sorted(child.iterdir()):
-      if sub.is_dir() and f"{child.name}/{sub.name}" not in expected_set:
-        raise CaptureError("input_error", f"{sub}: unexpected case directory outside schedule")
-  for key in expected_keys:
-    if not (out / key).is_dir():
-      raise CaptureError("INCOMPLETE", f"missing expected case directory: {out / key}")
+  _check_run_members(out, top_report, expected_keys)
+  published_runs = top_report["runs"]
 
   cases: dict[str, dict[str, Any]] = {}
   identities: dict[str, dict[str, Any] | None] = {}

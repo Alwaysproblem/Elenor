@@ -106,6 +106,7 @@ class Phase:
   waits: dict[int, dict] = field(default_factory=dict)
   loads: dict[int, int] = field(default_factory=dict)
   retired_flags: dict[int, int] = field(default_factory=dict)
+  retirement_identity_sha256: str | None = None
 
 
 def bind_phase(
@@ -172,7 +173,7 @@ def bind_phase(
     binding = ChainBinding(grant, ordinal, a["incarnation"], slot, rule["bank"], grant.instances[slot])
     chains[ordinal] = Chain(binding, a)
   by_seq = {a["op_seq"]: a for a in actions}
-  if len(by_seq) != len(actions) or set(chains) != set(range(3 if stream else demand)):
+  if len(by_seq) != len(actions) or set(chains) != set(range(len(chain_actions))):
     fail("missing logical chain or duplicate helper sequence")
   return Phase(grant, entry, identity.text_base, selector, chains, by_seq, stream=stream)
 
@@ -189,9 +190,11 @@ def _pcs(text: bytes, loops: list[dict]) -> Iterator[int]:
 
 
 class _Replay:
-  def __init__(self, phase: Phase, program: Any, kernel: dict, progress: dict):
+  def __init__(
+    self, phase: Phase, program: Any, kernel: dict, progress: dict, *, asymmetric: bool
+  ):
     self.phase = phase
-    self.quad = program.target["capabilities"]["physical_instance_count"] == 4
+    self.direct = asymmetric or program.target["capabilities"]["physical_instance_count"] == 4
     self.text = program.image.text
     self.pcs = _pcs(self.text, progress["loops"])
     self.operations = kernel["setup_policy"]["operations"]
@@ -225,7 +228,7 @@ class _Replay:
     ):
       fail(f"retirement differs from loaded instruction/owner stream at op_seq={seq}")
     self.seq += 1
-    if self.quad:
+    if self.direct:
       if uint(r, "replace_fflags", 1):
         fail("unexpected flag replacement in dual-chain program")
       if uint(r, "flags_valid", 1) and (bits := uint(r, "fflags", 5)):
@@ -256,7 +259,7 @@ class _Replay:
       phase.waits[rs] = {"action": action, "op_seq": seq, "retired": edge}
       if action["stage"] == "chain_open":
         selector.complete(phase.chains[action["logical_chain"]].binding)
-    elif op == "vle16.v" and (phase.stream or self.quad):
+    elif op == "vle16.v" and (phase.stream or self.direct):
       self.inputs[(word >> 7) & 31] = seq
       phase.loads[seq] = edge
     elif op == "nexus.cu.chain.end":
@@ -299,7 +302,7 @@ class _Replay:
       self.selection = None
       if matrix.step == "drain":
         self.wide_rows[(word >> 7) & 31] = parent
-      if matrix.step == "mac" and (phase.stream or self.quad):
+      if matrix.step == "mac" and (phase.stream or self.direct):
         vs2 = (word >> 20) & 31
         parent.sources = tuple(self.inputs.pop(reg) for reg in (vs2, vs2 + 4, rs, rs + 4))
     elif op == "vfncvtbf16.f.f.w":
@@ -337,9 +340,16 @@ def replay_instructions(
   progress: dict,
   first: int,
   last: int,
+  *,
+  asymmetric: bool = False,
 ) -> str | None:
-  tasks = {c: _Replay(p, programs[c], kernels[c], progress[c]) for c, p in phases.items()}
-  identity = hashlib.sha256() if any(task.quad for task in tasks.values()) else None
+  tasks = {
+    c: _Replay(p, programs[c], kernels[c], progress[c], asymmetric=asymmetric) for c, p in phases.items()
+  }
+  identity = hashlib.sha256() if any(task.direct for task in tasks.values()) else None
+  # Different schedules interleave the two ELFs differently. Also bind
+  # architectural order per owner so control runs can compare like with like.
+  owners = {ctx: hashlib.sha256() for ctx in phases} if asymmetric else {}
   previous = (first, -1)
   with path.open("rb") as stream:
     for line in stream:
@@ -358,9 +368,14 @@ def replay_instructions(
       previous = edge, lane
       if identity is not None:
         # Native order, not per-owner order or a hash of the reported summary.
-        identity.update(struct.pack("<7I", 0, *words[:6]))
+        packed = struct.pack("<7I", 0, *words[:6])
+        identity.update(packed)
+        if asymmetric:
+          owners[words[0]].update(packed)
       retirement = dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))
       tasks[retirement["ctx_slot"]].accept(retirement, edge)
-  for task in tasks.values():
+  for ctx, task in tasks.items():
     task.finish()
+    if asymmetric:
+      task.phase.retirement_identity_sha256 = owners[ctx].hexdigest()
   return identity.hexdigest() if identity is not None else None

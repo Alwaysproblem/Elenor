@@ -446,6 +446,171 @@ def _check_n3_witness(
   return not reasons, reasons, summary
 
 
+def _asymmetric_routes(w: dict, owners: set[int]) -> dict[tuple[int, int], int] | None:
+  """Resolve the two slot grants and the single slot grant, never a fixed partition."""
+  tasks = _int_key_dict(w.get("tasks"))
+  if not tasks or tasks.keys() != owners:
+    return None
+  routes = {}
+  for ctx, task in tasks.items():
+    if not isinstance(task, dict) or not isinstance(task.get("owner"), dict):
+      return None
+    phase = task.get("phase")
+    masks = phase.get("mapping") if isinstance(phase, dict) else None
+    if (
+      not _is_nonneg_int(task["owner"].get("ctx_slot"))
+      or task["owner"]["ctx_slot"] != ctx
+      or not isinstance(masks, list)
+      or len(masks) != 2
+    ):
+      return None
+    for slot, mask in enumerate(masks):
+      if not _is_nonneg_int(mask) or mask >= 8 or mask.bit_count() != int(slot < (2, 1)[ctx]):
+        return None
+      if mask:
+        routes[ctx, slot] = mask.bit_length() - 1
+  return routes if len(set(routes.values())) == len(routes) else None
+
+
+def _covers_pool(rows: Any, routes: dict[tuple[int, int], int], bank_key: str | None = None) -> bool:
+  """A single sampled grant or live-bank witness must cover the exact selected routes."""
+  remaining = {(0, 0, 0), (0, 1, 0), (1, 0, 0)}
+  if bank_key:
+    remaining.add((1, 0, 1))
+  if not isinstance(rows, list) or len(rows) != len(remaining):
+    return False
+  for row in rows:
+    if not isinstance(row, dict):
+      return False
+    ctx, slot, p = row.get("ctx_slot"), row.get("logical_slot"), row.get("instance")
+    bank = row.get(bank_key) if bank_key else 0
+    if (
+      not _is_nonneg_int(ctx)
+      or not _is_nonneg_int(slot)
+      or not _is_nonneg_int(p)
+      or not _is_nonneg_int(bank)
+      or (ctx, slot, bank) not in remaining
+      or routes.get((ctx, slot)) != p
+    ):
+      return False
+    remaining.remove((ctx, slot, bank))
+  return True
+
+
+def _selected_macs(rows: Any, edges: Any, selected: dict[int, int], *, cross: bool) -> bool:
+  if (
+    not isinstance(rows, list)
+    or not isinstance(edges, list)
+    or not all(_is_nonneg_int(e) for e in edges)
+    or len(rows) != len(edges)
+    or edges != sorted(set(edges))
+  ):
+    return False
+  for row, edge in zip(rows, edges, strict=True):
+    if not _is_valid_mac_edge(row, require_cross_task=cross) or row["edge"] != edge:
+      return False
+    participants = row["instances"]
+    if len({it["instance"] for it in participants}) != len(participants) or any(
+      selected.get(it["instance"]) != it["ctx_slot"] for it in participants
+    ):
+      return False
+  return True
+
+
+def _check_asymmetric_witness(
+  cases: dict[str, dict[str, Any]], contracts: _Contracts
+) -> tuple[bool, list[str], dict[str, Any]]:
+  """AT-02 supplement. The C/D pipeline requirement is intentionally separate."""
+  reasons: list[str] = []
+  summary: dict[str, Any] = {}
+  for key, case in cases.items():
+    w = case["witnesses"]
+    pool = w["asymmetric"]
+    owners = {"ctx0/base": {0}, "ctx1/base": {1}, "dual/base": {0, 1}}[key]
+    routes = _asymmetric_routes(w, owners)
+    by_ctx = _int_key_dict(pool.get("by_context"))
+    local = _int_key_dict(pool.get("by_context_witnesses"))
+    if (
+      not routes or not by_ctx or not local or by_ctx.keys() != owners or local.keys() != owners
+      or (0 in owners and not by_ctx[0])
+      or (1 in owners and by_ctx[1] != [])
+      or any(
+        not _selected_macs(
+          local[ctx], by_ctx[ctx], {p: c for (c, _), p in routes.items() if c == ctx}, cross=False
+        )
+        for ctx in owners
+      )
+    ):
+      reasons.append(f"{key}: invalid N3 grants or per-Task physical MAC intersection")
+      continue
+    fact = {
+      "witness": "asymmetric",
+      "by_context_common_mac_counts": {f"ctx{c}": len(by_ctx[c]) for c in sorted(owners)},
+      "physical_instance_count": len(routes),
+      "counts": _sanitized_counts(w.get("counts"), contracts),
+    }
+    if key == "dual/base":
+      grant, live = pool.get("full_grant"), pool.get("four_live")
+      if (
+        not isinstance(grant, dict)
+        or not _is_nonneg_int(grant.get("edge"))
+        or not _covers_pool(grant.get("instances"), routes)
+        or not isinstance(live, dict)
+        or not _is_nonneg_int(live.get("edge"))
+        or not _covers_pool(live.get("banks"), routes, "am_bank")
+      ):
+        reasons.append(f"{key}: N3 requires simultaneous 2+1 grants and four live AM banks")
+        continue
+      common, cross = w.get("common_mac_edges"), pool.get("cross_task")
+      if not cross or not _selected_macs(common, cross, {p: c for (c, _), p in routes.items()}, cross=True):
+        reasons.append(f"{key}: missing or misrouted cross-Task N3 MAC work")
+        continue
+      three = [r["edge"] for r in common if len(r["instances"]) == 3]
+      if pool.get("all_three") != three:
+        reasons.append(f"{key}: three-way MAC edges differ from physical participants")
+        continue
+      fact.update(
+        full_grant_edge=grant["edge"],
+        four_live_edge=live["edge"],
+        live_bank_count=len(live["banks"]),
+        cross_task_common_mac_edge_count=len(cross),
+        three_way_edge_count=len(three),
+      )
+    summary[key] = fact
+  return not reasons, reasons, summary
+
+
+def _asymmetric_cases(cases: dict[str, dict[str, Any]]) -> bool:
+  """Only these two verified interruptions may accompany the successful N3 controls."""
+  cancels = {"dual/cancel0": 0, "dual/cancel1": 1}
+  if cases.keys() != {"ctx0/base", "ctx1/base", "dual/base", "dual/reversed", "dual/hold", *cancels}:
+    return False
+  for key, case in cases.items():
+    w = case.get("witnesses")
+    if (
+      not isinstance(w, dict)
+      or w.get("instances") != 3
+      or not isinstance(pool := w.get("asymmetric"), dict)
+      or _is_w6_witness(w) != (key in cancels)
+    ):
+      return False
+    if key in cancels:
+      ctx = cancels[key]
+      routes = _asymmetric_routes(w, {0, 1})
+      if (
+        w["case"] != f"cancel{ctx}"
+        or w["trigger"] != "dual_mac"
+        or not _is_nonneg_int(w["trigger_edge"])
+        or not _is_nonneg_int(pool.get("target_ctx"))
+        or pool["target_ctx"] != ctx
+        or case.get("inject") != {"mode": "dual", "trigger": "dual_mac", "ctx": ctx}
+        or not routes
+        or not _covers_pool(pool.get("routes"), routes, "bank")
+      ):
+        return False
+  return True
+
+
 def _check_n2_witness(
   cases: dict[str, dict[str, Any]], contracts: _Contracts
 ) -> tuple[bool, list[str], dict[str, Any]]:
@@ -627,6 +792,7 @@ class ConfigSpec:
 CONFIG_SPECS: dict[str, ConfigSpec] = {
   "B": ConfigSpec(1, None, "cu_c2_n3_rvv", False, _check_b_witness),
   "N2": ConfigSpec(2, None, "cu_c2_n3_rvv", False, _check_n2_witness),
+  "N3": ConfigSpec(3, "cu_c2_n3", None, False, _check_asymmetric_witness),
   "C": ConfigSpec(3, None, "cu_c2_n3_rvv", False, _check_n3_witness, needs_pipeline=True),
   "D": ConfigSpec(3, "cu_c2_n3_rvv", None, False, _check_n3_witness, needs_pipeline=True),
   "N4": ConfigSpec(4, None, "cu_c2_n3_rvv", False, _check_n4_witness),
@@ -641,7 +807,12 @@ def _check_config_match(
 ) -> str | None:
   spec = CONFIG_SPECS[cfg]
   all_w6 = all(_is_w6_witness(c.get("witnesses")) for c in observed.values())
-  if any(_is_w6_witness(c.get("witnesses")) for c in observed.values()) != all_w6:
+  if cfg == "N3":
+    if not _asymmetric_cases(observed):
+      return "N3 requires the complete asymmetric 2+1 plan with both owner-targeted W6 cancellations"
+  elif any(isinstance(w := c.get("witnesses"), dict) and "asymmetric" in w for c in observed.values()):
+    return "asymmetric evidence is exclusive to configuration N3"
+  elif any(_is_w6_witness(c.get("witnesses")) for c in observed.values()) != all_w6:
     return "mixed W6 terminal and normal cases in one run"
   if spec.is_terminal != all_w6:
     return (
@@ -844,6 +1015,11 @@ def _eval_cu_row(
 
   try:
     regrade = regrade_plan(refs["scenario"], run_dir, library=refs["library"])
+    if cfg == "N3":
+      from hardware.coral_nexus.verification.checkers.cu_regrade import ASYMMETRIC_SCHEMA, _read_scenario
+
+      if _read_scenario(refs["scenario"]).get("schema") != ASYMMETRIC_SCHEMA:
+        return done("input_error", ["N3 requires the registered asymmetric oneTile plan"])
   except CaptureError as exc:
     verdict, reason = _classify_capture_error(exc)
     if verdict == "INCOMPLETE" and pre_fail:
@@ -869,10 +1045,11 @@ def _eval_cu_row(
     and 1 <= instances <= 4
     and isinstance(cases, dict)
     and cases
+    and all(isinstance(c, dict) for c in cases.values())
   ):
     return done("FAIL", ["regrade_plan returned malformed target, instances or cases"])
 
-  observed = {
+  observed = cases if cfg == "N3" else {
     k: v for k, v in cases.items() if not (isinstance(v, dict) and v.get("kind") == "missing_policy")
   }
   if not observed:

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +17,7 @@ from ..execution_ir import GlobalBinding
 from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package import LoadedPackage, PackageError, load_file, parse_strict
-from ..package.binding_ir import canonical, slot_program_id_map
+from ..package.binding_ir import canonical, layouts_coexist, slot_program_id_map
 from ..package.cu_policy_contract import OPERATION_SCHEMA
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
@@ -133,6 +134,45 @@ def load_program_release(scenario_path: Path, package_root: Path, *, config_path
     if limits[field] != geometry[field]:
       raise PackageError("TARGET_MISMATCH", f"$.slot_geometry.{field}")
   return ProgramRelease(scenario, packages, bindings, ResidencyStorage.from_slot_freeze(freeze))
+
+
+def compose_exec_releases(
+  sources: dict[str, ProgramRelease], bindings: dict[str, GlobalBinding]
+) -> ProgramRelease:
+  """Select fixed linked slots from separately verified releases, never synthesize a freeze.
+
+  The in-memory index only supplies the PROGRAM upload locations. The original
+  per-image program IDs, hashes, freeze links and Slot addresses are immutable.
+  """
+  if set(sources) != {"A", "B"} or sources["A"].storage != sources["B"].storage:
+    raise PackageError("CU_RELEASE_IDENTITY", "$.slot_geometry", "incompatible program storage")
+  storage = sources["A"].storage
+  slots = {}
+  packages = {}
+  ranges = [(b.base_iova, b.base_iova + b.size_bytes) for b in bindings.values()]
+  for slot, source in sources.items():
+    image = source.packages[slot]
+    pin = image.view["binding_manifest"]["kernels"][0]["linked_slot"]
+    spec = source.scenario["slots"][slot]
+    base = spec["hbm_iova"]
+    if (
+      pin["slot"] != slot
+      or pin["freeze_sha256"] != source.scenario["release"]["freeze_sha256"]
+      or image.package_hash != spec["package_hash"]
+      or type(base) is not int
+      or base < 0
+    ):
+      raise PackageError("CU_RELEASE_IDENTITY", f"$.slots.{slot}", "mismatched linked source")
+    ranges.append((base, base + len(image.text)))
+    slots[slot] = spec
+    packages[slot] = image
+  ranges.sort()
+  layouts_coexist(packages["A"].view, packages["B"].view)
+  if any(low < high for (_, high), (low, _) in pairwise(ranges)):
+    raise PackageError("CU_RELEASE_IDENTITY", "$.slots", "overlapping PROGRAM or private HBM sources")
+  if ranges[-1][1] > HardwareConfig().hbm_capacity_bytes:
+    raise PackageError("CU_RELEASE_IDENTITY", "$.slots", "out-of-range PROGRAM or private HBM source")
+  return ProgramRelease({"slots": slots}, packages, bindings, storage)
 
 
 def cu_staging_commit(

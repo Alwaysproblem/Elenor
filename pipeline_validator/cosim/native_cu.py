@@ -189,6 +189,21 @@ def _exercise(port: _Port, kind: str, action: int, operand: int, hold: int) -> N
     raise CosimInputError("rejected CU stimulus")
 
 
+def _check_program_retirements(retirements, admissions, programs: dict[int, CuProgram]) -> None:
+  """Do not let the other slot's valid text legitimize a crossed PC or an unowned retirement."""
+  by_ctx: dict[int, list] = {ctx: [] for ctx in programs}
+  for item in retirements:
+    ctx = item[1].field("ctx_slot")
+    if ctx not in by_ctx:
+      fail("retirement from an unscheduled Context")
+    by_ctx[ctx].append(item)
+  for ctx, rows in by_ctx.items():
+    selected = programs[ctx]
+    stats, errors = check_retirements(rows, admissions, selected.image.text, selected.setup.text_base)
+    if errors or ctx not in stats:
+      fail(f"ctx{ctx}: missing or invalid sealed retirement: {errors}")
+
+
 def _run(
   program: CuProgram,
   library: Path,
@@ -200,6 +215,8 @@ def _run(
   stream: bool,
   directory: Path,
   normal: Path | None,
+  *,
+  programs: dict[int, CuProgram] | None = None,
 ) -> dict:
   directory.mkdir(parents=True)
   kind = inject.get("kind")
@@ -207,8 +224,20 @@ def _run(
   instances = program.target["capabilities"]["physical_instance_count"]
   multi = instances > 1
   dispatches = {r.context_id: (ordinal, r.role_id) for ordinal, _, r in collect_dispatches(program.entry)}
-  setup = program.setup
-  pairs = program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
+  if programs is None:
+    if program.slots_by_context is not None:
+      raise CosimInputError("a composite schedule requires per-Context program identities")
+    selected = dict.fromkeys(cases, program)
+  else:
+    if programs.keys() != cases.keys() or program.slots_by_context != {
+      c: p.slot for c, p in programs.items()
+    }:
+      raise CosimInputError("per-Context program identities disagree with scheduled slots")
+    selected = programs
+  setups = {ctx: p.setup for ctx, p in selected.items()}
+  slot_counts = {p.slot: 0 for p in selected.values()}
+  for p in selected.values():
+    slot_counts[p.slot] += 1
   port = _Port(program, library, directory, inject)
   store = ByteStore()
   try:
@@ -248,6 +277,9 @@ def _run(
             fail("Task admitted outside its unique pinned dispatch")
           admissions[key] = record
           live = machine.admission.cu_budget_snapshot(ticket.tile_id)
+          bound = selected[ticket.ctx_slot]
+          setup = setups[ticket.ctx_slot]
+          pairs = bound.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
           check_reservation(live, record["owner"], setup, program.target, pairs, ticket.txn_id)
           if len(admissions) == len(cases):
             holders = [row["owner"] for row in live["holders"]]
@@ -257,14 +289,15 @@ def _run(
             storage.extend(private_storage(ticket, used))
             # A shared pending install and a later warm hit are both legal, but
             # each accepted ticket must own a distinct reference to this image.
-            view = machine.program_table.view(prepared.images[program.slot], ticket.tile_id)
+            view = machine.program_table.view(prepared.images[bound.slot], ticket.tile_id)
+            admitted = sum(selected[ctx].slot == bound.slot for ctx, _ in admissions)
             if (
               view is None
               or not ticket.program_ref_owned
               or view.epoch != setup.program_epoch
               or view.slot_address != setup.slot_address
               or view.bytes_served != setup.text_bytes
-              or not len(admissions) <= view.refs <= len(cases)
+              or not admitted <= view.refs <= slot_counts[bound.slot]
               or ticket.bind_program != {**view.identity.wire_fields(), "program_epoch": view.epoch}
             ):
               fail("accepted Task without its own Loader-verified PROGRAM reference")
@@ -319,8 +352,8 @@ def _run(
       or final["reserves"] != len(reservations)
     ):
       fail("W1 capacity reservation or release imbalance")
-    image = program.image
-    base = image.view["image"]["link_layout"]["text_base"]
+    if programs is not None:
+      _check_program_retirements(window.retirements, admissions, programs)
     flags = []
     outputs = {}
     for name, expected in inputs.items():
@@ -354,13 +387,16 @@ def _run(
     else:
       if faults or group.sequencer.faulted:
         fail(f"unexpected DUT fault: {faults}")
-      stats, errors = check_retirements(window.retirements, admissions, image.text, base)
-      if errors or stats.keys() != cases.keys():
-        fail(f"missing or invalid sealed retirement: {errors}")
+      if programs is None:
+        image = program.image
+        base = image.view["image"]["link_layout"]["text_base"]
+        stats, errors = check_retirements(window.retirements, admissions, image.text, base)
+        if errors or stats.keys() != cases.keys():
+          fail(f"missing or invalid sealed retirement: {errors}")
       results = []
       while (result := port.read_vme_result()) is not None:
         results.append(result)
-      flags = task_flags(results, admissions, setup)
+      flags = task_flags(results, admissions, setups)
       if multi:
         check_task_events(port.task_events, admissions)
       for snapshot in flags:
@@ -403,12 +439,12 @@ def _run(
     }
     if port.terminal is not None:
       report.update(port.terminal.services(group, port, window))
-    if stream or port.terminal is not None or instances == 4:
+    if stream or port.terminal is not None or instances == 4 or programs is not None:
       report["retirement_identity_sha256"] = retirement_identity(window.retirements)
     if multi:
       released = group.admission.stats["program_references_released"]
-      resident = group.program_table.view(prepared.images[program.slot], port.tile_id)
-      if released != len(cases) or (resident is not None and resident.refs):
+      residents = (group.program_table.view(prepared.images[slot], port.tile_id) for slot in slot_counts)
+      if released != len(cases) or any(view is not None and view.refs for view in residents):
         fail("unbalanced PROGRAM references")
       report.update(
         task_events=port.task_events,

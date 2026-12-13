@@ -44,8 +44,8 @@ def _scheduled_chains(policy: dict, target: dict, contexts: set[int]) -> int:
   return len(chains)
 
 
-def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:
-  """No expected output is seeded. Names come from the authenticated policy, not the plan."""
+def binding_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:
+  """Only seed inputs whose complete extents and permissions match the sealed capabilities."""
   policy = kernel["setup_policy"]
   inputs = {}
   for ctx, case in cases.items():
@@ -60,17 +60,28 @@ def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict
           raise CosimInputError(f"ctx{ctx}: incompatible launch binding {key}")
         if access == "r":
           inputs[name] = data[key]
+  return inputs
+
+
+def check_chain_reference(case: Any, chains: int) -> None:
+  work = case.chain_pairs
+  if case.blocks != chains or len(work) != chains or min(work) <= 0 or sum(work) != case.pairs:
+    raise CosimInputError("oracle work differs from the scheduled logical chains")
+  if len(case.chain_vme_flags) != chains or len(case.chain_rvv_flags) != chains:
+    raise CosimInputError("missing per-chain oracle flags")
+  flags = set(zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True))
+  if len(flags) != chains:
+    raise CosimInputError("oracle flags cannot distinguish the logical chains")
+
+
+def task_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:
+  """No expected output is seeded. Names come from the authenticated policy, not the plan."""
+  policy = kernel["setup_policy"]
+  inputs = binding_inputs(program, cases, kernel)
   if program.scheduled_bindings is not None:
     chains = _scheduled_chains(policy, program.target, set(cases))
     for case in cases.values():
-      work = case.chain_pairs
-      if case.blocks != chains or len(work) != chains or min(work) <= 0 or sum(work) != case.pairs:
-        raise CosimInputError("oracle work differs from the scheduled logical chains")
-      if len(case.chain_vme_flags) != chains or len(case.chain_rvv_flags) != chains:
-        raise CosimInputError("missing per-chain oracle flags")
-      flags = set(zip(case.chain_vme_flags, case.chain_rvv_flags, strict=True))
-      if len(flags) != chains:
-        raise CosimInputError("oracle flags cannot distinguish the logical chains")
+      check_chain_reference(case, chains)
     if len(cases) == 2:
       a, b = cases.values()
       if (
@@ -200,7 +211,9 @@ def check_task_events(events: list[dict], admissions: dict[tuple[int, int], dict
 
 
 def task_flags(
-  results: list[VmeTaskResult], admissions: dict[tuple[int, int], dict], setup: CuSetupIdentity
+  results: list[VmeTaskResult],
+  admissions: dict[tuple[int, int], dict],
+  setup: CuSetupIdentity | dict[int, CuSetupIdentity],
 ) -> list[dict]:
   """Use the entire identity; Context, PC, op_seq or arrival order alone is not an owner."""
   flags = []
@@ -209,14 +222,16 @@ def task_flags(
     owner = (result.ctx_slot, result.ctx_generation)
     if result.task_key is None or not result.flags_valid or not result.vme_valid:
       raise CaptureError("INCOMPLETE", "missing terminal snapshot")
+    expected = setup.get(result.ctx_slot) if isinstance(setup, dict) else setup
     if (
       owner not in remaining
       or result.task_key.to_wire_fields() != admissions[owner]["owner"]["task_key"]
-      or result.program_id != setup.program_id
-      or result.program_version != setup.program_version
-      or result.package_hash != setup.package_hash
-      or result.program_epoch != setup.program_epoch
-      or result.slot_address != setup.slot_address
+      or expected is None
+      or result.program_id != expected.program_id
+      or result.program_version != expected.program_version
+      or result.package_hash != expected.package_hash
+      or result.program_epoch != expected.program_epoch
+      or result.slot_address != expected.slot_address
     ):
       fail("terminal ownership or multiplicity mismatch")
     remaining.remove(owner)

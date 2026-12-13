@@ -1,0 +1,9 @@
+schema: cn_cu_asymmetric_onetile/v1
+target: cu_c2_n3
+package_root: out/coral_nexus/T013/asymmetric/packages
+oracle_scenario: hardware/coral_nexus/verification/scenarios/cu_quad_oracle.yaml
+modes: [ctx0, ctx1, dual]
+max_cycles: 80000
+roles:
+  - { context: 0, slot: A, case: cu_dual_chain, release: cu_dual_chain }
+  - { context: 1, slot: B, case: cu_dual_chain, release: cu_banked_n3 }

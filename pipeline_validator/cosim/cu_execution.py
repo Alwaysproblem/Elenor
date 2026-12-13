@@ -39,6 +39,7 @@ class CuProgram:
   entry: ExecTileGroupTask
   descriptors: tuple
   scheduled_bindings: dict[str, GlobalBinding] | None = None
+  slots_by_context: dict[int, str] | None = None
 
   @property
   def bindings(self) -> dict[str, GlobalBinding]:
@@ -69,12 +70,17 @@ class CuProgram:
       cycle += 1
     group.begin_launch(self.program, self.bindings)
     prepared = prepare_exec_program_release(self.release, port=port, target=self.target, hbm=group.hbm)
-    identity = prepared.attach(group.program_table, 0)[self.slot]
+    identities = prepared.attach(group.program_table, 0)
     for role in self.entry.role_bindings.values():
       # Relocation changes the schedule's L2 names, never the sealed program identity.
       descriptors = self.descriptors if self.scheduled_bindings is None else tuple(launch_descriptors(role))
+      slot = self.slot
+      if self.slots_by_context is not None:
+        if role.context_id is None or role.context_id not in self.slots_by_context:
+          raise CosimInputError("missing pinned program identity for CU dispatch")
+        slot = self.slots_by_context[role.context_id]
       group.admission.register_launch(
-        self.entry.binding_id, role_id=role.role_id, identity=identity, descriptors=descriptors
+        self.entry.binding_id, role_id=role.role_id, identity=identities[slot], descriptors=descriptors
       )
     for name, data in inputs.items():
       binding = self.bindings[name]
@@ -84,6 +90,27 @@ class CuProgram:
     store.validate_seed_coverage()
     group.load_task(self.entry, input_bindings=self.bindings)
     return group, prepared, cycle
+
+
+def sealed_program(root: Path, slot: str, release: ProgramRelease):
+  image = release.packages[slot]
+  sealed = parse_compiled_program((root / slot / "compiled_program.json").read_text())
+  if sealed.artifact_hash != image.view["control_plane"]["artifact_hash"] or not isinstance(
+    sealed.entry, ExecTileGroupTask
+  ):
+    raise CosimInputError("control program is not the Loader-verified image's companion")
+  return sealed
+
+
+def compile_schedule(source: str, target: dict, bindings: dict[str, GlobalBinding]):
+  caps = target["capabilities"]
+  hw = HardwareConfig().with_overrides(num_tiles=caps["tile_count"])
+  sim = SimConfig(fidelity="full_memory", context_count=caps["context_count"])
+  program = compile_program(parse_workload_ir(source), hw, sim, binding_assumptions=bindings)
+  entry = load_program(program, hw, sim, actual_bindings=bindings).compiled.entry
+  if not isinstance(entry, ExecTileGroupTask):
+    raise CosimInputError("expected a standalone sealed Group program")
+  return hw, program, entry
 
 
 def compile_cu(
@@ -113,14 +140,7 @@ def compile_cu(
   except PackageError as exc:
     raise CosimInputError(str(exc)) from exc
   image = release.packages[slot]
-  sealed = parse_compiled_program((root / slot / "compiled_program.json").read_text())
-  if sealed.artifact_hash != image.view["control_plane"]["artifact_hash"] or not isinstance(
-    sealed.entry, ExecTileGroupTask
-  ):
-    raise CosimInputError("control program is not the Loader-verified image's companion")
-  caps = target["capabilities"]
-  hw = HardwareConfig().with_overrides(num_tiles=caps["tile_count"])
-  sim = SimConfig(fidelity="full_memory", context_count=caps["context_count"])
+  sealed = sealed_program(root, slot, release)
   source = sealed.source_ir
   scheduled = None
   if pins is not None:
@@ -144,10 +164,7 @@ def compile_cu(
     if (requests, pinned) != (1, 1):
       raise CosimInputError("expected one unpinned CU dispatch")
   bindings = release.bindings if scheduled is None else scheduled
-  program = compile_program(parse_workload_ir(source), hw, sim, binding_assumptions=bindings)
-  entry = load_program(program, hw, sim, actual_bindings=bindings).compiled.entry
-  if not isinstance(entry, ExecTileGroupTask):
-    raise CosimInputError("expected a standalone sealed Group program")
+  hw, program, entry = compile_schedule(source, target, bindings)
   dispatches = collect_dispatches(entry)
   (sealed_role,) = sealed.entry.role_bindings.values()
   descs = tuple(launch_descriptors(sealed_role))

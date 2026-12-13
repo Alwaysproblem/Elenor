@@ -13,6 +13,7 @@ import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hardware.coral_nexus.verification.checkers.cu_closure import (
   _ENGINE,
@@ -70,7 +71,24 @@ from pipeline_validator.package.cu_operand import operand_moves, operand_stream
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 from pipeline_validator.package.cu_progress import _PARENTS, _form, report_digest
 
+if TYPE_CHECKING:
+  from pipeline_validator.cosim.cu_asymmetric import AsymmetricLaunch
+
 _ACTION = {"move": "submit", "phase": "phase_open", "chain": "chain_open"}
+
+
+@dataclass(frozen=True, slots=True)
+class _Image:
+  kernel: dict
+  progress: dict
+  text: bytes
+  base: int
+  package_hash: str
+  epoch: int
+
+  @property
+  def policy(self) -> dict:
+    return self.kernel["setup_policy"]
 
 
 @dataclass(slots=True)
@@ -80,16 +98,27 @@ class TerminalCapture:
   services: dict
   retired: list[dict]
   identity: dict
-  kernel: dict
-  progress: dict
-  text: bytes
-  base: int
+  images: dict[int, _Image]
+  asymmetric: bool
   inputs: dict[str, bytes]
   case: dict
 
 
-def read_terminal_capture(normal: Path, passive: Path, **kwargs) -> TerminalCapture:
-  identity = kwargs["identity"]
+def read_terminal_capture(
+  normal: Path,
+  passive: Path,
+  *,
+  identity: dict,
+  inputs: dict[str, bytes],
+  case: dict,
+  images: dict[int, _Image] | None = None,
+  **shared,
+) -> TerminalCapture:
+  asymmetric = images is not None
+  if images is None:
+    scenario = identity["scenario"]
+    image = _Image(**shared, package_hash=scenario["package_hash"], epoch=identity["program_epoch"])
+    images = dict.fromkeys(scenario["pins"], image)
   n = uint(identity["scenario"], "instances")
   rows, window = read_pair(normal, passive, instances=n)
   for directory in (normal, passive):
@@ -103,7 +132,9 @@ def read_terminal_capture(normal: Path, passive: Path, **kwargs) -> TerminalCapt
     fail("passive observer changed the accepted service journal")
   with (passive / "retirements.jsonl").open() as stream:
     retired = [parse_strict(line) for line in stream]
-  return TerminalCapture(rows, window, parse_strict(service_bytes.decode()), retired, **kwargs)
+  return TerminalCapture(
+    rows, window, parse_strict(service_bytes.decode()), retired, identity, images, asymmetric, inputs, case
+  )
 
 
 def regrade_terminals(
@@ -138,6 +169,73 @@ def regrade_terminals(
     raise CaptureError("FAIL", f"invalid closure protocol: {exc}") from exc
   except (OSError, KeyError, IndexError, TypeError, ValueError, AttributeError, StopIteration) as exc:
     raise CaptureError("INCOMPLETE", f"missing or malformed closure evidence: {exc}") from exc
+
+
+def regrade_asymmetric_cancel(launch: AsymmetricLaunch, dest: Path) -> dict:
+  """Grade the registered AT-02 interruption from the selected A/B releases and raw pair only."""
+  from hardware.coral_nexus.verification.checkers.cu_regrade import check_admissions, check_delay_services
+
+  plan = launch.identity["scenario"]
+  target = uint(launch.inject, "ctx", 1)
+  if (
+    plan["schema"] != "cn_cu_asymmetric_onetile/v1"
+    or plan["target"] != "cu_c2_n3"
+    or plan["instances"] != 3
+    or plan["mode"] != "dual"
+    or plan["name"] != f"cancel{target}"
+    or plan["pins"] != [0, 1]
+    or len(plan["roles"]) != 2
+    or plan["inject"] != launch.inject
+    or launch.inject != {"mode": "dual", "trigger": "dual_mac", "ctx": target}
+  ):
+    fail("unapproved asymmetric cancellation schedule")
+  images = {}
+  for ctx, role in enumerate(plan["roles"]):
+    selected = launch.programs[ctx]
+    setup, kernel = selected.setup, launch.kernels[ctx]
+    slot = selected.slot
+    if (
+      role["context"] != ctx
+      or role["slot"] != slot
+      or slot != ("A", "B")[ctx]
+      or role["program_id"] != setup.program_id
+      or role["version"] != setup.program_version
+      or role["program_epoch"] != setup.program_epoch
+      or role["package_hash"] != selected.image.package_hash
+      or role["slot_address"] != setup.text_base
+      or role["text_sha256"] != setup.text_sha256.hex()
+      or role["task_pairs"] != (2, 1)[ctx]
+      or kernel["setup_policy"]["task_pairs"] != role["task_pairs"]
+      or kernel != selected.image.to_dict()["binding_manifest"]["kernels"][0]
+      or role["progress_sha256"][slot] != kernel["cu_progress"]["sha256"]
+      or launch.identity["elf_sha256"][slot] != kernel["linked_slot"]["image_sha256"]
+      or operand_stream(kernel["setup_policy"])
+    ):
+      fail("asymmetric role differs from selected PROGRAM, policy or ELF")
+    images[ctx] = _Image(
+      kernel,
+      launch.progress[ctx],
+      selected.image.text,
+      setup.text_base,
+      selected.image.package_hash,
+      setup.program_epoch,
+    )
+  capture = read_terminal_capture(
+    dest / "normal",
+    dest / "passive",
+    identity=launch.identity,
+    inputs=launch.inputs,
+    case=plan,
+    images=images,
+  )
+  check_delay_services(launch.inject, capture.services)
+  check_admissions(
+    launch.program, (0, 1), capture.window, capture.services, multi=True, programs=launch.programs
+  )
+  try:
+    return _grade(capture)
+  except (wire.WireError, CnAbiError, PackageError) as exc:
+    raise CaptureError("FAIL", f"invalid closure protocol: {exc}") from exc
 
 
 @dataclass(slots=True)
@@ -320,23 +418,25 @@ def _closure(c: TerminalCapture, frames: dict, count: int) -> None:
     previous = ack.edge
 
 
-def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None:
-  """Rebuild W1 authority from PROGRAM, immutable bindings, FINAL and arena update."""
-  scenario = c.identity["scenario"]
-  policy = c.kernel["setup_policy"]
+def _install(image: _Image, frames: dict) -> tuple[int, _Frame, dict]:
+  """Authenticate every accepted chunk against this image, even when two ELFs share text."""
   ready = _one(frames["PROGRAM_READY"], "PROGRAM_READY")
-  program = {k: ready.fields[k] for k in ("program_id", "version", "package_hash", "program_epoch")}
+  program = {
+    "program_id": image.kernel["linked_slot"]["program_id"],
+    "version": image.kernel["kernel_version"],
+    "package_hash": bytes.fromhex(image.package_hash),
+    "program_epoch": image.epoch,
+  }
   install = _one(frames["PROGRAM_INSTALL"], "PROGRAM_INSTALL")
   ack = _one(frames["PROGRAM_INSTALL_ACK"], "PROGRAM_INSTALL_ACK")
-  digest = hashlib.sha256(c.text).digest()
+  digest = hashlib.sha256(image.text).digest()
   if (
-    program["package_hash"].hex() != scenario["package_hash"]
-    or program["program_epoch"] != c.identity["program_epoch"]
-    or digest.hex() != c.progress["text_sha256"]
-    or c.base != c.kernel["linked_slot"]["text_base"]
-    or report_digest(c.progress) != c.kernel["cu_progress"]["sha256"]
-    or install.fields != program | {"slot": install.fields["slot"]}
-    or ack.fields != program | {"measured_hash": digest, "installed_len": len(c.text)}
+    digest.hex() != image.progress["text_sha256"]
+    or image.base != image.kernel["linked_slot"]["text_base"]
+    or report_digest(image.progress) != image.kernel["cu_progress"]["sha256"]
+    or install.fields != program | {"slot": image.base}
+    or ack.fields != program | {"measured_hash": digest, "installed_len": len(image.text)}
+    or any(ready.fields[k] != value for k, value in program.items())
     or ack.edge >= ready.edge
   ):
     fail("PROGRAM epoch, bytes or Loader provenance mismatch")
@@ -346,13 +446,39 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
       not previous < req.edge < resp.edge
       or req.fields != program
       or resp.fields != program | {"hbm_chunk_len": len(resp.data)}
-      or resp.data != memoryview(c.text)[offset : offset + len(resp.data)]
+      or resp.data != memoryview(image.text)[offset : offset + len(resp.data)]
     ):
       fail("PROGRAM body differs from loaded ELF")
     offset += len(resp.data)
     previous = resp.end
-  if offset != len(c.text) or previous >= ack.edge:
+  if offset != len(image.text) or previous >= ack.edge:
     _missing("PROGRAM install lacks complete accepted payload")
+  return install.edge, ready, program
+
+
+def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None:
+  """Rebuild W1 authority from PROGRAM, immutable bindings, FINAL and arena update."""
+  scenario = c.identity["scenario"]
+  # U4/Q4 can share one install. AT-02 has two images on the same link:
+  # partition by package and then check every field of the complete key.
+  images = {image.package_hash: image for image in c.images.values()}
+  streams: dict[str, dict[str, list[_Frame]]] = {key: defaultdict(list) for key in images}
+  for kind in (
+    "PROGRAM_INSTALL", "PROGRAM_INSTALL_ACK", "PROGRAM_READY", "PROGRAM_READ_REQ", "PROGRAM_READ_RESP"
+  ):
+    for frame in frames[kind]:
+      key = frame.fields["package_hash"].hex()
+      if key not in streams:
+        fail("PROGRAM traffic for an unselected release")
+      streams[key][kind].append(frame)
+  installs = {key: _install(image, streams[key]) for key, image in images.items()}
+  if c.asymmetric:
+    # W5 install_service allocates handle_ctr on each successful cold
+    # commit, before ACK. The order is the wire order, not the Context ID.
+    for handle, ack in enumerate(frames["PROGRAM_INSTALL_ACK"]):
+      _, ready, _ = installs[ack.fields["package_hash"].hex()]
+      if ready.fields["local_handle"] != handle:
+        fail("PROGRAM_READY did not echo its own cold installation handle")
   count = len(tasks)
   cap = c.services["capacity"]
   holders = cap["admitted"][-1]["holders"]
@@ -382,7 +508,7 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
     fail("W1 reservation or FINAL coverage mismatch")
   for live in (*cap["admitted"], cap["closed"]):
     if (
-      live["target_sha256"] != policy["target_sha256"]
+      any(live["target_sha256"] != image.policy["target_sha256"] for image in images.values())
       or live["pair_capacity"] != scenario["instances"]
       or live["used_pairs"] != sum(h["pairs"] for h in live["holders"])
       or live["used_terminals"] != sum(h["terminal_records"] for h in live["holders"])
@@ -400,10 +526,13 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
       fail(f"unaccepted {kind} at W1")
     return ack
 
-  # The first accepted BIND starts the cold install. A later owner can
-  # share that install or hit the resident image. Both need READY at FINAL.
-  first_bind_ack = None
-  for task in tasks.values():
+  # BIND need not wait for READY. Each cold install must follow its own
+  # first accepted BIND, and each FINAL must follow that image's READY.
+  first_bind_ack: dict[str, int] = {}
+  for slot, task in tasks.items():
+    image = c.images[slot]
+    key, policy = image.package_hash, image.policy
+    _, ready, program = installs[key]
     owner = task["owner"]
     ctx = _context(owner)
     holder = _one([h for h in holders if h["owner"] == owner], "admitted holder")
@@ -414,7 +543,7 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
     final = _one([f for f in frames["TASK_COMMIT_FINAL"] if f.fields["txn_id"] == txn], "FINAL")
     bound = accepted_ack(txn, "TASK_BIND")
     ack = accepted_ack(txn, "TASK_COMMIT_FINAL")
-    first_bind_ack = bound.edge if first_bind_ack is None else min(first_bind_ack, bound.edge)
+    first_bind_ack[key] = min(first_bind_ack.get(key, bound.edge), bound.edge)
     arena = _one(
       [
         f
@@ -426,15 +555,14 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
     descs = [f for f in frames["TASK_BIND_DESC"] if f.fields["txn_id"] == txn]
     if (
       holder["pairs"] != policy["task_pairs"]
-      or holder["package_hash"] != scenario["package_hash"]
+      or holder["package_hash"] != key
       or holder["state"] != "accepted"
-      or pin["slot_address"] != c.base
-      or program["program_id"] != c.kernel["linked_slot"]["program_id"]
+      or pin["slot_address"] != image.base
       or any(holder[k] != program[k] for k in ("program_id", "version", "program_epoch"))
       or pin["ready_seq"] != ready.seq
       or pin["epoch"] != program["program_epoch"]
-      or pin["bytes_served"] != len(c.text)
-      or not 1 <= uint(pin, "refs") <= count
+      or pin["bytes_served"] != len(image.text)
+      or not 1 <= uint(pin, "refs") <= (1 if c.asymmetric else count)
       or len(task["bindings"]) != len(policy["bindings"])
       or [f.fields for f in descs] != [ticket | b for b in task["bindings"]]
       or bind.fields != ticket | program | {"desc_count": len(descs)}
@@ -448,7 +576,7 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
       | {"tile_id": 0, "version": arena.fields["version"], "arena_alloc_gen": task["frame_generation"]}
     ):
       fail("W1 owner, descriptor, pin or admitted generation mismatch")
-  if first_bind_ack is None or first_bind_ack >= install.edge:
+  if any(first_bind_ack[key] >= install[0] for key, install in installs.items()):
     fail("cold PROGRAM install before first accepted TASK_BIND")
 
 
@@ -487,10 +615,10 @@ class _Program:
   """Resolve the prefix by the audited loop map, including accepted but unretired parents."""
 
   def __init__(self, c: TerminalCapture, trace: _Trace, tasks: dict, reports: dict):
-    self.text, self.base = c.text, c.base
-    # Do not expand the output/postprocessing loops a failed Task never runs.
-    self._pcs = _pcs(c.text, c.progress["loops"])
-    self.offsets: list[int] = []
+    self.images = c.images
+    # Each owner's sequence is relative to its selected ELF and audited loops.
+    self._pcs = {ctx: _pcs(img.text, img.progress["loops"]) for ctx, img in c.images.items()}
+    self.offsets: dict[int, list[int]] = {ctx: [] for ctx in tasks}
     self.retired: dict[tuple[int, int], int] = {}
     self.forms: dict[str, list[tuple[int, int]]] = defaultdict(list)
     self.flags = dict.fromkeys(tasks, 0)
@@ -518,7 +646,7 @@ class _Program:
       previous = edge, lane
       r = dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))
       ctx, seq = r["ctx_slot"], r["op_seq"]
-      word = self.word(seq)
+      word = self.word(ctx, seq)
       form = _form(word, multi=True)
       if (
         ctx not in tasks
@@ -526,7 +654,7 @@ class _Program:
         or r["ctx_generation"] != tasks[ctx]["owner"]["ctx_generation"]
         or not reports[ctx]["start"] < edge < trace.freeze[ctx]
         or r["subop_id"]
-        or r["pc"] != self.base + self.offsets[seq]
+        or r["pc"] != self.images[ctx].base + self.offsets[ctx][seq]
         or r["instruction"] != word
         or form == "nexus.task.ret"
         or (r["trap"]
@@ -560,18 +688,21 @@ class _Program:
     if identity.hexdigest() != c.services["retirement_identity_sha256"]:
       fail("partial retirement identity differs from captured service window")
 
-  def word(self, seq: int) -> int:
-    while seq >= len(self.offsets):
-      pc = next(self._pcs, None)
+  def word(self, ctx: int, seq: int) -> int:
+    if ctx not in self.images:
+      fail("operation outside admitted PROGRAM owners")
+    offsets = self.offsets[ctx]
+    while seq >= len(offsets):
+      pc = next(self._pcs[ctx], None)
       if pc is None:
         fail("operation outside audited ELF")
-      self.offsets.append(pc)
+      offsets.append(pc)
     if seq < 0:
       fail("operation outside audited ELF")
-    return struct.unpack_from("<I", self.text, self.offsets[seq])[0]
+    return struct.unpack_from("<I", self.images[ctx].text, offsets[seq])[0]
 
-  def action(self, seq: int, kind: str) -> int:
-    word = self.word(seq)
+  def action(self, ctx: int, seq: int, kind: str) -> int:
+    word = self.word(ctx, seq)
     if _form(word, multi=True) != kind:
       fail(f"expected {kind} at accepted op_seq={seq}")
     return (word >> 15) & 31
@@ -583,7 +714,8 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
   ctx = cfg["ctx"]
   target, cancel = reports[ctx], s["cancel"]
   ring = _one(s["faults"], "Group fault ring record")
-  if len(frames["FAULT_REPORT"]) != c.case["expect"]["native"]["fault_reports"]:
+  expected_faults = 0 if c.asymmetric else c.case["expect"]["native"]["fault_reports"]
+  if len(frames["FAULT_REPORT"]) != expected_faults:
     fail("wrong number of accepted FAULT_REPORT messages")
   cancels = frames["CANCEL_TASK"]
   if len({f.fields["ctx_slot"] for f in cancels}) != len(cancels):
@@ -593,7 +725,7 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
     if f.fields != owner["task_key"] | _context(owner):
       fail("CANCEL_TASK for a different owner")
   if cfg["trigger"] == "stale_a2":
-    action = operand_moves(c.kernel["setup_policy"])[2][0]
+    action = operand_moves(c.images[ctx].policy)[2][0]
     fault = _one([h for h in facts["helpers"] if h["stage"] == "fault"], "descriptor fault")
     frame = _one(frames["FAULT_REPORT"], "wire FAULT_REPORT")
     r = frame.fields
@@ -601,7 +733,7 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
       fault["owner"] != target["owner"]
       or fault["action"] != action
       or c.identity["scenario"]["inject"]["action"] != action
-      or program.action(fault["op_seq"], "nexus.cu.action.submit") != action
+      or program.action(ctx, fault["op_seq"], "nexus.cu.action.submit") != action
       or any(a["action"] == action for a in facts["actions"])
       or r["code"] != "INVALID_DESCRIPTOR"
       or r["op_seq"] != fault["op_seq"]
@@ -645,18 +777,22 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
 def _actions(
   c: TerminalCapture, trace: _Trace, program: _Program, facts: dict, tasks: dict, reports: dict
 ) -> dict[int, Chain]:
-  policy = c.kernel["setup_policy"]
   n = c.identity["scenario"]["instances"]
   counts: Counter[tuple] = Counter()
   actions: dict[int, dict] = {}
   by_seq: dict[tuple[int, int], dict] = {}
   chains: dict[int, Chain] = {}
-  ordinals = [i for i, a in enumerate(policy["actions"]) if a["kind"] == "chain"]
+  ordinals = {
+    ctx: [i for i, a in enumerate(img.policy["actions"]) if a["kind"] == "chain"]
+    for ctx, img in c.images.items()
+  }
   grants: dict[int, PhaseGrant] = {}
   for a in facts["actions"]:
     owner = a["owner"]
     ctx, tag, seq = owner["ctx_slot"], a["move_key"], a["op_seq"]
-    idx = program.action(seq, "nexus.cu.action.submit")
+    image = c.images[ctx]
+    policy = image.policy
+    idx = program.action(ctx, seq, "nexus.cu.action.submit")
     rule = policy["actions"][idx]
     slot = str(rule["event"])
     counts[ctx, slot] += 1
@@ -667,7 +803,7 @@ def _actions(
       or a["stage"] != _ACTION[rule["kind"]]
       or a["logical_slot"] != rule["event"]
       or a["incarnation"] != counts[ctx, slot]
-      or a["incarnation"] > c.progress["event_incarnations"][slot]
+      or a["incarnation"] > image.progress["event_incarnations"][slot]
       or not reports[ctx]["start"] < a["accepted"] < trace.freeze[ctx]
       or a["accepted"] > program.retired.get((ctx, seq), trace.freeze[ctx])
       or a["published"] >= reports[ctx]["drain"]
@@ -696,7 +832,7 @@ def _actions(
         or len(mapping) != 2
         or demand != policy["task_pairs"]
         or not 1 <= demand <= min(2, n - 1)
-        or a["program_epoch"] != c.identity["program_epoch"]
+        or a["program_epoch"] != image.epoch
         or uint(a, "grant_generation") != tag + 1
         or a["terminal_state"] != "done"
         or any(
@@ -717,7 +853,7 @@ def _actions(
       reports[ctx]["phase"] = a
     else:
       grant = grants[ctx]
-      ordinal, bank, physical_slot = ordinals.index(idx), rule["bank"], rule["logical_slot"]
+      ordinal, bank, physical_slot = ordinals[ctx].index(idx), rule["bank"], rule["logical_slot"]
       if (
         uint(a, "logical_chain") != ordinal
         or uint(a, "slot_mask") != 1 << (2 * bank + physical_slot)
@@ -745,12 +881,13 @@ def _parent(
   tag = uint(e, "tag")
   ctx, gen, seq = _tag_key(tag)
   binding = chain.binding
-  op = program.action(seq - 1, "nexus.cu.chain.select")
-  operation = c.kernel["setup_policy"]["operations"][op]
+  op = program.action(ctx, seq - 1, "nexus.cu.chain.select")
+  image = c.images[ctx]
+  operation = image.policy["operations"][op]
   step = operation["step"]
-  word = program.word(seq)
-  offset = program.offsets[seq]
-  audit = [r for r in c.progress["matrix_parents"] if r["operation"] == op and r["pc"] == offset]
+  word = program.word(ctx, seq)
+  offset = program.offsets[ctx][seq]
+  audit = [r for r in image.progress["matrix_parents"] if r["operation"] == op and r["pc"] == offset]
   widths = {r["tn"] for r in audit}
   if (
     gen != binding.grant.context.ctx_generation
@@ -761,7 +898,7 @@ def _parent(
     or uint(e, "class", 4) != _CLASS[step]
     or uint(e, "operation", 5) != op
     or uint(e, "operand_group", 1) != operation["operand_group"]
-    or uint(e, "pc", 32) != program.base + offset
+    or uint(e, "pc", 32) != image.base + offset
     or not uint(e, "armed", 1)
     or operation["chain"] != binding.chain
     or _PARENTS.get(_form(word, multi=True) or "") != step
@@ -1045,7 +1182,7 @@ def _banks(row: dict, pipe: _Instance, ctx: int, trace: _Trace, program: _Progra
     ):
       fail("physical chain, AM or reliable terminal lifetime mismatch")
     if normal_end and (
-      program.action(state["op_seq"], "nexus.cu.chain.end") != b.chain
+      program.action(ctx, state["op_seq"], "nexus.cu.chain.end") != b.chain
       or not pipe.closed()
       or any(sent != 4 for sent in pipe.sent)
     ):
@@ -1072,7 +1209,9 @@ def _physical(
   unsettled: list[set[int]] = [set(), set()]
   delta = [0, 0]
   counts = Counts()
-  pairs = operand_moves(c.kernel["setup_policy"]) if operand_stream(c.kernel["setup_policy"]) else ()
+  pairs = {
+    ctx: operand_moves(img.policy) if operand_stream(img.policy) else () for ctx, img in c.images.items()
+  }
   moves = {(m["owner"]["ctx_slot"], m["action"]): m for m in facts["actions"] if m["stage"] == "submit"}
   pending: dict = {}
   # Replay MFE FLIGHT independently of ledger or Tile-wide busy.
@@ -1089,9 +1228,11 @@ def _physical(
     unsettled[ctx].remove(tag)
     delta[ctx] += 1
     disposition = {"tag": tag, "ctx": ctx, "edge": edge, "kind": kind}
-    if n == 4:
+    if n == 4 or c.asymmetric:
       parent = tags[tag]
       disposition.update(instance=parent.matrix.binding.instance, accepted=parent.accepted)
+      if c.asymmetric:
+        disposition.update(bank=parent.matrix.binding.bank, chain=parent.matrix.binding.chain)
     dispositions.append(disposition)
 
   for index, tile in enumerate(common):
@@ -1245,7 +1386,7 @@ def _physical(
             if item["stage"] == "settle":
               settle(edge, ctx, item["tag"], "commit")
       if loads or operands:
-        _operands(c, row, tile, ctx, phase, moves, tags, pending, pairs, freeze, counts)
+        _operands(c, row, tile, ctx, phase, moves, tags, pending, pairs[ctx], freeze, counts)
       if release & (1 << ctx) and (
         unsettled[ctx]
         or pipe.requests
@@ -1257,8 +1398,8 @@ def _physical(
         fail("physical release with old responses outstanding")
     if uint(tile, "commit_mask", n) != commit or uint(tile, "flag_mask", 4 * n) != flags:
       fail("commit or flag projection differs from physical lanes")
-  if n == 4 and any(pipe.awaiting_vmert or pipe.vmert for pipe in pipes):
-    fail("quad cancellation lost an expected VMERT or a queued serializer return")
+  if (n == 4 or c.asymmetric) and any(pipe.awaiting_vmert or pipe.vmert for pipe in pipes):
+    fail("cancellation lost an expected VMERT or a queued serializer return")
   if any(unsettled) or any(delta) or any(mfe) or len(dispositions) != len(tags):
     _missing("terminal window ended with unclosed transactions")
   for op in _PARENTS:
@@ -1278,7 +1419,7 @@ def _physical(
   return counts.values
 
 
-def _quad_cancel(
+def _full_pool_cancel(
   c: TerminalCapture,
   common: list[dict],
   trace: _Trace,
@@ -1292,7 +1433,7 @@ def _quad_cancel(
   cancels = frames["CANCEL_TASK"]
   stats = c.services["admission_stats"]
   if (
-    c.case["case"] != f"Q4-{target}"
+    (not c.asymmetric and c.case["case"] != f"Q4-{target}")
     or c.case["inject"]["trigger"] != "dual_mac"
     or c.identity["scenario"]["pins"] != [0, 1]
     or len(cancels) != len(reports)
@@ -1314,11 +1455,14 @@ def _quad_cancel(
   if any((b["edge"] <= anchor) != (b["cycle"] <= issued) for b in c.services["link"]):
     fail("cancel issue cycle contradicts the retirement trigger")
 
-  policy = c.kernel["setup_policy"]
+  policy = c.images[target].policy
   budget = CuCapacity.for_target(bytes.fromhex(policy["target_sha256"]))
   n = c.identity["scenario"]["instances"]
   capacity = c.services["capacity"]
   full = capacity["admitted"][-1]
+  demand = {
+    ctx: img.policy["task_pairs"] if c.asymmetric else budget.task_limit for ctx, img in c.images.items()
+  }
   if (
     budget.pair_capacity != n
     or full["used_pairs"] != n
@@ -1328,13 +1472,13 @@ def _quad_cancel(
       for live in (*capacity["admitted"], capacity["closed"])
     )
     or any(
-      h["pairs"] != budget.task_limit
+      h["pairs"] != demand[h["owner"]["ctx_slot"]]
       or (h["terminal_records"], h["am_payload_bytes"]) != budget.charges(h["pairs"])
       for live in capacity["admitted"]
       for h in live["holders"]
     )
   ):
-    fail("incomplete quad W1 reservation or misattributed terminal credit")
+    fail("incomplete full-pool W1 reservation or misattributed terminal credit")
   for edge, item in trace.bus["isolate"]:
     ctx = item["ctx_slot"]
     prev = common[edge - trace.first - 1]
@@ -1347,68 +1491,84 @@ def _quad_cancel(
     ):
       fail("isolation before owner-local physical quiescence")
 
-  by_instance = {ch.binding.instance: ch for ch in chains.values()}
+  # AT-02's smaller grant carries two distinct AM banks on one instance.
+  # Keep the line for each live bank, not just one route per physical row.
+  banks = {(ch.binding.instance, ch.binding.bank) for ch in chains.values()}
   if (
-    len(chains) != n
-    or len(by_instance) != n
-    or sum(e["status"] == 2 for _, e in trace.bus["w6"]) != n
+    len(chains) != 4
+    or len(banks) != len(chains)
+    or len({p for p, _ in banks}) != n
+    or sum(e["status"] == 2 for _, e in trace.bus["w6"]) != len(chains)
   ):
-    fail("expected one failed chain per physical instance")
+    fail("expected four failed AM chains covering the physical pool")
   routes = []
   start = (first.edge - trace.first) * n
   for j in range(start, start + n):
     row = c.rows[j]
-    ch = by_instance[row["instance"]]
-    b = ch.binding
-    ctx = b.grant.context.ctx_slot
-    if (
-      not ch.entry["accepted"] < anchor < first.edge <= trace.freeze[ctx] <= ch.ended
-      or not ch.macs
-      or min(ch.macs) > anchor
-      or ch.entry["terminal_state"] != "error"
-      or not row["bank_live"] & (1 << b.bank)
-    ):
-      fail("quad cancellation missed an active AM or its failure terminal")
-    routes.append(
-      {
-        "line": j + 2,  # One-based edges.jsonl line, including the stream header.
-        "instance": b.instance,
-        "ctx_slot": ctx,
-        "logical_slot": b.logical_slot,
-        "move_key": ch.entry["move_key"],
-        "bank": b.bank,
-        "first_mac": min(ch.macs),
-      }
-    )
+    for state in row["chains"]:
+      if state is None:
+        continue
+      ch = chains[state["move_key"]]
+      b = ch.binding
+      ctx = b.grant.context.ctx_slot
+      first_mac = min(ch.macs, default=None)
+      if (
+        not ch.entry["accepted"] < anchor < first.edge <= trace.freeze[ctx] <= ch.ended
+        or (not c.asymmetric and (first_mac is None or first_mac > anchor))
+        or ch.entry["terminal_state"] != "error"
+        or not row["bank_live"] & (1 << b.bank)
+      ):
+        fail("cancellation missed an active AM or its failure terminal")
+      routes.append(
+        {
+          "line": j + 2,  # One-based edges.jsonl line, including the stream header.
+          "instance": b.instance,
+          "ctx_slot": ctx,
+          "logical_slot": b.logical_slot,
+          "move_key": ch.entry["move_key"],
+          "bank": b.bank,
+          "first_mac": first_mac,
+        }
+      )
+  working = {r["ctx_slot"] for r in routes if r["first_mac"] is not None and r["first_mac"] <= anchor}
+  if len(routes) != len(chains) or working != reports.keys():
+    fail("first cancellation missed a live bank or useful work by both owners")
   return {"target_ctx": target, "cancel_edge": first.edge, "peer_cancel_edge": peer.edge, "routes": routes}
 
 
 def _grade(c: TerminalCapture) -> dict:
-  scenario, expected = c.identity["scenario"], c.case["expect"]["native"]
+  scenario = c.identity["scenario"]
   injection = c.case["inject"]
   trigger = injection["trigger"]
   fault = trigger == "stale_a2"
-  policy = c.kernel["setup_policy"]
+  policy = c.images[injection["ctx"]].policy
   stream = operand_stream(policy)
   stimulus = injection | ({"action": operand_moves(policy)[-1][0]} if fault else {})
   first = uint(c.window, "first_edge", 32)
   last = uint(c.window["status"]["0"], "posedge_count", 32)
   n = uint(scenario, "instances")
   tasks = {owner_key(a["owner"])[1]: a for a in events(c.window, "admissions")}
+  if c.asymmetric:
+    name, terminals = scenario["name"], 2
+  else:
+    name, terminals = c.case["case"], c.case["expect"]["native"]["terminals"]
+    if (
+      (n == 4) != name.startswith("Q4-")
+      or c.case["expect"]["native"]["late_drops"] != 0
+      or scenario["w6"] != name
+      or scenario["expect"] != c.case["expect"]
+      or scenario["plan_sha256"] != injection["plan_sha256"]
+      or c.identity["release_sha256"] != injection["release_sha256"]
+      or c.identity["oracle_sha256"] != injection["oracle_sha256"]
+    ):
+      fail("unapproved W6 schedule, admission, stimulus or workload")
   if (
     n not in (2, 3, 4)
-    or (n == 4) != c.case["case"].startswith("Q4-")
     or set(scenario["pins"]) != tasks.keys()
-    or len(tasks) != expected["terminals"]
+    or len(tasks) != terminals
     or len(tasks) != len(c.window["admissions"])
-    or expected["late_drops"] != 0
-    or scenario["w6"] != c.case["case"]
     or scenario["inject"] != stimulus
-    or scenario["expect"] != c.case["expect"]
     or scenario["mode"] != injection["mode"]
-    or scenario["plan_sha256"] != injection["plan_sha256"]
-    or c.identity["release_sha256"] != injection["release_sha256"]
-    or c.identity["oracle_sha256"] != injection["oracle_sha256"]
     or c.identity["inputs_sha256"] != {k: hashlib.sha256(v).hexdigest() for k, v in c.inputs.items()}
     or set(c.window["status"]) != {"0"}
     or any(t["owner"]["tile_id"] != 0 for t in tasks.values())
@@ -1444,7 +1604,7 @@ def _grade(c: TerminalCapture) -> dict:
   waits = program.forms["nexus.event.wait"]
   _w6(
     trace,
-    ((ctx, program.action(seq, "nexus.event.wait"), program.retired[ctx, seq]) for ctx, seq in waits),
+    ((ctx, program.action(ctx, seq, "nexus.event.wait"), program.retired[ctx, seq]) for ctx, seq in waits),
     facts["actions"],
     stream,
     common,
@@ -1452,7 +1612,7 @@ def _grade(c: TerminalCapture) -> dict:
   releases = {(r["ctx_slot"], r["logical_slot"]): (e, r["ok"]) for e, r in trace.bus["wait_release"]}
   for ctx, seq in waits:
     successor = program.retired.get((ctx, seq + 1))
-    edge, ok = releases[ctx, program.action(seq, "nexus.event.wait")]
+    edge, ok = releases[ctx, program.action(ctx, seq, "nexus.event.wait")]
     if successor is not None and (not ok or successor <= edge):
       fail("retirement overtook a parked or canceled WAIT")
   _chain_fences(trace, chains, reports)
@@ -1492,7 +1652,7 @@ def _grade(c: TerminalCapture) -> dict:
       if (
         vector["closed"] >= report["drain"]
         or vector["accepted"] >= report["freeze"]
-        or _form(program.word(seq), multi=True) != ("vse16.v" if vector["write"] else "vle16.v")
+        or _form(program.word(ctx, seq), multi=True) != ("vse16.v" if vector["write"] else "vle16.v")
         or vector["closed"] > program.retired.get((ctx, seq), last)
         or any(
           not trace.state(ctx, e)["busy"] & _VEC
@@ -1506,7 +1666,7 @@ def _grade(c: TerminalCapture) -> dict:
         if not any(
           region["kind"] == "scratch"
           and region["offset"] <= offset <= region["offset"] + region["size_bytes"] - size
-          for region in c.kernel["frame_envelope"]["regions"]
+          for region in c.images[ctx].kernel["frame_envelope"]["regions"]
         ):
           fail("drain wrote outside its own Frame scratch")
         continue
@@ -1547,7 +1707,7 @@ def _grade(c: TerminalCapture) -> dict:
   ):
     fail("stimulus missed its required live chain, PE, load or drain witness")
   result = {
-    "case": c.case["case"],
+    "case": name,
     "instances": n,
     "trigger": trigger,
     "trigger_edge": anchor,
@@ -1573,6 +1733,7 @@ def _grade(c: TerminalCapture) -> dict:
       "terminal_acks": len(frames["TERMINAL_ACK"]),
     },
   }
-  if n == 4:
-    result["quad"] = _quad_cancel(c, common, trace, frames, reports, chains, anchor)
+  if n == 4 or c.asymmetric:
+    key = "asymmetric" if c.asymmetric else "quad"
+    result[key] = _full_pool_cancel(c, common, trace, frames, reports, chains, anchor)
   return result

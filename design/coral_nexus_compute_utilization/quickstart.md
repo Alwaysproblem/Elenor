@@ -129,9 +129,43 @@ jq '.runs["dual/base"].witnesses | {quad, cross:(.common_mac_edges|length)}' \
 
 正常计划包含 `ctx0/base`、`ctx1/base`、`dual/base`、`dual/hold`、`dual/reversed` 五次冷启动，各有独立 normal/passive 对照。`full_grant` 是四台同时获授，`by_context` 是各 Task 内双链共同 MAC 拍，`cross` 是两 Task 均有有效 MAC 的拍数；只有 `all_four` 非空才有四路同拍计算。两次取消分别先停一个 owner，再检查对端的 Group fail-stop。仅修改 `package_root`；若重建的包、场景或 oracle 摘要变化，不得手改取消场景的期望值绕过校验。
 
+## N=3 双 Context `2+1`
+
+在仓库根用 `elenor-validator` 环境执行。两个绑定共用 `cu_dual_chain` 控制程序，但选用不同的指令调度和实例配额，必须分目录打包。`cu_wide_n3` 使用 `cu_quad` 汇编，不使用 N=4 库。
+
+```bash
+set -euo pipefail
+H=hardware/coral_nexus
+CN="$H/scripts/cn.sh"
+C="$H/configs/cu_c2_n3.yaml"
+mkdir -p out/coral_nexus/T013
+E=$(mktemp -d out/coral_nexus/T013/at02-XXXXXX)
+"$CN" sources verify --out "$E/sources"
+"$CN" build --config "$C" --out "$E/build"
+"$CN" package --binding "$H/kernels/bindings/cu_wide_n3.yaml" \
+  --config "$C" --out "$E/packages/cu_dual_chain"
+"$CN" package --binding "$H/kernels/bindings/cu_banked_n3.yaml" \
+  --config "$C" --out "$E/packages/cu_banked_n3"
+sed "s|^package_root: .*|package_root: $E/packages|" \
+  "$H/verification/scenarios/cu_asymmetric_onetile.yaml" > "$E/scenario.yaml"
+"$CN" cosim --scenario "$E/scenario.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --config "$C" --library "$E/build/libcn_cosim.so" --out "$E/accepted"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+cat > "$E/index.json" <<JSON
+{"schema":"cn_cu_gates_inputs/v1","required":["N3"],"rows":[
+  {"id":"asym","configuration":"N3","kind":"cu_run",
+   "run":{"path":"accepted","sha256":"$(sha "$E/accepted/run_end.json")"},
+   "scenario":{"path":"scenario.yaml","sha256":"$(sha "$E/scenario.yaml")"},
+   "library":{"path":"build/libcn_cosim.so","sha256":"$(sha "$E/build/libcn_cosim.so")"}}]}
+JSON
+PYTHONPATH=. python -B "$H/verification/cu_gates.py" --index "$E/index.json" --out "$E/gate.json"
+```
+
+`N3` 要求两次单跑、双跑、反向提交、长 drain 及两次定向取消全部可复判。查看 `facts.witnesses["dual/base"]`：同拍三台授权、四份活跃 AM、跨 Task 有效 MAC 和三路有效 MAC 分开记。此配置不替代 C/D 的三块流水。独立故障试验和归档复判见 [T013](guides/T013.md)。
+
 ## 离线复评与门审计
 
-[T012](guides/T012.md) 的 B 段把复评和分级做成只读入口，不另建 runner。先按前几节取得已封印的运行，再写索引 `cn_cu_gates_inputs/v1`：每行引用一个运行目录的 `run_end.json`、场景副本和库，路径相对索引文件；`configuration` 取 `A`、`B`、`C`、`D`、`N2`、`N4`、`terminal` 之一，`kind` 取 `cu_run`。旧 N=1 mover 的行用 `kind: legacy_run`、`configuration: A`，不带 `library`，它的 CU 指标恒为 `N/A`。
+[T012](guides/T012.md) 的 B 段把复评和分级做成只读入口，不另建 runner。先按前几节取得已封印的运行，再写索引 `cn_cu_gates_inputs/v1`：每行引用一个运行目录的 `run_end.json`、场景副本和库，路径相对索引文件；`configuration` 取 `A`、`B`、`C`、`D`、`N2`、`N3`、`N4`、`terminal` 之一，`kind` 取 `cu_run`。旧 N=1 mover 的行用 `kind: legacy_run`、`configuration: A`，不带 `library`，它的 CU 指标恒为 `N/A`。
 
 ```bash
 set -euo pipefail
@@ -169,7 +203,7 @@ conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --
 
 `prepare` 核对登记的输入摘要；当前 v1 只用于功能对照，`--require-performance` 退出 3 且不写计划。`run` 和 `grade` 从登记重新展开矩阵，不能删行、改 AT 归属或以自填的审批字段授权测量。若移到另一台机器，保留归档内相对目录结构及登记、场景、配置、binding 和已固定的依赖，使用归档里的入口复评。`runs/manifest.json` 保存每条 `cn build/package/cosim` 调用的参数与退出码；未执行的行不能补用旧文件。`grade` 只给功能行分级：CU 复评通过即 E0、E1，相应结构见证成立才是 E2。A 行不评 CU 指标，但要核对原始输出、退休流摘要和分账 flags。字段与判据见[证据合同](contracts/evidence.md)。
 
-**覆盖限制**：当前 18 行通过不等于 AT-02 完整通过。`pair` 是 N=2 的 `1+1`，`quad` 是 N=4 的 `2+2`；N=3 同 Task 双链不是两个 Task 的 `2+1`。后者仍缺[真实 oneTile 运行](guides/T013.md)。
+**覆盖限制**：原 18 行中的 `pair` 是 N=2 的 `1+1`，`quad` 是 N=4 的 `2+2`；N=3 同 Task 双链不是两个 Task 的 `2+1`。后者由[单独的 N3 门](#n3-双-context-21)验收，不追改旧登记或批次。
 
 | 检查点         | 最短能推翻结论的试验                                                        | 正确结果                                                                                   |
 | -------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |

@@ -1,0 +1,95 @@
+schema: cn_binding/v1
+kernel: cu_dual_chain
+assembly: cu_quad
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target: cu_c2_n3
+patch_mask: []
+manifest_kernel:
+  entry_class: cu_frame
+  kernel_id: K-CU-DUAL-CHAIN
+  kernel_version: 1
+  source_node: matmul_relu_interleaved
+  ins:
+    - {
+        handle: a,
+        external: A,
+        actual_view: "l1:0",
+        shape: [64, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+      }
+    - {
+        handle: b,
+        external: B,
+        actual_view: "l1:1",
+        shape: [64, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+      }
+  outs:
+    - {
+        handle: y,
+        external: Y,
+        actual_view: "l1:2",
+        shape: [32, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: w,
+        alias: null,
+      }
+  setup_policy:
+    schema: cn_cu_setup_policy/v2
+    task_pairs: 2
+    actions:
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 0,
+          byte_length: 2048,
+          event: 0,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 2048,
+          byte_length: 2048,
+          event: 1,
+        }
+      - { kind: phase, instances: 2, event: 2 }
+      - { kind: chain, logical_slot: 0, bank: 0, event: 3 }
+      - { kind: chain, logical_slot: 1, bank: 0, event: 4 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 0,
+          frame_offset: 4096,
+          byte_length: 1024,
+          event: 5,
+        }
+    events:
+      - { after: [] }
+      - { after: [] }
+      - { after: [0, 1] }
+      - { after: [2] }
+      - { after: [2] }
+      - { after: [3, 4] }
+    operations:
+      - { chain: 0, step: seed, mode: FP32-MAC, operand_group: 0 }
+      - { chain: 1, step: seed, mode: FP32-MAC, operand_group: 0 }
+      - { chain: 0, step: mac, mode: BF16-MAC-TK2, operand_group: 0 }
+      - { chain: 1, step: mac, mode: BF16-MAC-TK2, operand_group: 0 }
+      - { chain: 0, step: drain, mode: FP32-MAC, operand_group: 0 }
+      - { chain: 1, step: drain, mode: FP32-MAC, operand_group: 0 }

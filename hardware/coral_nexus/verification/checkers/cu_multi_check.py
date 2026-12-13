@@ -530,13 +530,21 @@ def _simultaneous_return(edge: int, commit_mask: int, flag_mask: int) -> dict | 
 
 
 def _physical(
-  rows: list[dict], common: list[dict], phases: dict[int, Phase], n: int, counts: Counts
+  rows: list[dict],
+  common: list[dict],
+  phases: dict[int, Phase],
+  n: int,
+  counts: Counts,
+  *,
+  asymmetric: str | None = None,
 ) -> dict:
   tags: dict[int, Parent] = {}
   drains: dict[tuple[int, ...], Parent] = {}
   instances = [_Instance() for _ in range(n)]
   returns: list[dict] = []
   full_grant = None
+  four_live = None
+  held_responses = 0
   opens: dict[int, list[Chain]] = {}
   for phase in phases.values():
     for chain in phase.chains.values():
@@ -576,6 +584,8 @@ def _physical(
       if uint(row, "conflict", 1):
         fail("ambiguous route or mapping")
       pipeline, compute = events(row, "pipeline"), events(row, "compute")
+      if asymmetric and pipeline:
+        held_responses += sum(e["stage"] == "drain_hold" for e in pipeline)
       loads, operands = events(row, "L"), events(row, "operand")
       if len(loads) != uint(row, "l_fire", 1):
         fail("L beat count differs from RAM write enable")
@@ -640,7 +650,7 @@ def _physical(
         fail("phase released with pending RS, staging or response entries")
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
-    if n == 4 and len(leased) == n and full_grant is None:
+    if (n == 4 or asymmetric) and len(leased) == n and full_grant is None:
       # Only after *all* simultaneous physical rows matched the live grants.
       full_grant = {
         "edge": edge,
@@ -655,6 +665,28 @@ def _physical(
           for j in range(index * n, (index + 1) * n)
         ],
       }
+    if asymmetric and len(leased) == n and four_live is None:
+      indexes = range(index * n, (index + 1) * n)
+      if sum(rows[j]["bank_live"].bit_count() for j in indexes) == 4:
+        # _check_slot has joined each live bit to this instance's seed and
+        # publication. Never combine bank observations from different edges.
+        four_live = {
+          "edge": edge,
+          "banks": [
+            {
+              "ctx_slot": rows[j]["owner"]["ctx_slot"],
+              "logical_slot": rows[j]["logical_slot"],
+              "logical_chain": state["logical_chain"],
+              "instance": rows[j]["instance"],
+              "am_bank": bank,
+              "move_key": state["move_key"],
+              "line": j + 2,
+            }
+            for j in indexes
+            for bank, state in enumerate(rows[j]["chains"])
+            if rows[j]["bank_live"] & (1 << bank)
+          ],
+        }
     if (commit_mask or flag_mask) and (witness := _simultaneous_return(edge, commit_mask, flag_mask)):
       returns.append(witness)
   if drains or any(not p.released or p.next_parent != len(p.parents) for p in phases.values()):
@@ -666,6 +698,17 @@ def _physical(
     if len(phases) == 2 and full_grant is None:
       _missing("no single edge with two simultaneous two-instance grants")
     report["quad"] = {"full_grant": full_grant}
+  elif asymmetric:
+    if asymmetric == "hold":
+      from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
+
+      if held_responses != QUAD_DRAIN_HOLD:
+        fail("unexpected total number of withheld asymmetric drain responses")
+    elif held_responses:
+      fail("unscheduled asymmetric drain hold")
+    if len(phases) == 2 and (full_grant is None or four_live is None):
+      _missing("no simultaneous 2+1 grant with four independent live AM banks")
+    report["asymmetric"] = {"full_grant": full_grant, "four_live": four_live}
   return report
 
 
@@ -772,6 +815,15 @@ def _mac_witness(edge: int, chains: list[Chain]) -> dict:
   }
 
 
+def _mac_rows(rows: list[dict], edge: int, chains: list[Chain], n: int) -> dict:
+  witness = _mac_witness(edge, chains)
+  start = (edge - rows[0]["edge"]) * n
+  lines = {rows[j]["instance"]: j + 2 for j in range(start, start + n)}
+  for item in witness["instances"]:
+    item["line"] = lines[item["instance"]]
+  return witness
+
+
 def _quad_intersection(rows: list[dict], chains: list[Chain], quad: dict) -> list[dict]:
   """Two per-Task intersections, then the intersection of their *unions*."""
   groups: dict[int, list[Chain]] = {}
@@ -799,16 +851,63 @@ def _quad_intersection(rows: list[dict], chains: list[Chain], quad: dict) -> lis
   shared = []
   all_four = []
   for edge in hits:
-    witness = _mac_witness(edge, chains)
-    start = (edge - rows[0]["edge"]) * 4
-    lines = {rows[j]["instance"]: j + 2 for j in range(start, start + 4)}
-    for item in witness["instances"]:
-      item["line"] = lines[item["instance"]]
+    witness = _mac_rows(rows, edge, chains, 4)
     if len(witness["instances"]) == 4:
       all_four.append(edge)  # raw lines are on this exact common_mac_edges witness
     shared.append(witness)
   quad.update(by_context=by_context, all_four=all_four)
   return shared
+
+
+def _asymmetric_intersection(
+  rows: list[dict], phases: dict[int, Phase], coverage: dict, *, baseline: bool
+) -> list[dict]:
+  """Count physical VME work, not PE blocks or two AM banks on the same VME."""
+  work = {}
+  by_context = {}
+  witnesses = {}
+  for ctx, phase in phases.items():
+    pair = list(phase.chains.values())
+    left, right = (c.macs.keys() for c in pair)
+    work[ctx] = left | right
+    hits = sorted(left & right) if pair[0].binding.instance != pair[1].binding.instance else []
+    if baseline and len(phase.grant.instances) == 2 and not hits:
+      _missing(f"no same-Task useful MAC intersection for ctx{ctx}")
+    by_context[ctx] = hits
+    witnesses[ctx] = [_mac_rows(rows, edge, pair, 3) for edge in hits]
+  cross = sorted(work[0] & work[1]) if len(work) == 2 else []
+  if baseline and len(work) == 2 and not cross:
+    _missing("no cross-Task useful MAC intersection in asymmetric dual/base")
+  shared = []
+  all_three = []
+  for edge in cross:
+    # One raw row per physical participant. Successive TK2 parents from
+    # the two banks may occupy different PE blocks at the same edge.
+    start = (edge - rows[0]["edge"]) * 3
+    participants = []
+    for j in range(start, start + 3):
+      row = rows[j]
+      if not row["compute"]:
+        continue
+      ctx = row["owner"]["ctx_slot"]
+      participants.append({
+        "instance": row["instance"],
+        "ctx_slot": ctx,
+        "phase_generation": row["phase_generation"],
+        "logical_chains": [
+          c.binding.chain for c in phases[ctx].chains.values()
+          if c.binding.instance == row["instance"] and edge in c.macs
+        ],
+        "valid_lanes": sum(e["valid_lanes"] for e in row["compute"]),
+        "line": j + 2,
+      })
+    shared.append({"edge": edge, "instances": participants})
+    if len(participants) == 3:
+      all_three.append(edge)
+  coverage.update(
+    by_context=by_context, by_context_witnesses=witnesses, cross_task=cross, all_three=all_three
+  )
+  return shared if len(work) == 2 else next(iter(witnesses.values()))
 
 
 def _held_edges(rows: list[dict], instance: int, tag: int | None) -> list[int]:
@@ -822,10 +921,10 @@ def _held_edges(rows: list[dict], instance: int, tag: int | None) -> list[int]:
   ]
 
 
-def _peer_progress(rows: list[dict], held: list[int], ctx: int) -> dict | None:
+def _peer_progress(rows: list[dict], held: list[int], ctx: int, instances: int) -> dict | None:
   """First compute, D or return-queue activity of another owner between the held edges."""
   base = rows[0]["edge"]
-  for j in range((held[0] - base) * 4, (held[-1] + 1 - base) * 4):
+  for j in range((held[0] - base) * instances, (held[-1] + 1 - base) * instances):
     row = rows[j]
     if not row["owner"] or row["owner"]["ctx_slot"] == ctx:
       continue
@@ -845,12 +944,12 @@ def _peer_progress(rows: list[dict], held: list[int], ctx: int) -> dict | None:
   return None
 
 
-def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict) -> dict:
+def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict, *, instances: int = 4) -> dict:
   """The first E2 drain of either chain selects the owner, not a preassigned instance."""
   from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
 
   if phases.keys() != {0, 1} or set(inject) != {"kind", "ctx", "action", "operand", "hold"}:
-    fail("invalid quad drain exercise")
+    fail("invalid dual drain exercise")
   firsts = {
     owner: min(
       ((slot, p) for slot, ch in ph.chains.items() for p in ch.parents if p.matrix.step == "drain"),
@@ -880,7 +979,7 @@ def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict) -> dict
   # child, four staged words, actual return and eventual writeback.
   base = rows[0]["edge"]
   held, accepted = [], None
-  for j in range((parent.accepted - base) * 4, (parent.delivered - base) * 4):
+  for j in range((parent.accepted - base) * instances, (parent.delivered - base) * instances):
     row = rows[j]
     if row["instance"] != binding.instance:
       continue
@@ -892,7 +991,7 @@ def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict) -> dict
           held.append(row["edge"])
   if len(held) != inject["hold"] or accepted != held[0] + len(held):
     fail("first drain child not continuously held through the scheduled release")
-  progress = _peer_progress(rows, held, ctx)
+  progress = _peer_progress(rows, held, ctx, instances)
   if progress is None:
     _missing("no independent peer progress during the held drain")
   return {
@@ -1001,7 +1100,7 @@ def _drain_digest(chains: dict[int, Chain]) -> str:
   return digest.hexdigest()
 
 
-def _quad_numeric(
+def _direct_numeric(
   common: list[dict], phase: Phase, case: Any, vectors: list[dict], report: dict, base: int
 ) -> list[dict]:
   """Original RVV path: tie each TK2 input to its retired VLE and W4 response.
@@ -1021,19 +1120,19 @@ def _quad_numeric(
     or by_seq.keys() != phase.loads.keys()
     or len(reads) != inputs + 1 + stripes_expected
   ):
-    fail("quad requires distinct TK2 input producers and complete postprocessing")
+    fail("dual chains require distinct TK2 input producers and complete postprocessing")
   first = common[0]["edge"]
   for read in reads:
     response = common[read["closed"] - first]["vector"]
     if read["subop"] or read["length"] != _LINE.size or uint(response, "mask", 32) != 0xFFFFFFFF:
-      fail("incomplete quad vector response")
+      fail("incomplete dual-chain vector response")
   post = [common[r["closed"] - first]["vector"] for r in reads if r["accepted"] > phase.released]
   _words(post[0], "data", (0,) * 8)
   stripes = post[1:]
   if any(
     r["op_seq"] != s["read"]["op_seq"] for r, s in zip(stripes, report["postprocessing"], strict=True)
   ):
-    fail("quad ReLU did not read the ordered C stripes")
+    fail("dual-chain ReLU did not read the ordered C stripes")
   moves = {m["name"]: m for m in report["moves"] if m["inbound"]}
   numeric = []
   for i, chain in phase.chains.items():
@@ -1051,7 +1150,7 @@ def _quad_numeric(
           read["address"] != base + moves[name]["frame_offset"] + start + offset
           or read["closed"] > phase.loads[seq]
         ):
-          fail("quad operand differs from the retired TK2 producer or K row")
+          fail("operand differs from the retired TK2 producer or K row")
         _words(common[read["closed"] - first]["vector"], "data", _LINE.unpack_from(data, offset))
     y = case.outputs["Y"][512 * i : 512 * (i + 1)]
     numeric.append(_numeric(case, chain, macs, tuple(payload), y, stripes))
@@ -1064,7 +1163,7 @@ def _quad_numeric(
     if rvv != case.chain_rvv_flags[i]:
       fail("retired RVV flags differ from own chain narrowing")
   if by_seq or phase.retired_flags:
-    fail("unconsumed quad input or unattributed retirement flags")
+    fail("unconsumed input or unattributed retirement flags")
   return numeric
 
 
@@ -1080,18 +1179,29 @@ def check_multi(
   external: list[dict],
   retirements: Path,
   injection: dict | None = None,
+  asymmetric: str | None = None,
 ) -> dict:
   """Grade a normal/passive pair authenticated by read_pair(instances=...)."""
   try:
     first = uint(window, "first_edge", 32)
     last = uint(window["status"]["0"], "posedge_count", 32)
     quad = instances == 4
-    if instances not in (2, 3, 4) or (instances == 3 and len(cases) != 1):
+    mixed = asymmetric is not None
+    if mixed:
+      if (
+        instances != 3
+        or asymmetric not in ("base", "reversed", "hold")
+        or (asymmetric != "base" and cases.keys() != {0, 1})
+        or (injection is not None) != (asymmetric == "hold")
+        or not cases.keys() == programs.keys() == kernels.keys() == progress.keys()
+      ):
+        fail("invalid asymmetric launch or unplanned pressure")
+    elif instances not in (2, 3, 4) or (instances == 3 and len(cases) != 1):
       fail("unsupported multi-instance physical configuration or owner count")
     stream = any(operand_stream(kernels[c]["setup_policy"]) for c in cases)
-    if stream and (instances != 3 or set(cases) != {0}):
+    if stream and (instances != 3 or set(cases) != {0} or mixed):
       fail("the operand stream witness requires N3 and only Context zero")
-    if not stream and not quad and injection:
+    if not stream and not (quad or mixed) and injection:
       fail("unscheduled injection on a multi-instance workload")
     common = _window(rows, first, last, instances)
     work = {ctx: case.pairs for ctx, case in cases.items()}
@@ -1112,7 +1222,7 @@ def check_multi(
       uint(snapshot, "vme", 5)
       uint(snapshot, "rvv", 5)
     if (
-      instances in (2, 4)
+      (instances in (2, 4) or mixed)
       and len(cases) == 2
       and (cases[0].inputs == cases[1].inputs or cases[0].outputs == cases[1].outputs)
     ):
@@ -1130,6 +1240,18 @@ def check_multi(
       } not in flags:
         fail("flag snapshot differs from admitted owner or independent oracle")
       expected_blocks = 3 if stream else programs[ctx].target["capabilities"]["task_limit"]
+      demand = 1 if stream else case.blocks
+      if mixed:
+        policy = kernel["setup_policy"]
+        demand = policy["task_pairs"]
+        routes = [(a["logical_slot"], a["bank"]) for a in policy["actions"] if a["kind"] == "chain"]
+        if (
+          ctx not in (0, 1)
+          or demand != (2 if ctx == 0 else 1)
+          or routes != ([(0, 0), (1, 0)] if ctx == 0 else [(0, 0), (0, 1)])
+        ):
+          fail("wrong asymmetric demand or logical chain/bank assignment")
+        expected_blocks = len(routes)
       if case.blocks != expected_blocks or sum(case.chain_pairs) != case.pairs:
         fail("wrong reference chain count or operand extent")
       subset: dict = {
@@ -1148,7 +1270,7 @@ def check_multi(
         programs[ctx],
         audit,
         instances,
-        1 if stream else case.blocks,
+        demand,
         stream=stream,
       )
       phases[ctx] = phase
@@ -1160,13 +1282,16 @@ def check_multi(
         "signals": subset["phases"],
         "requests": _pair_requests(moves, task, case.outputs, requests),
       }
-    identity = replay_instructions(retirements, phases, programs, kernels, progress, first, last)
+    identity = replay_instructions(
+      retirements, phases, programs, kernels, progress, first, last, asymmetric=mixed
+    )
     counts = Counts()
-    report = _physical(rows, common, phases, instances, counts)
-    if quad:
-      report["quad"]["retirement_identity_sha256"] = identity
+    report = _physical(rows, common, phases, instances, counts, asymmetric=asymmetric)
+    if quad or mixed:
+      pool = report["asymmetric" if mixed else "quad"]
+      pool["retirement_identity_sha256"] = identity
       if injection is not None:
-        report["quad"]["hold"] = _quad_hold(rows, phases, injection)
+        pool["hold"] = _quad_hold(rows, phases, injection, instances=instances)
     for ctx, phase in phases.items():
       case = cases[ctx]
       task_report = reports[ctx]
@@ -1185,8 +1310,10 @@ def check_multi(
       task_report.update(
         _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes)
       )
-      if quad:
-        task_report["numeric"] = _quad_numeric(common, phase, case, vectors, task_report, base)
+      if quad or mixed:
+        task_report["numeric"] = _direct_numeric(common, phase, case, vectors, task_report, base)
+      if mixed:
+        task_report["retirement_identity_sha256"] = phase.retirement_identity_sha256
       if stream:
         report["pipeline"] = check_pipeline(
           rows,
@@ -1203,6 +1330,10 @@ def check_multi(
     chains = [c for p in phases.values() for c in p.chains.values()]
     if quad:
       shared = _quad_intersection(rows, chains, report["quad"])
+    elif mixed:
+      shared = _asymmetric_intersection(
+        rows, phases, report["asymmetric"], baseline=asymmetric == "base"
+      )
     else:
       shared = [] if stream else _intersection(chains, instances)
     closure = check_success(common, phases, window["admissions"], facts["actions"], progress)

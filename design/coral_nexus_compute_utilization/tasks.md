@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：12/14。** T001–T010、T012、T014 已按各卡范围通过。T011 的 Phase A 已归档，D 变体等 W7 的新 perf 合同。T013 的现有 18 行通过，但 **AT-02 缺 N=3 双 Context `2+1` 的真实 oneTile 证据**，完整功能和性能均未签收。N=4 的 `2+2` 不替代该项。
+**当前签收：12/14。** T001–T010、T012、T014 已按各卡范围通过。T011 的 Phase A 已归档，D 变体等 W7 的新 perf 合同。T013 原 18 行通过，AT-02 的 N=3 双 Context `2+1` 已在独立 oneTile 运行中补验至 E2；完整功能和性能仍未签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -25,7 +25,7 @@
 
 ## Phase 4：US2 真实实例池和三段流水（6 卡）
 
-独立出口要求：N=2 的 `1+1`、N=3 的同 Task 双链与 `2+1` 竞争、N=4 的双 Context `2+2` 均须通过真实计算验证；每实例及每已准入双槽 Context 的容量兑现；取消换代不污染，能指出一个同实例的三方共同 DUT edge。N=3 同 Task 双链已验证；双 Context `2+1` 仅有 W6 bench，整机验证见 T013 缺口。
+独立出口要求：N=2 的 `1+1`、N=3 的同 Task 双链与 `2+1` 竞争、N=4 的双 Context `2+2` 均须通过真实计算验证；每实例及每已准入双槽 Context 的容量兑现；取消换代不污染，能指出一个同实例的三方共同 DUT edge。N=3 的同 Task 双链见 T007，双 Context `2+1` 见 [T013 独立补验](guides/T013.md)。
 
 - [x] T006 [P] [US2] W1 按封印的 Task 持有量预留，阶段选择器和链映射接入 N=1 执行；N=1/2/3/4 独立仲裁验证通过。组合选择器 `PROVED`，组状态机时序为有限差分，不是无界证明。[开发指南](guides/T006.md) · [验收收据](../../out/coral_nexus/T006/grant-MgXrcJ/receipt.json)
 - [x] T007 [US2] 一台 C2 Tile 上 N=2 双 Task、N=3 同 Task 双链均以独立 Zvt 交付数值、分账 flags 和真实共同 MAC 拍。实例归属、结算与 W6 交接通过；不代签单实例双 bank。[开发指南](guides/T007.md) · [验收收据](../../out/coral_nexus/T007/pool-kMqO6N/receipt.json)
@@ -56,7 +56,7 @@
 
   **现有功能行 18/18，完整功能 `INCOMPLETE`，性能待审批。** [功能收据](../../out/coral_nexus/T013/functional-BlhhEg/receipt.json)覆盖 A 四行 `N/A` 和其余 14 行 E2；[批次复核](../../out/coral_nexus/T013/audit-4o1tmh/matrix-results.json)确认删行再封印、伪审批和混批均被拒绝，中断不缩减分母。AT-02a、02b、06 没有功能行，需另核所属卡的证据。第 4 条仍缺 W7 审批、B/C/D 正式负载映射、三格消融与可执行 D。
 
-  **下一项：T013 第 2 条 / AT-02。** [逐拍占用复核](../../out/coral_nexus/T013/audit-4o1tmh/at02.json)中，AT-02 只引用 N2 `pair` 和 N4 `quad`。N3 所有窗口只准入 `ctx0`。需独立补验一台 N3 Tile 上两 Task 分别持有 2、1 台实例及三条链的计算、返回、输出和终态。这是功能缺口，不以 W7 性能签批为前置。
+  **T013 第 2 条 / AT-02：N=3 `2+1` 补验通过。** [单 Tile 收据](../../out/coral_nexus/T013/at02-m1IKVs/receipt.json)与[门报告](../../out/coral_nexus/T013/at02-m1IKVs/gate.json)独立于[原批次](../../out/coral_nexus/T013/audit-4o1tmh/at02.json)。基线同拍占满三台 3284 拍，四份 AM 同时存活 2392 拍；跨 Task 有效 MAC 共同拍 6，三台同拍 0。反向准入、尾掩码、长 drain、双向取消和单独的错代故障均已核对。下一步按第 3 条核对 AT-02a、02b、06，不改旧矩阵分母，不启动性能测量。
 
 ## 依赖与并行实施
 

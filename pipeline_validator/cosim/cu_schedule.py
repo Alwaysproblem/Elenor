@@ -33,13 +33,26 @@ def private_bindings(
   return result
 
 
-def build_schedule(source: str, task: ExecTileGroupTask, kernel: dict, contexts: tuple[int, ...]) -> str:
+def build_schedule(
+  source: str,
+  task: ExecTileGroupTask,
+  kernel: dict,
+  contexts: tuple[int, ...],
+  *,
+  layout: tuple[int, ...] | None = None,
+) -> str:
   """Replace only nest.context. Each dispatch has its own DMA, releases and completion events.
 
   The CU Loader already proves full, contiguous direct views. Derive every type,
   permission, placement and binding position from those views. The caller must
   recompile and check the relocated roles against the sealed tile program.
+  An optional fixed layout keeps L2 offsets stable when varying active pins or
+  dispatch order. Inactive stripes have no DMA, dispatch, or writable binding.
   """
+  if layout is None:
+    layout = contexts
+  elif not set(contexts) <= set(layout) or len(set(layout)) != len(layout):
+    raise CosimInputError("invalid CU private layout")
   dispatches = collect_dispatches(task)
   contract = task.resource_contract
   if len(dispatches) != 1 or contract is None or contract.logical_tasks != 1 or contract.l2_cache:
@@ -63,7 +76,8 @@ def build_schedule(source: str, task: ExecTileGroupTask, kernel: dict, contexts:
   types = ["x".join((*map(str, b.dims), b.dtype)) for b in views]
   args = ", ".join(
     f"%{global_name(c, v['name'])} : !nest.global_memref<{t}>"
-    for c in contexts
+    for c in layout
+    if c in contexts
     for v, t in zip(policy, types, strict=True)
   )
   symbol = dispatch_symbol(source)
@@ -72,25 +86,38 @@ def build_schedule(source: str, task: ExecTileGroupTask, kernel: dict, contexts:
     f"  nest.context @{sealed_context_name(source)}({args}) placement = {role.tile_mask} "
     f"resource_contract = #nest.context_resources<l2_mode = {contract.l2_mode}, "
     f"allowed_profiles = {list(contract.allowed_profiles)}, logical_tasks = {len(contexts)}, "
-    f"l2_spm_bytes = {len(contexts) * contract.l2_spm_bytes}, "
-    f"requested_contexts_per_tile = {max(contexts) + 1}> {{",
+    f"l2_spm_bytes = {len(layout) * contract.l2_spm_bytes}, "
+    f"requested_contexts_per_tile = {max(layout) + 1}> {{",
   ]
-  for c in contexts:
-    for i, view in enumerate(views):
+
+  def prefetch(c: int) -> None:
+    for i in ins:
+      lines.append(
+        f'    %p{c}v{i} = nest.dma.prefetch.async %g{c}v{i} into %s{c}v{i} : !nest.event<"p{c}v{i}">'
+      )
+
+  # A dispatch becomes eligible on its own last input DMA. If the request
+  # order differs from placement, declare the views first so the earlier
+  # request can issue its prefetch first, without changing either address.
+  reorder = contexts != tuple(c for c in layout if c in contexts)
+  for c in layout:
+    for i, view in enumerate(views if c in contexts else ()):
       rank = len(view.dims)
       lines.append(
         f"    %g{c}v{i} = nest.subview %{global_name(c, policy[i]['name'])} offsets = {[0] * rank} "
         f"sizes = {list(view.dims)} strides = {[1] * rank} : !nest.global_view<{types[i]}>"
       )
     for i, view in enumerate(views):
+      access = view.role if c in contexts else "in"
       lines.append(
-        f'    %s{c}v{i} = nest.alloc slot = "s{c}v{i}" role = "{view.role}" shape = {list(view.dims)} '
+        f'    %s{c}v{i} = nest.alloc slot = "s{c}v{i}" role = "{access}" shape = {list(view.dims)} '
         f'dtype = "{view.dtype}" alignment = {view.alignment} : !nest.l2_buffer<{types[i]}>'
       )
-    for i in ins:
-      lines.append(
-        f'    %p{c}v{i} = nest.dma.prefetch.async %g{c}v{i} into %s{c}v{i} : !nest.event<"p{c}v{i}">'
-      )
+    if not reorder and c in contexts:
+      prefetch(c)
+  if reorder:
+    for c in contexts:
+      prefetch(c)
   lines.append(
     f"    %tasks = nest.task.range from = {domain.from_task} to = {domain.to_task} : !nest.task_range"
   )
@@ -106,7 +133,10 @@ def build_schedule(source: str, task: ExecTileGroupTask, kernel: dict, contexts:
       f': (!nest.event<"done{c}">, !nest.event<"released{c}">, !nest.event<"ready{c}">)'
     )
   wait = []
-  for c in contexts:
+  for c in layout:
+    if c not in contexts:
+      lines.extend(f"    nest.release %s{c}v{i}" for i in range(len(views)))
+      continue
     for i in ins:
       lines.append(f"    nest.release %s{c}v{i} depends_on(%p{c}v{i}, %released{c})")
     for i in outs:
