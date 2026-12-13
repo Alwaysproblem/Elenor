@@ -163,6 +163,29 @@ PYTHONPATH=. python -B "$H/verification/cu_gates.py" --index "$E/index.json" --o
 
 `N3` 要求两次单跑、双跑、反向提交、长 drain 及两次定向取消全部可复判。查看 `facts.witnesses["dual/base"]`：同拍三台授权、四份活跃 AM、跨 Task 有效 MAC 和三路有效 MAC 分开记。此配置不替代 C/D 的三块流水。独立故障试验和归档复判见 [T013](guides/T013.md)。
 
+**短 K 对照另跑。** 七窗口中第二条链的 TN=12 是列掩码，不改变 K 长度。另在新目录复用同一 N3 库和宽侧 A 包，用 `cu_short_n3` 汇编重建独立的 B 包。以下命令接上面的 `E`、`H`、`CN`、`C`，在仓库根执行：
+
+```bash
+S=$(mktemp -d out/coral_nexus/T013/short-XXXXXX)
+mkdir -p "$S/packages" "$S/dual"
+cp -r "$E/packages/cu_dual_chain" "$S/packages/"
+sed 's/^assembly: cu_banked_n3$/assembly: cu_short_n3/' \
+  "$H/kernels/bindings/cu_banked_n3.yaml" > "$S/banked-short.yaml"
+"$CN" package --binding "$S/banked-short.yaml" --config "$C" --out "$S/packages/cu_banked_n3"
+sed "s|^package_root: .*|package_root: $S/packages|" "$E/scenario.yaml" > "$S/scenario.yaml"
+M=hardware.coral_nexus.verification.checkers.test_cu_short_n3
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/repo:ro" -v "$PWD/$S/dual:/out" -w /repo coral-nexus-builder:c002 bash -ec '
+  python3 -m venv --system-site-packages /tmp/venv
+  /tmp/venv/bin/pip install --no-index --find-links out/coral_nexus/cache/cosim_wheels xdsl
+  /tmp/venv/bin/python -B -m "$1" --scenario "$2/scenario.yaml" \
+    --library "$3/build/libcn_cosim.so" --out /out' -- "$M" "$S" "$E"
+python -B -m "$M" --scenario "$S/scenario.yaml" --library "$E/build/libcn_cosim.so" \
+  --out "$S/dual" --replay
+```
+
+`dual/short.json` 记录逐链 parent 数、实测工作、返回和数值摘要。`ctx1.0` 必须只有 8 个 TK2 MAC，其他链各有 16 个；旧 B 包即使有尾掩码也会在发射前被拒绝。
+
 ## 离线复评与门审计
 
 [T012](guides/T012.md) 的 B 段把复评和分级做成只读入口，不另建 runner。先按前几节取得已封印的运行，再写索引 `cn_cu_gates_inputs/v1`：每行引用一个运行目录的 `run_end.json`、场景副本和库，路径相对索引文件；`configuration` 取 `A`、`B`、`C`、`D`、`N2`、`N3`、`N4`、`terminal` 之一，`kind` 取 `cu_run`。旧 N=1 mover 的行用 `kind: legacy_run`、`configuration: A`，不带 `library`，它的 CU 指标恒为 `N/A`。

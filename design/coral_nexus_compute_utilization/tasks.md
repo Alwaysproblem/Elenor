@@ -58,6 +58,8 @@
 
   **T013 第 2 条 / AT-02：N=3 `2+1` 补验通过。** [单 Tile 收据](../../out/coral_nexus/T013/at02-m1IKVs/receipt.json)与[门报告](../../out/coral_nexus/T013/at02-m1IKVs/gate.json)独立于[原批次](../../out/coral_nexus/T013/audit-4o1tmh/at02.json)。基线同拍占满三台 3284 拍，四份 AM 同时存活 2392 拍；跨 Task 有效 MAC 共同拍 6，三台同拍 0。反向准入、尾掩码、长 drain、双向取消和单独的错代故障均已核对。下一步按第 3 条核对 AT-02a、02b、06，不改旧矩阵分母，不启动性能测量。
 
+  **短链另验通过。** 原 E2 的四条链各有 16 个 MAC parent，末步 TN=12 只验证尾掩码。[独立短 K 收据](../../out/coral_nexus/T013/short-jFhnH0/receipt.json)中，ctx1 的同一台 VME 分别执行 8 和 16 个 MAC parent。短链算完后，另一 bank 仍有 54 个有效 MAC 拍；四条链的部分和、输出和终态均正确。
+
 ## 依赖与并行实施
 
 | 卡   | 硬前置（其输出可用，不是已创建文件）                      | 主要下游                                    |

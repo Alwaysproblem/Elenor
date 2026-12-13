@@ -8,12 +8,15 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from itertools import groupby
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 
 from hardware.coral_nexus.verification import cu_gates
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.cu_multi_check import _input_rows
 from pipeline_validator.cosim.cu_plan import resolve_plan
 from pipeline_validator.cosim.run import CosimInputError
 
@@ -157,7 +160,20 @@ def test_noncanonical_composite_is_refused_before_loading(tmp_path: Path, change
     AsymmetricSchedule(doc, path, N3_CONFIG, tmp_path / "unused.so", mask=3 if change == "mask" else 1)
 
 
-def test_short_and_long_use_distinct_n3_policies_and_private_results() -> None:
+def test_masked_last_tk2_preserves_k_and_partial_rows_are_rejected() -> None:
+  def rows(first: int, second: int) -> tuple[int, ...]:
+    return _input_rows(SimpleNamespace(blocks=2, chain_pairs=(first, second), chain_last_tn=(16, 12)))
+
+  assert rows(8192, 8064) == (32, 32)
+  assert rows(4096, 8064) == (16, 32)
+  for invalid in (0, 4095, 4097, 8192 + 512):
+    with pytest.raises(CaptureError, match="TK2 prefix"):
+      rows(invalid, 8064)
+  with pytest.raises(CaptureError, match="TK2 prefix"):
+    rows(4096, 8192)
+
+
+def test_wide_and_banked_use_distinct_n3_policies_and_private_results() -> None:
   schedule = yaml.safe_load(SCENARIO.read_bytes())
   reference = yaml.safe_load((SCENARIOS / "cu_quad_oracle.yaml").read_bytes())["cases"]
   assert schedule["target"] == "cu_c2_n3"

@@ -54,11 +54,17 @@ def _reference(a: bytes, b: bytes, last_tn: int) -> tuple:
   from bitwise_vme_matmul import vtfmm_tile
   from vme_kernel_scenarios import bf16_bytes
 
+  pair_bytes = 2 * _LINE.size
+  steps, remainder = divmod(len(a), pair_bytes)
+  if len(a) != len(b) or not 0 < len(a) <= _SIDE or remainder:
+    fail("C047 inputs must be equally sized, whole TK2 prefixes within one block")
+  if type(last_tn) is not int or not 1 <= last_tn <= 16:
+    fail("invalid final TK2 column extent")
   acc = ((0,) * 16,) * 16
   flags = []
-  for step in range(16):
-    x, y = (struct.unpack_from("<32H", data, 64 * step) for data in (a, b))
-    tn = last_tn if step == 15 else 16
+  for step in range(steps):
+    x, y = (struct.unpack_from("<32H", data, pair_bytes * step) for data in (a, b))
+    tn = last_tn if step == steps - 1 else 16
     result = vtfmm_tile(acc, [x[i::16] for i in range(16)], [y[i::16] for i in range(tn)], tn=tn)
     acc = result.tile
     flags.append(result.fflags_delta)

@@ -1045,8 +1045,31 @@ def _drain_fence(
     _missing("unwritten retired matrix rows")
 
 
+def _input_rows(case: Any) -> tuple[int, ...]:
+  """Invert the oracle's useful pair count: only the final TK2 may have a short TN."""
+  if len(case.chain_pairs) != case.blocks or len(case.chain_last_tn) != case.blocks:
+    fail("missing per-chain oracle extent")
+  rows = []
+  for pairs, tn in zip(case.chain_pairs, case.chain_last_tn, strict=True):
+    if type(pairs) is not int or type(tn) is not int or not 1 <= tn <= 16:
+      fail("invalid TK2 pair count or final TN")
+    full, remainder = divmod(pairs - 16 * tn * 2, 16 * 16 * 2)
+    k = 2 * (full + 1)
+    if remainder or not 0 < k <= _SIDE // _LINE.size:
+      fail("oracle work does not describe a whole in-bounds TK2 prefix")
+    rows.append(k)
+  return tuple(rows)
+
+
 def _vectors(
-  rows: list[dict], moves: list[dict], phase: Phase, kernel: dict, base: int, progress: dict, row_bytes: int
+  rows: list[dict],
+  moves: list[dict],
+  phase: Phase,
+  kernel: dict,
+  base: int,
+  progress: dict,
+  row_bytes: int,
+  k_rows: tuple[int, ...],
 ) -> dict:
   """TK2 preload, per-chain drain stores and postprocessing use different Frame spans."""
   inputs = [m for m in moves if m["inbound"]]
@@ -1060,12 +1083,18 @@ def _vectors(
   matrix = [v for v in accesses if v["accepted"] <= ready]
   post = [v for v in accesses if v["accepted"] > ready]
   count = len(phase.chains)
+  if not phase.stream and (
+    any(m["length"] != count * _SIDE for m in inputs)
+    or abs(inputs[0]["frame_offset"] - inputs[1]["frame_offset"]) < count * _SIDE
+  ):
+    fail("wrong or aliased direct operand capacity")
   for m in () if phase.stream else inputs:
-    size = m["length"] // count
     for ordinal, chain in phase.chains.items():
-      start = m["frame_offset"] + ordinal * size
-      reads = [v for v in matrix if not v["write"] and start <= v["offset"] < start + size]
-      _cover(reads, start, size, m["name"])
+      start = m["frame_offset"] + ordinal * _SIDE
+      # Select the whole reserved stride so even an extra read in the
+      # unused suffix is rejected by the exact prefix coverage check.
+      reads = [v for v in matrix if not v["write"] and start <= v["offset"] < start + _SIDE]
+      _cover(reads, start, k_rows[ordinal] * _LINE.size, m["name"])
       if reads[0]["accepted"] <= m["published"] or reads[-1]["closed"] >= max(chain.macs):
         fail("operand access outside own inbound-to-PE window")
   stores = [v for v in matrix if v["write"]]
@@ -1101,7 +1130,13 @@ def _drain_digest(chains: dict[int, Chain]) -> str:
 
 
 def _direct_numeric(
-  common: list[dict], phase: Phase, case: Any, vectors: list[dict], report: dict, base: int
+  common: list[dict],
+  phase: Phase,
+  case: Any,
+  vectors: list[dict],
+  report: dict,
+  base: int,
+  k_rows: tuple[int, ...],
 ) -> list[dict]:
   """Original RVV path: tie each TK2 input to its retired VLE and W4 response.
 
@@ -1111,7 +1146,7 @@ def _direct_numeric(
   reads = [r for r in vectors if not r["write"]]
   pre = [r for r in reads if r["accepted"] <= phase.released]
   by_seq = {r["op_seq"]: r for r in pre}
-  inputs = 2 * len(phase.chains) * (_SIDE // _LINE.size)
+  inputs = 2 * sum(k_rows)
   stripes_per_chain = 32  # 16 x 16 FP32 words, eight per vector
   stripes_expected = stripes_per_chain * len(phase.chains)
   if (
@@ -1119,6 +1154,8 @@ def _direct_numeric(
     or len(by_seq) != len(pre)
     or by_seq.keys() != phase.loads.keys()
     or len(reads) != inputs + 1 + stripes_expected
+    or len(report["postprocessing"]) != stripes_expected
+    or any(len(case.inputs[name]) != len(phase.chains) * _SIDE for name in ("A", "B"))
   ):
     fail("dual chains require distinct TK2 input producers and complete postprocessing")
   first = common[0]["edge"]
@@ -1137,13 +1174,17 @@ def _direct_numeric(
   numeric = []
   for i, chain in phase.chains.items():
     macs = [p for p in chain.parents if p.matrix.step == "mac"]
+    if 2 * len(macs) != k_rows[i]:
+      fail(f"chain {i} TK2 parent count differs from the independent K extent")
     payload = []
     for side, name in enumerate(("A", "B")):
       start = i * _SIDE
-      data = case.inputs[name][start : start + _SIDE]
+      data = case.inputs[name][start : start + k_rows[i] * _LINE.size]
       payload.append(data)
-      for row in range(32):
+      for row in range(k_rows[i]):
         seq = macs[row // 2].sources[2 * side + row % 2]
+        if seq not in by_seq:
+          fail("missing or repeated retired TK2 producer")
         read = by_seq.pop(seq)
         offset = row * _LINE.size
         if (
@@ -1190,7 +1231,7 @@ def check_multi(
     if mixed:
       if (
         instances != 3
-        or asymmetric not in ("base", "reversed", "hold")
+        or asymmetric not in ("base", "reversed", "hold", "short")
         or (asymmetric != "base" and cases.keys() != {0, 1})
         or (injection is not None) != (asymmetric == "hold")
         or not cases.keys() == programs.keys() == kernels.keys() == progress.keys()
@@ -1307,11 +1348,14 @@ def check_multi(
       vectors = [v for v in facts["vectors"] if v["ctx_slot"] == ctx]
       base = facts["frame_bases"][ctx]
       row_bytes = programs[ctx].target["capabilities"]["drain_buffer_per_instance"]["row_bytes"]
+      k_rows = _input_rows(case)
+      if asymmetric == "short" and ctx == 1 and k_rows[0] >= k_rows[1]:
+        fail("short control requires a shorter first K chain on the banked instance")
       task_report.update(
-        _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes)
+        _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes, k_rows)
       )
       if quad or mixed:
-        task_report["numeric"] = _direct_numeric(common, phase, case, vectors, task_report, base)
+        task_report["numeric"] = _direct_numeric(common, phase, case, vectors, task_report, base, k_rows)
       if mixed:
         task_report["retirement_identity_sha256"] = phase.retirement_identity_sha256
       if stream:
