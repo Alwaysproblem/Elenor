@@ -167,7 +167,7 @@ conda run -n elenor-validator python "$CU" run --plan "$E/plan/matrix.json" --ou
 conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --runs "$E/runs" --out "$E/grade"
 ```
 
-`prepare` 重算登记钉住的每个摘要；`--require-performance` 在 `approval.performance` 未签批时退出 3 且不写计划。`run` 记录每个用例各自的 `cn build --config …`、`cn package --binding … --config …` 和 `cn cosim --scenario … --backend rtl --rtl-tile-mask 0x1 --config … --library …` 完整 argv、退出码和输入摘要；这些 argv 才是该 run 的单例复跑命令。`grade` 目前只给功能行分级：复评通过即 E0、E1，该配置所欠的结构见证成立才是 E2，A 行为 `N/A`；混 attempt、错身份、时间窗缺口和数据污染由门分别拒绝。“确实未达标”的判定要等登记的阈值，现在没有，所以性能只报事实。字段/版本以[证据合同](contracts/evidence.md)为准。
+`prepare` 核对登记的输入摘要；当前 v1 只用于功能对照，`--require-performance` 退出 3 且不写计划。`run` 和 `grade` 从登记重新展开矩阵，不能删行、改 AT 归属或以自填的审批字段授权测量。若移到另一台机器，保留归档内相对目录结构及登记、场景、配置、binding 和已固定的依赖，使用归档里的入口复评。`runs/manifest.json` 保存每条 `cn build/package/cosim` 调用的参数与退出码；未执行的行不能补用旧文件。`grade` 只给功能行分级：CU 复评通过即 E0、E1，相应结构见证成立才是 E2。A 行不评 CU 指标，但要核对原始输出、退休流摘要和分账 flags。字段与判据见[证据合同](contracts/evidence.md)。
 
 | 检查点         | 最短能推翻结论的试验                                                        | 正确结果                                                                                   |
 | -------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
