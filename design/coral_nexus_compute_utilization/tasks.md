@@ -1,6 +1,6 @@
 # CU 实现任务与交接顺序
 
-**当前签收：12/14。** T001–T010、T012、T014 已按各卡范围通过。T011 的 Phase A 已归档，D 变体等 W7 的新 perf 合同。T013 原 18 行通过，另有 AT-02 的 N=3 `2+1` E2 和 AT-02a 配额与死锁反例的定向验收。完整功能和性能仍未签收。
+**当前签收：12/14。** T001–T010、T012、T014 已按各卡范围通过。T011 的 Phase A 已归档，D 变体等 W7 的新 perf 合同。T013 原 18 行通过，另有 AT-02 的 N=3 `2+1` E2 及 AT-02a、AT-02b 的定向验收。完整功能和性能仍未签收。
 
 ## Phase 1：建立对照（1 卡）
 
@@ -54,13 +54,15 @@
 
 - [ ] T013 在 `hardware/coral_nexus/scripts/lib/cu_validation_cases.py` 汇合 N=1/2/3/4、融合、双缓冲消融、取消和 A/B/C/D 性能门，重跑旧回归并交付独立可判的归档。[开发指南](guides/T013.md)
 
-  **现有功能行 18/18，完整功能 `INCOMPLETE`，性能待审批。** [功能收据](../../out/coral_nexus/T013/functional-BlhhEg/receipt.json)覆盖 A 四行 `N/A` 和其余 14 行 E2；[批次复核](../../out/coral_nexus/T013/audit-4o1tmh/matrix-results.json)确认删行再封印、伪审批和混批均被拒绝，中断不缩减分母。原矩阵无 AT-02a、02b、06 行，AT-02a 已单独复核。第 4 条仍缺 W7 审批、B/C/D 正式负载映射、三格消融与可执行 D。
+  **现有功能行 18/18，完整功能 `INCOMPLETE`，性能待审批。** [功能收据](../../out/coral_nexus/T013/functional-BlhhEg/receipt.json)覆盖 A 四行 `N/A` 和其余 14 行 E2；[批次复核](../../out/coral_nexus/T013/audit-4o1tmh/matrix-results.json)确认删行再封印、伪审批和混批均被拒绝，中断不缩减分母。原矩阵无 AT-02a、02b、06 行，前两项已单独复核。第 4 条仍缺 W7 审批、B/C/D 正式负载映射、三格消融与可执行 D。
 
   **T013 第 2 条 / AT-02：N=3 `2+1` 补验通过。** [单 Tile 收据](../../out/coral_nexus/T013/at02-m1IKVs/receipt.json)与[门报告](../../out/coral_nexus/T013/at02-m1IKVs/gate.json)独立于[原批次](../../out/coral_nexus/T013/audit-4o1tmh/at02.json)。基线同拍占满三台 3284 拍，四份 AM 同时存活 2392 拍；跨 Task 有效 MAC 共同拍 6，三台同拍 0。反向准入、尾掩码、长 drain、双向取消和单独的错代故障均已核对。
 
   **短链另验通过。** 原 E2 的四条链各有 16 个 MAC parent，末步 TN=12 只验证尾掩码。[独立短 K 收据](../../out/coral_nexus/T013/short-jFhnH0/receipt.json)中，ctx1 的同一台 VME 分别执行 8 和 16 个 MAC parent。短链算完后，另一 bank 仍有 54 个有效 MAC 拍；四条链的部分和、输出和终态均正确。
 
-  **T013 第 3 条 / AT-02a：定向验证通过。** [验收收据](../../out/coral_nexus/T013/at02a-PcdplB/receipt.json)覆盖 N=2 超额、N=3 两个双实例 Task 顺序获授、持一增配、跨 owner 依赖、等待未来 producer/END，以及合法等待的唤醒与取消。非法程序在准入或阻塞之前拒绝，合法程序在服务恢复后结清，非无界证明。[交接与复判](guides/T013.md#at-02a-配额与死锁反例)。下一步按顺序核对 AT-02b、AT-06；不改旧矩阵分母，不启动性能测量。
+  **T013 第 3 条 / AT-02a：定向验证通过。** [验收收据](../../out/coral_nexus/T013/at02a-PcdplB/receipt.json)覆盖 N=2 超额、N=3 两个双实例 Task 顺序获授、持一增配、跨 owner 依赖、等待未来 producer/END，以及合法等待的唤醒与取消。非法程序在准入或阻塞之前拒绝，合法程序在服务恢复后结清，非无界证明。[交接与复判](guides/T013.md#at-02a-配额与死锁反例)。
+
+  **T013 第 3 条 / AT-02b：定向验证通过。** [N=2 单 Tile 收据](../../out/coral_nexus/T013/at02b-hWBRFA/receipt.json)中两 Task 各持一台 VME，基线逐实例 M∩D 分别为 12、10 拍。两台均独立施加 64 拍 C0 返回背压，C2 只在 C0 的 W6 实存与 WAIT 成功后复用 AM0。[交接与复判](guides/T013.md#at-02b-同实例计算与读出)。下一步核对 AT-06 RVV 有效吞吐的证据与授权范围；不改旧矩阵分母，不启动未批准的性能测量。
 
 ## 依赖与并行实施
 

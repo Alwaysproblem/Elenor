@@ -446,26 +446,36 @@ class _Stream:
     return reports
 
 
-def _intersection(load: dict, mac: dict, drain: dict, counts: Counts, *, required: bool) -> dict:
+def _intersection(
+  load: dict, mac: dict, drain: dict, counts: Counts, *, required: bool, am_rotation: bool = False
+) -> dict:
   """The keys below are *accepted DUT edges* on this one validated grant."""
   lm, md = load.keys() & mac.keys(), mac.keys() & drain.keys()
   common = sorted(lm & md)
-  if required and not common:
+  if required and am_rotation and not md:
+    fail("no same-instance common DUT edge for C1 MAC and C0 drain")
+  if required and not am_rotation and not common:
     fail("no triple-common DUT edge for C2 load, C1 MAC and C0 drain")
   sizes = {"|L∩M|": len(lm), "|M∩D|": len(md), "|L∩M∩D|": len(common)}
   for name, count in sizes.items():
     counts.add(name, count)
   indexes = []
-  for edge in common:
+  md_indexes = []
+  for edge in sorted(md) if am_rotation else common:
     index, pos = mac[edge]
-    if load[edge] != index or drain[edge] != index:
+    if drain[edge] != index or (edge in load and load[edge] != index):
       fail("L/M/D attributed to different raw rows")
     # Zero-based record indexes; JSONL line one is the header.
-    indexes.append({"edge": edge, "row_index": index, "line": index + 2, "L": 0, "compute": pos, "D": 0})
+    item = {"edge": edge, "row_index": index, "line": index + 2, "compute": pos, "D": 0}
+    if am_rotation:
+      md_indexes.append(item)
+    if edge in load:
+      indexes.append(item | {"L": 0})
   return {
     **sizes,
     "common_edges": common,
     "indexes": indexes,
+    **({"md_indexes": md_indexes} if am_rotation else {}),
     "l_edges": list(load),
     "m_edges": list(mac),
     "d_edges": list(drain),
@@ -561,6 +571,8 @@ def check_pipeline(
   injection: dict,
   group_end: int,
   counts: Counts,
+  *,
+  am_rotation: bool = False,
 ) -> dict:
   """Grade the three independent blocks only after common multi-instance authentication."""
   inputs = _bindings(phase, policy, report["moves"])
@@ -598,12 +610,14 @@ def check_pipeline(
     ):
       stream.sample(row, index)
   groups = stream.finish()
-  stress = _stress(stream, facts, halves, injection, group_end)
+  # Drain pressure is authenticated separately at the physical return
+  # port. It never authorizes injecting a vector or operand stall.
+  stress = _stress(stream, facts, halves, {} if am_rotation else injection, group_end)
   required = not injection.get("kind")
   writes = {edge for s in range(2) for leg in inputs[1, s]["legs"] for edge in leg["beats"]}
   read_edges = {line.read["closed"] for line in lines.values() if line.block == 0}
   first_level = sorted(writes & read_edges)
-  if required and not first_level:
+  if required and not am_rotation and not first_level:
     fail("no C1 MFE write coincides with a real C0 half read response")
   return {
     "run": rows[0]["run"],
@@ -620,5 +634,7 @@ def check_pipeline(
     "mfe_l_edges": sorted(writes & stream.c0_loads),
     "mfe_mac_edges": sorted(writes & phase.chains[0].macs.keys()),
     **stress,
-    **_intersection(stream.l_edges, stream.m_edges, stream.d_edges, counts, required=required),
+    **_intersection(
+      stream.l_edges, stream.m_edges, stream.d_edges, counts, required=required, am_rotation=am_rotation
+    ),
   }

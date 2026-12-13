@@ -537,6 +537,7 @@ def _physical(
   counts: Counts,
   *,
   asymmetric: str | None = None,
+  am_rotation: bool = False,
 ) -> dict:
   tags: dict[int, Parent] = {}
   drains: dict[tuple[int, ...], Parent] = {}
@@ -584,7 +585,7 @@ def _physical(
       if uint(row, "conflict", 1):
         fail("ambiguous route or mapping")
       pipeline, compute = events(row, "pipeline"), events(row, "compute")
-      if asymmetric and pipeline:
+      if (asymmetric or am_rotation) and pipeline:
         held_responses += sum(e["stage"] == "drain_hold" for e in pipeline)
       loads, operands = events(row, "L"), events(row, "operand")
       if len(loads) != uint(row, "l_fire", 1):
@@ -650,7 +651,7 @@ def _physical(
         fail("phase released with pending RS, staging or response entries")
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
-    if (n == 4 or asymmetric) and len(leased) == n and full_grant is None:
+    if (n == 4 or asymmetric or am_rotation) and len(leased) == n and full_grant is None:
       # Only after *all* simultaneous physical rows matched the live grants.
       full_grant = {
         "edge": edge,
@@ -709,6 +710,10 @@ def _physical(
     if len(phases) == 2 and (full_grant is None or four_live is None):
       _missing("no simultaneous 2+1 grant with four independent live AM banks")
     report["asymmetric"] = {"full_grant": full_grant, "four_live": four_live}
+  elif am_rotation:
+    if full_grant is None:
+      _missing("no simultaneous two-owner AM rotation grant")
+    report["am_rotation"] = {"full_grant": full_grant, "held_responses": held_responses}
   return report
 
 
@@ -944,7 +949,9 @@ def _peer_progress(rows: list[dict], held: list[int], ctx: int, instances: int) 
   return None
 
 
-def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict, *, instances: int = 4) -> dict:
+def _quad_hold(
+  rows: list[dict], phases: dict[int, Phase], inject: dict, *, instances: int = 4, am_rotation: bool = False
+) -> dict:
   """The first E2 drain of either chain selects the owner, not a preassigned instance."""
   from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
 
@@ -964,6 +971,7 @@ def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict, *, inst
   binding = parent.matrix.binding
   if (
     other.accepted == parent.accepted
+    or (am_rotation and slot != 0)
     or binding.grant.context.ctx_slot != ctx
     or inject["kind"] != "hold_drain"
     or uint(inject, "ctx", 1) != ctx
@@ -992,7 +1000,12 @@ def _quad_hold(rows: list[dict], phases: dict[int, Phase], inject: dict, *, inst
   if len(held) != inject["hold"] or accepted != held[0] + len(held):
     fail("first drain child not continuously held through the scheduled release")
   progress = _peer_progress(rows, held, ctx, instances)
-  if progress is None:
+  if am_rotation:
+    # A gap in peer MFE service is legal. Its own physical grant must
+    # nonetheless remain live throughout the withheld response.
+    if not phases[peer].entry["accepted"] < held[0] <= held[-1] <= phases[peer].released:
+      _missing("peer grant not live throughout the held AM drain")
+  elif progress is None:
     _missing("no independent peer progress during the held drain")
   return {
     **inject,
@@ -1221,6 +1234,7 @@ def check_multi(
   retirements: Path,
   injection: dict | None = None,
   asymmetric: str | None = None,
+  am_rotation: bool = False,
 ) -> dict:
   """Grade a normal/passive pair authenticated by read_pair(instances=...)."""
   try:
@@ -1228,7 +1242,29 @@ def check_multi(
     last = uint(window["status"]["0"], "posedge_count", 32)
     quad = instances == 4
     mixed = asymmetric is not None
-    if mixed:
+    if type(am_rotation) is not bool:
+      fail("invalid AM rotation selection")
+    if am_rotation:
+      if (
+        mixed
+        or instances != 2
+        or not cases.keys() == programs.keys() == kernels.keys() == progress.keys() == {0, 1}
+        or any(
+          programs[c].target["name"] != "cu_c2_n2"
+          or programs[c].release.scenario["name"] != "cu_pipeline3"
+          or not operand_stream(kernels[c]["setup_policy"])
+          or kernels[c]["setup_policy"]["task_pairs"] != 1
+          or kernels[c]["setup_policy"]["target_sha256"] != programs[c].target["capabilities_sha256"]
+          for c in cases
+        )
+        or programs[0].image.package_hash != programs[1].image.package_hash
+        or (
+          injection is not None
+          and (not isinstance(injection, dict) or injection.get("kind") != "hold_drain")
+        )
+      ):
+        fail("AM rotation requires two pinned N2 streams of the same image and only drain pressure")
+    elif mixed:
       if (
         instances != 3
         or asymmetric not in ("base", "reversed", "hold", "short")
@@ -1239,8 +1275,8 @@ def check_multi(
         fail("invalid asymmetric launch or unplanned pressure")
     elif instances not in (2, 3, 4) or (instances == 3 and len(cases) != 1):
       fail("unsupported multi-instance physical configuration or owner count")
-    stream = any(operand_stream(kernels[c]["setup_policy"]) for c in cases)
-    if stream and (instances != 3 or set(cases) != {0} or mixed):
+    stream = am_rotation or any(operand_stream(kernels[c]["setup_policy"]) for c in cases)
+    if stream and not am_rotation and (instances != 3 or set(cases) != {0} or mixed):
       fail("the operand stream witness requires N3 and only Context zero")
     if not stream and not (quad or mixed) and injection:
       fail("unscheduled injection on a multi-instance workload")
@@ -1327,7 +1363,17 @@ def check_multi(
       retirements, phases, programs, kernels, progress, first, last, asymmetric=mixed
     )
     counts = Counts()
-    report = _physical(rows, common, phases, instances, counts, asymmetric=asymmetric)
+    report = _physical(
+      rows, common, phases, instances, counts, asymmetric=asymmetric, am_rotation=am_rotation
+    )
+    if am_rotation:
+      if phases[0].grant.task_key == phases[1].grant.task_key:
+        fail("AM rotation requires independent Task owners")
+      rotation = report["am_rotation"]
+      if injection is not None:
+        rotation["hold"] = _quad_hold(rows, phases, injection, instances=instances, am_rotation=True)
+      if rotation["held_responses"] != (injection["hold"] if injection is not None else 0):
+        fail("unscheduled or misdirected AM rotation drain pressure")
     if quad or mixed:
       pool = report["asymmetric" if mixed else "quad"]
       pool["retirement_identity_sha256"] = identity
@@ -1359,17 +1405,28 @@ def check_multi(
       if mixed:
         task_report["retirement_identity_sha256"] = phase.retirement_identity_sha256
       if stream:
-        report["pipeline"] = check_pipeline(
+        pipeline_facts = facts
+        if am_rotation:
+          # Both ELFs reuse op_seq values. Only this owner's W4 responses
+          # and holds may populate its local producers and interlocks.
+          pipeline_facts = {
+            "vectors": vectors,
+            "holds": [r for r in facts["holds"] if r["ctx_slot"] == ctx],
+            "frame_bases": facts["frame_bases"],
+          }
+        destination = task_report if am_rotation else report
+        destination["pipeline"] = check_pipeline(
           rows,
           common,
           phase,
           case,
           kernels[ctx]["setup_policy"],
           task_report,
-          facts,
+          pipeline_facts,
           injection or {},
           uint(window, "group_end_cycle"),
           counts,
+          am_rotation=am_rotation,
         )
     chains = [c for p in phases.values() for c in p.chains.values()]
     if quad:

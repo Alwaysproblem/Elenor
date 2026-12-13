@@ -209,6 +209,38 @@ python -m pytest -n0 -q pipeline_validator/tests/test_cu_admission.py \
 
 `quota.json` 的 `wait_edge`、`grant_edges` 是 DUT 上升沿，`finals` 和 `done_cycles` 是 Group 时钟。对照 `passive/services.json` 中的 `ctrl` 与 `transitions` 核验旧票回滚、新票授权及资源归还。非法 WAIT、背压解除和取消由 W3 bench 直接驱动发射与 W6 端口，详见 [T013](guides/T013.md#at-02a-配额与死锁反例)。
 
+## AT-02b 同实例计算与读出
+
+在仓库根的 `elenor-validator` 环境执行。用 N=2 目标重新生成双槽包，不能复用 T009 的 N=3 库或修改旧包配额。两个 Task 各持一台，使用不同输入和可区分的输出。
+
+```bash
+set -euo pipefail
+H=hardware/coral_nexus
+CN="$H/scripts/cn.sh"
+C="$H/configs/cu_c2_n2.yaml"
+mkdir -p out/coral_nexus/T013
+E=$(mktemp -d out/coral_nexus/T013/at02b-XXXXXX)
+"$CN" sources verify --out "$E/sources"
+"$CN" build --config "$C" --out "$E/build"
+sed 's/^target: cu_c2_n3$/target: cu_c2_n2/' \
+  "$H/kernels/bindings/cu_pipeline3.yaml" > "$E/pipeline-n2.yaml"
+"$CN" package --binding "$E/pipeline-n2.yaml" --config "$C" --out "$E/pipeline"
+mkdir "$E/accepted"
+M=hardware.coral_nexus.verification.checkers.test_cu_am_rotation
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/repo:ro" -v "$PWD/$E/accepted:/out" -w /repo coral-nexus-builder:c002 bash -ec '
+  python3 -m venv --system-site-packages /tmp/venv
+  /tmp/venv/bin/pip install --no-index --find-links out/coral_nexus/cache/cosim_wheels xdsl
+  /tmp/venv/bin/python -B -m "$1" --package "$2/pipeline" --library "$2/build/libcn_cosim.so" --out /out' \
+  -- "$M" "$E"
+python -B -m "$M" --package "$E/pipeline" --library "$E/build/libcn_cosim.so" \
+  --out "$E/accepted" --replay
+CN_W3_T008_OUT="$PWD/$E/banks" python -m pytest -n0 -q \
+  "$H/verification/unit/w3/test_w3_cu_dual_am.py"
+```
+
+`accepted/{base,hold,skew,skew_hold}/rotation.json` 中，`summary.by_context` 列出物理实例、M∩D 拍号、最后返回与安全复用边界，`witnesses.tasks.*.pipeline.md_indexes` 给出原始行号。`hold` 和 `skew_hold` 必须确实压住不同实例；实际目标见 `witnesses.am_rotation.hold`。单 AM 串行与提前复用反例见 `banks/evidence/dual_am.json`。详见 [T013](guides/T013.md#at-02b-同实例计算与读出)。
+
 ## 离线复评与门审计
 
 [T012](guides/T012.md) 的 B 段把复评和分级做成只读入口，不另建 runner。先按前几节取得已封印的运行，再写索引 `cn_cu_gates_inputs/v1`：每行引用一个运行目录的 `run_end.json`、场景副本和库，路径相对索引文件；`configuration` 取 `A`、`B`、`C`、`D`、`N2`、`N3`、`N4`、`terminal` 之一，`kind` 取 `cu_run`。旧 N=1 mover 的行用 `kind: legacy_run`、`configuration: A`，不带 `library`，它的 CU 指标恒为 `N/A`。
@@ -249,7 +281,7 @@ conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --
 
 `prepare` 核对登记的输入摘要；当前 v1 只用于功能对照，`--require-performance` 退出 3 且不写计划。`run` 和 `grade` 从登记重新展开矩阵，不能删行、改 AT 归属或以自填的审批字段授权测量。若移到另一台机器，保留归档内相对目录结构及登记、场景、配置、binding 和已固定的依赖，使用归档里的入口复评。`runs/manifest.json` 保存每条 `cn build/package/cosim` 调用的参数与退出码；未执行的行不能补用旧文件。`grade` 只给功能行分级：CU 复评通过即 E0、E1，相应结构见证成立才是 E2。A 行不评 CU 指标，但要核对原始输出、退休流摘要和分账 flags。字段与判据见[证据合同](contracts/evidence.md)。
 
-**覆盖限制**：原 18 行中的 `pair` 是 N=2 的 `1+1`，`quad` 是 N=4 的 `2+2`；N=3 同 Task 双链不是两个 Task 的 `2+1`。后者由[单独的 N3 门](#n3-双-context-21)验收，[AT-02a](#at-02a-配额与死锁反例)单独验证配额和等待进展，均不追改旧登记或批次。
+**覆盖限制**：原 18 行中的 `pair` 是 N=2 的 `1+1`，`quad` 是 N=4 的 `2+2`；N=3 同 Task 双链不是两个 Task 的 `2+1`。后者由[单独的 N3 门](#n3-双-context-21)验收。[AT-02a](#at-02a-配额与死锁反例)验证配额和等待进展，[AT-02b](#at-02b-同实例计算与读出)验证每台 VME 的双 AM 轮换，均不追改旧登记或批次。
 
 | 检查点         | 最短能推翻结论的试验                                                        | 正确结果                                                                                   |
 | -------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
