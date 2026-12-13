@@ -42,6 +42,8 @@
 
   **Phase A 已记录，D 变体未实施。** 原版 RVV 上新增只读 FALU 服务流 `cn_probe_rvv_service/v1` 和微基准 `rvv_fadd_stream`。两台 unit 的 ready 向量全程为 `15/15`，队头等待、RS 背压和返回阻塞均为 0：负载受限，是负面结果，D1 没有可修的结构损失，D2、D3 无法判定。隔离计算上限需要登记更长的独立算术流和新的 oracle 方程串；连同 `cu_c2_n3_rvv` 身份、阈值与候选测量，都以 W7 的新 perf 合同为前置。[Phase A 收据](../../out/coral_nexus/T011/phase-a-FiV8Ol/phase-a-receipt.json)
 
+  **计数复核**：[13 条实测流](../../out/coral_nexus/T011/ledger-oIPEVc/receipt.json)逐台检查结果握手和写回守恒，包含结果窗口后的 FIFO 授权。`add_stream` 的两台 unit 分别结清 120、72 次。仅限无取消的原版 RVV 诊断。
+
 - [x] T012 [P] [US3] 在 `hardware/coral_nexus/verification/checkers/`、`hardware/coral_nexus/sim/cabi/` 实现新证据流及离线 grader，落实 [data-model.md](data-model.md) 的 `EdgeRecord.edge`、`EdgeRecord.kind` 与跨实例/错拍拒绝。[开发指南](guides/T012.md) · [门审计收据](../../out/coral_nexus/T012/gates-8Hz60P/receipt.json)
 
   **A、B 两段均已签收。** [N1 采样回执](../../out/coral_nexus/T012/passive-1HI7gX/receipt.json)：正常与观测模式的仿射、融合、在途取消三组窗口一致，W7 439 项通过，六项变异检出。B 段的 `cu_regrade` 从原始件离线复评已封印的 CU 运行，`cu_gates --index` 给 A 行 `N/A`、其余配置 E2，E3 恒不评估：15 个新运行全部通过，17 个破坏副本按类拒绝，W7 575 项通过。不产生任何性能判定。

@@ -14,6 +14,7 @@ from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   STREAM_SCHEMA,
   attribute,
   read_service,
+  summarize,
 )
 
 
@@ -62,43 +63,20 @@ def _trailer(records: int, complete: bool = True) -> dict[str, Any]:
 
 
 def _clean_stream() -> list[dict[str, Any]]:
-  """6-edge clean stream with active window [2..5].
+  """Three accepted operations, two units. Attribution edges 2..6, FIFO drains at 7.
 
-  Edge 1 (pre-window): idle, o=0, u=0.
-  Edge 2 (window start): o=0b011 (lanes 0,1 offered: 2 offers);
-    lane 0: rob_rdy=1, rs_rdy=1, fire=1 (0b111);
-    lane 1: rob_rdy=0, rs_rdy=1, fire=0 (0b010);
-    -> g = 0b010_111 = 0x17. RS empty (v=0), no pop, no result.
-  Edge 3: o=0b001 (lane 0 offered: 1 offer);
-    lane 0: rob_rdy=1, rs_rdy=0, fire=0 (0b001);
-    -> g = 0x01. RS has lane 0 & 1 valid (v=0b11), t=[0b0001, 0b0010], r=[0b0001, 0b0010],
-    both popped (p=0b11). Unit 0 result valid & blocked (u=0b00_01 = 0x1), no grant.
-  Edge 4: o=0, g=0. RS has lane 0 valid (v=0b01), t=[0b0100, 0], r=[0b0001, 0b0001],
-    not popped (p=0) -> head_wait, units_idle_with_work.
-    Unit 0 result valid & ready (u=0b00_11 = 0x3), grant unit 0 (a=0b01).
-  Edge 5 (window end): o=0, g=0. RS lane 0 popped (v=0b01, t=[0b0001, 0], r=[0b0001, 0], p=0b01).
-    Unit 1 result valid & ready (u=0b11_00 = 0xC), grant unit 1 (a=0b10).
-  Edge 6 (post-window): idle, o=0, u=0.
+  Two pushes at edge 2, one at edge 3; the other offers wait for ROB then RS.
+  Both units issue on 3, unit 0 stalls its first result on 4 and issues again on 5.
+  The two transfers on 5 and the final one on 6 are granted on edges 6 and 7.
   """
   rows = [
     _row(1),
-    _row(2, o=0b011, g=0b010_111, e=1, v=0, p=0, u=0, a=0),
-    _row(
-      3,
-      o=0b001,
-      g=0b001,
-      e=0,
-      v=0b11,
-      t=[0b0001, 0b0010],
-      r=[0b0001, 0b0010],
-      p=0b11,
-      q=0b11,
-      u=0b00_01,
-      a=0,
-    ),
-    _row(4, o=0, g=0, e=1, v=0b01, t=[0b0100, 0], r=[0b0001, 0b0001], p=0, u=0b00_11, a=0b01),
-    _row(5, o=0, g=0, e=1, v=0b01, t=[0b0001, 0], r=[0b0001, 0], p=0b01, q=0b01, u=0b11_00, a=0b10),
-    _row(6),
+    _row(2, o=0b111, g=0b010_111_111),
+    _row(3, o=0b011, g=0b001_111, e=0, v=0b11, t=[0b0001, 0b0010], r=[0b0001, 0b0010], p=0b11, q=0b11),
+    _row(4, v=1, t=[4, 0], r=[1, 1], u=0b00_01),
+    _row(5, v=1, t=[4, 0], r=[4, 0], p=1, q=1, u=0b11_11),
+    _row(6, u=0b00_11, a=0b11),
+    _row(7, a=0b01),
   ]
   return [_header(), *rows, _trailer(len(rows))]
 
@@ -106,43 +84,92 @@ def _clean_stream() -> list[dict[str, Any]]:
 def test_clean_stream_hand_computed_counts(tmp_path: Path) -> None:
   path = _write_jsonl(tmp_path / "clean.jsonl", _clean_stream())
   header, rows = read_service(path)
-  assert len(rows) == 6
+  assert len(rows) == 7
   rec = attribute(rows, header)
 
   assert rec["schema"] == STREAM_SCHEMA
   assert rec["first_edge"] == 2
-  assert rec["last_edge"] == 5
-  assert rec["window_edges"] == 4
+  assert rec["last_edge"] == 6
+  assert rec["window_edges"] == 5
 
-  # Hand-computed over edges 2, 3, 4, 5:
+  # FIFO grants are checked through the end of the capture, not clipped to 2..6.
   assert rec["dispatch"] == {
-    "offers": 3,  # edge 2: 2, edge 3: 1
-    "fires": 1,  # edge 2 lane 0
+    "offers": 5,
+    "fires": 3,
     "offer_cycles": 2,  # edges 2, 3
-    "rob_wait_cycles": 1,  # edge 2 lane 1
-    "rs_wait_cycles": 1,  # edge 3 lane 0
-    "rob_not_ready_cycles": 2,  # edges 4, 5: lane 0 ROB-ready bit clear
+    "rob_wait_cycles": 1,  # edge 2 lane 2
+    "rs_wait_cycles": 1,  # edge 3 lane 1
+    "rob_not_ready_cycles": 3,  # edges 4..6
   }
   assert rec["issue"] == {
     "pops": [2, 1],  # unit 0: edges 3,5; unit 1: edge 3
     "head_wait_cycles": 1,  # edge 4
     "tail_ready_cycles": 0,  # edge 4 has lane 1 invalid
-    "rs_empty_cycles": 1,  # edge 2
+    "rs_empty_cycles": 2,
     "issue_cycles": 2,  # edges 3, 5
-    "issue_histogram": [2, 1, 1],  # 0, 1, then 2 accepts per edge
-    "rs_le_one_cycles": 3,  # edges 2, 4, 5
+    "issue_histogram": [3, 1, 1],
+    "rs_le_one_cycles": 4,
   }
   assert rec["return"] == {
-    "valid_cycles": [2, 1],  # unit 0: edges 3,4; unit 1: edge 5
-    "blocked_cycles": [1, 0],  # unit 0: edge 3
-    "grants": [1, 1],  # unit 0: edge 4; unit 1: edge 5
+    "valid_cycles": [3, 1],
+    "blocked_cycles": [1, 0],
+    "transfers": [2, 1],
+    "grants": [2, 1],
+    "last_grant_edge": 7,
     "units_idle_with_work": 1,  # edge 4
   }
-  assert rec["ratios"]["issue_cycle_ratio"] == pytest.approx(2 / 4)
-  assert rec["ratios"]["rs_empty_ratio"] == pytest.approx(1 / 4)
-  assert rec["ratios"]["head_wait_ratio"] == pytest.approx(1 / 4)
+  assert rec["ratios"]["issue_cycle_ratio"] == pytest.approx(2 / 5)
+  assert rec["ratios"]["rs_empty_ratio"] == pytest.approx(2 / 5)
+  assert rec["ratios"]["head_wait_ratio"] == pytest.approx(1 / 5)
   assert rec["ratios"]["tail_ready_of_head_wait_ratio"] == pytest.approx(0.0)
-  assert rec["ratios"]["units_idle_with_work_ratio"] == pytest.approx(1 / 4)
+  assert rec["ratios"]["units_idle_with_work_ratio"] == pytest.approx(1 / 5)
+  assert rec["ratios"]["return_blocked_ratio"] == pytest.approx(1 / 4)
+  assert rec["ratios"]["dispatch_accept_ratio"] == pytest.approx(3 / 5)
+
+
+@pytest.mark.parametrize(
+  ("edge", "change"),
+  [
+    (2, {"g": 0b010_011_111}),  # one push vanished
+    (4, {"a": 1}),  # blocked valid is not an accepted result
+    (5, {"u": 0b11_01}),  # omit one transfer
+    (6, {"u": 0b11_00}),  # same total, wrong unit
+    (7, {"a": 0}),  # the last grant falls outside the attribution window
+    (7, {"a": 2}),  # move it to the wrong result FIFO
+    (7, {"a": 3}),  # double settlement
+    (7, {"u": 0b00_01}),  # blocked result with no remaining issue
+    (7, {"o": 1, "g": 7}),  # a late dispatch without corresponding work
+  ],
+)
+def test_completed_run_requires_per_unit_closure(tmp_path: Path, edge: int, change: dict[str, int]) -> None:
+  stream = _clean_stream()
+  stream[edge].update(change)
+  path = _write_jsonl(tmp_path / "broken.jsonl", stream)
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    summarize(path)
+
+
+def test_future_transfer_cannot_pay_an_earlier_grant(tmp_path: Path) -> None:
+  stream = _clean_stream()
+  # Keep all end counts correct; issue a grant before unit 0's first result handshake.
+  stream[4]["a"] = 1
+  stream[6]["a"] = 2
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    summarize(_write_jsonl(tmp_path / "early.jsonl", stream))
+
+
+@pytest.mark.parametrize("stage", ["push", "result"])
+def test_balanced_totals_do_not_excuse_work_before_acceptance(tmp_path: Path, stage: str) -> None:
+  stream = _clean_stream()
+  if stage == "push":
+    stream[2]["g"] = 0b010_011_111
+    stream[3]["g"] = 0b001_011
+    stream[4].update(o=3, g=0b111_111)
+  else:
+    stream[2]["u"] = 0b11_00
+    stream[5]["u"] = 0b00_11
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    summarize(_write_jsonl(tmp_path / "reordered.jsonl", stream))
 
 
 def test_head_wait_and_tail_ready_three_edge_example(tmp_path: Path) -> None:
@@ -166,17 +193,22 @@ def test_head_wait_and_tail_ready_three_edge_example(tmp_path: Path) -> None:
 
 
 def test_unit_accepts_are_counted_from_q_not_from_the_rs_lane_index(tmp_path: Path) -> None:
-  # Edge 1: RS lane 0 is popped but unit 1 accepts it. Edge 2: both lanes, one per unit.
+  # Edge 2: RS lane 0 is popped but unit 1 accepts it. Edge 3: both lanes, one per unit.
   rows = [
-    _row(1, o=0b001, g=0b111, e=1, v=0b01, t=[0b0010, 0], r=[0b0001, 0b0010], p=0b01, q=0b10),
-    _row(2, v=0b11, t=[0b0010, 0b0001], r=[0b0001, 0b0010], p=0b11, q=0b11, u=0b11_00),
+    _row(1, o=0b111, g=0b111_111_111),
+    _row(2, v=0b01, t=[0b0010, 0], r=[0b0001, 0b0010], p=0b01, q=0b10),
+    _row(3, e=0, v=0b11, t=[0b0010, 0b0001], r=[0b0001, 0b0010], p=0b11, q=0b11),
+    _row(4, u=0b11_00),
+    _row(5, u=0b11_11, a=0b10),
+    _row(6, a=0b11),
   ]
-  path = _write_jsonl(tmp_path / "crossed.jsonl", [_header(), *rows, _trailer(2)])
+  path = _write_jsonl(tmp_path / "crossed.jsonl", [_header(), *rows, _trailer(len(rows))])
   header, parsed = read_service(path)
   rec = attribute(parsed, header)
   assert rec["issue"]["pops"] == [1, 2]
   assert rec["issue"]["issue_cycles"] == 2
   assert rec["issue"]["head_wait_cycles"] == 0
+  assert rec["return"]["transfers"] == rec["return"]["grants"] == [1, 2]
 
 
 def test_empty_window_incomplete(tmp_path: Path) -> None:
@@ -200,10 +232,37 @@ def test_empty_window_incomplete(tmp_path: Path) -> None:
 
 
 def test_grant_without_visible_pending_work_is_allowed(tmp_path: Path) -> None:
-  # `a` bit set when unit has no pending work is NOT knowable from this stream -> do not reject.
+  # A single row is structurally valid. Only the whole-run ledger can enforce grant causality.
   path = _write_jsonl(tmp_path / "grant.jsonl", [_header(), _row(1, a=0b11), _trailer(1)])
   _, rows = read_service(path)
   assert len(rows) == 1
+
+
+@pytest.mark.parametrize(("o", "g"), [(0b01, 0b111_000), (0b10, 0b110_000), (0b10, 0b101_000)])
+def test_dispatch_push_requires_same_lane_offer_and_both_gates(tmp_path: Path, o: int, g: int) -> None:
+  path = _write_jsonl(tmp_path / "dispatch.jsonl", [_header(), _row(1, o=o, g=g), _trailer(1)])
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    read_service(path)
+
+
+@pytest.mark.parametrize(("dp", "rs"), [(0, 2), (3, 0), (17, 2), (3, 17)])
+def test_rejects_geometry_outside_capture_abi(tmp_path: Path, dp: int, rs: int) -> None:
+  path = _write_jsonl(tmp_path / "geometry.jsonl", [_header(dp, rs), _trailer(0)])
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    read_service(path)
+
+
+def test_full_width_matching_requires_distinct_compatible_units(tmp_path: Path) -> None:
+  # All 16 lanes can issue, but only the first can use unit 15. A greedy assignment fails.
+  mask = (1 << 16) - 1
+  row = _row(1, v=mask, p=mask, q=mask, e=0, t=[2] + [1] * 15, r=[3] + [1] * 14 + [2])
+  stream = [_header(16, 16), row, _trailer(1)]
+  _, rows = read_service(_write_jsonl(tmp_path / "max.jsonl", stream))
+  assert rows[0]["q"] == mask
+  # Every lane still has a compatible unit, but only 15 units accept this type.
+  row["t"][0] = 1
+  with pytest.raises(CaptureError, match="no compatible assignment"):
+    read_service(_write_jsonl(tmp_path / "short.jsonl", stream))
 
 
 @pytest.mark.parametrize(
@@ -264,21 +323,8 @@ def test_a_popped_lane_may_be_ready_only_on_the_other_unit(tmp_path: Path) -> No
   assert rows[0]["p"] == 0b01
 
 
-# Fields whose in-range single-bit flips are intentionally NOT detectable by read_service
-# because the stream does not carry enough state to cross-check them:
-# - e (almost_empty): RS occupancy beyond output-lane valid bits is not in the stream.
-# - g (accept gates): dispatch push-fire depends on additional upstream decode/ROB state.
-# - u (unit result valid/ready): unit pipeline latency and ROB result-FIFO state are not in the stream.
-# - a (arbiter grant): pending work in unit result FIFOs is not knowable from this stream.
-# - o (dispatch offer): within dp_lanes width, any offer mask is structurally valid.
-# - v, t, r when not violating p & ~v or leaving a popped lane's type ready on no unit.
-_INTENTIONALLY_UNDETECTABLE_IN_RANGE_MUTATIONS = (
-  "e_flip",
-  "g_in_range_flip",
-  "u_in_range_flip",
-  "a_in_range_flip",
-  "o_in_range_flip",
-)
+# The reader checks structure and per-edge routing. The completed-run tests above separately
+# check cumulative dispatch, accepted results and grants; neither layer infers unit latency.
 
 
 def _sweep_detectable_mutations(base: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -339,7 +385,6 @@ def _sweep_detectable_mutations(base: list[dict[str, Any]]) -> list[tuple[str, l
 
 def test_mutation_sweep_rejects_all_detectable_mutations(tmp_path: Path) -> None:
   base = _clean_stream()
-  assert len(_INTENTIONALLY_UNDETECTABLE_IN_RANGE_MUTATIONS) == 5
   mutants = _sweep_detectable_mutations(base)
   assert len(mutants) >= 30
   for name, records in mutants:

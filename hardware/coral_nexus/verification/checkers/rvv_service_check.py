@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from itertools import permutations
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
@@ -13,6 +12,7 @@ STREAM_SCHEMA = "cn_probe_rvv_service/v1"
 _HEADER_KEYS = frozenset(("schema", "tile", "dp_lanes", "rs_lanes"))
 _ROW_KEYS = frozenset(("edge", "o", "g", "e", "v", "t", "r", "p", "q", "u", "a"))
 _TRAILER_KEYS = frozenset(("event", "records", "complete"))
+_MAX_LANES = 16
 _LINE_LIMIT = 4096
 
 
@@ -67,6 +67,22 @@ def _nibble_list(record: dict[str, Any], key: str, lanes: int) -> list[int]:
   return out
 
 
+def _has_bipartite_match(popped: list[int], issued: list[int], t: list[int], r: list[int]) -> bool:
+  """Bounded polynomial augmenting-path matching from popped RS lanes to issued units."""
+  match = [-1] * len(issued)
+
+  def _augment(lane: int, seen: list[bool]) -> bool:
+    for idx, unit in enumerate(issued):
+      if not seen[idx] and (t[lane] & r[unit]):
+        seen[idx] = True
+        if match[idx] == -1 or _augment(match[idx], seen):
+          match[idx] = lane
+          return True
+    return False
+
+  return all(_augment(lane, [False] * len(issued)) for lane in popped)
+
+
 def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   """Read and strictly validate a cn_probe_rvv_service/v1 JSONL stream."""
   try:
@@ -87,8 +103,8 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
           _invalid(f"non-integer or negative header {key}")
       dp_lanes: int = header["dp_lanes"]
       rs_lanes: int = header["rs_lanes"]
-      if dp_lanes < 1 or rs_lanes < 1:
-        _invalid("dp_lanes and rs_lanes must be >= 1")
+      if not 1 <= dp_lanes <= _MAX_LANES or not 1 <= rs_lanes <= _MAX_LANES:
+        _invalid(f"dp_lanes and rs_lanes must be in 1..{_MAX_LANES}")
 
       rows: list[dict[str, Any]] = []
       trailer: dict[str, Any] | None = None
@@ -128,8 +144,12 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
           _invalid(f"non-contiguous edge: expected {expected_edge}, got {edge}")
         expected_edge += 1
 
-        _uint(obj, "o", dp_lanes)
-        _uint(obj, "g", 3 * dp_lanes)
+        o = _uint(obj, "o", dp_lanes)
+        g = _uint(obj, "g", 3 * dp_lanes)
+        for lane in range(dp_lanes):
+          if (g >> (3 * lane + 2)) & 1:
+            if not ((o >> lane) & 1) or not ((g >> (3 * lane)) & 1) or not ((g >> (3 * lane + 1)) & 1):
+              _invalid(f"g push on lane {lane} at edge {edge} without o, ROB-ready, and RS-ready")
         _uint(obj, "e", 1)
         v = _uint(obj, "v", rs_lanes)
         t = _nibble_list(obj, "t", rs_lanes)
@@ -154,10 +174,7 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         issued = [unit for unit in range(rs_lanes) if (q >> unit) & 1]
         if len(issued) != len(popped):
           _invalid(f"issued units q={q:#x} differ in count from popped RS lanes p={p:#x} at edge {edge}")
-        if popped and not any(
-          all(t[lane] & r[unit] for lane, unit in zip(popped, perm, strict=True))
-          for perm in permutations(issued)
-        ):
+        if popped and not _has_bipartite_match(popped, issued, t, r):
           _invalid(
             f"no compatible assignment from popped RS lanes p={p:#x} "
             f"to issued units q={q:#x} at edge {edge}"
@@ -180,7 +197,8 @@ def _any_unit_result_valid(row: dict[str, Any], rs_lanes: int) -> bool:
 
 
 def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, Any]:
-  """Compute bottleneck-attribution counts over [first o!=0 .. last unit result valid]."""
+  """Compute windowed attribution counts/ratios over [first o!=0 .. last u valid],
+  with full-trace uop conservation and full-trace return grants/transfers."""
   dp_lanes: int = header["dp_lanes"]
   rs_lanes: int = header["rs_lanes"]
 
@@ -195,10 +213,9 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
   if first_idx is None or last_idx is None or first_idx > last_idx:
     _invalid("empty attribution window")
 
-  window = rows[first_idx : last_idx + 1]
-  window_edges = len(window)
-  first_edge: int = window[0]["edge"]
-  last_edge: int = window[-1]["edge"]
+  window_edges = last_idx - first_idx + 1
+  first_edge: int = rows[first_idx]["edge"]
+  last_edge: int = rows[last_idx]["edge"]
 
   offers = 0
   fires = 0
@@ -217,18 +234,71 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
 
   valid_cycles = [0] * rs_lanes
   blocked_cycles = [0] * rs_lanes
-  grants = [0] * rs_lanes
   units_idle_with_work = 0
 
-  for row in window:
+  # Full-trace uop conservation ledger (cold, cleanly drained trace).
+  total_fires = 0
+  total_issues = 0
+  total_unit_issues = [0] * rs_lanes
+  total_transfers = [0] * rs_lanes
+  total_grants = [0] * rs_lanes
+  last_grant_edge: int | None = None
+  blocked_pending = [False] * rs_lanes
+
+  for idx, row in enumerate(rows):
+    edge: int = row["edge"]
     o: int = row["o"]
     g: int = row["g"]
     v: int = row["v"]
     t: list[int] = row["t"]
     r: list[int] = row["r"]
     p: int = row["p"]
+    q: int = row["q"]
     u: int = row["u"]
     a: int = row["a"]
+
+    edge_fires = 0
+    for lane in range(dp_lanes):
+      if (g >> (3 * lane + 2)) & 1:
+        edge_fires += 1
+    total_fires += edge_fires
+    total_issues += q.bit_count()
+    if total_issues > total_fires:
+      _invalid(f"issue q count ({total_issues}) exceeds dispatch fires ({total_fires}) at edge {edge}")
+
+    in_window = first_idx <= idx <= last_idx
+    for unit in range(rs_lanes):
+      issued_unit = (q >> unit) & 1
+      if issued_unit:
+        total_unit_issues[unit] += 1
+      res_vld = (u >> (2 * unit)) & 1
+      res_rdy = (u >> (2 * unit + 1)) & 1
+      if res_vld:
+        if total_unit_issues[unit] <= total_transfers[unit]:
+          _invalid(f"return valid u without outstanding issue q on unit {unit} at edge {edge}")
+        if res_rdy:
+          total_transfers[unit] += 1
+          blocked_pending[unit] = False
+        else:
+          blocked_pending[unit] = True
+      if (a >> unit) & 1:
+        total_grants[unit] += 1
+        last_grant_edge = edge
+      if total_grants[unit] > total_transfers[unit]:
+        _invalid(
+          f"return grant a count ({total_grants[unit]}) exceeds return transfer u count "
+          f"({total_transfers[unit]}) on unit {unit} at edge {edge}"
+        )
+      if in_window:
+        if issued_unit:
+          pops[unit] += 1
+        if res_vld:
+          valid_cycles[unit] += 1
+          if not res_rdy:
+            blocked_cycles[unit] += 1
+
+    if not in_window:
+      continue
 
     if o != 0:
       offer_cycles += 1
@@ -249,31 +319,15 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
       rob_not_ready_cycles += 1
     if row["e"]:
       rs_le_one_cycles += 1
-    issue_histogram[row["q"].bit_count()] += 1
-
-    for lane in range(dp_lanes):
-      if (g >> (3 * lane + 2)) & 1:
-        fires += 1
+    issue_histogram[q.bit_count()] += 1
+    fires += edge_fires
 
     if v == 0:
       rs_empty_cycles += 1
-    q: int = row["q"]
     if q != 0:
       issue_cycles += 1
     elif v != 0:
       units_idle_with_work += 1
-
-    for unit in range(rs_lanes):
-      if (q >> unit) & 1:
-        pops[unit] += 1
-      res_vld = (u >> (2 * unit)) & 1
-      res_rdy = (u >> (2 * unit + 1)) & 1
-      if res_vld:
-        valid_cycles[unit] += 1
-        if not res_rdy:
-          blocked_cycles[unit] += 1
-      if (a >> unit) & 1:
-        grants[unit] += 1
 
     if (v & 1) and not (p & 1):
       head_wait_cycles += 1
@@ -282,6 +336,24 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
         tail_ready = any(t[1] & r[unit] for unit in range(rs_lanes))
         if not head_ready and tail_ready:
           tail_ready_cycles += 1
+
+  if total_fires == 0:
+    _invalid("zero dispatch fires at end of trace")
+  if total_issues != total_fires:
+    _invalid(f"unmatched dispatch fires ({total_fires}) vs issue q ({total_issues}) at end")
+  for unit in range(rs_lanes):
+    if total_transfers[unit] != total_unit_issues[unit]:
+      _invalid(
+        f"unmatched issue q ({total_unit_issues[unit]}) vs return transfer u "
+        f"({total_transfers[unit]}) on unit {unit} at end"
+      )
+    if total_grants[unit] != total_transfers[unit]:
+      _invalid(
+        f"unmatched return transfer u ({total_transfers[unit]}) vs grant a "
+        f"({total_grants[unit]}) on unit {unit} at end"
+      )
+    if blocked_pending[unit]:
+      _invalid(f"unresolved blocked return valid u on unit {unit} at end")
 
   return {
     "schema": STREAM_SCHEMA,
@@ -311,7 +383,9 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
     "return": {
       "valid_cycles": valid_cycles,
       "blocked_cycles": blocked_cycles,
-      "grants": grants,
+      "transfers": total_transfers,
+      "grants": total_grants,
+      "last_grant_edge": last_grant_edge,
       "units_idle_with_work": units_idle_with_work,
     },
     "ratios": {
