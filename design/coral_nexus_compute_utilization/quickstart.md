@@ -151,9 +151,9 @@ python3 hardware/coral_nexus/verification/cu_gates.py --index "$E/index.json" --
 
 其余运行各加一行。退出码 0 为 PASS、1 为 FAIL、2 为 INCOMPLETE、3 为 input error。`gate.json` 的每行给出 `grade`、`levels` 和 `facts`：复评通过即 E0、E1，该配置所欠的结构见证成立才是 E2；E3 在登记阈值之前恒为 `NOT_EVALUATED`。`required` 里的配置缺行时整体为 INCOMPLETE；C 与 D 还要求至少一行出现三块流水的三交集共同拍。
 
-## T013 交付后：同一条生产链验证性能候选
+## T013：批量入口与性能候选
 
-新增场景的路由由 T005 接入 `cn_cu_onetile/v1`；未来的各目标/包/库必须是同一个受控变体。T013 提供下列薄运行脚本，负责从仓库已签的矩阵产生合法相对路径、调用既有 dispatcher、保存完整日志。**不是现在已有的 cn 子命令**；不得借用历史 C043 的 verdict，或把仅有 A 的运行算作整组通过。
+新增场景的路由由 T005 接入 `cn_cu_onetile/v1`；各目标、包和库必须是同一个受控变体。T013 的批量入口 [cu_validation_cases.py](../../hardware/coral_nexus/scripts/lib/cu_validation_cases.py) 现在只展开冻结的功能行 [cu_functional.yaml](../../hardware/coral_nexus/verification/matrix/cu_functional.yaml)，负责产生相对路径、调用既有 dispatcher、保存完整日志；性能候选仍被登记挡住。不得借用历史 C043 的 verdict，或把仅有 A 的运行算作整组通过。
 
 ```bash
 set -euo pipefail
@@ -167,7 +167,7 @@ conda run -n elenor-validator python "$CU" run --plan "$E/plan/matrix.json" --ou
 conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --runs "$E/runs" --out "$E/grade"
 ```
 
-`prepare` 拒绝未登记阈值或过期能力；`run` 给每个用例各自的 `cn package --binding … --config …`、`cn build --config …` 和 `cn cosim --scenario … --backend rtl --rtl-tile-mask 0x1 --config … --library …` 完整 argv 和输入摘要；这些 argv 才是该 run 的单例复跑命令。`grade` 拒绝混 attempt、错身份、时间窗缺口、数据污染、未达登记门槛；应分别输出“无可判证据”和“确实未达标”，不能都折叠为 PASS。字段/版本以[证据合同](contracts/evidence.md)为准。
+`prepare` 重算登记钉住的每个摘要；`--require-performance` 在 `approval.performance` 未签批时退出 3 且不写计划。`run` 记录每个用例各自的 `cn build --config …`、`cn package --binding … --config …` 和 `cn cosim --scenario … --backend rtl --rtl-tile-mask 0x1 --config … --library …` 完整 argv、退出码和输入摘要；这些 argv 才是该 run 的单例复跑命令。`grade` 目前只给功能行分级：复评通过即 E0、E1，该配置所欠的结构见证成立才是 E2，A 行为 `N/A`；混 attempt、错身份、时间窗缺口和数据污染由门分别拒绝。“确实未达标”的判定要等登记的阈值，现在没有，所以性能只报事实。字段/版本以[证据合同](contracts/evidence.md)为准。
 
 | 检查点         | 最短能推翻结论的试验                                                        | 正确结果                                                                                   |
 | -------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |

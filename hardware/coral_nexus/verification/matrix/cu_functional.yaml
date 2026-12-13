@@ -1,0 +1,178 @@
+schema: cn_cu_functional/v1
+required_gates: [B, C, N2, N4, terminal]
+rows:
+  - id: legacy_base_ctx0
+    variant: A
+    gate: A
+    kind: legacy_run
+    target: cs1_c2
+    native_vme: true
+    sealed_case: ctx0
+    workload: dual_contention
+    scenario: hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/matmul_kblock.yaml
+    at: [AT-08]
+  - id: legacy_base_ctx1
+    variant: A
+    gate: A
+    kind: legacy_run
+    target: cs1_c2
+    native_vme: true
+    sealed_case: ctx1
+    workload: dual_contention
+    scenario: hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/matmul_kblock.yaml
+    at: [AT-08]
+  - id: legacy_base_dual
+    variant: A
+    gate: A
+    kind: legacy_run
+    target: cs1_c2
+    native_vme: true
+    sealed_case: dual
+    workload: dual_contention
+    scenario: hardware/coral_nexus/verification/scenarios/matmul_dual_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/matmul_kblock.yaml
+    at: [AT-08]
+  - id: legacy_tail
+    variant: A
+    gate: A
+    kind: legacy_run
+    target: cs1_c2
+    native_vme: true
+    sealed_case: matmul_kblock_tail
+    workload: short_tail
+    scenario: hardware/coral_nexus/verification/scenarios/matmul_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/matmul_kblock.yaml
+      - hardware/coral_nexus/kernels/bindings/matmul_kblock_tail.yaml
+    at: [AT-08]
+  - id: fuse
+    variant: B
+    gate: B
+    kind: cu_run
+    target: cu_c2_n1
+    scenario: hardware/coral_nexus/verification/scenarios/cu_fuse_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_fuse_matmul_relu.yaml
+    at: [AT-03, AT-04, AT-05]
+  - id: affine
+    variant: B
+    gate: B
+    kind: cu_run
+    target: cu_c2_n1
+    scenario: hardware/coral_nexus/verification/scenarios/cu_affine_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_affine_frame.yaml
+    at: [AT-03, AT-04]
+  - id: inplace
+    variant: B
+    gate: B
+    kind: cu_run
+    target: cu_c2_n1
+    scenario: hardware/coral_nexus/verification/scenarios/cu_inplace_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_fuse_inplace.yaml
+    at: [AT-03]
+  - id: pingpong
+    variant: B
+    gate: B
+    kind: cu_run
+    target: cu_c2_n1
+    scenario: hardware/coral_nexus/verification/scenarios/cu_pingpong_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_fuse_pingpong.yaml
+    at: [AT-05]
+  - id: pair
+    variant: pool_control
+    gate: N2
+    kind: cu_run
+    target: cu_c2_n2
+    scenario: hardware/coral_nexus/verification/scenarios/cu_pair_task_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_pair_task.yaml
+    at: [AT-02]
+  - id: pipeline3
+    variant: C
+    gate: C
+    kind: cu_run
+    target: cu_c2_n3
+    scenario: hardware/coral_nexus/verification/scenarios/cu_pipeline3_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_pipeline3.yaml
+    at: [AT-05a, AT-08]
+  - id: dual_chain
+    variant: C
+    gate: C
+    kind: cu_run
+    target: cu_c2_n3
+    scenario: hardware/coral_nexus/verification/scenarios/cu_dual_chain_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_dual_chain.yaml
+    at: [AT-01]
+  - id: quad
+    variant: N4
+    gate: N4
+    kind: cu_run
+    target: cu_c2_n4
+    scenario: hardware/coral_nexus/verification/scenarios/cu_quad_onetile.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_quad.yaml
+    at: [AT-02, AT-07]
+  - id: u4a
+    variant: C
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n3
+    scenario: hardware/coral_nexus/verification/scenarios/w6/u4a_multi_instance_failstop.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_dual_chain.yaml
+    at: [AT-07]
+  - id: u4b
+    variant: pool_control
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n2
+    scenario: hardware/coral_nexus/verification/scenarios/w6/u4b_late_obligation_scope.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_pair_task.yaml
+    at: [AT-07]
+  - id: u4c
+    variant: C
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n3
+    scenario: hardware/coral_nexus/verification/scenarios/w6/u4c_generation_barrier.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_pipeline3.yaml
+    at: [AT-07]
+  - id: u4d
+    variant: C
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n3
+    scenario: hardware/coral_nexus/verification/scenarios/w6/u4d_cancel_reuse.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_pipeline3.yaml
+    at: [AT-07]
+  - id: q4_ctx0_cancel
+    variant: N4
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n4
+    scenario: hardware/coral_nexus/verification/scenarios/w6/q4_ctx0_cancel.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_quad.yaml
+    at: [AT-07]
+  - id: q4_ctx1_cancel
+    variant: N4
+    gate: terminal
+    kind: cu_run
+    target: cu_c2_n4
+    scenario: hardware/coral_nexus/verification/scenarios/w6/q4_ctx1_cancel.yaml
+    packages:
+      - hardware/coral_nexus/kernels/bindings/cu_quad.yaml
+    at: [AT-07]

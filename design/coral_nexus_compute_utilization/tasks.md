@@ -48,7 +48,9 @@
 
 ## 最终集成（1 卡）
 
-- [ ] T013 在 `hardware/coral_nexus/scripts/lib/cu_validation_cases.py`（拟新增）汇合 N=1/2/3/4、融合、双缓冲消融、取消和 A/B/C/D 性能门，重跑旧回归并交付独立可判的归档。[开发指南](guides/T013.md)
+- [ ] T013 在 `hardware/coral_nexus/scripts/lib/cu_validation_cases.py` 汇合 N=1/2/3/4、融合、双缓冲消融、取消和 A/B/C/D 性能门，重跑旧回归并交付独立可判的归档。[开发指南](guides/T013.md)
+
+  **功能矩阵已签收，性能部分被审批挡住。** `prepare/run/grade` 已落地：18 个运行全部通过（A 四行 `N/A`，其余 E2），六个签核反证各按类被拒，旧 G1 八项全过，W7 582 项通过。[功能收据](../../out/coral_nexus/T013/functional-BlhhEg/receipt.json) 未完成的是第 4 条：`cu_prereg.yaml` 的审批仍为 `pending_independent_review`，登记的工作负载在 B、C、D 上没有正式程序，四格消融缺三格，D 未交付。AT-02a、02b、06 没有功能行，证据在所属卡的单元 bench。
 
 ## 依赖与并行实施
 
