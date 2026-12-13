@@ -300,6 +300,79 @@ module tb_cu_inst;
 `ifdef CN_CU_TERMINALS
   `include "tb_cu_terminals.svh"
 `else
+  // Exercise the actual issue -> ledger -> W6 path. A faulting helper
+  // terminates its test program; no instruction after it rescues the owner.
+  task automatic progress_start;
+    rst_n=0;cancel=0;valid=0;publish_ready=1;tick();rst_n=1;
+    begin_action(0,1,0);wait_stored(0);
+    ck(dut.owned[0]==3 && !dut.active[1],"two-wide phase missing");
+  endtask
+
+  task automatic reject_wait(input bit before_end,input bit foreign=0);
+    progress_start();
+    if(before_end) begin_action(0,0,0);
+    if(foreign) begin
+      // A peer's pending event with the same local index is not a producer.
+      begin_action(1,1,0);wait_stored(0,1);begin_action(1,0,0);
+      ck(dut.owned[1]==4 && w6_live==2,"missing private peer event");
+    end
+    ctx=0;inst=imm(12'(CN_CSR_NEXUS_EVENT_WAIT),1);valid=1;#1;
+    if(before_end)
+      ck(ready && fault && !can_wait && !wait_park,"AT02A WAIT before END");
+    else
+      ck(ready && fault && !can_wait && !wait_park,"AT02A WAIT before submit");
+    ck(!alloc && !mfe_valid && !stored && !release_valid,"illegal WAIT side effect");
+    tick();valid=0;
+    ck(w6_armed==0 && dut.pending_park==0 && !dut.u_ledger.wait_ref[1] && dut.owned[0]==3,
+       "illegal WAIT blocked the owner");
+    cancel=3;
+    for(int j=0;j<12 && dut.outstanding_o!=0;j++) tick();
+    ck(dut.active==0 && dut.outstanding_o==0 && w6_armed==0 && w6_live==0 && !protocol_error,
+       "WAIT fault blocked cancellation");
+    $display("AT02A_REJECT before_end=%b foreign=%b active=%b waiters=%b",before_end,foreign,dut.active,w6_armed);
+  endtask
+
+  task automatic parked_end(input bit abort_wait);
+    event_key_t key;
+    progress_start();
+    for(int i=0;i<2;i++) begin
+      begin_action(0,0,i);
+      parent(0,i,VME_OP_TILE_SEED,0,i);commit=3'(1<<i);tick();commit=0;
+      parent(0,i,VME_OP_TILE_MAC,0,i);commit=3'(1<<i);tick();commit=0;
+      for(int r=0;r<16;r++) parent(0,i,VME_OP_TILE_DRAIN_MV,r,i);
+    end
+    end_slot(0,0);wait_stored(1);
+    // The last END was accepted; W6 is the only remaining dependency.
+    publish_ready=0;ctx=0;inst=imm(CU_CSR_CHAIN_END,1);valid=1;#1;
+    ck(ready && !fault && dut.chain_end[0][1],"AT02A END not accepted");
+    tick();valid=0;tick();
+    key=terminal.key;query_key=key;
+    valid=1;inst=imm(12'(CN_CSR_NEXUS_EVENT_WAIT),2);#1;
+    ck(comp_valid && key.local_event_id==2 && ready && !fault && can_wait && wait_park && wait_key==key,
+       "AT02A legal WAIT did not park");
+    tick();valid=0;
+    repeat(8) begin
+      ck(comp_valid && terminal.key==key && !stored && !release_valid && dut.phase_release==0 &&
+         w6_armed==1 && dut.pending_park==1 && queried.consumer_refs==1 && queried.status==EV_PENDING &&
+         wake_ok==0 && wake_fail==0 && dut.owned[0]==3,"AT02A held WAIT");
+      tick();
+    end
+    if(abort_wait) begin
+      cancel=1;tick();
+      ck(w6_armed==0 && dut.pending_park==0 && queried.consumer_refs==0 && wake_ok==0 && wake_fail==0 &&
+         !dut.u_ledger.wait_ref[2] && dut.owned[0]==3,"AT02A parked cancel");
+    end
+    publish_ready=1;#1;
+    ck(stored && release_valid && terminal.key==key && release_txn==transactions[0][1] &&
+       terminal.status==(abort_wait ? EV_ERROR : EV_DONE) && dut.phase_release==1 &&
+       wake_ok==(abort_wait ? 2'b00 : 2'b01) && wake_fail==0,"AT02A keyed WAIT release");
+    tick();tick();
+    ck(!comp_valid && !release_valid && w6_armed==0 && w6_live==0 && dut.pending_park==0 &&
+       dut.outstanding_o==0 && dut.active==0 && wake_ok==0 && wake_fail==0 && !protocol_error,
+       "AT02A WAIT not closed");
+    $display("AT02A_PARK cancel=%b event=%0d seq=%0d live=%0d",abort_wait,key.local_event_id,key.seq,live_count);
+  endtask
+
   initial begin
     owners='0;epoch='0;seqno=32'h8000_0100;
     clear_views();frame_gen='0;frame_size='0;isolate_gen={2{GEN}};
@@ -388,6 +461,8 @@ module tb_cu_inst;
     operands_closed[0]=1;#1;ck(dut.phase_release==1,"phase did not release after last consumer");
     tick();
     ck(!protocol_error && !release_valid && dut.active==0 && dut.outstanding_o==0,"bank closure");
+    reject_wait(0);reject_wait(0,1);reject_wait(1);
+    parked_end(0);parked_end(1);
     $display("T007_PASS tb_cu_inst checks=%0d",checks);$finish;
   end
 `endif

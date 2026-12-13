@@ -1,0 +1,7 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -256,3 +256,3 @@
+   assign alloc_kind_o=is_move ? EV_KIND_TRANSFER_DONE : EV_KIND_REGION_DONE;
+-  assign wait_valid_o=ledger_wait_ok;
++  assign wait_valid_o=waiting && live && !wait_before_end;
+   assign mfe_valid_o=desc_offer && is_move;

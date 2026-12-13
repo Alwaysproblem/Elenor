@@ -401,6 +401,69 @@ def _replace_text(package: dict, args: dict, text: bytes) -> None:
   link["freeze_sha256"] = freeze_digest(freeze)
 
 
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("n2_task", "CU_RANGE"),
+    ("n2_phase", "CU_RANGE"),
+    ("peer_phase", "CU_RANGE"),
+    ("future_submit", "CU_WAIT_BEFORE_PRODUCER"),
+    ("future_end", "CU_WAIT_BEFORE_PRODUCER"),
+    ("nested_phase", "CU_PHASE_ORDER"),
+  ],
+)
+def test_at02a_quota_and_self_wait_refused_before_launch(operation_packages, defect, code):
+  root, config = operation_packages[2 if defect.startswith("n2_") else 3]
+  package, args = _load_args(root, config)
+  policy = package["binding_manifest"]["kernels"][0]["setup_policy"]
+  actions = policy["actions"]
+  phase = next(i for i, a in enumerate(actions) if a["kind"] == "phase")
+  if defect.startswith("n2_"):
+    actions[phase]["instances"] = 2
+    if defect == "n2_task":
+      policy["task_pairs"] = 2
+  elif defect == "peer_phase":
+    # A cannot keep its two lanes by waiting on B's two-wide phase.
+    # A dependency is a private index, never a foreign Context + index.
+    chain = next(a for a in actions if a["kind"] == "chain")
+    policy["events"][chain["event"]]["after"] = [{"ctx_slot": 1, "event": actions[phase]["event"]}]
+  else:
+    # Reorder real linked instructions, not just the metadata. Keep every
+    # producer/END in the two WAIT cases: a later producer does not suffice.
+    report = json.loads((root / "A/cu_progress.json").read_bytes())
+    sites = {(s["csr"], s["operand"]): s["pc"] for s in report["helper_sites"]}
+    first, second = (i for i, a in enumerate(actions) if a["kind"] == "chain")
+    submit = "nexus.cu.action.submit"
+    wait = "nexus.event.wait"
+    text = bytearray(verify_image(package, args["image_bytes"]))
+    if defect == "nested_phase":
+      dst, src = sites[submit, second], sites[submit, phase]
+      text[dst : dst + 4] = text[src : src + 4]
+    else:
+      chain = first if defect == "future_submit" else second
+      dst = sites[submit, first] if defect == "future_submit" else sites["nexus.cu.chain.end", 1]
+      src = sites[wait, actions[chain]["event"]]
+      assert sites[wait, actions[phase]["event"]] < dst < src
+      text[dst : dst + 4], text[src : src + 4] = text[src : src + 4], text[dst : dst + 4]
+    _replace_text(package, args, bytes(text))
+  _renew_index(package, args["slot_freeze"])
+  if code == "CU_RANGE":
+    # The policy range is already public at package validation. Pass raw
+    # canonical JSON to the Loader so an encoder refusal cannot stand in for it.
+    with pytest.raises(PackageError, match="CU_RANGE"):
+      verify(package)
+  else:
+    verify(package)
+  for validate, data in ((seal, package), (load_text, canonical(package).decode())):
+    with pytest.raises(PackageError) as rejected:
+      validate(data, **args)
+    assert rejected.value.code == code, rejected.value
+    if defect.startswith("n2_"):
+      assert ("task_pairs" if defect == "n2_task" else ".instances") in str(rejected.value)
+    elif defect == "peer_phase":
+      assert "events.after" in str(rejected.value)
+
+
 def test_operation_replay_rejects_rehashed_metadata_and_instruction_mutations(operation_packages):
   root, config = operation_packages[3]
   report = json.loads((root / "A/cu_progress.json").read_bytes())

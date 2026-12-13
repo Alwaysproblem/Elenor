@@ -1,0 +1,7 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -136,3 +136,3 @@
+ `endif
+-  wire wait_before_end=|wait_block;
++  wire wait_before_end=1'b0;
+   wire control_legal=live && action_valid_i &&

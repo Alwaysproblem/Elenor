@@ -1,0 +1,7 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -118,3 +118,3 @@
+                            {1'b0,index}==chain_numbers[ctx_i][s];
+-    assign wait_block[s]=opened && !chain_closing[ctx_i][s] &&
++    assign wait_block[s]=opened && !chain_published[ctx_i][s] &&
+                          chain_keys[ctx_i][s].local_event_id==64'(index);

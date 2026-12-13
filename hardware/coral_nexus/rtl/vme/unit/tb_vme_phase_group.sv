@@ -121,6 +121,31 @@ module phase_group_cases #(parameter int N = 1) (output bit done);
     live_i = AB; cancel_i = A; request_i = A; step("cancel_fresh", .reject(A));
     producers_ready_i = B; request_i = A; step("missing_producer", .reject(A));
 
+    if (N == 3) begin
+      // AT-02a: both already hold one. Asking for an *additional* singleton
+      // passes the per-request quota check, and a physical VME is free.
+      // Neither owner may enter the queue or replace its current group.
+      reset_case(); pairs_i = {2'd1, 2'd1}; demand_i = pairs_i;
+      request_i = A; step("one_a", .grant(A), .lanes({mask_t'(0), LO}));
+      chain_i[0] = 1; step("one_route_a", .consume(chain_i));
+      request_i = B; step("one_b", .grant(B), .lanes({mask_t'(0), NEXT}));
+      chain_i[1] = 1; step("one_route_b", .consume(chain_i));
+      phase_i[0]++; phase_i[1]++; request_i = AB;
+      step("one_more_each", .reject(AB));
+      demand_i = {2'd2, 2'd2}; request_i = AB;
+      step("upgrade_each", .reject(AB));
+      // The refusal must leave old END and cancellation serviceable, with
+      // no handoff until both the keyed terminal and physical drain arrive.
+      cancel_i = B; end_i[0] = 1; step("abort_b_end_a", .fail(B));
+      stored_i[0] = 1; fail_stored_i = B; step("both_durable");
+      settled_i[1] = 1; step("release_b", .retire(B));
+      settled_i[0] = 1; step("release_a", .retire(A));
+      pairs_i[0] = 2; demand_i[0] = 2; request_i = A;
+      step("fresh_after_close", .grant(A));
+      $display("AT02A_GROUP N=3 next=%b waiting=%b", instances_o[0], waiting_o);
+      reset_case();
+    end
+
     // A singleton cannot be a partial grant. Replay and speculative E2 traffic
     // while parked must neither replace the saved request nor consume a slot.
     producers_ready_i = AB; available_i = K == 2 ? LO : '0; request_i = A;

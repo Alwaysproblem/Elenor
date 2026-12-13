@@ -243,6 +243,30 @@ def test_capacity_wait_replans_stale_hold_after_retirement(target, pairs, report
   assert end["used_pairs"] == end["used_terminals"] == 0 and not end["holders"]
 
 
+def test_cancel_waiting_two_wide_plan_does_not_return_the_holders_credit():
+  run, ports = _start(target="cu_c2_n3", pairs=2, grids=2)
+  port = ports[0]
+  adm = run.group.admission
+  first = _hold(run, port)
+  _accept(run, port, first)
+  second = _waiter(run)
+  adm.cancel(0, second.key, run.cycle)
+  adm.cancel(0, second.key, run.cycle)
+  link_accepted(run, port, second, "TICKET_ROLLBACK")
+  assert set(second.stage_seq) == {"TASK_PLAN", "TICKET_ROLLBACK"}
+  assert second.state is AdmissionState.COMPENSATE and second.cu_budget is None
+  ack(run, second, "TICKET_ROLLBACK", "COMPENSATED")
+  assert second.state is AdmissionState.COMPENSATED
+  assert (0, second.key) not in adm.tickets
+  live = adm.cu_budget_snapshot(0)
+  assert (live["reserves"], live["releases"], live["used_pairs"]) == (1, 0, 2)
+  assert [h["txn_id"] for h in live["holders"]] == [first.txn_id]
+  assert run.leases == 1
+  _retire(run, port, first, "ERROR")
+  assert adm.cu_budget_snapshot(0)["releases"] == 1
+  assert not adm.tickets and run.leases == 0
+
+
 def test_mutant_ignoring_live_credits_overbooks_a_real_second_hold(monkeypatch):
   run, ports = _start(target="cu_c2_n3", pairs=2, grids=2)
   _hold(run, ports[0])

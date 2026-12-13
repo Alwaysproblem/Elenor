@@ -31,6 +31,9 @@ KILLS = {
   "t008-transport-not-storage.patch": "transport without storage",
   "t009-lost-block.patch": "operand block",
   "t009-release-occupied.patch": "occupied group released",
+  "at02a-future-producer.patch": "AT02A WAIT before submit",
+  "at02a-future-end.patch": "AT02A WAIT before END",
+  "at02a-reject-legal.patch": "AT02A legal WAIT did not park",
 }
 SOURCES = (
   "memory/c029_params_pkg.sv",

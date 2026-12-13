@@ -1,0 +1,7 @@
+--- a/vme_phase_group.sv
++++ b/vme_phase_group.sv
+@@ -62,3 +62,3 @@
+     assign queued[c] = waiting_o[c] && live_i[c] && !cancel_i[c] && waiting_owner[c] == owner_i[c];
+-    assign fresh[c] = rst_n && request_i[c] && live_i[c] && !cancel_i[c] && !active_o[c] &&
++    assign fresh[c] = rst_n && request_i[c] && live_i[c] && !cancel_i[c] &&
+         !waiting_o[c] && request_owner_i[c] == owner_i[c] && producers_ready_i[c] && funded &&

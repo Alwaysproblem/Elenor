@@ -23,6 +23,7 @@ BENCH = Bench(
 KILLS = {
   "t006-partial.patch": "partial pulses",
   "t006-n2-quota.patch": "quota_n2 pulses",
+  "at02a-nested-group.patch": "one_more_each pulses",
   "t006-park-consume.patch": "park_e2 pulses",
   "t006-bypass.patch": "fifo pulses",
   "t006-double-use.patch": "exclusive pulses",
