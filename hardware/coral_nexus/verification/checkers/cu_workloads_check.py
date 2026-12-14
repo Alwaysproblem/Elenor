@@ -31,6 +31,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   CaptureError,
   events,
   fail,
+  owner_key,
   read_pair,
   uint,
 )
@@ -40,6 +41,7 @@ from hardware.coral_nexus.verification.checkers.rvv_at06_check import (
   _bind_service_uops_to_retirements,
   _read_falu_uop_stream,
   _read_retirements_raw,
+  iter_retirements_raw,
 )
 from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   attribute as attribute_rvv_service,
@@ -403,80 +405,95 @@ def _summarize_vme_edges(rows: list[dict[str, Any]], instances: int) -> dict[str
   }
 
 
+def _indexed_by_owner(record: dict[str, Any], field: str) -> dict[tuple[int, int], dict[str, Any]]:
+  rows = events(record, field)
+  indexed = {(uint(r, "ctx_slot", 1), uint(r, "ctx_generation", 16)): r for r in rows}
+  if len(indexed) != len(rows):
+    fail(f"duplicate owner in {field}")
+  return indexed
+
+
 def verify_wave_flags(
   *,
   label: str,
-  wave_windows: list[dict[str, Any]],
   expected_by_wave: Mapping[str, Mapping[str, int]],
-  snapshot_flags: list[dict[str, Any]],
-  arch_retire_rvv_flags: list[dict[str, Any]],
-  has_multi_vme_tag: bool,
-) -> list[dict[str, Any]]:
-  """Strictly verify per-wave VME & RVV flags across architectural retirements and vme_flags_window.
+  run_dir: Path,
+  window: dict[str, Any],
+  services: dict[str, Any],
+) -> None:
+  """Join by admission, not completion order. A matching OR cannot prove either ledger."""
+  status = window.get("status")
+  if not isinstance(status, dict) or not isinstance(tile := status.get("0"), dict):
+    raise CaptureError("INCOMPLETE", f"{label}: missing Tile status")
+  first, last = uint(window, "first_edge", 32), uint(tile, "posedge_count", 32)
+  if not 1 <= first <= last:
+    fail(f"{label}: invalid DUT edge window [{first}..{last}]")
 
-  - Every wave (all ctx_generation >= 0): architectural retirements.jsonl fflags MUST equal vme|rvv.
-  - ctx_generation == 0 (all targets): vme_flags_window (vme, rvv) MUST equal oracle (vme, rvv).
-  - ctx_generation >= 1 on CN_CU_MULTI (cu_c2_n2/n3): vme_flags_window vme MUST equal oracle vme;
-    vme_flags_window rvv may be 0 due to frozen RTL bug CN_RTL_BUG_GEN_GT0_FLAG_TAG_TRUNCATION
-    (0408/0511 12-bit rob_tag zero-extended into 64-bit cnFlagsTag).
-  - ctx_generation >= 1 on non-CN_CU_MULTI (cs1_c2/cu_c2_n1): vme_flags_window vme/rvv may be 0 due
-    to the same frozen 12-bit rob_tag truncation on cnFlagsTag/cnZvtFlagsTag; no unauthorized bit may
-    be set, and every truncated snapshot is recorded in the returned witness list.
-  """
-  if len(wave_windows) != len(expected_by_wave):
-    fail(f"{label}: wave_windows count {len(wave_windows)} != expected {len(expected_by_wave)}")
-  snap_by_owner = {(int(f["ctx_slot"]), int(f["ctx_generation"])): f for f in snapshot_flags}
-  arch_by_owner = {
-    (int(f["ctx_slot"]), int(f["ctx_generation"])): int(f["rvv"]) for f in arch_retire_rvv_flags
-  }
-  if len(snap_by_owner) != len(wave_windows) or len(arch_by_owner) != len(wave_windows):
-    fail(
-      f"{label}: owner flag counts snap={len(snap_by_owner)} arch={len(arch_by_owner)} "
-      f"!= waves={len(wave_windows)}"
-    )
-  witnesses: list[dict[str, Any]] = []
-  for w in wave_windows:
-    wid = str(w["wave_id"])
-    owner = (int(w["ctx_slot"]), int(w["ctx_generation"]))
-    gen = owner[1]
-    exp = expected_by_wave[wid]
-    exp_vme, exp_rvv = int(exp["vme"]), int(exp["rvv"])
+  # dispatch_ordinal is assigned by the sealed schedule. Two Contexts may
+  # admit out of order and a reused slot has a different generation.
+  scheduled = {exp["dispatch_ordinal"]: wid for wid, exp in expected_by_wave.items()}
+  if not scheduled or len(scheduled) != len(expected_by_wave):
+    fail(f"{label}: empty schedule or duplicate dispatch ordinal")
+  owners: dict[tuple[int, int], str] = {}
+  for admission in events(window, "admissions"):
+    tile_id, ctx, gen, _, _, ordinal, _, _ = owner_key(admission.get("owner"))
+    owner = ctx, gen
+    wid = scheduled.pop(ordinal, None)
+    if tile_id or wid is None or owner in owners or expected_by_wave[wid]["ctx_slot"] != ctx:
+      fail(f"{label}: unexpected or duplicate admission {ordinal} owner={owner}")
+    owners[owner] = wid
+  if scheduled:
+    fail(f"{label}: missing admissions for {list(scheduled.values())}")
+
+  waves = _indexed_by_owner(services, "wave_windows")
+  snapshots = _indexed_by_owner(window, "flags")
+  claims = _indexed_by_owner(services, "arch_retire_rvv_flags")
+  if not owners.keys() == waves.keys() == snapshots.keys() == claims.keys():
+    fail(f"{label}: wave, snapshot or architectural owners differ from admissions")
+
+  # Services are producer summaries. Derive the architectural value from
+  # actual retired deltas, including owners with no flags-valid instruction.
+  retired: dict[tuple[int, int], int] = {}
+  count = 0
+  for _, rec in iter_retirements_raw(run_dir / "retirements.jsonl", first_edge=first, last_edge=last):
+    key = rec["ctx_slot"], rec["ctx_generation"]
+    if key not in owners or rec["trap"] or rec["replace_fflags"]:
+      fail(f"{label}: unexpected retirement or flag replacement for owner={key}")
+    delta = uint(rec, "fflags", 5) if uint(rec, "flags_valid", 1) else 0
+    retired[key] = retired.get(key, 0) | delta
+    count += 1
+  if count != uint(services, "retirements", 32) or count != uint(tile, "retire_records", 32):
+    fail(f"{label}: raw retirement count {count} differs from services or Tile")
+  if retired.keys() != owners.keys():
+    fail(f"{label}: missing retirements for {owners.keys() - retired.keys()}")
+
+  mismatches: list[str] = []
+  for owner, wid in owners.items():
+    if waves[owner].get("wave_id") != wid:
+      fail(f"{label}: wave differs from scheduled {wid} for owner={owner}")
+    expected = expected_by_wave[wid]
+    exp_vme, exp_rvv = expected["vme"], expected["rvv"]
     exp_arch = exp_vme | exp_rvv
-    if arch_by_owner.get(owner) != exp_arch:
-      fail(
-        f"{label}/{wid} owner={owner}: architectural retire fflags "
-        f"{arch_by_owner.get(owner)} != {exp_arch} (vme={exp_vme} | rvv={exp_rvv})"
+    obs_vme, obs_rvv = uint(snapshots[owner], "vme", 5), uint(snapshots[owner], "rvv", 5)
+    svc_arch = uint(claims[owner], "rvv", 5)
+    raw_arch = retired[owner]
+    if svc_arch != raw_arch:
+      mismatches.append(
+        f"{label}/{wid} owner={owner}: architectural services.arch_retire_rvv_flags {svc_arch} "
+        f"!= retirements.jsonl {raw_arch}"
       )
-    snap = snap_by_owner.get(owner)
-    if snap is None:
-      fail(f"{label}/{wid} owner={owner}: missing vme_flags_window snapshot")
-    obs_vme, obs_rvv = int(snap["vme"]), int(snap["rvv"])
-    if gen == 0:
-      if obs_vme != exp_vme or obs_rvv != exp_rvv:
-        fail(
-          f"{label}/{wid} gen=0: vme_flags_window ({obs_vme}, {obs_rvv}) != oracle ({exp_vme}, {exp_rvv})"
-        )
-    else:
-      if has_multi_vme_tag:
-        if obs_vme != exp_vme:
-          fail(f"{label}/{wid} gen={gen}: CN_CU_MULTI vme_flags {obs_vme} != oracle {exp_vme}")
-      elif obs_vme not in (0, exp_vme):
-        fail(f"{label}/{wid} gen={gen}: unauthorized vme_flags {obs_vme} (oracle {exp_vme})")
-      if obs_rvv not in (0, exp_rvv):
-        fail(f"{label}/{wid} gen={gen}: unauthorized rvv_flags {obs_rvv} (oracle {exp_rvv})")
-      if obs_vme != exp_vme or obs_rvv != exp_rvv:
-        witnesses.append(
-          {
-            "code": "CN_RTL_BUG_GEN_GT0_FLAG_TAG_TRUNCATION",
-            "wave_id": wid,
-            "ctx_slot": owner[0],
-            "ctx_generation": gen,
-            "expected": {"vme": exp_vme, "rvv": exp_rvv},
-            "vme_flags_window_observed": {"vme": obs_vme, "rvv": obs_rvv},
-            "arch_retire_rvv_verified": arch_by_owner[owner],
-          }
-        )
-  return witnesses
+    if raw_arch != exp_arch:
+      mismatches.append(
+        f"{label}/{wid} owner={owner}: architectural retirements.jsonl fflags {raw_arch} "
+        f"!= oracle {exp_arch} (vme={exp_vme} | rvv={exp_rvv})"
+      )
+    if obs_vme != exp_vme or obs_rvv != exp_rvv:
+      mismatches.append(
+        f"{label}/{wid} owner={owner}: snapshot window.flags (vme={obs_vme}, rvv={obs_rvv}) "
+        f"!= oracle (vme={exp_vme}, rvv={exp_rvv})"
+      )
+  if mismatches:
+    fail("; ".join(mismatches))
 
 
 def grade_cu_workload_run(
@@ -537,21 +554,15 @@ def grade_cu_workload_run(
     if not out_file.is_file() or out_file.read_bytes() != expected_bytes:
       fail(f"{workload}/{variant}: {label}.bin differs from independent C047 oracle")
 
-  # Verify per-wave task-owned VME/RVV flags (both architectural retirements and vme_flags_window)
-  wave_windows = services.get("wave_windows", [])
-  arch_rvv_flags = services.get("arch_retire_rvv_flags")
-  if not isinstance(arch_rvv_flags, list):
-    raise CaptureError(
-      "INCOMPLETE", f"{workload}/{variant}: missing arch_retire_rvv_flags in services.json"
-    )
-  rtl_flag_witnesses = verify_wave_flags(
+  # Verify per-wave task-owned VME/RVV flags across admissions, snapshots, services, and retirements.jsonl
+  verify_wave_flags(
     label=f"{workload}/{variant}",
-    wave_windows=wave_windows,
     expected_by_wave=expected_flags_by_wave,
-    snapshot_flags=events(window, "flags"),
-    arch_retire_rvv_flags=arch_rvv_flags,
-    has_multi_vme_tag=(instances >= 2),
+    run_dir=passive,
+    window=window,
+    services=services,
   )
+  wave_windows = services["wave_windows"]
 
   # Verify exact L2-visible task window & cold/warm residency facts
   task_win = services.get("task_window")
@@ -582,14 +593,16 @@ def grade_cu_workload_run(
     fail(f"{workload}/{variant}: zero physical VME MAC fires observed in edges.jsonl")
   obs_edges = last - first + 1
 
-  # Steady-window summary for multi-wave runs (strictly interior waves excluding first cold and last tail)
+  # The interior can include a second Context's cold install. It is not a warm-only sample.
   steady_window: dict[str, Any] | None = None
   if isinstance(wave_windows, list) and len(wave_windows) >= 3:
     interior = wave_windows[1:-1]
-    s_first = int(interior[0]["admission_edge"])
-    s_last = max(int(w["final_l2_ack_edge"]) for w in interior)
-    s_blocks = sum(int(w["blocks"]) for w in interior)
-    s_macs = sum(int(w["useful_macs"]) for w in interior)
+    s_first = uint(interior[0], "admission_edge", 32)
+    s_last = max(uint(w, "final_l2_ack_edge", 32) for w in interior)
+    s_blocks = sum(uint(w, "blocks", 32) for w in interior)
+    s_macs = sum(uint(w, "useful_macs") for w in interior)
+    if not (first <= s_first <= s_last <= last):
+      fail(f"{workload}/{variant}: steady_window [{s_first}..{s_last}] outside [{first}..{last}]")
     s_edges = s_last - s_first + 1
     steady_window = {
       "interior_waves": len(interior),
@@ -632,7 +645,7 @@ def grade_cu_workload_run(
     "steady_window": steady_window,
     "vme_edges": vme_summary,
     "outputs_sha256": expected_digests,
-    "frozen_rtl_bug_witness": rtl_flag_witnesses,
+    "frozen_rtl_bug_witness": [],
     "edges_sha256": _sha(passive / "edges.jsonl"),
     "retirements_sha256": _sha(passive / "retirements.jsonl"),
   }

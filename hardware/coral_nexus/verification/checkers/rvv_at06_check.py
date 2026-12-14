@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +99,8 @@ _UOP_ROW_KEYS = frozenset(
   )
 )
 _UOP_TRAILER_KEYS = frozenset(("event", "records", "first_edge", "last_edge", "complete"))
+_RETIRE_ROW_KEYS = frozenset(("tile", "lane", "edge_ordinal", "words"))
+_RETIRE_LINE_LIMIT = 4096
 _OBSERVATION_WINDOW_NOTE = (
   "cosim DUT observation window [first_edge..posedge_count]; not L2-visible end-to-end latency"
 )
@@ -407,39 +409,44 @@ def _bind_service_uops_to_retirements(
   return {"paired_uops": paired_uops, "uops_by_inst": uops_by_inst, "eff_elems_by_ctx": eff_elems_by_ctx}
 
 
+def iter_retirements_raw(
+  path: Path, *, first_edge: int, last_edge: int
+) -> Iterator[tuple[int, dict[str, int]]]:
+  """Stream and validate native retirements JSONL, yielding (edge_ordinal, fields) pairs."""
+  previous = (first_edge - 1, -1)
+  try:
+    with path.open("rb") as stream:
+      while raw := stream.readline(_RETIRE_LINE_LIMIT + 2):
+        if not raw.endswith(b"\n") or len(raw) - 1 > _RETIRE_LINE_LIMIT:
+          raise CaptureError("INCOMPLETE", "truncated or oversized retirement record")
+        try:
+          rec = parse_strict(raw.decode("utf-8"))
+        except (ValueError, PackageError, RecursionError) as exc:
+          raise CaptureError("INCOMPLETE", f"malformed retirement record: {exc}") from exc
+        if not isinstance(rec, dict) or rec.keys() != _RETIRE_ROW_KEYS:
+          raise CaptureError("INCOMPLETE", "invalid retirement record fields")
+        edge = uint(rec, "edge_ordinal", 32)
+        lane = uint(rec, "lane", 4)
+        words = rec["words"]
+        if (
+          not isinstance(words, list)
+          or len(words) != len(CN_RETIRE_WORD_NAMES)
+          or any(type(w) is not int or not 0 <= w < (1 << 32) for w in words)
+        ):
+          raise CaptureError("INCOMPLETE", "malformed native retirement words")
+        if uint(rec, "tile") != 0 or (edge, lane) <= previous or not first_edge <= edge <= last_edge:
+          fail("invalid native retirement record or edge/lane ordering")
+        previous = (edge, lane)
+        yield edge, dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))
+  except OSError as exc:
+    raise CaptureError("INCOMPLETE", f"cannot read retirements.jsonl: {exc}") from exc
+
+
 def _read_retirements_raw(
   path: Path, *, first_edge: int, last_edge: int
 ) -> list[tuple[int, dict[str, int]]]:
   """Read and validate native retirements JSONL, returning (edge_ordinal, fields) pairs."""
-  out: list[tuple[int, dict[str, int]]] = []
-  previous = (first_edge - 1, -1)
-  try:
-    raw_lines = path.read_bytes().splitlines()
-  except OSError as exc:
-    raise CaptureError("INCOMPLETE", f"cannot read retirements.jsonl: {exc}") from exc
-  for raw in raw_lines:
-    try:
-      rec = parse_strict(raw.decode("utf-8"))
-    except (ValueError, PackageError) as exc:
-      raise CaptureError("INCOMPLETE", f"malformed retirement record: {exc}") from exc
-    if not isinstance(rec, dict):
-      raise CaptureError("INCOMPLETE", "retirement line is not an object")
-    edge = uint(rec, "edge_ordinal", 32)
-    lane = uint(rec, "lane", 4)
-    words = rec.get("words")
-    if (
-      uint(rec, "tile") != 0
-      or (edge, lane) <= previous
-      or edge < first_edge
-      or edge > last_edge
-      or not isinstance(words, list)
-      or len(words) != len(CN_RETIRE_WORD_NAMES)
-      or any(type(w) is not int or not 0 <= w < (1 << 32) for w in words)
-    ):
-      fail("invalid native retirement record or edge/lane ordering")
-    previous = (edge, lane)
-    out.append((edge, dict(zip(CN_RETIRE_WORD_NAMES, words, strict=True))))
-  return out
+  return list(iter_retirements_raw(path, first_edge=first_edge, last_edge=last_edge))
 
 
 def grade_pure_rvv(

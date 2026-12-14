@@ -109,9 +109,18 @@ class WaveSpec:
 
 
 def _expected_flags(waves: list[WaveSpec]) -> dict[str, dict[str, int]]:
-  return {
-    w.wave_id: {"ctx_slot": w.ctx, "vme": w.case.vme_flags, "rvv": w.case.rvv_flags} for w in waves
+  expected = {
+    w.wave_id: {
+      "dispatch_ordinal": ordinal,
+      "ctx_slot": w.ctx,
+      "vme": w.case.vme_flags,
+      "rvv": w.case.rvv_flags,
+    }
+    for ordinal, w in enumerate(waves)
   }
+  if len(expected) != len(waves):
+    raise CaptureError("input_error", "duplicate scheduled wave ID")
+  return expected
 
 
 class _WindowPort(RtlTileBackend):
@@ -826,13 +835,12 @@ def _legacy_cs1_run_waves(
     actual_bytes = (out / f"{label}.bin").read_bytes()
     if actual_bytes != expected_bytes:
       fail(f"cs1/{workload}/{stage}: {label}.bin differs from independent C047/C049 oracle")
-  rtl_flag_witnesses = verify_wave_flags(
+  verify_wave_flags(
     label=f"cs1/{workload}/{stage}",
-    wave_windows=services_doc["wave_windows"],
+    run_dir=out,
+    window=window_doc,
+    services=services_doc,
     expected_by_wave=_expected_flags(waves),
-    snapshot_flags=window_doc["flags"],
-    arch_retire_rvv_flags=services_doc["arch_retire_rvv_flags"],
-    has_multi_vme_tag=False,
   )
   residency = services_doc["program_residency"]
   warm_or_shared = residency["warm_hits"] + residency["shared_installs"]
@@ -866,7 +874,7 @@ def _legacy_cs1_run_waves(
     "program_residency": residency,
     "wave_windows": services_doc["wave_windows"],
     "outputs_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in expected_outputs.items()},
-    "frozen_rtl_bug_witness": rtl_flag_witnesses,
+    "frozen_rtl_bug_witness": [],
   }
   if not replay:
     _write_json(out / "report.json", rep)
@@ -1561,6 +1569,99 @@ def test_workloads_independent_oracles_distinct_and_consistent() -> None:
   assert r0.n == 4096 and r1.n == 4096
   assert r0.rvv_flags_delta == 0x01 and r1.rvv_flags_delta == 0x05
   assert r0.expected_output_bytes != r1.expected_output_bytes
+
+
+def test_wave_flags_require_each_engine_and_raw_architectural_result(tmp_path: Path) -> None:
+  import pytest
+
+  # Two generations of ctx0 and a concurrent ctx1. Dispatch order differs
+  # from the admission order, and zero is legal only if expected.
+  owners = [{"ctx_slot": c, "ctx_generation": g} for c, g in ((0, 0), (0, 1), (1, 0), (1, 1))]
+  names = ("cold", "warm", "peer", "mixed")
+  deltas = [(0, 0), (0, 1), (4, 0), (16, 1)]
+  expected = {
+    name: {"ctx_slot": owner["ctx_slot"], "dispatch_ordinal": i, "vme": vme, "rvv": rvv}
+    for i, (name, owner, (vme, rvv)) in enumerate(zip(names, owners, deltas, strict=True))
+  }
+  admissions = []
+  snapshots = []
+  arch = []
+  waves = []
+  rows: list[dict[str, Any]] = []
+  for idx, (owner, name, (vme, rvv)) in enumerate(zip(owners, names, deltas, strict=True)):
+    task = dict.fromkeys(("context_handle", "task_id", "launch_generation", "root_launch_generation"), 0)
+    task["dispatch_ordinal"] = idx
+    admissions.append({"owner": {**owner, "tile_id": 0, "task_key": task}})
+    waves.append({**owner, "wave_id": name})
+    snapshots.append({**owner, "vme": vme, "rvv": rvv})
+    arch.append({**owner, "rvv": vme | rvv})
+    for seq, flags in enumerate((vme, rvv)):
+      fields = {**owner, "op_seq": seq, "flags_valid": int(bool(flags)), "fflags": flags}
+      words = [fields.get(key, 0) for key in abi.CN_RETIRE_WORD_NAMES]
+      rows.append({"words": words, "edge_ordinal": len(rows) + 1, "lane": 0, "tile": 0})
+  window: dict[str, Any] = {
+    "admissions": admissions,
+    "flags": snapshots,
+    "first_edge": 1,
+    "status": {"0": {"posedge_count": len(rows), "retire_records": len(rows)}},
+  }
+  services: dict[str, Any] = {
+    "wave_windows": [waves[i] for i in (0, 2, 1, 3)],
+    "arch_retire_rvv_flags": arch,
+    "retirements": len(rows),
+  }
+  raw = tmp_path / "retirements.jsonl"
+  original = "".join(json.dumps(row) + "\n" for row in rows)
+  raw.write_text(original)
+
+  def grade() -> None:
+    verify_wave_flags(
+      label="run", expected_by_wave=expected, run_dir=tmp_path, window=window, services=services
+    )
+
+  grade()
+  # OR alone cannot distinguish a crossed VME/RVV pair. There must also
+  # be no zero-value exception for either side on a reused Context.
+  for idx, bad in ((0, (0, 1)), (1, (0, 0)), (2, (0, 0)), (3, (0, 1)), (3, (16, 0)), (3, (1, 16))):
+    window["flags"] = [*snapshots]
+    window["flags"][idx] = {**owners[idx], "vme": bad[0], "rvv": bad[1]}
+    with pytest.raises(CaptureError, match=rf"FAIL: .*{names[idx]}.*snapshot"):
+      grade()
+  window["flags"] = snapshots
+  services["arch_retire_rvv_flags"] = [*arch, arch[-1]]
+  with pytest.raises(CaptureError, match="FAIL"):
+    grade()
+  services["arch_retire_rvv_flags"] = arch
+  window["flags"] = [*snapshots, snapshots[1]]
+  with pytest.raises(CaptureError, match="FAIL"):
+    grade()
+  window["flags"] = snapshots
+  services["wave_windows"] = [waves[0], {**waves[1], "wave_id": "cold"}, *waves[2:]]
+  with pytest.raises(CaptureError, match="FAIL"):
+    grade()
+  services["wave_windows"] = waves
+  services["arch_retire_rvv_flags"] = [*arch[:-1], {**arch[-1], "rvv": 0}]
+  with pytest.raises(CaptureError, match="architectural"):
+    grade()
+  services["arch_retire_rvv_flags"] = arch
+  for changed in ({"ctx_generation": 7}, {"ctx_slot": 0}, {"rvv": True}):
+    window["flags"] = [*snapshots[:-1], {**snapshots[-1], **changed}]
+    with pytest.raises(CaptureError, match="INCOMPLETE" if "rvv" in changed else "FAIL"):
+      grade()
+  window["flags"] = snapshots
+  # The producer's summary is intact; only the real retirement differs.
+  prefix, last_row = original.rstrip().rsplit("\n", 1)
+  forged = json.loads(last_row)
+  forged["words"][abi.CN_RETIRE_WORD_NAMES.index("fflags")] = 0
+  raw.write_text(f"{prefix}\n{json.dumps(forged)}\n")
+  with pytest.raises(CaptureError, match="FAIL"):
+    grade()
+  raw.write_text(original[:-2])
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    grade()
+  raw.unlink()
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    grade()
 
 
 if __name__ == "__main__":
