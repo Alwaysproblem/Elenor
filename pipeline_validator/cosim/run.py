@@ -9,7 +9,7 @@ owns time (P4), admission/retirement, services, and the golden comparison.
 Exit codes (W1 plan section 15, C040):
 
 - 0  PASS       -- controlled completion, closure holds, golden bytes/retire count exact
-- 1  FAIL/FAULT -- the run completed under control but the verdict is not PASS
+- 1  non-PASS   -- controlled FAIL/FAULT, or an explicitly ungraded CU input-only capture
 - 2  INCOMPLETE -- crash, timeout, or closure violation; ``incomplete.json`` is the only verdict file
 - 3  error      -- invalid inputs/configuration, or an uncaught Python exception
 
@@ -801,6 +801,10 @@ def _run_cosim_impl(
     document = yaml.load(scenario_path.read_text(), Loader=_StrictHwYamlLoader)
   except (OSError, ValueError, yaml.YAMLError) as exc:
     raise CosimInputError(f"scenario {scenario_path}: {exc}") from exc
+  if isinstance(document, dict) and document.get("schema") == "cn_cu_inputs/v1":
+    from .native_cu import run_inputs
+
+    return run_inputs(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
   if isinstance(document, dict) and document.get("schema") == "cn_cu_asymmetric_onetile/v1":
     from .cu_asymmetric import run_plan as run_asymmetric
 

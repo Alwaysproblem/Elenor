@@ -17,18 +17,93 @@ import yaml
 
 from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import CONTRACT
 
-from ..package import parse_strict
+from ..package import PackageError, parse_strict
 from ..package.cu_operand import operand_moves, operand_stream
 from ..package.cu_progress import report_digest
 from .cu_capture import capture_inputs, file_sha256
 from .cu_exec_abi import CuExecError, verify_exec_receipt
 from .cu_execution import CuProgram, compile_cu
-from .cu_plan import MODE_PINS, check_bindings, resolve_plan
-from .cu_tasks import task_inputs
+from .cu_plan import MODE_PINS, check_bindings, resolve_inputs_plan, resolve_plan
+from .cu_tasks import task_inputs, validate_inputs
 from .cu_terminals import load_case, resolve_case, stimulus
 from .run import REPO_ROOT, CosimInputError
 
 _NUMERIC_PROFILE = CONTRACT.parents[2] / "protocol/w3_numeric_profile_v1.yaml"
+_RELEASE_MEMBERS = (
+  "release.yaml",
+  "slot_freeze.json",
+  *(
+    f"{slot}/{name}"
+    for slot in ("A", "B")
+    for name in ("package.json", "compiled_program.json", "image.elf", "cu_progress.json")
+  ),
+)
+
+
+def _resolve_target_and_library(
+  target_name: str,
+  config: Path,
+  library: Path | None,
+  mask: int,
+  *,
+  require_library: bool = True,
+  table_version: int | None = None,
+  receipt_sha256: str | None = None,
+) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
+  canonical_cfg = REPO_ROOT / "hardware/coral_nexus/configs" / f"{target_name}.yaml"
+  if (
+    type(mask) is not int
+    or mask != 1
+    or (require_library and library is None)
+    or not canonical_cfg.is_file()
+    or not config.is_file()
+    or (raw := config.read_bytes()) != canonical_cfg.read_bytes()
+  ):
+    raise CosimInputError("CU requires Tile 0, the matching canonical target and an explicit library")
+  target: dict[str, Any] = yaml.safe_load(raw)
+  if not isinstance(target, dict) or target.get("name") != target_name:
+    raise CosimInputError("canonical target configuration mismatch")
+  instances: int = target["capabilities"]["physical_instance_count"]
+  meta: dict[str, Any] | None = None
+  if library is not None:
+    if not library.is_file():
+      raise CosimInputError(f"CU library is not a regular file: {library}")
+    try:
+      if table_version is None:
+        meta = verify_exec_receipt(library, target=target)
+      else:
+        meta = verify_exec_receipt(
+          library, target=target, table_version=table_version, receipt_sha256=receipt_sha256
+        )
+    except CuExecError as exc:
+      raise CosimInputError(str(exc)) from exc
+  return target, instances, meta
+
+
+def _binding_relocations(program: CuProgram) -> dict[str, dict[str, Any]]:
+  return {
+    name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
+    for name, b in program.bindings.items()
+  }
+
+
+def _check_release_files(root: Path) -> None:
+  if not root.is_dir():
+    raise CosimInputError(f"CU release root is not a directory: {root}")
+  for rel in _RELEASE_MEMBERS:
+    member = (root / rel).resolve()
+    if not member.is_relative_to(root) or not member.is_file():
+      raise CosimInputError(f"missing or external CU release member: {rel}")
+
+
+def _progress(path: Path, expected_sha256: str) -> dict:
+  try:
+    progress = parse_strict(path.read_text())
+  except (PackageError, ValueError, OSError) as exc:
+    raise CosimInputError(f"invalid progress report: {exc}") from exc
+  if not isinstance(progress, dict) or report_digest(progress) != expected_sha256:
+    raise CosimInputError("progress report differs from the Loader-verified ELF audit")
+  return progress
 
 
 def _pipeline_stimuli(
@@ -122,6 +197,90 @@ class CuLaunch:
     }
 
 
+@dataclass(frozen=True)
+class InputLaunch:
+  program: CuProgram
+  library: Path
+  inputs: dict[str, bytes]
+  identity: dict[str, Any]
+  budget: int
+  receipt_sha256: str
+
+
+def prepare_inputs(
+  doc: dict[str, Any],
+  scenario: Path,
+  config: Path,
+  library: Path | None,
+  mask: int = 1,
+) -> InputLaunch:
+  """Adapt a raw cn_cu_inputs/v1 plan into an authenticated v3 launch without an oracle."""
+  root, pins, input_specs = resolve_inputs_plan(doc)
+  target_name: str = doc["target"]
+  receipt_sha256: str = doc["receipt_sha256"]
+  target, instances, _ = _resolve_target_and_library(
+    target_name,
+    config,
+    library,
+    mask,
+    table_version=3,
+    receipt_sha256=receipt_sha256,
+  )
+  assert library is not None
+  if not scenario.is_file():
+    raise CosimInputError(f"scenario is not a regular file: {scenario}")
+  scenario_sha256 = file_sha256(scenario)
+  _check_release_files(root)
+  slot: str = doc["slot"]
+  epoch: int = doc["program_epoch"]
+  try:
+    if instances == 1:
+      (only_pin,) = pins
+      program = compile_cu(root, slot, config, target, epoch, ctx=only_pin)
+    else:
+      program = compile_cu(root, slot, config, target, epoch, pins=pins)
+  except CosimInputError:
+    raise
+  except (PackageError, ValueError, OSError) as exc:
+    raise CosimInputError(str(exc)) from exc
+  if any(p.table_version != 3 for p in program.projections):
+    raise CosimInputError("cn_cu_inputs/v1 requires an authenticated v3 CU package")
+  for slot_name, image in program.release.packages.items():
+    kernel = image.view["binding_manifest"]["kernels"][0]
+    _progress(root / slot_name / "cu_progress.json", kernel["cu_progress"]["sha256"])
+  inputs: dict[str, bytes] = {}
+  for name, (path, _) in input_specs.items():
+    binding = program.bindings.get(name)
+    if binding is None or binding.permissions != "r":
+      raise CosimInputError(f"input {name}: not a scheduled read-only binding")
+    if not path.is_file() or path.stat().st_size != binding.size_bytes:
+      raise CosimInputError(f"input {name}: not a regular file of the sealed size")
+    try:
+      data = path.read_bytes()
+    except OSError as exc:
+      raise CosimInputError(f"input {name}: {exc}") from exc
+    inputs[name] = data
+  validate_inputs(program, inputs)
+  schedule: dict[str, Any] = {
+    "schema": doc["schema"],
+    "scenario_sha256": scenario_sha256,
+    "target": target_name,
+    "instances": instances,
+    "slot": program.slot,
+    "max_cycles": doc["max_cycles"],
+    "pins": list(pins),
+    "receipt_sha256": receipt_sha256,
+    "schedule_sha256": program.program.source_hash,
+    "package_hash": program.image.package_hash,
+    "bindings": _binding_relocations(program),
+  }
+  identity = capture_inputs(library, config, root, program.setup.program_epoch, inputs, schedule, None)
+  for name, (_, digest) in input_specs.items():
+    if identity["inputs_sha256"][name] != digest:
+      raise CosimInputError(f"input {name}: sha256 mismatch")
+  return InputLaunch(program, library, inputs, identity, doc["max_cycles"], receipt_sha256)
+
+
 class CuSchedule:
   """Resolve launch and offline replay through the same target, Loader and oracle checks."""
 
@@ -145,25 +304,11 @@ class CuSchedule:
       self.modes = [self.w6["inject"]["mode"]]
     self.doc = doc
     self.target_name: str = doc["target"]
-    canonical_cfg = REPO_ROOT / "hardware/coral_nexus/configs" / f"{self.target_name}.yaml"
-    if (
-      mask != 1
-      or (require_library and library is None)
-      or not canonical_cfg.is_file()
-      or not config.is_file()
-      or config.read_bytes() != canonical_cfg.read_bytes()
-    ):
-      raise CosimInputError("CU requires Tile 0, the matching canonical target and an explicit library")
+    self.target, self.instances, self.meta = _resolve_target_and_library(
+      self.target_name, config, library, mask, require_library=require_library
+    )
     self.library: Path | None = library
     self.config = config
-    self.target: dict[str, Any] = yaml.safe_load(config.read_bytes())
-    self.instances: int = self.target["capabilities"]["physical_instance_count"]
-    self.meta: dict[str, Any] | None = None
-    if library is not None:
-      try:
-        self.meta = verify_exec_receipt(library, target=self.target)
-      except CuExecError as exc:
-        raise CosimInputError(str(exc)) from exc
     oracle_dir = REPO_ROOT / "hardware/coral_nexus/verification/oracle"
     if str(oracle_dir) not in sys.path:
       sys.path.insert(0, str(oracle_dir))
@@ -201,9 +346,7 @@ class CuSchedule:
       raise CosimInputError("case and release identities differ")
     check_bindings(self.doc, kernel)
     inputs = task_inputs(program, cases, kernel)
-    progress = parse_strict((self.root / program.slot / "cu_progress.json").read_text())
-    if report_digest(progress) != kernel["cu_progress"]["sha256"]:
-      raise CosimInputError("progress report differs from the Loader-verified ELF audit")
+    progress = _progress(self.root / program.slot / "cu_progress.json", kernel["cu_progress"]["sha256"])
     return CuLaunch(program, cases, kernel, inputs, progress)
 
   def variants(
@@ -236,10 +379,7 @@ class CuSchedule:
         package_hash=program.image.package_hash,
         instances=self.instances,
         pins=list(launch.cases),
-        bindings={
-          name: {"base_iova": b.base_iova, "size_bytes": b.size_bytes, "permissions": b.permissions}
-          for name, b in program.bindings.items()
-        },
+        bindings=_binding_relocations(program),
       )
     if self.w6 is not None:
       schedule.update(w6=self.w6["case"], expect=self.w6["expect"], plan_sha256=inject["plan_sha256"])

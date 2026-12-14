@@ -318,7 +318,7 @@ def main() -> None:
   if not __debug__:
     parser.error("assertions required")
   bundle = _schedule(args.package, args.library)
-  program, cases, inputs, _, _ = bundle
+  program, _cases, inputs, _, _ = bundle
   # The ABI applies one hold per cold run, to the first matching E2 tag.
   # Pair each launch order with its own unheld control, never direct an instance.
   baseline: dict = {}
@@ -345,7 +345,6 @@ def main() -> None:
         _run(
           _SkewedProgram(**vars(program)) if skew else program,
           args.library,
-          cases,
           identity,
           inputs,
           80000,

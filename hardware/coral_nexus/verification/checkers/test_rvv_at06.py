@@ -850,16 +850,15 @@ def _run_fused_suite(package_root: Path, library: Path, out: Path, *, replay: bo
     }
     identity = capture_inputs(library, N2_CONFIG, root_full, 0, inputs, scenario, CU_ORACLE)
     if not replay:
-      run_kw = {"programs": progs_map} if prog.slots_by_context is not None else {}
+      selected = progs_map if prog.slots_by_context is not None else None
       normal_svc = run_cu_native(
-        prog, library, cases_map, identity, inputs, 100000, inject, False, dest / "normal", None, **run_kw
+        prog, library, identity, inputs, 100000, inject, False, dest / "normal", None, programs=selected
       )
       probe_tmp = dest / "_probe_tmp"
       with probe_env(probe_tmp):
         passive_svc = run_cu_native(
           prog,
           library,
-          cases_map,
           identity,
           inputs,
           100000,
@@ -867,7 +866,7 @@ def _run_fused_suite(package_root: Path, library: Path, out: Path, *, replay: bo
           False,
           dest / "passive",
           dest / "normal",
-          **run_kw,
+          programs=selected,
         )
       probe_tmp.rename(dest / "passive/probe")
       assert normal_svc == passive_svc, f"{name}: passive probes perturbed service transcript"

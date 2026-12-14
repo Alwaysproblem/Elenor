@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import sys
 from pathlib import Path
-from typing import Any
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail, read_pair
 from hardware.coral_nexus.verification.checkers.cu_regrade import (
@@ -13,7 +12,9 @@ from hardware.coral_nexus.verification.checkers.cu_regrade import (
   check_pipeline_replay,
   compare_quad,
   grade_n1,
+  grade_results,
   quad_hold,
+  regrade_inputs,
   resolve_overlap_inject,
   retirement_identity,
 )
@@ -23,6 +24,7 @@ from ..memory.byte_store import ByteStore
 from ..package import parse_strict
 from ..package.cu_operand import operand_stream
 from . import abi
+from .admission import AdmissionState, AdmissionTicket
 from .cu_capture import (
   N1_LIMITS,
   admission_record,
@@ -33,11 +35,9 @@ from .cu_capture import (
 )
 from .cu_exec_abi import CuExecSession
 from .cu_execution import CuProgram
-from .cu_launch import CuSchedule
-from .cu_schedule import global_name
-from .cu_tasks import check_reservation, check_task_events, private_storage, task_flags
+from .cu_launch import CuSchedule, prepare_inputs
+from .cu_tasks import check_reservation, check_task_events, output_bindings, private_storage, task_flags
 from .cu_terminals import TerminalJournal
-from .native_vme import grade_output
 from .native_vme_dual import check_retirements, collect_dispatches
 from .rtl_backend import RtlTileBackend, TickObservation
 from .run import (
@@ -55,7 +55,15 @@ from .run import (
 class _Port(RtlTileBackend):
   """Journal complete accepted frames before Group service; delay only unpresented responses."""
 
-  def __init__(self, program: CuProgram, library: Path, out: Path, injection: dict):
+  def __init__(
+    self,
+    program: CuProgram,
+    library: Path,
+    out: Path,
+    injection: dict,
+    *,
+    receipt_sha256: str | None = None,
+  ):
     self.requests: list[dict] = []
     self.task_events: list[dict] = []
     self.delays: list[dict] = []
@@ -77,6 +85,7 @@ class _Port(RtlTileBackend):
       is_unit_stub=False,
       exec_projections=program.projections,
       exec_target=program.target,
+      exec_receipt_sha256=receipt_sha256,
       incomplete_out_dir=out,
       g2t_not_before=self._not_before,
     )
@@ -207,7 +216,6 @@ def _check_program_retirements(retirements, admissions, programs: dict[int, CuPr
 def _run(
   program: CuProgram,
   library: Path,
-  cases: dict[int, Any],
   identity: dict,
   inputs: dict[str, bytes],
   budget: int,
@@ -217,19 +225,27 @@ def _run(
   normal: Path | None,
   *,
   programs: dict[int, CuProgram] | None = None,
+  receipt_sha256: str | None = None,
 ) -> dict:
+  """Drive a loaded schedule. Neither expected bytes nor their names are execution inputs."""
+  writable = output_bindings(program)
   directory.mkdir(parents=True)
   kind = inject.get("kind")
   reject = kind in REJECT_KINDS
   instances = program.target["capabilities"]["physical_instance_count"]
   multi = instances > 1
-  dispatches = {r.context_id: (ordinal, r.role_id) for ordinal, _, r in collect_dispatches(program.entry)}
+  directed = program.projections[0].table_version != 3
+  dispatches: dict[int, tuple[int, int]] = {}
+  for ordinal, _, role in collect_dispatches(program.entry):
+    if role.context_id is None or role.context_id in dispatches:
+      raise CosimInputError("CU execution requires a unique pin per dispatch")
+    dispatches[role.context_id] = (ordinal, role.role_id)
   if programs is None:
     if program.slots_by_context is not None:
       raise CosimInputError("a composite schedule requires per-Context program identities")
-    selected = dict.fromkeys(cases, program)
+    selected = dict.fromkeys(dispatches, program)
   else:
-    if programs.keys() != cases.keys() or program.slots_by_context != {
+    if programs.keys() != dispatches.keys() or program.slots_by_context != {
       c: p.slot for c, p in programs.items()
     }:
       raise CosimInputError("per-Context program identities disagree with scheduled slots")
@@ -238,7 +254,7 @@ def _run(
   slot_counts = {p.slot: 0 for p in selected.values()}
   for p in selected.values():
     slot_counts[p.slot] += 1
-  port = _Port(program, library, directory, inject)
+  port = _Port(program, library, directory, inject, receipt_sha256=receipt_sha256)
   store = ByteStore()
   try:
     first = int(port.abi.status().posedge_count) + 1
@@ -260,17 +276,22 @@ def _run(
     group, prepared, cycle = program.launch(port, store, inputs, budget)
     admissions: dict[tuple[int, int], dict] = {}
     reservations: list[dict] = []
+    compensating: dict[int, AdmissionTicket] = {}
     storage: list[dict] = []
     pins: list[dict] = []
     used: set[str] = set()
 
     def observe(_cycle, machine):
       for ticket in machine.admission.tickets.values():
+        if not directed and ticket.state is AdmissionState.COMPENSATE and ticket.cu_budget is not None:
+          # A stale HOLD can consume a real W1 charge without ever becoming an admission.
+          # Retain that ticket through its keyed rollback ACK, not just the retry count.
+          compensating[ticket.txn_id] = ticket
         key = (ticket.ctx_slot, ticket.ctx_generation)
         if ticket.accepted and key not in admissions and ticket.arena_alloc_gen is not None:
           record = admission_record(ticket)
           if (
-            ticket.ctx_slot not in cases
+            ticket.ctx_slot not in dispatches
             or dispatches[ticket.ctx_slot] != (ticket.key.dispatch_ordinal, ticket.route.binding.role_id)
             or any(ctx == ticket.ctx_slot for ctx, _ in admissions)
           ):
@@ -281,16 +302,18 @@ def _run(
           setup = setups[ticket.ctx_slot]
           pairs = bound.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
           check_reservation(live, record["owner"], setup, program.target, pairs, ticket.txn_id)
-          if len(admissions) == len(cases):
+          if directed and len(admissions) == len(dispatches):
             holders = [row["owner"] for row in live["holders"]]
-            if len(holders) != len(cases) or any(r["owner"] not in holders for r in admissions.values()):
+            if len(holders) != len(dispatches) or any(
+              r["owner"] not in holders for r in admissions.values()
+            ):
               fail("pinned Tasks never held their W1 capacity simultaneously")
           if multi:
             storage.extend(private_storage(ticket, used))
             # A shared pending install and a later warm hit are both legal, but
             # each accepted ticket must own a distinct reference to this image.
             view = machine.program_table.view(prepared.images[bound.slot], ticket.tile_id)
-            admitted = sum(selected[ctx].slot == bound.slot for ctx, _ in admissions)
+            admitted = sum(h["package_hash"] == setup.package_hash.hex() for h in live["holders"])
             if (
               view is None
               or not ticket.program_ref_owned
@@ -340,7 +363,7 @@ def _run(
       raise CaptureError("INCOMPLETE", str(window.incomplete["verdict"]))
     faults = _fault_records(group)
     residual = _residual_pending(group, {0: port})
-    if port.observer_errors or residual or len(admissions) != len(cases):
+    if port.observer_errors or residual or len(admissions) != len(dispatches):
       raise CaptureError("INCOMPLETE", f"admission or closure: {port.observer_errors} {residual}")
     final = group.admission.cu_budget_snapshot(port.tile_id)
     if (
@@ -349,9 +372,19 @@ def _run(
       or final["used_pairs"]
       or final["used_terminals"]
       or final["reserves"] != final["releases"]
-      or final["reserves"] != len(reservations)
+      or final["reserves"] != len(reservations) + len(compensating)
     ):
       fail("W1 capacity reservation or release imbalance")
+    rolled_back = []
+    for ticket in compensating.values():
+      if ticket.state is not AdmissionState.COMPENSATED or ticket.cu_budget is not None or ticket.accepted:
+        fail("pre-FINAL W1 charge never returned")
+      rolled_back.append({
+        "txn_id": ticket.txn_id,
+        "ctx_slot": ticket.ctx_slot,
+        "task_key": ticket.key.to_wire_fields(),
+        "resolved": ticket.resolved,
+      })
     if programs is not None:
       _check_program_retirements(window.retirements, admissions, programs)
     flags = []
@@ -360,18 +393,11 @@ def _run(
       b = program.bindings[name]
       if store.read_hbm(b.base_iova, b.size_bytes) != expected:
         fail("input canary changed")
-    if port.terminal is not None:
-      # A partial program is not a successful numerical execution. Check
-      # the actual output canaries even if no MEMORY store was observed.
-      if port.read_vme_result() is not None:
-        fail("cancelled Task emitted a successful flag snapshot")
-      for binding in program.bindings.values():
-        if binding.permissions == "w" and any(
-          store._read_relaxed("hbm", binding.base_iova, binding.size_bytes)[1]
-        ):
-          fail("cancelled Task wrote output bytes")
-    elif reject:
-      if (
+    if port.terminal is not None or reject:
+      if port.terminal is not None:
+        if port.read_vme_result() is not None:
+          fail("cancelled Task emitted a successful flag snapshot")
+      elif (
         not group.sequencer.faulted
         or len(faults) != 1
         or faults[0]["code"] != "INVALID_DESCRIPTOR"
@@ -379,11 +405,11 @@ def _run(
         or port.read_vme_result() is not None
       ):
         fail(f"expected pre-accept descriptor rejection, got {faults}, requests={len(port.requests)}")
-      (oracle,) = cases.values()
-      for name in oracle.outputs:
-        binding = program.release.bindings[name]
-        if any(store._read_relaxed("hbm", binding.base_iova, binding.size_bytes)[1]):
-          fail("rejected transfer wrote output bytes")
+      # A blocked or cancelled transfer cannot initialize any writable byte.
+      for views in writable.values():
+        for binding in views.values():
+          if any(store._read_relaxed("hbm", binding.base_iova, binding.size_bytes)[1]):
+            fail("rejected or cancelled transfer wrote output bytes")
     else:
       if faults or group.sequencer.faulted:
         fail(f"unexpected DUT fault: {faults}")
@@ -391,30 +417,20 @@ def _run(
         image = program.image
         base = image.view["image"]["link_layout"]["text_base"]
         stats, errors = check_retirements(window.retirements, admissions, image.text, base)
-        if errors or stats.keys() != cases.keys():
+        if errors or stats.keys() != dispatches.keys():
           fail(f"missing or invalid sealed retirement: {errors}")
       results = []
       while (result := port.read_vme_result()) is not None:
         results.append(result)
       flags = task_flags(results, admissions, setups)
-      if multi:
+      if multi or not directed:
         check_task_events(port.task_events, admissions)
-      for snapshot in flags:
-        ctx = snapshot["ctx_slot"]
-        oracle = cases[ctx]
-        actual_flags = (snapshot["vme"], snapshot["rvv"])
-        for name, expected in oracle.outputs.items():
-          b = program.bindings[global_name(ctx, name) if multi else name]
-          label = f"ctx{ctx}_{name}" if multi else name
+      for views in writable.values():
+        for label, b in views.items():
           try:
             outputs[label] = store.read_hbm(b.base_iova, b.size_bytes)
           except MemoryInvariantError as exc:
             fail(f"{label}: missing final HBM bytes: {exc}")
-          errors = grade_output(
-            expected, outputs[label], (oracle.vme_flags, oracle.rvv_flags), actual_flags
-          )
-          if errors:
-            fail(f"{label}: {errors[:3]}")
     port.check_delay()
     save_window(
       directory,
@@ -426,8 +442,11 @@ def _run(
       flags=flags,
       outputs=outputs,
     )
+    capacity = {"admitted": reservations, "closed": final}
+    if not directed:
+      capacity["rolled_back"] = rolled_back
     report = {
-      "capacity": {"admitted": reservations, "closed": final},
+      "capacity": capacity,
       "requests": port.requests,
       "delays": port.delays,
       "withheld": port.withheld,
@@ -441,13 +460,14 @@ def _run(
       report.update(port.terminal.services(group, port, window))
     if stream or port.terminal is not None or instances == 4 or programs is not None:
       report["retirement_identity_sha256"] = retirement_identity(window.retirements)
+    if multi or not directed:
+      report["task_events"] = port.task_events
     if multi:
       released = group.admission.stats["program_references_released"]
       residents = (group.program_table.view(prepared.images[slot], port.tile_id) for slot in slot_counts)
-      if released != len(cases) or any(view is not None and view.refs for view in residents):
+      if released != len(dispatches) or any(view is not None and view.refs for view in residents):
         fail("unbalanced PROGRAM references")
       report.update(
-        task_events=port.task_events,
         private_l2=storage,
         program={"admitted": pins, "releases": released},
       )
@@ -455,6 +475,42 @@ def _run(
     return report
   finally:
     port.close()
+
+
+def _capture_error(out: Path, exc: CaptureError) -> int:
+  if exc.verdict == "input_error":
+    raise CosimInputError(str(exc)) from exc
+  incomplete = exc.verdict == "INCOMPLETE"
+  _write_json(
+    out / ("incomplete.json" if incomplete else "report.json"),
+    {"verdict": exc.verdict, "reason": str(exc)},
+  )
+  print(exc, file=sys.stderr)
+  return EXIT_INCOMPLETE if incomplete else EXIT_FAIL
+
+
+def run_inputs(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
+  launch = prepare_inputs(doc, scenario, config, library, mask)
+  try:
+    for mode in ("normal", "passive"):
+      _run(
+        launch.program,
+        launch.library,
+        launch.identity,
+        launch.inputs,
+        launch.budget,
+        {},
+        False,
+        out / mode,
+        out / "normal" if mode == "passive" else None,
+        receipt_sha256=launch.receipt_sha256,
+      )
+    result = regrade_inputs(launch, out)
+  except CaptureError as exc:
+    return _capture_error(out, exc)
+  _write_json(out / "report.json", result)
+  # rc=0 and the run_end seal are reserved for externally graded PASS.
+  return EXIT_FAIL
 
 
 def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
@@ -482,9 +538,7 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
           _write_json(dest / "report.json", results[key])
           continue
         identity = schedule.identity(mode, launch, inject)
-        args = (
-          program, lib, cases, identity, launch.inputs, doc["max_cycles"], inject, stream
-        )
+        args = (program, lib, identity, launch.inputs, doc["max_cycles"], inject, stream)
         baseline = _run(*args, dest / "normal", None)
         actual = _run(*args, dest / "passive", dest / "normal")
         if baseline != actual:
@@ -516,6 +570,8 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
               else inject or None,
             )
           else:
+            if inject.get("kind") not in REJECT_KINDS:
+              grade_results(dest, window, cases, multi=False)
             witnesses = grade_n1(rows, window, cases, kernel, actual, launch.progress, inject)
           del rows
         results[key] = {
@@ -541,15 +597,7 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
         results[key]["evidence_sha256"] = evidence_digests(dest)
         _write_json(dest / "report.json", results[key])
   except CaptureError as exc:
-    if exc.verdict == "input_error":
-      raise CosimInputError(str(exc)) from exc
-    incomplete = exc.verdict == "INCOMPLETE"
-    _write_json(
-      out / ("incomplete.json" if incomplete else "report.json"),
-      {"verdict": exc.verdict, "reason": str(exc)},
-    )
-    print(exc, file=sys.stderr)
-    return EXIT_INCOMPLETE if incomplete else EXIT_FAIL
+    return _capture_error(out, exc)
   _write_json(
     out / "manifest.json",
     {

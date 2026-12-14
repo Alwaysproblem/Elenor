@@ -137,7 +137,6 @@ def main() -> None:
       _run(
         launch.program,
         schedule.library,
-        launch.cases,
         launch.identity,
         launch.inputs,
         doc["max_cycles"],

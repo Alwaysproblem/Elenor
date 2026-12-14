@@ -1,4 +1,4 @@
-"""Read-only offline regrade for sealed cn_cu_onetile/v1 and W6 terminal runs.
+"""Read-only offline regrade for CU input-only captures, directed oneTile and W6 terminal runs.
 
 Never treats report.json as an oracle: recomputes witnesses, outputs, flags,
 retirements, admissions and control comparisons from the raw paired captures,
@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import yaml
@@ -30,9 +31,9 @@ from pipeline_validator.config import _StrictHwYamlLoader
 from pipeline_validator.cosim import abi
 from pipeline_validator.cosim.cu_capture import EVIDENCE, PASSIVE_ONLY, evidence_digests, file_sha256
 from pipeline_validator.cosim.cu_execution import CuProgram
-from pipeline_validator.cosim.cu_launch import CuLaunch, CuSchedule, stimuli, terminal_kwargs
+from pipeline_validator.cosim.cu_launch import CuLaunch, CuSchedule, InputLaunch, stimuli, terminal_kwargs
 from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD
-from pipeline_validator.cosim.cu_tasks import check_reservation, check_task_events
+from pipeline_validator.cosim.cu_tasks import check_reservation, check_task_events, output_bindings
 from pipeline_validator.cosim.cu_terminals import NATIVE_CASES, resolve_case, stimulus
 from pipeline_validator.cosim.native_vme import grade_output
 from pipeline_validator.cosim.native_vme_dual import check_retirements, collect_dispatches
@@ -295,6 +296,30 @@ def _compare_pool_control(base: dict, control: dict, name: str, inject: dict) ->
     fail(f"quad perturbation without a dedicated comparison: {name}")
 
 
+def check_retries(rolled_back: list[dict], accepted: dict[int, tuple[int, dict]]) -> None:
+  """A pre-FINAL charge must close before a fresh transaction for that same Task."""
+  seen = {txn for txn, _ in accepted.values()}
+  if len(seen) != len(accepted):
+    fail("reused W1 transaction")
+  for record in rolled_back:
+    txn = uint(record, "txn_id")
+    ctx = uint(record, "ctx_slot", 1)
+    stages = record["resolved"]
+    if (
+      not txn
+      or txn in seen
+      or ctx not in accepted
+      or txn >= accepted[ctx][0]
+      or not same_json(record["task_key"], accepted[ctx][1])
+      or set(stages) != {"TASK_PLAN", "TASK_COMMIT", "TICKET_ROLLBACK"}
+      or stages["TASK_PLAN"] != "ACCEPTED"
+      or stages["TASK_COMMIT"] not in ("STALE", "WAIT")
+      or stages["TICKET_ROLLBACK"] != "COMPENSATED"
+    ):
+      fail("unproved W1 rollback or crossed retry")
+    seen.add(txn)
+
+
 def check_admissions(
   program: CuProgram,
   pins: tuple[int, ...],
@@ -303,6 +328,7 @@ def check_admissions(
   *,
   multi: bool,
   programs: dict[int, CuProgram] | None = None,
+  require_overlap: bool = True,
 ) -> None:
   """Reconcile ordered dispatches with W1 capacity, private L2 backing and PROGRAM pins."""
   tasks = window["admissions"]
@@ -341,16 +367,17 @@ def check_admissions(
     ctx: p.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
     for ctx, p in selected.items()
   }
+  retries = [] if require_overlap else capacity["rolled_back"]
   if (
     len(live) != count
-    or len(live[-1]["holders"]) != count
-    or live[-1]["used_pairs"] != sum(pairs.values())
-    or len({h["txn_id"] for h in live[-1]["holders"]}) != count
+    or (require_overlap and len(live[-1]["holders"]) != count)
+    or (require_overlap and live[-1]["used_pairs"] != sum(pairs.values()))
+    or (require_overlap and len({h["txn_id"] for h in live[-1]["holders"]}) != count)
     or closed["holders"]
     or closed["used_pairs"]
     or closed["used_terminals"]
-    or closed["reserves"] != count
-    or closed["releases"] != count
+    or closed["reserves"] != count + len(retries)
+    or closed["releases"] != count + len(retries)
   ):
     fail("incomplete W1 capacity closure")
   refs: list[dict[str, Any]] | None = None
@@ -361,11 +388,13 @@ def check_admissions(
       fail("incomplete PROGRAM reference closure")
     if programs is not None and len({uint(ref, "ready_seq") for ref in refs}) != count:
       fail("distinct PROGRAM installs require independent READY messages")
+  accepted: dict[int, tuple[int, dict]] = {}
   for index, (task, snapshot) in enumerate(zip(tasks, live, strict=True)):
     owner = task["owner"]
     ctx = owner["ctx_slot"]
     setup = selected[ctx].setup
-    holders = [h for h in live[-1]["holders"] if h["owner"] == owner and h["state"] == "accepted"]
+    charged = live[-1] if require_overlap else snapshot
+    holders = [h for h in charged["holders"] if h["owner"] == owner and h["state"] == "accepted"]
     if len(holders) != 1:
       fail("wrong admitted owner in W1 capacity snapshot")
     if refs is not None:
@@ -379,11 +408,14 @@ def check_admissions(
       ):
         fail("wrong admitted owner or PROGRAM pin")
     txn = holders[0]["txn_id"]
+    accepted[ctx] = txn, owner["task_key"]
     check_reservation(snapshot, owner, setup, program.target, pairs[ctx], txn)
     if programs is not None and snapshot is not live[-1]:
       # The first Task's acceptance alone cannot prove its original charge
       # was still held when the other, differently-sized Task was admitted.
       check_reservation(live[-1], owner, setup, program.target, pairs[ctx], txn)
+  if not require_overlap:
+    check_retries(retries, accepted)
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
@@ -674,28 +706,124 @@ def _check_n1_outputs_and_retirements(
   stats, errors = check_retirements(retirements, admissions, image.text, text_base)
   if errors or stats.keys() != launch.cases.keys():
     fail(f"{dest}: missing or invalid sealed retirement: {errors}")
-  ((_ctx, oracle),) = launch.cases.items()
-  flags = window["flags"]
-  owner = window["admissions"][0]["owner"]
-  if (
-    len(flags) != 1
-    or flags[0]["ctx_slot"] != owner["ctx_slot"]
-    or flags[0]["ctx_generation"] != owner["ctx_generation"]
-  ):
-    fail(f"{dest}: flag snapshot differs from admitted owner")
-  actual_flags = (flags[0]["vme"], flags[0]["rvv"])
-  if set(window["outputs"]) != set(oracle.outputs):
+  grade_results(dest, window, launch.cases, multi=False)
+
+
+@dataclass(frozen=True)
+class CuExpected:
+  """Independent answer for one Context, with names local to its sealed role."""
+
+  outputs: dict[str, bytes]
+  vme_flags: int
+  rvv_flags: int
+
+
+def _owner_flags(window: dict) -> dict[int, tuple[int, int]]:
+  owners = {
+    (uint(row["owner"], "ctx_slot", 1), uint(row["owner"], "ctx_generation", 16))
+    for row in window["admissions"]
+  }
+  result: dict[int, tuple[int, int]] = {}
+  for row in window["flags"]:
+    ctx = uint(row, "ctx_slot", 1)
+    if ctx in result or (ctx, uint(row, "ctx_generation", 16)) not in owners:
+      fail("flag snapshot differs from admitted owner")
+    result[ctx] = uint(row, "vme", 5), uint(row, "rvv", 5)
+  if len(result) != len(window["admissions"]):
+    raise CaptureError("INCOMPLETE", "missing terminal flags")
+  return result
+
+
+def grade_results(dest: Path, window: dict, cases: dict[int, Any], *, multi: bool) -> None:
+  """Compare after both handles are closed. Equal flag values never identify a producer."""
+  flags = _owner_flags(window)
+  if flags.keys() != cases.keys() or any(type(ctx) is not int for ctx in cases):
+    fail("oracle Contexts differ from admitted owners")
+  expected = {
+    (f"ctx{ctx}_{key}" if multi else key): (ctx, data)
+    for ctx, case in cases.items()
+    for key, data in case.outputs.items()
+  }
+  if not expected or expected.keys() != window["outputs"].keys():
     fail(f"{dest}: output bindings differ from independent oracle")
-  for out_name, expected_bytes in oracle.outputs.items():
-    out_path = dest / "passive" / f"{out_name}.bin"
-    if not out_path.is_file():
-      raise CaptureError("INCOMPLETE", f"missing output bytes: {out_path}")
-    actual_bytes = out_path.read_bytes()
-    out_errors = grade_output(
-      expected_bytes, actual_bytes, (oracle.vme_flags, oracle.rvv_flags), actual_flags
-    )
-    if out_errors:
-      fail(f"{dest}: {out_name}: {out_errors[:3]}")
+  for name, (ctx, data) in expected.items():
+    path = dest / "passive" / f"{name}.bin"
+    if not path.is_file():
+      raise CaptureError("INCOMPLETE", f"missing output bytes: {path}")
+    want = cases[ctx].vme_flags, cases[ctx].rvv_flags
+    if not isinstance(data, bytes) or any(type(f) is not int or not 0 <= f < 32 for f in want):
+      raise CaptureError("input_error", "invalid independent oracle answer")
+    errors = grade_output(data, path.read_bytes(), want, flags[ctx])
+    if errors:
+      fail(f"{dest}: {name}: {errors[:3]}")
+
+
+def regrade_inputs(
+  launch: InputLaunch,
+  dest: Path,
+  *,
+  oracle: Callable[[Mapping[str, bytes]], dict[int, CuExpected]] | None = None,
+) -> dict:
+  """Reopen a raw pair without running the DUT or trusting any published verdict.
+
+  The caller supplies the independent calculation, never a path from the scenario.
+  This checks functional results only; a raw pair is not a W7 measurement.
+  """
+  normal, passive = dest / "normal", dest / "passive"
+  program = launch.program
+  instances = program.target["capabilities"]["physical_instance_count"]
+  multi = instances > 1
+  expected_inputs = {name: hashlib.sha256(data).hexdigest() for name, data in launch.inputs.items()}
+  if expected_inputs != launch.identity["inputs_sha256"]:
+    raise CaptureError("input_error", "input bytes changed since launch resolution")
+  for run in (normal, passive):
+    if not same_json(_extract_identity(run / "manifest.json"), launch.identity):
+      raise CaptureError("input_error", f"{run}: wrong release, schedule, build or input identity")
+  window = read_pair(normal, passive, instances=instances)[1]
+  services = _read_json_object(normal / "services.json")
+  if not same_json(services, _read_json_object(passive / "services.json")):
+    fail("passive observation changed the service transcript")
+  writable = output_bindings(program)
+  pins = tuple(writable)
+  retired = _read_retirements(passive / "retirements.jsonl")
+  try:
+    if services["residual_pending"] or services["unclosed"]:
+      raise CaptureError("INCOMPLETE", "unsettled CU services")
+    if services["faults"] or services["cycles"] != window["group_end_cycle"]:
+      fail("fault or inconsistent completion window")
+    check_admissions(program, pins, window, services, multi=multi, require_overlap=False)
+    owners = {(a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]}
+    check_task_events(services["task_events"], owners)
+    stats, errors = check_retirements(retired, owners, program.image.text, program.setup.text_base)
+    if (
+      errors
+      or stats.keys() != writable.keys()
+      or len(retired) != services["retirements"]
+      or len(retired) != window["status"]["0"]["retire_records"]
+    ):
+      fail("retirements differ from admitted program or completion counts")
+    sizes = {name: b.size_bytes for views in writable.values() for name, b in views.items()}
+    if sizes.keys() != window["outputs"].keys() or any(
+      (passive / f"{name}.bin").stat().st_size != size for name, size in sizes.items()
+    ):
+      fail("output names or extents differ from writable bindings")
+    if oracle is None:
+      _owner_flags(window)
+  except (KeyError, IndexError, OSError, TypeError, AttributeError) as exc:
+    raise CaptureError("INCOMPLETE", f"missing or malformed CU evidence: {exc}") from exc
+  if oracle is not None:
+    grade_results(dest, window, oracle(MappingProxyType(launch.inputs)), multi=multi)
+  grade = "NOT_EVALUATED" if oracle is None else "PASS"
+  return {
+    "verdict": grade,
+    "execution": "DONE",
+    "numerics": grade,
+    "performance": "NOT_EVALUATED",
+    "outputs": window["outputs"],
+    "flags": window["flags"],
+    "retirements": len(retired),
+    "cycles": services["cycles"],
+  }
 
 
 def _check_published_case(

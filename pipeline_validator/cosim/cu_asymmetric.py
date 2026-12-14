@@ -365,7 +365,6 @@ def run_plan(doc: dict, scenario: Path, config: Path, library: Path | None, mask
       args = (
         launch.program,
         schedule.library,
-        launch.cases,
         launch.identity,
         launch.inputs,
         doc["max_cycles"],

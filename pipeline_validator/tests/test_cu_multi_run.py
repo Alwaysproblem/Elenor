@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import subprocess
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
 from hardware.coral_nexus.verification.checkers.cu_regrade import (
+  CuExpected,
   check_pipeline_replay,
+  check_retries,
   compare_quad,
+  grade_results,
   quad_hold,
   retirement_identity,
 )
@@ -18,10 +25,22 @@ from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, NativeRetirement, VmeTaskResult
 from pipeline_validator.cosim.cu_abi import CuSetupIdentity
+from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.cu_launch import stimuli
-from pipeline_validator.cosim.cu_plan import QUAD_DRAIN_HOLD, check_bindings, resolve_plan
+from pipeline_validator.cosim.cu_plan import (
+  QUAD_DRAIN_HOLD,
+  check_bindings,
+  resolve_inputs_plan,
+  resolve_plan,
+)
 from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
-from pipeline_validator.cosim.cu_tasks import _scheduled_chains, check_task_events, task_flags
+from pipeline_validator.cosim.cu_tasks import (
+  _scheduled_chains,
+  check_task_events,
+  output_bindings,
+  task_flags,
+  validate_inputs,
+)
 from pipeline_validator.cosim.native_vme_dual import collect_dispatches, verify_case_roles
 from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.cosim.tile_port import TaskKey
@@ -422,3 +441,171 @@ def test_wrong_per_task_charge_is_not_hidden_by_the_right_tile_total():
     with pytest.raises(CaptureError, match="W1 capacity charge"):
       check_reservation(live, owner, setup, target, 1, 1)
     holders[0][field] = holders[1][field] = original
+
+
+@pytest.fixture(scope="module")
+def input_programs(tmp_path_factory):
+  """Build genuine v3 releases; none of these launches looks up a registered oracle."""
+  root = tmp_path_factory.mktemp("input-releases")
+  programs = {}
+  for name, n, pins in (
+    ("cu_affine_bias_v3", 1, (1,)),
+    ("cu_pair_task_v3", 3, (1,)),
+    ("cu_dual_full_v3", 3, (1, 0)),
+  ):
+    config = H / f"configs/cu_c2_n{n}.yaml"
+    target = yaml.safe_load(config.read_bytes())
+    binding = H / f"kernels/bindings/{name}.yaml"
+    if name == "cu_pair_task_v3":
+      # Select a different build target before linking. Never patch the sealed release.
+      authored = yaml.safe_load(binding.read_bytes())
+      binding = root / f"{name}.yaml"
+      binding.write_text(yaml.safe_dump(authored | {"target": target["name"]}))
+    dest = root / name
+    subprocess.run(
+      [H / "scripts/cn.sh", "package", "--binding", binding, "--config", config, "--out", dest], check=True
+    )
+    programs[name] = (
+      compile_cu(dest, "A", config, target, 1 << 40, ctx=1)
+      if n == 1
+      else compile_cu(dest, "B", config, target, 1 << 40, pins=pins)
+    )
+  return programs
+
+
+@pytest.mark.parametrize(
+  ("name", "pairs", "lengths", "labels"),
+  [
+    ("cu_affine_bias_v3", 0, {"X": 32}, {1: {"Y": 32}}),
+    ("cu_pair_task_v3", 1, {"ctx1_A": 1024, "ctx1_B": 1024}, {1: {"ctx1_Y": 512}}),
+    (
+      "cu_dual_full_v3",
+      2,
+      {"A": 2048, "B": 2048, "ctx1_A": 2048, "ctx1_B": 2048},
+      {1: {"ctx1_Y": 1024}, 0: {"ctx0_Y": 1024}},
+    ),
+  ],
+)
+def test_user_schedule_derives_only_its_own_writable_views(input_programs, name, pairs, lengths, labels):
+  program = input_programs[name]
+  assert all(p.task_pairs == pairs for p in program.projections)
+  validate_inputs(program, {key: bytes(size) for key, size in lengths.items()})
+  writable = output_bindings(program)
+  assert tuple(writable) == tuple(labels)
+  for ctx, views in writable.items():
+    assert {label: b.size_bytes for label, b in views.items()} == labels[ctx]
+    assert all(b.permissions == "w" for b in views.values())
+  if len(labels) == 2:
+    assert writable[1]["ctx1_Y"].base_iova != writable[0]["ctx0_Y"].base_iova
+
+
+@pytest.mark.parametrize("bad", ["short", "long", "missing", "wrong_owner", "seed_output", "mutable"])
+def test_input_only_never_relocates_or_seeds_an_output(input_programs, bad: str) -> None:
+  program = input_programs["cu_pair_task_v3"]
+  data: dict[str, Any] = {"ctx1_A": bytes(1024), "ctx1_B": bytes(1024)}
+  if bad in ("short", "long"):
+    data["ctx1_A"] = bytes(1023 if bad == "short" else 1025)
+  elif bad == "missing":
+    del data["ctx1_B"]
+  elif bad == "wrong_owner":
+    data["A"] = data.pop("ctx1_A")
+  elif bad == "mutable":
+    data["ctx1_A"] = bytearray(1024)
+  else:
+    data["ctx1_Y"] = bytes(512)
+  with pytest.raises(CosimInputError):
+    validate_inputs(program, data)
+
+
+def test_raw_binding_cannot_gain_permission_or_overlap_a_write(input_programs):
+  program = input_programs["cu_affine_bias_v3"]
+  x, y = program.bindings["X"], program.bindings["Y"]
+  for wrong in (
+    {"X": replace(x, permissions="w")},
+    {"Y": replace(y, permissions="r")},
+    {"Y": replace(y, base_iova=x.base_iova)},
+    {"X": replace(x, size_bytes=31)},
+  ):
+    with pytest.raises(CosimInputError):
+      validate_inputs(replace(program, scheduled_bindings=program.bindings | wrong), {"X": bytes(32)})
+
+
+def test_equal_flags_cannot_hide_swapped_results_or_a_stale_snapshot(tmp_path: Path):
+  # The output has two distinct logical chain intervals per Task. A valid hash of
+  # the *observed* file cannot establish the intended order of the two results.
+  dest = tmp_path / "passive"
+  dest.mkdir()
+  blocks = [bytes([k]) * 512 for k in range(4)]
+  cases = {c: CuExpected({"Y": blocks[2 * c] + blocks[2 * c + 1]}, 0, 0) for c in (0, 1)}
+  flags = [{"ctx_slot": c, "ctx_generation": 5, "vme": 0, "rvv": 0} for c in (1, 0)]
+  outputs: dict[str, str] = {}
+  window = {"admissions": list(_admissions().values()), "flags": flags, "outputs": outputs}
+
+  def observed(c, data):
+    label = f"ctx{c}_Y"
+    (dest / f"{label}.bin").write_bytes(data)
+    outputs[label] = hashlib.sha256(data).hexdigest()
+
+  for ctx, case in cases.items():
+    observed(ctx, case.outputs["Y"])
+  grade_results(tmp_path, window, cases, multi=True)
+  for wrong in (blocks[1] + blocks[0], cases[1].outputs["Y"]):
+    observed(0, wrong)
+    with pytest.raises(CaptureError, match="FAIL: .*ctx0_Y"):
+      grade_results(tmp_path, window, cases, multi=True)
+  observed(0, cases[0].outputs["Y"])
+  for key, value in (("vme", 1), ("rvv", 1), ("ctx_generation", 4), ("ctx_slot", 0)):
+    with pytest.raises(CaptureError, match="FAIL"):
+      grade_results(tmp_path, window | {"flags": [flags[0] | {key: value}, flags[1]]}, cases, multi=True)
+
+
+@pytest.mark.parametrize(
+  "change",
+  [
+    {"pins": [True]},
+    {"pins": [0, 0]},
+    {"program_epoch": 1 << 64},
+    {"slot": 0},
+    {"target": "cu_c2_n3_rvv"},
+    {"package_root": "out/../foreign"},
+    {"receipt_sha256": None},
+    {"oracle_scenario": "answers.yaml"},
+    {"expected": {"Y": "00"}},
+    {"physical_instance": 1},
+    {"inputs": {"X": {"path": "input.bin", "sha256": "1" * 64, "permission": "w"}}},
+  ],
+)
+def test_raw_plan_rejects_noncanonical_or_authority_bearing_fields(change):
+  doc = {
+    "schema": "cn_cu_inputs/v1",
+    "target": "cu_c2_n3",
+    "package_root": "out/release",
+    "slot": "B",
+    "pins": [1, 0],
+    "program_epoch": 1 << 40,
+    "receipt_sha256": "a" * 64,
+    "max_cycles": 8000,
+    "inputs": {"X": {"path": "input.bin", "sha256": "1" * 64}},
+  }
+  assert resolve_inputs_plan(doc)[1] == (1, 0)
+  with pytest.raises(CosimInputError):
+    resolve_inputs_plan(doc | change)
+
+
+def test_compensated_hold_requires_a_fresh_transaction_for_the_same_task():
+  accepted = {1: (1, _key(1).to_wire_fields()), 0: (3, _key(0).to_wire_fields())}
+  stages = {"TASK_PLAN": "ACCEPTED", "TASK_COMMIT": "STALE", "TICKET_ROLLBACK": "COMPENSATED"}
+  stale = {"ctx_slot": 0, "txn_id": 2, "task_key": accepted[0][1], "resolved": stages}
+  check_retries([stale], accepted)
+  for wrong in (
+    {"txn_id": 1},
+    {"txn_id": 3},
+    {"txn_id": 4},
+    {"task_key": accepted[1][1]},
+    {"resolved": stages | {"TICKET_ROLLBACK": "STALE"}},
+    {"resolved": stages | {"TASK_COMMIT_FINAL": "ACCEPTED"}},
+  ):
+    with pytest.raises(CaptureError, match="W1 rollback"):
+      check_retries([stale | wrong], accepted)
+  with pytest.raises(CaptureError, match="W1 rollback"):
+    check_retries([stale, stale], accepted)

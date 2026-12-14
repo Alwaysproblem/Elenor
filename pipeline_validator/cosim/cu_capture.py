@@ -70,7 +70,7 @@ def capture_inputs(
   epoch: int,
   inputs: dict[str, bytes],
   scenario: dict[str, Any],
-  oracle: Path,
+  oracle: Path | None,
 ) -> dict[str, Any]:
   """The backend already authenticates the library, materialization and hardware readback."""
   build = library.parent / "build_meta.json"
@@ -89,7 +89,7 @@ def capture_inputs(
     "program_epoch": epoch,
     "scenario": scenario,
     "inputs_sha256": {key: hashlib.sha256(data).hexdigest() for key, data in inputs.items()},
-    "oracle_sha256": file_sha256(oracle),
+    "oracle_sha256": None if oracle is None else file_sha256(oracle),
     "numeric_profile_sha256": file_sha256(CONTRACT.parents[2] / "protocol/w3_numeric_profile_v1.yaml"),
     "residency": "cold",
     "threshold_registration_sha256": None,

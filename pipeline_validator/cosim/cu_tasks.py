@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 
+from ..execution_ir import GlobalBinding
+from ..package import PackageError
+from ..package.cu_frame import cu_dma_bindings
 from ..package.cu_operand import operand_stream
 from ..package.cu_policy_contract import QUAD_TARGET
 from .abi import VmeTaskResult
 from .admission import AdmissionTicket
 from .cu_abi import CuSetupIdentity
-from .cu_execution import CuProgram
 from .cu_schedule import global_name
+from .native_vme_dual import collect_dispatches
 from .run import CosimInputError
 from .tile_port import TaskKey
 
+if TYPE_CHECKING:
+  from .cu_execution import CuProgram
+
 
 def _scheduled_chains(policy: dict, target: dict, contexts: set[int]) -> int:
-  """A phase reserves instances, not the number of chains over its lifetime."""
+  """Directed experiments only: require the particular phase or pipeline being tested."""
   phases = [a["instances"] for a in policy["actions"] if a["kind"] == "phase"]
   if not operand_stream(policy):
     demand = target["capabilities"]["task_limit"]
@@ -42,6 +49,73 @@ def _scheduled_chains(policy: dict, target: dict, contexts: set[int]) -> int:
   ):
     raise CosimInputError("expected one N3 slot with three alternating AM and operand groups")
   return len(chains)
+
+
+def _binding_views(
+  program: CuProgram, *, pinned: bool
+) -> tuple[dict[str, int], dict[int, dict[str, GlobalBinding]]]:
+  """Reconcile each relocated DMA endpoint with the selected slot's sealed local name."""
+  try:
+    transfers = cu_dma_bindings(program.entry)
+  except PackageError as exc:
+    raise CosimInputError(str(exc)) from exc
+  bindings = program.bindings
+  scheduled = program.scheduled_bindings is not None
+  reads: dict[str, int] = {}
+  writes: dict[int, dict[str, GlobalBinding]] = {}
+  seen: set[str] = set()
+  for _, _, role in collect_dispatches(program.entry):
+    ctx = role.context_id
+    if ctx is None:
+      if pinned or scheduled:
+        raise CosimInputError("missing CU Context pin")
+      # A single unpinned control has no relocation and no per-Context output label.
+      ctx = 0
+    if ctx in writes:
+      raise CosimInputError("duplicate CU Context pin")
+    writes[ctx] = {}
+    image = program.release.packages[program.slot_for(role)]
+    policy = image.view["binding_manifest"]["kernels"][0]["setup_policy"]
+    for actual, spec in zip(role.actuals, policy["bindings"], strict=True):
+      local, size, access = spec["name"], spec["byte_length"], spec["access"]
+      name = global_name(ctx, local) if scheduled else local
+      binding = bindings.get(name)
+      if (
+        name in seen
+        or transfers.pop(actual, None) != (name, size, access)
+        or binding is None
+        or binding.name != name
+        or binding.permissions != access
+        or binding.size_bytes != size
+      ):
+        raise CosimInputError(f"launch binding differs from sealed view: {name}")
+      seen.add(name)
+      if access == "r":
+        reads[name] = size
+      else:
+        label = f"ctx{ctx}_{local}" if scheduled else local
+        writes[ctx][label] = binding
+  if transfers or bindings.keys() != seen:
+    raise CosimInputError("CU launch bindings do not match scheduled roles")
+  ordered = sorted(bindings.values(), key=lambda b: b.base_iova)
+  if any(a.base_iova + a.size_bytes > b.base_iova for a, b in pairwise(ordered)):
+    raise CosimInputError("overlapping CU global bindings")
+  return reads, writes
+
+
+def output_bindings(program: CuProgram) -> dict[int, dict[str, GlobalBinding]]:
+  """File label to actual writable binding, grouped in pinned dispatch order."""
+  return _binding_views(program, pinned=True)[1]
+
+
+def validate_inputs(program: CuProgram, inputs: dict[str, bytes]) -> None:
+  """No missing bytes, mutable buffers, output initialization or extra role permissions."""
+  reads, _ = _binding_views(program, pinned=False)
+  if inputs.keys() != reads.keys():
+    raise CosimInputError("inputs must cover exactly the read-only CU bindings")
+  for name, data in inputs.items():
+    if type(data) is not bytes or len(data) != reads[name]:
+      raise CosimInputError(f"expected {reads[name]} immutable input bytes for {name}")
 
 
 def binding_inputs(program: CuProgram, cases: dict[int, Any], kernel: dict) -> dict[str, bytes]:

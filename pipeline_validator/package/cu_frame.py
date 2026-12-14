@@ -196,6 +196,28 @@ def derive_cu_frame(role: ExecTileRoleBinding) -> dict:
   return {"reserved_bytes": layout.reserved_bytes, "regions": rows}
 
 
+def cu_dma_bindings(task: ExecTileGroupTask) -> dict[str, tuple[str, int, str]]:
+  """Full external views, keyed by actual L2 slot, before or after Context relocation."""
+  global_map = {}
+  for action in task.actions:
+    if action.op in (ExecGroupActionOp.DMA_PREFETCH, ExecGroupActionOp.DMA_STORE):
+      transfer = action.args[1]
+      inbound = action.op == ExecGroupActionOp.DMA_PREFETCH
+      glob, local = (transfer.src, transfer.dst) if inbound else (transfer.dst, transfer.src)
+      if (
+        glob.space != "global"
+        or local.space != "l2"
+        or not glob.base.startswith("global:")
+        or local.base in global_map
+        or any(glob.offsets)
+        or any(local.offsets)
+        or any(v != 1 for v in (*glob.strides, *local.strides))
+      ):
+        raise PackageError("CU_MOVE_UNBOUND", "$.control_plane", "unsupported external transfer")
+      global_map[local.base] = (glob.base[7:], transfer.bytes, "r" if inbound else "w")
+  return global_map
+
+
 def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
   from .seal import check_vme_launch
 
@@ -223,23 +245,7 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
   )  # validated direct views, not a VME policy
   desc = launch_descriptors(role)
   by_handle = {d["handle"]: d for d in desc}
-  global_map = {}
-  for action in task.actions:
-    if action.op in (ExecGroupActionOp.DMA_PREFETCH, ExecGroupActionOp.DMA_STORE):
-      transfer = action.args[1]
-      inbound = action.op == ExecGroupActionOp.DMA_PREFETCH
-      glob, local = (transfer.src, transfer.dst) if inbound else (transfer.dst, transfer.src)
-      if (
-        glob.space != "global"
-        or local.space != "l2"
-        or not glob.base.startswith("global:")
-        or local.base in global_map
-        or any(glob.offsets)
-        or any(local.offsets)
-        or any(v != 1 for v in (*glob.strides, *local.strides))
-      ):
-        raise PackageError("CU_MOVE_UNBOUND", "$.control_plane", "unsupported external transfer")
-      global_map[local.base] = (glob.base[7:], transfer.bytes, "r" if inbound else "w")
+  global_map = cu_dma_bindings(task)
   views = [*entry["ins"], *entry["outs"]]
   expected = []
   for v in views:

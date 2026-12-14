@@ -5,7 +5,7 @@
 #
 # Exit codes follow the run verdict contract, not the handler's own convenience:
 #   0 PASS            controlled completion with exact golden comparison
-#   1 FAIL/FAULT      controlled completion whose verdict is not PASS
+#   1 non-PASS        controlled FAIL/FAULT or cn_cu_inputs/v1 capture without an oracle
 #   2 INCOMPLETE      crash/timeout/closure violation (incomplete.json is the only verdict file)
 #   3 validation error (missing prerequisites or invalid inputs) or uncaught exception
 # Usage errors inside this handler (missing/unknown arguments) exit 2 before the harness starts.

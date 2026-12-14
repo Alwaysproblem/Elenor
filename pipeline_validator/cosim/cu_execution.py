@@ -12,7 +12,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 from ..compiled_program import parse_compiled_program
 from ..compiler import compile_program
 from ..config import HardwareConfig, SimConfig
-from ..execution_ir import ExecTileGroupTask, GlobalBinding, launch_descriptors
+from ..execution_ir import ExecTileGroupTask, ExecTileRoleBinding, GlobalBinding, launch_descriptors
 from ..loader import load_program
 from ..memory.byte_store import ByteStore
 from ..package import PackageError
@@ -22,6 +22,7 @@ from ..workload_ir import parse_workload_ir
 from .cu_exec_projection import CuExecProjection, project_exec
 from .cu_plan import MODE_PINS, MULTI_MODES
 from .cu_schedule import build_schedule, private_bindings
+from .cu_tasks import validate_inputs
 from .native_vme_dual import collect_dispatches, verify_case_roles
 from .program_prepare import ProgramRelease, load_program_release, prepare_exec_program_release
 from .rtl_backend import RtlTileBackend
@@ -54,7 +55,15 @@ class CuProgram:
   def image(self):
     return self.release.packages[self.slot]
 
+  def slot_for(self, role: ExecTileRoleBinding) -> str:
+    if self.slots_by_context is None:
+      return self.slot
+    if role.context_id is None or role.context_id not in self.slots_by_context:
+      raise CosimInputError("missing pinned program identity for CU dispatch")
+    return self.slots_by_context[role.context_id]
+
   def launch(self, port: RtlTileBackend, store: ByteStore, inputs: dict[str, bytes], budget: int):
+    validate_inputs(self, inputs)
     group = TileGroup(
       self.hw,
       context_count=self.target["capabilities"]["context_count"],
@@ -74,19 +83,12 @@ class CuProgram:
     for role in self.entry.role_bindings.values():
       # Relocation changes the schedule's L2 names, never the sealed program identity.
       descriptors = self.descriptors if self.scheduled_bindings is None else tuple(launch_descriptors(role))
-      slot = self.slot
-      if self.slots_by_context is not None:
-        if role.context_id is None or role.context_id not in self.slots_by_context:
-          raise CosimInputError("missing pinned program identity for CU dispatch")
-        slot = self.slots_by_context[role.context_id]
+      slot = self.slot_for(role)
       group.admission.register_launch(
         self.entry.binding_id, role_id=role.role_id, identity=identities[slot], descriptors=descriptors
       )
     for name, data in inputs.items():
-      binding = self.bindings[name]
-      if binding.permissions != "r" or len(data) != binding.size_bytes:
-        raise CosimInputError(f"incorrect input permissions or extent for {name}")
-      store.seed_hbm(binding.base_iova, data)
+      store.seed_hbm(self.bindings[name].base_iova, data)
     store.validate_seed_coverage()
     group.load_task(self.entry, input_bindings=self.bindings)
     return group, prepared, cycle
@@ -123,28 +125,48 @@ def compile_cu(
   *,
   pins: tuple[int, ...] | None = None,
 ) -> CuProgram:
-  if pins is None:
-    if target["name"] != "cu_c2_n1":
-      raise CosimInputError("multi-instance CU execution requires explicit pins")
+  if type(slot) is not str or slot not in ("A", "B"):
+    raise CosimInputError(f"unsupported CU program slot: {slot!r}")
+  if type(epoch) is not int or not 0 <= epoch < (1 << 64):
+    raise CosimInputError("invalid CU program epoch")
+  target_name = target["name"]
+  context_count = target["capabilities"]["context_count"]
+  if target_name == "cu_c2_n1":
+    if pins is not None:
+      raise CosimInputError("unsupported CU target or pin combination")
+    if ctx is not None and (type(ctx) is not int or not 0 <= ctx < context_count):
+      raise CosimInputError("unsupported CU context")
   else:
-    plans = {MODE_PINS[mode] for mode in MULTI_MODES.get(target["name"], ())}
-    if target["name"] == QUAD_TARGET:
-      plans.add(MODE_PINS["dual"][::-1])
-    if ctx is not None or any(type(c) is not int for c in pins) or pins not in plans:
+    if pins is None:
+      raise CosimInputError("multi-instance CU execution requires explicit pins")
+    if (
+      ctx is not None
+      or not isinstance(pins, tuple)
+      or not pins
+      or any(type(c) is not int or not 0 <= c < context_count for c in pins)
+      or len(set(pins)) != len(pins)
+    ):
       raise CosimInputError("unsupported CU target or pin combination")
   try:
     release = load_program_release(root / "release.yaml", root, config_path=config)
     projections = tuple(
       project_exec(p, target=target, program_epoch=epoch) for p in release.packages.values()
     )
-  except PackageError as exc:
+  except (PackageError, ValueError) as exc:
     raise CosimInputError(str(exc)) from exc
   image = release.packages[slot]
+  (kernel,) = image.view["binding_manifest"]["kernels"]
+  if pins is not None and projections[0].table_version != 3:
+    # Keep the directed v2 schedule set frozen. v3 accepts any legal ordered pins.
+    plans = {MODE_PINS[mode] for mode in MULTI_MODES.get(target_name, ())}
+    if target_name == QUAD_TARGET:
+      plans.add(MODE_PINS["dual"][::-1])
+    if pins not in plans:
+      raise CosimInputError("unsupported CU target or pin combination")
   sealed = sealed_program(root, slot, release)
   source = sealed.source_ir
   scheduled = None
   if pins is not None:
-    kernel = image.view["binding_manifest"]["kernels"][0]
     source = build_schedule(source, sealed.entry, kernel, pins)
     text_end = max(
       release.scenario["slots"][s]["hbm_iova"] + len(p.text) for s, p in release.packages.items()

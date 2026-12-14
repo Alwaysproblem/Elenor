@@ -8,11 +8,31 @@ from pathlib import Path
 from typing import Any
 
 from ..package.cu_operand import operand_moves, operand_stream
-from ..package.cu_policy_contract import QUAD_TARGET, quad_profile
+from ..package.cu_policy_contract import QUAD_TARGET, R5_TARGETS, quad_profile
 from .run import REPO_ROOT, CosimInputError
 
 SCHEMA = "cn_cu_onetile/v1"
 CONTRACT = REPO_ROOT / "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json"
+INPUTS_SCHEMA = "cn_cu_inputs/v1"
+_PATH_RE = re.compile(r"(?!/)(?!.*(?:^|/)\.{1,2}(?:/|\Z))(?!.*//)[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_U64_MAX = (1 << 64) - 1
+_INPUTS_FIELDS = frozenset(
+  {
+    "schema",
+    "target",
+    "package_root",
+    "slot",
+    "program_epoch",
+    "pins",
+    "max_cycles",
+    "receipt_sha256",
+    "inputs",
+  }
+)
+_INPUT_ENTRY_FIELDS = frozenset({"path", "sha256"})
+_SLOTS = frozenset({"A", "B"})
+_VALID_PINS = frozenset({0, 1})
 
 # A two-Task schedule includes both single-pin controls. N3 has two distinct
 # single-Task schedules, disambiguated by the Loader-verified policy below.
@@ -98,6 +118,67 @@ def resolve_plan(doc: dict) -> tuple[Path, Path]:
     if item["mode"] not in doc["modes"]:
       raise CosimInputError("injection mode is not scheduled")
   return root, oracle
+
+
+def _resolve_repo_path(raw: Any, field: str) -> Path:
+  if type(raw) is not str or not _PATH_RE.fullmatch(raw):
+    raise CosimInputError(f"{field}: invalid repo-relative path")
+  repo = REPO_ROOT.resolve()
+  path = (repo / raw).resolve()
+  if not path.is_relative_to(repo):
+    raise CosimInputError(f"{field}: path escapes repository")
+  return path
+
+
+def _check_hex64(value: Any, field: str) -> str:
+  if type(value) is not str or not _HEX64_RE.fullmatch(value):
+    raise CosimInputError(f"{field}: expected 64-char lowercase hex sha256")
+  return value
+
+
+def resolve_inputs_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, ...], dict[str, tuple[Path, str]]]:
+  """Validate a raw cn_cu_inputs/v1 plan without consulting any workload registry or oracle."""
+  if not isinstance(doc, dict) or doc.keys() != _INPUTS_FIELDS:
+    raise CosimInputError("scenario: missing or unknown fields for cn_cu_inputs/v1")
+  if type(doc["schema"]) is not str or doc["schema"] != INPUTS_SCHEMA:
+    raise CosimInputError("scenario.schema: expected cn_cu_inputs/v1")
+  target = doc["target"]
+  if type(target) is not str or target not in R5_TARGETS:
+    raise CosimInputError("scenario.target: unsupported CU target")
+  root = _resolve_repo_path(doc["package_root"], "scenario.package_root")
+  slot = doc["slot"]
+  if type(slot) is not str or slot not in _SLOTS:
+    raise CosimInputError("scenario.slot: expected 'A' or 'B'")
+  epoch = doc["program_epoch"]
+  if type(epoch) is not int or not 0 <= epoch <= _U64_MAX:
+    raise CosimInputError("scenario.program_epoch: expected uint64")
+  raw_pins = doc["pins"]
+  if not isinstance(raw_pins, list) or not 1 <= len(raw_pins) <= len(_VALID_PINS):
+    raise CosimInputError("scenario.pins: expected nonempty list")
+  if any(type(p) is not int or p not in _VALID_PINS for p in raw_pins):
+    raise CosimInputError("scenario.pins: expected integers from {0, 1}")
+  pins = tuple(raw_pins)
+  if len(set(pins)) != len(pins):
+    raise CosimInputError("scenario.pins: duplicate pin")
+  if target == "cu_c2_n1" and len(pins) != 1:
+    raise CosimInputError("scenario.pins: cu_c2_n1 requires exactly one pin")
+  max_cycles = doc["max_cycles"]
+  if type(max_cycles) is not int or not 1 <= max_cycles <= _U64_MAX:
+    raise CosimInputError("scenario.max_cycles: expected positive uint64")
+  _check_hex64(doc["receipt_sha256"], "scenario.receipt_sha256")
+  raw_inputs = doc["inputs"]
+  if not isinstance(raw_inputs, dict):
+    raise CosimInputError("scenario.inputs: expected mapping")
+  resolved: dict[str, tuple[Path, str]] = {}
+  for name, entry in raw_inputs.items():
+    if type(name) is not str or not name:
+      raise CosimInputError("scenario.inputs: invalid binding name")
+    if not isinstance(entry, dict) or entry.keys() != _INPUT_ENTRY_FIELDS:
+      raise CosimInputError(f"scenario.inputs.{name}: expected exact keys {{path, sha256}}")
+    path = _resolve_repo_path(entry["path"], f"scenario.inputs.{name}.path")
+    digest = _check_hex64(entry["sha256"], f"scenario.inputs.{name}.sha256")
+    resolved[name] = (path, digest)
+  return root, pins, resolved
 
 
 def check_bindings(doc: dict, kernel: dict) -> None:

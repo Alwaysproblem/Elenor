@@ -114,3 +114,30 @@ CN_BUILD_CU_R5=1 "$H/scripts/cn.sh" build --config "$CFG" --out "$E/build"
 [收据](../../../out/coral_nexus/T024/entry-3LvUC5/receipt.json)：`sources verify` 224 项。注册 contracts、CU、W2、W3、W7 及调用方按节点去重共 2,916 项通过。W2 外层中断后完整复跑 244 项；W3 首轮一个 Verilator 构建缺文件、一个宿主 glibc 跳过，原节点分别重建和锁定容器补跑后共 177 项。隔离提交门另计：validator 1,741 项通过（含 29 项容器复跑），prefill 不适用的一项 split-KV 跳过。改动文件钩子通过；[全仓钩子](../../../out/coral_nexus/T024/entry-3LvUC5/submission/gate.log)保留与 T015 同样的 Prettier、mypy、clang-format、Ruff 失败，不记全仓绿灯。
 
 归档 `~/.local/share/coral-nexus/archives/T024/entry-3LvUC5.tar.gz`，SHA-256 `206994ee231c692a826b38ca05d236e0b1a620ce701cd1308b154ea4b4c7b0e3`。空目录解包后执行 `bash out/coral_nexus/T024/entry-3LvUC5/archive.sh replay`。断网只读两次重算一致；分别撤去实库、B 槽控制面、入口侧流、被动原始流和形式收据均返回 2。
+
+### T025：只给输入的执行与离线判定
+
+`cn_cu_inputs/v1` 用于单 Tile 功能调试。它直接引用双槽 release，不查算式名，不接受 `case`、注入、物理实例号、期望输出或 oracle 路径。它要求独立给出的 `receipt_sha256` 绑定 v3 实库的 `build_meta.json`，不能从待测库旁现算一个值来充当信任根。`package_root` 与各输入路径相对仓库根；`slot` 选择实际链接版本，和 `pins` 的 Context 编号无关。`pins` 的次序就是派发次序。
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/T025/runner-MiFaGx
+O=$(mktemp -d out/coral_nexus/input-replay-XXXXXX)
+"$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/novel.yaml" \
+  --config "$H/configs/cu_c2_n1.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --library "$E/libs/n1/libcn_cosim.so" --out "$O"
+```
+
+上面是 [Context 1 选 A 槽](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/plans/novel.yaml)的 `2X+2`。`inputs` 给出每个只读全局名的 `path` 与 `sha256`，字节数与权限均按封印检查。N=1 不改全局名；N>1 的 Context 0 仍用原名，Context 1 加 `ctx1_`。见[反序双 Task](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/plans/quota.yaml)。多实例输出文件始终带 `ctx0_` 或 `ctx1_`，不能按回包顺序或 flags 归属。
+
+**退出码与判定。** 此例预期返回 1（受控完成、未授予 PASS）。`report.json` 应为 `execution=DONE`，`numerics`、`performance`、`verdict` 均为 `NOT_EVALUATED`，没有 `run_end.json`。检查 `normal/`、`passive/` 的 `Y.bin`、`window.json`、`services.json` 及 `retirements.jsonl`。同为 1 的 `FAIL` 是错误，不是一次未评分的成功交付。超时返回 2；输入非法返回 3。
+
+离线用 `cu_launch.prepare_inputs` 从原场景和独立目标重新装载，再调用 `cu_regrade.regrade_inputs(launch, out, oracle=...)`。回调只接收只读输入映射，按 Context 返回 `CuExpected`（局部输出名到字节、VME flags、RVV flags）。复判不采信已发布结论，也不改写原目录。无回调只核实执行事实；有独立回调才比较全部输出和分账 flags，不能据此获得性能资格。原 `cn_cu_onetile/v1` 的满额、三链交替及辨识数据要求仍约束原试验。
+
+**2026-12-15 验收。** [5 组新场景](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/verified.json)都经过公开 `cn cosim`，原始结果不评分；另用独立的精确整数 oracle 复算全部 BF16 字节和两本 flags。`2X+2` 的矩阵申请数为 0；N=3 的单链只申请 1 台。两条满宽链同为零 flags、输出不同，交换两半或交换两 Task 的输出、同时改写 normal/passive 摘要仍被[离线反例](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/challenges.json)识别。沿用 v1、v2 的 13 个定向结果另行复判通过。16 个非法输入均在执行前返回 3，同目标旧包拒绝；一次短预算超时返回 2。
+
+N=3 两 Task 各申请 2 台，首次[旧判据失败](../../../out/coral_nexus/T025/runner-MiFaGx/trial-1/runs/quota/report.json)：预留次数并不等于最终准入次数。[实际账本](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/runs/quota/normal/services.json)中事务 2 的 HOLD 返回 `STALE`，收到 `COMPENSATED` 后同一 Task 用新事务重试。两次准入、三次预留、三次归还，不能把回滚当作第三个 Task，也不能在缺回滚确认时放行。
+
+[收据](../../../out/coral_nexus/T025/runner-MiFaGx/receipt.json)：`sources verify` 224 项、注册 W5 624 项、W7 668 项通过。120 项定向测试包含在注册结果内。隔离提交门 validator 1,764 项通过（含 29 项锁定容器补跑），另有一项 prefill 不适用。改动文件钩子通过，全量钩子失败项与 T015 一致。实库复用 T024 的已锁定构建，5 次开探针对照覆盖 81,815 拍；[17 份 Perfetto 与双槽反汇编](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/derived/)共核对 21,057 条退休记录。入口组合门冷重放 `PROVED`，不扩大 T024 形式化结论，不替代 T026 的静态最终值证明。
+
+归档 `~/.local/share/coral-nexus/archives/T025/runner-MiFaGx-r2.tar.gz`，SHA-256 `2f29135ff5bebb40d4a15b9fa8c70c9d1c39262ae9e6a50a3a1c0e07568fbf2b`。空目录解包后执行 `bash out/coral_nexus/T025/runner-MiFaGx/archive.sh replay`。断网只读复算两次一致，撤去实库、B 槽控制面、输入、服务记录、输出或形式证明各返回 2。
