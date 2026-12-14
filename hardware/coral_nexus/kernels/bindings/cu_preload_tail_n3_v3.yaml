@@ -1,0 +1,121 @@
+schema: cn_binding/v1
+kernel: cu_short_tail
+assembly: cu_short_tail_multi
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target: cu_c2_n3
+patch_mask: []
+manifest_kernel:
+  entry_class: cu_frame
+  kernel_id: K-CU-PRELOAD-TAIL-N3
+  kernel_version: 1
+  source_node: preload_tail_n3
+  ins:
+    - handle: a
+      external: A
+      actual_view: l1:0
+      shape: [5, 12]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+    - handle: b
+      external: B
+      actual_view: l1:1
+      shape: [5, 11]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+  outs:
+    - handle: y
+      external: Y
+      actual_view: l1:2
+      shape: [12, 11]
+      dtype: bf16
+      layout: contiguous
+      permission: w
+      alias: null
+  setup_policy:
+    schema: cn_cu_setup_policy/v3
+    task_pairs: 1
+    actions:
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 0,
+          byte_length: 120,
+          event: 0,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 1024,
+          byte_length: 110,
+          event: 1,
+        }
+      - { kind: phase, instances: 1, event: 2 }
+      - { kind: chain, logical_slot: 0, bank: 0, event: 3 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 0,
+          frame_offset: 2048,
+          byte_length: 264,
+          event: 4,
+        }
+    events:
+      - after: []
+      - after: []
+      - after: [0, 1]
+      - after: [2]
+      - after: [3]
+    operations:
+      - { chain: 0, step: seed, mode: FP32-TAIL }
+      - { chain: 0, step: mac, mode: BF16-TAIL }
+      - { chain: 0, step: drain, mode: FP32-TAIL }
+    views:
+      - { offset: 0, byte_length: 120, readable: true, writable: true }
+      - { offset: 1024, byte_length: 110, readable: true, writable: true }
+      - { offset: 2048, byte_length: 264, readable: true, writable: true }
+    chains:
+      - {
+          phase: 0,
+          source: preload,
+          family: c048_tm12,
+          m: 12,
+          n: 11,
+          k: 5,
+          m_mask: 4095,
+          n_mask: 2047,
+          slice_k: 2,
+          a_view: 0,
+          b_view: 1,
+          a_offset: 0,
+          b_offset: 0,
+          a_stride: 24,
+          b_stride: 22,
+          load_a_begin: 84,
+          load_a_end: 88,
+          load_b_begin: 92,
+          load_b_end: 96,
+        }
+    outputs:
+      - binding: 2
+        l2_offset: 0
+        byte_length: 264
+        dtype: bf16
+        layout: contiguous_row_major
+        shape: [12, 11]
+        value:
+          op: narrow_rne
+          in:
+            - { op: chain_acc, chain: 0, occurrence: 0 }

@@ -19,7 +19,7 @@ from typing import Any, NoReturn
 
 from ..cosim.tile_port import ContextKey, TaskKey
 from .binding_ir import H, PackageError, canonical, mode_tables
-from .cu_operand import OperandProof, operand_stream
+from .cu_operand import OperandProof, SliceProof, operand_stream
 from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
 from .cu_policy_contract import (
   OPERATION_SCHEMA,
@@ -123,13 +123,9 @@ def check_r5_policy(
 
 
 def _check_r5_supported_subset(policy: dict[str, Any], target: dict[str, Any]) -> None:
-  """Fail closed on operand preload and unproved matrix shapes."""
+  """Only shapes with an implemented matrix mode and drain transport are provable."""
   phys_tn = int(target["capabilities"]["block_geometry"]["logical_output_mn"][1])
   for idx, chain in enumerate(policy["chains"]):
-    if chain["source"] != "vrf":
-      raise PackageError(
-        "CU_UNSUPPORTED_FEATURE", f"chains[{idx}].source", "operand preload requires T029 audit"
-      )
     family = chain["family"]
     tms = {int(r["tm"]) for r in _family_modes(family).values()}
     if len(tms) != 1:
@@ -139,13 +135,13 @@ def _check_r5_supported_subset(policy: dict[str, Any], target: dict[str, Any]) -
       raise PackageError(
         "CU_UNSUPPORTED_FEATURE",
         f"chains[{idx}].m",
-        f"{family} VRF requires effective m == physical tm ({tm})",
+        f"{family} requires effective m == physical tm ({tm})",
       )
     if family == "reference" and chain["n"] != phys_tn:
       raise PackageError(
         "CU_UNSUPPORTED_FEATURE",
         f"chains[{idx}].n",
-        f"reference VRF requires full physical n ({phys_tn})",
+        f"reference requires full physical n ({phys_tn})",
       )
 
 
@@ -604,6 +600,7 @@ def inspect_cu_progress(
   event_action = {row["event"]: n for n, row in enumerate(a)}
   matrix = _MatrixProof(policy, checked, v3=v3, single_instance=single_instance)
   stream = OperandProof(policy, matrix.chains) if multi and operand_stream(policy) else None
+  slices = SliceProof(policy, matrix.chains) if v3 and operand_stream(policy) else None
   seq = 0
   modes: tuple[int, int] | None = None
   mode_row: dict[str, Any] | None = None
@@ -782,6 +779,10 @@ def inspect_cu_progress(
     v = memory.get(start, start + length, pc)
     if proof is not None:
       term = proof.check_width(v.term, align, pc).shift(start // align)
+      if slices is not None and op == "vle16.v" and slices.load(start, length, rd, pc, seq):
+        if v.tag != "input" or lmul not in (1, 2) or rd % 2:
+          _fail("CU_OPERAND_LOAD", pc, "expected a settled BF16 input and aligned register group")
+        return Value("operand", term=term)
       if v.tag == "C":
         if v.owner not in matrix.complete:
           _fail("CU_CHAIN_NOT_CLOSED", pc, "unsettled drain value")
@@ -1044,6 +1045,10 @@ def inspect_cu_progress(
         stages.clear()
       elif op == "nexus.cu.chain.end":
         matrix.end(rs, pc)
+        if slices is not None and not matrix.unopened and all(
+          c.last == "end" for c in matrix.live.values()
+        ):
+          slices.release(pc)
       elif op == "nexus.event.wait":
         if rs not in pending:
           _fail("CU_WAIT_BEFORE_PRODUCER", pc, "no accepted producer of this event incarnation")
@@ -1083,8 +1088,12 @@ def inspect_cu_progress(
             row["instances"], seq, phase_ordinal=matrix.phase_actions.index(producer) if v3 else None
           )
           buffered_phase = None
+          if slices is not None:
+            slices.begin(matrix.phase_actions.index(producer), seq)
         if row["kind"] == "chain":
           matrix.wait(producer, pc)
+          if slices is not None:
+            slices.waited(matrix.chains.index(producer))
           if proof is not None:
             proof.settle_chain(matrix.chains.index(producer), waited[rs], seq)
       elif op == "nexus.phase.signal":
@@ -1310,35 +1319,34 @@ def inspect_cu_progress(
         assert mode_row is not None
         tk = int(mode_row["tk"])
         chain = matrix.live[owner[0]]
-        a_regs = tuple(rt + 4 * j for j in range(tk))
-        b_regs = tuple(rs + 4 * j for j in range(tk))
-        a_slots = {r + d for r in a_regs for d in (0, 1)}
-        b_slots = {r + d for r in b_regs for d in (0, 1)}
-        if not a_slots.isdisjoint(b_slots):
+        chain_id = matrix.chains.index(owner[0])
+        if rt == rs or (tk == 2 and abs(rt - rs) == 4):
           _fail("CU_MATRIX_INPUT", pc, "A and B matrix operand registers must be disjoint")
-        for j, (a_reg, b_reg) in enumerate(zip(a_regs, b_regs, strict=True)):
-          a_val = read_mac_operand(a_reg, chain.rows)
-          b_val = read_mac_operand(b_reg, chain.cols)
-          a_term = a_val.term
-          b_term = b_val.term
-          if a_term is None or a_term.first is None or b_term is None or b_term.first is None:
-            _fail("CU_MATRIX_INPUT", pc, "matrix operand lacks proven L2 input provenance")
-          k_idx = chain.k_done + j
-          if chain.a_source is None:
-            chain.a_source = (a_term.node, a_term.first)
-            chain.b_source = (b_term.node, b_term.first)
-          else:
-            assert chain.b_source is not None
-            a_node, a_base = chain.a_source
-            b_node, b_base = chain.b_source
-            if a_term.node != a_node or a_term.first != a_base + k_idx * chain.rows:
-              _fail("CU_MATRIX_INPUT", pc, f"A operand at k={k_idx} does not match ascending K layout")
-            if b_term.node != b_node or b_term.first != b_base + k_idx * chain.cols:
-              _fail("CU_MATRIX_INPUT", pc, f"B operand at k={k_idx} does not match ascending K layout")
+        if matrix.chain_specs[chain_id]["source"] == "preload":
+          assert slices is not None
+          slices.mac(chain_id, owner[1], chain.k_done, tk, rt, rs, pc, seq)
+        else:
+          for j in range(tk):
+            a_term = read_mac_operand(rt + 4 * j, chain.rows).term
+            b_term = read_mac_operand(rs + 4 * j, chain.cols).term
+            if a_term is None or a_term.first is None or b_term is None or b_term.first is None:
+              _fail("CU_MATRIX_INPUT", pc, "matrix operand lacks proven L2 input provenance")
+            k_idx = chain.k_done + j
+            if chain.a_source is None:
+              chain.a_source = (a_term.node, a_term.first)
+              chain.b_source = (b_term.node, b_term.first)
+            else:
+              assert chain.b_source is not None
+              a_node, a_base = chain.a_source
+              b_node, b_base = chain.b_source
+              if a_term.node != a_node or a_term.first != a_base + k_idx * chain.rows:
+                _fail("CU_MATRIX_INPUT", pc, f"A operand at k={k_idx} does not match ascending K layout")
+              if b_term.node != b_node or b_term.first != b_base + k_idx * chain.cols:
+                _fail("CU_MATRIX_INPUT", pc, f"B operand at k={k_idx} does not match ascending K layout")
         mac_steps.append(
           {
             "seq": seq,
-            "chain": matrix.chains.index(owner[0]),
+            "chain": chain_id,
             "tk": tk,
             "incarnation": owner[1],
             "consumed_k": chain.k_done,
@@ -1457,6 +1465,8 @@ def inspect_cu_progress(
       report["stack_top"] = proven_stack_top
       report["vector_stores"] = vector_stores
       report["mac_steps"] = mac_steps
+      if slices is not None:
+        report["operand_slices"] = slices.slices
     report["matrix_parents"] = [
       {"operation": index, "pc": parent_pc, "mt": mt, "tn": tn, "count": count}
       for (index, parent_pc, mt, tn), count in sorted(matrix.parents.items())

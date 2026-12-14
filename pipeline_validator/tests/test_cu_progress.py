@@ -404,3 +404,39 @@ def test_late_ack_does_not_settle_a_reused_event_or_relabel_prior_bytes(linked_v
     proof.delivered(1, occurrence, 16, seq + 4)
   proof.publish(20)
   assert [(m["l2_offset"], m["runs"][0]["version"]) for m in proof.deliveries] == [(0, 10), (16, 20)]
+
+
+@pytest.mark.parametrize("ahead", [2, 3])
+def test_preload_can_overlap_one_future_slice_but_not_block_its_own_consumer(linked_values, ahead):
+  # Unroll the linked K-pair body into several fills followed by their consumers.
+  # Same VRF names, different operand groups; only the preloaded copies can survive.
+  program = deepcopy(linked_values["cu_matmul_pure"])
+  words, policy, _, _ = program
+  _, mac, drain = policy["operations"]
+  first = next(i for i, w in enumerate(words) if decode_form(w) == "vle16.v")
+  select = mac["pc_begin"] // 4 - 1
+  after = words.index(csr("phase.signal", 0))
+  load_a, load_b = words[first : first + 4], words[first + 4 : select]
+  step = words[select : select + 2]
+  body = load_a * ahead + load_b * ahead + step * ahead
+  delta = 4 * (len(body) - (after - first))
+  words[first:after] = body
+  split = 4 * (first + ahead * len(load_a))
+  end = split + 4 * ahead * len(load_b)
+  mac.update(pc_begin=end + 4, pc_end=end + 8 * ahead)
+  drain["pc_begin"] += delta
+  drain["pc_end"] += delta
+  for view in policy["views"]:
+    view["pc_end"] = len(words) * 4
+  policy["chains"][0].update(
+    source="preload", k=2 * ahead, slice_k=2, a_view=0, b_view=1, a_offset=0, b_offset=0,
+    a_stride=32, b_stride=32, load_a_begin=first * 4, load_a_end=split, load_b_begin=split, load_b_end=end,
+  )
+  if ahead == 3:
+    with pytest.raises(PackageError, match="CU_OPERAND_GROUP_BUSY"):
+      _values(program)
+    return
+  first_slice, second = _values(program)["operand_slices"]
+  assert second["last_load_seq"] < first_slice["first_mac_seq"] < second["first_mac_seq"]
+  assert [first_slice["operand_group"], second["operand_group"]] == [0, 1]
+  assert first_slice["bank"] == second["bank"]

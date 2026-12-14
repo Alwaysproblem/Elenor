@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T029](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 26 卡，待办 20 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T030](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 27 卡，待办 19 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -139,7 +139,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 
 **目标与独立验收。** 在 T028 已验证的路径上，先证明一个输出能跨多片 K 正确累加，再证明三块同实例流水。复用和回收分别延迟最后一次读、消费、读出和远端应答；同时验证 N=2/3/4 不串 owner，不要求每拍满载。
 
-- [ ] T029 [US2] 在 `V/package/cu_operand.py`、`V/package/cu_progress.py` 以显式来源替代按事件边猜预装，保留旧策略语义。按 [data-model.md](data-model.md) 的 `OperandGroup.binding` 与 `OutputChain.key` 区分片序号、链、组代次和 AM；在 `V/tests/test_cu_package_build.py` 验共享只读 A、短末片、缺 K、重复 K、错误侧、歧义目的和 WAIT 阻塞旧组释放。执行表不得按 K 重复铺行。
+- [x] T029 [US2] [显式来源与 K 分片](guides/program.md#t029显式来源与-k-分片)：v3 按链区分 VRF 与预装，保持旧版语义。两链共享一次 A 搬入，各 8 片，短尾另验 `2+2+1`；改变片数不扩大执行表。缺 K、重复 K、错侧、目的歧义及阻塞自身进展均拒绝。仅签 W5、Loader 和暂存，不授予物理执行。
 - [ ] T030 [US2] 在 `H/rtl/memory/cu_operand_ingress.sv`、`H/rtl/vme/cu_operand_store.sv`、`H/rtl/top/cu_exec_tables.sv` 及 `H/rtl/top/cu_exec_integration.svh` 用已授权读位置、实际区间、进度与授予锁存每个消费者。区分末读交接、组内有效写、对应末步 VMERT、AM 最后结清；移除新路径固定 1,024 B 和第 15 步释放假设。用 `H/rtl/vme/unit/tb_cu_operand.sv` 延迟或重放旧片，不得重复推进或提前覆盖。
 - [ ] T031 [US2] 在 `H/rtl/top/cu_probe_inc.svh`、`H/sim/cabi/cn_cu_probe.inc`、`H/verification/checkers/cu_pipeline_check.py` 接入已签观测，按 [data-model.md](data-model.md) 的 `EdgeRecord.edge`、`EdgeRecord.kind` 保留同拍多事件。用 `H/kernels/bindings/cu_dense_k256_pair_n3.yaml` 对应的 v3 包实跑共享 A、每链 8 片、128 个 TK2 步、一次 seed/drain、65,536 有效 MAC，另跑合法短末片。须有实际预装与计算共同拍，`l_fires=0` 不通过；按 `H/verification/formal/cu/check_leaf.py` 独立验证末次消费前禁止复用。
 - [ ] T032 [US2] 在 `V/package/cu_progress.py`、`V/package/cu_frame.py`、`H/rtl/top/cu_tile_issue.sv` 支持 [data-model.md](data-model.md) 的 `Move.key`、`Move.range` 对应的有界动态选择。Loader 证明所有可达选择，硬件复核实际双端偏移、长度、方向、权限、代次和 token；背压期间快照稳定。用 `V/tests/test_cu_progress.py` 和同一 ELF 两份输入选择不同子区，零长度、回绕、错代、越界和缺参均零部分搬运。

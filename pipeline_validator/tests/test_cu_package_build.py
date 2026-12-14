@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,16 @@ from pipeline_validator.compiled_program import (
 )
 from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.cosim.cu_abi import CuOperationCommit, R5Commit
-from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
+from pipeline_validator.cosim.cu_exec_projection import (
+  ACTION,
+  BINDING,
+  CHAIN_V3,
+  HEADER_V3,
+  OPERATION_V3,
+  VIEW_V3,
+  project_exec,
+  project_exec_n1,
+)
 from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.cu_plan import check_bindings
 from pipeline_validator.cosim.program_prepare import (
@@ -45,9 +55,10 @@ from pipeline_validator.package import (
   verify_image,
 )
 from pipeline_validator.package.binding_ir import H, canonical
+from pipeline_validator.package.cu_frame import bind_progress
 from pipeline_validator.package.cu_operand import operand_moves, operand_stream
 from pipeline_validator.package.cu_policy_contract import R5_SCHEMA, R5_SEAL_SHA256, validate_setup_policy
-from pipeline_validator.package.cu_progress import _form, audit_cu_progress
+from pipeline_validator.package.cu_progress import _form, audit_cu_progress, report_digest
 from pipeline_validator.package.instruction_coverage import decode_form
 from pipeline_validator.package.slot_freeze import freeze_digest
 
@@ -1379,3 +1390,350 @@ def test_r5_at03_rehashed_corrupt_releases_refused_by_loader(
     assert err.field == expected_field, (name, slot, defect, err)
     if detail:
       assert detail in err.detail, (name, slot, defect, err)
+
+
+def _unpack_v3_table(table_bytes: bytes) -> tuple[tuple[int, ...], list[tuple[int, ...]]]:
+  header = HEADER_V3.unpack_from(table_bytes)
+  _, _, _, _, n_bindings, n_actions, n_ops, n_views, n_chains = header
+  chains_offset = (
+    HEADER_V3.size
+    + n_bindings * BINDING.size
+    + n_actions * ACTION.size
+    + n_ops * OPERATION_V3.size
+    + n_views * VIEW_V3.size
+  )
+  assert len(table_bytes) == chains_offset + n_chains * CHAIN_V3.size
+  chains = [CHAIN_V3.unpack_from(table_bytes, chains_offset + i * CHAIN_V3.size) for i in range(n_chains)]
+  return header, chains
+
+
+def _rebind_r5_progress(package: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+  (kernel,) = package["binding_manifest"]["kernels"]
+  text = bytes(verify_image(package, args["image_bytes"]))
+  entry_offset = package["image"]["entry"] - package["image"]["link_layout"]["text_base"]
+  report = audit_cu_progress(
+    text,
+    entry_offset=entry_offset,
+    policy=kernel["setup_policy"],
+    frame_envelope=kernel["frame_envelope"],
+    target=args["target"],
+  )
+  bound = bind_progress(
+    report,
+    policy=kernel["setup_policy"],
+    link=kernel["linked_slot"],
+    control=package["control_plane"],
+    kernel_version=kernel["kernel_version"],
+    frame=kernel["frame_envelope"],
+  )
+  kernel["cu_progress"] = {"version": bound["version"], "sha256": report_digest(bound)}
+  _renew_index(package, args["slot_freeze"])
+  return bound
+
+
+@pytest.fixture(scope="module")
+def r5_preload_packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, Path]]:
+  root = tmp_path_factory.mktemp("cu-r5-preload")
+  config = H / "configs/cu_c2_n3.yaml"
+  result: dict[str, tuple[Path, Path]] = {}
+  for name in ("cu_dense_k256_pair_n3_v3", "cu_preload_tail_n3_v3"):
+    proc = build(name, config, root / name)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result[name] = root / name, config
+  return result
+
+
+def test_r5_preload_shared_a_short_tail_and_group_rotation(
+  r5_preload_packages: dict[str, tuple[Path, Path]],
+) -> None:
+  # Shared read-only A across two chains, 8 rotating slices each, no per-slice table rows.
+  dense_root, config = r5_preload_packages["cu_dense_k256_pair_n3_v3"]
+  target = yaml.safe_load(config.read_bytes())
+  dense_loaded = release(dense_root, config)
+  dense_projected = {}
+  for slot in ("A", "B"):
+    pkg = dense_loaded.packages[slot]
+    (kernel,) = pkg.to_dict()["binding_manifest"]["kernels"]
+    policy = kernel["setup_policy"]
+    views = policy["views"]
+    c0, c1 = policy["chains"]
+    assert policy["schema"] == R5_SCHEMA
+    assert operand_stream(policy)
+    assert (c0["source"], c1["source"]) == ("preload", "preload")
+    a_binding = next(i for i, row in enumerate(policy["bindings"]) if row["name"] == "A")
+    in_moves = [
+      (i, row) for i, row in enumerate(policy["actions"]) if row.get("direction") == "l2_to_frame"
+    ]
+    a_move_actions = [i for i, row in in_moves if row["binding"] == a_binding]
+    assert len(in_moves) == 2 and len(a_move_actions) == 1
+    b0_start = views[c0["b_view"]]["offset"] + c0["b_offset"]
+    b1_start = views[c1["b_view"]]["offset"] + c1["b_offset"]
+    assert b1_start - b0_start == c0["k"] * c0["b_stride"]
+    assert c0["load_a_end"] <= c1["load_a_begin"] or c1["load_a_end"] <= c0["load_a_begin"]
+    proof = json.loads((dense_root / slot / "cu_progress.json").read_bytes())
+    a_submits = [sub for sub in proof["submissions"] if sub["action"] in a_move_actions]
+    assert len(a_submits) == 1
+    a_lo = a_submits[0]["frame_offset"]
+    a_hi = a_lo + a_submits[0]["length"]
+    assert a_submits[0]["length"] == c0["k"] * c0["a_stride"]
+    for chain in (c0, c1):
+      assert views[chain["a_view"]]["offset"] + chain["a_offset"] == a_lo
+      a_spans = [
+        span
+        for span in proof["memory_spans"]
+        if span["op"] == "vle16.v" and chain["load_a_begin"] <= span["pc"] < chain["load_a_end"]
+      ]
+      assert a_spans
+      assert min(span["min"] for span in a_spans) == a_lo
+      assert max(span["end"] for span in a_spans) == a_hi
+      assert sum(span["count"] for span in a_spans) == chain["k"]
+    assert proof["settled_l2_outputs"] == {"Y": [[0, 1024]]}
+    assert proof["effective_forms"]["vle16.v"] == 2 * 2 * 256
+    slices = proof["operand_slices"]
+    assert len(slices) == 16
+    assert all(a["first_load_seq"] < b["first_load_seq"] for a, b in pairwise(slices))
+    assert {s["phase_generation"] for s in slices} == {c["phase_generation"] for c in proof["output_chains"]}
+    for chain_idx in (0, 1):
+      steps = [step for step in proof["mac_steps"] if step["chain"] == chain_idx]
+      assert [(step["consumed_k"], step["tk"]) for step in steps] == [(k, 2) for k in range(0, 256, 2)]
+      chain_slices = [s for s in slices if s["chain"] == chain_idx]
+      assert [
+        (s["slice_index"], s["k_begin"], s["k_end"], s["operand_group"], s["group_generation"])
+        for s in chain_slices
+      ] == [(idx, 32 * idx, 32 * (idx + 1), idx % 2, idx // 2 + 1) for idx in range(8)]
+      for s in chain_slices:
+        assert (s["incarnation"], s["logical_slot"], s["bank"]) == (1, chain_idx, 0)
+        assert 0 < s["first_load_seq"] <= s["last_load_seq"] < s["last_mac_seq"]
+        assert s["first_load_seq"] < s["first_mac_seq"] <= s["last_mac_seq"]
+      for idx in range(2, len(chain_slices)):
+        assert chain_slices[idx - 2]["last_mac_seq"] < chain_slices[idx]["first_load_seq"]
+    projected = project_exec(pkg, target=target, program_epoch=19)
+    assert projected.table_version == 3 and projected.task_pairs == 2
+    header, table_chains = _unpack_v3_table(projected.table_bytes)
+    assert header[4:] == (len(policy["bindings"]), 6, 6, len(views), 2)
+    assert [row[1] for row in table_chains] == [1, 1]
+    assert [row[8] for row in table_chains] == [32, 32]
+    dense_projected[slot] = projected
+  assert dense_projected["A"].identity.text_base != dense_projected["B"].identity.text_base
+  assert dense_projected["A"].identity.package_hash != dense_projected["B"].identity.package_hash
+
+  # Legal short final slice (2 + 2 + 1 = 5) rotating back to group 0 with incremented generation.
+  tail_root, tail_config = r5_preload_packages["cu_preload_tail_n3_v3"]
+  tail_target = yaml.safe_load(tail_config.read_bytes())
+  tail_loaded = release(tail_root, tail_config)
+  for slot in ("A", "B"):
+    pkg = tail_loaded.packages[slot]
+    (kernel,) = pkg.to_dict()["binding_manifest"]["kernels"]
+    policy = kernel["setup_policy"]
+    assert policy["schema"] == R5_SCHEMA
+    assert operand_stream(policy)
+    proof = json.loads((tail_root / slot / "cu_progress.json").read_bytes())
+    assert proof["settled_l2_outputs"] == {"Y": [[0, 264]]}
+    assert proof["effective_forms"]["vle16.v"] == 10
+    assert [(step["chain"], step["consumed_k"], step["tk"]) for step in proof["mac_steps"]] == [
+      (0, k, 1) for k in range(5)
+    ]
+    slices = proof["operand_slices"]
+    assert [
+      (s["slice_index"], s["k_begin"], s["k_end"], s["operand_group"], s["group_generation"])
+      for s in slices
+    ] == [(0, 0, 2, 0, 1), (1, 2, 4, 1, 1), (2, 4, 5, 0, 2)]
+    for s in slices:
+      assert (s["chain"], s["incarnation"], s["logical_slot"], s["bank"]) == (0, 1, 0, 0)
+      assert s["phase_generation"] > 0
+      assert 0 < s["first_load_seq"] <= s["last_load_seq"] < s["last_mac_seq"]
+      assert s["first_load_seq"] < s["first_mac_seq"] <= s["last_mac_seq"]
+    assert slices[0]["last_mac_seq"] < slices[2]["first_load_seq"]
+    projected = project_exec(pkg, target=tail_target, program_epoch=23)
+    assert projected.table_version == 3 and projected.task_pairs == 1
+    header, table_chains = _unpack_v3_table(projected.table_bytes)
+    assert header[4:] == (len(policy["bindings"]), 5, 3, len(policy["views"]), 1)
+    assert table_chains[0][1] == 1 and table_chains[0][5] == 5 and table_chains[0][8] == 2
+
+
+@pytest.mark.parametrize(
+  ("name", "new_slice_k", "expected_slices", "expected_max_gen"),
+  [
+    ("cu_dense_k256_pair_n3_v3", 16, 32, 8),
+    ("cu_preload_tail_n3_v3", 1, 5, 3),
+  ],
+)
+def test_r5_preload_table_extent_is_independent_of_slice_count(
+  r5_preload_packages: dict[str, tuple[Path, Path]],
+  name: str,
+  new_slice_k: int,
+  expected_slices: int,
+  expected_max_gen: int,
+) -> None:
+  root, config = r5_preload_packages[name]
+  target = yaml.safe_load(config.read_bytes())
+  base_exec = project_exec(release(root, config).packages["A"], target=target, program_epoch=31)
+  base_header, base_chains = _unpack_v3_table(base_exec.table_bytes)
+  package, args = _load_args(root, config, "A")
+  policy = package["binding_manifest"]["kernels"][0]["setup_policy"]
+  for row in policy["chains"]:
+    row["slice_k"] = new_slice_k
+  bound = _rebind_r5_progress(package, args)
+  verify(package)
+  sealed = seal(package, **args)
+  loaded = load_text(encode(sealed), **args)
+  resized_exec = project_exec(loaded, target=args["target"], program_epoch=31)
+  resized_header, resized_chains = _unpack_v3_table(resized_exec.table_bytes)
+  assert len(bound["operand_slices"]) == expected_slices
+  assert max(s["group_generation"] for s in bound["operand_slices"]) == expected_max_gen
+  assert len(resized_exec.table_bytes) == len(base_exec.table_bytes)
+  assert resized_header == base_header
+  assert [row[8] for row in resized_chains] == [new_slice_k] * len(resized_chains)
+  assert [row[8] for row in base_chains] != [row[8] for row in resized_chains]
+  assert [(row[:8], row[9:]) for row in resized_chains] == [(row[:8], row[9:]) for row in base_chains]
+
+
+def test_r5_vrf_routing_unchanged_when_chain_depends_on_input_moves(
+  r5_packages: dict[str, tuple[Path, Path]],
+) -> None:
+  root, config = r5_packages["cu_pair_task"]
+  target = yaml.safe_load(config.read_bytes())
+  base_exec = project_exec(release(root, config).packages["A"], target=target, program_epoch=41)
+  base_header, base_chains = _unpack_v3_table(base_exec.table_bytes)
+  package, args = _load_args(root, config, "A")
+  policy = package["binding_manifest"]["kernels"][0]["setup_policy"]
+  input_events = [row["event"] for row in policy["actions"] if row.get("direction") == "l2_to_frame"]
+  chain_event = next(row["event"] for row in policy["actions"] if row["kind"] == "chain")
+  assert input_events and all(e not in policy["events"][chain_event]["after"] for e in input_events)
+  # Adding direct MOVE edges to a v3 VRF chain must not infer operand preload.
+  policy["events"][chain_event]["after"].extend(input_events)
+  assert not operand_stream(policy)
+  bound = _rebind_r5_progress(package, args)
+  assert "operand_slices" not in bound
+  verify(package)
+  sealed = seal(package, **args)
+  loaded = load_text(encode(sealed), **args)
+  projected = project_exec(loaded, target=args["target"], program_epoch=41)
+  header, chains = _unpack_v3_table(projected.table_bytes)
+  assert len(projected.table_bytes) == len(base_exec.table_bytes)
+  assert header == base_header
+  assert chains == base_chains
+  assert len(chains) == 1 and chains[0][1] == 0 and chains[0][8:] == (0,) * 11
+
+
+@pytest.mark.parametrize(
+  ("name", "slot", "defect", "code"),
+  [
+    ("cu_dense_k256_pair_n3_v3", "A", "missing_k_load", "CU_OPERAND_SOURCE"),
+    ("cu_preload_tail_n3_v3", "B", "missing_k_tail", "CU_CHAIN_K_COUNT"),
+    ("cu_dense_k256_pair_n3_v3", "B", "repeated_k", "CU_OPERAND_ROW"),
+    ("cu_preload_tail_n3_v3", "A", "stale_k", "CU_OPERAND_ROW"),
+    ("cu_dense_k256_pair_n3_v3", "A", "wrong_side_mac", "CU_OPERAND_SOURCE"),
+    ("cu_dense_k256_pair_n3_v3", "B", "wrong_side_load", "CU_OPERAND_ROW"),
+    ("cu_dense_k256_pair_n3_v3", "A", "ambiguous_destination", "CU_AMBIGUOUS_PRELOAD"),
+    ("cu_preload_tail_n3_v3", "A", "blocked_group_same_chain", "CU_OPERAND_GROUP_BUSY"),
+    ("cu_dense_k256_pair_n3_v3", "B", "reused_group_peer_chain", "CU_OPERAND_GROUP_BUSY"),
+    ("cu_preload_tail_n3_v3", "B", "wait_before_end", "CU_WAIT_BEFORE_PRODUCER"),
+    ("cu_dense_k256_pair_n3_v3", "A", "wait_future_chain_dep", "CU_WAIT_BEFORE_PRODUCER"),
+    ("cu_dense_k256_pair_n3_v3", "A", "cross_slice_mac", "CU_OPERAND_COUNT"),
+    ("cu_dense_k256_pair_n3_v3", "B", "unaligned_slice_tail", "CU_CHAIN_TAIL_MODE"),
+  ],
+)
+def test_r5_preload_rehashed_defects_refused_by_loader(
+  r5_preload_packages: dict[str, tuple[Path, Path]],
+  name: str,
+  slot: str,
+  defect: str,
+  code: str,
+) -> None:
+  root, config = r5_preload_packages[name]
+  package, args = _load_args(root, config, slot)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  policy = kernel["setup_policy"]
+  proof = json.loads((root / slot / "cu_progress.json").read_bytes())
+  sites = {(s["csr"], s["operand"]): s["pc"] for s in proof["helper_sites"]}
+  static_policy_defect = defect in {"ambiguous_destination", "unaligned_slice_tail"}
+  if defect == "ambiguous_destination":
+    c0, c1 = policy["chains"]
+    assert not (c0["load_a_begin"] < c1["load_b_end"] and c1["load_b_begin"] < c0["load_a_end"])
+    c1["load_a_begin"] = c0["load_a_begin"]
+    c1["load_a_end"] = c0["load_a_end"]
+  elif defect == "unaligned_slice_tail":
+    policy["chains"][0]["slice_k"] = 31
+  elif defect == "reused_group_peer_chain":
+    phase_action = next(row for row in policy["actions"] if row["kind"] == "phase")
+    chain_actions = [row for row in policy["actions"] if row["kind"] == "chain"]
+    phase_action["instances"] = 1
+    chain_actions[1]["logical_slot"] = chain_actions[0]["logical_slot"]
+    chain_actions[1]["bank"] = 1 - chain_actions[0]["bank"]
+  elif defect == "wait_future_chain_dep":
+    chain_events = [row["event"] for row in policy["actions"] if row["kind"] == "chain"]
+    policy["events"][chain_events[1]]["after"].append(chain_events[0])
+  elif defect == "cross_slice_mac":
+    mac0 = next(op for op in policy["operations"] if op["chain"] == 0 and op["step"] == "mac")
+    policy["operations"].append({**mac0, "mode": "BF16-MAC-TK1"})
+    policy["chains"][0]["slice_k"] = 3
+  else:
+    raw = bytes(verify_image(package, args["image_bytes"]))
+    words = [w for (w,) in struct.iter_unpack("<I", raw)]
+    c0 = policy["chains"][0]
+    mac_pc = next(op["pc_begin"] for op in policy["operations"] if op["step"] == "mac")
+    mac_i = mac_pc // 4
+    loop = next(row for row in proof["loops"] if row["header_offset"] <= mac_pc < row["branch_offset"])
+
+    def loads(side: str) -> list[int]:
+      return [
+        i
+        for i in range(c0[f"load_{side}_begin"] // 4, c0[f"load_{side}_end"] // 4)
+        if decode_form(words[i]) == "vle16.v"
+      ]
+
+    if defect in ("missing_k_load", "repeated_k"):
+      a_vles = loads("a")
+      assert len(a_vles) == 2
+      words[a_vles[1]] = _addi(0, 0, 0) if defect == "missing_k_load" else words[a_vles[0]]
+    elif defect == "missing_k_tail":
+      reg = (words[loop["branch_offset"] // 4] >> 15) & 31
+      init_i = next(
+        i
+        for i in range(loop["header_offset"] // 4 - 1, -1, -1)
+        if words[i] == _addi(reg, 0, loop["trip_count"])
+      )
+      words[init_i] = _addi(reg, 0, loop["trip_count"] - 1)
+    elif defect == "stale_k":
+      a_vle = loads("a")[0]
+      ptr = (words[a_vle] >> 15) & 31
+      step_i = next(
+        i
+        for i in range(loop["header_offset"] // 4, loop["branch_offset"] // 4)
+        if words[i] == _addi(ptr, ptr, c0["a_stride"])
+      )
+      words[step_i] = _addi(0, 0, 0)
+    elif defect == "wrong_side_mac":
+      diff = ((words[mac_i] >> 15) ^ (words[mac_i] >> 20)) & 31
+      assert diff != 0
+      words[mac_i] ^= (diff << 15) | (diff << 20)
+    elif defect == "wrong_side_load":
+      a_i, b_i = loads("a")[0], loads("b")[0]
+      rs_a, rs_b = (words[a_i] >> 15) & 31, (words[b_i] >> 15) & 31
+      assert rs_a != rs_b
+      words[a_i] = (words[a_i] & ~(31 << 15)) | (rs_b << 15)
+    elif defect == "blocked_group_same_chain":
+      assert _form(words[mac_i - 1], True) == "nexus.cu.chain.select"
+      words[mac_i - 1] = words[mac_i] = _addi(0, 0, 0)
+    else:
+      assert defect == "wait_before_end"
+      chain_event = next(row["event"] for row in policy["actions"] if row["kind"] == "chain")
+      end_i = sites["nexus.cu.chain.end", 0] // 4
+      wait_i = sites["nexus.event.wait", chain_event] // 4
+      assert end_i < wait_i
+      words[end_i], words[wait_i] = words[wait_i], words[end_i]
+    _replace_text(package, args, struct.pack(f"<{len(words)}I", *words))
+  _renew_index(package, args["slot_freeze"])
+  if static_policy_defect:
+    with pytest.raises(PackageError) as verified:
+      verify(package)
+    assert verified.value.code == code, (name, slot, defect, verified.value)
+  else:
+    verify(package)
+  with pytest.raises(PackageError) as loaded_err:
+    load_text(encode(package), **args)
+  with pytest.raises(PackageError) as sealed_err:
+    seal(package, **args)
+  for err in (loaded_err.value, sealed_err.value):
+    assert err.code == code, (name, slot, defect, err)

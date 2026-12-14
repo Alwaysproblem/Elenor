@@ -181,3 +181,27 @@ N=3 两 Task 各申请 2 台，首次[旧判据失败](../../../out/coral_nexus/
 **2026-12-15 [功能收据](../../../out/coral_nexus/T028/us1-JEqlgN/receipt.json)。** 五个固定目标均经 LeanHardware 冷重放，内核检查无意外公理。11 个重算过摘要的坏包、4 个真实发布路径变异均被拒绝。`cn sources verify` 230 项和 `cu verify` 通过。注册 CU/W5/W7 共 1,360 项通过；隔离 validator 1,815 项通过（含锁定容器补跑 29 项），1 项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。首次停顿复判记录生成后，采样分析增加了 WAIT 后继的实际发射拍；最终收据绑定更新后的脚本及重新采集的六个窗口。
 
 归档 `~/.local/share/coral-nexus/archives/T028/us1-JEqlgN.tar.gz`，SHA-256 `cbb7a5e0fa4a9583762bf8069a9810ae165fad000c157ecb3466d224954e6a0d`。空目录解包后执行 `bash out/coral_nexus/T028/us1-JEqlgN/archive.sh replay`，断网只读两次复算一致；逐一撤去实库、控制面、输入、进展证明、服务记录、输出、停顿侧流、缺策略证据、发布证明或错代反例均返回 2。
+
+### T029：显式来源与 K 分片
+
+**程序写法。** v3 的每条链用 `source` 选择 `vrf` 或 `preload`。前者不携带预装字段；后者须给出 `slice_k`、A/B 两侧 view、相对偏移、字节步长及各自的半开 load PC 窗口。PC 相对本槽 text，取自实际链接的 VLE；两条链读同一地址时，每个消费者须能独立定位。`events.after` 只表达因果依赖。旧 v2 仍按直接输入依赖选用原来的双缓冲规则。不要用旧版 `operand_moves` 推导 v3 的私有 MOVE 对。
+
+```bash
+H=hardware/coral_nexus
+O=$(mktemp -d out/coral_nexus/preload-XXXXXX)
+for name in cu_dense_k256_pair_n3_v3 cu_preload_tail_n3_v3; do
+  "$H/scripts/cn.sh" package --binding "$H/kernels/bindings/$name.yaml" \
+    --config "$H/configs/cu_c2_n3.yaml" --out "$O/$name"
+  jq '.operand_slices' "$O/$name/B/cu_progress.json"
+done
+```
+
+**两级身份。** [进展复算](../../../pipeline_validator/package/cu_operand.py)在每个 Task 内以授予序号、链序号和 incarnation 确定输出链。`operand_slices` 再记录逻辑槽、输入块、片号、组和组代次；不编码物理实例。组按 `slice_index % 2` 轮换，AM bank 不随片轮换。每步只要求本步的 A/B 行都已安排且来源正确。下一组可先读，但不能让阻塞的预装挡住尚未发出的旧组末次消费。`last_load_seq`、`last_mac_seq` 是程序顺序，**不是**读响应交接或 VMERT 返回拍。
+
+**双槽见证。** [K=256 双链](../../../hardware/coral_nexus/kernels/bindings/cu_dense_k256_pair_n3_v3.yaml)只搬一次 8,192 B 的 A，每条链独立执行 256 次 A 读取和 256 次 B 读取。各链一次 seed、8 片、128 个 TK2 步、一次完整 drain。将 `slice_k` 从 32 改为 16 后，两链总片数从 16 变为 32，仍为 6 个动作、6 个操作窗口、每槽 1,648 B 执行表。[短末片](../../../hardware/coral_nexus/kernels/bindings/cu_preload_tail_n3_v3.yaml)与 T027 对照共用 260 B 指令正文。`2+2+1` 片依次使用组 0、1、0，末片只消费 K=4；不能用一个跨片 TK2 凑数。
+
+**授权边界。** [独立 C 读取器](../../../out/coral_nexus/T029/slice-Z8KjuL/native.json)对两种预装表的 A/B 槽均允许暂存、拒绝执行；相同短尾指令的 VRF 表通过两种检查。此处不授予执行权，不计真实 `L` 或 `M`。物理读回、末步 VMERT、取消与阻塞下的回收交由后续硬件验收。
+
+**2026-12-15 [静态收据](../../../out/coral_nexus/T029/slice-Z8KjuL/receipt.json)。** 3 组双槽分别重建两次，ELF、控制面、策略和证明字节相同。13 个错误程序或策略被 seal 和 Loader 拒绝，另检验预读下一组可行、跨两组提前覆盖不可行。移除源寄存器、PC、代次递增或重复行保护的 [4 个生产变异](../../../out/coral_nexus/T029/slice-Z8KjuL/mutants.json)全部检出。[Lean 抽象模型](../../../hardware/coral_nexus/verification/formal/cu/R5Slices.lean)冷重放覆盖连续片、消费边界、交替和复用前提，不是 RTL 等价证明。`sources verify` 230 项与 `cu verify` 通过。CU/W5/W7 共 1,379 项通过；隔离 validator 1,834 项通过（含容器补跑 29 项），1 项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
+
+归档 `~/.local/share/coral-nexus/archives/T029/slice-Z8KjuL.tar.gz`，SHA-256 `1875e1a5a32cad1565d1f00ab5186a15617a1cdea3e4f93b3cb0ea12fdcb1e79`。空目录解包后执行 `bash out/coral_nexus/T029/slice-Z8KjuL/archive.sh replay`，断网只读两次重算一致；逐一撤去 ELF、进展报告、对照控制面、表字节、C 读取器、公理记录或变异结果均返回 2。
