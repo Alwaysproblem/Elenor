@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T026](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 23 卡，待办 23 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T027](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 24 卡，待办 22 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -131,7 +131,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 - [x] T023 [US1] 已获 T023–T036 的单 Tile 开发与验证许可。v3 包在四个目标上经[双槽重链接和独立复算](guides/program.md#t023v3-封包与独立装载)。5 对程序逐字节重建一致，10 次跨槽借证均拒绝；17 类坏包与 3 个生产守卫变异通过反证。只签包和 Loader，不签执行权、最终值等价或性能。
 - [x] T024 [US1] [v3 执行库与入口授权](guides/program.md#t024执行库与入口授权)通过四个目标、九组 normal/passive 逐拍复核。分别暂扣同槽 READY、W1 FINAL、表末字及 Frame 代次匹配，缺条件零进入、释放后正确交付。保留选链阻塞失败样本与修复反证；独立侧流不扩充 v1。仅入口组合门获 RTL 固定目标证明，完整时序导入仍 `BLOCKED`。全仓钩子既有失败单列。
 - [x] T025 [US1] [只给输入的执行与离线判定](guides/program.md#t025只给输入的执行与离线判定)：5 组 v3 实库窗口覆盖未登记算式、零需求、N=3 单实例、同 flags 双链与反序双 Task。保留超额申请首轮失败并按真实 W1 回滚复判；拒绝错权限、长度、同目标旧包和交换回包。无 oracle 只交付原始字节和终态，不发 PASS。旧定向约束保留在相应试验。
-- [ ] T026 [US1] 在 `V/package/cu_progress.py`、`V/tests/test_cu_progress.py` 按[§8.3](W7_Perf_v2_and_T002_R5_Proposal.md#L286)逆查每段输出的有序值变换和版本；按 [data-model.md](data-model.md) 的 `OutputChain.key` 关联逐行来源。让 `H/kernels/library/cu/cu_matmul_pure_v2.S` 对应的新封印程序去掉恒等后处理；保留中间 BF16 舍入、END/WAIT、最终 store 可见性、源读结清及 L2 交付双重覆盖。拒绝错常量、错行、空洞、跳过 ReLU、陈旧 ACK 和提前发布。
+- [x] T026 [US1] [最终值与交付](guides/program.md#t026最终值与交付)：W5 和 Loader 由双槽 ELF 复算有序值图、逐行来源及 Frame/L2 覆盖。v3 纯矩阵直接 drain 到 Y，融合保留中间 BF16 和 END/WAIT。10 组实库窗口经独立逐位判定，48 个动态反例均被拒绝。v4 进展收据须重新封包，旧 v1/v2 路径不变；不代签短尾和性能。
 - [ ] T027 [US1] 从 `H/protocol/w5_c048_mode_tables_v1.json` 引用 `c048_tm12`，联动 `V/package/cu_progress.py`、`V/cosim/cu_exec_projection.py`、`H/rtl/top/vme_native_engine.sv` 的单实例和多实例父授权。B/C 以 VRF 来源跑 `12×11×5`，核对 120/110 B 输入、660 有效 MAC、12 行共 264 B 输出；非法模式、额外 K 步、掩码污染、少列与哨兵越界均拒绝。`16×16×6` 不可代替。
 - [ ] T028 [US1] 按 `H/verification/formal/cu/check_leaf.py` 验证实际入口、选择与发布保护，按 `H/verification/checkers/cu_execution_check.py` 和 `V/tests/test_cu_onetile_run.py` 复核 AT-03/04。提交同源新库的纯矩阵、两种 ReLU、非内置程序与短尾正反例；变异绕过发布或错代保护必须失败。此处只签 US1 功能切片。
 

@@ -8,15 +8,45 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from typing import NoReturn
+from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
 
-from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail, owner_key, uint
+from hardware.coral_nexus.verification.checkers.cu_edges_check import (
+  CaptureError,
+  events,
+  fail,
+  owner_key,
+  uint,
+)
+from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
 from pipeline_validator.cosim.memory_service import MEM_OP_READ, MEM_OP_WRITE
 from pipeline_validator.cosim.native_services import L2_SCOPE_EPOCH
+from pipeline_validator.package.cu_policy_contract import R5_SCHEMA
+
+if TYPE_CHECKING:
+  from pipeline_validator.cosim.cu_execution import CuProgram
 
 
 def _missing(reason: str) -> NoReturn:
   raise CaptureError("INCOMPLETE", reason)
+
+
+def _admitted_views(admission: dict, kernel: dict) -> dict[int, dict]:
+  bindings = kernel["setup_policy"]["bindings"]
+  views = {v["desc_index"]: v for v in admission["bindings"]}
+  regions = {r["name"]: r for r in kernel["frame_envelope"]["regions"]}
+  if len(views) != len(bindings) or len({v["binding_id"] for v in views.values()}) != len(bindings):
+    fail("W1 descriptor set differs from sealed bindings")
+  for i, operand in enumerate([*kernel["ins"], *kernel["outs"]]):
+    region, view = regions[operand["actual_view"]], views[i]
+    if (
+      view["frame_offset"] != region["offset"]
+      or view["bytes"] != region["size_bytes"]
+      or view["bytes"] != bindings[i]["byte_length"]
+      or view["dir_in"] != int(i < len(kernel["ins"]))
+    ):
+      fail("admitted operand layout differs from sealed Frame")
+  return views
 
 
 def _bind(
@@ -36,19 +66,7 @@ def _bind(
     fail("expected one admitted C2 Context on Tile 0")
   policy = kernel["setup_policy"]
   bindings = policy["bindings"]
-  views = {v["desc_index"]: v for v in admission["bindings"]}
-  regions = {r["name"]: r for r in kernel["frame_envelope"]["regions"]}
-  if len(views) != len(bindings) or len({v["binding_id"] for v in views.values()}) != len(bindings):
-    fail("W1 descriptor set differs from sealed bindings")
-  for i, operand in enumerate([*kernel["ins"], *kernel["outs"]]):
-    region, view = regions[operand["actual_view"]], views[i]
-    if (
-      view["frame_offset"] != region["offset"]
-      or view["bytes"] != region["size_bytes"]
-      or view["bytes"] != bindings[i]["byte_length"]
-      or view["dir_in"] != int(i < len(kernel["ins"]))
-    ):
-      fail("admitted operand layout differs from sealed Frame")
+  views = _admitted_views(admission, kernel)
 
   signals = facts["phases"]
   if len(signals) < 2:
@@ -394,3 +412,230 @@ def check_execution(
     }
   except (KeyError, IndexError) as exc:
     raise CaptureError("INCOMPLETE", f"missing execution evidence: {exc}") from exc
+
+
+def _r5_waits(common: list[dict], actions: list[dict], policy: dict) -> dict[int, int]:
+  """Join the multi-instance terminal bus by live event identity, not by response order."""
+  active = {}
+  chains = {}
+  for a in actions:
+    ctx, gen = owner_key(a["owner"])[1:3]
+    key = ctx, gen, a["logical_slot"], a["frame_generation"], a["incarnation"]
+    active[key] = a
+    if a["stage"] == "chain_open":
+      chains[a["move_key"]] = a
+  waits: dict[int, int] = {}
+  releases: dict[int, int] = {}
+  stored = set()
+  for row in common:
+    edge = row["edge"]
+    for event in events(row, "closure"):
+      stage = event["stage"]
+      if stage == "sf":
+        chain = chains.pop(uint(event, "move_key"), None)
+        if chain is None:
+          fail("unowned or duplicate chain settlement")
+        rule = policy["actions"][chain["action"]]
+        if (
+          uint(event, "abort", 1)
+          or uint(event, "ctx_slot") != chain["owner"]["ctx_slot"]
+          or uint(event, "ctx_generation") != chain["owner"]["ctx_generation"]
+          or uint(event, "phase_generation") != chain["grant_generation"]
+          or uint(event, "logical_chain") != chain["logical_chain"]
+          or uint(event, "logical_slot") != rule["logical_slot"]
+          or uint(event, "am_bank") != rule["bank"]
+          or not chain["accepted"] < edge < chain["published"]
+        ):
+          fail("stale or misordered chain settlement")
+      if stage not in ("w6", "wait", "wait_release"):
+        continue
+      key = (
+        uint(event, "ctx_slot"),
+        uint(event, "ctx_generation"),
+        uint(event, "logical_slot"),
+        uint(event, "frame_generation"),
+        uint(event, "incarnation"),
+      )
+      action = active.get(key)
+      if action is None or uint(event, "tile_id") or uint(event, "scope"):
+        fail("foreign Task, event or generation at W6")
+      tag, published = action["move_key"], action["published"]
+      if stage == "w6":
+        if (
+          tag in stored
+          or uint(event, "move_key") != tag
+          or edge != published
+          or not uint(event, "apply", 1)
+          or uint(event, "error_code")
+        ):
+          fail("stale or repeated W6 terminal")
+        stored.add(tag)
+      elif stage == "wait":
+        if (
+          tag in waits
+          or edge <= action["accepted"]
+          or uint(event, "fail", 1)
+          or uint(event, "park", 1) != int(edge < published)
+          or uint(event, "ok", 1) != int(edge >= published)
+        ):
+          fail("wrong incarnation or result of WAIT")
+        waits[tag] = edge
+      else:
+        if tag in releases or not uint(event, "ok", 1):
+          fail("duplicate or unsuccessful wakeup")
+        releases[tag] = edge
+  if chains or stored != releases.keys() or stored != waits.keys() or len(stored) != len(actions):
+    _missing("missing chain, W6 or matched WAIT proof")
+  # Same-edge events are a set. An immediate release can precede WAIT in the serialized row.
+  for action in actions:
+    tag = action["move_key"]
+    if releases[tag] != max(waits[tag], action["published"]):
+      fail("premature or delayed WAIT release")
+  return releases
+
+
+def _visible_stores(move: dict, proof: dict, vectors: list[dict], base: int, read_done: int) -> int | None:
+  """The bus carries aligned spans. Match each exact final store by its own dynamic ordinal."""
+  lo = base + move["frame_offset"]
+  hi = lo + move["length"]
+  stores = {}
+  for v in vectors:
+    if not v["write"] or v["address"] >= hi or v["address"] + v["length"] <= lo:
+      continue
+    if v["closed"] >= move["accepted"] and v["accepted"] <= read_done:
+      fail("Frame source reused before local read closure or store not visible before submit")
+    if v["closed"] < move["accepted"]:
+      stores[v["op_seq"]] = v
+  last = None
+  for run in proof["runs"]:
+    if not run["vector_store"]:
+      # Scalar stores have no vector response tap. Never credit a different covering store.
+      continue
+    store = stores.get(run["store_seq"] - 1)
+    start = lo + run["l2_offset"] - proof["l2_offset"]
+    if (
+      store is None
+      or store["address"] > start
+      or store["address"] + store["length"] < start + run["byte_length"]
+    ):
+      fail("missing visible final store for the delivered value version")
+    last = max(last or 0, store["closed"])
+  return last
+
+
+def check_r5_delivery(
+  rows: list[dict], window: dict, program: CuProgram, external: list[dict], progress: dict, passive: Path
+) -> list[dict]:
+  """After read_pair: reconcile proved value intervals with real P1 and Group delivery."""
+  from hardware.coral_nexus.verification.checkers.cu_multi_check import _window
+
+  instances = program.target["capabilities"]["physical_instance_count"]
+  multi = instances > 1
+  kernel = program.image.view["binding_manifest"]["kernels"][0]
+  policy = kernel["setup_policy"]
+  if policy["schema"] != R5_SCHEMA:
+    fail("expected a verified R5 release")
+  common = rows
+  work = 0
+  if multi:
+    common = _window(rows, window["first_edge"], window["status"]["0"]["posedge_count"], instances)
+  else:
+    for chain in progress["output_chains"]:
+      spec = policy["chains"][chain["logical_chain"]]
+      work += spec["m"] * spec["n"] * spec["k"]
+  tasks = window["admissions"]
+  demands = {t["owner"]["ctx_slot"]: work for t in tasks}
+  if any(uint(r, "ctx_slot") not in demands for r in external):
+    fail("external request from unscheduled Context")
+  # This authenticates the live owner, credit and every leg through local response,
+  # remote ACK, move terminal and durable publication, including the segment generations.
+  facts = _check_services(common, tasks, work=demands, outcome="done", multi=multi)
+  releases = _r5_waits(common, facts["actions"], policy) if multi else {}
+  result = []
+  for task in tasks:
+    owner = owner_key(task["owner"])
+    ctx, gen = owner[1:3]
+    views = _admitted_views(task, kernel)
+    signals = [s["edge"] for s in facts["phases"] if owner_key(s["owner"]) == owner]
+    input_released, ready = signals
+    actions = [a for a in facts["actions"] if owner_key(a["owner"]) == owner]
+    actions.sort(key=lambda a: a["accepted"])
+    if len(actions) != len(progress["submissions"]):
+      fail("action count differs from linked path")
+    moves = []
+    chain_done = {}
+    for action, submitted in zip(actions, progress["submissions"], strict=True):
+      index = submitted["action"]
+      rule = policy["actions"][index]
+      event = rule["event"]
+      stage = {"phase": "phase_open", "chain": "chain_open", "move": "submit"}[rule["kind"]]
+      settled = releases[action["move_key"]] if multi else action["published"]
+      if (
+        action["stage"] != stage
+        or action["action"] != index
+        or action["op_seq"] != submitted["seq"] - 1
+        or action["logical_slot"] != event
+        or action["incarnation"] != submitted["incarnation"]
+        or not input_released < ready
+        or settled >= ready
+      ):
+        fail("unexpected action identity or premature OUTPUT_READY")
+      if stage == "chain_open":
+        ordinal = submitted["chain"]
+        if multi and action["logical_chain"] != ordinal:
+          fail("chain differs from linked submit")
+        chain_done[ordinal, action["incarnation"]] = settled if multi else action["released"]
+      if stage != "submit":
+        continue
+      view = views[rule["binding"]]
+      if (
+        action["binding"] != view["binding_id"]
+        or action["binding_generation"] != view["binding_generation"]
+        or action["inbound"] != view["dir_in"]
+        or any(action[k] != submitted[k] for k in ("frame_offset", "l2_offset", "length"))
+        or (action["inbound"] and settled >= input_released)
+      ):
+        fail("move differs from admitted binding, generation, executed extent or phase")
+      moves.append({**action, "name": policy["bindings"][rule["binding"]]["name"]})
+    requests = [r for r in external if r["ctx_slot"] == ctx]
+    outputs = {}
+    for binding in policy["bindings"]:
+      if binding["access"] == "w":
+        name = binding["name"]
+        label = f"ctx{ctx}_{name}" if multi else name
+        outputs[name] = (passive / f"{label}.bin").read_bytes()
+    _pair_requests(moves, task, outputs, requests)
+    vectors = [v for v in facts["vectors"] if (v["ctx_slot"], v["ctx_generation"]) == (ctx, gen)]
+    outgoing = [m for m in moves if not m["inbound"]]
+    if len(outgoing) != len(progress["deliveries"]):
+      fail("missing or extra output transfer")
+    for move, proof in zip(outgoing, progress["deliveries"], strict=True):
+      if (
+        move["action"] != proof["action"]
+        or move["incarnation"] != proof["incarnation"]
+        or move["op_seq"] + 1 != proof["submit_seq"]
+        or any(chain_done.get(tuple(key), ready) >= move["accepted"] for key in proof["chains"])
+      ):
+        fail("output transfer preceded its producing chain's settlement")
+      legs = move["legs"]
+      read_done = max(leg["local_rsp"] for leg in legs)
+      ack = max(leg["remote_ack"] for leg in legs)
+      if not read_done < ack < move["terminal"] < move["published"] < ready:
+        fail("premature output delivery")
+      visible = _visible_stores(move, proof, vectors, facts["frame_bases"][ctx], read_done)
+      result.append({
+        "ctx_slot": ctx,
+        "ctx_generation": gen,
+        "frame_generation": task["frame_generation"],
+        "binding_generation": move["binding_generation"],
+        "action": move["action"],
+        "incarnation": move["incarnation"],
+        "last_vector_store_closed": visible,
+        "accepted": move["accepted"],
+        "source_read_done": read_done,
+        "last_remote_ack": ack,
+        "published": move["published"],
+        "wait_release": releases.get(move["move_key"]),
+        "output_ready": ready,
+      })
+  return result

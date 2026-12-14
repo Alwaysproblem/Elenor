@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -19,7 +19,7 @@ from typing import Any
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail, read_pair, uint
-from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution
+from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution, check_r5_delivery
 from hardware.coral_nexus.verification.checkers.cu_multi_check import check_multi
 from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
 from hardware.coral_nexus.verification.checkers.cu_terminals_check import (
@@ -41,6 +41,7 @@ from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.package import PackageError, parse_strict
 from pipeline_validator.package.binding_ir import canonical
 from pipeline_validator.package.cu_operand import operand_stream
+from pipeline_validator.package.cu_progress import report_digest
 
 REGRADE_SCHEMA = "cn_cu_regrade/v1"
 ASYMMETRIC_SCHEMA = "cn_cu_asymmetric_onetile/v1"
@@ -758,6 +759,49 @@ def grade_results(dest: Path, window: dict, cases: dict[int, Any], *, multi: boo
       fail(f"{dest}: {name}: {errors[:3]}")
 
 
+def _linked_path(progress: dict) -> Iterator[int]:
+  """Expand only the disjoint bounded loops accepted by the linked-word proof."""
+  start = 0
+  for loop in progress["loops"]:
+    yield from range(start, loop["header_offset"], 4)
+    start = loop["branch_offset"] + 4
+    for _ in range(loop["trip_count"]):
+      yield from range(loop["header_offset"], start, 4)
+  yield from range(start, 4 * progress["instruction_count"], 4)
+
+
+def _check_retired_path(
+  launch: InputLaunch,
+  retired: list[tuple[int, abi.NativeRetirement]],
+  deliveries: list[dict],
+  pins: tuple[int, ...],
+) -> None:
+  progress = launch.progress
+  expected = {ctx: enumerate(_linked_path(progress)) for ctx in pins}
+  waits = {(r["action"], r["incarnation"]): r["wait_seq"] for r in progress["deliveries"]}
+  # The WAIT itself may retire before an ACK. It is its *successor* that cannot cross
+  # the pending token. Static ordinals start at one and native op_seq starts at zero.
+  barriers = {
+    (r["ctx_slot"], waits[r["action"], r["incarnation"]]): r["published"] for r in deliveries
+  }
+  if len(barriers) != len(waits) * len(pins):
+    fail("missing per-owner output WAIT")
+  previous = dict.fromkeys(pins, 0)
+  base = launch.program.setup.text_base
+  for _, record in retired:
+    ctx, seq = record.field("ctx_slot"), record.field("op_seq")
+    if (
+      next(expected[ctx], None) != (seq, record.field("pc") - base)
+      or record.edge_ordinal < previous[ctx]
+    ):
+      fail("retirement differs from the linked dynamic path")
+    previous[ctx] = record.edge_ordinal
+    if record.edge_ordinal < barriers.pop((ctx, seq), 0):
+      fail("instruction after output WAIT retired before the matching terminal")
+  if barriers or any(next(path, None) is not None for path in expected.values()):
+    raise CaptureError("INCOMPLETE", "missing retirement from the linked dynamic path")
+
+
 def regrade_inputs(
   launch: InputLaunch,
   dest: Path,
@@ -773,13 +817,16 @@ def regrade_inputs(
   program = launch.program
   instances = program.target["capabilities"]["physical_instance_count"]
   multi = instances > 1
+  kernel = program.image.view["binding_manifest"]["kernels"][0]
+  if report_digest(launch.progress) != kernel["cu_progress"]["sha256"]:
+    raise CaptureError("input_error", "unverified CU progress proof")
   expected_inputs = {name: hashlib.sha256(data).hexdigest() for name, data in launch.inputs.items()}
   if expected_inputs != launch.identity["inputs_sha256"]:
     raise CaptureError("input_error", "input bytes changed since launch resolution")
   for run in (normal, passive):
     if not same_json(_extract_identity(run / "manifest.json"), launch.identity):
       raise CaptureError("input_error", f"{run}: wrong release, schedule, build or input identity")
-  window = read_pair(normal, passive, instances=instances)[1]
+  rows, window = read_pair(normal, passive, instances=instances)
   services = _read_json_object(normal / "services.json")
   if not same_json(services, _read_json_object(passive / "services.json")):
     fail("passive observation changed the service transcript")
@@ -794,6 +841,7 @@ def regrade_inputs(
     check_admissions(program, pins, window, services, multi=multi, require_overlap=False)
     owners = {(a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]}
     check_task_events(services["task_events"], owners)
+    delivery = check_r5_delivery(rows, window, program, services["requests"], launch.progress, passive)
     stats, errors = check_retirements(retired, owners, program.image.text, program.setup.text_base)
     if (
       errors
@@ -802,6 +850,7 @@ def regrade_inputs(
       or len(retired) != window["status"]["0"]["retire_records"]
     ):
       fail("retirements differ from admitted program or completion counts")
+    _check_retired_path(launch, retired, delivery, pins)
     sizes = {name: b.size_bytes for views in writable.values() for name, b in views.items()}
     if sizes.keys() != window["outputs"].keys() or any(
       (passive / f"{name}.bin").stat().st_size != size for name, size in sizes.items()
@@ -819,6 +868,7 @@ def regrade_inputs(
     "execution": "DONE",
     "numerics": grade,
     "performance": "NOT_EVALUATED",
+    "deliveries": delivery,
     "outputs": window["outputs"],
     "flags": window["flags"],
     "retirements": len(retired),

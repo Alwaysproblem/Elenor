@@ -7,7 +7,7 @@ import json
 import pytest
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
-from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution
+from hardware.coral_nexus.verification.checkers.cu_execution_check import _r5_waits, check_execution
 
 
 def _sample(blocks: int = 1, *, inplace: bool = False, refetch: bool = False, ctx: int = 0) -> dict:
@@ -321,3 +321,34 @@ def test_output_ready_waits_for_last_terminal_not_local_bank_read() -> None:
   case["facts"]["phases"][1]["edge"] = 127
   with pytest.raises(CaptureError, match=r"FAIL: .*OUTPUT_READY"):
     check_execution(**case)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_r5_wait_joins_by_incarnation_not_same_edge_serialization(parked):
+  action = _sample(0)["facts"]["actions"][0]
+  edge = action["published"]
+  key = {
+    "tile_id": 0,
+    "ctx_slot": 0,
+    "ctx_generation": 4,
+    "frame_generation": 3,
+    "logical_slot": 0,
+    "incarnation": 1,
+    "scope": 0,
+  }
+  release = dict(key, stage="wait_release", ok=1)
+  wait = dict(key, stage="wait", ok=int(not parked), park=int(parked), fail=0)
+  terminal = dict(key, stage="w6", move_key=0, apply=1, error_code=0)
+  rows = [
+    {"edge": edge - 1, "closure": [wait] if parked else []},
+    {"edge": edge, "closure": [release, terminal] if parked else [release, terminal, wait]},
+  ]
+  assert _r5_waits(rows, [action], {}) == {0: edge}
+  release["incarnation"] += 1
+  with pytest.raises(CaptureError, match="generation"):
+    _r5_waits(rows, [action], {})
+  release["incarnation"] -= 1
+  rows[1]["closure"].remove(release)
+  rows[0]["closure"].append(release)
+  with pytest.raises(CaptureError, match="premature"):
+    _r5_waits(rows, [action], {})

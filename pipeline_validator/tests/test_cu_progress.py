@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import struct
+import subprocess
+from copy import deepcopy
 
 import pytest
+import yaml
 
+from pipeline_validator.cosim.program_prepare import load_program_release
 from pipeline_validator.package.binding_ir import H, PackageError
-from pipeline_validator.package.cu_progress import audit_cu_progress
+from pipeline_validator.package.cu_progress import Value, audit_cu_progress
+from pipeline_validator.package.cu_values import OutputProof
+from pipeline_validator.package.instruction_coverage import decode_form
 
 C = {
   **{
@@ -215,3 +221,186 @@ def test_static_output_coverage_is_per_binding_not_the_union_across_outputs(dupl
   else:
     result = audit_cu_progress(text, entry_offset=0, policy=policy, frame_envelope=env)
     assert result["settled_l2_outputs"] == {"y": [[0, 4]], "z": [[0, 4]]}
+
+
+@pytest.fixture(scope="module")
+def linked_values(tmp_path_factory):
+  root = tmp_path_factory.mktemp("cu-values")
+  programs = {}
+  for name, n in (
+    ("cu_matmul_pure", 3),
+    ("cu_dual_full", 3),
+    ("cu_fuse_inplace", 1),
+    ("cu_affine_frame", 1),
+  ):
+    config = H / f"configs/cu_c2_n{n}.yaml"
+    binding = H / f"kernels/bindings/{name}_v3.yaml"
+    dest = root / name
+    subprocess.run(
+      [H / "scripts/cn.sh", "package", "--binding", binding, "--config", config, "--out", dest], check=True
+    )
+    release = load_program_release(dest / "release.yaml", dest, config_path=config)
+    image = release.packages["B"]
+    kernel = image.to_dict()["binding_manifest"]["kernels"][0]
+    words = [word for (word,) in struct.iter_unpack("<I", image.text)]
+    target = yaml.safe_load(config.read_bytes())
+    programs[name] = words, kernel["setup_policy"], kernel["frame_envelope"], target
+  return programs
+
+
+def _values(program):
+  words, policy, frame, target = program
+  return audit_cu_progress(
+    struct.pack(f"<{len(words)}I", *words),
+    entry_offset=0,
+    policy=policy,
+    frame_envelope=frame,
+    target=target,
+  )
+
+
+def test_direct_drain_delivers_every_distinct_row_after_its_wait(linked_values):
+  report = _values(linked_values["cu_matmul_pure"])
+  (delivery,) = report["deliveries"]
+  (chain,) = report["output_chains"]
+  assert chain["wait_seq"] < delivery["submit_seq"] < delivery["wait_seq"]
+  assert report["effective_forms"]["vse16.v"] == 16
+  assert "vfmax.vv" not in report["effective_forms"] and "vfadd.vv" not in report["effective_forms"]
+  versions = report["value_versions"]
+  rows = []
+  for run in delivery["runs"]:
+    assert run["l2_offset"] == run["first_lane"] * 2 == len(rows) * 32
+    assert run["byte_length"] == 32 and run["store_seq"] < chain["wait_seq"]
+    producer = versions[str(run["version"])]
+    assert report["value_nodes"][producer["node"]]["op"] == "narrow_rne"
+    (drain,) = producer["in"]
+    row = versions[str(drain)]
+    assert row["seed_seq"] == chain["seed_seq"]
+    rows.append(row["row"])
+  assert rows == list(range(16))
+
+
+@pytest.mark.parametrize(
+  ("fault", "code"),
+  [
+    ("duplicate", "CU_OPERATION_DRAIN"),
+    ("no_store", "CU_CHAIN_ORDER"),
+    ("before_wait", "CU_CHAIN_NOT_CLOSED"),
+    ("early_ready", "CU_PHASE_ORDER"),
+    ("missing_tail", "CU_OUTPUT_ORDER|CU_DATA_PROVENANCE"),
+    ("wrong_occurrence", "CU_OUTPUT_ORDER"),
+    ("second_move", "CU_OUTPUT_ORDER"),
+    ("rewrite_in_flight", "CU_MOVE_IN_FLIGHT"),
+  ],
+)
+def test_direct_publication_has_no_identity_bypass(linked_values, fault, code):
+  program = deepcopy(linked_values["cu_matmul_pure"])
+  words, policy, _, _ = program
+  wait = words.index(csr("event.wait", 3))
+  submit = words.index(csr("cu.action.submit", 4))
+  ack = words.index(csr("event.wait", 4))
+  ready = words.index(csr("phase.signal", 1))
+  if fault == "duplicate":
+    words[words.index(addi(5, 5, 1))] = addi(5, 5, 0)
+  elif fault == "no_store":
+    words[next(i for i, w in enumerate(words) if decode_form(w) == "vse16.v")] = addi(0, 0, 0)
+  elif fault == "before_wait":
+    words[wait], words[submit] = words[submit], words[wait]
+  elif fault == "early_ready":
+    words[ack], words[ready] = words[ready], words[ack]
+  elif fault == "missing_tail":
+    policy["actions"][4]["byte_length"] -= 2
+  elif fault == "wrong_occurrence":
+    policy["outputs"][0]["value"]["in"][0]["occurrence"] += 1
+  elif fault == "second_move":
+    words[ready:ready] = [words[submit], words[ack]]
+  else:
+    # t1 points just beyond Y after the final row. A halfword store into its last lane
+    # must be refused while that very version is pinned as an outbound source.
+    imm = (-2) & 4095
+    words.insert(ack, ((imm >> 5) << 25) | (6 << 15) | (1 << 12) | ((imm & 31) << 7) | 0x23)
+  with pytest.raises(PackageError, match=code):
+    _values(program)
+
+
+@pytest.mark.parametrize("fault", ["sign", "skip", "add", "cross_chain", "swapped_lanes", "wrong_order"])
+def test_permuted_rows_and_lookalike_postprocessing_do_not_prove_relu(linked_values, fault):
+  program = deepcopy(linked_values["cu_dual_full"])
+  words, policy, _, _ = program
+  outputs = policy["outputs"]
+  vmax = next(i for i, w in enumerate(words) if decode_form(w) == "vfmax.vv")
+  if fault == "sign":
+    outputs[0]["value"]["in"][0]["in"][1]["bits"] = 1 << 31
+  elif fault == "skip":
+    words[vmax] = addi(0, 0, 0)
+  elif fault == "add":
+    affine = linked_values["cu_affine_frame"][0]
+    add = next(w for w in affine if decode_form(w) == "vfadd.vv")
+    words[vmax] = (words[vmax] & ((1 << 26) - 1)) | (add & (63 << 26))
+  elif fault == "cross_chain":
+    outputs[0]["value"], outputs[1]["value"] = outputs[1]["value"], outputs[0]["value"]
+  elif fault == "swapped_lanes":
+    a, b = [i for i, w in enumerate(words) if decode_form(w) == "lhu"][:2]
+    words[a], words[b] = words[b], words[a]
+  else:
+    outputs[1]["value"]["in"][0]["in"].reverse()
+  with pytest.raises(PackageError, match="CU_OUTPUT_ORDER|CU_DATA_PROVENANCE"):
+    _values(program)
+
+
+def test_inplace_requires_c16_not_a_repeated_post_stripe(linked_values):
+  program = deepcopy(linked_values["cu_fuse_inplace"])
+  report = _values(program)
+  (chain,) = report["output_chains"]
+  (move,) = report["deliveries"]
+  assert all(chain["wait_seq"] < run["store_seq"] < move["submit_seq"] for run in move["runs"])
+  words = program[0]
+  # Leave the full set of opcodes and the ReLU intact; advance the FP32 stripe by
+  # zero instead of 32. Coverage of the destination does not prove its source.
+  advance = words.index(addi(5, 5, 32))
+  words[advance] = addi(5, 5, 0)
+  with pytest.raises(PackageError, match="CU_OUTPUT_ORDER"):
+    _values(program)
+
+
+@pytest.mark.parametrize("fault", ["bias", "reverse_ops", "reuse_first_input"])
+def test_vector_proof_checks_the_actual_linked_computation_per_slice(linked_values, fault):
+  program = deepcopy(linked_values["cu_affine_frame"])
+  words = program[0]
+  if fault == "bias":
+    i = next(i for i, w in enumerate(words) if decode_form(w) == "lui" and w >> 12 == 0x3F800)
+    words[i] ^= 1 << 12
+  elif fault == "reverse_ops":
+    mul = next(i for i, w in enumerate(words) if decode_form(w) == "vfmul.vv")
+    words[mul], words[mul + 1] = words[mul + 1], words[mul]
+  else:
+    # Second dynamic MOVE: change only its L2 parameter source to x0.
+    positions = [i for i, w in enumerate(words) if w == csr("cu.param.l2_offset", 31, True)]
+    words[positions[2]] = csr("cu.param.l2_offset", 0, True)
+  with pytest.raises(PackageError, match="CU_OUTPUT_ORDER"):
+    _values(program)
+
+
+def test_late_ack_does_not_settle_a_reused_event_or_relabel_prior_bytes(linked_values):
+  _, policy, _, _ = deepcopy(linked_values["cu_affine_frame"])
+  policy["outputs"][0]["value"] = {
+    "op": "copy",
+    "in": [{"op": "binding_in", "binding": 0, "offset": 0, "byte_length": 32, "dtype": "bf16"}],
+  }
+  proof = OutputProof(policy)
+  # Two disjoint dynamic subranges share a token, not a delivered version.
+  for occurrence in (1, 2):
+    off = 16 * (occurrence - 1)
+    seq = 10 * occurrence
+    source = proof.ingress(0, occurrence, off, off, seq, 4)
+    frame = 1024 + off
+    value = Value("data", writer=seq + 1, term=source.shift(-512))
+    proof.submit(1, occurrence, frame, off, 16, iter([(frame, frame + 16, value)]), 12, seq + 2)
+    if occurrence == 2:
+      with pytest.raises(PackageError, match="stale"):
+        proof.delivered(1, 1, 16, seq + 3)
+      with pytest.raises(PackageError, match="not settled"):
+        proof.publish(20)
+    proof.delivered(1, occurrence, 16, seq + 4)
+  proof.publish(20)
+  assert [(m["l2_offset"], m["runs"][0]["version"]) for m in proof.deliveries] == [(0, 10), (16, 20)]

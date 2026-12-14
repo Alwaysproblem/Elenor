@@ -28,21 +28,21 @@ from .cu_policy_contract import (
   validate_operation_policy,
   validate_r5_policy,
 )
+from .cu_values import OutputProof, Term
 from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
 
 VERSION = "cn_cu_progress_audit/v2"
-R5_VERSION = "cn_cu_progress_audit/v4"
+R5_VERSION = "cn_cu_progress_audit/v5"
 _PARENTS = {"vtzero": "seed", "vtfmm.alt.tvv": "mac", "vtmv.v.t": "drain"}
 _SELECT = "nexus.cu.chain.select"
 _V3_ONLY_KEYS = ("entry_class", "operations", "views", "chains", "outputs")
-_TRANSFORM_FORMS = {
-  "fmax": "vfmax.vv",
-  "fadd": "vfadd.vv",
-  "fsub": "vfsub.vv",
-  "fmul": "vfmul.vv",
-  "fdiv": "vfdiv.vv",
-  "fmacc": "vfmacc.vv",
-  "narrow_rne": "vfncvtbf16.f.f.w",
+_FP_TRANSFORMS = {
+  "vfmax.vv": "fmax",
+  "vfadd.vv": "fadd",
+  "vfsub.vv": "fsub",
+  "vfmul.vv": "fmul",
+  "vfdiv.vv": "fdiv",
+  "vfmacc.vv": "fmacc",
 }
 _Owner = tuple[int, int]  # action index and event incarnation within this Context
 # The full-block FP32→BF16 drain geometry of the supported reference modes.
@@ -113,32 +113,8 @@ def check_r5_policy(
   )
 
 
-def _inspect_r5_expr(node: dict[str, Any], path: str) -> tuple[set[tuple[int, int]], set[str], bool]:
-  """Collect (chain, occurrence) leaves, value-creating ops, and whether FP32 arithmetic ran."""
-  op = node["op"]
-  if op == "binding_select":
-    raise PackageError("CU_UNSUPPORTED_FEATURE", path, "input-derived binding_select requires T032 audit")
-  if op == "chain_acc":
-    return {(node["chain"], node["occurrence"])}, set(), False
-  if op in ("binding_in", "const_fp32", "const_bf16"):
-    return set(), set(), False
-  chains: set[tuple[int, int]] = set()
-  transforms: set[str] = set()
-  has_arith = False
-  for idx, child in enumerate(node["in"]):
-    c_chains, c_transforms, c_arith = _inspect_r5_expr(child, f"{path}.in[{idx}]")
-    chains |= c_chains
-    transforms |= c_transforms
-    has_arith = has_arith or c_arith
-  if op in _TRANSFORM_FORMS:
-    transforms.add(op)
-  if op in ("fmax", "fadd", "fsub", "fmul", "fdiv", "fmacc"):
-    has_arith = True
-  return chains, transforms, has_arith
-
-
-def _check_r5_supported_subset(policy: dict[str, Any]) -> list[dict[str, Any]]:
-  """Explicitly refuse features deferred to T026, T027, T029 and T032."""
+def _check_r5_supported_subset(policy: dict[str, Any]) -> None:
+  """Fail closed on operand preload and unproved matrix modes or tails."""
   for idx, chain in enumerate(policy["chains"]):
     if chain["source"] != "vrf":
       raise PackageError(
@@ -160,47 +136,6 @@ def _check_r5_supported_subset(policy: dict[str, Any]) -> list[dict[str, Any]]:
         f"operations[{idx}].mode",
         f"mode {row['mode']!r} requires T027 audit (only full-block reference TK2 is supported)",
       )
-  has_matrix = bool(policy["chains"])
-  output_specs: list[dict[str, Any]] = []
-  for idx, seg in enumerate(policy["outputs"]):
-    path = f"outputs[{idx}]"
-    chains, transforms, has_arith = _inspect_r5_expr(seg["value"], path + ".value")
-    if has_matrix:
-      if not chains:
-        raise PackageError(
-          "CU_UNSUPPORTED_FEATURE", path + ".value", "matrix output must reference a settled chain"
-        )
-      if len(chains) > 1:
-        raise PackageError("CU_DATA_PROVENANCE", path + ".value", "mixing independent chain results")
-      if not has_arith:
-        raise PackageError(
-          "CU_UNSUPPORTED_FEATURE",
-          path + ".value",
-          "direct matrix output publication without postprocessing requires T026 audit",
-        )
-      if (
-        seg["dtype"] != "bf16"
-        or seg["layout"] != "contiguous_row_major"
-        or seg["shape"] != [_DRAIN_ROWS, _DRAIN_ROWS]
-      ):
-        raise PackageError(
-          "CU_UNSUPPORTED_FEATURE", path, "T023 matrix outputs require full 16x16 contiguous BF16 blocks"
-        )
-      chain_ord, occurrence = next(iter(chains))
-    else:
-      chain_ord, occurrence = None, None
-    output_specs.append(
-      {
-        "binding": seg["binding"],
-        "l2_offset": seg["l2_offset"],
-        "byte_length": seg["byte_length"],
-        "chain": chain_ord,
-        "occurrence": occurrence,
-        "transforms": transforms,
-        "has_arith": has_arith,
-      }
-    )
-  return output_specs
 
 
 @dataclass(frozen=True)
@@ -209,6 +144,8 @@ class Value:
   n: int | None = None
   writer: int = -1
   owner: _Owner | None = None
+  term: Term | None = None
+  vector_store: bool = False
 
 
 ZERO = Value("const", 0)
@@ -267,7 +204,7 @@ class Memory:
     for _, _, v in self.parts(a, b, pc):
       if result is None:
         result = v
-      elif (result.tag, result.n, result.owner) != (v.tag, v.n, v.owner):
+      elif (result.tag, result.n, result.owner, result.term) != (v.tag, v.n, v.owner, v.term):
         _fail("CU_DATA_PROVENANCE", pc, "one load spans distinct logical values")
     assert result is not None
     return result
@@ -554,7 +491,7 @@ def inspect_cu_progress(
   policy_sha256: str | None = None
   terminal_limit = None
   single_instance = False
-  r5_outputs: list[dict[str, Any]] = []
+  proof = None
   if multi or v3:
     from ..cosim.cu_budget import CuCapacity
 
@@ -568,7 +505,8 @@ def inspect_cu_progress(
       validate_frame_envelope(frame_envelope, "$")
       if frame_envelope["reserved_bytes"] != policy["frame_bytes"]:
         raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope.reserved_bytes")
-      r5_outputs = _check_r5_supported_subset(policy)
+      _check_r5_supported_subset(policy)
+      proof = OutputProof(policy)
       single_instance = target["capabilities"]["physical_instance_count"] == 1
     else:
       checked = check_operation_policy(policy, target, len(text))
@@ -653,7 +591,7 @@ def inspect_cu_progress(
   settled_l2: dict[int, list[tuple[int, int]]] = {
     i: [] for i, binding in enumerate(policy["bindings"]) if "w" in binding["access"]
   }
-  destinations = {idx: Memory(frame_envelope) for idx in settled_l2} if (multi or v3) else {}
+  destinations = {idx: Memory(frame_envelope) for idx in settled_l2} if multi else {}
   scalar_sources: dict[int, set[int]] = {}
   stack_region: str | None = None
   touched_nonstack: set[str] = set()
@@ -764,6 +702,13 @@ def inspect_cu_progress(
       check_view(start, length, write=False)
     check_frame(start, length)
     v = memory.get(start, start + length, pc)
+    if proof is not None:
+      term = proof.check_width(v.term, align, pc).shift(start // align)
+      if v.tag == "C":
+        if v.owner not in matrix.complete:
+          _fail("CU_CHAIN_NOT_CLOSED", pc, "unsettled drain value")
+        proof.read_output(start, start + length)
+      return Value("input" if v.tag == "input" else "data", term=term)
     if stream is not None and v.tag == "input":
       if op != "vle16.v" or lmul != 2 or vl != 16:
         _fail("CU_OPERAND_LOAD", pc, "a full e16,m2 row is required even for a masked MAC")
@@ -792,6 +737,30 @@ def inspect_cu_progress(
     check_frame(start, length, v)
     if r["kind"] == "input" or v.tag in ("unknown", "frame", "operand"):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
+    if proof is not None:
+      term = proof.literal(align, v.n) if v.tag == "const" and v.n is not None else v.term
+      stored = proof.check_width(term, align, pc).shift(-(start // align))
+      if v.tag == "drain":
+        row_value = matrix.store_row(v, start, length, pc)
+        v = Value("C", row_value.n, seq, row_value.owner, stored, vector_store=True)
+        c_stores += 1
+      else:
+        v = Value(
+          "data",
+          writer=seq if r["kind"] == "output" else -1,
+          term=stored,
+          vector_store=op == "vse16.v",
+        )
+      if r["kind"] == "output":
+        if 1 in phases:
+          _fail("CU_OUTPUT_ORDER", pc, "write after publication")
+        # A direct drain may be final, but is not eligible for a move until END and WAIT.
+        proof.write_output(start, start + length, v.tag == "C", pc)
+        egress.put(start, start + length, Value("dirty"))
+        if v.tag != "C":
+          post_stores += 1
+      memory.put(start, start + length, v)
+      return
     if v.tag == "Cbf16":
       _fail("CU_DATA_PROVENANCE", pc, "unwidened C cannot initialize a postprocessing stripe")
     if v.owner is not None and v.tag in ("Cread", "post"):
@@ -959,14 +928,12 @@ def inspect_cu_progress(
           if incoming and stream is not None:
             stream.submit(rs, pc)
           if not incoming:
-            if tracked_matrix:
+            if proof is not None:
+              proof.submit(rs, issued[e] + 1, off, ext, size, memory.parts(off, off + size, pc), pc, seq)
+            elif tracked_matrix:
               for _, _, output in memory.parts(off, off + size, pc):
                 if output.tag != "post" or output.owner not in matrix.complete:
                   _fail("CU_OUTPUT_ORDER", pc, "C is not final Y")
-            elif v3:
-              for _, _, output in memory.parts(off, off + size, pc):
-                if output.tag not in ("const", "input", "computed"):
-                  _fail("CU_OUTPUT_ORDER", pc, "unproved vector output value")
             else:
               v = memory.get(off, off + size, pc)
               if matrix.chains and v.tag != "post":
@@ -981,6 +948,13 @@ def inspect_cu_progress(
           matrix.open(rs, issued[e] + 1, pc)
         pending[e] = Pending(pc, iteration, off, ext, size)
         issued[e] += 1
+        if proof is not None:
+          submit = {"seq": seq, "action": rs, "incarnation": issued[e]}
+          if kind == "move":
+            submit.update(frame_offset=off, l2_offset=ext, length=size)
+          elif kind == "chain":
+            submit["chain"] = matrix.chains.index(rs)
+          proof.submissions.append(submit)
         if kind == "phase":
           # WAIT may occur much later. A group cannot be granted while an
           # input producer for this generation is still a future instruction.
@@ -1007,11 +981,16 @@ def inspect_cu_progress(
         waited[rs] += 1
         if row["kind"] == "move" and row["direction"] == "l2_to_frame":
           source = (producer, waited[rs]) if stream is not None else None
-          memory.put(off, off + size, Value("input", owner=source))
+          incoming_term = (
+            proof.ingress(producer, waited[rs], off, completed.l2_offset, seq, pc) if proof else None
+          )
+          memory.put(off, off + size, Value("input", owner=source, term=incoming_term))
         if row["kind"] == "move" and row["direction"] == "frame_to_l2":
           egress.put(off, off + size, Value("settled"))
           _settle(settled_l2[row["binding"]], completed.l2_offset, completed.l2_offset + size)
-          if tracked_matrix:
+          if proof is not None:
+            proof.delivered(producer, waited[rs], pc, seq)
+          elif tracked_matrix:
             delta = completed.l2_offset - off
             for lo, hi, output in memory.parts(off, off + size, pc):
               assert output.n is not None
@@ -1019,10 +998,6 @@ def inspect_cu_progress(
               destinations[row["binding"]].put(
                 lo + delta, hi + delta, Value("post", output.n + delta, owner=output.owner)
               )
-          elif v3:
-            delta = completed.l2_offset - off
-            for lo, hi, output in memory.parts(off, off + size, pc):
-              destinations[row["binding"]].put(lo + delta, hi + delta, Value(output.tag))
         if row["kind"] == "phase":
           matrix.begin(
             row["instances"], seq, phase_ordinal=matrix.phase_actions.index(producer) if v3 else None
@@ -1030,6 +1005,8 @@ def inspect_cu_progress(
           buffered_phase = None
         if row["kind"] == "chain":
           matrix.wait(producer, pc)
+          if proof is not None:
+            proof.settle_chain(matrix.chains.index(producer), waited[rs], seq)
       elif op == "nexus.phase.signal":
         if rs not in (0, 1) or rs in phases:
           _fail("CU_PHASE_ORDER", pc, "invalid or duplicate publication")
@@ -1056,7 +1033,9 @@ def inspect_cu_progress(
                 pc,
                 f"{binding['name']}: settled {ranges}, expected [0,{binding['byte_length']})",
               )
-          if tracked_matrix:
+          if proof is not None:
+            proof.publish(pc)
+          elif tracked_matrix:
             frame_outputs = (
               part
               for region in memory.regions
@@ -1065,34 +1044,6 @@ def inspect_cu_progress(
             )
             matrix.check_y(frame_outputs, pc, "Frame")
             matrix.check_y((run for dest in destinations.values() for run in dest.runs), pc, "L2")
-          if v3:
-            claimed_owners: set[_Owner] = set()
-            for seg in r5_outputs:
-              for t_op in seg["transforms"]:
-                if not counts[_TRANSFORM_FORMS[t_op]]:
-                  _fail("CU_OUTPUT_ORDER", pc, f"declared output transform {t_op!r} never executed")
-              b_idx = seg["binding"]
-              l2_lo = seg["l2_offset"]
-              l2_hi = l2_lo + seg["byte_length"]
-              parts = destinations[b_idx].parts(l2_lo, l2_hi, pc)
-              if tracked_matrix:
-                assert seg["chain"] is not None and seg["occurrence"] is not None
-                expected_owner = (matrix.chains[seg["chain"]], seg["occurrence"] + 1)
-                if expected_owner not in matrix.complete or expected_owner in claimed_owners:
-                  _fail("CU_OUTPUT_ORDER", pc, "output segment references unsettled or duplicate chain")
-                covered: list[tuple[int, int]] = []
-                for lo, hi, delivered in parts:
-                  if delivered.tag != "post" or delivered.owner != expected_owner or delivered.n is None:
-                    _fail("CU_OUTPUT_ORDER", pc, "delivered L2 segment does not match declared chain")
-                  _settle(covered, lo - delivered.n, hi - delivered.n)
-                if covered != [(0, _BLOCK_BYTES)]:
-                  _fail("CU_CHAIN_OUTPUT_INCOMPLETE", pc, "L2 segment does not cover full C block")
-                claimed_owners.add(expected_owner)
-              elif seg["has_arith"]:
-                if any(delivered.tag != "computed" for _, _, delivered in parts):
-                  _fail("CU_OUTPUT_ORDER", pc, "declared vector arithmetic output lacks computed values")
-            if tracked_matrix and claimed_owners != matrix.complete:
-              _fail("CU_CHAIN_OUTPUT_INCOMPLETE", pc, "outputs do not cover every completed matrix chain")
         phases.add(rs)
       elif op == "nexus.task.ret":
         if (
@@ -1135,6 +1086,11 @@ def inspect_cu_progress(
         v = Value("const", x.n << rt, pc)
       elif op == "xor" and rs == rt:
         v = Value("const", 0, pc)
+      elif proof is not None and x.term is not None and op == "slli" and rt == 16:
+        bf16 = proof.check_width(x.term, 2, pc)
+        v = Value("data", writer=pc, term=proof.transform("widen_bf16_fp32", (bf16,), seq, pc))
+      elif x.term is not None and op == "addi" and imm == 0:
+        v = Value("data", writer=pc, term=x.term)
       elif op == "slli" and x.tag == "Cbf16" and rt == 16:
         v = Value("Cread", x.n, pc, x.owner)
       elif (
@@ -1174,7 +1130,7 @@ def inspect_cu_progress(
       v = load(rs, imm, 2, 2)
       if rd:
         # An ordinal is provenance, never a concrete GPR value.
-        gpr[rd] = Value(v.tag, v.n if v.owner is not None else None, pc, v.owner)
+        gpr[rd] = Value(v.tag, v.n if v.owner is not None else None, pc, v.owner, v.term)
     elif op in ("sw", "sh"):
       simm = ((w >> 25) << 5) | rd
       length = 4 if op == "sw" else 2
@@ -1227,6 +1183,9 @@ def inspect_cu_progress(
       if not vl or modes != (mac_mode if step == "mac" else acc_mode):
         _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "matrix mode not configured")
       owner = matrix.parent(step, pc, seq, mode_name, vl, mt, rowid)
+      if proof is not None and step == "seed":
+        assert matrix.grant is not None
+        proof.seed(matrix.chains.index(owner[0]), owner[1], matrix.grant.phase_generation, seq)
       if step == "mac" and stream is not None:
         # VTFMM_ALT: A is vs2 (bits 24:20), B is vs1 (19:15).
         stream.mac(owner[0], rt, rs, vread, pc)
@@ -1238,18 +1197,36 @@ def inspect_cu_progress(
       elif step == "drain":
         if stream is not None:
           stream.drain(owner[0], pc)
-        vwrite(rd, 4, 32, 16, Value("row", rowid, owner=owner))
+        assert rowid is not None
+        acc = proof.drain(matrix.chains.index(owner[0]), owner[1], rowid, seq, pc) if proof else None
+        vwrite(rd, 4, 32, 16, Value("row", rowid, owner=owner, term=acc))
     elif op == "vfncvtbf16.f.f.w":
       if not vl or sew != 16:
         _fail("CU_VECTOR_MODE", pc, "BF16 narrowing requires known 16-bit configuration")
       v = vread(rt, 32, vl)
-      vwrite(rd, lmul, 16, vl, Value("drain", v.n, owner=v.owner) if v.tag == "row" else v)
-    elif op in ("vfmax.vv", "vfmul.vv", "vfadd.vv", "vfsub.vv", "vfdiv.vv", "vfmacc.vv"):
+      if proof is not None:
+        narrowed = proof.transform("narrow_rne", (proof.check_width(v.term, 4, pc),), seq, pc)
+        v = Value("drain", v.n, owner=v.owner, term=narrowed) if v.tag == "row" else Value(
+          "data", term=narrowed
+        )
+      elif v.tag == "row":
+        v = Value("drain", v.n, owner=v.owner)
+      vwrite(rd, lmul, 16, vl, v)
+    elif op in _FP_TRANSFORMS:
       if sew != 32 or not vl:
         _fail("CU_VECTOR_MODE", pc, "expected nonempty FP32 vector")
-      regs = (rs, rt, rd) if op == "vfmacc.vv" else (rs, rt)
+      # Ordinary RVV syntax is vd, vs2, vs1. Fused multiply-add is vd(acc), vs1, vs2.
+      regs = (rd, rs, rt) if op == "vfmacc.vv" else (rt, rs)
       operands = [vread(k, 32, vl) for k in regs]
       tags = {value.tag for value in operands}
+      if proof is not None:
+        if not tags <= {"input", "data"}:
+          _fail("CU_DATA_PROVENANCE", pc, "direct matrix FP32 arithmetic is not authorized")
+        args = tuple(proof.check_width(value.term, 4, pc) for value in operands)
+        result = proof.transform(_FP_TRANSFORMS[op], args, seq, pc)
+        vwrite(rd, lmul, 32, vl, Value("data", term=result))
+        i += 1
+        continue
       if not tags <= {"const", "input", "Cread", "post", "computed"}:
         _fail("CU_DATA_PROVENANCE", pc, "not an initialized arithmetic operand")
       origins = {(value.owner, value.n) for value in operands if value.owner is not None}
@@ -1320,6 +1297,7 @@ def inspect_cu_progress(
       {"operation": index, "pc": parent_pc, "mt": mt, "tn": tn, "count": count}
       for (index, parent_pc, mt, tn), count in sorted(matrix.parents.items())
     ]
-  if v3:
+  if proof is not None:
+    report.update(proof.report())
     return CuProgressInspection(report, proven_stack_low, proven_stack_top)
   return CuProgressInspection(report, stack_min or 0, stack_top or 0)

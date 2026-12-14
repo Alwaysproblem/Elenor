@@ -121,14 +121,14 @@ CN_BUILD_CU_R5=1 "$H/scripts/cn.sh" build --config "$CFG" --out "$E/build"
 
 ```bash
 H=hardware/coral_nexus
-E=out/coral_nexus/T025/runner-MiFaGx
+E=out/coral_nexus/T026/value-YAbJKa
 O=$(mktemp -d out/coral_nexus/input-replay-XXXXXX)
 "$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/novel.yaml" \
   --config "$H/configs/cu_c2_n1.yaml" --backend rtl --rtl-tile-mask 0x1 \
   --library "$E/libs/n1/libcn_cosim.so" --out "$O"
 ```
 
-上面是 [Context 1 选 A 槽](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/plans/novel.yaml)的 `2X+2`。`inputs` 给出每个只读全局名的 `path` 与 `sha256`，字节数与权限均按封印检查。N=1 不改全局名；N>1 的 Context 0 仍用原名，Context 1 加 `ctx1_`。见[反序双 Task](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/plans/quota.yaml)。多实例输出文件始终带 `ctx0_` 或 `ctx1_`，不能按回包顺序或 flags 归属。
+上面是 [Context 1 选 A 槽](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/novel.yaml)的 `2X+2`。`inputs` 给出每个只读全局名的 `path` 与 `sha256`，字节数与权限均按封印检查。N=1 不改全局名；N>1 的 Context 0 仍用原名，Context 1 加 `ctx1_`。见[反序双 Task](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/quota.yaml)。多实例输出文件始终带 `ctx0_` 或 `ctx1_`，不能按回包顺序或 flags 归属。
 
 **退出码与判定。** 此例预期返回 1（受控完成、未授予 PASS）。`report.json` 应为 `execution=DONE`，`numerics`、`performance`、`verdict` 均为 `NOT_EVALUATED`，没有 `run_end.json`。检查 `normal/`、`passive/` 的 `Y.bin`、`window.json`、`services.json` 及 `retirements.jsonl`。同为 1 的 `FAIL` 是错误，不是一次未评分的成功交付。超时返回 2；输入非法返回 3。
 
@@ -141,3 +141,17 @@ N=3 两 Task 各申请 2 台，首次[旧判据失败](../../../out/coral_nexus/
 [收据](../../../out/coral_nexus/T025/runner-MiFaGx/receipt.json)：`sources verify` 224 项、注册 W5 624 项、W7 668 项通过。120 项定向测试包含在注册结果内。隔离提交门 validator 1,764 项通过（含 29 项锁定容器补跑），另有一项 prefill 不适用。改动文件钩子通过，全量钩子失败项与 T015 一致。实库复用 T024 的已锁定构建，5 次开探针对照覆盖 81,815 拍；[17 份 Perfetto 与双槽反汇编](../../../out/coral_nexus/T025/runner-MiFaGx/trial-2/derived/)共核对 21,057 条退休记录。入口组合门冷重放 `PROVED`，不扩大 T024 形式化结论，不替代 T026 的静态最终值证明。
 
 归档 `~/.local/share/coral-nexus/archives/T025/runner-MiFaGx-r2.tar.gz`，SHA-256 `2f29135ff5bebb40d4a15b9fa8c70c9d1c39262ae9e6a50a3a1c0e07568fbf2b`。空目录解包后执行 `bash out/coral_nexus/T025/runner-MiFaGx/archive.sh replay`。断网只读复算两次一致，撤去实库、B 槽控制面、输入、服务记录、输出或形式证明各返回 2。
+
+### T026：最终值与交付
+
+新包沿用已批 `cn_cu_setup_policy/v3` 和执行表 v3，链接进展收据升为 `cn_cu_progress_audit/v5`。旧 v1、v2 策略的收据不变。T025 的 v4 进展收据只能在原归档重放；当前入口须由 W5 从原始输入重新封包，不能只改版本号。上面的运行命令已指向新包。
+
+**为什么能直接输出。** [纯矩阵程序](../../../hardware/coral_nexus/kernels/library/cu/cu_matmul_pure_v3.S)把 FP32 累加值按 RNE 收窄后，16 行直接写入 Y。`narrow_rne(chain_acc)` 是该段声明的最终值；写完还须等本链 END、WAIT 和最后一次 store 可见。融合程序则必须在 WAIT 后读取 C16，逐位扩宽、与正零做 `vfmax.vv`，再按 RNE 收窄。用加零替代、只在别处执行一次 `vfmax`、写错行、跳过中间舍入或覆盖未读 C16 都不成立。
+
+[进展证明](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/packages/cu_matmul_pure_v3/B/cu_progress.json)中，`value_nodes` 共享有序表达式，`value_versions` 用动态指令序号区分同一 PC 的不同迭代。`output_chains` 在单 Task 证明内记录静态授予序号、逻辑链、incarnation、有效形状与掩码；静态授予序号不是实机代次。`deliveries` 在提交时固定 Frame 源版本和目标字节，按动作和 incarnation 消费完成，独立核对 Frame 最后一次写和各可写 L2 区间的精确覆盖。实跑再用真实 owner、Frame/binding generation、链和握手记录复核；只读副本、计算版本和传输完成不能混为一项。
+
+在 [N=3 纯矩阵实库窗口](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/runs/pure/report.json)中，最后一次向量写应答在 DUT 第 3658 拍，提交 3671、本地读结清 3816、最后远端 ACK 3825、成功终态与 WAIT 释放 3828、`OUTPUT_READY` 3830。WAIT 自己可早于 ACK 退休；校验的是后继指令不得越过未完成的 WAIT。同拍即取的 WAIT 和释放在原始行内没有先后顺序，首轮误拒窗口保留，修正后原样复判。N=1 无独立 WAIT 释放探针，字段保留 `null`；不能把后继退休拍当作释放拍。
+
+**功能证据。** [10 组实库窗口](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/verified.json)独立按 C047 比特模型核对输出和分账 flags。纯矩阵 486 条退休、16 次直接 drain store；相同输入的原地与非原地 ReLU 逐字节一致，且不同于纯矩阵。另保留不同输入的 Context 1 对照。纯矩阵、双子区仿射、反序双 Task 各 16 个反例均被拒绝，含迟到旧 ACK、错代、错误写入内容、缺读、提前发布和陈旧值图。[10 份 Perfetto 与双槽反汇编](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/derived/)覆盖 121,524 个发射采样拍和 22,567 条退休记录。未评估性能。
+
+**2026-12-15 [收据](../../../out/coral_nexus/T026/value-YAbJKa/receipt.json)。** `sources verify` 224 项、W5 646 项、W7 668 项通过，248 项定向测试已包含。隔离 validator 1,786 项通过（其中 29 项在锁定容器补跑），一项 prefill 不适用。改动文件钩子通过，全量钩子保留基线失败。LeanHardware 冷重放只覆盖现有入口组合门，不代表整机时序证明。归档 `~/.local/share/coral-nexus/archives/T026/value-YAbJKa.tar.gz`，SHA-256 `7054090cf263a66f5f1e0cbc74fc3da29e71da44f73d1d61bafa6f4a821cb6d5`。空目录解包后 `bash out/coral_nexus/T026/value-YAbJKa/archive.sh replay`，断网只读两次重算一致；实库、控制面、输入、进展证明、服务记录、输出、形式收据逐一撤去均返回 2。

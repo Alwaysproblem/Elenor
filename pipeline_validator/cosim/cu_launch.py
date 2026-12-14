@@ -205,6 +205,7 @@ class InputLaunch:
   identity: dict[str, Any]
   budget: int
   receipt_sha256: str
+  progress: dict[str, Any]
 
 
 def prepare_inputs(
@@ -245,9 +246,12 @@ def prepare_inputs(
     raise CosimInputError(str(exc)) from exc
   if any(p.table_version != 3 for p in program.projections):
     raise CosimInputError("cn_cu_inputs/v1 requires an authenticated v3 CU package")
+  progress = {}
   for slot_name, image in program.release.packages.items():
     kernel = image.view["binding_manifest"]["kernels"][0]
-    _progress(root / slot_name / "cu_progress.json", kernel["cu_progress"]["sha256"])
+    verified = _progress(root / slot_name / "cu_progress.json", kernel["cu_progress"]["sha256"])
+    if slot_name == slot:
+      progress = verified
   inputs: dict[str, bytes] = {}
   for name, (path, _) in input_specs.items():
     binding = program.bindings.get(name)
@@ -278,7 +282,7 @@ def prepare_inputs(
   for name, (_, digest) in input_specs.items():
     if identity["inputs_sha256"][name] != digest:
       raise CosimInputError(f"input {name}: sha256 mismatch")
-  return InputLaunch(program, library, inputs, identity, doc["max_cycles"], receipt_sha256)
+  return InputLaunch(program, library, inputs, identity, doc["max_cycles"], receipt_sha256, progress)
 
 
 class CuSchedule:
