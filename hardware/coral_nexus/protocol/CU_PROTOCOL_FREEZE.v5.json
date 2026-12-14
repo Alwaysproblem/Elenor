@@ -1,0 +1,40 @@
+{
+  "candidate": {
+    "extends_seal_sha256": "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705",
+    "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+    "members": {
+      "hardware/coral_nexus/configs/cu_c2_n1.yaml": "fa3e94ae1fa717883a833003c7f5333c7f866b78bfc5060476425c397cb6523c",
+      "hardware/coral_nexus/configs/cu_c2_n2.yaml": "5cdcbb2f1e8a3d62ed8f0b2470a81ed1d5be6d9a8319330405c22c6cef9d8f31",
+      "hardware/coral_nexus/configs/cu_c2_n3.yaml": "27b1ba95bd4a1471f42410ccce69f1418d6f8e8aa88cab4c92db807b60b2eb6c",
+      "hardware/coral_nexus/configs/cu_c2_n3_rvv.yaml": "891f7611b547da9277151036522736a54ec9a1d60005ef604955b03285628030",
+      "hardware/coral_nexus/configs/cu_c2_n4.yaml": "47c820a070d29b6fe77859f8767adbe83ddfb305dc76e261713ac06c5016b55f",
+      "hardware/coral_nexus/protocol/cu_carriers.yaml": "0b93dcd9d56c558c71dcf2b2eaf59e068f70fa1577c2099a050efa5998fbdb39",
+      "hardware/coral_nexus/protocol/cu_carriers_known_vectors_v1.json": "31630bf566cf1b1f50f5b3a729d228ed0c600d3977a100a74da92e31c20744a0",
+      "hardware/coral_nexus/protocol/cu_exec_v3.json": "577e81155b1998f62dc7301f050872bf4e23627d3668d2705e2ded7767e31562",
+      "hardware/coral_nexus/protocol/cu_operation_known_vectors_v2.json": "e78cc525c3eca1cd9cde4f6d99eb370b4ee8bf546dc1c8262db85d632c461609",
+      "hardware/coral_nexus/protocol/cu_operation_v2.yaml": "ec3098d1c5123102c7ba23ee7e00de089dc5c8887e020cb01d63ee8f4673424e",
+      "hardware/coral_nexus/protocol/cu_program_policy_v1.yaml": "f833b24afa280113c509f0d0aabb7384a7ef32283af41aaf9afd969ea15af24f",
+      "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml": "dd11e2bffbe3ee4c561445b17da29da15be4a061a95f399aa2234da3acc3fea5",
+      "hardware/coral_nexus/protocol/cu_quad_v1.json": "86d10d776459b47401070256b56ca395c7e076f97db0251dfcbee35ddfa2f1f6",
+      "hardware/coral_nexus/protocol/cu_setup_v1.json": "f510ef0255d5e621c551f487de332b5ddf4d0872e911f061cc1e06b0978f76a3",
+      "hardware/coral_nexus/protocol/cu_target_v1.yaml": "d884aef224d263cf1794bb57473d3f036725930df3a67d60b65bd4561543873c",
+      "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0",
+      "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json": "c4808e3ada743c4c65d6776b8a1efd3ea9eb647045f0f40496d6bac8901df35a",
+      "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json": "bb2150ec2bf6eaa729ae06002beffa2cc4d0a93eba1f11eb537180e58f281b72",
+      "hardware/coral_nexus/sim/cabi/cn_cu.h": "3fe2f9aa736f72c528f28f931e916801795a31c64c78871186bde497f57621f7",
+      "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json": "76c2b94a748afba08fecf67d3059afed30b42d1c5a97650f2035d776f6e7f8e6",
+      "hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v1.yaml": "200a08226ad7669cc4267b55016d32ccae8d59e7991eab8bb641321440193cdb",
+      "hardware/coral_nexus/verification/formal/cu/CapacityReview.lean": "9036944ef68e17b3409d88cba4aac85ae6d990924ca39ccf778968578a999ad2",
+      "hardware/coral_nexus/verification/formal/cu/OperationSelection.lean": "0c4aad3903c34111915bd456bbd61adb388d8aec908a6fd28800aaf3f800e293",
+      "hardware/coral_nexus/verification/formal/cu/QuadReview.lean": "0c74809b01a58189a1018e9ddea32a7fc740629f3f4f9455db2896b31d57aad3",
+      "hardware/coral_nexus/verification/formal/cu/R5Capacity.lean": "97b3055041dc5e9b968c83a42a62b118c9cf9fa2091a14699f7f06679cf0fbb9",
+      "hardware/coral_nexus/verification/formal/cu/R5Spec.lean": "c99a5285724fb2052d590e354247866c5c2ffd173419b879ca27494131e3f7c3"
+    },
+    "review_revision": 5,
+    "schema": "cn_cu_g1_candidate/v1"
+  },
+  "candidate_sha256": "502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777",
+  "decision_sha256": "2b9fa888fdb88da6ac73bcb54f0140bc45c3caaacd752c84687bf368967bbb20",
+  "schema": "cn_cu_g1_freeze/v1",
+  "scope": "oneTile CU interface; not execution, physical N or performance"
+}

@@ -25,7 +25,7 @@ def _n1():
   cfg = yaml.safe_load(path.read_bytes())
   assert cfg["name"] == "cu_c2_n1" and path.read_bytes() == (H / "configs/cu_c2_n1.yaml").read_bytes()
   validate(cfg)
-  cu_freeze.run("check")
+  cu_freeze.verify_predecessors()
   return cfg, cfg["capabilities"]["context_count"]
 
 
@@ -41,7 +41,7 @@ def test_entry_class_truth_table(tmp_path_factory):
     mutants_dir=HERE / "mutants",
     target_contexts=_n1,
     assert_markers=("CU_ENTRY_ASSERT",),
-    host_sources=(Path(__file__), H / "configs/cu_c2_n1.yaml", cu_freeze.SEAL),
+    host_sources=(Path(__file__), H / "configs/cu_c2_n1.yaml", cu_freeze.R4_PATH),
   )
   ev = run_slice(spec, tmp_path_factory)
   check_verdicts(ev, pass_marker="T004_PASS")
@@ -62,7 +62,7 @@ def test_static_dynamic_bounds_and_side_effect_before_credit(tmp_path_factory):
     mutants_dir=HERE / "mutants",
     target_contexts=_n1,
     assert_markers=("CU_RANGE_ASSERT",),
-    host_sources=(Path(__file__), cu_freeze.SEAL),
+    host_sources=(Path(__file__), cu_freeze.R4_PATH),
   )
   ev = run_slice(spec, tmp_path_factory)
   check_verdicts(ev, pass_marker="T004_PASS")
@@ -84,7 +84,7 @@ def _remaining(name, sources, marker, minimum, tmp_path_factory, *, extra_source
     mutants_dir=HERE / "mutants",
     target_contexts=_n1,
     assert_markers=(marker,),
-    host_sources=(Path(__file__), cu_freeze.SEAL, *headers),
+    host_sources=(Path(__file__), cu_freeze.R4_PATH, *headers),
   )
   ev = run_slice(spec, tmp_path_factory)
   check_verdicts(ev, pass_marker="T004_PASS")

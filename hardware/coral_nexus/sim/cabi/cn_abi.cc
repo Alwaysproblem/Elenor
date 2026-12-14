@@ -55,6 +55,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "cn_cu.h"
 #include "cn_sha256.h"
@@ -1823,12 +1824,51 @@ static bool cu_commit_matches_setup(const CnCuTrustedCommit& c,
          c.slot_address == s.slot_address &&
          std::memcmp(c.package_hash, s.package_hash, 32u) == 0;
 }
+
+// The trusted Loader supplies compact, sorted JSON. Inspect only the
+// top-level version discriminator: a string or nested key is not authority.
+// Policy semantics are checked on the typed side and the table independently.
+static bool cu_policy_version(const CnCuTrustedCommit& c, bool r5) {
+  std::string_view body(reinterpret_cast<const char*>(c.policy_json),
+                        c.policy_bytes);
+  if (body.empty() || body.front() != '{' || body.back() != '}') return false;
+  unsigned depth = 0;
+  bool found = false;
+  for (size_t i = 0; i < body.size(); ++i) {
+    const char ch = body[i];
+    if (ch == '{' || ch == '[') {
+      ++depth;
+    } else if (ch == '}' || ch == ']') {
+      if (!depth || (--depth == 0 && i + 1 != body.size())) return false;
+    } else if (ch == '"') {
+      const auto start = i;
+      for (++i; i < body.size() && body[i] != '"'; ++i)
+        if (body[i] == '\\') ++i;
+      if (i >= body.size()) return false;
+      if (depth != 1 || i + 1 == body.size() || body[i + 1] != ':' ||
+          body.substr(start, i - start + 1) != "\"schema\"")
+        continue;
+      if (found) return false;
+      found = true;
+      const auto value = body.substr(i + 2);
+      constexpr std::string_view prefix = "\"cn_cu_setup_policy/v";
+      if (value.size() < prefix.size() + 3 ||
+          value.substr(0, prefix.size()) != prefix ||
+          value[prefix.size() + 1] != '"' || value[prefix.size() + 2] != ',')
+        return false;
+      const char version = value[prefix.size()];
+      if (r5 ? version != '3' : (version != '1' && version != '2'))
+        return false;
+    }
+  }
+  return found && depth == 0;
+}
 #endif
 
-int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
-                       uint32_t commit_struct_bytes,
-                       const struct CnCuTrustedCommit* commits,
-                       uint32_t count) {
+static int cu_bind_impl(struct CnSim* sim, uint32_t expected_abi_version,
+                        uint32_t commit_struct_bytes,
+                        const struct CnCuTrustedCommit* commits, uint32_t count,
+                        bool r5) {
   if (sim == nullptr) return CN_ERR_ARGS;
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_ARGS;  // v1 mutator on an exec handle
@@ -1838,6 +1878,7 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
   (void)commit_struct_bytes;
   (void)commits;
   (void)count;
+  (void)r5;
   return CN_ERR_ABI;  // capability 0: this build has no CU receiver
 #else
   auto rejected = [sim](uint32_t reason, int rc) {
@@ -1897,6 +1938,8 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
         return rejected(CN_CU_REJ_COMMIT_POLICY_DIGEST, CN_ERR_ABI);
       }
     }
+    if (!cu_policy_version(c, r5))
+      return rejected(CN_CU_REJ_VERSION, CN_ERR_ABI);
     // The commitment is pinned to a setup bp_begin already counted (full
     // identity); a commitment for an unknown setup is refused.
     int match = -1;
@@ -1931,6 +1974,14 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
   sim->cu_commits_bound = true;
   return CN_OK;
 #endif
+}
+
+int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
+                       uint32_t commit_struct_bytes,
+                       const struct CnCuTrustedCommit* commits,
+                       uint32_t count) {
+  return cu_bind_impl(sim, expected_abi_version, commit_struct_bytes, commits,
+                      count, false);
 }
 
 static int cu_attach_impl(struct CnSim* sim, uint32_t expected_abi_version,
@@ -2174,7 +2225,7 @@ int bp_cu_r5_bind(CnSim* sim, uint32_t version, unsigned instances,
   // This also verifies the counted epoch, policy and target digests. No
   // operation below can reject after the trusted commitments are stored.
   const int rc =
-      bp_cu_bind_commits(sim, CN_CU_ABI_VERSION, commit_size, commits, count);
+      cu_bind_impl(sim, CN_CU_ABI_VERSION, commit_size, commits, count, true);
   if (rc != CN_OK) return rc;
   std::memcpy(sim->r5_pin, pins, sizeof(sim->r5_pin));
   sim->r5_target = instances;

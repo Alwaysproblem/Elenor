@@ -1,0 +1,35 @@
+{
+  "schema": "cn_cu_independent_review/v1",
+  "review_revision": 5,
+  "extends_seal_sha256": "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705",
+  "candidate_sha256": "502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777",
+  "evidence_sha256": "ca3e8f730237b238551e036558c5a133631311e662dc6aca7babc4ab9dbf72cc",
+  "reviewer": "R5CapacityOpsReview and R5CompatibilityReview",
+  "verdict": "APPROVED",
+  "blockers": [],
+  "decisions": [
+    {
+      "reviewer": "R5CapacityOpsReview",
+      "scope": "capacity_and_operations",
+      "candidate_sha256": "502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777",
+      "evidence_sha256": "ca3e8f730237b238551e036558c5a133631311e662dc6aca7babc4ab9dbf72cc",
+      "verdict": "APPROVED",
+      "blockers": [],
+      "finding": "I independently matched both digests and reproduced the revised evidence byte for byte. The candidate is unchanged: the 9,528 B table, 7,888 B policy and 4,096 B text caps remain independent; N=1 has no selector; N=4 needs five bits to count 16 terminals. C048 TM12 remains distinct from reference TK1, both operand sources require exact ordered K settlement, and return-key matching and quiescence forbid timeout-based reuse. The T020 cross-language refusal evidence and fixed abstract Lean targets are unchanged. I traced the revised typed and native bind paths: legacy bind rejects v3 before either slot commits, while R5 requires v3 and separate table and progress commitments. The recorded v1-A/v3-B comparison changed from two commitments and two published envelopes on the old library to VERSION refusal with neither slot committed on the new one. The legacy helper now verifies and records R4 without depending on R5 approval; the raw results show 11 registered CU tests and 28 locked ABI tests passed. All four revised staging windows show the seven expected residency boundaries, zero retirements and no execution grant. I replayed the evidence calculation, not the native tests or Lean proofs. This approval is for the preseal interface only, not ELF progress proof, RTL equivalence, production execution, physical routing, D or performance."
+    },
+    {
+      "reviewer": "R5CompatibilityReview",
+      "scope": "compatibility",
+      "candidate_sha256": "502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777",
+      "evidence_sha256": "ca3e8f730237b238551e036558c5a133631311e662dc6aca7babc4ab9dbf72cc",
+      "verdict": "APPROVED",
+      "blockers": [],
+      "finding": "I independently recomputed both digests and reproduced the revised evidence byte for byte. Both previous blockers are closed. The legacy helper now verifies the frozen R2–R4 chain and records R4 as its source; I verified that this succeeds with no R5 artifacts and an unreadable R5 candidate member, and matched all 11 passing CU nodes to the registered suite. The typed legacy bind now rejects R5-only and mixed commitments, and the recorded raw native comparison shows the same v1-A/v3-B pair changing from two bound and attached slots to VERSION refusal with neither slot published and zero retirements. I recomputed the rebuilt library and materialization pins and verified the four target receipts. The recorded evidence shows 47 passing legacy negotiation cases, 124 passing caller checks, all 28 ABI skips resolved, and all four R5 residency replays with seven boundaries, zero retirements, and no execution grant. Legacy G1 passed all eight checks; unsigned G1 --scope cu failed only cu.seal with exit 17. I inspected but did not rerun the native, RTL, or Lean runs, and did not build or seal anything. This vote covers only the oneTile preseal interface; it grants no production execution, physical N-way availability, D, or W7 performance authority."
+    }
+  ],
+  "not_approved": [
+    "Production execution or ELF progress proof",
+    "Physical routing, RTL refinement or bridge expansion",
+    "D variant or W7 performance thresholds"
+  ]
+}

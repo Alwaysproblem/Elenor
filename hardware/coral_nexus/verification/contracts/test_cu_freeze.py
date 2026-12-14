@@ -23,7 +23,7 @@ def test_review_is_bound_to_exact_evidence_and_complete_subject(
   change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
   # Isolated gate test, not an approval of production inputs. No DUT or provider is simulated.
-  subject = {"schema": "cn_cu_g1_candidate/v1", "members": {"artifact": "a" * 64}}
+  subject = {"schema": "cn_cu_g1_candidate/v1", "review_revision": 2, "members": {"artifact": "a" * 64}}
   digest = hashlib.sha256(encoded(subject)).hexdigest()
   receipt: dict[str, Any] = {
     "schema": "cn_t002_preseal_evidence/v1",
@@ -77,26 +77,37 @@ def test_review_is_bound_to_exact_evidence_and_complete_subject(
     assert cu.SEAL.read_bytes() == before
 
 
-@pytest.mark.parametrize(("revision", "scope"), [(3, "operations"), (4, "capacity")])
+@pytest.mark.parametrize(
+  ("revision", "scope"), [(3, "operations"), (4, "capacity"), (5, "capacity_and_operations")]
+)
 @pytest.mark.parametrize(
   "change", ["missing", "same_person", "same_scope", "old_subject", "old_report", "blocked"]
 )
 def test_revision_needs_two_distinct_bound_approvals(change: str, revision: int, scope: str) -> None:
-  subject = {"review_revision": revision, "members": {scope: "fixture"}}
+  identity = {"review_revision": revision, "extends_seal_sha256": cu.R4_SEAL}
+  subject = {**identity, "members": {scope: "fixture"}}
   digest = hashlib.sha256(encoded(subject)).hexdigest()
   evidence = encoded(
-    {"schema": "cn_t002_preseal_evidence/v1", "candidate_sha256": digest, "preseal_verdict": "PASS"}
+    {
+      **identity,
+      "schema": "cn_t002_preseal_evidence/v1",
+      "candidate_sha256": digest,
+      "preseal_verdict": "PASS",
+    }
   )
   vote = {
     "candidate_sha256": digest,
     "evidence_sha256": hashlib.sha256(evidence).hexdigest(),
     "verdict": "APPROVED",
     "blockers": [],
+    "finding": "checked the scoped fixture",
   }
   first = vote | {"reviewer": "test-one", "scope": scope}
   second = vote | {"reviewer": "test-two", "scope": "compatibility"}
   votes = [first, second]
-  decision = vote | {"schema": "cn_cu_independent_review/v1", "reviewer": "test", "decisions": votes}
+  decision = (
+    vote | identity | {"schema": "cn_cu_independent_review/v1", "reviewer": "test", "decisions": votes}
+  )
   assert cu.reviewed(subject, decision, evidence)["candidate_sha256"] == digest
   first["scope"] = "operations" if revision == 4 else "capacity"
   with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
@@ -118,7 +129,7 @@ def test_revision_needs_two_distinct_bound_approvals(change: str, revision: int,
     cu.reviewed(subject, decision, evidence)
 
 
-@pytest.mark.parametrize("revision", [2, 3])
+@pytest.mark.parametrize("revision", [2, 3, 4])
 def test_old_approval_cannot_authorize_quad_extension(revision: int) -> None:
   old = cu.H / "verification/contracts"
   with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
@@ -127,3 +138,33 @@ def test_old_approval_cannot_authorize_quad_extension(revision: int) -> None:
       json.loads((old / f"cu_t002_signoff.v{revision}.json").read_bytes()),
       (old / f"cu_t002_evidence.v{revision}.json").read_bytes(),
     )
+
+
+@pytest.mark.parametrize("revision", [None, True, 1, 4.0, 5.0, "5", 6, -1])
+def test_unknown_revision_cannot_fall_through_to_single_approval(revision) -> None:
+  record = {"review_revision": revision, "members": {}}
+  digest = hashlib.sha256(encoded(record)).hexdigest()
+  evidence = encoded(
+    {"schema": "cn_t002_preseal_evidence/v1", "candidate_sha256": digest, "preseal_verdict": "PASS"}
+  )
+  approval = {
+    "schema": "cn_cu_independent_review/v1",
+    "verdict": "APPROVED",
+    "reviewer": "unscoped fixture",
+    "candidate_sha256": digest,
+    "evidence_sha256": hashlib.sha256(evidence).hexdigest(),
+    "blockers": [],
+  }
+  with pytest.raises(ValueError, match="CU_REVISION"):
+    cu.reviewed(record, approval, evidence)
+
+
+def test_preseal_missing_files_never_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  for name in ("DECISION", "EVIDENCE", "SEAL"):
+    monkeypatch.setattr(cu, name, tmp_path / name)
+  for mode in ("seal", "verify"):
+    with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
+      cu.run(mode)
+    assert not cu.SEAL.exists()
+  with pytest.raises(ValueError, match="CU_REVIEW_REQUIRED"):
+    cu._json(b'{"verdict":"BLOCKED","verdict":"APPROVED"}')

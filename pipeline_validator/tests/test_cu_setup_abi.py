@@ -937,6 +937,23 @@ def test_r5_native_atomic_pair(n, tmp_path):
     cfg = cn_abi.CnBeginCfg(abi_version=2, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1)
     session.begin(cfg, setups)
     stage = cu.R5Staging(session, target, receipt_sha256=receipt)
+    # Even if a caller bypasses Python's class check, the old C entry cannot
+    # store a valid v1 A together with a v3 B as two opaque v1 rows.
+    legacy, _ = _commit_and_envelope()
+    legacy = replace(legacy, identity=commits[0].identity)
+    with pytest.raises(cu.CnCuError, match="CU_BIND_POLICY_VERSION"):
+      stage.transport.bind_commits([legacy, commits[1]])
+    mixed, keep_a = cu.CuTransport._commit_rows([legacy, legacy])
+    v3, keep_b = cu.CuTransport._commit_rows(commits, r5=True)
+    mixed[1] = v3[1]
+    for records in (mixed, v3):
+      assert stage.transport._bind(
+        session._sim, cu.CN_CU_ABI_VERSION, ctypes.sizeof(cu.CnCuTrustedCommitC), records, 2
+      ) == cu.CN_ERR_ABI
+      facts = stage.transport.status()
+      assert facts.last_reject_reason == cu.REJECT_CODES["VERSION"]
+      assert facts.commitments_bound == facts.envelope_committed == session.status().retire_records == 0
+    del keep_a, keep_b
     with pytest.raises(cu.CnCuError, match="R5_BIND_REJECTED"):
       stage.bind(commits[::-1])
     assert stage.transport.status().commitments_bound == 0

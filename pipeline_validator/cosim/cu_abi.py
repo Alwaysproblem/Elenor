@@ -574,9 +574,12 @@ class CuTransport:
 
   # -- (E1) trusted commitment bind ------------------------------------------
   @staticmethod
-  def _commit_rows(commits: list[CuTrustedCommit]) -> tuple[Any, list[Any]]:
+  def _commit_rows(commits: list[CuTrustedCommit], *, r5: bool = False) -> tuple[Any, list[Any]]:
     if not commits or len(commits) > CN_CU_MAX_COMMITMENTS:
       raise CnCuError("COMMIT_TABLE_SIZE", f"1..{CN_CU_MAX_COMMITMENTS}")
+    allowed = (R5Commit,) if r5 else (CuTrustedCommit, CuOperationCommit)
+    if any(type(commit) not in allowed for commit in commits):
+      raise CnCuError("CU_BIND_POLICY_VERSION", "v3 requires a separately pinned table")
     array = (CnCuTrustedCommitC * len(commits))()
     keep: list[Any] = []
     for i, c in enumerate(commits):
@@ -907,7 +910,7 @@ class R5Staging:
       pin.progress_sha256[:] = commit.progress_sha256
       pin.table_bytes = len(commit.table)
       pin.table_version = 3
-    rows, _keep = self.transport._commit_rows(list(commits))
+    rows, _keep = self.transport._commit_rows(list(commits), r5=True)
     rc = self._bind(
       self._session._sim,
       3,
