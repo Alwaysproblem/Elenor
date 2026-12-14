@@ -1,0 +1,21 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -656,7 +656,7 @@
+     for (i <- 0 until p.nativeFlagLanes) {
+       val f = io.rvvcore.get.nativeFlags(i)
+       io.ctx.cnFlagsValid.get(i)      := f.valid
+-      io.ctx.cnFlagsTag.get(i)        := f.bits.rob_tag.asUInt
++      io.ctx.cnFlagsTag.get(i)        := NativeRobIdentity.pack(p)(f.bits.owner, f.bits.rob_tag)
+       io.ctx.cnFlagsFflags.get(i)     := f.bits.fflags
+       io.ctx.cnFlagsVxsat.get(i)      := f.bits.vxsat
+       io.ctx.cnFlagsOwner.get(i)      := f.bits.owner
+@@ -725,7 +725,7 @@
+       val f = io.rvvcore.get.matrixFlags.get(i)
+       // Multi exports the complete packed group, not a partial second receipt.
+       io.ctx.cnZvtFlagsValid.get(i)      := (if (p.cuMulti.nonEmpty) false.B else f.valid)
+-      io.ctx.cnZvtFlagsTag.get(i)        := f.bits.rob_tag.asUInt
++      io.ctx.cnZvtFlagsTag.get(i)        := NativeRobIdentity.pack(p)(f.bits.owner, f.bits.rob_tag)
+       io.ctx.cnZvtFlagsFflags.get(i)     := f.bits.fflags
+       io.ctx.cnZvtFlagsOwner.get(i)      := f.bits.owner
+     }

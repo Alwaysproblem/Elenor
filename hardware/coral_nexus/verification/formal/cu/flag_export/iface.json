@@ -1,0 +1,12 @@
+{
+  "module": "flag_export",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "ctx_i", "width": 1 },
+    { "name": "slot_i", "width": 4 },
+    { "name": "reuse_i", "width": 8 },
+    { "name": "seq_i", "width": 32 },
+    { "name": "gen_i", "width": 16 }
+  ],
+  "outputs": [{ "name": "tag_o", "width": 64 }]
+}

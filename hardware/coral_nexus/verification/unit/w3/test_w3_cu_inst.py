@@ -115,3 +115,36 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
     assert lines, f"{patch}: {marker} not exercised: {log[-2000:]}"
     matrix[patch] = {"label": label, "assertion": lines[0]}
   (root / "routes.json").write_text(json.dumps(matrix, indent=2, sort_keys=True) + "\n")
+
+
+def test_flag_window_reuse(tmp_path_factory: pytest.TempPathFactory) -> None:
+  """Cancel an owner, reuse its slot, then present old and new flags on the final edge."""
+  bench = Bench(
+    "tb_c048_native_units",
+    (
+      "w6/c033_event_pkg.sv",
+      "vme/vme_region_lease.sv",
+      "vme/vme_decl_carrier.sv",
+      "vme/vme_flags_window.sv",
+      "vme/vme_settle_tracker.sv",
+      "top/c033_alloc_arbiter.sv",
+      "vme/unit/tb_c048_native_units.sv",
+    ),
+  )
+  spec = Slice(
+    "t017-flags",
+    (bench,),
+    ("t017-stale-*.patch",),
+    bench,
+    min_mutants=2,
+    rtl_dir=H / "rtl",
+    mutants_dir=W3 / "mutants",
+    host_sources=(Path(__file__),),
+    assert_markers=("C048_UNIT_FAIL count=",),
+  )
+  evidence = run_slice(spec, tmp_path_factory)
+  check_verdicts(evidence, pass_marker="C048_UNIT_PASS")
+  for case in evidence["negative"]:
+    engine = case["patch"].removeprefix("t017-stale-").removesuffix(".patch").upper()
+    log = (evidence["path"] / f"{case['label']}.log").read_text()
+    assert f"late {engine} delta reached a new generation" in log, log

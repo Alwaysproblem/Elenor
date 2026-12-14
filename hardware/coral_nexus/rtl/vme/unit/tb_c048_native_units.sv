@@ -222,11 +222,32 @@ module tb_c048_native_units
     te_valid[1] = 1'b1; te_ok[1] = 1'b1;
     step(); te_valid[1] = 1'b0; te_ok[1] = 1'b0;
     chk(!fw_fault && !fw_valid[1], "cancel-then-retire closes cleanly without spurious fault or snapshot");
+
     // Unmatched second task_end_valid must still fault.
     te_valid[1] = 1'b1; te_ok[1] = 1'b1;
     step(); te_valid[1] = 1'b0; te_ok[1] = 1'b0;
     chk(fw_fault, "second unmatched task_end_valid still faults");
     step();
+
+    // Reuse the cancelled slot; the generation differs only at its MSB.
+    // Valid old deltas must affect neither the new task nor its live peer.
+    tb_valid = '1;
+    tb_gen[0] = 16'd4;
+    tb_gen[1] = 16'h8004;
+    step(); tb_valid = '0;
+    rd_valid[0] = 1; rd_ctx[0] = 1; rd_gen[0] = 16'd4;
+    rd_fflags[0] = 5'b01000; rd_vxsat[0] = 1;
+    vd_valid[0] = 1; vd_ctx[0] = 1; vd_gen[0] = 16'd4; vd_fflags[0] = 5'b10000;
+    step();
+    // Keep both stale deltas asserted on the live completion edge.
+    rd_valid[1] = 1; rd_ctx[1] = 1; rd_gen[1] = tb_gen[1]; rd_fflags[1] = 5'b00001;
+    vd_valid[1] = 1; vd_ctx[1] = 1; vd_gen[1] = tb_gen[1]; vd_fflags[1] = 5'b00100;
+    te_valid = '1; te_ok = '1;
+    step(); te_valid = '0; te_ok = '0; rd_valid = '0; vd_valid = '0;
+    chk(!fw_fault && (&fw_valid) && (&fw_ok) && fw_gen == tb_gen, "wrong owner after cancel");
+    chk(fw_rvv[1] == 5'b00001 && !fw_xs[1], "late RVV delta reached a new generation");
+    chk(fw_vme[1] == 5'b00100, "late VME delta reached a new generation");
+    chk(fw_rvv[0] == 0 && fw_vme[0] == 0 && !fw_xs[0], "stale delta reached same-generation peer");
 
     // ---- settle tracker: exact tag match, out of order ----
     st_acc_valid[0] = 1'b1; st_acc_tile[0] = 1'b1; st_acc_ctx[0] = '0;
@@ -265,7 +286,7 @@ module tb_c048_native_units
     step();
 
     step();
-    if (errors == 0) $display("C048_UNIT_PASS");
+    if (errors == 0) $display("C048_UNIT_PASS tb_c048_native_units");
     else $fatal(1, "C048_UNIT_FAIL count=%0d", errors);
     $finish;
   end

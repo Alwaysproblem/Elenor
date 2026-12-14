@@ -1,0 +1,11 @@
+--- a/vme/vme_flags_window.sv
++++ b/vme/vme_flags_window.sv
+@@ -184,7 +184,7 @@
+           for (int l = 0; l < RVV_LANES; l++) begin
+             if (rvv_delta_valid_i[l] &&
+                 (32'(rvv_delta_ctx_i[l]) == c) &&
+-                (rvv_delta_gen_i[l] == win_gen_q[c])) begin
++                (rvv_delta_gen_i[l][GEN_W-2:0] == win_gen_q[c][GEN_W-2:0])) begin
+               rvv_next |= rvv_delta_fflags_i[l];
+               sat_next |= rvv_delta_vxsat_i[l];
+             end

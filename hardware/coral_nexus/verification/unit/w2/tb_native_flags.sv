@@ -7,6 +7,9 @@ module tb_native_flags;
   // Same scalar slot (bits 4:1), different Context and generation/op-sequence fields.
   localparam logic [`ROB_TAG_WIDTH-1:0] A = 64'h0010_0000_0042_0008;
   localparam logic [`ROB_TAG_WIDTH-1:0] B = 64'h0020_0000_0084_0009;
+  // Only the high bit of the Context generation differs. The local ROB
+  // identity, Context slot and op sequence cannot disambiguate this pair.
+  localparam logic [`ROB_TAG_WIDTH-1:0] REUSED = A ^ (`ROB_TAG_WIDTH'(1) << `CN_TAG_CTX_GEN_MSB);
   logic [`NUM_RT_UOP-1:0] valid, ready, xready, fready;
   ROB2RT_t [`NUM_RT_UOP-1:0] data;
   logic vcsr_ready;
@@ -100,6 +103,14 @@ module tb_native_flags;
     lane(0, A, DZ, 0); #1;
     check(flags_valid[0] && flags_tag[0] == A && flags[0] == DZ,
           "later same-parent delta was not independently exported");
+
+    clear_inputs();
+    lane(0, REUSED, NX, 0);
+    lane(1, A, NV, 1);
+    #1;
+    check(flags_valid[1:0] == '1 && flags_tag[0] == REUSED && flags_tag[1] == A &&
+          flags[0] == NX && flags[1] == NV && !sat[0] && sat[1],
+          "late RVV flags aliased a reused Context");
 `ifdef ZVT_ON
     clear_inputs();
     matrix_valid[0] = 1; matrix_tag[0] = A; matrix_exp[0].nv = 1;
@@ -109,6 +120,11 @@ module tb_native_flags;
     check(matrix_out_tag[0] == A && matrix_out_tag[3] == B &&
           matrix_out_flags[0] == NV && matrix_out_flags[3] == OF,
           "matrix blocks merged distinct parents");
+    matrix_tag[3] = REUSED;
+    #1;
+    check(matrix_out_valid == 4'b1001 && matrix_out_tag[0] == A && matrix_out_tag[3] == REUSED &&
+          matrix_out_flags[0] == NV && matrix_out_flags[3] == OF,
+          "late matrix flags aliased a reused Context");
 `endif
     $display("TB_NATIVE_FLAGS ALL PASS");
     $finish;
