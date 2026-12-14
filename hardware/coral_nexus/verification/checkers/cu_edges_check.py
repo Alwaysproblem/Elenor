@@ -137,6 +137,91 @@ def read_framed_rows(
   return rows
 
 
+_ENTRY_WIDTHS = {
+  **dict.fromkeys(
+    (
+      "start pending live legacy accepted placed ready active complete slot cam setup identity "
+      "owner sp size desc"
+    ).split(),
+    2,
+  ),
+  **dict.fromkeys("perturb mfe_fire mover_valid submit word_fire word_slot".split(), 1),
+  "helper_pc": 32,
+  "word": 64,
+  "word_index": 11,
+  "word_count": 11,
+}
+_STORE_WIDTHS = {
+  "ctx_slot": 1,
+  "ctx_generation": 64,
+  "op_seq": 32,
+  "subop_id": 32,
+  "pc": 32,
+  "addr": 32,
+  "enables": 32,
+  "bank": 4,
+}
+
+
+def read_r5_entry(path: Path, *, instances: int, last_edge: int) -> tuple[list[dict], list[dict]]:
+  """Read the dedicated P1 diagnostic, not a W7 edge stream or a C041 issue stream.
+
+  Each eligibility sample precedes zero or one Frame write per Context on
+  that same edge. A file's own trailer cannot establish the expected run end.
+  """
+  if type(instances) is not int or not 1 <= instances <= 4 or type(last_edge) is not int or last_edge < 1:
+    raise CaptureError("input_error", "expected N=1..4 and a nonempty DUT window")
+  entries: list[dict] = []
+  stores: list[dict] = []
+  seen = 0
+  try:
+    with path.open("rb") as stream:
+      header, _ = _line(stream, 4096)
+      if header != {
+        "schema": "cn_probe_r5_entry/v1",
+        "table_version": 3,
+        "tile": 0,
+        "contexts": 2,
+        "instances": instances,
+      } or any(type(v) is not int for k, v in header.items() if k != "schema"):
+        _invalid("wrong R5 entry header")
+      while True:
+        row, _ = _line(stream, 4096)
+        event = row.get("event")
+        if event == "end":
+          if (
+            set(row) != {"event", "complete", "records"}
+            or row["complete"] is not True
+            or uint(row, "records") != 2 + len(entries) + len(stores)
+            or len(entries) != last_edge
+            or stream.read(1)
+          ):
+            _invalid("incomplete or inconsistent R5 entry trailer")
+          return entries, stores
+        edge = uint(row, "edge", 32)
+        if event == "r5_eligibility":
+          if edge != len(entries) + 1 or edge > last_edge:
+            _invalid("missing or duplicated R5 entry edge")
+          seen = 0
+          entries.append(row)
+          widths = _ENTRY_WIDTHS
+        elif event == "rvv_frame_store":
+          bit = 1 << uint(row, "ctx_slot", 1)
+          if not edge or edge != len(entries) or seen & bit:
+            _invalid("unpaired or duplicate R5 Frame store")
+          seen |= bit
+          stores.append(row)
+          widths = _STORE_WIDTHS
+        else:
+          _invalid("unknown R5 entry event")
+        if row.keys() != {"edge", "event", *widths}:
+          _invalid("unknown or missing R5 entry field")
+        for field, bits in widths.items():
+          uint(row, field, bits)
+  except OSError as exc:
+    raise CaptureError("INCOMPLETE", f"cannot read R5 entry capture: {exc}") from exc
+
+
 def fail(reason: str) -> NoReturn:
   raise CaptureError("FAIL", reason)
 

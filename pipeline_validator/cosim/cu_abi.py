@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,71 @@ def expected_library_identity(
 def expected_provider_caps_digest(path: Path = CAPS_JSON_C2) -> bytes:
   """sha256 of the canonical form of the provider caps JSON (repo artifact)."""
   return hashlib.sha256(canonical_bytes(json.loads(path.read_text()))).digest()
+
+
+def expected_provider_caps(
+  instances: int = 1, *, target_caps: dict[str, Any] | None = None, path: Path = CAPS_JSON_C2
+) -> tuple[dict[str, Any], bytes]:
+  """Validate the repo provider-caps template and update physical_instance_count for N."""
+  if type(instances) is not int or not 1 <= instances <= 4:
+    raise CnCuError("CU_CAPS_DIGEST_MISMATCH", f"invalid physical_instance_count={instances!r}")
+  template = json.loads(path.read_text())
+  if (
+    not isinstance(template, dict)
+    or template.get("cu_execute_grant") != 0
+    or template.get("tile_count") != 1
+    or template.get("context_count") != 2
+    or template.get("physical_instance_count") != 1
+    or template.get("supported_entry_classes") != ["cu_capability_setup"]
+    or template.get("session_abi_version") != 2
+    or template.get("cu_transport_version") != CN_CU_ABI_VERSION
+  ):
+    raise CnCuError("CU_CAPS_DIGEST_MISMATCH", "invalid provider caps template")
+  if target_caps is not None:
+    for key in ("tile_count", "context_count", "numeric_profile_id"):
+      if template.get(key) != target_caps.get(key):
+        raise CnCuError("CU_CAPS_DIGEST_MISMATCH", f"provider caps template differs from target on {key}")
+  caps = {**template, "physical_instance_count": instances}
+  return caps, hashlib.sha256(canonical_bytes(caps)).digest()
+
+
+def r5_target_pins(target: dict[str, Any]) -> tuple[bytes, bytes, bytes]:
+  """Verify the R5 contract, R4 predecessor seal, and canonical target config.
+
+  Returns ``(target_caps_sha256, contract_sha256, predecessor_sha256)`` as raw 32-byte digests.
+  """
+  import yaml
+
+  from ..package.binding_ir import canonical, parse_strict
+
+  policy = H / "protocol/cu_program_policy_v3.yaml"
+  projection = H / "protocol/cu_exec_v3.json"
+  contracts = {p.relative_to(REPO).as_posix(): sha256_hex(p.read_bytes()) for p in (policy, projection)}
+  joint = hashlib.sha256(canonical(contracts)).digest()
+  if joint.hex() != "dcba5938ff5a0f05cd9a0cda09dc98b4c4844323c1d45a4b669294c0591dce64":
+    raise CnCuError("R5_CONTRACT")
+  spec = parse_strict(projection.read_text())
+  if not isinstance(spec, dict) or spec.get("schema") != "cn_cu_exec/v3":
+    raise CnCuError("R5_CONTRACT")
+  name = target.get("name") if isinstance(target, dict) else None
+  if not isinstance(name, str) or name not in spec["targets"]["supported"]:
+    raise CnCuError("R5_TARGET")
+  expected = spec["targets"]["supported"][name]
+  predecessor = (H / "protocol/CU_PROTOCOL_FREEZE.v4.json").read_bytes()
+  if sha256_hex(predecessor) != spec["predecessor"]["t002_r4_seal_sha256"]:
+    raise CnCuError("R5_PREDECESSOR")
+  config = (REPO / expected["config"]).read_bytes()
+  caps = target.get("capabilities")
+  if (
+    sha256_hex(config) != json.loads(predecessor)["candidate"]["members"][expected["config"]]
+    or canonical(target) != canonical(yaml.safe_load(config))
+    or not isinstance(caps, dict)
+    or sha256_hex(canonical(caps)) != expected["capabilities_sha256"]
+    or caps.get("rvv_service_variant") != "original"
+    or caps.get("physical_instance_count") != expected["physical_instance_count"]
+  ):
+    raise CnCuError("R5_TARGET")
+  return bytes.fromhex(expected["capabilities_sha256"]), joint, hashlib.sha256(predecessor).digest()
 
 
 # ---------------------------------------------------------------------------
@@ -574,7 +640,7 @@ class CuTransport:
 
   # -- (E1) trusted commitment bind ------------------------------------------
   @staticmethod
-  def _commit_rows(commits: list[CuTrustedCommit], *, r5: bool = False) -> tuple[Any, list[Any]]:
+  def _commit_rows(commits: Sequence[CuTrustedCommit], *, r5: bool = False) -> tuple[Any, list[Any]]:
     if not commits or len(commits) > CN_CU_MAX_COMMITMENTS:
       raise CnCuError("COMMIT_TABLE_SIZE", f"1..{CN_CU_MAX_COMMITMENTS}")
     allowed = (R5Commit,) if r5 else (CuTrustedCommit, CuOperationCommit)
@@ -623,7 +689,7 @@ class CuTransport:
 
   # -- (E2) envelope attach ---------------------------------------------------
   @staticmethod
-  def _envelope_rows(envelopes: list[CuSetupEnvelope]) -> tuple[Any, list[Any]]:
+  def _envelope_rows(envelopes: Sequence[CuSetupEnvelope]) -> tuple[Any, list[Any]]:
     if not envelopes or len(envelopes) > CN_CU_MAX_ENVELOPES:
       raise CnCuError("ENVELOPE_TABLE_SIZE", f"1..{CN_CU_MAX_ENVELOPES}")
     packed = [e.pack() for e in envelopes]
@@ -793,7 +859,7 @@ def verify_r5_receipt(library: Path, target: dict[str, Any], *, receipt_sha256: 
   """Authenticate the transport provider and the requested *metadata* target separately."""
   from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
 
-  from ..package.binding_ir import PackageError, canonical, parse_strict
+  from ..package.binding_ir import PackageError, parse_strict
 
   root = library.parent
   try:
@@ -821,30 +887,8 @@ def verify_r5_receipt(library: Path, target: dict[str, Any], *, receipt_sha256: 
       REPO, parse_strict(manifest.decode())
     ) != meta.get("cu_source_sha256"):
       raise CnCuError("R5_MATERIALIZATION")
-    policy = H / "protocol/cu_program_policy_v3.yaml"
-    projection = H / "protocol/cu_exec_v3.json"
-    contracts = {p.relative_to(REPO).as_posix(): sha256_hex(p.read_bytes()) for p in (policy, projection)}
-    joint = hashlib.sha256(canonical(contracts)).digest()
-    if joint.hex() != "dcba5938ff5a0f05cd9a0cda09dc98b4c4844323c1d45a4b669294c0591dce64":
-      raise CnCuError("R5_CONTRACT")
-    spec = parse_strict(projection.read_text())
-    name = target.get("name") if isinstance(target, dict) else None
-    if not isinstance(name, str) or name not in spec["targets"]["supported"]:
-      raise CnCuError("R5_TARGET")
-    import yaml
-
-    expected = spec["targets"]["supported"][name]
-    predecessor = (H / "protocol/CU_PROTOCOL_FREEZE.v4.json").read_bytes()
-    if sha256_hex(predecessor) != spec["predecessor"]["t002_r4_seal_sha256"]:
-      raise CnCuError("R5_PREDECESSOR")
-    config = (REPO / expected["config"]).read_bytes()
-    if (
-      sha256_hex(config) != json.loads(predecessor)["candidate"]["members"][expected["config"]]
-      or canonical(target) != canonical(yaml.safe_load(config))
-      or sha256_hex(canonical(target["capabilities"])) != expected["capabilities_sha256"]
-    ):
-      raise CnCuError("R5_TARGET")
-    pins = bytes.fromhex(expected["capabilities_sha256"]) + joint + hashlib.sha256(predecessor).digest()
+    pins = b"".join(r5_target_pins(target))
+    name = target["name"]
     facts = meta["provider_readback"]
     if (
       facts["schema"] != "cn_provider_readback/v1"

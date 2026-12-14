@@ -22,6 +22,7 @@
 //   probes.txt      — cn_probe/v1 lifecycle + ledger records (W7 evidence)
 //   arch_raw.jsonl  — cn_probe_arch/v1 per-owner architectural state
 //   issue_raw.jsonl — cn_probe_issue/v1 dispatch acceptance + counters
+//   r5_entry.jsonl  — cn_probe_r5_entry/v1 dense eligibility and Frame-store beats (R5 exec only)
 //
 // Failure discipline: a write failure disables further writes to that file
 // and the trailer is then never emitted, so consumers must reject the file;
@@ -155,6 +156,35 @@ void cn041_probe_tick(CnSim* sim) {
   const uint32_t nctx = (uint32_t)rp->coral_tile_scalar_top__DOT__cnpr_context_count;
   char line[8192];
   char ownerbuf[640];
+#if defined(CN_CU_R5_EXEC)
+  if (sim->exec_session) {
+#define CN_R5_TAP(name) unsigned(rp->coral_tile_scalar_top__DOT__cncu_r5_##name)
+    std::snprintf(line, sizeof(line),
+                  "{\"edge\":%llu,\"event\":\"r5_eligibility\",\"start\":%u,"
+                  "\"pending\":%u,\"live\":%u,\"legacy\":%u,\"accepted\":%u,"
+                  "\"placed\":%u,\"ready\":%u,\"active\":%u,\"complete\":%u,"
+                  "\"slot\":%u,\"cam\":%u,\"setup\":%u,\"identity\":%u,"
+                  "\"owner\":%u,\"sp\":%u,\"size\":%u,\"desc\":%u,\"perturb\":%u,"
+                  "\"helper_pc\":%u,\"word\":%llu,"
+                  "\"mfe_fire\":%u,\"mover_valid\":%u,\"submit\":%u,"
+                  "\"word_fire\":%u,\"word_slot\":%u,\"word_index\":%u,\"word_count\":%u}",
+                  static_cast<unsigned long long>(edge), CN_R5_TAP(start),
+                  CN_R5_TAP(wait), CN_R5_TAP(live), CN_R5_TAP(legacy), CN_R5_TAP(w1),
+                  CN_R5_TAP(placed), CN_R5_TAP(ready), CN_R5_TAP(active), CN_R5_TAP(complete),
+                  CN_R5_TAP(slot), CN_R5_TAP(cam), CN_R5_TAP(setup), CN_R5_TAP(identity),
+                  CN_R5_TAP(owner), CN_R5_TAP(sp), CN_R5_TAP(size), CN_R5_TAP(desc),
+                  CN_R5_TAP(perturb), CN_R5_TAP(pc),
+                  static_cast<unsigned long long>(top->cu_table_word_i64),
+                  CN_R5_TAP(mux), CN_R5_TAP(mover),
+                  unsigned(rp->coral_tile_scalar_top__DOT__cncu_submit),
+                  unsigned(top->cu_table_valid_i && top->cu_table_ready_o),
+                  unsigned(top->cu_table_slot_i), unsigned(top->cu_table_index_i),
+                  unsigned(top->cu_table_count_i));
+#undef CN_R5_TAP
+    cn041_write(sim->probe.r5_entry, sim->probe.r5_entry_err,
+                sim->probe.r5_entry_records, line);
+  }
+#endif
 #if defined(CN_VME_NATIVE)
   for (uint32_t c = 0; c < nctx; ++c) {
     if ((rp->coral_tile_scalar_top__DOT__cnpr_vec_wfire & (1u << c)) == 0) continue;
@@ -169,6 +199,16 @@ void cn041_probe_tick(CnSim* sim) {
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_row[c]),
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_en[c]),
         unsigned(rp->coral_tile_scalar_top__DOT__cnpr_vec_bank[c]));
+#if defined(CN_CU_R5_EXEC)
+    // R5 dispatch traces must also be consumable by the closed C041
+    // issue reader. Keep its Frame write strobes on the new stream.
+    // Legacy C049 sessions continue to publish stores on issue_raw.
+    if (sim->exec_session) {
+      cn041_write(sim->probe.r5_entry, sim->probe.r5_entry_err,
+                  sim->probe.r5_entry_records, line);
+      continue;
+    }
+#endif
     cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, line);
   }
   // ---- C053 R2 passive VME region/lease/mode/output hardware probe ----
@@ -749,6 +789,10 @@ bool cn041_probe_open(CnSim* sim) {
 #if defined(CN_VME_NATIVE)
   ok = ok && open_one("vme_region_raw.jsonl", &sim->probe.vme_region);
 #endif
+#if defined(CN_CU_R5_EXEC)
+  if (sim->exec_session)
+    ok = ok && open_one("r5_entry.jsonl", &sim->probe.r5_entry);
+#endif
   if (!ok) {
     // no half-open probe: close whatever opened so nothing partially written
     // can masquerade as evidence.
@@ -788,6 +832,18 @@ bool cn041_probe_open(CnSim* sim) {
       "{\"schema\":\"cn_probe_issue/v1\",\"tile\":%llu,\"lanes\":4}",
       (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id);
   cn041_write(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, hdr);
+#if defined(CN_CU_R5_EXEC)
+  if (sim->probe.r5_entry) {
+    std::snprintf(hdr, sizeof(hdr),
+                  "{\"schema\":\"cn_probe_r5_entry/v1\",\"table_version\":3,"
+                  "\"tile\":%llu,\"contexts\":%u,\"instances\":%u}",
+                  static_cast<unsigned long long>(rp->coral_tile_scalar_top__DOT__cnpr_tile_id),
+                  unsigned(rp->coral_tile_scalar_top__DOT__cnpr_context_count),
+                  unsigned(sim->top->cu_hw_instances_o32));
+    cn041_write(sim->probe.r5_entry, sim->probe.r5_entry_err,
+                sim->probe.r5_entry_records, hdr);
+  }
+#endif
 #if defined(CN_VME_NATIVE)
   std::snprintf(hdr, sizeof(hdr),
       "{\"schema\":\"cn_probe_vme_region/v1\",\"tile\":%llu,\"contexts\":%llu,\"instances\":1}",
@@ -834,6 +890,11 @@ void cn041_probe_close(CnSim* sim) {
   finish(sim->probe.life, sim->probe.life_err, sim->probe.life_records, sim->probe.active);
   finish(sim->probe.arch, sim->probe.arch_err, sim->probe.arch_records, sim->probe.active);
   finish(sim->probe.issue, sim->probe.issue_err, sim->probe.issue_records, sim->probe.active);
+#if defined(CN_CU_R5_EXEC)
+  finish(sim->probe.r5_entry, sim->probe.r5_entry_err,
+         sim->probe.r5_entry_records, sim->probe.active && sim->posedges != 0);
+  sim->probe.r5_entry = nullptr;
+#endif
 #if defined(CN_VME_NATIVE)
   finish(sim->probe.vme_region, sim->probe.vme_region_err,
          sim->probe.vme_region_records, sim->probe.active);

@@ -1,0 +1,19 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -402,6 +402,7 @@
+     assign phase_id_o[c]=active[c] ? grant_id[c] : '0;
+     for(genvar s=0;s<2;s++) assign mapping_o[c][s]=4'(mapping[c][s]);
+     assign idle_o[c]=!(|(owned[c] & busy_i[INSTANCES-1:0]));
++    assign can_select[c]=1'b0;
+     cu_parent_route #(.INSTANCES(INSTANCES),.CHAINS(CHAINS)) u_route(
+       .clk,.rst_n,.live_i(live_lease[c]),.cancel_i(cancel_i[c]),.redirect_i(redirect_i[c]),.release_i(phase_release[c]),
+       .epoch_i(program_epoch_i[c]),.phase_i(grant_id[c]),.text_base_i(text_base_i[c]),
+@@ -413,7 +414,7 @@
+ `else
+       .row_i(index),.operation_i,.select_pc_i,.select_seq_i(issue_seq_i),
+ `endif
+-      .select_ready_o(can_select[c]),.select_error_o(select_error[c]),.armed_o(pending_o[c]),
++      .select_ready_o(),.select_error_o(select_error[c]),.armed_o(pending_o[c]),
+       .row_o(selected_row_o[c]),.group_o(selected_group_o[c]),.route_o(route_o[c]),
+       .selected_bank_o(selected_bank_o[c]),.selected_txn_o(selected_txn_o[c]),
+       .selected_block_o(selected_block_o[c]),

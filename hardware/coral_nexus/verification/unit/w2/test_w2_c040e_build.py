@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 from copy import deepcopy
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "lib"))
@@ -136,16 +137,33 @@ def test_bazel_loads_resolve_in_upstream() -> None:
 
 
 class _BindInstance(ast.NodeTransformer):
-  """Expand only the string interpolation used by the CU build matrix."""
+  """Expand only literal projection/instance choices in the CU build matrix."""
 
-  def __init__(self, variable: str, count: int) -> None:
-    self.variable = variable
-    self.count = count
+  def __init__(self, bindings: dict[str, int | bool]) -> None:
+    self.bindings = bindings
+
+  def visit_Name(self, node: ast.Name) -> ast.AST:
+    return ast.Constant(self.bindings[node.id]) if node.id in self.bindings else node
+
+  def visit_Compare(self, node: ast.Compare) -> ast.AST:
+    op, = node.ops
+    rhs, = node.comparators
+    left, right = ast.literal_eval(self.visit(node.left)), ast.literal_eval(self.visit(rhs))
+    assert isinstance(op, (ast.Eq, ast.Gt))
+    return ast.Constant(left == right if isinstance(op, ast.Eq) else left > right)
+
+  def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+    assert isinstance(node.op, ast.Or)
+    return ast.Constant(any(ast.literal_eval(self.visit(value)) for value in node.values))
+
+  def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+    test = ast.literal_eval(self.visit(node.test))
+    assert type(test) is bool
+    return self.visit(node.body if test else node.orelse)
 
   def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
     if isinstance(node.op, ast.Mod):
-      assert isinstance(node.right, ast.Name) and node.right.id == self.variable
-      return ast.Constant(ast.literal_eval(node.left) % self.count)
+      return ast.Constant(ast.literal_eval(node.left) % ast.literal_eval(self.visit(node.right)))
     return self.generic_visit(node)
 
 
@@ -162,12 +180,14 @@ def _rules(text: str, kind: str) -> dict[str, dict[str, ast.expr]]:
     arguments = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
     variants = [arguments]
     if isinstance(expr, ast.ListComp):
-      (loop,) = expr.generators
-      assert isinstance(loop.target, ast.Name) and not loop.ifs
+      choices = {}
+      for loop in expr.generators:
+        assert isinstance(loop.target, ast.Name) and not loop.ifs
+        choices[loop.target.id] = _literal_list(text, loop.iter)
       variants = []
-      for count in _literal_list(text, loop.iter):
-        assert type(count) is int
-        expand = _BindInstance(loop.target.id, count)
+      for values in product(*choices.values()):
+        assert all(type(value) in (int, bool) for value in values)
+        expand = _BindInstance(dict(zip(choices, values, strict=True)))
         variants.append({k: expand.visit(deepcopy(v)) for k, v in arguments.items()})
     for args in variants:
       name = ast.literal_eval(args["name"])
@@ -211,6 +231,11 @@ def test_cabi_variant_macro_exclusivity() -> None:
       for n in (2, 3, 4)
     },
   }
+  for n in range(1, 5):
+    model, flags = expected[f"cu_exec_n{n}"]
+    expected[f"cu_exec_r5_n{n}"] = (
+      model.replace("exec_n", "exec_r5_n"), flags | {"CN_CU_R5_EXEC", "CN_CU_R5_STAGE"}
+    )
   libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
   providers = {n for n, lib in libraries.items() if "cn_abi.cc" in ast.literal_eval(lib["srcs"])}
   assert providers == {f"cn_abi_{variant}" for variant in expected}
@@ -225,14 +250,18 @@ def test_cabi_variant_macro_exclusivity() -> None:
     assert copts[:len(base)] == base
     count = [s for s in copts if s.startswith("-DCN_CU_INSTANCES=")]
     multi = "CN_CU_MULTI" in extensions
-    assert count == ([f"-DCN_CU_INSTANCES={variant[-1]}"] if multi else [])
-    if multi:
+    r5 = "CN_CU_R5_EXEC" in extensions
+    assert count == ([f"-DCN_CU_INSTANCES={variant[-1]}"] if multi or r5 else [])
+    if multi or r5:
       assert f"-DCN_CU_VME_INSTANCES={variant[-1]}u" in copts
     defines = [s[2:].split("=", 1)[0] for s in copts if s.startswith("-D")]
     modes = [s for s in defines if s not in settings]
     assert sorted(modes) == sorted({"CN_TILE_SCALAR_TOP", *extensions}), name
     deps = [d for d in ast.literal_eval(lib["deps"]) if d.startswith("//nexus:")]
     assert deps == [f"//nexus:coral_tile_scalar_top_{model}"], name
+    if variant.startswith("cu_exec_"):
+      checker = ":cu_r5_stage_check" if r5 else ":cu_exec_bind_check"
+      assert [d for d in ast.literal_eval(lib["deps"]) if d.startswith(":")] == [checker]
     so = binaries[f"libcn_cosim_{variant}.so"]
     assert ast.literal_eval(so["linkshared"]) is True
     assert ast.literal_eval(so["deps"]) == [f":{name}"]
@@ -259,6 +288,8 @@ def test_nexus_variant_flags() -> None:
       for n in (2, 3, 4)
     },
   }
+  for n in range(1, 5):
+    variants[f"cu_exec_r5_n{n}"] = variants[f"cu_exec_n{n}"]
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
   for variant, (wrapper, core, contexts) in variants.items():
     model = tops[f"coral_tile_scalar_top_{variant}"]
@@ -271,6 +302,7 @@ def test_nexus_variant_flags() -> None:
     assert ("+define+NEXUS_CORE_C1" in flags) == (contexts == 1)
     assert ("+define+CN_VME_NATIVE" in flags) == (variant == "vme_c2" or variant.startswith("cu_exec_"))
     assert ("+define+CN_CU_EXEC_N1" in flags) == variant.startswith("cu_exec_")
+    assert ("+define+CN_CU_R5_EXEC" in flags) == variant.startswith("cu_exec_r5_")
     multi = core == "cu_exec_multi"
     assert ("+define+CN_CU_MULTI" in flags) == multi
     count = [s for s in flags if s.startswith("+define+CN_CU_INSTANCES=")]

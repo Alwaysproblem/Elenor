@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T024](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 21 卡，待办 25 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T025](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 22 卡，待办 24 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -129,7 +129,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 **目标与独立验收。** 依赖 T022 和对应开发许可。按[程序合同](guides/program.md)用同一正式路径运行新算式、直接输出、原地与非原地融合、真实短尾。只给输入也能执行；给独立 oracle 才能核对最终 Y 与分账 flags，不依赖 D 或性能阈值。
 
 - [x] T023 [US1] 已获 T023–T036 的单 Tile 开发与验证许可。v3 包在四个目标上经[双槽重链接和独立复算](guides/program.md#t023v3-封包与独立装载)。5 对程序逐字节重建一致，10 次跨槽借证均拒绝；17 类坏包与 3 个生产守卫变异通过反证。只签包和 Loader，不签执行权、最终值等价或性能。
-- [ ] T024 [US1] 在 `V/cosim/cu_exec_abi.py`、`H/sim/cabi/cu_exec_n1_provider.inc`、`H/rtl/top/cu_exec_tables.sv` 与 `H/rtl/top/cu_exec_integration.svh` 接入已批 v3 执行表。用 `V/tests/test_cu_exec_projection.py` 和实库核对同槽 READY、同代 Frame、完整策略和 W1 信用，缺一项零进入。验证旧 mover 与新 UCE 互斥、无输入预填、无隐式版本降级。
+- [x] T024 [US1] [v3 执行库与入口授权](guides/program.md#t024执行库与入口授权)通过四个目标、九组 normal/passive 逐拍复核。分别暂扣同槽 READY、W1 FINAL、表末字及 Frame 代次匹配，缺条件零进入、释放后正确交付。保留选链阻塞失败样本与修复反证；独立侧流不扩充 v1。仅入口组合门获 RTL 固定目标证明，完整时序导入仍 `BLOCKED`。全仓钩子既有失败单列。
 - [ ] T025 [US1] 在 `V/cosim/cu_launch.py`、`V/cosim/cu_execution.py`、`V/cosim/cu_tasks.py` 分离输入适配、共享执行与离线判定。用 `V/tests/test_cu_multi_run.py` 验未登记算式、零矩阵需求、N=3 仅申请一台及同 flags 不同结果；固定槽位、三链交替和辨识数据只约束相应试验。无 oracle 只导出真实字节与终态，错权限或长度仍拒绝。
 - [ ] T026 [US1] 在 `V/package/cu_progress.py`、`V/tests/test_cu_progress.py` 按[§8.3](W7_Perf_v2_and_T002_R5_Proposal.md#L286)逆查每段输出的有序值变换和版本；按 [data-model.md](data-model.md) 的 `OutputChain.key` 关联逐行来源。让 `H/kernels/library/cu/cu_matmul_pure_v2.S` 对应的新封印程序去掉恒等后处理；保留中间 BF16 舍入、END/WAIT、最终 store 可见性、源读结清及 L2 交付双重覆盖。拒绝错常量、错行、空洞、跳过 ReLU、陈旧 ACK 和提前发布。
 - [ ] T027 [US1] 从 `H/protocol/w5_c048_mode_tables_v1.json` 引用 `c048_tm12`，联动 `V/package/cu_progress.py`、`V/cosim/cu_exec_projection.py`、`H/rtl/top/vme_native_engine.sv` 的单实例和多实例父授权。B/C 以 VRF 来源跑 `12×11×5`，核对 120/110 B 输入、660 有效 MAC、12 行共 264 B 输出；非法模式、额外 K 步、掩码污染、少列与哨兵越界均拒绝。`16×16×6` 不可代替。

@@ -446,25 +446,20 @@ _CU_EXEC_VOPTS = [
     "-GCONTEXT_COUNT=2",
 ]
 
-verilator_cc_library(
-    name = "coral_tile_scalar_top_cu_exec_n1",
-    module = ":nexus_tile_cu_exec_n1_verilog",
-    module_top = "coral_tile_scalar_top",
-    systemc = False,
-    trace = False,
-    copts = ["-fPIC"],
-    vopts = _CU_EXEC_VOPTS,
-)
-
+# Separate compile-time R5 (v3) execution tops share the frozen N1/multi RTL
+# templates and add +define+CN_CU_R5_EXEC without altering legacy v1/v2 tops.
 [
     verilator_cc_library(
-        name = "coral_tile_scalar_top_cu_exec_n%d" % n,
-        module = ":nexus_tile_cu_exec_multi_verilog",
+        name = "coral_tile_scalar_top_cu_exec%s_n%d" % ("_r5" if r5 else "", n),
+        module = ":nexus_tile_cu_exec_n1_verilog" if n == 1 else ":nexus_tile_cu_exec_multi_verilog",
         module_top = "coral_tile_scalar_top",
         systemc = False,
         trace = False,
         copts = ["-fPIC"],
-        vopts = _CU_EXEC_VOPTS + ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=%d" % n],
+        vopts = _CU_EXEC_VOPTS + (
+            [] if n == 1 else ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=%d" % n]
+        ) + (["+define+CN_CU_R5_EXEC"] if r5 else []),
     )
-    for n in [2, 3, 4]
+    for r5 in [False, True]
+    for n in [1, 2, 3, 4]
 ]

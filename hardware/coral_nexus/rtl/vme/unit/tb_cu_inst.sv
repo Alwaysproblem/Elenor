@@ -112,7 +112,14 @@ module tb_cu_inst;
     .clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(ctx),.inst_i(inst),.rs_i('0),.frame_cpu_i('0),
     .current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i(engine_closed),.task_pairs_i(PAIRS),
     .end_drain_i(end_drain),
-    .select_i(selecting),.operation_valid_i(1'b1),.operation_i(operation),.select_pc_i(32'd16),.issue_seq_i(seqno),
+    .select_i(selecting),.operation_valid_i(1'b1),.select_pc_i(32'd16),.issue_seq_i(seqno),
+`ifdef CN_CU_R5_EXEC
+    .operation_i(operation[7:0]),.chain_valid_i(1'b1),
+    .chain_i({{11{64'd0}},64'hffff,64'hffff,64'd32,64'd16,64'd16,64'd0,64'd0,64'd0}),
+    .move_view_ok_i(1'b1),.move_offset_o(),.move_len_o(),
+`else
+    .operation_i(operation),
+`endif
     .text_base_i('0),.redirect_i(redirect),.busy_i(busy),.accept_i(accept),.accept_ctx_i(accepted_ctx),
     .accept_tag_i(tag),.accept_step_i(step),.accept_pc_i(pc),.settle_i(settle),.settle_fire_i(fire),
     .settle_ctx_i(accepted_ctx),.settle_tag_i(tag),.settle_mt_i(mt),.settle_mtype_i(mtype),.settle_vtype_i(vtype),

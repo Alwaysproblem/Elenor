@@ -242,7 +242,8 @@ cc_binary(
     deps = [":cn_abi_vme_c2"],
 )
 
-# R5 review metadata belongs only to the staging provider, never to a v1/v2 execution library.
+# R5 review metadata belongs only to the staging and dedicated R5 execution
+# providers, never to a v1/v2 execution library.
 genrule(
     name = "cn_r5_stage_gen",
     srcs = ["cu_exec_v3.json", "cu_program_policy_v3.yaml"],
@@ -320,52 +321,7 @@ cc_library(
     copts = ["-Wall", "-Wextra", "-fPIC"],
 )
 
-cc_library(
-    name = "cn_abi_cu_exec_n1",
-    srcs = ["cn_abi.cc"],
-    hdrs = [
-        "cn_abi.h",
-        "cn_cu.h",
-        "cn_sha256.h",
-        "cn_vme.h",
-        "cn041_probe.inc",
-        "cn_rvv_service_probe.inc",
-        "cn_cu_probe.inc",
-        "cu_exec_n1_provider.inc",
-        "cu_exec_n1_candidate.h",
-        "cu_exec_n1_table.h",
-        "cu_exec_n1_store.h",
-        ":cn_slot_table_gen",
-        ":cn_cu_table_gen",
-        ":cn_messages_copy",
-        ":cn_cu_exec_n1_table_gen",
-    ],
-    copts = _CABI_COPTS + [
-        "-DCN_TILE_SCALAR_TOP",
-        "-DCN_VME_NATIVE",
-        "-DCN_CU_NATIVE",
-        "-DCN_CU_EXEC_N1",
-        "-DCN_CU_CONTEXT_COUNT=2u",
-        "-DCN_CU_VME_INSTANCES=1u",
-        "-DCN_CU_PROG_SLOTS=2u",
-        "-DCN_CU_NUMERIC_PROFILE_ID=\\\"w3_bf16_fp32_rod_v1\\\"",
-    ],
-    includes = ["."],
-    alwayslink = True,
-    deps = [
-        ":cu_exec_bind_check",
-        "//nexus:coral_tile_scalar_top_cu_exec_n1",
-        "@verilator//:libverilator",
-    ],
-)
-
-cc_binary(
-    name = "libcn_cosim_cu_exec_n1.so",
-    linkshared = True,
-    deps = [":cn_abi_cu_exec_n1"],
-)
-
-_CU_MULTI_HEADERS = [
+_CU_EXEC_COMMON_HDRS = [
     "cn_abi.h",
     "cn_cu.h",
     "cn_sha256.h",
@@ -377,51 +333,70 @@ _CU_MULTI_HEADERS = [
     "cu_exec_n1_candidate.h",
     "cu_exec_n1_table.h",
     "cu_exec_n1_store.h",
-    "cu_exec_multi_table.h",
-    "cu_exec_multi_store.h",
     ":cn_slot_table_gen",
     ":cn_messages_copy",
 ]
 
-_CU_MULTI_COPTS = [
+_CU_EXEC_N1_HDRS = [
+    ":cn_cu_table_gen",
+    ":cn_cu_exec_n1_table_gen",
+]
+
+_CU_EXEC_MULTI_HDRS = [
+    "cu_exec_multi_table.h",
+    "cu_exec_multi_store.h",
+]
+
+_CU_EXEC_COMMON_COPTS = [
     "-DCN_TILE_SCALAR_TOP",
     "-DCN_VME_NATIVE",
     "-DCN_CU_NATIVE",
     "-DCN_CU_EXEC_N1",
-    "-DCN_CU_MULTI",
     "-DCN_CU_CONTEXT_COUNT=2u",
     "-DCN_CU_PROG_SLOTS=2u",
     "-DCN_CU_NUMERIC_PROFILE_ID=\\\"w3_bf16_fp32_rod_v1\\\"",
 ]
 
+# Dedicated legacy (v1/v2) and R5 (v3) execution providers share the N1/multi
+# templates; R5 builds add CN_CU_R5_STAGE + CN_CU_R5_EXEC, always define
+# CN_CU_INSTANCES=N, and link :cu_r5_stage_check instead of :cu_exec_bind_check.
 [
     cc_library(
-        name = "cn_abi_cu_exec_n%d" % n,
+        name = "cn_abi_cu_exec%s_n%d" % ("_r5" if r5 else "", n),
         srcs = ["cn_abi.cc"],
-        hdrs = _CU_MULTI_HEADERS + [
-            "cu_exec_n%d/cn_cu_exec_multi_table.h" % n,
-            "cu_exec_n%d/cn_cu_multi_transport.h" % n,
-        ],
-        copts = _CABI_COPTS + _CU_MULTI_COPTS + [
-            "-DCN_CU_INSTANCES=%d" % n,
+        hdrs = _CU_EXEC_COMMON_HDRS + (
+            _CU_EXEC_N1_HDRS if n == 1 else _CU_EXEC_MULTI_HDRS + [
+                "cu_exec_n%d/cn_cu_exec_multi_table.h" % n,
+                "cu_exec_n%d/cn_cu_multi_transport.h" % n,
+            ]
+        ) + ([":cn_r5_stage_gen"] if r5 else []),
+        copts = _CABI_COPTS + _CU_EXEC_COMMON_COPTS + (
+            [] if n == 1 else ["-DCN_CU_MULTI"]
+        ) + (
+            ["-DCN_CU_R5_STAGE", "-DCN_CU_R5_EXEC"] if r5 else []
+        ) + (
+            ["-DCN_CU_INSTANCES=%d" % n] if (n > 1 or r5) else []
+        ) + [
             "-DCN_CU_VME_INSTANCES=%du" % n,
         ],
-        includes = [".", "cu_exec_n%d" % n],
+        includes = ["."] if n == 1 else [".", "cu_exec_n%d" % n],
         alwayslink = True,
         deps = [
-            ":cu_exec_bind_check",
-            "//nexus:coral_tile_scalar_top_cu_exec_n%d" % n,
+            ":cu_r5_stage_check" if r5 else ":cu_exec_bind_check",
+            "//nexus:coral_tile_scalar_top_cu_exec%s_n%d" % ("_r5" if r5 else "", n),
             "@verilator//:libverilator",
         ],
     )
-    for n in _CU_MULTI_INSTANCES
+    for r5 in [False, True]
+    for n in [1, 2, 3, 4]
 ]
 
 [
     cc_binary(
-        name = "libcn_cosim_cu_exec_n%d.so" % n,
+        name = "libcn_cosim_cu_exec%s_n%d.so" % ("_r5" if r5 else "", n),
         linkshared = True,
-        deps = [":cn_abi_cu_exec_n%d" % n],
+        deps = [":cn_abi_cu_exec%s_n%d" % ("_r5" if r5 else "", n)],
     )
-    for n in _CU_MULTI_INSTANCES
+    for r5 in [False, True]
+    for n in [1, 2, 3, 4]
 ]

@@ -9,9 +9,25 @@
   logic cu_action_valid;
   logic [PROG_SLOTS-1:0][CU_PAIR_W-1:0] cu_slot_pairs;
   logic [CONTEXT_COUNT-1:0][CU_PAIR_W-1:0] cu_task_pairs;
+`ifdef CN_CU_R5_EXEC
+  logic [7:0][63:0] cu_operation;
+  logic cu_operation_valid;
+  logic [18:0][63:0] cu_chain;
+  logic cu_chain_valid;
+  logic [31:0] cu_move_offset,cu_move_len;
+  logic cu_move_view_ok;
+  wire [63:0] cu_move_base=lc_ctx_program_text_base[hx_ctx*64+:64];
+  wire [63:0] cu_move_rel=64'(cu_helper_pc)-cu_move_base;
+  wire [31:0] cu_move_pc=(new_head && cu_helper_pc[1:0]==2'b00 &&
+      64'(cu_helper_pc)>=cu_move_base && cu_move_rel<64'(SLOT_BYTES)) ?
+      cu_move_rel[31:0] : 32'hffff_ffff;
+  wire [3:0] cu_query_chain=(cu_chain_ordinal[5:4]==2'b00) ? cu_chain_ordinal[3:0] : 4'd15;
+`endif
 `ifdef CN_CU_MULTI
+`ifndef CN_CU_R5_EXEC
   logic [8:0][63:0] cu_operation;
   logic cu_operation_valid;
+`endif
   logic [PROG_SLOTS-1:0] cu_stream_slots;
   logic cu_input_allow,cu_input_offer,cu_input_match,cu_input_slot,cu_input_group,cu_input_side;
   logic [5:0] cu_input_block;
@@ -29,7 +45,19 @@
     .word_i(cu_table_word_i64),.resident_i(is_resident),.ready_i(is_ready),.ident_valid_i(ident_valid & is_slot_valid),
     .pid_i(ident_pid),.ver_i(ident_ver),.epoch_i(ident_epoch),.addr_i(ident_addr),.hash_i(ident_hash),
     .active_o(cu_active_cam),.fault_o(cu_table_fault),.query_slot_i(cu_phys_query),.query_action_i(nx_instr[19:15]),
+`ifdef CN_CU_R5_EXEC
+    .stack_low_o(cu_stack_lows),.operations_o(cu_op_counts),.views_o(cu_view_counts),.chains_o(cu_chain_counts),
+    .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
+    .query_view_i(5'd0),.view_o(),.view_valid_o(),
+    .query_chain_i(cu_query_chain),.chain_o(cu_chain),.chain_valid_o(cu_chain_valid),
+    .supported_o(cu_slot_supported),
+    .move_inbound_i(cu_request_action[0][0]),.move_offset_i(cu_move_offset),.move_len_i(cu_move_len),
+    .move_pc_i(cu_move_pc),.move_view_ok_o(cu_move_view_ok),
 `ifdef CN_CU_MULTI
+    .stream_o(cu_stream_slots),.input_match_o(cu_input_match),.input_slot_o(cu_input_slot),
+    .input_group_o(cu_input_group),.input_side_o(cu_input_side),.input_block_o(cu_input_block),
+`endif
+`elsif CN_CU_MULTI
     .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
     .stream_o(cu_stream_slots),.input_match_o(cu_input_match),.input_slot_o(cu_input_slot),
     .input_group_o(cu_input_group),.input_side_o(cu_input_side),.input_block_o(cu_input_block),
@@ -46,13 +74,20 @@
       cu_abort_sent <= 1'b0;
     else if (cu_abort_ready) cu_abort_sent <= 1'b1;
   end
+`ifdef CN_CU_R5_EXEC
+  wire cu_frame_gen_test=cu_exec_session_i && cu_bad_generation_i && cu_test_value_i==32'd1;
+`endif
   for(genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_eligible
     wire [PROG_SLOT_W-1:0] cam=lc_ctx_slot[c];
     wire [447:0] identity=ep_launch_program_flat[c*448+:448];
     wire same_slot=lc_ctx_slot_valid[c] && ident_valid[cam] && is_slot_valid[cam] &&
       ident_pid[cam*64+:64]==identity[0+:64] && ident_ver[cam*64+:64]==identity[64+:64] &&
       ident_hash[cam*256+:256]==identity[128+:256] && ident_epoch[cam*64+:64]==identity[384+:64] &&
-      ident_addr[cam*64+:64]==lc_ctx_program_slot[c*64+:64];
+      ident_addr[cam*64+:64]==lc_ctx_program_slot[c*64+:64]
+`ifdef CN_CU_R5_EXEC
+      && (lc_ctx_program_slot[c*64+:64]==64'd0 || lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES))
+`endif
+      ;
     wire phys=lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES);
     assign cu_task_pairs[c]=cu_slot_pairs[phys];
 `ifdef CN_CU_MULTI
@@ -73,7 +108,11 @@
     assign cu_fail_stop[c]=ep_ctx_cancelled[c] || (cu_exec_session_i && ep_ctx_accepted[c] &&
         flt_rec_valid && (flt_rec.severity==2 || flt_rec.owner==ep_ctx_owner[c]));
     always_ff @(posedge clk) begin
+`ifdef CN_CU_R5_EXEC
+      if (!rst_n || !ep_ctx_accepted[c] || core_entry_start_valid[c] || entry_start_gated_w[c]) cu_stop_seen[c]<=0;
+`else
       if (!rst_n || !ep_ctx_accepted[c] || core_entry_start_valid[c]) cu_stop_seen[c]<=0;
+`endif
       else if (core_task_retired[c] && ep_ctx_owner[c].ctx.ctx_generation==64'(core_per_ctx_gen[c*16+:16]))
         cu_stop_seen[c]<=1;
     end
@@ -92,6 +131,34 @@
     assign cu_epoch_full[c]=identity[384+:64];
     assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
     assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
+`ifdef CN_CU_R5_EXEC
+    // Frame-generation mismatch test hook: XOR bit 63 of actual ep_place_ctx_gen
+    // while still requiring the true match, so this control can only remove eligibility.
+    wire [63:0] place_ctx_gen_obs=ep_place_ctx_gen[c*64+:64] ^ {cu_frame_gen_test,63'd0};
+    wire frame_gen_match=(ep_place_ctx_gen[c*64+:64]==ep_ctx_owner[c].ctx.ctx_generation) &&
+                         (place_ctx_gen_obs==ep_ctx_owner[c].ctx.ctx_generation) &&
+                         (ep_ctx_owner[c].ctx.tile_id==TILE_ID) &&
+                         (ep_ctx_owner[c].ctx.ctx_slot==64'(c));
+    wire w1_ticket_ready=ep_ctx_final[c] && ep_ctx_accepted[c] && ep_launch_closed[c] &&
+                         !ep_ctx_cancelled[c] && lc_setup_ready[c] && ep_place_valid[c];
+    wire bindings_ready=(cu_binding_counts[phys]!=6'd0) &&
+                        (ep_launch_count[c*64+:64]==64'(cu_binding_counts[phys])) &&
+                        (cu_view_counts[phys]!=6'd0) &&
+                        ((cu_task_pairs[c]!='0)==(cu_chain_counts[phys]!=4'd0)) &&
+                        ((cu_task_pairs[c]!='0)==(cu_op_counts[phys]!=6'd0));
+    wire sp_bounds_ok=(cu_frame_bytes[phys]!=32'd0) &&
+                      (64'(cu_frame_bytes[phys])==ep_place_reserved[c*64+:64]) &&
+                      (cu_stack_lows[phys]<=cu_stack_tops[phys]) &&
+                      (cu_stack_tops[phys]<=cu_frame_bytes[phys]) &&
+                      (cu_stack_tops[phys][3:0]==4'd0) &&
+                      !(cu_stack_lows[phys]==cu_stack_tops[phys] && cu_stack_tops[phys]!=32'd0);
+    cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
+      .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
+      .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam] && cu_slot_supported[phys]),
+      .program_ready_i(is_ready[cam] && is_resident[cam]),
+      .task_setup_ready_i(w1_ticket_ready && frame_gen_match && bindings_ready && sp_bounds_ok),
+      .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
+`else
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
       .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
       .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam]),.program_ready_i(is_ready[cam] && is_resident[cam]),
@@ -99,11 +166,16 @@
         cu_frame_bytes[phys]==ep_place_reserved[c*64+:64] && cu_stack_tops[phys]<=cu_frame_bytes[phys] &&
         (cu_stack_tops[phys][3:0]==0) && ep_place_ctx_gen[c*64+:64]==ep_ctx_owner[c].ctx.ctx_generation),
       .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
+`endif
   end
   // Negative controls perturb the caller side only. No changes to the
   // authenticated table, authority, readiness or the checker's verdict.
   wire cu_selected=nx_instr[19:15]==cu_test_action_i && u_cu_issue.submit;
+`ifdef CN_CU_R5_EXEC
+  wire [15:0] cu_request_gen=nx_owner_ctx_gen ^ 16'(cu_selected && cu_bad_generation_i && cu_test_value_i!=32'd1);
+`else
   wire [15:0] cu_request_gen=nx_owner_ctx_gen ^ 16'(cu_selected && cu_bad_generation_i);
+`endif
   wire [31:0] cu_request_rs=|(u_cu_issue.field[2:0] & cu_bad_param_i) ? cu_test_value_i : nx_rs1;
   logic [13:0][63:0] cu_request_action;
   always_comb begin
@@ -144,6 +216,10 @@
     .frame_cpu_i(core_launch_a0_data),.current_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(cu_fail_stop),
     .task_pairs_i(cu_task_pairs),
     .end_drain_i(cu_end_drained),
+`ifdef CN_CU_R5_EXEC
+    .chain_valid_i(cu_chain_valid),.chain_i(cu_chain),
+    .move_view_ok_i(cu_move_view_ok),.move_offset_o(cu_move_offset),.move_len_o(cu_move_len),
+`endif
 `ifdef CN_CU_MULTI
     // W2 appends the seventh, immediate-only kind after the six T004 carriers.
     .select_i(new_head && cu_helper_kind==3'd6),.operation_valid_i(cu_operation_valid),.operation_i(cu_operation),

@@ -62,6 +62,14 @@ SOURCES = (
 
 
 def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
+  _check_routes(tmp_path_factory, KILLS, r5=False)
+
+
+def test_r5_selected_parent_handshake(tmp_path_factory: pytest.TempPathFactory) -> None:
+  _check_routes(tmp_path_factory, {"t024-select-stalled.patch": "select"}, r5=True)
+
+
+def _check_routes(tmp_path_factory: pytest.TempPathFactory, kills: dict[str, str], *, r5: bool) -> None:
   corpus = H / "protocol/cu_operation_known_vectors_v2.json"
   address = json.loads(corpus.read_bytes())["address"]
   bench = Bench(
@@ -70,6 +78,7 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
     extra_sources=(
       "+define+CN_CU_EXEC_N1",
       "+define+CN_CU_MULTI",
+      *(("+define+CN_CU_R5_EXEC",) if r5 else ()),
       "+define+CN_CU_INSTANCES=3",
       f"+define+CN_SELECT_ADDRESS={address}",
       "-I/work/coralnpu/nexus/protocol",
@@ -80,11 +89,11 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
     ),
   )
   spec = Slice(
-    "t007-routes",
+    "t024-routes" if r5 else "t007-routes",
     (bench,),
-    tuple(KILLS),
+    tuple(kills),
     bench,
-    min_mutants=len(KILLS),
+    min_mutants=len(kills),
     rtl_dir=H / "rtl",
     mutants_dir=W3 / "mutants",
     # Compile the actual patched module, not a second arbitration model.
@@ -109,7 +118,7 @@ def test_cu_instance_routes(tmp_path_factory: pytest.TempPathFactory) -> None:
   matrix = {}
   for case in evidence["negative"]:
     label, patch = case["label"], case["patch"]
-    marker = f"T007_ASSERT {KILLS[patch]} "
+    marker = f"T007_ASSERT {kills[patch]} "
     log = (root / f"{label}.log").read_text()
     lines = [s for s in log.splitlines() if ("%Error:" in s or "%Fatal:" in s) and marker in s]
     assert lines, f"{patch}: {marker} not exercised: {log[-2000:]}"

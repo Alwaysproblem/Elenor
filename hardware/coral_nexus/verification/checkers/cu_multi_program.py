@@ -27,6 +27,7 @@ from pipeline_validator.package.cu_operation import (
   OperationSelector,
   PhaseGrant,
 )
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA
 from pipeline_validator.package.cu_progress import _PARENTS, _form, report_digest
 
 
@@ -153,6 +154,8 @@ def bind_phase(
     or kernel != image.to_dict()["binding_manifest"]["kernels"][0]
   ):
     fail("phase epoch, checked progress or policy differs from loaded program")
+  if policy.get("schema") != OPERATION_SCHEMA:
+    fail("the v1 observation requires the v2 program's static operand groups")
   selector = OperationSelector(canonical(policy), grant)
   chain_actions = [i for i, a in enumerate(policy["actions"]) if a["kind"] == "chain"]
   chains: dict[int, Chain] = {}
@@ -293,8 +296,8 @@ class _Replay:
         row,
       )
       accepted = selector.present(matrix, stage="E2", ready=True)
-      if accepted is None:
-        fail("selector refused retired parent")
+      if accepted is None or accepted.operand_group is None:
+        fail("retired parent lacks an authorized static operand group")
       parent = Parent(matrix, accepted.operation, accepted.operand_group, self.tn, r["pc"], edge)
       self.counts[accepted.operation, offset, mt, self.tn] += 1
       phase.parents.append(parent)

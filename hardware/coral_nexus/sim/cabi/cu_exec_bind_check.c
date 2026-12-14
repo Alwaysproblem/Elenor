@@ -78,8 +78,9 @@ static int r5_tk_fits(uint64_t len, uint32_t tk_mask) {
   return (tk_mask & (1u << 1)) || ((tk_mask & (1u << 2)) && !(len & 1u));
 }
 
-int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
-                           uint64_t text_bytes, unsigned instances) {
+static int r5_check_table(const uint8_t* table, size_t bytes,
+                          uint64_t text_bytes, unsigned instances,
+                          int exec_only) {
   enum {
     kHeader = 9u,
     kBinding = 3u,
@@ -305,6 +306,8 @@ int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
       return CN_ERR_ABI;
     phase_owned |= (uint64_t)1u << ph;
     if (preload > 1u || tail > 1u) return CN_ERR_ABI;
+    if (exec_only && (preload || tail || m != 16u || n != 16u))
+      return CN_ERR_ABI;
 
     const uint64_t tm_max = tail ? 12u : 16u;
     if (!m || m > tm_max || !n || n > 16u || !k || k > UINT32_MAX)
@@ -423,6 +426,7 @@ int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
           kR5Modes[mi].mtype == mtype && kR5Modes[mi].vtype == vtype) {
         if (mac) {
           if (!kR5Modes[mi].tk || kR5Modes[mi].tk >= 32u) return CN_ERR_ABI;
+          if (exec_only && kR5Modes[mi].tk != 2u) return CN_ERR_ABI;
           ch_tk[c] |= 1u << (unsigned)kR5Modes[mi].tk;
         }
         mode_ok = 1;
@@ -456,5 +460,15 @@ int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
     }
   }
   return CN_OK;
+}
+
+int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
+                           uint64_t text_bytes, unsigned instances) {
+  return r5_check_table(table, bytes, text_bytes, instances, 0);
+}
+
+int cn_exec_check_r5_exec_table(const uint8_t* table, size_t bytes,
+                                uint64_t text_bytes, unsigned instances) {
+  return r5_check_table(table, bytes, text_bytes, instances, 1);
 }
 #endif

@@ -1,0 +1,11 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -319,7 +319,7 @@
+         (move_inbound_i ? v[5]==64'd1 : v[4]==64'd1) &&
+         64'(move_offset_i)>=v[0] && 64'(move_end)<=v[0]+v[1] &&
+         v[2][1:0]==0 && v[3][1:0]==0 && v[3]<=64'(SLOT_BYTES) &&
+-        64'(move_pc_i)>=v[2] && 64'(move_pc_i)<v[3];
++        64'(move_pc_i)>=v[2] && 64'(move_pc_i)<=v[3];
+   end
+   assign move_view_ok_o=slot_live && move_pc_i[1:0]==0 && move_len_i!=0 &&
+                         !hits_stack && |view_matches;

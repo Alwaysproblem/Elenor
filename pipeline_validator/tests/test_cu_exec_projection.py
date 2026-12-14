@@ -1,4 +1,4 @@
-"""Pre-seal N1 execution table at the independent Loader/native-reader boundary (not a DUT)."""
+"""Loader projections and independent native-reader checks, without a DUT."""
 
 from __future__ import annotations
 
@@ -9,15 +9,18 @@ import json
 import shutil
 import struct
 import subprocess
+from dataclasses import replace
 
 import pytest
 import yaml
 
 from pipeline_validator.cosim.abi import CnProgramSetup, TrustedProgramSetup
-from pipeline_validator.cosim.cu_exec_projection import project_exec_n1
+from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
+from pipeline_validator.cosim.program_prepare import cu_staging_commit
+from pipeline_validator.cosim.rtl_backend import RtlTileBackend
 from pipeline_validator.package import PackageError
 from pipeline_validator.package.binding_ir import H
-from pipeline_validator.tests.test_cu_package_build import CS1, CU, NAMES, build_releases, release
+from pipeline_validator.tests.test_cu_package_build import CS1, CU, NAMES, build, build_releases, release
 
 
 @pytest.fixture(scope="module")
@@ -179,3 +182,61 @@ def test_stack_projection_uses_linked_sp_not_the_last_reserved_frame_byte(tmp_pa
   for pkg in release(out).packages.values():
     result = project_exec_n1(pkg, target=target, program_epoch=1)
     assert struct.unpack_from("<3Q", result.table_bytes) == (4096, 3072, 3088)
+
+
+@pytest.mark.parametrize(
+  ("name", "n", "header"),
+  [
+    ("cu_affine_frame", 1, (3072, 0, 0, 0, 2, 2, 0, 3, 0)),
+    ("cu_fuse_matmul_relu", 1, (6144, 0, 0, 1, 3, 5, 3, 6, 1)),
+    ("cu_pair_task", 2, (6144, 0, 0, 1, 3, 5, 3, 6, 1)),
+  ],
+)
+def test_r5_w1_charge_and_full_slot_commitment_survive_projection(tmp_path, name, n, header):
+  config = H / f"configs/cu_c2_n{n}.yaml"
+  target = yaml.safe_load(config.read_bytes())
+  root = tmp_path / "pair"
+  result = build(name + "_v3", config, root)
+  assert result.returncode == 0, result.stdout + result.stderr
+  images = release(root, config).packages
+  epoch = (1 << 48) + 7
+  for index, slot in enumerate(("A", "B")):
+    loaded = images[slot]
+    p = project_exec(loaded, target=target, program_epoch=epoch)
+    commit = cu_staging_commit(loaded, target=target, program_epoch=epoch)
+    assert p.table_version == 3 and p.r5_commit == commit
+    assert p.identity == commit.identity
+    assert p.identity.slot_address == 4096 * index and p.identity.program_epoch == epoch
+    assert p.target_sha256 == commit.target_caps_sha256
+    assert p.table_sha256 == commit.expected_table_sha256
+    assert p.task_pairs == header[3] and struct.unpack_from("<9Q", p.table_bytes) == header
+    assert len(p.table_bytes) == 8 * (9 + sum(a * b for a, b in zip(header[4:], (3, 14, 8, 6, 19))))
+    # Neither a stale v2 header nor a short or trailing row can reserve W1 credit.
+    for bad in (
+      replace(p, table_bytes=p.table_bytes[:-8]),
+      replace(p, table_bytes=p.table_bytes + bytes(8)),
+      replace(p, table_version=2),
+    ):
+      with pytest.raises(ValueError):
+        _ = bad.task_pairs
+    damaged = replace(loaded, text=loaded.text[:-4] + bytes(4))
+    with pytest.raises(PackageError):
+      project_exec(damaged, target=target, program_epoch=epoch)
+
+
+def test_r5_mixed_pair_cannot_open_a_legacy_session(packages):
+  from pipeline_validator.cosim.abi import CnAbiError
+
+  cfg = yaml.safe_load(CU.read_bytes())
+  a, b = (
+    project_exec(image, target=cfg, program_epoch=4)
+    for image in release(packages["cu_affine_frame"]).packages.values()
+  )
+  with pytest.raises(CnAbiError, match="EXEC_TABLE_VERSION"):
+    RtlTileBackend(
+      0,
+      library="unopened",
+      is_unit_stub=False,
+      exec_projections=(a, replace(b, table_version=3)),
+      exec_target=cfg,
+    )

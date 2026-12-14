@@ -122,6 +122,7 @@ class NexusCuCarrier(p: Parameters) extends Bundle {
   */
 class NexusCuIssue(p: Parameters) extends Bundle {
   val instr = UInt(p.instructionBits.W)
+  val pc = UInt(p.programCounterBits.W) // same dispatch lane as instr, including held requests
   val kind = UInt(3.W)
   val uimm = UInt(5.W)
   val rs1Operand = UInt(p.xlen.W)

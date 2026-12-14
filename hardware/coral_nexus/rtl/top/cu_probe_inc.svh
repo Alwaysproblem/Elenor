@@ -27,6 +27,42 @@ wire cncu_phase_fire /*verilator public_flat*/ = u_cu_issue.signal_phase &&
     u_cu_issue.legacy_pass_o && u_cu_issue.legacy_fire_i;
 wire [4:0] cncu_phase_index /*verilator public_flat*/ = u_cu_issue.index;
 wire [CONTEXT_COUNT-1:0] cncu_entry /*verilator public_flat*/ = core_entry_start_valid;
+`ifdef CN_CU_R5_EXEC
+// P1 sample, before the gated launch pulse is registered. CAM and physical
+// slot numbering are intentionally different; observe both independently.
+wire [1:0] cncu_r5_start /*verilator public_flat*/ = entry_start_gated_w;
+wire [1:0] cncu_r5_wait /*verilator public_flat*/ = entry_start_pending_q;
+wire [1:0] cncu_r5_live /*verilator public_flat*/ = cu_live;
+wire [1:0] cncu_r5_legacy /*verilator public_flat*/ = cu_legacy_eligible;
+wire [1:0] cncu_r5_w1 /*verilator public_flat*/ = ep_ctx_accepted;
+wire [1:0] cncu_r5_placed /*verilator public_flat*/ = ep_place_valid;
+wire [1:0] cncu_r5_ready /*verilator public_flat*/ = is_ready & is_resident;
+wire [1:0] cncu_r5_active /*verilator public_flat*/ = cu_active_cam;
+wire [1:0] cncu_r5_complete /*verilator public_flat*/ = u_cu_tables.complete;
+wire [1:0] cncu_r5_slot /*verilator public_flat*/;
+wire [1:0] cncu_r5_cam /*verilator public_flat*/;
+wire [1:0] cncu_r5_setup /*verilator public_flat*/;
+wire [1:0] cncu_r5_identity /*verilator public_flat*/;
+wire [1:0] cncu_r5_owner /*verilator public_flat*/;
+wire [1:0] cncu_r5_sp /*verilator public_flat*/;
+wire [1:0] cncu_r5_size /*verilator public_flat*/;
+wire [1:0] cncu_r5_desc /*verilator public_flat*/;
+wire cncu_r5_perturb /*verilator public_flat*/ = cu_bad_generation_i && cu_test_value_i==1;
+wire [31:0] cncu_r5_pc /*verilator public_flat*/ = cu_helper_pc;
+for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_r5_eligibility_probe
+  assign cncu_r5_slot[c] = lc_ctx_program_slot[c*64+:64] == 64'(SLOT_BYTES);
+  assign cncu_r5_cam[c] = lc_ctx_slot[c];
+  assign cncu_r5_setup[c] = g_cu_eligible[c].gate.task_setup_ready_i;
+  assign cncu_r5_identity[c] = g_cu_eligible[c].gate.slot_identity_match_i;
+  wire physical = cncu_r5_slot[c];
+  assign cncu_r5_owner[c] = ep_place_ctx_gen[c*64+:64] == ep_ctx_owner[c].ctx.ctx_generation;
+  assign cncu_r5_sp[c] = cu_stack_tops[physical][3:0]==0 && cu_stack_tops[physical]<=cu_frame_bytes[physical];
+  assign cncu_r5_size[c] = ep_place_reserved[c*64+:64]==64'(cu_frame_bytes[physical]);
+  assign cncu_r5_desc[c] = lc_setup_ready[c] && ep_launch_count[c*64+:64]==64'(cu_binding_counts[physical]);
+end
+wire cncu_r5_mux /*verilator public_flat*/ = mfe_desc_mux_valid && mfe_desc_mux_ready;
+wire cncu_r5_mover /*verilator public_flat*/ = mv_desc_valid;
+`endif
 wire [63:0] cncu_arena [CONTEXT_COUNT] /*verilator public_flat*/;
 for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_probe_placement
   assign cncu_arena[c] = ep_place_arena_gen[c*64+:64];

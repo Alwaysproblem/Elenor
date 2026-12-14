@@ -28,6 +28,8 @@ struct CnR5Upload {
 };
 int cn_exec_check_r5_table(const uint8_t* table, size_t bytes,
                            uint64_t text_bytes, unsigned instances);
+int cn_exec_check_r5_exec_table(const uint8_t* table, size_t bytes,
+                                uint64_t text_bytes, unsigned instances);
 // The query returns the target, contract and predecessor digests, in order.
 int bp_cu_r5_caps(uint32_t version, unsigned instances, uint8_t* out,
                   uint32_t bytes);
@@ -40,6 +42,18 @@ int bp_cu_r5_attach(struct CnSim* sim, uint32_t version,
                     uint32_t count);
 int bp_cu_r5_read(struct CnSim* sim, uint32_t version, uint32_t slot,
                   uint8_t* out, uint32_t bytes);
+#endif
+#ifdef CN_CU_R5_EXEC
+struct CnCuExecCapsV1;
+int bp_cu_exec_bind_v3(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuTrustedCommit* commits,
+                       uint32_t commit_size, const struct CnR5Pin* pins,
+                       uint32_t pin_size, uint32_t count, struct CnSim** out);
+int bp_cu_exec_attach_v3(struct CnSim* sim, uint32_t version,
+                         const struct CnR5Upload* rows, uint32_t size,
+                         uint32_t count);
 #endif
 #ifdef __cplusplus
 }

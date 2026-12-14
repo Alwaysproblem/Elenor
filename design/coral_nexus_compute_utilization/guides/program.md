@@ -76,3 +76,41 @@ E=$(mktemp -d out/coral_nexus/T023/replay-XXXXXX)
 独立 Loader 不读构建器的 PASS 字段。每槽以实际 ELF、已验证的控制面和目标重建 `cn_cu_progress_audit/v4`，核对入口、Frame、每 bank 预留、栈深、选行、K 步、drain、WAIT 和交付区间。两槽相同 text 可有相同相对授权表，但入口分别为 0 与 4096，进展证明、镜像和程序身份均不同。装载后可生成 `R5Commit` 用于暂存；不等于槽已 READY 或 Task 已获执行许可。这里查验输出来源与指令覆盖，不把它当作 T026 的逐元素有序值证明。
 
 [验收收据](../../../out/coral_nexus/T023/loader-3K7Kgd/receipt.json)覆盖 N=1 两程序及 N=2/3/4 各一份单链程序，10 个槽的入口、证明和 C 表读回独立核对。`sources verify` 223 项；注册 `contracts` 1,877 项（含锁定环境按节点补跑的 28 项）、W5 601 项、调用方 21 项，去重 2,499 项通过。归档 `~/.local/share/coral-nexus/archives/T023/loader-3K7Kgd.tar.gz`，SHA-256 `70d4f87e4f5e206409e4cd54d7a2e203d915f1f297bd8055b52f789cb4f1cc4f`。空目录解包后用 `coral-nexus-builder:c002` 断网只读挂载到 `/data`，工作目录 `/data`，给 `/tmp` 可执行临时盘，执行 `bash replay.sh`；缺控制面、B 槽镜像、R5 封印或 W5 原始结果均返回 2，恢复后收据逐字节一致。
+
+### T024：执行库与入口授权
+
+同一目标可以构建不同执行库。`CN_BUILD_CU_R5=1` 显式选择 `cn_cu_exec/v3`，限原版 RVV、单 Tile、两个 Context 的四个正式目标。省略开关仍是原执行版本（N=1 用 v1，其余用 v2）。`CN_BUILD_CU_TRANSPORT=1` 只做暂存，不能转为执行会话。以下命令针对开发验证，不授予部署、桥接扩槽或性能测量许可。
+
+```bash
+H=hardware/coral_nexus
+mkdir -p out/coral_nexus/T024
+E=$(mktemp -d out/coral_nexus/T024/replay-XXXXXX)
+CFG=$H/configs/cu_c2_n1.yaml
+"$H/scripts/cn.sh" package --binding "$H/kernels/bindings/cu_affine_frame_v3.yaml" \
+  --config "$CFG" --out "$E/program"
+CN_BUILD_CU_R5=1 "$H/scripts/cn.sh" build --config "$CFG" --out "$E/build"
+(cd "$E/build" && sha256sum build_meta.json) > "$E/build.pin"
+```
+
+在构建受信时单独保存 `build.pin`，执行时不能从待验收的目录自行补签。将该摘要交给 `RtlTileBackend` 的 `exec_receipt_sha256`；`exec_target` 取独立目标，`exec_projections` 按 A、B 固定次序传入两份 Loader 投影。参见[实库见证入口](../../../hardware/coral_nexus/verification/unit/cu/run_n1_execution.py)的 `--receipt-sha256`。必须同时核对构建来源、实库读回、两槽的完整身份、策略、进展及执行表；仅扩展 ABI 的版本号为 3，基础会话 ABI 仍为 2。两槽均通过校验后才允许驱动；单槽独立完成接收，不能借另一槽的 READY。
+
+单槽计数与索引均为 11 位，独立容量上界为 1,191 个 64 位字。台架的 1,023、1,024、1,025 字流只检验表 RAM 和时序，不主张同等大小的策略能装入 7,888 B 的正文。`MOVE` 按实际发射 PC 和完整 Frame 区间检查活动视图。v3 的 VRF 来源不从事件边推断预装；当前执行见证为零矩阵需求和全块 TK2。
+
+授权看实际门控启动脉冲，不把 Task 获准、入口准备或首次退休当作启动。以下为同一 N=1 仿射程序 B 槽的 DUT 上升沿；对 READY 和 FINAL 的延迟从 Group cycle 计，不能直接拿 2,400 当 DUT 拍号。
+
+| 暂扣的条件     | 门控启动 | 首次 UCE 搬运受理 |
+| -------------- | -------: | ----------------: |
+| PROGRAM_READY  |    2,425 |             2,440 |
+| W1 FINAL       |    2,424 |             2,439 |
+| B 槽表末字     |    2,527 |             2,542 |
+| Frame 代次匹配 |    2,402 |             2,417 |
+
+四组在缺条件期间均未进入，恢复后逐字节得到 `2X+1`；旧 mover 无请求。N=2 首次实跑在 `0x1038` 选链前停止，14 条退休后超时，不能算作受控拒绝。接回 `cu_parent_route` 的握手、错误与挂起反馈后，同一 B 槽程序退休 1,577 条；N=3/4 的单链对照也逐字节等于 N=1 融合结果。这些单链对照不证明多实例同时计算。
+
+形式化只对[生产入口组合门](../../../hardware/coral_nexus/rtl/top/cu_entry_class_gate.sv)的固定目标记 `PROVED`。[流式资格规格](../../../hardware/coral_nexus/verification/formal/cu/R5Entry.lean)单独检查身份、未完成前缀和撤权，假定上游已认证。完整表状态机和两份实编 SCore 的时序导入分别因非默认端口布局、非整型或非打包 AST 值 `BLOCKED`。台架、实库逐拍反证与抽象定理均不代替整机时序证明。
+
+**证据与复判。** `CN041_PROBE_DIR` 在 R5 执行会话生成独立的 `r5_entry.jsonl`（`cn_probe_r5_entry/v1`），先写逐拍资格，再写同拍各 Context 的实际 Frame store，尾记录的 `records` 含首尾。用 `read_r5_entry` 核对外部窗口和完整性；它不是 `cn_cu_edges/v2` 的性能流。旧 C049 路径不改。九组实库的 `issue_raw.jsonl` 均通过原版严格读取器；[拆流对照](../../../out/coral_nexus/T024/entry-3LvUC5/split-equivalence.json)覆盖 59,050 拍、202 次 Frame 写，原有样本无遗漏，退休、flags、窗口和输出字节均一致。[Perfetto 与逐槽反汇编](../../../out/coral_nexus/T024/entry-3LvUC5/derived/)使用 DUT 拍，不把退休点当发射点。
+
+[收据](../../../out/coral_nexus/T024/entry-3LvUC5/receipt.json)：`sources verify` 224 项。注册 contracts、CU、W2、W3、W7 及调用方按节点去重共 2,916 项通过。W2 外层中断后完整复跑 244 项；W3 首轮一个 Verilator 构建缺文件、一个宿主 glibc 跳过，原节点分别重建和锁定容器补跑后共 177 项。隔离提交门另计：validator 1,741 项通过（含 29 项容器复跑），prefill 不适用的一项 split-KV 跳过。改动文件钩子通过；[全仓钩子](../../../out/coral_nexus/T024/entry-3LvUC5/submission/gate.log)保留与 T015 同样的 Prettier、mypy、clang-format、Ruff 失败，不记全仓绿灯。
+
+归档 `~/.local/share/coral-nexus/archives/T024/entry-3LvUC5.tar.gz`，SHA-256 `206994ee231c692a826b38ca05d236e0b1a620ce701cd1308b154ea4b4c7b0e3`。空目录解包后执行 `bash out/coral_nexus/T024/entry-3LvUC5/archive.sh replay`。断网只读两次重算一致；分别撤去实库、B 槽控制面、入口侧流、被动原始流和形式收据均返回 2。

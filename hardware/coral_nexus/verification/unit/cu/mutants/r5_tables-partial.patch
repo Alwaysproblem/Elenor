@@ -1,0 +1,11 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -221,7 +221,7 @@
+             end else fault_o<=1;
+           end else fault_o<=1;
+           cursor[slot_i]<=index_i+IDX_W'(1);
+-          if(index_i+IDX_W'(1)==count_i) complete[slot_i]<=1;
++          if(index_i+IDX_W'(2)==count_i) complete[slot_i]<=1;
+         end
+       end
+ `else

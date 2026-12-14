@@ -7,8 +7,17 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 )(input logic clk,rst_n,exec_i,valid_i,ctx_i,input logic [31:0] inst_i,rs_i,frame_cpu_i,
   input logic [C-1:0] current_i,entry_i,cancel_i,engine_closed_i,end_drain_i,
   input logic [C-1:0][PAIR_W-1:0] task_pairs_i,
+`ifdef CN_CU_R5_EXEC
+  input logic chain_valid_i, input logic [18:0][63:0] chain_i,
+  input logic move_view_ok_i,
+  output logic [31:0] move_offset_o, move_len_o,
+`endif
 `ifdef CN_CU_MULTI
+`ifdef CN_CU_R5_EXEC
+  input logic select_i,operation_valid_i,input logic [7:0][63:0] operation_i,
+`else
   input logic select_i,operation_valid_i,input logic [8:0][63:0] operation_i,
+`endif
   input logic [31:0] select_pc_i,issue_seq_i,input logic [C-1:0][63:0] text_base_i,
   input logic [C-1:0] redirect_i,input logic [3:0] busy_i,
   input logic [3:0] accept_i,accept_ctx_i,settle_i,settle_ctx_i,settle_fire_i,
@@ -73,9 +82,19 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
        view.bytes!=0 && view.binding_bytes>=bind_cap_i[2] &&
        a[6]>=view.binding_offset && a[6]-view.binding_offset<=view.bytes &&
        a[8]<=view.bytes-(a[6]-view.binding_offset) && a[7]>=view.frame_offset &&
-       a[7]-view.frame_offset<=view.bytes && a[8]<=view.bytes-(a[7]-view.frame_offset);
+       a[7]-view.frame_offset<=view.bytes && a[8]<=view.bytes-(a[7]-view.frame_offset)
+`ifdef CN_CU_R5_EXEC
+       && move_view_ok_i
+`endif
+       ;
   logic [C-1:0] move_offer,move_ready,move_fault;
   logic [C-1:0][31:0] ext,loc,bytes;
+`ifdef CN_CU_R5_EXEC
+  assign move_offset_o=loc[ctx_i];
+  assign move_len_o=bytes[ctx_i];
+  // The table reader qualifies every row before making any one of them live.
+  wire r5_chain_supported=chain_valid_i && chain_i[0]<64'd32 && !chain_i[1][0];
+`endif
   event_key_t comp_key;logic comp_ok,ledger_publish,ledger_success;
   owner_t publish_owner;
   logic accept,ledger_fault,ledger_wait_ok,ledger_wait_fault,reserve_offer,desc_offer,ordered;
@@ -138,7 +157,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire control_legal=live && action_valid_i &&
       ((phase_req && funded && producers_ready && !active[ctx_i]) ||
        (chain_req && own_lease && a[10]<2 && a[11]<2 && |mapping[ctx_i][slot] &&
-        can_open && !(|already_open)));
+        can_open && !(|already_open)
+`ifdef CN_CU_R5_EXEC
+        && r5_chain_supported
+`endif
+        ));
   wire valid_end=$onehot(selected_end);
   wire physical_ready=is_move ? mfe_ready_i : !local_valid;
   wire control_fire=accept && !is_move;
@@ -385,7 +408,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .generation_i(owner_i[c].ctx.ctx_generation[15:0]),.open_i(consume[c]),.closing_i(chain_closing[c]),
       .bank_i(chain_banks[c]),.routes_i(routes[c]),.ordinal_i(chain_numbers[c]),.transaction_i(chain_tags[c]),
       .select_i(selecting && live && ctx_i==1'(c)),.authorized_i(operation_valid_i),
+`ifdef CN_CU_R5_EXEC
+      .row_i(index),.operation_i({64'd0,operation_i}),.select_pc_i,.select_seq_i(issue_seq_i),
+`else
       .row_i(index),.operation_i,.select_pc_i,.select_seq_i(issue_seq_i),
+`endif
       .select_ready_o(can_select[c]),.select_error_o(select_error[c]),.armed_o(pending_o[c]),
       .row_o(selected_row_o[c]),.group_o(selected_group_o[c]),.route_o(route_o[c]),
       .selected_bank_o(selected_bank_o[c]),.selected_txn_o(selected_txn_o[c]),

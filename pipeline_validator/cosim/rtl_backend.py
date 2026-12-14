@@ -301,6 +301,7 @@ class RtlTileBackend:
     vme_setups: Sequence[TrustedVmeProgramSetup] = (),
     exec_projections: Sequence[CuExecProjection] = (),
     exec_target: dict[str, Any] | None = None,
+    exec_receipt_sha256: str | None = None,
     program_blob_max: int = PROGRAM_BLOB_MAX_BYTES,
     gate_notify_consumer: bool = True,
     g2t_not_before: Callable[[BoundaryMessage], int] | None = None,
@@ -315,12 +316,18 @@ class RtlTileBackend:
     self._vme_setups = tuple(vme_setups)
     self._exec_projections = tuple(exec_projections)
     self._exec_target = exec_target
+    self._exec_receipt_sha256 = exec_receipt_sha256
     self._exec_bound = False
     if self._exec_projections:
       if is_unit_stub or setups or vme_setups or tile_id != 0:
         raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "a dedicated oneTile session is required")
-      verify_exec_receipt(library, target=exec_target)
-    elif exec_target is not None:
+      version = self._exec_projections[0].table_version
+      if any(p.table_version != version for p in self._exec_projections):
+        raise cn_abi.CnAbiError("EXEC_TABLE_VERSION", "mixed execution tables")
+      verify_exec_receipt(
+        library, target=exec_target, table_version=version, receipt_sha256=exec_receipt_sha256
+      )
+    elif exec_target is not None or exec_receipt_sha256 is not None:
       raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "an execution target requires bound CU projections")
     if self._vme_setups and setups:
       raise cn_abi.CnAbiError(
@@ -332,9 +339,7 @@ class RtlTileBackend:
       # package hash. Two carriers that differ only by hash would both be legal v2 setups
       # (the v2 table dedups on the full five-tuple) yet be indistinguishable at result
       # decode; refuse that ambiguity here instead of silently letting the last one win.
-      observed = [
-        (s.program_id, s.version, s.program_epoch, s.slot_address) for s in self._vme_setups
-      ]
+      observed = [(s.program_id, s.version, s.program_epoch, s.slot_address) for s in self._vme_setups]
       if len(set(observed)) != len(observed):
         raise cn_abi.CnAbiError(
           "VME_SETUP_AMBIGUOUS",
@@ -454,11 +459,7 @@ class RtlTileBackend:
     """
     if channel not in wire.CHANNELS:
       raise ValueError(f"unknown channel {channel!r}")
-    return (
-      self._tx_seq.get((channel, "G2T"), 0)
-      - self.credits.pool(channel, "G2T").in_flight
-      - 1
-    )
+    return self._tx_seq.get((channel, "G2T"), 0) - self.credits.pool(channel, "G2T").in_flight - 1
 
   def can_accept_context(self, context_id: int | None = None) -> bool:
     _ = context_id
@@ -538,9 +539,7 @@ class RtlTileBackend:
     v2-only backend never fabricates a ledger value.
     """
     if not (self._vme_enabled or self._exec_bound):
-      raise cn_abi.CnAbiError(
-        "VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups"
-      )
+      raise cn_abi.CnAbiError("VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups")
     if not self._vme_results:
       return None
     return self._vme_results.popleft()
@@ -548,9 +547,7 @@ class RtlTileBackend:
   def vme_status(self) -> cn_abi.CnVmeStatus:
     """Read-only extension status (DUT activation bits + real handshake counts)."""
     if not self._vme_enabled:
-      raise cn_abi.CnAbiError(
-        "VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups"
-      )
+      raise cn_abi.CnAbiError("VME_EXTENSION_UNAVAILABLE", "backend was not opened with vme_setups")
     return self.abi.vme_status()
 
   def _attach_vme(self) -> None:
@@ -635,8 +632,7 @@ class RtlTileBackend:
     st = self.abi.status()
     if int(st.posedge_count) != self._last_posedge + 1:
       raise cn_abi.CnAbiError(
-        "POSEDGE_INVARIANT",
-        f"expected posedge {self._last_posedge + 1}, got {int(st.posedge_count)}",
+        "POSEDGE_INVARIANT", f"expected posedge {self._last_posedge + 1}, got {int(st.posedge_count)}"
       )
     self._last_posedge = int(st.posedge_count)
     if self._observer is not None:
@@ -670,12 +666,7 @@ class RtlTileBackend:
           )
         result = cn_abi.VmeTaskResult.from_record(rec)
         digest = self._result_hashes.get(
-          (
-            result.program_id,
-            result.program_version,
-            result.program_epoch,
-            result.slot_address,
-          )
+          (result.program_id, result.program_version, result.program_epoch, result.slot_address)
         )
         if digest is None:
           raise cn_abi.CnAbiError(
@@ -879,7 +870,10 @@ class RtlTileBackend:
     self._obs_t2g_body.clear()
 
   def _notify_observer(
-    self, cycle: int, presented: tuple[tuple[str, bytes], ...], program_gated: bool,
+    self,
+    cycle: int,
+    presented: tuple[tuple[str, bytes], ...],
+    program_gated: bool,
     withheld: tuple[tuple[str, int], ...],
   ) -> None:
     observer = self._observer
@@ -916,7 +910,13 @@ class RtlTileBackend:
 
   def _begin(self) -> None:
     if self._exec_projections:
-      bind_exec_session(self.abi, self._exec_projections, cfg=self._make_cfg(), target=self._exec_target)
+      bind_exec_session(
+        self.abi,
+        self._exec_projections,
+        cfg=self._make_cfg(),
+        target=self._exec_target,
+        receipt_sha256=self._exec_receipt_sha256,
+      )
       self._exec_bound = True
       self._vme_results.clear()
     else:

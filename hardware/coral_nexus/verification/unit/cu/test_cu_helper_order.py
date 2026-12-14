@@ -71,11 +71,13 @@ def test_static_dynamic_bounds_and_side_effect_before_credit(tmp_path_factory):
   assert len(counts) == 1 and int(counts[0]) > 0, log
 
 
-def _remaining(name, sources, marker, minimum, tmp_path_factory, *, extra_sources=(), headers=()):
+def _remaining(
+  name, sources, marker, minimum, tmp_path_factory, *, extra_sources=(), headers=(), card="T004"
+):
   top = f"tb_cu_{name}"
   b = Bench(top, sources, extra_sources=extra_sources)
   spec = Slice(
-    "t004-" + name,
+    f"{card.lower()}-{name}",
     [b],
     (f"{name}-*.patch",),
     b,
@@ -87,9 +89,9 @@ def _remaining(name, sources, marker, minimum, tmp_path_factory, *, extra_source
     host_sources=(Path(__file__), cu_freeze.R4_PATH, *headers),
   )
   ev = run_slice(spec, tmp_path_factory)
-  check_verdicts(ev, pass_marker="T004_PASS")
+  check_verdicts(ev, pass_marker=f"{card}_PASS")
   text = (ev["path"] / f"green-{top}.log").read_text()
-  counts = re.findall(rf"^T004_PASS {top} checks=(\d+)(?: accepts=\d+)?$", text, re.M)
+  counts = re.findall(rf"^{card}_PASS {top} checks=(\d+)(?: accepts=\d+)?$", text, re.M)
   assert len(counts) == 1 and int(counts[0]) > 0, text
 
 
@@ -120,6 +122,20 @@ def test_physical_table_cam_identity_and_revocation(tmp_path_factory):
     "CU_TABLE_ASSERT",
     2,
     tmp_path_factory,
+  )
+
+
+def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory):
+  cu_freeze.run("verify")
+  _remaining(
+    "r5_tables",
+    ("top/cu_exec_tables.sv", "top/tb/tb_cu_r5_tables.sv"),
+    "CU_R5_TABLE_ASSERT",
+    3,
+    tmp_path_factory,
+    extra_sources=("+define+CN_CU_EXEC_N1", "+define+CN_CU_R5_EXEC", "-I/work/coralnpu/nexus/scalar"),
+    headers=(cu_freeze.SEAL, H / "protocol/cu_exec_v3.json", H / "protocol/generated/cu_exec_carriers.svh"),
+    card="T024",
   )
 
 

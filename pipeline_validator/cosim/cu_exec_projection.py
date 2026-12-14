@@ -18,7 +18,7 @@ from ..package.cu_policy_contract import (
 )
 from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.loader import check_target
-from .cu_abi import CuSetupIdentity
+from .cu_abi import CuSetupIdentity, R5Commit
 
 # Fixed-width little-endian values. No native padding or pointers are hashed or sent to RTL.
 # Flags are separate 0/1 words, not new CSR or wire enum values.
@@ -41,6 +41,7 @@ class CuExecProjection:
   target_sha256: bytes
   table_bytes: bytes
   table_version: int = 1
+  r5_commit: R5Commit | None = None
 
   @property
   def table_sha256(self) -> bytes:
@@ -49,8 +50,24 @@ class CuExecProjection:
   @property
   def task_pairs(self) -> int:
     """Read the T002 charge from the same T004 commitment sent to the provider."""
-    if type(self.table_version) is not int or self.table_version not in (1, 2):
+    if type(self.table_version) is not int or self.table_version not in (1, 2, 3):
       raise ValueError("CU_EXEC_TABLE: unsupported version")
+    if self.table_version == 3:
+      if len(self.table_bytes) < HEADER_V3.size:
+        raise ValueError("CU_EXEC_TABLE: truncated header")
+      _, _, _, pairs, bindings, actions, operations, views, chains = HEADER_V3.unpack_from(self.table_bytes)
+      if (
+        not 1 <= bindings <= actions <= 32
+        or not 1 <= views <= 32
+        or not 0 <= chains <= 10
+        or not 3 * chains <= operations <= 32
+        or not (bool(chains) == bool(operations) == bool(pairs))
+      ):
+        raise ValueError("CU_EXEC_TABLE: invalid v3 section counts")
+      words = 9 + 3 * bindings + 14 * actions + 8 * operations + 6 * views + 19 * chains
+      if words > 1191 or len(self.table_bytes) != words * 8:
+        raise ValueError("CU_EXEC_TABLE: invalid table extent")
+      return pairs
     header = HEADER if self.table_version == 1 else HEADER_V2
     if len(self.table_bytes) < header.size:
       raise ValueError("CU_EXEC_TABLE: truncated header")
@@ -73,12 +90,13 @@ def project_exec_n1(
   """Project only a genuinely loaded, single-Tile N1 program, without changing its T003 package hash."""
   if target.get("name") != "cu_c2_n1":
     raise PackageError("CU_EXEC_TARGET", "$.target")
-  return project_exec(loaded, target=target, program_epoch=program_epoch)
+  projected = project_exec(loaded, target=target, program_epoch=program_epoch)
+  if projected.table_version != 1:
+    raise PackageError("CU_EXEC_POLICY_VERSION", "$.setup_policy.schema")
+  return projected
 
 
-def project_exec(
-  loaded: LoadedPackage, *, target: dict[str, Any], program_epoch: int
-) -> CuExecProjection:
+def project_exec(loaded: LoadedPackage, *, target: dict[str, Any], program_epoch: int) -> CuExecProjection:
   """Choose the internal table layout by the independent execution target, never by byte length."""
   name = target.get("name")
   multi = name in _MULTI_TARGETS
@@ -92,7 +110,15 @@ def project_exec(
     raise PackageError("CU_EXEC_TARGET", "$.target")
   check_target(pkg, target)
   policy = entry["setup_policy"]
-  if policy.get("schema") != (OPERATION_SCHEMA if multi else SCHEMA):
+  schema = policy.get("schema")
+  if schema == R5_SCHEMA:
+    from .program_prepare import cu_staging_commit
+
+    commit = cu_staging_commit(loaded, target=target, program_epoch=program_epoch)
+    if type(commit) is not R5Commit:
+      raise PackageError("CU_EXEC_POLICY_VERSION", "$.setup_policy.schema")
+    return CuExecProjection(commit.identity, commit.target_caps_sha256, commit.table, 3, r5_commit=commit)
+  if schema != (OPERATION_SCHEMA if multi else SCHEMA):
     raise PackageError("CU_EXEC_POLICY_VERSION", "$.setup_policy.schema")
   link = entry["linked_slot"]
   identity = CuSetupIdentity(

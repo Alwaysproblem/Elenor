@@ -13,6 +13,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   CaptureError,
   pipeline_intersections,
   read_framed_rows,
+  read_r5_entry,
 )
 
 RUN = "cold-n1"
@@ -262,3 +263,46 @@ def test_mac_echo_unsupported_source_and_unknown_owner() -> None:
     _intersect(_sample(10, "LMD", owner=None))
   with pytest.raises(CaptureError, match="INCOMPLETE"):
     _intersect(_row(10) | {"compute": [{"stage": "retirement"}]})
+
+
+def test_entry_diagnostic_does_not_extend_issue_v1_or_accept_a_prefix(tmp_path: Path) -> None:
+  header = {"schema": "cn_probe_r5_entry/v1", "table_version": 3, "tile": 0, "contexts": 2, "instances": 3}
+  fields = (
+    "start pending live legacy accepted placed ready active complete slot cam setup identity owner sp size "
+    "desc perturb helper_pc word mfe_fire mover_valid submit word_fire word_slot word_index word_count"
+  )
+  sample = {"event": "r5_eligibility", "edge": 1, **dict.fromkeys(fields.split(), 0)}
+  last = {**sample, "edge": 2, "word_index": 1024, "word_count": 1025, "word_fire": 1}
+  store = {
+    "edge": 2,
+    "event": "rvv_frame_store",
+    "ctx_slot": 0,
+    "ctx_generation": 2,
+    "op_seq": 42,
+    "subop_id": 4,
+    "pc": 24,
+    "addr": 128,
+    "enables": 1023,
+    "bank": 4,
+  }
+  peer = {**store, "ctx_slot": 1}
+  end = {"event": "end", "records": 6, "complete": True}
+  path = tmp_path / "r5_entry.jsonl"
+
+  def decode(*rows: dict):
+    path.write_bytes(b"".join(_dump(r) + b"\n" for r in rows))
+    return read_r5_entry(path, instances=3, last_edge=2)
+
+  assert decode(header, sample, last, store, peer, end) == ([sample, last], [store, peer])
+  for bad in (
+    ({**header, "schema": "cn_probe_issue/v1"}, sample, last, store, peer, end),
+    (header, sample, {**end, "records": 3}),
+    (header, sample, sample, store, peer, end),
+    (header, sample, last, store, store, end),
+    (header, sample, last, store, peer),
+    (header, sample, last, store, peer, {**end, "complete": 1}),
+    (header, sample, last, store, peer, {**end, "records": 5}),
+    (header, sample, last, store, peer, end, end),
+  ):
+    with pytest.raises(CaptureError, match="INCOMPLETE"):
+      decode(*bad)

@@ -1,15 +1,18 @@
-"""T004 oneTile execution witness; no Python Tile, descriptor injection, or pre-seeded outputs."""
+"""OneTile entry witness; no Python Tile, descriptor injection, or pre-seeded outputs."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
 import yaml
 
+from hardware.coral_nexus.verification.checkers.cu_edges_check import read_r5_entry
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_ERR_ARGS, CN_ERR_STATE, CN_REC_T2G_BEAT
 from pipeline_validator.cosim.cu_capture import (
@@ -20,6 +23,7 @@ from pipeline_validator.cosim.cu_capture import (
   start_passive,
 )
 from pipeline_validator.cosim.cu_execution import compile_cu
+from pipeline_validator.cosim.cu_tasks import check_reservation
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend, TickObservation
 from pipeline_validator.cosim.run import _fault_records, _residual_pending, drive_group
 from pipeline_validator.memory.byte_store import ByteStore
@@ -35,7 +39,7 @@ def vectors(name):
   if name == "cu_affine_frame":
     xs = range(-8, 8)
     return {"X": bf16(xs)}, bf16(2 * x + 1 for x in xs)
-  if name == "cu_fuse_matmul_relu":
+  if name in ("cu_fuse_matmul_relu", "cu_pair_task"):
     # K-major inputs. One nonzero K row makes every expected dot a signed outer product.
     a = [i - 7 for i in range(16)]
     b = [5 - j for j in range(16)]
@@ -97,34 +101,62 @@ def run(
   cancel: bool = False,
   normal: Path | None = None,
   limits: dict[str, int] | None = None,
+  receipt_sha256: str | None = None,
+  hold: str | None = None,
 ) -> bool:
   target = yaml.safe_load(config.read_bytes())
-  plan = compile_cu(root, slot, config, target, epoch)
+  multi = target["capabilities"]["physical_instance_count"] > 1
+  plan = compile_cu(root, slot, config, target, epoch, pins=(0,) if multi else None)
   release, image, projections = plan.release, plan.image, plan.projections
   inputs, expected = vectors(release.scenario["name"])
   out.mkdir(parents=True, exist_ok=False)
   store = ByteStore()
+  selected = {"ready": "PROGRAM_READY", "final": "TASK_COMMIT_FINAL"}.get(hold or "")
+  release_cycle = 2400
   port = RtlTileBackend(
-    0, library=library, is_unit_stub=False, exec_projections=projections, incomplete_out_dir=out
+    0,
+    library=library,
+    is_unit_stub=False,
+    exec_projections=projections,
+    exec_target=target,
+    exec_receipt_sha256=receipt_sha256,
+    incomplete_out_dir=out,
+    g2t_not_before=lambda msg: release_cycle if msg.message_type == selected else 0,
   )
   try:
+    if hold in ("table", "frame"):
+      fn = port.abi._lib.bp_cu_exercise_v1
+      fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+      kind = b"hold_table" if hold == "table" else b"stale_generation"
+      if fn(port.abi._sim, kind, int(slot == "B"), int(hold == "frame"), release_cycle):
+        raise AssertionError(f"provider refused {hold} control")
     identity_fields = capture_inputs(
       library,
       config,
       root,
       epoch,
       inputs,
-      {"slot": slot, "budget": budget, "cancel_on_mem_req": cancel, "name": release.scenario["name"]},
+      {
+        "slot": slot,
+        "budget": budget,
+        "cancel_on_mem_req": cancel,
+        "name": release.scenario["name"],
+        **({"hold": hold, "release_cycle": release_cycle} if hold else {}),
+      },
       Path(__file__),
     )
     first_edge = int(port.abi.status().posedge_count) + 1
     if normal is not None:
+      if limits is None and multi:
+        n = target["capabilities"]["physical_instance_count"]
+        limits = {k: v if k == "max_edges" else n * v for k, v in N1_LIMITS.items()}
       start_passive(port.abi, out, normal, identity_fields, N1_LIMITS if limits is None else limits)
     refusals = rejected_before_clock(port, projections[0].identity)
     ports = {0: port}
     group, prepared, cycle = plan.launch(port, store, inputs, budget)
     owners = {}
     admissions: dict[tuple[int, int], dict] = {}
+    reservations = []
     trigger_edge = None
     cancel_cycle = None
     accepted_cancels = 0
@@ -174,6 +206,10 @@ def run(
           key = (ticket.ctx_slot, ticket.ctx_generation)
           if key not in admissions and ticket.arena_alloc_gen is not None:
             admissions[key] = admission_record(ticket)
+            live = machine.admission.cu_budget_snapshot(ticket.tile_id)
+            pairs = image.view["binding_manifest"]["kernels"][0]["setup_policy"]["task_pairs"]
+            check_reservation(live, admissions[key]["owner"], plan.setup, target, pairs, ticket.txn_id)
+            reservations.append(live)
           if cancel and trigger_edge is not None and cancel_cycle is None:
             machine.admission.cancel(ticket.tile_id, ticket.key, _cycle)
             cancel_cycle = _cycle
@@ -254,6 +290,7 @@ def run(
       "program_epoch": epoch,
       "slot": slot,
       "target": target["name"],
+      "reservations": reservations,
       "pre_clock_refusals": refusals,
       "cancel": {
         "trigger_mem_req_edge": trigger_edge,
@@ -277,10 +314,17 @@ def run(
       "status": window.status,
       "program_service": prepared.service.stats,
     }
-    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    return passed
+    probe = os.environ.get("CN041_PROBE_DIR")
   finally:
     port.close()
+  if passed and probe and projections[0].table_version == 3:
+    read_r5_entry(
+      Path(probe) / "r5_entry.jsonl",
+      instances=target["capabilities"]["physical_instance_count"],
+      last_edge=window.status["0"]["posedge_count"],
+    )
+  (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+  return passed
 
 
 if __name__ == "__main__":
@@ -293,6 +337,8 @@ if __name__ == "__main__":
   parser.add_argument("--cancel-on-mem-req", action="store_true")
   parser.add_argument("--observe-against", type=Path, help="cold reference window for a passive replay")
   parser.add_argument("--capture-limits", type=Path, help="four bounded native capture limits (JSON)")
+  parser.add_argument("--receipt-sha256", help="independent build receipt pin (required for R5)")
+  parser.add_argument("--hold", choices=("table", "ready", "final", "frame"))
   args = parser.parse_args()
   raise SystemExit(
     0
@@ -307,6 +353,8 @@ if __name__ == "__main__":
       args.cancel_on_mem_req,
       args.observe_against,
       None if args.capture_limits is None else json.loads(args.capture_limits.read_bytes()),
+      receipt_sha256=args.receipt_sha256,
+      hold=args.hold,
     )
     else 1
   )

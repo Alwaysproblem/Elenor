@@ -1,0 +1,11 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -530,6 +530,7 @@
+     d.rsp := cu.rsp
+     cu.issue.valid := d.req.valid
+     cu.issue.bits.instr := d.req.bits.inst
++    cu.issue.bits.pc := dispatch.io.inst(0).bits.addr
+     cu.issue.bits.kind := d.req.bits.kind
+     cu.issue.bits.uimm := d.req.bits.uimm
+     val index = d.req.bits.kind === CuExecCarrierParams.KIND_ACTION_SUBMIT.U ||
