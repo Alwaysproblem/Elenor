@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T019](#本轮执行顺序) 待确认接口候选和向量范围。** 共 46 卡，已签收 16 卡，待办 30 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T020](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 17 卡，待办 29 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -119,7 +119,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 
 **出口二：T002 修订 5 只签接口。** [§8.2–8.7](W7_Perf_v2_and_T002_R5_Proposal.md#L274) 的逻辑语义与 §8.8 的观测字段共同评审；[早期能力草案](contracts/target-capabilities-review.yaml)不代替 R4 正式目标。签前只准受限的生成、暂存、证明与拒绝试验。
 
-- [ ] T019 在 `H/protocol/cu_program_policy_v3.yaml`、`H/protocol/cu_exec_v3.json`（均新增）定义显式 v3 策略、执行投影、视图使用期、最终值、模式族、分片、可回收身份及独立观测版本。引用 [data-model.md](data-model.md) 的 `TargetCaps.instance_count`、`TargetCaps.profile`、`ProgramPolicy.identity`、`ProgramPolicy.entry_class`。给出静态选择域、最坏在途数、非暂停返回、回绕、策略 7,888 B、双槽 text 和表的独立容量推导；未批准编码不分配。
+- [x] T019 已获接口候选和验证向量准备授权。[策略 v3](../../hardware/coral_nexus/protocol/cu_program_policy_v3.yaml)和[执行投影 v3](../../hardware/coral_nexus/protocol/cu_exec_v3.json)定义使用期、最终值、模式、分片、可回收身份、独立观测版本及三种容量。见[推导、反证与归档](guides/T002.md#t019-修订-5-的接口候选)。仅候选，不授予执行。
 - [ ] T020 在 `H/scripts/lib/cu_targets.py`、`H/scripts/lib/gen_cu_caps_table.py` 和 `H/verification/contracts/test_cu_targets.py` 实现候选生成与独立校验，用已分配载体和独立 known vectors 检查两次生成字节一致、Python/C/SV 一致、上限与上限加一。新增 `H/verification/formal/cu/R5Capacity.lean`，冻结并独立重放容量、身份无碰撞及预留加占用上界；不从物理索引位数推导满载计数。
 - [ ] T021 在 `V/cosim/cu_abi.py`、`V/cosim/cu_exec_projection.py`、`H/sim/cabi/cu_exec_bind_check.c` 和 `V/tests/test_cu_setup_abi.py` 对照独立目标、库回读与收据，验证两槽整表原子暂存。错序、错库、错 epoch、截断、混版、仅坏 B 槽均不能改变原槽或退休指令。旧 CS1 G1 v13、R2/R3/R4 原字节与拒绝路径不变；不得向 PROGRAM text 塞元数据。
 - [ ] T022 在 `H/protocol/cu_freeze.py`、`H/verification/contracts/test_cu_freeze.py` 显式识别 R5，未知修订、缺签、同人双签、换摘要均拒绝。交付增量清单和签前证据；由容量与操作语义、兼容性两名独立评审人核对相同候选与证据，获批后才新增 `H/protocol/CU_PROTOCOL_FREEZE.v5.json`。旧 G1、`G1 --scope cu` 分跑；缺批保持阻塞，不代签生产执行、D 或 W7。

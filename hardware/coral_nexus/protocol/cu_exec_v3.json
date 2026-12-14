@@ -1,0 +1,880 @@
+{
+  "schema": "cn_cu_exec/v3",
+  "status": "PRESEAL_NO_EXECUTION_AUTHORITY",
+  "review_revision": 5,
+  "scope": "T002 revision 5 interface review projection and capacity contract only. Grants no execution authority, no D/enhanced RVV, no vector-bridge widening, no new ISA or machine bit encodings, and no W7 performance thresholds.",
+  "current_provider_support_claimed": false,
+  "predecessor": {
+    "freeze_manifest": "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json",
+    "t002_r4_candidate_sha256": "8c13d371eeaae9f24f481ad01a2a1aabc6bc228d700c922dae9179de18c474d8",
+    "t002_r4_seal_sha256": "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705",
+    "legacy_seal_seq": 13,
+    "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+    "unchanged_artifacts": [
+      "hardware/coral_nexus/protocol/PROTOCOL_FREEZE.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v1.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json",
+      "hardware/coral_nexus/protocol/cu_setup_v1.json",
+      "hardware/coral_nexus/protocol/cu_exec_n1_candidate.json",
+      "hardware/coral_nexus/protocol/cu_exec_multi.json",
+      "hardware/coral_nexus/protocol/cu_exec_quad.json"
+    ]
+  },
+  "versions": {
+    "policy_schema": "cn_cu_setup_policy/v3",
+    "policy_contract": "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml",
+    "table_schema": "cn_cu_exec/v3",
+    "observation_schema": "cn_cu_edges/v2",
+    "observation_scope": "separate_w7_contract_no_e3_no_thresholds",
+    "session_abi": 2,
+    "program_wire": "v1_unchanged",
+    "package_entry_class": "cu_frame",
+    "target_entry_class": "uce",
+    "policy_encoding": "canonical_compact_sorted_utf8_json",
+    "policy_required_header_fields": [
+      "schema",
+      "target_sha256",
+      "entry_class",
+      "frame_bytes",
+      "bindings",
+      "actions",
+      "events",
+      "task_pairs",
+      "operations",
+      "views",
+      "chains",
+      "outputs"
+    ]
+  },
+  "data_model_refs": {
+    "source": "design/coral_nexus_compute_utilization/data-model.md",
+    "entities": [
+      "TargetCaps.instance_count",
+      "TargetCaps.profile",
+      "ProgramPolicy.identity",
+      "ProgramPolicy.entry_class",
+      "TaskBudget",
+      "PhaseGrant",
+      "OutputChain",
+      "OperandGroup",
+      "Move",
+      "Terminal",
+      "EdgeRecord"
+    ]
+  },
+  "targets": {
+    "tile_count": 1,
+    "context_count": 2,
+    "rvv_service_variant": "original",
+    "entry_class": "uce",
+    "numeric_profile_id": "w3_bf16_fp32_rod_v1",
+    "supported": {
+      "cu_c2_n1": {
+        "config": "hardware/coral_nexus/configs/cu_c2_n1.yaml",
+        "capabilities_sha256": "2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c",
+        "physical_instance_count": 1,
+        "task_limit": 1,
+        "selection_mode": "unique_pc_step_phase_no_selector"
+      },
+      "cu_c2_n2": {
+        "config": "hardware/coral_nexus/configs/cu_c2_n2.yaml",
+        "capabilities_sha256": "e05c18e205def63a7f6d5bbc5cfd838a51aa95e185e886c754a81d23474a841b",
+        "physical_instance_count": 2,
+        "task_limit": 1,
+        "selection_mode": "nexus.cu.chain.select"
+      },
+      "cu_c2_n3": {
+        "config": "hardware/coral_nexus/configs/cu_c2_n3.yaml",
+        "capabilities_sha256": "de4a9e855d01f4dd674d6dae1048ea4f5c089b81f74f78a44a02985e5a65d80e",
+        "physical_instance_count": 3,
+        "task_limit": 2,
+        "selection_mode": "nexus.cu.chain.select"
+      },
+      "cu_c2_n4": {
+        "config": "hardware/coral_nexus/configs/cu_c2_n4.yaml",
+        "capabilities_sha256": "0044fb9c7bdbc9db2c9e69e1112816cdbc5ea0bdcb22a0e43864eef39c257d7d",
+        "physical_instance_count": 4,
+        "task_limit": 2,
+        "selection_mode": "nexus.cu.chain.select"
+      }
+    },
+    "excluded": {
+      "cu_c2_n3_rvv": "enhanced RVV / D variant is outside T002 R5 approval",
+      "n4_unit_only": "non-executable quota probe only"
+    }
+  },
+  "table": {
+    "encoding": "concatenated_uint64_le_no_padding",
+    "word_bytes": 8,
+    "flag_encoding": "separate_u64_0_or_1_no_new_bitfields_or_enums",
+    "new_machine_bits_assigned": false,
+    "section_order": [
+      "header",
+      "bindings",
+      "actions",
+      "operations",
+      "views",
+      "chains"
+    ],
+    "row_separation_rule": "Transport/control actions (actions[]), numerical matrix operation authorizations (operations[]), Frame views (views[]), and chain descriptors (chains[]) are disjoint table sections. Outputs and value-expression proofs remain Loader-only.",
+    "sections": {
+      "header": {
+        "fields": [
+          "frame_bytes",
+          "stack_low",
+          "stack_top",
+          "task_pairs",
+          "binding_count",
+          "action_count",
+          "operation_count",
+          "view_count",
+          "chain_count"
+        ],
+        "words_per_row": 9,
+        "bytes_per_row": 72,
+        "min_rows": 1,
+        "max_rows": 1,
+        "max_words": 9,
+        "max_bytes": 72,
+        "rule": "v2 header plus view_count and chain_count. Nonempty stack [stack_low, stack_top) lies inside frame_bytes with 16-byte aligned stack_top; unused stack encodes stack_low=0, stack_top=0. 0 <= task_pairs <= target.task_limit."
+      },
+      "bindings": {
+        "fields": ["readable", "writable", "byte_length"],
+        "words_per_row": 3,
+        "bytes_per_row": 24,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 96,
+        "max_bytes": 768,
+        "rule": "Unchanged from v1/v2. Zero-based trusted per-Task binding ordinal; 1 <= byte_length <= 2^32; at least one of readable or writable is 1; binding_count <= action_count <= 32."
+      },
+      "actions": {
+        "fields": [
+          "inbound",
+          "outbound",
+          "phase",
+          "chain",
+          "dynamic_range",
+          "binding",
+          "l2_offset",
+          "frame_offset",
+          "byte_length",
+          "instances",
+          "logical_slot",
+          "bank",
+          "event",
+          "depends_mask"
+        ],
+        "words_per_row": 14,
+        "bytes_per_row": 112,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 448,
+        "max_bytes": 3584,
+        "rule": "Unchanged from v1/v2. Exactly one of inbound/outbound/phase/chain is 1; unused fields zero. One producer per event in [0, action_count); depends_mask acyclic with high bits zero. Transport rows carry no mtype/vtype. If task_pairs==0, phase and chain actions are forbidden."
+      },
+      "operations": {
+        "fields": [
+          "chain",
+          "is_seed",
+          "is_mac",
+          "is_drain",
+          "pc_begin",
+          "pc_end",
+          "mtype",
+          "vtype"
+        ],
+        "words_per_row": 8,
+        "bytes_per_row": 64,
+        "min_rows": 0,
+        "max_rows": 32,
+        "max_words": 256,
+        "max_bytes": 2048,
+        "rule": "v2 operations minus static operand_group (operand group is slice % 2). Exactly one of is_seed/is_mac/is_drain is 1. chain indexes chains[0..chain_count-1]. Aligned half-open byte offsets relative to linked text_base; pc_begin >= 4 for N>=2, pc_begin >= 0 for N=1, pc_begin < pc_end <= text_bytes. mtype/vtype match an enabled row of the chain's selected mode family and step role. Empty iff task_pairs==0; every declared chain requires all 3 step kinds."
+      },
+      "views": {
+        "fields": [
+          "offset",
+          "byte_length",
+          "pc_begin",
+          "pc_end",
+          "readable",
+          "writable"
+        ],
+        "words_per_row": 6,
+        "bytes_per_row": 48,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 192,
+        "max_bytes": 1536,
+        "rule": "Independently capped at 32 logical declarations (not a new ISA immediate). Frame-relative [offset, offset+byte_length) with byte_length > 0, offset+byte_length <= frame_bytes, strictly disjoint from stack [stack_low, stack_top). Aligned half-open [pc_begin, pc_end) within [0, text_bytes]. At least one of readable or writable is 1."
+      },
+      "chains": {
+        "fields": [
+          "phase",
+          "preload",
+          "is_c048_tm12",
+          "m",
+          "n",
+          "k",
+          "m_mask",
+          "n_mask",
+          "slice_k",
+          "a_view",
+          "b_view",
+          "a_offset",
+          "b_offset",
+          "a_stride",
+          "b_stride",
+          "load_a_begin",
+          "load_a_end",
+          "load_b_begin",
+          "load_b_end"
+        ],
+        "words_per_row": 19,
+        "bytes_per_row": 152,
+        "min_rows": 0,
+        "max_rows": 10,
+        "max_words": 190,
+        "max_bytes": 1520,
+        "rule": "In chain-action ordinal order; empty iff task_pairs==0; max_rows=10=floor(32/3) from 3 distinct step kinds per chain within 32 operations. phase is zero-based ordinal among phase actions. preload: 0=vrf, 1=preload. is_c048_tm12: 0=reference, 1=c048_tm12. When preload==0 (vrf), all 11 preload fields (slice_k..load_b_end) must be 0 and grant no implicit preload access. When preload==1, slice_k > 0, per-slice A/B payload fits one 2048 B operand group, a_view/b_view index readable views[], offsets/strides stay within view bounds, and aligned half-open [load_a_begin,load_a_end) and [load_b_begin,load_b_end) lie within [0, text_bytes]."
+      }
+    },
+    "count_invariants": {
+      "bindings_vs_actions": "1 <= binding_count <= action_count <= 32",
+      "events_vs_actions": "event_count == action_count <= 32",
+      "no_matrix_task": "task_pairs == 0 => phase_actions == 0 && chain_count == 0 && operation_count == 0",
+      "matrix_task": "task_pairs > 0 => 1 <= phase.instances <= task_pairs <= target.task_limit && 1 <= chain_count <= 10 && 3 * chain_count <= operation_count <= 32",
+      "views_cap": "1 <= view_count <= 32 (independent logical declaration limit)",
+      "uses": "Every binding has a MOVE; the actual Frame interval of each MOVE must fit an active view at the submit PC with writable permission for inbound or readable for outbound.",
+      "shapes": "Use cu_program_policy_v3.yaml sections.chains, including prefix masks and family limits. VRF forbids any preload payload. For preload, slice_k <= min(k,32), at most 1024 B per side, offset relative to its view and no address wrap.",
+      "ordering": "Chain actions and chain rows are bijective in declaration order. Every phase owns at least one chain. Check owning phase, actual slot bound, acyclic event dependencies and unambiguous matched reads before accepting."
+    },
+    "size_derivation": {
+      "words_formula": "9 + 3*binding_count + 14*action_count + 8*operation_count + 6*view_count + 19*chain_count",
+      "bytes_formula": "8 * (9 + 3*binding_count + 14*action_count + 8*operation_count + 6*view_count + 19*chain_count)",
+      "max_words_per_slot": 1191,
+      "max_bytes_per_slot": 9528,
+      "per_slot_word_index_bits_min": 11,
+      "per_slot_word_count_bits_min": 11,
+      "per_slot_word_width_note": "Representability requirement for any future v3 consumer only (0..1190 index, 0..1191 count; 1191 overflows the 10-bit index_i/count_i in existing v1/v2 hardware/coral_nexus/rtl/top/cu_exec_tables.sv:12). Does not modify any frozen carrier or claim current provider support.",
+      "program_slots": 2,
+      "max_words_two_slots": 2382,
+      "max_bytes_two_slots": 19056,
+      "limit_basis": "count_formula_not_envelope_bytes",
+      "interpretation": "Conservative allocation summing independent section capacities, not a reachable joint maximum. Each upload has exactly the size given by its own actual counts. Both slots must pass separately.",
+      "exact_length_required": true,
+      "prior_version_comparison_bytes": {
+        "v1_max_per_slot": 4400,
+        "v2_max_per_slot": 6712,
+        "v3_max_per_slot": 9528
+      }
+    },
+    "loader_only_authority": {
+      "not_projected_to_table": [
+        "outputs",
+        "value_expression_provenance",
+        "frame_lifetime_and_alias_proofs",
+        "full_sha256_digests"
+      ],
+      "rule": "Outputs, value expressions (pure/fused/BF16 narrowing/ReLU), Frame lifetime proofs, and full SHA-256 digests stay in Loader and independent prior trusted commitments. Program text never carries policy, digests, or metadata."
+    }
+  },
+  "independent_size_domains": {
+    "rule": "Per-slot table capacity (9528 B), setup policy envelope capacity (8192 B / 7888 B body), and linked ITCM slot geometry (4096 B per slot / 8192 B ITCM) are three independent limits; exceeding any one refuses staging atomically without truncation or fallback.",
+    "exec_table": {
+      "max_bytes_per_slot": 9528,
+      "max_bytes_two_slots": 19056,
+      "governed_by": "table.size_derivation"
+    },
+    "setup_envelope": {
+      "schema": "cn_cu_setup/v1",
+      "envelope_max_bytes": 8192,
+      "envelope_header_bytes": 304,
+      "policy_body_max_bytes": 7888,
+      "max_envelopes": 8,
+      "source": "hardware/coral_nexus/protocol/cu_setup_v1.json"
+    },
+    "linked_text_geometry": {
+      "itcm_bytes": 8192,
+      "program_slots": 2,
+      "slot_bytes": 4096,
+      "slot_bases": [0, 4096],
+      "dtcm_bytes": 32768,
+      "user_spm_per_bank_bytes": 63488,
+      "system_reserved_spm_per_bank_bytes": 2048,
+      "instruction_align_bytes": 4,
+      "stack_top_align_bytes": 16,
+      "fixed_prelink": true,
+      "loader_relocation": false,
+      "metadata_in_program_text": false,
+      "sources": [
+        "hardware/coral_nexus/configs/cs1_c2.yaml",
+        "hardware/coral_nexus/protocol/w5_package.contract.yaml",
+        "hardware/coral_nexus/rtl/top/coral_tile_scalar_top.sv"
+      ]
+    }
+  },
+  "host_staging_and_atomic_refusal": {
+    "host_records_reference": "hardware/coral_nexus/verification/contracts/cu_exec_n1_candidate.h",
+    "session_abi": 2,
+    "staging_grants_execution": false,
+    "session_pins": [
+      "review_revision",
+      "policy_schema",
+      "table_schema",
+      "observation_schema",
+      "contract_sha256",
+      "predecessor_sha256",
+      "library_sha256",
+      "build_receipt_sha256"
+    ],
+    "contract_sha256_rule": "SHA-256 of canonical sorted compact JSON mapping each v3 contract repository path to its raw file SHA-256 (lowercase hex). The base target digest does not authorize a new schema or change a legacy capability.",
+    "table_commit_rule": "Commit to the raw projected bytes in section_order, within each section in declaration order. The exact ordered pair A then B is required; reject duplicate or overlapping placements and pin entry_pc inside the slot's linked text.",
+    "trusted_commit_fields": [
+      "program_id",
+      "program_version",
+      "package_hash",
+      "program_epoch",
+      "slot_address",
+      "text_base",
+      "text_bytes",
+      "text_sha256",
+      "entry_pc",
+      "target_sha256",
+      "policy_sha256",
+      "table_sha256",
+      "table_bytes",
+      "cu_progress_sha256"
+    ],
+    "atomic_two_slot_rule": "Validate every bound slot (identity, placement, independent target, contract/predecessor/library readback, build receipt, exact table_bytes, recomputed SHA-256, and all row/range/mode invariants) before publishing either shadow slot. Failure on any slot (including slot B alone) leaves prior slots unchanged and retires zero instructions.",
+    "no_inferred_version_or_fallback": "Explicitly select cn_cu_setup_policy/v3 and cn_cu_exec/v3; never infer version from byte length or config name, never truncate over-budget artifacts, and never fall back to v1, v2, or legacy mover.",
+    "refusal_classes": [
+      "wrong_abi_version_or_struct_size",
+      "library_caps_or_receipt_mismatch",
+      "wrong_target_contract_or_predecessor_digest",
+      "uncounted_or_duplicate_slot_identity",
+      "placement_or_text_sha256_mismatch",
+      "partial_out_of_order_or_single_slot_corrupt_upload",
+      "policy_body_exceeds_7888_bytes",
+      "table_exceeds_9528_bytes_or_count_cap",
+      "text_exceeds_4096_slot_bytes",
+      "truncated_or_trailing_table_bytes",
+      "mixed_v1_v2_v3_policy_or_table",
+      "nonzero_preload_fields_on_vrf_chain",
+      "matrix_rows_when_task_pairs_zero",
+      "invalid_mode_family_step_or_disabled_mode",
+      "view_outside_frame_or_overlaps_stack",
+      "misaligned_or_out_of_text_pc_range",
+      "ambiguous_n1_operation_pc_step_phase",
+      "unknown_duplicate_or_cyclic_event"
+    ]
+  },
+  "mode_families": {
+    "numeric_profile": {
+      "id": "w3_bf16_fp32_rod_v1",
+      "source": "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml",
+      "sha256": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0"
+    },
+    "separation_rule": "Within each sealed mode family, accumulator-transport rows (seed/drain FP32) and actual numerical compute rows (mac BF16->FP32) are strictly disjoint. Chains pin one family via is_c048_tm12 and never mix families; disabled modes are rejected. Both N=1 and multi-instance paths enforce the same legal mode set and transitions.",
+    "families": {
+      "reference": {
+        "is_c048_tm12": 0,
+        "source": "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json",
+        "sha256": "c4808e3ada743c4c65d6776b8a1efd3ea9eb647045f0f40496d6bac8901df35a",
+        "table_key": "reference",
+        "accumulator_transport_modes": [
+          {
+            "name": "FP32-MAC",
+            "steps": ["seed", "drain"],
+            "tm": 16,
+            "tk": 1,
+            "mtwiden": 1,
+            "mtype": 16417,
+            "vtype": 210,
+            "enabled": true
+          }
+        ],
+        "actual_numerical_mac_modes": [
+          {
+            "name": "BF16-MAC-TK1",
+            "steps": ["mac"],
+            "tm": 16,
+            "tk": 1,
+            "mtwiden": 2,
+            "mtype": 16418,
+            "vtype": 457,
+            "enabled": true
+          },
+          {
+            "name": "BF16-MAC-TK2",
+            "steps": ["mac"],
+            "tm": 16,
+            "tk": 2,
+            "mtwiden": 2,
+            "mtype": 16450,
+            "vtype": 457,
+            "enabled": true
+          }
+        ],
+        "disabled_modes": [
+          {
+            "name": "INT8",
+            "tm": 16,
+            "tk": 1,
+            "mtwiden": 3,
+            "mtype": 16419,
+            "vtype": 192,
+            "enabled": false,
+            "reject_code": "DISABLED_MODE"
+          }
+        ]
+      },
+      "c048_tm12": {
+        "is_c048_tm12": 1,
+        "source": "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json",
+        "sha256": "bb2150ec2bf6eaa729ae06002beffa2cc4d0a93eba1f11eb537180e58f281b72",
+        "table_key": "c048_tm12",
+        "accumulator_transport_modes": [
+          {
+            "name": "FP32-TAIL",
+            "steps": ["seed", "drain"],
+            "tm": 12,
+            "tk": 1,
+            "mtwiden": 1,
+            "mtype": 12321,
+            "vtype": 210,
+            "enabled": true
+          }
+        ],
+        "actual_numerical_mac_modes": [
+          {
+            "name": "BF16-TAIL",
+            "steps": ["mac"],
+            "tm": 12,
+            "tk": 1,
+            "mtwiden": 2,
+            "mtype": 12322,
+            "vtype": 457,
+            "enabled": true
+          }
+        ],
+        "disabled_modes": [],
+        "first_tail_witness_shape": {
+          "source": "hardware/coral_nexus/kernels/bindings/matmul_kblock_tail.yaml",
+          "m": 12,
+          "n": 11,
+          "k": 5,
+          "a_payload_bytes": 120,
+          "b_payload_bytes": 110,
+          "effective_macs": 660,
+          "output_bf16_bytes": 264,
+          "tk_steps": 5,
+          "witness_operand_source": "vrf"
+        }
+      }
+    }
+  },
+  "selection": {
+    "new_isa_instructions": false,
+    "frozen_carriers": {
+      "base_carriers_source": "hardware/coral_nexus/protocol/cu_carriers.yaml",
+      "selector_carrier_source": "hardware/coral_nexus/protocol/cu_operation_v2.yaml",
+      "selector_csr": "nexus.cu.chain.select",
+      "selector_form": "csrrwi x0, nexus.cu.chain.select, uimm5",
+      "selector_uimm_bits": 5,
+      "selector_max_entries": 32
+    },
+    "n_eq_1": {
+      "uses_selector": false,
+      "rule": "No selector instruction on N=1. Unique (pc, step, phase) authorizes each matrix parent against operations[]; ambiguous overlap is rejected. Full mode, transition, shape, and register checks still apply."
+    },
+    "n_ge_2": {
+      "uses_selector": true,
+      "rule": "One-shot pending selection per Context via nexus.cu.chain.select indexing operations[uimm5]. Matched at selector PC+4 and op_seq+1 against owner, program_epoch, phase_generation, chain incarnation, logical_slot, bank, latched grant, step, and mtype/vtype. E1 consults without consuming; E2 consumes once on matched acceptance; redirect clears only unconsumed selection; duplicate/missing/stale select faults before side effects."
+    },
+    "operand_group_rotation": "No static operand_group column in operations[]. For preload chains, operand_group = slice_index % 2, tracked by finite current/next-slice state without unrolling K into selector rows."
+  },
+  "capacity_and_inflight_bounds": {
+    "width_rule": "Index width = max(1, ceil(log2(cap))) for domain [0, cap-1]; counter width = floor(log2(cap)) + 1 for domain [0, cap]. Never derive full-capacity counter width from physical index bits (power-of-two cap wraps to 0 at index width).",
+    "formal_sources": [
+      "hardware/coral_nexus/verification/formal/cu/CapacityReview.lean",
+      "hardware/coral_nexus/verification/formal/cu/QuadReview.lean",
+      "hardware/coral_nexus/verification/formal/cu/OperationSelection.lean"
+    ],
+    "per_instance_geometry": {
+      "logical_output_mn": [16, 16],
+      "k_block": 32,
+      "mac_k_step": 2,
+      "accumulator_bytes": 4,
+      "operand_element_bytes": 2,
+      "am_banks_per_instance": 2,
+      "am_payload_bytes_per_bank": 1024,
+      "operand_groups_per_instance": 2,
+      "operand_group_payload_bytes": 2048,
+      "operand_payload_bytes_per_k_step": 128,
+      "drain_rows_per_instance": 16,
+      "drain_row_bytes": 32,
+      "drain_bytes_per_instance": 512,
+      "drain_row_per_instance_index_bits": 4,
+      "drain_row_per_instance_count_bits": 5
+    },
+    "nonstall_drain": {
+      "reserve_rows_before_drain": 16,
+      "max_active_drains_per_instance": 1,
+      "cross_instance_borrowing": false,
+      "invariant": "Reserve all 16 rows (512 B of final BF16 payload) locally before starting one non-stallable full drain; under permanent downstream stall, occupied + reserved == 16 for every delivered prefix 0..16 with zero freed credit until consumption. Separate ledger from durable terminal records.",
+      "return_storage_rule": "16 x 32 B bounds the BF16 payload. A non-stallable pre-narrow FP32 return needs 16 x 64 B per instance or an independently proved streaming conversion with lossless credits. Neither an AM payload nor a downstream queue may be counted twice.",
+      "simultaneous_sources": "At most one active non-stallable drain per instance. Reserve independent landing space for every irrevocable return including flags and VMERT before acceptance. Backpressurable sources must retain payload and full identity until handshake. No number of write ports follows from the credit count."
+    },
+    "per_context_and_static_widths": {
+      "context_count": 2,
+      "ctx_slot_index_bits": 1,
+      "ctx_count_bits": 2,
+      "read_moves_per_context": 1,
+      "write_moves_per_context": 1,
+      "tile_read_moves_max": 2,
+      "tile_write_moves_max": 2,
+      "tile_total_moves_max": 4,
+      "tile_total_moves_index_bits": 2,
+      "tile_total_moves_count_bits": 3,
+      "static_table_cap_32_index_bits": 5,
+      "static_table_cap_32_count_bits": 6,
+      "static_chains_cap_10_index_bits": 4,
+      "static_chains_cap_10_count_bits": 4
+    },
+    "terminal_ledger": {
+      "formula": "2*N + 4*context_count = 2*N + 8",
+      "components": {
+        "chains": "2*N (one per AM bank)",
+        "read_moves": "2 (one per Context)",
+        "write_moves": "2 (one per Context)",
+        "phases": "2 (one per Context)",
+        "tasks": "2 (one per Context)"
+      },
+      "accounting": "reserved_plus_occupied_until_consumed",
+      "tightness_rule": "2*N + 7 is strictly insufficient; arrival converts reservation to occupancy and frees zero credit until durable consumption."
+    },
+    "per_n": {
+      "1": {
+        "target": "cu_c2_n1",
+        "task_limit": 1,
+        "max_concurrent_task_pairs": 1,
+        "instance_index_bits": 1,
+        "instance_count_bits": 1,
+        "logical_slot_index_bits": 1,
+        "logical_slot_count_bits": 1,
+        "am_banks_total": 2,
+        "am_payload_bytes_total": 2048,
+        "am_bank_index_bits": 1,
+        "am_bank_count_bits": 2,
+        "operand_groups_total": 2,
+        "operand_group_payload_bytes_total": 4096,
+        "operand_group_index_bits": 1,
+        "operand_group_count_bits": 2,
+        "drain_rows_total": 16,
+        "drain_bytes_total": 512,
+        "drain_row_total_index_bits": 4,
+        "drain_row_total_count_bits": 5,
+        "terminal_capacity": 10,
+        "terminal_insufficient_minus_one": 9,
+        "terminal_index_bits": 4,
+        "terminal_count_bits": 4,
+        "dense_obs_rows_per_edge": 1,
+        "dense_obs_record_index_bits_u32_edge": 32
+      },
+      "2": {
+        "target": "cu_c2_n2",
+        "task_limit": 1,
+        "max_concurrent_task_pairs": 2,
+        "instance_index_bits": 1,
+        "instance_count_bits": 2,
+        "logical_slot_index_bits": 1,
+        "logical_slot_count_bits": 1,
+        "am_banks_total": 4,
+        "am_payload_bytes_total": 4096,
+        "am_bank_index_bits": 2,
+        "am_bank_count_bits": 3,
+        "operand_groups_total": 4,
+        "operand_group_payload_bytes_total": 8192,
+        "operand_group_index_bits": 2,
+        "operand_group_count_bits": 3,
+        "drain_rows_total": 32,
+        "drain_bytes_total": 1024,
+        "drain_row_total_index_bits": 5,
+        "drain_row_total_count_bits": 6,
+        "terminal_capacity": 12,
+        "terminal_insufficient_minus_one": 11,
+        "terminal_index_bits": 4,
+        "terminal_count_bits": 4,
+        "dense_obs_rows_per_edge": 2,
+        "dense_obs_record_index_bits_u32_edge": 33
+      },
+      "3": {
+        "target": "cu_c2_n3",
+        "task_limit": 2,
+        "max_concurrent_task_pairs": 3,
+        "instance_index_bits": 2,
+        "instance_count_bits": 2,
+        "logical_slot_index_bits": 1,
+        "logical_slot_count_bits": 2,
+        "am_banks_total": 6,
+        "am_payload_bytes_total": 6144,
+        "am_bank_index_bits": 3,
+        "am_bank_count_bits": 3,
+        "operand_groups_total": 6,
+        "operand_group_payload_bytes_total": 12288,
+        "operand_group_index_bits": 3,
+        "operand_group_count_bits": 3,
+        "drain_rows_total": 48,
+        "drain_bytes_total": 1536,
+        "drain_row_total_index_bits": 6,
+        "drain_row_total_count_bits": 6,
+        "terminal_capacity": 14,
+        "terminal_insufficient_minus_one": 13,
+        "terminal_index_bits": 4,
+        "terminal_count_bits": 4,
+        "dense_obs_rows_per_edge": 3,
+        "dense_obs_record_index_bits_u32_edge": 34
+      },
+      "4": {
+        "target": "cu_c2_n4",
+        "task_limit": 2,
+        "max_concurrent_task_pairs": 4,
+        "instance_index_bits": 2,
+        "instance_count_bits": 3,
+        "logical_slot_index_bits": 1,
+        "logical_slot_count_bits": 2,
+        "am_banks_total": 8,
+        "am_payload_bytes_total": 8192,
+        "am_bank_index_bits": 3,
+        "am_bank_count_bits": 4,
+        "operand_groups_total": 8,
+        "operand_group_payload_bytes_total": 16384,
+        "operand_group_index_bits": 3,
+        "operand_group_count_bits": 4,
+        "drain_rows_total": 64,
+        "drain_bytes_total": 2048,
+        "drain_row_total_index_bits": 6,
+        "drain_row_total_count_bits": 7,
+        "terminal_capacity": 16,
+        "terminal_insufficient_minus_one": 15,
+        "terminal_index_bits": 4,
+        "terminal_count_bits": 5,
+        "dense_obs_rows_per_edge": 4,
+        "dense_obs_record_index_bits_u32_edge": 34
+      }
+    }
+  },
+  "identity_wrap_and_late_assumptions": {
+    "sources": [
+      "hardware/coral_nexus/protocol/cu_target_v1.yaml",
+      "hardware/coral_nexus/protocol/lifetime_bounds.yaml",
+      "design/coral_nexus_compute_utilization/data-model.md"
+    ],
+    "logical_container_bits": 64,
+    "byte_order": "little-endian",
+    "signedness": "unsigned",
+    "overflow_policy": "refuse_not_truncate",
+    "hardware_narrowing": "requires_quiescence_and_injectivity_derivation",
+    "lifetime_derivable": false,
+    "wrap_rule": "GEN_WRAP_QUIESCE",
+    "timeout_grants_reuse": false,
+    "completion_keys": {
+      "owner": ["task_key", "tile_id", "ctx_slot", "ctx_generation"],
+      "move_key": [
+        "task_key",
+        "tile_id",
+        "ctx_slot",
+        "ctx_generation",
+        "move_seq",
+        "frame_generation",
+        "binding_generation"
+      ],
+      "terminal_key": [
+        "task_key",
+        "tile_id",
+        "ctx_slot",
+        "ctx_generation",
+        "token_kind",
+        "logical_slot",
+        "incarnation"
+      ],
+      "output_chain_key": [
+        "task_key",
+        "tile_id",
+        "ctx_slot",
+        "ctx_generation",
+        "phase_generation",
+        "logical_chain",
+        "incarnation"
+      ],
+      "operand_key": [
+        "task_key",
+        "tile_id",
+        "ctx_slot",
+        "ctx_generation",
+        "phase_generation",
+        "logical_chain",
+        "incarnation",
+        "logical_execution_slot",
+        "side",
+        "block",
+        "slice_index",
+        "operand_group",
+        "group_generation",
+        "row",
+        "beat"
+      ]
+    },
+    "slice_and_late_rules": [
+      "accepted == completed + confirmed_cancelled + outstanding per (owner, resource_kind).",
+      "For multi-slice K preload, slice_index is distinct from logical_chain and enters consumer matching with latched grant, side, and group_generation; a late prior-slice or prior-generation return never advances a new slice or frees a new credit.",
+      "A/B sides of the same block/slice and beat are distinct completions; physical instance is always the grant-time latched mapping, never a live mux read.",
+      "Flags export packs full NativeRobIdentity (owner + rob_tag) and checks generation 0 and non-zero generations identically.",
+      "On cancel/fault, seal new issue, drain all accepted operations to closure, preserve Group fail-stop, and account late/duplicate/stale-generation responses separately without timeout-based ID release."
+    ]
+  },
+  "observability_s8_8": {
+    "stream_schema": "cn_cu_edges/v2",
+    "separate_w7_contract": true,
+    "e3_approved": false,
+    "thresholds_approved": false,
+    "leaves_unchanged": [
+      "cn_cu_edges/v1",
+      "cn_probe/v1",
+      "cn_probe_issue/v1",
+      "cn_probe_rvv_service/v1",
+      "cn_probe_rvv_falu_uop/v1",
+      "cn_perf_gates/v1"
+    ],
+    "sources": [
+      "design/coral_nexus_compute_utilization/W7_Perf_v2_and_T002_R5_Proposal.md",
+      "design/coral_nexus_compute_utilization/contracts/evidence.md",
+      "hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v1.yaml"
+    ],
+    "clock_and_counters": {
+      "primary_clock": "dut_posedge",
+      "edge_counter_bits": 32,
+      "edge_counter_signedness": "unsigned",
+      "at_max_accepted": 4294967295,
+      "overflow_verdict": "INCOMPLETE",
+      "record_offset_bits_min": 64,
+      "dense_record_bound": "N*(2^32) is an allocation bound, not the negotiated capture length. The largest dense row offset needs ceil(log2(N*2^32)) bits, while a count through N*2^32 needs floor(log2(N*2^32))+1. For N=4 these are 34 and 35. Count additional simultaneous events and total bytes separately; overflow or truncation is INCOMPLETE.",
+      "group_cycles_rule": "Cosim Group cycles are reported separately and never converted to DUT edges by a fixed ratio; L2 write ACKs align to the sampled DUT edge."
+    },
+    "multi_event_same_edge": {
+      "group_key": ["run", "tile", "instance", "owner", "phase_generation"],
+      "coexisting_kinds": [
+        "L",
+        "M",
+        "D",
+        "transport",
+        "terminal",
+        "rvv_service",
+        "vec_bridge"
+      ],
+      "single_select_drop_forbidden": true,
+      "strict_intersection": "Exact DUT edge-set intersection per group_key with traceable raw rows; no cross-run or cross-instance stitching.",
+      "distinct_overlap_metrics": [
+        "mfe_fill_vs_consume",
+        "long_k_inter_slice_preload_vs_mac",
+        "three_independent_blocks_L_cap_M_cap_D"
+      ]
+    },
+    "v2_logical_attribution_groups": {
+      "raw_record": [
+        "run",
+        "tile",
+        "edge",
+        "kind",
+        "owner",
+        "phase_generation",
+        "instance",
+        "logical_chain",
+        "incarnation",
+        "block",
+        "active_mask",
+        "beat"
+      ],
+      "slice_and_consume": [
+        "slice_index",
+        "operand_group",
+        "group_generation",
+        "last_read_handoff",
+        "group_valid_write",
+        "final_step_vmert",
+        "am_release_ready"
+      ],
+      "admission_and_wait": [
+        "budget_reserved_pairs",
+        "wait_capacity",
+        "physical_granted_mask",
+        "effective_work",
+        "physical_released"
+      ],
+      "rvv_lane_handshake": [
+        "offer",
+        "rob_ready",
+        "rs_ready",
+        "push",
+        "rs_pop",
+        "unit_issue",
+        "result_valid",
+        "result_ready",
+        "result_handshake",
+        "fifo_rob_grant",
+        "pc",
+        "op_seq",
+        "uop_idx",
+        "ctx_slot",
+        "ctx_generation"
+      ],
+      "vec_dbus_bridge": [
+        "pc",
+        "op_seq",
+        "uop_idx",
+        "request_id",
+        "compound",
+        "byte_mask",
+        "upstream_req",
+        "bridge_accept",
+        "bank_accept",
+        "resp_return",
+        "owner",
+        "bank"
+      ]
+    },
+    "integrity_rules": [
+      "Negotiated bounded capture request required before first row; observation never backpressures the functional path.",
+      "Normal and passive-observation runs must match on outputs, retirements, split flags, and comparable windows.",
+      "Missing attribution fields are never zero-filled and yield INCOMPLETE; queuing ahead of a single in-flight vector bridge slot is not two accepted requests; W3 unit-bench counts are not oneTile concurrency."
+    ]
+  },
+  "authoritative_sources": {
+    "proposal_s8": "design/coral_nexus_compute_utilization/W7_Perf_v2_and_T002_R5_Proposal.md",
+    "data_model": "design/coral_nexus_compute_utilization/data-model.md",
+    "tasks": "design/coral_nexus_compute_utilization/tasks.md",
+    "freeze_review": "design/coral_nexus_compute_utilization/guides/T002_freeze_review.md",
+    "evidence_contract": "design/coral_nexus_compute_utilization/contracts/evidence.md",
+    "policy_v3": "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml",
+    "target_authority": "hardware/coral_nexus/protocol/cu_target_v1.yaml",
+    "quad_extension": "hardware/coral_nexus/protocol/cu_quad_v1.json",
+    "setup_transport": "hardware/coral_nexus/protocol/cu_setup_v1.json",
+    "carriers": "hardware/coral_nexus/protocol/cu_carriers.yaml",
+    "operation_v2": "hardware/coral_nexus/protocol/cu_operation_v2.yaml",
+    "reference_modes": "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json",
+    "c048_tail_modes": "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json",
+    "numeric_profile": "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml",
+    "w5_package": "hardware/coral_nexus/protocol/w5_package.contract.yaml",
+    "w5_cu_package": "hardware/coral_nexus/protocol/w5_cu_package.contract.yaml",
+    "lifetime_bounds": "hardware/coral_nexus/protocol/lifetime_bounds.yaml",
+    "observation_v1": "hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v1.yaml",
+    "host_records": "hardware/coral_nexus/verification/contracts/cu_exec_n1_candidate.h",
+    "capacity_lean": "hardware/coral_nexus/verification/formal/cu/CapacityReview.lean",
+    "quad_lean": "hardware/coral_nexus/verification/formal/cu/QuadReview.lean",
+    "selection_lean": "hardware/coral_nexus/verification/formal/cu/OperationSelection.lean"
+  }
+}
