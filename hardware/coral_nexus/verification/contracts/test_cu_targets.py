@@ -639,52 +639,10 @@ def test_tampered_emitted_numerics_fail_compilation_or_pins(name: str, tmp_path:
   verdict = json.loads((out / "prepare_only_verdict.json").read_text())
 
   def compile_c() -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-      [
-        str(TOOLCHAIN / "clang"),
-        "--target=riscv32-unknown-elf",
-        f"-march={MARCH}",
-        "-mabi=ilp32",
-        "-mcmodel=medany",
-        "-ffreestanding",
-        "-fno-builtin",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-c",
-        str(out / f"{name}_cu_consumer.c"),
-        "-o",
-        str(tmp_path / "t.o"),
-      ],
-      capture_output=True,
-      text=True,
-    )
+    return _rv32(out, f"{name}_cu_consumer.c", tmp_path / "t.o")
 
   def lint_sv() -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-      [
-        "docker",
-        "run",
-        "--rm",
-        "--network=none",
-        "-v",
-        f"{REPO_ROOT}:/repo:ro",
-        "-v",
-        f"{out}:/out",
-        "-w",
-        "/out",
-        "-e",
-        f"VERILATOR_ROOT=/repo/{VERILATOR.parent.parent.relative_to(REPO_ROOT)}",
-        "--entrypoint",
-        f"/repo/{VERILATOR.relative_to(REPO_ROOT)}",
-        _image(),
-        "--lint-only",
-        f"{name}_cu_target_pkg.sv",
-        f"{name}_cu_target_consumer.sv",
-      ],
-      capture_output=True,
-      text=True,
-    )
+    return _elaborate(out, f"{name}_cu_target_pkg.sv", f"{name}_cu_target_consumer.sv")
 
   header = out / f"{name}_cu_params.h"
   pkg = out / f"{name}_cu_target_pkg.sv"
@@ -822,3 +780,199 @@ def test_handler_refuses_non_canonical_inputs(label: str, make, tmp_path: Path) 
   assert proc.returncode == 3, (label, proc.stdout, proc.stderr)
   assert not (out / "prepare_only_verdict.json").exists()
   assert not (out / "libcn_cosim.so").exists()
+
+
+# Preseal requirements only. These are independent literal boundary cases, not executable policies.
+R5_COUNTS = (
+  # policy bytes, text bytes, bindings, actions, operations, views, chains, pairs, reserved, occupied
+  ((7888, 4096, 32, 32, 0, 32, 0, 0, 0, 0), True),
+  ((7889, 4096, 32, 32, 0, 32, 0, 0, 0, 0), False),
+  ((0, 4, 1, 1, 0, 1, 0, 0, 0, 0), False),
+  ((1, 0, 1, 1, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4097, 1, 1, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4100, 1, 1, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4095, 1, 1, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4, 1, 1, 0, 1, 0, 0, 0, 0), True),
+  ((1, 4, 33, 32, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4, 1, 33, 0, 1, 0, 0, 0, 0), False),
+  ((1, 4, 1, 1, 0, 33, 0, 0, 0, 0), False),
+  ((1, 4, 1, 1, 0, 0, 0, 0, 0, 0), False),
+  ((1, 4, 1, 12, 32, 1, 10, 1, 0, 0), True),
+  ((1, 4, 1, 12, 33, 1, 10, 1, 0, 0), False),
+  ((1, 4, 1, 13, 32, 1, 11, 1, 0, 0), False),
+  ((1, 4, 1, 12, 29, 1, 10, 1, 0, 0), False),
+  ((1, 4, 2, 3, 3, 1, 1, 1, 0, 0), False),
+  ((1, 4, 1, 3, 3, 1, 1, 0, 0, 0), False),
+  ((1, 4, 1, 3, 0, 1, 0, 1, 0, 0), False),
+  ((1, 4, 1, 3, 3, 1, 1, 1, (1 << 64) - 1, 1), False),
+  ((1, 4, 1, 3, 3, 1, 1, 1, 1, (1 << 64) - 1), False),
+)
+
+
+def _r5_cases(quota: int, capacity: int) -> list[tuple[tuple[int, ...], bool]]:
+  base = (512, 256, 2, 6, 6, 2, 2)
+  return [
+    *R5_COUNTS,
+    ((*base, quota, capacity, 0), True),
+    ((*base, quota, 1, capacity - 1), True),
+    ((*base, quota, 1, capacity), False),
+    ((*base, quota, capacity + 1, 0), False),
+    ((*base, quota + 1, 0, 0), False),
+  ]
+
+
+@pytest.mark.parametrize("name", ["cs1_c2", "n4_unit_only", "cu_c2_n3_rvv", "cu_c2_n5"])
+def test_r5_refuses_unavailable_capability(name: str) -> None:
+  with pytest.raises(cu_targets.CuTargetError):
+    cu_targets.r5_candidate(name)
+
+
+def test_r5_rejects_forged_capacity_and_identity() -> None:
+  valid = cu_targets.r5_candidate(QUAD)
+  for key, value in (
+    ("target", "cu_c2_n3"),
+    ("contract_sha256", "0" * 64),
+    ("target_sha256", _load("cu_c2_n3")["capabilities_sha256"]),
+    ("observation_schema", "cn_cu_edges/v1"),
+    ("status", "APPROVED"),
+    ("executable", True),
+  ):
+    with pytest.raises(cu_targets.CuTargetError):
+      cu_targets.validate_r5_candidate({**valid, key: value})
+  limits = valid["limits"]
+  for key, value in (
+    ("INSTANCE_COUNT_BITS", 2),
+    ("TABLE_COUNT_BITS", 10),
+    ("TERMINAL_COUNT_BITS", 4),
+    ("POLICY_BYTES", 8192),
+    ("TABLE_BYTES", 7888),
+    ("TASK_LIMIT", True),
+  ):
+    with pytest.raises(cu_targets.CuTargetError):
+      cu_targets.validate_r5_candidate({**valid, "limits": {**limits, key: value}})
+  assert not cu_targets.r5_fits(limits, True, 4, 1, 1, 0, 1, 0, 0, 0, 0)
+  assert not cu_targets.r5_fits(limits, 1, 4, 1, 1, 0, 1, 0, 0, -1, 0)
+
+
+@DOCKER_GATED
+@TOOLCHAIN_GATED
+@pytest.mark.parametrize(("n", "quota", "cap"), [(1, 1, 10), (2, 1, 12), (3, 2, 14), (4, 2, 16)])
+def test_r5_preseal_cross_language(n: int, quota: int, cap: int, tmp_path: Path) -> None:
+  name = f"cu_c2_n{n}"
+  generator = H / "scripts/lib/gen_cu_caps_table.py"
+  first, second = tmp_path / "a", tmp_path / "b"
+  for dest in (first, second):
+    subprocess.run([sys.executable, str(generator), "--r5-candidate", name, str(dest)], check=True)
+  assert {p.name: p.read_bytes() for p in first.iterdir()} == {
+    p.name: p.read_bytes() for p in second.iterdir()
+  }
+  record = json.loads((first / "candidate.json").read_bytes())
+  cu_targets.validate_r5_candidate(record)
+  assert record["target"] == name and record["status"] == "PRESEAL_NO_EXECUTION_AUTHORITY"
+  assert record["target_sha256"] == _load(name)["capabilities_sha256"]
+  assert record["predecessor_sha256"] == hashlib.sha256(
+    (H / "protocol/CU_PROTOCOL_FREEZE.v4.json").read_bytes()
+  ).hexdigest()
+  pins = {
+    f"hardware/coral_nexus/protocol/{f}": hashlib.sha256((H / "protocol" / f).read_bytes()).hexdigest()
+    for f in ("cu_program_policy_v3.yaml", "cu_exec_v3.json")
+  }
+  assert record["contract_sha256"] == hashlib.sha256(
+    json.dumps(pins, sort_keys=True, separators=(",", ":")).encode()
+  ).hexdigest()
+  expected = {
+    "INSTANCES": n,
+    "TASK_LIMIT": quota,
+    "INSTANCE_INDEX_BITS": (1, 1, 2, 2)[n - 1],
+    "INSTANCE_COUNT_BITS": (1, 2, 2, 3)[n - 1],
+    "TERMINAL_RECORDS": cap,
+    "TERMINAL_COUNT_BITS": (4, 4, 4, 5)[n - 1],
+    "AM_BANKS": 2 * n,
+    "OPERAND_GROUPS": 2 * n,
+    "DRAIN_ROWS": 16 * n,
+    "SELECTORS": 32,
+    "MAX_VIEWS": 32,
+    "MAX_CHAINS": 10,
+    "POLICY_BYTES": 7888,
+    "TEXT_BYTES": 4096,
+    "TABLE_WORDS": 1191,
+    "TABLE_COUNT_BITS": 11,
+    "TABLE_BYTES": 9528,
+  }
+  assert record["limits"] == expected
+  c = ['#include "cn_r5.h"']
+  sv = ["module check_r5;", "  import cn_r5_pkg::*;"]
+  for key, value in expected.items():
+    c.append(f'_Static_assert(CN_R5_{key} == {value}, "{key}");')
+    sv.append(f'  if ({key} != {value}) $error("{key}");')
+  for key in ("target_sha256", "contract_sha256", "predecessor_sha256"):
+    c.append(f'_Static_assert(!__builtin_strcmp(CN_R5_{key.upper()}, "{record[key]}"), "{key}");')
+    sv.append(f'  if ({key.upper()} != "{record[key]}") $error("{key}");')
+  for i, (values, want) in enumerate(_r5_cases(quota, cap)):
+    assert cu_targets.r5_fits(expected, *values) is want, (i, values)
+    args_c = ",".join(f"{x}ULL" for x in values)
+    args_sv = ",".join(f"64'd{x}" for x in values)
+    c.append(f'_Static_assert(CN_R5_FITS({args_c}) == {int(want)}, "capacity {i}");')
+    sv.append(f"""  if (fits({args_sv}) != 1'b{int(want)}) $error("capacity {i}");""")
+  corpus = json.loads((H / "protocol/cu_operation_known_vectors_v2.json").read_bytes())["vectors"]
+  vectors = [(int(r["word"], 16), r["operation_table_size"], r["expect"] == "accept") for r in corpus]
+  vectors.extend((vectors[0][0], size, False) for size in (0, 33))
+  for word, size, valid in vectors:
+    accept = int(n > 1 and valid)
+    c.append(f'_Static_assert(CN_R5_SELECT_OK({word:#x}u, {size}) == {accept}, "selector");')
+    sv.append(f"""  if (select_ok(32'h{word:08x}, {size}) != 1'b{accept}) $error("selector");""")
+  _write(first / "check.c", "\n".join(c) + "\n")
+  _write(first / "check.sv", "\n".join([*sv, "endmodule", ""]))
+  for result in (_rv32(first, "check.c", first / "check.o"), _elaborate(first, "cn_r5.sv", "check.sv")):
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _rv32(out: Path, source: str, obj: Path) -> subprocess.CompletedProcess[str]:
+  return subprocess.run(
+    [
+      str(TOOLCHAIN / "clang"),
+      "--target=riscv32-unknown-elf",
+      f"-march={MARCH}",
+      "-mabi=ilp32",
+      "-mcmodel=medany",
+      "-ffreestanding",
+      "-fno-builtin",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-c",
+      source,
+      "-o",
+      str(obj),
+    ],
+    cwd=out,
+    capture_output=True,
+    text=True,
+  )
+
+
+def _elaborate(out: Path, package: str, consumer: str) -> subprocess.CompletedProcess[str]:
+  return subprocess.run(
+    [
+      "docker",
+      "run",
+      "--rm",
+      "--network=none",
+      "-v",
+      f"{REPO_ROOT}:/repo:ro",
+      "-v",
+      f"{out}:/out:ro",
+      "-w",
+      "/tmp",
+      "-e",
+      f"VERILATOR_ROOT=/repo/{VERILATOR.parent.parent.relative_to(REPO_ROOT)}",
+      "--entrypoint",
+      f"/repo/{VERILATOR.relative_to(REPO_ROOT)}",
+      _image(),
+      "--lint-only",
+      f"/out/{package}",
+      f"/out/{consumer}",
+    ],
+    capture_output=True,
+    text=True,
+  )

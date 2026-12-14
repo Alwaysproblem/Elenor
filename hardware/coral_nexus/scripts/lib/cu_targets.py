@@ -29,6 +29,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import cu_carriers
 import yaml
 from package_contract import PackageError, parse_strict
 
@@ -815,3 +816,233 @@ module {name}_target_consumer;
     $error("physical terminal capacity is 2N + 8 (reserved + occupied until consumed)");
 {quad}endmodule
 """
+
+
+# ---------------------------------------------------------------------------
+# T002 revision 5 preseal candidate: producer, independent validator, and host
+# capacity predicate. Preseal only; never grants execution or allocates CSRs.
+#
+
+R5_SCHEMA = "cn_cu_r5_candidate/v1"
+R5_STATUS = "PRESEAL_NO_EXECUTION_AUTHORITY"
+R5_POLICY_SCHEMA = "cn_cu_setup_policy/v3"
+R5_TABLE_SCHEMA = "cn_cu_exec/v3"
+R5_OBS_SCHEMA = "cn_cu_edges/v2"
+R5_TARGETS = ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n4")
+R4 = H / "protocol/CU_PROTOCOL_FREEZE.v4.json"
+R5_POLICY = H / "protocol/cu_program_policy_v3.yaml"
+R5_EXEC = H / "protocol/cu_exec_v3.json"
+CU_SETUP = H / "protocol/cu_setup_v1.json"
+R5_CONTRACT_SHA256 = "dcba5938ff5a0f05cd9a0cda09dc98b4c4844323c1d45a4b669294c0591dce64"
+R4_SEAL_SHA256 = "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705"
+_R5_FITS_KEYS = (
+  "POLICY_BYTES",
+  "TEXT_BYTES",
+  "SELECTORS",
+  "MAX_VIEWS",
+  "MAX_CHAINS",
+  "TASK_LIMIT",
+  "TABLE_WORDS",
+  "TERMINAL_RECORDS",
+)
+
+
+def _r5_check_name(name: Any) -> str:
+  if type(name) is not str or not NAME_RE.match(name):
+    raise CuTargetError("BAD_NAME", f"target name {name!r} is not a plain identifier")
+  if name not in R5_TARGETS:
+    raise CuTargetError("NOT_CANONICAL", f"{name} is not an approved T002 R5 target")
+  return name
+
+
+def _sha_bytes(path: Path) -> tuple[bytes, str]:
+  try:
+    raw = path.read_bytes()
+  except OSError as exc:
+    raise CuTargetError("MISSING_SOURCE", f"cannot read {path}: {exc}") from exc
+  return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _r5_sources(name: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+  """Pin exact source bytes before parsing; a self-consistent rehash is not authority."""
+  _r5_check_name(name)
+  r4_raw, pin = _sha_bytes(R4)
+  if pin != R4_SEAL_SHA256:
+    raise CuTargetError("STALE_BASELINE", "R4 seal changed")
+  policy_raw, policy_sha = _sha_bytes(R5_POLICY)
+  exec_raw, exec_sha = _sha_bytes(R5_EXEC)
+  sources = {
+    "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml": policy_sha,
+    "hardware/coral_nexus/protocol/cu_exec_v3.json": exec_sha,
+  }
+  if hashlib.sha256(canonical_bytes(sources)).hexdigest() != R5_CONTRACT_SHA256:
+    raise CuTargetError("STALE_BASELINE", "T019 policy or projection changed")
+  r4 = json.loads(r4_raw)
+  if _sha_bytes(FREEZE)[1] != r4["candidate"]["legacy_seal_sha256"]:
+    raise CuTargetError("STALE_BASELINE", "legacy protocol seal changed")
+  for rel, digest in r4["candidate"]["members"].items():
+    if _sha_bytes(ROOT / rel)[1] != digest:
+      raise CuTargetError("STALE_BASELINE", f"changed R4 member: {rel}")
+  projection = json.loads(exec_raw)
+  families = projection["mode_families"]
+  for record in (families["numeric_profile"], *families["families"].values()):
+    if _sha_bytes(ROOT / record["source"])[1] != record["sha256"]:
+      raise CuTargetError("STALE_BASELINE", f"changed numeric source: {record['source']}")
+  target = projection["targets"]["supported"][name]
+  cfg = yaml.safe_load((ROOT / target["config"]).read_bytes())
+  validate(cfg)
+  if cfg["name"] != name or target["capabilities_sha256"] != cfg["capabilities_sha256"]:
+    raise CuTargetError("HASH_MISMATCH", f"{name}: T019 and R4 disagree")
+  return cfg, yaml.safe_load(policy_raw), projection
+
+
+def r5_candidate(name: str) -> dict[str, Any]:
+  """Project the T019 limits. This record cannot be supplied as an executable config."""
+  cfg, policy, projection = _r5_sources(name)
+  cu_carriers.audit(cu_carriers.manifest())
+  selector = cu_carriers.audit_operation()
+  carrier = projection["selection"]["frozen_carriers"]
+  if selector["csr"] != carrier["selector_csr"]:
+    raise CuTargetError("CONFLICT", "selector is not the audited R3 operation carrier")
+  target = projection["targets"]["supported"][name]
+  n = target["physical_instance_count"]
+  row = projection["capacity_and_inflight_bounds"]["per_n"][str(n)]
+  sections = projection["table"]["sections"]
+  size = projection["table"]["size_derivation"]
+  return {
+    "schema": R5_SCHEMA,
+    "target": name,
+    "status": projection["status"],
+    "policy_schema": policy["schema"],
+    "table_schema": projection["schema"],
+    "observation_schema": policy["related_versions"]["observation"],
+    "target_sha256": cfg["capabilities_sha256"],
+    "predecessor_sha256": projection["predecessor"]["t002_r4_seal_sha256"],
+    "contract_sha256": R5_CONTRACT_SHA256,
+    "limits": {
+      "INSTANCES": n,
+      "TASK_LIMIT": target["task_limit"],
+      "INSTANCE_INDEX_BITS": row["instance_index_bits"],
+      "INSTANCE_COUNT_BITS": row["instance_count_bits"],
+      "TERMINAL_RECORDS": row["terminal_capacity"],
+      "TERMINAL_COUNT_BITS": row["terminal_count_bits"],
+      "AM_BANKS": row["am_banks_total"],
+      "OPERAND_GROUPS": row["operand_groups_total"],
+      "DRAIN_ROWS": row["drain_rows_total"],
+      "SELECTORS": carrier["selector_max_entries"],
+      "MAX_VIEWS": sections["views"]["max_rows"],
+      "MAX_CHAINS": sections["chains"]["max_rows"],
+      "POLICY_BYTES": policy["policy_byte_acceptance"]["max_policy_bytes"],
+      "TEXT_BYTES": policy["policy_byte_acceptance"]["dual_slot_text_max_bytes"],
+      "TABLE_WORDS": size["max_words_per_slot"],
+      "TABLE_COUNT_BITS": size["per_slot_word_count_bits_min"],
+      "TABLE_BYTES": size["max_bytes_per_slot"],
+    },
+  }
+
+
+def validate_r5_candidate(doc: dict[str, Any]) -> None:
+  """Recompute sizes independently from W5, the R4 target and the logical row grammar."""
+  if not isinstance(doc, dict):
+    raise CuTargetError("INVALID_HEADER", "expected an R5 candidate")
+  name = _r5_check_name(doc.get("target"))
+  cfg, policy, projection = _r5_sources(name)
+  expected = {
+    "schema": R5_SCHEMA,
+    "target": name,
+    "status": R5_STATUS,
+    "policy_schema": R5_POLICY_SCHEMA,
+    "table_schema": R5_TABLE_SCHEMA,
+    "observation_schema": R5_OBS_SCHEMA,
+    "target_sha256": capabilities_digest(cfg["capabilities"]),
+    "predecessor_sha256": R4_SEAL_SHA256,
+    "contract_sha256": R5_CONTRACT_SHA256,
+  }
+  if doc.keys() != expected.keys() | {"limits"} or any(doc[k] != v for k, v in expected.items()):
+    raise CuTargetError("INVALID_HEADER", f"{name}: untrusted candidate identity or scope")
+  caps = cfg["capabilities"]
+  n = caps["physical_instance_count"]
+  moves = sum(caps["action_and_event_budgets"]["moves_per_context"].values())
+  terminals = 2 * n + caps["context_count"] * (moves + 2)
+  slots = yaml.safe_load(W5.read_bytes())["binding_manifest"]["scalar"]["linked_slot"]["slot_names"]
+  if slots != ["A", "B"]:
+    raise CuTargetError("CONFLICT", "W5 dual-slot residency changed")
+  envelope = json.loads(CU_SETUP.read_bytes())["envelope"]
+  selectors = 1 << 5  # existing uimm5; each chain needs distinct seed, MAC and drain rows
+  views = policy["capacity_bounds"]["static_selector_domain"]["views_max"]
+  chains = selectors // len(policy["sections"]["operations"]["steps"])
+  maxima = (1, selectors, selectors, selectors, views, chains)
+  table = projection["table"]
+  words = sum(
+    len(table["sections"][k]["fields"]) * count
+    for k, count in zip(table["section_order"], maxima, strict=True)
+  )
+  want = {
+    "INSTANCES": n,
+    "TASK_LIMIT": caps["task_limit"],
+    "INSTANCE_INDEX_BITS": max(1, (n - 1).bit_length()),
+    "INSTANCE_COUNT_BITS": n.bit_length(),
+    "TERMINAL_RECORDS": terminals,
+    "TERMINAL_COUNT_BITS": terminals.bit_length(),
+    "AM_BANKS": n * caps["am_banks_and_bytes_per_instance"]["banks"],
+    "OPERAND_GROUPS": n * caps["operand_groups_and_bytes_per_instance"]["groups"],
+    "DRAIN_ROWS": n * caps["drain_buffer_per_instance"]["rows"],
+    "SELECTORS": selectors,
+    "MAX_VIEWS": views,
+    "MAX_CHAINS": chains,
+    "POLICY_BYTES": envelope["max_bytes"] - envelope["header_bytes"],
+    "TEXT_BYTES": cfg["memory"]["itcm_bytes"] // len(slots),
+    "TABLE_WORDS": words,
+    "TABLE_COUNT_BITS": words.bit_length(),
+    "TABLE_BYTES": words * 8,
+  }
+  limits = doc["limits"]
+  if not isinstance(limits, dict) or limits.keys() != want.keys():
+    raise CuTargetError("CAPABILITY_FIELDS", f"{name}: missing or unknown R5 limits")
+  for key, value in want.items():
+    if type(limits[key]) is not int or limits[key] != value:
+      raise CuTargetError("CAPABILITY_MISMATCH", f"{name}:limits.{key}")
+
+
+def r5_fits(
+  limits: dict[str, int],
+  policy_bytes: int,
+  text_bytes: int,
+  bindings: int,
+  actions: int,
+  operations: int,
+  views: int,
+  chains: int,
+  pairs: int,
+  reserved: int,
+  occupied: int,
+) -> bool:
+  """Host capacity predicate (not authorization) for unsigned R5 dimensions."""
+  if type(limits) is not dict or any(
+    k not in limits or type(limits[k]) is not int or limits[k] <= 0 for k in _R5_FITS_KEYS
+  ):
+    return False
+  vals = (policy_bytes, text_bytes, bindings, actions, operations, views, chains, pairs, reserved, occupied)
+  if any(type(v) is not int or v < 0 for v in vals):
+    return False
+  if not (1 <= policy_bytes <= limits["POLICY_BYTES"]):
+    return False
+  if not (1 <= text_bytes <= limits["TEXT_BYTES"] and text_bytes % 4 == 0):
+    return False
+  if not (1 <= bindings <= actions <= limits["SELECTORS"]):
+    return False
+  if not (1 <= views <= limits["MAX_VIEWS"]):
+    return False
+  if not (0 <= pairs <= limits["TASK_LIMIT"]):
+    return False
+  if operations > limits["SELECTORS"] or chains > limits["MAX_CHAINS"]:
+    return False
+  if pairs == 0:
+    if chains != 0 or operations != 0:
+      return False
+  elif chains < 1 or 3 * chains > operations or bindings + 1 + chains > actions:
+    return False
+  words = 9 + 3 * bindings + 14 * actions + 8 * operations + 6 * views + 19 * chains
+  if words > limits["TABLE_WORDS"]:
+    return False
+  return reserved <= limits["TERMINAL_RECORDS"] and occupied <= limits["TERMINAL_RECORDS"] - reserved
