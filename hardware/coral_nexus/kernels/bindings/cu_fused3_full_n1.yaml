@@ -1,0 +1,85 @@
+schema: cn_binding/v1
+kernel: cu_pipeline3
+assembly: cu_fused3_full_n1
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target: cu_c2_n1
+patch_mask: []
+manifest_kernel:
+  entry_class: cu_frame
+  kernel_id: K-CU-FUSED3-FULL-N1
+  kernel_version: 1
+  source_node: matmul_relu_fused3_full_n1
+  ins:
+    - {
+        handle: a,
+        external: A,
+        actual_view: "l1:0",
+        shape: [96, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+      }
+    - {
+        handle: b,
+        external: B,
+        actual_view: "l1:1",
+        shape: [96, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: r,
+        alias: null,
+      }
+  outs:
+    - {
+        handle: y,
+        external: Y,
+        actual_view: "l1:2",
+        shape: [48, 16],
+        dtype: bf16,
+        layout: contiguous,
+        permission: w,
+        alias: null,
+      }
+  setup_policy:
+    task_pairs: 1
+    actions:
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 0,
+          byte_length: 3072,
+          event: 0,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 3072,
+          byte_length: 3072,
+          event: 1,
+        }
+      - { kind: phase, instances: 1, event: 2 }
+      - { kind: chain, logical_slot: 0, bank: 0, event: 3 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 0,
+          frame_offset: 6144,
+          byte_length: 1536,
+          event: 4,
+        }
+    events:
+      - { after: [] }
+      - { after: [] }
+      - { after: [] }
+      - { after: [2] }
+      - { after: [3] }

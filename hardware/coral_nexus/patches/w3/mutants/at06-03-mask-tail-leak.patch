@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/rvv_backend_retire.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+@@ -155,7 +155,7 @@
+     assign w_vcsr[j]    = rob2rt_write_data[j].vector_csr;
+ 
+     for (i=0;i<`VLENB;i++) begin : gen_vlenb
+-      assign w_strobe[j][i]       = rob2rt_write_data[j].vd_type[i]==BODY_ACTIVE;
++      assign w_strobe[j][i]       = 1'b1;
+       assign w_vxsaturate[j][i]   = w_strobe[j][i] & rob2rt_write_data[j].vxsaturate[i];
+       `ifdef ZVE32F_ON
+       assign fpexp_nv_lanes[j][i] = w_strobe[j][i] & rob2rt_write_data[j].fpexp[i].nv; 

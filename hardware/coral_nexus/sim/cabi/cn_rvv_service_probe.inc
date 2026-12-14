@@ -36,21 +36,49 @@ bool cn_rvv_service_open(CnSim* sim, const char* dir) {
   sim->rvv_service.records = 0;
   sim->rvv_service.dp_lanes = dp_lanes;
   sim->rvv_service.rs_lanes = rs_lanes;
+  sim->rvv_service.vlenb =
+      static_cast<uint32_t>(rp->coral_tile_scalar_top__DOT__cnpr_rvv_vlenb);
+  sim->rvv_service.uop_err = false;
+  sim->rvv_service.uop_records = 0;
+  for (uint32_t c = 0; c < 4u; ++c) {
+    for (uint32_t r = 0; r < 32u; ++r) {
+      sim->rvv_service.slot_meta[c][r] = CnRvvFaluSlotMeta{};
+    }
+  }
+  char uop_path[4096];
+  std::snprintf(uop_path, sizeof(uop_path), "%s/%s", dir, "rvv_falu_uop.jsonl");
+  sim->rvv_service.uop_file = std::fopen(uop_path, "w");
+  if (sim->rvv_service.uop_file == nullptr) {
+    std::fprintf(stderr, "cn041 probe: cannot open %s for writing\n", uop_path);
+    sim->rvv_service.uop_err = true;
+  }
   return true;
 }
 
 void cn_rvv_service_write_header(CnSim* sim) {
-  if (sim->rvv_service.file == nullptr) return;
   auto* rp = sim->top->rootp;
-  char hdr[256];
-  std::snprintf(hdr, sizeof(hdr),
-      "{\"schema\":\"cn_probe_rvv_service/v1\",\"tile\":%llu,"
-      "\"dp_lanes\":%u,\"rs_lanes\":%u}",
-      (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id,
-      sim->rvv_service.dp_lanes,
-      sim->rvv_service.rs_lanes);
-  uint64_t hdr_count = 0;
-  cn041_write(sim->rvv_service.file, sim->rvv_service.err, hdr_count, hdr);
+  if (sim->rvv_service.file != nullptr) {
+    char hdr[256];
+    std::snprintf(hdr, sizeof(hdr),
+        "{\"schema\":\"cn_probe_rvv_service/v1\",\"tile\":%llu,"
+        "\"dp_lanes\":%u,\"rs_lanes\":%u}",
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id,
+        sim->rvv_service.dp_lanes,
+        sim->rvv_service.rs_lanes);
+    uint64_t hdr_count = 0;
+    cn041_write(sim->rvv_service.file, sim->rvv_service.err, hdr_count, hdr);
+  }
+  if (sim->rvv_service.uop_file != nullptr && !sim->rvv_service.uop_err) {
+    char hdr[256];
+    std::snprintf(hdr, sizeof(hdr),
+        "{\"schema\":\"cn_probe_rvv_falu_uop/v1\",\"tile\":%llu,"
+        "\"rs_lanes\":%u,\"vlenb\":%u}",
+        (unsigned long long)rp->coral_tile_scalar_top__DOT__cnpr_tile_id,
+        sim->rvv_service.rs_lanes,
+        sim->rvv_service.vlenb);
+    uint64_t hdr_count = 0;
+    cn041_write(sim->rvv_service.uop_file, sim->rvv_service.uop_err, hdr_count, hdr);
+  }
 }
 
 void cn_rvv_service_tick(CnSim* sim) {
@@ -105,32 +133,145 @@ void cn_rvv_service_tick(CnSim* sim) {
       (unsigned long long)u, (unsigned long long)a);
   cn041_write(sim->rvv_service.file, sim->rvv_service.err,
               sim->rvv_service.records, line);
+
+  // Passive per-uop FALU identity events (return first, then issue).
+  if (sim->rvv_service.uop_file != nullptr && !sim->rvv_service.uop_err) {
+    for (uint32_t k = 0; k < rs_lanes; ++k) {
+      if (((u >> (2u * k)) & 3u) != 3u) continue;
+      const uint32_t ret_ctx = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_ctx, k * 8u, 8u));
+      const uint32_t ret_gen = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_gen, k * 16u, 16u));
+      const uint32_t ret_seq = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_seq, k * 32u, 32u));
+      const uint32_t ret_rob = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_rob, k * 8u, 8u));
+      const uint32_t ret_last = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_last, k, 1u));
+      const uint32_t ret_act = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_actmask, k * 16u, 16u));
+      const uint32_t ret_sew = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_ret_sew, k * 4u, 4u));
+      if (ret_ctx >= 4u || ret_rob >= 32u) {
+        sim->rvv_service.uop_err = true;
+        std::fprintf(stderr, "cn041 probe: falu return slot out of bounds (ctx=%u rob=%u)\n",
+                     ret_ctx, ret_rob);
+        break;
+      }
+      CnRvvFaluSlotMeta& meta = sim->rvv_service.slot_meta[ret_ctx][ret_rob];
+      if (!meta.valid || meta.ctx_gen != ret_gen || meta.op_seq != ret_seq) {
+        sim->rvv_service.uop_err = true;
+        std::fprintf(stderr,
+                     "cn041 probe: falu return metadata mismatch at edge %llu (ctx=%u rob=%u)\n",
+                     (unsigned long long)edge, ret_ctx, ret_rob);
+        break;
+      }
+      const uint32_t ret_uidx = meta.uop_idx;
+      const uint32_t ret_type = meta.uop_type;
+      meta.valid = false;
+      std::snprintf(line, sizeof(line),
+          "{\"edge\":%llu,\"event\":\"return\",\"unit\":%u,\"ctx_slot\":%u,"
+          "\"ctx_generation\":%u,\"op_seq\":%u,\"rob_entry\":%u,\"uop_idx\":%u,"
+          "\"last_uop\":%u,\"uop_type\":%u,\"active_byte_mask\":%u,\"sew\":%u}",
+          (unsigned long long)edge, k, ret_ctx, ret_gen, ret_seq, ret_rob,
+          ret_uidx, ret_last, ret_type, ret_act, ret_sew);
+      cn041_write(sim->rvv_service.uop_file, sim->rvv_service.uop_err,
+                  sim->rvv_service.uop_records, line);
+    }
+    for (uint32_t k = 0; k < rs_lanes && !sim->rvv_service.uop_err; ++k) {
+      if (((q >> k) & 1u) == 0u) continue;
+      const uint32_t iss_ctx = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_ctx, k * 8u, 8u));
+      const uint32_t iss_gen = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_gen, k * 16u, 16u));
+      const uint32_t iss_seq = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_seq, k * 32u, 32u));
+      const uint32_t iss_rob = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_rob, k * 8u, 8u));
+      const uint32_t iss_uidx = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_uidx, k * 8u, 8u));
+      const uint32_t iss_type = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_type, k * 4u, 4u));
+      const uint32_t iss_last = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_last, k, 1u));
+      const uint32_t iss_act = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_actmask, k * 16u, 16u));
+      const uint32_t iss_sew = static_cast<uint32_t>(
+          cn041_bits(rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_iss_sew, k * 4u, 4u));
+      if (iss_ctx >= 4u || iss_rob >= 32u) {
+        sim->rvv_service.uop_err = true;
+        std::fprintf(stderr, "cn041 probe: falu issue slot out of bounds (ctx=%u rob=%u)\n",
+                     iss_ctx, iss_rob);
+        break;
+      }
+      CnRvvFaluSlotMeta& meta = sim->rvv_service.slot_meta[iss_ctx][iss_rob];
+      meta.valid = true;
+      meta.ctx_gen = static_cast<uint16_t>(iss_gen);
+      meta.op_seq = iss_seq;
+      meta.uop_idx = static_cast<uint8_t>(iss_uidx);
+      meta.uop_type = static_cast<uint8_t>(iss_type);
+      std::snprintf(line, sizeof(line),
+          "{\"edge\":%llu,\"event\":\"issue\",\"unit\":%u,\"ctx_slot\":%u,"
+          "\"ctx_generation\":%u,\"op_seq\":%u,\"rob_entry\":%u,\"uop_idx\":%u,"
+          "\"last_uop\":%u,\"uop_type\":%u,\"active_byte_mask\":%u,\"sew\":%u}",
+          (unsigned long long)edge, k, iss_ctx, iss_gen, iss_seq, iss_rob,
+          iss_uidx, iss_last, iss_type, iss_act, iss_sew);
+      cn041_write(sim->rvv_service.uop_file, sim->rvv_service.uop_err,
+                  sim->rvv_service.uop_records, line);
+    }
+  }
 }
 
 void cn_rvv_service_close(CnSim* sim) {
-  if (sim->rvv_service.file == nullptr) return;
-  if (sim->probe.active && !sim->rvv_service.err) {
-    if (std::fflush(sim->rvv_service.file) != 0) {
-      sim->rvv_service.err = true;
-      std::fprintf(stderr, "cn041 probe: rvv_service flush failure, omitting trailer\n");
-    } else {
-      char trailer[192];
-      std::snprintf(trailer, sizeof(trailer),
-          "{\"event\":\"end\",\"records\":%llu,\"complete\":true}",
-          (unsigned long long)sim->rvv_service.records);
-      if (std::fprintf(sim->rvv_service.file, "%s\n", trailer) < 0) {
+  if (sim->rvv_service.file != nullptr) {
+    if (sim->probe.active && !sim->rvv_service.err) {
+      if (std::fflush(sim->rvv_service.file) != 0) {
         sim->rvv_service.err = true;
-        std::fprintf(stderr, "cn041 probe: rvv_service trailer write failure\n");
+        std::fprintf(stderr, "cn041 probe: rvv_service flush failure, omitting trailer\n");
+      } else {
+        char trailer[192];
+        std::snprintf(trailer, sizeof(trailer),
+            "{\"event\":\"end\",\"records\":%llu,\"complete\":true}",
+            (unsigned long long)sim->rvv_service.records);
+        if (std::fprintf(sim->rvv_service.file, "%s\n", trailer) < 0) {
+          sim->rvv_service.err = true;
+          std::fprintf(stderr, "cn041 probe: rvv_service trailer write failure\n");
+        }
       }
     }
+    std::fflush(sim->rvv_service.file);
+    std::fclose(sim->rvv_service.file);
+    sim->rvv_service.file = nullptr;
   }
-  std::fflush(sim->rvv_service.file);
-  std::fclose(sim->rvv_service.file);
-  sim->rvv_service.file = nullptr;
+  if (sim->rvv_service.uop_file != nullptr) {
+    if (sim->probe.active && !sim->rvv_service.uop_err) {
+      if (std::fflush(sim->rvv_service.uop_file) != 0) {
+        sim->rvv_service.uop_err = true;
+        std::fprintf(stderr, "cn041 probe: rvv_falu_uop flush failure, omitting trailer\n");
+      } else {
+        char trailer[256];
+        std::snprintf(trailer, sizeof(trailer),
+            "{\"event\":\"end\",\"records\":%llu,\"first_edge\":1,"
+            "\"last_edge\":%llu,\"complete\":true}",
+            (unsigned long long)sim->rvv_service.uop_records,
+            (unsigned long long)sim->posedges);
+        if (std::fprintf(sim->rvv_service.uop_file, "%s\n", trailer) < 0) {
+          sim->rvv_service.uop_err = true;
+          std::fprintf(stderr, "cn041 probe: rvv_falu_uop trailer write failure\n");
+        }
+      }
+    }
+    std::fflush(sim->rvv_service.uop_file);
+    std::fclose(sim->rvv_service.uop_file);
+    sim->rvv_service.uop_file = nullptr;
+  }
   sim->rvv_service.err = false;
   sim->rvv_service.records = 0;
   sim->rvv_service.dp_lanes = 0;
   sim->rvv_service.rs_lanes = 0;
+  sim->rvv_service.uop_err = false;
+  sim->rvv_service.uop_records = 0;
+  sim->rvv_service.vlenb = 0;
 }
 
 }  // namespace

@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -1988,7 +1988,7 @@
+ 
+   `ifdef ZVE32F_ON
+     // FALU
+-    assign uop_valid_rs2falu = ~fifo_almost_empty_rs2falu;
++    assign uop_valid_rs2falu = (uop_vme2lsu_vld && !uop_vme2lsu_rdy) ? '0 : ~fifo_almost_empty_rs2falu;
+     rvv_backend_falu u_falu
+     (  
+       .clk                          (clk),

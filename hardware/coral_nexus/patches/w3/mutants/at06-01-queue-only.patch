@@ -1,0 +1,26 @@
+--- a/hdl/verilog/rvv/inc/rvv_backend_define.svh
++++ b/hdl/verilog/rvv/inc/rvv_backend_define.svh
+@@ -54,7 +54,7 @@
+   `define PMTRDT_RS_DEPTH       4
+   `define MUL_RS_DEPTH          8
+   `define DIV_RS_DEPTH          4
+-  `define FALU_RS_DEPTH         8
++  `define FALU_RS_DEPTH         16
+   `define FRDT_RS_DEPTH         4
+   `define LSU_RS_DEPTH          4
+   `define LSUMAP_DEPTH          8
+--- a/hdl/verilog/rvv/design/rvv_backend_falu.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_falu.sv
+@@ -93,12 +93,6 @@
+       falu_uop_type[0]    = uop_type[0];
+       pop[0]              = uop_valid[0];           
+       //unit1 ready for uo1
+-      if(|(uop_type[1]&falu_uop_rdy[1])) begin
+-        falu_uop[1]       = uop[1];
+-        falu_uop_vld[1]   = uop_valid[1];
+-        falu_uop_type[1]  = uop_type[1];
+-        pop[1]            = uop_valid[1];
+-      end
+     end
+     else begin//unit0 not ready for uop0
+       //check unit1 ready for uop0, since uop0 has higher pri

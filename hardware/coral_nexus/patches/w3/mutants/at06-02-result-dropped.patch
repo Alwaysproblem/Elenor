@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/rvv_backend_falu.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_falu.sv
+@@ -120,7 +120,7 @@
+ 
+   //for commitment, we support out-of-order
+   //so directly pass 2 results to ROB
+-  assign result_valid   = falu_result_vld;
++  assign result_valid   = {1'b0, falu_result_vld[0]};
+   assign result         = falu_result;
+   assign falu_result_rdy = result_ready;
+ 

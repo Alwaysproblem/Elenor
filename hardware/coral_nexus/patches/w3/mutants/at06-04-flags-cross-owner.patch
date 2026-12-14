@@ -1,0 +1,11 @@
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -2446,7 +2446,7 @@
+             next_ff = ctx_fcsr_wr_valid_i[c] ? ctx_fcsr_wr_fflags_i[c] : ctx_fflags_ledger_q[c];
+             next_xs = ctx_fcsr_wr_valid_i[c] ? ctx_fcsr_wr_vxsat_i[c]  : ctx_vxsat_ledger_q[c];
+             for (int j = 0; j < `NUM_RT_UOP; j++) begin
+-              if (cn_flags_valid_o[j] && (owner_slot(cn_flags_owner_o[j]) == c)) begin
++              if (cn_flags_valid_o[j] && (c == 0)) begin
+                 next_ff = next_ff | cn_fflags_o[j];
+                 next_xs = next_xs | cn_vxsat_o[j];
+               end

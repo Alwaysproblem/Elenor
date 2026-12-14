@@ -1,0 +1,28 @@
+--- a/hdl/verilog/rvv/design/rvv_backend_retire.sv
++++ b/hdl/verilog/rvv/design/rvv_backend_retire.sv
+@@ -184,11 +184,10 @@
+ 
+     logic accepted_no_trap;
+     if (j == 0) begin
+-      assign accepted_no_trap = rob2rt_write_valid[j] && rt2rob_write_ready[j] &&
+-        !rob2rt_write_data[j].cancelled && !trap_flag[j];
++      assign accepted_no_trap = rob2rt_write_valid[j] && rt2rob_write_ready[j] && !trap_flag[j];
+     end else begin
+       assign accepted_no_trap = rob2rt_write_valid[j] && rt2rob_write_ready[j] &&
+-        !rob2rt_write_data[j].cancelled && !trap_flag[j] &&
++        !trap_flag[j] &&
+         !(|(trap_flag[j-1:0] & rob2rt_write_valid[j-1:0]));
+     end
+     assign cn_flags_tag_o[j] = rob2rt_write_data[j].rob_tag;
+@@ -203,9 +202,9 @@
+     assign cn_flags_valid_o[j] = accepted_no_trap && cn_vxsat_o[j];
+     `endif
+     if(j==0) begin : gen_0
+-      assign w_valid_chkTrap[0] = !trap_flag[0] && !rob2rt_write_data[0].cancelled && rob2rt_write_valid[0];
++      assign w_valid_chkTrap[0] = !trap_flag[0] && rob2rt_write_valid[0];
+     end else begin : gen_j
+-      assign w_valid_chkTrap[j] = !(|trap_flag[j-1:0]) && !rob2rt_write_data[j].cancelled && rob2rt_write_valid[j];
++      assign w_valid_chkTrap[j] = !(|trap_flag[j-1:0]) && rob2rt_write_valid[j];
+     end
+ 
+   // writing different register

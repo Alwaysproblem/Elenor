@@ -469,12 +469,26 @@ struct Cn041ProbeState {
   bool banked_register = false;
 };
 
+struct CnRvvFaluSlotMeta {
+  bool valid = false;
+  uint16_t ctx_gen = 0;
+  uint32_t op_seq = 0;
+  uint8_t uop_idx = 0;
+  uint8_t uop_type = 0;
+};
+
 struct CnRvvServiceProbeState {
   FILE* file = nullptr;
   bool err = false;
   uint64_t records = 0;
   uint32_t dp_lanes = 0;
   uint32_t rs_lanes = 0;
+  // AT-06 passive per-uop FALU identity sidecar (rvv_falu_uop.jsonl).
+  FILE* uop_file = nullptr;
+  bool uop_err = false;
+  uint64_t uop_records = 0;
+  uint32_t vlenb = 0;
+  CnRvvFaluSlotMeta slot_meta[4][32]{};
 };
 #endif
 
