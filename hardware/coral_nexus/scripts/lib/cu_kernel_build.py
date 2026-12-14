@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,9 +24,19 @@ from pipeline_validator.config import HardwareConfig, SimConfig
 from pipeline_validator.execution_ir import ExecTileGroupTask, GlobalBinding
 from pipeline_validator.package import PackageError, encode, load_file, seal
 from pipeline_validator.package.binding_ir import H, _fields, canonical, slot_program_id_map
-from pipeline_validator.package.cu_frame import check_cu_launch, derive_cu_frame, target_fingerprint
-from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA, SCHEMA, validate_setup_policy
-from pipeline_validator.package.cu_progress import audit_cu_progress, report_digest
+from pipeline_validator.package.cu_frame import (
+  bind_progress,
+  check_cu_launch,
+  derive_cu_frame,
+  target_fingerprint,
+)
+from pipeline_validator.package.cu_policy_contract import (
+  OPERATION_SCHEMA,
+  R5_SCHEMA,
+  SCHEMA,
+  validate_setup_policy,
+)
+from pipeline_validator.package.cu_progress import _PARENTS, _form, audit_cu_progress, report_digest
 from pipeline_validator.package.slot_freeze import freeze_digest, verify_slot_freeze
 from pipeline_validator.workload_ir import parse_workload_ir
 
@@ -38,28 +47,50 @@ def _write(path: Path, obj: Any) -> None:
   path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
 
 
-def _linked_operations(text: bytes, address: int, operations: Any) -> list[dict]:
+def _linked_operations(
+  text: bytes, address: int | None, operations: Any, *, r5: bool = False
+) -> list[dict]:
   """Seal each authored row's smallest half-open span of actual adjacent parent sites.
 
-  Selectors, not PC order or a kernel-specific symbol map, identify the permissions.
-  The separate progress replay checks the parent and every dynamic use of each row.
+  With no selector on N=1, a unique step identifies the row. Loader replay checks
+  the actual parent, phase, mode and every dynamic use on either path.
   """
+  if r5 and operations == []:
+    return []
   if not isinstance(operations, list) or not 1 <= len(operations) <= 32:
     raise PackageError("CU_TABLE_EXTENT", "operations")
   linked = []
+  fields = ["chain", "step", "mode"]
+  if not r5:
+    fields.append("operand_group")
+  by_step: dict[str, int] = {}
   for i, row in enumerate(operations):
-    _fields(row, ["chain", "step", "mode", "operand_group"], f"operations[{i}]")
+    _fields(row, fields, f"operations[{i}]")
+    if address is None:
+      step = row["step"]
+      if not isinstance(step, str) or step not in _PARENTS.values():
+        raise PackageError("CU_OPERATION_STEP", f"operations[{i}].step")
+      if step in by_step:
+        raise PackageError("CU_N1_AMBIGUOUS_PARENT", f"operations[{i}].step")
+      by_step[step] = i
     linked.append({**row, "pc_begin": len(text), "pc_end": 0})
   if len(text) % 4:
     raise PackageError("CU_ENTRY", "ELF.text", "unaligned CU image")
-  selector = address << 20 | 5 << 12 | 0x73
+  selector = None if address is None else address << 20 | 5 << 12 | 0x73
   for i, (word,) in enumerate(struct.iter_unpack("<I", text)):
-    if word & 0xFFF07FFF != selector:
-      continue
-    index = (word >> 15) & 31
+    if selector is None:
+      op = _form(word, False)
+      if op is None or op not in _PARENTS:
+        continue
+      index = by_step.get(_PARENTS[op], len(linked))
+      parent = i * 4
+    else:
+      if word & 0xFFF07FFF != selector:
+        continue
+      index = (word >> 15) & 31
+      parent = (i + 1) * 4
     if index >= len(linked):
       raise PackageError("CU_SELECT_ROW", f"ELF.text+{4 * i:#x}")
-    parent = (i + 1) * 4
     permission = linked[index]
     permission["pc_begin"] = min(permission["pc_begin"], parent)
     permission["pc_end"] = parent + 4
@@ -69,28 +100,51 @@ def _linked_operations(text: bytes, address: int, operations: Any) -> list[dict]
   return linked
 
 
+def _linked_r5_views(text_bytes: int, views: Any) -> list[dict]:
+  """Both bounds may be omitted for a whole-text view; never repair a partial window."""
+  if not isinstance(views, list) or not 1 <= len(views) <= 32:
+    raise PackageError("CU_TABLE_EXTENT", "views")
+  linked = []
+  for i, row in enumerate(views):
+    if not isinstance(row, dict) or ("pc_begin" in row) != ("pc_end" in row):
+      raise PackageError("CU_VIEW_PC", f"views[{i}]", "both bounds or neither")
+    linked.append(row if "pc_begin" in row else {**row, "pc_begin": 0, "pc_end": text_bytes})
+  return linked
+
+
 def build(binding: dict, config: dict, out: Path) -> dict:
   # The public dispatcher has already selected the entry class, not a kernel allow-list.
 
   state = "AUTHORED"
   try:
+    if not isinstance(config, dict):
+      raise PackageError("CU_TARGET", "$.target")
     fp = target_fingerprint(config)
+    required = [
+      "schema",
+      "kernel",
+      "layout",
+      "numeric_profile_id",
+      "target",
+      "patch_mask",
+      "manifest_kernel",
+    ]
+    _fields(binding, required, "$", allowed=[*required, "assembly"])
     stem = binding["kernel"]
     assembly = binding.get("assembly", stem)
     authored = binding["manifest_kernel"]
-    required = [
-      "schema", "kernel", "layout", "numeric_profile_id", "target", "patch_mask", "manifest_kernel"
-    ]
-    _fields(binding, required, "$", allowed=[*required, "assembly"])
     _fields(
       authored,
       ["entry_class", "kernel_id", "kernel_version", "source_node", "ins", "outs", "setup_policy"],
       "$.manifest_kernel",
     )
+    if binding["schema"] != "cn_binding/v1":
+      raise PackageError("CU_BINDING", "$.schema", "expected cn_binding/v1")
+    if authored["entry_class"] != "cu_frame":
+      raise PackageError("CU_ENTRY_CLASS", "$.manifest_kernel.entry_class")
     if (
       any(
-        not isinstance(s, str) or not re.fullmatch(r"[A-Za-z_]\w*", s, re.ASCII)
-        for s in (stem, assembly)
+        not isinstance(s, str) or not re.fullmatch(r"[A-Za-z_]\w*", s, re.ASCII) for s in (stem, assembly)
       )
       or binding["layout"] != ["A", "B"]
       or binding["patch_mask"] != []
@@ -122,7 +176,8 @@ def build(binding: dict, config: dict, out: Path) -> dict:
     tool = rvv._toolchain()
     hw, sim = HardwareConfig(), SimConfig(fidelity="runtime")
     state = "COMPILED"
-    prog = compile_program(parse_workload_ir(mlir.read_text()), hw, sim)
+    mlir_bytes = mlir.read_bytes()
+    prog = compile_program(parse_workload_ir(mlir_bytes.decode("utf-8")), hw, sim)
     task = prog.entry
     if not isinstance(task, ExecTileGroupTask) or len(task.role_bindings) != 1:
       raise PackageError("CU_CONTROL_PLANE", str(mlir))
@@ -144,7 +199,8 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         if (
           g.name in bindings
           or v.get("permission") != access
-          or tuple(v.get("shape", [])) != g.dims
+          or not isinstance(v.get("shape"), list)
+          or tuple(v["shape"]) != g.dims
           or v.get("dtype") != g.dtype
         ):
           raise PackageError("CU_MOVE_UNBOUND", side)
@@ -154,11 +210,18 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         limits.append({"name": g.name, "byte_length": g.size_bytes, "access": access})
         views.append({k: x for k, x in v.items() if k != "external"})
     setup = authored["setup_policy"]
-    operation = isinstance(setup, dict) and setup.get("schema") == OPERATION_SCHEMA
-    required = ["task_pairs", "actions", "events"]
-    if operation:
-      required.extend(("schema", "operations"))
-    _fields(setup, required, "$.manifest_kernel.setup_policy")
+    if not isinstance(setup, dict):
+      raise PackageError("WRONG_TYPE", "$.manifest_kernel.setup_policy", "expected an object")
+    operation = setup.get("schema") == OPERATION_SCHEMA
+    r5 = setup.get("schema") == R5_SCHEMA
+    required_setup = ["task_pairs", "actions", "events"]
+    if operation or r5:
+      required_setup.extend(("schema", "operations"))
+    elif "schema" in setup:
+      raise PackageError("CU_POLICY_VERSION", "$.manifest_kernel.setup_policy.schema")
+    if r5:
+      required_setup.extend(("views", "chains", "outputs"))
+    _fields(setup, required_setup, "$.manifest_kernel.setup_policy")
     policy = {
       "schema": SCHEMA,
       **setup,
@@ -166,7 +229,9 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       "frame_bytes": frame["reserved_bytes"],
       "bindings": limits,
     }
-    if not operation:
+    if r5:
+      policy["entry_class"] = "cu_frame"
+    if not operation and not r5:
       validate_setup_policy(
         policy, target=config, expected_sha256=hashlib.sha256(canonical(policy)).hexdigest()
       )
@@ -178,7 +243,7 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       "setup_policy": policy,
       "frame_envelope": frame,
     }
-    if not operation:
+    if not operation and not r5:
       check_cu_launch(entry, task)
     field_pin = {
       "schema_version": prog.schema_version,
@@ -196,7 +261,8 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       policies = {}
       rows = []
       csrs, _ = allocate()
-      selector = operation_address() if operation else None
+      use_selector = operation or (r5 and config["capabilities"]["physical_instance_count"] >= 2)
+      selector = operation_address() if use_selector else None
       if selector is not None:
         csrs.append({"name": OPERATION_CSR, "address": selector})
       csr_text = "".join(
@@ -204,17 +270,16 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         for r in csrs
         if r["name"].startswith("nexus.cu.")
       )
-      source_text = source.read_text()
+      source_bytes = source.read_bytes()
+      source_text = source_bytes.decode("utf-8")
       includes = [LIB / "vme_zvt.inc", LIB / "c049_rvv.inc"]
       includes.extend(p for p in directory.glob("*.inc") if f'"{p.name}"' in source_text)
-      inputs = [
-        source,
-        mlir,
-        *includes,
-        *(directory / f"slot_{s['name'].lower()}.ld" for s in slots),
-        H / "protocol/generated/cn_messages.h",
-      ]
-      hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
+      slot_scripts = {s["name"]: directory / f"slot_{s['name'].lower()}.ld" for s in slots}
+      raw_files: dict[Path, bytes] = {source: source_bytes, mlir: mlir_bytes}
+      for p in (*includes, *slot_scripts.values(), H / "protocol/generated/cn_messages.h"):
+        if p not in raw_files:
+          raw_files[p] = p.read_bytes()
+      hashes = {p.name: hashlib.sha256(raw_files[p]).hexdigest() for p in raw_files}
       hashes["cu_csrs.inc"] = hashlib.sha256(csr_text.encode()).hexdigest()
       provenance = {
         "builder": json.loads((H / "env/image.lock").read_bytes())["tag"],
@@ -230,27 +295,26 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         work.mkdir(parents=True)
         dest = stage / label
         dest.mkdir()
-        shutil.copyfile(source, work / source.name)
-        shutil.copyfile(directory / f"slot_{label.lower()}.ld", work / "slot.ld")
+        (work / source.name).write_bytes(raw_files[source])
+        (work / "slot.ld").write_bytes(raw_files[slot_scripts[label]])
         scalar._cut_csrs(work)
         (work / "cu_csrs.inc").write_text(csr_text)
         for inc in includes:
-          shutil.copyfile(inc, work / inc.name)
+          (work / inc.name).write_bytes(raw_files[inc])
         elf, text = rvv.link_slot_text(source, work, slot, authored["kernel_id"], tool)
         linked = policy
-        if selector is not None:
-          linked = {**policy, "operations": _linked_operations(text, selector, setup["operations"])}
-        rep = audit_cu_progress(
-          text, entry_offset=0, policy=linked, frame_envelope=frame, target=config
-        )
-        if operation:
+        if operation or r5:
+          linked = {**policy, "operations": _linked_operations(text, selector, setup["operations"], r5=r5)}
+          if r5:
+            linked["views"] = _linked_r5_views(len(text), setup["views"])
+        rep = audit_cu_progress(text, entry_offset=0, policy=linked, frame_envelope=frame, target=config)
+        if operation or r5:
           check_cu_launch({**entry, "setup_policy": linked}, task)
         policies[label] = linked
         reports[label] = rep
         images[label] = elf
         (dest / "image.elf").write_bytes(elf)
         (dest / "compiled_program.json").write_text(compiled)
-        _write(dest / "cu_progress.json", rep)
         rows.append(
           {
             "name": label,
@@ -289,12 +353,22 @@ def build(binding: dict, config: dict, out: Path) -> dict:
       pin = freeze_digest(freeze)
       loaded = {}
       index = {}
+      encoded_packages: dict[str, str] = {}
       scratch = sum(r["size_bytes"] for r in frame["regions"] if r["kind"] == "scratch")
       for row in rows:
+        state = "RECHECKED"
         label = row["name"]
-        rep = reports[label]
         layout = {k: row[k] for k in ("text_base", "text_bytes", "data_base", "data_bytes")}
         link = {k: v for k, v in row.items() if k != "name"} | {"slot": label, "freeze_sha256": pin}
+        rep = bind_progress(
+          reports[label],
+          policy=policies[label],
+          link=link,
+          control=field_pin,
+          kernel_version=authored["kernel_version"],
+          frame=frame,
+        )
+        _write(stage / label / "cu_progress.json", rep)
         k = {
           **entry,
           "setup_policy": policies[label],
@@ -334,8 +408,9 @@ def build(binding: dict, config: dict, out: Path) -> dict:
           image_bytes=images[label],
           target=config,
         )
-        path = stage / label / "package.json"
-        path.write_text(encode(pkg))
+        encoded = encode(pkg)
+        encoded_packages[label] = encoded
+        (stage / label / "package.json").write_text(encoded)
         index[label] = {
           "path": f"{label}/package.json",
           "program_id": row["program_id"],
@@ -382,9 +457,7 @@ def build(binding: dict, config: dict, out: Path) -> dict:
         "schema": "cn_cu_package_build/v1",
         "states": list(STATES),
         "packages": index,
-        "reload_identical": all(
-          encode(p.to_dict()) == (stage / s / "package.json").read_text() for s, p in loaded.items()
-        ),
+        "reload_identical": all(encode(p.to_dict()) == encoded_packages[s] for s, p in loaded.items()),
         "target_sha256": target_hash,
       }
       if not report["reload_identical"]:

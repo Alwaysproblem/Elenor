@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from ..config import HardwareConfig
 from ..execution_ir import ExecGroupActionOp, ExecTileGroupTask, ExecTileRoleBinding, launch_descriptors
 from .binding_ir import (
   REPO,
@@ -22,8 +23,15 @@ from .binding_ir import (
   parse_strict,
   slot_program_id_map,
 )
-from .cu_policy_contract import QUAD_TARGET, TARGETS, policy_capacity, quad_profile
-from .cu_progress import audit_cu_progress, report_digest
+from .cu_policy_contract import (
+  QUAD_TARGET,
+  R5_SCHEMA,
+  TARGETS,
+  policy_capacity,
+  quad_profile,
+  require_r5_interface,
+)
+from .cu_progress import R5_VERSION, audit_cu_progress, report_digest
 
 
 @lru_cache(maxsize=1)
@@ -126,7 +134,15 @@ def validate_entry(entry: dict, path: str, base: dict, image: dict) -> None:
   _hex64(entry["cu_progress"]["sha256"], path + ".cu_progress.sha256")
   if not isinstance(entry["cu_progress"]["version"], str):
     raise PackageError("CU_PROGRESS_VERSION", path)
-  env = entry["frame_envelope"]
+  validate_frame_envelope(entry["frame_envelope"], path)
+  if not isinstance(entry["setup_policy"], dict):
+    raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
+  if len(canonical(entry["setup_policy"])) > policy_capacity():
+    raise PackageError("CU_POLICY_CAPACITY", path + ".setup_policy", "cannot fit the T002 envelope")
+
+
+def validate_frame_envelope(env: dict, path: str) -> None:
+  spec = _rules()
   _fields(env, spec["frame_envelope"]["fields"], path + ".frame_envelope")
   if (
     type(env["reserved_bytes"]) is not int
@@ -152,10 +168,8 @@ def validate_entry(entry: dict, path: str, base: dict, image: dict) -> None:
       raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
     names.add(r["name"])
     end = r["offset"] + r["size_bytes"]
-  if end > env["reserved_bytes"] or not isinstance(entry["setup_policy"], dict):
+  if end > env["reserved_bytes"]:
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
-  if len(canonical(entry["setup_policy"])) > policy_capacity():
-    raise PackageError("CU_POLICY_CAPACITY", path + ".setup_policy", "cannot fit the T002 envelope")
 
 
 def derive_cu_frame(role: ExecTileRoleBinding) -> dict:
@@ -192,6 +206,15 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
   p = entry["setup_policy"]
   if canonical(env) != canonical(entry["frame_envelope"]) or env["reserved_bytes"] != p.get("frame_bytes"):
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope", "not the compiled Frame")
+  if p.get("schema") == R5_SCHEMA:
+    # An authorized view must not enlarge a compiled region across alignment
+    # gaps, into another binding, or into a later reservation.
+    for view in p["views"]:
+      offset, length = view["offset"], view["byte_length"]
+      if not any(
+        r["offset"] <= offset and offset + length <= r["offset"] + r["size_bytes"] for r in env["regions"]
+      ):
+        raise PackageError("CU_VIEW_RANGE", "$.setup_policy.views", "not inside one compiled region")
   scratch = [
     {"name": r["name"], "bytes": r["size_bytes"]} for r in env["regions"] if r["kind"] == "scratch"
   ]
@@ -229,6 +252,16 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
     expected.append({"name": name, "access": access, "byte_length": size})
   if canonical(expected) != canonical(p.get("bindings")):
     raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.bindings")
+  if p.get("schema") == R5_SCHEMA:
+    if entry["kernel_version"] >= 1 << 64:
+      raise PackageError("CU_PROGRAM_IDENTITY", "$.kernel_version", "does not fit the version carrier")
+    for output in p["outputs"]:
+      view = views[output["binding"]]
+      if output["dtype"] != view["dtype"] or (
+        output["byte_length"] == expected[output["binding"]]["byte_length"]
+        and output["shape"] != view["shape"]
+      ):
+        raise PackageError("CU_OUTPUT_BINDING", "$.setup_policy.outputs", "not the compiled output")
   moves = set()
   for row in p["actions"]:
     if row["kind"] != "move":
@@ -250,6 +283,59 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
   if moves != set(range(len(views))):
     raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.actions", "unrepresented view")
   return role
+
+
+def _check_r5_measurements(entry: dict, freeze: dict, mem: dict, contexts: int) -> None:
+  """Recompute the builder's bank claims from the validated layout and device, not its log."""
+  if (
+    freeze.get("kernel_id") != entry["kernel_id"]
+    or type(freeze.get("kernel_version")) is not int
+    or freeze["kernel_version"] != entry["kernel_version"]
+  ):
+    raise PackageError("CU_PROGRAM_IDENTITY", "$.slot_freeze")
+  env = entry["frame_envelope"]
+  hw = HardwareConfig()
+  banks = hw.tile_l1_banks
+  reserved = env["reserved_bytes"]
+  worst = reserved * contexts
+  user = mem["user_spm_per_bank"]
+  system = mem["system_reserved_spm_per_bank"]
+  expected = {
+    "banks": banks,
+    "bytes_per_bank": user + system,
+    "user_bytes_per_bank": user,
+    "system_reserved_bytes_per_bank": system,
+    "context_count": contexts,
+    "stripe_round_bytes": banks * hw.cache_line_bytes,
+    "frame_live_bytes_per_context": max(r["offset"] + r["size_bytes"] for r in env["regions"]),
+    "frame_reservation_bytes_per_context": reserved,
+    "per_bank_bytes_striped": worst // banks,
+    "worst_case_bytes_on_one_bank": worst,
+    "user_bytes_left_per_bank": user - worst,
+  }
+  actual = freeze.get("bank_capacity")
+  if not isinstance(actual, dict) or any(
+    type(actual.get(key)) is not int or actual[key] != value for key, value in expected.items()
+  ):
+    raise PackageError("CU_FRAME_RESOURCE", "$.slot_freeze.bank_capacity")
+
+
+def bind_progress(
+  report: dict, *, policy: dict, link: dict, control: dict, kernel_version: int, frame: dict
+) -> dict:
+  """Bind a linked proof to the actual slot, not a relocatable digest of identical text."""
+  if policy.get("schema") != R5_SCHEMA:
+    return report
+  if report["version"] != R5_VERSION or report["policy_sha256"] != report_digest(policy):
+    raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "not a v3 policy replay")
+  return {
+    **report,
+    "interface_seal_sha256": require_r5_interface(),
+    "linked_slot": link,
+    "program_version": kernel_version,
+    "frame_sha256": report_digest(frame),
+    "control_plane": control,
+  }
 
 
 def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: dict | None) -> None:
@@ -289,6 +375,8 @@ def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: di
     or layout["data_bytes"] != 0
   ):
     raise PackageError("CU_SLOT_LAYOUT", "$.linked_slot")
+  if p.get("schema") == R5_SCHEMA:
+    _check_r5_measurements(entry, freeze, mem, fp["context_count"])
   if entry["frame_envelope"]["reserved_bytes"] * fp["context_count"] > mem["user_spm_per_bank"]:
     raise PackageError("CU_FRAME_RESOURCE", "$.frame_envelope", "does not fit the target per-bank bound")
   report = audit_cu_progress(
@@ -297,6 +385,14 @@ def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: di
     policy=p,
     frame_envelope=entry["frame_envelope"],
     target=target,
+  )
+  report = bind_progress(
+    report,
+    policy=p,
+    link=link,
+    control=package["control_plane"],
+    kernel_version=entry["kernel_version"],
+    frame=entry["frame_envelope"],
   )
   pin = {"version": report["version"], "sha256": report_digest(report)}
   if canonical(entry["cu_progress"]) != canonical(pin):

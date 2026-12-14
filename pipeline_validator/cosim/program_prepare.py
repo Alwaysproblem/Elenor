@@ -16,14 +16,16 @@ from ..config import HardwareConfig, SimConfig
 from ..execution_ir import GlobalBinding
 from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
-from ..package import LoadedPackage, PackageError, load_file, parse_strict
+from ..package import LoadedPackage, PackageError, load_file, package_hash, parse_strict
 from ..package.binding_ir import canonical, layouts_coexist, slot_program_id_map
-from ..package.cu_policy_contract import OPERATION_SCHEMA
+from ..package.cu_frame import bind_progress
+from ..package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
+from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
 from .abi import TrustedProgramSetup
-from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit
-from .cu_exec_projection import project_exec
+from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit, R5Commit
+from .cu_exec_projection import project_exec, project_r5_table
 from .program_service import ProgramImage, ProgramService
 
 if TYPE_CHECKING:
@@ -179,11 +181,12 @@ def cu_staging_commit(
   loaded: LoadedPackage, *, target: dict[str, Any], program_epoch: int
 ) -> CuTrustedCommit:
   """Project an independently loaded package to T002 metadata, never to a legacy launch setup."""
-  (entry,) = loaded.to_dict()["binding_manifest"]["kernels"]
+  package = loaded.to_dict()
+  (entry,) = package["binding_manifest"]["kernels"]
   if entry.get("entry_class") != "cu_frame":
     raise PackageError("CU_ENTRY_CLASS", "$.binding_manifest", "not a CU program")
   link = entry["linked_slot"]
-  setup = TrustedProgramSetup(
+  identity = (
     link["program_id"],
     entry["kernel_version"],
     bytes.fromhex(loaded.package_hash),
@@ -195,9 +198,54 @@ def cu_staging_commit(
     link["entry"],
   )
   policy = canonical(entry["setup_policy"])
+  if entry["setup_policy"]["schema"] == R5_SCHEMA:
+    if package_hash(package) != loaded.package_hash or package["package_hash"] != loaded.package_hash:
+      raise PackageError("CU_EXEC_SOURCE_CHANGED", "$.package_hash")
+    # Staging carries a full u64 epoch. The legacy C030 PROGRAM port has a
+    # separate, narrower admission check; never truncate to it here.
+    setup = CuSetupIdentity(*identity)
+    checked = inspect_cu_progress(
+      loaded.text,
+      entry_offset=setup.entry_pc - setup.text_base,
+      policy=entry["setup_policy"],
+      frame_envelope=entry["frame_envelope"],
+      target=target,
+    )
+    report = bind_progress(
+      checked.report,
+      policy=entry["setup_policy"],
+      link=link,
+      control=package["control_plane"],
+      kernel_version=entry["kernel_version"],
+      frame=entry["frame_envelope"],
+    )
+    digest = report_digest(report)
+    if entry["cu_progress"] != {"version": report["version"], "sha256": digest}:
+      raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress")
+    table = project_r5_table(
+      entry["setup_policy"],
+      target=target,
+      text_bytes=setup.text_bytes,
+      expected_sha256=report["policy_sha256"],
+      stack_low=checked.stack_low,
+      stack_top=checked.stack_top,
+    )
+    return R5Commit(
+      setup,
+      target["name"],
+      canonical(target["capabilities"]),
+      policy,
+      target,
+      report["policy_sha256"],
+      bytes.fromhex(digest),
+      hashlib.sha256(table).digest(),
+      checked.stack_low,
+      checked.stack_top,
+    )
+  legacy = TrustedProgramSetup(*identity)
   commit = CuOperationCommit if entry["setup_policy"]["schema"] == OPERATION_SCHEMA else CuTrustedCommit
   return commit(
-    CuSetupIdentity.from_trusted_setup(setup.to_c()),
+    CuSetupIdentity.from_trusted_setup(legacy.to_c()),
     target["name"],
     canonical(target["capabilities"]),
     policy,

@@ -1,7 +1,7 @@
-"""Trace consumer for cn_cu_operation/v2, not a launcher or a source of grants.
+"""Trace consumer for CU selected and PC-authorized parents; never a launcher or a source of grants.
 
 One selector observes one Context's granted phase. Feed the checked bytes from
-validate_operation_policy, actual W3 opens/releases, and W2 instructions in order.
+the operation or R5 validator, actual W3 opens/releases, and W2 instructions in order.
 PCs are byte offsets from linked text. The caller owns readiness and settlement;
 only an E2 receipt identifies a parent for downstream uops, flags and returns.
 """
@@ -13,21 +13,30 @@ from functools import cache
 from typing import Any, Literal
 
 from ..cosim.tile_port import ContextKey, TaskKey
-from .binding_ir import PackageError, parse_strict
-from .cu_policy_contract import OPERATION_SCHEMA, _policy_target, operation_targets
+from .binding_ir import PackageError, mode_tables, parse_strict
+from .cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA, R5_TARGETS, _policy_target, operation_targets
 from .vme_policy import MAX_TILES
 
 _PREDECESSORS = {"seed": ("open",), "mac": ("seed", "mac"), "drain": ("mac", "drain")}
 
 
 @cache
-def _capabilities(digest: str) -> dict[str, Any]:
-  for name in operation_targets():
+def _capabilities(digest: str, *, r5: bool = False) -> dict[str, Any]:
+  names = tuple(sorted(R5_TARGETS)) if r5 else operation_targets()
+  for name in names:
     target = _policy_target(name)
     if digest == target["capabilities_sha256"]:
       caps: dict[str, Any] = target["capabilities"]
       return caps
   raise PackageError("CU_OPERATION_TARGET", "target_sha256")
+
+
+@cache
+def _mode_tk(family: str, mode: str) -> int:
+  for row in mode_tables()[family]["modes"]:
+    if row["name"] == mode and row["enabled"] is True:
+      return int(row["tk"])
+  raise PackageError("CU_OPERATION_MODE", "mode")
 
 
 def _u64(value: int, field: str) -> None:
@@ -86,7 +95,7 @@ class MatrixParent:
 class AcceptedParent:
   parent: MatrixParent
   operation: int
-  operand_group: int
+  operand_group: int | None  # only v2 carries a static group
 
 
 @dataclass(slots=True)
@@ -95,6 +104,7 @@ class _Chain:
   last: str = "open"
   mt: int | None = None
   drained: int = 0
+  k_settled: int = 0
 
 
 @dataclass(slots=True)
@@ -106,24 +116,37 @@ class _Selection:
 
 
 class OperationSelector:
-  def __init__(self, checked_policy: bytes, grant: PhaseGrant) -> None:
+  def __init__(self, checked_policy: bytes, grant: PhaseGrant, *, phase: int | None = None) -> None:
     policy = parse_strict(checked_policy.decode())
-    if policy["schema"] != OPERATION_SCHEMA:
+    schema = policy.get("schema")
+    if schema not in (OPERATION_SCHEMA, R5_SCHEMA):
       raise PackageError("CU_OPERATION_VERSION", "schema")
-    caps = _capabilities(policy["target_sha256"])
+    self._r5 = schema == R5_SCHEMA
+    caps = _capabilities(policy["target_sha256"], r5=self._r5)
     routes = grant.instances
+    phase_actions = [a for a in policy["actions"] if a["kind"] == "phase"]
     if (
       grant.context.tile_id >= caps["tile_count"]
       or grant.context.ctx_slot >= caps["context_count"]
       or not 1 <= len(routes) <= min(policy["task_pairs"], caps["task_limit"])
       or len(set(routes)) != len(routes)
       or any(i >= caps["physical_instance_count"] for i in routes)
-      or not any(a["kind"] == "phase" and a["instances"] == len(routes) for a in policy["actions"])
+      or not any(a["instances"] == len(routes) for a in phase_actions)
     ):
       raise PackageError("CU_OPERATION_GRANT", "phase")
+    if self._r5 or phase is not None:
+      if (
+        type(phase) is not int
+        or not 0 <= phase < len(phase_actions)
+        or phase_actions[phase]["instances"] != len(routes)
+      ):
+        raise PackageError("CU_OPERATION_GRANT", "phase")
     self._grant = grant
     self._operations = policy["operations"]
     self._actions = [a for a in policy["actions"] if a["kind"] == "chain"]
+    self._chain_specs = policy["chains"] if self._r5 else ()
+    self._phase = phase
+    self._uses_selector = not (self._r5 and caps["physical_instance_count"] == 1)
     self._rows = caps["drain_buffer_per_instance"]["rows"]
     self._chains: dict[int, _Chain] = {}
     self._pending: _Selection | None = None
@@ -156,6 +179,8 @@ class OperationSelector:
       or binding.instance != self._grant.instances[slot]
     ):
       raise PackageError("CU_OPERATION_BINDING", "route")
+    if self._r5 and self._chain_specs[binding.chain]["phase"] != self._phase:
+      raise PackageError("CU_PHASE_ORDER", "phase")
     old = self._chains.get(binding.chain)
     if old and (old.last != "complete" or binding.incarnation <= old.binding.incarnation):
       raise PackageError("CU_OPERATION_REUSE", "incarnation")
@@ -176,6 +201,8 @@ class OperationSelector:
     return chain
 
   def select(self, binding: ChainBinding, *, row: int, pc: int, op_seq: int, mode: str) -> None:
+    if not self._uses_selector:
+      raise PackageError("CU_N1_SELECTOR_FORBIDDEN", "selector_pc")
     self.other_instruction()
     chain = self._live(binding)
     _u64(row, "row")
@@ -196,12 +223,31 @@ class OperationSelector:
     self._last_seq = op_seq
 
   def present(
-    self, parent: MatrixParent, *, stage: Literal["E1", "E2"], ready: bool
+    self, parent: MatrixParent, *, stage: Literal["E1", "E2"], ready: bool, direct_row: int | None = None
   ) -> AcceptedParent | None:
     """Consult at E1 or stalled E2. Only an accepted E2 advances the chain."""
     pending = self._pending
-    if pending is None:
-      raise PackageError("CU_SELECT_MISSING", "parent")
+    if self._uses_selector:
+      if pending is None or direct_row is not None:
+        raise PackageError("CU_SELECT_MISSING", "parent")
+    else:
+      if self._cancelled:
+        raise PackageError("CU_OPERATION_CANCELLED", "phase")
+      if direct_row is None:
+        raise PackageError("CU_SELECT_MISSING", "parent")
+      _u64(direct_row, "operation_index")
+      if direct_row >= len(self._operations):
+        raise PackageError("CU_SELECT_ROW", "operation_index")
+      direct = self._operations[direct_row]
+      if direct["chain"] != parent.binding.chain:
+        raise PackageError("CU_OPERATION_BINDING", "chain")
+      _u64(parent.pc, "parent_pc")
+      if parent.pc % 4 or not direct["pc_begin"] <= parent.pc < direct["pc_end"]:
+        raise PackageError("CU_SELECT_PC", "parent_pc")
+      if pending is None:
+        pending = _Selection(parent.binding, direct_row, parent.pc)
+      elif direct_row != pending.operation:
+        raise PackageError("CU_SELECT_UNSTABLE", "parent")
     if stage not in ("E1", "E2") or type(ready) is not bool:
       raise PackageError("CU_OPERATION_HANDSHAKE", "parent")
     chain = self._live(parent.binding)
@@ -211,40 +257,60 @@ class OperationSelector:
     _u64(parent.mt, "mt")
     if (
       parent.binding != pending.binding
-      or parent.op_seq != self._last_seq + 1
+      or parent.op_seq <= self._last_seq
+      or (self._uses_selector and parent.op_seq != self._last_seq + 1)
       or parent.pc != pending.parent_pc
       or parent.step != operation["step"]
       or parent.mode != operation["mode"]
     ):
       raise PackageError("CU_SELECT_MISMATCH", "parent")
+    if chain.last not in _PREDECESSORS[parent.step]:
+      raise PackageError("CU_CHAIN_ORDER", "step")
     # vme_decl_front.sv:515-522: both reference SEW32/1 and SEW16/2 require tidx[1:0]==0.
     # Zvt/zvt_pe_block.sv:266-267,391 replaces those two bits on both read and write.
     if parent.mt >= MAX_TILES or parent.mt & 0b11 or (chain.mt is not None and parent.mt != chain.mt):
       raise PackageError("CU_OPERATION_MT", "mt")
+    rows = self._chain_specs[parent.binding.chain]["m"] if self._r5 else self._rows
     row = parent.drain_row
     if parent.step == "drain":
-      if type(row) is not int or not 0 <= row < self._rows or chain.drained & (1 << row):
+      if type(row) is not int or not 0 <= row < rows or chain.drained & (1 << row):
         raise PackageError("CU_OPERATION_DRAIN", "drain_row")
     elif row is not None:
       raise PackageError("CU_OPERATION_DRAIN", "drain_row")
+    if self._r5:
+      spec = self._chain_specs[parent.binding.chain]
+      if parent.step == "mac":
+        tk = _mode_tk(spec["family"], parent.mode)
+        if chain.k_settled + tk > spec["k"]:
+          raise PackageError("CU_CHAIN_K_COUNT", "k")
+      elif parent.step == "drain" and chain.k_settled != spec["k"]:
+        raise PackageError("CU_CHAIN_K_COUNT", "k")
     if pending.held is not None and parent != pending.held:
       raise PackageError("CU_SELECT_UNSTABLE", "parent")
     if stage == "E1" or not ready:
       pending.held = parent
+      self._pending = pending
       return None
     chain.last = parent.step
     chain.mt = parent.mt
+    if self._r5 and parent.step == "mac":
+      chain.k_settled += _mode_tk(self._chain_specs[parent.binding.chain]["family"], parent.mode)
     if row is not None:
       chain.drained |= 1 << row
     self._last_seq = parent.op_seq
     self._pending = None
     self._accepted += 1
-    return AcceptedParent(parent, pending.operation, operation["operand_group"])
+    return AcceptedParent(parent, pending.operation, operation.get("operand_group"))
 
   def end(self, binding: ChainBinding) -> None:
     self.other_instruction()
     chain = self._live(binding)
-    if chain.last != "drain" or chain.drained != (1 << self._rows) - 1:
+    rows = self._chain_specs[binding.chain]["m"] if self._r5 else self._rows
+    if (
+      chain.last != "drain"
+      or chain.drained != (1 << rows) - 1
+      or (self._r5 and chain.k_settled != self._chain_specs[binding.chain]["k"])
+    ):
       raise PackageError("CU_CHAIN_ORDER", "end")
     chain.last = "end"
 

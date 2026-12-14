@@ -309,10 +309,7 @@ def _numeric(package: dict[str, Any], spec: dict[str, Any]) -> None:
 def _view(view: Any, path: str, spec: dict[str, Any], *, extra: tuple[str, ...] = ()) -> None:
   rules = spec["view"]
   _fields(
-    view,
-    spec["view_required_fields"],
-    path,
-    allowed=list(spec["view_required_fields"]) + list(extra),
+    view, spec["view_required_fields"], path, allowed=list(spec["view_required_fields"]) + list(extra)
   )
   if not isinstance(view["handle"], str) or not view["handle"].strip():
     raise PackageError("WRONG_TYPE", f"{path}.handle")
@@ -892,9 +889,7 @@ def _recurrence_bounds(entry: dict[str, Any], path: str, rspec: dict[str, Any], 
   for key, want_val in want["domain"].items():
     if rb["domain"][key] != want_val:
       raise PackageError(
-        "RECURRENCE_BOUNDS_MISMATCH",
-        f"{bpath}.domain.{key}",
-        f"{rb['domain'][key]!r} != {want_val!r}",
+        "RECURRENCE_BOUNDS_MISMATCH", f"{bpath}.domain.{key}", f"{rb['domain'][key]!r} != {want_val!r}"
       )
   for key, want_val in want["initial_state"].items():
     if rb["initial_state"][key] != want_val:
@@ -907,16 +902,12 @@ def _recurrence_bounds(entry: dict[str, Any], path: str, rspec: dict[str, Any], 
     got_val = rb["fp_ops_per_step"][key]
     if not _is_int(got_val) or got_val != want_val:
       raise PackageError(
-        "RECURRENCE_BOUNDS_MISMATCH",
-        f"{bpath}.fp_ops_per_step.{key}",
-        f"{got_val!r} != {want_val!r}",
+        "RECURRENCE_BOUNDS_MISMATCH", f"{bpath}.fp_ops_per_step.{key}", f"{got_val!r} != {want_val!r}"
       )
   t_val, n_val = entry["ins"][0]["shape"][0], entry["ins"][0]["shape"][1]
   if t_val > rb["max_steps"]:
     raise PackageError(
-      "RECURRENCE_BOUNDS_MISMATCH",
-      f"{path}.ins[0].shape",
-      f"T={t_val} exceeds max_steps={rb['max_steps']}",
+      "RECURRENCE_BOUNDS_MISMATCH", f"{path}.ins[0].shape", f"T={t_val} exceeds max_steps={rb['max_steps']}"
     )
   if n_val > rb["state_window"]:
     raise PackageError(
@@ -1169,7 +1160,14 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
   cu = package["binding_manifest"]["kernels"][0].get("entry_class") == "cu_frame"
   _fields(tf, [*fp, "target_name", "capabilities_sha256"] if cu else fp, "$.target_fingerprint")
   if cu:
-    from .cu_policy_contract import OPERATION_SCHEMA, TARGETS, validate_setup_policy
+    from .cu_policy_contract import (
+      OPERATION_SCHEMA,
+      R5_SCHEMA,
+      SCHEMA,
+      TARGETS,
+      validate_r5_policy,
+      validate_setup_policy,
+    )
     from .cu_progress import check_operation_policy
 
     name = tf["target_name"]
@@ -1181,10 +1179,19 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
       raise PackageError("CU_POLICY_IDENTITY", "$.binding_manifest")
     # Structural check against the named profile; Loader independently checks the supplied device target.
     target = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
-    if p.get("schema") == OPERATION_SCHEMA:
+    if p.get("schema") == R5_SCHEMA:
+      validate_r5_policy(
+        p,
+        target=target,
+        text_bytes=package["image"]["text_bytes"],
+        expected_sha256=hashlib.sha256(canonical(p)).hexdigest(),
+      )
+    elif p.get("schema") == OPERATION_SCHEMA:
       check_operation_policy(p, target, package["image"]["text_bytes"])
-    else:
+    elif p.get("schema") == SCHEMA:
       validate_setup_policy(p, target=target, expected_sha256=hashlib.sha256(canonical(p)).hexdigest())
+    else:
+      raise PackageError("CU_POLICY_VERSION", "$.setup_policy.schema")
   for key in fp:
     if not _is_int(tf[key]) or tf[key] <= 0:
       raise PackageError("WRONG_TYPE", f"$.target_fingerprint.{key}")

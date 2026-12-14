@@ -59,3 +59,20 @@
 每侧搬入 32 行，每行 16 个 BF16，Frame 偏移按 32 B 对齐。等待阶段和两侧搬入后，分别对每行执行一次全宽 `vle16.v`。一条 `BF16-MAC-TK2` 消耗相邻两个 K 行，两个源都要准备好基寄存器及其 `+4` 的 LMUL2 组。每块按 K 递增执行 16 次，尾部 N 掩码不缩短输入行。该链所有 MAC 授权行须选择同一 `operand_group`。选择的是获授实例中的操作数组，不是 AM bank。
 
 可在旧块最后一条读指令之后提交同半区的下一次搬入。实际覆盖还要等旧读响应全部被接收。另一组可以继续装入；复用同一操作数组则须先安排旧块最后一次 MAC，硬件等其匹配的 VMERT 才接收新块。这样 C2 可以先装入，不必等 C0 归还 AM0；C2 的 `chain` 仍须等 C0 完成 END 和 WAIT 才能使用 AM0。Loader 拒绝需要靠后续指令解除自身阻塞的重用顺序。
+
+### T023：v3 封包与独立装载
+
+`cn package` 仍接收 `cn_binding/v1`。显式选择 [v3 策略](../../../hardware/coral_nexus/protocol/cu_program_policy_v3.yaml)，在 `manifest_kernel.setup_policy` 中提供 `schema`、`task_pairs`、`actions`、`events`、`operations`、`views`、`chains`、`outputs`。不把 v3 字段塞入旧版本；`events.after` 不选择数据源。当前验收的三个写法是[纯向量仿射](../../../hardware/coral_nexus/kernels/bindings/cu_affine_frame_v3.yaml)、[无选择指令的单实例融合](../../../hardware/coral_nexus/kernels/bindings/cu_fuse_matmul_relu_v3.yaml)和[有选择指令的单链融合](../../../hardware/coral_nexus/kernels/bindings/cu_pair_task_v3.yaml)。
+
+```bash
+H=hardware/coral_nexus
+E=$(mktemp -d out/coral_nexus/T023/replay-XXXXXX)
+"$H/scripts/cn.sh" package --binding "$H/kernels/bindings/cu_pair_task_v3.yaml" \
+  --config "$H/configs/cu_c2_n2.yaml" --out "$E/pair"
+```
+
+`operations` 只填 `chain`、`step`、`mode`。构建器对 A/B 各自重链接，按真实父指令求最小半开 PC 区间。N=1 的无选择指令写法须能按步骤唯一定位；N≥2 必须有相邻的选行指令。Frame 视图同时省略两端 PC 时覆盖该槽完整 text；只写一端非法。视图不能跨编译分区、占用对齐空洞或借用栈；读、写和 MOVE 分别在实际指令位置检查。
+
+独立 Loader 不读构建器的 PASS 字段。每槽以实际 ELF、已验证的控制面和目标重建 `cn_cu_progress_audit/v4`，核对入口、Frame、每 bank 预留、栈深、选行、K 步、drain、WAIT 和交付区间。两槽相同 text 可有相同相对授权表，但入口分别为 0 与 4096，进展证明、镜像和程序身份均不同。装载后可生成 `R5Commit` 用于暂存；不等于槽已 READY 或 Task 已获执行许可。这里查验输出来源与指令覆盖，不把它当作 T026 的逐元素有序值证明。
+
+[验收收据](../../../out/coral_nexus/T023/loader-3K7Kgd/receipt.json)覆盖 N=1 两程序及 N=2/3/4 各一份单链程序，10 个槽的入口、证明和 C 表读回独立核对。`sources verify` 223 项；注册 `contracts` 1,877 项（含锁定环境按节点补跑的 28 项）、W5 601 项、调用方 21 项，去重 2,499 项通过。归档 `~/.local/share/coral-nexus/archives/T023/loader-3K7Kgd.tar.gz`，SHA-256 `70d4f87e4f5e206409e4cd54d7a2e203d915f1f297bd8055b52f789cb4f1cc4f`。空目录解包后用 `coral-nexus-builder:c002` 断网只读挂载到 `/data`，工作目录 `/data`，给 `/tmp` 可执行临时盘，执行 `bash replay.sh`；缺控制面、B 槽镜像、R5 封印或 W5 原始结果均返回 2，恢复后收据逐字节一致。

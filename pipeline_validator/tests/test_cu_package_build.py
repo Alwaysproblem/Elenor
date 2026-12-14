@@ -22,7 +22,7 @@ from pipeline_validator.compiled_program import (
   serialize_compiled_program,
 )
 from pipeline_validator.config import HardwareConfig, SimConfig
-from pipeline_validator.cosim.cu_abi import CuOperationCommit
+from pipeline_validator.cosim.cu_abi import CuOperationCommit, R5Commit
 from pipeline_validator.cosim.cu_exec_projection import project_exec, project_exec_n1
 from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.cu_plan import check_bindings
@@ -46,7 +46,7 @@ from pipeline_validator.package import (
 )
 from pipeline_validator.package.binding_ir import H, canonical
 from pipeline_validator.package.cu_operand import operand_moves, operand_stream
-from pipeline_validator.package.cu_policy_contract import validate_setup_policy
+from pipeline_validator.package.cu_policy_contract import R5_SCHEMA, R5_SEAL_SHA256, validate_setup_policy
 from pipeline_validator.package.cu_progress import audit_cu_progress
 from pipeline_validator.package.instruction_coverage import decode_form
 from pipeline_validator.package.slot_freeze import freeze_digest
@@ -260,7 +260,8 @@ def test_real_fused_elf_rejects_unprocessed_c_and_same_credit_deadlock(packages:
     audit_cu_progress(bytes(loaded.text), entry_offset=0, policy=policy, frame_envelope=env)
 
 
-def test_affine_repeated_l2_destination_rejects_linked_elf_before_publication(tmp_path, monkeypatch):
+@pytest.fixture
+def private_cu_library(tmp_path, monkeypatch):
   monkeypatch.syspath_prepend(str(H / "scripts/lib"))
   builder = importlib.import_module("cu_kernel_build")
   lib = tmp_path / "lib"
@@ -269,6 +270,11 @@ def test_affine_repeated_l2_destination_rejects_linked_elf_before_publication(tm
   for filename in ("vme_zvt.inc", "c049_rvv.inc"):
     shutil.copyfile(builder.LIB / filename, lib / filename)
   monkeypatch.setattr(builder, "LIB", lib)
+  return builder, source
+
+
+def test_affine_repeated_l2_destination_rejects_linked_elf_before_publication(tmp_path, private_cu_library):
+  builder, source = private_cu_library
   name = "cu_affine_frame"
   asm = source / f"{name}.S"
   prefix, after_store = asm.read_text().split("vse16.v v24,(t5)")
@@ -391,6 +397,10 @@ def _replace_text(package: dict, args: dict, text: bytes) -> None:
   assert len(text) == len(original) and text != original
   start = image.index(original)
   args["image_bytes"] = image[:start] + text + image[start + len(text) :]
+  _repin_image(package, args)
+
+
+def _repin_image(package: dict, args: dict) -> None:
   sha = hashlib.sha256(args["image_bytes"]).hexdigest()
   package["image"]["bytes_sha256"] = sha
   link = package["binding_manifest"]["kernels"][0]["linked_slot"]
@@ -569,9 +579,7 @@ def test_selector_permutation_and_a_different_aligned_mt_are_real_elf_choices(op
       # Replace the real row-counter initializer with lui tss, (mt4 << 27) >> 12.
       tss = (parent >> 15) & 31
       init = next(
-        pc
-        for pc in range(pos - 4, -1, -4)
-        if struct.unpack_from("<I", text, pc)[0] == (tss << 7) | 0x13
+        pc for pc in range(pos - 4, -1, -4) if struct.unpack_from("<I", text, pc)[0] == (tss << 7) | 0x13
       )
       struct.pack_into("<I", text, init, (4 << 27) | (tss << 7) | 0x37)
     else:
@@ -687,7 +695,11 @@ def _replay_blocks(entry, target, words):
   for op in entry["setup_policy"]["operations"]:
     op.update(pc_begin=4, pc_end=len(text))
   return audit_cu_progress(
-    text, entry_offset=0, policy=entry["setup_policy"], frame_envelope=entry["frame_envelope"], target=target
+    text,
+    entry_offset=0,
+    policy=entry["setup_policy"],
+    frame_envelope=entry["frame_envelope"],
+    target=target,
   )
 
 
@@ -771,9 +783,7 @@ def test_three_outputs_one_paid_pair_single_and_double_bank(operation_packages, 
   entry, target, words, *_ = _rolling_blocks(operation_packages, dual=dual)
   result = _replay_blocks(entry, target, words)
   assert result["event_incarnations"] == (
-    {"0": 1, "1": 1, "2": 1, "3": 2, "4": 1, "5": 1}
-    if dual
-    else {"0": 1, "1": 1, "2": 3, "3": 3, "4": 1}
+    {"0": 1, "1": 1, "2": 1, "3": 2, "4": 1, "5": 1} if dual else {"0": 1, "1": 1, "2": 3, "3": 3, "4": 1}
   )
   assert result["c_y_witness"] == {"matrix_drain_stores": 48, "final_output_stores": 96}
   assert result["settled_l2_outputs"] == {"Y": [[0, 1536]]}
@@ -1040,3 +1050,188 @@ def test_legacy_direct_move_edge_does_not_require_stream_execution(packages):
   assert not operand_stream(kernel["setup_policy"])
   assert project_exec_n1(loaded, target=args["target"], program_epoch=7).table_version == 1
   check_bindings(yaml.safe_load((H / "verification/scenarios/cu_fuse_onetile.yaml").read_bytes()), kernel)
+
+
+@pytest.fixture(scope="module")
+def r5_packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, Path]]:
+  root = tmp_path_factory.mktemp("cu-r5")
+  result = {}
+  for name in (*NAMES, "cu_pair_task"):
+    target = H / "configs/cu_c2_n2.yaml" if name == "cu_pair_task" else CU
+    proc = build(name + "_v3", target, root / name)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result[name] = root / name, target
+  return result
+
+
+@pytest.mark.parametrize("name", [*NAMES, "cu_pair_task"])
+def test_r5_both_linked_slots_need_distinct_progress_and_verified_target(r5_packages, name):
+  root, config = r5_packages[name]
+  target = yaml.safe_load(config.read_bytes())
+  loaded = release(root, config)
+  proofs = {}
+  for slot in ("A", "B"):
+    pkg = loaded.packages[slot]
+    manifest = pkg.to_dict()
+    (kernel,) = manifest["binding_manifest"]["kernels"]
+    policy, link = kernel["setup_policy"], kernel["linked_slot"]
+    proof = json.loads((root / slot / "cu_progress.json").read_bytes())
+    assert proof["interface_seal_sha256"] == R5_SEAL_SHA256
+    assert proof["linked_slot"] == link and link["slot"] == slot
+    assert proof["text_sha256"] == hashlib.sha256(pkg.text).hexdigest()
+    assert proof["control_plane"] == manifest["control_plane"]
+    assert proof["program_version"] == kernel["kernel_version"]
+    assert proof["policy_sha256"] == hashlib.sha256(canonical(policy)).hexdigest()
+    assert proof["stack_low"] == proof["stack_top"] == manifest["resource_manifest"]["stack_bytes"] == 0
+    assert policy["schema"] == R5_SCHEMA
+    assert proof["settled_l2_outputs"] == {"Y": [[0, 32 if name == "cu_affine_frame" else 512]]}
+    counts: dict[str, int] = {}
+    for idx, row in enumerate(policy["operations"]):
+      parents = [p for p in proof["matrix_parents"] if p["operation"] == idx]
+      counts[row["step"]] = sum(p["count"] for p in parents)
+      assert row["pc_begin"] == min(p["pc"] for p in parents)
+      assert row["pc_end"] == max(p["pc"] for p in parents) + 4
+    assert counts == ({} if name == "cu_affine_frame" else {"seed": 1, "mac": 16, "drain": 16})
+    high = cu_staging_commit(pkg, target=target, program_epoch=(1 << 64) - 1)
+    assert high.identity.program_epoch == (1 << 64) - 1
+    staged = cu_staging_commit(pkg, target=target, program_epoch=17)
+    assert isinstance(staged, R5Commit)
+    assert staged.identity.entry_pc == staged.identity.text_base == link["entry"]
+    assert staged.progress_sha256 == hashlib.sha256(canonical(proof)).digest()
+    assert staged.expected_table_sha256 == hashlib.sha256(staged.table).digest()
+    proofs[slot] = staged
+  assert proofs["A"].identity.text_base != proofs["B"].identity.text_base
+  assert proofs["A"].identity.text_sha256 == proofs["B"].identity.text_sha256
+  assert proofs["A"].progress_sha256 != proofs["B"].progress_sha256
+  assert proofs["A"].identity.package_hash != proofs["B"].identity.package_hash
+
+
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("sibling", "CU_PROGRESS_MISMATCH"),
+    ("version", "CU_PROGRESS_MISMATCH"),
+    ("elf_entry", "ENTRY_MISMATCH"),
+    ("offset_entry", "CU_ENTRY"),
+    ("stack", "CU_FRAME_RESOURCE"),
+    ("scratch", "CU_FRAME_RESOURCE"),
+    ("bank_charge", "CU_FRAME_RESOURCE"),
+    ("control", "CU_MOVE_UNBOUND"),
+    ("placement", "CU_VIEW_RANGE"),
+    ("selected_mode", "CU_UNSUPPORTED_FEATURE"),
+    ("parent_window", "CU_OPERATION_PC"),
+    ("k_extent", "CU_CHAIN_K_COUNT"),
+    ("view_pc", "CU_VIEW_ACCESS"),
+    ("unknown_rule", "UNKNOWN_FIELD"),
+    ("mixed_version", "CU_POLICY_VERSION"),
+    ("raw_stack_pointer", "CU_STACK_UNKNOWN"),
+    ("early_wait", "CU_WAIT_BEFORE_PRODUCER"),
+  ],
+)
+def test_r5_rehashed_elf_and_sidecars_do_not_establish_execution_facts(r5_packages, defect, code):
+  root, config = r5_packages["cu_pair_task"]
+  package, args = _load_args(root, config)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  policy = kernel["setup_policy"]
+  rm = package["resource_manifest"]
+  if defect == "sibling":
+    sibling = json.loads((root / "B/package.json").read_bytes())
+    kernel["cu_progress"] = sibling["binding_manifest"]["kernels"][0]["cu_progress"]
+  elif defect == "version":
+    kernel["kernel_version"] += 1
+    args["slot_freeze"]["packages"]["A"]["version"] = kernel["kernel_version"]
+    args["slot_freeze"]["kernel_version"] = kernel["kernel_version"]
+    kernel["linked_slot"]["freeze_sha256"] = freeze_digest(args["slot_freeze"])
+  elif defect == "bank_charge":
+    args["slot_freeze"]["bank_capacity"]["worst_case_bytes_on_one_bank"] -= 1
+    kernel["linked_slot"]["freeze_sha256"] = freeze_digest(args["slot_freeze"])
+  elif defect in ("elf_entry", "offset_entry"):
+    image = bytearray(args["image_bytes"])
+    entry = package["image"]["entry"] + 4
+    struct.pack_into("<I", image, 24, entry)
+    args["image_bytes"] = bytes(image)
+    if defect == "offset_entry":
+      # Even unanimous ELF and index claims cannot skip the first instruction.
+      package["image"]["entry"] = kernel["linked_slot"]["entry"] = entry
+      next(row for row in args["slot_freeze"]["slots"] if row["name"] == "A")["entry"] = entry
+    _repin_image(package, args)
+  elif defect == "stack":
+    rm["stack_bytes"] += 16
+    rm["scratch_bytes"] -= 16
+  elif defect == "scratch":
+    rm["scratch_bytes"] -= 16
+  elif defect == "control":
+    policy["bindings"][0]["name"], policy["bindings"][1]["name"] = "B", "A"
+  elif defect == "placement":
+    policy["views"][-1]["byte_length"] += 2
+    # A forged report can match every digest and still grant data in a
+    # reservation gap. Only the control plane knows the real allocation.
+    report = json.loads((root / "A/cu_progress.json").read_bytes())
+    report["policy_sha256"] = hashlib.sha256(canonical(policy)).hexdigest()
+    kernel["cu_progress"]["sha256"] = hashlib.sha256(canonical(report)).hexdigest()
+  elif defect == "selected_mode":
+    policy["operations"][1]["mode"] = "BF16-MAC-TK1"
+  elif defect == "parent_window":
+    policy["operations"][1]["pc_begin"] -= 4
+  elif defect == "k_extent":
+    policy["chains"][0]["k"] += 2
+  elif defect == "view_pc":
+    policy["views"][0]["pc_begin"] = 4
+  elif defect == "unknown_rule":
+    policy["chains"][0]["physical_instance"] = 0
+  elif defect == "mixed_version":
+    policy["schema"] = "cn_cu_setup_policy/v4"
+  else:
+    text = bytearray(verify_image(package, args["image_bytes"]))
+    if defect == "raw_stack_pointer":
+      # Replace the first instruction with addi sp,x0,0: no Frame-relative proof.
+      text[:4] = struct.pack("<I", (2 << 7) | 0x13)
+    else:
+      proof = json.loads((root / "A/cu_progress.json").read_bytes())
+      wait = next(site["pc"] for site in proof["helper_sites"] if site["csr"] == "nexus.event.wait")
+      text[:4], text[wait : wait + 4] = text[wait : wait + 4], text[:4]
+    _replace_text(package, args, bytes(text))
+  _renew_index(package, args["slot_freeze"])
+  if defect not in {"unknown_rule", "mixed_version"}:
+    verify(package)
+  with pytest.raises(PackageError, match=code):
+    load_text(encode(package), **args)
+  with pytest.raises(PackageError, match=code):
+    seal(package, **args)
+
+
+def test_r5_stack_is_measured_from_the_linked_program_and_excludes_views(tmp_path, private_cu_library):
+  builder, source = private_cu_library
+  mlir = source / "cu_affine_frame.mlir"
+  mlir.write_text(
+    mlir.read_text()
+    .replace("= 3072", "= 4096")
+    .replace(
+      "    %ex =",
+      '    %stack = tile.alloc shape = [8] dtype = "i32" alignment = 32 : !tile.l1_buffer<8xi32>\n    %ex =',
+    )
+  )
+  asm = source / "cu_affine_frame.S"
+  asm.write_text(
+    asm.read_text().replace(
+      "  CN_TASK_RET",
+      "  li t0,3104\n  add sp,a0,t0\n  addi sp,sp,-16\n  sw zero,0(sp)\n  addi sp,sp,16\n  CN_TASK_RET",
+    )
+  )
+  binding = yaml.safe_load((H / "kernels/bindings/cu_affine_frame_v3.yaml").read_bytes())
+  target = yaml.safe_load(CU.read_bytes())
+  root = tmp_path / "stack"
+  builder.build(binding, target, root)
+  for pkg in release(root).packages.values():
+    staged = cu_staging_commit(pkg, target=target, program_epoch=1)
+    assert isinstance(staged, R5Commit)
+    assert (staged.stack_low, staged.stack_top) == (3088, 3104)
+    assert pkg.view["resource_manifest"]["stack_bytes"] == 16
+    assert pkg.view["resource_manifest"]["scratch_bytes"] == 96 + 32 - 16
+  binding["manifest_kernel"]["setup_policy"]["views"].append(
+    {"offset": 3088, "byte_length": 16, "readable": True, "writable": False}
+  )
+  with pytest.raises(builder.BuildError) as error:
+    builder.build(binding, target, tmp_path / "rejected")
+  assert error.value.code == "CU_STACK_OVERLAP"
+  assert not (tmp_path / "rejected").exists()

@@ -37,6 +37,7 @@ _HEADER = ["schema", "target_sha256", "frame_bytes", "bindings", "actions", "tas
 QUAD_TARGET = "cu_c2_n4"
 TARGETS = V1_TARGETS | {QUAD_TARGET}
 R5_TARGETS = frozenset({"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", QUAD_TARGET})
+R5_SEAL_SHA256 = "03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262"
 _QUAD = H / "protocol/cu_quad_v1.json"
 _EXTENDS = {
   "geometry": "protocol/cu_target_v1.yaml",
@@ -85,6 +86,19 @@ _R5_MAX_CHAINS = 10
 _R5_MAX_OUTPUTS = 32
 _R5_EXPR_MAX_DEPTH = 16
 _R5_EXPR_MAX_NODES = 32
+
+
+def require_r5_interface() -> str:
+  """Package admission requires the exact reviewed interface, unlike preseal transport."""
+  from hardware.coral_nexus.protocol import cu_freeze
+
+  try:
+    seal = cu_freeze.run("verify")
+  except (OSError, ValueError) as exc:
+    raise PackageError("CU_R5_SEAL", "cu_frame", "unverified R5 interface") from exc
+  if hashlib.sha256(cu_freeze._bytes(seal)).hexdigest() != R5_SEAL_SHA256:
+    raise PackageError("CU_R5_SEAL", "cu_frame", "not the accepted R5 seal")
+  return R5_SEAL_SHA256
 
 
 def _uint(value: Any, end: int, path: str, start: int = 0) -> int:
@@ -563,9 +577,7 @@ def _validate_r5_expr(
       raise PackageError("CU_OUTPUT_DTYPE", f"{path}.in[{idx}]", f"{op} requires {in_dtype}")
     if op != "narrow_rne" and c_raw_acc:
       raise PackageError(
-        "CU_OUTPUT_CHAIN_ACC",
-        f"{path}.in[{idx}]",
-        "chain_acc requires narrow_rne before FP32 arithmetic",
+        "CU_OUTPUT_CHAIN_ACC", f"{path}.in[{idx}]", "chain_acc requires narrow_rne before FP32 arithmetic"
       )
   if arity == 1:
     _, c_shape, c_count, c_scalar, _ = children[0]
@@ -927,12 +939,7 @@ def validate_r5_policy(
       if seg_count * elem != seg_len:
         raise PackageError("CU_OUTPUT_SHAPE", path + ".shape", "shape product * dtype size != byte_length")
       expr_dtype, expr_shape, expr_count, expr_scalar, expr_raw_acc = _validate_r5_expr(
-        seg["value"],
-        path + ".value",
-        bindings=bindings,
-        chain_shapes=chain_shapes,
-        depth=1,
-        counter=[0],
+        seg["value"], path + ".value", bindings=bindings, chain_shapes=chain_shapes, depth=1, counter=[0]
       )
       if expr_raw_acc:
         raise PackageError(
