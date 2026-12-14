@@ -204,7 +204,7 @@ def test_cabi_variant_macro_exclusivity() -> None:
     "c1": ("c1", set()),
     "c2": ("c2", set()),
     "vme_c2": ("vme_c2", {"CN_VME_NATIVE"}),
-    "cu_c2": ("vme_c2", {"CN_VME_NATIVE", "CN_CU_NATIVE"}),
+    "cu_c2": ("vme_c2", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_R5_STAGE"}),
     "cu_exec_n1": ("cu_exec_n1", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1"}),
     **{
       f"cu_exec_n{n}": (f"cu_exec_n{n}", {"CN_VME_NATIVE", "CN_CU_NATIVE", "CN_CU_EXEC_N1", "CN_CU_MULTI"})

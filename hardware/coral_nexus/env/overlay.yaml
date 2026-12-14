@@ -627,6 +627,14 @@ entries:
     dst: sim/cabi/cu_exec_bind_check.h
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_exec_v3.json
+    dst: sim/cabi/cu_exec_v3.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_program_policy_v3.yaml
+    dst: sim/cabi/cu_program_policy_v3.yaml
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/verification/contracts/cu_exec_n1_candidate.h
     dst: sim/cabi/cu_exec_n1_candidate.h
     mode: add

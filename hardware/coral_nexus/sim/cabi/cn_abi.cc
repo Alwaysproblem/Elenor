@@ -63,6 +63,10 @@
 #elif defined(CN_CU_NATIVE)
 #include "cn_cu_table.h"
 #endif
+#ifdef CN_CU_R5_STAGE
+#include "cn_r5_stage.h"
+#include "cu_exec_bind_check.h"
+#endif
 #if defined(CN_CU_EXEC_N1)
 // Dedicated execution providers share the host records and P0 transport.
 // Only the matching shadow reader and projection identity may be selected.
@@ -539,6 +543,11 @@ struct CnSim {
   uint32_t cu_reject_count = 0;
   uint32_t cu_last_reject = CN_CU_REJ_NONE;
   bool cu_transport_only = false;
+#ifdef CN_CU_R5_STAGE
+  unsigned r5_target = 0;  // target being staged, NOT the physical VME count
+  CnR5Pin r5_pin[2]{};
+  uint8_t r5_table[2][CN_R5_TABLE_MAX]{};
+#endif
 #if defined(CN_CU_EXEC_N1)
   // ---- CN_CU_EXEC_N1 extension state (dedicated exec sessions only) ----
   // exec_session is set ONLY by bp_cu_exec_bind_v1's dedicated construction,
@@ -1924,9 +1933,10 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
 #endif
 }
 
-int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
-                 uint32_t envelope_struct_bytes,
-                 const struct CnCuEnvelope* envelopes, uint32_t count) {
+static int cu_attach_impl(struct CnSim* sim, uint32_t expected_abi_version,
+                          uint32_t envelope_struct_bytes,
+                          const struct CnCuEnvelope* envelopes,
+                          uint32_t count) {
   if (sim == nullptr) return CN_ERR_ARGS;
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_ARGS;  // v1 mutator on an exec handle
@@ -2080,6 +2090,10 @@ int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
     if (std::memcmp(b + 264, bc.policy_sha256, 32u) != 0) {
       return rejected(CN_CU_REJ_POLICY_MISMATCH, CN_ERR_ABI);
     }
+#ifdef CN_CU_R5_STAGE
+    if (sim->r5_target && static_cast<uint32_t>(full) != i)
+      return rejected(CN_CU_REJ_SLOT, CN_ERR_ABI);
+#endif
     for (uint32_t j = 0; j < i; ++j) {
       if (parsed[j].v2_setup_index == static_cast<uint32_t>(full)) {
         return rejected(CN_CU_REJ_DUPLICATE, CN_ERR_ARGS);
@@ -2107,6 +2121,109 @@ int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
   return CN_OK;
 #endif
 }
+
+int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
+                 uint32_t envelope_struct_bytes,
+                 const struct CnCuEnvelope* envelopes, uint32_t count) {
+#ifdef CN_CU_R5_STAGE
+  if (sim && sim->r5_target) return CN_ERR_STATE;
+#endif
+  return cu_attach_impl(sim, expected_abi_version, envelope_struct_bytes,
+                        envelopes, count);
+}
+
+#ifdef CN_CU_R5_STAGE
+int bp_cu_r5_caps(uint32_t version, unsigned instances, uint8_t* out,
+                  uint32_t bytes) {
+  if (version != 3 || !instances || instances > 4) return CN_ERR_ABI;
+  if (!out || bytes != sizeof(kR5Staging[0])) return CN_ERR_ARGS;
+  std::memcpy(out, kR5Staging[instances - 1], bytes);
+  return CN_OK;
+}
+
+int bp_cu_r5_bind(CnSim* sim, uint32_t version, unsigned instances,
+                  const CnCuTrustedCommit* commits, uint32_t commit_size,
+                  const CnR5Pin* pins, uint32_t pin_size, uint32_t count) {
+  if (!sim || !commits || !pins || count != 2 || sim->cfg.setup_count != 2 ||
+      pin_size != sizeof(CnR5Pin) || commit_size != sizeof(CnCuTrustedCommit))
+    return CN_ERR_ARGS;
+  if (version != 3 || !instances || instances > 4) return CN_ERR_ABI;
+  if (sim->drives || !sim->cu_transport_only) return CN_ERR_STATE;
+  const char* names[] = {"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n4"};
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& s = sim->setups[i];
+    const auto& p = pins[i];
+    const auto& c = commits[i];
+    if (p.table_version != version || p.table_bytes > CN_R5_TABLE_MAX ||
+        !p.table_bytes || p.table_bytes % 8 || s.program_id != i + 1 ||
+        s.slot_address != 4096u * i || s.text_base != s.slot_address ||
+        !s.text_bytes || s.text_bytes > 4096 ||
+        (s.text_bytes | s.entry_pc) % 4 || s.entry_pc < s.text_base ||
+        s.entry_pc - s.text_base >= s.text_bytes ||
+        !cu_commit_matches_setup(c, s) ||
+        !cu_commit_matches_setup(c, p.setup) ||
+        p.setup.text_base != s.text_base ||
+        p.setup.text_bytes != s.text_bytes || p.setup.entry_pc != s.entry_pc ||
+        std::memcmp(p.setup.text_sha256, s.text_sha256, 32) ||
+        std::strncmp(c.target_name, names[instances - 1],
+                     sizeof(c.target_name)) ||
+        std::memcmp(c.target_caps_sha256, kR5Staging[instances - 1], 32) ||
+        c.policy_bytes > CN_CU_ENVELOPE_MAX_BYTES - CN_CU_ENVELOPE_HEADER_BYTES)
+      return CN_ERR_ABI;
+  }
+  // This also verifies the counted epoch, policy and target digests. No
+  // operation below can reject after the trusted commitments are stored.
+  const int rc =
+      bp_cu_bind_commits(sim, CN_CU_ABI_VERSION, commit_size, commits, count);
+  if (rc != CN_OK) return rc;
+  std::memcpy(sim->r5_pin, pins, sizeof(sim->r5_pin));
+  sim->r5_target = instances;
+  return CN_OK;
+}
+
+int bp_cu_r5_attach(CnSim* sim, uint32_t version, const CnR5Upload* rows,
+                    uint32_t size, uint32_t count) {
+  if (!sim || !rows || size != sizeof(CnR5Upload) || count != 2)
+    return CN_ERR_ARGS;
+  if (!sim->r5_target || sim->cu_attached || sim->drives) return CN_ERR_STATE;
+  if (version != 3) return CN_ERR_ABI;
+  CnCuEnvelope envelopes[2];
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& r = rows[i];
+    const auto& pin = sim->r5_pin[i];
+    if (!r.table || r.table_version != version ||
+        r.table_bytes != pin.table_bytes ||
+        std::memcmp(pin.progress_sha256, r.progress_sha256, 32))
+      return CN_ERR_ABI;
+    uint8_t digest[32];
+    cn_sha256(r.table, r.table_bytes, digest);
+    if (std::memcmp(pin.table_sha256, digest, sizeof(digest)))
+      return CN_ERR_ABI;
+    const int rc = cn_exec_check_r5_table(r.table, r.table_bytes,
+                                          pin.setup.text_bytes, sim->r5_target);
+    if (rc != CN_OK) return rc;
+    envelopes[i] = r.envelope;
+  }
+  const int rc = cu_attach_impl(sim, CN_CU_ABI_VERSION, sizeof(CnCuEnvelope),
+                                envelopes, count);
+  if (rc != CN_OK) return rc;
+  // Single-threaded ABI: both envelopes and both tables become observable
+  // together. No untrusted pointers survive and there is no execution path.
+  for (uint32_t i = 0; i < count; ++i)
+    std::memcpy(sim->r5_table[i], rows[i].table, rows[i].table_bytes);
+  return CN_OK;
+}
+
+int bp_cu_r5_read(CnSim* sim, uint32_t version, uint32_t slot, uint8_t* out,
+                  uint32_t bytes) {
+  if (!sim || !out || slot >= 2) return CN_ERR_ARGS;
+  if (version != 3) return CN_ERR_ABI;
+  if (!sim->r5_target || !sim->cu_attached) return CN_ERR_STATE;
+  if (bytes != sim->r5_pin[slot].table_bytes) return CN_ERR_RANGE;
+  std::memcpy(out, sim->r5_table[slot], bytes);
+  return CN_OK;
+}
+#endif
 
 int bp_cu_status(struct CnSim* sim, uint32_t expected_abi_version,
                  struct CnCuStatus* out, uint32_t out_bytes) {

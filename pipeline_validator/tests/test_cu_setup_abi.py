@@ -20,11 +20,16 @@ import ctypes
 import hashlib
 import json
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
-from pipeline_validator.cosim import abi as cn_abi, cu_abi as cu
+from pipeline_validator.cosim import abi as cn_abi
+from pipeline_validator.cosim import cu_abi as cu
+from pipeline_validator.cosim.cu_exec_projection import project_r5_table
+from pipeline_validator.package import PackageError
 
 REPO = Path(__file__).resolve().parents[2]
 CONTRACT = json.loads(cu.CONTRACT_JSON.read_text())
@@ -656,3 +661,316 @@ def test_decode_identity129_matches_c_layout():
   buf[128] = 0
   with pytest.raises(cu.CnCuError, match="CU_HASH_MALFORMED"):
     cu.decode_identity129(buf)
+
+
+def _r5_inputs(n: int, *, tail: bool = False):
+  target = yaml.safe_load((cu.H / f"configs/cu_c2_n{n}.yaml").read_bytes())
+  m, cols, k = (12, 11, 5) if tail else (16, 16, 256)
+  a, b, y = 2 * k * m, 2 * k * cols, 2 * m * cols
+  sizes = [a, b, y]
+  offsets = [0, a, a + b]
+  chain = {
+    "phase": 0,
+    "source": "vrf" if tail else "preload",
+    "family": "c048_tm12" if tail else "reference",
+    "m": m,
+    "n": cols,
+    "k": k,
+    "m_mask": (1 << m) - 1,
+    "n_mask": (1 << cols) - 1,
+  }
+  if not tail:
+    chain.update(
+      slice_k=32,
+      a_view=0,
+      b_view=1,
+      a_offset=0,
+      b_offset=0,
+      a_stride=32,
+      b_stride=32,
+      load_a_begin=32,
+      load_a_end=36,
+      load_b_begin=36,
+      load_b_end=40,
+    )
+  modes = ("FP32-TAIL", "BF16-TAIL", "FP32-TAIL") if tail else ("FP32-MAC", "BF16-MAC-TK2", "FP32-MAC")
+  return target, {
+    "schema": "cn_cu_setup_policy/v3",
+    "target_sha256": target["capabilities_sha256"],
+    "entry_class": "cu_frame",
+    "frame_bytes": 18432,
+    "bindings": [
+      {"name": name, "access": "w" if i == 2 else "r", "byte_length": sizes[i]}
+      for i, name in enumerate(("A", "B", "Y"))
+    ],
+    "task_pairs": 1,
+    "events": [{"after": deps} for deps in ([], [], [0, 1], [2], [3])],
+    "actions": [
+      *(
+        {
+          "kind": "move",
+          "carrier": "static_index",
+          "binding": i,
+          "direction": "l2_to_frame",
+          "l2_offset": 0,
+          "frame_offset": offsets[i],
+          "byte_length": sizes[i],
+          "event": i,
+        }
+        for i in (0, 1)
+      ),
+      {"kind": "phase", "instances": 1, "event": 2},
+      {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 2,
+        "direction": "frame_to_l2",
+        "l2_offset": 0,
+        "frame_offset": offsets[2],
+        "byte_length": y,
+        "event": 4,
+      },
+    ],
+    "operations": [
+      {"chain": 0, "step": step, "pc_begin": pc, "pc_end": pc + 4, "mode": mode}
+      for pc, step, mode in zip((16, 44, 52), ("seed", "mac", "drain"), modes, strict=True)
+    ],
+    "views": [
+      {
+        "offset": offsets[i],
+        "byte_length": size,
+        "pc_begin": 0,
+        "pc_end": 64,
+        "readable": True,
+        "writable": True,
+      }
+      for i, size in enumerate(sizes)
+    ],
+    "chains": [chain],
+    "outputs": [
+      {
+        "binding": 2,
+        "l2_offset": 0,
+        "byte_length": y,
+        "dtype": "bf16",
+        "layout": "contiguous_row_major",
+        "shape": [m, cols],
+        "value": {"op": "narrow_rne", "in": [{"op": "chain_acc", "chain": 0, "occurrence": 0}]},
+      }
+    ],
+  }
+
+
+def _review_table(target, policy):
+  return project_r5_table(
+    policy, target=target, text_bytes=64, expected_sha256=cu.sha256_hex(cu.canonical_bytes(policy))
+  )
+
+
+def test_preseal_v3_table_and_policy_boundaries():
+  target, policy = _r5_inputs(3)
+  table = _review_table(target, policy)
+  assert len(table) == 8 * (9 + 3 * 3 + 14 * 5 + 8 * 3 + 6 * 3 + 19)
+  assert struct.unpack_from("<9Q", table) == (18432, 0, 0, 1, 3, 5, 3, 3, 1)
+  assert struct.unpack("<19Q", table[-152:]) == (
+    0,
+    1,
+    0,
+    16,
+    16,
+    256,
+    65535,
+    65535,
+    32,
+    0,
+    1,
+    0,
+    0,
+    32,
+    32,
+    32,
+    36,
+    36,
+    40,
+  )
+  # Exactly 7888 canonical bytes, then one byte too large. Binding names are Loader-only.
+  policy["bindings"][0]["name"] += "x" * (7888 - len(cu.canonical_bytes(policy)))
+  assert len(cu.canonical_bytes(policy)) == 7888 and _review_table(target, policy) == table
+  policy["bindings"][0]["name"] += "x"
+  with pytest.raises(PackageError):
+    _review_table(target, policy)
+
+
+@pytest.mark.parametrize(
+  "section,idx,key,bad",
+  [
+    ("chains", 0, "k", 0),
+    ("chains", 0, "n_mask", 2047),
+    ("chains", 0, "slice_k", 33),
+    ("chains", 0, "a_stride", 1 << 32),
+    ("chains", 0, "source", "vrf"),
+    ("events", 2, "after", [3]),
+    ("views", 0, "pc_end", 32),
+    ("views", 0, "offset", (1 << 32) - 2),
+    ("views", 1, "writable", 1),
+    ("operations", 0, "mode", "FP32-TAIL"),
+    ("operations", 1, "mode", "INT8"),
+    ("operations", 1, "pc_end", 68),
+    ("operations", 1, "operand_group", 1),
+    ("outputs", 0, "byte_length", 510),
+    ("outputs", 0, "value", {"op": "chain_acc", "chain": 0, "occurrence": 0}),
+  ],
+)
+def test_preseal_v3_resigning_does_not_authorize_invalid_policy(section, idx, key, bad):
+  target, policy = _r5_inputs(2)
+  policy[section][idx][key] = bad
+  with pytest.raises(PackageError):
+    _review_table(target, policy)
+
+
+def test_r5_zero_pairs_with_shared_move_permissions():
+  target, policy = _r5_inputs(1)
+  policy.update(task_pairs=0, operations=[], chains=[], outputs=[])
+  for key in ("events", "actions", "bindings", "views"):
+    policy[key] = policy[key][:1]
+  assert struct.unpack_from("<9Q", _review_table(target, policy))[3:] == (0, 1, 1, 0, 1, 0)
+  # A dynamic envelope overlapping only two unaligned bytes contains no BF16 lane.
+  policy["actions"][0]["carrier"] = "dynamic_range"
+  policy["views"][0].update(offset=1, byte_length=2)
+  with pytest.raises(PackageError, match="CU_PERMISSION"):
+    _review_table(target, policy)
+
+
+def test_r5_shared_input_needs_unambiguous_consumers():
+  target, policy = _r5_inputs(3)
+  policy["task_pairs"] = policy["actions"][2]["instances"] = 2
+  policy["actions"].append(dict(policy["actions"][3], logical_slot=1, event=5))
+  policy["events"].append({"after": [2]})
+  policy["chains"].append(dict(policy["chains"][0]))
+  policy["operations"] += [dict(op, chain=1) for op in policy["operations"]]
+  with pytest.raises(PackageError, match="CU_AMBIGUOUS_PRELOAD"):
+    _review_table(target, policy)
+  policy["chains"][1].update(load_a_begin=20, load_a_end=24, load_b_begin=24, load_b_end=28)
+  assert struct.unpack_from("<9Q", _review_table(target, policy))[3:] == (2, 3, 6, 6, 3, 2)
+  # Interleaved rows can share load PCs because their *active* bytes never intersect.
+  for i, chain in enumerate(policy["chains"]):
+    chain.update(
+      k=128,
+      a_offset=i * 32,
+      b_offset=i * 32,
+      a_stride=64,
+      b_stride=64,
+      load_a_begin=32,
+      load_a_end=36,
+      load_b_begin=36,
+      load_b_end=40,
+    )
+  assert struct.unpack_from("<19Q", _review_table(target, policy)[-152:])[11:15] == (32, 32, 64, 64)
+  policy["chains"][1]["a_offset"] = 30
+  with pytest.raises(PackageError, match="CU_AMBIGUOUS_PRELOAD"):
+    _review_table(target, policy)
+
+
+def test_r5_n1_cannot_disambiguate_parents_by_selector():
+  target, policy = _r5_inputs(1)
+  policy["operations"].append(dict(policy["operations"][1], pc_end=52))
+  with pytest.raises(PackageError, match="CU_N1_AMBIGUOUS_PARENT"):
+    _review_table(target, policy)
+
+
+@requires_lib
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_r5_native_atomic_pair(n, tmp_path):
+  # Use the known-vector identity as a setup fixture, not a claim about the instruction stream.
+  target, policy = _r5_inputs(n)
+  _, tail = _r5_inputs(n, tail=True)
+  commits, uploads, setups = [], [], []
+  for i, body in enumerate((policy, tail)):
+    base = 4096 * i
+    identity = replace(
+      vector_identity(), program_id=i + 1, slot_address=base, text_base=base, text_bytes=64, entry_pc=base
+    )
+    setups.append(
+      cn_abi.TrustedProgramSetup(
+        identity.program_id,
+        identity.program_version,
+        identity.package_hash,
+        identity.program_epoch,
+        base,
+        base,
+        64,
+        identity.text_sha256,
+        base,
+      )
+    )
+    raw = cu.canonical_bytes(body)
+    table = _review_table(target, body)
+    progress = hashlib.sha256(b"preseal-vector" + raw).digest()
+    c = cu.R5Commit(
+      identity,
+      target["name"],
+      cu.canonical_bytes(target["capabilities"]),
+      raw,
+      target,
+      cu.sha256_hex(raw),
+      progress,
+      hashlib.sha256(table).digest(),
+    )
+    env = cu.CuSetupEnvelope(identity, body=raw, target_caps_sha256=c.target_caps_sha256)
+    commits.append(c)
+    uploads.append(cu.R5Upload(env, table, progress))
+  assert struct.unpack("<19Q", uploads[1].table[-152:]) == (0, 0, 1, 12, 11, 5, 4095, 2047, *([0] * 11))
+  lib = Path(cu_library)
+  meta = lib.parent / "build_meta.json"
+  receipt = cu.sha256_hex(meta.read_bytes())
+  with pytest.raises(cu.CnCuError, match="R5_RECEIPT_DIGEST"):
+    cu.verify_r5_receipt(lib, target, receipt_sha256="0" * 64)
+  foreign = tmp_path / "other.so"
+  foreign.write_bytes(b"not the built transport library")
+  (tmp_path / "build_meta.json").write_bytes(meta.read_bytes())
+  with pytest.raises(cu.CnCuError, match="R5_LIBRARY_DIGEST"):
+    cu.verify_r5_receipt(foreign, target, receipt_sha256=receipt)
+  cu.verify_r5_receipt(lib, target, receipt_sha256=receipt)
+  session = cn_abi.load(lib)
+  try:
+    cfg = cn_abi.CnBeginCfg(abi_version=2, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1)
+    session.begin(cfg, setups)
+    stage = cu.R5Staging(session, target, receipt_sha256=receipt)
+    with pytest.raises(cu.CnCuError, match="R5_BIND_REJECTED"):
+      stage.bind(commits[::-1])
+    assert stage.transport.status().commitments_bound == 0
+    stage.bind(commits)
+    a, b = uploads
+    stale = replace(b.envelope.identity, program_epoch=b.envelope.identity.program_epoch ^ (1 << 40))
+    before = stage.transport.status_facts(stage.transport.status())
+    for bad in (
+      [b, a],
+      [a, replace(b, envelope=replace(b.envelope, identity=stale))],
+      [a, replace(b, table=b.table[:-1])],
+      [a, replace(b, table=b.table + bytes(8))],
+      [a, replace(b, table_version=2)],
+      [a, replace(b, progress_sha256=a.progress_sha256)],
+      [a, replace(b, table=a.table)],
+      [a, replace(b, envelope=replace(b.envelope, body=a.envelope.body))],
+      [a, replace(b, envelope=replace(b.envelope, expected_library_identity=bytes(64)))],
+    ):
+      with pytest.raises(cu.CnCuError, match="R5_ATTACH_REJECTED"):
+        stage.attach(bad)
+      current = stage.transport.status_facts(stage.transport.status())
+      for key in before.keys() - {"last_reject_reason", "reject_count", "attach_calls"}:
+        assert current[key] == before[key]
+      for slot in range(2):
+        with pytest.raises(cu.CnCuError, match="R5_NOT_STAGED"):
+          stage.read_table(slot)
+    with pytest.raises(cu.CnCuError, match="CU_ATTACH_STATE"):
+      stage.transport.attach([a.envelope, b.envelope])
+    stage.attach(uploads)
+    facts = stage.transport.status()
+    assert facts.envelope_committed == 2 and facts.envelope_active == facts.execute_grant_supported == 0
+    with pytest.raises(cu.CnCuError, match="R5_ATTACH_REJECTED"):
+      stage.attach([a, replace(b, table=b.table[:-8])])
+    assert [stage.read_table(i) for i in range(2)] == [a.table, b.table]
+    assert session.status().retire_records == session.status().tick_count == 0
+  finally:
+    session.destroy()

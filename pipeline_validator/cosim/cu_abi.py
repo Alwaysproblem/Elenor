@@ -573,9 +573,8 @@ class CuTransport:
       raise CnCuError("CU_ARM_REFUSED", f"rc={rc}")
 
   # -- (E1) trusted commitment bind ------------------------------------------
-  def bind_commits(self, commits: list[CuTrustedCommit]) -> None:
-    if self._s._sim is None:
-      raise CnCuError("NOT_BEGUN", "bind requires a begun session")
+  @staticmethod
+  def _commit_rows(commits: list[CuTrustedCommit]) -> tuple[Any, list[Any]]:
     if not commits or len(commits) > CN_CU_MAX_COMMITMENTS:
       raise CnCuError("COMMIT_TABLE_SIZE", f"1..{CN_CU_MAX_COMMITMENTS}")
     array = (CnCuTrustedCommitC * len(commits))()
@@ -601,6 +600,12 @@ class CuTransport:
       e.policy_bytes = len(c.policy)
       e.reserved2 = 0
       e.policy_sha256 = (ctypes.c_uint8 * 32).from_buffer_copy(c.policy_sha256)
+    return array, keep
+
+  def bind_commits(self, commits: list[CuTrustedCommit]) -> None:
+    if self._s._sim is None:
+      raise CnCuError("NOT_BEGUN", "bind requires a begun session")
+    array, _keep = self._commit_rows(commits)
     rc = int(
       self._bind(self._s._sim, CN_CU_ABI_VERSION, ctypes.sizeof(CnCuTrustedCommitC), array, len(commits))
     )
@@ -614,9 +619,8 @@ class CuTransport:
     raise CnCuError("CU_BIND_REJECTED", reason or f"rc={rc}")
 
   # -- (E2) envelope attach ---------------------------------------------------
-  def attach(self, envelopes: list[CuSetupEnvelope]) -> None:
-    if self._s._sim is None:
-      raise CnCuError("NOT_BEGUN", "attach requires a begun session")
+  @staticmethod
+  def _envelope_rows(envelopes: list[CuSetupEnvelope]) -> tuple[Any, list[Any]]:
     if not envelopes or len(envelopes) > CN_CU_MAX_ENVELOPES:
       raise CnCuError("ENVELOPE_TABLE_SIZE", f"1..{CN_CU_MAX_ENVELOPES}")
     packed = [e.pack() for e in envelopes]
@@ -627,6 +631,12 @@ class CuTransport:
       array[i].reserved0 = 0
       array[i].bytes = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
       array[i].byte_len = len(packed[i])
+    return array, buffers
+
+  def attach(self, envelopes: list[CuSetupEnvelope]) -> None:
+    if self._s._sim is None:
+      raise CnCuError("NOT_BEGUN")
+    array, _buffers = self._envelope_rows(envelopes)
     rc = int(
       self._attach(self._s._sim, CN_CU_ABI_VERSION, ctypes.sizeof(CnCuEnvelopeC), array, len(envelopes))
     )
@@ -717,3 +727,229 @@ class CuTransport:
         for c in st.commitments[: int(st.commitments_bound)]
       ],
     }
+
+
+@dataclass(frozen=True)
+class R5Commit(CuTrustedCommit):
+  """Trusted metadata for preseal review. The ELF progress digest is a prior pin, not a proof."""
+
+  progress_sha256: bytes
+  expected_table_sha256: bytes
+  stack_low: int = 0
+  stack_top: int = 0
+  table: bytes = field(init=False)
+
+  def _validate_policy(self, policy: dict[str, Any]) -> None:
+    from .cu_exec_projection import project_r5_table
+
+    for digest in (self.progress_sha256, self.expected_table_sha256):
+      if type(digest) is not bytes or len(digest) != 32:
+        raise CnCuError("R5_DIGEST")
+    table = project_r5_table(
+      policy,
+      target=self.target,
+      text_bytes=self.identity.text_bytes,
+      expected_sha256=self.expected_policy_sha256,
+      stack_low=self.stack_low,
+      stack_top=self.stack_top,
+    )
+    if hashlib.sha256(table).digest() != self.expected_table_sha256:
+      raise CnCuError("R5_TABLE_DIGEST")
+    object.__setattr__(self, "table", table)
+
+
+@dataclass(frozen=True)
+class R5Upload:
+  envelope: CuSetupEnvelope
+  table: bytes
+  progress_sha256: bytes
+  table_version: int = 3
+
+
+class _R5Pin(ctypes.Structure):
+  _fields_ = [
+    ("setup", CnProgramSetup),
+    ("table_sha256", ctypes.c_uint8 * 32),
+    ("progress_sha256", ctypes.c_uint8 * 32),
+    ("table_bytes", ctypes.c_uint32),
+    ("table_version", ctypes.c_uint32),
+  ]
+
+
+class _R5Upload(ctypes.Structure):
+  _fields_ = [
+    ("envelope", CnCuEnvelopeC),
+    ("table", ctypes.POINTER(ctypes.c_uint8)),
+    ("progress_sha256", ctypes.c_uint8 * 32),
+    ("table_bytes", ctypes.c_uint32),
+    ("table_version", ctypes.c_uint32),
+  ]
+
+
+def verify_r5_receipt(library: Path, target: dict[str, Any], *, receipt_sha256: str) -> bytes:
+  """Authenticate the transport provider and the requested *metadata* target separately."""
+  from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
+
+  from ..package.binding_ir import PackageError, canonical, parse_strict
+
+  root = library.parent
+  try:
+    raw = (root / "build_meta.json").read_bytes()
+    if sha256_hex(raw) != receipt_sha256:
+      raise CnCuError("R5_RECEIPT_DIGEST")
+    meta = parse_strict(raw.decode())
+    if (
+      not isinstance(meta, dict)
+      or meta.get("schema") != "cn_cosim_build/v1"
+      or meta.get("target") != "cs1_c2"
+      or meta.get("cu_transport") is not True
+      or meta.get("cu_exec_n1") is not False
+      or meta.get("vme_native") is not False
+      or meta.get("bazel_target") != "//sim/cabi:libcn_cosim_cu_c2.so"
+      or meta.get("context_count") != 2
+      or "mutation" in meta
+    ):
+      raise CnCuError("R5_PROVIDER")
+    with library.open("rb") as stream:
+      if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get("library_sha256"):
+        raise CnCuError("R5_LIBRARY_DIGEST")
+    manifest = (root / "work/materialize_manifest.json").read_bytes()
+    if sha256_hex(manifest) != meta.get("materialize_manifest_sha256") or source_receipt(
+      REPO, parse_strict(manifest.decode())
+    ) != meta.get("cu_source_sha256"):
+      raise CnCuError("R5_MATERIALIZATION")
+    policy = H / "protocol/cu_program_policy_v3.yaml"
+    projection = H / "protocol/cu_exec_v3.json"
+    contracts = {p.relative_to(REPO).as_posix(): sha256_hex(p.read_bytes()) for p in (policy, projection)}
+    joint = hashlib.sha256(canonical(contracts)).digest()
+    if joint.hex() != "dcba5938ff5a0f05cd9a0cda09dc98b4c4844323c1d45a4b669294c0591dce64":
+      raise CnCuError("R5_CONTRACT")
+    spec = parse_strict(projection.read_text())
+    name = target.get("name") if isinstance(target, dict) else None
+    if not isinstance(name, str) or name not in spec["targets"]["supported"]:
+      raise CnCuError("R5_TARGET")
+    import yaml
+
+    expected = spec["targets"]["supported"][name]
+    predecessor = (H / "protocol/CU_PROTOCOL_FREEZE.v4.json").read_bytes()
+    if sha256_hex(predecessor) != spec["predecessor"]["t002_r4_seal_sha256"]:
+      raise CnCuError("R5_PREDECESSOR")
+    config = (REPO / expected["config"]).read_bytes()
+    if (
+      sha256_hex(config) != json.loads(predecessor)["candidate"]["members"][expected["config"]]
+      or canonical(target) != canonical(yaml.safe_load(config))
+      or sha256_hex(canonical(target["capabilities"])) != expected["capabilities_sha256"]
+    ):
+      raise CnCuError("R5_TARGET")
+    pins = bytes.fromhex(expected["capabilities_sha256"]) + joint + hashlib.sha256(predecessor).digest()
+    facts = meta["provider_readback"]
+    if (
+      facts["schema"] != "cn_provider_readback/v1"
+      or facts["dlopen"] != "ok"
+      or facts["symbols"]["bp_abi_info"]["session_abi"] != 2
+      or facts["symbols"]["bp_cu_caps"]["cu_transport_abi"] != 1
+      or facts["r5_staging"][name] != pins.hex()
+    ):
+      raise CnCuError("R5_RECEIPT_CAPS")
+    return pins
+  except (OSError, KeyError, TypeError, ValueError, PackageError) as exc:
+    raise CnCuError("R5_RECEIPT_INVALID", str(exc)) from exc
+
+
+class R5Staging:
+  """One ordered A/B metadata transaction on the real, launch-disabled C2 provider."""
+
+  def __init__(self, session: CnAbi, target: dict[str, Any], *, receipt_sha256: str) -> None:
+    pins = verify_r5_receipt(session.path, target, receipt_sha256=receipt_sha256)
+    self.transport = CuTransport(session)
+    self.transport.negotiate()
+    self._session = session
+    self._target = pins[:32]
+    self._instances = target["capabilities"]["physical_instance_count"]
+    u32, handle = ctypes.c_uint32, ctypes.c_void_p
+    try:
+      query = session._lib.bp_cu_r5_caps
+      self._bind = session._lib.bp_cu_r5_bind
+      self._attach = session._lib.bp_cu_r5_attach
+      self._read = session._lib.bp_cu_r5_read
+    except AttributeError as exc:
+      raise CnCuError("R5_UNAVAILABLE") from exc
+    query.argtypes = [u32, u32, handle, u32]
+    self._bind.argtypes = [
+      handle,
+      u32,
+      u32,
+      ctypes.POINTER(CnCuTrustedCommitC),
+      u32,
+      ctypes.POINTER(_R5Pin),
+      u32,
+      u32,
+    ]
+    self._attach.argtypes = [handle, u32, ctypes.POINTER(_R5Upload), u32, u32]
+    self._read.argtypes = [handle, u32, u32, handle, u32]
+    actual = (ctypes.c_uint8 * len(pins))()
+    if query(3, self._instances, actual, len(pins)) or bytes(actual) != pins:
+      raise CnCuError("R5_LIVE_CAPS")
+    self.transport.set_transport_only()
+    self._sizes: tuple[int, ...] = ()
+
+  def bind(self, commits: list[R5Commit]) -> None:
+    from .cu_exec_abi import exec_counted_setup
+
+    if len(commits) != 2:
+      raise CnCuError("R5_SLOT_COUNT")
+    pins = (_R5Pin * 2)()
+    for pin, commit in zip(pins, commits, strict=True):
+      if type(commit) is not R5Commit or commit.target_caps_sha256 != self._target:
+        raise CnCuError("R5_TARGET")
+      pin.setup = exec_counted_setup(commit.identity)
+      pin.table_sha256[:] = commit.expected_table_sha256
+      pin.progress_sha256[:] = commit.progress_sha256
+      pin.table_bytes = len(commit.table)
+      pin.table_version = 3
+    rows, _keep = self.transport._commit_rows(list(commits))
+    rc = self._bind(
+      self._session._sim,
+      3,
+      self._instances,
+      rows,
+      ctypes.sizeof(CnCuTrustedCommitC),
+      pins,
+      ctypes.sizeof(_R5Pin),
+      2,
+    )
+    if rc:
+      raise CnCuError("R5_BIND_REJECTED", f"rc={rc}")
+    self._sizes = tuple(len(c.table) for c in commits)
+
+  def attach(self, uploads: list[R5Upload]) -> None:
+    if len(uploads) != 2:
+      raise CnCuError("R5_SLOT_COUNT")
+    envelopes, _keep = self.transport._envelope_rows([u.envelope for u in uploads])
+    rows = (_R5Upload * 2)()
+    for row, envelope, upload in zip(rows, envelopes, uploads, strict=True):
+      if (
+        type(upload.table_version) is not int
+        or not 0 <= upload.table_version < 1 << 32
+        or type(upload.progress_sha256) is not bytes
+        or len(upload.progress_sha256) != 32
+        or type(upload.table) is not bytes
+        or len(upload.table) > 9528
+      ):
+        raise CnCuError("R5_UPLOAD")
+      row.envelope = envelope
+      row.table = (ctypes.c_uint8 * len(upload.table)).from_buffer_copy(upload.table)
+      row.progress_sha256[:] = upload.progress_sha256
+      row.table_bytes = len(upload.table)
+      row.table_version = upload.table_version
+    rc = self._attach(self._session._sim, 3, rows, ctypes.sizeof(_R5Upload), 2)
+    if rc:
+      raise CnCuError("R5_ATTACH_REJECTED", f"rc={rc}")
+
+  def read_table(self, slot: int) -> bytes:
+    if type(slot) is not int or not 0 <= slot < len(self._sizes):
+      raise CnCuError("R5_SLOT")
+    buf = (ctypes.c_uint8 * self._sizes[slot])()
+    if self._read(self._session._sim, 3, slot, buf, len(buf)):
+      raise CnCuError("R5_NOT_STAGED")
+    return bytes(buf)

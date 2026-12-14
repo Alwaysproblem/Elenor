@@ -242,6 +242,24 @@ cc_binary(
     deps = [":cn_abi_vme_c2"],
 )
 
+# R5 review metadata belongs only to the staging provider, never to a v1/v2 execution library.
+genrule(
+    name = "cn_r5_stage_gen",
+    srcs = ["cu_exec_v3.json", "cu_program_policy_v3.yaml"],
+    outs = ["cn_r5_stage.h"],
+    cmd = "python3 $(location cn_cu_table_gen.py) --r5-stage-header " +
+          "$(location cu_exec_v3.json) $(location cu_program_policy_v3.yaml) $@",
+    tools = ["cn_cu_table_gen.py"],
+)
+
+cc_library(
+    name = "cu_r5_stage_check",
+    srcs = ["cu_exec_bind_check.c"],
+    hdrs = ["cu_exec_bind_check.h", "cn_abi.h", "cn_cu.h", ":cn_messages_copy", ":cn_r5_stage_gen"],
+    includes = ["."],
+    copts = ["-Wall", "-Wextra", "-fPIC", "-DCN_CU_R5_STAGE"],
+)
+
 # ---- CN_CU_NATIVE: CU capability/setup negotiation transport (T002) --------
 # Same frozen cs1_c2 target and v2 ABI as vme_c2, plus the separately
 # negotiated bp_cu_* extension. The receiver stages versioned PROGRAM setup
@@ -266,6 +284,7 @@ cc_library(
         "-DCN_TILE_SCALAR_TOP",
         "-DCN_VME_NATIVE",
         "-DCN_CU_NATIVE",
+        "-DCN_CU_R5_STAGE",
         "-DCN_CU_CONTEXT_COUNT=2u",
         "-DCN_CU_VME_INSTANCES=1u",
         "-DCN_CU_PROG_SLOTS=2u",
@@ -274,6 +293,7 @@ cc_library(
     includes = ["."],
     alwayslink = True,
     deps = [
+        ":cu_r5_stage_check",
         "//nexus:coral_tile_scalar_top_vme_c2",
         "@verilator//:libverilator",
     ],

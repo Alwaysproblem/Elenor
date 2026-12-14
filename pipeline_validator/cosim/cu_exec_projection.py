@@ -9,7 +9,13 @@ from typing import Any
 
 from ..package import LoadedPackage, PackageError, package_hash
 from ..package.binding_ir import mode_tables
-from ..package.cu_policy_contract import OPERATION_SCHEMA, QUAD_TARGET, SCHEMA
+from ..package.cu_policy_contract import (
+  OPERATION_SCHEMA,
+  QUAD_TARGET,
+  R5_SCHEMA,
+  SCHEMA,
+  validate_r5_policy,
+)
 from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.loader import check_target
 from .cu_abi import CuSetupIdentity
@@ -21,6 +27,11 @@ HEADER_V2 = struct.Struct("<7Q")
 BINDING = struct.Struct("<3Q")
 ACTION = struct.Struct("<14Q")
 OPERATION = struct.Struct("<9Q")
+HEADER_V3 = struct.Struct("<9Q")
+OPERATION_V3 = struct.Struct("<8Q")
+VIEW_V3 = struct.Struct("<6Q")
+CHAIN_V3 = struct.Struct("<19Q")
+_R5_ZERO_PRELOAD = (0,) * 11
 _MULTI_TARGETS = ("cu_c2_n2", "cu_c2_n3", QUAD_TARGET)
 
 
@@ -122,31 +133,8 @@ def project_exec(
   else:
     header.pack_into(blob, 0, *fields)
   pos = header.size
-  for row in bindings:
-    BINDING.pack_into(blob, pos, "r" in row["access"], "w" in row["access"], row["byte_length"])
-    pos += BINDING.size
-  for row in actions:
-    event = row["event"]
-    mask = sum(1 << idx for idx in policy["events"][event]["after"])
-    ACTION.pack_into(
-      blob,
-      pos,
-      row.get("direction") == "l2_to_frame",
-      row.get("direction") == "frame_to_l2",
-      row["kind"] == "phase",
-      row["kind"] == "chain",
-      row.get("carrier") == "dynamic_range",
-      row.get("binding", 0),
-      row.get("l2_offset", 0),
-      row.get("frame_offset", 0),
-      row.get("byte_length", 0),
-      row.get("instances", 0),
-      row.get("logical_slot", 0),
-      row.get("bank", 0),
-      event,
-      mask,
-    )
-    pos += ACTION.size
+  pos = _pack_bindings(blob, pos, bindings)
+  pos = _pack_actions(blob, pos, actions, policy["events"])
   if multi:
     modes = {r["name"]: r for r in mode_tables()["reference"]["modes"] if r["enabled"]}
     for row in operations:
@@ -166,3 +154,161 @@ def project_exec(
       )
       pos += OPERATION.size
   return CuExecProjection(identity, bytes.fromhex(policy["target_sha256"]), bytes(blob), 2 if multi else 1)
+
+
+def _pack_bindings(blob: bytearray, pos: int, bindings: list[dict[str, Any]]) -> int:
+  for row in bindings:
+    BINDING.pack_into(blob, pos, "r" in row["access"], "w" in row["access"], row["byte_length"])
+    pos += BINDING.size
+  return pos
+
+
+def _pack_actions(
+  blob: bytearray, pos: int, actions: list[dict[str, Any]], events: list[dict[str, Any]]
+) -> int:
+  for row in actions:
+    event = row["event"]
+    mask = sum(1 << idx for idx in events[event]["after"])
+    ACTION.pack_into(
+      blob,
+      pos,
+      row.get("direction") == "l2_to_frame",
+      row.get("direction") == "frame_to_l2",
+      row["kind"] == "phase",
+      row["kind"] == "chain",
+      row.get("carrier") == "dynamic_range",
+      row.get("binding", 0),
+      row.get("l2_offset", 0),
+      row.get("frame_offset", 0),
+      row.get("byte_length", 0),
+      row.get("instances", 0),
+      row.get("logical_slot", 0),
+      row.get("bank", 0),
+      event,
+      mask,
+    )
+    pos += ACTION.size
+  return pos
+
+
+def project_r5_table(
+  policy: dict[str, Any],
+  *,
+  target: dict[str, Any],
+  expected_sha256: str,
+  text_bytes: int,
+  stack_low: int = 0,
+  stack_top: int = 0,
+) -> bytes:
+  """Project a validated T002 R5 (cn_cu_setup_policy/v3) policy into cn_cu_exec/v3 bytes.
+
+  Explicitly selects v3 with no version inference or legacy fallback. Outputs stay
+  Loader-only and are never projected into the execution table.
+  """
+  if not isinstance(policy, dict) or policy.get("schema") != R5_SCHEMA:
+    raise PackageError("CU_EXEC_POLICY_VERSION", "$.schema", f"expected {R5_SCHEMA}")
+  validate_r5_policy(
+    policy,
+    target=target,
+    expected_sha256=expected_sha256,
+    text_bytes=text_bytes,
+    stack_low=stack_low,
+    stack_top=stack_top,
+  )
+  bindings = policy["bindings"]
+  actions = policy["actions"]
+  operations = policy["operations"]
+  views = policy["views"]
+  chains = policy["chains"]
+  size = (
+    HEADER_V3.size
+    + len(bindings) * BINDING.size
+    + len(actions) * ACTION.size
+    + len(operations) * OPERATION_V3.size
+    + len(views) * VIEW_V3.size
+    + len(chains) * CHAIN_V3.size
+  )
+  blob = bytearray(size)
+  HEADER_V3.pack_into(
+    blob,
+    0,
+    policy["frame_bytes"],
+    stack_low,
+    stack_top,
+    policy["task_pairs"],
+    len(bindings),
+    len(actions),
+    len(operations),
+    len(views),
+    len(chains),
+  )
+  pos = HEADER_V3.size
+  pos = _pack_bindings(blob, pos, bindings)
+  pos = _pack_actions(blob, pos, actions, policy["events"])
+  if operations:
+    tables = mode_tables()
+    modes_by_family = {
+      fam: {r["name"]: r for r in tables[fam]["modes"] if r["enabled"] is True}
+      for fam in {c["family"] for c in chains}
+    }
+    for row in operations:
+      mode = modes_by_family[chains[row["chain"]]["family"]][row["mode"]]
+      OPERATION_V3.pack_into(
+        blob,
+        pos,
+        row["chain"],
+        row["step"] == "seed",
+        row["step"] == "mac",
+        row["step"] == "drain",
+        row["pc_begin"],
+        row["pc_end"],
+        mode["mtype"],
+        mode["vtype"],
+      )
+      pos += OPERATION_V3.size
+  for row in views:
+    VIEW_V3.pack_into(
+      blob,
+      pos,
+      row["offset"],
+      row["byte_length"],
+      row["pc_begin"],
+      row["pc_end"],
+      row["readable"],
+      row["writable"],
+    )
+    pos += VIEW_V3.size
+  for row in chains:
+    preload = row["source"] == "preload"
+    tail = (
+      (
+        row["slice_k"],
+        row["a_view"],
+        row["b_view"],
+        row["a_offset"],
+        row["b_offset"],
+        row["a_stride"],
+        row["b_stride"],
+        row["load_a_begin"],
+        row["load_a_end"],
+        row["load_b_begin"],
+        row["load_b_end"],
+      )
+      if preload
+      else _R5_ZERO_PRELOAD
+    )
+    CHAIN_V3.pack_into(
+      blob,
+      pos,
+      row["phase"],
+      preload,
+      row["family"] == "c048_tm12",
+      row["m"],
+      row["n"],
+      row["k"],
+      row["m_mask"],
+      row["n_mask"],
+      *tail,
+    )
+    pos += CHAIN_V3.size
+  return bytes(blob)

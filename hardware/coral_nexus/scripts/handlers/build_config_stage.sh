@@ -393,7 +393,7 @@ bash "$H/scripts/lib/materialize.sh" \
   echo "error: build: materialize failed; see $out/materialize.log" >&2; exit 1; }
 MANIFEST_SHA="$(sha256sum "$WORK/materialize_manifest.json" | awk '{print $1}')"
 EXEC_SOURCE_SHA=""
-if [ "$CU_EXEC_N" -gt 1 ]; then
+if [ "$CU_EXEC_N" -gt 1 ] || [ "$CU_TRANSPORT" = "1" ]; then
   EXEC_SOURCE_SHA="$(python3 - "$ROOT" "$WORK/materialize_manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -545,6 +545,16 @@ facts = {
     },
     "scope": "real facts of this build only; exported != capable; no CU requirement or N is claimed",
 }
+if os.environ.get("CN_EXPECT_CU_TRANSPORT") == "1":
+    query = lib.bp_cu_r5_caps
+    query.argtypes = [_ct.c_uint32, _ct.c_uint32, _ct.c_void_p, _ct.c_uint32]
+    pins = {}
+    for n in range(1, 5):
+        row = (_ct.c_uint8 * 96)()
+        if query(3, n, row, len(row)) != 0:
+            raise SystemExit("provider readback: R5 staging metadata unavailable")
+        pins[f"cu_c2_n{n}"] = bytes(row).hex()
+    facts["r5_staging"] = pins
 with open("/out/provider_readback.json", "w") as fh:
     fh.write(_json.dumps(facts, indent=2, sort_keys=True) + "\n")
 print("provider readback: " + _json.dumps(facts["symbols"], sort_keys=True))
@@ -598,6 +608,7 @@ meta = {
 }
 if int(sys.argv[13]) > 1:
     meta[f"cu_exec_n{sys.argv[13]}"] = True
+if int(sys.argv[13]) > 1 or meta["cu_transport"]:
     meta["cu_source_sha256"] = sys.argv[14]
 if sys.argv[9]:
     meta["mutation"] = {"name": sys.argv[9], "sha256": sys.argv[10]}

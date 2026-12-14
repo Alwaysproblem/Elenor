@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import struct
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,10 @@ from pipeline_validator.cosim.cu_abi import (
   CuSetupIdentity,
   CuTransport,
   CuTrustedCommit,
+  R5Commit,
+  R5Staging,
+  R5Upload,
+  verify_r5_receipt,
 )
 from pipeline_validator.cosim.program_prepare import load_program_release, prepare_program_release
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend
@@ -61,7 +66,80 @@ def operation_policy(base: dict, target: dict, text_bytes: int) -> dict[str, Any
   }
 
 
-def replay(package: Path, library: Path, target_path: Path, *, operations: bool = False) -> dict[str, Any]:
+def _r5_commit(base: dict[str, Any], target: dict[str, Any], ident: CuSetupIdentity) -> R5Commit:
+  """A review vector over real linked placements, not a progress proof for a v3 ELF."""
+  from pipeline_validator.package.binding_ir import mode_tables
+
+  policy = operation_policy(base, target, ident.text_bytes)
+  pairs = policy["task_pairs"]
+  policy.update(
+    schema="cn_cu_setup_policy/v3",
+    entry_class="cu_frame",
+    views=[
+      {
+        "offset": 0,
+        "byte_length": 64,
+        "pc_begin": 0,
+        "pc_end": ident.text_bytes,
+        "readable": True,
+        "writable": True,
+      }
+    ],
+    outputs=[],
+    chains=[
+      {
+        "phase": 0,
+        "source": "vrf",
+        "family": "reference",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "m_mask": 65535,
+        "n_mask": 65535,
+      }
+      for _ in range(pairs)
+    ],
+  )
+  # Compute independent expected little-endian rows for this fixed family of review vectors.
+  words = [64, 0, 0, pairs, 1, 2 + pairs, 3 * pairs, 1, pairs, 1, 0, 64]
+  offset = base["actions"][0]["l2_offset"]
+  words.extend([1, 0, 0, 0, 0, 0, offset, 0, 32, 0, 0, 0, 0, 0])
+  words.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, pairs, 0, 0, 1, 1])
+  for i in range(pairs):
+    words.extend([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, i, 0, i + 2, 2])
+  modes = {m["name"]: m for m in mode_tables()["reference"]["modes"] if m["enabled"]}
+  for i, op in enumerate(policy["operations"]):
+    del op["operand_group"]
+    op.update(pc_begin=8 * i + 4, pc_end=8 * i + 8)
+    mode = modes[op["mode"]]
+    words.extend(
+      [i // 3, i % 3 == 0, i % 3 == 1, i % 3 == 2, 8 * i + 4, 8 * i + 8, mode["mtype"], mode["vtype"]]
+    )
+  words.extend([0, 64, 0, ident.text_bytes, 1, 1])
+  for _ in range(pairs):
+    words.extend([0, 0, 0, 16, 16, 32, 65535, 65535, *([0] * 11)])
+  table = struct.pack(f"<{len(words)}Q", *words)
+  raw = canonical(policy)
+  return R5Commit(
+    ident,
+    target["name"],
+    canonical(target["capabilities"]),
+    raw,
+    target,
+    hashlib.sha256(raw).hexdigest(),
+    hashlib.sha256(b"review-only:" + ident.text_sha256 + raw).digest(),
+    hashlib.sha256(table).digest(),
+  )
+
+
+def replay(
+  package: Path,
+  library: Path,
+  target_path: Path,
+  *,
+  operations: bool = False,
+  r5_receipt_sha256: str | None = None,
+) -> dict[str, Any]:
   release = load_program_release(package / "release.yaml", package, config_path=H / "configs/cs1_c2.yaml")
   prepared = prepare_program_release(release)
   service = prepared.service
@@ -69,6 +147,10 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
   target = yaml.safe_load(target_path.read_bytes())
   if target_path.stem != target["name"]:
     raise ValueError("target filename and independent configuration identity disagree")
+  if r5_receipt_sha256 is not None:
+    if operations:
+      raise ValueError("cannot mix R3 and R5 staging")
+    verify_r5_receipt(library, target, receipt_sha256=r5_receipt_sha256)
   caps = canonical(target["capabilities"])
   port = RtlTileBackend(0, library=library, setups=list(setups.values()), is_unit_stub=False)
   boundaries = []
@@ -76,9 +158,17 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
   acks: dict[str, int] = {}
   invalidated: set[str] = set()
   try:
-    transport = CuTransport(port.abi)
-    transport.negotiate()
-    commits, envelopes = [], []
+    stage = (
+      R5Staging(port.abi, target, receipt_sha256=r5_receipt_sha256)
+      if r5_receipt_sha256 is not None
+      else None
+    )
+    transport = stage.transport if stage else CuTransport(port.abi)
+    if stage is None:
+      transport.negotiate()
+    commits: list[CuTrustedCommit] = []
+    r5_commits: list[R5Commit] = []
+    envelopes: list[CuSetupEnvelope] = []
     for index, (slot, setup) in enumerate(setups.items()):
       image = prepared.images[slot]
       if hashlib.sha256(image.text).digest() != setup.text_sha256:
@@ -106,6 +196,14 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
         ],
       }
       identity = CuSetupIdentity.from_trusted_setup(setup.to_c())
+      if stage is not None:
+        review = _r5_commit(policy_obj, target, identity)
+        r5_commits.append(review)
+        commits.append(review)
+        envelopes.append(
+          CuSetupEnvelope(identity, body=review.policy, target_caps_sha256=review.target_caps_sha256)
+        )
+        continue
       if operations:
         policy_obj = operation_policy(policy_obj, target, identity.text_bytes)
       policy = canonical(policy_obj)
@@ -120,8 +218,11 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
       )
       commits.append(commit)
       envelopes.append(CuSetupEnvelope(identity, body=policy, target_caps_sha256=commit.target_caps_sha256))
-    transport.set_transport_only()
-    transport.bind_commits(commits)
+    if stage is None:
+      transport.set_transport_only()
+      transport.bind_commits(commits)
+    else:
+      stage.bind(r5_commits)
     if operations:
       # A valid A prefix must not land if B has a different owner, slot, epoch or ordered table.
       a, b = envelopes
@@ -155,7 +256,41 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
         "committed_before": before["envelope_committed"],
         "committed_after": after["envelope_committed"],
       }
-    transport.attach(envelopes)
+    r5_result: dict[str, Any] = {}
+    if stage is None:
+      transport.attach(envelopes)
+    else:
+      a5, b5 = [
+        R5Upload(env, c.table, c.progress_sha256) for env, c in zip(envelopes, r5_commits, strict=True)
+      ]
+      rejected = []
+      stale_b = replace(b5.envelope.identity, program_epoch=b5.envelope.identity.program_epoch ^ (1 << 40))
+      for label, invalid in (
+        ("order", [b5, a5]),
+        ("epoch", [a5, replace(b5, envelope=replace(b5.envelope, identity=stale_b))]),
+        ("table", [a5, replace(b5, table=a5.table)]),
+        ("truncated", [a5, replace(b5, table=b5.table[:-1])]),
+        ("mixed", [a5, replace(b5, table_version=2)]),
+        ("progress", [a5, replace(b5, progress_sha256=a5.progress_sha256)]),
+        ("library", [a5, replace(b5, envelope=replace(b5.envelope, expected_library_identity=bytes(64)))]),
+      ):
+        try:
+          stage.attach(invalid)
+        except CnCuError as exc:
+          if exc.code != "R5_ATTACH_REJECTED":
+            raise
+          if transport.status().envelope_committed or port.abi.status().retire_records:
+            raise ValueError(f"partial R5 attach: {label}") from exc
+          rejected.append(label)
+        else:
+          raise ValueError(f"accepted mismatched R5 setup: {label}")
+      stage.attach([a5, b5])
+      r5_result = {
+        "review_vectors_only": True,
+        "receipt_sha256": r5_receipt_sha256,
+        "rejected": rejected,
+        "tables": [c.expected_table_sha256.hex() for c in r5_commits],
+      }
 
     def message(slot_name: str, kind: str, **extra: Any) -> BoundaryMessage:
       s = setups[slot_name]
@@ -212,6 +347,8 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
         zip(st["committed"], st["commitments"], setups, strict=True)
       ):
         commit = commits[i]
+        if stage is not None and stage.read_table(i) != r5_commits[i].table:
+          raise ValueError(f"{name}: R5 table changed for slot {slot_name}")
         identity = commit.identity
         if (
           bound["target_name"] != commit.target_name
@@ -275,7 +412,8 @@ def replay(package: Path, library: Path, target_path: Path, *, operations: bool 
     with library.open("rb") as binary:
       library_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     return {
-      "schema": "cn_cu_residency_replay/v1",
+      "schema": "cn_cu_r5_residency_replay/v1" if stage else "cn_cu_residency_replay/v1",
+      **r5_result,
       "verdict": "PASS",
       "library_sha256": library_sha256,
       "text_sha256": {s: k.text_sha256.hex() for s, k in setups.items()},
@@ -294,8 +432,15 @@ if __name__ == "__main__":
   for key in ("package", "library", "target", "out"):
     parser.add_argument(f"--{key}", type=Path, required=True)
   parser.add_argument("--operations", action="store_true")
+  parser.add_argument("--r5-receipt-sha256")
   args = parser.parse_args()
-  result = replay(args.package, args.library, args.target, operations=args.operations)
+  result = replay(
+    args.package,
+    args.library,
+    args.target,
+    operations=args.operations,
+    r5_receipt_sha256=args.r5_receipt_sha256,
+  )
   with args.out.open("x") as stream:
     json.dump(result, stream, indent=2)
     stream.write("\n")

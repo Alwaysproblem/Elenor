@@ -291,8 +291,54 @@ def _emit_r5_candidate(name: str, out_dir: Path) -> None:
     target.write_text(text, encoding="utf-8")
 
 
+def _stage_header(projection: Path, policy: Path) -> str:
+  """Materialized transport build: only metadata readback, never physical N-way capability."""
+  raw = projection.read_bytes()
+  table = json.loads(raw)
+  pins = {
+    "hardware/coral_nexus/protocol/cu_exec_v3.json": hashlib.sha256(raw).hexdigest(),
+    "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml": hashlib.sha256(
+      policy.read_bytes()
+    ).hexdigest(),
+  }
+  contract = hashlib.sha256(canonical_bytes(pins)).hexdigest()
+  predecessor = table["predecessor"]["t002_r4_seal_sha256"]
+  if table["status"] != "PRESEAL_NO_EXECUTION_AUTHORITY" or table["schema"] != "cn_cu_exec/v3":
+    raise ValueError("R5 staging requires the preseal v3 contract")
+  size = table["table"]["size_derivation"]["max_bytes_per_slot"]
+  lines = [
+    f"#define CN_R5_TABLE_MAX {size}u",
+    "#ifdef __cplusplus",
+    "static const uint8_t kR5Staging[][96] = {",
+  ]
+  for n in range(1, 5):
+    digest = table["targets"]["supported"][f"cu_c2_n{n}"]["capabilities_sha256"]
+    row = bytes.fromhex(digest + contract + predecessor)
+    if len(row) != 96:
+      raise ValueError("invalid R5 staging identity")
+    lines.append("  {" + ", ".join(map(str, row)) + "},")
+  lines += [
+    "};",
+    "#else",
+    "static const struct CnR5Mode { uint64_t tail, mac, mtype, vtype, tk; } kR5Modes[] = {",
+  ]
+  for name, family in table["mode_families"]["families"].items():
+    for role in ("accumulator_transport_modes", "actual_numerical_mac_modes"):
+      for mode in family[role]:
+        if mode["enabled"] is not True:
+          raise ValueError("disabled R5 staging mode")
+        fields = (int(name == "c048_tm12"), int(role.startswith("actual")), mode["mtype"], mode["vtype"])
+        lines.append("  {" + ", ".join(map(str, (*fields, mode["tk"]))) + "},")
+  return "\n".join([*lines, "};", "#endif", ""])
+
+
 def main() -> int:
   args = sys.argv[1:]
+  if args and args[0] == "--r5-stage-header":
+    if len(args) != 4:
+      return 2
+    Path(args[3]).write_text(_stage_header(Path(args[1]), Path(args[2])))
+    return 0
   if args and args[0] == "--r5-candidate":
     if len(args) != 3:
       print(
