@@ -1,0 +1,13 @@
+{
+  "module": "cu_output_release",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "current_i", "width": 1 },
+    { "name": "issue_gen_i", "width": 16 },
+    { "name": "owner_gen_i", "width": 16 },
+    { "name": "phases_i", "width": 2 },
+    { "name": "output_mask_i", "width": 32 },
+    { "name": "consumed_i", "width": 32 }
+  ],
+  "outputs": [{ "name": "publish_o", "width": 1 }]
+}

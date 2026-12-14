@@ -169,3 +169,15 @@ N=3 两 Task 各申请 2 台，首次[旧判据失败](../../../out/coral_nexus/
 **2026-12-15 [功能收据](../../../out/coral_nexus/T027/short-TqsC0B/receipt.json)。** 物化树 `d6d3a1f5…`，`cn sources verify` 230 项和 `cu verify` 通过。注册 W2/W3/CU/W5/W7 分别为 244/178/32/648/668 项，节点去重后 1,761 项通过。W2 首轮 242 项通过，C026 共享 fixture 超时影响 2 项；不调高超时，单独重跑[整个文件](../../../out/coral_nexus/T027/short-TqsC0B/gates/w2-c026-replay/abi.xml) 3 项通过。W3 的 1 项 ABI 跳过在锁定容器补跑通过。隔离 validator 去重后 1,804 项通过（含 29 项锁定容器补跑），1 项 prefill 不适用。改动文件钩子通过，全仓钩子仍有基线失败。
 
 归档 `~/.local/share/coral-nexus/archives/T027/short-TqsC0B.tar.gz`，SHA-256 `30c122f67adfc4a9c85dcddfaaae1283466edfd74a93622c8f8c1635c8b77e28`。空目录解包后执行 `bash out/coral_nexus/T027/short-TqsC0B/archive.sh replay`，断网只读两次重算一致；逐一撤去库、编译控制面、输入、进展证明、服务记录、输出、写使能流或形式收据均返回 2。
+
+### T028：US1 功能复核
+
+**AT-03。** [11 个无注入窗口](../../../out/coral_nexus/T028/us1-JEqlgN/trial-1/verified.json)通过同一 `cn_cu_inputs/v1` 路径，重建的 N1、N3 库及物化清单与 T027 逐字节一致。`pure` 把矩阵结果直接写入 Y；同输入的 `fused` 和 `matched` 分别在独立区域和原地执行 ReLU，最终 512 B 相同且不同于 `pure`。中间 C 不外写。`novel` 与 `affine` 对相同 X 分别算 `2X+2` 和 `2X+1`，两段交付、结果不同。另有六个短尾窗口。核对每次 UCE 提交与 MFE 接受、Frame 写入可见性、外写 payload、远端 ACK、终态和发布顺序，143 个记录变异全部拒绝。
+
+**AT-04。** [停顿与首拍前拒绝](../../../out/coral_nexus/T028/us1-JEqlgN/stall-check.json)单独记录，不与无扰动数据混用。`novel`、`pure`、`fused` 各延迟输入和输出一次：前者分别对 2 段读延迟 21 拍、2 段写延迟 19 拍；后两者各对 16 段读延迟 17 拍、8 段写延迟 23 拍。逐段核对实际握手，输入消费和输出发布按相应停顿后移，提交、结算、退休身份、Y 和分账 flags 不变。三程序各拒绝 16 种 bind 和 11 种 attach 错误；缺可信策略时零 tick、零退休。`run` 不带 oracle，仅离线 `check` 给数值判定。[17 份轨迹和双槽反汇编](../../../out/coral_nexus/T028/us1-JEqlgN/trial-1/derived/)对齐 14,090 条退休记录。
+
+**证明边界。** 入口、选路、模式和 owner 关闭使用各自的固定目标。[发布保护](../../../hardware/coral_nexus/verification/formal/cu/publication/)只投影实际 `cu_tile_issue` 已解码的 `OUTPUT_READY` 分支。对任意 16 位代次与 32 位事件集，须为当前 owner、代次相等、输入已释放且尚未发布，所有要求的成功 WAIT 都已消费。三份 Lean 反例分别见证放行错代、忽略输出掩码和重复发布。[时序台架](../../../hardware/coral_nexus/rtl/top/tb/tb_cu_publication.sv)用真实 issue 与 ledger，外部驱动 MFE 终态和 W6 握手，另检出复用事件时保留旧 WAIT 的变异。不把组合证明外推为 CSR 解码、事件生产或整机时序证明；不签动态子区、预装、D 或 W7 性能。
+
+**2026-12-15 [功能收据](../../../out/coral_nexus/T028/us1-JEqlgN/receipt.json)。** 五个固定目标均经 LeanHardware 冷重放，内核检查无意外公理。11 个重算过摘要的坏包、4 个真实发布路径变异均被拒绝。`cn sources verify` 230 项和 `cu verify` 通过。注册 CU/W5/W7 共 1,360 项通过；隔离 validator 1,815 项通过（含锁定容器补跑 29 项），1 项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。首次停顿复判记录生成后，采样分析增加了 WAIT 后继的实际发射拍；最终收据绑定更新后的脚本及重新采集的六个窗口。
+
+归档 `~/.local/share/coral-nexus/archives/T028/us1-JEqlgN.tar.gz`，SHA-256 `cbb7a5e0fa4a9583762bf8069a9810ae165fad000c157ecb3466d224954e6a0d`。空目录解包后执行 `bash out/coral_nexus/T028/us1-JEqlgN/archive.sh replay`，断网只读两次复算一致；逐一撤去实库、控制面、输入、进展证明、服务记录、输出、停顿侧流、缺策略证据、发布证明或错代反例均返回 2。

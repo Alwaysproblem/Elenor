@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -475,7 +475,7 @@
+       else if(waiting) begin fault_o=wait_before_end || ledger_wait_fault || wait_reject_i || wait_dfail_i;
+         ready_o=wait_taken;rsp_o=wait_park_i ? RSP_PARK : RSP_OK;end
+       else if(signal_phase) begin
+-        if(index>1 || phases[ctx_i][index[0]] || (index[0] && !phases[ctx_i][0]) ||
++        if(index>1 || (index[0] && !phases[ctx_i][0]) ||
+            (((index[0]?output_mask_i:input_mask_i) & ~consumed[ctx_i])!=0)) fault_o=1;
+         else legacy_pass_o=1;
+       end else if(stop) begin

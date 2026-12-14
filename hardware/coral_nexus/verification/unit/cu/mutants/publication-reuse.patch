@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -238,7 +238,7 @@
+       end
+       else begin
+         cancel_seen[c]<=cancelling[c] && outstanding_o[c];
+-        if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=0;end
++        if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=consumed[c][event_id];end
+         if(release_valid[c]) begin pending_park[c]<=0;
+           if(wait_success[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
+         if(wait_taken && wait_park_i && ctx_i==1'(c)) begin pending_park[c]<=1;park_key[c]<=wait_key_o;end

@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -67,7 +67,7 @@
+   logic [C-1:0] cancelling,cancel_seen,phase_failed,transfer_closed,abort_ready;
+   wire [11:0] csr=inst_i[31:20];wire [4:0] index=inst_i[19:15];
+   wire present=exec_i && valid_i && rst_n && !cancelling[ctx_i];
+-  wire live=current_i[ctx_i] && issue_gen_i==owner_i[ctx_i].ctx.ctx_generation[15:0];
++  wire live=current_i[ctx_i];
+   wire iw=inst_i[6:0]==7'h73 && inst_i[11:7]==0 && inst_i[14:12]==3'b101;
+   wire rw=inst_i[6:0]==7'h73 && inst_i[11:7]==0 && inst_i[14:12]==3'b001;
+   wire [3:0] field={csr==CU_CSR_PARAM_TOKEN,csr==CU_CSR_PARAM_LENGTH,csr==CU_CSR_PARAM_FRAME_OFFSET,csr==CU_CSR_PARAM_L2_OFFSET};

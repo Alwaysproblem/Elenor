@@ -144,24 +144,26 @@ def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory
   )
 
 
+ISSUE_SOURCES = (
+  "memory/c029_params_pkg.sv",
+  "w6/c033_event_pkg.sv",
+  "memory/c032_mfe_pkg.sv",
+  "w1/c040_endpoint_pkg.sv",
+  "scalar/c038_scalar_pkg.sv",
+  "scalar/cu_move_span.sv",
+  "scalar/cu_move_submit.sv",
+  "top/helper_mfe_order.sv",
+  "top/cu_move_ledger.sv",
+  "vme/vme_phase_select.sv",
+  "vme/vme_phase_group.sv",
+  "top/cu_tile_issue.sv",
+)
+
+
 def test_stale_generation_cannot_end_drained_live_chain(tmp_path_factory):
   _remaining(
     "chain_end",
-    (
-      "memory/c029_params_pkg.sv",
-      "w6/c033_event_pkg.sv",
-      "memory/c032_mfe_pkg.sv",
-      "w1/c040_endpoint_pkg.sv",
-      "scalar/c038_scalar_pkg.sv",
-      "scalar/cu_move_span.sv",
-      "scalar/cu_move_submit.sv",
-      "top/helper_mfe_order.sv",
-      "top/cu_move_ledger.sv",
-      "vme/vme_phase_select.sv",
-      "vme/vme_phase_group.sv",
-      "top/cu_tile_issue.sv",
-      "top/tb/tb_cu_chain_end.sv",
-    ),
+    (*ISSUE_SOURCES, "top/tb/tb_cu_chain_end.sv"),
     "CU_END_ASSERT stale END",
     1,
     tmp_path_factory,
@@ -172,3 +174,44 @@ def test_stale_generation_cannot_end_drained_live_chain(tmp_path_factory):
     ),
     headers=tuple(H / "protocol/generated" / name for name in ("cu_exec_carriers.svh", "cn_offsets.svh")),
   )
+
+
+def test_r5_publication_needs_live_owner_and_all_current_waits(tmp_path_factory):
+  kills = {
+    "publication-mask.patch": "unfinished move",
+    "publication-stale.patch": "wrong generation",
+    "publication-twice.patch": "duplicate publication",
+    "publication-reuse.patch": "unfinished move",
+  }
+  bench = Bench(
+    "tb_cu_publication",
+    (*ISSUE_SOURCES, "top/tb/tb_cu_publication.sv"),
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "+define+CN_CU_R5_EXEC",
+      "-I/work/coralnpu/nexus/protocol",
+      "-I/work/coralnpu/nexus/scalar",
+    ),
+  )
+  spec = Slice(
+    "t028-publication",
+    (bench,),
+    tuple(kills),
+    bench,
+    min_mutants=len(kills),
+    rtl_dir=H / "rtl",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=("CU_PUBLICATION_ASSERT",),
+    host_sources=(
+      Path(__file__),
+      cu_freeze.SEAL,
+      H / "protocol/generated/cu_exec_carriers.svh",
+      H / "protocol/generated/cn_offsets.svh",
+    ),
+  )
+  evidence = run_slice(spec, tmp_path_factory)
+  check_verdicts(evidence, pass_marker="T028_PASS")
+  for case in evidence["negative"]:
+    log = (evidence["path"] / f"{case['label']}.log").read_text()
+    assert f"CU_PUBLICATION_ASSERT {kills[case['patch']]} " in log

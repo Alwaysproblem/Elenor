@@ -47,7 +47,7 @@ from pipeline_validator.package import (
 from pipeline_validator.package.binding_ir import H, canonical
 from pipeline_validator.package.cu_operand import operand_moves, operand_stream
 from pipeline_validator.package.cu_policy_contract import R5_SCHEMA, R5_SEAL_SHA256, validate_setup_policy
-from pipeline_validator.package.cu_progress import audit_cu_progress
+from pipeline_validator.package.cu_progress import _form, audit_cu_progress
 from pipeline_validator.package.instruction_coverage import decode_form
 from pipeline_validator.package.slot_freeze import freeze_digest
 
@@ -164,8 +164,8 @@ def test_independent_release_target_is_not_interchangeable(
   assert "TARGET" in error.value.code
 
 
-def _load_args(root: Path, config: Path = CU) -> tuple[dict, dict[str, Any]]:
-  side = root / "A"
+def _load_args(root: Path, config: Path = CU, slot: str = "A") -> tuple[dict, dict[str, Any]]:
+  side = root / slot
   index = yaml.safe_load((root / "release.yaml").read_bytes())
   args = {
     "compiled_text": (side / "compiled_program.json").read_text(),
@@ -180,8 +180,9 @@ def _load_args(root: Path, config: Path = CU) -> tuple[dict, dict[str, Any]]:
 
 
 def _renew_index(package: dict, freeze: dict) -> None:
+  slot = package["binding_manifest"]["kernels"][0]["linked_slot"]["slot"]
   package["package_hash"] = package_hash(package)
-  freeze["packages"]["A"]["package_hash"] = package["package_hash"]
+  freeze["packages"][slot]["package_hash"] = package["package_hash"]
 
 
 @pytest.mark.parametrize("field", ["frame_envelope", "cu_progress"])
@@ -1235,3 +1236,146 @@ def test_r5_stack_is_measured_from_the_linked_program_and_excludes_views(tmp_pat
     builder.build(binding, target, tmp_path / "rejected")
   assert error.value.code == "CU_STACK_OVERLAP"
   assert not (tmp_path / "rejected").exists()
+
+
+@pytest.fixture(scope="module")
+def r5_at03_packages(
+  tmp_path_factory: pytest.TempPathFactory,
+  r5_packages: dict[str, tuple[Path, Path]],
+) -> dict[str, tuple[Path, Path]]:
+  root = tmp_path_factory.mktemp("cu-r5-at03")
+  result = {"cu_fuse_matmul_relu": r5_packages["cu_fuse_matmul_relu"]}
+  for name, target in (
+    ("cu_fuse_inplace", CU),
+    ("cu_matmul_pure", H / "configs/cu_c2_n3.yaml"),
+  ):
+    proc = build(name + "_v3", target, root / name)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result[name] = root / name, target
+  return result
+
+
+@pytest.mark.parametrize(
+  ("name", "slot", "defect", "code", "detail"),
+  [
+    ("cu_fuse_matmul_relu", "B", "skip_relu", "CU_OUTPUT_ORDER", "wrong value, constant or lane"),
+    ("cu_fuse_inplace", "B", "substitute_relu", "CU_OUTPUT_ORDER", "wrong value, constant or lane"),
+    (
+      "cu_fuse_inplace",
+      "A",
+      "bypass_bf16_round_fp32_op",
+      "CU_DATA_PROVENANCE",
+      "direct matrix FP32 arithmetic",
+    ),
+    ("cu_fuse_matmul_relu", "B", "bypass_bf16_round_policy", "CU_OUTPUT_CHAIN_ACC", "narrow_rne"),
+    ("cu_matmul_pure", "B", "bypass_bf16_round_pure", "CU_VECTOR_SOURCE", "unproven v"),
+    ("cu_fuse_inplace", "B", "early_publish", "CU_PHASE_ORDER", "phase precedes a required terminal"),
+    ("cu_matmul_pure", "B", "early_publish", "CU_PHASE_ORDER", "phase precedes a required terminal"),
+    ("cu_matmul_pure", "B", "out_of_binding_l2", "CU_RANGE", "interval outside declared extent"),
+    ("cu_fuse_matmul_relu", "A", "out_of_binding_frame", "CU_MOVE_RANGE", "outside the matched compiled"),
+    ("cu_fuse_inplace", "B", "out_of_frame_store", "CU_FRAME_RANGE", "not inside one Frame region"),
+    ("cu_matmul_pure", "A", "out_of_frame_drain", "CU_FRAME_RANGE", ""),
+  ],
+)
+def test_r5_at03_rehashed_corrupt_releases_refused_by_loader(
+  r5_at03_packages: dict[str, tuple[Path, Path]],
+  name: str,
+  slot: str,
+  defect: str,
+  code: str,
+  detail: str,
+) -> None:
+  root, config = r5_at03_packages[name]
+  package, args = _load_args(root, config, slot)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  policy = kernel["setup_policy"]
+  proof = json.loads((root / slot / "cu_progress.json").read_bytes())
+  sites = {(s["csr"], s["operand"]): s["pc"] for s in proof["helper_sites"]}
+  out_idx, out_move = next(
+    (i, row) for i, row in enumerate(policy["actions"]) if row.get("direction") == "frame_to_l2"
+  )
+  if defect == "bypass_bf16_round_policy":
+    fmax_args = policy["outputs"][0]["value"]["in"][0]["in"]
+    assert fmax_args[0]["op"] == "widen_bf16_fp32"
+    fmax_args[0] = fmax_args[0]["in"][0]["in"][0]
+    assert fmax_args[0]["op"] == "chain_acc"
+    expected_field = "outputs[0].value.in[0].in[0]"
+  elif defect == "out_of_binding_l2":
+    out_move["l2_offset"] += 2
+    expected_field = f"actions[{out_idx}].l2_offset"
+  elif defect == "out_of_binding_frame":
+    in_moves = [row for row in policy["actions"] if row.get("direction") == "l2_to_frame"]
+    assert in_moves[0]["frame_offset"] != in_moves[1]["frame_offset"]
+    in_moves[0]["frame_offset"] = in_moves[1]["frame_offset"]
+    expected_field = "$.setup_policy.actions"
+  else:
+    raw = bytes(verify_image(package, args["image_bytes"]))
+    words = [w for (w,) in struct.iter_unpack("<I", raw)]
+    if defect in ("skip_relu", "substitute_relu"):
+      vmax = next(i for i, w in enumerate(words) if decode_form(w) == "vfmax.vv")
+      if defect == "skip_relu":
+        words[vmax] = _addi(0, 0, 0)
+      else:
+        words[vmax] &= (1 << 26) - 1
+        assert decode_form(words[vmax]) == "vfadd.vv"
+      expected_field = f"ELF.text+{sites['nexus.cu.action.submit', out_idx]:#x}"
+    elif defect == "bypass_bf16_round_fp32_op":
+      drain = policy["operations"][-1]["pc_begin"] // 4
+      vd = (words[drain] >> 7) & 31
+      assert _form(words[drain + 1]) == "vsetivli"
+      vmax = next(w for w in words if decode_form(w) == "vfmax.vv")
+      registers = (31 << 20) | (31 << 15) | (31 << 7)
+      words[drain + 1] = (vmax & ~registers) | (vd << 20) | (vd << 15) | (vd << 7)
+      assert decode_form(words[drain + 1]) == "vfmax.vv"
+      expected_field = f"ELF.text+{(drain + 1) * 4:#x}"
+    elif defect == "bypass_bf16_round_pure":
+      narrow = next(i for i, w in enumerate(words) if decode_form(w) == "vfncvtbf16.f.f.w")
+      store = next(i for i in range(narrow + 1, len(words)) if decode_form(words[i]) == "vse16.v")
+      src_vd = (words[narrow] >> 20) & 31
+      words[narrow] = _addi(0, 0, 0)
+      words[store] = (words[store] & ~(31 << 7)) | (src_vd << 7)
+      assert decode_form(words[store]) == "vse16.v"
+      expected_field = f"ELF.text+{store * 4:#x}"
+    elif defect == "early_publish":
+      ack = sites["nexus.event.wait", out_move["event"]] // 4
+      ready = sites["nexus.phase.signal", 1] // 4
+      assert ack < ready
+      words[ack], words[ready] = words[ready], words[ack]
+      expected_field = f"ELF.text+{ack * 4:#x}"
+    elif defect == "out_of_frame_store":
+      zero_sw = max(i for i, w in enumerate(words) if decode_form(w) == "sw" and ((w >> 20) & 31) == 0)
+      zero_span = next(s for s in proof["memory_spans"] if s["pc"] == zero_sw * 4)
+      zero_base = next(
+        r["offset"] for r in kernel["frame_envelope"]["regions"] if r["name"] == zero_span["region"]
+      )
+      delta = policy["frame_bytes"] - zero_base
+      assert 0 < delta < 2048 and delta % 4 == 0
+      rs1 = (words[zero_sw] >> 15) & 31
+      words[zero_sw] = ((delta >> 5) << 25) | (rs1 << 15) | (2 << 12) | ((delta & 31) << 7) | 0x23
+      assert decode_form(words[zero_sw]) == "sw"
+      expected_field = f"ELF.text+{zero_sw * 4:#x}"
+    else:
+      assert defect == "out_of_frame_drain"
+      store = next(i for i, w in enumerate(words) if decode_form(w) == "vse16.v")
+      ptr = (words[store] >> 15) & 31
+      assert words[store + 1] == _addi(ptr, ptr, 32)
+      words[store + 1] = _addi(ptr, ptr, 512)
+      expected_field = f"ELF.text+{store * 4:#x}"
+    _replace_text(package, args, struct.pack(f"<{len(words)}I", *words))
+  _renew_index(package, args["slot_freeze"])
+  if defect in {"bypass_bf16_round_policy", "out_of_binding_l2"}:
+    with pytest.raises(PackageError) as verified:
+      verify(package)
+    assert verified.value.code == code, (name, slot, defect, verified.value)
+  else:
+    verify(package)
+  with pytest.raises(PackageError) as rejected:
+    load_text(encode(package), **args)
+  load_error = rejected.value
+  with pytest.raises(PackageError) as rejected:
+    seal(package, **args)
+  for err in (load_error, rejected.value):
+    assert err.code == code, (name, slot, defect, err)
+    assert err.field == expected_field, (name, slot, defect, err)
+    if detail:
+      assert detail in err.detail, (name, slot, defect, err)
