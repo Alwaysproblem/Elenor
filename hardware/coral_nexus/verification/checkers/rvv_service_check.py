@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
@@ -67,6 +68,117 @@ def _nibble_list(record: dict[str, Any], key: str, lanes: int) -> list[int]:
   return out
 
 
+def _validate_lanes(header: dict[str, Any]) -> tuple[int, int]:
+  if header.get("schema") != STREAM_SCHEMA:
+    _invalid(f"wrong schema: {header.get('schema')!r}")
+  for key in ("tile", "dp_lanes", "rs_lanes"):
+    if key not in header:
+      _invalid(f"missing header key: {key}")
+    val = header[key]
+    if type(val) is not int or val < 0:
+      _invalid(f"non-integer or negative header {key}")
+  dp_lanes: int = header["dp_lanes"]
+  rs_lanes: int = header["rs_lanes"]
+  if not 1 <= dp_lanes <= _MAX_LANES or not 1 <= rs_lanes <= _MAX_LANES:
+    _invalid(f"dp_lanes and rs_lanes must be in 1..{_MAX_LANES}")
+  return dp_lanes, rs_lanes
+
+
+def _validate_dispatch_pushes(o: int, g: int, dp_lanes: int, edge: int) -> None:
+  for lane in range(dp_lanes):
+    if (g >> (3 * lane + 2)) & 1:
+      if not ((o >> lane) & 1) or not ((g >> (3 * lane)) & 1) or not ((g >> (3 * lane + 1)) & 1):
+        _invalid(f"g push on lane {lane} at edge {edge} without o, ROB-ready, and RS-ready")
+
+
+class _HandshakeLedger:
+  """Single-definition per-lane/unit handshake accumulator for selected edges."""
+
+  def __init__(self, dp_lanes: int, rs_lanes: int) -> None:
+    self.dp_lanes = dp_lanes
+    self.rs_lanes = rs_lanes
+    self.valid_mask = sum(1 << (2 * k) for k in range(rs_lanes))
+    self.edges = 0
+    self.dispatch_stall_edges = 0
+    self.rob_wait_edges = 0
+    self.rs_wait_edges = 0
+    self.head_wait_edges = 0
+    self.return_blocked_edges = 0
+    self.offer_lanes = [0] * dp_lanes
+    self.push_lanes = [0] * dp_lanes
+    self.rs_pops = [0] * rs_lanes
+    self.unit_issues = [0] * rs_lanes
+    self.unit_transfers = [0] * rs_lanes
+    self.unit_grants = [0] * rs_lanes
+    self.unit_blocked = [0] * rs_lanes
+    self.issue_histogram = [0] * (rs_lanes + 1)
+
+  def observe(self, o: int, g: int, v: int, p: int, q: int, u: int, a: int) -> None:
+    self.edges += 1
+    self.issue_histogram[q.bit_count()] += 1
+    if o != 0:
+      dispatch_stall = False
+      rob_wait = False
+      rs_wait = False
+      for lane in range(self.dp_lanes):
+        if (o >> lane) & 1:
+          self.offer_lanes[lane] += 1
+          if (g >> (3 * lane + 2)) & 1:
+            self.push_lanes[lane] += 1
+          else:
+            dispatch_stall = True
+          if not ((g >> (3 * lane)) & 1):
+            rob_wait = True
+          if not ((g >> (3 * lane + 1)) & 1):
+            rs_wait = True
+      self.dispatch_stall_edges += dispatch_stall
+      self.rob_wait_edges += rob_wait
+      self.rs_wait_edges += rs_wait
+
+    if (v & 1) and not (p & 1):
+      self.head_wait_edges += 1
+
+    # Ready alone is not a result. Most edges carry no uop or result-FIFO traffic.
+    if not (p or q or a or u & self.valid_mask):
+      return
+    return_blocked = False
+    for unit in range(self.rs_lanes):
+      if (p >> unit) & 1:
+        self.rs_pops[unit] += 1
+      if (q >> unit) & 1:
+        self.unit_issues[unit] += 1
+      res_vld = (u >> (2 * unit)) & 1
+      res_rdy = (u >> (2 * unit + 1)) & 1
+      if res_vld:
+        if res_rdy:
+          self.unit_transfers[unit] += 1
+        else:
+          self.unit_blocked[unit] += 1
+          return_blocked = True
+      if (a >> unit) & 1:
+        self.unit_grants[unit] += 1
+    if return_blocked:
+      self.return_blocked_edges += 1
+
+  def as_dict(self) -> dict[str, Any]:
+    return {
+      "edges": self.edges,
+      "dispatch_stall_edges": self.dispatch_stall_edges,
+      "rob_wait_edges": self.rob_wait_edges,
+      "rs_wait_edges": self.rs_wait_edges,
+      "head_wait_edges": self.head_wait_edges,
+      "return_blocked_edges": self.return_blocked_edges,
+      "offer_lanes": self.offer_lanes,
+      "push_lanes": self.push_lanes,
+      "rs_pops": self.rs_pops,
+      "unit_issues": self.unit_issues,
+      "unit_transfers": self.unit_transfers,
+      "unit_grants": self.unit_grants,
+      "unit_blocked": self.unit_blocked,
+      "issue_histogram": self.issue_histogram,
+    }
+
+
 def _has_bipartite_match(popped: list[int], issued: list[int], t: list[int], r: list[int]) -> bool:
   """Bounded polynomial augmenting-path matching from popped RS lanes to issued units."""
   match = [-1] * len(issued)
@@ -95,16 +207,7 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         _invalid(f"unknown header key(s): {sorted(unknown_hdr)}")
       if set(header) != _HEADER_KEYS:
         _invalid(f"missing header key(s): {sorted(_HEADER_KEYS - set(header))}")
-      if header["schema"] != STREAM_SCHEMA:
-        _invalid(f"wrong schema: {header['schema']!r}")
-      for key in ("tile", "dp_lanes", "rs_lanes"):
-        val = header[key]
-        if type(val) is not int or val < 0:
-          _invalid(f"non-integer or negative header {key}")
-      dp_lanes: int = header["dp_lanes"]
-      rs_lanes: int = header["rs_lanes"]
-      if not 1 <= dp_lanes <= _MAX_LANES or not 1 <= rs_lanes <= _MAX_LANES:
-        _invalid(f"dp_lanes and rs_lanes must be in 1..{_MAX_LANES}")
+      dp_lanes, rs_lanes = _validate_lanes(header)
 
       rows: list[dict[str, Any]] = []
       trailer: dict[str, Any] | None = None
@@ -146,10 +249,7 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
         o = _uint(obj, "o", dp_lanes)
         g = _uint(obj, "g", 3 * dp_lanes)
-        for lane in range(dp_lanes):
-          if (g >> (3 * lane + 2)) & 1:
-            if not ((o >> lane) & 1) or not ((g >> (3 * lane)) & 1) or not ((g >> (3 * lane + 1)) & 1):
-              _invalid(f"g push on lane {lane} at edge {edge} without o, ROB-ready, and RS-ready")
+        _validate_dispatch_pushes(o, g, dp_lanes, edge)
         _uint(obj, "e", 1)
         v = _uint(obj, "v", rs_lanes)
         t = _nibble_list(obj, "t", rs_lanes)
@@ -191,136 +291,93 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   return header, rows
 
 
-def _any_unit_result_valid(row: dict[str, Any], rs_lanes: int) -> bool:
-  u: int = row["u"]
-  return any((u >> (2 * unit)) & 1 for unit in range(rs_lanes))
+def handshake_counts(rows: Iterable[dict[str, Any]], header: dict[str, Any]) -> dict[str, Any]:
+  """Count ordered subsets of read_service rows. A clipped interval need not drain."""
+  dp_lanes, rs_lanes = _validate_lanes(header)
+  ledger = _HandshakeLedger(dp_lanes, rs_lanes)
+  prev_edge = 0
+  for row in rows:
+    try:
+      edge = row["edge"]
+      if edge <= prev_edge:
+        _invalid(f"non-monotonic or duplicate edge: {edge} after {prev_edge}")
+      prev_edge = edge
+      ledger.observe(row["o"], row["g"], row["v"], row["p"], row["q"], row["u"], row["a"])
+    except KeyError as exc:
+      _invalid(f"missing handshake field: {exc}")
+  return ledger.as_dict()
 
 
 def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, Any]:
   """Compute windowed attribution counts/ratios over [first o!=0 .. last u valid],
   with full-trace uop conservation and full-trace return grants/transfers."""
-  dp_lanes: int = header["dp_lanes"]
-  rs_lanes: int = header["rs_lanes"]
+  dp_lanes, rs_lanes = _validate_lanes(header)
+  total = _HandshakeLedger(dp_lanes, rs_lanes)
 
   first_idx: int | None = None
   last_idx: int | None = None
   for idx, row in enumerate(rows):
-    if first_idx is None and row["o"] != 0:
+    if first_idx is None and row["o"]:
       first_idx = idx
-    if _any_unit_result_valid(row, rs_lanes):
+    if row["u"] & total.valid_mask:
       last_idx = idx
 
   if first_idx is None or last_idx is None or first_idx > last_idx:
     _invalid("empty attribution window")
 
   window_edges = last_idx - first_idx + 1
-  first_edge: int = rows[first_idx]["edge"]
-  last_edge: int = rows[last_idx]["edge"]
+  first_edge = rows[first_idx]["edge"]
+  last_edge = rows[last_idx]["edge"]
 
-  offers = 0
-  fires = 0
   offer_cycles = 0
-  rob_wait_cycles = 0
-  rs_wait_cycles = 0
-  issue_histogram = [0] * (rs_lanes + 1)
   rob_not_ready_cycles = 0
   rs_le_one_cycles = 0
-
-  pops = [0] * rs_lanes
-  head_wait_cycles = 0
   tail_ready_cycles = 0
   rs_empty_cycles = 0
   issue_cycles = 0
-
-  valid_cycles = [0] * rs_lanes
-  blocked_cycles = [0] * rs_lanes
   units_idle_with_work = 0
 
-  # Full-trace uop conservation ledger (cold, cleanly drained trace).
-  total_fires = 0
-  total_issues = 0
-  total_unit_issues = [0] * rs_lanes
-  total_transfers = [0] * rs_lanes
-  total_grants = [0] * rs_lanes
+  # Full-trace uop conservation ledger (cold, cleanly drained trace) and windowed handshake ledger.
+  win = _HandshakeLedger(dp_lanes, rs_lanes)
   last_grant_edge: int | None = None
   blocked_pending = [False] * rs_lanes
 
   for idx, row in enumerate(rows):
-    edge: int = row["edge"]
-    o: int = row["o"]
-    g: int = row["g"]
-    v: int = row["v"]
-    t: list[int] = row["t"]
-    r: list[int] = row["r"]
-    p: int = row["p"]
-    q: int = row["q"]
-    u: int = row["u"]
-    a: int = row["a"]
+    edge = row["edge"]
+    o, g, v, p, q, u, a = row["o"], row["g"], row["v"], row["p"], row["q"], row["u"], row["a"]
+    total.observe(o, g, v, p, q, u, a)
 
-    edge_fires = 0
-    for lane in range(dp_lanes):
-      if (g >> (3 * lane + 2)) & 1:
-        edge_fires += 1
-    total_fires += edge_fires
-    total_issues += q.bit_count()
-    if total_issues > total_fires:
-      _invalid(f"issue q count ({total_issues}) exceeds dispatch fires ({total_fires}) at edge {edge}")
+    if q and sum(total.unit_issues) > sum(total.push_lanes):
+      _invalid(f"issue q count exceeds dispatch fires at edge {edge}")
 
-    in_window = first_idx <= idx <= last_idx
-    for unit in range(rs_lanes):
-      issued_unit = (q >> unit) & 1
-      if issued_unit:
-        total_unit_issues[unit] += 1
-      res_vld = (u >> (2 * unit)) & 1
-      res_rdy = (u >> (2 * unit + 1)) & 1
-      if res_vld:
-        if total_unit_issues[unit] <= total_transfers[unit]:
-          _invalid(f"return valid u without outstanding issue q on unit {unit} at edge {edge}")
-        if res_rdy:
-          total_transfers[unit] += 1
-          blocked_pending[unit] = False
-        else:
-          blocked_pending[unit] = True
-      if (a >> unit) & 1:
-        total_grants[unit] += 1
-        last_grant_edge = edge
-      if total_grants[unit] > total_transfers[unit]:
-        _invalid(
-          f"return grant a count ({total_grants[unit]}) exceeds return transfer u count "
-          f"({total_transfers[unit]}) on unit {unit} at edge {edge}"
-        )
-      if in_window:
-        if issued_unit:
-          pops[unit] += 1
-        if res_vld:
-          valid_cycles[unit] += 1
-          if not res_rdy:
-            blocked_cycles[unit] += 1
+    if a:
+      last_grant_edge = edge
+    if a or (u & total.valid_mask):
+      for unit in range(rs_lanes):
+        result = (u >> (2 * unit)) & 3
+        if result & 1:
+          # The transfer, if any, is already in this edge's ledger.
+          prior_transfers = total.unit_transfers[unit] - (result == 3)
+          if total.unit_issues[unit] <= prior_transfers:
+            _invalid(f"return valid u without outstanding issue q on unit {unit} at edge {edge}")
+          blocked_pending[unit] = result == 1
+        if total.unit_grants[unit] > total.unit_transfers[unit]:
+          _invalid(
+            f"return grant a count ({total.unit_grants[unit]}) exceeds return transfer u count "
+            f"({total.unit_transfers[unit]}) on unit {unit} at edge {edge}"
+          )
 
-    if not in_window:
+    if not (first_idx <= idx <= last_idx):
       continue
 
+    win.observe(o, g, v, p, q, u, a)
     if o != 0:
       offer_cycles += 1
-      offers += o.bit_count()
-      rob_wait = False
-      rs_wait = False
-      for lane in range(dp_lanes):
-        if (o >> lane) & 1:
-          if not ((g >> (3 * lane)) & 1):
-            rob_wait = True
-          if not ((g >> (3 * lane + 1)) & 1):
-            rs_wait = True
-      if rob_wait:
-        rob_wait_cycles += 1
-      if rs_wait:
-        rs_wait_cycles += 1
+    # v1 legacy statistic: lane 0 readiness, even on edges without an offer.
     if not (g & 1):
       rob_not_ready_cycles += 1
     if row["e"]:
       rs_le_one_cycles += 1
-    issue_histogram[q.bit_count()] += 1
-    fires += edge_fires
 
     if v == 0:
       rs_empty_cycles += 1
@@ -329,32 +386,37 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
     elif v != 0:
       units_idle_with_work += 1
 
-    if (v & 1) and not (p & 1):
-      head_wait_cycles += 1
-      if rs_lanes > 1 and (v & 2):
-        head_ready = any(t[0] & r[unit] for unit in range(rs_lanes))
-        tail_ready = any(t[1] & r[unit] for unit in range(rs_lanes))
-        if not head_ready and tail_ready:
-          tail_ready_cycles += 1
+    if (v & 1) and not (p & 1) and rs_lanes > 1 and (v & 2):
+      t, r = row["t"], row["r"]
+      head_ready = any(t[0] & r[unit] for unit in range(rs_lanes))
+      tail_ready = any(t[1] & r[unit] for unit in range(rs_lanes))
+      if not head_ready and tail_ready:
+        tail_ready_cycles += 1
 
+  total_fires = sum(total.push_lanes)
+  total_issues = sum(total.unit_issues)
   if total_fires == 0:
     _invalid("zero dispatch fires at end of trace")
   if total_issues != total_fires:
     _invalid(f"unmatched dispatch fires ({total_fires}) vs issue q ({total_issues}) at end")
   for unit in range(rs_lanes):
-    if total_transfers[unit] != total_unit_issues[unit]:
+    if total.unit_transfers[unit] != total.unit_issues[unit]:
       _invalid(
-        f"unmatched issue q ({total_unit_issues[unit]}) vs return transfer u "
-        f"({total_transfers[unit]}) on unit {unit} at end"
+        f"unmatched issue q ({total.unit_issues[unit]}) vs return transfer u "
+        f"({total.unit_transfers[unit]}) on unit {unit} at end"
       )
-    if total_grants[unit] != total_transfers[unit]:
+    if total.unit_grants[unit] != total.unit_transfers[unit]:
       _invalid(
-        f"unmatched return transfer u ({total_transfers[unit]}) vs grant a "
-        f"({total_grants[unit]}) on unit {unit} at end"
+        f"unmatched return transfer u ({total.unit_transfers[unit]}) vs grant a "
+        f"({total.unit_grants[unit]}) on unit {unit} at end"
       )
     if blocked_pending[unit]:
       _invalid(f"unresolved blocked return valid u on unit {unit} at end")
 
+  offers = sum(win.offer_lanes)
+  fires = sum(win.push_lanes)
+  valid_cycles = [win.unit_transfers[u] + win.unit_blocked[u] for u in range(rs_lanes)]
+  head_wait_cycles = win.head_wait_edges
   return {
     "schema": STREAM_SCHEMA,
     "tile": header["tile"],
@@ -367,24 +429,24 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
       "offers": offers,
       "fires": fires,
       "offer_cycles": offer_cycles,
-      "rob_wait_cycles": rob_wait_cycles,
-      "rs_wait_cycles": rs_wait_cycles,
+      "rob_wait_cycles": win.rob_wait_edges,
+      "rs_wait_cycles": win.rs_wait_edges,
       "rob_not_ready_cycles": rob_not_ready_cycles,
     },
     "issue": {
-      "pops": pops,
+      "pops": win.unit_issues,
       "head_wait_cycles": head_wait_cycles,
       "tail_ready_cycles": tail_ready_cycles,
       "rs_empty_cycles": rs_empty_cycles,
       "issue_cycles": issue_cycles,
-      "issue_histogram": issue_histogram,
+      "issue_histogram": win.issue_histogram,
       "rs_le_one_cycles": rs_le_one_cycles,
     },
     "return": {
       "valid_cycles": valid_cycles,
-      "blocked_cycles": blocked_cycles,
-      "transfers": total_transfers,
-      "grants": total_grants,
+      "blocked_cycles": win.unit_blocked,
+      "transfers": total.unit_transfers,
+      "grants": total.unit_grants,
       "last_grant_edge": last_grant_edge,
       "units_idle_with_work": units_idle_with_work,
     },
@@ -404,7 +466,7 @@ def attribute(rows: list[dict[str, Any]], header: dict[str, Any]) -> dict[str, A
       "head_wait_when_work_ratio": (head_wait_cycles / (window_edges - rs_empty_cycles))
       if window_edges != rs_empty_cycles
       else 0.0,
-      "return_blocked_ratio": (sum(blocked_cycles) / sum(valid_cycles)) if sum(valid_cycles) else 0.0,
+      "return_blocked_ratio": (sum(win.unit_blocked) / sum(valid_cycles)) if sum(valid_cycles) else 0.0,
       "unit_busy_ratio": sum(valid_cycles) / (rs_lanes * window_edges),
     },
   }

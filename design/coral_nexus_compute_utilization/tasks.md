@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T018](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 15 卡，待办 31 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。按本文顺序执行，不按编号排序。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T019](#本轮执行顺序) 待确认接口候选和向量范围。** 共 46 卡，已签收 16 卡，待办 30 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -115,7 +115,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 
 - [x] T016 在 `H/verification/checkers/cu_workloads_check.py` 与 `H/verification/checkers/test_cu_workloads.py` 取消零值豁免，按调度、准入及原始退休流独立核对每代 VME/RVV。历史 8 个错误窗口的 30 条异常逐一拒绝，15 个对照窗口通过。见[复判与反例](guides/T013.md#t016-逐代核对分账)。只签检查器，不代签 T017 硬件修复。
 - [x] T017 通过 `H/patches/w2/1101-native-flags-packed-tag.patch` 修复完整父身份。旧 A、N=1/2/3/4 同源新库的两 Context 换代及 N=4 双侧取消通过，旧 A 和 N=1 同输入复现截断。仅生产导出组合逻辑 `PROVED`，完整窗口时序导入 `BLOCKED`、另验 1,280 组。见[验收与复跑](guides/T013.md#t017-生产路径的父身份与换代)。
-- [ ] T018 在 `H/verification/checkers/rvv_service_check.py`、`H/verification/checkers/cu_workloads_check.py` 和 `H/verification/checkers/test_rvv_service_check.py` 按真实逐 lane 字段重算 dispatch、RS、FALU、结果 FIFO 与 ROB 授权。以原 4K 流的有请求无授权拍反证默认零；未知来源标缺证，不用空档推算扩宽时间。更正 `guides/T011.md` 的诊断，保留原观测和解释差异。
+- [x] T018 在 `H/verification/checkers/rvv_service_check.py`、`cu_workloads_check.py` 与对应测试按真实逐 lane 握手重算。历史单/双 Context 4K 旧切段的派发受阻由 0/0 纠正为 384/149 拍；结果 FIFO 入口阻塞为 0/0，扩宽耗时缺证。见[诊断、反例与归档](guides/T011.md#t018-按握手复判-4k-诊断)。不代签 T011、D 或性能结论。
 
 **出口二：T002 修订 5 只签接口。** [§8.2–8.7](W7_Perf_v2_and_T002_R5_Proposal.md#L274) 的逻辑语义与 §8.8 的观测字段共同评审；[早期能力草案](contracts/target-capabilities-review.yaml)不代替 R4 正式目标。签前只准受限的生成、暂存、证明与拒绝试验。
 

@@ -13,6 +13,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   STREAM_SCHEMA,
   attribute,
+  handshake_counts,
   read_service,
   summarize,
 )
@@ -125,6 +126,61 @@ def test_clean_stream_hand_computed_counts(tmp_path: Path) -> None:
   assert rec["ratios"]["units_idle_with_work_ratio"] == pytest.approx(1 / 5)
   assert rec["ratios"]["return_blocked_ratio"] == pytest.approx(1 / 4)
   assert rec["ratios"]["dispatch_accept_ratio"] == pytest.approx(3 / 5)
+
+
+def test_window_counts_distinguish_lane_counts_from_stalled_edges(tmp_path: Path) -> None:
+  header, rows = read_service(_write_jsonl(tmp_path / "service.jsonl", _clean_stream()))
+  full = handshake_counts(iter(rows), header)
+  assert full["edges"] == 7
+  assert full["dispatch_stall_edges"] == 2
+  assert full["rob_wait_edges"] == full["rs_wait_edges"] == 1
+  assert full["offer_lanes"] == [2, 2, 1]
+  assert full["push_lanes"] == [2, 1, 0]
+  assert full["head_wait_edges"] == full["return_blocked_edges"] == 1
+  assert full["unit_blocked"] == [1, 0]
+  assert full["rs_pops"] == full["unit_issues"] == [2, 1]
+  assert full["unit_transfers"] == full["unit_grants"] == [2, 1]
+  assert full["issue_histogram"] == [5, 1, 1]
+
+  # A subwindow need not balance: one later FIFO grant belongs outside it.
+  clip = handshake_counts(rows[2:6], header)
+  assert clip["unit_transfers"] == [2, 1] and clip["unit_grants"] == [1, 1]
+  assert clip["dispatch_stall_edges"] == 1 and clip["rob_wait_edges"] == 0
+
+
+def test_partial_dispatch_and_concurrent_waits_are_unions(tmp_path: Path) -> None:
+  # First example is from the 4K run. Only lane 0 is pushed; ROB blocks 1 and 2.
+  rows = [
+    _row(1, o=7, g=151, u=10),
+    _row(2, o=0b101, g=0b000_000_001, u=0b01_01),
+    _row(3, o=0b010, g=0b000_011_000, u=0b11_11, a=1),
+    _row(4, v=1, p=1, t=[1, 0], r=[0, 1], q=2, a=2),
+  ]
+  header, parsed = read_service(_write_jsonl(tmp_path / "partial.jsonl", [_header(), *rows, _trailer(4)]))
+  first = handshake_counts(parsed[:1], header)
+  assert first["push_lanes"] == [1, 0, 0]
+  assert first["dispatch_stall_edges"] == first["rob_wait_edges"] == 1
+  assert first["rs_wait_edges"] == first["return_blocked_edges"] == 0
+  counts = handshake_counts(parsed, header)
+  assert counts["dispatch_stall_edges"] == 3
+  assert counts["rob_wait_edges"] == 2 and counts["rs_wait_edges"] == 1
+  assert counts["unit_blocked"] == [1, 1] and counts["return_blocked_edges"] == 1
+  assert counts["rs_pops"] == [1, 0] and counts["unit_issues"] == [0, 1]
+  assert counts["unit_grants"] == counts["unit_transfers"] == [1, 1]
+
+
+@pytest.mark.parametrize("edges", [(1, 1), (2, 1)])
+def test_overlapping_or_reversed_spans_cannot_double_count(edges: tuple[int, int]) -> None:
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    handshake_counts((_row(e, o=1, g=7) for e in edges), _header())
+
+
+@pytest.mark.parametrize("missing", ["o", "g", "v", "p", "q", "u", "a"])
+def test_clipped_window_cannot_default_missing_handshakes_to_zero(missing: str) -> None:
+  row = _row(1)
+  del row[missing]
+  with pytest.raises(CaptureError, match="INCOMPLETE"):
+    handshake_counts([row], _header())
 
 
 @pytest.mark.parametrize(

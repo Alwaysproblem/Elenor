@@ -5,8 +5,8 @@ Workloads (`hardware/coral_nexus/verification/matrix/cu_prereg.yaml`):
   2. `short_tail`      — M=12, N=11, K=5 (660 MACs, `matmul_kblock_tail`) on A + honest B/C gap
                          record (`BLOCKED_BY_FROZEN_CU_MODE_TABLE`) + diagnostic `cu_short_k_ctrl`
   3. `rvv_steady`      — independent BF16 add, 4096 elements on C (`cu_c2_n3`) with full T011 Phase A
-                         `rvv_service.jsonl` + `rvv_falu_uop.jsonl` + scalar-widen vs pure-vector
-                         bottleneck attribution
+                         `rvv_service.jsonl` + `rvv_falu_uop.jsonl` + per-lane handshake and bound
+                         retirement bottleneck attribution
   4. `fused`           — M=16, N=16, K=32, 3 full-mask blocks + ReLU on B/C vs same-final-Y non-fused
                          A (`3 x matmul_kblock + 3 x rvv_relu_256`), logging exact extra L2 bytes/tasks
   5. `dual_contention` — `lcg_ctx0` + `dyadic_ctx1` (`w5_matmul_dual.yaml`) across A, B, pool_control, C
@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import struct
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -45,6 +45,7 @@ from hardware.coral_nexus.verification.checkers.rvv_at06_check import (
 )
 from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   attribute as attribute_rvv_service,
+  handshake_counts,
   read_service,
 )
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v1 as obs_contract
@@ -59,7 +60,7 @@ W5_MATMUL_SMOKE = H / "verification/scenarios/w5_matmul_smoke.yaml"
 W5_MATMUL_DUAL = H / "verification/scenarios/w5_matmul_dual.yaml"
 
 WORKLOAD_REPORT_SCHEMA = "cn_cu_workload_report/v1"
-RVV_4K_REPORT_SCHEMA = "cn_cu_rvv_steady_4k/v1"
+RVV_4K_REPORT_SCHEMA = "cn_cu_rvv_steady_4k/v2"
 FUSED_COMPARE_SCHEMA = "cn_cu_fused_compare/v1"
 DUAL_COMPARE_SCHEMA = "cn_cu_dual_contention_compare/v1"
 SHORT_TAIL_SUITE_SCHEMA = "cn_cu_short_tail_suite/v1"
@@ -651,6 +652,18 @@ def grade_cu_workload_run(
   }
 
 
+def _inflight_spans(paired_uops: list[dict[str, Any]]) -> list[tuple[int, int]]:
+  """Union of the closed, identity-matched issue/return intervals, not a compute-time estimate."""
+  intervals = sorted((uop["issue_edge"], uop["return_edge"]) for uop in paired_uops)
+  spans: list[tuple[int, int]] = []
+  for lo, hi in intervals:
+    if not spans or lo > spans[-1][1] + 1:
+      spans.append((lo, hi))
+    elif hi > spans[-1][1]:
+      spans[-1] = (spans[-1][0], hi)
+  return spans
+
+
 def grade_rvv_steady_4k(
   normal: Path,
   passive: Path,
@@ -712,7 +725,14 @@ def grade_rvv_steady_4k(
     raise CaptureError("INCOMPLETE", "rvv_steady missing task_window L2-ACK edge mapping")
   adm_edge = uint(task_win, "admission_edge", 32)
   ack_edge = uint(task_win, "final_l2_ack_edge", 32)
+  if not (1 <= first_edge <= adm_edge <= ack_edge <= last_edge):
+    fail(
+      f"rvv_steady task window [{adm_edge}..{ack_edge}] outside observation window "
+      f"[{first_edge}..{last_edge}]"
+    )
   task_window_edges = ack_edge - adm_edge + 1
+  if uint(task_win, "task_window_edges", 32) != task_window_edges:
+    fail("rvv_steady task window length disagrees with admission and L2 ACK")
 
   admitted: dict[int, tuple[int, int]] = {}
   for adm in window["admissions"]:
@@ -728,6 +748,9 @@ def grade_rvv_steady_4k(
   svc_path = passive / "probe/rvv_service.jsonl"
   svc_header, svc_rows = read_service(svc_path)
   svc_attr = attribute_rvv_service(svc_rows, svc_header)
+  last_grant = svc_attr["return"]["last_grant_edge"]
+  if svc_attr["first_edge"] < adm_edge or svc_attr["last_edge"] > ack_edge or last_grant > ack_edge:
+    fail("rvv_steady Task window truncates FALU dispatch, return or final ROB grant")
   rs_lanes: int = svc_header["rs_lanes"]
   retire_rows = _read_retirements_raw(
     passive / "retirements.jsonl", first_edge=first_edge, last_edge=last_edge
@@ -747,18 +770,20 @@ def grade_rvv_steady_4k(
     last_edge=last_edge,
   )
 
-  # Per-owner retired instruction classification & scalar-widen vs pure-vector attribution
+  # Different forms can retire together. Counting them does not partition elapsed time.
   forms_by_ctx: dict[int, Counter[str]] = {ctx: Counter() for ctx in expected_cases}
   flags_by_ctx: dict[int, int] = dict.fromkeys(expected_cases, 0)
   retired_vse: dict[int, set[tuple[int, int, int, int, int]]] = {ctx: set() for ctx in expected_cases}
-  scalar_widen_edges: set[int] = set()
-  vector_compute_edges: set[int] = set()
-  widen_retires = 0
-  vector_retires = 0
+  retire_pcs: dict[str, Counter[int]] = defaultdict(Counter)
+  retire_edges: Counter[str] = Counter()
+  last_retire_edge: dict[str, int] = {}
   for edge, r in retire_rows:
     ctx = r["ctx_slot"]
+    if ctx not in admitted or r["ctx_generation"] != admitted[ctx][1]:
+      fail(f"rvv_steady retirement from unadmitted owner (ctx={ctx}, gen={r['ctx_generation']})")
     text_base, text = programs[ctx]
-    off = r["pc"] - text_base
+    pc = r["pc"]
+    off = pc - text_base
     if off < 0 or off + 4 > len(text) or struct.unpack_from("<I", text, off)[0] != r["instruction"]:
       fail(f"ctx{ctx}: rvv_steady retirement PC/instruction differs from sealed ELF text")
     if r["flags_valid"]:
@@ -767,13 +792,12 @@ def grade_rvv_steady_4k(
     if form is not None:
       forms_by_ctx[ctx][form] += 1
       if form in ("vse16.v", "vse16.v.masked"):
-        retired_vse[ctx].add((ctx, r["ctx_generation"], r["op_seq"], r["subop_id"], r["pc"]))
-      if form in ("lhu", "slli", "sw"):
-        scalar_widen_edges.add(edge)
-        widen_retires += 1
-      elif form in ("vle32.v", "vfadd.vv", "vfncvtbf16.f.f.w", "vse16.v", "vsetivli"):
-        vector_compute_edges.add(edge)
-        vector_retires += 1
+        retired_vse[ctx].add((ctx, r["ctx_generation"], r["op_seq"], r["subop_id"], pc))
+    key = form or "other"
+    retire_pcs[key][pc] += 1
+    if last_retire_edge.get(key) != edge:
+      retire_edges[key] += 1
+      last_retire_edge[key] = edge
 
   # Frame-store byte-enable guard
   try:
@@ -833,26 +857,11 @@ def grade_rvv_steady_4k(
       "falu_effective_elements": hw_falu,
     }
 
-  # T011 Phase A pure-vector chunk window attribution: find exact contiguous vector-burst windows
-  # (consecutive FALU issue/return bursts separated by > 100-edge scalar-widen gaps).
-  paired_uops = sorted(uop_binding["paired_uops"], key=lambda u: u["issue_edge"])
-  vec_chunks: list[tuple[int, int]] = []
-  for u in paired_uops:
-    ie, re_ = u["issue_edge"], u["return_edge"]
-    if not vec_chunks or ie - vec_chunks[-1][1] > 100:
-      vec_chunks.append((ie, re_))
-    else:
-      vec_chunks[-1] = (vec_chunks[-1][0], max(vec_chunks[-1][1], re_))
-  pure_vec_edges = sum(hi - lo + 1 for lo, hi in vec_chunks)
-  vec_chunk_set = {e for lo, hi in vec_chunks for e in range(lo, hi + 1)}
-  vec_svc_rows = [r for r in svc_rows if r["edge"] in vec_chunk_set]
-  vec_issue_hist = Counter(int(r["q"]).bit_count() for r in vec_svc_rows)
-  vec_dual_edges = vec_issue_hist.get(2, 0)
-  vec_idle_edges = vec_issue_hist.get(0, 0)
-  vec_single_edges = vec_issue_hist.get(1, 0)
-  vec_disp_stall = sum(1 for r in vec_svc_rows if r.get("d", 0) and not r.get("a", 0))
-  vec_ret_stall = sum(1 for r in vec_svc_rows if r.get("c", 0))
-
+  # The full stream is contiguous from edge 1 and _bind_service_uops_to_retirements
+  # matched both endpoints to q/u. Include stalled offers even when no uop is in flight.
+  inflight_spans = _inflight_spans(uop_binding["paired_uops"])
+  inflight_rows = (svc_rows[i] for lo, hi in inflight_spans for i in range(lo - 1, hi))
+  task_rows = (svc_rows[i] for i in range(adm_edge - 1, ack_edge))
   obs_edges = last_edge - first_edge + 1
   svc_edges = svc_attr["window_edges"]
   full_hist = svc_attr["issue"]["issue_histogram"]
@@ -883,20 +892,24 @@ def grade_rvv_steady_4k(
     "full_window_dual_falu_issue_edges": full_dual,
     "full_window_rvv_service": svc_attr,
     "t011_bottleneck_attribution": {
-      "vector_chunk_count": len(vec_chunks),
-      "vector_chunk_spans": [[lo, hi] for lo, hi in vec_chunks],
-      "pure_vector_window_edges": pure_vec_edges,
-      "pure_vector_share_of_task_window": round(pure_vec_edges / task_window_edges, 6),
-      "non_vector_share_of_task_window": round(1.0 - pure_vec_edges / task_window_edges, 6),
-      "scalar_widen_retired_insns": widen_retires,
-      "vector_compute_retired_insns": vector_retires,
-      "pure_vector_useful_elements_per_edge": round(total_out_elems / pure_vec_edges, 6),
-      "pure_vector_falu_elements_per_edge": round(total_falu_elems / pure_vec_edges, 6),
-      "pure_vector_issue_histogram": {"0": vec_idle_edges, "1": vec_single_edges, "2": vec_dual_edges},
-      "pure_vector_falu_busy_fraction": round((vec_single_edges + vec_dual_edges) / pure_vec_edges, 6),
-      "pure_vector_dual_issue_fraction": round(vec_dual_edges / pure_vec_edges, 6),
-      "pure_vector_return_conflict_edges": vec_ret_stall,
-      "pure_vector_dispatch_stall_edges": vec_disp_stall,
+      "inflight_spans": [[lo, hi] for lo, hi in inflight_spans],
+      "inflight_handshakes": handshake_counts(inflight_rows, svc_header),
+      "task_handshakes": handshake_counts(task_rows, svc_header),
+      "wait_causes_additive": False,
+      "retired_by_form": {
+        name: {
+          "retired_insns": counts.total(),
+          "distinct_retire_edges": retire_edges[name],
+          "by_pc": {str(pc): count for pc, count in counts.items()},
+        }
+        for name, counts in retire_pcs.items()
+      },
+      "unmeasured_costs": {
+        "scalar_widen_cycles": None,
+        "lsu_and_bridge_wait_cycles": None,
+        "control_and_mfe_wait_cycles": None,
+        "reason": "Retirement PCs and FALU intervals do not distinguish LSU, scalar and control waits.",
+      },
     },
     "per_context": per_context,
     "rvv_service_sha256": _sha(svc_path),

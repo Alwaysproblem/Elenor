@@ -30,6 +30,7 @@ from hardware.coral_nexus.verification.checkers.cu_workloads_check import (
   SHORT_TAIL_SUITE_SCHEMA,
   W5_MATMUL_DUAL,
   WorkloadCase,
+  _inflight_spans,
   dense_steady_pair_cases,
   dual_contention_cases,
   enforce_facts_only,
@@ -1299,7 +1300,7 @@ def run_rvv_steady(builds: Path, packages: Path, out: Path, *, replay: bool) -> 
     replay=replay,
   )
   summary = {
-    "schema": "cn_cu_rvv_steady_suite/v1",
+    "schema": "cn_cu_rvv_steady_suite/v2",
     "verdict": "PASS",
     "workload": "rvv_steady",
     "target": "cu_c2_n3",
@@ -1313,6 +1314,8 @@ def run_rvv_steady(builds: Path, packages: Path, out: Path, *, replay: bool) -> 
   }
   if not replay:
     _write_json(out / "summary.json", summary)
+  elif parse_strict((out / "summary.json").read_text(encoding="utf-8")) != summary:
+    fail("rvv_steady: replay differs from published summary.json")
   return summary
 
 
@@ -1536,6 +1539,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # ---- Host unit tests (independent C047/C049 oracles + governance refusals) ----
+def test_inflight_windows_only_include_observed_uop_lifetimes() -> None:
+  # Out of order, overlapping owners, adjacent spans, and a one-edge hole.
+  # The gap is neither a FALU interval nor evidence of scalar work.
+  pairs = [
+    {"issue_edge": start, "return_edge": end, "ctx_slot": ctx}
+    for start, end, ctx in ((15, 16, 1), (2, 9, 0), (3, 6, 1), (10, 13, 0), (2, 4, 0))
+  ]
+  assert _inflight_spans(pairs) == [(2, 13), (15, 16)]
+
+
 def test_workloads_governance_refuses_threshold_design_and_enhanced() -> None:
   import pytest
 
