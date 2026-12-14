@@ -11,6 +11,13 @@
   logic [CONTEXT_COUNT-1:0][CU_PAIR_W-1:0] cu_task_pairs;
 `ifdef CN_CU_R5_EXEC
   logic [7:0][63:0] cu_operation;
+  logic [7:0][63:0] cu_op_rows[PROG_SLOTS][32];
+  logic [5:0] cu_phase_ordinal;
+  logic [CONTEXT_COUNT-1:0] cu_r5_open,cu_r5_drained;
+  logic [CONTEXT_COUNT-1:0][9:0] cu_r5_active;
+  logic [CONTEXT_COUNT-1:0][5:0] cu_r5_parent;
+  logic [CONTEXT_COUNT-1:0][3:0] cu_r5_fault;
+  assign cu_r5_reject=cu_r5_fault[0] | cu_r5_fault[1];
   logic cu_operation_valid;
   logic [18:0][63:0] cu_chain;
   logic cu_chain_valid;
@@ -48,6 +55,7 @@
 `ifdef CN_CU_R5_EXEC
     .stack_low_o(cu_stack_lows),.operations_o(cu_op_counts),.views_o(cu_view_counts),.chains_o(cu_chain_counts),
     .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
+    .operations(cu_op_rows),.phase_ordinal_o(cu_phase_ordinal),
     .query_view_i(5'd0),.view_o(),.view_valid_o(),
     .query_chain_i(cu_query_chain),.chain_o(cu_chain),.chain_valid_o(cu_chain_valid),
     .supported_o(cu_slot_supported),
@@ -158,6 +166,27 @@
       .program_ready_i(is_ready[cam] && is_resident[cam]),
       .task_setup_ready_i(w1_ticket_ready && frame_gen_match && bindings_ready && sp_bounds_ok),
       .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
+    // The physical table is selected by this admitted Context, not the helper head
+    // or a CAM number. E2 data and settlement use their original lane identities.
+    wire [7:0][63:0] ops[32];
+    for(genvar j=0;j<32;j++) assign ops[j]=cu_op_rows[phys][j];
+`ifdef CN_CU_MULTI
+    wire [4:0] selected_row=cu_selected_row[c];
+`else
+    wire [4:0] selected_row='0;
+`endif
+    cu_r5_parent_check #(.MULTI(CU_INSTANCES>1)) u_parent_check(
+      .clk,.rst_n,.live_i(cu_live[c]),.entry_i(core_entry_start_valid[c]),
+      .generation_i(core_per_ctx_gen[16*c+:16]),.text_base_i(lc_ctx_program_text_base[c*64+:64]),
+      .count_i(cu_op_counts[phys]),.operations_i(ops),.active_i(cu_r5_active[c]),
+      .open_i(cu_r5_open[c]),.open_chain_i(cu_chain_ordinal),.parent_i(cu_r5_parent[c]),
+      .shape_i(cu_chain),.selected_i(selected_row),
+      .accept_i(vme_e2_valid & vme_e2_is_tile & ~(vme_e2_ctx ^ {4{1'(c)}})),
+      .valid_i(vs_valid & ~(vs_ctx ^ {4{1'(c)}})),.fire_i(vs_fire),
+      .tn_i(vs_is_tn),.prev_vl_i(vs_prev_vl_nz),.accept_tag_i(vme_e2_tag_flat),.tag_i(vs_robtag),
+      .accept_pc_i(cu_phy_e2_pc),.pc_i(vs_pc),.mtype_i(vs_mtype),.vtype_i(vs_vtype),.drain_i(cu_phy_drain_row),
+      .accept_step_i(vme_e2_op_class),.step_i(vs_op_class),.tile_i(vs_tile_idx),.vl_i(cu_r5_vl),
+      .reject_o(cu_r5_fault[c]),.drained_o(cu_r5_drained[c]));
 `else
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
       .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
@@ -218,6 +247,8 @@
     .end_drain_i(cu_end_drained),
 `ifdef CN_CU_R5_EXEC
     .chain_valid_i(cu_chain_valid),.chain_i(cu_chain),
+    .phase_ordinal_i(cu_phase_ordinal),.direct_drained_i(cu_r5_drained),
+    .open_o(cu_r5_open),.active_chains_o(cu_r5_active),.parent_chain_o(cu_r5_parent),
     .move_view_ok_i(cu_move_view_ok),.move_offset_o(cu_move_offset),.move_len_o(cu_move_len),
 `endif
 `ifdef CN_CU_MULTI

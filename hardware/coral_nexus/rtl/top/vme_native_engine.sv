@@ -33,6 +33,9 @@ module vme_native_engine
   input logic [CONTEXT_COUNT-1:0] cu_live_i,cu_chain_i,
   output logic [CONTEXT_COUNT-1:0] cu_engine_closed_o,
   output logic [31:0] cu_instances_o32,
+`ifdef CN_CU_R5_EXEC
+  input logic [N-1:0] cu_r5_reject_i,
+`endif
 `ifdef CN_CU_MULTI
   input logic [CONTEXT_COUNT-1:0][3:0] cu_route_i,
   input logic [CONTEXT_COUNT-1:0] cu_isolated_i,
@@ -284,6 +287,15 @@ module vme_native_engine
             64'(mc_pc_i[i])-slot_text_base_i[s*64+:64]<slot_text_len_i[s*64+:64];
       exec_reject[i]=mc_inst_valid_i[i] && (!cu_live_i[c] || mc_ctx_gen_i[i]!=ctx_gen_i[c] || !pc_ok ||
         (matrix_op && (!cu_chain_i[c] || mc_clamp_viol_i[i] ||
+`ifdef CN_CU_R5_EXEC
+          // The same family/transition and actual settled parent check applies on N1
+          // and multi. Multi must additionally consume its exact selected E2 receipt.
+          cu_r5_reject_i[i] ||
+`ifdef CN_CU_MULTI
+          cu_reject_i[i] ||
+`endif
+          (cls==VME_OP_TILE_SEED && (mc_seed_kind_i[i]!=SETTLE_SEED_VTZERO || mc_frm_i[i]!=0)) ||
+`else
 `ifdef CN_CU_MULTI
           // Compare the settled mode and tile with this parent's accepted authorization.
           cu_reject_i[i] ||
@@ -294,6 +306,7 @@ module vme_native_engine
 `endif
           (cls==VME_OP_TILE_SEED && (!fp_mode || mc_seed_kind_i[i]!=SETTLE_SEED_VTZERO || mc_frm_i[i]!=0)) ||
           (cls==VME_OP_TILE_DRAIN_MV && !fp_mode) ||
+`endif
           cls inside {VME_OP_TILE_STORE,VME_OP_TILE_DISCARD})));
     end
   end

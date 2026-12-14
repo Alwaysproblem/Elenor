@@ -7,7 +7,13 @@ import json
 import pytest
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
-from hardware.coral_nexus.verification.checkers.cu_execution_check import _r5_waits, check_execution
+from hardware.coral_nexus.verification.checkers.cu_execution_check import (
+  _pe_masks,
+  _r5_waits,
+  _store_masks,
+  _visible_stores,
+  check_execution,
+)
 
 
 def _sample(blocks: int = 1, *, inplace: bool = False, refetch: bool = False, ctx: int = 0) -> dict:
@@ -352,3 +358,44 @@ def test_r5_wait_joins_by_incarnation_not_same_edge_serialization(parked):
   rows[0]["closure"].append(release)
   with pytest.raises(CaptureError, match="premature"):
     _r5_waits(rows, [action], {})
+
+
+def test_packed_store_requires_both_real_responses_and_exact_byte_enables():
+  # The second 11-column row straddles a 32-byte line. Both halves must be visible.
+  move = {"frame_offset": 0, "length": 264, "accepted": 50}
+  proof = {"l2_offset": 0, "runs": [
+    {"vector_store": True, "store_seq": 15, "l2_offset": 22, "byte_length": 22}
+  ]}
+  start = dict(op_seq=14, write=1, accepted=20, closed=30, address=4096, length=32)
+  end = dict(start, accepted=32, closed=40, address=4128)
+  assert _visible_stores(move, proof, [start, end], 4096, 90) == 40
+  with pytest.raises(CaptureError, match="missing visible"):
+    _visible_stores(move, proof, [start, dict(end, op_seq=13)], 4096, 90)
+  plan = [{"seq": 15, "pc": 40, "frame_offset": 22, "byte_length": 22}]
+  first = dict(ctx_slot=1, ctx_generation=3, op_seq=14, pc=40, addr=4096, enables=((1 << 10) - 1) << 22)
+  second = dict(first, addr=4128, enables=(1 << 12) - 1)
+  _store_masks([first, second], plan, {1: 4096}, {1: 3}, 0)
+  for dirty in (first["enables"] | 1 << 21, first["enables"] ^ 1 << 22):
+    with pytest.raises(CaptureError, match="Frame store"):
+      _store_masks([dict(first, enables=dirty), second], plan, {1: 4096}, {1: 3}, 0)
+
+
+def test_tk1_inactive_half_cannot_substitute_for_active_bytes():
+  progress = {"mac_steps": [{"seq": 1, "chain": 0, "tk": 1}]}
+  policy = {"chains": [{"m": 12, "n": 11}]}
+  owner = _sample()["admission"]["owner"]
+  beats = []
+  for block in range(4):
+    cols = 3 if block % 2 else 8
+    half = sum(3 << (4 * i) for i in range(cols))
+    for strip in range(2 if block >= 2 else 4):
+      beats.append({
+        "tag": 4 << 45, "pe_block": block, "strip": strip, "stage": "bf16_pe_accept",
+        "mask": half | (half << 32), "valid_lanes": 2 * cols,
+      })
+  rows = [{"owner": owner, "compute": beats}]
+  _pe_masks(rows, progress, policy, {0: 4}, True)
+  # Keep popcount and the aggregate 132 MACs, but exchange one live and one inactive byte.
+  beats[-1]["mask"] ^= 0b0101
+  with pytest.raises(CaptureError, match="incorrectly masked"):
+    _pe_masks(rows, progress, policy, {0: 4}, True)

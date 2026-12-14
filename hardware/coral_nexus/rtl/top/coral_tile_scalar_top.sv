@@ -221,12 +221,12 @@ module coral_tile_scalar_top
   logic [15:0] cu_phy_flag_valid;
   logic [1023:0] cu_phy_flag_tag;
   logic [79:0] cu_phy_flag_bits;
-  logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
   logic [31:0] cu_select_pc;
   logic cu_phy_fault,cu_select_fire;
 `else
   localparam int CU_INSTANCES=1;
 `endif
+  logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
   localparam int unsigned INSTALL_EPOCH_BITS=64;
   logic [PROG_SLOTS-1:0] cu_active_cam;
   logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes,cu_stack_tops;
@@ -236,6 +236,8 @@ module coral_tile_scalar_top
   logic [PROG_SLOTS-1:0][5:0] cu_op_counts,cu_view_counts;
   logic [PROG_SLOTS-1:0][3:0] cu_chain_counts;
   logic [PROG_SLOTS-1:0] cu_slot_supported;
+  logic [3:0] cu_r5_reject;
+  logic [3:0][7:0] cu_r5_vl;
 `endif
   logic [31:0] cu_helper_pc;
   logic [CONTEXT_COUNT-1:0] cu_live,cu_outstanding,cu_chain_active,cu_engine_closed,cu_legacy_eligible;
@@ -886,6 +888,7 @@ module coral_tile_scalar_top
     .io_ctx_rfDebugAddr(5'd0),
     .io_ctx_launchA0Data(core_launch_a0_data),
 `ifdef CN_CU_EXEC_N1
+    .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
@@ -903,7 +906,7 @@ module coral_tile_scalar_top
     .io_ctx_cuScalarIsolate(cu_scalar_isolate),
     .io_ctx_cuBusy(cu_phy_busy),.io_ctx_cuCommitValid(cu_phy_commit_valid),.io_ctx_cuCommitTag(cu_phy_commit_tag),
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
-    .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),.io_ctx_cuSelectPc(cu_select_pc),
+    .io_ctx_cuSelectPc(cu_select_pc),
     .io_ctx_cuIntervene(cu_intervene),.io_ctx_cuInstances(cu_instance_count),.io_ctx_cuFault(cu_phy_fault),
 `endif
     .io_cuExec_issue_valid(new_valid),.io_cuExec_issue_ready(new_head && nx_issue_ready),
@@ -1125,7 +1128,11 @@ module coral_tile_scalar_top
     ,.io_ctx_vmeSettlePc_flat(vs_pc)
     ,.io_ctx_vmeSettleCtx_flat(vs_ctx)
     ,.io_ctx_vmeSettleCtxGen_flat(vs_ctx_gen)
+`ifdef CN_CU_R5_EXEC
+    ,.io_ctx_vmeSettleStateVl_flat(cu_r5_vl)
+`else
     ,.io_ctx_vmeSettleStateVl_flat()
+`endif
     ,.io_ctx_vmeSettleRobTag_flat(vs_robtag)
     ,.io_ctx_modePolicyReject_flat(vme_mode_reject)
     ,.io_ctx_cnFlagsValid_flat(rvv_fl_valid)
@@ -2953,6 +2960,9 @@ module coral_tile_scalar_top
 `ifdef CN_CU_EXEC_N1
     .cu_exec_session_i,.cu_live_i(cu_live),.cu_chain_i(cu_chain_active),
     .cu_engine_closed_o(cu_engine_closed),.cu_instances_o32(cu_hw_instances_o32),
+`ifdef CN_CU_R5_EXEC
+    .cu_r5_reject_i(cu_r5_reject),
+`endif
 `ifdef CN_CU_MULTI
     .cu_route_i(cu_phy_route),.cu_reject_i(cu_route_reject),.cu_instances_i(cu_instance_count),
     .cu_fault_i(cu_phy_fault || cu_fill_fault || |cu_intervene),

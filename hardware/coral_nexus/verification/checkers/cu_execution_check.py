@@ -16,6 +16,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   events,
   fail,
   owner_key,
+  read_r5_entry,
   uint,
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
@@ -498,29 +499,93 @@ def _visible_stores(move: dict, proof: dict, vectors: list[dict], base: int, rea
   """The bus carries aligned spans. Match each exact final store by its own dynamic ordinal."""
   lo = base + move["frame_offset"]
   hi = lo + move["length"]
-  stores = {}
+  stores: dict[int, list[dict]] = defaultdict(list)
   for v in vectors:
     if not v["write"] or v["address"] >= hi or v["address"] + v["length"] <= lo:
       continue
     if v["closed"] >= move["accepted"] and v["accepted"] <= read_done:
       fail("Frame source reused before local read closure or store not visible before submit")
     if v["closed"] < move["accepted"]:
-      stores[v["op_seq"]] = v
+      stores[v["op_seq"]].append(v)
   last = None
   for run in proof["runs"]:
     if not run["vector_store"]:
       # Scalar stores have no vector response tap. Never credit a different covering store.
       continue
-    store = stores.get(run["store_seq"] - 1)
     start = lo + run["l2_offset"] - proof["l2_offset"]
-    if (
-      store is None
-      or store["address"] > start
-      or store["address"] + store["length"] < start + run["byte_length"]
-    ):
+    # A packed short row can straddle two aligned bank spans. Both must
+    # belong to this exact store; a peer write to the same line is not coverage.
+    end = start + run["byte_length"]
+    for store in sorted(stores[run["store_seq"] - 1], key=lambda s: s["address"]):
+      if store["address"] <= start < store["address"] + store["length"]:
+        start = store["address"] + store["length"]
+        last = max(last or 0, store["closed"])
+    if start < end:
       fail("missing visible final store for the delivered value version")
-    last = max(last or 0, store["closed"])
   return last
+
+
+def _store_masks(
+  observed: list[dict], planned: list[dict], bases: dict[int, int], owners: dict[int, int], text: int
+) -> None:
+  """Match every SRAM byte enable, including across row boundaries, by dynamic store."""
+  remaining = {}
+  for ctx, gen in owners.items():
+    for write in planned:
+      addr = bases[ctx] + write["frame_offset"]
+      stop = addr + write["byte_length"]
+      while addr < stop:
+        line = addr & ~31
+        hi = min(stop, line + 32)
+        key = (ctx, gen, write["seq"] - 1, text + write["pc"], line)
+        remaining[key] = ((1 << (hi - addr)) - 1) << (addr - line)
+        addr = hi
+  for beat in observed:
+    key = tuple(beat[k] for k in ("ctx_slot", "ctx_generation", "op_seq", "pc", "addr"))
+    mask = remaining.get(key, 0)
+    if not beat["enables"] or beat["enables"] & ~mask:
+      fail("duplicate, foreign or inactive Frame store lane")
+    remaining[key] = mask & ~beat["enables"]
+  if any(remaining.values()):
+    fail("missing active Frame store bytes")
+
+
+def _pe_masks(rows: list[dict], progress: dict, policy: dict, owners: dict[int, int], multi: bool) -> None:
+  """Check all four 8x8 blocks. A strip spans two rows, each cell has four byte strobes."""
+  from hardware.coral_nexus.verification.checkers.cu_multi_check import _tag_key
+
+  masks = {}
+  for step in progress["mac_steps"]:
+    chain = policy["chains"][step["chain"]]
+    for block in range(4):
+      cols = min(8, max(0, chain["n"] - (block & 1) * 8))
+      cell = (1 << (2 * step["tk"])) - 1
+      half = sum(cell << (4 * j) for j in range(cols))
+      for strip in range(4):
+        start = (block // 2) * 8 + strip * 2
+        mask = sum(half << (32 * i) for i in range(2) if start + i < chain["m"])
+        if mask:
+          for ctx, gen in owners.items():
+            masks[ctx, gen, step["seq"] - 1, block, strip] = mask
+  for row in rows:
+    for pe in events(row, "compute"):
+      if multi:
+        ctx, gen, seq = _tag_key(uint(pe, "tag"))
+        if owner_key(row["owner"])[1:3] != (ctx, gen):
+          fail("PE owner differs from active lease")
+      else:
+        ctx, gen, seq = uint(pe, "ctx_slot"), uint(pe, "ctx_generation"), uint(pe, "op_seq")
+      key = ctx, gen, seq, uint(pe, "pe_block", 2), uint(pe, "strip", 2)
+      expected = masks.pop(key, 0)
+      if (
+        pe["stage"] != "bf16_pe_accept"
+        or not expected
+        or (multi and uint(pe, "mask") != expected)
+        or uint(pe, "valid_lanes") * 2 != expected.bit_count()
+      ):
+        fail("unowned, repeated or incorrectly masked BF16 MAC")
+  if masks:
+    _missing("missing active matrix lanes")
 
 
 def check_r5_delivery(
@@ -550,6 +615,15 @@ def check_r5_delivery(
   # This authenticates the live owner, credit and every leg through local response,
   # remote ACK, move terminal and durable publication, including the segment generations.
   facts = _check_services(common, tasks, work=demands, outcome="done", multi=multi)
+  if any(chain["family"] == "c048_tm12" for chain in policy["chains"]):
+    owners = {t["owner"]["ctx_slot"]: t["owner"]["ctx_generation"] for t in tasks}
+    _, writes = read_r5_entry(
+      passive.parent / "probe/r5_entry.jsonl",
+      instances=instances,
+      last_edge=window["status"]["0"]["posedge_count"],
+    )
+    _store_masks(writes, progress["vector_stores"], facts["frame_bases"], owners, program.setup.text_base)
+    _pe_masks(rows, progress, policy, owners, multi)
   releases = _r5_waits(common, facts["actions"], policy) if multi else {}
   result = []
   for task in tasks:

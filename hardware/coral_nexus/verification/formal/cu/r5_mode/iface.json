@@ -1,0 +1,44 @@
+{
+  "module": "cu_r5_mode_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {
+      "name": "tail_i",
+      "width": 1
+    },
+    {
+      "name": "mac_i",
+      "width": 1
+    },
+    {
+      "name": "ref_fp_i",
+      "width": 1
+    },
+    {
+      "name": "ref_tk1_i",
+      "width": 1
+    },
+    {
+      "name": "ref_tk2_i",
+      "width": 1
+    },
+    {
+      "name": "tail_fp_i",
+      "width": 1
+    },
+    {
+      "name": "tail_tk1_i",
+      "width": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "allow_o",
+      "width": 1
+    },
+    {
+      "name": "two_o",
+      "width": 1
+    }
+  ]
+}

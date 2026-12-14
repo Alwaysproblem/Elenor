@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail, read_pair
@@ -50,6 +51,7 @@ from .run import (
   _write_json,
   drive_group,
 )
+from .rvv_store_guard import probe_session
 
 
 class _Port(RtlTileBackend):
@@ -491,20 +493,25 @@ def _capture_error(out: Path, exc: CaptureError) -> int:
 
 def run_inputs(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
   launch = prepare_inputs(doc, scenario, config, library, mask)
+  policy = launch.program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]
+  # A correct host extent alone cannot reveal a store to a row's inactive lanes.
+  check_masks = any(chain["family"] == "c048_tm12" for chain in policy["chains"])
   try:
     for mode in ("normal", "passive"):
-      _run(
-        launch.program,
-        launch.library,
-        launch.identity,
-        launch.inputs,
-        launch.budget,
-        {},
-        False,
-        out / mode,
-        out / "normal" if mode == "passive" else None,
-        receipt_sha256=launch.receipt_sha256,
-      )
+      capture = mode == "passive" and check_masks
+      with probe_session(out / "probe") if capture else nullcontext():
+        _run(
+          launch.program,
+          launch.library,
+          launch.identity,
+          launch.inputs,
+          launch.budget,
+          {},
+          False,
+          out / mode,
+          out / "normal" if mode == "passive" else None,
+          receipt_sha256=launch.receipt_sha256,
+        )
     result = regrade_inputs(launch, out)
   except CaptureError as exc:
     return _capture_error(out, exc)

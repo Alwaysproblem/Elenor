@@ -1,0 +1,11 @@
+--- a/vme/cu_r5_parent_check.sv
++++ b/vme/cu_r5_parent_check.sv
+@@ -92,7 +92,7 @@
+         expected_step[i]==step_i[i] && expected_pc[i]==pc_i[i] && expected_chain[i]==parent_i;
+     wire sequence_ok=seed ? !prior.seeded : prior.seeded && prior.mt==tile_i[i] &&
+         (mac ? prior.rows==0 && next_k<={1'b0,current.k} :
+-         prior.consumed==current.k && (drain_i[i] & 32'h87ff_fff0)==0 &&
++         (drain_i[i] & 32'h87ff_fff0)==0 &&
+          drain_i[i][30:27]==tile_i[i] && |(current.row_mask & row_bit) && !(|(prior.rows & row_bit)));
+     // The FP32 transport is a whole physical row. MAC TN and the subsequent
+     // narrowing/store VL, not this transport width, determine effective columns.

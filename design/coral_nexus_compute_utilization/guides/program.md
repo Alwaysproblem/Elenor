@@ -121,14 +121,14 @@ CN_BUILD_CU_R5=1 "$H/scripts/cn.sh" build --config "$CFG" --out "$E/build"
 
 ```bash
 H=hardware/coral_nexus
-E=out/coral_nexus/T026/value-YAbJKa
+E=out/coral_nexus/T027/short-TqsC0B
 O=$(mktemp -d out/coral_nexus/input-replay-XXXXXX)
-"$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/novel.yaml" \
+"$H/scripts/cn.sh" cosim --scenario "$E/trial-1/plans/B.yaml" \
   --config "$H/configs/cu_c2_n1.yaml" --backend rtl --rtl-tile-mask 0x1 \
   --library "$E/libs/n1/libcn_cosim.so" --out "$O"
 ```
 
-上面是 [Context 1 选 A 槽](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/novel.yaml)的 `2X+2`。`inputs` 给出每个只读全局名的 `path` 与 `sha256`，字节数与权限均按封印检查。N=1 不改全局名；N>1 的 Context 0 仍用原名，Context 1 加 `ctx1_`。见[反序双 Task](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/quota.yaml)。多实例输出文件始终带 `ctx0_` 或 `ctx1_`，不能按回包顺序或 flags 归属。
+上面是 [B 的短尾输入](../../../out/coral_nexus/T027/short-TqsC0B/trial-1/plans/B.yaml)，Context 0 选 A 槽。`inputs` 给出每个只读全局名的 `path` 与 `sha256`，字节数与权限均按封印检查。N=1 不改全局名；N>1 的 Context 0 仍用原名，Context 1 加 `ctx1_`。历史例子：[Context 1 选 A 槽执行 `2X+2`](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/novel.yaml)、[反序双 Task](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/plans/quota.yaml)。多实例输出文件始终带 `ctx0_` 或 `ctx1_`，不能按回包顺序或 flags 归属。
 
 **退出码与判定。** 此例预期返回 1（受控完成、未授予 PASS）。`report.json` 应为 `execution=DONE`，`numerics`、`performance`、`verdict` 均为 `NOT_EVALUATED`，没有 `run_end.json`。检查 `normal/`、`passive/` 的 `Y.bin`、`window.json`、`services.json` 及 `retirements.jsonl`。同为 1 的 `FAIL` 是错误，不是一次未评分的成功交付。超时返回 2；输入非法返回 3。
 
@@ -155,3 +155,17 @@ N=3 两 Task 各申请 2 台，首次[旧判据失败](../../../out/coral_nexus/
 **功能证据。** [10 组实库窗口](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/verified.json)独立按 C047 比特模型核对输出和分账 flags。纯矩阵 486 条退休、16 次直接 drain store；相同输入的原地与非原地 ReLU 逐字节一致，且不同于纯矩阵。另保留不同输入的 Context 1 对照。纯矩阵、双子区仿射、反序双 Task 各 16 个反例均被拒绝，含迟到旧 ACK、错代、错误写入内容、缺读、提前发布和陈旧值图。[10 份 Perfetto 与双槽反汇编](../../../out/coral_nexus/T026/value-YAbJKa/trial-2/derived/)覆盖 121,524 个发射采样拍和 22,567 条退休记录。未评估性能。
 
 **2026-12-15 [收据](../../../out/coral_nexus/T026/value-YAbJKa/receipt.json)。** `sources verify` 224 项、W5 646 项、W7 668 项通过，248 项定向测试已包含。隔离 validator 1,786 项通过（其中 29 项在锁定容器补跑），一项 prefill 不适用。改动文件钩子通过，全量钩子保留基线失败。LeanHardware 冷重放只覆盖现有入口组合门，不代表整机时序证明。归档 `~/.local/share/coral-nexus/archives/T026/value-YAbJKa.tar.gz`，SHA-256 `7054090cf263a66f5f1e0cbc74fc3da29e71da44f73d1d61bafa6f4a821cb6d5`。空目录解包后 `bash out/coral_nexus/T026/value-YAbJKa/archive.sh replay`，断网只读两次重算一致；实库、控制面、输入、进展证明、服务记录、输出、形式收据逐一撤去均返回 2。
+
+### T027：短尾模式与有效范围
+
+**重放。** 上面的 B 使用 `cu_c2_n1`。重放 [C](../../../out/coral_nexus/T027/short-TqsC0B/trial-1/plans/C.yaml) 时，换用 `C.yaml`、`cu_c2_n3.yaml`、`libs/n3/libcn_cosim.so` 和新输出目录。两个目标使用[同一算式](../../../hardware/coral_nexus/kernels/library/cu/cu_short_tail.inc)和显式 VRF 来源，不使用预装。进展证明的 `mac_steps` 记录每步之前已消耗的 K，`vector_stores` 记录动态指令、相对 PC 与 Frame 字节区间。T026 的 v5 证明尚无这两项，旧包在原归档重放；当前源码须重新封包并绑定新库。接口封印、表 v3 与旧策略不变。
+
+**授权与有效范围。** [C048 模式表](../../../hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json)与 reference 分开。B 按唯一操作窗口核对实际父指令，不插入 selector；C 还须消费本链的相邻选择。两者都核对 E2 身份、实际模式转换、K 进度和不可重复的行号。A、B 输入分别为 K 主序 `5×12`（120 B）、`5×11`（110 B）。一次 seed 后执行 5 个 `BF16-TAIL` TK1 步，每步 132 个有效 MAC。`FP32-TAIL` 每行搬运 16 个物理元素，只对前 11 列收窄并写入，12 行正好 264 B。物理槽和填充不算有效工作。
+
+**实测。** [8 组独立复判](../../../out/coral_nexus/T027/short-TqsC0B/trial-1/verified.json)包括两组满块对照。短尾的普通、异常和精确输入各在 B、C 运行一次，输出逐字节一致，VME/RVV flags 分别为 `0/1`、`20/5`、`0/0`。每次 12 条 store 在 SRAM 上分成 20 次写入，按动态指令逐字节比对 `probe/r5_entry.jsonl`，不能仅比较 HBM。B 逐块逐条带核对有效数量，C 还比对 PE 字节掩码。63 个反例均被拒绝，包括末行少一列、相邻哨兵多写一字节、等数量错位和错代。开关探针的窗口、退休、服务与结果相同；[反汇编与 Perfetto](../../../out/coral_nexus/T027/short-TqsC0B/trial-1/derived/)按实测拍复核 4,874 条退休记录。无性能判定。
+
+**反证与形式边界。** [实体 Zvt 台架](../../../out/coral_nexus/T027/short-TqsC0B/poison-1/evidence/run.log)把无效行、列及第二 K 半区填为 sNaN，五步 flags 均为 0；将 sNaN 移入有效末行后五步均置 NV。两路背压下各交付 48 个子结果、192 个 FP32 字。父授权台架核对 49 对转换，额外 K、提前 drain、错误 TN 与模式族混用四个变异均被检出。[模式组合门](../../../out/coral_nexus/T027/short-TqsC0B/gates/formal/mode/cold/result.json)固定目标冷重放 `PROVED`，相同规格拒绝错族变异。K 不越界与逐行结清另有[抽象证明](../../../hardware/coral_nexus/verification/formal/cu/R5Tail.lean)。完整时序导入 `BLOCKED`：父检查和读出路径含不支持的非整数或非打包类型，展开的两个核均遇到 `DisallowedPortDefault`，不宣称整机证明。
+
+**2026-12-15 [功能收据](../../../out/coral_nexus/T027/short-TqsC0B/receipt.json)。** 物化树 `d6d3a1f5…`，`cn sources verify` 230 项和 `cu verify` 通过。注册 W2/W3/CU/W5/W7 分别为 244/178/32/648/668 项，节点去重后 1,761 项通过。W2 首轮 242 项通过，C026 共享 fixture 超时影响 2 项；不调高超时，单独重跑[整个文件](../../../out/coral_nexus/T027/short-TqsC0B/gates/w2-c026-replay/abi.xml) 3 项通过。W3 的 1 项 ABI 跳过在锁定容器补跑通过。隔离 validator 去重后 1,804 项通过（含 29 项锁定容器补跑），1 项 prefill 不适用。改动文件钩子通过，全仓钩子仍有基线失败。
+
+归档 `~/.local/share/coral-nexus/archives/T027/short-TqsC0B.tar.gz`，SHA-256 `30c122f67adfc4a9c85dcddfaaae1283466edfd74a93622c8f8c1635c8b77e28`。空目录解包后执行 `bash out/coral_nexus/T027/short-TqsC0B/archive.sh replay`，断网只读两次重算一致；逐一撤去库、编译控制面、输入、进展证明、服务记录、输出、写使能流或形式收据均返回 2。

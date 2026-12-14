@@ -1118,7 +1118,7 @@ def test_r5_both_linked_slots_need_distinct_progress_and_verified_target(r5_pack
     ("bank_charge", "CU_FRAME_RESOURCE"),
     ("control", "CU_MOVE_UNBOUND"),
     ("placement", "CU_VIEW_RANGE"),
-    ("selected_mode", "CU_UNSUPPORTED_FEATURE"),
+    ("selected_mode", "CU_SELECT_MODE"),
     ("parent_window", "CU_OPERATION_PC"),
     ("k_extent", "CU_CHAIN_K_COUNT"),
     ("view_pc", "CU_VIEW_ACCESS"),

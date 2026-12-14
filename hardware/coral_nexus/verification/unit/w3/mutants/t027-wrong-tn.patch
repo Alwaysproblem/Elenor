@@ -1,0 +1,11 @@
+--- a/vme/cu_r5_parent_check.sv
++++ b/vme/cu_r5_parent_check.sv
+@@ -98,7 +98,7 @@
+     // narrowing/store VL, not this transport width, determine effective columns.
+     wire parent_ok=bound && tag_match && $onehot(permits) && authority && prior_mode==observed &&
+         pc_i[i][1:0]==0 && 64'(pc_i[i])>=text_base_i && tile_i[i][1:0]==0 && sequence_ok &&
+-        vl_i[i]==(mac ? 8'(current.n) : 8'd16);
++        (mac || vl_i[i]==8'd16);
+     wire config_op=step_i[i]==VME_OP_MSET || step_i[i]==VME_OP_MSET_DIM;
+     wire family_live=|(active_i & (tail_mode ? tail : ~tail));
+     wire config_ok=family_live && observed!=R5_NONE &&

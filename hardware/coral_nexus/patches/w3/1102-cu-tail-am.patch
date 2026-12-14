@@ -1,0 +1,62 @@
+diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
+--- a/hdl/verilog/rvv/design/Zvt/zvt.sv
++++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
+@@ -189,6 +189,9 @@
+     logic [`CN_OWNER_ID_WIDTH-1:0] owner;
+     logic [`CN_CTX_GEN_TAG_WIDTH-1:0] generation;
+     logic [$clog2(`NUM_MT)-1:0] arch_mt;
++`ifdef CN_CU_R5_EXEC
++    logic [4:0] rows;
++`endif
+   } cu_key_t;
+   typedef struct packed {
+     cu_key_t key;
+@@ -209,6 +212,10 @@
+   wire cu_mac = uop[0].uop_funct3 == OPFVV && uop[0].uop_funct6.ari_funct6 == VTXMMXTVV;
+   wire cu_head_cancel = !cu_clear && uopVld[0] && ctx_cancel_active_i[uop[0].owner_id];
+   assign cu_key.txn = cu_txn_i;
++`ifdef CN_CU_R5_EXEC
++  // Bind the physical row extent to the same owner and transaction through release.
++  assign cu_key.rows = 5'(uop[0].tm);
++`endif
+   assign cu_key.owner = uop[0].owner_id;
+   assign cu_key.generation = uop[0].rob_tag[`CN_TAG_CTX_GEN_MSB:`CN_TAG_CTX_GEN_LSB];
+   assign cu_key.arch_mt = cu_drain ? uop[0].tss.tile : uop[0].dst_index[4:1];
+@@ -223,7 +230,12 @@
+     cu_bad = uop[0].is_lsu || !(cu_seed || cu_mac || cu_drain) ||
+              cu_key.owner != uop[0].rob_tag[`CN_OWNER_ID_WIDTH-1:0] ||
+              cu_key.generation != ctx_gen_i[cu_key.owner] ||
+-             cu_key.arch_mt[1:0] != '0 || uop[0].eew_mt != EEW32 || uop[0].tm != `TE;
++             cu_key.arch_mt[1:0] != '0 || uop[0].eew_mt != EEW32 ||
++`ifdef CN_CU_R5_EXEC
++             !(uop[0].tm inside {12, `TE}) || (uop[0].tm == 12 && uop[0].tk != 1);
++`else
++             uop[0].tm != `TE;
++`endif
+     if (cu_seed) begin
+       if (uop[0].dst_index[0] || !uop[0].first_uop_valid || !uop[0].last_uop_valid ||
+           uop[0].vstart != 0 || uop[0].uop_index != 0) cu_bad = 1'b1;
+@@ -238,7 +250,12 @@
+     if (cu_mac) begin
+       if (!uop[0].dst_index[0] || uop[0].sew != SEW16 || !uop[0].altfmt ||
+           uop[0].mtwiden != 2 || !(uop[0].tk inside {1,2}) ||
+-          !(uop[0].vl inside {8,12,16}) || uop[0].vstart != 0) cu_bad = 1'b1;
++`ifdef CN_CU_R5_EXEC
++          (uop[0].tm == 12 ? (uop[0].vl == 0 || uop[0].vl > `TE) : uop[0].vl != `TE) ||
++`else
++          !(uop[0].vl inside {8,12,16}) ||
++`endif
++          uop[0].vstart != 0) cu_bad = 1'b1;
+       for (int k = 0; k < `ZVT_LMUL; k++) begin
+         if (uopVld[k] && (uop[k].rob_tag != uop[0].rob_tag || uop[k].owner_id != cu_key.owner ||
+             uop[k].is_lsu || uop[k].uop_funct3 != OPFVV || uop[k].uop_funct6.ari_funct6 != VTXMMXTVV ||
+@@ -311,6 +328,9 @@
+     .clk_i(clk), .rst_ni(rst_n), .flush_i(cu_clear), .cancel_i(cu_cancel),
+     .req_valid_i(cu_req_valid), .req_ready_o(cu_req_ready),
+     .req_bank_i(cu_bank_i), .req_txn_i(cu_txn_i), .req_row_i(uop[0].tss.index),
++`ifdef CN_CU_R5_EXEC
++    .req_rows_i(cu_key.rows),
++`endif
+     .req_child_i(uop[0].uop_index[1:0]), .req_tag_i(uop[0].rob_tag), .req_meta_i(cu_req_meta),
+     .rd_valid_o(cu_d_valid), .rd_ready_i(cu_d_ready), .rd_bank_o(cu_d_bank),
+     .rd_txn_o(cu_d_txn), .rd_row_o(cu_d_row), .rd_col_o(cu_d_col), .rd_data_i(cu_d_data),

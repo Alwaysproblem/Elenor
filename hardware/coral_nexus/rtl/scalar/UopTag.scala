@@ -388,10 +388,18 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   val cuFlagBits    = p.cuMulti.map(m => Output(UInt((m.flags * 5).W)))
   val cuFault       = p.cuMulti.map(_ => Output(Bool()))
   val cuInstances   = p.cuMulti.map(m => Output(UInt(log2Ceil(m.slots + 1).W)))
-  val cuE2Pc        = p.cuMulti.map(_ => Output(UInt((p.instructionLanes * p.programCounterBits).W)))
-  val cuDrainRow    = p.cuMulti.map(_ => Output(UInt((p.instructionLanes * p.xlen).W)))
+  val cuE2Pc        = Option.when(p.cuLaneObs)(Output(UInt((p.instructionLanes * p.programCounterBits).W)))
+  val cuDrainRow    = Option.when(p.cuLaneObs)(Output(UInt((p.instructionLanes * p.xlen).W)))
 
-  def connectCu(child: CuMultiPorts): Unit = p.cuMulti.foreach { _ =>
+  def connectCu(child: CuMultiPorts): Unit = {
+    if (p.cuLaneObs) {
+      cuE2Pc.get := child.cuE2Pc.get
+      cuDrainRow.get := child.cuDrainRow.get
+    }
+    connectCuMulti(child)
+  }
+
+  private def connectCuMulti(child: CuMultiPorts): Unit = p.cuMulti.foreach { _ =>
     child.cuRoute.get := cuRoute.get
     child.cuBank.get := cuBank.get
     child.cuTxn.get := cuTxn.get
@@ -426,8 +434,6 @@ class CuMultiPorts(p: Parameters) extends Bundle {
     cuFlagBits.get := child.cuFlagBits.get
     cuFault.get := child.cuFault.get
     cuInstances.get := child.cuInstances.get
-    cuE2Pc.get := child.cuE2Pc.get
-    cuDrainRow.get := child.cuDrainRow.get
   }
 }
 

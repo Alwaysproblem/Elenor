@@ -71,16 +71,25 @@ def _csrs(multi: bool = False) -> dict[int, str]:
 
 @lru_cache(maxsize=1)
 def _reference_modes() -> tuple[tuple[int, int], tuple[int, int]]:
-  # Only the full-M reference modes with TK2 input pairs are executable here.
+  # Legacy v1/v2 only support full-M reference modes with TK2 input pairs.
   modes = {r["name"]: (r["mtype"], r["vtype"]) for r in mode_tables()["reference"]["modes"] if r["enabled"]}
   return modes["FP32-MAC"], modes["BF16-MAC-TK2"]
 
 
-@lru_cache(maxsize=1)
-def _reference_transitions() -> frozenset[tuple[str, str]]:
+@lru_cache(maxsize=4)
+def _family_modes(family: str) -> dict[tuple[int, int], dict[str, Any]]:
+  return {
+    (int(r["mtype"]), int(r["vtype"])): r
+    for r in mode_tables()[family]["modes"]
+    if r["enabled"] is True
+  }
+
+
+@lru_cache(maxsize=4)
+def _family_transitions(family: str) -> frozenset[tuple[str, str]]:
   return frozenset(
     (row["from"], row["to"])
-    for row in mode_tables()["reference"]["transitions"]
+    for row in mode_tables()[family]["transitions"]
     if row["from"] != "CLEARED" or row.get("restore") is True
   )
 
@@ -113,28 +122,30 @@ def check_r5_policy(
   )
 
 
-def _check_r5_supported_subset(policy: dict[str, Any]) -> None:
-  """Fail closed on operand preload and unproved matrix modes or tails."""
+def _check_r5_supported_subset(policy: dict[str, Any], target: dict[str, Any]) -> None:
+  """Fail closed on operand preload and unproved matrix shapes."""
+  phys_tn = int(target["capabilities"]["block_geometry"]["logical_output_mn"][1])
   for idx, chain in enumerate(policy["chains"]):
     if chain["source"] != "vrf":
       raise PackageError(
         "CU_UNSUPPORTED_FEATURE", f"chains[{idx}].source", "operand preload requires T029 audit"
       )
-    if chain["family"] != "reference":
-      raise PackageError(
-        "CU_UNSUPPORTED_FEATURE", f"chains[{idx}].family", "c048_tm12 tail family requires T027 audit"
-      )
-    if chain["m"] != _DRAIN_ROWS or chain["n"] != _DRAIN_ROWS:
-      raise PackageError(
-        "CU_UNSUPPORTED_FEATURE", f"chains[{idx}]", "partial-block M/N requires T027 audit"
-      )
-  for idx, row in enumerate(policy["operations"]):
-    expected_mode = "BF16-MAC-TK2" if row["step"] == "mac" else "FP32-MAC"
-    if row["mode"] != expected_mode:
+    family = chain["family"]
+    tms = {int(r["tm"]) for r in _family_modes(family).values()}
+    if len(tms) != 1:
+      raise PackageError("CU_CHAIN_FAMILY", f"chains[{idx}].family", "inconsistent mode-table TM")
+    tm = next(iter(tms))
+    if chain["m"] != tm:
       raise PackageError(
         "CU_UNSUPPORTED_FEATURE",
-        f"operations[{idx}].mode",
-        f"mode {row['mode']!r} requires T027 audit (only full-block reference TK2 is supported)",
+        f"chains[{idx}].m",
+        f"{family} VRF requires effective m == physical tm ({tm})",
+      )
+    if family == "reference" and chain["n"] != phys_tn:
+      raise PackageError(
+        "CU_UNSUPPORTED_FEATURE",
+        f"chains[{idx}].n",
+        f"reference VRF requires full physical n ({phys_tn})",
       )
 
 
@@ -252,10 +263,17 @@ def _settle(ranges: list[tuple[int, int]], start: int, end: int) -> None:
 class _Chain:
   owner: _Owner
   binding: ChainBinding | None
+  family: str = "reference"
+  rows: int = _DRAIN_ROWS
+  cols: int = _DRAIN_ROWS
+  k_total: int | None = None
+  k_done: int = 0
   last: str = "open"
   read_rows: int = 0
   stored: int = 0
   base: int | None = None
+  a_source: tuple[int, int] | None = None
+  b_source: tuple[int, int] | None = None
 
 
 class _MatrixProof:
@@ -319,7 +337,18 @@ class _MatrixProof:
       except PackageError as exc:
         _fail(exc.code, pc, exc.field)
     self.unopened.discard(slot)
-    self.live[action] = _Chain((action, incarnation), binding)
+    if self.v3:
+      spec = self.chain_specs[self.chains.index(action)]
+      self.live[action] = _Chain(
+        (action, incarnation),
+        binding,
+        family=spec["family"],
+        rows=spec["m"],
+        cols=spec["n"],
+        k_total=spec["k"],
+      )
+    else:
+      self.live[action] = _Chain((action, incarnation), binding)
 
   def select(self, index: int, pc: int, seq: int, mode: str) -> None:
     if self.v3 and self.single_instance:
@@ -361,7 +390,7 @@ class _MatrixProof:
     if self.checked is not None:
       if chain is None or chain.binding is None or self.selector is None:
         _fail("CU_SELECT_MISSING", pc, "matrix parent requires an adjacent selector")
-      parent = MatrixParent(chain.binding, seq, pc, step, mode, mt, row)
+      parent = MatrixParent(chain.binding, seq, pc, step, mode, mt, row, vl if self.v3 else None)
       try:
         receipt = self.selector.present(parent, stage="E2", ready=True, direct_row=direct_row)
       except PackageError as exc:
@@ -370,7 +399,7 @@ class _MatrixProof:
       if step == "drain":
         slot = chain.binding.logical_slot
         if not chain.read_rows and any(
-          c.binding is not None and c.binding.logical_slot == slot and 0 < c.read_rows < _DRAIN_ROWS
+          c.binding is not None and c.binding.logical_slot == slot and 0 < c.read_rows < c.rows
           for c in self.live.values()
         ):
           _fail("CU_DRAIN_BUSY", pc, "another bank still needs this slot's drain buffer")
@@ -394,11 +423,12 @@ class _MatrixProof:
       or chain.owner != owner
       or chain.last != "drain"
       or row is None
-      or length != _ROW_BYTES
+      or not 0 <= row < chain.rows
+      or length != 2 * chain.cols
       or chain.stored & (1 << row)
     ):
       _fail("CU_DRAIN", pc, "duplicate, stale or invalid drain row")
-    base = start - _ROW_BYTES * row
+    base = start - (2 * chain.cols) * row
     if chain.base is not None and chain.base != base:
       _fail("CU_DRAIN", pc, "one chain's rows do not form one ordered output")
     chain.base = base
@@ -407,7 +437,12 @@ class _MatrixProof:
 
   def end(self, ordinal: int, pc: int) -> None:
     chain = self.live.get(self.chains[ordinal]) if ordinal < len(self.chains) else None
-    if chain is None or chain.last != "drain" or chain.stored != (1 << _DRAIN_ROWS) - 1:
+    if (
+      chain is None
+      or chain.last != "drain"
+      or chain.stored != (1 << chain.rows) - 1
+      or (chain.k_total is not None and chain.k_done != chain.k_total)
+    ):
       _fail("CU_CHAIN_ORDER", pc, "END before complete matrix drain or wrong chain")
     if self.selector is not None:
       assert chain.binding is not None
@@ -505,7 +540,7 @@ def inspect_cu_progress(
       validate_frame_envelope(frame_envelope, "$")
       if frame_envelope["reserved_bytes"] != policy["frame_bytes"]:
         raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope.reserved_bytes")
-      _check_r5_supported_subset(policy)
+      _check_r5_supported_subset(policy, target)
       proof = OutputProof(policy)
       single_instance = target["capabilities"]["physical_instance_count"] == 1
     else:
@@ -571,7 +606,16 @@ def inspect_cu_progress(
   stream = OperandProof(policy, matrix.chains) if multi and operand_stream(policy) else None
   seq = 0
   modes: tuple[int, int] | None = None
+  mode_row: dict[str, Any] | None = None
+  mode_family: str | None = None
   mode_name = "NONE"
+  phys_tn = (
+    int(target["capabilities"]["block_geometry"]["logical_output_mn"][1])
+    if v3 and target is not None
+    else _DRAIN_ROWS
+  )
+  vector_stores: list[dict[str, int]] = []
+  mac_steps: list[dict[str, int]] = []
   vl = 0
   sew = 0
   lmul = 0
@@ -597,8 +641,20 @@ def inspect_cu_progress(
   touched_nonstack: set[str] = set()
   views = policy["views"] if v3 else ()
 
-  def transition(new: str) -> str:
-    if (multi or v3) and (mode_name, new) not in _reference_transitions():
+  def transition(new: str, target_family: str | None = None) -> str:
+    if v3:
+      if new == "CLEARED":
+        assert mode_family is not None
+        if (mode_name, "CLEARED") not in _family_transitions(mode_family):
+          _fail("CU_MATRIX_MODE", pc, f"unapproved transition {mode_name} -> CLEARED")
+        return "CLEARED"
+      assert target_family is not None
+      if mode_name not in ("NONE", "CLEARED") and mode_family != target_family:
+        _fail("CU_MATRIX_MODE", pc, f"cross-family transition {mode_name} -> {new}")
+      if (mode_name, new) not in _family_transitions(target_family):
+        _fail("CU_MATRIX_MODE", pc, f"unapproved transition {mode_name} -> {new}")
+      return new
+    if multi and (mode_name, new) not in _family_transitions("reference"):
       _fail("CU_MATRIX_MODE", pc, f"unapproved transition {mode_name} -> {new}")
     return new
 
@@ -635,6 +691,22 @@ def inspect_cu_progress(
       _fail("CU_VECTOR_SOURCE", pc, f"unproven v{reg} operands")
     return old[3]
 
+  def read_mac_operand(reg: int, expected_lanes: int) -> Value:
+    if reg % 2 or reg + 2 > 32:
+      _fail("CU_VECTOR_SOURCE", pc, f"unaligned or out-of-range matrix operand v{reg}")
+    old = vector.get(reg)
+    if (
+      not old
+      or old[1] != 16
+      or old[0] not in (1, 2)
+      or old[0] * 8 < expected_lanes
+      or old[2] != expected_lanes
+    ):
+      _fail("CU_MATRIX_INPUT", pc, f"v{reg} does not hold {expected_lanes} BF16 operand lanes")
+    if old[3].tag != "input":
+      _fail("CU_MATRIX_INPUT", pc, "matrix operand must be a loaded input")
+    return old[3]
+
   def vwrite(reg: int, group: int, width: int, lanes: int, val: Value) -> None:
     if group not in (1, 2, 4, 8) or reg % group or reg + group > 32:
       _fail("CU_VECTOR_GROUP", pc, "misaligned vector group")
@@ -651,15 +723,21 @@ def inspect_cu_progress(
       if source is not None and source.tag == "drain":
         assert source.n is not None
         owner = source.owner
-        start -= _ROW_BYTES * source.n
-        length = _BLOCK_BYTES
+        src_chain = matrix.live.get(owner[0]) if owner is not None else None
+        if src_chain is None or src_chain.owner != owner:
+          _fail("CU_DRAIN", pc, "duplicate, stale or invalid drain row")
+        row_bytes = 2 * src_chain.cols
+        block_bytes = src_chain.rows * row_bytes
+        start -= row_bytes * source.n
+        length = block_bytes
         memory.region(start, length, pc)
       for chain in matrix.live.values():
         base = chain.base
+        chain_bytes = chain.rows * 2 * chain.cols
         if (
           base is not None
           and owner != chain.owner
-          and start < base + _BLOCK_BYTES
+          and start < base + chain_bytes
           and base < start + length
         ):
           _fail("CU_CHAIN_NOT_CLOSED", pc, "Frame access overlaps an unsettled matrix output")
@@ -759,6 +837,8 @@ def inspect_cu_progress(
         egress.put(start, start + length, Value("dirty"))
         if v.tag != "C":
           post_stores += 1
+      if op == "vse16.v":
+        vector_stores.append({"seq": seq, "pc": pc, "frame_offset": start, "byte_length": length})
       memory.put(start, start + length, v)
       return
     if v.tag == "Cbf16":
@@ -1145,20 +1225,53 @@ def inspect_cu_progress(
       if modes is not None:
         mode_name = transition("CLEARED")
         modes = None
+        mode_row = None
+        mode_family = None
       if rd:
         gpr[rd] = Value("const", vl, pc)
     elif op == "msetmtype":
-      modes = (number(gpr[rs], "CU_MATRIX_MODE"), number(gpr[rt], "CU_MATRIX_MODE"))
-      if modes not in (acc_mode, mac_mode):
-        _fail("CU_MATRIX_MODE", pc, "not a full-block reference mode")
-      mode_name = transition("FP32-MAC" if modes == acc_mode else "BF16-MAC-TK2")
-      sew, lmul = (32, 4) if modes == acc_mode else (16, 2)
+      pair = (number(gpr[rs], "CU_MATRIX_MODE"), number(gpr[rt], "CU_MATRIX_MODE"))
+      if v3:
+        open_families = {c.family for c in matrix.live.values() if c.last != "end"}
+        found = [
+          (fam, row)
+          for fam in open_families
+          if (row := _family_modes(fam).get(pair)) is not None
+        ]
+        if len(found) != 1:
+          _fail("CU_MATRIX_MODE", pc, "not an enabled mode for any open chain family")
+        target_family, row = found[0]
+        mode_name = transition(row["name"], target_family)
+        modes = pair
+        mode_row = row
+        mode_family = target_family
+        vt = int(row["vtype"])
+        sew = 8 << ((vt >> 3) & 7)
+        lmul = 1 << (vt & 7)
+      else:
+        modes = pair
+        if modes not in (acc_mode, mac_mode):
+          _fail("CU_MATRIX_MODE", pc, "not a full-block reference mode")
+        mode_name = transition("FP32-MAC" if modes == acc_mode else "BF16-MAC-TK2")
+        sew, lmul = (32, 4) if modes == acc_mode else (16, 2)
       vl = 0
     elif op == "msettn":
       if modes is not None and vl:
-        transition(mode_name)
+        transition(mode_name, mode_family)
       vl = number(gpr[rs], "CU_MATRIX_MODE")
-      if modes is None or (vl != 16 and not (multi and modes == mac_mode and vl in (8, 12))):
+      if v3:
+        if modes is None or mode_row is None or mode_family is None:
+          _fail("CU_MATRIX_MODE", pc, "msettn requires an active matrix mode")
+        if int(mode_row["mtwiden"]) == 1:
+          if vl != phys_tn:
+            _fail("CU_MATRIX_MODE", pc, f"accumulator transport requires physical TN={phys_tn}")
+        else:
+          allowed_ns = {
+            c.cols for c in matrix.live.values() if c.last != "end" and c.family == mode_family
+          }
+          if vl not in allowed_ns:
+            _fail("CU_MATRIX_MODE", pc, f"matrix N={vl} does not match any open {mode_family} chain")
+      elif modes is None or (vl != 16 and not (multi and modes == mac_mode and vl in (8, 12))):
         _fail("CU_MATRIX_MODE", pc, "unproved matrix N extent")
       if rd:
         gpr[rd] = UNKNOWN
@@ -1180,7 +1293,11 @@ def inspect_cu_progress(
         if tss & ~((15 << 27) | 15):
           _fail("CU_DRAIN", pc, "invalid tile-row selector")
         mt, rowid = tss >> 27, tss & 15
-      if not vl or modes != (mac_mode if step == "mac" else acc_mode):
+      if v3:
+        want_widen = 2 if step == "mac" else 1
+        if not vl or modes is None or mode_row is None or int(mode_row["mtwiden"]) != want_widen:
+          _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "matrix mode not configured")
+      elif not vl or modes != (mac_mode if step == "mac" else acc_mode):
         _fail("CU_DRAIN" if step == "drain" else "CU_CHAIN_ORDER", pc, "matrix mode not configured")
       owner = matrix.parent(step, pc, seq, mode_name, vl, mt, rowid)
       if proof is not None and step == "seed":
@@ -1189,6 +1306,45 @@ def inspect_cu_progress(
       if step == "mac" and stream is not None:
         # VTFMM_ALT: A is vs2 (bits 24:20), B is vs1 (19:15).
         stream.mac(owner[0], rt, rs, vread, pc)
+      elif step == "mac" and v3:
+        assert mode_row is not None
+        tk = int(mode_row["tk"])
+        chain = matrix.live[owner[0]]
+        a_regs = tuple(rt + 4 * j for j in range(tk))
+        b_regs = tuple(rs + 4 * j for j in range(tk))
+        a_slots = {r + d for r in a_regs for d in (0, 1)}
+        b_slots = {r + d for r in b_regs for d in (0, 1)}
+        if not a_slots.isdisjoint(b_slots):
+          _fail("CU_MATRIX_INPUT", pc, "A and B matrix operand registers must be disjoint")
+        for j, (a_reg, b_reg) in enumerate(zip(a_regs, b_regs, strict=True)):
+          a_val = read_mac_operand(a_reg, chain.rows)
+          b_val = read_mac_operand(b_reg, chain.cols)
+          a_term = a_val.term
+          b_term = b_val.term
+          if a_term is None or a_term.first is None or b_term is None or b_term.first is None:
+            _fail("CU_MATRIX_INPUT", pc, "matrix operand lacks proven L2 input provenance")
+          k_idx = chain.k_done + j
+          if chain.a_source is None:
+            chain.a_source = (a_term.node, a_term.first)
+            chain.b_source = (b_term.node, b_term.first)
+          else:
+            assert chain.b_source is not None
+            a_node, a_base = chain.a_source
+            b_node, b_base = chain.b_source
+            if a_term.node != a_node or a_term.first != a_base + k_idx * chain.rows:
+              _fail("CU_MATRIX_INPUT", pc, f"A operand at k={k_idx} does not match ascending K layout")
+            if b_term.node != b_node or b_term.first != b_base + k_idx * chain.cols:
+              _fail("CU_MATRIX_INPUT", pc, f"B operand at k={k_idx} does not match ascending K layout")
+        mac_steps.append(
+          {
+            "seq": seq,
+            "chain": matrix.chains.index(owner[0]),
+            "tk": tk,
+            "incarnation": owner[1],
+            "consumed_k": chain.k_done,
+          }
+        )
+        chain.k_done += tk
       elif step == "mac":
         # TK2 consumes both preloaded groups on each side, even for a final masked N.
         for reg in (rs, rs + 4, rt, rt + 4):
@@ -1204,6 +1360,12 @@ def inspect_cu_progress(
       if not vl or sew != 16:
         _fail("CU_VECTOR_MODE", pc, "BF16 narrowing requires known 16-bit configuration")
       v = vread(rt, 32, vl)
+      if v3 and v.tag == "row":
+        src_chain = matrix.live.get(v.owner[0]) if v.owner is not None else None
+        if src_chain is None or src_chain.owner != v.owner:
+          _fail("CU_DRAIN", pc, "stale matrix drain row")
+        if vl != src_chain.cols:
+          _fail("CU_DRAIN", pc, f"drain narrow requires exact {src_chain.cols} active columns, got {vl}")
       if proof is not None:
         narrowed = proof.transform("narrow_rne", (proof.check_width(v.term, 4, pc),), seq, pc)
         v = Value("drain", v.n, owner=v.owner, term=narrowed) if v.tag == "row" else Value(
@@ -1293,6 +1455,8 @@ def inspect_cu_progress(
       report["policy_sha256"] = policy_sha256
       report["stack_low"] = proven_stack_low
       report["stack_top"] = proven_stack_top
+      report["vector_stores"] = vector_stores
+      report["mac_steps"] = mac_steps
     report["matrix_parents"] = [
       {"operation": index, "pc": parent_pc, "mt": mt, "tn": tn, "count": count}
       for (index, parent_pc, mt, tn), count in sorted(matrix.parents.items())

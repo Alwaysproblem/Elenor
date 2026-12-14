@@ -445,6 +445,14 @@ entries:
     dst: nexus/vme/cu_parent_route.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_r5_mode_gate.sv
+    dst: nexus/vme/cu_r5_mode_gate.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_r5_parent_check.sv
+    dst: nexus/vme/cu_r5_parent_check.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/cu_am_gate.sv
     dst: nexus/vme/cu_am_gate.sv
     mode: add
@@ -529,6 +537,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/protocol/generated/cu_exec_carriers.svh
     dst: nexus/scalar/cu_exec_carriers.svh
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/cu_r5_modes.svh
+    dst: nexus/scalar/cu_r5_modes.svh
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/rtl/top/gen_core_wrap.py

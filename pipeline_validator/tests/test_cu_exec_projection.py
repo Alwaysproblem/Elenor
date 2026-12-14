@@ -9,6 +9,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 from dataclasses import replace
 
 import pytest
@@ -20,6 +21,7 @@ from pipeline_validator.cosim.program_prepare import cu_staging_commit
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend
 from pipeline_validator.package import PackageError
 from pipeline_validator.package.binding_ir import H
+from pipeline_validator.package.cu_progress import _form, audit_cu_progress
 from pipeline_validator.tests.test_cu_package_build import CS1, CU, NAMES, build, build_releases, release
 
 
@@ -239,4 +241,101 @@ def test_r5_mixed_pair_cannot_open_a_legacy_session(packages):
       is_unit_stub=False,
       exec_projections=(a, replace(b, table_version=3)),
       exec_target=cfg,
+    )
+
+
+@pytest.fixture(scope="module")
+def r5_native(tmp_path_factory):
+  out = tmp_path_factory.mktemp("r5-exec-check")
+  subprocess.run(
+    [
+      sys.executable,
+      H / "scripts/lib/gen_cu_caps_table.py",
+      "--r5-stage-header",
+      H / "protocol/cu_exec_v3.json",
+      H / "protocol/cu_program_policy_v3.yaml",
+      out / "cn_r5_stage.h",
+    ],
+    check=True,
+  )
+  lib = out / "authority.so"
+  subprocess.run(
+    [
+      "cc", "-std=c11", "-Werror", "-Wall", "-Wextra", "-fPIC", "-shared", "-DCN_CU_R5_STAGE",
+      H / "sim/cabi/cu_exec_bind_check.c", "-I", H / "protocol/generated", "-I", out, "-o", lib,
+    ],
+    check=True,
+  )
+  check = ctypes.CDLL(str(lib)).cn_exec_check_r5_exec_table
+  check.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint]
+  check.restype = ctypes.c_int
+  return check
+
+
+@pytest.fixture(scope="module", params=[1, 3])
+def short_release(request, tmp_path_factory):
+  n = request.param
+  out = tmp_path_factory.mktemp(f"short-n{n}") / "release"
+  config = H / f"configs/cu_c2_n{n}.yaml"
+  result = build(f"cu_short_tail_n{n}_v3", config, out)
+  assert result.returncode == 0, result.stdout + result.stderr
+  return release(out, config), yaml.safe_load(config.read_bytes())
+
+
+def test_short_tail_uses_the_owning_family_in_both_physical_tables(short_release, r5_native):
+  pair, target = short_release
+  n = target["capabilities"]["physical_instance_count"]
+  table = json.loads((H / "protocol/w5_c048_mode_tables_v1.json").read_bytes())["c048_tm12"]
+  modes = {m["name"]: (m["mtype"], m["vtype"]) for m in table["modes"] if m["enabled"]}
+  assert [pair.bindings[k].size_bytes for k in ("A", "B", "Y")] == [120, 110, 264]
+  for image in pair.packages.values():
+    data = project_exec(image, target=target, program_epoch=11).table_bytes
+    words = struct.unpack(f"<{len(data) // 8}Q", data)
+    first = 9 + words[4] * 3 + words[5] * 14
+    ops = [words[first + i * 8 : first + i * 8 + 8] for i in range(words[6])]
+    assert [row[6:] for row in ops] == [
+      modes["FP32-TAIL"], modes["BF16-TAIL"], modes["FP32-TAIL"]
+    ]
+    assert words[-19:-11] == (0, 0, 1, 12, 11, 5, (1 << 12) - 1, (1 << 11) - 1)
+    assert r5_native(data, len(data), len(image.text), n) == 0
+    for index, altered in (
+      (-17, 0), (-16, 16), (-15, 10), (-13, (1 << 13) - 1), (-12, (1 << 11) + 1),
+      (first + 14, modes["BF16-TAIL"][0] | (1 << 32)),
+    ):
+      corrupt = bytearray(data)
+      struct.pack_into("<Q", corrupt, index * 8, altered)
+      assert r5_native(bytes(corrupt), len(data), len(image.text), n) != 0
+
+
+@pytest.mark.parametrize("defect", ["extra_k", "short_k", "missing_col", "extra_col", "reuse", "mode", "tm"])
+def test_short_tail_word_replay_rejects_parameter_and_register_drift(short_release, defect):
+  pair, target = short_release
+  image = pair.packages["B"]
+  kernel = image.to_dict()["binding_manifest"]["kernels"][0]
+  words = [w for w, in struct.iter_unpack("<I", image.text)]
+  if defect in ("extra_k", "short_k"):
+    # Change the authorized extent, keeping five actual TK1 steps and both input sizes.
+    kernel["setup_policy"]["chains"][0]["k"] = 4 if defect == "extra_k" else 6
+  elif defect in ("missing_col", "extra_col"):
+    at = next(i for i, w in enumerate(words) if _form(w) == "vfncvtbf16.f.f.w") - 1
+    assert _form(words[at]) == "vsetivli" and (words[at] >> 15) & 31 == 11
+    words[at] = (words[at] & ~(31 << 15)) | ((10 if defect == "missing_col" else 12) << 15)
+  elif defect == "reuse":
+    # No skipped VLEs: the wrong pointer increment presents K0 five times.
+    at = words.index((24 << 20) | (5 << 15) | (5 << 7) | 0x13)
+    words[at] &= ~(4095 << 20)
+  elif defect == "mode":
+    # MSETTN repeated with a live VL is not a restore.
+    mac = kernel["setup_policy"]["operations"][1]["pc_begin"] // 4
+    dim = mac - (1 if target["name"] == "cu_c2_n1" else 2)
+    words[mac + 1] = words[dim]
+  else:
+    kernel["setup_policy"]["chains"][0]["m_mask"] ^= 1 << 11
+  with pytest.raises(PackageError):
+    audit_cu_progress(
+      struct.pack(f"<{len(words)}I", *words),
+      entry_offset=0,
+      policy=kernel["setup_policy"],
+      frame_envelope=kernel["frame_envelope"],
+      target=target,
     )

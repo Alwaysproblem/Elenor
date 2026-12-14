@@ -33,9 +33,8 @@ object EmitNexusScalarCore extends App {
     enableRvv: Boolean = false,
     enableVme: Boolean = false,
     enableVectorBf16: Boolean = false,
-    // T004 CU exec N1: the six nexus.cu.* carriers decode and the early in-flight
-    // obligation observation exist ONLY in this variant (constructor-threaded, never a
-    // Parameters field, so the C1/C2/native parameter headers stay byte-identical).
+    // T004 CU exec N1: carrier decode and early in-flight observation are constructor-threaded;
+    // p.cuExecN1 is an elaboration-only Option[Unit] (not emitted into parameter headers).
     enableCuExecN1: Boolean = false,
     enableCuMulti: Boolean = false,
     fetchDataBits: Int = 256,
@@ -114,6 +113,7 @@ object EmitNexusScalarCore extends App {
     p.enableVectorBf16 = cfg.enableVectorBf16 || cfg.enableVme
     p.fetchDataBits = cfg.fetchDataBits
     p.lsuDataBits = cfg.lsuDataBits
+    p.cuExecN1 = Option.when(cfg.enableCuExecN1)(())
     p.cuMulti = Option.when(cfg.enableCuMulti)(new CuMultiLayout(p))
     (p, s"NexusScalarCoreC$count")
   }

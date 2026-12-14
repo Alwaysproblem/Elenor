@@ -69,6 +69,56 @@ def test_r5_selected_parent_handshake(tmp_path_factory: pytest.TempPathFactory) 
   _check_routes(tmp_path_factory, {"t024-select-stalled.patch": "select"}, r5=True)
 
 
+def test_r5_tail_parent_authority(tmp_path_factory: pytest.TempPathFactory) -> None:
+  tables = (
+    (H / "protocol/w3_vme_mode_tables_v1.json", "reference"),
+    (H / "protocol/w5_c048_mode_tables_v1.json", "c048_tm12"),
+  )
+  kills = {
+    "t027-extra-k.patch": "extra K",
+    "t027-early-drain.patch": "early drain",
+    "t027-wrong-tn.patch": "short TN",
+    "t027-tail-mode.patch": "uncommitted MAC",
+  }
+  bench = Bench(
+    "tb_cu_r5_parent",
+    (
+      "vme/vme_policy_store.sv",
+      "vme/cu_r5_mode_gate.sv",
+      "vme/cu_r5_parent_check.sv",
+      "vme/unit/tb_cu_r5_parent.sv",
+    ),
+    extra_sources=("+define+CN_CU_R5_EXEC", "-I/work/coralnpu/nexus/scalar"),
+  )
+  spec = Slice(
+    "t027-parent",
+    (bench,),
+    tuple(kills),
+    bench,
+    min_mutants=len(kills),
+    rtl_dir=H / "rtl",
+    mutants_dir=W3 / "mutants",
+    host_sources=(Path(__file__), H / "rtl/scalar/cu_r5_modes.svh", *(p for p, _ in tables)),
+    assert_markers=("CU_R5_PARENT_ASSERT",),
+  )
+  evidence = run_slice(spec, tmp_path_factory)
+  check_verdicts(evidence, pass_marker="T027_PASS")
+  for case in evidence["negative"]:
+    log = (evidence["path"] / f"{case['label']}.log").read_text()
+    assert f"CU_R5_PARENT_ASSERT {kills[case['patch']]} " in log
+  states = ("NONE", "CLEARED", "FP32-MAC", "BF16-MAC-TK1", "BF16-MAC-TK2", "FP32-TAIL", "BF16-TAIL")
+  permitted = {
+    (row["from"], row["to"])
+    for path, family in tables
+    for row in json.loads(path.read_bytes())[family]["transitions"]
+  }
+  rows = (evidence["path"] / "green-tb_cu_r5_parent.log").read_text().splitlines()
+  actual = {tuple(map(int, line.split()[1:])) for line in rows if line.startswith("TRANSITION ")}
+  assert actual == {
+    (i, j, int((prev, nxt) in permitted)) for i, prev in enumerate(states) for j, nxt in enumerate(states)
+  }
+
+
 def _check_routes(tmp_path_factory: pytest.TempPathFactory, kills: dict[str, str], *, r5: bool) -> None:
   corpus = H / "protocol/cu_operation_known_vectors_v2.json"
   address = json.loads(corpus.read_bytes())["address"]

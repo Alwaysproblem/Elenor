@@ -1,0 +1,94 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -398,10 +398,13 @@
+         |    output [${m.flags * p.nativeRobTagBits - 1}:0] cuFlagTag,
+         |    output [${m.flags * 5 - 1}:0] cuFlagBits,
+         |    output cuFault,
+-        |    output [${log2Ceil(m.slots + 1) - 1}:0] cuInstances,
+-        |    output [${instructionLanes * p.programCounterBits - 1}:0] cuE2Pc,
+-        |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,""".stripMargin
++        |    output [${log2Ceil(m.slots + 1) - 1}:0] cuInstances,""".stripMargin
+     }
++    if (p.cuLaneObs) {
++      moduleInterface += s"""
++        |    output [${instructionLanes * p.programCounterBits - 1}:0] cuE2Pc,
++        |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,""".stripMargin
++    }
+ 
+     moduleInterface = moduleInterface.trim.stripSuffix(",") + "\n);\n"
+ 
+@@ -825,9 +828,7 @@
+             |      .cu_flag_tag_o(cuFlagTag),
+             |      .cu_flag_bits_o(cuFlagBits),
+             |      .cu_fault_o(cuFault),
+-            |      .cu_instances_o(cuInstances),
+-            |      .cu_e2_pc_o(cuE2Pc),
+-            |      .cu_drain_row_o(cuDrainRow)
++            |      .cu_instances_o(cuInstances)
+             |""".stripMargin
+       }
+       coreInstantiation +=
+@@ -852,6 +853,12 @@
+           |`endif
+           |""".stripMargin
+     }
++    if (p.cuLaneObs) {
++      coreInstantiation +=
++        """      ,.cu_e2_pc_o(cuE2Pc),
++          |      .cu_drain_row_o(cuDrainRow)
++          |""".stripMargin
++    }
+     coreInstantiation += "  );\n"
+ 
+     if (p.enableVme) {
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -71,9 +71,14 @@
+   output logic [79:0]   cu_flag_bits_o,
+   output logic          cu_fault_o,
+   output logic [2:0]    cu_instances_o,
+-  output logic [127:0]  cu_e2_pc_o,
+-  output logic [127:0]  cu_drain_row_o,
+ `endif
++`ifdef CN_CU_EXEC_N1
++  output logic [127:0]  cu_e2_pc_o,
++  output logic [127:0]  cu_drain_row_o,
++`elsif CN_CU_MULTI
++  output logic [127:0]  cu_e2_pc_o,
++  output logic [127:0]  cu_drain_row_o,
++`endif
+ 
+   // Instruction input.
+   input logic [N-1:0] inst_valid,
+@@ -284,16 +289,25 @@
+     else cu_cancel_pending_q <= cancel_mask & ~(cu_vector_quiet_o & cu_lsu_quiet_i);
+   end
+   for (genvar k = 0; k < N; k++) begin : g_cu_lane
+-    // PC belongs to the incoming E2 beat; rs1 is read for the registered
+-    // instruction one cycle later, in the original (pre-aligner) settle lane.
+-    assign cu_e2_pc_o[32*k +: 32] = inst_data[k].pc;
+-    assign cu_drain_row_o[32*k +: 32] = reg_read_data[2*k];
+     // VTLE shares the seed class, but the CU path never accepts Zvt LSU.
+     assign cu_e2_class[k] = inst_data[k].opcode == RVV ? e2_accept_op_class_o[k] : '0;
+   end
+ `else
+   assign cancel_mask = ctx_cancel;
+ `endif
++`ifdef CN_CU_EXEC_N1
++  for (genvar k = 0; k < N; k++) begin : g_cu_obs_lane
++    // PC belongs to the incoming E2 beat; rs1 is read for the registered
++    // instruction one cycle later, in the original (pre-aligner) settle lane.
++    assign cu_e2_pc_o[32*k +: 32] = inst_data[k].pc;
++    assign cu_drain_row_o[32*k +: 32] = reg_read_data[2*k];
++  end
++`elsif CN_CU_MULTI
++  for (genvar k = 0; k < N; k++) begin : g_cu_obs_lane
++    assign cu_e2_pc_o[32*k +: 32] = inst_data[k].pc;
++    assign cu_drain_row_o[32*k +: 32] = reg_read_data[2*k];
++  end
++`endif
+   logic [N-1:0] frontend_cmd_valid;
+   RVVCmd [N-1:0] frontend_cmd_data;
+   logic [$clog2(2*N + 1)-1:0] queue_capacity_internal;

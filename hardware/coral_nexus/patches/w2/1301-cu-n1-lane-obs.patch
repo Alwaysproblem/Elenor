@@ -1,0 +1,41 @@
+diff --git a/hdl/chisel/src/coralnpu/Parameters.scala b/hdl/chisel/src/coralnpu/Parameters.scala
+--- a/hdl/chisel/src/coralnpu/Parameters.scala
++++ b/hdl/chisel/src/coralnpu/Parameters.scala
+@@ -169,7 +169,10 @@
+   def nativeFlagLanes: Int = instructionLanes // NUM_RT_UOP in rvv_backend_define.svh
+   def nativeMatrixFlagLanes: Int = 4 // NUM_BLK in rvv_backend_define.svh
+   // Elaboration-only layout, not an Int/Boolean parameter-header field.
++  var cuExecN1: Option[Unit] = None
++  def enableCuExecN1: Boolean = cuExecN1.nonEmpty
+   var cuMulti: Option[CuMultiLayout] = None
++  def cuLaneObs: Boolean = enableRvv && (enableCuExecN1 || cuMulti.nonEmpty)
+   def matrixFlagPorts: Int = cuMulti.map(_.flags).getOrElse(nativeMatrixFlagLanes)
+   def flagsDeltaPorts: Int =
+     1 + (if (enableRvv) nativeFlagLanes else 0) + (if (enableVme) matrixFlagPorts else 0)
+@@ -239,10 +242,11 @@
+     newP.enableVerification = this.enableVerification
+     newP.rawExposeDebugPorts = this.rawExposeDebugPorts
+     newP.enableRvv = this.enableRvv
+-    if (cuMulti.nonEmpty) {
++    if (cuExecN1.nonEmpty || cuMulti.nonEmpty) {
+       newP.enableVme = enableVme
++      newP.cuExecN1 = cuExecN1
+       newP.cuMulti = cuMulti
+     }
+     newP.enableFloat = this.enableFloat
+     newP.enableZfbfmin = this.enableZfbfmin
+     newP.enableVectorBf16 = this.enableVectorBf16
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -611,7 +611,10 @@
+         assert(!issued.tail.reduce(_ || _), "T007: a younger lane issued with a parent")
+       }
+     }
+   } else {
++    if (p.cuLaneObs) {
++      io.ctx.connectCu(io.rvvcore.get)
++    }
+     scheduler.io.parked := parkHold
+   }
+   scheduler.io.cancelled      := cancelVec

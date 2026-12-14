@@ -27,6 +27,8 @@ module cu_exec_tables #(
   output logic [SLOTS-1:0][5:0] operations_o,views_o,
   output logic [SLOTS-1:0][3:0] chains_o,
   output logic [7:0][63:0] operation_o, output logic operation_valid_o,
+  output logic [7:0][63:0] operations[SLOTS][32],
+  output logic [5:0] phase_ordinal_o,
   input logic [4:0] query_view_i,
   output logic [5:0][63:0] view_o, output logic view_valid_o,
   input logic [3:0] query_chain_i,
@@ -52,11 +54,10 @@ module cu_exec_tables #(
   localparam int ROWS=32;
 `ifdef CN_CU_R5_EXEC
   `include "cu_exec_carriers.svh"
+  `include "cu_r5_modes.svh"
   localparam int HEADER=9, MAX_CHAINS=10, MIN_WORDS=32, MAX_WORDS=1191;
-  logic [7:0][63:0] operations[SLOTS][ROWS];
   logic [5:0][63:0] views[SLOTS][ROWS];
   logic [18:0][63:0] chains[SLOTS][MAX_CHAINS];
-  logic [SLOTS-1:0] unsupported;
 `elsif CN_CU_MULTI
   localparam int HEADER=7, MAX_WORDS=HEADER+(3+14+9)*ROWS;
   logic [SLOTS-1:0][5:0] lengths;
@@ -103,11 +104,11 @@ module cu_exec_tables #(
   always_ff @(posedge clk) begin
     if(!rst_n) begin
       counted<='0;complete<='0;seen_live<='0;revoked<='0;fault_o<=0;
-`ifdef CN_CU_R5_EXEC
-      unsupported<='0;
-`elsif CN_CU_MULTI
+`ifdef CN_CU_MULTI
+`ifndef CN_CU_R5_EXEC
       lengths<='0;
       chain_count<='0;chain_deps<='0;shared_deps<='0;static_inputs<='0;mac_groups<='0;
+`endif
 `endif
       for(int s=0;s<SLOTS;s++) begin cursor[s]<=0;total[s]<=0;frame_o[s]<=0;stack_top_o[s]<=0;
         bindings_o[s]<=0;actions_o[s]<=0;pairs_o[s]<=0;input_mask[s]<=0;output_mask[s]<=0;
@@ -184,25 +185,7 @@ module cu_exec_tables #(
             end else fault_o<=1;
           end else if(idx<view_base) begin
             row=(idx-op_base)/8;field=(idx-op_base)%8;
-            if(row<ROWS) begin
-              operations[slot_i][row][field]<=word_i;
-              if(field==7) begin
-                logic op_seed,op_mac,op_drain;
-                op_seed=(operations[slot_i][row][1]==64'd1);
-                op_mac=(operations[slot_i][row][2]==64'd1);
-                op_drain=(operations[slot_i][row][3]==64'd1);
-                if(operations[slot_i][row][0]>=64'(chains_o[slot_i]) ||
-                   operations[slot_i][row][1]>64'd1 || operations[slot_i][row][2]>64'd1 ||
-                   operations[slot_i][row][3]>64'd1 || !$onehot({op_drain,op_mac,op_seed}))
-                  unsupported[slot_i]<=1;
-                else if(op_mac && !(operations[slot_i][row][6]==64'(CU_BF16_TK2_MTYPE) &&
-                                     word_i==64'(CU_BF16_TK2_VTYPE)))
-                  unsupported[slot_i]<=1;
-                else if((op_seed || op_drain) && !(operations[slot_i][row][6]==64'(CU_FP32_MTYPE) &&
-                                                    word_i==64'(CU_FP32_VTYPE)))
-                  unsupported[slot_i]<=1;
-              end
-            end else fault_o<=1;
+            if(row<ROWS) operations[slot_i][row][field]<=word_i;else fault_o<=1;
           end else if(idx<chain_base) begin
             row=(idx-view_base)/6;field=(idx-view_base)%6;
             if(row<ROWS) views[slot_i][row][field]<=word_i;else fault_o<=1;
@@ -210,14 +193,6 @@ module cu_exec_tables #(
             row=(idx-chain_base)/19;field=(idx-chain_base)%19;
             if(row<MAX_CHAINS) begin
               chains[slot_i][row][field]<=word_i;
-              if(field==1 && word_i!=64'd0) unsupported[slot_i]<=1;
-              if(field==2 && word_i!=64'd0) unsupported[slot_i]<=1;
-              if(field==3 && word_i!=64'd16) unsupported[slot_i]<=1;
-              if(field==4 && word_i!=64'd16) unsupported[slot_i]<=1;
-              if(field==5 && (word_i<64'd2 || word_i[0])) unsupported[slot_i]<=1;
-              if(field==6 && word_i!=64'hffff) unsupported[slot_i]<=1;
-              if(field==7 && word_i!=64'hffff) unsupported[slot_i]<=1;
-              if(field>=8 && word_i!=64'd0) unsupported[slot_i]<=1;
             end else fault_o<=1;
           end else fault_o<=1;
           cursor[slot_i]<=index_i+IDX_W'(1);
@@ -300,8 +275,93 @@ module cu_exec_tables #(
     end
   end
 `ifdef CN_CU_R5_EXEC
-  for(genvar s=0;s<SLOTS;s++)
-    assign supported_o[s]=exec_i && complete[s] && live_physical[s] && !revoked[s] && !fault_o && !unsupported[s];
+  for(genvar s=0;s<SLOTS;s++) begin : g_r5_slot_ok
+    always_comb begin : check_r5_slot
+      logic ok,tail,op_seed,op_mac,op_drain;
+      logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2;
+      logic [18:0][63:0] ch;
+      logic [7:0][63:0] op;
+      logic [3:0] op_ch;
+      logic [2:0] op_mode;
+      ok=complete[s] && chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS);
+      tail=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
+      has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;
+      ch='0;op='0;op_ch='0;op_mode=R5_NONE;
+      if(ok) begin
+        for(int c=0;c<MAX_CHAINS;c++) begin
+          if(c<int'(chains_o[s])) begin
+            ch=chains[s][c];
+            if(ch[1]!=64'd0 || ch[2]>64'd1) begin
+              ok=1'b0;
+            end else begin
+              tail=ch[2][0];
+              if(tail) begin
+                if(ch[3]!=64'd12 || ch[4]<64'd1 || ch[4]>64'd16 ||
+                   ch[6]!=64'h0fff || ch[7]!=((64'd1<<ch[4][4:0])-64'd1))
+                  ok=1'b0;
+              end else begin
+                if(ch[3]!=64'd16 || ch[4]!=64'd16 || ch[6]!=64'hffff || ch[7]!=64'hffff)
+                  ok=1'b0;
+              end
+              if(ch[5]<64'd1 || ch[5]>64'hffff_ffff) ok=1'b0;
+              for(int w=8;w<19;w++) if(ch[w]!=64'd0) ok=1'b0;
+            end
+          end
+        end
+        for(int r=0;r<ROWS;r++) begin
+          if(r<int'(operations_o[s])) begin
+            op=operations[s][r];
+            if(op[0]>=64'(chains_o[s]) || op[0]>=64'(MAX_CHAINS) ||
+               op[1]>64'd1 || op[2]>64'd1 || op[3]>64'd1) begin
+              ok=1'b0;
+            end else begin
+              op_seed=op[1][0];
+              op_mac=op[2][0];
+              op_drain=op[3][0];
+              op_ch=op[0][3:0];
+              if(!$onehot({op_drain,op_mac,op_seed}) ||
+                 (INSTANCES>1 && op[4]<64'd4) ||
+                 op[4]>=op[5] || op[5]>64'(SLOT_BYTES) ||
+                 op[4][1:0]!=2'b00 || op[5][1:0]!=2'b00 ||
+                 op[6][63:32]!=32'd0 || op[7][63:32]!=32'd0) begin
+                ok=1'b0;
+              end else begin
+                op_mode=cu_r5_mode(op[6][31:0],op[7][31:0]);
+                if(chains[s][op_ch][2]>64'd1) begin
+                  ok=1'b0;
+                end else if(chains[s][op_ch][2][0]) begin
+                  if(op_mac) begin
+                    if(op_mode!=R5_TAIL_K) ok=1'b0;
+                    else has_tk1[op_ch]=1'b1;
+                  end else begin
+                    if(op_mode!=R5_TAIL_FP) ok=1'b0;
+                  end
+                end else begin
+                  if(op_mac) begin
+                    if(op_mode==R5_TK1) has_tk1[op_ch]=1'b1;
+                    else if(op_mode==R5_TK2) has_tk2[op_ch]=1'b1;
+                    else ok=1'b0;
+                  end else begin
+                    if(op_mode!=R5_FP) ok=1'b0;
+                  end
+                end
+                if(op_seed) has_seed[op_ch]=1'b1;
+                if(op_mac) has_mac[op_ch]=1'b1;
+                if(op_drain) has_drain[op_ch]=1'b1;
+              end
+            end
+          end
+        end
+        for(int c=0;c<MAX_CHAINS;c++) begin
+          if(c<int'(chains_o[s])) begin
+            if(!has_seed[c] || !has_mac[c] || !has_drain[c]) ok=1'b0;
+            if(!(has_tk1[c] || (has_tk2[c] && !chains[s][c][5][0]))) ok=1'b0;
+          end
+        end
+      end
+      supported_o[s]=exec_i && complete[s] && live_physical[s] && !revoked[s] && !fault_o && ok;
+    end
+  end
   wire slot_live=supported_o[query_slot_i];
   assign chain_valid_o=slot_live && query_chain_i<chains_o[query_slot_i] && query_chain_i<4'(MAX_CHAINS);
   assign chain_o=(query_chain_i<4'(MAX_CHAINS)) ? chains[query_slot_i][query_chain_i] : '0;
@@ -344,6 +404,10 @@ module cu_exec_tables #(
     // END selects the ordinal among chain actions (not the submit's selector or token).
     chain_ordinal_o=0;
     for(int i=0;i<ROWS;i++) if(i<int'(query_action_i) && actions[query_slot_i][i][3][0]) chain_ordinal_o++;
+`ifdef CN_CU_R5_EXEC
+    phase_ordinal_o=0;
+    for(int i=0;i<ROWS;i++) if(i<int'(query_action_i) && actions[query_slot_i][i][2][0]) phase_ordinal_o++;
+`endif
   end
 `ifdef CN_CU_R5_EXEC
 `ifdef CN_CU_MULTI

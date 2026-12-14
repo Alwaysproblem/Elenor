@@ -10,6 +10,9 @@ module cu_parent_route import vme_policy_pkg::*; #(
   input logic [63:0] epoch_i, phase_i, text_base_i,
   input logic [15:0] generation_i,
   input logic [CHAINS-1:0] open_i, closing_i, bank_i,
+`ifdef CN_CU_R5_EXEC
+  input logic [15:0] open_mask_i,
+`endif
   input logic [CHAINS-1:0][INSTANCES-1:0] routes_i,
   input logic [CHAINS-1:0][5:0] ordinal_i,
   input logic [CHAINS-1:0][31:0] transaction_i,
@@ -53,9 +56,20 @@ module cu_parent_route import vme_policy_pkg::*; #(
   logic [CHAINS-1:0] match_slot, seeded, accumulated, drain_allowed;
   logic [CHAINS-1:0][3:0] tile;
   logic [CHAINS-1:0][15:0] drained;
+`ifdef CN_CU_R5_EXEC
+  logic [CHAINS-1:0][15:0] row_mask;
+  always_ff @(posedge clk) begin
+    if(!rst_n || release_i) row_mask<='0;
+    else for(int s=0;s<CHAINS;s++) if(open_i[s]) row_mask[s]<=open_mask_i;
+  end
+`endif
   for(genvar s=0;s<CHAINS;s++) begin : g_slot
     assign match_slot[s]=|routes_i[s] && !closing_i[s] && 64'(ordinal_i[s])==operation_i[0];
+`ifdef CN_CU_R5_EXEC
+    assign drained_o[s]=row_mask[s]!=0 && drained[s]==row_mask[s];
+`else
     assign drained_o[s]=&drained[s];
+`endif
     // One staging buffer per instance: finish issuing all rows of an
     // existing drain stream before starting the sibling bank's stream.
     if(CHAINS==4) assign drain_allowed[s]=!(|drained[s^2]) || drained_o[s^2];
@@ -95,7 +109,12 @@ module cu_parent_route import vme_policy_pkg::*; #(
     // RvvFrontEnd exposes the actual architectural rs1 at settlement, not E1.
     // The TSS high tile field is checked separately from the low row index.
     wire bad_row=sel.step==VME_OP_TILE_DRAIN_MV &&
+`ifdef CN_CU_R5_EXEC
+        (!row_mask[sel.slot][drain_i[i][3:0]] ||
+         (drain_i[i] & 32'h87ff_fff0)!=0 || drained[sel.slot][drain_i[i][3:0]]);
+`else
         ((drain_i[i] & 32'h87ff_fff0)!=0 || drained[sel.slot][drain_i[i][3:0]]);
+`endif
     assign reject_o[i]=settle_i[i] && (!receipt[i] || settle_tag_i[i]!=accepted_tag[i] ||
         open_i[sel.slot] || sel.transaction!=transaction_i[sel.slot] ||
         sel.mtype!=mtype_i[i] || sel.vtype!=vtype_i[i] || mt_i[i][1:0]!=0 ||

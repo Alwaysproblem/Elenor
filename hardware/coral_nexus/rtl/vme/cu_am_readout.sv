@@ -12,6 +12,9 @@ module cu_am_readout #(
   input  logic req_bank_i,
   input  logic [31:0] req_txn_i,
   input  logic [3:0] req_row_i,
+`ifdef CN_CU_R5_EXEC
+  input  logic [4:0] req_rows_i,
+`endif
   input  logic [1:0] req_child_i,
   input  logic [63:0] req_tag_i,
   input  logic [META_W-1:0] req_meta_i,
@@ -43,6 +46,9 @@ module cu_am_readout #(
     logic [31:0] txn;
     logic canceled;
     logic [15:0] rows;
+`ifdef CN_CU_R5_EXEC
+    logic [15:0] required_rows;
+`endif
     logic [1:0] next_child;
     logic [3:0] parent_row;
     logic [63:0] parent_tag;
@@ -61,7 +67,16 @@ module cu_am_readout #(
   wire canceling = q.canceled || |(cancel_i & q.held);
   wire selected = rst_ni && !flush_i && !canceling && !cancel_i[req_bank_i] &&
                   (!active || q.held[req_bank_i]);
+`ifdef CN_CU_R5_EXEC
+  wire [15:0] offered_mask = 16'((17'd1 << req_rows_i) - 17'd1);
+  wire [15:0] required_rows = q.required_rows;
+`else
+  wire [15:0] required_rows = '1;
+`endif
   wire malformed = (active && req_txn_i != q.txn) || q.rows[req_row_i] ||
+`ifdef CN_CU_R5_EXEC
+                   req_rows_i > 16 || !offered_mask[req_row_i] || (active && required_rows != offered_mask) ||
+`endif
                    req_child_i != q.next_child || (q.next_child != 0 &&
                    (req_row_i != q.parent_row || req_tag_i != q.parent_tag));
   assign fault_o = req_valid_i && selected && malformed;
@@ -87,7 +102,7 @@ module cu_am_readout #(
     prefetch = 1'b0;
     prefetch_row = '0;
     for (int r = 15; r >= 0; r--) begin
-      if (q.fetched[r] < 5'd8) begin
+      if (required_rows[r] && q.fetched[r] < 5'd8) begin
         prefetch = 1'b1;
         prefetch_row = r[3:0];
       end
@@ -117,7 +132,7 @@ module cu_am_readout #(
   // Cancel fences new children and speculative reads, but must still return
   // every accepted ROB obligation and settle a previously held MT request.
   wire last_pop = pop && count == 3'd1;
-  wire complete = last_pop && (&q.rows) && !canceling;
+  wire complete = last_pop && q.rows == required_rows && !canceling;
   wire canceled = canceling && (empty || last_pop) && !rd_stall;
   assign done_o = complete ? q.held : '0;
   assign held_o = q.held;
@@ -131,6 +146,9 @@ module cu_am_readout #(
         if (!active) begin
           q.held <= 2'b01 << req_bank_i;
           q.txn <= req_txn_i;
+`ifdef CN_CU_R5_EXEC
+          q.required_rows <= offered_mask;
+`endif
         end
         if (req_child_i == 0) begin
           q.parent_row <= req_row_i;

@@ -9,6 +9,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic [C-1:0][PAIR_W-1:0] task_pairs_i,
 `ifdef CN_CU_R5_EXEC
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
+  input logic [5:0] phase_ordinal_i,
+  input logic [C-1:0] direct_drained_i,
+  output logic [C-1:0] open_o,
+  output logic [C-1:0][9:0] active_chains_o,
+  output logic [C-1:0][5:0] parent_chain_o,
   input logic move_view_ok_i,
   output logic [31:0] move_offset_o, move_len_o,
 `endif
@@ -93,7 +98,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign move_offset_o=loc[ctx_i];
   assign move_len_o=bytes[ctx_i];
   // The table reader qualifies every row before making any one of them live.
-  wire r5_chain_supported=chain_valid_i && chain_i[0]<64'd32 && !chain_i[1][0];
+  logic [C-1:0][5:0] permitted_phase;
+  wire r5_chain_supported=chain_valid_i && chain_i[0]==64'(permitted_phase[ctx_i]) && !chain_i[1][0];
 `endif
   event_key_t comp_key;logic comp_ok,ledger_publish,ledger_success;
   owner_t publish_owner;
@@ -305,6 +311,24 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     wire terminal=active[c] && comp_valid_o && comp_ready_i;
     assign budget[c]=2'(task_pairs_i[c]);
     assign phase_fire[c]=selected && control_fire && phase_req;
+`ifdef CN_CU_R5_EXEC
+    always_ff @(posedge clk) begin
+      if(!rst_n || entry_i[c] || phase_release[c]) permitted_phase[c]<=0;
+      else if(phase_fire[c]) permitted_phase[c]<=phase_ordinal_i;
+    end
+    assign open_o[c]=|consume[c];
+    always_comb begin
+      active_chains_o[c]='0;
+      for(int s=0;s<CHAINS;s++) if(live_lease[c] && started[c][s] && !chain_closing[c][s] &&
+          chain_numbers[c][s]<10) active_chains_o[c][chain_numbers[c][s][3:0]]=1;
+    end
+`ifdef CN_CU_MULTI
+    assign parent_chain_o[c]=selected_block_o[c];
+`else
+    assign parent_chain_o[c]=chain_numbers[c][0];
+    assign drained[c]={1'b0,direct_drained_i[c]};
+`endif
+`endif
     assign phase_ack[c]=terminal && comp_key==phase_keys[c];
     // The phase's own W6 record can trail a chain (e.g. a dependent
     // producer). Track the last durable edge, not the order of the offers.
@@ -409,6 +433,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .bank_i(chain_banks[c]),.routes_i(routes[c]),.ordinal_i(chain_numbers[c]),.transaction_i(chain_tags[c]),
       .select_i(selecting && live && ctx_i==1'(c)),.authorized_i(operation_valid_i),
 `ifdef CN_CU_R5_EXEC
+      .open_mask_i(chain_i[6][15:0]),
       .row_i(index),.operation_i({64'd0,operation_i}),.select_pc_i,.select_seq_i(issue_seq_i),
 `else
       .row_i(index),.operation_i,.select_pc_i,.select_seq_i(issue_seq_i),
@@ -423,7 +448,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .reject_o(reject[c]),.drained_o(drained[c]),.fault_o(route_fault[c]));
   end
 `else
+`ifndef CN_CU_R5_EXEC
   assign drained='1;
+`endif
   assign any_protocol_error_o=ledger_error;
   // Existing single-instance probe reads these projections, never the other way around.
   wire lease_busy=|active;

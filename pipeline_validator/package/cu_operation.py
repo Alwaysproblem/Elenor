@@ -32,10 +32,10 @@ def _capabilities(digest: str, *, r5: bool = False) -> dict[str, Any]:
 
 
 @cache
-def _mode_tk(family: str, mode: str) -> int:
+def _mode_row(family: str, mode: str) -> dict[str, Any]:
   for row in mode_tables()[family]["modes"]:
     if row["name"] == mode and row["enabled"] is True:
-      return int(row["tk"])
+      return row
   raise PackageError("CU_OPERATION_MODE", "mode")
 
 
@@ -89,6 +89,7 @@ class MatrixParent:
   mode: str
   mt: int
   drain_row: int | None = None
+  tn: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +149,7 @@ class OperationSelector:
     self._phase = phase
     self._uses_selector = not (self._r5 and caps["physical_instance_count"] == 1)
     self._rows = caps["drain_buffer_per_instance"]["rows"]
+    self._phys_tn = int(caps["block_geometry"]["logical_output_mn"][1]) if self._r5 else self._rows
     self._chains: dict[int, _Chain] = {}
     self._pending: _Selection | None = None
     self._last_seq = -1
@@ -279,8 +281,18 @@ class OperationSelector:
       raise PackageError("CU_OPERATION_DRAIN", "drain_row")
     if self._r5:
       spec = self._chain_specs[parent.binding.chain]
+      mode_row = _mode_row(spec["family"], parent.mode)
+      want_widen = 2 if parent.step == "mac" else 1
+      if int(mode_row["tm"]) != spec["m"] or int(mode_row["mtwiden"]) != want_widen:
+        raise PackageError("CU_OPERATION_MODE", "mode")
+      expected_tn = spec["n"] if parent.step == "mac" else self._phys_tn
+      if parent.tn is None:
+        raise PackageError("CU_OPERATION_TN", "tn")
+      _u64(parent.tn, "tn")
+      if parent.tn != expected_tn:
+        raise PackageError("CU_OPERATION_TN", "tn")
       if parent.step == "mac":
-        tk = _mode_tk(spec["family"], parent.mode)
+        tk = int(mode_row["tk"])
         if chain.k_settled + tk > spec["k"]:
           raise PackageError("CU_CHAIN_K_COUNT", "k")
       elif parent.step == "drain" and chain.k_settled != spec["k"]:
@@ -294,7 +306,8 @@ class OperationSelector:
     chain.last = parent.step
     chain.mt = parent.mt
     if self._r5 and parent.step == "mac":
-      chain.k_settled += _mode_tk(self._chain_specs[parent.binding.chain]["family"], parent.mode)
+      spec = self._chain_specs[parent.binding.chain]
+      chain.k_settled += int(_mode_row(spec["family"], parent.mode)["tk"])
     if row is not None:
       chain.drained |= 1 << row
     self._last_seq = parent.op_seq

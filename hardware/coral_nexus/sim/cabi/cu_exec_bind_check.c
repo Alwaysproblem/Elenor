@@ -306,7 +306,7 @@ static int r5_check_table(const uint8_t* table, size_t bytes,
       return CN_ERR_ABI;
     phase_owned |= (uint64_t)1u << ph;
     if (preload > 1u || tail > 1u) return CN_ERR_ABI;
-    if (exec_only && (preload || tail || m != 16u || n != 16u))
+    if (exec_only && (preload || (tail ? (m != 12u) : (m != 16u || n != 16u))))
       return CN_ERR_ABI;
 
     const uint64_t tm_max = tail ? 12u : 16u;
@@ -426,7 +426,9 @@ static int r5_check_table(const uint8_t* table, size_t bytes,
           kR5Modes[mi].mtype == mtype && kR5Modes[mi].vtype == vtype) {
         if (mac) {
           if (!kR5Modes[mi].tk || kR5Modes[mi].tk >= 32u) return CN_ERR_ABI;
-          if (exec_only && kR5Modes[mi].tk != 2u) return CN_ERR_ABI;
+          if (exec_only &&
+              (kR5Modes[mi].tk != 1u && (ch_tail[c] || kR5Modes[mi].tk != 2u)))
+            return CN_ERR_ABI;
           ch_tk[c] |= 1u << (unsigned)kR5Modes[mi].tk;
         }
         mode_ok = 1;
