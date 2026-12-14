@@ -115,7 +115,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 
 - [x] T016 在 `H/verification/checkers/cu_workloads_check.py` 与 `H/verification/checkers/test_cu_workloads.py` 取消零值豁免，按调度、准入及原始退休流独立核对每代 VME/RVV。历史 8 个错误窗口的 30 条异常逐一拒绝，15 个对照窗口通过。见[复判与反例](guides/T013.md#t016-逐代核对分账)。只签检查器，不代签 T017 硬件修复。
 - [x] T017 通过 `H/patches/w2/1101-native-flags-packed-tag.patch` 修复完整父身份。旧 A、N=1/2/3/4 同源新库的两 Context 换代及 N=4 双侧取消通过，旧 A 和 N=1 同输入复现截断。仅生产导出组合逻辑 `PROVED`，完整窗口时序导入 `BLOCKED`、另验 1,280 组。见[验收与复跑](guides/T013.md#t017-生产路径的父身份与换代)。
-- [x] T018 在 `H/verification/checkers/rvv_service_check.py`、`cu_workloads_check.py` 与对应测试按真实逐 lane 握手重算。历史单/双 Context 4K 旧切段的派发受阻由 0/0 纠正为 384/149 拍；结果 FIFO 入口阻塞为 0/0，扩宽耗时缺证。见[诊断、反例与归档](guides/T011.md#t018-按握手复判-4k-诊断)。不代签 T011、D 或性能结论。
+- [x] T018 按真实逐 lane 握手重算。历史单/双 Context 4K 旧切段的派发受阻由 0/0 纠正为 384/149 拍；结果 FIFO 入口阻塞为 0/0，扩宽耗时缺证。见[诊断、反例与归档](guides/T011.md#t018-按握手复判-4k-诊断)。`9e8a5f6f` 的[补验收据](../../out/coral_nexus/T018/gates-9e8a5f6f-fiuUh7/registered-Ox7sfx/receipt.json)：sources 221 项、注册 W7 667 项通过；与定向测试去重后 671 项通过、无跳过。不代签 T011、D 或性能结论。
 
 **出口二：T002 修订 5 只签接口。** [§8.2–8.7](W7_Perf_v2_and_T002_R5_Proposal.md#L274) 的逻辑语义与 §8.8 的观测字段共同评审；[早期能力草案](contracts/target-capabilities-review.yaml)不代替 R4 正式目标。签前只准受限的生成、暂存、证明与拒绝试验。
 
