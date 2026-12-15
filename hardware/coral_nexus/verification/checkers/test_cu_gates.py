@@ -1712,3 +1712,265 @@ def test_cli_exit_codes_via_subprocess_and_main(tmp_path: Path, monkeypatch: pyt
   out_matrix = tmp_path / "matrix/gate_report.json"
   assert gate.main(["--index", str(matrix_index), "--out", str(out_matrix)]) == 0
   _assert_output_clean(json.loads(out_matrix.read_text(encoding="utf-8")))
+
+
+def _test_ledger(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, dict, dict]:
+  """Test signatures and planned sessions only. No actual target or measurement approval."""
+  from hardware.coral_nexus.verification.checkers import (
+    cu_gate_functional_v2 as functional,
+    cu_gate_samples_v2 as samples,
+    cu_gate_subject_v2 as subject,
+  )
+  from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import digest
+  from hardware.coral_nexus.verification.checkers.test_cu_gate_review_v2 import signed_index
+  from pipeline_validator.package.binding_ir import canonical
+
+  policies = {k: canonical(v) for k, v in subject.scope().items()}
+  h = CU_GATES_SCRIPT.parents[1]
+  proposal = h / "configs/cu_c2_n3_rvv.yaml"
+  policies.update(
+    requirements=(
+      h.parents[1] / "design/coral_nexus_tile/Coral_Nexus_Tile_Compute_Utilization_Requirements.md"
+    ).read_bytes(),
+    d_authorization=canonical(
+      {
+        "schema": "cn_cu_d_authorization/v2",
+        "decision": "APPROVED",
+        "target": "cu_c2_n3_rvv",
+        "target_sha256": _sha_file(proposal),
+        "capabilities_sha256": yaml.safe_load(proposal.read_bytes())["capabilities_sha256"],
+        "service_budget_sha256": _fake_sha("test-budget"),
+      }
+    ),
+  )
+  index, trust = signed_index(root, monkeypatch, policies)
+  identity = {k: trust[k] for k in ("batch", "launch_nonce", "subject_sha256", "registration_sha256")}
+  enrolled = {
+    key: identity
+    | {
+      "setup_sha256": digest([key, "test-only"]),
+      "runs": {name: digest([key, name])[:32] for name in spec["runs"]},
+    }
+    for key, spec in functional.requirements()["rows"].items()
+  }
+  planned = [
+    samples.coordinates(key) | {f"{m}_run": digest([key, m])[:32] for m in ("normal", "passive")}
+    for key in samples.required()
+  ]
+  launch = {
+    "schema": "cn_cu_enrollment/v2",
+    **identity,
+    "approved_at": trust["approved_at"],
+    "launch_at": trust["launch_at"],
+    "functional": enrolled,
+    "samples": planned,
+    "inventory": {},
+    "calibration": {},
+  }
+  index["samples"] = [r | {"status": "captured", "members": {}} for r in planned]
+  index["functional"] = {k: v | {"members": {}} for k, v in enrolled.items()}
+  return index, trust, launch
+
+
+def _closed(root: Path, index: dict, trust: dict, launch: dict) -> Path:
+  from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import digest
+  from pipeline_validator.package.binding_ir import canonical
+
+  path = root / "index.json"
+  (root / "enrollment.json").write_bytes(canonical(launch))
+  index["enrollment"]["sha256"] = trust["enrollment_sha256"] = digest(launch)
+  trust["evidence_sha256"] = digest(index)
+  _write_json(path, index)
+  return path
+
+
+def test_v2_dispatch_requires_non_runner_authority_and_rejects_v1_thresholds(tmp_path: Path) -> None:
+  idx = tmp_path / "index.json"
+  _write_json(
+    idx,
+    {"schema": "cn_cu_gates_inputs/v2", "approved": True, "subject_sha256": _fake_sha("me"), "e3": "PASS"},
+  )
+  before = idx.read_bytes()
+  p = subprocess.run(
+    [sys.executable, str(CU_GATES_SCRIPT), "--index", str(idx)], capture_output=True, text=True
+  )
+  result = json.loads(p.stdout)
+  assert p.returncode == 3 and result["schema"] == "cn_cu_gates/v2" and result["verdict"] == "input_error"
+  assert (
+    not result["threshold_evaluated"] and result["e3"] == "NOT_EVALUATED" and idx.read_bytes() == before
+  )
+  _write_json(
+    idx,
+    {
+      "schema": "cn_cu_gates_inputs/v1",
+      "rows": [],
+      "required": [],
+      "registration": {},
+      "threshold": [1, 10],
+    },
+  )
+  legacy = gate.evaluate(idx)
+  assert legacy["schema"] == "cn_cu_gates/v1" and legacy["verdict"] == "input_error"
+  assert legacy["e3"] == "NOT_EVALUATED"
+
+
+def test_v2_signed_design_intent_is_not_physical_authorization(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  index, trust, launch = _test_ledger(tmp_path, monkeypatch)
+  pending = gate.evaluate(_closed(tmp_path, index, trust, launch))
+  assert (
+    pending["verdict"] == "input_error"
+    and "distinct independently approved" in pending["errors"][0]["reason"]
+  )
+  assert pending["e3"] == "NOT_EVALUATED" and len(pending["rows"]) == 258
+  assert not any(r["verdict"] == "PASS" for r in pending["rows"])
+
+
+def test_v2_erasing_a_required_sample_never_changes_the_denominator(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  index, trust, launch = _test_ledger(tmp_path, monkeypatch)
+  path = _closed(tmp_path, index, trust, launch)
+  wanted = index["samples"].pop()
+  _write_json(path, index)
+  result = gate.evaluate(path)
+  assert result["verdict"] == "input_error" and "measurement close" in result["errors"][0]["reason"]
+  result = gate.evaluate(_closed(tmp_path, index, trust, launch))
+  assert result["verdict"] == "INCOMPLETE" and result["e3"] == "NOT_EVALUATED"
+  assert result["required_pairs"] == 258 == len(result["rows"])
+  assert result["rows"][-1]["normal_run"] == wanted["normal_run"]
+  assert result["rows"][-1]["reason"] == "missing required sample"
+  index["samples"][0]["status"] = "failed"
+  result = gate.evaluate(_closed(tmp_path, index, trust, launch))
+  assert result["verdict"] == "FAIL" and result["rows"][0]["state"] == "failed"
+  assert len(result["errors"]) == 2 and not result["threshold_evaluated"]
+  launch["samples"].pop()
+  result = gate.evaluate(_closed(tmp_path, index, trust, launch))
+  assert result["verdict"] == "INCOMPLETE" and "missing required row" in result["errors"][0]["reason"]
+
+
+@pytest.mark.parametrize(
+  ("change", "reason"),
+  [
+    ("old_batch", "launch subject"),
+    ("warm_swap", "sample identity"),
+    ("nonce_reuse", "reused mode"),
+    ("forged_gain", "sample fields"),
+    ("aliased_rep", "invalid sample key"),
+    ("duplicate", "duplicate measurement"),
+    ("debug", "invalid close record"),
+    ("e3_status", "invalid close record"),
+    ("functional_as_perf", "reused functional session"),
+  ],
+)
+def test_v2_resealed_invalid_measurement_is_not_scored(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, reason: str
+) -> None:
+  index, trust, launch = _test_ledger(tmp_path, monkeypatch)
+  first = index["samples"][0]
+  if change == "old_batch":
+    launch["batch"] = "f" * 32
+  elif change == "warm_swap":
+    first["normal_run"] = index["samples"][3]["normal_run"]
+  elif change == "nonce_reuse":
+    first["passive_run"] = launch["samples"][0]["passive_run"] = first["normal_run"]
+  elif change == "forged_gain":
+    first["throughput_gain"] = [100, 1]
+  elif change == "aliased_rep":
+    first["repetition"] = True
+  elif change == "duplicate":
+    index["samples"].append(first)
+  elif change == "debug":
+    first["status"] = "perturbed"
+  elif change == "e3_status":
+    first["status"] = "PASS"
+  else:
+    launch["functional"]["quota"]["runs"]["normal"] = first["passive_run"]
+  result = gate.evaluate(_closed(tmp_path, index, trust, launch))
+  assert result["verdict"] == "input_error" and reason in result["errors"][0]["reason"]
+  assert result["e3"] == "NOT_EVALUATED" and "performance" not in result
+
+
+def test_v2_canonical_evidence_path_cannot_alias_a_different_run(tmp_path: Path) -> None:
+  from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import ref
+
+  target = tmp_path / "inputs.json"
+  target.write_bytes(b"{}")
+  path = tmp_path / "unrelated"
+  path.mkdir()
+  (path / "nested").symlink_to(tmp_path, target_is_directory=True)
+  for name in (str(target), "unrelated/nested/inputs.json", "unrelated/../inputs.json", "./inputs.json"):
+    with pytest.raises(CaptureError, match="input_error"):
+      ref(tmp_path, {"path": name, "sha256": _sha_file(target)})
+
+
+@pytest.mark.parametrize(
+  ("change", "reason"),
+  [
+    ("generation", "changed owner"),
+    ("old_txn", "non-live"),
+    ("duplicate", "duplicate"),
+    ("dropped", "unbalanced"),
+    ("released", "unbalanced"),
+    ("premature", "FINAL acknowledgement"),
+    ("demoted", "FINAL acknowledgement"),
+  ],
+)
+def test_v2_charges_keep_the_peer_until_completion(change: str, reason: str) -> None:
+  from hardware.coral_nexus.verification.checkers.cu_gate_samples_v2 import _reservation_ledger
+
+  def frame(kind: str, txn: int, stage: str = "") -> dict:
+    fields: dict = {"txn_id": txn}
+    if stage:
+      fields.update(
+        ack_for_message_type=stage, outcome="COMPENSATED" if stage == "TICKET_ROLLBACK" else "ACCEPTED"
+      )
+    return {"type": kind, "fields": fields}
+
+  # 10 was paid and compensated. 11 and 12 have both issued FINAL before either ACK.
+  owners = {i: {"ctx_slot": i, "ctx_generation": 3, "task_key": {"dispatch_ordinal": i}} for i in (0, 1)}
+  messages = []
+  for txn in (10, 11, 12):
+    messages.extend([frame("ACK", txn, "TASK_PLAN"), frame("TASK_COMMIT", txn)])
+    if txn == 10:
+      messages.append(frame("ACK", txn, "TICKET_ROLLBACK"))
+  for txn in (11, 12):
+    messages.append(frame("TASK_COMMIT_FINAL", txn))
+  for txn in (11, 12):
+    messages.append(frame("ACK", txn, "TASK_COMMIT_FINAL"))
+  for i in (0, 1):
+    messages.append({"type": "TASK_COMPLETION", "fields": {"dispatch_ordinal": i}})
+  journal = {
+    "tickets": [{"txn_id": k, "task_key": owners[i]["task_key"]} for k, i in ((10, 0), (11, 0), (12, 1))],
+    "messages": messages,
+  }
+  left: dict = {"txn_id": 11, "owner": owners[0], "state": "accepted"}
+  right: dict = {"txn_id": 12, "owner": owners[1], "state": "accepted"}
+  snapshots: list[dict] = [
+    {
+      "tile_id": 0,
+      "reserves": 3,
+      "releases": 1,
+      "holders": [left.copy(), right | {"state": "final_commit"}],
+    },
+    {"tile_id": 0, "reserves": 3, "releases": 1, "holders": [left, right]},
+  ]
+  _reservation_ledger(journal, owners, snapshots)
+  if change == "generation":
+    left["owner"] = owners[0] | {"ctx_generation": 4}
+  elif change == "old_txn":
+    left["txn_id"] = 10
+  elif change == "duplicate":
+    snapshots[1]["holders"][0] = right.copy()
+  elif change == "dropped":
+    snapshots[1].update(holders=[right], reserves=2)
+  elif change == "released":
+    snapshots[1].update(holders=[right], releases=2)
+  elif change == "premature":
+    snapshots[0]["holders"][1]["state"] = "accepted"
+  else:
+    left["state"] = "final_commit"
+  with pytest.raises(CaptureError, match=reason) as exc:
+    _reservation_ledger(journal, owners, snapshots)
+  assert exc.value.verdict == "FAIL"

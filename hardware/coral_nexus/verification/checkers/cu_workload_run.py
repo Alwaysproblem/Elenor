@@ -179,6 +179,14 @@ def prepare_row(row: WorkloadRow, builds: Path, packages: Path, inputs: dict, ba
     verify_exec_receipt(
       library, target=target, table_version=3 if row.provider != row.target else None, receipt_sha256=pin
     )
+  return _assemble_row(row, packages, inputs, batch, library, target)
+
+
+def _assemble_row(
+  row: WorkloadRow, packages: Path, inputs: dict, batch: str, library: Path, target: dict
+) -> PreparedRow:
+  """Share Loader and compiler reconstruction after the caller has verified the provider."""
+  pin = inputs["builds"][row.provider]
   roots = {
     s: packages / row.config / p for s, p in zip("AB"[: len(row.programs)], row.programs, strict=True)
   }

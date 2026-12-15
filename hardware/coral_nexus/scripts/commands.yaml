@@ -136,6 +136,10 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_rvv_at06.py
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
+          - hardware/coral_nexus/verification/checkers/test_cu_gate_review_v2.py
+          - hardware/coral_nexus/verification/checkers/test_cu_gate_metrics_v2.py
+          - hardware/coral_nexus/verification/checkers/test_cu_gate_peak_v2.py
+          - hardware/coral_nexus/verification/checkers/test_cu_gate_functional_v2.py
           - hardware/coral_nexus/verification/contracts/test_cu_validation_cases.py
           - hardware/coral_nexus/verification/checkers/test_cu_workloads.py
           - hardware/coral_nexus/verification/checkers/test_cu_ablation.py

@@ -4,6 +4,9 @@ Evaluates a typed ``cn_cu_gates_inputs/v1`` index against independent offline re
 (``cu_regrade.regrade_plan``) for ``cu_run`` rows and ``g2_native_gate`` seals for
 ``legacy_run`` (configuration A) rows. Trusts ``regrade_plan`` for E0/E1 and enforces
 index binding, configuration agreement, contract policy rules, and E2 witnesses.
+
+The independent v2 path also requires verifier-side authority, a witnessed
+pre-launch population and the original measurement pairs. It never grants execution.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ H = HERE.parent
 ROOT = H.parents[1]
 
 INDEX_SCHEMA = "cn_cu_gates_inputs/v1"
+MEASUREMENT_INDEX_SCHEMA = "cn_cu_gates_inputs/v2"
 OUTPUT_SCHEMA = "cn_cu_gates/v1"
 REGRADE_SCHEMA = "cn_cu_regrade/v1"
 E3_STATUS = "NOT_EVALUATED"
@@ -1101,8 +1105,7 @@ def _eval_cu_row(
 
 
 def evaluate(index_path: Path) -> dict[str, Any]:
-  """Audit every row of a ``cn_cu_gates_inputs/v1`` index without dropping any row."""
-  contracts = _contracts()
+  """Dispatch by the index version before interpreting any version-specific field."""
   legacy_cache: dict[Any, Any] = {}
   rows_out: list[dict[str, Any]] = []
   errors: list[str] = []
@@ -1124,10 +1127,17 @@ def evaluate(index_path: Path) -> dict[str, Any]:
     return finish("INCOMPLETE", [])
   try:
     index = _read_json_strict(index_path)
-  except (OSError, ValueError) as exc:
+  except (OSError, ValueError, RecursionError) as exc:
     errors.append(f"invalid index JSON: {exc}")
     return finish("input_error", [])
 
+  if index.get("schema") == MEASUREMENT_INDEX_SCHEMA:
+    _ensure_root_on_path()
+    from hardware.coral_nexus.verification.checkers.cu_gate_v2 import evaluate_measurement
+
+    return evaluate_measurement(index_path, index)
+
+  contracts = _contracts()
   if unknown_top := sorted(set(index) - INDEX_KEYS):
     index_input_error = True
     errors.append(f"unknown index key(s): {unknown_top}")
@@ -1244,8 +1254,8 @@ def evaluate(index_path: Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--index", required=True, type=Path, help="Path to cn_cu_gates_inputs/v1 JSON index")
-  parser.add_argument("--out", type=Path, help="Optional output path for cn_cu_gates/v1 JSON report")
+  parser.add_argument("--index", required=True, type=Path, help="cn_cu_gates_inputs/v1 or v2 JSON index")
+  parser.add_argument("--out", type=Path, help="Optional path for the corresponding JSON gate report")
   args = parser.parse_args(argv)
   result = evaluate(args.index)
   rendered = json.dumps(result, indent=2, sort_keys=True) + "\n"

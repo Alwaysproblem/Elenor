@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -48,6 +48,9 @@ from pipeline_validator.package.binding_ir import canonical
 from pipeline_validator.package.cu_operand import operand_stream
 from pipeline_validator.package.cu_progress import report_digest
 
+if TYPE_CHECKING:
+  from hardware.coral_nexus.verification.checkers.cu_workload_run import PreparedRow
+
 REGRADE_SCHEMA = "cn_cu_regrade/v1"
 ASYMMETRIC_SCHEMA = "cn_cu_asymmetric_onetile/v1"
 RUN_END_SCHEMA = "cn_cu_run_end/v1"
@@ -66,6 +69,50 @@ def same_json(left: Any, right: Any) -> bool:
   left_form = canonical(parse_strict(canonical(left).decode()))
   right_form = canonical(parse_strict(canonical(right).decode()))
   return left_form == right_form
+
+
+def regrade_workload_pair(prepared: PreparedRow, dest: Path, *, ablation: bool) -> dict:
+  """Recompute from the Loader-bound plan and raw pair, never from a runner's row report.
+
+  Functional regrade only. The v2 gate checks the prior enrollment before entering this reader.
+  """
+  from hardware.coral_nexus.verification.checkers.cu_ablation_check import grade_ablation_cell
+  from hardware.coral_nexus.verification.checkers.cu_workloads_check import grade_workload
+
+  for mode in ("normal", "passive"):
+    path = dest / mode
+    _check_case_directory(path)
+    if not same_json(_extract_identity(path / "manifest.json"), prepared.identity):
+      raise CaptureError("input_error", f"{mode}: wrong build, program, schedule or sample identity")
+    services = _read_json_object(path / "services.json")
+    if "injection" in services or services.get("withheld") or services.get("debug"):
+      raise CaptureError("input_error", "perturbed observation is not a normal measurement")
+    if "measurement" in prepared.identity and services.keys() != {
+      "arch_retire_rvv_flags",
+      "cycles",
+      "faults",
+      "group_dma",
+      "reservations",
+      "residual_pending",
+      "retirements",
+      "task_events",
+      "unclosed",
+    }:
+      raise CaptureError("input_error", "unknown or missing measurement service evidence")
+  report = grade_ablation_cell(prepared, dest) if ablation else grade_workload(prepared, dest)
+  if prepared.row.cu and prepared.row.workload == "short_tail":
+    from hardware.coral_nexus.verification.checkers.cu_edges_check import read_r5_entry
+
+    events, _ = read_r5_entry(
+      dest / "passive/probe/r5_entry.jsonl",
+      instances=prepared.target["capabilities"]["physical_instance_count"],
+      last_edge=report["observation_window_edges"],
+    )
+    if any(event["perturb"] for event in events):
+      raise CaptureError("input_error", "R5 generation perturbation in measurement")
+  if uint(report, "group_cycles") > prepared.budget:
+    raise CaptureError("INCOMPLETE", "registered runtime budget exceeded")
+  return report
 
 
 def retirement_identity(retirements: Sequence[tuple[int, abi.NativeRetirement]]) -> str:
