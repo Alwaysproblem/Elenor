@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T038](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 35 卡，待办 11 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T039](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 36 卡，待办 10 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -153,7 +153,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 **目标与独立验收。** T037–T042 用原版 RVV 及授权功能数据完成诊断和判据，不能因 D 未获批停止 profile 工作。诊断不能代替候选测量。T043 汇合 T036 的功能结果和 T037–T042 的证据，获批后才推进 T044–T046；纯 RVV 和融合必须同时满足登记要求，不能仅靠扩队列或提升阶段指标关闭 T011。
 
 - [x] T037 [US3] [原版 RVV 供数诊断](guides/T011.md#t037-生产向量桥与供数诊断)通过。4K 单跑 131,516 个操作数等待拍中，122,748 拍位于 `lhu` 发射与依赖移位发射之间。真实单槽桥的异 bank 双向对照中，单侧延迟 192 拍，对端桥前等待均增加 192 拍；峰值仍一笔。未扩槽，不推导 D 收益。[九对冷启动及断网复算](../../out/coral_nexus/T037/supply-Jbhf5t/receipt.json)
-- [ ] T038 [US3] 按 §3/§6 的顺序，在 `H/kernels/library/elementwise/rvv_fadd_4096.S` 与 `H/kernels/library/cu/cu_multi.inc` 对应的独立候选程序评估合法 BF16 向量扩宽。用 `H/verification/oracle/rvv_kernel_scenarios.py` 验 NaN、符号零、舍入、尾掩码、配置与 flags。C/D 锁相同优化程序，不能把软件收益记给 D；若需新指令或 profile，先退回授权。高算存比流须另登记且仅作诊断。
+- [x] T038 [US3] [BF16 整数扩宽对照](guides/T011.md#t038-bf16-整数扩宽对照)通过。仅授权 `vzext.vf2`、`vsll.vi 16` 的闭合数据流。原版 C2 上 4K 双 Context 接纳至末 ACK 由 219,262 降为 48,582 拍，融合完整窗由 22,251 降为 13,294 拍；均为软件对照。保留旧 62 个包的冻结映射，后续 C/D 绑定同一[软件清单](../../out/coral_nexus/T038/expand-ayCh0d/audits/lock.json)。不授予 D，不评 E3。[收据](../../out/coral_nexus/T038/expand-ayCh0d/receipt.json)
 - [ ] T039 [US3] 在 `H/verification/contracts/cu_perf_observation_contract_v2.yaml`（新增）与 `H/verification/contracts/test_cu_validation_cases.py` 定义新版登记、证据和拒绝规则。区分端到端、阶段、结构流量；锁定有效工作、全部实例峰值推导与饱和微核、排队、冷热、稳态边界、比值算法和退化项。保留 v1 的禁令和 `NOT_EVALUATED`；无独立依据不登记 §4 候选数值。
 - [ ] T040 [US3] 在 `H/scripts/lib/cu_validation_cases.py`、`H/verification/checkers/test_cu_workloads.py` 和 `H/verification/checkers/cu_workloads_check.py` 接通五项正式负载。`dense_steady` 16 块分开同 Task 双链和双 Context，按身份与 epoch 排除冷装，交错预取做等条件独立对照；`short_tail` 分开单波与含间隙批窗；`fused` 的非融合 A 在同一运行读取实际落入 L2 的 C 并核对流量；`dual_contention` 报绝对时间与相对各自单跑之和；`rvv_steady` 单/双 Context 按有效输出元素计数。
 - [ ] T041 [US3] 在 `H/verification/checkers/cu_ablation_check.py`、`H/verification/checkers/test_cu_ablation.py` 验固定 N=3、同端口与工作量的调度消融。串行无跨块重叠，仅输入只有 `L∩M`，仅 AM 只有 `M∩D`，双开须有三交集。按 `[接纳,L0)`、`[L0,D2]`、`(D2,ACK]` 闭合总窗，另报连续块间隔。不得称物理减半或用阶段变快掩盖整窗退化；另补 B 串行与双缓冲对照。

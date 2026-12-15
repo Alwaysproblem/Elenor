@@ -369,6 +369,30 @@
       "owner": "C047",
       "reason": "Independent region lease, chain declaration, and per-kernel mode FSM (C047)",
       "status": "READY"
+    },
+    {
+      "category": "rvv_integer",
+      "class_id": "rvv.bf16_integer_widen",
+      "evidence_bits": [
+        "0x00000000",
+        "0x80000000",
+        "0x00010000",
+        "0x3f800000",
+        "0x7f810000",
+        "0xffd20000",
+        "0x7f800000",
+        "0xff800000"
+      ],
+      "g2_blocking": false,
+      "g3_blocking": false,
+      "gate_phase": "G3",
+      "known_deviation": "NONE",
+      "mandatory_in_g2": false,
+      "mandatory_in_g3": true,
+      "oracle_kind": "BIT_ORACLE",
+      "owner": "T038",
+      "reason": "Exact BF16 bit placement with no FP conversion or flags; checked against pinned Spike",
+      "status": "READY"
     }
   ],
   "pinned_sources": {
@@ -392,7 +416,7 @@
     "g2_ready": true,
     "g3_blocking_classes": [],
     "g3_ready": true,
-    "ready_g3_classes": 10,
+    "ready_g3_classes": 11,
     "ready_scalar_classes": 10
   },
   "t_row_oracle_status": [

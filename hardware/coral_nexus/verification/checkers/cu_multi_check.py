@@ -8,6 +8,7 @@ accepts is a concurrency witness; E2, retirement and busy are not substitutes.
 from __future__ import annotations
 
 import hashlib
+import struct
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,7 @@ from hardware.coral_nexus.verification.checkers.cu_multi_program import (
   Parent,
   Phase,
   _modes,
+  _pcs,
   bind_phase,
   decode_tss,
   replay_instructions,
@@ -48,6 +50,8 @@ from hardware.coral_nexus.verification.checkers.cu_pipeline_check import (
 )
 from pipeline_validator.package import PackageError
 from pipeline_validator.package.cu_operand import operand_stream
+from pipeline_validator.package.cu_progress import _form
+from pipeline_validator.package.instruction_coverage import WIDEN_FORMS
 
 _CLASS = {"seed": 4, "mac": 5, "drain": 6}
 # Proof-only v2 N3 controls selected from the unperturbed T036 pair.
@@ -1133,6 +1137,91 @@ def _input_rows(case: Any) -> tuple[int, ...]:
   return tuple(rows)
 
 
+def _widen_post(
+  rows: list[dict], y: dict, phase: Phase, start: int, scratch: list[dict], progress: dict, text: bytes
+) -> list[dict]:
+  """Join the replayed ELF's post-WAIT operations to the actual aligned W4 transfers."""
+  waits = [phase.waits[c.entry["logical_slot"]] for c in phase.chains.values()]
+  # check_success authenticates W6 release at max(WAIT acceptance, publication).
+  # A parked WAIT can retire before that publication; require both fences.
+  ready = max(phase.released, *(w["retired"] for w in waits))
+  waited = max(w["op_seq"] for w in waits)
+  count = 64  # Two complete 16x16 C blocks, eight BF16 elements per stripe.
+  forms = progress["effective_forms"]
+  if (
+    y["length"] != count * 16
+    or len(rows) != 1 + 2 * count
+    or rows[0]["accepted"] <= ready
+    or rows[-1]["closed"] >= y["accepted"]
+    or forms.get("vle32.v") != 1
+    or any(forms.get(op) != count for op in (*WIDEN_FORMS, "vfmax.vv"))
+    or progress["c_y_witness"] != {"matrix_drain_stores": 32, "final_output_stores": count}
+  ):
+    fail("incomplete or premature BF16 C postprocessing")
+  spans = {s["pc"]: s for s in progress["memory_spans"]}
+  visits: dict[int, tuple[int, int, int]] = {}
+  # replay_instructions checked every ordinal against these same counted loops,
+  # words and owner. The Loader proves register dataflow, VL and vector modes.
+  ops = (
+    (seq, pc, op)
+    for seq, pc in enumerate(_pcs(text, progress["loops"]))
+    if seq > waited
+    and (op := _form(struct.unpack_from("<I", text, pc)[0], multi=True)) is not None
+    and op.startswith("v")
+    and op != "vsetivli"
+  )
+
+  def take(expected: str) -> tuple[int, int]:
+    seq, pc, op = next(ops, (-1, -1, None))
+    if op != expected:
+      fail(f"expected retired {expected} in BF16 C postprocessing")
+    return seq, pc
+
+  def transfer(row: dict, op: str, base: int, index: int) -> None:
+    seq, pc = take(op)
+    span = spans[pc]
+    # Each unrolled site advances monotonically through a subset of half-lines.
+    address = base + index * 16
+    size = _LINE.size if op == "vle32.v" else 16
+    first, _, n = visits.get(pc, (address, address, 0))
+    visits[pc] = first, address + size, n + 1
+    if (
+      span["op"] != op
+      or row["op_seq"] != seq
+      or row["write"] != int(op == "vse16.v")
+      or row["subop"]
+      or row["length"] != _LINE.size
+      or row["offset"] != address - address % _LINE.size
+      or (op == "vle16.v" and row["closed"] > phase.loads.get(seq, -1))
+    ):
+      fail(f"BF16 postprocessing {op} differs from audited span, ordinal or aligned row")
+
+  zero = rows[0]["offset"]
+  if start % 32 or y["frame_offset"] % 32 or zero % 32 or not any(
+    r["offset"] != start and r["offset"] <= zero and zero + 32 <= r["offset"] + r["size_bytes"]
+    for r in scratch
+  ):
+    fail("expected distinct aligned C, Y and FP32 +0 spans")
+  transfer(rows[0], "vle32.v", zero, 0)
+  pairs = []
+  for i in range(count):
+    read, store = rows[2 * i + 1], rows[2 * i + 2]
+    transfer(read, "vle16.v", start, i)
+    for op in ("vzext.vf2", "vsll.vi", "vfmax.vv", "vfncvtbf16.f.f.w"):
+      take(op)
+    transfer(store, "vse16.v", y["frame_offset"], i)
+    if not read["closed"] < store["accepted"] < store["closed"] < y["accepted"]:
+      fail("BF16 C read or final Y store not closed before consumption")
+    pairs.append({"read": read, "store": store})
+  if next(ops, None) is not None:
+    fail("extra vector operation after BF16 C postprocessing")
+  for pc, actual in visits.items():
+    span = spans[pc]
+    if actual != (span["min"], span["end"], span["count"]):
+      fail(f"BF16 C or Y visits disagree with audited span at {pc:#x}")
+  return pairs
+
+
 def _vectors(
   rows: list[dict],
   moves: list[dict],
@@ -1142,6 +1231,7 @@ def _vectors(
   progress: dict,
   row_bytes: int,
   k_rows: tuple[int, ...],
+  widen_text: bytes | None,
 ) -> dict:
   """TK2 preload, per-chain drain stores and postprocessing use different Frame spans."""
   inputs = [m for m in moves if m["inbound"]]
@@ -1182,13 +1272,16 @@ def _vectors(
       m["frame_offset"] <= v["offset"] < m["frame_offset"] + m["length"] for m in inputs
     ):
       fail("matrix operand read outside sealed inputs")
+  if widen_text is not None:
+    pairs = _widen_post(post, y, phase, start, scratch, progress, widen_text)
+    return {"drain_stores": stores, "postprocessing": pairs}
   stripes = [s for s in progress["memory_spans"] if s["op"] == "vle32.v" and s["count"] > 1]
   if len(stripes) != 1:
     fail("ambiguous FP32 stripe in audited matrix program")
   return {"drain_stores": stores, "postprocessing": _post(post, y, ready, scratch, stripe=stripes[0])}
 
 
-def _drain_digest(chains: dict[int, Chain]) -> str:
+def _drain_digest(chains: dict[int, Chain], retired_flags: dict[int, int] | None = None) -> str:
   # The CU runner loads the independent oracle before grading. Check C, not
   # only post-ReLU Y, which can hide a misplaced negative column.
   from bitwise_rvv_fp32 import vfncvtbf16_f_f_w
@@ -1196,8 +1289,16 @@ def _drain_digest(chains: dict[int, Chain]) -> str:
 
   digest = hashlib.sha256()
   for i in range(len(chains)):
-    for words in chains[i].drain_words:
-      digest.update(bf16_bytes(vfncvtbf16_f_f_w(words).lanes))
+    chain = chains[i]
+    if retired_flags is not None:
+      narrow = {p.matrix.drain_row: p.narrow_seq for p in chain.parents if p.matrix.step == "drain"}
+    for row, words in enumerate(chain.drain_words):
+      result = vfncvtbf16_f_f_w(words)
+      if retired_flags is not None:
+        seq = narrow[row]
+        if seq is None or retired_flags.get(seq, 0) != result.fflags_delta:
+          fail(f"retired narrowing flags differ from raw D on chain {i} row {row}")
+      digest.update(bf16_bytes(result.lanes))
   return digest.hexdigest()
 
 
@@ -1209,6 +1310,8 @@ def _direct_numeric(
   report: dict,
   base: int,
   k_rows: tuple[int, ...],
+  *,
+  bf16_post: bool,
 ) -> list[dict]:
   """Original RVV path: tie each TK2 input to its retired VLE and W4 response.
 
@@ -1219,21 +1322,27 @@ def _direct_numeric(
   pre = [r for r in reads if r["accepted"] <= phase.released]
   by_seq = {r["op_seq"]: r for r in pre}
   inputs = 2 * sum(k_rows)
-  stripes_per_chain = 32  # 16 x 16 FP32 words, eight per vector
+  stripes_per_chain = 32  # 16 x 16 elements, eight per vector
   stripes_expected = stripes_per_chain * len(phase.chains)
   if (
     len(pre) != inputs
     or len(by_seq) != len(pre)
-    or by_seq.keys() != phase.loads.keys()
+    # _Replay records all VLE16 retirements. _widen_post already matched
+    # the distinct post-WAIT C producers; only pre-release rows can feed TK2.
+    or len(phase.loads) != inputs + (stripes_expected if bf16_post else 0)
+    or not by_seq.keys() <= phase.loads.keys()
     or len(reads) != inputs + 1 + stripes_expected
     or len(report["postprocessing"]) != stripes_expected
     or any(len(case.inputs[name]) != len(phase.chains) * _SIDE for name in ("A", "B"))
   ):
     fail("dual chains require distinct TK2 input producers and complete postprocessing")
   first = common[0]["edge"]
-  for read in reads:
+  for index, read in enumerate(reads):
     response = common[read["closed"] - first]["vector"]
-    if read["subop"] or read["length"] != _LINE.size or uint(response, "mask", 32) != 0xFFFFFFFF:
+    mask = 0xFFFFFFFF
+    if bf16_post and index > inputs:  # The first post read is still one full FP32 +0 line.
+      mask = 0xFFFF << (16 * ((index - inputs - 1) % 2))
+    if read["subop"] or read["length"] != _LINE.size or uint(response, "mask", 32) != mask:
       fail("incomplete dual-chain vector response")
   post = [common[r["closed"] - first]["vector"] for r in reads if r["accepted"] > phase.released]
   _words(post[0], "data", (0,) * 8)
@@ -1266,7 +1375,7 @@ def _direct_numeric(
           fail("operand differs from the retired TK2 producer or K row")
         _words(common[read["closed"] - first]["vector"], "data", _LINE.unpack_from(data, offset))
     y = case.outputs["Y"][512 * i : 512 * (i + 1)]
-    numeric.append(_numeric(case, chain, macs, tuple(payload), y, stripes))
+    numeric.append(_numeric(case, chain, macs, tuple(payload), y, stripes, bf16_post=bf16_post))
     rvv = 0
     for p in chain.parents:
       if p.matrix.step == "mac" and phase.retired_flags.pop(p.matrix.op_seq, 0) != p.flags:
@@ -1459,6 +1568,9 @@ def check_multi(
         "signals": subset["phases"],
         "requests": _pair_requests(moves, task, case.outputs, requests),
       }
+    widened = {ctx for ctx in phases if not WIDEN_FORMS.isdisjoint(progress[ctx]["effective_forms"])}
+    if widened and (asymmetric != "base" or widened != phases.keys()):
+      fail("integer widening requires an unperturbed N3 schedule with matching postprocessing")
     identity = replay_instructions(
       retirements, phases, programs, kernels, progress, first, last, asymmetric=mixed
     )
@@ -1491,7 +1603,8 @@ def check_multi(
         _chain_report(chain, case.chain_pairs[i], case.chain_vme_flags[i], case.chain_last_tn[i])
         for i, chain in phase.chains.items()
       ]
-      task_report["drain_sha256"] = _drain_digest(phase.chains)
+      bf16_post = ctx in widened
+      task_report["drain_sha256"] = _drain_digest(phase.chains, phase.retired_flags if bf16_post else None)
       if task_report["drain_sha256"] != case.drain_sha256:
         fail("staged D columns differ from independent pre-ReLU C")
       vectors = [v for v in facts["vectors"] if v["ctx_slot"] == ctx]
@@ -1501,10 +1614,22 @@ def check_multi(
       if asymmetric == "short" and ctx == 1 and k_rows[0] >= k_rows[1]:
         fail("short control requires a shorter first K chain on the banked instance")
       task_report.update(
-        _vectors(vectors, task_report["moves"], phase, kernels[ctx], base, progress[ctx], row_bytes, k_rows)
+        _vectors(
+          vectors,
+          task_report["moves"],
+          phase,
+          kernels[ctx],
+          base,
+          progress[ctx],
+          row_bytes,
+          k_rows,
+          programs[ctx].image.text if bf16_post else None,
+        )
       )
       if quad or mixed:
-        task_report["numeric"] = _direct_numeric(common, phase, case, vectors, task_report, base, k_rows)
+        task_report["numeric"] = _direct_numeric(
+          common, phase, case, vectors, task_report, base, k_rows, bf16_post=bf16_post
+        )
       if mixed:
         task_report["retirement_identity_sha256"] = phase.retirement_identity_sha256
       if stream:

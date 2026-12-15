@@ -46,6 +46,7 @@ from hardware.coral_nexus.verification.checkers.cu_workloads_check import (
   verify_wave_flags,
 )
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import PURE_IDENTITY_SCHEMA
+from hardware.coral_nexus.verification.checkers.rvv_widen_check import widened_add
 from pipeline_validator.compiled_program import parse_compiled_program
 from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
@@ -895,6 +896,7 @@ def _run_rvv_steady_4k(
   replay: bool,
   budget: int = 300000,
   passive_nonce: str | None = None,
+  integer_widen: bool = False,
 ) -> dict[str, Any]:
   """Run paired normal/passive `rvv_fadd_4096` on `cu_c2_n3` + T011 Phase A attribution."""
   n3_target = yaml.safe_load(CONFIGS["cu_c2_n3"].read_bytes())
@@ -908,6 +910,8 @@ def _run_rvv_steady_4k(
   assert isinstance(sealed.entry, ExecTileGroupTask)
 
   cases = {ctx: rvv_steady_4k_case(ctx) for ctx in contexts}
+  if integer_widen:
+    cases = {ctx: widened_add(case) for ctx, case in cases.items()}
   waves = [
     WaveSpec(
       wave_id=f"ctx{ctx}",

@@ -765,6 +765,7 @@ def audit(
         {"helper_sequence": loop_report["reachable_helper_sequence"]}, kernel["helpers"]
       )
       ic.verify_recurrence_fp_ops(loop_report, kernel)
+      ic.verify_widen_counts(loop_report, kernel)
   except ic.InstructionCoverageError as exc:
     raise MeasureError(exc.code, str(exc)) from exc
   if count != len(body) // 4:
@@ -870,7 +871,6 @@ def measure(
   slots = vme.slot_table(config)
   vme.check_link_scripts(row, slots)
   table = open_table()
-  digest = table_digest(table)
   manifest = binding["manifest_kernel"]
   kernel_id = manifest["kernel_id"]
   out.mkdir(parents=True, exist_ok=True)
@@ -889,6 +889,8 @@ def measure(
     scalar._cut_csrs(build)
     elf, body = link_slot_text(source, build, slot, kernel_id, tool)
     audits[slot["name"]] = audit(body, table, kernel=manifest)
+    if "assembly" in binding and not audits[slot["name"]]["forms"].get("vzext.vf2"):
+      raise MeasureError("INSTRUCTION_NOT_COVERED", "alternate assembly requires proved integer widening")
     texts[slot["name"]] = body
     images[slot["name"]] = {"slot": slot, "elf": elf, "body": body, "image_sha256": _sha(elf)}
   if len(set(texts.values())) != 1:
@@ -896,6 +898,16 @@ def measure(
   counts = {name: value["instruction_count"] for name, value in audits.items()}
   if len(set(counts.values())) != 1:
     raise MeasureError("COVERAGE_COUNT_MISMATCH", f"per-slot counts differ: {counts}")
+
+  # The class pin contributes to both slot hashes in the frozen T-32 source
+  # map. Rebuild old programs under their exact old authority, never by name.
+  from pipeline_validator.package.instruction_coverage import WIDEN_CLASS
+  from pipeline_validator.package.seal import c049_coverage_table
+
+  try:
+    digest = table_digest(table if WIDEN_CLASS in audits["A"]["classes"] else c049_coverage_table(table))
+  except binding_ir.PackageError as exc:
+    raise MeasureError(exc.code, str(exc)) from exc
 
   constraints = config["constraints"]
   text_bytes = len(texts["A"])
@@ -1199,7 +1211,16 @@ def build(
   """
   if row is None:
     row = row_for(binding)
+    # As with cu_frame, the alternate assembly shares the original MLIR,
+    # Frame, views and helpers. A collection can never redirect a source.
+    if "assembly" in binding:
+      assembly = binding["assembly"]
+      if not isinstance(assembly, str) or not re.fullmatch(r"[A-Za-z_]\w*", assembly, re.ASCII):
+        raise MeasureError("IDENTITY_MISMATCH", "invalid standalone RVV assembly stem")
+      row = {**row, "source_path": row["library_dir"] / f"{assembly}.S"}
   else:
+    if "assembly" in binding:
+      raise MeasureError("IDENTITY_MISMATCH", "collection source cannot be overridden")
     if not Path(row["source_path"]).is_file():
       raise MeasureError("NO_SOURCE", f"source {row['source_path']} is absent")
     if (

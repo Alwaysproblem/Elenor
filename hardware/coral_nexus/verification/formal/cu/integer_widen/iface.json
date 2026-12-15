@@ -1,0 +1,9 @@
+{
+  "module": "integer_widen",
+  "timebase": "fullCycle",
+  "inputs": [{ "name": "half_i", "width": 16 }],
+  "outputs": [
+    { "name": "extended_o", "width": 32 },
+    { "name": "wide_o", "width": 32 }
+  ]
+}

@@ -141,6 +141,14 @@ G3_C047_CLASSES: tuple[dict[str, str], ...] = (
     "known_deviation": "KD-04",
     "reason": "Independent region lease, chain declaration, and per-kernel mode FSM (C047)",
   },
+  {
+    "class_id": "rvv.bf16_integer_widen",
+    "category": "rvv_integer",
+    "rule_refs": "vle16.v-e16m1,vzext.vf2-e32m2,vsll.vi-16",
+    "owner": "T038",
+    "known_deviation": "NONE",
+    "reason": "Exact BF16 bit placement with no FP conversion or flags; checked against pinned Spike",
+  },
 )
 
 # Forbidden tolerance/relaxation keys that MUST NEVER alter DUT normative grading (C047 KD-01).
@@ -396,6 +404,30 @@ def run_scalar_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   }
 
 
+def _integer_widen_signature(stage: Path) -> list[str]:
+  import rvv_widen
+
+  elf = build_asm_elf(
+    SELFTEST_DIR / "rvv_integer_widen.S",
+    SELFTEST_DIR / "scalar_selftest.ld",
+    stage / "rvv_integer_widen.elf",
+  )
+  trace = srd.run_trace_request(
+    srd.TraceRequest(
+      elf_path=str(elf), read_memory_ranges=[{"address": 0x10100, "length": 112}], max_steps=100
+    )
+  )
+  halves = (0, 0x8000, 1, 0x3F80, 0x7F81, 0xFFD2, 0x7F80, 0xFF80)
+  words = tuple(map(rvv_widen.expand, halves))
+  # Read back both intermediate vectors, three untouched tail sentinels, VL,
+  # VTYPE and the sticky NX seed before and after the shortened operation.
+  expected = (*halves, *words, *words[:5], *([0xFFFFFFFF] * 3), 1, 5, 0xD1, 1)
+  observed = bytes.fromhex(trace["memory_bytes"]["0x00010100:112"])
+  if not trace["halted"] or observed != b"".join(word.to_bytes(4, "little") for word in expected):
+    raise OracleError("RVV_INTEGER_WIDEN_KAT", observed.hex())
+  return [f"0x{word:08x}" for word in words]
+
+
 def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
   """Execute C047 pure-integer VME/RVV/VLE/region selftests and real pinned Spike cross-check."""
   import tempfile
@@ -598,6 +630,7 @@ def run_vme_rvv_selftest(work_dir: Path | None = None) -> dict[str, Any]:
     raise OracleError("C049_RVV_FRAME_IO_KAT", observed.hex())
   for cid, sig in (("rvv.vsetivli_config", observed[:24]), ("rvv.unit_stride_memory", observed[24:])):
     class_bits[cid] = [f"0x{int.from_bytes(sig[i : i + 4], 'little'):08x}" for i in range(0, len(sig), 4)]
+  class_bits["rvv.bf16_integer_widen"] = _integer_widen_signature(stage)
 
   return {
     "class_bits": class_bits,
@@ -920,6 +953,7 @@ def build_capability_and_coverage(
     "rvv.unit_stride_memory": "BOTH",
     "rvv.vsetivli_config": "ISA_REF",
     "vme.region_decl_fsm": "BIT_ORACLE",
+    "rvv.bf16_integer_widen": "BIT_ORACLE",
   }
 
   for g3 in G3_C047_CLASSES:

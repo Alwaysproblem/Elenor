@@ -551,6 +551,29 @@ def coverage_table_projection(table: Mapping[str, Any]) -> bytes:
   ).encode()
 
 
+# Previously released C049 images pin this exact class inventory. The new
+# class is additive: old images must still pass the old table, never inherit
+# the new instructions from a match on just their kernel registration.
+_C049_CLASS_PIN = "57e53e351f299ac8929400585a8173f34db5a842127160b8c392c2d6ad7978df"
+
+
+def c049_coverage_table(table: Mapping[str, Any]) -> Mapping[str, Any]:
+  """Recover the exact C049 authority for both remeasurement and old image reload."""
+  from .instruction_coverage import WIDEN_CLASS
+
+  rows = table.get("classes")
+  if (
+    isinstance(rows, list)
+    and rows
+    and isinstance(rows[-1], dict)
+    and rows[-1].get("class_id") == WIDEN_CLASS
+  ):
+    table = {"schema": table.get("schema"), "classes": rows[:-1]}
+  if hashlib.sha256(coverage_table_projection(table)).hexdigest() != _C049_CLASS_PIN:
+    raise PackageError("COVERAGE_TABLE_MISMATCH", "$.instruction_coverage", "legacy class table drift")
+  return table
+
+
 def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
   """binding_manifest.rvv.instruction_coverage (C049), load half: the shipped executable text is
   re-decoded with the pinned class-table projection. A stale authority, a drifted text, an
@@ -581,6 +604,7 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
       coverage_report,
       verify_helper_sequence,
       verify_recurrence_fp_ops,
+      verify_widen_counts,
     )
   except ImportError as exc:
     raise PackageError(
@@ -605,13 +629,14 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
   for index, kernel in rvv:
     pin = kernel["instruction_coverage"]
     ppath = f"$.binding_manifest.kernels[{index}].instruction_coverage"
+    authority: Mapping[str, Any] = table
     if pin["table_sha256"] != digest:
-      raise PackageError(
-        "COVERAGE_TABLE_MISMATCH", f"{ppath}.table_sha256", "the pinned class table is not the tree's table"
-      )
+      if pin["table_sha256"] != _C049_CLASS_PIN:
+        raise PackageError("COVERAGE_TABLE_MISMATCH", f"{ppath}.table_sha256", "unknown class table")
+      authority = c049_coverage_table(table)
     try:
-      report = coverage_report(text, table)
-      loop_report = audit_controlled_loops(text, table, entry_offset=0, require_terminal=True)
+      report = coverage_report(text, authority)
+      loop_report = audit_controlled_loops(text, authority, entry_offset=0, require_terminal=True)
       # Both the reachable straight-line sequence (entry 0 through first TASK_RET) and the
       # whole segment's helper sequence must equal the declared helper table (forbids skipped
       # pre-entry helpers and extra post-TASK_RET helpers alike).
@@ -620,6 +645,7 @@ def verify_rvv_coverage(package: dict[str, Any], image_bytes: bytes) -> None:
       )
       verify_helper_sequence(report, kernel["helpers"])
       verify_recurrence_fp_ops(loop_report, kernel)
+      verify_widen_counts(loop_report, kernel)
     except InstructionCoverageError as exc:
       raise PackageError(exc.code, "$.image.text", str(exc)) from exc
     if report["instruction_count"] != pin["instruction_count"]:

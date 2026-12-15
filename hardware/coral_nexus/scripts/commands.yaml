@@ -132,6 +132,7 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_rvv_service_check.py
           - hardware/coral_nexus/verification/checkers/test_rvv_supply_check.py
           - hardware/coral_nexus/verification/checkers/test_rvv_supply.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_widen.py
           - hardware/coral_nexus/verification/checkers/test_rvv_at06.py
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
@@ -234,6 +235,7 @@ commands:
           - pipeline_validator/tests/test_w5_vme_build.py
           - pipeline_validator/tests/test_w5_rvv_kernels.py
           - pipeline_validator/tests/test_w5_rvv_build.py
+          - pipeline_validator/tests/test_w5_integer_widen.py
           - pipeline_validator/tests/test_c049_native_rvv_run.py
           - pipeline_validator/tests/test_w5_softmax_norm.py
           - pipeline_validator/tests/test_w5_recurrence.py

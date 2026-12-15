@@ -15,6 +15,11 @@ from typing import Any
 
 LAYOUT_PATH = Path(__file__).resolve().parents[2] / "hardware/coral_nexus/protocol/generated/cn_layout.json"
 HELPER_CLASS = "nexus.scalar_ctl_helpers"
+WIDEN_CLASS = "rvv.bf16_integer_widen"
+WIDEN_FORMS = frozenset({"vzext.vf2", "vsll.vi"})
+_WIDEN_EVIDENCE = [
+  f"0x{x << 16:08x}" for x in (0, 0x8000, 1, 0x3F80, 0x7F81, 0xFFD2, 0x7F80, 0xFF80)
+]
 _ALU = "rv32i.alu_and_shifts"
 _VEC = "rvv.fp32_vector_ieee_and_flags"
 _MEM = "rvv.unit_stride_memory"
@@ -43,6 +48,9 @@ _RULES = (
   ("vfmacc.vv", 0xFE00707F, 0xB2001057, _VEC),
   ("vfdiv.vv", 0xFE00707F, 0x82001057, _VEC),
   ("vfmax.vv", 0xFE00707F, 0x1A001057, _VEC),
+  # vm=1; vs1 encodes the VF2 sub-op or the exact unsigned shift amount 16.
+  ("vzext.vf2", 0xFE0FF07F, 0x4A032057, WIDEN_CLASS),
+  ("vsll.vi", 0xFE0FF07F, 0x96083057, WIDEN_CLASS),
   ("vfncvtbf16.f.f.w", 0xFE0FF07F, 0x4A0E9057, _NARROW),
   ("vfncvtbf16.f.f.w.masked", 0xFE0FF07F, 0x480E9057, _NARROW),
 )
@@ -53,6 +61,25 @@ class InstructionCoverageError(ValueError):
   def __init__(self, code: str, detail: str) -> None:
     super().__init__(f"{code}: {detail}")
     self.code, self.detail = code, detail
+
+
+def require_widen_capability(table: Mapping[str, Any]) -> None:
+  """The integer pair needs its own replayed T038 bit witnesses, not scalar ALU coverage."""
+  rows = table.get("classes")
+  matches = (
+    [row for row in rows if isinstance(row, Mapping) and row.get("class_id") == WIDEN_CLASS]
+    if isinstance(rows, list)
+    else []
+  )
+  if (
+    len(matches) != 1
+    or matches[0].get("owner") != "T038"
+    or matches[0].get("category") != "rvv_integer"
+    or matches[0].get("status") != "READY"
+    or matches[0].get("oracle_kind") != "BIT_ORACLE"
+    or matches[0].get("evidence_bits") != _WIDEN_EVIDENCE
+  ):
+    raise InstructionCoverageError("INSTRUCTION_NOT_COVERED", f"missing or invalid {WIDEN_CLASS}")
 
 
 def decode_form(word: int) -> str | None:
@@ -75,9 +102,23 @@ def _branch_delta(word: int) -> int:
 
 
 def coverage_report(exec_text: bytes, table: Mapping[str, Any]) -> dict[str, Any]:
+  report, _ = _audit(exec_text, table, entry_offset=None, require_terminal=False)
+  return report
+
+
+def _audit(
+  exec_text: bytes, table: Mapping[str, Any], *, entry_offset: int | None, require_terminal: bool
+) -> tuple[dict[str, Any], dict[str, Any]]:
   if not exec_text or len(exec_text) % 4:
     raise InstructionCoverageError("INSTRUCTION_NOT_COVERED", "expected nonempty, aligned RV32 text")
-  by_id = {row["class_id"]: row for row in table["classes"]}
+  rows = table.get("classes")
+  if not isinstance(rows, Sequence):
+    raise InstructionCoverageError("INSTRUCTION_NOT_COVERED", "missing oracle classes")
+  by_id = {
+    row["class_id"]: row
+    for row in rows
+    if isinstance(row, Mapping) and isinstance(row.get("class_id"), str)
+  }
   csr_names = by_id.get(HELPER_CLASS, {}).get("csr_names", ())
   layout = json.loads(LAYOUT_PATH.read_text())
   helpers = {x["address"]: x["name"] for x in layout["csr"] if x["name"] in csr_names}
@@ -148,12 +189,23 @@ def coverage_report(exec_text: bytes, table: Mapping[str, Any]) -> dict[str, Any
       )
     counts[form] += 1
     classes[cid] += 1
-  return {
+  report = {
     "instruction_count": len(words),
     "forms": dict(sorted(counts.items())),
     "classes": dict(sorted(classes.items())),
     "helper_sequence": seq,
   }
+  widen = WIDEN_CLASS in classes
+  if not widen and entry_offset is None:
+    return report, {}
+  if widen:
+    require_widen_capability(table)
+  loops = _controlled_loops(words, helpers, entry_offset or 0, require_terminal or widen)
+  if widen:
+    from .widen_proof import prove_widen
+
+    prove_widen(words, loops)
+  return report, loops
 
 
 def verify_helper_sequence(report: Mapping[str, Any], helpers: Sequence[Mapping[str, Any]]) -> None:
@@ -192,33 +244,23 @@ def audit_controlled_loops(
   instructions before `e_entry` or after `nexus.task.ret` contribute zero dynamic executions.
   Loop-unmodified GPR constants are soundly preserved across non-overlapping bounded loops.
   """
-  coverage_report(exec_text, table)
-  by_id = {row["class_id"]: row for row in table["classes"]}
-  csr_names = by_id.get(HELPER_CLASS, {}).get("csr_names", ())
-  layout = json.loads(LAYOUT_PATH.read_text())
-  helpers = {x["address"]: x["name"] for x in layout["csr"] if x["name"] in csr_names}
-  words = [w for (w,) in struct.iter_unpack("<I", exec_text)]
+  _, loops = _audit(exec_text, table, entry_offset=entry_offset, require_terminal=require_terminal)
+  return loops
 
-  if not words:
-    if entry_offset != 0 or require_terminal:
-      raise InstructionCoverageError("UNCONTROLLED_CONTROL_FLOW", "empty executable text")
-    return {
-      "loops": [],
-      "effective_forms": {},
-      "effective_instruction_count": 0,
-      "reachable_range": [0, 0],
-      "unreachable_words": 0,
-      "reachable_helper_sequence": [],
-    }
+
+def _controlled_loops(
+  words: Sequence[int], helpers: Mapping[int, str], entry_offset: int, require_terminal: bool
+) -> dict[str, Any]:
+  text_bytes = 4 * len(words)
   if require_terminal and entry_offset != 0:
     raise InstructionCoverageError(
       "ENTRY_MISMATCH",
       f"rvv_frame entry_offset {entry_offset:#x} must be 0",
     )
-  if entry_offset < 0 or entry_offset >= len(exec_text) or entry_offset % 4:
+  if entry_offset < 0 or entry_offset >= text_bytes or entry_offset % 4:
     raise InstructionCoverageError(
       "UNCONTROLLED_CONTROL_FLOW",
-      f"entry_offset {entry_offset:#x} outside 4-byte aligned text [0, {len(exec_text):#x})",
+      f"entry_offset {entry_offset:#x} outside 4-byte aligned text [0, {text_bytes:#x})",
     )
   start_idx = entry_offset // 4
   ret_idx: int | None = None
@@ -391,6 +433,41 @@ def audit_controlled_loops(
     "unreachable_words": len(words) - (end_idx - start_idx),
     "reachable_helper_sequence": reachable_helpers,
   }
+
+
+def verify_widen_counts(report: Mapping[str, Any], kernel: Mapping[str, Any]) -> None:
+  """Bind the proven, contiguous dynamic footprint to the declared Frame moves and add shape."""
+  if WIDEN_FORMS.isdisjoint(report["effective_forms"]):
+    return
+  size = report["widen_bytes"]
+  offsets = report["widen_offsets"]
+  inputs, outputs = kernel.get("ins", ()), kernel.get("outs", ())
+  if (
+    kernel.get("kernel_id") not in ("K-RVV-ADD", "K-RVV-ADD-TAIL")
+    or len(inputs) != 2
+    or len(outputs) != 1
+  ):
+    raise InstructionCoverageError("WIDEN_DATAFLOW", "integer widening requires two-input RVV add")
+  moves = []
+  for i, view in enumerate((*inputs, *outputs)):
+    if (
+      view.get("shape") != [size // 2]
+      or view.get("dtype") != "bf16"
+      or view.get("layout") != "contiguous"
+    ):
+      raise InstructionCoverageError("WIDEN_DATAFLOW", f"view {i} must cover exactly {size} BF16 bytes")
+    moves.append(
+      {
+        "index": i,
+        "direction": "l2_to_frame" if i < 2 else "frame_to_l2",
+        "handle": view["handle"],
+        "bytes": size,
+        "slot_offset": 0,
+        "frame_offset": offsets[i],
+      }
+    )
+  if kernel.get("launch_descriptors") != moves:
+    raise InstructionCoverageError("WIDEN_DATAFLOW", "linked footprint differs from launch descriptors")
 
 
 def verify_recurrence_fp_ops(loop_report: Mapping[str, Any], kernel: Mapping[str, Any]) -> None:

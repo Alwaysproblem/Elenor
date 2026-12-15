@@ -545,6 +545,15 @@
         "owner": "C047",
         "rule_refs": "E1,E2,state_free<=region_done<=wake,F1..F8",
         "status": "READY"
+      },
+      {
+        "class_id": "rvv.bf16_integer_widen",
+        "evidence_bit_count": 8,
+        "known_deviation": "NONE",
+        "oracle_kind": "BIT_ORACLE",
+        "owner": "T038",
+        "rule_refs": "vle16.v-e16m1,vzext.vf2-e32m2,vsll.vi-16",
+        "status": "READY"
       }
     ],
     "kd01_diagnostics": [

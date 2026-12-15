@@ -96,7 +96,14 @@ def _reference(a: bytes, b: bytes, last_tn: int) -> tuple:
 
 
 def _numeric(
-  case: Any, chain: Chain, macs: list[Parent], inputs: tuple[bytes, ...], output: bytes, stripes: list[dict]
+  case: Any,
+  chain: Chain,
+  macs: list[Parent],
+  inputs: tuple[bytes, ...],
+  output: bytes,
+  stripes: list[dict],
+  *,
+  bf16_post: bool = False,
 ) -> dict:
   i = chain.binding.chain
   tile, flags, bf16, y, rvv = _reference(inputs[0], inputs[1], case.chain_last_tn[i])
@@ -107,7 +114,23 @@ def _numeric(
   if output != y or case.chain_rvv_flags[i] != rvv:
     fail(f"post-ReLU bytes or RVV flags differ on chain {i}")
   for offset in range(0, len(bf16), 8):
-    _words(stripes[32 * i + offset // 8], "data", tuple(v << 16 for v in bf16[offset : offset + 8]))
+    stripe = stripes[32 * i + offset // 8]
+    if not bf16_post:
+      _words(stripe, "data", tuple(v << 16 for v in bf16[offset : offset + 8]))
+      continue
+    # W4 returns eight physical words. Only the selected half is valid;
+    # adjacent lanes in that half are little-endian packed BF16 values.
+    data = stripe["data"]
+    first = (offset % 16) // 2
+    if (
+      type(data) is not list
+      or len(data) != 8
+      or any(type(word) is not int or not 0 <= word < 1 << 32 for word in data)
+      or any(
+        data[first + j] != bf16[offset + 2 * j] | (bf16[offset + 2 * j + 1] << 16) for j in range(4)
+      )
+    ):
+      fail(f"active BF16 C response differs from narrowed C047 D on chain {i} element {offset}")
   return {
     "block": i,
     "fp32_sha256": hashlib.sha256(b"".join(struct.pack("<16I", *r) for r in tile)).hexdigest(),

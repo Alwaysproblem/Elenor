@@ -18,7 +18,7 @@ from functools import lru_cache
 from typing import Any, NoReturn
 
 from ..cosim.tile_port import ContextKey, TaskKey
-from .binding_ir import H, PackageError, canonical, mode_tables
+from .binding_ir import H, PackageError, canonical, contract, mode_tables
 from .cu_lifetime import FrameReuse
 from .cu_operand import OperandProof, SliceProof, operand_stream
 from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
@@ -31,7 +31,14 @@ from .cu_policy_contract import (
 )
 from .cu_selection import U16_MAX, Selection, audit_selection, selection_node
 from .cu_values import OutputProof, Term
-from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
+from .instruction_coverage import (
+  _MAX_STATIC_TRIP,
+  WIDEN_FORMS,
+  InstructionCoverageError,
+  _branch_delta,
+  decode_form,
+  require_widen_capability,
+)
 
 VERSION = "cn_cu_progress_audit/v2"
 R5_VERSION = "cn_cu_progress_audit/v5"
@@ -47,6 +54,16 @@ _FP_TRANSFORMS = {
   "vfdiv.vv": "fdiv",
   "vfmacc.vv": "fmacc",
 }
+_WIDEN_STRIPE = (
+  "vle16.v",
+  "vsetivli",
+  "vzext.vf2",
+  "vsll.vi",
+  "vfmax.vv",
+  "vsetivli",
+  "vfncvtbf16.f.f.w",
+  "vse16.v",
+)
 _Owner = tuple[int, int]  # action index and event incarnation within this Context
 # The full-block FP32→BF16 drain geometry of the supported reference modes.
 _DRAIN_ROWS = 16
@@ -244,6 +261,58 @@ def _form(w: int, multi: bool = False) -> str | None:
   if w & 0xC000707F == 0xC0007057 and (w >> 20) & 1023 in (0xC8, 0xC9, 0xD0, 0xD1):
     return "vsetivli"
   return decode_form(w)
+
+
+def _widen_sites(words: list[int], forms: list[str], loops: dict[int, tuple[int, int]]) -> set[int]:
+  """Prove closed, single-entry stripes. Replay still proves the actual C and +0 definitions."""
+  sites: set[int] = set()
+  if WIDEN_FORMS.isdisjoint(forms):
+    return sites
+  path = H / contract()["binding_manifest"]["rvv"]["instruction_coverage"]["table_path"]
+  try:
+    table = json.loads(path.read_bytes())
+  except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), str(exc)) from exc
+  if not isinstance(table, dict):
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), "expected a capability object")
+  try:
+    require_widen_capability(table)
+  except InstructionCoverageError as exc:
+    raise PackageError(exc.code, str(path), exc.detail) from exc
+
+  for i, op in enumerate(forms):
+    if op not in WIDEN_FORMS or i in sites:
+      continue
+    pc = 4 * i
+    start = i - 2
+    end = start + len(_WIDEN_STRIPE)
+    if start < 0 or tuple(forms[start:end]) != _WIDEN_STRIPE:
+      _fail("CU_DATA_PROVENANCE", pc, "integer widening requires a complete C to ReLU stripe")
+    if any(index in loops for index in range(start + 1, end)):
+      _fail("CU_UNPROVED_CONTROL_FLOW", pc, "branch into an integer widening stripe")
+    load, wide, extend, shift, maximum, narrow, convert, store = words[start:end]
+    lanes = (wide >> 15) & 31
+    if (
+      not 1 <= lanes <= 8
+      or (wide >> 20) & 1023 != 0xD1
+      or (narrow >> 20) & 1023 != 0xC8
+      or (narrow >> 15) & 31 != lanes
+    ):
+      _fail("CU_VECTOR_MODE", pc, "expected e32,m2 then e16,m1 with equal nonempty VL")
+    # vs2 carries the previous result, vs1 of VFMAX is a separate positive-zero group.
+    for producer, consumer in ((load, extend), (extend, shift), (shift, maximum), (maximum, convert)):
+      if (producer >> 7) & 31 != (consumer >> 20) & 31:
+        _fail("CU_DATA_PROVENANCE", pc, "disconnected integer widening stripe")
+    if (convert >> 7) & 31 != (store >> 7) & 31:
+      _fail("CU_DATA_PROVENANCE", pc, "store must consume the narrowed ReLU result")
+    used = 3 << ((maximum >> 15) & 31)
+    for writer, group in ((load, 1), (extend, 2), (shift, 2), (maximum, 2), (convert, 1)):
+      mask = ((1 << group) - 1) << ((writer >> 7) & 31)
+      if used & mask:
+        _fail("CU_VECTOR_GROUP", pc, "overlapping integer widening groups")
+      used |= mask
+    sites.update(range(start, end))
+  return sites
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,15 +538,25 @@ class _MatrixProof:
         _fail(exc.code, pc, exc.field)
       self.complete.add(chain.owner)
 
-  def check_y(self, parts: Iterator[tuple[int, int, Value]], pc: int, space: str) -> None:
+  def check_y(
+    self, parts: Iterator[tuple[int, int, Value]], pc: int, space: str, *, ordered: bool
+  ) -> None:
     # Independently prove final Frame and L2 coverage in each incarnation's C coordinates.
     # Neither postprocessing a peer twice nor copying the same stripe twice fills a hole.
     covered: dict[_Owner, list[tuple[int, int]]] = {}
+    # v2 has no output expression. Integer stripes require the contiguous layout,
+    # in chain declaration order within each incarnation, in both address spaces.
+    positions = {}
+    if ordered:
+      for index, owner in enumerate(sorted(self.complete, key=lambda key: (key[1], key[0]))):
+        positions[owner] = index * _BLOCK_BYTES
     size = 0
     for lo, hi, value in parts:
       if value.tag != "post" or value.owner not in self.complete or value.n is None:
         _fail("CU_OUTPUT_ORDER", pc, f"{space} contains an unprocessed or unsettled block")
       assert value.owner is not None
+      if ordered and positions[value.owner] + lo - value.n != size:
+        _fail("CU_CHAIN_OUTPUT_INCOMPLETE", pc, f"{space} permutes C owners or lanes")
       size += hi - lo
       _settle(covered.setdefault(value.owner, []), lo - value.n, hi - value.n)
     if (
@@ -581,6 +660,7 @@ def inspect_cu_progress(
         _fail("CU_UNPROVED_CONTROL_FLOW", pc, "expected a disjoint backward bne count,x0,header")
       loops[header] = (i, reg)
       last_tail = i
+  widen_sites = _widen_sites(words, forms, loops)
   if forms[-1] != "nexus.task.ret" or forms.count("nexus.task.ret") != 1:
     _fail("CU_TERMINATOR", len(text) - 4, "exactly one terminal instruction, at the end")
   # One unmodified counter with exactly one decrement per iteration (T-56 shape).
@@ -600,6 +680,7 @@ def inspect_cu_progress(
       words,
       forms,
       loops,
+      widen_sites,
       policy,
       frame_envelope,
       target,
@@ -619,6 +700,7 @@ def _replay(
   words: list[int],
   forms: list[str],
   loops: dict[int, tuple[int, int]],
+  widen_sites: set[int],
   policy: dict[str, Any],
   frame_envelope: dict[str, Any],
   target: dict[str, Any] | None,
@@ -642,6 +724,7 @@ def _replay(
   gpr[0] = ZERO
   gpr[10] = Value("frame", 0)
   vector: dict[int, tuple[int, int, int, Value]] = {}
+  widened_outputs: list[tuple[int, int]] = []
   pending: dict[int, Pending] = {}
   stages: dict[str, Value] = {}
   sites: dict[int, dict[str, Any]] = {}
@@ -747,6 +830,10 @@ def _replay(
       or old[2] < lanes
     ):
       _fail("CU_VECTOR_SOURCE", pc, f"unproven v{reg} operands")
+    # A stripe is single-use, including its final narrowed register. Only the
+    # independently loaded +0 may survive the store or a loop backedge.
+    if i in widen_sites and (op != "vfmax.vv" or reg == rt):
+      del vector[reg]
     return old[3]
 
   def read_mac_operand(reg: int, expected_lanes: int) -> Value:
@@ -827,6 +914,8 @@ def _replay(
       touched_nonstack.add(r["name"])
     if start % align:
       _fail("CU_ALIGNMENT", pc, "unaligned access")
+    if widened_outputs and any(start < hi and lo < start + length for lo, hi in widened_outputs):
+      _fail("CU_OUTPUT_ORDER", pc, "integer ReLU output cannot be reused or overwritten")
     s = spans.setdefault(
       pc, {"pc": pc, "op": op, "region": r["name"], "min": start, "end": start + length, "count": 0}
     )
@@ -845,6 +934,8 @@ def _replay(
     if reuse is not None and region["kind"] == "input":
       reuse.load(start, start + length, op, pc, seq)
     v = memory.get(start, start + length, pc)
+    if i in widen_sites and (v.tag != "C" or v.owner not in matrix.complete):
+      _fail("CU_DATA_PROVENANCE", pc, "integer widening requires BF16 C after matching END and WAIT")
     if proof is not None:
       term = proof.check_width(v.term, align, pc).shift(start // align)
       if slices is not None and op == "vle32.v":
@@ -890,6 +981,10 @@ def _replay(
       r["kind"] == "input" and (reuse is None or not reuse.store(start, start + length, op, pc, seq))
     ):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
+    if i in widen_sites:
+      if r["kind"] != "output":
+        _fail("CU_OUTPUT_ORDER", pc, "integer ReLU must write final Y")
+      _settle(widened_outputs, start, start + length)
     if proof is not None:
       term = proof.literal(align, v.n) if v.tag == "const" and v.n is not None else v.term
       stored = proof.check_width(term, align, pc).shift(-(start // align))
@@ -1225,8 +1320,13 @@ def _replay(
               if region["kind"] == "output"
               for part in memory.parts(region["offset"], region["offset"] + region["size_bytes"], pc)
             )
-            matrix.check_y(frame_outputs, pc, "Frame")
-            matrix.check_y((run for dest in destinations.values() for run in dest.runs), pc, "L2")
+            matrix.check_y(frame_outputs, pc, "Frame", ordered=bool(widen_sites))
+            matrix.check_y(
+              (run for dest in destinations.values() for run in dest.runs),
+              pc,
+              "L2",
+              ordered=bool(widen_sites),
+            )
         phases.add(rs)
       elif op == "nexus.task.ret":
         if (
@@ -1393,11 +1493,29 @@ def _replay(
       width = 32 if op == "vle32.v" else 16
       if not vl or sew != width:
         _fail("CU_VECTOR_MODE", pc, "unit-stride access requires known matching SEW/VL")
+      if i in widen_sites and op == "vle16.v" and (
+        modes is not None or lmul != 1 or vl != (words[i + 1] >> 15) & 31
+      ):
+        _fail("CU_VECTOR_MODE", pc, "C load must use e16,m1 at the exact widening VL")
       length = vl * (width // 8)
       if op == "vse16.v":
         store(rs, 0, length, 2, vread(rd, width, vl))
       else:
         vwrite(rd, lmul, width, vl, load(rs, 0, length, width // 8))
+    elif op == "vzext.vf2":
+      v = vread(rt, 16, vl)
+      # These bits are NOT FP32 and cannot enter the value calculus until shifted.
+      vwrite(rd, lmul, 32, vl, Value("zext", v.n, owner=v.owner, term=v.term))
+    elif op == "vsll.vi":
+      v = vread(rt, 32, vl)
+      if v.tag != "zext":
+        _fail("CU_DATA_PROVENANCE", pc, "expected fresh zero extension")
+      if proof is not None:
+        bf16 = proof.check_width(v.term, 2, pc)
+        v = Value("data", term=proof.transform("widen_bf16_fp32", (bf16,), seq, pc))
+      else:
+        v = Value("Cread", v.n, owner=v.owner)
+      vwrite(rd, lmul, 32, vl, v)
     elif op in _PARENTS:
       step = _PARENTS[op]
       mt = (w >> 8) & 15
@@ -1493,6 +1611,14 @@ def _replay(
       # Ordinary RVV syntax is vd, vs2, vs1. Fused multiply-add is vd(acc), vs1, vs2.
       regs = (rd, rs, rt) if op == "vfmacc.vv" else (rt, rs)
       operands = [vread(k, 32, vl) for k in regs]
+      if i in widen_sites:
+        zero = operands[1]
+        if proof is not None:
+          positive_zero = zero.term == proof.literal(4, 0)
+        else:
+          positive_zero = zero.tag == "const" and zero.n == 0
+        if not positive_zero:
+          _fail("CU_DATA_PROVENANCE", pc, "integer ReLU requires literal FP32 +0")
       tags = {value.tag for value in operands}
       if proof is not None:
         if not tags <= {"input", "data"}:

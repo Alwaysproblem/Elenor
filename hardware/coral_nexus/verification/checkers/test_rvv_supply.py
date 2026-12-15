@@ -30,6 +30,11 @@ from hardware.coral_nexus.verification.checkers.cu_workloads_check import (
   rvv_steady_4k_case,
 )
 from hardware.coral_nexus.verification.checkers.rvv_service_check import grade_supply
+from hardware.coral_nexus.verification.checkers.rvv_widen_check import (
+  check_implementation,
+  check_widened_stripes,
+  widened_add,
+)
 from hardware.coral_nexus.verification.checkers.test_cu_workloads import CONFIGS, H, _run_rvv_steady_4k
 from pipeline_validator.cosim.cu_abi import canonical_bytes, sha256_hex
 from pipeline_validator.cosim.cu_asymmetric import AsymmetricLaunch, AsymmetricSchedule
@@ -107,7 +112,9 @@ def _publish(path: Path, doc: dict, replay: bool) -> str:
   return digest
 
 
-def _profile(library: Path, packages: Path, schedule: AsymmetricSchedule | None) -> dict:
+def _profile(
+  library: Path, packages: Path, schedule: AsymmetricSchedule | None, integer_widen: bool
+) -> dict:
   target = yaml.safe_load(CONFIGS[_TARGET].read_bytes())
   variant = target["capabilities"]["rvv_service_variant"]
   enforce_facts_only(rvv_service_variant=variant)
@@ -123,14 +130,22 @@ def _profile(library: Path, packages: Path, schedule: AsymmetricSchedule | None)
     "tile_mask": 1,
     "residency": "cold",
   }
+  if integer_widen:
+    profile.update(
+      expansion="bf16_integer_widen",
+      expansion_oracle_sha256=file_sha256(H / "verification/oracle/rvv_widen.py"),
+      class_table_sha256=file_sha256(H / "verification/oracle/oracle_capability.json"),
+    )
   if schedule:
     if schedule.root != (packages / "asym").resolve():
       raise CaptureError("input_error", "asym.yaml must reference this release tree's asym directory")
-    profile.update(
-      schedule=schedule.manifest(),
-      pairs=[[*pair, *offsets] for pair, offsets in _OFFSETS.items()],
-      hold_edges=SUPPLY_HOLD_EDGES,
-    )
+    profile["schedule"] = schedule.manifest()
+    for role in schedule.roles.values():
+      check_implementation(role.release.packages[role.slot].text, integer_widen)
+    if not integer_widen:
+      profile.update(
+        pairs=[[*pair, *offsets] for pair, offsets in _OFFSETS.items()], hold_edges=SUPPLY_HOLD_EDGES
+      )
   else:
     root = packages / _PURE
     members = ["release.yaml", "slot_freeze.json"]
@@ -273,18 +288,23 @@ def _invoke(dest: Path, manifest: str, plan: dict, replay: bool) -> str:
   return run
 
 
-def _pure(packages: Path, library: Path, out: Path, manifest: str, replay: bool) -> dict:
+def _pure(
+  packages: Path, library: Path, out: Path, manifest: str, replay: bool, integer_widen: bool
+) -> dict:
   root = packages / _PURE
   release = load_program_release(root / "release.yaml", root, config_path=CONFIGS["cs1_c2"])
   image = release.packages["A"]
   if release.scenario["name"] != "rvv_fadd_4096_rvv":
     raise CaptureError("input_error", "wrong sealed 4K release")
+  check_implementation(image.text, integer_widen)
   base, _ = frame_geometry(_read_json_object(root / "slot_freeze.json"))
   text = (image.view["image"]["link_layout"]["text_base"], image.text)
   results = {}
   for key, contexts in (("single", (0,)), ("dual", (0, 1))):
     dest = out / key
     cases = {ctx: rvv_steady_4k_case(ctx) for ctx in contexts}
+    if integer_widen:
+      cases = {ctx: widened_add(case) for ctx, case in cases.items()}
     label = f"rvv_steady_4096_{key}"
     plan = {
       "case": label,
@@ -311,6 +331,7 @@ def _pure(packages: Path, library: Path, out: Path, manifest: str, replay: bool)
         out=dest,
         replay=replay,
         passive_nonce=run,
+        integer_widen=integer_widen,
       )
     evidence = _evidence(dest, contexts, bank=False)
     facts = grade_supply(
@@ -321,7 +342,10 @@ def _pure(packages: Path, library: Path, out: Path, manifest: str, replay: bool)
     )
     if any(v["hold_edges"] for v in facts["vectors"]):
       fail(f"{label}: unsolicited supply injection")
-    _pure_reads(facts["vectors"], contexts, base)
+    if integer_widen:
+      facts["integer_widen"] = check_widened_stripes(dest / "passive", facts, cases, fused=False)
+    else:
+      _pure_reads(facts["vectors"], contexts, base)
     results[key] = _summary(dest, run, facts, evidence, replay) | {
       k: original[k]
       for k in ("task_window_edges", "useful_output_elements", "useful_elements_per_task_edge")
@@ -385,14 +409,17 @@ def _pressure(base: dict, vectors: list[dict], pair: tuple[int, int, int], witne
   return {"base": base, "held": actual, "delta": {k: actual[k] - base[k] for k in metrics}}
 
 
-def _bank(schedule: AsymmetricSchedule, out: Path, manifest: str, replay: bool) -> dict:
+def _bank(
+  schedule: AsymmetricSchedule, out: Path, manifest: str, replay: bool, integer_widen: bool
+) -> dict:
   results: dict[str, dict] = {}
   baseline: dict[tuple[int, int, int], dict] = {}
   baseline_sha256 = None
   singles = {}
   classes = set()
   plans: list[tuple[str, tuple[int, int, int] | None]] = [(m, None) for m in schedule.doc["modes"]]
-  plans.extend(("dual", pair) for pair in SUPPLY_HOLD_PAIRS)
+  if not integer_widen:
+    plans.extend(("dual", pair) for pair in SUPPLY_HOLD_PAIRS)
   for mode, pair in plans:
     key = mode if pair is None else f"hold_ctx{pair[0]}_{pair[1]}"
     dest = out / key
@@ -453,11 +480,13 @@ def _bank(schedule: AsymmetricSchedule, out: Path, manifest: str, replay: bool) 
     )
     vectors = facts["vectors"]
     _bind_cu_vectors(dest / "passive/edges.jsonl", vectors)
+    if integer_widen:
+      facts["integer_widen"] = check_widened_stripes(dest / "passive", facts, launch.cases, fused=True)
     result = _summary(dest, run, facts, evidence, replay) | {"inject": inject}
     if pair is None:
       if any(v["hold_edges"] for v in vectors):
         fail(f"{key}: unsolicited injection in unperturbed capture")
-      if mode == "dual":
+      if mode == "dual" and not integer_widen:
         baseline = {p: _pair(vectors, p) for p in SUPPLY_HOLD_PAIRS}
         baseline_sha256 = sha256_hex(canonical_bytes(result))
     else:
@@ -465,18 +494,20 @@ def _bank(schedule: AsymmetricSchedule, out: Path, manifest: str, replay: bool) 
       result["comparison"] = comparison
       classes.add(comparison["held"]["classification"])
     results[key] = result
-  if classes != {"same_bank", "different_bank"}:
+  if not integer_widen and classes != {"same_bank", "different_bank"}:
     fail("missing same-bank or disjoint-bank physical pressure pair")
   return results
 
 
-def _suite(suite: str, packages: Path, library: Path, out: Path, replay: bool) -> None:
+def _suite(
+  suite: str, packages: Path, library: Path, out: Path, replay: bool, *, integer_widen: bool = False
+) -> None:
   dest = out / suite
   scenario = packages / "asym.yaml"
   schedule = None
   if suite == "bank":
     schedule = AsymmetricSchedule(_read_scenario(scenario), scenario, CONFIGS[_TARGET], library)
-  profile = _profile(library, packages, schedule)
+  profile = _profile(library, packages, schedule, integer_widen)
   path = dest / "manifest.json"
   if replay:
     nonce = _read_json_object(path).get("nonce")
@@ -489,9 +520,9 @@ def _suite(suite: str, packages: Path, library: Path, out: Path, replay: bool) -
     path, {"schema": "cn_rvv_supply_suite/v1", "nonce": nonce, "suite": suite, **profile}, replay
   )
   if schedule is None:
-    cases = _pure(packages, library, dest, manifest, replay)
+    cases = _pure(packages, library, dest, manifest, replay, integer_widen)
   else:
-    cases = _bank(schedule, dest, manifest, replay)
+    cases = _bank(schedule, dest, manifest, replay, integer_widen)
   report = {
     "schema": "cn_rvv_supply_report/v1",
     "suite": suite,
@@ -513,12 +544,15 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--library", type=Path, required=True)
   parser.add_argument("--out", type=Path, required=True)
   parser.add_argument("--suite", choices=("pure", "bank"))
+  parser.add_argument(
+    "--integer-widen", action="store_true", help="require the BF16 pair; no scalar-path hold triggers"
+  )
   parser.add_argument("--replay", action="store_true")
   args = parser.parse_args(argv)
   try:
     with _capture_errors(args.out):
       for suite in (args.suite,) if args.suite else ("pure", "bank"):
-        _suite(suite, args.packages, args.library, args.out, args.replay)
+        _suite(suite, args.packages, args.library, args.out, args.replay, integer_widen=args.integer_widen)
   except CuExecError as exc:
     print(f"input_error: {exc}", file=sys.stderr)
     return 3

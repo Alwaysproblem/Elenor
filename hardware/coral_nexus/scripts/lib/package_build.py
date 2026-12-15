@@ -353,6 +353,7 @@ def _build_rvv(
       "RECURRENCE_FP_COUNT_MISMATCH",
       "UNCONTROLLED_CONTROL_FLOW",
       "HELPER_IN_BRANCH",
+      "WIDEN_DATAFLOW",
     ):
       state = "MEASURED"
     elif exc.code == "SEAL_REFUSED":
