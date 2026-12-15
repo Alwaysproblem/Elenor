@@ -228,3 +228,33 @@ O=$(mktemp -d out/coral_nexus/r5-preload-XXXXXX)
 **2026-12-15 [功能收据](../../../out/coral_nexus/T030/load-aQcBGD/receipt.json)。** 两个 C 读取器接受 16 个合法槽，均拒绝 72 张破坏表。旧版仿射和双 Context 共 13 例，其中缺策略一例在驱动前拒绝。`sources verify` 233 项、`cu verify` 通过；W2/W3/CU/W5/W7 分别 244/179/33/678/668 项，去重后 1,793 项通过，含 W3 容器补跑一项。隔离 validator 1,834 项通过，含按 ID 补跑的 29 个 ABI 用例；一项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
 
 归档 `~/.local/share/coral-nexus/archives/T030/load-aQcBGD.tar.gz`，SHA-256 `a5b507d2eb1784d4b9da34699865cbd56d8dfd2d5c3ff511c868a10636e0be45`。空目录解包后执行 `bash out/coral_nexus/T030/load-aQcBGD/archive.sh replay`，断网只读两次重算一致，逐一撤去 10 个关键成员均返回 2。原始窗口在 `trial-2/runs/` 和 `trial-2/stalls/`；[反汇编与 Perfetto](../../../out/coral_nexus/T030/load-aQcBGD/trial-2/derived/)按 DUT 拍对齐。
+
+### T031：长 K 双链的片间共同拍
+
+**功能门，不是吞吐门。** 同一 Tile 两个获授槽各保持一个输出，K 片只轮换输入组，不切换 AM。[双链 v3 程序](../../../hardware/coral_nexus/kernels/library/cu/cu_dense_k256_pair_n3_v3.S)把两个 TK2 步的 MAC 连续发出，接着读下一对数据。两条链分别提前取 A、B，使共享 A 的两个读者有不同的 PC 范围。42 轮每轮 3 个 TK2，末尾另 2 个；两链总计 6 个动作、6 个授权窗口、1,024 次真实 VLE。一次 MOVE 搬入 8,192 B 的 A，两条链分别读 256 行。B 的两个 8,192 B 子区共用另一笔 MOVE，不按地址推测消费者。
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/T031/slices-teMaT1
+O=$(mktemp -d out/coral_nexus/r5-slice-XXXXXX)
+"$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/dense.yaml" \
+  --config "$H/configs/cu_c2_n3.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --library "$E/libs/n3/libcn_cosim.so" --out "$O/run"
+jq '.slices.chains[] | {instance, l_fires, m_valid_lanes, common_edges}' "$O/run/report.json"
+```
+
+输入入口不带答案，正常执行完成返回 1、`DONE / NOT_EVALUATED`。使用 `prepare_inputs` 从已签输入重建 `launch`，调用 `regrade_inputs(launch, dest, oracle=...)` 独立计算数值；再对复算结果的 `slices` 调用 `require_slice_overlap`。后者要求每条目标链有多个片、非零有效写和可回查的相邻片共同拍。它不认证用户提供的报告。短末片仅验正确性和回收，不强求重叠。
+
+**如何读拍。** 仅多实例 R5 库在 `L` 与 `operand` 的每个事件内增加 `cn_cu_fragment/v1`，不改 `cn_cu_edges/v1` 外层帧。`group_generation`、`group_live` 为该事件所指组的上升沿前态，首次写入首字后才换代。实际 `phase_generation` 取同一 owner 的 `phase_open`，不能直接等同于静态 WAIT 序号。`cn_cu_slices/v1` 在同一原始行内连接 `L(s+1)` 与完整 tag 所指的有效 PE `M(s)`，不把填充响应、等待、消费或退休当作计算。`indexes` 中的 `row_index` 从 0 起；JSONL 行号另加 2，`L`、`compute` 为对应数组下标。旧 R5 预装样本缺少新字段时仅以旧归档复算。
+
+**实测。** [A 槽、Context 0](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/runs/dense/report.json)和 [B 槽、Context 1](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/runs/dense_peer/report.json)各自独立冷启动。每条链 8 片、128 个 TK2、4,096 次有效字写、65,536 个有效 MAC，一次 seed 和一次完整的 16 行 drain。两链各有 10 个相邻片共同拍，覆盖 7 个片边界中的 5 个。实例 0 首拍 11,577（[原始流](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/runs/dense/passive/edges.jsonl)第 34,730 行），实例 1 首拍 11,745（第 35,235 行）；两拍分别是下一片 B、A 的第 1 行第 6 字与上一片有效 MAC 同拍。[同库、同输入串行对照](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/runs/serial/report.json)每链也写 4,096 字，输出与分账 flags 相同，但共同拍均为 0。新程序完整冷窗 27,085 个 DUT 上升沿，对照 26,498 个；**多 587 拍**。片间重叠并不保证整窗加速，也不代替三个独立块的 AT-05a。
+
+[旧组末步保持实验](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/hold-run.json)按封印动态指令选择链 0 第一片的末次 MAC。受阻 64 拍期间另一组继续写入 18 字。末消费由 11,580 推至 11,644，末次返回和释放由 11,591 推至 11,655；同组重填在 13,129。保持窗不参与正常窗的交集。另有 `2+2+1` 的普通和异常短尾：每窗 60 次有效字写、660 个有效 MAC，264 B 输出；VME/RVV flags 分别为 `0/1`、`20/5`。每次独立核对有效输入、所有 FP32 读出字、每步异常及最终 BF16 输出。[Perfetto 与反汇编](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/derived/)保留实际 DUT 拍，SQL 按原始行独立求交。
+
+**证明边界。** [前缀定理](../../../hardware/coral_nexus/verification/formal/cu/slice_release/NoEarlyReuse.lean)使用 `check_leaf.py` 冷重放得到的生产释放门定理；假设 `last_pending` 仅由已消费的 TK1/TK2 累进至实际片尾时置位。对任意长度的未完成前缀，直至末次消费的上升沿，释放均为 0，即使提前看到 `final_seen` 也是如此。去掉 `last_pending` 检查，同一命题被内核否定。真实 ingress、store 的时序导入仍受四态端口布局限制，未证明整个记分板的无界时序；其寄存器对应和禁止提前覆盖另用实体验证。
+
+[真实组复用反例](../../../out/coral_nexus/T031/slices-teMaT1/gates/mutants/r5_operand.json)从第 419 拍开始请求同组覆盖。旧组第 420、422 拍消费，末步先返回但早先引用仍未结清；第 430 拍才释放，431 拍接收新片。放宽首个消费前的覆盖条件后，第 419 拍即被检出。5 个 RTL 变异及 [33 个原始证据反例](../../../out/coral_nexus/T031/slices-teMaT1/trial-2/mutations.json)均被拒绝。`rv_done` 按原始退休槽和边沿与逐条记录核对，不能套用 E2 的四路上限。
+
+**2026-12-15 [收据](../../../out/coral_nexus/T031/slices-teMaT1/receipt.json)。** `sources verify` 233 项和 `cu verify` 通过。W3/W5/W7 分别 179/678/684 项，去重 1,532 项通过，含 W3 在锁定容器补跑 1 项；W2 构建集成另验 11 项。原 v2 库与 T030 逐字节相同，两个单跑和双跑的输出、退休、服务、窗口均一致。隔离 validator 1,834 项通过，含 29 个容器 ABI 节点；一项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
+
+归档 `~/.local/share/coral-nexus/archives/T031/slices-teMaT1.tar.gz`，SHA-256 `8c8b79154d0e105e1de084883e1ca9bca8024b895d79d549062b7d6b4698bec7`。空目录解包后运行 `bash out/coral_nexus/T031/slices-teMaT1/archive.sh replay`；只读断网两次复算一致，12 个独立缺件反例均返回 2。此命令重算收据，不重编 DUT 或替代独立冷证明。

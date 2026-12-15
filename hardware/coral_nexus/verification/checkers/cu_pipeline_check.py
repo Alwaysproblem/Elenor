@@ -1,22 +1,37 @@
-"""T009: join the W4 and W3 transfers to independent VLE and matrix parents.
+"""Join W4 and W3 transfers to independent VLE and matrix parents.
 
-The caller checks every physical row, including idle and ungranted instances,
-and closes the RS, VMERT, drain, store and W6 paths. This pass checks the two
-separate input lifetimes and the actual values that crossed each boundary.
+T009 checks a previously authenticated three-block pipeline. R5 instead
+replays the actual grant, bank and full-tag parent stream for variable-K
+slices, retaining the two independent input lifetimes at each boundary.
 """
 
 from __future__ import annotations
 
 import hashlib
 import struct
+from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from hardware.coral_nexus.verification.checkers.cu_edges_check import Counts, fail, uint
+from hardware.coral_nexus.verification.checkers.cu_edges_check import (
+  CaptureError,
+  Counts,
+  events,
+  fail,
+  owner_key,
+  uint,
+)
 from hardware.coral_nexus.verification.checkers.cu_execution_check import _missing
-from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, Phase
+from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent, Phase, decode_tss
+from hardware.coral_nexus.verification.checkers.cu_slice_program import Load, Plan, Slice, prepare_slices
+from pipeline_validator.package.cu_progress import _family_modes
+
+if TYPE_CHECKING:
+  from hardware.coral_nexus.verification.checkers.cu_multi_check import _Instance
+  from pipeline_validator.cosim.abi import NativeRetirement
+  from pipeline_validator.cosim.cu_execution import CuProgram
 
 # Shared CU full-block geometry: 16x16 BF16 TK2, 32 K rows in each 1024 B side.
 _LINE = struct.Struct("<8I")
@@ -124,6 +139,20 @@ class _Line:
       fail("operand beat differs from VLE row or original MOVE transaction")
 
 
+def _pe_words(item: dict, a0: tuple, a1: tuple, b0: tuple, b1: tuple) -> None:
+  # Each PE operand packs the two BF16 values of a K pair vertically.
+  block = item["pe_block"]
+  for name, start, size, lo, hi in (
+    ("a", (block >> 1) * 8 + 2 * item["strip"], 2, a0, a1),
+    ("b", (block & 1) * 8, 8, b0, b1),
+  ):
+    pairs = tuple(
+      ((lo[i // 2] >> (16 * (i & 1))) & 0xFFFF) | (((hi[i // 2] >> (16 * (i & 1))) & 0xFFFF) << 16)
+      for i in range(start, start + size)
+    )
+    _words(item, name, pairs)
+
+
 @dataclass(slots=True)
 class _Step:
   parent: Parent
@@ -142,19 +171,8 @@ class _Step:
       if item["pe_block"] or item["strip"]:
         fail("MAC did not start at the leading PE strip")
       self.first = edge
-    # Each PE operand packs the two BF16 values of a K pair vertically.
-    block = item["pe_block"]
-    for name, start, size, side in (
-      ("a", (block >> 1) * 8 + 2 * item["strip"], 2, 0),
-      ("b", (block & 1) * 8, 8, 1),
-    ):
-      lo, hi = self.lines[side * 2 : side * 2 + 2]
-      pairs = tuple(
-        ((lo.data[i // 2] >> (16 * (i & 1))) & 0xFFFF)
-        | (((hi.data[i // 2] >> (16 * (i & 1))) & 0xFFFF) << 16)
-        for i in range(start, start + size)
-      )
-      _words(item, name, pairs)
+    a0, a1, b0, b1 = self.lines
+    _pe_words(item, a0.data, a1.data, b0.data, b1.data)
 
   def consume(self, item: dict, edge: int) -> None:
     if self.consumed or not self.first or self.parent.final_leading_strip != edge:
@@ -638,3 +656,543 @@ def check_pipeline(
       stream.l_edges, stream.m_edges, stream.d_edges, counts, required=required, am_rotation=am_rotation
     ),
   }
+
+
+_FRAGMENT = frozenset(
+  ("schema", "incarnation", "slice_index", "logical_slot", "rows", "group_generation", "group_live")
+)
+_EMPTY = (0,) * 8
+
+
+def _fragment(item: dict, stage: str, part: Slice, generation: int, live: bool) -> None:
+  frag = item.get("fragment")
+  fields = _FIELDS[stage]
+  if not isinstance(frag, dict) or not _FRAGMENT <= frag.keys() or not fields <= item.keys():
+    _missing(f"missing R5 {stage} fragment or payload")
+  s = part.proof
+  grant = part.chain.binding.grant
+  if (
+    len(item) != len(fields) + 1
+    or frag.keys() != _FRAGMENT
+    or frag["schema"] != "cn_cu_fragment/v1"
+    or uint(frag, "incarnation") != s["incarnation"]
+    or uint(frag, "slice_index") != s["slice_index"]
+    or uint(frag, "logical_slot") != s["logical_slot"]
+    or uint(frag, "rows") != s["k_end"] - s["k_begin"]
+    or uint(frag, "group_generation") != generation
+    or uint(frag, "group_live") != int(live)
+    or uint(item, "phase_generation") != grant.phase_generation
+    or uint(item, "ctx_slot") != grant.context.ctx_slot
+    or uint(item, "ctx_generation") != grant.context.ctx_generation
+    or uint(item, "block") != s["chain"]
+    or uint(item, "operand_group") != s["operand_group"]
+  ):
+    fail(f"foreign R5 {stage} fragment, physical generation or group state")
+
+
+def _parents(common: list[dict], plan: Plan, specs: list[dict]) -> dict[int, Parent]:
+  from hardware.coral_nexus.verification.checkers.cu_multi_check import _tag_key
+
+  tags: dict[int, Parent] = {}
+  chains = {chain.binding: chain for chain in plan.chains}
+  previous: dict[int, int] = {}
+  for tile in common:
+    edge = tile["edge"]
+    seen = set()
+    for item in events(tile, "frontend"):
+      stage = item["stage"]
+      if stage == "wait_success":
+        continue
+      # E2 and mode are issue lanes; rv_done uses the native retirement
+      # bus, with distinct physical slots for each Context.
+      ctx = uint(item, "ctx_slot", 1)
+      lane = uint(item, "lane", 4 if stage == "rv_done" else 2)
+      if (stage, lane) in seen:
+        fail("repeated or foreign R5 frontend lane")
+      seen.add((stage, lane))
+      if stage == "rv_done":
+        key = ctx, uint(item, "ctx_generation"), uint(item, "op_seq")
+        parent = plan.parents.get(key)
+        if (
+          parent is None
+          or parent.matrix.step != "drain"
+          or parent.retired != edge
+          or plan.drain_lanes[key] != lane
+          or parent.delivered
+        ):
+          fail("duplicate or misplaced R5 drain retirement")
+        parent.delivered = edge
+        continue
+      tag = uint(item, "tag")
+      key = _tag_key(tag)
+      parent = plan.parents.get(key)
+      if parent is None or key[0] != ctx or uint(item, "pc") != parent.pc:
+        fail("R5 parent differs from retired owner, sequence or PC")
+      matrix = parent.matrix
+      b = matrix.binding
+      if uint(item, "class") != {"seed": 4, "mac": 5, "drain": 6}[matrix.step]:
+        fail("wrong R5 matrix instruction class")
+      if stage == "e2":
+        if (
+          parent.tag is not None or key[2] <= previous.get(ctx, -1)
+          or not uint(item, "armed", 1) or uint(item, "operation") != parent.operation
+          or uint(item, "operand_group") != 0  # v3 has no static group selector
+          or uint(item, "instance_mask") != 1 << b.instance or uint(item, "am_bank") != b.bank
+        ):
+          fail("repeated or unauthorized R5 E2 selector or route")
+        previous[ctx] = key[2]
+        parent.tag, parent.accepted = tag, edge
+        tags[tag] = parent
+        chain = chains[b]
+        if uint(item, "move_key") != chain.entry["move_key"] or not (
+          chain.entry["accepted"] < edge <= parent.retired < chain.entry["published"]
+        ):
+          fail("R5 E2 outside its own chain transaction")
+      elif stage == "mode":
+        mode = _family_modes(specs[b.chain]["family"]).get((uint(item, "mtype"), uint(item, "vtype")))
+        if (
+          parent.tag != tag or parent.checked or not parent.accepted < edge <= parent.retired
+          or not uint(item, "accepted", 1) or uint(item, "mt_index") != matrix.mt
+          or not mode or mode["name"] != matrix.mode
+          or (
+            matrix.step == "drain" and decode_tss(uint(item, "drain_row")) != (matrix.mt, matrix.drain_row)
+          )
+        ):
+          fail("rejected, stale or incorrect R5 parent mode or drain row")
+        parent.checked = edge
+      else:
+        fail("unknown R5 frontend event")
+  if any(not p.checked or (p.matrix.step == "drain" and not p.delivered) for p in plan.parents.values()):
+    _missing("missing R5 parent, mode or drain retirement")
+  return tags
+
+
+@dataclass(slots=True)
+class _OperandRAM:
+  """One physical VME. Group versions survive lease changes; live slices do not."""
+
+  live: list[Slice | None] = field(default_factory=lambda: [None, None])
+  generation: list[int] = field(default_factory=lambda: [0, 0])
+  baseline: list[int] = field(default_factory=lambda: [0, 0])
+  sources: list[list[int]] = field(default_factory=lambda: [[0, 0], [0, 0]])
+  pending: tuple[Slice, Load] | None = None
+
+  def beat(self, row: dict, fill: dict | None, plan: Plan) -> Slice | None:
+    edge = row["edge"]
+    words = events(row, "L")
+    if not words and self.pending is not None:
+      _missing("missing R5 staged L word")
+    if len(words) != uint(row, "l_fire", 1) or bool(words) != bool(self.pending):
+      fail("R5 L differs from staged write enable")
+    expected = plan.fills.get(edge)
+    if expected and expected[0].chain.binding.instance != row["instance"]:
+      expected = None
+    if fill is None and expected:
+      _missing("missing fill on final preload response")
+    if fill is not None and (expected is None or self.pending is not None):
+      fail("R5 fill without its own final response or during staged write")
+    if expected is None and self.pending is None:
+      return None
+    if expected is not None:
+      part, line = expected
+      item, stage = fill, "fill"
+    else:
+      assert self.pending is not None
+      part, line = self.pending
+      item, stage = words[0], "L"
+    assert item is not None
+    g = part.proof["operand_group"]
+    resident = self.live[g]
+    _fragment(item, stage, part, self.generation[g], resident is not None)
+    if (
+      (resident is not None and resident is not part) or part.released
+      or uint(item, "side") != line.side or uint(item, "row") != line.row
+      or uint(item, "move_key") != line.move or uint(item, "op_seq") != line.seq
+      or row["phase_generation"] != item["phase_generation"]
+      or row["logical_slot"] != item["fragment"]["logical_slot"]
+    ):
+      fail("R5 operand overwrite, replay or foreign VLE identity")
+    if expected is not None:
+      _words(item, "data", line.words)
+      if uint(item, "half_release", 1) != int(line.final):
+        fail("MOVE half release is not its last independent reader")
+      self.pending = expected
+      return None
+    index = edge - line.closed - 1
+    if (
+      uint(item, "word") != index or uint(item, "valid_bytes") != min(4, line.width - 4 * index)
+      or uint(item, "data") != line.words[index]
+    ):
+      fail("wrong R5 L word order, bytes or data")
+    part.fires += 1
+    if (index + 1) * 4 >= line.width:
+      line.written = edge
+      self.pending = None
+    return part
+
+  def sample(
+    self, row: dict, index: int, pipe: _Instance, plan: Plan, tags: dict, steps: dict, hits: dict
+  ) -> None:
+    edge = row["edge"]
+    op = {}
+    for item in events(row, "operand"):
+      stage = item["stage"]
+      if stage not in ("fill", "consume", "release", "hold") or stage in op:
+        fail("unexpected or repeated R5 operand stage")
+      op[stage] = item
+    load = self.beat(row, op.pop("fill", None), plan)
+    head = pipe.rs[0][0] if len(pipe.rs) >= 4 else None
+    if head in steps and all(pipe.rs[j] == (head, j) for j in range(4)):
+      part, _, lines = steps[head]
+      if not all(0 < line.written < edge for line in lines) and "hold" not in op:
+        _missing("missing R5 operand wait before readiness")
+    blocks = 0
+    consume_tag = None
+    for pos, pe in enumerate(events(row, "compute")):
+      tag = uint(pe, "tag")
+      parent = tags.get(tag)
+      if parent is None or parent.matrix.step != "mac":
+        fail("R5 PE lacks full MAC tag")
+      b = parent.matrix.binding
+      chain = pipe.chains.get(b.chain)
+      block, strip = uint(pe, "pe_block", 2), uint(pe, "strip", 2)
+      if (
+        chain is None or chain.binding != b or chain.ended or not chain.parents[0].vmert
+        or pipe.draining is chain or parent.vmert or parent.pushed != parent.children
+        or blocks & (1 << block) or parent.strips[block] != strip or uint(pe, "mt_index") != 4 * b.bank
+      ):
+        fail("wrong R5 PE instance, AM, strip order or lifetime")
+      blocks |= 1 << block
+      parent.strips[block] += 1
+      parent.pairs += uint(pe, "valid_lanes")
+      if block == 0 and strip == 3:
+        parent.final_leading_strip = edge
+      if tag not in steps:
+        continue
+      part, step, lines = steps[tag]
+      if (
+        self.live[part.proof["operand_group"]] is not part
+        or not all(0 < line.written < edge for line in lines)
+        or (not block and (step != part.consumed or head != tag))
+      ):
+        fail("R5 PE before its operand rows were ready or after group release")
+      if not block and strip == 3:
+        consume_tag = tag
+      a0, a1, b0, b1 = _operands(lines)
+      _pe_words(pe, a0, a1, b0, b1)
+      if (
+        load and load.chain is part.chain and load.proof["slice_index"] == part.proof["slice_index"] + 1
+        and load.proof["operand_group"] != part.proof["operand_group"]
+      ):
+        hits[chain.entry["move_key"]].setdefault(edge, {
+          "edge": edge, "row_index": index, "line": index + 2, "L": 0, "compute": pos,
+          "load_slice": load.proof["slice_index"], "mac_slice": part.proof["slice_index"],
+        })
+    if consume_tag is not None and "consume" not in op:
+      _missing("missing R5 operand consumption")
+    for stage, item in op.items():
+      tag = uint(item, "tag")
+      if tag not in steps:
+        if stage == "hold" and tag == head and tags[tag].matrix.step == "mac":
+          # VRF-only holds are not preload reads. They have no slice assignment.
+          _vrf_hold(item, self)
+          continue
+        fail("operand event without its complete R5 MAC tag")
+      part, step, lines = steps[tag]
+      parent = tags[tag]
+      g = part.proof["operand_group"]
+      _fragment(item, stage, part, self.generation[g], self.live[g] is not None)
+      if parent.matrix.binding.instance != row["instance"] or not parent.checked < edge or parent.vmert:
+        fail("stale or displaced R5 consumer")
+      if stage != "release" and (
+        tag != head or uint(item, "move_key") != part.chain.entry["move_key"]
+        or any(pipe.rs[j] != (tag, j) for j in range(4))
+      ):
+        fail("R5 operand event does not match RS head")
+      if stage == "hold":
+        resident = self.live[g]
+        if (
+          parent.strips[0] or uint(item, "step") != ((resident.consumed if resident else 0) & 31)
+          or uint(item, "injected", 1) != int(all(0 < line.written < edge for line in lines))
+        ):
+          fail("R5 hold outside prelaunch readiness")
+        continue
+      if self.live[g] is not part or any(
+        uint(item, name) != self.sources[g][i] for i, name in enumerate(_SOURCE)
+      ):
+        fail("R5 operand group has wrong MOVE sources")
+      if stage == "consume":
+        if tag != consume_tag or uint(item, "step") != step or step != part.consumed:
+          fail("R5 consume differs from final leading PE strip")
+        a0, a1, b0, b1 = _operands(lines)
+        _words(item, "a", a0 + a1)
+        _words(item, "b", b0 + b1)
+        for name in ("vrf_a", "vrf_b"):
+          data = item[name]
+          if not isinstance(data, list) or len(data) != 16 or any(
+            type(w) is not int or not 0 <= w < 1 << 32 for w in data
+          ):
+            _missing("malformed VRF diagnostic")
+        part.consumed += 1
+      elif parent is not part.steps[-1] or part.consumed != len(part.steps):
+        fail("R5 operand release before final consumer")
+    # P1 samples pre-edge metadata even when a release and the other group's
+    # allocation coincide. Never charge first-word allocation to a mere fill.
+    if load:
+      g = load.proof["operand_group"]
+      if self.live[g] is None:
+        self.live[g] = load
+        self.generation[g] += 1
+        load.generation = self.generation[g]
+        if load.generation - self.baseline[g] != load.proof["group_generation"]:
+          fail("physical group reuse differs from phase-local slice version")
+      # txn_q is the latest first-word write per side, not necessarily the
+      # MOVE of the row now executing. Concurrent consumers saw its old value.
+      word = row["L"][0]
+      if word["word"] == 0:
+        self.sources[g][word["side"]] = word["move_key"]
+
+  def returned(self, row: dict, steps: dict) -> None:
+    edge = row["edge"]
+    release = next((e for e in row["operand"] if e["stage"] == "release"), None)
+    for e in row["pipeline"]:
+      if e["stage"] != "vmert" or e["tag"] not in steps:
+        continue
+      part, step, _ = steps[e["tag"]]
+      if step >= part.consumed or part.steps[step].final_leading_strip >= edge:
+        fail("R5 VMERT before effective consumption")
+      if step + 1 == len(part.steps):
+        if release is None:
+          _missing("missing R5 release on last VMERT")
+        if release["tag"] != e["tag"] or any(not p.vmert for p in part.steps):
+          fail("R5 release did not close all tagged references")
+        g = part.proof["operand_group"]
+        self.live[g] = None
+        self.sources[g][0] = self.sources[g][1] = 0
+        part.released = edge
+        return
+    if release is not None:
+      fail("R5 release without corresponding final VMERT")
+
+
+def _operands(lines: tuple[Load, ...]) -> tuple:
+  if len(lines) == 2:
+    return lines[0].words, _EMPTY, lines[1].words, _EMPTY
+  return lines[0].words, lines[1].words, lines[2].words, lines[3].words
+
+
+def _vrf_hold(item: dict, ram: _OperandRAM) -> None:
+  fragment = item["fragment"]
+  if not isinstance(fragment, dict) or fragment.keys() != _FRAGMENT:
+    _missing("missing VRF hold fragment")
+  if (
+    fragment["schema"] != "cn_cu_fragment/v1"
+    or any(uint(fragment, k) for k in ("incarnation", "slice_index", "logical_slot", "rows"))
+    or uint(fragment, "group_generation") != ram.generation[0]
+    or uint(fragment, "group_live") != int(ram.live[0] is not None)
+  ):
+    fail("VRF hold falsely attributed to a preload slice")
+
+
+def _slice_rows(rows: list[dict], common: list[dict], plan: Plan, tags: dict, n: int) -> dict:
+  from hardware.coral_nexus.verification.checkers.cu_multi_check import _check_bank, _Instance
+
+  pipes = [_Instance() for _ in range(n)]
+  stores = [_OperandRAM() for _ in range(n)]
+  steps = {plan.parents[key].tag: step for key, step in plan.steps.items()}
+  hits: dict[int, dict] = defaultdict(dict)
+  opens = defaultdict(list)
+  releases: dict = {}
+  for chain in plan.chains:
+    opens[chain.entry["accepted"] + 1].append(chain)
+    grant = chain.binding.grant
+    releases[grant] = max(releases.get(grant, 0), chain.entry["published"])
+  starts = defaultdict(list)
+  for action, grant in plan.grants:
+    starts[action["accepted"] + 1].append((action, grant))
+  leases: dict = {}
+  active = 0
+  for i, tile in enumerate(common):
+    edge = tile["edge"]
+    for action, grant in starts.get(edge, ()):
+      bit = 1 << grant.context.ctx_slot
+      if active & bit:
+        fail("overlapping R5 grants for one owner")
+      active |= bit
+      for slot, p in enumerate(grant.instances):
+        if p in leases:
+          fail("overlapping phase grants on one VME")
+        leases[p] = owner_key(action["owner"]), grant, slot
+        stores[p].baseline[:] = stores[p].generation
+    for chain in opens.get(edge, ()):
+      b = chain.binding
+      if b.instance not in leases or leases[b.instance][1] != b.grant:
+        fail("R5 chain without its own phase lease")
+      routes = pipes[b.instance].chains
+      old = next((c for c in routes.values() if c.binding.bank == b.bank), None)
+      if old is not None:
+        if not old.ended or plan.waits[old.entry["move_key"]] >= chain.entry["accepted"]:
+          fail("R5 AM reused before earlier WAIT")
+        del routes[old.binding.chain]
+      routes[b.chain] = chain
+    busy = uint(tile, "busy_mask", n)
+    release = commits = flags = 0
+    for index in range(i * n, (i + 1) * n):
+      row = rows[index]
+      p = row["instance"]
+      pipe, ram = pipes[p], stores[p]
+      pipeline, words = events(row, "pipeline"), events(row, "D")
+      if (
+        uint(row, "conflict", 1) or not isinstance(row["chains"], list) or len(row["chains"]) != 2
+        or len(words) != (uint(row, "d_valid", 1) & uint(row, "d_ready", 1))
+      ):
+        fail("conflicting R5 bank or drain handshake")
+      if p not in leases:
+        if (
+          any(row[k] is not None for k in ("owner", "phase_generation", "logical_slot"))
+          or any(x is not None for x in row["chains"]) or busy & (1 << p) or uint(row, "bank_live")
+          or pipeline or row["d_valid"] or uint(row, "l_fire", 1)
+          or any(events(row, k) for k in ("compute", "L", "operand"))
+        ):
+          fail("ungranted R5 instance claims work or routing")
+        continue
+      owner, grant, slot = leases[p]
+      closing = releases[grant] == edge
+      if (
+        owner_key(row["owner"]) != owner or uint(row, "logical_slot") != slot
+        or uint(row, "phase_generation") != grant.phase_generation
+      ):
+        fail("R5 instance differs from phase_open grant")
+      present = live = 0
+      for chain in pipe.chains.values():
+        bank = 1 << chain.binding.bank
+        present |= bank
+        if chain.parents[0].popped and edge <= chain.entry["published"]:
+          live |= bank
+        _check_bank(row, chain, closing, busy)
+        if chain.ended == edge:
+          if pipe.draining is not chain or not pipe.closed() or any(
+            sent != 4 for sent in pipe.sent[:len(chain.drain_words)]
+          ):
+            fail("END before all R5 drain responses")
+          pipe.sent = [0] * 16
+          pipe.draining = None
+      if uint(row, "bank_live") != live or any(
+        x is not None and not present & (1 << j) for j, x in enumerate(row["chains"])
+      ):
+        fail("unowned R5 AM bank or wrong seed lifetime")
+      if (pipeline or row["d_valid"] or row["compute"] or not pipe.closed()) and not busy & (1 << p):
+        fail("R5 matrix work on idle instance")
+      ram.sample(row, index, pipe, plan, tags, steps, hits)
+      if row["d_valid"] and pipe.draining is None:
+        fail("R5 D before first drain request")
+      if words:
+        assert pipe.draining is not None
+        pipe.word(edge, words[0], pipe.draining)
+      if pipeline or pipe.holding:
+        for e in pipeline:
+          parent = tags.get(uint(e, "tag"))
+          if parent is None or edge < parent.checked or edge > parent.retired:
+            fail("R5 pipeline outside full parent lifetime")
+        committed, flag = pipe.check(edge, pipeline, tags)
+        commits |= committed << p
+        flags |= flag << (4 * p)
+      ram.returned(row, steps)
+      if closing:
+        if not pipe.closed() or pipe.draining or any(ram.live) or ram.pending:
+          _missing("R5 phase closed with incomplete operand or drain stream")
+        release |= 1 << grant.context.ctx_slot
+        del leases[p]
+        pipe.chains.clear()
+    if active != uint(tile, "active_mask") or release != uint(tile, "release_mask"):
+      fail("R5 grant lifetime does not end at final chain publication")
+    if commits != uint(tile, "commit_mask") or flags != uint(tile, "flag_mask"):
+      fail("R5 VMERT or flag mask differs from physical returns")
+    active &= ~release
+  if leases or any(not c.ended for c in plan.chains):
+    _missing("unclosed R5 grant or missing END")
+  for parent in tags.values():
+    if not parent.delivered or parent.popped != parent.children:
+      _missing("missing R5 parent response")
+    if parent.matrix.step == "drain":
+      if parent.written != parent.children:
+        _missing("missing R5 vector drain writeback")
+    elif not 0 < parent.vmert <= parent.delivered <= parent.retired:
+      fail("R5 VMERT did not reach its own retirement")
+  return hits
+
+
+def check_r5_slices(
+  rows: list[dict],
+  common: list[dict],
+  facts: dict,
+  program: CuProgram,
+  progress: dict,
+  inputs: dict[str, bytes],
+  retired: list[tuple[int, NativeRetirement]],
+) -> dict:
+  """Grade authenticated multi-instance R5 inputs after _window, _check_services and _pe_masks."""
+  try:
+    plan = prepare_slices(common, facts, program, progress, inputs, retired)
+    specs = program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]["chains"]
+    tags = _parents(common, plan, specs)
+    hits = _slice_rows(rows, common, plan, tags, program.target["capabilities"]["physical_instance_count"])
+    chains = []
+    for chain in plan.chains:
+      b = chain.binding
+      if specs[b.chain]["source"] != "preload":
+        continue
+      key = chain.entry["move_key"]
+      parts = sorted(plan.slices[key], key=lambda p: p.proof["slice_index"])
+      if any(not p.released or p.consumed != len(p.steps) for p in parts):
+        _missing("incomplete R5 operand consumption or group release")
+      slices = []
+      for part in parts:
+        s = part.proof
+        slices.append({
+          "slice_index": s["slice_index"], "operand_group": s["operand_group"],
+          "group_generation": part.generation, "logical_generation": s["group_generation"],
+          "k_begin": s["k_begin"], "k_end": s["k_end"], "l_fires": part.fires,
+          "first_fill": min(line.closed for line in part.loads.values()),
+          "last_word": max(line.written for line in part.loads.values()),
+          "consume": [p.final_leading_strip for p in part.steps],
+          "vmert": [p.vmert for p in part.steps], "tags": [p.tag for p in part.steps],
+          "release": part.released,
+        })
+      chains.append({
+        "ctx_slot": b.grant.context.ctx_slot, "ctx_generation": b.grant.context.ctx_generation,
+        "logical_chain": b.chain, "incarnation": b.incarnation, "logical_slot": b.logical_slot,
+        "instance": b.instance, "phase_generation": b.grant.phase_generation, "am_bank": b.bank,
+        "move_key": key, "slices": slices, "mac_steps": sum(len(p.steps) for p in parts),
+        "m_valid_lanes": sum(p.pairs for p in chain.parents), "l_fires": sum(p.fires for p in parts),
+        "seed": chain.parents[0].vmert, "drain_rows": len(chain.drain_words),
+        "common_edges": list(hits[key]), "indexes": list(hits[key].values()),
+      })
+    if not chains:
+      _missing("no R5 preload chains")
+    return {"schema": "cn_cu_slices/v1", "run": rows[0]["run"], "chains": chains}
+  except (KeyError, IndexError, TypeError, AttributeError) as exc:
+    raise CaptureError("INCOMPLETE", f"missing R5 slice evidence: {exc}") from exc
+
+
+def require_slice_overlap(report: dict) -> None:
+  """Additional acceptance gate for runs explicitly targeting cross-slice overlap."""
+  if report.get("schema") != "cn_cu_slices/v1" or not report.get("chains"):
+    _missing("missing R5 slice report")
+  for chain in events(report, "chains"):
+    if not uint(chain, "l_fires") or len(events(chain, "slices")) < 2:
+      fail("R5 overlap requires nonzero L and multiple slices on every target chain")
+    indexes = events(chain, "indexes")
+    if not indexes or chain.get("common_edges") != [uint(i, "edge") for i in indexes]:
+      fail("no adjacent-slice L/M common edge on target chain")
+    previous = 0
+    for item in indexes:
+      edge = uint(item, "edge")
+      if (
+        edge <= previous
+        or uint(item, "line") != uint(item, "row_index") + 2
+        or uint(item, "load_slice") != uint(item, "mac_slice") + 1
+        or item["load_slice"] >= len(chain["slices"])
+      ):
+        fail("invalid or unordered adjacent-slice L/M witness")
+      previous = edge

@@ -263,8 +263,13 @@ def _compute(
     chain.macs[edge] = chain.macs.get(edge, 0) + lanes
 
 
-def _complete_mac(parent: Parent) -> bool:
-  return all(strips == (4 if _mask(parent.tn, b) else 0) for b, strips in enumerate(parent.strips))
+def _complete_mac(parent: Parent, m: int = 16) -> bool:
+  # Each block accepts two active rows per strip. R5 may stop partway
+  # through the lower pair of blocks; legacy chains still have 16 rows.
+  return all(
+    strips == (min(4, max(0, (m + 1) // 2 - 4 * (b // 2))) if _mask(parent.tn, b) else 0)
+    for b, strips in enumerate(parent.strips)
+  )
 
 
 @dataclass
@@ -419,7 +424,7 @@ class _Instance:
             step == "drain"
             or parent.vmert
             or parent.popped != parent.children
-            or (step == "mac" and not _complete_mac(parent))
+            or (step == "mac" and not _complete_mac(parent, len(chain.drain_words)))
             or not self.awaiting_vmert
             or self.awaiting_vmert.popleft() != tag
           ):

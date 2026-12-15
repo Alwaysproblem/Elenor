@@ -8,7 +8,7 @@ patch_mask: []
 manifest_kernel:
   entry_class: cu_frame
   kernel_id: K-CU-DENSE-K256-PAIR-N3
-  kernel_version: 2
+  kernel_version: 3
   source_node: dense_steady_k256_pair_n3
   ins:
     - handle: a
@@ -108,10 +108,10 @@ manifest_kernel:
           b_offset: 0,
           a_stride: 32,
           b_stride: 32,
-          load_a_begin: 128,
-          load_a_end: 140,
-          load_b_begin: 144,
-          load_b_end: 156,
+          load_a_begin: 160,
+          load_a_end: 236,
+          load_b_begin: 240,
+          load_b_end: 516,
         }
       - {
           phase: 0,
@@ -129,10 +129,10 @@ manifest_kernel:
           b_offset: 8192,
           a_stride: 32,
           b_stride: 32,
-          load_a_begin: 168,
-          load_a_end: 180,
-          load_b_begin: 184,
-          load_b_end: 196,
+          load_a_begin: 360,
+          load_a_end: 468,
+          load_b_begin: 128,
+          load_b_end: 356,
         }
     outputs:
       - binding: 2

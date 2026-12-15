@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T031](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 28 卡，待办 18 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T032](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 29 卡，待办 17 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -141,7 +141,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 
 - [x] T029 [US2] [显式来源与 K 分片](guides/program.md#t029显式来源与-k-分片)：v3 按链区分 VRF 与预装，保持旧版语义。两链共享一次 A 搬入，各 8 片，短尾另验 `2+2+1`；改变片数不扩大执行表。缺 K、重复 K、错侧、目的歧义及阻塞自身进展均拒绝。仅签 W5、Loader 和暂存，不授予物理执行。
 - [x] T030 [US2] [预装交接与回收](guides/program.md#t030预装交接与回收)：按授权读、实际区间、进度与授予锁存消费者，分开末读交接、有效写、带标签消费和组回收。短尾与 K=32 实跑，延迟读或消费不提前覆盖，旧返回不重复推进。释放、就绪、模式三个固定目标通过；完整时序导入仍阻塞，不代签长 K 或 AM 回收。
-- [ ] T031 [US2] 在 `H/rtl/top/cu_probe_inc.svh`、`H/sim/cabi/cn_cu_probe.inc`、`H/verification/checkers/cu_pipeline_check.py` 接入已签观测，按 [data-model.md](data-model.md) 的 `EdgeRecord.edge`、`EdgeRecord.kind` 保留同拍多事件。用 `H/kernels/bindings/cu_dense_k256_pair_n3.yaml` 对应的 v3 包实跑共享 A、每链 8 片、128 个 TK2 步、一次 seed/drain、65,536 有效 MAC，另跑合法短末片。须有实际预装与计算共同拍，`l_fires=0` 不通过；按 `H/verification/formal/cu/check_leaf.py` 独立验证末次消费前禁止复用。
+- [x] T031 [US2] [长 K 片间共同拍](guides/program.md#t031长-k-双链的片间共同拍)：同一 Task 两链共享一次 A 搬入，各 8 片、128 个 TK2、65,536 个有效 MAC、4,096 个 L 字和 10 个相邻片共同拍；各一次 seed/drain。串行对照共同拍为 0，合法短末片另验。释放门及其未完成前缀定理通过；实测冷窗较串行多 587 拍，不签吞吐或三块三交集。
 - [ ] T032 [US2] 在 `V/package/cu_progress.py`、`V/package/cu_frame.py`、`H/rtl/top/cu_tile_issue.sv` 支持 [data-model.md](data-model.md) 的 `Move.key`、`Move.range` 对应的有界动态选择。Loader 证明所有可达选择，硬件复核实际双端偏移、长度、方向、权限、代次和 token；背压期间快照稳定。用 `V/tests/test_cu_progress.py` 和同一 ELF 两份输入选择不同子区，零长度、回绕、错代、越界和缺参均零部分搬运。
 - [ ] T033 [US2] 在 `V/package/cu_frame.py`、`H/rtl/top/cu_move_ledger.sv`、`H/rtl/memory/cu_operand_ingress.sv` 按实际 backing 与最后使用者允许 input 安全转 scratch。验未知别名、同址延迟旧读、旧 store 未可见、跨名别名、相邻不重叠和取消后换代；不扩大 L2 权限或提前释放物理 Frame。以 `H/verification/formal/cu/ledger/replay.py` 的独立时序方法补充区间互锁固定目标，分别提交 AT-05 正反例。
 - [ ] T034 [US2] 在 `V/cosim/admission.py`、`H/rtl/vme/vme_phase_group.sv`、`H/verification/checkers/test_cu_quota.py` 核对 [data-model.md](data-model.md) 的 `TaskBudget.owner`、`TaskBudget.pairs`、`PhaseGrant.demand`、`PhaseGrant.instances`。保留整组公平授予，区分 `WAIT_CAPACITY`、物理忙和空闲；N=3 两个双实例需求先后授予，验证 A 转 RVV 后 B 的真实等待。禁止持一等二、跨 owner 依赖及等待后发 producer/END；不提前退 W1 信用。

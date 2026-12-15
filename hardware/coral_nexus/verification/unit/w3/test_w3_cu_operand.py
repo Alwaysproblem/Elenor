@@ -47,6 +47,7 @@ R5_KILLS = {
   "t030-tag.patch": "tag:",
   "t030-write.patch": "write:",
   "t030-reader.patch": "reader:",
+  "t031-before-consume.patch": "release:",
 }
 R5_RTL = (
   "memory/cu_operand_ingress.sv",
@@ -215,6 +216,14 @@ def _grade_r5(log: str) -> dict[str, Any]:
   )
   stalls = {"alias": int(alias_s), "staging": int(staging_s), "reader": int(reader_s)}
   assert min(stalls.values()) > 0, stalls
+  # A held younger fill must span the older slice's final consumption, its
+  # out-of-order returns, and the release edge itself (not just an idle cycle).
+  alias = [int(e) for e in re.findall(r"^T031_ALIAS (\d+) 2 1 2$", log, re.MULTILINE)]
+  last_use = max(e for e, i, b, inc, s, *_ in consumes if (i, b, inc, s) == (0, 2, 1, 0))
+  freed = next(e for e, i, g, b in releases if (i, g, b) == (0, 0, 2))
+  assert alias and alias[0] < last_use < freed
+  assert alias == list(range(alias[0], freed + 1))
+  assert fills[0, 2, 1, 2, 0, 0][0] == freed + 1
 
   assert writes.keys() == fills.keys()
   assert len(fills) == 52 and len(releases) == 10, (len(fills), len(releases))

@@ -1505,6 +1505,9 @@ def test_r5_preload_shared_a_short_tail_and_group_rotation(
         assert (s["incarnation"], s["logical_slot"], s["bank"]) == (1, chain_idx, 0)
         assert 0 < s["first_load_seq"] <= s["last_load_seq"] < s["last_mac_seq"]
         assert s["first_load_seq"] < s["first_mac_seq"] <= s["last_mac_seq"]
+      # Both chains schedule work on the next group before the current
+      # slice's final MAC. Only the P1 checker can certify actual overlap.
+      assert any(nxt["first_load_seq"] < cur["last_mac_seq"] for cur, nxt in pairwise(chain_slices))
       for idx in range(2, len(chain_slices)):
         assert chain_slices[idx - 2]["last_mac_seq"] < chain_slices[idx]["first_load_seq"]
     projected = project_exec(pkg, target=target, program_epoch=19)
@@ -1650,9 +1653,9 @@ def test_r5_preload_rehashed_defects_refused_by_loader(
   static_policy_defect = defect in {"ambiguous_destination", "unaligned_slice_tail"}
   if defect == "ambiguous_destination":
     c0, c1 = policy["chains"]
-    assert not (c0["load_a_begin"] < c1["load_b_end"] and c1["load_b_begin"] < c0["load_a_end"])
-    c1["load_a_begin"] = c0["load_a_begin"]
-    c1["load_a_end"] = c0["load_a_end"]
+    # The two B windows intersect in code but normally select disjoint data.
+    assert max(c0["load_b_begin"], c1["load_b_begin"]) < min(c0["load_b_end"], c1["load_b_end"])
+    c1["b_offset"] = c0["b_offset"]
   elif defect == "unaligned_slice_tail":
     policy["chains"][0]["slice_k"] = 31
   elif defect == "reused_group_peer_chain":
@@ -1667,7 +1670,9 @@ def test_r5_preload_rehashed_defects_refused_by_loader(
   elif defect == "cross_slice_mac":
     mac0 = next(op for op in policy["operations"] if op["chain"] == 0 and op["step"] == "mac")
     policy["operations"].append({**mac0, "mode": "BF16-MAC-TK1"})
-    policy["chains"][0]["slice_k"] = 3
+    # Keep the lookahead within two live groups; the last TK2 crosses
+    # the odd boundary even though a TK1 was authorized.
+    policy["chains"][0]["slice_k"] -= 1
   else:
     raw = bytes(verify_image(package, args["image_bytes"]))
     words = [w for (w,) in struct.iter_unpack("<I", raw)]
@@ -1685,7 +1690,7 @@ def test_r5_preload_rehashed_defects_refused_by_loader(
 
     if defect in ("missing_k_load", "repeated_k"):
       a_vles = loads("a")
-      assert len(a_vles) == 2
+      assert len(a_vles) >= 2
       words[a_vles[1]] = _addi(0, 0, 0) if defect == "missing_k_load" else words[a_vles[0]]
     elif defect == "missing_k_tail":
       reg = (words[loop["branch_offset"] // 4] >> 15) & 31

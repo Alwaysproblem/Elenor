@@ -7,8 +7,15 @@ from copy import deepcopy
 import pytest
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts
-from hardware.coral_nexus.verification.checkers.cu_multi_check import check_multi
-from hardware.coral_nexus.verification.checkers.cu_pipeline_check import _intersection
+from hardware.coral_nexus.verification.checkers.cu_multi_check import _Instance, check_multi
+from hardware.coral_nexus.verification.checkers.cu_pipeline_check import (
+  _intersection,
+  _OperandRAM,
+  _parents,
+  require_slice_overlap,
+)
+from hardware.coral_nexus.verification.checkers.cu_slice_program import Load, Plan, Slice
+from hardware.coral_nexus.verification.checkers.test_cu_multi_check import _chain, _parent
 
 
 def test_adjacent_lm_and_md_are_not_a_triple() -> None:
@@ -25,6 +32,139 @@ def test_adjacent_lm_and_md_are_not_a_triple() -> None:
 def test_same_edge_different_raw_instance_is_not_a_triple() -> None:
   with pytest.raises(CaptureError, match="different raw rows"):
     _intersection({7: 18}, {7: (19, 0)}, {7: 19}, Counts(), required=True)
+
+
+def test_r5_drain_must_use_its_actual_retirement_lane() -> None:
+  chain = _chain(1, 1, 3)
+  parent = _parent(chain, "drain", 10)
+  key = (1, 7, 10)
+  plan = Plan(parents={key: parent}, drain_lanes={key: 8})
+  done = {"stage": "rv_done", "ctx_slot": 1, "ctx_generation": 7, "op_seq": 10, "lane": 8}
+  for other in (0, 9):
+    with pytest.raises(CaptureError, match="misplaced R5 drain"):
+      _parents([{"edge": parent.retired, "frontend": [done | {"lane": other}]}], plan, [])
+  _parents([{"edge": parent.retired, "frontend": [done]}], plan, [])
+  assert parent.delivered == parent.retired
+
+
+def _crossing(*, pe_on_fill: bool = False, damaged_field: str | None = None) -> dict:
+  # The older slice already owns group 0. The next slice's first A word
+  # allocates group 1; a W4 response alone must not count as an L edge.
+  chain = _chain(1, 1, 3)
+  _parent(chain, "seed", 8).vmert = 22
+  parent = _parent(chain, "mac", 15)
+  tag = parent.tag
+  assert tag is not None
+  pipe = _Instance(chains={1: chain})
+  pipe.rs.extend((tag, i) for i in range(parent.children))
+  old = Slice({"slice_index": 0, "operand_group": 0}, chain)
+  younger = Slice(
+    {
+      "chain": 1,
+      "incarnation": 1,
+      "logical_slot": 1,
+      "slice_index": 1,
+      "operand_group": 1,
+      "group_generation": 1,
+      "k_begin": 2,
+      "k_end": 4,
+    },
+    chain,
+  )
+  lines = tuple(
+    Load(j // 2, j % 2, 8 + 4 * j, 9 + j, j // 2, 10 + j, 32, ((j + 1) * 0x10001,) * 8, written=25)
+    for j in range(4)
+  )
+  load = Load(0, 0, 8, 16, 0, 30, 32, tuple(range(8)))
+  plan = Plan(fills={30: (younger, load)})
+  ram = _OperandRAM(live=[old, None], generation=[1, 0])
+  fragment = {
+    "schema": "cn_cu_fragment/v1",
+    "incarnation": 1,
+    "slice_index": 1,
+    "logical_slot": 1,
+    "rows": 2,
+    "group_generation": 0,
+    "group_live": 0,
+  }
+  key = {
+    "ctx_slot": 1,
+    "ctx_generation": 7,
+    "phase_generation": 5,
+    "block": 1,
+    "operand_group": 1,
+    "move_key": 0,
+    "op_seq": 16,
+    "side": 0,
+    "row": 0,
+  }
+  fill = dict(key, stage="fill", data=list(load.words), half_release=0, fragment=fragment)
+  word: dict = dict(key, word=0, valid_bytes=4, data=0, fragment=fragment.copy())
+  if damaged_field:
+    word["fragment"][damaged_field] ^= 1
+  pe = {
+    "stage": "bf16_pe_accept",
+    "tag": tag,
+    "pe_block": 0,
+    "strip": 0,
+    "mt_index": 0,
+    "valid_lanes": 32,
+    "mask": (1 << 64) - 1,
+    "a": [0x00020001] * 2,
+    "b": [0x00040003] * 8,
+  }
+  hits: dict = {chain.entry["move_key"]: {}}
+  for index, edge in enumerate((30, 31)):
+    row = {
+      "edge": edge,
+      "instance": 2,
+      "logical_slot": 1,
+      "phase_generation": 5,
+      "operand": [fill] if not index else [],
+      "l_fire": index,
+      "L": [word] if index else [],
+      "compute": [pe] if (edge == 30) == pe_on_fill else [],
+    }
+    ram.sample(row, index * 3 + 2, pipe, plan, {tag: parent}, {tag: (old, 0, lines)}, hits)
+  return hits[chain.entry["move_key"]]
+
+
+def test_preload_requires_an_actual_next_slice_write_on_the_pe_edge() -> None:
+  assert not _crossing(pe_on_fill=True)
+  hit = _crossing()
+  assert hit == {
+    31: {"edge": 31, "row_index": 5, "line": 7, "L": 0, "compute": 0, "load_slice": 1, "mac_slice": 0}
+  }
+
+
+@pytest.mark.parametrize(
+  "field", ["slice_index", "logical_slot", "incarnation", "rows", "group_generation", "group_live"]
+)
+def test_first_word_cannot_borrow_a_slice_or_claim_post_edge_state(field: str) -> None:
+  with pytest.raises(CaptureError, match="FAIL"):
+    _crossing(damaged_field=field)
+
+
+@pytest.mark.parametrize("loss", ["empty", "no_l", "one_slice", "no_hit", "same_slice", "peer_line"])
+def test_each_target_chain_needs_its_own_real_crossing(loss: str) -> None:
+  first: dict = {
+    "l_fires": 1, "slices": [{}, {}], "indexes": list(_crossing().values()), "common_edges": [31]
+  }
+  other = deepcopy(first)
+  if loss == "no_l":
+    other["l_fires"] = 0
+  elif loss == "one_slice":
+    other["slices"].pop()
+  elif loss == "no_hit":
+    other.update(indexes=[], common_edges=[])
+  elif loss == "same_slice":
+    other["indexes"][0]["load_slice"] = 0
+  elif loss == "peer_line":
+    other["indexes"][0]["line"] += 1
+  report = {"schema": "cn_cu_slices/v1", "run": "test", "chains": [] if loss == "empty" else [first, other]}
+  with pytest.raises(CaptureError) as caught:
+    require_slice_overlap(report)
+  assert caught.value.verdict == ("INCOMPLETE" if loss == "empty" else "FAIL")
 
 
 class _Controls:
@@ -49,9 +189,7 @@ class _Controls:
     p = self.p if instance is None else instance
     return next(i for i in range(lo, lo + n) if self.rows[i]["instance"] == p)
 
-  def reject(
-    self, name: str, changes: dict[int, dict], reason: str, *, inject: dict | None = None
-  ) -> None:
+  def reject(self, name: str, changes: dict[int, dict], reason: str, *, inject: dict | None = None) -> None:
     for i, row in changes.items():
       self.attempt[i] = row
     try:
@@ -242,9 +380,7 @@ class _Controls:
     i, tile = self.index(parent["vmert"]), self.index(parent["vmert"], 0)
     delta = {"tag": parent["tag"], "pe_block": 0, "bits": chain["flags"]}
     changed = deepcopy(self.rows[i])
-    changed["pipeline"].extend(
-      [delta | {"stage": "fpexp", "ctx_slot": 0}, delta | {"stage": "flags"}]
-    )
+    changed["pipeline"].extend([delta | {"stage": "fpexp", "ctx_slot": 0}, delta | {"stage": "flags"}])
     changes = {i: changed}
     if tile != i:
       changes[tile] = self.rows[tile].copy()

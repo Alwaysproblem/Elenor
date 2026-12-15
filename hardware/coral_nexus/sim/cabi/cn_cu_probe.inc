@@ -264,11 +264,23 @@ void cu_operands(std::ostream& out, Root* root, size_t p) {
   auto producer = [&](uint32_t txn, unsigned side, unsigned row, uint32_t seq) {
     out << ",\"move_key\":" << txn << ",\"side\":" << side << ",\"row\":" << row << ",\"op_seq\":" << seq;
   };
+#ifdef CN_CU_R5_EXEC
+  // P1 state of this event's physical group, before allocation or release.
+  auto fragment = [&](size_t g, uint64_t incarnation, uint32_t slice, unsigned slot, unsigned rows) {
+    out << ",\"fragment\":{\"schema\":\"cn_cu_fragment/v1\",\"incarnation\":" << incarnation
+        << ",\"slice_index\":" << slice << ",\"logical_slot\":" << slot << ",\"rows\":" << rows
+        << ",\"group_generation\":" << TAP(group_generation)[p][g]
+        << ",\"group_live\":" << +TAP(group_live)[p][g] << '}';
+  };
+#endif
   out << ",\"l_fire\":" << ((TAP(write_fire) >> p) & 1U) << ",\"L\":[";
   if (TAP(l_fire) & bit) {
     out << '{';
     key(TAP(l_ctx)[p], TAP(l_gen)[p], TAP(l_phase)[p], TAP(l_block)[p], TAP(l_group)[p]);
     producer(TAP(l_txn)[p], TAP(l_side)[p], TAP(l_row)[p], TAP(l_seq)[p]);
+#ifdef CN_CU_R5_EXEC
+    fragment(TAP(l_group)[p], TAP(l_incarnation)[p], TAP(l_slice)[p], TAP(l_slot)[p], TAP(l_rows)[p]);
+#endif
     out << ",\"word\":" << +TAP(l_word)[p] << ",\"data\":" << TAP(l_data)[p]
         << ",\"valid_bytes\":" << TAP(l_bytes)[p] << '}';
   }
@@ -282,6 +294,9 @@ void cu_operands(std::ostream& out, Root* root, size_t p) {
     start("fill");
     key(TAP(fill_ctx)[p], TAP(fill_gen)[p], TAP(fill_phase)[p], TAP(fill_block)[p], TAP(fill_group)[p]);
     producer(TAP(fill_txn)[p], TAP(fill_side)[p], TAP(fill_row)[p], TAP(fill_seq)[p]);
+#ifdef CN_CU_R5_EXEC
+    fragment(TAP(fill_group)[p], TAP(fill_incarnation)[p], TAP(fill_slice)[p], TAP(fill_slot)[p], TAP(fill_rows)[p]);
+#endif
     out << ",\"half_release\":" << +TAP(half_release) << ",\"data\":";
     cu_words(out, TAP(fill_data)[p]);
     out << '}';
@@ -289,6 +304,9 @@ void cu_operands(std::ostream& out, Root* root, size_t p) {
   auto mac = [&](const char* stage) {
     start(stage);
     key(TAP(mac_ctx)[p], TAP(mac_gen)[p], TAP(mac_phase)[p], TAP(mac_block)[p], TAP(mac_group)[p]);
+#ifdef CN_CU_R5_EXEC
+    fragment(TAP(mac_group)[p], TAP(mac_incarnation)[p], TAP(mac_slice)[p], TAP(mac_slot)[p], TAP(mac_rows)[p]);
+#endif
     out << ",\"tag\":" << TAP(mac_tag)[p] << ",\"move_key\":" << TAP(mac_txn)[p]
         << ",\"step\":" << +TAP(mac_step)[p];
   };
@@ -316,6 +334,9 @@ void cu_operands(std::ostream& out, Root* root, size_t p) {
     if (!(TAP(operand_release)[p] & (1U << g))) continue;
     start("release");
     key(TAP(group_ctx)[p][g], TAP(group_gen)[p][g], TAP(group_phase)[p][g], TAP(group_block)[p][g], g);
+#ifdef CN_CU_R5_EXEC
+    fragment(g, TAP(group_incarnation)[p][g], TAP(group_slice)[p][g], TAP(group_slot)[p][g], TAP(group_rows)[p][g]);
+#endif
     out << ",\"tag\":" << TAP(group_tag)[p][g];
     sources(g);
     out << '}';

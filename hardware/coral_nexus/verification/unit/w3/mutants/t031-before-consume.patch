@@ -1,0 +1,9 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -379,5 +379,5 @@
+                    (!fill_owner_ok || !fill_struct_ok || fill_replay ||
+                     g_meta_bad || g_dup_row || stage_dup_row || stage_meta_bad));
+   assign fill_ready_o = fill_sel && !fill_bad && !stage_valid_q && fill_owner_ok &&
+-                        (&owner_ok) && (g_live ? g_same_slice : !peer_inc_busy);
++                        (&owner_ok) && (g_live ? g_same_slice || !last_pending_q[fill_group_i] : !peer_inc_busy);
+   wire fill_fire = fill_sel && fill_ready_o;

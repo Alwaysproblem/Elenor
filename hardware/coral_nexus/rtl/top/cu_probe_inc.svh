@@ -462,6 +462,24 @@ wire [63:0] cncu_mac_tag [CU_PROBE_N] /*verilator public_flat*/;
 wire [31:0] cncu_mac_txn [CU_PROBE_N] /*verilator public_flat*/;
 `ifdef CN_CU_R5_EXEC
 wire [4:0] cncu_mac_step [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_fill_incarnation [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_fill_slice [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_fill_slot [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_fill_rows [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_l_incarnation [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_l_slice [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_l_slot [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_l_rows [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_mac_incarnation [CU_PROBE_N] /*verilator public_flat*/;
+wire [31:0] cncu_mac_slice [CU_PROBE_N] /*verilator public_flat*/;
+wire cncu_mac_slot [CU_PROBE_N] /*verilator public_flat*/;
+wire [5:0] cncu_mac_rows [CU_PROBE_N] /*verilator public_flat*/;
+wire [63:0] cncu_group_incarnation [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [31:0] cncu_group_slice [CU_PROBE_N][2] /*verilator public_flat*/;
+wire cncu_group_slot [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [5:0] cncu_group_rows [CU_PROBE_N][2] /*verilator public_flat*/;
+wire [31:0] cncu_group_generation [CU_PROBE_N][2] /*verilator public_flat*/;
+wire cncu_group_live [CU_PROBE_N][2] /*verilator public_flat*/;
 `else
 wire [3:0] cncu_mac_step [CU_PROBE_N] /*verilator public_flat*/;
 `endif
@@ -551,6 +569,19 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
   assign cncu_l_fire[p] = `CU_OP.l_fire;
 `ifdef CN_CU_R5_EXEC
   assign cncu_l_bytes[p] = 32'(`CU_OP.l_bytes);
+  // A new fill can coincide with the last word of a different staged row.
+  assign cncu_fill_incarnation[p] = `CU_OP.supply_i.fill.fragment.incarnation;
+  assign cncu_fill_slice[p] = `CU_OP.supply_i.fill.fragment.slice_index;
+  assign cncu_fill_slot[p] = `CU_OP.supply_i.fill.fragment.slot;
+  assign cncu_fill_rows[p] = `CU_OP.supply_i.fill.fragment.rows;
+  assign cncu_l_incarnation[p] = `CU_OP.l_frag_q.incarnation;
+  assign cncu_l_slice[p] = `CU_OP.l_frag_q.slice_index;
+  assign cncu_l_slot[p] = `CU_OP.l_frag_q.slot;
+  assign cncu_l_rows[p] = `CU_OP.l_frag_q.rows;
+  assign cncu_mac_incarnation[p] = `CU_OP.rs_rec.fragment.incarnation;
+  assign cncu_mac_slice[p] = `CU_OP.rs_rec.fragment.slice_index;
+  assign cncu_mac_slot[p] = `CU_OP.rs_rec.fragment.slot;
+  assign cncu_mac_rows[p] = `CU_OP.rs_rec.fragment.rows;
 `else
   assign cncu_l_bytes[p] = $bits(`CU_OP.l_data)/`BYTE_WIDTH;
 `endif
@@ -588,6 +619,15 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
     assign cncu_group_a_txn[p][g] = `CU_OP.txn_q[g][0];
     assign cncu_group_b_txn[p][g] = `CU_OP.txn_q[g][1];
     assign cncu_group_tag[p][g] = `CU_OP.last_tag_q[g];
+`ifdef CN_CU_R5_EXEC
+    assign cncu_group_incarnation[p][g] = `CU_OP.incarnation_q[g];
+    assign cncu_group_slice[p][g] = `CU_OP.slice_q[g];
+    assign cncu_group_slot[p][g] = `CU_OP.slot_q[g];
+    assign cncu_group_rows[p][g] = `CU_OP.rows_limit_q[g];
+    // Physical reuse counter, distinct from the retained owner's gen_q.
+    assign cncu_group_generation[p][g] = `CU_OP.group_gen_q[g];
+    assign cncu_group_live[p][g] = `CU_OP.live_q[g];
+`endif
   end
   `undef CU_OP
   assign cncu_push[p] = `CU_ZVT.rs_push & `CU_ZVT.rs_ready;

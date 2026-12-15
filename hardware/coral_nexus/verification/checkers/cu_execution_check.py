@@ -25,7 +25,8 @@ from pipeline_validator.cosim.native_services import L2_SCOPE_EPOCH
 from pipeline_validator.package.cu_policy_contract import R5_SCHEMA
 
 if TYPE_CHECKING:
-  from pipeline_validator.cosim.cu_execution import CuProgram
+  from pipeline_validator.cosim.abi import NativeRetirement
+  from pipeline_validator.cosim.cu_launch import InputLaunch
 
 
 def _missing(reason: str) -> NoReturn:
@@ -589,11 +590,18 @@ def _pe_masks(rows: list[dict], progress: dict, policy: dict, owners: dict[int, 
 
 
 def check_r5_delivery(
-  rows: list[dict], window: dict, program: CuProgram, external: list[dict], progress: dict, passive: Path
-) -> list[dict]:
+  rows: list[dict],
+  window: dict,
+  launch: InputLaunch,
+  external: list[dict],
+  retired: list[tuple[int, NativeRetirement]],
+  passive: Path,
+) -> tuple[list[dict], dict | None]:
   """After read_pair: reconcile proved value intervals with real P1 and Group delivery."""
   from hardware.coral_nexus.verification.checkers.cu_multi_check import _window
+  from hardware.coral_nexus.verification.checkers.cu_pipeline_check import check_r5_slices
 
+  program, progress = launch.program, launch.progress
   instances = program.target["capabilities"]["physical_instance_count"]
   multi = instances > 1
   kernel = program.image.view["binding_manifest"]["kernels"][0]
@@ -615,15 +623,18 @@ def check_r5_delivery(
   # This authenticates the live owner, credit and every leg through local response,
   # remote ACK, move terminal and durable publication, including the segment generations.
   facts = _check_services(common, tasks, work=demands, outcome="done", multi=multi)
-  if any(chain["family"] == "c048_tm12" for chain in policy["chains"]):
+  preload = multi and bool(progress.get("operand_slices"))
+  short = any(chain["family"] == "c048_tm12" for chain in policy["chains"])
+  if preload or short:
     owners = {t["owner"]["ctx_slot"]: t["owner"]["ctx_generation"] for t in tasks}
+    _pe_masks(rows, progress, policy, owners, multi)
+  if short:
     _, writes = read_r5_entry(
       passive.parent / "probe/r5_entry.jsonl",
       instances=instances,
       last_edge=window["status"]["0"]["posedge_count"],
     )
     _store_masks(writes, progress["vector_stores"], facts["frame_bases"], owners, program.setup.text_base)
-    _pe_masks(rows, progress, policy, owners, multi)
   releases = _r5_waits(common, facts["actions"], policy) if multi else {}
   result = []
   for task in tasks:
@@ -712,4 +723,7 @@ def check_r5_delivery(
         "wait_release": releases.get(move["move_key"]),
         "output_ready": ready,
       })
-  return result
+  slices = None
+  if preload:
+    slices = check_r5_slices(rows, common, facts, program, progress, launch.inputs, retired)
+  return result, slices

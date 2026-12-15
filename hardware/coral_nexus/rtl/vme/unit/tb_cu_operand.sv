@@ -242,6 +242,9 @@ module tb_cu_operand;
         if (expect_alias_stall) begin
           ck(stall, "release: alias fill accepted before prior slice released");
           alias_stalls++;
+          if (trace_on)
+            $display("T031_ALIAS %0d %0d %0d %0d", cycle, fill.fragment.block_id,
+                     fill.fragment.incarnation, fill.fragment.slice_index);
         end else if (stall) begin
           staging_stalls++;
         end
@@ -1014,6 +1017,12 @@ module tb_cu_operand;
       settle_mac(0, ROUTE0, 1'b1, t0, s0, 32'h9100_0002, 0, 1'b1);
       settle_mac(1, ROUTE0, 1'b1, t1, s0, 32'h9100_0002, 2, 1'b1);
 
+      // Offer slice 2 on the same group before either MAC has consumed slice 0.
+      // Neither an idle write port nor an empty set of returns grants reuse.
+      expect_alias_stall = 1'b1;
+      read_row(1'b1, 2, 1'b0, 8, 4, 32'h8100_0001, ROUTE0, 32'h300, 32, 32'(8 * 32), s2, 1'b0, 1'b0, 1'b1);
+      tick();
+
       // Consume BOTH TK2 steps of Slice 0 (t0 then t1). Neither has returned VMERT yet!
       ea = {make_row(generation[1], 1'b1, 4, 1'b0, 1, 32), make_row(generation[1], 1'b1, 4, 1'b0, 0, 32)};
       eb = {make_row(generation[1], 1'b1, 5, 1'b1, 1, 32), make_row(generation[1], 1'b1, 5, 1'b1, 0, 32)};
@@ -1022,9 +1031,6 @@ module tb_cu_operand;
       eb = {make_row(generation[1], 1'b1, 5, 1'b1, 3, 32), make_row(generation[1], 1'b1, 5, 1'b1, 2, 32)};
       consume_and_check(0, t1, 3'd2, 32'h9100_0002, ea, eb, 2, 1, 0, 2, 1'b1);
 
-      // Hold Slice 2 (group 0) A row 8 at ingress: must stall while Slice 0 holds group 0!
-      expect_alias_stall = 1'b1;
-      read_row(1'b1, 2, 1'b0, 8, 4, 32'h8100_0001, ROUTE0, 32'h300, 32, 32'(8 * 32), s2, 1'b0, 1'b0, 1'b1);
       tick();
 
       // 1) Nonmatching VMERT (unrelated seed tag): must NOT release.

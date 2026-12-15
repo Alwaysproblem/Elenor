@@ -841,7 +841,6 @@ def regrade_inputs(
     check_admissions(program, pins, window, services, multi=multi, require_overlap=False)
     owners = {(a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]}
     check_task_events(services["task_events"], owners)
-    delivery = check_r5_delivery(rows, window, program, services["requests"], launch.progress, passive)
     stats, errors = check_retirements(retired, owners, program.image.text, program.setup.text_base)
     if (
       errors
@@ -850,6 +849,7 @@ def regrade_inputs(
       or len(retired) != window["status"]["0"]["retire_records"]
     ):
       fail("retirements differ from admitted program or completion counts")
+    delivery, slices = check_r5_delivery(rows, window, launch, services["requests"], retired, passive)
     _check_retired_path(launch, retired, delivery, pins)
     sizes = {name: b.size_bytes for views in writable.values() for name, b in views.items()}
     if sizes.keys() != window["outputs"].keys() or any(
@@ -869,6 +869,7 @@ def regrade_inputs(
     "numerics": grade,
     "performance": "NOT_EVALUATED",
     "deliveries": delivery,
+    **({"slices": slices} if slices is not None else {}),
     "outputs": window["outputs"],
     "flags": window["flags"],
     "retirements": len(retired),
