@@ -173,6 +173,46 @@ def validate_frame_envelope(env: dict, path: str) -> None:
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", path)
 
 
+def frame_epochs(env: dict, views: list[dict]) -> list[dict]:
+  """Resolve v3 views against disjoint compiled regions, without changing the layout."""
+  inputs = []
+  for view in views:
+    start = view["offset"]
+    end = start + view["byte_length"]
+    for region in env["regions"]:
+      if region["offset"] <= start and end <= region["offset"] + region["size_bytes"]:
+        if region["kind"] == "input":
+          inputs.append(view)
+        break
+    else:
+      raise PackageError("CU_VIEW_RANGE", "$.setup_policy.views", "not inside one compiled region")
+
+  # The first writable permission admits inbound MOVE, not ordinary stores.
+  # A later writable window over those bytes denotes a separate scratch use.
+  # Read-only aliases may share input, but none may straddle the conversion.
+  epochs = []
+  for view in inputs:
+    begin = view["pc_begin"]
+    if not view["writable"] or not begin:
+      continue
+    start = view["offset"]
+    end = start + view["byte_length"]
+    aliases = [
+      other
+      for other in inputs
+      if other is not view and start < other["offset"] + other["byte_length"] and other["offset"] < end
+    ]
+    if not any(v["writable"] and v["pc_begin"] < begin for v in aliases):
+      continue
+    if any(
+      v["pc_begin"] < begin < v["pc_end"] or (v["writable"] and v["pc_begin"] >= begin)
+      for v in aliases
+    ):
+      raise PackageError("CU_FRAME_REUSE", "$.setup_policy.views", "ambiguous input/scratch lifetimes")
+    epochs.append(view)
+  return sorted(epochs, key=lambda v: (v["pc_begin"], v["offset"]))
+
+
 def derive_cu_frame(role: ExecTileRoleBinding) -> dict:
   layout = role.tile_program.layout
   if layout is None:
@@ -230,14 +270,7 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
   if canonical(env) != canonical(entry["frame_envelope"]) or env["reserved_bytes"] != p.get("frame_bytes"):
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope", "not the compiled Frame")
   if p.get("schema") == R5_SCHEMA:
-    # An authorized view must not enlarge a compiled region across alignment
-    # gaps, into another binding, or into a later reservation.
-    for view in p["views"]:
-      offset, length = view["offset"], view["byte_length"]
-      if not any(
-        r["offset"] <= offset and offset + length <= r["offset"] + r["size_bytes"] for r in env["regions"]
-      ):
-        raise PackageError("CU_VIEW_RANGE", "$.setup_policy.views", "not inside one compiled region")
+    frame_epochs(env, p["views"])
   scratch = [
     {"name": r["name"], "bytes": r["size_bytes"]} for r in env["regions"] if r["kind"] == "scratch"
   ]

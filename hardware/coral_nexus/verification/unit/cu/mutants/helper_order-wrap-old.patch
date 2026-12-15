@@ -1,0 +1,11 @@
+--- a/top/helper_mfe_order.sv
++++ b/top/helper_mfe_order.sv
+@@ -9,7 +9,7 @@
+   assign req_end = {1'b0,start_i} + {1'b0,length_i};
+   assign old_end = {1'b0,old_start_i} + {1'b0,old_length_i};
+   assign req_legal = length_i != 32'd0 && req_end <= 33'h1_0000_0000;
+-  assign old_legal = old_length_i != 32'd0 && old_end <= 33'h1_0000_0000;
++  assign old_legal = old_length_i != 32'd0 && 1'b1;
+   assign apart = req_legal && old_legal &&
+                  (req_end <= {1'b0,old_start_i} || old_end <= {1'b0,start_i});
+   assign disjoint = named_i && (!same_i || (known_i && apart));

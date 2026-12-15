@@ -83,6 +83,14 @@ module cu_move_ledger import c033_event_pkg::*; #(
       if(state[i]!=EMPTY) occupied_o[i/EVENTS]=1;
       // STORED is still occupied until its consumer releases the terminal.
       if(state[i]!=EMPTY) claims++;
+`ifdef CN_CU_R5_EXEC
+      // Never mix grants across a W1 handoff, even on another event or
+      // the opposite MOVE direction. Cancellation still owes a physical
+      // terminal, then W6 storage and any outstanding consumer release.
+      if(state[i]!=EMPTY && i/EVENTS==sr/EVENTS &&
+         (cancelled[i] || owner[i]!=live_owner_i[i/EVENTS] ||
+          epoch[i]!=program_epoch_i || fg[i]!=frame_gen_i)) dir_busy=1;
+`endif
       if(state[i]==FLIGHT) begin
         if(range_live_o[i] && submit_move_i && owner[i].ctx.ctx_slot==submit_owner_i.ctx.ctx_slot && inbound[i]==inbound_i) dir_busy=1;
         if(tag[i]==terminal_txn_i) tr=i;
@@ -98,6 +106,12 @@ module cu_move_ledger import c033_event_pkg::*; #(
     // Do not lend the Task terminal reserved for each Context to an action.
     if(claims>=2*INSTANCES+3*CONTEXTS ||
        (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;
+`ifdef CN_CU_R5_EXEC
+    if(rst_n && submit_valid_i && submit_owner_i!=live_owner_i[sr/EVENTS]) begin
+      submit_fault_o=1;
+      reserve_request=0;
+    end
+`endif
     reserve_request_o=reserve_request;
     txn_o=next_tag;
     alloc_key_o='{ctx:submit_owner_i.ctx,local_event_id:64'(submit_event_i),
@@ -114,6 +128,12 @@ module cu_move_ledger import c033_event_pkg::*; #(
     wait_fault_o=rst_n && wait_valid_i && (wait_owner_i.ctx.ctx_slot>=64'(CONTEXTS) ||
           32'(wait_event_i)>=EVENTS || state[wr]==EMPTY || owner[wr]!=wait_owner_i || cancelled[wr] ||
           cancel_hit(wr) || wait_ref[wr]);
+`ifdef CN_CU_R5_EXEC
+    // The sole issue head supplies the selected Context's W1 metadata
+    // for WAIT as well as SUBMIT. Old-key cancel/release remains separate.
+    if(rst_n && wait_valid_i && (wait_owner_i!=live_owner_i[wr/EVENTS] ||
+        fg[wr]!=frame_gen_i || epoch[wr]!=program_epoch_i)) wait_fault_o=1;
+`endif
     wait_can_issue_o=rst_n && wait_valid_i && !wait_fault_o;
     wait_key_o=key[wr];
   end

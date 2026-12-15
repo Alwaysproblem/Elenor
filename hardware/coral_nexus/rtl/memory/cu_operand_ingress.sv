@@ -145,6 +145,14 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
   input source_t sources_i[2][10],
   input logic [1:0][9:0][63:0] incarnation_i,
   input logic [31:0] frame_base_i,
+  input logic [1:0] frame_valid_i,
+  input logic [1:0][63:0] frame_gen_i, frame_size_i,
+  // [Context][0] scalar: address of byte 0, low 1/2/4 enables (may cross
+  // a line). [Context][1] vector: aligned bus line, exact DBus enables.
+  input logic [1:0][1:0] store_valid_i,
+  input logic [1:0][1:0][15:0] store_gen_i,
+  input logic [1:0][1:0][31:0] store_addr_i, store_mask_i,
+  output logic [1:0][1:0] store_hold_o,
   input logic [1:0][63:0] text_base_i,
   input logic offer_i, accepted_i, ctx_i,
   input logic [31:0] move_txn_i, base_i, length_i, move_pc_i,
@@ -203,6 +211,7 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
   // Single globally outstanding vector bridge read (B_LAUNCH -> B_WAIT).
   typedef struct packed {
     logic [1:0] kind;
+    logic draining;
     logic ctx;
     logic [15:0] gen;
     logic [63:0] phase;
@@ -215,7 +224,7 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
     logic [5:0] slice_rows;
     logic [4:0] row_index;
     logic [5:0] bytes;
-    logic [4:0] lo_off;
+    logic [31:0] row_addr;
     logic [5:0] n0;
     logic [5:0] n1;
     logic is_split;
@@ -296,8 +305,38 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
   inflight_t inflight;
   partial_t partial[2];
 
+  // W1 pins one disjoint placement per Context. All locks in a Context
+  // share this entry receipt: neither a changed live generation alone nor
+  // a repeated entry for the canceled owner authorizes the old bytes.
+  logic [1:0][15:0] entry_gen;
+  logic [1:0][63:0] entry_arena;
+  logic [1:0][32:0] frame_end;
+  logic [1:0] armed, current, read_pending, draining;
   wire [1:0] ctx_active = {2{rst_n}} & live_i & ~(entry_i | cancel_i);
-  wire [1:0] current = ctx_active & stream_i;
+  for (genvar c=0;c<2;c++) begin : g_placement
+    wire fresh = frame_gen_i[c]!=0 && frame_gen_i[c][63:32]==0 &&
+        (entry_arena[c]==0 || (generation_i[c]!=entry_gen[c] && frame_gen_i[c]!=entry_arena[c]));
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        armed[c]<=0;
+        entry_gen[c]<='0;
+        entry_arena[c]<='0;
+      end else if (cancel_i[c]) armed[c]<=0;
+      else if (entry_i[c]) begin
+        armed[c]<=fresh;
+        if (fresh) begin
+          entry_gen[c]<=generation_i[c];
+          entry_arena[c]<=frame_gen_i[c];
+        end
+      end
+    end
+    assign frame_end[c]={1'b0,frame_base_i}+{1'b0,frame_size_i[c][31:0]};
+    assign current[c]=ctx_active[c] && stream_i[c] && armed[c] && frame_valid_i[c] &&
+        entry_gen[c]==generation_i[c] && entry_arena[c]==frame_gen_i[c] &&
+        frame_size_i[c][63:32]==0 && frame_size_i[c]!=0 && frame_end[c]<=33'h1_0000_0000;
+    assign read_pending[c]=inflight.kind==KIND_PRELOAD && inflight.ctx==1'(c);
+    assign draining[c]=read_pending[c] && (inflight.draining || !current[c]);
+  end
 
   // Context liveness & busy reporting (contexts are strictly independent).
   logic [1:0][MAX_MOVES-1:0] move_live;
@@ -306,17 +345,65 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
       assign move_live[c][m] = current[c] && moves[c][m].valid && (moves[c][m].gen == generation_i[c]);
     end
     assign busy_o[c] = (|move_live[c]) ||
-                       (current[c] && inflight.kind == KIND_PRELOAD && inflight.ctx == 1'(c)) ||
+                       read_pending[c] ||
                        (current[c] && partial[c].valid && partial[c].gen == generation_i[c]);
   end
 
   // Match covered rows independently per consumer. No event edge chooses a reader.
   wire [32:0] offer_start = {1'b0, base_i};
   wire [32:0] offer_end = {1'b0, base_i} + {1'b0, length_i};
-  wire move_range_ok = length_i != 0 && offer_end <= 33'h1_0000_0000;
+  wire move_range_ok = length_i != 0 && base_i >= frame_base_i && offer_end <= frame_end[ctx_i];
+
+  // Project a half-open interval onto the offered byte lanes. Keep the
+  // carry even for an unaligned scalar straddling the top of address space.
+  function automatic logic [31:0] lanes_in(
+    input logic [31:0] addr, input logic [32:0] lo, hi
+  );
+    logic [32:0] first, limit;
+    first={1'b0,addr};
+    limit=first+33'd32;
+    if (limit<=lo || first>=hi) return '0;
+    return (first>=lo ? '1 : 32'hffff_ffff << 5'(lo-first)) &
+           (limit<=hi ? '1 : 32'hffff_ffff >> 5'(limit-hi));
+  endfunction
+
+  // A MOVE owns its source interval through every consumer, including
+  // both beats of split rows and a final response held by W3. Only the
+  // registered lock participates here: no fill-ready -> store-ready path.
+  // Cancellation revokes future consumers, not the read already accepted
+  // by W4. Retain its logical row, including both sides of a split read.
+  wire [32:0] drain_start={1'b0,inflight.row_addr};
+  wire [32:0] drain_end=drain_start+33'(inflight.bytes);
+  logic [1:0][1:0] store_fault, store_before_move;
+  for (genvar c=0;c<2;c++) begin : g_store_ctx
+    for (genvar p=0;p<2;p++) begin : g_port
+      wire [31:0] addr=store_addr_i[c][p];
+      wire [31:0] mask=store_mask_i[c][p];
+      wire shape_ok=p==0 ? (mask inside {32'd1,32'd3,32'd15}) : (addr[4:0]==0 && mask!=0);
+      wire known=shape_ok && store_gen_i[c][p]==generation_i[c] &&
+          (mask & ~lanes_in(addr,{1'b0,frame_base_i},frame_end[c]))==0;
+      logic [MAX_MOVES-1:0] hits;
+      for (genvar m=0;m<MAX_MOVES;m++) begin : g_intersect
+        assign hits[m]=move_live[c][m] &&
+            |(mask & lanes_in(addr,{1'b0,moves[c][m].base},moves[c][m].end_addr));
+      end
+      wire offered=store_valid_i[c][p] && live_i[c] && stream_i[c];
+      assign store_fault[c][p]=offered && current[c] && !draining[c] && !known;
+      // N1 can still present queued scalar stores after live/stream drop.
+      // Only a known disjoint store of that same old placement may pass.
+      wire drain_hold=draining[c] && store_valid_i[c][p] &&
+          (!known || store_gen_i[c][p]!=inflight.gen || frame_gen_i[c]!=entry_arena[c] ||
+           frame_size_i[c][63:32]!=0 || frame_end[c]>33'h1_0000_0000 ||
+           |(mask & lanes_in(addr,drain_start,drain_end)));
+      assign store_hold_o[c][p]=drain_hold || (offered && (!current[c] || draining[c] || !known || |hits));
+      // Give an older store priority over a simultaneous new MOVE. Do
+      // not feed the MOVE handshake back into the core request channel.
+      assign store_before_move[c][p]=offered && (!known || |(mask & lanes_in(addr,offer_start,offer_end)));
+    end
+  end
   logic offer_conflict;
   always_comb begin
-    offer_conflict = move_live[ctx_i][event_i];
+    offer_conflict = move_live[ctx_i][event_i] || draining[ctx_i] || |store_before_move[ctx_i];
     for (int m=0;m<MAX_MOVES;m++)
       if (move_live[ctx_i][m] && offer_start < moves[ctx_i][m].end_addr &&
           {1'b0,moves[ctx_i][m].base} < offer_end) offer_conflict = 1'b1;
@@ -336,8 +423,10 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
       start={1'b0,frame_base_i}+{1'b0,sd.base};
       lo='0;
       hi='0;
-      if (offer_i && sc.valid && move_range_ok &&
-          (!sd.writable || (move_pc_i>=sd.view_begin && move_pc_i<sd.view_end))) begin
+      // A read-only view can be prefetched via a separate writable view
+      // before it opens. A later scratch MOVE must not revive a closed site.
+      if (offer_i && sc.valid && move_range_ok && move_pc_i<sd.view_end &&
+          (!sd.writable || move_pc_i>=sd.view_begin)) begin
         lo=boundary(offer_start,start,sd,sc.k);
         hi=boundary(offer_end,start,sd,sc.k);
       end
@@ -488,7 +577,7 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
     r.n0=r.is_line1 ? sd.bytes-req_beat_bytes : req_beat_bytes;
     r.n1=sd.bytes-r.n0;
     start=r.is_line1 ? req_end-33'(sd.bytes) : req_start;
-    r.lo_off=start[4:0];
+    r.row_addr=start[31:0];
     base={1'b0,frame_base_i}+{1'b0,sd.base};
     if (start<base || start<{1'b0,mv.base} || start+33'(sd.bytes)>mv.end_addr) return '0;
     delta=start-base;
@@ -586,11 +675,11 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
 
   wire rsp_partial_ok = !partial[rsp_c].valid || rsp_partial_match;
 
-  wire rsp_preload_active = rsp_valid_i && (inflight.kind == KIND_PRELOAD) && current[rsp_c];
+  wire rsp_identity = rsp_ctx_i==rsp_c && rsp_gen_i==inflight.gen &&
+                      rsp_seq_i==inflight.seq && rsp_sub_i==inflight.sub;
+  wire rsp_preload_active = rsp_valid_i && read_pending[rsp_c] && !draining[rsp_c];
   wire rsp_preload_auth = rsp_preload_active &&
-      (rsp_ctx_i == rsp_c) &&
-      (rsp_gen_i == inflight.gen) && (inflight.gen == generation_i[rsp_c]) &&
-      (rsp_seq_i == inflight.seq) && (rsp_sub_i == inflight.sub) &&
+      rsp_identity && (inflight.gen == generation_i[rsp_c]) &&
       rsp_match_i && ((rsp_mask_i & inflight.req_mask) == inflight.req_mask) &&
       (phase_i[rsp_c] == inflight.phase) && (inflight.phase != 64'd0) &&
       (phase_ordinal_i[rsp_c] != 6'h3f) &&
@@ -615,16 +704,16 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
   wire rsp_preload_fault = rsp_preload_active && !rsp_preload_auth;
   wire rsp_fault = rsp_preload_fault || rsp_bypass_mismatch || rsp_unexpected || rsp_fault_ctx_mismatch;
 
-  assign fault_o = move_fault || req_fault || rsp_fault;
+  assign fault_o = move_fault || req_fault || rsp_fault || |store_fault;
 
   // Extract and pack bytes for this beat into [255:0] with upper bytes zeroed.
   logic [255:0] beat_packed, assembled_data;
   always_comb begin : comb_pack_data
     logic [255:0] lo_shift, hi_shift;
-    lo_shift = (rsp_data_i >> {1'b0, inflight.lo_off, 3'b000}) & low_bytes_mask(inflight.n0);
+    lo_shift = (rsp_data_i >> {1'b0, inflight.row_addr[4:0], 3'b000}) & low_bytes_mask(inflight.n0);
     hi_shift = (rsp_data_i & low_bytes_mask(inflight.n1)) << {inflight.n0, 3'b000};
     if (!inflight.is_split) begin
-      beat_packed = (rsp_data_i >> {1'b0, inflight.lo_off, 3'b000}) & low_bytes_mask(inflight.bytes);
+      beat_packed = (rsp_data_i >> {1'b0, inflight.row_addr[4:0], 3'b000}) & low_bytes_mask(inflight.bytes);
       assembled_data = beat_packed;
     end else begin
       beat_packed = inflight.is_line1 ? hi_shift : lo_shift;
@@ -713,20 +802,14 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
     end else begin
       // Per-context invalidation, MOVE tracking, consumer progress & partial row.
       for (int c = 0; c < 2; c++) begin
-        if (!current[c]) begin
+        if (entry_i[c] || cancel_i[c]) begin
           partial[c] <= '0;
           for (int m = 0; m < MAX_MOVES; m++) moves[c][m] <= '0;
           for (int ch = 0; ch < MAX_CHAINS; ch++) begin
             cons[c][ch][0] <= '0;
             cons[c][ch][1] <= '0;
           end
-        end else begin
-          // Expire stale-generation MOVE locks if generation advanced without entry pulse.
-          for (int m = 0; m < MAX_MOVES; m++) begin
-            if (moves[c][m].valid && moves[c][m].gen != generation_i[c])
-              moves[c][m] <= '0;
-          end
-
+        end else if (current[c]) begin
           // Expire partial split-row buffer on phase/generation/incarnation invalidation.
           if (partial[c].valid &&
               (partial[c].gen != generation_i[c] ||
@@ -796,7 +879,7 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
               moves[c][rsp_mv].rem_rows <= moves[c][rsp_mv].rem_rows - 37'd1;
             end
             if (inflight.is_split) partial[c] <= '0;
-          end else if ((rsp_preload_fault && rsp_c == 1'(c) && partial[c].valid &&
+          end else if ((rsp_preload_fault && rsp_identity && rsp_c == 1'(c) && partial[c].valid &&
                         partial[c].seq == inflight.seq) ||
                        (req_fault && req_ctx_i == 1'(c) && partial[c].valid &&
                         (partial[c].seq == req_seq_i || req_is_preload))) begin
@@ -805,16 +888,16 @@ module cu_r5_operand_ingress import cu_r5_slice_pkg::*; (
         end
       end
 
-      // Global single-outstanding bridge request/response tracker.
-      if (rsp_valid_i && !stall_o) begin
-        // Response drained (fill_fire, buffered half, bypass, fault, or dead ctx).
+      // A revoked consumer no longer needs its partial row, but W4 still
+      // owes the accepted beat. An owner-exact ISOLATED terminal drains it
+      // too. A foreign echo retires neither a draining nor a live claim,
+      // including the second beat of a partially assembled row.
+      if (rsp_valid_i && !stall_o && (inflight.kind!=KIND_PRELOAD || rsp_identity)) begin
         if (inflight.kind != KIND_NONE &&
             !(inflight.kind == KIND_FAULT && rsp_ctx_i != inflight.ctx))
           inflight <= '0;
-      end else if (inflight.kind == KIND_PRELOAD && !current[inflight.ctx]) begin
-        // Context cancelled/entered while a preload read was in flight: convert
-        // to fault-drain so its late bank response drains with zero side effect.
-        inflight.kind <= KIND_FAULT;
+      end else if (draining[rsp_c]) begin
+        inflight.draining <= 1'b1;
       end
 
       if (req_fire_i && inflight.kind==KIND_NONE) inflight<=req_latched;

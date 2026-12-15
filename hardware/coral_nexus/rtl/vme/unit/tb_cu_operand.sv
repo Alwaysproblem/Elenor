@@ -31,6 +31,14 @@ module tb_cu_operand;
   bit [4:0]  move_event;
   bit [1:0][31:0] consumed;
   wire allow;
+  bit [1:0] placed = 2'b11;
+  bit [1:0][63:0] arena = {64'd7,64'd6};
+  bit [1:0][1:0] store_valid;
+  bit [1:0][1:0][15:0] store_gen;
+  bit [1:0][1:0][31:0] store_addr, store_mask;
+  wire [1:0][1:0] store_hold;
+  bit watch_last_reader;
+  bit [31:0] move_pc = 4;
 
   // Ingress DBus request / response interface
   bit req_fire, req_ctx;
@@ -71,8 +79,11 @@ module tb_cu_operand;
     .generation_i(generation), .phase_i(phase), .phase_ordinal_i(phase_ordinal),
     .mapping_i(mapping), .sources_i(sources), .incarnation_i(incarnation),
     .frame_base_i(frame_base), .text_base_i(text_base),
+    .frame_valid_i(placed), .frame_gen_i(arena), .frame_size_i({2{64'd8192}}),
+    .store_valid_i(store_valid), .store_gen_i(store_gen), .store_addr_i(store_addr),
+    .store_mask_i(store_mask), .store_hold_o(store_hold),
     .offer_i(offer), .accepted_i(accepted), .ctx_i(move_ctx),
-    .move_txn_i(move_txn), .base_i(move_base), .length_i(move_length), .move_pc_i(32'd4),
+    .move_txn_i(move_txn), .base_i(move_base), .length_i(move_length), .move_pc_i(move_pc),
     .event_i(move_event), .consumed_i(consumed), .allow_o(allow),
     .req_fire_i(req_fire), .req_ctx_i(req_ctx), .req_gen_i(req_gen),
     .req_addr_i(req_addr), .req_pc_i(req_pc), .req_mask_i(req_mask),
@@ -181,16 +192,16 @@ module tb_cu_operand;
     s.src[0].pc_begin = a_pc0;
     s.src[0].pc_end     = a_pc1;
     s.src[0].writable   = 1'b0;
-    s.src[0].view_begin = 32'd0;
-    s.src[0].view_end   = 32'd0;
+    s.src[0].view_begin = a_pc0;
+    s.src[0].view_end   = a_pc1;
     s.src[1].base       = b_base;
     s.src[1].stride     = b_stride;
     s.src[1].bytes      = b_bytes[5:0];
     s.src[1].pc_begin   = b_pc0;
     s.src[1].pc_end     = b_pc1;
     s.src[1].writable   = 1'b0;
-    s.src[1].view_begin = 32'd0;
-    s.src[1].view_end   = 32'd0;
+    s.src[1].view_begin = b_pc0;
+    s.src[1].view_end   = b_pc1;
     return s;
   endfunction
 
@@ -229,6 +240,10 @@ module tb_cu_operand;
         ck(expect_fault_any, "reader: unexpected ingress_fault");
       end
       ck(!fault0 && !fault2, "store: unexpected store fault_o");
+      if (watch_last_reader) begin
+        ck(store_hold[1] == 2'b11, "scratch: early store before last shared handoff");
+        if (expect_fill && !stall) $display("T033_FINAL %0d", cycle);
+      end
 
       // Expected fill handoff and backpressure checks.
       if (expect_fill) begin
@@ -407,6 +422,22 @@ module tb_cu_operand;
     offer = 1'b0;
   endtask
 
+  // Independent scalar and masked vector offers can refer to the same bytes.
+  // Neither offer is fed back as an accepted store into the input fixture.
+  task automatic offer_writes(input bit c, input logic [31:0] off, line_off, mask);
+    store_gen[c] = {2{generation[c]}};
+    store_addr[c][0] = frame_base + off;
+    store_addr[c][1] = frame_base + line_off;
+    store_mask[c][0] = 32'd3;
+    store_mask[c][1] = mask;
+    store_valid[c] = 2'b11;
+  endtask
+
+  task automatic probe_writes(input logic [1:0] expected, input string reason);
+    #1; ck(store_hold[1] == expected && !ingress_fault, reason);
+    tick(); store_valid = '0;
+  endtask
+
   task automatic drive_beat_req(
     input bit c, input logic [15:0] g, input logic [31:0] addr_v,
     input logic [31:0] pc_v, input logic [31:0] mask_v, input logic [31:0] seq_v,
@@ -516,8 +547,14 @@ module tb_cu_operand;
     rsp_valid = 1'b1; rsp_ctx = c; rsp_match = s_match; rsp_gen = s_gen;
     rsp_seq = my_seq; rsp_mask = s_mask; rsp_sub = 8'd0; rsp_data = {32{8'hEE}};
     tick();
-    rsp_valid = 1'b0; expect_fault_any = 1'b0;
     ck(saw_fault_in_op, msg);
+    if (s_gen != r_gen) begin
+      // A wrong echo cannot discharge the live request. Return the real
+      // transaction with a failed outcome before offering another read.
+      rsp_gen = r_gen; rsp_match = 0;
+      tick();
+    end
+    rsp_valid = 1'b0; expect_fault_any = 1'b0;
   endtask
 
   task automatic wait_store_idle_stage(input int inst_idx);
@@ -689,6 +726,35 @@ module tb_cu_operand;
     // Submit ctx 1 MOVEs WITHOUT marking consumed_i yet.
     submit_move(1'b1, 32'h7000_0010, 32'd0, 32'd120, 5'd0, 1'b0);
     submit_move(1'b1, 32'h7000_0011, 32'd1024, 32'd110, 5'd1, 1'b0);
+    // A occupies [0,120). Both offers target the same aligned bus line.
+    offer_writes(1, 118, 96, 32'hff00_0000);
+    probe_writes(2'b01, "scratch: adjacency or scalar WAR");
+    offer_writes(1, 120, 96, 32'h8080_0000);
+    probe_writes(2'b10, "scratch: one active overlapping byte");
+    offer_writes(0, 0, 0, '1);
+    offer_writes(1, 0, 0, '1);
+    #1; ck(store_hold[0] == 0, "scratch: used peer Frame by virtual address");
+    probe_writes(2'b11, "scratch: both store ports bypassed live producer");
+    placed[1] = 0;
+    offer_writes(1, 256, 256, '1);
+    probe_writes(2'b11, "scratch: missing physical placement");
+    placed[1] = 1;
+    offer_writes(1, 32'd8192, 32'd8160, '1);
+    expect_fault_any = 1; #1;
+    ck(ingress_fault && store_hold[1] == 2'b01, "scratch: out-of-Frame store");
+    tick();
+    offer_writes(1, 256, 256, '0); #1;
+    ck(ingress_fault && store_hold[1] == 2'b10, "scratch: unresolved vector mask");
+    tick(); store_valid = 0; expect_fault_any = 0;
+    // An older, not-yet-visible store owns the bytes even when no preload
+    // has matched. The pending overwrite must not create a circular wait.
+    offer_writes(1, 4096, 4096, '1);
+    move_ctx = 1; move_base = frame_base + 4096; move_length = 32; move_event = 9;
+    offer = 1; accepted = 0; #1;
+    ck(!allow && store_hold[1] == 0, "scratch: inbound overtook older store");
+    move_base = frame_base + 4128; #1;
+    ck(allow && !ingress_fault, "scratch: adjacent inbound did not progress");
+    tick(); offer = 0; store_valid = '0;
     // Unconsumed MOVE read must fault.
     read_expect_fault(1'b1, generation[1], generation[1], frame_base,
       text_base[1][31:0] + 32'h100, span_mask(0, 24), span_mask(0, 24), 1'b1,
@@ -752,8 +818,37 @@ module tb_cu_operand;
     rsp_valid = 1'b1; rsp_ctx = 1'b1; rsp_match = 1'b1; rsp_gen = generation[1];
     rsp_seq = seqno; rsp_mask = span_mask(22, 10); rsp_sub = 8'd0; rsp_data = {32{8'h77}};
     tick(); rsp_valid = 1'b0;
-    cancel = 2'b10; tick(); cancel = 2'b00; tick();
-    ck(!busy0 && !ingress_busy[1] && !staged[0], "cancel: ctx1 cancel left busy or staged state");
+    offer_writes(1, 1046, 1056, 32'h0000_0fff);
+    probe_writes(2'b11, "scratch: split response lost protection");
+    drive_beat_req(1'b1, generation[1], frame_base + 1056,
+                   text_base[1][31:0] + 32'h120, span_mask(0, 12), seqno, 8'd1);
+    // The production entry gate drops stream on cancel. A scalar store
+    // already dispatched to W2 can still be waiting for its FIRST W4 grant.
+    cancel = 2'b10; stream[1]=0; live[1]=0; placed[1]=0;
+    tick(); cancel = 2'b00; tick();
+    ck(ingress_busy[1] && !busy0 && !staged[0], "scratch: cancel dropped accepted read");
+    offer_writes(1, 1046, 1120, 32'h0000_c000);
+    probe_writes(2'b01, "scratch: lost canceled range or blocked adjacent bytes");
+    offer_writes(1, 1134, 1056, 32'h0000_0001);
+    probe_writes(2'b10, "scratch: canceled response no longer protected");
+    rsp_valid = 1; rsp_ctx = 1; rsp_gen = generation[1];
+    rsp_match = 0; rsp_sub = 1; rsp_mask = span_mask(0,12);
+    rsp_seq = seqno ^ 32'h8000_0000;
+    tick();
+    ck(ingress_busy[1], "scratch: stale response discharged canceled reader");
+    offer_writes(1, 1056, 1056, 32'h0000_0fff);
+    rsp_seq = seqno;
+    #1; ck(!stall && fill.route == 0, "scratch: canceled response produced fill");
+    ck(store_hold[1] == 2'b11, "scratch: canceled bytes reused on the terminal edge");
+    tick(); rsp_valid = 0;
+    ck(!ingress_busy[1], "scratch: matching canceled response did not drain");
+    probe_writes(2'b00, "scratch: same-owner drain blocked after isolated response");
+    stream[1]=1; live[1]=1; placed[1]=1;
+    offer_writes(1, 0, 0, '1);
+    probe_writes(2'b11, "scratch: cancellation granted same-generation reuse");
+    entry = 2'b10; tick(); entry = 0;
+    offer_writes(1, 0, 0, '1);
+    probe_writes(2'b11, "scratch: replayed entry resurrected canceled owner");
     // Context 0 on store 2 must remain completely intact!
     ck(busy2 === 1'b1 && ingress_busy[0] === 1'b1, "cancel: ctx1 cancel disturbed ctx0 state");
     // Cleanly cancel ctx 0 now so both stores start Phase 2 idle.
@@ -767,6 +862,7 @@ module tb_cu_operand;
     //          and shared-reader final-handoff release.
     // =========================================================================
     generation[1] ^= 16'h8000;
+    arena[1]++;
     consumed       = '0;
     phase[1]       = 64'h8000_0000_7000_0001;
     phase_ordinal[1] = 6'd0;
@@ -794,6 +890,10 @@ module tb_cu_operand;
     // Overlapping A MOVE must be blocked while shared A is live.
     check_move_blocked(1'b1, 32'h8000_0009, 32'd0, 32'd120, 5'd8,
                        "reader: overlapping MOVE allowed while shared A active");
+    offer_writes(1, 0, 0, '1);
+    probe_writes(2'b11, "scratch: fresh lease lost original reader");
+    offer_writes(1, 256, 256, '1);
+    probe_writes(2'b00, "scratch: new owner blocked by canceled partial");
 
     begin : blk_phase2_221
       fragment_t c0_s0, c0_s1, c0_s2, c1_s0, c1_s1, c1_s2;
@@ -877,6 +977,8 @@ module tb_cu_operand;
       // Overlapping A MOVE MUST STILL BE BLOCKED!
       check_move_blocked(1'b1, 32'h8000_000a, 32'd0, 32'd120, 5'd9,
                          "reader: shared source released before second consumer finished");
+      offer_writes(1, 96, 96, 32'h00ff_ffff);
+      probe_writes(2'b11, "scratch: first reader unlocked shared A");
 
       // Chain 0 B row 4 (22B split 8+14) IS the final consumer of Chain 0's private B MOVE -> half_release=1!
       read_row(1'b1, 0, 1'b1, 4, 2, 32'h8000_0002, ROUTE0, 32'h120, 22, 32'd1112, c0_s2, 1'b1, 1'b1, 1'b0);
@@ -929,7 +1031,13 @@ module tb_cu_operand;
                          "reader: shared source released before second consumer finished");
 
       // Final shared A row (Chain 1, K=4) MUST assert half_release=1!
+      offer_writes(1, 118, 96, 32'h0080_0000);
+      watch_last_reader = 1;
       read_row(1'b1, 1, 1'b0, 4, 1, 32'h8000_0001, ROUTE2, 32'h200, 24, 32'd96,   c1_s2, 1'b1, 1'b1, 1'b0);
+      watch_last_reader = 0;
+      #1; ck(store_hold[1] == 0, "scratch: blocked after last read handoff");
+      tick(); store_valid = '0;
+      $display("T033_REUSE %0d", cycle);
       // Final private B row for Chain 1 also asserts half_release=1!
       read_row(1'b1, 1, 1'b1, 4, 3, 32'h8000_0003, ROUTE2, 32'h220, 22, 32'd2136, c1_s2, 1'b1, 1'b1, 1'b0);
       wait_store_idle_stage(1);
@@ -939,6 +1047,12 @@ module tb_cu_operand;
       move_length = 32'd120; move_event = 5'd11; offer = 1'b1; accepted = 1'b0;
       #1; ck(allow === 1'b1, "reader: shared A MOVE remained locked after final consumer handoff");
       tick(); offer = 1'b0;
+      // Retired read-only views must not relock a later same-address MOVE.
+      move_pc = 32'h210;
+      submit_move(1, 32'h8000_000d, 0, 120, 11, 1);
+      move_pc = 4;
+      offer_writes(1, 0, 0, '1);
+      probe_writes(2'b00, "scratch: expired source PC relocked old bytes");
 
       // Finish Chain 1 Slice 1 (TK2) and Slice 2 (final TK1).
       t_c1_s1 = make_tag(1'b1, 4'd5, 8'd2, next_tag_seq++, generation[1]);
@@ -963,6 +1077,7 @@ module tb_cu_operand;
     //          delayed & replayed VMERTs, staging backpressure, and incarnation=2 reuse.
     // =========================================================================
     generation[1]     = generation[1] + 16'd1;
+    arena[1]++;
     consumed          = '0;
     phase[1]          = 64'h8000_0000_7000_0002;
     phase_ordinal[1]  = 6'd1;

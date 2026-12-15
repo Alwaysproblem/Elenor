@@ -140,12 +140,23 @@ end
 // A previously issued vector read is closed on the real owner-matched bank
 // response, not on the presentation of a new DBus request or its retirement.
 wire cncu_vec_start /*verilator public_flat*/ = u_vec_bridge.launch_fire;
+wire cncu_vec_store_injected /*verilator public_flat*/ = cu_hold_req && |cu_bridge_valid;
+`ifdef CN_CU_R5_EXEC
+// B_LAUNCH owns the payload. Distinguish the production interval gate from
+// test backpressure, including an offer blocked by both on the same edge.
+wire cncu_vec_interlock /*verilator public_flat*/ =
+    cu_store_valid[u_vec_bridge.cur][1] && cu_store_hold[u_vec_bridge.cur][1];
+wire [31:0] cncu_vec_wmask /*verilator public_flat*/ = vec_req[u_vec_bridge.cur].wmask;
+wire cncu_store_blocked = cncu_vec_store_injected || cncu_vec_interlock;
+`else
+wire cncu_store_blocked = cncu_vec_store_injected;
+`endif
 `ifdef CN_CU_MULTI
 // Observe W4 before the withholding gates. A waiting bridge alone is not a
 // held response: the selected producer must actually be offering a beat.
 wire cncu_vec_rsp /*verilator public_flat*/ = |(vec_rsp_valid & vec_rsp_ready);
 wire cncu_vec_blocked /*verilator public_flat*/ =
-    (cu_hold_req && |cu_bridge_valid) || |(cu_bridge_ready & vec_rsp_valid & ~vec_rsp_ready);
+    cncu_store_blocked || |(cu_bridge_ready & vec_rsp_valid & ~vec_rsp_ready);
 wire cncu_vec_injected /*verilator public_flat*/ = cu_hold_rsp;
 wire [31:0] cncu_vec_mask /*verilator public_flat*/ = vec_rsp[u_vec_bridge.cur].bmask;
 wire [31:0] cncu_vec_data [8] /*verilator public_flat*/;
@@ -157,7 +168,11 @@ wire cncu_half_release /*verilator public_flat*/ = u_cu_ingress.half_release;
 `else
 wire cncu_vec_rsp /*verilator public_flat*/ = u_vec_bridge.resp_fire;
 wire cncu_vec_blocked /*verilator public_flat*/ =
-    (cu_hold_req && |cu_bridge_valid) || (cu_hold_rsp && |cu_bridge_ready);
+    cncu_store_blocked || (cu_hold_rsp && |cu_bridge_ready);
+`ifdef CN_CU_R5_EXEC
+// The aligned DBus address alone cannot distinguish adjacent input and scratch bytes.
+wire [31:0] cncu_vec_mask /*verilator public_flat*/ = vec_rsp[u_vec_bridge.cur].bmask;
+`endif
 `endif
 wire cncu_vec_match /*verilator public_flat*/ =
     u_vec_bridge.vec_rsp_i[u_vec_bridge.cur].owner == u_vec_bridge.cur_owner;

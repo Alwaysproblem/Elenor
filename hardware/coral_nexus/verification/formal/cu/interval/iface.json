@@ -1,0 +1,18 @@
+{
+  "module": "cu_interval_guard",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "start_i", "width": 32 },
+    { "name": "length_i", "width": 32 },
+    { "name": "old_start_i", "width": 32 },
+    { "name": "old_length_i", "width": 32 },
+    { "name": "live_i", "width": 1 },
+    { "name": "write_i", "width": 1 },
+    { "name": "old_write_i", "width": 1 },
+    { "name": "old_mfe_i", "width": 1 },
+    { "name": "named_i", "width": 1 },
+    { "name": "same_i", "width": 1 },
+    { "name": "known_i", "width": 1 }
+  ],
+  "outputs": [{ "name": "hazard_o", "width": 1 }]
+}

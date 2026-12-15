@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -89,7 +89,7 @@
+       // terminal, then W6 storage and any outstanding consumer release.
+       if(state[i]!=EMPTY && i/EVENTS==sr/EVENTS &&
+          (cancelled[i] || owner[i]!=live_owner_i[i/EVENTS] ||
+-          epoch[i]!=program_epoch_i || fg[i]!=frame_gen_i)) dir_busy=1;
++          epoch[i]!=program_epoch_i)) dir_busy=1;
+ `endif
+       if(state[i]==FLIGHT) begin
+         if(range_live_o[i] && submit_move_i && owner[i].ctx.ctx_slot==submit_owner_i.ctx.ctx_slot && inbound[i]==inbound_i) dir_busy=1;

@@ -1,7 +1,7 @@
 --- a/top/cu_move_ledger.sv
 +++ b/top/cu_move_ledger.sv
-@@ -76,7 +76,7 @@
-       if(state[i]!=EMPTY) claims++;
+@@ -93,7 +93,7 @@
+ `endif
        if(state[i]==FLIGHT) begin
          if(range_live_o[i] && submit_move_i && owner[i].ctx.ctx_slot==submit_owner_i.ctx.ctx_slot && inbound[i]==inbound_i) dir_busy=1;
 -        if(tag[i]==terminal_txn_i) tr=i;

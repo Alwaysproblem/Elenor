@@ -1,11 +1,11 @@
 --- a/top/helper_mfe_order.sv
 +++ b/top/helper_mfe_order.sv
-@@ -16,7 +16,7 @@
-     wire [32:0] old_end={1'b0,first}+{1'b0,bytes};
-     wire named=backing_known_i && backing_known_old_i[i];
-     wire disjoint=named && ((backing_i!=backing_old_i[64*i +: 64]) ||
--      (interval_known_i[i] && bytes!=0 &&
-+      (!interval_known_i[i] || bytes!=0 &&
-        ((req_end<={1'b0,first}) || (old_end<={1'b0,start_i}))));
-     assign hazard[i]=live_i[i] && (inbound_i || write_i[i] || mfe_i[i]) && !disjoint;
-   end
+@@ -12,7 +12,7 @@
+   assign old_legal = old_length_i != 32'd0 && old_end <= 33'h1_0000_0000;
+   assign apart = req_legal && old_legal &&
+                  (req_end <= {1'b0,old_start_i} || old_end <= {1'b0,start_i});
+-  assign disjoint = named_i && (!same_i || (known_i && apart));
++  assign disjoint = named_i && (!same_i || (!known_i || apart));
+   assign hazard_o = live_i && (write_i || old_write_i || old_mfe_i) && !disjoint;
+ endmodule
+ 

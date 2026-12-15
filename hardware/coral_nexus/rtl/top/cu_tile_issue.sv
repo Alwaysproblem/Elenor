@@ -90,10 +90,19 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire signal_phase=present && iw && csr==12'(CN_CSR_NEXUS_PHASE_SIGNAL);
   wire stop=present && iw && csr==12'(CN_CSR_NEXUS_TASK_RET);
   wire is_move=a[0][0] || a[1][0];wire inbound=a[0][0];wire [4:0] event_id=a[12][4:0];
+  logic [C-1:0][31:0] ext,loc,bytes;
+  wire [32:0] cpu_start={1'b0,frame_cpu_i}+{1'b0,loc[ctx_i]};
+`ifdef CN_CU_R5_EXEC
+  logic [C-1:0] slot_ok;
+  wire [32:0] cpu_end={1'b0,cpu_start[31:0]}+{1'b0,bytes[ctx_i]};
+  wire address_ok=slot_ok[ctx_i] && !cpu_start[32] && cpu_end<=33'h1_0000_0000;
+`else
+  localparam bit address_ok=1'b1;
+`endif
   launch_desc_t view;
   always_comb view=descs_i[(int'(ctx_i)*D+int'(a[5][4:0]))*$bits(launch_desc_t)+:$bits(launch_desc_t)];
   // Binding rows are in verified formal order; W1 resolves each ordinal to a live Group allocation.
-  wire bound=a[5]<64'(desc_count_i[ctx_i]) && view.dir_in==inbound &&
+  wire bound=address_ok && a[5]<64'(desc_count_i[ctx_i]) && view.dir_in==inbound &&
        (inbound ? view.readable && bind_cap_i[0][0] : view.writable && bind_cap_i[1][0]) &&
        view.binding_id<=64'hffff_ffff && view.binding_generation<=64'hffff_ffff &&
        view.bytes!=0 && view.binding_bytes>=bind_cap_i[2] &&
@@ -106,7 +115,6 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 `endif
        ;
   logic [C-1:0] move_offer,move_ready,move_fault;
-  logic [C-1:0][31:0] ext,loc,bytes;
 `ifdef CN_CU_R5_EXEC
   assign move_offset_o=loc[ctx_i];
   assign move_len_o=bytes[ctx_i];
@@ -218,22 +226,86 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [ORDER_SLOTS*64-1:0] backing_bus;
   logic [ORDER_SLOTS*32-1:0] start_bus,len_bus;
   logic [2*C-1:0] core_write;
-  for(genvar i=0;i<ROWS;i++) begin assign backing_bus[i*64+:64]=m_back[i];
-    assign start_bus[i*32+:32]=m_first[i];assign len_bus[i*32+:32]=m_bytes[i];end
-  for(genvar i=0;i<2*C;i++) begin assign backing_bus[(ROWS+i)*64+:64]=64'(i/2);assign core_write[i]=1'(i%2);end
+  logic [C-1:0][63:0] backing;
+  logic [C-1:0] named,stable;
+  logic [ROWS-1:0] move_named;
+  logic [2*C-1:0] core_named;
+  for(genvar c=0;c<C;c++) begin : g_placement
+`ifdef CN_CU_R5_EXEC
+    // W1 owns one non-overlapping Arena placement per live Context. The
+    // shared CPU window is not itself a physical identity. Qualify the
+    // compact key before comparing it, never truncate a wider generation.
+    assign slot_ok[c]=owner_i[c].ctx.ctx_slot==64'(c) &&
+        owner_i[c].ctx.ctx_generation[63:16]=='0 && frame_gen_i[c]!=0;
+    wire resolved=slot_ok[c] && frame_gen_i[c][63:32]=='0;
+    assign backing[c]={32'(c),frame_gen_i[c][31:0]};
+
+    // Core and bridge summaries have no TaskKey pins. Hold their W1
+    // authority across the entire continuous use, including the handoff
+    // between ports. A MOVE starts its hold at acceptance, not one edge
+    // later when FLIGHT is observable. Zero is never a committed Arena.
+    owner_t held_owner;
+    word_t held_epoch;
+    logic [31:0] held_gen;
+    logic held;
+    wire using_frame=mfe_inflight_o[c] || |early_live_i[2*c+:2] ||
+        (bridge_live_i[0] && bridge_ctx_i[0]==32'(c)) ||
+        (bridge_live_i[1] && bridge_ctx_i[1]==32'(c));
+    wire continuing=held && using_frame;
+    wire acquire=using_frame || (accept && is_move && ctx_i==1'(c));
+    always_ff @(posedge clk) begin
+      if(!rst_n) held<=0;
+      else begin
+        held<=acquire;
+        if(acquire && !continuing) begin
+          held_owner<=owner_i[c];
+          held_epoch<=program_epoch_i[c];
+          held_gen<=current_i[c] && resolved ? frame_gen_i[c][31:0] : 32'd0;
+        end
+      end
+    end
+    assign stable[c]=!continuing || (held_owner==owner_i[c] && held_epoch==program_epoch_i[c] &&
+                                   64'(held_gen)==frame_gen_i[c]);
+    // Cancel revokes issue, not the matched old placement before drain.
+    assign named[c]=resolved && stable[c] && (current_i[c] || (continuing && cancelling[c]));
+`else
+    assign backing[c]=64'(c);
+    assign named[c]=1'b1;
+    assign stable[c]=1'b1;
+`endif
+  end
+  for(genvar i=0;i<ROWS;i++) begin : g_move_range
+    assign backing_bus[i*64+:64]=m_back[i];
+`ifdef CN_CU_R5_EXEC
+    assign move_named[i]=named[i/EVENTS] && m_back[i]==backing[i/EVENTS];
+`else
+    assign move_named[i]=1'b1;
+`endif
+    assign start_bus[i*32+:32]=m_first[i];assign len_bus[i*32+:32]=m_bytes[i];
+  end
+  for(genvar i=0;i<2*C;i++) begin : g_core_range
+    assign backing_bus[(ROWS+i)*64+:64]=backing[i/2];
+    assign core_named[i]=named[i/2];
+    assign core_write[i]=1'(i%2);
+  end
   assign start_bus[ROWS*32+:2*C*32]=early_start_i;assign len_bus[ROWS*32+:2*C*32]=early_len_i;
   logic [1:0] bridge_known,bridge_ctx_known;
   for(genvar i=0;i<2;i++) begin
+`ifdef CN_CU_R5_EXEC
+    assign backing_bus[(ROWS+2*C+i)*64+:64]=backing[bridge_ctx_i[i][0]];
+    assign bridge_ctx_known[i]=bridge_ctx_i[i]<C && named[bridge_ctx_i[i][0]];
+`else
     assign backing_bus[(ROWS+2*C+i)*64+:64]=64'(bridge_ctx_i[i]);
     assign bridge_ctx_known[i]=bridge_ctx_i[i]<C;
+`endif
     assign bridge_known[i]=bridge_len_i[i]>0 && bridge_len_i[i]<=32;
   end
   assign start_bus[(ROWS+2*C)*32+:64]=bridge_addr_i;
   assign len_bus[(ROWS+2*C)*32+:64]=bridge_len_i;
   helper_mfe_order #(.SLOTS(ORDER_SLOTS)) u_order(.offer_i(move_offer[ctx_i]),.sink_ready_i(mfe_ready_i),
-    .inbound_i(inbound),.backing_known_i(live),.backing_i(64'(ctx_i)),.start_i(frame_cpu_i+loc[ctx_i]),
+    .inbound_i(inbound),.backing_known_i(live && named[ctx_i]),.backing_i(backing[ctx_i]),.start_i(cpu_start[31:0]),
     .length_i(bytes[ctx_i]),.live_i({bridge_live_i,early_live_i,m_live}),.write_i({bridge_write_i,core_write,m_write}),
-    .mfe_i({{(2+2*C){1'b0}},{ROWS{1'b1}}}),.backing_known_old_i({bridge_ctx_known,{(ROWS+2*C){1'b1}}}),
+    .mfe_i({{(2+2*C){1'b0}},{ROWS{1'b1}}}),.backing_known_old_i({bridge_ctx_known,core_named,move_named}),
     .interval_known_i({bridge_known,early_known_i,{ROWS{1'b1}}}),
     .backing_old_i(backing_bus),.start_old_i(start_bus),.length_old_i(len_bus),.safe_o(ordered),.desc_valid_o(),.desc_ready_o());
   logic [C-1:0] pending_park,release_valid,wait_success;event_key_t [C-1:0] park_key,release_key;
@@ -289,10 +361,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancelling),.release_context_i(release_valid),
     .live_owner_i(owner_i),.context_release_key_i(release_key),.reserve_request_o(reserve_offer),
     .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),
-    .order_ok_i(!is_move || (ordered && (!inbound || input_allowed))),
+    .order_ok_i(!is_move || (stable[ctx_i] && ordered && (!inbound || input_allowed))),
     .submit_owner_i(owner_i[ctx_i]),.program_epoch_i(program_epoch_i[ctx_i]),.frame_gen_i(frame_gen_i[ctx_i]),
-    .binding_gen_i(view.binding_generation),.submit_event_i(event_id),.inbound_i(inbound),.backing_i(64'(ctx_i)),
-    .range_start_i(frame_cpu_i+loc[ctx_i]),.range_bytes_i(bytes[ctx_i]),.submit_fault_o(ledger_fault),
+    .binding_gen_i(view.binding_generation),.submit_event_i(event_id),.inbound_i(inbound),.backing_i(backing[ctx_i]),
+    .range_start_i(cpu_start[31:0]),.range_bytes_i(bytes[ctx_i]),.submit_fault_o(ledger_fault),
     .desc_valid_o(desc_offer),.accept_o(accept),.txn_o(tag),.alloc_key_o,
     .terminal_i(local_valid || (term_valid_i && term_ready_o)),.terminal_txn_i(term_local ? local_tag : term_i.txn_id),
     .terminal_ok_i(term_local ? local_ok : term_i.final_state==MFE_COMPLETED),.stale_terminal_o(ledger_error),

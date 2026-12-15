@@ -14,6 +14,7 @@ from hardware.coral_nexus.verification.checkers.cu_execution_check import (
   _visible_stores,
   check_execution,
 )
+from hardware.coral_nexus.verification.checkers.cu_reuse_check import _handoff
 
 
 def _sample(blocks: int = 1, *, inplace: bool = False, refetch: bool = False, ctx: int = 0) -> dict:
@@ -38,6 +39,8 @@ def _sample(blocks: int = 1, *, inplace: bool = False, refetch: bool = False, ct
         "binding_id": 10 + i,
         "binding_generation": 7,
         "dir_in": int(incoming),
+        "readable": int(incoming),
+        "writable": int(not incoming),
         "frame_offset": start,
         "binding_offset": 0,
         "bytes": size,
@@ -218,6 +221,58 @@ def test_pingpong_reports_only_actual_bank_and_pe_intersections() -> None:
   assert result["moves"][4]["order_wait_edges"] == [65]
   assert result["blocks"][0]["operands"][0]["reads"][-1]["closed"] == 66
   assert [r["binding_offset"] for r in result["requests"] if r["mem_op"]] == [0, 32]
+
+
+@pytest.mark.parametrize("bad", ["extra_writer", "extra_reader", "duplicate"])
+def test_local_reuse_never_donates_l2_authority(bad: str) -> None:
+  case = _sample(2, refetch=True)
+  views = case["admission"]["bindings"]
+  if bad == "duplicate":
+    views.append(dict(views[0]))
+  elif bad == "extra_writer":
+    views[0]["writable"] = 1
+  else:
+    views[-1]["readable"] = 1
+  error = "descriptor set differs" if bad == "duplicate" else "binding permissions differ"
+  with pytest.raises(CaptureError, match=f"FAIL: W1 {error}"):
+    check_execution(**case)
+
+
+@pytest.mark.parametrize("offset", [0, 2, 16])
+def test_scratch_waits_for_all_intersecting_readers_not_adjacent_bytes(offset: int) -> None:
+  # One ingress covers both rows. The old reader at [16,32) is slow; it
+  # blocks a store crossing byte 16 even if a newer read has already closed.
+  rows = [(2, 16, 16, 10, 30), (3, 0, 32, 13, 18), (4, offset, 16, 20, 34), (5, offset, 16, 36, 39)]
+  accesses = {}
+  for seq, addr, size, accepted, closed in rows:
+    accesses[seq] = dict(
+      seq=seq, offset=addr, byte_length=size, pc=4 * (seq - 1), accepted=accepted, closed=closed,
+      beats=[{"written": 33} if seq == 4 else {}],
+    )
+
+  def spec(seq):
+    return {k: accesses[seq][k] for k in ("seq", "offset", "byte_length")}
+
+  prior = [spec(3)] if not offset else [spec(2), spec(3)]
+  plan = dict(
+    offset=offset, byte_length=16, pc_begin=12, pc_end=20,
+    prior_reads=prior, stores=[spec(4)], reads=[spec(5)],
+  )
+  move = dict(op_seq=0, inbound=True, frame_offset=0, length=32, accepted=1, published=6, move_key=1)
+
+  def replay():
+    return _handoff(plan, {s: a for s, a in accesses.items() if offset or s != 2}, [move], {})
+
+  if offset:
+    for edge in (20, 30):
+      accesses[4]["accepted"] = edge
+      with pytest.raises(CaptureError, match="last overlapping read response"):
+        replay()
+    accesses[4]["accepted"] = 31
+  assert replay()["first_store_accepted"] == (31 if offset else 20)
+  accesses[5]["accepted"] = 34
+  with pytest.raises(CaptureError, match="preceding overlapping write"):
+    replay()
 
 
 @pytest.mark.parametrize(("hole", "direction"), [(34, "inbound"), (134, "outbound")])

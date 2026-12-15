@@ -891,7 +891,7 @@ def regrade_inputs(
       or len(retired) != window["status"]["0"]["retire_records"]
     ):
       fail("retirements differ from admitted program or completion counts")
-    delivery, slices = check_r5_delivery(
+    delivery, slices, reuse = check_r5_delivery(
       rows, window, launch, services["requests"], retired, passive, plans
     )
     _check_retired_path(launch, retired, delivery, pins, plans)
@@ -927,6 +927,7 @@ def regrade_inputs(
     "deliveries": delivery,
     **({"selections": [plans[c].witness(c) for c in pins]} if plans else {}),
     **({"slices": slices} if slices is not None else {}),
+    **({"frame_reuse": reuse} if reuse is not None else {}),
     "outputs": window["outputs"],
     "flags": window["flags"],
     "retirements": len(retired),

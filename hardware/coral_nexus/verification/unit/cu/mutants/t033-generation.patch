@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -264,7 +264,7 @@
+         end
+       end
+     end
+-    assign stable[c]=!continuing || (held_owner==owner_i[c] && held_epoch==program_epoch_i[c] &&
++    assign stable[c]=!continuing || (held_epoch==program_epoch_i[c] &&
+                                    64'(held_gen)==frame_gen_i[c]);
+     // Cancel revokes issue, not the matched old placement before drain.
+     assign named[c]=resolved && stable[c] && (current_i[c] || (continuing && cancelling[c]));

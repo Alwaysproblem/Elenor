@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -395,7 +395,7 @@
+           (!known || store_gen_i[c][p]!=inflight.gen || frame_gen_i[c]!=entry_arena[c] ||
+            frame_size_i[c][63:32]!=0 || frame_end[c]>33'h1_0000_0000 ||
+            |(mask & lanes_in(addr,drain_start,drain_end)));
+-      assign store_hold_o[c][p]=drain_hold || (offered && (!current[c] || draining[c] || !known || |hits));
++      assign store_hold_o[c][p]=drain_hold || (offered && (!current[c] || draining[c] || !known));
+       // Give an older store priority over a simultaneous new MOVE. Do
+       // not feed the MOVE handshake back into the core request channel.
+       assign store_before_move[c][p]=offered && (!known || |(mask & lanes_in(addr,offer_start,offer_end)));

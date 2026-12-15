@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -391,7 +391,7 @@
+       assign store_fault[c][p]=offered && current[c] && !draining[c] && !known;
+       // N1 can still present queued scalar stores after live/stream drop.
+       // Only a known disjoint store of that same old placement may pass.
+-      wire drain_hold=draining[c] && store_valid_i[c][p] &&
++      wire drain_hold=draining[c] && offered &&
+           (!known || store_gen_i[c][p]!=inflight.gen || frame_gen_i[c]!=entry_arena[c] ||
+            frame_size_i[c][63:32]!=0 || frame_end[c]>33'h1_0000_0000 ||
+            |(mask & lanes_in(addr,drain_start,drain_end)));

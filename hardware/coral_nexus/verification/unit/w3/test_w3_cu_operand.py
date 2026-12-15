@@ -48,6 +48,10 @@ R5_KILLS = {
   "t030-write.patch": "write:",
   "t030-reader.patch": "reader:",
   "t031-before-consume.patch": "release:",
+  "t033-store-lock.patch": "scratch:",
+  "t033-stale-view.patch": "scratch:",
+  "t033-cancel-drain.patch": "scratch:",
+  "t033-drop-after-cancel.patch": "scratch:",
 }
 R5_RTL = (
   "memory/cu_operand_ingress.sv",
@@ -224,6 +228,9 @@ def _grade_r5(log: str) -> dict[str, Any]:
   assert alias and alias[0] < last_use < freed
   assert alias == list(range(alias[0], freed + 1))
   assert fills[0, 2, 1, 2, 0, 0][0] == freed + 1
+  final, = map(int, re.findall(r"^T033_FINAL (\d+)$", log, re.MULTILINE))
+  reuse, = map(int, re.findall(r"^T033_REUSE (\d+)$", log, re.MULTILINE))
+  assert final == fills[2, 1, 1, 2, 0, 0][0] and reuse == final + 1
 
   assert writes.keys() == fills.keys()
   assert len(fills) == 52 and len(releases) == 10, (len(fills), len(releases))

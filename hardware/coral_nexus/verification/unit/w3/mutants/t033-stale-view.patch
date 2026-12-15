@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -415,7 +415,7 @@
+       hi='0;
+       // A read-only view can be prefetched via a separate writable view
+       // before it opens. A later scratch MOVE must not revive a closed site.
+-      if (offer_i && sc.valid && move_range_ok && move_pc_i<sd.view_end &&
++      if (offer_i && sc.valid && move_range_ok &&
+           (!sd.writable || move_pc_i>=sd.view_begin)) begin
+         lo=boundary(offer_start,start,sd,sc.k);
+         hi=boundary(offer_end,start,sd,sc.k);

@@ -1,0 +1,11 @@
+--- a/top/helper_mfe_order.sv
++++ b/top/helper_mfe_order.sv
+@@ -33,7 +33,7 @@
+     cu_interval_guard u_guard(
+       .start_i,.length_i,.old_start_i(start_old_i[32*i +: 32]),.old_length_i(length_old_i[32*i +: 32]),
+       .live_i(live_i[i]),.write_i(inbound_i),.old_write_i(write_i[i]),.old_mfe_i(mfe_i[i]),
+-      .named_i(backing_known_i && backing_known_old_i[i]),.same_i(backing_i==backing_old_i[64*i +: 64]),
++      .named_i(backing_known_i && backing_known_old_i[i]),.same_i(backing_i[31:0]==backing_old_i[64*i +: 32]),
+       .known_i(interval_known_i[i]),.hazard_o(hazard[i]));
+   end
+   assign safe_o=(length_i!=0) && req_end<=33'h1_0000_0000 && !(|hazard);

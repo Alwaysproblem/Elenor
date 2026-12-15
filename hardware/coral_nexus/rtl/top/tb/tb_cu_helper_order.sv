@@ -28,6 +28,22 @@ module tb_cu_helper_order;
     wr=4;evaluate(0,"scan includes final outstanding entry"); start=32'hfffffff0;n=16;os[2]=32'hfffffffe;
     onum[2]=2;evaluate(0,"nonwrapped end at 4GiB");start=16;n=16;evaluate(1,"disjoint high range");
     sink=0;evaluate(1,"eligible stalled sink");offer=0;sink=1;evaluate(1,"idle valid");
+    // A second name for the same placement is not another physical backing.
+    // The last two tests distinguish 33-bit carry from the legal 4 GiB end.
+    offer=1;sink=0;inbound=0;live=4;known_b=4;known_r=4;wr=4;
+    backing=64'h8000_0000_0000_0001;ob[2]=backing;
+    start=16;n=16;os[2]=16;onum[2]=16;
+    evaluate(0,"same physical bytes through different names");
+    ob[2][63]=0;evaluate(1,"independent high backing word");
+    named=0;evaluate(0,"unresolved current backing");
+    named=1;ob[2]=backing;os[2]=32'hffff_fff0;onum[2]=32;
+    evaluate(0,"old end exceeds address space");
+    onum[2]=16;evaluate(1,"exclusive end equals address space");
+    onum[2]=0;evaluate(0,"older interval unresolved");
+    live=0;start=32'hffff_fff0;n=18;
+    evaluate(0,"candidate overflow with no older request");
+    n=0;evaluate(0,"empty candidate with no earlier access");
+    n=16;evaluate(1,"candidate ends at exactly 4 GiB");
     if(fires!=5) $fatal(1,"CU_ORDER_ASSERT wrong number of descriptor handshakes: %0d",fires);
     $display("T004_PASS tb_cu_helper_order checks=%0d accepts=%0d",count,fires);$finish;
   end

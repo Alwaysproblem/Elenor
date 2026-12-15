@@ -504,8 +504,10 @@ def _capture_error(out: Path, exc: CaptureError) -> int:
 def run_inputs(doc: dict, scenario: Path, config: Path, library: Path | None, mask: int, out: Path) -> int:
   launch = prepare_inputs(doc, scenario, config, library, mask)
   policy = launch.program.image.view["binding_manifest"]["kernels"][0]["setup_policy"]
-  # A correct host extent alone cannot reveal a store to a row's inactive lanes.
-  check_masks = any(chain["family"] == "c048_tm12" for chain in policy["chains"])
+  # Neither the host extent nor a later overwrite reveals stray Frame byte enables.
+  check_masks = "frame_reuse" in launch.progress or any(
+    chain["family"] == "c048_tm12" for chain in policy["chains"]
+  )
   try:
     for mode in ("normal", "passive"):
       capture = mode == "passive" and check_masks

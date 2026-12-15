@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -95,7 +95,7 @@
+ `ifdef CN_CU_R5_EXEC
+   logic [C-1:0] slot_ok;
+   wire [32:0] cpu_end={1'b0,cpu_start[31:0]}+{1'b0,bytes[ctx_i]};
+-  wire address_ok=slot_ok[ctx_i] && !cpu_start[32] && cpu_end<=33'h1_0000_0000;
++  wire address_ok=slot_ok[ctx_i] && cpu_end<=33'h1_0000_0000;
+ `else
+   localparam bit address_ok=1'b1;
+ `endif

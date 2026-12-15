@@ -233,6 +233,8 @@ def linked_values(tmp_path_factory):
     ("cu_fuse_inplace", 1),
     ("cu_affine_frame", 1),
     ("cu_range_select", 1),
+    ("cu_recycle_input", 1),
+    ("cu_preload_tail_n3", 3),
   ):
     config = H / f"configs/cu_c2_n{n}.yaml"
     binding = H / f"kernels/bindings/{name}_v3.yaml"
@@ -546,3 +548,101 @@ def test_preload_can_overlap_one_future_slice_but_not_block_its_own_consumer(lin
   assert second["last_load_seq"] < first_slice["first_mac_seq"] < second["first_mac_seq"]
   assert [first_slice["operand_group"], second["operand_group"]] == [0, 1]
   assert first_slice["bank"] == second["bank"]
+
+
+def test_recycled_frame_uses_byte_intersections_not_names_or_view_order(linked_values):
+  program = deepcopy(linked_values["cu_recycle_input"])
+  _, policy, frame, _ = program
+  # The two extra aliases grant no write rights and overlap one another.
+  # A read of the adjacent row still belongs to X, not to the scratch epoch.
+  source, scratch, dest = policy["views"]
+  alias = dict(source, pc_begin=4, offset=8, byte_length=24, writable=False)
+  policy["views"] = [scratch, alias, dest, dict(alias, offset=4), source]
+  frame["regions"][0]["name"] = "x_and_scratch"
+  report = _values(program)
+  (epoch,) = report["frame_reuse"]["ranges"]
+  assert (epoch["offset"], epoch["byte_length"], epoch["pc_begin"], epoch["pc_end"]) == (0, 32, 24, 32)
+  for key, seq in (("prior_reads", 6), ("stores", 7), ("reads", 8)):
+    assert epoch[key] == [{"seq": seq, "offset": 0, "byte_length": 32}]
+  (delivery,) = report["deliveries"]
+  assert [(r["first_lane"], r["byte_length"]) for r in delivery["runs"]] == [(16, 32), (0, 32)]
+  assert report["settled_l2_outputs"] == {"Y": [[0, 64]]}
+
+
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("read_before_store", "CU_UNINITIALIZED_READ"),
+    ("partial_write", "CU_UNINITIALIZED_READ"),
+    ("old_view", "CU_FRAME_STORE"),
+    ("old_alias", "CU_FRAME_REUSE"),
+    ("other_writer", "CU_FRAME_REUSE"),
+    ("not_settled", "CU_MOVE_IN_FLIGHT"),
+    ("outside", "CU_VIEW_RANGE"),
+    ("closed", "CU_VIEW_ACCESS"),
+    ("scalar", "CU_FRAME_REUSE"),
+    ("backedge", "CU_FRAME_REUSE"),
+    ("wrong_old_value", "CU_OUTPUT_ORDER"),
+  ],
+)
+def test_recycle_does_not_inherit_input_or_extend_permissions(linked_values, defect, code):
+  program = deepcopy(linked_values["cu_recycle_input"])
+  words, policy, _, _ = program
+  prior, scratch, dest = policy["views"]
+  if defect == "read_before_store":
+    words[6], words[7] = words[7], words[6]
+  elif defect == "partial_write":
+    # Write 15 lanes, then load 16. The unwritten last two bytes formerly
+    # held initialized input; a partial store must not preserve that value.
+    words[6:7] = [(words[2] & ~(31 << 15)) | (15 << 15), words[6], words[2]]
+    scratch["pc_end"] += 8
+    dest["pc_begin"] += 8
+    dest["pc_end"] += 8
+  elif defect == "old_view":
+    policy["views"] = [dict(prior, pc_end=scratch["pc_end"]), dest]
+  elif defect == "old_alias":
+    policy["views"].append(dict(prior, offset=30, byte_length=4, pc_end=28, writable=False))
+  elif defect == "other_writer":
+    policy["views"].append(dict(scratch, offset=16, byte_length=8))
+  elif defect == "not_settled":
+    prior["pc_end"] = scratch["pc_begin"] = 4
+  elif defect == "outside":
+    scratch["byte_length"] = 66
+  elif defect == "closed":
+    scratch["pc_end"] = 28
+  elif defect == "scalar":
+    words[5] = copy_program()[2]
+  elif defect == "backedge":
+    # Countdown includes the last X0 read, VSE, and reload. Header is
+    # outside the scratch epoch: the second iteration would relabel Y.
+    disp = (-16) & 8191
+    branch = (
+      ((disp >> 12) << 31) | (((disp >> 5) & 63) << 25) | (28 << 15) | (1 << 12)
+      | (((disp >> 1) & 15) << 8) | (((disp >> 11) & 1) << 7) | 0x63
+    )
+    words[5:8] = [addi(28, 0, 2), *words[5:8], addi(28, 28, -1), branch]
+    prior["pc_end"] = scratch["pc_begin"] = 28
+    scratch["pc_end"] = 48
+    dest["pc_begin"] += 12
+    dest["pc_end"] += 12
+  else:
+    # Send the retained X0 register to both destinations, not the reloaded X1.
+    words[10] = (words[10] & ~(31 << 7)) | (words[11] & (31 << 7))
+  with pytest.raises(PackageError) as rejected:
+    _values(program)
+  assert rejected.value.code == code, rejected.value
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_waited_preload_cannot_be_reissued_before_the_readers(linked_values, partial):
+  program = deepcopy(linked_values["cu_preload_tail_n3"])
+  words, policy, _, _ = program
+  if partial:
+    policy["actions"][0]["byte_length"] -= 2
+    code = "CU_OPERAND_SOURCE"
+  else:
+    words[words.index(csr("event.wait", 0)) + 1] = csr("cu.action.submit", 0)
+    code = "CU_OPERAND_REFILL"
+  with pytest.raises(PackageError) as rejected:
+    _values(program)
+  assert rejected.value.code == code, rejected.value

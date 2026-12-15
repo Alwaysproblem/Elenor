@@ -20,6 +20,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   uint,
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
+from hardware.coral_nexus.verification.checkers.cu_reuse_check import check_frame_reuse
 from hardware.coral_nexus.verification.checkers.cu_selection_check import (
   Selection,
   check_isolation,
@@ -40,12 +41,23 @@ def _missing(reason: str) -> NoReturn:
 
 def _admitted_views(admission: dict, kernel: dict) -> dict[int, dict]:
   bindings = kernel["setup_policy"]["bindings"]
-  views = {v["desc_index"]: v for v in admission["bindings"]}
+  views = {uint(v, "desc_index"): v for v in admission["bindings"]}
   regions = {r["name"]: r for r in kernel["frame_envelope"]["regions"]}
-  if len(views) != len(bindings) or len({v["binding_id"] for v in views.values()}) != len(bindings):
+  if (
+    len(admission["bindings"]) != len(bindings)
+    or len(views) != len(bindings)
+    or any(i not in views for i in range(len(bindings)))
+    or len({v["binding_id"] for v in views.values()}) != len(bindings)
+  ):
     fail("W1 descriptor set differs from sealed bindings")
   for i, operand in enumerate([*kernel["ins"], *kernel["outs"]]):
     region, view = regions[operand["actual_view"]], views[i]
+    access = bindings[i]["access"]
+    if (uint(view, "readable", 1), uint(view, "writable", 1)) != (
+      int("r" in access),
+      int("w" in access),
+    ):
+      fail("W1 binding permissions differ from sealed access")
     if (
       view["frame_offset"] != region["offset"]
       or view["bytes"] != region["size_bytes"]
@@ -501,7 +513,14 @@ def _r5_waits(common: list[dict], actions: list[dict], policy: dict) -> dict[int
   return releases
 
 
-def _visible_stores(move: dict, proof: dict, vectors: list[dict], base: int, read_done: int) -> int | None:
+def _visible_stores(
+  move: dict,
+  proof: dict,
+  vectors: list[dict],
+  base: int,
+  read_done: int,
+  exact: dict[int, dict] | None = None,
+) -> int | None:
   """The bus carries aligned spans. Match each exact final store by its own dynamic ordinal."""
   lo = base + move["frame_offset"]
   hi = lo + move["length"]
@@ -509,6 +528,13 @@ def _visible_stores(move: dict, proof: dict, vectors: list[dict], base: int, rea
   for v in vectors:
     if not v["write"] or v["address"] >= hi or v["address"] + v["length"] <= lo:
       continue
+    # In a reuse window the bank strobes authenticate the exact interval.
+    # A disjoint scratch write can share this aligned bus row with Y.
+    if exact is not None:
+      span = exact[v["op_seq"]]
+      start = base + span["frame_offset"]
+      if start >= hi or start + span["byte_length"] <= lo:
+        continue
     if v["closed"] >= move["accepted"] and v["accepted"] <= read_done:
       fail("Frame source reused before local read closure or store not visible before submit")
     if v["closed"] < move["accepted"]:
@@ -606,7 +632,7 @@ def check_r5_delivery(
   retired: list[tuple[int, NativeRetirement]],
   passive: Path,
   plans: dict[int, Selection],
-) -> tuple[list[dict], dict | None]:
+) -> tuple[list[dict], dict | None, dict | None]:
   """After read_pair: reconcile proved value intervals with real P1 and Group delivery."""
   from hardware.coral_nexus.verification.checkers.cu_multi_check import _window
   from hardware.coral_nexus.verification.checkers.cu_pipeline_check import check_r5_slices
@@ -638,16 +664,20 @@ def check_r5_delivery(
     check_isolation(common, tasks[0], facts, retired)
   preload = multi and not rejected and bool(progress.get("operand_slices"))
   short = not rejected and any(chain["family"] == "c048_tm12" for chain in policy["chains"])
-  if preload or short:
+  reuse = not rejected and "frame_reuse" in progress
+  reuse_ranges = []
+  if preload or short or reuse:
     owners = {t["owner"]["ctx_slot"]: t["owner"]["ctx_generation"] for t in tasks}
+  if preload or short:
     _pe_masks(rows, progress, policy, owners, multi)
-  if short:
-    _, writes = read_r5_entry(
+  if short or reuse:
+    writes = read_r5_entry(
       passive.parent / "probe/r5_entry.jsonl",
       instances=instances,
       last_edge=window["status"]["0"]["posedge_count"],
-    )
+    )[1]
     _store_masks(writes, progress["vector_stores"], facts["frame_bases"], owners, program.setup.text_base)
+  exact = {s["seq"] - 1: s for s in progress["vector_stores"]} if reuse else None
   releases = _r5_waits(common, facts["actions"], policy) if multi else {}
   result = []
   for task in tasks:
@@ -714,6 +744,12 @@ def check_r5_delivery(
       check_selection(plans[ctx], ctx, policy, facts, actions, vectors, releases, retired)
     if rejected:
       continue
+    if reuse:
+      reuse_ranges.extend(
+        check_frame_reuse(
+          path["frame_reuse"], program, task, common, facts, moves, releases, vectors, writes, retired
+        )
+      )
     outgoing = [m for m in moves if not m["inbound"]]
     if len(outgoing) != len(path["deliveries"]):
       fail("missing or extra output transfer")
@@ -730,7 +766,7 @@ def check_r5_delivery(
       ack = max(leg["remote_ack"] for leg in legs)
       if not read_done < ack < move["terminal"] < move["published"] < ready:
         fail("premature output delivery")
-      visible = _visible_stores(move, proof, vectors, facts["frame_bases"][ctx], read_done)
+      visible = _visible_stores(move, proof, vectors, facts["frame_bases"][ctx], read_done, exact)
       result.append({
         "ctx_slot": ctx,
         "ctx_generation": gen,
@@ -749,4 +785,11 @@ def check_r5_delivery(
   slices = None
   if preload:
     slices = check_r5_slices(rows, common, facts, program, progress, launch.inputs, retired)
-  return result, slices
+  reuse_report = None
+  if reuse_ranges:
+    reuse_report = {
+      "schema": "cn_cu_frame_reuse_execution/v1",
+      "run": rows[0]["run"],
+      "ranges": reuse_ranges,
+    }
+  return result, slices, reuse_report

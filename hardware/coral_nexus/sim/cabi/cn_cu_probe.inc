@@ -583,6 +583,13 @@ void cu_shared(std::ostream& out, Root* root) {
         << +TAP(vec_write) << ",\"ctx_slot\":" << TAP(vec_slot) << ",\"ctx_generation\":" << TAP(vec_gen)
         << ",\"op_seq\":" << TAP(vec_seq) << ",\"subop\":" << +TAP(vec_subop)
         << ",\"address\":" << TAP(vec_addr) << ",\"length\":" << TAP(vec_size);
+#ifdef CN_CU_R5_EXEC
+    if (TAP(vec_write) && (TAP(vec_start) || TAP(vec_blocked))) {
+      out << ",\"mask\":" << TAP(vec_wmask)
+          << ",\"interlock\":" << +TAP(vec_interlock)
+          << ",\"injected\":" << +TAP(vec_store_injected);
+    }
+#endif
 #ifdef CN_CU_MULTI
     if (!TAP(vec_write) && (TAP(vec_rsp) || TAP(vec_blocked))) {
       out << ",\"mask\":" << TAP(vec_mask) << ",\"data\":";
@@ -591,6 +598,10 @@ void cu_shared(std::ostream& out, Root* root) {
     }
     if (TAP(vec_rsp) || (!TAP(vec_write) && TAP(vec_blocked)))
 #else
+#ifdef CN_CU_R5_EXEC
+    // N1 blocked cycles can precede response validity. Only sample the real handoff.
+    if (TAP(vec_rsp) && !TAP(vec_write)) out << ",\"mask\":" << TAP(vec_mask);
+#endif
     if (TAP(vec_rsp))
 #endif
       out << ",\"matched\":" << +TAP(vec_match) << ",\"status\":" << +TAP(vec_state);

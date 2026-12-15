@@ -247,6 +247,10 @@ module coral_tile_scalar_top
   logic [PROG_SLOTS-1:0][5:0] cu_op_counts,cu_view_counts;
   logic [PROG_SLOTS-1:0][3:0] cu_chain_counts;
   logic [PROG_SLOTS-1:0] cu_slot_supported;
+  logic [1:0] cu_frame_valid;
+  logic [1:0][1:0] cu_store_valid,cu_store_hold;
+  logic [1:0][1:0][15:0] cu_store_gen;
+  logic [1:0][1:0][31:0] cu_store_addr,cu_store_mask;
   logic [3:0] cu_r5_reject;
   logic [3:0][7:0] cu_r5_vl;
   cu_r5_slice_pkg::supply_t cu_supply;
@@ -1962,8 +1966,20 @@ module coral_tile_scalar_top
 `endif
   // core req -> lsu req adaptation
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_smem
+`ifdef CN_CU_R5_EXEC
+    // Only gate the first W4 acceptance. The scalar record (including
+    // all of its bank pieces) and its completion then drain independently.
+    assign cu_store_valid[c][0]=smem_req_valid[c] && lsu_req[c].write && !lsu_req[c].fence;
+    assign cu_store_gen[c][0]=lsu_req[c].owner.ctx_generation;
+    assign cu_store_addr[c][0]=lsu_req[c].address;
+    assign cu_store_mask[c][0]=lsu_req[c].owner.ctx_slot==32'(c) ?
+                               (32'd1 << lsu_req[c].byte_count)-32'd1 : '0;
+    assign lsu_req_valid[c]=smem_req_valid[c] && !cu_store_hold[c][0];
+    assign smem_req_ready[c]=lsu_req_ready[c] && !cu_store_hold[c][0];
+`else
     assign lsu_req_valid[c] = smem_req_valid[c];
     assign smem_req_ready[c] = lsu_req_ready[c];
+`endif
     assign lsu_req[c] = '{
       owner: '{
         ctx_slot: smem_req_owner_slot[c*32 +: 32],
@@ -2060,7 +2076,22 @@ module coral_tile_scalar_top
     if(!rst_n || !cu_hold_rsp) cu_read_age<=0;
     else cu_read_age<=cu_read_age+1;
   end
+`ifdef CN_CU_R5_EXEC
+  logic [CONTEXT_COUNT-1:0] cu_launch_enable;
+  for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_cu_store_launch
+    // The held DBus owner survives into B_WAIT, but vec_req is offered
+    // only in B_LAUNCH. Never use the next Core payload for its enables.
+    assign cu_store_valid[c][1]=cu_bridge_valid[c] && vec_req[c].write;
+    assign cu_store_gen[c][1]=vec_req[c].owner.ctx_generation;
+    assign cu_store_addr[c][1]=vec_req[c].address;
+    assign cu_store_mask[c][1]=vec_req[c].owner.ctx_slot==32'(c) &&
+        vec_req[c].size!=0 && vec_req[c].size<=32 ? vec_req[c].wmask : '0;
+    assign cu_launch_enable[c]=!cu_hold_req && !cu_store_hold[c][1];
+  end
+  assign vec_valid=cu_bridge_valid & cu_launch_enable;
+`else
   assign vec_valid=cu_hold_req ? '0 : cu_bridge_valid;
+`endif
   assign vec_rsp_ready=cu_wait_rsp ? '0 : cu_bridge_ready;
 `endif
   vec_dbus_bridge #(.CONTEXT_COUNT(CONTEXT_COUNT)) u_vec_bridge (
@@ -2071,7 +2102,11 @@ module coral_tile_scalar_top
     .vdbus_wdata_i(vdbus_wdata), .vdbus_wmask_i(vdbus_wmask),
     .vdbus_owner_i(vdbus_owner), .vdbus_rdata_o(vdbus_rdata),
 `ifdef CN_CU_EXEC_N1
+`ifdef CN_CU_R5_EXEC
+    .vec_valid_o(cu_bridge_valid), .vec_ready_i(vec_ready & cu_launch_enable), .vec_req_o(vec_req),
+`else
     .vec_valid_o(cu_bridge_valid), .vec_ready_i(cu_hold_req ? '0 : vec_ready), .vec_req_o(vec_req),
+`endif
     .vec_rsp_valid_i(cu_wait_rsp ? '0 : vec_rsp_valid), .vec_rsp_ready_o(cu_bridge_ready),
 `else
     .vec_valid_o(vec_valid), .vec_ready_i(vec_ready), .vec_req_o(vec_req),

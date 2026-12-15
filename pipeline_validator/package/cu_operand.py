@@ -189,6 +189,25 @@ class _Source:
   base: int
   stride: int
   width: int
+  move_begin: int
+  move_end: int
+
+  def boundary(self, address: int, k: int) -> tuple[int, bool]:
+    """Count whole rows to the left; padding between rows is not a cut."""
+    if address <= self.base:
+      return 0, False
+    row, delta = divmod(address - self.base, self.stride)
+    if row >= k:
+      return k, False
+    return row + (delta >= self.width), 0 < delta < self.width
+
+
+@dataclass(slots=True)
+class _Readers:
+  start: int
+  end: int
+  remaining: int
+  incarnations: dict[_Source, int]
 
 
 class SliceProof:
@@ -212,8 +231,12 @@ class SliceProof:
             view["offset"] + spec[f"{prefix}_offset"],
             spec[f"{prefix}_stride"],
             2 * spec["n" if side else "m"],
+            view["pc_begin"] if view["writable"] else 0,
+            view["pc_end"],
           )
         )
+    self._readers: dict[tuple[int, int], _Readers] = {}
+    self._phase: int | None = None
     self._generation = 0
     self._windows: list[_Source] = []
     self._next = [1] * len(chains)
@@ -223,6 +246,7 @@ class SliceProof:
     self.slices: list[dict[str, int]] = []
 
   def begin(self, phase: int, generation: int) -> None:
+    self._phase = phase
     self._generation = generation
     self._windows = self._sources.get(phase, [])
     self._versions.clear()
@@ -230,13 +254,63 @@ class SliceProof:
   def release(self, pc: int) -> None:
     if self._groups:
       raise PackageError("CU_OPERAND_COUNT", f"ELF.text+{pc:#x}", "grant closed with unconsumed input")
+    self._phase = None
     self._windows = []
 
   def waited(self, chain: int) -> None:
     self._next[chain] += 1
     self._cursor[chain] = 0
 
-  def load(self, start: int, length: int, reg: int, pc: int, seq: int) -> bool:
+  def unlocked(self, start: int, end: int, pc: int, code: str = "CU_OPERAND_REFILL") -> None:
+    # The ingress tracks an entire actual MOVE through the last covered row,
+    # even when only one part of that MOVE is about to change purpose.
+    if any(start < r.end and r.start < end for r in self._readers.values()):
+      raise PackageError(code, f"ELF.text+{pc:#x}", "preload consumers still need this MOVE")
+
+  def submit(self, owner: tuple[int, int], start: int, end: int, pc: int) -> None:
+    """Match actual inbound bytes to consumers, independently of action dependencies."""
+    self.unlocked(start, end, pc)
+    path = f"ELF.text+{pc:#x}"
+    if any(action == owner[0] for action, _ in self._readers):
+      raise PackageError("CU_OPERAND_REFILL", path, "event still pins an earlier MOVE")
+    consumers: dict[int, dict[_Source, int]] = {}
+    cuts = set()
+    for phase, sources in self._sources.items():
+      for source in sources:
+        if not source.move_begin <= pc < source.move_end:
+          continue
+        k = self._specs[source.chain]["k"]
+        first, cut_start = source.boundary(start, k)
+        last, cut_end = source.boundary(end, k)
+        if cut_start or cut_end:
+          cuts.add(phase)
+        if last > first:
+          consumers.setdefault(phase, {})[source] = last - first
+    if self._phase is not None and self._phase in consumers:
+      rows = consumers[self._phase]
+      cut = self._phase in cuts
+    else:
+      if len(consumers) > 1:
+        raise PackageError("CU_OPERAND_SOURCE", path, "ambiguous preload phase")
+      rows = next(iter(consumers.values()), {})
+      cut = bool(cuts)
+    if cut:
+      raise PackageError("CU_OPERAND_SOURCE", path, "MOVE cuts a preload row")
+    if rows:
+      self._readers[owner] = _Readers(start, end, sum(rows.values()), dict.fromkeys(rows, 0))
+
+  def finish(self, pc: int) -> None:
+    if self._readers:
+      raise PackageError("CU_OPERAND_SOURCE", f"ELF.text+{pc:#x}", "unconsumed preload source")
+
+  def ordinary_load(self, start: int, length: int, pc: int) -> None:
+    self.unlocked(start, start + length, pc, "CU_OPERAND_LOAD")
+    if any(src.begin <= pc < src.end for windows in self._sources.values() for src in windows):
+      raise PackageError("CU_OPERAND_LOAD", f"ELF.text+{pc:#x}", "non-preload at a preload site")
+
+  def load(
+    self, start: int, length: int, reg: int, pc: int, seq: int, owner: tuple[int, int] | None
+  ) -> bool:
     """Classify a settled input VLE. The matching PC alone cannot choose a reader."""
     if not self._windows and any(
       src.begin <= pc < src.end for windows in self._sources.values() for src in windows
@@ -259,9 +333,18 @@ class SliceProof:
     if match is None:
       if site:
         raise PackageError("CU_OPERAND_ROW", f"ELF.text+{pc:#x}", "wrong side, row, width or stale K")
+      self.ordinary_load(start, length, pc)
       return False
     source, k = match
     chain = source.chain
+    readers = self._readers.get(owner) if owner is not None else None
+    if (
+      readers is None
+      or start < readers.start
+      or start + length > readers.end
+      or readers.incarnations.get(source) not in (0, self._next[chain])
+    ):
+      raise PackageError("CU_OPERAND_SOURCE", f"ELF.text+{pc:#x}", "no matching live MOVE consumer")
     spec, action = self._specs[chain], self._actions[chain]
     width = spec["slice_k"]
     index = k // width
@@ -297,6 +380,13 @@ class SliceProof:
       raise PackageError("CU_OPERAND_ROW", f"ELF.text+{pc:#x}", "repeated operand row")
     group.registers[row] = reg
     record["last_load_seq"] = seq
+    # Each (chain, side, K) occurs at most once in this incarnation: a
+    # duplicate either hits registers above or falls behind the MAC cursor.
+    readers.incarnations[source] = self._next[chain]
+    readers.remaining -= 1
+    if not readers.remaining:
+      assert owner is not None
+      del self._readers[owner]
     return True
 
   def mac(

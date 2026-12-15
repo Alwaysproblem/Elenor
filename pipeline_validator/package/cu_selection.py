@@ -133,6 +133,10 @@ def audit_selection(
       first.move,
     ):
       raise PackageError("CU_SELECTION_SOURCE", "outputs", "ambiguous selector provenance")
+    # Optional proof records (notably frame_reuse) must be present on every
+    # path or none. Previously demoted case fields still belong to the schema.
+    if ("frame_reuse" in report) != ("frame_reuse" in common):
+      raise PackageError("CU_UNPROVED_CONTROL_FLOW", "outputs", "selection changes proof fields")
     case = {}
     for key, value in report.items():
       if key in common:

@@ -142,8 +142,9 @@ module vec_dbus_bridge
   logic resp_match;
   logic [CONTEXT_COUNT-1:0] is_cur;
 
+  assign launch_fire = |(vec_valid_o & vec_ready_i);
+
   always_comb begin : launch_view
-    launch_fire = 1'b0;
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
       is_cur[c] = (st == B_LAUNCH) && (cur == c);
       vec_valid_o[c] = is_cur[c];
@@ -157,7 +158,6 @@ module vec_dbus_bridge
         vec_req_o[c].wdata = cur_wdata;
         vec_req_o[c].wmask = cur_wmask;
       end
-      launch_fire = launch_fire || (vec_valid_o[c] && vec_ready_i[c]);
       vec_rsp_ready_o[c] = (st == B_WAIT) && (cur == c);
     end
   end

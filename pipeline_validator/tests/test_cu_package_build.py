@@ -1795,3 +1795,53 @@ def test_rehashed_selection_cannot_hide_a_bad_second_path(selected_release, slot
   with pytest.raises(PackageError) as builder:
     seal(package, **args)
   assert loader.value.code == builder.value.code == code
+
+
+@pytest.fixture(scope="module")
+def recycled_release(tmp_path_factory: pytest.TempPathFactory) -> Path:
+  root = tmp_path_factory.mktemp("cu-recycle-input") / "release"
+  proc = build("cu_recycle_input_v3", CU, root)
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+  return root
+
+
+@pytest.mark.parametrize("slot", ["A", "B"])
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("lost_reader", "CU_PROGRESS_MISMATCH"),
+    ("early_epoch", "CU_FRAME_REUSE"),
+    ("skip_write", "CU_UNINITIALIZED_READ"),
+    ("grow_scratch", "CU_FRAME_RESOURCE"),
+    ("relabel", "CU_FRAME_ENVELOPE_MISMATCH"),
+    ("overlap", "CU_FRAME_REUSE"),
+  ],
+)
+def test_rehashed_recycle_is_still_bound_to_the_original_frame(recycled_release, slot, defect, code):
+  package, args = _load_args(recycled_release, CU, slot)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  prior, scratch, _ = kernel["setup_policy"]["views"]
+  report = json.loads((recycled_release / slot / "cu_progress.json").read_bytes())
+  assert package["resource_manifest"]["scratch_bytes"] == 0
+  if defect == "lost_reader":
+    report["frame_reuse"]["ranges"][0]["prior_reads"].clear()
+    kernel["cu_progress"]["sha256"] = report_digest(report)
+  elif defect == "early_epoch":
+    scratch["pc_begin"] -= 4
+  elif defect == "skip_write":
+    text = bytearray(verify_image(package, args["image_bytes"]))
+    struct.pack_into("<I", text, scratch["pc_begin"], _addi(0, 0, 0))
+    _replace_text(package, args, bytes(text))
+  elif defect == "grow_scratch":
+    package["resource_manifest"]["scratch_bytes"] = scratch["byte_length"]
+  elif defect == "relabel":
+    kernel["frame_envelope"]["regions"][0]["kind"] = "scratch"
+  else:
+    prior["pc_end"] = scratch["pc_end"]
+  _renew_index(package, args["slot_freeze"])
+  verify(package)
+  with pytest.raises(PackageError) as loader:
+    load_text(encode(package), **args)
+  with pytest.raises(PackageError) as builder:
+    seal(package, **args)
+  assert loader.value.code == builder.value.code == code

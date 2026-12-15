@@ -100,7 +100,7 @@ def test_older_read_write_obligations(tmp_path_factory):
     "helper_order",
     ("top/helper_mfe_order.sv", "top/tb/tb_cu_helper_order.sv"),
     "CU_ORDER_ASSERT",
-    4,
+    7,
     tmp_path_factory,
   )
 
@@ -193,6 +193,11 @@ def test_r5_publication_needs_live_owner_and_all_current_waits(tmp_path_factory)
     "t032-redirect.patch": "redirect accepted MOVE",
     "t032-credit.patch": "snapshot identity",
     "t032-frame.patch": "wide Frame generation",
+    "t033-rollover.patch": "CPU base wrap",
+    "t033-unknown.patch": "unresolved bridge backing",
+    "t033-generation.patch": "stale placement key",
+    "t033-mixed.patch": "old stored generation",
+    "t033-wait.patch": "stale WAIT epoch",
   }
   bench = Bench(
     "tb_cu_publication",

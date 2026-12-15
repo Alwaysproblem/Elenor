@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -132,7 +132,7 @@
+     // The sole issue head supplies the selected Context's W1 metadata
+     // for WAIT as well as SUBMIT. Old-key cancel/release remains separate.
+     if(rst_n && wait_valid_i && (wait_owner_i!=live_owner_i[wr/EVENTS] ||
+-        fg[wr]!=frame_gen_i || epoch[wr]!=program_epoch_i)) wait_fault_o=1;
++        fg[wr]!=frame_gen_i)) wait_fault_o=1;
+ `endif
+     wait_can_issue_o=rst_n && wait_valid_i && !wait_fault_o;
+     wait_key_o=key[wr];

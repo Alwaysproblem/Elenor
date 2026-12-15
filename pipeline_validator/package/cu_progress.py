@@ -19,6 +19,7 @@ from typing import Any, NoReturn
 
 from ..cosim.tile_port import ContextKey, TaskKey
 from .binding_ir import H, PackageError, canonical, mode_tables
+from .cu_lifetime import FrameReuse
 from .cu_operand import OperandProof, SliceProof, operand_stream
 from .cu_operation import ChainBinding, MatrixParent, OperationSelector, PhaseGrant
 from .cu_policy_contract import (
@@ -182,7 +183,7 @@ class Memory:
         return r
     _fail("CU_FRAME_RANGE", pc, f"[{start},{start + length}) is not inside one Frame region")
 
-  def put(self, a: int, b: int, v: Value) -> None:
+  def put(self, a: int, b: int, v: Value | None) -> None:
     parts = []
     for lo, hi, old in self.runs:
       if hi <= a or lo >= b:
@@ -192,7 +193,8 @@ class Memory:
           parts.append((lo, a, old))
         if b < hi:
           parts.append((b, hi, old))
-    parts.append((a, b, v))
+    if v is not None:
+      parts.append((a, b, v))
     parts.sort(key=lambda x: x[0])
     self.runs = []
     for lo, hi, old in parts:
@@ -532,6 +534,7 @@ def inspect_cu_progress(
   terminal_limit = None
   single_instance = False
   node = None
+  epochs: list[dict] = []
   if multi or v3:
     from ..cosim.cu_budget import CuCapacity
 
@@ -540,11 +543,12 @@ def inspect_cu_progress(
     if v3:
       checked = check_r5_policy(policy, target, len(text))
       policy_sha256 = hashlib.sha256(checked).hexdigest()
-      from .cu_frame import validate_frame_envelope
+      from .cu_frame import frame_epochs, validate_frame_envelope
 
       validate_frame_envelope(frame_envelope, "$")
       if frame_envelope["reserved_bytes"] != policy["frame_bytes"]:
         raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope.reserved_bytes")
+      epochs = frame_epochs(frame_envelope, policy["views"])
       _check_r5_supported_subset(policy, target)
       node = selection_node(policy)
       single_instance = target["capabilities"]["physical_instance_count"] == 1
@@ -605,6 +609,7 @@ def inspect_cu_progress(
       terminal_limit,
       single_instance,
       OutputProof(policy, selection) if selection else fixed_proof,
+      FrameReuse(epochs) if epochs else None,
     )
 
   return replay() if node is None else audit_selection(node, replay)
@@ -623,6 +628,7 @@ def _replay(
   terminal_limit: int | None,
   single_instance: bool,
   proof: OutputProof | None,
+  reuse: FrameReuse | None,
 ) -> CuProgressInspection:
   multi = policy.get("schema") == OPERATION_SCHEMA
   v3 = proof is not None
@@ -832,14 +838,18 @@ def _replay(
     return start, r
 
   def load(reg: int, delta: int, length: int, align: int) -> Value:
-    start, _ = address(reg, delta, length, align)
+    start, region = address(reg, delta, length, align)
     if reg != 2:
       check_view(start, length, write=False)
     check_frame(start, length)
+    if reuse is not None and region["kind"] == "input":
+      reuse.load(start, start + length, op, pc, seq)
     v = memory.get(start, start + length, pc)
     if proof is not None:
       term = proof.check_width(v.term, align, pc).shift(start // align)
-      if slices is not None and op == "vle16.v" and slices.load(start, length, rd, pc, seq):
+      if slices is not None and op == "vle32.v":
+        slices.ordinary_load(start, length, pc)
+      if slices is not None and op == "vle16.v" and slices.load(start, length, rd, pc, seq, v.owner):
         if v.tag != "input" or lmul not in (1, 2) or rd % 2:
           _fail("CU_OPERAND_LOAD", pc, "expected a settled BF16 input and aligned register group")
         return Value("operand", term=term)
@@ -876,7 +886,9 @@ def _replay(
     check_frame(start, length, v)
     if selection is not None and selection.submit_seq is None:
       _fail("CU_SELECTION_DOMAIN", pc, "Frame store before guarded MOVE")
-    if r["kind"] == "input" or v.tag in ("unknown", "frame", "operand", "choice"):
+    if v.tag in ("unknown", "frame", "operand", "choice") or (
+      r["kind"] == "input" and (reuse is None or not reuse.store(start, start + length, op, pc, seq))
+    ):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
     if proof is not None:
       term = proof.literal(align, v.n) if v.tag == "const" and v.n is not None else v.term
@@ -953,6 +965,14 @@ def _replay(
     w = words[i]
     op = forms[i]
     seq += 1
+    if reuse is not None and pc in reuse.starts:
+      # Enter once, even when a loop's branch lies past the last permitted
+      # access. The backedge cannot restore the preceding input lifetime.
+      for epoch in reuse.starts.pop(pc):
+        check_frame(epoch.start, epoch.end - epoch.start)
+        if slices is not None:
+          slices.unlocked(epoch.start, epoch.end, pc)
+        epoch.enter(memory)
     if matrix.selected is not None and op not in _PARENTS:
       _fail("CU_SELECT_PENDING", pc, "only the adjacent matrix parent can consume a selector")
     if (
@@ -984,6 +1004,8 @@ def _replay(
       if n != trip[active_loop] - iteration:
         _fail("CU_UNPROVED_CONTROL_FLOW", pc, "inconsistent induction")
       if n:
+        if reuse is not None:
+          reuse.backedge(active_loop * 4, pc)
         iteration += 1
         i = active_loop
         continue
@@ -1074,6 +1096,10 @@ def _replay(
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
           check_view(off, size, write=incoming)
           check_frame(off, size)
+          if incoming and reuse is not None:
+            reuse.inbound(off, off + size, pc)
+          if incoming and slices is not None:
+            slices.submit((rs, issued[e] + 1), off, off + size, pc)
           if incoming and stream is not None:
             stream.submit(rs, pc)
           if not incoming:
@@ -1133,7 +1159,7 @@ def _replay(
         site["depends_on"] = sorted(seen - {rs})
         waited[rs] += 1
         if row["kind"] == "move" and row["direction"] == "l2_to_frame":
-          source = (producer, waited[rs]) if stream is not None else None
+          source = (producer, waited[rs]) if stream is not None or slices is not None else None
           incoming_term = (
             proof.ingress(producer, waited[rs], off, completed.l2_offset, seq, pc) if proof else None
           )
@@ -1215,6 +1241,8 @@ def _replay(
           or any(not waited[e] for e in event_action)
         ):
           _fail("CU_TERMINATOR", pc, "STOP must be last, zero and have no open obligations")
+        if slices is not None:
+          slices.finish(pc)
       else:
         _fail("CU_CARRIER_FORM", pc, "legacy helper is not a CU action")
     elif op in ("lui", "addi", "add", "xor", "slli"):
@@ -1546,6 +1574,10 @@ def _replay(
       report["stack_top"] = proven_stack_top
       report["vector_stores"] = vector_stores
       report["mac_steps"] = mac_steps
+      if reuse is not None:
+        recycled = [epoch.report() for epoch in reuse.epochs if epoch.stores]
+        if recycled:
+          report["frame_reuse"] = {"schema": "cn_cu_frame_reuse/v1", "ranges": recycled}
       if slices is not None:
         report["operand_slices"] = slices.slices
     report["matrix_parents"] = [

@@ -180,6 +180,17 @@
                       (cu_stack_tops[phys]<=cu_frame_bytes[phys]) &&
                       (cu_stack_tops[phys][3:0]==4'd0) &&
                       !(cu_stack_lows[phys]==cu_stack_tops[phys] && cu_stack_tops[phys]!=32'd0);
+    // W1 installs one scalar/vector window and the matching MFE placement.
+    // CPU addresses are comparable only within that entry's full owner.
+    assign cu_frame_valid[c]=w1_ticket_ready && frame_gen_match && sp_bounds_ok &&
+        saved_owner_valid[c] && saved_owner_gen[c]==core_per_ctx_gen[c*16+:16] &&
+        64'(saved_owner_gen[c])==ep_place_ctx_gen[c*64+:64] &&
+        saved_exec_epoch[c]==identity[384+:64] &&
+        saved_lg[c]==ep_ctx_owner[c].task_key.launch_generation &&
+        saved_rlg[c]==ep_ctx_owner[c].task_key.root_launch_generation &&
+        saved_do[c]==ep_ctx_owner[c].task_key.dispatch_ordinal &&
+        saved_tid[c]==ep_ctx_owner[c].task_key.task_id &&
+        saved_ch[c]==ep_ctx_owner[c].task_key.context_handle;
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
       .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
       .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam] && cu_slot_supported[phys]),
@@ -239,7 +250,9 @@
   // W4 accepts one aligned bus request at a time. The PC, owner and
   // requested byte enables are valid at that handshake, not at retirement.
   wire cu_vslot=cu_vctx[0];
-  wire cu_read_request=cu_vheld && !cu_vwrite && vec_valid[cu_vslot] && vec_ready[cu_vslot];
+  // Both request holds apply only to stores. For reads, B_LAUNCH and
+  // W4 ready are the exact handshake, independent of the store gate.
+  wire cu_read_request=cu_vheld && !cu_vwrite && cu_bridge_valid[cu_vslot] && vec_ready[cu_vslot];
   wire cu_line_valid=cu_vheld && !cu_vwrite && !cu_hold_rsp &&
                      vec_rsp_valid[cu_vslot] && cu_bridge_ready[cu_vslot];
   wire cu_line_match=cu_vctx<CONTEXT_COUNT && vec_rsp[cu_vslot].owner==cu_vec_owner &&
@@ -251,6 +264,9 @@
     .stream_i(cu_stream),.generation_i(core_per_ctx_gen),.phase_i(cu_phase_id),
     .phase_ordinal_i(cu_granted_phase),.mapping_i(cu_mapping),.sources_i(cu_sources),
     .incarnation_i(cu_incarnation),.frame_base_i(core_launch_a0_data),.text_base_i(lc_ctx_program_text_base),
+    .frame_valid_i(cu_frame_valid),.frame_gen_i(ep_place_arena_gen),.frame_size_i(ep_place_reserved),
+    .store_valid_i(cu_store_valid),.store_gen_i(cu_store_gen),.store_addr_i(cu_store_addr),
+    .store_mask_i(cu_store_mask),.store_hold_o(cu_store_hold),
     .offer_i(cu_input_offer && cu_stream[hx_ctx]),.accepted_i(cu_input_accept),.ctx_i(hx_ctx),
     .move_pc_i(cu_move_pc),
     .move_txn_i(cu_desc.txn_id),.base_i(cu_input_base),.length_i(cu_desc.bytes),.event_i(cu_action[12][4:0]),
@@ -258,7 +274,10 @@
     .req_fire_i(cu_read_request),.req_ctx_i(cu_vslot),.req_gen_i(cu_vec_owner.ctx_generation),
     .req_addr_i(cu_vaddr),.req_pc_i(vec_req[cu_vslot].pc),.req_mask_i(vec_req[cu_vslot].wmask),
     .req_seq_i(cu_vec_owner.owner_op_seq),.req_sub_i(cu_vec_owner.subop_id),
-    .rsp_valid_i(cu_line_valid),.rsp_ctx_i(cu_vslot),.rsp_match_i(cu_line_match),
+    // A malformed wide slot must not alias the held C2 lane when the
+    // terminal is ISOLATED (so the success-only cu_line_match is false).
+    .rsp_valid_i(cu_line_valid),.rsp_ctx_i(vec_rsp[cu_vslot].owner.ctx_slot==cu_vctx ? cu_vslot : !cu_vslot),
+    .rsp_match_i(cu_line_match),
     .rsp_gen_i(vec_rsp[cu_vslot].owner.ctx_generation),.rsp_seq_i(vec_rsp[cu_vslot].owner.owner_op_seq),
     .rsp_mask_i(vec_rsp[cu_vslot].bmask),.rsp_sub_i(vec_rsp[cu_vslot].owner.subop_id),
     .rsp_data_i(vec_rsp[cu_vslot].data),.stall_o(cu_fill_stall),.fault_o(cu_fill_fault),

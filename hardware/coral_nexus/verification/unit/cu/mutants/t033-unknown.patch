@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -293,7 +293,7 @@
+   for(genvar i=0;i<2;i++) begin
+ `ifdef CN_CU_R5_EXEC
+     assign backing_bus[(ROWS+2*C+i)*64+:64]=backing[bridge_ctx_i[i][0]];
+-    assign bridge_ctx_known[i]=bridge_ctx_i[i]<C && named[bridge_ctx_i[i][0]];
++    assign bridge_ctx_known[i]=named[bridge_ctx_i[i][0]];
+ `else
+     assign backing_bus[(ROWS+2*C+i)*64+:64]=64'(bridge_ctx_i[i]);
+     assign bridge_ctx_known[i]=bridge_ctx_i[i]<C;

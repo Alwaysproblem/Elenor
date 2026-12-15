@@ -12,6 +12,11 @@ module tb_cu_publication;
   bit ctx=1, view_ok=1, mfe_ready=1, credit=1;
   word_t [1:0] epoch, frame_gen;
   wire [1:0] outstanding;
+  bit [31:0] frame_cpu;
+  bit [3:0] early_live, early_known;
+  bit [3:0][31:0] early_start, early_len;
+  bit [1:0] bridge_live, bridge_write;
+  bit [1:0][31:0] bridge_ctx, bridge_addr, bridge_len;
   bit [15:0] issue_gen=GEN;
   owner_t [1:0] owners;
   c040_endpoint_pkg::launch_desc_t [63:0] views;
@@ -26,7 +31,7 @@ module tb_cu_publication;
   int checks;
 
   cu_tile_issue dut(.clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(ctx),.inst_i(inst),.rs_i(rs),
-    .frame_cpu_i('0),.current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i('1),.end_drain_i('1),
+    .frame_cpu_i(frame_cpu),.current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i('1),.end_drain_i('1),
     .task_pairs_i('0),.chain_valid_i(1'b0),.chain_i('0),.phase_ordinal_i('0),.direct_drained_i('0),
     .open_o(),.active_chains_o(),.parent_chain_o(),.move_view_ok_i(view_ok),.move_offset_o(),.move_len_o(),
     .granted_phase_o(),.parent_route_o(),.parent_txn_o(),.incarnation_o(),
@@ -34,9 +39,11 @@ module tb_cu_publication;
     .owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i(epoch),.frame_gen_i(frame_gen),
     .frame_size_i({64'd192,64'd192}),.redirect_i(redirect),
     .action_valid_i(1'b1),.a(action),.bind_cap_i(cap),.chain_ordinal_i('0),.input_mask_i('0),
-    .output_mask_i(32'h8000_0001),.descs_i(views),.desc_count_i({6'd1,6'd1}),.early_live_i('0),
-    .early_known_i('0),.early_start_i('0),.early_len_i('0),.bridge_live_i('0),.bridge_write_i('0),
-    .bridge_ctx_i('0),.bridge_addr_i('0),.bridge_len_i('0),.legacy_fire_i(legacy_fire),.legacy_pass_o(passed),
+    .output_mask_i(32'h8000_0001),.descs_i(views),.desc_count_i({6'd1,6'd1}),.early_live_i(early_live),
+    .early_known_i(early_known),.early_start_i(early_start),.early_len_i(early_len),
+    .bridge_live_i(bridge_live),.bridge_write_i(bridge_write),
+    .bridge_ctx_i(bridge_ctx),.bridge_addr_i(bridge_addr),.bridge_len_i(bridge_len),
+    .legacy_fire_i(legacy_fire),.legacy_pass_o(passed),
     .ready_o(ready),.fault_o(fault),.rsp_o(rsp),.mfe_valid_o(move),.mfe_ready_i(mfe_ready),.mfe_o(desc),
     .term_valid_i(term_valid),.term_i(terminal),.term_ready_o(term_ready),.cancel_valid_o(),.cancel_txn_o(),
     .alloc_valid_o(alloc),.alloc_can_i(credit),.alloc_reject_i(1'b0),.alloc_key_o(alloc_key),.alloc_kind_o(),
@@ -128,6 +135,65 @@ module tb_cu_publication;
     tick();valid=0;wait_ready=0;
     refuse("parameters consumed twice");
   endtask
+  task automatic stalled(input string why);
+    attempt();
+    check(!move && !ready && !alloc && !fault,why);
+    tick();valid=0;
+  endtask
+
+  task automatic backing_ranges;
+    ctx=1;credit=1;mfe_ready=1;
+    // Use the same legal relative operands. Overflow of the translated
+    // CPU start and overflow of the exclusive CPU end are distinct faults.
+    frame_cpu=32'hffff_ff80;prepare(64,128,16,7);refuse("CPU base wrap");
+    frame_cpu=32'hffff_ff78;prepare(64,128,16,7);refuse("CPU end wrap");
+    frame_cpu=32'hffff_ff70;prepare(64,128,16,7);complete_move(64,128,16);
+    frame_cpu=32'h10000;
+    prepare(64,128,16,7);
+    early_live[2]=1;early_start[2]=frame_cpu+144;early_len[2]=16;
+    stalled("unresolved older core read");
+    early_known[2]=1;early_start[2]=frame_cpu+143;
+    stalled("partial overlap at last byte");
+    early_start[2]=frame_cpu+144;
+    // Unresolved foreign bridge slot (low bit 0) is NOT a disjoint owner.
+    bridge_live[1]=1;bridge_ctx[1]=2;bridge_len[1]=16;bridge_addr[1]=frame_cpu+128;
+    stalled("unresolved bridge backing");
+    bridge_ctx[1]=0;
+    // Different W1 placements share the same CPU address. While the older
+    // request is live, changing any high TaskKey bit invalidates its pin.
+    mfe_ready=0;attempt();check(move && !alloc && !ready && !fault,"independent placement");
+    tick();valid=0;mfe_ready=1;
+    owners[0].task_key.task_id[53]=1;
+    stalled("stale placement key");
+    owners[0].task_key.task_id[53]=0;
+    complete_move(64,128,16);
+    bridge_live=0;early_live=0;tick();
+
+    // Hold a durable W6 terminal, then attempt two wrong uses of it:
+    // a stale WAIT, and a different event on a prematurely reassigned Frame.
+    prepare(64,128,16,7);attempt();
+    check(move && alloc && ready && !fault,"old reservation");
+    key=alloc_key;terminal.txn_id=desc.txn_id;tick();valid=0;
+    term_valid=1;tick();term_valid=0;comp_ready=1;#1;
+    check(comp_valid && completion.key==key,"old completion");
+    tick();comp_ready=0;
+    epoch[1][48]=!epoch[1][48];inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),7);
+    wait_ready=1;valid=1;#1;
+    check(fault && ready && !wait_valid,"stale WAIT epoch");
+    tick();valid=0;wait_ready=0;epoch[1][48]=!epoch[1][48];
+    frame_gen[1]++;action[12]=8;
+    prepare(64,128,16,8);
+    stalled("old stored generation");
+    frame_gen[1]--;action[12]=7;
+    inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),7);wait_ready=1;valid=1;#1;
+    check(wait_valid && ready && !fault && wait_key==key,"old waiter lost");
+    tick();valid=0;wait_ready=0;
+    frame_gen[1]++;owners[1].task_key.task_id[51]=1;entry=2;tick();entry=0;
+    prepare(64,128,16,7);complete_move(64,128,16);
+    check(!(|outstanding),"recycled Frame left a credit");
+    frame_cpu=0;
+  endtask
+
   task automatic dynamic_ranges;
     rst_n=0;tick();rst_n=1;
     for(int c=0;c<2;c++) begin
@@ -183,9 +249,10 @@ module tb_cu_publication;
     tick();valid=0;redirect=0;refuse("redirect retained parameters");
     ctx=0;complete_move(72,144,16);
     check(!(|outstanding),"residual dynamic state");
+    backing_ranges();
   endtask
   initial begin
-    epoch='0;frame_gen='0;
+    epoch='0;frame_gen={64'd2,64'd1};
     owners='0;owners[1].ctx.ctx_slot=1;owners[1].ctx.ctx_generation=64'(GEN);
     for(int i=0;i<64;i++) views[i]='0;
     views[32].writable=1;views[32].bytes=64;views[32].binding_bytes=64;

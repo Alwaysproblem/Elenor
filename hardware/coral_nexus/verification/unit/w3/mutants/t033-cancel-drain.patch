@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -882,7 +882,7 @@
+       // owes the accepted beat. An owner-exact ISOLATED terminal drains it
+       // too. A foreign echo retires neither a draining nor a live claim,
+       // including the second beat of a partially assembled row.
+-      if (rsp_valid_i && !stall_o && (inflight.kind!=KIND_PRELOAD || rsp_identity)) begin
++      if (rsp_valid_i && !stall_o && (inflight.kind!=KIND_PRELOAD || rsp_identity || draining[rsp_c])) begin
+         if (inflight.kind != KIND_NONE &&
+             !(inflight.kind == KIND_FAULT && rsp_ctx_i != inflight.ctx))
+           inflight <= '0;

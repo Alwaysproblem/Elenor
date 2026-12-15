@@ -292,3 +292,39 @@ done
 **2026-12-15 [收据](../../../out/coral_nexus/T032/range-K8m5BI/receipt.json)。** 新物化树与五份库一致。`sources verify` 233 项及 `cu verify` 通过。contracts / CU / W3 / W5 / W7 分别 1,877 / 33 / 179 / 707 / 684 项，五套件去重 3,258 项通过（含容器补跑 28 + 1 项）；W2 构建调用方另验 11 项。旧版两库重新编译，未声称库文件相同；与 T030 对比，88 份输出、退休、服务和窗口文件逐字节一致。T031 的 v5 短尾包逐文件相同，5 个 TK1 按 `2+2+1` 分片，VME/RVV flags 为 `20/5`。隔离 validator 1,863 项通过，含容器补跑 29 项；一项 prefill 不适用。改动文件钩子通过，全仓 mypy、clang-format 和 Ruff 沿用基线失败。
 
 归档 `~/.local/share/coral-nexus/archives/T032/range-K8m5BI.tar.gz`，SHA-256 `c30cdcfd2c549b3a2ae5610169c56a45cda7633bf1e9694ae898aa9406fd7f14`。空目录解包后执行 `bash out/coral_nexus/T032/range-K8m5BI/archive.sh replay`。断网只读复算两次收据逐字节相同，13 个缺件试验均返回 2。将 `right` 的报告伪改为索引 0 并重算成员摘要，仍被基于原始输入和实际请求的复判拒绝。归档复算不重新构建 DUT 或代替独立冷证明。
+
+### T033：Frame 输入转 scratch
+
+[双行程序](../../../hardware/coral_nexus/kernels/library/cu/cu_recycle_input.S)在同一物理 Frame 内交换两行，每行 16 个 BF16。先读 X1，最后读 X0，再把 X1 写进 X0 原来的字节，重读后交付 `Y = X1 || X0`。程序只需原有的 2,048 B Frame，未增加 scratch 分配。外部仍只有两条 64 B 权限：X 只读、Y 只写。内存角色转换、`INPUT_RELEASED`、W1 实体退休是三个不同的时点。
+
+[有效窗口](../../../hardware/coral_nexus/kernels/bindings/cu_recycle_input_v3.yaml)按相对链接 PC 授权：`[0,24)` 供原输入使用，`[24,32)` 只复用开头 32 B，`[40,52)` 写回 Y。转换清除旧定义，不清零物理字节；未由新用途完整写过的部分不能读。单个全程可写的输入视图本身不授予普通 store。Loader 在实际执行路径上验证每次访问，禁止跨期旧读、重叠授权、复用后再搬入旧输入或回跳复活旧代。只签能证明顺序的向量复用，不接受无交接证据的标量与向量交叉覆盖。旧输入未转用时，原有标量路径不变。
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/T033/lifetime-LiZVuQ
+O=$(mktemp -d out/coral_nexus/reuse-XXXXXX)
+rc=0
+"$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/primary.yaml" \
+  --config "$H/configs/cu_c2_n1.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --library "$E/pinned/n1/libcn_cosim.so" --out "$O/run" || rc=$?
+test "$rc" = 1 || exit 1
+jq '.execution, .frame_reuse.ranges' "$O/run/report.json"
+```
+
+输入入口无预置答案，`DONE / NOT_EVALUATED` 经独立行交换 oracle 和逐项 flags 比对后才可签功能通过。`cn_cu_frame_reuse/v1` 是已签进度证明中的可选子记录；`cn_cu_frame_reuse_execution/v1` 是复判从实际 owner、指令、响应、字节使能和探针重建的运行见证。`seq` 从 1 起，物理 `op_seq` 从 0 起。R5 读响应带实际 `mask`，写请求与保持拍还区分 `injected`、`interlock`；写入以 `probe/r5_entry.jsonl` 的真实 SRAM 使能核实。既不能把测试保持认作互锁，也不能把同一总线行内不相交的字节判为同址覆盖。
+
+**如何核对交接。** 在[主样本](../../../out/coral_nexus/T033/lifetime-LiZVuQ/trial-2/verified.json)中，`old` 为最后一次旧读的请求与响应，`scratch` 为第一次覆盖请求与响应，`written` 为 SRAM 生效拍，`reload` 为新读的请求与响应。N=1 对应 `667→675`、`683→690`、`685`、`696→704`。最后一笔 Y store 在 735 关闭，744 才接受 Y 的 MOVE，765 收到外部应答，770、775 依次发布两个阶段。每个 Task 的服务记录仅有一次 64 B 读和一次 64 B 写，不是用四次行访问冒充。N=3 双 Context 按相反顺序重放，绑定号相同，物理代次分别为 1、2；两次均按各自输入重算，退休在 804、875，晚于各自第二个阶段的 789、863。
+
+[六次受控反压](../../../out/coral_nexus/T033/lifetime-LiZVuQ/trial-2/pressure.json)分别延迟旧读、scratch 写、输出写。N=1 旧读响应推至 716，覆盖请求在 724；独立延迟覆盖时写入在 722、响应在 727，重读在 733；独立延迟 Y 时 766 关闭、774 搬出。N=3 的三个对照使用另一 Context。真实预装通路将最终交接压到 261，262 才允许复用；取消后旧回包不能解锁新一代。可按 [N1 反汇编](../../../out/coral_nexus/T033/lifetime-LiZVuQ/trial-2/derived/n1-A.disasm.txt)、[双 Context 事件](../../../out/coral_nexus/T033/lifetime-LiZVuQ/trial-2/derived/runs-dual.perfetto.json)和[延迟写事件](../../../out/coral_nexus/T033/lifetime-LiZVuQ/trial-2/derived/stalls-write_scratch.perfetto.json)对齐。时间轴单位为 DUT 边沿，不是实测微秒。11 份派生流的 1,523 个事件与实际拍逐项相符。
+
+[原有 ping-pong 对照](../../../out/coral_nexus/T033/lifetime-LiZVuQ/regression/cases.json)独立于新程序：基线中异块的输入、输出 bank 与 PE 分别有 14、4 个共同拍。同址回填时，旧读被保持 31 拍，4323 才关闭，4331 才重新搬入；同址输出时，旧写被保持 29 拍，20145 关闭，20153 才开始搬出。两者都有真实的顺序等待。这个对照说明不相交访问仍能推进，不能用它推断新程序获得吞吐收益。
+
+**物理边界。** W1 对每个存活 Context 分配独立 Arena；同一 CPU 地址并非同一物理存储。按已授权槽和 Arena 代次解析 backing，连续占用期间钉住完整 owner、程序 epoch 和 Frame 代次。不明确的危险访问等待；两次只读可共享。预装一笔 MOVE 供多个读者时，直到最后一行的实际交接才解锁。取消撤销未发工作，已受理的读仍保护整逻辑行，包括拆分行；即使 `live/stream` 下降也不能凭取消解除。错误回显是 ingress 的局部反例；W4 桥对违反返回身份合同的错误仍报不变量故障，不承诺整机恢复。
+
+[区间固定目标](../../../hardware/coral_nexus/verification/formal/cu/interval/FrozenSpec.lean)对生产 `cu_interval_guard` 逐槽证明，涵盖未知 backing、读写方向、零长、别名、相邻半开区间和 33 位进位。移除 WAR 保护，独立冷重放拒绝，RTL 断言也检出。[70 槽差分](../../../out/coral_nexus/T033/lifetime-LiZVuQ/gates/formal/fold-2/receipt.json)核对 1,434 组握手；[原账本差分](../../../out/coral_nexus/T033/lifetime-LiZVuQ/gates/formal/ledger-1/receipt.json)核对 1,727 拍、43,175 个输出观测。两者均为有限实证；R5 完整 ingress 和 ledger 时序因四态导入不支持端口布局而为 `BLOCKED`。独立 [C1/C2 发射归约](../../../hardware/coral_nexus/verification/formal/cu/interval/BridgeLaunch.lean)只证明拆分 READY 归约前后对所有二态组合等价，不扩大桥的在途数。
+
+**AT-05 签收。** [正例](../../../out/coral_nexus/T033/lifetime-LiZVuQ/at05/positive.json)与[反例](../../../out/coral_nexus/T033/lifetime-LiZVuQ/at05/negative.json)分别复评。[总收据](../../../out/coral_nexus/T033/lifetime-LiZVuQ/receipt.json)绑定四个同源库，覆盖 32 份重封拒绝、64 项运行证据扰动、4 个软件守卫变异、21 个顺序及发布变异、9 个 ingress 变异、6 个账本变异和 5 个桥变异。W4 桥独立运行 613 项检查，含取消前后和部分掩码已发分段排空。N=1、N=3 的 UNOPTFLAT 根与上卡分别相同，不代表整机零告警。
+
+注册集合去重 3,290 项，另验 W2 构建调用方 11 项。W5 重新完整通过 739 项。W3 首次退出 1：C045 共用仿真超时导致 3 个 setup error，按原配置重跑该文件 4 项全过；最终 ingress 另跑 2 项，容器补验 ABI 1 项，按原 ID 覆盖 179 项。隔离 validator 1,895 项适用通过（含容器补跑 29 项），1 项不适用。所选路径钩子通过，全库钩子保留既有 mypy 4 处、clang-format 和 E741。功能通过，性能未评估。
+
+归档 `~/.local/share/coral-nexus/archives/T033/lifetime-LiZVuQ.tar.gz`，SHA-256 `2457f070d3e1961c5ef5cad8d2237090a2d6303678a26f81f6b227a09733788a`。在空目录解出后执行 `bash out/coral_nexus/T033/lifetime-LiZVuQ/archive.sh replay`。断网、只读重算两次一致；分别移除 15 个必要成员均报不完整，篡改最后旧读拍并更新外层摘要仍被独立复判拒绝。
