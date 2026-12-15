@@ -1,0 +1,431 @@
+# T039 measurement rules only. This document is neither a candidate registration nor a trust root.
+schema: cn_cu_observation/v2
+version: 2
+scope: one_physical_tile
+supersedes: none
+authority:
+  grants_candidate_execution: false
+  grants_performance_approval: false
+  changes_g1: false
+  thresholds: unresolved
+  unapproved: { perf_verdict: facts_only, e3: NOT_EVALUATED }
+  legacy_e3: NOT_EVALUATED
+  legacy_inputs:
+    verification/contracts/perf_gates_contract_v1.yaml: 0a5089dfd0d518d4fa5ec9e38c7c70e18dbea50bba02199a427a8569793f14b1
+    verification/contracts/cu_perf_observation_contract_v1.yaml: 200a08226ad7669cc4267b55016d32ccae8d59e7991eab8bb641321440193cdb
+    verification/matrix/cu_prereg.yaml: d2472974e2671a611aa75c2a36dc133a8e3d91baeea30eb5750032a6090faeef
+  legacy_rule: >-
+    Preserve v1 admission, bounded capture, sampling, counters, P0/P1/PN/PS, gate_rejects and forbidden_claims.
+    Never reinterpret v1 facts as approved v2 evidence. The v1 grader still rejects threshold fields.
+    Only a separately approved v2 registration and independent gate may judge multi-VME utilization.
+  forbidden:
+    [
+      fmax,
+      area,
+      power,
+      ppa,
+      silicon_bandwidth,
+      group_cycles_as_dut_edges,
+      queue_depth_as_service,
+    ]
+
+registration:
+  schema: cn_cu_prereg/v2
+  order: external_basis_then_independent_approval_then_fresh_batch
+  roles: [measurement_owner, integration_reviewer]
+  review: >-
+    Distinct trusted people and decisions on the same canonical subject. Verify both identities,
+    signatures, role assignments and trusted time outside runner-supplied files. Neither a name,
+    an approved flag, a self-signed digest nor a new attempt makes a prior measurement eligible.
+    Bind the launch nonce and each normal/passive pair to this approved subject before the first sample.
+  # Hash canonical UTF-8 compact JSON {schema, contract_sha256, artifacts}; artifacts map names to SHA-256.
+  subject_schema: cn_cu_measurement_subject/v2
+  artifacts:
+    - requirements
+    - workload_set
+    - comparison_rows
+    - target_capabilities
+    - d_authorization
+    - software_lock
+    - resources
+    - schedule
+    - measurement_windows
+    - peak_evidence
+    - external_basis
+    - baselines
+    - statistical_rules
+    - threshold_file
+  threshold_basis: independent_requirement_or_budget_not_derived_from_observed_results
+  threshold_fields:
+    minimum_throughput_gain: { metric: throughput_gain, compare: ge }
+    minimum_effective_mac_utilization:
+      { metric: effective_mac_utilization, compare: ge }
+    maximum_short_tail_regression: { metric: latency_regression, compare: le }
+  threshold_encoding: positive_reduced_rational_numerator_denominator
+  threshold_reject:
+    [
+      null_value,
+      zero_placeholder,
+      post_hoc_selection,
+      missing_source,
+      unsigned,
+      conflicting_scope,
+    ]
+  applicability: >-
+    Seal every required comparison, its baseline, units, windows, allowed changes, applicable bounds and
+    explicit reason for each non-applicable metric. No numeric value in this contract is a gain threshold.
+    Freeze per-row runtime budgets independently of the denominator. Reapprove any changed subject.
+
+controls:
+  equal:
+    [
+      input_bytes,
+      logical_mask,
+      useful_work,
+      final_Y,
+      numeric_profile,
+      precision,
+      layout,
+      clock,
+      ports,
+      bandwidth,
+      frame_budget,
+      cold_or_warm_class,
+    ]
+  disclose:
+    [
+      L1_capacity,
+      AM_capacity,
+      physical_instances,
+      per_task_quota,
+      schedule,
+      prefetch,
+      task_count,
+      mover,
+      program_traffic,
+      intermediate_traffic,
+      terminal_policy,
+    ]
+  changed: only_the_declared_experiment_axis
+  execution: newly_authorized_target_with_readback_not_design_name_or_library_label
+  variants:
+    A: { vme: 1, moves: automatic, rvv: original }
+    B: { vme: 1, moves: uce, rvv: original, schedules: [serial, both_double] }
+    C: { vme: 3, moves: uce, rvv: original, same_task_instances: 2 }
+    D:
+      {
+        vme: 3,
+        moves: uce,
+        rvv: enhanced,
+        independent_authorization_required: true,
+      }
+    pool_control: { vme: 2, moves: uce, rvv: original, per_task_limit: 1 }
+  C_D_equal:
+    [
+      program_text,
+      both_slot_ELFs,
+      numerical_contract,
+      work_partition,
+      schedule,
+      rvv_operations,
+    ]
+  not_performance_variants:
+    [
+      N4_functional,
+      high_intensity_diagnostic,
+      backpressure_injection,
+      cancellation,
+    ]
+  A_only_unobservable:
+    [
+      PE_effective_MAC_edges,
+      operand_fill_edges,
+      AM_drain_edges,
+      L_intersect_M_intersect_D,
+      multi_vme_utilization,
+    ]
+  NA: >-
+    Report N/A with reason only for an inherently unobservable legacy A measurement. Never estimate an
+    active counter or turn missing data into N/A. Do not request MAC utilization for an RVV-only workload.
+
+workloads:
+  dense_steady:
+    shape_mnk: [16, 16, 256]
+    output_blocks: 16
+    useful_macs: 1048576
+    steady: complete_predeclared_interior_blocks
+    comparisons:
+      [
+        B_serial_vs_buffered,
+        B_vs_C_same_task_pair,
+        dual_context_separate,
+        pool_control,
+      ]
+    prefetch: staggered_only_as_separate_matched_control_for_both_sides
+  short_tail:
+    shape_mnk: [12, 11, 5]
+    useful_macs: 660
+    comparisons: [A, B, C]
+    masks: logical_extent_only
+    windows: [single_wave, two_wave_including_gap]
+    larger_shape_substitution: forbidden
+  fused:
+    shape_mnk: [16, 16, 32]
+    output_blocks: 3
+    useful_macs: 24576
+    final_elements: 768
+    epilogue: relu_of_rounded_bf16_C
+    comparisons: [nonfused_A, B, C, D]
+    A: >-
+      One uninterrupted run. ReLU must read the actual matrix C from L2 after its write ACK.
+      Verify producer and consumer bytes and transaction identities; include all gaps, tasks and bytes.
+      This compares whole solutions, not a single factor. No oracle input substitution.
+  dual_contention:
+    shape_mnk: [16, 16, 32]
+    roles: [lcg_ctx0, dyadic_ctx1]
+    useful_macs_per_role: 8192
+    comparisons: [A, B, pool_control, C, D]
+    modes: [ctx0, ctx1, dual]
+    report: [absolute_latency, absolute_throughput, dual_over_sum_of_own_solos]
+  rvv_steady:
+    operation: independent_BF16_add
+    useful_elements_per_context: 4096
+    comparisons: [C, D]
+    modes: [single, dual]
+    measure: unique_correct_final_elements_not_falu_uops_or_recomputed_elements
+
+windows:
+  timebase: dut_rising_edge_ordinal
+  group_time: separate_no_conversion
+  primary: [first_required_task_admission, last_required_Y_remote_L2_write_ACK]
+  duration: last_minus_first_plus_one
+  queue: admission_minus_enqueue_per_task_report_outside_primary
+  visibility: >-
+    Map actual remote ACKs to DUT edges; prove owner, binding and complete byte coverage. Count all gaps,
+    including stage handoff or later admission delay. Never add overlapping task durations or disjoint runs.
+    Report enqueue-through-final-ACK as well; do not claim benefit by moving a delay outside admission.
+  residency_key:
+    [
+      session,
+      tile,
+      program_id,
+      version,
+      package_hash,
+      slot,
+      epoch,
+      local_handle,
+    ]
+  cold: first_use_of_each_program_misses_in_fresh_session_include_installs
+  warm: every_used_identity_proven_resident_before_window_same_session_no_install_or_eviction_inside
+  reject:
+    [
+      aggregate_hit_count,
+      warm_from_fresh_process,
+      epoch_change,
+      mixed_temperatures,
+    ]
+  steady: >-
+    Seal the first and last complete interior block and the exact membership before capture, independent
+    of speed. All measured identities must be warm. Report count, endpoints, visible blocks per DUT edge,
+    consecutive completion intervals and work restricted to that same set. No trimming around a cold miss.
+  stage:
+    [
+      first_operand_fire_to_last_drain_inclusive,
+      matched_rvv_issue_through_return_union,
+    ]
+  stage_is_diagnostic: true
+  partition:
+    [admit_before_L0, L0_through_D2_inclusive, after_D2_through_last_ACK]
+
+work:
+  mac: unique_logical_m_n_k_pairs_accepted_by_enabled_live_PE_lanes
+  exclude:
+    [
+      padding,
+      disabled_lane,
+      killed,
+      replayed_valid,
+      duplicate,
+      recomputation,
+      retirement_proxy,
+      busy,
+    ]
+  crosscheck: expected_logical_work_equals_sum_of_masked_unique_PE_work
+  peak:
+    basis:
+      [
+        approved_target,
+        readback,
+        all_configured_instances,
+        geometry,
+        mode,
+        precision,
+        useful_lanes_per_fire,
+        products_per_lane,
+        initiation_interval,
+      ]
+    denominator: inclusive_window_edges_times_sum_of_per_instance_peak_MAC_per_DUT_edge
+    includes: [idle_instances, unused_instances, instances_outside_task_quota]
+    saturation: >-
+      Independently check the bound with a pinned saturation microkernel on the identical target, mode,
+      physical geometry and cadence. Require complete raw PE accepts for every configured instance.
+      A candidate maximum, utilization over one, missing proof or unexplained disagreement is not a peak.
+    utilization_windows: [whole_task_or_batch, long_K_steady]
+  service: >-
+    Charge actual vector completion separately from arithmetic operations. Match requested lanes,
+    dispatch and ROB readiness, RS issue, return, VRF and LSU per owner. Distinguish request, bridge
+    acceptance, bank service and reply. Neither queues nor retirement alone establish parallel execution.
+
+structure:
+  fixed: { vme: 3, task_pairs: 1, equal_work_and_ports: true }
+  key: [run, tile, instance, owner, phase_generation]
+  blocks: [L_next, M_current, D_previous]
+  common_edge: exact_DUT_edge_set_intersection_with_traceable_distinct_block_records
+  ablation:
+    serial: { any_cross_block_overlap: forbidden }
+    operand_double_only: { LM: required, MD: forbidden }
+    am_double_only: { LM: forbidden, MD: required }
+    both_double: { LMD: required }
+  rules: >-
+    Prove safe reuse, correct bytes and per-owner flags in all cells. Pairwise intersections never
+    imply a triple. Report capacity, consecutive block intervals and all three phase durations. Do not
+    call a schedule a physical capacity change. Separate L1 prefetch from operand consumption.
+  report:
+    [
+      L2_bytes_by_kind,
+      task_count,
+      instance_activity_histogram,
+      LM,
+      MD,
+      LMD,
+      witnesses,
+      MAC_common_edges,
+      queue,
+      input_group_wait,
+      AM_wait,
+      dispatch_wait,
+      RS_empty,
+      ROB_wait,
+      return_wait,
+      VRF_wait,
+      LSU_wait,
+      bank_wait,
+      MFE_wait,
+      credit_wait,
+      stall_union,
+    ]
+  overlapping_stalls: never_sum_overlapping_resource_counts
+
+sampling:
+  repetitions: { cold: 3, warm: 3 }
+  sample_key: [batch, registration_sha256, row, temperature, repetition]
+  repetition_ids: [1, 2, 3]
+  pair: [normal, passive]
+  equal_per_pair:
+    [subject, outputs, retirement_sequence, per_owner_flags, comparable_window]
+  retain: all_individual_samples_failures_and_unrun_rows
+  aggregation: median_per_row_and_temperature_then_ratio_of_medians
+  arithmetic: exact_rational_cross_multiply_before_rounding
+  throughput: useful_work_over_inclusive_edges
+  throughput_gain: candidate_throughput_over_baseline_throughput_minus_one
+  latency_regression: candidate_edges_over_baseline_edges_minus_one
+  contention: median_dual_edges_over_sum_of_each_own_solo_median_edges
+  degradation: report_all_regressions_including_queue_short_tail_and_backpressure
+  non_substitution: stage_traffic_or_contention_gains_never_offset_end_to_end_regression
+
+evidence:
+  index_schema: cn_cu_gates_inputs/v2
+  registration_before_run:
+    [approved_subject_sha256, independent_decisions, launch_nonce, approved_at]
+  identity:
+    [
+      source,
+      materialized_tree,
+      target,
+      provider_readback,
+      library,
+      build_receipt,
+      release,
+      slot_A_ELF,
+      slot_B_ELF,
+      program,
+      task,
+      frame,
+      generation,
+      epoch,
+      scenario,
+      schedule,
+      input_bytes,
+      oracle,
+      numeric_profile,
+      resource_budget,
+      temperature,
+      registration_sha256,
+      batch,
+      row,
+      repetition,
+      mode,
+      run,
+    ]
+  raw:
+    [
+      bounded_capture_request,
+      event_streams,
+      ownership,
+      admission,
+      enqueue,
+      residency,
+      L2_transactions,
+      remote_ACK_mapping,
+      binary_outputs,
+      split_flags,
+      retirement_stream,
+      closed_terminals,
+      manifest,
+      member_sha256,
+    ]
+  transport: >-
+    Retain the v1 dense stream, 32-bit overflow and no-backpressure rules. Version added streams separately.
+    No truncation, holes, missing owners or timebase guesses. Replay the actual input, declared work, terminal
+    and credit closure, normal/passive parity and hardware evidence before a performance comparison.
+  denominator:
+    [
+      five_workloads,
+      fixed_N3_four_cells,
+      A_B_C_D,
+      N2_pool_control,
+      functional_AT_rows,
+    ]
+  functional: all_11_AT_rows_N3_and_N4_separate
+  grader: independent_raw_reconstruction_not_runner_verdicts_or_ratios
+  verdicts:
+    input_error:
+      [
+        invalid_registration,
+        unknown_identity,
+        wrong_target,
+        unapproved_change,
+        debug_as_normal,
+        mixed_batch,
+      ]
+    INCOMPLETE:
+      [
+        missing_required_row,
+        missing_sample,
+        missing_raw_input,
+        incomplete_window,
+        overflow,
+        unknown_attribution,
+      ]
+    FAIL:
+      [
+        wrong_output,
+        wrong_flags,
+        leaked_owner,
+        work_recount,
+        unsafe_reuse,
+        stitched_progress,
+        failed_functional_gate,
+      ]
+  precedence: [input_error, FAIL, INCOMPLETE, PASS]
+  e3: only_after_authentication_complete_denominator_all_functional_gates_and_all_applicable_thresholds
