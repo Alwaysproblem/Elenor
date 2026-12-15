@@ -507,6 +507,10 @@ struct CnRvvServiceProbeState {
   uint64_t uop_records = 0;
   uint32_t vlenb = 0;
   CnRvvFaluSlotMeta slot_meta[4][32]{};
+  // T037: an explicitly requested, dense pre-edge stream.
+  FILE* supply_file = nullptr;
+  bool supply_err = false;
+  uint64_t supply_records = 0;
 };
 #endif
 
@@ -703,6 +707,7 @@ uint32_t serialized_collect_bytes(const CnSim* sim) {
 // The probe implementation shares this translation unit's anonymous
 // namespace by textual inclusion; it reads only real observed model state.
 namespace {
+void cn041_probe_close(CnSim* sim);
 bool cn_rvv_service_open(CnSim* sim, const char* dir);
 void cn_rvv_service_write_header(CnSim* sim);
 void cn_rvv_service_close(CnSim* sim);

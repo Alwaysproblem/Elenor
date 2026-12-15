@@ -130,6 +130,8 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_cu_am_rotation.py
           - hardware/coral_nexus/verification/checkers/test_cu_terminals_check.py
           - hardware/coral_nexus/verification/checkers/test_rvv_service_check.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_supply_check.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_supply.py
           - hardware/coral_nexus/verification/checkers/test_rvv_at06.py
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
@@ -202,6 +204,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c032.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c040d.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c041_binding.py
+          - hardware/coral_nexus/verification/unit/w4/test_w4_c048_vec.py
           - pipeline_validator/tests/test_w4_hold_retire.py
           - pipeline_validator/tests/test_w4_mshr_cache.py
           - pipeline_validator/tests/test_w4_lsu.py

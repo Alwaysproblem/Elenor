@@ -1,6 +1,6 @@
 // cn_rvv_service_probe.inc — T011 Phase A passive RVV FALU service stream.
 //
-// Textually included inside cn_abi.cc under CN041_PROBE (before cn041_probe.inc).
+// Textually included inside cn_abi.cc under CN041_PROBE (after cn041_probe.inc).
 // Emits <CN041_PROBE_DIR>/rvv_service.jsonl (schema cn_probe_rvv_service/v1)
 // at the same P1 pre-edge sample point as cn041_probe_tick, whenever the
 // compiled Tile carries an RVV FALU backend (cnpr_rvv_present != 0).
@@ -11,8 +11,58 @@
 
 namespace {
 
+// Called only with an enabled CN041_PROBE_DIR. A requested capture must
+// either open on the native C2 geometry or fail the session at bp_begin.
+bool cn_rvv_supply_open(CnSim* sim, const char* dir, const char* run) {
+#if defined(CN_VME_NATIVE)
+  const auto* rp = sim->top->rootp;
+  if (!rp->coral_tile_scalar_top__DOT__cnpr_rvv_present ||
+      !rp->coral_tile_scalar_top__DOT__cnpr_supply_geometry ||
+      rp->coral_tile_scalar_top__DOT__cnpr_tile_id != 0 ||
+      rp->coral_tile_scalar_top__DOT__cnpr_context_count != 2 ||
+      rp->coral_tile_scalar_top__DOT__cnpr_rvv_dp_lanes != 3 ||
+      rp->coral_tile_scalar_top__DOT__cnpr_rvv_rs_lanes != 2 ||
+      rp->coral_tile_scalar_top__DOT__cnpr_rvv_vlenb != 16 || !sim->cfg.setup_count) {
+    std::fprintf(stderr, "cn041 probe: rvv_supply requires a native C2 RVV setup\n");
+    return false;
+  }
+  if (std::strlen(run) != 32 || std::strspn(run, "0123456789abcdef") != 32) {
+    std::fprintf(stderr, "cn041 probe: CN_RVV_SUPPLY_RUN requires 32 lowercase hex digits\n");
+    return false;
+  }
+  char path[4096];
+  const int n = std::snprintf(path, sizeof(path), "%s/rvv_supply.jsonl", dir);
+  if (n < 0 || size_t(n) >= sizeof(path)) {
+    std::fprintf(stderr, "cn041 probe: rvv_supply path too long\n");
+    return false;
+  }
+  auto& s = sim->rvv_service;
+  s.supply_file = std::fopen(path, "wx");
+  if (!s.supply_file) {
+    std::fprintf(stderr, "cn041 probe: cannot create %s\n", path);
+    return false;
+  }
+  char header[192];
+  std::snprintf(header, sizeof(header),
+      "{\"schema\":\"cn_probe_rvv_supply/v1\",\"run\":\"%s\",\"tile\":0,"
+      "\"contexts\":2,\"banks\":16,\"dp_lanes\":3}", run);
+  uint64_t count = 0;
+  return cn041_write(s.supply_file, s.supply_err, count, header) &&
+         std::fflush(s.supply_file) == 0;
+#else
+  std::fprintf(stderr, "cn041 probe: rvv_supply requires CN_VME_NATIVE\n");
+  return false;
+#endif
+}
+
 bool cn_rvv_service_open(CnSim* sim, const char* dir) {
   auto* rp = sim->top->rootp;
+  if (const char* run = std::getenv("CN_RVV_SUPPLY_RUN")) {
+    if (!cn_rvv_supply_open(sim, dir, run)) {
+      sim->rvv_service.supply_err = true;
+      return false;
+    }
+  }
   if ((rp->coral_tile_scalar_top__DOT__cnpr_rvv_present & 1u) == 0u) {
     return true;
   }
@@ -81,6 +131,172 @@ void cn_rvv_service_write_header(CnSim* sim) {
   }
 }
 
+#if defined(CN_VME_NATIVE)
+// Bounded, locale-independent JSON assembly. Reserve one byte for the NUL
+// replaced by cn041_write's newline, and never commit a partial record.
+struct RvvSupplyLine {
+  char text[16 * 1024];
+  char* next = text;
+  char* const end = text + sizeof(text) - 1;
+
+  RvvSupplyLine& operator<<(std::string_view s) {
+    if (next && s.size() <= size_t(end - next)) {
+      std::memcpy(next, s.data(), s.size());
+      next += s.size();
+    } else {
+      next = nullptr;
+    }
+    return *this;
+  }
+  RvvSupplyLine& operator<<(uint64_t n) {
+    if (next) {
+      const auto result = std::to_chars(next, end, n);
+      next = result.ec == std::errc{} ? result.ptr : nullptr;
+    }
+    return *this;
+  }
+
+  // c031_lsu_pkg::owner_t = {slot32, generation16, sequence32, subop8}.
+  template <typename T>
+  void owner(const T& value) {
+    *this << "{\"ctx\":" << cn041_bits(value, 56, 32)
+          << ",\"gen\":" << cn041_bits(value, 40, 16)
+          << ",\"seq\":" << cn041_bits(value, 8, 32)
+          << ",\"sub\":" << cn041_bits(value, 0, 8);
+  }
+};
+
+#define TAP(name) root->coral_tile_scalar_top__DOT__cnpr_supply_##name
+void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
+  auto& s = sim->rvv_service;
+  const auto* root = sim->top->rootp;
+  auto bit = [](unsigned mask, unsigned i) { return (mask >> i) & 1u; };
+  // A single nested launch/reply cannot represent multi-hot traffic or
+  // traffic without a bus row. Never lose a transfer by priority-selecting.
+  if (TAP(launch) == 3 || TAP(reply) == 3 ||
+      (!TAP(bus_valid) && (TAP(launch) || TAP(reply)))) {
+    s.supply_err = true;
+    std::fprintf(stderr, "cn041 probe: unrepresentable W4 traffic at edge %llu\n",
+                 (unsigned long long)edge);
+    return;
+  }
+  RvvSupplyLine out;
+  out << "{\"edge\":" << edge << ",\"lsu_valid\":" << TAP(lsu_valid)
+      << ",\"lsu_ready\":" << TAP(lsu_ready) << ",\"dp\":[";
+  bool comma = false;
+  for (unsigned i = 0; i < s.dp_lanes; ++i) {
+    if (!bit(TAP(dp_valid), i)) continue;
+    if (comma) out << ",";
+    out << "{\"lane\":" << i << ",\"ctx\":" << TAP(dp_ctx)[i]
+        << ",\"tag\":" << TAP(dp_tag)[i] << ",\"pc\":" << TAP(dp_pc)[i]
+        << ",\"idx\":" << TAP(dp_idx)[i] << ",\"last\":" << bit(TAP(dp_last), i)
+        << ",\"falu\":" << bit(TAP(dp_falu), i) << ",\"raw_rob\":" << bit(TAP(raw_rob), i)
+        << ",\"raw_lane\":" << bit(TAP(raw_lane), i) << ",\"vr_limit\":" << bit(TAP(vr_limit), i)
+        << ",\"offer\":" << bit(TAP(offer), i) << ",\"rob_ready\":" << bit(TAP(rob_ready), i)
+        << ",\"rs_ready\":" << bit(TAP(rs_ready), i) << ",\"fire\":" << bit(TAP(fire), i) << "}";
+    comma = true;
+  }
+  out << "],\"bus\":";
+  if (!TAP(bus_valid)) {
+    out << "null";
+  } else {
+    out.owner(TAP(bus_owner));
+    out << ",\"pc\":" << TAP(bus_pc) << ",\"addr\":" << TAP(bus_addr)
+        << ",\"write\":" << TAP(bus_write) << ",\"mask\":" << TAP(bus_mask)
+        << ",\"state\":" << TAP(state) << ",\"ready\":" << TAP(bus_ready) << ",\"launch\":";
+    if (TAP(launch)) {
+      const unsigned c = TAP(launch) >> 1;
+      out.owner(TAP(launch_owner)[c]);
+      out << ",\"pc\":" << TAP(launch_pc)[c] << ",\"addr\":" << TAP(launch_addr)[c]
+          << ",\"write\":" << bit(TAP(launch_write), c) << ",\"mask\":" << TAP(launch_mask)[c]
+          << ",\"ready\":" << bit(TAP(launch_ready), c) << "}";
+    } else {
+      out << "null";
+    }
+    out << ",\"reply\":";
+    if (TAP(reply)) {
+      const unsigned c = TAP(reply) >> 1;
+#if defined(CN_CU_EXEC_N1)
+      const unsigned injected = TAP(injected);
+#else
+      const unsigned injected = 0;
+#endif
+      out.owner(TAP(reply_owner)[c]);
+      out << ",\"mask\":" << TAP(reply_mask)[c] << ",\"status\":" << TAP(reply_status)[c]
+          << ",\"error\":" << TAP(reply_error)[c] << ",\"ready\":" << bit(TAP(reply_ready), c)
+          << ",\"injected\":" << injected << ",\"data\":[";
+      for (unsigned w = 0; w < 8; ++w) {
+        if (w) out << ",";
+        out << TAP(reply_data)[c][w];
+      }
+      out << "]}";
+    } else {
+      out << "null";
+    }
+    out << "}";
+  }
+
+  out << ",\"bank\":[";
+  comma = false;
+  for (unsigned c = 0; c < 2; ++c) {
+    if (!bit(TAP(eligible) | TAP(selected) | TAP(held), c)) continue;
+    if (comma) out << ",";
+    out.owner(TAP(bank_owner)[c]);
+    out << ",\"eligible\":" << bit(TAP(eligible), c) << ",\"selected\":" << bit(TAP(selected), c)
+        << ",\"ready\":" << bit(TAP(bank_ready), c) << ",\"accepted\":" << bit(TAP(accepted), c)
+        << ",\"held\":" << bit(TAP(held), c) << ",\"txn\":" << TAP(txn)[c]
+        << ",\"epoch\":" << TAP(epoch)[c] << ",\"parts\":[";
+    if (TAP(count)[c] > 4) {
+      s.supply_err = true;
+      std::fprintf(stderr, "cn041 probe: vector compound overflow at edge %llu\n",
+                   (unsigned long long)edge);
+      return;
+    }
+    for (unsigned p = 0; p < TAP(count)[c]; ++p) {
+      if (p) out << ",";
+      out << "[" << TAP(bank)[c][p] << "," << TAP(addr)[c][p] << "," << TAP(len)[c][p] << "]";
+    }
+    out << "],\"conflicts\":" << TAP(conflicts)[c] << ",\"data_fire\":" << bit(TAP(data_fire), c)
+        << ",\"done\":" << bit(TAP(done), c) << ",\"finish\":" << bit(TAP(finish), c)
+        << ",\"base\":" << TAP(base)[c] << ",\"spm\":" << TAP(spm)[c]
+        << ",\"stripe\":" << TAP(stripe)[c] << "}";
+    comma = true;
+  }
+  out << "],\"scalar\":[";
+  comma = false;
+  for (unsigned c = 0; c < 2; ++c) {
+    if (!bit(TAP(scalar), c)) continue;
+    if (comma) out << ",";
+    out.owner(TAP(scalar_owner)[c]);
+    out << ",\"pc\":" << TAP(scalar_pc)[c] << ",\"addr\":" << TAP(scalar_addr)[c]
+        << ",\"write\":" << bit(TAP(scalar_write), c) << ",\"bytes\":" << TAP(scalar_bytes)[c]
+        << ",\"ready\":" << bit(TAP(scalar_ready), c) << "}";
+    comma = true;
+  }
+  out << "],\"response\":[";
+  comma = false;
+  for (unsigned c = 0; c < 2; ++c) {
+    if (!bit(TAP(response), c)) continue;
+    if (comma) out << ",";
+    out.owner(TAP(response_owner)[c]);
+    out << ",\"pc\":" << TAP(response_pc)[c] << ",\"write\":" << bit(TAP(response_write), c)
+        << ",\"status\":" << TAP(response_status)[c] << ",\"error\":" << TAP(response_error)[c]
+        << ",\"ready\":" << bit(TAP(response_ready), c) << "}";
+    comma = true;
+  }
+  out << "],\"outstanding\":" << TAP(outstanding) << "}";
+  if (!out.next) {
+    s.supply_err = true;
+    std::fprintf(stderr, "cn041 probe: rvv_supply row overflow at edge %llu\n",
+                 (unsigned long long)edge);
+    return;
+  }
+  *out.next = '\0';
+  cn041_write(s.supply_file, s.supply_err, s.supply_records, out.text);
+}
+#undef TAP
+#endif  // CN_VME_NATIVE
+
 void cn_rvv_service_tick(CnSim* sim) {
   if (!sim->probe.active || sim->rvv_service.file == nullptr || sim->rvv_service.err) {
     return;
@@ -89,6 +305,11 @@ void cn_rvv_service_tick(CnSim* sim) {
   const uint64_t edge = sim->posedges + 1;
   const uint32_t dp_lanes = sim->rvv_service.dp_lanes;
   const uint32_t rs_lanes = sim->rvv_service.rs_lanes;
+#if defined(CN_VME_NATIVE)
+  if (sim->rvv_service.supply_file && !sim->rvv_service.supply_err) {
+    cn_rvv_supply_tick(sim, edge);
+  }
+#endif
 
   const uint64_t o = cn041_bits(
       rp->coral_tile_scalar_top__DOT__cnpr_rvv_falu_offer, 0u, dp_lanes);
@@ -264,6 +485,28 @@ void cn_rvv_service_close(CnSim* sim) {
     std::fflush(sim->rvv_service.uop_file);
     std::fclose(sim->rvv_service.uop_file);
     sim->rvv_service.uop_file = nullptr;
+  }
+  auto& s = sim->rvv_service;
+  if (s.supply_file) {
+    if (sim->probe.active && !s.supply_err && !s.err && !s.uop_err &&
+        !sim->probe.issue_err && sim->posedges && s.supply_records == sim->posedges &&
+        s.records == sim->posedges && std::fflush(s.supply_file) == 0) {
+      char trailer[192];
+      std::snprintf(trailer, sizeof(trailer),
+          "{\"event\":\"end\",\"complete\":true,\"records\":%llu,"
+          "\"first_edge\":1,\"last_edge\":%llu}",
+          (unsigned long long)s.supply_records, (unsigned long long)sim->posedges);
+      uint64_t count = 0;
+      cn041_write(s.supply_file, s.supply_err, count, trailer);
+    } else {
+      s.supply_err = true;
+      std::fprintf(stderr, "cn041 probe: incomplete rvv_supply, omitting trailer\n");
+    }
+    if (std::fclose(s.supply_file) != 0) {
+      s.supply_err = true;
+      std::fprintf(stderr, "cn041 probe: rvv_supply close failure\n");
+    }
+    s.supply_file = nullptr;
   }
   sim->rvv_service.err = false;
   sim->rvv_service.records = 0;

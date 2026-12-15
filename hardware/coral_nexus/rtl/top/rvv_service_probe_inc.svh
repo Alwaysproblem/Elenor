@@ -166,6 +166,171 @@ for (genvar rvv_k = 0; rvv_k < `NUM_FALU; rvv_k++) begin : g_rvv_svc_unit
   assign cnpr_rvv_falu_ret_sew[rvv_k*4 +: 4]       = {1'b0, ret_sew};
 end
 
+`ifdef CN_VME_NATIVE
+// T037: the same DispatchV2 lanes as cnpr_disp_{valid,pc_flat,opseq_flat}.
+// Observe the LSU handshake itself, not the selected fetch-bank pop.
+wire [3:0] cnpr_supply_lsu_valid /*verilator public_flat*/ = {
+    u_core.u_core.score.dispatch.io_lsu_3_valid, u_core.u_core.score.dispatch.io_lsu_2_valid,
+    u_core.u_core.score.dispatch.io_lsu_1_valid, u_core.u_core.score.dispatch.io_lsu_0_valid};
+wire [3:0] cnpr_supply_lsu_ready /*verilator public_flat*/ = {
+    u_core.u_core.score.dispatch.io_lsu_3_ready, u_core.u_core.score.dispatch.io_lsu_2_ready,
+    u_core.u_core.score.dispatch.io_lsu_1_ready, u_core.u_core.score.dispatch.io_lsu_0_ready};
+wire cnpr_supply_geometry /*verilator public_flat*/ =
+    BANK_COUNT == 16 && c031_lsu_pkg::VEC_BYTES == 32 && `ROB_TAG_WIDTH == 64 &&
+    `CN_CONTEXT_COUNT == CONTEXT_COUNT && u_lsu.VEC_PIECES == 4;
+
+// The native simulation emission has TB_SUPPORT: uop_pc is the command PC.
+// Keep the unaccepted front of the queue, including hazards and prefix gates.
+`define CN_SUP_DP `CN_RVV_BE.u_dispatch
+wire [`NUM_DP_UOP-1:0] cnpr_supply_dp_valid /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_dp_falu /*verilator public_flat*/;
+wire [7:0]  cnpr_supply_dp_ctx [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [63:0] cnpr_supply_dp_tag [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_dp_pc [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [7:0]  cnpr_supply_dp_idx [`NUM_DP_UOP] /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_dp_last /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_raw_rob /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_raw_lane /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_vr_limit /*verilator public_flat*/;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_offer /*verilator public_flat*/ = `CN_SUP_DP.u_ctrl.uop_valid;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_rob_ready /*verilator public_flat*/ = `CN_RVV_BE.uop_ready_rob2dp;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_rs_ready /*verilator public_flat*/ = `CN_SUP_DP.u_ctrl.rs_ready;
+wire [`NUM_DP_UOP-1:0] cnpr_supply_fire /*verilator public_flat*/ = `CN_SUP_DP.uop_ready_dp2uop;
+for (genvar i = 0; i < `NUM_DP_UOP; i++) begin : g_supply_dp
+  assign cnpr_supply_dp_falu[i] = g_rvv_svc_dp[i].rvv_is_falu;
+  assign cnpr_supply_dp_valid[i] = `CN_SUP_DP.uop_valid_uop2dp[i] &&
+      (g_rvv_svc_dp[i].rvv_is_falu || g_rvv_svc_dp[i].rvv_eu == 5'(LSU));
+  assign cnpr_supply_dp_ctx[i] = 8'(`CN_SUP_DP.uop_uop2dp[i].owner_id);
+  assign cnpr_supply_dp_tag[i] = `CN_SUP_DP.uop_uop2dp[i].rob_tag;
+  assign cnpr_supply_dp_pc[i] = `CN_SUP_DP.uop_uop2dp[i].uop_pc;
+  assign cnpr_supply_dp_idx[i] = 8'(`CN_SUP_DP.uop_uop2dp[i].uop_index);
+  assign cnpr_supply_dp_last[i] = `CN_SUP_DP.uop_uop2dp[i].last_uop_valid;
+  assign cnpr_supply_raw_rob[i] =
+      `CN_SUP_DP.u_ctrl.raw_uop_rob[i].vs1_wait || `CN_SUP_DP.u_ctrl.raw_uop_rob[i].vs2_wait ||
+      `CN_SUP_DP.u_ctrl.raw_uop_rob[i].vd_wait  || `CN_SUP_DP.u_ctrl.raw_uop_rob[i].v0_wait;
+  if (i == 0) begin : g_first
+    assign cnpr_supply_raw_lane[i] = 1'b0;
+  end else begin : g_after
+    assign cnpr_supply_raw_lane[i] =
+        `CN_SUP_DP.u_ctrl.raw_uop_uop[i].vs1_wait || `CN_SUP_DP.u_ctrl.raw_uop_uop[i].vs2_wait ||
+        `CN_SUP_DP.u_ctrl.raw_uop_uop[i].vd_wait  || `CN_SUP_DP.u_ctrl.raw_uop_uop[i].v0_wait;
+  end
+  assign cnpr_supply_vr_limit[i] = (i == `NUM_DP_UOP-1) && `CN_SUP_DP.u_ctrl.arch_hazard.vr_limit;
+end
+`undef CN_SUP_DP
+
+// One shared DBus, then per-Context W4 ports. Owner wires below carry the
+// exact c031_lsu_pkg::owner_t layout, including all 32 bits of ctx_slot.
+wire cnpr_supply_bus_valid /*verilator public_flat*/ = vdbus_valid;
+wire cnpr_supply_bus_ready /*verilator public_flat*/ = vdbus_ready;
+wire [87:0] cnpr_supply_bus_owner /*verilator public_flat*/ = vdbus_owner;
+wire [31:0] cnpr_supply_bus_pc /*verilator public_flat*/ = vdbus_pc;
+wire [31:0] cnpr_supply_bus_addr /*verilator public_flat*/ = vdbus_addr;
+wire cnpr_supply_bus_write /*verilator public_flat*/ = vdbus_write;
+wire [31:0] cnpr_supply_bus_mask /*verilator public_flat*/ = vdbus_wmask;
+wire [2:0] cnpr_supply_state /*verilator public_flat*/ = u_vec_bridge.st;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_outstanding /*verilator public_flat*/ = vec_outstanding;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_launch /*verilator public_flat*/ = vec_valid;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_launch_ready /*verilator public_flat*/ = vec_ready;
+wire [87:0] cnpr_supply_launch_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_launch_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_launch_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_launch_write /*verilator public_flat*/;
+wire [31:0] cnpr_supply_launch_mask [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_reply /*verilator public_flat*/ = vec_rsp_valid;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_reply_ready /*verilator public_flat*/ = vec_rsp_ready;
+wire [87:0] cnpr_supply_reply_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_reply_mask [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [1:0] cnpr_supply_reply_status [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0] cnpr_supply_reply_error [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_reply_data [CONTEXT_COUNT][8] /*verilator public_flat*/;
+`ifdef CN_CU_EXEC_N1
+wire cnpr_supply_injected /*verilator public_flat*/ = cu_hold_rsp;
+`endif
+
+wire [CONTEXT_COUNT-1:0] cnpr_supply_eligible /*verilator public_flat*/ = u_lsu.vec_elig;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_selected /*verilator public_flat*/ = u_lsu.vec_on;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_bank_ready /*verilator public_flat*/ = u_lsu.breq_ready;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_accepted /*verilator public_flat*/ = u_lsu.vec_acc;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_held /*verilator public_flat*/ = u_lsu.vec_own;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_data_fire /*verilator public_flat*/ = u_lsu.vec_own &
+    ((u_lsu.br_valid & u_lsu.br_ready) | (u_lsu.bw_valid & u_lsu.bw_ready));
+wire [CONTEXT_COUNT-1:0] cnpr_supply_done /*verilator public_flat*/ = u_lsu.vec_done;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_finish /*verilator public_flat*/ = u_lsu.vec_rel;
+wire [87:0] cnpr_supply_bank_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cnpr_supply_txn [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cnpr_supply_epoch [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [4:0] cnpr_supply_count [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0] cnpr_supply_bank [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [15:0] cnpr_supply_addr [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [16:0] cnpr_supply_len [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [15:0] cnpr_supply_conflicts [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_base [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_spm [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_stripe [CONTEXT_COUNT] /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cnpr_supply_scalar /*verilator public_flat*/ = smem_req_valid;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_scalar_ready /*verilator public_flat*/ = smem_req_ready;
+wire [87:0] cnpr_supply_scalar_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_scalar_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_scalar_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_scalar_write /*verilator public_flat*/;
+wire [2:0] cnpr_supply_scalar_bytes [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_response /*verilator public_flat*/ = smem_rsp_valid;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_response_ready /*verilator public_flat*/ = smem_rsp_ready;
+wire [87:0] cnpr_supply_response_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cnpr_supply_response_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cnpr_supply_response_write /*verilator public_flat*/ = smem_rsp_write;
+wire [1:0] cnpr_supply_response_status [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0] cnpr_supply_response_error [CONTEXT_COUNT] /*verilator public_flat*/;
+
+for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_supply_ctx
+  assign cnpr_supply_launch_owner[c] = vec_req[c].owner;
+  assign cnpr_supply_launch_pc[c] = vec_req[c].pc;
+  assign cnpr_supply_launch_addr[c] = vec_req[c].address;
+  assign cnpr_supply_launch_write[c] = vec_req[c].write;
+  assign cnpr_supply_launch_mask[c] = vec_req[c].wmask;
+  assign cnpr_supply_reply_owner[c] = vec_rsp[c].owner;
+  assign cnpr_supply_reply_mask[c] = vec_rsp[c].bmask;
+  assign cnpr_supply_reply_status[c] = vec_rsp[c].final_state;
+  assign cnpr_supply_reply_error[c] = vec_rsp[c].error;
+  for (genvar w = 0; w < 8; w++) begin : g_word
+    assign cnpr_supply_reply_data[c][w] = vec_rsp[c].data[32*w +: 32];
+  end
+
+  assign cnpr_supply_bank_owner[c] = u_lsu.v_owner[c];
+  assign cnpr_supply_txn[c] = u_lsu.vec_on[c] ? u_lsu.breq_txn[c] :
+                              u_lsu.vec_own[c] ? u_lsu.v_txn[c] : '0;
+  assign cnpr_supply_epoch[c] = u_lsu.vec_on[c] ? u_lsu.breq_generation[c] :
+                                u_lsu.vec_own[c] ? u_lsu.v_bgen[c] : '0;
+  assign cnpr_supply_count[c] = u_lsu.vec_on[c] ? u_lsu.breq_segcnt[c] : '0;
+  for (genvar p = 0; p < 4; p++) begin : g_part
+    assign cnpr_supply_bank[c][p] = u_lsu.breq_bank[c][p];
+    assign cnpr_supply_addr[c][p] = u_lsu.breq_addr[c][p];
+    assign cnpr_supply_len[c][p] = u_lsu.breq_len[c][p];
+  end
+  // l1_bank starts with outstanding reservations, then folds in each
+  // lower-numbered port's actual accept (including scalar/MFE traffic).
+  wire [15:0] lower = (c == 1 && u_lsu.ubank.req_accept[0]) ? u_lsu.ubank.req_mask[0] : '0;
+  assign cnpr_supply_conflicts[c] = u_lsu.vec_on[c] ?
+      (u_lsu.ubank.req_mask[c] & (u_lsu.ubank.inv_reserved_mask | lower)) : '0;
+  assign cnpr_supply_base[c] = u_lsu.c_windows[c][0].base;
+  assign cnpr_supply_spm[c] = u_lsu.c_windows[c][0].spm_base;
+  assign cnpr_supply_stripe[c] = u_lsu.c_windows[c][0].stripe_bytes;
+
+  assign cnpr_supply_scalar_owner[c] = lsu_req[c].owner;
+  assign cnpr_supply_scalar_pc[c] = lsu_req[c].pc;
+  assign cnpr_supply_scalar_addr[c] = lsu_req[c].address;
+  assign cnpr_supply_scalar_write[c] = lsu_req[c].write;
+  assign cnpr_supply_scalar_bytes[c] = lsu_req[c].byte_count;
+  assign cnpr_supply_response_owner[c] = {smem_rsp_owner_slot[c*32 +: 32],
+      smem_rsp_owner_gen[c*16 +: 16], smem_rsp_owner_seq[c*32 +: 32], smem_rsp_owner_subop[c*8 +: 8]};
+  assign cnpr_supply_response_pc[c] = smem_rsp_pc[c*32 +: 32];
+  assign cnpr_supply_response_status[c] = smem_rsp_final[c*2 +: 2];
+  assign cnpr_supply_response_error[c] = smem_rsp_err[c*4 +: 4];
+end
+`endif  // CN_VME_NATIVE
+
 `undef CN_RVV_BE
 `else
 wire        cnpr_rvv_present /*verilator public_flat*/ = 1'b0;

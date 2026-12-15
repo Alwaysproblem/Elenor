@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
@@ -195,8 +195,8 @@ def _has_bipartite_match(popped: list[int], issued: list[int], t: list[int], r: 
   return all(_augment(lane, [False] * len(issued)) for lane in popped)
 
 
-def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-  """Read and strictly validate a cn_probe_rvv_service/v1 JSONL stream."""
+def _iter_service(path: Path) -> Iterator[dict[str, Any]]:
+  """Yield header and validated dense rows. Exhaust the iterator to check the trailer."""
   try:
     with path.open("rb") as stream:
       header = _read_line(stream)
@@ -209,7 +209,7 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         _invalid(f"missing header key(s): {sorted(_HEADER_KEYS - set(header))}")
       dp_lanes, rs_lanes = _validate_lanes(header)
 
-      rows: list[dict[str, Any]] = []
+      yield header
       trailer: dict[str, Any] | None = None
       expected_edge = 1
 
@@ -279,16 +279,20 @@ def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             f"no compatible assignment from popped RS lanes p={p:#x} "
             f"to issued units q={q:#x} at edge {edge}"
           )
-        rows.append(obj)
+        yield obj
 
       if trailer is None:
         _invalid("missing trailer")
-      if trailer["records"] != len(rows):
-        _invalid(f"trailer records {trailer['records']} != row count {len(rows)}")
+      if trailer["records"] != expected_edge - 1:
+        _invalid(f"trailer records {trailer['records']} != row count {expected_edge - 1}")
   except OSError as exc:
     raise CaptureError("INCOMPLETE", f"cannot read stream: {exc}") from exc
 
-  return header, rows
+
+def read_service(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+  """Read and strictly validate a cn_probe_rvv_service/v1 JSONL stream."""
+  rows = _iter_service(path)
+  return next(rows), list(rows)
 
 
 def handshake_counts(rows: Iterable[dict[str, Any]], header: dict[str, Any]) -> dict[str, Any]:
@@ -476,6 +480,20 @@ def summarize(path: Path) -> dict[str, Any]:
   """Header plus attribution of one stream; any framing fault raises CaptureError."""
   header, rows = read_service(path)
   return {"records": len(rows), **attribute(rows, header)}
+
+
+def grade_supply(
+  passive: Path,
+  *,
+  run: str,
+  programs: dict[int, tuple[int, bytes]],
+  expected_elements: dict[int, int] | None = None,
+) -> dict[str, Any]:
+  """Bind a cold oneTile supply capture to dispatch, execution and retirement."""
+  # The join also consumes AT-06 readers, which depend on the v1 service API above.
+  from hardware.coral_nexus.verification.checkers.rvv_supply_join import join_supply
+
+  return join_supply(passive, run, programs, expected_elements)
 
 
 if __name__ == "__main__":

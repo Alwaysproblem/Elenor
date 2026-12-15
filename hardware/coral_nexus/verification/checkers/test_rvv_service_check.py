@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,15 @@ from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   handshake_counts,
   read_service,
   summarize,
+)
+from hardware.coral_nexus.verification.checkers.rvv_supply_join import (
+  _cross_owner,
+  _Dispatch,
+  _gates,
+  _lane_bytes,
+  _Owner,
+  _vector_bytes,
+  _widen_pcs,
 )
 
 
@@ -447,3 +457,190 @@ def test_mutation_sweep_rejects_all_detectable_mutations(tmp_path: Path) -> None
     path = _write_jsonl(tmp_path / f"{name}.jsonl", records)
     with pytest.raises(CaptureError, match="INCOMPLETE"):
       read_service(path)
+
+
+def test_widen_pcs_require_loop_and_shift_dataflow_at_relocated_pc() -> None:
+  # lhu t4,0(s0); slli t4,t4,16; sw t4,0(t2); bne t3,zero,-12.
+  load = 8 << 15 | 5 << 12 | 29 << 7 | 3
+  shift = 16 << 20 | 29 << 15 | 1 << 12 | 29 << 7 | 0x13
+  store = 29 << 20 | 7 << 15 | 2 << 12 | 0x23
+  branch = 1 << 31 | 63 << 25 | 28 << 15 | 1 << 12 | 10 << 8 | 1 << 7 | 0x63
+  text = struct.pack("<8I", shift, load, shift, store, branch, load, shift, store)
+  assert _widen_pcs(4096, text) == {4100, 4104, 4108}
+  wrong_source = struct.pack("<4I", load, shift, store ^ (1 << 20), branch)
+  assert not _widen_pcs(4096, wrong_source)
+
+
+def test_cross_owner_counts_pairs_not_held_cycles_or_bank_requests() -> None:
+  rows = [
+    {
+      "ctx": 0,
+      "seq": 3,
+      "banks": [1, 2],
+      "issue_edge": 5,
+      "offer_edge": 10,
+      "ready_edge": 210,
+      "hold_edges": [12],
+    },
+    {
+      "ctx": 1,
+      "seq": 3,
+      "banks": [2],
+      "issue_edge": 8,
+      "offer_edge": 212,
+      "ready_edge": 216,
+      "hold_edges": [],
+    },
+    {
+      "ctx": 1,
+      "seq": 4,
+      "banks": [7],
+      "issue_edge": 90,
+      "offer_edge": 220,
+      "ready_edge": 224,
+      "hold_edges": [],
+    },
+    {
+      "ctx": 0,
+      "seq": 9,
+      "banks": [2],
+      "issue_edge": 225,
+      "offer_edge": 227,
+      "ready_edge": 231,
+      "hold_edges": [],
+    },
+  ]
+  cross = _cross_owner(rows)
+  assert (cross["same_bank"], cross["different_bank"]) == (1, 1)
+  assert cross["witness"]["different_bank"]["intersection"] == [90, 210]
+
+
+def test_dp_hazard_prefix_is_not_a_local_falu_gate_or_an_accepted_uop() -> None:
+  service = {"edge": 5, "g": 0b011_011_001}
+  head = {
+    "lane": 0,
+    "ctx": 1,
+    "raw_rob": 0,
+    "raw_lane": 0,
+    "vr_limit": 0,
+    "offer": 1,
+    "rob_ready": 1,
+    "rs_ready": 0,
+    "fire": 0,
+    "falu": 0,
+  }
+  _gates(head, service, None)
+  with pytest.raises(CaptureError, match="fire mismatch"):
+    _gates(dict(head, fire=1), service, None)
+  tail = dict(head, lane=1, falu=1)
+  _gates(tail, service, head)
+  with pytest.raises(CaptureError, match="fire mismatch"):
+    _gates(dict(tail, fire=1), service, head)
+  with pytest.raises(CaptureError, match="hazard"):
+    _gates(dict(tail, lane=2, vr_limit=1), service, tail)
+  with pytest.raises(CaptureError, match="hazard"):
+    _gates(dict(tail, raw_lane=1), service, head)
+
+
+def test_falu_holds_then_fallback_unit_and_return_are_one_owner_uop() -> None:
+  _falu_lifecycle(65535)
+
+
+def test_missing_active_element_cannot_be_paid_by_a_matching_return() -> None:
+  with pytest.raises(CaptureError, match="active bytes"):
+    _falu_lifecycle(4095)
+
+
+def _falu_lifecycle(mask: int) -> None:
+  word = 0x02001057  # vfadd.vv
+  owner = _Owner(1, 3, 4096, struct.pack("<I", word))
+  owner.vl = 4
+  owner.retire(
+    10,
+    {
+      "op_seq": 0,
+      "pc": 4096,
+      "instruction": word,
+      "ctx_generation": 3,
+      "subop_id": 0,
+      "trap": 0,
+      "raw_debug_idx": 64,
+    },
+  )
+  owner.accept({"pc": 4096, "inst": word, "op_seq": 0}, 1)
+  uop = {
+    "edge": 4,
+    "event": "issue",
+    "unit": 1,
+    "ctx_slot": 1,
+    "ctx_generation": 3,
+    "op_seq": 0,
+    "rob_entry": 0,
+    "uop_idx": 0,
+    "last_uop": 1,
+    "uop_type": 1,
+    "active_byte_mask": mask,
+    "sew": 2,
+  }
+  join = _Dispatch({1: owner}, [uop, dict(uop, edge=8, event="return")])
+  lane = {
+    "lane": 0,
+    "ctx": 1,
+    "tag": 3 << 45 | 1,
+    "pc": 4096,
+    "idx": 0,
+    "last": 1,
+    "falu": 1,
+    "raw_rob": 1,
+    "raw_lane": 0,
+    "vr_limit": 0,
+    "offer": 0,
+    "rob_ready": 1,
+    "rs_ready": 1,
+    "fire": 0,
+  }
+  join.step({"edge": 2, "dp": [lane]}, _row(2, e=1, g=3))
+  join.step({"edge": 3, "dp": [dict(lane, raw_rob=0, offer=1, fire=1)]}, _row(3, e=1, o=1, g=7))
+  join.step({"edge": 4, "dp": []}, _row(4, e=1, v=1, p=1, q=2, t=[1, 0], r=[0, 1]))
+  join.step({"edge": 8, "dp": []}, _row(8, e=1, u=12))
+  join.step({"edge": 9, "dp": []}, _row(9, e=1, a=2))
+  counts = join.finish()
+  assert counts["unit_transfers"] == [0, 1]
+  assert owner.elements == 4 and owner.edges["dp.falu.raw_rob"] == 1
+  assert owner.counts["falu_dp_fires"] == owner.counts["falu_issues"] == 1
+
+
+def test_relocated_v0_tail_rejects_sixth_lane_even_when_store_enables_agree() -> None:
+  # Real VL=8 with five v0 bits set. Row 1 starts ten bytes into this physical row.
+  words = [
+    0xCC807057 | 1 << 15,
+    0x02005007 | 6 << 15,
+    0xCC807057 | 8 << 15,
+    0x480E9057 | 4 << 20 | 24 << 7,
+    0x00005027 | 29 << 15 | 24 << 7,
+  ]
+  owner = _Owner(1, 0, 4096, struct.pack("<5I", *words))
+  owner.regs.update({6: 67648, 29: 66570})
+  for seq, word in enumerate(words):
+    owner.retire(
+      seq + 5,
+      {
+        "op_seq": seq,
+        "pc": 4096 + 4 * seq,
+        "instruction": word,
+        "ctx_generation": 0,
+        "subop_id": 0,
+        "trap": 0,
+        "raw_debug_idx": 64 if seq == 1 else 127,
+        "scalar_data_low32": 31 if seq == 1 else 0,
+      },
+    )
+  load, narrow, store = owner.ops[1], owner.ops[3], owner.ops[4]
+  reply = {"addr": 67648, "mask": 3, "reply_data": [31] + [0] * 7}
+  with pytest.raises(CaptureError, match="retired v0"):
+    _vector_bytes(load, 67648, dict(reply, reply_data=[63] + [0] * 7))
+  assert _vector_bytes(load, 67648, reply) == 2
+  assert _lane_bytes(narrow.active >> 4, 2) << 8 == 0x300
+  with pytest.raises(CaptureError, match="outside active lanes"):
+    _vector_bytes(store, 66570, {"addr": 66560, "mask": 0xFFF << 10})
+  assert _vector_bytes(store, 66570, {"addr": 66560, "mask": 0x3FF << 10}) == 10

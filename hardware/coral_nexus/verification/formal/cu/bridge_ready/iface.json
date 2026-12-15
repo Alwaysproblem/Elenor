@@ -1,0 +1,15 @@
+{
+  "module": "cu_bridge_ready",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "responding", "width": 1 },
+    { "name": "valid", "width": 1 },
+    { "name": "same_slot", "width": 1 },
+    { "name": "same_generation", "width": 1 },
+    { "name": "same_sequence", "width": 1 },
+    { "name": "same_subop", "width": 1 },
+    { "name": "same_address", "width": 1 },
+    { "name": "same_direction", "width": 1 }
+  ],
+  "outputs": [{ "name": "ready", "width": 1 }]
+}

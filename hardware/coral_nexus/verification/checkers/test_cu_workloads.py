@@ -894,6 +894,7 @@ def _run_rvv_steady_4k(
   out: Path,
   replay: bool,
   budget: int = 300000,
+  passive_nonce: str | None = None,
 ) -> dict[str, Any]:
   """Run paired normal/passive `rvv_fadd_4096` on `cu_c2_n3` + T011 Phase A attribution."""
   n3_target = yaml.safe_load(CONFIGS["cu_c2_n3"].read_bytes())
@@ -1006,7 +1007,7 @@ def _run_rvv_steady_4k(
 
         manifest = identity | {
           "mode": "passive" if passive else "normal",
-          "nonce": uuid4().hex,
+          "nonce": passive_nonce if passive and passive_nonce is not None else uuid4().hex,
           "admissions": list(admissions.values()),
         }
         _write_json(dest / "manifest.json", manifest)
@@ -1043,6 +1044,10 @@ def _run_rvv_steady_4k(
   if not replay:
     _one_pass(out / "normal", passive=False)
     _one_pass(out / "passive", passive=True)
+  if passive_nonce is not None:
+    manifest = parse_strict((out / "passive/manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("nonce") != passive_nonce:
+      raise CaptureError("input_error", f"{case_label}: passive nonce differs from invocation")
 
   text_base = int(img.view["image"]["link_layout"]["text_base"])
   rep = grade_rvv_steady_4k(

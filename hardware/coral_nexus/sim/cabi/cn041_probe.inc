@@ -861,6 +861,16 @@ bool cn041_probe_open(CnSim* sim) {
   if (!sim->probe.active) {
     std::fprintf(stderr, "cn041 probe: header write failure, probe disabled\n");
   }
+  // Ordinary C041 callers do not require the RVV files. A requested
+  // supply capture needs all three streams and the issue clock together.
+  const auto& service = sim->rvv_service;
+  if (service.supply_err ||
+      (service.supply_file && (!sim->probe.active || !service.file || service.err ||
+                               !service.uop_file || service.uop_err))) {
+    sim->probe.active = false;
+    cn041_probe_close(sim);
+    return false;
+  }
   return true;
 }
 

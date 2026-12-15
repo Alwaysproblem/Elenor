@@ -31,6 +31,9 @@
 //       strand it: the remaining compounds drain under the closed gate and
 //       the store stays byte-exact (C013: the gate never blocks completion
 //       of an accepted external write).
+//   V11/V12 sticky cancellation and races with an accepted compound/response.
+//   V13 same versus disjoint bank: hold an actual peer SPM reservation. The
+//       vector bridge admits one beat in either case, not one per Context.
 //
 // Prints C048_PASS tb_vec_dbus_bridge only when every check passed.
 `timescale 1ns/1ps
@@ -471,6 +474,80 @@ module tb_vec_dbus_bridge
     for (int b = 0; b < 32; b++) v[8*b +: 8] = seed + 8'(b);
     return v;
   endfunction
+
+  // The competitor drives the same SPM port as an MFE client. It owns an
+  // unrelated byte range even when the two clients use the same bank.
+  task automatic bank_pressure(input bit same);
+    logic [63:0] generation;
+    logic [255:0] result, payload;
+    int launch, grant, returned, release_edge, denied, duration;
+    launch = -1;
+    grant = -1;
+    returned = -1;
+    release_edge = -1;
+    denied = 0;
+    payload = ramp(same ? 8'h72 : 8'h91);
+    @(negedge clk);
+    spm_req_i[0] = '0;
+    spm_req_i[0].valid = 1;
+    spm_req_i[0].write = 1;
+    spm_req_i[0].txn_id = same ? 64'd100 : 64'd101;
+    spm_req_i[0].seg_count = 1;
+    spm_req_i[0].seg_bank[0] = BANK_W'(!same);
+    spm_req_i[0].seg_addr[0] = ADDR_W'(USER0 + 4096);
+    spm_req_i[0].seg_len[0] = SPM_LEN_W'(DATA_BYTES);
+    spm_req_i[0].wdata = ~payload;
+    @(posedge clk);
+    check_bit(spm_rsp_o[0].ready, 1, "V13 SPM claim");
+    generation = spm_rsp_o[0].generation;
+    @(negedge clk);
+    spm_req_i[0].valid = 0;
+    spm_req_i[0].fin_generation = generation;
+    vdbus_valid = 1;
+    vdbus_pc = 32'h2204;
+    vdbus_write = 1;
+    vdbus_addr = 32'h0001_0000;
+    vdbus_size = 6'd32;
+    vdbus_wmask = '1;
+    vdbus_wdata = payload;
+    vdbus_owner = '{ctx_slot:32'd1, ctx_generation:16'd2, owner_op_seq:32'd50, subop_id:8'd0};
+    for (int t = 0; t < 48; t++) begin
+      spm_req_i[0].wvalid = t == 16;
+      spm_req_i[0].fvalid = t == 17;
+      @(posedge clk);
+      if (t == 16) check_bit(spm_rsp_o[0].wready, 1, "V13 peer data");
+      if (t == 17) check_bit(spm_rsp_o[0].done, 1, "V13 peer terminal");
+      if (spm_rsp_o[0].fin_ack) release_edge = t;
+      if (vec_req_valid_i[1] && vec_req_ready_o[1]) begin
+        check_bit(launch == -1, 1, "V13 duplicate W4 launch");
+        launch = t;
+      end
+      if (dut.vec_on[1]) begin
+        check_bit(dut.ubank.req_mask[1] == BANK_COUNT'(1), 1, "V13 vector bank zero");
+        if (dut.breq_ready[1]) begin
+          check_bit(grant == -1, 1, "V13 duplicate bank grant");
+          grant = t;
+        end else begin
+          check_bit(same && bank_busy_o[0], 1, "V13 unblocked bank refused");
+          denied++;
+        end
+      end
+      if (vdbus_valid && vdbus_ready) returned = t;
+      @(negedge clk);
+      if (returned >= 0) vdbus_valid = 0;
+    end
+    spm_req_i[0] = '0;
+    check_bit(launch >= 0 && launch < release_edge && launch < grant && grant < returned,
+              1, "V13 W4 and Core handshakes");
+    if (same) check_bit(denied > 0 && grant >= release_edge, 1, "V13 busy bank bypass");
+    else check_bit(denied == 0 && returned < release_edge, 1, "V13 independent bank serialized");
+    check_val64(spm_accepted_o[0], spm_terminal_o[0], "V13 peer credit closed");
+    check_val64(vec_accepted_o[1], vec_terminal_o[1], "V13 vector credit closed");
+    $display("T037_BANK same=%0d launch=%0d grant=%0d denied=%0d ready=%0d peer_ack=%0d",
+             same, launch, grant, denied, returned, release_edge);
+    vec_beat(1, 16'd2, 32'd51, 0, 32'h0001_0000, '1, '0, result, duration);
+    check_bit(result == payload, 1, "V13 private bank data");
+  endtask
 
   // ---------------------------------------------------------------- test
   logic [255:0] row_a, row_b, got;
@@ -983,6 +1060,9 @@ module tb_vec_dbus_bridge
                256'd0, got, lat_plain);
       for (int b = 0; b < 32; b++)
         check_byte(got, b, row_a[8*b +: 8], "V12b post-cancel ctx0 beat succeeds");
+
+      bank_pressure(1'b0);
+      bank_pressure(1'b1);
     end
 
     // ---------------------------------------------------------------- end

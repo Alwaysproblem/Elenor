@@ -16,7 +16,12 @@ import yaml
 
 from hardware.coral_nexus.verification import cu_gates
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
-from hardware.coral_nexus.verification.checkers.cu_multi_check import _input_rows
+from hardware.coral_nexus.verification.checkers.cu_multi_check import (
+  SUPPLY_HOLD_EDGES,
+  SUPPLY_HOLD_PAIRS,
+  _input_rows,
+  _supply_hold,
+)
 from pipeline_validator.cosim.cu_plan import resolve_plan
 from pipeline_validator.cosim.run import CosimInputError
 
@@ -129,6 +134,33 @@ def test_two_banks_cannot_substitute_for_a_third_physical_mac() -> None:
   assert not grade(pool, [mac(18, (1, 1), (0, 0))])
   assert not grade(pool | {"four_live": {"edge": 14, "banks": [*banks[:3], banks[0]]}}, [cross])
   assert grade(pool | {"all_three": [18]}, [mac(18, (0, 1), (0, 2), (1, 0))])
+
+
+def test_supply_delay_must_name_one_read_and_cover_its_last_offered_edges() -> None:
+  ctx, seq, _ = SUPPLY_HOLD_PAIRS[0]
+  request = {
+    "ctx_slot": ctx, "ctx_generation": 2, "op_seq": seq, "subop": 0,
+    "write": 0, "length": 32, "address": 0x11000,
+  }
+  count = SUPPLY_HOLD_EDGES
+  control = {
+    "kind": "overlap", "stimulus": "hold_read", "action": 0, "ctx": ctx, "operand": seq, "hold": count,
+  }
+  read = request | {"accepted": 12, "closed": 20 + count}
+  holds = [request | {"edge": 20 + n, "injected": 1} for n in range(count)]
+  facts = {"vectors": [read], "holds": holds}
+  receipt = _supply_hold(facts, control)
+  assert (receipt["first"], receipt["last"], receipt["accepted"]) == (20, 19 + count, 20 + count)
+  with pytest.raises(CaptureError, match="ambiguous"):
+    _supply_hold(facts | {"vectors": [read, read | {"ctx_slot": 1 - ctx}]}, control)
+  for bad in ({"stimulus": "hold_write"}, {"action": True}, {"hold": count + 1}, {"ctx": 1 - ctx}):
+    with pytest.raises(CaptureError):
+      _supply_hold(facts, control | bad)
+  for bad in ({"edge": 23}, {"ctx_generation": 3}, {"ctx_slot": 1 - ctx}, {"injected": 0}):
+    with pytest.raises(CaptureError, match="owner-exact"):
+      _supply_hold(facts | {"holds": [*holds[:2], holds[2] | bad, *holds[3:]]}, control)
+  with pytest.raises(CaptureError, match="owner-exact"):
+    _supply_hold(facts | {"vectors": [read | {"closed": 21 + count}]}, control)
 
 
 def test_existing_single_role_contract_cannot_authorize_mixed_dispatch() -> None:

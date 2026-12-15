@@ -50,6 +50,11 @@ from pipeline_validator.package import PackageError
 from pipeline_validator.package.cu_operand import operand_stream
 
 _CLASS = {"seed": 4, "mac": 5, "drain": 6}
+# Proof-only v2 N3 controls selected from the unperturbed T036 pair.
+# bp_cu_exercise_v1 selects a sequence, not a Context. Require that exactly
+# one read in the entire run owns it; the third field identifies its peer.
+SUPPLY_HOLD_EDGES = 192
+SUPPLY_HOLD_PAIRS = ((1, 928, 1083), (1, 32, 326), (0, 330, 38))
 _INSTANCE = frozenset(
   (
     "run",
@@ -1275,6 +1280,45 @@ def _direct_numeric(
   return numeric
 
 
+def _supply_hold(facts: dict, injection: dict) -> dict:
+  """Validate an asymmetric, single-owner W4 return stall, not a held VME drain."""
+  ctx, seq = uint(injection, "ctx", 1), uint(injection, "operand", 32)
+  if (
+    injection.keys() != {"kind", "stimulus", "action", "ctx", "operand", "hold"}
+    or injection["kind"] != "overlap"
+    or injection["stimulus"] != "hold_read"
+    or uint(injection, "action", 5) != 0
+    or uint(injection, "hold", 32) != SUPPLY_HOLD_EDGES
+    or not any((ctx, seq) == (owner, target) for owner, target, _ in SUPPLY_HOLD_PAIRS)
+  ):
+    fail("unscheduled W4 supply pressure")
+  reads = [v for v in facts["vectors"] if not v["write"] and v["op_seq"] == seq]
+  if len(reads) != 1 or reads[0]["ctx_slot"] != ctx:
+    fail("W4 supply target is ambiguous or belongs to the peer")
+  read = reads[0]
+  first = read["closed"] - SUPPLY_HOLD_EDGES
+  identity = ("ctx_slot", "ctx_generation", "op_seq", "subop", "write", "address", "length")
+  if (
+    len(facts["holds"]) != SUPPLY_HOLD_EDGES
+    or first <= read["accepted"]
+    or any(
+      h["edge"] != first + offset
+      or not uint(h, "injected", 1)
+      or any(h[k] != read[k] for k in identity)
+      for offset, h in enumerate(facts["holds"])
+    )
+  ):
+    fail("expected one continuous, owner-exact W4 response hold through transfer")
+  return {
+    "ctx": ctx,
+    "operand": seq,
+    "first": first,
+    "last": read["closed"] - 1,
+    "accepted": read["closed"],
+    "hold": SUPPLY_HOLD_EDGES,
+  }
+
+
 def check_multi(
   rows: list[dict],
   window: dict,
@@ -1321,9 +1365,9 @@ def check_multi(
     elif mixed:
       if (
         instances != 3
-        or asymmetric not in ("base", "reversed", "hold", "short")
+        or asymmetric not in ("base", "reversed", "hold", "short", "supply_hold")
         or (asymmetric != "base" and cases.keys() != {0, 1})
-        or (injection is not None) != (asymmetric == "hold")
+        or (injection is not None) != (asymmetric in ("hold", "supply_hold"))
         or not cases.keys() == programs.keys() == kernels.keys() == progress.keys()
       ):
         fail("invalid asymmetric launch or unplanned pressure")
@@ -1337,7 +1381,9 @@ def check_multi(
     common = _window(rows, first, last, instances)
     work = {ctx: case.pairs for ctx, case in cases.items()}
     facts = _check_services(common, window["admissions"], work=work, outcome="done", multi=True)
-    if (facts["holds"] and not stream) or any(uint(r, "ctx_slot") not in cases for r in external):
+    if (facts["holds"] and not stream and asymmetric != "supply_hold") or any(
+      uint(r, "ctx_slot") not in cases for r in external
+    ):
       fail("unsolicited vector hold or foreign external request")
     outputs = {
       f"ctx{ctx}_{name}": hashlib.sha256(data).hexdigest()
@@ -1432,7 +1478,10 @@ def check_multi(
       pool = report["asymmetric" if mixed else "quad"]
       pool["retirement_identity_sha256"] = identity
       if injection is not None:
-        pool["hold"] = _quad_hold(rows, phases, injection, instances=instances)
+        if asymmetric == "supply_hold":
+          pool["supply_hold"] = _supply_hold(facts, injection)
+        else:
+          pool["hold"] = _quad_hold(rows, phases, injection, instances=instances)
     for ctx, phase in phases.items():
       case = cases[ctx]
       task_report = reports[ctx]

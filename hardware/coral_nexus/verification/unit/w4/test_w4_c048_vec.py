@@ -35,7 +35,7 @@ SPEC = Slice(
   benches=(BENCH,),
   mutant_globs=("vecbus-*.patch",),
   mutant_bench=BENCH,
-  min_mutants=5,
+  min_mutants=6,
   assert_markers=("C048_ASSERT", "C031_ASSERT"),
 )
 
@@ -49,3 +49,6 @@ def evidence(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 def test_vector_dbus_owner_exact_shared_l1(evidence: dict[str, Any]) -> None:
   check_verdicts(evidence, pass_marker="C048_PASS")
+  (global_port,) = (m for m in evidence["negative"] if m["patch"] == "vecbus-06-global-port.patch")
+  log = (evidence["path"] / f"{global_port['label']}.log").read_text()
+  assert "C048_ASSERT tb_vec_dbus_bridge V13 independent bank serialized" in log
