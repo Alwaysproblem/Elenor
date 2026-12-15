@@ -599,7 +599,13 @@ def _chain_fences(trace: _Trace, chains: dict[int, Chain], reports: dict) -> Non
 
 
 def check_success(
-  common: list[dict], phases: dict[int, Phase], admissions: list[dict], actions: list[dict], progress: dict
+  common: list[dict],
+  phases: dict[int, Phase],
+  admissions: list[dict],
+  actions: list[dict],
+  progress: dict,
+  *,
+  previous: dict[int, dict] | None = None,
 ) -> dict:
   """Join a fully replayed program to the same W6 and endpoint gates as a canceled prefix."""
   tasks = {owner_key(t["owner"])[1]: t for t in admissions}
@@ -621,11 +627,37 @@ def check_success(
       or not report["released"] == phase.released < stop < report["drain"]
     ):
       fail("STOP differs from authentic retirement or precedes its W6 release")
+    # The visible flop outlives endpoint credit clear. A reused slot must retain
+    # exactly its predecessor's visible bit through core_entry_start_valid, then
+    # clear it on the next sample; it cannot stand in for this Task's store.
+    carried_until = 0
+    if previous is not None:
+      old = previous[ctx]
+      head = trace.states[ctx][0]
+      if (
+        old["busy"]
+        or not old["flags"] & _VISIBLE
+        or not old["flags"] & _REUSE
+        or old["core_generation"] != old["ctx_generation"]
+        or old["core_generation"] != head["core_generation"]
+        or old["core_generation"] + 1 != phase.grant.context.ctx_generation
+      ):
+        fail("reused Context without a closed, consecutive predecessor")
+      carried_until = _one(
+        [t["edge"] for t in common for e in t["entries"] if e["owner"] == tasks[ctx]["owner"]],
+        "reused core entry",
+      )
+      if not report["start"] <= carried_until < stop:
+        fail("entry outside the reused Task")
     visible = None
     for edge, state in enumerate(trace.states[ctx], trace.first):
       flags = state["flags"]
       if flags & _STOP and edge <= stop:
         fail("STOP evidence before retirement")
+      if edge <= carried_until:
+        if not flags & _VISIBLE:
+          fail("previous final-store evidence disappeared before core entry")
+        continue
       if flags & _VISIBLE and visible is None:
         visible = edge
       if flags & _VISIBLE and edge <= stop:

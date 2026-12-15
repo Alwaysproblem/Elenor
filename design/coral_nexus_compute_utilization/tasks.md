@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T041](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 38 卡，待办 8 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T042](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 39 卡，待办 7 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -156,7 +156,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 - [x] T038 [US3] [BF16 整数扩宽对照](guides/T011.md#t038-bf16-整数扩宽对照)通过。仅授权 `vzext.vf2`、`vsll.vi 16` 的闭合数据流。原版 C2 上 4K 双 Context 接纳至末 ACK 由 219,262 降为 48,582 拍，融合完整窗由 22,251 降为 13,294 拍；均为软件对照。保留旧 62 个包的冻结映射，后续 C/D 绑定同一[软件清单](../../out/coral_nexus/T038/expand-ayCh0d/audits/lock.json)。不授予 D，不评 E3。[收据](../../out/coral_nexus/T038/expand-ayCh0d/receipt.json)
 - [x] T039 [US3] [W7 观测合同 v2](../../hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v2.yaml)通过规则验收。按 owner、驻留身份、epoch 和 L2 写 ACK 逐段闭窗，分开报告排队、阶段及流量；有效 MAC 分母含全部配置实例并须另验饱和微核。每格冷、热各三次，分别取中位数再求比值。无阈值、无候选授权，v1 保持 `NOT_EVALUATED`。[复核范围](guides/T013.md#t039-w7-观测合同-v2) · [收据](../../out/coral_nexus/T039/contract-U3h8mD/receipt.json)
 - [x] T040 [US3] [五负载单 Tile 对照](guides/T013.md#t040-五负载单-tile-对照)通过。冷、热各 31 行，真实单会话 A 写回并重读 3 份 C；B/C 实跑 660 MAC 短尾。稠密预取只改请求顺序，保留零共同拍、延迟退化和全部单跑分母。每行各一对，非候选批次、E3 未判。[收据](../../out/coral_nexus/T040/workloads-ffK8bs/receipt.json)
-- [ ] T041 [US3] 在 `H/verification/checkers/cu_ablation_check.py`、`H/verification/checkers/test_cu_ablation.py` 验固定 N=3、同端口与工作量的调度消融。串行无跨块重叠，仅输入只有 `L∩M`，仅 AM 只有 `M∩D`，双开须有三交集。按 `[接纳,L0)`、`[L0,D2]`、`(D2,ACK]` 闭合总窗，另报连续块间隔。不得称物理减半或用阶段变快掩盖整窗退化；另补 B 串行与双缓冲对照。
+- [x] T041 [US3] [固定容量调度消融](guides/T013.md#t041-固定容量调度消融)通过。原 N=3 四格按真实交付拍验收，双开有 8 个三交集拍，冷窗比串行慢 21 拍、热窗省 563 拍。原 N=1 的 B 对照中，预取与计算每批同拍 512 次。12 对均为诊断，不代替候选测量。[原始件、反例与断网复算](../../out/coral_nexus/T041/ablation-BA9HRW/receipt.json)
 - [ ] T042 [US3] 从 `H/verification/cu_gates.py` 分派独立 v2 复评器，复用 `H/verification/checkers/cu_regrade.py` 和 `H/verification/checkers/test_cu_gates.py`。先核签批、必测分母和运行身份，再从原始事件重算功能与 E3，拒绝 runner 自报结果。检验阈值两侧与等号、伪审批、缺样、错窗、冷热混用、跨批拼接、功能失败却性能达标；旧 v1 仍拒绝性能请求。
 - [ ] T043 [US3] 根据 T037–T038 在 `guides/T011.md` 交付供数、派发、执行、回写瓶颈的区分证据与 D 专项评审。仅持续可发且排除 LSU/VRF/ROB/返回瓶颈后才考虑四路 FALU；无依据保留负面结果并阻塞 D，不把诊断流换成验收负载。获独立批准后由 `H/scripts/lib/gen_targets.py` 生成新授权的 D 身份与服务预算，不修改旧目标来取得执行权。
 - [ ] T044 [US3] 在 `H/verification/matrix/cu_prereg_v2.yaml`（新增）和 `H/scripts/lib/cu_validation_cases.py` 固化五负载、四格、A/B/C/D、N=2 及功能行适用性。测量负责人与集成评审人独立签封吞吐增益、最低利用率、短尾退化界及外部依据、工作集、能力摘要、调度和统计规则。仅对不可观测的旧 A 指标标 `N/A`；空值、自批、事后选阈值或缺 D 授权均禁止启动候选。

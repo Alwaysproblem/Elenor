@@ -346,6 +346,8 @@ class _Stream:
   l_edges: dict[int, int] = field(default_factory=dict)
   m_edges: dict[int, tuple[int, int]] = field(default_factory=dict)
   d_edges: dict[int, int] = field(default_factory=dict)
+  # Physical operand groups are selected by the sealed schedule, not by the AM bank.
+  layout: tuple[int, ...] = (0, 1, 0)
 
   def identity(self, item: dict, stage: str) -> int:
     ctx = self.phase.grant.context
@@ -356,7 +358,7 @@ class _Stream:
       or uint(item, "ctx_slot", 1) != ctx.ctx_slot
       or uint(item, "ctx_generation", 16) != ctx.ctx_generation
       or uint(item, "phase_generation") != self.phase.grant.phase_generation
-      or uint(item, "operand_group", 1) != block % 2
+      or uint(item, "operand_group", 1) != self.layout[block]
     ):
       fail(f"foreign {stage} identity, block or group")
     return block
@@ -398,7 +400,7 @@ class _Stream:
     _words(item, "data", line.data)
     if uint(item, "half_release", 1) != int(line.final):
       fail("half release is not the last independent read response")
-    if block in self.released or self.groups.setdefault(block % 2, block) != block:
+    if block in self.released or self.groups.setdefault(self.layout[block], block) != block:
       fail("group refill before final consumption or after release")
     self.pending = line
 
@@ -418,7 +420,7 @@ class _Stream:
         fail("consumer hold outside its actual prelaunch readiness state")
       self.holds.append({"edge": edge, "op_seq": step.parent.matrix.op_seq, "injected": injected})
       return
-    if self.groups.get(block % 2) != block or any(
+    if self.groups.get(self.layout[block]) != block or any(
       uint(item, key, 32) != self.inputs[block, side]["move_key"] for side, key in enumerate(_SOURCE)
     ):
       fail("operand group read or release with stale source transaction")
@@ -427,7 +429,7 @@ class _Stream:
     elif stage == "release":
       if step.index != 15 or not 0 < step.consumed < edge or step.parent.vmert != edge:
         fail("operand release before or after true final VMERT")
-      del self.groups[block % 2]
+      del self.groups[self.layout[block]]
       self.released[block] = edge
     else:
       fail("unexpected operand stage")
@@ -438,7 +440,7 @@ class _Stream:
     for pos, event in enumerate(row["compute"]):
       step = self.steps[event["tag"]]
       block = step.parent.matrix.binding.chain
-      if self.groups.get(block % 2) != block:
+      if self.groups.get(self.layout[block]) != block:
         fail("PE used a released operand group")
       step.pe(event, edge)
       if block == 1:
@@ -453,7 +455,9 @@ class _Stream:
         fail("duplicate operand stage on one physical port")
       seen.add(stage)
       if stage == "fill":
-        if row["l_fire"] or self.released.get(block - 2) == edge:
+        if row["l_fire"] or any(
+          e == edge and self.layout[b] == self.layout[block] for b, e in self.released.items()
+        ):
           fail("operand refill during final write or release")
         self.fill(item, block, edge)
       else:
@@ -476,7 +480,7 @@ class _Stream:
       reports.append(
         {
           "block": block,
-          "group": block % 2,
+          "group": self.layout[block],
           "first_fill": min(line.read["closed"] for s in ordered for line in s.lines),
           "ready": [max(line.last_word for line in s.lines) for s in ordered],
           "first_pe": [s.first for s in ordered],
@@ -620,22 +624,8 @@ def _stress(stream: _Stream, facts: dict, halves: list[dict], inject: dict, grou
   }
 
 
-def check_pipeline(
-  rows: list[dict],
-  common: list[dict],
-  phase: Phase,
-  case: Any,
-  policy: dict,
-  report: dict,
-  facts: dict,
-  injection: dict,
-  group_end: int,
-  counts: Counts,
-  *,
-  am_rotation: bool = False,
-) -> dict:
-  """Grade the three independent blocks only after common multi-instance authentication."""
-  inputs = _bindings(phase, policy, report["moves"])
+def _post_responses(common: list[dict], phase: Phase, case: Any, report: dict, facts: dict) -> list[dict]:
+  """Bind every FP32 ReLU stripe to a real response after the final chain WAIT."""
   y = next(m for m in report["moves"] if not m["inbound"])
   post = [v for v in facts["vectors"] if not v["write"] and v["accepted"] > phase.released]
   stripes = report["postprocessing"]
@@ -659,8 +649,28 @@ def check_pipeline(
   ):
     fail("postprocessing did not consume one complete FP32 vector per Y stripe")
   _words(responses[0], "data", (0,) * 8)
+  return responses[1:]
+
+
+def check_pipeline(
+  rows: list[dict],
+  common: list[dict],
+  phase: Phase,
+  case: Any,
+  policy: dict,
+  report: dict,
+  facts: dict,
+  injection: dict,
+  group_end: int,
+  counts: Counts,
+  *,
+  am_rotation: bool = False,
+) -> dict:
+  """Grade the three independent blocks only after common multi-instance authentication."""
+  inputs = _bindings(phase, policy, report["moves"])
+  stripes = _post_responses(common, phase, case, report, facts)
   lines, steps, halves, numeric = _preloads(
-    phase, case, inputs, facts, common, case.outputs[y["name"]], responses[1:]
+    phase, case, inputs, facts, common, case.outputs["Y"], stripes
   )
   stream = _Stream(phase, inputs, lines, steps, counts)
   (instance,) = phase.grant.instances

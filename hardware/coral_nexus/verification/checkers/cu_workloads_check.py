@@ -918,8 +918,8 @@ def _vector_service(prepared: PreparedRow, passive: Path, window: dict, boundary
   }
 
 
-def grade_workload(prepared: PreparedRow, dest: Path) -> dict[str, Any]:
-  """Reconstruct one complete normal/passive row. No runner result enters the calculation."""
+def grade_envelope(prepared: PreparedRow, dest: Path) -> tuple[dict, dict]:
+  """Authenticate the pair, retirements, W1 boundary and outputs before workload-specific PE grading."""
   from hardware.coral_nexus.verification.checkers.cu_regrade import same_json
   from hardware.coral_nexus.verification.checkers.cu_workload_boundary_check import grade_boundary
   from pipeline_validator.cosim.cu_tasks import check_task_events
@@ -1017,15 +1017,6 @@ def grade_workload(prepared: PreparedRow, dest: Path) -> dict[str, Any]:
       y.update(actual)
       nbytes += len(actual)
   work = sum(w.case.useful_macs for w in row.measured)
-  metrics: dict[str, Any] = {}
-  if row.cu:
-    metrics["vme_edges"] = _matrix_work(prepared, passive, window, boundary)
-    if metrics["vme_edges"]["useful_macs"] != work:
-      fail("PE evidence differs from registered work")
-  elif row.variant == "A":
-    metrics["vme_edges"] = {"status": "N/A", "reason": "legacy A does not export CU PE observations"}
-  if row.workload == "rvv_steady" or (row.workload == "fused" and row.cu):
-    metrics["rvv_service"] = _vector_service(prepared, passive, window, boundary)
   return {
     "schema": WORKLOAD_REPORT_SCHEMA,
     "workload": row.workload,
@@ -1033,7 +1024,6 @@ def grade_workload(prepared: PreparedRow, dest: Path) -> dict[str, Any]:
     "variant": row.variant,
     "target": row.target,
     "temperature": row.temperature,
-    "verdict": "PASS",
     "threshold_evaluated": False,
     "e3": "NOT_EVALUATED",
     "perf_verdict": "facts_only",
@@ -1050,8 +1040,24 @@ def grade_workload(prepared: PreparedRow, dest: Path) -> dict[str, Any]:
     "flags": window["flags"],
     "architectural_flags": services["arch_retire_rvv_flags"],
     **boundary,
-    **metrics,
-  }
+  }, window
+
+
+def grade_workload(prepared: PreparedRow, dest: Path) -> dict[str, Any]:
+  """Reconstruct one complete normal/passive row. No runner result enters the calculation."""
+  report, window = grade_envelope(prepared, dest)
+  row = prepared.row
+  passive = dest / "passive"
+  if row.cu:
+    report["vme_edges"] = _matrix_work(prepared, passive, window, report)
+    if report["vme_edges"]["useful_macs"] != report["useful_macs"]:
+      fail("PE evidence differs from registered work")
+  elif row.variant == "A":
+    report["vme_edges"] = {"status": "N/A", "reason": "legacy A does not export CU PE observations"}
+  if row.workload == "rvv_steady" or (row.workload == "fused" and row.cu):
+    report["rvv_service"] = _vector_service(prepared, passive, window, report)
+  report["verdict"] = "PASS"
+  return report
 
 
 def _same_outputs(reports: Mapping[str, dict], name: str) -> str:

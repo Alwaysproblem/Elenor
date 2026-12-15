@@ -1126,7 +1126,12 @@ def _build_parser() -> argparse.ArgumentParser:
     "--builds", type=Path, required=True, help="One verified build directory per provider"
   )
   p_work.add_argument("--packages", type=Path, required=True, help="Two-slot releases grouped by target")
-  p_work.add_argument("--suite", choices=(*WORKLOAD_SUITES, "all"), default="all")
+  p_work.add_argument(
+    "--suite",
+    choices=(*WORKLOAD_SUITES, "ablation", "all"),
+    default="all",
+    help="all selects the five registered workloads; ablation runs the separate N3 and N1 controls",
+  )
   p_work.add_argument("--temperature", choices=("cold", "warm"), default="cold")
   provenance = p_work.add_mutually_exclusive_group(required=True)
   provenance.add_argument(

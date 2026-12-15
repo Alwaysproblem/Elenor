@@ -366,6 +366,7 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
       store.validate_seed_coverage()
       group.load_task(prepared.entry, input_bindings=prepared.bindings)
       admissions: dict[tuple[int, int], dict] = {}
+      reservations = []
 
       def observe(c: int, machine: TileGroup) -> None:
         port.after_step(c, machine)
@@ -373,6 +374,8 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
           key = ticket.ctx_slot, ticket.ctx_generation
           if ticket.accepted and key not in admissions and ticket.arena_alloc_gen is not None:
             admissions[key] = admission_record(ticket)
+            if row.cu:
+              reservations.append(machine.admission.cu_budget_snapshot(ticket.tile_id))
 
       window = drive_group(
         group,
@@ -424,6 +427,7 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
         dest / "services.json",
         {
           "task_events": port.task_events,
+          "reservations": reservations,
           "group_dma": group.dma,
           "faults": faults,
           "residual_pending": residual,

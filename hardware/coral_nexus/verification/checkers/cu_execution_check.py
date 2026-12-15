@@ -78,6 +78,8 @@ def _bind(
   *,
   grouped: bool = False,
   stream: bool = False,
+  single_half: bool = False,
+  prior_incarnations: dict[str, int] | None = None,
 ) -> tuple[list[dict], list[dict]]:
   """Join action selectors to policy ordinals and then to W1's live binding IDs."""
   owner = owner_key(admission["owner"])
@@ -102,6 +104,9 @@ def _bind(
       fail("unexpected helper fault on positive run")
     waits[h["op_seq"], h["action"]].append(h["edge"])
   counts: Counter[str] = Counter()
+  # W6 incarnations persist across Tasks on a Context. The program's own
+  # audited counts are per activation, independent of that physical base.
+  prior = prior_incarnations or {}
   moves: list[dict] = []
   phases: list[dict] = []
   chains: list[dict] = []
@@ -118,7 +123,7 @@ def _bind(
     if (
       stage != action["stage"]
       or action["logical_slot"] != rule["event"]
-      or action["incarnation"] != counts[slot]
+      or uint(action, "incarnation") != prior.get(slot, 0) + counts[slot]
       or counts[slot] > incarnations[slot]
       or action["terminal_state"] != "done"
     ):
@@ -137,9 +142,8 @@ def _bind(
     # subranges, not repeatedly copy one half of either the source or destination.
     delta = 0 if blocks else (counts[slot] - 1) * size
     offset = action["l2_offset"] - view["binding_offset"]
-    # The K-major L2 view is linear. The two live Frame halves are
-    # independently recycled; the third input overwrites the first half.
-    local = offset % (2 * size) if buffered else offset
+    # L2 is linear. A stream reuses one or two already allocated Frame halves.
+    local = offset % (size if single_half else 2 * size) if buffered else offset
     if (
       action["binding"] != view["binding_id"]
       or action["binding_generation"] != view["binding_generation"]

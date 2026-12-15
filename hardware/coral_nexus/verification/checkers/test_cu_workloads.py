@@ -273,8 +273,18 @@ def _publish(path: Path, value: dict, replay: bool) -> str:
 
 def evaluate_workloads(args: argparse.Namespace) -> int:
   """Explicitly non-candidate collection. Authenticate inputs and reconstruct every selected row."""
-  suites = WORKLOAD_SUITES if args.suite == "all" else (args.suite,)
-  plans = {s: workload_rows(s, args.temperature) for s in suites}
+  if args.suite == "ablation":
+    from hardware.coral_nexus.verification.checkers.cu_ablation_check import (
+      ablation_rows,
+      check_programs,
+      grade_ablation_cell,
+      grade_ablation_suite,
+    )
+
+    plans = {"ablation": ablation_rows(args.temperature)}
+  else:
+    suites = WORKLOAD_SUITES if args.suite == "all" else (args.suite,)
+    plans = {s: workload_rows(s, args.temperature) for s in suites}
   rows = tuple(row for plan in plans.values() for row in plan)
   inputs = inventory(args.builds, args.packages, rows)
   pin = hashlib.sha256(canonical(inputs)).hexdigest()
@@ -297,10 +307,13 @@ def evaluate_workloads(args: argparse.Namespace) -> int:
         raise CaptureError("input_error", "collection requires an empty destination")
       batch = uuid4().hex
   # Reopen and recompile the full selected population before the first DUT session.
-  ready = {}
-  for row in rows:
-    p = prepare_row(row, args.builds, args.packages, inputs, batch)
-    ready[row.workload, row.name] = p
+  ready = {
+    (suite, row.name): prepare_row(row, args.builds, args.packages, inputs, batch)
+    for suite, plan in plans.items()
+    for row in plan
+  }
+  if args.suite == "ablation":
+    check_programs({row.name: ready["ablation", row.name] for row in rows})
   if args.describe:
     print(
       json.dumps(
@@ -331,7 +344,9 @@ def evaluate_workloads(args: argparse.Namespace) -> int:
       print(f"{suite}/{row.name} {row.temperature}", file=sys.stderr, flush=True)
       if not args.replay:
         capture_pair(prepared, dest)
-      result = grade_workload(prepared, dest)
+      result = (
+        grade_ablation_cell(prepared, dest) if suite == "ablation" else grade_workload(prepared, dest)
+      )
       result["evidence_sha256"] = {
         p.relative_to(dest).as_posix(): file_sha256(p)
         for mode in ("normal", "passive")
@@ -340,7 +355,7 @@ def evaluate_workloads(args: argparse.Namespace) -> int:
       }
       _publish(dest / "report.json", result, args.replay)
       reports[row.name] = result
-    summary = grade_suite(plan, reports)
+    summary = grade_ablation_suite(plan, reports) if suite == "ablation" else grade_suite(plan, reports)
     summary["reports_sha256"] = {name: file_sha256(out / suite / name / "report.json") for name in reports}
     summaries[suite] = _publish(out / suite / "summary.json", summary, args.replay)
   receipt = {
