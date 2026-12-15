@@ -1,0 +1,9 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -195,5 +195,5 @@
+ `ifdef CN_CU_R5_EXEC
+     // Redirect withdraws only unaccepted fields/offers, not ledger entries.
+-    wire discard=cancelling[c] || redirect_i[c];
++    wire discard=cancelling[c];
+ `else
+     wire discard=cancelling[c];

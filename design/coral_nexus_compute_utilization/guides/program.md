@@ -258,3 +258,37 @@ jq '.slices.chains[] | {instance, l_fires, m_valid_lanes, common_edges}' "$O/run
 **2026-12-15 [收据](../../../out/coral_nexus/T031/slices-teMaT1/receipt.json)。** `sources verify` 233 项和 `cu verify` 通过。W3/W5/W7 分别 179/678/684 项，去重 1,532 项通过，含 W3 在锁定容器补跑 1 项；W2 构建集成另验 11 项。原 v2 库与 T030 逐字节相同，两个单跑和双跑的输出、退休、服务、窗口均一致。隔离 validator 1,834 项通过，含 29 个容器 ABI 节点；一项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
 
 归档 `~/.local/share/coral-nexus/archives/T031/slices-teMaT1.tar.gz`，SHA-256 `8c8b79154d0e105e1de084883e1ca9bca8024b895d79d549062b7d6b4698bec7`。空目录解包后运行 `bash out/coral_nexus/T031/slices-teMaT1/archive.sh replay`；只读断网两次复算一致，12 个独立缺件反例均返回 2。此命令重算收据，不重编 DUT 或替代独立冷证明。
+
+### T032：有界动态选择
+
+[程序](../../../hardware/coral_nexus/kernels/library/cu/cu_range_select.S)先把 `S` 的 32 B 搬入 Frame，WAIT 后用 `lhu` 读 `S[2:4]` 的小端无符号整数 `i`，不取低位、不作 BF16 转换。选择 `X[32i:32i+32]`，落在 Frame 的 `[1024+32i,1056+32i)`，再通过向量读写和一次回传交付 `Y`。**索引不合法时，允许已完成的选择源 S 读；被拒的 X 搬运必须是零字节，不得写 Y。**
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/T032/range-K8m5BI
+O=$(mktemp -d out/coral_nexus/range-check-XXXXXX)
+for name in left right outside; do
+  rc=0
+  "$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/$name.yaml" \
+    --config "$H/configs/cu_c2_n1.yaml" --backend rtl --rtl-tile-mask 0x1 \
+    --library "$E/libs/n1/libcn_cosim.so" --out "$O/$name" || rc=$?
+  test "$rc" = 1 || exit 1
+  jq '{execution, selections, faults}' "$O/$name/report.json"
+done
+```
+
+`cn_cu_inputs/v1` 不带答案，返回 1 时要区分 `DONE / NOT_EVALUATED`、`FAULT` 与 `FAIL`。用 `prepare_inputs` 重新打开双槽包和输入，给 `regrade_inputs` 传独立 oracle，按实际输入切出完整 32 B，同时检查两份 flags 均为零。合法选择的 `selections` 来自认证输入、逐 Context 的退休寄存器、P1 接受记录和线上的 MEM_REQ，不是对四个暂存寄存器的直接探测。
+
+**Loader 边界。** [选择证明](../../../pipeline_validator/package/cu_selection.py)要求单一已完成的选择源、可证明全 u16 域无回绕的非减仿射映射、固定长度和 token。对每个合法索引运行完整解释器，分别核对两端授权、初始化、依赖、实际输出覆盖和每个输出元素的来源。第一项非法索引必须已经从至少一端越过上界；非减性排除后缀重新进入。无法证明的地址或控制流直接拒绝。只有含 `binding_select` 的 v3 包使用 `cn_cu_progress_audit/v6`，公共字段与 `selection.cases[i]` 合并才是单条路径。无选择的 v5 包及封印不变。
+
+**实测。** [两种合法输入与域外对照](../../../out/coral_nexus/T032/range-K8m5BI/trial-2/audit.json)中，A 槽、Context 0、同一库、同一 ELF、同一 X，只改 S 第 2 字节。第 852 拍 S 终态入 W6，863 拍 `lhu` 退休；第 869 拍分别接受 `(L2, Frame, 长度) = (0, 1024, 32)` 和 `(32, 1056, 32)`，第 890 拍存入对应终态。两次 Y 均与选中子区逐字节相同，包含 NaN、符号零、非正规数和无穷。另验 B 槽 Context 1、N=3 双 pin 正反顺序和相反选择；两条退休窗不重叠，不作并发或性能主张。[Perfetto 与反汇编](../../../out/coral_nexus/T032/range-K8m5BI/trial-2/derived/)只标实际观察拍。
+
+**拒绝如何认定。** N=1 的 `2 / 256 / 65535` 在目标提交前报 `INVALID_DESCRIPTOR`，以带 trap 的提交指令结束。N=3 单 pin 的域外选择没有这条退休：第 869 拍拒绝，随后物理隔离取消未退休项。复判要求完整前缀、对应 helper、故障环、真实隔离、W6 和 ERROR 排空，不能补造退休或把丢记录当拒绝。四个拒绝窗与 [12 种注入](../../../out/coral_nexus/T032/range-K8m5BI/trial-2/injections.json)都只有 S 读；注入身份不能作公开输入窗。混合正常与错误的多 pin 不是单 pin 拒绝证据。
+
+**硬件与反证。** 首个参数绑定完整 owner、程序 epoch 和 Frame 代次；W1 的绑定代次在解析实际 action 时核对。可接受握手只消耗本 Context 的一份快照。无信用或 MFE 背压时内容不变，[换头实验](../../../out/coral_nexus/T032/range-K8m5BI/gates/preempt-1/run.log)中对端先接受，原请求再次呈现后也只接受一次。未分配的候选事务号不属快照。重定向或取消丢弃未接受的参数，不撤销已接受的义务。[提交器穷举](../../../out/coral_nexus/T032/range-K8m5BI/gates/domain-1/run.log)对两种方向各遍历 65,536 个 u16：共 4 次合法接受、131,068 次拒绝，另拒绝 30 种缺参组合。不是 131,072 次整机运行。
+
+[区间门推论](../../../hardware/coral_nexus/verification/formal/cu/span/Selection.lean)使用真实 `cu_move_span` 的独立冷重放证明，覆盖域外后缀、零长和越过 4 GiB 的端点。截掉授权上界进位后同一固定证明不再成立，RTL 反例也检出。完整 `cu_move_submit` 的时序导入因未打包数组仍为 `BLOCKED`。两组 RTL 台架共杀死 13 个变异；[四个软件守卫变异](../../../out/coral_nexus/T032/range-K8m5BI/trial-2/software.json)中，跳过映射检查仍被独立输出来源检查拦截，其余三个各自放过非法输入。[52 个复判反例](../../../out/coral_nexus/T032/range-K8m5BI/trial-2/challenges-replay.json)均被拒绝。
+
+**2026-12-15 [收据](../../../out/coral_nexus/T032/range-K8m5BI/receipt.json)。** 新物化树与五份库一致。`sources verify` 233 项及 `cu verify` 通过。contracts / CU / W3 / W5 / W7 分别 1,877 / 33 / 179 / 707 / 684 项，五套件去重 3,258 项通过（含容器补跑 28 + 1 项）；W2 构建调用方另验 11 项。旧版两库重新编译，未声称库文件相同；与 T030 对比，88 份输出、退休、服务和窗口文件逐字节一致。T031 的 v5 短尾包逐文件相同，5 个 TK1 按 `2+2+1` 分片，VME/RVV flags 为 `20/5`。隔离 validator 1,863 项通过，含容器补跑 29 项；一项 prefill 不适用。改动文件钩子通过，全仓 mypy、clang-format 和 Ruff 沿用基线失败。
+
+归档 `~/.local/share/coral-nexus/archives/T032/range-K8m5BI.tar.gz`，SHA-256 `c30cdcfd2c549b3a2ae5610169c56a45cda7633bf1e9694ae898aa9406fd7f14`。空目录解包后执行 `bash out/coral_nexus/T032/range-K8m5BI/archive.sh replay`。断网只读复算两次收据逐字节相同，13 个缺件试验均返回 2。将 `right` 的报告伪改为索引 0 并重算成员摘要，仍被基于原始输入和实际请求的复判拒绝。归档复算不重新构建 DUT 或代替独立冷证明。

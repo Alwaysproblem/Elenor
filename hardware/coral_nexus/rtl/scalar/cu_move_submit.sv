@@ -4,8 +4,12 @@
 module cu_move_submit (
   input wire clk_i, reset_ni, kill_i,
   input wire context_live_i,
-  // Complete task and program generation are compared at the parent; this pulse kills every old stage.
+  // Entry invalidates every parameter, including one offered on the entry edge.
   input wire owner_changed_i,
+`ifdef CN_CU_R5_EXEC
+  // Full owner, program epoch and Frame generation.
+  input wire [$bits(c033_event_pkg::owner_t)+2*$bits(c033_event_pkg::word_t)-1:0] epoch_i,
+`endif
   input wire stage_valid_i,
   input wire [3:0] stage_field_i, // decoded one-hot: token, length, frame_offset, l2_offset
   input wire [31:0] rs1_i,
@@ -21,7 +25,17 @@ module cu_move_submit (
 );
   reg [3:0] fresh;
   reg [31:0] param[4];
-  wire current = reset_ni && context_live_i && !owner_changed_i && !kill_i;
+`ifdef CN_CU_R5_EXEC
+  // The first accepted field labels the whole record. Check continuously,
+  // even when another Context owns the issue head. A static MOVE uses no
+  // parameters, so a discarded record must not hold up that instruction.
+  reg [$bits(epoch_i)-1:0] staged_epoch;
+  wire epoch_changed = (|fresh) && staged_epoch != epoch_i;
+`else
+  localparam bit epoch_changed = 1'b0;
+`endif
+  wire current = reset_ni && context_live_i && !owner_changed_i && !kill_i &&
+                 !(epoch_changed && (stage_valid_i || (submit_valid_i && dynamic_i)));
   wire stage_form = stage_field_i==4'b0001 || stage_field_i==4'b0010 ||
                     stage_field_i==4'b0100 || stage_field_i==4'b1000;
   assign l2_offset_o = dynamic_i ? param[0] : l2_base_i;
@@ -48,6 +62,11 @@ module cu_move_submit (
     end else if (stage_valid_i && instr_ready_o) begin
       fresh <= fresh | stage_field_i;
       for (int j=0; j<4; ++j) if (stage_field_i[j]) param[j] <= rs1_i;
+`ifdef CN_CU_R5_EXEC
+      if (!(|fresh)) staged_epoch <= epoch_i;
+`endif
+    end else if (epoch_changed) begin
+      fresh <= 0;
     end
   end
 endmodule

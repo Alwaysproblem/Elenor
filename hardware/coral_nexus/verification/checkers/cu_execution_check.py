@@ -20,6 +20,11 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   uint,
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
+from hardware.coral_nexus.verification.checkers.cu_selection_check import (
+  Selection,
+  check_isolation,
+  check_selection,
+)
 from pipeline_validator.cosim.memory_service import MEM_OP_READ, MEM_OP_WRITE
 from pipeline_validator.cosim.native_services import L2_SCOPE_EPOCH
 from pipeline_validator.package.cu_policy_contract import R5_SCHEMA
@@ -527,7 +532,11 @@ def _visible_stores(move: dict, proof: dict, vectors: list[dict], base: int, rea
 
 
 def _store_masks(
-  observed: list[dict], planned: list[dict], bases: dict[int, int], owners: dict[int, int], text: int
+  observed: list[dict],
+  planned: list[dict],
+  bases: dict[int, int],
+  owners: dict[int, int],
+  text: int,
 ) -> None:
   """Match every SRAM byte enable, including across row boundaries, by dynamic store."""
   remaining = {}
@@ -596,6 +605,7 @@ def check_r5_delivery(
   external: list[dict],
   retired: list[tuple[int, NativeRetirement]],
   passive: Path,
+  plans: dict[int, Selection],
 ) -> tuple[list[dict], dict | None]:
   """After read_pair: reconcile proved value intervals with real P1 and Group delivery."""
   from hardware.coral_nexus.verification.checkers.cu_multi_check import _window
@@ -609,10 +619,11 @@ def check_r5_delivery(
   if policy["schema"] != R5_SCHEMA:
     fail("expected a verified R5 release")
   common = rows
+  rejected = any(p.rejected for p in plans.values())
   work = 0
   if multi:
     common = _window(rows, window["first_edge"], window["status"]["0"]["posedge_count"], instances)
-  else:
+  elif not rejected:
     for chain in progress["output_chains"]:
       spec = policy["chains"][chain["logical_chain"]]
       work += spec["m"] * spec["n"] * spec["k"]
@@ -622,9 +633,11 @@ def check_r5_delivery(
     fail("external request from unscheduled Context")
   # This authenticates the live owner, credit and every leg through local response,
   # remote ACK, move terminal and durable publication, including the segment generations.
-  facts = _check_services(common, tasks, work=demands, outcome="done", multi=multi)
-  preload = multi and bool(progress.get("operand_slices"))
-  short = any(chain["family"] == "c048_tm12" for chain in policy["chains"])
+  facts = _check_services(common, tasks, work=demands, outcome="fault" if rejected else "done", multi=multi)
+  if rejected and multi:
+    check_isolation(common, tasks[0], facts, retired)
+  preload = multi and not rejected and bool(progress.get("operand_slices"))
+  short = not rejected and any(chain["family"] == "c048_tm12" for chain in policy["chains"])
   if preload or short:
     owners = {t["owner"]["ctx_slot"]: t["owner"]["ctx_generation"] for t in tasks}
     _pe_masks(rows, progress, policy, owners, multi)
@@ -642,14 +655,21 @@ def check_r5_delivery(
     ctx, gen = owner[1:3]
     views = _admitted_views(task, kernel)
     signals = [s["edge"] for s in facts["phases"] if owner_key(s["owner"]) == owner]
-    input_released, ready = signals
+    path = plans[ctx].progress if plans else progress
+    if rejected:
+      if signals:
+        fail("phase publication on rejected selection")
+    elif len(signals) != 2:
+      fail("incomplete R5 phase publication")
+    else:
+      input_released, ready = signals
     actions = [a for a in facts["actions"] if owner_key(a["owner"]) == owner]
     actions.sort(key=lambda a: a["accepted"])
-    if len(actions) != len(progress["submissions"]):
+    if len(actions) != len(path["submissions"]):
       fail("action count differs from linked path")
     moves = []
     chain_done = {}
-    for action, submitted in zip(actions, progress["submissions"], strict=True):
+    for action, submitted in zip(actions, path["submissions"], strict=True):
       index = submitted["action"]
       rule = policy["actions"][index]
       event = rule["event"]
@@ -661,8 +681,7 @@ def check_r5_delivery(
         or action["op_seq"] != submitted["seq"] - 1
         or action["logical_slot"] != event
         or action["incarnation"] != submitted["incarnation"]
-        or not input_released < ready
-        or settled >= ready
+        or (not rejected and (not input_released < ready or settled >= ready))
       ):
         fail("unexpected action identity or premature OUTPUT_READY")
       if stage == "chain_open":
@@ -678,23 +697,27 @@ def check_r5_delivery(
         or action["binding_generation"] != view["binding_generation"]
         or action["inbound"] != view["dir_in"]
         or any(action[k] != submitted[k] for k in ("frame_offset", "l2_offset", "length"))
-        or (action["inbound"] and settled >= input_released)
+        or (not rejected and action["inbound"] and settled >= input_released)
       ):
         fail("move differs from admitted binding, generation, executed extent or phase")
       moves.append({**action, "name": policy["bindings"][rule["binding"]]["name"]})
     requests = [r for r in external if r["ctx_slot"] == ctx]
     outputs = {}
     for binding in policy["bindings"]:
-      if binding["access"] == "w":
+      if not rejected and binding["access"] == "w":
         name = binding["name"]
         label = f"ctx{ctx}_{name}" if multi else name
         outputs[name] = (passive / f"{label}.bin").read_bytes()
     _pair_requests(moves, task, outputs, requests)
     vectors = [v for v in facts["vectors"] if (v["ctx_slot"], v["ctx_generation"]) == (ctx, gen)]
+    if plans:
+      check_selection(plans[ctx], ctx, policy, facts, actions, vectors, releases, retired)
+    if rejected:
+      continue
     outgoing = [m for m in moves if not m["inbound"]]
-    if len(outgoing) != len(progress["deliveries"]):
+    if len(outgoing) != len(path["deliveries"]):
       fail("missing or extra output transfer")
-    for move, proof in zip(outgoing, progress["deliveries"], strict=True):
+    for move, proof in zip(outgoing, path["deliveries"], strict=True):
       if (
         move["action"] != proof["action"]
         or move["incarnation"] != proof["incarnation"]

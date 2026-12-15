@@ -188,6 +188,11 @@ def test_r5_publication_needs_live_owner_and_all_current_waits(tmp_path_factory)
     "publication-stale.patch": "wrong generation",
     "publication-twice.patch": "duplicate publication",
     "publication-reuse.patch": "unfinished move",
+    "t032-epoch.patch": "stale epoch",
+    "t032-owner.patch": "foreign Task",
+    "t032-redirect.patch": "redirect accepted MOVE",
+    "t032-credit.patch": "snapshot identity",
+    "t032-frame.patch": "wide Frame generation",
   }
   bench = Bench(
     "tb_cu_publication",

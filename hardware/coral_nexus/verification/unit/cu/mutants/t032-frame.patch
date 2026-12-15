@@ -1,0 +1,9 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -103,5 +103,5 @@
+ `ifdef CN_CU_R5_EXEC
+        // The MFE arena field is 32 bits; W1 already bounds binding ID and generation.
+-       && frame_gen_i[ctx_i][63:32]=='0 && move_view_ok_i
++       && move_view_ok_i
+ `endif
+        ;

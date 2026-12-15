@@ -7,8 +7,11 @@ module tb_cu_publication;
   `include "cu_exec_carriers.svh"
   localparam logic [15:0] GEN=16'h8107;
   bit clk,rst_n,valid,legacy_fire,comp_ready,term_valid,wait_ready;
-  bit [1:0] entry;
-  bit [31:0] inst;
+  bit [1:0] entry, cancel, redirect;
+  bit [31:0] inst, rs;
+  bit ctx=1, view_ok=1, mfe_ready=1, credit=1;
+  word_t [1:0] epoch, frame_gen;
+  wire [1:0] outstanding;
   bit [15:0] issue_gen=GEN;
   owner_t [1:0] owners;
   c040_endpoint_pkg::launch_desc_t [63:0] views;
@@ -22,24 +25,25 @@ module tb_cu_publication;
   completion_t completion;
   int checks;
 
-  cu_tile_issue dut(.clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(1'b1),.inst_i(inst),.rs_i('0),
-    .frame_cpu_i('0),.current_i(2'b10),.entry_i(entry),.cancel_i('0),.engine_closed_i('1),.end_drain_i('1),
+  cu_tile_issue dut(.clk,.rst_n,.exec_i(1'b1),.valid_i(valid),.ctx_i(ctx),.inst_i(inst),.rs_i(rs),
+    .frame_cpu_i('0),.current_i(2'b11),.entry_i(entry),.cancel_i(cancel),.engine_closed_i('1),.end_drain_i('1),
     .task_pairs_i('0),.chain_valid_i(1'b0),.chain_i('0),.phase_ordinal_i('0),.direct_drained_i('0),
-    .open_o(),.active_chains_o(),.parent_chain_o(),.move_view_ok_i(1'b1),.move_offset_o(),.move_len_o(),
+    .open_o(),.active_chains_o(),.parent_chain_o(),.move_view_ok_i(view_ok),.move_offset_o(),.move_len_o(),
     .granted_phase_o(),.parent_route_o(),.parent_txn_o(),.incarnation_o(),
     .phase_id_o(),.mapping_o(),.consumed_o(),.input_allow_i(1'b1),.operands_closed_i('1),.input_offer_o(),
-    .owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i('0),.frame_gen_i('0),.frame_size_i({64'd64,64'd0}),
+    .owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i(epoch),.frame_gen_i(frame_gen),
+    .frame_size_i({64'd192,64'd192}),.redirect_i(redirect),
     .action_valid_i(1'b1),.a(action),.bind_cap_i(cap),.chain_ordinal_i('0),.input_mask_i('0),
-    .output_mask_i(32'h8000_0001),.descs_i(views),.desc_count_i({6'd1,6'd0}),.early_live_i('0),
+    .output_mask_i(32'h8000_0001),.descs_i(views),.desc_count_i({6'd1,6'd1}),.early_live_i('0),
     .early_known_i('0),.early_start_i('0),.early_len_i('0),.bridge_live_i('0),.bridge_write_i('0),
     .bridge_ctx_i('0),.bridge_addr_i('0),.bridge_len_i('0),.legacy_fire_i(legacy_fire),.legacy_pass_o(passed),
-    .ready_o(ready),.fault_o(fault),.rsp_o(rsp),.mfe_valid_o(move),.mfe_ready_i(1'b1),.mfe_o(desc),
+    .ready_o(ready),.fault_o(fault),.rsp_o(rsp),.mfe_valid_o(move),.mfe_ready_i(mfe_ready),.mfe_o(desc),
     .term_valid_i(term_valid),.term_i(terminal),.term_ready_o(term_ready),.cancel_valid_o(),.cancel_txn_o(),
-    .alloc_valid_o(alloc),.alloc_can_i(1'b1),.alloc_reject_i(1'b0),.alloc_key_o(alloc_key),.alloc_kind_o(),
+    .alloc_valid_o(alloc),.alloc_can_i(credit),.alloc_reject_i(1'b0),.alloc_key_o(alloc_key),.alloc_kind_o(),
     .comp_valid_o(comp_valid),.comp_ready_i(comp_ready),.comp_o(completion),.wait_valid_o(wait_valid),
     .wait_key_o(wait_key),.wait_ready_i(wait_ready),.wait_reject_i(1'b0),.wait_park_i(1'b0),
     .wait_dok_i(wait_ready),.wait_dfail_i(1'b0),.armed_i('0),.wake_ok_i('0),.wake_fail_i('0),
-    .outstanding_o(),.chain_active_o(),.mfe_inflight_o(),.any_protocol_error_o(error));
+    .outstanding_o(outstanding),.chain_active_o(),.mfe_inflight_o(),.any_protocol_error_o(error));
 
   function automatic logic [31:0] op(input logic [11:0] csr,input logic [4:0] idx);
     return {csr,idx,3'b101,5'd0,7'h73};
@@ -73,7 +77,115 @@ module tb_cu_publication;
     check(wait_valid && wait_key==key && ready && !fault,"WAIT mismatch");
     tick();valid=0;wait_ready=0;
   endtask
+  // Drive the same four CSRRW fields as the scalar helper, not an already
+  // resolved descriptor. The two contexts deliberately reuse the event id.
+  task automatic put(input logic [11:0] csr, input logic [31:0] value);
+    inst={csr,5'd6,3'b001,5'd0,7'h73};rs=value;valid=1;#1;
+    check(ready && !fault && !move && !alloc,"parameter issued a move");tick();valid=0;
+  endtask
+  task automatic prepare(input logic [31:0] ext, local_off, size, token);
+    put(CU_CSR_PARAM_L2_OFFSET,ext);
+    put(CU_CSR_PARAM_FRAME_OFFSET,local_off);
+    put(CU_CSR_PARAM_LENGTH,size);
+    put(CU_CSR_PARAM_TOKEN,token);
+  endtask
+  task automatic attempt;
+    inst=op(CU_CSR_ACTION_SUBMIT,1);valid=1;#1;
+  endtask
+  task automatic refuse(input string why);
+    attempt();
+    check(ready && fault && rsp==RSP_FAULT && !move && !alloc,why);
+    tick();valid=0;
+    check(!outstanding[ctx] && !comp_valid,"refusal created an obligation");
+  endtask
+  task automatic complete_move(input logic [31:0] ext, local_off, size);
+    c032_mfe_pkg::mfe_desc_t held;
+    credit=0;attempt();
+    check(!ready && !fault && !move && !outstanding[ctx],"W6 credit bypass");
+    tick();credit=1;mfe_ready=0;#1;
+    held=desc;key=alloc_key;
+    check(move && !alloc && !fault && !ready && held.binding_offset==ext &&
+          held.local_offset==local_off && held.bytes==size && held.src_kind==c032_mfe_pkg::KIND_EXT &&
+          held.dst_kind==c032_mfe_pkg::KIND_LOCAL && held.ctx_slot==32'(ctx) &&
+          held.binding_id==views[32*int'(ctx)].binding_id[31:0] &&
+          held.binding_generation==views[32*int'(ctx)].binding_generation[31:0] &&
+          held.arena_generation==frame_gen[ctx][31:0] && key.ctx==owners[ctx].ctx &&
+          key.local_event_id==action[12] && key.event_generation==frame_gen[ctx],"snapshot identity");
+    repeat(5) begin
+      rs=~rs;tick();#1;
+      check(move && !alloc && !fault && !ready && desc==held && alloc_key==key &&
+            !outstanding[ctx],"unstable descriptor");
+    end
+    mfe_ready=1;#1;
+    check(move && alloc && ready && !fault && desc==held && alloc_key==key,"atomic accept");
+    tick();valid=0;terminal.txn_id=held.txn_id;term_valid=1;#1;
+    check(outstanding[ctx] && term_ready,"accepted but not owned");
+    tick();term_valid=0;#1;
+    check(comp_valid && completion.key==key && completion.status==EV_DONE,"wrong held terminal");
+    comp_ready=1;tick();comp_ready=0;
+    inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),action[12][4:0]);valid=1;wait_ready=1;#1;
+    check(wait_valid && wait_key==key && ready && !fault,"dynamic WAIT");
+    tick();valid=0;wait_ready=0;
+    refuse("parameters consumed twice");
+  endtask
+  task automatic dynamic_ranges;
+    rst_n=0;tick();rst_n=1;
+    for(int c=0;c<2;c++) begin
+      owners[c].ctx.ctx_slot=64'(c);
+      owners[c].ctx.ctx_generation=64'(GEN);
+      epoch[c]=(64'd1<<40)+64'(c);
+      frame_gen[c]=64'(c)+3;
+      views[c*32]='{bytes:64,frame_offset:128,binding_offset:64,binding_bytes:128,
+                    binding_generation:64'(c)+5,binding_id:64'(c)+1,
+                    writable:0,readable:1,dir_in:1};
+    end
+    action='0;action[0]=1;action[4]=1;action[6]=64;action[7]=128;action[8]=64;action[12]=7;
+    cap='0;cap[0]=1;cap[2]=128;
+    prepare(64,128,32,7);
+    ctx=0;prepare(96,160,16,7);
+    ctx=1;complete_move(64,128,32);
+    ctx=0;complete_move(96,160,16);
+    ctx=1;
+    // No invalid request may become a parked descriptor, even at zero credit.
+    credit=0;mfe_ready=0;
+    prepare(64,128,0,7);refuse("zero length");
+    prepare(32'hffff_fff0,128,32,7);refuse("wrapped L2");
+    prepare(64,32'hffff_fff0,32,7);refuse("wrapped Frame");
+    prepare(62,128,32,7);refuse("L2 below base");
+    prepare(64,126,32,7);refuse("Frame below base");
+    prepare(98,160,32,7);refuse("L2 upper end");
+    prepare(96,162,32,7);refuse("Frame upper end");
+    prepare(65,128,16,7);refuse("unaligned L2");
+    prepare(64,129,16,7);refuse("unaligned Frame");
+    prepare(64,128,15,7);refuse("unaligned length");
+    prepare(64,128,16,39);refuse("truncated token");
+    put(CU_CSR_PARAM_L2_OFFSET,64);put(CU_CSR_PARAM_FRAME_OFFSET,128);
+    put(CU_CSR_PARAM_TOKEN,7);refuse("missing length");
+    prepare(64,128,16,7);view_ok=0;refuse("inactive view");view_ok=1;
+    prepare(64,128,16,7);views[32].readable=0;refuse("read permission");views[32].readable=1;
+    prepare(64,128,16,7);views[32].dir_in=0;refuse("wrong direction");views[32].dir_in=1;
+    prepare(64,128,16,7);views[32].binding_generation[32]=1;
+    refuse("wide binding generation");views[32].binding_generation[32]=0;
+    prepare(64,128,16,7);issue_gen=GEN^16'h4000;refuse("stale issue");issue_gen=GEN;
+    entry=2;tick();entry=0;
+    prepare(64,128,16,7);epoch[1][48]=1;refuse("stale epoch");
+    prepare(64,128,16,7);frame_gen[1]++;refuse("stale Frame");
+    prepare(64,128,16,7);owners[1].task_key.task_id[47]=1;refuse("foreign Task");
+    frame_gen[1][32]=1;prepare(64,128,16,7);refuse("wide Frame generation");frame_gen[1][32]=0;
+    // Even if the old epoch reappears, no staged word survives its absence.
+    prepare(64,128,16,7);epoch[1][48]=0;ctx=0;tick();epoch[1][48]=1;ctx=1;
+    refuse("epoch disappeared while peer selected");
+    prepare(64,128,16,7);cancel=2;tick();cancel=0;refuse("cancelled record");
+    credit=1;mfe_ready=1;
+    prepare(64,128,16,7);ctx=0;prepare(72,144,16,7);ctx=1;
+    redirect=2;attempt();
+    check(!ready && !fault && !move && !alloc,"redirect accepted MOVE");
+    tick();valid=0;redirect=0;refuse("redirect retained parameters");
+    ctx=0;complete_move(72,144,16);
+    check(!(|outstanding),"residual dynamic state");
+  endtask
   initial begin
+    epoch='0;frame_gen='0;
     owners='0;owners[1].ctx.ctx_slot=1;owners[1].ctx.ctx_generation=64'(GEN);
     for(int i=0;i<64;i++) views[i]='0;
     views[32].writable=1;views[32].bytes=64;views[32].binding_bytes=64;
@@ -87,6 +199,7 @@ module tb_cu_publication;
     // A fresh transaction with the same event consumes the previous WAIT proof.
     deliver(31);phase(1,1,1,"complete coverage");phase(1,0,0,"duplicate publication");
     entry=2;tick();entry=0;phase(0,1,1,"next input release");phase(1,0,0,"prior owner");
+    dynamic_ranges();
     $display("T028_PASS tb_cu_publication checks=%0d",checks);$finish;
   end
 endmodule

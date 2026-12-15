@@ -1742,3 +1742,56 @@ def test_r5_preload_rehashed_defects_refused_by_loader(
     seal(package, **args)
   for err in (loaded_err.value, sealed_err.value):
     assert err.code == code, (name, slot, defect, err)
+
+
+@pytest.fixture(scope="module")
+def selected_release(tmp_path_factory: pytest.TempPathFactory) -> Path:
+  root = tmp_path_factory.mktemp("cu-bounded-selection") / "release"
+  proc = build("cu_range_select_v3", CU, root)
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+  return root
+
+
+@pytest.mark.parametrize("slot", ["A", "B"])
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("pair", "CU_SELECTION_MAPPING"),
+    ("domain", "CU_SELECTION_DOMAIN"),
+    ("other_source", "CU_PARAM_SOURCE_UNKNOWN"),
+    ("wrap", "CU_OVERFLOW"),
+    ("forged_path", "CU_PROGRESS_MISMATCH"),
+    ("downgrade", "CU_PROGRESS_MISMATCH"),
+  ],
+)
+def test_rehashed_selection_cannot_hide_a_bad_second_path(selected_release, slot, defect, code):
+  package, args = _load_args(selected_release, CU, slot)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  report = json.loads((selected_release / slot / "cu_progress.json").read_bytes())
+  selector = kernel["setup_policy"]["outputs"][0]["value"]
+  if defect == "pair":
+    selector["offsets"][1] = 16
+  elif defect == "domain":
+    selector["offsets"].pop()
+  elif defect == "forged_path":
+    cases = report["selection"]["cases"]
+    cases[1]["submissions"] = cases[0]["submissions"]
+    kernel["cu_progress"]["sha256"] = report_digest(report)
+  elif defect == "downgrade":
+    kernel["cu_progress"]["version"] = "cn_cu_progress_audit/v5"
+  else:
+    text = bytes(verify_image(package, args["image_bytes"]))
+    words = [w for (w,) in struct.iter_unpack("<I", text)]
+    if defect == "other_source":
+      words[report["selection"]["load_seq"] - 1] &= ~(4095 << 20)
+    else:
+      i = next(i for i, w in enumerate(words) if decode_form(w) == "slli")
+      words[i] = (words[i] & ~(31 << 20)) | (17 << 20)
+    _replace_text(package, args, struct.pack(f"<{len(words)}I", *words))
+  _renew_index(package, args["slot_freeze"])
+  verify(package)
+  with pytest.raises(PackageError) as loader:
+    load_text(encode(package), **args)
+  with pytest.raises(PackageError) as builder:
+    seal(package, **args)
+  assert loader.value.code == builder.value.code == code

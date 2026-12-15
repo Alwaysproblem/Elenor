@@ -336,6 +336,7 @@
     .granted_phase_o(cu_granted_phase),.parent_route_o(cu_parent_route),.parent_txn_o(cu_parent_txn),
     .incarnation_o(cu_incarnation),
 `ifndef CN_CU_MULTI
+    .redirect_i(vme_e1_redirect),
     .phase_id_o(cu_phase_id),.mapping_o(cu_mapping),.consumed_o(cu_consumed),
     .input_offer_o(cu_input_offer),.input_allow_i(cu_input_allow),.operands_closed_i(cu_operands_closed),
 `endif

@@ -1,0 +1,9 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -210,5 +210,5 @@
+       .l2_base_i(a[6][31:0]),.frame_base_i(a[7][31:0]),.span_i(a[8][31:0]),.binding_match_i(bound),
+       .readable_i(view.readable),.writable_i(view.writable),.binding_bytes_i(bind_cap_i[2][32:0]),
+-      .frame_bytes_i(frame_size_i[c][31:0]),.order_ok_i(1'b1),.credit_i(1'b1),.desc_ready_i(accept),
++      .frame_bytes_i(frame_size_i[c][31:0]),.order_ok_i(1'b1),.credit_i(1'b1),.desc_ready_i(mfe_ready_i),
+       .desc_valid_o(move_offer[c]),.instr_ready_o(move_ready[c]),.fault_o(move_fault[c]),.fire_o(),
+       .l2_offset_o(ext[c]),.frame_offset_o(loc[c]),.length_o(bytes[c]));

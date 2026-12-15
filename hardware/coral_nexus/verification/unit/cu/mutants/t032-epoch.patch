@@ -1,0 +1,9 @@
+--- a/scalar/cu_move_submit.sv
++++ b/scalar/cu_move_submit.sv
+@@ -31,5 +31,5 @@
+   // parameters, so a discarded record must not hold up that instruction.
+   reg [$bits(epoch_i)-1:0] staged_epoch;
+-  wire epoch_changed = (|fresh) && staged_epoch != epoch_i;
++  wire epoch_changed = (|fresh) && staged_epoch[63:0] != epoch_i[63:0];
+ `else
+   localparam bit epoch_changed = 1'b0;

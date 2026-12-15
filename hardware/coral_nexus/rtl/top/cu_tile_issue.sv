@@ -19,6 +19,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   output logic [C-1:0][31:0] parent_txn_o,
   output logic [C-1:0][9:0][63:0] incarnation_o,
 `ifndef CN_CU_MULTI
+  input logic [C-1:0] redirect_i,
   output logic [C-1:0][63:0] phase_id_o,
   output logic [C-1:0][1:0][3:0] mapping_o,
   output logic [C-1:0][31:0] consumed_o,
@@ -100,7 +101,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
        a[8]<=view.bytes-(a[6]-view.binding_offset) && a[7]>=view.frame_offset &&
        a[7]-view.frame_offset<=view.bytes && a[8]<=view.bytes-(a[7]-view.frame_offset)
 `ifdef CN_CU_R5_EXEC
-       && move_view_ok_i
+       // The MFE arena field is 32 bits; W1 already bounds binding ID and generation.
+       && frame_gen_i[ctx_i][63:32]=='0 && move_view_ok_i
 `endif
        ;
   logic [C-1:0] move_offer,move_ready,move_fault;
@@ -190,7 +192,18 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire control_fire=accept && !is_move;
   wire cu_submit_valid=move_offer[ctx_i] || (control_legal && (phase_req || chain_req));
   for(genvar c=0;c<C;c++) begin : g_stage
-    cu_move_submit u_move(.clk_i(clk),.reset_ni(rst_n),.kill_i(cancelling[c]),.context_live_i(current_i[c]),
+`ifdef CN_CU_R5_EXEC
+    // Redirect withdraws only unaccepted fields/offers, not ledger entries.
+    wire discard=cancelling[c] || redirect_i[c];
+`else
+    wire discard=cancelling[c];
+`endif
+    cu_move_submit u_move(.clk_i(clk),.reset_ni(rst_n),.kill_i(discard),.context_live_i(current_i[c]),
+`ifdef CN_CU_R5_EXEC
+      // W1 seals the descriptor set for this owner. Parameter writes have
+      // no binding selector; only the action resolves its binding generation.
+      .epoch_i({owner_i[c],program_epoch_i[c],frame_gen_i[c]}),
+`endif
       .owner_changed_i(entry_i[c]),.stage_valid_i(stage && live && ctx_i==1'(c)),.stage_field_i(field),.rs1_i(rs_i),
       .submit_valid_i(submit && live && is_move && ctx_i==1'(c)),.other_submit_fire_i(control_fire && ctx_i==1'(c)),
       .action_ok_i(live && action_valid_i),.dynamic_i(a[4][0]),.inbound_i(inbound),.event_i(event_id),

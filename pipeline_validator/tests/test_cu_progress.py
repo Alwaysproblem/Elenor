@@ -232,6 +232,7 @@ def linked_values(tmp_path_factory):
     ("cu_dual_full", 3),
     ("cu_fuse_inplace", 1),
     ("cu_affine_frame", 1),
+    ("cu_range_select", 1),
   ):
     config = H / f"configs/cu_c2_n{n}.yaml"
     binding = H / f"kernels/bindings/{name}_v3.yaml"
@@ -257,6 +258,111 @@ def _values(program):
     frame_envelope=frame,
     target=target,
   )
+
+
+@pytest.mark.parametrize(("count", "stride", "base"), [(2, 32, 0), (3, 64, 8), (5, 32, 0)])
+def test_selected_move_proves_every_input_and_frame_interval(linked_values, count, stride, base):
+  program = deepcopy(linked_values["cu_range_select"])
+  words, policy, env, _ = program
+  choice = policy["outputs"][0]["value"]
+  move = policy["actions"][1]
+  width = choice["slice_bytes"]
+  choice["offsets"] = [base + i * stride for i in range(count)]
+  extent = choice["offsets"][-1] + width
+  policy["bindings"][1]["byte_length"] = extent
+  move.update(l2_offset=base, frame_offset=1024 + base, byte_length=extent - base)
+  policy["views"][1]["byte_length"] = extent
+  env["regions"][1]["size_bytes"] = extent
+  shift = next(i for i, w in enumerate(words) if decode_form(w) == "slli")
+  words[shift] = (words[shift] & ~(31 << 20)) | ((stride.bit_length() - 1) << 20)
+  if base:
+    rd = (words[shift] >> 7) & 31
+    words.insert(shift + 1, addi(rd, rd, base))
+    for view in policy["views"]:
+      view["pc_end"] += 4
+  report = _values(program)
+  selected = report["selection"]
+  assert report["version"] == "cn_cu_progress_audit/v6"
+  assert selected["schema"] == "cn_cu_selection/v1"
+  assert (selected["selector_binding"], selected["selector_offset"]) == (0, 2)
+  assert decode_form(words[selected["load_seq"] - 1]) == "lhu"
+  assert words[selected["submit_seq"] - 1] == csr("cu.action.submit", 1)
+  assert len(selected["cases"]) == count and "submissions" not in report
+  for off, delta in zip(choice["offsets"], selected["cases"], strict=True):
+    path = report | delta
+    seed, read, write = path["submissions"]
+    assert seed["seq"] < selected["load_seq"] < read["seq"] == selected["submit_seq"] < write["seq"]
+    assert (read["l2_offset"], read["frame_offset"], read["length"]) == (off, 1024 + off, width)
+    assert path["settled_l2_outputs"] == {"Y": [[0, width]]}
+    (delivery,) = path["deliveries"]
+    (run,) = delivery["runs"]
+    assert path["value_nodes"][run["node"]]["op"] == "binding_select"
+    assert (run["first_lane"], run["byte_length"]) == (off // 2, width)
+    assert delivery["submit_seq"] == write["seq"] < delivery["wait_seq"]
+
+
+@pytest.mark.parametrize(
+  ("defect", "code"),
+  [
+    ("no_wait", "CU_MOVE_IN_FLIGHT"),
+    ("wrong_halfword", "CU_PARAM_SOURCE_UNKNOWN"),
+    ("static_instead", "CU_SELECTION_SOURCE"),
+    ("parameter_missing", "CU_PARAM_INCOMPLETE"),
+    ("wrong_token", "CU_DYNAMIC_RANGE"),
+    ("zero_length", "CU_DYNAMIC_RANGE"),
+    ("wrap_u16", "CU_OVERFLOW"),
+    ("wrong_mapping", "CU_SELECTION_MAPPING"),
+    ("unbounded_suffix", "CU_SELECTION_DOMAIN"),
+    ("second_outside", "CU_DYNAMIC_RANGE"),
+    ("second_uninitialized", "CU_UNINITIALIZED_READ"),
+    ("cross_frame_before_move", "CU_SELECTION_DOMAIN"),
+    ("output_hole", "CU_OUTPUT_ORDER"),
+    ("stale_parameter", "CU_PARAM_INCOMPLETE"),
+  ],
+)
+def test_selected_move_rejects_bad_provenance_or_any_unproved_path(linked_values, defect, code):
+  program = deepcopy(linked_values["cu_range_select"])
+  words, policy, _, _ = program
+  load = next(i for i, w in enumerate(words) if decode_form(w) == "lhu")
+  shift = next(i for i, w in enumerate(words) if decode_form(w) == "slli")
+  vle = next(i for i, w in enumerate(words) if decode_form(w) == "vle16.v")
+  submit = words.index(csr("cu.action.submit", 1))
+  if defect == "no_wait":
+    words[load - 1], words[load] = words[load], words[load - 1]
+  elif defect == "wrong_halfword":
+    words[load] &= ~(4095 << 20)
+  elif defect == "static_instead":
+    words[shift] = addi((words[shift] >> 7) & 31, 0, 0)
+  elif defect == "parameter_missing":
+    words[submit - 1] = addi(0, 0, 0)
+  elif defect == "wrong_token":
+    words[submit - 1] = csr("cu.param.token", 0, True)
+  elif defect == "zero_length":
+    words[submit - 2] = csr("cu.param.length", 0, True)
+  elif defect == "wrap_u16":
+    words[shift] = (words[shift] & ~(31 << 20)) | (17 << 20)
+  elif defect == "wrong_mapping":
+    policy["outputs"][0]["value"]["offsets"][1] = 16
+  elif defect == "unbounded_suffix":
+    # The only declared choice is correct, but the hardware still admits index 1.
+    policy["outputs"][0]["value"]["offsets"].pop()
+  elif defect == "second_outside":
+    policy["actions"][1]["byte_length"] -= 2
+  elif defect == "second_uninitialized":
+    # Index zero works; the exact same VLE on path one reads the unmoved first half.
+    words[vle - 1] = addi((words[vle] >> 15) & 31, 10, 1024)
+  elif defect == "cross_frame_before_move":
+    # Keep the real selector and ADD. Accessing the selected address before
+    # its rejecting MOVE would let an invalid index touch the Frame.
+    start = words.index(csr("event.wait", 1)) + 1
+    words[submit : vle + 1] = words[start : vle + 1] + words[submit:start]
+  elif defect == "output_hole":
+    policy["actions"][2]["byte_length"] -= 2
+  else:
+    words[submit - 1] = words[submit - 2]
+  with pytest.raises(PackageError) as rejected:
+    _values(program)
+  assert rejected.value.code == code
 
 
 def test_direct_drain_delivers_every_distinct_row_after_its_wait(linked_values):

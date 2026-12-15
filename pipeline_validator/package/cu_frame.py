@@ -31,7 +31,8 @@ from .cu_policy_contract import (
   quad_profile,
   require_r5_interface,
 )
-from .cu_progress import R5_VERSION, audit_cu_progress, report_digest
+from .cu_progress import R5_SELECTION_VERSION, R5_VERSION, audit_cu_progress, report_digest
+from .cu_selection import selection_node
 
 
 @lru_cache(maxsize=1)
@@ -332,7 +333,12 @@ def bind_progress(
   """Bind a linked proof to the actual slot, not a relocatable digest of identical text."""
   if policy.get("schema") != R5_SCHEMA:
     return report
-  if report["version"] != R5_VERSION or report["policy_sha256"] != report_digest(policy):
+  selected = selection_node(policy) is not None
+  if (
+    report["version"] != (R5_SELECTION_VERSION if selected else R5_VERSION)
+    or ("selection" in report) != selected
+    or report["policy_sha256"] != report_digest(policy)
+  ):
     raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "not a v3 policy replay")
   return {
     **report,

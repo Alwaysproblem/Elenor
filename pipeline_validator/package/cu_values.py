@@ -15,6 +15,7 @@ from .binding_ir import PackageError
 
 if TYPE_CHECKING:
   from .cu_progress import Value
+  from .cu_selection import Selection
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +37,8 @@ def _reject(pc: int, message: str) -> NoReturn:
 class OutputProof:
   """Compare actual reaching definitions with the sealed expression at each outbound submit."""
 
-  def __init__(self, policy: dict[str, Any]):
+  def __init__(self, policy: dict[str, Any], selection: Selection | None = None):
+    self.selection = selection
     self.policy = policy
     self._intern: dict[tuple, int] = {}
     self.nodes: list[dict] = []
@@ -97,14 +99,29 @@ class OutputProof:
       width = 2 if node["dtype"] == "bf16" else 4
       return Term(self._node(op, width, (node["binding"],)), node["offset"] // width, 0)
     if op == "binding_select":
-      raise PackageError("CU_UNSUPPORTED_FEATURE", "outputs", "unproved input-derived slice")
+      if self.selection is None:
+        raise PackageError("CU_SELECTION_SOURCE", "outputs", "missing selection domain")
+      width = 2 if node["dtype"] == "bf16" else 4
+      offset = node["offsets"][self.selection.index]
+      return Term(self._node(op, width, (node["binding"],)), offset // width, 0)
     if op in ("const_bf16", "const_fp32"):
       return self.literal(2 if op == "const_bf16" else 4, node["bits"])
     return self._expression(op, tuple(self._declared(c, origins) for c in node["in"]), 0)
 
+  def selector_input(self, value: Value, seq: int, pc: int) -> bool:
+    """Use the settled ingress term's L2 coordinate, not the lhu's Frame address."""
+    term = value.term
+    if value.tag != "input" or term is None or term.first is None or self.selection is None:
+      return False
+    node = self.nodes[term.node]
+    return node["op"] == "binding_in" and self.selection.load(node["params"][0], 2 * term.first, seq, pc)
+
   def ingress(self, action: int, occurrence: int, frame: int, l2: int, seq: int, pc: int) -> Term:
     binding = self.policy["actions"][action]["binding"]
-    node = self._node("binding_in", 2, (binding,))
+    # Only this WAIT's exact incarnation can satisfy a binding_select leaf,
+    # even if a static MOVE happens to supply identical bytes for one case.
+    selected = self.selection is not None and self.selection.move == (action, occurrence)
+    node = self._node("binding_select" if selected else "binding_in", 2, (binding,))
     self.versions[seq] = {"node": node, "pc": pc, "action": action, "incarnation": occurrence}
     return Term(node, (l2 - frame) // 2, seq)
 

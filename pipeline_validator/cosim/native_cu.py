@@ -24,6 +24,7 @@ from ..memory.allocator import MemoryInvariantError
 from ..memory.byte_store import ByteStore
 from ..package import parse_strict
 from ..package.cu_operand import operand_stream
+from ..package.cu_progress import R5_SELECTION_VERSION
 from . import abi
 from .admission import AdmissionState, AdmissionTicket
 from .cu_capture import (
@@ -237,6 +238,9 @@ def _run(
   instances = program.target["capabilities"]["physical_instance_count"]
   multi = instances > 1
   directed = program.projections[0].table_version != 3
+  selection = not directed and (
+    program.image.view["binding_manifest"]["kernels"][0]["cu_progress"]["version"] == R5_SELECTION_VERSION
+  )
   dispatches: dict[int, tuple[int, int]] = {}
   for ordinal, _, role in collect_dispatches(program.entry):
     if role.context_id is None or role.context_id in dispatches:
@@ -395,7 +399,10 @@ def _run(
       b = program.bindings[name]
       if store.read_hbm(b.base_iova, b.size_bytes) != expected:
         fail("input canary changed")
-    if port.terminal is not None or reject:
+    # Capture an unperturbed selector fault without deciding its legitimacy here.
+    # Only paired replay can attribute it to a particular loaded input and submit.
+    selection_fault = selection and not inject and group.sequencer.faulted
+    if port.terminal is not None or reject or selection_fault:
       if port.terminal is not None:
         if port.read_vme_result() is not None:
           fail("cancelled Task emitted a successful flag snapshot")
@@ -403,7 +410,8 @@ def _run(
         not group.sequencer.faulted
         or len(faults) != 1
         or faults[0]["code"] != "INVALID_DESCRIPTOR"
-        or port.requests
+        or (not selection and port.requests)
+        or any(r["mem_op"] for r in port.requests)
         or port.read_vme_result() is not None
       ):
         fail(f"expected pre-accept descriptor rejection, got {faults}, requests={len(port.requests)}")
@@ -458,6 +466,8 @@ def _run(
       "unclosed": window.unclosed,
       "cycles": window.end_cycle,
     }
+    if selection and reject:
+      report["injection"] = inject
     if port.terminal is not None:
       report.update(port.terminal.services(group, port, window))
     if stream or port.terminal is not None or instances == 4 or programs is not None:

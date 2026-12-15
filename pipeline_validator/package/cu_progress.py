@@ -28,11 +28,13 @@ from .cu_policy_contract import (
   validate_operation_policy,
   validate_r5_policy,
 )
+from .cu_selection import U16_MAX, Selection, audit_selection, selection_node
 from .cu_values import OutputProof, Term
 from .instruction_coverage import _MAX_STATIC_TRIP, _branch_delta, decode_form
 
 VERSION = "cn_cu_progress_audit/v2"
 R5_VERSION = "cn_cu_progress_audit/v5"
+R5_SELECTION_VERSION = "cn_cu_progress_audit/v6"
 _PARENTS = {"vtzero": "seed", "vtfmm.alt.tvv": "mac", "vtmv.v.t": "drain"}
 _SELECT = "nexus.cu.chain.select"
 _V3_ONLY_KEYS = ("entry_class", "operations", "views", "chains", "outputs")
@@ -153,6 +155,13 @@ class Value:
   owner: _Owner | None = None
   term: Term | None = None
   vector_store: bool = False
+  # Only choice and Frame values can have a slope. n stays the intercept, never
+  # the current case's scalar (which must not be usable as a static loop bound).
+  stride: int = 0
+
+  def at(self, index: int) -> int:
+    assert self.n is not None
+    return self.n + self.stride * index
 
 
 ZERO = Value("const", 0)
@@ -522,7 +531,7 @@ def inspect_cu_progress(
   policy_sha256: str | None = None
   terminal_limit = None
   single_instance = False
-  proof = None
+  node = None
   if multi or v3:
     from ..cosim.cu_budget import CuCapacity
 
@@ -537,7 +546,7 @@ def inspect_cu_progress(
       if frame_envelope["reserved_bytes"] != policy["frame_bytes"]:
         raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope.reserved_bytes")
       _check_r5_supported_subset(policy, target)
-      proof = OutputProof(policy)
+      node = selection_node(policy)
       single_instance = target["capabilities"]["physical_instance_count"] == 1
     else:
       checked = check_operation_policy(policy, target, len(text))
@@ -548,7 +557,7 @@ def inspect_cu_progress(
     # Use only this Task's W1 charge, not spare credits from another Context.
     # The Task terminal itself cannot be lent to a move, phase or chain.
     terminal_limit = capacity.terminals_per_context + policy["task_pairs"] * capacity.banks_per_pair - 1
-  tracked_matrix = multi or (v3 and bool(policy["chains"]))
+  fixed_proof = OutputProof(policy) if v3 and node is None else None
   words = [w for (w,) in struct.iter_unpack("<I", text)]
   forms = []
   loops: dict[int, tuple[int, int]] = {}
@@ -580,6 +589,45 @@ def inspect_cu_progress(
     ]
     if writes != [(0xFFF << 20) | (reg << 15) | (reg << 7) | 0x13]:
       _fail("CU_UNPROVED_CONTROL_FLOW", 4 * tail, "countdown counter must have exactly one addi -1 writer")
+  digest = hashlib.sha256(text).hexdigest() if multi or v3 else None
+
+  def replay(selection: Selection | None = None) -> CuProgressInspection:
+    return _replay(
+      words,
+      forms,
+      loops,
+      policy,
+      frame_envelope,
+      target,
+      checked,
+      policy_sha256,
+      digest,
+      terminal_limit,
+      single_instance,
+      OutputProof(policy, selection) if selection else fixed_proof,
+    )
+
+  return replay() if node is None else audit_selection(node, replay)
+
+
+def _replay(
+  words: list[int],
+  forms: list[str],
+  loops: dict[int, tuple[int, int]],
+  policy: dict[str, Any],
+  frame_envelope: dict[str, Any],
+  target: dict[str, Any] | None,
+  checked: bytes | None,
+  policy_sha256: str | None,
+  text_sha256: str | None,
+  terminal_limit: int | None,
+  single_instance: bool,
+  proof: OutputProof | None,
+) -> CuProgressInspection:
+  multi = policy.get("schema") == OPERATION_SCHEMA
+  v3 = proof is not None
+  selection = proof.selection if proof is not None else None
+  tracked_matrix = multi or (v3 and bool(policy["chains"]))
   acc_mode, mac_mode = _reference_modes()
   a = policy["actions"]
   events = policy["events"]
@@ -673,6 +721,13 @@ def inspect_cu_progress(
       _fail(error, pc, "unsigned known scalar required")
     return v.n
 
+  def parameter(v: Value, field: str) -> int:
+    if selection is not None and v.tag == "choice":
+      if field not in ("l2_offset", "frame_offset"):
+        _fail("CU_SELECTION_SOURCE", pc, "only the two relative offsets may depend on the selector")
+      return v.at(selection.index)
+    return number(v, "CU_PARAM_SOURCE_UNKNOWN")
+
   def vread(reg: int, width: int, lanes: int) -> Value:
     group = lmul * width // sew
     old = vector.get(reg)
@@ -750,7 +805,12 @@ def inspect_cu_progress(
     v = gpr[reg]
     if v.tag != "frame" or v.n is None:
       _fail("CU_FRAME_ADDRESS", pc, "address is not proven Frame-relative")
-    start = v.n + delta
+    if v.stride:
+      if selection is None or selection.submit_seq is None:
+        _fail("CU_SELECTION_DOMAIN", pc, "selected Frame address used before guarded MOVE")
+      start = v.at(selection.index) + delta
+    else:
+      start = v.n + delta
     r = memory.region(start, length, pc)
     if reg == 2:
       if r["name"] != stack_region or stack_top is None or not v.n <= start or start + length > stack_top:
@@ -814,7 +874,9 @@ def inspect_cu_progress(
     if reg != 2:
       check_view(start, length, write=True)
     check_frame(start, length, v)
-    if r["kind"] == "input" or v.tag in ("unknown", "frame", "operand"):
+    if selection is not None and selection.submit_seq is None:
+      _fail("CU_SELECTION_DOMAIN", pc, "Frame store before guarded MOVE")
+    if r["kind"] == "input" or v.tag in ("unknown", "frame", "operand", "choice"):
       _fail("CU_FRAME_STORE", pc, "unproved value or immutable input region")
     if proof is not None:
       term = proof.literal(align, v.n) if v.tag == "const" and v.n is not None else v.term
@@ -945,9 +1007,11 @@ def inspect_cu_progress(
       )
       site["count"] += 1
       if param:
-        val = number(gpr[rs], "CU_PARAM_SOURCE_UNKNOWN")
+        if selection is not None and attr in stages:
+          _fail("CU_PARAM_INCOMPLETE", pc, "overwritten parameter before submit")
+        val = parameter(gpr[rs], attr)
         writers.setdefault(pc, set()).add(gpr[rs].writer)
-        stages[attr] = Value("const", val, pc)
+        stages[attr] = gpr[rs]
         src = sources.setdefault(
           (pc, attr), {"pc": pc, "field": attr, "register": rs, "min": val, "max": val}
         )
@@ -961,6 +1025,8 @@ def inspect_cu_progress(
         row = a[rs]
         e = row["event"]
         kind = row["kind"]
+        if selection is not None and stages and row.get("carrier") != "dynamic_range":
+          _fail("CU_PARAM_INCOMPLETE", pc, "staged parameters require a dynamic MOVE")
         off = ext = size = 0
         if e in pending:
           _fail("CU_DUPLICATE_SUBMIT", pc, "previous incarnation has not been consumed")
@@ -986,8 +1052,8 @@ def inspect_cu_progress(
           if row["carrier"] == "dynamic_range":
             if set(stages) != {"l2_offset", "frame_offset", "length", "token"}:
               _fail("CU_PARAM_INCOMPLETE", pc, "four fresh parameters required")
-            off = number(stages["frame_offset"], "CU_RANGE")
-            ext = number(stages["l2_offset"], "CU_RANGE")
+            off = parameter(stages["frame_offset"], "frame_offset")
+            ext = parameter(stages["l2_offset"], "l2_offset")
             length = number(stages["length"], "CU_RANGE")
             if (
               not length
@@ -1001,6 +1067,8 @@ def inspect_cu_progress(
             if (ext | off | length) & 1:
               _fail("CU_ALIGNMENT", pc, "BF16 move alignment")
             size = length
+          if selection is not None:
+            selection.submit(row, (rs, issued[e] + 1), stages, ext, size, seq, pc)
           r = memory.region(off, size, pc)
           if r["kind"] != ("input" if incoming else "output"):
             _fail("CU_MOVE_REGION_KIND", pc, "move outside authorized operand")
@@ -1109,9 +1177,9 @@ def inspect_cu_progress(
           _fail("CU_PHASE_ORDER", pc, "phase precedes a required terminal")
         if rs == 1:
           for region in memory.regions:
-            if (
-              region["kind"] == "output"
-              and egress.get(region["offset"], region["offset"] + region["size_bytes"], pc).tag != "settled"
+            if region["kind"] == "output" and any(
+              state.tag != "settled"
+              for _, _, state in egress.parts(region["offset"], region["offset"] + region["size_bytes"], pc)
             ):
               _fail("CU_OUTPUT_ORDER", pc, "all output bytes must have moved after their last store")
           for index, ranges in settled_l2.items():
@@ -1161,18 +1229,20 @@ def inspect_cu_progress(
           parents.add(y.writer)
       if op == "lui":
         v = Value("const", w & 0xFFFFF000, pc)
-      elif op == "addi" and x.n is not None and x.tag in ("frame", "const"):
-        v = Value(x.tag, x.n + imm, pc)
+      elif op == "addi" and x.n is not None and x.tag in ("frame", "const", "choice"):
+        v = Value(x.tag, x.n + imm, pc, stride=x.stride)
       elif (
         op == "add"
         and x.n is not None
         and y.n is not None
-        and {x.tag, y.tag} <= {"const", "frame"}
-        and (x.tag == "const" or y.tag == "const")
+        and {x.tag, y.tag} <= {"const", "frame", "choice"}
+        and (x.tag != "frame" or y.tag != "frame")
       ):
-        v = Value("frame" if "frame" in (x.tag, y.tag) else "const", x.n + y.n, pc)
-      elif op == "slli" and x.tag == "const" and x.n is not None:
-        v = Value("const", x.n << rt, pc)
+        stride = x.stride + y.stride
+        tag = "frame" if "frame" in (x.tag, y.tag) else "choice" if stride else "const"
+        v = Value(tag, x.n + y.n, pc, stride=stride)
+      elif op == "slli" and x.tag in ("const", "choice") and x.n is not None:
+        v = Value(x.tag, x.n << rt, pc, stride=x.stride << rt)
       elif op == "xor" and rs == rt:
         v = Value("const", 0, pc)
       elif proof is not None and x.term is not None and op == "slli" and rt == 16:
@@ -1186,10 +1256,14 @@ def inspect_cu_progress(
         op == "slli" and rt == 16 and x.owner is None and x.tag in ("input", "Cread", "computed", "post")
       ):
         v = Value(x.tag, None, pc)
-      if v.tag in ("frame", "const") and v.n is not None and not 0 <= v.n <= U32:
+      if (
+        v.tag in ("frame", "const", "choice")
+        and v.n is not None
+        and (not 0 <= v.n <= U32 or (v.stride and v.at(U16_MAX) > U32))
+      ):
         _fail("CU_OVERFLOW", pc, "no wrapped scalar/pointer derivations")
       if rd == 2:
-        if v.tag != "frame" or v.n is None:
+        if v.tag != "frame" or v.n is None or v.stride:
           _fail("CU_STACK_UNKNOWN", pc, "SP not established in Frame")
         if stack_top is None:
           region = next(
@@ -1218,8 +1292,11 @@ def inspect_cu_progress(
     elif op == "lhu":
       v = load(rs, imm, 2, 2)
       if rd:
-        # An ordinal is provenance, never a concrete GPR value.
-        gpr[rd] = Value(v.tag, v.n if v.owner is not None else None, pc, v.owner, v.term)
+        if selection is not None and proof is not None and proof.selector_input(v, seq, pc):
+          gpr[rd] = Value("choice", 0, pc, stride=1)
+        else:
+          # An ordinal is provenance, never a concrete GPR value.
+          gpr[rd] = Value(v.tag, v.n if v.owner is not None else None, pc, v.owner, v.term)
     elif op in ("sw", "sh"):
       simm = ((w >> 25) << 5) | rd
       length = 4 if op == "sw" else 2
@@ -1413,14 +1490,16 @@ def inspect_cu_progress(
     proven_stack_low, proven_stack_top = stack_min, stack_top
   if v3:
     assert target is not None and policy_sha256 is not None
-    validate_r5_policy(
-      policy,
-      target=target,
-      expected_sha256=policy_sha256,
-      text_bytes=len(text),
-      stack_low=proven_stack_low,
-      stack_top=proven_stack_top,
-    )
+    # All other cases must have exactly this stack interval (audit_selection).
+    if selection is None or selection.index == 0:
+      validate_r5_policy(
+        policy,
+        target=target,
+        expected_sha256=policy_sha256,
+        text_bytes=4 * len(words),
+        stack_low=proven_stack_low,
+        stack_top=proven_stack_top,
+      )
     if matrix.operations:
       by_op: dict[int, list[int]] = {}
       for op_idx, parent_pc, _, _ in matrix.parents:
@@ -1454,10 +1533,12 @@ def inspect_cu_progress(
     "c_y_witness": {"matrix_drain_stores": c_stores, "final_output_stores": post_stores},
     "event_incarnations": {str(k): v for k, v in sorted(waited.items())},
   }
+  if selection is not None:
+    report["version"] = R5_SELECTION_VERSION
   if multi or v3:
     if multi and len({index for index, *_ in matrix.parents}) != len(matrix.operations):
       _fail("CU_OPERATION_UNUSED", pc, "the ELF did not consume every sealed operation")
-    report["text_sha256"] = hashlib.sha256(text).hexdigest()
+    report["text_sha256"] = text_sha256
     if v3:
       assert policy_sha256 is not None
       report["policy_sha256"] = policy_sha256

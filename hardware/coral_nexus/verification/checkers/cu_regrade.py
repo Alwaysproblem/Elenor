@@ -22,6 +22,11 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 from hardware.coral_nexus.verification.checkers.cu_execution_check import check_execution, check_r5_delivery
 from hardware.coral_nexus.verification.checkers.cu_multi_check import check_multi
 from hardware.coral_nexus.verification.checkers.cu_n1_check import check_n1
+from hardware.coral_nexus.verification.checkers.cu_selection_check import (
+  Selection,
+  check_rejection,
+  resolve_selections,
+)
 from hardware.coral_nexus.verification.checkers.cu_terminals_check import (
   TerminalCapture,
   read_terminal_capture,
@@ -775,16 +780,21 @@ def _check_retired_path(
   retired: list[tuple[int, abi.NativeRetirement]],
   deliveries: list[dict],
   pins: tuple[int, ...],
+  plans: dict[int, Selection],
 ) -> None:
   progress = launch.progress
   expected = {ctx: enumerate(_linked_path(progress)) for ctx in pins}
-  waits = {(r["action"], r["incarnation"]): r["wait_seq"] for r in progress["deliveries"]}
+  waits = {
+    (ctx, r["action"], r["incarnation"]): r["wait_seq"]
+    for ctx in pins
+    for r in (plans[ctx].progress if plans else progress)["deliveries"]
+  }
   # The WAIT itself may retire before an ACK. It is its *successor* that cannot cross
   # the pending token. Static ordinals start at one and native op_seq starts at zero.
   barriers = {
-    (r["ctx_slot"], waits[r["action"], r["incarnation"]]): r["published"] for r in deliveries
+    (r["ctx_slot"], waits[r["ctx_slot"], r["action"], r["incarnation"]]): r["published"] for r in deliveries
   }
-  if len(barriers) != len(waits) * len(pins):
+  if len(barriers) != len(waits):
     fail("missing per-owner output WAIT")
   previous = dict.fromkeys(pins, 0)
   base = launch.program.setup.text_base
@@ -798,7 +808,12 @@ def _check_retired_path(
     previous[ctx] = record.edge_ordinal
     if record.edge_ordinal < barriers.pop((ctx, seq), 0):
       fail("instruction after output WAIT retired before the matching terminal")
-  if barriers or any(next(path, None) is not None for path in expected.values()):
+  if plans and any(plan.rejected for plan in plans.values()):
+    # Multi-VME isolates the faulting ROB entry. N1 instead retires it as a trap.
+    multi = launch.program.target["capabilities"]["physical_instance_count"] > 1
+    if len(retired) != progress["selection"]["submit_seq"] - int(multi):
+      fail("fault retirement did not stop at the selected submit")
+  elif barriers or any(next(path, None) is not None for path in expected.values()):
     raise CaptureError("INCOMPLETE", "missing retirement from the linked dynamic path")
 
 
@@ -836,12 +851,39 @@ def regrade_inputs(
   try:
     if services["residual_pending"] or services["unclosed"]:
       raise CaptureError("INCOMPLETE", "unsettled CU services")
-    if services["faults"] or services["cycles"] != window["group_end_cycle"]:
-      fail("fault or inconsistent completion window")
+    plans = resolve_selections(launch, pins)
+    rejected = next((p for p in plans.values() if p.rejected), None)
+    if "injection" in services or services["cycles"] != window["group_end_cycle"]:
+      fail("injected or inconsistent input-only completion window")
     check_admissions(program, pins, window, services, multi=multi, require_overlap=False)
     owners = {(a["owner"]["ctx_slot"], a["owner"]["ctx_generation"]): a for a in window["admissions"]}
-    check_task_events(services["task_events"], owners)
-    stats, errors = check_retirements(retired, owners, program.image.text, program.setup.text_base)
+    if rejected is None:
+      if services["faults"]:
+        fail("unexpected input-only fault")
+      check_task_events(services["task_events"], owners)
+      successful = retired
+    else:
+      check_rejection(rejected, window, services)
+      if any(path.suffix == ".bin" for run in (normal, passive) for path in run.iterdir()):
+        fail("unexpected output file on fault")
+      if multi:
+        # The full ordinary prefix and the isolated, unretired faulting entry
+        # are authenticated independently below using the P1 closure stream.
+        successful = retired
+      else:
+        tile, trap = retired[-1]
+        offset = trap.field("pc") - program.setup.text_base
+        if (
+          tile
+          or (trap.field("ctx_slot"), trap.field("ctx_generation")) not in owners
+          or trap.field("trap") != 1
+          or trap.field("subop_id")
+          or not 0 <= offset <= len(program.image.text) - 4
+          or struct.unpack_from("<I", program.image.text, offset)[0] != trap.field("instruction")
+        ):
+          fail("selection rejection lacks a matching sealed trap")
+        successful = retired[:-1]
+    stats, errors = check_retirements(successful, owners, program.image.text, program.setup.text_base)
     if (
       errors
       or stats.keys() != writable.keys()
@@ -849,8 +891,22 @@ def regrade_inputs(
       or len(retired) != window["status"]["0"]["retire_records"]
     ):
       fail("retirements differ from admitted program or completion counts")
-    delivery, slices = check_r5_delivery(rows, window, launch, services["requests"], retired, passive)
-    _check_retired_path(launch, retired, delivery, pins)
+    delivery, slices = check_r5_delivery(
+      rows, window, launch, services["requests"], retired, passive, plans
+    )
+    _check_retired_path(launch, retired, delivery, pins, plans)
+    if rejected is not None:
+      return {
+        "verdict": "FAULT",
+        "execution": "FAULT",
+        "numerics": "NOT_EVALUATED",
+        "performance": "NOT_EVALUATED",
+        "faults": services["faults"],
+        "outputs": window["outputs"],
+        "flags": window["flags"],
+        "retirements": len(retired),
+        "cycles": services["cycles"],
+      }
     sizes = {name: b.size_bytes for views in writable.values() for name, b in views.items()}
     if sizes.keys() != window["outputs"].keys() or any(
       (passive / f"{name}.bin").stat().st_size != size for name, size in sizes.items()
@@ -869,6 +925,7 @@ def regrade_inputs(
     "numerics": grade,
     "performance": "NOT_EVALUATED",
     "deliveries": delivery,
+    **({"selections": [plans[c].witness(c) for c in pins]} if plans else {}),
     **({"slices": slices} if slices is not None else {}),
     "outputs": window["outputs"],
     "flags": window["flags"],
