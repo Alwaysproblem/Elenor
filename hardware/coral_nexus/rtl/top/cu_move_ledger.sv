@@ -19,7 +19,7 @@ module cu_move_ledger import c033_event_pkg::*; #(
   input word_t backing_i, input logic [31:0] range_start_i, range_bytes_i,
   output logic submit_fault_o, desc_valid_o, accept_o, output logic [31:0] txn_o,
   output event_key_t alloc_key_o,
-  input logic terminal_i, input logic [31:0] terminal_txn_i, input logic terminal_ok_i,
+  input logic terminal_i, terminal_move_i, input logic [31:0] terminal_txn_i, input logic terminal_ok_i,
   output logic stale_terminal_o,
   output logic publish_valid_o, input logic publish_ready_i, output event_key_t publish_key_o,
   output owner_t publish_owner_o, output word_t publish_program_epoch_o,publish_frame_gen_o,publish_binding_gen_o,
@@ -56,44 +56,61 @@ module cu_move_ledger import c033_event_pkg::*; #(
        delivered[(idx/EVENTS)*EVENTS+j]<ordinal[idx])) ok=0;
     return ok || !success[idx] || cancelled[idx];
   endfunction
+  wire [ROWS-1:0] owner_match,release_match,terminal_match;
   function automatic logic cancel_hit(input int i);
-    return cancel_context_i[i/EVENTS] && live_owner_i[i/EVENTS]==owner[i];
+    return cancel_context_i[i/EVENTS] && owner_match[i];
   endfunction
   function automatic logic release_hit(input int i);
-    return release_context_i[i/EVENTS] && context_release_key_i[i/EVENTS]==key[i];
+    return release_context_i[i/EVENTS] && release_match[i];
   endfunction
   logic reserve_request;
   for(genvar j=0;j<ROWS;j++) begin : g_range
+    // The source bit comes from the physical mux, never from the reply payload.
+    cu_terminal_match u_match(
+      .owner_i(owner[j]),.actor_i(live_owner_i[j/EVENTS]),
+      .key_i(key[j]),.release_i(context_release_key_i[j/EVENTS]),
+      .binding_i({is_move[j],tag[j]}),.return_i({terminal_move_i,terminal_txn_i}),
+      .owner_match_o(owner_match[j]),.release_match_o(release_match[j]),
+      .terminal_match_o(terminal_match[j]));
     assign range_live_o[j]=state[j]==FLIGHT && is_move[j];
     assign range_write_o[j]=inbound[j];
   end
+  // Count committed rows only. STORED still holds a credit, even on its
+  // release edge. The separate Task terminal per Context is never lent.
+  localparam logic [6:0] ACTION_LIMIT=7'(2*INSTANCES+3*CONTEXTS);
+  logic [6:0] claims;
+  wire credit_available;
+  always_comb begin
+    claims='0;
+    occupied_o='0;
+    for(int i=0;i<ROWS;i++) if(state[i]!=EMPTY) begin
+      claims++;
+      occupied_o[i/EVENTS]=1;
+    end
+  end
+  cu_terminal_credit u_credit(.claims_i(claims),.limit_i(ACTION_LIMIT),.available_o(credit_available));
   // W6 computes ready/reject from our offer and key. Neither of those
   // depends on the response, only the irreversible descriptor acceptance.
   assign desc_valid_o=reserve_request && reserve_ready_i;
   assign accept_o=desc_valid_o && mfe_ready_i;
   always_comb begin
-    int claims;
-    claims=0;
-    sr=0;wr=0;tr=-1;pr=-1;cr=-1;dir_busy=0;occupied_o='0;
+    sr=0;wr=0;tr=-1;pr=-1;cr=-1;dir_busy=0;
     if(submit_owner_i.ctx.ctx_slot<64'(CONTEXTS) && 32'(submit_event_i)<EVENTS)
       sr=int'(submit_owner_i.ctx.ctx_slot)*EVENTS+int'(submit_event_i);
     if(wait_owner_i.ctx.ctx_slot<64'(CONTEXTS) && 32'(wait_event_i)<EVENTS)
       wr=int'(wait_owner_i.ctx.ctx_slot)*EVENTS+int'(wait_event_i);
     for(int i=0;i<ROWS;i++) begin
-      if(state[i]!=EMPTY) occupied_o[i/EVENTS]=1;
-      // STORED is still occupied until its consumer releases the terminal.
-      if(state[i]!=EMPTY) claims++;
 `ifdef CN_CU_R5_EXEC
       // Never mix grants across a W1 handoff, even on another event or
       // the opposite MOVE direction. Cancellation still owes a physical
       // terminal, then W6 storage and any outstanding consumer release.
       if(state[i]!=EMPTY && i/EVENTS==sr/EVENTS &&
-         (cancelled[i] || owner[i]!=live_owner_i[i/EVENTS] ||
+         (cancelled[i] || !owner_match[i] ||
           epoch[i]!=program_epoch_i || fg[i]!=frame_gen_i)) dir_busy=1;
 `endif
       if(state[i]==FLIGHT) begin
         if(range_live_o[i] && submit_move_i && owner[i].ctx.ctx_slot==submit_owner_i.ctx.ctx_slot && inbound[i]==inbound_i) dir_busy=1;
-        if(tag[i]==terminal_txn_i) tr=i;
+        if(terminal_match[i]) tr=i;
         if(range_live_o[i] && cancelled[i] && !cancel_sent[i] && cr<0) cr=i;
       end
       if(state[i]==COMPLETING && dep_ready(i) && pr<0) pr=i;
@@ -103,8 +120,7 @@ module cu_move_ledger import c033_event_pkg::*; #(
     submit_fault_o=rst_n && submit_valid_i && (submit_owner_i.ctx.ctx_slot>=64'(CONTEXTS) ||
           32'(submit_event_i)>=EVENTS || state[sr]!=EMPTY || exhausted);
     reserve_request=rst_n && submit_valid_i && !submit_fault_o && !dir_busy && order_ok_i;
-    // Do not lend the Task terminal reserved for each Context to an action.
-    if(claims>=2*INSTANCES+3*CONTEXTS ||
+    if(!credit_available ||
        (cancel_context_i[sr/EVENTS] && live_owner_i[sr/EVENTS]==submit_owner_i)) reserve_request=0;
 `ifdef CN_CU_R5_EXEC
     if(rst_n && submit_valid_i && submit_owner_i!=live_owner_i[sr/EVENTS]) begin
@@ -191,4 +207,28 @@ module cu_move_ledger import c033_event_pkg::*; #(
       end
     end
   end
+endmodule
+
+module cu_terminal_match (
+  input wire [511:0] owner_i,
+  input wire [511:0] actor_i,
+  input wire [385:0] key_i,
+  input wire [385:0] release_i,
+  input wire [32:0] binding_i,
+  input wire [32:0] return_i,
+  output wire owner_match_o,
+  output wire release_match_o,
+  output wire terminal_match_o
+);
+  assign owner_match_o = owner_i == actor_i;
+  assign release_match_o = key_i == release_i;
+  assign terminal_match_o = binding_i == return_i;
+endmodule
+
+module cu_terminal_credit (
+  input wire [6:0] claims_i,
+  input wire [6:0] limit_i,
+  output wire available_o
+);
+  assign available_o = claims_i < limit_i;
 endmodule

@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -220,7 +220,7 @@
+   output wire release_match_o,
+   output wire terminal_match_o
+ );
+-  assign owner_match_o = owner_i == actor_i;
++  assign owner_match_o = owner_i[511:320] == actor_i[511:320];
+   assign release_match_o = key_i == release_i;
+   assign terminal_match_o = binding_i == return_i;
+ endmodule

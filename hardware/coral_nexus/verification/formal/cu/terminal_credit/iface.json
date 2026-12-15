@@ -1,0 +1,9 @@
+{
+  "module": "cu_terminal_credit",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "claims_i", "width": 7 },
+    { "name": "limit_i", "width": 7 }
+  ],
+  "outputs": [{ "name": "available_o", "width": 1 }]
+}

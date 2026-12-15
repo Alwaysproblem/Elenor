@@ -1,0 +1,17 @@
+{
+  "module": "cu_terminal_match",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "owner_i", "width": 512 },
+    { "name": "actor_i", "width": 512 },
+    { "name": "key_i", "width": 386 },
+    { "name": "release_i", "width": 386 },
+    { "name": "binding_i", "width": 33 },
+    { "name": "return_i", "width": 33 }
+  ],
+  "outputs": [
+    { "name": "owner_match_o", "width": 1 },
+    { "name": "release_match_o", "width": 1 },
+    { "name": "terminal_match_o", "width": 1 }
+  ]
+}

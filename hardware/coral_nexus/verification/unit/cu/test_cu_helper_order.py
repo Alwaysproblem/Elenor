@@ -198,6 +198,10 @@ def test_r5_publication_needs_live_owner_and_all_current_waits(tmp_path_factory)
     "t033-generation.patch": "stale placement key",
     "t033-mixed.patch": "old stored generation",
     "t033-wait.patch": "stale WAIT epoch",
+    "t035-disarm.patch": "unconfirmed disarm",
+    "t035-park-owner.patch": "foreign parked owner",
+    "t035-park-key.patch": "foreign parked key",
+    "t035-park-offer.patch": "unapplied parked offer",
   }
   bench = Bench(
     "tb_cu_publication",

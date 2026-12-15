@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -169,7 +169,7 @@
+         inbound[sr]<=inbound_i;cancelled[sr]<=0;cancel_sent[sr]<=0;wait_ref[sr]<=0;
+         deps[sr]<=dependencies_i;is_move[sr]<=submit_move_i;
+         ordinal[sr]<=(owner[sr]==submit_owner_i ? ordinal[sr] : 64'd0)+1'b1;
+-        if(&next_tag) exhausted<=1; else next_tag<=next_tag+1'b1;
++        if(&next_tag) exhausted<=0; else next_tag<=next_tag+1'b1;
+       end
+       if(wait_taken) wait_ref[wr]<=1;
+       for(int i=0;i<ROWS;i++) begin

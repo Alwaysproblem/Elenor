@@ -196,8 +196,11 @@ def bench(inputs, outputs, count):
       src.extend([f"wire [{bits - 1}:0] {name};", f"wire [{bits - 1}:0] seen_{name}={name};"])
     src.append(f"logic [{bits - 1}:0] expect_{name};")
   src += [
-    # The T004 oracle models completion-ready local producers. The T010 W6
-    # bench separately holds a canceled local publisher behind real work.
+    # T004 presents already-routed completions. The source discriminator
+    # comes only from its independent accepted-request history, never from
+    # DUT state. Wrong-source responses are separate T035 negative tests.
+    f"bit accepted_move[{count}];",
+    "wire terminal_move_i = terminal_txn_i < " + str(count) + " && accepted_move[terminal_txn_i];",
     "cu_move_ledger #(.CONTEXTS(2),.EVENTS(32)) dut(.local_settled_i('1),.*);",
     "initial begin",
     'if (!$value$plusargs("stim=%s",input_file) || !$value$plusargs("gold=%s",gold_file)) $fatal;',
@@ -215,6 +218,7 @@ def bench(inputs, outputs, count):
         f"sample,seen_{n},expect_{n});",
       ]
     )
+  src.append("if (expect_accept_o) accepted_move[expect_txn_o] = submit_move_i;")
   return "\n".join(
     [
       *src,

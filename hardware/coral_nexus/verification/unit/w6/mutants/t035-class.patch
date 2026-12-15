@@ -1,0 +1,11 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -222,7 +222,7 @@
+ );
+   assign owner_match_o = owner_i == actor_i;
+   assign release_match_o = key_i == release_i;
+-  assign terminal_match_o = binding_i == return_i;
++  assign terminal_match_o = binding_i[31:0] == return_i[31:0];
+ endmodule
+ 
+ module cu_terminal_credit (

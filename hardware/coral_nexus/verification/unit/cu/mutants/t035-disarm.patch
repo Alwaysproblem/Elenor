@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -334,7 +334,7 @@
+     // reference without success. Disarm alone cannot settle a live row.
+     wire park_void=cancel_i[c] || (!armed_i[c] && (cancelling[c] || park_stored || park_apply));
+     wire park_ok=armed_i[c] && wake_ok_i[c] && park_apply && comp_ok;
+-    wire park_done=park_owned && (park_void || park_ok || (armed_i[c] && wake_fail_i[c]));
++    wire park_done=park_owned && (!armed_i[c] || park_void || park_ok || (armed_i[c] && wake_fail_i[c]));
+     wire direct_here=direct && ctx_i==1'(c);
+     assign release_valid[c]=park_done || direct_here;
+     assign wait_success[c]=!cancelling[c] && (park_done ? park_ok : direct_here && wait_dok_i);

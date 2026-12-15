@@ -1,0 +1,11 @@
+--- a/top/cu_tile_issue.sv
++++ b/top/cu_tile_issue.sv
+@@ -326,7 +326,7 @@
+     assign abort_ready[c]=transfer_closed[c] && operands_closed_i[c];
+     task_key_t park_task;
+     logic park_stored;
+-    wire park_owned=pending_park[c] && {park_key[c].ctx,park_task}==owner_i[c];
++    wire park_owned=pending_park[c] && park_key[c].ctx==owner_i[c].ctx;
+     wire park_apply=comp_valid_o && comp_ready_i && comp_key==park_key[c];
+     // cancel_i also drives W6's synchronous, generation-matched void.
+     // A W6 fault can suppress wake and disarm before or on this key's

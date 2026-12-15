@@ -324,11 +324,20 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign mfe_inflight_o[c]=|m_live[c*EVENTS+:EVENTS];
     assign transfer_closed[c]=engine_closed_i[c] && end_drain_i[c] && !mfe_inflight_o[c];
     assign abort_ready[c]=transfer_closed[c] && operands_closed_i[c];
-    wire park_cancel=cancelling[c] && park_key[c].ctx==owner_i[c].ctx;
-    wire park_done=pending_park[c] && (park_cancel || wake_ok_i[c] || wake_fail_i[c] || !armed_i[c]);
-    assign release_valid[c]=park_done || (direct && ctx_i==1'(c));
-    assign wait_success[c]=release_valid[c] && !cancelling[c] &&
-                           ((direct && ctx_i==1'(c) && wait_dok_i) || wake_ok_i[c]);
+    task_key_t park_task;
+    logic park_stored;
+    wire park_owned=pending_park[c] && {park_key[c].ctx,park_task}==owner_i[c];
+    wire park_apply=comp_valid_o && comp_ready_i && comp_key==park_key[c];
+    // cancel_i also drives W6's synchronous, generation-matched void.
+    // A W6 fault can suppress wake and disarm before or on this key's
+    // store. Wait for both observations, in either order, to drop the
+    // reference without success. Disarm alone cannot settle a live row.
+    wire park_void=cancel_i[c] || (!armed_i[c] && (cancelling[c] || park_stored || park_apply));
+    wire park_ok=armed_i[c] && wake_ok_i[c] && park_apply && comp_ok;
+    wire park_done=park_owned && (park_void || park_ok || (armed_i[c] && wake_fail_i[c]));
+    wire direct_here=direct && ctx_i==1'(c);
+    assign release_valid[c]=park_done || direct_here;
+    assign wait_success[c]=!cancelling[c] && (park_done ? park_ok : direct_here && wait_dok_i);
     assign release_key[c]=park_done ? park_key[c] : wait_key_o;
     // A pulse also cancels a move-only owner. Entry changes ownership
     // only after every old action has drained, including parked references.
@@ -345,7 +354,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
         if(accept && ctx_i==1'(c)) begin issued[c][event_id]<=1;consumed[c][event_id]<=0;end
         if(release_valid[c]) begin pending_park[c]<=0;
           if(wait_success[c]) consumed[c][release_key[c].local_event_id[4:0]]<=1;end
-        if(wait_taken && wait_park_i && ctx_i==1'(c)) begin pending_park[c]<=1;park_key[c]<=wait_key_o;end
+        if(park_owned && park_apply) park_stored<=1;
+        if(wait_taken && wait_park_i && ctx_i==1'(c)) begin
+          pending_park[c]<=1;park_key[c]<=wait_key_o;park_task<=owner_i[c].task_key;park_stored<=0;
+        end
         if(legacy_pass_o && legacy_fire_i && signal_phase && ctx_i==1'(c)) phases[c][index[0]]<=1;
       end
     end
@@ -367,6 +379,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .range_start_i(cpu_start[31:0]),.range_bytes_i(bytes[ctx_i]),.submit_fault_o(ledger_fault),
     .desc_valid_o(desc_offer),.accept_o(accept),.txn_o(tag),.alloc_key_o,
     .terminal_i(local_valid || (term_valid_i && term_ready_o)),.terminal_txn_i(term_local ? local_tag : term_i.txn_id),
+    .terminal_move_i(!term_local),
     .terminal_ok_i(term_local ? local_ok : term_i.final_state==MFE_COMPLETED),.stale_terminal_o(ledger_error),
     .publish_valid_o(ledger_publish),.publish_ready_i(comp_valid_o && comp_ready_i),.publish_key_o(comp_key),
     .publish_owner_o(publish_owner),.publish_program_epoch_o(),.publish_frame_gen_o(),.publish_binding_gen_o(),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from itertools import pairwise
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import events, fail, owner_key, uint
 from hardware.coral_nexus.verification.checkers.cu_execution_check import _missing
@@ -110,6 +111,12 @@ class _Trace:
           if slot not in tasks or item["owner"] != tasks[slot]["owner"]:
             fail("foreign Task or generation at endpoint")
         if stage != "state":
+          # These ports each carry at most one transfer per Tile edge.
+          # A per-owner replay alone would allow two different owners to
+          # consume the same physical pulse.
+          if stage in _TASK or stage in ("retired", "alloc", "offer", "w6", "wait"):
+            if self.bus[stage] and self.bus[stage][-1][0] == edge:
+              fail(f"{stage}: repeated single-port receipt at edge {edge}")
           self.bus[stage].append((edge, item))
           continue
         slot = uint(item, "ctx_slot", 1)
@@ -329,8 +336,8 @@ def _w6(
   actions: list[dict],
   stream: bool,
   common: list[dict],
-) -> None:
-  """Join *three* independent receipts: ledger offer, accepted bus, applied token."""
+) -> list[tuple[int, bool]]:
+  """Join offer, transport and storage. Return each retired WAIT's own release in retirement order."""
   keys = {}
   alloc, stored, phase, bank = [], [], [], []
   for a in actions:
@@ -343,7 +350,10 @@ def _w6(
       "frame_generation": a["frame_generation"],
       "incarnation": a["incarnation"],
     }
-    keys[_event_key(fields)] = a
+    key = _event_key(fields)
+    if key in keys:
+      fail("alloc: two actions alias the same W6 event key")
+    keys[key] = a
     payload = fields | {"producer": _PRODUCER, "move_key": a["move_key"]}
     kind = 1 if a["stage"] == "submit" else 3
     alloc.append((a["accepted"], payload | {"stage": "alloc", "kind": kind}))
@@ -426,6 +436,7 @@ def _w6(
       edge < start
       or (edge > start) != parked
       or ok != (edge < trace.freeze[key[1]])
+      or (not ok and edge != trace.freeze[key[1]])
       or (ok
       and (edge != max(start, a["published"]) or a["terminal_state"] != "done"))
     ):
@@ -433,9 +444,26 @@ def _w6(
     releases[key] = edge, ok
   if waits.keys() != releases.keys():
     _missing("uncleared waiter reference")
+  # Even a fully published event still owns its slot. It cannot be
+  # renewed on its WAIT edge, or on the strength of a canceled WAIT.
+  previous: dict[tuple[int, int], tuple] = {}
+  for key, action in keys.items():
+    slot_id = key[1], key[3]
+    prior_key = previous.get(slot_id)
+    if prior_key is not None:
+      release = releases.get(prior_key)
+      if (
+        release is None
+        or not release[1]
+        or release[0] >= action["accepted"]
+        or key[5] != prior_key[5] + 1
+      ):
+        fail("W6 event slot renewed before its matching successful WAIT or out of sequence")
+    previous[slot_id] = key
   # RSP_PARK retires the WAIT itself. It prevents the *next* issue until
   # release, not retirement of this instruction (W2_04_helper_issue_spec).
   retired: Counter[int] = Counter()
+  matched = []
   ordered = {ctx: [k for k in waits if k[1] == ctx] for ctx in trace.freeze}
   for ctx, slot, edge in wait_retirements:
     if ctx not in ordered or retired[ctx] >= len(ordered[ctx]):
@@ -444,6 +472,7 @@ def _w6(
     retired[ctx] += 1
     if key[3] != slot or waits[key][0] > edge:
       fail("WAIT retirement precedes acceptance or names another event")
+    matched.append(releases[key])
   observed = [(r["edge"], e) for r in common for e in r["frontend"] if e["stage"] == "wait_success"]
   expected_waits = [
     (
@@ -472,6 +501,10 @@ def _w6(
       for k, (start, parked) in waits.items()
       if k[1] == ctx and parked
     ]
+    # A Context has only one parked WAIT register.
+    for before, after in pairwise(ordered[ctx]):
+      if releases[before][0] >= waits[after][0]:
+        fail("second WAIT issued before parked WAIT release")
     for edge, state in enumerate(trace.states[ctx], trace.first):
       flags = state["flags"]
       parked = any(start < edge <= end for start, end, _ in intervals)
@@ -496,6 +529,7 @@ def _w6(
       end = max(a["published"], min(releases.get(key, (freeze, False))[0], freeze))
       if any(not (trace.state(ctx, e)["busy"] & _W6) for e in range(a["accepted"] + 1, end + 1)):
         fail("W6 reservation vanished before settlement")
+  return matched
 
 
 def _chain_fences(trace: _Trace, chains: dict[int, Chain], reports: dict) -> None:

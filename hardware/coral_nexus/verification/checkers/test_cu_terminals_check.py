@@ -25,11 +25,13 @@ from hardware.coral_nexus.verification.checkers.cu_closure import (
   _REUSE,
   _SCALAR_ISOLATE,
   _VECTOR_QUIET,
+  _W6,
   _WAKE,
 )
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts
 from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent
 from hardware.coral_nexus.verification.checkers.cu_regrade import authenticate_terminal_case
+from hardware.coral_nexus.verification.checkers.cu_terminal_credits import _summary
 from hardware.coral_nexus.verification.checkers.cu_terminals_check import (
   TerminalCapture,
   _after_cancel,
@@ -119,6 +121,28 @@ def test_cancellation_cannot_publish_a_vmert_still_draining() -> None:
       _after_cancel(6, pipe, [{"stage": stage, "tag": tag}], {tag: mac})
 
 
+@pytest.mark.parametrize("instances", (1, 2, 3, 4))
+def test_occupied_terminal_cannot_fund_a_simultaneous_reservation(instances: int) -> None:
+  # Two Tasks keep their own non-lendable reservations. At the limit a
+  # producer may commit all pending arrivals but cannot issue another one.
+  limit = 2 * instances + 6
+  actions = [
+    {"accepted": i + 2, "stored": i + 20, "returned": i + 40, "wait": i + 40, "consumption": "wait"}
+    for i in range(limit)
+  ]
+  tasks: list[dict] = [
+    {"start": ctx, "finish": 80 + ctx, "clear": 90 + ctx, "actions": actions[ctx::2]} for ctx in (0, 1)
+  ]
+  extra = {"accepted": 40, "stored": 60, "returned": 70, "wait": 70, "consumption": "wait"}
+  tasks[0]["actions"].append(extra)
+  with pytest.raises(CaptureError, match="terminal credit capacity exceeded at edge 40"):
+    _summary(tasks, limit)
+  extra["accepted"] = 41
+  result = _summary(tasks, limit)
+  assert result["peak"]["total"] == 2 * instances + 8 and result["peak"]["occupied"] == limit
+  assert result["end"] == {"reserved": 0, "occupied": 0}
+
+
 def _mutations(c: TerminalCapture, grade: dict) -> dict:
   """Break one independently observable condition at a time. Never edit the archive."""
   evidence = {}
@@ -174,6 +198,28 @@ def _mutations(c: TerminalCapture, grade: dict) -> dict:
 
   def failed(item: dict) -> bool:
     return item["status"] == 2
+
+  # The first allocation fires on this edge. In the pre-edge snapshot
+  # it cannot yet justify a busy W6 bit, even with other engines busy.
+  first = min(grade["terminal_credits"]["by_owner"], key=lambda t: t["actions"][0]["accepted"])
+  ctx = first["owner"]["ctx_slot"]
+  allocated = first["actions"][0]["accepted"]
+  index = next(i for i, r in enumerate(rows) if r["edge"] == allocated and r["instance"] == 0)
+
+  def ghost(row: dict) -> None:
+    state = next(e for e in row["closure"] if e["stage"] == "state" and e["ctx_slot"] == ctx)
+    assert not state["busy"] & _W6
+    state["busy"] |= _W6
+
+  change("phantom_w6_credit", index, ghost, "unowned W6 occupancy")
+  event("wrong_token_kind", "alloc", "alloc:", "kind")
+  event("foreign_wait_frame", "wait", "foreign, repeated or premature WAIT", "frame_generation", bit=63)
+  event("stale_wait_release", "wait_release", "waiter release", "ctx_generation", bit=63)
+  borrowed = deepcopy(c.services["capacity"])
+  borrowed["admitted"][0]["holders"][0]["terminal_records"] += 1
+  reject(
+    "borrowed_action_credit", "terminal credit", replace(c, services=c.services | {"capacity": borrowed})
+  )
 
   if grade["instances"] == 4:
     quad = grade["quad"]

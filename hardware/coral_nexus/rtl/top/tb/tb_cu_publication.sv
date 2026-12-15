@@ -7,6 +7,8 @@ module tb_cu_publication;
   `include "cu_exec_carriers.svh"
   localparam logic [15:0] GEN=16'h8107;
   bit clk,rst_n,valid,legacy_fire,comp_ready,term_valid,wait_ready;
+  bit wait_park;
+  bit [1:0] armed, wake;
   bit [1:0] entry, cancel, redirect;
   bit [31:0] inst, rs;
   bit ctx=1, view_ok=1, mfe_ready=1, credit=1;
@@ -48,8 +50,8 @@ module tb_cu_publication;
     .term_valid_i(term_valid),.term_i(terminal),.term_ready_o(term_ready),.cancel_valid_o(),.cancel_txn_o(),
     .alloc_valid_o(alloc),.alloc_can_i(credit),.alloc_reject_i(1'b0),.alloc_key_o(alloc_key),.alloc_kind_o(),
     .comp_valid_o(comp_valid),.comp_ready_i(comp_ready),.comp_o(completion),.wait_valid_o(wait_valid),
-    .wait_key_o(wait_key),.wait_ready_i(wait_ready),.wait_reject_i(1'b0),.wait_park_i(1'b0),
-    .wait_dok_i(wait_ready),.wait_dfail_i(1'b0),.armed_i('0),.wake_ok_i('0),.wake_fail_i('0),
+    .wait_key_o(wait_key),.wait_ready_i(wait_ready),.wait_reject_i(1'b0),.wait_park_i(wait_park),
+    .wait_dok_i(wait_ready && !wait_park),.wait_dfail_i(1'b0),.armed_i(armed),.wake_ok_i(wake),.wake_fail_i('0),
     .outstanding_o(outstanding),.chain_active_o(),.mfe_inflight_o(),.any_protocol_error_o(error));
 
   function automatic logic [31:0] op(input logic [11:0] csr,input logic [4:0] idx);
@@ -83,6 +85,41 @@ module tb_cu_publication;
     inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),id);valid=1;wait_ready=1;#1;
     check(wait_valid && wait_key==key && ready && !fault,"WAIT mismatch");
     tick();valid=0;wait_ready=0;
+  endtask
+  // Present the wrong event's real publication while the second move
+  // waits. WAKE alone cannot stand in for that waiter's own keyed store.
+  task automatic parked_event;
+    event_key_t earlier;
+    action[6]=0;action[7]=0;action[12]=0;
+    inst=op(CU_CSR_ACTION_SUBMIT,0);valid=1;#1;
+    check(ready && alloc && move && !fault,"earlier submit");
+    earlier=alloc_key;terminal.txn_id=desc.txn_id;tick();valid=0;
+    term_valid=1;tick();term_valid=0;
+    action[6]=16;action[7]=16;action[12]=31;
+    inst=op(CU_CSR_ACTION_SUBMIT,31);valid=1;#1;
+    check(ready && alloc && move && !fault,"parked submit");
+    key=alloc_key;terminal.txn_id=desc.txn_id;tick();
+    inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),31);wait_ready=1;wait_park=1;#1;
+    check(ready && wait_valid && !fault && wait_key==key && rsp==RSP_PARK,"parked WAIT");
+    tick();valid=0;wait_park=0;wait_ready=0;#1;
+    check(dut.pending_park[1] && !dut.release_valid[1],"unconfirmed disarm");
+    tick();armed=2;
+    owners[1].task_key.task_id[60]=1;cancel=2;#1;
+    check(dut.pending_park[1] && !dut.release_valid[1],"foreign parked owner");
+    cancel=0;owners[1].task_key.task_id[60]=0;
+    comp_ready=1;wake=2;#1;
+    check(comp_valid && completion.key==earlier && !dut.release_valid[1] &&
+          !dut.wait_success[1],"foreign parked key");
+    tick();comp_ready=0;wake=0;
+    term_valid=1;tick();term_valid=0;wake=2;#1;
+    check(comp_valid && completion.key==key && !dut.release_valid[1],"unapplied parked offer");
+    comp_ready=1;#1;
+    check(dut.wait_success[1] && dut.release_key[1]==key,"exact parked release");
+    tick();comp_ready=0;wake=0;armed=0;
+    inst=op(12'(CN_CSR_NEXUS_EVENT_WAIT),0);valid=1;wait_ready=1;#1;
+    check(wait_key==earlier && ready && !fault && !dut.pending_park[1],"old direct wait");
+    tick();valid=0;wait_ready=0;
+    check(outstanding==0 && dut.consumed[1]==32'h8000_0001,"parked residual");
   endtask
   // Drive the same four CSRRW fields as the scalar helper, not an already
   // resolved descriptor. The two contexts deliberately reuse the event id.
@@ -266,6 +303,7 @@ module tb_cu_publication;
     // A fresh transaction with the same event consumes the previous WAIT proof.
     deliver(31);phase(1,1,1,"complete coverage");phase(1,0,0,"duplicate publication");
     entry=2;tick();entry=0;phase(0,1,1,"next input release");phase(1,0,0,"prior owner");
+    parked_event();
     dynamic_ranges();
     $display("T028_PASS tb_cu_publication checks=%0d",checks);$finish;
   end

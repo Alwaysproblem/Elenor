@@ -17,7 +17,7 @@ module tb_cu_move_ledger;
     .order_ok_i(ordered),.submit_owner_i(so),.program_epoch_i(pe),.frame_gen_i(fg),.binding_gen_i(bg),
     .submit_event_i(ev),.inbound_i(inbound),.backing_i(64'd91),.range_start_i(start),.range_bytes_i(n),
     .submit_fault_o(fault),.desc_valid_o(dv),.accept_o(fire),.txn_o(tag),.alloc_key_o(ak),.terminal_i(term),
-    .terminal_txn_i(tt),.terminal_ok_i(good),.stale_terminal_o(stale),.publish_valid_o(pv),
+    .terminal_txn_i(tt),.terminal_move_i(move_kind),.terminal_ok_i(good),.stale_terminal_o(stale),.publish_valid_o(pv),
     .publish_ready_i(pubready),.publish_key_o(pk),.publish_owner_o(po),.publish_program_epoch_o(ppe),
     .publish_frame_gen_o(pfg),.publish_binding_gen_o(pbg),.publish_ok_o(pok),.wait_valid_i(wv),
     .w6_wait_accept_i(wa),.wait_owner_i(wo),.wait_event_i(we),.wait_fault_o(wf),.wait_can_issue_o(wi),

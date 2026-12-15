@@ -1,11 +1,11 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -189,7 +189,7 @@
+@@ -322,7 +322,7 @@
      // Only a descriptor still in FLIGHT owns a physical transfer. A
      // pending W6 acknowledgement is not another transfer or an END fence.
      assign mfe_inflight_o[c]=|m_live[c*EVENTS+:EVENTS];
 -    assign transfer_closed[c]=engine_closed_i[c] && end_drain_i[c] && !mfe_inflight_o[c];
 +    assign transfer_closed[c]=engine_closed_i[c] && end_drain_i[c] && !(|mfe_inflight_o);
      assign abort_ready[c]=transfer_closed[c] && operands_closed_i[c];
-     wire park_cancel=cancelling[c] && park_key[c].ctx==owner_i[c].ctx;
-     wire park_done=pending_park[c] && (park_cancel || wake_ok_i[c] || wake_fail_i[c] || !armed_i[c]);
+     task_key_t park_task;
+     logic park_stored;

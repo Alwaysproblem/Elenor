@@ -1,0 +1,9 @@
+--- a/top/cu_move_ledger.sv
++++ b/top/cu_move_ledger.sv
+@@ -230,5 +230,5 @@
+   input wire [6:0] limit_i,
+   output wire available_o
+ );
+-  assign available_o = claims_i < limit_i;
++  assign available_o = claims_i <= limit_i;
+ endmodule

@@ -1,9 +1,9 @@
 --- a/top/cu_move_ledger.sv
 +++ b/top/cu_move_ledger.sv
-@@ -89,7 +89,7 @@
+@@ -106,7 +106,7 @@
        // terminal, then W6 storage and any outstanding consumer release.
        if(state[i]!=EMPTY && i/EVENTS==sr/EVENTS &&
-          (cancelled[i] || owner[i]!=live_owner_i[i/EVENTS] ||
+          (cancelled[i] || !owner_match[i] ||
 -          epoch[i]!=program_epoch_i || fg[i]!=frame_gen_i)) dir_busy=1;
 +          epoch[i]!=program_epoch_i)) dir_busy=1;
  `endif

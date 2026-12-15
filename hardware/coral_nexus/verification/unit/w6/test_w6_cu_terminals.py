@@ -200,9 +200,7 @@ def _accept(
   )
 
 
-def _terminals(
-  tmp_path_factory: pytest.TempPathFactory, *, quad: bool
-) -> tuple[Path, str, dict[str, Any]]:
+def _terminals(tmp_path_factory: pytest.TempPathFactory, *, quad: bool) -> tuple[Path, str, dict[str, Any]]:
   address = json.loads(CORPUS.read_bytes())["address"]
   bench = Bench(
     "tb_cu_quad" if quad else "tb_cu_terminals",
@@ -304,3 +302,67 @@ def test_cu_reuse(tmp_path_factory: pytest.TempPathFactory) -> None:
   assert passed and int(passed.group(1)) == hold, text[-2000:]
   receipt["observed"] = [passed.group()]
   (root / "reuse.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+
+def test_terminal_credit_boundary(tmp_path_factory: pytest.TempPathFactory) -> None:
+  """N4 ledger, event table and Task terminal store in one continuous C2 run."""
+  kills = {
+    "t035-class.patch": "foreign terminal class",
+    "t035-owner.patch": "published foreign owner",
+    "t035-release.patch": "foreign WAIT release",
+    "t035-full.patch": "overbooked Task credit",
+    "t035-wrap.patch": "tag wrapped",
+  }
+  bench = Bench(
+    "tb_cu_terminal_credit",
+    (
+      "w6/c033_event_pkg.sv",
+      "w6/completion_bus.sv",
+      "w6/wait_record.sv",
+      "w6/event_table.sv",
+      "w6/terminal_store.sv",
+      "top/cu_move_ledger.sv",
+      "w6/tb/tb_cu_terminal_credit.sv",
+      "w6/tb/terminal_credit_seed.cc",
+    ),
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "+define+CN_CU_R5_EXEC",
+      "--vpi",
+      "--public-flat-rw",
+      "-MAKEFLAGS",
+      "OPT_FAST=-O0 OPT_SLOW=-O0",
+    ),
+  )
+  evidence = run_slice(
+    Slice(
+      "t035-credit",
+      (bench,),
+      tuple(kills),
+      bench,
+      min_mutants=len(kills),
+      rtl_dir=H / "rtl",
+      mutants_dir=W6 / "mutants",
+      assert_markers=("T035_ASSERT",),
+      host_sources=(Path(__file__), *FRAGMENTS, SEAL),
+    ),
+    tmp_path_factory,
+  )
+  check_verdicts(evidence, pass_marker="T035_PASS")
+  path = evidence["path"]
+  text = (path / f"green-{bench.top}.log").read_text()
+  assert re.search(
+    r"^T035_PASS tb_cu_terminal_credit peak=16 actions=17 stored=17 consumed=17 "
+    r"tasks=2 wrap=blocked checks=[1-9]\d*$",
+    text,
+    re.M,
+  )
+  results = {}
+  for case in evidence["negative"]:
+    patch, label = case["patch"], case["label"]
+    log = (path / f"{label}.log").read_text()
+    marker = f"T035_ASSERT {kills[patch]} "
+    matches = [line for line in log.splitlines() if marker in line and "%Fatal:" in line]
+    assert matches, f"{patch} did not exercise {marker}: {log[-1000:]}"
+    results[patch] = {"label": label, "assertion": matches[0]}
+  (path / "credit.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")

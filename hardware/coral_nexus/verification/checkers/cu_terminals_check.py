@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hardware.coral_nexus.verification.checkers.cu_closure import (
+  _ACCEPTED,
   _ENGINE,
   _ENGINE_CLOSED,
   _ISOLATE,
@@ -59,17 +60,22 @@ from hardware.coral_nexus.verification.checkers.cu_multi_program import (
 )
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
 from hardware.coral_nexus.verification.checkers.cu_pipeline_check import _FIELDS, _LINE, _words
+from hardware.coral_nexus.verification.checkers.cu_terminal_credits import terminal_credits
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES, CnAbiError
 from pipeline_validator.cosim.cu_budget import CuCapacity
+from pipeline_validator.cosim.cu_plan import MODE_PINS
 from pipeline_validator.cosim.cu_schedule import global_name
+from pipeline_validator.cosim.cu_terminals import NATIVE_CASES
 from pipeline_validator.cosim.reset_phase import DRAIN_EVIDENCE_FULL_MASK
 from pipeline_validator.cosim.rtl_backend import beat_payload_bytes
 from pipeline_validator.cosim.tile_port import ChannelCreditLedger, ContextKey, TaskKey
 from pipeline_validator.package.binding_ir import PackageError, canonical, parse_strict
+from pipeline_validator.package.cu_frame import bind_progress
 from pipeline_validator.package.cu_operand import operand_moves, operand_stream
 from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
-from pipeline_validator.package.cu_progress import _PARENTS, _form, report_digest
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
+from pipeline_validator.package.cu_progress import _PARENTS, R5_VERSION, _form, report_digest
 
 if TYPE_CHECKING:
   from pipeline_validator.cosim.cu_asymmetric import AsymmetricLaunch
@@ -89,6 +95,10 @@ class _Image:
   @property
   def policy(self) -> dict:
     return self.kernel["setup_policy"]
+
+  @property
+  def r5(self) -> bool:
+    return self.policy["schema"] == R5_SCHEMA
 
 
 @dataclass(slots=True)
@@ -355,18 +365,23 @@ def _closure(c: TerminalCapture, frames: dict, count: int) -> None:
     or s["residual_pending"] != []
     or c.window["outputs"] != {}
     or c.window["flags"] != []
-    or s["credits"] != ChannelCreditLedger().snapshot()
+    or canonical(s["credits"]) != canonical(ChannelCreditLedger().snapshot())
   ):
     fail("open or inconsistent ABI, credit, retirement or Group window")
   final = s["capacity"]["closed"]
   admission, retirement = s["admission_stats"], s["retirement"]
   if (
     final["holders"] != []
+    or final.get("waiters", []) != []
+    or s["capacity"].get("rolled_back", []) != []
     or uint(final, "used_pairs")
     or uint(final, "used_terminals")
     or uint(final, "reserves") != count
     or uint(final, "releases") != count
     or uint(s["program"], "releases") != count
+    or uint(admission, "tickets_cancelled") != count
+    or uint(admission, "tickets_compensated")
+    or uint(admission, "tickets_faulted")
     or uint(retirement, "pending")
     or any(retirement["phases"].values())
     or any(
@@ -434,6 +449,8 @@ def _install(image: _Image, frames: dict) -> tuple[int, _Frame, dict]:
     digest.hex() != image.progress["text_sha256"]
     or image.base != image.kernel["linked_slot"]["text_base"]
     or report_digest(image.progress) != image.kernel["cu_progress"]["sha256"]
+    or image.kernel["linked_slot"]["text_bytes"] != len(image.text)
+    or image.kernel["cu_progress"]["version"] != image.progress["version"]
     or install.fields != program | {"slot": image.base}
     or ack.fields != program | {"measured_hash": digest, "installed_len": len(image.text)}
     or any(ready.fields[k] != value for k, value in program.items())
@@ -506,16 +523,44 @@ def _admission(c: TerminalCapture, frames: dict, tasks: dict[int, dict]) -> None
     or len({h["txn_id"] for h in holders}) != count
   ):
     fail("W1 reservation or FINAL coverage mismatch")
+  budget = CuCapacity.for_target(bytes.fromhex(next(iter(images.values())).policy["target_sha256"]))
+  admitted = {h["txn_id"]: h for h in holders}
+  # T010 predates the waiter projection. Never accept a partial projection
+  # or discard a waiter from a current W1 snapshot.
+  with_waiters = any(image.r5 for image in images.values()) or any(
+    "waiters" in live for live in (*cap["admitted"], cap["closed"])
+  )
   for live in (*cap["admitted"], cap["closed"]):
     if (
-      any(live["target_sha256"] != image.policy["target_sha256"] for image in images.values())
-      or live["pair_capacity"] != scenario["instances"]
-      or live["used_pairs"] != sum(h["pairs"] for h in live["holders"])
-      or live["used_terminals"] != sum(h["terminal_records"] for h in live["holders"])
-      or live["used_pairs"] > live["pair_capacity"]
-      or live["used_terminals"] > live["terminal_capacity"]
+      uint(live, "tile_id")
+      or any(live["target_sha256"] != image.policy["target_sha256"] for image in images.values())
+      or (with_waiters and live.get("waiters") != [])
+      or uint(live, "pair_capacity") != budget.pair_capacity
+      or budget.pair_capacity != scenario["instances"]
+      or uint(live, "task_limit") != budget.task_limit
+      or uint(live, "terminal_capacity") != budget.terminal_capacity
+      or uint(live, "used_pairs") != sum(uint(h, "pairs") for h in live["holders"])
+      or uint(live, "used_terminals") != sum(uint(h, "terminal_records") for h in live["holders"])
+      or live["used_pairs"] > budget.pair_capacity
+      or live["used_terminals"] > budget.terminal_capacity
     ):
-      fail("unfunded or inconsistent W1 budget")
+      fail("unfunded or inconsistent W1 budget, terminal credit or residual waiter")
+  accepted = set()
+  for task, live in zip(tasks.values(), cap["admitted"], strict=True):
+    accepted.add(owner_key(task["owner"]))
+    funded = live["holders"]
+    if (
+      uint(live, "reserves") != len(funded)
+      or uint(live, "releases")
+      or len({h["txn_id"] for h in funded}) != len(funded)
+      or not accepted <= {owner_key(h["owner"]) for h in funded if h["state"] == "accepted"}
+      or any(
+        admitted.get(uint(h, "txn_id")) != h | {"state": "accepted"}
+        or (h["terminal_records"], uint(h, "am_payload_bytes")) != budget.charges(h["pairs"])
+        for h in funded
+      )
+    ):
+      fail("missing or misattributed W1 reservation or terminal credit")
 
   def accepted_ack(txn: int, kind: str) -> _Frame:
     ack = _one(
@@ -622,6 +667,7 @@ class _Program:
     self.retired: dict[tuple[int, int], int] = {}
     self.forms: dict[str, list[tuple[int, int]]] = defaultdict(list)
     self.flags = dict.fromkeys(tasks, 0)
+    self.mac_flags: dict[tuple[int, int], int] = {}
     self.tn: dict[tuple[int, int], int] = {}
     self.tss: dict[tuple[int, int], int] = {}
     registers = {ctx: [0] * 32 for ctx in tasks}
@@ -673,9 +719,17 @@ class _Program:
           self.tss[ctx, seq] = value
       if 0 < r["raw_debug_idx"] < 32:
         registers[ctx][r["raw_debug_idx"]] = r["scalar_data_low32"]
-      if r["flags_valid"]:
+      if uint(r, "flags_valid", 1):
         delta = uint(r, "fflags", 5)
         self.flags[ctx] = delta if r["replace_fflags"] else self.flags[ctx] | delta
+        if form == "vtfmm.alt.tvv":
+          self.mac_flags[ctx, seq] = delta
+        elif self.images[ctx].r5 and delta and form != "vfncvtbf16.f.f.w":
+          fail("unattributed R5 retirement flag delta")
+      if self.images[ctx].r5 and any(
+        uint(r, k, 1) for k in ("replace_fflags", "replace_vxsat", "vxsat", "commits_frm")
+      ):
+        fail("unexpected R5 retirement CSR side effect")
       if form is not None:
         self.forms[form].append((ctx, seq))
       if self.trigger is None and trigger != "stale_a2":
@@ -718,6 +772,8 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
   if len(frames["FAULT_REPORT"]) != expected_faults:
     fail("wrong number of accepted FAULT_REPORT messages")
   cancels = frames["CANCEL_TASK"]
+  if len(cancels) != len(reports):
+    fail("missing or additional owner cancellation")
   if len({f.fields["ctx_slot"] for f in cancels}) != len(cancels):
     fail("duplicate CANCEL_TASK")
   for f in cancels:
@@ -771,7 +827,16 @@ def _stimulus(c: TerminalCapture, frames: dict, program: _Program, reports: dict
     or frames["RESET_PHASE_REQ"][0].edge <= target["task_completion"]
   ):
     fail("missing or wrong retirement trigger, owner cancel or Group fail-stop")
-  return program.trigger["edge_ordinal"]
+  anchor = program.trigger["edge_ordinal"]
+  if any((b["edge"] <= anchor) != (b["cycle"] <= cancel["issued_cycle"]) for b in s["link"]):
+    fail("cancel issue cycle contradicts the retirement trigger")
+  if any(
+    not f.edge <= reports[slot]["abort"] <= reports[slot]["freeze"]
+    for f in cancels
+    for slot in (f.fields["ctx_slot"],)
+  ):
+    fail("cancellation did not follow owner-local Group fail-stop")
+  return anchor
 
 
 def _actions(
@@ -885,6 +950,9 @@ def _parent(
   image = c.images[ctx]
   operation = image.policy["operations"][op]
   step = operation["step"]
+  # cu_tile_issue zero-extends the v3 operation row into cu_parent_route.
+  # A v2 selector, including group zero, must have its own static field.
+  group = 0 if image.r5 else uint(operation, "operand_group", 1)
   word = program.word(ctx, seq)
   offset = program.offsets[ctx][seq]
   audit = [r for r in image.progress["matrix_parents"] if r["operation"] == op and r["pc"] == offset]
@@ -897,7 +965,8 @@ def _parent(
     or uint(e, "am_bank", 1) != binding.bank
     or uint(e, "class", 4) != _CLASS[step]
     or uint(e, "operation", 5) != op
-    or uint(e, "operand_group", 1) != operation["operand_group"]
+    or uint(e, "operand_group", 1) != group
+    or not operation["pc_begin"] <= offset < operation["pc_end"]
     or uint(e, "pc", 32) != image.base + offset
     or not uint(e, "armed", 1)
     or operation["chain"] != binding.chain
@@ -915,11 +984,13 @@ def _parent(
     fail("parent extent outside loaded audit")
   # The ELF names a logical mt; the bank-selected physical PE index is
   # validated separately in _compute. Two resident banks can both name mt0.
-  matrix = MatrixParent(binding, seq, offset, step, operation["mode"], audit[0]["mt"])
+  matrix = MatrixParent(
+    binding, seq, offset, step, operation["mode"], audit[0]["mt"], tn=tn if image.r5 else None
+  )
   parent = Parent(
     matrix,
     op,
-    operation["operand_group"],
+    group,
     tn,
     e["pc"],
     program.retired.get((ctx, seq), 0),
@@ -948,7 +1019,9 @@ def _mode(e: dict, edge: int, parent: Parent, program: _Program) -> None:
     mt, row = decode_tss(tss)
     if mt != matrix.mt or tss != program.tss.get((ctx, seq), tss):
       fail("VTMV drain row differs from accepted parent")
-    parent.matrix = MatrixParent(matrix.binding, seq, matrix.pc, matrix.step, matrix.mode, mt, row)
+    parent.matrix = MatrixParent(
+      matrix.binding, seq, matrix.pc, matrix.step, matrix.mode, mt, row, matrix.tn
+    )
   if uint(e, "accepted", 1):
     parent.checked = edge
 
@@ -1240,6 +1313,13 @@ def _physical(
     active = release = 0
     leased: dict[int, tuple[int, int]] = {}
     for ctx, report in reports.items():
+      if report["entry"] <= edge < report["freeze"]:
+        current = trace.state(ctx, edge)
+        if (
+          current["flags"] & (_ACCEPTED | _LIVE) != (_ACCEPTED | _LIVE)
+          or current["core_generation"] != report["owner"]["ctx_generation"]
+        ):
+          fail("lost live Task owner or generation before cancellation")
       phase = report["phase"]
       if phase["accepted"] < edge <= report["released"]:
         active |= 1 << ctx
@@ -1407,6 +1487,8 @@ def _physical(
       result = by_seq.get((ctx, reports[ctx]["owner"]["ctx_generation"], seq))
       if result is None or not tags[result].delivered or tags[result].delivered > program.retired[ctx, seq]:
         fail("retired matrix parent without its own delivered result")
+      if op == "vtfmm.alt.tvv" and tags[result].flags != program.mac_flags.get((ctx, seq), 0):
+        fail("retired VME flags differ from physical MAC parent")
   for ctx, report in reports.items():
     parents = [p for t, p in tags.items() if t & 1 == ctx]
     report["parents"] = len(parents)
@@ -1431,52 +1513,25 @@ def _full_pool_cancel(
   """Join the first wire cancellation to four *simultaneously* live AM leases."""
   target = uint(c.case["inject"], "ctx", 1)
   cancels = frames["CANCEL_TASK"]
-  stats = c.services["admission_stats"]
   if (
     (not c.asymmetric and c.case["case"] != f"Q4-{target}")
     or c.case["inject"]["trigger"] != "dual_mac"
     or c.identity["scenario"]["pins"] != [0, 1]
-    or len(cancels) != len(reports)
-    or uint(stats, "tickets_cancelled") != len(reports)
-    or uint(stats, "tickets_faulted")
-    or uint(stats, "tickets_compensated")
   ):
     fail("missing pinned dual cancellation or wrong W1 cancellation accounting")
   first, peer = cancels
   # Group cancels the peer in response to the targeted Task's failed
   # completion. Neither the second cancellation nor its timing is injected.
-  if peer.edge <= reports[target]["task_completion"] or any(
-    not f.edge <= reports[ctx]["abort"] <= trace.freeze[ctx]
-    for f in cancels
-    for ctx in (f.fields["ctx_slot"],)
-  ):
+  if peer.edge <= reports[target]["task_completion"]:
     fail("cancellation did not follow owner-local Group fail-stop")
-  issued = c.services["cancel"]["issued_cycle"]
-  if any((b["edge"] <= anchor) != (b["cycle"] <= issued) for b in c.services["link"]):
-    fail("cancel issue cycle contradicts the retirement trigger")
 
-  policy = c.images[target].policy
-  budget = CuCapacity.for_target(bytes.fromhex(policy["target_sha256"]))
   n = c.identity["scenario"]["instances"]
   capacity = c.services["capacity"]
   full = capacity["admitted"][-1]
-  demand = {
-    ctx: img.policy["task_pairs"] if c.asymmetric else budget.task_limit for ctx, img in c.images.items()
-  }
   if (
-    budget.pair_capacity != n
-    or full["used_pairs"] != n
-    or full["used_terminals"] != budget.terminal_capacity
-    or any(
-      live["terminal_capacity"] != budget.terminal_capacity or live["task_limit"] != budget.task_limit
-      for live in (*capacity["admitted"], capacity["closed"])
-    )
-    or any(
-      h["pairs"] != demand[h["owner"]["ctx_slot"]]
-      or (h["terminal_records"], h["am_payload_bytes"]) != budget.charges(h["pairs"])
-      for live in capacity["admitted"]
-      for h in live["holders"]
-    )
+    full["used_pairs"] != n
+    or full["used_terminals"] != full["terminal_capacity"]
+    or (not c.asymmetric and any(h["pairs"] != full["task_limit"] for h in full["holders"]))
   ):
     fail("incomplete full-pool W1 reservation or misattributed terminal credit")
   for edge, item in trace.bus["isolate"]:
@@ -1536,12 +1591,73 @@ def _full_pool_cancel(
   return {"target_ctx": target, "cancel_edge": first.edge, "peer_cancel_edge": peer.edge, "routes": routes}
 
 
+def _r5_cancel(c: TerminalCapture, ctx: int) -> None:
+  """Only the independently loaded full-width VRF program may use this private replay."""
+  image = c.images[ctx]
+  kernel, policy, proof = image.kernel, image.policy, image.progress
+  scenario, injection = c.identity["scenario"], c.case["inject"]
+  native = c.case["expect"]["native"]
+  if (
+    c.asymmetric
+    or c.case["case"] != f"R5-ctx{ctx}"
+    or injection["mode"] != f"ctx{ctx}"
+    or injection["trigger"] != "first_vtmv"
+    or "kind" in injection
+    or scenario["instances"] != 3
+    or scenario["slot"] != "A"
+    or uint(native, "terminals") != 1
+    or uint(native, "fault_reports")
+    or c.services["capacity"]["rolled_back"] != []
+    or c.services["delays"] != []
+    or uint(c.services, "withheld")
+    or kernel["kernel_id"] != "K-CU-DUAL-FULL"
+    or policy["task_pairs"] != 2
+    or [a["instances"] for a in policy["actions"] if a["kind"] == "phase"] != [2]
+    or [(a["logical_slot"], a["bank"]) for a in policy["actions"] if a["kind"] == "chain"]
+    != [(0, 0), (1, 0)]
+    or [(s["phase"], s["source"], s["family"], s["m"], s["n"], s["k"]) for s in policy["chains"]]
+    != [(0, "vrf", "reference", 16, 16, 32)] * 2
+    or any("operand_group" in op for op in policy["operations"])
+    or proof["version"] != R5_VERSION
+    or proof
+    != bind_progress(
+      proof,
+      policy=policy,
+      link=kernel["linked_slot"],
+      control=proof["control_plane"],
+      kernel_version=kernel["kernel_version"],
+      frame=kernel["frame_envelope"],
+    )
+  ):
+    fail("unapproved R5 cancellation, VRF chain profile or linked program")
+
+
 def _grade(c: TerminalCapture) -> dict:
   scenario = c.identity["scenario"]
   injection = c.case["inject"]
   trigger = injection["trigger"]
   fault = trigger == "stale_a2"
-  policy = c.images[injection["ctx"]].policy
+  target = uint(injection, "ctx", 1)
+  if (
+    target not in c.images
+    or injection["mode"] not in MODE_PINS
+    or canonical(scenario["pins"]) != canonical(MODE_PINS[injection["mode"]])
+    or c.images.keys() != set(scenario["pins"])
+  ):
+    fail("unapproved W6 owner or pin set")
+  image = c.images[target]
+  policy = image.policy
+  if image.r5:
+    _r5_cancel(c, target)
+  elif (
+    any(
+      img.policy["schema"] != OPERATION_SCHEMA
+      or any("operand_group" not in op for op in img.policy["operations"])
+      for img in c.images.values()
+    )
+    or (not c.asymmetric and c.case["case"] not in NATIVE_CASES)
+  ):
+    fail("unapproved W6 schedule or operation schema")
   stream = operand_stream(policy)
   stimulus = injection | ({"action": operand_moves(policy)[-1][0]} if fault else {})
   first = uint(c.window, "first_edge", 32)
@@ -1554,7 +1670,10 @@ def _grade(c: TerminalCapture) -> dict:
     name, terminals = c.case["case"], c.case["expect"]["native"]["terminals"]
     if (
       (n == 4) != name.startswith("Q4-")
-      or c.case["expect"]["native"]["late_drops"] != 0
+      or scenario["slot"] != image.kernel["linked_slot"]["slot"]
+      or c.identity["elf_sha256"][scenario["slot"]] != image.kernel["linked_slot"]["image_sha256"]
+      or len(bytes.fromhex(scenario["schedule_sha256"])) != 32
+      or uint(c.case["expect"]["native"], "late_drops")
       or scenario["w6"] != name
       or scenario["expect"] != c.case["expect"]
       or scenario["plan_sha256"] != injection["plan_sha256"]
@@ -1602,20 +1721,23 @@ def _grade(c: TerminalCapture) -> dict:
   anchor = _stimulus(c, frames, program, reports, facts)
   chains = _actions(c, trace, program, facts, tasks, reports)
   waits = program.forms["nexus.event.wait"]
-  _w6(
+  releases = _w6(
     trace,
     ((ctx, program.action(ctx, seq, "nexus.event.wait"), program.retired[ctx, seq]) for ctx, seq in waits),
     facts["actions"],
     stream,
     common,
   )
-  releases = {(r["ctx_slot"], r["logical_slot"]): (e, r["ok"]) for e, r in trace.bus["wait_release"]}
-  for ctx, seq in waits:
+  if len(waits) != len(trace.bus["wait"]):
+    fail("WAIT outside the retired cancellation prefix")
+  # A second incarnation in the same physical slot must not replace
+  # the release protecting the first WAIT's successor.
+  for (ctx, seq), (edge, ok) in zip(waits, releases, strict=True):
     successor = program.retired.get((ctx, seq + 1))
-    edge, ok = releases[ctx, program.action(ctx, seq, "nexus.event.wait")]
     if successor is not None and (not ok or successor <= edge):
       fail("retirement overtook a parked or canceled WAIT")
   _chain_fences(trace, chains, reports)
+  credits = terminal_credits(trace, facts["actions"], reports, n)
   if len(facts["phases"]) != len(frames["PHASE_SIGNAL"]):
     fail("unauthorized phase signal on partial run")
   for ctx, task in tasks.items():
@@ -1694,6 +1816,21 @@ def _grade(c: TerminalCapture) -> dict:
       _missing("retired VLE without its own response")
   counts = _physical(c, common, trace, program, reports, chains, facts)
   active = [ch for ch in chains.values() if ch.entry["accepted"] < anchor < ch.ended]
+  if image.r5:
+    cancel = frames["CANCEL_TASK"][0].edge
+    if (
+      len(facts["phases"]) != 1
+      or len(active) != 2
+      or any(
+        not ch.macs
+        or max(ch.macs) >= anchor
+        or ch.ended < trace.freeze[target]
+        or ch.entry["terminal_state"] != "error"
+        or not c.rows[(cancel - first) * n + ch.binding.instance]["bank_live"] & (1 << ch.binding.bank)
+        for ch in active
+      )
+    ):
+      fail("R5 first VTMV cancellation missed live VRF work or failed chain storage")
   if (
     any(not r["valid_lanes"] for r in reports.values())
     or (trigger == "first_vtmv"
@@ -1712,6 +1849,7 @@ def _grade(c: TerminalCapture) -> dict:
     "trigger": trigger,
     "trigger_edge": anchor,
     "tasks": reports,
+    "terminal_credits": credits,
     "counts": {
       **facts["counts"],
       **counts,
