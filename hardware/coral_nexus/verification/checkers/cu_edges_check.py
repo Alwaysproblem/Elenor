@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
@@ -45,7 +46,7 @@ def _line(stream: BinaryIO, limit: int) -> tuple[dict[str, Any], int]:
   return obj, len(raw) - 1
 
 
-def read_framed_rows(
+def iter_framed_rows(
   path: Path,
   *,
   request: dict[str, Any],
@@ -54,8 +55,8 @@ def read_framed_rows(
   first_edge: int,
   last_edge: int,
   instances: int,
-) -> list[dict[str, Any]]:
-  """Return the complete raw rows or raise CaptureError; never award a functional/performance PASS."""
+) -> Iterator[dict[str, Any]]:
+  """Stream a bounded capture. Consume through EOF before using any observation as evidence."""
   if (
     not isinstance(run, str)
     or not run
@@ -89,7 +90,6 @@ def read_framed_rows(
     "run_identity_digest": identity_digest,
     "capture_request_digest": bounds["request_sha256"],
   }
-  rows: list[dict[str, Any]] = []
   remaining = bounds["max_total_bytes"]
   # Header and trailer are metadata, not data rows charged against the T002 payload budget.
   control_limit = 4096
@@ -121,7 +121,7 @@ def read_framed_rows(
           if "phase_generation" not in row or "owner" not in row:
             _invalid("missing common attribution fields")
           seen |= 1 << instance
-          rows.append(row)
+          yield row
           remaining -= size
       trailer, _ = _line(stream, control_limit)
       if (
@@ -134,7 +134,30 @@ def read_framed_rows(
         _invalid("incomplete, overflowing or inconsistent trailer or data after trailer")
   except OSError as exc:
     raise CaptureError("INCOMPLETE", f"cannot read capture: {exc}") from exc
-  return rows
+
+
+def read_framed_rows(
+  path: Path,
+  *,
+  request: dict[str, Any],
+  run: str,
+  identity_digest: str,
+  first_edge: int,
+  last_edge: int,
+  instances: int,
+) -> list[dict[str, Any]]:
+  """Materialize validated rows for multi-pass structural graders."""
+  return list(
+    iter_framed_rows(
+      path,
+      request=request,
+      run=run,
+      identity_digest=identity_digest,
+      first_edge=first_edge,
+      last_edge=last_edge,
+      instances=instances,
+    )
+  )
 
 
 _ENTRY_WIDTHS = {
@@ -350,10 +373,9 @@ def _sha(path: Path) -> str:
     return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[dict], dict]:
-  """Authenticate both runs, including their independently observed P1 endpoints, after destroy."""
+def read_pair_window(normal: Path, passive: Path) -> dict:
+  """Authenticate the shared observation envelope, including paths without a CU edge provider."""
   try:
-    digest = _sha(passive / "manifest.json")
     manifests, windows = [], []
     for path, mode in ((normal, "normal"), (passive, "passive")):
       manifest = json.loads((path / "manifest.json").read_bytes(), object_pairs_hook=_unique)
@@ -377,9 +399,20 @@ def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[
       passive / "retirements.jsonl"
     ):
       fail("passive observation changed the execution window, outputs, flags or retirements")
+    return windows[1]
+  except CaptureError:
+    raise
+  except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+    raise CaptureError("INCOMPLETE", f"missing or invalid paired evidence: {exc}") from exc
+
+
+def iter_pair_rows(passive: Path, window: dict, *, instances: int) -> Iterator[dict]:
+  """Validate every CU edge against the previously authenticated paired window."""
+  try:
+    digest = _sha(passive / "manifest.json")
     request = json.loads((passive / "request.json").read_bytes(), object_pairs_hook=_unique)
     status = window["status"]["0"]
-    rows = read_framed_rows(
+    yield from iter_framed_rows(
       passive / "edges.jsonl",
       request=request,
       run=digest,
@@ -392,4 +425,9 @@ def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[
     raise
   except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
     raise CaptureError("INCOMPLETE", f"missing or invalid paired evidence: {exc}") from exc
-  return rows, window
+
+
+def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[dict], dict]:
+  """Return only a complete capture, after verifying every frame and its trailer."""
+  window = read_pair_window(normal, passive)
+  return list(iter_pair_rows(passive, window, instances=instances)), window

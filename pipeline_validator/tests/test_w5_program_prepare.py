@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
 
-from pipeline_validator.cosim.program_prepare import prepare_programs
+from pipeline_validator.cosim import abi as cn_abi
+from pipeline_validator.cosim.program_prepare import (
+  compose_exec_releases,
+  load_program_release,
+  prepare_program_release,
+  prepare_programs,
+  rvv_companion_setup,
+)
 from pipeline_validator.cosim.program_service import ProgramImage, ProgramService, ProgramServiceError
+from pipeline_validator.cosim.rtl_backend import RtlTileBackend
+from pipeline_validator.cosim.run import trusted_vme_setup_for
 from pipeline_validator.cosim.tile_port import BoundaryMessage
 from pipeline_validator.memory.byte_store import ByteStore
 from pipeline_validator.memory.hbm_region import HBMRegion
@@ -97,26 +107,32 @@ def test_invalidation_retains_slot_until_real_ack_and_rejects_late_generation() 
   assert svc.handle_read_req(frame("PROGRAM_READ_REQ", a, epoch=1))[1] == a.text
 
 
-def test_bad_second_package_cannot_partially_upload_to_live_group(tmp_path: Path) -> None:
-  h = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
-  config = h / "configs/cs1_c2.yaml"
-  root = tmp_path / "package"
+H = Path(__file__).resolve().parents[2] / "hardware/coral_nexus"
+CONFIG = H / "configs/cs1_c2.yaml"
+
+
+def _build_package(root: Path, binding: str) -> None:
   subprocess.run(
     [
       "bash",
-      str(h / "scripts/cn.sh"),
+      str(H / "scripts/cn.sh"),
       "package",
       "--binding",
-      str(h / "kernels/bindings/scalar_ctl_v1.yaml"),
+      str(H / "kernels/bindings" / binding),
       "--config",
-      str(config),
+      str(CONFIG),
       "--out",
       str(root),
     ],
     check=True,
     timeout=300,
   )
-  original = (h / "verification/scenarios/t58_cold_warm.yaml").read_text()
+
+
+def test_bad_second_package_cannot_partially_upload_to_live_group(tmp_path: Path) -> None:
+  root = tmp_path / "package"
+  _build_package(root, "scalar_ctl_v1.yaml")
+  original = (H / "verification/scenarios/t58_cold_warm.yaml").read_text()
   hbm = HBMRegion(byte_store=ByteStore())
   for edit, error, message in (
     ({"package_hash": "0" * 64}, PackageError, "SCENARIO_HASH_MISMATCH"),
@@ -127,5 +143,50 @@ def test_bad_second_package_cannot_partially_upload_to_live_group(tmp_path: Path
     path = tmp_path / "bad.yaml"
     path.write_text(yaml.safe_dump(scenario))
     with pytest.raises(error, match=message):
-      prepare_programs(path, root, config_path=config, hbm=hbm)
+      prepare_programs(path, root, config_path=CONFIG, hbm=hbm)
     assert hbm.bound_ranges() == ()
+
+
+def test_native_mixed_release_authenticates_both_slots_and_companion_elf(tmp_path: Path) -> None:
+  mm_root, rvv_root = tmp_path / "matmul", tmp_path / "relu"
+  _build_package(mm_root, "matmul_kblock.yaml")
+  _build_package(rvv_root, "rvv_relu_256.yaml")
+  mm = load_program_release(mm_root / "release.yaml", mm_root, config_path=CONFIG)
+  rvv = load_program_release(rvv_root / "release.yaml", rvv_root, config_path=CONFIG)
+  sources = {"A": mm, "B": rvv}
+  mixed = compose_exec_releases(sources, {})
+  vme = trusted_vme_setup_for(mm.packages["A"])
+  loaded = rvv.packages["B"]
+  elf = (rvv_root / "B/image.elf").read_bytes()
+  companion = rvv_companion_setup(vme, (loaded, elf))
+  prepared = prepare_program_release(mixed)
+  assert prepared.images["A"].asm_ranges == vme.asm_ranges
+  assert prepared.images["A"].vme_policy_words == vme.vme_policy_words
+  assert not prepared.images["B"].asm_ranges and not prepared.images["B"].vme_policy_words
+  assert (companion.program_id, companion.slot_address) == (2, cn_abi.CN_SETUP_SLOT_BYTES)
+  assert companion.package_hash == bytes.fromhex(loaded.package_hash)
+  assert prepared.hbm.byte_store is not None
+  for slot, setup in (("A", vme), ("B", companion)):
+    base = sources[slot].scenario["slots"][slot]["hbm_iova"]
+    body = prepared.hbm.byte_store.read_hbm(base, setup.text_bytes)
+    assert hashlib.sha256(body).digest() == setup.text_sha256
+
+  bad_text = bytes([loaded.text[0] ^ 1]) + loaded.text[1:]
+  for candidate, reason in (
+    ((mm.packages["B"], (mm_root / "B/image.elf").read_bytes()), "NATIVE_RELEASE_CLASS"),
+    ((rvv.packages["A"], (rvv_root / "A/image.elf").read_bytes()), "distinct fixed CS1 slots"),
+    ((loaded, (rvv_root / "A/image.elf").read_bytes()), "IMAGE_BYTES_MISMATCH"),
+    ((replace(loaded, text=bad_text), elf), "text differs"),
+    ((replace(loaded, package_hash="0" * 64), elf), "NATIVE_RELEASE_IDENTITY"),
+  ):
+    with pytest.raises(cn_abi.CnAbiError, match=reason):
+      RtlTileBackend(0, is_unit_stub=False, vme_setups=(vme,), rvv_companions=(candidate,))
+
+  with pytest.raises(PackageError, match="NATIVE_RELEASE_CLASS"):
+    compose_exec_releases({"A": mm, "B": mm}, {})
+  rvv.scenario["slots"]["B"]["hbm_iova"] = mm.scenario["slots"]["A"]["hbm_iova"]
+  with pytest.raises(PackageError, match="overlapping"):
+    compose_exec_releases(sources, {})
+  rvv.scenario["release"]["freeze_sha256"] = mm.scenario["release"]["freeze_sha256"]
+  with pytest.raises(PackageError, match="mismatched linked source"):
+    compose_exec_releases(sources, {})

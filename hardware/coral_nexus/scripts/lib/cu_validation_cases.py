@@ -1,4 +1,4 @@
-"""Batch entry (prepare / run / grade) for Coral Nexus CU validation (T013)."""
+"""Coral Nexus v1 batch entry and independent W7 workload diagnostics."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_PREREG = Path("hardware/coral_nexus/verification/matrix/cu_prereg.yaml")
 DEFAULT_FUNCTIONAL = Path("hardware/coral_nexus/verification/matrix/cu_functional.yaml")
 CN_SCRIPT = Path("hardware/coral_nexus/scripts/cn.sh")
+WORKLOAD_SUITES = ("dense_steady", "short_tail", "fused", "dual_contention", "rvv_steady")
 CONFIGS_DIR = Path("hardware/coral_nexus/configs")
 REQUIREMENTS_DOC = Path("design/coral_nexus_tile/Coral_Nexus_Tile_Compute_Utilization_Requirements.md")
 LEGACY_PERF_CONTRACT = Path("hardware/coral_nexus/verification/contracts/perf_gates_contract_v1.yaml")
@@ -1118,12 +1119,36 @@ def _build_parser() -> argparse.ArgumentParser:
   p_grade.add_argument("--out", type=Path, required=True, help="Fresh grade output directory")
   p_grade.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root override")
 
+  p_work = sub.add_parser(
+    "workloads", help="Capture or regrade the original-hardware W7 v2 diagnostic (not E3)"
+  )
+  p_work.add_argument(
+    "--builds", type=Path, required=True, help="One verified build directory per provider"
+  )
+  p_work.add_argument("--packages", type=Path, required=True, help="Two-slot releases grouped by target")
+  p_work.add_argument("--suite", choices=(*WORKLOAD_SUITES, "all"), default="all")
+  p_work.add_argument("--temperature", choices=("cold", "warm"), default="cold")
+  provenance = p_work.add_mutually_exclusive_group(required=True)
+  provenance.add_argument(
+    "--describe", action="store_true", help="Load and derive input pins; no DUT execution"
+  )
+  provenance.add_argument("--inputs-sha256", help="Externally verified build and release inventory digest")
+  p_work.add_argument(
+    "--out", type=Path, help="Fresh directory for collection or an existing capture for replay"
+  )
+  p_work.add_argument("--replay", action="store_true", help="Read-only regrade; never load the DUT")
   return parser
 
 
 def main(argv: list[str] | None = None) -> int:
   args = _build_parser().parse_args(argv)
   try:
+    if args.command == "workloads":
+      if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+      from hardware.coral_nexus.verification.checkers.test_cu_workloads import workloads_main
+
+      return workloads_main(args)
     if args.command == "prepare":
       prepare(
         args.matrix,

@@ -56,6 +56,8 @@ from .tile_port import (
 )
 
 if TYPE_CHECKING:
+  from pipeline_validator.package import LoadedPackage
+
   from .cu_exec_projection import CuExecProjection
   from .program_service import TrustedVmeProgramSetup
 
@@ -299,6 +301,7 @@ class RtlTileBackend:
     channel_capacities: Mapping[str, int] | None = None,
     setups: Sequence[cn_abi.TrustedProgramSetup] = (),
     vme_setups: Sequence[TrustedVmeProgramSetup] = (),
+    rvv_companions: Sequence[tuple[LoadedPackage, bytes]] = (),
     exec_projections: Sequence[CuExecProjection] = (),
     exec_target: dict[str, Any] | None = None,
     exec_receipt_sha256: str | None = None,
@@ -319,7 +322,7 @@ class RtlTileBackend:
     self._exec_receipt_sha256 = exec_receipt_sha256
     self._exec_bound = False
     if self._exec_projections:
-      if is_unit_stub or setups or vme_setups or tile_id != 0:
+      if is_unit_stub or setups or vme_setups or rvv_companions or tile_id != 0:
         raise cn_abi.CnAbiError("EXEC_SETUP_CONFLICT", "a dedicated oneTile session is required")
       version = self._exec_projections[0].table_version
       if any(p.table_version != version for p in self._exec_projections):
@@ -334,6 +337,21 @@ class RtlTileBackend:
         "VME_SETUP_CONFLICT",
         "pass either vme_setups (which derives the v2 setups) or legacy setups, not both",
       )
+    self._mixed_native = bool(rvv_companions)
+    if self._mixed_native:
+      from pipeline_validator.cosim import program_service
+      from pipeline_validator.package import decode_policy_words
+
+      if is_unit_stub or tile_id != 0 or len(self._vme_setups) != 1 or len(rvv_companions) != 1:
+        raise cn_abi.CnAbiError(
+          "VME_SETUP_CONFLICT", "mixed oneTile requires one native VME and one verified RVV companion"
+        )
+      vme = self._vme_setups[0]
+      if not isinstance(vme, program_service.TrustedVmeProgramSetup) or not vme.asm_ranges:
+        raise cn_abi.CnAbiError("VME_SETUP_INVALID", "mixed launch requires a native VME carrier")
+      policy = decode_policy_words(vme.vme_policy_words)
+      if not policy["is_vme"] or not policy["committed"]:
+        raise cn_abi.CnAbiError("VME_SETUP_INVALID", "mixed launch requires a native VME policy and ranges")
     if self._vme_setups:
       # The DUT task snapshot carries program_id/version/epoch/slot_address but not the
       # package hash. Two carriers that differ only by hash would both be legal v2 setups
@@ -354,6 +372,14 @@ class RtlTileBackend:
           derived.append(setup.to_c039_setup())
         except (TypeError, ValueError) as exc:
           raise cn_abi.CnAbiError("VME_SETUP_INVALID", str(exc)) from exc
+      if self._mixed_native:
+        from pipeline_validator.cosim.program_prepare import rvv_companion_setup
+        from pipeline_validator.package import PackageError
+
+        try:
+          derived.append(rvv_companion_setup(self._vme_setups[0], rvv_companions[0]))
+        except (PackageError, TypeError, ValueError) as exc:
+          raise cn_abi.CnAbiError("RVV_COMPANION_INVALID", str(exc)) from exc
       self._setups = tuple(derived)
     else:
       self._setups = tuple(setups)
@@ -486,6 +512,17 @@ class RtlTileBackend:
     if msg.install_handle is not None:
       raise ValueError("install_handle is typed metadata of inbound PROGRAM_INSTALL_ACK frames only")
     validate_blob_message(msg, self._program_blob_max)
+    if self._mixed_native and msg.message_type in ("TASK_BIND", "PROGRAM_INSTALL", "PROGRAM_READY"):
+      fields = msg.fields
+      if not any(
+        fields.get("program_id") == s.program_id
+        and fields.get("version") == s.version
+        and fields.get("package_hash") == s.package_hash
+        and fields.get("program_epoch") == s.program_epoch
+        and (msg.message_type != "PROGRAM_INSTALL" or fields.get("slot") == s.slot_address)
+        for s in self._setups
+      ):
+        raise cn_abi.CnAbiError("VME_SETUP_MISMATCH", f"unverified {msg.message_type} program identity")
     link = (msg.channel, "G2T")
     seq = self._tx_seq.get(link, 0)
     stamped = BoundaryMessage(
@@ -559,6 +596,13 @@ class RtlTileBackend:
       except (TypeError, ValueError) as exc:
         raise cn_abi.CnAbiError("VME_RANGE_INVALID", str(exc)) from exc
     self.abi.vme_attach(carriers)
+    if self._mixed_native:
+      status = self.abi.vme_status()
+      if (status.setup_total, status.setup_attached) != (len(self._setups), len(carriers)):
+        raise cn_abi.CnAbiError("VME_SETUP_MISMATCH", "mixed v2 setup / VME carrier count mismatch")
+      self._mixed_tasks: dict[int, dict[str, Any]] = {}
+    # Only attached VME tasks strobe task_flags_valid_o. Never give a companion
+    # the authority to publish a twin-ledger snapshot, even in a mixed session.
     self._result_hashes = {
       (s.program_id, s.version, s.program_epoch, s.slot_address): s.package_hash for s in self._vme_setups
     }
@@ -674,6 +718,17 @@ class RtlTileBackend:
             f"no attached setup for ids=({result.program_id},{result.program_version},"
             f"{result.program_epoch},{result.slot_address:#x})",
           )
+        if self._mixed_native:
+          final = self._mixed_tasks.pop(result.ctx_slot, None)
+          if (
+            final is None
+            or rec.slot_id != result.ctx_slot
+            or result.edge_ordinal != self._last_posedge
+            or final["ctx_generation"] != result.ctx_generation
+            or result.task_key is None
+            or not result.task_key.to_wire_fields().items() <= final.items()
+          ):
+            raise cn_abi.CnAbiError("VME_RESULT_IDENTITY_MISMATCH", "no matching VME Task final")
         self._vme_results.append(replace(result, package_hash=digest))
         continue
       ch, d, ch_idx, dir_idx = self._ch_by_slot[rec.slot_id]
@@ -712,6 +767,23 @@ class RtlTileBackend:
     first_beat = inflight.beat_index == 0
     inflight.beat_index += 1
     if first_beat:
+      if self._mixed_native and inflight.message.message_type in ("TASK_BIND", "TASK_COMMIT_FINAL"):
+        # BIND carries program identity, FINAL carries TaskKey. Join only the
+        # actual accepted headers on context, generation and transaction.
+        fields = wire.unpack(expected).values
+        slot = fields["ctx_slot"]
+        if inflight.message.message_type == "TASK_BIND":
+          self._mixed_tasks[slot] = fields
+        else:
+          bind = self._mixed_tasks.pop(slot, None)
+          if (
+            bind is None
+            or "program_id" not in bind
+            or any(bind[k] != fields[k] for k in ("txn_id", "ctx_generation"))
+          ):
+            raise cn_abi.CnAbiError("VME_SETUP_MISMATCH", "FINAL without matching mixed TASK_BIND")
+          if bind["program_id"] == self._vme_setups[0].program_id:
+            self._mixed_tasks[slot] = fields
       # First header P1 acceptance moves the logical message in-flight -> occupancy.
       inflight.header_accepted = True
       self.credits.pool(ch, "G2T").accept_into_receiver()

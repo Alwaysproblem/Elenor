@@ -210,6 +210,24 @@ def test_backend_has_independent_vme_parameter_and_conflict_fails_closed():
   assert ei.value.code == "VME_SETUP_CONFLICT"
 
 
+def test_rvv_companions_cannot_bypass_native_setup_authority():
+  vme = _trusted_vme()
+  raw = vme.to_c039_setup()
+  non_vme = _trusted_vme(vme_policy_words=(0x01 << 56, POL_COMMIT))
+  for kwargs, code in (
+    ({}, "VME_SETUP_CONFLICT"),
+    ({"setups": (raw,), "vme_setups": (vme,)}, "VME_SETUP_CONFLICT"),
+    ({"vme_setups": (vme, vme)}, "VME_SETUP_CONFLICT"),
+    ({"vme_setups": (non_vme,)}, "VME_SETUP_INVALID"),
+    ({"vme_setups": (_trusted_vme(asm_ranges=()),)}, "VME_SETUP_INVALID"),
+    ({"vme_setups": (_trusted_vme(vme_policy_words=(POL_HEADER,)),)}, "VME_SETUP_INVALID"),
+    ({"vme_setups": (vme,)}, "RVV_COMPANION_INVALID"),
+  ):
+    with pytest.raises(cn_abi.CnAbiError) as caught:
+      RtlTileBackend(0, is_unit_stub=False, rvv_companions=(raw,), **kwargs)
+    assert caught.value.code == code
+
+
 def test_v2_only_stub_library_reports_missing_capability():
   if not cn_abi.DEFAULT_STUB.is_file():
     pytest.skip("stub library not built")
@@ -226,15 +244,7 @@ def test_v2_only_stub_library_reports_missing_capability():
 
 def test_program_service_projects_registered_image_ranges_only():
   text = b"\x00\x00\x00\x00" * 16
-  image = ProgramImage(
-    7,
-    3,
-    b"\x11" * 32,
-    0,
-    text,
-    vme_policy_words=POLICY,
-    asm_ranges=((0, 16), (32, 48)),
-  )
+  image = ProgramImage(7, 3, b"\x11" * 32, 0, text, vme_policy_words=POLICY, asm_ranges=((0, 16), (32, 48)))
   legacy_image = ProgramImage(8, 3, b"\x12" * 32, 0, text, vme_policy_words=POLICY)
   service = ProgramService()
   service.register_image(image)

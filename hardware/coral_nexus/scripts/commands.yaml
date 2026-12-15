@@ -137,6 +137,7 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
           - hardware/coral_nexus/verification/contracts/test_cu_validation_cases.py
+          - hardware/coral_nexus/verification/checkers/test_cu_workloads.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py

@@ -124,7 +124,8 @@ def open_capture(abi: CnAbi, path: Path, request: dict[str, Any]) -> None:
     raise CaptureError("INCOMPLETE", f"capture request refused before P0: rc={rc}")
 
 
-def start_passive(abi: CnAbi, out: Path, normal: Path, inputs: dict, limits: dict[str, int]) -> None:
+def commit_passive(out: Path, normal: Path, inputs: dict) -> str:
+  """Bind a fresh observation to the reference admissions before the first DUT edge."""
   baseline = json.loads((normal / "manifest.json").read_bytes())
   if baseline.pop("mode") != "normal":
     raise CaptureError("input_error", "the reference is not a normal run")
@@ -132,9 +133,13 @@ def start_passive(abi: CnAbi, out: Path, normal: Path, inputs: dict, limits: dic
   del baseline["nonce"]
   if inputs != baseline:
     raise CaptureError("input_error", "reference build, scenario or inputs differ")
+  return _manifest(out, "passive", inputs, admissions)
+
+
+def start_passive(abi: CnAbi, out: Path, normal: Path, inputs: dict, limits: dict[str, int]) -> None:
   if set(limits) != set(REQUIRED_REQUEST_FIELDS[1:]):
     raise CaptureError("input_error", "expected exactly the four capture bounds")
-  run = _manifest(out, "passive", inputs, admissions)
+  run = commit_passive(out, normal, inputs)
   request = {"run": run, **limits}
   (out / "request.json").write_text(json.dumps(request, sort_keys=True) + "\n")
   open_capture(abi, out / "edges.jsonl", request)

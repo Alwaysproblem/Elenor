@@ -12,21 +12,32 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from pipeline_validator.package import (
+  LoadedPackage,
+  PackageError,
+  compile_vme_policy,
+  kernel_registration,
+  load_file,
+  package_hash,
+  parse_strict,
+  verify,
+  verify_image,
+)
+
 from ..config import HardwareConfig, SimConfig
 from ..execution_ir import GlobalBinding
 from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
-from ..package import LoadedPackage, PackageError, load_file, package_hash, parse_strict
 from ..package.binding_ir import canonical, layouts_coexist, slot_program_id_map
 from ..package.cu_frame import bind_progress
 from ..package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
 from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
-from .abi import TrustedProgramSetup
+from .abi import CN_SETUP_SLOT_BYTES, TrustedProgramSetup
 from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit, R5Commit
 from .cu_exec_projection import project_exec, project_r5_table
-from .program_service import ProgramImage, ProgramService
+from .program_service import ProgramImage, ProgramService, TrustedVmeProgramSetup
 
 if TYPE_CHECKING:
   from .rtl_backend import RtlTileBackend
@@ -138,6 +149,69 @@ def load_program_release(scenario_path: Path, package_root: Path, *, config_path
   return ProgramRelease(scenario, packages, bindings, ResidencyStorage.from_slot_freeze(freeze))
 
 
+def _native_package(loaded: LoadedPackage, *, vme: bool) -> dict[str, Any]:
+  """Check the selected CS1 image against its original seal, not a composed slot index."""
+  if not isinstance(loaded, LoadedPackage):
+    raise PackageError("NATIVE_RELEASE_IDENTITY", "$.slots", "expected a Loader-verified program")
+  package = loaded.to_dict()
+  verify(package)
+  (kernel,) = package["binding_manifest"]["kernels"]
+  (entry,) = loaded.view["binding_manifest"]["kernels"]
+  registration = kernel_registration(kernel.get("kernel_id", "")) or {}
+  kind = "vme" if vme else "rvv"
+  pin = "slot_pin" if vme else "linked_slot"
+  if (
+    registration.get("class") != kind
+    or registration.get("launch_rule") != f"{kind}_frame"
+    or loaded.vme_policy.is_vme is not vme
+    or loaded.vme_policy != compile_vme_policy(package)
+  ):
+    raise PackageError("NATIVE_RELEASE_CLASS", "$.binding_manifest", f"expected {kind}_frame")
+  if (
+    package["package_hash"] != loaded.package_hash
+    or loaded.view["image"]["bytes_sha256"] != package["image"]["bytes_sha256"]
+    or loaded.view["target_fingerprint"] != package["target_fingerprint"]
+    or loaded.view["package_hash"] != loaded.package_hash
+    or package["target_fingerprint"]["context_count"] != 2
+    or any(entry.get(k) != kernel[k] for k in ("kernel_id", "kernel_version", "mode_table", pin))
+    or (not vme and any(k in entry for k in ("slot_pin", "native_entry", "policy_pin", "entry_class")))
+    or loaded.view["image"]["entry"] != package["image"]["entry"]
+    or loaded.view["image"]["link_layout"] != package["image"]["link_layout"]
+    or not isinstance(loaded.text, bytes)
+    or len(loaded.text) != package["image"]["text_bytes"]
+  ):
+    raise PackageError("NATIVE_RELEASE_IDENTITY", "$.slots", "changed CS1 C2 image or linked identity")
+  return package
+
+
+def rvv_companion_setup(
+  vme: TrustedVmeProgramSetup, companion: tuple[LoadedPackage, bytes]
+) -> TrustedProgramSetup:
+  """Count an independently sealed RVV image in v2 without granting it a native carrier."""
+  from pipeline_validator.cosim.run import scalar_launch_setup_for
+
+  if not isinstance(companion, tuple) or len(companion) != 2 or not isinstance(companion[1], bytes):
+    raise PackageError("RVV_COMPANION_INVALID", "$.image", "expected (LoadedPackage, original ELF bytes)")
+  loaded, elf = companion
+  package = _native_package(loaded, vme=False)
+  if verify_image(package, elf) != loaded.text:
+    raise PackageError("RVV_COMPANION_INVALID", "$.image", "text differs from verified ELF")
+  slot = package["binding_manifest"]["kernels"][0]["linked_slot"]["slot"]
+  other = "B" if slot == "A" else "A"
+  setup = scalar_launch_setup_for(loaded)
+  ids = slot_program_id_map()
+  if (
+    vme.program_id != ids[other]
+    or vme.slot_address != ("A", "B").index(other) * CN_SETUP_SLOT_BYTES
+    or setup.program_id != ids[slot]
+    or setup.slot_address != ("A", "B").index(slot) * CN_SETUP_SLOT_BYTES
+    or vme.package_hash == setup.package_hash
+    or vme.program_epoch != setup.program_epoch
+  ):
+    raise PackageError("RVV_COMPANION_INVALID", "$.slots", "expected distinct fixed CS1 slots at epoch 0")
+  return setup
+
+
 def compose_exec_releases(
   sources: dict[str, ProgramRelease], bindings: dict[str, GlobalBinding]
 ) -> ProgramRelease:
@@ -149,24 +223,38 @@ def compose_exec_releases(
   if set(sources) != {"A", "B"} or sources["A"].storage != sources["B"].storage:
     raise PackageError("CU_RELEASE_IDENTITY", "$.slot_geometry", "incompatible program storage")
   storage = sources["A"].storage
+  a, b = (sources[s].packages[s] for s in ("A", "B"))
+  mixed = any("slot_pin" in p.view["binding_manifest"]["kernels"][0] for p in (a, b))
+  if mixed and (
+    a.vme_policy.is_vme == b.vme_policy.is_vme
+    or a.view["target_fingerprint"] != b.view["target_fingerprint"]
+  ):
+    raise PackageError("NATIVE_RELEASE_CLASS", "$.slots", "expected a VME and an RVV on the same target")
   slots = {}
   packages = {}
   ranges = [(b.base_iova, b.base_iova + b.size_bytes) for b in bindings.values()]
   for slot, source in sources.items():
     image = source.packages[slot]
-    pin = image.view["binding_manifest"]["kernels"][0]["linked_slot"]
+    if mixed:
+      package = _native_package(image, vme=image.vme_policy.is_vme)
+      (kernel,) = package["binding_manifest"]["kernels"]
+      pin = kernel["slot_pin" if image.vme_policy.is_vme else "linked_slot"]
+    else:
+      pin = image.view["binding_manifest"]["kernels"][0]["linked_slot"]
+    release = source.scenario.get("release", {})
     spec = source.scenario["slots"][slot]
     base = spec["hbm_iova"]
     if (
       pin["slot"] != slot
-      or pin["freeze_sha256"] != source.scenario["release"]["freeze_sha256"]
+      or pin["freeze_sha256"] != release.get("freeze_sha256")
+      or release.get("image_sha256", {}).get(slot) != image.view["image"]["bytes_sha256"]
       or image.package_hash != spec["package_hash"]
       or type(base) is not int
       or base < 0
     ):
       raise PackageError("CU_RELEASE_IDENTITY", f"$.slots.{slot}", "mismatched linked source")
     ranges.append((base, base + len(image.text)))
-    slots[slot] = spec
+    slots[slot] = dict(spec)
     packages[slot] = image
   ranges.sort()
   layouts_coexist(packages["A"].view, packages["B"].view)
@@ -340,6 +428,7 @@ def _upload(
   for binding in missing:
     hbm.bind_external(binding)
   images = {}
+  native = any(p.vme_policy.is_vme for p in packages.values())
   for slot, loaded in packages.items():
     (kernel,) = loaded.view["binding_manifest"]["kernels"]
     pin = kernel["linked_slot"] if "linked_slot" in kernel else kernel["slot_pin"]
@@ -349,7 +438,7 @@ def _upload(
       bytes.fromhex(loaded.package_hash),
       epochs.get(pin["program_id"], 0),
       loaded.text,
-      loaded.vme_policy.to_setup_words(),
+      () if native and not loaded.vme_policy.is_vme else loaded.vme_policy.to_setup_words(),
       asm_ranges=tuple(tuple(r) for r in kernel.get("native_entry", {}).get("asm_ranges", ())),
     )
     service.register_image(image, hbm_iova=scenario["slots"][slot]["hbm_iova"])

@@ -244,7 +244,7 @@ def _bind_service_uops_to_retirements(
   uop_rows: list[dict[str, Any]],
   retire_raw: list[tuple[int, dict[str, int]]],
   *,
-  admitted: Mapping[int, tuple[int, int]],
+  admitted: set[tuple[int, int]],
   first_edge: int,
   last_edge: int,
 ) -> dict[str, Any]:
@@ -378,10 +378,10 @@ def _bind_service_uops_to_retirements(
       retired_falu[ikey] = (edge, form)
 
   uops_by_inst: dict[tuple[int, int, int], list[dict[str, Any]]] = {k: [] for k in retired_falu}
-  eff_elems_by_ctx: dict[int, int] = dict.fromkeys(admitted, 0)
+  eff_elems_by_ctx: dict[int, int] = {ctx: 0 for ctx, _ in admitted}
   for uop in paired_uops:
     ctx = uop["ctx_slot"]
-    if ctx not in admitted or uop["ctx_generation"] != admitted[ctx][1]:
+    if (ctx, uop["ctx_generation"]) not in admitted:
       fail(f"FALU uop from unadmitted owner (ctx={ctx}, gen={uop['ctx_generation']})")
     ikey = (ctx, uop["ctx_generation"], uop["op_seq"])
     if ikey not in retired_falu:
@@ -561,7 +561,7 @@ def grade_pure_rvv(
     svc_attr,
     uop_rows,
     retire_rows,
-    admitted=admitted,
+    admitted=set(admitted.values()),
     first_edge=first_edge,
     last_edge=last_edge,
   )
@@ -941,7 +941,7 @@ def grade_fused_rvv(
     svc_attr,
     uop_rows,
     retire_raw,
-    admitted=admitted_fused,
+    admitted=set(admitted_fused.values()),
     first_edge=first,
     last_edge=last,
   )
