@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 from collections import Counter
 from dataclasses import replace
@@ -18,6 +19,8 @@ from typing import Any
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import read_pair
+from hardware.coral_nexus.verification.checkers.cu_quota_check import check_quota
+from hardware.coral_nexus.verification.checkers.cu_regrade import grade_results, same_json
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.cu_capture import (
   N1_LIMITS,
@@ -29,12 +32,14 @@ from pipeline_validator.cosim.cu_capture import (
 )
 from pipeline_validator.cosim.cu_exec_abi import verify_exec_receipt
 from pipeline_validator.cosim.cu_execution import compile_cu, compile_schedule, sealed_program
-from pipeline_validator.cosim.cu_schedule import build_schedule, global_name, private_bindings
+from pipeline_validator.cosim.cu_schedule import build_schedule, private_bindings
 from pipeline_validator.cosim.cu_tasks import (
-  binding_inputs,
   check_reservation,
   check_task_events,
+  output_bindings,
+  private_storage,
   task_flags,
+  task_inputs,
 )
 from pipeline_validator.cosim.native_cu import _Port
 from pipeline_validator.cosim.native_vme_dual import (
@@ -44,6 +49,8 @@ from pipeline_validator.cosim.native_vme_dual import (
 )
 from pipeline_validator.cosim.run import REPO_ROOT, _fault_records, _residual_pending, drive_group
 from pipeline_validator.memory.byte_store import ByteStore
+from pipeline_validator.package import parse_strict
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
 
 H = REPO_ROOT / "hardware/coral_nexus"
 CONFIG = H / "configs/cu_c2_n3.yaml"
@@ -51,15 +58,58 @@ ORACLE = H / "verification/scenarios/cu_quad_oracle.yaml"
 PINS = (0, 1)
 
 
-def _schedule(root: Path, library: Path):
+def _cases(*, full: bool) -> dict:
+  oracle = str(H / "verification/oracle")
+  if oracle not in sys.path:
+    sys.path.insert(0, oracle)
+  import cu_scenarios as ref
+
+  cases = {}
+  for ctx in PINS:
+    case = ref.load_task_case(ORACLE, "cu_dual_chain", ctx, quad=True)
+    if full:
+      # R5 executes the last TK2 even in columns 12..15. Re-evaluate both
+      # chains, including the now-active sNaNs, from the pinned K-major bytes.
+      blocks = (
+        {f"MAT_{key}": struct.unpack_from("<512H", data, offset) for key, data in case.inputs.items()}
+        for offset in (0, 1024)
+      )
+      recomputed = ref._fusion(*blocks, final_tns=(16, 16))
+      assert recomputed.inputs == case.inputs
+      case = recomputed
+    cases[ctx] = case
+  for name, span in (("A", 1024), ("B", 1024), ("Y", 512)):
+    blocks_seen = {
+      memoryview((case.outputs if name == "Y" else case.inputs)[name])[i : i + span]
+      for case in cases.values()
+      for i in (0, span)
+    }
+    assert len(blocks_seen) == 4, f"indistinguishable {name} blocks"
+  return cases
+
+
+def _schedule(root: Path, library: Path, receipt_sha256: str | None = None):
   target = yaml.safe_load(CONFIG.read_bytes())
-  verify_exec_receipt(library, target=target)
-  # Both roles use the same Loader-checked control plane and full-width policy.
+  # The directed v2 N3 compiler only accepts a single pin. Replicate that
+  # verified role below, checking both relocated dispatches against its seal.
   template = compile_cu(root, "A", CONFIG, target, 0, pins=(0,))
   release = template.release
   sealed = sealed_program(root, "A", release)
-  kernel = template.image.to_dict()["binding_manifest"]["kernels"][0]
-  assert kernel["setup_policy"]["task_pairs"] == 2
+  (kernel,) = template.image.view["binding_manifest"]["kernels"]
+  policy = kernel["setup_policy"]
+  full = policy["schema"] == R5_SCHEMA
+  assert policy["task_pairs"] == 2
+  assert all(p.table_version == (3 if full else 2) for p in template.projections)
+  if full:
+    assert kernel["kernel_id"] == "K-CU-DUAL-FULL"
+    assert [(c["phase"], c["source"], c["family"], c["m"], c["n"], c["k"]) for c in policy["chains"]] == [
+      (0, "vrf", "reference", 16, 16, 32)
+    ] * 2
+    verify_exec_receipt(library, target=target, table_version=3, receipt_sha256=receipt_sha256)
+  else:
+    assert policy["schema"] == OPERATION_SCHEMA and kernel["kernel_id"] == "K-CU-DUAL-CHAIN"
+    assert receipt_sha256 is None, "--receipt-sha256 requires an R5 package"
+    verify_exec_receipt(library, target=target)
   source = build_schedule(sealed.source_ir, sealed.entry, kernel, PINS)
   high = max(release.scenario["slots"][s]["hbm_iova"] + len(p.text) for s, p in release.packages.items())
   bindings = private_bindings(release.bindings, high, PINS)
@@ -68,13 +118,12 @@ def _schedule(root: Path, library: Path):
   (role,) = sealed.entry.role_bindings.values()
   assert not verify_case_roles(dispatches, role, PINS)
   run = replace(template, program=program, hw=hw, entry=entry, scheduled_bindings=bindings)
-  if str(H / "verification/oracle") not in sys.path:
-    sys.path.insert(0, str(H / "verification/oracle"))
-  from cu_scenarios import load_task_case
-
-  cases = {c: load_task_case(ORACLE, "cu_dual_chain", c, quad=True) for c in PINS}
-  inputs = binding_inputs(run, cases, kernel)
+  cases = _cases(full=full)
+  inputs = task_inputs(run, cases, kernel)
+  assert tuple(output_bindings(run)) == PINS
   desc = {"case": "at02a", "pins": list(PINS), "instances": 3, "schedule_sha256": program.source_hash}
+  if full:
+    desc["receipt_sha256"] = receipt_sha256
   identity = capture_inputs(library, CONFIG, root, 0, inputs, desc, ORACLE)
   return run, cases, inputs, identity
 
@@ -97,24 +146,27 @@ class _Observe(_Port):
       fields = wire.unpack(beat.beat).values
       self.transfers.append([tick.cycle, tick.posedge, beat.message_type, fields["txn_id"]])
 
-  def __init__(self, run, library, dest):
+  def __init__(self, run, library, dest, receipt_sha256: str | None):
     self.transfers: list[list] = []
-    super().__init__(run, library, dest, {})
+    super().__init__(run, library, dest, {}, receipt_sha256=receipt_sha256)
 
 
 def _capture(bundle, library: Path, out: Path, mode: str) -> None:
   run, cases, inputs, identity = bundle
   dest = out / mode
   dest.mkdir(parents=True)
-  port = _Observe(run, library, dest)
+  port = _Observe(run, library, dest, identity["scenario"].get("receipt_sha256"))
   store = ByteStore()
   accepted = {}
+  used: set[str] = set()
+  storage = []
   transitions = []
   previous = None
 
   def observe(now, group):
     nonlocal previous
     tickets = []
+    budget = group.admission.cu_budget_snapshot(0)
     for t in group.admission.tickets.values():
       if t.wait_reason == "WAIT_CAPACITY":
         # PLAN is the only external state. No binding or ownership while waiting.
@@ -125,10 +177,9 @@ def _capture(bundle, library: Path, out: Path, mode: str) -> None:
       tickets.append([t.ctx_slot, t.txn_id, t.state.value, t.wait_reason, t.parent_held])
       if t.accepted and t.arena_alloc_gen is not None and t.ctx_slot not in accepted:
         record = admission_record(t)
-        live = group.admission.cu_budget_snapshot(0)
-        check_reservation(live, record["owner"], run.setup, run.target, 2, t.txn_id)
+        storage.extend(private_storage(t, used))
+        check_reservation(budget, record["owner"], run.setup, run.target, 2, t.txn_id)
         accepted[t.ctx_slot] = record
-    budget = group.admission.cu_budget_snapshot(0)
     state = (tickets, budget)
     if state != previous:
       transitions.append({"cycle": now, "edge": port.edge, "tickets": tickets, "budget": budget})
@@ -137,8 +188,8 @@ def _capture(bundle, library: Path, out: Path, mode: str) -> None:
   try:
     first = int(port.abi.status().posedge_count) + 1
     if mode == "passive":
-      limits = {
-        k: (3 * v if k in ("max_total_bytes", "max_edge_records") else v) for k, v in N1_LIMITS.items()
+      limits = N1_LIMITS | {
+        k: 3 * N1_LIMITS[k] for k in ("max_total_bytes", "max_edge_records", "max_row_bytes")
       }
       start_passive(port.abi, dest, out / "normal", identity, limits)
     group, _, cycle = run.launch(port, store, inputs, 80000)
@@ -147,6 +198,7 @@ def _capture(bundle, library: Path, out: Path, mode: str) -> None:
     )
     services = {
       "transitions": transitions,
+      "private_l2": storage,
       "ctrl": port.transfers,
       "events": port.task_events,
       "stats": group.admission.stats,
@@ -158,16 +210,20 @@ def _capture(bundle, library: Path, out: Path, mode: str) -> None:
     assert window.incomplete is None, window.incomplete
     assert not port.observer_errors and not services["residual"] and not services["faults"]
     owners = {(ctx, r["owner"]["ctx_generation"]): r for ctx, r in accepted.items()}
-    _, errors = check_retirements(window.retirements, owners, run.image.text, run.setup.text_base)
-    assert not errors, errors
+    stats, errors = check_retirements(window.retirements, owners, run.image.text, run.setup.text_base)
+    assert not errors and stats.keys() == cases.keys(), errors
     results = []
     while (result := port.read_vme_result()) is not None:
       results.append(result)
     flags = task_flags(results, owners, run.setup)
-    outputs = {}
-    for ctx in cases:
-      binding = run.bindings[global_name(ctx, "Y")]
-      outputs[f"ctx{ctx}_Y"] = store.read_hbm(binding.base_iova, binding.size_bytes)
+    for name, data in inputs.items():
+      binding = run.bindings[name]
+      assert store.read_hbm(binding.base_iova, binding.size_bytes) == data
+    outputs = {
+      label: store.read_hbm(binding.base_iova, binding.size_bytes)
+      for views in output_bindings(run).values()
+      for label, binding in views.items()
+    }
     save_window(
       dest,
       passive=mode == "passive",
@@ -278,12 +334,30 @@ def _audit(bundle, out: Path) -> dict:
   rows, window = read_pair(a, b, instances=3)
   for path in (a, b):
     doc = json.loads((path / "manifest.json").read_bytes())
-    assert doc == identity | {"mode": path.name, "nonce": doc["nonce"], "admissions": window["admissions"]}
+    expected = identity | {"mode": path.name, "nonce": doc["nonce"], "admissions": window["admissions"]}
+    assert same_json(doc, expected)
+  assert (a / "window.json").read_bytes() == (b / "window.json").read_bytes()
   assert (a / "services.json").read_bytes() == (b / "services.json").read_bytes()
-  s = json.loads((b / "services.json").read_bytes())
+  s = parse_strict((b / "services.json").read_text())
   assert not s["faults"] and not s["observer_errors"] and not s["residual"]
   owners = {(r["owner"]["ctx_slot"], r["owner"]["ctx_generation"]): r for r in window["admissions"]}
+  assert tuple(ctx for ctx, _ in owners) == PINS and len(window["admissions"]) == len(PINS)
+  # Binding IDs repeat across Tasks. Match each local descriptor and
+  # generation to exactly one distinct physical backing captured at admission.
+  private = s["private_l2"]
+  authorized = {
+    (ctx, generation, binding["binding_id"], binding["binding_generation"])
+    for (ctx, generation), record in owners.items()
+    for binding in record["bindings"]
+  }
+  backing = {
+    (row["ctx_slot"], row["ctx_generation"], row["binding_id"], row["generation"]) for row in private
+  }
+  assert backing == authorized and len(authorized) == len(private) == len(run.bindings)
+  backing_ids = {r["backing_id"] for r in private if r["backing_id"] and r["allocation_id"]}
+  assert len(backing_ids) == len(private), "missing or aliased private L2 backing"
   check_task_events(s["events"], owners)
+  grade_results(out, window, cases, multi=True)
   report = _check_budget(s)
   grants: dict[int, list[int]] = {0: [], 1: []}
   final_edges = [edge for _, edge, msg, _ in s["ctrl"] if msg == "TASK_COMMIT_FINAL"]
@@ -325,9 +399,7 @@ def _audit(bundle, out: Path) -> dict:
       assert pairs[ctx, slot] == expected and returned[ctx, slot] == 64
     assert [closed[ctx, n] for n in range(6)] == [1] * 6
     (flags,) = [f for f in window["flags"] if f["ctx_slot"] == ctx]
-    assert (flags["vme"], flags["rvv"]) == (case.vme_flags, case.rvv_flags)
-    for path in (a, b):
-      assert (path / f"ctx{ctx}_Y.bin").read_bytes() == case.outputs["Y"]
+    assert (a / f"ctx{ctx}_Y.bin").read_bytes() == case.outputs["Y"]
     report[f"ctx{ctx}"] = {
       "grant_edges": [edges[0], edges[-1]],
       "pairs": list(case.chain_pairs),
@@ -335,6 +407,7 @@ def _audit(bundle, out: Path) -> dict:
       "flags": flags,
     }
   assert sum(closed.values()) == 12
+  report["quota"] = check_quota(rows, window, s, run, b)
   return report | {"package_hash": run.image.package_hash, "evidence": evidence_digests(out)}
 
 
@@ -342,22 +415,23 @@ def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--package", type=Path, required=True)
   parser.add_argument("--library", type=Path, required=True)
+  parser.add_argument("--receipt-sha256", help="required build_meta.json SHA-256 for R5")
   parser.add_argument("--out", type=Path, required=True)
   parser.add_argument("--replay", action="store_true")
   args = parser.parse_args()
   if not __debug__:
     parser.error("assertions required")
-  bundle = _schedule(args.package, args.library)
+  bundle = _schedule(args.package, args.library, args.receipt_sha256)
   if not args.replay:
     for mode in ("normal", "passive"):
       _capture(bundle, args.library, args.out, mode)
   proof = _audit(bundle, args.out)
-  data = json.dumps(proof, indent=2, sort_keys=True) + "\n"
+  data = (json.dumps(proof, indent=2, sort_keys=True) + "\n").encode()
   receipt = args.out / "quota.json"
   if args.replay:
-    assert receipt.read_text() == data
+    assert receipt.read_bytes() == data
   else:
-    with receipt.open("x") as f:
+    with receipt.open("xb") as f:
       f.write(data)
   print("AT-02a W1 PASS", proof["wait_edge"], proof["done_cycles"])
 

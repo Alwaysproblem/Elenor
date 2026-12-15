@@ -27,7 +27,7 @@ from pipeline_validator.package.cu_operation import (
   OperationSelector,
   PhaseGrant,
 )
-from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA
+from pipeline_validator.package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
 from pipeline_validator.package.cu_progress import _PARENTS, _form, report_digest
 
 
@@ -198,6 +198,7 @@ class _Replay:
   ):
     self.phase = phase
     self.direct = asymmetric or program.target["capabilities"]["physical_instance_count"] == 4
+    self.r5 = kernel["setup_policy"]["schema"] == R5_SCHEMA
     self.text = program.image.text
     self.pcs = _pcs(self.text, progress["loops"])
     self.operations = kernel["setup_policy"]["operations"]
@@ -216,7 +217,7 @@ class _Replay:
       (r["operation"], r["pc"], r["mt"], r["tn"]): r["count"] for r in progress["matrix_parents"]
     }
 
-  def accept(self, r: dict, edge: int) -> None:
+  def accept(self, r: dict, edge: int) -> str | None:
     phase = self.phase
     offset = next(self.pcs, None)
     word, seq = r["instruction"], r["op_seq"]
@@ -294,11 +295,17 @@ class _Replay:
         _modes()[self.mtype, self.vtype],
         mt,
         row,
+        self.tn if self.r5 else None,
       )
       accepted = selector.present(matrix, stage="E2", ready=True)
-      if accepted is None or accepted.operand_group is None:
+      if accepted is None:
+        fail("retired parent lacks an authorized operation")
+      # R5 VRF operations have no static operand group. cu_tile_issue
+      # zero-extends the operation row at the physical route gate.
+      group = 0 if self.r5 else accepted.operand_group
+      if group is None:
         fail("retired parent lacks an authorized static operand group")
-      parent = Parent(matrix, accepted.operation, accepted.operand_group, self.tn, r["pc"], edge)
+      parent = Parent(matrix, accepted.operation, group, self.tn, r["pc"], edge)
       self.counts[accepted.operation, offset, mt, self.tn] += 1
       phase.parents.append(parent)
       chain.parents.append(parent)
@@ -320,6 +327,7 @@ class _Replay:
     register = r["raw_debug_idx"]
     if 0 < register < len(self.gpr):
       self.gpr[register] = r["scalar_data_low32"]
+    return op
 
   def finish(self) -> None:
     if (

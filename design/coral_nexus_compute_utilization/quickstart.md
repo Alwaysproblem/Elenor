@@ -209,6 +209,35 @@ python -m pytest -n0 -q pipeline_validator/tests/test_cu_admission.py \
 
 `quota.json` 的 `wait_edge`、`grant_edges` 是 DUT 上升沿，`finals` 和 `done_cycles` 是 Group 时钟。对照 `passive/services.json` 中的 `ctrl` 与 `transitions` 核验旧票回滚、新票授权及资源归还。非法 WAIT、背压解除和取消由 W3 bench 直接驱动发射与 W6 端口，详见 [T013](guides/T013.md#at-02a-配额与死锁反例)。
 
+### T034：区分准入等待、实例占用和真实工作
+
+W1 为 Task 预留的是可兑现的 AM 和终态容量，不是执行租约。`cu_budget_snapshot()` 的 `holders` 和 `waiters` 都带完整 TaskKey、Tile、Context、代次、事务号和程序身份。仅 `holders` 扣账。处于 `PARENT_PREP / WAIT_CAPACITY` 的 `waiters` 只持 PLAN，不能先取一台或持有 L2 绑定、PROGRAM 引用和父租约。补偿中仍有旧信用的票据不等于新等待者。
+
+同一套判据支持上面的 v2 和 `cu_dual_full_v3`。R5 要从可信构建记录取得 `build_meta.json` 的独立摘要，不能用待验库自己声称的目标名代替。以下从归档复判真实 R5 记录，无需重编 RTL。重新采集用上面的锁定容器，另设全新 `--out`，透传 `--receipt-sha256`，去掉 `--replay`。
+
+```bash
+E=out/coral_nexus/T034/quota-izi2oN
+M=hardware.coral_nexus.verification.checkers.test_cu_quota
+python -B -m "$M" --package "$E/packages/full" --library "$E/libs/n3/libcn_cosim.so" \
+  --receipt-sha256 "$(cut -d' ' -f1 "$E/libs/n3/pin.sha256")" \
+  --out "$E/runs-2/full" --replay
+```
+
+`quota.json` 的 `quota.w1` 分列 Group cycle 和 DUT 上升沿，等待窗左闭右开。`quota.groups` 对照 `phase_open`、物理映射、两链 END、W6 存储、释放和 `TASK_COMPLETION`。阶段在授予握手的下一拍才可见；旧路由只保留到整组释放，不能带入下一位 owner。`quota.while_waiting` 中，实例占用拍包含硬件忙拍，硬件忙拍又包含有效 MAC 拍，三者不能相加。全空闲要求既无 grant 也无 busy。
+
+| N=3，两个 Task 各需两台                                                             | B 的等待窗（DUT） | A 持有拍 | 物理忙拍 | 有效 MAC 拍 | 三台全空闲拍 |
+| ----------------------------------------------------------------------------------- | ----------------- | -------- | -------- | ----------- | ------------ |
+| [v2，末步 TN=16/12](../../out/coral_nexus/T034/quota-izi2oN/runs-2/wide/quota.json) | `[922,20138)`     | 3,564    | 1,514    | 187         | 15,652       |
+| [R5，两链全宽](../../out/coral_nexus/T034/quota-izi2oN/runs-2/full/quota.json)      | `[922,19658)`     | 3,552    | 1,972    | 112         | 15,184       |
+
+R5 中 A 的两条链分别在 5907、6705 持久存储，6705 整组释放。随后 64 条 `vfmax.vv` 在 6979–19012 退休，每次均验证 B 仍等待且三台 VME 全空闲。这里是退休见证，不是逐拍发射计数。A 的 W1 信用到 19658 才交还，B 的事务 2 因版本过期在 19668 完成回滚，事务 3 在 19673 扣账，21036 整组获授。两 Task 使用相同实例 0、1，但 phase generation 分别为 3 和 9。两份私有输出、flags 和每份输出前的 512 个 FP32 原始读出字均已独立校验。[Perfetto](../../out/coral_nexus/T034/quota-izi2oN/runs-2/full/derived/quota.perfetto.json) · [反汇编](../../out/coral_nexus/T034/quota-izi2oN/runs-2/full/derived/A.disasm.txt)。
+
+[反证](../../out/coral_nexus/T034/quota-izi2oN/runs-2/full/challenges.json)覆盖部分授予、旧代串入、空闲伪报、额度错归和缺失 RVV 退休。N=2 超额、跨 owner 等待、重入组和 WAIT 早于未来 producer/END 均经真实封包和 Loader 拒绝。仲裁器按先到先服务，同拍新请求按槽号打破平局。固定目标 `vme_phase_select` 冷证明通过，允许半组的变异被拒；N=1–4 各 4096 拍、共 245760 个端口观测与独立队列模型一致。四态导入仍不能处理完整仲裁器的端口布局，时序证明 `BLOCKED`，不声明无界进展或性能达标。
+
+[签收与复算](../../out/coral_nexus/T034/quota-izi2oN/receipt.json)：W1、contracts、W7 与 W3 定向集合按 ID 去重 2,497 项，W3 仅含准入、整组、路由和 R5 选择握手。另做 376 项有交集的调用方检查、20 份重新封印的非法包、5 个版本与凭据负例、56 项运行记录扰动、4 个 W1 和 31 个 RTL 变异。C022 四场景的 cycles、checks、信用和 trace 偏序摘要与基线一致，不据此证明未记录的逐 Tile PMU。隔离 validator 1,896 项适用通过（含容器补验 29 项），1 项不适用。所选文件钩子通过；全库仍有原有 mypy 4 处、clang-format 和 E741。
+
+归档 `~/.local/share/coral-nexus/archives/T034/quota-izi2oN.tar.gz`，SHA-256 `7b04cca1ee48bbdd34604db71610b429390d0dc3e58af6911fd22e95a0fbd284`。在空目录解包后执行 `bash out/coral_nexus/T034/quota-izi2oN/archive.sh replay`。断网只读重算两次一致，17 个逐项缺件和重算外层摘要后虚增全空闲拍的假报告均被拒绝。
+
 ## AT-02b 同实例计算与读出
 
 在仓库根的 `elenor-validator` 环境执行。用 N=2 目标重新生成双槽包，不能复用 T009 的 N=3 库或修改旧包配额。两个 Task 各持一台，使用不同输入和可区分的输出。

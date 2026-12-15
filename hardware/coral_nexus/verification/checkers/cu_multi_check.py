@@ -652,8 +652,12 @@ def _physical(
         committed, flags = pipe.check(edge, pipeline, tags)
         commit_mask |= committed << p
         flag_mask |= flags << (4 * p)
-      if closing and (not pipe.closed() or pipe.draining is not None):
-        fail("phase released with pending RS, staging or response entries")
+      if closing:
+        if not pipe.closed() or pipe.draining is not None:
+          fail("phase released with pending RS, staging or response entries")
+        # The Phase retains the evidence. A later owner may use this same
+        # instance before declaring its first chain; no old AM route survives.
+        pipe.chains.clear()
     if commit_mask != uint(tile, "commit_mask", n) or flag_mask != uint(tile, "flag_mask", 4 * n):
       fail("missing simultaneous commit or flag lane")
     if (n == 4 or asymmetric or am_rotation) and len(leased) == n and full_grant is None:

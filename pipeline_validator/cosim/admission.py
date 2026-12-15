@@ -85,7 +85,7 @@ class AdmissionState(enum.Enum):
   """One admission transaction's bounded FSM (external Tiles)."""
 
   PLAN = "plan"  # TASK_PLAN outstanding; zero side effects anywhere
-  PARENT_PREP = "parent_prep"  # plan ACKed; parent pins/R/participant acquired, hold pending
+  PARENT_PREP = "parent_prep"  # PLAN ACKed; may wait for CU capacity before taking parent resources
   HOLD_REQ = "hold_req"  # TASK_COMMIT outstanding (Tile hold may be establishing)
   HOLD_ACKED = "hold_acked"  # Tile confirmed the local hold; launch binding pending
   BINDING = "binding"  # TASK_BIND_DESC / TASK_BIND frames still owed (v6 launch binding)
@@ -820,6 +820,17 @@ class AdmissionCoordinator:
 
   # ---- parent acquisition / release (exact, reversible) ------------------
 
+  def _requested_cu_budget(
+    self, ticket: AdmissionTicket, programs: _ExecPrograms
+  ) -> CuTaskBudget | None:
+    """Resolve the current launch and Tile epoch without reserving credit."""
+    route = ticket.route
+    launch = self._launches.get((route.request.binding_id, route.binding.role_id))
+    if launch is None:
+      return None
+    epoch = self.group.program_table.program_epoch(launch.identity, ticket.tile_id)
+    return programs.budgets.get((launch.identity, epoch))
+
   def _acquire_parent(self, ticket: AdmissionTicket, cycle: int) -> bool:
     """PARENT_PREP: check capacity, then commit all parent obligations together."""
     group = self.group
@@ -838,10 +849,7 @@ class AdmissionCoordinator:
     if programs is not None:
       # Invalid/missing launches still reach the T004 pre-BIND refusal after HOLD_READY.
       # They may never spend CU credit, issue a descriptor or authorize a FINAL.
-      launch = self._launches.get((route.request.binding_id, route.binding.role_id))
-      if launch is not None:
-        epoch = group.program_table.program_epoch(launch.identity, ticket.tile_id)
-        budget = programs.budgets.get((launch.identity, epoch))
+      budget = self._requested_cu_budget(ticket, programs)
       if budget is not None and not programs.capacity.fits(budget, *self._cu_usage(ticket.tile_id)):
         # Keep just the accepted PLAN metadata. No pins, lease, participant or Tile hold;
         # advance retries this same ticket, and a cancel still owes the keyed rollback.
@@ -1178,22 +1186,35 @@ class AdmissionCoordinator:
     return pairs, terminals
 
   def cu_budget_snapshot(self, tile: int) -> dict[str, Any] | None:
-    """Detached W1 evidence for an after-step observer. None on a non-CU link."""
+    """Detached W1 evidence. Only holders count toward usage; non-CU links return None."""
     programs = self._exec_programs.get(tile)
     if programs is None:
       return None
     capacity = programs.capacity
     pairs, terminals = self._cu_usage(tile)
-    holders = []
+    holders: list[dict[str, Any]] = []
+    waiters: list[dict[str, Any]] = []
     for ticket in self._slot_owner.get(tile, {}).values():
       budget = ticket.cu_budget
-      if budget is None:
+      if budget is not None:
+        entries = holders
+      elif (
+        ticket.state is AdmissionState.PARENT_PREP
+        and ticket.wait_reason == "WAIT_CAPACITY"
+        and not ticket.parent_held
+      ):
+        # A parked PLAN has no frozen charge. Never infer a demand from a different epoch.
+        budget = self._requested_cu_budget(ticket, programs)
+        if budget is None:
+          continue
+        entries = waiters
+      else:
         continue
-      holders.append(
+      entries.append(
         {
           "owner": {
             "task_key": ticket.key.to_wire_fields(),
-            "tile_id": tile,
+            "tile_id": ticket.tile_id,
             "ctx_slot": ticket.ctx_slot,
             "ctx_generation": ticket.ctx_generation,
           },
@@ -1219,6 +1240,7 @@ class AdmissionCoordinator:
       "reserves": programs.reserves,
       "releases": programs.releases,
       "holders": holders,
+      "waiters": waiters,
     }
 
   def register_launch(

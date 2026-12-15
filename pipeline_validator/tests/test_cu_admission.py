@@ -189,7 +189,43 @@ def _waiter(run):
   assert waiting.state is AdmissionState.PARENT_PREP and waiting.wait_reason == "WAIT_CAPACITY"
   assert set(waiting.stage_seq) == {"TASK_PLAN"} and waiting.cu_budget is None
   assert run.group.event_table.get(waiting.route.event_id).participant_refs == 0
+  snapshot = adm.cu_budget_snapshot(0)
+  (request,) = snapshot["waiters"]
+  assert request["owner"] == {
+    "task_key": waiting.key.to_wire_fields(),
+    "tile_id": waiting.tile_id,
+    "ctx_slot": waiting.ctx_slot,
+    "ctx_generation": waiting.ctx_generation,
+  }
+  assert request["state"] == "parent_prep" and request["txn_id"] == waiting.txn_id
+  assert snapshot["holders"][0]["txn_id"] != waiting.txn_id
+  assert snapshot["used_pairs"] == snapshot["holders"][0]["pairs"]
+  assert snapshot["used_terminals"] == snapshot["holders"][0]["terminal_records"]
   return waiting
+
+
+def test_pending_pair_request_keeps_its_own_program_without_a_charge():
+  run = start(module=two_roles_module(), ports={0: ServicePort()})
+  adm = run.group.admission
+  target = _target("cu_c2_n3")
+  adm.restrict_exec_programs(0, tuple(_projection(run, image, target, 2) for image in run.launch.values()))
+  waiting = _waiter(run)
+  identity = run.launch[waiting.route.binding.role_id]
+  snap = adm.cu_budget_snapshot(0)
+  (pending,) = snap["waiters"]
+  (holder,) = snap["holders"]
+  assert pending["program_id"] == identity.program_id != holder["program_id"]
+  assert pending["version"] == identity.version
+  assert pending["package_hash"] == identity.package_hash.hex()
+  assert pending["program_epoch"] == run.group.program_table.program_epoch(identity, 0)
+  assert pending["pairs"] == holder["pairs"] == 2 and pending["terminal_records"] == 8
+  assert snap["reserves"] == 1 and snap["releases"] == 0 and snap["used_pairs"] == 2
+  pending["owner"]["task_key"].clear()
+  pending["pairs"] = 0
+  run.tick()
+  again = adm.cu_budget_snapshot(0)
+  assert again["waiters"][0]["owner"]["task_key"] == waiting.key.to_wire_fields()
+  assert again["waiters"][0]["pairs"] == 2 and again["reserves"] == 1
 
 
 @pytest.mark.parametrize(("target", "pairs"), [("cu_c2_n1", 1), ("cu_c2_n3", 2)])
@@ -206,6 +242,7 @@ def test_capacity_wait_replans_stale_hold_after_retirement(target, pairs, report
   assert before["reserves"] == 1 and before["used_pairs"] == pairs
   _retire(run, port, first)
   assert _hold(run, port) is second and second.wait_reason is None
+  assert not adm.cu_budget_snapshot(0)["waiters"]
   # W1 L_RETIRE advances the pool once beyond FINAL. The parked PLAN still owns its
   # original version, so the endpoint answers STALE, never HOLD_READY, on this attempt.
   retired_version = first.pool_report[0] + 1
@@ -233,6 +270,7 @@ def test_capacity_wait_replans_stale_hold_after_retirement(target, pairs, report
   after = adm.cu_budget_snapshot(0)
   assert after["reserves"] == 3 and after["releases"] == 2 and after["used_pairs"] == pairs
   assert after["holders"][0]["txn_id"] == fresh.txn_id
+  assert not after["waiters"] and after["holders"][0]["owner"]["ctx_generation"] == fresh.ctx_generation
   plans = [m.fields for m in port.sent if m.message_type == "TASK_PLAN"]
   assert [p["txn_id"] for p in plans] == [first.txn_id, second.txn_id, fresh.txn_id]
   assert plans[-1]["pool_version"] == retired_version
@@ -255,6 +293,7 @@ def test_cancel_waiting_two_wide_plan_does_not_return_the_holders_credit():
   link_accepted(run, port, second, "TICKET_ROLLBACK")
   assert set(second.stage_seq) == {"TASK_PLAN", "TICKET_ROLLBACK"}
   assert second.state is AdmissionState.COMPENSATE and second.cu_budget is None
+  assert not adm.cu_budget_snapshot(0)["waiters"]
   ack(run, second, "TICKET_ROLLBACK", "COMPENSATED")
   assert second.state is AdmissionState.COMPENSATED
   assert (0, second.key) not in adm.tickets
