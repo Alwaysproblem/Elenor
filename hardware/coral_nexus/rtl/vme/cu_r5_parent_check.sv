@@ -21,6 +21,10 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
   input logic [LANES-1:0][3:0] accept_step_i, step_i, tile_i,
   input logic [LANES-1:0][7:0] vl_i,
   output logic [LANES-1:0] reject_o,
+  output logic [LANES-1:0][31:0] slice_o,
+  output logic [LANES-1:0][4:0] first_row_o,
+  output logic [LANES-1:0][5:0] rows_o,
+  output logic [LANES-1:0] paired_o,
   output logic drained_o
 );
   `include "cu_r5_modes.svh"
@@ -29,11 +33,14 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
     logic [4:0] n;
     logic [15:0] row_mask;
     logic [31:0] k;
+    logic [5:0] slice_k;
   } shape_t;
   typedef struct packed {
     logic seeded;
     logic [3:0] mt;
     logic [31:0] consumed;
+    logic [31:0] slice_index;
+    logic [4:0] first_row;
     logic [15:0] rows;
   } progress_t;
   shape_t shape[10];
@@ -86,6 +93,15 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
           op[0]==64'(parent_i) && op[1]==64'(seed) && op[2]==64'(mac) && op[3]==64'(drain) &&
           rel>=op[4] && rel<op[5] && op[6]==64'(mtype_i[i]) && op[7]==64'(vtype_i[i]);
     end
+    // Project the ordered prefix into the accepted MAC. Keep the slice
+    // cursor separate from total K and never split a TK2 across groups.
+    wire [31:0] remaining=current.k-prior.consumed+32'(prior.first_row);
+    wire [5:0] advance=6'(prior.first_row)+(paired ? 6'd2 : 6'd1);
+    assign rows_o[i]=remaining<32'(current.slice_k) ? remaining[5:0] : current.slice_k;
+    assign slice_o[i]=prior.slice_index;
+    assign first_row_o[i]=prior.first_row;
+    assign paired_o[i]=paired;
+    wire overrun=mac && current.slice_k!=0 && advance>rows_o[i];
     wire [32:0] next_k={1'b0,prior.consumed}+(paired ? 33'd2 : 33'd1);
     wire [15:0] row_bit=16'd1 << drain_i[i][3:0];
     wire tag_match=receipt[i] && expected_tag[i]==tag_i[i] && tag_i[i][60:45]==generation_i &&
@@ -104,7 +120,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
     wire config_ok=family_live && observed!=R5_NONE &&
         (step_i[i]==VME_OP_MSET_DIM ? (tn_i[i] && observed==prior_mode &&
           (!prev_vl_i[i] || cu_r5_transition(prior_mode,observed))) : cu_r5_transition(prior_mode,observed));
-    assign reject_o[i]=valid_i[i] && ((parent && !parent_ok) || (config_op && !config_ok));
+    assign reject_o[i]=valid_i[i] && ((parent && (!parent_ok || overrun)) || (config_op && !config_ok));
     // Fold the ordered prefix: a later lane sees an earlier same-beat MSET.
     // Only fired non-rejected lanes commit below, avoiding a fire/reject ready loop.
     always_comb begin
@@ -114,7 +130,15 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
         if(config_op) next_mode=observed;
         if(step_i[i]==VME_OP_VSET && prior_mode!=R5_NONE) next_mode=R5_CLEAR;
         if(seed) begin after_lane.seeded=1;after_lane.mt=tile_i[i];end
-        if(mac) after_lane.consumed=next_k[31:0];
+        if(mac) begin
+          after_lane.consumed=next_k[31:0];
+          if(current.slice_k!=0) begin
+            if(advance==rows_o[i]) begin
+              after_lane.first_row=0;
+              after_lane.slice_index=prior.slice_index+1;
+            end else after_lane.first_row=advance[4:0];
+          end
+        end
         if(drain) after_lane.rows=prior.rows | row_bit;
       end
     end
@@ -139,7 +163,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
       end
       if(open_i && open_chain_i<10) begin
         shape[open_chain_i[3:0]]<='{tail:shape_i[2][0],n:shape_i[4][4:0],
-            row_mask:shape_i[6][15:0],k:shape_i[5][31:0]};
+            row_mask:shape_i[6][15:0],k:shape_i[5][31:0],slice_k:shape_i[8][5:0]};
         progress[open_chain_i[3:0]]<='0;
       end
     end

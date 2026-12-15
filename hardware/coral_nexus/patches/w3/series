@@ -219,3 +219,4 @@ coralnpu:w3/1001-cu-drain-backpressure.patch
 # T027: expose cu_e2_pc_o and cu_drain_row_o on CU N1 as well as multi.
 coralnpu:w3/1101-cu-n1-lane-obs.patch
 coralnpu:w3/1102-cu-tail-am.patch
+coralnpu:w3/1201-cu-r5-supply.patch

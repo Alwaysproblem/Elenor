@@ -16,6 +16,20 @@
   logic [CONTEXT_COUNT-1:0] cu_r5_open,cu_r5_drained;
   logic [CONTEXT_COUNT-1:0][9:0] cu_r5_active;
   logic [CONTEXT_COUNT-1:0][5:0] cu_r5_parent;
+  logic [1:0][5:0] cu_granted_phase;
+  logic [1:0][3:0] cu_parent_route;
+  logic [1:0][31:0] cu_parent_txn;
+  logic [1:0][9:0][63:0] cu_incarnation;
+  logic [1:0][3:0][31:0] cu_mac_slice;
+  logic [1:0][3:0][4:0] cu_mac_row;
+  logic [1:0][3:0][5:0] cu_mac_rows;
+  logic [1:0][3:0] cu_mac_pair;
+  cu_r5_slice_pkg::source_t cu_source_slots[PROG_SLOTS][10];
+  cu_r5_slice_pkg::source_t cu_sources[2][10];
+`ifndef CN_CU_MULTI
+  logic [PROG_SLOTS-1:0] cu_stream_slots;
+  logic cu_input_allow,cu_input_offer;
+`endif
   logic [CONTEXT_COUNT-1:0][3:0] cu_r5_fault;
   assign cu_r5_reject=cu_r5_fault[0] | cu_r5_fault[1];
   logic cu_operation_valid;
@@ -34,10 +48,11 @@
 `ifndef CN_CU_R5_EXEC
   logic [8:0][63:0] cu_operation;
   logic cu_operation_valid;
+  logic cu_input_match,cu_input_slot,cu_input_group,cu_input_side;
+  logic [5:0] cu_input_block;
 `endif
   logic [PROG_SLOTS-1:0] cu_stream_slots;
-  logic cu_input_allow,cu_input_offer,cu_input_match,cu_input_slot,cu_input_group,cu_input_side;
-  logic [5:0] cu_input_block;
+  logic cu_input_allow,cu_input_offer;
   logic [3:0] cu_matrix_settle;
   for(genvar l=0;l<4;l++) begin : g_cu_settle
     assign cu_matrix_settle[l]=vs_valid[l] && vs_op_class[l*4+:4] inside
@@ -61,10 +76,7 @@
     .supported_o(cu_slot_supported),
     .move_inbound_i(cu_request_action[0][0]),.move_offset_i(cu_move_offset),.move_len_i(cu_move_len),
     .move_pc_i(cu_move_pc),.move_view_ok_o(cu_move_view_ok),
-`ifdef CN_CU_MULTI
-    .stream_o(cu_stream_slots),.input_match_o(cu_input_match),.input_slot_o(cu_input_slot),
-    .input_group_o(cu_input_group),.input_side_o(cu_input_side),.input_block_o(cu_input_block),
-`endif
+    .sources_o(cu_source_slots),.stream_o(cu_stream_slots),
 `elsif CN_CU_MULTI
     .operation_o(cu_operation),.operation_valid_o(cu_operation_valid),
     .stream_o(cu_stream_slots),.input_match_o(cu_input_match),.input_slot_o(cu_input_slot),
@@ -99,9 +111,11 @@
     wire phys=lc_ctx_program_slot[c*64+:64]==64'(SLOT_BYTES);
     assign cu_task_pairs[c]=cu_slot_pairs[phys];
 `ifdef CN_CU_MULTI
+`ifndef CN_CU_R5_EXEC
     assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
     assign cu_operands_closed[c]=!cu_half_busy[c] &&
         !(|(cu_operand_busy & (cu_mapping[c][0] | cu_mapping[c][1])));
+`endif
     wire [32:0] next_late={1'b0,cu_late_count[c]}+33'(cu_late_delta[c]);
     always_ff @(posedge clk) begin
       if (!rst_n) cu_late_count[c]<='0;
@@ -109,7 +123,9 @@
     end
 `else
     assign cu_owner_idle[c]=!zvt_busy;
+`ifndef CN_CU_R5_EXEC
     assign cu_operands_closed[c]=1'b1;
+`endif
 `endif
     // The registered first fault freezes the matching owner before the
     // endpoint consumes its abort. A canceled waiter still owes its credits.
@@ -140,6 +156,10 @@
     assign cu_desc_counts[c]=6'(ep_launch_count[c*64+:64]);
     assign cu_cancel_ctx[c]=ep_ctx_owner[c].ctx;
 `ifdef CN_CU_R5_EXEC
+    for(genvar b=0;b<10;b++) assign cu_sources[c][b]=cu_source_slots[phys][b];
+    assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
+    assign cu_operands_closed[c]=!cu_half_busy[c] &&
+        !(|(cu_reply.busy & (cu_mapping[c][0] | cu_mapping[c][1])));
     // Frame-generation mismatch test hook: XOR bit 63 of actual ep_place_ctx_gen
     // while still requiring the true match, so this control can only remove eligibility.
     wire [63:0] place_ctx_gen_obs=ep_place_ctx_gen[c*64+:64] ^ {cu_frame_gen_test,63'd0};
@@ -186,6 +206,7 @@
       .tn_i(vs_is_tn),.prev_vl_i(vs_prev_vl_nz),.accept_tag_i(vme_e2_tag_flat),.tag_i(vs_robtag),
       .accept_pc_i(cu_phy_e2_pc),.pc_i(vs_pc),.mtype_i(vs_mtype),.vtype_i(vs_vtype),.drain_i(cu_phy_drain_row),
       .accept_step_i(vme_e2_op_class),.step_i(vs_op_class),.tile_i(vs_tile_idx),.vl_i(cu_r5_vl),
+      .slice_o(cu_mac_slice[c]),.first_row_o(cu_mac_row[c]),.rows_o(cu_mac_rows[c]),.paired_o(cu_mac_pair[c]),
       .reject_o(cu_r5_fault[c]),.drained_o(cu_r5_drained[c]));
 `else
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
@@ -214,7 +235,70 @@
       cu_request_action[1]=1;
     end
   end
+`ifdef CN_CU_R5_EXEC
+  // W4 accepts one aligned bus request at a time. The PC, owner and
+  // requested byte enables are valid at that handshake, not at retirement.
+  wire cu_vslot=cu_vctx[0];
+  wire cu_read_request=cu_vheld && !cu_vwrite && vec_valid[cu_vslot] && vec_ready[cu_vslot];
+  wire cu_line_valid=cu_vheld && !cu_vwrite && !cu_hold_rsp &&
+                     vec_rsp_valid[cu_vslot] && cu_bridge_ready[cu_vslot];
+  wire cu_line_match=cu_vctx<CONTEXT_COUNT && vec_rsp[cu_vslot].owner==cu_vec_owner &&
+                     vec_rsp[cu_vslot].final_state==c031_lsu_pkg::COMPLETED;
+  wire cu_input_accept=cu_desc_valid && mfe_desc_mux_ready && cu_input_offer && cu_stream[hx_ctx];
+  wire [31:0] cu_input_base=core_launch_a0_data+cu_desc.local_offset;
+  cu_r5_operand_ingress u_cu_ingress(
+    .clk,.rst_n,.live_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(cu_fail_stop),
+    .stream_i(cu_stream),.generation_i(core_per_ctx_gen),.phase_i(cu_phase_id),
+    .phase_ordinal_i(cu_granted_phase),.mapping_i(cu_mapping),.sources_i(cu_sources),
+    .incarnation_i(cu_incarnation),.frame_base_i(core_launch_a0_data),.text_base_i(lc_ctx_program_text_base),
+    .offer_i(cu_input_offer && cu_stream[hx_ctx]),.accepted_i(cu_input_accept),.ctx_i(hx_ctx),
+    .move_pc_i(cu_move_pc),
+    .move_txn_i(cu_desc.txn_id),.base_i(cu_input_base),.length_i(cu_desc.bytes),.event_i(cu_action[12][4:0]),
+    .consumed_i(cu_consumed),.allow_o(cu_input_allow),
+    .req_fire_i(cu_read_request),.req_ctx_i(cu_vslot),.req_gen_i(cu_vec_owner.ctx_generation),
+    .req_addr_i(cu_vaddr),.req_pc_i(vec_req[cu_vslot].pc),.req_mask_i(vec_req[cu_vslot].wmask),
+    .req_seq_i(cu_vec_owner.owner_op_seq),.req_sub_i(cu_vec_owner.subop_id),
+    .rsp_valid_i(cu_line_valid),.rsp_ctx_i(cu_vslot),.rsp_match_i(cu_line_match),
+    .rsp_gen_i(vec_rsp[cu_vslot].owner.ctx_generation),.rsp_seq_i(vec_rsp[cu_vslot].owner.owner_op_seq),
+    .rsp_mask_i(vec_rsp[cu_vslot].bmask),.rsp_sub_i(vec_rsp[cu_vslot].owner.subop_id),
+    .rsp_data_i(vec_rsp[cu_vslot].data),.stall_o(cu_fill_stall),.fault_o(cu_fill_fault),
+    .busy_o(cu_half_busy),.fill_o(cu_supply.fill),.fill_ready_i(cu_reply.ready));
+  wire cu_action_enabled=cu_action_valid;
+  assign cu_supply.stream=cu_stream;
+  assign cu_supply.cancel=cu_fail_stop;
+  assign cu_supply.phase=cu_phase_id;
+  // Use this lane's accepted E2 receipt and pre-increment K. The group
+  // store retains this transaction, even if the next selector changes.
+  for(genvar lane=0;lane<4;lane++) begin : g_supply
+    wire c=vs_ctx[lane];
+    wire [5:0] id=cu_r5_parent[c];
+    wire [3:0] b=id<10 ? id[3:0] : 4'd0;
+    wire eligible=cu_stream[c] && id<10 && cu_r5_active[c][b] &&
+        vs_valid[lane] && vs_fire[lane] && !vme_mode_reject[lane] &&
+        vs_op_class[4*lane+:4]==vme_policy_pkg::VME_OP_TILE_MAC;
+    assign cu_supply.mac[lane].route=eligible ? cu_parent_route[c] : '0;
+    assign cu_supply.mac[lane].preload=cu_sources[c][b].valid;
+    assign cu_supply.mac[lane].tag=vs_robtag[lane];
+    assign cu_supply.mac[lane].fragment='{phase:cu_phase_id[c],incarnation:cu_incarnation[c][b],
+        slice_index:cu_mac_slice[c][lane],block_id:id,slot:cu_sources[c][b].slot,rows:cu_mac_rows[c][lane]};
+    assign cu_supply.mac[lane].txn=cu_parent_txn[c];
+    assign cu_supply.mac[lane].row_index=cu_mac_row[c][lane];
+    assign cu_supply.mac[lane].tk2=cu_mac_pair[c][lane];
+  end
 `ifdef CN_CU_MULTI
+  assign cu_fill_route=cu_supply.fill.route;
+  assign cu_fill_ctx=cu_supply.fill.ctx;
+  assign cu_fill_gen=cu_supply.fill.gen;
+  assign cu_fill_phase=cu_supply.fill.fragment.phase;
+  assign cu_fill_txn=cu_supply.fill.txn;
+  assign cu_fill_seq=cu_supply.fill.seq;
+  assign cu_fill_block=cu_supply.fill.fragment.block_id;
+  assign cu_fill_group=cu_supply.fill.fragment.slice_index[0];
+  assign cu_fill_side=cu_supply.fill.side;
+  assign cu_fill_row=cu_supply.fill.row_index;
+  assign cu_fill_data=cu_supply.fill.data;
+`endif
+`elsif CN_CU_MULTI
   wire cu_input_accept=cu_desc_valid && mfe_desc_mux_ready && cu_input_offer && cu_input_match;
   wire [31:0] cu_input_base=core_launch_a0_data+cu_desc.local_offset;
   wire cu_line_valid=cu_vheld && !cu_vwrite && !cu_hold_rsp &&
@@ -249,6 +333,12 @@
     .chain_valid_i(cu_chain_valid),.chain_i(cu_chain),
     .phase_ordinal_i(cu_phase_ordinal),.direct_drained_i(cu_r5_drained),
     .open_o(cu_r5_open),.active_chains_o(cu_r5_active),.parent_chain_o(cu_r5_parent),
+    .granted_phase_o(cu_granted_phase),.parent_route_o(cu_parent_route),.parent_txn_o(cu_parent_txn),
+    .incarnation_o(cu_incarnation),
+`ifndef CN_CU_MULTI
+    .phase_id_o(cu_phase_id),.mapping_o(cu_mapping),.consumed_o(cu_consumed),
+    .input_offer_o(cu_input_offer),.input_allow_i(cu_input_allow),.operands_closed_i(cu_operands_closed),
+`endif
     .move_view_ok_i(cu_move_view_ok),.move_offset_o(cu_move_offset),.move_len_o(cu_move_len),
 `endif
 `ifdef CN_CU_MULTI

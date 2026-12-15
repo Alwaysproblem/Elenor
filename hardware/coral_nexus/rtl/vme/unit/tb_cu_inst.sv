@@ -116,6 +116,7 @@ module tb_cu_inst;
 `ifdef CN_CU_R5_EXEC
     .operation_i(operation[7:0]),.chain_valid_i(1'b1),
     .phase_ordinal_i(6'd0),.direct_drained_i('0),.open_o(),.active_chains_o(),.parent_chain_o(),
+    .granted_phase_o(),.parent_route_o(),.parent_txn_o(),.incarnation_o(),
     .chain_i({{11{64'd0}},64'hffff,64'hffff,64'd32,64'd16,64'd16,64'd0,64'd0,64'd0}),
     .move_view_ok_i(1'b1),.move_offset_o(),.move_len_o(),
 `else

@@ -14,6 +14,17 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   output logic [C-1:0] open_o,
   output logic [C-1:0][9:0] active_chains_o,
   output logic [C-1:0][5:0] parent_chain_o,
+  output logic [C-1:0][5:0] granted_phase_o,
+  output logic [C-1:0][3:0] parent_route_o,
+  output logic [C-1:0][31:0] parent_txn_o,
+  output logic [C-1:0][9:0][63:0] incarnation_o,
+`ifndef CN_CU_MULTI
+  output logic [C-1:0][63:0] phase_id_o,
+  output logic [C-1:0][1:0][3:0] mapping_o,
+  output logic [C-1:0][31:0] consumed_o,
+  input logic input_allow_i, input logic [C-1:0] operands_closed_i,
+  output logic input_offer_o,
+`endif
   input logic move_view_ok_i,
   output logic [31:0] move_offset_o, move_len_o,
 `endif
@@ -99,7 +110,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign move_len_o=bytes[ctx_i];
   // The table reader qualifies every row before making any one of them live.
   logic [C-1:0][5:0] permitted_phase;
-  wire r5_chain_supported=chain_valid_i && chain_i[0]==64'(permitted_phase[ctx_i]) && !chain_i[1][0];
+  logic [C-1:0] phase_waited;
+  wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
+      chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
+      (!chain_i[1][0] || phase_waited[ctx_i]);
 `endif
   event_key_t comp_key;logic comp_ok,ledger_publish,ledger_success;
   owner_t publish_owner;
@@ -153,6 +167,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [C-1:0][31:0] issued;
   wire producers_ready=(a[13][31:0] & ~issued[ctx_i])==0;
 `ifdef CN_CU_MULTI
+  wire input_allowed=input_allow_i;
+  assign input_offer_o=inbound && move_offer[ctx_i];
+`elsif CN_CU_R5_EXEC
   wire input_allowed=input_allow_i;
   assign input_offer_o=inbound && move_offer[ctx_i];
 `else
@@ -209,6 +226,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [C-1:0] pending_park,release_valid,wait_success;event_key_t [C-1:0] park_key,release_key;
   logic [C-1:0][31:0] consumed;
 `ifdef CN_CU_MULTI
+  assign consumed_o=consumed;
+`elsif CN_CU_R5_EXEC
   assign consumed_o=consumed;
 `endif
   logic [C-1:0][1:0] phases;
@@ -312,6 +331,38 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign budget[c]=2'(task_pairs_i[c]);
     assign phase_fire[c]=selected && control_fire && phase_req;
 `ifdef CN_CU_R5_EXEC
+    // The grant reserves capacity. Only its own successful WAIT authorizes
+    // an operand read, even if a later event reuses the same local ID.
+    assign granted_phase_o[c]=phase_waited[c] ? permitted_phase[c] : 6'h3f;
+    always_ff @(posedge clk) begin
+      if(!rst_n || entry_i[c] || phase_fire[c] || phase_release[c]) phase_waited[c]<=0;
+      else if(active[c] && wait_success[c] && release_key[c]==phase_keys[c]) phase_waited[c]<=1;
+    end
+`ifndef CN_CU_MULTI
+    assign phase_id_o[c]=active[c] ? grant_id[c] : '0;
+    for(genvar s=0;s<2;s++) assign mapping_o[c][s]=4'(mapping[c][s]);
+`endif
+    // A fill may precede AM acquisition. Its anticipated chain occurrence
+    // becomes live on the corresponding accepted open, never on a selector.
+    for(genvar b=0;b<10;b++) begin : g_occurrence
+      logic [63:0] opened;
+      always_ff @(posedge clk) begin
+        if(!rst_n || entry_i[c]) opened<='0;
+        else if(open_o[c] && chain_ordinal_i==6'(b)) opened<=opened+64'd1;
+      end
+      assign incarnation_o[c][b]=active_chains_o[c][b] ? opened : opened+64'd1;
+    end
+    always_comb begin
+      parent_route_o[c]='0;
+      parent_txn_o[c]='0;
+      for(int s=0;s<CHAINS;s++) begin
+        if(live_lease[c] && started[c][s] && !chain_closing[c][s] &&
+           chain_numbers[c][s]==parent_chain_o[c]) begin
+          parent_route_o[c]=4'(routes[c][s]);
+          parent_txn_o[c]=chain_tags[c][s];
+        end
+      end
+    end
     always_ff @(posedge clk) begin
       if(!rst_n || entry_i[c] || phase_release[c]) permitted_phase[c]<=0;
       else if(phase_fire[c]) permitted_phase[c]<=phase_ordinal_i;

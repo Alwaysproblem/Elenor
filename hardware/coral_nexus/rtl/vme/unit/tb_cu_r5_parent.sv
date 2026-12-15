@@ -16,6 +16,10 @@ module tb_cu_r5_parent;
   bit [3:0][63:0] tag;
   wire [1:0][3:0] bad;
   wire [1:0] done;
+  wire [1:0][3:0][31:0] slice_index;
+  wire [1:0][3:0][4:0] first_row;
+  wire [1:0][3:0][5:0] rows;
+  wire [1:0][3:0] paired;
   integer checks;
   // These values come from w5_c048_mode_tables_v1.json, not the DUT decoder.
   localparam logic [31:0] FP=12321, BF=12322, FVT=210, BVT=457;
@@ -26,7 +30,9 @@ module tb_cu_r5_parent;
       .parent_i(parent),.shape_i(shape),.selected_i(selected),.accept_i(accept),.valid_i(valid),
       .fire_i(fire),.tn_i(is_tn),.prev_vl_i(previous),.accept_tag_i(tag),.tag_i(tag),
       .accept_pc_i(pc),.pc_i(pc),.mtype_i(mt),.vtype_i(vt),.drain_i(tss),.accept_step_i(kind),
-      .step_i(kind),.tile_i('0),.vl_i(vl),.reject_o(bad[m]),.drained_o(done[m]));
+      .step_i(kind),.tile_i('0),.vl_i(vl),.reject_o(bad[m]),
+      .slice_o(slice_index[m]),.first_row_o(first_row[m]),.rows_o(rows[m]),.paired_o(paired[m]),
+      .drained_o(done[m]));
   end
   task automatic tick; #2;clk=1;#2;clk=0;#1;endtask
   task automatic check(input bit ok,input string message);
@@ -88,6 +94,21 @@ module tb_cu_r5_parent;
     end
     check(done==3,"all active rows");
     entry=1;tick();check(done==0,"new owner retains no drain");
+    // Reuse this logical ordinal for 2+2+1. Neither a stalled settlement
+    // nor a held selector consumes the first row of the next group.
+    entry=0;shape[1]=1;shape[8]=2;open=1;tick();open=0;
+    cfg(VME_OP_MSET,FP,FVT);cfg(VME_OP_MSET_DIM,FP,FVT);
+    start_parent(0,16,0);resolve(0,"preload seed");
+    cfg(VME_OP_MSET,BF,BVT);cfg(VME_OP_MSET_DIM,BF,BVT);
+    for(int k=0;k<5;k++) begin
+      if(k==2) begin start_parent(1,11,0);resolve(0,"held next group",0);end
+      start_parent(1,11,0);
+      for(int m=0;m<2;m++) begin
+        check(!paired[m][2] && slice_index[m][2]==k/2 && first_row[m][2]==5'(k%2) &&
+              rows[m][2]==(k==4 ? 6'd1 : 6'd2),"wrong accepted slice");
+      end
+      resolve(0,"accepted preload");
+    end
     // Export the decoded set, including all disallowed transitions, for comparison to both JSONs.
     for(int i=0;i<7;i++) for(int j=0;j<7;j++)
       $display("TRANSITION %0d %0d %0d",i,j,cu_r5_transition(3'(i),3'(j)));

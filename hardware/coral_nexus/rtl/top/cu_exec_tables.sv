@@ -1,7 +1,14 @@
 // Execution tables. The trusted native projection is copied in order, once per counted physical
 // A/B slot. No partial stream is visible. PROGRAM CAM indices need not equal linked slot indices.
 `timescale 1ns/1ps
-module cu_exec_tables #(
+`ifdef CN_CU_R5_EXEC
+`include "cu_r5_slice.svh"
+`endif
+module cu_exec_tables
+`ifdef CN_CU_R5_EXEC
+  import cu_r5_slice_pkg::*;
+`endif
+#(
   parameter int SLOTS=2, SLOT_BYTES=4096, INSTANCES=1,
   localparam int PAIR_W=INSTANCES==1 ? 1 : 2,
 `ifdef CN_CU_R5_EXEC
@@ -37,11 +44,8 @@ module cu_exec_tables #(
   input logic move_inbound_i,
   input logic [31:0] move_offset_i, move_len_i, move_pc_i,
   output logic move_view_ok_o,
-`ifdef CN_CU_MULTI
+  output cu_r5_slice_pkg::source_t sources_o[SLOTS][10],
   output logic [SLOTS-1:0] stream_o,
-  output logic input_match_o,input_slot_o,input_group_o,input_side_o,
-  output logic [5:0] input_block_o,
-`endif
 `elsif CN_CU_MULTI
   output logic [8:0][63:0] operation_o, output logic operation_valid_o,
   output logic [SLOTS-1:0] stream_o,
@@ -276,24 +280,80 @@ module cu_exec_tables #(
   end
 `ifdef CN_CU_R5_EXEC
   for(genvar s=0;s<SLOTS;s++) begin : g_r5_slot_ok
+    source_t slot_sources[MAX_CHAINS];
+    logic slot_stream;
+    for(genvar c=0;c<MAX_CHAINS;c++) begin : g_r5_src_out
+      assign sources_o[s][c]=slot_sources[c];
+    end
+    assign stream_o[s]=slot_stream;
     always_comb begin : check_r5_slot
-      logic ok,tail,op_seed,op_mac,op_drain;
-      logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2;
+      logic ok,tail,preload,op_seed,op_mac,op_drain;
+      logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2,has_preload;
+      logic [ROWS-1:0] phase_owned;
+      logic [5:0] n_phases,n_chains_act;
+      logic [63:0] phase_inst[ROWS];
+      logic [63:0] chain_slot_raw[MAX_CHAINS];
+      logic [MAX_CHAINS-1:0] chain_slot_bit;
+      logic [13:0][63:0] act;
       logic [18:0][63:0] ch;
+      logic [5:0][63:0] va,vb;
       logic [7:0][63:0] op;
       logic [3:0] op_ch;
       logic [2:0] op_mode;
-      ok=complete[s] && chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS);
-      tail=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
-      has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;
-      ch='0;op='0;op_ch='0;op_mode=R5_NONE;
+      logic [63:0] a_row,b_row,a_span,b_span,va_end,vb_end,a_base,b_base;
+      logic slot_ok;
+      ok=complete[s] && actions_o[s]<=6'(ROWS) && views_o[s]>=6'd1 && views_o[s]<=6'(ROWS) &&
+         chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS);
+      tail=1'b0;preload=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
+      has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;has_preload='0;
+      phase_owned='0;n_phases='0;n_chains_act='0;
+      for(int r=0;r<ROWS;r++) phase_inst[r]=64'd0;
+      for(int c=0;c<MAX_CHAINS;c++) begin
+        chain_slot_raw[c]=64'd0;
+        chain_slot_bit[c]=1'b0;
+        slot_sources[c]='0;
+      end
+      act='0;ch='0;va='0;vb='0;op='0;op_ch='0;op_mode=R5_NONE;
+      a_row=64'd0;b_row=64'd0;a_span=64'd0;b_span=64'd0;
+      va_end=64'd0;vb_end=64'd0;a_base=64'd0;b_base=64'd0;
+      slot_ok=1'b0;slot_stream=1'b0;
       if(ok) begin
+        for(int r=0;r<ROWS;r++) begin
+          if(r<int'(actions_o[s])) begin
+            act=actions[s][r];
+            if(act[0]>64'd1 || act[1]>64'd1 || act[2]>64'd1 || act[3]>64'd1 ||
+               !$onehot({act[3][0],act[2][0],act[1][0],act[0][0]})) begin
+              ok=1'b0;
+            end else if(act[2][0]) begin
+              if(pairs_o[s]=='0 || act[9]==64'd0 || act[9]>64'(pairs_o[s])) begin
+                ok=1'b0;
+              end else begin
+                phase_inst[n_phases[4:0]]=act[9];
+                n_phases=n_phases+6'd1;
+              end
+            end else if(act[3][0]) begin
+              if(pairs_o[s]=='0 || act[10]>=64'(pairs_o[s]) || act[11]>=64'd2 ||
+                 n_chains_act>=6'(MAX_CHAINS)) begin
+                ok=1'b0;
+              end else begin
+                chain_slot_raw[n_chains_act[3:0]]=act[10];
+                chain_slot_bit[n_chains_act[3:0]]=act[10][0];
+                n_chains_act=n_chains_act+6'd1;
+              end
+            end
+          end
+        end
+        if(n_chains_act!=6'(chains_o[s])) ok=1'b0;
+        if((pairs_o[s]!='0) != (n_phases!=6'd0)) ok=1'b0;
         for(int c=0;c<MAX_CHAINS;c++) begin
           if(c<int'(chains_o[s])) begin
             ch=chains[s][c];
-            if(ch[1]!=64'd0 || ch[2]>64'd1) begin
+            if(ch[0]>=64'(n_phases) || ch[1]>64'd1 || ch[2]>64'd1) begin
               ok=1'b0;
             end else begin
+              if(chain_slot_raw[c]>=phase_inst[ch[0][4:0]]) ok=1'b0;
+              phase_owned[ch[0][4:0]]=1'b1;
+              preload=ch[1][0];
               tail=ch[2][0];
               if(tail) begin
                 if(ch[3]!=64'd12 || ch[4]<64'd1 || ch[4]>64'd16 ||
@@ -304,9 +364,59 @@ module cu_exec_tables #(
                   ok=1'b0;
               end
               if(ch[5]<64'd1 || ch[5]>64'hffff_ffff) ok=1'b0;
-              for(int w=8;w<19;w++) if(ch[w]!=64'd0) ok=1'b0;
+              if(!preload) begin
+                for(int w=8;w<19;w++) if(ch[w]!=64'd0) ok=1'b0;
+              end else begin
+                has_preload[c]=1'b1;
+                a_row=ch[3]<<1;
+                b_row=ch[4]<<1;
+                if(ch[8]<64'd1 || ch[8]>64'd32 || ch[8]>ch[5] ||
+                   ch[8]*a_row>64'd1024 || ch[8]*b_row>64'd1024 ||
+                   ch[9]>=64'(views_o[s]) || ch[10]>=64'(views_o[s])) begin
+                  ok=1'b0;
+                end else begin
+                  va=views[s][ch[9][4:0]];
+                  vb=views[s][ch[10][4:0]];
+                  if(va[4]!=64'd1 || vb[4]!=64'd1 || va[5]>64'd1 || vb[5]>64'd1 ||
+                     va[0]>64'(frame_o[s]) || va[1]==64'd0 || va[1]>64'(frame_o[s])-va[0] ||
+                     vb[0]>64'(frame_o[s]) || vb[1]==64'd0 || vb[1]>64'(frame_o[s])-vb[0] ||
+                     va[2]>=va[3] || va[3]>64'(SLOT_BYTES) || va[2][1:0]!=2'b00 || va[3][1:0]!=2'b00 ||
+                     vb[2]>=vb[3] || vb[3]>64'(SLOT_BYTES) || vb[2][1:0]!=2'b00 || vb[3][1:0]!=2'b00) begin
+                    ok=1'b0;
+                  end else begin
+                    va_end=va[0]+va[1];
+                    vb_end=vb[0]+vb[1];
+                    if(stack_low_o[s]<stack_top_o[s] &&
+                       ((va[0]<64'(stack_top_o[s]) && 64'(stack_low_o[s])<va_end) ||
+                        (vb[0]<64'(stack_top_o[s]) && 64'(stack_low_o[s])<vb_end)))
+                      ok=1'b0;
+                    if(ch[11]>64'hffff_ffff || ch[12]>64'hffff_ffff ||
+                       ch[13]>64'hffff_ffff || ch[14]>64'hffff_ffff ||
+                       ch[13]<a_row || ch[14]<b_row ||
+                       ch[11][0] || ch[12][0] || ch[13][0] || ch[14][0] ||
+                       va[0][0] || vb[0][0]) begin
+                      ok=1'b0;
+                    end else begin
+                      a_span=(ch[5]-64'd1)*ch[13]+a_row;
+                      b_span=(ch[5]-64'd1)*ch[14]+b_row;
+                      if(ch[11]>va[1] || a_span>va[1]-ch[11] ||
+                         ch[12]>vb[1] || b_span>vb[1]-ch[12])
+                        ok=1'b0;
+                    end
+                    if(ch[15]>=ch[16] || ch[17]>=ch[18] ||
+                       ch[15][1:0]!=2'b00 || ch[16][1:0]!=2'b00 ||
+                       ch[17][1:0]!=2'b00 || ch[18][1:0]!=2'b00 ||
+                       ch[15]<va[2] || ch[16]>va[3] || ch[17]<vb[2] || ch[18]>vb[3] ||
+                       (ch[15]<ch[18] && ch[17]<ch[16]))
+                      ok=1'b0;
+                  end
+                end
+              end
             end
           end
+        end
+        for(int p=0;p<ROWS;p++) begin
+          if(p<int'(n_phases) && !phase_owned[p]) ok=1'b0;
         end
         for(int r=0;r<ROWS;r++) begin
           if(r<int'(operations_o[s])) begin
@@ -356,10 +466,51 @@ module cu_exec_tables #(
           if(c<int'(chains_o[s])) begin
             if(!has_seed[c] || !has_mac[c] || !has_drain[c]) ok=1'b0;
             if(!(has_tk1[c] || (has_tk2[c] && !chains[s][c][5][0]))) ok=1'b0;
+            if(has_preload[c] && !has_tk1[c] && chains[s][c][8][0]) ok=1'b0;
           end
         end
       end
-      supported_o[s]=exec_i && complete[s] && live_physical[s] && !revoked[s] && !fault_o && ok;
+      slot_ok=exec_i && complete[s] && live_physical[s] && !revoked[s] && !fault_o && ok;
+      supported_o[s]=slot_ok;
+      slot_stream=slot_ok && (|has_preload);
+      if(slot_ok) begin
+        for(int c=0;c<MAX_CHAINS;c++) begin
+          if(c<int'(chains_o[s])) begin
+            ch=chains[s][c];
+            slot_sources[c].valid=ch[1][0];
+            slot_sources[c].slot=chain_slot_bit[c];
+            slot_sources[c].phase=ch[0][5:0];
+            slot_sources[c].k=ch[5][31:0];
+            if(ch[1][0]) begin
+              va=views[s][ch[9][4:0]];
+              vb=views[s][ch[10][4:0]];
+              a_base=va[0]+ch[11];
+              b_base=vb[0]+ch[12];
+              slot_sources[c].slice_k=ch[8][5:0];
+              slot_sources[c].src[0]='{
+                base:a_base[31:0],
+                stride:ch[13][31:0],
+                pc_begin:ch[15][31:0],
+                pc_end:ch[16][31:0],
+                bytes:{ch[3][4:0],1'b0},
+                writable:va[5][0],
+                view_begin:va[2][31:0],
+                view_end:va[3][31:0]
+              };
+              slot_sources[c].src[1]='{
+                base:b_base[31:0],
+                stride:ch[14][31:0],
+                pc_begin:ch[17][31:0],
+                pc_end:ch[18][31:0],
+                bytes:{ch[4][4:0],1'b0},
+                writable:vb[5][0],
+                view_begin:vb[2][31:0],
+                view_end:vb[3][31:0]
+              };
+            end
+          end
+        end
+      end
     end
   end
   wire slot_live=supported_o[query_slot_i];
@@ -409,17 +560,8 @@ module cu_exec_tables #(
     for(int i=0;i<ROWS;i++) if(i<int'(query_action_i) && actions[query_slot_i][i][2][0]) phase_ordinal_o++;
 `endif
   end
-`ifdef CN_CU_R5_EXEC
+`ifndef CN_CU_R5_EXEC
 `ifdef CN_CU_MULTI
-  // v3 VRF never infers preload from events.after; preload remains closed until T029.
-  assign stream_o='0;
-  assign input_match_o=1'b0;
-  assign input_slot_o=1'b0;
-  assign input_group_o=1'b0;
-  assign input_side_o=1'b0;
-  assign input_block_o='0;
-`endif
-`elsif CN_CU_MULTI
   // Physical slot indexes match query_slot_i, not the order of the CAM.
   // No direct chain -> inbound MOVE edge means the original VRF path.
   for(genvar s=0;s<SLOTS;s++) begin : g_stream
@@ -450,5 +592,6 @@ module cu_exec_tables #(
     input_block_o=input_match_o ? target.ordinal : '0;
     input_side_o=input_match_o && action_o[5][4:0]>peer_binding;
   end
+`endif
 `endif
 endmodule

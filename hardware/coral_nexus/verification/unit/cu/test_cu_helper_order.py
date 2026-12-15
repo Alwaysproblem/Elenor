@@ -133,12 +133,18 @@ def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory
     "CU_R5_TABLE_ASSERT",
     3,
     tmp_path_factory,
-    extra_sources=("+define+CN_CU_EXEC_N1", "+define+CN_CU_R5_EXEC", "-I/work/coralnpu/nexus/scalar"),
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "+define+CN_CU_R5_EXEC",
+      "-I/work/coralnpu/nexus/scalar",
+      "-I/rtl/scalar",
+    ),
     headers=(
       cu_freeze.SEAL,
       H / "protocol/cu_exec_v3.json",
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "rtl/scalar/cu_r5_modes.svh",
+      H / "rtl/scalar/cu_r5_slice.svh",
     ),
     card="T024",
   )

@@ -302,6 +302,10 @@ _NEXUS_CU_EXEC_RTL_MODULES = [
     "vme/cu_owner_gate.sv",
     "vme/cu_r5_mode_gate.sv",
     "vme/cu_r5_parent_check.sv",
+    "vme/cu_r5_slice_release_gate.sv",
+    "memory/cu_operand_ingress.sv",
+    "vme/cu_operand_gate.sv",
+    "vme/cu_operand_store.sv",
     "vme/vme_phase_select.sv",
     "vme/vme_phase_group.sv",
     "top/cu_entry_class_gate.sv",
@@ -321,6 +325,7 @@ verilog_library(
         "top/cu_probe_inc.svh",
         "scalar/cu_exec_carriers.svh",
         "scalar/cu_r5_modes.svh",
+        "scalar/cu_r5_slice.svh",
     ],
     deps = [":nexus_tile_shared_rtl"],
 )
@@ -399,11 +404,8 @@ genrule(
 verilog_library(
     name = "nexus_cu_multi_routes",
     srcs = [
-        "memory/cu_operand_ingress.sv",
         "vme/cu_am_gate.sv",
         "vme/cu_am_readout.sv",
-        "vme/cu_operand_gate.sv",
-        "vme/cu_operand_store.sv",
         "vme/cu_parent_route.sv",
         "vme/cu_route_gate.sv",
     ],

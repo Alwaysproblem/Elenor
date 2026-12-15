@@ -205,3 +205,26 @@ done
 **2026-12-15 [静态收据](../../../out/coral_nexus/T029/slice-Z8KjuL/receipt.json)。** 3 组双槽分别重建两次，ELF、控制面、策略和证明字节相同。13 个错误程序或策略被 seal 和 Loader 拒绝，另检验预读下一组可行、跨两组提前覆盖不可行。移除源寄存器、PC、代次递增或重复行保护的 [4 个生产变异](../../../out/coral_nexus/T029/slice-Z8KjuL/mutants.json)全部检出。[Lean 抽象模型](../../../hardware/coral_nexus/verification/formal/cu/R5Slices.lean)冷重放覆盖连续片、消费边界、交替和复用前提，不是 RTL 等价证明。`sources verify` 230 项与 `cu verify` 通过。CU/W5/W7 共 1,379 项通过；隔离 validator 1,834 项通过（含容器补跑 29 项），1 项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
 
 归档 `~/.local/share/coral-nexus/archives/T029/slice-Z8KjuL.tar.gz`，SHA-256 `1875e1a5a32cad1565d1f00ab5186a15617a1cdea3e4f93b3cb0ea12fdcb1e79`。空目录解包后执行 `bash out/coral_nexus/T029/slice-Z8KjuL/archive.sh replay`，断网只读两次重算一致；逐一撤去 ELF、进展报告、对照控制面、表字节、C 读取器、公理记录或变异结果均返回 2。
+
+### T030：预装交接与回收
+
+**怎样运行。** v3 预装可以在已授权的单 Tile 开发库上执行。按上面的 `CN_BUILD_CU_R5=1` 建库和 `cn package` 封包；N=3 的[短尾](../../../hardware/coral_nexus/kernels/bindings/cu_preload_tail_n3_v3.yaml)和[两组预读](../../../hardware/coral_nexus/kernels/bindings/cu_preload_ahead_n3_v3.yaml)分别使用原版 TK1、TK2。旧 v1/v2 不经过此路径。下例使用同次归档的输入、库与构建收据；换物化树时必须重新建库并更新输入清单中的收据摘要。
+
+```bash
+H=hardware/coral_nexus
+E=out/coral_nexus/T030/load-aQcBGD
+O=$(mktemp -d out/coral_nexus/r5-preload-XXXXXX)
+"$H/scripts/cn.sh" cosim --scenario "$E/trial-2/plans/pre32_ahead.yaml" \
+  --config "$H/configs/cu_c2_n3.yaml" --backend rtl --rtl-tile-mask 0x1 \
+  --library "$E/libs/n3/libcn_cosim.so" --out "$O/run"
+```
+
+**谁能覆盖什么。** `MOVE` 可以先于授予；受理读时必须已成功等待对应阶段和输入事件。按实际槽的读窗口、完整行区间、进度、链次与槽映射确认唯一去向。跨线的两拍按同一父指令重组，不把一次响应当作整行。共享输入要等全部消费者交接最后一行才可重写；此时 Frame 仍在用。交接后，每次实际写入覆盖 1–4 个有效字节，最后一字到达才可读该行。只有实际 MAC 消费才能推进 K。最后一步对应的 VMERT（VME 返回）和本组其他引用都结清，后续片才能复用同一组；AM 的 END 与 W6 终态仍独立。
+
+**如何排除 VRF 旁路。** [两组预读程序](../../../hardware/coral_nexus/kernels/library/cu/cu_preload_ahead_n3_v3.S)连续两次装入相同的向量寄存器，再连续发两次 TK2。第一步所需的 A、B 已不在寄存器中。实测保留站输入与封印输入逐字相同，错误地将第二对 K 重算两次得到另一份 Y。[13 组正常窗](../../../out/coral_nexus/T030/load-aQcBGD/trial-2/verified.json)逐项复核 Y、两类 flags、退休与服务；上述公开命令返回 1、`DONE / NOT_EVALUATED`，独立数值复评才给出功能结论。N=3 短尾每窗 10 次行交接、60 次有效写（230 B）、5 次消费、3 次组释放；N=1 不借用多实例探针计数。K=32 分 8 片与 16 片均写 512 字、消费 16 次、交付相同的 512 B。另有 [5 组延迟窗](../../../out/coral_nexus/T030/load-aQcBGD/trial-2/stalls.json)：单拍读及消费各延迟 64 拍，跨线末行两次各延迟 64 拍。比较各阶段顺序和同组依赖，不要求不同组的独立事件保持全局顺序。
+
+**反证与证明边界。** [台架](../../../out/coral_nexus/T030/load-aQcBGD/gates/mutants/r5_operand.json)跨两个实例核对 52 行、14 次消费和 10 次组释放，检出共享源提前解锁、串事务、首字提前有效和只等最后返回四种变异。[释放门](../../../out/coral_nexus/T030/load-aQcBGD/gates/formal/slice_release/cold/result.json)、操作数就绪门、模式门经 LeanHardware 冷重放；忽略早一步未归还引用的实现无法通过同一证明。时序导入仍为 `BLOCKED`：读入和存储模块受四态端口布局限制，展开核受 `rs_cleared_rob_cnt_i` 的端口默认值限制。Verilator 还报告回收链 `UNOPTFLAT`：账本在同一组合块计算占用与发布，前者仅取决于寄存状态。未据此宣称时序收敛、长 K 共同拍或吞吐达标。
+
+**2026-12-15 [功能收据](../../../out/coral_nexus/T030/load-aQcBGD/receipt.json)。** 两个 C 读取器接受 16 个合法槽，均拒绝 72 张破坏表。旧版仿射和双 Context 共 13 例，其中缺策略一例在驱动前拒绝。`sources verify` 233 项、`cu verify` 通过；W2/W3/CU/W5/W7 分别 244/179/33/678/668 项，去重后 1,793 项通过，含 W3 容器补跑一项。隔离 validator 1,834 项通过，含按 ID 补跑的 29 个 ABI 用例；一项 prefill 不适用。改动文件钩子通过，全仓钩子保留基线失败。
+
+归档 `~/.local/share/coral-nexus/archives/T030/load-aQcBGD.tar.gz`，SHA-256 `a5b507d2eb1784d4b9da34699865cbd56d8dfd2d5c3ff511c868a10636e0be45`。空目录解包后执行 `bash out/coral_nexus/T030/load-aQcBGD/archive.sh replay`，断网只读两次重算一致，逐一撤去 10 个关键成员均返回 2。原始窗口在 `trial-2/runs/` 和 `trial-2/stalls/`；[反汇编与 Perfetto](../../../out/coral_nexus/T030/load-aQcBGD/trial-2/derived/)按 DUT 拍对齐。

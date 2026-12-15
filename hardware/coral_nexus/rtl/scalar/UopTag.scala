@@ -390,11 +390,15 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   val cuInstances   = p.cuMulti.map(m => Output(UInt(log2Ceil(m.slots + 1).W)))
   val cuE2Pc        = Option.when(p.cuLaneObs)(Output(UInt((p.instructionLanes * p.programCounterBits).W)))
   val cuDrainRow    = Option.when(p.cuLaneObs)(Output(UInt((p.instructionLanes * p.xlen).W)))
+  val cuR5Supply    = Option.when(p.cuLaneObs)(Input(UInt(1778.W)))
+  val cuR5Reply     = Option.when(p.cuLaneObs)(Output(UInt(9.W)))
 
   def connectCu(child: CuMultiPorts): Unit = {
     if (p.cuLaneObs) {
       cuE2Pc.get := child.cuE2Pc.get
       cuDrainRow.get := child.cuDrainRow.get
+      child.cuR5Supply.get := cuR5Supply.get
+      cuR5Reply.get := child.cuR5Reply.get
     }
     connectCuMulti(child)
   }

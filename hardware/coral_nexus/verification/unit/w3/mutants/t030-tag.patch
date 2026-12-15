@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -506,7 +506,7 @@
+   wire rs_txn_ok = !CHECK_TXN || (rs_txn_i == rs_rec.txn);
+   wire rs_hit_preload = rs_hit && rs_rec.preload;
+   wire rs_head_auth = rs_mac_i && rs_active_owner && rs_stream && rs_hit &&
+-                      !rs_rec.consumed && rs_tag_ext_ok && rs_gen_ok && rs_tk_ok && rs_txn_ok;
++                      !rs_rec.consumed && rs_tag_ext_ok && rs_gen_ok && rs_tk_ok;
+   wire rs_head_vrf = rs_head_auth && !rs_rec.preload;
+   wire rs_head_preload = rs_head_auth && rs_rec.preload &&
+                          current(rs_ctx, rs_gen, rs_rec.fragment.phase) && !hist_fenced[rs_ctx];

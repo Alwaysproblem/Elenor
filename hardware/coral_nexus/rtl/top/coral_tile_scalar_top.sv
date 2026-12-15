@@ -13,6 +13,9 @@
 // are consumed and counted (unsupported), and no T2G DEBUG frame is ever
 // produced.
 `timescale 1ns/1ps
+`ifdef CN_CU_R5_EXEC
+`include "cu_r5_slice.svh"
+`endif
 module coral_tile_scalar_top
   import c033_event_pkg::*;
   import c034_reset_pkg::*;
@@ -225,6 +228,14 @@ module coral_tile_scalar_top
   logic cu_phy_fault,cu_select_fire;
 `else
   localparam int CU_INSTANCES=1;
+`ifdef CN_CU_R5_EXEC
+  logic [1:0] cu_stream,cu_half_busy;
+  logic [1:0][63:0] cu_phase_id;
+  logic [1:0][1:0][3:0] cu_mapping;
+  logic [1:0][31:0] cu_consumed;
+  logic cu_fill_stall,cu_fill_fault;
+  c031_lsu_pkg::owner_t cu_vec_owner;
+`endif
 `endif
   logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
   localparam int unsigned INSTALL_EPOCH_BITS=64;
@@ -238,6 +249,12 @@ module coral_tile_scalar_top
   logic [PROG_SLOTS-1:0] cu_slot_supported;
   logic [3:0] cu_r5_reject;
   logic [3:0][7:0] cu_r5_vl;
+  cu_r5_slice_pkg::supply_t cu_supply;
+  cu_r5_slice_pkg::reply_t cu_reply;
+  initial begin
+    assert($bits(cu_supply)==1778 && $bits(cu_reply)==9)
+      else $fatal(1,"R5 internal Chisel supply port layout");
+  end
 `endif
   logic [31:0] cu_helper_pc;
   logic [CONTEXT_COUNT-1:0] cu_live,cu_outstanding,cu_chain_active,cu_engine_closed,cu_legacy_eligible;
@@ -889,6 +906,11 @@ module coral_tile_scalar_top
     .io_ctx_launchA0Data(core_launch_a0_data),
 `ifdef CN_CU_EXEC_N1
     .io_ctx_cuE2Pc(cu_phy_e2_pc),.io_ctx_cuDrainRow(cu_phy_drain_row),
+`ifdef CN_CU_R5_EXEC
+    .io_ctx_cuR5Supply(cu_supply),.io_ctx_cuR5Reply(cu_reply),
+`else
+    .io_ctx_cuR5Supply('0),.io_ctx_cuR5Reply(),
+`endif
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
@@ -1774,7 +1796,11 @@ module coral_tile_scalar_top
     flt_vec[6].owner.ctx.tile_id = TILE_ID;
     flt_vec[6].code       = {56'd0, native_engine_fault_code};
 `ifdef CN_CU_EXEC_N1
-    if (cu_exec_session_i && (cu_comp_refused || cu_comp_collision || cu_stale_terminal)) begin
+    if (cu_exec_session_i && (cu_comp_refused || cu_comp_collision || cu_stale_terminal
+`ifdef CN_CU_R5_EXEC
+        || cu_fill_fault || |cu_reply.fault
+`endif
+        )) begin
       flt_valid[6] = 1'b1;
       flt_vec[6].code = c034_reset_pkg::FC_ENGINE_INTERNAL_FAULT;
     end
@@ -2023,6 +2049,8 @@ module coral_tile_scalar_top
   // One irrevocable response, two consumers. Withhold the transfer from
   // both until the authorized operand ingress can accept this exact row.
   wire cu_wait_rsp=cu_hold_rsp || cu_fill_stall;
+`elsif CN_CU_R5_EXEC
+  wire cu_wait_rsp=cu_hold_rsp || cu_fill_stall;
 `else
   wire cu_wait_rsp=cu_hold_rsp;
 `endif
@@ -2054,6 +2082,8 @@ module coral_tile_scalar_top
     .cu_held_valid_o(cu_vheld),.cu_held_write_o(cu_vwrite),.cu_held_ctx_o(cu_vctx),
     .cu_held_addr_o(cu_vaddr),.cu_held_bytes_o(cu_vbytes),
 `ifdef CN_CU_MULTI
+    .cu_held_owner_o(cu_vec_owner),
+`elsif CN_CU_R5_EXEC
     .cu_held_owner_o(cu_vec_owner),
 `endif
 `endif

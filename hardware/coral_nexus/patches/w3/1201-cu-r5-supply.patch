@@ -1,0 +1,373 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -403,7 +403,9 @@
+     if (p.cuLaneObs) {
+       moduleInterface += s"""
+         |    output [${instructionLanes * p.programCounterBits - 1}:0] cuE2Pc,
+-        |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,""".stripMargin
++        |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,
++        |    input [1777:0] cuR5Supply,
++        |    output [8:0] cuR5Reply,""".stripMargin
+     }
+ 
+     moduleInterface = moduleInterface.trim.stripSuffix(",") + "\n);\n"
+@@ -857,9 +859,20 @@
+       coreInstantiation +=
+         """      ,.cu_e2_pc_o(cuE2Pc),
+           |      .cu_drain_row_o(cuDrainRow)
++          |`ifdef CN_CU_R5_EXEC
++          |      ,.cu_r5_supply_i(cuR5Supply),
++          |      .cu_r5_reply_o(cuR5Reply)
++          |`endif
+           |""".stripMargin
+     }
+     coreInstantiation += "  );\n"
++    if (p.cuLaneObs) {
++      coreInstantiation +=
++        """`ifndef CN_CU_R5_EXEC
++          |  assign cuR5Reply = 9'd0;
++          |`endif
++          |""".stripMargin
++    }
+ 
+     if (p.enableVme) {
+       for (i <- 0 until instructionLanes) {
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -78,6 +78,10 @@
+ `elsif CN_CU_MULTI
+   output logic [127:0]  cu_e2_pc_o,
+   output logic [127:0]  cu_drain_row_o,
++`endif
++`ifdef CN_CU_R5_EXEC
++  input  logic [1777:0] cu_r5_supply_i,
++  output logic [8:0]    cu_r5_reply_o,
+ `endif
+ 
+   // Instruction input.
+@@ -592,6 +596,10 @@
+       .cu_fault_o(cu_fault_o),
+       .cu_instances_o(cu_instances_o),
+ `endif
++`ifdef CN_CU_R5_EXEC
++      .cu_r5_supply_i(cu_r5_supply_i),
++      .cu_r5_reply_o(cu_r5_reply_o),
++`endif
+       .ctx_gen_i(ctx_gen),
+       .ctx_fcsr_wr_valid_i(ctx_fcsr_wr_valid),
+       .ctx_fcsr_wr_fflags_i(ctx_fcsr_wr_fflags),
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -4,6 +4,10 @@
+ 
+ `ifndef RVV_ASSERT__SVH
+ `include "rvv_backend_sva.svh"
++`endif
++
++`ifdef CN_CU_R5_EXEC
++`include "cu_r5_slice.svh"
+ `endif
+ 
+ module rvv_backend #(
+@@ -55,6 +59,10 @@
+     cu_fault_o,
+     cu_instances_o,
+ `endif
++`ifdef CN_CU_R5_EXEC
++    cu_r5_supply_i,
++    cu_r5_reply_o,
++`endif
+     ctx_gen_i,
+     ctx_fcsr_wr_valid_i,
+     ctx_fcsr_wr_fflags_i,
+@@ -189,6 +197,10 @@
+     output  logic                                       cu_fault_o;
+     output  logic [2:0]                                 cu_instances_o;
+ `endif
++`ifdef CN_CU_R5_EXEC
++    input   logic [1777:0]                              cu_r5_supply_i;
++    output  logic [8:0]                                 cu_r5_reply_o;
++`endif
+     input   logic         [CONTEXT_COUNT-1:0][15:0] ctx_gen_i;
+     input   logic         [CONTEXT_COUNT-1:0]     ctx_fcsr_wr_valid_i;
+     input   logic         [CONTEXT_COUNT-1:0][4:0] ctx_fcsr_wr_fflags_i;
+@@ -290,6 +302,13 @@
+     
+ // rvv_backend is not active.(IDLE)
+     output  logic                                 rvv_idle;
++
++`ifdef CN_CU_R5_EXEC
++    import cu_r5_slice_pkg::*;
++`ifndef ZVT_ON
++    assign cu_r5_reply_o = '0;
++`endif
++`endif
+ 
+ // ---internal signals definition-------------------------------------
+   // RVV frontend to command queue
+@@ -1205,12 +1224,45 @@
+     cu_tag_t [CU_N-1:0] cu_drain_tag, cu_mode_tag;
+     logic [CU_N-1:0][CONTEXT_COUNT-1:0][5:0] cu_cleared;
+ 
++`ifdef CN_CU_R5_EXEC
++    supply_t cu_r5_supply_raw, cu_r5_supply;
++    reply_t  cu_r5_reply;
++    assign cu_r5_supply_raw = supply_t'(cu_r5_supply_i);
++    assign cu_r5_reply_o    = 9'(cu_r5_reply);
++    always_comb begin
++      cu_r5_supply = cu_r5_supply_raw;
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        if (c < 2) cu_r5_supply.cancel[c] = cu_r5_supply_raw.cancel[c] | zvt_cancel_eff[c];
++      end
++    end
++    cu_mask_t cu_fill_select, cu_fill_ready, cu_r5_busy, cu_r5_fault;
++    assign cu_fill_select = $onehot(cu_r5_supply.fill.route) &&
++                            (cu_r5_supply.fill.route >> CU_N) == '0 ?
++                            cu_mask_t'(cu_r5_supply.fill.route) : '0;
++    logic cu_r5_bad_route;
++    always_comb begin
++      cu_r5_bad_route = (|cu_r5_supply.fill.route) && !(|cu_fill_select);
++      for (int lane = 0; lane < 4; lane++) begin
++        if ((|cu_r5_supply.mac[lane].route) &&
++            (!$onehot(cu_r5_supply.mac[lane].route) ||
++             (cu_r5_supply.mac[lane].route >> CU_N) != '0))
++          cu_r5_bad_route = 1'b1;
++      end
++    end
++    assign cu_r5_reply = '{
++      ready: |(cu_fill_select & cu_fill_ready),
++      busy:  4'(cu_r5_busy),
++      fault: 4'(cu_r5_fault)
++    };
++    assign cu_fill_ready_o = cu_r5_reply.ready;
++`else
+     // The grant directs each actual VLE response to exactly one store.
+     // Its AM and therefore cu_owner_q may not be bound yet.
+     cu_mask_t cu_fill_select, cu_fill_ready;
+     assign cu_fill_select = $onehot(cu_fill_route_i) && (cu_fill_route_i >> CU_N) == '0 ?
+                             cu_mask_t'(cu_fill_route_i) : '0;
+     assign cu_fill_ready_o = |(cu_fill_select & cu_fill_ready);
++`endif
+ 
+     // One independent lifetime per E2 parent. Keep the route pinned through
+     // the scalar handshake or the final VRF retirement, not just execution.
+@@ -1346,7 +1398,11 @@
+         cu_owner_q <= cu_owner_d;
+         zvt_cancel_latch_q <= zvt_cancel_eff & cu_owner_busy;
+         if (cu_parent_fault || cu_dp_fault || |cu_instance_fault || vme_lsu_owner_err_o ||
++`ifdef CN_CU_R5_EXEC
++            cu_r5_bad_route)
++`else
+             (|cu_fill_route_i && !(|cu_fill_select)))
++`endif
+           cu_fault_o <= 1'b1;
+       end
+     end
+@@ -1367,6 +1423,16 @@
+       assign head_parent = cu_parent_q[cu_slot_t'(rs_head[0].rob_tag)];
+       assign head_match = cu_lookup(rs_head[0].rob_tag) == (cu_mask_t'(1) << i) &&
+                           rs_head[0].owner_id == cu_owner_q[i];
++`ifdef CN_CU_R5_EXEC
++      wire r5_mac = !rs_empty[0] && head_match && head_parent.mac &&
++                    !canceled && !trap_flush_rvv;
++      for (genvar k = 0; k < `ZVT_LMUL; k++) begin : g_child
++        // A full child ledger stalls only a drain, never the other bank's MAC.
++        assign rs_present[k] = !rs_empty[k] && (!head_parent.drain || child_ready) &&
++          (canceled || head_match) && rs_head[k].rob_tag == rs_head[0].rob_tag &&
++          rs_head[k].owner_id == cu_owner_q[i];
++      end
++`else
+       wire stream_mac = !rs_empty[0] && head_match && head_parent.stream && head_parent.mac &&
+                         !canceled && !trap_flush_rvv;
+       for (genvar k = 0; k < `ZVT_LMUL; k++) begin : g_child
+@@ -1375,6 +1441,7 @@
+           (canceled || head_match) && rs_head[k].rob_tag == rs_head[0].rob_tag &&
+           rs_head[k].owner_id == cu_owner_q[i] && (!stream_mac || rs_head[k].tk == 2);
+       end
++`endif
+       assign head_bad = !rs_empty[0] && !canceled &&
+         (!head_match || (head_parent.mac && !(|rs_empty) && !(&rs_present)));
+       for (genvar k = 0; k < `NUM_DP_UOP; k++) begin : g_push
+@@ -1440,6 +1507,56 @@
+       // advances K; only the matching last VMERT permits group reuse.
+       logic operand_ready;
+       logic [511:0] operand_a, operand_b;
++`ifdef CN_CU_R5_EXEC
++      logic operand_preload;
++      wire operand_head = r5_mac && (&rs_present);
++      cu_r5_operand_store #(.INSTANCE(i), .CHECK_TXN(1'b1)) u_operands (
++        .clk(clk), .rst_n(rst_n), .flush_i(trap_flush_rvv),
++        .generation_i(ctx_gen_i), .supply_i(cu_r5_supply),
++        .rs_mac_i(operand_head), .rs_tag_i(rs_head[0].rob_tag), .rs_tk_i(rs_head[0].tk),
++        .rs_txn_i(head_parent.txn),
++        .consume_i(rt_admit && r5_mac),
++        .commit_valid_i(cu_commit_valid_o[i]),
++        .commit_tag_i(retire_in.rob_tag),
++        .fill_ready_o(cu_fill_ready[i]), .busy_o(cu_r5_busy[i]),
++        .fault_o(cu_r5_fault[i]), .mac_ready_o(operand_ready),
++        .preload_o(operand_preload), .a_o(operand_a), .b_o(operand_b)
++      );
++      assign cu_operand_busy_o[i] = cu_r5_busy[i];
++
++      // Only withhold a complete RS offer, never a canceled child. A hold
++      // counts ready-input opportunities, not time spent awaiting A or B.
++      // Once offered, the head remains enabled through the final strip.
++      logic [31:0] hold_age_q;
++      logic offered_q;
++      wire operand_wait = operand_head && !operand_ready;
++      wire operand_offer = operand_head && operand_ready && rt_credit;
++      wire operand_hold = operand_offer && head_parent.hold && !offered_q &&
++                          hold_age_q < cu_hold_cycles_i;
++      assign rs_valid = r5_mac && (!operand_offer || operand_hold) ? '0 : rs_present;
++      always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++          hold_age_q <= '0;
++          offered_q <= 1'b0;
++        end else if (trap_flush_rvv || canceled || rs_pop[0]) begin
++          hold_age_q <= '0;
++          offered_q <= 1'b0;
++        end else if (operand_hold) hold_age_q <= hold_age_q + 1'b1;
++        else if (operand_offer) offered_q <= 1'b1;
++      end
++
++      // Preserve the entire native control path, including tail masks, and
++      // leave non-preload (VRF) MAC operands untouched in mixed programs.
++      always_comb begin
++        phy_head = rs_head;
++        if (operand_head && operand_ready && operand_preload) begin
++          for (int k = 0; k < `ZVT_LMUL; k++) begin
++            phy_head[k].vs2_data = operand_a[k*`VLEN +: `VLEN];
++            phy_head[k].vs1_data = operand_b[k*`VLEN +: `VLEN];
++          end
++        end
++      end
++`else
+       cu_operand_store u_operands (
+         .clk(clk), .rst_n(rst_n), .flush_i(trap_flush_rvv),
+         .cancel_i(zvt_cancel_eff), .stream_i(cu_stream_i),
+@@ -1493,6 +1610,7 @@
+           end
+         end
+       end
++`endif
+ 
+       // One key per accepted VTMV child. The response can arrive long after
+       // the RS has advanced, including during a different bank's PE launch.
+@@ -1593,6 +1711,9 @@
+       assign cu_busy_o[i] = cu_pending[i] || !rs_empty[0] || phy_busy || !expected_empty ||
+                             !retire_empty || !child_empty || !drain_empty || retire_vld || |flag_vld;
+       assign cu_instance_fault[i] = rt_fault || cu_mode_fault[i] || |flag_bad || head_bad ||
++`ifdef CN_CU_R5_EXEC
++        cu_r5_fault[i] ||
++`endif
+         |(rs_push & ~rs_ready) || |(rs_pop & ~rs_valid) || (rt_admit && !expected_ready) ||
+         (child_push && (|rs_pop[`ZVT_LMUL-1:1] || child_in.last != (int'(child_in.child) == `ZVT_LMUL-1))) ||
+         int'(reserved) + int'(occupied) > CU_RETURN_DEPTH ||
+@@ -2032,6 +2153,90 @@
+ 
+     // ZVT
+     assign uop_valid_rs2zvt = ~fifo_almost_empty_rs2zvt;
++`ifdef CN_CU_R5_EXEC
++    supply_t cu_r5_supply_raw, cu_r5_supply;
++    reply_t  cu_r5_reply;
++    assign cu_r5_supply_raw = supply_t'(cu_r5_supply_i);
++    assign cu_r5_reply_o    = 9'(cu_r5_reply);
++    always_comb begin
++      cu_r5_supply = cu_r5_supply_raw;
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        if (c < 2) cu_r5_supply.cancel[c] = cu_r5_supply_raw.cancel[c] | zvt_cancel_eff[c];
++      end
++    end
++
++    logic [1:0][15:0] n1_ctx_gen;
++    always_comb begin
++      n1_ctx_gen = '0;
++      for (int c = 0; c < CONTEXT_COUNT; c++) begin
++        if (c < 2) n1_ctx_gen[c] = ctx_gen_i[c];
++      end
++    end
++
++    wire n1_head_vtfmm  = uop_valid_rs2zvt[0] && !uop_rs2zvt[0].is_lsu &&
++                          uop_rs2zvt[0].uop_funct3 == OPFVV &&
++                          uop_rs2zvt[0].uop_funct6.ari_funct6 == VTXMMXTVV;
++    wire n1_head_cancel = zvt_cancel_eff[owner_slot(uop_rs2zvt[0].owner_id)];
++    wire n1_mac_active  = n1_head_vtfmm && !n1_head_cancel && !trap_flush_rvv;
++    logic n1_mac_full;
++    always_comb begin
++      n1_mac_full = n1_mac_active && (&uop_valid_rs2zvt) &&
++                    uop_rs2zvt[0].first_uop_valid &&
++                    uop_rs2zvt[`ZVT_LMUL-1].last_uop_valid;
++      for (int k = 1; k < `ZVT_LMUL; k++) begin
++        if (uop_rs2zvt[k].rob_tag != uop_rs2zvt[0].rob_tag ||
++            uop_rs2zvt[k].owner_id != uop_rs2zvt[0].owner_id)
++          n1_mac_full = 1'b0;
++      end
++    end
++
++    logic n1_fill_ready, n1_operand_busy, n1_operand_fault;
++    logic n1_operand_ready, n1_operand_preload;
++    logic [511:0] n1_operand_a, n1_operand_b;
++    logic [`ZVT_LMUL-1:0] uop_valid_zvt;
++    ZVT_RS_t [`ZVT_LMUL-1:0] uop_zvt;
++    wire n1_consume = n1_mac_full && (&(uop_valid_zvt & pop_zvt2rs)) && !zvt_mode_fault_o;
++
++    cu_r5_operand_store #(.INSTANCE(0), .CHECK_TXN(1'b0)) u_operands (
++      .clk(clk), .rst_n(rst_n), .flush_i(trap_flush_rvv),
++      .generation_i(n1_ctx_gen), .supply_i(cu_r5_supply),
++      .rs_mac_i(n1_mac_full), .rs_tag_i(uop_rs2zvt[0].rob_tag), .rs_tk_i(uop_rs2zvt[0].tk),
++      .rs_txn_i(32'd0),
++      .consume_i(n1_consume),
++      .commit_valid_i(vmeRtVld && vmeRtRdy && !vmeRt.isStore),
++      .commit_tag_i(vmeRt.rob_tag),
++      .fill_ready_o(n1_fill_ready), .busy_o(n1_operand_busy),
++      .fault_o(n1_operand_fault), .mac_ready_o(n1_operand_ready),
++      .preload_o(n1_operand_preload), .a_o(n1_operand_a), .b_o(n1_operand_b)
++    );
++
++    wire n1_operand_wait = n1_mac_full && !n1_operand_ready;
++    assign uop_valid_zvt = (n1_mac_active && (!n1_mac_full || !n1_operand_ready)) ? '0 : uop_valid_rs2zvt;
++    always_comb begin
++      uop_zvt = uop_rs2zvt;
++      if (n1_mac_full && n1_operand_ready && n1_operand_preload) begin
++        for (int k = 0; k < `ZVT_LMUL; k++) begin
++          uop_zvt[k].vs2_data = n1_operand_a[k*`VLEN +: `VLEN];
++          uop_zvt[k].vs1_data = n1_operand_b[k*`VLEN +: `VLEN];
++        end
++      end
++    end
++
++    wire n1_fill_select = (cu_r5_supply.fill.route == 4'b0001);
++    logic n1_bad_route;
++    always_comb begin
++      n1_bad_route = (|cu_r5_supply.fill.route) && !n1_fill_select;
++      for (int lane = 0; lane < 4; lane++) begin
++        if ((|cu_r5_supply.mac[lane].route) && (cu_r5_supply.mac[lane].route != 4'b0001))
++          n1_bad_route = 1'b1;
++      end
++    end
++    assign cu_r5_reply = '{
++      ready: n1_fill_select && n1_fill_ready,
++      busy:  {3'b000, n1_operand_busy},
++      fault: {3'b000, n1_operand_fault | n1_bad_route}
++    };
++`endif
+     zvt #(
+       .CONTEXT_COUNT                (CONTEXT_COUNT)
+     ) vme
+@@ -2046,8 +2251,13 @@
+       .zvt_mode_fault_tag_o         (zvt_mode_fault_tag_o),
+       .zvt_compute_done_o           (zvt_compute_done_o),
+       .zvt_state_committed_o        (zvt_state_committed_o),
++`ifdef CN_CU_R5_EXEC
++      .uopVld                       (uop_valid_zvt),
++      .uop                          (uop_zvt),
++`else
+       .uopVld                       (uop_valid_rs2zvt),
+       .uop                          (uop_rs2zvt),
++`endif
+       .uopRdy                       (pop_zvt2rs),
+       .res_vme2rvv_vld              (res_vme2rvv_vld),
+       .res_vme2rvv                  (res_vme2rvv),

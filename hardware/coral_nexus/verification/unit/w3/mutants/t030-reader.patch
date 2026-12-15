@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -641,7 +641,7 @@
+   wire fill_fire = fill_offer && fill_ready_i;
+   // Final handoff of a locked source range (only when its last consumer hands
+   // off its last covered row; never on an earlier consumer's completion).
+-  wire half_release = fill_fire && (moves[rsp_c][rsp_mv].rem_rows == 37'd1);
++  wire half_release = fill_fire && ((moves[rsp_c][rsp_mv].rem_rows == 37'd1 || next_base_slice*sources_i[rsp_c][rsp_ch_safe].slice_k >= sources_i[rsp_c][rsp_ch_safe].k));
+ 
+   always_comb begin : comb_fill_out
+     fill_o = '0;

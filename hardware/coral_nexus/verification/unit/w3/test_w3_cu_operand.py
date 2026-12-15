@@ -42,6 +42,46 @@ SPEC = Slice(
   host_sources=(Path(__file__), W3.parent / "w4/w4_rtl_harness.py"),
   assert_markers=("T009_ASSERT",),
 )
+R5_KILLS = {
+  "t030-release.patch": "release:",
+  "t030-tag.patch": "tag:",
+  "t030-write.patch": "write:",
+  "t030-reader.patch": "reader:",
+}
+R5_RTL = (
+  "memory/cu_operand_ingress.sv",
+  "vme/cu_operand_gate.sv",
+  "vme/cu_r5_slice_release_gate.sv",
+  "vme/cu_operand_store.sv",
+)
+R5_BENCH = Bench(
+  "tb_cu_operand",
+  (*R5_RTL, "vme/unit/tb_cu_operand.sv"),
+  extra_sources=(
+    "+define+CN_CU_R5_EXEC",
+    "-I/work/coralnpu/nexus/scalar",
+    "-MAKEFLAGS",
+    "OPT_FAST=-O0 OPT_SLOW=-O0",
+  ),
+)
+R5_SPEC = Slice(
+  "t030-operand",
+  (R5_BENCH,),
+  tuple(R5_KILLS),
+  R5_BENCH,
+  min_mutants=len(R5_KILLS),
+  rtl_dir=H / "rtl",
+  mutants_dir=W3 / "mutants",
+  post_toolchain_steps=tuple(
+    f"cmp nexus/{src} /rtl/{src}" for src in (*R5_RTL, "scalar/cu_r5_slice.svh")
+  ),
+  host_sources=(
+    Path(__file__),
+    W3.parent / "w4/w4_rtl_harness.py",
+    H / "rtl/scalar/cu_r5_slice.svh",
+  ),
+  assert_markers=("T030_ASSERT",),
+)
 
 Events = dict[str, list[tuple[int, ...]]]
 
@@ -138,3 +178,131 @@ def test_cu_operand(tmp_path_factory: pytest.TempPathFactory) -> None:
   assert set(matrix) == set(KILLS)
   result["mutants"] = matrix
   (root / "operand.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+
+
+def _grade_r5(log: str) -> dict[str, Any]:
+  """Independently reconstruct R5 fills, active word writes, 512-bit MAC inputs and releases."""
+  fills: dict[tuple[int, int, int, int, int, int], tuple[int, int, int, int]] = {}
+  writes: dict[tuple[int, int, int, int, int, int], list[tuple[int, int, int]]] = defaultdict(list)
+  consumes: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+  releases: list[tuple[int, int, int, int]] = []
+  for line in log.splitlines():
+    if not line.startswith("T030 "):
+      continue
+    parts = line.split()
+    edge, kind = int(parts[1]), parts[2]
+    if kind == "F":
+      inst, blk, inc, sidx, side, row, nbytes, half_rel = map(int, parts[3:11])
+      data = int(parts[11], 16)
+      key = (inst, blk, inc, sidx, side, row)
+      assert key not in fills, f"duplicate fill {key}"
+      assert 1 <= nbytes <= 32 and (data >> (8 * nbytes)) == 0, f"upper pad non-zero {key}"
+      fills[key] = (edge, nbytes, half_rel, data)
+    elif kind == "L":
+      inst, blk, inc, sidx, side, row, word = map(int, parts[3:10])
+      word_val = int(parts[10], 16)
+      writes[inst, blk, inc, sidx, side, row].append((edge, word, word_val))
+    elif kind == "C":
+      inst, blk, inc, sidx, row, tk = map(int, parts[3:9])
+      a_val, b_val = int(parts[9], 16), int(parts[10], 16)
+      consumes.append((edge, inst, blk, inc, sidx, row, tk, a_val, b_val))
+    elif kind == "R":
+      inst, grp, blk = map(int, parts[3:6])
+      releases.append((edge, inst, grp, blk))
+
+  [(alias_s, staging_s, reader_s)] = re.findall(
+    r"T030_STALL alias=(\d+) staging=(\d+) reader=(\d+)", log
+  )
+  stalls = {"alias": int(alias_s), "staging": int(staging_s), "reader": int(reader_s)}
+  assert min(stalls.values()) > 0, stalls
+
+  assert writes.keys() == fills.keys()
+  assert len(fills) == 52 and len(releases) == 10, (len(fills), len(releases))
+  last_write: dict[tuple[int, int, int, int, int, int], int] = {}
+  for key, (f_edge, nbytes, _, data) in fills.items():
+    seq = writes[key]
+    min_words = (nbytes + 3) // 4
+    assert len(seq) == min_words, (key, nbytes, len(seq))
+    for w_idx, (w_edge, word, word_val) in enumerate(seq):
+      assert word == w_idx and w_edge == f_edge + 1 + w_idx, (key, seq)
+      assert word_val == ((data >> (32 * w_idx)) & 0xFFFFFFFF), (key, w_idx)
+    last_write[key] = seq[-1][0]
+
+  # Shared A between Chain 0 (inst 0) and Chain 1 (inst 2): identical 24B payloads,
+  # half_release only on Chain 1's final A row (slice 2, row 0).
+  for sidx, rcount in ((0, 2), (1, 2), (2, 1)):
+    for r in range(rcount):
+      f0 = fills[0, 0, 1, sidx, 0, r]
+      f1 = fills[2, 1, 1, sidx, 0, r]
+      assert f0[1] == 24 and f1[1] == 24 and f0[3] == f1[3], (sidx, r)
+      assert f0[2] == 0, f"shared A released early on chain 0 ({sidx},{r})"
+      assert f1[2] == int(sidx == 2 and r == 0), f"shared A half_release wrong on chain 1 ({sidx},{r})"
+
+  # Every MAC consume must strictly follow the last write of all required rows and deliver exact data.
+  assert len(consumes) == 14, len(consumes)
+  for c_edge, inst, blk, inc, sidx, row, tk, a_val, b_val in consumes:
+    assert tk in (1, 2)
+    a0 = fills[inst, blk, inc, sidx, 0, row][3]
+    b0 = fills[inst, blk, inc, sidx, 1, row][3]
+    req_done = max(last_write[inst, blk, inc, sidx, 0, row], last_write[inst, blk, inc, sidx, 1, row])
+    if tk == 2:
+      a1 = fills[inst, blk, inc, sidx, 0, row + 1][3]
+      b1 = fills[inst, blk, inc, sidx, 1, row + 1][3]
+      req_done = max(
+        req_done,
+        last_write[inst, blk, inc, sidx, 0, row + 1],
+        last_write[inst, blk, inc, sidx, 1, row + 1],
+      )
+      exp_a, exp_b = a0 | (a1 << 256), b0 | (b1 << 256)
+    else:
+      exp_a, exp_b = a0, b0
+    assert req_done < c_edge, (inst, blk, inc, sidx, row, req_done, c_edge)
+    assert (a_val, b_val) == (exp_a, exp_b), (inst, blk, inc, sidx, row, tk)
+
+  # Reconstruct every group's full lifetime, including re-entry of the same
+  # static chain. A younger fill may not take the physical group on its last
+  # return edge, and a different group's release cannot settle this one.
+  remaining = list(releases)
+  previous: dict[tuple[int, int], int] = {}
+  starts = sorted((info[0], key[:4]) for key, info in fills.items() if key[4:] == (0, 0))
+  for first, identity in starts:
+    inst, blk, _, sidx = identity
+    group = sidx % 2
+    assert first > previous.get((inst, group), -1)
+    last = max(c[0] for c in consumes if c[1:5] == identity)
+    release = next(r for r in remaining if r[1:] == (inst, group, blk))
+    assert release[0] > last
+    previous[inst, group] = release[0]
+    remaining.remove(release)
+  assert not remaining
+
+  return {
+    "stalls": stalls,
+    "fills": len(fills),
+    "consumes": len(consumes),
+    "releases": len(releases),
+  }
+
+
+def test_cu_r5_operand(tmp_path_factory: pytest.TempPathFactory) -> None:
+  evidence = run_slice(R5_SPEC, tmp_path_factory)
+  check_verdicts(evidence, pass_marker="T030_PASS")
+  root = evidence["path"]
+  [green] = evidence["positive"]
+  log = (root / f"{green['label']}.log").read_text()
+  assert log.count("T030_PASS tb_cu_operand ") == 1 and "T030_ASSERT" not in log
+  result = {"schema": "cn_t030_operand/v1", "green": green["label"], **_grade_r5(log)}
+  matrix = {}
+  for case in evidence["negative"]:
+    patch, label = case["patch"], case["label"]
+    log = (root / f"{label}.log").read_text()
+    hits = re.findall(r"%(?:Error|Fatal):[^\n]*T030_ASSERT ([^\n]+)", log)
+    assert hits and hits[0].startswith(f"{R5_KILLS[patch]} ") and "T030_PASS" not in log, (
+      patch,
+      hits,
+      log[-2000:],
+    )
+    matrix[patch] = {"label": label, "assertion": hits[0]}
+  assert set(matrix) == set(R5_KILLS)
+  result["mutants"] = matrix
+  (root / "r5_operand.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

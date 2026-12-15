@@ -306,7 +306,7 @@ static int r5_check_table(const uint8_t* table, size_t bytes,
       return CN_ERR_ABI;
     phase_owned |= (uint64_t)1u << ph;
     if (preload > 1u || tail > 1u) return CN_ERR_ABI;
-    if (exec_only && (preload || (tail ? (m != 12u) : (m != 16u || n != 16u))))
+    if (exec_only && (tail ? (m != 12u) : (m != 16u || n != 16u)))
       return CN_ERR_ABI;
 
     const uint64_t tm_max = tail ? 12u : 16u;

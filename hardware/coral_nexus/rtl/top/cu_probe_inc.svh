@@ -460,7 +460,11 @@ wire [5:0] cncu_mac_block [CU_PROBE_N] /*verilator public_flat*/;
 wire cncu_mac_group [CU_PROBE_N] /*verilator public_flat*/;
 wire [63:0] cncu_mac_tag [CU_PROBE_N] /*verilator public_flat*/;
 wire [31:0] cncu_mac_txn [CU_PROBE_N] /*verilator public_flat*/;
+`ifdef CN_CU_R5_EXEC
+wire [4:0] cncu_mac_step [CU_PROBE_N] /*verilator public_flat*/;
+`else
 wire [3:0] cncu_mac_step [CU_PROBE_N] /*verilator public_flat*/;
+`endif
 wire [31:0] cncu_mac_a [CU_PROBE_N][`TE] /*verilator public_flat*/;
 wire [31:0] cncu_mac_b [CU_PROBE_N][`TE] /*verilator public_flat*/;
 wire [31:0] cncu_vrf_a [CU_PROBE_N][`TE] /*verilator public_flat*/;
@@ -545,7 +549,11 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
   end
   assign cncu_write_fire[p] = `CU_OP.write_fire;
   assign cncu_l_fire[p] = `CU_OP.l_fire;
+`ifdef CN_CU_R5_EXEC
+  assign cncu_l_bytes[p] = 32'(`CU_OP.l_bytes);
+`else
   assign cncu_l_bytes[p] = $bits(`CU_OP.l_data)/`BYTE_WIDTH;
+`endif
   assign cncu_l_ctx[p] = `CU_OP.l_ctx;
   assign cncu_l_gen[p] = `CU_OP.l_gen;
   assign cncu_l_phase[p] = `CU_OP.l_phase;
@@ -652,7 +660,17 @@ for (genvar p=0;p<CU_PROBE_N;p++) begin : g_cu_probe_instance
     assign cncu_pe_tag[p][b] = tag;
     assign cncu_pe_strip[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtId);
     assign cncu_pe_mt[p][b] = 32'(`CU_BLK.blkCmd.vaInfo.readMtIdx);
+`ifdef CN_CU_R5_EXEC
+    // The Task may mix VRF and preloaded chains. Match the retained
+    // settlement, not the current selector or the program's capability.
+    wire [cu_r5_slice_pkg::MAC_RECEIPTS-1:0] preload_match;
+    for (genvar j=0;j<cu_r5_slice_pkg::MAC_RECEIPTS;j++)
+      assign preload_match[j] = `CU_ZVT.u_operands.sb_live[j] &&
+          `CU_ZVT.u_operands.sb_q[j].tag==tag && `CU_ZVT.u_operands.sb_q[j].preload;
+    assign cncu_pe_stream[p][b] = |preload_match;
+`else
     assign cncu_pe_stream[p][b] = cu_stream[tag[`CN_OWNER_ID_WIDTH-1:0]];
+`endif
     for (genvar i=0;i<`TE/2*`COMPRATIO;i++) begin : g_pe_a
       assign cncu_pe_a[p][b][i] = `CU_BLK.blkCmd.vaInfo.va[i];
     end

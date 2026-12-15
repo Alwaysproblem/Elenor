@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -679,7 +679,7 @@
+           end
+           txn_q[g][l_side] <= l_txn;
+         end
+-        if (l_done && l_group == G) begin
++        if (write_fire && l_word == 3'd0 && l_group == G) begin
+           rows_q[g][l_side][l_row] <= 1'b1;
+         end
+         if (consume_fire && mac_group_i == G) begin

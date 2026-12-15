@@ -26,6 +26,8 @@ module tb_cu_publication;
     .frame_cpu_i('0),.current_i(2'b10),.entry_i(entry),.cancel_i('0),.engine_closed_i('1),.end_drain_i('1),
     .task_pairs_i('0),.chain_valid_i(1'b0),.chain_i('0),.phase_ordinal_i('0),.direct_drained_i('0),
     .open_o(),.active_chains_o(),.parent_chain_o(),.move_view_ok_i(1'b1),.move_offset_o(),.move_len_o(),
+    .granted_phase_o(),.parent_route_o(),.parent_txn_o(),.incarnation_o(),
+    .phase_id_o(),.mapping_o(),.consumed_o(),.input_allow_i(1'b1),.operands_closed_i('1),.input_offer_o(),
     .owner_i(owners),.issue_gen_i(issue_gen),.program_epoch_i('0),.frame_gen_i('0),.frame_size_i({64'd64,64'd0}),
     .action_valid_i(1'b1),.a(action),.bind_cap_i(cap),.chain_ordinal_i('0),.input_mask_i('0),
     .output_mask_i(32'h8000_0001),.descs_i(views),.desc_count_i({6'd1,6'd0}),.early_live_i('0),

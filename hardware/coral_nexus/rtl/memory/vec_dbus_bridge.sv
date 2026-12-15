@@ -67,6 +67,8 @@ module vec_dbus_bridge
   output logic [31:0] cu_held_ctx_o,cu_held_addr_o,cu_held_bytes_o,
 `ifdef CN_CU_MULTI
   output owner_t cu_held_owner_o,
+`elsif CN_CU_R5_EXEC
+  output owner_t cu_held_owner_o,
 `endif
 `endif
   // Task cancel / drain / owner-exact error sideband.
@@ -129,6 +131,8 @@ module vec_dbus_bridge
   assign cu_held_addr_o=cur_addr;
   assign cu_held_bytes_o=32'(cur_size);
 `ifdef CN_CU_MULTI
+  assign cu_held_owner_o=cur_owner;
+`elsif CN_CU_R5_EXEC
   assign cu_held_owner_o=cur_owner;
 `endif
 `endif
