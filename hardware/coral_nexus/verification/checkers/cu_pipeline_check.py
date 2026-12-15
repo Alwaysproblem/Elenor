@@ -464,11 +464,32 @@ class _Stream:
     return reports
 
 
+def _first_level(
+  inputs: dict, lines: dict[int, _Line], *, required: bool
+) -> tuple[set[int], list[int]]:
+  # _check_services records only accepted frame_write beats on inbound
+  # legs. _preloads joins each closed W4 read to its retired VLE producer.
+  writes = {edge for s in range(2) for leg in inputs[1, s]["legs"] for edge in leg["beats"]}
+  reads = (line.read["closed"] for line in lines.values() if line.block == 0)
+  common = sorted(writes.intersection(reads))
+  if required and not common:
+    fail("no C1 MFE write coincides with a real C0 half read response")
+  return writes, common
+
+
 def _intersection(
   load: dict, mac: dict, drain: dict, counts: Counts, *, required: bool, am_rotation: bool = False
 ) -> dict:
   """The keys below are *accepted DUT edges* on this one validated grant."""
   lm, md = load.keys() & mac.keys(), mac.keys() & drain.keys()
+  # Pair counts are evidence even if no triple is required on this run.
+  # Reject a borrowed lane before diagnosing an absent overlap or counting it.
+  for edge in lm:
+    if load[edge] != mac[edge][0]:
+      fail(f"L/M attributed to different raw rows at edge {edge}")
+  for edge in md:
+    if drain[edge] != mac[edge][0]:
+      fail(f"M/D attributed to different raw rows at edge {edge}")
   common = sorted(lm & md)
   if required and am_rotation and not md:
     fail("no same-instance common DUT edge for C1 MAC and C0 drain")
@@ -481,8 +502,6 @@ def _intersection(
   md_indexes = []
   for edge in sorted(md) if am_rotation else common:
     index, pos = mac[edge]
-    if drain[edge] != index or (edge in load and load[edge] != index):
-      fail("L/M/D attributed to different raw rows")
     # Zero-based record indexes; JSONL line one is the header.
     item = {"edge": edge, "row_index": index, "line": index + 2, "compute": pos, "D": 0}
     if am_rotation:
@@ -632,11 +651,7 @@ def check_pipeline(
   # port. It never authorizes injecting a vector or operand stall.
   stress = _stress(stream, facts, halves, {} if am_rotation else injection, group_end)
   required = not injection.get("kind")
-  writes = {edge for s in range(2) for leg in inputs[1, s]["legs"] for edge in leg["beats"]}
-  read_edges = {line.read["closed"] for line in lines.values() if line.block == 0}
-  first_level = sorted(writes & read_edges)
-  if required and not am_rotation and not first_level:
-    fail("no C1 MFE write coincides with a real C0 half read response")
+  writes, first_level = _first_level(inputs, lines, required=required and not am_rotation)
   return {
     "run": rows[0]["run"],
     "tile": phase.grant.context.tile_id,

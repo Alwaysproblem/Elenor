@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T036](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 33 卡，待办 13 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**下一卡 [T037](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 34 卡，待办 12 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -146,7 +146,7 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 - [x] T033 [US2] 按真实物理区间和最后使用者复用 input 为 scratch，覆盖未知与跨名别名、相邻区间、延迟读写、取消与换代。N=1/3 共 5 组独立复判、6 组反压；不增加 L2 权限或提前释放 Frame。区间叶冷证明 `PROVED`，整机时序仍 `BLOCKED`，不计性能。[交接与重放](guides/program.md#t033frame-输入转-scratch) · [AT-05 正例](../../out/coral_nexus/T033/lifetime-LiZVuQ/at05/positive.json) · [反例](../../out/coral_nexus/T033/lifetime-LiZVuQ/at05/negative.json) · [收据](../../out/coral_nexus/T033/lifetime-LiZVuQ/receipt.json)。
 - [x] T034 [US2] [Task 预留与整组授予](quickstart.md#t034区分准入等待实例占用和真实工作)：N=3 两份双实例需求先后获授。A 交还实例后 64 条 RVV `vfmax.vv` 退休时三台均空闲，B 仍在 `WAIT_CAPACITY`，不提前归还 W1。v2 与 R5 分别复判；持一等二、跨 owner 等待和后发 producer/END 反例均拒绝。选择器冷证明通过，完整仲裁器时序仍 `BLOCKED`；不计性能。[收据](../../out/coral_nexus/T034/quota-izi2oN/receipt.json)。
 - [x] T035 [US2] [按键归还终态信用](guides/T010.md#8-t035按键归还终态信用)：W6 实存、匹配 WAIT、取消与连续换代，覆盖错源回包、迟到写与 flags、同槽旧事件和标签耗尽。8 个中断窗口 55 个受理动作全部落盘，保持 Group fail-stop。真实账本与 Task 终态台架验满 16 项；身份、信用与排空门冷证明通过，逻辑信用守恒经归纳证明，整机时序仍 `BLOCKED`。[收据](../../out/coral_nexus/T035/terminal-jopQii/receipt.json)。
-- [ ] T036 [US2] 在 `H/verification/checkers/test_cu_am_rotation.py`、`H/verification/checkers/cu_multi_check.py` 与 `H/verification/checkers/cu_pipeline_check.py` 复验 AT-01/02/02a/02b/05a/07。实跑 N=2 `1+1`、N=3 同 Task 双链与 `2+1`、N=4 `2+2` 及双侧取消；逐实例验旧 AM 读出与新计算同拍、单侧受阻对端前进。分别见证 MFE 填充重叠和 C2 装入、C1 计算、C0 读出同一原始拍，拒绝相邻拍、错代、跨实例拼接。
+- [x] T036 [US2] [逐实例复验共同拍和背压](guides/T009.md#t036逐实例复验共同拍和背压)：AT-01/02/02a/02b/05a/07 共 36 对冷启动；先区分 N=2 对端接收与交付，再验证 N=3 和 N=4 的跨 Task 有效工作、双向取消和信用回收。三块流水严格同一原始行，错拍、错代与跨实例拼接均拒绝。整机时序仍 `BLOCKED`，E3 未评。[收据](../../out/coral_nexus/T036/overlap-yrNJjw/receipt.json)。
 
 ## Phase 5：US3 先诊断供数，再验收有效吞吐（P2）
 

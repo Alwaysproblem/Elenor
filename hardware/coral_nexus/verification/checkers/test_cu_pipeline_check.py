@@ -9,7 +9,9 @@ import pytest
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, Counts
 from hardware.coral_nexus.verification.checkers.cu_multi_check import _Instance, check_multi
 from hardware.coral_nexus.verification.checkers.cu_pipeline_check import (
+  _first_level,
   _intersection,
+  _Line,
   _OperandRAM,
   _parents,
   require_slice_overlap,
@@ -32,6 +34,71 @@ def test_adjacent_lm_and_md_are_not_a_triple() -> None:
 def test_same_edge_different_raw_instance_is_not_a_triple() -> None:
   with pytest.raises(CaptureError, match="different raw rows"):
     _intersection({7: 18}, {7: (19, 0)}, {7: 19}, Counts(), required=True)
+
+
+@pytest.mark.parametrize("am_rotation", [False, True])
+def test_common_rows_retain_their_own_pair_counts_and_lane_indexes(am_rotation: bool) -> None:
+  counts = Counts()
+  result = _intersection(
+    {10: 27, 11: 30},
+    {10: (27, 1), 11: (30, 2), 12: (33, 0)},
+    {11: 30, 12: 33},
+    counts,
+    required=True,
+    am_rotation=am_rotation,
+  )
+  assert counts.values == {"|L∩M|": 2, "|M∩D|": 2, "|L∩M∩D|": 1}
+  assert all(result[k] == count for k, count in counts.values.items())
+  triple = {"edge": 11, "row_index": 30, "line": 32, "compute": 2, "D": 0}
+  assert result["common_edges"] == [11]
+  assert result["indexes"] == [triple | {"L": 0}]
+  if am_rotation:
+    assert result["md_indexes"] == [
+      triple,
+      {"edge": 12, "row_index": 33, "line": 35, "compute": 0, "D": 0},
+    ]
+  else:
+    assert "md_indexes" not in result
+
+
+@pytest.mark.parametrize("pair", ["L/M", "M/D"])
+@pytest.mark.parametrize("am_rotation", [False, True])
+@pytest.mark.parametrize(("required", "triple"), [(False, False), (True, False), (True, True)])
+def test_borrowed_pair_is_invalid_even_beside_a_real_triple(
+  pair: str, am_rotation: bool, required: bool, triple: bool
+) -> None:
+  load, mac, drain = {}, {11: (30, 1)}, {}
+  if triple:
+    load[10] = drain[10] = 27
+    mac[10] = 27, 0
+  if pair == "L/M":
+    load[11] = 31
+  else:
+    drain[11] = 31
+  counts = Counts()
+  with pytest.raises(CaptureError, match=f"FAIL: {pair} attributed to different raw rows at edge 11"):
+    _intersection(load, mac, drain, counts, required=required, am_rotation=am_rotation)
+  assert not counts.values
+
+
+def test_first_level_uses_c1_bank_beats_and_c0_accepted_responses_only() -> None:
+  inputs = {
+    (1, 0): {"legs": [{"remote_rsp": 10, "local_req": 12, "beats": [17, 18], "local_rsp": 19}]},
+    (1, 1): {"legs": [{"beats": [40, 41]}, {"beats": [65, 66]}]},
+    (2, 0): {"legs": [{"beats": [70]}]},
+  }
+  lines = {
+    1: _Line(0, 0, 0, {}, {"accepted": 8, "closed": 10}, (), last_word=18),
+    2: _Line(0, 1, 0, {}, {"accepted": 65, "closed": 70}, ()),
+    3: _Line(1, 0, 0, {}, {"accepted": 38, "closed": 40}, ()),
+  }
+  assert _first_level(inputs, lines, required=False) == ({17, 18, 40, 41, 65, 66}, [])
+  with pytest.raises(CaptureError, match="FAIL: no C1 MFE write coincides with a real C0 half read"):
+    _first_level(inputs, lines, required=True)
+  lines[2].read["closed"] = 66
+  lines[1].read["closed"] = 17
+  lines[1].last_word = 25
+  assert _first_level(inputs, lines, required=True)[1] == [17, 66]
 
 
 def test_r5_drain_must_use_its_actual_retirement_lane() -> None:
@@ -251,6 +318,69 @@ class _Controls:
       "md": second,
       "row_indexes": [left, right],
     }
+    # Retain a true triple whenever the borrowed pair is on another edge.
+    # AT-05a itself does not require more than one triple.
+    for pair, edge, i in (("L/M", first, left), ("M/D", second, right)):
+      peer = self.index(edge, (self.p + 1) % self.grade["instances"])
+      load, drain = {}, {}
+      compute = {edge: mac[edge]}
+      indexes = [i, peer]
+      witness = next((w for w in p["indexes"] if w["edge"] != edge), None)
+      if witness is not None:
+        t, k = witness["edge"], witness["row_index"]
+        load[t] = drain[t] = k
+        compute[t] = k, witness["compute"]
+        indexes.append(k)
+      if pair == "L/M":
+        load[edge] = peer
+      else:
+        drain[edge] = peer
+      with pytest.raises(CaptureError, match=f"FAIL: {pair} attributed to different raw rows") as exc:
+        _intersection(load, compute, drain, Counts(), required=True)
+      self.rejected["cross_lane_" + pair.replace("/", "").lower()] = {
+        "reason": str(exc.value),
+        "row_indexes": indexes,
+      }
+
+  def first_level(self) -> None:
+    edge = self.pipeline["mfe_read_edges"][0]
+    i = self.index(edge, 0)
+    row = self.rows[i]
+    j = next(j for j, e in enumerate(row["transport"]) if e["stage"] == "frame_write")
+    self.flip("stale_mfe_write", i, "transport", j, "ctx_generation", "FAIL: segment owner")
+    self.flip("wrong_mfe_segment", i, "transport", j, "segment", "FAIL: wrong segment")
+    bad = deepcopy(row)
+    bad["vector"]["ctx_generation"] ^= 1
+    self.reject("stale_old_read", {i: bad}, "FAIL: invalid vector owner")
+    # Keep every handshake and its place in the segment order, but remove
+    # every coincidence. Only the first-level overlap gate should reject.
+    legs = {
+      leg["segment"]: leg
+      for move in self.task["moves"]
+      if move["inbound"] and move["block"] == 1
+      for leg in move["legs"]
+    }
+    changes: dict[int, dict] = {}
+    for hit in self.pipeline["mfe_read_edges"]:
+      src = self.index(hit, 0)
+      transport = self.rows[src]["transport"].copy()
+      j = next(k for k, event in enumerate(transport) if event["stage"] == "frame_write")
+      beat = transport.pop(j)
+      leg = legs[beat["segment"]]
+      beats = leg["beats"]
+      pos = beats.index(hit)
+      before = beats[pos - 1] if pos else leg["local_req"]
+      after = beats[pos + 1] if pos + 1 < len(beats) else leg["local_rsp"]
+      for target in range(before + 1, after):
+        dst = self.index(target, 0)
+        candidate = self.rows[dst]
+        if dst not in changes and not candidate["transport"] and candidate["vector"] is None:
+          changes[src] = self.rows[src] | {"transport": transport}
+          changes[dst] = candidate | {"transport": [beat]}
+          break
+      else:
+        raise AssertionError(f"no free edge to retime C1 write at {hit} within its segment")
+    self.reject("retimed_mfe_write", changes, "FAIL: no C1 MFE write coincides with a real C0 half read")
 
   def source(self) -> None:
     witness = self.pipeline["indexes"][0]
@@ -429,6 +559,7 @@ def regrade_pipeline(rows: list[dict], window: dict, **kwargs) -> dict:
     controls.stress(injection)
   else:
     controls.pairs_only()
+    controls.first_level()
     controls.source()
     controls.lifetimes()
     controls.numeric()

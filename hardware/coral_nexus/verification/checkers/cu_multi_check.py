@@ -935,18 +935,57 @@ def _held_edges(rows: list[dict], instance: int, tag: int | None) -> list[int]:
   ]
 
 
-def _peer_progress(rows: list[dict], held: list[int], ctx: int, instances: int) -> dict | None:
-  """First compute, D or return-queue activity of another owner between the held edges."""
+def _rotation_request(row: dict, chain: Chain, parent: Parent) -> bool:
+  # cncu_pop is VME uopVld & uopRdy, not RS enqueue or an MT data beat.
+  # _Instance checked the RS head, prior matrix commits and both return FIFOs;
+  # credit only the first child of this particular completed C0 parent.
+  return (
+    parent.checked <= row["edge"] < parent.delivered
+    and parent.popped == parent.written == parent.children
+    and row["bank_live"] & (1 << chain.binding.bank) != 0
+    and any(
+      e["stage"] == "rs_pop"
+      and e["tag"] == parent.tag
+      and e["child"] == 0
+      and e["lane"] == 0
+      and e["row"] == parent.matrix.drain_row
+      and e["am_bank"] == chain.binding.bank
+      and e["move_key"] == chain.entry["move_key"]
+      for e in row["pipeline"]
+    )
+  )
+
+
+def _peer_progress(
+  rows: list[dict],
+  held: list[int],
+  ctx: int,
+  instances: int,
+  *,
+  rotation: tuple[Chain, Parent] | None = None,
+) -> dict | None:
+  """First physical peer transfer on a held edge, after _physical authenticated every row."""
   base = rows[0]["edge"]
   for j in range((held[0] - base) * instances, (held[-1] + 1 - base) * instances):
     row = rows[j]
     if not row["owner"] or row["owner"]["ctx_slot"] == ctx:
       continue
+    if rotation is not None:
+      chain, _ = rotation
+      if (
+        row["instance"] != chain.binding.instance
+        or row["owner"] != chain.entry["owner"]
+        or row["phase_generation"] != chain.binding.grant.phase_generation
+        or row["logical_slot"] != chain.binding.logical_slot
+      ):
+        continue
     stage = "compute" if row["compute"] else "D" if row["D"] else None
     if not stage:
       stage = next(
         (e["stage"] for e in row["pipeline"] if e["stage"] in ("vmert", "drain", "writeback")), None
       )
+    if not stage and rotation is not None and _rotation_request(row, *rotation):
+      stage = "rs_pop"
     if stage:
       return {
         "edge": row["edge"],
@@ -980,7 +1019,7 @@ def _quad_hold(
   binding = parent.matrix.binding
   if (
     other.accepted == parent.accepted
-    or (am_rotation and slot != 0)
+    or (am_rotation and (instances != 2 or slot != 0 or firsts[peer][0] != 0))
     or binding.grant.context.ctx_slot != ctx
     or inject["kind"] != "hold_drain"
     or uint(inject, "ctx", 1) != ctx
@@ -1006,15 +1045,21 @@ def _quad_hold(
           accepted = row["edge"]
         else:
           held.append(row["edge"])
-  if len(held) != inject["hold"] or accepted != held[0] + len(held):
+  if (
+    len(held) != inject["hold"]
+    or accepted != held[-1] + 1
+    or any(edge != held[0] + offset for offset, edge in enumerate(held))
+  ):
     fail("first drain child not continuously held through the scheduled release")
-  progress = _peer_progress(rows, held, ctx, instances)
+  rotation = None
   if am_rotation:
-    # A gap in peer MFE service is legal. Its own physical grant must
-    # nonetheless remain live throughout the withheld response.
+    if other.matrix.binding.instance == binding.instance:
+      fail("AM rotation peer shares the held instance")
     if not phases[peer].entry["accepted"] < held[0] <= held[-1] <= phases[peer].released:
       _missing("peer grant not live throughout the held AM drain")
-  elif progress is None:
+    rotation = phases[peer].chains[0], other
+  progress = _peer_progress(rows, held, ctx, instances, rotation=rotation)
+  if progress is None:
     _missing("no independent peer progress during the held drain")
   return {
     **inject,
