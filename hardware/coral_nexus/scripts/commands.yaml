@@ -143,6 +143,9 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_validation_cases.py
           - hardware/coral_nexus/verification/checkers/test_cu_workloads.py
           - hardware/coral_nexus/verification/checkers/test_cu_ablation.py
+          - hardware/coral_nexus/verification/checkers/test_cu_fused3.py
+          - hardware/coral_nexus/verification/checkers/test_cu_fused3_values.py
+          - hardware/coral_nexus/verification/checkers/test_cu_fused3_overlap.py
       w1:
         tests:
           - pipeline_validator/tests/test_w1_port.py

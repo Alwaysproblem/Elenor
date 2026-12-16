@@ -62,7 +62,7 @@ _OFFSETS = dict(zip(SUPPLY_HOLD_PAIRS, ((7168, 6144), (0, 2976), (1920, 2080)), 
 
 
 @contextmanager
-def _session(run: str) -> Iterator[None]:
+def _session(run: str | None) -> Iterator[None]:
   # The store-completion delay applies even without a probe directory, so a normal/passive
   # comparison alone cannot detect an inherited perturbation of both executions.
   controls = (
@@ -75,7 +75,9 @@ def _session(run: str) -> Iterator[None]:
     "CN041_ISSUE_READY_JITTER_SEED",
   )
   old = {key: os.environ.pop(key, None) for key in controls}
-  os.environ[_SUPPLY_ENV] = run
+  # A primed multi-generation pair still needs isolation, but cannot use the cold-only join.
+  if run is not None:
+    os.environ[_SUPPLY_ENV] = run
   try:
     yield
   finally:
@@ -90,10 +92,14 @@ def test_supply_isolates_inherited_store_delay(monkeypatch, tmp_path: Path) -> N
   delay = "CN_C041_STORE_DELAY_CYCLES"
   monkeypatch.setenv(delay, "3")
   monkeypatch.setenv(PROBE_ENV, "outer")
+  monkeypatch.setenv(_SUPPLY_ENV, "inherited")
   with _session(uuid4().hex):
     assert delay not in os.environ and PROBE_ENV not in os.environ
     with probe_env(tmp_path):
       assert delay not in os.environ and os.environ[PROBE_ENV] == str(tmp_path.resolve())
+  with _session(None):
+    assert not any(key in os.environ for key in (delay, PROBE_ENV, _SUPPLY_ENV))
+  assert os.environ[_SUPPLY_ENV] == "inherited"
   assert os.environ[delay] == "3" and os.environ[PROBE_ENV] == "outer"
 
 
