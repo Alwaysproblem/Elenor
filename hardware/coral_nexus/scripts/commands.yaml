@@ -132,6 +132,9 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_rvv_service_check.py
           - hardware/coral_nexus/verification/checkers/test_rvv_supply_check.py
           - hardware/coral_nexus/verification/checkers/test_rvv_supply.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_wait_check.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_bridge_check.py
+          - hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py
           - hardware/coral_nexus/verification/checkers/test_rvv_widen.py
           - hardware/coral_nexus/verification/checkers/test_rvv_at06.py
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py

@@ -231,6 +231,15 @@ class Scheduler(p: Parameters) extends Module {
     io.robSpace(c) === 0.U || io.robTrapPending(c)
   )
 
+  // T043-F: retain the actual pre-arbitration predicates for the passive
+  // multi-CU probe. Neither wire participates in eligibility or accounting.
+  private val cnWaitGate = p.cuMulti.map(_ => Wire(Vec(p.contextCount, UInt(8.W))))
+  private val cnWaitRvv = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
+  p.cuMulti.foreach { _ =>
+    dontTouch(cnWaitGate.get)
+    dontTouch(cnWaitRvv.get)
+  }
+
   // Shared unit gates: queue capacity plus the owning unit's live readiness, so a
   // granted head is always acceptable and a busy unit cannot hold the Tile hostage.
   val headEngineBlocked = (0 until p.contextCount).map { c =>
@@ -246,6 +255,11 @@ class Scheduler(p: Parameters) extends Module {
       d.rvv.map(_.valid).getOrElse(false.B) && (cap === 0.U)
     }.getOrElse(false.B)
     val fenceGate = d.isFency() && io.lsuActive
+    p.cuMulti.foreach { _ =>
+      cnWaitRvv.get(c) := d.rvv.get.valid
+      cnWaitGate.get(c) := Cat(io.helperHold(c), headRvvOrderedBlocked(c), fenceGate,
+        rvvGate, fltGate, dvuGate, mluGate, lsuGate)
+    }
     lsuGate || mluGate || dvuGate || fltGate || rvvGate || fenceGate
   }
 

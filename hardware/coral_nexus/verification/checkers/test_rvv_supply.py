@@ -47,6 +47,7 @@ from pipeline_validator.cosim.w3_trace_capture import PROBE_ENV, probe_env
 
 _TARGET = "cu_c2_n3"
 _SUPPLY_ENV = "CN_RVV_SUPPLY_RUN"
+_WAIT_ENV = "CN_RVV_WAIT_RUN"
 _PURE = "cs1_c2/rvv_fadd_4096"
 _PROBES = (
   "probes.txt",
@@ -62,12 +63,15 @@ _OFFSETS = dict(zip(SUPPLY_HOLD_PAIRS, ((7168, 6144), (0, 2976), (1920, 2080)), 
 
 
 @contextmanager
-def _session(run: str | None) -> Iterator[None]:
+def _session(run: str | None, *, waits: bool = False) -> Iterator[None]:
+  if waits and run is None:
+    raise CaptureError("input_error", "scheduler capture requires a paired supply run")
   # The store-completion delay applies even without a probe directory, so a normal/passive
   # comparison alone cannot detect an inherited perturbation of both executions.
   controls = (
     PROBE_ENV,
     _SUPPLY_ENV,
+    _WAIT_ENV,
     "CN041_BANKED_REGISTER",
     "CN041_HOLD_SCALAR_LOAD_CYCLES",
     "CN_C041_STORE_DELAY_CYCLES",
@@ -75,9 +79,11 @@ def _session(run: str | None) -> Iterator[None]:
     "CN041_ISSUE_READY_JITTER_SEED",
   )
   old = {key: os.environ.pop(key, None) for key in controls}
-  # A primed multi-generation pair still needs isolation, but cannot use the cold-only join.
+  # Warm diagnostics may capture both generations, but must not use the single-generation join.
   if run is not None:
     os.environ[_SUPPLY_ENV] = run
+    if waits:
+      os.environ[_WAIT_ENV] = run
   try:
     yield
   finally:
@@ -93,12 +99,17 @@ def test_supply_isolates_inherited_store_delay(monkeypatch, tmp_path: Path) -> N
   monkeypatch.setenv(delay, "3")
   monkeypatch.setenv(PROBE_ENV, "outer")
   monkeypatch.setenv(_SUPPLY_ENV, "inherited")
+  monkeypatch.setenv(_WAIT_ENV, "unrelated")
   with _session(uuid4().hex):
     assert delay not in os.environ and PROBE_ENV not in os.environ
+    assert _WAIT_ENV not in os.environ
     with probe_env(tmp_path):
       assert delay not in os.environ and os.environ[PROBE_ENV] == str(tmp_path.resolve())
+  with _session(uuid4().hex, waits=True):
+    assert os.environ[_WAIT_ENV] == os.environ[_SUPPLY_ENV] != "unrelated"
   with _session(None):
-    assert not any(key in os.environ for key in (delay, PROBE_ENV, _SUPPLY_ENV))
+    assert not any(key in os.environ for key in (delay, PROBE_ENV, _SUPPLY_ENV, _WAIT_ENV))
+  assert os.environ[_WAIT_ENV] == "unrelated"
   assert os.environ[_SUPPLY_ENV] == "inherited"
   assert os.environ[delay] == "3" and os.environ[PROBE_ENV] == "outer"
 

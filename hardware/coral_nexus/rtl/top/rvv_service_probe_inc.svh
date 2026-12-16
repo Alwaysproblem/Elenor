@@ -167,6 +167,41 @@ for (genvar rvv_k = 0; rvv_k < `NUM_FALU; rvv_k++) begin : g_rvv_svc_unit
 end
 
 `ifdef CN_VME_NATIVE
+`ifdef CN_CU_MULTI
+`ifndef CN_CU_R5_EXEC
+// T043-F: both lane-zero heads before arbitration, slot 0 in the low bits.
+// Generation, next sequence and wait reason already have C041 flat taps.
+`define CN_WAIT_SCHED u_core.u_core.score.scheduler
+wire [1:0] cnpr_wait_valid /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_fetch_1_0_valid, `CN_WAIT_SCHED.io_fetch_0_0_valid};
+wire [63:0] cnpr_wait_pc /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_fetch_1_0_bits_addr, `CN_WAIT_SCHED.io_fetch_0_0_bits_addr};
+wire [63:0] cnpr_wait_inst /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_fetch_1_0_bits_inst, `CN_WAIT_SCHED.io_fetch_0_0_bits_inst};
+wire [1:0] cnpr_wait_advance /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_advanceGen_1, `CN_WAIT_SCHED.io_advanceGen_0};
+wire [1:0] cnpr_wait_rvv /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.cnWaitRvv_1, `CN_WAIT_SCHED.cnWaitRvv_0};
+wire [1:0] cnpr_wait_cfg /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_configInFlight_1, `CN_WAIT_SCHED.io_configInFlight_0};
+wire [1:0] cnpr_wait_parked /*verilator public_flat*/ = {
+    u_core.u_core.score.retirement_buffer.io_perCtxParkedFlags_1,
+    u_core.u_core.score.retirement_buffer.io_perCtxParkedFlags_0};
+wire [1:0] cnpr_wait_pending /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_rvvOrderedPending_1, `CN_WAIT_SCHED.io_rvvOrderedPending_0};
+wire [15:0] cnpr_wait_gate /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.cnWaitGate_1, `CN_WAIT_SCHED.cnWaitGate_0};
+wire [2:0] cnpr_wait_lsu_space /*verilator public_flat*/ = `CN_WAIT_SCHED.io_lsuQueueCapacity;
+wire cnpr_wait_lsu_ready /*verilator public_flat*/ = `CN_WAIT_SCHED.io_lsuReqReady;
+wire [3:0] cnpr_wait_rvv_space /*verilator public_flat*/ = `CN_WAIT_SCHED.io_rvvQueueCapacity;
+wire [1:0] cnpr_wait_trap /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_robTrapPending_1, `CN_WAIT_SCHED.io_robTrapPending_0};
+wire [1:0] cnpr_wait_flags /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_flagsInFlight_1, `CN_WAIT_SCHED.io_flagsInFlight_0};
+`undef CN_WAIT_SCHED
+`endif  // !CN_CU_R5_EXEC
+`endif  // CN_CU_MULTI
+
 // T037: the same DispatchV2 lanes as cnpr_disp_{valid,pc_flat,opseq_flat}.
 // Observe the LSU handshake itself, not the selected fetch-bank pop.
 wire [3:0] cnpr_supply_lsu_valid /*verilator public_flat*/ = {

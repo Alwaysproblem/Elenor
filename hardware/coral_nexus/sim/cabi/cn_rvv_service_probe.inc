@@ -55,13 +55,58 @@ bool cn_rvv_supply_open(CnSim* sim, const char* dir, const char* run) {
 #endif
 }
 
+// The supply stream has already authenticated the native C2 geometry and
+// the lowercase run token. Require both the provider and the actual DUT to
+// be the original N3, not an R5 or differently sized execution variant.
+bool cn_rvv_wait_open(CnSim* sim, const char* dir, const char* run) {
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+  if (CN_CU_INSTANCES != 3 || sim->top->cu_hw_instances_o32 != 3 ||
+      sim->top->cu_hw_tiles_o32 != 1 || sim->top->cu_hw_contexts_o32 != 2) {
+    std::fprintf(stderr, "cn041 probe: rvv_wait requires one C2 N3 Tile\n");
+    return false;
+  }
+  char path[4096];
+  const int n = std::snprintf(path, sizeof(path), "%s/rvv_wait.jsonl", dir);
+  if (n < 0 || size_t(n) >= sizeof(path)) {
+    std::fprintf(stderr, "cn041 probe: rvv_wait path too long\n");
+    return false;
+  }
+  auto& s = sim->rvv_service;
+  s.wait_file = std::fopen(path, "wx");
+  if (!s.wait_file) {
+    std::fprintf(stderr, "cn041 probe: cannot create %s\n", path);
+    return false;
+  }
+  s.wait_path = path;
+  char header[192];
+  std::snprintf(header, sizeof(header),
+      "{\"schema\":\"cn_probe_rvv_wait/v1\",\"run\":\"%s\",\"tile\":0,"
+      "\"contexts\":2,\"instances\":3}", run);
+  uint64_t count = 0;
+  return cn041_write(s.wait_file, s.wait_err, count, header) &&
+         std::fflush(s.wait_file) == 0;
+#else
+  std::fprintf(stderr, "cn041 probe: rvv_wait requires original CN_CU_MULTI N3\n");
+  return false;
+#endif
+}
+
 bool cn_rvv_service_open(CnSim* sim, const char* dir) {
   auto* rp = sim->top->rootp;
-  if (const char* run = std::getenv("CN_RVV_SUPPLY_RUN")) {
-    if (!cn_rvv_supply_open(sim, dir, run)) {
-      sim->rvv_service.supply_err = true;
-      return false;
-    }
+  const char* run = std::getenv("CN_RVV_SUPPLY_RUN");
+  const char* wait = std::getenv("CN_RVV_WAIT_RUN");
+  if (wait && (!run || std::strcmp(wait, run) != 0)) {
+    std::fprintf(stderr, "cn041 probe: CN_RVV_WAIT_RUN must match CN_RVV_SUPPLY_RUN\n");
+    sim->rvv_service.wait_err = true;
+    return false;
+  }
+  if (run && !cn_rvv_supply_open(sim, dir, run)) {
+    sim->rvv_service.supply_err = true;
+    return false;
+  }
+  if (wait && !cn_rvv_wait_open(sim, dir, wait)) {
+    sim->rvv_service.wait_err = true;
+    return false;
   }
   if ((rp->coral_tile_scalar_top__DOT__cnpr_rvv_present & 1u) == 0u) {
     return true;
@@ -77,7 +122,7 @@ bool cn_rvv_service_open(CnSim* sim, const char* dir) {
   }
   char path[4096];
   std::snprintf(path, sizeof(path), "%s/%s", dir, "rvv_service.jsonl");
-  sim->rvv_service.file = std::fopen(path, "w");
+  sim->rvv_service.file = std::fopen(path, wait ? "wx" : "w");
   if (sim->rvv_service.file == nullptr) {
     std::fprintf(stderr, "cn041 probe: cannot open %s for writing\n", path);
     return false;
@@ -97,7 +142,7 @@ bool cn_rvv_service_open(CnSim* sim, const char* dir) {
   }
   char uop_path[4096];
   std::snprintf(uop_path, sizeof(uop_path), "%s/%s", dir, "rvv_falu_uop.jsonl");
-  sim->rvv_service.uop_file = std::fopen(uop_path, "w");
+  sim->rvv_service.uop_file = std::fopen(uop_path, wait ? "wx" : "w");
   if (sim->rvv_service.uop_file == nullptr) {
     std::fprintf(stderr, "cn041 probe: cannot open %s for writing\n", uop_path);
     sim->rvv_service.uop_err = true;
@@ -295,6 +340,43 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
   cn041_write(s.supply_file, s.supply_err, s.supply_records, out.text);
 }
 #undef TAP
+
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
+  auto& s = sim->rvv_service;
+  const auto* root = sim->top->rootp;
+#define TAP(name) root->coral_tile_scalar_top__DOT__cnpr_##name
+  RvvSupplyLine out;
+  out << "{\"edge\":" << edge << ",\"ctx\":[";
+  for (unsigned c = 0; c < 2; ++c) {
+    const auto bit = [c](unsigned mask) { return (mask >> c) & 1u; };
+    if (c) out << ",";
+    out << "{\"valid\":" << bit(TAP(wait_valid))
+        << ",\"pc\":" << uint32_t(TAP(wait_pc) >> (32 * c))
+        << ",\"inst\":" << uint32_t(TAP(wait_inst) >> (32 * c))
+        << ",\"gen\":" << ((TAP(vme_ctx_gen_flat) >> (16 * c)) & 0xffffu)
+        << ",\"seq\":" << uint32_t(TAP(nextopseq_flat) >> (32 * c))
+        << ",\"advance\":" << bit(TAP(wait_advance))
+        << ",\"rvv\":" << bit(TAP(wait_rvv)) << ",\"cfg\":" << bit(TAP(wait_cfg))
+        << ",\"parked\":" << bit(TAP(wait_parked)) << ",\"pending\":" << bit(TAP(wait_pending))
+        << ",\"gate\":" << ((TAP(wait_gate) >> (8 * c)) & 0xffu)
+        << ",\"wait\":" << ((TAP(waitreason_flat) >> (3 * c)) & 7u)
+        << ",\"lsu_space\":" << TAP(wait_lsu_space) << ",\"lsu_ready\":" << TAP(wait_lsu_ready)
+        << ",\"rvv_space\":" << TAP(wait_rvv_space)
+        << ",\"trap\":" << bit(TAP(wait_trap)) << ",\"flags\":" << bit(TAP(wait_flags)) << "}";
+  }
+#undef TAP
+  out << "]}";
+  if (!out.next) {
+    s.wait_err = true;
+    std::fprintf(stderr, "cn041 probe: rvv_wait row overflow at edge %llu\n",
+                 (unsigned long long)edge);
+    return;
+  }
+  *out.next = '\0';
+  cn041_write(s.wait_file, s.wait_err, s.wait_records, out.text);
+}
+#endif
 #endif  // CN_VME_NATIVE
 
 void cn_rvv_service_tick(CnSim* sim) {
@@ -309,6 +391,11 @@ void cn_rvv_service_tick(CnSim* sim) {
   if (sim->rvv_service.supply_file && !sim->rvv_service.supply_err) {
     cn_rvv_supply_tick(sim, edge);
   }
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+  if (sim->rvv_service.wait_file && !sim->rvv_service.wait_err) {
+    cn_rvv_wait_tick(sim, edge);
+  }
+#endif
 #endif
 
   const uint64_t o = cn041_bits(
@@ -460,8 +547,8 @@ void cn_rvv_service_close(CnSim* sim) {
         }
       }
     }
-    std::fflush(sim->rvv_service.file);
-    std::fclose(sim->rvv_service.file);
+    if (std::fflush(sim->rvv_service.file) != 0) sim->rvv_service.err = true;
+    if (std::fclose(sim->rvv_service.file) != 0) sim->rvv_service.err = true;
     sim->rvv_service.file = nullptr;
   }
   if (sim->rvv_service.uop_file != nullptr) {
@@ -482,8 +569,8 @@ void cn_rvv_service_close(CnSim* sim) {
         }
       }
     }
-    std::fflush(sim->rvv_service.uop_file);
-    std::fclose(sim->rvv_service.uop_file);
+    if (std::fflush(sim->rvv_service.uop_file) != 0) sim->rvv_service.uop_err = true;
+    if (std::fclose(sim->rvv_service.uop_file) != 0) sim->rvv_service.uop_err = true;
     sim->rvv_service.uop_file = nullptr;
   }
   auto& s = sim->rvv_service;
@@ -508,6 +595,38 @@ void cn_rvv_service_close(CnSim* sim) {
     }
     s.supply_file = nullptr;
   }
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+  if (s.wait_file) {
+    bool trailer_started = false;
+    if (sim->probe.active && !s.wait_err && !s.supply_err && !s.err && !s.uop_err &&
+        !sim->probe.issue_err && !sim->probe.life_err && !sim->probe.arch_err &&
+        !sim->probe.vme_region_err && sim->posedges && s.wait_records == sim->posedges &&
+        s.supply_records == sim->posedges && s.records == sim->posedges &&
+        std::fflush(s.wait_file) == 0) {
+      char trailer[128];
+      std::snprintf(trailer, sizeof(trailer),
+          "{\"event\":\"end\",\"records\":%llu,\"complete\":true}",
+          (unsigned long long)s.wait_records);
+      uint64_t count = 0;
+      trailer_started = true;
+      cn041_write(s.wait_file, s.wait_err, count, trailer);
+      if (std::fflush(s.wait_file) != 0 || std::ferror(s.wait_file)) s.wait_err = true;
+    } else {
+      s.wait_err = true;
+      std::fprintf(stderr, "cn041 probe: incomplete rvv_wait, omitting trailer\n");
+    }
+    if (std::fclose(s.wait_file) != 0) {
+      s.wait_err = true;
+      std::fprintf(stderr, "cn041 probe: rvv_wait close failure\n");
+    }
+    s.wait_file = nullptr;
+    // Even losing just the last newline could leave a parseable success
+    // record. Discard our exclusively created file on a late write error.
+    if (trailer_started && s.wait_err && std::remove(s.wait_path.c_str()) != 0) {
+      std::fprintf(stderr, "cn041 probe: cannot discard failed %s\n", s.wait_path.c_str());
+    }
+  }
+#endif
   sim->rvv_service.err = false;
   sim->rvv_service.records = 0;
   sim->rvv_service.dp_lanes = 0;

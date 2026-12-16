@@ -773,10 +773,11 @@ bool cn041_probe_open(CnSim* sim) {
   }
 
   if (dir == nullptr || dir[0] == '\0') return true;
+  const bool wait_requested = std::getenv("CN_RVV_WAIT_RUN") != nullptr;
   auto open_one = [&](const char* name, FILE** out) -> bool {
     char path[4096];
     std::snprintf(path, sizeof(path), "%s/%s", dir, name);
-    *out = std::fopen(path, "w");
+    *out = std::fopen(path, wait_requested ? "wx" : "w");
     if (*out == nullptr) {
       std::fprintf(stderr, "cn041 probe: cannot open %s for writing\n", path);
       return false;
@@ -864,7 +865,7 @@ bool cn041_probe_open(CnSim* sim) {
   // Ordinary C041 callers do not require the RVV files. A requested
   // supply capture needs all three streams and the issue clock together.
   const auto& service = sim->rvv_service;
-  if (service.supply_err ||
+  if (service.supply_err || service.wait_err ||
       (service.supply_file && (!sim->probe.active || !service.file || service.err ||
                                !service.uop_file || service.uop_err))) {
     sim->probe.active = false;
@@ -885,17 +886,17 @@ void cn041_probe_close(CnSim* sim) {
       sim->probe.issue == nullptr && sim->rvv_service.file == nullptr) {
     return;
   }
-  auto finish = [&](FILE* f, bool err, uint64_t count, bool active) {
+  auto finish = [&](FILE* f, bool& err, uint64_t count, bool active) {
     if (f == nullptr) return;
     if (active && !err) {
       char trailer[192];
       std::snprintf(trailer, sizeof(trailer),
           "{\"event\":\"end\",\"records\":%llu,\"complete\":true}",
           (unsigned long long)(count + 1u));
-      std::fprintf(f, "%s\n", trailer);
+      if (std::fprintf(f, "%s\n", trailer) < 0) err = true;
     }
-    std::fflush(f);
-    std::fclose(f);
+    if (std::fflush(f) != 0) err = true;
+    if (std::fclose(f) != 0) err = true;
   };
   finish(sim->probe.life, sim->probe.life_err, sim->probe.life_records, sim->probe.active);
   finish(sim->probe.arch, sim->probe.arch_err, sim->probe.arch_records, sim->probe.active);

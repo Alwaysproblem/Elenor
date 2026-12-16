@@ -61,3 +61,29 @@ H 首先检查退休边界。有序例外只考虑当前代、无异常、本拍
 ## 9. 交接
 
 维持 [T043 的 D 阻塞](T011.md#t043-d-专项评审与阻塞条件)。诊断优化不等于可交付的加强版 RVV，不能独立产生服务预算或批准新目标；无独立登记不进入 T044–T046，不评 E3，不改变 T011/T013 签收状态。
+
+### T043-F：谁挡住了队首
+
+**通过：原版参考组 R，未改变发射行为。** 在两个 Context 仲裁前保留真实的六类单元门、RVV 有序门和 helper hold。`CN_RVV_WAIT_RUN` 与 `CN_RVV_SUPPLY_RUN` 取同一个本次运行标识，只在原版多实例 N=3 的被动会话中采集。每拍记录两路未筛选队首，并把配置、暂存 flags 与仲裁后的真实发射、退休和计数器对齐。这里的 `ordered.cfg` 是队首只被配置门挡住，不是因果上可回收的拍数。
+
+| 程序       | 冷主窗 | 热主窗 | 冷窗仅配置 | 配置与 flags | 仅 flags | helper |
+| ---------- | -----: | -----: | ---------: | -----------: | -------: | -----: |
+| V0         | 14,144 | 11,900 |      6,117 |           43 |      112 |    195 |
+| V1         | 15,665 | 12,355 |      7,085 |           43 |      112 |    214 |
+| 4K 单      | 40,664 | 40,279 |     29,163 |          510 |        0 |      0 |
+| 4K 双 ctx0 | 48,582 | 48,141 |     35,503 |          509 |        1 |     27 |
+| 4K 双 ctx1 |   同上 |   同上 |     35,539 |          511 |        0 |     32 |
+
+主窗为整次工作，后四列为各 owner 从接纳至末 ACK 的 `WAIT_ENGINE_QUEUE` 互斥分解，不能把两行相加。双跑只预热 A 槽一次，热窗是 ctx0 第 1 代与 ctx1 第 0 代。四项程序的冷热样本都没有 RVV 队列满或 bank 冲突导致的计数。`WAIT_DEST` 等其他原因未计入该分解。
+
+- V0 仅配置的 6,117 拍中，2,028 拍同 Context 的桥也有在途事务。`vfmax.vv` 等了 2,962 拍，其中与该 Context 配置退休同拍的只有 96 拍。4K 单的 `vsll.vi` 仅配置等待 21,449 拍，其中与配置退休同拍 511 拍。H 先检验这一小段退休边界，绝不能把其余等待当成已经提交。
+- V0 有 289 笔读、144 笔写。从 DBus 提供到 Core ready 的半开区间分别累计 3,066 和 1,296 拍，读侧 176 拍 bank 未选中，不能当作 bank 冲突。冷窗最后一条 Y store 在 14,182 拍写入，14,188 拍桥 ready；对应出站 MOVE 在 14,640 拍从 Frame 读到末段末字，14,650 拍 L2 确认可见，14,652 拍才传回本地。G 以实际交付为准，不直接累加 289 个读返回交接拍。
+- 原库和新观测库的八组 `window`、退休、C041 issue、RVV 服务和逐 uop 流逐字节相同。W1/远端报文去掉会话摘要后相同。4K 的旧 T040 `services.json` 尚无空 `reservations` 字段，仅在对照时单列这一处差异。16 个会话均成功；每个新样本的 normal/passive 也分别配对。
+
+#### 参考组复算
+
+从[原始根](../../../out/coral_nexus/T043F/waits-lP6yp9/)读取 [V0 冷窗归因](../../../out/coral_nexus/T043F/waits-lP6yp9/runs/V0-cold-1/report.json)、[独立写回切点](../../../out/coral_nexus/T043F/waits-lP6yp9/audits/time-V0-cold-2.json)、[Perfetto](../../../out/coral_nexus/T043F/waits-lP6yp9/derived/V0-cold/measured.perfetto.json) 和 [ELF 反汇编](../../../out/coral_nexus/T043F/waits-lP6yp9/derived/cu_fused3_widen_n3/A.disasm.txt)。[入口](../../../hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py)用 `--case V0|V1|single|dual --temperature cold|warm --builds <libs> --packages <packages>`；先 `--describe`，再给 `--inputs-sha256` 和全新 `--out`。同参数加 `--replay` 只读复评。运行库须配套当时的源树。
+
+[LeanHardware 冷复查](../../../out/coral_nexus/T043F/waits-lP6yp9/formal/ok/cold/result.json)覆盖 C2 两个分区共用的有序门和计数条件组合投影；丢配置、丢 helper 的变异均被拒。不是完整 ROB 或整机时序证明。W2、W3、W7 定向分别 11、9、239 项通过；W3 六个 RTL 变异及串行访存反例命中。另用 `cs1_c2` 真库跑 [add_tail](../../../out/coral_nexus/T043F/waits-lP6yp9/compat/run/add_tail/report.json) 通过。八份主 trace 共 241,643 个点，SQL 核对原始沿无偏移、无导入损失。
+
+[收据](../../../out/coral_nexus/T043F/waits-lP6yp9/receipt.json) SHA-256 `45ae85d5089348841c5bea8422205339f2bd1539049ddb64903041dc76688bf8`；归档 `~/.local/share/coral-nexus/archives/T043F/waits-lP6yp9-1.tar.gz`，SHA-256 `27a5e3399afd512790a0249e15b4fffc4586aac27f82c969f92a1e035e1a8b01`。空目录解包后运行 `bash out/coral_nexus/T043F/waits-lP6yp9/archive.sh replay`。断网只读复算及恢复后复算一致，17 项缺件、11 项原始流改写和 7 项真库非法开流均被拒。

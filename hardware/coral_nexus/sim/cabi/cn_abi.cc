@@ -53,8 +53,10 @@
 #include "cn_abi.h"
 
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 #include "cn_cu.h"
@@ -511,6 +513,11 @@ struct CnRvvServiceProbeState {
   FILE* supply_file = nullptr;
   bool supply_err = false;
   uint64_t supply_records = 0;
+  // T043-F: a dense scheduler stream bound to the same supply run.
+  FILE* wait_file = nullptr;
+  std::string wait_path;
+  bool wait_err = false;
+  uint64_t wait_records = 0;
 };
 #endif
 
