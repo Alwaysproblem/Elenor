@@ -109,6 +109,8 @@ def _stream(tmp_path: Path, rows: list[Row], *, trial: str = "R", **trailer: Any
   }
   if trial in ("G", "HG"):
     header.update(schema="cn_probe_rvv_supply/v2", trial=trial)
+  elif trial in ("J", "JG"):
+    header.update(schema="cn_probe_rvv_supply/v3", trial=trial)
   end = {"event": "end", "records": len(rows), "complete": True, "first_edge": 1, "last_edge": len(rows)}
   end.update(trailer)
   with path.open("w", encoding="utf-8") as stream:
@@ -332,7 +334,7 @@ def _finish_read(*, split: bool = False, epoch: int = 8, word: int = 7) -> list[
   return rows
 
 
-@pytest.mark.parametrize("trial", ["G", "HG"])
+@pytest.mark.parametrize("trial", ["G", "HG", "JG"])
 def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path, trial: str) -> None:
   rows = _finish_read(split=True)
   second = _finish_read(epoch=10, word=9)
@@ -361,7 +363,7 @@ def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path, tri
 
 
 @pytest.mark.parametrize("change", ["missing", "peer", "both", "early", "held", "late", "empty", "extra"])
-@pytest.mark.parametrize("trial", ["G", "HG"])
+@pytest.mark.parametrize("trial", ["G", "HG", "JG"])
 def test_read_shortcut_requires_exact_last_finish_and_data_cycle(change: str, trial: str) -> None:
   rows = _finish_read(split=True)
   first, last = [r for r in rows if r["bank"] and r["bank"][0]["finish"]]
@@ -401,22 +403,37 @@ def test_g_store_cannot_borrow_early_publication_or_return_data() -> None:
 
 @pytest.mark.parametrize(
   ("written", "expected"),
-  [("R", "G"), ("G", "R"), ("G", "H"), ("G", "HG"), ("HG", "G"), ("HG", "H"), ("H", "HG")],
+  [
+    ("R", "G"),
+    ("G", "R"),
+    ("G", "H"),
+    ("G", "HG"),
+    ("HG", "G"),
+    ("HG", "H"),
+    ("H", "HG"),
+    ("J", "R"),
+    ("R", "J"),
+    ("JG", "G"),
+    ("G", "JG"),
+    ("J", "JG"),
+    ("JG", "J"),
+  ],
 )
 def test_supply_timing_is_selected_by_caller_not_capture(
   tmp_path: Path, written: str, expected: str
 ) -> None:
-  rows = _finish_read() if written in ("G", "HG") else _vector()
+  rows = _finish_read() if written in ("G", "HG", "JG") else _vector()
   with pytest.raises(CaptureError, match="INCOMPLETE:"):
     next(iter_supply(_stream(tmp_path, rows, trial=written), run=_RUN, last_edge=len(rows), trial=expected))
 
 
-@pytest.mark.parametrize("trial", ["R", "H"])
+@pytest.mark.parametrize("trial", ["R", "H", "J"])
 def test_relabeling_g_as_legacy_still_rejects_the_early_reply(tmp_path: Path, trial: str) -> None:
   rows = _finish_read(split=True)
   for row in rows:
     del row["read_publish"], row["read_data"]
-  legacy = list(iter_supply(_stream(tmp_path, rows), run=_RUN, last_edge=len(rows), trial=trial))
+  path = _stream(tmp_path, rows, trial=trial)
+  legacy = list(iter_supply(path, run=_RUN, last_edge=len(rows), trial=trial))
   with pytest.raises(CaptureError, match=r"FAIL: .*premature W4 reply"):
     _ledger(legacy, trial=trial)
 

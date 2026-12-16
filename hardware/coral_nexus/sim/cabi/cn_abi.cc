@@ -640,8 +640,7 @@ struct CnSim {
   // The first request or entry into P0/P1 closes the selection window,
   // even if that call is rejected before staging a complete drive.
   bool rvv_trial_locked = false;
-  bool rvv_trial_h = false;
-  bool rvv_trial_g = false;
+  uint32_t rvv_trial_mask = 0;
 #endif
 #if defined(CN041_PROBE)
   Cn041ProbeState probe{};
@@ -779,46 +778,61 @@ static int cu_r5_validate_tables(const CnR5Pin* pins, const CnR5Upload* rows,
 extern "C" {
 
 #if defined(CN_RVV_TRIAL_N3)
-// Cold verification sessions only. R does not call; the first request,
-// even if invalid, closes selection before either drive path or a tick.
-int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
+// Read the actual consumers, not the stimulus pins.
+static uint32_t rvv_trial_readback(const CnSim* sim) {
+  const auto* root = sim->top->rootp;
+  return root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial |
+         (root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial << 1) |
+         (root->coral_tile_scalar_top__DOT__cnpr_rvv_lsu_trial << 2);
+}
+
+// The first request, even if invalid, closes both entries before any drive
+// or tick. R does not call; J and H cannot be selected together.
+static int rvv_trial_select(CnSim* sim, uint32_t request, bool legal,
+                            uint32_t* observed) {
   if (!sim) return CN_ERR_ARGS;
   if (sim->rvv_trial_locked) return CN_ERR_STATE;
   sim->rvv_trial_locked = true;
-  if (request == 0u || request > 3u || !observed) return CN_ERR_ARGS;
+  if (!legal || !observed) return CN_ERR_ARGS;
   auto* top = sim->top;
   const auto* root = top->rootp;
   if (sim->cu_transport_only || top->clk || top->rvv_cfg_trial_i ||
-      top->rvv_read_trial_i)
+      top->rvv_read_trial_i || top->rvv_lsu_trial_i)
     return CN_ERR_STATE;
   if (!cu_exec_hw_shape_matches(top) ||
       !root->coral_tile_scalar_top__DOT__cnpr_rvv_present ||
       root->coral_tile_scalar_top__DOT__cnpr_tile_id != 0 ||
-      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial != 0 ||
-      root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0)
+      rvv_trial_readback(sim) != 0)
     return CN_ERR_ABI;
 
-  // Set H (Core) and G (W4) atomically, including HG when both bits are set.
-  const uint32_t cfg_sel = request & 1u;
-  const uint32_t read_sel = request >> 1;
-  top->rvv_cfg_trial_i = cfg_sel;
-  top->rvv_read_trial_i = read_sel;
+  top->rvv_cfg_trial_i = request & 1u;
+  top->rvv_read_trial_i = (request >> 1) & 1u;
+  top->rvv_lsu_trial_i = (request >> 2) & 1u;
   top->eval();
-  // Read back what each consumer actually carries, never the stimulus pin.
-  const uint32_t cfg_actual =
-      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
-  const uint32_t read_actual =
-      root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial;
-  if (cfg_actual != cfg_sel || read_actual != read_sel) {
+  const uint32_t actual = rvv_trial_readback(sim);
+  if (actual != request) {
     top->rvv_cfg_trial_i = 0;
     top->rvv_read_trial_i = 0;
+    top->rvv_lsu_trial_i = 0;
     top->eval();
     return CN_ERR_ABI;
   }
-  sim->rvv_trial_h = cfg_actual != 0u;
-  sim->rvv_trial_g = read_actual != 0u;
-  *observed = cfg_actual | (read_actual << 1);
+  sim->rvv_trial_mask = actual;
+  *observed = actual;
   return CN_OK;
+}
+
+// v1 keeps H=1, G=2 and HG=3; it never selects the LSU gate.
+int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
+  return rvv_trial_select(sim, request, request >= 1u && request <= 3u,
+                          observed);
+}
+
+// Same lock: only J=4 (LSU gate) and JG=6 (LSU gate + G) are accepted.
+// H stays unreachable here, so neither entry widens the other.
+int bp_rvv_trial_v2(CnSim* sim, uint32_t request, uint32_t* observed) {
+  return rvv_trial_select(sim, request, request == 4u || request == 6u,
+                          observed);
 }
 #endif
 
@@ -920,6 +934,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
 #if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
   sim->top->rvv_cfg_trial_i = 0;
   sim->top->rvv_read_trial_i = 0;
+  sim->top->rvv_lsu_trial_i = 0;
 #endif
   sim->top->t09_hold_load_cycles_i = 0;
   sim->top->store_completion_delay_cycles_i = 0;
@@ -1299,12 +1314,9 @@ int bp_tick(struct CnSim* sim) {
 #endif
   top->eval();
 #if defined(CN_RVV_TRIAL_N3)
-  // Check both consumed selectors before every rising edge, even without
+  // Check every consumed selector before each rising edge, even without
   // sidecars. Any drift fails the run and both RVV streams.
-  if (top->rootp->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial !=
-          sim->rvv_trial_h ||
-      top->rootp->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial !=
-          sim->rvv_trial_g) {
+  if (rvv_trial_readback(sim) != sim->rvv_trial_mask) {
     sim->rvv_service.supply_err = true;
     sim->rvv_service.wait_err = true;
     return CN_ERR_STATE;
@@ -2596,8 +2608,8 @@ int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version) {
   if (sim->exec_session) return CN_ERR_STATE;  // exec sessions never arm this
 #endif
 #if defined(CN_RVV_TRIAL_N3)
-  // Match the reverse exclusion in bp_rvv_trial_v1 on plain handles.
-  if (sim->rvv_trial_h || sim->rvv_trial_g) return CN_ERR_STATE;
+  // Match the reverse exclusion in bp_rvv_trial_v1/v2 on plain handles.
+  if (sim->rvv_trial_mask != 0) return CN_ERR_STATE;
 #endif
   // A drive can stage a launch before the first edge. Never arm over such an
   // offer, including a valid CTRL slot left by a partially rejected v2 batch.

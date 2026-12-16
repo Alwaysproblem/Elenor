@@ -446,6 +446,7 @@ class CoreContextIO(p: Parameters) extends CuMultiPorts(p) {
   val cuSelectPc  = p.cuMulti.map(_ => Output(UInt(p.programCounterBits.W)))
   val cuPending   = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
   val cuCfgTrial  = p.cuMulti.map(_ => Input(Bool()))
+  val cuLsuTrial  = p.cuMulti.map(_ => Input(Bool()))
   val cuIntervene = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
   val cuScalarIsolate = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))
   val cuLsuQuiet = p.cuMulti.map(_ => Output(UInt(p.contextCount.W)))

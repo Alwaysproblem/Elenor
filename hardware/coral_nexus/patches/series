@@ -56,3 +56,4 @@ coralnpu:w3/1102-cu-tail-am.patch
 coralnpu:w3/1201-cu-r5-supply.patch
 coralnpu:w2/1401-cu-config-retire.patch
 coralnpu:w2/1402-cu-ordered-issue.patch
+coralnpu:w2/1501-cu-lsu-credit.patch

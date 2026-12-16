@@ -24,11 +24,12 @@ from hardware.coral_nexus.verification.checkers.rvv_supply_join import (
   _COUNTERS,
   _GLOBAL,
   _LANE,
+  _MEMORY_FORMS,
   _STALLS,
   _fields,
   _issues,
 )
-from hardware.coral_nexus.verification.checkers.rvv_trial import WAIT_V2, check_trial
+from hardware.coral_nexus.verification.checkers.rvv_trial import LSU_MODES, WAIT_V2, check_trial
 from pipeline_validator.package.cu_progress import _form
 
 _Row = dict[str, Any]
@@ -48,6 +49,8 @@ _HEAD = {
 }
 # H and HG rows add the ordered issue exception granted to this Context's head.
 _H_HEAD = _HEAD | {"release": 1, "bypass": 1}
+# J and JG rows add the lanes this Context's packet accepted on LSU relief.
+_J_HEAD = _HEAD | {"lsu_bypass": 4}
 _HEADER = {"schema", "run", "tile", "contexts", "instances"}
 _GATES = ("lsu", "mlu", "dvu", "flt", "rvv", "fence", "ordered", "helper")
 _CONFIG = {"vsetivli", "msettn", "msetmtype"}
@@ -106,10 +109,13 @@ def _trailer(stream: BinaryIO, row: _Row | None, records: int, name: str) -> Non
 
 
 def _waits(path: Path, run: str, last: int, trial: str) -> Iterator[list[dict]]:
-  # R and G carry the original v1 heads; H and HG carry release and bypass under their own label.
-  v2 = trial in WAIT_V2
+  # R and G carry the original v1 heads. H and HG add release and bypass, J and JG
+  # the per-lane LSU relief, each only under its own labelled header.
+  v2, lsu = trial in WAIT_V2, trial in LSU_MODES
   schema, keys, widths = (
-    ("cn_probe_rvv_wait/v2", _HEADER | {"trial"}, _H_HEAD)
+    ("cn_probe_rvv_wait/v3", _HEADER | {"trial"}, _J_HEAD)
+    if lsu
+    else ("cn_probe_rvv_wait/v2", _HEADER | {"trial"}, _H_HEAD)
     if v2
     else ("cn_probe_rvv_wait/v1", _HEADER, _HEAD)
   )
@@ -120,7 +126,7 @@ def _waits(path: Path, run: str, last: int, trial: str) -> Iterator[list[dict]]:
         not header
         or header.keys() != keys
         or header["schema"] != schema
-        or (v2 and header["trial"] != trial)
+        or ((v2 or lsu) and header["trial"] != trial)
         or not isinstance(header["run"], str)
         or not _RUN.fullmatch(header["run"])
         or uint(header, "tile") != 0
@@ -181,6 +187,8 @@ class _Stats:
     self.release_edges = self.bypass_edges = 0
     self.bypass_by_form: Counter[str] = Counter()
     self.bypass_witness: _Row | None = None
+    self.relief_edges = 0
+    self.relief_by_form: Counter[str] = Counter()
 
   def _mark(self, key: str, edge: int) -> None:
     last, length = self.streak.get(key, (0, 0))
@@ -214,6 +222,8 @@ class _Stats:
             "head_seq": h["seq"],
             "head_pc": h["pc"],
           }
+    if h.get("lsu_bypass"):
+      self.relief_edges += 1
     for name in ("valid", "rvv", "cfg", "parked", "pending", "flags", "trap"):
       self.raw[name] += h[name]
     if h["pending"] and not h["gate"] & 64:
@@ -228,7 +238,7 @@ class _Stats:
     for a, b in combinations(causes, 2):
       self.pairs[f"{a}+{b}"] += 1
 
-  def report(self, edges: int, wait_v2: bool) -> _Row:
+  def report(self, edges: int, trial: str) -> _Row:
     engine = self.by_reason["engine_queue"]
     if sum(self.reasons.values()) != edges or sum(engine.values()) != self.reasons["engine_queue"]:
       fail("wait partitions did not close over the owner window")
@@ -247,13 +257,19 @@ class _Stats:
       "engine_combinations_by_form": {k: dict(v) for k, v in self.engine_forms.items()},
       "longest_runs": dict(self.peak),
     }
-    if wait_v2:
+    if trial in WAIT_V2:
       result.update(
         release_edges=self.release_edges,
         bypass_edges=self.bypass_edges,
         bypass_issue_edges=sum(self.bypass_by_form.values()),
         bypass_by_form=dict(self.bypass_by_form),
         bypass_witness=self.bypass_witness,
+      )
+    if trial in LSU_MODES:
+      result.update(
+        lsu_bypass_edges=self.relief_edges,
+        lsu_bypass_instructions=sum(self.relief_by_form.values()),
+        lsu_bypass_by_form=dict(self.relief_by_form),
       )
     return result
 
@@ -295,7 +311,7 @@ class _Wave:
       "launch_edge": self.launch,
       "drain_edge": self.drain,
       "fflags": self.flags,
-      **self.stats.report(self.end - self.start + 1, trial in WAIT_V2),
+      **self.stats.report(self.end - self.start + 1, trial),
     }
 
 
@@ -521,6 +537,7 @@ class _Slot:
 
   def __init__(self, ctx: int, roster: list[_Wave], trial: str) -> None:
     self.wait_v2 = trial in WAIT_V2
+    self.lsu = trial in LSU_MODES
     self.ctx = ctx
     for prev, wave in pairwise(roster):
       if not prev.prime or prev.drain >= wave.start or prev.gen >= wave.gen:
@@ -595,6 +612,8 @@ class _Slot:
     if wave is None or edge < wave.launch:
       if lanes or reason:
         fail(f"unlaunched scheduler activity at {edge} ctx{ctx}")
+      if self.lsu and h["lsu_bypass"]:
+        fail(f"LSU relief without an accepted lane at {edge} ctx{ctx}")
       if h["advance"]:
         if wave is None or edge < wave.start or self.gen >= wave.gen:
           fail(f"unapproved generation advance at {edge} ctx{ctx}")
@@ -644,7 +663,7 @@ class _Slot:
       self._live(op, -1)
       self.retired += 1
       self.n_retired += 1
-    accepted = vectors = 0
+    accepted = vectors = relief = lsu = 0
     for i, lane in enumerate(lanes):
       if not lane["valid"]:
         continue
@@ -660,20 +679,38 @@ class _Slot:
       vector = op.form.startswith(("v", "mset"))
       if not i and h["rvv"] != vector:
         fail(f"RVV head class mismatch at {edge} ctx{ctx}")
-      if self.wait_v2:
+      if self.wait_v2 or self.lsu:
         # The sealed programs contain no F/C CSR writers. Do not silently
-        # classify an unrecognized configuration or suffix as scalar.
+        # classify an unrecognized configuration or suffix as scalar, or as
+        # a lane that needs no LSU credit.
         if op.form == "unknown" or i >= sample["rob_space"]:
-          fail(f"unproved H issue form or ROB space at {edge} ctx{ctx}:{i}")
+          mode = "J" if self.lsu else "H"
+          fail(f"unproved {mode} issue form or ROB space at {edge} ctx{ctx}:{i}")
+        # Dispatch applies the RVV count compare to every lane, not only to vector
+        # ones; a relieved suffix behind a full RVV queue cannot have been accepted.
+        if (vector or self.lsu) and vectors >= h["rvv_space"]:
+          fail(f"RVV prefix exceeds queue space at {edge} ctx{ctx}:{i}")
         if vector:
-          if vectors >= h["rvv_space"]:
-            fail(f"RVV prefix exceeds queue space at {edge} ctx{ctx}:{i}")
           if h["pending"] and (config_seq is None or op.form not in _ARITHMETIC):
             fail(f"unauthorized ordered RVV lane at {edge} ctx{ctx}:{i}")
           vectors += 1
+      if self.lsu:
+        # Count only preceding requests, not the lane index or subsequent ready levels.
+        memory = op.form in _MEMORY_FORMS
+        if memory and not h["lsu_ready"]:
+          fail(f"memory issue without LSU readiness at {edge} ctx{ctx}:{i}")
+        if lsu >= h["lsu_space"]:
+          if memory:
+            fail(f"memory lane without LSU credit at {edge} ctx{ctx}:{i}")
+          relief |= 1 << i
+          if edge <= wave.end:
+            wave.stats.relief_by_form[op.form] += 1
+        lsu += memory
       self._live(op, 1)
       self.seq += 1
       accepted += 1
+    if self.lsu and h["lsu_bypass"] != relief:
+      fail(f"LSU relief disagrees with the accepted prefix at {edge} ctx{ctx}")
     self.held = h if h["valid"] and not accepted and self.seq < len(wave.ops) else None
     self.held_epoch = sample["fetch_epoch"]
     if edge <= wave.end:
@@ -703,6 +740,11 @@ def _joint(slots: list[_Slot], heads: list[dict], dense: dict, sparse: dict) -> 
       fail(f"C041 suffix without head at {edge}")
   if any(heads[0][k] != heads[1][k] for k in ("lsu_ready", "lsu_space", "rvv_space")):
     fail(f"shared Scheduler inputs disagree at {edge}")
+  if slots[0].lsu:
+    # LsuV3 has max(4, instructionLanes) entries; RVV advertises at most two bundles.
+    h = heads[0]
+    if h["lsu_space"] > len(lanes) or h["rvv_space"] > 2 * len(lanes) or h["lsu_ready"] > h["lsu_space"]:
+      fail(f"impossible queue capacity at {edge}")
   if sparse.get("store_completion_source") != sparse.get("store_completion_delivered"):
     fail(f"C041 store source/delivery mismatch at {edge}")
   for store in sparse.get("store_completion_source", ()):
@@ -728,7 +770,7 @@ def grade_waits(
   path: Path, passive: Path, workload: dict, *, run: str, last_edge: int, trial: str = "R"
 ) -> dict:
   """Grade one revalidated pair; count each owner's own inclusive commit-to-ACK edges."""
-  # R and G read the original v1 wait stream; H and HG require their own labelled v2 rows.
+  # R and G read the original v1 wait stream; H and HG their labelled v2 rows, J and JG v3.
   check_trial(trial, "wait trial")
   if (
     not isinstance(run, str)

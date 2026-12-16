@@ -1,4 +1,4 @@
-"""T043-I: join R, H, G and HG of one cell on the regraded delivery windows. Facts only, never a gate.
+"""T043-I/J: compare a pinned four-trial roster on regraded delivery windows. Facts only, never a gate.
 
 Commit and ACK edges are the regraded ``wave_windows``: ``grade_boundary`` rebuilt them from the
 accepted COMMIT and the L2 ``MEM_RSP`` of each owner's Y writes, both edges included. Only the W1
@@ -20,7 +20,7 @@ from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import digest, 
 from hardware.coral_nexus.verification.checkers.cu_regrade import same_json
 from hardware.coral_nexus.verification.checkers.cu_workloads_check import _indexed_by_owner
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import iter_retirements_raw
-from hardware.coral_nexus.verification.checkers.rvv_trial import TRIALS
+from hardware.coral_nexus.verification.checkers.rvv_trial import LSU_TRIALS, TRIALS
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES
 
 _FUSED = ("V0", "V1")  # the three-block CU programs; single and dual are the 4K RVV addition
@@ -46,10 +46,16 @@ def _facts_only(scope: dict, label: str) -> None:
     raise CaptureError("input_error", f"{label}: expected a successful facts-only diagnostic")
 
 
-def _contrasts(cells: Mapping[str, int]) -> dict[str, int]:
-  """Signed DUT edges: negative is shorter. Zero and regressions are kept."""
-  r, h, g, hg = (cells[t] for t in ("R", "H", "G", "HG"))
-  return {"H-R": h - r, "G-R": g - r, "HG-R": hg - r, "HG-H-G+R": hg - h - g + r}
+def _contrasts(cells: Mapping[str, int], trials: tuple[str, ...]) -> dict[str, int]:
+  """Signed DUT edges of the R, X, G, XG roster: negative is shorter. Zero and regressions are kept."""
+  base, single, early, both = trials
+  r, x, g, xg = (cells[t] for t in trials)
+  return {
+    f"{single}-{base}": x - r,
+    f"{early}-{base}": g - r,
+    f"{both}-{base}": xg - r,
+    f"{both}-{single}-{early}+{base}": xg - x - g + r,
+  }
 
 
 def _identity(trial: str, session: dict, report: dict) -> tuple[str, str, dict]:
@@ -242,20 +248,22 @@ def _trial(trial: str, session: dict, report: dict, passive: Path) -> dict:
   }
 
 
-def compare_trials(rows: Mapping[str, tuple[dict, dict, Path]]) -> dict:
+def compare_trials(rows: Mapping[str, tuple[dict, dict, Path]], *, lsu: bool = False) -> dict:
   """Join the four trials of one case and temperature; raw authentication is the pair regrader's.
 
-  ``input_error``: crossed trial, case or identity, different hardware or inputs. ``INCOMPLETE``:
-  missing evidence. ``FAIL``: a trial is not the R fact set or its windows disagree.
+  The caller names the roster: R, H, G and HG, or with ``lsu`` R, J, G and JG. ``input_error``:
+  crossed trial, case or identity, different hardware or inputs. ``INCOMPLETE``: missing evidence.
+  ``FAIL``: a trial is not the R fact set or its windows disagree.
   """
-  if rows.keys() - set(TRIALS):
-    raise CaptureError("input_error", "expected only the R, H, G and HG trials")
-  if set(TRIALS) - rows.keys():
+  names = LSU_TRIALS if lsu else TRIALS
+  if rows.keys() - set(names):
+    raise CaptureError("input_error", f"expected only the {', '.join(names[:-1])} and {names[-1]} trials")
+  if set(names) - rows.keys():
     raise CaptureError("INCOMPLETE", "missing RVV trial")
   try:
-    trials = {trial: _trial(trial, *rows[trial]) for trial in TRIALS}
+    trials = {trial: _trial(trial, *rows[trial]) for trial in names}
     base = trials["R"]
-    for trial in TRIALS[1:]:
+    for trial in names[1:]:
       other = trials[trial]
       if not same_json(other["hardware"], base["hardware"]):
         raise CaptureError("input_error", f"{trial}: hardware or inputs differ from R")
@@ -264,32 +272,32 @@ def compare_trials(rows: Mapping[str, tuple[dict, dict, Path]]) -> dict:
         fail(f"{trial}: {', '.join(changed)} differ from R")
     owners: dict[str, dict] = {}
     for c, owner in base["owners"].items():
-      span = {t: trials[t]["owners"][c]["span"] for t in TRIALS}
+      span = {t: trials[t]["owners"][c]["span"] for t in names}
       owners[c] = {
         "generation": owner["generation"],
-        **{k: {t: trials[t]["owners"][c][k] for t in TRIALS} for k in ("commit", "ack", "queue", "tail")},
+        **{k: {t: trials[t]["owners"][c][k] for t in names} for k in ("commit", "ack", "queue", "tail")},
         "ack_from_first_commit": {
-          t: trials[t]["owners"][c]["ack"] - trials[t]["commit"] + 1 for t in TRIALS
+          t: trials[t]["owners"][c]["ack"] - trials[t]["commit"] + 1 for t in names
         },
         "span": span,
-        "contrasts": _contrasts(span),
+        "contrasts": _contrasts(span, names),
       }
-    primary = {t: trials[t]["primary"] for t in TRIALS}
+    primary = {t: trials[t]["primary"] for t in names}
     return {
-      "schema": "cn_rvv_interaction_cell/v1",
+      "schema": "cn_rvv_interaction_cell/v2" if lsu else "cn_rvv_interaction_cell/v1",
       **_DIAGNOSTIC,
       "case": base["case"],
       "temperature": base["temperature"],
       "primary": primary,
-      "contrasts": _contrasts(primary),
-      "enqueue_through_ack": {t: trials[t]["enqueue_through_ack"] for t in TRIALS},
+      "contrasts": _contrasts(primary, names),
+      "enqueue_through_ack": {t: trials[t]["enqueue_through_ack"] for t in names},
       "trials": {
         t: {
           **{k: trials[t][k] for k in ("run", "batch", "enqueue", "commit", "ack", "retire", "priming")},
           "queue": trials[t]["commit"] - trials[t]["enqueue"],
           "tail": trials[t]["retire"] - trials[t]["ack"],
         }
-        for t in TRIALS
+        for t in names
       },
       "owners": owners,
       "shared": base["facts"],

@@ -293,3 +293,60 @@ PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
 [Scheduler](../../../hardware/coral_nexus/rtl/scalar/Scheduler.scala#L255-L275)只向 LSU 用户收取队首容量；[实际物化的 Dispatch](../../../out/coral_nexus/T043P/peak-P34iis/gates/tree/coralnpu/hdl/chisel/src/coralnpu/scalar/Decode.scala#L755-L761)却在每个 lane 都要求更低 lane 的 LSU 数小于剩余项。队列满时连第一个非访存 lane 都不满足。J 只改变这条容量条件，保留原有 RVV、配置、异常、依赖、前缀、顺序和真实接收检查。凡会发出 LSU 命令（含 `fence.i`）的 lane 不得绕过；较低 lane 未发不能越过，不能多占一个槽。不能按 PC、程序或实测拍号开门。
 
 先冻结局部规格和负例，再按 §5、§8 用原版 N=3 独立会话对比 R 与 J，另对照 G 与 G 加 J。用 P、Q 的原库编号 0、1、2 对照区分发射与 PE 路径。复核完整程序、各自 ACK、交易、异常、前缀、对端影响和资源压力，不把解除的等待拍当作收益。实验默认关闭，不启用 D，不变更正式门槛或旧登记。
+
+### T043-J：满队列与真实交付
+
+**结论：保留默认关闭。** LSU 没有空槽时，非访存指令确实会被挡住。解除这一项限制后，8 个主窗没有一个缩短。与 G 叠加也没有增益，双 Context 冷窗还慢了 2 拍。不能把发射提前量算成交付收益。
+
+[编号补丁](../../../hardware/coral_nexus/patches/w2/1501-cu-lsu-credit.patch)在 `DispatchV2` 的四个 lane 上复用同一个无状态信用门。每路仍比较更低 lane 中的 LSU 命令数与当前余量。仅在 J 打开且本指令不发 LSU 命令时允许该比较失败；`fence.i` 与访存仍须有余量，非访存还要通过程序序前缀、依赖、异常、配置和实际接收检查。信用门没有新增寄存器、队列或执行单元。选择位扇出到四路，指令分类与容量比较的结果合入前缀路径；本次不推断时钟频率或 PPA。
+
+[会话选择](../../../hardware/coral_nexus/sim/cabi/cn_abi.cc#L782-L836)只在原版 `cu_c2_n3` 的验证构建中可用。默认 R 不调用；v1 保留 H、G、HG，v2 只接受 J、JG（J 加 G 的末读早发布）。两个入口共享一次选择，首次请求即锁定，首个 drive/tick 后不能补选。逐拍核对三个实际消费位。J/JG 的 wait、supply 均为 v3，只有 JG 有 G 的早读字段。按[锁定的四格清单](../../../out/coral_nexus/T043J/dispatch-HmgRyn/controls.json)选模式，不从波形反推。
+
+#### 主窗：按成功接纳到末字节可见算
+
+[同库对照](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/interaction-1.json)与[独立逐指令复算](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/critical-1.json)逐格相同。每格一对新 normal/passive，双槽 ELF、输入、调度、资源、工作量和数值口径不变；含预热在内，按 owner 和代次比对每条退休记录的全部 16 个字。主窗含首个成功接纳的 `TASK_COMMIT` 和最晚的 Y 写 `MEM_RSP`，单位为 DUT 正沿。末列计 J 下原容量比较为假且确实被接受的指令数，非节省拍数。
+
+| 程序    |      R |      J |      G |     JG | J−R | JG−G | J 放行指令 |
+| ------- | -----: | -----: | -----: | -----: | --: | ---: | ---------: |
+| V0 冷   | 14,144 | 14,144 | 13,897 | 13,897 |   0 |    0 |        208 |
+| V0 热   | 11,900 | 11,900 | 11,653 | 11,653 |   0 |    0 |        208 |
+| V1 冷   | 15,665 | 15,665 | 15,418 | 15,418 |   0 |    0 |        197 |
+| V1 热   | 12,355 | 12,355 | 12,108 | 12,108 |   0 |    0 |        197 |
+| 4K 单冷 | 40,664 | 40,664 | 39,640 | 39,640 |   0 |    0 |          0 |
+| 4K 单热 | 40,279 | 40,279 | 39,255 | 39,255 |   0 |    0 |          0 |
+| 4K 双冷 | 48,582 | 48,582 | 46,537 | 46,539 |   0 |    2 |      6,090 |
+| 4K 双热 | 48,141 | 48,141 | 46,095 | 46,095 |   0 |    0 |      6,108 |
+
+- [融合路径](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/service-1.json)：V0 冷窗`op_seq=49` 的 MAC 在 R → J 的 Core/E2 接受沿从 3603 提到 3586，但最后一个子项均在 3678 推入保留站（RS），PE 首拍均为 3681。每窗 48 个 MAC 有 40 个提前发射，没有一个提前计算。V1 有 41 个提前发射，其中 14 个的 PE 首拍早了 4 拍。V0、V1 的退休次序和拍号相对各自主窗起点不变，576 个 FALU uop 的执行拍也没变；ReLU 与下一块 MAC 的共同拍仍为零。
+- 4K 单跑从未触发 J。双跑冷窗 G → JG，两侧末 ACK 分别从 46945、47163 变为 46947、47165。ctx1 本地末写早了 1 拍，末写到首个外发请求却从 31 拍变为 34 拍。两侧各 128 个分段按偏移配对后，请求、数据、ACK 和终态都晚 2 拍，不是每段多耗 2 拍。两组冷窗排队均 6 拍，尾部均 18 拍；热窗排队均 21 拍，尾部均 18 拍。各自排队、尾部和含排队窗口见四格清单复评结果。
+
+#### 压力对照：连续发起不等于整批变快
+
+另用原版 N=3、TK2 和 P/Q 的相同程序、输入和启动规则跑 8 对。P0、P1、P2 的数字是被测物理实例；Q 仅在双链对端时改变规则，所以只增测 Q2。表内间隔按 R → J 列出；放行只计被测侧从首条至末条 MAC 发射之间（含两端）；固定窗是 J 的首发起后 `[+4,+16)`，标称 1,536 个 MAC。P0 只有 ctx0，末两列为 J−R，正数表示更晚。
+
+| 样例 | Core 发射间隔    | PE 发起间隔      | 放行指令 | 固定窗 MAC | ctx0 / ctx1 末 ACK 差 | 整批差 |
+| ---- | ---------------- | ---------------- | -------: | ---------: | --------------------: | -----: |
+| P0   | 4/4/4 → 4/4/4    | 4/4/4 → 4/4/4    |        0 |       1536 |                     0 |      0 |
+| P1   | 4/4/4 → 4/4/4    | 4/4/4 → 4/4/4    |        0 |       1536 |               -5 / -5 |     -5 |
+| P2   | 16/26/28 → 4/4/3 | 15/27/27 → 4/4/4 |        7 |       1536 |              21 / -73 |     21 |
+| Q2   | 4/4/4 → 6/4/4    | 4/5/4 → 7/4/4    |        0 |       1152 |            -107 / -14 |   -107 |
+
+- [P2 基线](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/peer-R-P2.json)有 57 拍被选中、未发射且 LSU 满。[打开 J](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/peer-J-P2.json)后降至 2 拍，4 条 MAC 和其间 3 条 selector 都在满队列时发出。被测侧确实达到标称间隔，却由更晚完成的双链对端决定整批退化。剩余两拍与满队列同现，不能再归因为容量门。
+- [Q2 打开 J](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/peer-J-Q2.json)则相反。被测侧在这段没有一次走 J 的放行路径；Core 间隔是 6/4/4，发射到 PE 的时差是 6、7、7、7 拍。PE 未达标称间隔，整批反而缩短。不能拿 P2 的速率配 Q2 的交付窗，也不能用新库替换 P/Q 的未达样本。
+
+#### J 的复核与停止条件
+
+- [LeanHardware 冷重放](../../../out/coral_nexus/T043J/dispatch-HmgRyn/formal/ok/cold/result.json)仅对本次 Chisel 展开物中 `CuLsuCredit` 的 128 种输入记 `PROVED`。独立内核复核无额外公理，忽略访存、关门仍通和改信用边界的变异均被拒。[四路 SAT](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/miter.json)与 I 的真实 Dispatch 同输入：关闭时全部 256 个输出端口共 1,765 位一致；开启时真实 LSU 请求不变、接受前缀不缩短、不透支，观测位恰好标出新增接受。另做[任意 ready 下的调度器单步检查](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/lifecycle.json)，覆盖取消、换代与归属。两组 SAT 各有三个反例；不是整机时序或最终排空证明。
+- [独立账本](../../../out/coral_nexus/T043J/dispatch-HmgRyn/ingress.py)从每个实际请求、指令类别和前缀重建放行，核对 40 对中的 6,055,916 个 LSU ready 位。首次审计把所有高 lane 都按向量队列算，和 [NexusScalarLsu](../../../hardware/coral_nexus/rtl/scalar/NexusScalarLsu.scala#L208-L214) 的双路径选择不符。按实际选路修正后用原件重判；仅向量项进入 `LsuV3`。从相邻余量推得的弹出量只作队列守恒检查，不当作实际运算拍。另验完整发射到退休，ACK 后的 `phase.signal` 和 `task.ret` 不截掉，也不计入交付时间。
+- `sources verify` 236 项；定向 W2/W3/W4/W7 分别 55、10、17、516 项，传输 ABI 60 项，均无跳过。实际 [Dispatch 测试](../../../hardware/coral_nexus/verification/unit/w2/W2_06_cu_exec_carrier_spec.scala#L421-L491)与四个配对变异、W4 的 2,981 项检查和 12 个变异均符合预期。JG 另验[读回包背压与缺末拍](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/prefix-1.json)。[42 个原始流反例](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/negative.json)分别为 32 个 `FAIL`、9 个 `INCOMPLETE`、1 个 `input_error`；另有 [7 个独立账本反例](../../../out/coral_nexus/T043J/dispatch-HmgRyn/audits/ingress-1.json)与 40 个试验身份互冒。当前读端复评 I 归档的 v1 对照，与旧报告逐字节一致。旧 `cs1_c2` 的 `add_tail` 输出、flags 和时间线不变。
+- Perfetto：[V0 冷](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/J/V0-cold/measured.perfetto.json) · [4K 双冷](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/JG/dual-cold/measured.perfetto.json) · [P2](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/J-P2/measured.perfetto.json) · [Q2](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/J-Q2/measured.perfetto.json)。[融合](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/cu_fused3_widen_n3/A.disasm.txt)、[向量](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/rvv_fadd_4096/A.disasm.txt)、[压力样例](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/cu_peak_legacy_n3/B.disasm.txt)反汇编。主窗和压力组分别有 1,069,313 和 25,930 个点，SQL 逐点核对时间、计数与导入损失；刻度 1 μs 表示一个 DUT 正沿。
+
+```bash
+E=out/coral_nexus/T043J/dispatch-HmgRyn
+PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
+  conda run -n elenor-validator python -m hardware.coral_nexus.verification.checkers.test_rvv_diagnostics \
+    --compare "$E/controls.json" \
+    --inputs-sha256 a90020414c210c38a92123c886e10fe6c7c35af25b5137b878f380721aeacc23
+```
+
+[收据](../../../out/coral_nexus/T043J/dispatch-HmgRyn/receipt.json) SHA-256 `fae85f9df49f95970192e23023b21362fc5eefbefe4504cfd952aa1d4998415e`。归档 `~/.local/share/coral-nexus/archives/T043J/dispatch-HmgRyn-1.tar.gz`，SHA-256 `8a52bd47452863a27d4f97dfcf5e86be6989e7d1380a3d30899fdae1adadcdee`。空目录解包后从解包根执行 `bash out/coral_nexus/T043J/dispatch-HmgRyn/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；278 项缺件均指名拒绝，42 项反例复现。复算不重建 RTL，不重跑仿真或 Lean。

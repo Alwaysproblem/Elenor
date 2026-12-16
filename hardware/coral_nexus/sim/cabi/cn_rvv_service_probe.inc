@@ -201,16 +201,17 @@ struct RvvSupplyLine {
   }
 };
 
-// Both v2 headers name the full selection at the consumers. The other
-// stream of a single-factor trial stays byte-compatible with v1.
+// H/G keep the unaffected stream at v1. J and JG label both streams.
 const char* cn_rvv_trial_tag([[maybe_unused]] const CnSim* sim) {
 #if defined(CN_RVV_TRIAL_N3)
   const auto* root = sim->top->rootp;
   const bool cfg = root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
   const bool read = root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial;
+  const bool lsu = root->coral_tile_scalar_top__DOT__cnpr_rvv_lsu_trial;
   if (cfg && read) return ",\"trial\":\"HG\"";
   if (cfg) return ",\"trial\":\"H\"";
-  if (read) return ",\"trial\":\"G\"";
+  if (read) return lsu ? ",\"trial\":\"JG\"" : ",\"trial\":\"G\"";
+  if (lsu) return ",\"trial\":\"J\"";
 #endif
   return "";
 }
@@ -229,16 +230,22 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
                  (unsigned long long)edge);
     return;
   }
-  // bp_tick checks both consumed selectors before every sample.
+  // bp_tick checks all consumed selectors before every sample. A v3 supply
+  // header only labels the LSU gate; its row stays v1 unless G is selected.
   const bool read_trial =
       root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0u;
   if (edge == 1) {
+#if defined(CN_RVV_TRIAL_N3)
+    const bool lsu_trial = root->coral_tile_scalar_top__DOT__cnpr_rvv_lsu_trial;
+#else
+    constexpr bool lsu_trial = false;
+#endif
     char header[192];
     std::snprintf(header, sizeof(header),
         "{\"schema\":\"cn_probe_rvv_supply/v%u\",\"run\":\"%s\",\"tile\":0,"
         "\"contexts\":2,\"banks\":16,\"dp_lanes\":3%s}",
-        read_trial ? 2u : 1u, s.supply_run,
-        read_trial ? cn_rvv_trial_tag(sim) : "");
+        lsu_trial ? 3u : read_trial ? 2u : 1u, s.supply_run,
+        (read_trial || lsu_trial) ? cn_rvv_trial_tag(sim) : "");
     uint64_t count = 0;
     if (!cn041_write(s.supply_file, s.supply_err, count, header) ||
         std::fflush(s.supply_file) != 0) {
@@ -385,17 +392,23 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
   const auto* root = sim->top->rootp;
 #define TAP(name) root->coral_tile_scalar_top__DOT__cnpr_##name
   const bool trial = TAP(rvv_cfg_trial);
+  const bool lsu_trial = TAP(rvv_lsu_trial);
   if (!trial && (TAP(wait_release) || TAP(wait_bypass))) {
     s.wait_err = true;
     std::fprintf(stderr, "cn041 probe: unexpected RVV release in reference session\n");
+    return;
+  }
+  if (!lsu_trial && TAP(wait_lsu_bypass)) {
+    s.wait_err = true;
+    std::fprintf(stderr, "cn041 probe: unexpected RVV LSU relief in reference session\n");
     return;
   }
   if (edge == 1) {
     char header[192];
     std::snprintf(header, sizeof(header),
         "{\"schema\":\"cn_probe_rvv_wait/v%u\",\"run\":\"%s\",\"tile\":0,"
-        "\"contexts\":2,\"instances\":3%s}", trial ? 2u : 1u, s.supply_run,
-        trial ? cn_rvv_trial_tag(sim) : "");
+        "\"contexts\":2,\"instances\":3%s}", lsu_trial ? 3u : trial ? 2u : 1u, s.supply_run,
+        (trial || lsu_trial) ? cn_rvv_trial_tag(sim) : "");
     uint64_t count = 0;
     if (!cn041_write(s.wait_file, s.wait_err, count, header) ||
         std::fflush(s.wait_file) != 0) {
@@ -403,6 +416,8 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
       return;
     }
   }
+  // The relief belongs to the Context C041 reports as issuing this bundle.
+  const unsigned issue_ctx = TAP(core_issue_ctx) ? 1u : 0u;
   RvvSupplyLine out;
   out << "{\"edge\":" << edge << ",\"ctx\":[";
   for (unsigned c = 0; c < 2; ++c) {
@@ -423,6 +438,9 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
         << ",\"trap\":" << bit(TAP(wait_trap)) << ",\"flags\":" << bit(TAP(wait_flags));
     if (trial) {
       out << ",\"release\":" << bit(TAP(wait_release)) << ",\"bypass\":" << bit(TAP(wait_bypass));
+    }
+    if (lsu_trial) {
+      out << ",\"lsu_bypass\":" << (c == issue_ctx ? TAP(wait_lsu_bypass) : 0u);
     }
     out << "}";
   }

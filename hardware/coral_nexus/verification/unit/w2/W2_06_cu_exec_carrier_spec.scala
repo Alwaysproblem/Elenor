@@ -118,6 +118,8 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
       val release = Input(Bool())
       val configValid = Input(Bool())
       val rvvSpace = Input(UInt(4.W))
+      val lsuTrial = Input(Bool())
+      val lsuSpace = Input(UInt(3.W))
       val trap = Input(Bool())
       val vill = Input(Bool())
       val vstart = Input(Bool())
@@ -126,6 +128,7 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
       val cu = Output(Bool())
       val helper = Output(Bool())
       val mem = Output(Bool())
+      val lsuLanes = Output(UInt(p.instructionLanes.W))
       val rvv = Output(Bool())
       val rvvLanes = Output(UInt(p.instructionLanes.W))
       val rvvFault = Output(Bool())
@@ -142,7 +145,8 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     d.nexusHelper.rsp := NexusHelperRsp.PARK.asUInt
     d.halted := false.B
     d.lsuActive := false.B
-    d.lsuQueueCapacity := 7.U
+    d.lsuTrial.get := io.lsuTrial
+    d.lsuQueueCapacity := io.lsuSpace
     d.scoreboard.regd := 0.U
     d.scoreboard.comb := io.scoreboard
     d.fscoreboard.get := 0.U
@@ -182,7 +186,8 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     io.pop := VecInit(d.inst.map(_.fire)).asUInt
     io.cu := d.cuCarrier.get.req.valid
     io.helper := d.nexusHelper.req.valid
-    io.mem := d.lsu.map(_.valid).reduce(_ || _)
+    io.lsuLanes := VecInit(d.lsu.map(_.valid)).asUInt
+    io.mem := io.lsuLanes.orR
     io.rvvLanes := VecInit(d.rvv.get.map(_.valid)).asUInt
     io.rvv := io.rvvLanes.orR
     io.rvvFault := d.rvvFault.get(0)
@@ -196,6 +201,8 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     dut.io.release.poke(false.B)
     dut.io.configValid.poke(true.B)
     dut.io.rvvSpace.poke(8.U)
+    dut.io.lsuTrial.poke(false.B)
+    dut.io.lsuSpace.poke(dut.io.words.length.U)
     dut.io.trap.poke(false.B)
     dut.io.vill.poke(false.B)
     dut.io.vstart.poke(false.B)
@@ -408,6 +415,78 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
       dut.io.pending.poke(true.B)
       dut.io.intervene.expect(true.B)
       expectPrefix(0)
+    }
+  }
+
+  "T043-J Dispatch consumes LSU credit only for memory commands and never skips a blocked lane" in {
+    val p = makeP()
+    p.cuMulti = Some(new CuMultiLayout(p))
+    simulate(new CuDispatchBench(p)) { dut =>
+      clearOrdering(dut)
+      dut.io.pending.poke(false.B)
+      dut.io.ready.poke(true.B)
+      val width = p.instructionLanes
+      // Both sides of each vector load must stop at the first unfunded
+      // request, even with downstream ready held high.
+      for (loads <- 0 until (1 << width)) {
+        for (i <- 0 until width) {
+          val word = if ((loads & (1 << i)) != 0) iType(6, 8 + i, 1, 1 << 5, 0x07)
+                     else iType(0, 8 + i, 1, 1, 0x13)
+          dut.io.words(i).poke(word)
+        }
+        for (enabled <- Seq(false, true); slots <- 0 to width) {
+          dut.io.lsuTrial.poke(enabled.B)
+          dut.io.lsuSpace.poke(slots.U)
+          var remaining = slots
+          val count = (0 until width).takeWhile { i =>
+            val load = (loads & (1 << i)) != 0
+            val issue = remaining > 0 || (enabled && !load)
+            if (issue && load) remaining -= 1
+            issue
+          }.size
+          val mask = (1 << count) - 1
+          dut.io.pop.expect(mask.U)
+          dut.io.lsuLanes.expect((mask & loads).U)
+          dut.io.rvvLanes.expect((mask & loads).U)
+        }
+      }
+
+      // Unlike ordinary fences, fence.i also sends an LSU command.
+      dut.io.lsuTrial.poke(true.B)
+      for (cmd <- Seq(iType(1, 0, 0, 0, 0x0f), iType(2, 8, 1, 0, 0x03),
+                       iType(2, 0, 1, 2, 0x23), iType(6, 4, 1, 1 << 5, 0x27))) {
+        dut.io.words.foreach(_.poke(addi0))
+        dut.io.words(0).poke(cmd)
+        dut.io.lsuSpace.poke(0.U)
+        dut.io.pop.expect(0.U)
+        dut.io.mem.expect(false.B)
+        dut.io.rvv.expect(false.B)
+        dut.io.lsuSpace.poke(1.U)
+        dut.io.lsuLanes.expect(1.U)
+      }
+      dut.io.lsuSpace.poke(0.U)
+      dut.io.words(0).poke(csrrwi(0, CuExecSelectorParams.csrAddress, 0))
+      dut.io.ready.poke(false.B)
+      dut.io.cu.expect(true.B)
+      dut.io.pop.expect(0.U)
+      dut.io.ready.poke(true.B)
+      dut.io.pop.expect(1.U)
+      dut.io.pending.poke(true.B)
+      dut.io.words(0).poke(BigInt("f20010f7", 16))
+      dut.io.pop.expect(1.U)
+      dut.io.ordered.poke(true.B)
+      dut.io.pop.expect(0.U)
+      dut.io.ordered.poke(false.B)
+      dut.io.trap.poke(true.B)
+      dut.io.pop.expect(0.U)
+      dut.io.trap.poke(false.B)
+      dut.io.rvvSpace.poke(0.U)
+      dut.io.pop.expect(0.U)
+      dut.io.pending.poke(false.B)
+      dut.io.rvvSpace.poke(8.U)
+      dut.io.words(0).poke(iType(0, 8, 1, 1, 0x13))
+      dut.io.scoreboard.poke((1 << 1).U)
+      dut.io.pop.expect(0.U)
     }
   }
 

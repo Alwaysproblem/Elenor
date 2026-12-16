@@ -1,0 +1,81 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -492,6 +492,7 @@ class Dispatch(p: Parameters, cuExecN1: Boolean = false) extends Module {
+     val csrConfigPending  = Input(Bool())
+     val rvvOrderedPending = Input(Bool())
+     val cfgRelease = p.cuMulti.map(_ => Input(Bool()))
++    val lsuTrial = p.cuMulti.map(_ => Input(Bool()))
+     val retirement_buffer_nSpace       = Input(UInt(log2Ceil(p.retirementBufferSize + 1).W))
+     val retirement_buffer_empty        = Input(Bool())
+     val retirement_buffer_trap_pending = Input(Bool())
+@@ -502,6 +503,22 @@ class Dispatch(p: Parameters, cuExecN1: Boolean = false) extends Module {
+   })
+ }
+ 
++// T043-J: stateless admission of one dispatch lane to the LSU. `prior` counts
++// the LSU ops of strictly older lanes, `space` is the queue capacity and
++// `needed` a memory op or fence.i. The ports are the fixed credit interface.
++class CuLsuCredit(p: Parameters) extends RawModule {
++  val enabled = IO(Input(Bool()))
++  val prior   = IO(Input(UInt(log2Ceil(p.instructionLanes).W)))
++  val space   = IO(Input(UInt(3.W)))
++  val needed  = IO(Input(Bool()))
++  val permit  = IO(Output(Bool()))
++  val relief  = IO(Output(Bool()))
++
++  val credit = prior < space
++  permit := credit || (enabled && !needed)
++  relief := permit && !credit
++}
++
+ class DispatchV2(p: Parameters, cuExecN1: Boolean = false) extends Dispatch(p, cuExecN1) {
+   // Decode instructions
+   val decodedInsts = (0 until p.instructionLanes).map(i =>
+@@ -756,8 +773,33 @@ class DispatchV2(p: Parameters, cuExecN1: Boolean = false) extends Dispatch(p, c
+   // LSU Interlock
+   val isLsu        = decodedInsts.map(x => x.isLsu())
+   val isLsuCount   = isLsu.scan(0.U(4.W))(_ + _)
+-  val lsuInterlock =
++  // T043-J (multi only): each lane is admitted by the permit of its own credit
++  // cell. A lane that needs the LSU keeps the capacity comparison; with the
++  // trial selected only a lane that needs nothing passes while it is false.
++  private val cnLsuCredit = p.cuMulti.map { _ =>
++    (0 until p.instructionLanes).map { i =>
++      val credit = Module(new CuLsuCredit(p)).suggestName(s"cnLsuCredit_$i")
++      credit.enabled := io.lsuTrial.get
++      credit.prior := isLsuCount(i)(credit.prior.getWidth - 1, 0)
++      credit.space := io.lsuQueueCapacity
++      credit.needed := isLsu(i) || decodedInsts(i).fencei
++      credit
++    }
++  }
++  val lsuInterlock = if (p.cuMulti.isEmpty) {
+     (0 until p.instructionLanes).map(i => isLsuCount(i) < io.lsuQueueCapacity)
++  } else {
++    cnLsuCredit.get.map(_.permit)
++  }
++  // Bit i: lane i really fired while that comparison was false and the trial
++  // admitted it. Observation only, nothing reads it back.
++  val cnLsuBypass = p.cuMulti.map(_ => Wire(UInt(p.instructionLanes.W)))
++  cnLsuBypass.foreach { mask =>
++    mask := VecInit((0 until p.instructionLanes).map { i =>
++      io.inst(i).fire && cnLsuCredit.get(i).relief
++    }).asUInt
++    dontTouch(mask)
++  }
+ 
+   // ---------------------------------------------------------------------------
+   // Undef
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -596,6 +596,8 @@ class SCore(p: Parameters, cuExecN1: Boolean = false) extends Module {
+     dontTouch(cnCfgRelease)
+     scheduler.io.cfgRelease.get := cnCfgRelease
+     dispatch.io.cfgRelease.get := cnCfgRelease(activeCtx)
++    // T043-J: the LSU trial reaches the dispatch gate directly.
++    dispatch.io.lsuTrial.get := io.ctx.cuLsuTrial.get
+ 
+     io.ctx.cuIntervene.get := Mux(dispatch.io.cuIntervene.get, scheduler.io.selOH.asUInt, 0.U)
+ 

@@ -35,7 +35,7 @@ from hardware.coral_nexus.verification.checkers.cu_workload_run import (
 from hardware.coral_nexus.verification.checkers.rvv_bridge_check import grade_bridge
 from hardware.coral_nexus.verification.checkers.rvv_interaction import compare_trials
 from hardware.coral_nexus.verification.checkers.rvv_service_check import grade_supply
-from hardware.coral_nexus.verification.checkers.rvv_trial import TRIALS
+from hardware.coral_nexus.verification.checkers.rvv_trial import ALL_TRIALS, LSU_TRIALS, TRIALS
 from hardware.coral_nexus.verification.checkers.rvv_wait_check import grade_waits
 from hardware.coral_nexus.verification.checkers.test_cu_workloads import _publish
 from hardware.coral_nexus.verification.checkers.test_rvv_supply import _session
@@ -56,6 +56,8 @@ _WAIT = "rvv_wait.jsonl"
 _SUPPLY = "rvv_supply.jsonl"
 _CASES = ("V0", "V1", "single", "dual")
 _TEMPERATURES = ("cold", "warm")
+# The externally pinned schema alone selects the trial roster and the interaction result schema.
+_ROSTERS = {"cn_rvv_controls/v1": (TRIALS, False), "cn_rvv_controls/v2": (LSU_TRIALS, True)}
 
 
 def _prepare(args: argparse.Namespace, batch: str) -> tuple[PreparedRow, dict]:
@@ -219,13 +221,16 @@ def _execute(args: argparse.Namespace) -> dict:
 _Selection = tuple[Path, dict, str]
 
 
-def _roster(path: Path, pin: str) -> dict[tuple[str, str], dict[str, _Selection]]:
+def _roster(path: Path, pin: str) -> tuple[bool, dict[tuple[str, str], dict[str, _Selection]]]:
   """Authenticate the complete experiment before replaying any long edge streams."""
   if not __debug__:
     raise CaptureError("input_error", "independent replay requires assertions")
   index = fields(json_object(path), {"schema", "samples"}, "RVV control index")
-  if index["schema"] != "cn_rvv_controls/v1" or digest(index) != pin:
+  # The pinned schema and digest fix the roster before any sample is opened.
+  selected = _ROSTERS.get(index["schema"]) if isinstance(index["schema"], str) else None
+  if selected is None or digest(index) != pin:
     raise CaptureError("input_error", "wrong RVV control index schema or external digest")
+  trials, lsu = selected
   root = path.parent
   samples = fields(index["samples"], set(_CASES), "workload roster")
   roster: dict[tuple[str, str], dict[str, _Selection]] = {}
@@ -235,9 +240,9 @@ def _roster(path: Path, pin: str) -> dict[tuple[str, str], dict[str, _Selection]
   for case in _CASES:
     both = fields(samples[case], set(_TEMPERATURES), "residency roster")
     for temp in _TEMPERATURES:
-      controls = fields(both[temp], set(TRIALS), "RVV trial roster")
+      controls = fields(both[temp], set(trials), "RVV trial roster")
       group = roster[case, temp] = {}
-      for trial in TRIALS:
+      for trial in trials:
         record = fields(controls[trial], {"invocation", "report_sha256"}, "trial reference")
         invocation = ref(root, record["invocation"])
         out = invocation.parent
@@ -273,10 +278,10 @@ def _roster(path: Path, pin: str) -> dict[tuple[str, str], dict[str, _Selection]
         group[trial] = out, prior, expected
   if set((root / "runs").iterdir()) != directories:
     raise CaptureError("input_error", "unlisted RVV control attempt")
-  return roster
+  return lsu, roster
 
 
-def _compare_group(case: str, temp: str, group: dict[str, _Selection]) -> dict:
+def _compare_group(case: str, temp: str, group: dict[str, _Selection], *, lsu: bool) -> dict:
   rows = {}
   for trial, (out, prior, expected) in group.items():
     stage = out.parent.parent
@@ -293,16 +298,16 @@ def _compare_group(case: str, temp: str, group: dict[str, _Selection]) -> dict:
     if actual != expected:
       raise CaptureError("input_error", "trial report changed during comparison")
     rows[trial] = session, report, out / "pair/passive"
-  return compare_trials(rows)
+  return compare_trials(rows, lsu=lsu)
 
 
 def _compare(path: Path, pin: str) -> dict:
-  roster = _roster(path, pin)
+  lsu, roster = _roster(path, pin)
   return {
-    "schema": "cn_rvv_interaction/v1",
+    "schema": "cn_rvv_interaction/v2" if lsu else "cn_rvv_interaction/v1",
     "inputs_sha256": pin,
     "samples": {
-      f"{case}-{temp}": _compare_group(case, temp, group) for (case, temp), group in roster.items()
+      f"{case}-{temp}": _compare_group(case, temp, group, lsu=lsu) for (case, temp), group in roster.items()
     },
     "verdict": "PASS",
     "perf_verdict": "facts_only",
@@ -320,8 +325,11 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--case", choices=_CASES)
   parser.add_argument(
     "--trial",
-    choices=TRIALS,
-    help="R (default): original; H: retiring vset; G: final-read publication; HG: both",
+    choices=ALL_TRIALS,
+    help=(
+      "R (default): original; H: retiring vset; G: final-read publication; HG: both; "
+      "J: LSU credit gate; JG: J and G"
+    ),
   )
   parser.add_argument("--temperature", choices=_TEMPERATURES)
   parser.add_argument("--inputs-sha256")
@@ -395,6 +403,7 @@ def test_comparison_requires_an_external_pin_and_cannot_capture(tmp_path: Path, 
   assert "workload roster" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("version", "factor"), [(1, "H"), (2, "J")])
 @pytest.mark.parametrize(
   ("change", "reason"),
   [
@@ -403,23 +412,27 @@ def test_comparison_requires_an_external_pin_and_cannot_capture(tmp_path: Path, 
     ("alias", "shared RVV control member"),
     ("unlisted", "unlisted RVV control attempt"),
     ("dropped", "RVV trial roster"),
+    ("mixed", "RVV trial roster"),
   ],
 )
-def test_joint_comparison_refuses_reselected_controls(tmp_path: Path, change: str, reason: str) -> None:
+def test_joint_comparison_refuses_reselected_controls(
+  tmp_path: Path, change: str, reason: str, version: int, factor: str
+) -> None:
   # Only the index boundary is exercised. Each rejection must precede regrading.
   samples: dict = {}
+  both = factor + "G"
   for case in _CASES:
     samples[case] = {}
     for temp in _TEMPERATURES:
       group = samples[case][temp] = {}
-      for trial in ("R", "H", "G", "HG"):
+      for trial in ("R", factor, "G", both):
         label = f"{case}-{temp}-{trial}"
         folder = tmp_path / "runs" / label
         folder.mkdir(parents=True)
-        target = label == "dual-warm-HG"
+        target = label == f"dual-warm-{both}"
         subject = {"cell": case, "temperature": temp}
         if trial != "R":
-          subject["trial"] = "H" if target and change == "relabel" else trial
+          subject["trial"] = factor if target and change == "relabel" else trial
         session = {"subject": subject, "run": digest(label)[:32], "batch": digest([label])[:32]}
         invocation = folder / "invocation.json"
         invocation.write_text(json.dumps(session))
@@ -430,7 +443,7 @@ def test_joint_comparison_refuses_reselected_controls(tmp_path: Path, change: st
           manifest.write_text(json.dumps({"nonce": digest([source, mode])[:32]}))
         wait = folder / _WAIT
         if target and change == "alias":
-          wait.hardlink_to(tmp_path / "runs/dual-warm-H" / _WAIT)
+          wait.hardlink_to(tmp_path / f"runs/dual-warm-{factor}" / _WAIT)
         else:
           wait.touch()
         if temp == "warm":
@@ -442,17 +455,20 @@ def test_joint_comparison_refuses_reselected_controls(tmp_path: Path, change: st
           "report_sha256": sha(report),
         }
   if change == "dropped":
-    del samples["dual"]["warm"]["HG"]
+    del samples["dual"]["warm"][both]
+  if change == "mixed":
+    group = samples["dual"]["warm"]
+    group["HG" if version == 2 else "JG"] = group.pop(both)
   if change == "unlisted":
     (tmp_path / "runs/another-attempt").mkdir()
-  index = {"schema": "cn_rvv_controls/v1", "samples": samples}
+  index = {"schema": f"cn_rvv_controls/v{version}", "samples": samples}
   path = tmp_path / "controls.json"
   path.write_text(json.dumps(index))
   with pytest.raises(CaptureError, match=f"input_error: .*{reason}"):
     _compare(path, digest(index))
 
 
-def _dual_controls(root: Path) -> dict:
+def _dual_controls(root: Path, factor: str = "H") -> dict:
   """Post-replay projections. Per-trial origin, retirement order and slower peer all vary."""
   rows = {}
   scope = {
@@ -461,7 +477,12 @@ def _dual_controls(root: Path) -> dict:
     "threshold_evaluated": False,
     "e3": "NOT_EVALUATED",
   }
-  for trial, start, a, b in (("HG", 90, 57, 82), ("H", 60, 79, 102), ("G", 30, 80, 75), ("R", 50, 87, 97)):
+  for trial, start, a, b in (
+    (factor + "G", 90, 57, 82),
+    (factor, 60, 79, 102),
+    ("G", 30, 80, 75),
+    ("R", 50, 87, 97),
+  ):
     dest = root / trial
     dest.mkdir()
     label = {} if trial == "R" else {"trial": trial}
@@ -573,6 +594,21 @@ def test_interaction_keeps_peer_regressions_and_excludes_queue_and_tail(tmp_path
   assert result["owners"]["1"]["span"]["HG"] == 82
   assert result["trials"]["HG"]["tail"] == 3
   assert result["enqueue_through_ack"]["HG"] == 89
+
+
+def test_lsu_controls_keep_the_first_commit_and_cannot_replace_the_ordered_trial(tmp_path: Path) -> None:
+  rows = _dual_controls(tmp_path, "J")
+  with pytest.raises(CaptureError, match="input_error: expected only"):
+    compare_trials(rows)
+  result = compare_trials(rows, lsu=True)
+  assert result["primary"] == {"R": 100, "J": 105, "G": 80, "JG": 85}
+  assert result["contrasts"] == {"J-R": 5, "G-R": -20, "JG-R": -15, "JG-J-G+R": 0}
+  peer = result["owners"]["1"]
+  assert (peer["ack_from_first_commit"]["JG"], peer["span"]["JG"]) == (85, 82)
+  assert result["owners"]["0"]["contrasts"]["JG-J-G+R"] == -15
+  del rows["J"]
+  with pytest.raises(CaptureError, match="INCOMPLETE: missing RVV trial"):
+    compare_trials(rows, lsu=True)
 
 
 @pytest.mark.parametrize("change", ["flags", "retired_value", "owner", "tail"])

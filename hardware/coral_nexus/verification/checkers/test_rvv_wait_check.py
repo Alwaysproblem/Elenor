@@ -1,4 +1,4 @@
-"""T043-F/H: consumer-visible attribution and tampered C041/wait joins."""
+"""T043: consumer-visible attribution and tampered C041/wait joins."""
 
 from __future__ import annotations
 
@@ -559,3 +559,126 @@ def test_joint_waits_cannot_borrow_a_single_factor(tmp_path: Path, written: str,
   c.save()
   with pytest.raises(CaptureError, match="INCOMPLETE:"):
     c.grade(requested)
+
+
+def _credit_capture(root: Path, trial: str = "J", *, warm_dual: bool = False) -> _Capture:
+  c = _Capture(root, warm_dual=warm_dual)
+  c.wait[0].update(schema="cn_probe_rvv_wait/v3", trial=trial)
+  for row in c.wait[1:-1]:
+    for h in row["ctx"]:
+      h["lsu_bypass"] = 0
+  return c
+
+
+@pytest.mark.parametrize("trial", ["J", "JG"])
+def test_lsu_full_credits_only_actual_instructions_of_the_issuing_generation(
+  tmp_path: Path, trial: str
+) -> None:
+  c = _credit_capture(tmp_path, trial, warm_dual=True)
+  # Two accepted non-memory lanes on one edge, then a separate generation.
+  for edge, ctx, mask in ((6, 0, 3), (22, 0, 1), (27, 1, 3)):
+    for h in c.wait[edge]["ctx"]:
+      h.update(lsu_space=0, lsu_ready=0)
+    c.wait[edge]["ctx"][ctx]["lsu_bypass"] = mask
+  c.save()
+  r = c.grade(trial)
+  old = r["priming"]["0"]
+  first, peer = r["measured"]["0"], r["measured"]["1"]
+  assert old["lsu_bypass_by_form"] == peer["lsu_bypass_by_form"] == {"vsetivli": 1, "addi": 1}
+  assert (peer["lsu_bypass_edges"], peer["lsu_bypass_instructions"]) == (1, 2)
+  assert first["lsu_bypass_by_form"] == {"vfadd.vv": 1}
+  assert first["ctx_generation"] == 1
+  assert "release_edges" not in old
+
+
+def _last_credit(root: Path) -> _Capture:
+  c = _credit_capture(root)
+  # A load uses the only entry; the following addi is in the same accepted prefix.
+  for h in c.wait[12]["ctx"]:
+    h["lsu_space"] = 1
+  c.wait[12]["ctx"][0]["lsu_bypass"] = 2
+  c.issue[12]["lanes"][1].update(valid=1, ready=1, inst=_ADDI, pc=16, op_seq=4)
+  tail = c.retire[-1]["words"].copy()
+  tail[2], tail[4], tail[5] = 4, 16, _ADDI
+  c.retire.append({"tile": 0, "lane": 1, "edge_ordinal": 13, "words": tail})
+  c.sparse[-1]["retire_lanes"] = 2
+  for edge in range(13, c.last + 1):
+    c.wait[edge]["ctx"][0]["seq"] = 5
+    c.issue[edge]["counters"]["ctx"][0]["next_op_seq"] = 5
+  c.issue[13]["counters"]["ctx"][0]["rob_space"] = 14
+  c.issue[14]["counters"]["ctx"][0]["n_retired"] = 2
+  return c
+
+
+def test_last_credit_does_not_block_nonmemory_suffix(tmp_path: Path) -> None:
+  c = _last_credit(tmp_path)
+  c.save()
+  row = c.grade("J")["measured"]["0"]
+  assert (row["accepted_instructions"], row["lsu_bypass_by_form"]) == (5, {"addi": 1})
+
+
+@pytest.mark.parametrize(
+  "fault",
+  [
+    "memory",
+    "unrecognized",
+    "no_space",
+    "not_ready",
+    "other_ctx",
+    "held",
+    "missing",
+    "before",
+    "after",
+    "rvv_full",
+    "excess_capacity",
+  ],
+)
+def test_lsu_trial_cannot_credit_a_nonacceptance_or_overspend(tmp_path: Path, fault: str) -> None:
+  c = _last_credit(tmp_path)
+  if fault in ("memory", "unrecognized"):
+    word = _LOAD if fault == "memory" else _CSR_VSTART
+    c.issue[12]["lanes"][1]["inst"] = c.retire[-1]["words"][5] = word
+  elif fault == "no_space":
+    for h in c.wait[12]["ctx"]:
+      h.update(lsu_space=0, lsu_ready=0)
+    c.wait[12]["ctx"][0]["lsu_bypass"] = 3
+  elif fault in ("not_ready", "rvv_full", "excess_capacity"):
+    for h in c.wait[12]["ctx"]:
+      if fault == "not_ready":
+        h["lsu_ready"] = 0
+      elif fault == "rvv_full":
+        h["rvv_space"] = 1  # The lower lane consumed the last RVV credit, too.
+      else:
+        h["lsu_space"] = 5
+        h["lsu_bypass"] = 0
+  elif fault == "missing":
+    c.wait[12]["ctx"][0]["lsu_bypass"] = 0
+  elif fault == "other_ctx":
+    c.wait[12]["ctx"][1]["lsu_bypass"] = 2
+  else:
+    edge = {"held": 11, "before": 1, "after": 16}[fault]
+    c.wait[edge]["ctx"][0]["lsu_bypass"] = 1
+  c.save()
+  with pytest.raises(CaptureError, match="FAIL:"):
+    c.grade("J")
+
+
+@pytest.mark.parametrize("fault", ["missing", "bool", "width", "config", "downgrade", "mismatch", "run"])
+def test_lsu_trial_requires_its_own_dense_masks(tmp_path: Path, fault: str) -> None:
+  c = _credit_capture(tmp_path)
+  h = c.wait[1]["ctx"][1]
+  if fault == "missing":
+    del h["lsu_bypass"]
+  elif fault == "config":
+    h.update(release=0, bypass=0)
+  elif fault in ("bool", "width"):
+    h["lsu_bypass"] = False if fault == "bool" else 16
+  elif fault == "downgrade":
+    c.wait[0]["schema"] = "cn_probe_rvv_wait/v2"
+  elif fault == "run":
+    c.wait[0]["run"] = 0
+  else:
+    c.wait[0]["trial"] = "JG"
+  c.save()
+  with pytest.raises(CaptureError, match="INCOMPLETE:"):
+    c.grade("J")

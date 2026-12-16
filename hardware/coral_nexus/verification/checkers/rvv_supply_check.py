@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
-from hardware.coral_nexus.verification.checkers.rvv_trial import SUPPLY_V2, check_trial
+from hardware.coral_nexus.verification.checkers.rvv_trial import FAST_READ, LSU_MODES, check_trial
 
 Record = dict[str, Any]
 STREAM_SCHEMA = "cn_probe_rvv_supply/v1"
 G_SCHEMA = "cn_probe_rvv_supply/v2"
+_J_SCHEMA = "cn_probe_rvv_supply/v3"
 _LINE_LIMIT = 16 * 1024
 _RUN = re.compile(r"[0-9a-f]{32}")
 
@@ -33,7 +34,7 @@ _ROW = {
 }
 # T043-G v2 rows add the packed early read publish and the Core data cycle of every P1 row.
 _ROW_G = dict(_ROW, read_publish=2, read_data=0)
-_HEADER_G = dict(_HEADER, trial=0)
+_LABELLED_HEADER = dict(_HEADER, trial=0)
 _DP = {
   "lane": 2,
   "ctx": 1,
@@ -99,9 +100,9 @@ def _eight(data: Any) -> bool:
 
 
 def _fast_read(trial: str) -> bool:
-  """Validate the caller's trial; only G and HG publish a read at its last bank finish."""
+  """Only the selected read-publication gate changes the W4 release/data timing."""
   check_trial(trial, "supply trial")
-  return trial in SUPPLY_V2
+  return trial in FAST_READ
 
 
 def _fields(obj: Any, widths: dict[str, int], name: str) -> None:
@@ -175,24 +176,25 @@ def _row(row: Record, edge: int, fast_read: bool) -> None:
 def iter_supply(path: Path, *, run: str, last_edge: int, trial: str = "R") -> Iterator[Record]:
   """Check the trailer before yielding the last row, even for a bounded lockstep consumer."""
   fast_read = _fast_read(trial)
+  labelled = fast_read or trial in LSU_MODES
   if type(run) is not str or not _RUN.fullmatch(run) or not _uint(last_edge, 64) or not last_edge:
     raise CaptureError("input_error", "invalid supply run or expected DUT edge window")
   try:
     with path.open("rb") as stream:
-      header = _line(stream, _HEADER_G if fast_read else _HEADER, "header")
+      header = _line(stream, _LABELLED_HEADER if labelled else _HEADER, "header")
       if type(header["run"]) is not str or not _RUN.fullmatch(header["run"]):
         _invalid("malformed supply run ID")
       if header["run"] != run:
         raise CaptureError("input_error", "supply run ID mismatch")
-      # Only G and HG read the v2 publish and Core data fields; R and H stay on the exact v1 wire.
+      # J keeps the reference data path, JG requires the fast read fields; both bind the trial.
       if header != {
-        "schema": G_SCHEMA if fast_read else STREAM_SCHEMA,
+        "schema": _J_SCHEMA if trial in LSU_MODES else G_SCHEMA if fast_read else STREAM_SCHEMA,
         "run": run,
         "tile": 0,
         "contexts": 2,
         "banks": 16,
         "dp_lanes": 3,
-      } | ({"trial": trial} if fast_read else {}):
+      } | ({"trial": trial} if labelled else {}):
         _invalid("wrong supply schema or C2 geometry")
       for edge in range(1, last_edge + 1):
         row = _line(stream, _ROW_G if fast_read else _ROW, "row")

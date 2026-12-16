@@ -204,6 +204,11 @@ wire [1:0] cnpr_wait_trap /*verilator public_flat*/ = {
     `CN_WAIT_SCHED.io_robTrapPending_1, `CN_WAIT_SCHED.io_robTrapPending_0};
 wire [1:0] cnpr_wait_flags /*verilator public_flat*/ = {
     `CN_WAIT_SCHED.io_flagsInFlight_1, `CN_WAIT_SCHED.io_flagsInFlight_0};
+// Dispatch lane i actually fired without an available LSU credit.
+wire      cnpr_rvv_lsu_trial /*verilator public_flat*/ =
+    u_core.u_core.score.dispatch.io_lsuTrial;
+wire [3:0] cnpr_wait_lsu_bypass /*verilator public_flat*/ =
+    u_core.u_core.score.dispatch.cnLsuBypass;
 `undef CN_WAIT_SCHED
 `endif  // !CN_CU_R5_EXEC
 `endif  // CN_CU_MULTI

@@ -20,7 +20,7 @@ from hardware.coral_nexus.verification.checkers.cu_workload_schedule import (
   _build_wave_hbm_bindings,
 )
 from hardware.coral_nexus.verification.checkers.cu_workloads_check import H, _load_json_strict
-from hardware.coral_nexus.verification.checkers.rvv_trial import CODES, check_trial
+from hardware.coral_nexus.verification.checkers.rvv_trial import CODES, LSU_MODES, check_trial
 from hardware.coral_nexus.verification.checkers.rvv_widen_check import check_implementation
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v2 as observation
 from pipeline_validator.compiler import compile_program
@@ -332,24 +332,31 @@ class _WorkloadGroup(TileGroup):
 def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
   """One explicit pre-drive selection per diagnostic session, never an ambient simulator flag."""
   check_trial(trial, "RVV trial")
+  scenario = item.identity["scenario"]
+  # The separate pressure experiment uses the original, cold N3 peak program.
+  # It must not turn an ordinary calibration run into a hardware trial.
+  peak = (
+    item.row.workload == "peak" and trial == "J" and item.row.temperature == "cold" and "probe" in scenario
+  )
   if (
     trial not in CODES
-    or item.identity["scenario"].get("rvv_trial") != trial
+    or scenario.get("rvv_trial") != trial
     or item.row.target != "cu_c2_n3"
     or item.row.provider != item.row.target
-    or item.row.workload not in ("rvv_steady", "fused")
+    or (not peak and item.row.workload not in ("rvv_steady", "fused"))
     or item.identity["threshold_registration_sha256"] is not None
     or "measurement" in item.identity
   ):
     raise CaptureError("input_error", "RVV diagnostic stimulus is not a production measurement")
   code = CODES[trial]
-  select = getattr(port.abi._lib, "bp_rvv_trial_v1", None)
+  name = "bp_rvv_trial_v2" if trial in LSU_MODES else "bp_rvv_trial_v1"
+  select = getattr(port.abi._lib, name, None)
   if select is None:
     raise CaptureError("INCOMPLETE", "missing RVV trial provider")
   select.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
   select.restype = ctypes.c_int
   observed = ctypes.c_uint32()
-  # A partial selection is not a successful HG trial.
+  # Require all consumed bits, including the absence of unrequested relaxations.
   if select(port.abi._sim, code, ctypes.byref(observed)) or observed.value != code:
     fail(f"RVV trial {trial} rejected or DUT readback differs from the requested interlock")
 

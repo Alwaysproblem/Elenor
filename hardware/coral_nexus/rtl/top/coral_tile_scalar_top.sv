@@ -92,10 +92,11 @@ module coral_tile_scalar_top
 `ifdef VERILATOR
 `ifndef SYNTHESIS
 `ifndef CN_CU_R5_EXEC
-  // T043-H/G selectors of the shared legacy multi top; only N3 consumes them.
+  // T043-H/G/J selectors of the shared legacy multi top; only N3 consumes them.
 `define CN_RVV_TRIAL_PINS
   input logic rvv_cfg_trial_i,
   input logic rvv_read_trial_i,
+  input logic rvv_lsu_trial_i,
 `endif
 `endif
 `endif
@@ -929,8 +930,10 @@ module coral_tile_scalar_top
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
 `ifdef CN_RVV_TRIAL_PINS
     .io_ctx_cuCfgTrial((CU_INSTANCES == 3) && rvv_cfg_trial_i),
+    .io_ctx_cuLsuTrial((CU_INSTANCES == 3) && rvv_lsu_trial_i),
 `else
     .io_ctx_cuCfgTrial(1'b0),
+    .io_ctx_cuLsuTrial(1'b0),
 `endif
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
     .io_ctx_cuReleaseValid(cu_release_valid),.io_ctx_cuReleaseTxn(cu_release_txn),
