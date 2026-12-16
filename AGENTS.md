@@ -554,3 +554,4 @@ The document review in `review/ELENOR_Document_Review.md` identified:
 - 检查当前工作区和验证记录，确认任务的真实执行状态。
 - 从尚未完成的步骤继续执行，不重复已完成的工作。
 - 完成后更新任务状态、验证证据和交接记录。
+- 但凡涉及 RTL 或硬件验证，必须遵循 LeanHardware 验证工作流进行形式化硬件验证。
