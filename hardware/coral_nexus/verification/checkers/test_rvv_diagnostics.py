@@ -9,14 +9,17 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 import yaml
 
 from hardware.coral_nexus.verification.checkers import cu_fused3_check as fused
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import (
   digest,
+  fields,
   hex_id,
   json_object,
+  ref,
   resolve,
   sha,
 )
@@ -30,7 +33,9 @@ from hardware.coral_nexus.verification.checkers.cu_workload_run import (
   prepare_row,
 )
 from hardware.coral_nexus.verification.checkers.rvv_bridge_check import grade_bridge
+from hardware.coral_nexus.verification.checkers.rvv_interaction import compare_trials
 from hardware.coral_nexus.verification.checkers.rvv_service_check import grade_supply
+from hardware.coral_nexus.verification.checkers.rvv_trial import TRIALS
 from hardware.coral_nexus.verification.checkers.rvv_wait_check import grade_waits
 from hardware.coral_nexus.verification.checkers.test_cu_workloads import _publish
 from hardware.coral_nexus.verification.checkers.test_rvv_supply import _session
@@ -49,6 +54,8 @@ _RELEASES = {
 }
 _WAIT = "rvv_wait.jsonl"
 _SUPPLY = "rvv_supply.jsonl"
+_CASES = ("V0", "V1", "single", "dual")
+_TEMPERATURES = ("cold", "warm")
 
 
 def _prepare(args: argparse.Namespace, batch: str) -> tuple[PreparedRow, dict]:
@@ -118,8 +125,7 @@ def _record(item: PreparedRow, subject: dict, folder: Path, run: str) -> dict:
   last = workload["observation_window_edges"]
   wait = resolve(folder, _WAIT)
   supply = resolve(folder if warm else passive / "probe", _SUPPLY)
-  # G leaves the ordered issue exception off, so only H reads the v2 wait stream.
-  waits = grade_waits(wait, passive, workload, run=run, last_edge=last, trial="H" if trial == "H" else "R")
+  waits = grade_waits(wait, passive, workload, run=run, last_edge=last, trial=trial)
   bridge = grade_bridge(supply, passive, workload, run=run, last_edge=last, trial=trial)
   expected = {str(w.ctx) for w in item.row.measured}
   if waits["measured"].keys() != expected or bridge["measured"].keys() != expected:
@@ -156,22 +162,13 @@ def _readback(folder: Path, warm: bool) -> dict:
   return json_object(resolve(folder, "invocation.json"))
 
 
-def _execute(args: argparse.Namespace) -> dict:
-  if not __debug__:
-    raise CaptureError("input_error", "independent replay requires assertions")
+def _pair(args: argparse.Namespace, prior: dict | None) -> tuple[dict, dict, str]:
   folder = args.out
-  if args.describe:
-    if folder or args.inputs_sha256:
-      raise CaptureError("input_error", "inspection does not capture or replay")
-  elif not folder or not args.inputs_sha256:
-    raise CaptureError("input_error", "require --out and the independent --inputs-sha256")
   warm = args.temperature == "warm"
-  prior = _readback(folder, warm) if args.replay else None
   batch = hex_id(prior.get("batch"), "diagnostic batch", 32) if prior is not None else uuid4().hex
   item, subject = _prepare(args, batch)
   pin = digest(subject)
-  if args.describe:
-    return {"inputs_sha256": pin, "subject": subject}
+  # A replay must verify the same subject before it can inspect any timing evidence.
   if pin != args.inputs_sha256:
     raise CaptureError("input_error", "wrong diagnostic inputs: case, temperature, release or build")
   run = digest([batch, subject, item.identity])[:32]
@@ -195,13 +192,122 @@ def _execute(args: argparse.Namespace) -> dict:
     for name in (_WAIT, _SUPPLY) if warm else (_WAIT,):
       resolve(folder / "pair/passive/probe", name).rename(folder / name)
   report = _record(item, subject, folder, run)
-  published = _publish(folder / "report.json", report, args.replay)
+  return session, report, _publish(folder / "report.json", report, prior is not None)
+
+
+def _execute(args: argparse.Namespace) -> dict:
+  if not __debug__:
+    raise CaptureError("input_error", "independent replay requires assertions")
+  if args.describe:
+    if args.out or args.inputs_sha256:
+      raise CaptureError("input_error", "inspection does not capture or replay")
+    _, subject = _prepare(args, uuid4().hex)
+    return {"inputs_sha256": digest(subject), "subject": subject}
+  if not args.out or not args.inputs_sha256:
+    raise CaptureError("input_error", "require --out and the independent --inputs-sha256")
+  prior = _readback(args.out, args.temperature == "warm") if args.replay else None
+  _, report, published = _pair(args, prior)
   return {
     **{k: report[k] for k in ("case", "temperature", "run", "verdict", "perf_verdict", "e3")},
     **({"trial": args.trial} if args.trial != "R" else {}),
-    "inputs_sha256": pin,
+    "inputs_sha256": report["inputs_sha256"],
     "report_sha256": published,
     "edges": report["work"]["workload"]["task_window_edges"],
+  }
+
+
+_Selection = tuple[Path, dict, str]
+
+
+def _roster(path: Path, pin: str) -> dict[tuple[str, str], dict[str, _Selection]]:
+  """Authenticate the complete experiment before replaying any long edge streams."""
+  if not __debug__:
+    raise CaptureError("input_error", "independent replay requires assertions")
+  index = fields(json_object(path), {"schema", "samples"}, "RVV control index")
+  if index["schema"] != "cn_rvv_controls/v1" or digest(index) != pin:
+    raise CaptureError("input_error", "wrong RVV control index schema or external digest")
+  root = path.parent
+  samples = fields(index["samples"], set(_CASES), "workload roster")
+  roster: dict[tuple[str, str], dict[str, _Selection]] = {}
+  directories: set[Path] = set()
+  files: set[tuple[int, int]] = set()
+  identities: set[str] = set()
+  for case in _CASES:
+    both = fields(samples[case], set(_TEMPERATURES), "residency roster")
+    for temp in _TEMPERATURES:
+      controls = fields(both[temp], set(TRIALS), "RVV trial roster")
+      group = roster[case, temp] = {}
+      for trial in TRIALS:
+        record = fields(controls[trial], {"invocation", "report_sha256"}, "trial reference")
+        invocation = ref(root, record["invocation"])
+        out = invocation.parent
+        if invocation.name != "invocation.json" or out.parent != root / "runs" or out in directories:
+          raise CaptureError("input_error", "expected distinct runs/<sample>/invocation.json files")
+        directories.add(out)
+        prior = _readback(out, temp == "warm")
+        subject = prior.get("subject")
+        if not isinstance(subject, dict) or (
+          subject.get("cell"),
+          subject.get("temperature"),
+          subject.get("trial", "R"),
+        ) != (case, temp, trial):
+          raise CaptureError("input_error", "crossed workload, residency or RVV trial")
+        expected = hex_id(record["report_sha256"], "trial report")
+        if sha(out / "report.json") != expected:
+          raise CaptureError("input_error", "trial report differs from the external pin")
+        ids = [prior.get("batch"), prior.get("run")]
+        for mode in ("normal", "passive"):
+          ids.append(json_object(resolve(out, f"pair/{mode}/manifest.json")).get("nonce"))
+        for value in ids:
+          token = hex_id(value, "RVV control identity", 32)
+          if token in identities:
+            raise CaptureError("input_error", "reused RVV control identity")
+          identities.add(token)
+        for member in out.rglob("*"):
+          if member.is_symlink():
+            raise CaptureError("input_error", "redirected RVV control member")
+          info = member.stat()
+          if (info.st_dev, info.st_ino) in files:
+            raise CaptureError("input_error", "shared RVV control member")
+          files.add((info.st_dev, info.st_ino))
+        group[trial] = out, prior, expected
+  if set((root / "runs").iterdir()) != directories:
+    raise CaptureError("input_error", "unlisted RVV control attempt")
+  return roster
+
+
+def _compare_group(case: str, temp: str, group: dict[str, _Selection]) -> dict:
+  rows = {}
+  for trial, (out, prior, expected) in group.items():
+    stage = out.parent.parent
+    args = argparse.Namespace(
+      case=case,
+      temperature=temp,
+      trial=trial,
+      builds=stage / "libs",
+      packages=stage / "packages",
+      out=out,
+      inputs_sha256=prior["inputs_sha256"],
+    )
+    session, report, actual = _pair(args, prior)
+    if actual != expected:
+      raise CaptureError("input_error", "trial report changed during comparison")
+    rows[trial] = session, report, out / "pair/passive"
+  return compare_trials(rows)
+
+
+def _compare(path: Path, pin: str) -> dict:
+  roster = _roster(path, pin)
+  return {
+    "schema": "cn_rvv_interaction/v1",
+    "inputs_sha256": pin,
+    "samples": {
+      f"{case}-{temp}": _compare_group(case, temp, group) for (case, temp), group in roster.items()
+    },
+    "verdict": "PASS",
+    "perf_verdict": "facts_only",
+    "threshold_evaluated": False,
+    "e3": "NOT_EVALUATED",
   }
 
 
@@ -210,21 +316,30 @@ def main(argv: list[str] | None = None) -> int:
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument("--describe", action="store_true")
   mode.add_argument("--replay", action="store_true")
-  parser.add_argument("--case", choices=("V0", "V1", "single", "dual"), required=True)
+  mode.add_argument("--compare", type=Path, help="Read-only four-trial index; paths relative to the index")
+  parser.add_argument("--case", choices=_CASES)
   parser.add_argument(
     "--trial",
-    choices=("R", "H", "G"),
-    default="R",
-    help="R: original; H: retiring vset; G: final-read publication",
+    choices=TRIALS,
+    help="R (default): original; H: retiring vset; G: final-read publication; HG: both",
   )
-  parser.add_argument("--temperature", choices=("cold", "warm"), required=True)
+  parser.add_argument("--temperature", choices=_TEMPERATURES)
   parser.add_argument("--inputs-sha256")
   parser.add_argument("--out", type=Path)
   for name in ("builds", "packages"):
-    parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument(f"--{name}", type=Path)
   args = parser.parse_args(argv)
   try:
-    result = _execute(args)
+    sample = (args.case, args.temperature, args.builds, args.packages)
+    if args.compare:
+      if any((*sample, args.trial, args.out)) or not args.inputs_sha256:
+        raise CaptureError("input_error", "--compare takes only an index and its external --inputs-sha256")
+      result = _compare(args.compare, args.inputs_sha256)
+    else:
+      if not all(sample):
+        raise CaptureError("input_error", "require --case, --temperature, --builds and --packages")
+      args.trial = args.trial or "R"
+      result = _execute(args)
   except CaptureError as exc:
     print(exc, file=sys.stderr)
     return {"FAIL": 1, "INCOMPLETE": 2, "input_error": 3}[exc.verdict]
@@ -264,6 +379,224 @@ def test_replay_does_not_borrow_cold_supply_for_primed_run(tmp_path: Path, capsy
   (tmp_path / _SUPPLY).touch()
   assert main([*base, "--temperature", "cold"]) == 3
   assert "unexpected file" in capsys.readouterr().err
+
+
+def test_comparison_requires_an_external_pin_and_cannot_capture(tmp_path: Path, capsys) -> None:
+  path = tmp_path / "controls.json"
+  index = {"schema": "cn_rvv_controls/v1", "samples": {}}
+  path.write_text(json.dumps(index))
+  args = ["--compare", str(path), "--inputs-sha256"]
+  unexpected = tmp_path / "new"
+  assert main([*args, digest(index), "--out", str(unexpected)]) == 3
+  assert not unexpected.exists() and "--compare takes only" in capsys.readouterr().err
+  assert main([*args, "d" * 64]) == 3
+  assert "external digest" in capsys.readouterr().err
+  assert main([*args, digest(index)]) == 3
+  assert "workload roster" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+  ("change", "reason"),
+  [
+    ("relabel", "crossed workload"),
+    ("reused", "reused RVV control identity"),
+    ("alias", "shared RVV control member"),
+    ("unlisted", "unlisted RVV control attempt"),
+    ("dropped", "RVV trial roster"),
+  ],
+)
+def test_joint_comparison_refuses_reselected_controls(tmp_path: Path, change: str, reason: str) -> None:
+  # Only the index boundary is exercised. Each rejection must precede regrading.
+  samples: dict = {}
+  for case in _CASES:
+    samples[case] = {}
+    for temp in _TEMPERATURES:
+      group = samples[case][temp] = {}
+      for trial in ("R", "H", "G", "HG"):
+        label = f"{case}-{temp}-{trial}"
+        folder = tmp_path / "runs" / label
+        folder.mkdir(parents=True)
+        target = label == "dual-warm-HG"
+        subject = {"cell": case, "temperature": temp}
+        if trial != "R":
+          subject["trial"] = "H" if target and change == "relabel" else trial
+        session = {"subject": subject, "run": digest(label)[:32], "batch": digest([label])[:32]}
+        invocation = folder / "invocation.json"
+        invocation.write_text(json.dumps(session))
+        for mode in ("normal", "passive"):
+          manifest = folder / "pair" / mode / "manifest.json"
+          manifest.parent.mkdir(parents=True)
+          source = "dual-warm-G" if target and change == "reused" else label
+          manifest.write_text(json.dumps({"nonce": digest([source, mode])[:32]}))
+        wait = folder / _WAIT
+        if target and change == "alias":
+          wait.hardlink_to(tmp_path / "runs/dual-warm-H" / _WAIT)
+        else:
+          wait.touch()
+        if temp == "warm":
+          (folder / _SUPPLY).touch()
+        report = folder / "report.json"
+        report.write_text("{}")
+        group[trial] = {
+          "invocation": {"path": invocation.relative_to(tmp_path).as_posix(), "sha256": sha(invocation)},
+          "report_sha256": sha(report),
+        }
+  if change == "dropped":
+    del samples["dual"]["warm"]["HG"]
+  if change == "unlisted":
+    (tmp_path / "runs/another-attempt").mkdir()
+  index = {"schema": "cn_rvv_controls/v1", "samples": samples}
+  path = tmp_path / "controls.json"
+  path.write_text(json.dumps(index))
+  with pytest.raises(CaptureError, match=f"input_error: .*{reason}"):
+    _compare(path, digest(index))
+
+
+def _dual_controls(root: Path) -> dict:
+  """Post-replay projections. Per-trial origin, retirement order and slower peer all vary."""
+  rows = {}
+  scope = {
+    "verdict": "PASS",
+    "perf_verdict": "facts_only",
+    "threshold_evaluated": False,
+    "e3": "NOT_EVALUATED",
+  }
+  for trial, start, a, b in (("HG", 90, 57, 82), ("H", 60, 79, 102), ("G", 30, 80, 75), ("R", 50, 87, 97)):
+    dest = root / trial
+    dest.mkdir()
+    label = {} if trial == "R" else {"trial": trial}
+    batch, run = digest([trial, "batch"])[:32], digest([trial, "run"])[:32]
+    subject = {
+      **label,
+      "cell": "dual",
+      "temperature": "cold",
+      "schema": "cn_rvv_steady_inputs/v1",
+      "inputs": {"builds": {"cu_c2_n3": digest("same build")}},
+    }
+    session = {
+      "schema": "cn_rvv_diagnostic_run/v1",
+      "batch": batch,
+      "run": run,
+      "subject": subject,
+      "inputs_sha256": digest(subject),
+    }
+    waves, flags, retires, messages = [], [], [], []
+    measured: dict = {}
+    for ctx, span in enumerate((a, b)):
+      c = start + 3 * ctx
+      owner = {"ctx_slot": ctx, "ctx_generation": 5 + ctx}
+      window = {**owner, "admission_edge": c, "final_l2_ack_edge": c + span - 1}
+      measured[str(ctx)] = window
+      program = {
+        "program_id": 1,
+        "version": 1,
+        "epoch": 4,
+        "package_hash": digest("program"),
+        "slot": 0,
+        "local_handle": 0,
+        "kind": "hit" if ctx else "install",
+      }
+      waves.append(
+        {
+          **window,
+          "program": program,
+          "wave_id": f"ctx{ctx}",
+          "warmup": False,
+          "enqueue_edge": c - 4,
+          "l2_read_bytes": 16384,
+          "l2_write_bytes": 8192,
+          "useful_macs": 0,
+        }
+      )
+      flags.append({**owner, "rvv": 1 + 4 * ctx})
+      messages.append({"type": "RETIRE", "fields": owner, "edge": c + span + 2})
+      words = [ctx, 5 + ctx, 0, 0, 0, 0x13, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      retires.append({"tile": 0, "edge_ordinal": c + span - 4, "lane": 8 * ctx, "words": words})
+    (dest / "boundary.json").write_text(json.dumps({"messages": messages}))
+    (dest / "retirements.jsonl").write_text(
+      "".join(
+        json.dumps(row) + "\n" for row in sorted(retires, key=lambda x: (x["edge_ordinal"], x["lane"]))
+      )
+    )
+    primary = max(a, 3 + b)
+    work = {
+      **scope,
+      "schema": "cn_cu_workload_report/v2",
+      "target": "cu_c2_n3",
+      "row": "C_dual",
+      "temperature": "cold",
+      "workload": "rvv_steady",
+      "batch": batch,
+      "wave_windows": waves,
+      "runs": {m: digest([batch, m])[:32] for m in ("normal", "passive")},
+      "architectural_flags": flags,
+      "flags": [],
+      "admission_edge": start,
+      "final_l2_ack_edge": start + primary - 1,
+      "observation_window_edges": start + primary + 9,
+      "enqueue_through_ack": primary + 4,
+      "task_window_edges": primary,
+      "l2_read_bytes": 32768,
+      "l2_write_bytes": 16384,
+      "total_l2_bytes": 49152,
+      "useful_macs": 0,
+      "useful_output_elements": 8192,
+      "intermediate_l2_bytes": 0,
+      "program_bytes": 128,
+      "outputs_sha256": {f"ctx{i}": digest(i) for i in range(2)},
+      "final_y_sha256": digest("Y"),
+      "rvv_service": {"active_arithmetic_by_wave": {"ctx0": 8192, "ctx1": 8192}},
+    }
+    pins = {f"passive/{f.name}": sha(f) for f in dest.iterdir()}
+    report = {
+      **scope,
+      **label,
+      "schema": "cn_rvv_diagnostic/v1",
+      "run": run,
+      "case": "dual",
+      "temperature": "cold",
+      "inputs_sha256": digest(subject),
+      "waits": {"measured": measured},
+      "bridge": {"measured": measured},
+      "work": {"workload": work, "evidence_sha256": pins, "supply": {"run": run}},
+    }
+    rows[trial] = session, report, dest
+  return rows
+
+
+def test_interaction_keeps_peer_regressions_and_excludes_queue_and_tail(tmp_path: Path) -> None:
+  result = compare_trials(_dual_controls(tmp_path))
+  assert result["primary"] == {"R": 100, "H": 105, "G": 80, "HG": 85}
+  assert result["contrasts"] == {"H-R": 5, "G-R": -20, "HG-R": -15, "HG-H-G+R": 0}
+  assert result["owners"]["0"]["contrasts"]["HG-H-G+R"] == -15
+  assert result["owners"]["1"]["ack_from_first_commit"]["HG"] == 85
+  assert result["owners"]["1"]["span"]["HG"] == 82
+  assert result["trials"]["HG"]["tail"] == 3
+  assert result["enqueue_through_ack"]["HG"] == 89
+
+
+@pytest.mark.parametrize("change", ["flags", "retired_value", "owner", "tail"])
+def test_interaction_rejects_wrong_owner_evidence_even_after_rehash(tmp_path: Path, change: str) -> None:
+  rows = _dual_controls(tmp_path)
+  _, report, dest = rows["HG"]
+  if change == "flags":
+    report["work"]["workload"]["architectural_flags"][0]["rvv"] = 5
+  elif change == "owner":
+    report["waits"]["measured"]["1"]["ctx_generation"] += 1
+  elif change == "tail":
+    path = dest / "boundary.json"
+    journal = json_object(path)
+    journal["messages"][0]["edge"] = report["work"]["workload"]["admission_edge"]
+    path.write_text(json.dumps(journal))
+  else:
+    path = dest / "retirements.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[-1]["words"][7] ^= 1
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+  for path in dest.iterdir():
+    report["work"]["evidence_sha256"][f"passive/{path.name}"] = sha(path)
+  with pytest.raises(CaptureError, match="FAIL:"):
+    compare_trials(rows)
 
 
 if __name__ == "__main__":

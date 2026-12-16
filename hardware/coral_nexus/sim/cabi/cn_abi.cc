@@ -779,15 +779,13 @@ static int cu_r5_validate_tables(const CnR5Pin* pins, const CnR5Upload* rows,
 extern "C" {
 
 #if defined(CN_RVV_TRIAL_N3)
-// Verification-only cold-session stimulus for plain and exec handles, with no
-// dependence on probe enable, capture identity or the guest program. request 1
-// selects T043-H at the Core, request 2 T043-G at the W4 input: one selector
-// per session, never combined; any other request closes the window.
+// Cold verification sessions only. R does not call; the first request,
+// even if invalid, closes selection before either drive path or a tick.
 int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
   if (!sim) return CN_ERR_ARGS;
   if (sim->rvv_trial_locked) return CN_ERR_STATE;
   sim->rvv_trial_locked = true;
-  if ((request != 1u && request != 2u) || !observed) return CN_ERR_ARGS;
+  if (request == 0u || request > 3u || !observed) return CN_ERR_ARGS;
   auto* top = sim->top;
   const auto* root = top->rootp;
   if (sim->cu_transport_only || top->clk || top->rvv_cfg_trial_i ||
@@ -800,9 +798,9 @@ int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
       root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0)
     return CN_ERR_ABI;
 
-  // One selector per request; the other must read zero at its consumer.
-  const uint32_t cfg_sel = request == 1u ? 1u : 0u;
-  const uint32_t read_sel = request == 2u ? 1u : 0u;
+  // Set H (Core) and G (W4) atomically, including HG when both bits are set.
+  const uint32_t cfg_sel = request & 1u;
+  const uint32_t read_sel = request >> 1;
   top->rvv_cfg_trial_i = cfg_sel;
   top->rvv_read_trial_i = read_sel;
   top->eval();
@@ -2596,6 +2594,10 @@ int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version) {
   if (expected_abi_version != CN_CU_ABI_VERSION) return CN_ERR_ABI;
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_STATE;  // exec sessions never arm this
+#endif
+#if defined(CN_RVV_TRIAL_N3)
+  // Match the reverse exclusion in bp_rvv_trial_v1 on plain handles.
+  if (sim->rvv_trial_h || sim->rvv_trial_g) return CN_ERR_STATE;
 #endif
   // A drive can stage a launch before the first edge. Never arm over such an
   // offer, including a valid CTRL slot left by a partially rejected v2 batch.

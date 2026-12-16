@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.rvv_trial import SUPPLY_V2, check_trial
 
 Record = dict[str, Any]
 STREAM_SCHEMA = "cn_probe_rvv_supply/v1"
 G_SCHEMA = "cn_probe_rvv_supply/v2"
-_TRIALS = ("R", "H", "G")
 _LINE_LIMIT = 16 * 1024
 _RUN = re.compile(r"[0-9a-f]{32}")
 
@@ -99,10 +99,9 @@ def _eight(data: Any) -> bool:
 
 
 def _fast_read(trial: str) -> bool:
-  """Validate the caller's trial; only G publishes a read at its last bank finish."""
-  if trial not in _TRIALS:
-    raise CaptureError("input_error", "invalid supply trial")
-  return trial == "G"
+  """Validate the caller's trial; only G and HG publish a read at its last bank finish."""
+  check_trial(trial, "supply trial")
+  return trial in SUPPLY_V2
 
 
 def _fields(obj: Any, widths: dict[str, int], name: str) -> None:
@@ -185,7 +184,7 @@ def iter_supply(path: Path, *, run: str, last_edge: int, trial: str = "R") -> It
         _invalid("malformed supply run ID")
       if header["run"] != run:
         raise CaptureError("input_error", "supply run ID mismatch")
-      # Only G reads carry the v2 publish and Core data fields; R and H stay on the exact v1 wire.
+      # Only G and HG read the v2 publish and Core data fields; R and H stay on the exact v1 wire.
       if header != {
         "schema": G_SCHEMA if fast_read else STREAM_SCHEMA,
         "run": run,
@@ -363,8 +362,8 @@ class _Beat:
       holder["finish_edge"] = edge
       self.holder = None
       if 4 * len(self.record["compounds"]) >= len(self.pieces):
-        # V_FIN -> V_ACQ (empty cursor) -> registered vec_rsp_valid. A G read is published at
-        # its last owned finish instead; the ledger requires that row's read publish bitmap.
+        # V_FIN -> V_ACQ (empty cursor) -> registered vec_rsp_valid. A G or HG read is published
+        # at its last owned finish instead; the ledger requires that row's read publish bitmap.
         self.published = edge + (1 if self.fast_read and not self.record["write"] else 2)
 
   def wait(self, edge: int, bank: list[Record], reply: Record | None, ledger: SupplyLedger) -> None:
@@ -500,7 +499,7 @@ class SupplyLedger:
       self.beat = None
 
   def _core_data(self, data: Any) -> None:
-    """G: the Core reads vdbus_rdata in the P1 right after a successful read transfer."""
+    """G and HG: the Core reads vdbus_rdata in the P1 right after a successful read transfer."""
     v, self.read_data = self.read_data, None
     if v is None:
       if data is not None:
@@ -513,7 +512,7 @@ class SupplyLedger:
       v["read_data_edge"] = self.edge
 
   def _publish(self, row: Record) -> None:
-    """G: vec_read_publish is high on exactly the row releasing the final compound of a held read."""
+    """G and HG: vec_read_publish is high on exactly the row releasing a held read's last compound."""
     beat, bank = self.beat, row["bank"]
     # _bridge rejects any bank row after full byte coverage, so this row's real finish on a
     # published beat is that release. The expected bitmap never comes from timing.
@@ -577,7 +576,7 @@ class SupplyLedger:
   def finish(self) -> Record:
     if not self.edge:
       _invalid("empty supply ledger")
-    # A G capture ending on Core ready lacks the next P1 data sample whatever else is open.
+    # A G or HG capture ending on Core ready lacks the next P1 data sample whatever else is open.
     if self.read_data is not None:
       _invalid("supply stream ends before the Core read data cycle")
     if self.beat is not None or self.pending:

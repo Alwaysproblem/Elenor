@@ -388,10 +388,12 @@ def _prefix(root: Path, head: int = _ADD, suffix: int = _SHIFT) -> _Capture:
   return c
 
 
-def test_h_counts_only_consumed_heads_not_suffixes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trial", ["H", "HG"])
+def test_only_consumed_heads_count_not_suffixes(tmp_path: Path, trial: str) -> None:
   c = _prefix(tmp_path)
+  c.wait[0]["trial"] = trial
   c.save()
-  w = c.grade("H")["measured"]["0"]
+  w = c.grade(trial)["measured"]["0"]
   assert (w["release_edges"], w["bypass_edges"], w["bypass_issue_edges"]) == (1, 1, 1)
   assert w["bypass_by_form"] == {"vfadd.vv": 1}
   assert w["bypass_witness"] == {
@@ -448,12 +450,14 @@ def test_h_scalar_head_cannot_hide_unpermitted_vector_suffix(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("word", [_LOAD, _SET, _MSET, _TILE])
 @pytest.mark.parametrize("lane", [0, 1])
-def test_h_ordered_exception_is_per_lane(tmp_path: Path, word: int, lane: int) -> None:
+@pytest.mark.parametrize("trial", ["H", "HG"])
+def test_ordered_exception_is_per_lane(tmp_path: Path, word: int, lane: int, trial: str) -> None:
   c = _prefix(tmp_path, head=word) if lane == 0 else _prefix(tmp_path, suffix=word)
+  c.wait[0]["trial"] = trial
   c.save()
   reason = "ordered bypass" if lane == 0 else "unauthorized ordered RVV lane"
   with pytest.raises(CaptureError, match=f"FAIL: {reason}"):
-    c.grade("H")
+    c.grade(trial)
 
 
 @pytest.mark.parametrize(
@@ -472,8 +476,12 @@ def test_h_ordered_exception_is_per_lane(tmp_path: Path, word: int, lane: int) -
     ("queue", "prefix exceeds queue space"),
   ],
 )
-def test_h_permission_requires_independent_live_evidence(tmp_path: Path, fault: str, reason: str) -> None:
+@pytest.mark.parametrize("trial", ["H", "HG"])
+def test_permission_requires_independent_live_evidence(
+  tmp_path: Path, fault: str, reason: str, trial: str
+) -> None:
   c = _prefix(tmp_path)
+  c.wait[0]["trial"] = trial
   h = c.wait[10]["ctx"][0]
   if fault == "missing_release":
     h["release"] = 0
@@ -506,7 +514,7 @@ def test_h_permission_requires_independent_live_evidence(tmp_path: Path, fault: 
       peer["rvv_space"] = 1
   c.save()
   with pytest.raises(CaptureError, match=f"FAIL: .*{reason}"):
-    c.grade("H")
+    c.grade(trial)
 
 
 def test_h_zero_avl_cannot_release_even_when_retiring(tmp_path: Path) -> None:
@@ -539,3 +547,15 @@ def test_wait_trial_requires_exact_stream(tmp_path: Path, fault: str) -> None:
   c.save()
   with pytest.raises(CaptureError, match="input_error:" if fault == "trial" else "INCOMPLETE:"):
     c.grade(trial)
+
+
+@pytest.mark.parametrize(("written", "requested"), [("H", "HG"), ("HG", "H"), ("HG", "G"), ("G", "HG")])
+def test_joint_waits_cannot_borrow_a_single_factor(tmp_path: Path, written: str, requested: str) -> None:
+  if written == "G":
+    c = _Capture(tmp_path)
+  else:
+    c = _prefix(tmp_path)
+    c.wait[0]["trial"] = written
+  c.save()
+  with pytest.raises(CaptureError, match="INCOMPLETE:"):
+    c.grade(requested)

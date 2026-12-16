@@ -492,7 +492,8 @@ def grade_supply(
 ) -> dict[str, Any]:
   """Bind a cold oneTile supply capture to dispatch, execution and retirement.
 
-  R and H share the unmodified v1 supply stream; G must present its explicitly selected v2 rows.
+  R and H share the unmodified v1 supply stream; G and HG must each present their explicitly
+  selected v2 rows.
   """
   # The join also consumes AT-06 readers, which depend on the v1 service API above.
   from hardware.coral_nexus.verification.checkers.rvv_supply_join import join_supply

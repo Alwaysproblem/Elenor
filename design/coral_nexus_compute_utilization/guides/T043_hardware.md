@@ -136,3 +136,44 @@ H 首先检查退休边界。有序例外只考虑当前代、无异常、本拍
 - [V0 Perfetto](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/V0-cold/measured.perfetto.json) · [双跑热窗](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/dual-warm/measured.perfetto.json) · [反汇编](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/cu_fused3_widen_n3/A.disasm.txt) · [证据根](../../../out/coral_nexus/T043G/handoff-xJJJwO/)。8 份 G 时间线共 268,205 个点。
 
 [收据](../../../out/coral_nexus/T043G/handoff-xJJJwO/receipt.json) SHA-256 `2baa1a3f6f1cccab3e423598c768c8cfc0411b8d6c5d3c9e83481e4cfa7cfda8`。归档 `~/.local/share/coral-nexus/archives/T043G/handoff-xJJJwO-1.tar.gz`，SHA-256 `84e7927c63edd613983fcfa054b73c814f22ae3599e1e4c407fad4fc345b809c`。空目录解包后从解包根执行 `bash out/coral_nexus/T043G/handoff-xJJJwO/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；91 项缺件、28 项重算摘要的原始流变异均被拒。另有 6 项跨模式冒用被拒。不回填正式阈值，下一步只做 I 的联合诊断。
+
+### T043-I：同库联合实验与路线复审
+
+**诊断通过。优先保留 G；不默认开启 H，不据此扩 FALU。** G 在 8 个主窗都提前交付。加上 H，V0 不再缩短，4K 单跑继续省 512 拍，双跑热窗反而多 1 拍。这里只比较同一时钟假设的 DUT 拍数，每格每温度一对 normal/passive，不是获批的性能批次。
+
+[四组比较](../../../out/coral_nexus/T043I/coupled-DfqM3S/audits/interaction-1.json)按最早接纳的 `TASK_COMMIT` 至所有 Y 的最后一个成功 L2 `MEM_RSP`，含两端。负数表示缩短，交互项为 `HG−H−G+R`，正数表示少省。每个 Context 分列绝对 ACK、相对首接纳的 ACK 和自身跨度。HG 冷态均排队 6 拍，热态按表中程序顺序排 21、22、22、21 拍；末 ACK 后到最后一个 W1 `RETIRE`，融合 19 拍，4K 18 拍。排队与收尾都不计入主窗。
+
+| 程序  | 窗口 |      R |  H−R |    G−R |     HG |   HG−R | 交互项 |
+| ----- | ---- | -----: | ---: | -----: | -----: | -----: | -----: |
+| V0    | 冷   | 14,144 |    0 |   −247 | 13,897 |   −247 |      0 |
+| V0    | 热   | 11,900 |    0 |   −247 | 11,653 |   −247 |      0 |
+| V1    | 冷   | 15,665 |   −8 |   −247 | 15,410 |   −255 |      0 |
+| V1    | 热   | 12,355 |   −8 |   −247 | 12,100 |   −255 |      0 |
+| 4K 单 | 冷   | 40,664 | −512 | −1,024 | 39,128 | −1,536 |      0 |
+| 4K 单 | 热   | 40,279 | −512 | −1,024 | 38,743 | −1,536 |      0 |
+| 4K 双 | 冷   | 48,582 |   −8 | −2,045 | 46,533 | −2,049 |     +4 |
+| 4K 双 | 热   | 48,141 |   +1 | −2,046 | 46,096 | −2,045 |      0 |
+
+- [V0 首条 ReLU](../../../out/coral_nexus/T043I/coupled-DfqM3S/audits/critical-1.json)（冷，序号 1462）：G → HG 的 Core 接受从 9447 提至 9446；HG 在 9450 的两个 uop 都等 ROB 数据，两组均在 9451 派发、9452 被 FALU 接受。HG 的队首仅配置等待少 96 拍，派发端 FALU 的写后读（RAW）依赖等待多 96 拍。两组冷热各自的 FALU 原始流相同，冷态末 ACK 都在 14403。V1 比 G 另省 8 拍，但两个融合程序都没有 ReLU 与后块 MAC 的共同拍。
+- [双跑末写逐包比较](../../../out/coral_nexus/T043I/coupled-DfqM3S/audits/tail-1.json)：HG 冷态 ctx0/1 的末 ACK 为 46941 / 47159，热态为 86797 / 86828。相对 G，冷态两边自身跨度都少 4 拍；ctx1 的末次 Y 本地写早 8 拍，等到首个外发请求却多 4 拍。热态两边自身跨度各多 1 拍；ctx1 的本地写相对接纳沿不变，首个请求晚 1 拍，128 个分段的成功回包也各晚 1 拍。热态的绝对 ACK 反而更早，因为 HG 的预热让测量起点早了 512 拍。不能把这 128 个差值相加。
+- **D 仍阻塞。** [逐拍服务复核](../../../out/coral_nexus/T043I/coupled-DfqM3S/pressure.py)按实际分代连接 DP 推入、RS 出队、执行、结果 FIFO、授权和退休。32 个主窗共 58,368 个 uop，27,648 个双发拍均是同一父指令。每窗 RS 峰值 2，三路推入为 0；两个可见队首在保持前缀条件下可重排多发的拍数为 0。入队→发射→返回→授权间隔为 1 / 4 / 1 拍，结果 FIFO 各峰值 1。融合每窗 192 个比较和 384 个转换。没有证据证明第三项已就绪，也不能推断单元内部余量或 VRF 写带宽。HG 同时开启两开关，但主窗没有配置释放与末读早发布同拍的样本，不声称已覆盖该并发情形。
+
+#### I 的复核边界
+
+[实验入口](../../../hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py)新增 `--trial HG`。首个 drive 或 tick 前一次选择，从 Core 和 W4 实际消费者读回；两条 v2 流都须带 `HG`。R/H/G 保留旧流规则，24 个主窗都复现。两个方向的 [transport-only 互斥](../../../out/coral_nexus/T043I/coupled-DfqM3S/audits/mutex-1.json)均生效，包括先选实验再尝试开启传输保护。旧 G 库拒绝请求 3，新库读回 3；二次选择均被拒。未改功能 RTL、编译器、程序或 FALU 组织。H 的退休前缀扇出和 G 的字节覆盖比较路径仍需时序评估，不推导频率或 PPA。
+
+从解包根复算，索引内路径相对索引目录。复评重新打开两槽、重建工作负载、核验原始成对记录、逐 Context 每代全部 16 个退休字、flags、数值和工作量。拒绝混用会话、共用原始文件、漏格或只报最快一次。
+
+```bash
+E=out/coral_nexus/T043I/coupled-DfqM3S
+PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
+  conda run -n elenor-validator python -m hardware.coral_nexus.verification.checkers.test_rvv_diagnostics \
+    --compare "$E/controls.json" \
+    --inputs-sha256 02f7157c88142421d644d7677a8ef719724c265e9fe0f37eda3baf9db2c81839
+```
+
+- [有序门](../../../out/coral_nexus/T043I/coupled-DfqM3S/formal/ordered/cold/result.json)、[末读发布](../../../out/coral_nexus/T043I/coupled-DfqM3S/formal/ok/cold/result.json)、[桥 ready](../../../out/coral_nexus/T043I/coupled-DfqM3S/formal/bridge/cold/result.json)复用独立冻结的 LeanHardware 目标，实际源及展开物复核后冷重放通过，4 项错误放宽均被拒。两 ROB 分区、全指令字和 W4 响应保持另做 SAT 及反例，不作为整 Tile 时序证明。构建命中缓存未留下中间 RTL，已在同一物化树同时请求库和 [Core 展开物](../../../out/coral_nexus/T043I/coupled-DfqM3S/emission.sha256)，库字节不变。
+- `sources verify` 235 项，W2/W3/W4/W7 定向 11/9/17/352 项，传输 ABI 60 项。首轮 W7 的 5 个失败暴露比较器对固定代次的依赖；沿用非零代次和末 ACK 改由另一侧决定的用例，改成按实际 owner 对账后通过。W4 2,981 项检查和 12 个变异；[旧 add_tail](../../../out/coral_nexus/T043I/coupled-DfqM3S/audits/smoke-1.json)输出、flags、时间线不变。
+- [双跑热窗](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/HG/dual-warm/measured.perfetto.json) · [V0 冷窗](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/HG/V0-cold/measured.perfetto.json) · [融合反汇编](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/cu_fused3_widen_n3/A.disasm.txt) · [4K 反汇编](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/rvv_fadd_4096/A.disasm.txt)。32 份 Perfetto 共 1,051,612 个点，SQL 逐点核对 DUT 沿、总数与导入损失。
+
+[收据](../../../out/coral_nexus/T043I/coupled-DfqM3S/receipt.json) SHA-256 `0539b2a5450eceee50ca2be87147f0951d95a84420136a37208f180e5d75188a`。归档 `~/.local/share/coral-nexus/archives/T043I/coupled-DfqM3S-1.tar.gz`，SHA-256 `e8fb95926cc9c830ff4cb22dea138cfa9795a54759f33ae9c7314c5f585c9ffe`。空目录解包后从解包根执行 `bash out/coral_nexus/T043I/coupled-DfqM3S/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；143 项缺件、38 项重算摘要的原始流变异均被拒。另有 24 项跨试验冒用被拒。复算不重建 RTL，不以此重签历史样本。下一步单独补 N=1 真实掩码。

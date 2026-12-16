@@ -299,7 +299,8 @@ def test_last_y_store_uses_second_frame_word_and_wire_ack_not_move_rsp() -> None
     _source(report, move, messages)
 
 
-def test_y_ack_and_retire_must_cover_core_read_data_not_just_ready() -> None:
+@pytest.mark.parametrize("trial", ["G", "HG"])
+def test_y_ack_and_retire_must_cover_core_read_data_not_just_ready(trial: str) -> None:
   def sample() -> tuple[_Wave, list[dict], list[tuple[dict, dict]]]:
     rows: list[dict] = []
     issues: list[tuple[dict, dict]] = []
@@ -317,7 +318,7 @@ def test_y_ack_and_retire_must_cover_core_read_data_not_just_ready() -> None:
     return wave, rows, issues
 
   wave, rows, issues = sample()
-  (read,) = _replay({(0, 5): wave}, rows, issues, trial="G")["vectors"]
+  (read,) = _replay({(0, 5): wave}, rows, issues, trial=trial)["vectors"]
   assert read["ready_edge"] + 1 == read["read_data_edge"] == wave.ack
   for before_data in ("ack", "retire"):
     wave, rows, issues = sample()
@@ -326,4 +327,4 @@ def test_y_ack_and_retire_must_cover_core_read_data_not_just_ready() -> None:
     else:
       wave.accesses[0].retired -= 1
     with pytest.raises(CaptureError, match="FAIL:"):
-      _replay({(0, 5): wave}, rows, issues, trial="G")
+      _replay({(0, 5): wave}, rows, issues, trial=trial)

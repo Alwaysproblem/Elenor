@@ -32,6 +32,7 @@ from hardware.coral_nexus.verification.checkers.rvv_service_check import (
   _read_line,
 )
 from hardware.coral_nexus.verification.checkers.rvv_supply_check import SupplyLedger, iter_supply
+from hardware.coral_nexus.verification.checkers.rvv_trial import check_trial
 from pipeline_validator.package.instruction_coverage import _branch_delta, decode_form
 
 _Row = dict[str, Any]
@@ -634,7 +635,7 @@ def _memory(owners: dict[int, _Owner], result: _Row, stores: dict[int, _Row]) ->
       op = _parent(owners, ctx, seq, r["pc"], r["launch_edge"])
       owner = owners[ctx]
       end = r["ready_edge"] if vector else r["reply_edge"]
-      # Under G the Core takes its read data one edge after ready. That edge, not only the
+      # Under G or HG the Core takes its read data one edge after ready. That edge, not only the
       # bridge completion, must still precede the parent's retirement.
       if (
         op.addr is None
@@ -727,10 +728,7 @@ def join_supply(
   *,
   trial: str = "R",
 ) -> _Row:
-  # The caller's authenticated invocation selects the supply grammar. R and H share the
-  # original v1 rows; nothing is inferred from a captured header or from an observed timing.
-  if trial not in ("R", "H", "G"):
-    raise CaptureError("input_error", "invalid supply trial")
+  check_trial(trial, "supply trial")
   window = _load_json_strict(passive / "window.json")
   status = window.get("status")
   if (

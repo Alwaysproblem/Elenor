@@ -1,4 +1,4 @@
-"""T043-F/H: reconcile both pre-arbitration heads with C041 on the same DUT edges.
+"""T043-F/H/I: reconcile both pre-arbitration heads with C041 on the same DUT edges.
 
 Only the sampled Scheduler mask attributes an engine wait. An offered suffix
 may be withheld, and a pre-arbitration head can disappear on a redirect. Only
@@ -28,6 +28,7 @@ from hardware.coral_nexus.verification.checkers.rvv_supply_join import (
   _fields,
   _issues,
 )
+from hardware.coral_nexus.verification.checkers.rvv_trial import WAIT_V2, check_trial
 from pipeline_validator.package.cu_progress import _form
 
 _Row = dict[str, Any]
@@ -45,6 +46,7 @@ _HEAD = {
   "lsu_space": 3,
   "rvv_space": 4,
 }
+# H and HG rows add the ordered issue exception granted to this Context's head.
 _H_HEAD = _HEAD | {"release": 1, "bypass": 1}
 _HEADER = {"schema", "run", "tile", "contexts", "instances"}
 _GATES = ("lsu", "mlu", "dvu", "flt", "rvv", "fence", "ordered", "helper")
@@ -104,9 +106,11 @@ def _trailer(stream: BinaryIO, row: _Row | None, records: int, name: str) -> Non
 
 
 def _waits(path: Path, run: str, last: int, trial: str) -> Iterator[list[dict]]:
+  # R and G carry the original v1 heads; H and HG carry release and bypass under their own label.
+  v2 = trial in WAIT_V2
   schema, keys, widths = (
     ("cn_probe_rvv_wait/v2", _HEADER | {"trial"}, _H_HEAD)
-    if trial == "H"
+    if v2
     else ("cn_probe_rvv_wait/v1", _HEADER, _HEAD)
   )
   try:
@@ -116,7 +120,7 @@ def _waits(path: Path, run: str, last: int, trial: str) -> Iterator[list[dict]]:
         not header
         or header.keys() != keys
         or header["schema"] != schema
-        or (trial == "H" and header["trial"] != trial)
+        or (v2 and header["trial"] != trial)
         or not isinstance(header["run"], str)
         or not _RUN.fullmatch(header["run"])
         or uint(header, "tile") != 0
@@ -224,7 +228,7 @@ class _Stats:
     for a, b in combinations(causes, 2):
       self.pairs[f"{a}+{b}"] += 1
 
-  def report(self, edges: int, trial: str) -> _Row:
+  def report(self, edges: int, wait_v2: bool) -> _Row:
     engine = self.by_reason["engine_queue"]
     if sum(self.reasons.values()) != edges or sum(engine.values()) != self.reasons["engine_queue"]:
       fail("wait partitions did not close over the owner window")
@@ -243,7 +247,7 @@ class _Stats:
       "engine_combinations_by_form": {k: dict(v) for k, v in self.engine_forms.items()},
       "longest_runs": dict(self.peak),
     }
-    if trial == "H":
+    if wait_v2:
       result.update(
         release_edges=self.release_edges,
         bypass_edges=self.bypass_edges,
@@ -291,7 +295,7 @@ class _Wave:
       "launch_edge": self.launch,
       "drain_edge": self.drain,
       "fflags": self.flags,
-      **self.stats.report(self.end - self.start + 1, trial),
+      **self.stats.report(self.end - self.start + 1, trial in WAIT_V2),
     }
 
 
@@ -481,10 +485,10 @@ def _retirements(path: Path, waves: dict[tuple[int, int], _Wave], last: int) -> 
       fail("C041 launch PC or architectural flags disagree with retirement")
 
 
-def _gates(h: dict, sample: dict, edge: int, ctx: int, trial: str) -> None:
+def _gates(h: dict, sample: dict, edge: int, ctx: int, wait_v2: bool) -> None:
   gate, reason = h["gate"], h["wait"]
   bypass = False
-  if trial == "H":
+  if wait_v2:
     if h["release"] and (not h["cfg"] or h["parked"] or h["advance"]):
       fail(f"unsafe config release at {edge} ctx{ctx}")
     # Release belongs to the owner, even without a head or arbitration win.
@@ -516,7 +520,7 @@ class _Slot:
   """C041 at P1 observes old registers, including on the advance and retirement edges."""
 
   def __init__(self, ctx: int, roster: list[_Wave], trial: str) -> None:
-    self.trial = trial
+    self.wait_v2 = trial in WAIT_V2
     self.ctx = ctx
     for prev, wave in pairwise(roster):
       if not prev.prime or prev.drain >= wave.start or prev.gen >= wave.gen:
@@ -568,7 +572,7 @@ class _Slot:
   def step(self, edge: int, h: dict, sample: dict, lanes: list[dict]) -> int:
     ctx, wave = self.ctx, self.wave
     _fields(sample, _COUNTERS)
-    _gates(h, sample, edge, ctx, self.trial)
+    _gates(h, sample, edge, ctx, self.wait_v2)
     if h["gen"] != self.gen or h["seq"] != self.seq or sample["next_op_seq"] != self.seq:
       fail(f"generation or next sequence mismatch at {edge} ctx{ctx}")
     if sample["n_retired"] != self.n_retired or sample["rob_space"] != 16 - self.seq + self.retired:
@@ -627,7 +631,7 @@ class _Slot:
       and (h["pc"] != self.held["pc"] or h["inst"] != self.held["inst"])
     ):
       fail(f"held head changed without issue or redirect at {edge} ctx{ctx}")
-    config_seq = self._release(wave, edge) if self.trial == "H" and h["release"] else None
+    config_seq = self._release(wave, edge) if self.wait_v2 and h["release"] else None
     self.park_held = bool(h["parked"])
     while self.retired < len(wave.ops) and wave.ops[self.retired].retire == edge:
       if self.retired >= self.seq:
@@ -656,7 +660,7 @@ class _Slot:
       vector = op.form.startswith(("v", "mset"))
       if not i and h["rvv"] != vector:
         fail(f"RVV head class mismatch at {edge} ctx{ctx}")
-      if self.trial == "H":
+      if self.wait_v2:
         # The sealed programs contain no F/C CSR writers. Do not silently
         # classify an unrecognized configuration or suffix as scalar.
         if op.form == "unknown" or i >= sample["rob_space"]:
@@ -724,8 +728,8 @@ def grade_waits(
   path: Path, passive: Path, workload: dict, *, run: str, last_edge: int, trial: str = "R"
 ) -> dict:
   """Grade one revalidated pair; count each owner's own inclusive commit-to-ACK edges."""
-  if trial not in ("R", "H"):
-    raise CaptureError("input_error", "invalid wait trial")
+  # R and G read the original v1 wait stream; H and HG require their own labelled v2 rows.
+  check_trial(trial, "wait trial")
   if (
     not isinstance(run, str)
     or not _RUN.fullmatch(run)

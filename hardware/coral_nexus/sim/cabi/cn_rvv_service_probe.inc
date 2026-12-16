@@ -201,6 +201,20 @@ struct RvvSupplyLine {
   }
 };
 
+// Both v2 headers name the full selection at the consumers. The other
+// stream of a single-factor trial stays byte-compatible with v1.
+const char* cn_rvv_trial_tag([[maybe_unused]] const CnSim* sim) {
+#if defined(CN_RVV_TRIAL_N3)
+  const auto* root = sim->top->rootp;
+  const bool cfg = root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
+  const bool read = root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial;
+  if (cfg && read) return ",\"trial\":\"HG\"";
+  if (cfg) return ",\"trial\":\"H\"";
+  if (read) return ",\"trial\":\"G\"";
+#endif
+  return "";
+}
+
 #define TAP(name) root->coral_tile_scalar_top__DOT__cnpr_supply_##name
 void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
   auto& s = sim->rvv_service;
@@ -215,8 +229,7 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
                  (unsigned long long)edge);
     return;
   }
-  // bp_tick has matched the consumed selector to the cold single selection,
-  // so it never changes within the stream. Only G writes v2.
+  // bp_tick checks both consumed selectors before every sample.
   const bool read_trial =
       root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0u;
   if (edge == 1) {
@@ -224,7 +237,8 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
     std::snprintf(header, sizeof(header),
         "{\"schema\":\"cn_probe_rvv_supply/v%u\",\"run\":\"%s\",\"tile\":0,"
         "\"contexts\":2,\"banks\":16,\"dp_lanes\":3%s}",
-        read_trial ? 2u : 1u, s.supply_run, read_trial ? ",\"trial\":\"G\"" : "");
+        read_trial ? 2u : 1u, s.supply_run,
+        read_trial ? cn_rvv_trial_tag(sim) : "");
     uint64_t count = 0;
     if (!cn041_write(s.supply_file, s.supply_err, count, header) ||
         std::fflush(s.supply_file) != 0) {
@@ -381,7 +395,7 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
     std::snprintf(header, sizeof(header),
         "{\"schema\":\"cn_probe_rvv_wait/v%u\",\"run\":\"%s\",\"tile\":0,"
         "\"contexts\":2,\"instances\":3%s}", trial ? 2u : 1u, s.supply_run,
-        trial ? ",\"trial\":\"H\"" : "");
+        trial ? cn_rvv_trial_tag(sim) : "");
     uint64_t count = 0;
     if (!cn041_write(s.wait_file, s.wait_err, count, header) ||
         std::fflush(s.wait_file) != 0) {

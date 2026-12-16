@@ -18,6 +18,7 @@ from hardware.coral_nexus.verification.checkers.cu_workload_schedule import (
   _build_wave_hbm_bindings,
 )
 from hardware.coral_nexus.verification.checkers.cu_workloads_check import H, _load_json_strict
+from hardware.coral_nexus.verification.checkers.rvv_trial import CODES, check_trial
 from hardware.coral_nexus.verification.checkers.rvv_widen_check import check_implementation
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v2 as observation
 from pipeline_validator.compiler import compile_program
@@ -325,15 +326,12 @@ class _WorkloadGroup(TileGroup):
     return accepted
 
 
-# T043 diagnostic selectors, each verified by reading the consumed DUT selector back.
-# R is the unselected default. The combined HG code 3 stays rejected until T043-I.
-_RVV_TRIAL = {"H": 1, "G": 2}
-
-
 def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
   """One explicit pre-drive selection per diagnostic session, never an ambient simulator flag."""
+  check_trial(trial, "RVV trial")
   if (
-    trial not in _RVV_TRIAL
+    trial not in CODES
+    or item.identity["scenario"].get("rvv_trial") != trial
     or item.row.target != "cu_c2_n3"
     or item.row.provider != item.row.target
     or item.row.workload not in ("rvv_steady", "fused")
@@ -341,15 +339,14 @@ def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
     or "measurement" in item.identity
   ):
     raise CaptureError("input_error", "RVV diagnostic stimulus is not a production measurement")
-  code = _RVV_TRIAL[trial]
+  code = CODES[trial]
   select = getattr(port.abi._lib, "bp_rvv_trial_v1", None)
   if select is None:
     raise CaptureError("INCOMPLETE", "missing RVV trial provider")
   select.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
   select.restype = ctypes.c_int
   observed = ctypes.c_uint32()
-  # Only the exact DUT readback binds a session: G alone keeps the ordered issue exception off,
-  # and the unselected default, the combined code and every other value remain unselectable.
+  # A partial selection is not a successful HG trial.
   if select(port.abi._sim, code, ctypes.byref(observed)) or observed.value != code:
     fail(f"RVV trial {trial} rejected or DUT readback differs from the requested interlock")
 

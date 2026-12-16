@@ -107,7 +107,7 @@ def _stream(tmp_path: Path, rows: list[Row], *, trial: str = "R", **trailer: Any
     "banks": 16,
     "dp_lanes": 3,
   }
-  if trial == "G":
+  if trial in ("G", "HG"):
     header.update(schema="cn_probe_rvv_supply/v2", trial=trial)
   end = {"event": "end", "records": len(rows), "complete": True, "first_edge": 1, "last_edge": len(rows)}
   end.update(trailer)
@@ -332,7 +332,8 @@ def _finish_read(*, split: bool = False, epoch: int = 8, word: int = 7) -> list[
   return rows
 
 
-def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trial", ["G", "HG"])
+def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path, trial: str) -> None:
   rows = _finish_read(split=True)
   second = _finish_read(epoch=10, word=9)
   # The next command may appear on the preceding read's data cycle.
@@ -340,8 +341,8 @@ def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path) -> 
   for row in second:
     row["edge"] = len(rows) + 1
     rows.append(row)
-  path = _stream(tmp_path, rows, trial="G")
-  facts = _ledger(list(iter_supply(path, run=_RUN, last_edge=len(rows), trial="G")), trial="G")
+  path = _stream(tmp_path, rows, trial=trial)
+  facts = _ledger(list(iter_supply(path, run=_RUN, last_edge=len(rows), trial=trial)), trial=trial)
   a, b = facts["vectors"]
   assert [c["data_edges"] for c in a["compounds"]] == [[10, 11, 12, 13], [19]]
   for beat, word in ((a, 7), (b, 9)):
@@ -356,11 +357,12 @@ def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path) -> 
   assert facts["summary"]["peak_outstanding"] == 1
   rows[a["read_data_edge"] - 1]["read_data"] = b["reply_data"]
   with pytest.raises(CaptureError, match="FAIL:"):
-    _ledger(rows, trial="G")
+    _ledger(rows, trial=trial)
 
 
 @pytest.mark.parametrize("change", ["missing", "peer", "both", "early", "held", "late", "empty", "extra"])
-def test_read_shortcut_requires_exact_last_finish_and_data_cycle(change: str) -> None:
+@pytest.mark.parametrize("trial", ["G", "HG"])
+def test_read_shortcut_requires_exact_last_finish_and_data_cycle(change: str, trial: str) -> None:
   rows = _finish_read(split=True)
   first, last = [r for r in rows if r["bank"] and r["bank"][0]["finish"]]
   if change == "early":
@@ -380,7 +382,7 @@ def test_read_shortcut_requires_exact_last_finish_and_data_cycle(change: str) ->
   else:
     rows[-2]["read_data"] = rows[-1]["read_data"]
   with pytest.raises(CaptureError, match="FAIL:"):
-    _ledger(rows, trial="G")
+    _ledger(rows, trial=trial)
 
 
 def test_g_store_cannot_borrow_early_publication_or_return_data() -> None:
@@ -397,11 +399,14 @@ def test_g_store_cannot_borrow_early_publication_or_return_data() -> None:
     _ledger(rows, trial="G")
 
 
-@pytest.mark.parametrize(("written", "expected"), [("R", "G"), ("G", "R"), ("G", "H")])
+@pytest.mark.parametrize(
+  ("written", "expected"),
+  [("R", "G"), ("G", "R"), ("G", "H"), ("G", "HG"), ("HG", "G"), ("HG", "H"), ("H", "HG")],
+)
 def test_supply_timing_is_selected_by_caller_not_capture(
   tmp_path: Path, written: str, expected: str
 ) -> None:
-  rows = _finish_read() if written == "G" else _vector()
+  rows = _finish_read() if written in ("G", "HG") else _vector()
   with pytest.raises(CaptureError, match="INCOMPLETE:"):
     next(iter_supply(_stream(tmp_path, rows, trial=written), run=_RUN, last_edge=len(rows), trial=expected))
 
