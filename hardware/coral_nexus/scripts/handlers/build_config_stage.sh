@@ -420,7 +420,7 @@ bash "$H/scripts/lib/materialize.sh" \
   echo "error: build: materialize failed; see $out/materialize.log" >&2; exit 1; }
 MANIFEST_SHA="$(sha256sum "$WORK/materialize_manifest.json" | awk '{print $1}')"
 EXEC_SOURCE_SHA=""
-if [ "$CU_EXEC_N" -gt 1 ] || [ "$CU_TRANSPORT" = "1" ] || [ "$CU_R5" = "1" ]; then
+if [ "$CU_EXEC_N" -gt 0 ] || [ "$CU_TRANSPORT" = "1" ]; then
   EXEC_SOURCE_SHA="$(python3 - "$ROOT" "$WORK/materialize_manifest.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -572,6 +572,8 @@ facts = {
     },
     "scope": "real facts of this build only; exported != capable; no CU requirement or N is claimed",
 }
+if _exported("bp_cu_n1_pe_open_v1"):
+    facts["symbols"]["bp_cu_n1_pe_open_v1"] = {"exported": True}
 if os.environ.get("CN_EXPECT_CU_TRANSPORT") == "1":
     query = lib.bp_cu_r5_caps
     query.argtypes = [_ct.c_uint32, _ct.c_uint32, _ct.c_void_p, _ct.c_uint32]
@@ -639,7 +641,7 @@ if cu_r5:
     meta[f"cu_exec_r5_n{exec_n}"] = True
 elif exec_n > 1:
     meta[f"cu_exec_n{exec_n}"] = True
-if exec_n > 1 or meta["cu_transport"] or cu_r5:
+if exec_n or meta["cu_transport"]:
     meta["cu_source_sha256"] = sys.argv[14]
 if sys.argv[9]:
     meta["mutation"] = {"name": sys.argv[9], "sha256": sys.argv[10]}
@@ -650,6 +652,8 @@ if readback.is_file():
     facts = json.loads(readback.read_text())
     if facts.get("schema") != "cn_provider_readback/v1":
         raise SystemExit("provider_readback.json carries an unknown schema")
+    if ("bp_cu_n1_pe_open_v1" in facts["symbols"]) != (exec_n == 1):
+        raise SystemExit("N1 verification observer export does not match the execution target")
     meta["provider_readback"] = facts
 else:
     raise SystemExit("provider readback missing: the build receipt must carry real ABI facts")

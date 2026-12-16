@@ -6,10 +6,14 @@
 struct CuEdgeCapture {
   FILE* file;
   std::string run;  // native runs use the manifest SHA-256 as their run key
+  std::string request;  // digest of the negotiated bounds charged to this stream
   uint64_t edges, records, row_bytes, remaining;
   uint64_t count = 0;
   bool overflow = false;
   bool io_error = false;
+#ifndef CN_CU_MULTI
+  CuEdgeCapture* dense = nullptr;  // T043-N companion of the same handle, at most one
+#endif
 };
 
 namespace {
@@ -23,6 +27,59 @@ std::string cu_hex_digest(const uint8_t* data) {
   return value;
 }
 
+// Negotiation is handle-local and strictly before the first accepted drive/tick,
+// shared by the v1 capture and its companion. No change to the sealed functional ABI.
+bool cu_capture_fresh(const CnSim* sim) {
+  return sim->exec_session && !sim->drives && !sim->ticks && !sim->drive_frozen;
+}
+
+// Exclusive create: neither a prior window nor the v1 file of the same handle
+// can be opened a second time. The header is the v1 framing for the given schema.
+FILE* cu_capture_file(const char* path, const char* schema, const std::string& run,
+                      const std::string& request) {
+  FILE* f = std::fopen(path, "wx");  // never overwrite a prior window
+  if (!f) return nullptr;
+  if (std::fprintf(f, "{\"schema\":\"%s\",\"run_identity_digest\":\"%s\",\"capture_request_digest\":\"%s\"}\n",
+                   schema, run.c_str(), request.c_str()) < 0 ||
+      std::fflush(f) != 0) {
+    std::fclose(f);
+    return nullptr;
+  }
+  return f;
+}
+
+// Every stream is charged to its own copy of the negotiated bounds.
+bool cu_edge_open(const CuEdgeCapture& c, uint64_t edge, uint64_t rows) {
+  return edge < c.edges && edge <= UINT32_MAX && rows <= c.records - c.count;
+}
+
+bool cu_write_row(CuEdgeCapture& c, const std::string& line) {
+  if (line.size() > c.row_bytes || line.size() > c.remaining) {
+    c.overflow = true;
+    return false;
+  }
+  if (std::fwrite(line.data(), 1, line.size(), c.file) != line.size() ||
+      std::fputc('\n', c.file) == EOF) {
+    c.io_error = true;
+    return false;
+  }
+  ++c.count;
+  c.remaining -= line.size();
+  return true;
+}
+
+// No trailer after a write failure: an untrusted file must not end in what
+// looks like a controlled close.
+bool cu_capture_finish(CuEdgeCapture& c, bool complete, bool overflow) {
+  bool ok = !c.io_error && std::fflush(c.file) == 0 && !std::ferror(c.file);
+  if (ok) {
+    const char* extra = complete ? "" : (overflow ? ",\"overflow\":true,\"incomplete\":true" : ",\"incomplete\":true");
+    ok = std::fprintf(c.file, "{\"complete\":%s,\"records\":%llu%s}\n", complete ? "true" : "false",
+                      (unsigned long long)c.count, extra) >= 0;
+  }
+  return std::fclose(c.file) == 0 && ok;
+}
+
 template <typename T>
 void cu_owner(std::ostream& out, const T& flat, unsigned base = 0) {
   uint64_t w[8];
@@ -34,6 +91,41 @@ void cu_owner(std::ostream& out, const T& flat, unsigned base = 0) {
 }
 
 #define TAP(name) root->coral_tile_scalar_top__DOT__cncu_##name
+
+// Lane-ordered E2 tile accepts and mode checks (classes 4..8) of every Context,
+// owned or not: a zero or multiply selected E2 route cannot vanish by filtering.
+// The N1 companion keeps each event's identity and the result of its mode check,
+// without the multi-instance routing payload.
+template <typename Root, bool Dense = false>
+bool cu_frontend_lanes(std::ostream& out, Root* root) {
+  bool comma = false;
+  for (size_t l = 0; l < TAP(e2_tag).size(); ++l) {
+    if ((TAP(e2) >> l) & 1U) {
+      out << (comma ? "," : "") << "{\"stage\":\"e2\",\"lane\":" << l
+          << ",\"tag\":" << TAP(e2_tag)[l] << ",\"ctx_slot\":" << +TAP(e2_ctx)[l]
+          << ",\"pc\":" << TAP(e2_pc)[l] << ",\"class\":" << +TAP(e2_class)[l];
+      if constexpr (!Dense) {
+        out << ",\"armed\":" << +TAP(e2_armed)[l] << ",\"operation\":" << +TAP(e2_select)[l]
+            << ",\"operand_group\":" << +TAP(e2_group)[l] << ",\"instance_mask\":" << +TAP(e2_route)[l]
+            << ",\"am_bank\":" << +TAP(e2_bank)[l] << ",\"move_key\":" << TAP(e2_txn)[l];
+      }
+      out << '}';
+      comma = true;
+    }
+    if ((TAP(mode) >> l) & 1U) {
+      out << (comma ? "," : "") << "{\"stage\":\"mode\",\"lane\":" << l
+          << ",\"tag\":" << TAP(mode_tag)[l] << ",\"ctx_slot\":" << +TAP(mode_ctx)[l]
+          << ",\"pc\":" << TAP(mode_pc)[l] << ",\"class\":" << +TAP(mode_class)[l]
+          << ",\"accepted\":" << ((TAP(mode_ok) >> l) & 1U) << ",\"mt_index\":" << +TAP(mode_mt)[l]
+          << ",\"mtype\":" << TAP(mtype)[l] << ",\"vtype\":" << TAP(vtype)[l];
+      if constexpr (Dense) out << ",\"vl\":" << +TAP(mode_vl)[l];
+      out << ",\"drain_row\":" << TAP(drain_row)[l] << '}';
+      comma = true;
+    }
+  }
+  return comma;
+}
+
 #ifdef CN_CU_MULTI
 template <typename Words>
 void cu_words(std::ostream& out, const Words& words) {
@@ -46,33 +138,12 @@ void cu_words(std::ostream& out, const Words& words) {
 }
 
 // Tile-wide buses appear once on instance zero, independently of their target.
-// In particular a zero or multiply selected E2 route cannot vanish by filtering.
 template <typename Root>
 void cu_frontend(std::ostream& out, Root* root) {
   out << ",\"active_mask\":" << +TAP(active) << ",\"release_mask\":" << +TAP(phase_release)
       << ",\"commit_mask\":" << +TAP(commit) << ",\"flag_mask\":" << +TAP(flags)
       << ",\"busy_mask\":" << +TAP(busy) << ",\"frontend\":[";
-  bool comma = false;
-  for (size_t l = 0; l < TAP(e2_tag).size(); ++l) {
-    if ((TAP(e2) >> l) & 1U) {
-      out << (comma ? "," : "") << "{\"stage\":\"e2\",\"lane\":" << l
-          << ",\"tag\":" << TAP(e2_tag)[l] << ",\"ctx_slot\":" << +TAP(e2_ctx)[l]
-          << ",\"pc\":" << TAP(e2_pc)[l] << ",\"class\":" << +TAP(e2_class)[l]
-          << ",\"armed\":" << +TAP(e2_armed)[l] << ",\"operation\":" << +TAP(e2_select)[l]
-          << ",\"operand_group\":" << +TAP(e2_group)[l] << ",\"instance_mask\":" << +TAP(e2_route)[l]
-          << ",\"am_bank\":" << +TAP(e2_bank)[l] << ",\"move_key\":" << TAP(e2_txn)[l] << '}';
-      comma = true;
-    }
-    if ((TAP(mode) >> l) & 1U) {
-      out << (comma ? "," : "") << "{\"stage\":\"mode\",\"lane\":" << l
-          << ",\"tag\":" << TAP(mode_tag)[l] << ",\"ctx_slot\":" << +TAP(mode_ctx)[l]
-          << ",\"pc\":" << TAP(mode_pc)[l] << ",\"class\":" << +TAP(mode_class)[l]
-          << ",\"accepted\":" << ((TAP(mode_ok) >> l) & 1U) << ",\"mt_index\":" << +TAP(mode_mt)[l]
-          << ",\"mtype\":" << TAP(mtype)[l] << ",\"vtype\":" << TAP(vtype)[l]
-          << ",\"drain_row\":" << TAP(drain_row)[l] << '}';
-      comma = true;
-    }
-  }
+  bool comma = cu_frontend_lanes(out, root);
   for (size_t r = 0; r < TAP(rv_seq).size(); ++r) {
     if (!(TAP(rv_done) & (1U << r))) continue;
     out << (comma ? "," : "") << "{\"stage\":\"rv_done\",\"lane\":" << r
@@ -635,6 +706,51 @@ void cu_shared(std::ostream& out, Root* root) {
   } else out << "null";
 }
 
+#ifndef CN_CU_MULTI
+// T043-N companion row of schema cn_cu_n1_pe/v1, N1 execution builds only: the
+// same P1 sample and edge ordinal as the v1 row of this handle, with every
+// physical BF16 block accept, its frontend parents and the latched lease fields.
+template <typename Root>
+void cu_dense_tick(CuEdgeCapture& d, Root* root, uint64_t edge) {
+  if (d.io_error || d.overflow) return;
+  if (!cu_edge_open(d, edge, 1)) {
+    d.overflow = true;
+    return;
+  }
+  std::ostringstream out;
+  out << "{\"edge\":" << edge << ",\"run\":\"" << d.run << "\",\"tile\":"
+      << root->coral_tile_scalar_top__DOT__cnpr_tile_id << ",\"instance\":0,\"owner\":";
+  const bool live = TAP(chain_live);
+  if (live) cu_owner(out, TAP(lease_owner)); else out << "null";
+  out << ",\"phase_generation\":";
+  if (live) out << TAP(phase); else out << "null";
+  // The lease's latched chain key, never a static slot number.
+  out << ",\"chain\":";
+  if (!live) out << "null";
+  else {
+    out << "{\"logical_chain\":" << +TAP(chain) << ",\"am_bank\":" << +TAP(chain_bank)
+        << ",\"move_key\":" << TAP(chain_tag) << ",\"logical_slot\":" << TAP(chain_slot)
+        << ",\"incarnation\":" << TAP(chain_inc) << ",\"frame_generation\":" << TAP(chain_frame)
+        << ",\"program_epoch\":" << TAP(chain_epoch) << '}';
+  }
+  out << ",\"frontend\":[";
+  cu_frontend_lanes<Root, true>(out, root);
+  // Every accepted BF16 block, even with a zero mask: an anomalous accept must
+  // not vanish behind the v1 stream's lane-count filter.
+  out << "],\"compute\":[";
+  bool comma = false;
+  for (size_t b = 0; b < TAP(pe_tag).size(); ++b) {
+    if (!((TAP(pe_accept) >> b) & 1U)) continue;
+    out << (comma ? "," : "") << "{\"pe_block\":" << b << ",\"strip\":" << TAP(pe_strip)[b]
+        << ",\"mt_index\":" << TAP(pe_mt)[b] << ",\"tag\":" << TAP(pe_tag)[b]
+        << ",\"mask\":" << TAP(pe_mask)[b] << ",\"valid_lanes\":" << TAP(lanes)[b] << '}';
+    comma = true;
+  }
+  out << "]}";
+  cu_write_row(d, out.str());
+}
+#endif
+
 void cu_capture_tick(CnSim* sim) {
   auto* root = sim->top->rootp;
 #ifdef CN_CU_MULTI
@@ -646,14 +762,19 @@ void cu_capture_tick(CnSim* sim) {
 #endif
   if (!sim->cu_capture) return;
   auto& c = *sim->cu_capture;
-  if (c.io_error || c.overflow) return;
   const uint64_t edge = sim->posedges + 1;  // identical P1 ordinal to cn041_probe_tick
+#ifndef CN_CU_MULTI
+  // Same P1 sample as the v1 row. The companion keeps its own charge, so a
+  // saturated or failed stream never silences the other.
+  if (c.dense) cu_dense_tick(*c.dense, root, edge);
+#endif
+  if (c.io_error || c.overflow) return;
 #ifdef CN_CU_MULTI
   const size_t instances = TAP(vmert_tag).size();
 #else
   constexpr size_t instances = 1;
 #endif
-  if (edge >= c.edges || edge > UINT32_MAX || instances > c.records - c.count) {
+  if (!cu_edge_open(c, edge, instances)) {
     c.overflow = true;
     return;
   }
@@ -671,28 +792,23 @@ void cu_capture_tick(CnSim* sim) {
     if (!p) cu_shared(out, root);
     out << '}';
 #undef TAP
-    const auto line = out.str();
-    if (line.size() > c.row_bytes || line.size() > c.remaining) {
-      c.overflow = true;
-      return;
-    }
-    if (std::fwrite(line.data(), 1, line.size(), c.file) != line.size() || std::fputc('\n', c.file) == EOF) {
-      c.io_error = true;
-      return;
-    }
-    ++c.count;
-    c.remaining -= line.size();
+    if (!cu_write_row(c, out.str())) return;
   }
 }
 
 void cu_capture_close(CnSim* sim) {
   auto* c = sim->cu_capture;
   if (!c) return;
-  if (!c->io_error && std::fflush(c->file) == 0) {
-    std::fprintf(c->file, "{\"complete\":%s,\"records\":%llu%s}\n", c->overflow ? "false" : "true",
-                 (unsigned long long)c->count, c->overflow ? ",\"overflow\":true,\"incomplete\":true" : "");
+  c->io_error = !cu_capture_finish(*c, !c->overflow, c->overflow);
+#ifndef CN_CU_MULTI
+  // The companion's trailer speaks for the diagnostic pair: a failure or
+  // overflow of either stream leaves it incomplete.
+  if (c->dense) {
+    const bool overflow = c->overflow || c->dense->overflow;
+    cu_capture_finish(*c->dense, !overflow && !c->io_error, overflow);
   }
-  std::fclose(c->file);
+  delete c->dense;
+#endif
   delete c;
   sim->cu_capture = nullptr;
 }
@@ -713,7 +829,7 @@ extern "C" int bp_cu_closure_pending_v1(CnSim* sim, uint32_t* pending) {
 extern "C" int bp_cu_capture_open_v1(CnSim* sim, const char* path, const uint8_t identity[32],
                                      uint64_t edges, uint64_t records, uint64_t row_bytes, uint64_t total) {
   if (!sim || !path || !*path || !identity || !edges || !records || !row_bytes || !total) return CN_ERR_ARGS;
-  if (!sim->exec_session || sim->cu_capture || sim->drives || sim->ticks || sim->drive_frozen) return CN_ERR_STATE;
+  if (!cu_capture_fresh(sim) || sim->cu_capture) return CN_ERR_STATE;
   const auto run = cu_hex_digest(identity);
   std::ostringstream req;
   req << "{\"max_edge_records\": " << records << ", \"max_edges\": " << edges
@@ -721,13 +837,28 @@ extern "C" int bp_cu_capture_open_v1(CnSim* sim, const char* path, const uint8_t
   const auto bytes = req.str();
   uint8_t sha[32];
   cn_sha256(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), sha);
-  FILE* f = std::fopen(path, "wx");  // never overwrite a prior window
+  const auto request = cu_hex_digest(sha);
+  FILE* f = cu_capture_file(path, "cn_cu_edges/v1", run, request);
   if (!f) return CN_ERR_ARGS;
-  if (std::fprintf(f, "{\"schema\":\"cn_cu_edges/v1\",\"run_identity_digest\":\"%s\",\"capture_request_digest\":\"%s\"}\n",
-                   run.c_str(), cu_hex_digest(sha).c_str()) < 0 || std::fflush(f) != 0) {
-    std::fclose(f);
-    return CN_ERR_ARGS;
-  }
-  sim->cu_capture = new CuEdgeCapture{f, run, edges, records, row_bytes, total};
+  sim->cu_capture = new CuEdgeCapture{f, run, request, edges, records, row_bytes, total};
   return CN_OK;
 }
+
+#ifndef CN_CU_MULTI
+// T043-N read-only companion (passive/n1_pe.jsonl), N1 execution builds only.
+// Diagnostic: opened explicitly for one run, never inferred from a library, a
+// directory or a file. It exists only after the handle's v1 capture opened, on
+// the same run identity and the same negotiated bounds, each stream charged
+// separately. File I/O never gates execution.
+extern "C" int bp_cu_n1_pe_open_v1(CnSim* sim, const char* path, const uint8_t identity[32]) {
+  if (!sim || !path || !*path || !identity) return CN_ERR_ARGS;
+  auto* c = sim->cu_capture;
+  if (!cu_capture_fresh(sim) || !c || c->dense) return CN_ERR_STATE;
+  if (cu_hex_digest(identity) != c->run) return CN_ERR_ARGS;  // not this handle's run
+  FILE* f = cu_capture_file(path, "cn_cu_n1_pe/v1", c->run, c->request);  // "wx" also refuses the v1 file
+  if (!f) return CN_ERR_ARGS;
+  // No P1 has occurred yet: the entire negotiated payload budget remains.
+  c->dense = new CuEdgeCapture{f, c->run, c->request, c->edges, c->records, c->row_bytes, c->remaining};
+  return CN_OK;
+}
+#endif

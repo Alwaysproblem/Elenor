@@ -13,7 +13,11 @@ import yaml
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 from hardware.coral_nexus.verification.checkers.cu_fused3_overlap import check_overlap
 from hardware.coral_nexus.verification.checkers.cu_fused3_values import _ZERO, check_values
-from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import digest, json_object, resolve, sha
+from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import (
+  diagnostic_digests,
+  digest,
+  json_object,
+)
 from hardware.coral_nexus.verification.checkers.cu_gate_samples_v2 import _required_files, check_charges
 from hardware.coral_nexus.verification.checkers.cu_multi_program import _pcs
 from hardware.coral_nexus.verification.checkers.cu_regrade import regrade_workload_pair
@@ -226,22 +230,7 @@ def _evidence(folder: Path, item: PreparedRow) -> dict[str, str]:
   names = _required_files(item)
   if item.row.temperature == "cold":
     names.add("passive/probe/rvv_supply.jsonl")
-  if any((p / "incomplete.json").exists() for p in (folder, folder / "normal", folder / "passive")):
-    raise CaptureError("INCOMPLETE", "incomplete original-C capture")
-  hashes = {}
-  seen: set[tuple[int, int]] = set()
-  for name in sorted(names):
-    file = resolve(folder, name)
-    info = file.stat()
-    identity = (info.st_dev, info.st_ino)
-    if identity in seen:
-      raise CaptureError("input_error", f"aliased raw sample: {name}")
-    seen.add(identity)
-    hashes[name] = sha(file)
-  for file in folder.rglob("*"):
-    if file.is_symlink() or (not file.is_dir() and file.relative_to(folder).as_posix() not in hashes):
-      raise CaptureError("input_error", "unexpected file or probe in original-C pair")
-  return hashes
+  return diagnostic_digests(folder, names, "original-C")
 
 
 def grade(item: PreparedRow, subject: dict, folder: Path) -> dict:

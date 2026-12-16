@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
+from hardware.coral_nexus.verification.checkers.cu_n1_pe_stream import n1_pe_bound, open_n1_pe
 from hardware.coral_nexus.verification.checkers.cu_workload_boundary import WorkloadPort
 from hardware.coral_nexus.verification.checkers.cu_workload_plan import WorkloadRow
 from hardware.coral_nexus.verification.checkers.cu_workload_schedule import (
@@ -353,6 +354,7 @@ def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
 
 def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
   row = prepared.row
+  n1_pe = n1_pe_bound(prepared)
   dest.mkdir(parents=True)
   passive = normal is not None
   sidecars = not row.cu or row.workload in ("short_tail", "fused")
@@ -371,6 +373,8 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
           "max_total_bytes": n * (1 << 30),
         }
         start_passive(port.abi, dest, normal, prepared.identity, limits)
+        if n1_pe:
+          open_n1_pe(port.abi, dest)
       elif normal is not None:
         commit_passive(dest, normal, prepared.identity)
       store = ByteStore()

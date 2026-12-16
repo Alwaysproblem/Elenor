@@ -217,6 +217,8 @@ for (genvar r=0;r<RV_RET_LANES;r++) begin : g_cu_probe_vtmv
   assign cncu_rv_gen[r] = rv_ret_gen[r];
   assign cncu_rv_seq[r] = rv_ret_seq[r];
 end
+`endif
+
 // Use the accepted E2 lane and the independently observed mode-check lane. A
 // malformed route (including zero) must remain visible even if no RS sees it.
 wire [VME_N-1:0] cncu_e2 /*verilator public_flat*/ = vme_e2_valid & vme_e2_is_tile;
@@ -225,12 +227,15 @@ wire [63:0] cncu_e2_tag [VME_N] /*verilator public_flat*/;
 wire [31:0] cncu_e2_pc [VME_N] /*verilator public_flat*/;
 wire [3:0] cncu_e2_class [VME_N] /*verilator public_flat*/;
 wire cncu_e2_ctx [VME_N] /*verilator public_flat*/;
+// Physical routing is a multi-instance observation only.
+`ifdef CN_CU_MULTI
 wire [3:0] cncu_e2_route [VME_N] /*verilator public_flat*/;
 wire [4:0] cncu_e2_select [VME_N] /*verilator public_flat*/;
 wire cncu_e2_group [VME_N] /*verilator public_flat*/;
 wire cncu_e2_armed [VME_N] /*verilator public_flat*/;
 wire cncu_e2_bank [VME_N] /*verilator public_flat*/;
 wire [31:0] cncu_e2_txn [VME_N] /*verilator public_flat*/;
+`endif
 wire [63:0] cncu_mode_tag [VME_N] /*verilator public_flat*/;
 wire [31:0] cncu_mode_pc [VME_N] /*verilator public_flat*/;
 wire [3:0] cncu_mode_class [VME_N] /*verilator public_flat*/;
@@ -240,18 +245,26 @@ wire [31:0] cncu_mtype [VME_N] /*verilator public_flat*/;
 wire [31:0] cncu_vtype [VME_N] /*verilator public_flat*/;
 wire [31:0] cncu_drain_row [VME_N] /*verilator public_flat*/;
 wire [VME_N-1:0] cncu_mode_ok /*verilator public_flat*/ = vs_fire & ~vme_mode_reject;
+`ifndef CN_CU_MULTI
+// T043-N: the Core's settled VL per lane as exported on the wrapper port, the
+// same observation for both N1 providers. R5 also receives it as cu_r5_vl; the
+// original N1 leaves the port open, so read the port itself like the C041 probe.
+wire [7:0] cncu_mode_vl [VME_N] /*verilator public_flat*/;
+`endif
 for (genvar l=0;l<VME_N;l++) begin : g_cu_probe_lane
   wire c = vme_e2_ctx[l];
   assign cncu_e2_tag[l] = vme_e2_tag_flat[64*l+:64];
   assign cncu_e2_pc[l] = cu_phy_e2_pc[32*l+:32];
   assign cncu_e2_class[l] = vme_e2_op_class[l];
   assign cncu_e2_ctx[l] = c;
+`ifdef CN_CU_MULTI
   assign cncu_e2_route[l] = cu_phy_route[4*c+:4];
   assign cncu_e2_select[l] = cu_selected_row[c];
   assign cncu_e2_group[l] = cu_selected_group[c];
   assign cncu_e2_armed[l] = cu_pending[c];
   assign cncu_e2_bank[l] = cu_phy_bank[c];
   assign cncu_e2_txn[l] = cu_phy_txn[c];
+`endif
   assign cncu_mode[l] = vs_valid[l] && (vs_op_class[4*l+:4] inside {[4'd4:4'd8]});
   assign cncu_mode_class[l] = vs_op_class[4*l+:4];
   assign cncu_mode_tag[l] = vs_robtag[l];
@@ -261,8 +274,12 @@ for (genvar l=0;l<VME_N;l++) begin : g_cu_probe_lane
   assign cncu_mtype[l] = vs_mtype[32*l+:32];
   assign cncu_vtype[l] = vs_vtype[32*l+:32];
   assign cncu_drain_row[l] = cu_phy_drain_row[32*l+:32];
+`ifndef CN_CU_MULTI
+  assign cncu_mode_vl[l] = u_core.io_ctx_vmeSettleStateVl_flat[8*l+:8];
+`endif
 end
 
+`ifdef CN_CU_MULTI
 // Grant->chain state and releases are per owner, not the scalar helper head.
 wire [CONTEXT_COUNT-1:0] cncu_active /*verilator public_flat*/ = u_cu_issue.active;
 wire [CONTEXT_COUNT-1:0] cncu_phase_release /*verilator public_flat*/ = u_cu_issue.phase_release;
@@ -755,12 +772,25 @@ wire cncu_phase_release /*verilator public_flat*/ = |u_cu_issue.phase_release;
 wire cncu_settled /*verilator public_flat*/ = u_cu_issue.engine_closed_i[u_cu_issue.lease_ctx];
 wire [31:0] cncu_chain_tag /*verilator public_flat*/ = u_cu_issue.chain_tag;
 wire [5:0] cncu_chain /*verilator public_flat*/ = u_cu_issue.chain_number;
+// T043-N: the leased chain's bank and its latched W6 allocation key, exactly
+// as issued. The key identifies the record; it is not a static slot number.
+wire cncu_chain_bank /*verilator public_flat*/ = u_cu_issue.chain_banks[u_cu_issue.lease_ctx][0];
+wire [63:0] cncu_chain_slot /*verilator public_flat*/ = u_cu_issue.chain_keys[u_cu_issue.lease_ctx][0].local_event_id;
+wire [63:0] cncu_chain_inc /*verilator public_flat*/ = u_cu_issue.chain_keys[u_cu_issue.lease_ctx][0].seq;
+wire [63:0] cncu_chain_frame /*verilator public_flat*/ = u_cu_issue.chain_keys[u_cu_issue.lease_ctx][0].event_generation;
+wire [63:0] cncu_chain_epoch /*verilator public_flat*/ = u_cu_issue.program_epoch_i[u_cu_issue.lease_ctx];
 wire [31:0] cncu_lanes [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_seq [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_slot [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_gen [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_strip [`NUM_BLK] /*verilator public_flat*/;
 wire [31:0] cncu_pe_mt [`NUM_BLK] /*verilator public_flat*/;
+// T043-N: each accepted BF16 block handshake with its actual byte mask and
+// full parent tag. cncu_lanes keeps its own formula so that an equal-popcount
+// misalignment between the mask and its block stays observable.
+wire [`NUM_BLK-1:0] cncu_pe_accept /*verilator public_flat*/;
+wire [63:0] cncu_pe_tag [`NUM_BLK] /*verilator public_flat*/;
+wire [63:0] cncu_pe_mask [`NUM_BLK] /*verilator public_flat*/;
 for (genvar b=0;b<`NUM_BLK;b++) begin : g_cu_probe_mac
   `define CU_BLK `CU_PE.peBlkID[b].peBlock
   wire [`ROB_TAG_WIDTH-1:0] tag = `CU_BLK.blkCmd.vaInfo.rob_tag;
@@ -770,6 +800,10 @@ for (genvar b=0;b<`NUM_BLK;b++) begin : g_cu_probe_mac
   assign cncu_lanes[b] = `CU_BLK.blkCmdVld && `CU_BLK.blkCmdRdy && !`CU_BLK.flush &&
       !`CU_BLK.ctx_cancel_active_i[slot] && `CU_BLK.blkCmd.vaInfo.fsrcFmt == fpnew_pkg::FP16ALT ?
       $countones(`CU_BLK.maskIn)/(`HWORD_WIDTH/`BYTE_WIDTH) : 0;
+  assign cncu_pe_accept[b] = `CU_BLK.blkCmdVld && `CU_BLK.blkCmdRdy && !`CU_BLK.flush &&
+      !`CU_BLK.ctx_cancel_active_i[slot] && `CU_BLK.blkCmd.vaInfo.fsrcFmt == fpnew_pkg::FP16ALT;
+  assign cncu_pe_mask[b] = cncu_pe_accept[b] ? `CU_BLK.maskIn : '0;
+  assign cncu_pe_tag[b] = tag;
   assign cncu_pe_seq[b]=tag[`CN_TAG_OP_SEQ_MSB:`CN_TAG_OP_SEQ_LSB];
   assign cncu_pe_slot[b]=32'(slot);
   assign cncu_pe_gen[b]=32'(tag[`CN_TAG_CTX_GEN_MSB:`CN_TAG_CTX_GEN_LSB]);

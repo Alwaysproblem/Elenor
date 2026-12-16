@@ -177,3 +177,35 @@ PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
 - [双跑热窗](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/HG/dual-warm/measured.perfetto.json) · [V0 冷窗](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/HG/V0-cold/measured.perfetto.json) · [融合反汇编](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/cu_fused3_widen_n3/A.disasm.txt) · [4K 反汇编](../../../out/coral_nexus/T043I/coupled-DfqM3S/derived/rvv_fadd_4096/A.disasm.txt)。32 份 Perfetto 共 1,051,612 个点，SQL 逐点核对 DUT 沿、总数与导入损失。
 
 [收据](../../../out/coral_nexus/T043I/coupled-DfqM3S/receipt.json) SHA-256 `0539b2a5450eceee50ca2be87147f0951d95a84420136a37208f180e5d75188a`。归档 `~/.local/share/coral-nexus/archives/T043I/coupled-DfqM3S-1.tar.gz`，SHA-256 `e8fb95926cc9c830ff4cb22dea138cfa9795a54759f33ae9c7314c5f585c9ffe`。空目录解包后从解包根执行 `bash out/coral_nexus/T043I/coupled-DfqM3S/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；143 项缺件、38 项重算摘要的原始流变异均被拒。另有 24 项跨试验冒用被拒。复算不重建 RTL，不以此重签历史样本。下一步单独补 N=1 真实掩码。
+
+### T043-N：单实例物理掩码
+
+**一台 VME 的四个 PE 象限不是四个实例。** 旧 `cn_cu_edges/v1` 仍只给 N=1 的每条 strip 计数。新[观测口](../../../hardware/coral_nexus/rtl/top/cu_probe_inc.svh)在相同 P1 采样点读 `maskIn`，仅接受 `valid && ready`、未 flush、对应 Context 未取消的 BF16 工作。[原生写端](../../../hardware/coral_nexus/sim/cabi/cn_cu_probe.inc)只在 N=1 的两种执行库导出 `bp_cu_n1_pe_open_v1`。请求必须紧随本会话的 v1 打开、早于首个 drive/tick；两流共用运行身份和上限，分别计费，任一截断、溢出或写失败都不能用于验收。
+
+[复评器](../../../hardware/coral_nexus/verification/checkers/cu_n1_pe_check.py)按拍合并两流。每个矩阵父指令从装载文本和退休重建；E2 接受后下一拍必须在**同 lane、同完整 tag**上完成模式检查。每个 strip 还要对上真实租约、Frame 代次、程序 epoch、W6 事件代次、AM bank 和 v1 计数。[第二种核法](../../../out/coral_nexus/T043N/mask-TNjQYe/timeline.py)逐字节枚举矩阵的行、列和 K，复算四个象限的使能和偏斜，并从 W1 的成功接纳重建至最后一个 Y 字节的 L2 写 ACK。
+
+[短尾双次热窗](../../../out/coral_nexus/T043N/mask-TNjQYe/runs/short_tail-B_batch-warm/report.json)最能区分误计。`12×11×5` 每次 660 个 MAC；四个象限分别是 320、120、160、60。第 0 代只预热，后两代在 2421–5067 拍合计 1,320 个有效 MAC。两种实测掩码 `3333333333333333` 和 `0000033300000333` 各出现 60 次，每次分别对应 16 和 6 个 MAC。把低半字移到高半字，置位数不变，旧计数看不出，坐标检查会拒绝。
+
+对 [T040 和 T041 原 B 的 22 个冷热行](../../../out/coral_nexus/T043N/mask-TNjQYe/contract.json)各跑一对新 normal/passive。两路输出、退休、flags 和窗口一致。3,314,005 个观测拍中，排除预热后有 20,734 条 MAC 父指令、331,624 个有效 strip、10,604,408 个有效 MAC。每个长 K 行完整工作量为 1,048,576，预先指定的块 4–11 为 524,288。消融串行与预取各自的共同拍仍为 0 和 512。只核对各行，不把跨运行合计当吞吐。
+
+[历史对账](../../../out/coral_nexus/T043N/mask-TNjQYe/timeline.py#L72-L100)只在比较时还原运行身份和请求摘要，新采的 v1 拍流与原记录逐字节相符。T040 旧 `services.json` 尚无持有者快照，先独立核验新快照，再与旧字段比字节；不从旧流补造掩码，不把新观测带进原 T042 的候选读端。**峰值未测，利用率不判，D 仍阻塞。**
+
+#### N 的复核与边界
+
+- [观测接受式](../../../out/coral_nexus/T043N/mask-TNjQYe/formal/ok/cold/result.json)从实际探针提取，单个使能位的固定目标经 LeanHardware 冷重放及公理审计通过。另用 [SAT](../../../out/coral_nexus/T043N/mask-TNjQYe/formal/wide.log) 核对 64 位掩码、按 tag 选取消位和 lane 计数；两类各 3 个错误变体均被否。命题不覆盖整 Tile 时序，也不保证上游始终有工作。
+- [原生入口](../../../out/coral_nexus/T043N/mask-TNjQYe/audits/intake.json)验证首驱动后启用、跨运行、重复打开、预算边界、单侧溢出和写失败。两种 N=3 执行库和旧 `cs1_c2` 均不导出新入口。N=3 的 V0、R5 短尾和 [add_tail](../../../out/coral_nexus/T043N/mask-TNjQYe/audits/smoke-1.json) 实跑对照通过。`sources verify` 235 项，W7、W2、W3、W5、contracts、CU 定向分别 866、11、2、34、142、23 项，无跳过；W3 两个 RTL 台架分别 3,355 和 89 项检查，共 5 个变异命中指定断言。
+- [原始证据反例](../../../out/coral_nexus/T043N/mask-TNjQYe/audits/negatives.json)为 38 项 `FAIL`、9 项 `INCOMPLETE`、2 项 `input_error`。例如删去 seed 的 E2 却留下模式是矛盾，删去该 seed 的模式则使已退休父指令缺证。[另 12 项边界对照](../../../out/coral_nexus/T043N/mask-TNjQYe/audits/exclusions.json)拒绝旧身份、冒充正式 v2、错温度、错输入和未校准计量。
+- [短尾热窗 Perfetto](../../../out/coral_nexus/T043N/mask-TNjQYe/derived/short_tail-B_batch-warm/measured.perfetto.json) · [长 K 双 Context](../../../out/coral_nexus/T043N/mask-TNjQYe/derived/dense_steady-B_dual_grouped-warm/measured.perfetto.json) · [短尾反汇编](../../../out/coral_nexus/T043N/mask-TNjQYe/derived/cu_short_tail_n1_v3/A.disasm.txt) · [预取反汇编](../../../out/coral_nexus/T043N/mask-TNjQYe/derived/cu_dense_buffered_n1/A.disasm.txt)。22 份 N=1 时间线共 430,764 个点，SQL 核对 DUT 拍、strip 数、含预热的 MAC 总数与导入损失。
+
+从根目录复评一对；输入摘要取自[独立锁定记录](../../../out/coral_nexus/T043N/mask-TNjQYe/gates/plan-short_tail-B_batch-warm.json)，不是新的测量批准。
+
+```bash
+E=out/coral_nexus/T043N/mask-TNjQYe
+PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
+  conda run -n elenor-validator python -m hardware.coral_nexus.verification.checkers.test_cu_n1_pe \
+    --suite short_tail --row B_batch --temperature warm --replay \
+    --builds "$E/libs" --packages "$E/packages" --out "$E/runs/short_tail-B_batch-warm" \
+    --inputs-sha256 81800c109aeeac64c632821bcf80914a5f5cc6f8255719cab9a6bede529fc031
+```
+
+[收据](../../../out/coral_nexus/T043N/mask-TNjQYe/receipt.json) SHA-256 `99a0ea6a858dfc71ca8396faa00aaa0da53eaabc3fe8e0378a7221edf95ccd8d`。归档 `~/.local/share/coral-nexus/archives/T043N/mask-TNjQYe-1.tar.gz`，SHA-256 `5e835d5473d35db54e31119e6a06ef7c8c68fc358e5b25521444d0437fbf9f70`。空目录解包后从解包根执行 `bash out/coral_nexus/T043N/mask-TNjQYe/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；166 项缺件均指名拒绝，49 项原始证据反例复现。复算不重建 RTL，不重跑仿真或 Lean。

@@ -46,9 +46,10 @@ def _line(stream: BinaryIO, limit: int) -> tuple[dict[str, Any], int]:
   return obj, len(raw) - 1
 
 
-def iter_framed_rows(
+def _framed_stream(
   path: Path,
   *,
+  schema: str,
   request: dict[str, Any],
   run: str,
   identity_digest: str,
@@ -56,7 +57,10 @@ def iter_framed_rows(
   last_edge: int,
   instances: int,
 ) -> Iterator[dict[str, Any]]:
-  """Stream a bounded capture. Consume through EOF before using any observation as evidence."""
+  """Shared strict framing: v1 request, negotiated bounds, dense per-edge rows, trailer and EOF.
+
+  Every public reader fixes its own ``schema``; the v1 readers only ever pass the v1 stream schema.
+  """
   if (
     not isinstance(run, str)
     or not run
@@ -86,7 +90,7 @@ def iter_framed_rows(
   if last_edge >= min(bounds["max_edges"], 1 << session.width) or count > bounds["max_edge_records"]:
     _invalid("independent window exceeds negotiated edge or record bound")
   header = {
-    "schema": contract.STREAM_SCHEMA,
+    "schema": schema,
     "run_identity_digest": identity_digest,
     "capture_request_digest": bounds["request_sha256"],
   }
@@ -134,6 +138,29 @@ def iter_framed_rows(
         _invalid("incomplete, overflowing or inconsistent trailer or data after trailer")
   except OSError as exc:
     raise CaptureError("INCOMPLETE", f"cannot read capture: {exc}") from exc
+
+
+def iter_framed_rows(
+  path: Path,
+  *,
+  request: dict[str, Any],
+  run: str,
+  identity_digest: str,
+  first_edge: int,
+  last_edge: int,
+  instances: int,
+) -> Iterator[dict[str, Any]]:
+  """Stream a bounded capture. Consume through EOF before using any observation as evidence."""
+  yield from _framed_stream(
+    path,
+    schema=contract.STREAM_SCHEMA,
+    request=request,
+    run=run,
+    identity_digest=identity_digest,
+    first_edge=first_edge,
+    last_edge=last_edge,
+    instances=instances,
+  )
 
 
 def read_framed_rows(
@@ -406,14 +433,17 @@ def read_pair_window(normal: Path, passive: Path) -> dict:
     raise CaptureError("INCOMPLETE", f"missing or invalid paired evidence: {exc}") from exc
 
 
-def iter_pair_rows(passive: Path, window: dict, *, instances: int) -> Iterator[dict]:
-  """Validate every CU edge against the previously authenticated paired window."""
+def _pair_stream(
+  passive: Path, window: dict, *, instances: int, filename: str, schema: str
+) -> Iterator[dict]:
+  """Use the passive manifest and original bounded request, never a file-declared window."""
   try:
     digest = _sha(passive / "manifest.json")
     request = json.loads((passive / "request.json").read_bytes(), object_pairs_hook=_unique)
     status = window["status"]["0"]
-    yield from iter_framed_rows(
-      passive / "edges.jsonl",
+    yield from _framed_stream(
+      passive / filename,
+      schema=schema,
       request=request,
       run=digest,
       identity_digest=digest,
@@ -425,6 +455,13 @@ def iter_pair_rows(passive: Path, window: dict, *, instances: int) -> Iterator[d
     raise
   except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
     raise CaptureError("INCOMPLETE", f"missing or invalid paired evidence: {exc}") from exc
+
+
+def iter_pair_rows(passive: Path, window: dict, *, instances: int) -> Iterator[dict]:
+  """Validate every CU edge against the previously authenticated paired window."""
+  yield from _pair_stream(
+    passive, window, instances=instances, filename="edges.jsonl", schema=contract.STREAM_SCHEMA
+  )
 
 
 def read_pair(normal: Path, passive: Path, *, instances: int = 1) -> tuple[list[dict], dict]:
