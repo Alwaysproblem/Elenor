@@ -252,3 +252,44 @@ PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
 实例 2 同时改变了编号、对端需求和装载时序。为区分“第三台本身较慢”和“发起端没有连续供给”，另用相同六库、双槽 ELF 和输入做调度对照。保留 P 全套结果，不换慢行。新批次只改变**双链对端**与被测 Task 的 FINAL 间依赖，保持双方已通过真实 PROGRAM_READY，先让对端运行到 Group 收到该 Task 的 `INPUT_RELEASED`，再放行被测 Task。单链同镜像和单跑作为不受这一条件影响的对照。不得用固定拍数、读取被动探针来控制发射或迫使已完成的对端不释放。
 
 新批次独立锁定并重新采满 24 对。逐次验证实际 W1 顺序、正常最低空闲授予和对端持有到最后一个被测 strip。若持有期不够或实例不可达，明确判为缺少该编号的见证；功能错误另判。保留整个 Task 窗口、启动推迟及代价，即使达到发起间隔也不能当作端到端改进。不能跨批挑最快记录，也不把这项对照当作 D 的依据。
+
+### T043-Q：对端输入释放与实际发起
+
+**错开读入解决了三组的 Core 发射长间隔，没让 PE 达到标称速率，也没缩短这三组的交付窗。** [新批次](../../../out/coral_nexus/T043Q/release-YaGNSa/gates/replay.json)重新测完 24 对，仍是 21 对达到、3 对未达。与 P 共用六库、16 个程序的双槽制品、输入、oracle 和容量。另 20 对不触发双链条件，去掉批次、运行身份以及策略标签后，可比原始件逐项一致。P 按原命令复评，结果文件相同。两批不交叉选样。
+
+[启动规则](../../../hardware/coral_nexus/verification/checkers/cu_peak_cohort.py)仅作用于双链对端：等待两个冷镜像都 READY，先放行对端，再等 Group 收到与其完整 TaskKey 匹配的 `INPUT_RELEASED`。下表只列改变启动顺序的 N=3 实例 2；时间为 DUT 上升沿。等待是被测 FINAL 相对 P 的推迟；主窗始终从首个成功接纳的 COMMIT 起算至两侧最晚 Y ACK（含两端）。
+
+| 模式                                                                                             | 对端释放到达 → 被测 FINAL | 等待 | PE 发起间隔 | 固定窗 MAC / 应有 | P 主窗 | Q 主窗 | Q−P | 被测侧末 ACK 变化 |
+| ------------------------------------------------------------------------------------------------ | ------------------------: | ---: | ----------: | ----------------: | -----: | -----: | --: | ----------------: |
+| [原库 TK2](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/time-cu_peak_legacy_n3_i2.json)  |             12736 → 12737 |  923 |   4 / 5 / 4 |       1408 / 1536 |  17253 |  17292 | +39 |              +527 |
+| [R5 TK2](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/time-cu_peak_tk2_n3_i2.json)       |               5482 → 5483 |  923 |   4 / 5 / 4 |       1408 / 1536 |   6628 |   6693 | +65 |              +615 |
+| [R5 TK1](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/time-cu_peak_tk1_n3_i2.json)       |               4749 → 4750 |  547 |   4 / 5 / 4 |         704 / 768 |   5839 |   5890 | +51 |              +456 |
+| [R5 TM12/TK1](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/time-cu_peak_tm12_n3_i2.json) |               4209 → 4210 |  583 |   4 / 4 / 4 |         576 / 576 |   5017 |   4943 | −74 |              +514 |
+
+四组都由 ctx0 的 ACK 决定整批末拍。TM12 整批变快，ctx1 反而晚了 514 拍。两侧都不能改用 FINAL 作为窗口起点。三组未达者的 issue → 首条 strip 时差都是 6、6、7、7 拍。以原库为例，Core 和 E2 同在 13261、13265、13269、13273 接受，最后一个 RS 推入在 13266、13270、13275、13279，随后一拍开始计算。多出的间隔在最后一次推入时已可见，不能归为 PE 算术变慢。
+
+[额外四对等待观测](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/pressure.json)限原库 N=3，各自新建会话，62 个可比原始件复现。P 的实例 2 从首条到末条 MAC 发射期间有 57 拍被选中却未接受（33 拍 selector、24 拍 MAC），当拍 LSU 可用项为 0，调度器队首门和等待原因为 0。Q 的实例 2 没有这类拍，但仍有 3 拍 selector 未接受；P 的实例 0、1 各有同样的 3 拍。无调度等待不等于 Dispatch 已接受；同时发生也不证明每拍都能收回。
+
+#### Q 的复核与边界
+
+- [独立复算](../../../out/coral_nexus/T043Q/release-YaGNSa/compare.py)比对两批的完整分代、持有、逐 owner 输出和 flags、退休及远端 ACK。48 个新会话组成 24 对，共 36 个 owner，被测 96 个父 MAC、35,328 个有效 MAC；计入对端为 58,880 个。8,640 个可见 FP32 字按坐标核对。全部仍为诊断，未登记利用率分母。
+- [原库时间线](../../../out/coral_nexus/T043Q/release-YaGNSa/derived/cu_peak_legacy_n3_i2/measured.perfetto.json) · [原库被测 ELF 反汇编](../../../out/coral_nexus/T043P/peak-P34iis/derived/cu_peak_legacy_n3/B.disasm.txt) · [R5 TK2 时间线](../../../out/coral_nexus/T043Q/release-YaGNSa/derived/cu_peak_tk2_n3_i2/measured.perfetto.json)。24 份 Perfetto 共 36,202 点，SQL 按实测沿核对。每微秒刻度表示一个 DUT 上升沿。
+- `sources verify` 235 项，W7 定向 230 项通过，含 35 项校准用例。[策略拒绝](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/policy-tests.json) 24 项；[原始流和签封反例](../../../out/coral_nexus/T043Q/release-YaGNSa/audits/challenge.json)分别为 26 项 `FAIL`、3 项 `INCOMPLETE`、2 项 `input_error`。重算外层摘要后，P/Q 互冒、提前释放、错误代次及改写报告仍被拒绝。
+- [生产选择器](../../../out/coral_nexus/T043Q/release-YaGNSa/formal/phase/cold/result.json)经 LeanHardware 固定目标冷重放，`PROVED` 仅限最低空闲组合选择。另以 [Lean 事件关系](../../../out/coral_nexus/T043Q/release-YaGNSa/Cohort.lean)核对两策略互斥、因果次序和等待计入窗口；2 项选择器变异、3 项事件关系变异被拒。不改 RTL，不声称整机时序证明。
+
+```bash
+E=out/coral_nexus/T043Q/release-YaGNSa
+B=out/coral_nexus/T043P/peak-P34iis
+PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
+  conda run -n elenor-validator python -m hardware.coral_nexus.verification.checkers.cu_peak_run \
+    --replay all --builds "$B/libs" --packages "$B/packages" --out "$E/runs" \
+    --inputs "$E/gates/plan.json" --inputs-sha256 fbe0f8c46934555c08fd9a557d62eed9ed39719b67ae91223946e1e3291d2ab9
+```
+
+[收据](../../../out/coral_nexus/T043Q/release-YaGNSa/receipt.json) SHA-256 `1e782dcdb0b8afb3c4e55e6ea7c0633b7988a4553f5681a836a64f971b95559c`。归档 `~/.local/share/coral-nexus/archives/T043Q/release-YaGNSa-1.tar.gz`，SHA-256 `ad938c3538a4df189d4324bb30dac014af08377f16cf1feab4631eca170a4b55`。空目录解包后从解包根执行 `bash out/coral_nexus/T043Q/release-YaGNSa/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；289 项缺件均指名拒绝，31 项反例复现。复算不重建 RTL，不重跑仿真或 Lean。
+
+#### 下一项对照：满 LSU 队列和非访存发射
+
+[Scheduler](../../../hardware/coral_nexus/rtl/scalar/Scheduler.scala#L255-L275)只向 LSU 用户收取队首容量；[实际物化的 Dispatch](../../../out/coral_nexus/T043P/peak-P34iis/gates/tree/coralnpu/hdl/chisel/src/coralnpu/scalar/Decode.scala#L755-L761)却在每个 lane 都要求更低 lane 的 LSU 数小于剩余项。队列满时连第一个非访存 lane 都不满足。J 只改变这条容量条件，保留原有 RVV、配置、异常、依赖、前缀、顺序和真实接收检查。凡会发出 LSU 命令（含 `fence.i`）的 lane 不得绕过；较低 lane 未发不能越过，不能多占一个槽。不能按 PC、程序或实测拍号开门。
+
+先冻结局部规格和负例，再按 §5、§8 用原版 N=3 独立会话对比 R 与 J，另对照 G 与 G 加 J。用 P、Q 的原库编号 0、1、2 对照区分发射与 PE 路径。复核完整程序、各自 ACK、交易、异常、前缀、对端影响和资源压力，不把解除的等待拍当作收益。实验默认关闭，不启用 D，不变更正式门槛或旧登记。

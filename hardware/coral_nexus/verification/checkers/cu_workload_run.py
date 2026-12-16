@@ -12,6 +12,7 @@ import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 from hardware.coral_nexus.verification.checkers.cu_n1_pe_stream import n1_pe_bound, open_n1_pe
+from hardware.coral_nexus.verification.checkers.cu_peak_cohort import AFTER_PEER_INPUT
 from hardware.coral_nexus.verification.checkers.cu_workload_boundary import WorkloadPort
 from hardware.coral_nexus.verification.checkers.cu_workload_plan import WorkloadRow
 from hardware.coral_nexus.verification.checkers.cu_workload_schedule import (
@@ -408,13 +409,28 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
         # either program or a forced VME mapping. This callback runs only for
         # real tickets whose own PROGRAM_READY has already crossed the wire.
         ready: dict[int, AdmissionTicket] = {}
+        # Only the roster, never observed data, says whether a real two-chain peer precedes.
+        after_peer_input = (
+          prepared.identity["scenario"]["probe"]["launch_policy"] == AFTER_PEER_INPUT
+          and row.waves[0].case.blocks > 1
+        )
 
         def release_cohort(ticket: AdmissionTicket, _cycle: int) -> bool:
           ordinal = ticket.key.dispatch_ordinal
           ready[ordinal] = ticket
-          return len(ready) == len(row.waves) and (
-            ordinal == 0 or "TASK_COMMIT_FINAL" in ready[ordinal - 1].stage_seq
-          )
+          if len(ready) != len(row.waves):
+            return False
+          if ordinal == 0:
+            return True
+          peer = ready[ordinal - 1]
+          if "TASK_COMMIT_FINAL" not in peer.stage_seq:
+            return False
+          if not after_peer_input:
+            return True
+          # The Group's own aggregation of the peer's W1 INPUT_RELEASED. A grid without live
+          # state releases nothing; no probe, helper or clock stands in for that receipt.
+          state = group._grid_signals.get(peer.task.grid)
+          return state is not None and "input_released" in state.completed_phases
 
         group.admission.final_issue_policy = release_cohort
       for name, data in prepared.seeds.items():

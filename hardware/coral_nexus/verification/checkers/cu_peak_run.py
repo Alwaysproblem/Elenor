@@ -1,4 +1,4 @@
-"""T043-P: generate W5 sources, pin the cold roster, capture or regrade real VME diagnostics.
+"""T043-P/Q: generate W5 sources, pin the cold roster, capture or regrade VME diagnostics.
 
 No candidate or performance authority. A successful command means the data are usable;
 `saturation` reports separately whether *all* requested launches sustained the nominal rate.
@@ -45,6 +45,11 @@ from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_servic
 from hardware.coral_nexus.verification.checkers.cu_n1_pe_stream import N1_PE_FILE, with_n1_pe
 from hardware.coral_nexus.verification.checkers.cu_peak_cases import accumulators, check_programs, make_row
 from hardware.coral_nexus.verification.checkers.cu_peak_check import physical
+from hardware.coral_nexus.verification.checkers.cu_peak_cohort import (
+  AFTER_PEER_INPUT,
+  DISPATCH_ORDER,
+  check_cohort,
+)
 from hardware.coral_nexus.verification.checkers.cu_peak_plan import EXPERIMENTS, PROGRAMS, Experiment
 from hardware.coral_nexus.verification.checkers.cu_peak_rates import cadence
 from hardware.coral_nexus.verification.checkers.cu_peak_sources import sources
@@ -105,7 +110,14 @@ def _oracle() -> str:
   return digest({p.name: sha(p) for p in files})
 
 
-def _prepare(case: Experiment, args: argparse.Namespace, inputs: dict, batch: str) -> PreparedRow:
+def _prepare(
+  case: Experiment,
+  args: argparse.Namespace,
+  inputs: dict,
+  batch: str,
+  *,
+  launch_policy: str = DISPATCH_ORDER,
+) -> PreparedRow:
   row = make_row(case)
   p = case.program
   item = prepare_row(row, args.builds, args.packages, inputs, batch)
@@ -119,7 +131,7 @@ def _prepare(case: Experiment, args: argparse.Namespace, inputs: dict, batch: st
   role = {
     "mode": p.mode,
     "instance": case.instance,
-    "launch_policy": "all_programs_ready_then_dispatch_order",
+    "launch_policy": launch_policy,
     "geometry": geometry(target),
     "text": {s: hashlib.sha256(image.text).hexdigest() for s, image in item.images.items()},
     "expected": {
@@ -137,10 +149,12 @@ def _prepare(case: Experiment, args: argparse.Namespace, inputs: dict, batch: st
   )
 
 
-def describe(args: argparse.Namespace) -> dict:
+def describe(args: argparse.Namespace, *, launch_policy: str = DISPATCH_ORDER) -> dict:
   batch = uuid4().hex
   inputs = inventory(args.builds, args.packages, tuple(map(make_row, EXPERIMENTS)))
-  cases = {x.name: _prepare(x, args, inputs, batch).identity for x in EXPERIMENTS}
+  cases = {
+    x.name: _prepare(x, args, inputs, batch, launch_policy=launch_policy).identity for x in EXPERIMENTS
+  }
   return {"schema": _SCHEMA, "batch": batch, "inputs": inputs, "cases": cases}
 
 
@@ -167,12 +181,31 @@ def _plan(path: Path, pin: str) -> dict:
   return plan
 
 
-def _issue_times(passive: Path, last: int, owner: int, seqs: list[int]) -> dict:
+def _launch_policy(plan: dict) -> str:
+  """The one launch policy a complete locked roster fixes. A partial roster opens nothing."""
+  policies = set()
+  for name, identity in plan["cases"].items():
+    try:
+      value = identity["scenario"]["probe"]["launch_policy"]
+    except (KeyError, TypeError) as exc:
+      raise CaptureError("input_error", f"{name}: locked identity declares no launch policy") from exc
+    if value not in (DISPATCH_ORDER, AFTER_PEER_INPUT):
+      raise CaptureError("input_error", f"{name}: unknown launch policy {value!r}")
+    policies.add(value)
+  if len(policies) != 1:
+    raise CaptureError("input_error", "diagnostic roster mixes launch policies")
+  return policies.pop()
+
+
+def _issue_times(
+  passive: Path, last: int, owner: int, seqs: list[int], sites: dict[tuple[int, int], int]
+) -> tuple[dict, dict[tuple[int, int], int]]:
+  """MAC timings and, per (Context, phase index), the accepted edge of each sealed carrier."""
   # Cold sessions use each Context at most once. An op_seq is unique only within its Context.
   timeline = {}
   for edge, record in iter_retirements_raw(passive / "retirements.jsonl", first_edge=1, last_edge=last):
     timeline[record["ctx_slot"], record["op_seq"]] = record["pc"], record["instruction"], edge
-  issued, retired = {}, {}
+  issued, retired, signalled = {}, {}, {}
   next_seq = [0, 0]
   for dense, _ in _issues(passive / "probe/issue_raw.jsonl", last):
     ctx, edge = uint(dense, "issue_ctx", 1), dense["edge"]
@@ -184,23 +217,41 @@ def _issue_times(passive: Path, last: int, owner: int, seqs: list[int]) -> dict:
         fail("inconsistent C041 issue lane")
       if not lane["ready"]:
         continue
-      seq = uint(lane, "op_seq", 32)
+      seq, pc = uint(lane, "op_seq", 32), uint(lane, "pc", 32)
       if seq != next_seq[ctx]:
         fail("noncontiguous C041 issue order in cold calibration")
       next_seq[ctx] += 1
       row = timeline.pop((ctx, seq), None)
-      if not row or row[:2] != (uint(lane, "pc", 32), uint(lane, "inst", 32)) or row[2] < edge:
+      if not row or row[:2] != (pc, uint(lane, "inst", 32)) or row[2] < edge:
         fail("issue is foreign, duplicated or disagrees with retirement")
       if ctx == owner and seq in seqs:
         issued[seq], retired[seq] = edge, row[2]
+      index = sites.get((ctx, pc))
+      if index is not None:
+        if (ctx, index) in signalled:
+          fail("phase signal carrier accepted more than once")
+        signalled[ctx, index] = edge
   if timeline:
     raise CaptureError("INCOMPLETE", "retired instruction without C041 issue")
   if list(issued) != seqs:
     fail("reordered probe MAC issue")
-  return {"issue_edges": list(issued.values()), "retire_edges": list(retired.values())}
+  return {"issue_edges": list(issued.values()), "retire_edges": list(retired.values())}, signalled
 
 
-def _services(case: Experiment, item: PreparedRow, passive: Path, window: dict) -> dict:
+def _phase_sites(item: PreparedRow) -> dict[tuple[int, int], int]:
+  """(Context, PC) -> phase index of every sealed phase.signal carrier of every wave."""
+  sites = {}
+  for w in item.row.waves:
+    base = item.images[w.slot].view["image"]["link_layout"]["text_base"]
+    for site in item.progress[w.slot]["helper_sites"]:
+      if site["csr"] == "nexus.phase.signal" and site["operand"] in (0, 1):
+        sites[w.ctx, base + site["pc"]] = site["operand"]
+  return sites
+
+
+def _services(
+  case: Experiment, item: PreparedRow, passive: Path, window: dict, signalled: dict[tuple[int, int], int]
+) -> tuple[dict, list[dict]]:
   """Validate the tile-wide buses once, independently of per-instance PE attribution."""
   n = item.target["capabilities"]["physical_instance_count"]
   work_by_ctx = {w.ctx: w.case.useful_macs for w in item.row.waves}
@@ -251,7 +302,10 @@ def _services(case: Experiment, item: PreparedRow, passive: Path, window: dict) 
   result: dict = {"event_counts": facts["counts"], "wait_releases": settled, "am_words": observed}
   if item.row.provider != item.row.target:
     result["frame_store_bytes"] = _r5_writes(item, passive, window, facts["frame_bases"])
-  return result
+  # A P1 phase sample is the acceptance of that owner's sealed carrier, never a displaced edge.
+  if {(owner_key(p["owner"])[1], p["index"]): p["edge"] for p in facts["phases"]} != signalled:
+    fail("P1 phase signal differs from the accepted phase.signal carrier")
+  return result, facts["phases"]
 
 
 def _r5_writes(item: PreparedRow, passive: Path, window: dict, bases: dict[int, int]) -> int:
@@ -277,19 +331,6 @@ def _r5_writes(item: PreparedRow, passive: Path, window: dict, bases: dict[int, 
   return sum(w["enables"].bit_count() for w in writes)
 
 
-def _cohort(passive: Path, report: dict) -> list[int]:
-  """Confirm the launch policy from W1, without predicting the install latency."""
-  ready = max(w["program"]["ready_edge"] for w in report["wave_windows"])
-  final = [
-    (m["fields"]["ctx_slot"], m["edge"])
-    for m in json_object(passive / "boundary.json")["messages"]
-    if m["type"] == "TASK_COMMIT_FINAL"
-  ]
-  if [ctx for ctx, _ in final] != [w["ctx_slot"] for w in report["wave_windows"]] or final[0][1] <= ready:
-    fail("cold cohort did not wait for every PROGRAM_READY or did not start in dispatch order")
-  return [edge for _, edge in final]
-
-
 def grade(case: Experiment, item: PreparedRow, pair: Path) -> dict:
   files = _required_files(item) | {f"passive/probe/{f}" for f in _PROBES}
   if case.program.n == 1:
@@ -312,7 +353,6 @@ def grade(case: Experiment, item: PreparedRow, pair: Path) -> dict:
   }:
     raise CaptureError("input_error", "unknown or missing calibration service evidence")
   report, window = grade_envelope(item, pair)
-  final_edges = _cohort(passive, report)
   if uint(report, "group_cycles") > item.budget:
     raise CaptureError("INCOMPLETE", "calibration runtime budget exceeded")
   check_charges(item, pair, report)
@@ -323,18 +363,31 @@ def grade(case: Experiment, item: PreparedRow, pair: Path) -> dict:
     or fact["run"] != hashes["passive/manifest.json"]
   ):
     fail("physical stream differs from the authenticated session")
-  fact.update(
-    _issue_times(
-      passive, report["observation_window_edges"], sample.blocks[0].route.owner[1], fact["op_seq"]
-    )
+  times, signalled = _issue_times(
+    passive,
+    report["observation_window_edges"],
+    sample.blocks[0].route.owner[1],
+    fact["op_seq"],
+    _phase_sites(item),
   )
+  fact.update(times)
   if any(
     a > b or b > c
     for a, b, c in zip(fact["issue_edges"], fact["launch_edges"], fact["retire_edges"], strict=True)
   ):
     fail("PE acceptance outside probe issue and retirement")
-  services = _services(case, item, passive, window)
-  services["final_edges"] = final_edges
+  services, phases = _services(case, item, passive, window, signalled)
+  services.update(
+    check_cohort(
+      policy=item.identity["scenario"]["probe"]["launch_policy"],
+      case=case,
+      report=report,
+      window=window,
+      messages=json_object(passive / "boundary.json")["messages"],
+      task_events=service["task_events"],
+      phases=phases,
+    )
+  )
   return {
     "schema": "cn_cu_peak_diagnostic/v1",
     "workload": report,
@@ -347,8 +400,8 @@ def grade(case: Experiment, item: PreparedRow, pair: Path) -> dict:
   }
 
 
-def _one(case: Experiment, plan: dict, args: argparse.Namespace) -> dict:
-  item = _prepare(case, args, plan["inputs"], plan["batch"])
+def _one(case: Experiment, plan: dict, args: argparse.Namespace, launch_policy: str) -> dict:
+  item = _prepare(case, args, plan["inputs"], plan["batch"], launch_policy=launch_policy)
   if not same_json(item.identity, plan["cases"][case.name]):
     raise CaptureError("input_error", f"{case.name}: launch differs from locked identity")
   out = args.out / case.name
@@ -373,9 +426,11 @@ def _one(case: Experiment, plan: dict, args: argparse.Namespace) -> dict:
   }
 
 
-def execute(args: argparse.Namespace) -> dict:
+def execute(args: argparse.Namespace, *, after_peer_input: bool = False) -> dict:
   if not __debug__:
     raise CaptureError("input_error", "independent replay requires assertions")
+  if after_peer_input and not args.describe:
+    raise CaptureError("input_error", "--after-peer-input only selects a described launch policy")
   if args.emit_sources:
     if any((args.builds, args.packages, args.out, args.inputs, args.inputs_sha256)):
       raise CaptureError("input_error", "source export may not run a sample")
@@ -385,13 +440,14 @@ def execute(args: argparse.Namespace) -> dict:
   if args.describe:
     if any((args.inputs, args.inputs_sha256, args.out)):
       raise CaptureError("input_error", "description does not accept an existing run")
-    return describe(args)
+    return describe(args, launch_policy=AFTER_PEER_INPUT if after_peer_input else DISPATCH_ORDER)
   if not args.inputs or not args.inputs_sha256 or not args.out:
     raise CaptureError("input_error", "require --out, --inputs and --inputs-sha256")
   plan = _plan(args.inputs, args.inputs_sha256)
+  policy = _launch_policy(plan)
   name = args.capture or args.replay
   if name != "all":
-    return _one(_CASES[name], plan, args) | _FACTS
+    return _one(_CASES[name], plan, args, policy) | _FACTS
   names = {p.name for p in args.out.iterdir()}
   if _CASES.keys() - names:
     raise CaptureError("INCOMPLETE", "missing one or more calibration pairs")
@@ -402,7 +458,7 @@ def execute(args: argparse.Namespace) -> dict:
   probes = {}
   groups: dict[str, list[str]] = {}
   for case in EXPERIMENTS:
-    row = _one(case, plan, args)
+    row = _one(case, plan, args, policy)
     for path in (args.out / case.name).rglob("*"):
       info = path.stat()
       inode = info.st_dev, info.st_ino
@@ -433,11 +489,17 @@ def main(argv: list[str] | None = None) -> int:
   mode.add_argument("--describe", action="store_true")
   mode.add_argument("--capture", choices=tuple(_CASES))
   mode.add_argument("--replay", choices=(*_CASES, "all"))
+  parser.add_argument(
+    "--after-peer-input",
+    action="store_true",
+    help="with --describe, hold the probe's FINAL until a dual-chain peer releases its inputs",
+  )
   for option in ("builds", "packages", "inputs", "out"):
     parser.add_argument(f"--{option}", type=Path)
   parser.add_argument("--inputs-sha256")
   try:
-    result = execute(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    result = execute(args, after_peer_input=args.after_peer_input)
   except CaptureError as exc:
     print(exc, file=sys.stderr)
     return {"FAIL": 1, "INCOMPLETE": 2, "input_error": 3}[exc.verdict]
