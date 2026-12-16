@@ -350,3 +350,38 @@ PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
 ```
 
 [收据](../../../out/coral_nexus/T043J/dispatch-HmgRyn/receipt.json) SHA-256 `fae85f9df49f95970192e23023b21362fc5eefbefe4504cfd952aa1d4998415e`。归档 `~/.local/share/coral-nexus/archives/T043J/dispatch-HmgRyn-1.tar.gz`，SHA-256 `8a52bd47452863a27d4f97dfcf5e86be6989e7d1380a3d30899fdae1adadcdee`。空目录解包后从解包根执行 `bash out/coral_nexus/T043J/dispatch-HmgRyn/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；278 项缺件均指名拒绝，42 项反例复现。复算不重建 RTL，不重跑仿真或 Lean。
+
+### T043-K：配置屏障与同拍可达性
+
+**V1 交错了两块的指令，但没有给 `vfmax` 和 MAC 留下共同执行拍。** 对这两份已封印的优化程序，在下述发射与退休规则不变时，单改浮点执行单元（FALU）的数量、指派或延迟都不能产生这种重叠。结论不涉及其他程序、跨 Task 重叠或整机提速上限。
+
+#### 先看程序序，再看执行拍
+
+把同一 Task、同一代内的一条矩阵乘加 `vtfmm.alt.tvv` 与一条 ReLU 比较 `vfmax.vv` 配成一对。不论哪条在先，记较早的程序序号为 `i`，较晚的为 `j`。如两者之间有 `i < a < b < j`，其中 `a` 是 `vsetivli`、`b` 是向量 load/store，就有：
+
+```text
+retire(i) <= retire(a) < issue(b) <= issue(j)
+```
+
+理由是顺序发射、顺序退休，且[配置互锁](../../../out/coral_nexus/T043J/dispatch-HmgRyn/gates/applied/Decode.scala#L643-L660)不允许访存跟前面的配置同束发射。配置已入重排序缓冲（ROB）后，发射门在退休当拍仍读取沿前的在途位。H 只可能放行合格算术，不能放行访存。两端只要在各自的 Core 发射至退休区间内执行，两个闭区间就没有共同拍。这里没有假设固定发射延迟。**找不到这样的 `a,b` 只表示这条判据不能排除重叠，不代表能同拍。**
+
+[双槽 ELF 和循环重放](../../../out/coral_nexus/T043K/barrier-2ruHqV/audits/intake-5.json)不读退休流生成指令序。每个程序独立核验 48 个 MAC 父和 96 个比较父的笛卡尔积。MAC 按 `SELECT` 关联链序号，不能按复用的逻辑槽编号归块；比较沿缩窄结果、实际存储指针和 Y 区间归块。A、B 两槽相对程序序相同，实际执行的是 A。这里是一个 Tile、两个 Context、三台 VME 的原版配置，单个 ctx0 Task 只租一台。下表是每份程序一次完整展开，不按两槽或冷热重复相加。
+
+| 程序             | MAC 在先且有屏障 | 比较在先且有屏障 | 无此屏障 | 每个实测窗的物理共同拍 |
+| ---------------- | ---------------: | ---------------: | -------: | ---------------------: |
+| V0：最后处理     |            4,608 |                0 |        0 |                      0 |
+| V1：交错整数扩宽 |            3,792 |              816 |        0 |                      0 |
+| S1：交错标量扩宽 |            3,680 |              816 |      112 |                     14 |
+
+- [V1 冷窗 R](../../../out/coral_nexus/T043J/dispatch-HmgRyn/derived/R/V1-cold/measured.perfetto.json)：[Core 发射](../../../out/coral_nexus/T043J/dispatch-HmgRyn/runs/R-V1-cold-1/pair/passive/probe/issue_raw.jsonl#L7754-L7848)中 `op_seq=600` 的 MAC 和第 601 号配置在 7445、7446 发射，[两者同在 7514 退休](../../../out/coral_nexus/T043J/dispatch-HmgRyn/runs/R-V1-cold-1/pair/passive/retirements.jsonl#L601-L602)。第 602 号 `vle16.v` 到 7516 才发射，第 606 号 `vfmax` 在 7534 发射。实际 [PE 接受](../../../out/coral_nexus/T043J/dispatch-HmgRyn/runs/R-V1-cold-1/pair/passive/edges.jsonl#L22496-L22511)在 7499–7504，[两个比较 uop](../../../out/coral_nexus/T043J/dispatch-HmgRyn/runs/R-V1-cold-1/pair/passive/probe/rvv_falu_uop.jsonl#L130-L133)在 7539 发射、7543 返回。Core 发射、有效执行、退休是三种不同的事件。
+- [S1 冷窗](../../../out/coral_nexus/T043C/ordered-REKpZf/derived/S1-cold-1/measured.perfetto.json)先把四条带读进寄存器，再发下一块的两个 MAC，随后切配置直接比较。冷、热各自的 112 对中，84 对父区间相交，只有 14 对出现真实共同拍，两个相邻块对各 7 拍。冷窗 9923 的 [PE](../../../out/coral_nexus/T043C/ordered-REKpZf/runs/S1-cold-1/pair/passive/edges.jsonl#L29768) 属于第 709 号 MAC，[两路 FALU](../../../out/coral_nexus/T043C/ordered-REKpZf/runs/S1-cold-1/pair/passive/probe/rvv_falu_uop.jsonl#L134-L135) 属于第 713 号比较，同拍只计一次。不能把该见证借给 V1。
+
+#### 证据、反例与停止条件
+
+- [原始流复算](../../../out/coral_nexus/T043K/barrier-2ruHqV/audits/campaign-1.json)固定 J 的 R/J/G/JG 和 I 的 H/HG，各取 V0/V1 冷热两种窗口；S1 的两个旧样本只作灵敏度对照，不跨库拼接。共 26 对历史 normal/passive，52 个会话；这次没有重新采数。13 个预热代另核不计分，热窗从主窗排除已补偿的 `STALE` 事务，保留排队记录，按成功 `TASK_COMMIT` 至 Y 最末 L2 写 ACK 计。保留 ACK 后的发布和返回。24 个优化窗共核对 110,592 对父指令、18,432 次 PE 接受和 4,608 次比较 uop 发射；284,992 个发射至退休范围内的 DUT 采样沿核对配置状态。S1 没有相同的等待探针，不补造该观测。
+- [固定目标](../../../out/coral_nexus/T043K/barrier-2ruHqV/formal/ok/cold/result.json)：从 I、J 两份实际展开的 `DispatchV2` 各提取三个非首 lane 的配置传递与访存条件。仅这个 7 位组合投影的 128 组输入记 LeanHardware `PROVED`，三个变异在原规格下均被判假。另用 [Lean 顺序定理](../../../out/coral_nexus/T043K/barrier-2ruHqV/formal/Order.lean#L18-L69)证明满足前述条件时不能同拍，独立内核复查通过，放松同束或退休当拍限制的两个反例均检出。假设同代、无异常、已接受前缀不被冲刷，执行不逃出父区间。不是整 Tile 的无界时序证明。
+- [独立 SAT 检查](../../../out/coral_nexus/T043K/barrier-2ruHqV/audits/proof-1.json)覆盖两版四路 Dispatch、两份 ROB 在途与进出队逻辑、队列复位、清空和合法环绕单步。5 组性质未找到反例，30 项可达性检查有见证，12 个变异产生反例。初次只移除一处互锁时，另一条 `vill` 检查仍阻断访存；这次未检出的变异不计成功，改为破坏两者共享的配置来源后，两版均检出。
+- [来源检查](../../../out/coral_nexus/T043K/barrier-2ruHqV/gates/sources/sources_report.json) 236 项和 CU 冻结复验通过；当前物化树与 J 原件一致。[W7 定向](../../../out/coral_nexus/T043K/barrier-2ruHqV/gates/w7-1/summary.json) 376 项通过，无跳过。[18 个反例](../../../out/coral_nexus/T043K/barrier-2ruHqV/audits/negative-1.json)含 7 个实际文件变异；13 个 `FAIL`、2 个 `INCOMPLETE`、3 个 `input_error`。早期复核脚本未区分清单的规范摘要与文件摘要、链序号与租用槽、移位生成的地址及热窗补偿，失败日志保留，不列入通过数。
+- [V1](../../../hardware/coral_nexus/kernels/library/cu/cu_fused3_combined_n3.S#L16-L22)在每对 MAC 后才开始完整整数条带；[S1](../../../hardware/coral_nexus/kernels/library/cu/cu_fused3_early_n3.S#L28-L42)的预读次序不能直接移植。用实际双槽指令切片单测[连续性规则](../../../pipeline_validator/package/cu_progress.py#L283-L315)，在 `vsll.vi` 与 `vfmax.vv` 之间插入原 `SELECT` 和 MAC，V0 一个、V1 十一个静态比较点在两批双槽均报 [CU_DATA_PROVENANCE](../../../out/coral_nexus/T043K/barrier-2ruHqV/audits/stripe-1.json)。这是局部规则反例，不是新程序的运行结果。改规则须另审；不生成 D，不进入 T044。
+
+[收据](../../../out/coral_nexus/T043K/barrier-2ruHqV/receipt.json) SHA-256 `62d08f8887127621329043add76c4863d5625f301f1213cea54e4e8e188c1c84`。归档 `~/.local/share/coral-nexus/archives/T043K/barrier-2ruHqV-1.tar.gz`，SHA-256 `07f6ce5f765ad05690dee8fb0e188e4939ffc380adf9ab9116c9def6b3d6e538`。空目录解包后从解包根执行 `bash out/coral_nexus/T043K/barrier-2ruHqV/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；120 项缺件均指名拒绝，18 项反例复现。复算不重建 RTL，不重跑仿真或 Lean。 反例可另用 `bash out/coral_nexus/T043K/barrier-2ruHqV/archive.sh challenge` 复核。
