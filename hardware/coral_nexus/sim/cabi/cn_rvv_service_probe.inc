@@ -78,13 +78,10 @@ bool cn_rvv_wait_open(CnSim* sim, const char* dir, const char* run) {
     return false;
   }
   s.wait_path = path;
-  char header[192];
-  std::snprintf(header, sizeof(header),
-      "{\"schema\":\"cn_probe_rvv_wait/v1\",\"run\":\"%s\",\"tile\":0,"
-      "\"contexts\":2,\"instances\":3}", run);
-  uint64_t count = 0;
-  return cn041_write(s.wait_file, s.wait_err, count, header) &&
-         std::fflush(s.wait_file) == 0;
+  // Trial selection is still open at construction. Retain the authenticated
+  // token, not a borrowed environment pointer, until the first P1 sample.
+  std::memcpy(s.wait_run, run, sizeof(s.wait_run));
+  return true;
 #else
   std::fprintf(stderr, "cn041 probe: rvv_wait requires original CN_CU_MULTI N3\n");
   return false;
@@ -346,6 +343,25 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
   auto& s = sim->rvv_service;
   const auto* root = sim->top->rootp;
 #define TAP(name) root->coral_tile_scalar_top__DOT__cnpr_##name
+  const bool trial = TAP(rvv_cfg_trial);
+  if (!trial && (TAP(wait_release) || TAP(wait_bypass))) {
+    s.wait_err = true;
+    std::fprintf(stderr, "cn041 probe: unexpected RVV release in reference session\n");
+    return;
+  }
+  if (edge == 1) {
+    char header[192];
+    std::snprintf(header, sizeof(header),
+        "{\"schema\":\"cn_probe_rvv_wait/v%u\",\"run\":\"%s\",\"tile\":0,"
+        "\"contexts\":2,\"instances\":3%s}", trial ? 2u : 1u, s.wait_run,
+        trial ? ",\"trial\":\"H\"" : "");
+    uint64_t count = 0;
+    if (!cn041_write(s.wait_file, s.wait_err, count, header) ||
+        std::fflush(s.wait_file) != 0) {
+      s.wait_err = true;
+      return;
+    }
+  }
   RvvSupplyLine out;
   out << "{\"edge\":" << edge << ",\"ctx\":[";
   for (unsigned c = 0; c < 2; ++c) {
@@ -363,7 +379,11 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
         << ",\"wait\":" << ((TAP(waitreason_flat) >> (3 * c)) & 7u)
         << ",\"lsu_space\":" << TAP(wait_lsu_space) << ",\"lsu_ready\":" << TAP(wait_lsu_ready)
         << ",\"rvv_space\":" << TAP(wait_rvv_space)
-        << ",\"trap\":" << bit(TAP(wait_trap)) << ",\"flags\":" << bit(TAP(wait_flags)) << "}";
+        << ",\"trap\":" << bit(TAP(wait_trap)) << ",\"flags\":" << bit(TAP(wait_flags));
+    if (trial) {
+      out << ",\"release\":" << bit(TAP(wait_release)) << ",\"bypass\":" << bit(TAP(wait_bypass));
+    }
+    out << "}";
   }
 #undef TAP
   out << "]}";

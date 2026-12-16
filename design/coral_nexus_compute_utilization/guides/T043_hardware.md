@@ -87,3 +87,27 @@ H 首先检查退休边界。有序例外只考虑当前代、无异常、本拍
 [LeanHardware 冷复查](../../../out/coral_nexus/T043F/waits-lP6yp9/formal/ok/cold/result.json)覆盖 C2 两个分区共用的有序门和计数条件组合投影；丢配置、丢 helper 的变异均被拒。不是完整 ROB 或整机时序证明。W2、W3、W7 定向分别 11、9、239 项通过；W3 六个 RTL 变异及串行访存反例命中。另用 `cs1_c2` 真库跑 [add_tail](../../../out/coral_nexus/T043F/waits-lP6yp9/compat/run/add_tail/report.json) 通过。八份主 trace 共 241,643 个点，SQL 核对原始沿无偏移、无导入损失。
 
 [收据](../../../out/coral_nexus/T043F/waits-lP6yp9/receipt.json) SHA-256 `45ae85d5089348841c5bea8422205339f2bd1539049ddb64903041dc76688bf8`；归档 `~/.local/share/coral-nexus/archives/T043F/waits-lP6yp9-1.tar.gz`，SHA-256 `27a5e3399afd512790a0249e15b4fffc4586aac27f82c969f92a1e035e1a8b01`。空目录解包后运行 `bash out/coral_nexus/T043F/waits-lP6yp9/archive.sh replay`。断网只读复算及恢复后复算一致，17 项缺件、11 项原始流改写和 7 项真库非法开流均被拒。
+
+### T043-H：退休边界与实际交付
+
+**诊断通过，不建议默认开启。** 相同 `cu_c2_n3` 库、双槽 ELF、输入和程序，R 不选实验，H 在首个 drive 前显式选择。各跑 8 对 normal/passive，共 32 个会话。R 的窗口、退休、C041 发射、RVV 服务和 FALU uop 原件与 F 的八组摘要相同。H 和同库 R 按 Context、代次比齐程序序全部 16 个退休字、分账 flags、有效工作和完整输出，比较以下含首末沿的交付窗。
+
+| 程序  | H 冷窗 | 冷 H−R | H 热窗 | 热 H−R | 每窗实际提前放行的队首 |
+| ----- | -----: | -----: | -----: | -----: | ---------------------: |
+| V0    | 14,144 |      0 | 11,900 |      0 |                     96 |
+| V1    | 15,657 |     −8 | 12,347 |     −8 |                     96 |
+| 4K 单 | 40,152 |   −512 | 39,767 |   −512 |                    512 |
+| 4K 双 | 48,574 |     −8 | 48,142 |     +1 |                 各 512 |
+
+- **V0 提前发射没有提前交付。** 冷窗仅配置等待从 6,117 降至 6,021 拍。[首条 `vfmax.vv`](../../../out/coral_nexus/T043H/retire-xVQtf2/audits/critical-1.json)（ctx0，序号 1462）从 9599 提至 `vsetivli` 退休沿 9598；两个 uop 在 9602 遇到 ROB 源 RAW。两组都在 9603 被后端接收、9604 进入 FALU。冷、热两组 FALU 流分别逐字节相同；Y 末 ACK 分别为 14650、27021。V0、V1 仍没有 ReLU 与后块 MAC 的共同拍。
+- **4K 双热窗反而多一拍。** 预热使测量组首接纳从 42269 提至 41757，末 ACK 从 90409 提至 89898。后者提前了 511 拍，却少于起点提前的 512 拍。ctx0/1 各自的交付窗也都多一拍。每侧桥上读写累计仍为 10,240 和 4,608 拍；发射至首次 DBus 提供的逐笔时差总和上升，不能把并存的等待相加当作收益。下一步 G 单独检验读返回交接。
+
+#### H 的边界与复核
+
+[ROB](../../../hardware/coral_nexus/patches/w2/1401-cu-config-retire.patch)只对本代唯一、已暂存且有效的普通 vset 预测本拍退休。前面有未完成项、同拍才到配置、零 VL、trap、取消或复用时不开放。[Scheduler 和 Dispatch](../../../hardware/coral_nexus/patches/w2/1402-cu-ordered-issue.patch)共用算术分类，不解除暂存 flags、FRM、CSR、访存、矩阵或容量限制。每条后续 lane 都重判资格；选中的 Dispatch 才检查该 Context 工作态有效，不能拿一路工作态决定仲裁。新增 16 项扫描、8 路前缀和身份比较、重复译码与高扇出准许线；没有新增架构状态或算力，未测频率和面积。
+
+- [LeanHardware 冷重放](../../../out/coral_nexus/T043H/retire-xVQtf2/formal/ok/cold/result.json)仅证明公共准许和队首有序门的 128 组组合输入，忽略否决和丢算术限定的变异均失败。[两分区 SAT](../../../out/coral_nexus/T043H/retire-xVQtf2/producer.py)另以任意拍前寄存器及 FIFO 输出验证预测蕴含实际退休、代次和载荷相符；[全指令字 SAT](../../../out/coral_nexus/T043H/retire-xVQtf2/decoder.py)核两队首、四个 lane 的分类一致、限定条件及工作态门。两项均有反例对照，不是完整 ISA 或整机时序证明。
+- [真实 Chisel 台架](../../../out/coral_nexus/T043H/retire-xVQtf2/w2/a/) 4 个正例；忽略更老项、后续 lane 借用队首资格、漏工作态有效分别命中断言。早期裸露全部调试端口的测试在编译时超时；缩小测试顶层端口，保留两份完整 ROB 和验证断言，未放宽超时。`sources verify` 235 项，注册 W2/W3/W7 定向 11/9/271 项通过。`cs1_c2` 的 [add_tail](../../../out/coral_nexus/T043H/retire-xVQtf2/compat/run/add_tail/report.json) 输出、flags 及 200 点时间线与 F 一致。
+- [入口](../../../hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py)沿用 F 参数，增加 `--trial H`，默认 R。会话只允许在首个驱动前设置一次，读取 DUT 实际选择。R 用 `cn_probe_rvv_wait/v1`，H 用 v2，分列释放资格、队首放宽、真实接受，缺字段不补零。[V0 时间线](../../../out/coral_nexus/T043H/retire-xVQtf2/derived/V0-cold/measured.perfetto.json) · [反汇编](../../../out/coral_nexus/T043H/retire-xVQtf2/derived/cu_fused3_widen_n3/A.disasm.txt) · [完整交付窗](../../../out/coral_nexus/T043H/retire-xVQtf2/runs/)。8 份 H 时间线共 245,638 个点，SQL 核对实测沿和导入损失。
+
+[收据](../../../out/coral_nexus/T043H/retire-xVQtf2/receipt.json) SHA-256 `504247c1790d76532efd2d25d86c4debd6b76ff7cdf114628e8a988aaeecdd4a`。归档 `~/.local/share/coral-nexus/archives/T043H/retire-xVQtf2-1.tar.gz`，SHA-256 `2ec3856d82c1d2bb77eafec6132d3dc890bf817104586ea4c7f4ab7a5e3c5114`。空目录解包后从解包根执行 `bash out/coral_nexus/T043H/retire-xVQtf2/archive.sh replay`。断网只读复算和恢复后复算一致，71 项缺件被拒，20 项重算摘要的原始流变异分别为 18 个 `FAIL`、2 个 `INCOMPLETE`。复算不重编 RTL、不替代 Lean 冷复核，不授权 D 或候选测量。

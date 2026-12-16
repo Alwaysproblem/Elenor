@@ -1,0 +1,107 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/Decode.scala b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+--- a/hdl/chisel/src/coralnpu/scalar/Decode.scala
++++ b/hdl/chisel/src/coralnpu/scalar/Decode.scala
+@@ -239,6 +239,43 @@
+     }
+   }
+ 
++  // Only ordinary OP-V vector destinations can consume the retiring vset.
++  // Compression aliases OP-VE to RVVALU, and a tile drain writes a vector
++  // register too. Check the original opcode and both sides of tile access.
++  def isCfgArithmetic(): Bool = rvv.map { r =>
++    val op = r.bits
++    // The scalar compressor accepts reserved OP-V forms. Admit only regular
++    // arithmetic families from rvv_backend_opcode.svh and the OP* arms of
++    // rvv_backend_decode_unit_ari.sv (check_special). Leave moves, permutes,
++    // comparisons, mask production and other forms on the original path.
++    // Dynamic SEW/LMUL, alignment and vstart checks remain with their owners.
++    def oneOf(value: UInt, codes: Int*): Bool = codes.map(k => value === k.U).reduce(_ || _)
++    val mode = op.funct3()
++    val f6 = op.funct6()
++    val vm = inst(25)
++    val maskOk = vm || inst(11, 7).orR // a masked vector destination must not alias v0
++    val ivv = mode === 0.U
++    val ivi = mode === 3.U
++    val intOp = (ivv || ivi || mode === 4.U) && (
++      oneOf(f6, 0x00, 0x09, 0x0a, 0x0b, 0x20, 0x21, 0x25) || f6(5, 2) === 10.U ||
++      (!ivi && oneOf(f6, 0x02, 0x04, 0x05, 0x06, 0x07, 0x22, 0x23, 0x27)) ||
++      (!ivv && f6 === 0x03.U) ||
++      (!vm && (f6 === 0x10.U || (!ivi && f6 === 0x12.U)))) // vadc, vsbc
++    val mulDiv = oneOf(mode, 2, 6) && f6(5, 3) === 4.U
++    val reduceInt = mode === 2.U && f6(5, 3) === 0.U
++    val extendInt = mode === 2.U && f6 === 0x12.U && oneOf(op.vs1(), 4, 5, 6, 7)
++    val fpOp = oneOf(mode, 1, 5) && (
++      oneOf(f6, 0x00, 0x02, 0x04, 0x06, 0x08, 0x09, 0x0a, 0x20, 0x24) ||
++      f6(5, 3) === 5.U || (mode === 5.U && oneOf(f6, 0x21, 0x27)))
++    val convertFp = mode === 1.U && f6 === 0x12.U &&
++      (oneOf(op.vs1(), 0, 1, 2, 3, 6, 7, 10, 11, 16, 17, 22, 23) ||
++        (p.enableVectorBf16.B && oneOf(op.vs1(), 13, 29)))
++    val recognized = maskOk && (intOp || mulDiv || reduceInt || extendInt || fpOp || convertFp)
++    r.valid && inst(6, 0) === "b1010111".U && !isCsr() &&
++      op.writesVectorRegister() && !op.isLoadStore() && !op.accessesTile() &&
++      !op.isVset() && !op.isMsetAny() && recognized
++  }.getOrElse(false.B)
++
+   def isVector(): Bool = {
+     rvv.map(_.valid).getOrElse(false.B)
+   }
+@@ -454,6 +491,7 @@
+     val csrFrmPending     = Input(Bool())
+     val csrConfigPending  = Input(Bool())
+     val rvvOrderedPending = Input(Bool())
++    val cfgRelease = p.cuMulti.map(_ => Input(Bool()))
+     val retirement_buffer_nSpace       = Input(UInt(log2Ceil(p.retirementBufferSize + 1).W))
+     val retirement_buffer_empty        = Input(Bool())
+     val retirement_buffer_trap_pending = Input(Bool())
+@@ -777,13 +815,20 @@
+   // no config-class entry of THIS Context is in flight (W2-D04 a+b, CFG-01..03). This is
+   // Context-local — it never inspects another Context's state, and unlike the deleted
+   // cross-Context rvvIdle criterion it cannot stall B because A parked.
+-  val rvvOrderedInterlock = (0 until p.instructionLanes).map(i =>
+-    if (p.enableRvv) {
+-      !decodedInsts(i).rvv.get.valid || !io.rvvOrderedPending
+-    } else {
+-      true.B
+-    }
+-  )
++  // T043-H: permission is for this owner, not the whole selected packet.
++  // Requalify every lane, including suffixes behind scalar instructions.
++  private val cnCfgArithmetic = p.cuMulti.map(_ => Wire(Vec(p.instructionLanes, Bool())))
++  val rvvOrderedInterlock = VecInit((0 until p.instructionLanes).map { i =>
++    val open = !decodedInsts(i).isVector() || !io.rvvOrderedPending
++    if (p.cuMulti.nonEmpty) {
++      cnCfgArithmetic.get(i) := decodedInsts(i).isCfgArithmetic()
++      open || (io.cfgRelease.get && io.rvvState.get.valid && cnCfgArithmetic.get(i))
++    } else open
++  })
++  p.cuMulti.foreach { _ =>
++    dontTouch(cnCfgArithmetic.get)
++    dontTouch(rvvOrderedInterlock)
++  }
+ 
+   // W2-04 ordered-entry classes recorded into the ROB (RetirementBuffer per-entry bits).
+   io.flagsClass := (0 until p.instructionLanes).map(i => {
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -583,6 +583,20 @@
+     io.ctx.cuSelectPc.get := dispatch.io.inst(0).bits.addr
+     scheduler.io.cuPending.get := pending
+     dispatch.io.cuPending.get := pending(activeCtx)
++
++    // T043-H: select from the same per-owner proof used before arbitration.
++    // Keep the raw CSR and RVV projections intact. The selected working-state
++    // mux cannot feed eligibility; cancelVec includes a live CU cancellation.
++    val cnCfgRelease = Wire(Vec(p.contextCount, Bool()))
++    for (c <- 0 until p.contextCount) {
++      cnCfgRelease(c) := io.ctx.cuCfgTrial.get && rob_io.perCtxCfgRetiring.get(c) &&
++        !rob_io.perCtxParkedFlags(c) && !csr.io.perCtxFrmPending(c) &&
++        !rob_io.perCtxTrapPending(c) && !cancelVec(c) && !safeAdvance(c)
++    }
++    dontTouch(cnCfgRelease)
++    scheduler.io.cfgRelease.get := cnCfgRelease
++    dispatch.io.cfgRelease.get := cnCfgRelease(activeCtx)
++
+     io.ctx.cuIntervene.get := Mux(dispatch.io.cuIntervene.get, scheduler.io.selOH.asUInt, 0.U)
+ 
+     // The dispatched parent is always lane zero, but its E2 observation is

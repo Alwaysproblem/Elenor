@@ -161,6 +161,9 @@ static_assert(CN_VME_RESULT_BYTES <= CN_MAX_FRAME_BYTES,
 // The same scalar top keeps these taps under CN_VME_NATIVE.
 #include "Vcoral_tile_scalar_top___024root.h"
 #define CN041_PROBE 1
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC) && CN_CU_INSTANCES == 3
+#define CN_RVV_TRIAL_N3 1
+#endif
 #endif
 
 namespace {
@@ -516,6 +519,7 @@ struct CnRvvServiceProbeState {
   // T043-F: a dense scheduler stream bound to the same supply run.
   FILE* wait_file = nullptr;
   std::string wait_path;
+  char wait_run[33]{};
   bool wait_err = false;
   uint64_t wait_records = 0;
 };
@@ -629,6 +633,12 @@ struct CnSim {
   uint64_t t2g_expect_seq[kChannelCount]{};
   uint64_t t2g_blob_remaining[kChannelCount]{};
   uint64_t staged_after_p3 = 0;
+#if defined(CN_RVV_TRIAL_N3)
+  // The first request or entry into P0/P1 closes the selection window,
+  // even if that call is rejected before staging a complete drive.
+  bool rvv_trial_locked = false;
+  bool rvv_trial_h = false;
+#endif
 #if defined(CN041_PROBE)
   Cn041ProbeState probe{};
   CnRvvServiceProbeState rvv_service{};
@@ -764,6 +774,38 @@ static int cu_r5_validate_tables(const CnR5Pin* pins, const CnR5Upload* rows,
 
 extern "C" {
 
+#if defined(CN_RVV_TRIAL_N3)
+// Verification-only cold-session stimulus for both plain and exec handles.
+// No dependence on probe enable, capture identity, or the guest program.
+int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
+  if (!sim) return CN_ERR_ARGS;
+  if (sim->rvv_trial_locked) return CN_ERR_STATE;
+  sim->rvv_trial_locked = true;
+  if (request != 1u || !observed) return CN_ERR_ARGS;
+  auto* top = sim->top;
+  const auto* root = top->rootp;
+  if (sim->cu_transport_only || top->clk || top->rvv_cfg_trial_i)
+    return CN_ERR_STATE;
+  if (!cu_exec_hw_shape_matches(top) ||
+      !root->coral_tile_scalar_top__DOT__cnpr_rvv_present ||
+      root->coral_tile_scalar_top__DOT__cnpr_tile_id != 0 ||
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial != 0)
+    return CN_ERR_ABI;
+
+  top->rvv_cfg_trial_i = 1;
+  top->eval();
+  const uint32_t actual = root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
+  if (actual != request) {
+    top->rvv_cfg_trial_i = 0;
+    top->eval();
+    return CN_ERR_ABI;
+  }
+  sim->rvv_trial_h = true;
+  *observed = actual;
+  return CN_OK;
+}
+#endif
+
 uint32_t bp_abi_info(uint8_t out_hash[129]) {
   if (out_hash == nullptr) return CN_ABI_VERSION;
   std::memcpy(out_hash, kAbiHash128, 129);
@@ -859,6 +901,9 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
 
   sim->top->clk = 0;
 #if defined(CN041_PROBE)
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+  sim->top->rvv_cfg_trial_i = 0;
+#endif
   sim->top->t09_hold_load_cycles_i = 0;
   sim->top->store_completion_delay_cycles_i = 0;
   sim->top->t11_issue_ready_jitter_cycles_i = 0;
@@ -1025,6 +1070,9 @@ static int stage_drive_batch(CnSim* sim, const struct CnIoVec* vec) {
 }
 
 int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
+#if defined(CN_RVV_TRIAL_N3)
+  if (sim) sim->rvv_trial_locked = true;
+#endif
 #if defined(CN_CU_EXEC_N1)
   // Bare v2 P0 refuses an exec handle: normal launches in an exec session go
   // through the exec-qualified bp_cu_exec_drive_v1 only.
@@ -1035,6 +1083,9 @@ int bp_drive(struct CnSim* sim, const struct CnIoVec* vec) {
 
 int bp_tick(struct CnSim* sim) {
   if (sim == nullptr) return CN_ERR_ARGS;
+#if defined(CN_RVV_TRIAL_N3)
+  sim->rvv_trial_locked = true;
+#endif
   if (!sim->drive_frozen) return CN_ERR_STATE;
   if (sim->fatal_code != 0) return CN_ERR_FATAL_DUT;
 
@@ -1230,6 +1281,15 @@ int bp_tick(struct CnSim* sim) {
   }
 #endif
   top->eval();
+#if defined(CN_RVV_TRIAL_N3)
+  // Check the consumed selector before every rising edge, even without
+  // sidecars. A disconnected or drifting selector must not complete a run.
+  if (top->rootp->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial !=
+      sim->rvv_trial_h) {
+    sim->rvv_service.wait_err = true;
+    return CN_ERR_STATE;
+  }
+#endif
 
   bool p1_g2t_acc[kChannelCount]{};
   uint64_t p1_ctrl_word0 = 0;

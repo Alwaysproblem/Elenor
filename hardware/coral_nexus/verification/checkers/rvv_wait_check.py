@@ -1,4 +1,4 @@
-"""T043-F: reconcile both pre-arbitration heads with C041 on the same DUT edges.
+"""T043-F/H: reconcile both pre-arbitration heads with C041 on the same DUT edges.
 
 Only the sampled Scheduler mask attributes an engine wait. An offered suffix
 may be withheld, and a pre-arbitration head can disappear on a redirect. Only
@@ -45,8 +45,24 @@ _HEAD = {
   "lsu_space": 3,
   "rvv_space": 4,
 }
+_H_HEAD = _HEAD | {"release": 1, "bypass": 1}
+_HEADER = {"schema", "run", "tile", "contexts", "instances"}
 _GATES = ("lsu", "mlu", "dvu", "flt", "rvv", "fence", "ordered", "helper")
 _CONFIG = {"vsetivli", "msettn", "msetmtype"}
+# Positive list of sealed OP-V vector destinations. In particular, a "v"
+# prefix also includes memory, configuration and tile operations.
+_ARITHMETIC = {
+  "vfadd.vv",
+  "vfsub.vv",
+  "vfmul.vv",
+  "vfmacc.vv",
+  "vfdiv.vv",
+  "vfmax.vv",
+  "vzext.vf2",
+  "vsll.vi",
+  "vfncvtbf16.f.f.w",
+  "vfncvtbf16.f.f.w.masked",
+}
 _OWNER = dict.fromkeys(
   (
     "tile_id ctx_slot ctx_generation launch_generation root_launch_generation "
@@ -87,14 +103,20 @@ def _trailer(stream: BinaryIO, row: _Row | None, records: int, name: str) -> Non
     _invalid(f"incomplete {name} trailer or trailing bytes")
 
 
-def _waits(path: Path, run: str, last: int) -> Iterator[list[dict]]:
+def _waits(path: Path, run: str, last: int, trial: str) -> Iterator[list[dict]]:
+  schema, keys, widths = (
+    ("cn_probe_rvv_wait/v2", _HEADER | {"trial"}, _H_HEAD)
+    if trial == "H"
+    else ("cn_probe_rvv_wait/v1", _HEADER, _HEAD)
+  )
   try:
     with path.open("rb") as stream:
       header = _read_line(stream)
       if (
         not header
-        or header.keys() != {"schema", "run", "tile", "contexts", "instances"}
-        or header["schema"] != "cn_probe_rvv_wait/v1"
+        or header.keys() != keys
+        or header["schema"] != schema
+        or (trial == "H" and header["trial"] != trial)
         or not isinstance(header["run"], str)
         or not _RUN.fullmatch(header["run"])
         or uint(header, "tile") != 0
@@ -112,7 +134,7 @@ def _waits(path: Path, run: str, last: int) -> Iterator[list[dict]]:
         if len(heads) != 2:
           _invalid(f"expected both wait heads at edge {edge}")
         for head in heads:
-          _fields(head, _HEAD)
+          _fields(head, widths)
         yield heads
       _trailer(stream, _read_line(stream), last, "wait")
   except OSError as exc:
@@ -152,6 +174,9 @@ class _Stats:
     self.peak: Counter[str] = Counter()
     self.streak: dict[str, tuple[int, int]] = {}
     self.issued = self.offered = self.instructions = 0
+    self.release_edges = self.bypass_edges = 0
+    self.bypass_by_form: Counter[str] = Counter()
+    self.bypass_witness: _Row | None = None
 
   def _mark(self, key: str, edge: int) -> None:
     last, length = self.streak.get(key, (0, 0))
@@ -160,7 +185,7 @@ class _Stats:
     if length > self.peak[key]:
       self.peak[key] = length
 
-  def add(self, edge: int, h: dict, offered: bool, accepted: int) -> None:
+  def add(self, edge: int, h: dict, offered: bool, accepted: int, config_seq: int | None = None) -> None:
     reason = _REASONS[h["wait"]]
     causes = _causes(h["gate"], h["cfg"], h["parked"])
     combo = "+".join(causes) or "none"
@@ -172,6 +197,19 @@ class _Stats:
     self.offered += offered
     self.issued += bool(accepted)
     self.instructions += accepted
+    if config_seq is not None:
+      self.release_edges += 1
+      self.bypass_edges += h["bypass"]
+      if h["bypass"] and accepted:
+        self.bypass_by_form[form] += 1
+        if self.bypass_witness is None:
+          self.bypass_witness = {
+            "config_seq": config_seq,
+            "issue_edge": edge,
+            "ctx_generation": h["gen"],
+            "head_seq": h["seq"],
+            "head_pc": h["pc"],
+          }
     for name in ("valid", "rvv", "cfg", "parked", "pending", "flags", "trap"):
       self.raw[name] += h[name]
     if h["pending"] and not h["gate"] & 64:
@@ -186,11 +224,11 @@ class _Stats:
     for a, b in combinations(causes, 2):
       self.pairs[f"{a}+{b}"] += 1
 
-  def report(self, edges: int) -> _Row:
+  def report(self, edges: int, trial: str) -> _Row:
     engine = self.by_reason["engine_queue"]
     if sum(self.reasons.values()) != edges or sum(engine.values()) != self.reasons["engine_queue"]:
       fail("wait partitions did not close over the owner window")
-    return {
+    result: _Row = {
       "edges": edges,
       "offered_edges": self.offered,
       "issue_edges": self.issued,
@@ -205,6 +243,15 @@ class _Stats:
       "engine_combinations_by_form": {k: dict(v) for k, v in self.engine_forms.items()},
       "longest_runs": dict(self.peak),
     }
+    if trial == "H":
+      result.update(
+        release_edges=self.release_edges,
+        bypass_edges=self.bypass_edges,
+        bypass_issue_edges=sum(self.bypass_by_form.values()),
+        bypass_by_form=dict(self.bypass_by_form),
+        bypass_witness=self.bypass_witness,
+      )
+    return result
 
 
 @dataclass(slots=True)
@@ -235,7 +282,7 @@ class _Wave:
   advances: list[int] = field(default_factory=list)
   stats: _Stats = field(default_factory=_Stats)
 
-  def report(self) -> _Row:
+  def report(self, trial: str) -> _Row:
     return {
       "ctx_generation": self.gen,
       "admission_edge": self.start,
@@ -244,7 +291,7 @@ class _Wave:
       "launch_edge": self.launch,
       "drain_edge": self.drain,
       "fflags": self.flags,
-      **self.stats.report(self.end - self.start + 1),
+      **self.stats.report(self.end - self.start + 1, trial),
     }
 
 
@@ -434,11 +481,20 @@ def _retirements(path: Path, waves: dict[tuple[int, int], _Wave], last: int) -> 
       fail("C041 launch PC or architectural flags disagree with retirement")
 
 
-def _gates(h: dict, sample: dict, edge: int, ctx: int) -> None:
+def _gates(h: dict, sample: dict, edge: int, ctx: int, trial: str) -> None:
   gate, reason = h["gate"], h["wait"]
+  bypass = False
+  if trial == "H":
+    if h["release"] and (not h["cfg"] or h["parked"] or h["advance"]):
+      fail(f"unsafe config release at {edge} ctx{ctx}")
+    # Release belongs to the owner, even without a head or arbitration win.
+    # Bypass belongs only to this decoded head, not to an entire prefix.
+    bypass = bool(h["release"] and h["valid"] and _label(h["inst"]) in _ARITHMETIC)
+    if h["bypass"] != bypass or (bypass and not h["rvv"]):
+      fail(f"ordered bypass disagrees with permission or head at {edge} ctx{ctx}")
   if (
     h["pending"] != (h["cfg"] | h["parked"])
-    or bool(gate & 64) != bool(h["rvv"] and h["pending"])
+    or bool(gate & 64) != bool(h["rvv"] and h["pending"] and not bypass)
     or bool(gate & 16) != bool(h["rvv"] and not h["rvv_space"])
     or (gate & 1 and h["lsu_ready"] and h["lsu_space"])
     or (not h["valid"] and (h["rvv"] or gate & 127))
@@ -459,7 +515,8 @@ def _gates(h: dict, sample: dict, edge: int, ctx: int) -> None:
 class _Slot:
   """C041 at P1 observes old registers, including on the advance and retirement edges."""
 
-  def __init__(self, ctx: int, roster: list[_Wave]) -> None:
+  def __init__(self, ctx: int, roster: list[_Wave], trial: str) -> None:
+    self.trial = trial
     self.ctx = ctx
     for prev, wave in pairwise(roster):
       if not prev.prime or prev.drain >= wave.start or prev.gen >= wave.gen:
@@ -481,6 +538,21 @@ class _Slot:
     self.cfg += change * (op.form in _CONFIG)
     self.deltas += change * bool(op.delta)
 
+  def _release(self, wave: _Wave, edge: int) -> int:
+    # The count covers the full issued, unretired roster, not just today's
+    # dequeue prefix. Bind the single candidate before consuming retirements.
+    if self.cfg == 1:
+      for seq in range(self.retired, self.seq):
+        op = wave.ops[seq]
+        if op.form in _CONFIG:
+          if op.form == "vsetivli" and op.retire == edge and not op.delta:
+            # Immediate AVL bounds VL; unlike vsetvli, zero cannot reuse VL.
+            if (op.word >> 15) & 31 == 0:
+              fail(f"release with zero-AVL vsetivli at {edge} ctx{self.ctx}")
+            return seq
+          break
+    fail(f"release without a unique live retiring vset at {edge} ctx{self.ctx}")
+
   def store(self, edge: int, store: dict, *, vector: bool) -> None:
     wave, seq = self.wave, store["op_seq"]
     if wave is None or store["ctx_generation"] != self.gen or not self.retired <= seq < self.seq:
@@ -496,7 +568,7 @@ class _Slot:
   def step(self, edge: int, h: dict, sample: dict, lanes: list[dict]) -> int:
     ctx, wave = self.ctx, self.wave
     _fields(sample, _COUNTERS)
-    _gates(h, sample, edge, ctx)
+    _gates(h, sample, edge, ctx, self.trial)
     if h["gen"] != self.gen or h["seq"] != self.seq or sample["next_op_seq"] != self.seq:
       fail(f"generation or next sequence mismatch at {edge} ctx{ctx}")
     if sample["n_retired"] != self.n_retired or sample["rob_space"] != 16 - self.seq + self.retired:
@@ -555,6 +627,7 @@ class _Slot:
       and (h["pc"] != self.held["pc"] or h["inst"] != self.held["inst"])
     ):
       fail(f"held head changed without issue or redirect at {edge} ctx{ctx}")
+    config_seq = self._release(wave, edge) if self.trial == "H" and h["release"] else None
     self.park_held = bool(h["parked"])
     while self.retired < len(wave.ops) and wave.ops[self.retired].retire == edge:
       if self.retired >= self.seq:
@@ -567,7 +640,7 @@ class _Slot:
       self._live(op, -1)
       self.retired += 1
       self.n_retired += 1
-    accepted = 0
+    accepted = vectors = 0
     for i, lane in enumerate(lanes):
       if not lane["valid"]:
         continue
@@ -580,15 +653,27 @@ class _Slot:
       op = wave.ops[self.seq]
       if op.pc != lane["pc"] or op.word != lane["inst"] or op.retire <= edge:
         fail(f"C041 accepted lane and retirement disagree at {edge} ctx{ctx}:{i}")
-      if not i and h["rvv"] != op.form.startswith(("v", "mset")):
+      vector = op.form.startswith(("v", "mset"))
+      if not i and h["rvv"] != vector:
         fail(f"RVV head class mismatch at {edge} ctx{ctx}")
+      if self.trial == "H":
+        # The sealed programs contain no F/C CSR writers. Do not silently
+        # classify an unrecognized configuration or suffix as scalar.
+        if op.form == "unknown" or i >= sample["rob_space"]:
+          fail(f"unproved H issue form or ROB space at {edge} ctx{ctx}:{i}")
+        if vector:
+          if vectors >= h["rvv_space"]:
+            fail(f"RVV prefix exceeds queue space at {edge} ctx{ctx}:{i}")
+          if h["pending"] and (config_seq is None or op.form not in _ARITHMETIC):
+            fail(f"unauthorized ordered RVV lane at {edge} ctx{ctx}:{i}")
+          vectors += 1
       self._live(op, 1)
       self.seq += 1
       accepted += 1
     self.held = h if h["valid"] and not accepted and self.seq < len(wave.ops) else None
     self.held_epoch = sample["fetch_epoch"]
     if edge <= wave.end:
-      wave.stats.add(edge, h, bool(lanes), accepted)
+      wave.stats.add(edge, h, bool(lanes), accepted, config_seq)
     if edge == wave.drain:
       if self.retired != len(wave.ops) or self.seq != self.retired or reason or lanes:
         fail(f"unclosed C041 drain at {edge} ctx{ctx}")
@@ -635,8 +720,12 @@ def _joint(slots: list[_Slot], heads: list[dict], dense: dict, sparse: dict) -> 
       fail(f"C041 {name} mismatch at {edge}")
 
 
-def grade_waits(path: Path, passive: Path, workload: dict, *, run: str, last_edge: int) -> dict:
+def grade_waits(
+  path: Path, passive: Path, workload: dict, *, run: str, last_edge: int, trial: str = "R"
+) -> dict:
   """Grade one revalidated pair; count each owner's own inclusive commit-to-ACK edges."""
+  if trial not in ("R", "H"):
+    raise CaptureError("input_error", "invalid wait trial")
   if (
     not isinstance(run, str)
     or not _RUN.fullmatch(run)
@@ -649,11 +738,11 @@ def grade_waits(path: Path, passive: Path, workload: dict, *, run: str, last_edg
   probe = passive / "probe"
   _arch(probe / "arch_raw.jsonl", waves, last_edge)
   _retirements(passive / "retirements.jsonl", waves, last_edge)
-  slots = [_Slot(c, [w for w in waves.values() if w.ctx == c]) for c in range(2)]
+  slots = [_Slot(c, [w for w in waves.values() if w.ctx == c], trial) for c in range(2)]
   issues = _issues(probe / "issue_raw.jsonl", last_edge)
-  for heads, (dense, sparse) in zip(_waits(path, run, last_edge), issues, strict=True):
+  for heads, (dense, sparse) in zip(_waits(path, run, last_edge, trial), issues, strict=True):
     _joint(slots, heads, dense, sparse)
   return {
-    "measured": {str(w.ctx): w.report() for w in waves.values() if not w.prime},
-    "priming": {str(w.ctx): w.report() for w in waves.values() if w.prime},
+    "measured": {str(w.ctx): w.report(trial) for w in waves.values() if not w.prime},
+    "priming": {str(w.ctx): w.report(trial) for w in waves.values() if w.prime},
   }

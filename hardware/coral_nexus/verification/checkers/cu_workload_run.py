@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -324,6 +325,27 @@ class _WorkloadGroup(TileGroup):
     return accepted
 
 
+def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
+  """One explicit pre-drive selection per diagnostic session, never an ambient simulator flag."""
+  if (
+    trial != "H"
+    or item.row.target != "cu_c2_n3"
+    or item.row.provider != item.row.target
+    or item.row.workload not in ("rvv_steady", "fused")
+    or item.identity["threshold_registration_sha256"] is not None
+    or "measurement" in item.identity
+  ):
+    raise CaptureError("input_error", "RVV diagnostic stimulus is not a production measurement")
+  select = getattr(port.abi._lib, "bp_rvv_trial_v1", None)
+  if select is None:
+    raise CaptureError("INCOMPLETE", "missing RVV trial provider")
+  select.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+  select.restype = ctypes.c_int
+  observed = ctypes.c_uint32()
+  if select(port.abi._sim, 1, ctypes.byref(observed)) or observed.value != 1:
+    fail("RVV trial rejected or DUT readback differs from the requested interlock")
+
+
 def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
   row = prepared.row
   dest.mkdir(parents=True)
@@ -333,6 +355,8 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
   with probe:
     port = WorkloadPort(prepared.library, dest, record_boundary=True, **prepared.provider_args)
     try:
+      if "rvv_trial" in prepared.identity["scenario"]:
+        _arm_rvv_trial(port, prepared, prepared.identity["scenario"]["rvv_trial"])
       first = int(port.abi.status().posedge_count) + 1
       if normal is not None and row.cu:
         n = prepared.target["capabilities"]["physical_instance_count"]

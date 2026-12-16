@@ -1,0 +1,110 @@
+diff --git a/hdl/chisel/src/coralnpu/RetirementBuffer.scala b/hdl/chisel/src/coralnpu/RetirementBuffer.scala
+--- a/hdl/chisel/src/coralnpu/RetirementBuffer.scala
++++ b/hdl/chisel/src/coralnpu/RetirementBuffer.scala
+@@ -63,6 +63,8 @@
+   val cfgPayloadExpected = Input(Vec(p.instructionLanes, Bool()))
+   val flagsInFlight     = Output(Bool())
+   val configInFlight    = Output(Bool())
++  // A settled plain vset is guaranteed to commit in this partition's current beat.
++  val cfgRetiring       = p.cuMulti.map(_ => Output(Bool()))
+   val parkedFlagsPresent = Output(Bool())
+   val isVector                = Option.when(p.enableRvv)(Input(Vec(p.instructionLanes, Bool())))
+   // C027 cancel-isolation observability (private, not a frozen ABI): per PHYSICAL slot,
+@@ -540,6 +542,11 @@
+   // Note: The shift when committing instructions will be handled in a later block.
+   val resultUpdate = Wire(Vec(bufferSize, Valid(new InstructionUpdate)))
+ 
++  // Independent lower bound on retirement, never fed by the CF lookahead into
++  // io.inst(0). Only already stored results, no-write cases, the piped vector
++  // tail and the registered store paths can contribute to this projection.
++  val cfgDataDone = Option.when(p.cuMulti.nonEmpty && !mini)(Wire(Vec(p.retirementLanes, Bool())))
++
+   for (i <- 0 until bufferSize) {
+     val bufferEntry      = instBuffer.io.dataOut(i)
+     val tagWidth         = robSlotWidth
+@@ -722,6 +729,12 @@
+     // We update cfDone if previously done, or if new CF check passes.
+     val prevDataDone = resultBuffer(i).valid
+     val prevCfDone   = resultBuffer(i).valid && resultBuffer(i).bits.cfDone
++    if (i < p.retirementLanes) {
++      cfgDataDone.foreach { done =>
++        done(i) := validBufferEntry && (prevDataDone || nonWritingInstr || vectorReady ||
++          (storeInstr && storeReady))
++      }
++    }
+ 
+     // C053: when the owning Context is cancelled and this CF instruction is the
+     // tail of the ROB (no younger entry exists), PerCtxFetchMux has flushed and
+@@ -1183,6 +1196,72 @@
+   io.trapPending := RegNext(hasTrap && !flushPartition, false.B) && !cuCancelled
+   io.trapRetired := trapRetired
+ 
++  // T043-H: project the old ROB in age order. A live CF anywhere can still
++  // turn into a trap from current dispatch; reject it rather than reusing
++  // resultUpdate, deqReady, or trapRetired on the path back to issue.
++  io.cfgRetiring.foreach { retiring =>
++    if (mini) {
++      retiring := false.B
++    } else {
++      val cnCfgLive = VecInit.tabulate(bufferSize) { i =>
++        val e = instBuffer.io.dataOut(i)
++        (i.U < instBuffer.io.nEnqueued) && (e.configCapable || e.needsCfgPayload)
++      }.asUInt
++      val cnCfgSingle = PopCount(cnCfgLive) === 1.U
++      val clean = (0 until bufferSize).map { i =>
++        val e = instBuffer.io.dataOut(i)
++        (i.U >= instBuffer.io.nEnqueued) || (!e.isControlFlow && !e.trap &&
++          !resultBuffer(i).bits.trap && OwnerTag.sameContext(e.owner, ctxSlotU, io.ctxGeneration))
++      }.reduce(_ && _)
++      // No same-beat config arrival, even a duplicate that would override
++      // the parked payload in retiredCfgFolded. Ports are partition-local.
++      val cnCfgSafe = clean && !reset.asBool && !cuCancelled && !io.cuIsolate.get &&
++        !io.trapPending && !faultRetire.valid && !io.configDelta.map(_.valid).reduce(_ || _)
++      val cnCfgReady = cfgDataDone.get.asUInt
++      val cnCfgPrefix = VecInit.tabulate(p.retirementLanes)(i => cnCfgReady(i, 0).andR).asUInt
++      val cnCfgSettled = VecInit.tabulate(p.retirementLanes) { i =>
++        val e = instBuffer.io.dataOut(i)
++        val s = physSlotOf(i.U)
++        val pk = parkedCfg(s)
++        val tag = RobTag.make(p)(ctxSlotU, s, slotGen(s))
++        cnCfgLive(i) && e.configCapable && e.needsCfgPayload &&
++          RvvCompressedInstruction.isVsetvl(e.inst) && pk.valid &&
++          OwnerTag.matchesExact(pk.owner, e.owner) && RobTag.matches(pk.rob_tag, tag) &&
++          pk.wrVl && pk.wrVtype && pk.wrMtype && pk.vl.orR && !pk.vtype(p.xlen - 1) && !pk.mtype.orR
++      }.asUInt
++      val cnCfgWinner = cnCfgSettled & cnCfgPrefix
++      retiring := cnCfgSafe && cnCfgSingle && cnCfgWinner.orR
++
++      if (p.enableVerification) {
++        dontTouch(cnCfgLive)
++        dontTouch(cnCfgSingle)
++        dontTouch(cnCfgSafe)
++        dontTouch(cnCfgReady)
++        dontTouch(cnCfgPrefix)
++        dontTouch(cnCfgSettled)
++        dontTouch(cnCfgWinner)
++        // Check the prediction against the actual prefix and the committed
++        // payload, not a second copy of the prediction logic.
++        when(retiring) {
++          val out = io.retiredConfig.bits
++          assert(io.configInFlight && !flushPartition && !io.trapRetired)
++          assert(PopCount(cnCfgWinner) === 1.U && io.retiredConfig.valid && out.valid)
++          assert(out.wrVl && out.wrVtype && out.wrMtype)
++          for (i <- 0 until p.retirementLanes) {
++            when(cnCfgWinner(i)) {
++              val s = physSlotOf(i.U)
++              val pk = parkedCfg(s)
++              assert(i.U < io.deqReadyOut && entryCanRetire(i) && !resultUpdate(i).bits.trap)
++              assert(!cfgParkHit(s) && OwnerTag.matchesExact(io.retiredDelta(i).owner, pk.owner))
++              assert(RobTag.matches(out.rob_tag, RobTag.make(p)(ctxSlotU, s, slotGen(s))))
++              assert(out.vl === pk.vl && out.vtype === pk.vtype && out.mtype === pk.mtype)
++            }
++          }
++        }
++      }
++    }
++  }
++
+   if (p.cuMulti.nonEmpty && p.enableVerification) {
+     when(cuCancelled) {
+       assert(!hasFire && !deqReady.orR && !trapRetired && !io.retiredConfig.valid &&

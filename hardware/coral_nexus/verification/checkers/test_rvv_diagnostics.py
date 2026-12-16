@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -77,6 +78,11 @@ def _prepare(args: argparse.Namespace, batch: str) -> tuple[PreparedRow, dict]:
     or "measurement" in item.identity
   ):
     raise CaptureError("input_error", "expected a non-candidate dual-FALU diagnostic")
+  if args.trial != "R":
+    # Bind the selection before opening either session. Do not change the published R identity.
+    scenario = item.identity["scenario"] | {"rvv_trial": args.trial}
+    item = replace(item, identity=item.identity | {"scenario": scenario})
+    subject = subject | {"trial": args.trial}
   return item, subject
 
 
@@ -109,13 +115,15 @@ def _record(item: PreparedRow, subject: dict, folder: Path, run: str) -> dict:
   last = workload["observation_window_edges"]
   wait = resolve(folder, _WAIT)
   supply = resolve(folder if warm else passive / "probe", _SUPPLY)
-  waits = grade_waits(wait, passive, workload, run=run, last_edge=last)
+  trial = subject.get("trial", "R")
+  waits = grade_waits(wait, passive, workload, run=run, last_edge=last, trial=trial)
   bridge = grade_bridge(supply, passive, workload, run=run, last_edge=last)
   expected = {str(w.ctx) for w in item.row.measured}
   if waits["measured"].keys() != expected or bridge["measured"].keys() != expected:
     raise CaptureError("INCOMPLETE", "missing measured owner for wait or bridge evidence")
   return {
     "schema": "cn_rvv_diagnostic/v1",
+    **({"trial": trial} if trial != "R" else {}),
     "case": subject["cell"],
     "temperature": item.row.temperature,
     "inputs_sha256": digest(subject),
@@ -187,6 +195,7 @@ def _execute(args: argparse.Namespace) -> dict:
   published = _publish(folder / "report.json", report, args.replay)
   return {
     **{k: report[k] for k in ("case", "temperature", "run", "verdict", "perf_verdict", "e3")},
+    **({"trial": args.trial} if args.trial != "R" else {}),
     "inputs_sha256": pin,
     "report_sha256": published,
     "edges": report["work"]["workload"]["task_window_edges"],
@@ -199,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
   mode.add_argument("--describe", action="store_true")
   mode.add_argument("--replay", action="store_true")
   parser.add_argument("--case", choices=("V0", "V1", "single", "dual"), required=True)
+  parser.add_argument("--trial", choices=("R", "H"), default="R", help="R: original; H: retiring vset")
   parser.add_argument("--temperature", choices=("cold", "warm"), required=True)
   parser.add_argument("--inputs-sha256")
   parser.add_argument("--out", type=Path)

@@ -212,6 +212,9 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
   sim->top->cu_write_hold_i = 0;
 #if defined(CN_CU_MULTI)
   sim->top->cu_consume_hold_i = 0;
+#if !defined(CN_CU_R5_EXEC)
+  sim->top->rvv_cfg_trial_i = 0;
+#endif
 #endif
   cu_exec_clear_table_pins(sim->top);
   sim->top->rst_n = 1;
@@ -298,6 +301,9 @@ int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
   ctx.randReset(0);
   CnModel top(&ctx);
   top.clk = 0;
+#if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
+  top.rvv_cfg_trial_i = 0;
+#endif
   top.rst_n = 1;
   top.eval();
   top.rst_n = 0;
@@ -536,6 +542,9 @@ int bp_cu_exec_attach_v1(struct CnSim* sim, uint32_t version,
 
 int bp_cu_exec_drive_v1(struct CnSim* sim, uint32_t version,
                         const struct CnIoVec* io, uint32_t io_bytes) {
+#if defined(CN_RVV_TRIAL_N3)
+  if (sim) sim->rvv_trial_locked = true;
+#endif
   if (sim == nullptr || io == nullptr) return CN_ERR_ARGS;
   if (!sim->exec_session) return CN_ERR_STATE;  // refuses old/staging handles
   if (version != 1u || io_bytes != sizeof(struct CnIoVec)) return CN_ERR_ABI;

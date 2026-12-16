@@ -172,6 +172,12 @@ end
 // T043-F: both lane-zero heads before arbitration, slot 0 in the low bits.
 // Generation, next sequence and wait reason already have C041 flat taps.
 `define CN_WAIT_SCHED u_core.u_core.score.scheduler
+// Read downstream of the Tile and generated wrapper, not the stimulus pin.
+wire cnpr_rvv_cfg_trial /*verilator public_flat*/ = u_core.u_core.score.io_ctx_cuCfgTrial;
+wire [1:0] cnpr_wait_release /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.io_cfgRelease_1, `CN_WAIT_SCHED.io_cfgRelease_0};
+wire [1:0] cnpr_wait_bypass /*verilator public_flat*/ = {
+    `CN_WAIT_SCHED.cnWaitBypass_1, `CN_WAIT_SCHED.cnWaitBypass_0};
 wire [1:0] cnpr_wait_valid /*verilator public_flat*/ = {
     `CN_WAIT_SCHED.io_fetch_1_0_valid, `CN_WAIT_SCHED.io_fetch_0_0_valid};
 wire [63:0] cnpr_wait_pc /*verilator public_flat*/ = {

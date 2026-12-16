@@ -95,6 +95,7 @@ class Scheduler(p: Parameters) extends Module {
     val configInFlight = Input(Vec(p.contextCount, Bool()))
     val frmPending = Input(Vec(p.contextCount, Bool()))
     val rvvOrderedPending = Input(Vec(p.contextCount, Bool()))
+    val cfgRelease = p.cuMulti.map(_ => Input(Vec(p.contextCount, Bool())))
 
     // Shared unit probes (queue capacities + owning unit live readiness).
     val lsuActive = Input(Bool())
@@ -221,10 +222,19 @@ class Scheduler(p: Parameters) extends Module {
     d.isCsr() && !(fOk && cOk && mOk)
   }
 
-  // Vector-op ordered interlock (Context-local, W2-D04 a+b).
-  val headRvvOrderedBlocked = (0 until p.contextCount).map(c =>
-    heads(c).rvv.map(_.valid).getOrElse(false.B) && io.rvvOrderedPending(c)
-  )
+  // The exception removes only this head's ordered wait. It is not a grant:
+  // slot validity, lifecycle, operands, destination and queue gates still apply.
+  private val cnCfgArithmetic = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
+  private val cnWaitBypass = p.cuMulti.map(_ => Wire(Vec(p.contextCount, Bool())))
+  val headRvvOrderedBlocked = (0 until p.contextCount).map { c =>
+    val blocked = heads(c).isVector() && io.rvvOrderedPending(c)
+    if (p.cuMulti.nonEmpty) {
+      cnCfgArithmetic.get(c) := heads(c).isCfgArithmetic()
+      cnWaitBypass.get(c) := cnCfgArithmetic.get(c) && io.rvvOrderedPending(c) &&
+        io.cfgRelease.get(c)
+      blocked && !cnWaitBypass.get(c)
+    } else blocked
+  }
 
   // Destination partition gates: ROB space for the head entry, no pending trap.
   val headDestBlocked = (0 until p.contextCount).map(c =>
@@ -238,6 +248,8 @@ class Scheduler(p: Parameters) extends Module {
   p.cuMulti.foreach { _ =>
     dontTouch(cnWaitGate.get)
     dontTouch(cnWaitRvv.get)
+    dontTouch(cnCfgArithmetic.get)
+    dontTouch(cnWaitBypass.get)
   }
 
   // Shared unit gates: queue capacity plus the owning unit's live readiness, so a

@@ -114,11 +114,22 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
       val words = Input(Vec(p.instructionLanes, UInt(32.W)))
       val pending = Input(Bool())
       val ready = Input(Bool())
+      val ordered = Input(Bool())
+      val release = Input(Bool())
+      val configValid = Input(Bool())
+      val rvvSpace = Input(UInt(4.W))
+      val trap = Input(Bool())
+      val vill = Input(Bool())
+      val vstart = Input(Bool())
+      val scoreboard = Input(UInt(p.scalarRegCount.W))
       val pop = Output(UInt(p.instructionLanes.W))
       val cu = Output(Bool())
       val helper = Output(Bool())
       val mem = Output(Bool())
       val rvv = Output(Bool())
+      val rvvLanes = Output(UInt(p.instructionLanes.W))
+      val rvvFault = Output(Bool())
+      val csr = Output(Bool())
       val fault = Output(Bool())
       val intervene = Output(Bool())
     })
@@ -133,7 +144,7 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     d.lsuActive := false.B
     d.lsuQueueCapacity := 7.U
     d.scoreboard.regd := 0.U
-    d.scoreboard.comb := 0.U
+    d.scoreboard.comb := io.scoreboard
     d.fscoreboard.get := 0.U
     d.branchTaken := false.B
     d.interlock := false.B
@@ -142,17 +153,21 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     d.float.get.ready := true.B
     d.csrFrm.get := 0.U
     d.rvvIdle.get := false.B
-    d.rvvQueueCapacity.get := 8.U
-    d.rvvState.get.valid := true.B
+    d.rvvQueueCapacity.get := io.rvvSpace
+    d.rvvState.get.valid := io.configValid
     d.rvvState.get.bits := 0.U.asTypeOf(new RvvConfigState(p))
+    d.rvvState.get.bits.vl := 8.U
+    d.rvvState.get.bits.vill := io.vill
+    d.rvvState.get.bits.vstart := io.vstart.asUInt
     d.mstatusMs.get := 3.U
     d.retirement_buffer_nSpace := p.instructionLanes.U
     d.retirement_buffer_empty := false.B
-    d.retirement_buffer_trap_pending := false.B
-    d.csrFlagsPending := false.B
-    d.csrConfigPending := false.B
+    d.retirement_buffer_trap_pending := io.trap
+    d.csrFlagsPending := io.ordered
+    d.csrConfigPending := io.ordered
     d.csrFrmPending := false.B
-    d.rvvOrderedPending := false.B
+    d.rvvOrderedPending := io.ordered
+    d.cfgRelease.get := io.release
     for (i <- 0 until p.instructionLanes) {
       d.inst(i).valid := true.B
       d.inst(i).bits.inst := io.words(i)
@@ -168,15 +183,30 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
     io.cu := d.cuCarrier.get.req.valid
     io.helper := d.nexusHelper.req.valid
     io.mem := d.lsu.map(_.valid).reduce(_ || _)
-    io.rvv := d.rvv.get.map(_.valid).reduce(_ || _)
+    io.rvvLanes := VecInit(d.rvv.get.map(_.valid)).asUInt
+    io.rvv := io.rvvLanes.orR
+    io.rvvFault := d.rvvFault.get(0)
+    io.csr := d.csr.valid
     io.intervene := d.cuIntervene.get
     io.fault := d.undefFault(0) || d.csrFault(0)
+  }
+
+  private def clearOrdering(dut: CuDispatchBench): Unit = {
+    dut.io.ordered.poke(false.B)
+    dut.io.release.poke(false.B)
+    dut.io.configValid.poke(true.B)
+    dut.io.rvvSpace.poke(8.U)
+    dut.io.trap.poke(false.B)
+    dut.io.vill.poke(false.B)
+    dut.io.vstart.poke(false.B)
+    dut.io.scoreboard.poke(0.U)
   }
 
   "T007 Dispatch enforces one parent, rejects intervention before park or issue" in {
     val p = makeP()
     p.cuMulti = Some(new CuMultiLayout(p))
     simulate(new CuDispatchBench(p)) { dut =>
+      clearOrdering(dut)
       val select = csrrwi(0, CuExecSelectorParams.csrAddress, 31)
       val end = csrrwi(0, CuExecCarrierParams.csrAddresses(CuExecCarrierParams.KIND_CHAIN_END), 0)
       val waitWord = csrrwi(0, NexusHelperParams.csrAddresses(NexusHelperKind.WAIT.litValue.toInt), 0)
@@ -232,6 +262,152 @@ class W2_06_CuExecCarrierSpec extends AnyFreeSpec with ChiselSim {
         dut.io.rvv.expect(false.B)
         dut.io.cu.expect(false.B)
       }
+    }
+  }
+
+  "T043-H Dispatch releases only arithmetic lanes of an otherwise ready prefix" in {
+    val p = makeP()
+    p.cuMulti = Some(new CuMultiLayout(p))
+    simulate(new CuDispatchBench(p)) { dut =>
+      def opV(f6: Int, f3: Int, vd: Int, vs1: Int = 3): BigInt =
+        iType(f3, vd, vs1, (f6 << 6) | (1 << 5) | 2, 0x57)
+      val arithmetic = Seq(
+        opV(0x06, 1, 8),     // vfmax.vv
+        opV(0x25, 3, 9, 16), // vsll.vi
+        opV(0x00, 0, 10),    // vadd.vv
+        opV(0x21, 0, 11)     // vsadd.vv
+      )
+      def packet(): Unit = {
+        clearOrdering(dut)
+        dut.io.pending.poke(false.B)
+        dut.io.ready.poke(true.B)
+        dut.io.ordered.poke(true.B)
+        dut.io.release.poke(true.B)
+        arithmetic.zipWithIndex.foreach { case (word, lane) => dut.io.words(lane).poke(word) }
+      }
+      def expectPrefix(count: Int): Unit = {
+        val mask = (1 << count) - 1
+        dut.io.pop.expect(mask.U)
+        dut.io.rvvLanes.expect(mask.U)
+        dut.io.mem.expect(false.B)
+      }
+      packet()
+      dut.io.release.poke(false.B)
+      expectPrefix(0)
+      dut.io.ordered.poke(false.B)
+      expectPrefix(p.instructionLanes)
+      packet()
+      dut.io.configValid.poke(false.B)
+      expectPrefix(0)
+      dut.io.ordered.poke(false.B)
+      expectPrefix(p.instructionLanes) // working-state validity gates only the exception
+      dut.io.ordered.poke(true.B)
+      dut.io.configValid.poke(true.B)
+      expectPrefix(p.instructionLanes)
+      dut.io.words(0).poke(addi0)
+      dut.io.configValid.poke(false.B)
+      dut.io.pop.expect(1.U) // scalar head stays open; arithmetic suffix must wait
+      dut.io.rvvLanes.expect(0.U)
+      packet()
+      expectPrefix(p.instructionLanes)
+      dut.io.ready.poke(false.B)
+      dut.io.rvvLanes.expect(1.U)
+      dut.io.pop.expect(0.U)
+      dut.io.ready.poke(true.B)
+      for (space <- 0 to p.instructionLanes) {
+        dut.io.rvvSpace.poke(space.U)
+        expectPrefix(space)
+      }
+
+      // Even when an earlier lane consumed the exception, neither the RVV
+      // nor the scalar LSU side of a younger memory request may be offered.
+      val load = iType(6, 4, 1, 1 << 5, 0x07)
+      val store = iType(6, 4, 1, 1 << 5, 0x27)
+      val vset = iType(7, 0, 1, 0, 0x57)
+      val mset = BigInt("84007057", 16)
+      val toX = opV(0x10, 2, 4, 0)
+      for (word <- Seq(load, store, vset, mset, toX); lane <- arithmetic.indices) {
+        packet()
+        dut.io.words(lane).poke(word)
+        expectPrefix(lane)
+        dut.io.ordered.poke(false.B)
+        dut.io.release.poke(false.B)
+        dut.io.pop.expect(((1 << p.instructionLanes) - 1).U)
+        dut.io.mem.expect((word == load || word == store).B)
+      }
+      packet()
+      dut.io.words(0).poke(opV(0x10, 1, 4, 0)) // vfmv.f.s
+      expectPrefix(0)
+      dut.io.ordered.poke(false.B)
+      expectPrefix(1)
+      for (word <- Seq("43e06057", "f20010f7", "43f06057")) {
+        packet()
+        dut.io.pending.poke(true.B) // a legal, armed tile parent
+        dut.io.words(0).poke(BigInt(word, 16))
+        dut.io.intervene.expect(false.B)
+        expectPrefix(0)
+        dut.io.ordered.poke(false.B)
+        expectPrefix(1)
+      }
+      for (csr <- Seq(0xc20, 0x001)) {
+        packet()
+        dut.io.words(0).poke(csrrs(4, csr, 0))
+        expectPrefix(0)
+        dut.io.csr.expect(false.B)
+        dut.io.ordered.poke(false.B)
+        dut.io.csr.expect(true.B)
+        dut.io.pop.expect(1.U)
+      }
+      packet()
+      dut.io.trap.poke(true.B)
+      expectPrefix(0)
+      packet()
+      dut.io.vill.poke(true.B)
+      expectPrefix(0)
+      packet()
+      dut.io.words(0).poke(opV(0, 2, 8)) // vredsum.vs requires vstart=0
+      expectPrefix(p.instructionLanes)
+      dut.io.vstart.poke(true.B)
+      expectPrefix(0)
+      dut.io.rvvFault.expect(true.B)
+      packet()
+      dut.io.words(0).poke(opV(0, 4, 8)) // vadd.vx reads x3
+      expectPrefix(p.instructionLanes)
+      dut.io.scoreboard.poke((1 << 3).U)
+      expectPrefix(0)
+      // The compressor accepts these encodings, but only the backend's
+      // recognized arithmetic forms may take the retiring-vset exception.
+      for (word <- Seq(
+        opV(0x10, 0, 8),               // vadc with vm=1
+        opV(0x10, 0, 0).clearBit(25),  // vadc with vd=v0
+        opV(0x01, 0, 8),               // reserved OPIVV
+        opV(0x12, 2, 8, 0),            // reserved VXUNARY0 selector
+        opV(0x12, 1, 8, 31)            // reserved VFUNARY0 selector
+      )) {
+        packet()
+        dut.io.words(0).poke(word)
+        expectPrefix(0)
+        dut.io.ordered.poke(false.B)
+        dut.io.release.poke(false.B)
+        expectPrefix(p.instructionLanes) // unchanged coarse baseline decode
+      }
+      packet()
+      dut.io.words(2).poke(opV(0x10, 0, 10))
+      expectPrefix(2)
+      for (word <- Seq(
+        opV(0x10, 0, 8).clearBit(25), // vadc.vvm
+        opV(0x12, 2, 8, 6),           // vzext.vf2
+        opV(0x12, 1, 8, 29),          // vfncvtbf16.f.f.w
+        opV(0x12, 1, 8, 29).clearBit(25)
+      )) {
+        packet()
+        dut.io.words(0).poke(word)
+        expectPrefix(p.instructionLanes)
+      }
+      packet()
+      dut.io.pending.poke(true.B)
+      dut.io.intervene.expect(true.B)
+      expectPrefix(0)
     }
   }
 

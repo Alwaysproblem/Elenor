@@ -399,6 +399,197 @@ class W2_04_CsrConfigSpec extends AnyFreeSpec with ChiselSim {
     }
   }
 
+  // Keep debug and idle completion ports inside the full bank. Exporting every
+  // leaf to ChiselSim makes the generated C++ accessors dominate compilation.
+  private class SettledVsetBankBench(q: Parameters) extends Module {
+    val bank = Module(new RetirementPartitionBank(q))
+    val io = IO(new Bundle {
+      val activeCtx          = Input(UInt(q.ctxBits.W))
+      val perCtxGen          = Input(Vec(q.contextCount, UInt(q.ctxGenerationBits.W)))
+      val perCtxReset        = Input(Vec(q.contextCount, Bool()))
+      val perCtxCancelled    = Input(Vec(q.contextCount, Bool()))
+      val cuIsolate          = q.cuMulti.map(_ => Input(Vec(q.contextCount, Bool())))
+      val dispatchOpSeq      = Input(Vec(q.instructionLanes, UInt(q.ownerOpSeqBits.W)))
+      val inst               = Input(Vec(q.instructionLanes, Decoupled(new FetchInstruction(q))))
+      val isVector           = Option.when(q.enableRvv)(Input(Vec(q.instructionLanes, Bool())))
+      val flagsCapable       = Input(Vec(q.instructionLanes, Bool()))
+      val configCapable      = Input(Vec(q.instructionLanes, Bool()))
+      val cfgPayloadExpected = Input(Vec(q.instructionLanes, Bool()))
+      val writeAddrVector =
+        Option.when(q.enableRvv)(Input(Vec(q.instructionLanes, new RegfileWriteAddrIO(q))))
+      val writeDataVector =
+        Option.when(q.enableRvv)(Input(Vec(1, Valid(new OwnedVectorWriteDataIO(q)))))
+      val configDelta = Input(Vec(2, Valid(new ParkedConfigIO(q))))
+      val fault       = Input(Valid(new FaultManagerOutput(q)))
+      val perCtxConfigInFlight = Output(Vec(q.contextCount, Bool()))
+      val perCtxCfgRetiring    = q.cuMulti.map(_ => Output(Vec(q.contextCount, Bool())))
+      val perCtxDeqReady  = Output(Vec(q.contextCount, UInt(log2Ceil(q.retirementLanes + 1).W)))
+      val perCtxEmpty     = Output(Vec(q.contextCount, Bool()))
+      val perCtxTrapRetired   = Output(Vec(q.contextCount, Bool()))
+      val perCtxStaleRejected = Output(Vec(q.contextCount, UInt(16.W)))
+      val perCtxRetiredConfig = Output(Vec(q.contextCount, Valid(new RetiredConfigIO(q))))
+    })
+    bank.io.activeCtx := io.activeCtx
+    bank.io.perCtxGen := io.perCtxGen
+    bank.io.perCtxReset := io.perCtxReset
+    bank.io.perCtxCancelled := io.perCtxCancelled
+    bank.io.cuIsolate.get := io.cuIsolate.get
+    bank.io.dispatchOpSeq := io.dispatchOpSeq
+    bank.io.inst := io.inst
+    bank.io.isVector.get := io.isVector.get
+    bank.io.flagsCapable := io.flagsCapable
+    bank.io.configCapable := io.configCapable
+    bank.io.cfgPayloadExpected := io.cfgPayloadExpected
+    bank.io.writeAddrVector.get := io.writeAddrVector.get
+    bank.io.writeDataVector.get(0) := io.writeDataVector.get(0)
+    for (j <- io.configDelta.indices) bank.io.configDelta(j) := io.configDelta(j)
+    bank.io.fault := io.fault
+    io.perCtxConfigInFlight := bank.io.perCtxConfigInFlight
+    io.perCtxCfgRetiring.get := bank.io.perCtxCfgRetiring.get
+    io.perCtxDeqReady := bank.io.perCtxDeqReady
+    io.perCtxEmpty := bank.io.perCtxEmpty
+    io.perCtxTrapRetired := bank.io.perCtxTrapRetired
+    io.perCtxStaleRejected := bank.io.perCtxStaleRejected
+    io.perCtxRetiredConfig := bank.io.perCtxRetiredConfig
+    // Idle tie-offs for the bank inputs the case never drives.
+    bank.io.targets.foreach(_ := 0.U)
+    bank.io.jalrTargets.foreach(_ := 0.U)
+    bank.io.jump.foreach(_ := false.B)
+    bank.io.branch.foreach(_ := false.B)
+    bank.io.isTile.get.foreach(_ := false.B)
+    bank.io.writeAddrScalar.foreach(_ := 0.U.asTypeOf(bank.io.writeAddrScalar(0)))
+    bank.io.writeAddrFloat.get := 0.U.asTypeOf(bank.io.writeAddrFloat.get)
+    bank.io.writeDataScalar.foreach(_ := 0.U.asTypeOf(bank.io.writeDataScalar(0)))
+    bank.io.writeDataFloat.get.foreach(_ := 0.U.asTypeOf(bank.io.writeDataFloat.get(0)))
+    bank.io.writeDataVector.get.drop(1).foreach(_ := 0.U.asTypeOf(bank.io.writeDataVector.get(0)))
+    bank.io.writeDataTile.get := 0.U.asTypeOf(bank.io.writeDataTile.get)
+    bank.io.vmeMtypeWb.get.foreach(_ := 0.U.asTypeOf(bank.io.vmeMtypeWb.get(0)))
+    bank.io.flagsDelta.foreach(_ := 0.U.asTypeOf(bank.io.flagsDelta(0)))
+    bank.io.csrPark := 0.U.asTypeOf(bank.io.csrPark)
+    for (j <- io.configDelta.length until q.configDeltaPorts) {
+      bank.io.configDelta(j) := 0.U.asTypeOf(bank.io.configDelta(j))
+    }
+    bank.io.storeComplete := 0.U.asTypeOf(bank.io.storeComplete)
+  }
+
+  "T043-H settled vset qualifies only its own successful retirement prefix" in {
+    val q = new Parameters
+    q.contextCount = 2
+    q.enableFloat = true
+    q.enableRvv = true
+    q.enableVme = true
+    q.enableVerification = true
+    q.lsuDataBits = 256
+    q.cuExecN1 = Some(())
+    q.cuMulti = Some(new CuMultiLayout(q))
+    simulate(new SettledVsetBankBench(q)) { d =>
+      val b = d.io
+      val release = b.perCtxCfgRetiring.get
+      val wb = b.writeDataVector.get(0)
+
+      def idle(): Unit = {
+        b.activeCtx.poke(0.U)
+        b.perCtxReset.foreach(_.poke(false.B))
+        b.perCtxCancelled.foreach(_.poke(false.B))
+        b.cuIsolate.get.foreach(_.poke(false.B))
+        for (c <- 0 until q.contextCount) b.perCtxGen(c).poke((c + 1).U)
+        b.inst.foreach { lane =>
+          lane.valid.poke(false.B); lane.ready.poke(true.B)
+          lane.bits.addr.poke(0.U); lane.bits.inst.poke(0.U); lane.bits.brchFwd.poke(false.B)
+        }
+        b.flagsCapable.foreach(_.poke(false.B)); b.configCapable.foreach(_.poke(false.B))
+        b.cfgPayloadExpected.foreach(_.poke(false.B))
+        b.isVector.get.foreach(_.poke(false.B))
+        b.writeAddrVector.get.foreach(_.valid.poke(false.B))
+        b.writeDataVector.get.foreach(_.valid.poke(false.B))
+        b.configDelta.foreach(_.valid.poke(false.B))
+        b.fault.valid.poke(false.B)
+      }
+      def restart(): Unit = {
+        idle(); d.reset.poke(true.B); d.clock.step(); d.reset.poke(false.B)
+      }
+      // The vector is older than the vset. No data completion is fabricated
+      // for the vset: rd=x0, but it still needs its actual tagged payload.
+      def enqueue(ctx: Int, second: Boolean = false): Unit = {
+        b.activeCtx.poke(ctx.U)
+        for (i <- 0 until (if (second) 3 else 2)) {
+          b.inst(i).valid.poke(true.B)
+          b.inst(i).bits.inst.poke((if (i == 0) vsadd else vset0).U)
+          b.inst(i).bits.addr.poke((0x1000 + 4*i).U)
+          b.dispatchOpSeq(i).poke(i.U)
+          b.isVector.get(i).poke(true.B)
+          b.flagsCapable(i).poke(true.B)
+          b.configCapable(i).poke((i != 0).B)
+          b.cfgPayloadExpected(i).poke((i != 0).B)
+        }
+        b.writeAddrVector.get(0).valid.poke(true.B)
+        b.writeAddrVector.get(0).addr.poke(1.U)
+        d.clock.step(); idle()
+        b.perCtxConfigInFlight(ctx).expect(true.B)
+        b.perCtxDeqReady(ctx).expect(0.U)
+      }
+      def payload(ctx: Int, slot: Int = 1, stale: Boolean = false, vl: Int = 8): Unit = {
+        val cfg = b.configDelta(slot - 1)
+        val x = Ticket(ctx, slot, slot, 0, if (stale) 0 else ctx + 1)
+        cfg.valid.poke(true.B); cfg.bits.valid.poke(true.B)
+        tag(cfg.bits.rob_tag, x); owner(cfg.bits.owner, x)
+        cfg.bits.wrVl.poke(true.B); cfg.bits.wrVtype.poke(true.B); cfg.bits.wrMtype.poke(true.B)
+        cfg.bits.vl.poke(vl.U); cfg.bits.vtype.poke(0.U); cfg.bits.mtype.poke(0.U)
+      }
+      def complete(ctx: Int): Unit = {
+        wb.valid.poke(true.B); wb.bits.w_valid.poke(true.B); wb.bits.last_uop_valid.poke(true.B)
+        wb.bits.addr.poke(1.U); wb.bits.data.get.poke(0.U); wb.bits.uop_pc.get.poke(0x1000.U)
+        tag(wb.bits.rob_tag, Ticket(ctx, 0, 0, 0, ctx + 1))
+      }
+
+      restart()
+      enqueue(0); enqueue(1)
+      payload(0, stale = true)
+      d.clock.step(); idle()
+      b.perCtxStaleRejected(0).expect(1.U)
+      complete(0)
+      release(0).expect(false.B)
+      b.perCtxDeqReady(0).expect(1.U)
+      idle(); payload(0)
+      d.clock.step(); idle()
+      release(0).expect(false.B) // still behind the uncompleted vector
+      payload(1); d.clock.step(); idle()
+      complete(1)
+      release(0).expect(false.B); release(1).expect(true.B)
+      b.perCtxDeqReady(1).expect(2.U); b.perCtxRetiredConfig(1).valid.expect(true.B)
+      b.perCtxRetiredConfig(1).bits.vl.expect(8.U)
+      d.clock.step(); idle()
+      b.perCtxEmpty(1).expect(true.B); release(1).expect(false.B)
+      complete(0); b.perCtxCancelled(0).poke(true.B)
+      release(0).expect(false.B); b.perCtxDeqReady(0).expect(0.U)
+      b.perCtxCancelled(0).poke(false.B)
+      release(0).expect(true.B); b.perCtxDeqReady(0).expect(2.U)
+      d.clock.step(); idle(); b.perCtxEmpty(0).expect(true.B)
+
+      restart(); enqueue(0)
+      payload(0); complete(0)
+      b.perCtxDeqReady(0).expect(2.U)
+      release(0).expect(false.B) // arriving now, not yet a settled snapshot
+      d.clock.step(); idle()
+      restart(); enqueue(0, second = true)
+      payload(0); payload(0, slot = 2); d.clock.step(); idle(); complete(0)
+      b.perCtxDeqReady(0).expect(3.U); release(0).expect(false.B)
+      d.clock.step(); idle()
+      restart(); enqueue(0)
+      payload(0, vl = 0); d.clock.step(); idle(); complete(0)
+      b.perCtxRetiredConfig(0).valid.expect(true.B); release(0).expect(false.B)
+      d.clock.step(); idle()
+
+      restart(); enqueue(0); payload(0)
+      b.fault.valid.poke(true.B); b.fault.bits.decode.poke(false.B)
+      b.fault.bits.is_rvv.get.poke(true.B); b.fault.bits.mcause.poke(2.U)
+      tag(b.fault.bits.rob_tag.get, Ticket(0, 0, 0, 0, 1))
+      d.clock.step(); idle(); complete(0)
+      b.perCtxTrapRetired(0).expect(true.B); release(0).expect(false.B)
+      b.perCtxRetiredConfig(0).valid.expect(false.B)
+    }
+  }
+
   "ordered flags read waits for an older pending float entry and reads the merged delta" in {
     simulate(new Harness) { d =>
       start(d)

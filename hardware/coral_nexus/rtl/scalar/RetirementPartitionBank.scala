@@ -75,6 +75,7 @@ class RetirementPartitionBankIO(p: Parameters) extends Bundle {
     // Per-Context ordered-interlock projections (active-Context selected in SCore).
     val perCtxFlagsInFlight  = Output(Vec(p.contextCount, Bool()))
     val perCtxConfigInFlight = Output(Vec(p.contextCount, Bool()))
+    val perCtxCfgRetiring    = p.cuMulti.map(_ => Output(Vec(p.contextCount, Bool())))
     val perCtxParkedFlags    = Output(Vec(p.contextCount, Bool()))
     val perCtxStaleRejected  = Output(Vec(p.contextCount, UInt(16.W)))
     // C027 cancel-isolation observability: per-Context physical-slot bitmaps
@@ -219,6 +220,7 @@ class RetirementPartitionBank(p: Parameters, mini: Boolean = false) extends Modu
     io.perCtxRetiredDelta(c) := part.io.retiredDelta
     io.perCtxFlagsInFlight(c)  := part.io.flagsInFlight
     io.perCtxConfigInFlight(c) := part.io.configInFlight
+    io.perCtxCfgRetiring.foreach(_(c) := part.io.cfgRetiring.get)
     io.perCtxParkedFlags(c)    := part.io.parkedFlagsPresent
     // Exact per-Context lifetime: each partition's counter resets only with its own
     // perCtxReset (advanceGen), so peer Contexts keep their counts on slot reuse.

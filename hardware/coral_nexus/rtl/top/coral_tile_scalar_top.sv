@@ -89,6 +89,15 @@ module coral_tile_scalar_top
   input logic [31:0] cu_test_value_i,cu_read_hold_i,cu_write_hold_i,
 `ifdef CN_CU_MULTI
   input logic [31:0] cu_consume_hold_i,
+`ifdef VERILATOR
+`ifndef SYNTHESIS
+`ifndef CN_CU_R5_EXEC
+  // T043-H: the legacy multi top is shared; only N3 can drive the Core.
+`define CN_RVV_CFG_TRIAL_PIN
+  input logic rvv_cfg_trial_i,
+`endif
+`endif
+`endif
 `endif
 `ifdef CN_CU_R5_EXEC
   input logic [10:0] cu_table_index_i,cu_table_count_i,
@@ -917,6 +926,12 @@ module coral_tile_scalar_top
 `endif
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
+`ifdef CN_RVV_CFG_TRIAL_PIN
+    .io_ctx_cuCfgTrial((CU_INSTANCES == 3) && rvv_cfg_trial_i),
+`undef CN_RVV_CFG_TRIAL_PIN
+`else
+    .io_ctx_cuCfgTrial(1'b0),
+`endif
     .io_ctx_cuBank(cu_phy_bank),.io_ctx_cuTxn(cu_phy_txn),
     .io_ctx_cuReleaseValid(cu_release_valid),.io_ctx_cuReleaseTxn(cu_release_txn),
     .io_ctx_cuStream(cu_stream),.io_ctx_cuGroup(cu_selected_group),

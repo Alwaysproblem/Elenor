@@ -1,4 +1,4 @@
-"""T043-F: consumer-visible attribution and tampered C041/wait joins."""
+"""T043-F/H: consumer-visible attribution and tampered C041/wait joins."""
 
 from __future__ import annotations
 
@@ -15,6 +15,10 @@ _ADD = 0x02001057
 _SET = 0xCC847057
 _LOAD = 0x02005007
 _ADDI = 0x13
+_SHIFT = 0x96683557
+_MSET = 0x8803F057
+_TILE = 0x43F2E257
+_CSR_VSTART = (0x008 << 20) | (1 << 12) | 0x73
 _WORDS = (_ADD, _SET, _ADDI, _LOAD)
 _STALLS = ("event", "region", "fetch", "csr", "operand", "dest", "engine_queue")
 
@@ -217,14 +221,15 @@ class _Capture:
       self.root / "retirements.jsonl", sorted(self.retire, key=lambda r: (r["edge_ordinal"], r["lane"]))
     )
 
-  def grade(self) -> dict:
-    return grade_waits(self.path, self.root, self.workload, run=_RUN, last_edge=self.last)
+  def grade(self, trial: str = "R") -> dict:
+    return grade_waits(self.path, self.root, self.workload, run=_RUN, last_edge=self.last, trial=trial)
 
 
 def test_disjoint_gates_are_not_hidden_by_wait_priority(tmp_path: Path) -> None:
   capture = _Capture(tmp_path)
   capture.save()
   wave = capture.grade()["measured"]["0"]
+  assert "release_edges" not in wave and "bypass_witness" not in wave
   assert wave["engine_combinations"] == {
     "lsu+rvv+ordered.cfg": 1,
     "lsu+rvv+ordered.cfg+ordered.parked": 1,
@@ -341,3 +346,196 @@ def test_strict_wait_stream(tmp_path: Path, fault: str) -> None:
     c.path.unlink()
   with pytest.raises(CaptureError, match="input_error:" if fault == "run" else "INCOMPLETE:"):
     c.grade()
+
+
+def _h_capture(root: Path, *, warm_dual: bool = False) -> _Capture:
+  c = _Capture(root, warm_dual=warm_dual)
+  c.wait[0].update(schema="cn_probe_rvv_wait/v2", trial="H")
+  for edge in range(1, c.last + 1):
+    for h in c.wait[edge]["ctx"]:
+      h.update(release=0, bypass=0)
+  return c
+
+
+def _clear_operand_wait(c: _Capture, edge: int) -> None:
+  c.wait[edge]["ctx"][0]["wait"] = 0
+  c.issue[edge]["counters"]["ctx"][0]["wait_reason"] = 0
+  for later in range(edge + 1, c.last + 1):
+    c.issue[later]["counters"]["ctx"][0]["stall_operand"] -= 1
+
+
+def _prefix(root: Path, head: int = _ADD, suffix: int = _SHIFT) -> _Capture:
+  # Redirect to two instructions instead of the delayed load. They issue
+  # with the vset retirement; both remain live through edge 13.
+  c = _h_capture(root)
+  _clear_operand_wait(c, 10)
+  vector = int(head != _ADDI)
+  c.wait[10]["ctx"][0].update(release=1, bypass=vector, rvv=vector, inst=head)
+  c.retire.pop()
+  for i, word in enumerate((head, suffix)):
+    seq, pc = 3 + i, 80 + 4 * i
+    c.issue[10]["lanes"][i].update(valid=1, ready=1, inst=word, op_seq=seq, pc=pc)
+    words = [0, 0, seq, 0, pc, word, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    c.retire.append({"tile": 0, "lane": i, "edge_ordinal": 13, "words": words})
+  c.sparse[-1]["retire_lanes"] = 2
+  for edge in range(11, c.last + 1):
+    c.wait[edge]["ctx"][0].update(valid=0, rvv=0, seq=5, flags=int(edge <= 13))
+    c.issue[edge]["lanes"][0].update(valid=0, ready=0)
+    sample = c.issue[edge]["counters"]["ctx"][0]
+    sample.update(next_op_seq=5, rob_space=14 if edge <= 13 else 16)
+    if edge == 14:
+      sample["n_retired"] = 2
+  return c
+
+
+def test_h_counts_only_consumed_heads_not_suffixes(tmp_path: Path) -> None:
+  c = _prefix(tmp_path)
+  c.save()
+  w = c.grade("H")["measured"]["0"]
+  assert (w["release_edges"], w["bypass_edges"], w["bypass_issue_edges"]) == (1, 1, 1)
+  assert w["bypass_by_form"] == {"vfadd.vv": 1}
+  assert w["bypass_witness"] == {
+    "config_seq": 1,
+    "issue_edge": 10,
+    "ctx_generation": 0,
+    "head_seq": 3,
+    "head_pc": 80,
+  }
+  assert w["accepted_instructions"] == 5
+  assert w["raw_edges_nonadditive"]["pending"] == 4
+
+
+def test_h_permission_need_not_be_granted_or_consumed(tmp_path: Path) -> None:
+  c = _h_capture(tmp_path, warm_dual=True)
+  # Prime has an arithmetic head, but loses to a separate operand wait.
+  c.wait[10]["ctx"][0].update(release=1, bypass=1, rvv=1, inst=_SHIFT)
+  # After reuse, the scalar head gets no bypass. The peer has no grant
+  # even though its own vset also eventually retires.
+  c.wait[27]["ctx"][0]["release"] = 1
+  c.save()
+  result = c.grade("H")
+  prime = result["priming"]["0"]
+  a, b = result["measured"]["0"], result["measured"]["1"]
+  assert (prime["release_edges"], prime["bypass_edges"], prime["bypass_issue_edges"]) == (1, 1, 0)
+  assert prime["bypass_witness"] is None and not prime["bypass_by_form"]
+  assert (a["ctx_generation"], a["release_edges"], a["bypass_edges"]) == (1, 1, 0)
+  assert (b["ctx_generation"], b["release_edges"]) == (0, 0)
+  c.wait[27]["ctx"][1]["release"] = 1
+  c.save()
+  with pytest.raises(CaptureError, match="FAIL: unsafe config release at 27 ctx1"):
+    c.grade("H")
+
+
+def test_h_release_without_a_head(tmp_path: Path) -> None:
+  c = _h_capture(tmp_path)
+  _clear_operand_wait(c, 10)
+  c.wait[10]["ctx"][0].update(valid=0, release=1)
+  c.save()
+  w = c.grade("H")["measured"]["0"]
+  assert (w["release_edges"], w["bypass_edges"], w["bypass_witness"]) == (1, 0, None)
+
+
+def test_h_scalar_head_cannot_hide_unpermitted_vector_suffix(tmp_path: Path) -> None:
+  c = _prefix(tmp_path, head=_ADDI)
+  c.save()
+  w = c.grade("H")["measured"]["0"]
+  assert (w["release_edges"], w["bypass_edges"], w["accepted_instructions"]) == (1, 0, 5)
+  c.wait[10]["ctx"][0]["release"] = 0
+  c.save()
+  with pytest.raises(CaptureError, match="FAIL: unauthorized ordered RVV lane at 10 ctx0:1"):
+    c.grade("H")
+
+
+@pytest.mark.parametrize("word", [_LOAD, _SET, _MSET, _TILE])
+@pytest.mark.parametrize("lane", [0, 1])
+def test_h_ordered_exception_is_per_lane(tmp_path: Path, word: int, lane: int) -> None:
+  c = _prefix(tmp_path, head=word) if lane == 0 else _prefix(tmp_path, suffix=word)
+  c.save()
+  reason = "ordered bypass" if lane == 0 else "unauthorized ordered RVV lane"
+  with pytest.raises(CaptureError, match=f"FAIL: {reason}"):
+    c.grade("H")
+
+
+@pytest.mark.parametrize(
+  ("fault", "reason"),
+  [
+    ("missing_release", "ordered bypass"),
+    ("missing_bypass", "ordered bypass"),
+    ("pending", "scheduler gates"),
+    ("parked", "unsafe config release"),
+    ("early", "unsafe config release"),
+    ("nonretiring", "unique live retiring vset"),
+    ("multiple", "unique live retiring vset"),
+    ("mset", "unique live retiring vset"),
+    ("csr", "unproved H issue form"),
+    ("generation", "generation or next sequence"),
+    ("queue", "prefix exceeds queue space"),
+  ],
+)
+def test_h_permission_requires_independent_live_evidence(tmp_path: Path, fault: str, reason: str) -> None:
+  c = _prefix(tmp_path)
+  h = c.wait[10]["ctx"][0]
+  if fault == "missing_release":
+    h["release"] = 0
+  elif fault == "missing_bypass":
+    h.update(bypass=0, gate=64)
+  elif fault == "pending":
+    h["pending"] = 0
+  elif fault == "parked":
+    # Carry a second real delta in the vset's suffix, retiring on the
+    # release edge. The original sticky-flag and live-count checks agree.
+    c.issue[6]["lanes"][1]["inst"] = _ADD
+    c.retire[2]["words"][5] = _ADD
+    c.retire[2]["words"][9:11] = [1, 1]
+    h["parked"] = 1
+  elif fault == "early":
+    c.wait[6]["ctx"][0]["release"] = 1
+  elif fault == "nonretiring":
+    c.wait[7]["ctx"][0]["release"] = 1
+  elif fault in ("multiple", "mset", "csr"):
+    lane = int(fault != "mset")
+    word = {"multiple": _SET, "mset": _MSET, "csr": _CSR_VSTART}[fault]
+    c.issue[6]["lanes"][lane]["inst"] = word
+    c.retire[1 + lane]["words"][5] = word
+    if not lane:
+      c.wait[6]["ctx"][0]["inst"] = word
+  elif fault == "generation":
+    h["gen"] = 1
+  else:
+    for peer in c.wait[10]["ctx"]:
+      peer["rvv_space"] = 1
+  c.save()
+  with pytest.raises(CaptureError, match=f"FAIL: .*{reason}"):
+    c.grade("H")
+
+
+def test_h_zero_avl_cannot_release_even_when_retiring(tmp_path: Path) -> None:
+  c = _prefix(tmp_path)
+  empty = _SET & ~(31 << 15)
+  c.wait[6]["ctx"][0]["inst"] = empty
+  c.issue[6]["lanes"][0]["inst"] = empty
+  c.retire[1]["words"][5] = empty
+  c.save()
+  with pytest.raises(CaptureError, match="FAIL: release with zero-AVL vsetivli at 10 ctx0"):
+    c.grade("H")
+
+
+@pytest.mark.parametrize("fault", ["v1", "v2", "label", "alias", "missing", "bool", "range", "trial"])
+def test_wait_trial_requires_exact_stream(tmp_path: Path, fault: str) -> None:
+  c = _Capture(tmp_path) if fault == "v1" else _h_capture(tmp_path)
+  trial = "R" if fault == "v2" else "H"
+  if fault == "label":
+    c.wait[0]["trial"] = "R"
+  elif fault == "alias":
+    c.wait[1]["ctx"][1]["grant"] = 0
+  elif fault == "missing":
+    del c.wait[1]["ctx"][1]["release"]
+  elif fault == "bool":
+    c.wait[1]["ctx"][1]["bypass"] = False
+  elif fault == "range":
+    c.wait[1]["ctx"][1]["release"] = 2
+  elif fault == "trial":
+    trial = "other"
+  c.save()
+  with pytest.raises(CaptureError, match="input_error:" if fault == "trial" else "INCOMPLETE:"):
+    c.grade(trial)
