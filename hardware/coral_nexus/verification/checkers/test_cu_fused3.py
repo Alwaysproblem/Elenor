@@ -159,7 +159,7 @@ def test_early_schedule_rejects_drain_before_the_last_four_stripes() -> None:
   order += ["op7"] + ["op7", "op7", *(["relu"] * 4)] * 7 + ["relu"] * 4
   order += ["op8"] * 16 + ["end2", "wait9"] + ["relu"] * 32 + ["wait10"]
   with pytest.raises(CaptureError, match="interleaved"):
-    check._check_rounds(iter(order))
+    check._check_rounds(iter(order), integer=False)
 
 
 def test_relocated_windows_cover_the_final_parent_but_not_the_following_word() -> None:

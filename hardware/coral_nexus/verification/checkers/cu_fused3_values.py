@@ -28,7 +28,14 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
 )
 from hardware.coral_nexus.verification.checkers.cu_execution_check import _bind, _missing
 from hardware.coral_nexus.verification.checkers.cu_multi_check import _drain_fence, _physical, _window
-from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Phase, _Replay, bind_phase
+from hardware.coral_nexus.verification.checkers.cu_multi_program import (
+  Chain,
+  Parent,
+  Phase,
+  _modes,
+  _Replay,
+  bind_phase,
+)
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
 from hardware.coral_nexus.verification.checkers.cu_pipeline_check import _reference
 from hardware.coral_nexus.verification.checkers.cu_workloads_check import (
@@ -53,9 +60,26 @@ if TYPE_CHECKING:
 
 _C, _Y, _WIDE, _ZERO = 8192, 6144, 10240, 11264
 _BF16, _FP32, _DRAIN = (0xCC8, 8), (0xCD1, 8), (0xCC9, 16)
+_TK2 = (0x1C9, 16)  # Matrix vtype and TN, distinct from ordinary vsetivli + VL.
 _NARROW = "vfncvtbf16.f.f.w"
 _VECTOR = {"vle16.v", "vle32.v", "vse16.v"}
 _CARRIED = (2, 4, 6, 26)
+_HELPERS = {
+  "addi",
+  "add",
+  "slli",
+  "lui",
+  "bne",
+  "msetmtype",
+  "msettn",
+  "vsetivli",
+  "nexus.cu.action.submit",
+  "nexus.cu.chain.select",
+  "nexus.cu.chain.end",
+  "nexus.event.wait",
+  "nexus.phase.signal",
+  "nexus.task.ret",
+}
 _Retired = Iterator[tuple[int, dict[str, int]]]
 _Issues = Iterator[tuple[dict, dict[str, list[dict]]]]
 _BlockMap = dict[tuple[int, int, int], int]
@@ -111,6 +135,11 @@ def _instructions(
       mode = word >> 20, (word >> 15) & 31
     elif form == "msetmtype":
       mode = (0, 0)
+    elif form == "msettn" and mode == (0, 0):
+      # Do not infer a load's mode from its eventual consumer. Ordinary
+      # vsetivli clears mtype even though _Replay retains the last selector mode.
+      if _modes().get((replay.mtype, replay.vtype)) == "BF16-MAC-TK2":
+        mode = replay.vtype, replay.tn
     ops.append(_Op(row, form, edge, mode, _address(word, form, regs)))
     rd = row["raw_debug_idx"]
     if 0 < rd < 32:
@@ -412,7 +441,9 @@ def _live_group(ops: list[_Op], start: int, stop: int, width: int) -> None:
       count = 4
     elif op.form == _NARROW:
       count = 2 if op.mode == _DRAIN else 1
-    elif op.form in ("vle16.v", "vle32.v", "vfmax.vv"):
+    elif op.form == "vle16.v":
+      count = 1 if op.mode == _BF16 else 2
+    elif op.form in ("vle32.v", "vzext.vf2", "vsll.vi", "vfmax.vv"):
       count = 2
     else:
       continue
@@ -437,13 +468,23 @@ def _carried_stripe(ops: list[_Op], reg: int, read: _Op, maximum: _Op, narrow: _
   _live_group(ops, maximum.row["op_seq"], narrow.row["op_seq"], 2)
 
 
-def _early_matrix(phase: Phase, ops: list[_Op]) -> set[int]:
+def _early_matrix(parents: list[Parent], ops: list[_Op]) -> set[int]:
   """Only these bound instructions may interrupt ordinary scalar/VRF postprocessing."""
   matrix = set()
-  for parent in phase.parents:
+  for parent in parents:
     seq = parent.matrix.op_seq
     matrix.add(seq)
     for source in parent.sources:
+      load = ops[source]
+      if (
+        parent.matrix.step != "mac"
+        or source in matrix
+        or load.form != "vle16.v"
+        or load.mode != _TK2
+        or not load.row["instruction"] & (1 << 25)
+        or len(load.data) != 32
+      ):
+        fail(f"invalid or reused TK2 source at seq {source}")
       _live_group(ops, source, seq, 2)
       matrix.add(source)
     if parent.matrix.step == "drain":
@@ -453,6 +494,37 @@ def _early_matrix(phase: Phase, ops: list[_Op]) -> set[int]:
       _live_group(ops, parent.narrow_seq, parent.store_seq, 2)
       matrix.update((parent.narrow_seq, parent.store_seq))
   return matrix
+
+
+def _next_post(ops: list[_Op], cursor: int, matrix: set[int], form: str | None) -> int:
+  # A TK2 operand and an ordinary C read have the same opcode. Resolve
+  # membership by the bound producer *before* looking for the next stripe.
+  while cursor < len(ops):
+    if cursor not in matrix:
+      op = ops[cursor]
+      if op.form == form:
+        if form == "vle16.v" and op.mode != _BF16:
+          fail(f"unclaimed non-C VLE16 at seq {cursor}")
+        break
+      if op.form not in _HELPERS:
+        fail(f"unclaimed interleaved {op.form} at seq {cursor}")
+    cursor += 1
+  return cursor
+
+
+def _combined_pair(ops: list[_Op], macs: list[Parent], start: int, read: int, pair: int) -> None:
+  # All eight sources and both consumers must belong to this interval,
+  # not merely have retired before some later C stripe in the same block.
+  first, second = macs[pair], macs[pair + 1]
+  if (
+    min(first.sources) < start
+    or max(first.sources) >= min(second.sources)
+    or not max(second.sources) < first.matrix.op_seq < second.matrix.op_seq == read - 2
+    or ops[read - 1].form != "vsetivli"
+    or ops[read - 1].rd
+    or ops[read - 1].mode != _BF16
+  ):
+    fail("combined C stripe missing its next-chain TK2 pair or e16 restore")
 
 
 def _after_wait(chain: Chain, wait: dict) -> int:
@@ -484,7 +556,7 @@ def _post(
     fail("wrong three-block Y extent")
   waits = [phase.waits[i] for i in (3, 6, 9)]
   if early:
-    matrix = _early_matrix(phase, ops)
+    matrix = _early_matrix(phase.parents, ops)
     ready = _after_wait(phase.chains[0], waits[0])
     cursor = 0
   else:
@@ -492,21 +564,12 @@ def _post(
     cursor = waits[-1]["op_seq"] + 1
 
   def advance(form: str | None) -> None:
-    # The linked schedule determines where the TK2 bundles, branches and
-    # helpers belong. Never skip an unclaimed memory access or VRF writer.
     nonlocal cursor
-    while cursor < len(ops) and ops[cursor].form != form:
-      op = ops[cursor]
-      if cursor not in matrix and not (
-        op.form.startswith("nexus.")
-        or op.form in ("addi", "add", "slli", "lui", "bne", "msetmtype", "msettn", "vsetivli")
-      ):
-        fail(f"unclaimed interleaved {op.form} at seq {cursor}")
-      cursor += 1
+    cursor = _next_post(ops, cursor, matrix, form)
 
   def take(form: str) -> _Op:
     nonlocal cursor
-    if cursor >= move["op_seq"] or ops[cursor].form != form:
+    if cursor >= move["op_seq"] or ops[cursor].form != form or (early and cursor in matrix):
       schedule = "early" if early else "deferred"
       fail(f"expected {schedule} {form} at seq {cursor}")
     op = ops[cursor]
@@ -528,7 +591,7 @@ def _post(
   filled = 0
   for lane in range(8):
     sw = take("sw")
-    if sw.rs2 or sw.addr != base + _ZERO + lane * 4:
+    if sw.rs2 or sw.addr != base + _ZERO + lane * 4 or (early and integer and sw.rs1 != 5):
       fail("wrong positive-zero scratch source or address")
     filled = max(filled, sw.written)
   take("vsetivli")
@@ -536,12 +599,12 @@ def _post(
   if zero.mode != _FP32 or zero.addr != base + _ZERO or zero.accepted <= filled or zero.data != bytes(32):
     fail("missing or stale positive-zero vector")
   if early:
-    if zero.rd != 30:
+    if zero.rd != 30 or (integer and zero.rs1 != 5):
       fail("early ReLU requires the independent v30:v31 positive-zero group")
     _live_group(ops, zero.row["op_seq"], move["op_seq"], 2)
   else:
     pointers()
-  if integer:
+  if integer and not early:
     take("vsetivli")
   previous_read = zero.closed
   previous_write = 0
@@ -556,6 +619,11 @@ def _post(
         fail("active BF16 W4 bytes or address differ from the drained C stripe")
       take("vsetivli")
       extend, shift = take("vzext.vf2"), take("vsll.vi")
+      if early and (
+        (read.rs1, read.rd, extend.rd, shift.rd) != (15, 2, 4, 6)
+        or any(not (op.row["instruction"] & (1 << 25)) for op in (read, extend, shift))
+      ):
+        fail("wrong combined C pointer, widening registers or mask")
       if zero.rd in (read.rd, extend.rd, shift.rd):
         fail("integer stripe overwrote the positive-zero group")
       _integer(read, extend, shift, lanes)
@@ -593,7 +661,7 @@ def _post(
   # In a quartet the first scratch load writes v2:v3. The single-stripe
   # controls instead load v4:v5, either before or after their TK2 pair.
   quartets = False
-  if early:
+  if early and not integer:
     first = next(op for op in islice(ops, cursor, None) if op.form == "vle32.v")
     quartets = first.rd == _CARRIED[0]
 
@@ -605,12 +673,22 @@ def _post(
     c_base = base + _C + block * 512
     y_base = base + _Y + block * 512
     paired = quartets and block < 2
-    if paired:
+    if paired or (early and integer and block < 2):
       macs = [p for p in phase.chains[block + 1].parents if p.matrix.step == "mac"]
     offset = 0
     while offset < 512:
       if early:
-        advance("lhu")
+        start = max(cursor, waits[block]["op_seq"] + 1)
+        advance("vle16.v" if integer else "lhu")
+        if integer and block < 2 and offset < 7 * 64 and offset % 64 == 0:
+          if block == 1 and offset == 0:
+            # C2's first pair was consumed in the common front. Its second
+            # is the lone TK2 between WAIT 6 and the seven paired rounds.
+            lone = macs[1]
+            if min(lone.sources) < start or ops[lone.matrix.op_seq + 1].form != "vsetivli":
+              fail("missing standalone C2 TK2 after WAIT 6")
+            start = lone.matrix.op_seq + 2
+          _combined_pair(ops, macs, start, cursor, 2 + offset // 32)
         if cursor <= waits[block]["op_seq"]:
           fail("early C read before own chain WAIT")
       grouped = paired and offset < 7 * 64
@@ -638,6 +716,13 @@ def _post(
         narrow, store = take(_NARROW), take("vse16.v")
         if grouped:
           _carried_stripe(ops, _CARRIED[i], read, maximum, narrow, store)
+          _step(take("addi"), 16, y_base + pos)
+        elif early and integer:
+          if (maximum.rd, narrow.rd, store.rs1) != (26, 24, 16) or any(
+            not (op.row["instruction"] & (1 << 25)) for op in (maximum, narrow, store)
+          ):
+            fail("wrong combined ReLU group, Y pointer or mask")
+          _step(take("addi"), 15, c_base + pos)
           _step(take("addi"), 16, y_base + pos)
         if zero.rd == maximum.rd or narrow.rd in (zero.rd, zero.rd + 1):
           fail("ReLU stripe overwrote the positive-zero group")
@@ -727,7 +812,8 @@ def _generation(
   check_success(common, {0: phase}, [admission], facts["actions"], {0: proof}, previous=previous)
   _issue_and_stores(ops, issues, first, stop, start)
   _memory(ops, common, facts, supply)
-  early = item.row.programs == ("cu_fused3_early_n3",)
+  combined = item.row.programs == ("cu_fused3_combined_n3",)
+  early = combined or item.row.programs == ("cu_fused3_early_n3",)
   # _Replay records *all* VLE16s. Only the producers actually consumed by a
   # TK2 parent belong to the operand replay. Check every remaining load below.
   inputs = {seq: phase.loads[seq] for p in phase.parents for seq in p.sources}
@@ -744,7 +830,7 @@ def _generation(
       fail("out-of-order C row store" if beat["write"] else "non-operand read before final WAIT")
   _drain_fence(stores, phase.chains, start=_C, block_bytes=512, row_bytes=32)
   (move,) = (m for m in moves if not m["inbound"])
-  if move["action"] != 10 or (early and integer):
+  if move["action"] != 10 or (early and integer != combined):
     fail("wrong fused output action or early widening implementation")
   if not early and any(
     op.form in ("lhu", "sw", "vfmax.vv", "vzext.vf2", "vsll.vi") and not wait < seq < move["op_seq"]

@@ -23,10 +23,16 @@ from hardware.coral_nexus.verification.checkers.cu_workloads_check import H
 from hardware.coral_nexus.verification.checkers.rvv_service_check import grade_supply
 from hardware.coral_nexus.verification.checkers.rvv_widen_check import check_implementation
 from pipeline_validator.cosim.program_prepare import ProgramRelease, load_program_release
-from pipeline_validator.package.cu_progress import report_digest
+from pipeline_validator.package.cu_progress import _form, report_digest
 from pipeline_validator.package.instruction_coverage import decode_form
 
-ASSEMBLIES = {"S0": "cu_fused3_full_n3", "V0": "cu_fused3_widen_n3", "S1": "cu_fused3_early_n3"}
+# The two coordinates are independent: S/V selects the lift; 0/1 selects the schedule.
+ASSEMBLIES = {
+  "S0": "cu_fused3_full_n3",
+  "V0": "cu_fused3_widen_n3",
+  "S1": "cu_fused3_early_n3",
+  "V1": "cu_fused3_combined_n3",
+}
 # Original T040 read-only control; both slot identities, ELF hashes and slot freeze are bound here.
 _BASELINE = "49d8446e4048ce2ec9c620dcb24846bae7c19593323a392652aafc58b2ddc552"
 _TARGET = "cu_c2_n3"
@@ -78,30 +84,38 @@ def _relu_sites(text: bytes, progress: dict) -> Iterator[int]:
       yield pc
 
 
-def _early_order(text: bytes, progress: dict, relus: Iterator[int]) -> Iterator[str]:
-  """Project the linked path onto matrix parents, ReLUs, chain ENDs and WAITs."""
+def _early_order(text: bytes, progress: dict, relus: Iterator[int], *, integer: bool) -> Iterator[str]:
+  """Project parents, ReLUs, ENDs, WAITs and the combined control's mode changes."""
   sites = {r["pc"]: f"op{r['operation']}" for r in progress["matrix_parents"]}
   for helper in progress["helper_sites"]:
     if helper["csr"] in ("nexus.cu.chain.end", "nexus.event.wait"):
       sites[helper["pc"]] = f"{helper['csr'].rsplit('.', 1)[1]}{helper['operand']}"
   sites.update(dict.fromkeys(relus, "relu"))
+  if integer:
+    for pc in range(_FRONT_BYTES, len(text), 4):
+      if _form(struct.unpack_from("<I", text, pc)[0], multi=True) == "vsetivli":
+        sites[pc] = "set"
   for pc in _pcs(text, progress["loops"]):
     if pc >= _FRONT_BYTES and pc in sites:
       yield sites[pc]
 
 
-def _check_rounds(order: Iterator[str]) -> None:
+def _check_rounds(order: Iterator[str], *, integer: bool) -> None:
   # C1 already consumed two TK2, C2 one. The odd TK2 belongs before the second seven rounds.
-  four = ("relu",) * 4
+  # V1's closed stripe already restores e16,m1. There is no extra VSET at a tail
+  # or between stripes. S1 has several measured scalar configurations to replay.
+  mode = ("set",) if integer else ()
+  four = (*mode, "relu", *mode) * 4
   expected = (
-    ("op4", "op4", *four) * 7
+    mode
+    + ("op4", "op4", *mode, *four) * 7
     + four
-    + ("op5",) * 16
-    + ("end1", "wait6", "op7")
-    + ("op7", "op7", *four) * 7
+    + (*mode, "op5", *mode) * 16
+    + ("end1", "wait6", "op7", *mode)
+    + ("op7", "op7", *mode, *four) * 7
     + four
-    + ("op8",) * 16
-    + ("end2", "wait9")
+    + (*mode, "op8", *mode) * 16
+    + ("end2", "wait9", *mode)
     + four * 8
     + ("wait10",)
   )
@@ -110,8 +124,8 @@ def _check_rounds(order: Iterator[str]) -> None:
 
 
 def _check_program(base: ProgramRelease, item: PreparedRow, folder: Path, cell: str) -> None:
-  integer = cell == "V0"
-  early = cell == "S1"
+  integer = cell[0] == "V"
+  early = cell[1] == "1"
   prefix = _FRONT_BYTES if early else _DEFERRED_BYTES
   for slot, image in item.release.packages.items():
     other = base.packages[slot]
@@ -137,7 +151,8 @@ def _check_program(base: ProgramRelease, item: PreparedRow, folder: Path, cell: 
     relus = _relu_sites(image.text, progress)
     if early:
       policy = _relocated_policy(policy, progress["matrix_parents"])
-      _check_rounds(_early_order(image.text, progress, relus))
+      order = _early_order(image.text, progress, relus, integer=integer)
+      _check_rounds(order, integer=integer)
     elif sum(1 for _ in relus) != 1:
       raise CaptureError("input_error", "expected one deferred ReLU loop")
     if kernel["setup_policy"] != policy:
@@ -258,13 +273,13 @@ def grade(item: PreparedRow, subject: dict, folder: Path) -> dict:
     )
     if facts["bridge"]["injected_hold_edges"]:
       fail("unexpected forced stall in cold control")
-  values, blocks = check_values(item, passive, report, integer=cell == "V0", supply=facts)
+  values, blocks = check_values(item, passive, report, integer=cell[0] == "V", supply=facts)
   overlap = check_overlap(item, passive, report, blocks)
   for wave in (*overlap["priming"], overlap):
-    if cell == "S1":
+    if cell[1] == "1":
       for block, closing in pairwise(wave["blocks"]):
         if block["first_relu"]["issue_edge"] >= closing["wait"]["success_edge"]:
-          fail("S1 did not issue ReLU before the next chain finished")
+          fail(f"{cell} did not issue ReLU before the next chain finished")
     elif wave["first_relu_issue"] <= wave["wait_edges"][-1]:
       fail("deferred ReLU issued before all chains completed")
   return {
