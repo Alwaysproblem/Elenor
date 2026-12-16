@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import struct
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, fail
 from hardware.coral_nexus.verification.checkers.cu_fused3_overlap import check_overlap
-from hardware.coral_nexus.verification.checkers.cu_fused3_values import check_values
+from hardware.coral_nexus.verification.checkers.cu_fused3_values import _ZERO, check_values
 from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import digest, json_object, resolve, sha
 from hardware.coral_nexus.verification.checkers.cu_gate_samples_v2 import _required_files, check_charges
+from hardware.coral_nexus.verification.checkers.cu_multi_program import _pcs
 from hardware.coral_nexus.verification.checkers.cu_regrade import regrade_workload_pair
 from hardware.coral_nexus.verification.checkers.cu_workload_plan import WorkloadRow, workload_rows
 from hardware.coral_nexus.verification.checkers.cu_workload_run import PreparedRow, inventory, prepare_row
@@ -20,11 +24,14 @@ from hardware.coral_nexus.verification.checkers.rvv_service_check import grade_s
 from hardware.coral_nexus.verification.checkers.rvv_widen_check import check_implementation
 from pipeline_validator.cosim.program_prepare import ProgramRelease, load_program_release
 from pipeline_validator.package.cu_progress import report_digest
+from pipeline_validator.package.instruction_coverage import decode_form
 
-ASSEMBLIES = {"S0": "cu_fused3_full_n3", "V0": "cu_fused3_widen_n3"}
+ASSEMBLIES = {"S0": "cu_fused3_full_n3", "V0": "cu_fused3_widen_n3", "S1": "cu_fused3_early_n3"}
 # Original T040 read-only control; both slot identities, ELF hashes and slot freeze are bound here.
 _BASELINE = "49d8446e4048ce2ec9c620dcb24846bae7c19593323a392652aafc58b2ddc552"
 _TARGET = "cu_c2_n3"
+_FRONT_BYTES = 716  # Through the first C2 TK2, including END0 and WAIT 3.
+_DEFERRED_BYTES = 1036  # Through WAIT 9.
 
 
 def binding(cell: str) -> dict:
@@ -41,8 +48,71 @@ def recipe(cell: str, temperature: str) -> WorkloadRow:
   return replace(original, programs=(ASSEMBLIES[cell],))
 
 
+def _relocated_policy(reference: Mapping, parents: list[dict]) -> dict:
+  """Relocate only the minimal authorized PC windows, not chain, mode or group."""
+  sites: list[list[int]] = [[] for _ in reference["operations"]]
+  for parent in parents:
+    sites[parent["operation"]].append(parent["pc"])
+  linked = []
+  for op, pcs in zip(reference["operations"], sites, strict=True):
+    if not pcs:
+      raise CaptureError("input_error", "missing original operation after rescheduling")
+    linked.append({**op, "pc_begin": min(pcs), "pc_end": max(pcs) + 4})
+  return {**reference, "operations": tuple(linked)}
+
+
+def _relu_sites(text: bytes, progress: dict) -> Iterator[int]:
+  # The general scalar provenance seal permits max(C,C); this experiment needs max(C,+0).
+  zero_loads = [
+    span for span in progress["memory_spans"] if span["op"] == "vle32.v" and span["min"] == _ZERO
+  ]
+  if len(zero_loads) != 1 or zero_loads[0]["count"] != 1 or zero_loads[0]["end"] != _ZERO + 32:
+    raise CaptureError("input_error", "expected a single full FP32 zero load")
+  zero_pc = zero_loads[0]["pc"]
+  zero = (struct.unpack_from("<I", text, zero_pc)[0] >> 7) & 31
+  for pc in range(_FRONT_BYTES, len(text), 4):
+    word = struct.unpack_from("<I", text, pc)[0]
+    if decode_form(word) == "vfmax.vv":
+      if pc <= zero_pc or (word >> 15) & 31 != zero or (word >> 20) & 31 == zero:
+        raise CaptureError("input_error", "ReLU must compare the widened C with the separate zero group")
+      yield pc
+
+
+def _early_order(text: bytes, progress: dict, relus: Iterator[int]) -> Iterator[str]:
+  """Project the linked path onto matrix parents, ReLUs, chain ENDs and WAITs."""
+  sites = {r["pc"]: f"op{r['operation']}" for r in progress["matrix_parents"]}
+  for helper in progress["helper_sites"]:
+    if helper["csr"] in ("nexus.cu.chain.end", "nexus.event.wait"):
+      sites[helper["pc"]] = f"{helper['csr'].rsplit('.', 1)[1]}{helper['operand']}"
+  sites.update(dict.fromkeys(relus, "relu"))
+  for pc in _pcs(text, progress["loops"]):
+    if pc >= _FRONT_BYTES and pc in sites:
+      yield sites[pc]
+
+
+def _check_rounds(order: Iterator[str]) -> None:
+  # C1 already consumed two TK2, C2 one. The odd TK2 belongs before the second seven rounds.
+  four = ("relu",) * 4
+  expected = (
+    ("op4", "op4", *four) * 7
+    + four
+    + ("op5",) * 16
+    + ("end1", "wait6", "op7")
+    + ("op7", "op7", *four) * 7
+    + four
+    + ("op8",) * 16
+    + ("end2", "wait9")
+    + four * 8
+    + ("wait10",)
+  )
+  if any(next(order, None) != step for step in expected) or next(order, None) is not None:
+    raise CaptureError("input_error", "not the seven-round interleaved three-block schedule")
+
+
 def _check_program(base: ProgramRelease, item: PreparedRow, folder: Path, cell: str) -> None:
   integer = cell == "V0"
+  early = cell == "S1"
+  prefix = _FRONT_BYTES if early else _DEFERRED_BYTES
   for slot, image in item.release.packages.items():
     other = base.packages[slot]
     (kernel,) = image.view["binding_manifest"]["kernels"]
@@ -57,23 +127,34 @@ def _check_program(base: ProgramRelease, item: PreparedRow, folder: Path, cell: 
         "frame_envelope",
         "ins",
         "outs",
-        "setup_policy",
       )
     ):
       raise CaptureError("input_error", f"{cell}/{slot}: control, Frame, quota or policy changed")
-    # Both deferred programs execute the same machine words through WAIT 9 (inclusive).
     progress = json_object(folder / slot / "cu_progress.json")
     if report_digest(progress) != kernel["cu_progress"]["sha256"]:
       raise CaptureError("input_error", f"{slot}: progress evidence differs from sealed program")
-    if image.text[:1036] != other.text[:1036] or image.text != item.images["A"].text:
-      raise CaptureError(
-        "input_error", f"{cell}/{slot}: changed deferred prefix or asymmetric slot program"
-      )
+    policy = ref["setup_policy"]
+    relus = _relu_sites(image.text, progress)
+    if early:
+      policy = _relocated_policy(policy, progress["matrix_parents"])
+      _check_rounds(_early_order(image.text, progress, relus))
+    elif sum(1 for _ in relus) != 1:
+      raise CaptureError("input_error", "expected one deferred ReLU loop")
+    if kernel["setup_policy"] != policy:
+      raise CaptureError("input_error", f"{cell}/{slot}: wrong operations, policy or PC range")
+    if image.text[:prefix] != other.text[:prefix] or image.text != item.images["A"].text:
+      raise CaptureError("input_error", f"{cell}/{slot}: changed common prefix or asymmetric slot program")
     check_implementation(image.text, integer)
     counts = progress["effective_forms"]
     for op, n in {
       "vfmax.vv": 96,
       "vfncvtbf16.f.f.w": 144,
+      "vtfmm.alt.tvv": 48,
+      "vtmv.v.t": 48,
+      "vse16.v": 144,
+      "vle16.v": 288 if integer else 192,
+      "vle32.v": 1 if integer else 97,
+      "sw": 8 if integer else 776,
       "lhu": 0 if integer else 768,
       "vzext.vf2": 96 if integer else 0,
       "vsll.vi": 96 if integer else 0,
@@ -179,8 +260,13 @@ def grade(item: PreparedRow, subject: dict, folder: Path) -> dict:
       fail("unexpected forced stall in cold control")
   values, blocks = check_values(item, passive, report, integer=cell == "V0", supply=facts)
   overlap = check_overlap(item, passive, report, blocks)
-  if any(w["first_relu_issue"] <= w["wait_edges"][-1] for w in (*overlap["priming"], overlap)):
-    fail("deferred ReLU issued before all chains completed")
+  for wave in (*overlap["priming"], overlap):
+    if cell == "S1":
+      for block, closing in pairwise(wave["blocks"]):
+        if block["first_relu"]["issue_edge"] >= closing["wait"]["success_edge"]:
+          fail("S1 did not issue ReLU before the next chain finished")
+    elif wave["first_relu_issue"] <= wave["wait_edges"][-1]:
+      fail("deferred ReLU issued before all chains completed")
   return {
     "schema": "cn_cu_fused3_report/v1",
     "cell": cell,

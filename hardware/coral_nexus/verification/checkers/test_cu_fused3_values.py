@@ -1,4 +1,4 @@
-"""Directed witnesses for deferred fused3 arithmetic, active bytes and owner lifetimes."""
+"""Directed witnesses for fused3 arithmetic, active bytes and owner lifetimes."""
 
 from __future__ import annotations
 
@@ -9,16 +9,26 @@ import pytest
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
 from hardware.coral_nexus.verification.checkers.cu_fused3_values import (
   _BF16,
+  _DRAIN,
   _FP32,
+  _after_wait,
+  _before_drain,
+  _carried_stripe,
   _integer,
   _issue_and_stores,
+  _live_group,
   _load_bytes,
   _Op,
   _relu,
   _scalar_lane,
+  _scratch,
+  _step,
   _store_bytes,
 )
+from hardware.coral_nexus.verification.checkers.cu_multi_program import Chain, Parent
 from hardware.coral_nexus.verification.checkers.cu_workloads_check import _ensure_oracle_path
+from pipeline_validator.cosim.tile_port import ContextKey, TaskKey
+from pipeline_validator.package.cu_operation import ChainBinding, MatrixParent, PhaseGrant
 
 
 def _op(form: str, word: int, sample: int, *, fp32: bool = False, addr: int | None = None) -> _Op:
@@ -93,6 +103,43 @@ def test_scalar_rejects_stale_scratch_and_nonzero_low_bits() -> None:
     _scalar_lane(load, shift, store, 0xBF80, 8192, 10240, 10)
 
 
+def test_grouped_scratch_rejects_wrong_unsampled_lane_and_late_completion() -> None:
+  lanes = (1, 2, 3, 4, 5, 6, 7, 0x8000)
+  read = _op("vle32.v", 0x02006007 | 17 << 15 | 26 << 7, 1 << 16, fp32=True, addr=10240)
+  read.accepted = 19
+  read.data = struct.pack("<8I", *(x << 16 for x in lanes))
+  with pytest.raises(CaptureError, match="stale FP32 scratch"):
+    _scratch(read, lanes, 10240, 19)
+  read.data = read.data[:-4] + bytes(4)
+  with pytest.raises(CaptureError, match="wrong or stale FP32 scratch"):
+    _scratch(read, lanes, 10240, 18)
+
+
+@pytest.mark.parametrize(("reg", "base"), [(15, 8192), (16, 6144)])
+def test_grouped_pointer_cannot_repeat_the_last_stripe(reg: int, base: int) -> None:
+  step = _op("addi", 0x13 | 16 << 20 | reg << 15 | reg << 7, base + 48)
+  with pytest.raises(CaptureError, match="pointer step"):
+    _step(step, reg, base + 48)
+
+
+@pytest.mark.parametrize("before_max", [True, False])
+def test_grouped_input_and_result_live_through_their_last_use(before_max: bool) -> None:
+  read = _op("vle32.v", 0x02006007 | 17 << 15 | 26 << 7, 0, fp32=True)
+  maximum = _op("vfmax.vv", 0x1A001057 | 26 << 20 | 30 << 15 | 26 << 7, 0, fp32=True)
+  narrow = _op("vfncvtbf16.f.f.w", 0x4A0E9057 | 26 << 20 | 24 << 7, 0)
+  store = _op("vse16.v", 0x02005027 | 16 << 15 | 24 << 7, 0)
+  if before_max:
+    overwrite = _op("vle16.v", 0x02005007 | 26 << 7, 0)
+    ops = [read, overwrite, maximum, narrow, store]
+  else:
+    overwrite = _op("vfncvtbf16.f.f.w", 0x4A0E9057 | 6 << 20 | 27 << 7, 0)
+    ops = [read, maximum, overwrite, narrow, store]
+  for seq, op in enumerate(ops):
+    op.row["op_seq"] = seq
+  with pytest.raises(CaptureError, match="overwritten live vector group"):
+    _carried_stripe(ops, 26, read, maximum, narrow, store)
+
+
 def test_store_from_prime_cannot_complete_same_measured_seq() -> None:
   store = _op("sw", 0x2023 | 29 << 20, 0, addr=10240)
   lane = {"op_seq": 0, "valid": 1, "ready": 1, "pc": 512, "inst": store.row["instruction"]}
@@ -101,3 +148,39 @@ def test_store_from_prime_cannot_complete_same_measured_seq() -> None:
   sparse = {"store_completion_source": prior, "store_completion_delivered": prior}
   with pytest.raises(CaptureError, match="input_error: foreign C041 store owner"):
     _issue_and_stores([store], iter([(acceptance, {}), ({"edge": 12, "lanes": []}, sparse)]), 11, 12, 10)
+
+
+def test_interleaved_group_cannot_lose_only_its_high_register() -> None:
+  zero = _op("vle32.v", 0x02006007 | 30 << 7, 0, fp32=True)
+  narrow = _op("vfncvtbf16.f.f.w", 0x4A0E9057 | 4 << 20 | 31 << 7, 0)
+  with pytest.raises(CaptureError, match="overwritten live vector group"):
+    _live_group([zero, narrow], 0, 2, 2)
+
+  row = _op("vtmv.v.t", 0x43F06057 | 5 << 15 | 4 << 7, 0)
+  narrow = _op("vfncvtbf16.f.f.w", 0x4A0E9057 | 8 << 20 | 6 << 7, 0)
+  narrow.mode = _DRAIN
+  with pytest.raises(CaptureError, match="overwritten live vector group"):
+    _live_group([row, narrow], 0, 2, 4)
+
+
+def test_early_stripes_wait_for_own_wakeup_and_close_before_next_drain() -> None:
+  grant = PhaseGrant(TaskKey(1, 1, 0, 0), ContextKey(0, 0, 1), 9, 5, (0,))
+  chain = Chain(ChainBinding(grant, 0, 1, 0, 0, 0), {"move_key": 3}, end_seq=10)
+  wait = {"action": chain.entry, "op_seq": 11, "retired": 20, "success": 37}
+  assert _after_wait(chain, wait) == 37
+  with pytest.raises(CaptureError, match="matching chain END and WAIT"):
+    _after_wait(chain, {**wait, "action": {"move_key": 6}})
+
+  following = Chain(ChainBinding(grant, 1, 1, 0, 1, 0), {"move_key": 6})
+  drain = MatrixParent(following.binding, 100, 32, "drain", "FP32-MAC", 0, 0)
+  following.parents.append(Parent(drain, 5, 1, 16, 32, 180))
+  following.drain_edges = {150: 0, 151: 1}
+  store = _op("vse16.v", 0x02005027 | 24 << 7, 0)
+  store.row["op_seq"] = 90
+  store.closed = 150
+  with pytest.raises(CaptureError, match="before the next chain drain"):
+    _before_drain(store, following)
+  store.closed = 149
+  store.row["op_seq"] = 101
+  with pytest.raises(CaptureError, match="before the next chain drain"):
+    _before_drain(store, following)

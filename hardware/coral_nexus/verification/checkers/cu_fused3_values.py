@@ -1,4 +1,4 @@
-"""T043-B: replay the deferred three-chain C -> ReLU -> Y data path after pair regrade.
+"""Replay the deferred or interleaved three-chain C -> ReLU -> Y data path after pair regrade.
 
 W4 supplies the active read bytes, not the contents of a store. Join stores to
 C041 byte enables, then check C by readback and Y by the actual delivered image.
@@ -55,6 +55,7 @@ _C, _Y, _WIDE, _ZERO = 8192, 6144, 10240, 11264
 _BF16, _FP32, _DRAIN = (0xCC8, 8), (0xCD1, 8), (0xCC9, 16)
 _NARROW = "vfncvtbf16.f.f.w"
 _VECTOR = {"vle16.v", "vle32.v", "vse16.v"}
+_CARRIED = (2, 4, 6, 26)
 _Retired = Iterator[tuple[int, dict[str, int]]]
 _Issues = Iterator[tuple[dict, dict[str, list[dict]]]]
 _BlockMap = dict[tuple[int, int, int], int]
@@ -340,6 +341,27 @@ def _scalar_lane(
     fail("scratch reuse before prior W4 response")
 
 
+def _scratch(read: _Op, lanes: tuple[int, ...], addr: int, filled: int) -> None:
+  if (
+    read.addr != addr
+    or read.mode != _FP32
+    or read.accepted <= filled
+    or read.data != struct.pack("<8I", *(v << 16 for v in lanes))
+  ):
+    fail("wrong or stale FP32 scratch readback")
+
+
+def _step(op: _Op, reg: int, addr: int) -> None:
+  if (
+    op.rd != reg
+    or op.rs1 != reg
+    or op.row["instruction"] >> 20 != 16
+    or op.row["raw_debug_idx"] != reg
+    or op.row["scalar_data_low32"] != addr + 16
+  ):
+    fail("wrong grouped C or Y pointer step")
+
+
 def _integer(load: _Op, extend: _Op, shift: _Op, lanes: tuple[int, ...]) -> None:
   if (
     load.mode != _BF16
@@ -379,23 +401,119 @@ def _relu(
   return result.arithmetic_flags, result.narrow_flags
 
 
+def _live_group(ops: list[_Op], start: int, stop: int, width: int) -> None:
+  """A matching base register is insufficient: a later write may alias just one member."""
+  rd = ops[start].rd
+  if rd % width or start >= stop:
+    fail(f"misaligned or stale vector producer at seq {start}")
+  for seq in range(start + 1, stop):
+    op = ops[seq]
+    if op.form == "vtmv.v.t":
+      count = 4
+    elif op.form == _NARROW:
+      count = 2 if op.mode == _DRAIN else 1
+    elif op.form in ("vle16.v", "vle32.v", "vfmax.vv"):
+      count = 2
+    else:
+      continue
+    if op.rd < rd + width and rd < op.rd + count:
+      fail(f"overwritten live vector group from seq {start} at seq {seq}")
+
+
+def _carried_stripe(ops: list[_Op], reg: int, read: _Op, maximum: _Op, narrow: _Op, store: _Op) -> None:
+  # _relu checks both max operands and both downstream data dependencies.
+  # In a quartet the max replaces its own input, then stays live across
+  # the remaining maxima and the preceding stripes' conversions to v24.
+  if (
+    read.rs1 != 17
+    or read.rd != reg
+    or maximum.rd != reg
+    or narrow.rd != 24
+    or store.rs1 != 16
+    or any(not (op.row["instruction"] & (1 << 25)) for op in (read, maximum, narrow, store))
+  ):
+    fail("wrong grouped scratch, in-place ReLU or v24 output register or mask")
+  _live_group(ops, read.row["op_seq"], maximum.row["op_seq"], 2)
+  _live_group(ops, maximum.row["op_seq"], narrow.row["op_seq"], 2)
+
+
+def _early_matrix(phase: Phase, ops: list[_Op]) -> set[int]:
+  """Only these bound instructions may interrupt ordinary scalar/VRF postprocessing."""
+  matrix = set()
+  for parent in phase.parents:
+    seq = parent.matrix.op_seq
+    matrix.add(seq)
+    for source in parent.sources:
+      _live_group(ops, source, seq, 2)
+      matrix.add(source)
+    if parent.matrix.step == "drain":
+      if parent.narrow_seq is None or parent.store_seq is None:
+        _missing("missing retired AM row conversion or store")
+      _live_group(ops, seq, parent.narrow_seq, 4)
+      _live_group(ops, parent.narrow_seq, parent.store_seq, 2)
+      matrix.update((parent.narrow_seq, parent.store_seq))
+  return matrix
+
+
+def _after_wait(chain: Chain, wait: dict) -> int:
+  # A parked WAIT can retire before publication. Neither event alone permits C access.
+  if wait["action"] != chain.entry or chain.end_seq is None or chain.end_seq >= wait["op_seq"]:
+    fail("early stripe has no matching chain END and WAIT")
+  return max(wait["retired"], wait["success"])
+
+
+def _before_drain(store: _Op, following: Chain) -> None:
+  first = next(p.matrix.op_seq for p in following.parents if p.matrix.step == "drain")
+  if store.row["op_seq"] >= first or store.closed >= min(following.drain_edges):
+    fail("early stripes did not finish before the next chain drain")
+
+
 def _post(
-  phase: Phase, ops: list[_Op], base: int, move: dict, output: bytes, integer: bool, owners: _BlockMap
+  phase: Phase,
+  ops: list[_Op],
+  base: int,
+  move: dict,
+  output: bytes,
+  integer: bool,
+  owners: _BlockMap,
+  *,
+  early: bool,
 ) -> list[dict]:
   case = fused3_full_case()
   if len(output) != 1536 or move["frame_offset"] != _Y or move["length"] != len(output):
     fail("wrong three-block Y extent")
   waits = [phase.waits[i] for i in (3, 6, 9)]
-  ready = max(max(w["success"], w["retired"]) for w in waits)
-  cursor = waits[-1]["op_seq"] + 1
+  if early:
+    matrix = _early_matrix(phase, ops)
+    ready = _after_wait(phase.chains[0], waits[0])
+    cursor = 0
+  else:
+    ready = max(max(w["success"], w["retired"]) for w in waits)
+    cursor = waits[-1]["op_seq"] + 1
+
+  def advance(form: str | None) -> None:
+    # The linked schedule determines where the TK2 bundles, branches and
+    # helpers belong. Never skip an unclaimed memory access or VRF writer.
+    nonlocal cursor
+    while cursor < len(ops) and ops[cursor].form != form:
+      op = ops[cursor]
+      if cursor not in matrix and not (
+        op.form.startswith("nexus.")
+        or op.form in ("addi", "add", "slli", "lui", "bne", "msetmtype", "msettn", "vsetivli")
+      ):
+        fail(f"unclaimed interleaved {op.form} at seq {cursor}")
+      cursor += 1
 
   def take(form: str) -> _Op:
     nonlocal cursor
     if cursor >= move["op_seq"] or ops[cursor].form != form:
-      fail(f"expected deferred {form} at seq {cursor}")
+      schedule = "early" if early else "deferred"
+      fail(f"expected {schedule} {form} at seq {cursor}")
     op = ops[cursor]
     cursor += 1
     if op.issue <= ready:
+      if early:
+        fail("early postprocessing before own chain WAIT")
       fail("deferred postprocessing before all chain WAITs")
     return op
 
@@ -403,7 +521,10 @@ def _post(
     while ops[cursor].form in ("addi", "add", "slli", "lui"):
       take(ops[cursor].form)
 
-  pointers()
+  if early:
+    advance("sw")
+  else:
+    pointers()
   filled = 0
   for lane in range(8):
     sw = take("sw")
@@ -414,70 +535,138 @@ def _post(
   zero = take("vle32.v")
   if zero.mode != _FP32 or zero.addr != base + _ZERO or zero.accepted <= filled or zero.data != bytes(32):
     fail("missing or stale positive-zero vector")
-  pointers()
+  if early:
+    if zero.rd != 30:
+      fail("early ReLU requires the independent v30:v31 positive-zero group")
+    _live_group(ops, zero.row["op_seq"], move["op_seq"], 2)
+  else:
+    pointers()
   if integer:
     take("vsetivli")
   previous_read = zero.closed
   previous_write = 0
   blocks = []
+
+  def prepare(c: bytes, offset: int, addr: int, grouped: bool) -> tuple[tuple[int, ...], _Op, int]:
+    nonlocal previous_read
+    lanes = struct.unpack_from("<8H", c, offset)
+    if integer:
+      read = take("vle16.v")
+      if read.addr != addr or read.data != c[offset : offset + 16]:
+        fail("active BF16 W4 bytes or address differ from the drained C stripe")
+      take("vsetivli")
+      extend, shift = take("vzext.vf2"), take("vsll.vi")
+      if zero.rd in (read.rd, extend.rd, shift.rd):
+        fail("integer stripe overwrote the positive-zero group")
+      _integer(read, extend, shift, lanes)
+      source = shift.rd
+    else:
+      filled = 0
+      for lane, value in enumerate(lanes):
+        load, shift, sw = take("lhu"), take("slli"), take("sw")
+        if grouped and (load.rs1, load.rd, shift.rd, sw.rs1) != (15, 29, 29, 17):
+          fail("wrong grouped scalar C, t4 or scratch register")
+        _scalar_lane(load, shift, sw, value, addr + 2 * lane, base + _WIDE + 4 * lane, previous_read)
+        filled = max(filled, sw.written)
+      if early and not grouped:
+        advance("vsetivli")
+      take("vsetivli")
+      read = take("vle32.v")
+      _scratch(read, lanes, base + _WIDE, filled)
+      if grouped:
+        _step(take("addi"), 15, addr)
+      elif early:
+        if read.rd != 4:
+          fail("wrong single-stripe early scratch register")
+        if ops[cursor].form != "vfmax.vv":
+          # The single carried stripe crosses a TK2 pair before its max.
+          advance("vsetivli")
+          take("vsetivli")
+          _live_group(ops, read.row["op_seq"], cursor, 2)
+      source = read.rd
+    if read.accepted <= previous_read:
+      fail("premature or out-of-order ReLU read")
+    # Scratch is reused after this response, not after the eventual Y store.
+    previous_read = read.closed
+    return lanes, read, source
+
+  # In a quartet the first scratch load writes v2:v3. The single-stripe
+  # controls instead load v4:v5, either before or after their TK2 pair.
+  quartets = False
+  if early:
+    first = next(op for op in islice(ops, cursor, None) if op.form == "vle32.v")
+    quartets = first.rd == _CARRIED[0]
+
   for block in range(3):
+    if early and block:
+      ready = _after_wait(phase.chains[block], waits[block])
     c, facts = _drain(phase.chains[block], ops, block, base)
     y = output[block * 512 : (block + 1) * 512]
-    for offset in range(0, 512, 16):
-      addr = base + _C + block * 512 + offset
-      lanes = struct.unpack_from("<8H", c, offset)
-      if integer:
-        read = take("vle16.v")
-        if read.addr != addr or read.data != c[offset : offset + 16]:
-          fail("active BF16 W4 bytes or address differ from the drained C stripe")
+    c_base = base + _C + block * 512
+    y_base = base + _Y + block * 512
+    paired = quartets and block < 2
+    if paired:
+      macs = [p for p in phase.chains[block + 1].parents if p.matrix.step == "mac"]
+    offset = 0
+    while offset < 512:
+      if early:
+        advance("lhu")
+        if cursor <= waits[block]["op_seq"]:
+          fail("early C read before own chain WAIT")
+      grouped = paired and offset < 7 * 64
+      offsets = range(offset, offset + (64 if grouped else 16), 16)
+      inputs = [prepare(c, pos, c_base + pos, grouped) for pos in offsets]
+      if grouped:
+        # K slices 0 and 1 were consumed before this block's seven rounds.
+        # Bind both intervening parents and all eight operand producers to
+        # this interval of the *following* chain, not a timing window.
+        start = cursor
+        advance("vsetivli")
+        pair = 2 + offset // 32
+        for index in (pair, pair + 1):
+          parent = macs[index]
+          if not start <= parent.matrix.op_seq < cursor or any(s < start for s in parent.sources):
+            fail("grouped FP32 inputs did not cross the next TK2 pair")
         take("vsetivli")
-        extend, shift = take("vzext.vf2"), take("vsll.vi")
-        if zero.rd in (read.rd, extend.rd, shift.rd):
-          fail("integer stripe overwrote the positive-zero group")
-        _integer(read, extend, shift, lanes)
-        source = shift.rd
-      else:
-        filled = 0
-        for lane, value in enumerate(lanes):
-          load, shift, sw = take("lhu"), take("slli"), take("sw")
-          _scalar_lane(load, shift, sw, value, addr + 2 * lane, base + _WIDE + 4 * lane, previous_read)
-          filled = max(filled, sw.written)
-        take("vsetivli")
-        read = take("vle32.v")
-        if (
-          read.addr != base + _WIDE
-          or read.mode != _FP32
-          or read.accepted <= filled
-          or read.data != struct.pack("<8I", *(v << 16 for v in lanes))
-        ):
-          fail("wrong or stale FP32 scratch readback")
-        source = read.rd
-      maximum = take("vfmax.vv")
+      maxima = [take("vfmax.vv") for _ in offsets]
       take("vsetivli")
-      narrow, store = take(_NARROW), take("vse16.v")
-      if zero.rd == maximum.rd or narrow.rd in (zero.rd, zero.rd + 1):
-        fail("ReLU stripe overwrote the positive-zero group")
-      if (
-        read.accepted <= previous_read
-        or store.addr != base + _Y + block * 512 + offset
-        or not max(read.closed, previous_write) < store.accepted < store.closed < move["accepted"]
-      ):
-        fail("premature, out-of-order or misaddressed ReLU access")
-      arithmetic, converted = _relu(lanes, zero.rd, source, maximum, narrow, store, y[offset : offset + 16])
-      r = maximum.row
-      owners[r["ctx_slot"], r["ctx_generation"], r["op_seq"]] = block
-      facts["arithmetic_flags"] |= arithmetic
-      facts["narrow_flags"] |= converted
-      facts["stripes"] += 1
-      previous_read, previous_write = read.closed, store.closed
-      pointers()
-      take("bne")
+      for i, pos in enumerate(offsets):
+        lanes, read, source = inputs[i]
+        maximum = maxima[i]
+        if early and (source % 2 or maximum.rd % 2):
+          fail("misaligned early FP32 scratch or ReLU group")
+        narrow, store = take(_NARROW), take("vse16.v")
+        if grouped:
+          _carried_stripe(ops, _CARRIED[i], read, maximum, narrow, store)
+          _step(take("addi"), 16, y_base + pos)
+        if zero.rd == maximum.rd or narrow.rd in (zero.rd, zero.rd + 1):
+          fail("ReLU stripe overwrote the positive-zero group")
+        if (
+          store.addr != y_base + pos
+          or not max(previous_read, previous_write) < store.accepted < store.closed < move["accepted"]
+        ):
+          fail("premature, out-of-order or misaddressed ReLU access")
+        arithmetic, converted = _relu(lanes, zero.rd, source, maximum, narrow, store, y[pos : pos + 16])
+        r = maximum.row
+        owners[r["ctx_slot"], r["ctx_generation"], r["op_seq"]] = block
+        facts["arithmetic_flags"] |= arithmetic
+        facts["narrow_flags"] |= converted
+        facts["stripes"] += 1
+        previous_write = store.closed
+      offset = offsets.stop
+      if not early:
+        pointers()
+        take("bne")
+    if early and block < 2:
+      _before_drain(store, phase.chains[block + 1])
     facts["y_sha256"] = hashlib.sha256(y).hexdigest()
     facts["rvv_flags"] = facts["drain_flags"] | facts["arithmetic_flags"] | facts["narrow_flags"]
     if y != case.per_block_y[block] or facts["rvv_flags"] != case.per_block_rvv_flags[block]:
       fail("fused block Y or RVV flags differ from independent reference")
     blocks.append(facts)
-  if cursor != move["op_seq"]:
+  if early:
+    advance(None)
+  elif cursor != move["op_seq"]:
     fail("extra work between deferred stripes and MOVE Y")
   return blocks
 
@@ -538,39 +727,45 @@ def _generation(
   check_success(common, {0: phase}, [admission], facts["actions"], {0: proof}, previous=previous)
   _issue_and_stores(ops, issues, first, stop, start)
   _memory(ops, common, facts, supply)
+  early = item.row.programs == ("cu_fused3_early_n3",)
   # _Replay records *all* VLE16s. Only the producers actually consumed by a
   # TK2 parent belong to the operand replay. Check every remaining load below.
   inputs = {seq: phase.loads[seq] for p in phase.parents for seq in p.sources}
+  wait = phase.waits[9]["op_seq"]
+  drains = {p.store_seq for p in phase.parents if p.matrix.step == "drain"}
+  stores: list[dict] = []
+  for beat in facts["vectors"]:
+    seq = beat["op_seq"]
+    if seq in drains:
+      if not beat["write"] or beat["address"] != base + _C + 32 * len(stores):
+        fail("out-of-order C row store")
+      stores.append({**beat, "offset": beat["address"] - base})
+    elif not early and seq <= wait and seq not in inputs:
+      fail("out-of-order C row store" if beat["write"] else "non-operand read before final WAIT")
+  _drain_fence(stores, phase.chains, start=_C, block_bytes=512, row_bytes=32)
+  (move,) = (m for m in moves if not m["inbound"])
+  if move["action"] != 10 or (early and integer):
+    fail("wrong fused output action or early widening implementation")
+  if not early and any(
+    op.form in ("lhu", "sw", "vfmax.vv", "vzext.vf2", "vsll.vi") and not wait < seq < move["op_seq"]
+    for seq, op in enumerate(ops)
+  ):
+    fail("postprocessing outside deferred WAIT9 -> MOVE Y interval")
+  result = _post(phase, ops, base, move, output, integer, owners, early=early)
+  # _sources assumes that all pre-release reads are TK2 loads. Only after
+  # accounting for every other transaction, project the real matrix reads.
+  operands = [v for v in facts["vectors"] if v["write"] or v["op_seq"] in inputs]
   check_operands(
     rows=rows,
     common=common,
     phase=replace(phase, loads=inputs),
     case=case,
     moves=moves,
-    facts=facts,
+    facts={**facts, "vectors": operands},
     kernel=kernel,
     groups=(0, 1, 0),
     single_half=False,
   )
-  wait = phase.waits[9]["op_seq"]
-  stores: list[dict] = []
-  for beat in facts["vectors"]:
-    seq = beat["op_seq"]
-    if seq <= wait:
-      if beat["write"]:
-        if beat["address"] != base + _C + 32 * len(stores):
-          fail("out-of-order C row store")
-        stores.append({**beat, "offset": beat["address"] - base})
-      elif seq not in inputs:
-        fail("non-operand read before final WAIT")
-  _drain_fence(stores, phase.chains, start=_C, block_bytes=512, row_bytes=32)
-  (move,) = (m for m in moves if not m["inbound"])
-  if move["action"] != 10 or any(
-    op.form in ("lhu", "sw", "vfmax.vv", "vzext.vf2", "vsll.vi") and not wait < seq < move["op_seq"]
-    for seq, op in enumerate(ops)
-  ):
-    fail("postprocessing outside deferred WAIT9 -> MOVE Y interval")
-  result = _post(phase, ops, base, move, output, integer, owners)
   tail = {s["ctx_slot"]: s for s in common[-1]["closure"] if s["stage"] == "state" and not s["ctx_slot"]}
   return result, tail
 

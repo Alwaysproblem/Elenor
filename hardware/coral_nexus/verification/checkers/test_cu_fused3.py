@@ -151,5 +151,42 @@ def test_priming_precedes_the_same_unchanged_measured_work() -> None:
     assert actual.slot == prime.slot and actual.ctx == prime.ctx == 0
 
 
+def test_early_schedule_rejects_drain_before_the_last_four_stripes() -> None:
+  import pytest
+
+  # All work and WAIT counts are intact, but the first block's tail slipped past C1's END.
+  order = ["op4", "op4", *(["relu"] * 4)] * 7 + ["op5"] * 16 + ["end1", "wait6"] + ["relu"] * 4
+  order += ["op7"] + ["op7", "op7", *(["relu"] * 4)] * 7 + ["relu"] * 4
+  order += ["op8"] * 16 + ["end2", "wait9"] + ["relu"] * 32 + ["wait10"]
+  with pytest.raises(CaptureError, match="interleaved"):
+    check._check_rounds(iter(order))
+
+
+def test_relocated_windows_cover_the_final_parent_but_not_the_following_word() -> None:
+  import pytest
+
+  policy = {"operations": ({"chain": 1, "operand_group": 1}, {"chain": 2, "operand_group": 0})}
+  sites = [{"operation": 0, "pc": 960}, {"operation": 1, "pc": 716}, {"operation": 0, "pc": 740}]
+  first, second = check._relocated_policy(policy, sites)["operations"]
+  assert (first["pc_begin"], first["pc_end"], first["operand_group"]) == (740, 964, 1)
+  assert (second["pc_begin"], second["pc_end"], second["chain"]) == (716, 720, 2)
+  with pytest.raises(CaptureError, match="missing original operation"):
+    check._relocated_policy(policy, sites[:1])
+
+
+def test_scalar_max_of_same_input_is_not_relu() -> None:
+  import struct
+
+  import pytest
+
+  off = check._FRONT_BYTES
+  spans = [{"pc": off, "op": "vle32.v", "min": 11264, "end": 11296, "count": 1}]
+  zero = 0x02006007 | (30 << 7)
+  maximum = 0x1A001057 | (4 << 20) | (4 << 15) | (4 << 7)
+  text = bytes(off) + struct.pack("<II", zero, maximum)
+  with pytest.raises(CaptureError, match="separate zero"):
+    list(check._relu_sites(text, {"memory_spans": spans}))
+
+
 if __name__ == "__main__":
   sys.exit(main())
