@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -985,7 +985,7 @@
+   logic [CONTEXT_COUNT-1:0] vec_read_publish;
+   always_comb begin : vec_read_publish_gate
+     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+-      vec_read_publish[c] = vec_finish_read
++      vec_read_publish[c] = 1'b0
+                             && ((v_state[c] == V_FIN) && vec_rel[c])
+                             && (v_cursor[c] == 6'(VEC_BYTES))
+                             && !v_write[c]

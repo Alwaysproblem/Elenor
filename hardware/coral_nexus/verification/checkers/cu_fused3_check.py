@@ -270,6 +270,8 @@ def grade(item: PreparedRow, subject: dict, folder: Path) -> dict:
       run=run,
       programs={0: (image.view["image"]["link_layout"]["text_base"], image.text)},
       expected_elements={0: 2304},
+      # The authenticated subject, never the captured stream, selects the supply grammar.
+      trial=subject.get("trial", "R"),
     )
     if facts["bridge"]["injected_hold_edges"]:
       fail("unexpected forced stall in cold control")

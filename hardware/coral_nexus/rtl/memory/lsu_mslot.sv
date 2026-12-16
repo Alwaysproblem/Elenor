@@ -181,6 +181,10 @@ module lsu_mslot
   output logic [63:0] vec_terminal_o [CONTEXT_COUNT],
   output logic [63:0] vec_fault_o [CONTEXT_COUNT],
   output logic [CONTEXT_COUNT-1:0] vec_busy_o,
+`ifdef CN_CU_MULTI
+  // T043-G: verification-only selection, tied low outside the N3 trial.
+  input  logic vec_finish_read_i,
+`endif
 
   // Arena invalidation of the owned bank: one exact byte range per Context
   // (bytes kept, validity cleared; bank partition and holder rules apply).
@@ -968,6 +972,31 @@ module lsu_mslot
     end
   end
 
+  // The accepted cursor already points past the last compound. Only skip
+  // the empty V_ACQ after a real release and complete, live read data.
+  // v_cancel is registered: a matching cancel on this edge must also veto
+  // early success so the original V_ACQ path can publish ISOLATED.
+  logic vec_finish_read;
+`ifdef CN_CU_MULTI
+  assign vec_finish_read = vec_finish_read_i;
+`else
+  assign vec_finish_read = 1'b0;
+`endif
+  logic [CONTEXT_COUNT-1:0] vec_read_publish;
+  always_comb begin : vec_read_publish_gate
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      vec_read_publish[c] = vec_finish_read
+                            && ((v_state[c] == V_FIN) && vec_rel[c])
+                            && (v_cursor[c] == 6'(VEC_BYTES))
+                            && !v_write[c]
+                            && ((v_bmask[c] & v_wmask[c]) == v_wmask[c])
+                            && (c_valid[c] && (v_owner[c].ctx_slot == 32'(c))
+                                && (v_owner[c].ctx_generation == c_gen[c]))
+                            && !v_cancel[c]
+                            && !cxl_eff[c];
+    end
+  end
+
   // ----------------------------------------------------- cache channels
   int cp_idx [CONTEXT_COUNT];
   logic [CONTEXT_COUNT-1:0] cp_acc;
@@ -1633,6 +1662,9 @@ module lsu_mslot
   // A transaction cancelled before its first bank accept has no side effect;
   // once a compound was accepted the store effects finish (the scalar C031
   // contract), reads drain.
+  // T043-G (CN_CU_MULTI, vec_finish_read_i): a fully covered, live,
+  // uncancelled last READ publishes on its finish release edge
+  // (vec_read_publish); every other completion keeps the V_ACQ cycle.
   task automatic vec_publish(input int c, input owner_t owner,
                              input logic [VEC_BYTES-1:0] bmask,
                              input logic [1:0] fstate, input logic [3:0] err,
@@ -1887,7 +1919,15 @@ module lsu_mslot
           end
           if (vec_done[c]) v_state[c] <= V_FIN;
         end else if (v_state[c] == V_FIN) begin
-          if (vec_rel[c]) v_state[c] <= V_ACQ;
+          if (vec_read_publish[c]) begin
+            // Same register, payload and hold as the V_ACQ publish; only
+            // its empty-cursor cycle is skipped.
+            v_state[c] <= V_IDLE;
+            vec_publish(c, v_owner[c], v_bmask[c], COMPLETED, ERR_NONE,
+                        v_row[c]);
+          end else if (vec_rel[c]) begin
+            v_state[c] <= V_ACQ;
+          end
         end
       end
     end

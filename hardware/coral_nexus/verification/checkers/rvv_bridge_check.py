@@ -28,7 +28,11 @@ from hardware.coral_nexus.verification.checkers.rvv_at06_check import (
   _load_json_strict,
   iter_retirements_raw,
 )
-from hardware.coral_nexus.verification.checkers.rvv_supply_check import SupplyLedger, iter_supply
+from hardware.coral_nexus.verification.checkers.rvv_supply_check import (
+  SupplyLedger,
+  _fast_read,
+  iter_supply,
+)
 from hardware.coral_nexus.verification.checkers.rvv_supply_join import (
   _LANE,
   _MEMORY_FORMS,
@@ -105,7 +109,7 @@ class _Wave:
       fail(f"memory issue differs from retired parent ctx{self.ctx} at {edge}")
     op.issue = edge
 
-  def bind(self, beat: dict, vector: bool, stores: dict[int, dict]) -> None:
+  def bind(self, beat: dict, vector: bool, stores: dict[int, dict], fast_read: bool) -> None:
     seq = beat["seq"]
     op = self.accesses.pop(seq, None)
     end = beat["ready_edge"] if vector else beat["reply_edge"]
@@ -124,6 +128,9 @@ class _Wave:
       return
     if beat["hold_edges"]:
       fail("injected W4 hold in unperturbed bridge run")
+    if fast_read and not beat["write"] and beat["read_data_edge"] > op.retired:
+      # The Core samples the read data one cycle after ready; the parent cannot retire first.
+      fail(f"Core read data after retirement ctx{self.ctx} seq{seq}")
     # The four sealed cells have one naturally aligned, unmasked row per memory parent.
     mask = ((1 << op.size) - 1) << (op.address & 31)
     if beat["addr"] != op.address & ~31 or beat["mask"] != mask:
@@ -395,7 +402,9 @@ def _issue(row: dict, dense: dict, sparse: dict, active: dict[int, _Wave], store
     stores[edge] = store
 
 
-def _replay(waves: dict[_Key, _Wave], rows: Iterable[dict], issues: Iterable[tuple[dict, dict]]) -> dict:
+def _replay(
+  waves: dict[_Key, _Wave], rows: Iterable[dict], issues: Iterable[tuple[dict, dict]], *, trial: str = "R"
+) -> dict:
   # One ledger and physical clock for the entire capture. An ACK closes only its own
   # Context. Never restart the edge or bank epoch counters at a generation change.
   starts: dict[int, list[_Wave]] = defaultdict(list)
@@ -403,7 +412,7 @@ def _replay(waves: dict[_Key, _Wave], rows: Iterable[dict], issues: Iterable[tup
   for wave in waves.values():
     starts[wave.first].append(wave)
     ends[wave.ack].append(wave)
-  ledger = SupplyLedger({w.ctx: w.gen for w in starts[min(starts)]})
+  ledger = SupplyLedger({w.ctx: w.gen for w in starts[min(starts)]}, trial=trial)
   active: dict[int, _Wave] = {}
   stores: dict[int, dict] = {}
   for row, (dense, sparse) in zip(rows, issues, strict=True):
@@ -421,12 +430,14 @@ def _replay(waves: dict[_Key, _Wave], rows: Iterable[dict], issues: Iterable[tup
       ctx = wave.ctx
       if ctx in ledger.pending or (ledger.beat is not None and ledger.beat.record["ctx"] == ctx):
         fail(f"unreleased bridge or scalar transaction at ctx{ctx} Y ACK {edge}")
+      if ledger.read_data is not None and ledger.read_data["ctx"] == ctx:
+        fail(f"Core read data cycle pending at ctx{ctx} Y ACK {edge}")
       del active[ctx], ledger.owners[ctx]
       ledger.windows.pop(ctx, None)  # a subsequent admitted Frame may have a new placement
   result = ledger.finish()
   for vector, name in ((True, "vectors"), (False, "scalars")):
     for beat in result[name]:
-      waves[beat["ctx"], beat["gen"]].bind(beat, vector, stores)
+      waves[beat["ctx"], beat["gen"]].bind(beat, vector, stores, ledger.fast_read)
   if stores:
     fail(f"unmatched physical vector write at {next(iter(stores))}")
   return result
@@ -444,6 +455,7 @@ def _witness(v: dict) -> dict:
     "ready_edge": v["ready_edge"],
     "retire_edge": v["retire_edge"],
     **({"store_edge": v["store_edge"]} if v["write"] else {}),
+    **({"read_data_edge": v["read_data_edge"]} if "read_data_edge" in v else {}),
   }
 
 
@@ -478,8 +490,11 @@ def _service(beats: list[dict], blocked: dict) -> dict:
   }
 
 
-def grade_bridge(path: Path, passive: Path, workload: dict, *, run: str, last_edge: int) -> dict:
+def grade_bridge(
+  path: Path, passive: Path, workload: dict, *, run: str, last_edge: int, trial: str = "R"
+) -> dict:
   """Use the regraded per-owner W1..L2 windows, not the union of both Contexts."""
+  _fast_read(trial)  # reject an unknown trial before opening any capture
   window = _load_json_strict(passive / "window.json")
   waves = _waves(workload, window, last_edge)
   for edge, row in iter_retirements_raw(passive / "retirements.jsonl", first_edge=1, last_edge=last_edge):
@@ -491,8 +506,9 @@ def grade_bridge(path: Path, passive: Path, workload: dict, *, run: str, last_ed
     raise CaptureError("INCOMPLETE", "bridge retirement count differs from window")
   result = _replay(
     waves,
-    iter_supply(path, run=run, last_edge=last_edge),
+    iter_supply(path, run=run, last_edge=last_edge, trial=trial),
     _issues(passive / "probe/issue_raw.jsonl", last_edge),
+    trial=trial,
   )
   pure = workload["workload"] == "rvv_steady"
   moves: dict[_Key, _Move] = {}

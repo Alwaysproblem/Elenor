@@ -12,6 +12,8 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureErr
 
 Record = dict[str, Any]
 STREAM_SCHEMA = "cn_probe_rvv_supply/v1"
+G_SCHEMA = "cn_probe_rvv_supply/v2"
+_TRIALS = ("R", "H", "G")
 _LINE_LIMIT = 16 * 1024
 _RUN = re.compile(r"[0-9a-f]{32}")
 
@@ -29,6 +31,9 @@ _ROW = {
   "response": 0,
   "outstanding": 2,
 }
+# T043-G v2 rows add the packed early read publish and the Core data cycle of every P1 row.
+_ROW_G = dict(_ROW, read_publish=2, read_data=0)
+_HEADER_G = dict(_HEADER, trial=0)
 _DP = {
   "lane": 2,
   "ctx": 1,
@@ -89,6 +94,17 @@ def _uint(value: Any, bits: int) -> bool:
   return type(value) is int and 0 <= value < 1 << bits
 
 
+def _eight(data: Any) -> bool:
+  return type(data) is list and len(data) == 8 and all(_uint(word, 32) for word in data)
+
+
+def _fast_read(trial: str) -> bool:
+  """Validate the caller's trial; only G publishes a read at its last bank finish."""
+  if trial not in _TRIALS:
+    raise CaptureError("input_error", "invalid supply trial")
+  return trial == "G"
+
+
 def _fields(obj: Any, widths: dict[str, int], name: str) -> None:
   if type(obj) is not dict or obj.keys() != widths.keys():
     _invalid(f"wrong supply {name} fields")
@@ -111,7 +127,7 @@ def _line(stream: BinaryIO, widths: dict[str, int], name: str) -> Record:
   return obj
 
 
-def _row(row: Record, edge: int) -> None:
+def _row(row: Record, edge: int, fast_read: bool) -> None:
   if row["edge"] != edge:
     _invalid(f"non-dense supply stream: expected edge {edge}")
   for name, widths, key, limit in (
@@ -151,33 +167,37 @@ def _row(row: Record, edge: int) -> None:
     if reply is not None:
       _fields(reply, _REPLY, "reply")
       data = reply["data"]
-      if type(data) is not list or len(data) != 8 or not all(_uint(word, 32) for word in data):
+      if not _eight(data):
         _invalid("supply reply.data must contain eight uint32 words")
+  if fast_read and row["read_data"] is not None and not _eight(row["read_data"]):
+    _invalid("supply read_data must be null or contain eight uint32 words")
 
 
-def iter_supply(path: Path, *, run: str, last_edge: int) -> Iterator[Record]:
+def iter_supply(path: Path, *, run: str, last_edge: int, trial: str = "R") -> Iterator[Record]:
   """Check the trailer before yielding the last row, even for a bounded lockstep consumer."""
+  fast_read = _fast_read(trial)
   if type(run) is not str or not _RUN.fullmatch(run) or not _uint(last_edge, 64) or not last_edge:
     raise CaptureError("input_error", "invalid supply run or expected DUT edge window")
   try:
     with path.open("rb") as stream:
-      header = _line(stream, _HEADER, "header")
+      header = _line(stream, _HEADER_G if fast_read else _HEADER, "header")
       if type(header["run"]) is not str or not _RUN.fullmatch(header["run"]):
         _invalid("malformed supply run ID")
       if header["run"] != run:
         raise CaptureError("input_error", "supply run ID mismatch")
+      # Only G reads carry the v2 publish and Core data fields; R and H stay on the exact v1 wire.
       if header != {
-        "schema": STREAM_SCHEMA,
+        "schema": G_SCHEMA if fast_read else STREAM_SCHEMA,
         "run": run,
         "tile": 0,
         "contexts": 2,
         "banks": 16,
         "dp_lanes": 3,
-      }:
+      } | ({"trial": trial} if fast_read else {}):
         _invalid("wrong supply schema or C2 geometry")
       for edge in range(1, last_edge + 1):
-        row = _line(stream, _ROW, "row")
-        _row(row, edge)
+        row = _line(stream, _ROW_G if fast_read else _ROW, "row")
+        _row(row, edge, fast_read)
         if edge == last_edge:
           end = _line(stream, _END, "trailer")
           if (
@@ -240,7 +260,7 @@ def _stall(vector: Record, reason: str, edge: int) -> None:
 class _Beat:
   """One latched DBus row. Multiple such rows can have the same super-slot identity."""
 
-  def __init__(self, edge: int, bus: Record) -> None:
+  def __init__(self, edge: int, bus: Record, fast_read: bool) -> None:
     if bus["addr"] % 32 or not bus["mask"]:
       _fail(edge, "unaligned or empty DBus row")
     self.record: Record = {key: bus[key] for key in _VEC}
@@ -254,6 +274,7 @@ class _Beat:
       blocked={},
     )
     self.state = 1  # next pre-edge bridge state
+    self.fast_read = fast_read
     self.pieces: list[list[int]] = []
     self.holder: Record | None = None
     self.remaining = 0
@@ -342,8 +363,9 @@ class _Beat:
       holder["finish_edge"] = edge
       self.holder = None
       if 4 * len(self.record["compounds"]) >= len(self.pieces):
-        # V_FIN -> V_ACQ (empty cursor) -> registered vec_rsp_valid.
-        self.published = edge + 2
+        # V_FIN -> V_ACQ (empty cursor) -> registered vec_rsp_valid. A G read is published at
+        # its last owned finish instead; the ledger requires that row's read publish bitmap.
+        self.published = edge + (1 if self.fast_read and not self.record["write"] else 2)
 
   def wait(self, edge: int, bank: list[Record], reply: Record | None, ledger: SupplyLedger) -> None:
     v = self.record
@@ -391,7 +413,7 @@ class _Beat:
 class SupplyLedger:
   """Reconcile validated supply rows independently of the dispatch/retirement grader."""
 
-  def __init__(self, owners: dict[int, int]) -> None:
+  def __init__(self, owners: dict[int, int], *, trial: str = "R") -> None:
     if not owners or not all(_uint(c, 1) and _uint(g, 16) for c, g in owners.items()):
       raise CaptureError("input_error", "invalid supply owner generations")
     self.owners = owners
@@ -404,6 +426,8 @@ class SupplyLedger:
     self.pending: dict[int, Record] = {}
     self.seen: set[tuple[int, int, int, int]] = set()
     self.busy = [0, 0]
+    self.fast_read = _fast_read(trial)
+    self.read_data: Record | None = None
 
   def _owner(self, command: Record) -> None:
     if self.owners.get(command["ctx"]) != command["gen"]:
@@ -413,10 +437,14 @@ class SupplyLedger:
     self.edge += 1
     if row["edge"] != self.edge:
       _invalid(f"nonconsecutive supply ledger edge {self.edge}")
+    if self.fast_read:
+      self._core_data(row["read_data"])
     if self.pending or row["scalar"] or row["response"]:
       self._scalar(row["scalar"], row["response"])
     if self.beat is not None or row["bus"] is not None or row["bank"] or row["outstanding"]:
       self._bridge(row["bus"], row["bank"], row["outstanding"])
+    if self.fast_read:
+      self._publish(row)
 
   def _bridge(self, bus: Record | None, bank: list[Record], outstanding: int) -> None:
     edge = self.edge
@@ -437,7 +465,7 @@ class SupplyLedger:
       _fail(edge, "outstanding bridge bitmap disagrees with single physical slot")
     if beat is None:
       self._owner(bus)
-      self.beat = _Beat(edge, bus)
+      self.beat = _Beat(edge, bus, self.fast_read)
       return
     v = beat.record
     _match(edge, "held DBus", bus, v, _VEC)
@@ -465,8 +493,41 @@ class SupplyLedger:
         "reply_to_core_ready": [v["reply_edge"], edge],
       }
       v["banks"] = sorted({number for number, _, _ in beat.pieces})
+      if self.fast_read and not v["write"]:
+        # The Core samples this reply in the next P1, even when the next DBus row is offered.
+        self.read_data = v
       self.vectors.append(v)
       self.beat = None
+
+  def _core_data(self, data: Any) -> None:
+    """G: the Core reads vdbus_rdata in the P1 right after a successful read transfer."""
+    v, self.read_data = self.read_data, None
+    if v is None:
+      if data is not None:
+        _fail(self.edge, "Core read data without an earlier read transfer")
+    elif data is None:
+      _fail(self.edge, "missing Core read data cycle after the read transfer")
+    elif data != v["reply_data"]:
+      _fail(self.edge, "Core read data differs from the transferred W4 reply")
+    else:
+      v["read_data_edge"] = self.edge
+
+  def _publish(self, row: Record) -> None:
+    """G: vec_read_publish is high on exactly the row releasing the final compound of a held read."""
+    beat, bank = self.beat, row["bank"]
+    # _bridge rejects any bank row after full byte coverage, so this row's real finish on a
+    # published beat is that release. The expected bitmap never comes from timing.
+    if (
+      beat is not None
+      and beat.published is not None
+      and bank
+      and bank[0]["finish"]
+      and not beat.record["write"]
+    ):
+      if row["read_publish"] != 1 << beat.record["ctx"]:
+        _fail(self.edge, "read publish bitmap differs from the final read release owner")
+    elif row["read_publish"]:
+      _fail(self.edge, "read publish outside the final release of a held read")
 
   def _scalar(self, commands: list[Record], responses: list[Record]) -> None:
     edge = self.edge
@@ -516,6 +577,9 @@ class SupplyLedger:
   def finish(self) -> Record:
     if not self.edge:
       _invalid("empty supply ledger")
+    # A G capture ending on Core ready lacks the next P1 data sample whatever else is open.
+    if self.read_data is not None:
+      _invalid("supply stream ends before the Core read data cycle")
     if self.beat is not None or self.pending:
       _fail(self.edge, "unclosed vector or scalar transaction at end of supply stream")
     blocked = dict.fromkeys(

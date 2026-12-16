@@ -297,3 +297,33 @@ def test_last_y_store_uses_second_frame_word_and_wire_ack_not_move_rsp() -> None
   req["binding_offset"] = 64
   with pytest.raises(CaptureError, match="outbound MOVE"):
     _source(report, move, messages)
+
+
+def test_y_ack_and_retire_must_cover_core_read_data_not_just_ready() -> None:
+  def sample() -> tuple[_Wave, list[dict], list[tuple[dict, dict]]]:
+    rows: list[dict] = []
+    issues: list[tuple[dict, dict]] = []
+    wave = _Wave(0, 5, 1, 100, False, 0x220, 16)
+    _access(wave, rows, issues, store=False, epoch=8)
+    finish = next(r for r in rows if r["bank"] and r["bank"][0]["finish"])
+    del rows[finish["edge"]], issues[finish["edge"]]
+    rows.append(_row(len(rows) + 1))
+    issues.append(_idle(len(rows)))
+    for edge, (row, (issue, _)) in enumerate(zip(rows, issues, strict=True), 1):
+      row.update(edge=edge, read_publish=int(row is finish), read_data=None)
+      issue["edge"] = edge
+    rows[-1]["read_data"] = [7] * 8
+    wave.ack = len(rows)
+    return wave, rows, issues
+
+  wave, rows, issues = sample()
+  (read,) = _replay({(0, 5): wave}, rows, issues, trial="G")["vectors"]
+  assert read["ready_edge"] + 1 == read["read_data_edge"] == wave.ack
+  for before_data in ("ack", "retire"):
+    wave, rows, issues = sample()
+    if before_data == "ack":
+      wave.ack -= 1
+    else:
+      wave.accesses[0].retired -= 1
+    with pytest.raises(CaptureError, match="FAIL:"):
+      _replay({(0, 5): wave}, rows, issues, trial="G")

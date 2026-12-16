@@ -90,6 +90,9 @@ def _record(item: PreparedRow, subject: dict, folder: Path, run: str) -> dict:
   pair = folder / "pair"
   passive = pair / "passive"
   warm = item.row.temperature == "warm"
+  # Only the authenticated invocation names the trial. Never infer it from a stream header,
+  # a wait-stream version or an observed timing.
+  trial = subject.get("trial", "R")
   # Keep the original cold join (one generation) and its exact archived file set intact.
   if item.row.cu:
     report = fused.grade(item, subject, pair)
@@ -106,7 +109,7 @@ def _record(item: PreparedRow, subject: dict, folder: Path, run: str) -> dict:
         w.ctx: (image.view["image"]["link_layout"]["text_base"], image.text) for w in item.row.measured
       }
       facts = grade_supply(
-        passive, run=run, programs=targets, expected_elements=dict.fromkeys(targets, 8192)
+        passive, run=run, programs=targets, expected_elements=dict.fromkeys(targets, 8192), trial=trial
       )
       if facts["bridge"]["injected_hold_edges"]:
         fail("unexpected forced stall in 4K control")
@@ -115,9 +118,9 @@ def _record(item: PreparedRow, subject: dict, folder: Path, run: str) -> dict:
   last = workload["observation_window_edges"]
   wait = resolve(folder, _WAIT)
   supply = resolve(folder if warm else passive / "probe", _SUPPLY)
-  trial = subject.get("trial", "R")
-  waits = grade_waits(wait, passive, workload, run=run, last_edge=last, trial=trial)
-  bridge = grade_bridge(supply, passive, workload, run=run, last_edge=last)
+  # G leaves the ordered issue exception off, so only H reads the v2 wait stream.
+  waits = grade_waits(wait, passive, workload, run=run, last_edge=last, trial="H" if trial == "H" else "R")
+  bridge = grade_bridge(supply, passive, workload, run=run, last_edge=last, trial=trial)
   expected = {str(w.ctx) for w in item.row.measured}
   if waits["measured"].keys() != expected or bridge["measured"].keys() != expected:
     raise CaptureError("INCOMPLETE", "missing measured owner for wait or bridge evidence")
@@ -208,7 +211,12 @@ def main(argv: list[str] | None = None) -> int:
   mode.add_argument("--describe", action="store_true")
   mode.add_argument("--replay", action="store_true")
   parser.add_argument("--case", choices=("V0", "V1", "single", "dual"), required=True)
-  parser.add_argument("--trial", choices=("R", "H"), default="R", help="R: original; H: retiring vset")
+  parser.add_argument(
+    "--trial",
+    choices=("R", "H", "G"),
+    default="R",
+    help="R: original; H: retiring vset; G: final-read publication",
+  )
   parser.add_argument("--temperature", choices=("cold", "warm"), required=True)
   parser.add_argument("--inputs-sha256")
   parser.add_argument("--out", type=Path)

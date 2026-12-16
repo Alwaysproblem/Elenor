@@ -111,3 +111,28 @@ H 首先检查退休边界。有序例外只考虑当前代、无异常、本拍
 - [入口](../../../hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py)沿用 F 参数，增加 `--trial H`，默认 R。会话只允许在首个驱动前设置一次，读取 DUT 实际选择。R 用 `cn_probe_rvv_wait/v1`，H 用 v2，分列释放资格、队首放宽、真实接受，缺字段不补零。[V0 时间线](../../../out/coral_nexus/T043H/retire-xVQtf2/derived/V0-cold/measured.perfetto.json) · [反汇编](../../../out/coral_nexus/T043H/retire-xVQtf2/derived/cu_fused3_widen_n3/A.disasm.txt) · [完整交付窗](../../../out/coral_nexus/T043H/retire-xVQtf2/runs/)。8 份 H 时间线共 245,638 个点，SQL 核对实测沿和导入损失。
 
 [收据](../../../out/coral_nexus/T043H/retire-xVQtf2/receipt.json) SHA-256 `504247c1790d76532efd2d25d86c4debd6b76ff7cdf114628e8a988aaeecdd4a`。归档 `~/.local/share/coral-nexus/archives/T043H/retire-xVQtf2-1.tar.gz`，SHA-256 `2ec3856d82c1d2bb77eafec6132d3dc890bf817104586ea4c7f4ab7a5e3c5114`。空目录解包后从解包根执行 `bash out/coral_nexus/T043H/retire-xVQtf2/archive.sh replay`。断网只读复算和恢复后复算一致，71 项缺件被拒，20 项重算摘要的原始流变异分别为 18 个 `FAIL`、2 个 `INCOMPLETE`。复算不重编 RTL、不替代 Lean 冷复核，不授权 D 或候选测量。
+
+### T043-G：最后一次读释放与交付
+
+**诊断通过。优先保留 G 作为组合实验的单因素对照。** [W4 LSU](../../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv)在最后一个 bank compound 收到真实释放确认、所需字节齐全、窗口身份有效且没有已记录或同拍取消时，把读结果写入原响应寄存器。省的是回到 `V_ACQ` 检查空 cursor 的一拍，不是把 Core `ready` 组合接到 SRAM。写入、缺字节、隔离和故障沿用原路径；不扩槽，不改变 `B_RESP`、FALU 或程序。
+
+| 程序  | G 冷窗 | 冷 G−R | G 热窗 | 热 G−R | 每窗早发布读数 |
+| ----- | -----: | -----: | -----: | -----: | -------------: |
+| V0    | 13,897 |   −247 | 11,653 |   −247 |            289 |
+| V1    | 15,418 |   −247 | 12,108 |   −247 |            289 |
+| 4K 单 | 39,640 | −1,024 | 39,255 | −1,024 |          1,024 |
+| 4K 双 | 46,537 | −2,045 | 46,095 | −2,046 |       各 1,024 |
+
+- [V0 冷窗](../../../out/coral_nexus/T043G/handoff-xJJJwO/audits/critical-1.json)首读释放沿为 3543，G 在 3544 提供并交付 W4 响应，3545 Core ready，3546 采到完整 32 B，3551 退休。R 的 W4 响应在 3545 才交付。289 笔各省一拍，但从发往 W4 到 bank 首次接纳的时差合计增加 39 拍。最后一次 Y 写入 Frame 从 14182 提至 13935，再到 L2 可见都用 468 拍，实际末 ACK 从 14650 提至 14403。不能把阶段差值直接加成主窗收益。
+- 4K 双跑两个 Context 的自身窗口冷态分别缩短 2,042 和 2,045 拍，热态均缩短 2,046 拍。热态预热也变快，已扣除起点偏移。V0、V1 仍无 ReLU 与后块 MAC 的交集，不作为 D 证据。
+
+#### G 的边界与复核
+
+[诊断入口](../../../hardware/coral_nexus/verification/checkers/test_rvv_diagnostics.py)选 `--trial G`，首拍前读回原版 N3 实际 W4 输入，H 关闭。`cn_probe_rvv_supply/v2` 增加发布位图和实际 DBus 下一拍数据，R/H 仍用 v1。读写首次响应严格区分释放后 1 或 2 拍，不从轨迹猜模式。两种模式各 8 对 normal/passive 共 32 个会话；只按真实接纳到最后必需字节 L2 写确认计时。每个 owner、每一代核完全部退休字、flags 和输出。
+
+- [原生短窗反例](../../../out/coral_nexus/T043G/handoff-xJJJwO/audits/prefix-1.json)：在 3545 停采，两份 sidecar 均无成功 trailer；3546 采完数据才闭合。另起会话在同一笔读回压 5 拍，首次提供不变，交付后在 3551 采到相同数据。三个短窗都不参与收益计算。
+- [W4 真实台架](../../../out/coral_nexus/T043G/handoff-xJJJwO/gates/w4-1/pytest/c048vec0/evidence/green-c2-tb_vec_dbus_bridge.log) 2,981 项检查，12 个 RTL 变异均编译成功并触发预期错误。包含释放同拍与先前一次性取消、连续不同读、分段读写、旧代、缺字节及真实占用与回压。`sources verify` 235 项，注册 W2/W3/W4/W7 定向 11/9/17/303 项通过；`cs1_c2` 的 `add_tail` 对照通过。
+- [末读资格](../../../out/coral_nexus/T043G/handoff-xJJJwO/formal/ok/cold/result.json)与[原桥 ready 比较器](../../../out/coral_nexus/T043G/handoff-xJJJwO/formal/bridge/cold/result.json)分别经 LeanHardware 固定目标冷复核，漏同拍取消或漏掩码均被推翻。另做[一步 SAT](../../../out/coral_nexus/T043G/handoff-xJJJwO/formal/guard.log)比较真实末段分支、载荷、复位和受阻保持，翻转读数据一位得到反例。单槽守恒是独立协议定理，不是整机时序证明。新增路径为释放、游标、掩码、代次和取消到原寄存器写使能，未测频率或面积。
+- [V0 Perfetto](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/V0-cold/measured.perfetto.json) · [双跑热窗](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/dual-warm/measured.perfetto.json) · [反汇编](../../../out/coral_nexus/T043G/handoff-xJJJwO/derived/cu_fused3_widen_n3/A.disasm.txt) · [证据根](../../../out/coral_nexus/T043G/handoff-xJJJwO/)。8 份 G 时间线共 268,205 个点。
+
+[收据](../../../out/coral_nexus/T043G/handoff-xJJJwO/receipt.json) SHA-256 `2baa1a3f6f1cccab3e423598c768c8cfc0411b8d6c5d3c9e83481e4cfa7cfda8`。归档 `~/.local/share/coral-nexus/archives/T043G/handoff-xJJJwO-1.tar.gz`，SHA-256 `84e7927c63edd613983fcfa054b73c814f22ae3599e1e4c407fad4fc345b809c`。空目录解包后从解包根执行 `bash out/coral_nexus/T043G/handoff-xJJJwO/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；91 项缺件、28 项重算摘要的原始流变异均被拒。另有 6 项跨模式冒用被拒。不回填正式阈值，下一步只做 I 的联合诊断。

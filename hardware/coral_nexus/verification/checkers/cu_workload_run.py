@@ -325,10 +325,15 @@ class _WorkloadGroup(TileGroup):
     return accepted
 
 
+# T043 diagnostic selectors, each verified by reading the consumed DUT selector back.
+# R is the unselected default. The combined HG code 3 stays rejected until T043-I.
+_RVV_TRIAL = {"H": 1, "G": 2}
+
+
 def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
   """One explicit pre-drive selection per diagnostic session, never an ambient simulator flag."""
   if (
-    trial != "H"
+    trial not in _RVV_TRIAL
     or item.row.target != "cu_c2_n3"
     or item.row.provider != item.row.target
     or item.row.workload not in ("rvv_steady", "fused")
@@ -336,14 +341,17 @@ def _arm_rvv_trial(port: WorkloadPort, item: PreparedRow, trial: str) -> None:
     or "measurement" in item.identity
   ):
     raise CaptureError("input_error", "RVV diagnostic stimulus is not a production measurement")
+  code = _RVV_TRIAL[trial]
   select = getattr(port.abi._lib, "bp_rvv_trial_v1", None)
   if select is None:
     raise CaptureError("INCOMPLETE", "missing RVV trial provider")
   select.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
   select.restype = ctypes.c_int
   observed = ctypes.c_uint32()
-  if select(port.abi._sim, 1, ctypes.byref(observed)) or observed.value != 1:
-    fail("RVV trial rejected or DUT readback differs from the requested interlock")
+  # Only the exact DUT readback binds a session: G alone keeps the ordered issue exception off,
+  # and the unselected default, the combined code and every other value remain unselectable.
+  if select(port.abi._sim, code, ctypes.byref(observed)) or observed.value != code:
+    fail(f"RVV trial {trial} rejected or DUT readback differs from the requested interlock")
 
 
 def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:

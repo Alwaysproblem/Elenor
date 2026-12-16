@@ -516,10 +516,13 @@ struct CnRvvServiceProbeState {
   FILE* supply_file = nullptr;
   bool supply_err = false;
   uint64_t supply_records = 0;
+  // Both headers are written at the first P1 row, so the run token is
+  // retained here; a v2 row owes one read-data sample per accepted read.
+  char supply_run[33]{};
+  bool supply_read_pending = false;
   // T043-F: a dense scheduler stream bound to the same supply run.
   FILE* wait_file = nullptr;
   std::string wait_path;
-  char wait_run[33]{};
   bool wait_err = false;
   uint64_t wait_records = 0;
 };
@@ -638,6 +641,7 @@ struct CnSim {
   // even if that call is rejected before staging a complete drive.
   bool rvv_trial_locked = false;
   bool rvv_trial_h = false;
+  bool rvv_trial_g = false;
 #endif
 #if defined(CN041_PROBE)
   Cn041ProbeState probe{};
@@ -775,33 +779,47 @@ static int cu_r5_validate_tables(const CnR5Pin* pins, const CnR5Upload* rows,
 extern "C" {
 
 #if defined(CN_RVV_TRIAL_N3)
-// Verification-only cold-session stimulus for both plain and exec handles.
-// No dependence on probe enable, capture identity, or the guest program.
+// Verification-only cold-session stimulus for plain and exec handles, with no
+// dependence on probe enable, capture identity or the guest program. request 1
+// selects T043-H at the Core, request 2 T043-G at the W4 input: one selector
+// per session, never combined; any other request closes the window.
 int bp_rvv_trial_v1(CnSim* sim, uint32_t request, uint32_t* observed) {
   if (!sim) return CN_ERR_ARGS;
   if (sim->rvv_trial_locked) return CN_ERR_STATE;
   sim->rvv_trial_locked = true;
-  if (request != 1u || !observed) return CN_ERR_ARGS;
+  if ((request != 1u && request != 2u) || !observed) return CN_ERR_ARGS;
   auto* top = sim->top;
   const auto* root = top->rootp;
-  if (sim->cu_transport_only || top->clk || top->rvv_cfg_trial_i)
+  if (sim->cu_transport_only || top->clk || top->rvv_cfg_trial_i ||
+      top->rvv_read_trial_i)
     return CN_ERR_STATE;
   if (!cu_exec_hw_shape_matches(top) ||
       !root->coral_tile_scalar_top__DOT__cnpr_rvv_present ||
       root->coral_tile_scalar_top__DOT__cnpr_tile_id != 0 ||
-      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial != 0)
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial != 0 ||
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0)
     return CN_ERR_ABI;
 
-  top->rvv_cfg_trial_i = 1;
+  // One selector per request; the other must read zero at its consumer.
+  const uint32_t cfg_sel = request == 1u ? 1u : 0u;
+  const uint32_t read_sel = request == 2u ? 1u : 0u;
+  top->rvv_cfg_trial_i = cfg_sel;
+  top->rvv_read_trial_i = read_sel;
   top->eval();
-  const uint32_t actual = root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
-  if (actual != request) {
+  // Read back what each consumer actually carries, never the stimulus pin.
+  const uint32_t cfg_actual =
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial;
+  const uint32_t read_actual =
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial;
+  if (cfg_actual != cfg_sel || read_actual != read_sel) {
     top->rvv_cfg_trial_i = 0;
+    top->rvv_read_trial_i = 0;
     top->eval();
     return CN_ERR_ABI;
   }
-  sim->rvv_trial_h = true;
-  *observed = actual;
+  sim->rvv_trial_h = cfg_actual != 0u;
+  sim->rvv_trial_g = read_actual != 0u;
+  *observed = cfg_actual | (read_actual << 1);
   return CN_OK;
 }
 #endif
@@ -903,6 +921,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
 #if defined(CN041_PROBE)
 #if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
   sim->top->rvv_cfg_trial_i = 0;
+  sim->top->rvv_read_trial_i = 0;
 #endif
   sim->top->t09_hold_load_cycles_i = 0;
   sim->top->store_completion_delay_cycles_i = 0;
@@ -1282,10 +1301,13 @@ int bp_tick(struct CnSim* sim) {
 #endif
   top->eval();
 #if defined(CN_RVV_TRIAL_N3)
-  // Check the consumed selector before every rising edge, even without
-  // sidecars. A disconnected or drifting selector must not complete a run.
+  // Check both consumed selectors before every rising edge, even without
+  // sidecars. Any drift fails the run and both RVV streams.
   if (top->rootp->coral_tile_scalar_top__DOT__cnpr_rvv_cfg_trial !=
-      sim->rvv_trial_h) {
+          sim->rvv_trial_h ||
+      top->rootp->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial !=
+          sim->rvv_trial_g) {
+    sim->rvv_service.supply_err = true;
     sim->rvv_service.wait_err = true;
     return CN_ERR_STATE;
   }

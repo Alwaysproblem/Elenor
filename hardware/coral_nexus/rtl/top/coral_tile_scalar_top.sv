@@ -92,9 +92,10 @@ module coral_tile_scalar_top
 `ifdef VERILATOR
 `ifndef SYNTHESIS
 `ifndef CN_CU_R5_EXEC
-  // T043-H: the legacy multi top is shared; only N3 can drive the Core.
-`define CN_RVV_CFG_TRIAL_PIN
+  // T043-H/G selectors of the shared legacy multi top; only N3 consumes them.
+`define CN_RVV_TRIAL_PINS
   input logic rvv_cfg_trial_i,
+  input logic rvv_read_trial_i,
 `endif
 `endif
 `endif
@@ -926,9 +927,8 @@ module coral_tile_scalar_top
 `endif
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
-`ifdef CN_RVV_CFG_TRIAL_PIN
+`ifdef CN_RVV_TRIAL_PINS
     .io_ctx_cuCfgTrial((CU_INSTANCES == 3) && rvv_cfg_trial_i),
-`undef CN_RVV_CFG_TRIAL_PIN
 `else
     .io_ctx_cuCfgTrial(1'b0),
 `endif
@@ -2146,6 +2146,17 @@ module coral_tile_scalar_top
   );
 `endif
 
+`ifdef CN_CU_MULTI
+  // T043-G: W4 publishes a fully covered final read on its last bank-release
+  // edge only when the original N3 verification top selects it; every other
+  // build keeps the empty-cursor cycle. The bridge is unchanged.
+`ifdef CN_RVV_TRIAL_PINS
+  wire vec_finish_read = rvv_read_trial_i && (CU_INSTANCES == 3);
+`else
+  wire vec_finish_read = 1'b0;
+`endif
+`endif
+
   lsu_mslot #(
     .CONTEXT_COUNT(CONTEXT_COUNT), .WINDOW_COUNT(NSLOTS)
   ) u_lsu (
@@ -2178,6 +2189,9 @@ module coral_tile_scalar_top
     .cache_rsp_valid_i(cache_rsp_valid), .cache_rsp_ready_o(cache_rsp_ready),
     .cache_rsp_i(cache_rsp),
     .spm_req_i(spm_req), .spm_rsp_o(spm_rsp),
+`ifdef CN_CU_MULTI
+    .vec_finish_read_i(vec_finish_read),
+`endif
 `ifdef CN_VME_NATIVE
     .vec_req_valid_i(vec_valid), .vec_req_ready_o(vec_ready), .vec_req_i(vec_req),
     .vec_rsp_valid_o(vec_rsp_valid), .vec_rsp_ready_i(vec_rsp_ready), .vec_rsp_o(vec_rsp),
@@ -2196,6 +2210,9 @@ module coral_tile_scalar_top
     .spm_accepted_o(), .spm_terminal_o(),
     .bank_busy_o(), .invariant_error_o()
   );
+`ifdef CN_RVV_TRIAL_PINS
+`undef CN_RVV_TRIAL_PINS
+`endif
 
   // cache path instantiated for structural completeness; windows are never
   // cached in this tile so it stays quiescent.

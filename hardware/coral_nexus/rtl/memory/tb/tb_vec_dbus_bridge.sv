@@ -34,6 +34,9 @@
 //   V11/V12 sticky cancellation and races with an accepted compound/response.
 //   V13 same versus disjoint bank: hold an actual peer SPM reservation. The
 //       vector bridge admits one beat in either case, not one per Context.
+//   G0-G9 (CN_CU_MULTI only) T043-G: a final successful read publishes at its
+//       last W4 release instead of after an empty-cursor cycle. The default
+//       path runs with the selection off; the G map is with the helpers.
 //
 // Prints C048_PASS tb_vec_dbus_bridge only when every check passed.
 `timescale 1ns/1ps
@@ -95,6 +98,16 @@ module tb_vec_dbus_bridge
   logic [CONTEXT_COUNT-1:0] vec_req_valid_i, vec_req_ready_o;
   vec_request_t vec_req_i [CONTEXT_COUNT];
   logic [CONTEXT_COUNT-1:0] vec_rsp_valid_o, vec_rsp_ready_i;
+`ifdef CN_CU_MULTI
+  // T043-G: lsu_mslot's selection input and a bench-side consumer hold on the
+  // W4 -> bridge response handshake (valid and ready withheld together; the
+  // bench never drives that channel's payload).
+  logic vec_finish_read_i;
+  logic g_rsp_hold;
+  logic [CONTEXT_COUNT-1:0] g_rsp_valid, g_rsp_ready;
+  assign g_rsp_valid = g_rsp_hold ? '0 : vec_rsp_valid_o;
+  assign g_rsp_ready = g_rsp_hold ? '0 : vec_rsp_ready_i;
+`endif
   vec_response_t vec_rsp_o [CONTEXT_COUNT];
   logic [63:0] vec_accepted_o [CONTEXT_COUNT], vec_terminal_o [CONTEXT_COUNT];
   logic [63:0] vec_fault_o [CONTEXT_COUNT];
@@ -158,12 +171,19 @@ module tb_vec_dbus_bridge
     .vec_req_ready_o   (vec_req_ready_o),
     .vec_req_i         (vec_req_i),
     .vec_rsp_valid_o   (vec_rsp_valid_o),
+`ifdef CN_CU_MULTI
+    .vec_rsp_ready_i   (g_rsp_ready),
+`else
     .vec_rsp_ready_i   (vec_rsp_ready_i),
+`endif
     .vec_rsp_o         (vec_rsp_o),
     .vec_accepted_o    (vec_accepted_o),
     .vec_terminal_o    (vec_terminal_o),
     .vec_fault_o       (vec_fault_o),
     .vec_busy_o        (vec_busy_o),
+`ifdef CN_CU_MULTI
+    .vec_finish_read_i (vec_finish_read_i),
+`endif
     .inv_valid_i       (inv_valid_i),
     .inv_ready_o       (inv_ready_o),
     .inv_bank_i        (inv_bank_i),
@@ -202,7 +222,11 @@ module tb_vec_dbus_bridge
     .vec_valid_o       (vec_req_valid_i),
     .vec_ready_i       (vec_req_ready_o),
     .vec_req_o         (vec_req_i),
+`ifdef CN_CU_MULTI
+    .vec_rsp_valid_i   (g_rsp_valid),
+`else
     .vec_rsp_valid_i   (vec_rsp_valid_o),
+`endif
     .vec_rsp_ready_o   (vec_rsp_ready_i),
     .vec_rsp_i         (vec_rsp_o),
     .cancel_i          (br_cancel),
@@ -548,6 +572,271 @@ module tb_vec_dbus_bridge
     vec_beat(1, 16'd2, 32'd51, 0, 32'h0001_0000, '1, '0, result, duration);
     check_bit(result == payload, 1, "V13 private bank data");
   endtask
+`ifdef CN_CU_MULTI
+  // ------------------------------------------------------ T043-G helpers
+  // Count at the edge the DUT samples. A cancel driven at negedge may
+  // still veto this release, even if the gate was previously open.
+  int unsigned g_pub_cnt [CONTEXT_COUNT];
+  int unsigned g_rel_cnt [CONTEXT_COUNT];
+  int unsigned g_exp_pub [CONTEXT_COUNT];
+  int unsigned g_pub_bad;
+  logic [CONTEXT_COUNT-1:0] g_rel, g_pub;
+  assign g_rel = dut.vec_rel;
+  assign g_pub = dut.vec_read_publish;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      g_pub_bad <= 0;
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        g_pub_cnt[c] <= 0;
+        g_rel_cnt[c] <= 0;
+      end
+    end else begin
+      for (int c = 0; c < CONTEXT_COUNT; c++) begin
+        if (g_rel[c]) g_rel_cnt[c] <= g_rel_cnt[c] + 1;
+        if (g_pub[c]) begin
+          g_pub_cnt[c] <= g_pub_cnt[c] + 1;
+          if (!g_rel[c]) g_pub_bad <= g_pub_bad + 1;
+        end
+      end
+    end
+  end
+
+  // Per-launch snapshot of the counters of one Context.
+  logic [63:0] g_va, g_vt, g_vf, g_ba, g_bc, g_bx, g_bf, g_st, g_gen;
+  int g_pb, g_rl, g_rises, g_seq;
+
+  // Structural violation: report and stop at once (never a later hang).
+  task automatic g_require(input bit ok, input string what);
+    begin
+      checks = checks + 1;
+      if (!ok) begin
+        errors = errors + 1;
+        $error("C048_ASSERT tb_vec_dbus_bridge %s", what);
+        $display("C048_FAIL tb_vec_dbus_bridge %s", what);
+        $fatal(1);
+      end
+    end
+  endtask
+
+  // Caller is at negedge. A new beat may start on the previous data cycle.
+  task automatic g_present(input int c, input logic [15:0] gen,
+                           input logic [31:0] seq_, input logic wr,
+                           input logic [31:0] addr, input logic [31:0] mask,
+                           input logic [255:0] wdata);
+    begin
+      vdbus_valid = 1'b1;
+      vdbus_write = wr;
+      vdbus_pc = 32'h0000_2400 + seq_;
+      vdbus_addr = addr;
+      vdbus_size = 6'd32;
+      vdbus_wmask = mask;
+      vdbus_wdata = wdata;
+      vdbus_owner.ctx_slot = 32'(c);
+      vdbus_owner.ctx_generation = gen;
+      vdbus_owner.owner_op_seq = seq_;
+      vdbus_owner.subop_id = 8'd0;
+    end
+  endtask
+
+  // Snapshot every counter of Context c before one launch.
+  task automatic g_snap(input int c);
+    begin
+      g_va = vec_accepted_o[c];
+      g_vt = vec_terminal_o[c];
+      g_vf = vec_fault_o[c];
+      g_ba = br_accepted[c];
+      g_bc = br_completed[c];
+      g_bx = br_cancelled[c];
+      g_bf = br_fault[c];
+      g_st = stale_o[c];
+      g_pb = int'(g_pub_cnt[c]);
+      g_rl = int'(g_rel_cnt[c]);
+    end
+  endtask
+
+  // One launch, one terminal: both counters move by exactly one transaction
+  // of the expected kind, exp_pub publications and exp_rel owned releases.
+  task automatic g_check_account(input int c, input int exp_rel, input int exp_pub,
+                                 input logic [1:0] exp_state, input string what);
+    begin
+      check_val64(vec_accepted_o[c] - g_va, 64'd1, $sformatf("%s W4 accepted once", what));
+      check_val64(vec_terminal_o[c] - g_vt, 64'd1, $sformatf("%s W4 one terminal", what));
+      check_val64(vec_fault_o[c] - g_vf, 64'(exp_state == FAULTED), $sformatf("%s W4 faults", what));
+      check_val64(br_accepted[c] - g_ba, 64'd1, $sformatf("%s bridge accepted once", what));
+      check_val64(br_completed[c] - g_bc, 64'(exp_state == COMPLETED), $sformatf("%s bridge completions", what));
+      check_val64(br_cancelled[c] - g_bx, 64'(exp_state == ISOLATED), $sformatf("%s bridge cancellations", what));
+      check_val64(br_fault[c] - g_bf, 64'(exp_state == FAULTED), $sformatf("%s bridge faults", what));
+      check_val(g_pub_cnt[c] - g_pb, 32'(exp_pub), $sformatf("%s publications", what));
+      check_val(g_rel_cnt[c] - g_rl, 32'(exp_rel), $sformatf("%s owned releases", what));
+      check_val64(vec_accepted_o[c], vec_terminal_o[c], $sformatf("%s W4 credit closed", what));
+      check_bit(vec_busy_o[c], 1'b0, $sformatf("%s W4 idle", what));
+      check_bit(br_drain[c], 1'b1, $sformatf("%s bridge drained", what));
+      check_bit(bank_busy_o == '0, 1'b1, $sformatf("%s bank free", what));
+      if (!cancel_i[c]) check_bit(vec_req_ready_o[c], 1'b1, $sformatf("%s W4 accepts again", what));
+      g_exp_pub[c] = g_exp_pub[c] + exp_pub;
+    end
+  endtask
+
+  // Negedge-wait for the k-th W4 release of Context c's vector transaction
+  // and return in that cycle; earlier releases publish/offer/grant nothing.
+  // rises counts the bank claims seen while waiting.
+  task automatic g_wait_rel(input int c, input int k, input string what,
+                            output int rises);
+    int seen, n;
+    bit was_busy;
+    begin
+      seen = 0;
+      n = 0;
+      rises = 0;
+      was_busy = (bank_busy_o != '0);
+      while (seen < k) begin
+        @(negedge clk);
+        n = n + 1;
+        g_require(n <= 2000, $sformatf("%s W4 release %0d of %0d arrives", what, seen + 1, k));
+        g_require(!vdbus_ready, $sformatf("%s no Core ready before the last release", what));
+        g_require(!vec_rsp_valid_o[c], $sformatf("%s no response before the last release", what));
+        if (n > 1) g_require(vec_busy_o[c], $sformatf("%s transaction alive until its last release", what));
+        if ((bank_busy_o != '0) && !was_busy) rises = rises + 1;
+        was_busy = (bank_busy_o != '0);
+        if (g_rel[c]) begin
+          seen = seen + 1;
+          if (seen < k)
+            g_require(!g_pub[c], $sformatf("%s compound %0d does not publish", what, seen));
+        end
+      end
+    end
+  endtask
+
+  // From the negedge of the final W4 release, check the hand-off cycle by
+  // cycle. exp_pub 1: offered one cycle after the release, transferred at
+  // its end, Core ready one cycle later, data read then. exp_pub 0: every
+  // step one cycle later. Returns with the beat withdrawn.
+  task automatic g_check_tail(input int c, input logic [15:0] gen,
+                              input logic [31:0] seq_, input bit exp_pub,
+                              input logic [1:0] exp_state, input logic [3:0] exp_err,
+                              input logic [255:0] exp_data,
+                              input logic [31:0] exp_bmask, input string what,
+                              output logic [255:0] rdata);
+    logic [255:0] core;
+    begin
+      core = (exp_state == FAULTED) ? 256'd0 : exp_data;
+      if (!exp_pub) begin
+        @(negedge clk);
+        check_bit(vec_rsp_valid_o[c], 1'b0, $sformatf("%s empty-cursor cycle offers nothing", what));
+        check_bit(vdbus_ready, 1'b0, $sformatf("%s empty-cursor cycle grants nothing", what));
+        check_bit(vec_busy_o[c], 1'b1, $sformatf("%s empty-cursor cycle keeps W4 busy", what));
+      end
+      @(negedge clk);
+      check_bit(vec_rsp_valid_o[c], 1'b1, $sformatf("%s W4 response offered", what));
+      check_bit(vdbus_ready, 1'b0, $sformatf("%s no Core ready in the offer cycle", what));
+      check_bit(vec_busy_o[c], 1'b1, $sformatf("%s W4 busy while parked", what));
+      check_bit(vec_req_ready_o[c], 1'b0, $sformatf("%s no new request while parked", what));
+      if (exp_pub)
+        check_bit(bank_busy_o == '0, 1'b1, $sformatf("%s bank released with the publication", what));
+      check_bit(vec_rsp_o[c].final_state == exp_state, 1'b1, $sformatf("%s final state", what));
+      check_bit(vec_rsp_o[c].error == exp_err, 1'b1, $sformatf("%s error code", what));
+      check_val(vec_rsp_o[c].bmask, exp_bmask, $sformatf("%s byte mask", what));
+      check_val(vec_rsp_o[c].owner.ctx_slot, 32'(c), $sformatf("%s owner slot", what));
+      check_val(32'(vec_rsp_o[c].owner.ctx_generation), 32'(gen), $sformatf("%s owner generation", what));
+      check_val(vec_rsp_o[c].owner.owner_op_seq, seq_, $sformatf("%s owner sequence", what));
+      check_val(32'(vec_rsp_o[c].owner.subop_id), 32'd0, $sformatf("%s owner subop", what));
+      for (int b = 0; b < 32; b++)
+        check_byte(vec_rsp_o[c].data, b, exp_data[8*b +: 8], $sformatf("%s W4 data", what));
+      @(negedge clk);
+      check_bit(vdbus_ready, 1'b1, $sformatf("%s Core ready one cycle after the transfer", what));
+      check_bit(vdbus_rdata == core, 1'b1, $sformatf("%s Core data in the ready cycle", what));
+      check_bit(vec_rsp_valid_o[c], 1'b0, $sformatf("%s response transferred exactly once", what));
+      check_bit(vec_busy_o[c], 1'b0, $sformatf("%s W4 idle after the transfer", what));
+      check_bit(br_outstanding[c], 1'b0, $sformatf("%s bridge completed", what));
+      check_bit(br_drain[c], 1'b1, $sformatf("%s bridge drained", what));
+      check_val64(vec_accepted_o[c], vec_terminal_o[c], $sformatf("%s W4 transaction closed", what));
+      rdata = vdbus_rdata;
+      @(negedge clk);
+      vdbus_valid = 1'b0;
+      check_bit(vdbus_ready, 1'b0, $sformatf("%s Core ready is one cycle", what));
+      check_bit(vdbus_rdata == core, 1'b1, $sformatf("%s Core data register holds through the read cycle", what));
+    end
+  endtask
+
+  // Round trip one uninterrupted row. Nontrivial holds and cancellation
+  // cases below drive the intermediate edges explicitly.
+  task automatic g_row(input int c, input logic [15:0] gen, input bit wr,
+                       input logic [31:0] addr, input logic [31:0] mask,
+                       input logic [255:0] data, input int compounds, input string what);
+    logic [255:0] result;
+    bit early;
+    int claims;
+    begin
+      early = !wr && vec_finish_read_i;
+      g_snap(c);
+      g_present(c, gen, g_seq, wr, addr, mask, wr ? data : '0);
+      g_wait_rel(c, compounds, what, claims);
+      g_check_tail(c, gen, g_seq, early, COMPLETED, ERR_NONE,
+                   wr ? '0 : data, wr ? '0 : mask, what, result);
+      g_check_account(c, compounds, int'(early), COMPLETED, what);
+      g_seq++;
+    end
+  endtask
+
+  // Bounded wait for a vector compound holding the bank.
+  task automatic g_wait_busy(input string what);
+    int n;
+    begin
+      n = 0;
+      while (bank_busy_o == '0 && n < 200) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      g_require(bank_busy_o != '0, $sformatf("%s first compound reached the bank", what));
+    end
+  endtask
+
+  // Claim one bank through Context c's real second-requester port (bytes
+  // outside every window) and hold it until g_peer_release.
+  task automatic g_peer_claim(input int c, input logic [63:0] txn,
+                              input logic [BANK_W-1:0] bank);
+    begin
+      @(negedge clk);
+      spm_req_i[c] = '0;
+      spm_req_i[c].valid = 1'b1;
+      spm_req_i[c].write = 1'b1;
+      spm_req_i[c].txn_id = txn;
+      spm_req_i[c].seg_count = 1;
+      spm_req_i[c].seg_bank[0] = bank;
+      spm_req_i[c].seg_addr[0] = ADDR_W'(USER0 + 4096);
+      spm_req_i[c].seg_len[0] = SPM_LEN_W'(DATA_BYTES);
+      spm_req_i[c].wdata = ramp(8'h5E);
+      @(posedge clk);
+      check_bit(spm_rsp_o[c].ready, 1, $sformatf("G8 peer claim %0d on bank %0d admitted", txn, bank));
+      g_gen = spm_rsp_o[c].generation;
+      @(negedge clk);
+      spm_req_i[c].valid = 1'b0;
+      spm_req_i[c].fin_generation = g_gen;
+    end
+  endtask
+
+  // Complete the claimed peer access: one write beat, then the finish.
+  task automatic g_peer_release(input int c);
+    begin
+      spm_req_i[c].wvalid = 1'b1;
+      @(posedge clk);
+      check_bit(spm_rsp_o[c].wready, 1, "G8 peer write beat accepted");
+      @(negedge clk);
+      spm_req_i[c].wvalid = 1'b0;
+      spm_req_i[c].fvalid = 1'b1;
+      @(posedge clk);
+      check_bit(spm_rsp_o[c].done, 1, "G8 peer compound complete");
+      @(negedge clk);
+      spm_req_i[c].fvalid = 1'b0;
+      @(posedge clk);
+      check_bit(spm_rsp_o[c].fin_ack, 1, "G8 peer bank released");
+      @(negedge clk);
+      spm_req_i[c] = '0;
+      check_val64(spm_accepted_o[c], spm_terminal_o[c], "G8 peer credit closed");
+    end
+  endtask
+`endif
 
   // ---------------------------------------------------------------- test
   logic [255:0] row_a, row_b, got;
@@ -566,6 +855,10 @@ module tb_vec_dbus_bridge
     cancel_i = '0;
     br_cancel = '0;
     br_err_ready = '0;
+`ifdef CN_CU_MULTI
+    vec_finish_read_i = 1'b0;
+    g_rsp_hold = 1'b0;
+`endif
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
       req_i[c] = '0;
       cancel_generation_i[c] = '0;
@@ -1064,6 +1357,233 @@ module tb_vec_dbus_bridge
       bank_pressure(1'b0);
       bank_pressure(1'b1);
     end
+`ifdef CN_CU_MULTI
+    // ------------------------------------------------------------ T043-G
+    if (CONTEXT_COUNT > 1) begin
+      logic [255:0] g_row_c, g_row_d, g_row_e, g_row_f, g_exp;
+      // G0: V0-V13 ran with the selection off.
+      check_val(g_pub_bad, 32'd0, "G0 publication only at an owned release");
+      check_val(g_pub_cnt[0], 32'd0, "G0 default path ctx0 never publishes");
+      check_val(g_pub_cnt[1], 32'd0, "G0 default path ctx1 never publishes");
+      g_exp_pub[0] = 0;
+      g_exp_pub[1] = 0;
+      while (!br_drain[0] || !br_drain[1]) @(negedge clk);
+      cfg_install(0, 16'd1, 64, 0, "G0 ctx0 stripe64");
+      // Rows 0x300/0x320 and 0x340/0x360: halves of one 64-byte stripe each
+      // (banks 12 and 13); 0x400 was never written.
+      row_a = ramp(8'hD1);
+      row_b = ramp(8'hA3);
+      g_row_c = ramp(8'h5C);
+      g_row_d = ramp(8'h7B);
+      g_row_e = ramp(8'hE7);
+      g_row_f = ramp(8'h9E);
+      g_seq = 32'd200;
+
+      // G1: selection off keeps the empty-cursor cycle.
+      vec_beat(0, 16'd1, g_seq, 1'b1, 32'h0001_0300, 32'hFFFF_FFFF, row_a, got, lat_plain);
+      g_seq = g_seq + 1;
+      vec_beat(0, 16'd1, g_seq, 1'b1, 32'h0001_0320, 32'hFFFF_FFFF, row_b, got, lat_plain);
+      g_seq = g_seq + 1;
+      check_val(g_pub_cnt[0], 32'd0, "G1 default-path stores never publish");
+      g_row(0, 16'd1, 0, 32'h0001_0300, '1, row_a, 1, "G1 default-path read");
+
+      // G2: selection on; stores keep the hand-off and never publish.
+      @(negedge clk);
+      vec_finish_read_i = 1'b1;
+      g_row(0, 16'd1, 1, 32'h0001_0340, '1, g_row_c, 1, "G2 store");
+      g_row(0, 16'd1, 1, 32'h0001_0360, 32'h5555_5555, g_row_d, 4, "G2 split store");
+      // Read back the stored pieces: publication only at the fourth release.
+      g_exp = 256'd0;
+      for (int b = 0; b < 32; b += 2) g_exp[8*b +: 8] = g_row_d[8*b +: 8];
+      g_row(0, 16'd1, 0, 32'h0001_0360, 32'h5555_5555, g_exp, 4, "G2 split read");
+
+      // G3: neighbouring rows with distinct data, both owners at one address.
+      g_row(0, 16'd1, 0, 32'h0001_0300, '1, row_a, 1, "G3 ctx0 row A");
+      g_row(0, 16'd1, 0, 32'h0001_0320, '1, row_b, 1, "G3 ctx0 row B");
+      g_row(0, 16'd1, 0, 32'h0001_0300, '1, row_a, 1, "G3 ctx0 row A again");
+      g_row(0, 16'd1, 0, 32'h0001_0340, '1, g_row_c, 1, "G3 ctx0 row C");
+      g_row(1, 16'd2, 1, 32'h0001_0300, '1, g_row_e, 1, "G3 ctx1 store");
+      g_row(1, 16'd2, 0, 32'h0001_0300, '1, g_row_e, 1, "G3 ctx1 read");
+      g_row(0, 16'd1, 0, 32'h0001_0300, '1, row_a, 1, "G3 ctx0 row A after ctx1");
+
+      // G4: cancel driven in the exact final release cycle; matching gates.
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0340, 32'hFFFF_FFFF, 256'd0);
+      g_wait_rel(0, 1, "G4 matching cancel", g_rises);
+      cancel_i[0] = 1'b1;
+      cancel_generation_i[0] = 16'd1;
+      br_cancel[0] = 1'b1;
+      g_check_tail(0, 16'd1, g_seq, 1'b0, ISOLATED, ERR_NONE, g_row_c, 32'hFFFF_FFFF,
+                   "G4 matching cancel", got);
+      g_seq = g_seq + 1;
+      cancel_i[0] = 1'b0;
+      br_cancel[0] = 1'b0;
+      #1;
+      g_check_account(0, 1, 0, ISOLATED, "G4 matching cancel");
+      check_val64(stale_o[0], g_st, "G4 matching cancel is never stale");
+      // Stale generation: neither gates nor isolates; counted stale on 3 edges.
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0340, 32'hFFFF_FFFF, 256'd0);
+      g_wait_rel(0, 1, "G4 stale cancel", g_rises);
+      cancel_i[0] = 1'b1;
+      cancel_generation_i[0] = 16'd3;
+      br_cancel[0] = 1'b1;
+      g_check_tail(0, 16'd1, g_seq, 1'b1, COMPLETED, ERR_NONE, g_row_c, 32'hFFFF_FFFF,
+                   "G4 stale cancel", got);
+      g_seq = g_seq + 1;
+      cancel_i[0] = 1'b0;
+      br_cancel[0] = 1'b0;
+      g_check_account(0, 1, 1, COMPLETED, "G4 stale cancel");
+      check_val64(stale_o[0] - g_st, 64'd3, "G4 stale cancel counted on the three hand-off edges");
+
+      // G5: cancelled at an earlier release; the rest drains, last isolates.
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0360, 32'h5555_5555, 256'd0);
+      g_wait_rel(0, 1, "G5 previously cancelled", g_rises);
+      cancel_i[0] = 1'b1;
+      cancel_generation_i[0] = 16'd1;
+      br_cancel[0] = 1'b1;
+      // Only pulse the LSU input for one edge as in coral_tile_scalar_top.
+      // A level spanning the last release would mask loss of v_cancel.
+      @(negedge clk);
+      cancel_i[0] = 1'b0;
+      g_wait_rel(0, 3, "G5 previously cancelled", g_rises);
+      g_check_tail(0, 16'd1, g_seq, 1'b0, ISOLATED, ERR_NONE, g_exp, 32'h5555_5555,
+                   "G5 previously cancelled", got);
+      g_seq = g_seq + 1;
+      cancel_i[0] = 1'b0;
+      br_cancel[0] = 1'b0;
+      g_check_account(0, 4, 0, ISOLATED, "G5 previously cancelled");
+
+      // G6: establish that the row is unwritten before a partial store.
+      g_snap(0);
+      vec_beat(0, 16'd1, g_seq, 1'b0, 32'h0001_0400, 32'hFFFF_FFFF, 256'd0, got, lat_plain);
+      check_bit(got == 256'd0, 1'b1, "G6 precondition fault data zero");
+      err_consume(0, 1'b1, ERR_UNINITIALIZED, "G6 precondition uninitialized");
+      g_seq = g_seq + 1;
+      g_check_account(0, 1, 0, FAULTED, "G6 precondition");
+      g_row(0, 16'd1, 1, 32'h0001_0400, 32'h0000_FFFF, g_row_f, 1, "G6 half store");
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0400, 32'hFFFF_FFFF, 256'd0);
+      g_wait_rel(0, 1, "G6 uninitialized read", g_rises);
+      g_check_tail(0, 16'd1, g_seq, 1'b0, FAULTED, ERR_UNINITIALIZED, 256'd0, 32'h0000_FFFF,
+                   "G6 uninitialized read", got);
+      g_seq = g_seq + 1;
+      err_consume(0, 1'b1, ERR_UNINITIALIZED, "G6 uninitialized read");
+      g_check_account(0, 1, 0, FAULTED, "G6 uninitialized read");
+
+      // G7: issue gate; a never-issued request stays held with nothing.
+      @(negedge clk);
+      issue_enable_i = 1'b0;
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0300, 32'hFFFF_FFFF, 256'd0);
+      repeat (2) @(negedge clk);
+      for (int t = 0; t < 4; t++) begin
+        check_bit(bank_busy_o == '0, 1'b1, "G7 held request never reaches the bank");
+        check_bit(vec_rsp_valid_o[0], 1'b0, "G7 held request has no response");
+        check_bit(vdbus_ready, 1'b0, "G7 held request has no Core ready");
+        check_bit(br_outstanding[0], 1'b1, "G7 held request keeps the bridge busy");
+        check_bit(vec_busy_o[0], 1'b1, "G7 held request keeps W4 busy");
+        check_bit(g_pub[0], 1'b0, "G7 held request does not publish");
+        @(negedge clk);
+      end
+      check_val(g_pub_cnt[0], g_pb, "G7 held request publication count");
+      issue_enable_i = 1'b1;
+      g_wait_rel(0, 1, "G7 held request", g_rises);
+      g_check_tail(0, 16'd1, g_seq, 1'b1, COMPLETED, ERR_NONE, row_a, 32'hFFFF_FFFF,
+                   "G7 held request", got);
+      g_seq = g_seq + 1;
+      g_check_account(0, 1, 1, COMPLETED, "G7 held request");
+      // A begun compound drains its three later bank accesses under the gate.
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0360, 32'h5555_5555, 256'd0);
+      g_wait_busy("G7 begun compound");
+      issue_enable_i = 1'b0;
+      g_wait_rel(0, 4, "G7 begun compound", g_rises);
+      check_val(g_rises, 32'd3, "G7 three later compounds claimed the bank under the closed gate");
+      g_check_tail(0, 16'd1, g_seq, 1'b1, COMPLETED, ERR_NONE, g_exp, 32'h5555_5555,
+                   "G7 begun compound", got);
+      g_seq = g_seq + 1;
+      issue_enable_i = 1'b1;
+      g_check_account(0, 4, 1, COMPLETED, "G7 begun compound");
+
+      // G8: held response, backpressure both sides; a peer holds bank 12 first.
+      g_peer_claim(1, 64'd201, BANK_W'(12));
+      g_snap(0);
+      g_present(0, 16'd1, g_seq, 1'b0, 32'h0001_0300, 32'hFFFF_FFFF, 256'd0);
+      // W4 presents the compound; the bank refuses it while the peer holds.
+      n = 0;
+      while (!(dut.vec_on[0] && !dut.breq_ready[0]) && n < 50) begin
+        @(negedge clk);
+        n = n + 1;
+      end
+      g_require(dut.vec_on[0] && !dut.breq_ready[0], "G8 vector compound waits for the peer's bank");
+      check_bit(bank_busy_o[12], 1'b1, "G8 peer holds the vector row's bank");
+      check_bit(vec_rsp_valid_o[0], 1'b0, "G8 no response while the bank is held");
+      check_bit(vdbus_ready, 1'b0, "G8 no Core ready while the bank is held");
+      check_bit(g_pub[0], 1'b0, "G8 no publication while the bank is held");
+      // Consumer side: withhold the W4 -> bridge transfer until released.
+      g_rsp_hold = 1'b1;
+      g_peer_release(1);
+      g_wait_rel(0, 1, "G8 held response", g_rises);
+      check_bit(g_pub[0], 1'b1, "G8 publication in the release cycle");
+      check_val64(vec_accepted_o[0], g_va + 64'd1, "G8 accepted before the release");
+      check_val64(vec_terminal_o[0], g_vt, "G8 terminal waits for the transfer");
+      for (int t = 0; t < 3; t++) begin
+        @(negedge clk);
+        check_bit(vec_rsp_valid_o[0], 1'b1, "G8 held response stays valid");
+        check_bit(vec_rsp_o[0].final_state == COMPLETED, 1'b1, "G8 held response state");
+        check_bit(vec_rsp_o[0].data == row_a, 1'b1, "G8 held response data");
+        check_bit(vec_rsp_o[0].bmask == 32'hFFFF_FFFF, 1'b1, "G8 held response mask");
+        check_val(vec_rsp_o[0].owner.owner_op_seq, g_seq, "G8 held response owner");
+        check_bit(vdbus_ready, 1'b0, "G8 no Core ready while held");
+        check_bit(br_outstanding[0], 1'b1, "G8 bridge waits for the transfer");
+        check_bit(vec_busy_o[0], 1'b1, "G8 W4 busy while parked");
+        check_bit(vec_req_ready_o[0], 1'b0, "G8 no new request while parked");
+        check_val64(vec_terminal_o[0], g_vt, "G8 terminal still waits for the transfer");
+        check_bit(bank_busy_o == '0, 1'b1, "G8 bank free while the response is held");
+      end
+      // The bank release is independent of the held transfer: a second peer
+      // claim on the same bank is admitted now.
+      g_peer_claim(1, 64'd202, BANK_W'(12));
+      // Release the consumer: the transfer happens in this cycle.
+      g_rsp_hold = 1'b0;
+      @(negedge clk);
+      check_bit(vdbus_ready, 1'b1, "G8 Core ready one cycle after the transfer");
+      check_bit(vdbus_rdata == row_a, 1'b1, "G8 Core data in the ready cycle");
+      check_bit(vec_rsp_valid_o[0], 1'b0, "G8 response transferred exactly once");
+      check_val64(vec_terminal_o[0], g_vt + 64'd1, "G8 one terminal after the transfer");
+      check_bit(vec_busy_o[0], 1'b0, "G8 W4 idle after the transfer");
+      check_bit(br_outstanding[0], 1'b0, "G8 bridge completed after the transfer");
+      check_bit(br_drain[0], 1'b1, "G8 bridge drained after the transfer");
+      check_val64(br_completed[0], g_bc + 64'd1, "G8 bridge completion count");
+      got = vdbus_rdata;
+      @(negedge clk);
+      vdbus_valid = 1'b0;
+      check_bit(vdbus_ready, 1'b0, "G8 Core ready is one cycle");
+      check_bit(vdbus_rdata == row_a, 1'b1, "G8 Core data register holds through the read cycle");
+      g_seq = g_seq + 1;
+      g_peer_release(1);
+      g_check_account(0, 1, 1, COMPLETED, "G8 held response");
+      // Independent path: the scalar LSU reads the vector-written bytes.
+      scalar_do(0, 16'd1, g_seq, 32'h0001_0300, 32'd0, 1'b0, sd, sf, "G8 scalar cross-check");
+      g_seq = g_seq + 1;
+      check_val(sd, 32'hD4D3_D2D1, "G8 bank holds the vector-written bytes");
+
+      // G9: stale generation still faults ERR_OWNER without a bank access.
+      g_snap(0);
+      vec_beat(0, 16'd7, g_seq, 1'b0, 32'h0001_0300, 32'hFFFF_FFFF, 256'd0, got, lat_plain);
+      check_bit(got == 256'd0, 1'b1, "G9 stale generation data zero");
+      err_consume(0, 1'b1, ERR_OWNER, "G9 stale generation");
+      g_seq = g_seq + 1;
+      g_check_account(0, 0, 0, FAULTED, "G9 stale generation");
+
+      check_val(g_pub_bad, 32'd0, "G publication only at an owned release");
+      check_val(g_pub_cnt[0], g_exp_pub[0], "G ctx0 publication total");
+      check_val(g_pub_cnt[1], g_exp_pub[1], "G ctx1 publication total");
+      $display("C048_G tb_vec_dbus_bridge ctx0=%0d ctx1=%0d", g_pub_cnt[0], g_pub_cnt[1]);
+    end
+`endif
 
     // ---------------------------------------------------------------- end
     repeat (4) @(negedge clk);

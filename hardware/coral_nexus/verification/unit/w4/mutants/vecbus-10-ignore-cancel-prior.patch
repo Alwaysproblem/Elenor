@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -992,7 +992,7 @@
+                             && ((v_bmask[c] & v_wmask[c]) == v_wmask[c])
+                             && (c_valid[c] && (v_owner[c].ctx_slot == 32'(c))
+                                 && (v_owner[c].ctx_generation == c_gen[c]))
+-                            && !v_cancel[c]
++                            && 1'b1
+                             && !cxl_eff[c];
+     end
+   end

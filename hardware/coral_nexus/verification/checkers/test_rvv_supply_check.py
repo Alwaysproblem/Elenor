@@ -97,9 +97,9 @@ def _vector(*, store: bool = False, split: bool = False, epoch: int = 8) -> list
   return rows
 
 
-def _stream(tmp_path: Path, rows: list[Row], **trailer: Any) -> Path:
+def _stream(tmp_path: Path, rows: list[Row], *, trial: str = "R", **trailer: Any) -> Path:
   path = tmp_path / "supply.jsonl"
-  header = {
+  header: Row = {
     "schema": "cn_probe_rvv_supply/v1",
     "run": _RUN,
     "tile": 0,
@@ -107,6 +107,8 @@ def _stream(tmp_path: Path, rows: list[Row], **trailer: Any) -> Path:
     "banks": 16,
     "dp_lanes": 3,
   }
+  if trial == "G":
+    header.update(schema="cn_probe_rvv_supply/v2", trial=trial)
   end = {"event": "end", "records": len(rows), "complete": True, "first_edge": 1, "last_edge": len(rows)}
   end.update(trailer)
   with path.open("w", encoding="utf-8") as stream:
@@ -115,8 +117,8 @@ def _stream(tmp_path: Path, rows: list[Row], **trailer: Any) -> Path:
   return path
 
 
-def _ledger(rows: list[Row]) -> Row:
-  ledger = SupplyLedger({0: 2, 1: 5})
+def _ledger(rows: list[Row], *, trial: str = "R") -> Row:
+  ledger = SupplyLedger({0: 2, 1: 5}, trial=trial)
   for row in rows:
     ledger.step(row)
   return ledger.finish()
@@ -315,3 +317,116 @@ def test_supply_window_must_close_before_last_row_is_credited(tmp_path: Path) ->
     stream.write(b"{}\n")
   with pytest.raises(CaptureError, match="INCOMPLETE: extra bytes"):
     next(iter_supply(path, run=_RUN, last_edge=1))
+
+
+def _finish_read(*, split: bool = False, epoch: int = 8, word: int = 7) -> list[Row]:
+  rows = _vector(split=split, epoch=epoch)
+  last = max(i for i, row in enumerate(rows) if row["bank"] and row["bank"][0]["finish"])
+  del rows[last + 1]  # No empty acquisition between release and the registered W4 response.
+  rows.append(_row(len(rows) + 1))
+  for i, row in enumerate(rows):
+    row.update(edge=i + 1, read_publish=(1 << _OWNER["ctx"]) if i == last else 0, read_data=None)
+    if row["bus"] and row["bus"]["reply"]:
+      row["bus"]["reply"]["data"] = [word] * 8
+  rows[-1]["read_data"] = [word] * 8
+  return rows
+
+
+def test_final_release_does_not_skip_hold_or_core_data_cycle(tmp_path: Path) -> None:
+  rows = _finish_read(split=True)
+  second = _finish_read(epoch=10, word=9)
+  # The next command may appear on the preceding read's data cycle.
+  second[0]["read_data"] = rows.pop()["read_data"]
+  for row in second:
+    row["edge"] = len(rows) + 1
+    rows.append(row)
+  path = _stream(tmp_path, rows, trial="G")
+  facts = _ledger(list(iter_supply(path, run=_RUN, last_edge=len(rows), trial="G")), trial="G")
+  a, b = facts["vectors"]
+  assert [c["data_edges"] for c in a["compounds"]] == [[10, 11, 12, 13], [19]]
+  for beat, word in ((a, 7), (b, 9)):
+    release = beat["compounds"][-1]["finish_edge"]
+    assert beat["reply_offer_edge"] == release + 1
+    assert beat["hold_edges"] == [release + 1, release + 2]
+    assert beat["reply_edge"] == release + 4
+    assert beat["ready_edge"] == release + 5
+    assert beat["read_data_edge"] == release + 6
+    assert beat["reply_data"] == [word] * 8
+  assert b["offer_edge"] == a["read_data_edge"]
+  assert facts["summary"]["peak_outstanding"] == 1
+  rows[a["read_data_edge"] - 1]["read_data"] = b["reply_data"]
+  with pytest.raises(CaptureError, match="FAIL:"):
+    _ledger(rows, trial="G")
+
+
+@pytest.mark.parametrize("change", ["missing", "peer", "both", "early", "held", "late", "empty", "extra"])
+def test_read_shortcut_requires_exact_last_finish_and_data_cycle(change: str) -> None:
+  rows = _finish_read(split=True)
+  first, last = [r for r in rows if r["bank"] and r["bank"][0]["finish"]]
+  if change == "early":
+    first["read_publish"] = last["read_publish"]
+  elif change in ("missing", "peer", "both"):
+    last["read_publish"] = {"missing": 0, "peer": 1, "both": 3}[change]
+  elif change == "held":
+    rows[-5]["bus"]["ready"] = 1
+  elif change == "late":
+    # A syntactically valid v2 stream must not accept the old timing.
+    delayed = dict(rows[last["edge"]], bus=dict(rows[last["edge"]]["bus"], reply=None))
+    rows.insert(last["edge"], delayed)
+    for edge, row in enumerate(rows, 1):
+      row["edge"] = edge
+  elif change == "empty":
+    rows[-1]["read_data"] = None
+  else:
+    rows[-2]["read_data"] = rows[-1]["read_data"]
+  with pytest.raises(CaptureError, match="FAIL:"):
+    _ledger(rows, trial="G")
+
+
+def test_g_store_cannot_borrow_early_publication_or_return_data() -> None:
+  rows = [dict(r, read_publish=0, read_data=None) for r in _vector(store=True, split=True)]
+  (store,) = _ledger(rows, trial="G")["vectors"]
+  finish = store["compounds"][-1]["finish_edge"]
+  assert store["reply_offer_edge"] == finish + 2 and store["ready_edge"] == finish + 3
+  rows[finish - 1]["read_publish"] = 2
+  with pytest.raises(CaptureError, match="FAIL:"):
+    _ledger(rows, trial="G")
+  rows[finish - 1]["read_publish"] = 0
+  rows.append(dict(_row(len(rows) + 1), read_publish=0, read_data=[0] * 8))
+  with pytest.raises(CaptureError, match="FAIL:"):
+    _ledger(rows, trial="G")
+
+
+@pytest.mark.parametrize(("written", "expected"), [("R", "G"), ("G", "R"), ("G", "H")])
+def test_supply_timing_is_selected_by_caller_not_capture(
+  tmp_path: Path, written: str, expected: str
+) -> None:
+  rows = _finish_read() if written == "G" else _vector()
+  with pytest.raises(CaptureError, match="INCOMPLETE:"):
+    next(iter_supply(_stream(tmp_path, rows, trial=written), run=_RUN, last_edge=len(rows), trial=expected))
+
+
+@pytest.mark.parametrize("trial", ["R", "H"])
+def test_relabeling_g_as_legacy_still_rejects_the_early_reply(tmp_path: Path, trial: str) -> None:
+  rows = _finish_read(split=True)
+  for row in rows:
+    del row["read_publish"], row["read_data"]
+  legacy = list(iter_supply(_stream(tmp_path, rows), run=_RUN, last_edge=len(rows), trial=trial))
+  with pytest.raises(CaptureError, match=r"FAIL: .*premature W4 reply"):
+    _ledger(legacy, trial=trial)
+
+
+@pytest.mark.parametrize(
+  ("field", "value"),
+  [("read_publish", False), ("read_publish", 4), ("read_data", [0] * 7), ("read_data", [0] * 7 + [True])],
+)
+def test_publication_evidence_is_width_checked(tmp_path: Path, field: str, value: Any) -> None:
+  row = dict(_row(1), read_publish=0, read_data=None)
+  row[field] = value
+  with pytest.raises(CaptureError, match="INCOMPLETE:"):
+    next(iter_supply(_stream(tmp_path, [row], trial="G"), run=_RUN, last_edge=1, trial="G"))
+
+
+def test_trailer_on_ready_is_missing_a_read_sample() -> None:
+  with pytest.raises(CaptureError, match="INCOMPLETE:"):
+    _ledger(_finish_read()[:-1], trial="G")

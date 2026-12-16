@@ -214,6 +214,7 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
   sim->top->cu_consume_hold_i = 0;
 #if !defined(CN_CU_R5_EXEC)
   sim->top->rvv_cfg_trial_i = 0;
+  sim->top->rvv_read_trial_i = 0;
 #endif
 #endif
   cu_exec_clear_table_pins(sim->top);
@@ -303,6 +304,7 @@ int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
   top.clk = 0;
 #if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
   top.rvv_cfg_trial_i = 0;
+  top.rvv_read_trial_i = 0;
 #endif
   top.rst_n = 1;
   top.eval();

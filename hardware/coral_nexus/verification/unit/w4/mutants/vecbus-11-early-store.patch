@@ -1,0 +1,13 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -988,8 +988,8 @@
+       vec_read_publish[c] = vec_finish_read
+                             && ((v_state[c] == V_FIN) && vec_rel[c])
+                             && (v_cursor[c] == 6'(VEC_BYTES))
+-                            && !v_write[c]
+-                            && ((v_bmask[c] & v_wmask[c]) == v_wmask[c])
++                            && 1'b1
++                            && 1'b1
+                             && (c_valid[c] && (v_owner[c].ctx_slot == 32'(c))
+                                 && (v_owner[c].ctx_generation == c_gen[c]))
+                             && !v_cancel[c]

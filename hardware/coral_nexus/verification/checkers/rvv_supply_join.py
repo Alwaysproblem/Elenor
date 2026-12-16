@@ -633,13 +633,17 @@ def _memory(owners: dict[int, _Owner], result: _Row, stores: dict[int, _Row]) ->
       ctx, seq = r["ctx"], r["seq"]
       op = _parent(owners, ctx, seq, r["pc"], r["launch_edge"])
       owner = owners[ctx]
+      end = r["ready_edge"] if vector else r["reply_edge"]
+      # Under G the Core takes its read data one edge after ready. That edge, not only the
+      # bridge completion, must still precede the parent's retirement.
       if (
         op.addr is None
         or vector != (op.form in _VECTOR)
         or r["write"] != (op.form in ("sw", "sh", "vse16.v", "vse16.v.masked"))
         or r["gen"] != owner.gen
         or r["sub"] != 0
-        or (r["ready_edge"] if vector else r["reply_edge"]) > op.retire
+        or end > op.retire
+        or (vector and not r["write"] and r.get("read_data_edge", end) > op.retire)
       ):
         fail(f"memory owner, opcode or retirement mismatch ctx{ctx} seq {seq}")
       r["issue_edge"] = op.issue
@@ -716,8 +720,17 @@ def _cross_owner(vectors: list[_Row]) -> _Row:
 
 
 def join_supply(
-  passive: Path, run: str, programs: dict[int, tuple[int, bytes]], expected: dict[int, int] | None
+  passive: Path,
+  run: str,
+  programs: dict[int, tuple[int, bytes]],
+  expected: dict[int, int] | None,
+  *,
+  trial: str = "R",
 ) -> _Row:
+  # The caller's authenticated invocation selects the supply grammar. R and H share the
+  # original v1 rows; nothing is inferred from a captured header or from an observed timing.
+  if trial not in ("R", "H", "G"):
+    raise CaptureError("input_error", "invalid supply trial")
   window = _load_json_strict(passive / "window.json")
   status = window.get("status")
   if (
@@ -772,10 +785,10 @@ def join_supply(
   if meta["vlenb"] != 16:
     raise CaptureError("input_error", "unsupported FALU VLENB")
   dp = _Dispatch(owners, uops)
-  ledger = SupplyLedger(gens)
+  ledger = SupplyLedger(gens, trial=trial)
   issues = _issues(probe / "issue_raw.jsonl", last)
   stores: dict[int, _Row] = {}
-  for row in iter_supply(probe / "rvv_supply.jsonl", run=run, last_edge=last):
+  for row in iter_supply(probe / "rvv_supply.jsonl", run=run, last_edge=last, trial=trial):
     edge = row["edge"]
     svc = next(service, None)
     if not svc or svc["edge"] != edge:

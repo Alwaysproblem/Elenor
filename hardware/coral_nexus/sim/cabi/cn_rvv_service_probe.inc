@@ -42,13 +42,9 @@ bool cn_rvv_supply_open(CnSim* sim, const char* dir, const char* run) {
     std::fprintf(stderr, "cn041 probe: cannot create %s\n", path);
     return false;
   }
-  char header[192];
-  std::snprintf(header, sizeof(header),
-      "{\"schema\":\"cn_probe_rvv_supply/v1\",\"run\":\"%s\",\"tile\":0,"
-      "\"contexts\":2,\"banks\":16,\"dp_lanes\":3}", run);
-  uint64_t count = 0;
-  return cn041_write(s.supply_file, s.supply_err, count, header) &&
-         std::fflush(s.supply_file) == 0;
+  // Both headers are written at the first P1 row with this retained token.
+  std::memcpy(s.supply_run, run, sizeof(s.supply_run));
+  return true;
 #else
   std::fprintf(stderr, "cn041 probe: rvv_supply requires CN_VME_NATIVE\n");
   return false;
@@ -58,7 +54,7 @@ bool cn_rvv_supply_open(CnSim* sim, const char* dir, const char* run) {
 // The supply stream has already authenticated the native C2 geometry and
 // the lowercase run token. Require both the provider and the actual DUT to
 // be the original N3, not an R5 or differently sized execution variant.
-bool cn_rvv_wait_open(CnSim* sim, const char* dir, const char* run) {
+bool cn_rvv_wait_open(CnSim* sim, const char* dir) {
 #if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
   if (CN_CU_INSTANCES != 3 || sim->top->cu_hw_instances_o32 != 3 ||
       sim->top->cu_hw_tiles_o32 != 1 || sim->top->cu_hw_contexts_o32 != 2) {
@@ -78,9 +74,6 @@ bool cn_rvv_wait_open(CnSim* sim, const char* dir, const char* run) {
     return false;
   }
   s.wait_path = path;
-  // Trial selection is still open at construction. Retain the authenticated
-  // token, not a borrowed environment pointer, until the first P1 sample.
-  std::memcpy(s.wait_run, run, sizeof(s.wait_run));
   return true;
 #else
   std::fprintf(stderr, "cn041 probe: rvv_wait requires original CN_CU_MULTI N3\n");
@@ -101,7 +94,7 @@ bool cn_rvv_service_open(CnSim* sim, const char* dir) {
     sim->rvv_service.supply_err = true;
     return false;
   }
-  if (wait && !cn_rvv_wait_open(sim, dir, wait)) {
+  if (wait && !cn_rvv_wait_open(sim, dir)) {
     sim->rvv_service.wait_err = true;
     return false;
   }
@@ -222,6 +215,23 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
                  (unsigned long long)edge);
     return;
   }
+  // bp_tick has matched the consumed selector to the cold single selection,
+  // so it never changes within the stream. Only G writes v2.
+  const bool read_trial =
+      root->coral_tile_scalar_top__DOT__cnpr_rvv_read_trial != 0u;
+  if (edge == 1) {
+    char header[192];
+    std::snprintf(header, sizeof(header),
+        "{\"schema\":\"cn_probe_rvv_supply/v%u\",\"run\":\"%s\",\"tile\":0,"
+        "\"contexts\":2,\"banks\":16,\"dp_lanes\":3%s}",
+        read_trial ? 2u : 1u, s.supply_run, read_trial ? ",\"trial\":\"G\"" : "");
+    uint64_t count = 0;
+    if (!cn041_write(s.supply_file, s.supply_err, count, header) ||
+        std::fflush(s.supply_file) != 0) {
+      s.supply_err = true;
+      return;
+    }
+  }
   RvvSupplyLine out;
   out << "{\"edge\":" << edge << ",\"lsu_valid\":" << TAP(lsu_valid)
       << ",\"lsu_ready\":" << TAP(lsu_ready) << ",\"dp\":[";
@@ -326,7 +336,24 @@ void cn_rvv_supply_tick(CnSim* sim, uint64_t edge) {
         << ",\"ready\":" << bit(TAP(response_ready), c) << "}";
     comma = true;
   }
-  out << "],\"outstanding\":" << TAP(outstanding) << "}";
+  out << "],\"outstanding\":" << TAP(outstanding);
+  if (read_trial) {
+    // v2: the actual W4 gate and the read data after an accepted read beat.
+    out << ",\"read_publish\":" << TAP(read_publish) << ",\"read_data\":";
+    if (s.supply_read_pending) {
+      out << "[";
+      for (unsigned w = 0; w < 8; ++w) {
+        if (w) out << ",";
+        out << cn041_bits(TAP(bus_rdata), 32u * w, 32u);
+      }
+      out << "]";
+    } else {
+      out << "null";
+    }
+    // The next row owes the read data after a read beat accepted at this P1.
+    s.supply_read_pending = TAP(bus_valid) && TAP(bus_ready) && !TAP(bus_write);
+  }
+  out << "}";
   if (!out.next) {
     s.supply_err = true;
     std::fprintf(stderr, "cn041 probe: rvv_supply row overflow at edge %llu\n",
@@ -353,7 +380,7 @@ void cn_rvv_wait_tick(CnSim* sim, uint64_t edge) {
     char header[192];
     std::snprintf(header, sizeof(header),
         "{\"schema\":\"cn_probe_rvv_wait/v%u\",\"run\":\"%s\",\"tile\":0,"
-        "\"contexts\":2,\"instances\":3%s}", trial ? 2u : 1u, s.wait_run,
+        "\"contexts\":2,\"instances\":3%s}", trial ? 2u : 1u, s.supply_run,
         trial ? ",\"trial\":\"H\"" : "");
     uint64_t count = 0;
     if (!cn041_write(s.wait_file, s.wait_err, count, header) ||
@@ -595,6 +622,12 @@ void cn_rvv_service_close(CnSim* sim) {
   }
   auto& s = sim->rvv_service;
   if (s.supply_file) {
+    // An accepted read beat owes exactly one following read-data sample.
+    if (s.supply_read_pending) {
+      s.supply_err = true;
+      std::fprintf(stderr,
+          "cn041 probe: rvv_supply ends before its trailing read-data sample\n");
+    }
     if (sim->probe.active && !s.supply_err && !s.err && !s.uop_err &&
         !sim->probe.issue_err && sim->posedges && s.supply_records == sim->posedges &&
         s.records == sim->posedges && std::fflush(s.supply_file) == 0) {
@@ -614,6 +647,7 @@ void cn_rvv_service_close(CnSim* sim) {
       std::fprintf(stderr, "cn041 probe: rvv_supply close failure\n");
     }
     s.supply_file = nullptr;
+    s.supply_read_pending = false;
   }
 #if defined(CN_CU_MULTI) && !defined(CN_CU_R5_EXEC)
   if (s.wait_file) {

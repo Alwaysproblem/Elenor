@@ -269,6 +269,7 @@ wire [31:0] cnpr_supply_bus_pc /*verilator public_flat*/ = vdbus_pc;
 wire [31:0] cnpr_supply_bus_addr /*verilator public_flat*/ = vdbus_addr;
 wire cnpr_supply_bus_write /*verilator public_flat*/ = vdbus_write;
 wire [31:0] cnpr_supply_bus_mask /*verilator public_flat*/ = vdbus_wmask;
+wire [255:0] cnpr_supply_bus_rdata /*verilator public_flat*/ = vdbus_rdata;
 wire [2:0] cnpr_supply_state /*verilator public_flat*/ = u_vec_bridge.st;
 wire [CONTEXT_COUNT-1:0] cnpr_supply_outstanding /*verilator public_flat*/ = vec_outstanding;
 wire [CONTEXT_COUNT-1:0] cnpr_supply_launch /*verilator public_flat*/ = vec_valid;
@@ -298,6 +299,19 @@ wire [CONTEXT_COUNT-1:0] cnpr_supply_data_fire /*verilator public_flat*/ = u_lsu
     ((u_lsu.br_valid & u_lsu.br_ready) | (u_lsu.bw_valid & u_lsu.bw_ready));
 wire [CONTEXT_COUNT-1:0] cnpr_supply_done /*verilator public_flat*/ = u_lsu.vec_done;
 wire [CONTEXT_COUNT-1:0] cnpr_supply_finish /*verilator public_flat*/ = u_lsu.vec_rel;
+
+// T043-G: the W4 final-read gate of this edge and the selector as its consumer
+// (the LSU input) carries it; compile-checked zeros outside CN_CU_MULTI.
+`ifdef CN_CU_MULTI
+wire [CONTEXT_COUNT-1:0] cnpr_supply_read_publish /*verilator public_flat*/ =
+    u_lsu.vec_read_publish;
+wire cnpr_rvv_read_trial /*verilator public_flat*/ = u_lsu.vec_finish_read_i;
+`else
+wire [CONTEXT_COUNT-1:0] cnpr_supply_read_publish /*verilator public_flat*/ =
+    {CONTEXT_COUNT{1'b0}};
+wire cnpr_rvv_read_trial /*verilator public_flat*/ = 1'b0;
+`endif
+
 wire [87:0] cnpr_supply_bank_owner [CONTEXT_COUNT] /*verilator public_flat*/;
 wire [63:0] cnpr_supply_txn [CONTEXT_COUNT] /*verilator public_flat*/;
 wire [63:0] cnpr_supply_epoch [CONTEXT_COUNT] /*verilator public_flat*/;
