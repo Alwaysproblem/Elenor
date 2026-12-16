@@ -24,6 +24,7 @@ from hardware.coral_nexus.verification.checkers.rvv_widen_check import check_imp
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v2 as observation
 from pipeline_validator.compiler import compile_program
 from pipeline_validator.config import HardwareConfig, SimConfig
+from pipeline_validator.cosim.admission import AdmissionTicket
 from pipeline_validator.cosim.cu_capture import (
   N1_LIMITS,
   admission_record,
@@ -357,7 +358,7 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
   n1_pe = n1_pe_bound(prepared)
   dest.mkdir(parents=True)
   passive = normal is not None
-  sidecars = not row.cu or row.workload in ("short_tail", "fused")
+  sidecars = not row.cu or row.workload in ("short_tail", "fused", "peak")
   probe = probe_env(dest / "probe") if passive and sidecars else contextlib.nullcontext()
   with probe:
     port = WorkloadPort(prepared.library, dest, record_boundary=True, **prepared.provider_args)
@@ -402,6 +403,20 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
           identity=identities[wave.slot],
           descriptors=tuple(launch_descriptors(role)),
         )
+      if row.workload == "peak" and len(row.waves) > 1:
+        # Cold installs serialize. Use the host FINAL policy, not a delay in
+        # either program or a forced VME mapping. This callback runs only for
+        # real tickets whose own PROGRAM_READY has already crossed the wire.
+        ready: dict[int, AdmissionTicket] = {}
+
+        def release_cohort(ticket: AdmissionTicket, _cycle: int) -> bool:
+          ordinal = ticket.key.dispatch_ordinal
+          ready[ordinal] = ticket
+          return len(ready) == len(row.waves) and (
+            ordinal == 0 or "TASK_COMMIT_FINAL" in ready[ordinal - 1].stage_seq
+          )
+
+        group.admission.final_issue_policy = release_cohort
       for name, data in prepared.seeds.items():
         store.seed_hbm(prepared.bindings[name].base_iova, data)
       store.validate_seed_coverage()

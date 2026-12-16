@@ -37,6 +37,7 @@ from pipeline_validator.package.cu_progress import _PARENTS, _family_modes, _for
 from pipeline_validator.package.loader import LoadedPackage
 
 if TYPE_CHECKING:
+  from hardware.coral_nexus.verification.checkers.cu_peak_plan import Program
   from hardware.coral_nexus.verification.checkers.cu_workload_schedule import WaveSpec
 
 
@@ -79,6 +80,8 @@ class _Task:
     pkg: LoadedPackage,
     proof: dict,
     target: work.Target,
+    *,
+    calibration: Program | None = None,
   ) -> None:
     self.wave = wave
     self.owner = owner_key(admission["owner"])
@@ -103,7 +106,9 @@ class _Task:
     self.actions = policy["actions"]
     self.ordinals = [i for i, a in enumerate(self.actions) if a["kind"] == "chain"]
     self.r5 = policy["schema"] == R5_SCHEMA
-    if self.r5:
+    if calibration is not None:
+      self._calibrate(calibration)
+    elif self.r5:
       (spec,) = policy["chains"]
       self.m, self.n, self.k = spec["m"], spec["n"], spec["k"]
       self.family, self.tk = spec["family"], 1
@@ -136,6 +141,28 @@ class _Task:
     self.pending: dict[int, tuple[int, int, _Block | None]] = {}
     self.fires: list[work.Fire] = []
     self.count = 0
+
+  def _calibrate(self, program: Program) -> None:
+    """T043-P: take the geometry only from the explicit diagnostic program and bind it to the seal."""
+    policy = self.policy
+    self.family = "c048_tm12" if program.mode == "BF16-TAIL" else "reference"
+    self.m, self.n, self.tk, self.k = program.m, program.tn, program.tk, program.k
+    if (
+      self.r5 != program.r5
+      or (self.target.name, self.target.mode, self.target.instances)
+      != (program.target, program.mode, program.n)
+      or policy["schema"] != (R5_SCHEMA if program.r5 else OPERATION_SCHEMA if self.multi else SCHEMA)
+      or self.wave.case.blocks != program.chains
+      or len(self.ordinals) != program.chains
+    ):
+      raise CaptureError("input_error", "T043-P calibration program differs from its sealed policy")
+    if program.r5:
+      shape = self.family, self.m, self.n, self.k
+      chains = policy["chains"]
+      if len(chains) != program.chains or any(
+        (c["family"], c["m"], c["n"], c["k"]) != shape for c in chains
+      ):
+        raise CaptureError("input_error", "T043-P calibration chains differ from the sealed R5 policy")
 
   def retire(self, edge: int, r: dict) -> None:
     seq, word = r["op_seq"], r["instruction"]
@@ -429,6 +456,8 @@ def _tasks(
   window: dict,
   boundary: dict,
   manifest: dict,
+  *,
+  calibration: Mapping[str, Program] | None = None,
 ) -> dict[tuple[int, ...], _Task]:
   n = uint(target["capabilities"], "physical_instance_count")
   if not 1 <= n <= 3 or not waves or len({w.wave_id for w in waves}) != len(waves):
@@ -446,8 +475,15 @@ def _tasks(
     ):
       raise CaptureError("input_error", "wrong CU slot, capability, program class or progress digest")
     mode = "BF16-TAIL" if kernel["setup_policy"]["schema"] == R5_SCHEMA else "BF16-MAC-TK2"
+    program = calibration.get(slot) if calibration is not None else None
+    if calibration is not None and (program is None or program.n != n or program.target != target["name"]):
+      raise CaptureError("input_error", "T043-P calibration slot, target or instance count differs")
     targets[slot] = work.Target(
-      target["name"], mode, manifest["library_sha256"], n, target["capabilities_sha256"]
+      target["name"],
+      mode if program is None else program.mode,
+      manifest["library_sha256"],
+      n,
+      target["capabilities_sha256"],
     )
   bounds = {(uint(w, "ctx_slot"), uint(w, "ctx_generation")): w for w in events(boundary, "wave_windows")}
   scheduled = dict(enumerate(waves))
@@ -465,9 +501,19 @@ def _tasks(
       or w["warmup"] is not wave.warmup
     ):
       fail("wave boundary, admission or dispatch ordinal mismatch")
-    tasks[owner] = _Task(wave, admission, w, packages[wave.slot], progress[wave.slot], targets[wave.slot])
+    tasks[owner] = _Task(
+      wave,
+      admission,
+      w,
+      packages[wave.slot],
+      progress[wave.slot],
+      targets[wave.slot],
+      calibration=None if calibration is None else calibration[wave.slot],
+    )
   if scheduled or bounds or len(boundary["wave_windows"]) != len(waves):
     _missing("incomplete CU wave admissions or boundaries")
+  if calibration is not None and len(calibration) != len(targets):
+    raise CaptureError("input_error", "T043-P calibration names an unused slot")
   owners = {o[1:3]: t for o, t in tasks.items()}
   status = window["status"]["0"]
   for edge, r in iter_retirements_raw(

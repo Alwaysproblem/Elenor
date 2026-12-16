@@ -209,3 +209,46 @@ PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
 ```
 
 [收据](../../../out/coral_nexus/T043N/mask-TNjQYe/receipt.json) SHA-256 `99a0ea6a858dfc71ca8396faa00aaa0da53eaabc3fe8e0378a7221edf95ccd8d`。归档 `~/.local/share/coral-nexus/archives/T043N/mask-TNjQYe-1.tar.gz`，SHA-256 `5e835d5473d35db54e31119e6a06ef7c8c68fc358e5b25521444d0437fbf9f70`。空目录解包后从解包根执行 `bash out/coral_nexus/T043N/mask-TNjQYe/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；166 项缺件均指名拒绝，49 项原始证据反例复现。复算不重建 RTL，不重跑仿真或 Lean。
+
+### T043-P：逐实例连续发起
+
+**24 对都能复评，不等于 24 对都达到峰值。** [完整试验表](../../../out/coral_nexus/T043P/peak-P34iis/gates/replay.json)中，N=1 的 4 对、N=2 的 8 对和 N=3 的 9 对达到规定间隔。按同库、同模式要求每个编号均达到时，12 组有 9 组满足。另 3 组的缺口都在 N=3 实例 2。所有结果仅用于原版诊断；未批准峰值分母，未算候选利用率。
+
+[采集前的约束](../../../out/coral_nexus/T043P/peak-P34iis/scope.txt)锁定每条链 4 个不同 K 步、满 TN=16。先验两槽 ELF 和 Loader 证明，再按 [PE 读端](../../../hardware/coral_nexus/verification/checkers/cu_peak_check.py)核对完整指令、E2 后同 lane 同 tag 的模式检查、实际授权、掩码、每象限偏斜和结清。N=1 另读同一次运行的物理掩码流。只计被测链，以首象限首条 strip 接受拍为发起点。若首次发起在 `t`，须三个间隔均为 4 拍，且 `[t+4,t+16)` 内实际 MAC 总数等于 12 倍标称值 `M×16×TK/4`。TM12 下方两象限各少两条 strip，单拍最大值不能作分母。
+
+| 库和模式                                                                                      | 标称 MAC/拍 | N=3 实例 2 的四次实际发起  | 间隔（拍）   | 固定窗 MAC / 应有 |
+| --------------------------------------------------------------------------------------------- | ----------: | -------------------------- | ------------ | ----------------: |
+| [原库 TK2](../../../out/coral_nexus/T043P/peak-P34iis/audits/time-cu_peak_legacy_n3_i2.json)  |         128 | 12357, 12372, 12399, 12426 | 15 / 27 / 27 |        160 / 1536 |
+| [R5 TK2](../../../out/coral_nexus/T043P/peak-P34iis/audits/time-cu_peak_tk2_n3_i2.json)       |         128 | 5103, 5118, 5145, 5172     | 15 / 27 / 27 |        160 / 1536 |
+| [R5 TK1](../../../out/coral_nexus/T043P/peak-P34iis/audits/time-cu_peak_tk1_n3_i2.json)       |          64 | 4538, 4552, 4566, 4570     | 14 / 14 / 4  |         128 / 768 |
+| [R5 TM12/TK1](../../../out/coral_nexus/T043P/peak-P34iis/audits/time-cu_peak_tm12_n3_i2.json) |          48 | 4013, 4017, 4021, 4025     | 4 / 4 / 4    |         576 / 576 |
+
+**长间隔在发射端已经存在。** [R5 TK2 的被测代码](../../../out/coral_nexus/T043P/peak-P34iis/derived/cu_peak_tk2_n3/B.disasm.txt#L63-L70)连续执行四组 selector / MAC，没有中插加载。四次 MAC 的 Core 发射与 E2 同拍，间隔 16、26、28 拍；发射至首条 strip 分别 7、6、7、6 拍。第一个 selector 等待段在 [5098–5109 拍](../../../out/coral_nexus/T043P/peak-P34iis/runs/cu_peak_tk2_n3_i2/pair/passive/probe/issue_raw.jsonl#L5153-L5164)，ctx1 队首有效但未接受。[逐拍分解](../../../out/coral_nexus/T043P/peak-P34iis/audits/gaps.json)也见 ctx0 向量请求和响应；仅凭同窗不能把缺口归因于 LSU、仲裁器或 PE 本身。TK1 末一个间隔为 4，不能裁掉前两个 14。
+
+**持有不是同时计算。** 等本次所需的 `PROGRAM_READY` 全部到达后，按调度顺序放行 `TASK_COMMIT_FINAL`，不强置物理编号。实例 0 单跑；测 1 或 2 时，ctx0 必须先持有全部低编号实例，直到 ctx1 的最后一个有效 strip。以 [R5 TK2](../../../out/coral_nexus/T043P/peak-P34iis/runs/cu_peak_tk2_n3_i2/report.json) 为例，ctx0 持有 0、1 的区间是 4623–6770，ctx1 在 4633 获得 2，实际 MAC 占用 5103–5177 范围内的部分拍；ctx0 首次 MAC 在 5289。两侧最后一个 Y 写 ACK 分别在 7074、6177；从首个成功事务的 COMMIT 447 拍算，整批 6,628 拍，不能用 MAC 窗替代。24 对均未观测到多实例同拍 MAC；本实验不替代 T036 的功能并发见证。
+
+#### P 的复核与边界
+
+- [六库与字节身份](../../../out/coral_nexus/T043P/peak-P34iis/audits/inputs.json)：两种 N=2 库新建，N=1、3 的四库与 T043-N 同物化树、同构建收据。16 个程序的 [32 份反汇编](../../../out/coral_nexus/T043P/peak-P34iis/gates/recipe.json)按字比对，最长 3,992 B。旧版 N=1 只有 END、WAIT 之后的恒等后处理使用有界循环，不能拿来冒充正式 v2 直线校准。
+- [独立复算](../../../out/coral_nexus/T043P/peak-P34iis/wires.py)按实际 L2 输入逐格重算，核对 36 个 owner 的 Y、flags 和所有远端写 ACK。被测链共 96 个父 MAC、1,440 条 strip、35,328 个有效 MAC；含对端共 58,880 个，不能跨会话相加当吞吐。多实例按链和行列核对 8,640 个 FP32 读出字，允许不同行预取交错；N=1 未导出此级数据。全部 24 对 normal/passive 的输出、flags、退休与窗口一致。
+- [首轮试跑](../../../out/coral_nexus/T043P/peak-P34iis/rejected/pilot01/gates/)的 6 对均不计入。保留 TK1 非法寄存器组、超时、按抵达顺序误比读出，以及两个冷镜像装载错开导致低号实例已释放的记录。修正后另锁全批重采。[278 项程序约束反例](../../../out/coral_nexus/T043P/peak-P34iis/audits/bursts.json)针对已链接指令和证明字段，不是重跑 278 个程序。[68 项原始流、输入或报告反例](../../../out/coral_nexus/T043P/peak-P34iis/audits/challenge.json)分别为 42 项 `FAIL`、9 项 `INCOMPLETE`、17 项 `input_error`。同步改坏 D 读出、传输与写回的同一位，仍被独立累加器拒绝。[跨样本替换](../../../out/coral_nexus/T043P/peak-P34iis/audits/cross.json)和[历史隔离](../../../out/coral_nexus/T043P/peak-P34iis/audits/compat.json)另验。
+- [最低空闲实例选择器](../../../out/coral_nexus/T043P/peak-P34iis/formal/phase/cold/result.json)用实际生产 RTL 经 LeanHardware 固定目标冷重放及公理审计，`PROVED` 仅限组合选择。另核[窗口算术](../../../out/coral_nexus/T043P/peak-P34iis/Peak.lean)，2 个选择器和 3 个算术变异均被拒；不是整机时序证明。`sources verify` 235 项，W2 / W3 / W5 / W7 / contracts / CU 定向分别 11 / 3 / 221 / 893 / 142 / 23 项通过，无跳过。W3 覆盖 N=1–4 的授予、路由和短尾父指令，15 个变异均命中指定断言；N=4 不测性能。
+- [R5 TK2 未达时间线](../../../out/coral_nexus/T043P/peak-P34iis/derived/cu_peak_tk2_n3_i2/measured.perfetto.json) · [TM12 对照](../../../out/coral_nexus/T043P/peak-P34iis/derived/cu_peak_tm12_n3_i2/measured.perfetto.json) · [对端反汇编](../../../out/coral_nexus/T043P/peak-P34iis/derived/cu_peak_tk2_n3_pair/A.disasm.txt)。24 份 Perfetto 共 36,058 个点，SQL 复核时间戳、strip 数、有效 MAC 和导入损失；每微秒刻度表示一个 DUT 上升沿。
+
+从仓库或解包根复评完整批次，不重新运行 DUT：
+
+```bash
+E=out/coral_nexus/T043P/peak-P34iis
+PYTHONPATH="$PWD:$PWD/hardware/coral_nexus/verification/oracle" \
+  conda run -n elenor-validator python -m hardware.coral_nexus.verification.checkers.cu_peak_run \
+    --replay all --builds "$E/libs" --packages "$E/packages" --out "$E/runs" \
+    --inputs "$E/gates/plan.json" --inputs-sha256 a560ceaebe4cfd3a109c9c9770be27f40cc208a3f6c8b1540d804de94f6f5f72
+```
+
+[收据](../../../out/coral_nexus/T043P/peak-P34iis/receipt.json) SHA-256 `c9c8a32a9b62a7947954991772e67ed7220935e8221e4978aba2787f82877edc`。归档 `~/.local/share/coral-nexus/archives/T043P/peak-P34iis-2.tar.gz`，SHA-256 `f3037b32461cced9796be2164f37a32f9cba03cfd720397027408e48beec0013`。空目录解包后从解包根执行 `bash out/coral_nexus/T043P/peak-P34iis/archive.sh replay`。断网只读复算和恢复后复算均逐字节一致；236 项缺件均指名拒绝，68 项反例复现。复算不重建 RTL，不重跑仿真或 Lean。
+
+#### 补证问题：把双链对端的读入与被测发起错开
+
+实例 2 同时改变了编号、对端需求和装载时序。为区分“第三台本身较慢”和“发起端没有连续供给”，另用相同六库、双槽 ELF 和输入做调度对照。保留 P 全套结果，不换慢行。新批次只改变**双链对端**与被测 Task 的 FINAL 间依赖，保持双方已通过真实 PROGRAM_READY，先让对端运行到 Group 收到该 Task 的 `INPUT_RELEASED`，再放行被测 Task。单链同镜像和单跑作为不受这一条件影响的对照。不得用固定拍数、读取被动探针来控制发射或迫使已完成的对端不释放。
+
+新批次独立锁定并重新采满 24 对。逐次验证实际 W1 顺序、正常最低空闲授予和对端持有到最后一个被测 strip。若持有期不够或实例不可达，明确判为缺少该编号的见证；功能错误另判。保留整个 Task 窗口、启动推迟及代价，即使达到发起间隔也不能当作端到端改进。不能跨批挑最快记录，也不把这项对照当作 D 的依据。
