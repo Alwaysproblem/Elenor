@@ -361,3 +361,29 @@ conda run -n elenor-validator python "$CU" grade --plan "$E/plan/matrix.json" --
 | 收益           | 完整 A/B/C/D 及四格消融，记录短尾回退                                       | 有预登记、可比输入/资源、有效元素/有效 MAC、共同拍号和端到端输出时刻；无数值一致性则不排名 |
 
 验收状态见[任务表](tasks.md)。每张卡的成功和失败原件放在 `out/coral_nexus/Tnnn/<fresh-attempt>/`，归档摘要、库和包身份及复跑路径写入收据；不得覆盖之前的 attempt，也不能把计划当作验证记录。
+
+## 路线 A 断网离线复算与独立复评（A/B/C 无 D，`facts_only`）
+
+路线 A 保持 W7 v1/v2 正式合同与 `E3 = NOT_EVALUATED` 不变，使用独立预登记 [cu_prereg_abc_facts_v1.yaml](../../hardware/coral_nexus/verification/matrix/cu_prereg_abc_facts_v1.yaml) 与只读复评器 [cu_abc_facts_grade.py](../../hardware/coral_nexus/verification/checkers/cu_abc_facts_grade.py)。从任意空目录解包归档并逐字节复算顶层收据：
+
+```bash
+set -euo pipefail
+ARCHIVE="$HOME/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz"
+sha256sum -c "$ARCHIVE.sha256"
+T=$(mktemp -d /tmp/cn-route-a-replay.XXXXXX)
+tar xzf "$ARCHIVE" -C "$T"
+(cd "$T" && bash out/coral_nexus/T013/abc-facts-a9d5ye/archive.sh replay)
+rm -rf -- "$T"
+```
+
+在当前工作区直接调用只读复评器（不打开仿真器，退出码 `0` PASS / `1` FAIL / `2` INCOMPLETE / `3` input_error）：
+
+```bash
+conda run -n elenor-validator python -B \
+  -m hardware.coral_nexus.verification.checkers.cu_abc_facts_grade \
+  --index out/coral_nexus/T013/abc-facts-a9d5ye/index.json \
+  --out /tmp/route_a_receipt_check.json
+cmp out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json /tmp/route_a_receipt_check.json
+```
+
+完整实测数据、瓶颈优先级排序与认识论边界见 [Architecture_Performance_Analysis_ABC_v1.md](Architecture_Performance_Analysis_ABC_v1.md)，双层负例审计见 [T013 指南](guides/T013.md#路线-aabc-无-d完整功能与-facts_only-测量收口)。

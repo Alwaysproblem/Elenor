@@ -1,6 +1,6 @@
 # Coral Nexus 单 Tile 有效算力：SpecKit 任务与交接顺序
 
-**下一卡 [T043](#本轮执行顺序)，逐卡验收、提交。** 共 46 卡，已签收 40 卡，待办 6 卡。原 14 卡保留编号、收据和验收范围；新增 T015–T046，T011、T013 保持未勾选并移至各自的最终验收点。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
+**当前状态：路线 A（A/B/C 无 D，`facts_only`，`E3 = NOT_EVALUATED`）已收口；原 D/E3 路径挂起。** 原 46 卡中已签收 40 卡、6 卡（T043/T044/T045/T046/T011/T013）因依赖硬件 D 变体或正式 E3 性能签收而保持 `[ ]` 未勾选（原合同与 E3 验收标准不变，未降级、未豁免）；新增路线 A 收口 4 项（[T044-A / T046-A / T013-A / T047-A](#路线-a-收口abc-无-dfacts_onlye3--not_evaluated)）均已独立复判并归档。RVV 算力扩展及硬件 D 探索已完整归档至分支 `archive/rvv-opt-t043` / 标签 `archive-rvv-opt-t043-20261217`（commit `6633920`）。依据 [spec.md](spec.md)、[plan.md](plan.md) 与 [W7 / R5 提案](W7_Perf_v2_and_T002_R5_Proposal.md)：§0–4 区分实测与可采结论，§5–7 保留决策依据，§8 取代四项打包解封。**排入任务不等于批准接口、执行或性能阈值。**
 
 ## 已验收基线：建立对照（1 卡）
 
@@ -158,15 +158,24 @@ T015 证据基线 -> T016–T018 原合同纠错 -> T019–T022 R5 接口复批
 - [x] T040 [US3] [五负载单 Tile 对照](guides/T013.md#t040-五负载单-tile-对照)通过。冷、热各 31 行，真实单会话 A 写回并重读 3 份 C；B/C 实跑 660 MAC 短尾。稠密预取只改请求顺序，保留零共同拍、延迟退化和全部单跑分母。每行各一对，非候选批次、E3 未判。[收据](../../out/coral_nexus/T040/workloads-ffK8bs/receipt.json)
 - [x] T041 [US3] [固定容量调度消融](guides/T013.md#t041-固定容量调度消融)通过。原 N=3 四格按真实交付拍验收，双开有 8 个三交集拍，冷窗比串行慢 21 拍、热窗省 563 拍。原 N=1 的 B 对照中，预取与计算每批同拍 512 次。12 对均为诊断，不代替候选测量。[原始件、反例与断网复算](../../out/coral_nexus/T041/ablation-BA9HRW/receipt.json)
 - [x] T042 [US3] [独立复评器](guides/T013.md#t042-独立复评器与证据边界)通过读端验收。原版 24 行覆盖 11 个 AT；v2 固定 43 行、冷热各三对，重算每次有效工作和所有在账 W1 持有者。两路同改旧 owner 仍被拒绝。无生产核签、D 或实测校准，旧 N=1 缺掩码不得估算，E3 未判。[断网复算收据](../../out/coral_nexus/T042/regrade-Zd26MJ/receipt.json)
-- [ ] T043 [US3] 根据 T037–T038 在 `guides/T011.md` 交付供数、派发、执行、回写瓶颈的区分证据与 D 专项评审。仅持续可发且排除 LSU/VRF/ROB/返回瓶颈后才考虑四路 FALU；无依据保留负面结果并阻塞 D，不把诊断流换成验收负载。获独立批准后由 `H/scripts/lib/gen_targets.py` 生成新授权的 D 身份与服务预算，不修改旧目标来取得执行权。
-- [ ] T044 [US3] 在 `H/verification/matrix/cu_prereg_v2.yaml`（新增）和 `H/scripts/lib/cu_validation_cases.py` 固化五负载、四格、A/B/C/D、N=2 及功能行适用性。测量负责人与集成评审人独立签封吞吐增益、最低利用率、短尾退化界及外部依据、工作集、能力摘要、调度和统计规则。仅对不可观测的旧 A 指标标 `N/A`；空值、自批、事后选阈值或缺 D 授权均禁止启动候选。
-- [ ] T045 [US3] 按获批方案经 `H/patches/w3/series` 与 `H/scripts/handlers/build_config_stage.sh` 接入真实 D 执行服务、VRF、ROB、flags 和取消。用 `H/verification/unit/w3/test_w3_rvv_at06.py` 验有效并行与原版回归，独立证明授权、回写及 flush 隔离；仅扩队列、饥饿、丢结果、错 owner 和漏清变异必须检出。实际库能力必须匹配 T044，漂移退回复批。
-- [ ] T046 [US3] 通过 `H/scripts/lib/cu_validation_cases.py` 的 `prepare/run/grade` 按签封清单启动全新完整批次，汇合旧功能基线与全部 11 个 AT 行，分列 N=3/N=4。冷、热每配置各三次，热须同驻留身份和 epoch，保留失败行与中位数。比较首接纳至最后必需 Y 的 L2 写 ACK、稳态与全部配置实例利用率；提交只读索引、原始流与独立报告。任一必测项未过均不得以旧样本补齐。
-- [ ] T011 [US3] 按 [开发指南](guides/T011.md) 用 `H/verification/checkers/rvv_at06_check.py` 复核 T046 同批 C/D 的 4,096 元素加法和融合结果、逐 owner 有效执行与 VME/RVV 同拍、背压对端前进、取消和分账 flags。两负载均达到批准口径才签 RVV 增益；原版 AT-06 r2、单元并发和软件扩宽均不代签。
+- [ ] T043 [US3] `[路线 A 挂起：D 变体与 RVV 算力扩展已暂停并归档至 archive/rvv-opt-t043（tag archive-rvv-opt-t043-20261217，commit 6633920），原合同与验收标准不变]` 根据 T037–T038 在 `guides/T011.md` 交付供数、派发、执行、回写瓶颈的区分证据与 D 专项评审。仅持续可发且排除 LSU/VRF/ROB/返回瓶颈后才考虑四路 FALU；无依据保留负面结果并阻塞 D，不把诊断流换成验收负载。获独立批准后由 `H/scripts/lib/gen_targets.py` 生成新授权的 D 身份与服务预算，不修改旧目标来取得执行权。
+- [ ] T044 [US3] `[路线 A 挂起：无正式性能阈值与 D 授权；A/B/C 无 D 的 facts_only 预登记见 T044-A]` 在 `H/verification/matrix/cu_prereg_v2.yaml`（新增）和 `H/scripts/lib/cu_validation_cases.py` 固化五负载、四格、A/B/C/D、N=2 及功能行适用性。测量负责人与集成评审人独立签封吞吐增益、最低利用率、短尾退化界及外部依据、工作集、能力摘要、调度和统计规则。仅对不可观测的旧 A 指标标 `N/A`；空值、自批、事后选阈值或缺 D 授权均禁止启动候选。
+- [ ] T045 [US3] `[路线 A 挂起：硬件 D 变体暂停，未修改 RTL/补丁，原验收标准不变]` 按获批方案经 `H/patches/w3/series` 与 `H/scripts/handlers/build_config_stage.sh` 接入真实 D 执行服务、VRF、ROB、flags 和取消。用 `H/verification/unit/w3/test_w3_rvv_at06.py` 验有效并行与原版回归，独立证明授权、回写及 flush 隔离；仅扩队列、饥饿、丢结果、错 owner 和漏清变异必须检出。实际库能力必须匹配 T044，漂移退回复批。
+- [ ] T046 [US3] `[路线 A 挂起：正式含 D 候选批次未启动，E3 = NOT_EVALUATED；A/B/C 无 D 完整测量与 24 行 E0–E2 见 T046-A]` 通过 `H/scripts/lib/cu_validation_cases.py` 的 `prepare/run/grade` 按签封清单启动全新完整批次，汇合旧功能基线与全部 11 个 AT 行，分列 N=3/N=4。冷、热每配置各三次，热须同驻留身份和 epoch，保留失败行与中位数。比较首接纳至最后必需 Y 的 L2 写 ACK、稳态与全部配置实例利用率；提交只读索引、原始流与独立报告。任一必测项未过均不得以旧样本补齐。
+- [ ] T011 [US3] `[路线 A 挂起：依赖 T045/T046 的 D 变体对比未执行，RVV 探索已归档至 archive/rvv-opt-t043，原验收标准不变]` 按 [开发指南](guides/T011.md) 用 `H/verification/checkers/rvv_at06_check.py` 复核 T046 同批 C/D 的 4,096 元素加法和融合结果、逐 owner 有效执行与 VME/RVV 同拍、背压对端前进、取消和分账 flags。两负载均达到批准口径才签 RVV 增益；原版 AT-06 r2、单元并发和软件扩宽均不代签。
 
 ## Phase 6：最终集成与离线交付
 
-- [ ] T013 按 [开发指南](guides/T013.md) 用 `H/scripts/lib/cu_validation_cases.py`、`H/verification/cu_gates.py` 独立复核 T046 完整分母和 T011 结论。旧 G1、CU 接口、功能 E0–E2、性能 E3 分列；在空目录断网只读重算顶层收据并比字节，删件、篡改、换 owner、混批、正常窗替换为扰动窗均须拒绝，恢复后复判一致。更新 `quickstart.md` 与交接索引，无缺件、无未解释跳过且所有必过门通过才关闭。
+- [ ] T013 `[路线 A 挂起：完整含 D/E3 集成未执行，E3 = NOT_EVALUATED；A/B/C 无 D 断网离线交付见 T013-A]` 按 [开发指南](guides/T013.md) 用 `H/scripts/lib/cu_validation_cases.py`、`H/verification/cu_gates.py` 独立复核 T046 完整分母和 T011 结论。旧 G1、CU 接口、功能 E0–E2、性能 E3 分列；在空目录断网只读重算顶层收据并比字节，删件、篡改、换 owner、混批、正常窗替换为扰动窗均须拒绝，恢复后复判一致。更新 `quickstart.md` 与交接索引，无缺件、无未解释跳过且所有必过门通过才关闭。
+
+## 路线 A 收口（A/B/C 无 D，`facts_only`，`E3 = NOT_EVALUATED`）
+
+在保留全部既有 W7 v1/v2 正式合同、冻结接口、E3 验收标准与硬件边界零改动的前提下，于干净非 RVV 分支 `coral-nexus-multi-vme` 完成 A/B/C 无 D 的完整功能矩阵（E0–E2）、`facts_only` 测量收口、断网离线交付及架构性能分析（已归档 RVV 优化分支 `archive/rvv-opt-t043` / 标签 `archive-rvv-opt-t043-20261217` / commit `6633920`）：
+
+- [x] T044-A 固化路线 A 预登记 [cu_prereg_abc_facts_v1.yaml](../../hardware/coral_nexus/verification/matrix/cu_prereg_abc_facts_v1.yaml)（SHA-256 `ab5a564b7899267e905b16eeafe596da63fa2e56e5d02d11ba3209cb11297de6`）、研究准备模块 [cu_abc_facts_plan.py](../../hardware/coral_nexus/verification/checkers/cu_abc_facts_plan.py)、独立只读复评器 [cu_abc_facts_grade.py](../../hardware/coral_nexus/verification/checkers/cu_abc_facts_grade.py) 与 33 项单元测试 [test_cu_abc_facts_v1.py](../../hardware/coral_nexus/verification/checkers/test_cu_abc_facts_v1.py)（commits `8497274`、`3f870ab`、`6310271`）。锁死 `perf_verdict: facts_only`、`threshold_evaluated: false`、`e3: NOT_EVALUATED`、`thresholds: null`、`d_variant: suspended`、`route_b_enabled: false` 与禁止理论峰值冒充实测峰值；零修改冻结/v1/v2 合同。
+- [x] T046-A 在统一物化树 `b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac` 上重建 8 执行库 + 1 `transport` ABI 库与 56 个包（全部 4 项 W6 `release_sha256` 逐字节匹配），于锁定断网只读容器内完成并独立复算：24/24 功能行与 11/11 AT（E0–E2 全 PASS，含 `affine` 真实未附着 ABI 拒绝）、37/37 A/B/C 活跃行 × 6（222/222 normal/passive 对，含 11 行 B CU `n1_pe_physical_masks` 与 10 行稳态 `524,288` MAC 复核，82 项对照与全部 45 项退化样本保留）、T043-P/Q 双峰值校准（2×24=48 对，均实测 `21/24 REACHED` 并保留 3 项 VME2 `i2` 缺口，`utilization_evaluated: false`）、`G1` 与 `G1 --scope cu`（`pass: true`）、锁定容器 `test_cu_setup_abi.py`（60/60 通过、0 跳过）、注册 `w7`（1,105 通过）/ `contracts`（1,849 通过）及 LeanHardware 5 项固定目标冷重放（`vme_phase_select`、`cu_route_gate`、`cu_am_gate`、`cu_owner_gate`、`cn_cu_drain_gate` 5/5 `PROVED`）。[顶层收据](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json) SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`。
+- [x] T013-A 生成 104 份唯一 ELF 反汇编（零 `<unknown>`）与 52 份经 `trace_processor_shell` SQL 校验的 Perfetto Trace（641,747 条退休点，`1 us == 1 DUT posedge`，退休不作发射），并打包自包含离线归档 `~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`（33,664 成员，888 MB，SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`）。空目录解包后在 `--network none --read-only` 锁定容器内通过首次全量逐字节复算、10 项 Tier 1 缺件拒绝（`rc=2 INCOMPLETE`）、9 项 Tier 2 重签后语义篡改/隔离拒绝（[offline_controls.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/audits/offline_controls.json)）及恢复后二次全量逐字节复算。[交接与复跑](guides/T013.md#路线-aabc-无-d完整功能与-facts_only-测量收口) · [命令入口](quickstart.md#路线-a-断网离线复算与独立复评abc-无-dfacts_only)。
+- [x] T047-A 输出独立架构性能分析报告 [Architecture_Performance_Analysis_ABC_v1.md](Architecture_Performance_Analysis_ABC_v1.md)（全部 37 行、82 项对照、45 项退化、稳态/竞争/消融/B 掩码与 P/Q 峰值缺口均经脚本逐项与 `receipt.json` 核验一致），按 P0–P3 排序瓶颈并严格分离实测事实、架构推断与待验证假设，禁止叠加重叠停顿计数。
 
 ## 每卡交接纪律
 
