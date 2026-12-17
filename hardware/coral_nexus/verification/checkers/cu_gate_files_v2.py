@@ -81,3 +81,23 @@ def ref(root: Path, obj: object) -> Path:
   if sha(path) != pin:
     raise CaptureError("input_error", f"digest mismatch: {token['path']}")
   return path
+
+
+def diagnostic_digests(folder: Path, names: set[str], label: str) -> dict[str, str]:
+  """Hash exactly the expected pair, including any explicitly requested diagnostic streams."""
+  if any((p / "incomplete.json").exists() for p in (folder, folder / "normal", folder / "passive")):
+    raise CaptureError("INCOMPLETE", f"incomplete {label} capture")
+  hashes = {}
+  seen: set[tuple[int, int]] = set()
+  for name in sorted(names):
+    file = resolve(folder, name)
+    info = file.stat()
+    identity = (info.st_dev, info.st_ino)
+    if identity in seen:
+      raise CaptureError("input_error", f"aliased raw sample: {name}")
+    seen.add(identity)
+    hashes[name] = sha(file)
+  for file in folder.rglob("*"):
+    if file.is_symlink() or (not file.is_dir() and file.relative_to(folder).as_posix() not in hashes):
+      raise CaptureError("input_error", f"unexpected file or probe in {label} pair")
+  return hashes
