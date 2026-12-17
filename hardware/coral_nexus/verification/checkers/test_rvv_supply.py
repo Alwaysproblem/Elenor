@@ -62,7 +62,7 @@ _OFFSETS = dict(zip(SUPPLY_HOLD_PAIRS, ((7168, 6144), (0, 2976), (1920, 2080)), 
 
 
 @contextmanager
-def _session(run: str) -> Iterator[None]:
+def _session(run: str | None) -> Iterator[None]:
   # The store-completion delay applies even without a probe directory, so a normal/passive
   # comparison alone cannot detect an inherited perturbation of both executions.
   controls = (
@@ -75,7 +75,8 @@ def _session(run: str) -> Iterator[None]:
     "CN041_ISSUE_READY_JITTER_SEED",
   )
   old = {key: os.environ.pop(key, None) for key in controls}
-  os.environ[_SUPPLY_ENV] = run
+  if run is not None:
+    os.environ[_SUPPLY_ENV] = run
   try:
     yield
   finally:
