@@ -1,4 +1,4 @@
-"""T043-P arithmetic counterexamples. These are reader tests, not measured calibration data."""
+"""T043-P/Q reader counterexamples. Fixtures here are not measured calibration data."""
 
 from __future__ import annotations
 
@@ -10,9 +10,15 @@ from pathlib import Path
 import pytest
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.cu_peak_cohort import (
+  AFTER_PEER_INPUT,
+  DISPATCH_ORDER,
+  check_cohort,
+)
 from hardware.coral_nexus.verification.checkers.cu_peak_plan import Experiment, Program
 from hardware.coral_nexus.verification.checkers.cu_peak_rates import cadence
 from hardware.coral_nexus.verification.contracts import cu_perf_work_v2 as work
+from pipeline_validator.cosim.tile_port import TaskKey
 
 
 def _trace(kind: str, shifts: tuple[int, ...] = (0, 0, 0, 0)) -> tuple[Experiment, work.Window]:
@@ -162,3 +168,104 @@ def test_unpinned_or_partial_campaign_does_not_open_a_run(tmp_path: Path) -> Non
   for pin in ("a" * 64, hashlib.sha256(inputs.read_bytes()).hexdigest()):
     assert main([*options, "--capture", "cu_peak_tk1_n3_i2", "--inputs-sha256", pin]) == 3
     assert not out.exists()
+
+
+def _pair_events(probe_final: int) -> dict:
+  # Wire signals carry a TaskKey but not a Context. In particular their arrival
+  # must not be inferred from a P1 helper, retirement or Group's cycle field.
+  waves: list[dict] = []
+  owners: list[dict] = []
+  messages: list[dict] = []
+  phases: list[dict] = []
+  for ctx, final, released, ack in ((0, 50, 100, 580), (1, probe_final, 260, 490)):
+    key = TaskKey(31, 27, ctx, 0, 19).to_wire_fields()
+    slot = {"ctx_slot": ctx, "ctx_generation": 9 + ctx}
+    owner = {"tile_id": 0, "task_key": key, **slot}
+    owners.append({"owner": owner})
+    waves.append(
+      {
+        **slot,
+        "wave_id": "probe" if ctx else "peer",
+        "program": {"ready_edge": 28 + ctx},
+        "admission_edge": 4 + ctx,
+        "final_l2_ack_edge": ack,
+        "blocks": 1 if ctx else 2,
+      }
+    )
+    messages.append({"type": "PROGRAM_READY", "edge": 28 + ctx, "fields": {"program_id": ctx + 1}})
+    messages.append(
+      {"type": "TASK_COMMIT_FINAL", "edge": final, "fields": {**slot, **key, "txn_id": 12 + ctx}}
+    )
+    for index, direction in enumerate(("input_released", "output_ready")):
+      edge = ack + 5 if index else released
+      fields = {**key, "direction": direction}
+      messages.append({"type": "PHASE_SIGNAL", "edge": edge, "fields": fields})
+      phases.append({"index": index, "owner": owner, "edge": edge - 2})
+  messages.sort(key=lambda m: m["edge"])
+  phases.sort(key=lambda p: p["edge"])
+  task_events = [
+    {"type": m["type"], "cycle": m["edge"] + 103, "fields": m["fields"].copy()}
+    for m in messages
+    if m["type"] == "PHASE_SIGNAL"
+  ]
+  return {
+    "case": Experiment(Program(3, "tk2"), 2),
+    "report": {"admission_edge": 4, "wave_windows": waves},
+    "window": {"admissions": owners[::-1]},
+    "messages": messages,
+    "phases": phases,
+    "task_events": task_events,
+  }
+
+
+def test_probe_depends_on_transferred_peer_signal_not_the_internal_helper() -> None:
+  early, after = _pair_events(99), _pair_events(101)
+  assert check_cohort(policy=DISPATCH_ORDER, **early) == {"final_edges": [50, 99]}
+  assert check_cohort(policy=AFTER_PEER_INPUT, **after) == {
+    "final_edges": [50, 101],
+    "peer_input_edge": 100,
+  }
+  for policy, sample in (
+    (DISPATCH_ORDER, after),
+    (AFTER_PEER_INPUT, early),
+    (AFTER_PEER_INPUT, _pair_events(100)),
+    (DISPATCH_ORDER, _pair_events(100)),
+  ):
+    with pytest.raises(CaptureError, match=r"^FAIL:"):
+      check_cohort(policy=policy, **sample)
+
+
+@pytest.mark.parametrize("fault", ["wire_key", "receipt", "slot", "early_wire", "early_y", "duplicate"])
+def test_wrong_owner_or_early_phase_cannot_authorize_a_probe(fault: str) -> None:
+  sample = _pair_events(101)
+  wire = next(m for m in sample["messages"] if m["type"] == "PHASE_SIGNAL")
+  if fault == "wire_key":
+    wire["fields"]["root_launch_generation"] += 1
+    sample["task_events"][0]["fields"] = wire["fields"].copy()
+  elif fault == "receipt":
+    sample["task_events"][0]["fields"]["context_handle"] += 1
+  elif fault == "slot":
+    first = sample["phases"][0]
+    first["owner"] = {**first["owner"], "ctx_generation": 8}
+  elif fault == "early_wire":
+    wire["edge"] = 97
+  elif fault == "early_y":
+    sample["phases"][-1]["edge"] = 577
+    sample["messages"][-1]["edge"] = 579
+  else:
+    sample["messages"].append(wire.copy())
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    check_cohort(policy=AFTER_PEER_INPUT, **sample)
+
+
+def test_single_chain_peer_keeps_the_original_order_in_both_campaigns() -> None:
+  for policy in (DISPATCH_ORDER, AFTER_PEER_INPUT):
+    for edge in (62, 108):
+      sample = _pair_events(edge)
+      sample["case"] = Experiment(Program(3, "tk2"), 1)
+      sample["report"]["wave_windows"][0]["blocks"] = 1
+      if edge < 100:
+        assert check_cohort(policy=policy, **sample) == {"final_edges": [50, edge]}
+      else:
+        with pytest.raises(CaptureError, match=r"^FAIL:"):
+          check_cohort(policy=policy, **sample)
