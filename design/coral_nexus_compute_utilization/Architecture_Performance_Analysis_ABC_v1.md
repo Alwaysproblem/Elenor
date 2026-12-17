@@ -15,7 +15,7 @@
 | 统一物化树 (`unified_tree_sha256`)              | `b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac`                                                                                                    |
 | 路线 A 预登记 (`cu_prereg_abc_facts_v1.yaml`)   | `ab5a564b7899267e905b16eeafe596da63fa2e56e5d02d11ba3209cb11297de6`                                                                                                    |
 | 顶层收据 (`receipt.json`)                       | [receipt.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json) · SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`                 |
-| 离线归档 (`T013-A`)                             | `/home/yongxiy/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz` · SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`           |
+| 离线归档 (`T013-A`)                             | `~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz` · SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`                       |
 | 完整功能矩阵（E0–E2）                           | **`PASS`**：**24/24** 行、**11/11** AT 全过；`G1` 与 `G1 --scope cu` 全过                                                                                             |
 | A/B/C 测量分母                                  | **`PASS`**：**37/37** 活跃行（6 个 D 行挂起）、**222/222** 对 normal/passive（冷×3 + 热×3）、**82** 项受控对照（17 项 D 对照挂起）、**45** 项退化样本全量保留         |
 | 全局样本隔离                                    | **9,538** 个唯一原始文件 inode、**673** 个唯一会话 nonce（跨全部 222 测量对 + 24 功能行 + 48 峰值对零混用）                                                           |
@@ -73,6 +73,8 @@
 | `short_tail/B_single`                        |         **1,803** `[1803, 1803, 1803]` |    1,809 |         **1,234** `[1234, 1234, 1234]` |    1,255 |        660 | 230 / 264 / 0 / 248          | `n1_pe_physical_masks`      |
 | `short_tail/C_batch`                         |         **3,755** `[3755, 3755, 3755]` |    3,761 |         **3,150** `[3150, 3150, 3150]` |    3,171 |      1,320 | 460 / 528 / 0 / 260          | `multi_vme_physical_masks`  |
 | `short_tail/C_single`                        |         **2,091** `[2091, 2091, 2091]` |    2,097 |         **1,485** `[1485, 1485, 1485]` |    1,506 |        660 | 230 / 264 / 0 / 260          | `multi_vme_physical_masks`  |
+
+> **注（`有效工作量` 单位）**：`dense_steady`、`short_tail`、`dual_contention` 与 `ablation` 行以 **有效 MAC 数** 计；`fused`（`768`）与 `rvv_steady`（`4,096` / `8,192`）行按 W7 v2 观测合同以 **有效输出元素数** 计（`fused` 内部同步经物理掩码核验 `24,576` MACs）。
 
 **挂起的 6 个 D 变体行（未测量、未删分母，原 W7 v2 43 行分母保持不变）：**
 `fused/D_fused`、`dual_contention/D_ctx0`、`dual_contention/D_ctx1`、`dual_contention/D_dual`、`rvv_steady/D_single`、`rvv_steady/D_dual`。
@@ -178,23 +180,23 @@
 
 固定取 16 块长 K（总 `1,048,576` MACs）的预声明内部 8 块（`block_ids = [4..11]`，`524,288` 有效 MACs，每行均经物理掩码核验 `steady_useful_macs == 524,288`）：
 
-| 稳态行（块 4–11，524,288 MACs）              | 冷稳态中位拍 |  冷稳态吞吐 (`MAC/edge`) | 热稳态中位拍 |  热稳态吞吐 (`MAC/edge`) | 整窗物理实例分配 `by_instance` | 活跃 MAC 拍 / 多实例同拍 |
-| -------------------------------------------- | -----------: | -----------------------: | -----------: | -----------------------: | ------------------------------ | ------------------------ |
-| `ablation/B_buffered`                        |      138,427 | `524288/138427` (3.7875) |      138,427 | `524288/138427` (3.7875) | `[1048576]`                    | `12288` / `0`            |
-| `ablation/B_serial`                          |      145,604 |  `131072/36401` (3.6008) |      145,604 |  `131072/36401` (3.6008) | `[1048576]`                    | `12288` / `0`            |
-| `dense_steady/B_dual_grouped`                |      145,577 | `524288/145577` (3.6014) |      145,577 | `524288/145577` (3.6014) | `[1048576]`                    | `12288` / `0`            |
-| `dense_steady/B_dual_interleaved`            |      145,577 | `524288/145577` (3.6014) |      145,577 | `524288/145577` (3.6014) | `[1048576]`                    | `12288` / `0`            |
-| `dense_steady/B_serial`                      |      145,580 |  `131072/36395` (3.6014) |      145,580 |  `131072/36395` (3.6014) | `[1048576]`                    | `12288` / `0`            |
-| `dense_steady/C_dual_grouped`                |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[458752, 262144, 327680]`     | `12288` / `0`            |
-| `dense_steady/C_dual_interleaved`            |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[262144, 262144, 524288]`     | `12288` / `0`            |
-| `dense_steady/C_same_task_pair`              |      133,589 | `524288/133589` (3.9246) |      133,589 | `524288/133589` (3.9246) | `[524288, 524288, 0]`          | `12288` / `0`            |
-| `dense_steady/pool_control_dual_grouped`     |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[524288, 524288]`             | `12288` / `0`            |
-| `dense_steady/pool_control_dual_interleaved` |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[524288, 524288]`             | `12288` / `0`            |
+| 稳态行（块 4–11，524,288 MACs）              | 冷稳态中位拍 |  冷稳态吞吐 (`MAC/edge`) | 热稳态中位拍 |  热稳态吞吐 (`MAC/edge`) | 整窗物理实例分配 `by_instance`（冷 / 热）                     | 活跃 MAC 拍 / 多实例同拍 |
+| -------------------------------------------- | -----------: | -----------------------: | -----------: | -----------------------: | ------------------------------------------------------------- | ------------------------ |
+| `ablation/B_buffered`                        |      138,427 | `524288/138427` (3.7875) |      138,427 | `524288/138427` (3.7875) | `[1048576]`                                                   | `12288` / `0`            |
+| `ablation/B_serial`                          |      145,604 |  `131072/36401` (3.6008) |      145,604 |  `131072/36401` (3.6008) | `[1048576]`                                                   | `12288` / `0`            |
+| `dense_steady/B_dual_grouped`                |      145,577 | `524288/145577` (3.6014) |      145,577 | `524288/145577` (3.6014) | `[1048576]`                                                   | `12288` / `0`            |
+| `dense_steady/B_dual_interleaved`            |      145,577 | `524288/145577` (3.6014) |      145,577 | `524288/145577` (3.6014) | `[1048576]`                                                   | `12288` / `0`            |
+| `dense_steady/B_serial`                      |      145,580 |  `131072/36395` (3.6014) |      145,580 |  `131072/36395` (3.6014) | `[1048576]`                                                   | `12288` / `0`            |
+| `dense_steady/C_dual_grouped`                |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | 冷 `[458752, 262144, 327680]` / 热 `[327680, 262144, 458752]` | `12288` / `0`            |
+| `dense_steady/C_dual_interleaved`            |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | 冷 `[262144, 262144, 524288]` / 热 `[327680, 262144, 458752]` | `12288` / `0`            |
+| `dense_steady/C_same_task_pair`              |      133,589 | `524288/133589` (3.9246) |      133,589 | `524288/133589` (3.9246) | `[524288, 524288, 0]`                                         | `12288` / `0`            |
+| `dense_steady/pool_control_dual_grouped`     |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[524288, 524288]`                                            | `12288` / `0`            |
+| `dense_steady/pool_control_dual_interleaved` |       88,946 |  `262144/44473` (5.8945) |       88,946 |  `262144/44473` (5.8945) | `[524288, 524288]`                                            | `12288` / `0`            |
 
 **关键实测事实：**
 
-- **全部稠密行的多实例同拍 MAC 均为 0（`multi_vme_concurrent_edges = 0`）**：总计 `12,288` 个活跃 VME MAC 拍全部落入 `concurrent_vme_mac_histogram = {'1': 12288, '2': 0, '3': 0}`；活跃 VME 计算拍仅占整窗的 **4.18%**（`B_serial` 冷：`12,288 / 293,750`）至 **6.82%**（`C_dual` 热：`12,288 / 180,117`）。
-- **双 Context 持有 2 台 VME 带来 `+63.67%` 稳态吞吐增益（`3.6014 → 5.8945 MAC/edge`），但 N=3（`C_dual`）相对 N=2（`pool_control_dual`）热窗增益为 `0.0000%`**：尽管 `C_dual_grouped`（`[458752, 262144, 327680]`）与 `C_dual_interleaved`（`[262144, 262144, 524288]`）确实将任务分布到了全部 3 台物理 VME，其热整窗（`180,117` 拍）与稳态内窗（`88,946` 拍）均与 2 台 VME 的 `pool_control_dual` 完全相等。
+- **全部稠密行的多实例同拍 MAC 均为 0（`multi_vme_concurrent_edges = 0`）**：总计 `12,288` 个活跃 VME MAC 拍均只有单台实例活跃（按配置实例数分别导出 `concurrent_vme_mac_histogram`：N=1 B 为 `{'1': 12288}`、N=2 `pool_control` 为 `{'1': 12288, '2': 0}`、N=3 C 为 `{'1': 12288, '2': 0, '3': 0}`）；活跃 VME 计算拍仅占整窗的 **4.18%**（`B_serial` 冷：`12,288 / 293,750`）至 **6.82%**（`C_dual` 热：`12,288 / 180,117`）。
+- **双 Context 持有 2 台 VME 带来 `+63.67%` 稳态吞吐增益（`3.6014 → 5.8945 MAC/edge`），但 N=3（`C_dual`）相对 N=2（`pool_control_dual`）热窗增益为 `0.0000%`**：`C_dual_grouped`（冷 `[458752, 262144, 327680]` / 热 `[327680, 262144, 458752]`）与 `C_dual_interleaved`（冷 `[262144, 262144, 524288]` / 热 `[327680, 262144, 458752]`）确实将任务分布到了全部 3 台物理 VME（且热窗两种预取顺序收敛为完全相同的物理分布 `[327680, 262144, 458752]`），但其热整窗（`180,117` 拍）与稳态内窗（`88,946` 拍）均与 2 台 VME 的 `pool_control_dual` 完全相等。
 - **同 Task 双链（`C_same_task_pair`）稳态仅提升 `+8.98%`（`145,580 → 133,589` 拍）**：两台 VME 各算 `524,288` MACs、第 3 台闲置（`[524288, 524288, 0]`），但同拍并发仍为 0。
 - **任务内半区预取有效，任务间预取顺序无显著收益**：`ablation/B_buffered` 相对同程序字节（`744 B`）的 `ablation/B_serial` 产生 **512 个真实 Frame 写 ∩ C0 PE 计算共同拍**，冷/热稳态均减少 `7,177` 拍（`-4.93%`，`3.6008 → 3.7875 MAC/edge`）；而 `dense_steady` 的 `grouped` vs `interleaved` 在热窗对 B/pool_control/C 均为 `0.0000%` 差异。
 
@@ -372,7 +374,7 @@
 #### 实测事实
 
 - `short_tail`（`12×11×5`，`660` 有效 MACs，仅 `25` 个活跃 MAC 拍）：热单任务 `A_single` `1,174` 拍、`B_single` `1,234` 拍（`+5.11%` 退化）、`C_single` `1,485` 拍（`+26.49%` vs A、`+20.34%` vs B）；热批处理 `A_batch` `2,527`、`B_batch` `2,647`（`+4.75%`）、`C_batch` `3,150`（`+24.65%` vs A、`+19.00%` vs B）。`C_single` 热窗内活跃 MAC 拍占空比仅 **1.68%**（`25 / 1,485`）。
-- 全部 37 行的冷→热差额显示冷装税为 `569–3,261` 拍，且随程序字节数显著增长（例如 `ablation/operand_double_only` `1,728 B` 冷前段 `4,058` 拍 vs `ablation/serial` `1,104 B` 冷前段 `2,921` 拍，导致冷窗反转）。
+- 全部 37 行的冷→热差额（`task_window_edges`）实测为 **385–3,261 拍**（低端为 `rvv_steady/C_single`，`program_bytes = 172 B`，差额 `385` 拍；高端为 `ablation/operand_double_only`，`program_bytes = 1,728 B`，差额 `3,261` 拍），且随程序字节数显著增长（例如 `ablation/operand_double_only` `1,728 B` 冷前段 `4,058` 拍 vs `ablation/serial` `1,104 B` 冷前段 `2,921` 拍，导致冷窗反转）。
 
 #### 架构推断
 
@@ -407,10 +409,13 @@
 
 - 本轮路线 A 严格保持 `d_variant = suspended`、`route_b_enabled = false`、`e3 = NOT_EVALUATED`，全部 6 个 D 行和 17 项 D 对照保持挂起；已有 RVV 实验证据与代码完整封存至 `archive/rvv-opt-t043`（tag `archive-rvv-opt-t043-20261217`）。
 
-#### 架构推断与待验证假设
+#### 架构推断
 
-- **架构推断**：基于 P0-1（多 VME 零并发 MAC）、P0-2（后处理与控制面占 64%–75%）与 P1-3（4K FALU 活跃拍仅占 `<4.3%`）的综合实测图景，下一代架构优化应遵循 **“先供数与后处理、再前端解耦/队列化多 VME 调度、最后算力扩宽（D）”** 的投入顺序。
-- **待验证假设（H7）**：当上述 P0–P1 瓶颈收敛并闭合 `24/24` 峰值校准后，再按 W7 v2 正式双域签封流程登记正式阈值并重启 E3 验收。
+- 基于 P0-1（多 VME 零并发 MAC）、P0-2（后处理与控制面占 64%–75%）与 P1-3（4K FALU 活跃拍仅占 `<4.3%`）的综合实测图景，下一代架构优化应遵循 **“先供数与后处理、再前端解耦/队列化多 VME 调度、最后算力扩宽（D）”** 的投入顺序。
+
+#### 待验证假设
+
+- **H7**：当上述 P0–P1 瓶颈收敛并闭合 `24/24` 峰值校准后，再按 W7 v2 正式双域签封流程登记正式阈值并重启 E3 验收。
 
 ---
 
@@ -421,7 +426,9 @@
 - **分支与基线**：`coral-nexus-multi-vme`（从 `12aefe2` 切出，仅含非 RVV 樱桃采摘 `T043-N/P/Q` 与路线 A 预登记/复评器，硬件 RTL/补丁/冻结协议/W7 v1/v2 正式合同零修改）
 - **锁定镜像**：`coral-nexus-builder:c002`（离线 `--network none --read-only`）
 - **统一物化树（`work_tree_digest`）**：`b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac`
-- **9 个同源构建库（8 执行库 + 1 ABI `transport` 库）**：`cs1_c2`（VME-native）、`cu_c2_n1..4`、`cu_exec_r5_n1..3`（`table_version=3`）、`transport`（`CN_BUILD_CU_TRANSPORT=1`），全部通过 `verify_unified_builds(..., require_transport=True)` 核验。
+- **9 个同源构建库（8 执行库 + 1 ABI `transport` 库）**：`cs1_c2`（VME-native）、`cu_c2_n1..4`、`cu_exec_r5_n1..3`（`table_version=3`）与 `transport`（`CN_BUILD_CU_TRANSPORT=1`）。其中：
+  - **独立只读复评器 `cu_abc_facts_grade.py` 复算范围**：对全部 8 个执行库执行 `verify_unified_builds(..., require_transport=False)`，并从原始流独立复算 24 行功能矩阵（11 AT）、37×6=222 对 A/B/C 测量、48 对 P/Q 峰值校准、`G1`/`G1_cu` 与 `cu_freeze`/v1/v2/schema-isolation 实时守卫（写入 `receipt.json`）。
+  - **全归档 `archive.sh` 封签与专项核验范围**：全部 9 个库（含 `transport`）与 4 项 W6 `release.yaml` 摘要由 `build_all.sh` 及专项检查 [auxiliary_pins_check.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/audits/auxiliary_pins_check.json) 通过 `verify_unified_builds(..., require_transport=True)` 核验；连同 `gates/contracts_abi/abi.xml`（60/60、0 跳过）和 5/5 `formal/*/cold/result.json` 共同封入 `archive.sh` 的 `members.sha256` 清单（由 `archive.sh replay` 全量验签）。
 - **门禁与回归**：
   - `cn sources verify`：`pass: true`；`freeze_check.py cu verify`：rc=0（`candidate_sha256 = 502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777`）
   - `G1` 与 `G1 --scope cu`：均 `pass: true`
@@ -450,7 +457,7 @@
   - B 半区预取：[B_buffered cold](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/measurements/ablation/B_buffered/cold/1/trace.perfetto.json)
   - VME2 峰值缺口对照：[peak_p tk2 i2](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/peak_p/cu_peak_tk2_n3_i2/trace.perfetto.json) · [peak_q tk2 i2](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/peak_q/cu_peak_tk2_n3_i2/trace.perfetto.json)
 - **断网离线归档与一键复算**：
-  - 归档文件：`/home/yongxiy/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`
+  - 归档文件：`~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`
   - SHA-256：`3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`
   - 在任意空目录解包后执行：
     ```bash
