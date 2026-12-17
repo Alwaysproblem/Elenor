@@ -831,7 +831,15 @@ def grade_boundary(
   """Recover one comparable workload window from actual transactions under the supplied schedule."""
   if not waves or {w.slot for w in waves} != set(packages):
     raise CaptureError("input_error", "workload must name exactly the selected Loader slots")
-  if workload not in ("dense_steady", "short_tail", "dual_contention", "fused", "rvv_steady", "ablation"):
+  if workload not in (
+    "dense_steady",
+    "short_tail",
+    "dual_contention",
+    "fused",
+    "rvv_steady",
+    "ablation",
+    "peak",
+  ):
     raise CaptureError("input_error", "unknown workload")
   if steady_exclusions is not None:
     measured = [w for w in waves if not w.warmup]

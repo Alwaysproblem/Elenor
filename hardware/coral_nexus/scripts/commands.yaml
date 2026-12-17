@@ -143,6 +143,7 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_validation_cases.py
           - hardware/coral_nexus/verification/checkers/test_cu_workloads.py
           - hardware/coral_nexus/verification/checkers/test_cu_n1_pe.py
+          - hardware/coral_nexus/verification/checkers/test_cu_peak.py
           - hardware/coral_nexus/verification/checkers/test_cu_ablation.py
       w1:
         tests:
