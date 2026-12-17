@@ -1,0 +1,355 @@
+# Route A pre-registration for Coral Nexus oneTile A/B/C facts_only measurement & E0-E2 closure.
+# Preserves formal W7 v1/v2 contracts untouched; E3 remains NOT_EVALUATED; hardware D is suspended.
+schema: cn_cu_prereg_abc_facts/v1
+scope: one_physical_tile_abc_without_d
+
+authority:
+  perf_verdict: facts_only
+  threshold_evaluated: false
+  e3: NOT_EVALUATED
+  thresholds: null
+  d_variant: suspended
+  route_b_enabled: false
+  forbid_theoretical_peak_as_measured: true
+  rvv_archive:
+    branch: archive/rvv-opt-t043
+    tag: archive-rvv-opt-t043-20261217
+    commit: 6633920eabb228ef2b879f2a1ab1ffe244898660
+
+pins:
+  requirements:
+    path: design/coral_nexus_tile/Coral_Nexus_Tile_Compute_Utilization_Requirements.md
+    sha256: 8570c60334020eebfef692d8d3973892914b2c4f74d8f41f114946214280687e
+  observation_v2:
+    path: hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v2.yaml
+    sha256: 18275dd7db2d99f73d88cef0524fdff20892fbe2de0feee503e0b3f70ed1d8b7
+  legacy_perf_contract:
+    path: hardware/coral_nexus/verification/contracts/perf_gates_contract_v1.yaml
+    sha256: 0a5089dfd0d518d4fa5ec9e38c7c70e18dbea50bba02199a427a8569793f14b1
+  legacy_prereg:
+    path: hardware/coral_nexus/verification/matrix/cu_prereg.yaml
+    sha256: d2472974e2671a611aa75c2a36dc133a8e3d91baeea30eb5750032a6090faeef
+  functional_v1:
+    path: hardware/coral_nexus/verification/matrix/cu_functional.yaml
+    sha256: e86ed46cf2321ffa9aae366ea4785b36189a6ad690d3097b1c732e59999dd2c5
+  configs:
+    cs1_c2:
+      path: hardware/coral_nexus/configs/cs1_c2.yaml
+      sha256: cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960
+    cu_c2_n1:
+      path: hardware/coral_nexus/configs/cu_c2_n1.yaml
+      sha256: fa3e94ae1fa717883a833003c7f5333c7f866b78bfc5060476425c397cb6523c
+    cu_c2_n2:
+      path: hardware/coral_nexus/configs/cu_c2_n2.yaml
+      sha256: 5cdcbb2f1e8a3d62ed8f0b2470a81ed1d5be6d9a8319330405c22c6cef9d8f31
+    cu_c2_n3:
+      path: hardware/coral_nexus/configs/cu_c2_n3.yaml
+      sha256: 27b1ba95bd4a1471f42410ccce69f1418d6f8e8aa88cab4c92db807b60b2eb6c
+    cu_c2_n4:
+      path: hardware/coral_nexus/configs/cu_c2_n4.yaml
+      sha256: 47c820a070d29b6fe77859f8767adbe83ddfb305dc76e261713ac06c5016b55f
+
+providers:
+  execution:
+    cs1_c2:
+      config: cs1_c2
+      vme_native: true
+      cu_r5: false
+      cu_transport: false
+    cu_c2_n1:
+      config: cu_c2_n1
+      vme_native: false
+      cu_r5: false
+      cu_transport: false
+    cu_c2_n2:
+      config: cu_c2_n2
+      vme_native: false
+      cu_r5: false
+      cu_transport: false
+    cu_c2_n3:
+      config: cu_c2_n3
+      vme_native: false
+      cu_r5: false
+      cu_transport: false
+    cu_c2_n4:
+      config: cu_c2_n4
+      vme_native: false
+      cu_r5: false
+      cu_transport: false
+    cu_exec_r5_n1:
+      config: cu_c2_n1
+      vme_native: false
+      cu_r5: true
+      cu_transport: false
+    cu_exec_r5_n2:
+      config: cu_c2_n2
+      vme_native: false
+      cu_r5: true
+      cu_transport: false
+    cu_exec_r5_n3:
+      config: cu_c2_n3
+      vme_native: false
+      cu_r5: true
+      cu_transport: false
+  auxiliary_contracts_abi:
+    transport:
+      config: cs1_c2
+      vme_native: false
+      cu_r5: false
+      cu_transport: true
+    stub: out/coral_nexus/cache/cn_abi_stub/libcn_cosim_stub.so
+
+measurements:
+  active_rows:
+    - dense_steady/B_serial
+    - dense_steady/C_same_task_pair
+    - dense_steady/B_dual_grouped
+    - dense_steady/B_dual_interleaved
+    - dense_steady/pool_control_dual_grouped
+    - dense_steady/pool_control_dual_interleaved
+    - dense_steady/C_dual_grouped
+    - dense_steady/C_dual_interleaved
+    - short_tail/A_single
+    - short_tail/A_batch
+    - short_tail/B_single
+    - short_tail/B_batch
+    - short_tail/C_single
+    - short_tail/C_batch
+    - fused/A_nonfused
+    - fused/B_fused
+    - fused/C_fused
+    - dual_contention/A_ctx0
+    - dual_contention/A_ctx1
+    - dual_contention/A_dual
+    - dual_contention/B_ctx0
+    - dual_contention/B_ctx1
+    - dual_contention/B_dual
+    - dual_contention/pool_control_ctx0
+    - dual_contention/pool_control_ctx1
+    - dual_contention/pool_control_dual
+    - dual_contention/C_ctx0
+    - dual_contention/C_ctx1
+    - dual_contention/C_dual
+    - rvv_steady/C_single
+    - rvv_steady/C_dual
+    - ablation/serial
+    - ablation/operand_double_only
+    - ablation/am_double_only
+    - ablation/both_double
+    - ablation/B_serial
+    - ablation/B_buffered
+  suspended_d_rows:
+    - fused/D_fused
+    - dual_contention/D_ctx0
+    - dual_contention/D_ctx1
+    - dual_contention/D_dual
+    - rvv_steady/D_single
+    - rvv_steady/D_dual
+  n1_pe_rows:
+    - dense_steady/B_serial
+    - dense_steady/B_dual_grouped
+    - dense_steady/B_dual_interleaved
+    - short_tail/B_single
+    - short_tail/B_batch
+    - fused/B_fused
+    - dual_contention/B_ctx0
+    - dual_contention/B_ctx1
+    - dual_contention/B_dual
+    - ablation/B_serial
+    - ablation/B_buffered
+  active_comparisons_count: 41
+  suspended_d_comparisons_count: 17
+  active_comparisons:
+    - {baseline: dense_steady/B_serial, candidate: dense_steady/C_same_task_pair, axis: same_task_VME_pool_and_quota}
+    - {baseline: ablation/B_serial, candidate: ablation/B_buffered, axis: matched_split_B_prefetch}
+    - {baseline: ablation/serial, candidate: ablation/operand_double_only, axis: fixed_N3_schedule_operand_double_only}
+    - {baseline: ablation/serial, candidate: ablation/am_double_only, axis: fixed_N3_schedule_am_double_only}
+    - {baseline: ablation/serial, candidate: ablation/both_double, axis: fixed_N3_schedule_both_double}
+    - {baseline: dense_steady/B_dual_grouped, candidate: dense_steady/B_dual_interleaved, axis: prefetch_order_only}
+    - {baseline: dense_steady/pool_control_dual_grouped, candidate: dense_steady/pool_control_dual_interleaved, axis: prefetch_order_only}
+    - {baseline: dense_steady/C_dual_grouped, candidate: dense_steady/C_dual_interleaved, axis: prefetch_order_only}
+    - {baseline: dense_steady/B_dual_grouped, candidate: dense_steady/pool_control_dual_grouped, axis: VME_pool_and_quota}
+    - {baseline: dense_steady/B_dual_grouped, candidate: dense_steady/C_dual_grouped, axis: VME_pool_and_quota}
+    - {baseline: dense_steady/pool_control_dual_grouped, candidate: dense_steady/C_dual_grouped, axis: VME_pool_and_quota}
+    - {baseline: dense_steady/B_dual_interleaved, candidate: dense_steady/pool_control_dual_interleaved, axis: VME_pool_and_quota}
+    - {baseline: dense_steady/B_dual_interleaved, candidate: dense_steady/C_dual_interleaved, axis: VME_pool_and_quota}
+    - {baseline: dense_steady/pool_control_dual_interleaved, candidate: dense_steady/C_dual_interleaved, axis: VME_pool_and_quota}
+    - {baseline: short_tail/A_single, candidate: short_tail/B_single, axis: whole_solution_not_single_factor}
+    - {baseline: short_tail/A_single, candidate: short_tail/C_single, axis: whole_solution_not_single_factor}
+    - {baseline: short_tail/B_single, candidate: short_tail/C_single, axis: VME_pool_and_quota}
+    - {baseline: short_tail/A_batch, candidate: short_tail/B_batch, axis: whole_solution_not_single_factor}
+    - {baseline: short_tail/A_batch, candidate: short_tail/C_batch, axis: whole_solution_not_single_factor}
+    - {baseline: short_tail/B_batch, candidate: short_tail/C_batch, axis: VME_pool_and_quota}
+    - {baseline: fused/A_nonfused, candidate: fused/B_fused, axis: whole_solution_not_single_factor}
+    - {baseline: fused/A_nonfused, candidate: fused/C_fused, axis: whole_solution_not_single_factor}
+    - {baseline: fused/B_fused, candidate: fused/C_fused, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/A_ctx0, candidate: dual_contention/B_ctx0, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_ctx0, candidate: dual_contention/pool_control_ctx0, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_ctx0, candidate: dual_contention/C_ctx0, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_ctx0, candidate: dual_contention/pool_control_ctx0, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/B_ctx0, candidate: dual_contention/C_ctx0, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/pool_control_ctx0, candidate: dual_contention/C_ctx0, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/A_ctx1, candidate: dual_contention/B_ctx1, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_ctx1, candidate: dual_contention/pool_control_ctx1, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_ctx1, candidate: dual_contention/C_ctx1, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_ctx1, candidate: dual_contention/pool_control_ctx1, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/B_ctx1, candidate: dual_contention/C_ctx1, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/pool_control_ctx1, candidate: dual_contention/C_ctx1, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/A_dual, candidate: dual_contention/B_dual, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_dual, candidate: dual_contention/pool_control_dual, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/A_dual, candidate: dual_contention/C_dual, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_dual, candidate: dual_contention/pool_control_dual, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/B_dual, candidate: dual_contention/C_dual, axis: VME_pool_and_quota}
+    - {baseline: dual_contention/pool_control_dual, candidate: dual_contention/C_dual, axis: VME_pool_and_quota}
+  suspended_d_comparisons:
+    - {baseline: fused/A_nonfused, candidate: fused/D_fused, axis: whole_solution_not_single_factor}
+    - {baseline: fused/B_fused, candidate: fused/D_fused, axis: VME_pool_and_RVV_service}
+    - {baseline: fused/C_fused, candidate: fused/D_fused, axis: RVV_service}
+    - {baseline: rvv_steady/C_single, candidate: rvv_steady/D_single, axis: RVV_service}
+    - {baseline: rvv_steady/C_dual, candidate: rvv_steady/D_dual, axis: RVV_service}
+    - {baseline: dual_contention/A_ctx0, candidate: dual_contention/D_ctx0, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_ctx0, candidate: dual_contention/D_ctx0, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/pool_control_ctx0, candidate: dual_contention/D_ctx0, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/C_ctx0, candidate: dual_contention/D_ctx0, axis: RVV_service}
+    - {baseline: dual_contention/A_ctx1, candidate: dual_contention/D_ctx1, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_ctx1, candidate: dual_contention/D_ctx1, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/pool_control_ctx1, candidate: dual_contention/D_ctx1, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/C_ctx1, candidate: dual_contention/D_ctx1, axis: RVV_service}
+    - {baseline: dual_contention/A_dual, candidate: dual_contention/D_dual, axis: whole_solution_not_single_factor}
+    - {baseline: dual_contention/B_dual, candidate: dual_contention/D_dual, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/pool_control_dual, candidate: dual_contention/D_dual, axis: VME_pool_and_RVV_service}
+    - {baseline: dual_contention/C_dual, candidate: dual_contention/D_dual, axis: RVV_service}
+  sampling:
+    temperatures: [cold, warm]
+    repetition_ids: [1, 2, 3]
+    pair: [normal, passive]
+    total_pairs: 222
+    aggregation: median_per_row_and_temperature_then_ratio_of_medians
+    steady_block_ids: [4, 5, 6, 7, 8, 9, 10, 11]
+    steady_rows:
+      - dense_steady/B_serial
+      - dense_steady/C_same_task_pair
+      - dense_steady/B_dual_grouped
+      - dense_steady/B_dual_interleaved
+      - dense_steady/pool_control_dual_grouped
+      - dense_steady/pool_control_dual_interleaved
+      - dense_steady/C_dual_grouped
+      - dense_steady/C_dual_interleaved
+      - ablation/B_serial
+      - ablation/B_buffered
+    retain_all_samples_and_regressions: true
+
+functional_matrix:
+  schema: cn_cu_functional/v2
+  rows:
+    - legacy_base_ctx0
+    - legacy_base_ctx1
+    - legacy_base_dual
+    - legacy_tail
+    - fuse
+    - affine
+    - inplace
+    - pingpong
+    - pair
+    - pipeline3
+    - dual_chain
+    - quad
+    - u4a
+    - u4b
+    - u4c
+    - u4d
+    - q4_ctx0_cancel
+    - q4_ctx1_cancel
+    - asymmetric
+    - quota
+    - quota_r5
+    - am_rotation
+    - rvv_pure
+    - rvv_fused
+  ats:
+    - AT-01
+    - AT-02
+    - AT-02a
+    - AT-02b
+    - AT-03
+    - AT-04
+    - AT-05
+    - AT-05a
+    - AT-06
+    - AT-07
+    - AT-08
+  g1_gates: [G1, G1_cu]
+  w6_release_pins:
+    cu_dual_chain: f2ae180808b1081a7ec95847a13418d6b26dacec9045923a8c8bb7703804ebc3
+    cu_pair_task: 4a118817fdafea9b090303e468755e4c3dddbe742d1440a3f3ddb71a5f2d73f3
+    cu_pipeline3: 655017aac821cb042ec014c51e1f61e0645c2b76ff2861337e4ddb909092f639
+    cu_quad: afff7ef62ce1b75fa1e507c02cd8cbbba111f9467c87f7ad4d6589c3d8f68d67
+
+peak_calibration:
+  programs_count: 16
+  programs:
+    - cu_peak_legacy_n1
+    - cu_peak_tk2_n1
+    - cu_peak_tk1_n1
+    - cu_peak_tm12_n1
+    - cu_peak_legacy_n2
+    - cu_peak_tk2_n2
+    - cu_peak_tk1_n2
+    - cu_peak_tm12_n2
+    - cu_peak_legacy_n3
+    - cu_peak_legacy_n3_pair
+    - cu_peak_tk2_n3
+    - cu_peak_tk2_n3_pair
+    - cu_peak_tk1_n3
+    - cu_peak_tk1_n3_pair
+    - cu_peak_tm12_n3
+    - cu_peak_tm12_n3_pair
+  campaigns:
+    peak_p:
+      launch_policy: dispatch_order
+      cases: 24
+    peak_q:
+      launch_policy: after_peer_input
+      cases: 24
+  historical_reference_gaps:
+    - cu_peak_legacy_n3/vme2
+    - cu_peak_tk1_n3/vme2
+    - cu_peak_tk2_n3/vme2
+  forbid_theoretical_peak_as_measured: true
+  utilization_evaluated: false
+
+observability_matrix:
+  never_sum_overlapping_resource_counts: true
+  workload_families:
+    dense_steady:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl, edges.jsonl]
+      n1_pe_sidecar: [dense_steady/B_serial, dense_steady/B_dual_grouped, dense_steady/B_dual_interleaved]
+      probe_sidecars: []
+    short_tail:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl]
+      cu_edges_rows: [short_tail/B_single, short_tail/B_batch, short_tail/C_single, short_tail/C_batch]
+      n1_pe_sidecar: [short_tail/B_single, short_tail/B_batch]
+      probe_sidecars: [arch_raw.jsonl, issue_raw.jsonl, probes.txt, rvv_falu_uop.jsonl, rvv_service.jsonl, vme_region_raw.jsonl, r5_entry.jsonl]
+    fused:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl]
+      cu_edges_rows: [fused/B_fused, fused/C_fused]
+      n1_pe_sidecar: [fused/B_fused]
+      probe_sidecars: [arch_raw.jsonl, issue_raw.jsonl, probes.txt, rvv_falu_uop.jsonl, rvv_service.jsonl, vme_region_raw.jsonl]
+    dual_contention:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl]
+      cu_edges_rows: [dual_contention/B_ctx0, dual_contention/B_ctx1, dual_contention/B_dual, dual_contention/pool_control_ctx0, dual_contention/pool_control_ctx1, dual_contention/pool_control_dual, dual_contention/C_ctx0, dual_contention/C_ctx1, dual_contention/C_dual]
+      n1_pe_sidecar: [dual_contention/B_ctx0, dual_contention/B_ctx1, dual_contention/B_dual]
+      probe_sidecars_legacy_a_only: [arch_raw.jsonl, issue_raw.jsonl, probes.txt, rvv_falu_uop.jsonl, rvv_service.jsonl, vme_region_raw.jsonl]
+    rvv_steady:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl]
+      cu_edges_rows: []
+      n1_pe_sidecar: []
+      probe_sidecars: [arch_raw.jsonl, issue_raw.jsonl, probes.txt, rvv_falu_uop.jsonl, rvv_service.jsonl, vme_region_raw.jsonl]
+    ablation:
+      base_streams: [manifest.json, window.json, boundary.json, services.json, retirements.jsonl, edges.jsonl]
+      n1_pe_sidecar: [ablation/B_serial, ablation/B_buffered]
+      probe_sidecars: []
+  archived_historical_diagnostics:
+    - T037/supply-Jbhf5t (original RVV dispatch & single-slot bridge supply wait attribution)
+    - T038/expand-ayCh0d (original RVV integer BF16 widen software proof &对照)
+    - archive/rvv-opt-t043 (suspended T043-A..K & T043 V2 software/hardware RVV experiments)
