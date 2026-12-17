@@ -553,7 +553,7 @@ def grade_peak_section(
 ) -> dict[str, Any]:
   """Independently replay both 24-pair peak calibration campaigns (P & Q) without hardcoding miss counts."""
   fields(peak_section, {"peak_p", "peak_q"}, "peak_calibration section")
-  expected_policies = {"peak_p": "dispatch_order", "peak_q": "after_peer_input"}
+  expected_policies = {"peak_p": peak_run.DISPATCH_ORDER, "peak_q": peak_run.AFTER_PEER_INPUT}
   peak_providers = sorted({p.provider for p in peak_plan.PROGRAMS})
   campaigns_out: dict[str, Any] = {}
 
@@ -569,9 +569,10 @@ def grade_peak_section(
       raise CaptureError("input_error", f"peak.{name}: invalid campaign directory")
     if inputs_path.resolve().is_relative_to(out_dir):
       raise CaptureError("input_error", f"peak.{name}: inputs.json must reside outside campaign dir")
-    if plan.get("launch_policy") != expected_policy:
+    actual_policy = peak_run._launch_policy(plan)
+    if actual_policy != expected_policy:
       raise CaptureError(
-        "input_error", f"peak.{name}: expected policy {expected_policy}, got {plan.get('launch_policy')}"
+        "input_error", f"peak.{name}: expected policy {expected_policy}, got {actual_policy}"
       )
     plan_inputs = plan.get("inputs", {})
     if plan_inputs.get("tree_sha256") != unified_tree_sha256:
@@ -607,23 +608,28 @@ def grade_peak_section(
 
     reached_cases: list[str] = []
     not_reached_cases: list[dict[str, Any]] = []
+    cases_summary: dict[str, dict[str, Any]] = {}
     for case_name, case_rec in sorted(res["cases"].items()):
       for mode_nonce in case_rec["runs"].values():
         if mode_nonce in seen_nonces:
           raise CaptureError("input_error", f"peak.{name}/{case_name}: reused nonce {mode_nonce}")
         seen_nonces.add(mode_nonce)
-      sat = case_rec["physical"]["saturation"]
+      phys = case_rec["physical"]
+      sat = phys["saturation"]
+      summary_entry = {
+        "saturation": sat,
+        "cadence_macs_per_edge": phys.get("cadence_macs_per_edge"),
+        "theoretical_macs_per_edge": phys.get("theoretical_macs_per_edge"),
+        "launch_intervals": phys.get("launch_intervals"),
+        "launch_edges": phys.get("launch_edges"),
+        "issue_edges": phys.get("issue_edges"),
+        "retire_edges": phys.get("retire_edges"),
+      }
+      cases_summary[case_name] = summary_entry
       if sat == "REACHED":
         reached_cases.append(case_name)
       else:
-        not_reached_cases.append(
-          {
-            "case": case_name,
-            "saturation": sat,
-            "cadence": case_rec["physical"].get("cadence"),
-            "launch_intervals": case_rec["physical"].get("launch_intervals"),
-          }
-        )
+        not_reached_cases.append({"case": case_name, **summary_entry})
     for path in out_dir.rglob("*"):
       if path.is_symlink():
         raise CaptureError("input_error", f"peak.{name}: symlinked raw file")
@@ -644,6 +650,7 @@ def grade_peak_section(
       "reached_count": len(reached_cases),
       "not_reached_count": len(not_reached_cases),
       "not_reached_cases": not_reached_cases,
+      "cases": cases_summary,
       "all_instances_reached": res["all_instances_reached"],
       "peak_authorized": all_reached,
       "utilization_evaluated": False,

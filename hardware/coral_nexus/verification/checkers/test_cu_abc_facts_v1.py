@@ -394,14 +394,16 @@ def test_peak_section_rejects_cross_campaign_aliasing_and_records_dynamic_gaps(
   _write_json(peak_q / "case0/normal/manifest.json", {"nonce": "2" * 32})
 
   plan_p_doc = {
-    "launch_policy": "dispatch_order",
+    "schema": "cn_cu_peak_diagnostic_inputs/v1",
     "batch": "a" * 32,
     "inputs": {"tree_sha256": tree, "builds": {k: v["build_sha256"] for k, v in builds_meta.items()}},
+    "cases": {"c0": {"scenario": {"probe": {"launch_policy": peak_run.DISPATCH_ORDER}}}},
   }
   plan_q_doc = {
-    "launch_policy": "after_peer_input",
+    "schema": "cn_cu_peak_diagnostic_inputs/v1",
     "batch": "b" * 32,
     "inputs": {"tree_sha256": tree, "builds": {k: v["build_sha256"] for k, v in builds_meta.items()}},
+    "cases": {"c0": {"scenario": {"probe": {"launch_policy": peak_run.AFTER_PEER_INPUT}}}},
   }
   sha_p = _write_json(root / "peak_p_inputs.json", plan_p_doc)
   sha_q = _write_json(root / "peak_q_inputs.json", plan_q_doc)
@@ -427,8 +429,12 @@ def test_peak_section_rejects_cross_campaign_aliasing_and_records_dynamic_gaps(
           "runs": {"normal": ("1" if is_p else "3") * 32, "passive": ("2" if is_p else "4") * 32},
           "physical": {
             "saturation": "NOT_REACHED" if is_p else "REACHED",
-            "cadence": 4,
+            "cadence_macs_per_edge": [512, 5] if is_p else [128, 1],
+            "theoretical_macs_per_edge": 128,
             "launch_intervals": [5, 5],
+            "launch_edges": [10, 15, 20],
+            "issue_edges": [8, 13, 18],
+            "retire_edges": [12, 17, 22],
           },
         }
       },
@@ -442,10 +448,23 @@ def test_peak_section_rejects_cross_campaign_aliasing_and_records_dynamic_gaps(
   )
   assert res["peak_p"]["peak_authorized"] is False
   assert res["peak_p"]["not_reached_count"] == 1
+  assert res["peak_p"]["not_reached_cases"][0]["cadence_macs_per_edge"] == [512, 5]
+  assert res["peak_p"]["cases"]["c0"]["theoretical_macs_per_edge"] == 128
   assert res["peak_q"]["peak_authorized"] is True
   assert res["peak_q"]["not_reached_count"] == 0
   assert res["peak_p"]["utilization_evaluated"] is False
   assert res["peak_q"]["utilization_evaluated"] is False
+
+  # Policy mismatch (after_peer_input placed in peak_p) must fail.
+  wrong_p = root / "peak_p_wrong.json"
+  wrong_sha = _write_json(wrong_p, plan_q_doc)
+  bad_policy_cfg = {
+    "peak_p": {"dir": "peak_p", "inputs_path": "peak_p_wrong.json", "inputs_sha256": wrong_sha},
+    "peak_q": peak_cfg["peak_q"],
+  }
+  with pytest.raises(CaptureError) as exc_pol:
+    grade.grade_peak_section(root, builds_dir, peak_pkgs, bad_policy_cfg, tree, builds_meta, set(), set())
+  assert exc_pol.value.verdict == "input_error"
 
   # Cross-campaign nonce reuse must fail.
   def aliased_execute(ns: Any) -> dict[str, Any]:
