@@ -41,10 +41,11 @@ from hardware.coral_nexus.verification.checkers.cu_gate_samples_v2 import (
   _required_files,
   check_charges,
 )
+from hardware.coral_nexus.verification.checkers.cu_multi_check import _tag_key
 from hardware.coral_nexus.verification.checkers.cu_n1_check import _check_services
 from hardware.coral_nexus.verification.checkers.cu_n1_pe_stream import N1_PE_FILE, with_n1_pe
 from hardware.coral_nexus.verification.checkers.cu_peak_cases import accumulators, check_programs, make_row
-from hardware.coral_nexus.verification.checkers.cu_peak_check import physical
+from hardware.coral_nexus.verification.checkers.cu_peak_check import ParentBinding, physical_with_bindings
 from hardware.coral_nexus.verification.checkers.cu_peak_cohort import (
   AFTER_PEER_INPUT,
   DISPATCH_ORDER,
@@ -198,14 +199,25 @@ def _launch_policy(plan: dict) -> str:
 
 
 def _issue_times(
-  passive: Path, last: int, owner: int, seqs: list[int], sites: dict[tuple[int, int], int]
-) -> tuple[dict, dict[tuple[int, int], int]]:
-  """MAC timings and, per (Context, phase index), the accepted edge of each sealed carrier."""
-  # Cold sessions use each Context at most once. An op_seq is unique only within its Context.
-  timeline = {}
+  passive: Path,
+  last: int,
+  owner: int,
+  expected_gens: dict[int, int],
+  seqs: list[int],
+  sites: dict[tuple[int, int], int],
+) -> tuple[dict, dict[tuple[int, int], int], dict[tuple[int, int, int], tuple[int, int, int]]]:
+  """MAC timings, phase carriers, and per-(ctx, gen, op_seq) (issue_edge, pc, retire_edge)."""
+  # Cold sessions use each Context at most once with one admitted generation.
+  timeline: dict[tuple[int, int], tuple[int, int, int, int]] = {}
   for edge, record in iter_retirements_raw(passive / "retirements.jsonl", first_edge=1, last_edge=last):
-    timeline[record["ctx_slot"], record["op_seq"]] = record["pc"], record["instruction"], edge
+    r_ctx, r_gen, r_seq = record["ctx_slot"], record["ctx_generation"], record["op_seq"]
+    if r_ctx not in expected_gens or r_gen != expected_gens[r_ctx]:
+      fail("cross-generation or foreign retirement in cold calibration")
+    if (r_ctx, r_seq) in timeline:
+      fail("duplicate retirement sequence in cold calibration")
+    timeline[r_ctx, r_seq] = (r_gen, record["pc"], record["instruction"], edge)
   issued, retired, signalled = {}, {}, {}
+  all_issued: dict[tuple[int, int, int], tuple[int, int, int]] = {}
   next_seq = [0, 0]
   for dense, _ in _issues(passive / "probe/issue_raw.jsonl", last):
     ctx, edge = uint(dense, "issue_ctx", 1), dense["edge"]
@@ -222,10 +234,12 @@ def _issue_times(
         fail("noncontiguous C041 issue order in cold calibration")
       next_seq[ctx] += 1
       row = timeline.pop((ctx, seq), None)
-      if not row or row[:2] != (pc, uint(lane, "inst", 32)) or row[2] < edge:
+      if not row or row[1:3] != (pc, uint(lane, "inst", 32)) or row[3] < edge:
         fail("issue is foreign, duplicated or disagrees with retirement")
+      gen, _, _, ret_edge = row
+      all_issued[ctx, gen, seq] = (edge, pc, ret_edge)
       if ctx == owner and seq in seqs:
-        issued[seq], retired[seq] = edge, row[2]
+        issued[seq], retired[seq] = edge, ret_edge
       index = sites.get((ctx, pc))
       if index is not None:
         if (ctx, index) in signalled:
@@ -235,7 +249,63 @@ def _issue_times(
     raise CaptureError("INCOMPLETE", "retired instruction without C041 issue")
   if list(issued) != seqs:
     fail("reordered probe MAC issue")
-  return {"issue_edges": list(issued.values()), "retire_edges": list(retired.values())}, signalled
+  return (
+    {"issue_edges": list(issued.values()), "retire_edges": list(retired.values())},
+    signalled,
+    all_issued,
+  )
+
+
+def verify_parent_timings(
+  run: str,
+  case: Experiment,
+  probe_owner: tuple[int, int],
+  probe_seqs: list[int],
+  probe_launch_edges: list[int],
+  all_issued: dict[tuple[int, int, int], tuple[int, int, int]],
+  bindings: tuple[ParentBinding, ...],
+) -> None:
+  """Cross-check C041 issue -> E2 accept -> PE launch -> retirement across ALL peer and probe MACs."""
+  if not bindings:
+    fail("missing E2-to-PE parent timing bindings")
+  seen_keys: set[tuple[int, int, int]] = set()
+  seen_tags: set[int] = set()
+  probe_bindings: list[ParentBinding] = []
+  for b in bindings:
+    if b.run != run:
+      fail("parent timing binding belongs to a different run")
+    key = (b.ctx_slot, b.ctx_generation, b.op_seq)
+    if key in seen_keys or b.tag in seen_tags:
+      fail(f"duplicate parent timing binding for {key}")
+    seen_keys.add(key)
+    seen_tags.add(b.tag)
+    if _tag_key(b.tag) != key:
+      fail(f"parent tag {b.tag} disagrees with owner/op_seq {key}")
+    is_probe = (b.ctx_slot, b.ctx_generation) == probe_owner
+    if is_probe:
+      if b.instance != case.instance:
+        fail(f"probe MAC parent attributed to instance {b.instance} != {case.instance}")
+      probe_bindings.append(b)
+    else:
+      if case.instance == 0 or b.instance not in range(case.instance):
+        fail(f"peer MAC parent attributed to invalid instance {b.instance}")
+    iss = all_issued.get(key)
+    if iss is None:
+      fail(f"E2/PE MAC parent {key} missing from C041 issue stream")
+    iss_edge, iss_pc, ret_edge = iss
+    if b.pc != iss_pc:
+      fail(f"E2 MAC parent PC {b.pc} disagrees with C041 issue PC {iss_pc} for {key}")
+    if not (iss_edge <= b.e2_edge <= b.pe_launch_edge <= ret_edge):
+      fail(
+        f"impossible C041/E2/PE/retire ordering for {key}: "
+        f"issue={iss_edge}, e2={b.e2_edge}, pe={b.pe_launch_edge}, retire={ret_edge}"
+      )
+  if case.instance > 0 and len(bindings) <= len(probe_bindings):
+    fail("missing peer MAC parent timing bindings")
+  if [b.op_seq for b in probe_bindings] != probe_seqs:
+    fail("probe E2/PE parent sequence differs from cadence op_seq")
+  if [b.pe_launch_edge for b in probe_bindings] != probe_launch_edges:
+    fail("probe PE launch edges disagree with E2-bound parent launches")
 
 
 def _phase_sites(item: PreparedRow) -> dict[tuple[int, int], int]:
@@ -356,21 +426,39 @@ def grade(case: Experiment, item: PreparedRow, pair: Path) -> dict:
   if uint(report, "group_cycles") > item.budget:
     raise CaptureError("INCOMPLETE", "calibration runtime budget exceeded")
   check_charges(item, pair, report)
-  sample, ledger = physical(case, item, pair, report, window)
+  sample, ledger, bindings = physical_with_bindings(case, item, pair, report, window)
   fact = cadence(case, sample)
   if (
     fact["library_sha256"] != item.identity["library_sha256"]
     or fact["run"] != hashes["passive/manifest.json"]
   ):
     fail("physical stream differs from the authenticated session")
-  times, signalled = _issue_times(
+  expected_gens: dict[int, int] = {}
+  for adm in window["admissions"]:
+    a_ctx = uint(adm["owner"], "ctx_slot", 1)
+    a_gen = uint(adm["owner"], "ctx_generation", 16)
+    if a_ctx in expected_gens:
+      fail("duplicate Context admission in cold calibration")
+    expected_gens[a_ctx] = a_gen
+  probe_owner = (sample.blocks[0].route.owner[1], sample.blocks[0].route.owner[2])
+  times, signalled, all_issued = _issue_times(
     passive,
     report["observation_window_edges"],
-    sample.blocks[0].route.owner[1],
+    probe_owner[0],
+    expected_gens,
     fact["op_seq"],
     _phase_sites(item),
   )
   fact.update(times)
+  verify_parent_timings(
+    hashes["passive/manifest.json"],
+    case,
+    probe_owner,
+    fact["op_seq"],
+    fact["launch_edges"],
+    all_issued,
+    bindings,
+  )
   if any(
     a > b or b > c
     for a, b, c in zip(fact["issue_edges"], fact["launch_edges"], fact["retire_edges"], strict=True)

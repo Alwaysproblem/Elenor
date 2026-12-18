@@ -2,31 +2,32 @@
 
 ## 1. 执行摘要与权威边界
 
-本报告基于 **路线 A（A/B/C 无硬件 D 变体）** 在统一物化 RTL 树上的完整独立离线复算收据生成，为下一阶段架构优化（调度、存储供数、后处理、多 VME 执行与后续 RVV 重启决策）提供可复核的实测基线与瓶颈优先级排序。
+本报告基于 **路线 A（A/B/C 无硬件 D 变体）** 在统一物化 RTL 树上的完整独立离线复算收据（v2.0.0 外部见证复核收据）生成，为下一阶段架构优化（调度、存储供数、后处理、多 VME 执行与后续 RVV 重启决策）提供可复核的实测基线与瓶颈优先级排序。
 
-| 权威属性                                        | 实测值 / 合同状态                                                                                                                                                     |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 裁决口径 (`perf_verdict`)                       | **`facts_only`**（仅事实测量，不设性能阈值）                                                                                                                          |
-| 正式性能门 (`e3`)                               | **`NOT_EVALUATED`**（保留原 W7 v1/v2 正式合同与 E3 验收标准，未降级、未豁免）                                                                                         |
-| 阈值登记 (`threshold_evaluated` / `thresholds`) | **`false` / `null`**                                                                                                                                                  |
-| 硬件 D 变体 (`d_variant`)                       | **`suspended`**（RVV 算力扩展及 D 相关工作已完整归档至 `archive/rvv-opt-t043` / `archive-rvv-opt-t043-20261217` / commit `6633920eabb228ef2b879f2a1ab1ffe244898660`） |
-| 路线 B 开关 (`route_b_enabled`)                 | **`false`**                                                                                                                                                           |
-| 禁止理论峰值冒充实测峰值                        | **`true`**（`peak_p` 与 `peak_q` 均保留 `21/24 REACHED`、`3/24 NOT_REACHED`，`utilization_evaluated = false`）                                                        |
-| 统一物化树 (`unified_tree_sha256`)              | `b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac`                                                                                                    |
-| 路线 A 预登记 (`cu_prereg_abc_facts_v1.yaml`)   | `ab5a564b7899267e905b16eeafe596da63fa2e56e5d02d11ba3209cb11297de6`                                                                                                    |
-| 顶层收据 (`receipt.json`)                       | [receipt.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json) · SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`                 |
-| 离线归档 (`T013-A`)                             | `~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz` · SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`                       |
-| 完整功能矩阵（E0–E2）                           | **`PASS`**：**24/24** 行、**11/11** AT 全过；`G1` 与 `G1 --scope cu` 全过                                                                                             |
-| A/B/C 测量分母                                  | **`PASS`**：**37/37** 活跃行（6 个 D 行挂起）、**222/222** 对 normal/passive（冷×3 + 热×3）、**82** 项受控对照（17 项 D 对照挂起）、**45** 项退化样本全量保留         |
-| 全局样本隔离                                    | **9,538** 个唯一原始文件 inode、**673** 个唯一会话 nonce（跨全部 222 测量对 + 24 功能行 + 48 峰值对零混用）                                                           |
-| 形式验证与 ABI 补跑                             | LeanHardware 5 项叶级固定目标 **5/5 `PROVED`**；锁定容器内 `test_cu_setup_abi.py` **60/60 通过，0 跳过，0 失败**                                                      |
+| 权威属性                                               | 实测值 / 合同状态                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 裁决口径 (`perf_verdict`)                              | **`facts_only`**（仅事实测量，不设性能阈值）                                                                                                                                                                                                                                                                                            |
+| 正式性能门 (`e3`)                                      | **`NOT_EVALUATED`**（保留原 W7 v1/v2 正式合同与 E3 验收标准，未降级、未豁免）                                                                                                                                                                                                                                                           |
+| 阈值登记 (`threshold_evaluated` / `thresholds`)        | **`false` / `null`**                                                                                                                                                                                                                                                                                                                    |
+| 硬件 D 变体 (`d_variant`)                              | **`suspended`**（RVV 算力扩展及 D 相关工作已完整归档至 `archive/rvv-opt-t043` / `archive-rvv-opt-t043-20261217` / commit `6633920eabb228ef2b879f2a1ab1ffe244898660`）                                                                                                                                                                   |
+| 路线 B 开关 (`route_b_enabled`)                        | **`false`**                                                                                                                                                                                                                                                                                                                             |
+| 禁止理论峰值冒充实测峰值                               | **`true`**（`peak_p` 与 `peak_q` 均保留 `21/24 REACHED`、`3/24 NOT_REACHED`，`utilization_evaluated = false`）                                                                                                                                                                                                                          |
+| 溯源口径 (`provenance`)                                | **`archived_recomputable_only`**（`independent_sampling_proven = false`、`recomputable_from_raw = true`；历史批次 `abc-facts-a9d5ye` 缺少启动前独立见证文件，仅证明可由原始流完整独立复算，不追认为启动前独立抽样证明）                                                                                                                 |
+| 统一物化树 (`unified_tree_sha256`)                     | `b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac`                                                                                                                                                                                                                                                                      |
+| 路线 A 预登记 (`cu_prereg_abc_facts_v1.yaml`)          | `ab5a564b7899267e905b16eeafe596da63fa2e56e5d02d11ba3209cb11297de6`                                                                                                                                                                                                                                                                      |
+| v2.0.0 外部见证复核收据 (`cn_cu_abc_facts_receipt/v2`) | [abc-recheck-v2/receipt.json](../../out/coral_nexus/T013/abc-recheck-v2/receipt.json) · SHA-256 `e0352e8bfd35820b120a462b1bad46a55db8a14818d24a614d8efcc1aaf9bc66`（外部快照见证 `witness.json` SHA-256 `437e168db5d7a0ca0bea86096a44f852f0750c0c938fae69199ee1c9207d1f31`）                                                            |
+| 历史 v1 原始归档快照 (`T013-A`)                        | [abc-facts-a9d5ye/receipt.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json)（SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`）· `~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`（SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`，原样保留未改） |
+| 完整功能矩阵（E0–E2）                                  | **`PASS`**：**24/24** 行、**11/11** AT 全过、**10/10** 项 W6 `release.yaml` 摘要匹配；严格核验独立 `G1`（8 项，无 `scope`）与 `G1 --scope cu`（9 项，`cu.seal` 匹配当前冻结）                                                                                                                                                           |
+| A/B/C 测量分母                                         | **`PASS`**：**37/37** 活跃行（6 个 D 行挂起）、**222/222** 对 normal/passive（冷×3 + 热×3；含 174 对含矩阵可观测 CU 性能对、12 对纯 RVV 无矩阵对与 36 对旧 A `N/A`）、**82** 项受控对照（17 项 D 对照挂起）、**45** 项退化样本全量保留（主窗 45 项、仅排队窗 0 项）                                                                     |
+| 全局样本隔离                                           | **9,543** 个唯一原始文件 inode、**669** 个唯一会话/运行 nonce（`444` 测量会话 + `129` 功能运行 + `96` 峰值会话）与 **4** 个批次/启动 ID，合计 **673** 个唯一标识符零混用                                                                                                                                                                |
+| 形式验证与 ABI 补跑                                    | LeanHardware 5 项叶级固定目标 **5/5 `PROVED`**；锁定容器内 `test_cu_setup_abi.py` **60/60 通过，0 跳过，0 失败**                                                                                                                                                                                                                        |
 
 > **方法论与认识论纪律（严格执行）：**
 >
 > 1. 所有时间指标均为 **DUT 时钟上升沿数（DUT posedge）**，不代表芯片主频（Fmax）、面积、功耗或 PPA；`group_cycles` 从不换算为 DUT 拍。
-> 2. 派生 Perfetto Trace 中的指令点仅代表 **退休拍（retirement）**，不可直接等同于发射拍（issue）；`peak_p/q` 中的 `issue_edges` 另由硬件 C041 发射探针独立捕获。
+> 2. 派生 Perfetto Trace 中的指令点仅代表 **退休拍（retirement）**，不可直接等同于发射拍（issue）；`peak_p/q` 中的 `issue_edges` 另由硬件 C041 发射探针独立捕获，并在 v2.0.0 复评器中逐父指令（覆盖全部 peer 与 probe，N=1 与 N≥2）交叉验证 `issue_edge <= e2_edge <= pe_launch_edge <= retire_edge`。
 > 3. **禁止将重叠的资源计数或等待原因直接相加**（例如操作数停顿 `half`/`operand`/`order`/`vector` 之间、以及与 MFE/RVV/VME 活跃拍之间存在并行重叠）。
-> 4. 第 5 节每条瓶颈分析均严格区分 **【实测事实】**、**【架构推断】** 与 **【待验证假设】**，不混写、不外推。
+> 4. 第 5 节每条瓶颈分析均严格区分 **【实测事实】**、**【架构推断】** 与 **【待验证假设】**，不混写、不外推；所有比值小数均由精确有理数单次舍入生成（无二次舍入误差）。
 
 ---
 
@@ -83,7 +84,7 @@
 
 ## 3. 82 项（41 冷 + 41 热）受控对照与全部 45 项退化样本保留
 
-所有比值均由冷/热各自三次重复的中位数以精确有理数求得（`throughput_gain = (base / cand) - 1`，`latency_regression = (cand / base) - 1`）。**全部 45 项退化（`throughput_gain < 0` 或 `latency_regression > 0`）均完整保留，不筛选、不隐藏。**
+所有比值均由冷/热各自三次重复的中位数以精确有理数求得（`throughput_gain = (base / cand) - 1`，`latency_regression = (cand / base) - 1`），小数展示均直接对精确有理数做单次舍入（例如 `-2167/3646` 精确舍入为 `-0.5943`）。**退化保留规则取主窗与排队窗并集**（`task_window_regression || enqueue_window_regression`）：本批次共保留 **45** 项退化（其中主窗退化 **45** 项、仅排队窗退化 **0** 项），不筛选、不隐藏。
 
 | 温度   | 退化标记       | 基线行                                       | 候选行                                       | 基线 → 候选（中位拍） | 吞吐增益 `rational (dec)` |  时延变化 `rational (dec)` | 对照轴                                  |
 | ------ | -------------- | -------------------------------------------- | -------------------------------------------- | --------------------: | ------------------------: | -------------------------: | --------------------------------------- |
@@ -123,8 +124,8 @@
 | `cold` | **REGRESSION** | `dual_contention/B_ctx1`                     | `dual_contention/C_ctx1`                     |         9,623 → 9,833 |     `-210/9833` (-0.0214) |       `210/9623` (+0.0218) | `VME_pool_and_quota`                    |
 | `cold` | NON_REGRESS    | `dual_contention/pool_control_ctx1`          | `dual_contention/C_ctx1`                     |         9,833 → 9,833 |           `0/1` (+0.0000) |            `0/1` (+0.0000) | `VME_pool_and_quota`                    |
 | `cold` | **REGRESSION** | `dual_contention/A_dual`                     | `dual_contention/B_dual`                     |        4,437 → 18,556 |  `-14119/18556` (-0.7609) |     `14119/4437` (+3.1821) | `whole_solution_not_single_factor`      |
-| `cold` | **REGRESSION** | `dual_contention/A_dual`                     | `dual_contention/pool_control_dual`          |        4,437 → 10,938 |    `-2167/3646` (-0.5944) |      `2167/1479` (+1.4652) | `whole_solution_not_single_factor`      |
-| `cold` | **REGRESSION** | `dual_contention/A_dual`                     | `dual_contention/C_dual`                     |        4,437 → 10,938 |    `-2167/3646` (-0.5944) |      `2167/1479` (+1.4652) | `whole_solution_not_single_factor`      |
+| `cold` | **REGRESSION** | `dual_contention/A_dual`                     | `dual_contention/pool_control_dual`          |        4,437 → 10,938 |    `-2167/3646` (-0.5943) |      `2167/1479` (+1.4652) | `whole_solution_not_single_factor`      |
+| `cold` | **REGRESSION** | `dual_contention/A_dual`                     | `dual_contention/C_dual`                     |        4,437 → 10,938 |    `-2167/3646` (-0.5943) |      `2167/1479` (+1.4652) | `whole_solution_not_single_factor`      |
 | `cold` | NON_REGRESS    | `dual_contention/B_dual`                     | `dual_contention/pool_control_dual`          |       18,556 → 10,938 |     `3809/5469` (+0.6965) |     `-3809/9278` (-0.4105) | `VME_pool_and_quota`                    |
 | `cold` | NON_REGRESS    | `dual_contention/B_dual`                     | `dual_contention/C_dual`                     |       18,556 → 10,938 |     `3809/5469` (+0.6965) |     `-3809/9278` (-0.4105) | `VME_pool_and_quota`                    |
 | `cold` | NON_REGRESS    | `dual_contention/pool_control_dual`          | `dual_contention/C_dual`                     |       10,938 → 10,938 |           `0/1` (+0.0000) |            `0/1` (+0.0000) | `VME_pool_and_quota`                    |
@@ -195,7 +196,7 @@
 
 **关键实测事实：**
 
-- **全部稠密行的多实例同拍 MAC 均为 0（`multi_vme_concurrent_edges = 0`）**：总计 `12,288` 个活跃 VME MAC 拍均只有单台实例活跃（按配置实例数分别导出 `concurrent_vme_mac_histogram`：N=1 B 为 `{'1': 12288}`、N=2 `pool_control` 为 `{'1': 12288, '2': 0}`、N=3 C 为 `{'1': 12288, '2': 0, '3': 0}`）；活跃 VME 计算拍仅占整窗的 **4.18%**（`B_serial` 冷：`12,288 / 293,750`）至 **6.82%**（`C_dual` 热：`12,288 / 180,117`）。
+- **全部 174 对含矩阵可观测 CU 性能样本（另 12 对纯 RVV 无矩阵负载、36 对旧 A 样本物理 VME 并发口径为 `N/A`）的多实例同拍 MAC 均为 0（`multi_vme_concurrent_edges = 0`）**：在稠密行中，总计 `12,288` 个活跃 VME MAC 拍均只有单台实例活跃（按配置实例数分别导出 `concurrent_vme_mac_histogram`：N=1 B 为 `{'1': 12288}`、N=2 `pool_control` 为 `{'1': 12288, '2': 0}`、N=3 C 为 `{'1': 12288, '2': 0, '3': 0}`）；活跃 VME 计算拍仅占整窗的 **4.18%**（`B_serial` 冷：`12,288 / 293,750`）至 **6.82%**（`C_dual` 热：`12,288 / 180,117`）。作为阳性对照，同源功能矩阵中的 `functional/dual_chain`（`75` 拍多实例同拍 MAC）、`functional/quad`（`59` 拍多实例同拍，含 `52` 拍跨 Context）与 `functional/asymmetric`（`11` 拍多实例同拍，含 `6` 拍跨 Context）均实测非零同拍并发。
 - **双 Context 持有 2 台 VME 带来 `+63.67%` 稳态吞吐增益（`3.6014 → 5.8945 MAC/edge`），但 N=3（`C_dual`）相对 N=2（`pool_control_dual`）热窗增益为 `0.0000%`**：`C_dual_grouped`（冷 `[458752, 262144, 327680]` / 热 `[327680, 262144, 458752]`）与 `C_dual_interleaved`（冷 `[262144, 262144, 524288]` / 热 `[327680, 262144, 458752]`）确实将任务分布到了全部 3 台物理 VME（且热窗两种预取顺序收敛为完全相同的物理分布 `[327680, 262144, 458752]`），但其热整窗（`180,117` 拍）与稳态内窗（`88,946` 拍）均与 2 台 VME 的 `pool_control_dual` 完全相等。
 - **同 Task 双链（`C_same_task_pair`）稳态仅提升 `+8.98%`（`145,580 → 133,589` 拍）**：两台 VME 各算 `524,288` MACs、第 3 台闲置（`[524288, 524288, 0]`），但同拍并发仍为 0。
 - **任务内半区预取有效，任务间预取顺序无显著收益**：`ablation/B_buffered` 相对同程序字节（`744 B`）的 `ablation/B_serial` 产生 **512 个真实 Frame 写 ∩ C0 PE 计算共同拍**，冷/热稳态均减少 `7,177` 拍（`-4.93%`，`3.6008 → 3.7875 MAC/edge`）；而 `dense_steady` 的 `grouped` vs `interleaved` 在热窗对 B/pool_control/C 均为 `0.0000%` 差异。
@@ -215,7 +216,7 @@
 
 **关键实测事实：**
 
-- 在 CU 路径内部，由单 VME（B）升级至多 VME 池（`pool_control` / C）显著改善双 Context 竞争：竞争比 `dual / (ctx0 + ctx1)` 从 B 的 `0.9641`（冷）/ `1.0156`（热，略逊于完全串行）降至 C 的 **`0.5530`（冷）/ `0.5615`（热）**，相对 `B_dual` 获得 `+69.65%`（冷）/ **`+75.68%`（热）** 吞吐增益；同样地，C（N=3）与 `pool_control`（N=2）完全一致，且 `multi_vme_concurrent_edges = 0`（`192` 拍单台活跃、`0` 拍双台同拍）。
+- 在 CU 路径内部，由单 VME（B）升级至多 VME 池（`pool_control` / C）显著改善双 Context 竞争：竞争比 `dual / (ctx0 + ctx1)` 从 B 的 `0.9641`（冷）/ `1.0156`（热，略逊于完全串行）降至 C 的 **`0.5530`（冷）/ `0.5615`（热）**，相对 `B_dual` 获得 `+69.65%`（冷）/ **`+75.68%`（热）** 吞吐增益；同样地，C（N=3）与 `pool_control`（N=2）完全一致，且 `multi_vme_concurrent_edges = 0`（`192` 拍单台活跃、`0` 拍双台同拍；旧 A 路径无 CU 物理 VME 边流，记 `N/A`）。
 - **整方案对比旧 A 暴露显著单任务开销退化**：对于完全相同的 `8,192` MACs 与 `2,048 B` 读 / `512 B` 写流量，单 Context 热窗 `B_ctx0`（`8,663` 拍）与 `C_ctx0`（`8,975` 拍）分别是旧 `A_ctx0`（`2,111` 拍）的 **4.10× 与 4.25×**；即使 C 双跑（`10,016` 拍）仍慢于旧 `A_dual`（`3,878` 拍）**2.58×**。
 
 ### 4.3 固定 N=3 四格消融：非重叠三段拆解与冷热反转
@@ -264,7 +265,7 @@
 
 ### 4.6 T043-P/Q 双峰值校准活动（2×24=48 对，三项 VME2 缺口完整保留）
 
-在统一物化树上完整重跑了 `peak_p`（`all_programs_ready_then_dispatch_order`）与 `peak_q`（`dual_chain_peer_input_released`）两套 24 用例校准活动（共 96 次独立会话），**两者均实测 `21/24 REACHED`、`3/24 NOT_REACHED`，`peak_authorized = false`、`utilization_evaluated = false`**。N=1、N=2 及 N=3 的 `i0`/`i1` 全部 21 项达到理论满节奏；仅 N=3 `vme2`（`i2`）的 3 个 `m=16` 模式存在缺口：
+在统一物化树上完整重跑了 `peak_p`（`all_programs_ready_then_dispatch_order`）与 `peak_q`（`dual_chain_peer_input_released`）两套 24 用例校准活动（共 96 次独立会话，均通过 v2.0.0 全 peer+probe C041↔E2↔PE 父指令时序绑定复核），**两者均实测 `21/24 REACHED`、`3/24 NOT_REACHED`，`peak_authorized = false`、`utilization_evaluated = false`**。N=1、N=2 及 N=3 的 `i0`/`i1` 全部 21 项达到理论满节奏；仅 N=3 `vme2`（`i2`）的 3 个 `m=16` 模式存在缺口：
 
 | 校准用例（N=3 `vme2`） | 理论名义节奏 (`MAC/edge`) | `peak_p` (`dispatch_order`) 状态与实测节奏 | `peak_p` 发射间隔 `issue` / `launch` | `peak_q` (`after_peer_input`) 状态与实测节奏 | `peak_q` `issue_edges` 间隔 / `launch_intervals` |
 | ---------------------- | ------------------------: | ------------------------------------------ | ------------------------------------ | -------------------------------------------- | ------------------------------------------------ |
@@ -275,23 +276,23 @@
 
 **关键对比发现：**
 
-- `peak_p` 中 `i2` 的 C041 发射间隔本身即被拖长至 `[16, 26, 28]`（`launch_intervals = [15, 27, 27]`），节奏跌至理论值的 `17.4%`（`512/23` vs `128`）和 `37.5%`（`24/1` vs `64`）。
-- `peak_q` 将探针 FINAL 延迟至双链对端 `INPUT_RELEASED` 之后，**完全消除了 C041 发射侧阻塞**（全部 3 项 `issue_edges` 间隔均恢复为精确 `[4, 4, 4]`！），使 `legacy`/`tk2` 实测节奏从 `22.26` 跃升至 **`118.15 MAC/edge`（`1536/13`，理论值的 92.3%）**，`tk1` 从 `24.00` 跃升至 **`59.08 MAC/edge`（`768/13`，92.3%）**。
-- 然而在 `peak_q` 下，3 项 `m=16` 模式在父指令 #2 处仍存在 **1 拍 `issue → launch` 下游滑移**（`launch - issue` 从 `[6, 6]` 变为 `[7, 7]`，导致 `launch_intervals = [4, 5, 4]`），而同样 `II=4` 的 `cu_peak_tm12_n3_i2`（`m=12`）全程 `launch - issue = [6, 6, 6, 6]`、`launch_intervals = [4, 4, 4]` 达到 `REACHED`。**因此，本报告严禁以理论峰值替代实测峰值计算全 Tile 利用率。**
+- `peak_p` 中 `i2` 的 4 条探针 MAC 的 C041 `issue_edges` 间隔被拖长至 `[16, 26, 28]`（`launch_intervals = [15, 27, 27]`），实测节奏跌至理论值的 `17.4%`（`512/23` vs `128`）和 `37.5%`（`24/1` vs `64`）。
+- `peak_q` 将探针 FINAL 延迟至双链对端 `INPUT_RELEASED` 之后，使这 3 项 `m=16` 模式的 **4 条探针 MAC `issue_edges` 间隔均恢复为 `[4, 4, 4]`**，实测节奏分别提升至 **`118.15 MAC/edge`（`1536/13`，理论值的 92.3%）** 与 **`59.08 MAC/edge`（`768/13`，92.3%）**。需要严格区分的是：**这并不表示原始 C041 发射流已无任何停顿**——原始 `issue_raw.jsonl` 在窗口内仍记录到 lane 0 `valid && !ready` 反压（例如 `peak_q/cu_peak_tk2_n3_i2` 在 edge `6016`、`issue_raw.jsonl:6154` 处存在 lane 0 `valid=1, ready=0`）。
+- 同时在 `peak_q` 下，3 项 `m=16` 模式在第 3 条父指令（parent #2）处出现 **E2 接受到 PE 首 strip 接受之间多出 1 拍**（`pe_launch_edge - issue_edge` 由 `[6, 6]` 变为 `[7, 7]`，导致 `launch_intervals = [4, 5, 4]`），而同样 `II=4` 的 `cu_peak_tm12_n3_i2`（`m=12`）全程保持 `pe_launch_edge - issue_edge = [6, 6, 6, 6]`、`launch_intervals = [4, 4, 4]` 达到 `REACHED`。**因此，本报告严禁以理论峰值替代实测峰值计算全 Tile 利用率。**
 
 ---
 
 ## 5. 架构瓶颈优先级排序（P0–P3）与三元证据分层
 
-| 优先级 | 瓶颈编号与名称                                                | 影响负载面                                | 核心实测锚点                                                                                          | 建议工程方向                                                                   |
-| ------ | ------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| **P0** | **P0-1：多 VME 零并发 MAC 拍与 N=3 零边际增益**               | `dense_steady`、`dual_contention`         | `multi_vme_concurrent_edges = 0`；活跃 MAC 拍仅占窗 4.2%–6.8%；N=3 热窗 ≡ N=2（`180,117` / `10,016`） | 解耦前端发射与多 VME 供数/执行调度（评估硬件队列/多发射或供数并发）            |
-| **P0** | **P0-2：标量/RVV 后处理与 CU 控制面开销主导端到端时延**       | `ablation`、`fused`、`dual_contention`    | 消融 `suffix = 18,931` 占 64%–75%；CU 单跑较旧 A 慢 `3.54×–4.25×`；融合 FALU `dual_issue_edges = 0`   | 向量化/双发化 `CU_RELU_STRIPES` 与 drain/pack 路径，精简每块控制/事件指令开销  |
-| **P1** | **P1-3：RVV 供数/单槽向量桥与非 FALU 开销**                   | `rvv_steady`、`fused`                     | 4K 活跃 FALU 发射仅占窗 2.5%–4.3%；双 Context 仅增 19.5% 耗时完成 2× 工作                             | 优先解决 L1/桥接供数与标量/向量内存并行度，再重启 D（4-FALU）评估              |
-| **P1** | **P1-4：N=3 VME2 峰值节奏缺口（并发抢占 + 1-edge 下游滑移）** | `peak_p`、`peak_q`（峰值授权阻塞项）      | `peak_p` `[15,27,27]`；`peak_q` 发射已 `[4,4,4]` 但 `launch - issue` 出现 `6→7` 1-edge 滑移           | 定位 `vme2` 在 `m=16` 下 parent #2 的 1-edge 仲裁/路由滑移，闭合 24/24 校准    |
-| **P2** | **P2-5：冷安装字节税与短尾控制面退化**                        | `short_tail`、冷启动 `ablation` / `fused` | `short_tail` C 热退化 `+26.49%` vs A / `+20.34%` vs B（MAC 占空比 1.68%）；冷消融串行反超双开         | 缩减 CU 程序体积与短任务协议开销；优化程序驻留热命中与轻量入口                 |
-| **P2** | **P2-6：任务内 Frame 预取重叠 vs 任务间预取顺序**             | `ablation/B_*`、`dense_steady`            | `B_buffered` 512 拍共同拍稳省 `-4.9%`；`grouped`/`interleaved` 热窗 `0.00%` 差异                      | 将任务内半区双缓冲推广为编译默认策略；暂无需在 Group DMA 层做复杂交错排序      |
-| **P3** | **P3-7：硬件 D（RVV 算力扩展）与更高并发架构演进门禁**        | 未来演进                                  | 当前 FALU 占空比 <4.3%、VME 并发 0 拍                                                                 | 仅在 P0–P1 供数与前端瓶颈显著缓解后，从 `archive/rvv-opt-t043` 重启 D 路线评审 |
+| 优先级 | 瓶颈编号与名称                                                                 | 影响负载面                                | 核心实测锚点                                                                                                                                                 | 建议工程方向                                                                              |
+| ------ | ------------------------------------------------------------------------------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| **P0** | **P0-1：多 VME 零并发 MAC 拍与 N=3 零边际增益**                                | `dense_steady`、`dual_contention`         | 174 个可观测性能对 `multi_vme_concurrent_edges = 0`（旧 A 为 `N/A`）；活跃 MAC 拍仅占窗 4.2%–6.8%；N=3 热窗 ≡ N=2（`180,117` / `10,016`）                    | 解耦前端发射与多 VME 供数/执行调度（评估硬件队列/多发射或供数并发）                       |
+| **P0** | **P0-2：标量/RVV 后处理与 CU 控制面开销主导端到端时延**                        | `ablation`、`fused`、`dual_contention`    | 消融 `suffix = 18,931` 占 64%–75%；CU 单跑较旧 A 慢 `3.54×–4.25×`；融合 FALU `dual_issue_edges = 0`                                                          | 向量化/双发化 `CU_RELU_STRIPES` 与 drain/pack 路径，精简每块控制/事件指令开销             |
+| **P1** | **P1-3：RVV 供数/单槽向量桥与非 FALU 开销**                                    | `rvv_steady`、`fused`                     | 4K 活跃 FALU 发射仅占窗 2.5%–4.3%；双 Context 仅增 19.5% 耗时完成 2× 工作                                                                                    | 优先解决 L1/桥接供数与标量/向量内存并行度，再重启 D（4-FALU）评估                         |
+| **P1** | **P1-4：N=3 VME2 峰值节奏缺口（`peak_p` 发射拉长与 `peak_q` 下游 +1 拍滑移）** | `peak_p`、`peak_q`（峰值授权阻塞项）      | `peak_p` `launch_intervals` `[15,27,27]`；`peak_q` 探针 MAC 发射间隔 `[4,4,4]`，但 parent #2 处 `pe_launch - issue` 由 `6→7`（`launch_intervals = [4,5,4]`） | 逐拍波形/RTL 定位 `vme2` 在 `m=16` 下 parent #2 的 E2→PE 多出 1 拍的根因，闭合 24/24 校准 |
+| **P2** | **P2-5：冷安装字节税与短尾控制面退化**                                         | `short_tail`、冷启动 `ablation` / `fused` | `short_tail` C 热退化 `+26.49%` vs A / `+20.34%` vs B（MAC 占空比 1.68%）；冷消融串行反超双开                                                                | 缩减 CU 程序体积与短任务协议开销；优化程序驻留热命中与轻量入口                            |
+| **P2** | **P2-6：任务内 Frame 预取重叠 vs 任务间预取顺序**                              | `ablation/B_*`、`dense_steady`            | `B_buffered` 512 拍共同拍稳省 `-4.9%`；`grouped`/`interleaved` 热窗 `0.00%` 差异                                                                             | 将任务内半区双缓冲推广为编译默认策略；暂无需在 Group DMA 层做复杂交错排序                 |
+| **P3** | **P3-7：硬件 D（RVV 算力扩展）与更高并发架构演进门禁**                         | 未来演进                                  | 当前 FALU 占空比 <4.3%、可观测性能对 VME 并发 0 拍                                                                                                           | 仅在 P0–P1 供数与前端瓶颈显著缓解后，从 `archive/rvv-opt-t043` 重启 D 路线评审            |
 
 ---
 
@@ -299,14 +300,14 @@
 
 #### 实测事实
 
-- 全部 8 个 `dense_steady` 行与 6 个 `dual_contention` 多实例行均测得 `multi_vme_concurrent_edges = 0`（`concurrent_vme_mac_histogram` 中 `'2': 0, '3': 0`）。
+- 全部 174 对含矩阵可观测 CU 性能样本（含 8 个 `dense_steady` 行与 6 个 `dual_contention` 多实例行；另 12 对纯 RVV 无矩阵、36 对旧 A 样本记 `N/A`）均测得 `multi_vme_concurrent_edges = 0`（`concurrent_vme_mac_histogram` 中 `'2': 0, '3': 0`）。
 - `dense_steady` 稳态内窗（`524,288` MACs）：`B_dual` `145,577` 拍（`3.6014 MAC/edge`）→ `pool_control_dual`（N=2）`88,946` 拍（`5.8945 MAC/edge`，`+63.67%`）→ `C_dual`（N=3）`88,946` 拍（`+0.0000%` vs N=2）。
 - `dual_contention` 热窗：`B_dual` `17,596` 拍 → `pool_control_dual` `10,016` 拍（`+75.68%`）→ `C_dual` `10,016` 拍（`+0.0000%` vs N=2）。
-- 功能定向验证（`functional/dual_chain`、`functional/quad`、`functional/asymmetric`）在专门对齐的短窗口下均已通过同拍多实例 MAC 见证（AT-01/AT-02 `PASS`），说明多实例硬件数据面具备物理并发能力，但在五项真实长/短负载中并发拍数为 0。
+- 功能定向阳性对照（`functional/dual_chain` 实测 **75** 拍、`functional/quad` 实测 **59** 拍含 **52** 拍跨 Context、`functional/asymmetric` 实测 **11** 拍含 **6** 拍跨 Context）在专门对齐的短窗口下均已通过同拍多实例 MAC 见证（AT-01/AT-02 `PASS`），说明多实例硬件数据面具备物理并发能力，但在本轮 174 对可观测性能负载中并发拍数为 0。
 
 #### 架构推断
 
-- `pool_control`（N=2）相对 B（N=1）在 `multi_vme_concurrent_edges = 0` 的情况下仍取得 `+63.7%`（稠密）和 `+75.7%`（双竞争）吞吐提升，说明当前多实例池的真实收益主要来自 **双 Context 之间的“非 MAC 相位重叠”**（当一个 Context 进行 MFE 搬运、W6 等待、标量/RVV 后处理或收尾时，另一个 Context 无需等待实例归还即可使用另一台 VME），而非两台 VME 在同一拍同时做外积计算。
+- `pool_control`（N=2）相对 B（N=1）在 `multi_vme_concurrent_edges = 0` 的情况下仍取得 `+63.67%`（稠密）和 `+75.68%`（双竞争）吞吐提升，说明当前多实例池的真实收益主要来自 **双 Context 之间的“非 MAC 相位重叠”**（当一个 Context 进行 MFE 搬运、W6 等待、标量/RVV 后处理或收尾时，另一个 Context 无需等待实例归还即可使用另一台 VME），而非两台 VME 在同一拍同时做外积计算。
 - N=3 相对 N=2 零热窗收益，源于当前硬件仅支持 2 个硬件 Context（`C=2`）、单一共享标量/RVV/VME 发射前端与单槽 `vec_dbus_bridge`，且单 Task 同拍双链（`C_same_task_pair`）受限于单 Context 串行发指令与单槽搬运，未能喂饱第 2/3 台实例。
 
 #### 待验证假设
@@ -351,21 +352,22 @@
 
 ---
 
-### P1-4：N=3 VME2 峰值节奏缺口（并发抢占 + 1-edge 下游滑移）
+### P1-4：N=3 VME2 峰值节奏缺口（`peak_p` 发射拉长与 `peak_q` 下游 +1 拍滑移）
 
 #### 实测事实
 
 - `peak_p` 与 `peak_q` 均测得 `21/24 REACHED`、`3/24 NOT_REACHED`（均为 `cu_peak_{legacy,tk2,tk1}_n3_i2`）。
-- `peak_p` 中 `i2` 的 `issue_edges` 间隔为 `[16, 26, 28]`（`legacy`/`tk2`）和 `[14, 14, 3]`（`tk1`），导致 `launch_intervals = [15, 27, 27]` 与 `[14, 14, 4]`。
-- `peak_q` 中 `i2` 的 `issue_edges` 间隔已全部收敛为精确 **`[4, 4, 4]`**，但 `launch_edges - issue_edges` 在第 3 个父指令由 `6` 拍跳变为 `7` 拍（`[6, 6, 7, 7]`），产生 `launch_intervals = [4, 5, 4]`，实测节奏为理论值的 `92.3%`（`1536/13` vs `128`，`768/13` vs `64`）；而 `cu_peak_tm12_n3_i2`（`m=12`、`II=4`）全程 `launch - issue = [6, 6, 6, 6]`、`launch_intervals = [4, 4, 4]` 达到 `REACHED`。
+- `peak_p` 中 `i2` 的 4 条探针 MAC 的 `issue_edges` 间隔为 `[16, 26, 28]`（`legacy`/`tk2`）和 `[14, 14, 3]`（`tk1`），对应 `launch_intervals = [15, 27, 27]` 与 `[14, 14, 4]`。
+- `peak_q` 中 `i2` 的 4 条探针 MAC 的 `issue_edges` 间隔收敛为 **`[4, 4, 4]`**（但原始 `issue_raw.jsonl` 仍记录到非零 C041 lane 0 `valid && !ready` 反压，例如 `cu_peak_tk2_n3_i2` 在 edge `6016`、`issue_raw.jsonl:6154` 处），且在 parent #2 处 **E2 接受到 PE 首 strip 接受多出 1 拍**（`pe_launch_edge - issue_edge` 由 `6` 跳变为 `7`，即 `[6, 6, 7, 7]`），产生 `launch_intervals = [4, 5, 4]`，实测节奏为理论值的 `92.3%`（`1536/13` vs `128`，`768/13` vs `64`）；而 `cu_peak_tm12_n3_i2`（`m=12`、`II=4`）全程 `pe_launch_edge - issue_edge = [6, 6, 6, 6]`、`launch_intervals = [4, 4, 4]` 达到 `REACHED`。
 
 #### 架构推断
 
-- `peak_p` 到 `peak_q` 的对比将 VME2 缺口清晰拆解为两层原因：（1）表层原因为双 Context 并发输入搬运抢占前端发射窗口（由 `after_peer_input` 策略完全消除）；（2）深层原因为 `m=16` 模式在 `i2` 路由/仲裁或操作数/PE 入口处存在 1 拍确定性滑移，而 `m=12` 未触发该冲突，提示冲突与完整 16 行发射带宽/仲裁周期对齐相关。
+- `peak_p` 与 `peak_q` 仅改变了探针提交时机（`dispatch_order` vs `after_peer_input`），即将探针 MAC 的 `issue_edges` 间隔从 `[16, 26, 28]` 收敛到 `[4, 4, 4]`，表明两活动之间的主要差额与双 Context 并发执行窗口调度强相关；而在探针 MAC 已按 `[4, 4, 4]` 发射后，3 个 `m=16` 模式（`legacy`/`tk2`/`tk1`）仍在 parent #2 处一致出现 E2→PE 多出 1 拍滑移，而同 `II=4` 的 `m=12` 模式（`tm12`）未出现，提示残余 1 拍滑移与下游 `i2` 在 `m=16` 配置下的执行/供数时序边界相关。
 
 #### 待验证假设
 
-- **H4**：结合 `derived/traces/peak_q/cu_peak_tk2_n3_i2/trace.perfetto.json` 与 `peak_q/cu_peak_tk2_n3_i2/pair/passive/edges.jsonl` 逐拍追踪 parent #2 的 6→7 拍滑移来源，修复 RTL 仲裁/路径后有望在统一树上实现 `24/24 REACHED`，从而合法解锁 W7 v2 的全 Tile 有效算力利用率分母。
+- **H4a（双 Context 对端输入抢占假设）**：`peak_p` 中 `[16, 26, 28]` 的发射拉长是否主要由对端输入搬运与前端发射资源竞争所致，需在 RTL 波形中逐拍归因。
+- **H4b（`i2` 路由/仲裁冲突假设）**：`peak_q` 下 parent #2 处 E2→PE 多出的 1 拍滑移是否源于 `vme2` 的路由/仲裁或操作数/PE 入口冲突，需结合 `derived/traces/peak_q/cu_peak_tk2_n3_i2/trace.perfetto.json`、`peak_q/cu_peak_tk2_n3_i2/pair/passive/edges.jsonl` 与 RTL 波形逐拍追踪；修复后有望在统一树上实现 `24/24 REACHED`，从而合法解锁 W7 v2 的全 Tile 有效算力利用率分母。
 
 ---
 
@@ -411,7 +413,7 @@
 
 #### 架构推断
 
-- 基于 P0-1（多 VME 零并发 MAC）、P0-2（后处理与控制面占 64%–75%）与 P1-3（4K FALU 活跃拍仅占 `<4.3%`）的综合实测图景，下一代架构优化应遵循 **“先供数与后处理、再前端解耦/队列化多 VME 调度、最后算力扩宽（D）”** 的投入顺序。
+- 基于 P0-1（174 对可观测性能样本多 VME 零并发 MAC）、P0-2（后处理与控制面占 64%–75%）与 P1-3（4K FALU 活跃拍仅占 `<4.3%`）的综合实测图景，下一代架构优化应遵循 **“先供数与后处理、再前端解耦/队列化多 VME 调度、最后算力扩宽（D）”** 的投入顺序。
 
 #### 待验证假设
 
@@ -423,16 +425,16 @@
 
 ### 6.1 统一构建与源码环境
 
-- **分支与基线**：`coral-nexus-multi-vme`（从 `12aefe2` 切出，仅含非 RVV 樱桃采摘 `T043-N/P/Q` 与路线 A 预登记/复评器，硬件 RTL/补丁/冻结协议/W7 v1/v2 正式合同零修改）
+- **分支与基线**：`coral-nexus-multi-vme`（从 `12aefe2` 切出，仅含非 RVV 樱桃采摘 `T043-N/P/Q` 与路线 A 预登记/复评器；硬件 RTL/补丁/冻结协议/W7 v1/v2 正式合同零修改）
 - **锁定镜像**：`coral-nexus-builder:c002`（离线 `--network none --read-only`）
 - **统一物化树（`work_tree_digest`）**：`b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac`
 - **9 个同源构建库（8 执行库 + 1 ABI `transport` 库）**：`cs1_c2`（VME-native）、`cu_c2_n1..4`、`cu_exec_r5_n1..3`（`table_version=3`）与 `transport`（`CN_BUILD_CU_TRANSPORT=1`）。其中：
-  - **独立只读复评器 `cu_abc_facts_grade.py` 复算范围**：对全部 8 个执行库执行 `verify_unified_builds(..., require_transport=False)`，并从原始流独立复算 24 行功能矩阵（11 AT）、37×6=222 对 A/B/C 测量、48 对 P/Q 峰值校准、`G1`/`G1_cu` 与 `cu_freeze`/v1/v2/schema-isolation 实时守卫（写入 `receipt.json`）。
-  - **全归档 `archive.sh` 封签与专项核验范围**：全部 9 个库（含 `transport`）与 4 项 W6 `release.yaml` 摘要由 `build_all.sh` 及专项检查 [auxiliary_pins_check.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/audits/auxiliary_pins_check.json) 通过 `verify_unified_builds(..., require_transport=True)` 核验；连同 `gates/contracts_abi/abi.xml`（60/60、0 跳过）和 5/5 `formal/*/cold/result.json` 共同封入 `archive.sh` 的 `members.sha256` 清单（由 `archive.sh replay` 全量验签）。
+  - **独立只读复评器 `cu_abc_facts_grade.py` v2.0.0 复算范围**：强制要求归档目录之外的 `--witness` 与 `--witness-sha256`，从验证后的 8 执行库独立重算 `subject_sha256`（含目标名/标志位逐项核验），并从原始流独立复算 24 行功能矩阵（11 AT + 10/10 W6 `release.yaml` 摘要）、37×6=222 对 A/B/C 测量、48 对 P/Q 峰值校准（含全 peer+probe C041↔E2↔PE 时序绑定）、独立 `G1`/`G1_cu` `cn_gate/v1` 报告及 `cu_freeze`/v1/v2/schema-isolation 实时守卫（写入 `abc-recheck-v2/receipt.json`）。
+  - **历史 v1 归档 `archive.sh` 封签与专项核验范围**：全部 9 个库（含 `transport`）与 W6 `release.yaml` 摘要由历史 `build_all.sh` 及 [auxiliary_pins_check.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/audits/auxiliary_pins_check.json) 核验，连同 `gates/contracts_abi/abi.xml`（60/60、0 跳过）和 5/5 `formal/*/cold/result.json` 共同封入 `abc-facts-a9d5ye.tar.gz`（原样保留未改）。
 - **门禁与回归**：
   - `cn sources verify`：`pass: true`；`freeze_check.py cu verify`：rc=0（`candidate_sha256 = 502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777`）
-  - `G1` 与 `G1 --scope cu`：均 `pass: true`
-  - 注册套件：`w7` **1,105 通过 / 0 失败**；`contracts` 主机 **1,849 通过 / 0 失败**；锁定容器内 `test_cu_setup_abi.py` **60 通过 / 0 跳过 / 0 失败**
+  - 独立 `G1`（`checks_count = 8`, `scope = null`）与 `G1 --scope cu`（`checks_count = 9`, `scope = "cu"`, `cu.seal = 502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777`）：均 `pass: true`
+  - 单元测试：完整 `checkers/` + `contracts/` **2,529 通过 / 0 失败**（含路线 A 专项与峰值/N1-PE/RVV-supply 109 项）；锁定容器内 `test_cu_setup_abi.py` **60 通过 / 0 跳过 / 0 失败**
 
 ### 6.2 LeanHardware 5 项叶级固定目标冷重放（统一物化树）
 
@@ -448,19 +450,23 @@
 
 ### 6.3 派生分析产物与断网复算入口
 
-- **顶层收据**：[receipt.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json)（SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`）
-- **顶层索引**：[index.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/index.json)（SHA-256 `f9623312356966cbeffde30b9bd01987e24abe7ec3b7ff54ffe2af0cc67c7500`）
+- **v2.0.0 外部见证复核收据**：[abc-recheck-v2/receipt.json](../../out/coral_nexus/T013/abc-recheck-v2/receipt.json)（SHA-256 `e0352e8bfd35820b120a462b1bad46a55db8a14818d24a614d8efcc1aaf9bc66`）· 外部快照见证 [witness.json](../../out/coral_nexus/T013/abc-recheck-v2/external/witness.json)（SHA-256 `437e168db5d7a0ca0bea86096a44f852f0750c0c938fae69199ee1c9207d1f31`）· R1–R9 实时反例审计 [challenges_v2.json](../../out/coral_nexus/T013/abc-recheck-v2/challenges_v2.json)
+- **历史 v1 原始收据与索引（未修改）**：[abc-facts-a9d5ye/receipt.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json)（SHA-256 `d5c14a167df2d52d2964f367544e9b8fdb5686d1f909ac8757b26437aef0dc87`）· [index.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/index.json)（SHA-256 `f9623312356966cbeffde30b9bd01987e24abe7ec3b7ff54ffe2af0cc67c7500`）
 - **派生索引**：[derived/index.json](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/index.json) — 含 **104 份唯一 ELF 反汇编**（零 `<unknown>`，逐字核验一致）与 **52 份经 `trace_processor_shell` SQL 校验的 Perfetto Trace**（共 `641,747` 条退休点，`1 us == 1 DUT posedge`，零导入错误/丢数据，退休拍不作发射拍）。
 - **代表性 Trace 路径示例**：
   - 稠密长 K：[C_dual_grouped cold](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/measurements/dense_steady/C_dual_grouped/cold/1/trace.perfetto.json)
   - 固定 N=3 消融：[both_double warm](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/measurements/ablation/both_double/warm/1/trace.perfetto.json)
   - B 半区预取：[B_buffered cold](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/measurements/ablation/B_buffered/cold/1/trace.perfetto.json)
   - VME2 峰值缺口对照：[peak_p tk2 i2](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/peak_p/cu_peak_tk2_n3_i2/trace.perfetto.json) · [peak_q tk2 i2](../../out/coral_nexus/T013/abc-facts-a9d5ye/derived/traces/peak_q/cu_peak_tk2_n3_i2/trace.perfetto.json)
-- **断网离线归档与一键复算**：
-  - 归档文件：`~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`
-  - SHA-256：`3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`
-  - 在任意空目录解包后执行：
-    ```bash
-    bash out/coral_nexus/T013/abc-facts-a9d5ye/archive.sh replay
-    ```
-    在 `--network none --read-only` 的 `coral-nexus-builder:c002` 容器内逐成员验签并从原始文件独立重算 `receipt.json`，与归档内收据逐字节比对一致后退出 0。
+- **断网离线归档与两套复算入口**：
+  1. **历史 v1 归档一键复算（归档内自带 v1 复评器快照，未修改）**：归档 `~/.local/share/coral-nexus/archives/T013/abc-facts-a9d5ye.tar.gz`（SHA-256 `3d1e631c3977522022580aa0940be344017ff814ce00d187cdb152c6795970f8`），在任意空目录解包后执行 `bash out/coral_nexus/T013/abc-facts-a9d5ye/archive.sh replay`，在 `--network none --read-only` 的 `coral-nexus-builder:c002` 容器内逐成员验签并逐字节复算历史 v1 收据（exit 0）。
+  2. **当前 v2.0.0 外部见证复核入口（强制外部 `--witness` / `--witness-sha256`）**：
+     ```bash
+     conda run -n elenor-validator python -B \
+       -m hardware.coral_nexus.verification.checkers.cu_abc_facts_grade \
+       --index out/coral_nexus/T013/abc-facts-a9d5ye/index.json \
+       --witness out/coral_nexus/T013/abc-recheck-v2/external/witness.json \
+       --witness-sha256 437e168db5d7a0ca0bea86096a44f852f0750c0c938fae69199ee1c9207d1f31 \
+       --out /tmp/route_a_v2_receipt.json --root .
+     cmp out/coral_nexus/T013/abc-recheck-v2/receipt.json /tmp/route_a_v2_receipt.json
+     ```

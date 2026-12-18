@@ -327,7 +327,7 @@ class _WorkloadGroup(TileGroup):
     return accepted
 
 
-def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
+def _drive(prepared: PreparedRow, dest: Path, normal: Path | None, *, nonce: str | None = None) -> None:
   row = prepared.row
   n1_pe = n1_pe_bound(prepared)
   dest.mkdir(parents=True)
@@ -345,11 +345,11 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
           "max_row_bytes": n * N1_LIMITS["max_row_bytes"],
           "max_total_bytes": n * (1 << 30),
         }
-        start_passive(port.abi, dest, normal, prepared.identity, limits)
+        start_passive(port.abi, dest, normal, prepared.identity, limits, nonce=nonce)
         if n1_pe:
           open_n1_pe(port.abi, dest)
       elif normal is not None:
-        commit_passive(dest, normal, prepared.identity)
+        commit_passive(dest, normal, prepared.identity, nonce=nonce)
       store = ByteStore()
       group = _WorkloadGroup(
         prepared.hw, context_count=2, backend_kind="rtl", byte_store=store, boundary_ports={0: port}
@@ -464,6 +464,7 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
         window=window,
         flags=flags,
         outputs=outputs,
+        nonce=nonce,
       )
       port.save_boundary(dest)
       _write_json(
@@ -486,8 +487,16 @@ def _drive(prepared: PreparedRow, dest: Path, normal: Path | None) -> None:
       port.close()
 
 
-def capture_pair(prepared: PreparedRow, dest: Path) -> None:
+def capture_pair(
+  prepared: PreparedRow,
+  dest: Path,
+  *,
+  normal_nonce: str | None = None,
+  passive_nonce: str | None = None,
+) -> None:
   if dest.exists():
     raise CaptureError("input_error", f"refuse to reuse a capture: {dest}")
-  _drive(prepared, dest / "normal", None)
-  _drive(prepared, dest / "passive", dest / "normal")
+  if normal_nonce is not None and passive_nonce is not None and normal_nonce == passive_nonce:
+    raise CaptureError("input_error", "normal and passive nonces must be distinct")
+  _drive(prepared, dest / "normal", None, nonce=normal_nonce)
+  _drive(prepared, dest / "passive", dest / "normal", nonce=passive_nonce)

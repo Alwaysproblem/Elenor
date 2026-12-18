@@ -96,8 +96,23 @@ def capture_inputs(
   }
 
 
-def _manifest(out: Path, mode: str, inputs: dict, admissions: list[dict]) -> str:
-  manifest = inputs | {"mode": mode, "nonce": uuid4().hex, "admissions": admissions}
+def _validated_nonce(nonce: str | None) -> str:
+  if nonce is None:
+    return uuid4().hex
+  if not (
+    isinstance(nonce, str)
+    and len(nonce) == 32
+    and nonce.strip("0")
+    and all(c in "0123456789abcdef" for c in nonce)
+  ):
+    raise CaptureError("input_error", f"invalid session nonce: {nonce!r}")
+  return nonce
+
+
+def _manifest(
+  out: Path, mode: str, inputs: dict, admissions: list[dict], *, nonce: str | None = None
+) -> str:
+  manifest = inputs | {"mode": mode, "nonce": _validated_nonce(nonce), "admissions": admissions}
   data = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
   (out / "manifest.json").write_bytes(data)
   return hashlib.sha256(data).hexdigest()
@@ -124,7 +139,7 @@ def open_capture(abi: CnAbi, path: Path, request: dict[str, Any]) -> None:
     raise CaptureError("INCOMPLETE", f"capture request refused before P0: rc={rc}")
 
 
-def commit_passive(out: Path, normal: Path, inputs: dict) -> str:
+def commit_passive(out: Path, normal: Path, inputs: dict, *, nonce: str | None = None) -> str:
   """Bind a fresh observation to the reference admissions before the first DUT edge."""
   baseline = json.loads((normal / "manifest.json").read_bytes())
   if baseline.pop("mode") != "normal":
@@ -133,13 +148,15 @@ def commit_passive(out: Path, normal: Path, inputs: dict) -> str:
   del baseline["nonce"]
   if inputs != baseline:
     raise CaptureError("input_error", "reference build, scenario or inputs differ")
-  return _manifest(out, "passive", inputs, admissions)
+  return _manifest(out, "passive", inputs, admissions, nonce=nonce)
 
 
-def start_passive(abi: CnAbi, out: Path, normal: Path, inputs: dict, limits: dict[str, int]) -> None:
+def start_passive(
+  abi: CnAbi, out: Path, normal: Path, inputs: dict, limits: dict[str, int], *, nonce: str | None = None
+) -> None:
   if set(limits) != set(REQUIRED_REQUEST_FIELDS[1:]):
     raise CaptureError("input_error", "expected exactly the four capture bounds")
-  run = commit_passive(out, normal, inputs)
+  run = commit_passive(out, normal, inputs, nonce=nonce)
   request = {"run": run, **limits}
   (out / "request.json").write_text(json.dumps(request, sort_keys=True) + "\n")
   open_capture(abi, out / "edges.jsonl", request)
@@ -155,9 +172,10 @@ def save_window(
   window: Any,
   flags: list[dict],
   outputs: dict[str, bytes],
+  nonce: str | None = None,
 ) -> None:
   if not passive:
-    _manifest(out, "normal", inputs, admissions)
+    _manifest(out, "normal", inputs, admissions, nonce=nonce)
   for name, data in outputs.items():
     (out / f"{name}.bin").write_bytes(data)
   (out / "retirements.jsonl").write_bytes(window.retire_bytes())

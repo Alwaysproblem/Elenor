@@ -376,14 +376,17 @@ tar xzf "$ARCHIVE" -C "$T"
 rm -rf -- "$T"
 ```
 
-在当前工作区直接调用只读复评器（不打开仿真器，退出码 `0` PASS / `1` FAIL / `2` INCOMPLETE / `3` input_error）：
+在当前工作区调用 v2.0.0 独立只读复评器（不打开仿真器；强制提供位于归档目录之外的 `--witness` 与 `--witness-sha256`，退出码 `0` PASS / `1` FAIL / `2` INCOMPLETE / `3` input_error；对历史归档 `abc-facts-a9d5ye` 输出 `provenance.mode = archived_recomputable_only`、`independent_sampling_proven = false`）：
 
 ```bash
 conda run -n elenor-validator python -B \
   -m hardware.coral_nexus.verification.checkers.cu_abc_facts_grade \
   --index out/coral_nexus/T013/abc-facts-a9d5ye/index.json \
-  --out /tmp/route_a_receipt_check.json
-cmp out/coral_nexus/T013/abc-facts-a9d5ye/receipt.json /tmp/route_a_receipt_check.json
+  --witness out/coral_nexus/T013/abc-recheck-v2/external/witness.json \
+  --witness-sha256 437e168db5d7a0ca0bea86096a44f852f0750c0c938fae69199ee1c9207d1f31 \
+  --out /tmp/route_a_v2_receipt_check.json \
+  --root .
+cmp out/coral_nexus/T013/abc-recheck-v2/receipt.json /tmp/route_a_v2_receipt_check.json
 ```
 
-完整实测数据、瓶颈优先级排序与认识论边界见 [Architecture_Performance_Analysis_ABC_v1.md](Architecture_Performance_Analysis_ABC_v1.md)，双层负例审计见 [T013 指南](guides/T013.md#路线-aabc-无-d完整功能与-facts_only-测量收口)。
+完整实测数据、瓶颈优先级排序与认识论边界见 [Architecture_Performance_Analysis_ABC_v1.md](Architecture_Performance_Analysis_ABC_v1.md)，历史归档与 v2.0.0 R1–R9 反例审计见 [T013 指南](guides/T013.md#路线-aabc-无-d完整功能与-facts_only-测量收口)。

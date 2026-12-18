@@ -269,3 +269,107 @@ def test_single_chain_peer_keeps_the_original_order_in_both_campaigns() -> None:
       else:
         with pytest.raises(CaptureError, match=r"^FAIL:"):
           check_cohort(policy=policy, **sample)
+
+
+def _make_tag(ctx: int, gen: int, seq: int) -> int:
+  # Match cu_multi_check._tag_key layout: bit0=ctx, bits[44:13]=op_seq(32b), bits[63:45]=gen.
+  return (gen << 45) | ((seq & 0xFFFFFFFF) << 13) | (ctx & 1)
+
+
+def test_r5_parent_timings_accepts_nonzero_issue_to_e2_delay_and_rejects_violations() -> None:
+  from hardware.coral_nexus.verification.checkers.cu_peak_check import ParentBinding
+  from hardware.coral_nexus.verification.checkers.cu_peak_run import verify_parent_timings
+
+  case = Experiment(Program(3, "tk2"), 2)
+  run = "a" * 64
+  probe_owner = (1, 0)
+  peer_seqs = [20, 22]
+  probe_seqs = [57, 59, 61, 63]
+  all_issued: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+  bindings: list[ParentBinding] = []
+  # Peer on instance 0 with non-zero issue -> e2 delay (2 edges)
+  for idx, seq in enumerate(peer_seqs):
+    iss = 1000 + 4 * idx
+    e2 = iss + 2
+    pe = e2 + 5
+    ret = pe + 10
+    pc = 0x1000 + 4 * seq
+    all_issued[0, 0, seq] = (iss, pc, ret)
+    bindings.append(ParentBinding(run, 0, 0, seq, pc, _make_tag(0, 0, seq), 0, e2, pe))
+  # Probe on instance 2 with non-zero issue -> e2 delay (1 edge) — must NOT hardcode zero delay!
+  probe_launches: list[int] = []
+  for idx, seq in enumerate(probe_seqs):
+    iss = 6000 + 4 * idx
+    e2 = iss + 1
+    pe = e2 + 6
+    ret = pe + 15
+    pc = 0x2000 + 4 * seq
+    all_issued[1, 0, seq] = (iss, pc, ret)
+    probe_launches.append(pe)
+    bindings.append(ParentBinding(run, 1, 0, seq, pc, _make_tag(1, 0, seq), 2, e2, pe))
+
+  verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bindings))
+
+  # Probe issue > E2 (exact R5 counterexample)
+  bad_probe_issue = dict(all_issued)
+  iss, pc, ret = bad_probe_issue[1, 0, 61]
+  bad_probe_issue[1, 0, 61] = (bindings[4].e2_edge + 1, pc, ret)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(
+      run, case, probe_owner, probe_seqs, probe_launches, bad_probe_issue, tuple(bindings)
+    )
+
+  # Peer (ctx0) issue > E2 must ALSO be rejected
+  bad_peer_issue = dict(all_issued)
+  iss, pc, ret = bad_peer_issue[0, 0, 20]
+  bad_peer_issue[0, 0, 20] = (bindings[0].e2_edge + 1, pc, ret)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(
+      run, case, probe_owner, probe_seqs, probe_launches, bad_peer_issue, tuple(bindings)
+    )
+
+  # Cross-generation binding (ctx_generation mismatch)
+  bad_gen = list(bindings)
+  bad_gen[2] = replace(bad_gen[2], ctx_generation=1, tag=_make_tag(1, 1, 57))
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_gen))
+
+  # Wrong parent PC
+  bad_pc = list(bindings)
+  bad_pc[2] = replace(bad_pc[2], pc=bad_pc[2].pc + 4)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_pc))
+
+  # Wrong tag
+  bad_tag = list(bindings)
+  bad_tag[2] = replace(bad_tag[2], tag=_make_tag(1, 0, 58))
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_tag))
+
+  # Wrong instance for probe (instance 1 instead of 2) & for peer (instance 2 instead of 0/1)
+  bad_probe_inst = list(bindings)
+  bad_probe_inst[2] = replace(bad_probe_inst[2], instance=1)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(
+      run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_probe_inst)
+    )
+
+  bad_peer_inst = list(bindings)
+  bad_peer_inst[0] = replace(bad_peer_inst[0], instance=2)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(
+      run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_peer_inst)
+    )
+
+  # Wrong run digest
+  bad_run = list(bindings)
+  bad_run[2] = replace(bad_run[2], run="b" * 64)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, all_issued, tuple(bad_run))
+
+  # PE launch after retirement
+  bad_ret = dict(all_issued)
+  iss, pc, ret = bad_ret[1, 0, 57]
+  bad_ret[1, 0, 57] = (iss, pc, bindings[2].pe_launch_edge - 1)
+  with pytest.raises(CaptureError, match=r"^FAIL:"):
+    verify_parent_timings(run, case, probe_owner, probe_seqs, probe_launches, bad_ret, tuple(bindings))

@@ -1,7 +1,9 @@
 """Independent read-only regrader for Route A (A/B/C without D, facts_only, E3 = NOT_EVALUATED).
 
-Never opens a simulator or trusts runner summaries. Recomputes all 222 A/B/C pairs, 24 functional
-rows (11 ATs), both 24-pair peak calibration campaigns, and live v1/v2 formal contract guards.
+Never opens a simulator or trusts runner summaries. Requires an external provenance witness
+outside the submitted archive, recomputes subject_sha256 from verified builds, and independently
+recomputes all 222 A/B/C pairs, 24 functional rows (11 ATs), both 24-pair peak calibration
+campaigns, strict G1/G1_cu cn_gate/v1 reports, and live v1/v2 formal contract guards.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+
+import yaml
 
 from hardware.coral_nexus.protocol import cu_freeze
 from hardware.coral_nexus.scripts.lib import cu_validation_cases as val_cases
@@ -33,18 +37,25 @@ from hardware.coral_nexus.verification.checkers import (
 )
 from hardware.coral_nexus.verification.checkers.cu_abc_facts_plan import (
   DENSE_STEADY_ROWS,
+  GRADER_VERSION,
   INDEX_SCHEMA,
   N3_ABLATION_ROWS,
+  PREREG_SHA256,
+  PROVENANCE_MODES,
   RECEIPT_SCHEMA,
   SERVICE_KEYS,
+  W6_FUNCTIONAL_RELEASE_PATHS,
   AbcStudy,
   bind_abc_trial,
+  compute_subject_sha256,
   expected_comparisons,
   expected_non_d_rows,
   load_prereg,
   prepare_abc_study,
+  read_pinned_json,
   required_abc_files,
   scan_route_a_policy,
+  verify_external_witness,
 )
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, events, fail
 from hardware.coral_nexus.verification.checkers.cu_gate_files_v2 import (
@@ -64,10 +75,20 @@ from hardware.coral_nexus.verification.contracts import (
   cu_perf_work_v2 as work,
 )
 from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import ObservationError
+from hardware.coral_nexus.verification.gates import (  # type: ignore[attr-defined]
+  G1_STAGE,
+  GATE_SCHEMA,
+  REQUIRED_G1_CHECKS,
+)
+from pipeline_validator.cosim.cu_exec_abi import CuExecError
+from pipeline_validator.cosim.run import CosimInputError
+from pipeline_validator.package import PackageError
 
 _MODES = ("normal", "passive")
 _TEMPS = ("cold", "warm")
 _REPS = (1, 2, 3)
+_VERDICT_ORDER = ("PASS", "INCOMPLETE", "FAIL", "input_error")
+_EXIT_CODES = {"FAIL": 1, "INCOMPLETE": 2, "input_error": 3}
 
 
 def _ratio_json(value: Fraction) -> dict[str, Any]:
@@ -254,6 +275,44 @@ def _pair_telemetry(report: dict[str, Any], physical: dict[str, Any]) -> dict[st
   return out
 
 
+def evaluate_comparisons(
+  series: dict[tuple[str, str], obs.Series], active_comps: list[dict[str, str]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+  """Compare every registered pair across cold/warm, retaining the union of task & enqueue regressions."""
+  comparisons_out: list[dict[str, Any]] = []
+  regressions_out: list[dict[str, Any]] = []
+  for temp in _TEMPS:
+    for pair in active_comps:
+      base_s = series[pair["baseline"], temp]
+      cand_s = series[pair["candidate"], temp]
+      cmp = obs.compare(base_s, cand_s)
+      task_reg = cmp.throughput_gain < 0 or cmp.latency_regression > 0
+      enqueue_reg = cmp.queued_latency_regression > 0
+      enqueue_only_reg = enqueue_reg and not task_reg
+      is_regression = task_reg or enqueue_reg
+      item_out = {
+        "temperature": temp,
+        "baseline": pair["baseline"],
+        "candidate": pair["candidate"],
+        "axis": pair["axis"],
+        "baseline_median_edges": base_s.edges,
+        "candidate_median_edges": cand_s.edges,
+        "baseline_enqueue_median": base_s.enqueue_through_ack,
+        "candidate_enqueue_median": cand_s.enqueue_through_ack,
+        "throughput_gain": _ratio_json(cmp.throughput_gain),
+        "latency_regression": _ratio_json(cmp.latency_regression),
+        "enqueue_latency_regression": _ratio_json(cmp.queued_latency_regression),
+        "task_window_regression": task_reg,
+        "enqueue_window_regression": enqueue_reg,
+        "enqueue_only_regression": enqueue_only_reg,
+        "regression": is_regression,
+      }
+      comparisons_out.append(item_out)
+      if is_regression:
+        regressions_out.append(item_out)
+  return comparisons_out, regressions_out
+
+
 def aggregate_steady_and_contention(
   rows_telemetry: dict[tuple[str, str, int], dict[str, Any]], task_series: dict[tuple[str, str], obs.Series]
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -294,11 +353,25 @@ def grade_measurements(
   batch: str,
   prereg_sha256: str,
   submitted_samples: list[dict[str, Any]],
+  enrolled_measurements: dict[tuple[str, str, int], tuple[str, str]],
   seen_inodes: set[tuple[int, int]],
   seen_nonces: set[str],
+  *,
+  provenance: str,
+  enrollment_sha256: str,
+  launch_nonce: str,
+  subject_sha256: str,
+  session_nonces: set[str] | None = None,
 ) -> dict[str, Any]:
-  """Independently regrade all 37 x 6 = 222 A/B/C normal/passive pairs and compute exact medians/ratios."""
+  """Independently regrade all 37 x 6 = 222 A/B/C normal/passive pairs against external enrollment."""
+  if provenance not in PROVENANCE_MODES:
+    raise CaptureError("input_error", f"invalid measurement provenance: {provenance!r}")
   expected_keys = [(r, t, rep) for r in expected_non_d_rows() for t in _TEMPS for rep in _REPS]
+  if not isinstance(enrolled_measurements, dict) or set(enrolled_measurements) != set(expected_keys):
+    raise CaptureError("input_error", "external measurement enrollment differs from 222-pair denominator")
+  if not isinstance(submitted_samples, list):
+    raise CaptureError("input_error", "submitted measurement samples must be a list")
+
   by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
   for entry in submitted_samples:
     fields(
@@ -333,12 +406,31 @@ def grade_measurements(
     record = by_key[key]
     normal_nonce = hex_id(record["normal_run"], f"{key} normal_run", 32)
     passive_nonce = hex_id(record["passive_run"], f"{key} passive_run", 32)
+    expected_pair = enrolled_measurements[key]
+    if (normal_nonce, passive_nonce) != expected_pair:
+      raise CaptureError(
+        "input_error",
+        f"{key}: submitted nonces {(normal_nonce, passive_nonce)} differ from external enrollment",
+      )
     for nonce in (normal_nonce, passive_nonce):
       if nonce in seen_nonces:
         raise CaptureError("input_error", f"reused session nonce in {key}: {nonce}")
       seen_nonces.add(nonce)
+      if session_nonces is not None:
+        session_nonces.add(nonce)
 
-    bound = bind_abc_trial(study.items[row_id, temp], prereg_sha256, rep)
+    if provenance == "pre_launch_witnessed":
+      bound = bind_abc_trial(
+        study.items[row_id, temp],
+        prereg_sha256,
+        rep,
+        enrollment_sha256=enrollment_sha256,
+        launch_nonce=launch_nonce,
+        subject_sha256=subject_sha256,
+      )
+    else:
+      bound = bind_abc_trial(study.items[row_id, temp], prereg_sha256, rep)
+
     rel = f"measurements/{row_id}/{temp}/{rep}"
     pair_dir = _verify_pair_members(root, rel, bound, record["members"], seen_inodes)
 
@@ -411,31 +503,7 @@ def grade_measurements(
 
   series = obs.summarize(batch, prereg_sha256, study.controls, obs_samples)
   active_comps, suspended_comps = expected_comparisons()
-  comparisons_out: list[dict[str, Any]] = []
-  regressions_out: list[dict[str, Any]] = []
-  for temp in _TEMPS:
-    for pair in active_comps:
-      base_s = series[pair["baseline"], temp]
-      cand_s = series[pair["candidate"], temp]
-      cmp = obs.compare(base_s, cand_s)
-      is_regression = cmp.throughput_gain < 0 or cmp.latency_regression > 0
-      item_out = {
-        "temperature": temp,
-        "baseline": pair["baseline"],
-        "candidate": pair["candidate"],
-        "axis": pair["axis"],
-        "baseline_median_edges": base_s.edges,
-        "candidate_median_edges": cand_s.edges,
-        "baseline_enqueue_median": base_s.enqueue_through_ack,
-        "candidate_enqueue_median": cand_s.enqueue_through_ack,
-        "throughput_gain": _ratio_json(cmp.throughput_gain),
-        "latency_regression": _ratio_json(cmp.latency_regression),
-        "enqueue_latency_regression": _ratio_json(cmp.queued_latency_regression),
-        "regression": is_regression,
-      }
-      comparisons_out.append(item_out)
-      if is_regression:
-        regressions_out.append(item_out)
+  comparisons_out, regressions_out = evaluate_comparisons(series, active_comps)
 
   rows_summary: dict[str, dict[str, Any]] = {}
   for row_id in expected_non_d_rows():
@@ -460,6 +528,9 @@ def grade_measurements(
     "pairs_verified": len(expected_keys),
     "comparisons_count": len(comparisons_out),
     "suspended_d_comparisons_count": len(suspended_comps),
+    "task_window_regressions_count": sum(1 for c in comparisons_out if c["task_window_regression"]),
+    "enqueue_window_regressions_count": sum(1 for c in comparisons_out if c["enqueue_window_regression"]),
+    "enqueue_only_regressions_count": sum(1 for c in comparisons_out if c["enqueue_only_regression"]),
     "rows": rows_summary,
     "comparisons": comparisons_out,
     "regressions_retained": regressions_out,
@@ -474,30 +545,73 @@ def grade_functional_section(
   subject_sha256: str,
   prereg_sha256: str,
   launch_nonce: str,
-  func_section: dict[str, Any],
+  enrolled_functional: dict[str, Any],
+  submitted_functional: dict[str, Any],
   unified_tree_sha256: str,
   builds_meta: dict[str, dict[str, Any]],
+  w6_release_pins: dict[str, str],
   seen_inodes: set[tuple[int, int]],
   seen_nonces: set[str],
+  *,
+  index_enrollment: dict[str, Any] | None = None,
+  session_nonces: set[str] | None = None,
 ) -> dict[str, Any]:
   """Independently regrade all 24 functional rows (11 ATs) on the unified build tree."""
-  fields(func_section, {"enrollment", "submitted"}, "functional section")
+  expected_subject = compute_subject_sha256(unified_tree_sha256, builds_meta)
+  if hex_id(subject_sha256, "functional subject_sha256") != expected_subject:
+    raise CaptureError(
+      "input_error",
+      f"functional subject_sha256 {subject_sha256} differs from recomputed {expected_subject}",
+    )
+  if not isinstance(enrolled_functional, dict) or not isinstance(submitted_functional, dict):
+    raise CaptureError("input_error", "functional enrollment and submission must be objects")
+  if index_enrollment is not None and not same_json(index_enrollment, enrolled_functional):
+    raise CaptureError("input_error", "index functional enrollment differs from external witness")
+
   result = functional.regrade(
-    root,
-    batch,
-    subject_sha256,
-    prereg_sha256,
-    launch_nonce,
-    func_section["enrollment"],
-    func_section["submitted"],
+    root, batch, expected_subject, prereg_sha256, launch_nonce, enrolled_functional, submitted_functional
   )
   floor = functional.requirements()
-  if (
-    result["verdict"] != "PASS"
-    or set(result["rows"]) != set(floor["rows"])
-    or result["at"] != dict.fromkeys(floor["at"], "PASS")
-  ):
-    fail(f"functional matrix did not pass all 24 rows / 11 ATs: {result['errors'][:4]}")
+  rows_map = result.get("rows")
+  at_map = result.get("at")
+  if not isinstance(rows_map, dict) or not isinstance(at_map, dict):
+    raise CaptureError("input_error", "functional.regrade returned malformed rows/at mapping")
+
+  def _norm_verdict(val: object) -> str:
+    return val if isinstance(val, str) and val in _VERDICT_ORDER else "input_error"
+
+  all_verdicts = [_norm_verdict(result.get("verdict"))]
+  all_verdicts.extend(
+    _norm_verdict(row.get("verdict") if isinstance(row, dict) else None) for row in rows_map.values()
+  )
+  all_verdicts.extend(_norm_verdict(val) for val in at_map.values())
+  worst = max(all_verdicts, key=_VERDICT_ORDER.index)
+
+  if result.get("verdict") != "PASS":
+    bad_rows = [k for k, v in rows_map.items() if not isinstance(v, dict) or v.get("verdict") != "PASS"]
+    raise CaptureError(
+      worst, f"functional matrix {worst} on rows {bad_rows[:6]}: {result.get('errors', [])[:4]}"
+    )
+  if set(rows_map) != set(floor["rows"]):
+    extra = sorted(set(rows_map) - set(floor["rows"]))
+    if extra:
+      raise CaptureError("input_error", f"unexpected functional rows: {extra[:4]}")
+    missing = sorted(set(floor["rows"]) - set(rows_map))
+    raise CaptureError("INCOMPLETE", f"missing functional rows: {missing[:4]}")
+  if set(at_map) != set(floor["at"]):
+    extra_at = sorted(set(at_map) - set(floor["at"]))
+    if extra_at:
+      raise CaptureError("input_error", f"unexpected functional ATs: {extra_at[:4]}")
+    missing_at = sorted(set(floor["at"]) - set(at_map))
+    raise CaptureError("INCOMPLETE", f"missing functional ATs: {missing_at[:4]}")
+  if worst != "PASS":
+    bad_rows = [k for k, v in rows_map.items() if not isinstance(v, dict) or v.get("verdict") != "PASS"]
+    bad_ats = {k: v for k, v in at_map.items() if v != "PASS"}
+    raise CaptureError(
+      worst,
+      f"functional matrix {worst} on rows {bad_rows[:6]} / ATs {bad_ats}: {result.get('errors', [])[:4]}",
+    )
+
   for name, row in result["rows"].items():
     provider = "cu_exec_r5_n3" if name == "quota_r5" else row["target"]
     expected = builds_meta[provider]
@@ -509,6 +623,16 @@ def grade_functional_section(
       raise CaptureError(
         "input_error", f"functional/{name}: build or materialization differs from unified tree"
       )
+    if name in W6_FUNCTIONAL_RELEASE_PATHS:
+      pin_name, rel_release = W6_FUNCTIONAL_RELEASE_PATHS[name]
+      expected_pin = hex_id(w6_release_pins.get(pin_name), f"w6_release_pins.{pin_name}")
+      release_path = resolve(root, f"functional/{name}/{rel_release}")
+      actual_pin = sha(release_path)
+      if actual_pin != expected_pin:
+        raise CaptureError(
+          "input_error",
+          f"functional/{name}: W6 release pin drift for {pin_name} ({actual_pin} != {expected_pin})",
+        )
     run_root = root / "functional" / name / "run"
     for path in run_root.rglob("*"):
       if path.is_symlink():
@@ -523,11 +647,14 @@ def grade_functional_section(
     if nonce in seen_nonces:
       raise CaptureError("input_error", f"functional run reused nonce: {nonce}")
     seen_nonces.add(nonce)
+    if session_nonces is not None:
+      session_nonces.add(nonce)
   return {
     "verdict": "PASS",
     "rows_count": len(result["rows"]),
     "at": result["at"],
     "runs_count": len(result["runs"]),
+    "w6_release_pins_verified": len(W6_FUNCTIONAL_RELEASE_PATHS),
     "rows": {
       name: {
         "verdict": row["verdict"],
@@ -546,26 +673,40 @@ def grade_peak_section(
   builds_dir: Path,
   peak_packages_dir: Path,
   peak_section: dict[str, Any],
+  enrolled_peaks: dict[str, dict[str, Any]],
+  peak_close_reports: dict[str, dict[str, str]],
   unified_tree_sha256: str,
   builds_meta: dict[str, dict[str, Any]],
   seen_inodes: set[tuple[int, int]],
   seen_nonces: set[str],
+  *,
+  batch_launch_ids: set[str] | None = None,
+  session_nonces: set[str] | None = None,
 ) -> dict[str, Any]:
-  """Independently replay both 24-pair peak calibration campaigns (P & Q) without hardcoding miss counts."""
+  """Independently replay both 24-pair peak calibration campaigns (P & Q) against external witness."""
   fields(peak_section, {"peak_p", "peak_q"}, "peak_calibration section")
+  fields(enrolled_peaks, {"peak_p", "peak_q"}, "enrolled_peaks")
+  fields(peak_close_reports, {"peak_p", "peak_q"}, "peak_close_reports")
   expected_policies = {"peak_p": peak_run.DISPATCH_ORDER, "peak_q": peak_run.AFTER_PEER_INPUT}
   peak_providers = sorted({p.provider for p in peak_plan.PROGRAMS})
   campaigns_out: dict[str, Any] = {}
 
   for name, expected_policy in expected_policies.items():
     cfg = fields(peak_section[name], {"dir", "inputs_path", "inputs_sha256"}, f"peak.{name}")
+    enr_camp = enrolled_peaks[name]
+    close_camp = peak_close_reports[name]
     inputs_path = resolve(root, cfg["inputs_path"])
     inputs_sha = hex_id(cfg["inputs_sha256"], f"peak.{name}.inputs_sha256")
-    if sha(inputs_path) != inputs_sha:
-      raise CaptureError("input_error", f"peak.{name}: inputs.json digest mismatch")
-    plan = json_object(inputs_path)
-    out_dir = resolve(root, cfg["dir"]) if (root / cfg["dir"]).is_file() else (root / cfg["dir"]).resolve()
-    if not out_dir.is_dir() or out_dir.is_symlink() or not out_dir.is_relative_to(root.resolve()):
+    if inputs_sha != enr_camp["inputs_sha256"]:
+      raise CaptureError("input_error", f"peak.{name}: inputs_sha256 differs from external enrollment")
+    plan, _ = read_pinned_json(inputs_path, inputs_sha, f"peak.{name}.inputs")
+    out_dir_raw = root / cfg["dir"]
+    if out_dir_raw.is_symlink():
+      raise CaptureError("input_error", f"peak.{name}: symlinked campaign directory")
+    if not out_dir_raw.exists():
+      raise CaptureError("INCOMPLETE", f"peak.{name}: missing campaign directory")
+    out_dir = out_dir_raw.resolve()
+    if not out_dir.is_dir() or not out_dir.is_relative_to(root.resolve()):
       raise CaptureError("input_error", f"peak.{name}: invalid campaign directory")
     if inputs_path.resolve().is_relative_to(out_dir):
       raise CaptureError("input_error", f"peak.{name}: inputs.json must reside outside campaign dir")
@@ -581,9 +722,13 @@ def grade_peak_section(
       if plan_inputs.get("builds", {}).get(prov) != builds_meta[prov]["build_sha256"]:
         raise CaptureError("input_error", f"peak.{name}: build digest mismatch for {prov}")
     plan_batch = hex_id(plan.get("batch"), f"peak.{name}.batch", 32)
+    if plan_batch != enr_camp["batch"]:
+      raise CaptureError("input_error", f"peak.{name}: batch differs from external enrollment")
     if plan_batch in seen_nonces:
       raise CaptureError("input_error", f"peak.{name}: reused batch nonce {plan_batch}")
     seen_nonces.add(plan_batch)
+    if batch_launch_ids is not None:
+      batch_launch_ids.add(plan_batch)
 
     ns = argparse.Namespace(
       emit_sources=None,
@@ -609,11 +754,33 @@ def grade_peak_section(
     reached_cases: list[str] = []
     not_reached_cases: list[dict[str, Any]] = []
     cases_summary: dict[str, dict[str, Any]] = {}
+    if set(res["cases"]) != set(enr_camp["cases"]) or set(res["cases"]) != set(close_camp):
+      raise CaptureError(
+        "input_error",
+        f"peak.{name}: replayed case roster differs from external enrollment/close witness",
+      )
     for case_name, case_rec in sorted(res["cases"].items()):
-      for mode_nonce in case_rec["runs"].values():
+      if case_name not in enr_camp["cases"] or case_name not in close_camp:
+        raise CaptureError("input_error", f"peak.{name}/{case_name}: case absent from external witness")
+      expected_runs = enr_camp["cases"][case_name]
+      actual_runs = case_rec["runs"]
+      if (
+        actual_runs.get("normal") != expected_runs["normal_run"]
+        or actual_runs.get("passive") != expected_runs["passive_run"]
+      ):
+        raise CaptureError(
+          "input_error", f"peak.{name}/{case_name}: session nonces differ from external enrollment"
+        )
+      if case_rec.get("report_sha256") != close_camp[case_name]:
+        raise CaptureError(
+          "input_error", f"peak.{name}/{case_name}: report_sha256 differs from external close witness"
+        )
+      for mode_nonce in actual_runs.values():
         if mode_nonce in seen_nonces:
           raise CaptureError("input_error", f"peak.{name}/{case_name}: reused nonce {mode_nonce}")
         seen_nonces.add(mode_nonce)
+        if session_nonces is not None:
+          session_nonces.add(mode_nonce)
       phys = case_rec["physical"]
       sat = phys["saturation"]
       summary_entry = {
@@ -659,10 +826,93 @@ def grade_peak_section(
   return campaigns_out
 
 
-def verify_live_contract_guards(
-  root: Path, index_path: Path, g1_refs: dict[str, Any], unified_tree_sha256: str
+def _verify_g1_report(
+  root: Path,
+  label: str,
+  ref: dict[str, Any],
+  expected_cu_seal_sha256: str,
+  seen_inodes: set[tuple[int, int]],
 ) -> dict[str, Any]:
-  """Run live v1/v2/G1 contract and schema-isolation checks during offline replay."""
+  """Verify one cn_gate/v1 G1 or G1 --scope cu report strictly against production gate rules."""
+  ref_obj = fields(ref, {"path", "sha256"}, f"g1_reports.{label}")
+  path = resolve(root, ref_obj["path"])
+  doc, actual_sha = read_pinned_json(
+    path, ref_obj["sha256"], f"g1_reports.{label}", seen_inodes=seen_inodes, missing_verdict="INCOMPLETE"
+  )
+  expected_keys = {"schema", "stage", "evaluated_at", "pass", "exit_code", "checks"}
+  if label == "G1_cu":
+    expected_keys = expected_keys | {"scope"}
+  fields(doc, expected_keys, f"{label} cn_gate/v1 report")
+  if doc["schema"] != GATE_SCHEMA or doc["stage"] != G1_STAGE:
+    raise CaptureError("input_error", f"{label}: expected schema={GATE_SCHEMA} stage={G1_STAGE}")
+  if label == "G1_cu" and doc["scope"] != "cu":
+    raise CaptureError("input_error", f"G1_cu: expected scope='cu', got {doc['scope']!r}")
+  if not isinstance(doc["evaluated_at"], str) or not doc["evaluated_at"].strip():
+    raise CaptureError("input_error", f"{label}: invalid evaluated_at timestamp")
+  if type(doc["pass"]) is not bool or type(doc["exit_code"]) is not int:
+    raise CaptureError("input_error", f"{label}: pass must be bool and exit_code must be int")
+
+  checks = doc["checks"]
+  if not isinstance(checks, list):
+    raise CaptureError("input_error", f"{label}: checks must be a list")
+  by_name: dict[str, dict[str, Any]] = {}
+  for entry in checks:
+    c = fields(entry, {"check", "ok", "detail"}, f"{label} check entry")
+    if (
+      not isinstance(c["check"], str)
+      or type(c["ok"]) is not bool
+      or not isinstance(c["detail"], str)
+      or c["check"] in by_name
+    ):
+      raise CaptureError("input_error", f"{label}: malformed or duplicate check entry {c!r}")
+    by_name[c["check"]] = c
+
+  required_checks = {"gate.spec", *REQUIRED_G1_CHECKS}
+  if label == "G1_cu":
+    required_checks = required_checks | {"cu.seal"}
+  if set(by_name) != required_checks:
+    missing = sorted(required_checks - set(by_name))
+    extra = sorted(set(by_name) - required_checks)
+    raise CaptureError("input_error", f"{label}: check roster mismatch (missing={missing}, extra={extra})")
+
+  failed_checks = [name for name, c in by_name.items() if c["ok"] is not True]
+  if failed_checks:
+    if doc["pass"] is True or doc["exit_code"] == 0:
+      raise CaptureError(
+        "input_error", f"{label}: top-level pass/exit_code contradicts failed checks {failed_checks}"
+      )
+    fail(f"{label}: archived gate report failed checks {failed_checks}")
+  if doc["pass"] is not True or doc["exit_code"] != 0:
+    fail(f"{label}: archived gate report did not pass (pass={doc['pass']}, exit_code={doc['exit_code']})")
+
+  summary: dict[str, Any] = {
+    "path": ref_obj["path"],
+    "sha256": actual_sha,
+    "schema": doc["schema"],
+    "stage": doc["stage"],
+    "scope": doc.get("scope"),
+    "checks_count": len(by_name),
+    "passed": True,
+  }
+  if label == "G1_cu":
+    seal_detail = by_name["cu.seal"]["detail"]
+    if seal_detail != expected_cu_seal_sha256:
+      raise CaptureError(
+        "input_error",
+        f"G1_cu: cu.seal digest {seal_detail!r} differs from current freeze {expected_cu_seal_sha256!r}",
+      )
+    summary["cu_seal_sha256"] = seal_detail
+  return summary
+
+
+def verify_live_contract_guards(
+  root: Path,
+  index_path: Path,
+  g1_refs: dict[str, Any],
+  unified_tree_sha256: str,
+  seen_inodes: set[tuple[int, int]],
+) -> dict[str, Any]:
+  """Run live v1/v2/G1/G1_cu contract and schema-isolation checks during offline replay."""
   freeze_body = cu_freeze.run("verify")
   plan_v1, _ = val_cases._expand_plan(
     root / val_cases.DEFAULT_PREREG, root / val_cases.DEFAULT_FUNCTIONAL, root=root
@@ -696,18 +946,17 @@ def verify_live_contract_guards(
   if iso["verdict"] != "input_error":
     fail(f"frozen cu_gates.py failed schema isolation on Route A index: {iso['verdict']}")
 
-  g1_summary: dict[str, Any] = {}
   fields(g1_refs, {"G1", "G1_cu"}, "g1_reports")
+  if g1_refs["G1"].get("path") == g1_refs["G1_cu"].get("path") or g1_refs["G1"].get("sha256") == g1_refs[
+    "G1_cu"
+  ].get("sha256"):
+    raise CaptureError("input_error", "G1 and G1_cu must reference distinct gate reports")
+
+  g1_summary: dict[str, Any] = {}
   for label in ("G1", "G1_cu"):
-    ref = fields(g1_refs[label], {"path", "sha256"}, f"g1_reports.{label}")
-    path = resolve(root, ref["path"])
-    if sha(path) != hex_id(ref["sha256"], f"g1_reports.{label}.sha256"):
-      raise CaptureError("input_error", f"{label} report digest mismatch")
-    doc = json_object(path)
-    passed = doc.get("pass") is True or doc.get("verdict") == "PASS" or doc.get("status") == "PASS"
-    if not passed:
-      fail(f"{label} archived gate report did not pass")
-    g1_summary[label] = {"path": ref["path"], "sha256": ref["sha256"], "passed": True}
+    g1_summary[label] = _verify_g1_report(
+      root, label, g1_refs[label], freeze_body["candidate_sha256"], seen_inodes
+    )
 
   return {
     "cu_freeze_verify": {
@@ -728,12 +977,39 @@ def verify_live_contract_guards(
   }
 
 
-def grade_abc_archive(index_path: Path, *, root: Path = REPO_ROOT) -> dict[str, Any]:
-  """Authenticate and recompute a complete Route A archive from raw files only."""
+def _resolve_archive_dir(idx_root: Path, rel: object, label: str) -> Path:
+  if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+    raise CaptureError("input_error", f"invalid {label} path")
+  raw = idx_root / rel
+  if raw.is_symlink():
+    raise CaptureError("input_error", f"symlinked {label}: {rel}")
+  if not raw.exists():
+    raise CaptureError("INCOMPLETE", f"missing archive directory {label}: {rel}")
+  resolved = raw.resolve()
+  if not resolved.is_dir() or not resolved.is_relative_to(idx_root):
+    raise CaptureError("input_error", f"invalid archive directory {label}: {rel}")
+  return resolved
+
+
+def grade_abc_archive(
+  index_path: Path,
+  *,
+  witness_path: Path,
+  witness_sha256: str,
+  expected_prereg_sha256: str = PREREG_SHA256,
+  root: Path = REPO_ROOT,
+  now: int | None = None,
+) -> dict[str, Any]:
+  """Authenticate an external witness and recompute a complete Route A archive from raw files only."""
   if not __debug__ or index_path.is_symlink():
     raise CaptureError("input_error", "verified regular index and Python assertions required")
+
+  seen_inodes: set[tuple[int, int]] = set()
+  witness = verify_external_witness(
+    witness_path, witness_sha256, index_path, expected_prereg_sha256, seen_inodes=seen_inodes, now=now
+  )
   idx_root = index_path.resolve().parent
-  index = json_object(index_path)
+  index = witness.index_doc
   scan_route_a_policy(index, allow_null_thresholds=False, verdict="input_error")
   fields(
     index,
@@ -758,56 +1034,110 @@ def grade_abc_archive(index_path: Path, *, root: Path = REPO_ROOT) -> dict[str, 
 
   prereg_ref = fields(index["prereg"], {"path", "sha256"}, "index.prereg")
   prereg_path = resolve(root, prereg_ref["path"])
-  prereg_doc, prereg_sha = load_prereg(prereg_path, root=root)
-  if prereg_sha != hex_id(prereg_ref["sha256"], "index.prereg.sha256"):
+  prereg_doc, prereg_sha = load_prereg(prereg_path, expected_sha256=expected_prereg_sha256, root=root)
+  if (
+    prereg_sha != hex_id(prereg_ref["sha256"], "index.prereg.sha256") or prereg_sha != witness.prereg_sha256
+  ):
     raise CaptureError("input_error", "prereg sha256 mismatch")
 
   batch = hex_id(index["batch"], "index.batch", 32)
   subject_sha = hex_id(index["subject_sha256"], "index.subject_sha256")
   launch_nonce = hex_id(index["launch_nonce"], "index.launch_nonce", 32)
-  if batch == launch_nonce:
-    raise CaptureError("input_error", "batch and launch_nonce must be distinct")
+  if (batch, subject_sha, launch_nonce) != (witness.batch, witness.subject_sha256, witness.launch_nonce):
+    raise CaptureError("input_error", "index batch, subject_sha256 or launch_nonce differs from witness")
 
-  builds_dir = (idx_root / index["builds_dir"]).resolve()
-  packages_dir = (idx_root / index["packages_dir"]).resolve()
-  peak_packages_dir = (idx_root / index["peak_packages_dir"]).resolve()
-  for d in (builds_dir, packages_dir, peak_packages_dir):
-    if not d.is_dir() or d.is_symlink() or not d.is_relative_to(idx_root):
-      raise CaptureError("input_error", f"invalid archive directory: {d}")
+  builds_dir = _resolve_archive_dir(idx_root, index["builds_dir"], "builds_dir")
+  packages_dir = _resolve_archive_dir(idx_root, index["packages_dir"], "packages_dir")
+  peak_packages_dir = _resolve_archive_dir(idx_root, index["peak_packages_dir"], "peak_packages_dir")
 
   study = prepare_abc_study(builds_dir, packages_dir, batch, prereg_sha, include_n1_pe=True, root=root)
-  seen_inodes: set[tuple[int, int]] = set()
-  seen_nonces: set[str] = {batch, launch_nonce}
+  computed_subject = compute_subject_sha256(study.tree_sha256, study.builds_meta)
+  if computed_subject != witness.subject_sha256:
+    raise CaptureError(
+      "input_error", f"subject_sha256 {witness.subject_sha256} differs from recomputed {computed_subject}"
+    )
+
+  batch_launch_ids: set[str] = {batch, launch_nonce}
+  meas_session_nonces: set[str] = set()
+  func_session_nonces: set[str] = set()
+  peak_session_nonces: set[str] = set()
+  seen_nonces: set[str] = set(batch_launch_ids)
 
   meas_result = grade_measurements(
-    idx_root, study, batch, prereg_sha, index["measurements"], seen_inodes, seen_nonces
+    idx_root,
+    study,
+    batch,
+    prereg_sha,
+    index["measurements"],
+    witness.enrolled_measurements,
+    seen_inodes,
+    seen_nonces,
+    provenance=witness.provenance,
+    enrollment_sha256=witness.enrollment_sha256,
+    launch_nonce=launch_nonce,
+    subject_sha256=computed_subject,
+    session_nonces=meas_session_nonces,
   )
+
+  func_section = index["functional"]
+  if not isinstance(func_section, dict) or not (
+    {"submitted"} <= set(func_section) <= {"enrollment", "submitted"}
+  ):
+    raise CaptureError("input_error", "missing or unknown functional section fields")
   func_result = grade_functional_section(
     idx_root,
     batch,
-    subject_sha,
+    computed_subject,
     prereg_sha,
     launch_nonce,
-    index["functional"],
+    witness.enrolled_functional,
+    func_section["submitted"],
     study.tree_sha256,
     study.builds_meta,
+    prereg_doc["functional_matrix"]["w6_release_pins"],
     seen_inodes,
     seen_nonces,
+    index_enrollment=func_section.get("enrollment"),
+    session_nonces=func_session_nonces,
   )
+
   peak_result = grade_peak_section(
     idx_root,
     builds_dir,
     peak_packages_dir,
     index["peak_calibration"],
+    witness.enrolled_peaks,
+    witness.peak_close_reports,
     study.tree_sha256,
     study.builds_meta,
     seen_inodes,
     seen_nonces,
+    batch_launch_ids=batch_launch_ids,
+    session_nonces=peak_session_nonces,
   )
-  guards_result = verify_live_contract_guards(root, index_path, index["g1_reports"], study.tree_sha256)
+  guards_result = verify_live_contract_guards(
+    root, index_path, index["g1_reports"], study.tree_sha256, seen_inodes
+  )
+
+  all_sessions = meas_session_nonces | func_session_nonces | peak_session_nonces
+  assert not (all_sessions & batch_launch_ids)
+  assert len(all_sessions) + len(batch_launch_ids) == len(seen_nonces)
+
+  provenance_block: dict[str, Any] = {
+    "mode": witness.provenance,
+    "independent_sampling_proven": witness.provenance == "pre_launch_witnessed",
+    "recomputable_from_raw": True,
+    "witness_sha256": witness.witness_sha256,
+    "enrollment_sha256": witness.enrollment_sha256,
+    "close_index_sha256": witness.close_index_sha256,
+  }
+  if witness.provenance == "pre_launch_witnessed":
+    provenance_block["enrolled_at"] = witness.enrolled_at
+    provenance_block["closed_at"] = witness.closed_at
 
   receipt: dict[str, Any] = {
     "schema": RECEIPT_SCHEMA,
+    "grader_version": GRADER_VERSION,
     "scope": prereg_doc["scope"],
     "perf_verdict": "facts_only",
     "threshold_evaluated": False,
@@ -815,9 +1145,10 @@ def grade_abc_archive(index_path: Path, *, root: Path = REPO_ROOT) -> dict[str, 
     "d_variant": "suspended",
     "route_b_enabled": False,
     "forbid_theoretical_peak_as_measured": True,
+    "provenance": provenance_block,
     "prereg_sha256": prereg_sha,
     "batch": batch,
-    "subject_sha256": subject_sha,
+    "subject_sha256": computed_subject,
     "launch_nonce": launch_nonce,
     "unified_tree_sha256": study.tree_sha256,
     "builds": study.builds_meta,
@@ -825,7 +1156,17 @@ def grade_abc_archive(index_path: Path, *, root: Path = REPO_ROOT) -> dict[str, 
     "measurements": meas_result,
     "peak_calibration": peak_result,
     "contract_guards": guards_result,
-    "global_isolation": {"unique_raw_inodes": len(seen_inodes), "unique_session_nonces": len(seen_nonces)},
+    "global_isolation": {
+      "unique_raw_inodes": len(seen_inodes),
+      "unique_session_nonces": len(all_sessions),
+      "session_breakdown": {
+        "measurement_sessions": len(meas_session_nonces),
+        "functional_runs": len(func_session_nonces),
+        "peak_sessions": len(peak_session_nonces),
+      },
+      "unique_batch_and_launch_ids": len(batch_launch_ids),
+      "total_unique_ids": len(seen_nonces),
+    },
   }
   scan_route_a_policy(receipt, allow_null_thresholds=False, verdict="FAIL")
   return receipt
@@ -834,11 +1175,21 @@ def grade_abc_archive(index_path: Path, *, root: Path = REPO_ROOT) -> dict[str, 
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--index", type=Path, required=True, help="Path to cn_cu_abc_facts_index/v1 JSON")
+  parser.add_argument(
+    "--witness", type=Path, required=True, help="External cn_cu_abc_facts_witness/v1 JSON outside archive"
+  )
+  parser.add_argument("--witness-sha256", required=True, help="Expected SHA-256 digest of --witness")
   parser.add_argument("--out", type=Path, default=None, help="Optional output path for receipt JSON")
   parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root")
   args = parser.parse_args(argv)
   try:
-    receipt = grade_abc_archive(args.index, root=args.root)
+    receipt = grade_abc_archive(
+      args.index,
+      witness_path=args.witness,
+      witness_sha256=args.witness_sha256,
+      expected_prereg_sha256=PREREG_SHA256,
+      root=args.root,
+    )
     payload = json.dumps(receipt, sort_keys=True, indent=2) + "\n"
     if args.out is not None:
       args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -848,10 +1199,17 @@ def main(argv: list[str] | None = None) -> int:
     return 0
   except CaptureError as exc:
     print(f"{exc.verdict}: {exc}", file=sys.stderr)
-    return {"FAIL": 1, "INCOMPLETE": 2, "input_error": 3}[exc.verdict]
-  except (ObservationError, ValueError) as exc:
+    return _EXIT_CODES[exc.verdict]
+  except ObservationError as exc:
+    code = exc.code if exc.code in _EXIT_CODES else "input_error"
+    print(f"{code}: {exc.detail}", file=sys.stderr)
+    return _EXIT_CODES[code]
+  except (PackageError, CuExecError, CosimInputError, yaml.YAMLError, ValueError) as exc:
     print(f"input_error: {exc}", file=sys.stderr)
     return 3
+  except OSError as exc:
+    print(f"INCOMPLETE: {exc}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

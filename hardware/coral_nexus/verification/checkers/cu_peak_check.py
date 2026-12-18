@@ -28,6 +28,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   uint,
 )
 from hardware.coral_nexus.verification.checkers.cu_execution_check import _missing
+from hardware.coral_nexus.verification.checkers.cu_multi_check import _tag_key
 from hardware.coral_nexus.verification.checkers.cu_n1_pe_check import _Join
 from hardware.coral_nexus.verification.checkers.cu_n1_pe_stream import iter_n1_pe_rows, n1_pe_bound
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import iter_retirements_raw
@@ -38,6 +39,21 @@ from pipeline_validator.package import PackageError, parse_strict
 if TYPE_CHECKING:
   from hardware.coral_nexus.verification.checkers.cu_workload_run import PreparedRow
   from hardware.coral_nexus.verification.checkers.cu_workload_schedule import WaveSpec
+
+
+@dataclass(frozen=True, slots=True)
+class ParentBinding:
+  """Authenticated cross-stream identity tying one MAC parent's E2 accept to its PE launch."""
+
+  run: str
+  ctx_slot: int
+  ctx_generation: int
+  op_seq: int
+  pc: int
+  tag: int
+  instance: int
+  e2_edge: int
+  pe_launch_edge: int
 
 
 @dataclass(slots=True)
@@ -54,6 +70,8 @@ class _Role:
   fires: tuple[work.Fire, ...] = ()
   counts: tuple[int, ...] = ()
   sample: work.Window | None = None
+  e2_parents: dict[int, tuple[int, int, int, int, int, int]] = field(default_factory=dict)
+  pe_launches: dict[int, tuple[int, int, int]] = field(default_factory=dict)
 
 
 def _roster(case: plan.Experiment, item: PreparedRow) -> tuple[plan.Program, dict[str, plan.Program]]:
@@ -114,9 +132,18 @@ def _single(
   join = _Join(capture, run)
   v1, sidecar = iter_pair_rows(passive, window, instances=1), iter_n1_pe_rows(passive, window)
   for line, (counted, sample) in enumerate(zip(v1, sidecar, strict=True), 2):
-    join.row(sample, counted, counted["edge"])
-    capture.sample([counted], [line], counted["edge"])
-    _observe(roles, counted, counted["edge"])
+    edge = counted["edge"]
+    join.row(sample, counted, edge)
+    capture.sample([counted], [line], edge)
+    for pe_ev in events(sample, "compute"):
+      if uint(pe_ev, "pe_block", 2) == 0 and uint(pe_ev, "strip", 2) == 0:
+        tag = uint(pe_ev, "tag")
+        ctx, gen, seq = _tag_key(tag)
+        role = roles.get(ctx)
+        if role is None or role.task.owner[1:3] != (ctx, gen) or seq in role.pe_launches:
+          fail("duplicate or foreign N1 PE launch tag")
+        role.pe_launches[seq] = (tag, 0, edge)
+    _observe(roles, counted, edge)
   (role,) = roles.values()
   # The N1 reader authenticates the entire Task, not just its MAC interval.
   # Project only after it has checked every strip, END and W6 publication.
@@ -124,6 +151,13 @@ def _single(
   role.fires = whole.fires
   role.sample = replace(whole, first=whole.fires[0].edge, last=whole.fires[-1].edge)
   role.counts = (sum(f.valid_lanes for f in role.fires),)
+  ctx, gen = role.task.owner[1:3]
+  for block in role.sample.blocks:
+    for seq, _ in block.steps:
+      parent = join.parents.get((ctx, gen, seq))
+      if parent is None or _tag_key(parent.tag) != (ctx, gen, seq):
+        fail("missing or mismatched N1 E2 parent binding")
+      role.e2_parents[seq] = (ctx, gen, parent.op.pc, parent.tag, 0, parent.accepted)
 
 
 def _shared(roles: dict[int, _Role], capture: pe._Capture, passive: Path, window: dict, run: str) -> None:
@@ -175,7 +209,40 @@ def _shared(roles: dict[int, _Role], capture: pe._Capture, passive: Path, window
     settling = next_lanes
     capture.sample(rows, lines, row["edge"])
     saturation._sample(rows, readers)
-    _observe(roles, rows[0], row["edge"])
+    cur_edge = row["edge"]
+    for event in events(rows[0], "frontend"):
+      if event["stage"] != "e2":
+        continue
+      tag = uint(event, "tag")
+      ctx, gen, seq = _tag_key(tag)
+      e2_role = roles.get(ctx)
+      parent = capture.tags.get(tag)
+      sat_parent = readers[ctx].tags.get(tag) if ctx in readers else None
+      if parent is not None and parent.matrix.step == "mac":
+        if (
+          e2_role is None
+          or sat_parent is None
+          or e2_role.task.owner[1:3] != (ctx, gen)
+          or parent.accepted != cur_edge
+          or sat_parent.accepted != cur_edge
+          or parent.pc != uint(event, "pc", 32)
+          or sat_parent.pc != parent.pc
+          or parent.matrix.binding.instance != sat_parent.matrix.binding.instance
+          or uint(event, "instance_mask", 4) != 1 << parent.matrix.binding.instance
+          or seq in e2_role.e2_parents
+        ):
+          fail("inconsistent E2 MAC parent binding across readers")
+        e2_role.e2_parents[seq] = (ctx, gen, parent.pc, tag, parent.matrix.binding.instance, cur_edge)
+    for idx, inst_row in enumerate(rows):
+      for pe_ev in events(inst_row, "compute"):
+        if uint(pe_ev, "pe_block", 2) == 0 and uint(pe_ev, "strip", 2) == 0:
+          tag = uint(pe_ev, "tag")
+          ctx, gen, seq = _tag_key(tag)
+          pe_role = roles.get(ctx)
+          if pe_role is None or pe_role.task.owner[1:3] != (ctx, gen) or seq in pe_role.pe_launches:
+            fail("duplicate or foreign multi-VME PE launch tag")
+          pe_role.pe_launches[seq] = (tag, idx, cur_edge)
+    _observe(roles, rows[0], cur_edge)
     seen = 0
   if settling:
     _missing("capture ended with an unsettled E2 lane")
@@ -364,9 +431,51 @@ def _ledger(
   }
 
 
+def _collect_bindings(roles: list[_Role], run: str) -> tuple[ParentBinding, ...]:
+  """Collect and cross-check E2-to-PE parent bindings across every admitted role (peer and probe)."""
+  bindings: list[ParentBinding] = []
+  for role in roles:
+    ctx, gen = role.task.owner[1:3]
+    for block in role.task.blocks.values():
+      route = block.route
+      if route is None:
+        _missing("missing chain grant")
+      for seq, _ in block.steps:
+        e2 = role.e2_parents.get(seq)
+        pe_l = role.pe_launches.get(seq)
+        if e2 is None or pe_l is None:
+          fail(f"missing E2 or PE launch binding for ctx={ctx} op_seq={seq}")
+        e2_ctx, e2_gen, e2_pc, e2_tag, e2_inst, e2_edge = e2
+        pe_tag, pe_inst, pe_edge = pe_l
+        if (
+          (e2_ctx, e2_gen) != (ctx, gen)
+          or e2_tag != pe_tag
+          or _tag_key(e2_tag) != (ctx, gen, seq)
+          or e2_inst != pe_inst
+          or e2_inst != route.instance
+          or e2_inst not in role.instances
+          or e2_edge > pe_edge
+        ):
+          fail(f"mismatched E2-to-PE binding for ctx={ctx} op_seq={seq}")
+        bindings.append(
+          ParentBinding(
+            run=run,
+            ctx_slot=ctx,
+            ctx_generation=gen,
+            op_seq=seq,
+            pc=e2_pc,
+            tag=e2_tag,
+            instance=e2_inst,
+            e2_edge=e2_edge,
+            pe_launch_edge=pe_edge,
+          )
+        )
+  return tuple(bindings)
+
+
 def _physical(
   case: plan.Experiment, item: PreparedRow, pair: Path, report: dict, window: dict
-) -> tuple[work.Window, dict[str, Any]]:
+) -> tuple[work.Window, dict[str, Any], tuple[ParentBinding, ...]]:
   program, slots = _roster(case, item)
   passive = pair / "passive"
   raw = (passive / "manifest.json").read_bytes()
@@ -397,15 +506,16 @@ def _physical(
     _shared(roles, capture, passive, window, run)
   _closure(capture)
   ordered = sorted(roles.values(), key=lambda r: r.task.owner[5])
-  return _probe(case, item, ordered), _ledger(
-    case, ordered, capture, run, uint(manifest, "program_epoch"), report
-  )
+  sample = _probe(case, item, ordered)
+  ledger = _ledger(case, ordered, capture, run, uint(manifest, "program_epoch"), report)
+  bindings = _collect_bindings(ordered, run)
+  return sample, ledger, bindings
 
 
-def physical(
+def physical_with_bindings(
   case: plan.Experiment, item: PreparedRow, pair: Path, report: dict, window: dict
-) -> tuple[work.Window, dict[str, Any]]:
-  """Grade every Context of one cold pair; return the probe chain's Window and a JSON ledger."""
+) -> tuple[work.Window, dict[str, Any], tuple[ParentBinding, ...]]:
+  """Grade every Context of one cold pair; return probe Window, ledger, and all MAC ParentBindings."""
   try:
     return _physical(case, item, pair, report, window)
   except CaptureError:
@@ -416,3 +526,11 @@ def physical(
     raise CaptureError("input_error", f"invalid CU workload identity: {exc}") from exc
   except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
     raise CaptureError("INCOMPLETE", f"missing or malformed peak evidence: {exc}") from exc
+
+
+def physical(
+  case: plan.Experiment, item: PreparedRow, pair: Path, report: dict, window: dict
+) -> tuple[work.Window, dict[str, Any]]:
+  """Grade every Context of one cold pair; return the probe chain's Window and a JSON ledger."""
+  sample, ledger, _ = physical_with_bindings(case, item, pair, report, window)
+  return sample, ledger

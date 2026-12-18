@@ -37,3 +37,5 @@
 /hardware/coral_nexus/verification/scenarios/w5_recurrence_smoke.yaml
 /hardware/coral_nexus/verification/oracle/coverage_matrix.json
 /hardware/coral_nexus/verification/oracle/selftest/scalar_vectors.json
+# Route A facts_only pre-registration YAML is byte-pinned (sha256 bound in 444 manifests and cu_abc_facts_plan.PREREG_SHA256).
+/hardware/coral_nexus/verification/matrix/cu_prereg_abc_facts_v1.yaml
