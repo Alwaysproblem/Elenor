@@ -67,6 +67,7 @@ commands:
         tests:
           - hardware/coral_nexus/verification/unit/cu/test_cu_helper_order.py
           - hardware/coral_nexus/verification/unit/cu/test_exec_bind_rollback.py
+          - hardware/coral_nexus/verification/matrix/test_cu_v4_traceability.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:

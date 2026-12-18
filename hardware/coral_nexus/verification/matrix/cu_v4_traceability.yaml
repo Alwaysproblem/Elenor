@@ -1,0 +1,1442 @@
+# V4-01 canonical requirement -> row -> counterexample traceability matrix and baseline pins.
+# Independent machine-checked contract for N=4 examples, cn_cu_setup_policy/v4, and R5 repairs.
+# Never modifies tasks.md, frozen seals, or legacy contracts; never pads cells with aggregate PASS.
+schema: cn_cu_v4_traceability/v1
+card: V4-01
+scope: one_physical_tile_v4_n1_to_n4
+
+authority_pins:
+  baseline_git_head: "0715fa751e00e9b3fa1f10475a975257e76cc6a0"
+  materialized_tree:
+    lock_path: hardware/coral_nexus/env/sources.lock
+    lock_sha256: ba34ae716b6a5ec830755e2f9d3aeb9c3b7af6a968b6ca3c5267b2c70e236ed8
+    coralnpu_archive_sha256: 77b2868ebde74702d23d2e1efcae89982a01f27ba5016a4a2adac26340f0dab7
+    work_tree_digest: b796527e48583167bb6f77f8b30a6a894aa4419720070708426543277a86f5ac
+  documents:
+    cu_requirements:
+      path: design/coral_nexus_tile/Coral_Nexus_Tile_Compute_Utilization_Requirements.md
+      sha256: 8570c60334020eebfef692d8d3973892914b2c4f74d8f41f114946214280687e
+    tile_requirements:
+      path: Coral_NPU_to_Nexus_Tile_Requirements_v0.1.md
+      sha256: 5f7bb2f88ef56ed0ca167a7b44720b1b32cd5eb836ab71547eb32fbeec2234b8
+    r5_requirements_review:
+      path: review/T002_R5_CU_requirements_review.md
+      sha256: ba950e961d0a81b65f1461a1809b84f9c8982cdf3e53bd0eefb79fde29c3fb32
+    v4_plan:
+      path: design/coral_nexus_compute_utilization/N4_Examples_and_Policy_v4_Plan.md
+      sha256: 463b7a84a5c38d6649fff261ce181dadab277821e90dda51fcf7af7673e99a65
+    observation_contract_v2:
+      path: hardware/coral_nexus/verification/contracts/cu_perf_observation_contract_v2.yaml
+      sha256: 18275dd7db2d99f73d88cef0524fdff20892fbe2de0feee503e0b3f70ed1d8b7
+    legacy_perf_contract_v1:
+      path: hardware/coral_nexus/verification/contracts/perf_gates_contract_v1.yaml
+      sha256: 0a5089dfd0d518d4fa5ec9e38c7c70e18dbea50bba02199a427a8569793f14b1
+    numeric_profile_v1:
+      path: hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml
+      sha256: 36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0
+    route_a_acceptance_review:
+      path: review/T013_Route_A_ABC_acceptance_review.md
+      sha256: 2874e6b569e36159ce74fe9c930a577b8294d6e6391f4d4c4ce957ba550cea56
+
+legacy_versions_and_seals:
+  seals:
+    protocol_freeze_v13:
+      path: hardware/coral_nexus/protocol/PROTOCOL_FREEZE.json
+      sha256: 9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939
+    cu_freeze_v1:
+      path: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v1.json
+      sha256: d05f45b09cc869d04e87ff5c570d7a656092c787e3b9d8b6699062ddd6914065
+    cu_freeze_v2:
+      path: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json
+      sha256: 882446385a01e3bc75b4eb8a4eaf9a408108de071e972c6df9963980577b9d81
+    cu_freeze_v3:
+      path: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json
+      sha256: 0295f46dc61769d10c4251509b797f3441b1b0259d0e7e507013e45b6074bce7
+    cu_freeze_v4:
+      path: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json
+      sha256: e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705
+    cu_freeze_v5:
+      path: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v5.json
+      sha256: 03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262
+  legacy_matrices_and_contracts:
+    cu_functional_v1:
+      path: hardware/coral_nexus/verification/matrix/cu_functional.yaml
+      sha256: e86ed46cf2321ffa9aae366ea4785b36189a6ad690d3097b1c732e59999dd2c5
+    cu_prereg_v1:
+      path: hardware/coral_nexus/verification/matrix/cu_prereg.yaml
+      sha256: d2472974e2671a611aa75c2a36dc133a8e3d91baeea30eb5750032a6090faeef
+    cu_prereg_abc_facts_v1:
+      path: hardware/coral_nexus/verification/matrix/cu_prereg_abc_facts_v1.yaml
+      sha256: ab5a564b7899267e905b16eeafe596da63fa2e56e5d02d11ba3209cb11297de6
+    cu_program_policy_v3:
+      path: hardware/coral_nexus/protocol/cu_program_policy_v3.yaml
+      sha256: dd11e2bffbe3ee4c561445b17da29da15be4a061a95f399aa2234da3acc3fea5
+    cu_exec_v3:
+      path: hardware/coral_nexus/protocol/cu_exec_v3.json
+      sha256: 577e81155b1998f62dc7301f050872bf4e23627d3668d2705e2ded7767e31562
+  version_families:
+    legacy_cs1:
+      target: cs1_c2
+      entry_classes: [vme_frame, rvv_frame]
+      mover: automatic
+      policy_schema: null
+      exec_table: null
+      role: legacy_baseline_A_control_only
+    legacy_cu_v1:
+      targets: [cu_c2_n1]
+      entry_classes: [cu_frame]
+      policy_schema: cn_cu_setup_policy/v1
+      progress_schema: cn_cu_progress_audit/v2
+      exec_table: cn_cu_exec_n1_interface_candidate/v1
+      role: legacy_regression_only
+    legacy_cu_v2:
+      targets: [cu_c2_n2, cu_c2_n3, cu_c2_n4]
+      entry_classes: [cu_frame]
+      policy_schema: cn_cu_setup_policy/v2
+      progress_schema: cn_cu_progress_audit/v2
+      exec_tables: [cn_cu_exec_multi/v2, cn_cu_exec_quad/v1]
+      role: legacy_regression_only
+    legacy_r5_v3:
+      targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4]
+      entry_classes: [cu_frame]
+      policy_schema: cn_cu_setup_policy/v3
+      progress_schemas: [cn_cu_progress_audit/v5, cn_cu_progress_audit/v6]
+      exec_table: cn_cu_exec/v3
+      observation_declared_in_exec_v3: cn_cu_edges/v2
+      observation_native_file_header: cn_cu_edges/v1
+      build_flag: CN_BUILD_CU_R5=1
+      role: legacy_r5_control_never_expanded_for_v4
+    new_cu_v4:
+      targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4]
+      entry_classes: [cu_frame]
+      policy_schema: cn_cu_setup_policy/v4
+      progress_schema: cn_cu_progress_audit/v7
+      exec_table: cn_cu_exec/v4
+      providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4]
+      build_flag: CN_BUILD_CU_V4=1
+      observation_native_base: cn_cu_edges/v1
+      role: new_cu_program_and_examples_family
+    excluded_targets:
+      - { name: cu_c2_n3_rvv, status: suspended_d_variant, executable: false }
+      - { name: n4_unit_only, status: non_executable_quota_probe, executable: false }
+  legacy_rejection_sets:
+    package_loader_codes:
+      binding_ir.py:
+        - CU_CLASS_MIXING
+        - CU_POLICY_IDENTITY
+        - CU_POLICY_VERSION
+        - CU_TARGET
+      cu_frame.py:
+        - CU_CLASS_MIXING
+        - CU_FRAME_ENVELOPE_MISMATCH
+        - CU_FRAME_RESOURCE
+        - CU_FRAME_REUSE
+        - CU_MOVE_RANGE
+        - CU_MOVE_UNBOUND
+        - CU_OUTPUT_BINDING
+        - CU_POLICY_CAPACITY
+        - CU_PROGRAM_IDENTITY
+        - CU_PROGRESS_MISMATCH
+        - CU_PROGRESS_VERSION
+        - CU_SLOT_LAYOUT
+        - CU_TARGET
+        - CU_VIEW
+        - CU_VIEW_RANGE
+      cu_lifetime.py:
+        - CU_FRAME_REUSE
+      cu_operand.py:
+        - CU_AMBIGUOUS_PRELOAD
+        - CU_OPERAND_CAPACITY
+        - CU_OPERAND_COUNT
+        - CU_OPERAND_GROUP
+        - CU_OPERAND_GROUP_BUSY
+        - CU_OPERAND_LOAD
+        - CU_OPERAND_MOVE
+        - CU_OPERAND_PROFILE
+        - CU_OPERAND_REFILL
+        - CU_OPERAND_ROW
+        - CU_OPERAND_SOURCE
+        - CU_OPERAND_WAIT
+      cu_operation.py:
+        - CU_CHAIN_K_COUNT
+        - CU_CHAIN_ORDER
+        - CU_N1_SELECTOR_FORBIDDEN
+        - CU_OPERATION_BANK_BUSY
+        - CU_OPERATION_BINDING
+        - CU_OPERATION_CANCELLED
+        - CU_OPERATION_DRAIN
+        - CU_OPERATION_GRANT
+        - CU_OPERATION_HANDSHAKE
+        - CU_OPERATION_MODE
+        - CU_OPERATION_MT
+        - CU_OPERATION_OWNER
+        - CU_OPERATION_RANGE
+        - CU_OPERATION_REUSE
+        - CU_OPERATION_TARGET
+        - CU_OPERATION_TN
+        - CU_OPERATION_VERSION
+        - CU_PHASE_ORDER
+        - CU_SELECT_MISMATCH
+        - CU_SELECT_MISSING
+        - CU_SELECT_MODE
+        - CU_SELECT_PC
+        - CU_SELECT_PENDING
+        - CU_SELECT_ROW
+        - CU_SELECT_SEQUENCE
+        - CU_SELECT_UNSTABLE
+      cu_policy_contract.py:
+        - CU_ACTION_KIND
+        - CU_AMBIGUOUS_PRELOAD
+        - CU_BINDING_NAME
+        - CU_CHAIN_FAMILY
+        - CU_CHAIN_MASK
+        - CU_CHAIN_ORDER
+        - CU_CHAIN_SOURCE
+        - CU_CHAIN_TAIL_MODE
+        - CU_DUPLICATE_DEPENDENCY
+        - CU_DUPLICATE_OPERATION
+        - CU_DUPLICATE_VIEW
+        - CU_ENTRY_CLASS
+        - CU_EVENT_CYCLE
+        - CU_EVENT_PRODUCER
+        - CU_EXEC_STACK_ALIGNMENT
+        - CU_MOVE_ALIGN
+        - CU_MOVE_CARRIER
+        - CU_N1_AMBIGUOUS_PARENT
+        - CU_OPERATION_INCOMPLETE
+        - CU_OPERATION_MODE
+        - CU_OPERATION_PC
+        - CU_OPERATION_STEP
+        - CU_OPERATION_VERSION
+        - CU_OUTPUT_ALIGN
+        - CU_OUTPUT_ARITY
+        - CU_OUTPUT_CHAIN_ACC
+        - CU_OUTPUT_COVERAGE
+        - CU_OUTPUT_DTYPE
+        - CU_OUTPUT_EXPR_DEPTH
+        - CU_OUTPUT_EXPR_NODES
+        - CU_OUTPUT_LAYOUT
+        - CU_OUTPUT_OP
+        - CU_OUTPUT_SHAPE
+        - CU_PERMISSION
+        - CU_POLICY_CAPACITY
+        - CU_POLICY_DIGEST
+        - CU_POLICY_IDENTITY
+        - CU_PRELOAD_ALIGN
+        - CU_PRELOAD_OVERFLOW
+        - CU_PRELOAD_PC
+        - CU_QUAD_PREDECESSOR
+        - CU_QUAD_PROFILE
+        - CU_R5_SEAL
+        - CU_RANGE
+        - CU_STACK
+        - CU_STACK_OVERLAP
+        - CU_TABLE
+        - CU_TABLE_EXTENT
+        - CU_TARGET
+        - CU_UNUSED_BINDING
+        - CU_UNUSED_PHASE
+        - CU_VIEW_PC
+      cu_progress.py:
+        - CU_ALIGNMENT
+        - CU_CARRIER_FORM
+        - CU_CHAIN_FAMILY
+        - CU_CHAIN_NOT_CLOSED
+        - CU_CHAIN_ORDER
+        - CU_CHAIN_OUTPUT_INCOMPLETE
+        - CU_DATA_PROVENANCE
+        - CU_DRAIN
+        - CU_DRAIN_BUSY
+        - CU_DUPLICATE_SUBMIT
+        - CU_DYNAMIC_RANGE
+        - CU_ENTRY
+        - CU_EVENT_ITERATION
+        - CU_FRAME_ADDRESS
+        - CU_FRAME_ENVELOPE_MISMATCH
+        - CU_FRAME_RANGE
+        - CU_FRAME_STORE
+        - CU_INDEX_OUT_OF_DOMAIN
+        - CU_L2_OUTPUT_INCOMPLETE
+        - CU_MATRIX_INPUT
+        - CU_MATRIX_MODE
+        - CU_MOVE_IN_FLIGHT
+        - CU_MOVE_REGION_KIND
+        - CU_N1_AMBIGUOUS_PARENT
+        - CU_N1_SELECTOR_FORBIDDEN
+        - CU_OPERAND_LOAD
+        - CU_OPERAND_REUSE
+        - CU_OPERATION_BINDING
+        - CU_OPERATION_PC
+        - CU_OPERATION_UNUSED
+        - CU_OUTPUT_ORDER
+        - CU_OVERFLOW
+        - CU_PARAM_INCOMPLETE
+        - CU_PARAM_SOURCE_UNKNOWN
+        - CU_PHASE_ORDER
+        - CU_POLICY_VERSION
+        - CU_RANGE
+        - CU_SELECTION_DOMAIN
+        - CU_SELECTION_SOURCE
+        - CU_SELECT_MISSING
+        - CU_SELECT_PC
+        - CU_SELECT_PENDING
+        - CU_SELECT_ROW
+        - CU_STACK_UNKNOWN
+        - CU_TARGET
+        - CU_TERMINAL_CAPACITY
+        - CU_TERMINATOR
+        - CU_UNINITIALIZED_READ
+        - CU_UNPROVED_CONTROL_FLOW
+        - CU_UNPROVED_INSTRUCTION
+        - CU_UNSUPPORTED_FEATURE
+        - CU_VECTOR_GROUP
+        - CU_VECTOR_MODE
+        - CU_VECTOR_SOURCE
+        - CU_VIEW_ACCESS
+        - CU_WAIT_BEFORE_PRODUCER
+      cu_selection.py:
+        - CU_SELECTION_DOMAIN
+        - CU_SELECTION_MAPPING
+        - CU_SELECTION_SOURCE
+        - CU_UNPROVED_CONTROL_FLOW
+      cu_values.py:
+        - CU_CHAIN_OUTPUT_INCOMPLETE
+        - CU_DATA_PROVENANCE
+        - CU_OUTPUT_ORDER
+        - CU_SELECTION_SOURCE
+      seal.py:
+        - CU_SEAL_INPUT
+        - CU_UNDECLARED_DATA
+    preserved_version_regressions:
+      mixed_version_v3_as_v4: CU_POLICY_VERSION
+      v3_selection_downgrade_v6_to_v5: CU_PROGRESS_MISMATCH
+      old_lib_with_new_pkg: refused_fail_closed
+      new_lib_downgrade_old_pkg: refused_fail_closed
+    cosim_reject_kinds:
+      - out_of_range
+      - stale_generation
+      - write_readonly
+    route_a_audit_controls_r1_to_r9:
+      - R1_independent_external_witness_and_subject_recompute
+      - R2_separate_G1_and_G1_cu_with_cu_seal_check
+      - R3_strict_preregistration_semantic_validation
+      - R4_verdict_precedence_input_error_fail_incomplete_pass
+      - R5_peak_issue_before_e2_and_pe_parent_binding
+      - R6_separate_sessions_from_batch_and_launch_ids
+      - R7_byte_pinned_artifacts_untouched_by_formatters
+      - R8_exact_rational_single_rounding_ratios
+      - R9_preserve_queue_window_regressions_alongside_main_window
+
+target_resources_n1_to_n4:
+  legacy_a:
+    name: cs1_c2
+    config_path: hardware/coral_nexus/configs/cs1_c2.yaml
+    config_sha256: cadad5291737c1104262795b1beac74be7d4c08a81d602494156a273b1b8b960
+    tile_count: 1
+    context_count: 2
+    vme_instances: 1
+    user_spm_per_bank: 63488
+    system_reserved_spm_per_bank: 2048
+    itcm_bytes: 8192
+    dtcm_bytes: 32768
+  excluded_enhanced_rvv:
+    name: cu_c2_n3_rvv
+    config_path: hardware/coral_nexus/configs/cu_c2_n3_rvv.yaml
+    config_sha256: 891f7611b547da9277151036522736a54ec9a1d60005ef604955b03285628030
+    capabilities_sha256: 0e28f3786826704fd11e2233e645b6d63d17220394533a8851bb6e3d90d35cb6
+    physical_instance_count: 3
+    tile_count: 1
+    context_count: 2
+    user_spm_per_bank: 63488
+    system_reserved_spm_per_bank: 2048
+    itcm_bytes: 8192
+    dtcm_bytes: 32768
+    rvv_service_variant: enhanced
+    status: suspended_d_variant
+  cu_targets:
+    cu_c2_n1:
+      config_path: hardware/coral_nexus/configs/cu_c2_n1.yaml
+      config_sha256: fa3e94ae1fa717883a833003c7f5333c7f866b78bfc5060476425c397cb6523c
+      capabilities_sha256: 2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c
+      physical_instance_count: 1
+      tile_count: 1
+      context_count: 2
+      task_limit: 1
+      am_banks_per_instance: 2
+      am_bytes_per_bank: 1024
+      operand_groups_per_instance: 2
+      operand_bytes_per_group: 2048
+      drain_rows_per_instance: 16
+      drain_row_bytes: 32
+      moves_per_context: { read: 1, write: 1 }
+      action_table_entries: 32
+      event_table_entries: 32
+      terminal_capacity: 10
+      user_spm_per_bank: 63488
+      system_reserved_spm_per_bank: 2048
+      frame_bytes_per_context_max: 31744
+      itcm_bytes: 8192
+      slot_text_max_bytes: 4096
+      dtcm_bytes: 32768
+      rvv_service_variant: original
+      numeric_profile_id: w3_bf16_fp32_rod_v1
+    cu_c2_n2:
+      config_path: hardware/coral_nexus/configs/cu_c2_n2.yaml
+      config_sha256: 5cdcbb2f1e8a3d62ed8f0b2470a81ed1d5be6d9a8319330405c22c6cef9d8f31
+      capabilities_sha256: e05c18e205def63a7f6d5bbc5cfd838a51aa95e185e886c754a81d23474a841b
+      physical_instance_count: 2
+      tile_count: 1
+      context_count: 2
+      task_limit: 1
+      am_banks_per_instance: 2
+      am_bytes_per_bank: 1024
+      operand_groups_per_instance: 2
+      operand_bytes_per_group: 2048
+      drain_rows_per_instance: 16
+      drain_row_bytes: 32
+      moves_per_context: { read: 1, write: 1 }
+      action_table_entries: 32
+      event_table_entries: 32
+      terminal_capacity: 12
+      user_spm_per_bank: 63488
+      system_reserved_spm_per_bank: 2048
+      frame_bytes_per_context_max: 31744
+      itcm_bytes: 8192
+      slot_text_max_bytes: 4096
+      dtcm_bytes: 32768
+      rvv_service_variant: original
+      numeric_profile_id: w3_bf16_fp32_rod_v1
+    cu_c2_n3:
+      config_path: hardware/coral_nexus/configs/cu_c2_n3.yaml
+      config_sha256: 27b1ba95bd4a1471f42410ccce69f1418d6f8e8aa88cab4c92db807b60b2eb6c
+      capabilities_sha256: de4a9e855d01f4dd674d6dae1048ea4f5c089b81f74f78a44a02985e5a65d80e
+      physical_instance_count: 3
+      tile_count: 1
+      context_count: 2
+      task_limit: 2
+      am_banks_per_instance: 2
+      am_bytes_per_bank: 1024
+      operand_groups_per_instance: 2
+      operand_bytes_per_group: 2048
+      drain_rows_per_instance: 16
+      drain_row_bytes: 32
+      moves_per_context: { read: 1, write: 1 }
+      action_table_entries: 32
+      event_table_entries: 32
+      terminal_capacity: 14
+      user_spm_per_bank: 63488
+      system_reserved_spm_per_bank: 2048
+      frame_bytes_per_context_max: 31744
+      itcm_bytes: 8192
+      slot_text_max_bytes: 4096
+      dtcm_bytes: 32768
+      rvv_service_variant: original
+      numeric_profile_id: w3_bf16_fp32_rod_v1
+    cu_c2_n4:
+      config_path: hardware/coral_nexus/configs/cu_c2_n4.yaml
+      config_sha256: 47c820a070d29b6fe77859f8767adbe83ddfb305dc76e261713ac06c5016b55f
+      capabilities_sha256: 0044fb9c7bdbc9db2c9e69e1112816cdbc5ea0bdcb22a0e43864eef39c257d7d
+      physical_instance_count: 4
+      tile_count: 1
+      context_count: 2
+      task_limit: 2
+      am_banks_per_instance: 2
+      am_bytes_per_bank: 1024
+      operand_groups_per_instance: 2
+      operand_bytes_per_group: 2048
+      drain_rows_per_instance: 16
+      drain_row_bytes: 32
+      moves_per_context: { read: 1, write: 1 }
+      action_table_entries: 32
+      event_table_entries: 32
+      terminal_capacity: 16
+      user_spm_per_bank: 63488
+      system_reserved_spm_per_bank: 2048
+      frame_bytes_per_context_max: 31744
+      itcm_bytes: 8192
+      slot_text_max_bytes: 4096
+      dtcm_bytes: 32768
+      rvv_service_variant: original
+      numeric_profile_id: w3_bf16_fp32_rod_v1
+  budget_invariants:
+    w1_base_credits_per_task: 4
+    w1_credits_per_pair: 2
+    w1_pair_sum_bound: "sum(p_active) <= N"
+    w1_terminal_sum_bound: "sum(4 + 2*p_active) <= 2*N + 8"
+    envelope_max_bytes: 8192
+    envelope_header_bytes: 304
+    max_policy_bytes: 7888
+    v3_table_max_bytes: 9528
+    v4_table_max_bytes: TBD_IN_V4_02
+    v4_budget_note: "9528 B is the v3 table bound; v4 table extent must be re-derived in V4-02"
+
+mandatory_independent_groups:
+  # 1) Exact 15 formal example pairs (5 examples x {ctx0, ctx1, dual} = 30 RTL runs)
+  #    plus explicit slot-swap controls. Never synthesized from single-context runs.
+  five_examples_15_pairs:
+    - id: ex1_pow_ctx0
+      example: cu_n4_pow
+      mode: ctx0
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A }
+      pair: [normal, passive]
+      task_pairs: 0
+      useful_macs_per_ctx: 0
+      output_bytes_per_ctx: 16
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [nonzero_vme_grant_or_lmd_on_pow, swapped_output_bytes, tampered_rvv_flags]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex1_pow_ctx1
+      example: cu_n4_pow
+      mode: ctx1
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 0
+      useful_macs_per_ctx: 0
+      output_bytes_per_ctx: 16
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [nonzero_vme_grant_or_lmd_on_pow, wrong_slot_relocation_pc, tampered_rvv_flags]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex1_pow_dual
+      example: cu_n4_pow
+      mode: dual
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A, ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 0
+      useful_macs_per_ctx: 0
+      output_bytes_per_ctx: 16
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [cross_context_rvv_flag_leak, synthesized_from_single_runs, swapped_ctx0_ctx1_outputs]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex2_matmul_ctx0
+      example: cu_n4_matmul
+      mode: ctx0
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [duplicate_A_move, swapped_B0_B1_blocks, identity_postop_inserted]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex2_matmul_ctx1
+      example: cu_n4_matmul
+      mode: ctx1
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [wrong_slot_b_pc_window, swapped_Y0_Y1_unpack, bad_vme_or_rvv_flags]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex2_matmul_dual
+      example: cu_n4_matmul
+      mode: dual
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A, ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [cross_task_am_contamination, swapped_ctx0_ctx1_ledgers, legacy_package_substitution]
+      cards: [V4-18, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex3_matmul_kloop_ctx0
+      example: cu_n4_matmul_kloop
+      mode: ctx0
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 131072
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [zero_adjacent_slice_LM_overlap, serial_control_nonzero_overlap, hand_edited_preload_pc]
+      cards: [V4-19, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex3_matmul_kloop_ctx1
+      example: cu_n4_matmul_kloop
+      mode: ctx1
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 131072
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [wrong_slice_k_order, slot_b_preload_pc_mismatch, dropped_tail_edge_row]
+      cards: [V4-19, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex3_matmul_kloop_dual
+      example: cu_n4_matmul_kloop
+      mode: dual
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A, ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 131072
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [truncated_edges_jsonl, non_streaming_oom, cross_context_operand_group_overwrite]
+      cards: [V4-19, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex4_matmul_relu_ctx0
+      example: cu_n4_matmul_relu
+      mode: ctx0
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [intermediate_C_written_to_L2, elided_intermediate_narrow_rne, relu_indistinguishable_from_pure_matmul]
+      cards: [V4-20, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex4_matmul_relu_ctx1
+      example: cu_n4_matmul_relu
+      mode: ctx1
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [inplace_overwrite_before_last_C_read, signed_zero_fmax_mismatch, premature_output_ready]
+      cards: [V4-20, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex4_matmul_relu_dual
+      example: cu_n4_matmul_relu
+      mode: dual
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A, ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 16384
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [cross_context_relu_flag_contamination, intermediate_C_l2_traffic, missing_last_use_point]
+      cards: [V4-20, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex5_matmul_add_matmul_ctx0
+      example: cu_n4_matmul_add_matmul
+      mode: ctx0
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 32768
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [wrong_tk_sh_transpose_offset, skipped_vfadd, intermediate_C_T_TK_external_move, early_w1_release_between_phases]
+      cards: [V4-21, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex5_matmul_add_matmul_ctx1
+      example: cu_n4_matmul_add_matmul
+      mode: ctx1
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 32768
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [same_phase_reopen_after_stage1_end, stage2_read_before_stage1_wait, elided_intermediate_narrow_rne]
+      cards: [V4-21, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: ex5_matmul_add_matmul_dual
+      example: cu_n4_matmul_add_matmul
+      mode: dual
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      default_slots: { ctx0: A, ctx1: B }
+      pair: [normal, passive]
+      task_pairs: 2
+      useful_macs_per_ctx: 32768
+      output_bytes_per_ctx: 1024
+      required_artifacts: [disasm, trace_txt, perfetto_json, bookmarks_json, sql_audit_json, oracle_report]
+      counterexamples: [cross_context_tk_or_descriptor_aliasing, ten_descriptor_mfe_overflow, premature_w1_release_mid_ex5]
+      cards: [V4-21, V4-25, V4-27]
+      status: NOT_STARTED
+  five_examples_slot_swap_controls:
+    - { id: ex1_pow_slot_swap, example: cu_n4_pow, target: cu_c2_n4, provider: cu_exec_v4_n4, policy_schema: cn_cu_setup_policy/v4, swapped_slots: { ctx0: B, ctx1: A }, cards: [V4-18, V4-25], status: NOT_STARTED }
+    - { id: ex2_matmul_slot_swap, example: cu_n4_matmul, target: cu_c2_n4, provider: cu_exec_v4_n4, policy_schema: cn_cu_setup_policy/v4, swapped_slots: { ctx0: B, ctx1: A }, cards: [V4-18, V4-25], status: NOT_STARTED }
+    - { id: ex3_matmul_kloop_slot_swap, example: cu_n4_matmul_kloop, target: cu_c2_n4, provider: cu_exec_v4_n4, policy_schema: cn_cu_setup_policy/v4, swapped_slots: { ctx0: B, ctx1: A }, cards: [V4-19, V4-25], status: NOT_STARTED }
+    - { id: ex4_matmul_relu_slot_swap, example: cu_n4_matmul_relu, target: cu_c2_n4, provider: cu_exec_v4_n4, policy_schema: cn_cu_setup_policy/v4, swapped_slots: { ctx0: B, ctx1: A }, cards: [V4-20, V4-25], status: NOT_STARTED }
+    - { id: ex5_matmul_add_matmul_slot_swap, example: cu_n4_matmul_add_matmul, target: cu_c2_n4, provider: cu_exec_v4_n4, policy_schema: cn_cu_setup_policy/v4, swapped_slots: { ctx0: B, ctx1: A }, cards: [V4-21, V4-25], status: NOT_STARTED }
+
+  # 2) Independent FOUR_MAC hard capability gate (N=4, 2+2, 4 distinct physical instances same DUT posedge)
+  four_mac_gate:
+    - id: four_mac_n4_2plus2
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: FOUR_MAC
+      mode: dual_2plus2_uninjected
+      required_distinct_instances: [0, 1, 2, 3]
+      required_distinct_tasks: 2
+      required_instances_per_task: 2
+      predicate: "same DUT posedge has valid non-zero-mask effective PE MAC on instances 0, 1, 2, and 3"
+      counterexamples:
+        - full_grant_without_4_active_macs
+        - fourth_instance_zero_mask_or_cancelled
+        - same_instance_multiple_pe_blocks_counted_as_instances
+        - cross_run_or_adjacent_edge_stitching
+        - artificial_fixed_delay_or_injected_alignment_used_to_sign_capability
+      cards: [V4-23, V4-24, V4-25, V4-27]
+      status: NOT_STARTED
+
+  # 3) Independent per-instance 3-block L/M/D pipeline gate across N=1, 2, 3, 4 (10 explicit physical witnesses)
+  per_instance_triple_lmd:
+    - id: triple_lmd_n1
+      target: cu_c2_n1
+      provider: cu_exec_v4_n1
+      policy_schema: cn_cu_setup_policy/v4
+      pool_layout: "1"
+      bookmark_prefix: "LMD/"
+      required_instances:
+        - { instance: 0, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) with G0/G1 and AM0/AM1", status: NOT_STARTED }
+      counterexamples:
+        - adjacent_edges_LM_then_MD_stitched
+        - delayed_drain_or_last_read_premature_am0_reuse
+        - ambiguous_n1_parent_window_accepted
+      cards: [V4-12, V4-13, V4-22, V4-24, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: triple_lmd_n2_1plus1
+      target: cu_c2_n2
+      provider: cu_exec_v4_n2
+      policy_schema: cn_cu_setup_policy/v4
+      pool_layout: "1+1"
+      bookmark_prefix: "LMD/"
+      required_instances:
+        - { instance: 0, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 1, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+      counterexamples:
+        - cross_instance_L_M_D_stitching
+        - inverted_first_group_misroute
+        - delayed_last_consume_early_group_overwrite
+      cards: [V4-12, V4-22, V4-24, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: triple_lmd_n3_2plus1
+      target: cu_c2_n3
+      provider: cu_exec_v4_n3
+      policy_schema: cn_cu_setup_policy/v4
+      pool_layout: "2+1"
+      bookmark_prefix: "LMD/"
+      required_instances:
+        - { instance: 0, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 1, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 2, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+      counterexamples:
+        - only_two_of_three_instances_hit_triple
+        - wrong_generation_or_stale_row_counted_as_L
+        - adjacent_edge_LM_and_MD_without_triple
+      cards: [V4-12, V4-22, V4-24, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: triple_lmd_n4_2plus2
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      pool_layout: "2+2"
+      bookmark_prefix: "LMD/"
+      required_instances:
+        - { instance: 0, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 1, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 2, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+        - { instance: 3, predicate: "same DUT posedge: L(C2) & M(C1) & D(C0) within shared grant window", status: NOT_STARTED }
+      counterexamples:
+        - cross_task_or_cross_instance_triple_stitching
+        - delayed_mfe_or_drain_corrupts_am_bank
+        - separate_runs_stitched_into_full_pool
+      cards: [V4-12, V4-22, V4-24, V4-25, V4-27]
+      status: NOT_STARTED
+
+  # 4) Independent continuous same-DUT cancel + 7-phase RESET + same-slot reuse + late echo rejection
+  continuous_cancel_reset_reuse:
+    - id: cancel_reset_reuse_n1
+      target: cu_c2_n1
+      provider: cu_exec_v4_n1
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: CANCEL_REUSE
+      same_dut_continuous: true
+      seven_phase_reset: true
+      forbid_bench_only_or_two_cold_starts: true
+      predicate: "cancel active ops -> freeze -> settle/isolate -> 7-phase RESET -> same ctx_slot/Frame re-admit -> settled old-gen late echo rejected -> new gen bitwise PASS"
+      counterexamples: [bench_only_substitute, two_cold_starts_stitched, timeout_treated_as_reset, old_echo_contaminates_new_gen]
+      cards: [V4-16, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: cancel_reset_reuse_n2
+      target: cu_c2_n2
+      provider: cu_exec_v4_n2
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: CANCEL_REUSE
+      same_dut_continuous: true
+      seven_phase_reset: true
+      forbid_bench_only_or_two_cold_starts: true
+      predicate: "N=2 cancel + 7-phase RESET + same-slot reuse + late echo rejected + new gen PASS; accepted == completed + confirmed_cancelled, outstanding == 0"
+      counterexamples: [late_obligation_crosses_owner_or_gen, duplicate_credit_return, reset_bypassing_drain]
+      cards: [V4-16, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: cancel_reset_reuse_n3
+      target: cu_c2_n3
+      provider: cu_exec_v4_n3
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: CANCEL_REUSE
+      same_dut_continuous: true
+      seven_phase_reset: true
+      forbid_bench_only_or_two_cold_starts: true
+      predicate: "N=3 cancel (incl. inflight MOVE/preload/MAC/drain/W6/last-use receipt) + 7-phase RESET + same-slot reuse + late echo rejected + new gen PASS"
+      counterexamples: [last_use_receipt_double_return_on_cancel, unclosed_terminal_credit, false_wake_on_cancelled_event]
+      cards: [V4-16, V4-25, V4-27]
+      status: NOT_STARTED
+    - id: cancel_reset_reuse_n4_bilateral
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: CANCEL_REUSE
+      same_dut_continuous: true
+      seven_phase_reset: true
+      forbid_bench_only_or_two_cold_starts: true
+      predicate: "N=4 bilateral ctx0/ctx1 cancel + Group fail-stop + 7-phase RESET + same ctx_slot/Frame re-admit + settled old-gen late echo rejected + new gen PASS"
+      counterexamples: [ctx0_or_ctx1_partial_write_after_cancel, forged_old_echo_accepted, separate_simulator_instance_restart]
+      cards: [V4-16, V4-25, V4-27]
+      status: NOT_STARTED
+
+additional_verification_rows:
+  r5_repair_rows:
+    - id: repair_p1_01_dynamic_order_and_select
+      finding: P1-01
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Same ELF reads uint16 selector via bne to run P->Q vs Q->P across authorized subranges using shared load/store PC; plus binding_select first out-of-domain value zero-transfer rejection"
+      counterexamples: [early_overwrite_before_last_reader, single_branch_uninitialized_value, oob_binding_select_partial_move, cross_frame_or_stack_access]
+      cards: [V4-04, V4-10, V4-17]
+      status: NOT_STARTED
+    - id: repair_p1_02_general_value_dag_and_widen
+      finding: P1-02
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Lazy coordinate DAG value proof + local/external A/B over VRF and PRELOAD + general vzext.vf2/vsll.vi widening + fanout/confluence/unclaimed-dead-chain rejection + U32 overflow/cache-bound tests"
+      counterexamples: [wrong_transpose_or_axis, cycle_or_dead_chain, skipped_narrow_rne, u32_byte_length_or_k_oom, uninitialized_scratch_marked_input]
+      cards: [V4-03, V4-05, V4-11, V4-17, V4-21]
+      status: NOT_STARTED
+    - id: repair_p1_03_independent_first_group
+      finding: P1-03
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Explicit chain first_group independent of slice_index: g = (first_group + slice_index) mod 2; verify 0->1->0 and inverted phase, C2 preload without AM, delayed last consume/VMERT"
+      counterexamples: [group_forced_to_slice_mod_2, premature_group_overwrite_before_vmert, repeated_slice_advances_cursor]
+      cards: [V4-12, V4-19, V4-22]
+      status: NOT_STARTED
+    - id: repair_p1_04_n1_dual_am_no_selector
+      finding: P1-04
+      target: cu_c2_n1
+      provider: cu_exec_v4_n1
+      policy_schema: cn_cu_setup_policy/v4
+      description: "New N=1 without SELECT CSR disambiguates dual-bank chains by disjoint (phase, step, slot-relative parent_pc) windows, proves M(C1) & D(C0) overlap under backpressure, keeps cs1_c2/v3 compatibility"
+      counterexamples: [overlapping_n1_parent_pc_windows_accepted, selector_csr_present_on_n1, return_routed_to_wrong_bank]
+      cards: [V4-05, V4-13, V4-22]
+      status: NOT_STARTED
+    - id: repair_p1_05_narrowed_end_scope
+      finding: P1-05
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: END_SCOPE
+      description: "Three-way delay control on END: delaying related store blocks END/reclaim; delaying disjoint next-block prefetch or peer Context move does NOT stall old chain END"
+      counterexamples: [fence_removed_mutant_passes, disjoint_prefetch_blocks_old_chain_end, peer_move_blocks_old_chain_end]
+      cards: [V4-14, V4-22]
+      status: NOT_STARTED
+    - id: repair_p2_01_last_use_w1_reclaim
+      finding: P2-01
+      target: cu_c2_n3
+      provider: cu_exec_v4_n3
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: LAST_USE
+      description: "Versioned keyed MATRIX_LAST_USE functional receipt returns exclusive matrix credits after final matrix phase/WAIT settles: N=3 peer B wakes from WAIT_CAPACITY during A's RVV tail while A has not retired; Ex5 mid-phase does NOT release; C022 pure-Python equivalence"
+      counterexamples: [ex5_stage1_triggers_last_use, duplicate_or_stale_last_use_over_returns, full_context_slots_admits_third_task, cancel_race_double_returns]
+      cards: [V4-15, V4-16, V4-26]
+      status: NOT_STARTED
+    - id: repair_w4_cross_path_ordering
+      finding: P1-01
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Real-request & bank-completion proof of sw->vle32.v, vse16.v->lhu, sh->vle16.v RAW/WAR/WAW visibility; delayed scalar/vector write/read controls; disjoint addresses proceed; started compound vector accesses drain"
+      counterexamples: [stale_read_on_delayed_scalar_or_vector_write, fixed_nop_workaround, cancelled_started_compound_store_drops_tail]
+      cards: [V4-10, V4-17, V4-21]
+      status: NOT_STARTED
+
+  generalization_rows:
+    - id: gen_matmul_rvv_left_and_right_vrf_preload
+      section: "5.4"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Matmul(RVV(X), B), local right operand B, dual local A/B, each verified over VRF and PRELOAD; rejects unwritten scratch posing as external input"
+      counterexamples: [unwritten_scratch_as_input, forged_move_for_local_preload, ordinary_vle_hijacked_by_preload]
+      cards: [V4-11, V4-17]
+      status: NOT_STARTED
+    - id: gen_chained_matmul_ab_c
+      section: "5.4"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "(A @ B) @ C direct matrix relay without identity post-op; intermediate not published to L2; bank reuse re-seeds"
+      counterexamples: [missing_reseed_on_reused_bank, intermediate_published_to_l2]
+      cards: [V4-11, V4-17]
+      status: NOT_STARTED
+    - id: gen_confluence_ab_plus_cd
+      section: "5.4"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "(A @ B) + (C @ D) multi-chain confluence preserving both ledgers' flags and fanout without double-counting MACs"
+      counterexamples: [dropped_flags_from_second_chain, double_counted_mac_on_fanout]
+      cards: [V4-03, V4-17]
+      status: NOT_STARTED
+    - id: gen_ex5_stage2_local_preload_control
+      section: "5.3"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      bookmark: "EX5/TK"
+      description: "Ex5 Stage 2 switched from VRF to PRELOAD (local TK producer + external W producer), bitwise-identical to VRF primary and independently tracing all 512 TK elements"
+      counterexamples: [local_tk_and_external_w_producer_confused, half_line_missing_marks_ready]
+      cards: [V4-11, V4-21]
+      status: NOT_STARTED
+    - id: gen_matmul_rvv_matmul_alt_layout
+      section: "5.4"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Alternate-layout and alternate-register-allocation Matmul -> RVV -> Matmul variant proving two-stage, fanout, and intermediate visibility are general and not specialized to Ex5 Frame offsets or registers"
+      counterexamples: [hardcoded_ex5_frame_offset_or_reg_fails, dropped_fanout_consumer, leaked_intermediate_to_l2]
+      cards: [V4-11, V4-17, V4-21]
+      status: NOT_STARTED
+    - id: gen_non_builtin_affine_and_ex3_ex4_controls
+      section: "5.2/7.2"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "AT-03 non-built-in affine fusion program, Ex3 serial non-preload control (zero adjacent slice L/M overlap), and Ex4 inplace/out-of-place plus pure-matmul controls"
+      counterexamples: [builtin_op_dispatch_fails_affine, serial_control_shows_preload_overlap, inplace_overwrite_before_last_C_read, relu_indistinguishable_from_pure_matmul]
+      cards: [V4-17, V4-19, V4-20, V4-25]
+      status: NOT_STARTED
+    - id: gen_non_square_two_axis_and_tail_12x11x5
+      section: "5.4"
+      target: cu_c2_n4
+      provider: cu_exec_v4_n4
+      policy_schema: cn_cu_setup_policy/v4
+      description: "Non-square transpose, concat(axis=0/1), unseen valid v4 compositions, and c048_tm12 12x11x5 (2+2+1) with exactly 660 effective MACs and inactive-lane sNaN isolation"
+      counterexamples: [inactive_lane_snan_sets_nv, wrong_concat_axis, padded_extra_k_step]
+      cards: [V4-03, V4-17]
+      status: NOT_STARTED
+
+  # Same-version v4 AT functional rows (all new CU rows run on v4; legacy rows stay in legacy_regression_rows)
+  same_version_at_rows:
+    - { id: at01_v4_single_ctx_multi_vme, at: AT-01, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "N=1/2 single Task 1 VME; N=3/4 single Task 2 VMEs with true MAC intersection; reject N=2 2-VME request", counterexamples: [n2_request_two_vme_rejected, subblock_counted_as_instance], cards: [V4-13, V4-23, V4-25], status: NOT_STARTED }
+    - { id: at02_v4_pool_contention_and_four_mac, at: AT-02, targets: [cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "N=2 1+1, N=3 2+1, N=4 2+2 dual-AM capacity, asymmetric chains, and N=4 FOUR_MAC under reverse submit and single-side backpressure", counterexamples: [reverse_submit_starvation, single_side_backpressure_corrupts_peer, fourth_instance_empty_mask], cards: [V4-22, V4-23, V4-24, V4-25], status: NOT_STARTED }
+    - { id: at02a_v4_quota_and_deadlock_controls, at: AT-02a, targets: [cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "Legal producer-submitted wait resumes without partial W1 reservation deadlock; reject over-quota, cross-owner cycle, hold-1-wait-2, wait-before-producer/END", counterexamples: [over_quota_grant, hold_one_wait_two, cross_owner_cycle, wait_before_producer_or_end, wait_for_future_release], cards: [V4-04, V4-15, V4-25], status: NOT_STARTED }
+    - { id: at02b_v4_per_vme_compute_drain_n1_to_n4, at: AT-02b, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "N=1..4 full-pool per-instance M(C1) & D(C0) with AM0->AM1->AM0 rotation and delayed-drain C2 preemption guard", counterexamples: [delayed_drain_c2_preempts_am0, cross_instance_md_substituted], cards: [V4-13, V4-14, V4-22, V4-25], status: NOT_STARTED }
+    - { id: at03_v4_custom_fusion_and_general_programs, at: AT-03, targets: [cu_c2_n1, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "Formal pure matmul, inplace/out-of-place ReLU, non-built-in affine, all §5.4 compositions, and dynamic 2-order ELF without intermediate C L2 write", counterexamples: [cross_chain_wrong_value, intermediate_C_external_write, oob_frame_or_binding, premature_publish], cards: [V4-17, V4-18, V4-20, V4-21, V4-25], status: NOT_STARTED }
+    - { id: at04_v4_entry_and_move_ownership, at: AT-04, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "UCE enters before first MOVE per target; stall release submits exactly once; reject missing trusted table, bad token/dir/gen/range with zero transfer", counterexamples: [missing_trusted_table_allows_entry, bad_token_dir_gen_or_dyn_range_moves_bytes, duplicate_move_submission], cards: [V4-06, V4-07, V4-17, V4-25], status: NOT_STARTED }
+    - { id: at05_v4_subregion_pipeline_and_visibility, at: AT-05, targets: [cu_c2_n1, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, bookmark: Y_VISIBLE, description: "Same-Task MFE next-half write overlaps compute and old-Y drain overlaps next compute; alias stalls on delayed store/read/ACK while disjoint advances", counterexamples: [alias_fails_to_wait, delayed_final_ack_publishes_early, disjoint_range_falsely_blocked], cards: [V4-10, V4-14, V4-22, V4-25], status: NOT_STARTED }
+    - { id: at05a_v4_two_level_double_buffer_and_triple_lmd, at: AT-05a, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "N=1..4 MFE fill of other half overlaps current L1 operand read delivery; full-pool per-instance 3-block L/M/D triple non-empty", counterexamples: [adjacent_edge_LM_MD_stitch, wrong_generation_or_row_id, delayed_input_or_consume_corrupts_group], cards: [V4-11, V4-12, V4-22, V4-25], status: NOT_STARTED }
+    - { id: at06_v4_original_rvv_functional_and_overlap, at: AT-06, targets: [cu_c2_n2, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, d_variant_scope: suspended_original_rvv_only, description: "Original RVV pure vector, tail masks, dual-side memory access, differing configs, and same-owner RVV/independent matrix real overlap (D-variant suspended)", counterexamples: [cross_context_fake_overlap, flag_crosstalk, serial_ex4_postop_used_as_at06_overlap], cards: [V4-08, V4-25, V4-26], status: NOT_STARTED }
+    - { id: at07_v4_cancel_reset_and_same_slot_reuse, at: AT-07, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "N=1..4 continuous same-DUT cancel, bilateral N=4 cancel, 7-phase RESET, same-slot reuse, late echo rejection, and terminal credit closure", counterexamples: [late_echo_pollutes_new_gen, missing_terminal_credit, false_wake_or_double_return, partial_write_after_cancel], cards: [V4-15, V4-16, V4-25], status: NOT_STARTED }
+    - { id: at08_v4_facts_only_profile_and_regression, at: AT-08, targets: [cs1_c2, cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cs1_c2, cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], policy_schema: cn_cu_setup_policy/v4, description: "Independent facts-only profile batch across A/B/N2/C/N4, 4-cell ablation, MFE/last-use controls, per-instance peak diagnosis, cold/warm x3, and segregated legacy regressions", counterexamples: [mixed_batch, forged_prereg, dropped_regression_row, altered_window, provider_swap], cards: [V4-25, V4-26, V4-27], status: NOT_STARTED }
+
+  legacy_regression_rows:
+    # Strictly segregated from v4 rows; never used to satisfy any v4 AT or example cell.
+    - { id: legacy_reg_cs1_matmul_dual, target: cs1_c2, family: legacy_cs1, cards: [V4-07, V4-25], status: NOT_STARTED }
+    - { id: legacy_reg_cs1_rvv_smoke, target: cs1_c2, family: legacy_cs1, cards: [V4-07, V4-25], status: NOT_STARTED }
+    - { id: legacy_reg_r5_v3_and_v1_v2_packages, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], family: legacy_r5_v3, cards: [V4-05, V4-06, V4-07, V4-25], status: NOT_STARTED }
+    - { id: legacy_reg_g1_and_g1_cu_seals, targets: [cs1_c2, cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], family: frozen_g1, cards: [V4-01, V4-02, V4-25, V4-27], status: NOT_STARTED }
+
+  facts_only_profile_experiments:
+    authority:
+      perf_verdict: facts_only
+      threshold_evaluated: false
+      thresholds: null
+      e3: NOT_EVALUATED
+      d_variant: suspended
+      forbid_theoretical_peak_as_measured: true
+      retain_all_regressions: true
+      never_sum_overlapping_waits: true
+      temperatures: [cold, warm]
+      repetitions_per_temperature: 3
+      aggregation: median_per_row_and_temperature_then_exact_rational_single_rounding_ratio
+    providers:
+      A: { target: cs1_c2, mover: automatic, rvv: original, role: legacy_baseline }
+      B: { target: cu_c2_n1, provider: cu_exec_v4_n1, policy: cn_cu_setup_policy/v4, rvv: original }
+      pool_control: { target: cu_c2_n2, provider: cu_exec_v4_n2, policy: cn_cu_setup_policy/v4, rvv: original }
+      C: { target: cu_c2_n3, provider: cu_exec_v4_n3, policy: cn_cu_setup_policy/v4, rvv: original }
+      N4: { target: cu_c2_n4, provider: cu_exec_v4_n4, policy: cn_cu_setup_policy/v4, rvv: original, note: "2x work scaling reported separately from matched-work speedup" }
+    workloads:
+      - { id: prof_dense_steady, shape: "16x16x256 x 16 blocks", useful_macs: 1048576, variants: [B, pool_control, C, N4], cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_short_tail, shape: "12x11x5 single and dual wave with gap", useful_macs_per_block: 660, variants: [A, B, C, N4], cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_fused_3block, shape: "16x16x32 x 3 blocks ReLU (A non-fused real C L2)", useful_macs: 24576, variants: [A, B, C, N4], cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_rvv_steady_original, shape: "4096 independent BF16 add/ctx (original RVV)", useful_elements_per_ctx: 4096, variants: [C, N4], cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_dual_contention, shape: "8192 MAC/side ctx0/ctx1/dual", useful_macs_per_side: 8192, variants: [A, B, pool_control, C, N4], cards: [V4-26], status: NOT_STARTED }
+    ablations_and_controls:
+      - { id: prof_ablation_n3_4cell, target: cu_c2_n3, cells: [serial, operand_double_only, am_double_only, both_double], cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_control_mfe_prefetch, targets: [cu_c2_n1, cu_c2_n3], description: "matched MFE early prefetch vs non-prefetched", cards: [V4-26], status: NOT_STARTED }
+      - { id: prof_control_w1_last_use, targets: [cu_c2_n3, cu_c2_n4], description: "matched whole-Task W1 hold vs MATRIX_LAST_USE reclaim", cards: [V4-26], status: NOT_STARTED }
+    peak_diagnosis:
+      - { id: prof_peak_per_instance_n1_to_n4, targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], explicit_recheck: [cu_c2_n3/vme2, cu_c2_n4/vme0..3], report_reached_and_gaps: true, cards: [V4-26], status: NOT_STARTED }
+
+requirement_traceability:
+  # ---- CU-01 .. CU-08 ----
+  - requirement_id: CU-01
+    source_doc: cu_requirements
+    rows: [repair_p1_01_dynamic_order_and_select, repair_w4_cross_path_ordering, gen_non_builtin_affine_and_ex3_ex4_controls, ex4_matmul_relu_ctx1, ex5_matmul_add_matmul_ctx0, ex5_matmul_add_matmul_dual, at03_v4_custom_fusion_and_general_programs]
+    counterexamples: [early_overwrite_before_last_reader, oob_binding_select_partial_move, cross_frame_or_stack_access, single_branch_uninitialized_value]
+    formal_targets: [V4-02_capacity_bounds, V4-10_cross_path_ordering]
+    cards: [V4-01, V4-04, V4-10, V4-17, V4-21, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-02
+    source_doc: cu_requirements
+    rows: [repair_p1_02_general_value_dag_and_widen, gen_matmul_rvv_left_and_right_vrf_preload, gen_chained_matmul_ab_c, gen_confluence_ab_plus_cd, gen_ex5_stage2_local_preload_control, gen_matmul_rvv_matmul_alt_layout, gen_non_builtin_affine_and_ex3_ex4_controls, gen_non_square_two_axis_and_tail_12x11x5, ex1_pow_ctx0, ex1_pow_ctx1, ex4_matmul_relu_ctx0, ex4_matmul_relu_ctx1, ex5_matmul_add_matmul_ctx0, ex5_matmul_add_matmul_ctx1, at03_v4_custom_fusion_and_general_programs]
+    counterexamples: [wrong_transpose_or_axis, cycle_or_dead_chain, skipped_narrow_rne, intermediate_C_written_to_L2, uninitialized_scratch_marked_input]
+    formal_targets: [V4-02_v4_schema_bounds, V4-11_unified_source_lock]
+    cards: [V4-01, V4-02, V4-03, V4-05, V4-11, V4-17, V4-18, V4-20, V4-21, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-03
+    source_doc: cu_requirements
+    rows: [four_mac_n4_2plus2, repair_p1_05_narrowed_end_scope, repair_p2_01_last_use_w1_reclaim, at01_v4_single_ctx_multi_vme, at02_v4_pool_contention_and_four_mac, at02a_v4_quota_and_deadlock_controls]
+    counterexamples: [n2_request_two_vme_rejected, hold_one_wait_two, cross_owner_cycle, wait_before_producer_or_end, ex5_stage1_triggers_last_use]
+    formal_targets: [V4-02_quota_conservation, V4-14_end_obligation_scope, V4-15_last_use_conservation]
+    cards: [V4-01, V4-02, V4-14, V4-15, V4-23, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-04
+    source_doc: cu_requirements
+    rows: [repair_p1_04_n1_dual_am_no_selector, triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, at02b_v4_per_vme_compute_drain_n1_to_n4]
+    counterexamples: [delayed_drain_c2_preempts_am0, overlapping_n1_parent_pc_windows_accepted, cross_instance_md_substituted]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-01, V4-05, V4-13, V4-22, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-05
+    source_doc: cu_requirements
+    rows: [at04_v4_entry_and_move_ownership, ex1_pow_ctx0, ex1_pow_ctx1, ex1_pow_slot_swap, ex2_matmul_ctx0, ex2_matmul_ctx1, ex2_matmul_slot_swap, ex3_matmul_kloop_slot_swap, ex4_matmul_relu_slot_swap, ex5_matmul_add_matmul_dual, ex5_matmul_add_matmul_slot_swap, legacy_reg_cs1_matmul_dual]
+    counterexamples: [missing_trusted_table_allows_entry, bad_token_dir_gen_or_dyn_range_moves_bytes, duplicate_move_submission]
+    formal_targets: [V4-06_v4_dual_slot_atomic, V4-07_v4_entry_gate]
+    cards: [V4-01, V4-06, V4-07, V4-16, V4-17, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-06
+    source_doc: cu_requirements
+    rows: [repair_p1_03_independent_first_group, repair_p1_05_narrowed_end_scope, gen_non_builtin_affine_and_ex3_ex4_controls, triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, ex3_matmul_kloop_ctx0, ex3_matmul_kloop_ctx1, ex3_matmul_kloop_dual, at05_v4_subregion_pipeline_and_visibility, at05a_v4_two_level_double_buffer_and_triple_lmd]
+    counterexamples: [adjacent_edges_LM_then_MD_stitched, group_forced_to_slice_mod_2, disjoint_prefetch_blocks_old_chain_end, delayed_final_ack_publishes_early]
+    formal_targets: [V4-11_unified_source_lock, V4-12_first_group_and_last_consumer, V4-14_end_obligation_scope]
+    cards: [V4-01, V4-11, V4-12, V4-14, V4-19, V4-22, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: CU-07
+    source_doc: cu_requirements
+    scope_note: "Original RVV functional and overlap observation only; hardware D-variant suspended per Plan §1 & §2"
+    rows: [at06_v4_original_rvv_functional_and_overlap, ex1_pow_dual, ex4_matmul_relu_dual, prof_rvv_steady_original]
+    counterexamples: [cross_context_fake_overlap, flag_crosstalk, serial_ex4_postop_used_as_at06_overlap]
+    formal_targets: [V4-08_probe_non_interference]
+    cards: [V4-01, V4-08, V4-25, V4-26]
+    status: NOT_STARTED
+  - requirement_id: CU-08
+    source_doc: cu_requirements
+    scope_note: "facts_only measurement with thresholds=null and E3=NOT_EVALUATED"
+    rows: [at08_v4_facts_only_profile_and_regression, prof_dense_steady, prof_short_tail, prof_fused_3block, prof_rvv_steady_original, prof_dual_contention, prof_ablation_n3_4cell, prof_control_mfe_prefetch, prof_control_w1_last_use, prof_peak_per_instance_n1_to_n4]
+    counterexamples: [mixed_batch, forged_prereg, dropped_regression_row, altered_window, provider_swap]
+    formal_targets: [V4-08_probe_non_interference]
+    cards: [V4-01, V4-08, V4-23, V4-24, V4-25, V4-26, V4-27, V4-28]
+    status: NOT_STARTED
+
+  # ---- AT-01 .. AT-08 (11 acceptance tests) ----
+  - requirement_id: AT-01
+    source_doc: cu_requirements
+    rows: [at01_v4_single_ctx_multi_vme, ex2_matmul_ctx0, ex2_matmul_ctx1, ex3_matmul_kloop_ctx0, ex3_matmul_kloop_ctx1]
+    counterexamples: [n2_request_two_vme_rejected, subblock_counted_as_instance]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-13, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-02
+    source_doc: cu_requirements
+    rows: [at02_v4_pool_contention_and_four_mac, four_mac_n4_2plus2, ex2_matmul_dual, ex3_matmul_kloop_dual, ex5_matmul_add_matmul_dual]
+    counterexamples: [full_grant_without_4_active_macs, fourth_instance_zero_mask_or_cancelled, reverse_submit_starvation]
+    formal_targets: [V4-24_scheduler_or_arbiter_delta]
+    cards: [V4-22, V4-23, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-02a
+    source_doc: cu_requirements
+    rows: [at02a_v4_quota_and_deadlock_controls, repair_p2_01_last_use_w1_reclaim]
+    counterexamples: [over_quota_grant, hold_one_wait_two, cross_owner_cycle, wait_before_producer_or_end]
+    formal_targets: [V4-15_last_use_conservation]
+    cards: [V4-04, V4-15, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-02b
+    source_doc: cu_requirements
+    rows: [at02b_v4_per_vme_compute_drain_n1_to_n4, repair_p1_04_n1_dual_am_no_selector, triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2]
+    counterexamples: [delayed_drain_c2_preempts_am0, cross_instance_md_substituted]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation, V4-14_end_obligation_scope]
+    cards: [V4-13, V4-14, V4-22, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-03
+    source_doc: cu_requirements
+    rows: [at03_v4_custom_fusion_and_general_programs, repair_p1_01_dynamic_order_and_select, repair_p1_02_general_value_dag_and_widen, gen_matmul_rvv_left_and_right_vrf_preload, gen_chained_matmul_ab_c, gen_confluence_ab_plus_cd, gen_matmul_rvv_matmul_alt_layout, gen_non_builtin_affine_and_ex3_ex4_controls, ex1_pow_ctx0, ex1_pow_ctx1, ex4_matmul_relu_ctx0, ex4_matmul_relu_ctx1, ex5_matmul_add_matmul_ctx0, ex5_matmul_add_matmul_ctx1]
+    counterexamples: [cross_chain_wrong_value, intermediate_C_external_write, oob_frame_or_binding, premature_publish]
+    formal_targets: [V4-11_unified_source_lock]
+    cards: [V4-17, V4-18, V4-19, V4-20, V4-21, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-04
+    source_doc: cu_requirements
+    rows: [at04_v4_entry_and_move_ownership, ex1_pow_ctx0, ex1_pow_ctx1, ex1_pow_slot_swap, ex2_matmul_ctx0, ex2_matmul_ctx1, ex2_matmul_slot_swap, ex3_matmul_kloop_slot_swap, ex4_matmul_relu_slot_swap, ex5_matmul_add_matmul_slot_swap]
+    counterexamples: [missing_trusted_table_allows_entry, bad_token_dir_gen_or_dyn_range_moves_bytes, duplicate_move_submission]
+    formal_targets: [V4-06_v4_dual_slot_atomic, V4-07_v4_entry_gate]
+    cards: [V4-06, V4-07, V4-17, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-05
+    source_doc: cu_requirements
+    rows: [at05_v4_subregion_pipeline_and_visibility, repair_w4_cross_path_ordering, repair_p1_05_narrowed_end_scope]
+    counterexamples: [alias_fails_to_wait, delayed_final_ack_publishes_early, disjoint_range_falsely_blocked]
+    formal_targets: [V4-10_cross_path_ordering, V4-14_end_obligation_scope]
+    cards: [V4-10, V4-14, V4-22, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-05a
+    source_doc: cu_requirements
+    rows: [at05a_v4_two_level_double_buffer_and_triple_lmd, triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, ex3_matmul_kloop_dual]
+    counterexamples: [adjacent_edge_LM_MD_stitch, wrong_generation_or_row_id, delayed_input_or_consume_corrupts_group]
+    formal_targets: [V4-11_unified_source_lock, V4-12_first_group_and_last_consumer]
+    cards: [V4-11, V4-12, V4-22, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-06
+    source_doc: cu_requirements
+    rows: [at06_v4_original_rvv_functional_and_overlap, ex1_pow_dual, prof_rvv_steady_original]
+    counterexamples: [cross_context_fake_overlap, flag_crosstalk, serial_ex4_postop_used_as_at06_overlap]
+    formal_targets: [V4-08_probe_non_interference]
+    cards: [V4-08, V4-25, V4-26]
+    status: NOT_STARTED
+  - requirement_id: AT-07
+    source_doc: cu_requirements
+    rows: [at07_v4_cancel_reset_and_same_slot_reuse, cancel_reset_reuse_n1, cancel_reset_reuse_n2, cancel_reset_reuse_n3, cancel_reset_reuse_n4_bilateral]
+    counterexamples: [bench_only_substitute, two_cold_starts_stitched, old_echo_contaminates_new_gen, missing_terminal_credit]
+    formal_targets: [V4-15_last_use_conservation, V4-16_cancel_late_gen_isolation]
+    cards: [V4-15, V4-16, V4-25]
+    status: NOT_STARTED
+  - requirement_id: AT-08
+    source_doc: cu_requirements
+    rows: [at08_v4_facts_only_profile_and_regression, prof_dense_steady, prof_short_tail, prof_fused_3block, prof_rvv_steady_original, prof_dual_contention, prof_ablation_n3_4cell, prof_control_mfe_prefetch, prof_control_w1_last_use, prof_peak_per_instance_n1_to_n4, legacy_reg_cs1_matmul_dual, legacy_reg_r5_v3_and_v1_v2_packages]
+    counterexamples: [mixed_batch, forged_prereg, dropped_regression_row, altered_window, provider_swap]
+    formal_targets: []
+    cards: [V4-25, V4-26, V4-27]
+    status: NOT_STARTED
+
+  # ---- MAT-01 .. MAT-24 (retained constraints from Tile Requirements v0.1 §9.2-9.4) ----
+  - requirement_id: MAT-01
+    source_doc: tile_requirements
+    rows: [ex2_matmul_ctx0, ex3_matmul_kloop_ctx0, ex5_matmul_add_matmul_ctx0]
+    counterexamples: [legacy_package_substitution, unknown_instruction_in_disasm]
+    formal_targets: []
+    cards: [V4-05, V4-18, V4-19, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-02
+    source_doc: tile_requirements
+    rows: [ex2_matmul_dual, ex3_matmul_kloop_dual, ex5_matmul_add_matmul_dual, four_mac_n4_2plus2]
+    counterexamples: [cross_task_am_contamination, swapped_ctx0_ctx1_ledgers]
+    formal_targets: [V4-07_v4_entry_gate]
+    cards: [V4-07, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-03
+    source_doc: tile_requirements
+    rows: [gen_chained_matmul_ab_c, ex5_matmul_add_matmul_dual, cancel_reset_reuse_n4_bilateral]
+    counterexamples: [missing_reseed_on_reused_bank, cross_task_am_contamination]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-04, V4-13, V4-16, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-04
+    source_doc: tile_requirements
+    rows: [repair_w4_cross_path_ordering, ex4_matmul_relu_dual, ex5_matmul_add_matmul_dual, at06_v4_original_rvv_functional_and_overlap]
+    counterexamples: [stale_read_on_delayed_scalar_or_vector_write, inplace_overwrite_before_last_C_read]
+    formal_targets: [V4-10_cross_path_ordering, V4-11_unified_source_lock]
+    cards: [V4-10, V4-11, V4-20, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-05
+    source_doc: tile_requirements
+    rows: [at02_v4_pool_contention_and_four_mac, ex2_matmul_dual, ex5_matmul_add_matmul_dual]
+    counterexamples: [same_phase_reopen_after_stage1_end, reverse_submit_starvation]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-14, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-06
+    source_doc: tile_requirements
+    rows: [ex2_matmul_ctx0, ex4_matmul_relu_ctx0, ex5_matmul_add_matmul_ctx0, at05_v4_subregion_pipeline_and_visibility]
+    counterexamples: [intermediate_C_written_to_L2, premature_output_ready]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-14, V4-18, V4-20, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-07
+    source_doc: tile_requirements
+    rows: [gen_non_square_two_axis_and_tail_12x11x5, prof_short_tail]
+    counterexamples: [inactive_lane_snan_sets_nv, padded_extra_k_step]
+    formal_targets: []
+    cards: [V4-03, V4-17, V4-26]
+    status: NOT_STARTED
+  - requirement_id: MAT-08
+    source_doc: tile_requirements
+    disposition: superseded_by_CU_04
+    rows: [triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, at02b_v4_per_vme_compute_drain_n1_to_n4]
+    counterexamples: [delayed_drain_c2_preempts_am0]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-13, V4-22]
+    status: NOT_STARTED
+  - requirement_id: MAT-09
+    source_doc: tile_requirements
+    rows: [ex1_pow_dual, ex2_matmul_dual, ex3_matmul_kloop_dual, ex4_matmul_relu_dual, ex5_matmul_add_matmul_dual, gen_non_square_two_axis_and_tail_12x11x5]
+    counterexamples: [elided_intermediate_narrow_rne, signed_zero_fmax_mismatch, bad_vme_or_rvv_flags]
+    formal_targets: []
+    cards: [V4-02, V4-17, V4-18, V4-19, V4-20, V4-21, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-10
+    source_doc: tile_requirements
+    rows: [gen_chained_matmul_ab_c, ex5_matmul_add_matmul_ctx0, ex5_matmul_add_matmul_ctx1, gen_non_square_two_axis_and_tail_12x11x5]
+    counterexamples: [missing_reseed_on_reused_bank, stage2_read_before_stage1_wait, wrong_mode_transition_accepted]
+    formal_targets: [V4-07_v4_entry_gate, V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-04, V4-05, V4-13, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-11
+    source_doc: tile_requirements
+    rows: [ex1_pow_dual, ex2_matmul_dual, ex4_matmul_relu_dual, ex5_matmul_add_matmul_dual, at06_v4_original_rvv_functional_and_overlap]
+    counterexamples: [cross_context_rvv_flag_leak, cross_context_relu_flag_contamination, flag_crosstalk]
+    formal_targets: [V4-07_v4_entry_gate]
+    cards: [V4-07, V4-18, V4-20, V4-21, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-12
+    source_doc: tile_requirements
+    rows: [at02_v4_pool_contention_and_four_mac, at02a_v4_quota_and_deadlock_controls, repair_p2_01_last_use_w1_reclaim]
+    counterexamples: [over_quota_grant, hold_one_wait_two, full_context_slots_admits_third_task]
+    formal_targets: [V4-15_last_use_conservation]
+    cards: [V4-15, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-13
+    source_doc: tile_requirements
+    rows: [at02a_v4_quota_and_deadlock_controls, repair_p1_01_dynamic_order_and_select, repair_p2_01_last_use_w1_reclaim]
+    counterexamples: [hold_one_wait_two, cross_owner_cycle, wait_before_producer_or_end]
+    formal_targets: [V4-15_last_use_conservation]
+    cards: [V4-04, V4-15, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-14
+    source_doc: tile_requirements
+    rows: [repair_p1_05_narrowed_end_scope, at02b_v4_per_vme_compute_drain_n1_to_n4]
+    counterexamples: [fence_removed_mutant_passes, disjoint_prefetch_blocks_old_chain_end, peer_move_blocks_old_chain_end]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-14, V4-22, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-15
+    source_doc: tile_requirements
+    rows: [repair_p1_05_narrowed_end_scope, at05_v4_subregion_pipeline_and_visibility, ex5_matmul_add_matmul_ctx0]
+    counterexamples: [delayed_final_ack_publishes_early, fence_removed_mutant_passes, stage2_read_before_stage1_wait]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-14, V4-21, V4-22, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-16
+    source_doc: tile_requirements
+    rows: [cancel_reset_reuse_n1, cancel_reset_reuse_n2, cancel_reset_reuse_n3, cancel_reset_reuse_n4_bilateral, at07_v4_cancel_reset_and_same_slot_reuse]
+    counterexamples: [timeout_treated_as_reset, old_echo_contaminates_new_gen, false_wake_on_cancelled_event]
+    formal_targets: [V4-16_cancel_late_gen_isolation]
+    cards: [V4-16, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-17
+    source_doc: tile_requirements
+    rows: [at08_v4_facts_only_profile_and_regression, four_mac_n4_2plus2, triple_lmd_n4_2plus2]
+    counterexamples: [truncated_edges_jsonl, probe_changes_functional_timing_or_output]
+    formal_targets: [V4-08_probe_non_interference]
+    cards: [V4-08, V4-25, V4-27]
+    status: NOT_STARTED
+  - requirement_id: MAT-18
+    source_doc: tile_requirements
+    rows: [triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, four_mac_n4_2plus2]
+    counterexamples: [only_two_of_three_instances_hit_triple, full_grant_without_4_active_macs]
+    formal_targets: [V4-02_capacity_bounds, V4-07_v4_entry_gate]
+    cards: [V4-02, V4-07, V4-22, V4-23, V4-24]
+    status: NOT_STARTED
+  - requirement_id: MAT-19
+    source_doc: tile_requirements
+    rows: [at01_v4_single_ctx_multi_vme, at02_v4_pool_contention_and_four_mac, four_mac_n4_2plus2]
+    counterexamples: [hardcoded_physical_instance_in_program, reverse_submit_starvation]
+    formal_targets: [V4-24_scheduler_or_arbiter_delta]
+    cards: [V4-02, V4-23, V4-24, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-20
+    source_doc: tile_requirements
+    rows: [ex2_matmul_ctx0, ex5_matmul_add_matmul_ctx0, ex5_matmul_add_matmul_ctx1, repair_p1_05_narrowed_end_scope]
+    counterexamples: [same_phase_reopen_after_stage1_end, missing_end_before_task_ret]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-04, V4-14, V4-21]
+    status: NOT_STARTED
+  - requirement_id: MAT-21
+    source_doc: tile_requirements
+    disposition: generalized_by_CU_03_atomic_phase_group_while_preserving_non_nesting
+    rows: [at01_v4_single_ctx_multi_vme, at02a_v4_quota_and_deadlock_controls, ex5_matmul_add_matmul_ctx0]
+    counterexamples: [hold_one_wait_two, same_phase_reopen_after_stage1_end]
+    formal_targets: [V4-15_last_use_conservation]
+    cards: [V4-15, V4-21, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-22
+    source_doc: tile_requirements
+    rows: [four_mac_n4_2plus2, triple_lmd_n4_2plus2, cancel_reset_reuse_n4_bilateral]
+    counterexamples: [cross_task_am_contamination, cross_context_tk_or_descriptor_aliasing, late_obligation_crosses_owner_or_gen]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation, V4-16_cancel_late_gen_isolation]
+    cards: [V4-13, V4-16, V4-22, V4-23, V4-25]
+    status: NOT_STARTED
+  - requirement_id: MAT-23
+    source_doc: tile_requirements
+    rows: [triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2, prof_peak_per_instance_n1_to_n4]
+    counterexamples: [wrong_target_capabilities_digest, heterogeneous_instance_geometry]
+    formal_targets: [V4-02_capacity_bounds]
+    cards: [V4-01, V4-02, V4-07, V4-26]
+    status: NOT_STARTED
+  - requirement_id: MAT-24
+    source_doc: tile_requirements
+    rows: [ex2_matmul_ctx0, ex3_matmul_kloop_ctx0, ex5_matmul_add_matmul_ctx0, gen_chained_matmul_ab_c]
+    counterexamples: [missing_reseed_on_reused_bank, wrong_slice_k_order, padded_extra_k_step]
+    formal_targets: [V4-12_first_group_and_last_consumer]
+    cards: [V4-04, V4-12, V4-18, V4-19, V4-21]
+    status: NOT_STARTED
+
+  # ---- R5 Review Findings P1-01 .. P1-05, P2-01 ----
+  - requirement_id: P1-01
+    source_doc: r5_requirements_review
+    rows: [repair_p1_01_dynamic_order_and_select, repair_w4_cross_path_ordering]
+    counterexamples: [early_overwrite_before_last_reader, single_branch_uninitialized_value, oob_binding_select_partial_move]
+    formal_targets: [V4-10_cross_path_ordering]
+    cards: [V4-04, V4-10, V4-17]
+    status: NOT_STARTED
+  - requirement_id: P1-02
+    source_doc: r5_requirements_review
+    rows: [repair_p1_02_general_value_dag_and_widen, gen_matmul_rvv_left_and_right_vrf_preload, gen_chained_matmul_ab_c, gen_confluence_ab_plus_cd, gen_ex5_stage2_local_preload_control, gen_matmul_rvv_matmul_alt_layout, gen_non_builtin_affine_and_ex3_ex4_controls, gen_non_square_two_axis_and_tail_12x11x5, ex5_matmul_add_matmul_ctx0]
+    counterexamples: [wrong_transpose_or_axis, cycle_or_dead_chain, skipped_narrow_rne, u32_byte_length_or_k_oom]
+    formal_targets: [V4-11_unified_source_lock]
+    cards: [V4-03, V4-05, V4-11, V4-17, V4-21]
+    status: NOT_STARTED
+  - requirement_id: P1-03
+    source_doc: r5_requirements_review
+    rows: [repair_p1_03_independent_first_group, triple_lmd_n1, triple_lmd_n2_1plus1, triple_lmd_n3_2plus1, triple_lmd_n4_2plus2]
+    counterexamples: [group_forced_to_slice_mod_2, adjacent_edges_LM_then_MD_stitched, premature_group_overwrite_before_vmert]
+    formal_targets: [V4-12_first_group_and_last_consumer]
+    cards: [V4-12, V4-19, V4-22]
+    status: NOT_STARTED
+  - requirement_id: P1-04
+    source_doc: r5_requirements_review
+    rows: [repair_p1_04_n1_dual_am_no_selector, triple_lmd_n1]
+    counterexamples: [overlapping_n1_parent_pc_windows_accepted, selector_csr_present_on_n1, return_routed_to_wrong_bank]
+    formal_targets: [V4-13_n1_unique_parent_and_am_isolation]
+    cards: [V4-05, V4-13, V4-22]
+    status: NOT_STARTED
+  - requirement_id: P1-05
+    source_doc: r5_requirements_review
+    rows: [repair_p1_05_narrowed_end_scope]
+    counterexamples: [fence_removed_mutant_passes, disjoint_prefetch_blocks_old_chain_end, peer_move_blocks_old_chain_end]
+    formal_targets: [V4-14_end_obligation_scope]
+    cards: [V4-14, V4-22]
+    status: NOT_STARTED
+  - requirement_id: P2-01
+    source_doc: r5_requirements_review
+    rows: [repair_p2_01_last_use_w1_reclaim, prof_control_w1_last_use]
+    counterexamples: [ex5_stage1_triggers_last_use, duplicate_or_stale_last_use_over_returns, full_context_slots_admits_third_task, cancel_race_double_returns]
+    formal_targets: [V4-15_last_use_conservation]
+    cards: [V4-15, V4-16, V4-26]
+    status: NOT_STARTED
+
+card_dependency_graph:
+  - { card: V4-01, depends_on: [], requires_leanhardware: false, status: VERIFIED, summary: "Requirement->row->counterexample traceability matrix and baseline pins" }
+  - { card: V4-02, depends_on: [V4-01], requires_leanhardware: true, status: NOT_STARTED, summary: "v4 policy/exec/source-lock/first_group/last-use contract, vectors, formal targets, dual-scope seal" }
+  - { card: V4-03, depends_on: [V4-02], requires_leanhardware: false, status: NOT_STARTED, summary: "cu_policy_contract.py & cu_values.py lazy coordinate DAG, overflow/cache bounds" }
+  - { card: V4-04, depends_on: [V4-03], requires_leanhardware: false, status: NOT_STARTED, summary: "cu_progress/selection/lifetime/instruction_coverage path replay, general widen, 2-order dynamic ELF" }
+  - { card: V4-05, depends_on: [V4-03, V4-04], requires_leanhardware: false, status: NOT_STARTED, summary: "cu_kernel_build & package/Loader dual-slot v7 build, N=1 disambiguation, first_group & last-use plan" }
+  - { card: V4-06, depends_on: [V4-02, V4-05], requires_leanhardware: true, status: NOT_STARTED, summary: "v4 C ABI query/projection/trusted commits and dual-slot atomic staging" }
+  - { card: V4-07, depends_on: [V4-06], requires_leanhardware: true, status: NOT_STARTED, summary: "CN_BUILD_CU_V4=1 N=1..4 RTL dev libraries, tables/entry integration, readback" }
+  - { card: V4-08, depends_on: [V4-02, V4-07], requires_leanhardware: true, status: NOT_STARTED, summary: "§6 P1 read-only taps for scalar/vector payload, bank, AM, PE, W1 & stall streams" }
+  - { card: V4-09, depends_on: [V4-05, V4-06, V4-07, V4-08], requires_leanhardware: false, status: NOT_STARTED, summary: "Versioned v4 formal scenarios, custom inputs, streaming regrader, multi-slot/multi-gen driver" }
+  - { card: V4-10, depends_on: [V4-04, V4-09], requires_leanhardware: true, status: NOT_STARTED, summary: "Cross-path RAW/WAR/WAW verification and W4 interlock fixes if needed" }
+  - { card: V4-11, depends_on: [V4-05, V4-10], requires_leanhardware: true, status: NOT_STARTED, summary: "Unified external/local source lock & consumer plan in cu_operand_ingress.sv + checkers" }
+  - { card: V4-12, depends_on: [V4-11], requires_leanhardware: true, status: NOT_STARTED, summary: "Independent first_group in cu_operand_store.sv, W4 routing, and cu_operand.py" }
+  - { card: V4-13, depends_on: [V4-05, V4-12], requires_leanhardware: true, status: NOT_STARTED, summary: "N=1 dual-bank without selector in cu_tile_issue.sv, cu_r5_parent_check.sv, cu_n1_check.py" }
+  - { card: V4-14, depends_on: [V4-10, V4-12, V4-13], requires_leanhardware: true, status: NOT_STARTED, summary: "Narrowed END dependency vs bank/phase/task drain with 3-way delay controls" }
+  - { card: V4-15, depends_on: [V4-02, V4-14], requires_leanhardware: true, status: NOT_STARTED, summary: "MATRIX_LAST_USE receipt + W1/W3/W6 conservation + C022 equivalence" }
+  - { card: V4-16, depends_on: [V4-15], requires_leanhardware: true, status: NOT_STARTED, summary: "Continuous same-DUT cancel, 7-phase RESET, same-slot reuse & late echo rejection" }
+  - { card: V4-17, depends_on: [V4-03, V4-04, V4-05, V4-06, V4-07, V4-08, V4-09, V4-10, V4-11, V4-12, V4-13, V4-14, V4-15, V4-16], requires_leanhardware: false, status: NOT_STARTED, summary: "§5.4 general model + dynamic 2-order + 7 original negatives + guard mutants on RTL" }
+  - { card: V4-18, depends_on: [V4-09, V4-17], requires_leanhardware: false, status: NOT_STARTED, summary: "Standard matrix pack/unpack adapter + Ex1 cu_n4_pow + Ex2 cu_n4_matmul" }
+  - { card: V4-19, depends_on: [V4-12, V4-18], requires_leanhardware: false, status: NOT_STARTED, summary: "Ex3 cu_n4_matmul_kloop 8-slice preload + serial control + slice L/M overlap" }
+  - { card: V4-20, depends_on: [V4-14, V4-18, V4-19], requires_leanhardware: false, status: NOT_STARTED, summary: "Ex4 cu_n4_matmul_relu inplace/out-of-place + pure-matmul control" }
+  - { card: V4-21, depends_on: [V4-10, V4-11, V4-15, V4-20], requires_leanhardware: false, status: NOT_STARTED, summary: "Ex5 cu_n4_matmul_add_matmul 2-phase 4-chain VRF + local-PRELOAD control, 512 TK traceable" }
+  - { card: V4-22, depends_on: [V4-12, V4-13, V4-14, V4-21], requires_leanhardware: false, status: NOT_STARTED, summary: "N=1..4 full-pool per-instance triple L/M/D positive & negative diagnostics" }
+  - { card: V4-23, depends_on: [V4-08, V4-19, V4-22], requires_leanhardware: false, status: NOT_STARTED, summary: "1+1/2+1/2+2 same-edge concurrent MAC / FOUR_MAC diagnostics" }
+  - { card: V4-24, depends_on: [V4-22, V4-23], requires_leanhardware: true, status: NOT_STARTED, summary: "Hard capability blocker gate: both per-instance triple L/M/D and FOUR_MAC must pass" }
+  - { card: V4-25, depends_on: [V4-16, V4-21, V4-24], requires_leanhardware: false, status: NOT_STARTED, summary: "Lock final tree/libs, rebuild 5 examples, formal 15 pairs + same-version AT/stress/reject" }
+  - { card: V4-26, depends_on: [V4-25], requires_leanhardware: false, status: NOT_STARTED, summary: "Independent facts-only profile registration, 5 workloads, per-N, cold/warm x3, ablations, peak" }
+  - { card: V4-27, depends_on: [V4-25, V4-26], requires_leanhardware: false, status: NOT_STARTED, summary: "§6 derived README/traces/disasm/bookmarks/SQL + offline readonly replay -> READY_FOR_USER_TRACE_REVIEW" }
+  - { card: V4-28, depends_on: [V4-27], requires_leanhardware: false, status: NOT_STARTED, summary: "User trace & counterexample review sign-off bound to exact receipt/archive digest" }
+
+signoff_boundaries:
+  serial_card_execution: true
+  forbid_aggregate_pass_padding: true
+  forbid_early_five_example_signoff: true
+  interface_seal_does_not_grant_execution: true
+  execution_does_not_grant_perf_threshold: true
+  v4_22_v4_23_sign_diagnostic_completeness_only: true
+  v4_24_is_hard_capability_gate: true
+  max_machine_and_reviewer_state: READY_FOR_USER_TRACE_REVIEW
+  final_signoff_requires_explicit_user_trace_review: true
+  final_signoff_card: V4-28
+  verdict_precedence:
+    - { verdict: input_error, exit_code: 3, priority: 1 }
+    - { verdict: FAIL, exit_code: 1, priority: 2 }
+    - { verdict: INCOMPLETE, exit_code: 2, priority: 3 }
+    - { verdict: PASS, exit_code: 0, priority: 4 }
+  non_goals:
+    - do_not_modify_tasks_md_or_its_six_suspended_cards
+    - do_not_resume_d_variant_rvv_hardware_expansion
+    - do_not_evaluate_or_approve_e3_performance_thresholds
+    - do_not_claim_silicon_ppa_or_frequency
+    - do_not_modify_upstream_submodules_or_LeanHardware
+    - do_not_modify_legacy_seals_v1_through_v5_or_protocol_freeze_v13
+    - no_multi_tile_g4_g5_or_gather_in_this_program
