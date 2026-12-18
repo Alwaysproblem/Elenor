@@ -117,12 +117,22 @@ legacy_versions_and_seals:
       observation_native_base: cn_cu_edges/v1
       role: new_cu_program_and_examples_family
       additive_package_rejection_codes:
+        binding_ir.py:
+          - CU_PROGRESS_MISMATCH
         cu_lifetime.py:
           - CU_ALIGNMENT
           - CU_DATA_PROVENANCE
           - CU_FRAME_RANGE
           - CU_UNINITIALIZED_READ
           - CU_VIEW_ACCESS
+        cu_operand.py:
+          - CU_POLICY_VERSION
+          - CU_RANGE
+        cu_operation.py:
+          - CU_EVENT_PRODUCER
+          - CU_N1_AMBIGUOUS_PARENT
+          - CU_OPERATION_INCOMPLETE
+          - CU_POLICY_VERSION
         cu_policy_contract.py:
           - CU_OPERAND_GROUP
           - CU_OPERAND_SOURCE

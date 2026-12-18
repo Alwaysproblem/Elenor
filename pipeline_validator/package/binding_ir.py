@@ -1165,10 +1165,12 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
       R5_SCHEMA,
       SCHEMA,
       TARGETS,
+      V4_SCHEMA,
       validate_r5_policy,
       validate_setup_policy,
+      validate_v4_policy,
     )
-    from .cu_progress import check_operation_policy
+    from .cu_progress import V4_VERSION, check_operation_policy
 
     name = tf["target_name"]
     if not isinstance(name, str) or name not in TARGETS:
@@ -1179,7 +1181,20 @@ def _resources(package: dict[str, Any], spec: dict[str, Any]) -> None:
       raise PackageError("CU_POLICY_IDENTITY", "$.binding_manifest")
     # Structural check against the named profile; Loader independently checks the supplied device target.
     target = yaml.safe_load((H / f"configs/{name}.yaml").read_bytes())
-    if p.get("schema") == R5_SCHEMA:
+    if p.get("schema") == V4_SCHEMA:
+      validate_v4_policy(
+        p,
+        target=target,
+        text_bytes=package["image"]["text_bytes"],
+        expected_sha256=hashlib.sha256(canonical(p)).hexdigest(),
+      )
+      if package["binding_manifest"]["kernels"][0]["cu_progress"]["version"] != V4_VERSION:
+        raise PackageError(
+          "CU_PROGRESS_MISMATCH",
+          "$.binding_manifest.kernels[0].cu_progress.version",
+          f"v4 policy requires {V4_VERSION}",
+        )
+    elif p.get("schema") == R5_SCHEMA:
       validate_r5_policy(
         p,
         target=target,

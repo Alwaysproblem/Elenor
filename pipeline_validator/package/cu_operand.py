@@ -8,7 +8,7 @@ consumer is already in the issued prefix. Hardware enforces the actual handoff.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .binding_ir import PackageError
 
@@ -25,8 +25,8 @@ _HALF_BYTES = _ROWS * _ROW_BYTES
 
 
 def operand_stream(policy: dict) -> bool:
-  """R5 names its sources. Only R3 gives direct MOVE edges operand semantics."""
-  if policy.get("schema") == "cn_cu_setup_policy/v3":
+  """R5 and V4 name their sources. Only R3 gives direct MOVE edges operand semantics."""
+  if policy.get("schema") in ("cn_cu_setup_policy/v3", "cn_cu_setup_policy/v4"):
     return any(row["source"] == "preload" for row in policy["chains"])
   if policy.get("schema") != "cn_cu_setup_policy/v2":
     return False
@@ -40,7 +40,7 @@ def operand_stream(policy: dict) -> bool:
 
 def operand_moves(policy: dict) -> tuple[tuple[int, int], ...]:
   """Resolve a checked R3 stream's chain ordinal to (vs2, vs1) MOVE action indices."""
-  if policy.get("schema") == "cn_cu_setup_policy/v3":
+  if policy.get("schema") in ("cn_cu_setup_policy/v3", "cn_cu_setup_policy/v4"):
     raise PackageError("CU_OPERAND_PROFILE", "chains", "explicit sources do not imply private MOVE pairs")
   actions = policy["actions"]
   phases = {a["event"] for a in actions if a["kind"] == "phase"}
@@ -412,3 +412,117 @@ class SliceProof:
       # A subsequent load may now stall for this step's own VMERT. The proof
       # does not grant physical reuse at issue, nor require WAIT on the AM.
       del self._groups[key]
+
+
+def v4_operand_group(first_group: int, slice_index: int) -> int:
+  """Compute v4 rotating operand group g = (first_group + slice_index) mod 2 in O(1)."""
+  if type(first_group) is not int or first_group not in (0, 1):
+    raise PackageError("CU_OPERAND_GROUP", "first_group", "first_group must be integer 0 or 1")
+  if type(slice_index) is not int or slice_index < 0:
+    raise PackageError("CU_RANGE", "slice_index", "slice_index must be a nonnegative integer")
+  return (first_group + slice_index) & 1
+
+
+def v4_operand_plan(policy: dict[str, Any]) -> dict[str, Any]:
+  """Recompute V4 VRF/PRELOAD, first_group rotation and source_locks plan strictly in O(1) per chain."""
+  from .cu_policy_contract import V4_SCHEMA, project_v4_source_locks
+
+  if not isinstance(policy, dict) or policy.get("schema") != V4_SCHEMA:
+    raise PackageError("CU_POLICY_VERSION", "$.schema", "v4_operand_plan requires cn_cu_setup_policy/v4")
+  actions = policy.get("actions")
+  chains = policy.get("chains")
+  chain_inputs = policy.get("chain_inputs")
+  views = policy.get("views")
+  if not all(isinstance(x, list) for x in (actions, chains, chain_inputs, views)):
+    raise PackageError("CU_OPERAND_PROFILE", "$", "v4 policy tables must be lists")
+  assert isinstance(actions, list) and isinstance(chains, list)
+  assert isinstance(chain_inputs, list) and isinstance(views, list)
+  chain_actions = [a for a in actions if isinstance(a, dict) and a.get("kind") == "chain"]
+  if len(chain_actions) != len(chains) or len(chain_inputs) != len(chains):
+    raise PackageError("CU_OPERAND_PROFILE", "chains", "chains, chain_inputs and chain actions must be 1:1")
+
+  # Validate preload numeric bounds in O(1) before calling project_v4_source_locks.
+  for c_idx, ch in enumerate(chains):
+    if not isinstance(ch, dict) or ch.get("source") not in ("vrf", "preload"):
+      raise PackageError("CU_OPERAND_SOURCE", f"chains[{c_idx}].source", "expected 'vrf' or 'preload'")
+    ci = chain_inputs[c_idx]
+    if (
+      not isinstance(ci, dict)
+      or ci.get("a_src") not in ("external", "local")
+      or ci.get("b_src") not in ("external", "local")
+    ):
+      raise PackageError("CU_OPERAND_SOURCE", f"chain_inputs[{c_idx}]", "invalid producer kind")
+    for dim_key in ("m", "n", "k"):
+      v_dim = ch.get(dim_key)
+      if type(v_dim) is not int or v_dim < 1:
+        raise PackageError("CU_RANGE", f"chains[{c_idx}].{dim_key}", "positive integer required")
+    if ch["source"] == "preload":
+      k_val = ch["k"]
+      sk = ch.get("slice_k")
+      if type(sk) is not int or not 1 <= sk <= min(k_val, 32):
+        raise PackageError("CU_RANGE", f"chains[{c_idx}].slice_k", "slice_k must be in [1, min(k, 32)]")
+      fg = ch.get("first_group")
+      if type(fg) is not int or fg not in (0, 1):
+        raise PackageError("CU_OPERAND_GROUP", f"chains[{c_idx}].first_group", "first_group must be 0 or 1")
+      for side in ("a", "b"):
+        for fld in (f"{side}_view", f"{side}_offset", f"{side}_stride", f"{side}_ref"):
+          if type(ch.get(fld)) is not int or ch[fld] < 0:
+            raise PackageError("CU_RANGE", f"chains[{c_idx}].{fld}", "nonnegative integer required")
+        if ch[f"{side}_view"] >= len(views):
+          raise PackageError("CU_RANGE", f"chains[{c_idx}].{side}_view", "view index out of range")
+        lb = ch.get(f"load_{side}_begin")
+        le = ch.get(f"load_{side}_end")
+        if type(lb) is not int or type(le) is not int or lb < 0 or le <= lb:
+          raise PackageError("CU_OPERAND_LOAD", f"chains[{c_idx}].load_{side}_begin", "invalid load window")
+
+  source_locks = project_v4_source_locks(policy)
+  key_to_lid: dict[tuple[int, int, int, int, int, int], int] = {}
+  chain_plans: list[dict[str, Any]] = []
+  for c_idx, (ch, act, ci) in enumerate(zip(chains, chain_actions, chain_inputs, strict=True)):
+    row: dict[str, Any] = {
+      "chain": c_idx,
+      "phase": int(ch["phase"]),
+      "logical_slot": int(act["logical_slot"]),
+      "bank": int(act["bank"]),
+      "source": ch["source"],
+      "a_src": ci["a_src"],
+      "b_src": ci["b_src"],
+    }
+    if ch["source"] == "preload":
+      k_val = int(ch["k"])
+      sk = int(ch["slice_k"])
+      fg = int(ch["first_group"])
+      slice_count = (k_val + sk - 1) // sk
+      lids: dict[str, int] = {}
+      for side, dim, src_key in (("a", int(ch["m"]), "a_src"), ("b", int(ch["n"]), "b_src")):
+        kind = 0 if ci[src_key] == "external" else 1
+        ref = int(ch[f"{side}_ref"])
+        v_idx = int(ch[f"{side}_view"])
+        f_off = int(views[v_idx]["offset"]) + int(ch[f"{side}_offset"])
+        span_len = (k_val - 1) * int(ch[f"{side}_stride"]) + 2 * dim
+        vid = int(ci[side])
+        key = (kind, ref, v_idx, f_off, span_len, vid)
+        if key not in key_to_lid:
+          key_to_lid[key] = len(key_to_lid)
+        lids[side] = key_to_lid[key]
+      row.update(
+        {
+          "slice_k": sk,
+          "slice_count": slice_count,
+          "first_group": fg,
+          "last_group": v4_operand_group(fg, slice_count - 1),
+          "group_period": (fg, fg ^ 1),
+          "a_ref": int(ch["a_ref"]),
+          "b_ref": int(ch["b_ref"]),
+          "a_lock_id": lids["a"],
+          "b_lock_id": lids["b"],
+          "load_a_window": [int(ch["load_a_begin"]), int(ch["load_a_end"])],
+          "load_b_window": [int(ch["load_b_begin"]), int(ch["load_b_end"])],
+        }
+      )
+    chain_plans.append(row)
+  return {
+    "has_preload": any(r["source"] == "preload" for r in chain_plans),
+    "chains": chain_plans,
+    "source_locks": source_locks,
+  }

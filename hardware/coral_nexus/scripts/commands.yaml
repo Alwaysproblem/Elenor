@@ -71,6 +71,7 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_v4_contract.py
           - pipeline_validator/tests/test_cu_v4_values_and_policy.py
           - pipeline_validator/tests/test_cu_v4_progress.py
+          - pipeline_validator/tests/test_cu_v4_package_build.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -106,6 +107,7 @@ commands:
           - pipeline_validator/tests/test_cu_operation_policy.py
           - pipeline_validator/tests/test_cu_v4_values_and_policy.py
           - pipeline_validator/tests/test_cu_v4_progress.py
+          - pipeline_validator/tests/test_cu_v4_package_build.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py

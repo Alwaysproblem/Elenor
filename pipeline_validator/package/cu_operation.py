@@ -14,21 +14,121 @@ from typing import Any, Literal
 
 from ..cosim.tile_port import ContextKey, TaskKey
 from .binding_ir import PackageError, mode_tables, parse_strict
-from .cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA, R5_TARGETS, _policy_target, operation_targets
+from .cu_policy_contract import (
+  OPERATION_SCHEMA,
+  R5_SCHEMA,
+  R5_TARGETS,
+  V4_SCHEMA,
+  V4_TARGETS,
+  _policy_target,
+  operation_targets,
+  require_v4_interface,
+)
 from .vme_policy import MAX_TILES
 
 _PREDECESSORS = {"seed": ("open",), "mac": ("seed", "mac"), "drain": ("mac", "drain")}
 
 
 @cache
-def _capabilities(digest: str, *, r5: bool = False) -> dict[str, Any]:
-  names = tuple(sorted(R5_TARGETS)) if r5 else operation_targets()
+def _capabilities(digest: str, *, r5: bool = False, v4: bool = False) -> dict[str, Any]:
+  if v4:
+    names = tuple(sorted(V4_TARGETS))
+  elif r5:
+    names = tuple(sorted(R5_TARGETS))
+  else:
+    names = operation_targets()
   for name in names:
     target = _policy_target(name)
     if digest == target["capabilities_sha256"]:
       caps: dict[str, Any] = target["capabilities"]
       return caps
   raise PackageError("CU_OPERATION_TARGET", "target_sha256")
+
+
+def last_use_plan(policy: dict[str, Any]) -> dict[str, Any]:
+  """Deterministically recompute a v4 policy's MATRIX_LAST_USE cutpoint plan."""
+  if not isinstance(policy, dict) or policy.get("schema") != V4_SCHEMA:
+    raise PackageError("CU_POLICY_VERSION", "$.schema", "last_use_plan requires cn_cu_setup_policy/v4")
+  actions = policy.get("actions")
+  chains = policy.get("chains")
+  task_pairs = policy.get("task_pairs")
+  lu = policy.get("last_use")
+  if (
+    not isinstance(actions, list)
+    or not isinstance(chains, list)
+    or type(task_pairs) is not int
+    or task_pairs < 0
+    or not isinstance(lu, dict)
+  ):
+    raise PackageError("CU_OPERATION_MODE", "$.last_use", "invalid v4 last_use policy structure")
+  phase_actions = [a for a in actions if isinstance(a, dict) and a.get("kind") == "phase"]
+  chain_actions = [a for a in actions if isinstance(a, dict) and a.get("kind") == "chain"]
+  if len(chain_actions) != len(chains):
+    raise PackageError("CU_OPERATION_INCOMPLETE", "$.chains", "chains must match chain actions 1:1")
+  mode = lu.get("mode")
+  if task_pairs == 0:
+    if lu != {"mode": "none"}:
+      raise PackageError("CU_OPERATION_MODE", "$.last_use", "task_pairs == 0 requires {mode: none}")
+    return {
+      "mode": "none",
+      "enable": 0,
+      "final_phase": 0,
+      "wait_events": (),
+      "wait_mask": 0,
+      "phase_chains": (),
+    }
+  if mode == "whole_task":
+    if lu != {"mode": "whole_task"}:
+      raise PackageError("CU_OPERATION_MODE", "$.last_use", "whole_task forbids extra fields")
+    return {
+      "mode": "whole_task",
+      "enable": 0,
+      "final_phase": 0,
+      "wait_events": (),
+      "wait_mask": 0,
+      "phase_chains": (),
+    }
+  if mode == "final_matrix_wait":
+    if set(lu) != {"mode", "final_phase", "wait_events"}:
+      raise PackageError("CU_OPERATION_MODE", "$.last_use", "invalid final_matrix_wait fields")
+    final_phase = lu["final_phase"]
+    if not phase_actions or type(final_phase) is not int or final_phase != len(phase_actions) - 1:
+      raise PackageError(
+        "CU_PHASE_ORDER", "$.last_use.final_phase", "final_phase must equal count(phase) - 1"
+      )
+    phase_chains = tuple(
+      c for c, ch in enumerate(chains) if isinstance(ch, dict) and ch.get("phase") == final_phase
+    )
+    if not phase_chains:
+      raise PackageError("CU_OPERATION_INCOMPLETE", "$.last_use.final_phase", "final_phase has no chains")
+    expected_events = tuple(sorted(int(chain_actions[c]["event"]) for c in phase_chains))
+    wait_events = lu["wait_events"]
+    if (
+      not isinstance(wait_events, list)
+      or not wait_events
+      or any(type(e) is not int for e in wait_events)
+    ):
+      raise PackageError(
+        "CU_OPERATION_INCOMPLETE", "$.last_use.wait_events", "wait_events must be a nonempty int list"
+      )
+    if tuple(wait_events) != expected_events:
+      raise PackageError(
+        "CU_EVENT_PRODUCER",
+        "$.last_use.wait_events",
+        f"wait_events {wait_events} must equal sorted final-phase chain events {list(expected_events)}",
+      )
+    wait_mask = 0
+    for ev in expected_events:
+      wait_mask |= 1 << ev
+    return {
+      "mode": "final_matrix_wait",
+      "enable": 1,
+      "final_phase": final_phase,
+      "wait_events": expected_events,
+      "wait_mask": wait_mask,
+      "phase_chains": phase_chains,
+    }
+  raise PackageError("CU_OPERATION_MODE", "$.last_use.mode", f"unsupported last_use mode {mode!r}")
 
 
 @cache
@@ -120,10 +220,17 @@ class OperationSelector:
   def __init__(self, checked_policy: bytes, grant: PhaseGrant, *, phase: int | None = None) -> None:
     policy = parse_strict(checked_policy.decode())
     schema = policy.get("schema")
-    if schema not in (OPERATION_SCHEMA, R5_SCHEMA):
+    if schema not in (OPERATION_SCHEMA, R5_SCHEMA, V4_SCHEMA):
       raise PackageError("CU_OPERATION_VERSION", "schema")
     self._r5 = schema == R5_SCHEMA
-    caps = _capabilities(policy["target_sha256"], r5=self._r5)
+    self._v4 = schema == V4_SCHEMA
+    self._r5_or_v4 = self._r5 or self._v4
+    self._last_use_plan: dict[str, Any] | None = None
+    if self._v4:
+      # Uncached R6 seal verification on every v4 OperationSelector instantiation.
+      require_v4_interface()
+      self._last_use_plan = last_use_plan(policy)
+    caps = _capabilities(policy["target_sha256"], r5=self._r5, v4=self._v4)
     routes = grant.instances
     phase_actions = [a for a in policy["actions"] if a["kind"] == "phase"]
     if (
@@ -135,7 +242,7 @@ class OperationSelector:
       or not any(a["instances"] == len(routes) for a in phase_actions)
     ):
       raise PackageError("CU_OPERATION_GRANT", "phase")
-    if self._r5 or phase is not None:
+    if self._r5_or_v4 or phase is not None:
       if (
         type(phase) is not int
         or not 0 <= phase < len(phase_actions)
@@ -145,12 +252,33 @@ class OperationSelector:
     self._grant = grant
     self._operations = policy["operations"]
     self._actions = [a for a in policy["actions"] if a["kind"] == "chain"]
-    self._chain_specs = policy["chains"] if self._r5 else ()
+    self._chain_specs = policy["chains"] if self._r5_or_v4 else ()
     self._phase = phase
-    self._uses_selector = not (self._r5 and caps["physical_instance_count"] == 1)
+    self._uses_selector = not (self._r5_or_v4 and caps["physical_instance_count"] == 1)
+    if self._v4 and not self._uses_selector:
+      by_phase_step: dict[tuple[int, str], list[tuple[int, int]]] = {}
+      for op_row in self._operations:
+        c_idx = op_row["chain"]
+        key = (int(self._chain_specs[c_idx]["phase"]), str(op_row["step"]))
+        lo, hi = int(op_row["pc_begin"]), int(op_row["pc_end"])
+        for prev_lo, prev_hi in by_phase_step.setdefault(key, []):
+          if lo < prev_hi and prev_lo < hi:
+            raise PackageError(
+              "CU_N1_AMBIGUOUS_PARENT",
+              "operations",
+              f"overlapping N=1 parent windows [{lo},{hi}) and [{prev_lo},{prev_hi}) for {key}",
+            )
+        by_phase_step[key].append((lo, hi))
     self._rows = caps["drain_buffer_per_instance"]["rows"]
-    self._phys_tn = int(caps["block_geometry"]["logical_output_mn"][1]) if self._r5 else self._rows
+    self._phys_tn = int(caps["block_geometry"]["logical_output_mn"][1]) if self._r5_or_v4 else self._rows
     self._chains: dict[int, _Chain] = {}
+    self._normal_completed: set[int] = set()
+    self._is_final_last_use_phase = bool(
+      self._v4
+      and self._last_use_plan is not None
+      and self._last_use_plan["enable"]
+      and self._phase == self._last_use_plan["final_phase"]
+    )
     self._pending: _Selection | None = None
     self._last_seq = -1
     self._cancelled = False
@@ -159,6 +287,46 @@ class OperationSelector:
   @property
   def accepted_count(self) -> int:
     return self._accepted
+
+  @property
+  def last_use_plan(self) -> dict[str, Any] | None:
+    return None if self._last_use_plan is None else dict(self._last_use_plan)
+
+  @property
+  def is_final_last_use_phase(self) -> bool:
+    return self._is_final_last_use_phase
+
+  @property
+  def last_use_ready(self) -> bool:
+    if not self._is_final_last_use_phase or self._cancelled or self._pending is not None:
+      return False
+    assert self._last_use_plan is not None
+    expected = set(self._last_use_plan["phase_chains"])
+    return self._normal_completed == expected and all(c.last == "complete" for c in self._chains.values())
+
+  def resolve_n1_row(self, *, step: str, pc: int) -> int:
+    """Resolve the unique N=1 operation row matching (phase, step, pc) without SELECT."""
+    if self._uses_selector:
+      raise PackageError(
+        "CU_SELECT_MISSING", "parent", "resolve_n1_row is only valid when SELECT is absent"
+      )
+    _u64(pc, "parent_pc")
+    if pc % 4:
+      raise PackageError("CU_SELECT_PC", "parent_pc")
+    hits = [
+      idx
+      for idx, op_row in enumerate(self._operations)
+      if self._chain_specs[op_row["chain"]]["phase"] == self._phase
+      and op_row["step"] == step
+      and op_row["pc_begin"] <= pc < op_row["pc_end"]
+    ]
+    if not hits:
+      raise PackageError("CU_SELECT_PC", "parent_pc", f"no N=1 operation covers {step} at {pc:#x}")
+    if len(hits) > 1:
+      raise PackageError(
+        "CU_N1_AMBIGUOUS_PARENT", "parent_pc", f"multiple N=1 rows cover {step} at {pc:#x}"
+      )
+    return hits[0]
 
   def other_instruction(self) -> None:
     """Check before dispatching a non-parent, including WAIT or a configuration write."""
@@ -181,8 +349,12 @@ class OperationSelector:
       or binding.instance != self._grant.instances[slot]
     ):
       raise PackageError("CU_OPERATION_BINDING", "route")
-    if self._r5 and self._chain_specs[binding.chain]["phase"] != self._phase:
+    if self._r5_or_v4 and self._chain_specs[binding.chain]["phase"] != self._phase:
       raise PackageError("CU_PHASE_ORDER", "phase")
+    if self._v4 and self._is_final_last_use_phase and binding.chain in self._normal_completed:
+      raise PackageError(
+        "CU_PHASE_ORDER", "chain", "cannot reopen completed chain in final_matrix_wait phase"
+      )
     old = self._chains.get(binding.chain)
     if old and (old.last != "complete" or binding.incarnation <= old.binding.incarnation):
       raise PackageError("CU_OPERATION_REUSE", "incarnation")
@@ -236,7 +408,10 @@ class OperationSelector:
       if self._cancelled:
         raise PackageError("CU_OPERATION_CANCELLED", "phase")
       if direct_row is None:
-        raise PackageError("CU_SELECT_MISSING", "parent")
+        if self._v4:
+          direct_row = self.resolve_n1_row(step=parent.step, pc=parent.pc)
+        else:
+          raise PackageError("CU_SELECT_MISSING", "parent")
       _u64(direct_row, "operation_index")
       if direct_row >= len(self._operations):
         raise PackageError("CU_SELECT_ROW", "operation_index")
@@ -272,18 +447,21 @@ class OperationSelector:
     # Zvt/zvt_pe_block.sv:266-267,391 replaces those two bits on both read and write.
     if parent.mt >= MAX_TILES or parent.mt & 0b11 or (chain.mt is not None and parent.mt != chain.mt):
       raise PackageError("CU_OPERATION_MT", "mt")
-    rows = self._chain_specs[parent.binding.chain]["m"] if self._r5 else self._rows
+    rows = self._chain_specs[parent.binding.chain]["m"] if self._r5_or_v4 else self._rows
     row = parent.drain_row
     if parent.step == "drain":
       if type(row) is not int or not 0 <= row < rows or chain.drained & (1 << row):
         raise PackageError("CU_OPERATION_DRAIN", "drain_row")
     elif row is not None:
       raise PackageError("CU_OPERATION_DRAIN", "drain_row")
-    if self._r5:
+    if self._r5_or_v4:
       spec = self._chain_specs[parent.binding.chain]
       mode_row = _mode_row(spec["family"], parent.mode)
       want_widen = 2 if parent.step == "mac" else 1
-      if int(mode_row["tm"]) != spec["m"] or int(mode_row["mtwiden"]) != want_widen:
+      tm_bad = (
+        not 1 <= spec["m"] <= int(mode_row["tm"]) if self._v4 else int(mode_row["tm"]) != spec["m"]
+      )
+      if tm_bad or int(mode_row["mtwiden"]) != want_widen:
         raise PackageError("CU_OPERATION_MODE", "mode")
       expected_tn = spec["n"] if parent.step == "mac" else self._phys_tn
       if parent.tn is None:
@@ -305,7 +483,7 @@ class OperationSelector:
       return None
     chain.last = parent.step
     chain.mt = parent.mt
-    if self._r5 and parent.step == "mac":
+    if self._r5_or_v4 and parent.step == "mac":
       spec = self._chain_specs[parent.binding.chain]
       chain.k_settled += int(_mode_row(spec["family"], parent.mode)["tk"])
     if row is not None:
@@ -318,11 +496,11 @@ class OperationSelector:
   def end(self, binding: ChainBinding) -> None:
     self.other_instruction()
     chain = self._live(binding)
-    rows = self._chain_specs[binding.chain]["m"] if self._r5 else self._rows
+    rows = self._chain_specs[binding.chain]["m"] if self._r5_or_v4 else self._rows
     if (
       chain.last != "drain"
       or chain.drained != (1 << rows) - 1
-      or (self._r5 and chain.k_settled != self._chain_specs[binding.chain]["k"])
+      or (self._r5_or_v4 and chain.k_settled != self._chain_specs[binding.chain]["k"])
     ):
       raise PackageError("CU_CHAIN_ORDER", "end")
     chain.last = "end"
@@ -332,6 +510,8 @@ class OperationSelector:
     chain = self._live(binding)
     if not self._cancelled and chain.last != "end":
       raise PackageError("CU_CHAIN_ORDER", "complete")
+    if not self._cancelled:
+      self._normal_completed.add(binding.chain)
     chain.last = "complete"
 
   def redirect(self, grant: PhaseGrant) -> None:

@@ -464,6 +464,100 @@ def _section_is_exec_backed(
   )
 
 
+def elf_exec_symbols(image_bytes: bytes) -> tuple[dict[str, int], int]:
+  """Return ({name: rel_pc}, text_bytes) for exec-backed symbols in a text-only CU ELF.
+
+  Unlike ``_elf_symbols``, this rejects malformed ELFs with ``IMAGE_NOT_ELF`` (never leaking
+  ``NATIVE_ENTRY_MISMATCH``), ignores RISC-V ``$`` mapping symbols, and fails closed if any
+  ``__cn_*`` marker symbol is duplicated or defined outside an executable ``PT_LOAD`` section.
+  """
+  elf = _elf_layout(image_bytes, text_only=True)
+  text_base = int(elf["text_base"] or 0)
+  text_bytes = int(elf["text_bytes"] or 0)
+  text_offset = int(elf["text_offset"] or 0)
+
+  def fail(why: str) -> PackageError:
+    return PackageError("IMAGE_NOT_ELF", "$.image", why)
+
+  shoff = struct.unpack_from("<I", image_bytes, 32)[0]
+  shentsize, shnum = struct.unpack_from("<HH", image_bytes, 46)
+  if shentsize < 40 or shoff + shnum * shentsize > len(image_bytes):
+    raise fail("section header table is outside the file")
+  sections: list[dict[str, int]] = []
+  for index in range(shnum):
+    base = shoff + index * shentsize
+    name, kind, flags, addr, offset, size, link, _info, _align, entsize = struct.unpack_from(
+      "<IIIIIIIIII", image_bytes, base
+    )
+    sections.append(
+      {
+        "name": name,
+        "type": kind,
+        "flags": flags,
+        "addr": addr,
+        "offset": offset,
+        "size": size,
+        "link": link,
+        "entsize": entsize,
+      }
+    )
+  symtabs = [s for s in sections if s["type"] == _SHT_SYMTAB]
+  if len(symtabs) != 1:
+    raise fail("shipped CU ELF must carry exactly one SHT_SYMTAB")
+  table = symtabs[0]
+  if table["link"] >= len(sections):
+    raise fail("symtab strtab link is out of range")
+  strtab = sections[table["link"]]
+  if strtab["offset"] + strtab["size"] > len(image_bytes):
+    raise fail("strtab is outside the file")
+  strings = image_bytes[strtab["offset"] : strtab["offset"] + strtab["size"]]
+  entsize = table["entsize"] or 16
+  if entsize < 16 or table["offset"] + table["size"] > len(image_bytes):
+    raise fail("symtab is outside the file")
+
+  exec_syms: dict[str, int] = {}
+  seen_markers: set[str] = set()
+  for offset in range(table["offset"], table["offset"] + table["size"], entsize):
+    st_name, st_value, _st_size, _info, _other, st_shndx = struct.unpack_from(
+      "<IIIBBH", image_bytes, offset
+    )
+    if st_name == 0:
+      continue
+    if st_name >= len(strings):
+      raise fail("symbol name offset is outside strtab")
+    end = strings.find(b"\x00", st_name)
+    if end < 0:
+      raise fail("unterminated symbol name")
+    try:
+      sym_name = strings[st_name:end].decode("ascii", "strict")
+    except UnicodeDecodeError as exc:
+      raise fail("non-ASCII symbol name") from exc
+    if sym_name.startswith("$"):
+      continue
+    is_marker = sym_name.startswith("__cn_")
+    section = sections[st_shndx] if 0 < st_shndx < len(sections) else None
+    valid = (
+      section is not None
+      and _section_is_exec_backed(section, text_base, text_bytes, text_offset)
+      and section["addr"] <= st_value <= section["addr"] + section["size"]
+    )
+    if is_marker:
+      if sym_name in seen_markers:
+        raise fail(f"duplicate CU marker symbol {sym_name!r}")
+      seen_markers.add(sym_name)
+      if not valid:
+        raise fail(f"CU marker symbol {sym_name!r} is not defined in an executable PT_LOAD section")
+    elif not valid:
+      continue
+    rel = st_value - text_base
+    if not 0 <= rel <= text_bytes:
+      if is_marker:
+        raise fail(f"CU marker symbol {sym_name!r} resolves outside text [0, {text_bytes}]")
+      continue
+    exec_syms[sym_name] = rel
+  return exec_syms, text_bytes
+
+
 def verify_native_entry(package: dict[str, Any], image_bytes: bytes) -> None:
   """The sealed ``native_entry.asm_ranges`` must be exactly what the shipped ELF's OWN
   ``__cn_asm_begin_<n>``/``__cn_asm_end_<n>`` symbols say, relative to this image's text base.

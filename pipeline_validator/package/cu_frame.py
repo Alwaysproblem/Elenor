@@ -23,15 +23,22 @@ from .binding_ir import (
   parse_strict,
   slot_program_id_map,
 )
+from .cu_lifetime import V4FrameLifetime
+from .cu_operand import v4_operand_group, v4_operand_plan
+from .cu_operation import last_use_plan
 from .cu_policy_contract import (
   QUAD_TARGET,
   R5_SCHEMA,
   TARGETS,
+  V4_SCHEMA,
+  V4_TARGETS,
   policy_capacity,
+  project_v4_source_locks,
   quad_profile,
   require_r5_interface,
+  require_v4_interface,
 )
-from .cu_progress import R5_SELECTION_VERSION, R5_VERSION, audit_cu_progress, report_digest
+from .cu_progress import R5_SELECTION_VERSION, R5_VERSION, V4_VERSION, audit_cu_progress, report_digest
 from .cu_selection import selection_node
 
 
@@ -213,6 +220,36 @@ def frame_epochs(env: dict, views: list[dict]) -> list[dict]:
   return sorted(epochs, key=lambda v: (v["pc_begin"], v["offset"]))
 
 
+def check_v4_frame_views(env: dict, views: list[dict]) -> V4FrameLifetime:
+  """Verify v4 views cover compiled regions with zero unallocated padding gaps and legal reuse."""
+  reserved = env["reserved_bytes"]
+  regions = sorted(env["regions"], key=lambda r: int(r["offset"]))
+  for idx, view in enumerate(views):
+    off = view.get("offset")
+    blen = view.get("byte_length")
+    if type(off) is not int or type(blen) is not int or off < 0 or blen < 1 or off > reserved - blen:
+      raise PackageError("CU_VIEW_RANGE", f"$.setup_policy.views[{idx}]", "view outside reserved Frame")
+    end = off + blen
+    cursor = off
+    for region in regions:
+      r_lo = int(region["offset"])
+      r_hi = r_lo + int(region["size_bytes"])
+      if r_hi <= cursor:
+        continue
+      if r_lo > cursor:
+        break
+      cursor = min(r_hi, end)
+      if cursor == end:
+        break
+    if cursor != end:
+      raise PackageError(
+        "CU_VIEW_RANGE",
+        f"$.setup_policy.views[{idx}]",
+        f"view [{off},{end}) touches unallocated Frame padding at {cursor}",
+      )
+  return V4FrameLifetime(env, views, reserved)
+
+
 def derive_cu_frame(role: ExecTileRoleBinding) -> dict:
   layout = role.tile_program.layout
   if layout is None:
@@ -271,6 +308,8 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
     raise PackageError("CU_FRAME_ENVELOPE_MISMATCH", "$.frame_envelope", "not the compiled Frame")
   if p.get("schema") == R5_SCHEMA:
     frame_epochs(env, p["views"])
+  elif p.get("schema") == V4_SCHEMA:
+    check_v4_frame_views(env, p["views"])
   scratch = [
     {"name": r["name"], "bytes": r["size_bytes"]} for r in env["regions"] if r["kind"] == "scratch"
   ]
@@ -292,7 +331,7 @@ def check_cu_launch(entry: dict, task: Any) -> ExecTileRoleBinding:
     expected.append({"name": name, "access": access, "byte_length": size})
   if canonical(expected) != canonical(p.get("bindings")):
     raise PackageError("CU_MOVE_UNBOUND", "$.setup_policy.bindings")
-  if p.get("schema") == R5_SCHEMA:
+  if p.get("schema") in (R5_SCHEMA, V4_SCHEMA):
     if entry["kernel_version"] >= 1 << 64:
       raise PackageError("CU_PROGRAM_IDENTITY", "$.kernel_version", "does not fit the version carrier")
     for output in p["outputs"]:
@@ -364,7 +403,24 @@ def bind_progress(
   report: dict, *, policy: dict, link: dict, control: dict, kernel_version: int, frame: dict
 ) -> dict:
   """Bind a linked proof to the actual slot, not a relocatable digest of identical text."""
-  if policy.get("schema") != R5_SCHEMA:
+  schema = policy.get("schema")
+  if schema == V4_SCHEMA:
+    seal_sha = require_v4_interface()
+    if (
+      report.get("version") != V4_VERSION
+      or report.get("interface_seal_sha256") != seal_sha
+      or report.get("policy_sha256") != report_digest(policy)
+    ):
+      raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "not a v4 policy replay")
+    return {
+      **report,
+      "interface_seal_sha256": seal_sha,
+      "linked_slot": link,
+      "program_version": kernel_version,
+      "frame_sha256": report_digest(frame),
+      "control_plane": control,
+    }
+  if schema != R5_SCHEMA:
     return report
   selected = selection_node(policy) is not None
   if (
@@ -381,6 +437,71 @@ def bind_progress(
     "frame_sha256": report_digest(frame),
     "control_plane": control,
   }
+
+
+def _check_v4_plan_against_report(policy: dict, report: dict) -> None:
+  """Cross-check recomputed V4 operand/source-lock/last_use plans across all v7 paths."""
+  op_plan = v4_operand_plan(policy)
+  lu_plan = last_use_plan(policy)
+  locks = project_v4_source_locks(policy)
+  if report.get("source_locks") != locks or op_plan["source_locks"] != locks:
+    raise PackageError(
+      "CU_PROGRESS_MISMATCH", "$.cu_progress", "source_locks plan disagrees with v7 report"
+    )
+  paths = report.get("paths")
+  if not isinstance(paths, list) or not paths:
+    raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "v7 report missing paths")
+  lu_proof = report.get("last_use_proof")
+  if (
+    not isinstance(lu_proof, dict)
+    or lu_proof.get("mode") != lu_plan["mode"]
+    or lu_proof.get("post_cutpoint_phase_reachable") is not False
+  ):
+    raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "last_use_proof disagrees with plan")
+  if lu_plan["enable"]:
+    cuts = lu_proof.get("cutpoint_seq_by_path")
+    if (
+      lu_proof.get("final_phase") != lu_plan["final_phase"]
+      or lu_proof.get("wait_events") != list(lu_plan["wait_events"])
+      or not isinstance(cuts, list)
+      or len(cuts) != len(paths)
+      or any(type(c) is not int or c <= 0 for c in cuts)
+    ):
+      raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "final_matrix_wait proof incomplete")
+  chain_map = {row["chain"]: row for row in op_plan["chains"]}
+  for path_rep in paths:
+    if not isinstance(path_rep, dict):
+      raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "malformed v7 path report")
+    if op_plan["has_preload"]:
+      slices = path_rep.get("operand_slices")
+      if not isinstance(slices, list) or not slices:
+        raise PackageError(
+          "CU_PROGRESS_MISMATCH", "$.cu_progress", "preload v7 path missing operand_slices"
+        )
+      for sl in slices:
+        c_plan = chain_map.get(sl.get("chain"))
+        if c_plan is None or c_plan["source"] != "preload":
+          raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "slice references non-preload chain")
+        idx = sl.get("slice_index")
+        want_grp = v4_operand_group(c_plan["first_group"], idx)
+        k_total = int(policy["chains"][c_plan["chain"]]["k"])
+        sk = int(c_plan["slice_k"])
+        if (
+          sl.get("logical_slot") != c_plan["logical_slot"]
+          or sl.get("bank") != c_plan["bank"]
+          or sl.get("operand_group") != want_grp
+          or sl.get("k_begin") != idx * sk
+          or sl.get("k_end") != min((idx + 1) * sk, k_total)
+        ):
+          raise PackageError(
+            "CU_PROGRESS_MISMATCH", "$.cu_progress", "operand slice disagrees with first_group/slice plan"
+          )
+    elif "operand_slices" in path_rep:
+      raise PackageError(
+        "CU_PROGRESS_MISMATCH", "$.cu_progress", "unexpected operand_slices on VRF-only path"
+      )
+  if not op_plan["has_preload"] and "operand_slices" in report:
+    raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress", "unexpected top-level operand_slices")
 
 
 def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: dict | None) -> None:
@@ -420,7 +541,12 @@ def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: di
     or layout["data_bytes"] != 0
   ):
     raise PackageError("CU_SLOT_LAYOUT", "$.linked_slot")
-  if p.get("schema") == R5_SCHEMA:
+  if p.get("schema") == V4_SCHEMA:
+    if target.get("name") not in V4_TARGETS:
+      raise PackageError("CU_TARGET", "$.target_fingerprint.target_name", "v4 requires cu_c2_n1..4")
+    check_v4_frame_views(entry["frame_envelope"], p["views"])
+    _check_r5_measurements(entry, freeze, mem, fp["context_count"])
+  elif p.get("schema") == R5_SCHEMA:
     _check_r5_measurements(entry, freeze, mem, fp["context_count"])
   if entry["frame_envelope"]["reserved_bytes"] * fp["context_count"] > mem["user_spm_per_bank"]:
     raise PackageError("CU_FRAME_RESOURCE", "$.frame_envelope", "does not fit the target per-bank bound")
@@ -431,6 +557,8 @@ def certify(package: dict, target: dict, payload: bytes | memoryview, freeze: di
     frame_envelope=entry["frame_envelope"],
     target=target,
   )
+  if p.get("schema") == V4_SCHEMA:
+    _check_v4_plan_against_report(p, report)
   report = bind_progress(
     report,
     policy=p,
