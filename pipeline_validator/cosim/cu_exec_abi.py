@@ -36,24 +36,32 @@ from .cu_abi import (
   CN_CU_ABI_VERSION,
   CONTRACT_JSON,
   PROTOCOL_YAML,
+  V4_ABI_VERSION,
+  V4_TABLE_MAX_BYTES,
   CnCuError,
   CnCuTrustedCommitC,
   CuSetupEnvelope,
   CuSetupIdentity,
   CuTransport,
   R5Commit,
+  V4Commit,
   _R5Pin,
   _R5Upload,
+  _V4Pin,
+  _V4Upload,
   canonical_bytes,
   expected_library_identity,
   expected_provider_caps,
+  expected_v4_session_pins,
   provider_caps_from_struct,
   r5_target_pins,
   sha256_hex,
+  v4_target_pins,
 )
 
 EXEC_ABI_VERSION = 1
 EXEC_R5_ABI_VERSION = 3
+EXEC_V4_ABI_VERSION = V4_ABI_VERSION
 EXEC_BAZEL_TARGET = "//sim/cabi:libcn_cosim_cu_exec_n1.so"
 
 REPO = Path(__file__).resolve().parents[2]
@@ -146,10 +154,14 @@ def _version(instances: int) -> int:
 
 
 def _select_version(instances: int, table_version: int | None = None) -> int:
-  """Explicit projection version selection; never infer v3 from target config."""
+  """Explicit projection version selection; never infer v3 or v4 from target config."""
   if table_version is None:
     return _version(instances)
-  if type(table_version) is not int or table_version not in (_version(instances), EXEC_R5_ABI_VERSION):
+  if type(table_version) is not int or table_version not in (
+    _version(instances),
+    EXEC_R5_ABI_VERSION,
+    EXEC_V4_ABI_VERSION,
+  ):
     raise CuExecError("EXEC_TABLE_VERSION", f"table_version {table_version!r} invalid for N={instances}")
   return table_version
 
@@ -160,7 +172,7 @@ def _check_receipt_pin(receipt_sha256: str | None) -> str:
     or len(receipt_sha256) != 64
     or any(c not in "0123456789abcdef" for c in receipt_sha256)
   ):
-    raise CuExecError("EXEC_RECEIPT_PIN", "v3 requires a 64-char hex receipt_sha256")
+    raise CuExecError("EXEC_RECEIPT_PIN", "v3/v4 requires a 64-char hex receipt_sha256")
   return receipt_sha256
 
 
@@ -176,6 +188,21 @@ def _r5_digests(cfg: dict[str, Any]) -> dict[str, bytes]:
     target_digest, contract_digest, predecessor_digest = r5_target_pins(cfg)
   except (CnCuError, PackageError, OSError, KeyError, TypeError, ValueError) as exc:
     raise CuExecError("EXEC_R5_CONTRACT", str(exc)) from exc
+  return {"contract": contract_digest, "target": target_digest, "t002": predecessor_digest}
+
+
+def _v4_digests(cfg: dict[str, Any]) -> dict[str, bytes]:
+  from ..package.binding_ir import PackageError
+  from ..package.cu_policy_contract import require_v4_interface
+
+  try:
+    require_v4_interface()
+  except (PackageError, OSError, ValueError) as exc:
+    raise CuExecError("EXEC_V4_SEAL", str(exc)) from exc
+  try:
+    target_digest, contract_digest, predecessor_digest = v4_target_pins(cfg)
+  except (CnCuError, PackageError, OSError, KeyError, TypeError, ValueError) as exc:
+    raise CuExecError("EXEC_V4_CONTRACT", str(exc)) from exc
   return {"contract": contract_digest, "target": target_digest, "t002": predecessor_digest}
 
 
@@ -235,6 +262,8 @@ def expected_exec_digests(
     raise CuExecError("EXEC_TARGET", "expected the complete independently generated configuration")
   if version == EXEC_R5_ABI_VERSION:
     return _r5_digests(cfg)
+  if version == EXEC_V4_ABI_VERSION:
+    return _v4_digests(cfg)
   if instances != 1:
     return _multi_digests(cfg, path)
   candidate = json.loads(CANDIDATE_JSON.read_bytes())
@@ -310,9 +339,15 @@ def verify_exec_receipt(
   from ..package.binding_ir import PackageError, parse_strict
 
   r5 = version == EXEC_R5_ABI_VERSION
-  if r5:
+  v4 = version == EXEC_V4_ABI_VERSION
+  if r5 or v4:
     receipt_sha256 = _check_receipt_pin(receipt_sha256)
-  provider = f"cu_exec_r5_n{instances}" if r5 else f"cu_exec_n{instances}"
+  if v4:
+    provider = f"cu_exec_v4_n{instances}"
+  elif r5:
+    provider = f"cu_exec_r5_n{instances}"
+  else:
+    provider = f"cu_exec_n{instances}"
   expected_bazel = f"//sim/cabi:libcn_cosim_{provider}.so"
   expect = expected_exec_digests(target=target, table_version=version)
   if not lib.is_file():
@@ -339,7 +374,10 @@ def verify_exec_receipt(
     or meta.get("context_count") != 2
     or meta.get("constraints_sha256") != expect["target"].hex()
     or modes != {provider, f"{provider}_readback"}
-    or (r5 and any(meta.get(key) is not False for key in ("vme_native", "cu_transport", "cu_exec_n1")))
+    or (
+      (r5 or v4)
+      and any(meta.get(key) is not False for key in ("vme_native", "cu_transport", "cu_exec_n1"))
+    )
     or "mutation" in meta
   ):
     raise CuExecError("RECEIPT_TARGET", str(meta.get("bazel_target")))
@@ -354,8 +392,8 @@ def verify_exec_receipt(
   manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
   if manifest_sha != meta.get("materialize_manifest_sha256"):
     raise CuExecError("MANIFEST_DIGEST", "materialize manifest != receipt binding")
-  if r5 or instances != 1:
-    # Legacy N1 predates the same-source receipt. All v3 targets require it.
+  if r5 or v4 or instances != 1:
+    # Legacy N1 predates the same-source receipt. All v3/v4 targets require it.
     from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
 
     try:
@@ -374,6 +412,13 @@ def verify_exec_receipt(
     _check_r5_provider(meta)
     if readback.get("interface_seal_sha256") != R5_SEAL_SHA256:
       raise CuExecError("READBACK_SEAL", "receipt differs from the approved R5 interface")
+  if v4:
+    _check_r5_provider(meta)
+    expected_pins = expected_v4_session_pins()
+    if readback.get("interface_seal_sha256") != expected_pins["interface_seal_sha256"]:
+      raise CuExecError("READBACK_SEAL", "receipt differs from the approved R6 V4 interface")
+    if readback.get("session_pins") != expected_pins:
+      raise CuExecError("READBACK_SESSION_PINS", "receipt session_pins != canonical R6 V4 pins")
   caps = readback.get("caps")
   if not isinstance(caps, dict):
     raise CuExecError("READBACK_MISSING", "receipt lacks provider capabilities")
@@ -406,9 +451,9 @@ class CuExecSession:
     self._instances = _instances(target)
     self._version = _select_version(self._instances, table_version)
     self._s = abi
-    if self._version == EXEC_R5_ABI_VERSION:
+    if self._version in (EXEC_R5_ABI_VERSION, EXEC_V4_ABI_VERSION):
       verify_exec_receipt(
-        abi.path, target=target, table_version=EXEC_R5_ABI_VERSION, receipt_sha256=receipt_sha256
+        abi.path, target=target, table_version=self._version, receipt_sha256=receipt_sha256
       )
     elif receipt_sha256 is not None:
       verify_exec_receipt(
@@ -423,6 +468,10 @@ class CuExecSession:
         self._bind_fn = lib.bp_cu_exec_bind_v3
         self._attach_fn = lib.bp_cu_exec_attach_v3
         self._read_fn = lib.bp_cu_r5_read
+      elif self._version == EXEC_V4_ABI_VERSION:
+        self._bind_fn = lib.bp_cu_exec_bind_v4
+        self._attach_fn = lib.bp_cu_exec_attach_v4
+        self._read_fn = lib.bp_cu_v4_read
       else:
         self._bind_fn = lib.bp_cu_exec_bind_v1
         self._attach_fn = lib.bp_cu_exec_attach_v1
@@ -430,7 +479,9 @@ class CuExecSession:
       raise CuExecError("EXEC_EXTENSION_UNAVAILABLE", str(exc)) from exc
     self._caps_fn.restype = ctypes.c_int
     self._caps_fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(CnCuExecCapsV1), ctypes.c_uint32]
-    if self._version == EXEC_R5_ABI_VERSION:
+    if self._version in (EXEC_R5_ABI_VERSION, EXEC_V4_ABI_VERSION):
+      pin_t: Any = _V4Pin if self._version == EXEC_V4_ABI_VERSION else _R5Pin
+      upload_t: Any = _V4Upload if self._version == EXEC_V4_ABI_VERSION else _R5Upload
       self._bind_fn.restype = ctypes.c_int
       self._bind_fn.argtypes = [
         ctypes.c_uint32,
@@ -440,7 +491,7 @@ class CuExecSession:
         ctypes.c_uint32,
         ctypes.POINTER(CnCuTrustedCommitC),
         ctypes.c_uint32,
-        ctypes.POINTER(_R5Pin),
+        ctypes.POINTER(pin_t),
         ctypes.c_uint32,
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_void_p),
@@ -449,7 +500,7 @@ class CuExecSession:
       self._attach_fn.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
-        ctypes.POINTER(_R5Upload),
+        ctypes.POINTER(upload_t),
         ctypes.c_uint32,
         ctypes.c_uint32,
       ]
@@ -538,7 +589,7 @@ class CuExecSession:
       raise CuExecError("EXEC_T002_DIGEST", "library != sealed T002 predecessor")
     if (caps.tile_count, caps.context_count, caps.physical_instance_count) != (1, 2, self._instances):
       raise CuExecError("EXEC_SHAPE", f"cu_hw readback is not 1/2/{self._instances}")
-    if self._version == EXEC_R5_ABI_VERSION:
+    if self._version in (EXEC_R5_ABI_VERSION, EXEC_V4_ABI_VERSION):
       self._provider_caps_sha256 = self._negotiate_r5_provider_caps()
     self.caps = caps
     return caps
@@ -556,6 +607,8 @@ class CuExecSession:
       task_limit = 1 if self._instances <= 2 else 2
       if not 0 <= pairs <= task_limit:
         raise CuExecError("EXEC_TASK_QUOTA", f"invalid Task charge for N={self._instances}")
+      if getattr(projection, "v4_commit", None) is not None:
+        raise CuExecError("EXEC_R5_COMMIT", "v3 projection must not carry V4Commit")
       commit = getattr(projection, "r5_commit", None)
       if type(commit) is not R5Commit:
         raise CuExecError("EXEC_R5_COMMIT", "v3 projection requires a validated R5Commit")
@@ -566,6 +619,23 @@ class CuExecSession:
         or commit.expected_table_sha256 != projection.table_sha256
       ):
         raise CuExecError("EXEC_R5_COMMIT", "v3 projection disagrees with its R5Commit")
+    elif self._version == EXEC_V4_ABI_VERSION:
+      task_limit = 1 if self._instances <= 2 else 2
+      if not 0 <= pairs <= task_limit:
+        raise CuExecError("EXEC_TASK_QUOTA", f"invalid Task charge for N={self._instances}")
+      if getattr(projection, "r5_commit", None) is not None:
+        raise CuExecError("EXEC_V4_COMMIT", "v4 projection must not carry R5Commit")
+      v4_commit = getattr(projection, "v4_commit", None)
+      if type(v4_commit) is not V4Commit:
+        raise CuExecError("EXEC_V4_COMMIT", "v4 projection requires a validated V4Commit")
+      if (
+        v4_commit.identity != projection.identity
+        or v4_commit.target_caps_sha256 != projection.target_sha256
+        or v4_commit.table != projection.table_bytes
+        or v4_commit.expected_table_sha256 != projection.table_sha256
+        or len(v4_commit.table) > V4_TABLE_MAX_BYTES
+      ):
+        raise CuExecError("EXEC_V4_COMMIT", "v4 projection disagrees with its V4Commit")
     elif self._instances != 1 and not 1 <= pairs <= min(2, self._instances - 1):
       raise CuExecError("EXEC_TASK_QUOTA", f"invalid Task charge for N={self._instances}")
 
@@ -588,6 +658,29 @@ class CuExecSession:
       commit = p.r5_commit
       assert isinstance(commit, R5Commit)
       commits.append(commit)
+    return commits
+
+  def _check_v4_order(self, projections: Sequence[Any]) -> list[V4Commit]:
+    if len(projections) != 2:
+      raise CuExecError("EXEC_SLOT_COUNT", "v4 requires exactly 2 projections in A then B order")
+    commits: list[V4Commit] = []
+    for i, p in enumerate(projections):
+      self._check_projection(p)
+      identity = p.identity
+      expected_slot = 4096 * i
+      if (
+        identity.program_id != i + 1
+        or identity.slot_address != expected_slot
+        or identity.text_base != expected_slot
+      ):
+        raise CuExecError(
+          "EXEC_SLOT_ORDER", f"slot {i} requires program_id={i + 1} at slot_address={expected_slot}"
+        )
+      commit = p.v4_commit
+      assert isinstance(commit, V4Commit)
+      commits.append(commit)
+    if commits[0].identity.program_epoch != commits[1].identity.program_epoch:
+      raise CuExecError("EXEC_EPOCH_MISMATCH", "v4 slot A and slot B must share program_epoch")
     return commits
 
   def bind(self, projections: Sequence[Any], *, cfg: CnBeginCfg) -> None:
@@ -636,6 +729,49 @@ class CuExecSession:
       self._s._sim = sim
       self._r5_tables = tuple(c.table for c in commits)
       return
+    if self._version == EXEC_V4_ABI_VERSION:
+      caps = self.negotiate() if self.caps is None or self._provider_caps_sha256 is None else self.caps
+      v4_commits = self._check_v4_order(projections)
+      setups = (CnProgramSetup * 2)()
+      v4_pins = (_V4Pin * 2)()
+      for i, v4_commit in enumerate(v4_commits):
+        setups[i] = exec_counted_setup(v4_commit.identity)
+        v4_pins[i].setup = setups[i]
+        v4_pins[i].table_sha256 = (ctypes.c_uint8 * 32).from_buffer_copy(v4_commit.expected_table_sha256)
+        v4_pins[i].progress_sha256 = (ctypes.c_uint8 * 32).from_buffer_copy(v4_commit.progress_sha256)
+        v4_pins[i].table_bytes = len(v4_commit.table)
+        v4_pins[i].table_version = EXEC_V4_ABI_VERSION
+        v4_pins[i].reserved0 = 0
+        v4_pins[i].reserved1 = 0
+      commit_rows, commit_keep = CuTransport._commit_rows(v4_commits, v4=True)
+      cfg.abi_version = CN_ABI_VERSION
+      cfg.setup_count = 2
+      cfg.setups = ctypes.cast(setups, ctypes.POINTER(CnProgramSetup))
+      sim = ctypes.c_void_p()
+      rc = int(
+        self._bind_fn(
+          EXEC_V4_ABI_VERSION,
+          ctypes.byref(caps),
+          ctypes.sizeof(CnCuExecCapsV1),
+          ctypes.byref(cfg),
+          ctypes.sizeof(CnBeginCfg),
+          commit_rows,
+          ctypes.sizeof(CnCuTrustedCommitC),
+          v4_pins,
+          ctypes.sizeof(_V4Pin),
+          2,
+          ctypes.byref(sim),
+        )
+      )
+      del commit_keep
+      if rc != CN_OK or not sim.value:
+        if sim.value:
+          self._s._sim = sim
+          self._s.destroy()
+        raise CuExecError("EXEC_BIND_REJECTED", f"rc={rc}")
+      self._s._sim = sim
+      self._r5_tables = tuple(c.table for c in v4_commits)
+      return
     if not 1 <= len(projections) <= 2:
       raise CuExecError("EXEC_SLOT_COUNT", "1..2 projections (A/B)")
     caps = self.negotiate() if self.caps is None else self.caps
@@ -675,15 +811,15 @@ class CuExecSession:
     self._s._sim = sim
 
   def read_table(self, slot: int) -> bytes:
-    """Read back one deep-copied authenticated v3 execution table from the live provider."""
-    if self._version != EXEC_R5_ABI_VERSION or self._read_fn is None:
-      raise CuExecError("EXEC_TABLE_VERSION", "table readback is only supported on v3")
+    """Read back one deep-copied authenticated v3 or v4 execution table from the live provider."""
+    if self._version not in (EXEC_R5_ABI_VERSION, EXEC_V4_ABI_VERSION) or self._read_fn is None:
+      raise CuExecError("EXEC_TABLE_VERSION", "table readback is only supported on v3/v4")
     if self._s._sim is None:
       raise CuExecError("NOT_BEGUN")
     if type(slot) is not int or not 0 <= slot < len(self._r5_tables):
       raise CuExecError("EXEC_SLOT", str(slot))
     buf = (ctypes.c_uint8 * len(self._r5_tables[slot]))()
-    rc = int(self._read_fn(self._s._sim, EXEC_R5_ABI_VERSION, slot, buf, len(buf)))
+    rc = int(self._read_fn(self._s._sim, self._version, slot, buf, len(buf)))
     if rc != CN_OK:
       raise CuExecError("EXEC_READBACK_FAILED", f"slot={slot} rc={rc}")
     return bytes(buf)
@@ -692,6 +828,49 @@ class CuExecSession:
     """Publish the deep-copied shadow tables (never a launch)."""
     if self._s._sim is None:
       raise CuExecError("NOT_BEGUN")
+    if self._version == EXEC_V4_ABI_VERSION:
+      if self._provider_caps_sha256 is None or len(self._r5_tables) != 2:
+        raise CuExecError("NOT_BEGUN", "v4 session not bound")
+      v4_commits = self._check_v4_order(projections)
+      envelopes = [
+        CuSetupEnvelope(
+          commit.identity,
+          body=commit.policy,
+          provider_caps_sha256=self._provider_caps_sha256,
+          target_caps_sha256=commit.target_caps_sha256,
+        )
+        for commit in v4_commits
+      ]
+      env_rows, env_keep = CuTransport._envelope_rows(envelopes)
+      v4_uploads = (_V4Upload * 2)()
+      v4_table_keep: list[Any] = []
+      for i, (env_row, v4_c) in enumerate(zip(env_rows, v4_commits, strict=True)):
+        if len(v4_c.table) > V4_TABLE_MAX_BYTES:
+          raise CuExecError(
+            "EXEC_TABLE_EXTENT", f"v4 table exceeds {V4_TABLE_MAX_BYTES} B: {len(v4_c.table)}"
+          )
+        buf = (ctypes.c_uint8 * len(v4_c.table)).from_buffer_copy(v4_c.table)
+        v4_table_keep.append(buf)
+        v4_uploads[i].envelope = env_row
+        v4_uploads[i].table = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
+        v4_uploads[i].progress_sha256 = (ctypes.c_uint8 * 32).from_buffer_copy(v4_c.progress_sha256)
+        v4_uploads[i].table_bytes = len(v4_c.table)
+        v4_uploads[i].table_version = EXEC_V4_ABI_VERSION
+        v4_uploads[i].reserved0 = 0
+        v4_uploads[i].reserved1 = 0
+      rc = int(self._attach_fn(self._s._sim, EXEC_V4_ABI_VERSION, v4_uploads, ctypes.sizeof(_V4Upload), 2))
+      del env_keep, v4_table_keep
+      if rc != CN_OK:
+        raise CuExecError("EXEC_ATTACH_REJECTED", f"rc={rc}")
+      for slot, v4_c in enumerate(v4_commits):
+        actual = self.read_table(slot)
+        if (
+          actual != self._r5_tables[slot]
+          or actual != v4_c.table
+          or hashlib.sha256(actual).digest() != v4_c.expected_table_sha256
+        ):
+          raise CuExecError("EXEC_READBACK_MISMATCH", f"slot {slot} readback != committed table")
+      return
     if self._version == EXEC_R5_ABI_VERSION:
       if self._provider_caps_sha256 is None or len(self._r5_tables) != 2:
         raise CuExecError("NOT_BEGUN", "v3 session not bound")

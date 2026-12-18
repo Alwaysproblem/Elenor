@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -30,13 +31,13 @@ from ..memory.byte_store import ByteStore
 from ..memory.hbm_region import HBMRegion
 from ..package.binding_ir import canonical, layouts_coexist, slot_program_id_map
 from ..package.cu_frame import bind_progress
-from ..package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA
+from ..package.cu_policy_contract import OPERATION_SCHEMA, R5_SCHEMA, V4_SCHEMA
 from ..package.cu_progress import inspect_cu_progress, report_digest
 from ..package.slot_freeze import freeze_digest, verify_slot_freeze
 from ..runtime.program_table import ProgramIdentity, ProgramResidencyManager, ResidencyStorage
 from .abi import CN_SETUP_SLOT_BYTES, TrustedProgramSetup
-from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit, R5Commit
-from .cu_exec_projection import project_exec, project_r5_table
+from .cu_abi import CuOperationCommit, CuSetupIdentity, CuTrustedCommit, R5Commit, V4Commit
+from .cu_exec_projection import project_exec, project_r5_table, project_v4_table
 from .program_service import ProgramImage, ProgramService, TrustedVmeProgramSetup
 
 if TYPE_CHECKING:
@@ -77,6 +78,48 @@ class PreparedPrograms:
       )
       for slot, pkg in self.packages.items()
     }
+
+
+def _v4_policy_semantic_identity(policy: Mapping[str, Any]) -> dict[str, Any]:
+  """Compare two v4 policies modulo per-slot linked PC windows only."""
+  out = dict(policy)
+  out["operations"] = [
+    {k: v for k, v in row.items() if k not in ("pc_begin", "pc_end")} for row in policy["operations"]
+  ]
+  out["views"] = [
+    {k: v for k, v in row.items() if k not in ("pc_begin", "pc_end")} for row in policy["views"]
+  ]
+  out["chains"] = [
+    {k: v for k, v in row.items() if k not in ("load_a_begin", "load_a_end", "load_b_begin", "load_b_end")}
+    if row.get("source") == "preload"
+    else dict(row)
+    for row in policy["chains"]
+  ]
+  return out
+
+
+def _cu_release_kernels_equivalent(ka: Mapping[str, Any], kb: Mapping[str, Any]) -> bool:
+  if set(ka) != set(kb):
+    return False
+  for k in ka:
+    if k in ("linked_slot", "cu_progress"):
+      continue
+    if k == "setup_policy":
+      pa, pb = ka[k], kb[k]
+      if pa == pb:
+        continue
+      if (
+        isinstance(pa, Mapping)
+        and isinstance(pb, Mapping)
+        and pa.get("schema") == V4_SCHEMA
+        and pb.get("schema") == V4_SCHEMA
+        and _v4_policy_semantic_identity(pa) == _v4_policy_semantic_identity(pb)
+      ):
+        continue
+      return False
+    if ka[k] != kb[k]:
+      return False
+  return True
 
 
 def load_program_release(scenario_path: Path, package_root: Path, *, config_path: Path) -> ProgramRelease:
@@ -136,9 +179,7 @@ def load_program_release(scenario_path: Path, package_root: Path, *, config_path
       raise PackageError("CU_RELEASE_IDENTITY", "$.release", "index differs from the verified pair")
     a, b = (packages[slot].view for slot in ("A", "B"))
     ka, kb = (pkg["binding_manifest"]["kernels"][0] for pkg in (a, b))
-    if a["control_plane"] != b["control_plane"] or any(
-      ka[k] != kb[k] for k in ka if k not in ("linked_slot", "cu_progress")
-    ):
+    if a["control_plane"] != b["control_plane"] or not _cu_release_kernels_equivalent(ka, kb):
       raise PackageError("CU_RELEASE_IDENTITY", "$.slots", "slots do not describe the same program")
     limits = {**config["memory"], "program_slots": len(slot_program_id_map())}
   else:
@@ -329,6 +370,55 @@ def cu_staging_commit(
       hashlib.sha256(table).digest(),
       checked.stack_low,
       checked.stack_top,
+    )
+  if entry["setup_policy"]["schema"] == V4_SCHEMA:
+    if package_hash(package) != loaded.package_hash or package["package_hash"] != loaded.package_hash:
+      raise PackageError("CU_EXEC_SOURCE_CHANGED", "$.package_hash")
+    setup = CuSetupIdentity(*identity)
+    checked = inspect_cu_progress(
+      loaded.text,
+      entry_offset=setup.entry_pc - setup.text_base,
+      policy=entry["setup_policy"],
+      frame_envelope=entry["frame_envelope"],
+      target=target,
+    )
+    report = bind_progress(
+      checked.report,
+      policy=entry["setup_policy"],
+      link=link,
+      control=package["control_plane"],
+      kernel_version=entry["kernel_version"],
+      frame=entry["frame_envelope"],
+    )
+    digest = report_digest(report)
+    if entry["cu_progress"] != {"version": report["version"], "sha256": digest}:
+      raise PackageError("CU_PROGRESS_MISMATCH", "$.cu_progress")
+    low, top = checked.stack_low, checked.stack_top
+    if low == top:
+      low = top = 0
+    elif top & 15:
+      raise PackageError(
+        "CU_EXEC_STACK_ALIGNMENT", "$.frame_envelope", "nonempty stack top must be 16-byte aligned"
+      )
+    table = project_v4_table(
+      entry["setup_policy"],
+      target=target,
+      text_bytes=setup.text_bytes,
+      expected_sha256=report["policy_sha256"],
+      stack_low=low,
+      stack_top=top,
+    )
+    return V4Commit(
+      setup,
+      target["name"],
+      canonical(target["capabilities"]),
+      policy,
+      target,
+      report["policy_sha256"],
+      bytes.fromhex(digest),
+      hashlib.sha256(table).digest(),
+      low,
+      top,
     )
   legacy = TrustedProgramSetup(*identity)
   commit = CuOperationCommit if entry["setup_policy"]["schema"] == OPERATION_SCHEMA else CuTrustedCommit

@@ -48,6 +48,37 @@ CN_CU_CLASS_CAPABILITY_SETUP = 1
 CN_CU_CLASS_UCE_EXECUTE = 2  # pending: receiver v1 must reject (fail closed)
 CN_CU_CLASS_SUPPORTED_MASK = 0x2  # bit b accepts class code b
 
+V4_ABI_VERSION = 4
+V4_TABLE_MIN_BYTES = 36 * 8
+V4_TABLE_MAX_BYTES = 1501 * 8
+V4_POLICY_MAX_BYTES = CN_CU_ENVELOPE_MAX_BYTES - CN_CU_ENVELOPE_HEADER_BYTES
+V4_CONTRACT_SHA256 = "d71baecb827447795e8525426827696927496aad922d6cfcea15236a4de61e1e"
+
+V4_REJECT_NAMES = {
+  0: "NONE",
+  1: "wrong_abi_version_or_struct_size",
+  2: "library_caps_or_receipt_mismatch",
+  3: "wrong_target_contract_or_predecessor_digest",
+  4: "uncounted_or_duplicate_slot_identity",
+  5: "placement_or_text_sha256_mismatch",
+  6: "partial_out_of_order_or_single_slot_corrupt_upload",
+  7: "policy_body_exceeds_7888_bytes",
+  8: "table_exceeds_12008_bytes_or_1501_words_or_count_cap",
+  9: "text_exceeds_4096_slot_bytes",
+  10: "truncated_or_trailing_table_bytes",
+  11: "mixed_v1_v2_v3_v4_policy_or_table",
+  12: "nonzero_preload_fields_on_vrf_chain",
+  13: "matrix_rows_or_last_use_when_task_pairs_zero",
+  14: "invalid_first_group_or_source_lock_reference",
+  15: "invalid_last_use_phase_or_incomplete_wait_mask",
+  16: "invalid_mode_family_step_or_disabled_mode",
+  17: "view_outside_frame_or_overlaps_stack",
+  18: "misaligned_or_out_of_text_pc_range",
+  19: "overlapping_n1_parent_pc_windows",
+  20: "unknown_duplicate_or_cyclic_event",
+}
+V4_REJECT_CODES = {name: code for code, name in V4_REJECT_NAMES.items()}
+
 CLASS_NAMES = {1: "cu_capability_setup", 2: "uce"}
 CLASS_CODES = {name: code for code, name in CLASS_NAMES.items()}
 
@@ -197,6 +228,60 @@ def r5_target_pins(target: dict[str, Any]) -> tuple[bytes, bytes, bytes]:
     or caps.get("physical_instance_count") != expected["physical_instance_count"]
   ):
     raise CnCuError("R5_TARGET")
+  return bytes.fromhex(expected["capabilities_sha256"]), joint, hashlib.sha256(predecessor).digest()
+
+
+def v4_target_pins(target: dict[str, Any]) -> tuple[bytes, bytes, bytes]:
+  """Verify the R6 V4 seal, joint contract, R5 predecessor seal, and canonical target config.
+
+  Returns ``(target_caps_sha256, contract_sha256, predecessor_sha256)`` as raw 32-byte digests.
+  """
+  import yaml
+
+  from ..package.binding_ir import PackageError, canonical, parse_strict
+  from ..package.cu_policy_contract import R5_SEAL_SHA256, require_v4_interface
+
+  try:
+    require_v4_interface()
+  except (PackageError, OSError, ValueError) as exc:
+    raise CnCuError("V4_SEAL", str(exc)) from exc
+
+  policy = H / "protocol/cu_program_policy_v4.yaml"
+  projection = H / "protocol/cu_exec_v4.json"
+  control = H / "protocol/cu_v4_control_and_probe.yaml"
+  contracts = {
+    p.relative_to(REPO).as_posix(): sha256_hex(p.read_bytes()) for p in (policy, projection, control)
+  }
+  joint = hashlib.sha256(canonical(contracts)).digest()
+  if joint.hex() != V4_CONTRACT_SHA256:
+    raise CnCuError("V4_CONTRACT", f"joint digest {joint.hex()} != {V4_CONTRACT_SHA256}")
+  spec = parse_strict(projection.read_text())
+  if (
+    not isinstance(spec, dict)
+    or spec.get("schema") != "cn_cu_exec/v4"
+    or spec.get("review_revision") != 6
+  ):
+    raise CnCuError("V4_CONTRACT", "invalid cu_exec_v4.json schema or revision")
+  name = target.get("name") if isinstance(target, dict) else None
+  if not isinstance(name, str) or name not in spec["targets"]["supported"]:
+    raise CnCuError("V4_TARGET", str(name))
+  expected = spec["targets"]["supported"][name]
+  predecessor = (H / "protocol/CU_PROTOCOL_FREEZE.v5.json").read_bytes()
+  pred_hex = sha256_hex(predecessor)
+  if pred_hex != spec["predecessor"]["t002_r5_seal_sha256"] or pred_hex != R5_SEAL_SHA256:
+    raise CnCuError("V4_PREDECESSOR", "R5 predecessor seal mismatch")
+  v6_seal = json.loads((H / "protocol/CU_PROTOCOL_FREEZE.v6.json").read_bytes())
+  config = (REPO / expected["config"]).read_bytes()
+  caps = target.get("capabilities")
+  if (
+    sha256_hex(config) != v6_seal["candidate"]["members"].get(expected["config"])
+    or canonical(target) != canonical(yaml.safe_load(config))
+    or not isinstance(caps, dict)
+    or sha256_hex(canonical(caps)) != expected["capabilities_sha256"]
+    or caps.get("rvv_service_variant") != "original"
+    or caps.get("physical_instance_count") != expected["physical_instance_count"]
+  ):
+    raise CnCuError("V4_TARGET", f"target {name} disagrees with canonical R6 config")
   return bytes.fromhex(expected["capabilities_sha256"]), joint, hashlib.sha256(predecessor).digest()
 
 
@@ -640,12 +725,21 @@ class CuTransport:
 
   # -- (E1) trusted commitment bind ------------------------------------------
   @staticmethod
-  def _commit_rows(commits: Sequence[CuTrustedCommit], *, r5: bool = False) -> tuple[Any, list[Any]]:
+  def _commit_rows(
+    commits: Sequence[CuTrustedCommit], *, r5: bool = False, v4: bool = False
+  ) -> tuple[Any, list[Any]]:
+    if r5 and v4:
+      raise CnCuError("CU_BIND_POLICY_VERSION", "cannot mix v3 and v4 commit rows")
     if not commits or len(commits) > CN_CU_MAX_COMMITMENTS:
       raise CnCuError("COMMIT_TABLE_SIZE", f"1..{CN_CU_MAX_COMMITMENTS}")
-    allowed = (R5Commit,) if r5 else (CuTrustedCommit, CuOperationCommit)
+    if v4:
+      allowed: tuple[type[CuTrustedCommit], ...] = (V4Commit,)
+    elif r5:
+      allowed = (R5Commit,)
+    else:
+      allowed = (CuTrustedCommit, CuOperationCommit)
     if any(type(commit) not in allowed for commit in commits):
-      raise CnCuError("CU_BIND_POLICY_VERSION", "v3 requires a separately pinned table")
+      raise CnCuError("CU_BIND_POLICY_VERSION", "policy commit type does not match staging version")
     array = (CnCuTrustedCommitC * len(commits))()
     keep: list[Any] = []
     for i, c in enumerate(commits):
@@ -999,4 +1093,300 @@ class R5Staging:
     buf = (ctypes.c_uint8 * self._sizes[slot])()
     if self._read(self._session._sim, 3, slot, buf, len(buf)):
       raise CnCuError("R5_NOT_STAGED")
+    return bytes(buf)
+
+
+@dataclass(frozen=True)
+class V4Commit(CuTrustedCommit):
+  """Trusted metadata for V4 (cn_cu_setup_policy/v4 + cn_cu_exec/v4). Never borrows R5Commit."""
+
+  progress_sha256: bytes
+  expected_table_sha256: bytes
+  stack_low: int = 0
+  stack_top: int = 0
+  table: bytes = field(init=False)
+
+  def _validate_policy(self, policy: dict[str, Any]) -> None:
+    from ..package.cu_policy_contract import require_v4_interface
+    from .cu_exec_projection import project_v4_table
+
+    require_v4_interface()
+    for digest in (self.progress_sha256, self.expected_table_sha256):
+      if type(digest) is not bytes or len(digest) != 32:
+        raise CnCuError("V4_DIGEST")
+    if (
+      type(self.stack_low) is not int
+      or type(self.stack_top) is not int
+      or self.stack_low < 0
+      or self.stack_low > self.stack_top
+    ):
+      raise CnCuError("V4_STACK", "invalid stack bounds")
+    if self.stack_low == self.stack_top:
+      if self.stack_low != 0:
+        raise CnCuError("V4_STACK", "empty stack must normalize to (0, 0)")
+    elif self.stack_top & 15:
+      raise CnCuError("V4_STACK", "nonempty stack_top must be 16-byte aligned")
+    table = project_v4_table(
+      policy,
+      target=self.target,
+      text_bytes=self.identity.text_bytes,
+      expected_sha256=self.expected_policy_sha256,
+      stack_low=self.stack_low,
+      stack_top=self.stack_top,
+    )
+    if hashlib.sha256(table).digest() != self.expected_table_sha256:
+      raise CnCuError("V4_TABLE_DIGEST")
+    object.__setattr__(self, "table", table)
+
+  def commit_metadata(self) -> dict[str, Any]:
+    """Return the exact 14 trusted_commit_fields pinned by cu_exec_v4.json."""
+    i = self.identity
+    return {
+      "program_id": i.program_id,
+      "program_version": i.program_version,
+      "package_hash": i.package_hash.hex(),
+      "program_epoch": i.program_epoch,
+      "slot_address": i.slot_address,
+      "text_base": i.text_base,
+      "text_bytes": i.text_bytes,
+      "text_sha256": i.text_sha256.hex(),
+      "entry_pc": i.entry_pc,
+      "target_sha256": self.target_caps_sha256.hex(),
+      "policy_sha256": self.policy_sha256.hex(),
+      "table_sha256": self.expected_table_sha256.hex(),
+      "table_bytes": len(self.table),
+      "cu_progress_v7_sha256": self.progress_sha256.hex(),
+    }
+
+
+@dataclass(frozen=True)
+class V4Upload:
+  envelope: CuSetupEnvelope
+  table: bytes
+  progress_sha256: bytes
+  table_version: int = V4_ABI_VERSION
+
+
+class _V4Pin(ctypes.Structure):
+  _fields_ = [
+    ("setup", CnProgramSetup),
+    ("table_sha256", ctypes.c_uint8 * 32),
+    ("progress_sha256", ctypes.c_uint8 * 32),
+    ("table_bytes", ctypes.c_uint32),
+    ("table_version", ctypes.c_uint32),
+    ("reserved0", ctypes.c_uint32),
+    ("reserved1", ctypes.c_uint32),
+  ]
+
+
+class _V4Upload(ctypes.Structure):
+  _fields_ = [
+    ("envelope", CnCuEnvelopeC),
+    ("table", ctypes.POINTER(ctypes.c_uint8)),
+    ("progress_sha256", ctypes.c_uint8 * 32),
+    ("table_bytes", ctypes.c_uint32),
+    ("table_version", ctypes.c_uint32),
+    ("reserved0", ctypes.c_uint32),
+    ("reserved1", ctypes.c_uint32),
+  ]
+
+
+assert ctypes.sizeof(_V4Pin) == 200
+assert ctypes.sizeof(_V4Upload) == 80
+
+
+def expected_v4_session_pins() -> dict[str, Any]:
+  """Load the canonical R6 v4 session version/observation pins and seal digest."""
+  from ..package.binding_ir import parse_strict
+  from ..package.cu_policy_contract import require_v4_interface
+
+  seal_sha = require_v4_interface()
+  spec = parse_strict((H / "protocol/cu_exec_v4.json").read_text())
+  versions = spec["versions"]
+  return {
+    "review_revision": int(spec["review_revision"]),
+    "policy_schema": versions["policy_schema"],
+    "progress_schema": versions["progress_schema"],
+    "table_schema": versions["table_schema"],
+    "observation_native_base": versions["observation_native_base"],
+    "observation_side_streams": versions["observation_side_streams"],
+    "interface_seal_sha256": seal_sha,
+  }
+
+
+def verify_v4_receipt(library: Path, target: dict[str, Any], *, receipt_sha256: str) -> bytes:
+  """Authenticate the transport provider, all 10 v4 session_pins, and the requested target."""
+  from hardware.coral_nexus.scripts.lib.cu_exec_multi_sources import source_receipt
+
+  from ..package.binding_ir import PackageError, parse_strict
+
+  root = library.parent
+  try:
+    expected_pins = expected_v4_session_pins()
+    raw = (root / "build_meta.json").read_bytes()
+    if sha256_hex(raw) != receipt_sha256:
+      raise CnCuError("V4_RECEIPT_DIGEST")
+    meta = parse_strict(raw.decode())
+    if (
+      not isinstance(meta, dict)
+      or meta.get("schema") != "cn_cosim_build/v1"
+      or meta.get("target") != "cs1_c2"
+      or meta.get("cu_transport") is not True
+      or meta.get("cu_exec_n1") is not False
+      or meta.get("vme_native") is not False
+      or meta.get("bazel_target") != "//sim/cabi:libcn_cosim_cu_c2.so"
+      or meta.get("context_count") != 2
+      or "mutation" in meta
+    ):
+      raise CnCuError("V4_PROVIDER")
+    with library.open("rb") as stream:
+      if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get("library_sha256"):
+        raise CnCuError("V4_LIBRARY_DIGEST")
+    manifest = (root / "work/materialize_manifest.json").read_bytes()
+    if sha256_hex(manifest) != meta.get("materialize_manifest_sha256") or source_receipt(
+      REPO, parse_strict(manifest.decode())
+    ) != meta.get("cu_source_sha256"):
+      raise CnCuError("V4_MATERIALIZATION")
+    pins = b"".join(v4_target_pins(target))
+    name = target["name"]
+    facts = meta["provider_readback"]
+    if (
+      facts["schema"] != "cn_provider_readback/v1"
+      or facts["dlopen"] != "ok"
+      or facts["symbols"]["bp_abi_info"]["session_abi"] != 2
+      or facts["symbols"]["bp_cu_caps"]["cu_transport_abi"] != 1
+      or facts["v4_staging"][name] != pins.hex()
+      or facts.get("v4_session_pins") != expected_pins
+    ):
+      raise CnCuError("V4_RECEIPT_CAPS")
+    return pins
+  except (OSError, KeyError, TypeError, ValueError, PackageError) as exc:
+    raise CnCuError("V4_RECEIPT_INVALID", str(exc)) from exc
+
+
+class V4Staging:
+  """One ordered A/B v4 metadata transaction on the real, launch-disabled C2 provider."""
+
+  def __init__(self, session: CnAbi, target: dict[str, Any], *, receipt_sha256: str) -> None:
+    pins = verify_v4_receipt(session.path, target, receipt_sha256=receipt_sha256)
+    self.transport = CuTransport(session)
+    self.transport.negotiate()
+    self._session = session
+    self._target = pins[:32]
+    self._instances = target["capabilities"]["physical_instance_count"]
+    u32, handle = ctypes.c_uint32, ctypes.c_void_p
+    try:
+      query = session._lib.bp_cu_v4_caps
+      self._bind = session._lib.bp_cu_v4_bind
+      self._attach = session._lib.bp_cu_v4_attach
+      self._read = session._lib.bp_cu_v4_read
+      self._last_reject_fn = session._lib.bp_cu_v4_last_reject
+    except AttributeError as exc:
+      raise CnCuError("V4_UNAVAILABLE") from exc
+    query.restype = ctypes.c_int
+    query.argtypes = [u32, u32, handle, u32]
+    self._bind.restype = ctypes.c_int
+    self._bind.argtypes = [
+      handle,
+      u32,
+      u32,
+      ctypes.POINTER(CnCuTrustedCommitC),
+      u32,
+      ctypes.POINTER(_V4Pin),
+      u32,
+      u32,
+    ]
+    self._attach.restype = ctypes.c_int
+    self._attach.argtypes = [handle, u32, ctypes.POINTER(_V4Upload), u32, u32]
+    self._read.restype = ctypes.c_int
+    self._read.argtypes = [handle, u32, u32, handle, u32]
+    self._last_reject_fn.restype = ctypes.c_int
+    self._last_reject_fn.argtypes = [handle, u32, ctypes.POINTER(u32)]
+    actual = (ctypes.c_uint8 * len(pins))()
+    if query(V4_ABI_VERSION, self._instances, actual, len(pins)) or bytes(actual) != pins:
+      raise CnCuError("V4_LIVE_CAPS")
+    self.transport.set_transport_only()
+    self._sizes: tuple[int, ...] = ()
+
+  def last_reject(self) -> str:
+    if self._session._sim is None:
+      return ""
+    code = ctypes.c_uint32(0)
+    if self._last_reject_fn(self._session._sim, V4_ABI_VERSION, ctypes.byref(code)):
+      return ""
+    return V4_REJECT_NAMES.get(int(code.value), str(int(code.value)))
+
+  def bind(self, commits: list[V4Commit]) -> None:
+    from .cu_exec_abi import exec_counted_setup
+
+    if len(commits) != 2:
+      raise CnCuError("V4_SLOT_COUNT")
+    if any(type(c) is not V4Commit for c in commits):
+      raise CnCuError("V4_COMMIT_TYPE", "V4Staging requires V4Commit, never R5Commit or legacy commits")
+    if commits[0].identity.program_epoch != commits[1].identity.program_epoch:
+      raise CnCuError("V4_EPOCH_MISMATCH", "slot A and slot B must share program_epoch")
+    pins = (_V4Pin * 2)()
+    for i, (pin, commit) in enumerate(zip(pins, commits, strict=True)):
+      if commit.target_caps_sha256 != self._target:
+        raise CnCuError("V4_TARGET")
+      if commit.identity.program_id != i + 1 or commit.identity.slot_address != 4096 * i:
+        raise CnCuError("V4_SLOT_ORDER", f"slot {i} requires program_id={i + 1} at slot_address={4096 * i}")
+      pin.setup = exec_counted_setup(commit.identity)
+      pin.table_sha256[:] = commit.expected_table_sha256
+      pin.progress_sha256[:] = commit.progress_sha256
+      pin.table_bytes = len(commit.table)
+      pin.table_version = V4_ABI_VERSION
+      pin.reserved0 = 0
+      pin.reserved1 = 0
+    rows, _keep = self.transport._commit_rows(list(commits), v4=True)
+    rc = self._bind(
+      self._session._sim,
+      V4_ABI_VERSION,
+      self._instances,
+      rows,
+      ctypes.sizeof(CnCuTrustedCommitC),
+      pins,
+      ctypes.sizeof(_V4Pin),
+      2,
+    )
+    if rc:
+      raise CnCuError("V4_BIND_REJECTED", f"rc={rc} reason={self.last_reject()}")
+    self._sizes = tuple(len(c.table) for c in commits)
+
+  def attach(self, uploads: list[V4Upload]) -> None:
+    if len(uploads) != 2:
+      raise CnCuError("V4_SLOT_COUNT")
+    envelopes, _keep = self.transport._envelope_rows([u.envelope for u in uploads])
+    rows = (_V4Upload * 2)()
+    table_keep: list[Any] = []
+    for row, envelope, upload in zip(rows, envelopes, uploads, strict=True):
+      if (
+        type(upload.table_version) is not int
+        or not 0 <= upload.table_version < 1 << 32
+        or type(upload.progress_sha256) is not bytes
+        or len(upload.progress_sha256) != 32
+        or type(upload.table) is not bytes
+        or len(upload.table) > V4_TABLE_MAX_BYTES
+      ):
+        raise CnCuError("V4_UPLOAD")
+      buf = (ctypes.c_uint8 * len(upload.table)).from_buffer_copy(upload.table)
+      table_keep.append(buf)
+      row.envelope = envelope
+      row.table = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
+      row.progress_sha256[:] = upload.progress_sha256
+      row.table_bytes = len(upload.table)
+      row.table_version = upload.table_version
+      row.reserved0 = 0
+      row.reserved1 = 0
+    rc = self._attach(self._session._sim, V4_ABI_VERSION, rows, ctypes.sizeof(_V4Upload), 2)
+    del table_keep
+    if rc:
+      raise CnCuError("V4_ATTACH_REJECTED", f"rc={rc} reason={self.last_reject()}")
+
+  def read_table(self, slot: int) -> bytes:
+    if type(slot) is not int or not 0 <= slot < len(self._sizes):
+      raise CnCuError("V4_SLOT")
+    buf = (ctypes.c_uint8 * self._sizes[slot])()
+    if self._read(self._session._sim, V4_ABI_VERSION, slot, buf, len(buf)):
+      raise CnCuError("V4_NOT_STAGED")
     return bytes(buf)

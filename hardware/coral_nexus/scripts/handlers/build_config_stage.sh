@@ -584,6 +584,33 @@ if os.environ.get("CN_EXPECT_CU_TRANSPORT") == "1":
             raise SystemExit("provider readback: R5 staging metadata unavailable")
         pins[f"cu_c2_n{n}"] = bytes(row).hex()
     facts["r5_staging"] = pins
+    for sym in ("bp_cu_v4_caps", "bp_cu_v4_bind", "bp_cu_v4_attach", "bp_cu_v4_read", "bp_cu_v4_last_reject"):
+        if not _exported(sym):
+            raise SystemExit(f"provider readback: missing V4 staging symbol {sym}")
+    v4_query = lib.bp_cu_v4_caps
+    v4_query.restype = _ct.c_int
+    v4_query.argtypes = [_ct.c_uint32, _ct.c_uint32, _ct.c_void_p, _ct.c_uint32]
+    v4_pins = {}
+    for n in range(1, 5):
+        row = (_ct.c_uint8 * 96)()
+        if v4_query(4, n, row, len(row)) != 0:
+            raise SystemExit("provider readback: V4 staging metadata unavailable")
+        v4_pins[f"cu_c2_n{n}"] = bytes(row).hex()
+    facts["v4_staging"] = v4_pins
+    import hashlib as _hashlib
+    with open("/work/coralnpu/sim/cabi/cu_exec_v4.json", "rb") as _fh:
+        _v4_doc = _json.loads(_fh.read())
+    with open("/work/coralnpu/sim/cabi/CU_PROTOCOL_FREEZE.v6.json", "rb") as _fh:
+        _v6_raw = _fh.read()
+    facts["v4_session_pins"] = {
+        "review_revision": int(_v4_doc["review_revision"]),
+        "policy_schema": _v4_doc["versions"]["policy_schema"],
+        "progress_schema": _v4_doc["versions"]["progress_schema"],
+        "table_schema": _v4_doc["versions"]["table_schema"],
+        "observation_native_base": _v4_doc["versions"]["observation_native_base"],
+        "observation_side_streams": _v4_doc["versions"]["observation_side_streams"],
+        "interface_seal_sha256": _hashlib.sha256(_v6_raw).hexdigest(),
+    }
 with open("/out/provider_readback.json", "w") as fh:
     fh.write(_json.dumps(facts, indent=2, sort_keys=True) + "\n")
 print("provider readback: " + _json.dumps(facts["symbols"], sort_keys=True))

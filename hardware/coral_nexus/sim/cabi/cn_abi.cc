@@ -68,6 +68,10 @@
 #include "cn_r5_stage.h"
 #include "cu_exec_bind_check.h"
 #endif
+#ifdef CN_CU_V4_STAGE
+#include "cn_v4_stage.h"
+#include "cu_exec_v4_check.h"
+#endif
 #if defined(CN_CU_EXEC_N1)
 // Dedicated execution providers share the host records and P0 transport.
 // Only the matching shadow reader and projection identity may be selected.
@@ -565,6 +569,12 @@ struct CnSim {
   unsigned r5_target = 0;  // target being staged, NOT the physical VME count
   CnR5Pin r5_pin[2]{};
   uint8_t r5_table[2][CN_R5_TABLE_MAX]{};
+#endif
+#ifdef CN_CU_V4_STAGE
+  unsigned v4_target = 0;  // target being staged, NOT the physical VME count
+  CnV4Pin v4_pin[2]{};
+  uint8_t v4_table[2][CN_V4_TABLE_MAX]{};
+  uint32_t v4_last_reject = CN_V4_REJ_NONE;
 #endif
 #if defined(CN_CU_EXEC_N1)
   // ---- CN_CU_EXEC_N1 extension state (dedicated exec sessions only) ----
@@ -1922,7 +1932,8 @@ static bool cu_commit_matches_setup(const CnCuTrustedCommit& c,
 // The trusted Loader supplies compact, sorted JSON. Inspect only the
 // top-level version discriminator: a string or nested key is not authority.
 // Policy semantics are checked on the typed side and the table independently.
-static bool cu_policy_version(const CnCuTrustedCommit& c, bool r5) {
+static bool cu_policy_version(const CnCuTrustedCommit& c,
+                              uint32_t expected_version) {
   std::string_view body(reinterpret_cast<const char*>(c.policy_json),
                         c.policy_bytes);
   if (body.empty() || body.front() != '{' || body.back() != '}') return false;
@@ -1951,8 +1962,13 @@ static bool cu_policy_version(const CnCuTrustedCommit& c, bool r5) {
           value[prefix.size() + 1] != '"' || value[prefix.size() + 2] != ',')
         return false;
       const char version = value[prefix.size()];
-      if (r5 ? version != '3' : (version != '1' && version != '2'))
-        return false;
+      if (expected_version == 3u) {
+        if (version != '3') return false;
+      } else if (expected_version == 4u) {
+        if (version != '4') return false;
+      } else {
+        if (version != '1' && version != '2') return false;
+      }
     }
   }
   return found && depth == 0;
@@ -1960,13 +1976,14 @@ static bool cu_policy_version(const CnCuTrustedCommit& c, bool r5) {
 #endif
 
 #if defined(CN_CU_NATIVE)
-static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
-                                        uint32_t setup_count,
-                                        uint32_t expected_abi_version,
-                                        uint32_t commit_struct_bytes,
-                                        const CnCuTrustedCommit* commits,
-                                        uint32_t count, bool r5,
-                                        CnCuBoundCommit* parsed_out) {
+static CuRejectInfo cu_validate_commits_v(const CnProgramSetup* setups,
+                                          uint32_t setup_count,
+                                          uint32_t expected_abi_version,
+                                          uint32_t commit_struct_bytes,
+                                          const CnCuTrustedCommit* commits,
+                                          uint32_t count,
+                                          uint32_t expected_policy_version,
+                                          CnCuBoundCommit* parsed_out) {
   if (expected_abi_version != CN_CU_ABI_VERSION ||
       commit_struct_bytes != sizeof(struct CnCuTrustedCommit)) {
     return {CN_CU_REJ_ARGS, CN_ERR_ARGS};
@@ -2004,7 +2021,8 @@ static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
         return {CN_CU_REJ_COMMIT_POLICY_DIGEST, CN_ERR_ABI};
       }
     }
-    if (!cu_policy_version(c, r5)) return {CN_CU_REJ_VERSION, CN_ERR_ABI};
+    if (!cu_policy_version(c, expected_policy_version))
+      return {CN_CU_REJ_VERSION, CN_ERR_ABI};
     // The commitment is pinned to a setup already counted (full identity);
     // a commitment for an unknown setup is refused.
     int match = -1;
@@ -2034,6 +2052,18 @@ static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
     std::memcpy(parsed_out[i].policy_sha256, c.policy_sha256, 32u);
   }
   return {CN_CU_REJ_NONE, CN_OK};
+}
+
+static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
+                                        uint32_t setup_count,
+                                        uint32_t expected_abi_version,
+                                        uint32_t commit_struct_bytes,
+                                        const CnCuTrustedCommit* commits,
+                                        uint32_t count, bool r5,
+                                        CnCuBoundCommit* parsed_out) {
+  return cu_validate_commits_v(setups, setup_count, expected_abi_version,
+                               commit_struct_bytes, commits, count,
+                               r5 ? 3u : 0u, parsed_out);
 }
 
 static CuRejectInfo cu_validate_envelopes(
@@ -2194,7 +2224,7 @@ static CuRejectInfo cu_validate_envelopes(
 static int cu_bind_impl(struct CnSim* sim, uint32_t expected_abi_version,
                         uint32_t commit_struct_bytes,
                         const struct CnCuTrustedCommit* commits, uint32_t count,
-                        bool r5) {
+                        uint32_t expected_policy_version) {
   if (sim == nullptr) return CN_ERR_ARGS;
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_ARGS;  // v1 mutator on an exec handle
@@ -2204,7 +2234,7 @@ static int cu_bind_impl(struct CnSim* sim, uint32_t expected_abi_version,
   (void)commit_struct_bytes;
   (void)commits;
   (void)count;
-  (void)r5;
+  (void)expected_policy_version;
   return CN_ERR_ABI;  // capability 0: this build has no CU receiver
 #else
   auto rejected = [sim](uint32_t reason, int rc) {
@@ -2234,9 +2264,9 @@ static int cu_bind_impl(struct CnSim* sim, uint32_t expected_abi_version,
     return rejected(CN_CU_REJ_TRANSPORT_ONLY, CN_ERR_STATE);
   }
   CnCuBoundCommit parsed[CN_CU_MAX_COMMITMENTS]{};
-  const CuRejectInfo res = cu_validate_commits(
+  const CuRejectInfo res = cu_validate_commits_v(
       sim->setups, sim->cfg.setup_count, expected_abi_version,
-      commit_struct_bytes, commits, count, r5, parsed);
+      commit_struct_bytes, commits, count, expected_policy_version, parsed);
   if (res.rc != CN_OK) return rejected(res.reason, res.rc);
   // Atomic commit: the whole validated table lands at once.
   for (uint32_t i = 0; i < count; ++i) {
@@ -2252,8 +2282,14 @@ int bp_cu_bind_commits(struct CnSim* sim, uint32_t expected_abi_version,
                        uint32_t commit_struct_bytes,
                        const struct CnCuTrustedCommit* commits,
                        uint32_t count) {
+#ifdef CN_CU_V4_STAGE
+  if (sim && sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+#endif
   return cu_bind_impl(sim, expected_abi_version, commit_struct_bytes, commits,
-                      count, false);
+                      count, 0u);
 }
 
 static int cu_attach_impl(struct CnSim* sim, uint32_t expected_abi_version,
@@ -2296,10 +2332,12 @@ static int cu_attach_impl(struct CnSim* sim, uint32_t expected_abi_version,
     return rejected(CN_CU_REJ_COMMIT_UNBOUND, CN_ERR_ABI);
   }
   CnCuCommitted parsed[CN_CU_MAX_ENVELOPES]{};
+  bool ordered_slots = false;
 #ifdef CN_CU_R5_STAGE
-  const bool ordered_slots = sim->r5_target != 0u;
-#else
-  const bool ordered_slots = false;
+  if (sim->r5_target != 0u) ordered_slots = true;
+#endif
+#ifdef CN_CU_V4_STAGE
+  if (sim->v4_target != 0u) ordered_slots = true;
 #endif
   const CuRejectInfo res = cu_validate_envelopes(
       sim->setups, sim->cfg.setup_count, sim->cu_commits, sim->cu_commit_count,
@@ -2321,6 +2359,12 @@ int bp_cu_attach(struct CnSim* sim, uint32_t expected_abi_version,
                  const struct CnCuEnvelope* envelopes, uint32_t count) {
 #ifdef CN_CU_R5_STAGE
   if (sim && sim->r5_target) return CN_ERR_STATE;
+#endif
+#ifdef CN_CU_V4_STAGE
+  if (sim && sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
 #endif
   return cu_attach_impl(sim, expected_abi_version, envelope_struct_bytes,
                         envelopes, count);
@@ -2400,6 +2444,12 @@ int bp_cu_r5_bind(CnSim* sim, uint32_t version, unsigned instances,
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_STATE;
 #endif
+#ifdef CN_CU_V4_STAGE
+  if (sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+#endif
   if (!commits || !pins || count != 2 || sim->cfg.setup_count != 2 ||
       pin_size != sizeof(CnR5Pin) || commit_size != sizeof(CnCuTrustedCommit))
     return CN_ERR_ARGS;
@@ -2411,7 +2461,7 @@ int bp_cu_r5_bind(CnSim* sim, uint32_t version, unsigned instances,
   // This also verifies the counted epoch, policy and target digests. No
   // operation below can reject after the trusted commitments are stored.
   const int rc =
-      cu_bind_impl(sim, CN_CU_ABI_VERSION, commit_size, commits, count, true);
+      cu_bind_impl(sim, CN_CU_ABI_VERSION, commit_size, commits, count, 3u);
   if (rc != CN_OK) return rc;
   std::memcpy(sim->r5_pin, pins, sizeof(sim->r5_pin));
   sim->r5_target = instances;
@@ -2423,6 +2473,12 @@ int bp_cu_r5_attach(CnSim* sim, uint32_t version, const CnR5Upload* rows,
   if (!sim) return CN_ERR_ARGS;
 #if defined(CN_CU_EXEC_N1)
   if (sim->exec_session) return CN_ERR_STATE;
+#endif
+#ifdef CN_CU_V4_STAGE
+  if (sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
 #endif
   if (!rows || size != sizeof(CnR5Upload) || count != 2) return CN_ERR_ARGS;
   if (!sim->r5_target || sim->cu_attached || sim->drives) return CN_ERR_STATE;
@@ -2458,6 +2514,271 @@ int bp_cu_r5_read(CnSim* sim, uint32_t version, uint32_t slot, uint8_t* out,
   if (!sim->r5_target || !sim->cu_attached) return CN_ERR_STATE;
   if (bytes != sim->r5_pin[slot].table_bytes) return CN_ERR_RANGE;
   std::memcpy(out, sim->r5_table[slot], bytes);
+  return CN_OK;
+}
+#endif
+
+#ifdef CN_CU_V4_STAGE
+static int cu_v4_validate_pins(const CnProgramSetup* setups,
+                               const CnCuTrustedCommit* commits,
+                               const CnV4Pin* pins, uint32_t count,
+                               uint32_t version, unsigned instances,
+                               uint32_t* out_reason) {
+  static const char* const kNames[] = {"cu_c2_n1", "cu_c2_n2", "cu_c2_n3",
+                                       "cu_c2_n4"};
+  if (count != CN_V4_SLOTS) {
+    *out_reason = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_ARGS;
+  }
+  if (setups[0].program_epoch != setups[1].program_epoch) {
+    *out_reason = CN_V4_REJ_UNCOUNTED_OR_DUPLICATE_SLOT_IDENTITY;
+    return CN_ERR_ABI;
+  }
+  for (uint32_t i = 0u; i < count; ++i) {
+    const auto& s = setups[i];
+    const auto& p = pins[i];
+    const auto& c = commits[i];
+    if (p.reserved0 != 0u || p.reserved1 != 0u) {
+      *out_reason = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+      return CN_ERR_ARGS;
+    }
+    if (p.table_version != version) {
+      *out_reason = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+      return CN_ERR_ABI;
+    }
+    if (p.table_bytes > CN_V4_TABLE_MAX) {
+      *out_reason = CN_V4_REJ_TABLE_EXCEEDS_12008_BYTES_OR_1501_WORDS_OR_COUNT_CAP;
+      return CN_ERR_ABI;
+    }
+    if (p.table_bytes < CN_V4_TABLE_MIN_BYTES || (p.table_bytes % 8u) != 0u) {
+      *out_reason = CN_V4_REJ_TRUNCATED_OR_TRAILING_TABLE_BYTES;
+      return CN_ERR_ABI;
+    }
+    if (s.text_bytes == 0u || s.text_bytes > CN_V4_SLOT_TEXT_MAX) {
+      *out_reason = CN_V4_REJ_TEXT_EXCEEDS_4096_SLOT_BYTES;
+      return CN_ERR_ABI;
+    }
+    if (s.program_id != i + 1u || s.slot_address != 4096u * i ||
+        !cu_commit_matches_setup(c, s) ||
+        !cu_commit_matches_setup(c, p.setup)) {
+      *out_reason = CN_V4_REJ_UNCOUNTED_OR_DUPLICATE_SLOT_IDENTITY;
+      return CN_ERR_ABI;
+    }
+    if (s.text_base != s.slot_address || ((s.text_bytes | s.entry_pc) % 4u) != 0u ||
+        s.entry_pc < s.text_base || s.entry_pc - s.text_base >= s.text_bytes ||
+        p.setup.text_base != s.text_base ||
+        p.setup.text_bytes != s.text_bytes || p.setup.entry_pc != s.entry_pc ||
+        std::memcmp(p.setup.text_sha256, s.text_sha256, 32u) != 0) {
+      *out_reason = CN_V4_REJ_PLACEMENT_OR_TEXT_SHA256_MISMATCH;
+      return CN_ERR_ABI;
+    }
+    if (std::strncmp(c.target_name, kNames[instances - 1u],
+                     sizeof(c.target_name)) != 0 ||
+        std::memcmp(c.target_caps_sha256, kV4Staging[instances - 1u], 32u) != 0) {
+      *out_reason = CN_V4_REJ_WRONG_TARGET_CONTRACT_OR_PREDECESSOR_DIGEST;
+      return CN_ERR_ABI;
+    }
+    if (c.policy_bytes > CN_V4_POLICY_MAX_BYTES) {
+      *out_reason = CN_V4_REJ_POLICY_BODY_EXCEEDS_7888_BYTES;
+      return CN_ERR_ABI;
+    }
+  }
+  *out_reason = CN_V4_REJ_NONE;
+  return CN_OK;
+}
+
+static int cu_v4_validate_tables(const CnV4Pin* pins, const CnV4Upload* rows,
+                                 uint32_t count, uint32_t version,
+                                 unsigned instances,
+                                 uint8_t staging_tables[2][CN_V4_TABLE_MAX],
+                                 CnCuEnvelope* envelopes_out,
+                                 uint32_t* out_reason) {
+  for (uint32_t i = 0u; i < count; ++i) {
+    const auto& r = rows[i];
+    const auto& pin = pins[i];
+    if (r.reserved0 != 0u || r.reserved1 != 0u) {
+      *out_reason = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+      return CN_ERR_ARGS;
+    }
+    if (!r.table) {
+      *out_reason = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+      return CN_ERR_ABI;
+    }
+    if (r.table_version != version) {
+      *out_reason = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+      return CN_ERR_ABI;
+    }
+    if (r.table_bytes > CN_V4_TABLE_MAX) {
+      *out_reason = CN_V4_REJ_TABLE_EXCEEDS_12008_BYTES_OR_1501_WORDS_OR_COUNT_CAP;
+      return CN_ERR_ABI;
+    }
+    if (r.table_bytes != pin.table_bytes) {
+      *out_reason = CN_V4_REJ_TRUNCATED_OR_TRAILING_TABLE_BYTES;
+      return CN_ERR_ABI;
+    }
+    if (std::memcmp(pin.progress_sha256, r.progress_sha256, 32u) != 0) {
+      *out_reason = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+      return CN_ERR_ABI;
+    }
+    std::memcpy(staging_tables[i], r.table, r.table_bytes);
+    uint8_t digest[32];
+    cn_sha256(staging_tables[i], r.table_bytes, digest);
+    if (std::memcmp(pin.table_sha256, digest, sizeof(digest)) != 0) {
+      *out_reason = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+      return CN_ERR_ABI;
+    }
+    uint32_t reason = CN_V4_REJ_NONE;
+    const int rc = cn_exec_check_v4_table(staging_tables[i], r.table_bytes,
+                                          pin.setup.text_bytes, instances,
+                                          &reason);
+    if (rc != CN_OK) {
+      *out_reason = reason;
+      return rc;
+    }
+    envelopes_out[i] = r.envelope;
+  }
+  *out_reason = CN_V4_REJ_NONE;
+  return CN_OK;
+}
+
+int bp_cu_v4_caps(uint32_t version, unsigned instances, uint8_t* out,
+                  uint32_t bytes) {
+  if (version != CN_V4_ABI_VERSION || !instances || instances > 4u)
+    return CN_ERR_ABI;
+  if (!out || bytes != sizeof(kV4Staging[0])) return CN_ERR_ARGS;
+  std::memcpy(out, kV4Staging[instances - 1u], bytes);
+  return CN_OK;
+}
+
+int bp_cu_v4_bind(CnSim* sim, uint32_t version, unsigned instances,
+                  const CnCuTrustedCommit* commits, uint32_t commit_size,
+                  const CnV4Pin* pins, uint32_t pin_size, uint32_t count) {
+  if (!sim) return CN_ERR_ARGS;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_STATE;
+#endif
+  if (version != CN_V4_ABI_VERSION) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+    return CN_ERR_ABI;
+  }
+#ifdef CN_CU_R5_STAGE
+  if (sim->r5_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+#endif
+  if (!commits || !pins || pin_size != sizeof(CnV4Pin) ||
+      commit_size != sizeof(CnCuTrustedCommit)) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+    return CN_ERR_ARGS;
+  }
+  if (count != CN_V4_SLOTS || sim->cfg.setup_count != CN_V4_SLOTS) {
+    sim->v4_last_reject = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_ARGS;
+  }
+  if (!instances || instances > 4u) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_TARGET_CONTRACT_OR_PREDECESSOR_DIGEST;
+    return CN_ERR_ABI;
+  }
+  if (sim->cu_commits_bound && !sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+  if (!sim->cu_transport_only) {
+    sim->v4_last_reject = CN_V4_REJ_LIBRARY_CAPS_OR_RECEIPT_MISMATCH;
+    return CN_ERR_STATE;
+  }
+  if (sim->v4_target || sim->cu_attached || sim->drives) {
+    sim->v4_last_reject = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_STATE;
+  }
+  uint32_t reason = CN_V4_REJ_NONE;
+  const int pin_rc = cu_v4_validate_pins(sim->setups, commits, pins, count,
+                                         version, instances, &reason);
+  if (pin_rc != CN_OK) {
+    sim->v4_last_reject = reason;
+    return pin_rc;
+  }
+  const int rc =
+      cu_bind_impl(sim, CN_CU_ABI_VERSION, commit_size, commits, count, 4u);
+  if (rc != CN_OK) {
+    sim->v4_last_reject = cn_cu_rej_to_v4_reject(sim->cu_last_reject);
+    return rc;
+  }
+  std::memcpy(sim->v4_pin, pins, sizeof(sim->v4_pin));
+  sim->v4_target = instances;
+  sim->v4_last_reject = CN_V4_REJ_NONE;
+  return CN_OK;
+}
+
+int bp_cu_v4_attach(CnSim* sim, uint32_t version, const CnV4Upload* rows,
+                    uint32_t size, uint32_t count) {
+  if (!sim) return CN_ERR_ARGS;
+#if defined(CN_CU_EXEC_N1)
+  if (sim->exec_session) return CN_ERR_STATE;
+#endif
+  if (version != CN_V4_ABI_VERSION) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+    return CN_ERR_ABI;
+  }
+#ifdef CN_CU_R5_STAGE
+  if (sim->r5_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+#endif
+  if (!rows || size != sizeof(CnV4Upload)) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+    return CN_ERR_ARGS;
+  }
+  if (count != CN_V4_SLOTS) {
+    sim->v4_last_reject = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_ARGS;
+  }
+  if (sim->cu_commits_bound && !sim->v4_target) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_STATE;
+  }
+  if (!sim->v4_target || sim->cu_attached || sim->drives) {
+    sim->v4_last_reject = CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_STATE;
+  }
+  uint8_t tmp_tables[CN_V4_SLOTS][CN_V4_TABLE_MAX];
+  CnCuEnvelope envelopes[CN_V4_SLOTS];
+  uint32_t reason = CN_V4_REJ_NONE;
+  const int trc =
+      cu_v4_validate_tables(sim->v4_pin, rows, count, version, sim->v4_target,
+                            tmp_tables, envelopes, &reason);
+  if (trc != CN_OK) {
+    sim->v4_last_reject = reason;
+    return trc;
+  }
+  const int rc = cu_attach_impl(sim, CN_CU_ABI_VERSION, sizeof(CnCuEnvelope),
+                                envelopes, count);
+  if (rc != CN_OK) {
+    sim->v4_last_reject = cn_cu_rej_to_v4_reject(sim->cu_last_reject);
+    return rc;
+  }
+  for (uint32_t i = 0u; i < count; ++i)
+    std::memcpy(sim->v4_table[i], tmp_tables[i], sim->v4_pin[i].table_bytes);
+  sim->v4_last_reject = CN_V4_REJ_NONE;
+  return CN_OK;
+}
+
+int bp_cu_v4_read(CnSim* sim, uint32_t version, uint32_t slot, uint8_t* out,
+                  uint32_t bytes) {
+  if (!sim || !out || slot >= CN_V4_SLOTS) return CN_ERR_ARGS;
+  if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+  if (!sim->v4_target || !sim->cu_attached) return CN_ERR_STATE;
+  if (bytes != sim->v4_pin[slot].table_bytes) return CN_ERR_RANGE;
+  std::memcpy(out, sim->v4_table[slot], bytes);
+  return CN_OK;
+}
+
+int bp_cu_v4_last_reject(CnSim* sim, uint32_t version, uint32_t* out_reason) {
+  if (!sim || !out_reason) return CN_ERR_ARGS;
+  if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+  *out_reason = sim->v4_last_reject;
   return CN_OK;
 }
 #endif

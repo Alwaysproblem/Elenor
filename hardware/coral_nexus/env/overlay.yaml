@@ -655,6 +655,38 @@ entries:
     dst: sim/cabi/cu_program_policy_v3.yaml
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_exec_v4_check.c
+    dst: sim/cabi/cu_exec_v4_check.c
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cu_exec_v4_check.h
+    dst: sim/cabi/cu_exec_v4_check.h
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_exec_v4.json
+    dst: sim/cabi/cu_exec_v4.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_program_policy_v4.yaml
+    dst: sim/cabi/cu_program_policy_v4.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml
+    dst: sim/cabi/cu_v4_control_and_probe.yaml
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v5.json
+    dst: sim/cabi/CU_PROTOCOL_FREEZE.v5.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v6.json
+    dst: sim/cabi/CU_PROTOCOL_FREEZE.v6.json
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json
+    dst: sim/cabi/w5_c048_mode_tables_v1.json
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/verification/contracts/cu_exec_n1_candidate.h
     dst: sim/cabi/cu_exec_n1_candidate.h
     mode: add
