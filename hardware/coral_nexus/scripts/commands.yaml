@@ -70,6 +70,7 @@ commands:
           - hardware/coral_nexus/verification/matrix/test_cu_v4_traceability.py
           - hardware/coral_nexus/verification/contracts/test_cu_v4_contract.py
           - pipeline_validator/tests/test_cu_v4_values_and_policy.py
+          - pipeline_validator/tests/test_cu_v4_progress.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -104,6 +105,7 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_operation_transport.py
           - pipeline_validator/tests/test_cu_operation_policy.py
           - pipeline_validator/tests/test_cu_v4_values_and_policy.py
+          - pipeline_validator/tests/test_cu_v4_progress.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py

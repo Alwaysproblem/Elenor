@@ -486,3 +486,198 @@ def verify_recurrence_fp_ops(loop_report: Mapping[str, Any], kernel: Mapping[str
         f"recurrence requires {want} dynamic {op_form} op(s) ({steps} steps * {per_step}/step), "
         f"static loop audit found {got}",
       )
+
+
+V4_MAX_PATHS = 64
+V4_MAX_LOOP_ITERATIONS = 4096
+V4_MAX_TOTAL_STEPS = 16384
+_V4_GPR_WRITE_FORMS = frozenset({"lui", "addi", "add", "xor", "slli", "lhu", "vsetivli", "msettn"})
+_V4_DEFAULT_PARENTS = frozenset({"vtzero", "vtfmm.alt.tvv", "vtmv.v.t"})
+
+
+def require_v4_widen_capability(table_path: Path | None = None) -> None:
+  """Verify the T038 bit-oracle capability table before permitting v4 integer widening."""
+  from .binding_ir import H, PackageError, contract
+
+  path = (
+    table_path
+    if table_path is not None
+    else H / contract()["binding_manifest"]["rvv"]["instruction_coverage"]["table_path"]
+  )
+  try:
+    table = json.loads(path.read_bytes())
+  except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), str(exc)) from exc
+  if not isinstance(table, dict):
+    raise PackageError("COVERAGE_TABLE_MISMATCH", str(path), "expected a capability object")
+  try:
+    require_widen_capability(table)
+  except InstructionCoverageError as exc:
+    raise PackageError(exc.code, str(path), exc.detail) from exc
+
+
+def audit_v4_cfg(
+  words: Sequence[int],
+  forms: Sequence[str],
+  *,
+  single_instance: bool,
+  select_form: str = "nexus.cu.chain.select",
+  parent_forms: frozenset[str] = _V4_DEFAULT_PARENTS,
+) -> dict[str, Any]:
+  """Static v4 CFG audit: reducible forward bne + well-parenthesized bounded countdown loops."""
+  from .binding_ir import PackageError
+
+  def _fail_cfg(code: str, pc: int, detail: str) -> None:
+    raise PackageError(code, f"ELF.text+{pc:#x}", detail)
+
+  n_words = len(words)
+  if not n_words or len(forms) != n_words:
+    _fail_cfg("CU_TERMINATOR", 0, "empty or mismatched v4 instruction stream")
+
+  ret_count = 0
+  for i, op in enumerate(forms):
+    pc = 4 * i
+    if op == select_form:
+      if single_instance:
+        _fail_cfg("CU_N1_SELECTOR_FORBIDDEN", pc, "N=1 forbids nexus.cu.chain.select")
+      if i + 1 >= n_words or forms[i + 1] not in parent_forms:
+        _fail_cfg("CU_SELECT_PENDING", pc, "selector must immediately precede a matrix parent")
+    elif op == "nexus.task.ret":
+      ret_count += 1
+      rs = (words[i] >> 15) & 31
+      if rs != 0:
+        _fail_cfg("CU_TERMINATOR", pc, "nexus.task.ret operand must be zero")
+
+  if forms[-1] != "nexus.task.ret" or ret_count != 1:
+    _fail_cfg("CU_TERMINATOR", 4 * (n_words - 1), "exactly one terminal instruction, at the end")
+
+  back_loops: list[tuple[int, int, int]] = []
+  seen_headers: set[int] = set()
+  seen_tails: set[int] = set()
+  forward_branches: dict[int, int] = {}
+
+  for i, op in enumerate(forms):
+    if op != "bne":
+      continue
+    w = words[i]
+    pc = 4 * i
+    delta = _branch_delta(w)
+    if delta % 4 or delta == 0:
+      _fail_cfg("CU_UNPROVED_CONTROL_FLOW", pc, f"invalid bne displacement {delta}")
+    target = i + delta // 4
+    if not 0 <= target < n_words:
+      _fail_cfg("CU_UNPROVED_CONTROL_FLOW", pc, f"branch target {4 * target:#x} outside text")
+    if target > 0 and forms[target - 1] == select_form:
+      _fail_cfg(
+        "CU_UNPROVED_CONTROL_FLOW",
+        pc,
+        f"branch target {4 * target:#x} jumps between SELECT and matrix parent",
+      )
+    rs1 = (w >> 15) & 31
+    rs2 = (w >> 20) & 31
+    if delta < 0:
+      if rs2 != 0 or rs1 in (0, 2):
+        _fail_cfg("CU_UNPROVED_CONTROL_FLOW", pc, "backward bne must be countdown `bne reg, x0, header`")
+      if target in seen_headers or i in seen_tails:
+        _fail_cfg("CU_UNPROVED_CONTROL_FLOW", pc, "duplicate loop header or backedge")
+      seen_headers.add(target)
+      seen_tails.add(i)
+      back_loops.append((target, i, rs1))
+    else:
+      forward_branches[i] = target
+
+  # Well-parenthesized nesting with distinct counter registers (Blocker 6).
+  ordered_loops = sorted(back_loops, key=lambda x: x[0])
+  for idx_a, (h1, t1, r1) in enumerate(ordered_loops):
+    for h2, t2, r2 in ordered_loops[idx_a + 1 :]:
+      if t1 < h2:
+        continue
+      if h1 < h2 < t2 < t1:
+        if r1 == r2:
+          _fail_cfg(
+            "CU_UNPROVED_CONTROL_FLOW",
+            4 * t2,
+            f"nested loop reuses outer counter register x{r1}",
+          )
+        continue
+      _fail_cfg(
+        "CU_UNPROVED_CONTROL_FLOW",
+        4 * t2,
+        f"crossed/overlapping loops [{4 * h1:#x},{4 * t1:#x}] and [{4 * h2:#x},{4 * t2:#x}]",
+      )
+
+  # Forward branches cannot enter loop interior from outside or exit past its backedge.
+  for src, dst in forward_branches.items():
+    for h, t, _ in ordered_loops:
+      if src < h and h < dst <= t:
+        _fail_cfg(
+          "CU_UNPROVED_CONTROL_FLOW",
+          4 * src,
+          f"forward branch enters loop interior [{4 * h:#x},{4 * t:#x}] at {4 * dst:#x}",
+        )
+      if h <= src < t and dst > t:
+        _fail_cfg(
+          "CU_UNPROVED_CONTROL_FLOW",
+          4 * src,
+          f"forward branch exits loop [{4 * h:#x},{4 * t:#x}] past backedge to {4 * dst:#x}",
+        )
+
+  # Exact-once decrement per intra-loop path from header to tail (Blocker 6).
+  for h, t, reg in ordered_loops:
+    dec_word = (0xFFF << 20) | (reg << 15) | (reg << 7) | 0x13
+    dec_sites: set[int] = set()
+    for j in range(h, t):
+      op_j = forms[j]
+      if op_j in _V4_GPR_WRITE_FORMS and ((words[j] >> 7) & 31) == reg:
+        if words[j] != dec_word:
+          _fail_cfg(
+            "CU_UNPROVED_CONTROL_FLOW",
+            4 * j,
+            f"loop counter x{reg} modified by non-decrement {op_j}",
+          )
+        dec_sites.add(j)
+
+    # Forward-DAG DP over [h, t]: propagate reachable decrement counts capped at 2.
+    forward_targets = set(forward_branches.values())
+    reach: list[set[int]] = [set() for _ in range(t - h + 1)]
+    reach[0].add(0)
+    for j in range(h, t):
+      cur = reach[j - h]
+      if not cur:
+        continue
+      nxt_counts = {min(2, c + (1 if j in dec_sites else 0)) for c in cur}
+      if j in forward_branches:
+        dst = forward_branches[j]
+        # Recognize trivial unconditional skip: `addi r, x0, nonzero; bne r, x0, dst`.
+        unconditional = False
+        w_j = words[j]
+        b_rs1 = (w_j >> 15) & 31
+        b_rs2 = (w_j >> 20) & 31
+        if (
+          j > h
+          and j not in forward_targets
+          and b_rs2 == 0
+          and b_rs1 != 0
+          and forms[j - 1] == "addi"
+          and ((words[j - 1] >> 7) & 31) == b_rs1
+          and ((words[j - 1] >> 15) & 31) == 0
+          and (((words[j - 1] >> 20) ^ 0x800) - 0x800) != 0
+        ):
+          unconditional = True
+        reach[dst - h].update(nxt_counts)
+        if not unconditional:
+          reach[j + 1 - h].update(nxt_counts)
+      else:
+        reach[j + 1 - h].update(nxt_counts)
+
+    if reach[t - h] != {1}:
+      _fail_cfg(
+        "CU_UNPROVED_CONTROL_FLOW",
+        4 * t,
+        f"countdown counter x{reg} must decrement exactly once per loop path (got {sorted(reach[t - h])})",
+      )
+
+  return {
+    "loops": {h: (t, reg) for h, t, reg in ordered_loops},
+    "forward_branches": forward_branches,
+  }

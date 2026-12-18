@@ -12,8 +12,8 @@
 | --- | --- | --- | --- | --- | --- |
 | V4-01 | VERIFIED | — | `60f6300b` | `out/coral_nexus/V4-01/attempt-002/receipt.json` | APPROVED (R2: 0 blocker, 0 warning; R1 4B+3W fixed) |
 | V4-02 | VERIFIED | V4-01 | `f509ad20` | `out/coral_nexus/V4-02/attempt-002/receipt.json` | APPROVED x2 (R2: `V4CapacityOpsReview` + `V4CompatibilityReview`, 0 blockers; R1 5B+5W fixed) |
-| V4-03 | VERIFIED | V4-02 | V4-03 commit | `out/coral_nexus/V4-03/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 non-blocking warnings; pre-impl 4B+3W & R1 3B+2W fixed) |
-| V4-04 | NOT_STARTED | V4-03 | — | — | — |
+| V4-03 | VERIFIED | V4-02 | `21f3a5d3` | `out/coral_nexus/V4-03/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 non-blocking warnings; pre-impl 4B+3W & R1 3B+2W fixed) |
+| V4-04 | VERIFIED | V4-03 | V4-04 commit | `out/coral_nexus/V4-04/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 residual notes; pre-impl 7B+7W & R1 2B+4W fixed) |
 | V4-05 | NOT_STARTED | V4-03, V4-04 | — | — | — |
 | V4-06 | NOT_STARTED | V4-02, V4-05 | — | — | — |
 | V4-07 | NOT_STARTED | V4-06 | — | — | — |
@@ -62,3 +62,10 @@
 - 验证收据：`out/coral_nexus/V4-03/attempt-002/receipt.json`（`ruff` 0 错、`mypy` 0 错、`test_cu_v4_values_and_policy.py` 12 passed、`test_cu_progress.py + test_cu_package_build.py` 187 passed、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1883 passed / 0 failed、全量 `cn unit --suite cu` 65 passed / 0 failed，含 512 MiB `RLIMIT_AS` 内存边界与深度 16 三叉菱形 DAG 压力测试）。
 - 独立 Advisor（需求 + 代码，会话 `8a2b42a7-b6df-44c1-a265-077051d27aed`）：实现前设计审查 4B+3W 全部纳入，Round 1 提出 3 BLOCKER（段内前向/自引用误报 `CU_RANGE`、`submit()` 重复 incarnation/非出站/零长防护、`resolve()` 热缓存 `bool`/`float` 别名）与 2 WARNING 全部在 `attempt-002` 修复并回归验证，Round 2 裁定 **APPROVED（0 blockers，2 项非阻塞提醒）**。
 - 下一步可执行任务：**V4-04**（`cu_progress.py` / `cu_selection.py` / `cu_lifetime.py` / `cu_instruction_coverage.py` 扩展，支持 v4 `cu_progress_audit/v7`、P1-01/03/04、P2-01、事件 DAG、`source_locks` 释放与多链顺序验证）。
+
+### V4-04（VERIFIED）
+- 路径敏感进度与生命周期审计（`cn_cu_progress_audit/v7`）：在保持 v1/v2/v3 旧路径与 `legacy_rejection_sets` 零变更的前提下，分别扩展 `pipeline_validator/package/instruction_coverage.py`（`audit_v4_cfg()` 支持可约前向 `bne`、异计数器良括号嵌套倒数循环与循环内精确一次递减 DP，禁止 `SELECT` 与矩阵父指令间跳转及 N=1 选择器；`require_v4_widen_capability()` 门控通用拓宽）、`cu_lifetime.py`（`V4Cell`/`V4Memory` 元素级 2B/4B 追踪含半单元清零与跨 4B 分裂 `CU_DATA_PROVENANCE` 拦截；`V4FrameLifetime` 输入复用纪元覆盖 `pc_begin >= 0` 且防前向 `bne` 绕过；`overlapping_regions()` 拒绝区段空隙）、`cu_selection.py`（`V4PathBudget` 限 `64` 路径 / `16384` 总步，`V4Selection` 含域外 `first_bad` 硬件拒收检查）以及 `cu_progress.py`（`V4_VERSION = "cn_cu_progress_audit/v7"`、有符号步长与 `lui 0xFFFFF`、通用 `vzext.vf2 + vsll.vi 16` 拓宽、统一外部/本地 PRELOAD `source_locks` 含跨相 PRELOAD PC 窗拦截 `CU_OPERAND_WAIT` 与线性 MOVE 偏移对齐 `(l_start - frame_off) == (leaf_l2 - l2_off)` 防幽灵锁激活、独立 `first_group` 与预 OPEN C2 预装、`N=1` 无 `SELECT` 消歧、`last_use` 单开与切点后锁死、出站 MOVE 完成时失效重叠 `path_assumptions`）。
+- 测试与注册：`pipeline_validator/tests/test_cu_v4_progress.py` 新增 16 个机器码级参数化测试函数覆盖 Ex1/Ex4/Ex5、P1-01..04、P2-01、3 块 L/M/D、12×11×5 双家族尾块、跨相 PRELOAD PC 窗、合并预取+Frame 复用防幽灵锁与双层正例嵌套循环，并同步注册到 `commands.yaml` 的 `cu` 与 `contracts` 套件；新增 v4 拒收码仅登记于 `cu_v4_traceability.yaml` 的 `additive_package_rejection_codes`（矩阵 SHA-256：`8e3958182c000b2108f94e6b930a11dde0ebb2dfc06c7e7ae7d5dd4f0da83dde`）。
+- 验证收据：`out/coral_nexus/V4-04/attempt-002/receipt.json`（`ruff` 0 错、`mypy` 0 错、42 项 v4 目标测试全过、187 项 v3 回归全过、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1899 passed / 0 failed、全量 `cn unit --suite cu` 81 passed / 0 failed）。
+- 独立 Advisor（需求 + 代码，会话 `02b8bc0e-9ba4-4466-a9f3-565e0baa28a7`）：实现前设计审查 7B+7W 全部纳入；Checkpoint 5 Round 1 提出 2 BLOCKER（跨相 PRELOAD PC 窗逃逸、`on_inbound_wait` 缺失线性偏移对齐导致未来块幽灵锁）与 6 WARNING，在 `attempt-002` 全部修复 2B+4W 并补齐回归测试后，Round 2 裁定 **APPROVED（0 blockers，2 项保守 fail-closed 备注）**。
+- 下一步可执行任务：**V4-05**（`cu_kernel_build.py` 与 `binding_ir`/`cu_frame`/`cu_operation`/`cu_operand`/`seal` 扩展，支持 `cn_cu_setup_policy/v4` 打包、ELF 证明串联、`cn_cu_exec/v4` 表编码与 release 封签）。
