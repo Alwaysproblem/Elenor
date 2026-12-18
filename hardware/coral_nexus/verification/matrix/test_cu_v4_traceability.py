@@ -160,6 +160,20 @@ def test_rejects_missing_or_fabricated_legacy_rejection_code() -> None:
   with pytest.raises(TraceabilityError, match="fabricated/unknown rejection codes"):
     validate_traceability(doc3, repo=REPO)
 
+  doc4 = copy.deepcopy(_load())
+  doc4["legacy_versions_and_seals"]["version_families"]["new_cu_v4"]["additive_package_rejection_codes"][
+    "cu_policy_contract.py"
+  ].append("CU_TARGET")
+  with pytest.raises(TraceabilityError, match="duplicate legacy set"):
+    validate_traceability(doc4, repo=REPO)
+
+  doc5 = copy.deepcopy(_load())
+  doc5["legacy_versions_and_seals"]["version_families"]["new_cu_v4"]["additive_package_rejection_codes"][
+    "cu_policy_contract.py"
+  ].append("CU_FAKE_V4_CODE")
+  with pytest.raises(TraceabilityError, match="fabricated/unknown rejection codes"):
+    validate_traceability(doc5, repo=REPO)
+
 
 def test_rejects_legacy_row_filling_v4_requirements() -> None:
   for req_id in ("AT-01", "CU-04", "MAT-08", "P1-03"):

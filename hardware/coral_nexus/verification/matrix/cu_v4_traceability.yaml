@@ -116,6 +116,39 @@ legacy_versions_and_seals:
       build_flag: CN_BUILD_CU_V4=1
       observation_native_base: cn_cu_edges/v1
       role: new_cu_program_and_examples_family
+      additive_package_rejection_codes:
+        cu_policy_contract.py:
+          - CU_OPERAND_GROUP
+          - CU_OPERAND_SOURCE
+          - CU_PHASE_ORDER
+          - CU_POLICY_VERSION
+          - CU_V4_SEAL
+        cu_values.py:
+          - CU_CHAIN_SOURCE
+          - CU_DEAD_CHAIN
+          - CU_DIRECT_FP32_PASSTHROUGH
+          - CU_EVENT_CYCLE
+          - CU_OPERAND_SOURCE
+          - CU_OPERATION_MODE
+          - CU_OUTPUT_ALIGN
+          - CU_OUTPUT_ARITY
+          - CU_OUTPUT_CHAIN_ACC
+          - CU_OUTPUT_COVERAGE
+          - CU_OUTPUT_DTYPE
+          - CU_OUTPUT_EXPR_DEPTH
+          - CU_OUTPUT_EXPR_NODES
+          - CU_OUTPUT_LAYOUT
+          - CU_OUTPUT_OP
+          - CU_OUTPUT_SHAPE
+          - CU_OVERFLOW
+          - CU_PERMISSION
+          - CU_POLICY_CAPACITY
+          - CU_POLICY_VERSION
+          - CU_RANGE
+          - CU_SELECTION_DOMAIN
+          - CU_SLICE_CROSSING
+          - CU_TABLE
+          - CU_TABLE_EXTENT
     excluded_targets:
       - { name: cu_c2_n3_rvv, status: suspended_d_variant, executable: false }
       - { name: n4_unit_only, status: non_executable_quota_probe, executable: false }

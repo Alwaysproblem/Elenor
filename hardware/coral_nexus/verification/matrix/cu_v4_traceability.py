@@ -88,12 +88,7 @@ EXPECTED_NON_GOALS = frozenset(
     "no_multi_tile_g4_g5_or_gather_in_this_program",
   }
 )
-EXPECTED_VERDICT_ORDER = (
-  ("input_error", 3, 1),
-  ("FAIL", 1, 2),
-  ("INCOMPLETE", 2, 3),
-  ("PASS", 0, 4),
-)
+EXPECTED_VERDICT_ORDER = (("input_error", 3, 1), ("FAIL", 1, 2), ("INCOMPLETE", 2, 3), ("PASS", 0, 4))
 
 _CU_CODE_PATTERN = re.compile(r"['\"](CU_[A-Z0-9_]+)['\"]")
 
@@ -223,8 +218,7 @@ def _check_authority_and_seals(doc: dict[str, Any], repo: Path) -> None:
   families = _as_dict(legacy.get("version_families"), "version_families")
   v1_fam = _as_dict(families.get("legacy_cu_v1"), "version_families.legacy_cu_v1")
   _require(
-    v1_fam.get("exec_table") == "cn_cu_exec_n1_interface_candidate/v1",
-    "bad legacy_cu_v1 exec_table schema",
+    v1_fam.get("exec_table") == "cn_cu_exec_n1_interface_candidate/v1", "bad legacy_cu_v1 exec_table schema"
   )
   v2_fam = _as_dict(families.get("legacy_cu_v2"), "version_families.legacy_cu_v2")
   _require(
@@ -251,27 +245,34 @@ def _check_authority_and_seals(doc: dict[str, Any], repo: Path) -> None:
 
   rej = _as_dict(legacy.get("legacy_rejection_sets"), "legacy_rejection_sets")
   recorded_codes = _as_dict(rej.get("package_loader_codes"), "package_loader_codes")
+  v4_additive = _as_dict(
+    v4_fam.get("additive_package_rejection_codes", {}),
+    "version_families.new_cu_v4.additive_package_rejection_codes",
+  )
   live_codes = extract_live_package_codes(repo)
+  all_recorded_mods = set(recorded_codes) | set(v4_additive)
   _require(
-    set(recorded_codes) == set(live_codes),
+    set(recorded_codes) <= set(live_codes) and all_recorded_mods == set(live_codes),
     f"package_loader_codes module mismatch: "
-    f"missing={sorted(set(live_codes) - set(recorded_codes))}, "
-    f"extra={sorted(set(recorded_codes) - set(live_codes))}",
+    f"missing={sorted(set(live_codes) - all_recorded_mods)}, "
+    f"extra={sorted(all_recorded_mods - set(live_codes))}",
   )
   for mod, live in live_codes.items():
-    rec = _as_list(recorded_codes[mod], f"package_loader_codes.{mod}")
-    _require(len(rec) == len(set(rec)), f"duplicate rejection codes recorded for {mod}")
-    missing = sorted(set(live) - set(rec))
-    extra = sorted(set(rec) - set(live))
+    rec_legacy = _as_list(recorded_codes.get(mod, []), f"package_loader_codes.{mod}")
+    rec_v4 = _as_list(v4_additive.get(mod, []), f"additive_package_rejection_codes.{mod}")
+    _require(len(rec_legacy) == len(set(rec_legacy)), f"duplicate rejection codes recorded for {mod}")
+    _require(len(rec_v4) == len(set(rec_v4)), f"duplicate v4 additive rejection codes recorded for {mod}")
+    overlap = sorted(set(rec_legacy) & set(rec_v4))
+    _require(not overlap, f"v4 additive rejection codes duplicate legacy set for {mod}: {overlap}")
+    expected = set(rec_legacy) | set(rec_v4)
+    missing = sorted(set(live) - expected)
+    extra = sorted(expected - set(live))
     _require(not missing, f"legacy rejection codes missing for {mod}: {missing}")
     _require(not extra, f"fabricated/unknown rejection codes recorded for {mod}: {extra}")
 
   regs = _as_dict(rej.get("preserved_version_regressions"), "preserved_version_regressions")
   _require(regs.get("mixed_version_v3_as_v4") == "CU_POLICY_VERSION", "bad mixed_version pin")
-  _require(
-    regs.get("v3_selection_downgrade_v6_to_v5") == "CU_PROGRESS_MISMATCH",
-    "bad downgrade pin",
-  )
+  _require(regs.get("v3_selection_downgrade_v6_to_v5") == "CU_PROGRESS_MISMATCH", "bad downgrade pin")
   cosim_rej = _as_list(rej.get("cosim_reject_kinds"), "cosim_reject_kinds")
   _require(set(cosim_rej) == EXPECTED_REJECT_KINDS, "cosim_reject_kinds mismatch")
   r_controls = _as_list(rej.get("route_a_audit_controls_r1_to_r9"), "route_a_audit_controls_r1_to_r9")
@@ -341,12 +342,10 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
     dr = caps["drain_buffer_per_instance"]
     budgets = caps["action_and_event_budgets"]
     _require(
-      row.get("capabilities_sha256") == live["capabilities_sha256"],
-      f"{name}: capabilities_sha256 mismatch",
+      row.get("capabilities_sha256") == live["capabilities_sha256"], f"{name}: capabilities_sha256 mismatch"
     )
     _require(
-      row.get("physical_instance_count") == n == caps["physical_instance_count"],
-      f"{name}: N mismatch",
+      row.get("physical_instance_count") == n == caps["physical_instance_count"], f"{name}: N mismatch"
     )
     _require(row.get("tile_count") == 1 == caps["tile_count"], f"{name}: tile_count mismatch")
     _require(row.get("context_count") == 2 == caps["context_count"], f"{name}: context_count mismatch")
@@ -354,8 +353,7 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
     _require(row.get("task_limit") == expected_limit == caps["task_limit"], f"{name}: task_limit mismatch")
     _require(row.get("am_banks_per_instance") == am["banks"], f"{name}: am_banks_per_instance mismatch")
     _require(
-      row.get("am_bytes_per_bank") == am["payload_bytes_per_bank"],
-      f"{name}: am_bytes_per_bank mismatch",
+      row.get("am_bytes_per_bank") == am["payload_bytes_per_bank"], f"{name}: am_bytes_per_bank mismatch"
     )
     _require(
       row.get("operand_groups_per_instance") == op["groups"],
@@ -368,8 +366,7 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
     _require(row.get("drain_rows_per_instance") == dr["rows"], f"{name}: drain_rows_per_instance mismatch")
     _require(row.get("drain_row_bytes") == dr["row_bytes"], f"{name}: drain_row_bytes mismatch")
     _require(
-      row.get("moves_per_context") == budgets["moves_per_context"],
-      f"{name}: moves_per_context mismatch",
+      row.get("moves_per_context") == budgets["moves_per_context"], f"{name}: moves_per_context mismatch"
     )
     _require(
       row.get("action_table_entries") == budgets["action_table_entries"],
@@ -384,12 +381,10 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
       f"{name}: terminal_capacity mismatch",
     )
     _require(
-      row.get("rvv_service_variant") == "original" == caps["rvv_service_variant"],
-      f"{name}: rvv mismatch",
+      row.get("rvv_service_variant") == "original" == caps["rvv_service_variant"], f"{name}: rvv mismatch"
     )
     _require(
-      row.get("numeric_profile_id") == caps["numeric_profile_id"],
-      f"{name}: numeric profile mismatch",
+      row.get("numeric_profile_id") == caps["numeric_profile_id"], f"{name}: numeric profile mismatch"
     )
     _require(row.get("user_spm_per_bank") == mem["user_spm_per_bank"], f"{name}: user_spm mismatch")
     _require(
@@ -402,8 +397,7 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
     )
     _require(row.get("itcm_bytes") == mem["itcm_bytes"], f"{name}: itcm_bytes mismatch")
     _require(
-      row.get("slot_text_max_bytes") == mem["itcm_bytes"] // 2 == 4096,
-      f"{name}: slot_text_max mismatch",
+      row.get("slot_text_max_bytes") == mem["itcm_bytes"] // 2 == 4096, f"{name}: slot_text_max mismatch"
     )
     _require(row.get("dtcm_bytes") == mem["dtcm_bytes"], f"{name}: dtcm_bytes mismatch")
 
@@ -412,8 +406,7 @@ def _check_resources(doc: dict[str, Any], repo: Path) -> None:
   _require(inv.get("w1_credits_per_pair") == 2, "bad w1_credits_per_pair")
   _require(inv.get("w1_pair_sum_bound") == "sum(p_active) <= N", "bad w1_pair_sum_bound")
   _require(
-    inv.get("w1_terminal_sum_bound") == "sum(4 + 2*p_active) <= 2*N + 8",
-    "bad w1_terminal_sum_bound",
+    inv.get("w1_terminal_sum_bound") == "sum(4 + 2*p_active) <= 2*N + 8", "bad w1_terminal_sum_bound"
   )
   _require(inv.get("envelope_max_bytes") == 8192, "bad envelope_max_bytes")
   _require(inv.get("envelope_header_bytes") == 304, "bad envelope_header_bytes")
@@ -484,8 +477,7 @@ def _collect_all_rows(doc: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], s
     seen_ex_mode.add((ex, mode))
   expected_pairs = {(e, m) for e in EXPECTED_EXAMPLES for m in EXPECTED_MODES}
   _require(
-    seen_ex_mode == expected_pairs,
-    f"missing example/mode pairs: {sorted(expected_pairs - seen_ex_mode)}",
+    seen_ex_mode == expected_pairs, f"missing example/mode pairs: {sorted(expected_pairs - seen_ex_mode)}"
   )
 
   swaps = _as_list(mand.get("five_examples_slot_swap_controls"), "five_examples_slot_swap_controls")
@@ -515,8 +507,7 @@ def _collect_all_rows(doc: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], s
   _require(fm.get("mode") == "dual_2plus2_uninjected", "four_mac_gate must be dual_2plus2_uninjected")
   _require(fm.get("bookmark") == "FOUR_MAC", "four_mac_gate must declare FOUR_MAC bookmark")
   _require(
-    fm.get("required_distinct_instances") == [0, 1, 2, 3],
-    "four_mac_gate requires instances [0,1,2,3]",
+    fm.get("required_distinct_instances") == [0, 1, 2, 3], "four_mac_gate requires instances [0,1,2,3]"
   )
   _require(fm.get("required_distinct_tasks") == 2, "four_mac_gate requires 2 distinct Tasks")
   _require(fm.get("required_instances_per_task") == 2, "four_mac_gate requires 2 instances per Task")
@@ -705,10 +696,7 @@ def _check_traceability_and_cards(
     ref_ids: list[str] = []
     for rid in ref_rows:
       rid_s = _as_str(rid, f"{req_id}.rows[]")
-      _require(
-        rid_s.upper() not in FORBIDDEN_PADDING_TOKENS,
-        f"{req_id}: forbidden PASS padding {rid_s}",
-      )
+      _require(rid_s.upper() not in FORBIDDEN_PADDING_TOKENS, f"{req_id}: forbidden PASS padding {rid_s}")
       _require(rid_s in rows, f"{req_id}: unknown row id {rid_s}")
       ref_ids.append(rid_s)
       referenced_rows.add(rid_s)

@@ -978,3 +978,662 @@ def validate_r5_policy(
   if not 1 <= len(data) <= policy_capacity():
     raise PackageError("CU_POLICY_CAPACITY", "$", "cannot fit the T002 envelope")
   return data
+
+
+# ---------------------------------------------------------------------------
+# V4 (review_revision 6) policy contract, R6 seal gate, and projection helpers
+# ---------------------------------------------------------------------------
+
+V4_SCHEMA = "cn_cu_setup_policy/v4"
+V4_TARGETS = frozenset({"cu_c2_n1", "cu_c2_n2", "cu_c2_n3", QUAD_TARGET})
+V4_SEAL_SHA256 = "5cd09b5368a2f4f86c89a763b3956f23156d1abf2608c7e4f8943b4d8f740c16"
+_V4_HEADER = [
+  *_HEADER,
+  "entry_class",
+  "operations",
+  "views",
+  "chains",
+  "values",
+  "chain_inputs",
+  "outputs",
+  "last_use",
+]
+_V4_CHAIN_PRELOAD = [
+  "slice_k",
+  "first_group",
+  "a_view",
+  "b_view",
+  "a_offset",
+  "b_offset",
+  "a_stride",
+  "b_stride",
+  "load_a_begin",
+  "load_a_end",
+  "load_b_begin",
+  "load_b_end",
+  "a_ref",
+  "b_ref",
+]
+_V4_MAX_SOURCE_LOCKS = 32
+_V4_MIN_TABLE_WORDS = 36
+_V4_MAX_TABLE_WORDS = 1501
+
+
+def require_v4_interface() -> str:
+  """Require the exact verified V4-02 R6 seal; keeps R5 isolated."""
+  from hardware.coral_nexus.protocol import cu_freeze
+
+  try:
+    seal = cu_freeze.run("verify")
+  except (OSError, ValueError) as exc:
+    raise PackageError("CU_V4_SEAL", "cu_frame", "unverified V4 R6 interface") from exc
+  if hashlib.sha256(cu_freeze._bytes(seal)).hexdigest() != V4_SEAL_SHA256:
+    raise PackageError("CU_V4_SEAL", "cu_frame", "not the accepted V4 R6 seal")
+  return V4_SEAL_SHA256
+
+
+def v4_table_words(
+  bindings: int, actions: int, operations: int, views: int, chains: int, source_locks: int
+) -> int:
+  """Compute exact cn_cu_exec/v4 64-bit word count for one slot."""
+  return 13 + 3 * bindings + 14 * actions + 8 * operations + 6 * views + 24 * chains + 8 * source_locks
+
+
+def check_v4_table_capacity(
+  bindings: int, actions: int, operations: int, views: int, chains: int, source_locks: int
+) -> int:
+  """Enforce cn_cu_exec/v4 source-lock count (<= 32) and per-slot word cap (<= 1501 < 2^11)."""
+  if type(source_locks) is not int or not 0 <= source_locks <= _V4_MAX_SOURCE_LOCKS:
+    raise PackageError(
+      "CU_TABLE_EXTENT",
+      "source_locks",
+      f"source_lock_count {source_locks!r} exceeds {_V4_MAX_SOURCE_LOCKS}",
+    )
+  words = v4_table_words(bindings, actions, operations, views, chains, source_locks)
+  if not _V4_MIN_TABLE_WORDS <= words <= _V4_MAX_TABLE_WORDS:
+    raise PackageError(
+      "CU_TABLE_EXTENT",
+      "exec_table",
+      f"table words {words} outside [{_V4_MIN_TABLE_WORDS}, {_V4_MAX_TABLE_WORDS}]",
+    )
+  return words
+
+
+def project_v4_source_locks(policy: dict[str, Any]) -> list[dict[str, int]]:
+  """Project canonical deduplicated W4 source_locks[] matching cu_v4_codec.py bit-for-bit.
+
+  Deduplicates by (producer_kind, producer_ref, view, frame_offset, byte_length, value_id)
+  so same-version fanout merges while temporal Frame reuse across distinct value_ids emits
+  distinct source locks.
+  """
+  actions = policy["actions"]
+  events = policy["events"]
+  views = policy["views"]
+  chains = policy["chains"]
+  values = policy["values"]
+  chain_inputs = policy["chain_inputs"]
+  chain_events = [int(a["event"]) for a in actions if a["kind"] == "chain"]
+  event_masks = [sum(1 << int(d) for d in ev["after"]) for ev in events]
+
+  def _upstream_chain_event_mask(root_vid: int) -> int:
+    seen_v: set[int] = set()
+    stk = [root_vid]
+    mask = 0
+    while stk:
+      cur = stk.pop()
+      if cur in seen_v:
+        continue
+      seen_v.add(cur)
+      node = values[cur]
+      if node["op"] == "chain_acc":
+        mask |= 1 << chain_events[int(node["chain"])]
+      elif "in" in node:
+        for child in node["in"]:
+          stk.append(int(child))
+    return mask
+
+  lock_index: dict[tuple[int, int, int, int, int, int], int] = {}
+  locks: list[dict[str, int]] = []
+  fallback_flags: list[bool] = []
+  for c_idx, ch in enumerate(chains):
+    if ch["source"] == "vrf":
+      continue
+    ci = chain_inputs[c_idx]
+    for side, dim, src_key in (("a", int(ch["m"]), "a_src"), ("b", int(ch["n"]), "b_src")):
+      kind = 0 if ci[src_key] == "external" else 1
+      ref = int(ch[f"{side}_ref"])
+      v_idx = int(ch[f"{side}_view"])
+      f_off = int(views[v_idx]["offset"]) + int(ch[f"{side}_offset"])
+      span_len = (int(ch["k"]) - 1) * int(ch[f"{side}_stride"]) + 2 * dim
+      value_id = int(ci[side])
+      key = (kind, ref, v_idx, f_off, span_len, value_id)
+      if key not in lock_index:
+        if len(locks) >= _V4_MAX_SOURCE_LOCKS:
+          raise PackageError("CU_TABLE_EXTENT", "source_locks", "source_locks exceeds 32")
+        fallback = False
+        if kind == 0:
+          dep_mask = 1 << int(actions[ref]["event"])
+        else:
+          dep_mask = _upstream_chain_event_mask(value_id)
+          if dep_mask == 0:
+            dep_mask = event_masks[chain_events[c_idx]]
+            fallback = True
+        lock_index[key] = len(locks)
+        locks.append(
+          {
+            "producer_kind": kind,
+            "producer_ref": ref,
+            "view": v_idx,
+            "frame_offset": f_off,
+            "byte_length": span_len,
+            "depends_mask": dep_mask,
+            "consumer_chain_mask": 0,
+            "expected_reads": 0,
+          }
+        )
+        fallback_flags.append(fallback)
+      lid = lock_index[key]
+      if fallback_flags[lid]:
+        locks[lid]["depends_mask"] &= event_masks[chain_events[c_idx]]
+      locks[lid]["consumer_chain_mask"] |= 1 << c_idx
+      locks[lid]["expected_reads"] += int(ch["k"])
+  return locks
+
+
+def _span_within(sub_off: int, sub_len: int, sup_off: int, sup_len: int) -> bool:
+  return (
+    sub_len > 0
+    and sub_off >= sup_off
+    and (sub_off - sup_off) <= sup_len
+    and sub_len <= sup_len - (sub_off - sup_off)
+  )
+
+
+def validate_v4_policy(
+  policy: dict[str, Any],
+  *,
+  target: dict[str, Any],
+  expected_sha256: str,
+  text_bytes: int,
+  stack_low: int = 0,
+  stack_top: int = 0,
+) -> bytes:
+  """Validate a V4-02/V4-03 (cn_cu_setup_policy/v4) staging policy; never grants execution.
+
+  Explicitly requires cn_cu_setup_policy/v4 without version inference or R5 fallback,
+  validates all three independent size domains, delegates values/chain_inputs/outputs
+  to V4ValueGraph, checks joint event+value acyclicity and external preload binding/L2
+  containment, and verifies the caller's prior commitment digest.
+  """
+  from .cu_values import V4ValueGraph
+
+  if not isinstance(policy, dict):
+    raise PackageError("WRONG_TYPE", "$", "policy must be an object")
+  if policy.get("schema") != V4_SCHEMA:
+    raise PackageError(
+      "CU_POLICY_VERSION", "$.schema", f"expected {V4_SCHEMA}, got {policy.get('schema')!r}"
+    )
+  for req_v4 in ("values", "chain_inputs", "last_use"):
+    if req_v4 not in policy:
+      raise PackageError("CU_POLICY_VERSION", f"$.{req_v4}", f"v4 policy missing {req_v4}")
+  _fields(policy, _V4_HEADER, "$")
+
+  # Check 7888 B policy envelope early in O(len(policy)) before deeper graph work.
+  try:
+    data = canonical(policy)
+  except (TypeError, ValueError) as exc:
+    raise PackageError("WRONG_TYPE", "$", f"non-canonical JSON value: {exc}") from exc
+  if not 1 <= len(data) <= policy_capacity():
+    raise PackageError(
+      "CU_POLICY_CAPACITY", "$", f"canonical policy bytes {len(data)} exceeds {policy_capacity()}"
+    )
+
+  normative = _verified_target(target, V4_TARGETS)
+  caps = normative["capabilities"]
+  if caps.get("rvv_service_variant") != "original":
+    raise PackageError("CU_TARGET", "target", "V4 requires original RVV target")
+  entry_class = policy["entry_class"]
+  if (
+    type(entry_class) is not str
+    or entry_class != "cu_frame"
+    or "uce" not in caps["supported_entry_classes"]
+  ):
+    raise PackageError("CU_ENTRY_CLASS", "$.entry_class")
+
+  chain_action_count = _validate_sections(policy, normative, V4_SCHEMA)
+  frame = policy["frame_bytes"]
+  if caps["context_count"] * frame > normative["memory"]["user_spm_per_bank"]:
+    raise PackageError("CU_RANGE", "frame_bytes", "exceeds per-bank user SPM budget")
+
+  slot_bytes = normative["memory"]["itcm_bytes"] // len(slot_program_id_map())
+  _uint(text_bytes, slot_bytes, "text_bytes", 4)
+  if text_bytes & 3:
+    raise PackageError("CU_RANGE", "text_bytes", "text_bytes must be 4-byte aligned")
+
+  _uint(stack_low, frame, "stack_low")
+  _uint(stack_top, frame, "stack_top")
+  if stack_low != 0 or stack_top != 0:
+    if stack_low >= stack_top:
+      raise PackageError("CU_STACK", "stack_low", "nonempty stack requires stack_low < stack_top")
+    if stack_top & 15:
+      raise PackageError(
+        "CU_EXEC_STACK_ALIGNMENT", "stack_top", "nonempty stack_top must be 16-byte aligned"
+      )
+
+  bindings = policy["bindings"]
+  actions = policy["actions"]
+  events = policy["events"]
+  budgets = caps["action_and_event_budgets"]
+  action_cap = min(1 << 5, budgets["action_table_entries"])
+  if not 1 <= len(bindings) <= len(actions) <= action_cap:
+    raise PackageError("CU_TABLE_EXTENT", "bindings", "requires 1 <= len(bindings) <= len(actions) <= 32")
+
+  used_bindings: set[int] = set()
+  move_actions: list[tuple[int, dict[str, Any]]] = []
+  phase_actions: list[dict[str, Any]] = []
+  chain_actions: list[dict[str, Any]] = []
+  for i, action in enumerate(actions):
+    kind = action["kind"]
+    if kind == "move":
+      used_bindings.add(action["binding"])
+      move_actions.append((i, action))
+      if (action["l2_offset"] | action["frame_offset"] | action["byte_length"]) & 1:
+        raise PackageError("CU_MOVE_ALIGN", f"actions[{i}]", "move offsets and length must be BF16 aligned")
+      if stack_top and _overlaps(
+        action["frame_offset"], action["frame_offset"] + action["byte_length"], stack_low, stack_top
+      ):
+        raise PackageError("CU_STACK_OVERLAP", f"actions[{i}]", "move overlaps verified stack")
+    elif kind == "phase":
+      phase_actions.append(action)
+    elif kind == "chain":
+      chain_actions.append(action)
+  if len(used_bindings) != len(bindings):
+    raise PackageError("CU_UNUSED_BINDING", "bindings", "each binding must be used by at least one move")
+
+  views = _rows(policy["views"], "views")
+  if not 1 <= len(views) <= _R5_MAX_VIEWS:
+    raise PackageError("CU_TABLE_EXTENT", "views")
+  seen_views: set[tuple[int, int, int, int, bool, bool]] = set()
+  for i, view in enumerate(views):
+    path = f"views[{i}]"
+    _fields(view, _R5_VIEW_FIELDS, path)
+    offset = _uint(view["offset"], U32, path + ".offset")
+    length = _uint(view["byte_length"], U32, path + ".byte_length", 1)
+    if offset > frame or length > frame - offset:
+      raise PackageError("CU_RANGE", path, "view outside frame_bytes")
+    if stack_top and _overlaps(offset, offset + length, stack_low, stack_top):
+      raise PackageError("CU_STACK_OVERLAP", path, "view overlaps verified stack")
+    pc_begin = _uint(view["pc_begin"], text_bytes - 4, path + ".pc_begin", 0)
+    pc_end = _uint(view["pc_end"], text_bytes, path + ".pc_end", pc_begin + 4)
+    if (pc_begin | pc_end) & 3:
+      raise PackageError("CU_VIEW_PC", path, "view PC interval must be word aligned")
+    readable = _bool(view["readable"], path + ".readable")
+    writable = _bool(view["writable"], path + ".writable")
+    if not (readable or writable):
+      raise PackageError("CU_PERMISSION", path, "view must be readable or writable")
+    key = (offset, length, pc_begin, pc_end, readable, writable)
+    if key in seen_views:
+      raise PackageError("CU_DUPLICATE_VIEW", path)
+    seen_views.add(key)
+
+  for i, action in move_actions:
+    f0 = action["frame_offset"]
+    f1 = f0 + action["byte_length"]
+    need_write = action["direction"] == "l2_to_frame"
+    if action["carrier"] == "static_index":
+      ok = any(
+        (v["writable"] if need_write else v["readable"])
+        and v["offset"] <= f0
+        and f1 <= v["offset"] + v["byte_length"]
+        for v in views
+      )
+    else:
+      ok = any(
+        (v["writable"] if need_write else v["readable"])
+        and min(f1, v["offset"] + v["byte_length"]) >= (max(f0, v["offset"]) + 1) // 2 * 2 + 2
+        for v in views
+      )
+    if not ok:
+      raise PackageError("CU_PERMISSION", f"actions[{i}]", "no authorizing view matches move access")
+
+  pairs = policy["task_pairs"]
+  chains = _rows(policy["chains"], "chains")
+  operations = _rows(policy["operations"], "operations")
+  chain_inputs = _rows(policy["chain_inputs"], "chain_inputs")
+  last_use = policy["last_use"]
+  phase_chain_events: dict[int, set[int]] = {}
+
+  if pairs == 0:
+    if phase_actions or chain_actions or chains or operations or chain_inputs:
+      raise PackageError("CU_OPERATION_MODE", "task_pairs", "matrix rows forbidden when task_pairs == 0")
+    if not isinstance(last_use, dict) or last_use != {"mode": "none"}:
+      raise PackageError(
+        "CU_OPERATION_MODE", "last_use", "last_use must be {mode: none} when task_pairs == 0"
+      )
+  else:
+    if not phase_actions:
+      raise PackageError("CU_TABLE_EXTENT", "actions", "task_pairs >= 1 requires at least one phase action")
+    if not 1 <= len(chains) <= _R5_MAX_CHAINS or len(chains) != chain_action_count:
+      raise PackageError("CU_TABLE_EXTENT", "chains")
+    if len(chain_inputs) != len(chains):
+      raise PackageError("CU_POLICY_VERSION", "chain_inputs", "chain_inputs must be 1:1 with chains")
+    if not 3 * len(chains) <= len(operations) <= action_cap:
+      raise PackageError("CU_TABLE_EXTENT", "operations")
+
+    ancestors = _event_ancestors(events)
+    family_modes = {fam: _r5_enabled_modes(fam) for fam in _R5_FAMILY_STEPS}
+    geom = caps["block_geometry"]
+    tn_max = geom["logical_output_mn"][1]
+    k_block = geom["k_block"]
+    elem_bytes = geom["operand_element_bytes"]
+    group_bytes = caps["operand_groups_and_bytes_per_instance"]["payload_bytes_per_group"]
+    side_limit = group_bytes // 2
+
+    owned_phases: set[int] = set()
+    chain_meta: list[tuple[int, str, int, int | None]] = []
+    loads: list[tuple[int, int, int, int, range, int]] = []
+    for i, row in enumerate(chains):
+      path = f"chains[{i}]"
+      if not isinstance(row, dict):
+        raise PackageError("WRONG_TYPE", path, "expected an object")
+      if "source" not in row:
+        raise PackageError("MISSING_FIELD", path + ".source")
+      source = row["source"]
+      if type(source) is not str or source not in ("vrf", "preload"):
+        raise PackageError("CU_CHAIN_SOURCE", path + ".source")
+      _fields(row, _R5_CHAIN_COMMON if source == "vrf" else [*_R5_CHAIN_COMMON, *_V4_CHAIN_PRELOAD], path)
+      phase = _uint(row["phase"], len(phase_actions) - 1, path + ".phase")
+      phase_action = phase_actions[phase]
+      chain_action = chain_actions[i]
+      if chain_action["logical_slot"] >= phase_action["instances"]:
+        raise PackageError("CU_RANGE", path + ".phase", "chain logical_slot exceeds owning phase instances")
+      if not (ancestors[chain_action["event"]] & (1 << phase_action["event"])):
+        raise PackageError("CU_CHAIN_ORDER", path + ".phase", "chain event must causally depend on phase")
+      owned_phases.add(phase)
+      phase_chain_events.setdefault(phase, set()).add(chain_action["event"])
+
+      family = row["family"]
+      if type(family) is not str or family not in _R5_FAMILY_STEPS:
+        raise PackageError("CU_CHAIN_FAMILY", path + ".family")
+      enabled = family_modes[family]
+      tm_max = max(m["tm"] for m in enabled.values())
+      m_dim = _uint(row["m"], tm_max, path + ".m", 1)
+      n_dim = _uint(row["n"], tn_max, path + ".n", 1)
+      k_dim = _uint(row["k"], U32, path + ".k", 1)
+      m_mask = _uint(row["m_mask"], (1 << tm_max) - 1, path + ".m_mask", 1)
+      n_mask = _uint(row["n_mask"], (1 << tn_max) - 1, path + ".n_mask", 1)
+      if m_mask != (1 << m_dim) - 1:
+        raise PackageError("CU_CHAIN_MASK", path + ".m_mask", "m_mask must be low prefix (1 << m) - 1")
+      if n_mask != (1 << n_dim) - 1:
+        raise PackageError("CU_CHAIN_MASK", path + ".n_mask", "n_mask must be low prefix (1 << n) - 1")
+
+      slice_k: int | None = None
+      if source == "preload":
+        fg = row["first_group"]
+        if type(fg) is not int or fg not in (0, 1):
+          raise PackageError("CU_OPERAND_GROUP", path + ".first_group", "first_group must be 0 or 1")
+        sk_raw = row["slice_k"]
+        if type(sk_raw) is not int or not 1 <= sk_raw <= min(k_dim, k_block):
+          raise PackageError("CU_PRELOAD_OVERFLOW", path + ".slice_k", "slice_k out of bounds")
+        slice_k = sk_raw
+        a_row = elem_bytes * m_dim
+        b_row = elem_bytes * n_dim
+        if (
+          slice_k * a_row > side_limit
+          or slice_k * b_row > side_limit
+          or slice_k * (a_row + b_row) > group_bytes
+        ):
+          raise PackageError(
+            "CU_PRELOAD_OVERFLOW", path + ".slice_k", "slice exceeds operand group capacity"
+          )
+        a_view = views[_uint(row["a_view"], len(views) - 1, path + ".a_view")]
+        b_view = views[_uint(row["b_view"], len(views) - 1, path + ".b_view")]
+        if not a_view["readable"]:
+          raise PackageError("CU_PERMISSION", path + ".a_view", "preload A view must be readable")
+        if not b_view["readable"]:
+          raise PackageError("CU_PERMISSION", path + ".b_view", "preload B view must be readable")
+        a_off = _uint(row["a_offset"], U32, path + ".a_offset")
+        b_off = _uint(row["b_offset"], U32, path + ".b_offset")
+        a_stride = _uint(row["a_stride"], U32, path + ".a_stride", a_row)
+        b_stride = _uint(row["b_stride"], U32, path + ".b_stride", b_row)
+        if (a_off | b_off | a_stride | b_stride) & 1:
+          raise PackageError("CU_PRELOAD_ALIGN", path, "preload offsets and strides must be BF16 aligned")
+        # Overflow-free k-row check strictly BEFORE constructing range() or calling _strided_overlap
+        if (
+          a_off > a_view["byte_length"]
+          or a_row > a_view["byte_length"] - a_off
+          or (k_dim - 1) > (a_view["byte_length"] - a_off - a_row) // a_stride
+        ):
+          raise PackageError(
+            "CU_PRELOAD_OVERFLOW", path + ".a_offset", "preload A span exceeds view extent"
+          )
+        if (
+          b_off > b_view["byte_length"]
+          or b_row > b_view["byte_length"] - b_off
+          or (k_dim - 1) > (b_view["byte_length"] - b_off - b_row) // b_stride
+        ):
+          raise PackageError(
+            "CU_PRELOAD_OVERFLOW", path + ".b_offset", "preload B span exceeds view extent"
+          )
+        la_begin = _uint(
+          row["load_a_begin"], a_view["pc_end"] - 4, path + ".load_a_begin", a_view["pc_begin"]
+        )
+        la_end = _uint(row["load_a_end"], a_view["pc_end"], path + ".load_a_end", la_begin + 4)
+        lb_begin = _uint(
+          row["load_b_begin"], b_view["pc_end"] - 4, path + ".load_b_begin", b_view["pc_begin"]
+        )
+        lb_end = _uint(row["load_b_end"], b_view["pc_end"], path + ".load_b_end", lb_begin + 4)
+        if (la_begin | la_end | lb_begin | lb_end) & 3:
+          raise PackageError("CU_PRELOAD_PC", path, "preload PC intervals must be word aligned")
+        if _overlaps(la_begin, la_end, lb_begin, lb_end):
+          raise PackageError("CU_AMBIGUOUS_PRELOAD", path, "preload A and B PC intervals must be disjoint")
+
+        ci_row = chain_inputs[i]
+        if (
+          not isinstance(ci_row, dict)
+          or ci_row.get("a_src") not in ("external", "local")
+          or ci_row.get("b_src") not in ("external", "local")
+        ):
+          raise PackageError("CU_CHAIN_SOURCE", f"chain_inputs[{i}]", "invalid producer kind")
+        for side, view, delta, stride, width in (
+          ("a", a_view, a_off, a_stride, a_row),
+          ("b", b_view, b_off, b_stride, b_row),
+        ):
+          f_off = view["offset"] + delta
+          span_len = (k_dim - 1) * stride + width
+          ref_val = row[f"{side}_ref"]
+          if ci_row[f"{side}_src"] == "external":
+            a_ref = _uint(ref_val, len(actions) - 1, f"{path}.{side}_ref")
+            act = actions[a_ref]
+            if act["kind"] != "move" or act["direction"] != "l2_to_frame":
+              raise PackageError(
+                "CU_OPERAND_SOURCE", f"{path}.{side}_ref", "external ref must be inbound MOVE action"
+              )
+            if not _span_within(f_off, span_len, act["frame_offset"], act["byte_length"]):
+              raise PackageError(
+                "CU_OPERAND_SOURCE", f"{path}.{side}_ref", "preload span outside external MOVE frame span"
+              )
+          else:
+            w_ref = _uint(ref_val, len(views) - 1, f"{path}.{side}_ref")
+            wview = views[w_ref]
+            if not wview["writable"]:
+              raise PackageError(
+                "CU_OPERAND_SOURCE", f"{path}.{side}_ref", "local ref must be writable view"
+              )
+            if not _span_within(f_off, span_len, wview["offset"], wview["byte_length"]):
+              raise PackageError(
+                "CU_OPERAND_SOURCE", f"{path}.{side}_ref", "preload span outside local writable view"
+              )
+
+        event = chain_action["event"]
+        for view, delta, stride, width, begin, end in (
+          (a_view, a_off, a_stride, a_row, la_begin, la_end),
+          (b_view, b_off, b_stride, b_row, lb_begin, lb_end),
+        ):
+          lo = view["offset"] + delta
+          if lo & 1:
+            raise PackageError("CU_PRELOAD_ALIGN", path, "unaligned Frame source")
+          starts = range(lo, lo + k_dim * stride, stride)
+          for old_phase, old_event, pc0, pc1, old_starts, old_width in loads:
+            if old_phase != phase or old_event == event:
+              continue
+            if ancestors[event] & (1 << old_event) or ancestors[old_event] & (1 << event):
+              continue
+            if _overlaps(begin, end, pc0, pc1) and _strided_overlap(starts, width, old_starts, old_width):
+              raise PackageError("CU_AMBIGUOUS_PRELOAD", path)
+          loads.append((phase, event, begin, end, starts, width))
+      chain_meta.append((phase, family, k_dim, slice_k))
+
+    if len(owned_phases) != len(phase_actions):
+      raise PackageError("CU_UNUSED_PHASE", "chains", "every phase action must own at least one chain")
+
+    single_instance = caps["physical_instance_count"] == 1
+    min_pc = 0 if single_instance else 4
+    permissions: list[set[str]] = [set() for _ in chains]
+    mac_tks: list[set[int]] = [set() for _ in chains]
+    seen_ops: set[tuple[int, str, int, int, str]] = set()
+    n1_windows: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    for i, row in enumerate(operations):
+      path = f"operations[{i}]"
+      _fields(row, _R5_OPERATION_FIELDS, path)
+      chain = _uint(row["chain"], len(chains) - 1, path + ".chain")
+      phase, family, _, _ = chain_meta[chain]
+      step = row["step"]
+      if type(step) is not str or step not in _R5_FAMILY_STEPS[family]:
+        raise PackageError("CU_OPERATION_STEP", path + ".step")
+      mode = row["mode"]
+      enabled = family_modes[family]
+      if type(mode) is not str or mode not in _R5_FAMILY_STEPS[family][step] or mode not in enabled:
+        raise PackageError("CU_OPERATION_MODE", path + ".mode")
+      begin = _uint(row["pc_begin"], text_bytes - 4, path + ".pc_begin", min_pc)
+      end = _uint(row["pc_end"], text_bytes, path + ".pc_end", begin + 4)
+      if (begin | end) & 3:
+        raise PackageError("CU_OPERATION_PC", path, "parent PC interval must be word aligned")
+      op_key = (chain, step, begin, end, mode)
+      if op_key in seen_ops:
+        raise PackageError("CU_DUPLICATE_OPERATION", path)
+      seen_ops.add(op_key)
+      if single_instance:
+        bucket = n1_windows.setdefault((step, phase), [])
+        if any(_overlaps(begin, end, b0, b1) for b0, b1 in bucket):
+          raise PackageError("CU_N1_AMBIGUOUS_PARENT", path, "overlapping (step, phase) PC window on N=1")
+        bucket.append((begin, end))
+      permissions[chain].add(step)
+      if step == "mac":
+        mac_tks[chain].add(enabled[mode]["tk"])
+
+    for c, steps in enumerate(permissions):
+      if steps != _STEP_MODES.keys():
+        raise PackageError("CU_OPERATION_INCOMPLETE", "operations", f"chain {c} needs seed/mac/drain")
+      _, _, k_dim, slice_k = chain_meta[c]
+      if 1 not in mac_tks[c]:
+        if k_dim & 1:
+          raise PackageError("CU_CHAIN_TAIL_MODE", f"chains[{c}].k", "odd k requires a TK1 MAC mode")
+        if slice_k is not None and (slice_k & 1):
+          raise PackageError(
+            "CU_CHAIN_TAIL_MODE", f"chains[{c}].slice_k", "odd slice_k requires a TK1 MAC mode"
+          )
+
+    if not isinstance(last_use, dict) or "mode" not in last_use:
+      raise PackageError("CU_OPERATION_MODE", "last_use", "missing last_use.mode")
+    lu_mode = last_use["mode"]
+    if lu_mode == "whole_task":
+      _fields(last_use, ["mode"], "last_use")
+    elif lu_mode == "final_matrix_wait":
+      _fields(last_use, ["mode", "final_phase", "wait_events"], "last_use")
+      fp = _uint(last_use["final_phase"], len(phase_actions) - 1, "last_use.final_phase")
+      if fp != len(phase_actions) - 1:
+        raise PackageError(
+          "CU_PHASE_ORDER",
+          "last_use.final_phase",
+          f"final_phase {fp} must equal canonical terminal phase {len(phase_actions) - 1}",
+        )
+      raw_we = _rows(last_use["wait_events"], "last_use.wait_events")
+      if not raw_we:
+        raise PackageError("CU_OPERATION_INCOMPLETE", "last_use.wait_events", "wait_events cannot be empty")
+      parsed_we = [_uint(ev, len(events) - 1, f"last_use.wait_events[{j}]") for j, ev in enumerate(raw_we)]
+      if len(parsed_we) != len(set(parsed_we)) or parsed_we != sorted(parsed_we):
+        raise PackageError(
+          "CU_EVENT_PRODUCER", "last_use.wait_events", "wait_events must be sorted unique event IDs"
+        )
+      expected_ev = phase_chain_events.get(fp, set())
+      if set(parsed_we) != expected_ev:
+        raise PackageError(
+          "CU_OPERATION_INCOMPLETE",
+          "last_use.wait_events",
+          f"wait_events {parsed_we} must match final phase chain events {sorted(expected_ev)}",
+        )
+    else:
+      raise PackageError("CU_OPERATION_MODE", "last_use.mode", f"invalid last_use.mode {lu_mode!r}")
+
+  # Delegate values, chain_inputs, outputs, joint value acyclicity, and reachability to V4ValueGraph
+  graph = V4ValueGraph.from_policy(policy, bindings=bindings, chains=chains)
+
+  # Check external preload a_ref/b_ref binding & L2 span containment against unwrapped leaf
+  for c_idx, ch in enumerate(chains):
+    if ch["source"] != "preload":
+      continue
+    ci = chain_inputs[c_idx]
+    for side, s_key in (("a", "a_src"), ("b", "b_src")):
+      if ci[s_key] != "external":
+        continue
+      act = actions[int(ch[f"{side}_ref"])]
+      leaf = graph.unwrap_external_leaf(int(ci[side]))
+      if int(act["binding"]) != int(leaf["binding"]):
+        raise PackageError(
+          "CU_OPERAND_SOURCE",
+          f"chains[{c_idx}].{side}_ref",
+          f"external MOVE binding {act['binding']} != value leaf binding {leaf['binding']}",
+        )
+      act_l2 = int(act["l2_offset"])
+      act_len = int(act["byte_length"])
+      if leaf["op"] == "binding_in":
+        if not _span_within(int(leaf["offset"]), int(leaf["byte_length"]), act_l2, act_len):
+          raise PackageError(
+            "CU_OPERAND_SOURCE",
+            f"chains[{c_idx}].{side}_ref",
+            "binding_in L2 span outside external MOVE L2 extent",
+          )
+      else:
+        sbytes = int(leaf["slice_bytes"])
+        for off_val in leaf["offsets"]:
+          if not _span_within(int(off_val), sbytes, act_l2, act_len):
+            raise PackageError(
+              "CU_OPERAND_SOURCE",
+              f"chains[{c_idx}].{side}_ref",
+              "binding_select L2 span outside external MOVE L2 extent",
+            )
+
+  # Check joint (events.after U chain_value_deps) acyclicity
+  if chains:
+    combined_deps: list[set[int]] = [{int(d) for d in ev["after"]} for ev in events]
+    for c_idx, ci in enumerate(chain_inputs):
+      c_ev = int(chain_actions[c_idx]["event"])
+      up_chains = graph.direct_upstream_chain_indices(int(ci["a"])) | graph.direct_upstream_chain_indices(
+        int(ci["b"])
+      )
+      for up_c in up_chains:
+        combined_deps[c_ev].add(int(chain_actions[up_c]["event"]))
+    users: list[list[int]] = [[] for _ in events]
+    indeg = [0] * len(events)
+    for ev_i, parents in enumerate(combined_deps):
+      indeg[ev_i] = len(parents)
+      for p_ev in parents:
+        users[p_ev].append(ev_i)
+    ready = deque(i for i, d in enumerate(indeg) if d == 0)
+    done_cnt = 0
+    while ready:
+      done_cnt += 1
+      for usr in users[ready.popleft()]:
+        indeg[usr] -= 1
+        if indeg[usr] == 0:
+          ready.append(usr)
+    if done_cnt != len(events):
+      raise PackageError("CU_EVENT_CYCLE", "events", "joint event and chain value dependency cycle")
+
+  locks = project_v4_source_locks(policy)
+  check_v4_table_capacity(len(bindings), len(actions), len(operations), len(views), len(chains), len(locks))
+
+  if hashlib.sha256(data).hexdigest() != expected_sha256:
+    raise PackageError("CU_POLICY_DIGEST", "$", "not the trusted policy commitment")
+  return data

@@ -11,8 +11,8 @@
 | 卡号 | 状态 | 依赖 | 提交 | 收据路径 | 独立 Advisor（需求 + 代码） |
 | --- | --- | --- | --- | --- | --- |
 | V4-01 | VERIFIED | — | `60f6300b` | `out/coral_nexus/V4-01/attempt-002/receipt.json` | APPROVED (R2: 0 blocker, 0 warning; R1 4B+3W fixed) |
-| V4-02 | VERIFIED | V4-01 | V4-02 commit | `out/coral_nexus/V4-02/attempt-002/receipt.json` | APPROVED x2 (R2: `V4CapacityOpsReview` + `V4CompatibilityReview`, 0 blockers; R1 5B+5W fixed) |
-| V4-03 | NOT_STARTED | V4-02 | — | — | — |
+| V4-02 | VERIFIED | V4-01 | `f509ad20` | `out/coral_nexus/V4-02/attempt-002/receipt.json` | APPROVED x2 (R2: `V4CapacityOpsReview` + `V4CompatibilityReview`, 0 blockers; R1 5B+5W fixed) |
+| V4-03 | VERIFIED | V4-02 | V4-03 commit | `out/coral_nexus/V4-03/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 non-blocking warnings; pre-impl 4B+3W & R1 3B+2W fixed) |
 | V4-04 | NOT_STARTED | V4-03 | — | — | — |
 | V4-05 | NOT_STARTED | V4-03, V4-04 | — | — | — |
 | V4-06 | NOT_STARTED | V4-02, V4-05 | — | — | — |
@@ -54,4 +54,11 @@
 - 形式证明与对称编解码：`V4Spec.lean` / `V4Capacity.lean` 在 Lean 4.29.0 下冷重放通过（零警告、仅标准公理 `[propext, Classical.choice, Quot.sound]`、3/3 负变异体击杀，并绑定 `CapacityReview.Ledger` 16-row drain prefix 与 `W1 MATRIX_LAST_USE` 守恒/幂等性）；`cu_v4_codec.py` 与独立 C++17 `cu_exec_v4_table.h`（`-Wall -Wextra -Werror`）在 6 个正向量与 16 个负二进制向量上 100% 对称一致。
 - 验证收据：`out/coral_nexus/V4-02/attempt-002/receipt.json`（封签前：`cn sources verify` PASS、legacy `G1` 8/8 PASS、未签 `G1 --scope cu` exit 17 仅 `cu.seal` 失败、全量 `cn unit --suite contracts` 1871 passed / 0 failed、全量 `cn unit --suite cu` 53 passed / 0 failed；封签后：`cu_freeze.run("verify")` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、目标回归 316 passed、`ruff`/`mypy` 零错误）。
 - 独立双作用域 Advisor（需求 + 代码）：`V4CapacityOpsReview`（`bd5d969b-4464-40ac-8aac-3371758cf286`）与 `V4CompatibilityReview`（`a3ae6c6e-3d71-46ae-9e9b-58e25fa40d55`）Round 1 合计 5 BLOCKER + 5 WARNING 全部在 `attempt-002` 关闭，Round 2 均裁定 **APPROVED（0 blockers）**，并固化于 `cu_t002_signoff.v6.json`。
-- 下一步可执行任务：**V4-03**（v4 Loader / policy v4 / value DAG 静态证明器，含 `transpose`/`concat`/共享 DAG/独立 A/B 源/P1-01/02/03/04、P2-01 与 `cu_progress_audit/v7`）。
+- 下一步可执行任务：**V4-03**（v4 惰性坐标 DAG 与 `validate_v4_policy` 静态/符号验证器）。
+
+### V4-03（VERIFIED）
+- 惰性坐标 DAG 与输出证明器：`pipeline_validator/package/cu_values.py`（保留 v3 `Term`/`OutputProof` 零变更，新增 `CoordTerm`、`V4ValueGraph` 与 `V4OutputProof`），支持显式 `widen_bf16_fp32`/`narrow_rne`（禁止 `direct_fp32_passthrough`）、严格标量广播、2D `transpose`、双轴 `concat`、`binding_select`、联合 `values+chain_inputs+chain_acc` 无环/可达性检查、每段 `<= 32` 节点与深度 `<= 16` 限制、按 `(value_id, coord, selection_index)` 建键且上限 `<= 4096` 的有界 LRU 缓存（在缓存前先校验 `selection_index` 类型，非 int/负数抛 `CU_SELECTION_DOMAIN`），以及防重复 `(action, incarnation)`（`CU_OUTPUT_ORDER`）、非出站/零长 MOVE 拦截与完整覆盖率校验的多链/汇合/扇出输出证明。
+- Policy v4 契约与追溯矩阵：`pipeline_validator/package/cu_policy_contract.py`（保留 v1/v2/v3 与 `require_r5_interface()` 零变更，新增 `require_v4_interface()` 锁定 R6 封签 `5cd09b53...`、`validate_v4_policy()`、`project_v4_source_locks()` 与 `1501 words` 表容量检查，显式拒绝 `cu_c2_n3_rvv` 报 `CU_TARGET`）；`cu_v4_traceability.{yaml,py}` 在不改动 `legacy_rejection_sets` 的前提下以严格不相交的 `version_families.new_cu_v4.additive_package_rejection_codes` 登记新增 v4 拒收码（矩阵 SHA-256：`57c3e5e4ba1b216c56446b52accb5e8a046f74bcfb9d26c3670cf7daa2f37ed6`），并在 `commands.yaml` 将 `test_cu_v4_values_and_policy.py` 同时注册到 `cu` 与 `contracts` 套件。
+- 验证收据：`out/coral_nexus/V4-03/attempt-002/receipt.json`（`ruff` 0 错、`mypy` 0 错、`test_cu_v4_values_and_policy.py` 12 passed、`test_cu_progress.py + test_cu_package_build.py` 187 passed、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1883 passed / 0 failed、全量 `cn unit --suite cu` 65 passed / 0 failed，含 512 MiB `RLIMIT_AS` 内存边界与深度 16 三叉菱形 DAG 压力测试）。
+- 独立 Advisor（需求 + 代码，会话 `8a2b42a7-b6df-44c1-a265-077051d27aed`）：实现前设计审查 4B+3W 全部纳入，Round 1 提出 3 BLOCKER（段内前向/自引用误报 `CU_RANGE`、`submit()` 重复 incarnation/非出站/零长防护、`resolve()` 热缓存 `bool`/`float` 别名）与 2 WARNING 全部在 `attempt-002` 修复并回归验证，Round 2 裁定 **APPROVED（0 blockers，2 项非阻塞提醒）**。
+- 下一步可执行任务：**V4-04**（`cu_progress.py` / `cu_selection.py` / `cu_lifetime.py` / `cu_instruction_coverage.py` 扩展，支持 v4 `cu_progress_audit/v7`、P1-01/03/04、P2-01、事件 DAG、`source_locks` 释放与多链顺序验证）。
