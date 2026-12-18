@@ -39,3 +39,8 @@
 /hardware/coral_nexus/verification/oracle/selftest/scalar_vectors.json
 # Route A facts_only pre-registration YAML is byte-pinned (sha256 bound in 444 manifests and cu_abc_facts_plan.PREREG_SHA256).
 /hardware/coral_nexus/verification/matrix/cu_prereg_abc_facts_v1.yaml
+# V4-02 R6 sealed CU v4 protocol contracts and known vectors are byte-pinned in CU_PROTOCOL_FREEZE.v6.json.
+/hardware/coral_nexus/protocol/cu_program_policy_v4.yaml
+/hardware/coral_nexus/protocol/cu_exec_v4.json
+/hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml
+/hardware/coral_nexus/protocol/cu_exec_v4_known_vectors.json

@@ -68,6 +68,7 @@ commands:
           - hardware/coral_nexus/verification/unit/cu/test_cu_helper_order.py
           - hardware/coral_nexus/verification/unit/cu/test_exec_bind_rollback.py
           - hardware/coral_nexus/verification/matrix/test_cu_v4_traceability.py
+          - hardware/coral_nexus/verification/contracts/test_cu_v4_contract.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -97,6 +98,7 @@ commands:
           - hardware/coral_nexus/verification/contracts/test_cu_targets.py
           - hardware/coral_nexus/verification/contracts/test_cu_carriers.py
           - hardware/coral_nexus/verification/contracts/test_cu_freeze.py
+          - hardware/coral_nexus/verification/contracts/test_cu_v4_contract.py
           - hardware/coral_nexus/verification/contracts/test_cu_operation_carrier.py
           - hardware/coral_nexus/verification/contracts/test_cu_operation_transport.py
           - pipeline_validator/tests/test_cu_operation_policy.py

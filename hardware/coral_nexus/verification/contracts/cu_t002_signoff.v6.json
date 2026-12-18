@@ -1,0 +1,30 @@
+{
+  "blockers": [],
+  "candidate_sha256": "030b707feed7bce36833448d29dfc9e0136b6e86fe2bc0cfb047fa85c15b64d7",
+  "decisions": [
+    {
+      "blockers": [],
+      "candidate_sha256": "030b707feed7bce36833448d29dfc9e0136b6e86fe2bc0cfb047fa85c15b64d7",
+      "evidence_sha256": "19e87097156799bdcf38dd661fa4e54a4303331505ef1beb53312d97f344714a",
+      "finding": "I independently audited the revised V4-02 (review_revision 6, extending CU_PROTOCOL_FREEZE.v5.json) protocol specifications, Lean 4.29.0 formal specs/proofs, Python and C++17 codecs, known vectors, and Attempt-002 pre-seal evidence on disk against N4_Examples_and_Policy_v4_Plan.md (\u00a71\u2013\u00a76, \u00a78 V4-02), CU-01..08/AT-01..08, MAT-01..24, and R5 findings P1-01..P1-05 and P2-01. All Round-1 blockers and warnings are closed: the three independent size domains (7,888 B canonical policy envelope, 12,008 B / 1,501-word < 2^11 conservative exec table cap with 10,976 B / 1,372-word tight simultaneously-valid boundary at B=21, A=32, O=32, V=32, C=10, S=20, and 4,096 B per-slot ITCM text) are consistently derived and enforced; source_locks now separate temporal Frame-address reuse across distinct value_ids (six_chain_full_pool_dyn10: S=12, expected_reads=32 per lock, 564 words / 4,512 B, policy 7,193 B) from true same-version fanout (Ex5 shared local TK: 1 lock, expected_reads=64, cmask=0b1100, dep_mask=(1<<5)|(1<<6)), forbid zero-consumer rows, and freeze expected_reads as active K-row handoffs; direct FP32 passthrough from chain_acc is explicitly forbidden; last_use.final_phase == phase_count - 1 (with whole_task for mutually-exclusive conditional branches), nonempty phases, transitive chain-to-phase event dependence, independent first_group, and N=1 disjoint-PC dual-bank disambiguation without SELECT are frozen consistently across policy, exec table, control/probe specs (preserving cn_cu_edges/v1 and original RVV streams alongside P1 read-only side streams including mfe_w6), and symmetric Python/C++17 validators verified across 6 positive and 16 negative binary vectors plus policy DAG/U32 space-bound checks. V4Spec.lean and V4Capacity.lean discharge all obligations including CapacityReview.Ledger (2*N+8 < 2^5 and 16-row drain prefix), W1 MATRIX_LAST_USE conservation/idempotence/non-final no-op (with positive activePairs and V4-15 scope note for multi-cycle unacked cancel races), and reachable workload bounds using standard Lean axioms only with 3/3 mutants killed. Recorded Attempt-002 digests match candidate_sha256 030b707feed7bce36833448d29dfc9e0136b6e86fe2bc0cfb047fa85c15b64d7, r6_delta_members, legacy G1 (8/8 PASS), unapproved cu G1 (exit 17, cu.seal only), sources verify (PASS), unit contracts (1,871/0) and cu (53/0), and contracts/ruff/mypy checks; as a read-only audit, raw hashes, pytest, g++, and Lean were inspected rather than re-executed. This approval grants development verification permission for the V4-02 interface only and grants no production execution, physical N-way availability, D-variant enhanced RVV, vector-bridge widening, new ISA/machine bit encodings, or E3 performance threshold authority.",
+      "reviewer": "V4CapacityOpsReview",
+      "scope": "capacity_and_operations",
+      "verdict": "APPROVED"
+    },
+    {
+      "blockers": [],
+      "candidate_sha256": "030b707feed7bce36833448d29dfc9e0136b6e86fe2bc0cfb047fa85c15b64d7",
+      "evidence_sha256": "19e87097156799bdcf38dd661fa4e54a4303331505ef1beb53312d97f344714a",
+      "finding": "Independently audited V4-02 revision 6 (extending R5 seal 03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262) against N4_Examples_and_Policy_v4_Plan.md (\u00a73\u2013\u00a76, \u00a78 V4-02, \u00a79.2\u2013\u00a79.3) and attempt-002 pre-seal evidence. Confirmed all 26 inherited CS1/R2\u2013R5 frozen members (PROTOCOL_FREEZE.json, CU_PROTOCOL_FREEZE.v1..v5.json, cu_program_policy_v3.yaml, cu_exec_v3.json, cn_cu.h, configs/cu_c2_n1..n4.yaml, cu_c2_n3_rvv.yaml) remain byte-identical and isolated: require_r5_interface() and test_cu_helper_order.py strictly pin cu_freeze.verify_r5() and R5_PATH so R6 cannot be accepted as R5 and R5 tests pass pre-seal without an R6 seal. Confirmed strict v3/v4 version isolation across cn_cu_setup_policy/v4, cn_cu_exec/v4, cn_cu_progress_audit/v7, cu_exec_v4_n1..4, CN_BUILD_CU_V4=1, and V4Commit with zero new ISA/CSR machine bit allocations, unchanged cn_cu_edges/v1 native header, preserved RVV and additive mfe_w6 P1 side streams, preserved mixed-version/downgrade refusals, and explicit exclusion of cu_c2_n3_rvv and n4_unit_only. Verified .prettierignore covers all four byte-pinned v4 protocol artifacts, cu_freeze._verify_v4_measurements enforces authority flags, R6 delta, and full registered suite summaries (tested in test_cu_freeze.py), and pre-seal attempt-002 passed legacy G1 (8/8, exit 0), unapproved G1 --scope cu (exit 17, failing only cu.seal), sources verify (PASS), full cn unit --suite contracts (1871 passed, 28 skipped, 0 failed), full cn unit --suite cu (53 passed, 0 failed), contracts+ruff+mypy (263 passed), Lean proof + 3/3 killed mutants, and C++17 6 positive / 16 negative vectors. Scope is strictly bounded to development verification only (execution_authorized=false, performance_authorized=false, development_verification_only=true).",
+      "reviewer": "V4CompatibilityReview",
+      "scope": "compatibility",
+      "verdict": "APPROVED"
+    }
+  ],
+  "evidence_sha256": "19e87097156799bdcf38dd661fa4e54a4303331505ef1beb53312d97f344714a",
+  "extends_seal_sha256": "03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262",
+  "review_revision": 6,
+  "reviewer": "V4-02 dual-scope independent review (capacity_and_operations + compatibility)",
+  "schema": "cn_cu_independent_review/v1",
+  "verdict": "APPROVED"
+}

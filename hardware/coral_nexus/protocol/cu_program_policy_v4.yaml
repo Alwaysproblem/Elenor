@@ -1,0 +1,330 @@
+schema: cn_cu_setup_policy/v4
+review_revision: 6
+status: PRESEAL_NO_EXECUTION_AUTHORITY
+scope: >-
+  V4-02 revision 6 logical CU program policy and setup staging contract; grants development verification
+  permission ONLY upon dual-scope independent review and seal — never production execution, physical N-way
+  availability, enhanced RVV (D-variant), vector-bridge widening, new ISA encodings, or E3 performance thresholds
+predecessor: protocol/CU_PROTOCOL_FREEZE.v5.json
+predecessor_seal_sha256: 03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262
+targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4]
+excluded_targets:
+  - cu_c2_n3_rvv # suspended D-variant enhanced RVV
+  - n4_unit_only # non-executable quota-boundary probe only
+entry_class_map: { package: cu_frame, target: uce }
+
+related_versions:
+  policy: cn_cu_setup_policy/v4
+  progress_audit: cn_cu_progress_audit/v7
+  exec_table: cn_cu_exec/v4 # binary projection in protocol/cu_exec_v4.json
+  control_and_probe: cn_cu_v4_control_and_probe/v1 # source lock, first_group, END scope, MATRIX_LAST_USE, P1 probes
+  known_vectors: protocol/cu_exec_v4_known_vectors.json
+  observation_native_base: cn_cu_edges/v1 # preserved unchanged as native file header
+  observation_side_streams: cn_cu_v4_probe/v1 # separate versioned read-only P1 taps; no E3 thresholds
+  providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4]
+  build_flag: CN_BUILD_CU_V4=1
+  session_abi: 2
+  program_wire: v1 # unchanged; no metadata embedded in PROGRAM text
+  transport_envelope: protocol/cu_setup_v1.json
+
+compatibility:
+  legacy_frozen: >-
+    CS1 G1 v13 (protocol/PROTOCOL_FREEZE.json), R2..R5 (protocol/CU_PROTOCOL_FREEZE.v1.json..v5.json),
+    cn_cu_setup_policy/v1, cn_cu_setup_policy/v2, cn_cu_setup_policy/v3, cu_exec_v3.json, sim/cabi/cn_cu.h,
+    and all frozen carriers remain byte-identical
+  no_new_isa: >-
+    no new CSR, instruction, or bitfield encoding allocated outside protocol/cu_carriers.yaml and
+    protocol/cu_operation_v2.yaml; N >= 2 uses existing nexus.cu.chain.select (uimm5) per matrix parent;
+    N == 1 uses no selector instruction and authorizes dual-bank chains uniquely by disjoint
+    (phase, step, slot-relative parent_pc) windows
+  no_inferred_version: >-
+    callers select cn_cu_setup_policy/v4 explicitly (including pure-RVV task_pairs == 0 programs);
+    never infer version from omitted fields, config names, table length, or envelope headers;
+    never hijack R5 version == '3' or R5Commit; never silently fall back to v1, v2, or v3
+  preserved_regressions:
+    mixed_version_v3_as_v4: CU_POLICY_VERSION
+    v3_selection_downgrade_v6_to_v5: CU_PROGRESS_MISMATCH
+    old_library_with_v4_package: refused_fail_closed
+    new_library_downgrade_old_package: refused_fail_closed
+
+encoding: >-
+  compact sorted-key UTF-8 JSON matching pipeline_validator.package.binding_ir.canonical;
+  reject unknown or missing fields, duplicate keys, non-finite numbers, floats, and booleans where integers are required.
+  Indices and offsets are nonnegative. Count encoded UTF-8 bytes, not Unicode code points.
+
+policy_byte_acceptance:
+  envelope_contract: protocol/cu_setup_v1.json
+  envelope_max_bytes: 8192
+  envelope_header_bytes: 304
+  max_policy_bytes: 7888 # 8192 - 304
+  rule: >-
+    actual serialized canonical UTF-8 policy bytes must satisfy 1 <= len(bytes) <= 7888;
+    >= 7889 bytes MUST be rejected fail-closed before staging with no truncation, omission, or downgrade;
+    programs exceeding 7888 B must share DAG nodes or loop-shared dynamic_range actions rather than expanding the envelope
+  dual_slot_text_max_bytes: 4096 # target.memory.itcm_bytes (8192) / 2 per independently linked slot
+  exec_table_budget_independence: >-
+    projected cn_cu_exec/v4 table size (max 1501 words / 12008 B per slot) is bounded independently by row-count
+    formulas in protocol/cu_exec_v4.json, not by the 7888 B policy envelope or v3's 9528 B cap;
+    all three size domains (policy <= 7888 B, table <= 12008 B, slot text <= 4096 B) must hold independently
+
+commitment_and_epoch:
+  trusted_commitment: >-
+    SHA-256 of complete canonical policy bytes must match an independent prior trusted V4Commit bound to
+    exact (program_id, program_version, package_hash, program_epoch, slot_address, text_base, text_bytes,
+    text_sha256, entry_pc, target_sha256, policy_sha256, cu_progress_v7_sha256, table_sha256, table_bytes).
+    The session also pins explicit v4 versions, contract_sha256, predecessor R5 seal, library_sha256,
+    and build_receipt_sha256. Never trusted solely from the incoming envelope; never embedded in PROGRAM text
+  dual_derivation: >-
+    W5 links and derives policy, v7 progress proof, and v4 table independently per slot (A then B);
+    Loader independently reconstructs from actual CompiledProgram, actual_bindings, target, and ELF
+  program_epoch: >-
+    unsigned 64-bit little-endian monotonic generation (overflow: refuse_not_truncate, no silent wrap);
+    identity reuse requires quiescence evidence, never timeout
+  atomic_dual_slot: >-
+    validate slot A and slot B completely before publishing either shadow slot; any failure on slot B
+    (wrong epoch, truncated/trailing bytes, bad digest, version mismatch, bad count) leaves live slot A
+    untouched with zero retirements
+
+header_fields:
+  [
+    schema,
+    target_sha256,
+    entry_class,
+    frame_bytes,
+    bindings,
+    actions,
+    events,
+    task_pairs,
+    operations,
+    views,
+    chains,
+    values,
+    chain_inputs,
+    outputs,
+    last_use,
+  ]
+
+sections:
+  schema: exact string cn_cu_setup_policy/v4
+  target_sha256: >-
+    64-hex lowercase SHA-256 of canonical capabilities from an independently generated allowlisted target
+    in targets (cu_c2_n1..4, original RVV only); never recovered from the package or envelope
+  entry_class: exact string cu_frame; verified against target supported_entry_classes via entry_class_map (cu_frame -> uce)
+  frame_bytes: >-
+    uint32 in [1, 31744]; includes proven stack reservation; context_count * frame_bytes <= user_spm_per_bank (63488).
+    Stack [stack_low, stack_top) is strictly disjoint from all views, MOVEs, and scratch
+
+  bindings:
+    index: zero-based ordinal; 1 <= len(bindings) <= len(actions) <= 32
+    fields: [name, access, byte_length]
+    rules: >-
+      unique nonempty string name; access in [r, w, rw]; byte_length integer in [1, 2^32];
+      every binding has at least one MOVE; every writable (w or rw) binding is exactly partitioned by outputs
+
+  actions:
+    index: zero-based uimm5 selector; 1 <= len(actions) <= 32
+    move:
+      fields: [kind, carrier, binding, direction, l2_offset, frame_offset, byte_length, event]
+      carriers: [static_index, dynamic_range]
+      directions: [l2_to_frame, frame_to_l2]
+      rules: >-
+        overflow-free two-ended bounds in [0, frame_bytes] and [0, bindings[binding].byte_length];
+        positive BF16-aligned length; direction matches binding access; actual Frame span at submit
+        authorized by an active view (writable for inbound, readable for outbound)
+    phase:
+      fields: [kind, instances, event]
+      rules: >-
+        forbidden when task_pairs == 0; when task_pairs >= 1 requires >= 1 phase action with
+        1 <= instances <= task_pairs <= task_limit; atomic whole-phase grant or park, never partial grant;
+        every declared phase action MUST own >= 1 chain action
+    chain:
+      fields: [kind, logical_slot, bank, event]
+      rules: >-
+        forbidden when task_pairs == 0; 0 <= logical_slot < owning_phase.instances <= task_pairs;
+        0 <= bank < 2; total chain actions <= 10 (floor(32/3) for 3 step kinds within 32 operations);
+        every chain action event MUST causally depend (directly or transitively in events.after)
+        on its owning phase action event
+    event_bijection: "len(events) == len(actions) <= 32; exactly one static producer per event"
+
+  events:
+    index: zero-based logical event slot; 1 <= len(events) <= 32
+    fields: [after]
+    rules: >-
+      distinct valid indices < len(events); acyclic DAG; Context-local only; expresses causal ordering ONLY,
+      never authorizes reading an unproven value or infers VRF vs preload
+
+  task_pairs:
+    range: "integer in [0, task_limit] (N=1 -> 1, N=2 -> 1, N=3 -> 2, N=4 -> 2)"
+    vector_only_rule: >-
+      task_pairs == 0 requires zero phase actions, zero chain actions, chains == [], chain_inputs == [],
+      operations == [], and last_use == {mode: none}; writable bindings still require complete outputs proof
+    matrix_rule: >-
+      task_pairs >= 1 requires >= 1 phase action, 1 <= len(chains) == len(chain_inputs) == count(chain actions) <= 10,
+      and 3 * len(chains) <= len(operations) <= 32
+
+  operations:
+    index: zero-based ordinal; 0 <= len(operations) <= 32
+    fields: [chain, step, pc_begin, pc_end, mode]
+    steps: { seed: vtzero, mac: vtfmm.alt.tvv, drain: vtmv.v.t }
+    rules: >-
+      chain in 0..len(chains)-1; mode enabled in chains[chain].family only; 4-byte aligned half-open
+      [pc_begin, pc_end) within [0, actual_text_bytes <= 4096] (pc_begin >= 4 for N >= 2, >= 0 for N == 1);
+      every chain has >= 1 seed, mac, drain; no duplicate rows.
+      On N == 1 (no SELECT CSR), operations sharing (phase, step) across dual banks MUST have pairwise
+      disjoint slot-relative [pc_begin, pc_end) windows; ambiguous overlap is rejected (CU_N1_AMBIGUOUS_PARENT)
+
+  views:
+    index: zero-based logical Frame view ordinal; 1 <= len(views) <= 32
+    fields: [offset, byte_length, pc_begin, pc_end, readable, writable]
+    rules: >-
+      overflow-free inside [0, frame_bytes]; strictly disjoint from stack [stack_low, stack_top);
+      aligned half-open [pc_begin, pc_end) inside [0, actual_text_bytes]; readable or writable true;
+      same PC may address distinct authorized subregions across dynamic iterations (P1-01)
+
+  chains:
+    index: zero-based ordinal in exact chain-action order; 0 <= len(chains) <= 10
+    common_fields: [phase, source, family, m, n, k, m_mask, n_mask]
+    preload_only_fields:
+      [
+        slice_k,
+        first_group,
+        a_view,
+        b_view,
+        a_offset,
+        b_offset,
+        a_stride,
+        b_stride,
+        load_a_begin,
+        load_a_end,
+        load_b_begin,
+        load_b_end,
+        a_ref,
+        b_ref,
+      ]
+    sources: [vrf, preload]
+    families: [reference, c048_tm12]
+    vrf_rules: "source == vrf MUST omit all 14 preload_only_fields and grants no preload access"
+    preload_rules: >-
+      source == preload requires all 14 preload_only_fields;
+      first_group in {0, 1} independent of slice_index: operand_group g = (first_group + slice_index) mod 2 (P1-03);
+      1 <= slice_k <= min(k, 32); per-slice A and B payload <= 1024 B/side and <= 2048 B combined;
+      a_view/b_view readable; overflow-free k-row coverage inside view bounds;
+      a_ref/b_ref select independent per-side producer authority matching chain_inputs[c].a_src / b_src:
+      when 'external', ref indexes an inbound MOVE action in actions[];
+      when 'local', ref indexes a writable view in views[] covering the local producer span (never a forged MOVE);
+      load_a/load_b are aligned half-open PC windows inside [view.pc_begin, view.pc_end), disjoint for A vs B
+
+  values:
+    scope: >-
+      Loader-only bounded coordinate DAG (0 <= len(values) <= 128); authenticated in canonical policy bytes
+      but never expanded per-element into RTL execution tables
+    bounds:
+      max_value_nodes: 128
+      max_expr_depth: 16
+      max_nodes_per_segment: 32
+      max_paths: 64
+      max_loop_iterations: 4096
+      max_total_steps: 16384
+      max_coordinate_cache_entries: 4096
+    acyclic_rule: "values[i] may only reference node indices j < i (topologically ordered immutable DAG)"
+    lazy_space_contract: >-
+      check overflow-free offset <= limit and length <= limit - offset before any allocation;
+      never materialize lists/bitmaps/trees proportional to unverified U32 K, shape, or binding byte_length;
+      reject huge encodable dimensions (e.g. byte_length=4294967294, K=4294967295) with typed error in O(1) memory
+    leaves:
+      binding_in: { fields: [op, binding, offset, byte_length, dtype, shape, layout] }
+      binding_select:
+        {
+          fields:
+            [op, binding, offsets, slice_bytes, dtype, shape, layout, selector_binding, selector_offset],
+        }
+      const_fp32: { fields: [op, bits] }
+      const_bf16: { fields: [op, bits] }
+      chain_acc: { fields: [op, chain, occurrence] }
+    transforms:
+      layout_preserving:
+        copy: { arity: 1, rule: "bit-exact copy preserving provenance" }
+        layout_map: { arity: 1, fields: [op, in, layout], rule: "explicit bit-exact physical layout view mapping" }
+        transpose: { arity: 1, rule: "2D [R, C] -> [C, R]; resolve(transpose(x), r, c) = resolve(x, c, r)" }
+        concat:
+          {
+            min_arity: 2,
+            fields: [op, in, axis],
+            rule: "axis in {0, 1}; non-concat axis equal; identical dtype; prefix-extent coordinate resolution",
+          }
+      numeric:
+        widen_bf16_fp32: { arity: 1, dtype: "bf16 -> fp32", rule: "bit-exact widening (scalar slli 16 or general vzext.vf2 + vsll.vi 16)" }
+        narrow_rne: { arity: 1, dtype: "fp32 -> bf16", rule: "vfncvtbf16.f.f.w RNE under w3_numeric_profile_v1; never elided" }
+        fadd: { arity: 2, dtype: "(fp32, fp32) -> fp32" }
+        fsub: { arity: 2, dtype: "(fp32, fp32) -> fp32" }
+        fmul: { arity: 2, dtype: "(fp32, fp32) -> fp32" }
+        fdiv: { arity: 2, dtype: "(fp32, fp32) -> fp32" }
+        fmax: { arity: 2, dtype: "(fp32, fp32) -> fp32" }
+        fmacc: { arity: 3, dtype: "(fp32, fp32, fp32) -> fp32" }
+    direct_fp32_passthrough: >-
+      forbidden: a chain_acc(chain, occurrence) FP32 accumulator leaf may ONLY be consumed by narrow_rne
+      (or provenance-preserving copy/layout_map leading directly to narrow_rne); it MUST NEVER feed RVV FP32
+      arithmetic (fadd/fsub/fmul/fdiv/fmax/fmacc), transpose/concat, or another matrix chain without explicit
+      narrow_rne and chain settlement
+    layouts: [contiguous_row_major, k_major, vector_1d]
+
+  chain_inputs:
+    index: "1:1 with chains[]; len(chain_inputs) == len(chains) ([] iff task_pairs == 0)"
+    fields: [a, b, a_src, b_src]
+    producer_kinds: [external, local]
+    rules: >-
+      a and b index values[0..len(values)-1];
+      values[a] resolves to dtype=bf16, shape=[chains[c].k, chains[c].m];
+      values[b] resolves to dtype=bf16, shape=[chains[c].k, chains[c].n];
+      independent A/B producers (both external, both local, or mixed local+external);
+      joint value+event DAG connects chain_acc(c, occ) back to values[a] and values[b] and rejects cycles,
+      dead chains, unclaimed chain outputs, and unproven fanout
+
+  outputs:
+    index: "0 <= len(outputs) <= 32 ([] iff no writable binding)"
+    fields: [binding, l2_offset, byte_length, dtype, layout, shape, value_id]
+    rules: >-
+      value_id indexes values[0..len(values)-1] whose resolved dtype and shape match output declaration;
+      exact zero-gap, zero-overlap partition of [0, bindings[binding].byte_length) for every writable binding;
+      every declared chain occurrence must be settled and reachable along real consumption paths to final outputs
+
+  last_use:
+    modes: [none, whole_task, final_matrix_wait]
+    rules: >-
+      task_pairs == 0 MUST use {mode: none};
+      task_pairs >= 1 uses either {mode: whole_task} (holds W1 pairs until Task retire, matched control
+      and mandatory whenever P1-01 conditional branches have mutually-exclusive terminal matrix phases)
+      or {mode: final_matrix_wait, final_phase: p, wait_events: [e0, ...]};
+      for final_matrix_wait: final_phase MUST equal count(phase actions) - 1 (the single canonical terminal
+      phase in declaration order), wait_events is a nonempty sorted list of distinct event IDs covering EVERY
+      chain belonging to final_phase, and Loader proves no reachable CFG path after all wait_events succeed
+      can submit another matrix phase action;
+      intermediate phases (e.g. Ex5 Phase 0) MUST NEVER match final_phase or trigger MATRIX_LAST_USE
+
+reject_before_staging:
+  [
+    unknown_or_missing_field,
+    duplicate_json_key_or_noncanonical_type,
+    policy_bytes_exceed_7888,
+    exec_table_exceeds_1501_words_or_12008_bytes,
+    slot_text_exceeds_4096_bytes,
+    wrong_schema_target_entry_class_or_prior_digest,
+    version_inference_or_r5_hijack_attempt,
+    mixed_version_v3_as_v4_CU_POLICY_VERSION,
+    v3_selection_downgrade_CU_PROGRESS_MISMATCH,
+    excess_bindings_actions_events_operations_views_chains_values_source_locks_or_outputs,
+    task_pairs_zero_with_matrix_rows_or_nonzero_last_use,
+    matrix_k_zero_or_u32_dimension_overflow_without_oom,
+    unsupported_kind_carrier_source_family_layout_or_disabled_mode,
+    preload_fields_present_on_vrf_or_missing_on_preload,
+    invalid_first_group_outside_0_1_or_slice_group_overflow,
+    invalid_source_ref_or_forged_move_for_local_producer,
+    ambiguous_load_pc_or_view_out_of_frame_or_stack_overlap,
+    n1_selector_present_or_overlapping_n1_parent_pc_windows,
+    n_ge_2_missing_adjacent_selector_or_invalid_parent_pc,
+    value_dag_cycle_dead_chain_shape_axis_mismatch_or_elided_narrow_rne,
+    invalid_last_use_phase_incomplete_wait_mask_or_reachable_post_cutpoint_phase,
+    alias_lifetime_violation_or_unclosed_reader_reuse,
+    deadlock_self_lock_single_branch_uninitialized_or_unproved_cfg_progress,
+    epoch_mismatch_slot_b_corrupt_truncated_or_trailing_bytes,
+  ]

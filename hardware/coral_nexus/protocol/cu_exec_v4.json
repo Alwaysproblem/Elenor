@@ -1,0 +1,475 @@
+{
+  "schema": "cn_cu_exec/v4",
+  "status": "PRESEAL_NO_EXECUTION_AUTHORITY",
+  "review_revision": 6,
+  "scope": "V4-02 revision 6 CU v4 interface, binary table projection, and capacity contract. Grants development verification permission ONLY after dual-scope independent review and seal; grants no production execution authority, no physical N-way availability claim, no D/enhanced RVV, no vector-bridge widening, no new ISA or machine bit encodings, and no E3 performance thresholds.",
+  "current_provider_support_claimed": false,
+  "predecessor": {
+    "freeze_manifest": "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v5.json",
+    "t002_r5_candidate_sha256": "502a378ec5c25cf7f88364df9740473ce950906d62ebb6f81cb63878ea133777",
+    "t002_r5_seal_sha256": "03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262",
+    "legacy_seal_seq": 13,
+    "legacy_seal_sha256": "9920b459fbf8847a70e59fd21a3fec5f9ed42f38da8d50075914b1ae7c3ba939",
+    "unchanged_artifacts": [
+      "hardware/coral_nexus/protocol/PROTOCOL_FREEZE.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v1.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v2.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v3.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v4.json",
+      "hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v5.json",
+      "hardware/coral_nexus/protocol/cu_setup_v1.json",
+      "hardware/coral_nexus/protocol/cu_program_policy_v3.yaml",
+      "hardware/coral_nexus/protocol/cu_exec_v3.json",
+      "hardware/coral_nexus/sim/cabi/cn_cu.h"
+    ]
+  },
+  "versions": {
+    "policy_schema": "cn_cu_setup_policy/v4",
+    "policy_contract": "hardware/coral_nexus/protocol/cu_program_policy_v4.yaml",
+    "progress_schema": "cn_cu_progress_audit/v7",
+    "table_schema": "cn_cu_exec/v4",
+    "control_and_probe_contract": "hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml",
+    "known_vectors": "hardware/coral_nexus/protocol/cu_exec_v4_known_vectors.json",
+    "observation_native_base": "cn_cu_edges/v1",
+    "observation_side_streams": "cn_cu_v4_probe/v1",
+    "observation_scope": "facts_only_no_thresholds_no_e3",
+    "providers": [
+      "cu_exec_v4_n1",
+      "cu_exec_v4_n2",
+      "cu_exec_v4_n3",
+      "cu_exec_v4_n4"
+    ],
+    "build_flag": "CN_BUILD_CU_V4=1",
+    "session_abi": 2,
+    "program_wire": "v1_unchanged",
+    "package_entry_class": "cu_frame",
+    "target_entry_class": "uce",
+    "policy_encoding": "canonical_compact_sorted_utf8_json",
+    "policy_required_header_fields": [
+      "schema",
+      "target_sha256",
+      "entry_class",
+      "frame_bytes",
+      "bindings",
+      "actions",
+      "events",
+      "task_pairs",
+      "operations",
+      "views",
+      "chains",
+      "values",
+      "chain_inputs",
+      "outputs",
+      "last_use"
+    ]
+  },
+  "targets": {
+    "tile_count": 1,
+    "context_count": 2,
+    "rvv_service_variant": "original",
+    "entry_class": "uce",
+    "numeric_profile_id": "w3_bf16_fp32_rod_v1",
+    "supported": {
+      "cu_c2_n1": {
+        "provider": "cu_exec_v4_n1",
+        "config": "hardware/coral_nexus/configs/cu_c2_n1.yaml",
+        "capabilities_sha256": "2c24d3c6b5a5d65320acad20b944607f28aa4e7ab383a15314cf3b823c73689c",
+        "physical_instance_count": 1,
+        "task_limit": 1,
+        "terminal_capacity": 10,
+        "selection_mode": "unique_disjoint_pc_step_phase_dual_bank_no_selector"
+      },
+      "cu_c2_n2": {
+        "provider": "cu_exec_v4_n2",
+        "config": "hardware/coral_nexus/configs/cu_c2_n2.yaml",
+        "capabilities_sha256": "e05c18e205def63a7f6d5bbc5cfd838a51aa95e185e886c754a81d23474a841b",
+        "physical_instance_count": 2,
+        "task_limit": 1,
+        "terminal_capacity": 12,
+        "selection_mode": "nexus.cu.chain.select"
+      },
+      "cu_c2_n3": {
+        "provider": "cu_exec_v4_n3",
+        "config": "hardware/coral_nexus/configs/cu_c2_n3.yaml",
+        "capabilities_sha256": "de4a9e855d01f4dd674d6dae1048ea4f5c089b81f74f78a44a02985e5a65d80e",
+        "physical_instance_count": 3,
+        "task_limit": 2,
+        "terminal_capacity": 14,
+        "selection_mode": "nexus.cu.chain.select"
+      },
+      "cu_c2_n4": {
+        "provider": "cu_exec_v4_n4",
+        "config": "hardware/coral_nexus/configs/cu_c2_n4.yaml",
+        "capabilities_sha256": "0044fb9c7bdbc9db2c9e69e1112816cdbc5ea0bdcb22a0e43864eef39c257d7d",
+        "physical_instance_count": 4,
+        "task_limit": 2,
+        "terminal_capacity": 16,
+        "selection_mode": "nexus.cu.chain.select"
+      }
+    },
+    "excluded": {
+      "cu_c2_n3_rvv": "suspended D-variant enhanced RVV; excluded from V4 program",
+      "n4_unit_only": "non-executable quota probe only"
+    }
+  },
+  "table": {
+    "encoding": "concatenated_uint64_le_no_padding",
+    "word_bytes": 8,
+    "flag_encoding": "separate_u64_0_or_1_no_new_bitfields_or_enums",
+    "new_machine_bits_assigned": false,
+    "section_order": [
+      "header",
+      "bindings",
+      "actions",
+      "operations",
+      "views",
+      "chains",
+      "source_locks"
+    ],
+    "row_separation_rule": "Bindings, transport/control actions, matrix operation authorizations, Frame views, chain descriptors (with first_group and source-lock indices), and unified external/local source locks are disjoint table sections. Value DAG, chain_inputs semantic proofs, and outputs stay Loader-only.",
+    "sections": {
+      "header": {
+        "fields": [
+          "frame_bytes",
+          "stack_low",
+          "stack_top",
+          "task_pairs",
+          "binding_count",
+          "action_count",
+          "operation_count",
+          "view_count",
+          "chain_count",
+          "last_use_enable",
+          "last_use_phase",
+          "last_use_wait_mask",
+          "source_lock_count"
+        ],
+        "words_per_row": 13,
+        "bytes_per_row": 104,
+        "min_rows": 1,
+        "max_rows": 1,
+        "max_words": 13,
+        "max_bytes": 104,
+        "rule": "v3 9-word header plus last_use_enable (0/1), last_use_phase, last_use_wait_mask (32-bit event mask covering all chains of last_use_phase), and source_lock_count (0..32). Every declared phase MUST own >= 1 chain and every chain event MUST causally depend on its owning phase event. When task_pairs==0: operation_count=0, chain_count=0, last_use_enable=0, last_use_phase=0, last_use_wait_mask=0, source_lock_count=0. When last_use_enable==0: last_use_phase=0 and last_use_wait_mask=0. When last_use_enable==1: last_use_phase == phase_count - 1 (canonical terminal phase) and last_use_wait_mask != 0 equals the exact event bitmask of all chains owned by last_use_phase."
+      },
+      "bindings": {
+        "fields": ["readable", "writable", "byte_length"],
+        "words_per_row": 3,
+        "bytes_per_row": 24,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 96,
+        "max_bytes": 768,
+        "rule": "Unchanged from v3: 1 <= byte_length <= 2^32, readable/writable in {0,1} with readable+writable >= 1, binding_count <= action_count <= 32."
+      },
+      "actions": {
+        "fields": [
+          "inbound",
+          "outbound",
+          "phase",
+          "chain",
+          "dynamic_range",
+          "binding",
+          "l2_offset",
+          "frame_offset",
+          "byte_length",
+          "instances",
+          "logical_slot",
+          "bank",
+          "event",
+          "depends_mask"
+        ],
+        "words_per_row": 14,
+        "bytes_per_row": 112,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 448,
+        "max_bytes": 3584,
+        "rule": "Unchanged from v3: one-hot kind, acyclic depends_mask with high bits zero, 1:1 producer event bijection in [0, action_count), phase/chain forbidden when task_pairs==0."
+      },
+      "operations": {
+        "fields": [
+          "chain",
+          "is_seed",
+          "is_mac",
+          "is_drain",
+          "pc_begin",
+          "pc_end",
+          "mtype",
+          "vtype"
+        ],
+        "words_per_row": 8,
+        "bytes_per_row": 64,
+        "min_rows": 0,
+        "max_rows": 32,
+        "max_words": 256,
+        "max_bytes": 2048,
+        "rule": "Unchanged row width from v3. One-hot step, aligned half-open [pc_begin, pc_end) within slot text (pc_begin >= 4 for N>=2, >= 0 for N==1). On N==1, distinct rows sharing (phase, step) across dual AM banks MUST have pairwise disjoint [pc_begin, pc_end) intervals."
+      },
+      "views": {
+        "fields": [
+          "offset",
+          "byte_length",
+          "pc_begin",
+          "pc_end",
+          "readable",
+          "writable"
+        ],
+        "words_per_row": 6,
+        "bytes_per_row": 48,
+        "min_rows": 1,
+        "max_rows": 32,
+        "max_words": 192,
+        "max_bytes": 1536,
+        "rule": "Unchanged from v3: overflow-free inside frame_bytes, strictly disjoint from [stack_low, stack_top), aligned half-open PC range, readable or writable is 1."
+      },
+      "chains": {
+        "fields": [
+          "phase",
+          "preload",
+          "is_c048_tm12",
+          "m",
+          "n",
+          "k",
+          "m_mask",
+          "n_mask",
+          "slice_k",
+          "a_view",
+          "b_view",
+          "a_offset",
+          "b_offset",
+          "a_stride",
+          "b_stride",
+          "load_a_begin",
+          "load_a_end",
+          "load_b_begin",
+          "load_b_end",
+          "first_group",
+          "a_source_kind",
+          "a_source_lock",
+          "b_source_kind",
+          "b_source_lock"
+        ],
+        "words_per_row": 24,
+        "bytes_per_row": 192,
+        "min_rows": 0,
+        "max_rows": 10,
+        "max_words": 240,
+        "max_bytes": 1920,
+        "rule": "v3 19-word chain row plus first_group (0 or 1; g = (first_group + slice_index) mod 2), a_source_kind (0=external_move, 1=local_frame), a_source_lock (index in source_locks[]), b_source_kind, b_source_lock. Owning chain action MUST have logical_slot < owning_phase.instances and causally depend on its owning phase event. When preload==0 (vrf), all 16 preload fields (slice_k..b_source_lock) MUST be 0. When preload==1, source_lock_count > 0, both source_lock indices < source_lock_count, and each lock's producer_kind, view, consumer_chain_mask, and Frame span match and cover the chain's operand span."
+      },
+      "source_locks": {
+        "fields": [
+          "producer_kind",
+          "producer_ref",
+          "view",
+          "frame_offset",
+          "byte_length",
+          "depends_mask",
+          "consumer_chain_mask",
+          "expected_reads"
+        ],
+        "words_per_row": 8,
+        "bytes_per_row": 64,
+        "min_rows": 0,
+        "max_rows": 32,
+        "max_words": 256,
+        "max_bytes": 2048,
+        "rule": "Unified external/local producer lock entries for W4 ingress. Unused zero-consumer rows (consumer_chain_mask==0) are forbidden: every row MUST have consumer_chain_mask != 0 and expected_reads > 0, where expected_reads counts total active K-row handoffs across all consumers of that producer version (sum of chains[c].k per consumer side). Same-version fanout (identical producer, span, and value_id, e.g. Ex5 shared TK) merges into one lock summing expected_reads; temporal Frame-address reuse across distinct value_ids MUST emit distinct source_lock rows (never merging temporally distinct blocks). producer_kind in {0=external_move, 1=local_frame}; [frame_offset, frame_offset+byte_length) MUST lie inside readable views[view], lie inside actions[producer_ref]'s Frame span (kind 0) or writable views[producer_ref] (kind 1), and stay strictly disjoint from [stack_low, stack_top)."
+      }
+    },
+    "size_derivation": {
+      "words_formula": "13 + 3*binding_count + 14*action_count + 8*operation_count + 6*view_count + 24*chain_count + 8*source_lock_count",
+      "bytes_formula": "8 * (13 + 3*binding_count + 14*action_count + 8*operation_count + 6*view_count + 24*chain_count + 8*source_lock_count)",
+      "min_words_per_slot": 36,
+      "min_bytes_per_slot": 288,
+      "max_words_per_slot": 1501,
+      "max_bytes_per_slot": 12008,
+      "per_slot_word_index_bits_min": 11,
+      "per_slot_word_count_bits_min": 11,
+      "per_slot_word_width_note": "1501 < 2048 = 2^11: v4 worst-case per-slot word index (0..1500) and count (0..1501) remain strictly representable inside the existing 11-bit IDX_W=11 hardware width without expanding table address width.",
+      "program_slots": 2,
+      "max_words_two_slots": 3002,
+      "max_bytes_two_slots": 24016,
+      "limit_basis": "count_formula_not_envelope_bytes",
+      "exact_length_required": true,
+      "prior_version_comparison_bytes": {
+        "v1_max_per_slot": 4400,
+        "v2_max_per_slot": 6712,
+        "v3_max_per_slot": 9528,
+        "v4_max_per_slot": 12008
+      }
+    },
+    "reachable_workload_budgets": {
+      "ex1_pow_vector_only": {
+        "counts": { "B": 2, "A": 2, "O": 0, "V": 3, "C": 0, "S": 0 },
+        "table_words": 65,
+        "table_bytes": 520,
+        "frame_bytes": 3072,
+        "fits_7888_policy_envelope": true
+      },
+      "ex5_matmul_add_matmul_vrf": {
+        "counts": { "B": 5, "A": 11, "O": 12, "V": 9, "C": 4, "S": 0 },
+        "table_words": 428,
+        "table_bytes": 3424,
+        "frame_bytes": 11264,
+        "fits_7888_policy_envelope": true
+      },
+      "ex5_matmul_add_matmul_local_preload": {
+        "counts": { "B": 5, "A": 11, "O": 12, "V": 9, "C": 4, "S": 3 },
+        "table_words": 452,
+        "table_bytes": 3616,
+        "frame_bytes": 11264,
+        "fits_7888_policy_envelope": true
+      },
+      "six_chain_full_pool_dyn10": {
+        "counts": { "B": 3, "A": 10, "O": 18, "V": 3, "C": 6, "S": 12 },
+        "table_words": 564,
+        "table_bytes": 4512,
+        "frame_bytes": 12288,
+        "fits_7888_policy_envelope": true,
+        "note": "Uses 3 loop-shared dynamic_range MOVE actions (A, B, Y) + 1 phase + 6 chains = 10 actions with 12 distinct per-version source_locks (expected_reads=32 each; temporal half-buffer reuse C0/C2 and C3/C5 NEVER merges across value_ids) so canonical policy JSON stays under 7888 B (7193 B concat-out) without expanding the 8192 B setup envelope."
+      },
+      "tight_reachable_valid_table": {
+        "counts": { "B": 21, "A": 32, "O": 32, "V": 32, "C": 10, "S": 20 },
+        "table_words": 1372,
+        "table_bytes": 10976,
+        "frame_bytes": 31744,
+        "fits_7888_policy_envelope": false,
+        "note": "Tightest simultaneously-valid binary table when every binding has a move (B<=21 with 1 phase + 10 chains) and every source_lock has >=1 preload consumer (S<=2*C=20): 1372 words / 10976 B <= 1501 words / 12008 B conservative independent-section bound."
+      },
+      "six_chain_unrolled_25_static_moves_over_envelope": {
+        "counts": { "B": 3, "A": 25, "O": 18, "V": 3, "C": 6, "S": 12 },
+        "table_words": 774,
+        "table_bytes": 6192,
+        "frame_bytes": 12288,
+        "fits_7888_policy_envelope": false,
+        "expected_behavior": "REJECTED_FAIL_CLOSED_POLICY_ENVELOPE_OVERFLOW",
+        "note": "Demonstrates independence of the 7888 B policy envelope from the 12008 B table cap; table would fit 12008 B, but unrolled 25-action policy JSON (~9578 B) exceeds 7888 B and MUST be rejected without truncation or envelope expansion."
+      }
+    }
+  },
+  "independent_size_domains": {
+    "rule": "Per-slot table capacity (12008 B / 1501 words), setup policy envelope capacity (8192 B / 7888 B body), and linked ITCM slot geometry (4096 B per slot / 8192 B ITCM) are three independent limits; exceeding any one refuses staging atomically without truncation or fallback.",
+    "exec_table": {
+      "max_words_per_slot": 1501,
+      "max_bytes_per_slot": 12008,
+      "max_words_two_slots": 3002,
+      "max_bytes_two_slots": 24016
+    },
+    "setup_envelope": {
+      "schema": "cn_cu_setup/v1",
+      "envelope_max_bytes": 8192,
+      "envelope_header_bytes": 304,
+      "policy_body_max_bytes": 7888,
+      "max_envelopes": 8
+    },
+    "linked_text_geometry": {
+      "itcm_bytes": 8192,
+      "program_slots": 2,
+      "slot_bytes": 4096,
+      "slot_bases": [0, 4096],
+      "dtcm_bytes": 32768,
+      "user_spm_per_bank_bytes": 63488,
+      "system_reserved_spm_per_bank_bytes": 2048,
+      "frame_bytes_per_context_max": 31744,
+      "instruction_align_bytes": 4,
+      "stack_top_align_bytes": 16
+    }
+  },
+  "host_staging_and_atomic_refusal": {
+    "commit_type": "V4Commit",
+    "reuses_r5_commit_or_version3": false,
+    "session_abi": 2,
+    "staging_grants_execution": false,
+    "session_pins": [
+      "review_revision",
+      "policy_schema",
+      "progress_schema",
+      "table_schema",
+      "observation_native_base",
+      "observation_side_streams",
+      "contract_sha256",
+      "predecessor_sha256",
+      "library_sha256",
+      "build_receipt_sha256"
+    ],
+    "trusted_commit_fields": [
+      "program_id",
+      "program_version",
+      "package_hash",
+      "program_epoch",
+      "slot_address",
+      "text_base",
+      "text_bytes",
+      "text_sha256",
+      "entry_pc",
+      "target_sha256",
+      "policy_sha256",
+      "table_sha256",
+      "table_bytes",
+      "cu_progress_v7_sha256"
+    ],
+    "atomic_two_slot_rule": "Validate slot A and slot B completely (exact order A then B, matching program_epoch and target_sha256, independent digest recomputation, exact table_bytes, and all section/range/mode/first_group/source_lock/last_use invariants) before publishing either shadow slot. Any failure on slot B leaves prior live slots unchanged and retires zero instructions.",
+    "refusal_classes": [
+      "wrong_abi_version_or_struct_size",
+      "library_caps_or_receipt_mismatch",
+      "wrong_target_contract_or_predecessor_digest",
+      "uncounted_or_duplicate_slot_identity",
+      "placement_or_text_sha256_mismatch",
+      "partial_out_of_order_or_single_slot_corrupt_upload",
+      "policy_body_exceeds_7888_bytes",
+      "table_exceeds_12008_bytes_or_1501_words_or_count_cap",
+      "text_exceeds_4096_slot_bytes",
+      "truncated_or_trailing_table_bytes",
+      "mixed_v1_v2_v3_v4_policy_or_table",
+      "nonzero_preload_fields_on_vrf_chain",
+      "matrix_rows_or_last_use_when_task_pairs_zero",
+      "invalid_first_group_or_source_lock_reference",
+      "invalid_last_use_phase_or_incomplete_wait_mask",
+      "invalid_mode_family_step_or_disabled_mode",
+      "view_outside_frame_or_overlaps_stack",
+      "misaligned_or_out_of_text_pc_range",
+      "overlapping_n1_parent_pc_windows",
+      "unknown_duplicate_or_cyclic_event"
+    ]
+  },
+  "mode_families": {
+    "numeric_profile": {
+      "id": "w3_bf16_fp32_rod_v1",
+      "source": "hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml",
+      "sha256": "36c5aa5ee8556f48485a9a4f299eb1033e58f53167f85707837285600b2c23a0"
+    },
+    "reference": {
+      "is_c048_tm12": 0,
+      "source": "hardware/coral_nexus/protocol/w3_vme_mode_tables_v1.json",
+      "sha256": "c4808e3ada743c4c65d6776b8a1efd3ea9eb647045f0f40496d6bac8901df35a",
+      "seed_drain_mtype_vtype": [[16417, 210]],
+      "mac_mtype_vtype": [[16418, 457], [16450, 457]],
+      "disabled_mtype_vtype": [[16419, 192]]
+    },
+    "c048_tm12": {
+      "is_c048_tm12": 1,
+      "source": "hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json",
+      "sha256": "bb2150ec2bf6eaa729ae06002beffa2cc4d0a93eba1f11eb537180e58f281b72",
+      "seed_drain_mtype_vtype": [[12321, 210]],
+      "mac_mtype_vtype": [[12322, 457]],
+      "disabled_mtype_vtype": []
+    }
+  },
+  "w1_and_terminal_invariants": {
+    "base_credits_per_task": 4,
+    "credits_per_pair": 2,
+    "pair_sum_bound": "sum(p_active) <= N",
+    "terminal_sum_bound": "sum(4 + 2*p_active) <= 2*N + 8",
+    "context_slots": 2,
+    "max_concurrent_tasks": 2,
+    "last_use_does_not_add_third_task_slot": true,
+    "per_n_terminal_capacity": { "1": 10, "2": 12, "3": 14, "4": 16 }
+  },
+  "formal_targets": {
+    "spec": "hardware/coral_nexus/verification/formal/cu/V4Spec.lean",
+    "proof": "hardware/coral_nexus/verification/formal/cu/V4Capacity.lean",
+    "predecessor_spec": "hardware/coral_nexus/verification/formal/cu/CapacityReview.lean"
+  }
+}

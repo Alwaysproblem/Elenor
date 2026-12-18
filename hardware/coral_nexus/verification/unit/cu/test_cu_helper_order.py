@@ -126,7 +126,7 @@ def test_physical_table_cam_identity_and_revocation(tmp_path_factory):
 
 
 def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory):
-  cu_freeze.run("verify")
+  cu_freeze.verify_r5()
   _remaining(
     "r5_tables",
     ("top/cu_exec_tables.sv", "top/tb/tb_cu_r5_tables.sv"),
@@ -140,7 +140,7 @@ def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory
       "-I/rtl/scalar",
     ),
     headers=(
-      cu_freeze.SEAL,
+      cu_freeze.R5_PATH,
       H / "protocol/cu_exec_v3.json",
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "rtl/scalar/cu_r5_modes.svh",
@@ -225,7 +225,7 @@ def test_r5_publication_needs_live_owner_and_all_current_waits(tmp_path_factory)
     assert_markers=("CU_PUBLICATION_ASSERT",),
     host_sources=(
       Path(__file__),
-      cu_freeze.SEAL,
+      cu_freeze.R5_PATH,
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "protocol/generated/cn_offsets.svh",
     ),

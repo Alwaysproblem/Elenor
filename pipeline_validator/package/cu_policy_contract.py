@@ -93,7 +93,7 @@ def require_r5_interface() -> str:
   from hardware.coral_nexus.protocol import cu_freeze
 
   try:
-    seal = cu_freeze.run("verify")
+    seal = cu_freeze.verify_r5()
   except (OSError, ValueError) as exc:
     raise PackageError("CU_R5_SEAL", "cu_frame", "unverified R5 interface") from exc
   if hashlib.sha256(cu_freeze._bytes(seal)).hexdigest() != R5_SEAL_SHA256:

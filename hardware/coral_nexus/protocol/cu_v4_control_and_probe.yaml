@@ -1,0 +1,143 @@
+schema: cn_cu_v4_control_and_probe/v1
+review_revision: 6
+status: PRESEAL_NO_EXECUTION_AUTHORITY
+predecessor: protocol/CU_PROTOCOL_FREEZE.v5.json
+scope: >-
+  Defines the v4 device-visible control protocols (unified source lock, independent first_group,
+  narrowed END scope, versioned keyed MATRIX_LAST_USE functional receipt) and §6 read-only P1
+  side-stream observation schemas. Preserves native cn_cu_edges/v1 unchanged.
+
+unified_source_lock_protocol:
+  key_fields:
+    - owner # (task_key, tile_id, ctx_slot, ctx_generation)
+    - frame_generation # u64 monotonic per-slot Frame generation
+    - view # logical view index in views[]
+    - program_epoch # u64 monotonic program residency epoch
+    - producer_kind # 0=external_move, 1=local_frame
+    - producer_version # move_seq for external_move; settled writer-window version for local_frame
+    - span # [frame_offset, frame_offset + byte_length)
+  external_move_rules:
+    - requires settled inbound MOVE with matching binding/Frame generation, complete L1 write, durable W6 success, and consumed WAIT
+    - release occurs only after EVERY declared consumer (ordinary load, PRELOAD read, cross-line fragment) closes its real read response handoff
+    - shared read-only input (e.g. A across two chains) MUST NOT be released by the first reader
+  local_frame_rules:
+    - established by trusted writable view window, actual store byte-enables covering the span, bank visibility receipt, and settled upstream chain END+WAIT (if sourced from matrix drain)
+    - MUST NOT forge a synthetic MOVE ID or equate a single address hit with full-span byte coverage
+    - ordinary VLE loads hitting the same address MUST NOT be hijacked by PRELOAD ingress windows
+  consumer_plan_rules:
+    - reader set derived from proved per-version consumption plan across (chain, side, k_row, effective_bytes)
+    - future blocks reusing the same address cannot be credited against an older producer version
+    - untaken branch consumers MUST NOT leave permanent dangling references
+    - cross-line requests reassemble aligned valid bytes per instruction; duplicate, out-of-order, stale-generation, or missing half-line MUST NOT mark row ready
+
+independent_first_group_protocol:
+  formula: "operand_group = (first_group + slice_index) mod 2"
+  first_group_domain: [0, 1]
+  non_substitutable_identity_tuple: [block, chain_incarnation, slice_index, group_generation]
+  rules:
+    - first_group is explicit per PRELOAD chain and independent of slice_index (P1-03)
+    - preloading C2 into G0 after C0's last input consume settles MUST NOT allocate a third AM bank
+    - group overwrite requires last consumer handoff, final-step matched VMERT, and zero prior references on that group
+    - C0 final drain return, END, W6 durability, matched WAIT, and old access settlement MUST precede AM0 reopen for C2
+
+narrowed_end_obligation_scope:
+  key_fields: [owner, parent_tag, bank, dest_span, old_txn_snapshot]
+  must_wait_for:
+    - related chain compute commit (exact [0, K) MAC partition)
+    - related drain initiation, row delivery, and VRF/Frame return
+    - related destination store bank visibility
+    - conflicting accesses overlapping the chain's destination span
+  must_not_wait_for:
+    - disjoint next-block prefetch MOVE of the same Context
+    - peer Context MOVE or matrix operations
+    - outbound MOVE/WAIT that can only legally issue after END completes
+  cancel_and_task_drain_separation: >-
+    cancel and Task-global retirement retain full global drain semantics and NEVER reuse the narrowed
+    chain-END success predicate
+
+matrix_last_use_receipt_protocol:
+  schema: cn_cu_matrix_last_use/v1
+  channel: functional_w3_to_w1_only # NEVER read from probes, PC watch, or retirement edge guesswork
+  width_framing_note: >-
+    min_logical_domain_bits specifies minimum logical value representability only; no wire or CSR
+    machine bit-fields are allocated outside frozen carriers (consistent with cu_exec_v4.json).
+  fields:
+    schema_version: { min_logical_domain_bits: 16, exact_value: 1 }
+    task_key: { min_logical_domain_bits: 64, signedness: unsigned }
+    tile_id: { min_logical_domain_bits: 16, signedness: unsigned }
+    ctx_slot: { min_logical_domain_bits: 1, domain: [0, 1] }
+    ctx_generation: { min_logical_domain_bits: 64, signedness: unsigned }
+    program_epoch: { min_logical_domain_bits: 64, signedness: unsigned }
+    frame_generation: { min_logical_domain_bits: 64, signedness: unsigned }
+    phase_generation: { min_logical_domain_bits: 64, signedness: unsigned }
+    ticket_key: { min_logical_domain_bits: 64, signedness: unsigned }
+    release_seq: { min_logical_domain_bits: 64, signedness: unsigned, rule: "monotonic nonzero per ticket; idempotent on exact repeat" }
+    granted_pairs: { min_logical_domain_bits: 2, domain: [1, 2] }
+    released_pairs: { min_logical_domain_bits: 2, domain: [1, 2], rule: "must equal granted_pairs" }
+    released_terminal_credits: { min_logical_domain_bits: 4, rule: "exact 2 * released_pairs; base 4 Task credits retained until retire" }
+  preconditions_before_emit:
+    - header.last_use_enable == 1
+    - current phase ordinal == header.last_use_phase (intermediate phases such as Ex5 Phase 0 NEVER match)
+    - every event bit in header.last_use_wait_mask has succeeded durably via W6 WAIT
+    - phase_release has completed with zero pending SELECT, zero live AM/operand-group/parent refs, and related writebacks closed
+    - Task matrix entry gate is irreversibly locked against any subsequent matrix phase submission
+  delivery_and_conservation_rules:
+    - backpressurable valid/ready channel with guaranteed forward progress independent of peer Task admission
+    - sender holds payload stable until ack; MUST NOT re-emit under a new release_seq before ack
+    - duplicate receipt with identical (owner, ticket_key, release_seq) is idempotent (zero additional credit return)
+    - stale ctx_generation, mismatched ticket_key, or wrong released_pairs/credits is rejected with zero credit change
+    - atomic settlement with cancel, rollback, and Task retire on the single W1 ticket (undo uncommitted return; retire clears remaining base credits only)
+    - W1 invariants preserved at every step: sum(p_active) <= N, sum(4 + 2*p_active) <= 2*N + 8, active_tasks <= 2 (2 occupied Context slots NEVER admit a 3rd Task)
+    - hardware W3 funded and issue_budget reflect matrix lockout synchronously with W1 ticket state
+
+read_only_observation_streams_s6:
+  native_base_header: cn_cu_edges/v1 # preserved verbatim; NEVER overwrite with exec_v3's cn_cu_edges/v2 logical label
+  side_stream_family: cn_cu_v4_probe/v1
+  common_rules:
+    sampling_point: single_P1_dut_posedge
+    display_scale: "1 us = 1 DUT posedge (Chrome ts = edge, Perfetto SQL ts = 1000 * edge ns)"
+    edge_counter_bits: 32
+    at_max_accepted: 4294967295
+    overflow_or_truncation_verdict: INCOMPLETE
+    non_interference: >-
+      all new taps are strictly read-only: MUST NOT generate ready, alter issue/arbitration/reclaim timing,
+      expand bandwidth, or perturb functional outputs, flags, or retirements between normal and passive runs
+    lossless_id_encoding: "64-bit IDs, masks, and bitwise payloads encoded as lossless strings alongside numeric counters"
+  preserved_original_rvv_streams:
+    - { schema: cn_probe_rvv_service/v1, file: probe/rvv_service.jsonl, role: "original RVV lane config, issue, return, writeback, and flags" }
+    - { schema: cn_probe_rvv_falu_uop/v1, file: probe/rvv_falu_uop.jsonl, role: "original RVV FALU micro-op execution and flags" }
+    - { schema: cn_probe_rvv_supply/v1, file: probe/rvv_supply.jsonl, role: "original RVV operand/result supply and backpressure" }
+  streams:
+    w4_payload:
+      schema: cn_cu_v4_w4_payload/v1
+      file: probe/w4_payload.jsonl
+      required_fields:
+        [edge, owner, frame_generation, path_kind, req_id, bank, addr, byte_mask, byte_enable, payload_hex, resp_status, visible, last_reader_close]
+      note: "Closes the payload gap in legacy cn_rvv_service_probe.inc by tapping real request, bank accept, vector return, and VRF/PE consumption."
+    w1_budget:
+      schema: cn_cu_v4_w1_budget/v1
+      file: probe/w1_budget.jsonl
+      required_fields:
+        [edge, link_beat, owner, event_kind, program_epoch, ticket_key, reserved_pairs, free_pairs, reserved_terminals, free_terminals, phase_grant_mask, last_use_locked]
+      note: "Maps Group W1 PLAN/HOLD/BIND/FINAL, admission/queue, MATRIX_LAST_USE receipt/ack, cancel, and retire via real link beats; unmappable host times reported separately."
+    stall_and_am:
+      schema: cn_cu_v4_stall_and_am/v1
+      file: probe/stall_and_am.jsonl
+      required_fields:
+        [edge, instance, owner, chain, bank, operand_group, group_generation, k_cursor, active_mask, effective_work, source_delivery_kind, drain_row, drain_word, stall_bits]
+      stall_bit_names: [no_parent, missing_row, am_seed, issue, rs_rob, return, vrf_lsu, bank, mfe, credit]
+      note: "Distinguishes fill accept vs real L write and records VRF operand delivery explicitly without forging RAM L rows."
+    uce_issue:
+      schema: cn_cu_v4_uce_issue/v1
+      file: probe/uce_issue.jsonl
+      required_fields:
+        [edge, lane, owner, stage, op_seq, pc, insn_word, parent_tag, valid_ready]
+      stages: [issue, stall, e2_accept, return, retire]
+      note: "Links issue (valid && ready), E2 accept, return, and retire via (generation, op_seq, pc, insn_word, parent_tag) without substituting retire time for issue time."
+    mfe_w6:
+      schema: cn_cu_v4_mfe_w6/v1
+      file: probe/mfe_w6.jsonl
+      required_fields:
+        [edge, owner, selector, txn_id, event_kind, direction, frame_offset, l2_offset, byte_length, remote_ack, terminal_id, w6_state, wait_event]
+      event_kinds: [submit, seg_req, seg_resp, local_close, remote_write_ack, terminal_alloc, terminal_store, wait_park, wait_release]
+      note: "Explicitly attributes shared MFE and W6 transactions by selector, txn_id, and owner without inferring ownership from an instance row."

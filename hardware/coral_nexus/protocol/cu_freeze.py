@@ -16,9 +16,11 @@ R2_SEAL = "882446385a01e3bc75b4eb8a4eaf9a408108de071e972c6df9963980577b9d81"
 R3_SEAL = "0295f46dc61769d10c4251509b797f3441b1b0259d0e7e507013e45b6074bce7"
 R4_SEAL = "e784cfbcaf20f369b2d307b82df6fc911f4907ce69c6389ee4b47dca4b26b705"
 R4_PATH = H / "protocol/CU_PROTOCOL_FREEZE.v4.json"
-SEAL = H / "protocol/CU_PROTOCOL_FREEZE.v5.json"
-DECISION = H / "verification/contracts/cu_t002_signoff.v5.json"
-EVIDENCE = H / "verification/contracts/cu_t002_evidence.v5.json"
+R5_SEAL = "03650e0269f8d0528acb338b23627ab53048f90fa9aeeaf1fceac5a1fdbb7262"
+R5_PATH = H / "protocol/CU_PROTOCOL_FREEZE.v5.json"
+SEAL = H / "protocol/CU_PROTOCOL_FREEZE.v6.json"
+DECISION = H / "verification/contracts/cu_t002_signoff.v6.json"
+EVIDENCE = H / "verification/contracts/cu_t002_evidence.v6.json"
 # A fixed inventory: deleting a target or producer fragment cannot silently shrink the gate.
 MEMBERS = (
   "protocol/cu_target_v1.yaml",
@@ -51,7 +53,15 @@ R5_MEMBERS = (
   "verification/formal/cu/R5Spec.lean",
   "verification/formal/cu/R5Capacity.lean",
 )
-REVIEW_SCOPES = {3: "operations", 4: "capacity", 5: "capacity_and_operations"}
+V4_MEMBERS = (
+  "protocol/cu_program_policy_v4.yaml",
+  "protocol/cu_exec_v4.json",
+  "protocol/cu_v4_control_and_probe.yaml",
+  "protocol/cu_exec_v4_known_vectors.json",
+  "verification/formal/cu/V4Spec.lean",
+  "verification/formal/cu/V4Capacity.lean",
+)
+REVIEW_SCOPES = {3: "operations", 4: "capacity", 5: "capacity_and_operations", 6: "capacity_and_operations"}
 
 # The tested implementation is pinned at signing time, not forever: T003-T012 may
 # extend consumers without silently changing the frozen interface or retagging old evidence.
@@ -89,6 +99,10 @@ IMPLEMENTATION = (
   "verification/unit/cu/test_cu_helper_order.py",
   "sim/cabi/cu_exec_bind_check.h",
   "sim/cabi/cu_exec_bind_check.c",
+  "verification/contracts/cu_v4_codec.py",
+  "verification/contracts/cu_exec_v4_table.h",
+  "verification/contracts/cu_exec_v4_vectors.cc",
+  "verification/contracts/test_cu_v4_contract.py",
 )
 
 
@@ -101,7 +115,7 @@ def _bytes(obj: object) -> bytes:
 
 
 def verify_predecessors() -> dict[str, str]:
-  """Verify all inherited reviews through R4 independently of any pending R5 artifacts."""
+  """Verify all inherited reviews through R5 independently of any pending R6 artifacts."""
   if _hash((H / "protocol/PROTOCOL_FREEZE.json").read_bytes()) != BASE:
     raise ValueError("CU_BASE_CHANGED: reopen the CU scope against the new legacy joint seal")
   hashes: dict[str, str] = {}
@@ -109,6 +123,7 @@ def verify_predecessors() -> dict[str, str]:
     (2, R2_SEAL, MEMBERS),
     (3, R3_SEAL, OPERATION_MEMBERS),
     (4, R4_SEAL, QUAD_MEMBERS),
+    (5, R5_SEAL, R5_MEMBERS),
   ):
     for rel in additions:
       hashes[(H / rel).relative_to(ROOT).as_posix()] = _hash((H / rel).read_bytes())
@@ -130,14 +145,23 @@ def verify_predecessors() -> dict[str, str]:
   return hashes
 
 
+def verify_r5() -> dict[str, Any]:
+  """Verify CS1 v13 + R2..R5 independently of R6 and return the exact verified R5 seal."""
+  verify_predecessors()
+  raw = R5_PATH.read_bytes()
+  if _hash(raw) != R5_SEAL:
+    raise ValueError("CU_PREDECESSOR_CHANGED: R5 seal")
+  return _json(raw)
+
+
 def candidate() -> dict[str, Any]:
   hashes = verify_predecessors()
-  for rel in R5_MEMBERS:
+  for rel in V4_MEMBERS:
     hashes[(H / rel).relative_to(ROOT).as_posix()] = _hash((H / rel).read_bytes())
   return {
     "schema": "cn_cu_g1_candidate/v1",
-    "review_revision": 5,
-    "extends_seal_sha256": R4_SEAL,
+    "review_revision": 6,
+    "extends_seal_sha256": R5_SEAL,
     "legacy_seal_sha256": BASE,
     "members": hashes,
   }
@@ -205,14 +229,15 @@ def reviewed(candidate_record: dict[str, Any], decision: dict[str, Any], evidenc
     or receipt.get("preseal_verdict") != "PASS"
   ):
     raise ValueError("CU_REVIEW_REQUIRED: no independent approval for these exact inputs")
-  if revision == 5:
+  if revision in (5, 6):
+    expected_ext = R4_SEAL if revision == 5 else R5_SEAL
     for item in (candidate_record, decision, receipt):
       if (
         type(item.get("review_revision")) is not int
-        or item["review_revision"] != 5
-        or item.get("extends_seal_sha256") != R4_SEAL
+        or item["review_revision"] != revision
+        or item.get("extends_seal_sha256") != expected_ext
       ):
-        raise ValueError("CU_REVIEW_REQUIRED: R5 must extend the exact R4 seal")
+        raise ValueError(f"CU_REVIEW_REQUIRED: R{revision} must extend the exact R{revision - 1} seal")
   if revision in REVIEW_SCOPES:
     scope = REVIEW_SCOPES[revision]
     votes = decision.get("decisions")
@@ -228,7 +253,7 @@ def reviewed(candidate_record: dict[str, Any], decision: dict[str, Any], evidenc
         and vote.get("candidate_sha256") == subject
         and vote.get("evidence_sha256") == decision["evidence_sha256"]
         and vote.get("scope") in (scope, "compatibility")
-        and (revision != 5 or (isinstance(vote.get("finding"), str) and vote["finding"].strip()))
+        and (revision < 5 or (isinstance(vote.get("finding"), str) and vote["finding"].strip()))
         for vote in votes
       )
       or _reviewer(votes[0]["reviewer"]) == _reviewer(votes[1]["reviewer"])
@@ -327,6 +352,85 @@ def _verify_measurements(receipt: dict[str, Any], record: dict[str, Any]) -> Non
       raise ValueError(f"CU_EVIDENCE_DRIFT: T021 N={n} staging or preparation")
 
 
+def _verify_v4_measurements(receipt: dict[str, Any], record: dict[str, Any]) -> None:
+  """At first seal of R6 (V4-02) only, replay the byte commitments of reviewed raw evidence."""
+  checksums = receipt.get("checksums", {})
+  required = {
+    "candidate.json",
+    "increment.json",
+    "legacy-g1/g1_gate_report.json",
+    "unapproved/g1_gate_report.json",
+    "sources/sources_report.json",
+    "unit-contracts/summary.json",
+    "unit-cu/summary.json",
+    "proof.log",
+    "lean_mutants.json",
+    "c_vectors.json",
+    "contracts.json",
+  }
+  if not isinstance(checksums, dict) or not required.issubset(checksums):
+    raise ValueError("CU_EVIDENCE_MISSING: incomplete V4-02 measurement inventory")
+  if (
+    receipt.get("execution_authorized") is not False
+    or receipt.get("performance_authorized") is not False
+    or receipt.get("development_verification_only") is not True
+  ):
+    raise ValueError("CU_EVIDENCE_DRIFT: V4-02 authority scope flags invalid")
+  raw_path = receipt.get("raw_evidence_path")
+  if not isinstance(raw_path, str):
+    raise ValueError("CU_EVIDENCE_PATH: missing attempt")
+  folder = (ROOT / raw_path).resolve()
+  if folder.parent != ROOT / "out/coral_nexus/V4-02" or raw_path != folder.relative_to(ROOT).as_posix():
+    raise ValueError("CU_EVIDENCE_PATH: expected a V4-02 attempt")
+  for name, expected in checksums.items():
+    path = (folder / name).resolve()
+    if not path.is_relative_to(folder) or not path.is_file() or path.relative_to(folder).as_posix() != name:
+      raise ValueError(f"CU_EVIDENCE_MISSING: {name}")
+    with path.open("rb") as stream:
+      if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+        raise ValueError(f"CU_EVIDENCE_DRIFT: {name}")
+  measured = _json((folder / "candidate.json").read_bytes())
+  if measured != {"candidate": record, "candidate_sha256": receipt["candidate_sha256"], "frozen": False}:
+    raise ValueError("CU_EVIDENCE_DRIFT: candidate does not match measured subject")
+  prior = _json(R5_PATH.read_bytes())["candidate"]["members"]
+  delta = {k: v for k, v in record["members"].items() if k not in prior}
+  if _json((folder / "increment.json").read_bytes()) != delta or receipt.get("r6_delta_members") != delta:
+    raise ValueError("CU_EVIDENCE_DRIFT: R5->R6 delta differs")
+  legacy = _json((folder / "legacy-g1/g1_gate_report.json").read_bytes())
+  pending = _json((folder / "unapproved/g1_gate_report.json").read_bytes())
+  muts = _json((folder / "lean_mutants.json").read_bytes())
+  cvecs = _json((folder / "c_vectors.json").read_bytes())
+  contracts = _json((folder / "contracts.json").read_bytes())
+  unit_contracts = _json((folder / "unit-contracts/summary.json").read_bytes())
+  unit_cu = _json((folder / "unit-cu/summary.json").read_bytes())
+  if (
+    legacy.get("pass") is not True
+    or legacy.get("stage") != "G1"
+    or legacy.get("scope") == "cu"
+    or pending.get("scope") != "cu"
+    or pending.get("pass") is not False
+    or pending.get("exit_code") != 17
+    or [c["check"] for c in pending["checks"] if not c["ok"]] != ["cu.seal"]
+    or _json((folder / "sources/sources_report.json").read_bytes()).get("pass") is not True
+    or unit_contracts.get("schema") != "cn_unit_summary/v1"
+    or unit_contracts.get("suite") != "contracts"
+    or unit_contracts.get("exit_code") != 0
+    or unit_contracts.get("failed") != 0
+    or type(unit_contracts.get("passed")) is not int
+    or unit_contracts["passed"] <= 0
+    or unit_cu.get("schema") != "cn_unit_summary/v1"
+    or unit_cu.get("suite") != "cu"
+    or unit_cu.get("exit_code") != 0
+    or unit_cu.get("failed") != 0
+    or type(unit_cu.get("passed")) is not int
+    or unit_cu["passed"] <= 0
+    or muts.get("all_killed") is not True
+    or cvecs.get("pass") is not True
+    or contracts.get("pass") is not True
+  ):
+    raise ValueError("CU_EVIDENCE_DRIFT: V4-02 legacy, preseal, unit, proof, C++, or contracts verdict")
+
+
 def run(mode: str) -> dict[str, Any]:
   if mode not in ("candidate", "seal", "verify"):
     raise ValueError(f"CU_OPERATION: unsupported operation {mode!r}")
@@ -334,7 +438,7 @@ def run(mode: str) -> dict[str, Any]:
   if mode == "candidate":
     return {"candidate_sha256": _hash(_bytes(record)), "frozen": False, "candidate": record}
   if not EVIDENCE.is_file() or not DECISION.is_file():
-    raise ValueError("CU_REVIEW_REQUIRED: R5 needs the bound evidence and both independent approvals")
+    raise ValueError("CU_REVIEW_REQUIRED: R6 needs the bound evidence and both independent approvals")
   evidence = EVIDENCE.read_bytes()
   body = reviewed(record, _json(DECISION.read_bytes()), evidence)
   expected = _bytes(body)
@@ -344,6 +448,8 @@ def run(mode: str) -> dict[str, Any]:
       raise ValueError("CU_SOURCE_DRIFT: implementation changed after the reviewed measurements")
     if record["review_revision"] == 5:
       _verify_measurements(receipt, record)
+    elif record["review_revision"] == 6:
+      _verify_v4_measurements(receipt, record)
     try:
       with SEAL.open("xb") as out:
         out.write(expected)
