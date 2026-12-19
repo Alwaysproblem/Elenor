@@ -37,6 +37,7 @@ from .cu_abi import (
   CONTRACT_JSON,
   PROTOCOL_YAML,
   V4_ABI_VERSION,
+  V4_REJECT_NAMES,
   V4_TABLE_MAX_BYTES,
   CnCuError,
   CnCuTrustedCommitC,
@@ -464,6 +465,7 @@ class CuExecSession:
       self._caps_fn = lib.bp_cu_exec_caps_v1
       self._drive_fn = lib.bp_cu_exec_drive_v1
       self._read_fn: Any = None
+      self._last_reject_fn: Any = None
       if self._version == EXEC_R5_ABI_VERSION:
         self._bind_fn = lib.bp_cu_exec_bind_v3
         self._attach_fn = lib.bp_cu_exec_attach_v3
@@ -472,6 +474,7 @@ class CuExecSession:
         self._bind_fn = lib.bp_cu_exec_bind_v4
         self._attach_fn = lib.bp_cu_exec_attach_v4
         self._read_fn = lib.bp_cu_v4_read
+        self._last_reject_fn = lib.bp_cu_v4_last_reject
       else:
         self._bind_fn = lib.bp_cu_exec_bind_v1
         self._attach_fn = lib.bp_cu_exec_attach_v1
@@ -513,6 +516,13 @@ class CuExecSession:
         ctypes.c_void_p,
         ctypes.c_uint32,
       ]
+      if self._last_reject_fn is not None:
+        self._last_reject_fn.restype = ctypes.c_int
+        self._last_reject_fn.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_uint32,
+          ctypes.POINTER(ctypes.c_uint32),
+        ]
     else:
       self._bind_fn.restype = ctypes.c_int
       self._bind_fn.argtypes = [
@@ -824,6 +834,19 @@ class CuExecSession:
       raise CuExecError("EXEC_READBACK_FAILED", f"slot={slot} rc={rc}")
     return bytes(buf)
 
+  def last_reject(self) -> tuple[int, str]:
+    """Read the last V4 reject class (code, name) from the live exec session."""
+    if self._version != EXEC_V4_ABI_VERSION or self._last_reject_fn is None:
+      raise CuExecError("EXEC_TABLE_VERSION", "last_reject is only supported on v4")
+    if self._s._sim is None:
+      raise CuExecError("NOT_BEGUN")
+    code = ctypes.c_uint32(0)
+    rc = int(self._last_reject_fn(self._s._sim, EXEC_V4_ABI_VERSION, ctypes.byref(code)))
+    if rc != CN_OK:
+      raise CuExecError("EXEC_LAST_REJECT_FAILED", f"rc={rc}")
+    value = int(code.value)
+    return value, V4_REJECT_NAMES.get(value, f"UNKNOWN_{value}")
+
   def attach(self, projections: Sequence[Any]) -> None:
     """Publish the deep-copied shadow tables (never a launch)."""
     if self._s._sim is None:
@@ -861,7 +884,14 @@ class CuExecSession:
       rc = int(self._attach_fn(self._s._sim, EXEC_V4_ABI_VERSION, v4_uploads, ctypes.sizeof(_V4Upload), 2))
       del env_keep, v4_table_keep
       if rc != CN_OK:
-        raise CuExecError("EXEC_ATTACH_REJECTED", f"rc={rc}")
+        detail = f"rc={rc}"
+        if self._last_reject_fn is not None:
+          try:
+            rej_code, rej_name = self.last_reject()
+            detail = f"rc={rc} reject={rej_code}:{rej_name}"
+          except CuExecError:
+            pass
+        raise CuExecError("EXEC_ATTACH_REJECTED", detail)
       for slot, v4_c in enumerate(v4_commits):
         actual = self.read_table(slot)
         if (

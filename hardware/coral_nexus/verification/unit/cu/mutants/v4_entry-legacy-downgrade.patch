@@ -1,0 +1,9 @@
+--- a/cu_v4_entry_gate.sv
++++ b/cu_v4_entry_gate.sv
+@@ -23,5 +23,5 @@
+   assign cu_entry_o = enabled && slot_supported_o && slot_identity_match_i &&
+                       program_ready_i && w1_ticket_ready_i &&
+                       frame_gen_match_i && bindings_sp_ok_i;
+-  assign legacy_entry_o = enabled && !exec_session_i && legacy_eligible_i;
++  assign legacy_entry_o = enabled && legacy_eligible_i;
+ endmodule

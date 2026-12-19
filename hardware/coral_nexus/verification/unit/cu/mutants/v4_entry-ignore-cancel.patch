@@ -1,0 +1,11 @@
+--- a/cu_v4_entry_gate.sv
++++ b/cu_v4_entry_gate.sv
+@@ -17,7 +17,7 @@
+   output wire cu_entry_o,
+   output wire legacy_entry_o
+ );
+-  wire enabled = !transport_only_i && !invalidate_i;
++  wire enabled = !transport_only_i;
+   assign slot_supported_o = exec_session_i && table_complete_i &&
+                             table_struct_ok_i && !unwired_cap_i;
+   assign cu_entry_o = enabled && slot_supported_o && slot_identity_match_i &&

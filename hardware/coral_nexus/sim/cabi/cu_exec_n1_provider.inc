@@ -47,6 +47,12 @@ constexpr unsigned kCuExecVersion = 3u;
 constexpr unsigned kCuExecContexts = CN_CU_CONTEXT_COUNT;
 constexpr unsigned kCuExecTiles = 1u;
 constexpr unsigned kCuExecInstances = CN_CU_INSTANCES;
+#elif defined(CN_CU_V4_EXEC)
+constexpr unsigned kCuExecSlots = 2u;  // A/B
+constexpr unsigned kCuExecVersion = CN_V4_ABI_VERSION;
+constexpr unsigned kCuExecContexts = CN_CU_CONTEXT_COUNT;
+constexpr unsigned kCuExecTiles = 1u;
+constexpr unsigned kCuExecInstances = CN_CU_INSTANCES;
 #elif defined(CN_CU_MULTI)
 constexpr unsigned kCuExecSlots = cu_exec_n1::kProgramSlots;  // A/B
 constexpr unsigned kCuExecVersion = cu_exec_multi::kVersion;
@@ -72,6 +78,8 @@ void cu_exec_clear_table_pins(CnModel* top) {
 bool cu_exec_attached(const CnSim* sim) {
 #if defined(CN_CU_R5_EXEC)
   return sim->exec_r5_attached;
+#elif defined(CN_CU_V4_EXEC)
+  return sim->exec_v4_attached;
 #else
   return sim->exec_tables.attached();
 #endif
@@ -82,6 +90,10 @@ uint32_t cu_exec_table_words(const CnSim* sim, unsigned slot) {
   return (sim->exec_r5_attached && slot < kCuExecSlots)
              ? (sim->exec_r5_pin[slot].table_bytes / 8u)
              : 0u;
+#elif defined(CN_CU_V4_EXEC)
+  return (sim->exec_v4_attached && slot < kCuExecSlots)
+             ? (sim->exec_v4_pin[slot].table_bytes / 8u)
+             : 0u;
 #else
   return sim->exec_tables.table_words(slot);
 #endif
@@ -91,6 +103,8 @@ uint32_t cu_exec_table_words(const CnSim* sim, unsigned slot) {
 uint64_t cu_exec_table_word(const CnSim* sim, unsigned slot, uint32_t index) {
 #if defined(CN_CU_R5_EXEC)
   const uint8_t* p = sim->exec_r5_table[slot];
+#elif defined(CN_CU_V4_EXEC)
+  const uint8_t* p = sim->exec_v4_table[slot];
 #else
   const uint8_t* p = sim->exec_tables.shadow(slot);
 #endif
@@ -117,6 +131,11 @@ CnCuExecCapsV1 cu_exec_actual_caps() {
   caps.physical_instance_count = kCuExecInstances;
 #if defined(CN_CU_R5_EXEC)
   const uint8_t* row = kR5Staging[kCuExecInstances - 1u];
+  std::memcpy(caps.target_sha256, row, 32u);
+  std::memcpy(caps.contract_sha256, row + 32u, 32u);
+  std::memcpy(caps.t002_candidate_sha256, row + 64u, 32u);
+#elif defined(CN_CU_V4_EXEC)
+  const uint8_t* row = kV4Staging[kCuExecInstances - 1u];
   std::memcpy(caps.target_sha256, row, 32u);
   std::memcpy(caps.contract_sha256, row + 32u, 32u);
   std::memcpy(caps.t002_candidate_sha256, row + 64u, 32u);
@@ -251,14 +270,14 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
 #if defined(CN_CU_MULTI)
   if (top->cu_consume_hold_i) return CN_ERR_STATE;
 #endif
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   if (sim->exec_table_hold_rem || sim->exec_bad_gen_hold) return CN_ERR_STATE;
 #endif
   if (std::strcmp(kind, "l2_offset") == 0) top->cu_bad_param_i = 1;
   else if (std::strcmp(kind, "frame_offset") == 0) top->cu_bad_param_i = 2;
   else if (std::strcmp(kind, "length") == 0) top->cu_bad_param_i = 4;
   else if (std::strcmp(kind, "stale_generation") == 0) {
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
     if (hold_cycles) {
       if (value != 1u) return CN_ERR_ARGS;
       sim->exec_bad_gen_hold = hold_cycles;
@@ -271,7 +290,7 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
 #if defined(CN_CU_MULTI)
   else if (hold_cycles && std::strcmp(kind, "hold_consume") == 0) top->cu_consume_hold_i = hold_cycles;
 #endif
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   else if (std::strcmp(kind, "hold_table") == 0) {
     if (action >= kCuExecSlots || value != 0u || !hold_cycles) return CN_ERR_ARGS;
     sim->exec_table_hold_slot = action;
@@ -431,6 +450,176 @@ int bp_cu_exec_attach_v3(struct CnSim* sim, uint32_t version,
   }
   sim->exec_table_stream = kCuExecSlots;
   sim->exec_r5_attached = true;
+  return CN_OK;
+}
+#elif defined(CN_CU_V4_EXEC)
+int bp_cu_exec_bind_v1(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuExecCommitV1* commits, uint32_t count,
+                       uint32_t commit_stride, struct CnSim** out) {
+  (void)version;
+  (void)expected;
+  (void)expected_bytes;
+  (void)cfg;
+  (void)cfg_bytes;
+  (void)commits;
+  (void)count;
+  (void)commit_stride;
+  (void)out;
+  return CN_ERR_ABI;
+}
+
+int bp_cu_exec_attach_v1(struct CnSim* sim, uint32_t version,
+                         const struct CnCuExecUploadV1* rows, uint32_t count,
+                         uint32_t row_stride) {
+  (void)sim;
+  (void)version;
+  (void)rows;
+  (void)count;
+  (void)row_stride;
+  return CN_ERR_ABI;
+}
+
+int bp_cu_exec_bind_v3(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuTrustedCommit* commits,
+                       uint32_t commit_size, const struct CnR5Pin* pins,
+                       uint32_t pin_size, uint32_t count, struct CnSim** out) {
+  (void)version;
+  (void)expected;
+  (void)expected_bytes;
+  (void)cfg;
+  (void)cfg_bytes;
+  (void)commits;
+  (void)commit_size;
+  (void)pins;
+  (void)pin_size;
+  (void)count;
+  (void)out;
+  return CN_ERR_ABI;
+}
+
+int bp_cu_exec_attach_v3(struct CnSim* sim, uint32_t version,
+                         const struct CnR5Upload* rows, uint32_t size,
+                         uint32_t count) {
+  (void)sim;
+  (void)version;
+  (void)rows;
+  (void)size;
+  (void)count;
+  return CN_ERR_ABI;
+}
+
+int bp_cu_exec_bind_v4(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuTrustedCommit* commits,
+                       uint32_t commit_size, const struct CnV4Pin* pins,
+                       uint32_t pin_size, uint32_t count, struct CnSim** out) {
+  if (out == nullptr) return CN_ERR_ARGS;
+  if (version != kCuExecVersion) return CN_ERR_ABI;
+  if (expected == nullptr || expected_bytes != sizeof(struct CnCuExecCapsV1)) {
+    return CN_ERR_ABI;
+  }
+  if (cfg == nullptr || cfg_bytes != sizeof(struct CnBeginCfg)) return CN_ERR_ABI;
+  if (commits == nullptr || pins == nullptr || count != kCuExecSlots ||
+      commit_size != sizeof(struct CnCuTrustedCommit) ||
+      pin_size != sizeof(struct CnV4Pin)) {
+    return CN_ERR_ARGS;
+  }
+  const CnCuExecCapsV1 actual = cu_exec_actual_caps();
+  if (expected->version != actual.version ||
+      expected->tile_count != actual.tile_count ||
+      expected->context_count != actual.context_count ||
+      expected->physical_instance_count != actual.physical_instance_count ||
+      std::memcmp(expected->target_sha256, actual.target_sha256, 32u) != 0 ||
+      std::memcmp(expected->contract_sha256, actual.contract_sha256, 32u) != 0 ||
+      std::memcmp(expected->t002_candidate_sha256,
+                  actual.t002_candidate_sha256, 32u) != 0) {
+    return CN_ERR_ABI;
+  }
+  if (cfg->abi_version != CN_ABI_VERSION || cfg->tile_count != 1u ||
+      cfg->stub_flags != 0u || cfg->tile_id != 0u || cfg->ready_seed != 0u ||
+      cfg->inject_fatal_at_tick != -1 || cfg->inject_abort_at_tick != -1 ||
+      cfg->trace != 0u || cfg->cfg_reserved != 0u || cfg->cfg_reserved2 != 0u ||
+      cfg->setups == nullptr || cfg->setup_count != count) {
+    return CN_ERR_ARGS;
+  }
+  uint32_t reason = CN_V4_REJ_NONE;
+  const int pin_rc = cu_v4_validate_pins(cfg->setups, commits, pins, count,
+                                         version, kCuExecInstances, &reason);
+  if (pin_rc != CN_OK) return pin_rc;
+  CnCuBoundCommit parsed_commits[kCuExecSlots]{};
+  const CuRejectInfo commit_res = cu_validate_commits_v(
+      cfg->setups, cfg->setup_count, CN_CU_ABI_VERSION, commit_size, commits,
+      count, 4u, parsed_commits);
+  if (commit_res.rc != CN_OK) return commit_res.rc;
+  CnSim* sim = cu_exec_new_session(cfg);
+  if (sim == nullptr) return CN_ERR_FATAL_DUT;
+  std::memcpy(sim->exec_v4_commits, parsed_commits, sizeof(parsed_commits));
+  std::memcpy(sim->exec_v4_pin, pins, sizeof(sim->exec_v4_pin));
+  sim->exec_v4_bound = true;
+  sim->exec_v4_attached = false;
+  sim->v4_last_reject = CN_V4_REJ_NONE;
+  for (unsigned s = 0; s < kCuExecSlots; ++s) {
+    sim->exec_v2_index[s] = s;
+    sim->exec_table_cursor[s] = 0u;
+  }
+  sim->exec_table_stream = kCuExecSlots;
+  *out = sim;
+  return CN_OK;
+}
+
+int bp_cu_exec_attach_v4(struct CnSim* sim, uint32_t version,
+                         const struct CnV4Upload* rows, uint32_t size,
+                         uint32_t count) {
+  if (sim == nullptr) return CN_ERR_ARGS;
+  if (!sim->exec_session || !sim->exec_v4_bound || sim->exec_v4_attached ||
+      sim->ticks || sim->drives || sim->drive_frozen) {
+    return CN_ERR_STATE;
+  }
+  if (version != kCuExecVersion) {
+    sim->v4_last_reject = CN_V4_REJ_MIXED_V1_V2_V3_V4_POLICY_OR_TABLE;
+    return CN_ERR_ABI;
+  }
+  if (rows == nullptr || size != sizeof(struct CnV4Upload)) {
+    sim->v4_last_reject = CN_V4_REJ_WRONG_ABI_VERSION_OR_STRUCT_SIZE;
+    return CN_ERR_ARGS;
+  }
+  if (count != kCuExecSlots) {
+    sim->v4_last_reject =
+        CN_V4_REJ_PARTIAL_OUT_OF_ORDER_OR_SINGLE_SLOT_CORRUPT_UPLOAD;
+    return CN_ERR_ARGS;
+  }
+  uint8_t tmp_tables[kCuExecSlots][CN_V4_TABLE_MAX];
+  CnCuEnvelope envelopes[kCuExecSlots];
+  uint32_t reason = CN_V4_REJ_NONE;
+  const int trc = cu_v4_validate_tables(sim->exec_v4_pin, rows, count, version,
+                                        kCuExecInstances, true, tmp_tables,
+                                        envelopes, &reason);
+  if (trc != CN_OK) {
+    sim->v4_last_reject = reason;
+    return trc;
+  }
+  CnCuCommitted parsed_envelopes[kCuExecSlots]{};
+  const CuRejectInfo env_res = cu_validate_envelopes(
+      sim->setups, sim->cfg.setup_count, sim->exec_v4_commits, kCuExecSlots,
+      CN_CU_ABI_VERSION, sizeof(struct CnCuEnvelope), envelopes, count, true,
+      parsed_envelopes);
+  if (env_res.rc != CN_OK) {
+    sim->v4_last_reject = cn_cu_rej_to_v4_reject(env_res.reason);
+    return env_res.rc;
+  }
+  for (unsigned s = 0; s < kCuExecSlots; ++s) {
+    std::memcpy(sim->exec_v4_table[s], tmp_tables[s],
+                sim->exec_v4_pin[s].table_bytes);
+    sim->exec_table_cursor[s] = 0u;
+  }
+  sim->exec_table_stream = kCuExecSlots;
+  sim->exec_v4_attached = true;
+  sim->v4_last_reject = CN_V4_REJ_NONE;
   return CN_OK;
 }
 #else

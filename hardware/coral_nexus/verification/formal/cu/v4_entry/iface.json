@@ -1,0 +1,23 @@
+{
+  "module": "cu_v4_entry_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "exec_session_i", "width": 1},
+    {"name": "transport_only_i", "width": 1},
+    {"name": "invalidate_i", "width": 1},
+    {"name": "legacy_eligible_i", "width": 1},
+    {"name": "slot_identity_match_i", "width": 1},
+    {"name": "table_complete_i", "width": 1},
+    {"name": "table_struct_ok_i", "width": 1},
+    {"name": "unwired_cap_i", "width": 1},
+    {"name": "program_ready_i", "width": 1},
+    {"name": "w1_ticket_ready_i", "width": 1},
+    {"name": "frame_gen_match_i", "width": 1},
+    {"name": "bindings_sp_ok_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "slot_supported_o", "width": 1},
+    {"name": "cu_entry_o", "width": 1},
+    {"name": "legacy_entry_o", "width": 1}
+  ]
+}

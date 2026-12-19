@@ -441,3 +441,45 @@ _CU_EXEC_COMMON_COPTS = [
     for r5 in [False, True]
     for n in [1, 2, 3, 4]
 ]
+
+# Dedicated V4 (v4) execution providers: compile with CN_CU_V4_STAGE +
+# CN_CU_V4_EXEC + CN_CU_INSTANCES=N (ZERO CN_CU_R5_STAGE / CN_CU_R5_EXEC),
+# link :cu_exec_bind_check + :cu_v4_stage_check (ZERO :cu_r5_stage_check),
+# and link //nexus:coral_tile_scalar_top_cu_exec_v4_n{N}.
+[
+    cc_library(
+        name = "cn_abi_cu_exec_v4_n%d" % n,
+        srcs = ["cn_abi.cc"],
+        hdrs = _CU_EXEC_COMMON_HDRS + (
+            [":cn_cu_table_gen"] if n == 1 else [
+                "cu_exec_n%d/cn_cu_multi_transport.h" % n,
+            ]
+        ) + [":cn_v4_stage_gen"],
+        copts = _CABI_COPTS + _CU_EXEC_COMMON_COPTS + (
+            [] if n == 1 else ["-DCN_CU_MULTI"]
+        ) + [
+            "-DCN_CU_V4_STAGE",
+            "-DCN_CU_V4_EXEC",
+            "-DCN_CU_INSTANCES=%d" % n,
+            "-DCN_CU_VME_INSTANCES=%du" % n,
+        ],
+        includes = ["."] if n == 1 else [".", "cu_exec_n%d" % n],
+        alwayslink = True,
+        deps = [
+            ":cu_exec_bind_check",
+            ":cu_v4_stage_check",
+            "//nexus:coral_tile_scalar_top_cu_exec_v4_n%d" % n,
+            "@verilator//:libverilator",
+        ],
+    )
+    for n in [1, 2, 3, 4]
+]
+
+[
+    cc_binary(
+        name = "libcn_cosim_cu_exec_v4_n%d.so" % n,
+        linkshared = True,
+        deps = [":cn_abi_cu_exec_v4_n%d" % n],
+    )
+    for n in [1, 2, 3, 4]
+]

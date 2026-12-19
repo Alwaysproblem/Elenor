@@ -33,7 +33,13 @@
   logic [CONTEXT_COUNT-1:0][3:0] cu_r5_fault;
   assign cu_r5_reject=cu_r5_fault[0] | cu_r5_fault[1];
   logic cu_operation_valid;
+`ifdef CN_CU_V4_EXEC
+  logic [23:0][63:0] cu_chain;
+  logic [PROG_SLOTS-1:0] cu_table_complete,cu_table_struct_ok,cu_table_unwired;
+  logic [CONTEXT_COUNT-1:0] cu_v4_slot_supported;
+`else
   logic [18:0][63:0] cu_chain;
+`endif
   logic cu_chain_valid;
   logic [31:0] cu_move_offset,cu_move_len;
   logic cu_move_view_ok;
@@ -73,6 +79,11 @@
     .operations(cu_op_rows),.phase_ordinal_o(cu_phase_ordinal),
     .query_view_i(5'd0),.view_o(),.view_valid_o(),
     .query_chain_i(cu_query_chain),.chain_o(cu_chain),.chain_valid_o(cu_chain_valid),
+`ifdef CN_CU_V4_EXEC
+    .last_use_enable_o(),.last_use_phase_o(),.source_lock_counts_o(),.last_use_wait_mask_o(),
+    .table_complete_o(cu_table_complete),.table_struct_ok_o(cu_table_struct_ok),
+    .table_unwired_o(cu_table_unwired),
+`endif
     .supported_o(cu_slot_supported),
     .move_inbound_i(cu_request_action[0][0]),.move_offset_i(cu_move_offset),.move_len_i(cu_move_len),
     .move_pc_i(cu_move_pc),.move_view_ok_o(cu_move_view_ok),
@@ -191,12 +202,23 @@
         saved_do[c]==ep_ctx_owner[c].task_key.dispatch_ordinal &&
         saved_tid[c]==ep_ctx_owner[c].task_key.task_id &&
         saved_ch[c]==ep_ctx_owner[c].task_key.context_handle;
+`ifdef CN_CU_V4_EXEC
+    cu_v4_entry_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
+      .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
+      .slot_identity_match_i(same_slot),.table_complete_i(cu_table_complete[phys]),
+      .table_struct_ok_i(cu_table_struct_ok[phys]),.unwired_cap_i(cu_table_unwired[phys]),
+      .program_ready_i(is_ready[cam] && is_resident[cam]),.w1_ticket_ready_i(w1_ticket_ready),
+      .frame_gen_match_i(frame_gen_match),.bindings_sp_ok_i(bindings_ready && sp_bounds_ok),
+      .slot_supported_o(cu_v4_slot_supported[c]),.cu_entry_o(cu_live[c]),
+      .legacy_entry_o(cu_legacy_eligible[c]));
+`else
     cu_entry_class_gate gate(.exec_session_i(cu_exec_session_i),.transport_only_i(1'b0),
       .invalidate_i(cu_fail_stop[c] || !rst_n),.legacy_eligible_i(!lc_ctx_native_vme[c] || mv_inputs_ready[c]),
       .slot_identity_match_i(same_slot),.slot_tables_live_i(cu_active_cam[cam] && cu_slot_supported[phys]),
       .program_ready_i(is_ready[cam] && is_resident[cam]),
       .task_setup_ready_i(w1_ticket_ready && frame_gen_match && bindings_ready && sp_bounds_ok),
       .cu_entry_o(cu_live[c]),.legacy_entry_o(cu_legacy_eligible[c]));
+`endif
     // The physical table is selected by this admitted Context, not the helper head
     // or a CAM number. E2 data and settlement use their original lane identities.
     wire [7:0][63:0] ops[32];
@@ -211,7 +233,11 @@
       .generation_i(core_per_ctx_gen[16*c+:16]),.text_base_i(lc_ctx_program_text_base[c*64+:64]),
       .count_i(cu_op_counts[phys]),.operations_i(ops),.active_i(cu_r5_active[c]),
       .open_i(cu_r5_open[c]),.open_chain_i(cu_chain_ordinal),.parent_i(cu_r5_parent[c]),
+`ifdef CN_CU_V4_EXEC
+      .shape_i(cu_chain[18:0]),.selected_i(selected_row),
+`else
       .shape_i(cu_chain),.selected_i(selected_row),
+`endif
       .accept_i(vme_e2_valid & vme_e2_is_tile & ~(vme_e2_ctx ^ {4{1'(c)}})),
       .valid_i(vs_valid & ~(vs_ctx ^ {4{1'(c)}})),.fire_i(vs_fire),
       .tn_i(vs_is_tn),.prev_vl_i(vs_prev_vl_nz),.accept_tag_i(vme_e2_tag_flat),.tag_i(vs_robtag),

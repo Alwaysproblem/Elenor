@@ -511,6 +511,10 @@ entries:
     dst: nexus/top/cu_entry_class_gate.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_v4_entry_gate.sv
+    dst: nexus/top/cu_v4_entry_gate.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/cu_move_ledger.sv
     dst: nexus/top/cu_move_ledger.sv
     mode: add

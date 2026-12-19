@@ -39,6 +39,11 @@ wire [1:0] cncu_r5_placed /*verilator public_flat*/ = ep_place_valid;
 wire [1:0] cncu_r5_ready /*verilator public_flat*/ = is_ready & is_resident;
 wire [1:0] cncu_r5_active /*verilator public_flat*/ = cu_active_cam;
 wire [1:0] cncu_r5_complete /*verilator public_flat*/ = u_cu_tables.complete;
+`ifdef CN_CU_V4_EXEC
+wire [1:0] cncu_v4_struct_ok /*verilator public_flat*/ = cu_table_struct_ok;
+wire [1:0] cncu_v4_unwired /*verilator public_flat*/ = cu_table_unwired;
+wire [1:0] cncu_v4_supported /*verilator public_flat*/ = cu_v4_slot_supported;
+`endif
 wire [1:0] cncu_r5_slot /*verilator public_flat*/;
 wire [1:0] cncu_r5_cam /*verilator public_flat*/;
 wire [1:0] cncu_r5_setup /*verilator public_flat*/;
@@ -52,7 +57,13 @@ wire [31:0] cncu_r5_pc /*verilator public_flat*/ = cu_helper_pc;
 for (genvar c=0;c<CONTEXT_COUNT;c++) begin : g_r5_eligibility_probe
   assign cncu_r5_slot[c] = lc_ctx_program_slot[c*64+:64] == 64'(SLOT_BYTES);
   assign cncu_r5_cam[c] = lc_ctx_slot[c];
+`ifdef CN_CU_V4_EXEC
+  assign cncu_r5_setup[c] = g_cu_eligible[c].gate.w1_ticket_ready_i &&
+                            g_cu_eligible[c].gate.frame_gen_match_i &&
+                            g_cu_eligible[c].gate.bindings_sp_ok_i;
+`else
   assign cncu_r5_setup[c] = g_cu_eligible[c].gate.task_setup_ready_i;
+`endif
   assign cncu_r5_identity[c] = g_cu_eligible[c].gate.slot_identity_match_i;
   wire physical = cncu_r5_slot[c];
   assign cncu_r5_owner[c] = ep_place_ctx_gen[c*64+:64] == ep_ctx_owner[c].ctx.ctx_generation;

@@ -83,9 +83,20 @@
 
 #include "cn_messages.h"
 #include "cu_exec_bind_check.h"
+#if defined(CN_CU_R5_EXEC) && defined(CN_CU_V4_EXEC)
+#error "CN_CU_R5_EXEC and CN_CU_V4_EXEC are mutually exclusive"
+#endif
 #if defined(CN_CU_R5_EXEC)
 #if !defined(CN_CU_R5_STAGE) || !defined(CN_CU_INSTANCES)
 #error "CN_CU_R5_EXEC requires CN_CU_R5_STAGE and CN_CU_INSTANCES"
+#endif
+#include "cu_exec_n1_candidate.h"
+static_assert(CN_CU_INSTANCES >= 1 && CN_CU_INSTANCES <= 4 &&
+              CN_CU_VME_INSTANCES == CN_CU_INSTANCES &&
+              CN_CU_CONTEXT_COUNT == 2u);
+#elif defined(CN_CU_V4_EXEC)
+#if !defined(CN_CU_V4_STAGE) || !defined(CN_CU_INSTANCES)
+#error "CN_CU_V4_EXEC requires CN_CU_V4_STAGE and CN_CU_INSTANCES"
 #endif
 #include "cu_exec_n1_candidate.h"
 static_assert(CN_CU_INSTANCES >= 1 && CN_CU_INSTANCES <= 4 &&
@@ -470,6 +481,10 @@ struct Cn041ProbeState {
   FILE* r5_entry = nullptr;
   bool r5_entry_err = false;
   uint64_t r5_entry_records = 0;
+#elif defined(CN_CU_V4_EXEC)
+  FILE* v4_entry = nullptr;
+  bool v4_entry_err = false;
+  uint64_t v4_entry_records = 0;
 #endif
 #if defined(CN_VME_NATIVE)
   FILE* vme_region = nullptr;
@@ -588,6 +603,15 @@ struct CnSim {
   uint8_t exec_r5_table[2][CN_R5_TABLE_MAX]{};
   bool exec_r5_bound = false;
   bool exec_r5_attached = false;
+  uint32_t exec_table_hold_slot = 2;
+  uint32_t exec_table_hold_rem = 0;
+  uint32_t exec_bad_gen_hold = 0;
+#elif defined(CN_CU_V4_EXEC)
+  CnCuBoundCommit exec_v4_commits[2]{};
+  CnV4Pin exec_v4_pin[2]{};
+  uint8_t exec_v4_table[2][CN_V4_TABLE_MAX]{};
+  bool exec_v4_bound = false;
+  bool exec_v4_attached = false;
   uint32_t exec_table_hold_slot = 2;
   uint32_t exec_table_hold_rem = 0;
   uint32_t exec_bad_gen_hold = 0;
@@ -736,6 +760,14 @@ struct CuRejectInfo {
 extern "C" {
 static uint32_t cu_ld32(const uint8_t* p);
 static int stage_drive_batch(CnSim* sim, const CnIoVec* vec);
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
+static CuRejectInfo cu_validate_envelopes(
+    const CnProgramSetup* setups, uint32_t setup_count,
+    const CnCuBoundCommit* bound_commits, uint32_t bound_commit_count,
+    uint32_t expected_abi_version, uint32_t envelope_struct_bytes,
+    const CnCuEnvelope* envelopes, uint32_t count, bool ordered_slots,
+    CnCuCommitted* parsed_out);
+#endif
 #if defined(CN_CU_R5_EXEC)
 static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
                                         uint32_t setup_count,
@@ -744,12 +776,6 @@ static CuRejectInfo cu_validate_commits(const CnProgramSetup* setups,
                                         const CnCuTrustedCommit* commits,
                                         uint32_t count, bool r5,
                                         CnCuBoundCommit* parsed_out);
-static CuRejectInfo cu_validate_envelopes(
-    const CnProgramSetup* setups, uint32_t setup_count,
-    const CnCuBoundCommit* bound_commits, uint32_t bound_commit_count,
-    uint32_t expected_abi_version, uint32_t envelope_struct_bytes,
-    const CnCuEnvelope* envelopes, uint32_t count, bool ordered_slots,
-    CnCuCommitted* parsed_out);
 static int cu_r5_validate_pins(const CnProgramSetup* setups,
                                const CnCuTrustedCommit* commits,
                                const CnR5Pin* pins, uint32_t count,
@@ -759,6 +785,26 @@ static int cu_r5_validate_tables(const CnR5Pin* pins, const CnR5Upload* rows,
                                  unsigned instances, bool exec_only,
                                  uint8_t staging_tables[2][CN_R5_TABLE_MAX],
                                  CnCuEnvelope* envelopes_out);
+#elif defined(CN_CU_V4_EXEC)
+static CuRejectInfo cu_validate_commits_v(const CnProgramSetup* setups,
+                                          uint32_t setup_count,
+                                          uint32_t expected_abi_version,
+                                          uint32_t commit_struct_bytes,
+                                          const CnCuTrustedCommit* commits,
+                                          uint32_t count,
+                                          uint32_t expected_policy_version,
+                                          CnCuBoundCommit* parsed_out);
+static int cu_v4_validate_pins(const CnProgramSetup* setups,
+                               const CnCuTrustedCommit* commits,
+                               const CnV4Pin* pins, uint32_t count,
+                               uint32_t version, unsigned instances,
+                               uint32_t* out_reason);
+static int cu_v4_validate_tables(const CnV4Pin* pins, const CnV4Upload* rows,
+                                 uint32_t count, uint32_t version,
+                                 unsigned instances, bool exec_only,
+                                 uint8_t staging_tables[2][CN_V4_TABLE_MAX],
+                                 CnCuEnvelope* envelopes_out,
+                                 uint32_t* out_reason);
 #endif
 }
 #include "cn_cu_probe.inc"
@@ -1060,7 +1106,7 @@ int bp_tick(struct CnSim* sim) {
 #if defined(CN_CU_EXEC_N1)
   uint32_t exec_table_slot = 0;
   bool exec_table_valid = false;
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   bool p1_exec_table_hold = false;
 #endif
 #endif
@@ -1171,7 +1217,7 @@ int bp_tick(struct CnSim* sim) {
   // beat; a legacy session in this library holds it deasserted. The A/B
   // table stream offers at most one word per tick and only after that slot's
   // counted setup beat (cu_exec_tables counts a slot from its setup fire).
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   if (sim->exec_session && sim->exec_bad_gen_hold > 0u &&
       sim->ticks >= sim->exec_bad_gen_hold) {
     top->cu_bad_generation_i = 0;
@@ -1181,7 +1227,7 @@ int bp_tick(struct CnSim* sim) {
   top->cu_exec_session_i = sim->exec_session ? 1 : 0;
   if (sim->exec_session && cu_exec_attached(sim)) {
     auto is_held = [sim](unsigned s) -> bool {
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
       const uint32_t words = cu_exec_table_words(sim, s);
       return sim->exec_table_hold_rem > 0u && s == sim->exec_table_hold_slot &&
              words > 0u && sim->exec_table_cursor[s] + 1u == words;
@@ -1220,7 +1266,7 @@ int bp_tick(struct CnSim* sim) {
       top->cu_table_word_i64 = cu_exec_table_word(
           sim, exec_table_slot, sim->exec_table_cursor[exec_table_slot]);
     } else {
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
       const unsigned hs = sim->exec_table_hold_slot;
       if (hs < 2 && is_held(hs) && sim->exec_v2_index[hs] < sim->setup_cursor) {
         p1_exec_table_hold = true;
@@ -1445,7 +1491,7 @@ int bp_tick(struct CnSim* sim) {
       sim->exec_table_stream = 2;  // release the lock only here
     }
   }
-#if defined(CN_CU_R5_EXEC)
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   if (p1_exec_table_hold && sim->exec_table_hold_rem > 0u) {
     sim->exec_table_hold_rem -= 1u;
   }
@@ -2589,7 +2635,7 @@ static int cu_v4_validate_pins(const CnProgramSetup* setups,
 
 static int cu_v4_validate_tables(const CnV4Pin* pins, const CnV4Upload* rows,
                                  uint32_t count, uint32_t version,
-                                 unsigned instances,
+                                 unsigned instances, bool exec_only,
                                  uint8_t staging_tables[2][CN_V4_TABLE_MAX],
                                  CnCuEnvelope* envelopes_out,
                                  uint32_t* out_reason) {
@@ -2628,9 +2674,13 @@ static int cu_v4_validate_tables(const CnV4Pin* pins, const CnV4Upload* rows,
       return CN_ERR_ABI;
     }
     uint32_t reason = CN_V4_REJ_NONE;
-    const int rc = cn_exec_check_v4_table(staging_tables[i], r.table_bytes,
+    const int rc =
+        exec_only
+            ? cn_exec_check_v4_exec_table(staging_tables[i], r.table_bytes,
                                           pin.setup.text_bytes, instances,
-                                          &reason);
+                                          &reason)
+            : cn_exec_check_v4_table(staging_tables[i], r.table_bytes,
+                                     pin.setup.text_bytes, instances, &reason);
     if (rc != CN_OK) {
       *out_reason = reason;
       return rc;
@@ -2748,7 +2798,7 @@ int bp_cu_v4_attach(CnSim* sim, uint32_t version, const CnV4Upload* rows,
   uint32_t reason = CN_V4_REJ_NONE;
   const int trc =
       cu_v4_validate_tables(sim->v4_pin, rows, count, version, sim->v4_target,
-                            tmp_tables, envelopes, &reason);
+                            false, tmp_tables, envelopes, &reason);
   if (trc != CN_OK) {
     sim->v4_last_reject = reason;
     return trc;
@@ -2769,6 +2819,14 @@ int bp_cu_v4_read(CnSim* sim, uint32_t version, uint32_t slot, uint8_t* out,
                   uint32_t bytes) {
   if (!sim || !out || slot >= CN_V4_SLOTS) return CN_ERR_ARGS;
   if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+#if defined(CN_CU_V4_EXEC)
+  if (sim->exec_session) {
+    if (!sim->exec_v4_attached) return CN_ERR_STATE;
+    if (bytes != sim->exec_v4_pin[slot].table_bytes) return CN_ERR_RANGE;
+    std::memcpy(out, sim->exec_v4_table[slot], bytes);
+    return CN_OK;
+  }
+#endif
   if (!sim->v4_target || !sim->cu_attached) return CN_ERR_STATE;
   if (bytes != sim->v4_pin[slot].table_bytes) return CN_ERR_RANGE;
   std::memcpy(out, sim->v4_table[slot], bytes);

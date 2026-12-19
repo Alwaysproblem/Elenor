@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from hardware.coral_nexus.verification.checkers.cu_edges_check import read_r5_entry
+from hardware.coral_nexus.verification.checkers.cu_edges_check import read_r5_entry, read_v4_entry
 from pipeline_validator.cosim import wire
 from pipeline_validator.cosim.abi import CN_ERR_ARGS, CN_ERR_STATE, CN_REC_T2G_BEAT
 from pipeline_validator.cosim.cu_capture import (
@@ -320,6 +320,12 @@ def run(
   if passed and probe and projections[0].table_version == 3:
     read_r5_entry(
       Path(probe) / "r5_entry.jsonl",
+      instances=target["capabilities"]["physical_instance_count"],
+      last_edge=window.status["0"]["posedge_count"],
+    )
+  elif passed and probe and projections[0].table_version == 4:
+    read_v4_entry(
+      Path(probe) / "v4_entry.jsonl",
       instances=target["capabilities"]["physical_instance_count"],
       last_edge=window.status["0"]["posedge_count"],
     )

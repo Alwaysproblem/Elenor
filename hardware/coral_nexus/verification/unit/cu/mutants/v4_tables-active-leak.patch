@@ -1,0 +1,11 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -796,7 +796,7 @@
+          addr_i[64*cam+:64]==64'(s*SLOT_BYTES) && pid_i[64*cam+:64]==expected_pid[s] &&
+          ver_i[64*cam+:64]==expected_ver[s] && epoch_i[64*cam+:64]==expected_epoch[s] &&
+          hash_i[256*cam+:256]==expected_hash[s]) begin
+-        active_o[cam]=supported_o[s];
++        active_o[cam]=exec_i && complete[s] && !revoked[s] && !fault_o;
+       end
+     end
+   end

@@ -117,16 +117,30 @@ PY
 
 python3 "$H/scripts/lib/gen_targets.py" --check || { echo "error: committed targets are stale or hand-edited" >&2; exit 1; }
 
-# ---- CU targets (T002/T004/T007/T014/T024) ------------------------------------
+# ---- CU targets (T002/T004/T007/T014/T024/V4-07) -----------------------------
 CU_EXEC_N=0
 CU_R5="${CN_BUILD_CU_R5:-0}"
+CU_V4="${CN_BUILD_CU_V4:-0}"
 R5_SEAL_SHA=""
+V4_SEAL_SHA=""
 case "$CU_R5" in
   0|1) ;;
   *) echo "error: build: CN_BUILD_CU_R5 must be 0 or 1" >&2; exit 3 ;;
 esac
+case "$CU_V4" in
+  0|1) ;;
+  *) echo "error: build: CN_BUILD_CU_V4 must be 0 or 1" >&2; exit 3 ;;
+esac
+if [ "$CU_R5" = "1" ] && [ "$CU_V4" = "1" ]; then
+  echo "error: build: CN_BUILD_CU_R5 and CN_BUILD_CU_V4 are mutually exclusive" >&2
+  exit 3
+fi
 if [ "$CU_R5" = "1" ] && { [ "$KIND" != "cu_target" ] || [ "$prepare_only" = "1" ]; }; then
   echo "error: build: CN_BUILD_CU_R5=1 is limited to non-prepare original CU targets (cu_c2_n1..4)" >&2
+  exit 3
+fi
+if [ "$CU_V4" = "1" ] && { [ "$KIND" != "cu_target" ] || [ "$prepare_only" = "1" ]; }; then
+  echo "error: build: CN_BUILD_CU_V4=1 is limited to non-prepare original CU targets (cu_c2_n1..4)" >&2
   exit 3
 fi
 if [ "$KIND" = "cu_target" ]; then
@@ -275,6 +289,21 @@ PY
 )" || exit 3
     [ "${#R5_SEAL_SHA}" -eq 64 ] || { echo "error: build: invalid R5 interface seal" >&2; exit 3; }
     BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_r5_n${CU_EXEC_N}.so"
+  elif [ "$CU_V4" = "1" ]; then
+    if command -v conda >/dev/null 2>&1 && ! python3 -c "import xdsl, yaml" >/dev/null 2>&1; then
+      V4_PY=(conda run --no-capture-output -n elenor-validator python)
+    else
+      V4_PY=(python3)
+    fi
+    V4_SEAL_SHA="$("${V4_PY[@]}" - "$ROOT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from pipeline_validator.package.cu_policy_contract import require_v4_interface
+print(require_v4_interface())
+PY
+)" || exit 3
+    [ "${#V4_SEAL_SHA}" -eq 64 ] || { echo "error: build: invalid V4 interface seal" >&2; exit 3; }
+    BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_v4_n${CU_EXEC_N}.so"
   else
     BAZEL_TARGET="//sim/cabi:libcn_cosim_cu_exec_n${CU_EXEC_N}.so"
   fi
@@ -638,13 +667,14 @@ fi
 [ -f "$out/libcn_cosim.so" ] || { echo "error: build: libcn_cosim.so missing after successful container rc" >&2; exit 1; }
 LIB_SHA="$(cat "$out/library.sha256")"
 
-python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" "$CU_EXEC_N" "$EXEC_SOURCE_SHA" "$CU_R5" <<'PY' || exit 1
+python3 - "$out" "$image" "$TARGET_NAME" "$CTX_COUNT" "$CONSTRAINTS_SHA" "$BAZEL_TARGET" "$MANIFEST_SHA" "$LIB_SHA" "$mutant" "$mutation_sha" "$VME_NATIVE" "$CU_TRANSPORT" "$CU_EXEC_N" "$EXEC_SOURCE_SHA" "$CU_R5" "$CU_V4" <<'PY' || exit 1
 import json, sys
 from pathlib import Path
 
 out, image, target, ctx, constraints_sha, bazel_target, manifest_sha, lib_sha = sys.argv[1:9]
 exec_n = int(sys.argv[13])
 cu_r5 = sys.argv[15] == "1"
+cu_v4 = sys.argv[16] == "1"
 meta = {
     "schema": "cn_cosim_build/v1",
     "image": image,
@@ -656,7 +686,7 @@ meta = {
     "library_sha256": lib_sha,
     "vme_native": sys.argv[11] == "1",
     "cu_transport": sys.argv[12] == "1",
-    "cu_exec_n1": exec_n == 1 and not cu_r5,
+    "cu_exec_n1": exec_n == 1 and not cu_r5 and not cu_v4,
     "offline": {
         "network": "none",
         "disk_cache": "out/coral_nexus/C005/work-coralnpu/disk-cache",
@@ -666,6 +696,8 @@ meta = {
 }
 if cu_r5:
     meta[f"cu_exec_r5_n{exec_n}"] = True
+elif cu_v4:
+    meta[f"cu_exec_v4_n{exec_n}"] = True
 elif exec_n > 1:
     meta[f"cu_exec_n{exec_n}"] = True
 if exec_n or meta["cu_transport"]:
@@ -868,6 +900,275 @@ facts = {
     "legacy bp_cu_exec_attach_v1 refused unconditionally (CN_ERR_ABI)",
   ],
   "positive": "caps digests == overlaid R5 artifacts; live cu_hw shape == 1/2/N; v3 ABI symbols exported",
+}
+(out / f"{provider}_readback.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
+print(f"{provider} readback: " + json.dumps(facts["caps"], sort_keys=True))
+PYEOF
+elif [ "$CU_EXEC_N" -gt 0 ] && [ "$CU_V4" = "1" ]; then
+docker run --rm -i --network=none --user "$(id -u):$(id -g)" \
+  -e "CU_EXEC_N=$CU_EXEC_N" -e "V4_SEAL_SHA=$V4_SEAL_SHA" \
+  -v "$WORK:/work:ro" -v "$out:/out" "$image" python3 - <<'PYEOF' || exit 1
+import ctypes, hashlib, json, os, yaml
+from pathlib import Path
+
+out = Path("/out")
+instances = int(os.environ["CU_EXEC_N"])
+seal_sha = os.environ["V4_SEAL_SHA"]
+provider = f"cu_exec_v4_n{instances}"
+lib = ctypes.CDLL(str(out / "libcn_cosim.so"))
+
+def _sym(name):
+  try:
+    return getattr(lib, name)
+  except AttributeError:
+    raise SystemExit(f"v4 smoke: missing exported symbol {name}")
+
+def _has(name):
+  try:
+    getattr(lib, name)
+    return True
+  except AttributeError:
+    return False
+
+class Caps(ctypes.Structure):
+  _fields_ = [
+    ("version", ctypes.c_uint32), ("tile_count", ctypes.c_uint32),
+    ("context_count", ctypes.c_uint32), ("physical_instance_count", ctypes.c_uint32),
+    ("target_sha256", ctypes.c_uint8 * 32), ("contract_sha256", ctypes.c_uint8 * 32),
+    ("t002_candidate_sha256", ctypes.c_uint8 * 32),
+  ]
+
+caps_fn = _sym("bp_cu_exec_caps_v1")
+caps_fn.restype = ctypes.c_int
+caps_fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(Caps), ctypes.c_uint32]
+
+# Canaries: non-v4 versions (1, 2, 3, 5) and short output must refuse without writing.
+bad = Caps()
+bad.version = 0xDEAD
+for wrong_ver in (1, 2, 3, 5):
+  if caps_fn(wrong_ver, ctypes.byref(bad), ctypes.sizeof(Caps)) == 0 or bad.version != 0xDEAD:
+    raise SystemExit(f"v4 smoke: version-{wrong_ver} caps query must refuse without writing")
+if caps_fn(4, ctypes.byref(bad), ctypes.sizeof(Caps) - 1) == 0 or bad.version != 0xDEAD:
+  raise SystemExit("v4 smoke: short caps output must refuse without writing")
+
+caps = Caps()
+if caps_fn(4, ctypes.byref(caps), ctypes.sizeof(Caps)) != 0 or caps.version != 4:
+  raise SystemExit("v4 smoke: version-4 caps query failed")
+if (caps.tile_count, caps.context_count, caps.physical_instance_count) != (1, 2, instances):
+  raise SystemExit(f"v4 smoke: cu_hw readback shape is not 1/2/{instances}")
+
+# Recompute all three digests independently from the overlaid work-tree artifacts.
+protocol = Path("/work/coralnpu/nexus/protocol")
+cabi = Path("/work/coralnpu/sim/cabi")
+v4_raw = (cabi / "cu_exec_v4.json").read_bytes()
+v4_doc = json.loads(v4_raw)
+policy_raw = (cabi / "cu_program_policy_v4.yaml").read_bytes()
+probe_raw = (cabi / "cu_v4_control_and_probe.yaml").read_bytes()
+cfg_doc = yaml.safe_load((protocol / f"cu_c2_n{instances}.yaml").read_bytes())
+target = hashlib.sha256(
+  json.dumps(cfg_doc["capabilities"], sort_keys=True, separators=(",", ":")).encode()
+).digest()
+if (
+  target.hex() != cfg_doc["capabilities_sha256"]
+  or target.hex() != v4_doc["targets"]["supported"][f"cu_c2_n{instances}"]["capabilities_sha256"]
+):
+  raise SystemExit("v4 smoke: inconsistent target digest")
+pins = {
+  "hardware/coral_nexus/protocol/cu_exec_v4.json": hashlib.sha256(v4_raw).hexdigest(),
+  "hardware/coral_nexus/protocol/cu_program_policy_v4.yaml": hashlib.sha256(policy_raw).hexdigest(),
+  "hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml": hashlib.sha256(probe_raw).hexdigest(),
+}
+contract = hashlib.sha256(
+  json.dumps(pins, sort_keys=True, separators=(",", ":")).encode()
+).digest()
+r5_seal = hashlib.sha256((cabi / "CU_PROTOCOL_FREEZE.v5.json").read_bytes()).digest()
+if r5_seal.hex() != v4_doc["predecessor"]["t002_r5_seal_sha256"]:
+  raise SystemExit("v4 smoke: inconsistent R5 predecessor seal")
+v6_seal_hex = hashlib.sha256((cabi / "CU_PROTOCOL_FREEZE.v6.json").read_bytes()).hexdigest()
+if v6_seal_hex != seal_sha:
+  raise SystemExit(f"v4 smoke: overlaid R6 seal {v6_seal_hex} != expected {seal_sha}")
+for field, expect in (
+  ("target_sha256", target),
+  ("contract_sha256", contract),
+  ("t002_candidate_sha256", r5_seal),
+):
+  got = bytes(getattr(caps, field))
+  if got != expect:
+    raise SystemExit(f"v4 smoke: caps {field} {got.hex()} != overlaid artifact {expect.hex()}")
+
+# ABI v4 symbol readback + strict absence of R5 staging symbols.
+required_v4 = (
+  "bp_cu_exec_caps_v1",
+  "bp_cu_exec_bind_v4",
+  "bp_cu_exec_attach_v4",
+  "bp_cu_exec_drive_v1",
+  "bp_cu_v4_read",
+  "bp_cu_v4_last_reject",
+)
+for name in required_v4:
+  _sym(name)
+for forbidden in ("bp_cu_r5_caps", "bp_cu_r5_bind", "bp_cu_r5_attach", "bp_cu_r5_read"):
+  if _has(forbidden):
+    raise SystemExit(f"v4 smoke: forbidden R5 staging symbol {forbidden} exported in V4 library")
+
+bind_v4 = _sym("bp_cu_exec_bind_v4")
+bind_v4.restype = ctypes.c_int
+bind_v4.argtypes = [
+  ctypes.c_uint32, ctypes.POINTER(Caps), ctypes.c_uint32, ctypes.c_void_p,
+  ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+  ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+]
+for wrong_ver in (1, 2, 3):
+  sim_v4 = ctypes.c_void_p(0x1234)
+  if bind_v4(wrong_ver, ctypes.byref(caps), ctypes.sizeof(Caps), None, 0, None, 0, None, 0, 0, ctypes.byref(sim_v4)) == 0 or sim_v4.value != 0x1234:
+    raise SystemExit(f"v4 smoke: bp_cu_exec_bind_v4 version-{wrong_ver} must refuse untouched")
+
+# Unconditional CN_ERR_ABI(4) refusal of v1/v2 and v3 exec entry points.
+bind_v1 = _sym("bp_cu_exec_bind_v1")
+bind_v1.restype = ctypes.c_int
+bind_v1.argtypes = [
+  ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+  ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+  ctypes.POINTER(ctypes.c_void_p),
+]
+sim_out = ctypes.c_void_p(0x1234)
+rc_bind_v1 = int(bind_v1(1 if instances == 1 else 2, None, 0, None, 0, None, 0, 0, ctypes.byref(sim_out)))
+if rc_bind_v1 != 4 or sim_out.value != 0x1234:
+  raise SystemExit(f"v4 smoke: legacy bp_cu_exec_bind_v1 must return CN_ERR_ABI(4) untouched, got rc={rc_bind_v1}")
+
+attach_v1 = _sym("bp_cu_exec_attach_v1")
+attach_v1.restype = ctypes.c_int
+attach_v1.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+rc_attach_v1 = int(attach_v1(None, 1 if instances == 1 else 2, None, 0, 0))
+if rc_attach_v1 != 4:
+  raise SystemExit(f"v4 smoke: legacy bp_cu_exec_attach_v1 must return CN_ERR_ABI(4), got rc={rc_attach_v1}")
+
+bind_v3 = _sym("bp_cu_exec_bind_v3")
+bind_v3.restype = ctypes.c_int
+bind_v3.argtypes = [
+  ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+  ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+  ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+]
+sim_v3 = ctypes.c_void_p(0x5678)
+rc_bind_v3 = int(bind_v3(3, None, 0, None, 0, None, 0, None, 0, 0, ctypes.byref(sim_v3)))
+if rc_bind_v3 != 4 or sim_v3.value != 0x5678:
+  raise SystemExit(f"v4 smoke: R5 bp_cu_exec_bind_v3 must return CN_ERR_ABI(4) untouched, got rc={rc_bind_v3}")
+
+attach_v3 = _sym("bp_cu_exec_attach_v3")
+attach_v3.restype = ctypes.c_int
+attach_v3.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+rc_attach_v3 = int(attach_v3(None, 3, None, 0, 0))
+if rc_attach_v3 != 4:
+  raise SystemExit(f"v4 smoke: R5 bp_cu_exec_attach_v3 must return CN_ERR_ABI(4), got rc={rc_attach_v3}")
+
+# Legacy bp_begin handle refused by bp_cu_exec_attach_v4 without mutating v4_last_reject.
+class BeginCfg(ctypes.Structure):
+  _fields_ = [
+    ("abi_version", ctypes.c_uint32), ("tile_count", ctypes.c_uint32),
+    ("ready_seed", ctypes.c_uint32), ("inject_fatal_at_tick", ctypes.c_int32),
+    ("inject_abort_at_tick", ctypes.c_int32), ("trace", ctypes.c_uint8),
+    ("stub_flags", ctypes.c_uint8), ("cfg_reserved", ctypes.c_uint16),
+    ("tile_id", ctypes.c_uint32), ("setup_count", ctypes.c_uint32),
+    ("cfg_reserved2", ctypes.c_uint32), ("setups", ctypes.c_void_p),
+  ]
+
+lib.bp_begin.argtypes = [ctypes.POINTER(BeginCfg)]
+lib.bp_begin.restype = ctypes.c_void_p
+lib.bp_destroy.argtypes = [ctypes.c_void_p]
+lib.bp_destroy.restype = None
+attach_v4 = _sym("bp_cu_exec_attach_v4")
+attach_v4.restype = ctypes.c_int
+attach_v4.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+last_rej_fn = _sym("bp_cu_v4_last_reject")
+last_rej_fn.restype = ctypes.c_int
+last_rej_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+
+legacy_ptr = lib.bp_begin(ctypes.byref(BeginCfg(abi_version=2, tile_count=1,
+                                                inject_fatal_at_tick=-1,
+                                                inject_abort_at_tick=-1)))
+if not legacy_ptr:
+  raise SystemExit("v4 smoke: legacy bp_begin failed")
+legacy_h = ctypes.c_void_p(legacy_ptr)
+rc_legacy_attach = int(attach_v4(legacy_h, 4, None, 0, 0))
+rej_code = ctypes.c_uint32(0xBEEF)
+rc_last_rej = int(last_rej_fn(legacy_h, 4, ctypes.byref(rej_code)))
+lib.bp_destroy(legacy_h)
+if rc_legacy_attach != 2 or rc_last_rej != 0 or rej_code.value != 0:
+  raise SystemExit(
+    f"v4 smoke: legacy bp_begin attach must return CN_ERR_STATE(2) leaving v4_last_reject=0, "
+    f"got attach={rc_legacy_attach} last_rej_rc={rc_last_rej} code={rej_code.value}"
+  )
+
+# Verify bp_cu_caps reports the exact compiled physical instance count for this N.
+class CuCaps(ctypes.Structure):
+  _fields_ = [
+    ("abi_version", ctypes.c_uint32), ("capability", ctypes.c_uint32),
+    ("session_abi_version", ctypes.c_uint32), ("vme_ext_version", ctypes.c_uint32),
+    ("cu_transport_version", ctypes.c_uint32), ("cu_execute_grant", ctypes.c_uint32),
+    ("tile_count", ctypes.c_uint32), ("context_count", ctypes.c_uint32),
+    ("physical_instance_count", ctypes.c_uint32), ("supported_entry_class_mask", ctypes.c_uint32),
+    ("max_envelopes", ctypes.c_uint32), ("envelope_max_bytes", ctypes.c_uint32),
+    ("reserved0", ctypes.c_uint32), ("numeric_profile_id", ctypes.c_char * 32),
+    ("provider_caps_sha256", ctypes.c_uint8 * 32), ("contract_sha256", ctypes.c_uint8 * 32),
+  ]
+
+cu_caps_fn = _sym("bp_cu_caps")
+cu_caps_fn.restype = ctypes.c_int
+cu_caps_fn.argtypes = [
+  ctypes.c_uint32, ctypes.POINTER(CuCaps), ctypes.c_uint32,
+  ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+]
+cu_caps = CuCaps()
+cu_ver = ctypes.c_uint32(0)
+if cu_caps_fn(1, ctypes.byref(cu_caps), ctypes.sizeof(CuCaps), None, 0, ctypes.byref(cu_ver)) != 0:
+  raise SystemExit("v4 smoke: bp_cu_caps query failed")
+if (cu_ver.value, cu_caps.tile_count, cu_caps.context_count, cu_caps.physical_instance_count) != (1, 1, 2, instances):
+  raise SystemExit(f"v4 smoke: bp_cu_caps shape mismatch for N={instances}")
+
+session_pins = {
+  "review_revision": int(v4_doc["review_revision"]),
+  "policy_schema": v4_doc["versions"]["policy_schema"],
+  "progress_schema": v4_doc["versions"]["progress_schema"],
+  "table_schema": v4_doc["versions"]["table_schema"],
+  "observation_native_base": v4_doc["versions"]["observation_native_base"],
+  "observation_side_streams": v4_doc["versions"]["observation_side_streams"],
+  "interface_seal_sha256": v6_seal_hex,
+}
+facts = {
+  "schema": f"cn_{provider}_readback/v4",
+  "method": f"in-container dlopen of the built {provider} provider",
+  "interface_seal_sha256": seal_sha,
+  "session_pins": session_pins,
+  "symbols": {
+    **{name: {"exported": True} for name in required_v4},
+    "bp_cu_exec_bind_v1": {"exported": True, "refused_rc": rc_bind_v1},
+    "bp_cu_exec_attach_v1": {"exported": True, "refused_rc": rc_attach_v1},
+    "bp_cu_exec_bind_v3": {"exported": True, "refused_rc": rc_bind_v3},
+    "bp_cu_exec_attach_v3": {"exported": True, "refused_rc": rc_attach_v3},
+  },
+  "caps": {
+    "version": int(caps.version),
+    "tile_count": int(caps.tile_count),
+    "context_count": int(caps.context_count),
+    "physical_instance_count": int(caps.physical_instance_count),
+    "hw_shape_source": "cu_hw_tiles_o32/cu_hw_contexts_o32/cu_hw_instances_o32 of a real model",
+    "contract_sha256": bytes(caps.contract_sha256).hex(),
+    "target_caps_sha256": bytes(caps.target_sha256).hex(),
+    "t002_candidate_sha256": bytes(caps.t002_candidate_sha256).hex(),
+  },
+  "provider_caps_sha256": bytes(cu_caps.provider_caps_sha256).hex(),
+  "refusals": [
+    "version-1, version-2, version-3, and version-5 caps queries refused without writing",
+    "short caps output refused without writing",
+    "bp_cu_exec_bind_v4 version-1/2/3 refused untouched",
+    "legacy bp_cu_exec_bind_v1 refused unconditionally (CN_ERR_ABI)",
+    "legacy bp_cu_exec_attach_v1 refused unconditionally (CN_ERR_ABI)",
+    "R5 bp_cu_exec_bind_v3 refused unconditionally (CN_ERR_ABI)",
+    "R5 bp_cu_exec_attach_v3 refused unconditionally (CN_ERR_ABI)",
+    "bp_cu_exec_attach_v4 on legacy bp_begin handle refused (CN_ERR_STATE) without mutating v4_last_reject",
+  ],
+  "positive": "caps digests == overlaid V4 artifacts; live cu_hw shape == 1/2/N; v4 ABI symbols exported; R5 staging symbols absent",
 }
 (out / f"{provider}_readback.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
 print(f"{provider} readback: " + json.dumps(facts["caps"], sort_keys=True))
@@ -1127,7 +1428,7 @@ fi
 # The exec provider smoke ran after the receipt above; bind its REAL readback
 # facts into the same receipt (fail closed when the flag says they must exist).
 if [ "$CU_EXEC_N" -gt 0 ]; then
-python3 - "$out" "$CU_EXEC_N" "$CU_R5" "$R5_SEAL_SHA" <<'PY' || exit 1
+python3 - "$out" "$CU_EXEC_N" "$CU_R5" "$R5_SEAL_SHA" "$CU_V4" "$V4_SEAL_SHA" <<'PY' || exit 1
 import json, sys
 from pathlib import Path
 
@@ -1135,9 +1436,13 @@ out = Path(sys.argv[1])
 meta = json.loads((out / "build_meta.json").read_text())
 exec_n = sys.argv[2]
 cu_r5 = sys.argv[3] == "1"
+cu_v4 = sys.argv[5] == "1"
 if cu_r5:
     key = f"cu_exec_r5_n{exec_n}_readback"
     version = 3
+elif cu_v4:
+    key = f"cu_exec_v4_n{exec_n}_readback"
+    version = 4
 else:
     key = f"cu_exec_n{exec_n}_readback"
     version = 1 if exec_n == "1" else 2
@@ -1148,6 +1453,8 @@ facts = json.loads(readback.read_text())
 if facts.get("schema") != f"cn_{key}/v{version}":
     raise SystemExit(f"{key}.json carries an unknown schema")
 if cu_r5 and facts.get("interface_seal_sha256") != sys.argv[4]:
+    raise SystemExit(f"{key}.json interface_seal_sha256 mismatch")
+if cu_v4 and facts.get("interface_seal_sha256") != sys.argv[6]:
     raise SystemExit(f"{key}.json interface_seal_sha256 mismatch")
 meta[key] = facts
 (out / "build_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")

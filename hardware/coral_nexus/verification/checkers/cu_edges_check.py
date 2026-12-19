@@ -201,6 +201,12 @@ _ENTRY_WIDTHS = {
   "word_index": 11,
   "word_count": 11,
 }
+_V4_ENTRY_WIDTHS = {
+  **_ENTRY_WIDTHS,
+  "struct_ok": 2,
+  "unwired": 2,
+  "supported": 2,
+}
 _STORE_WIDTHS = {
   "ctx_slot": 1,
   "ctx_generation": 64,
@@ -270,6 +276,65 @@ def read_r5_entry(path: Path, *, instances: int, last_edge: int) -> tuple[list[d
           uint(row, field, bits)
   except OSError as exc:
     raise CaptureError("INCOMPLETE", f"cannot read R5 entry capture: {exc}") from exc
+
+
+def read_v4_entry(path: Path, *, instances: int, last_edge: int) -> tuple[list[dict], list[dict]]:
+  """Read the dedicated V4 P1 diagnostic sidecar (cn_probe_v4_entry/v1).
+
+  Each v4_eligibility sample precedes zero or one Frame write per Context on
+  that same edge. A file's own trailer cannot establish the expected run end.
+  """
+  if type(instances) is not int or not 1 <= instances <= 4 or type(last_edge) is not int or last_edge < 1:
+    raise CaptureError("input_error", "expected N=1..4 and a nonempty DUT window")
+  entries: list[dict] = []
+  stores: list[dict] = []
+  seen = 0
+  try:
+    with path.open("rb") as stream:
+      header, _ = _line(stream, 4096)
+      if header != {
+        "schema": "cn_probe_v4_entry/v1",
+        "table_version": 4,
+        "tile": 0,
+        "contexts": 2,
+        "instances": instances,
+      } or any(type(v) is not int for k, v in header.items() if k != "schema"):
+        _invalid("wrong V4 entry header")
+      while True:
+        row, _ = _line(stream, 4096)
+        event = row.get("event")
+        if event == "end":
+          if (
+            set(row) != {"event", "complete", "records"}
+            or row["complete"] is not True
+            or uint(row, "records") != 2 + len(entries) + len(stores)
+            or len(entries) != last_edge
+            or stream.read(1)
+          ):
+            _invalid("incomplete or inconsistent V4 entry trailer")
+          return entries, stores
+        edge = uint(row, "edge", 32)
+        if event == "v4_eligibility":
+          if edge != len(entries) + 1 or edge > last_edge:
+            _invalid("missing or duplicated V4 entry edge")
+          seen = 0
+          entries.append(row)
+          widths = _V4_ENTRY_WIDTHS
+        elif event == "rvv_frame_store":
+          bit = 1 << uint(row, "ctx_slot", 1)
+          if not edge or edge != len(entries) or seen & bit:
+            _invalid("unpaired or duplicate V4 Frame store")
+          seen |= bit
+          stores.append(row)
+          widths = _STORE_WIDTHS
+        else:
+          _invalid("unknown V4 entry event")
+        if row.keys() != {"edge", "event", *widths}:
+          _invalid("unknown or missing V4 entry field")
+        for field, bits in widths.items():
+          uint(row, field, bits)
+  except OSError as exc:
+    raise CaptureError("INCOMPLETE", f"cannot read V4 entry capture: {exc}") from exc
 
 
 def fail(reason: str) -> NoReturn:

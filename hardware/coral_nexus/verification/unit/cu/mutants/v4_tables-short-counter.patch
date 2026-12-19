@@ -1,0 +1,11 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -67,7 +67,7 @@
+ `ifdef CN_CU_V4_EXEC
+   `include "cu_exec_carriers.svh"
+   `include "cu_r5_modes.svh"
+-  localparam int HEADER=13, MAX_CHAINS=10, MAX_LOCKS=32, MIN_WORDS=36, MAX_WORDS=1501;
++  localparam int HEADER=13, MAX_CHAINS=10, MAX_LOCKS=32, MIN_WORDS=36, MAX_WORDS=1023;
+   logic [5:0][63:0] views[SLOTS][ROWS];
+   logic [23:0][63:0] chains[SLOTS][MAX_CHAINS];
+   logic [7:0][63:0] source_locks[SLOTS][MAX_LOCKS];

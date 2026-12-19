@@ -236,9 +236,13 @@ def test_cabi_variant_macro_exclusivity() -> None:
     expected[f"cu_exec_r5_n{n}"] = (
       model.replace("exec_n", "exec_r5_n"), flags | {"CN_CU_R5_EXEC", "CN_CU_R5_STAGE"}
     )
+    expected[f"cu_exec_v4_n{n}"] = (
+      model.replace("exec_n", "exec_v4_n"), flags | {"CN_CU_V4_EXEC", "CN_CU_V4_STAGE"}
+    )
   libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
   providers = {n for n, lib in libraries.items() if "cn_abi.cc" in ast.literal_eval(lib["srcs"])}
   assert providers == {f"cn_abi_{variant}" for variant in expected}
+  assert len(providers) == 16
   settings = {"CN_CU_CONTEXT_COUNT", "CN_CU_VME_INSTANCES", "CN_CU_PROG_SLOTS", "CN_CU_NUMERIC_PROFILE_ID"}
   settings.add("CN_CU_INSTANCES")
   base = _flags(text, ast.Name(id="_CABI_COPTS", ctx=ast.Load()))
@@ -251,8 +255,9 @@ def test_cabi_variant_macro_exclusivity() -> None:
     count = [s for s in copts if s.startswith("-DCN_CU_INSTANCES=")]
     multi = "CN_CU_MULTI" in extensions
     r5 = "CN_CU_R5_EXEC" in extensions
-    assert count == ([f"-DCN_CU_INSTANCES={variant[-1]}"] if multi or r5 else [])
-    if multi or r5:
+    v4 = "CN_CU_V4_EXEC" in extensions
+    assert count == ([f"-DCN_CU_INSTANCES={variant[-1]}"] if multi or r5 or v4 else [])
+    if multi or r5 or v4:
       assert f"-DCN_CU_VME_INSTANCES={variant[-1]}u" in copts
     defines = [s[2:].split("=", 1)[0] for s in copts if s.startswith("-D")]
     modes = [s for s in defines if s not in settings]
@@ -260,8 +265,16 @@ def test_cabi_variant_macro_exclusivity() -> None:
     deps = [d for d in ast.literal_eval(lib["deps"]) if d.startswith("//nexus:")]
     assert deps == [f"//nexus:coral_tile_scalar_top_{model}"], name
     if variant.startswith("cu_exec_"):
-      checker = ":cu_r5_stage_check" if r5 else ":cu_exec_bind_check"
-      assert [d for d in ast.literal_eval(lib["deps"]) if d.startswith(":")] == [checker]
+      local_deps = [d for d in ast.literal_eval(lib["deps"]) if d.startswith(":")]
+      if v4:
+        assert local_deps == [":cu_exec_bind_check", ":cu_v4_stage_check"], name
+        assert "CN_CU_R5_STAGE" not in defines and "CN_CU_R5_EXEC" not in defines, name
+      elif r5:
+        assert local_deps == [":cu_r5_stage_check"], name
+        assert "CN_CU_V4_STAGE" not in defines and "CN_CU_V4_EXEC" not in defines, name
+      else:
+        assert local_deps == [":cu_exec_bind_check"], name
+        assert "CN_CU_V4_STAGE" not in defines and "CN_CU_V4_EXEC" not in defines, name
     so = binaries[f"libcn_cosim_{variant}.so"]
     assert ast.literal_eval(so["linkshared"]) is True
     assert ast.literal_eval(so["deps"]) == [f":{name}"]
@@ -290,19 +303,26 @@ def test_nexus_variant_flags() -> None:
   }
   for n in range(1, 5):
     variants[f"cu_exec_r5_n{n}"] = variants[f"cu_exec_n{n}"]
+    variants[f"cu_exec_v4_n{n}"] = variants[f"cu_exec_n{n}"]
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
+  assert len(tops) == 15
+  assert ast.literal_eval(modules["nexus_cu_v4_exec_rtl"]["srcs"]) == ["top/cu_v4_entry_gate.sv"]
+  assert "top/cu_v4_entry_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   for variant, (wrapper, core, contexts) in variants.items():
     model = tops[f"coral_tile_scalar_top_{variant}"]
     module = modules[ast.literal_eval(model["module"]).removeprefix(":")]
     assert set(ast.literal_eval(module["srcs"])) == {wrapper, "top/coral_tile_scalar_top.sv"}, variant
     taps = [d for d in ast.literal_eval(module["deps"]) if d.endswith("_verilog_store_tap")]
     assert taps == [f":nexus_scalar_core_{core}_verilog_store_tap"], variant
+    v4_dep = ":nexus_cu_v4_exec_rtl" in ast.literal_eval(module["deps"])
+    assert v4_dep == variant.startswith("cu_exec_v4_"), variant
     flags = _flags(text, model["vopts"])
     assert [s for s in flags if s.startswith("-GCONTEXT_COUNT=")] == [f"-GCONTEXT_COUNT={contexts}"]
     assert ("+define+NEXUS_CORE_C1" in flags) == (contexts == 1)
     assert ("+define+CN_VME_NATIVE" in flags) == (variant == "vme_c2" or variant.startswith("cu_exec_"))
     assert ("+define+CN_CU_EXEC_N1" in flags) == variant.startswith("cu_exec_")
-    assert ("+define+CN_CU_R5_EXEC" in flags) == variant.startswith("cu_exec_r5_")
+    assert ("+define+CN_CU_R5_EXEC" in flags) == variant.startswith(("cu_exec_r5_", "cu_exec_v4_"))
+    assert ("+define+CN_CU_V4_EXEC" in flags) == variant.startswith("cu_exec_v4_")
     multi = core == "cu_exec_multi"
     assert ("+define+CN_CU_MULTI" in flags) == multi
     count = [s for s in flags if s.startswith("+define+CN_CU_INSTANCES=")]

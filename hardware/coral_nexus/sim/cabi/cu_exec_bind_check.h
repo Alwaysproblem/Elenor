@@ -43,8 +43,11 @@ int bp_cu_r5_attach(struct CnSim* sim, uint32_t version,
 int bp_cu_r5_read(struct CnSim* sim, uint32_t version, uint32_t slot,
                   uint8_t* out, uint32_t bytes);
 #endif
-#ifdef CN_CU_R5_EXEC
+#if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
 struct CnCuExecCapsV1;
+struct CnCuTrustedCommit;
+struct CnR5Pin;
+struct CnR5Upload;
 int bp_cu_exec_bind_v3(uint32_t version, const struct CnCuExecCapsV1* expected,
                        uint32_t expected_bytes, const struct CnBeginCfg* cfg,
                        uint32_t cfg_bytes,

@@ -73,6 +73,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_progress.py
           - pipeline_validator/tests/test_cu_v4_package_build.py
           - pipeline_validator/tests/test_cu_v4_exec_abi.py
+          - pipeline_validator/tests/test_cu_v4_exec_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:

@@ -14,6 +14,7 @@ from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   pipeline_intersections,
   read_framed_rows,
   read_r5_entry,
+  read_v4_entry,
 )
 
 RUN = "cold-n1"
@@ -303,6 +304,59 @@ def test_entry_diagnostic_does_not_extend_issue_v1_or_accept_a_prefix(tmp_path: 
     (header, sample, last, store, peer, {**end, "complete": 1}),
     (header, sample, last, store, peer, {**end, "records": 5}),
     (header, sample, last, store, peer, end, end),
+  ):
+    with pytest.raises(CaptureError, match="INCOMPLETE"):
+      decode(*bad)
+
+
+def test_v4_entry_diagnostic_validates_schema_and_gate_fields(tmp_path: Path) -> None:
+  header = {"schema": "cn_probe_v4_entry/v1", "table_version": 4, "tile": 0, "contexts": 2, "instances": 4}
+  fields = (
+    "start pending live legacy accepted placed ready active complete struct_ok unwired supported "
+    "slot cam setup identity owner sp size desc perturb helper_pc word mfe_fire mover_valid submit "
+    "word_fire word_slot word_index word_count"
+  )
+  sample = {"event": "v4_eligibility", "edge": 1, **dict.fromkeys(fields.split(), 0)}
+  last = {
+    **sample,
+    "edge": 2,
+    "struct_ok": 3,
+    "unwired": 0,
+    "supported": 3,
+    "word_index": 1500,
+    "word_count": 1501,
+    "word_fire": 1,
+  }
+  store = {
+    "edge": 2,
+    "event": "rvv_frame_store",
+    "ctx_slot": 0,
+    "ctx_generation": 2,
+    "op_seq": 42,
+    "subop_id": 4,
+    "pc": 24,
+    "addr": 128,
+    "enables": 1023,
+    "bank": 4,
+  }
+  peer = {**store, "ctx_slot": 1}
+  end = {"event": "end", "records": 6, "complete": True}
+  path = tmp_path / "v4_entry.jsonl"
+
+  def decode(*rows: dict):
+    path.write_bytes(b"".join(_dump(r) + b"\n" for r in rows))
+    return read_v4_entry(path, instances=4, last_edge=2)
+
+  assert decode(header, sample, last, store, peer, end) == ([sample, last], [store, peer])
+  missing_struct = {k: v for k, v in sample.items() if k != "struct_ok"}
+  for bad in (
+    ({**header, "schema": "cn_probe_r5_entry/v1"}, sample, last, store, peer, end),
+    ({**header, "table_version": 3}, sample, last, store, peer, end),
+    (header, missing_struct, last, store, peer, end),
+    (header, {**sample, "event": "r5_eligibility"}, last, store, peer, end),
+    (header, sample, {**end, "records": 3}),
+    (header, sample, last, store, peer),
+    (header, sample, last, store, peer, {**end, "records": 5}),
   ):
     with pytest.raises(CaptureError, match="INCOMPLETE"):
       decode(*bad)

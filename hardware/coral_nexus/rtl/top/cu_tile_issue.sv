@@ -8,7 +8,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic [C-1:0] current_i,entry_i,cancel_i,engine_closed_i,end_drain_i,
   input logic [C-1:0][PAIR_W-1:0] task_pairs_i,
 `ifdef CN_CU_R5_EXEC
+`ifdef CN_CU_V4_EXEC
+  input logic chain_valid_i, input logic [23:0][63:0] chain_i,
+`else
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
+`endif
   input logic [5:0] phase_ordinal_i,
   input logic [C-1:0] direct_drained_i,
   output logic [C-1:0] open_o,
@@ -121,9 +125,17 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   // The table reader qualifies every row before making any one of them live.
   logic [C-1:0][5:0] permitted_phase;
   logic [C-1:0] phase_waited;
+`ifdef CN_CU_V4_EXEC
+  wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
+      chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]==64'd0 &&
+      chain_i[19]==64'd0 && chain_i[20]==64'd0 && chain_i[21]==64'd0 &&
+      chain_i[22]==64'd0 && chain_i[23]==64'd0 &&
+      (INSTANCES>1 || a[11]==64'd0);
+`else
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
       chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
       (!chain_i[1][0] || phase_waited[ctx_i]);
+`endif
 `endif
   event_key_t comp_key;logic comp_ok,ledger_publish,ledger_success;
   owner_t publish_owner;

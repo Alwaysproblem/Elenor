@@ -468,3 +468,63 @@ _CU_EXEC_VOPTS = [
     for r5 in [False, True]
     for n in [1, 2, 3, 4]
 ]
+
+# Separate compile-time V4 (v4) execution tops: cu_v4_entry_gate.sv is isolated
+# in nexus_cu_v4_exec_rtl so legacy v1/v2 and R5 v3 RTL closures stay unchanged.
+verilog_library(
+    name = "nexus_cu_v4_exec_rtl",
+    srcs = ["top/cu_v4_entry_gate.sv"],
+    deps = [":nexus_cu_exec_rtl"],
+)
+
+verilog_library(
+    name = "nexus_tile_cu_exec_v4_n1_verilog",
+    srcs = [
+        ":nexus_core_wrap_cu_exec_n1_gen",
+        "top/coral_tile_scalar_top.sv",
+    ],
+    hdrs = [
+        "//hdl/verilog/rvv/inc:rvv_backend.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_define.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_opcode.svh",
+    ],
+    deps = [
+        ":nexus_cu_v4_exec_rtl",
+        ":nexus_vme_rtl",
+        ":nexus_scalar_core_cu_exec_n1_verilog_store_tap",
+    ],
+)
+
+verilog_library(
+    name = "nexus_tile_cu_exec_v4_multi_verilog",
+    srcs = [
+        ":nexus_core_wrap_cu_exec_multi_gen",
+        "top/coral_tile_scalar_top.sv",
+    ],
+    hdrs = [
+        "//hdl/verilog/rvv/inc:rvv_backend.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_define.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_opcode.svh",
+    ],
+    deps = [
+        ":nexus_cu_v4_exec_rtl",
+        ":nexus_cu_multi_routes",
+        ":nexus_vme_rtl",
+        ":nexus_scalar_core_cu_exec_multi_verilog_store_tap",
+    ],
+)
+
+[
+    verilator_cc_library(
+        name = "coral_tile_scalar_top_cu_exec_v4_n%d" % n,
+        module = ":nexus_tile_cu_exec_v4_n1_verilog" if n == 1 else ":nexus_tile_cu_exec_v4_multi_verilog",
+        module_top = "coral_tile_scalar_top",
+        systemc = False,
+        trace = False,
+        copts = ["-fPIC"],
+        vopts = _CU_EXEC_VOPTS + (
+            [] if n == 1 else ["+define+CN_CU_MULTI", "+define+CN_CU_INSTANCES=%d" % n]
+        ) + ["+define+CN_CU_R5_EXEC", "+define+CN_CU_V4_EXEC"],
+    )
+    for n in [1, 2, 3, 4]
+]

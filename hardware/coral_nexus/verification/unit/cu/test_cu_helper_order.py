@@ -150,6 +150,62 @@ def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory
   )
 
 
+def test_v4_entry_gate_truth_table_and_mutants(tmp_path_factory):
+  from pipeline_validator.package.cu_policy_contract import require_v4_interface
+
+  require_v4_interface()
+  b = Bench("tb_cu_v4_entry_gate", ("cu_v4_entry_gate.sv", "tb/tb_cu_v4_entry_gate.sv"))
+  spec = Slice(
+    "v4-07-entry-gate",
+    [b],
+    ("v4_entry-*.patch",),
+    b,
+    min_mutants=4,
+    rtl_dir=H / "rtl/top",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=("CU_V4_ENTRY_ASSERT",),
+    host_sources=(
+      Path(__file__),
+      H / "protocol/CU_PROTOCOL_FREEZE.v6.json",
+      H / "protocol/cu_exec_v4.json",
+    ),
+  )
+  ev = run_slice(spec, tmp_path_factory)
+  check_verdicts(ev, pass_marker="V4_07_PASS")
+  log = (ev["path"] / "green-tb_cu_v4_entry_gate.log").read_text()
+  pat = r"^V4_07_PASS tb_cu_v4_entry_gate checks=4096 supported=256 cu=2 legacy=256$"
+  assert len(re.findall(pat, log, re.M)) == 1, log
+
+
+def test_v4_table_streaming_unwired_blocking_and_active_non_leak(tmp_path_factory):
+  from pipeline_validator.package.cu_policy_contract import require_v4_interface
+
+  require_v4_interface()
+  _remaining(
+    "v4_tables",
+    ("top/cu_exec_tables.sv", "top/tb/tb_cu_v4_tables.sv"),
+    "CU_V4_TABLE_ASSERT",
+    4,
+    tmp_path_factory,
+    extra_sources=(
+      "+define+CN_CU_EXEC_N1",
+      "+define+CN_CU_R5_EXEC",
+      "+define+CN_CU_V4_EXEC",
+      "-I/work/coralnpu/nexus/scalar",
+      "-I/rtl/scalar",
+    ),
+    headers=(
+      H / "protocol/CU_PROTOCOL_FREEZE.v6.json",
+      H / "protocol/cu_exec_v4.json",
+      H / "protocol/generated/cu_exec_carriers.svh",
+      H / "rtl/scalar/cu_r5_modes.svh",
+      H / "rtl/scalar/cu_r5_slice.svh",
+    ),
+    card="V4_07",
+  )
+
+
 ISSUE_SOURCES = (
   "memory/c029_params_pkg.sv",
   "w6/c033_event_pkg.sv",

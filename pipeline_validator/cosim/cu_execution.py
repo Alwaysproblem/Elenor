@@ -156,8 +156,8 @@ def compile_cu(
     raise CosimInputError(str(exc)) from exc
   image = release.packages[slot]
   (kernel,) = image.view["binding_manifest"]["kernels"]
-  if pins is not None and projections[0].table_version != 3:
-    # Keep the directed v2 schedule set frozen. v3 accepts any legal ordered pins.
+  if pins is not None and projections[0].table_version not in (3, 4):
+    # Keep the directed v2 schedule set frozen. v3/v4 accept any legal ordered pins.
     plans = {MODE_PINS[mode] for mode in MULTI_MODES.get(target_name, ())}
     if target_name == QUAD_TARGET:
       plans.add(MODE_PINS["dual"][::-1])

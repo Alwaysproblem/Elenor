@@ -48,6 +48,10 @@ enum CnV4RejectClass {
   CN_V4_REJ_MISALIGNED_OR_OUT_OF_TEXT_PC_RANGE = 18u,
   CN_V4_REJ_OVERLAPPING_N1_PARENT_PC_WINDOWS = 19u,
   CN_V4_REJ_UNKNOWN_DUPLICATE_OR_CYCLIC_EVENT = 20u,
+  /* Exec-only refusal class (V4-07): valid staging table uses a capability
+   * not yet wired in the live V4 execution provider. Never emitted by
+   * cn_exec_check_v4_table. */
+  CN_V4_REJ_UNWIRED_CAPABILITY = 21u,
 };
 
 /* Dedicated V4 pin and upload records (never reuse CnR5Pin / CnR5Upload).
@@ -84,6 +88,13 @@ _Static_assert(sizeof(struct CnV4Upload) == 80u, "CnV4Upload LP64 size");
 int cn_exec_check_v4_table(const uint8_t* table, size_t bytes,
                            uint64_t text_bytes, unsigned instances,
                            uint32_t* out_reason);
+
+/* Exec-only V4 table checker: runs cn_exec_check_v4_table first, then refuses
+ * capabilities not yet wired in V4-07 live execution with
+ * CN_V4_REJ_UNWIRED_CAPABILITY (21) and CN_ERR_ABI. */
+int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
+                                uint64_t text_bytes, unsigned instances,
+                                uint32_t* out_reason);
 
 /* Translate cn_cu.h CN_CU_REJ_* diagnostics to CnV4RejectClass. */
 uint32_t cn_cu_rej_to_v4_reject(uint32_t cu_rej);
@@ -136,6 +147,18 @@ int bp_cu_v4_read(struct CnSim* sim, uint32_t version, uint32_t slot,
                   uint8_t* out, uint32_t bytes);
 int bp_cu_v4_last_reject(struct CnSim* sim, uint32_t version,
                          uint32_t* out_reason);
+#endif
+#ifdef CN_CU_V4_EXEC
+struct CnCuExecCapsV1;
+int bp_cu_exec_bind_v4(uint32_t version, const struct CnCuExecCapsV1* expected,
+                       uint32_t expected_bytes, const struct CnBeginCfg* cfg,
+                       uint32_t cfg_bytes,
+                       const struct CnCuTrustedCommit* commits,
+                       uint32_t commit_size, const struct CnV4Pin* pins,
+                       uint32_t pin_size, uint32_t count, struct CnSim** out);
+int bp_cu_exec_attach_v4(struct CnSim* sim, uint32_t version,
+                         const struct CnV4Upload* rows, uint32_t size,
+                         uint32_t count);
 #endif
 
 #ifdef __cplusplus

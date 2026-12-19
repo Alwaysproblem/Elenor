@@ -775,6 +775,95 @@ int cn_exec_check_v4_table(const uint8_t* table, size_t bytes,
   return CN_OK;
 }
 
+int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
+                                uint64_t text_bytes, unsigned instances,
+                                uint32_t* out_reason) {
+  enum {
+    kHeader = 13u,
+    kBinding = 3u,
+    kAction = 14u,
+    kOp = 8u,
+    kView = 6u,
+    kChain = 24u,
+    kMaxChains = 10u,
+  };
+  const int base_rc =
+      cn_exec_check_v4_table(table, bytes, text_bytes, instances, out_reason);
+  if (base_rc != CN_OK) return base_rc;
+
+  const uint64_t nb = v4_u64le(table + 32u);
+  const uint64_t na = v4_u64le(table + 40u);
+  const uint64_t no = v4_u64le(table + 48u);
+  const uint64_t nv = v4_u64le(table + 56u);
+  const uint64_t nc = v4_u64le(table + 64u);
+  const uint64_t lu_en = v4_u64le(table + 72u);
+  const uint64_t ns = v4_u64le(table + 96u);
+
+  if (lu_en != 0u || ns != 0u) {
+    return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+  }
+
+  const uint8_t* bindings = table + kHeader * 8u;
+  const uint8_t* actions = bindings + (size_t)nb * kBinding * 8u;
+  const uint8_t* ops = actions + (size_t)na * kAction * 8u;
+  const uint8_t* views = ops + (size_t)no * kOp * 8u;
+  const uint8_t* chains = views + (size_t)nv * kView * 8u;
+
+  if (instances == 1u) {
+    for (unsigned i = 0u; i < na; ++i) {
+      const uint8_t* a = actions + (size_t)i * kAction * 8u;
+      if (v4_u64le(a + 24u) != 0u && v4_u64le(a + 88u) != 0u) {
+        return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+      }
+    }
+  }
+
+  uint64_t ch_tail[kMaxChains] = {0};
+  uint64_t phase_seen = 0u;
+  for (unsigned c = 0u; c < nc; ++c) {
+    const uint8_t* ch = chains + (size_t)c * kChain * 8u;
+    const uint64_t ph = v4_u64le(ch);
+    const uint64_t preload = v4_u64le(ch + 8u);
+    const uint64_t tail = v4_u64le(ch + 16u);
+    const uint64_t m = v4_u64le(ch + 24u);
+    const uint64_t n = v4_u64le(ch + 32u);
+    if (preload != 0u) {
+      return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+    }
+    if (tail ? (m != 12u) : (m != 16u || n != 16u)) {
+      return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+    }
+    if (instances == 1u) {
+      if ((phase_seen & ((uint64_t)1u << ph)) != 0u) {
+        return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+      }
+      phase_seen |= (uint64_t)1u << ph;
+    }
+    ch_tail[c] = tail;
+  }
+
+  const size_t n_modes = sizeof(kV4Modes) / sizeof(kV4Modes[0]);
+  for (unsigned i = 0u; i < no; ++i) {
+    const uint8_t* op = ops + (size_t)i * kOp * 8u;
+    const uint64_t c = v4_u64le(op);
+    const uint64_t mac = v4_u64le(op + 16u);
+    if (!mac) continue;
+    const uint64_t mtype = v4_u64le(op + 48u);
+    const uint64_t vtype = v4_u64le(op + 56u);
+    for (size_t mi = 0u; mi < n_modes; ++mi) {
+      if (kV4Modes[mi].tail == ch_tail[c] && kV4Modes[mi].mac == 1u &&
+          kV4Modes[mi].mtype == mtype && kV4Modes[mi].vtype == vtype) {
+        if (kV4Modes[mi].tk != 1u && (ch_tail[c] || kV4Modes[mi].tk != 2u)) {
+          return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
+        }
+        break;
+      }
+    }
+  }
+  if (out_reason) *out_reason = CN_V4_REJ_NONE;
+  return CN_OK;
+}
+
 void cn_v4_store_init(struct CnV4ShadowStore* store) {
   if (!store) return;
   memset(store, 0, sizeof(*store));

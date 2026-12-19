@@ -76,6 +76,7 @@ V4_REJECT_NAMES = {
   18: "misaligned_or_out_of_text_pc_range",
   19: "overlapping_n1_parent_pc_windows",
   20: "unknown_duplicate_or_cyclic_event",
+  21: "unwired_capability",
 }
 V4_REJECT_CODES = {name: code for code, name in V4_REJECT_NAMES.items()}
 
