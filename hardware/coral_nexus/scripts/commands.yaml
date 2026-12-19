@@ -76,6 +76,8 @@ commands:
           - pipeline_validator/tests/test_cu_v4_exec_rtl.py
           - pipeline_validator/tests/test_cu_v4_probe_rtl.py
           - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
+          - hardware/coral_nexus/verification/unit/w4/test_w4_v4_cross_order.py
+          - pipeline_validator/tests/test_cu_v4_cross_path_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -231,6 +233,8 @@ commands:
           - hardware/coral_nexus/verification/unit/w4/test_w4_c040d.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c041_binding.py
           - hardware/coral_nexus/verification/unit/w4/test_w4_c048_vec.py
+          - hardware/coral_nexus/verification/unit/w4/test_w4_v4_cross_order.py
+          - pipeline_validator/tests/test_cu_v4_cross_path_rtl.py
           - pipeline_validator/tests/test_w4_hold_retire.py
           - pipeline_validator/tests/test_w4_mshr_cache.py
           - pipeline_validator/tests/test_w4_lsu.py

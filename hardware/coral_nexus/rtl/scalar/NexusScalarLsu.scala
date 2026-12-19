@@ -148,6 +148,49 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
   )
 
   // ---------------------------------------------------------------------------
+  // V4-10: cross-path scalar <-> vector ordering helpers (register-derived,
+  // monotonically falling while pending so both scalarMemory.req and io.dbus
+  // remain irrevocable). Active only when RVV/legacy datapath is instantiated.
+  private def opOlder(a: UInt, b: UInt): Bool = {
+    val d = b - a
+    (d =/= 0.U) && !d(d.getWidth - 1)
+  }
+
+  private def intervalsOverlap(aStart: UInt, aLen: UInt, bStart: UInt, bLen: UInt): Bool = {
+    val aS = Cat(0.U(1.W), aStart.pad(32))
+    val bS = Cat(0.U(1.W), bStart.pad(32))
+    val aE = aS + aLen.pad(33)
+    val bE = bS + bLen.pad(33)
+    (aLen =/= 0.U) && (bLen =/= 0.U) && (aS < bE) && (bS < aE)
+  }
+
+  private def scalarRowMaskOverlap(
+      dbusAddr: UInt,
+      dbusWmask: UInt,
+      sAddr: UInt,
+      sBytes: UInt
+  ): Bool = {
+    val sA = sAddr.pad(32)
+    val vA = dbusAddr.pad(32)
+    val wM = dbusWmask.pad(32)
+    val sEnd33 = Cat(0.U(1.W), sA) + sBytes.pad(33)
+    val baseMask = Mux(
+      sBytes === 0.U,
+      0.U(36.W),
+      Mux(sBytes === 1.U, "h1".U(36.W), Mux(sBytes === 2.U, "h3".U(36.W), "hf".U(36.W)))
+    )
+    val shifted = (baseMask << sA(4, 0))(35, 0)
+    val sRow = sA(31, 5)
+    val vRow = vA(31, 5)
+    val inSameRow = (vRow === sRow) && ((wM & shifted(31, 0)) =/= 0.U)
+    val inNextRow = !sEnd33(32) && (vRow === (sRow + 1.U)) &&
+      ((wM(3, 0) & shifted(35, 32)) =/= 0.U)
+    inSameRow || inNextRow
+  }
+
+  private val scalarCrossBlocked = WireDefault(VecInit.fill(nCtx)(false.B))
+
+  // ---------------------------------------------------------------------------
   // Legacy datapath: instantiated only for RVV / VME memory ops.
   private val legacy = Option.when(p.enableRvv)(Module(new LsuV3(p)))
 
@@ -168,7 +211,6 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
       leg.io.busPort_flt.get := io.busPort_flt.get
     }
     leg.io.ibus <> io.ibus
-    leg.io.dbus <> io.dbus
     leg.io.dbusOwner.foreach(o => io.dbusOwner.foreach(_ := o))
     leg.io.ebus <> io.ebus
     leg.io.lsu2rvv.get <> io.lsu2rvv.get
@@ -180,6 +222,122 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
     }
     leg.io.pipelineFlush := io.pipelineFlush
     leg.io.flush.ready := io.flush.ready
+
+    // Track every unsettled vector/tile op per Context from dispatch acceptance
+    // until LsuV3 completion so younger overlapping scalar ops never overtake
+    // queued/in-flight vector ops, and gate leg.io.dbus against older unsettled
+    // scalar records with exact byte-lane overlap.
+    val vecDepth = 8
+    class VecEntry extends Bundle {
+      val valid = Bool()
+      val inSlot = Bool()
+      val write = Bool()
+      val resolved = Bool()
+      val start = UInt(32.W)
+      val len = UInt(32.W)
+      val owner = new OwnerTag(p)
+    }
+    val vecTable = Seq.tabulate(nCtx)(_ => RegInit(VecInit.fill(vecDepth)(0.U.asTypeOf(new VecEntry))))
+    val slotOwner = leg.io.dbusOwner.get
+
+    val vecAdds = (0 until lanes).map { i =>
+      val cls = CuExecEarlyObligations.classify(p, io.req(i).bits, io.busPort.addr(i), io.rvvState.get)
+      val vstartVal = Mux(io.req(i).bits.vstartCleared.get, 0.U, io.rvvState.get.bits.vstart)
+      val vlRaw = io.rvvState.get.bits.vl
+      val vlTile = Mux(vlRaw < p.vmeTe.U, vlRaw, p.vmeTe.U)
+      val isTileNoop = if (p.enableVme) {
+        LsuOp.isTile(io.req(i).bits.op) && (vstartVal >= vlTile)
+      } else {
+        false.B
+      }
+      val take = laneFire(i) && laneToLegacy(i) && !isTileNoop && !(cls.resolved && cls.len === 0.U)
+      (take, io.req(i).bits.store, io.reqOwner(i), cls)
+    }
+
+    val vecAllocOh = Seq.tabulate(nCtx, lanes)((_, _) => WireDefault(0.U(vecDepth.W)))
+    val vecOverflow = WireDefault(VecInit.fill(nCtx)(false.B))
+    for (c <- 0 until nCtx) {
+      var used = 0.U(vecDepth.W)
+      for (i <- 0 until lanes) {
+        val (take, _, owner, _) = vecAdds(i)
+        val isAdd = take && owner.ctx_slot === c.U && !ctxTrapped(c)
+        val freeOh = VecInit(vecTable(c).map(!_.valid)).asUInt & (~used).asUInt
+        val pick = Mux(isAdd && freeOh =/= 0.U, PriorityEncoderOH(freeOh), 0.U)
+        vecAllocOh(c)(i) := pick
+        used = used | pick
+        when(isAdd && freeOh === 0.U) {
+          vecOverflow(c) := true.B
+        }
+      }
+      if (p.enableVerification) {
+        assert(!vecOverflow(c), s"V4_10_ASSERT vecTable overflow for ctx $c")
+      }
+      val quietC = leg.io.cuLsuQuiet.map(_(c)).getOrElse(!leg.io.active)
+      val cleared = nexus.perCtxReset(c) || nexus.perCtxTrapRetired(c) || cancelled(c)
+      for (j <- 0 until vecDepth) {
+        val e = vecTable(c)(j)
+        val atSlot = leg.io.active && OwnerTag.matchesExact(slotOwner, e.owner)
+        val stDone = leg.io.storeComplete.valid && OwnerTag.matchesExact(leg.io.storeComplete.bits, e.owner)
+        val slotLeft = e.inSlot && !atSlot
+        val passedInSlot = leg.io.active && (slotOwner.ctx_slot === c.U) &&
+          (slotOwner.ctx_generation === e.owner.ctx_generation) &&
+          opOlder(e.owner.owner_op_seq, slotOwner.owner_op_seq)
+        val freed = stDone || slotLeft || passedInSlot || quietC
+        val claimed = VecInit(vecAllocOh(c).map(_(j))).asUInt.orR
+        when(claimed) {
+          e.valid := true.B
+          e.inSlot := false.B
+          for (i <- 0 until lanes) {
+            when(vecAllocOh(c)(i)(j)) {
+              val a = vecAdds(i)
+              e.write := a._2
+              e.owner := a._3
+              e.resolved := a._4.resolved
+              e.start := a._4.start
+              e.len := a._4.len
+            }
+          }
+        }.otherwise {
+          val keep = e.valid && !freed && !cleared
+          e.valid := keep
+          e.inSlot := keep && (e.inSlot || atSlot)
+        }
+      }
+
+      val hState = states(c)(heads(c))
+      val hRec = records(c)(heads(c))
+      val hEnd33 = Cat(0.U(1.W), hRec.address.pad(32)) + hRec.byteCount.pad(33)
+      scalarCrossBlocked(c) := (hState === StQueued) && vecTable(c).map { e =>
+        val sameGen = e.owner.ctx_generation === hRec.owner.ctx_generation
+        val older = opOlder(e.owner.owner_op_seq, hRec.owner.owner_op_seq)
+        val rw = e.write || hRec.write
+        val ov = !e.resolved || hEnd33(32) || intervalsOverlap(e.start, e.len, hRec.address, hRec.byteCount)
+        e.valid && sameGen && older && rw && ov
+      }.reduce(_ || _)
+    }
+
+    val vecCrossBlocked = leg.io.dbus.valid && (0 until nCtx).map { c =>
+      (slotOwner.ctx_slot === c.U) && (0 until depth).map { j =>
+        val r = records(c)(j)
+        val liveRec = states(c)(j) =/= StDone
+        val sameGen = r.owner.ctx_generation === slotOwner.ctx_generation
+        val older = opOlder(r.owner.owner_op_seq, slotOwner.owner_op_seq)
+        val rw = r.write || leg.io.dbus.write
+        val ov = scalarRowMaskOverlap(leg.io.dbus.addr, leg.io.dbus.wmask, r.address, r.byteCount)
+        liveRec && sameGen && older && rw && ov
+      }.reduce(_ || _)
+    }.reduce(_ || _)
+
+    io.dbus.valid := leg.io.dbus.valid && !vecCrossBlocked
+    io.dbus.write := leg.io.dbus.write
+    io.dbus.pc := leg.io.dbus.pc
+    io.dbus.addr := leg.io.dbus.addr
+    io.dbus.adrx := leg.io.dbus.adrx
+    io.dbus.size := leg.io.dbus.size
+    io.dbus.wdata := leg.io.dbus.wdata
+    io.dbus.wmask := leg.io.dbus.wmask
+    leg.io.dbus.ready := io.dbus.ready && !vecCrossBlocked
+    leg.io.dbus.rdata := io.dbus.rdata
   }
   if (legacy.isEmpty) {
     // No legacy engine: the legacy buses stay present (the Core keeps its port list) and idle.
@@ -281,7 +439,8 @@ class NexusScalarLsu(p: Parameters) extends Lsu(p) {
   private val headState = (0 until nCtx).map(c => states(c)(heads(c)))
   private val headRec = (0 until nCtx).map(c => records(c)(heads(c)))
   private val issue = (0 until nCtx).map(c =>
-    headState(c) === StQueued && !faultSeen(c) && !ctxTrapped(c) && !flushCmd.valid
+    headState(c) === StQueued && !faultSeen(c) && !ctxTrapped(c) && !flushCmd.valid &&
+      !scalarCrossBlocked(c)
   )
 
   for (c <- 0 until nCtx) {

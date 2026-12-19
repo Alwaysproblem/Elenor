@@ -1,0 +1,12 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -804,8 +804,7 @@
+     for (int c = 0; c < CONTEXT_COUNT; c++) begin
+       sv_vec_live[c] = (v_state[c] != V_IDLE)
+                        || (v_rsp_vld[c] && (v_rsp_q[c].final_state != FAULTED));
+-      sv_vec_cancel_hold[c] = (v_state[c] == V_ACQ) && v_cancel[c]
+-                              && (v_comp[c] == 8'd0);
++      sv_vec_cancel_hold[c] = 1'b0;
+       for (int i = 0; i < CAP; i++) begin
+         logic ov;
+         sv_rec_live[c][i] = (s_state[c][i] != S_FREE)

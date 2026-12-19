@@ -232,6 +232,11 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
 #if defined(CN_CU_MULTI)
   sim->top->cu_consume_hold_i = 0;
 #endif
+#if defined(CN_CU_V4_EXEC)
+  sim->top->cu_v4_sread_hold_i = 0;
+  sim->top->cu_v4_swrite_hold_i = 0;
+  sim->top->cu_v4_vread_hold_i = 0;
+#endif
   cu_exec_clear_table_pins(sim->top);
   sim->top->rst_n = 1;
   sim->top->eval();
@@ -270,6 +275,11 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
 #if defined(CN_CU_MULTI)
   if (top->cu_consume_hold_i) return CN_ERR_STATE;
 #endif
+#if defined(CN_CU_V4_EXEC)
+  if (top->cu_v4_sread_hold_i || top->cu_v4_swrite_hold_i || top->cu_v4_vread_hold_i) {
+    return CN_ERR_STATE;
+  }
+#endif
 #if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   if (sim->exec_table_hold_rem || sim->exec_bad_gen_hold) return CN_ERR_STATE;
 #endif
@@ -296,6 +306,15 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
     sim->exec_table_hold_slot = action;
     sim->exec_table_hold_rem = hold_cycles;
     return CN_OK;
+  }
+#endif
+#if defined(CN_CU_V4_EXEC)
+  else if (hold_cycles && action < kCuExecContexts && std::strcmp(kind, "hold_scalar_read") == 0) {
+    top->cu_v4_sread_hold_i = hold_cycles;
+  } else if (hold_cycles && action < kCuExecContexts && std::strcmp(kind, "hold_scalar_write") == 0) {
+    top->cu_v4_swrite_hold_i = hold_cycles;
+  } else if (hold_cycles && action < kCuExecContexts && std::strcmp(kind, "hold_vec_read") == 0) {
+    top->cu_v4_vread_hold_i = hold_cycles;
   }
 #endif
   else return CN_ERR_ARGS;

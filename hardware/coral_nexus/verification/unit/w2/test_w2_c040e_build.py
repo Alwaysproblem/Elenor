@@ -352,6 +352,7 @@ def test_nexus_rtl_closure_files_listed() -> None:
     "memory/l1_miss_path.sv",
     "memory/l1_program_port.sv",
     "memory/lsu_cache_path.sv",
+    "memory/cu_v4_cross_order_gate.sv",
     "memory/lsu_mslot.sv",
     "memory/mfe_l1_port.sv",
     "memory/mfe_top.sv",

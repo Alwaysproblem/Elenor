@@ -780,6 +780,105 @@ module lsu_mslot
     end
   end
 
+  // V4-10: cross-path scalar <-> vector ordering over unsettled overlapping
+  // physical bytes of the same Context/generation. Register-derived only so
+  // breq_valid stays acyclic. Started multi-compound vector accesses
+  // (v_comp != 0) always drain; unstarted cancelled vector accesses are held
+  // from launching onto the bank so vec_engine isolates cleanly without
+  // stranding vec_own / l1_bank.
+  localparam int unsigned BEXT_W = BANK_LEN_W + 1;
+  logic [CONTEXT_COUNT-1:0] sv_vec_live;
+  logic [CONTEXT_COUNT-1:0][CAP-1:0] sv_rec_live;
+  logic [CONTEXT_COUNT-1:0][CAP-1:0] sv_overlap;
+  logic [CONTEXT_COUNT-1:0][CAP-1:0] sv_vec_haz;
+  logic [CONTEXT_COUNT-1:0] sv_vec_cancel_hold;
+  logic [CONTEXT_COUNT-1:0] sv_vec_block;
+  logic [CONTEXT_COUNT-1:0] sv_sl_block;
+  logic [CONTEXT_COUNT-1:0] sv_sl_cand_live;
+  logic [CONTEXT_COUNT-1:0] sv_sl_cand_write;
+  logic [15:0] sv_sl_cand_gen [CONTEXT_COUNT];
+  logic [31:0] sv_sl_cand_seq [CONTEXT_COUNT];
+  logic [CONTEXT_COUNT-1:0] sv_sl_cand_overlap;
+
+  always_comb begin : sv_cross_facts
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      sv_vec_live[c] = (v_state[c] != V_IDLE)
+                       || (v_rsp_vld[c] && (v_rsp_q[c].final_state != FAULTED));
+      sv_vec_cancel_hold[c] = (v_state[c] == V_ACQ) && v_cancel[c]
+                              && (v_comp[c] == 8'd0);
+      for (int i = 0; i < CAP; i++) begin
+        logic ov;
+        sv_rec_live[c][i] = (s_state[c][i] != S_FREE)
+                            && !s_fence[c][i] && !s_cached[c][i]
+                            && !((s_state[c][i] == S_TERM)
+                                 && (s_final[c][i] == FAULTED));
+        ov = 1'b0;
+        if (sv_rec_live[c][i] && sv_vec_live[c]) begin
+          for (int p = 0; p < MAX_PIECES; p++) begin
+            if (p < int'(s_segcnt[c][i])) begin
+              for (int b = 0; b < VEC_BYTES; b++) begin
+                if (v_wmask[c][b]
+                    && (v_bank_l[c][b] == s_seg_bank[c][i][p])
+                    && (BEXT_W'(v_baddr_l[c][b]) >= BEXT_W'(s_seg_addr[c][i][p]))
+                    && (BEXT_W'(v_baddr_l[c][b])
+                        < (BEXT_W'(s_seg_addr[c][i][p])
+                           + BEXT_W'(s_seg_len[c][i][p])))) begin
+                  ov = 1'b1;
+                end
+              end
+            end
+          end
+        end
+        sv_overlap[c][i] = ov;
+      end
+      if (o_reg_spm[c] != NONE) begin
+        sv_sl_cand_live[c] = 1'b1;
+        sv_sl_cand_write[c] = s_write[c][o_reg_spm[c]];
+        sv_sl_cand_gen[c] = s_owner[c][o_reg_spm[c]].ctx_generation;
+        sv_sl_cand_seq[c] = s_owner[c][o_reg_spm[c]].owner_op_seq;
+        sv_sl_cand_overlap[c] = sv_overlap[c][o_reg_spm[c]];
+      end else begin
+        sv_sl_cand_live[c] = 1'b0;
+        sv_sl_cand_write[c] = 1'b0;
+        sv_sl_cand_gen[c] = 16'd0;
+        sv_sl_cand_seq[c] = 32'd0;
+        sv_sl_cand_overlap[c] = 1'b0;
+      end
+    end
+  end
+
+  for (genvar gc = 0; gc < CONTEXT_COUNT; gc++) begin : g_sv_order
+    for (genvar gi = 0; gi < CAP; gi++) begin : g_vec_vs_sl
+      cu_v4_cross_order_gate u_vec_vs_scalar (
+        .cand_live_i    (v_state[gc] == V_ACQ),
+        .cand_started_i (v_comp[gc] != 8'd0),
+        .cand_write_i   (v_write[gc]),
+        .cand_gen_i     (v_owner[gc].ctx_generation),
+        .cand_seq_i     (v_owner[gc].owner_op_seq),
+        .other_live_i   (sv_rec_live[gc][gi]),
+        .other_write_i  (s_write[gc][gi]),
+        .other_gen_i    (s_owner[gc][gi].ctx_generation),
+        .other_seq_i    (s_owner[gc][gi].owner_op_seq),
+        .overlap_i      (sv_overlap[gc][gi]),
+        .block_o        (sv_vec_haz[gc][gi])
+      );
+    end
+    assign sv_vec_block[gc] = sv_vec_cancel_hold[gc] || (|sv_vec_haz[gc]);
+    cu_v4_cross_order_gate u_scalar_vs_vec (
+      .cand_live_i    (sv_sl_cand_live[gc]),
+      .cand_started_i (1'b0),
+      .cand_write_i   (sv_sl_cand_write[gc]),
+      .cand_gen_i     (sv_sl_cand_gen[gc]),
+      .cand_seq_i     (sv_sl_cand_seq[gc]),
+      .other_live_i   (sv_vec_live[gc]),
+      .other_write_i  (v_write[gc]),
+      .other_gen_i    (v_owner[gc].ctx_generation),
+      .other_seq_i    (v_owner[gc].owner_op_seq),
+      .overlap_i      (sv_sl_cand_overlap[gc]),
+      .block_o        (sv_sl_block[gc])
+    );
+  end
+
   always_comb begin : bank_drive
     for (int c = 0; c < CONTEXT_COUNT; c++) begin
       logic port_free, cand_sl, cand_spm, cand_vec;
@@ -829,6 +928,17 @@ module lsu_mslot
           2: vec_on[c] = 1'b1;
           default: ;
         endcase
+      end
+      // V4-10: cyclic (pick + 1) % 3 fallback when cross-path ordering blocks
+      // the selected client, preventing MFE (cand_spm) starvation under RR.
+      if (sl_on[c] && sv_sl_block[c]) begin
+        sl_on[c] = 1'b0;
+        if (cand_spm) spm_on[c] = 1'b1;
+        else if (cand_vec && !sv_vec_block[c]) vec_on[c] = 1'b1;
+      end else if (vec_on[c] && sv_vec_block[c]) begin
+        vec_on[c] = 1'b0;
+        if (cand_sl && !sv_sl_block[c]) sl_on[c] = 1'b1;
+        else if (cand_spm) spm_on[c] = 1'b1;
       end
       breq_valid[c] = sl_on[c] || spm_on[c] || vec_on[c];
       breq_txn[c] = vec_on[c]

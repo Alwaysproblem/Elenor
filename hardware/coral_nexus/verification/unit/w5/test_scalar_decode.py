@@ -65,6 +65,7 @@ BENCH = Bench(
     "memory/c031_lsu_pkg.sv",
     "memory/c032_mfe_pkg.sv",
     "memory/l1_bank.sv",
+    "memory/cu_v4_cross_order_gate.sv",
     "memory/lsu_mslot.sv",
     "memory/mfe_l1_port.sv",
     "memory/transfer_cancel_tracker.sv",

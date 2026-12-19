@@ -38,7 +38,7 @@ def _pins() -> dict[str, str]:
     "NexusScalarCoreEmit.scala",
   )]
   paths += [H / "rtl/memory" / name for name in (
-    "c029_params_pkg.sv", "c031_lsu_pkg.sv", "l1_bank.sv", "lsu_mslot.sv",
+    "c029_params_pkg.sv", "c031_lsu_pkg.sv", "l1_bank.sv", "cu_v4_cross_order_gate.sv", "lsu_mslot.sv",
   )]
   paths += [H / "patches/w4/mutants" / name for name in MUTANTS]
   return {str(p.relative_to(REPO)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}

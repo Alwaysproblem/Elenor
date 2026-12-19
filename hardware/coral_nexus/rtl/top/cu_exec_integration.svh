@@ -276,9 +276,15 @@
   // W4 accepts one aligned bus request at a time. The PC, owner and
   // requested byte enables are valid at that handshake, not at retirement.
   wire cu_vslot=cu_vctx[0];
+`ifdef CN_CU_V4_EXEC
+  // Under V4 verification read-launch hold, tie req_fire_i to the exact
+  // accepted vec_valid && vec_ready handshake so ingress never double-samples.
+  wire cu_read_request=cu_vheld && !cu_vwrite && vec_valid[cu_vslot] && vec_ready[cu_vslot];
+`else
   // Both request holds apply only to stores. For reads, B_LAUNCH and
   // W4 ready are the exact handshake, independent of the store gate.
   wire cu_read_request=cu_vheld && !cu_vwrite && cu_bridge_valid[cu_vslot] && vec_ready[cu_vslot];
+`endif
   wire cu_line_valid=cu_vheld && !cu_vwrite && !cu_hold_rsp &&
                      vec_rsp_valid[cu_vslot] && cu_bridge_ready[cu_vslot];
   wire cu_line_match=cu_vctx<CONTEXT_COUNT && vec_rsp[cu_vslot].owner==cu_vec_owner &&

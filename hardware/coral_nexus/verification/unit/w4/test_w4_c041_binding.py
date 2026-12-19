@@ -41,6 +41,7 @@ BENCH = Bench(
     "c031_lsu_pkg.sv",
     "c032_mfe_pkg.sv",
     "l1_bank.sv",
+    "cu_v4_cross_order_gate.sv",
     "lsu_mslot.sv",
     "mfe_l1_port.sv",
     "transfer_cancel_tracker.sv",

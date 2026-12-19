@@ -933,6 +933,11 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
 #if defined(CN_VME_NATIVE)
   sim->top->setup_vme_required_i = 0;
 #endif
+#if defined(CN_CU_V4_EXEC)
+  sim->top->cu_v4_sread_hold_i = 0;
+  sim->top->cu_v4_swrite_hold_i = 0;
+  sim->top->cu_v4_vread_hold_i = 0;
+#endif
 #endif
 #if !CN_TARGET_REAL
   sim->top->cfg_ready_seed = cfg->ready_seed;

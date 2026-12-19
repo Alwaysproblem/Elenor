@@ -111,7 +111,8 @@ def _run_tb(
   wflags = " ".join(c042.VERILATOR_WARN_FLAGS + (extra_vflags or []))
   mdir = f"/work/build/obj_{label}"
   mem_srcs = (
-    "/work/mem/c029_params_pkg.sv /work/mem/c031_lsu_pkg.sv /work/mem/l1_bank.sv /work/mem/lsu_mslot.sv"
+    "/work/mem/c029_params_pkg.sv /work/mem/c031_lsu_pkg.sv /work/mem/l1_bank.sv"
+    " /work/mem/cu_v4_cross_order_gate.sv /work/mem/lsu_mslot.sv"
     if include_c031_mem
     else ""
   )

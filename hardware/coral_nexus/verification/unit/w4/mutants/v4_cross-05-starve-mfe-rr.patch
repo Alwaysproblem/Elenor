@@ -1,0 +1,13 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -933,8 +933,8 @@
+       // the selected client, preventing MFE (cand_spm) starvation under RR.
+       if (sl_on[c] && sv_sl_block[c]) begin
+         sl_on[c] = 1'b0;
+-        if (cand_spm) spm_on[c] = 1'b1;
+-        else if (cand_vec && !sv_vec_block[c]) vec_on[c] = 1'b1;
++        if (cand_vec && !sv_vec_block[c]) vec_on[c] = 1'b1;
++        else if (cand_spm) spm_on[c] = 1'b1;
+       end else if (vec_on[c] && sv_vec_block[c]) begin
+         vec_on[c] = 1'b0;
+         if (cand_sl && !sv_sl_block[c]) sl_on[c] = 1'b1;

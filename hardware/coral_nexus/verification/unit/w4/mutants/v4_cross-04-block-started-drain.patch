@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -851,7 +851,7 @@
+     for (genvar gi = 0; gi < CAP; gi++) begin : g_vec_vs_sl
+       cu_v4_cross_order_gate u_vec_vs_scalar (
+         .cand_live_i    (v_state[gc] == V_ACQ),
+-        .cand_started_i (v_comp[gc] != 8'd0),
++        .cand_started_i (1'b0),
+         .cand_write_i   (v_write[gc]),
+         .cand_gen_i     (v_owner[gc].ctx_generation),
+         .cand_seq_i     (v_owner[gc].owner_op_seq),

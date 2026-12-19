@@ -13,14 +13,25 @@ from w4_rtl_harness import Bench, Slice, check_verdicts, run_slice
 
 CORE = Bench(
   top="tb_lsu_mslot",
-  sources=("c029_params_pkg.sv", "c031_lsu_pkg.sv", "l1_bank.sv", "lsu_mslot.sv", "tb/tb_lsu_mslot.sv"),
+  sources=(
+    "c029_params_pkg.sv",
+    "c031_lsu_pkg.sv",
+    "l1_bank.sv",
+    "cu_v4_cross_order_gate.sv",
+    "lsu_mslot.sv",
+    "tb/tb_lsu_mslot.sv",
+  ),
   contexts=(1, 2),
 )
 MEMORY = Bench(
   top="tb_c031_memory",
   sources=(
     "c029_params_pkg.sv", "c031_lsu_pkg.sv", "l1_bank.sv", "cache.sv", "mshr_table.sv",
-    "transfer_outbridge.sv", "l1_miss_path.sv", "lsu_cache_path.sv", "lsu_mslot.sv",
+    "transfer_outbridge.sv",
+    "l1_miss_path.sv",
+    "lsu_cache_path.sv",
+    "cu_v4_cross_order_gate.sv",
+    "lsu_mslot.sv",
     "tb/tb_c031_memory.sv",
   ),
   contexts=(1, 2),

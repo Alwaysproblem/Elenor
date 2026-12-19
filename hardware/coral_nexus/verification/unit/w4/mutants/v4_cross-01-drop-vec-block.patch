@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -863,7 +863,7 @@
+         .block_o        (sv_vec_haz[gc][gi])
+       );
+     end
+-    assign sv_vec_block[gc] = sv_vec_cancel_hold[gc] || (|sv_vec_haz[gc]);
++    assign sv_vec_block[gc] = sv_vec_cancel_hold[gc];
+     cu_v4_cross_order_gate u_scalar_vs_vec (
+       .cand_live_i    (sv_sl_cand_live[gc]),
+       .cand_started_i (1'b0),

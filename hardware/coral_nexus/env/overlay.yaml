@@ -213,6 +213,10 @@ entries:
     dst: nexus/memory/lsu_cache_path.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/cu_v4_cross_order_gate.sv
+    dst: nexus/memory/cu_v4_cross_order_gate.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/memory/lsu_mslot.sv
     dst: nexus/memory/lsu_mslot.sv
     mode: add

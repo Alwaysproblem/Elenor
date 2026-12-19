@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -931,7 +931,7 @@
+       end
+       // V4-10: cyclic (pick + 1) % 3 fallback when cross-path ordering blocks
+       // the selected client, preventing MFE (cand_spm) starvation under RR.
+-      if (sl_on[c] && sv_sl_block[c]) begin
++      if (1'b0 && sl_on[c] && sv_sl_block[c]) begin
+         sl_on[c] = 1'b0;
+         if (cand_spm) spm_on[c] = 1'b1;
+         else if (cand_vec && !sv_vec_block[c]) vec_on[c] = 1'b1;

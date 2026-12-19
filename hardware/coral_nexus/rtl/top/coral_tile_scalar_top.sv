@@ -90,6 +90,9 @@ module coral_tile_scalar_top
 `ifdef CN_CU_MULTI
   input logic [31:0] cu_consume_hold_i,
 `endif
+`ifdef CN_CU_V4_EXEC
+  input logic [31:0] cu_v4_sread_hold_i,cu_v4_swrite_hold_i,cu_v4_vread_hold_i,
+`endif
 `ifdef CN_CU_R5_EXEC
   input logic [10:0] cu_table_index_i,cu_table_count_i,
 `else
@@ -1964,6 +1967,17 @@ module coral_tile_scalar_top
     end else if (t09_busy && t09_remaining != 0) t09_remaining <= t09_remaining - 1;
   end
 `endif
+`ifdef CN_CU_V4_EXEC
+  // V4-10 verification-only delay controls for scalar read/write and vector
+  // read launch. Zero is transparent; counters reset only when the targeted
+  // request is absent so downstream backpressure cannot cause oscillation.
+  logic [CONTEXT_COUNT-1:0] cu_v4_wait_sread,cu_v4_wait_swrite,cu_v4_wait_vread;
+  logic [CONTEXT_COUNT-1:0] cu_v4_hold_sread,cu_v4_hold_swrite,cu_v4_hold_vread;
+  logic [CONTEXT_COUNT-1:0] cu_v4_shold;
+  logic [31:0] cu_v4_sread_age [CONTEXT_COUNT];
+  logic [31:0] cu_v4_swrite_age [CONTEXT_COUNT];
+  logic [31:0] cu_v4_vread_age [CONTEXT_COUNT];
+`endif
   // core req -> lsu req adaptation
   for (genvar c = 0; c < CONTEXT_COUNT; c++) begin : g_smem
 `ifdef CN_CU_R5_EXEC
@@ -1974,8 +1988,30 @@ module coral_tile_scalar_top
     assign cu_store_addr[c][0]=lsu_req[c].address;
     assign cu_store_mask[c][0]=lsu_req[c].owner.ctx_slot==32'(c) ?
                                (32'd1 << lsu_req[c].byte_count)-32'd1 : '0;
+`ifdef CN_CU_V4_EXEC
+    assign cu_v4_wait_sread[c]=cu_exec_session_i && (cu_test_action_i < 5'(CONTEXT_COUNT)) &&
+        (int'(cu_test_action_i) == c) && smem_req_valid[c] &&
+        !lsu_req[c].write && !lsu_req[c].fence &&
+        (lsu_req[c].owner.owner_op_seq == cu_test_value_i);
+    assign cu_v4_wait_swrite[c]=cu_exec_session_i && (cu_test_action_i < 5'(CONTEXT_COUNT)) &&
+        (int'(cu_test_action_i) == c) && smem_req_valid[c] &&
+        lsu_req[c].write && !lsu_req[c].fence &&
+        (lsu_req[c].owner.owner_op_seq == cu_test_value_i);
+    assign cu_v4_hold_sread[c]=cu_v4_wait_sread[c] && (cu_v4_sread_age[c] < cu_v4_sread_hold_i);
+    assign cu_v4_hold_swrite[c]=cu_v4_wait_swrite[c] && (cu_v4_swrite_age[c] < cu_v4_swrite_hold_i);
+    assign cu_v4_shold[c]=cu_v4_hold_sread[c] || cu_v4_hold_swrite[c];
+    always_ff @(posedge clk) begin
+      if (!rst_n || !cu_v4_wait_sread[c]) cu_v4_sread_age[c] <= 32'd0;
+      else if (cu_v4_hold_sread[c]) cu_v4_sread_age[c] <= cu_v4_sread_age[c] + 32'd1;
+      if (!rst_n || !cu_v4_wait_swrite[c]) cu_v4_swrite_age[c] <= 32'd0;
+      else if (cu_v4_hold_swrite[c]) cu_v4_swrite_age[c] <= cu_v4_swrite_age[c] + 32'd1;
+    end
+    assign lsu_req_valid[c]=smem_req_valid[c] && !cu_store_hold[c][0] && !cu_v4_shold[c];
+    assign smem_req_ready[c]=lsu_req_ready[c] && !cu_store_hold[c][0] && !cu_v4_shold[c];
+`else
     assign lsu_req_valid[c]=smem_req_valid[c] && !cu_store_hold[c][0];
     assign smem_req_ready[c]=lsu_req_ready[c] && !cu_store_hold[c][0];
+`endif
 `else
     assign lsu_req_valid[c] = smem_req_valid[c];
     assign smem_req_ready[c] = lsu_req_ready[c];
@@ -2086,7 +2122,19 @@ module coral_tile_scalar_top
     assign cu_store_addr[c][1]=vec_req[c].address;
     assign cu_store_mask[c][1]=vec_req[c].owner.ctx_slot==32'(c) &&
         vec_req[c].size!=0 && vec_req[c].size<=32 ? vec_req[c].wmask : '0;
+`ifdef CN_CU_V4_EXEC
+    assign cu_v4_wait_vread[c]=cu_exec_session_i && (cu_test_action_i < 5'(CONTEXT_COUNT)) &&
+        (int'(cu_test_action_i) == c) && cu_bridge_valid[c] && !vec_req[c].write &&
+        (vec_req[c].owner.owner_op_seq == cu_test_value_i);
+    assign cu_v4_hold_vread[c]=cu_v4_wait_vread[c] && (cu_v4_vread_age[c] < cu_v4_vread_hold_i);
+    always_ff @(posedge clk) begin
+      if (!rst_n || !cu_v4_wait_vread[c]) cu_v4_vread_age[c] <= 32'd0;
+      else if (cu_v4_hold_vread[c]) cu_v4_vread_age[c] <= cu_v4_vread_age[c] + 32'd1;
+    end
+    assign cu_launch_enable[c]=!cu_hold_req && !cu_store_hold[c][1] && !cu_v4_hold_vread[c];
+`else
     assign cu_launch_enable[c]=!cu_hold_req && !cu_store_hold[c][1];
+`endif
   end
   assign vec_valid=cu_bridge_valid & cu_launch_enable;
 `else

@@ -30,7 +30,7 @@ class C040cBankBridge(n: Int) extends BlackBox(Map("CONTEXT_COUNT" -> n)) with H
   // ChiselSim does not preserve HasBlackBoxPath ordering. Keep the real package
   // declarations before their consumers in one source unit; never rewrite the RTL.
   private val sources = Seq("rtl/memory/c029_params_pkg.sv", "rtl/memory/c031_lsu_pkg.sv",
-    "rtl/memory/l1_bank.sv", "rtl/memory/lsu_mslot.sv",
+    "rtl/memory/l1_bank.sv", "rtl/memory/cu_v4_cross_order_gate.sv", "rtl/memory/lsu_mslot.sv",
     "verification/unit/w2/c040c_bank_bridge.sv")
   setInline("C040cBankBridge.sv", sources.map(path =>
     scala.util.Using.resource(scala.io.Source.fromFile("/cn/" + path, "UTF-8"))(_.mkString)

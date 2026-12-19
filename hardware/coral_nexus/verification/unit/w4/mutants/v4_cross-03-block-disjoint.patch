@@ -1,0 +1,11 @@
+--- a/lsu_mslot.sv
++++ b/lsu_mslot.sv
+@@ -829,7 +829,7 @@
+             end
+           end
+         end
+-        sv_overlap[c][i] = ov;
++        sv_overlap[c][i] = sv_rec_live[c][i] && sv_vec_live[c];
+       end
+       if (o_reg_spm[c] != NONE) begin
+         sv_sl_cand_live[c] = 1'b1;

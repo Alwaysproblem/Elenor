@@ -142,7 +142,8 @@ def _compile_and_run(
   bin_label = reuse_binary_label or label
   mdir = f"/work/build/obj_{bin_label}"
   mem_srcs = (
-    "/work/mem/c029_params_pkg.sv /work/mem/c031_lsu_pkg.sv /work/mem/l1_bank.sv /work/mem/lsu_mslot.sv"
+    "/work/mem/c029_params_pkg.sv /work/mem/c031_lsu_pkg.sv /work/mem/l1_bank.sv"
+    " /work/mem/cu_v4_cross_order_gate.sv /work/mem/lsu_mslot.sv"
   )
   build_step = (
     ""

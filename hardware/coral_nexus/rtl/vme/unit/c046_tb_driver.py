@@ -225,6 +225,7 @@ def _run_tb(
   /work/rtl/memory/c029_params_pkg.sv \\
   /work/rtl/memory/c031_lsu_pkg.sv \\
   /work/rtl/memory/l1_bank.sv \\
+  /work/rtl/memory/cu_v4_cross_order_gate.sv \\
   /work/rtl/memory/lsu_mslot.sv \\
   /work/rtl/w6/c033_event_pkg.sv \\
   /work/rtl/w6/completion_bus.sv \\

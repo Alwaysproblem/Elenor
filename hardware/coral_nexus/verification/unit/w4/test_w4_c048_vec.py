@@ -23,6 +23,7 @@ BENCH = Bench(
     "c029_params_pkg.sv",
     "c031_lsu_pkg.sv",
     "l1_bank.sv",
+    "cu_v4_cross_order_gate.sv",
     "lsu_mslot.sv",
     "vec_dbus_bridge.sv",
     "tb/tb_vec_dbus_bridge.sv",

@@ -1,0 +1,19 @@
+{
+  "module": "cu_v4_cross_order_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "cand_live_i", "width": 1},
+    {"name": "cand_started_i", "width": 1},
+    {"name": "cand_write_i", "width": 1},
+    {"name": "cand_gen_i", "width": 16},
+    {"name": "cand_seq_i", "width": 32},
+    {"name": "other_live_i", "width": 1},
+    {"name": "other_write_i", "width": 1},
+    {"name": "other_gen_i", "width": 16},
+    {"name": "other_seq_i", "width": 32},
+    {"name": "overlap_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "block_o", "width": 1}
+  ]
+}
