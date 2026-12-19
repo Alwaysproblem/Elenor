@@ -30,7 +30,9 @@ CORALNPU_COMMIT = "f79522157fc0f1d7311f44e209fc36c9c8b7a039"
 def _upstream_files() -> set[str]:
   out = subprocess.run(
     ["git", "-C", str(UPSTREAM), "ls-tree", "-r", "--name-only", CORALNPU_COMMIT],
-    capture_output=True, text=True, check=True,
+    capture_output=True,
+    text=True,
+    check=True,
   )
   return set(out.stdout.split())
 
@@ -42,6 +44,7 @@ def _series_entries() -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # patch series
 # ---------------------------------------------------------------------------
+
 
 def test_series_contains_0406_after_scalar_memory_export() -> None:
   entries = [p for _src, p in _series_entries()]
@@ -64,6 +67,7 @@ def test_series_every_patch_file_exists() -> None:
 # overlay entries
 # ---------------------------------------------------------------------------
 
+
 def test_overlay_srcs_exist_and_adds_absent_upstream() -> None:
   doc = load_yaml_limited(H / "env" / "overlay.yaml")
   upstream = _upstream_files()
@@ -85,8 +89,7 @@ def test_overlay_covers_c040e_closure() -> None:
   dsts = {e["dst"] for e in doc["entries"] if e.get("source") == "coralnpu"}
   required = []
   for sub in ("memory", "w1", "w5", "w6"):
-    required += [str(p.relative_to(H / "rtl"))
-                 for p in (H / "rtl" / sub).glob("*.sv")]
+    required += [str(p.relative_to(H / "rtl")) for p in (H / "rtl" / sub).glob("*.sv")]
   required += [
     "scalar/c038_scalar_pkg.sv",
     "scalar/scalar_helper_issue.sv",
@@ -118,6 +121,7 @@ def test_overlay_covers_c040e_closure() -> None:
 # Bazel file structure
 # ---------------------------------------------------------------------------
 
+
 def _nexus_build() -> str:
   return (H / "env" / "overlay" / "coralnpu" / "nexus" / "BUILD.bazel").read_text()
 
@@ -146,8 +150,8 @@ class _BindInstance(ast.NodeTransformer):
     return ast.Constant(self.bindings[node.id]) if node.id in self.bindings else node
 
   def visit_Compare(self, node: ast.Compare) -> ast.AST:
-    op, = node.ops
-    rhs, = node.comparators
+    (op,) = node.ops
+    (rhs,) = node.comparators
     left, right = ast.literal_eval(self.visit(node.left)), ast.literal_eval(self.visit(rhs))
     assert isinstance(op, (ast.Eq, ast.Gt))
     return ast.Constant(left == right if isinstance(op, ast.Eq) else left > right)
@@ -234,10 +238,12 @@ def test_cabi_variant_macro_exclusivity() -> None:
   for n in range(1, 5):
     model, flags = expected[f"cu_exec_n{n}"]
     expected[f"cu_exec_r5_n{n}"] = (
-      model.replace("exec_n", "exec_r5_n"), flags | {"CN_CU_R5_EXEC", "CN_CU_R5_STAGE"}
+      model.replace("exec_n", "exec_r5_n"),
+      flags | {"CN_CU_R5_EXEC", "CN_CU_R5_STAGE"},
     )
     expected[f"cu_exec_v4_n{n}"] = (
-      model.replace("exec_n", "exec_v4_n"), flags | {"CN_CU_V4_EXEC", "CN_CU_V4_STAGE"}
+      model.replace("exec_n", "exec_v4_n"),
+      flags | {"CN_CU_V4_EXEC", "CN_CU_V4_STAGE"},
     )
   libraries, binaries = _rules(text, "cc_library"), _rules(text, "cc_binary")
   providers = {n for n, lib in libraries.items() if "cn_abi.cc" in ast.literal_eval(lib["srcs"])}
@@ -251,7 +257,7 @@ def test_cabi_variant_macro_exclusivity() -> None:
     lib = libraries[name]
     assert "cn_abi.cc" in ast.literal_eval(lib["srcs"])
     copts = _flags(text, lib["copts"])
-    assert copts[:len(base)] == base
+    assert copts[: len(base)] == base
     count = [s for s in copts if s.startswith("-DCN_CU_INSTANCES=")]
     multi = "CN_CU_MULTI" in extensions
     r5 = "CN_CU_R5_EXEC" in extensions
@@ -296,18 +302,19 @@ def test_nexus_variant_flags() -> None:
     "c2": ("top/generated/nexus_core_wrap_c2.sv", "c2", 2),
     "vme_c2": ("top/generated/nexus_core_wrap_c2_vme.sv", "c2_native", 2),
     "cu_exec_n1": (":nexus_core_wrap_cu_exec_n1_gen", "cu_exec_n1", 2),
-    **{
-      f"cu_exec_n{n}": (":nexus_core_wrap_cu_exec_multi_gen", "cu_exec_multi", 2)
-      for n in (2, 3, 4)
-    },
+    **{f"cu_exec_n{n}": (":nexus_core_wrap_cu_exec_multi_gen", "cu_exec_multi", 2) for n in (2, 3, 4)},
   }
   for n in range(1, 5):
     variants[f"cu_exec_r5_n{n}"] = variants[f"cu_exec_n{n}"]
     variants[f"cu_exec_v4_n{n}"] = variants[f"cu_exec_n{n}"]
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
   assert len(tops) == 15
-  assert ast.literal_eval(modules["nexus_cu_v4_exec_rtl"]["srcs"]) == ["top/cu_v4_entry_gate.sv"]
+  assert ast.literal_eval(modules["nexus_cu_v4_exec_rtl"]["srcs"]) == [
+    "top/cu_v4_entry_gate.sv",
+    "top/cu_v4_probe_pack.sv",
+  ]
   assert "top/cu_v4_entry_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
+  assert "top/cu_v4_probe_pack.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   for variant, (wrapper, core, contexts) in variants.items():
     model = tops[f"coral_tile_scalar_top_{variant}"]
     module = modules[ast.literal_eval(model["module"]).removeprefix(":")]
@@ -336,20 +343,42 @@ def test_nexus_rtl_closure_files_listed() -> None:
   """nexus BUILD srcs must cover exactly the top's H-owned RTL closure."""
   text = _nexus_build()
   closure = [
-    "memory/c029_params_pkg.sv", "memory/c031_lsu_pkg.sv", "memory/c032_mfe_pkg.sv",
-    "memory/arena_ledger.sv", "memory/cache.sv", "memory/l1_bank.sv",
-    "memory/l1_miss_path.sv", "memory/l1_program_port.sv", "memory/lsu_cache_path.sv",
-    "memory/lsu_mslot.sv", "memory/mfe_l1_port.sv", "memory/mfe_top.sv",
-    "memory/mshr_table.sv", "memory/slot_frame.sv", "memory/transfer_cancel_tracker.sv",
+    "memory/c029_params_pkg.sv",
+    "memory/c031_lsu_pkg.sv",
+    "memory/c032_mfe_pkg.sv",
+    "memory/arena_ledger.sv",
+    "memory/cache.sv",
+    "memory/l1_bank.sv",
+    "memory/l1_miss_path.sv",
+    "memory/l1_program_port.sv",
+    "memory/lsu_cache_path.sv",
+    "memory/lsu_mslot.sv",
+    "memory/mfe_l1_port.sv",
+    "memory/mfe_top.sv",
+    "memory/mshr_table.sv",
+    "memory/slot_frame.sv",
+    "memory/transfer_cancel_tracker.sv",
     "memory/transfer_outbridge.sv",
-    "w1/c040_endpoint_pkg.sv", "w1/cn_t2g_fifo.sv", "w1/tile_ctrl_endpoint.sv",
+    "w1/c040_endpoint_pkg.sv",
+    "w1/cn_t2g_fifo.sv",
+    "w1/tile_ctrl_endpoint.sv",
     "w5/install_service.sv",
-    "w6/c033_event_pkg.sv", "w6/c034_reset_pkg.sv", "w6/completion_bus.sv",
-    "w6/event_table.sv", "w6/first_fault_latch.sv", "w6/reset_endpoint.sv",
-    "w6/terminal_store.sv", "w6/wait_record.sv",
-    "scalar/c038_scalar_pkg.sv", "scalar/scalar_helper_issue.sv",
-    "top/ctrl_fwd_consumer.sv", "top/ibus_fetch_adapter.sv", "top/launch_ctl.sv",
-    "top/mem_bridge.sv", "top/program_bridge.sv", "top/coral_tile_scalar_top.sv",
+    "w6/c033_event_pkg.sv",
+    "w6/c034_reset_pkg.sv",
+    "w6/completion_bus.sv",
+    "w6/event_table.sv",
+    "w6/first_fault_latch.sv",
+    "w6/reset_endpoint.sv",
+    "w6/terminal_store.sv",
+    "w6/wait_record.sv",
+    "scalar/c038_scalar_pkg.sv",
+    "scalar/scalar_helper_issue.sv",
+    "top/ctrl_fwd_consumer.sv",
+    "top/ibus_fetch_adapter.sv",
+    "top/launch_ctl.sv",
+    "top/mem_bridge.sv",
+    "top/program_bridge.sv",
+    "top/coral_tile_scalar_top.sv",
   ]
   missing = [f for f in closure if f'"{f}"' not in text]
   assert not missing, f"closure files missing from nexus BUILD: {missing}"
@@ -370,6 +399,7 @@ def test_overlay_nexus_build_matches_repo_copy() -> None:
 # handler discipline
 # ---------------------------------------------------------------------------
 
+
 def test_handler_offline_discipline() -> None:
   text = (H / "scripts" / "handlers" / "build_config_stage.sh").read_text()
   assert "--network=none" in text, "container must run with network disabled"
@@ -388,10 +418,12 @@ def test_handler_offline_discipline() -> None:
   for banned in ("--nofetch=false", "apt-get", "pip install"):
     assert banned not in text, f"network fallback pattern in handler: {banned}"
 
+
 # ---------------------------------------------------------------------------
 # ABI pin-name consistency against the real top (caught first by the real
 # compile: the real top exports dbg_last_g2t_word0_64, not dbg_last_g2t_word0)
 # ---------------------------------------------------------------------------
+
 
 def test_cabi_pin_accesses_documented_against_real_top() -> None:
   """Pin-name consistency of cn_abi.cc against the real top is the cosim
@@ -407,8 +439,7 @@ def test_cabi_pin_accesses_documented_against_real_top() -> None:
   ports = {
     m.group(1)
     for m in re.finditer(
-      r"(?:input|output)\s+logic\s*(?:\[[^\]]*\]\s*)?\s*([A-Za-z_][A-Za-z0-9_]*)",
-      header.group(0),
+      r"(?:input|output)\s+logic\s*(?:\[[^\]]*\]\s*)?\s*([A-Za-z_][A-Za-z0-9_]*)", header.group(0)
     )
   }
   # the real top exports the debug mirror under its uniform _64 pin name;
@@ -416,9 +447,21 @@ def test_cabi_pin_accesses_documented_against_real_top() -> None:
   assert "dbg_last_g2t_word0_64" in ports, "the real top's uniform _64 pin name is part of its contract"
   assert "dbg_last_g2t_word0" not in ports
   for required in (
-    "posedge_count", "fatal_code", "retire_valid_o", "retire_records_o",
-    "program_handle_valid_o", "program_handle_o64", "setup_valid_i", "setup_ready_o",
-    "g2t_valid", "g2t_ready", "g2t_words_flat", "g2t_frame_flat",
-    "t2g_valid", "t2g_ready", "t2g_words_flat", "t2g_frame_flat",
+    "posedge_count",
+    "fatal_code",
+    "retire_valid_o",
+    "retire_records_o",
+    "program_handle_valid_o",
+    "program_handle_o64",
+    "setup_valid_i",
+    "setup_ready_o",
+    "g2t_valid",
+    "g2t_ready",
+    "g2t_words_flat",
+    "g2t_frame_flat",
+    "t2g_valid",
+    "t2g_ready",
+    "t2g_words_flat",
+    "t2g_frame_flat",
   ):
     assert required in ports, f"ABI-consumed pin missing from the real top: {required}"

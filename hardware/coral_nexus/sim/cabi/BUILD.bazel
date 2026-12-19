@@ -454,7 +454,10 @@ _CU_EXEC_COMMON_COPTS = [
             [":cn_cu_table_gen"] if n == 1 else [
                 "cu_exec_n%d/cn_cu_multi_transport.h" % n,
             ]
-        ) + [":cn_v4_stage_gen"],
+        ) + [
+            "cn_v4_probe.inc",
+            ":cn_v4_stage_gen",
+        ],
         copts = _CABI_COPTS + _CU_EXEC_COMMON_COPTS + (
             [] if n == 1 else ["-DCN_CU_MULTI"]
         ) + [

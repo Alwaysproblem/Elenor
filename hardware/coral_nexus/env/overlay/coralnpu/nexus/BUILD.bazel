@@ -473,7 +473,10 @@ _CU_EXEC_VOPTS = [
 # in nexus_cu_v4_exec_rtl so legacy v1/v2 and R5 v3 RTL closures stay unchanged.
 verilog_library(
     name = "nexus_cu_v4_exec_rtl",
-    srcs = ["top/cu_v4_entry_gate.sv"],
+    srcs = [
+        "top/cu_v4_entry_gate.sv",
+        "top/cu_v4_probe_pack.sv",
+    ],
     deps = [":nexus_cu_exec_rtl"],
 )
 

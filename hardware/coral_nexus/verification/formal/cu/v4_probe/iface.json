@@ -1,0 +1,30 @@
+{
+  "module": "cu_v4_probe_pack",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "pe_valid_i", "width": 1},
+    {"name": "pe_flush_i", "width": 1},
+    {"name": "pe_cancel_i", "width": 1},
+    {"name": "pe_bf16_i", "width": 1},
+    {"name": "pe_mask_nz_i", "width": 1},
+    {"name": "pe_preload_i", "width": 1},
+    {"name": "st_no_parent_i", "width": 1},
+    {"name": "st_missing_row_i", "width": 1},
+    {"name": "st_am_seed_i", "width": 1},
+    {"name": "st_issue_i", "width": 1},
+    {"name": "st_rs_rob_i", "width": 1},
+    {"name": "st_return_i", "width": 1},
+    {"name": "st_vrf_lsu_i", "width": 1},
+    {"name": "st_bank_i", "width": 1},
+    {"name": "st_mfe_i", "width": 1},
+    {"name": "st_credit_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "effective_work_o", "width": 1},
+    {"name": "source_delivery_preload_o", "width": 1},
+    {"name": "source_delivery_vrf_o", "width": 1},
+    {"name": "diag_zero_or_cancel_o", "width": 1},
+    {"name": "stall_bits_o", "width": 10},
+    {"name": "any_stall_o", "width": 1}
+  ]
+}

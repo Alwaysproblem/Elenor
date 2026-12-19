@@ -537,6 +537,9 @@ struct CnRvvServiceProbeState {
 // `cn_abi.h`.
 #if defined(CN_CU_EXEC_N1)
 struct CuEdgeCapture;
+#if defined(CN_CU_V4_EXEC)
+struct CuV4ProbeState;
+#endif
 #endif
 struct CnSim {
   CnBeginCfg cfg{};
@@ -623,6 +626,9 @@ struct CnSim {
   uint32_t exec_table_cursor[2] = {};
   uint64_t exec_table_words_fired = 0;
   CuEdgeCapture* cu_capture = nullptr;  // absent in normal runs
+#if defined(CN_CU_V4_EXEC)
+  CuV4ProbeState* v4_probe = nullptr;  // V4 §6 side-streams, absent in normal runs
+#endif
 #if defined(CN_CU_MULTI)
   bool cu_closure_pending = false;
 #endif
@@ -808,6 +814,9 @@ static int cu_v4_validate_tables(const CnV4Pin* pins, const CnV4Upload* rows,
 #endif
 }
 #include "cn_cu_probe.inc"
+#if defined(CN_CU_V4_EXEC)
+#include "cn_v4_probe.inc"
+#endif
 #include "cu_exec_n1_provider.inc"
 #endif
 
@@ -1450,6 +1459,9 @@ int bp_tick(struct CnSim* sim) {
 #endif
 #if defined(CN_CU_EXEC_N1)
   cu_capture_tick(sim);
+#if defined(CN_CU_V4_EXEC)
+  cu_v4_probe_tick(sim);
+#endif
 #endif
 
   // ---- P2: single rising clock edge ----
@@ -2900,6 +2912,9 @@ int bp_cu_set_transport_only(struct CnSim* sim, uint32_t expected_abi_version) {
 void bp_destroy(struct CnSim* sim) {
   if (sim == nullptr) return;
 #if defined(CN_CU_EXEC_N1)
+#if defined(CN_CU_V4_EXEC)
+  cu_v4_probe_close(sim);
+#endif
   cu_capture_close(sim);
 #endif
 #if defined(CN041_PROBE)

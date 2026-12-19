@@ -515,6 +515,10 @@ entries:
     dst: nexus/top/cu_v4_entry_gate.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_v4_probe_pack.sv
+    dst: nexus/top/cu_v4_probe_pack.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/cu_move_ledger.sv
     dst: nexus/top/cu_move_ledger.sv
     mode: add
@@ -641,6 +645,10 @@ entries:
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cn_cu_probe.inc
     dst: sim/cabi/cn_cu_probe.inc
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/sim/cabi/cn_v4_probe.inc
+    dst: sim/cabi/cn_v4_probe.inc
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/sim/cabi/cu_exec_bind_check.c

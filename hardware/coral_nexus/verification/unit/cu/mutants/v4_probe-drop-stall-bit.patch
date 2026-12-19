@@ -1,0 +1,11 @@
+--- a/cu_v4_probe_pack.sv
++++ b/cu_v4_probe_pack.sv
+@@ -38,7 +38,7 @@
+     st_rs_rob_i,
+     st_issue_i,
+     st_am_seed_i,
+-    st_missing_row_i,
++    1'b0,
+     st_no_parent_i
+   };
+   assign any_stall_o = |stall_bits_o;

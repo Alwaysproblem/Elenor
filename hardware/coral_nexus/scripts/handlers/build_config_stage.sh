@@ -1004,6 +1004,8 @@ required_v4 = (
   "bp_cu_exec_drive_v1",
   "bp_cu_v4_read",
   "bp_cu_v4_last_reject",
+  "bp_cu_v4_probe_open_v1",
+  "bp_cu_v4_probe_w1_event_v1",
 )
 for name in required_v4:
   _sym(name)

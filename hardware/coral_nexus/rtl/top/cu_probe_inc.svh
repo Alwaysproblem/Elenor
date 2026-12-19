@@ -824,5 +824,495 @@ for (genvar b=0;b<`NUM_BLK;b++) begin : g_cu_probe_mac
 end
 `undef CU_PE
 `endif
+
+`ifdef CN_CU_V4_EXEC
+// =========================================================================
+// V4-08: §6 strictly read-only P1 observation side-stream taps.
+// Every wire below is driven solely by pre-existing functional nets or the
+// combinational cu_v4_probe_pack leaf; ZERO probe wire feeds functional RTL.
+// =========================================================================
+
+// ---- 1. W4 Payload taps (scalar req/rsp, l1_bank wfire/rissue/rfire,
+//         3-way latched bank owners, store visibility, vec req/rsp, PE) ----
+wire [CONTEXT_COUNT-1:0] cncu_v4_sreq_fire /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_sreq_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_sreq_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_sreq_data [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [2:0]  cncu_v4_sreq_bc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [87:0] cncu_v4_sreq_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cncu_v4_srsp_fire /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_srsp_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_srsp_data [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [1:0]  cncu_v4_srsp_status [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0]  cncu_v4_srsp_err [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_srsp_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [87:0] cncu_v4_srsp_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cncu_v4_bw_fire /*verilator public_flat*/;
+wire [1:0]  cncu_v4_bw_src [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bw_bank [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bw_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bw_en [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bw_data [CONTEXT_COUNT][8] /*verilator public_flat*/;
+wire [63:0] cncu_v4_bw_txn [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_bw_last /*verilator public_flat*/;
+
+// Aligned SRAM read issue (pre-increment rcur_bank/paddr/rbeat) vs delivery beat.
+wire [CONTEXT_COUNT-1:0] cncu_v4_bri_fire /*verilator public_flat*/;
+wire [1:0]  cncu_v4_bri_src [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bri_bank [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bri_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bri_en [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_v4_bri_txn [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_bri_last /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cncu_v4_brd_fire /*verilator public_flat*/;
+wire [1:0]  cncu_v4_brd_src [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_v4_brd_txn [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_brd_ben [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_brd_data [CONTEXT_COUNT][8] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_brd_last /*verilator public_flat*/;
+
+// 3-way latched bank requester provenance + store visibility pulses.
+wire [CONTEXT_COUNT-1:0] cncu_v4_bact_s_valid /*verilator public_flat*/;
+wire [87:0] cncu_v4_bact_s_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_bact_s_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_bact_s_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bact_mfe_txn /*verilator public_flat*/ = u_mfeport.r_txn;
+wire        cncu_v4_bact_mfe_write /*verilator public_flat*/ = u_mfeport.r_write;
+wire [63:0] cncu_v4_bact_mfe_cgen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_v4_bact_mfe_agen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [87:0] cncu_v4_bact_v_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_bact_v_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_bact_v_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_bact_v_pc [CONTEXT_COUNT] /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cncu_v4_store_vis_scalar /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_store_vis_mfe /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_store_vis_vec /*verilator public_flat*/;
+
+// Vector request/response payloads + real last-reader release on BOTH N=1 and N=2..4.
+wire [CONTEXT_COUNT-1:0] cncu_v4_vreq_fire /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_vreq_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_vreq_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_vreq_wmask [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_vreq_wdata [CONTEXT_COUNT][8] /*verilator public_flat*/;
+wire [87:0] cncu_v4_vreq_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+
+wire [CONTEXT_COUNT-1:0] cncu_v4_vrsp_fire /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_vrsp_write /*verilator public_flat*/;
+wire [31:0] cncu_v4_vrsp_addr [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_vrsp_bmask [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [1:0]  cncu_v4_vrsp_status [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_vrsp_data [CONTEXT_COUNT][8] /*verilator public_flat*/;
+wire [87:0] cncu_v4_vrsp_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+wire        cncu_v4_half_release /*verilator public_flat*/ = u_cu_ingress.half_release;
+
+for (genvar v4c = 0; v4c < CONTEXT_COUNT; v4c++) begin : g_v4_probe_w4
+  assign cncu_v4_sreq_fire[v4c]  = lsu_req_valid[v4c] && lsu_req_ready[v4c];
+  assign cncu_v4_sreq_write[v4c] = lsu_req[v4c].write;
+  assign cncu_v4_sreq_addr[v4c]  = lsu_req[v4c].address;
+  assign cncu_v4_sreq_data[v4c]  = lsu_req[v4c].data;
+  assign cncu_v4_sreq_bc[v4c]    = lsu_req[v4c].byte_count;
+  assign cncu_v4_sreq_owner[v4c] = lsu_req[v4c].owner;
+
+  assign cncu_v4_srsp_fire[v4c]   = smem_rsp_valid[v4c] && smem_rsp_ready[v4c];
+  assign cncu_v4_srsp_write[v4c]  = smem_rsp_write[v4c];
+  assign cncu_v4_srsp_data[v4c]   = smem_rsp_data[v4c*32 +: 32];
+  assign cncu_v4_srsp_status[v4c] = smem_rsp_final[v4c*2 +: 2];
+  assign cncu_v4_srsp_err[v4c]    = smem_rsp_err[v4c*4 +: 4];
+  assign cncu_v4_srsp_pc[v4c]     = smem_rsp_pc[v4c*32 +: 32];
+  assign cncu_v4_srsp_owner[v4c]  = {smem_rsp_owner_slot[v4c*32 +: 32],
+                                     smem_rsp_owner_gen[v4c*16 +: 16],
+                                     smem_rsp_owner_seq[v4c*32 +: 32],
+                                     smem_rsp_owner_subop[v4c*8 +: 8]};
+
+  wire [1:0] bank_src = {u_lsu.vec_own[v4c], u_lsu.spm_own[v4c]};
+  assign cncu_v4_bw_fire[v4c] = u_lsu.ubank.wfire[v4c] && !u_lsu.ubank.req_accept[v4c];
+  assign cncu_v4_bw_src[v4c]  = bank_src;
+  assign cncu_v4_bw_bank[v4c] = 32'(u_lsu.ubank.wcur_bank[v4c]);
+  assign cncu_v4_bw_addr[v4c] =
+      {16'd0, u_lsu.ubank.paddr[v4c][u_lsu.ubank.wseg[v4c]][15:5], 5'd0} +
+      (32'(u_lsu.ubank.wbeat[v4c]) << 5);
+  assign cncu_v4_bw_en[v4c]   = u_lsu.ubank.wcur_en[v4c];
+  assign cncu_v4_bw_txn[v4c]  = u_lsu.ubank.ptxn[v4c];
+  assign cncu_v4_bw_last[v4c] = u_lsu.ubank.wlast_beat[v4c] && u_lsu.ubank.wlast_seg[v4c];
+
+  assign cncu_v4_bri_fire[v4c] = u_lsu.ubank.rissue[v4c] && !u_lsu.ubank.req_accept[v4c];
+  assign cncu_v4_bri_src[v4c]  = bank_src;
+  assign cncu_v4_bri_bank[v4c] = 32'(u_lsu.ubank.rcur_bank[v4c]);
+  assign cncu_v4_bri_addr[v4c] =
+      {16'd0, u_lsu.ubank.paddr[v4c][u_lsu.ubank.rseg[v4c]][15:5], 5'd0} +
+      (32'(u_lsu.ubank.rbeat[v4c]) << 5);
+  assign cncu_v4_bri_en[v4c]   = u_lsu.ubank.rcur_en[v4c];
+  assign cncu_v4_bri_txn[v4c]  = u_lsu.ubank.ptxn[v4c];
+  assign cncu_v4_bri_last[v4c] = u_lsu.ubank.rlast_seg[v4c] && u_lsu.ubank.rlast_beat[v4c];
+
+  assign cncu_v4_brd_fire[v4c] = u_lsu.ubank.rfire[v4c];
+  assign cncu_v4_brd_src[v4c]  = bank_src;
+  assign cncu_v4_brd_txn[v4c]  = u_lsu.ubank.out_txn[v4c];
+  assign cncu_v4_brd_ben[v4c]  = u_lsu.ubank.out_ben[v4c];
+  assign cncu_v4_brd_last[v4c] = u_lsu.ubank.out_last[v4c];
+
+  wire bact_ok = (u_lsu.b_act[v4c] != u_lsu.NONE);
+  wire [c031_lsu_pkg::RECORD_W-1:0] bact_idx = bact_ok ?
+      u_lsu.b_act[v4c][c031_lsu_pkg::RECORD_W-1:0] : '0;
+  assign cncu_v4_bact_s_valid[v4c] = bact_ok;
+  assign cncu_v4_bact_s_owner[v4c] = bact_ok ? u_lsu.s_owner[v4c][bact_idx] : '0;
+  assign cncu_v4_bact_s_write[v4c] = bact_ok ? u_lsu.s_write[v4c][bact_idx] : 1'b0;
+  assign cncu_v4_bact_s_addr[v4c]  = bact_ok ? u_lsu.s_addr[v4c][bact_idx]  : 32'd0;
+  assign cncu_v4_bact_mfe_cgen[v4c] = u_mfeport.f_ctxgen[v4c];
+  assign cncu_v4_bact_mfe_agen[v4c] = u_mfeport.f_arenagen[v4c];
+  assign cncu_v4_bact_v_owner[v4c] = u_lsu.v_owner[v4c];
+  assign cncu_v4_bact_v_write[v4c] = u_lsu.v_write[v4c];
+  assign cncu_v4_bact_v_addr[v4c]  = u_lsu.v_addr[v4c];
+  assign cncu_v4_bact_v_pc[v4c]    = u_lsu.v_pc[v4c];
+
+  // Store visibility: terminal bank release only for actual write holders.
+  assign cncu_v4_store_vis_scalar[v4c] =
+      u_lsu.ba_finack[v4c] && !u_lsu.vec_own[v4c] && !u_lsu.spm_own[v4c] &&
+      u_lsu.ubank.pwrite[v4c];
+  assign cncu_v4_store_vis_mfe[v4c] = u_lsu.spm_rel[v4c] && u_lsu.ubank.pwrite[v4c];
+  assign cncu_v4_store_vis_vec[v4c] =
+      u_lsu.vec_rel[v4c] && u_lsu.v_write[v4c] &&
+      (u_lsu.v_cursor[v4c] == 6'(c031_lsu_pkg::VEC_BYTES));
+
+  assign cncu_v4_vreq_fire[v4c]  = vec_valid[v4c] && vec_ready[v4c];
+  assign cncu_v4_vreq_write[v4c] = vec_req[v4c].write;
+  assign cncu_v4_vreq_addr[v4c]  = vec_req[v4c].address;
+  assign cncu_v4_vreq_wmask[v4c] = vec_req[v4c].wmask;
+  assign cncu_v4_vreq_owner[v4c] = vec_req[v4c].owner;
+
+  assign cncu_v4_vrsp_fire[v4c]   = vec_rsp_valid[v4c] && vec_rsp_ready[v4c];
+  assign cncu_v4_vrsp_write[v4c]  = u_lsu.v_write[v4c];
+  assign cncu_v4_vrsp_addr[v4c]   = u_lsu.v_addr[v4c];
+  assign cncu_v4_vrsp_bmask[v4c]  = vec_rsp[v4c].bmask;
+  assign cncu_v4_vrsp_status[v4c] = vec_rsp[v4c].final_state;
+  assign cncu_v4_vrsp_owner[v4c]  = vec_rsp[v4c].owner;
+
+  for (genvar v4w = 0; v4w < 8; v4w++) begin : g_v4_w4_words
+    assign cncu_v4_bw_data[v4c][v4w]    = u_lsu.bw_data[v4c][32*v4w +: 32];
+    assign cncu_v4_brd_data[v4c][v4w]   = u_lsu.ubank.out_data[v4c][32*v4w +: 32];
+    assign cncu_v4_vreq_wdata[v4c][v4w] = vec_req[v4c].wdata[32*v4w +: 32];
+    assign cncu_v4_vrsp_data[v4c][v4w]  = vec_rsp[v4c].data[32*v4w +: 32];
+  end
+end
+
+// ---- 2. W1 Link-Beat, Channel-2 Program Residency & Tile Budget taps ----
+wire        cncu_v4_g2t_ctrl_fire /*verilator public_flat*/ = g2t_valid[0] && g2t_ready[0];
+wire        cncu_v4_t2g_ctrl_fire /*verilator public_flat*/ = t2g_valid[0] && t2g_ready[0];
+wire        cncu_v4_t2g_evt_fire  /*verilator public_flat*/ = t2g_valid[1] && t2g_ready[1];
+wire [63:0] cncu_v4_g2t_ctrl_w [17] /*verilator public_flat*/;
+wire [63:0] cncu_v4_t2g_ctrl_w [17] /*verilator public_flat*/;
+wire [63:0] cncu_v4_t2g_evt_w  [17] /*verilator public_flat*/;
+for (genvar v4lw = 0; v4lw < 17; v4lw++) begin : g_v4_link_words
+  assign cncu_v4_g2t_ctrl_w[v4lw] = g2t_frame_flat[0*1088 + 64*v4lw +: 64];
+  assign cncu_v4_t2g_ctrl_w[v4lw] = t2g_frame_flat[0*1088 + 64*v4lw +: 64];
+  assign cncu_v4_t2g_evt_w[v4lw]  = t2g_frame_flat[1*1088 + 64*v4lw +: 64];
+end
+
+wire        cncu_v4_g2t_prog_fire /*verilator public_flat*/ = g2t_valid[2] && g2t_ready[2];
+wire [63:0] cncu_v4_g2t_prog_w0 /*verilator public_flat*/ = g2t_frame_flat[2*1088 + 0   +: 64];
+wire [63:0] cncu_v4_g2t_prog_w1 /*verilator public_flat*/ = g2t_frame_flat[2*1088 + 64  +: 64];
+wire        cncu_v4_t2g_prog_fire /*verilator public_flat*/ = t2g_valid[2] && t2g_ready[2];
+wire [63:0] cncu_v4_t2g_prog_w0 /*verilator public_flat*/ = t2g_frame_flat[2*1088 + 0   +: 64];
+wire [63:0] cncu_v4_t2g_prog_w1 /*verilator public_flat*/ = t2g_frame_flat[2*1088 + 64  +: 64];
+
+wire        cncu_v4_prog_setup_fire /*verilator public_flat*/ = setup_valid_i && setup_ready_o;
+wire [63:0] cncu_v4_prog_setup_epoch /*verilator public_flat*/ = setup_program_epoch_i64;
+wire [63:0] cncu_v4_prog_setup_slot /*verilator public_flat*/ = setup_slot_i64;
+wire [PROG_SLOTS-1:0] cncu_v4_prog_resident /*verilator public_flat*/ = is_resident;
+wire [PROG_SLOTS-1:0] cncu_v4_prog_ready /*verilator public_flat*/ = is_ready;
+wire [PROG_SLOTS-1:0] cncu_v4_prog_slot_valid /*verilator public_flat*/ = is_slot_valid;
+wire [63:0] cncu_v4_prog_ident_epoch [PROG_SLOTS] /*verilator public_flat*/;
+for (genvar v4s = 0; v4s < PROG_SLOTS; v4s++) begin : g_v4_prog_ident
+  assign cncu_v4_prog_ident_epoch[v4s] = ident_epoch[v4s*64 +: 64];
+end
+
+wire [1:0]  cncu_v4_task_pairs [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [3:0]  cncu_v4_phase_grant_mask [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_v4_ctx_epoch [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [CONTEXT_COUNT-1:0] cncu_v4_ctx_live /*verilator public_flat*/ = cu_live;
+wire [CONTEXT_COUNT-1:0] cncu_v4_ctx_active_phase /*verilator public_flat*/ = u_cu_issue.active;
+wire [CONTEXT_COUNT-1:0] cncu_v4_phase_open_vec /*verilator public_flat*/ = u_cu_issue.grant;
+wire [CONTEXT_COUNT-1:0] cncu_v4_phase_rel_vec /*verilator public_flat*/ = u_cu_issue.phase_release;
+wire [CONTEXT_COUNT-1:0] cncu_v4_last_use_locked /*verilator public_flat*/ = '0; // wired in V4-15
+wire        cncu_v4_retired_fire /*verilator public_flat*/ = ep_ctx_retired;
+wire [63:0] cncu_v4_retired_slot /*verilator public_flat*/ = ep_retired_slot;
+wire [63:0] cncu_v4_retired_gen /*verilator public_flat*/ = ep_retired_generation;
+wire [63:0] cncu_v4_retired_arena /*verilator public_flat*/ = ep_retired_arena;
+for (genvar v4c = 0; v4c < CONTEXT_COUNT; v4c++) begin : g_v4_w1_ctx
+  assign cncu_v4_task_pairs[v4c] = 2'(cu_task_pairs[v4c]);
+  assign cncu_v4_phase_grant_mask[v4c] = 4'(u_cu_issue.u_group.instances_o[v4c]);
+  assign cncu_v4_ctx_epoch[v4c] = cu_epoch_full[v4c];
+end
+
+// ---- 3. MFE / W6 taps (unmasked wait_release & immutable 512-bit ledger owner on N=1..4) ----
+localparam int V4_EV_KEY_W = $bits(c033_event_pkg::event_key_t);
+wire        cncu_v4_w6_alloc /*verilator public_flat*/ = u_events.alloc_fire;
+wire [31:0] cncu_v4_w6_alloc_tag /*verilator public_flat*/ = `CU_LED.txn_o;
+wire [V4_EV_KEY_W-1:0] cncu_v4_w6_alloc_key /*verilator public_flat*/ = u_events.alloc_key_i;
+wire [511:0] cncu_v4_w6_alloc_owner /*verilator public_flat*/ = `CU_LED.submit_owner_i;
+
+wire        cncu_v4_w6_fire /*verilator public_flat*/ = u_events.comp_fire;
+wire [EV_SOURCES-1:0] cncu_v4_w6_source /*verilator public_flat*/ = u_events.comp_ready_o;
+wire [V4_EV_KEY_W-1:0] cncu_v4_w6_key /*verilator public_flat*/ = u_events.comp_g.key;
+wire [2:0]  cncu_v4_w6_status /*verilator public_flat*/ = u_events.comp_g.status;
+wire        cncu_v4_w6_apply /*verilator public_flat*/ = u_events.comp_apply;
+wire [511:0] cncu_v4_w6_pub_owner /*verilator public_flat*/ = `CU_LED.publish_owner_o;
+wire [31:0] cncu_v4_w6_pub_tag /*verilator public_flat*/ =
+    (`CU_LED.pr >= 0) ? `CU_LED.tag[`CU_LED.pr] : 32'd0;
+
+wire        cncu_v4_w6_wait_park /*verilator public_flat*/ = u_cu_issue.wait_taken && ev_wait_park;
+wire [V4_EV_KEY_W-1:0] cncu_v4_w6_wait_key /*verilator public_flat*/ = u_events.wait_keys_i[0];
+wire        cncu_v4_w6_wait_ctx /*verilator public_flat*/ = hx_ctx;
+wire [511:0] cncu_v4_w6_wait_owner /*verilator public_flat*/ = u_cu_issue.owner_i[hx_ctx];
+
+// Unmasked wait_release: never gated by cu_stream so VRF waits are always captured.
+wire [CONTEXT_COUNT-1:0] cncu_v4_w6_wait_rel /*verilator public_flat*/ = u_cu_issue.release_valid;
+wire [CONTEXT_COUNT-1:0] cncu_v4_w6_wait_rel_ok /*verilator public_flat*/ = u_cu_issue.wait_success;
+wire [V4_EV_KEY_W-1:0] cncu_v4_w6_wait_rel_key [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [511:0] cncu_v4_w6_wait_rel_owner [CONTEXT_COUNT] /*verilator public_flat*/;
+for (genvar v4c = 0; v4c < CONTEXT_COUNT; v4c++) begin : g_v4_w6_rel
+  assign cncu_v4_w6_wait_rel_key[v4c] = u_cu_issue.release_key[v4c];
+  assign cncu_v4_w6_wait_rel_owner[v4c] = u_cu_issue.owner_i[v4c];
+end
+
+// Immutable 512-bit ledger owner & base offsets per MFE tracker slot.
+logic [511:0] cncu_v4_mfe_owner [MFE_INFLIGHT] /*verilator public_flat*/;
+logic [MFE_INFLIGHT-1:0] cncu_v4_mfe_owner_hit /*verilator public_flat*/;
+wire [31:0] cncu_v4_mfe_boff [MFE_INFLIGHT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_mfe_local [MFE_INFLIGHT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_mfe_moved [MFE_INFLIGHT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_mfe_bytes [MFE_INFLIGHT] /*verilator public_flat*/;
+for (genvar v4r = 0; v4r < MFE_INFLIGHT; v4r++) begin : g_v4_mfe_owner
+  assign cncu_v4_mfe_boff[v4r]  = u_mfe.r_boff[v4r];
+  assign cncu_v4_mfe_local[v4r] = u_mfe.r_local[v4r];
+  assign cncu_v4_mfe_moved[v4r] = u_mfe.r_moved[v4r];
+  assign cncu_v4_mfe_bytes[v4r] = u_mfe.r_bytes[v4r];
+  always_comb begin
+    cncu_v4_mfe_owner[v4r] = '0;
+    cncu_v4_mfe_owner_hit[v4r] = 1'b0;
+    for (int k = 0; k < CONTEXT_COUNT * 32; k++) begin
+      if (!cncu_v4_mfe_owner_hit[v4r] &&
+          `CU_LED.state[k] != 2'd0 && `CU_LED.is_move[k] &&
+          `CU_LED.tag[k] == u_mfe.u_tracker.etxn[v4r]) begin
+        cncu_v4_mfe_owner[v4r] = `CU_LED.owner[k];
+        cncu_v4_mfe_owner_hit[v4r] = 1'b1;
+      end
+    end
+  end
+end
+
+// ---- 4. UCE Return taps (non-VME RVV PU->ROB returns, zero double-count with VME) ----
+wire [31:0] cncu_v4_tag_seq_lsb /*verilator public_flat*/ = 32'(`CN_TAG_OP_SEQ_LSB);
+wire [31:0] cncu_v4_tag_gen_lsb /*verilator public_flat*/ = 32'(`CN_TAG_CTX_GEN_LSB);
+wire [`NUM_PU-1:0] cncu_v4_rvv_pu_fire /*verilator public_flat*/;
+wire [63:0]        cncu_v4_rvv_pu_tag [`NUM_PU] /*verilator public_flat*/;
+wire [7:0]         cncu_v4_rvv_pu_ctx [`NUM_PU] /*verilator public_flat*/;
+for (genvar v4u = 0; v4u < `NUM_PU; v4u++) begin : g_v4_rvv_pu_ret
+  localparam int V4_CW = (CONTEXT_COUNT <= 1) ? 1 : $clog2(CONTEXT_COUNT);
+  wire [`ROB_DEPTH_WIDTH-1:0] pu_re = `CU_BACKEND.res_pu2arb[v4u].rob_entry;
+  // Index `NUM_LSU in res_valid_pu2arb is res_vme2rvv_vld (reported separately as VME drain).
+  assign cncu_v4_rvv_pu_fire[v4u] =
+      (v4u != `NUM_LSU) &&
+      `CU_BACKEND.res_valid_pu2arb[v4u] && `CU_BACKEND.res_ready_arb2pu[v4u];
+  if (CONTEXT_COUNT <= 1) begin : g_pu_c1
+    assign cncu_v4_rvv_pu_tag[v4u] = cnpr_rvv_rob_tag[0][pu_re];
+    assign cncu_v4_rvv_pu_ctx[v4u] = 8'd0;
+  end else begin : g_pu_cn
+    wire [V4_CW-1:0] pu_c = `CU_BACKEND.res_pu2arb[v4u].owner_id[V4_CW-1:0];
+    assign cncu_v4_rvv_pu_tag[v4u] = cnpr_rvv_rob_tag[pu_c][pu_re];
+    assign cncu_v4_rvv_pu_ctx[v4u] = 8'(`CU_BACKEND.res_pu2arb[v4u].owner_id);
+  end
+end
+
+// ---- 5. Stall & AM taps + cu_v4_probe_pack instantiation (N=1 and N=2..4 unified) ----
+`ifdef CN_CU_MULTI
+localparam int V4_PROBE_INST = `CN_CU_INSTANCES;
+`else
+localparam int V4_PROBE_INST = 1;
+`endif
+
+wire [V4_PROBE_INST-1:0] cncu_v4_inst_mapped /*verilator public_flat*/;
+wire                     cncu_v4_inst_ctx [V4_PROBE_INST] /*verilator public_flat*/;
+wire [5:0]               cncu_v4_inst_cursor [V4_PROBE_INST][2] /*verilator public_flat*/;
+wire [31:0]              cncu_v4_inst_ggen [V4_PROBE_INST][2] /*verilator public_flat*/;
+wire                     cncu_v4_pe_eff [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire                     cncu_v4_pe_preload [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire                     cncu_v4_pe_vrf [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire                     cncu_v4_pe_diag [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire [9:0]               cncu_v4_stall_bits [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire                     cncu_v4_any_stall [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire [63:0]              cncu_v4_pe_raw_mask [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+wire [31:0]              cncu_v4_pe_eff_lanes [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+
+`ifndef CN_CU_MULTI
+// N=1 operand store, VME returns, and real MT drain (zvtCtrl.isMv2Rvv) taps.
+wire        cncu_v4_n1_fill_fire /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_fire;
+wire        cncu_v4_n1_l_fire /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_fire;
+wire        cncu_v4_n1_l_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_group;
+wire [5:0]  cncu_v4_n1_l_block /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_block;
+wire [4:0]  cncu_v4_n1_l_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_row;
+wire [2:0]  cncu_v4_n1_l_word /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_word;
+wire [31:0] cncu_v4_n1_l_data /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_data;
+wire        cncu_v4_n1_fill_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_group_i;
+wire [5:0]  cncu_v4_n1_fill_block /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_block_i;
+wire [4:0]  cncu_v4_n1_fill_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_row_i;
+wire        cncu_v4_n1_mac_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.mac_group_i;
+wire        cncu_v4_n1_consume /*verilator public_flat*/ = `CU_BACKEND.n1_consume;
+wire [63:0] cncu_v4_n1_consume_tag /*verilator public_flat*/ = `CU_BACKEND.uop_zvt[0].rob_tag;
+wire        cncu_v4_n1_preload /*verilator public_flat*/ = `CU_BACKEND.n1_operand_preload;
+wire [31:0] cncu_v4_n1_mac_a [`TE] /*verilator public_flat*/;
+wire [31:0] cncu_v4_n1_mac_b [`TE] /*verilator public_flat*/;
+for (genvar v4k = 0; v4k < `ZVT_LMUL; v4k++) begin : g_v4_n1_mac_ab
+  for (genvar v4w = 0; v4w < `VLEN/32; v4w++) begin : g_v4_n1_w
+    localparam int V4W = v4k * (`VLEN/32) + v4w;
+    assign cncu_v4_n1_mac_a[V4W] = `CU_BACKEND.uop_zvt[v4k].vs2_data[32*v4w +: 32];
+    assign cncu_v4_n1_mac_b[V4W] = `CU_BACKEND.uop_zvt[v4k].vs1_data[32*v4w +: 32];
+  end
+end
+wire        cncu_v4_n1_vmert /*verilator public_flat*/ =
+    `CU_BACKEND.vme.vmeRtVld && `CU_BACKEND.vme.vmeRtRdy;
+wire [63:0] cncu_v4_n1_vmert_tag /*verilator public_flat*/ = `CU_BACKEND.vme.vmeRt.rob_tag;
+wire        cncu_v4_n1_drain_fire /*verilator public_flat*/ =
+    `CU_BACKEND.vme.zvtCtrl.isMv2Rvv &&
+    `CU_BACKEND.vme.res_vme2rvv_vld && `CU_BACKEND.vme.res_vme2rvv_rdy;
+wire [31:0] cncu_v4_n1_drain_row /*verilator public_flat*/ =
+    32'(`CU_BACKEND.vme.zvtCtrl.uop[0].tss.index);
+wire [7:0]  cncu_v4_n1_drain_subvec /*verilator public_flat*/ =
+    8'(`CU_BACKEND.vme.zvtCtrl.uop[0].uop_index);
+wire [63:0] cncu_v4_n1_drain_tag /*verilator public_flat*/ =
+    `CU_BACKEND.vme.zvtCtrl.uop[0].rob_tag;
+wire [31:0] cncu_v4_n1_drain_data [4] /*verilator public_flat*/;
+for (genvar v4dw = 0; v4dw < 4; v4dw++) begin : g_v4_n1_drain_w
+  assign cncu_v4_n1_drain_data[v4dw] = `CU_BACKEND.vme.res_vme2rvv.w_data[32*v4dw +: 32];
+end
+`endif
+
+for (genvar v4p = 0; v4p < V4_PROBE_INST; v4p++) begin : g_v4_probe_inst
+  wire [3:0] g0_mask = 4'(u_cu_issue.u_group.instances_o[0]);
+  wire [3:0] g1_mask = 4'(u_cu_issue.u_group.instances_o[1]);
+  wire owned_by_0 = g0_mask[v4p];
+  wire owned_by_1 = g1_mask[v4p];
+  wire mapped = owned_by_0 || owned_by_1;
+  wire owner_c = owned_by_1 && !owned_by_0;
+  assign cncu_v4_inst_mapped[v4p] = mapped;
+  assign cncu_v4_inst_ctx[v4p] = owner_c;
+
+`ifdef CN_CU_MULTI
+  `define V4_ZVT `CU_BACKEND.g_cu_zvt[v4p]
+  `define V4_VME `V4_ZVT.vme
+  `define V4_OP  `V4_ZVT.u_operands
+`else
+  `define V4_VME `CU_BACKEND.vme
+  `define V4_OP  `CU_BACKEND.u_operands
+`endif
+
+  for (genvar v4g = 0; v4g < 2; v4g++) begin : g_v4_inst_grp
+    assign cncu_v4_inst_cursor[v4p][v4g] = `V4_OP.cursor_q[v4g];
+    assign cncu_v4_inst_ggen[v4p][v4g]   = `V4_OP.group_gen_q[v4g];
+  end
+
+  // Per-owner_c 10 canonical stall bits (cu_v4_control_and_probe.yaml:128).
+`ifdef CN_CU_MULTI
+  wire st_no_parent = mapped &&
+      ((cu_pending[owner_c] && !cu_select_fire) ||
+       (!`V4_ZVT.rs_empty[0] && !`V4_ZVT.head_match));
+  wire st_missing_row = mapped && `V4_ZVT.operand_wait;
+  wire st_am_seed = mapped &&
+      (`V4_VME.cu_d_hazard || (`V4_VME.uopVld[0] && !`V4_VME.uopRdy[0] && `V4_VME.peBusy));
+  wire st_return = mapped &&
+      ((`V4_VME.res_vme2rvv_vld && !`V4_VME.res_vme2rvv_rdy) ||
+       (`V4_VME.u_cu_readout.rd_valid_o && !`V4_VME.u_cu_readout.rd_ready_i) ||
+       (`V4_VME.vmeRtVld && !`V4_VME.vmeRtRdy));
+  wire st_credit = mapped &&
+      (!`V4_ZVT.rt_credit ||
+       (u_cu_issue.u_ledger.reserve_request &&
+        ((u_cu_issue.u_ledger.sr / 32) == int'(owner_c)) &&
+        (!u_cu_issue.u_ledger.credit_available || !u_cu_issue.alloc_can_i)));
+`else
+  wire st_no_parent = mapped && vme_e1_parked[owner_c];
+  wire st_missing_row = mapped && `CU_BACKEND.n1_operand_wait;
+  wire st_am_seed = mapped &&
+      (`V4_VME.uopVld[0] && !`V4_VME.uopRdy[0] && `V4_VME.peBusy);
+  wire st_return = mapped &&
+      ((`V4_VME.res_vme2rvv_vld && !`V4_VME.res_vme2rvv_rdy) ||
+       (`V4_VME.vmeRtVld && !`V4_VME.vmeRtRdy));
+  wire st_credit = mapped &&
+      (u_cu_issue.u_ledger.reserve_request &&
+       ((u_cu_issue.u_ledger.sr / 32) == int'(owner_c)) &&
+       (!u_cu_issue.u_ledger.credit_available || !u_cu_issue.alloc_can_i));
+`endif
+  wire st_issue = mapped && (cnpr_core_issue_ctx == owner_c) &&
+      |(cnpr_disp_valid & ~cnpr_disp_ready);
+  wire st_rs_rob = mapped && `CU_BACKEND.dp_any_elig &&
+      (`CU_BACKEND.dp_ctx == int'(owner_c)) &&
+      |(`CU_BACKEND.u_dispatch.u_ctrl.uop_valid &
+        (~`CU_BACKEND.uop_ready_rob2dp | ~`CU_BACKEND.u_dispatch.u_ctrl.rs_ready));
+  wire st_vrf_lsu = mapped &&
+      ((cncu_vec_blocked && (int'(u_vec_bridge.cur) == int'(owner_c))) ||
+       (smem_req_valid[owner_c] && !smem_req_ready[owner_c]) ||
+       (vdbus_valid && !vdbus_ready && (vdbus_owner.ctx_slot == 32'(owner_c))));
+  wire st_bank = mapped && (u_lsu.breq_valid[owner_c] && !u_lsu.breq_ready[owner_c]);
+  wire st_mfe = mapped &&
+      ((u_cu_issue.move_offer[owner_c] && !u_cu_issue.ordered) ||
+       (cu_input_offer && !cu_input_allow && (hx_ctx == owner_c)) ||
+       (cu_desc_valid && !mfe_desc_mux_ready && (cu_desc.ctx_slot == 32'(owner_c))));
+
+  for (genvar v4b = 0; v4b < `NUM_BLK; v4b++) begin : g_v4_probe_blk
+    `define V4_BLK `V4_VME.zvtPeArray.peBlkID[v4b].peBlock
+    wire [63:0] btag = `V4_BLK.blkCmd.vaInfo.rob_tag;
+    wire [`CN_OWNER_ID_WIDTH-1:0] bslot = btag[`CN_OWNER_ID_WIDTH-1:0];
+    wire pe_vld = `V4_BLK.blkCmdVld && `V4_BLK.blkCmdRdy;
+    wire pe_fl  = `V4_BLK.flush;
+    wire pe_cxl = `V4_BLK.ctx_cancel_active_i[bslot];
+    wire pe_bf  = (`V4_BLK.blkCmd.vaInfo.fsrcFmt == fpnew_pkg::FP16ALT);
+    wire pe_mnz = |`V4_BLK.maskIn;
+    wire [cu_r5_slice_pkg::MAC_RECEIPTS-1:0] sb_preload_hit;
+    for (genvar v4j = 0; v4j < cu_r5_slice_pkg::MAC_RECEIPTS; v4j++) begin : g_v4_sb
+      assign sb_preload_hit[v4j] =
+          `V4_OP.sb_live[v4j] && (`V4_OP.sb_q[v4j].tag == btag) && `V4_OP.sb_q[v4j].preload;
+    end
+    wire pe_pre = |sb_preload_hit;
+
+    cu_v4_probe_pack u_v4_probe_pack (
+      .pe_valid_i(pe_vld),
+      .pe_flush_i(pe_fl),
+      .pe_cancel_i(pe_cxl),
+      .pe_bf16_i(pe_bf),
+      .pe_mask_nz_i(pe_mnz),
+      .pe_preload_i(pe_pre),
+      .st_no_parent_i(st_no_parent),
+      .st_missing_row_i(st_missing_row),
+      .st_am_seed_i(st_am_seed),
+      .st_issue_i(st_issue),
+      .st_rs_rob_i(st_rs_rob),
+      .st_return_i(st_return),
+      .st_vrf_lsu_i(st_vrf_lsu),
+      .st_bank_i(st_bank),
+      .st_mfe_i(st_mfe),
+      .st_credit_i(st_credit),
+      .effective_work_o(cncu_v4_pe_eff[v4p][v4b]),
+      .source_delivery_preload_o(cncu_v4_pe_preload[v4p][v4b]),
+      .source_delivery_vrf_o(cncu_v4_pe_vrf[v4p][v4b]),
+      .diag_zero_or_cancel_o(cncu_v4_pe_diag[v4p][v4b]),
+      .stall_bits_o(cncu_v4_stall_bits[v4p][v4b]),
+      .any_stall_o(cncu_v4_any_stall[v4p][v4b])
+    );
+    assign cncu_v4_pe_raw_mask[v4p][v4b] = pe_vld ? `V4_BLK.maskIn : 64'd0;
+    assign cncu_v4_pe_eff_lanes[v4p][v4b] = cncu_v4_pe_eff[v4p][v4b] ?
+        ($countones(`V4_BLK.maskIn) / (`HWORD_WIDTH / `BYTE_WIDTH)) : 32'd0;
+    `undef V4_BLK
+  end
+
+`ifdef CN_CU_MULTI
+  `undef V4_ZVT
+`endif
+  `undef V4_VME
+  `undef V4_OP
+end
+`endif
 `undef CU_BACKEND
 `undef CU_LED

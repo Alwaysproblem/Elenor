@@ -178,6 +178,34 @@ def test_v4_entry_gate_truth_table_and_mutants(tmp_path_factory):
   assert len(re.findall(pat, log, re.M)) == 1, log
 
 
+def test_v4_probe_pack_truth_table_and_mutants(tmp_path_factory):
+  from pipeline_validator.package.cu_policy_contract import require_v4_interface
+
+  require_v4_interface()
+  b = Bench("tb_cu_v4_probe_pack", ("cu_v4_probe_pack.sv", "tb/tb_cu_v4_probe_pack.sv"))
+  spec = Slice(
+    "v4-08-probe-pack",
+    [b],
+    ("v4_probe-*.patch",),
+    b,
+    min_mutants=4,
+    rtl_dir=H / "rtl/top",
+    mutants_dir=HERE / "mutants",
+    target_contexts=_n1,
+    assert_markers=("CU_V4_PROBE_ASSERT",),
+    host_sources=(
+      Path(__file__),
+      H / "protocol/CU_PROTOCOL_FREEZE.v6.json",
+      H / "protocol/cu_v4_control_and_probe.yaml",
+    ),
+  )
+  ev = run_slice(spec, tmp_path_factory)
+  check_verdicts(ev, pass_marker="V4_08_PASS")
+  log = (ev["path"] / "green-tb_cu_v4_probe_pack.log").read_text()
+  pat = r"^V4_08_PASS tb_cu_v4_probe_pack checks=65536 eff=2048 preload=1024 vrf=1024 diag=30720$"
+  assert len(re.findall(pat, log, re.M)) == 1, log
+
+
 def test_v4_table_streaming_unwired_blocking_and_active_non_leak(tmp_path_factory):
   from pipeline_validator.package.cu_policy_contract import require_v4_interface
 

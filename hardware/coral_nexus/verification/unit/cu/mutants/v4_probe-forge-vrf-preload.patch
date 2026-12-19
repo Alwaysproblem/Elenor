@@ -1,0 +1,10 @@
+--- a/cu_v4_probe_pack.sv
++++ b/cu_v4_probe_pack.sv
+@@ -28,6 +28,6 @@
+   assign effective_work_o = pe_valid_i && !pe_flush_i && !pe_cancel_i &&
+                             pe_bf16_i && pe_mask_nz_i;
+-  assign source_delivery_preload_o = effective_work_o && pe_preload_i;
++  assign source_delivery_preload_o = effective_work_o;
+   assign source_delivery_vrf_o = effective_work_o && !pe_preload_i;
+   assign diag_zero_or_cancel_o = pe_valid_i && !effective_work_o;
+   assign stall_bits_o = {
