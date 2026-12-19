@@ -75,6 +75,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_exec_abi.py
           - pipeline_validator/tests/test_cu_v4_exec_rtl.py
           - pipeline_validator/tests/test_cu_v4_probe_rtl.py
+          - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -112,6 +113,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_progress.py
           - pipeline_validator/tests/test_cu_v4_package_build.py
           - pipeline_validator/tests/test_cu_v4_exec_abi.py
+          - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py
@@ -148,6 +150,7 @@ commands:
           - hardware/coral_nexus/verification/checkers/test_rvv_widen.py
           - hardware/coral_nexus/verification/checkers/test_rvv_at06.py
           - hardware/coral_nexus/verification/checkers/test_cu_regrade.py
+          - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
           - hardware/coral_nexus/verification/checkers/test_cu_gate_review_v2.py
           - hardware/coral_nexus/verification/checkers/test_cu_gate_metrics_v2.py

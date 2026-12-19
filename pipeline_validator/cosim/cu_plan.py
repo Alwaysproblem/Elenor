@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..package.cu_operand import operand_moves, operand_stream
-from ..package.cu_policy_contract import QUAD_TARGET, R5_TARGETS, quad_profile
+from ..package.cu_policy_contract import QUAD_TARGET, R5_TARGETS, V4_TARGETS, quad_profile
 from .run import REPO_ROOT, CosimInputError
 
 SCHEMA = "cn_cu_onetile/v1"
 CONTRACT = REPO_ROOT / "hardware/coral_nexus/verification/contracts/cu_onetile_schema_v1.json"
 INPUTS_SCHEMA = "cn_cu_inputs/v1"
+V4_SCHEMA = "cn_cu_v4_onetile/v1"
+V4_PROBE_STREAMS: tuple[str, ...] = ("w4_payload", "w1_budget", "stall_and_am", "uce_issue", "mfe_w6")
 _PATH_RE = re.compile(r"(?!/)(?!.*(?:^|/)\.{1,2}(?:/|\Z))(?!.*//)[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_ORACLE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _U64_MAX = (1 << 64) - 1
+_U32_LIMIT = 1 << 32
 _INPUTS_FIELDS = frozenset(
   {
     "schema",
@@ -30,9 +35,75 @@ _INPUTS_FIELDS = frozenset(
     "inputs",
   }
 )
+_V4_FIELDS = frozenset(
+  {
+    "schema",
+    "target",
+    "release",
+    "receipt_sha256",
+    "program_epoch",
+    "mode",
+    "pins",
+    "slots_by_context",
+    "inputs",
+    "budget",
+    "capture",
+    "oracle_profile",
+    "witness",
+  }
+)
+_CAPTURE_BOUND_FIELDS = frozenset({"max_edges", "max_edge_records", "max_row_bytes", "max_total_bytes"})
 _INPUT_ENTRY_FIELDS = frozenset({"path", "sha256"})
 _SLOTS = frozenset({"A", "B"})
 _VALID_PINS = frozenset({0, 1})
+_V4_BASE_LIMITS = {
+  "max_edges": 1 << 20,
+  "max_edge_records": 1 << 20,
+  "max_row_bytes": 16 << 10,
+  "max_total_bytes": 256 << 20,
+}
+
+
+@dataclass(frozen=True)
+class V4Plan:
+  """One strictly validated cn_cu_v4_onetile/v1 scenario; never carries expected outputs."""
+
+  schema: str
+  target: str
+  release_paths: dict[str, Path]
+  composed_release: bool
+  receipt_sha256: str
+  program_epoch: int
+  mode: str
+  pins: tuple[int, ...]
+  slots_by_context: dict[int, str]
+  inputs: dict[str, tuple[Path, str]]
+  max_cycles: int
+  edge_limits: dict[str, int]
+  probe_limits: dict[str, dict[str, int]]
+  include_rvv: bool
+  oracle_profile: dict[str, str] | None
+  witness: tuple[Path, str] | None
+
+
+def default_v4_capture(instances: int, *, include_rvv: bool = True) -> dict[str, Any]:
+  """Construct explicit per-stream capture limits for a cn_cu_v4_onetile/v1 scenario."""
+  if type(instances) is not int or not 1 <= instances <= 4:
+    raise CosimInputError(f"instances must be in [1, 4], got {instances!r}")
+  if type(include_rvv) is not bool:
+    raise CosimInputError("include_rvv must be a bool")
+  edges = {
+    "max_edges": _V4_BASE_LIMITS["max_edges"],
+    "max_edge_records": instances * _V4_BASE_LIMITS["max_edge_records"],
+    "max_row_bytes": instances * _V4_BASE_LIMITS["max_row_bytes"],
+    "max_total_bytes": instances * _V4_BASE_LIMITS["max_total_bytes"],
+  }
+  return {
+    "edges": edges,
+    "probe": {stream: dict(_V4_BASE_LIMITS) for stream in V4_PROBE_STREAMS},
+    "include_rvv": include_rvv,
+  }
+
 
 # A two-Task schedule includes both single-pin controls. N3 has two distinct
 # single-Task schedules, disambiguated by the Loader-verified policy below.
@@ -179,6 +250,168 @@ def resolve_inputs_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, ...], dic
     digest = _check_hex64(entry["sha256"], f"scenario.inputs.{name}.sha256")
     resolved[name] = (path, digest)
   return root, pins, resolved
+
+
+def _check_capture_bounds(raw: Any, field: str) -> dict[str, int]:
+  if not isinstance(raw, dict) or raw.keys() != _CAPTURE_BOUND_FIELDS:
+    raise CosimInputError(f"{field}: expected exact keys {sorted(_CAPTURE_BOUND_FIELDS)}")
+  bounds: dict[str, int] = {}
+  for key in sorted(_CAPTURE_BOUND_FIELDS):
+    val = raw[key]
+    if type(val) is not int or not 1 <= val <= _U64_MAX:
+      raise CosimInputError(f"{field}.{key}: expected positive uint64")
+    if key == "max_edges" and val > _U32_LIMIT:
+      raise CosimInputError(f"{field}.max_edges: exceeds 32-bit saturating ceiling (2^32)")
+    bounds[key] = val
+  return bounds
+
+
+def resolve_v4_plan(doc: dict[str, Any]) -> V4Plan:
+  """Strictly validate a versioned cn_cu_v4_onetile/v1 scenario without trusting any oracle values."""
+  if not isinstance(doc, dict) or doc.keys() != _V4_FIELDS:
+    raise CosimInputError("scenario: missing or unknown fields for cn_cu_v4_onetile/v1")
+  if type(doc["schema"]) is not str or doc["schema"] != V4_SCHEMA:
+    raise CosimInputError(f"scenario.schema: expected {V4_SCHEMA}")
+  target = doc["target"]
+  if type(target) is not str or target not in V4_TARGETS:
+    raise CosimInputError("scenario.target: unsupported v4 CU target")
+
+  raw_release = doc["release"]
+  if type(raw_release) is str:
+    single = _resolve_repo_path(raw_release, "scenario.release")
+    release_paths = {"A": single, "B": single}
+    composed_release = False
+  elif isinstance(raw_release, dict) and raw_release.keys() == _SLOTS:
+    release_paths = {
+      slot: _resolve_repo_path(raw_release[slot], f"scenario.release.{slot}") for slot in ("A", "B")
+    }
+    composed_release = True
+  else:
+    raise CosimInputError("scenario.release: expected repo-relative path string or exact {A, B} mapping")
+
+  receipt_sha256 = _check_hex64(doc["receipt_sha256"], "scenario.receipt_sha256")
+  epoch = doc["program_epoch"]
+  if type(epoch) is not int or not 0 <= epoch <= _U64_MAX:
+    raise CosimInputError("scenario.program_epoch: expected uint64")
+
+  mode = doc["mode"]
+  if type(mode) is not str or mode not in MODE_PINS:
+    raise CosimInputError("scenario.mode: expected 'ctx0', 'ctx1', or 'dual'")
+
+  raw_pins = doc["pins"]
+  if not isinstance(raw_pins, list) or not 1 <= len(raw_pins) <= len(_VALID_PINS):
+    raise CosimInputError("scenario.pins: expected nonempty list")
+  if any(type(p) is not int or p not in _VALID_PINS for p in raw_pins):
+    raise CosimInputError("scenario.pins: expected integers from {0, 1}")
+  pins = tuple(raw_pins)
+  if len(set(pins)) != len(pins):
+    raise CosimInputError("scenario.pins: duplicate pin")
+  allowed_pins = {(0, 1), (1, 0)} if mode == "dual" else {MODE_PINS[mode]}
+  if pins not in allowed_pins:
+    raise CosimInputError(f"scenario.pins: {list(pins)} does not match mode {mode!r}")
+  if target == "cu_c2_n1" and len(pins) != 1:
+    raise CosimInputError("scenario.pins: cu_c2_n1 requires a single pinned Task")
+
+  raw_slots = doc["slots_by_context"]
+  if not isinstance(raw_slots, dict):
+    raise CosimInputError("scenario.slots_by_context: expected mapping")
+  slots_by_context: dict[int, str] = {}
+  for raw_key, slot_val in raw_slots.items():
+    if type(raw_key) is int and raw_key in _VALID_PINS:
+      ctx_key = raw_key
+    elif type(raw_key) is str and raw_key in ("0", "1"):
+      ctx_key = int(raw_key)
+    else:
+      raise CosimInputError(f"scenario.slots_by_context: invalid context key {raw_key!r}")
+    if ctx_key in slots_by_context:
+      raise CosimInputError(f"scenario.slots_by_context: duplicate context key {ctx_key}")
+    if type(slot_val) is not str or slot_val not in _SLOTS:
+      raise CosimInputError(f"scenario.slots_by_context.{ctx_key}: expected 'A' or 'B'")
+    slots_by_context[ctx_key] = slot_val
+  if set(slots_by_context) != set(pins):
+    raise CosimInputError("scenario.slots_by_context: keys must match scenario.pins exactly")
+
+  raw_inputs = doc["inputs"]
+  if not isinstance(raw_inputs, dict) or not raw_inputs:
+    raise CosimInputError("scenario.inputs: expected nonempty mapping")
+  inputs: dict[str, tuple[Path, str]] = {}
+  for name, entry in raw_inputs.items():
+    if type(name) is not str or not name:
+      raise CosimInputError("scenario.inputs: invalid binding name")
+    if not isinstance(entry, dict) or entry.keys() != _INPUT_ENTRY_FIELDS:
+      raise CosimInputError(f"scenario.inputs.{name}: expected exact keys {{path, sha256}}")
+    inputs[name] = (
+      _resolve_repo_path(entry["path"], f"scenario.inputs.{name}.path"),
+      _check_hex64(entry["sha256"], f"scenario.inputs.{name}.sha256"),
+    )
+
+  raw_budget = doc["budget"]
+  if not isinstance(raw_budget, dict) or raw_budget.keys() != {"max_cycles"}:
+    raise CosimInputError("scenario.budget: expected exact key {max_cycles}")
+  max_cycles = raw_budget["max_cycles"]
+  if type(max_cycles) is not int or not 1 <= max_cycles <= _U64_MAX:
+    raise CosimInputError("scenario.budget.max_cycles: expected positive uint64")
+
+  raw_capture = doc["capture"]
+  if not isinstance(raw_capture, dict) or raw_capture.keys() != {"edges", "probe", "include_rvv"}:
+    raise CosimInputError("scenario.capture: expected exact keys {edges, probe, include_rvv}")
+  edge_limits = _check_capture_bounds(raw_capture["edges"], "scenario.capture.edges")
+  raw_probe = raw_capture["probe"]
+  if not isinstance(raw_probe, dict) or raw_probe.keys() != set(V4_PROBE_STREAMS):
+    raise CosimInputError("scenario.capture.probe: must declare bounds for all 5 V4 probe streams")
+  probe_limits = {
+    stream: _check_capture_bounds(raw_probe[stream], f"scenario.capture.probe.{stream}")
+    for stream in V4_PROBE_STREAMS
+  }
+  include_rvv = raw_capture["include_rvv"]
+  if type(include_rvv) is not bool:
+    raise CosimInputError("scenario.capture.include_rvv: expected bool")
+
+  raw_oracle = doc["oracle_profile"]
+  oracle_profile: dict[str, str] | None = None
+  if raw_oracle is not None:
+    if not isinstance(raw_oracle, dict) or not {"id", "numeric_profile"} <= raw_oracle.keys() <= {
+      "id",
+      "numeric_profile",
+      "case_ref",
+    }:
+      raise CosimInputError(
+        "scenario.oracle_profile: expected null or bounded metadata {id, numeric_profile[, case_ref]}"
+      )
+    oracle_profile = {}
+    for key, val in raw_oracle.items():
+      if type(val) is not str or not _ORACLE_ID_RE.fullmatch(val):
+        raise CosimInputError(f"scenario.oracle_profile.{key}: invalid identifier")
+      oracle_profile[key] = val
+
+  raw_witness = doc["witness"]
+  witness: tuple[Path, str] | None = None
+  if raw_witness is not None:
+    if not isinstance(raw_witness, dict) or raw_witness.keys() != _INPUT_ENTRY_FIELDS:
+      raise CosimInputError("scenario.witness: expected null or exact keys {path, sha256}")
+    witness = (
+      _resolve_repo_path(raw_witness["path"], "scenario.witness.path"),
+      _check_hex64(raw_witness["sha256"], "scenario.witness.sha256"),
+    )
+
+  return V4Plan(
+    schema=V4_SCHEMA,
+    target=target,
+    release_paths=release_paths,
+    composed_release=composed_release,
+    receipt_sha256=receipt_sha256,
+    program_epoch=epoch,
+    mode=mode,
+    pins=pins,
+    slots_by_context=slots_by_context,
+    inputs=inputs,
+    max_cycles=max_cycles,
+    edge_limits=edge_limits,
+    probe_limits=probe_limits,
+    include_rvv=include_rvv,
+    oracle_profile=oracle_profile,
+    witness=witness,
+  )
 
 
 def check_bindings(doc: dict, kernel: dict) -> None:

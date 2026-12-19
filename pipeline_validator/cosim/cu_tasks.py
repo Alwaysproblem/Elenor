@@ -287,7 +287,7 @@ def check_task_events(events: list[dict], admissions: dict[tuple[int, int], dict
 def task_flags(
   results: list[VmeTaskResult],
   admissions: dict[tuple[int, int], dict],
-  setup: CuSetupIdentity | dict[int, CuSetupIdentity],
+  setup: CuSetupIdentity | dict[int, CuSetupIdentity] | dict[tuple[int, int], CuSetupIdentity],
 ) -> list[dict]:
   """Use the entire identity; Context, PC, op_seq or arrival order alone is not an owner."""
   flags = []
@@ -296,7 +296,11 @@ def task_flags(
     owner = (result.ctx_slot, result.ctx_generation)
     if result.task_key is None or not result.flags_valid or not result.vme_valid:
       raise CaptureError("INCOMPLETE", "missing terminal snapshot")
-    expected = setup.get(result.ctx_slot) if isinstance(setup, dict) else setup
+    if isinstance(setup, dict):
+      lookup: dict[Any, CuSetupIdentity] = setup
+      expected = lookup.get(owner) if owner in lookup else lookup.get(result.ctx_slot)
+    else:
+      expected = setup
     if (
       owner not in remaining
       or result.task_key.to_wire_fields() != admissions[owner]["owner"]["task_key"]

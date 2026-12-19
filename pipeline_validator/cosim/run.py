@@ -801,6 +801,10 @@ def _run_cosim_impl(
     document = yaml.load(scenario_path.read_text(), Loader=_StrictHwYamlLoader)
   except (OSError, ValueError, yaml.YAMLError) as exc:
     raise CosimInputError(f"scenario {scenario_path}: {exc}") from exc
+  if isinstance(document, dict) and document.get("schema") == "cn_cu_v4_onetile/v1":
+    from .native_cu import run_v4_scenario
+
+    return run_v4_scenario(document, scenario_path, config_path, library, rtl_tile_mask, out_dir)
   if isinstance(document, dict) and document.get("schema") == "cn_cu_inputs/v1":
     from .native_cu import run_inputs
 

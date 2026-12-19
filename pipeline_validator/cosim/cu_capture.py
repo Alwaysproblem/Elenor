@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -57,9 +57,17 @@ def evidence_digests(dest: Path) -> dict[str, str]:
   return digests
 
 
-def evidence_digests_v4(dest: Path, *, include_rvv: bool = False) -> dict[str, str]:
-  """Digest all baseline pair files plus §6 V4 probe side-streams (and optional preserved RVV files)."""
+def evidence_digests_v4(
+  dest: Path, *, include_rvv: bool = False, include_boundary: bool = False, output_names: Sequence[str] = ()
+) -> dict[str, str]:
+  """Digest all baseline pair files plus §6 V4 probe side-streams (and optional RVV/boundary/outputs)."""
   digests = evidence_digests(dest)
+  if include_boundary:
+    for run in ("normal", "passive"):
+      digests[f"{run}/boundary.json"] = file_sha256(dest / run / "boundary.json")
+  for name in output_names:
+    for run in ("normal", "passive"):
+      digests[f"{run}/{name}.bin"] = file_sha256(dest / run / f"{name}.bin")
   probe_dir = dest / "passive" / "probe"
   digests["passive/probe/request.json"] = file_sha256(probe_dir / "request.json")
   for stream in V4_PROBE_STREAMS:

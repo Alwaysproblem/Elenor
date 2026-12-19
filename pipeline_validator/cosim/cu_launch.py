@@ -20,10 +20,11 @@ from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import C
 from ..package import PackageError, parse_strict
 from ..package.cu_operand import operand_moves, operand_stream
 from ..package.cu_progress import report_digest
+from .cu_abi import canonical_bytes, sha256_hex
 from .cu_capture import capture_inputs, file_sha256
 from .cu_exec_abi import CuExecError, verify_exec_receipt
-from .cu_execution import CuProgram, compile_cu
-from .cu_plan import MODE_PINS, check_bindings, resolve_inputs_plan, resolve_plan
+from .cu_execution import CuProgram, compile_cu, compile_cu_v4
+from .cu_plan import MODE_PINS, V4Plan, check_bindings, resolve_inputs_plan, resolve_plan, resolve_v4_plan
 from .cu_tasks import task_inputs, validate_inputs
 from .cu_terminals import load_case, resolve_case, stimulus
 from .run import REPO_ROOT, CosimInputError
@@ -209,23 +210,14 @@ class InputLaunch:
 
 
 def prepare_inputs(
-  doc: dict[str, Any],
-  scenario: Path,
-  config: Path,
-  library: Path | None,
-  mask: int = 1,
+  doc: dict[str, Any], scenario: Path, config: Path, library: Path | None, mask: int = 1
 ) -> InputLaunch:
   """Adapt a raw cn_cu_inputs/v1 plan into an authenticated v3 launch without an oracle."""
   root, pins, input_specs = resolve_inputs_plan(doc)
   target_name: str = doc["target"]
   receipt_sha256: str = doc["receipt_sha256"]
   target, instances, _ = _resolve_target_and_library(
-    target_name,
-    config,
-    library,
-    mask,
-    table_version=3,
-    receipt_sha256=receipt_sha256,
+    target_name, config, library, mask, table_version=3, receipt_sha256=receipt_sha256
   )
   assert library is not None
   if not scenario.is_file():
@@ -283,6 +275,153 @@ def prepare_inputs(
     if identity["inputs_sha256"][name] != digest:
       raise CosimInputError(f"input {name}: sha256 mismatch")
   return InputLaunch(program, library, inputs, identity, doc["max_cycles"], receipt_sha256, progress)
+
+
+@dataclass(frozen=True)
+class V4Launch:
+  """One authenticated cn_cu_v4_onetile/v1 launch; separates dual-slot staging from per-Context pins."""
+
+  plan: V4Plan
+  program: CuProgram
+  programs: dict[int, CuProgram]
+  progress_by_slot: dict[str, dict[str, Any]]
+  dual_slot_verification: dict[str, Any]
+  library: Path
+  config: Path
+  inputs: dict[str, bytes]
+  identity: dict[str, Any]
+
+
+def prepare_v4_launch(
+  doc: dict[str, Any], scenario: Path, config: Path, library: Path | None, mask: int = 1
+) -> V4Launch:
+  """Validate a formal cn_cu_v4_onetile/v1 scenario into a dual-slot authenticated launch."""
+  plan = resolve_v4_plan(doc)
+  target, instances, _ = _resolve_target_and_library(
+    plan.target, config, library, mask, table_version=4, receipt_sha256=plan.receipt_sha256
+  )
+  assert library is not None
+  if not scenario.is_file():
+    raise CosimInputError(f"scenario is not a regular file: {scenario}")
+  scenario_sha256 = file_sha256(scenario)
+
+  witness_meta: dict[str, str] | None = None
+  if plan.witness is not None:
+    w_path, w_sha = plan.witness
+    if not w_path.is_file():
+      raise CosimInputError(f"witness is not a regular file: {w_path}")
+    if file_sha256(w_path) != w_sha:
+      raise CosimInputError("witness sha256 mismatch")
+    witness_meta = {"path": w_path.relative_to(REPO_ROOT.resolve()).as_posix(), "sha256": w_sha}
+
+  _check_release_files(plan.release_paths["A"])
+  if plan.release_paths["B"] != plan.release_paths["A"]:
+    _check_release_files(plan.release_paths["B"])
+
+  program, programs_by_ctx, progress_by_slot = compile_cu_v4(
+    plan.release_paths, plan.slots_by_context, plan.pins, config, target, plan.program_epoch
+  )
+
+  projs_by_slot = {"A": program.projections[0], "B": program.projections[1]}
+  slot_meta: dict[str, dict[str, Any]] = {}
+  for slot in ("A", "B"):
+    root = plan.release_paths[slot]
+    pkg = program.release.packages[slot]
+    proj = projs_by_slot[slot]
+    setup = proj.identity
+    (kernel,) = pkg.view["binding_manifest"]["kernels"]
+    if plan.oracle_profile is not None:
+      pkg_num = pkg.view.get("numeric_profile_id") or target["capabilities"].get("numeric_profile_id")
+      if plan.oracle_profile["numeric_profile"] != pkg_num:
+        raise CosimInputError(
+          f"slot {slot}: oracle_profile.numeric_profile {plan.oracle_profile['numeric_profile']!r} "
+          f"differs from verified package numeric_profile_id {pkg_num!r}"
+        )
+    slot_meta[slot] = {
+      "release_sha256": file_sha256(root / "release.yaml"),
+      "slot_freeze_sha256": file_sha256(root / "slot_freeze.json"),
+      "package_hash": pkg.package_hash,
+      "elf_sha256": file_sha256(root / slot / "image.elf"),
+      "text_sha256": setup.text_sha256.hex(),
+      "text_base": setup.text_base,
+      "text_bytes": setup.text_bytes,
+      "entry_pc": setup.entry_pc,
+      "program_id": setup.program_id,
+      "program_version": setup.program_version,
+      "program_epoch": setup.program_epoch,
+      "slot_address": setup.slot_address,
+      "table_version": proj.table_version,
+      "table_sha256": proj.table_sha256.hex(),
+      "progress_version": progress_by_slot[slot]["version"],
+      "progress_sha256": report_digest(progress_by_slot[slot]),
+      "policy_schema": kernel["setup_policy"]["schema"],
+      "task_pairs": proj.task_pairs,
+    }
+  dual_slot_verification = {
+    "composed_release": plan.composed_release,
+    "slots_verified": ["A", "B"],
+    "slots": slot_meta,
+  }
+
+  inputs: dict[str, bytes] = {}
+  for name, (path, _) in plan.inputs.items():
+    binding = program.bindings.get(name)
+    if binding is None or binding.permissions != "r":
+      raise CosimInputError(f"input {name}: not a scheduled read-only binding")
+    if not path.is_file() or path.stat().st_size != binding.size_bytes:
+      raise CosimInputError(f"input {name}: not a regular file of the sealed size")
+    try:
+      data = path.read_bytes()
+    except OSError as exc:
+      raise CosimInputError(f"input {name}: {exc}") from exc
+    inputs[name] = data
+  validate_inputs(program, inputs)
+
+  schedule: dict[str, Any] = {
+    "schema": plan.schema,
+    "scenario_sha256": scenario_sha256,
+    "target": plan.target,
+    "instances": instances,
+    "mode": plan.mode,
+    "pins": list(plan.pins),
+    "slots_by_context": {str(c): plan.slots_by_context[c] for c in plan.pins},
+    "composed_release": plan.composed_release,
+    "dual_slot_verification": dual_slot_verification,
+    "max_cycles": plan.max_cycles,
+    "receipt_sha256": plan.receipt_sha256,
+    "schedule_sha256": program.program.source_hash,
+    "bindings": _binding_relocations(program),
+    "capture": {
+      "edges": dict(plan.edge_limits),
+      "probe": {s: dict(plan.probe_limits[s]) for s in plan.probe_limits},
+      "include_rvv": plan.include_rvv,
+    },
+    "oracle_profile": plan.oracle_profile,
+    "witness": witness_meta,
+  }
+  identity = capture_inputs(
+    library, config, plan.release_paths["A"], plan.program_epoch, inputs, schedule, None
+  )
+  if plan.release_paths["A"] != plan.release_paths["B"]:
+    identity["release_sha256"] = sha256_hex(
+      canonical_bytes({slot: slot_meta[slot]["release_sha256"] for slot in ("A", "B")})
+    )
+    identity["elf_sha256"] = {slot: slot_meta[slot]["elf_sha256"] for slot in ("A", "B")}
+  for name, (_, digest) in plan.inputs.items():
+    if identity["inputs_sha256"][name] != digest:
+      raise CosimInputError(f"input {name}: sha256 mismatch")
+
+  return V4Launch(
+    plan=plan,
+    program=program,
+    programs=programs_by_ctx,
+    progress_by_slot=progress_by_slot,
+    dual_slot_verification=dual_slot_verification,
+    library=library,
+    config=config,
+    inputs=inputs,
+    identity=identity,
+  )
 
 
 class CuSchedule:
