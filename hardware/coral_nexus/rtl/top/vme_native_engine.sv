@@ -48,6 +48,15 @@ module vme_native_engine
   output logic [CONTEXT_COUNT-1:0][7:0] cu_matrix_count_o,
   output logic [CONTEXT_COUNT-1:0] cu_isolate_fire_o,
   output logic [CONTEXT_COUNT-1:0][63:0] cu_isolate_tag_o,
+`else
+`ifdef CN_CU_V4_EXEC
+  input logic [CONTEXT_COUNT-1:0] cu_v4_n1_isolated_i,
+  input logic cu_v4_n1_fault_i,
+  output logic [CONTEXT_COUNT-1:0][4:0] cu_late_delta_o,
+  output logic [CONTEXT_COUNT-1:0][7:0] cu_matrix_count_o,
+  output logic [CONTEXT_COUNT-1:0] cu_isolate_fire_o,
+  output logic [CONTEXT_COUNT-1:0][63:0] cu_isolate_tag_o,
+`endif
 `endif
 `endif
   input  logic                              clk_i,
@@ -258,7 +267,11 @@ module vme_native_engine
   wire route_fault=cu_fault_i || cu_instances_i!=3'(PHYSICAL_VME_INSTANCES);
 `else
   localparam int PHYSICAL_VME_INSTANCES=1,RETURN_LANES=VME_LANES,FLAG_LANES=VME_LANES;
+`ifdef CN_CU_V4_EXEC
+  wire route_fault=cu_exec_session_i && cu_v4_n1_fault_i;
+`else
   wire route_fault=1'b0;
+`endif
 `endif
 `ifdef CN_CU_EXEC_N1
   `include "cu_exec_carriers.svh"
@@ -639,6 +652,11 @@ module vme_native_engine
   logic [N-1:0] drain;
   for(genvar c=0;c<CONTEXT_COUNT;c++) assign captured_route[c]=cu_route_i[c][RETURN_LANES-1:0];
   for(genvar i=0;i<N;i++) assign drain[i]=e2_accept_op_class_i[i]==VME_OP_TILE_DRAIN_MV;
+`else
+`ifdef CN_CU_V4_EXEC
+  logic [N-1:0] drain;
+  for(genvar i=0;i<N;i++) assign drain[i]=e2_accept_op_class_i[i]==VME_OP_TILE_DRAIN_MV;
+`endif
 `endif
   logic [N-1:0][GEN_W-1:0] e2_accept_gen_w;
   logic [RVV_LANES-1:0][GEN_W-1:0] rvv_gen_w;
@@ -682,6 +700,10 @@ module vme_native_engine
   // Same registered E2/VMERT/VTMV table as the closure gate, independent
   // of whether the issuing Context still has an active execution window.
   for(genvar c=0;c<CONTEXT_COUNT;c++) assign cu_matrix_count_o[c]=8'(st_outstanding[c]);
+`else
+`ifdef CN_CU_V4_EXEC
+  for(genvar c=0;c<CONTEXT_COUNT;c++) assign cu_matrix_count_o[c]=8'(st_outstanding[c]);
+`endif
 `endif
 `endif
   logic [CONTEXT_COUNT-1:0] st_stale, st_overflow;
@@ -704,6 +726,13 @@ module vme_native_engine
     .isolate_i(ctx_cancel_i & cu_isolated_i & {CONTEXT_COUNT{cu_exec_session_i}}),
     .isolate_gen_i(ctx_gen_i),.isolated_o(cu_isolate_fire_o),
     .isolated_tag_o(cu_isolate_tag_o),.late_delta_o(cu_late_delta_o),
+`else
+`ifdef CN_CU_V4_EXEC
+    .drain_i(drain),
+    .isolate_i(ctx_cancel_i & cu_v4_n1_isolated_i & {CONTEXT_COUNT{cu_exec_session_i}}),
+    .isolate_gen_i(ctx_gen_i),.isolated_o(cu_isolate_fire_o),
+    .isolated_tag_o(cu_isolate_tag_o),.late_delta_o(cu_late_delta_o),
+`endif
 `endif
     .completion_valid_i(comp_valid_w), .completion_ctx_i(comp_ctx_w),
     .completion_gen_i(comp_gen_w), .completion_tag_i(comp_tag_w),

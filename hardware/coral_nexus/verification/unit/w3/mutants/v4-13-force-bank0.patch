@@ -1,0 +1,13 @@
+diff --git a/vme/cu_v4_n1_select_gate.sv b/vme/cu_v4_n1_select_gate.sv
+index 76cdf76..6d2ae59 100644
+--- a/vme/cu_v4_n1_select_gate.sv
++++ b/vme/cu_v4_n1_select_gate.sv
+@@ -52,7 +52,7 @@ module cu_v4_n1_select_gate (
+   assign u1 = elig1 & (~elig0) & (~same_ord);
+ 
+   assign match_valid_o = u0 | u1;
+-  assign bank_o        = u1;
++  assign bank_o        = 1'b0;
+   assign chain_o       = u1 ? ord1_i : (u0 ? ord0_i : 6'd0);
+   assign txn_o         = u1 ? txn1_i : (u0 ? txn0_i : 32'd0);
+   assign unmatched_o   = (~match_valid_o) & (~ambiguous_o) & (~select_attempt_i);

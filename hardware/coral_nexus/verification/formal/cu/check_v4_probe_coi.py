@@ -382,7 +382,7 @@ def _parse_bazel_sv_closure(build_bazel: Path, *, instances: int) -> list[str]:
     if key not in lists:
       raise RuntimeError(f"missing {key} in {build_bazel}")
     ordered.extend(f"nexus/{p}" for p in lists[key])
-  for rkey in ("nexus_cu_v4_exec_rtl",):
+  for rkey in ("nexus_cu_v4_exec_rtl", "nexus_cu_am_rtl"):
     if rkey not in rule_srcs:
       raise RuntimeError(f"missing {rkey} in {build_bazel}")
     ordered.extend(f"nexus/{p}" for p in rule_srcs[rkey])

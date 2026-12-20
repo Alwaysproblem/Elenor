@@ -309,8 +309,6 @@ def resolve_v4_plan(doc: dict[str, Any]) -> V4Plan:
   allowed_pins = {(0, 1), (1, 0)} if mode == "dual" else {MODE_PINS[mode]}
   if pins not in allowed_pins:
     raise CosimInputError(f"scenario.pins: {list(pins)} does not match mode {mode!r}")
-  if target == "cu_c2_n1" and len(pins) != 1:
-    raise CosimInputError("scenario.pins: cu_c2_n1 requires a single pinned Task")
 
   raw_slots = doc["slots_by_context"]
   if not isinstance(raw_slots, dict):

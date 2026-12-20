@@ -735,13 +735,18 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
   # Valid staging-only unwired capabilities: stage passes (0, 0), exec refuses (CN_ERR_ABI=4, 21).
   unwired_cases = [
     ("last_use", _minimal_vrf_v4_table(instances=4, lu_en=1), 256, 4),
-    ("n1_bank1", _minimal_vrf_v4_table(instances=1, bank=1), 256, 1),
-    ("n1_multi_chain", _minimal_vrf_v4_table(instances=1, two_same_phase=True), 256, 1),
     ("unsupported_geom", _minimal_vrf_v4_table(instances=4, m=12, n=16), 256, 4),
   ]
+  # V4-13: N=1 bank1 and N=1 same-phase multi-chain with disjoint PC windows are now wired and accepted.
+  for label, raw_n1 in (
+    ("n1_bank1", _minimal_vrf_v4_table(instances=1, bank=1)),
+    ("n1_multi_chain", _minimal_vrf_v4_table(instances=1, bank=1, two_same_phase=True)),
+  ):
+    assert _c11_stage_check(c11_v4_exec_lib, raw_n1, 256, 1) == (0, 0), label
+    assert _c11_exec_check(c11_v4_exec_lib, raw_n1, 256, 1) == (0, 0), label
   for vec in kv["positive_vectors"]:
     hdr = vec["expected_header"]
-    is_unwired = hdr["source_lock_count"] > 0 or hdr["last_use_enable"] > 0
+    is_unwired = hdr["last_use_enable"] > 0
     for slot_key in ("table_a_b64", "table_b_b64"):
       raw_vec = base64.b64decode(vec[slot_key])
       label = f"{vec['id']}:{slot_key}"

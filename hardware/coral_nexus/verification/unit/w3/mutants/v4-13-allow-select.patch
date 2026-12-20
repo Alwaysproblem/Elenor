@@ -1,0 +1,29 @@
+diff --git a/vme/cu_r5_parent_check.sv b/vme/cu_r5_parent_check.sv
+index e3079fe..1dceae9 100644
+--- a/vme/cu_r5_parent_check.sv
++++ b/vme/cu_r5_parent_check.sv
+@@ -219,7 +219,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
+           (mac ? prior.rows == 0 && next_k <= {1'b0, current.k} :
+            drain_allowed && prior.consumed == current.k && (drain_i[i] & 32'h87ff_fff0) == 0 &&
+            drain_i[i][30:27] == tile_i[i] && |(current.row_mask & row_bit) && !(|(prior.rows & row_bit)));
+-      wire parent_ok = lbound && tag_match && !n1_select_attempt_i && $onehot(permits) &&
++      wire parent_ok = lbound && tag_match && $onehot(permits) &&
+           authority && prior_mode == observed &&
+           pc_i[i][1:0] == 0 && 64'(pc_i[i]) >= text_base_i && tile_i[i][1:0] == 0 && sequence_ok &&
+           vl_i[i] == (mac ? 8'(current.n) : 8'd16);
+diff --git a/vme/cu_v4_n1_select_gate.sv b/vme/cu_v4_n1_select_gate.sv
+index 76cdf76..c4c4e40 100644
+--- a/vme/cu_v4_n1_select_gate.sv
++++ b/vme/cu_v4_n1_select_gate.sv
+@@ -37,9 +37,9 @@ module cu_v4_n1_select_gate (
+   wire u0;
+   wire u1;
+ 
+-  assign select_fault_o = select_attempt_i;
++  assign select_fault_o = 1'b0;
+ 
+-  assign elig0 = live_lease_i & pc_valid_i & (~select_attempt_i) &
++  assign elig0 = live_lease_i & pc_valid_i &
+                  open0_i & (~closing0_i) & hit0_i;
+   assign elig1 = live_lease_i & pc_valid_i & (~select_attempt_i) &
+                  open1_i & (~closing1_i) & hit1_i;

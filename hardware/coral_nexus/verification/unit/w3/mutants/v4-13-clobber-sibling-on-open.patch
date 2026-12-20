@@ -1,0 +1,12 @@
+diff --git a/vme/cu_r5_parent_check.sv b/vme/cu_r5_parent_check.sv
+index e3079fe..6f16f51 100644
+--- a/vme/cu_r5_parent_check.sv
++++ b/vme/cu_r5_parent_check.sv
+@@ -298,6 +298,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
+           shape[open_chain_i[3:0]] <= '{tail:shape_i[2][0], n:shape_i[4][4:0],
+               row_mask:shape_i[6][15:0], k:shape_i[5][31:0], slice_k:shape_i[8][5:0]};
+           progress[open_chain_i[3:0]] <= '0;
++          progress[idx1] <= '0;
+         end
+       end
+     end

@@ -92,6 +92,10 @@ module coral_tile_scalar_top
   input logic [31:0] cu_test_value_i,cu_read_hold_i,cu_write_hold_i,
 `ifdef CN_CU_MULTI
   input logic [31:0] cu_consume_hold_i,
+`else
+`ifdef CN_CU_V4_EXEC
+  input logic [31:0] cu_consume_hold_i,
+`endif
 `endif
 `ifdef CN_CU_V4_EXEC
   input logic [31:0] cu_v4_sread_hold_i,cu_v4_swrite_hold_i,cu_v4_vread_hold_i,
@@ -241,6 +245,17 @@ module coral_tile_scalar_top
   logic [1:0][31:0] cu_consumed;
   logic cu_fill_stall,cu_fill_fault;
   c031_lsu_pkg::owner_t cu_vec_owner;
+`ifdef CN_CU_V4_EXEC
+  logic [3:0] cu_v4_n1_valid,cu_v4_n1_bank;
+  logic [127:0] cu_v4_n1_txn;
+  logic cu_v4_n1_rel_valid,cu_v4_n1_fault;
+  logic [31:0] cu_v4_n1_rel_txn;
+  logic [1:0][4:0] cu_late_delta;
+  logic [1:0][31:0] cu_late_count;
+  logic [1:0][7:0] cu_matrix_count;
+  logic [1:0] cu_isolate_fire;
+  logic [1:0][63:0] cu_isolate_tag;
+`endif
 `endif
 `endif
   logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
@@ -977,6 +992,20 @@ module coral_tile_scalar_top
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
     .io_ctx_cuSelectPc(cu_select_pc),
     .io_ctx_cuIntervene(cu_intervene),.io_ctx_cuInstances(cu_instance_count),.io_ctx_cuFault(cu_phy_fault),
+`else
+`ifdef CN_CU_V4_EXEC
+    .io_ctx_cuV4N1Exec(cu_exec_session_i),.io_ctx_cuV4N1Valid(cu_v4_n1_valid),
+    .io_ctx_cuV4N1Bank(cu_v4_n1_bank),.io_ctx_cuV4N1Txn(cu_v4_n1_txn),
+    .io_ctx_cuV4N1RelValid(cu_v4_n1_rel_valid),.io_ctx_cuV4N1RelTxn(cu_v4_n1_rel_txn),
+    .io_ctx_cuV4N1HoldSeq(cu_test_value_i),.io_ctx_cuV4N1HoldCycles(cu_consume_hold_i),
+    .io_ctx_cuV4N1Fault(cu_v4_n1_fault),
+`else
+    .io_ctx_cuV4N1Exec(1'b0),.io_ctx_cuV4N1Valid(4'd0),
+    .io_ctx_cuV4N1Bank(4'd0),.io_ctx_cuV4N1Txn(128'd0),
+    .io_ctx_cuV4N1RelValid(1'b0),.io_ctx_cuV4N1RelTxn(32'd0),
+    .io_ctx_cuV4N1HoldSeq(32'd0),.io_ctx_cuV4N1HoldCycles(32'd0),
+    .io_ctx_cuV4N1Fault(),
+`endif
 `endif
     .io_cuExec_issue_valid(new_valid),.io_cuExec_issue_ready(new_head && nx_issue_ready),
     .io_cuExec_rsp(new_head ? nx_rsp : RSP_PASS),.io_cuExec_issue_bits_instr(new_inst),
@@ -3139,6 +3168,13 @@ module coral_tile_scalar_top
     .cu_isolated_i(cu_owner_idle & cu_operands_closed & core_backend_drained & cu_late_closed),
     .cu_commit_i(cu_phy_commit_valid),.cu_commit_tag_i(cu_phy_commit_tag),
     .cu_flag_valid_i(cu_phy_flag_valid),.cu_flag_tag_i(cu_phy_flag_tag),.cu_flag_bits_i(cu_phy_flag_bits),
+`else
+`ifdef CN_CU_V4_EXEC
+    .cu_v4_n1_isolated_i(cu_owner_idle & cu_operands_closed & core_backend_drained & cu_late_closed),
+    .cu_v4_n1_fault_i(cu_exec_session_i && (cu_v4_n1_fault || cu_fill_fault || (|cu_reply.fault))),
+    .cu_late_delta_o(cu_late_delta),.cu_matrix_count_o(cu_matrix_count),
+    .cu_isolate_fire_o(cu_isolate_fire),.cu_isolate_tag_o(cu_isolate_tag),
+`endif
 `endif
 `endif
     .policy_load_valid_i(policy_load_valid_i),

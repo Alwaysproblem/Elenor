@@ -427,7 +427,7 @@ module cu_exec_tables
     end
     assign stream_o[s]=slot_stream;
     always_comb begin : check_v4_slot
-      logic ok,unwired,has_bank1,has_n1_multi_chain,has_unwired_geom;
+      logic ok,unwired,has_unwired_geom;
       logic tail,preload,op_seed,op_mac,op_drain;
       logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2,has_preload;
       logic [ROWS-1:0] phase_owned,produced_ev,used_bindings,ready_ev;
@@ -469,7 +469,7 @@ module cu_exec_tables
          views_o[s]>=6'd1 && views_o[s]<=6'(ROWS) &&
          chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS) &&
          source_lock_counts_o[s]<=6'(MAX_LOCKS);
-      unwired=1'b0;has_bank1=1'b0;has_n1_multi_chain=1'b0;has_unwired_geom=1'b0;
+      unwired=1'b0;has_unwired_geom=1'b0;
       tail=1'b0;preload=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
       has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;has_preload='0;
       phase_owned='0;produced_ev='0;used_bindings='0;ready_ev='0;
@@ -568,7 +568,6 @@ module cu_exec_tables
                   chain_slot_raw[n_chains_act[3:0]]=act[10];
                   chain_slot_bit[n_chains_act[3:0]]=act[10][0];
                   chain_ev[n_chains_act[3:0]]=act[12][4:0];
-                  if(act[11][0]) has_bank1=1'b1;
                   n_chains_act=n_chains_act+6'd1;
                 end
               end
@@ -651,7 +650,6 @@ module cu_exec_tables
               phase_owned[ch[0][4:0]]=1'b1;
               phase_ev_masks[ch[0][4:0]][chain_ev[c]]=1'b1;
               phase_chain_cnt[ch[0][4:0]]=phase_chain_cnt[ch[0][4:0]]+4'd1;
-              if(phase_chain_cnt[ch[0][4:0]]>4'd1) has_n1_multi_chain=1'b1;
               preload=ch[1][0];
               tail=ch[2][0];
               if(tail) begin
@@ -816,7 +814,7 @@ module cu_exec_tables
         end
       end
       unwired=last_use_enable_o[s] ||
-              has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
+              has_unwired_geom;
       slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
       table_complete_o[s]=slot_complete;
       table_struct_ok_o[s]=ok;

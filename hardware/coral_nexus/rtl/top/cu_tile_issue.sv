@@ -1,6 +1,11 @@
 // Shared native helper head; one private parameter record per Context. The table reader provides
 // only the selected linked slot's trusted rows; live W1 descriptors supply physical ownership.
 `timescale 1ns/1ps
+`ifdef CN_CU_MULTI
+`define CN_CU_DUAL_BANK
+`elsif CN_CU_V4_EXEC
+`define CN_CU_DUAL_BANK
+`endif
 module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c040_endpoint_pkg::*; import c038_scalar_pkg::*; #(
   parameter int C=2,D=32,INSTANCES=1,
   localparam int PAIR_W=INSTANCES==1 ? 1 : 2
@@ -16,7 +21,22 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
 `endif
   input logic [5:0] phase_ordinal_i,
+`ifdef CN_CU_MULTI
   input logic [C-1:0] direct_drained_i,
+`else
+`ifdef CN_CU_V4_EXEC
+  input logic [C-1:0][1:0] direct_drained_i,
+  output logic [C-1:0] n1_live_lease_o,
+  output logic [C-1:0][1:0] n1_open_o,
+  output logic [C-1:0][1:0] n1_closing_o,
+  output logic [C-1:0][1:0][5:0] n1_ord_o,
+  output logic [C-1:0][1:0][31:0] n1_txn_o,
+  output logic release_valid_o,
+  output logic [31:0] release_txn_o,
+`else
+  input logic [C-1:0] direct_drained_i,
+`endif
+`endif
   output logic [C-1:0] open_o,
   output logic [C-1:0][9:0] active_chains_o,
   output logic [C-1:0][5:0] parent_chain_o,
@@ -77,7 +97,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   output logic [C-1:0] outstanding_o,chain_active_o,mfe_inflight_o,output logic any_protocol_error_o);
   `include "cu_exec_carriers.svh"
   localparam int EVENTS=32,ROWS=C*EVENTS;
-`ifdef CN_CU_MULTI
+`ifdef CN_CU_DUAL_BANK
   localparam int CHAINS=4; // {AM bank, logical slot}
 `else
   localparam int CHAINS=2; // one chain per logical slot
@@ -131,8 +151,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
       chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
       (!chain_i[1][0] || phase_waited[ctx_i]) &&
-      (!chain_i[1][0] ? chain_i[19]==64'd0 : chain_i[19]<=64'd1) &&
-      (INSTANCES>1 || a[11]==64'd0);
+      (!chain_i[1][0] ? chain_i[19]==64'd0 : chain_i[19]<=64'd1);
 `else
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
       chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
@@ -162,7 +181,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   owner_t [C-1:0] grant_owner;
   wire own_lease=live_lease[ctx_i];
   wire slot=a[10][0];
-`ifdef CN_CU_MULTI
+`ifdef CN_CU_DUAL_BANK
   wire [1:0] chain_index={a[11][0],slot};
 `else
   wire chain_index=slot;
@@ -494,8 +513,19 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 `ifdef CN_CU_MULTI
     assign parent_chain_o[c]=selected_block_o[c];
 `else
+`ifdef CN_CU_V4_EXEC
+    assign parent_chain_o[c]=(started[c][0] && !chain_closing[c][0]) ? chain_numbers[c][0] :
+                             ((started[c][2] && !chain_closing[c][2]) ? chain_numbers[c][2] : chain_numbers[c][0]);
+    assign drained[c]={1'b0,direct_drained_i[c][1],1'b0,direct_drained_i[c][0]};
+    assign n1_live_lease_o[c]=live_lease[c];
+    assign n1_open_o[c]={started[c][2],started[c][0]};
+    assign n1_closing_o[c]={chain_closing[c][2],chain_closing[c][0]};
+    assign n1_ord_o[c]={chain_numbers[c][2],chain_numbers[c][0]};
+    assign n1_txn_o[c]={chain_tags[c][2],chain_tags[c][0]};
+`else
     assign parent_chain_o[c]=chain_numbers[c][0];
     assign drained[c]={1'b0,direct_drained_i[c]};
+`endif
 `endif
 `endif
     assign phase_ack[c]=terminal && comp_key==phase_keys[c];
@@ -506,7 +536,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign fail_stored[c]=active[c] && cancelling[c] && abort_ready[c] && phase_durable &&
                           !(|(started[c] & ~(chain_published[c] | terminal_ack[c])));
     for(genvar s=0;s<CHAINS;s++) begin : g_chain
-`ifdef CN_CU_MULTI
+`ifdef CN_CU_DUAL_BANK
       // The group owns the instance mapping. Keep each bank's observation
       // visible through its terminal, until recycle or whole-group release.
       assign routes[c][s]=started[c][s] ? slot_routes[c][s%2] : '0;
@@ -621,6 +651,45 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign drained='1;
 `endif
   assign any_protocol_error_o=ledger_error;
+`ifdef CN_CU_V4_EXEC
+  assign release_valid_o=|terminal_ack;
+  always_comb begin
+    release_txn_o='0;
+    for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++)
+      if(terminal_ack[c][s]) release_txn_o=chain_tags[c][s];
+  end
+  logic [C-1:0][31:0] last_pub_chain_tag;
+  logic [C-1:0][5:0]  last_pub_chain_num;
+  always_ff @(posedge clk) begin
+    if(!rst_n) begin
+      last_pub_chain_tag<='0;last_pub_chain_num<='0;
+    end else begin
+      for(int c=0;c<C;c++) begin
+        if(phase_release[c]) begin
+          last_pub_chain_tag[c]<='0;last_pub_chain_num[c]<='0;
+        end else begin
+          for(int s=0;s<CHAINS;s++) begin
+            if(terminal_ack[c][s]) begin
+              last_pub_chain_tag[c]<=chain_tags[c][s];
+              last_pub_chain_num[c]<=chain_numbers[c][s];
+            end
+          end
+        end
+      end
+    end
+  end
+  // Existing single-instance probe reads these projections, never the other way around.
+  wire lease_busy=|active;
+  wire lease_ctx=active[1];
+  wire lease_chain=|started[lease_ctx];
+  wire owner_t lease_owner=grant_owner[lease_ctx];
+  wire [31:0] chain_tag=(started[lease_ctx][0] && !chain_closing[lease_ctx][0]) ? chain_tags[lease_ctx][0] :
+                        ((started[lease_ctx][2] && !chain_closing[lease_ctx][2]) ? chain_tags[lease_ctx][2] :
+                         ((last_pub_chain_tag[lease_ctx]!=32'd0) ? last_pub_chain_tag[lease_ctx] : chain_tags[lease_ctx][0]));
+  wire [5:0] chain_number=(started[lease_ctx][0] && !chain_closing[lease_ctx][0]) ? chain_numbers[lease_ctx][0] :
+                          ((started[lease_ctx][2] && !chain_closing[lease_ctx][2]) ? chain_numbers[lease_ctx][2] :
+                           ((last_pub_chain_tag[lease_ctx]!=32'd0) ? last_pub_chain_num[lease_ctx] : chain_numbers[lease_ctx][0]));
+`else
   // Existing single-instance probe reads these projections, never the other way around.
   wire lease_busy=|active;
   wire lease_ctx=active[1];
@@ -628,6 +697,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire owner_t lease_owner=grant_owner[lease_ctx];
   wire [31:0] chain_tag=chain_tags[lease_ctx][0];
   wire [5:0] chain_number=chain_numbers[lease_ctx][0];
+`endif
 `endif
   always_comb begin
     legacy_pass_o=0;ready_o=0;fault_o=0;rsp_o=RSP_OK;
@@ -654,3 +724,6 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     end
   end
 endmodule
+`ifdef CN_CU_DUAL_BANK
+`undef CN_CU_DUAL_BANK
+`endif

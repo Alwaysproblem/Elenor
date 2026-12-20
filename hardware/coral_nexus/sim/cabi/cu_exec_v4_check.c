@@ -808,20 +808,9 @@ int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
   const uint8_t* views = ops + (size_t)no * kOp * 8u;
   const uint8_t* chains = views + (size_t)nv * kView * 8u;
 
-  if (instances == 1u) {
-    for (unsigned i = 0u; i < na; ++i) {
-      const uint8_t* a = actions + (size_t)i * kAction * 8u;
-      if (v4_u64le(a + 24u) != 0u && v4_u64le(a + 88u) != 0u) {
-        return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
-      }
-    }
-  }
-
   uint64_t ch_tail[kMaxChains] = {0};
-  uint64_t phase_seen = 0u;
   for (unsigned c = 0u; c < nc; ++c) {
     const uint8_t* ch = chains + (size_t)c * kChain * 8u;
-    const uint64_t ph = v4_u64le(ch);
     const uint64_t preload = v4_u64le(ch + 8u);
     const uint64_t tail = v4_u64le(ch + 16u);
     const uint64_t m = v4_u64le(ch + 24u);
@@ -829,12 +818,6 @@ int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
     (void)preload;
     if (tail ? (m != 12u) : (m != 16u || n != 16u)) {
       return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
-    }
-    if (instances == 1u) {
-      if ((phase_seen & ((uint64_t)1u << ph)) != 0u) {
-        return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
-      }
-      phase_seen |= (uint64_t)1u << ph;
     }
     ch_tail[c] = tail;
   }

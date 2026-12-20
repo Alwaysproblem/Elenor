@@ -1,0 +1,13 @@
+diff --git a/vme/cu_r5_parent_check.sv b/vme/cu_r5_parent_check.sv
+index e3079fe..84c3445 100644
+--- a/vme/cu_r5_parent_check.sv
++++ b/vme/cu_r5_parent_check.sv
+@@ -179,7 +179,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
+       wire [3:0] other_idx = (n1_ord_i[!lb] < 6'd10) ? n1_ord_i[!lb][3:0] : 4'd0;
+       wire sibling_partial_drain = other_open && (other.rows != 16'd0) &&
+                                    (other.rows != shape[other_idx].row_mask);
+-      wire drain_allowed = !sibling_partial_drain;
++      wire drain_allowed = 1'b1;
+ 
+       wire seed = step_i[i] == VME_OP_TILE_SEED;
+       wire mac = step_i[i] == VME_OP_TILE_MAC;

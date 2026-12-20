@@ -145,6 +145,18 @@ def test_resolve_v4_plan_positive_and_negative_matrix() -> None:
   )
   assert n1_ctx1.pins == (1,) and n1_ctx1.include_rvv is False
 
+  # V4-13: cu_c2_n1 supports dual mode (context_count=2, W1 serializes or overlaps with RVV).
+  n1_dual = cu_plan.resolve_v4_plan(
+    _sample_v4_doc(
+      target="cu_c2_n1",
+      mode="dual",
+      pins=[0, 1],
+      slots_by_context={0: "A", 1: "B"},
+      capture=cu_plan.default_v4_capture(1, include_rvv=False),
+    )
+  )
+  assert n1_dual.pins == (0, 1) and n1_dual.slots_by_context == {0: "A", 1: "B"}
+
   # Boundary: max_edges == 2^32 accepted; 2^32 + 1 rejected.
   cap_max = cu_plan.default_v4_capture(4)
   cap_max["edges"]["max_edges"] = 1 << 32
@@ -161,11 +173,10 @@ def test_resolve_v4_plan_positive_and_negative_matrix() -> None:
   with pytest.raises(CosimInputError):
     cu_plan.resolve_v4_plan(_sample_v4_doc(capture=cap_probe_over))
 
-  # Negatives: forbidden targets, dual on N=1, bool/duplicate slot keys, oracle smuggling, path traversal.
+  # Negatives: forbidden targets, bool/duplicate slot keys, oracle smuggling, path traversal.
   bad_cases: list[dict[str, Any]] = [
     _sample_v4_doc(target="cu_c2_n3_rvv"),
     _sample_v4_doc(target="cs1_c2"),
-    _sample_v4_doc(target="cu_c2_n1", mode="dual", pins=[0, 1], slots_by_context={0: "A", 1: "B"}),
     _sample_v4_doc(mode="ctx0", pins=[1], slots_by_context={1: "A"}),
     _sample_v4_doc(slots_by_context={0: "A"}),
     _sample_v4_doc(slots_by_context={False: "A", 1: "B"}),

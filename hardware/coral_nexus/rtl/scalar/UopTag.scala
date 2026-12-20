@@ -393,6 +393,15 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   val cuR5Supply    = Option.when(p.cuLaneObs)(Input(UInt(1778.W)))
   val cuR5Reply     = Option.when(p.cuLaneObs)(Output(UInt(9.W)))
   val cuV4FirstGroup = Option.when(p.cuLaneObs)(Input(UInt(20.W)))
+  val cuV4N1Exec       = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(Bool()))
+  val cuV4N1Valid      = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(4.W)))
+  val cuV4N1Bank       = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(4.W)))
+  val cuV4N1Txn        = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(128.W)))
+  val cuV4N1RelValid   = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(Bool()))
+  val cuV4N1RelTxn     = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(32.W)))
+  val cuV4N1HoldSeq    = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(p.ownerOpSeqBits.W)))
+  val cuV4N1HoldCycles = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(32.W)))
+  val cuV4N1Fault      = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Output(Bool()))
 
   def connectCu(child: CuMultiPorts): Unit = {
     if (p.cuLaneObs) {
@@ -401,6 +410,17 @@ class CuMultiPorts(p: Parameters) extends Bundle {
       child.cuR5Supply.get := cuR5Supply.get
       cuR5Reply.get := child.cuR5Reply.get
       child.cuV4FirstGroup.get := cuV4FirstGroup.get
+      if (p.cuMulti.isEmpty) {
+        child.cuV4N1Exec.get := cuV4N1Exec.get
+        child.cuV4N1Valid.get := cuV4N1Valid.get
+        child.cuV4N1Bank.get := cuV4N1Bank.get
+        child.cuV4N1Txn.get := cuV4N1Txn.get
+        child.cuV4N1RelValid.get := cuV4N1RelValid.get
+        child.cuV4N1RelTxn.get := cuV4N1RelTxn.get
+        child.cuV4N1HoldSeq.get := cuV4N1HoldSeq.get
+        child.cuV4N1HoldCycles.get := cuV4N1HoldCycles.get
+        cuV4N1Fault.get := child.cuV4N1Fault.get
+      }
     }
     connectCuMulti(child)
   }

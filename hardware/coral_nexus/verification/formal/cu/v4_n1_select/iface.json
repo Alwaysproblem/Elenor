@@ -1,0 +1,28 @@
+{
+  "module": "cu_v4_n1_select_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "live_lease_i", "width": 1},
+    {"name": "pc_valid_i", "width": 1},
+    {"name": "select_attempt_i", "width": 1},
+    {"name": "open0_i", "width": 1},
+    {"name": "open1_i", "width": 1},
+    {"name": "closing0_i", "width": 1},
+    {"name": "closing1_i", "width": 1},
+    {"name": "ord0_i", "width": 6},
+    {"name": "ord1_i", "width": 6},
+    {"name": "txn0_i", "width": 32},
+    {"name": "txn1_i", "width": 32},
+    {"name": "hit0_i", "width": 1},
+    {"name": "hit1_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "match_valid_o", "width": 1},
+    {"name": "bank_o", "width": 1},
+    {"name": "chain_o", "width": 6},
+    {"name": "txn_o", "width": 32},
+    {"name": "ambiguous_o", "width": 1},
+    {"name": "unmatched_o", "width": 1},
+    {"name": "select_fault_o", "width": 1}
+  ]
+}

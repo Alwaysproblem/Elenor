@@ -1159,6 +1159,9 @@ wire [9:0]               cncu_v4_stall_bits [V4_PROBE_INST][`NUM_BLK] /*verilato
 wire                     cncu_v4_any_stall [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
 wire [63:0]              cncu_v4_pe_raw_mask [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
 wire [31:0]              cncu_v4_pe_eff_lanes [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+logic                    cncu_v4_pe_group [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+logic [31:0]             cncu_v4_pe_ggen [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
+logic [5:0]              cncu_v4_pe_block [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
 
 `ifndef CN_CU_MULTI
 // N=1 operand store, VME returns, and real MT drain (zvtCtrl.isMv2Rvv) taps.
@@ -1181,7 +1184,8 @@ wire        cncu_v4_n1_fill_group /*verilator public_flat*/ = `CU_BACKEND.u_oper
 wire [5:0]  cncu_v4_n1_fill_block /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_block_i;
 wire [4:0]  cncu_v4_n1_fill_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_row_i;
 wire        cncu_v4_n1_mac_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.mac_group_i;
-wire        cncu_v4_n1_consume /*verilator public_flat*/ = `CU_BACKEND.n1_consume;
+wire        cncu_v4_n1_consume /*verilator public_flat*/ =
+    `CU_BACKEND.n1_rt_admit && `CU_BACKEND.n1_mac_active;
 wire [63:0] cncu_v4_n1_consume_tag /*verilator public_flat*/ = `CU_BACKEND.uop_zvt[0].rob_tag;
 wire        cncu_v4_n1_preload /*verilator public_flat*/ = `CU_BACKEND.n1_operand_preload;
 wire [31:0] cncu_v4_n1_mac_a [`TE] /*verilator public_flat*/;
@@ -1196,18 +1200,66 @@ end
 wire        cncu_v4_n1_vmert /*verilator public_flat*/ =
     `CU_BACKEND.vme.vmeRtVld && `CU_BACKEND.vme.vmeRtRdy;
 wire [63:0] cncu_v4_n1_vmert_tag /*verilator public_flat*/ = `CU_BACKEND.vme.vmeRt.rob_tag;
-wire        cncu_v4_n1_drain_fire /*verilator public_flat*/ =
-    `CU_BACKEND.vme.zvtCtrl.isMv2Rvv &&
-    `CU_BACKEND.vme.res_vme2rvv_vld && `CU_BACKEND.vme.res_vme2rvv_rdy;
-wire [31:0] cncu_v4_n1_drain_row /*verilator public_flat*/ =
-    32'(`CU_BACKEND.vme.zvtCtrl.uop[0].tss.index);
-wire [7:0]  cncu_v4_n1_drain_subvec /*verilator public_flat*/ =
-    8'(`CU_BACKEND.vme.zvtCtrl.uop[0].uop_index);
-wire [63:0] cncu_v4_n1_drain_tag /*verilator public_flat*/ =
-    `CU_BACKEND.vme.zvtCtrl.uop[0].rob_tag;
-wire [31:0] cncu_v4_n1_drain_data [4] /*verilator public_flat*/;
-for (genvar v4dw = 0; v4dw < 4; v4dw++) begin : g_v4_n1_drain_w
-  assign cncu_v4_n1_drain_data[v4dw] = `CU_BACKEND.vme.res_vme2rvv.w_data[32*v4dw +: 32];
+// V4-13: UCE vme_drain return from u_n1_drain pop (matches MULTI writeback).
+wire        cncu_v4_n1_drain_fire /*verilator public_flat*/ = `CU_BACKEND.n1_drain_pop;
+wire [63:0] cncu_v4_n1_drain_tag /*verilator public_flat*/ = `CU_BACKEND.n1_drain_head.tag;
+// V4-13: Real 32-bit cu_am_readout beat on single-VME dual-AM.
+wire        cncu_v4_n1_d_fire /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_fire;
+wire        cncu_v4_n1_d_bank /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_bank;
+wire [31:0] cncu_v4_n1_d_row /*verilator public_flat*/ = 32'(`CU_BACKEND.vme.cu_d_row);
+wire [31:0] cncu_v4_n1_d_data /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_data;
+logic [5:0]  cncu_v4_n1_d_chain /*verilator public_flat*/;
+logic        cncu_v4_n1_d_ctx /*verilator public_flat*/;
+logic [15:0] cncu_v4_n1_d_gen /*verilator public_flat*/;
+logic        cncu_v4_n1_d_hit /*verilator public_flat*/;
+always_comb begin : v4_n1_d_lookup
+  automatic logic [31:0] dtxn;
+  dtxn = `CU_BACKEND.vme.cu_d_txn;
+  cncu_v4_n1_d_hit   = 1'b0;
+  cncu_v4_n1_d_chain = 6'd0;
+  cncu_v4_n1_d_ctx   = 1'b0;
+  cncu_v4_n1_d_gen   = 16'd0;
+  for (int c = 0; c < CONTEXT_COUNT; c++) begin
+    for (int s = 0; s < 4; s++) begin
+      if (!cncu_v4_n1_d_hit && u_cu_issue.active[c] && u_cu_issue.started[c][s] &&
+          u_cu_issue.chain_tags[c][s] == dtxn) begin
+        cncu_v4_n1_d_hit   = 1'b1;
+        cncu_v4_n1_d_chain = u_cu_issue.chain_numbers[c][s];
+        cncu_v4_n1_d_ctx   = 1'(c);
+        cncu_v4_n1_d_gen   = u_cu_issue.grant_owner[c].ctx.ctx_generation[15:0];
+      end
+    end
+  end
+end
+// V4-13: Per-PE-block bank and logical chain resolved strictly from n1_parent_q + active started slots.
+logic        cncu_v4_n1_pe_bank [`NUM_BLK] /*verilator public_flat*/;
+logic [5:0]  cncu_v4_n1_pe_chain [`NUM_BLK] /*verilator public_flat*/;
+for (genvar v4pb = 0; v4pb < `NUM_BLK; v4pb++) begin : g_v4_n1_pe_meta
+  wire [63:0] ptag = `CU_BACKEND.vme.zvtPeArray.peBlkID[v4pb].peBlock.blkCmd.vaInfo.rob_tag;
+  wire [4:0]  pslot = ptag[4:0];
+  wire        pctx = ptag[0];
+  wire        pvalid = `CU_BACKEND.n1_parent_q[pslot].valid &&
+                       (`CU_BACKEND.n1_parent_q[pslot].tag == ptag);
+  wire        pbank = pvalid ? `CU_BACKEND.n1_parent_q[pslot].bank : 1'b0;
+  wire [31:0] ptxn  = pvalid ? `CU_BACKEND.n1_parent_q[pslot].txn  : 32'd0;
+  always_comb begin
+    automatic logic found;
+    found = 1'b0;
+    cncu_v4_n1_pe_bank[v4pb]  = pbank;
+    cncu_v4_n1_pe_chain[v4pb] = 6'd0;
+    if (pvalid) begin
+      for (int s = 0; s < 4; s++) begin
+        if (!found && u_cu_issue.active[pctx] && u_cu_issue.started[pctx][s] &&
+            u_cu_issue.chain_tags[pctx][s] == ptxn) begin
+          found = 1'b1;
+          cncu_v4_n1_pe_chain[v4pb] = u_cu_issue.chain_numbers[pctx][s];
+        end
+      end
+      if (!found && u_cu_issue.active[pctx] && u_cu_issue.started[pctx][{pbank, 1'b0}]) begin
+        cncu_v4_n1_pe_chain[v4pb] = u_cu_issue.chain_numbers[pctx][{pbank, 1'b0}];
+      end
+    end
+  end
 end
 `endif
 
@@ -1253,17 +1305,21 @@ for (genvar v4p = 0; v4p < V4_PROBE_INST; v4p++) begin : g_v4_probe_inst
         ((u_cu_issue.u_ledger.sr / 32) == int'(owner_c)) &&
         (!u_cu_issue.u_ledger.credit_available || !u_cu_issue.alloc_can_i)));
 `else
-  wire st_no_parent = mapped && vme_e1_parked[owner_c];
+  wire st_no_parent = mapped &&
+      (vme_e1_parked[owner_c] ||
+       (!`CU_BACKEND.fifo_almost_empty_rs2zvt[0] && !`CU_BACKEND.n1_head_match));
   wire st_missing_row = mapped && `CU_BACKEND.n1_operand_wait;
   wire st_am_seed = mapped &&
-      (`V4_VME.uopVld[0] && !`V4_VME.uopRdy[0] && `V4_VME.peBusy);
+      (`V4_VME.cu_d_hazard || (`V4_VME.uopVld[0] && !`V4_VME.uopRdy[0] && `V4_VME.peBusy));
   wire st_return = mapped &&
       ((`V4_VME.res_vme2rvv_vld && !`V4_VME.res_vme2rvv_rdy) ||
+       (`V4_VME.u_cu_readout.rd_valid_o && !`V4_VME.u_cu_readout.rd_ready_i) ||
        (`V4_VME.vmeRtVld && !`V4_VME.vmeRtRdy));
   wire st_credit = mapped &&
-      (u_cu_issue.u_ledger.reserve_request &&
-       ((u_cu_issue.u_ledger.sr / 32) == int'(owner_c)) &&
-       (!u_cu_issue.u_ledger.credit_available || !u_cu_issue.alloc_can_i));
+      (!`CU_BACKEND.n1_rt_credit ||
+       (u_cu_issue.u_ledger.reserve_request &&
+        ((u_cu_issue.u_ledger.sr / 32) == int'(owner_c)) &&
+        (!u_cu_issue.u_ledger.credit_available || !u_cu_issue.alloc_can_i)));
 `endif
   wire st_issue = mapped && (cnpr_core_issue_ctx == owner_c) &&
       |(cnpr_disp_valid & ~cnpr_disp_ready);
@@ -1296,6 +1352,18 @@ for (genvar v4p = 0; v4p < V4_PROBE_INST; v4p++) begin : g_v4_probe_inst
           `V4_OP.sb_live[v4j] && (`V4_OP.sb_q[v4j].tag == btag) && `V4_OP.sb_q[v4j].preload;
     end
     wire pe_pre = |sb_preload_hit;
+    always_comb begin
+      cncu_v4_pe_group[v4p][v4b] = 1'b0;
+      cncu_v4_pe_ggen[v4p][v4b]  = 32'd0;
+      cncu_v4_pe_block[v4p][v4b] = 6'd0;
+      for (int v4j = 0; v4j < cu_r5_slice_pkg::MAC_RECEIPTS; v4j++) begin
+        if (sb_preload_hit[v4j]) begin
+          cncu_v4_pe_group[v4p][v4b] = `V4_OP.sb_q[v4j].group_id;
+          cncu_v4_pe_ggen[v4p][v4b]  = `V4_OP.sb_q[v4j].group_gen;
+          cncu_v4_pe_block[v4p][v4b] = `V4_OP.sb_q[v4j].fragment.block_id;
+        end
+      end
+    end
 
     cu_v4_probe_pack u_v4_probe_pack (
       .pe_valid_i(pe_vld),

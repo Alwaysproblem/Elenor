@@ -43,6 +43,27 @@
   cu_v4_slice_pkg::v4_chain_bind_t  cu_v4_chain_binds[2][10];
   logic [CONTEXT_COUNT-1:0] cu_v4_wait_rel_valid, cu_v4_wait_rel_ok, cu_v4_phase_rel;
   event_key_t [CONTEXT_COUNT-1:0] cu_v4_wait_rel_key;
+`ifndef CN_CU_MULTI
+  localparam logic [11:0] CU_CSR_SELECT_N1_FORBIDDEN = 12'h7da;
+  logic [CONTEXT_COUNT-1:0] cu_n1_live_lease;
+  logic [CONTEXT_COUNT-1:0][1:0] cu_n1_open, cu_n1_closing, cu_n1_drained_banks;
+  logic [CONTEXT_COUNT-1:0][1:0][5:0] cu_n1_ord;
+  logic [CONTEXT_COUNT-1:0][1:0][31:0] cu_n1_txn;
+  logic [CONTEXT_COUNT-1:0][3:0] cu_n1_e2_valid, cu_n1_e2_bank, cu_n1_settle_bank;
+  logic [CONTEXT_COUNT-1:0][3:0][5:0] cu_n1_e2_chain, cu_n1_settle_chain;
+  logic [CONTEXT_COUNT-1:0][3:0][31:0] cu_n1_e2_txn, cu_n1_settle_txn;
+  wire [CONTEXT_COUNT-1:0] cu_n1_select_attempt;
+  for (genvar c_sel = 0; c_sel < CONTEXT_COUNT; c_sel++) begin : g_n1_sel_attempt
+    assign cu_n1_select_attempt[c_sel] = cu_exec_session_i && new_valid &&
+        new_ctx == 1'(c_sel) && new_inst[31:20] == CU_CSR_SELECT_N1_FORBIDDEN;
+  end
+  for (genvar e2_l = 0; e2_l < 4; e2_l++) begin : g_n1_e2_mux
+    wire e2_c = vme_e2_ctx[e2_l];
+    assign cu_v4_n1_valid[e2_l] = cu_n1_e2_valid[e2_c][e2_l];
+    assign cu_v4_n1_bank[e2_l]  = cu_n1_e2_bank[e2_c][e2_l];
+    assign cu_v4_n1_txn[32*e2_l +: 32] = cu_n1_e2_txn[e2_c][e2_l];
+  end
+`endif
 `else
   logic [18:0][63:0] cu_chain;
 `endif
@@ -141,6 +162,13 @@
     end
 `else
     assign cu_owner_idle[c]=!zvt_busy;
+`ifdef CN_CU_V4_EXEC
+    wire [32:0] next_late={1'b0,cu_late_count[c]}+33'(cu_late_delta[c]);
+    always_ff @(posedge clk) begin
+      if (!rst_n) cu_late_count[c]<='0;
+      else cu_late_count[c]<=next_late[32] ? '1 : next_late[31:0];
+    end
+`endif
 `ifndef CN_CU_R5_EXEC
     assign cu_operands_closed[c]=1'b1;
 `endif
@@ -242,13 +270,31 @@
 `else
     wire [4:0] selected_row='0;
 `endif
-    cu_r5_parent_check #(.MULTI(CU_INSTANCES>1)) u_parent_check(
+    cu_r5_parent_check #(.MULTI(CU_INSTANCES>1)
+`ifdef CN_CU_V4_EXEC
+      ,.V4_N1(CU_INSTANCES==1)
+`endif
+    ) u_parent_check(
       .clk,.rst_n,.live_i(cu_live[c]),.entry_i(core_entry_start_valid[c]),
       .generation_i(core_per_ctx_gen[16*c+:16]),.text_base_i(lc_ctx_program_text_base[c*64+:64]),
       .count_i(cu_op_counts[phys]),.operations_i(ops),.active_i(cu_r5_active[c]),
       .open_i(cu_r5_open[c]),.open_chain_i(cu_chain_ordinal),.parent_i(cu_r5_parent[c]),
 `ifdef CN_CU_V4_EXEC
       .shape_i(cu_chain[18:0]),.selected_i(selected_row),
+`ifdef CN_CU_MULTI
+      .n1_live_lease_i(1'b0),.n1_select_attempt_i(1'b0),
+      .n1_open_i(2'b00),.n1_closing_i(2'b00),.n1_ord_i('0),.n1_txn_i('0),
+      .n1_e2_valid_o(),.n1_e2_bank_o(),.n1_e2_chain_o(),.n1_e2_txn_o(),
+      .n1_settle_bank_o(),.n1_settle_chain_o(),.n1_settle_txn_o(),.drained_banks_o(),
+`else
+      .n1_live_lease_i(cu_n1_live_lease[c]),.n1_select_attempt_i(cu_n1_select_attempt[c]),
+      .n1_open_i(cu_n1_open[c]),.n1_closing_i(cu_n1_closing[c]),
+      .n1_ord_i(cu_n1_ord[c]),.n1_txn_i(cu_n1_txn[c]),
+      .n1_e2_valid_o(cu_n1_e2_valid[c]),.n1_e2_bank_o(cu_n1_e2_bank[c]),
+      .n1_e2_chain_o(cu_n1_e2_chain[c]),.n1_e2_txn_o(cu_n1_e2_txn[c]),
+      .n1_settle_bank_o(cu_n1_settle_bank[c]),.n1_settle_chain_o(cu_n1_settle_chain[c]),
+      .n1_settle_txn_o(cu_n1_settle_txn[c]),.drained_banks_o(cu_n1_drained_banks[c]),
+`endif
 `else
       .shape_i(cu_chain),.selected_i(selected_row),
 `endif
@@ -371,17 +417,41 @@
   // store retains this transaction, even if the next selector changes.
   for(genvar lane=0;lane<4;lane++) begin : g_supply
     wire c=vs_ctx[lane];
+`ifdef CN_CU_MULTI
     wire [5:0] id=cu_r5_parent[c];
     wire [3:0] b=id<10 ? id[3:0] : 4'd0;
     wire eligible=cu_stream[c] && id<10 && cu_r5_active[c][b] &&
         vs_valid[lane] && vs_fire[lane] && !vme_mode_reject[lane] &&
         vs_op_class[4*lane+:4]==vme_policy_pkg::VME_OP_TILE_MAC;
     assign cu_supply.mac[lane].route=eligible ? cu_parent_route[c] : '0;
+    assign cu_supply.mac[lane].txn=cu_parent_txn[c];
+`else
+`ifdef CN_CU_V4_EXEC
+    wire [5:0] id=cu_n1_settle_chain[c][lane];
+    wire [3:0] b=id<10 ? id[3:0] : 4'd0;
+    wire bk=cu_n1_settle_bank[c][lane];
+    wire [31:0] txn=cu_n1_settle_txn[c][lane];
+    wire bank_live=cu_n1_live_lease[c] && cu_n1_open[c][bk] && !cu_n1_closing[c][bk] &&
+                   cu_n1_ord[c][bk]==id && cu_n1_txn[c][bk]==txn;
+    wire eligible=cu_stream[c] && bank_live && id<10 && cu_r5_active[c][b] &&
+        vs_valid[lane] && vs_fire[lane] && !vme_mode_reject[lane] &&
+        vs_op_class[4*lane+:4]==vme_policy_pkg::VME_OP_TILE_MAC;
+    assign cu_supply.mac[lane].route=eligible ? 4'b0001 : 4'b0000;
+    assign cu_supply.mac[lane].txn=txn;
+`else
+    wire [5:0] id=cu_r5_parent[c];
+    wire [3:0] b=id<10 ? id[3:0] : 4'd0;
+    wire eligible=cu_stream[c] && id<10 && cu_r5_active[c][b] &&
+        vs_valid[lane] && vs_fire[lane] && !vme_mode_reject[lane] &&
+        vs_op_class[4*lane+:4]==vme_policy_pkg::VME_OP_TILE_MAC;
+    assign cu_supply.mac[lane].route=eligible ? cu_parent_route[c] : '0;
+    assign cu_supply.mac[lane].txn=cu_parent_txn[c];
+`endif
+`endif
     assign cu_supply.mac[lane].preload=cu_sources[c][b].valid;
     assign cu_supply.mac[lane].tag=vs_robtag[lane];
     assign cu_supply.mac[lane].fragment='{phase:cu_phase_id[c],incarnation:cu_incarnation[c][b],
         slice_index:cu_mac_slice[c][lane],block_id:id,slot:cu_sources[c][b].slot,rows:cu_mac_rows[c][lane]};
-    assign cu_supply.mac[lane].txn=cu_parent_txn[c];
     assign cu_supply.mac[lane].row_index=cu_mac_row[c][lane];
     assign cu_supply.mac[lane].tk2=cu_mac_pair[c][lane];
   end
@@ -438,7 +508,19 @@
     .end_drain_i(cu_end_drained),
 `ifdef CN_CU_R5_EXEC
     .chain_valid_i(cu_chain_valid),.chain_i(cu_chain),
-    .phase_ordinal_i(cu_phase_ordinal),.direct_drained_i(cu_r5_drained),
+    .phase_ordinal_i(cu_phase_ordinal),
+`ifdef CN_CU_MULTI
+    .direct_drained_i(cu_r5_drained),
+`else
+`ifdef CN_CU_V4_EXEC
+    .direct_drained_i(cu_n1_drained_banks),
+    .n1_live_lease_o(cu_n1_live_lease),.n1_open_o(cu_n1_open),
+    .n1_closing_o(cu_n1_closing),.n1_ord_o(cu_n1_ord),.n1_txn_o(cu_n1_txn),
+    .release_valid_o(cu_v4_n1_rel_valid),.release_txn_o(cu_v4_n1_rel_txn),
+`else
+    .direct_drained_i(cu_r5_drained),
+`endif
+`endif
     .open_o(cu_r5_open),.active_chains_o(cu_r5_active),.parent_chain_o(cu_r5_parent),
     .granted_phase_o(cu_granted_phase),.parent_route_o(cu_parent_route),.parent_txn_o(cu_parent_txn),
     .incarnation_o(cu_incarnation),

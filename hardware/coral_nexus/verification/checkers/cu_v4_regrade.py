@@ -184,9 +184,9 @@ class _V4SourceLockStreamVerifier:
     self._fill_counts: Counter[str] = Counter()
     self._fill_counts_per_lock: Counter[tuple[tuple[int, int], int]] = Counter()
     self._close_counts: Counter[tuple[tuple[int, int], int]] = Counter()
-    self._n1_pending_groups: dict[tuple[tuple[int, int], int, str], deque[tuple[int, int, int]]] = (
-      defaultdict(deque)
-    )
+    self._n1_pending_groups: dict[
+      tuple[tuple[int, int], int, str], deque[dict[int, tuple[int, int]]]
+    ] = defaultdict(deque)
     self._n1_groups_by_owner_chain: dict[tuple[tuple[int, int], int], list[int]] = defaultdict(list)
     self._l_write_counts: Counter[str] = Counter()
     self._last_reader_closes = 0
@@ -365,7 +365,7 @@ class _V4SourceLockStreamVerifier:
         side_l = pside.lower()
         first_byte = (bmask & -bmask).bit_length() - 1 if bmask else 0
         row_off = (addr + first_byte) - _FRAME_CPU_BASE
-        matched_chain = False
+        cand_by_chain: dict[int, tuple[int, int]] = {}
         for ce in self._slot_meta[slot].get("chains", []):
           if ce["source"] != "preload":
             continue
@@ -384,14 +384,13 @@ class _V4SourceLockStreamVerifier:
             if 0 <= k_idx < ce["k"] and in_row < ce[f"{side_l}_bytes"]:
               sidx = k_idx // ce["slice_k"]
               exp_grp = (ce["first_group"] + sidx) & 1
-              self._n1_pending_groups[(owner, slock, pside)].append((ce["chain"], sidx, exp_grp))
-              matched_chain = True
-              break
-        if not matched_chain:
+              cand_by_chain[int(ce["chain"])] = (sidx, exp_grp)
+        if not cand_by_chain:
           fail(
             f"w4_payload N=1 vec_rsp at edge {edge}: unable to map lock {slock} side {pside} "
             f"row_off={row_off} to any declared preload chain"
           )
+        self._n1_pending_groups[(owner, slock, pside)].append(cand_by_chain)
 
   def observe_stall_row(self, owner: tuple[int, int], row: dict[str, Any]) -> None:
     sdk = str(row["source_delivery_kind"])
@@ -425,13 +424,21 @@ class _V4SourceLockStreamVerifier:
       self._seen_fill_locks[owner].add((prod, slock, mtxn, pside))
       if self._instances == 1 and row.get("operand_group") is not None:
         got_grp = int(row["operand_group"])
+        got_ch_raw = row.get("chain")
         q = self._n1_pending_groups.get((owner, slock, pside))
         if not q:
           fail(
             f"stall_and_am N=1 preload_fill at edge {edge}: unmatched lock {slock} side {pside} "
             f"(no pending w4_payload vec_rsp group expectation)"
           )
-        ch_id, sidx, exp_grp = q.popleft()
+        cand_by_chain = q.popleft()
+        if got_ch_raw is None or int(got_ch_raw) not in cand_by_chain:
+          fail(
+            f"stall_and_am N=1 preload_fill at edge {edge}: chain {got_ch_raw} not in "
+            f"expected candidates {sorted(cand_by_chain)} for lock {slock} side {pside}"
+          )
+        ch_id = int(got_ch_raw)
+        sidx, exp_grp = cand_by_chain[ch_id]
         if got_grp != exp_grp:
           fail(
             f"stall_and_am N=1 preload_fill at edge {edge}: chain {ch_id} slice {sidx} "
@@ -1572,22 +1579,65 @@ def regrade_v4_pair(
       fail(f"w1_budget missing required real Tile/Group events: {sorted(missing_w1)}")
     probe_streams_summary["w1_budget"] = {"records": w1_records, "kinds": dict(w1_kinds)}
 
-    # 8d. stall_and_am (uniform N=1..4 L/M/D, concurrent MAC tracking, & source-lock cross-check)
+    # 8d. stall_and_am (uniform N=1..4 L/M/D, concurrent MAC/MD/LMD tracking, & source-lock cross-check)
     stall_kinds: Counter[str] = Counter()
     stall_records = 0
     per_owner_lmd: dict[str, dict[str, int]] = {}
-    cur_mac_edge: int | None = None
+    observed_banks_by_owner_inst: dict[str, set[int]] = {}
+    same_edge_md_by_instance: dict[str, int] = {str(i): 0 for i in range(instances)}
+    same_edge_lmd_by_instance: dict[str, int] = {str(i): 0 for i in range(instances)}
+    cur_edge: int | None = None
     cur_mac_instances: set[int] = set()
+    cur_edge_l: dict[int, list[tuple[tuple[int, int], int | None, int | None]]] = defaultdict(list)
+    cur_edge_m: dict[int, list[tuple[tuple[int, int], str, int | None, int | None, int | None]]] = (
+      defaultdict(list)
+    )
+    cur_edge_d: dict[int, list[tuple[tuple[int, int], int | None, int | None]]] = defaultdict(list)
     max_same_edge_mac_instances = 0
     four_mac_edges = 0
 
-    def flush_mac_edge() -> None:
+    def flush_stall_edge() -> None:
       nonlocal max_same_edge_mac_instances, four_mac_edges
       cnt = len(cur_mac_instances)
       if cnt > max_same_edge_mac_instances:
         max_same_edge_mac_instances = cnt
       if cnt == 4:
         four_mac_edges += 1
+      for inst_idx in set(cur_edge_m) & set(cur_edge_d):
+        md_hit = False
+        lmd_hit = False
+        ls = cur_edge_l.get(inst_idx, [])
+        for m_own, m_sdk, m_ch, m_bk, m_grp in cur_edge_m[inst_idx]:
+          if m_bk is None:
+            continue
+          for d_own, d_ch, d_bk in cur_edge_d[inst_idx]:
+            if d_own != m_own or d_bk is None or d_bk == m_bk:
+              continue
+            if d_ch is not None and (m_ch is None or d_ch == m_ch):
+              continue
+            md_hit = True
+            if ls and not lmd_hit:
+              for l_own, l_ch, l_grp in ls:
+                if l_own != m_own or l_ch is None or m_ch is None or l_ch == m_ch:
+                  continue
+                if d_ch is not None and l_ch == d_ch:
+                  continue
+                if m_sdk == "preload_mac" and (
+                  l_grp is None or m_grp is None or l_grp == m_grp
+                ):
+                  continue
+                lmd_hit = True
+                break
+        if md_hit:
+          same_edge_md_by_instance[str(inst_idx)] = same_edge_md_by_instance.get(str(inst_idx), 0) + 1
+        if lmd_hit:
+          same_edge_lmd_by_instance[str(inst_idx)] = (
+            same_edge_lmd_by_instance.get(str(inst_idx), 0) + 1
+          )
+      cur_mac_instances.clear()
+      cur_edge_l.clear()
+      cur_edge_m.clear()
+      cur_edge_d.clear()
 
     for row in iter_v4_probe_stream(
       probe_dir / "stall_and_am.jsonl",
@@ -1598,6 +1648,10 @@ def regrade_v4_pair(
       last_edge=last_edge,
     ):
       stall_records += 1
+      edge = int(row["edge"])
+      if cur_edge is not None and edge != cur_edge:
+        flush_stall_edge()
+      cur_edge = edge
       sdk = str(row["source_delivery_kind"])
       stall_kinds[sdk] += 1
       owner_obj = row["owner"]
@@ -1615,10 +1669,17 @@ def regrade_v4_pair(
         inst = int(row["instance"])
         lmd_key = f"ctx{resolved_owner[0]}_gen{resolved_owner[1]}_inst{inst}"
         bucket = per_owner_lmd.setdefault(lmd_key, {"L": 0, "M": 0, "D": 0, "diag_zero_or_cancel": 0})
+        row_ch = int(row["chain"]) if row.get("chain") is not None else None
+        row_bk = int(row["bank"]) if row.get("bank") is not None else None
+        row_grp = int(row["operand_group"]) if row.get("operand_group") is not None else None
         if sdk == "preload_l_write":
           bucket["L"] += 1
+          cur_edge_l[inst].append((resolved_owner, row_ch, row_grp))
         elif sdk == "am_drain":
           bucket["D"] += 1
+          if row_bk is not None:
+            observed_banks_by_owner_inst.setdefault(lmd_key, set()).add(row_bk)
+          cur_edge_d[inst].append((resolved_owner, row_ch, row_bk))
         elif sdk == "diag_zero_or_cancel" or row.get("diag_zero_or_cancel") == 1:
           bucket["diag_zero_or_cancel"] += 1
         elif (
@@ -1627,18 +1688,21 @@ def regrade_v4_pair(
           and int(str(row["active_mask"]), 16) != 0
         ):
           bucket["M"] += 1
-          edge = int(row["edge"])
-          if cur_mac_edge is not None and edge != cur_mac_edge:
-            flush_mac_edge()
-            cur_mac_instances = set()
-          cur_mac_edge = edge
+          if row_bk is not None:
+            observed_banks_by_owner_inst.setdefault(lmd_key, set()).add(row_bk)
           cur_mac_instances.add(inst)
-    if cur_mac_edge is not None:
-      flush_mac_edge()
+          cur_edge_m[inst].append((resolved_owner, sdk, row_ch, row_bk, row_grp))
+    if cur_edge is not None:
+      flush_stall_edge()
     probe_streams_summary["stall_and_am"] = {
       "records": stall_records,
       "kinds": dict(stall_kinds),
       "per_owner_instance_lmd": dict(sorted(per_owner_lmd.items())),
+      "observed_banks_by_owner_instance": {
+        k: sorted(v) for k, v in sorted(observed_banks_by_owner_inst.items())
+      },
+      "same_edge_md_by_instance": same_edge_md_by_instance,
+      "same_edge_lmd_by_instance": same_edge_lmd_by_instance,
       "max_same_edge_mac_instances": max_same_edge_mac_instances,
       "four_mac_edges": four_mac_edges,
     }

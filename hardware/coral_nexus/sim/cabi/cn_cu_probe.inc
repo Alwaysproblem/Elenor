@@ -571,7 +571,11 @@ void cu_shared(std::ostream& out, Root* root) {
         << ",\"strip\":" << TAP(pe_strip)[b] << ",\"mt_index\":" << TAP(pe_mt)[b]
         << ",\"op_seq\":" << TAP(pe_seq)[b] << ",\"ctx_slot\":" << TAP(pe_slot)[b]
         << ",\"ctx_generation\":" << TAP(pe_gen)[b] << ",\"valid_lanes\":" << TAP(lanes)[b]
+#ifdef CN_CU_V4_EXEC
+        << ",\"logical_chain\":" << +TAP(v4_n1_pe_chain)[b] << '}';
+#else
         << ",\"logical_chain\":" << +TAP(chain) << '}';
+#endif
     comma = true;
   }
   out << "],\"transport\":[";

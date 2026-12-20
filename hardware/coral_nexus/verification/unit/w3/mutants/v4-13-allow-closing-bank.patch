@@ -1,0 +1,13 @@
+diff --git a/vme/cu_v4_n1_select_gate.sv b/vme/cu_v4_n1_select_gate.sv
+index 76cdf76..3f19290 100644
+--- a/vme/cu_v4_n1_select_gate.sv
++++ b/vme/cu_v4_n1_select_gate.sv
+@@ -40,7 +40,7 @@ module cu_v4_n1_select_gate (
+   assign select_fault_o = select_attempt_i;
+ 
+   assign elig0 = live_lease_i & pc_valid_i & (~select_attempt_i) &
+-                 open0_i & (~closing0_i) & hit0_i;
++                 open0_i & hit0_i;
+   assign elig1 = live_lease_i & pc_valid_i & (~select_attempt_i) &
+                  open1_i & (~closing1_i) & hit1_i;
+ 

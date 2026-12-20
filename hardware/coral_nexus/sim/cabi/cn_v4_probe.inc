@@ -810,7 +810,7 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const uint32_t fside = V4_TAP(n1_fill_side) ? 1u : 0u;
       st.staged_preload[0] = {true, loc, pre_ok ? static_cast<uint32_t>(slock) : 0u, fside, mtxn};
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, fc, V4_TAP(n1_fill_gen), true); },
-              static_cast<int>(V4_TAP(n1_fill_block)), 0, static_cast<int>(fg),
+              static_cast<int>(V4_TAP(n1_fill_block)), -1, static_cast<int>(fg),
               V4_TAP(inst_ggen)[0][fg], static_cast<int>(V4_TAP(n1_fill_row)),
               0ull, 0u, "preload_fill", -1, 0u, -1, 0u, stall_mask,
               loc ? "local_frame" : "external_move", slock, true, mtxn, fside ? "B" : "A");
@@ -824,7 +824,7 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(V4_TAP(n1_l_txn));
       const uint32_t lside = V4_TAP(n1_l_side) ? 1u : 0u;
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, lc, V4_TAP(n1_l_gen), true); },
-              static_cast<int>(V4_TAP(n1_l_block)), 0, static_cast<int>(lg),
+              static_cast<int>(V4_TAP(n1_l_block)), -1, static_cast<int>(lg),
               V4_TAP(inst_ggen)[0][lg], static_cast<int>(V4_TAP(n1_l_row)),
               0ull, 0u, "preload_l_write", -1, V4_TAP(n1_l_data), -1, 0u, stall_mask,
               loc ? "local_frame" : "external_move", slock, true, mtxn, lside ? "B" : "A");
@@ -843,8 +843,12 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const uint32_t lanes = V4_TAP(pe_eff_lanes)[p][b];
       const uint32_t bsmask = static_cast<uint32_t>(V4_TAP(stall_bits)[p][b]) & 0x3ffu;
 #ifdef CN_CU_MULTI
-      const uint32_t grp = CU_TAP(mac_group)[p] ? 1u : 0u;
-      const int ch = static_cast<int>(CU_TAP(mac_block)[p]);
+      const uint32_t grp = is_pre ? (V4_TAP(pe_group)[p][b] ? 1u : 0u)
+                                  : (CU_TAP(mac_group)[p] ? 1u : 0u);
+      const uint64_t ggen = is_pre ? static_cast<uint64_t>(V4_TAP(pe_ggen)[p][b])
+                                   : V4_TAP(inst_ggen)[p][grp];
+      const int ch = is_pre ? static_cast<int>(V4_TAP(pe_block)[p][b])
+                            : static_cast<int>(CU_TAP(mac_block)[p]);
       const int bk = static_cast<int>(CU_TAP(pop_bank)[p]);
       const uint32_t oc = CU_TAP(mac_ctx)[p];
       const uint64_t og = CU_TAP(mac_gen)[p];
@@ -853,23 +857,28 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const uint64_t tag_gen = (pe_tag >> V4_TAP(tag_gen_lsb)) & 0xffffull;
       (void)oc; (void)og;
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, tag_ctx, tag_gen, true); },
-              ch, bk, static_cast<int>(grp), V4_TAP(inst_ggen)[p][grp],
+              ch, bk, static_cast<int>(grp), ggen,
               static_cast<int>(V4_TAP(inst_cursor)[p][grp]), rmask, lanes,
               kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask);
 #else
-      const uint32_t grp = V4_TAP(n1_mac_group) ? 1u : 0u;
+      const uint32_t grp = is_pre ? (V4_TAP(pe_group)[0][b] ? 1u : 0u)
+                                  : (V4_TAP(n1_mac_group) ? 1u : 0u);
+      const uint64_t ggen = is_pre ? static_cast<uint64_t>(V4_TAP(pe_ggen)[0][b])
+                                   : V4_TAP(inst_ggen)[0][grp];
+      const int ch = is_pre ? static_cast<int>(V4_TAP(pe_block)[0][b])
+                            : static_cast<int>(V4_TAP(n1_pe_chain)[b]);
       const uint64_t pe_tag = CU_TAP(pe_tag)[b];
       const uint32_t tag_ctx = static_cast<uint32_t>(pe_tag & 1ull);
       const uint64_t tag_gen = (pe_tag >> V4_TAP(tag_gen_lsb)) & 0xffffull;
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, tag_ctx, tag_gen, true); },
-              static_cast<int>(CU_TAP(chain)), static_cast<int>(CU_TAP(chain_bank)),
-              static_cast<int>(grp), V4_TAP(inst_ggen)[0][grp],
+              ch, static_cast<int>(V4_TAP(n1_pe_bank)[b]),
+              static_cast<int>(grp), ggen,
               static_cast<int>(V4_TAP(inst_cursor)[0][grp]), rmask, lanes,
               kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask);
 #endif
     }
 
-    // AM drain beat (32-bit readout on MULTI; 4x32-bit real zvtCtrl MT drain on N=1).
+    // AM drain beat (32-bit cu_am_readout beat on BOTH MULTI and V4 N=1 dual-AM).
 #ifdef CN_CU_MULTI
     if (CU_TAP(d_fire) & bit) {
       emit_st([&](std::ostream& o) {
@@ -881,17 +890,20 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
               -1, 0u, stall_mask);
     }
 #else
-    if (V4_TAP(n1_drain_fire)) {
-      const uint64_t dtag = V4_TAP(n1_drain_tag);
-      const uint32_t dctx = static_cast<uint32_t>(dtag & 1ull);
-      const uint64_t dgen = (dtag >> V4_TAP(tag_gen_lsb)) & 0xffffull;
-      for (unsigned dw = 0; dw < 4u; ++dw) {
-        emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, dctx, dgen, true); },
-                static_cast<int>(CU_TAP(chain)), static_cast<int>(CU_TAP(chain_bank)),
-                -1, 0ull, -1, 0ull, 0u, "am_drain",
-                static_cast<int>(V4_TAP(n1_drain_row)), V4_TAP(n1_drain_data)[dw],
-                -1, 0u, stall_mask);
-      }
+    if (V4_TAP(n1_d_fire)) {
+      const bool dhit = V4_TAP(n1_d_hit) != 0;
+      const uint32_t dctx = dhit ? (V4_TAP(n1_d_ctx) ? 1u : 0u) : owner_c;
+      const uint64_t dgen = V4_TAP(n1_d_gen);
+      emit_st([&](std::ostream& o) {
+                if (dhit) v4_owner_for_ctx(o, root, dctx, dgen, true);
+                else if (mapped) v4_owner_for_ctx(o, root, owner_c, 0u, false);
+                else o << "null";
+              },
+              dhit ? static_cast<int>(V4_TAP(n1_d_chain)) : -1,
+              static_cast<int>(V4_TAP(n1_d_bank)),
+              -1, 0ull, -1, 0ull, 0u, "am_drain",
+              static_cast<int>(V4_TAP(n1_d_row)), V4_TAP(n1_d_data),
+              -1, 0u, stall_mask);
     }
 #endif
 

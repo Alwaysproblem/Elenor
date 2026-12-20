@@ -481,6 +481,10 @@ entries:
     dst: nexus/vme/cu_v4_operand_group_gate.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/vme/cu_v4_n1_select_gate.sv
+    dst: nexus/vme/cu_v4_n1_select_gate.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/memory/cu_v4_source_lock_gate.sv
     dst: nexus/memory/cu_v4_source_lock_gate.sv
     mode: add

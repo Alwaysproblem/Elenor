@@ -393,26 +393,40 @@ module tb_cu_v4_tables;
        sl_counts[0] == 6'd1 && chain_binds[0][0].first_group,
        "V4-12 preload/source_lock with first_group=1 must be wired, active, and export first_group=1");
 
-    // 8. N=1 bank1 -> table_struct_ok=1, table_unwired=1, supported=0, active_o=0.
+    // 8. V4-13 WIRED: N=1 bank1 -> table_struct_ok=1, table_unwired=0, supported=1, active_o=2'b10.
     restart();
     count = 11'd112;
     for (int i = 0; i < 112; i++)
       send_word(i, one_chain_v4(i, 0, 0, 0, 1, 0, 16, 16, 32, 64'hffff, 64'hffff,
                                 16417, 210, 16450, 457, 16417, 210, 64'd2));
     #1;
-    ck(!fault && table_complete[0] && table_struct_ok[0] && table_unwired[0] &&
-       !supported[0] && active == 2'b00,
-       "N=1 bank1 must be classified unwired and block active_o");
+    ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
+       supported[0] && active == 2'b10,
+       "V4-13: N=1 bank1 must be wired, supported, and activate CAM 1");
 
-    // 9. N=1 same-phase multi-chain on bank0 -> table_struct_ok=1, table_unwired=1, supported=0, active_o=0;
-    //    whereas N=4 (dut_m) accepts 2 chains in the same phase on slots 0/1!
+    // 9. V4-13 WIRED: N=1 same-phase multi-chain with disjoint PC windows -> supported & active;
+    //    N=1 same-phase overlapping same-step PC windows -> !table_struct_ok & !supported!
     restart();
     count = 11'd174;
-    for (int i = 0; i < 174; i++) send_word(i, two_chain_same_phase_v4(i, 1, 0, 0));
+    for (int i = 0; i < 174; i++) send_word(i, two_chain_same_phase_v4(i, 1, 0, 1));
     #1;
-    ck(!fault && table_complete[0] && table_struct_ok[0] && table_unwired[0] &&
-       !supported[0] && active == 2'b00,
-       "N=1 same-phase multi-chain must be classified unwired and block active_o");
+    ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
+       supported[0] && active == 2'b10,
+       "V4-13: N=1 same-phase dual-bank multi-chain with disjoint PC windows must be supported");
+
+    restart();
+    count = 11'd174;
+    for (int i = 0; i < 174; i++) begin
+      automatic logic [63:0] wv;
+      wv = two_chain_same_phase_v4(i, 1, 0, 1);
+      // Force chain 1's MAC PC window (row 4: i=72+4*8+4..5 = 108..109) to overlap chain 0's MAC [8,12).
+      if (i == 108) wv = 64'd8;
+      if (i == 109) wv = 64'd12;
+      send_word(i, wv);
+    end
+    #1;
+    ck(!fault && table_complete[0] && !table_struct_ok[0] && !supported[0] && active == 2'b00,
+       "V4-13: N=1 overlapping same-phase same-step PC windows must fail table_struct_ok");
 
     m_restart();
     m_count = 11'd174;

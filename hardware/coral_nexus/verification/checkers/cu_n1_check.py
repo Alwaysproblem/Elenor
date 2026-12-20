@@ -147,9 +147,23 @@ def _check_authority(admission: dict, submit: dict) -> None:
   fail("descriptor binding is not a W1 allocation")
 
 
-def check_n1(rows: list[dict], admissions: list[dict], *, work: dict[int, int], outcome: str) -> dict:
+def check_n1(
+  rows: list[dict],
+  admissions: list[dict],
+  *,
+  work: dict[int, int],
+  outcome: str,
+  allow_dual_bank: bool = False,
+) -> dict:
   """Validate one cold window. `work` is the independent BF16 operand-pair count per Context."""
-  return _check_services(rows, admissions, work=work, outcome=outcome, multi=False)
+  return _check_services(
+    rows,
+    admissions,
+    work=work,
+    outcome=outcome,
+    multi=False,
+    allow_dual_bank=allow_dual_bank,
+  )
 
 
 def _check_services(
@@ -160,6 +174,7 @@ def _check_services(
   outcome: str,
   multi: bool,
   cancel_edges: dict[int, int] | None = None,
+  allow_dual_bank: bool = False,
 ) -> dict:
   """Check the once-per-Tile W1/MFE/vector/W6 buses, sampled on instance zero.
 
@@ -207,6 +222,8 @@ def _check_services(
   beat_bytes = int(bounds_env(load_constraints())["l1_bank_bytes_per_cycle"])
   live_chain: tuple | None = None
   stored_chain: int | None = None
+  open_chains: set[int] = set()
+  stored_chains: set[int] = set()
   phase: dict[tuple, int] = {}
   previous_grant: dict[tuple, int] = {}
 
@@ -247,7 +264,10 @@ def _check_services(
     if not multi and (lease != live_chain or generation != (phase[lease] if lease is not None else None)):
       fail("wrong chain owner or phase generation")
     for item in () if multi else events(row, "compute"):
-      if stored_chain is not None:
+      if allow_dual_bank:
+        if not open_chains:
+          fail("PE work after durable chain result")
+      elif stored_chain is not None:
         fail("PE work after durable chain result")
       if item.get("stage") != "bf16_pe_accept" or lease is None:
         _missing("compute has no live PE source")
@@ -314,11 +334,19 @@ def _check_services(
             fail("stale phase grant")
           phase[o] = previous_grant[o] = grant
         else:
-          if o not in phase or live_chain is not None:
-            fail("chain opened without the exclusive phase")
-          if uint(event, "grant_generation") != phase[o] or uint(event, "instance_mask") != 1:
-            fail("chain not bound to the live N1 phase mapping")
-          live_chain = o
+          if allow_dual_bank:
+            if o not in phase or (live_chain is not None and live_chain != o) or len(open_chains) >= 2:
+              fail("chain opened without the exclusive phase or exceeds dual-bank capacity")
+            if uint(event, "grant_generation") != phase[o] or uint(event, "instance_mask") != 1:
+              fail("chain not bound to the live N1 phase mapping")
+            live_chain = o
+            open_chains.add(tag)
+          else:
+            if o not in phase or live_chain is not None:
+              fail("chain opened without the exclusive phase")
+            if uint(event, "grant_generation") != phase[o] or uint(event, "instance_mask") != 1:
+              fail("chain not bound to the live N1 phase mapping")
+            live_chain = o
         continue
       move = moves.get(tag)
       if move is None or move.terminal is not None or move.accepted >= edge:
@@ -399,16 +427,30 @@ def _check_services(
       elif not multi and op["stage"] == "chain_open":
         if live_chain != o:
           fail("wrong lease released")
-        stored_chain = tag
+        if allow_dual_bank:
+          if tag not in open_chains:
+            fail("unknown or duplicate dual-bank chain terminal")
+          open_chains.remove(tag)
+          stored_chains.add(tag)
+        else:
+          stored_chain = tag
       if token_row.get("terminal_state") != expected:
         fail("W6 outcome differs from descriptor settlement")
       op.update(published=edge, terminal_state=expected)
     if release_tag is not None:
-      if stored_chain != release_tag or live_chain is None:
-        fail("phase released before matching W6 storage")
-      ops[release_tag]["released"] = edge
-      del phase[live_chain]
-      stored_chain = live_chain = None
+      if allow_dual_bank:
+        if open_chains or release_tag not in stored_chains or live_chain is None:
+          fail("phase released before matching W6 storage")
+        ops[release_tag]["released"] = edge
+        del phase[live_chain]
+        stored_chains.clear()
+        live_chain = None
+      else:
+        if stored_chain != release_tag or live_chain is None:
+          fail("phase released before matching W6 storage")
+        ops[release_tag]["released"] = edge
+        del phase[live_chain]
+        stored_chain = live_chain = None
     for name, target in (("phase_signal", phases), ("helper", helpers)):
       item = row[name]
       if item is not None:

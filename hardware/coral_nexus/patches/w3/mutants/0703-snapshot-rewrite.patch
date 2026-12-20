@@ -1,9 +1,9 @@
 --- a/hdl/verilog/rvv/design/Zvt/zvt.sv
 +++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
-@@ -838,7 +838,7 @@
+@@ -863,7 +863,7 @@
      .readSubIdx     (readSubIdx),
      .readData       (readData),
- `ifdef CN_CU_MULTI
+ `ifdef CN_CU_DUAL_AM
 -    .cu_bank_i      (cu_d_bank),
 +    .cu_bank_i      (cu_bank_i),
      .cu_row_i       (cu_d_row),

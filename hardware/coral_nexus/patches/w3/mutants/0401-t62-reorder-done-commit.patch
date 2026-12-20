@@ -1,7 +1,7 @@
 diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.sv
 --- a/hdl/verilog/rvv/design/Zvt/zvt.sv
 +++ b/hdl/verilog/rvv/design/Zvt/zvt.sv
-@@ -979,9 +979,9 @@
+@@ -1004,9 +1004,9 @@
    `endif
  `endif // RVVI_ON
  
@@ -12,5 +12,5 @@ diff --git a/hdl/verilog/rvv/design/Zvt/zvt.sv b/hdl/verilog/rvv/design/Zvt/zvt.
 +  assign zvt_compute_done_o    = vmeRtVld;
 +  assign zvt_state_committed_o = !cu_clear && blkRtVld[3];
    assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty
- `ifdef CN_CU_MULTI
+ `ifdef CN_CU_DUAL_AM
                   || cu_execute || (|cu_pending) || cu_read_busy || cu_drop_valid

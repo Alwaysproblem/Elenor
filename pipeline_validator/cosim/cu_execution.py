@@ -314,8 +314,6 @@ def compile_cu_v4(
     or any(s not in ("A", "B") for s in slots_by_context.values())
   ):
     raise CosimInputError("invalid v4 pins or slots_by_context")
-  if target["name"] == "cu_c2_n1" and len(pins) != 1:
-    raise CosimInputError("cu_c2_n1 requires a single pinned Task")
 
   try:
     rel_a = load_program_release(
