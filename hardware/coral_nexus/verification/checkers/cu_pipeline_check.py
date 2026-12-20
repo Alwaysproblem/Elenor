@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
@@ -1284,3 +1285,187 @@ def v4_validate_preload_provenance(
     and move_txn not in observed_inbound_txns
   ):
     fail(f"V4 external_move lock {source_lock_id} move_txn {move_txn:#x} absent from inbound moves")
+
+
+def v4_validate_operand_group(
+  policy: dict,
+  *,
+  chain: int,
+  slice_index: int,
+  operand_group: int,
+) -> int:
+  """Validate V4 rotating operand_group == (first_group + slice_index) mod 2 for a preload chain."""
+  chains = policy.get("chains")
+  if not isinstance(chains, list) or not 0 <= chain < len(chains):
+    fail(f"V4 operand_group check: chain {chain} out of range")
+  spec = chains[chain]
+  if spec.get("source") != "preload":
+    fail(f"V4 operand_group check: chain {chain} is not preload")
+  fg = spec.get("first_group")
+  if type(fg) is not int or fg not in (0, 1):
+    fail(f"V4 operand_group check: chain {chain} invalid first_group {fg!r}")
+  if type(slice_index) is not int or slice_index < 0:
+    fail(f"V4 operand_group check: invalid slice_index {slice_index!r}")
+  if type(operand_group) is not int or operand_group not in (0, 1):
+    fail(f"V4 operand_group check: invalid operand_group {operand_group!r}")
+  expected = (fg + slice_index) & 1
+  if operand_group != expected:
+    fail(
+      f"V4 chain {chain} slice {slice_index}: operand_group {operand_group} != "
+      f"(first_group={fg} + slice_index) mod 2 == {expected}"
+    )
+  return expected
+
+
+def v4_check_cross_chain_group_overlap(
+  policy: dict,
+  edge_rows: Iterable[dict],
+  *,
+  require_triple: bool = False,
+  require_cross_chain_lm: bool = False,
+) -> dict:
+  """Stream-verify V4 independent first_group rotation & same-edge cross-chain L/M/D overlap.
+
+  Checks strictly per-edge (never stitching L∩M at edge t with M∩D at edge t+1):
+  - Every preload L/operand fragment satisfies operand_group == (first_group + slice_index) mod 2.
+  - Tracks per-(instance, operand_group) monotonic group_generation and early C2 preload
+    (L fires for a chain strictly before its chain_open edge, without allocating a 3rd AM bank).
+  - Detects same-edge cross-chain L/M overlap (distinct chains & distinct operand groups) and
+    same-edge triple L(C2) ∩ M(C1) ∩ D(C0) overlap (three distinct chains on the same instance).
+  - Rejects stitched adjacent edges (L∩M at t, M∩D at t+1, zero single-edge L∩M∩D) when
+    require_triple=True (P1-03 / AT-05a counterexample `adjacent_edges_LM_then_MD_stitched`).
+  """
+  chains = policy.get("chains", [])
+  chain_open_edge: dict[tuple[int, int], int] = {}
+  first_l_edge: dict[tuple[int, int], int] = {}
+  max_group_gen: dict[tuple[int, int], int] = {}
+  observed_groups_by_chain: dict[int, set[int]] = {}
+  same_chain_lm_edges: list[int] = []
+  cross_chain_lm_edges: list[int] = []
+  triple_lmd_edges: list[int] = []
+  lm_only_edges: set[int] = set()
+  md_only_edges: set[int] = set()
+  # Map parent MAC tag -> (chain, slice_index, operand_group) observed on operand/compute records.
+  tag_meta: dict[int, tuple[int, int, int]] = {}
+
+  for row in edge_rows:
+    edge = uint(row, "edge")
+    inst = uint(row, "instance", 4)
+    for ent in (*(row.get("entries") or ()), *(row.get("transport") or ())):
+      if ent.get("stage") == "chain_open":
+        ch = uint(ent, "logical_chain")
+        chain_open_edge.setdefault((inst, ch), edge)
+    l_entries: list[tuple[int, int, int]] = []
+    for item in row.get("L", ()) or ():
+      ch = uint(item, "block")
+      grp = uint(item, "operand_group", 1)
+      frag = item.get("fragment")
+      if isinstance(frag, dict):
+        sidx = uint(frag, "slice_index")
+        ggen = uint(frag, "group_generation")
+        v4_validate_operand_group(policy, chain=ch, slice_index=sidx, operand_group=grp)
+        prev_gg = max_group_gen.get((inst, grp), 0)
+        if ggen < prev_gg:
+          fail(f"edge {edge} inst {inst} group {grp}: group_generation regressed {ggen} < {prev_gg}")
+        max_group_gen[(inst, grp)] = ggen
+      else:
+        sidx = 0
+        if 0 <= ch < len(chains) and chains[ch].get("source") == "preload":
+          v4_validate_operand_group(policy, chain=ch, slice_index=sidx, operand_group=grp)
+      first_l_edge.setdefault((inst, ch), edge)
+      observed_groups_by_chain.setdefault(ch, set()).add(grp)
+      l_entries.append((ch, sidx, grp))
+
+    for op in row.get("operand", ()) or ():
+      stage = op.get("stage")
+      if stage not in ("consume", "release"):
+        continue
+      ch = uint(op, "block")
+      grp = uint(op, "operand_group", 1)
+      frag = op.get("fragment")
+      if isinstance(frag, dict) and 0 <= ch < len(chains) and chains[ch].get("source") == "preload":
+        sidx = uint(frag, "slice_index")
+        v4_validate_operand_group(policy, chain=ch, slice_index=sidx, operand_group=grp)
+        tag = op.get("tag")
+        if type(tag) is int:
+          tag_meta[tag] = (ch, sidx, grp)
+
+    m_entries: list[tuple[int, int, int]] = []
+    for comp in row.get("compute", ()) or ():
+      if uint(comp, "valid_lanes") == 0:
+        continue
+      if "block" in comp and "operand_group" in comp:
+        ch = uint(comp, "block")
+        grp = uint(comp, "operand_group", 1)
+        sidx = uint(comp, "slice_index") if "slice_index" in comp else 0
+        if 0 <= ch < len(chains) and chains[ch].get("source") == "preload":
+          v4_validate_operand_group(policy, chain=ch, slice_index=sidx, operand_group=grp)
+        m_entries.append((ch, sidx, grp))
+      else:
+        tag = comp.get("tag")
+        if type(tag) is int and tag in tag_meta:
+          m_entries.append(tag_meta[tag])
+
+    d_chains: set[int] = set()
+    for dr in row.get("D", ()) or ():
+      if "logical_chain" in dr and dr["logical_chain"] is not None:
+        d_chains.add(uint(dr, "logical_chain"))
+      elif "block" in dr and dr["block"] is not None:
+        d_chains.add(uint(dr, "block"))
+
+    has_cross_lm = False
+    has_same_lm = False
+    has_triple = False
+    has_md = False
+    for l_ch, l_sl, l_g in l_entries:
+      for m_ch, m_sl, m_g in m_entries:
+        if l_ch == m_ch and l_sl == m_sl + 1 and l_g != m_g:
+          has_same_lm = True
+        if l_ch != m_ch and l_g != m_g:
+          has_cross_lm = True
+          if any(d_ch != m_ch and d_ch != l_ch for d_ch in d_chains):
+            has_triple = True
+    for m_ch, _m_sl, _m_g in m_entries:
+      if any(d_ch != m_ch for d_ch in d_chains):
+        has_md = True
+
+    if has_same_lm:
+      same_chain_lm_edges.append(edge)
+    if has_cross_lm:
+      cross_chain_lm_edges.append(edge)
+    if has_triple:
+      triple_lmd_edges.append(edge)
+    else:
+      if has_cross_lm:
+        lm_only_edges.add(edge)
+      if has_md:
+        md_only_edges.add(edge)
+
+  early_preload_chains = sorted(
+    ch
+    for (inst, ch), l_edge in first_l_edge.items()
+    if (inst, ch) in chain_open_edge and l_edge < chain_open_edge[(inst, ch)]
+  )
+  stitched_adjacent_pairs = sorted(
+    (e, e + 1) for e in lm_only_edges if (e + 1) in md_only_edges
+  ) + sorted((e - 1, e) for e in lm_only_edges if (e - 1) in md_only_edges)
+
+  if require_cross_chain_lm and not cross_chain_lm_edges:
+    fail("missing same-edge cross-chain L/M overlap with distinct operand groups")
+  if require_triple and not triple_lmd_edges:
+    if stitched_adjacent_pairs:
+      fail(
+        f"adjacent_edges_LM_then_MD_stitched rejected: pairs={stitched_adjacent_pairs[:4]} "
+        "without any true single-edge L(C2) ∩ M(C1) ∩ D(C0)"
+      )
+    fail("missing true single-edge L(C2) ∩ M(C1) ∩ D(C0) triple overlap")
+
+  return {
+    "observed_groups_by_chain": {ch: sorted(gs) for ch, gs in sorted(observed_groups_by_chain.items())},
+    "max_group_generation": {f"inst{i}_g{g}": v for (i, g), v in sorted(max_group_gen.items())},
+    "early_preload_chains": early_preload_chains,
+    "same_chain_lm_edges": same_chain_lm_edges,
+    "cross_chain_lm_edges": cross_chain_lm_edges,
+    "triple_lmd_edges": triple_lmd_edges,
+    "stitched_adjacent_pairs": stitched_adjacent_pairs,
+  }

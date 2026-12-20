@@ -1,0 +1,11 @@
+--- a/vme/cu_v4_operand_group_gate.sv
++++ b/vme/cu_v4_operand_group_gate.sv
+@@ -36,7 +36,7 @@
+   output wire       fill_ready_o,
+   output wire [1:0] release_o
+ );
+-  assign fill_group_o = fill_first_group_i ^ fill_slice_lsb_i;
++  assign fill_group_o = fill_slice_lsb_i;
+   assign mac_group_o  = mac_first_group_i ^ mac_slice_lsb_i;
+   assign rs_group_o   = rs_first_group_i ^ rs_slice_lsb_i;
+ 

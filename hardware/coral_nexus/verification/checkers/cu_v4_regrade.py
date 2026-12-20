@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -76,6 +76,7 @@ def _build_slot_source_lock_meta(policy: dict[str, Any]) -> dict[str, Any]:
   if not all(k in policy for k in ("actions", "events", "views", "chains", "values", "chain_inputs")):
     return {
       "locks": [],
+      "chains": [],
       "frame_bytes": int(policy.get("frame_bytes", 4096)),
       "has_preload": False,
     }
@@ -86,6 +87,7 @@ def _build_slot_source_lock_meta(policy: dict[str, Any]) -> dict[str, Any]:
   chain_inputs = policy.get("chain_inputs", [])
   sides_by_lock: dict[int, set[str]] = defaultdict(set)
   lock_index: dict[tuple[int, int, int, int, int, int], int] = {}
+  chain_lock_id: dict[tuple[int, str], int] = {}
   next_lid = 0
   for c_idx, ch in enumerate(chains):
     if ch["source"] == "vrf":
@@ -104,7 +106,9 @@ def _build_slot_source_lock_meta(policy: dict[str, Any]) -> dict[str, Any]:
       if key not in lock_index:
         lock_index[key] = next_lid
         next_lid += 1
-      sides_by_lock[lock_index[key]].add(side_label)
+      lid = lock_index[key]
+      sides_by_lock[lid].add(side_label)
+      chain_lock_id[(c_idx, side)] = lid
   lock_entries: list[dict[str, Any]] = []
   for lid, lk in enumerate(locks):
     kind = int(lk["producer_kind"])
@@ -125,8 +129,28 @@ def _build_slot_source_lock_meta(policy: dict[str, Any]) -> dict[str, Any]:
     else:
       entry["move_event"] = int(actions[ref]["event"])
     lock_entries.append(entry)
+  chain_entries: list[dict[str, Any]] = []
+  for c_idx, ch in enumerate(chains):
+    ce: dict[str, Any] = {
+      "chain": c_idx,
+      "source": str(ch["source"]),
+      "first_group": int(ch["first_group"]) if ch["source"] == "preload" else 0,
+      "k": int(ch["k"]),
+      "slice_k": int(ch["slice_k"]) if ch["source"] == "preload" else 0,
+    }
+    if ch["source"] == "preload":
+      for side, dim in (("a", int(ch["m"])), ("b", int(ch["n"]))):
+        v_idx = int(ch[f"{side}_view"])
+        ce[f"{side}_base"] = int(views[v_idx]["offset"]) + int(ch[f"{side}_offset"])
+        ce[f"{side}_stride"] = int(ch[f"{side}_stride"])
+        ce[f"{side}_bytes"] = 2 * dim
+        ce[f"{side}_source_lock"] = chain_lock_id[(c_idx, side)]
+        ce[f"load_{side}_begin"] = int(ch[f"load_{side}_begin"])
+        ce[f"load_{side}_end"] = int(ch[f"load_{side}_end"])
+    chain_entries.append(ce)
   return {
     "locks": lock_entries,
+    "chains": chain_entries,
     "frame_bytes": int(policy["frame_bytes"]),
     "has_preload": any(ch["source"] == "preload" for ch in chains),
   }
@@ -143,12 +167,14 @@ class _V4SourceLockStreamVerifier:
     slot_elf: Mapping[str, tuple[bytes, int]],
     inbound_moves: Mapping[tuple[int, int], dict[int, dict[str, int]]],
     wait_releases: Mapping[tuple[int, int], dict[int, int]],
+    instances: int = 1,
   ) -> None:
     self._slot_meta = slot_meta
     self._slot_by_owner = slot_by_owner
     self._slot_elf = slot_elf
     self._inbound_moves = inbound_moves
     self._wait_releases = wait_releases
+    self._instances = instances
     self._frame_gen: dict[tuple[int, int], int] = {}
     self._loc_valid: dict[tuple[int, int], bytearray] = {}
     self._loc_pc: dict[tuple[int, int], dict[int, int]] = {}
@@ -157,7 +183,11 @@ class _V4SourceLockStreamVerifier:
     self._vec_rsp_counts: Counter[str] = Counter()
     self._fill_counts: Counter[str] = Counter()
     self._fill_counts_per_lock: Counter[tuple[tuple[int, int], int]] = Counter()
-    self._closed_locks: dict[tuple[int, int], set[int]] = defaultdict(set)
+    self._close_counts: Counter[tuple[tuple[int, int], int]] = Counter()
+    self._n1_pending_groups: dict[tuple[tuple[int, int], int, str], deque[tuple[int, int, int]]] = (
+      defaultdict(deque)
+    )
+    self._n1_groups_by_owner_chain: dict[tuple[tuple[int, int], int], list[int]] = defaultdict(list)
     self._l_write_counts: Counter[str] = Counter()
     self._last_reader_closes = 0
     self._seen_vec_locks: dict[tuple[int, int], set[tuple[str, int, int, str]]] = defaultdict(set)
@@ -324,8 +354,44 @@ class _V4SourceLockStreamVerifier:
               )
       if int(row["last_reader_close"]) == 1:
         self._last_reader_closes += 1
-        self._closed_locks[owner].add(slock)
+        self._close_counts[(owner, slock)] += 1
       self._seen_vec_locks[owner].add((prod, slock, mtxn, pside))
+      if self._instances == 1:
+        # Derive exact (chain, slice_index, expected_group) from w4_payload row offset & PC.
+        pc_raw = row.get("pc")
+        v_rel_pc: int | None = (
+          _parse_hex_u64(pc_raw, "w4_payload.pc") - text_base if pc_raw is not None else None
+        )
+        side_l = pside.lower()
+        first_byte = (bmask & -bmask).bit_length() - 1 if bmask else 0
+        row_off = (addr + first_byte) - _FRAME_CPU_BASE
+        matched_chain = False
+        for ce in self._slot_meta[slot].get("chains", []):
+          if ce["source"] != "preload":
+            continue
+          if ce.get(f"{side_l}_source_lock") != slock:
+            continue
+          if v_rel_pc is not None and not (
+            ce[f"load_{side_l}_begin"] <= v_rel_pc < ce[f"load_{side_l}_end"]
+          ):
+            continue
+          base = ce[f"{side_l}_base"]
+          stride = ce[f"{side_l}_stride"]
+          offset_in_span = row_off - base
+          if offset_in_span >= 0 and stride > 0:
+            k_idx = offset_in_span // stride
+            in_row = offset_in_span % stride
+            if 0 <= k_idx < ce["k"] and in_row < ce[f"{side_l}_bytes"]:
+              sidx = k_idx // ce["slice_k"]
+              exp_grp = (ce["first_group"] + sidx) & 1
+              self._n1_pending_groups[(owner, slock, pside)].append((ce["chain"], sidx, exp_grp))
+              matched_chain = True
+              break
+        if not matched_chain:
+          fail(
+            f"w4_payload N=1 vec_rsp at edge {edge}: unable to map lock {slock} side {pside} "
+            f"row_off={row_off} to any declared preload chain"
+          )
 
   def observe_stall_row(self, owner: tuple[int, int], row: dict[str, Any]) -> None:
     sdk = str(row["source_delivery_kind"])
@@ -357,6 +423,23 @@ class _V4SourceLockStreamVerifier:
       self._fill_counts[prod] += 1
       self._fill_counts_per_lock[(owner, slock)] += 1
       self._seen_fill_locks[owner].add((prod, slock, mtxn, pside))
+      if self._instances == 1 and row.get("operand_group") is not None:
+        got_grp = int(row["operand_group"])
+        q = self._n1_pending_groups.get((owner, slock, pside))
+        if not q:
+          fail(
+            f"stall_and_am N=1 preload_fill at edge {edge}: unmatched lock {slock} side {pside} "
+            f"(no pending w4_payload vec_rsp group expectation)"
+          )
+        ch_id, sidx, exp_grp = q.popleft()
+        if got_grp != exp_grp:
+          fail(
+            f"stall_and_am N=1 preload_fill at edge {edge}: chain {ch_id} slice {sidx} "
+            f"operand_group {got_grp} != expected {exp_grp}"
+          )
+        obs = self._n1_groups_by_owner_chain[(owner, ch_id)]
+        if not obs or obs[-1] != got_grp:
+          obs.append(got_grp)
     else:
       self._l_write_counts[prod] += 1
 
@@ -369,13 +452,16 @@ class _V4SourceLockStreamVerifier:
     for (owner, slock), cnt in self._fill_counts_per_lock.items():
       slot = self._slot_by_owner[owner]
       exp_reads = int(self._slot_meta[slot]["locks"][slock]["expected_reads"])
-      if cnt > exp_reads:
+      close_cnt = self._close_counts.get((owner, slock), 0)
+      if close_cnt > 0:
+        if cnt != close_cnt * exp_reads:
+          fail(
+            f"owner {owner} lock {slock}: closed {close_cnt}x with preload_fill count {cnt} != "
+            f"{close_cnt} * expected_reads ({exp_reads})"
+          )
+      elif cnt > exp_reads:
         fail(f"owner {owner} lock {slock}: preload_fill count {cnt} exceeds expected_reads {exp_reads}")
-      if slock in self._closed_locks.get(owner, set()) and cnt != exp_reads:
-        fail(
-          f"owner {owner} lock {slock}: closed with preload_fill count {cnt} != expected_reads {exp_reads}"
-        )
-    return {
+    out: dict[str, Any] = {
       "vec_rsp_by_producer": dict(sorted(self._vec_rsp_counts.items())),
       "preload_fill_by_producer": dict(sorted(self._fill_counts.items())),
       "preload_l_write_by_producer": dict(sorted(self._l_write_counts.items())),
@@ -390,6 +476,12 @@ class _V4SourceLockStreamVerifier:
         for (c, g), locks in sorted(self._seen_vec_locks.items())
       },
     }
+    if self._n1_groups_by_owner_chain:
+      out["n1_observed_groups"] = {
+        f"ctx{c}_gen{g}_c{ch}": list(gs)
+        for ((c, g), ch), gs in sorted(self._n1_groups_by_owner_chain.items())
+      }
+    return out
 
 
 def _read_strict_object(path: Path) -> dict[str, Any]:
@@ -724,7 +816,14 @@ def _stream_retire_and_uce_lockstep(
 
 
 def _stream_edges_summary(
-  passive: Path, window: dict[str, Any], *, instances: int, admitted_owner_keys: set[tuple[int, ...]]
+  passive: Path,
+  window: dict[str, Any],
+  *,
+  instances: int,
+  admitted_owner_keys: set[tuple[int, ...]],
+  slot_meta: Mapping[str, dict[str, Any]] | None = None,
+  slot_by_owner: Mapping[tuple[int, int], str] | None = None,
+  owners_lo16: Mapping[tuple[int, int], tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
   """Consume passive/edges.jsonl to EOF in O(1) memory, grouping exactly N rows per DUT edge."""
   first_edge = uint(window, "first_edge", 32)
@@ -741,11 +840,53 @@ def _stream_edges_summary(
   per_instance_d = [0] * instances
   active_owner_edges: Counter[str] = Counter()
 
+  # V4-12 MULTI per-instance rotating operand_group & cross-chain L/M/D tracking (O(1) memory).
+  chain_open_edge: dict[tuple[tuple[int, int], int], int] = {}
+  first_l_edge: dict[tuple[tuple[int, int], int, int], int] = {}
+  max_group_gen: dict[tuple[tuple[int, int], int, int], int] = {}
+  observed_groups: dict[tuple[tuple[int, int], int], set[int]] = defaultdict(set)
+  tag_meta: dict[int, tuple[tuple[int, int], int, int, int]] = {}
+  same_chain_lm_count = 0
+  cross_chain_lm_count = 0
+  triple_lmd_count = 0
+  sample_triple_edges: list[dict[str, int]] = []
+  sample_cross_lm_edges: list[dict[str, int]] = []
+
+  def _resolve_owner_pair(ctx_val: int, raw_gen: int) -> tuple[int, int] | None:
+    if slot_by_owner is None:
+      return None
+    if (ctx_val, raw_gen) in slot_by_owner:
+      return (ctx_val, raw_gen)
+    if owners_lo16 is not None and raw_gen < (1 << 16):
+      return owners_lo16.get((ctx_val, raw_gen))
+    return None
+
+  def _check_v4_group(
+    owner: tuple[int, int], ch: int, sidx: int, grp: int, where: str, edge: int
+  ) -> None:
+    if slot_meta is None or slot_by_owner is None:
+      return
+    slot = slot_by_owner.get(owner)
+    if slot is None:
+      return
+    chains_list = slot_meta[slot].get("chains", [])
+    if not 0 <= ch < len(chains_list):
+      fail(f"edges.jsonl {where} at edge {edge}: chain {ch} out of range for slot {slot}")
+    ce = chains_list[ch]
+    if ce["source"] == "preload":
+      exp_grp = (int(ce["first_group"]) + sidx) & 1
+      if grp != exp_grp:
+        fail(
+          f"edges.jsonl {where} at edge {edge}: owner {owner} chain {ch} slice {sidx} "
+          f"operand_group {grp} != (first_group={ce['first_group']} + slice) mod 2 == {exp_grp}"
+        )
+
   batch: list[dict[str, Any]] = []
   current_edge: int | None = None
 
   def process_batch(edge: int, rows: list[dict[str, Any]]) -> None:
     nonlocal edge_count, compute_events, l_events, d_events
+    nonlocal same_chain_lm_count, cross_chain_lm_count, triple_lmd_count
     if len(rows) != instances:
       raise CaptureError(
         "INCOMPLETE", f"edges.jsonl edge {edge}: expected {instances} rows, got {len(rows)}"
@@ -755,28 +896,17 @@ def _stream_edges_summary(
     for row in rows:
       inst = uint(row, "instance", 4)
       seen_inst |= 1 << inst
+      row_owner_pair: tuple[int, int] | None = None
       if row["owner"] is not None:
         ok = owner_key(row["owner"])
         if ok not in admitted_owner_keys:
           fail(f"edges.jsonl edge {edge} inst {inst}: unowned active lease")
         active_owner_edges[f"ctx{ok[1]}_gen{ok[2]}_inst{inst}"] += 1
+        row_owner_pair = (ok[1], ok[2])
       if multi:
         conflict = row.get("conflict")
         if conflict is not False and not (type(conflict) is int and conflict == 0):
           fail(f"edges.jsonl edge {edge} inst {inst}: conflict flag set")
-      for comp in events(row, "compute"):
-        if comp.get("valid_lanes", 0) > 0:
-          compute_events += 1
-          per_instance_compute[inst] += 1
-      if multi:
-        if "L" in row:
-          cnt_l = len(events(row, "L"))
-          l_events += cnt_l
-          per_instance_l[inst] += cnt_l
-        if "D" in row:
-          cnt_d = len(events(row, "D"))
-          d_events += cnt_d
-          per_instance_d[inst] += cnt_d
       for sub_field in ("entries", "transport", "terminal"):
         if sub_field in row:
           for item in events(row, sub_field):
@@ -784,6 +914,110 @@ def _stream_edges_summary(
               ok = owner_key(item["owner"])
               if ok not in admitted_owner_keys:
                 fail(f"edges.jsonl {sub_field} at edge {edge}: unowned record")
+              if multi and sub_field in ("entries", "transport") and item.get("stage") == "chain_open":
+                ch_o = uint(item, "logical_chain")
+                chain_open_edge.setdefault(((ok[1], ok[2]), ch_o), edge)
+      l_entries: list[tuple[tuple[int, int] | None, int, int, int]] = []
+      if multi and "L" in row:
+        l_list = events(row, "L")
+        l_events += len(l_list)
+        per_instance_l[inst] += len(l_list)
+        for item in l_list:
+          ch_l = uint(item, "block")
+          grp_l = uint(item, "operand_group", 1)
+          l_owner = _resolve_owner_pair(uint(item, "ctx_slot", 1), uint(item, "ctx_generation"))
+          frag = item.get("fragment")
+          sidx_l = uint(frag, "slice_index") if isinstance(frag, dict) else 0
+          if l_owner is not None:
+            _check_v4_group(l_owner, ch_l, sidx_l, grp_l, "L", edge)
+            if isinstance(frag, dict):
+              ggen = uint(frag, "group_generation")
+              prev_gg = max_group_gen.get((l_owner, inst, grp_l), 0)
+              if ggen < prev_gg:
+                fail(
+                  f"edges.jsonl L at edge {edge} inst {inst} group {grp_l}: "
+                  f"group_generation regressed {ggen} < {prev_gg}"
+                )
+              max_group_gen[(l_owner, inst, grp_l)] = ggen
+            first_l_edge.setdefault((l_owner, inst, ch_l), edge)
+            observed_groups[(l_owner, ch_l)].add(grp_l)
+          l_entries.append((l_owner, ch_l, sidx_l, grp_l))
+      if multi and "operand" in row:
+        for op in events(row, "operand"):
+          stage = op.get("stage")
+          if stage not in ("consume", "release", "hold"):
+            continue
+          frag = op.get("fragment")
+          op_owner = _resolve_owner_pair(uint(op, "ctx_slot", 1), uint(op, "ctx_generation"))
+          ch_op = uint(op, "block")
+          grp_op = uint(op, "operand_group", 1)
+          if isinstance(frag, dict) and op_owner is not None and stage in ("consume", "release"):
+            sidx_op = uint(frag, "slice_index")
+            _check_v4_group(op_owner, ch_op, sidx_op, grp_op, f"operand.{stage}", edge)
+            tag_v = op.get("tag")
+            if type(tag_v) is int:
+              tag_meta[tag_v] = (op_owner, ch_op, sidx_op, grp_op)
+      m_entries: list[tuple[tuple[int, int] | None, int, int, int]] = []
+      for comp in events(row, "compute"):
+        if comp.get("valid_lanes", 0) > 0:
+          compute_events += 1
+          per_instance_compute[inst] += 1
+          if multi:
+            tag_v = comp.get("tag")
+            if type(tag_v) is int and tag_v in tag_meta:
+              m_entries.append(tag_meta[tag_v])
+            elif row_owner_pair is not None and comp.get("logical_chain") is not None:
+              m_entries.append((row_owner_pair, uint(comp, "logical_chain"), 0, -1))
+      d_chains: set[int] = set()
+      if multi and "D" in row:
+        d_list = events(row, "D")
+        d_events += len(d_list)
+        per_instance_d[inst] += len(d_list)
+        for dr in d_list:
+          if dr.get("logical_chain") is not None:
+            d_chains.add(uint(dr, "logical_chain"))
+      if multi and l_entries and m_entries:
+        edge_same_lm = False
+        edge_cross_lm = False
+        edge_triple = False
+        sample_cm: tuple[int, int, int] | None = None
+        for l_own, l_ch, l_sl, l_g in l_entries:
+          for m_own, m_ch, m_sl, m_g in m_entries:
+            if l_own is not None and m_own is not None and l_own != m_own:
+              continue
+            if l_ch == m_ch and l_sl == m_sl + 1 and m_g >= 0 and l_g != m_g:
+              edge_same_lm = True
+            if l_ch != m_ch and (m_g < 0 or l_g != m_g):
+              edge_cross_lm = True
+              sample_cm = (l_ch, m_ch, l_g)
+              if any(d_ch != m_ch and d_ch != l_ch for d_ch in d_chains):
+                edge_triple = True
+        if edge_same_lm:
+          same_chain_lm_count += 1
+        if edge_cross_lm:
+          cross_chain_lm_count += 1
+          if len(sample_cross_lm_edges) < 8 and sample_cm is not None:
+            sample_cross_lm_edges.append(
+              {
+                "edge": edge,
+                "instance": inst,
+                "l_chain": sample_cm[0],
+                "m_chain": sample_cm[1],
+                "l_group": sample_cm[2],
+              }
+            )
+        if edge_triple:
+          triple_lmd_count += 1
+          if len(sample_triple_edges) < 8 and sample_cm is not None:
+            sample_triple_edges.append(
+              {
+                "edge": edge,
+                "instance": inst,
+                "l_chain": sample_cm[0],
+                "m_chain": sample_cm[1],
+                "l_group": sample_cm[2],
+              }
+            )
       for opt_field in ("phase_signal", "helper"):
         if opt_field in row and row[opt_field] is not None:
           val = row[opt_field]
@@ -816,6 +1050,11 @@ def _stream_edges_summary(
       "INCOMPLETE", f"edges.jsonl window mismatch: edges={edge_count}/{expected_edges} rows={row_count}"
     )
 
+  early_preload_before_open = sorted(
+    f"ctx{own[0]}_gen{own[1]}_inst{inst}_c{ch}"
+    for (own, inst, ch), l_ed in first_l_edge.items()
+    if (own, ch) in chain_open_edge and l_ed < chain_open_edge[(own, ch)]
+  )
   return {
     "first_edge": first_edge,
     "last_edge": last_edge,
@@ -828,6 +1067,24 @@ def _stream_edges_summary(
     "per_instance_l": per_instance_l if multi else None,
     "per_instance_d": per_instance_d if multi else None,
     "active_owner_edges": dict(sorted(active_owner_edges.items())),
+    "operand_groups": {
+      "observed_groups_by_owner_chain": {
+        f"ctx{own[0]}_gen{own[1]}_c{ch}": sorted(gs)
+        for (own, ch), gs in sorted(observed_groups.items())
+      },
+      "max_group_generation": {
+        f"ctx{own[0]}_gen{own[1]}_inst{inst}_g{grp}": gg
+        for (own, inst, grp), gg in sorted(max_group_gen.items())
+      },
+      "early_preload_before_open": early_preload_before_open,
+      "same_chain_lm_edges": same_chain_lm_count,
+      "cross_chain_lm_edges": cross_chain_lm_count,
+      "triple_lmd_edges": triple_lmd_count,
+      "sample_cross_lm": sample_cross_lm_edges,
+      "sample_triple_lmd": sample_triple_edges,
+    }
+    if multi
+    else None,
   }
 
 
@@ -1187,7 +1444,13 @@ def regrade_v4_pair(
 
     # 7. O(1)-memory streaming passive/edges.jsonl (grouped N rows per edge).
     edges_summary = _stream_edges_summary(
-      passive, window, instances=instances, admitted_owner_keys=admitted_owner_keys
+      passive,
+      window,
+      instances=instances,
+      admitted_owner_keys=admitted_owner_keys,
+      slot_meta=slot_lock_meta,
+      slot_by_owner=slot_by_owner,
+      owners_lo16=owners_lo16,
     )
 
     # 8. O(1)-memory streaming remaining 4 §6 probe streams + optional 3 preserved RVV streams.
@@ -1250,6 +1513,7 @@ def regrade_v4_pair(
       slot_elf=slot_elf,
       inbound_moves=inbound_moves_by_owner,
       wait_releases=wait_releases_by_owner,
+      instances=instances,
     )
 
     # 8b. w4_payload (with O(1) streaming V4-11 source-lock & ordinary-VLE provenance verification)

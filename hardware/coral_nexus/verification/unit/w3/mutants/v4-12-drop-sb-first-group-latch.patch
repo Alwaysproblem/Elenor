@@ -1,0 +1,11 @@
+--- a/vme/cu_operand_store.sv
++++ b/vme/cu_operand_store.sv
+@@ -1069,7 +1069,7 @@
+     .fill_slice_lsb_i(supply_i.fill.fragment.slice_index[0]),
+     .mac_first_group_i(mac_fg),
+     .mac_slice_lsb_i(mac_slsb),
+-    .rs_first_group_i(rs_rec.first_group),
++    .rs_first_group_i(first_group_i[rs_ctx][rs_rec.fragment.block_id < 6'd10 ? rs_rec.fragment.block_id[3:0] : 4'd0]),
+     .rs_slice_lsb_i(rs_rec.fragment.slice_index[0]),
+     .g_live_i(g_live),
+     .g_same_slice_i(g_same_slice),

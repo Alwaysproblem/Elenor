@@ -19,6 +19,7 @@ module tb_cu_v4_tables;
   wire [1:0][5:0] lu_phase, sl_counts;
   wire [1:0][31:0] lu_mask;
   source_t sources[2][10];
+  cu_v4_slice_pkg::v4_chain_bind_t chain_binds[2][10];
   wire stream_ready, fault, query_valid;
   wire [13:0][63:0] action;
   wire [2:0][63:0] binding_row;
@@ -49,7 +50,7 @@ module tb_cu_v4_tables;
     .last_use_enable_o(lu_enable),.last_use_phase_o(lu_phase),
     .source_lock_counts_o(sl_counts),.last_use_wait_mask_o(lu_mask),
     .table_complete_o(table_complete),.table_struct_ok_o(table_struct_ok),
-    .table_unwired_o(table_unwired),.source_locks_o(),.chain_binds_o(),.supported_o(supported),
+    .table_unwired_o(table_unwired),.source_locks_o(),.chain_binds_o(chain_binds),.supported_o(supported),
     .move_inbound_i(1'b1),.move_offset_i(move_offset),
     .move_len_i(move_len),.move_pc_i(pc),.move_view_ok_o(move_ok),
     .sources_o(sources),.stream_o(stream_slots),
@@ -372,23 +373,25 @@ module tb_cu_v4_tables;
        !supported[0] && active == 2'b00 && lu_enable[0],
        "unwired last_use must block BOTH supported_o and active_o");
 
-    // 7a. V4-11 WIRED: preload + source_lock with first_group=0 -> supported & stream active!
+    // 7a. V4-11/V4-12 WIRED: preload + source_lock with first_group=0 -> supported & stream active!
     restart();
     count = 11'd120;
     for (int i = 0; i < 120; i++) send_word(i, one_chain_preload_v4(i, 64'd0));
     #1;
     ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
-       supported[0] && active == 2'b10 && stream_slots[0] && sources[0][0].valid && sl_counts[0] == 6'd1,
-       "V4-11 preload/source_lock with first_group=0 must be wired and active");
+       supported[0] && active == 2'b10 && stream_slots[0] && sources[0][0].valid &&
+       sl_counts[0] == 6'd1 && !chain_binds[0][0].first_group,
+       "V4-11/V4-12 preload/source_lock with first_group=0 must be wired and active");
 
-    // 7b. Structurally valid but UNWIRED (until V4-12): preload with first_group=1 -> blocked!
+    // 7b. V4-12 WIRED: preload + source_lock with first_group=1 -> supported, active & first_group=1!
     restart();
     count = 11'd120;
     for (int i = 0; i < 120; i++) send_word(i, one_chain_preload_v4(i, 64'd1));
     #1;
-    ck(!fault && table_complete[0] && table_struct_ok[0] && table_unwired[0] &&
-       !supported[0] && active == 2'b00 && !stream_slots[0] && sl_counts[0] == 6'd1,
-       "unwired first_group=1 preload must block BOTH supported_o and active_o");
+    ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
+       supported[0] && active == 2'b10 && stream_slots[0] && sources[0][0].valid &&
+       sl_counts[0] == 6'd1 && chain_binds[0][0].first_group,
+       "V4-12 preload/source_lock with first_group=1 must be wired, active, and export first_group=1");
 
     // 8. N=1 bank1 -> table_struct_ok=1, table_unwired=1, supported=0, active_o=0.
     restart();

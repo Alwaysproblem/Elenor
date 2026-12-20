@@ -765,8 +765,7 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
   assert _c11_stage_check(c11_v4_exec_lib, raw_n4_dual, 256, 4) == (0, 0)
   assert _c11_exec_check(c11_v4_exec_lib, raw_n4_dual, 256, 4) == (0, 0)
 
-  # V4-11: preload=1 with first_group=0 (both ext and local source locks) is wired on N=1 & N=4,
-  # whereas preload=1 with first_group=1 remains unwired (CN_ERR_ABI=4, 21) until V4-12.
+  # V4-12: preload=1 with first_group in {0, 1} (both ext and local source locks) is wired on N=1 & N=4.
   def _minimal_preload_v4_table(*, instances: int, first_group: int, local_b: bool) -> bytes:
     locks = [
       (0, 0, 0, 0, 1024, 1, 1, 32),
@@ -860,12 +859,10 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
 
   for inst in (1, 4):
     for loc_b in (False, True):
-      raw_pre = _minimal_preload_v4_table(instances=inst, first_group=0, local_b=loc_b)
-      assert _c11_stage_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
-      assert _c11_exec_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
-    raw_fg1 = _minimal_preload_v4_table(instances=inst, first_group=1, local_b=True)
-    assert _c11_stage_check(c11_v4_exec_lib, raw_fg1, 256, inst) == (0, 0)
-    assert _c11_exec_check(c11_v4_exec_lib, raw_fg1, 256, inst) == (cu.CN_ERR_ABI, 21)
+      for fg in (0, 1):
+        raw_pre = _minimal_preload_v4_table(instances=inst, first_group=fg, local_b=loc_b)
+        assert _c11_stage_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
+        assert _c11_exec_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
 
   # Structural negative vectors keep exact frozen 1..20 refusal classes (never 21).
   for vec in kv["negative_binary_vectors"]:

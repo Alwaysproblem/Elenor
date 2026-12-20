@@ -131,7 +131,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
       chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
       (!chain_i[1][0] || phase_waited[ctx_i]) &&
-      chain_i[19]==64'd0 &&
+      (!chain_i[1][0] ? chain_i[19]==64'd0 : chain_i[19]<=64'd1) &&
       (INSTANCES>1 || a[11]==64'd0);
 `else
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&

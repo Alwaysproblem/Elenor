@@ -1,0 +1,11 @@
+--- a/vme/cu_v4_operand_group_gate.sv
++++ b/vme/cu_v4_operand_group_gate.sv
+@@ -40,7 +40,7 @@
+   assign mac_group_o  = mac_first_group_i ^ mac_slice_lsb_i;
+   assign rs_group_o   = rs_first_group_i ^ rs_slice_lsb_i;
+ 
+-  wire sel_live         = fill_group_o ? g_live_i[1]          : g_live_i[0];
++  wire sel_live         = fill_slice_lsb_i ? g_live_i[1]      : g_live_i[0];
+   wire sel_same_slice   = fill_group_o ? g_same_slice_i[1]    : g_same_slice_i[0];
+   wire sel_meta_bad     = fill_group_o ? g_meta_bad_i[1]      : g_meta_bad_i[0];
+   wire sel_dup_row      = fill_group_o ? g_dup_row_i[1]       : g_dup_row_i[0];

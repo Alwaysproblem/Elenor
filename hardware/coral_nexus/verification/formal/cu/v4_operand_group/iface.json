@@ -1,0 +1,40 @@
+{
+  "module": "cu_v4_operand_group_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "fill_first_group_i", "width": 1},
+    {"name": "fill_slice_lsb_i", "width": 1},
+    {"name": "mac_first_group_i", "width": 4},
+    {"name": "mac_slice_lsb_i", "width": 4},
+    {"name": "rs_first_group_i", "width": 1},
+    {"name": "rs_slice_lsb_i", "width": 1},
+    {"name": "g_live_i", "width": 2},
+    {"name": "g_same_slice_i", "width": 2},
+    {"name": "g_meta_bad_i", "width": 2},
+    {"name": "g_dup_row_i", "width": 2},
+    {"name": "g_replay_i", "width": 2},
+    {"name": "g_peer_inc_busy_i", "width": 2},
+    {"name": "fill_sel_i", "width": 1},
+    {"name": "fill_route_bad_i", "width": 1},
+    {"name": "fill_cancel_or_flush_i", "width": 1},
+    {"name": "fill_owner_ok_i", "width": 1},
+    {"name": "fill_struct_ok_i", "width": 1},
+    {"name": "stage_valid_i", "width": 1},
+    {"name": "stage_dup_row_i", "width": 1},
+    {"name": "stage_meta_bad_i", "width": 1},
+    {"name": "owner_ok_all_i", "width": 1},
+    {"name": "rel_live_i", "width": 2},
+    {"name": "rel_kill_i", "width": 2},
+    {"name": "rel_last_pending_i", "width": 2},
+    {"name": "rel_final_seen_i", "width": 2},
+    {"name": "rel_other_refs_i", "width": 2}
+  ],
+  "outputs": [
+    {"name": "fill_group_o", "width": 1},
+    {"name": "mac_group_o", "width": 4},
+    {"name": "rs_group_o", "width": 1},
+    {"name": "fill_bad_o", "width": 1},
+    {"name": "fill_ready_o", "width": 1},
+    {"name": "release_o", "width": 2}
+  ]
+}

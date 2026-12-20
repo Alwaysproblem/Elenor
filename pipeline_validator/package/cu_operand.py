@@ -474,6 +474,8 @@ def v4_operand_plan(policy: dict[str, Any]) -> dict[str, Any]:
         le = ch.get(f"load_{side}_end")
         if type(lb) is not int or type(le) is not int or lb < 0 or le <= lb:
           raise PackageError("CU_OPERAND_LOAD", f"chains[{c_idx}].load_{side}_begin", "invalid load window")
+    elif ch.get("first_group") not in (None, 0):
+      raise PackageError("CU_OPERAND_GROUP", f"chains[{c_idx}].first_group", "vrf forbids first_group")
 
   source_locks = project_v4_source_locks(policy)
   key_to_lid: dict[tuple[int, int, int, int, int, int], int] = {}
@@ -526,3 +528,43 @@ def v4_operand_plan(policy: dict[str, Any]) -> dict[str, Any]:
     "chains": chain_plans,
     "source_locks": source_locks,
   }
+
+
+def v4_check_group_rotation_sequence(
+  policy: dict[str, Any], chain_order: list[int] | tuple[int, ...] | None = None
+) -> list[dict[str, Any]]:
+  """Compute O(1)-per-chain operand-group rotation summary across an ordered chain sequence.
+
+  Returns one entry per preload chain in `chain_order` (default: all preload chains in policy
+  order) with `first_group`, `last_group`, `slice_count`, and whether adjacent preload chains
+  on the same `(phase, logical_slot)` alternate groups (`alternates_with_prev`).
+  """
+  plan = v4_operand_plan(policy)
+  by_chain = {int(c["chain"]): c for c in plan["chains"]}
+  order = list(chain_order) if chain_order is not None else [int(c["chain"]) for c in plan["chains"]]
+  last_by_slot: dict[tuple[int, int], int] = {}
+  out: list[dict[str, Any]] = []
+  for cid in order:
+    if type(cid) is not int or cid not in by_chain:
+      raise PackageError("CU_RANGE", "chain_order", f"unknown chain ordinal {cid!r}")
+    row = by_chain[cid]
+    if row["source"] != "preload":
+      continue
+    slot_key = (int(row["phase"]), int(row["logical_slot"]))
+    fg = int(row["first_group"])
+    lg = int(row["last_group"])
+    prev_lg = last_by_slot.get(slot_key)
+    out.append(
+      {
+        "chain": cid,
+        "phase": slot_key[0],
+        "logical_slot": slot_key[1],
+        "bank": int(row["bank"]),
+        "slice_count": int(row["slice_count"]),
+        "first_group": fg,
+        "last_group": lg,
+        "alternates_with_prev": (prev_lg is not None and fg != prev_lg),
+      }
+    )
+    last_by_slot[slot_key] = lg
+  return out

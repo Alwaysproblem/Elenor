@@ -2,7 +2,7 @@
 ordinary-VLE bypass, local byte provenance (scalar + vector + unaligned + split
 cross-line + tail), shared local fanout + multi-lock external W (Ex5 ctx0 & dual),
 AT-05a dynamic-range same-event_id overlap, live fail-stop negative controls,
-first_group=1 unwired refusal (reject class 21), lossless V4 probe fields, and
+first_group=1 live acceptance (wired in V4-12), lossless V4 probe fields, and
 O(1)-memory streaming cu_v4_regrade.py verification + tampered-capture rejection."""
 
 from __future__ import annotations
@@ -1581,7 +1581,7 @@ def test_live_v4_11_at05a_dynamic_same_event_overlap(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Live Fail-Stop Negative Controls + first_group=1 Unwired Refusal (21)
+# 6. Live Fail-Stop Negative Controls + first_group=1 Admission (wired in V4-12)
 # ---------------------------------------------------------------------------
 
 
@@ -1620,28 +1620,44 @@ def test_v4_11_static_w5_local_provenance_refusals(
 
 
 @requires_v4_builds
-def test_live_v4_11_first_group_1_unwired_refusal(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/neg_fg1_unwired"
+def test_live_v4_11_first_group_1_wired_and_last_use_unwired_refusal(tmp_path: Path) -> None:
+  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/neg_last_use_unwired"
   if work.exists():
     shutil.rmtree(work)
   work.mkdir(parents=True)
-  binding = copy.deepcopy(_ex5_binding(stage2_preload=True))
-  binding["manifest_kernel"]["setup_policy"]["last_use"] = {"mode": "whole_task"}
-  # Keep c3["first_group"] == 1 -> MUST be rejected with unwired_capability (21)!
-  assert binding["manifest_kernel"]["setup_policy"]["chains"][3]["first_group"] == 1
-  rel_dir, cfg_path, cfg_doc = _build_custom_v4_release(
-    work, "v4_ex5", _ex5_mlir(), _ex5_asm(stage2_preload=True), binding, 4
+  # V4-12 wired first_group == 1: with last_use=whole_task, attach succeeds!
+  binding_fg1 = copy.deepcopy(_ex5_binding(stage2_preload=True))
+  binding_fg1["manifest_kernel"]["setup_policy"]["last_use"] = {"mode": "whole_task"}
+  assert binding_fg1["manifest_kernel"]["setup_policy"]["chains"][3]["first_group"] == 1
+  rel_fg1, cfg_fg1, doc_fg1 = _build_custom_v4_release(
+    work / "fg1_wired", "v4_ex5", _ex5_mlir(), _ex5_asm(stage2_preload=True), binding_fg1, 4
   )
   lib, receipt_sha = _v4_lib_and_receipt(4)
-  plan = compile_cu(rel_dir, "A", cfg_path, cfg_doc, epoch=(1 << 40) + 99, pins=(0,))
+  plan_fg1 = compile_cu(rel_fg1, "A", cfg_fg1, doc_fg1, epoch=(1 << 40) + 98, pins=(0,))
   abi = cn_abi.load(lib)
-  session = cu_exec.CuExecSession(abi, target=cfg_doc, table_version=4, receipt_sha256=receipt_sha)
+  session = cu_exec.CuExecSession(abi, target=doc_fg1, table_version=4, receipt_sha256=receipt_sha)
   begin_cfg = cn_abi.CnBeginCfg(
     abi_version=cn_abi.CN_ABI_VERSION,
     tile_count=1,
     inject_fatal_at_tick=-1,
     inject_abort_at_tick=-1,
   )
+  session.bind(plan_fg1.projections, cfg=begin_cfg)
+  try:
+    session.attach(plan_fg1.projections)
+    assert session.last_reject() == (0, "NONE")
+  finally:
+    abi.destroy()
+
+  # Deferred V4-15 capability (last_use.mode == final_matrix_wait) MUST still be refused with 21!
+  binding_lu = copy.deepcopy(_ex5_binding(stage2_preload=True))
+  assert binding_lu["manifest_kernel"]["setup_policy"]["last_use"]["mode"] == "final_matrix_wait"
+  rel_dir, cfg_path, cfg_doc = _build_custom_v4_release(
+    work / "last_use_unwired", "v4_ex5", _ex5_mlir(), _ex5_asm(stage2_preload=True), binding_lu, 4
+  )
+  plan = compile_cu(rel_dir, "A", cfg_path, cfg_doc, epoch=(1 << 40) + 99, pins=(0,))
+  abi = cn_abi.load(lib)
+  session = cu_exec.CuExecSession(abi, target=cfg_doc, table_version=4, receipt_sha256=receipt_sha)
   session.bind(plan.projections, cfg=begin_cfg)
   try:
     with pytest.raises(cu_exec.CuExecError, match="21:unwired_capability"):

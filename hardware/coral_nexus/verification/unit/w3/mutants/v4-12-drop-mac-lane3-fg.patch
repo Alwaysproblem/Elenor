@@ -1,0 +1,11 @@
+--- a/vme/cu_v4_operand_group_gate.sv
++++ b/vme/cu_v4_operand_group_gate.sv
+@@ -37,7 +37,7 @@
+   output wire [1:0] release_o
+ );
+   assign fill_group_o = fill_first_group_i ^ fill_slice_lsb_i;
+-  assign mac_group_o  = mac_first_group_i ^ mac_slice_lsb_i;
++  assign mac_group_o  = {mac_slice_lsb_i[3], mac_first_group_i[2:0] ^ mac_slice_lsb_i[2:0]};
+   assign rs_group_o   = rs_first_group_i ^ rs_slice_lsb_i;
+ 
+   wire sel_live         = fill_group_o ? g_live_i[1]          : g_live_i[0];

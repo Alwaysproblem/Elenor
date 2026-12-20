@@ -826,10 +826,7 @@ int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
     const uint64_t tail = v4_u64le(ch + 16u);
     const uint64_t m = v4_u64le(ch + 24u);
     const uint64_t n = v4_u64le(ch + 32u);
-    const uint64_t first_group = v4_u64le(ch + 152u);
-    if (preload != 0u && first_group != 0u) {
-      return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
-    }
+    (void)preload;
     if (tail ? (m != 12u) : (m != 16u || n != 16u)) {
       return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
     }

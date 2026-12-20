@@ -208,10 +208,16 @@ def prepare_slices(
     for s in progress["operand_slices"]:
       chain = chains[s["chain"], s["incarnation"]]
       binding = chain.binding
+      spec = policy["chains"][binding.chain]
+      expected_group = (
+        (int(spec["first_group"]) + s["slice_index"]) % 2
+        if policy.get("schema") == "cn_cu_setup_policy/v4"
+        else s["slice_index"] % 2
+      )
       if (
         phases.get(s["phase_generation"]) != binding.grant or s["bank"] != binding.bank
         or s["logical_slot"] != binding.logical_slot or s["block"] != binding.chain
-        or s["operand_group"] != s["slice_index"] % 2
+        or s["operand_group"] != expected_group
       ):
         fail("linked slice assigned to a different phase or chain")
       part = Slice(s, chain)

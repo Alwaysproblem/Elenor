@@ -177,7 +177,10 @@
     for(genvar b=0;b<10;b++) assign cu_sources[c][b]=cu_source_slots[phys][b];
 `ifdef CN_CU_V4_EXEC
     for(genvar sl=0;sl<32;sl++) assign cu_v4_source_locks[c][sl]=cu_v4_source_lock_slots[phys][sl];
-    for(genvar cb=0;cb<10;cb++) assign cu_v4_chain_binds[c][cb]=cu_v4_chain_bind_slots[phys][cb];
+    for(genvar cb=0;cb<10;cb++) begin : g_v4_cb_bind
+      assign cu_v4_chain_binds[c][cb]=cu_v4_chain_bind_slots[phys][cb];
+      assign cu_v4_first_group[c][cb]=cu_v4_chain_bind_slots[phys][cb].first_group;
+    end
 `endif
     assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
     assign cu_operands_closed[c]=!cu_half_busy[c] &&
@@ -390,7 +393,14 @@
   assign cu_fill_txn=cu_supply.fill.txn;
   assign cu_fill_seq=cu_supply.fill.seq;
   assign cu_fill_block=cu_supply.fill.fragment.block_id;
+`ifdef CN_CU_V4_EXEC
+  wire [3:0] cu_fill_bidx=(cu_supply.fill.fragment.block_id<6'd10) ?
+                          cu_supply.fill.fragment.block_id[3:0] : 4'd0;
+  assign cu_fill_group=cu_v4_chain_binds[cu_supply.fill.ctx][cu_fill_bidx].first_group ^
+                       cu_supply.fill.fragment.slice_index[0];
+`else
   assign cu_fill_group=cu_supply.fill.fragment.slice_index[0];
+`endif
   assign cu_fill_side=cu_supply.fill.side;
   assign cu_fill_row=cu_supply.fill.row_index;
   assign cu_fill_data=cu_supply.fill.data;

@@ -427,7 +427,7 @@ module cu_exec_tables
     end
     assign stream_o[s]=slot_stream;
     always_comb begin : check_v4_slot
-      logic ok,unwired,has_bank1,has_n1_multi_chain,has_unwired_geom,has_first_group1;
+      logic ok,unwired,has_bank1,has_n1_multi_chain,has_unwired_geom;
       logic tail,preload,op_seed,op_mac,op_drain;
       logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2,has_preload;
       logic [ROWS-1:0] phase_owned,produced_ev,used_bindings,ready_ev;
@@ -469,7 +469,7 @@ module cu_exec_tables
          views_o[s]>=6'd1 && views_o[s]<=6'(ROWS) &&
          chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS) &&
          source_lock_counts_o[s]<=6'(MAX_LOCKS);
-      unwired=1'b0;has_bank1=1'b0;has_n1_multi_chain=1'b0;has_unwired_geom=1'b0;has_first_group1=1'b0;
+      unwired=1'b0;has_bank1=1'b0;has_n1_multi_chain=1'b0;has_unwired_geom=1'b0;
       tail=1'b0;preload=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
       has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;has_preload='0;
       phase_owned='0;produced_ev='0;used_bindings='0;ready_ev='0;
@@ -672,7 +672,6 @@ module cu_exec_tables
                 for(int w=8;w<24;w++) if(ch[w]!=64'd0) ok=1'b0;
               end else begin
                 has_preload[c]=1'b1;
-                if(ch[19]==64'd1) has_first_group1=1'b1;
                 a_row=ch[3]<<1;
                 b_row=ch[4]<<1;
                 a_sk=ch[20];a_sl=ch[21];b_sk=ch[22];b_sl=ch[23];
@@ -816,7 +815,7 @@ module cu_exec_tables
           end
         end
       end
-      unwired=last_use_enable_o[s] || has_first_group1 ||
+      unwired=last_use_enable_o[s] ||
               has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
       slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
       table_complete_o[s]=slot_complete;

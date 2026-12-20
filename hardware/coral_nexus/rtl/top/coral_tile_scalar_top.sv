@@ -244,6 +244,9 @@ module coral_tile_scalar_top
 `endif
 `endif
   logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
+`ifdef CN_CU_V4_EXEC
+  logic [1:0][9:0] cu_v4_first_group;
+`endif
   localparam int unsigned INSTALL_EPOCH_BITS=64;
   logic [PROG_SLOTS-1:0] cu_active_cam;
   logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes,cu_stack_tops;
@@ -949,6 +952,11 @@ module coral_tile_scalar_top
     .io_ctx_cuR5Supply(cu_supply),.io_ctx_cuR5Reply(cu_reply),
 `else
     .io_ctx_cuR5Supply('0),.io_ctx_cuR5Reply(),
+`endif
+`ifdef CN_CU_V4_EXEC
+    .io_ctx_cuV4FirstGroup(cu_v4_first_group),
+`else
+    .io_ctx_cuV4FirstGroup(20'd0),
 `endif
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),

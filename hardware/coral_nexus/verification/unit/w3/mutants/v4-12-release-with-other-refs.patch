@@ -1,0 +1,13 @@
+--- a/vme/cu_v4_operand_group_gate.sv
++++ b/vme/cu_v4_operand_group_gate.sv
+@@ -55,8 +55,8 @@
+   assign fill_ready_o = fill_sel_i && !fill_bad_o && !stage_valid_i && fill_owner_ok_i &&
+                         owner_ok_all_i && (sel_live ? sel_same_slice : !sel_peer_inc_bsy);
+ 
+-  assign release_o[0] = rel_live_i[0] && !rel_kill_i[0] && rel_last_pending_i[0] &&
+-                        rel_final_seen_i[0] && !rel_other_refs_i[0];
++  assign release_o[0] = rel_live_i[0] && !rel_kill_i[0] && rel_last_pending_i[0] &&
++                        rel_final_seen_i[0];
+   assign release_o[1] = rel_live_i[1] && !rel_kill_i[1] && rel_last_pending_i[1] &&
+                         rel_final_seen_i[1] && !rel_other_refs_i[1];
+ endmodule
