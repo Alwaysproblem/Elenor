@@ -10,6 +10,8 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 `ifdef CN_CU_R5_EXEC
 `ifdef CN_CU_V4_EXEC
   input logic chain_valid_i, input logic [23:0][63:0] chain_i,
+  output logic [C-1:0] wait_rel_valid_o, wait_rel_ok_o, phase_rel_o,
+  output event_key_t [C-1:0] wait_rel_key_o,
 `else
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
 `endif
@@ -127,9 +129,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [C-1:0] phase_waited;
 `ifdef CN_CU_V4_EXEC
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
-      chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]==64'd0 &&
-      chain_i[19]==64'd0 && chain_i[20]==64'd0 && chain_i[21]==64'd0 &&
-      chain_i[22]==64'd0 && chain_i[23]==64'd0 &&
+      chain_i[0]==64'(permitted_phase[ctx_i]) && chain_i[1]<=64'd1 &&
+      (!chain_i[1][0] || phase_waited[ctx_i]) &&
+      chain_i[19]==64'd0 &&
       (INSTANCES>1 || a[11]==64'd0);
 `else
   wire r5_chain_supported=chain_valid_i && chain_ordinal_i<10 &&
@@ -326,6 +328,12 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   assign consumed_o=consumed;
 `elsif CN_CU_R5_EXEC
   assign consumed_o=consumed;
+`endif
+`ifdef CN_CU_V4_EXEC
+  assign wait_rel_valid_o=release_valid;
+  assign wait_rel_ok_o=wait_success;
+  assign wait_rel_key_o=release_key;
+  assign phase_rel_o=phase_release;
 `endif
   logic [C-1:0][1:0] phases;
   wire wait_taken=wait_valid_o && wait_ready_i && !wait_reject_i;

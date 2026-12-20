@@ -207,6 +207,19 @@ module lsu_mslot
   // This module's active bank holder channels (cp hold separate).
   output logic [BANK_COUNT-1:0] bank_busy_o,
 
+`ifdef CN_CU_V4_EXEC
+  // V4-11: functional bank-visible store completion receipts for cu_v4_operand_ingress.
+  output logic [CONTEXT_COUNT-1:0] s_vis_valid_o,
+  output logic [15:0] s_vis_gen_o [CONTEXT_COUNT],
+  output logic [31:0] s_vis_pc_o [CONTEXT_COUNT],
+  output logic [31:0] s_vis_addr_o [CONTEXT_COUNT],
+  output logic [2:0]  s_vis_bc_o [CONTEXT_COUNT],
+  output logic [CONTEXT_COUNT-1:0] v_vis_valid_o,
+  output logic [15:0] v_vis_gen_o [CONTEXT_COUNT],
+  output logic [31:0] v_vis_pc_o [CONTEXT_COUNT],
+  output logic [31:0] v_vis_addr_o [CONTEXT_COUNT],
+  output logic [VEC_BYTES-1:0] v_vis_mask_o [CONTEXT_COUNT],
+`endif
   output logic invariant_error_o
 );
 
@@ -2006,5 +2019,28 @@ module lsu_mslot
   assign config_ready_o = 1'b1;
   assign config_reject_o = cfg_reject_q;
   assign invariant_error_o = inv_q;
+
+`ifdef CN_CU_V4_EXEC
+  for (genvar vc = 0; vc < CONTEXT_COUNT; vc++) begin : g_v4_store_vis
+    wire s_vis_ok = (b_act[vc] != NONE);
+    wire [RECORD_W-1:0] s_vis_idx = s_vis_ok ? b_act[vc][RECORD_W-1:0] : '0;
+    assign s_vis_valid_o[vc] = s_vis_ok && !vec_own[vc] && !spm_own[vc] &&
+                               (s_state[vc][s_vis_idx] == S_BFIN) &&
+                               ba_finack[vc] && s_write[vc][s_vis_idx];
+    assign s_vis_gen_o[vc]   = s_vis_ok ? s_owner[vc][s_vis_idx].ctx_generation : 16'd0;
+    assign s_vis_pc_o[vc]    = s_vis_ok ? s_pc[vc][s_vis_idx] : 32'd0;
+    assign s_vis_addr_o[vc]  = s_vis_ok ? s_addr[vc][s_vis_idx] : 32'd0;
+    assign s_vis_bc_o[vc]    = s_vis_ok ? s_bc[vc][s_vis_idx] : 3'd0;
+
+    assign v_vis_valid_o[vc] = (v_state[vc] == V_ACQ) && v_write[vc] &&
+                               (v_comp[vc] != 8'd0) &&
+                               !(v_cancel[vc] && v_comp[vc] == 8'd0) &&
+                               (vec_np[vc] == '0) && !vec_acc[vc];
+    assign v_vis_gen_o[vc]   = v_owner[vc].ctx_generation;
+    assign v_vis_pc_o[vc]    = v_pc[vc];
+    assign v_vis_addr_o[vc]  = v_addr[vc];
+    assign v_vis_mask_o[vc]  = v_wmask[vc];
+  end
+`endif
 
 endmodule

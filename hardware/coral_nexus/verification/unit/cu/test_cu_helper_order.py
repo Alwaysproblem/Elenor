@@ -145,6 +145,7 @@ def test_r5_table_uses_full_counts_and_never_activates_a_prefix(tmp_path_factory
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "rtl/scalar/cu_r5_modes.svh",
       H / "rtl/scalar/cu_r5_slice.svh",
+      H / "rtl/scalar/cu_v4_slice.svh",
     ),
     card="T024",
   )
@@ -229,6 +230,7 @@ def test_v4_table_streaming_unwired_blocking_and_active_non_leak(tmp_path_factor
       H / "protocol/generated/cu_exec_carriers.svh",
       H / "rtl/scalar/cu_r5_modes.svh",
       H / "rtl/scalar/cu_r5_slice.svh",
+      H / "rtl/scalar/cu_v4_slice.svh",
     ),
     card="V4_07",
   )

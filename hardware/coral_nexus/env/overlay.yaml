@@ -469,8 +469,16 @@ entries:
     dst: nexus/scalar/cu_r5_slice.svh
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/scalar/cu_v4_slice.svh
+    dst: nexus/scalar/cu_v4_slice.svh
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/vme/cu_r5_slice_release_gate.sv
     dst: nexus/vme/cu_r5_slice_release_gate.sv
+    mode: add
+  - source: coralnpu
+    src: hardware/coral_nexus/rtl/memory/cu_v4_source_lock_gate.sv
+    dst: nexus/memory/cu_v4_source_lock_gate.sv
     mode: add
   - source: coralnpu
     src: hardware/coral_nexus/rtl/memory/cu_operand_ingress.sv

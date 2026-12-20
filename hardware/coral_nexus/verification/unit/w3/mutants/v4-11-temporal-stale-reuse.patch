@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -2020,7 +2020,7 @@
+               if (!req_latched.lock_kind) begin
+                 ext_mv[c][res].active_mask[rsl] <= 1'b1;
+                 ext_mv[c][res].claimed_mask <= ext_mv[c][res].claimed_mask |
+-                    (32'd1 << rsl) | locks_i[c][rsl].temporal_excl_mask;
++                    (32'd1 << rsl);
+               end
+             end else if (op_older(req_seq_i, lock_st[c][rsl].first_read_seq)) begin
+               lock_st[c][rsl].first_read_seq <= req_seq_i;

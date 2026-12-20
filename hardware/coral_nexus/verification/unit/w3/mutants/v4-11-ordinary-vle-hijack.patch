@@ -1,0 +1,12 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -1430,8 +1430,7 @@
+     wire v4_lock_st_t     ls = lock_st[req_ctx_i][sl];
+     wire cons_state_t     cs_raw = cons[req_ctx_i][CH][SD];
+ 
+-    assign cand_in_pc[i] = sc.valid && req_pc_rel_ok &&
+-        (req_rel_pc >= sd.pc_begin) && (req_rel_pc < sd.pc_end);
++    assign cand_in_pc[i] = sc.valid && req_pc_rel_ok;
+ 
+     wire [4:0] sel_ext_s = ls.active ? ls.ext_slot : sl_ext_ready_slot[req_ctx_i][sl];
+     wire v4_ext_mv_t em = ext_mv[req_ctx_i][sel_ext_s];

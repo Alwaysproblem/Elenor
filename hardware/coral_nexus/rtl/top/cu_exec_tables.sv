@@ -3,10 +3,16 @@
 `timescale 1ns/1ps
 `ifdef CN_CU_R5_EXEC
 `include "cu_r5_slice.svh"
+`ifdef CN_CU_V4_EXEC
+`include "cu_v4_slice.svh"
+`endif
 `endif
 module cu_exec_tables
 `ifdef CN_CU_R5_EXEC
   import cu_r5_slice_pkg::*;
+`ifdef CN_CU_V4_EXEC
+  import cu_v4_slice_pkg::*;
+`endif
 `endif
 #(
   parameter int SLOTS=2, SLOT_BYTES=4096, INSTANCES=1,
@@ -45,6 +51,8 @@ module cu_exec_tables
   output logic [SLOTS-1:0][5:0] last_use_phase_o, source_lock_counts_o,
   output logic [SLOTS-1:0][31:0] last_use_wait_mask_o,
   output logic [SLOTS-1:0] table_complete_o, table_struct_ok_o, table_unwired_o,
+  output cu_v4_slice_pkg::v4_source_lock_t source_locks_o[SLOTS][32],
+  output cu_v4_slice_pkg::v4_chain_bind_t chain_binds_o[SLOTS][10],
 `else
   output logic [18:0][63:0] chain_o, output logic chain_valid_o,
 `endif
@@ -407,18 +415,26 @@ module cu_exec_tables
 `ifdef CN_CU_V4_EXEC
   for(genvar s=0;s<SLOTS;s++) begin : g_r5_slot_ok
     source_t slot_sources[MAX_CHAINS];
+    v4_source_lock_t slot_locks[MAX_LOCKS];
+    v4_chain_bind_t slot_chain_binds[MAX_CHAINS];
     logic slot_stream;
     for(genvar c=0;c<MAX_CHAINS;c++) begin : g_r5_src_out
       assign sources_o[s][c]=slot_sources[c];
+      assign chain_binds_o[s][c]=slot_chain_binds[c];
+    end
+    for(genvar sl=0;sl<MAX_LOCKS;sl++) begin : g_v4_lock_out
+      assign source_locks_o[s][sl]=slot_locks[sl];
     end
     assign stream_o[s]=slot_stream;
     always_comb begin : check_v4_slot
-      logic ok,unwired,has_bank1,has_n1_multi_chain,has_unwired_geom,tail,preload,op_seed,op_mac,op_drain;
+      logic ok,unwired,has_bank1,has_n1_multi_chain,has_unwired_geom,has_first_group1;
+      logic tail,preload,op_seed,op_mac,op_drain;
       logic [MAX_CHAINS-1:0] has_seed,has_mac,has_drain,has_tk1,has_tk2,has_preload;
       logic [ROWS-1:0] phase_owned,produced_ev,used_bindings,ready_ev;
       logic [31:0] ev_deps[ROWS];
       logic [31:0] phase_ev_masks[ROWS];
       logic [31:0] reach_from_phase[MAX_CHAINS];
+      logic [31:0] chain_reach[MAX_CHAINS];
       logic [31:0] next_reach;
       logic [5:0] n_phases,n_chains_act;
       logic [4:0] phase_ev[ROWS];
@@ -429,23 +445,31 @@ module cu_exec_tables
       logic [MAX_CHAINS-1:0] chain_slot_bit;
       logic [63:0] actual_cmask[MAX_LOCKS];
       logic [63:0] actual_reads[MAX_LOCKS];
+      logic [19:0] actual_sides[MAX_LOCKS];
+      logic [5:0] lock_min_ph[MAX_LOCKS];
+      logic [5:0] lock_max_ph[MAX_LOCKS];
+      logic [9:0] lock_pmask[MAX_LOCKS];
+      logic [3:0] lock_first_ch[MAX_LOCKS];
+      logic [MAX_CHAINS-1:0] valid_ch_mask,cm1,cm2;
+      logic [MAX_CHAINS-1:0] reach_to[MAX_CHAINS];
+      logic [MAX_CHAINS-1:0] after_all[MAX_LOCKS];
       logic [2:0][63:0] brow;
       logic [13:0][63:0] act,arow;
       logic [23:0][63:0] ch;
       logic [5:0][63:0] vrow,va,vb,wvrow;
-      logic [7:0][63:0] op,op_prev,lk,lka,lkb;
+      logic [7:0][63:0] op,op_prev,lk,lka,lkb,lk2;
       logic [3:0] op_ch,prev_ch;
       logic [2:0] op_mode;
       logic [63:0] a_row,b_row,a_span,b_span,a_base,b_base,v_end,tail_k;
       logic [63:0] foff,flen,a_ev_u,pref,v_idx,dm,cmask,ereads,a_sk,a_sl,b_sk,b_sl;
-      logic slot_complete,slot_ok,dup_op;
+      logic slot_complete,slot_ok,dup_op,ov,ca_12,ca_21,same_dyn_or_loc,same_static_ext,all_dep_12,all_dep_21;
       ok=complete[s] && frame_o[s]>=32'd1 && frame_o[s]<=32'd31744 &&
          bindings_o[s]>=6'd1 && bindings_o[s]<=6'(ROWS) &&
          actions_o[s]>=bindings_o[s] && actions_o[s]<=6'(ROWS) &&
          views_o[s]>=6'd1 && views_o[s]<=6'(ROWS) &&
          chains_o[s]<=4'(MAX_CHAINS) && operations_o[s]<=6'(ROWS) &&
          source_lock_counts_o[s]<=6'(MAX_LOCKS);
-      unwired=1'b0;has_bank1=1'b0;has_n1_multi_chain=1'b0;has_unwired_geom=1'b0;
+      unwired=1'b0;has_bank1=1'b0;has_n1_multi_chain=1'b0;has_unwired_geom=1'b0;has_first_group1=1'b0;
       tail=1'b0;preload=1'b0;op_seed=1'b0;op_mac=1'b0;op_drain=1'b0;
       has_seed='0;has_mac='0;has_drain='0;has_tk1='0;has_tk2='0;has_preload='0;
       phase_owned='0;produced_ev='0;used_bindings='0;ready_ev='0;
@@ -454,19 +478,25 @@ module cu_exec_tables
         ev_deps[r]='0;phase_ev_masks[r]='0;phase_ev[r]='0;phase_chain_cnt[r]='0;phase_inst[r]=64'd0;
       end
       for(int c=0;c<MAX_CHAINS;c++) begin
-        reach_from_phase[c]='0;chain_ev[c]='0;chain_slot_raw[c]=64'd0;chain_slot_bit[c]=1'b0;
-        slot_sources[c]='0;
+        reach_from_phase[c]='0;chain_reach[c]='0;chain_ev[c]='0;reach_to[c]='0;
+        chain_slot_raw[c]=64'd0;chain_slot_bit[c]=1'b0;
+        slot_sources[c]='0;slot_chain_binds[c]='0;
       end
       for(int sl=0;sl<MAX_LOCKS;sl++) begin
-        actual_cmask[sl]=64'd0;actual_reads[sl]=64'd0;
+        actual_cmask[sl]=64'd0;actual_reads[sl]=64'd0;actual_sides[sl]='0;
+        lock_min_ph[sl]=6'h3f;lock_max_ph[sl]=6'd0;lock_pmask[sl]='0;
+        lock_first_ch[sl]=4'd0;after_all[sl]='0;
+        slot_locks[sl]='0;
       end
+      valid_ch_mask='0;cm1='0;cm2='0;
       next_reach='0;brow='0;act='0;arow='0;ch='0;vrow='0;va='0;vb='0;wvrow='0;
-      op='0;op_prev='0;lk='0;lka='0;lkb='0;op_ch='0;prev_ch='0;op_mode=R5_NONE;
+      op='0;op_prev='0;lk='0;lka='0;lkb='0;lk2='0;op_ch='0;prev_ch='0;op_mode=R5_NONE;
       a_row=64'd0;b_row=64'd0;a_span=64'd0;b_span=64'd0;a_base=64'd0;b_base=64'd0;
       v_end=64'd0;tail_k=64'd0;foff=64'd0;flen=64'd0;a_ev_u=64'd0;
       pref=64'd0;v_idx=64'd0;dm=64'd0;cmask=64'd0;ereads=64'd0;
       a_sk=64'd0;a_sl=64'd0;b_sk=64'd0;b_sl=64'd0;
       slot_complete=1'b0;slot_ok=1'b0;dup_op=1'b0;slot_stream=1'b0;
+      ov=1'b0;ca_12=1'b0;ca_21=1'b0;same_dyn_or_loc=1'b0;same_static_ext=1'b0;all_dep_12=1'b0;all_dep_21=1'b0;
       if(ok) begin
         for(int r=0;r<ROWS;r++) begin
           if(r<int'(bindings_o[s])) begin
@@ -642,6 +672,7 @@ module cu_exec_tables
                 for(int w=8;w<24;w++) if(ch[w]!=64'd0) ok=1'b0;
               end else begin
                 has_preload[c]=1'b1;
+                if(ch[19]==64'd1) has_first_group1=1'b1;
                 a_row=ch[3]<<1;
                 b_row=ch[4]<<1;
                 a_sk=ch[20];a_sl=ch[21];b_sk=ch[22];b_sl=ch[23];
@@ -686,8 +717,10 @@ module cu_exec_tables
                        b_base<lkb[3] || (b_base-lkb[3])>lkb[4] || b_span>lkb[4]-(b_base-lkb[3]))
                       ok=1'b0;
                     actual_cmask[a_sl[4:0]][c]=1'b1;
+                    actual_sides[a_sl[4:0]][2*c]=1'b1;
                     actual_reads[a_sl[4:0]]=actual_reads[a_sl[4:0]]+ch[5];
                     actual_cmask[b_sl[4:0]][c]=1'b1;
+                    actual_sides[b_sl[4:0]][2*c+1]=1'b1;
                     actual_reads[b_sl[4:0]]=actual_reads[b_sl[4:0]]+ch[5];
                   end
                 end
@@ -783,7 +816,7 @@ module cu_exec_tables
           end
         end
       end
-      unwired=last_use_enable_o[s] || (|has_preload) || (source_lock_counts_o[s]!=6'd0) ||
+      unwired=last_use_enable_o[s] || has_first_group1 ||
               has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
       slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
       table_complete_o[s]=slot_complete;
@@ -791,7 +824,149 @@ module cu_exec_tables
       table_unwired_o[s]=unwired;
       slot_ok=exec_i && slot_complete && ok && !unwired;
       supported_o[s]=slot_ok;
-      slot_stream=1'b0;
+      slot_stream=slot_ok && (|has_preload);
+      if(slot_ok) begin
+        // Forward transitive event reachability per chain for causal lock ordering.
+        valid_ch_mask='0;
+        for(int c=0;c<MAX_CHAINS;c++) begin
+          valid_ch_mask[c]=(c<int'(chains_o[s]));
+          chain_reach[c]=valid_ch_mask[c] ? (32'd1<<chain_ev[c]) : 32'd0;
+          if(valid_ch_mask[c]) begin
+            // verilator unroll_disable
+            for(int step=0;step<ROWS;step++) begin
+              next_reach=chain_reach[c];
+              for(int e=0;e<ROWS;e++) begin
+                next_reach[e]=next_reach[e] |
+                    ((e<int'(actions_o[s])) && |(ev_deps[e] & chain_reach[c]));
+              end
+              chain_reach[c]=next_reach;
+            end
+          end
+        end
+        for(int c=0;c<MAX_CHAINS;c++) begin
+          if(c<int'(chains_o[s])) begin
+            ch=chains[s][c];
+            slot_sources[c].valid=ch[1][0];
+            slot_sources[c].slot=chain_slot_bit[c];
+            slot_sources[c].phase=ch[0][5:0];
+            slot_sources[c].k=ch[5][31:0];
+            if(ch[1][0]) begin
+              va=views[s][ch[9][4:0]];
+              vb=views[s][ch[10][4:0]];
+              a_base=va[0]+ch[11];
+              b_base=vb[0]+ch[12];
+              slot_sources[c].slice_k=ch[8][5:0];
+              slot_sources[c].src[0]='{
+                base:a_base[31:0],
+                stride:ch[13][31:0],
+                pc_begin:ch[15][31:0],
+                pc_end:ch[16][31:0],
+                bytes:{ch[3][4:0],1'b0},
+                writable:va[5][0],
+                view_begin:va[2][31:0],
+                view_end:va[3][31:0]
+              };
+              slot_sources[c].src[1]='{
+                base:b_base[31:0],
+                stride:ch[14][31:0],
+                pc_begin:ch[17][31:0],
+                pc_end:ch[18][31:0],
+                bytes:{ch[4][4:0],1'b0},
+                writable:vb[5][0],
+                view_begin:vb[2][31:0],
+                view_end:vb[3][31:0]
+              };
+              slot_chain_binds[c]='{
+                a_kind:ch[20][0],
+                a_lock:ch[21][4:0],
+                b_kind:ch[22][0],
+                b_lock:ch[23][4:0],
+                first_group:ch[19][0]
+              };
+            end
+          end
+        end
+        for(int sl=0;sl<MAX_LOCKS;sl++) begin
+          if(sl<int'(source_lock_counts_o[s])) begin
+            lk=source_locks[s][sl];
+            pref=lk[1];
+            for(int c=MAX_CHAINS-1;c>=0;c--) begin
+              if(c<int'(chains_o[s]) && lk[6][c]) begin
+                lock_first_ch[sl]=c[3:0];
+                lock_pmask[sl][chains[s][c][0][3:0]]=1'b1;
+                if(chains[s][c][0][5:0]<lock_min_ph[sl]) lock_min_ph[sl]=chains[s][c][0][5:0];
+                if(chains[s][c][0][5:0]>lock_max_ph[sl]) lock_max_ph[sl]=chains[s][c][0][5:0];
+              end
+            end
+            slot_locks[sl].valid=1'b1;
+            slot_locks[sl].producer_kind=lk[0][0];
+            slot_locks[sl].producer_ref=pref[4:0];
+            slot_locks[sl].view_idx=lk[2][4:0];
+            slot_locks[sl].frame_offset=lk[3][31:0];
+            slot_locks[sl].byte_length=lk[4][31:0];
+            slot_locks[sl].depends_mask=lk[5][31:0];
+            slot_locks[sl].consumer_mask=lk[6][9:0];
+            slot_locks[sl].consumer_sides=actual_sides[sl];
+            slot_locks[sl].expected_reads=lk[7][36:0];
+            slot_locks[sl].phase_mask=lock_pmask[sl];
+            slot_locks[sl].max_phase=lock_max_ph[sl];
+            slot_locks[sl].first_chain=lock_first_ch[sl];
+            if(!lk[0][0]) begin
+              arow=actions[s][pref[4:0]];
+              slot_locks[sl].move_event=arow[12][4:0];
+              slot_locks[sl].is_dynamic=arow[4][0];
+              slot_locks[sl].writer_base=arow[7][31:0];
+              slot_locks[sl].writer_len=arow[8][31:0];
+            end else begin
+              wvrow=views[s][pref[4:0]];
+              slot_locks[sl].writer_base=wvrow[0][31:0];
+              slot_locks[sl].writer_len=wvrow[1][31:0];
+              slot_locks[sl].writer_pc_begin=wvrow[2][31:0];
+              slot_locks[sl].writer_pc_end=wvrow[3][31:0];
+            end
+          end
+        end
+        for(int c2=0;c2<MAX_CHAINS;c2++) begin
+          reach_to[c2]='0;
+          for(int c1=0;c1<MAX_CHAINS;c1++) begin
+            reach_to[c2][c1]=valid_ch_mask[c1] && valid_ch_mask[c2] &&
+                             (c1!=c2) && chain_reach[c1][chain_ev[c2]];
+          end
+        end
+        // verilator unroll_disable
+        for(int sl=0;sl<MAX_LOCKS;sl++) begin
+          cm1=source_locks[s][sl][6][MAX_CHAINS-1:0] & valid_ch_mask;
+          after_all[sl]='0;
+          for(int c2=0;c2<MAX_CHAINS;c2++) begin
+            after_all[sl][c2]=((cm1 & ~reach_to[c2])=='0);
+          end
+        end
+        // verilator unroll_disable
+        for(int sl=0;sl<MAX_LOCKS;sl++) begin
+          if(sl<int'(source_lock_counts_o[s])) begin
+            lk=source_locks[s][sl];
+            cm1=lk[6][MAX_CHAINS-1:0] & valid_ch_mask;
+            // verilator unroll_disable
+            for(int sl2=0;sl2<MAX_LOCKS;sl2++) begin
+              lk2=source_locks[s][sl2];
+              cm2=lk2[6][MAX_CHAINS-1:0] & valid_ch_mask;
+              ov=(lk[3] < lk2[3]+lk2[4]) && (lk2[3] < lk[3]+lk[4]);
+              all_dep_12=((cm2 & ~after_all[sl])=='0);
+              all_dep_21=((cm1 & ~after_all[sl2])=='0);
+              ca_12=(lock_min_ph[sl2]>lock_max_ph[sl]) || all_dep_12;
+              ca_21=(lock_min_ph[sl]>lock_max_ph[sl2]) || all_dep_21;
+              same_dyn_or_loc=(lk[0]==lk2[0]) && (lk[1]==lk2[1]) && (lk[2]==lk2[2]) &&
+                              (lk[3]==lk2[3]) && (lk[4]==lk2[4]) &&
+                              (lk[0][0] || slot_locks[sl].is_dynamic);
+              same_static_ext=!lk[0][0] && !lk2[0][0] && (lk[1]==lk2[1]) &&
+                              !slot_locks[sl].is_dynamic;
+              slot_locks[sl].temporal_excl_mask[sl2]=
+                  (sl2<int'(source_lock_counts_o[s])) && (sl2!=sl) && !same_static_ext &&
+                  ov && (ca_12 || ca_21 || same_dyn_or_loc);
+            end
+          end
+        end
+      end
     end
   end
   always_comb begin : g_v4_active_cam

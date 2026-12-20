@@ -1,12 +1,11 @@
 --- a/top/cu_exec_tables.sv
 +++ b/top/cu_exec_tables.sv
-@@ -782,7 +782,7 @@
+@@ -816,7 +816,7 @@
            end
          end
        end
--      unwired=last_use_enable_o[s] || (|has_preload) || (source_lock_counts_o[s]!=6'd0) ||
--              has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
-+      unwired=(|has_preload) || (source_lock_counts_o[s]!=6'd0) ||
-+              has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
+-      unwired=last_use_enable_o[s] || has_first_group1 ||
++      unwired=has_first_group1 ||
+               has_unwired_geom || (INSTANCES==1 && (has_bank1 || has_n1_multi_chain));
        slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
        table_complete_o[s]=slot_complete;

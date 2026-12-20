@@ -1,0 +1,11 @@
+--- a/memory/cu_v4_source_lock_gate.sv
++++ b/memory/cu_v4_source_lock_gate.sv
+@@ -39,7 +39,7 @@
+   wire ext_req_ok = !lock_kind_i && (ext_can_cont || ext_can_init);
+ 
+   wire loc_can_cont = lock_active_i && rem_nz_i && deps_latched_i;
+-  wire loc_can_init = !lock_active_i && !lock_done_now_i && !overlap_conflict_i && deps_met_i;
++  wire loc_can_init = !lock_active_i && !lock_done_now_i && !overlap_conflict_i;
+   wire loc_req_ok = lock_kind_i && (loc_can_cont || loc_can_init);
+ 
+   wire req_ok = kind_match && geom_win_ok_i && (ext_req_ok || loc_req_ok);

@@ -475,8 +475,12 @@ _CU_EXEC_VOPTS = [
 verilog_library(
     name = "nexus_cu_v4_exec_rtl",
     srcs = [
+        "memory/cu_v4_source_lock_gate.sv",
         "top/cu_v4_entry_gate.sv",
         "top/cu_v4_probe_pack.sv",
+    ],
+    hdrs = [
+        "scalar/cu_v4_slice.svh",
     ],
     deps = [":nexus_cu_exec_rtl"],
 )

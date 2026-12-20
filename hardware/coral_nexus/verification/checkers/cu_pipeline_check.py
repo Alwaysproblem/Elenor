@@ -1244,3 +1244,43 @@ def require_slice_overlap(report: dict) -> None:
       ):
         fail("invalid or unordered adjacent-slice L/M witness")
       previous = edge
+
+
+def v4_validate_preload_provenance(
+  policy: dict,
+  *,
+  chain: int,
+  side: str,
+  producer_kind: str,
+  source_lock_id: int,
+  move_txn: int,
+  observed_inbound_txns: set[int] | frozenset[int] | None = None,
+) -> None:
+  """Validate one V4 preload event's (producer_kind, source_lock_id, move_txn) against policy.
+
+  Note: MFE `txn_id` is 0-indexed (the first accepted inbound MOVE on a Tile gets `txn_id = 0`),
+  so `move_txn == 0` is legal for `external_move` and cross-checked against `observed_inbound_txns`
+  when supplied. `local_frame` strictly requires `move_txn == 0`.
+  """
+  from hardware.coral_nexus.verification.checkers.cu_slice_program import v4_chain_source_lock_bindings
+
+  bindings = v4_chain_source_lock_bindings(policy)
+  expected = bindings.get((chain, side))
+  if expected is None:
+    fail(f"V4 preload provenance for non-preload chain {chain} side {side}")
+  exp_kind, exp_lock = expected
+  if producer_kind != exp_kind or source_lock_id != exp_lock:
+    fail(
+      f"V4 chain {chain} side {side}: expected ({exp_kind}, lock {exp_lock}), "
+      f"got ({producer_kind}, lock {source_lock_id})"
+    )
+  if type(move_txn) is not int or not 0 <= move_txn < (1 << 32):
+    fail(f"V4 lock {source_lock_id} invalid uint32 move_txn {move_txn!r}")
+  if producer_kind == "local_frame" and move_txn != 0:
+    fail(f"V4 local_frame lock {source_lock_id} forged non-zero move_txn {move_txn:#x}")
+  if (
+    producer_kind == "external_move"
+    and observed_inbound_txns is not None
+    and move_txn not in observed_inbound_txns
+  ):
+    fail(f"V4 external_move lock {source_lock_id} move_txn {move_txn:#x} absent from inbound moves")

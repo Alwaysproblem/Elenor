@@ -908,6 +908,18 @@ wire [1:0]  cncu_v4_vrsp_status [CONTEXT_COUNT] /*verilator public_flat*/;
 wire [31:0] cncu_v4_vrsp_data [CONTEXT_COUNT][8] /*verilator public_flat*/;
 wire [87:0] cncu_v4_vrsp_owner [CONTEXT_COUNT] /*verilator public_flat*/;
 wire        cncu_v4_half_release /*verilator public_flat*/ = u_cu_ingress.half_release;
+wire        cncu_v4_rsp_is_preload /*verilator public_flat*/ = u_cu_ingress.rsp_is_preload;
+wire        cncu_v4_rsp_src_kind /*verilator public_flat*/ = u_cu_ingress.rsp_source_kind;
+wire [5:0]  cncu_v4_rsp_src_lock /*verilator public_flat*/ = u_cu_ingress.rsp_source_lock_id;
+wire        cncu_v4_rsp_side /*verilator public_flat*/ = u_cu_ingress.rsp_side_obs;
+wire [31:0] cncu_v4_rsp_move_txn /*verilator public_flat*/ = u_cu_ingress.rsp_move_txn;
+wire        cncu_v4_rsp_ctx /*verilator public_flat*/ = u_cu_ingress.rsp_ctx_obs;
+wire        cncu_v4_fill_is_preload /*verilator public_flat*/ = u_cu_ingress.fill_is_preload;
+wire        cncu_v4_fill_src_kind /*verilator public_flat*/ = u_cu_ingress.fill_source_kind;
+wire [5:0]  cncu_v4_fill_src_lock /*verilator public_flat*/ = u_cu_ingress.fill_source_lock_id;
+wire        cncu_v4_fill_side /*verilator public_flat*/ = u_cu_ingress.fill_side;
+wire [31:0] cncu_v4_fill_move_txn /*verilator public_flat*/ = u_cu_ingress.fill_move_txn;
+wire        cncu_v4_fill_ctx /*verilator public_flat*/ = u_cu_ingress.fill_ctx_obs;
 
 for (genvar v4c = 0; v4c < CONTEXT_COUNT; v4c++) begin : g_v4_probe_w4
   assign cncu_v4_sreq_fire[v4c]  = lsu_req_valid[v4c] && lsu_req_ready[v4c];
@@ -1151,7 +1163,15 @@ wire [31:0]              cncu_v4_pe_eff_lanes [V4_PROBE_INST][`NUM_BLK] /*verila
 `ifndef CN_CU_MULTI
 // N=1 operand store, VME returns, and real MT drain (zvtCtrl.isMv2Rvv) taps.
 wire        cncu_v4_n1_fill_fire /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_fire;
+wire        cncu_v4_n1_fill_ctx /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_ctx_i;
+wire [15:0] cncu_v4_n1_fill_gen /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_gen_i;
+wire        cncu_v4_n1_fill_side /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_side_i;
+wire [31:0] cncu_v4_n1_fill_txn /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_txn_i;
 wire        cncu_v4_n1_l_fire /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_fire;
+wire        cncu_v4_n1_l_ctx /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_ctx;
+wire [15:0] cncu_v4_n1_l_gen /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_gen;
+wire        cncu_v4_n1_l_side /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_side;
+wire [31:0] cncu_v4_n1_l_txn /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_txn;
 wire        cncu_v4_n1_l_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_group;
 wire [5:0]  cncu_v4_n1_l_block /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_block;
 wire [4:0]  cncu_v4_n1_l_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_row;

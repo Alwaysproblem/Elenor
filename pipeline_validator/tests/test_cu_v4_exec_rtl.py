@@ -765,6 +765,108 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
   assert _c11_stage_check(c11_v4_exec_lib, raw_n4_dual, 256, 4) == (0, 0)
   assert _c11_exec_check(c11_v4_exec_lib, raw_n4_dual, 256, 4) == (0, 0)
 
+  # V4-11: preload=1 with first_group=0 (both ext and local source locks) is wired on N=1 & N=4,
+  # whereas preload=1 with first_group=1 remains unwired (CN_ERR_ABI=4, 21) until V4-12.
+  def _minimal_preload_v4_table(*, instances: int, first_group: int, local_b: bool) -> bytes:
+    locks = [
+      (0, 0, 0, 0, 1024, 1, 1, 32),
+      (
+        1 if local_b else 0,
+        1 if local_b else 0,
+        1 if local_b else 0,
+        1024,
+        1024,
+        0 if local_b else 1,
+        1,
+        32,
+      ),
+    ]
+    if not local_b:
+      locks[1] = (0, 0, 0, 1024, 1024, 1, 1, 32)
+    doc: dict[str, Any] = {
+      "header": {
+        "frame_bytes": 4096,
+        "stack_low": 0,
+        "stack_top": 0,
+        "task_pairs": 1,
+        "bindings": 1,
+        "actions": 3,
+        "operations": 3,
+        "views": 2 if local_b else 1,
+        "chains": 1,
+        "last_use_enable": 0,
+        "last_use_phase": 0,
+        "last_use_wait_mask": 0,
+        "source_locks": 2,
+      },
+      "bindings": [{"readable": 1, "writable": 0, "byte_length": 2048}],
+      "actions": [
+        {
+          "inbound": 1, "outbound": 0, "phase": 0, "chain": 0, "dynamic": 0, "binding": 0,
+          "l2_offset": 0, "frame_offset": 0, "byte_length": 2048,
+          "instances": 0, "logical_slot": 0, "bank": 0, "event": 0, "after": 0,
+        },
+        {
+          "inbound": 0, "outbound": 0, "phase": 1, "chain": 0, "dynamic": 0, "binding": 0,
+          "l2_offset": 0, "frame_offset": 0, "byte_length": 0,
+          "instances": 1, "logical_slot": 0, "bank": 0, "event": 1, "after": 1,
+        },
+        {
+          "inbound": 0, "outbound": 0, "phase": 0, "chain": 1, "dynamic": 0, "binding": 0,
+          "l2_offset": 0, "frame_offset": 0, "byte_length": 0,
+          "instances": 0, "logical_slot": 0, "bank": 0, "event": 2, "after": 2,
+        },
+      ],
+      "operations": [
+        {
+          "chain": 0, "seed": 1, "mac": 0, "drain": 0,
+          "pc_begin": 4, "pc_end": 8, "mtype": 16417, "vtype": 210,
+        },
+        {
+          "chain": 0, "seed": 0, "mac": 1, "drain": 0,
+          "pc_begin": 8, "pc_end": 12, "mtype": 16450, "vtype": 457,
+        },
+        {
+          "chain": 0, "seed": 0, "mac": 0, "drain": 1,
+          "pc_begin": 12, "pc_end": 16, "mtype": 16417, "vtype": 210,
+        },
+      ],
+      "views": (
+        [
+          {"offset": 0, "byte_length": 1024, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 0},
+          {"offset": 1024, "byte_length": 1024, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 1},
+        ]
+        if local_b
+        else [
+          {"offset": 0, "byte_length": 2048, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 0},
+        ]
+      ),
+      "chains": [
+        {
+          "phase": 0, "preload": 1, "tail": 0, "m": 16, "n": 16, "k": 32,
+          "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32,
+          "a_view": 0, "b_view": 1 if local_b else 0,
+          "a_offset": 0, "b_offset": 0 if local_b else 1024,
+          "a_stride": 32, "b_stride": 32,
+          "load_a_begin": 16, "load_a_end": 20, "load_b_begin": 20, "load_b_end": 24,
+          "first_group": first_group,
+          "a_source_kind": 0, "a_source_lock": 0,
+          "b_source_kind": 1 if local_b else 0, "b_source_lock": 1,
+        }
+      ],
+      "source_locks": locks,
+    }
+    return _pack_raw_v4_table(doc)
+
+  for inst in (1, 4):
+    for loc_b in (False, True):
+      raw_pre = _minimal_preload_v4_table(instances=inst, first_group=0, local_b=loc_b)
+      assert _c11_stage_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
+      assert _c11_exec_check(c11_v4_exec_lib, raw_pre, 256, inst) == (0, 0)
+    raw_fg1 = _minimal_preload_v4_table(instances=inst, first_group=1, local_b=True)
+    assert _c11_stage_check(c11_v4_exec_lib, raw_fg1, 256, inst) == (0, 0)
+    assert _c11_exec_check(c11_v4_exec_lib, raw_fg1, 256, inst) == (cu.CN_ERR_ABI, 21)
+
   # Structural negative vectors keep exact frozen 1..20 refusal classes (never 21).
   for vec in kv["negative_binary_vectors"]:
     raw_neg = base64.b64decode(vec["table_b64"])

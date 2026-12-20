@@ -164,6 +164,14 @@ struct CuV4ProbeState {
   };
   V4TaskOwner task_map[16];
   uint32_t task_map_next = 0u;
+  struct V4StagedPreload {
+    bool valid = false;
+    bool is_local = false;
+    uint32_t lock_id = 0u;
+    uint32_t side = 0u;
+    uint32_t move_txn = 0u;
+  };
+  V4StagedPreload staged_preload[4];
 };
 
 namespace {
@@ -274,7 +282,10 @@ void v4_tick_w4_payload(CuV4ProbeState& st, Root* root, uint64_t edge) {
   auto emit_row = [&](auto&& write_owner, uint64_t fgen, const char* kind,
                       uint64_t req_id, int bank, uint32_t addr,
                       uint64_t bmask, uint64_t ben, const std::string& phex,
-                      unsigned rstat, unsigned vis, unsigned lrc) {
+                      unsigned rstat, unsigned vis, unsigned lrc,
+                      const char* prod_kind = nullptr, int src_lock = -1,
+                      bool has_mtxn = false, uint32_t mtxn = 0u,
+                      const char* pside = nullptr) {
     if (!v4_stream_edge_open(s, edge, 1u)) {
       s.overflow = true;
       return;
@@ -294,7 +305,16 @@ void v4_tick_w4_payload(CuV4ProbeState& st, Root* root, uint64_t edge) {
         << "\",\"payload_hex\":\"" << phex
         << "\",\"resp_status\":" << rstat
         << ",\"visible\":" << vis
-        << ",\"last_reader_close\":" << lrc << '}';
+        << ",\"last_reader_close\":" << lrc;
+    if (prod_kind != nullptr) {
+      out << ",\"producer_kind\":\"" << prod_kind << "\",\"source_lock_id\":";
+      if (src_lock < 0) out << "null"; else out << src_lock;
+      out << ",\"move_txn\":";
+      if (!has_mtxn) out << "null"; else out << '"' << v4_hex_u32(mtxn) << '"';
+      out << ",\"preload_side\":";
+      if (pside == nullptr) out << "null"; else out << '"' << pside << '"';
+    }
+    out << '}';
     v4_stream_write_row(s, out.str());
   };
 
@@ -399,12 +419,32 @@ void v4_tick_w4_payload(CuV4ProbeState& st, Root* root, uint64_t edge) {
       uint32_t w[8];
       for (size_t i = 0; i < 8u; ++i) w[i] = V4_TAP(vrsp_data)[c][i];
       const uint32_t bm = V4_TAP(vrsp_bmask)[c];
-      const unsigned lrc = (!is_wr && V4_TAP(half_release)) ? 1u : 0u;
+      const bool is_pre = (!is_wr) && (V4_TAP(rsp_is_preload) != 0) &&
+                          (static_cast<uint32_t>(V4_TAP(rsp_ctx)) == c);
+      const unsigned lrc = (is_pre && V4_TAP(half_release)) ? 1u : 0u;
+      const char* pkind = nullptr;
+      int slock = -1;
+      bool has_mtxn = false;
+      uint32_t mtxn = 0u;
+      const char* pside = nullptr;
+      if (!is_wr) {
+        if (is_pre) {
+          const bool loc = (V4_TAP(rsp_src_kind) != 0);
+          pkind = loc ? "local_frame" : "external_move";
+          slock = static_cast<int>(V4_TAP(rsp_src_lock));
+          has_mtxn = true;
+          mtxn = loc ? 0u : static_cast<uint32_t>(V4_TAP(rsp_move_txn));
+          pside = (V4_TAP(rsp_side) != 0) ? "B" : "A";
+        } else {
+          pkind = "bypass";
+        }
+      }
       emit_row([&](std::ostream& o) { v4_owner_for_ctx(o, root, sl, gn, true); },
                v4_frame_gen_for_ctx(root, c), "vec_rsp",
                (static_cast<uint64_t>(sq) << 8) | sb, -1, V4_TAP(vrsp_addr)[c],
                bm, bm, is_wr ? "" : v4_hex_bytes_u32_le(w, 8u), st_code,
-               (is_wr && st_code == 0u) ? 1u : 0u, lrc);
+               (is_wr && st_code == 0u) ? 1u : 0u, lrc,
+               pkind, slock, has_mtxn, mtxn, pside);
     }
   }
 
@@ -684,7 +724,10 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
     auto emit_st = [&](auto&& write_owner, int chain, int bank, int ogrp,
                        uint64_t ggen, int kcur, uint64_t amask, uint32_t eff,
                        const char* kind, int drow, uint32_t dword,
-                       int pe_blk, unsigned diag_zc, uint32_t smask) {
+                       int pe_blk, unsigned diag_zc, uint32_t smask,
+                       const char* prod_kind = nullptr, int src_lock = -1,
+                       bool has_mtxn = false, uint32_t mtxn = 0u,
+                       const char* pside = nullptr) {
       if (!v4_stream_edge_open(s, edge, 1u)) {
         s.overflow = true;
         return;
@@ -710,7 +753,16 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       write_stall_array(out, smask);
       out << ",\"stall_mask\":\"" << v4_hex_u32(smask) << "\",\"pe_block\":";
       if (pe_blk < 0) out << "null"; else out << pe_blk;
-      out << ",\"diag_zero_or_cancel\":" << diag_zc << '}';
+      out << ",\"diag_zero_or_cancel\":" << diag_zc;
+      if (prod_kind != nullptr) {
+        out << ",\"producer_kind\":\"" << prod_kind << "\",\"source_lock_id\":";
+        if (src_lock < 0) out << "null"; else out << src_lock;
+        out << ",\"move_txn\":";
+        if (!has_mtxn) out << "null"; else out << '"' << v4_hex_u32(mtxn) << '"';
+        out << ",\"preload_side\":";
+        if (pside == nullptr) out << "null"; else out << '"' << pside << '"';
+      }
+      out << '}';
       v4_stream_write_row(s, out.str());
     };
 
@@ -719,33 +771,63 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
     if (CU_TAP(fill_fire) & bit) {
       const uint32_t fc = CU_TAP(fill_ctx)[p];
       const uint32_t fg = CU_TAP(fill_group)[p];
+      const bool pre_ok = (V4_TAP(fill_is_preload) != 0);
+      const bool loc = pre_ok ? (V4_TAP(fill_src_kind) != 0) : (CU_TAP(fill_txn)[p] == 0u);
+      const int slock = pre_ok ? static_cast<int>(V4_TAP(fill_src_lock)) : -1;
+      const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(CU_TAP(fill_txn)[p]);
+      const uint32_t fside = CU_TAP(fill_side)[p] ? 1u : 0u;
+      if (p < 4u) {
+        st.staged_preload[p] = {true, loc, pre_ok ? static_cast<uint32_t>(slock) : 0u, fside, mtxn};
+      }
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, fc, CU_TAP(fill_gen)[p], true); },
               static_cast<int>(CU_TAP(fill_block)[p]), -1, static_cast<int>(fg),
               V4_TAP(inst_ggen)[p][fg], static_cast<int>(CU_TAP(fill_row)[p]),
-              0ull, 0u, "preload_fill", -1, 0u, -1, 0u, stall_mask);
+              0ull, 0u, "preload_fill", -1, 0u, -1, 0u, stall_mask,
+              loc ? "local_frame" : "external_move", slock, true, mtxn, fside ? "B" : "A");
     }
     if (CU_TAP(l_fire) & bit) {
       const uint32_t lc = CU_TAP(l_ctx)[p];
       const uint32_t lg = CU_TAP(l_group)[p];
+      const bool has_st = (p < 4u) && st.staged_preload[p].valid;
+      const bool loc = has_st ? st.staged_preload[p].is_local : (CU_TAP(l_txn)[p] == 0u);
+      const int slock = has_st ? static_cast<int>(st.staged_preload[p].lock_id) : -1;
+      const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(CU_TAP(l_txn)[p]);
+      const uint32_t lside = CU_TAP(l_side)[p] ? 1u : 0u;
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, lc, CU_TAP(l_gen)[p], true); },
               static_cast<int>(CU_TAP(l_block)[p]), -1, static_cast<int>(lg),
               V4_TAP(inst_ggen)[p][lg], static_cast<int>(CU_TAP(l_row)[p]),
-              0ull, 0u, "preload_l_write", -1, CU_TAP(l_data)[p], -1, 0u, stall_mask);
+              0ull, 0u, "preload_l_write", -1, CU_TAP(l_data)[p], -1, 0u, stall_mask,
+              loc ? "local_frame" : "external_move", slock, true, mtxn, lside ? "B" : "A");
     }
 #else
     if (V4_TAP(n1_fill_fire)) {
+      const uint32_t fc = V4_TAP(n1_fill_ctx) ? 1u : 0u;
       const uint32_t fg = V4_TAP(n1_fill_group) ? 1u : 0u;
-      emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, owner_c, 0u, false); },
+      const bool pre_ok = (V4_TAP(fill_is_preload) != 0);
+      const bool loc = pre_ok ? (V4_TAP(fill_src_kind) != 0) : (V4_TAP(n1_fill_txn) == 0u);
+      const int slock = pre_ok ? static_cast<int>(V4_TAP(fill_src_lock)) : -1;
+      const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(V4_TAP(n1_fill_txn));
+      const uint32_t fside = V4_TAP(n1_fill_side) ? 1u : 0u;
+      st.staged_preload[0] = {true, loc, pre_ok ? static_cast<uint32_t>(slock) : 0u, fside, mtxn};
+      emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, fc, V4_TAP(n1_fill_gen), true); },
               static_cast<int>(V4_TAP(n1_fill_block)), 0, static_cast<int>(fg),
               V4_TAP(inst_ggen)[0][fg], static_cast<int>(V4_TAP(n1_fill_row)),
-              0ull, 0u, "preload_fill", -1, 0u, -1, 0u, stall_mask);
+              0ull, 0u, "preload_fill", -1, 0u, -1, 0u, stall_mask,
+              loc ? "local_frame" : "external_move", slock, true, mtxn, fside ? "B" : "A");
     }
     if (V4_TAP(n1_l_fire)) {
+      const uint32_t lc = V4_TAP(n1_l_ctx) ? 1u : 0u;
       const uint32_t lg = V4_TAP(n1_l_group) ? 1u : 0u;
-      emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, owner_c, 0u, false); },
+      const bool has_st = st.staged_preload[0].valid;
+      const bool loc = has_st ? st.staged_preload[0].is_local : (V4_TAP(n1_l_txn) == 0u);
+      const int slock = has_st ? static_cast<int>(st.staged_preload[0].lock_id) : -1;
+      const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(V4_TAP(n1_l_txn));
+      const uint32_t lside = V4_TAP(n1_l_side) ? 1u : 0u;
+      emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, lc, V4_TAP(n1_l_gen), true); },
               static_cast<int>(V4_TAP(n1_l_block)), 0, static_cast<int>(lg),
               V4_TAP(inst_ggen)[0][lg], static_cast<int>(V4_TAP(n1_l_row)),
-              0ull, 0u, "preload_l_write", -1, V4_TAP(n1_l_data), -1, 0u, stall_mask);
+              0ull, 0u, "preload_l_write", -1, V4_TAP(n1_l_data), -1, 0u, stall_mask,
+              loc ? "local_frame" : "external_move", slock, true, mtxn, lside ? "B" : "A");
     }
 #endif
 

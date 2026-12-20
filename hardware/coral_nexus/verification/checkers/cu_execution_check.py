@@ -797,3 +797,18 @@ def check_r5_delivery(
       "ranges": reuse_ranges,
     }
   return result, slices, reuse_report
+
+
+def v4_source_lock_summary(policy: dict) -> dict[str, int]:
+  """Count external_move vs local_frame source locks projected for a V4 setup_policy."""
+  from pipeline_validator.package.cu_policy_contract import project_v4_source_locks
+
+  locks = project_v4_source_locks(policy)
+  external = sum(1 for lk in locks if int(lk["producer_kind"]) == 0)
+  local = sum(1 for lk in locks if int(lk["producer_kind"]) == 1)
+  return {
+    "total_locks": len(locks),
+    "external_move_locks": external,
+    "local_frame_locks": local,
+    "expected_reads_total": sum(int(lk["expected_reads"]) for lk in locks),
+  }

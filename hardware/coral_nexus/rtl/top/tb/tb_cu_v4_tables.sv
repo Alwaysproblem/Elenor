@@ -5,8 +5,10 @@
 // and CAM identity / revocation invariants.
 `timescale 1ns/1ps
 `include "cu_r5_slice.svh"
+`include "cu_v4_slice.svh"
 module tb_cu_v4_tables;
   import cu_r5_slice_pkg::*;
+  import cu_v4_slice_pkg::*;
   bit clk, rst_n, setup, valid, slot;
   bit [10:0] idx, count;
   bit [63:0] data, epoch;
@@ -47,7 +49,7 @@ module tb_cu_v4_tables;
     .last_use_enable_o(lu_enable),.last_use_phase_o(lu_phase),
     .source_lock_counts_o(sl_counts),.last_use_wait_mask_o(lu_mask),
     .table_complete_o(table_complete),.table_struct_ok_o(table_struct_ok),
-    .table_unwired_o(table_unwired),.supported_o(supported),
+    .table_unwired_o(table_unwired),.source_locks_o(),.chain_binds_o(),.supported_o(supported),
     .move_inbound_i(1'b1),.move_offset_i(move_offset),
     .move_len_i(move_len),.move_pc_i(pc),.move_view_ok_o(move_ok),
     .sources_o(sources),.stream_o(stream_slots),
@@ -60,6 +62,7 @@ module tb_cu_v4_tables;
   wire [1:0] m_complete, m_struct_ok, m_unwired;
   wire m_stream_ready, m_fault;
   source_t m_sources[2][10];
+  v4_source_lock_t m_locks[2][32];
   cu_exec_tables #(.INSTANCES(4)) dut_m(
     .clk,.rst_n(m_rst_n),.exec_i(1'b1),.setup_fire_i(m_setup),.setup_pid_i(m_slot ? 64'd2 : 64'd1),
     .setup_ver_i(64'd7),.setup_epoch_i(64'h1_0000_0009),.setup_addr_i(m_slot ? 64'd4096 : 64'd0),
@@ -77,7 +80,7 @@ module tb_cu_v4_tables;
     .last_use_enable_o(),.last_use_phase_o(),
     .source_lock_counts_o(),.last_use_wait_mask_o(),
     .table_complete_o(m_complete),.table_struct_ok_o(m_struct_ok),
-    .table_unwired_o(m_unwired),.supported_o(m_supported),
+    .table_unwired_o(m_unwired),.source_locks_o(m_locks),.chain_binds_o(),.supported_o(m_supported),
     .move_inbound_i(1'b1),.move_offset_i(32'd0),
     .move_len_i(32'd0),.move_pc_i(32'd0),.move_view_ok_o(),
     .sources_o(m_sources),.stream_o(m_stream_slots),
@@ -168,7 +171,7 @@ module tb_cu_v4_tables;
 
   // Valid V4 1-chain preload table with 1 source lock (120 words):
   //   header(13) + 1 binding(3) + 3 actions(42) + 3 ops(24) + 1 view(6) + 1 chain(24) + 1 lock(8) = 120.
-  function automatic logic [63:0] one_chain_preload_v4(input int pos);
+  function automatic logic [63:0] one_chain_preload_v4(input int pos, input logic [63:0] fg_v);
     int row_num, field_no;
     if (pos < 13) begin
       case (pos)
@@ -209,7 +212,8 @@ module tb_cu_v4_tables;
         5: return 32; 6, 7: return 64'hffff; 8: return 16;
         9, 10: return 0; 11, 12: return 0; 13, 14: return 32;
         15: return 16; 16: return 48; 17: return 48; 18: return 80;
-        19, 20, 21, 22, 23: return 0;
+        19: return fg_v;
+        20, 21, 22, 23: return 0;
         default: return 0;
       endcase
     end
@@ -368,15 +372,23 @@ module tb_cu_v4_tables;
        !supported[0] && active == 2'b00 && lu_enable[0],
        "unwired last_use must block BOTH supported_o and active_o");
 
-    // 7. Structurally valid but UNWIRED: preload + source_lock -> table_struct_ok=1, table_unwired=1,
-    //    supported=0, active_o=0.
+    // 7a. V4-11 WIRED: preload + source_lock with first_group=0 -> supported & stream active!
     restart();
     count = 11'd120;
-    for (int i = 0; i < 120; i++) send_word(i, one_chain_preload_v4(i));
+    for (int i = 0; i < 120; i++) send_word(i, one_chain_preload_v4(i, 64'd0));
+    #1;
+    ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
+       supported[0] && active == 2'b10 && stream_slots[0] && sources[0][0].valid && sl_counts[0] == 6'd1,
+       "V4-11 preload/source_lock with first_group=0 must be wired and active");
+
+    // 7b. Structurally valid but UNWIRED (until V4-12): preload with first_group=1 -> blocked!
+    restart();
+    count = 11'd120;
+    for (int i = 0; i < 120; i++) send_word(i, one_chain_preload_v4(i, 64'd1));
     #1;
     ck(!fault && table_complete[0] && table_struct_ok[0] && table_unwired[0] &&
-       !supported[0] && active == 2'b00 && sl_counts[0] == 6'd1,
-       "unwired preload/source_lock must block BOTH supported_o and active_o");
+       !supported[0] && active == 2'b00 && !stream_slots[0] && sl_counts[0] == 6'd1,
+       "unwired first_group=1 preload must block BOTH supported_o and active_o");
 
     // 8. N=1 bank1 -> table_struct_ok=1, table_unwired=1, supported=0, active_o=0.
     restart();
@@ -406,6 +418,81 @@ module tb_cu_v4_tables;
     ck(!m_fault && m_complete[0] && m_struct_ok[0] && !m_unwired[0] &&
        m_supported[0] && m_active == 2'b10,
        "N=4 two-chain same-phase VRF with bank1 is supported and activates CAM 1");
+
+    // 10. BLOCKER-2 regression: two causally ordered overlapping locks on the SAME static external MOVE
+    //     must have temporal_excl_mask==0, whereas dynamic MOVE must have temporal_excl_mask==1.
+    begin
+      automatic logic [63:0] w[220];
+      for (int is_dyn = 0; is_dyn < 2; is_dyn++) begin
+        for (int i = 0; i < 220; i++) w[i] = 64'd0;
+        // Header (13): frame=8192, pairs=1, bindings=1, actions=5, ops=6, views=1, chains=2, locks=2 -> 196 words
+        // 13 + 3*1 + 14*5 + 8*6 + 6*1 + 24*2 + 8*2 = 13 + 3 + 70 + 48 + 6 + 48 + 16 = 204 words
+        w[0] = 64'd8192; w[3] = 64'd1; w[4] = 64'd1; w[5] = 64'd5; w[6] = 64'd6;
+        w[7] = 64'd1; w[8] = 64'd2; w[12] = 64'd2;
+        // Binding 0 (13..15): readable=1, bytes=2048
+        w[13] = 64'd1; w[15] = 64'd2048;
+        // Action 0 (16..29): inbound move, dynamic=is_dyn, binding=0, foff=0, len=1024, event=0, after=0
+        w[16] = 64'd1; w[20] = 64'(is_dyn); w[24] = 64'd1024; w[28] = 64'd0;
+        // Action 1 (30..43): phase 0, instances=1, event=1, after=0x1
+        w[32] = 64'd1; w[39] = 64'd1; w[42] = 64'd1; w[43] = 64'd1;
+        // Action 2 (44..57): chain 0, slot=0, bank=0, event=2, after=0x2
+        w[47] = 64'd1; w[56] = 64'd2; w[57] = 64'd2;
+        // Action 3 (58..71): phase 1, instances=1, event=3, after=0x4
+        w[60] = 64'd1; w[67] = 64'd1; w[70] = 64'd3; w[71] = 64'd4;
+        // Action 4 (72..85): chain 1, slot=0, bank=0, event=4, after=0x8
+        w[75] = 64'd1; w[84] = 64'd4; w[85] = 64'd8;
+        // Ops 0..2 for chain 0 (86..109), Ops 3..5 for chain 1 (110..133)
+        for (int c = 0; c < 2; c++) begin
+          for (int k = 0; k < 3; k++) begin
+            automatic int base;
+            automatic int pc_lo;
+            automatic int pc_hi;
+            base = 86 + (c * 3 + k) * 8;
+            pc_lo = 4 + (c * 3 + k) * 4;
+            pc_hi = 8 + (c * 3 + k) * 4;
+            w[base + 0] = 64'(c);
+            w[base + 1 + k] = 64'd1;
+            w[base + 4] = 64'(pc_lo);
+            w[base + 5] = 64'(pc_hi);
+            w[base + 6] = (k == 1) ? 64'd16450 : 64'd16417;
+            w[base + 7] = (k == 1) ? 64'd457 : 64'd210;
+          end
+        end
+        // View 0 (134..139): offset=0, len=1024, pc=[0..256), r=1, w=1
+        w[134] = 64'd0; w[135] = 64'd1024; w[136] = 64'd0; w[137] = 64'd256; w[138] = 64'd1; w[139] = 64'd1;
+        // Chain 0 (140..163): phase=0, preload=1, k=32, slice_k=32, a/b_view=0, locks=0/0
+        w[140] = 64'd0; w[141] = 64'd1; w[143] = 64'd16; w[144] = 64'd16; w[145] = 64'd32;
+        w[146] = 64'hffff; w[147] = 64'hffff; w[148] = 64'd32;
+        w[153] = 64'd32; w[154] = 64'd32;
+        w[155] = 64'd40; w[156] = 64'd44; w[157] = 64'd44; w[158] = 64'd48;
+        w[161] = 64'd0; w[163] = 64'd0;
+        // Chain 1 (164..187): phase=1, preload=1, k=16, slice_k=16, a/b_view=0, locks=1/1 (overlapping [0..512))
+        w[164] = 64'd1; w[165] = 64'd1; w[167] = 64'd16; w[168] = 64'd16; w[169] = 64'd16;
+        w[170] = 64'hffff; w[171] = 64'hffff; w[172] = 64'd16;
+        w[177] = 64'd32; w[178] = 64'd32;
+        w[179] = 64'd60; w[180] = 64'd64; w[181] = 64'd64; w[182] = 64'd68;
+        w[185] = 64'd1; w[187] = 64'd1;
+        // Lock 0 (188..195): ext action 0, view 0, [0..1024), deps=0x1, cmask=0b01, reads=64
+        w[188] = 64'd0; w[189] = 64'd0; w[190] = 64'd0; w[191] = 64'd0;
+        w[192] = 64'd1024; w[193] = 64'd1; w[194] = 64'd1; w[195] = 64'd64;
+        // Lock 1 (196..203): ext action 0, view 0, [0..512), deps=0x1, cmask=0b10, reads=32
+        w[196] = 64'd0; w[197] = 64'd0; w[198] = 64'd0; w[199] = 64'd0;
+        w[200] = 64'd512; w[201] = 64'd1; w[202] = 64'd2; w[203] = 64'd32;
+        m_restart();
+        m_count = 11'd204;
+        for (int i = 0; i < 204; i++) m_send_word(i, w[i]);
+        #1;
+        ck(!m_fault && m_complete[0] && m_struct_ok[0] && !m_unwired[0] && m_supported[0],
+           "2-phase overlapping ext locks must be structurally valid and supported");
+        if (is_dyn == 0) begin
+          ck(!m_locks[0][0].temporal_excl_mask[1] && !m_locks[0][1].temporal_excl_mask[0],
+             "same static external MOVE overlapping sub-slices must NOT be temporally exclusive");
+        end else begin
+          ck(m_locks[0][0].temporal_excl_mask[1] && m_locks[0][1].temporal_excl_mask[0],
+             "dynamic external MOVE causally ordered overlapping locks MUST be temporally exclusive");
+        end
+      end
+    end
 
     $display("V4_07_PASS tb_cu_v4_tables checks=%0d", checks);
     $finish;

@@ -87,6 +87,44 @@ STALL_DELIVERY_KINDS = frozenset(
 )
 
 MFE_DIRECTIONS = frozenset({"inbound", "outbound", "control"})
+V4_PRODUCER_KINDS = frozenset({"external_move", "local_frame", "bypass"})
+_V4_PROVENANCE_FIELDS = ("producer_kind", "source_lock_id", "move_txn", "preload_side")
+
+
+def _validate_v4_source_lock_fields(
+  stream: str, row: dict[str, Any], *, allow_fields: bool, allow_bypass: bool
+) -> None:
+  present = [k for k in _V4_PROVENANCE_FIELDS if k in row]
+  if not present:
+    return
+  if not allow_fields:
+    _invalid(f"{stream}: unexpected source-lock provenance fields {present}")
+  if len(present) != len(_V4_PROVENANCE_FIELDS):
+    missing = [k for k in _V4_PROVENANCE_FIELDS if k not in row]
+    _invalid(f"{stream}: incomplete source-lock provenance fields, missing {missing}")
+  pkind = row["producer_kind"]
+  if pkind not in V4_PRODUCER_KINDS or (pkind == "bypass" and not allow_bypass):
+    _invalid(f"{stream}: invalid producer_kind {pkind!r}")
+  slock = row["source_lock_id"]
+  mtxn = row["move_txn"]
+  pside = row["preload_side"]
+  if pkind == "bypass":
+    if slock is not None or mtxn is not None or pside is not None:
+      _invalid(f"{stream}: bypass row must have null source_lock_id/move_txn/preload_side")
+    if row.get("last_reader_close", 0) != 0:
+      _invalid(f"{stream}: bypass row cannot set last_reader_close=1")
+    return
+  if not _is_int(slock) or not 0 <= slock < 32:
+    _invalid(f"{stream}: source_lock_id must be int in [0, 31], got {slock!r}")
+  if not _is_hex_str(mtxn):
+    _invalid(f"{stream}: move_txn must be lossless 0x hex string, got {mtxn!r}")
+  mtxn_val = int(mtxn, 16)
+  if not 0 <= mtxn_val < (1 << 32):
+    _invalid(f"{stream}: move_txn out of uint32 range: {mtxn!r}")
+  if pkind == "local_frame" and mtxn_val != 0:
+    _invalid(f"{stream}: local_frame cannot carry non-zero move_txn {mtxn!r}")
+  if pside not in ("A", "B"):
+    _invalid(f"{stream}: preload_side must be 'A' or 'B', got {pside!r}")
 
 
 def load_v4_probe_contract(yaml_path: Path = _CONTROL_PROBE_YAML) -> dict[str, Any]:
@@ -204,6 +242,9 @@ def _validate_stream_row(
       _invalid("w4_payload: visible must be 0 or 1")
     if row["last_reader_close"] not in (0, 1) or not _is_int(row["last_reader_close"]):
       _invalid("w4_payload: last_reader_close must be 0 or 1")
+    _validate_v4_source_lock_fields(
+      "w4_payload", row, allow_fields=(row["path_kind"] == "vec_rsp"), allow_bypass=True
+    )
 
   elif stream == "w1_budget":
     if row["event_kind"] not in W1_EVENT_KINDS:
@@ -249,6 +290,12 @@ def _validate_stream_row(
       or len(set(sbits)) != len(sbits)
     ):
       _invalid("stall_and_am: stall_bits must be unique canonical stall names")
+    _validate_v4_source_lock_fields(
+      "stall_and_am",
+      row,
+      allow_fields=(row["source_delivery_kind"] in ("preload_fill", "preload_l_write")),
+      allow_bypass=False,
+    )
 
   elif stream == "uce_issue":
     _check_owner(row["owner"])

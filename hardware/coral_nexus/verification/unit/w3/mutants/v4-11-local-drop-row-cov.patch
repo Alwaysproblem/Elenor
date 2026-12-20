@@ -1,0 +1,11 @@
+--- a/memory/cu_v4_source_lock_gate.sv
++++ b/memory/cu_v4_source_lock_gate.sv
+@@ -49,7 +49,7 @@
+   assign req_fault_o   = req_fire_i && ctx_current_i && in_preload_pc_i && !req_ok;
+   assign rsp_auth_o    = ctx_current_i && kind_match && lock_active_i && rem_nz_i &&
+                          deps_latched_i &&
+-                         (!lock_kind_i ? (ext_valid_i && ext_ver_match_i) : local_row_cov_i);
++                         (!lock_kind_i ? (ext_valid_i && ext_ver_match_i) : 1'b1);
+   assign release_o     = fill_fire_i && lock_active_i && rem_is_one_i;
+   assign store_block_o = ctx_current_i &&
+                          (lock_active_i ? (!lock_kind_i || !store_older_i)

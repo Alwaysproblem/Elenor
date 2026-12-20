@@ -1,0 +1,36 @@
+{
+  "module": "cu_v4_source_lock_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "ctx_current_i", "width": 1},
+    {"name": "req_fire_i", "width": 1},
+    {"name": "in_preload_pc_i", "width": 1},
+    {"name": "side_kind_i", "width": 1},
+    {"name": "lock_valid_i", "width": 1},
+    {"name": "lock_kind_i", "width": 1},
+    {"name": "lock_done_now_i", "width": 1},
+    {"name": "deps_met_i", "width": 1},
+    {"name": "deps_latched_i", "width": 1},
+    {"name": "lock_active_i", "width": 1},
+    {"name": "rem_nz_i", "width": 1},
+    {"name": "overlap_conflict_i", "width": 1},
+    {"name": "ext_valid_i", "width": 1},
+    {"name": "ext_waited_i", "width": 1},
+    {"name": "ext_unclaimed_i", "width": 1},
+    {"name": "ext_ver_match_i", "width": 1},
+    {"name": "ext_unclaimed_active_phase_i", "width": 1},
+    {"name": "local_row_cov_i", "width": 1},
+    {"name": "geom_win_ok_i", "width": 1},
+    {"name": "store_older_i", "width": 1},
+    {"name": "fill_fire_i", "width": 1},
+    {"name": "rem_is_one_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "bypass_o", "width": 1},
+    {"name": "req_auth_o", "width": 1},
+    {"name": "req_fault_o", "width": 1},
+    {"name": "rsp_auth_o", "width": 1},
+    {"name": "release_o", "width": 1},
+    {"name": "store_block_o", "width": 1}
+  ]
+}

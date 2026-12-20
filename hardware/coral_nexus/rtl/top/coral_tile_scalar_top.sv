@@ -16,6 +16,9 @@
 `ifdef CN_CU_R5_EXEC
 `include "cu_r5_slice.svh"
 `endif
+`ifdef CN_CU_V4_EXEC
+`include "cu_v4_slice.svh"
+`endif
 module coral_tile_scalar_top
   import c033_event_pkg::*;
   import c034_reset_pkg::*;
@@ -254,6 +257,35 @@ module coral_tile_scalar_top
   logic [1:0][1:0] cu_store_valid,cu_store_hold;
   logic [1:0][1:0][15:0] cu_store_gen;
   logic [1:0][1:0][31:0] cu_store_addr,cu_store_mask;
+`ifdef CN_CU_V4_EXEC
+  logic [1:0][1:0][31:0] cu_v4_store_seq;
+  logic [CONTEXT_COUNT-1:0] cu_v4_s_vis_valid_u, cu_v4_v_vis_valid_u;
+  logic [15:0] cu_v4_s_vis_gen_u [CONTEXT_COUNT];
+  logic [31:0] cu_v4_s_vis_pc_u [CONTEXT_COUNT];
+  logic [31:0] cu_v4_s_vis_addr_u [CONTEXT_COUNT];
+  logic [2:0]  cu_v4_s_vis_bc_u [CONTEXT_COUNT];
+  logic [15:0] cu_v4_v_vis_gen_u [CONTEXT_COUNT];
+  logic [31:0] cu_v4_v_vis_pc_u [CONTEXT_COUNT];
+  logic [31:0] cu_v4_v_vis_addr_u [CONTEXT_COUNT];
+  logic [31:0] cu_v4_v_vis_mask_u [CONTEXT_COUNT];
+  logic [1:0] cu_v4_s_vis_valid, cu_v4_v_vis_valid;
+  logic [1:0][15:0] cu_v4_s_vis_gen, cu_v4_v_vis_gen;
+  logic [1:0][31:0] cu_v4_s_vis_pc, cu_v4_s_vis_addr;
+  logic [1:0][2:0]  cu_v4_s_vis_bc;
+  logic [1:0][31:0] cu_v4_v_vis_pc, cu_v4_v_vis_addr, cu_v4_v_vis_mask;
+  for (genvar v4c_vis = 0; v4c_vis < CONTEXT_COUNT; v4c_vis++) begin : g_v4_vis_pack
+    assign cu_v4_s_vis_valid[v4c_vis] = cu_v4_s_vis_valid_u[v4c_vis];
+    assign cu_v4_s_vis_gen[v4c_vis]   = cu_v4_s_vis_gen_u[v4c_vis];
+    assign cu_v4_s_vis_pc[v4c_vis]    = cu_v4_s_vis_pc_u[v4c_vis];
+    assign cu_v4_s_vis_addr[v4c_vis]  = cu_v4_s_vis_addr_u[v4c_vis];
+    assign cu_v4_s_vis_bc[v4c_vis]    = cu_v4_s_vis_bc_u[v4c_vis];
+    assign cu_v4_v_vis_valid[v4c_vis] = cu_v4_v_vis_valid_u[v4c_vis];
+    assign cu_v4_v_vis_gen[v4c_vis]   = cu_v4_v_vis_gen_u[v4c_vis];
+    assign cu_v4_v_vis_pc[v4c_vis]    = cu_v4_v_vis_pc_u[v4c_vis];
+    assign cu_v4_v_vis_addr[v4c_vis]  = cu_v4_v_vis_addr_u[v4c_vis];
+    assign cu_v4_v_vis_mask[v4c_vis]  = cu_v4_v_vis_mask_u[v4c_vis];
+  end
+`endif
   logic [3:0] cu_r5_reject;
   logic [3:0][7:0] cu_r5_vl;
   cu_r5_slice_pkg::supply_t cu_supply;
@@ -1989,6 +2021,7 @@ module coral_tile_scalar_top
     assign cu_store_mask[c][0]=lsu_req[c].owner.ctx_slot==32'(c) ?
                                (32'd1 << lsu_req[c].byte_count)-32'd1 : '0;
 `ifdef CN_CU_V4_EXEC
+    assign cu_v4_store_seq[c][0]=lsu_req[c].owner.owner_op_seq;
     assign cu_v4_wait_sread[c]=cu_exec_session_i && (cu_test_action_i < 5'(CONTEXT_COUNT)) &&
         (int'(cu_test_action_i) == c) && smem_req_valid[c] &&
         !lsu_req[c].write && !lsu_req[c].fence &&
@@ -2123,6 +2156,7 @@ module coral_tile_scalar_top
     assign cu_store_mask[c][1]=vec_req[c].owner.ctx_slot==32'(c) &&
         vec_req[c].size!=0 && vec_req[c].size<=32 ? vec_req[c].wmask : '0;
 `ifdef CN_CU_V4_EXEC
+    assign cu_v4_store_seq[c][1]=vec_req[c].owner.owner_op_seq;
     assign cu_v4_wait_vread[c]=cu_exec_session_i && (cu_test_action_i < 5'(CONTEXT_COUNT)) &&
         (int'(cu_test_action_i) == c) && cu_bridge_valid[c] && !vec_req[c].write &&
         (vec_req[c].owner.owner_op_seq == cu_test_value_i);
@@ -2227,7 +2261,20 @@ module coral_tile_scalar_top
     .outstanding_o(lsu_outstanding), .accepted_o(), .terminal_o(lsu_terminal_c),
     .wait_bank_o(), .wait_mshr_o(), .stale_o(),
     .spm_accepted_o(), .spm_terminal_o(),
-    .bank_busy_o(), .invariant_error_o()
+    .bank_busy_o(),
+`ifdef CN_CU_V4_EXEC
+    .s_vis_valid_o(cu_v4_s_vis_valid_u),
+    .s_vis_gen_o(cu_v4_s_vis_gen_u),
+    .s_vis_pc_o(cu_v4_s_vis_pc_u),
+    .s_vis_addr_o(cu_v4_s_vis_addr_u),
+    .s_vis_bc_o(cu_v4_s_vis_bc_u),
+    .v_vis_valid_o(cu_v4_v_vis_valid_u),
+    .v_vis_gen_o(cu_v4_v_vis_gen_u),
+    .v_vis_pc_o(cu_v4_v_vis_pc_u),
+    .v_vis_addr_o(cu_v4_v_vis_addr_u),
+    .v_vis_mask_o(cu_v4_v_vis_mask_u),
+`endif
+    .invariant_error_o()
   );
 
   // cache path instantiated for structural completeness; windows are never

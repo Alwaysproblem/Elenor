@@ -357,3 +357,35 @@ def prepare_slices(
   for load in last_read.values():
     load.final = True
   return plan
+
+
+def v4_chain_source_lock_bindings(policy: dict) -> dict[tuple[int, str], tuple[str, int]]:
+  """Map (chain_ordinal, 'A'|'B') -> (producer_kind, source_lock_id) for V4 preload chains."""
+  from pipeline_validator.package.cu_policy_contract import project_v4_source_locks
+
+  locks = project_v4_source_locks(policy)
+  views = policy.get("views", [])
+  chains = policy.get("chains", [])
+  chain_inputs = policy.get("chain_inputs", [])
+  lock_index: dict[tuple[int, int, int, int, int, int], int] = {}
+  next_lid = 0
+  bindings: dict[tuple[int, str], tuple[str, int]] = {}
+  for c_idx, ch in enumerate(chains):
+    if ch["source"] != "preload":
+      continue
+    ci = chain_inputs[c_idx]
+    for side, label, dim, src_key in (("a", "A", int(ch["m"]), "a_src"), ("b", "B", int(ch["n"]), "b_src")):
+      kind = 0 if ci[src_key] == "external" else 1
+      ref = int(ch[f"{side}_ref"])
+      v_idx = int(ch[f"{side}_view"])
+      f_off = int(views[v_idx]["offset"]) + int(ch[f"{side}_offset"])
+      span_len = (int(ch["k"]) - 1) * int(ch[f"{side}_stride"]) + 2 * dim
+      key = (kind, ref, v_idx, f_off, span_len, int(ci[side]))
+      if key not in lock_index:
+        lock_index[key] = next_lid
+        next_lid += 1
+      lid = lock_index[key]
+      if lid >= len(locks):
+        fail(f"V4 chain {c_idx} side {label}: lock id {lid} exceeds projected locks")
+      bindings[(c_idx, label)] = ("local_frame" if kind == 1 else "external_move", lid)
+  return bindings

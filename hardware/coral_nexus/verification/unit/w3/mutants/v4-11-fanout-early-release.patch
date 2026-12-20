@@ -1,0 +1,11 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -1703,7 +1703,7 @@
+     .geom_win_ok_i(1'b0),
+     .store_older_i(1'b0),
+     .fill_fire_i(fill_fire),
+-    .rem_is_one_i(rsp_ls.rem_rows == 37'd1),
++    .rem_is_one_i((rsp_ls.rem_rows == 37'd1) || (!$onehot(rsp_lk.consumer_mask) && rsp_ls.rem_rows <= 37'd3)),
+     .bypass_o(), .req_auth_o(), .req_fault_o(),
+     .rsp_auth_o(rsp_gate_auth),
+     .release_o(half_release),

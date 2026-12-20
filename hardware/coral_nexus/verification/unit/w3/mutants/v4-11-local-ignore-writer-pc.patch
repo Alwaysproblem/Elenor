@@ -1,0 +1,12 @@
+--- a/memory/cu_operand_ingress.sv
++++ b/memory/cu_operand_ingress.sv
+@@ -1645,8 +1645,7 @@
+             rsp_local_cov_ok = 1'b0;
+           end else begin
+             wpc = {20'd0, loc_pc[rsp_c][b_off[14:0]], 2'b00};
+-            if (!loc_valid[rsp_c][b_off[14:5]][b_off[4:0]] ||
+-                wpc < rsp_lk.writer_pc_begin || wpc >= rsp_lk.writer_pc_end) begin
++            if (!loc_valid[rsp_c][b_off[14:5]][b_off[4:0]]) begin
+               rsp_local_cov_ok = 1'b0;
+             end
+           end

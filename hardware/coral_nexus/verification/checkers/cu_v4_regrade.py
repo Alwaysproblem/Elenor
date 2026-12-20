@@ -48,7 +48,7 @@ from pipeline_validator.cosim.native_vme_dual import VTFMM_MASK, VTFMM_MATCH
 from pipeline_validator.cosim.run import CosimInputError
 from pipeline_validator.package import PackageError, parse_strict
 from pipeline_validator.package.binding_ir import canonical
-from pipeline_validator.package.cu_policy_contract import V4_SCHEMA
+from pipeline_validator.package.cu_policy_contract import V4_SCHEMA, project_v4_source_locks
 from pipeline_validator.package.cu_progress import V4_VERSION, report_digest
 
 V4_REPORT_SCHEMA = "cn_cu_v4_report/v1"
@@ -67,6 +67,329 @@ _REQUIRED_W1_TILE_KINDS = frozenset(
 )
 _REQUIRED_W1_GROUP_KINDS = frozenset({"group_plan", "group_admit", "group_retire"})
 _PRE_ADMIT_W1_KINDS = frozenset({"group_plan", "group_rollback"})
+_FRAME_CPU_BASE = 0x10000
+_MAX_FRAME_BYTES = 31744
+
+
+def _build_slot_source_lock_meta(policy: dict[str, Any]) -> dict[str, Any]:
+  """Project per-slot canonical V4 source locks and allowed sides from setup_policy."""
+  if not all(k in policy for k in ("actions", "events", "views", "chains", "values", "chain_inputs")):
+    return {
+      "locks": [],
+      "frame_bytes": int(policy.get("frame_bytes", 4096)),
+      "has_preload": False,
+    }
+  locks = project_v4_source_locks(policy)
+  views = policy.get("views", [])
+  actions = policy.get("actions", [])
+  chains = policy.get("chains", [])
+  chain_inputs = policy.get("chain_inputs", [])
+  sides_by_lock: dict[int, set[str]] = defaultdict(set)
+  lock_index: dict[tuple[int, int, int, int, int, int], int] = {}
+  next_lid = 0
+  for c_idx, ch in enumerate(chains):
+    if ch["source"] == "vrf":
+      continue
+    ci = chain_inputs[c_idx]
+    for side, side_label, dim, src_key in (
+      ("a", "A", int(ch["m"]), "a_src"),
+      ("b", "B", int(ch["n"]), "b_src"),
+    ):
+      kind = 0 if ci[src_key] == "external" else 1
+      ref = int(ch[f"{side}_ref"])
+      v_idx = int(ch[f"{side}_view"])
+      f_off = int(views[v_idx]["offset"]) + int(ch[f"{side}_offset"])
+      span_len = (int(ch["k"]) - 1) * int(ch[f"{side}_stride"]) + 2 * dim
+      key = (kind, ref, v_idx, f_off, span_len, int(ci[side]))
+      if key not in lock_index:
+        lock_index[key] = next_lid
+        next_lid += 1
+      sides_by_lock[lock_index[key]].add(side_label)
+  lock_entries: list[dict[str, Any]] = []
+  for lid, lk in enumerate(locks):
+    kind = int(lk["producer_kind"])
+    ref = int(lk["producer_ref"])
+    entry: dict[str, Any] = {
+      "id": lid,
+      "producer_kind": "local_frame" if kind == 1 else "external_move",
+      "producer_ref": ref,
+      "frame_offset": int(lk["frame_offset"]),
+      "byte_length": int(lk["byte_length"]),
+      "expected_reads": int(lk["expected_reads"]),
+      "allowed_sides": frozenset(sides_by_lock.get(lid, set())),
+    }
+    if kind == 1:
+      wv = views[ref]
+      entry["writer_pc_begin"] = int(wv["pc_begin"])
+      entry["writer_pc_end"] = int(wv["pc_end"])
+    else:
+      entry["move_event"] = int(actions[ref]["event"])
+    lock_entries.append(entry)
+  return {
+    "locks": lock_entries,
+    "frame_bytes": int(policy["frame_bytes"]),
+    "has_preload": any(ch["source"] == "preload" for ch in chains),
+  }
+
+
+class _V4SourceLockStreamVerifier:
+  """O(1)-memory streaming verifier for V4-11 external/local source locks & ordinary VLE bypass."""
+
+  def __init__(
+    self,
+    *,
+    slot_meta: Mapping[str, dict[str, Any]],
+    slot_by_owner: Mapping[tuple[int, int], str],
+    slot_elf: Mapping[str, tuple[bytes, int]],
+    inbound_moves: Mapping[tuple[int, int], dict[int, dict[str, int]]],
+    wait_releases: Mapping[tuple[int, int], dict[int, int]],
+  ) -> None:
+    self._slot_meta = slot_meta
+    self._slot_by_owner = slot_by_owner
+    self._slot_elf = slot_elf
+    self._inbound_moves = inbound_moves
+    self._wait_releases = wait_releases
+    self._frame_gen: dict[tuple[int, int], int] = {}
+    self._loc_valid: dict[tuple[int, int], bytearray] = {}
+    self._loc_pc: dict[tuple[int, int], dict[int, int]] = {}
+    self._pending_scalar_wr: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
+    self._pending_vec_wr: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
+    self._vec_rsp_counts: Counter[str] = Counter()
+    self._fill_counts: Counter[str] = Counter()
+    self._fill_counts_per_lock: Counter[tuple[tuple[int, int], int]] = Counter()
+    self._closed_locks: dict[tuple[int, int], set[int]] = defaultdict(set)
+    self._l_write_counts: Counter[str] = Counter()
+    self._last_reader_closes = 0
+    self._seen_vec_locks: dict[tuple[int, int], set[tuple[str, int, int, str]]] = defaultdict(set)
+    self._seen_fill_locks: dict[tuple[int, int], set[tuple[str, int, int, str]]] = defaultdict(set)
+    self._move_clobber_idx: dict[tuple[int, int], int] = defaultdict(int)
+    self._sorted_moves: dict[tuple[int, int], list[tuple[int, int, int]]] = {
+      owner: sorted(
+        (m["submit_edge"], m["frame_offset"], m["byte_length"]) for m in moves.values()
+      )
+      for owner, moves in inbound_moves.items()
+    }
+
+  def _ensure_shadow(self, owner: tuple[int, int], frame_gen: int) -> None:
+    if self._frame_gen.get(owner) != frame_gen:
+      self._frame_gen[owner] = frame_gen
+      fbytes = min(self._slot_meta[self._slot_by_owner[owner]]["frame_bytes"], _MAX_FRAME_BYTES)
+      self._loc_valid[owner] = bytearray(fbytes)
+      self._loc_pc[owner] = {}
+      stale = [k for k in self._pending_scalar_wr if k[0] == owner]
+      for k in stale:
+        del self._pending_scalar_wr[k]
+      stale_v = [k for k in self._pending_vec_wr if k[0] == owner]
+      for k in stale_v:
+        del self._pending_vec_wr[k]
+
+  def _apply_moves_up_to(self, owner: tuple[int, int], edge: int) -> None:
+    moves = self._sorted_moves.get(owner)
+    if not moves:
+      return
+    idx = self._move_clobber_idx[owner]
+    lv = self._loc_valid[owner]
+    lpc = self._loc_pc[owner]
+    n = len(lv)
+    while idx < len(moves) and moves[idx][0] <= edge:
+      _se, foff, blen = moves[idx]
+      lo = max(0, foff)
+      hi = min(n, foff + blen)
+      for b in range(lo, hi):
+        lv[b] = 0
+        lpc.pop(b, None)
+      idx += 1
+    self._move_clobber_idx[owner] = idx
+
+  def observe_w4_row(self, owner: tuple[int, int], row: dict[str, Any]) -> None:
+    edge = int(row["edge"])
+    fgen = _parse_hex_u64(row["frame_generation"], "w4_payload.frame_generation")
+    self._ensure_shadow(owner, fgen)
+    self._apply_moves_up_to(owner, edge)
+    pkind = str(row["path_kind"])
+    lv = self._loc_valid[owner]
+    lpc = self._loc_pc[owner]
+    n = len(lv)
+    slot = self._slot_by_owner[owner]
+    _text, text_base = self._slot_elf[slot]
+
+    if pkind == "scalar_req":
+      ben = int(str(row["byte_enable"]), 16)
+      if ben != 0:
+        req_id = int(str(row["req_id"]), 16)
+        self._pending_scalar_wr[(owner, req_id)] = (int(row["addr"]), ben)
+      return
+
+    if pkind == "scalar_rsp":
+      if int(row["visible"]) == 1:
+        req_id = int(str(row["req_id"]), 16)
+        info = self._pending_scalar_wr.pop((owner, req_id), None)
+        if info is not None:
+          addr, ben = info
+          rel_pc = int(row["addr"]) - text_base
+          for b in range(4):
+            if (ben >> b) & 1:
+              off = (addr + b) - _FRAME_CPU_BASE
+              if 0 <= off < n:
+                lv[off] = 1
+                lpc[off] = rel_pc
+      return
+
+    if pkind == "vec_req":
+      ben = int(str(row["byte_enable"]), 16)
+      if ben != 0:
+        req_id = int(str(row["req_id"]), 16)
+        self._pending_vec_wr[(owner, req_id)] = (int(row["addr"]), ben)
+      return
+
+    if pkind == "vec_rsp":
+      if int(row["visible"]) == 1:
+        req_id = int(str(row["req_id"]), 16)
+        vinfo = self._pending_vec_wr.pop((owner, req_id), None)
+        if vinfo is not None:
+          addr, bmask = vinfo
+        else:
+          addr = int(row["addr"])
+          bmask = int(str(row["byte_mask"]), 16)
+        # Note: w4_payload vec_rsp carries data address (not vector-store PC); RTL
+        # cu_v4_operand_ingress independently enforces v_vis_pc_i against writer_pc_begin/end.
+        for b in range(32):
+          if (bmask >> b) & 1:
+            off = (addr + b) - _FRAME_CPU_BASE
+            if 0 <= off < n:
+              lv[off] = 1
+              lpc.pop(off, None)
+        return
+      if "producer_kind" not in row:
+        if self._slot_meta[slot]["has_preload"]:
+          fail(f"w4_payload vec_rsp at edge {edge}: missing V4-11 source-lock provenance fields")
+        return
+      prod = str(row["producer_kind"])
+      self._vec_rsp_counts[prod] += 1
+      if prod == "bypass":
+        return
+      slock = int(row["source_lock_id"])
+      mtxn = int(str(row["move_txn"]), 16)
+      pside = str(row["preload_side"])
+      locks = self._slot_meta[slot]["locks"]
+      if not 0 <= slock < len(locks):
+        fail(f"w4_payload vec_rsp at edge {edge}: source_lock_id {slock} out of range for slot {slot}")
+      lk = locks[slock]
+      if lk["producer_kind"] != prod:
+        fail(
+          f"w4_payload vec_rsp at edge {edge}: lock {slock} declared {lk['producer_kind']}, got {prod}"
+        )
+      if pside not in lk["allowed_sides"]:
+        fail(f"w4_payload vec_rsp at edge {edge}: lock {slock} unexpected side {pside}")
+      addr = int(row["addr"])
+      bmask = int(str(row["byte_mask"]), 16)
+      lo = _FRAME_CPU_BASE + lk["frame_offset"]
+      hi = lo + lk["byte_length"]
+      for b in range(32):
+        if (bmask >> b) & 1:
+          ba = addr + b
+          if not lo <= ba < hi:
+            fail(
+              f"w4_payload vec_rsp at edge {edge}: byte 0x{ba:x} outside lock {slock} [0x{lo:x}, 0x{hi:x})"
+            )
+      if prod == "external_move":
+        mv = self._inbound_moves.get(owner, {}).get(mtxn)
+        if mv is None:
+          fail(f"w4_payload vec_rsp at edge {edge}: external_move txn 0x{mtxn:x} absent from mfe_w6")
+        if mv["submit_edge"] >= edge:
+          fail(f"w4_payload vec_rsp at edge {edge}: external_move txn 0x{mtxn:x} used before submit")
+        term_key = mv["terminal_id"]
+        wait_edge = self._wait_releases.get(owner, {}).get(term_key)
+        if wait_edge is None or wait_edge >= edge:
+          fail(
+            f"w4_payload vec_rsp at edge {edge}: lock {slock} external_move txn 0x{mtxn:x} "
+            f"missing prior exact wait_release for key 0x{term_key:x}"
+          )
+      else:
+        if mtxn != 0:
+          fail(f"w4_payload vec_rsp at edge {edge}: local_frame forged move_txn 0x{mtxn:x}")
+        w_beg, w_end = lk["writer_pc_begin"], lk["writer_pc_end"]
+        for b in range(32):
+          if (bmask >> b) & 1:
+            off = (addr + b) - _FRAME_CPU_BASE
+            if not (0 <= off < n and lv[off] == 1):
+              fail(
+                f"w4_payload vec_rsp at edge {edge}: local_frame lock {slock} "
+                f"byte off={off} lacks local provenance"
+              )
+            if off in lpc and not w_beg <= lpc[off] < w_end:
+              fail(
+                f"w4_payload vec_rsp at edge {edge}: local_frame lock {slock} byte off={off} "
+                f"written by foreign PC 0x{lpc[off]:x} outside [0x{w_beg:x}, 0x{w_end:x})"
+              )
+      if int(row["last_reader_close"]) == 1:
+        self._last_reader_closes += 1
+        self._closed_locks[owner].add(slock)
+      self._seen_vec_locks[owner].add((prod, slock, mtxn, pside))
+
+  def observe_stall_row(self, owner: tuple[int, int], row: dict[str, Any]) -> None:
+    sdk = str(row["source_delivery_kind"])
+    if sdk not in ("preload_fill", "preload_l_write"):
+      return
+    if "producer_kind" not in row:
+      return
+    edge = int(row["edge"])
+    prod = str(row["producer_kind"])
+    slock = int(row["source_lock_id"])
+    mtxn = int(str(row["move_txn"]), 16)
+    pside = str(row["preload_side"])
+    slot = self._slot_by_owner[owner]
+    locks = self._slot_meta[slot]["locks"]
+    if not 0 <= slock < len(locks):
+      fail(f"stall_and_am {sdk} at edge {edge}: source_lock_id {slock} out of range for slot {slot}")
+    lk = locks[slock]
+    if lk["producer_kind"] != prod:
+      fail(f"stall_and_am {sdk} at edge {edge}: lock {slock} declared {lk['producer_kind']}, got {prod}")
+    if pside not in lk["allowed_sides"]:
+      fail(f"stall_and_am {sdk} at edge {edge}: lock {slock} unexpected side {pside}")
+    if prod == "local_frame":
+      if mtxn != 0:
+        fail(f"stall_and_am {sdk} at edge {edge}: local_frame forged move_txn 0x{mtxn:x}")
+    else:
+      if mtxn not in self._inbound_moves.get(owner, {}):
+        fail(f"stall_and_am {sdk} at edge {edge}: external_move txn 0x{mtxn:x} absent from mfe_w6")
+    if sdk == "preload_fill":
+      self._fill_counts[prod] += 1
+      self._fill_counts_per_lock[(owner, slock)] += 1
+      self._seen_fill_locks[owner].add((prod, slock, mtxn, pside))
+    else:
+      self._l_write_counts[prod] += 1
+
+  def finalize(self) -> dict[str, Any]:
+    for owner, fill_set in self._seen_fill_locks.items():
+      vec_set = self._seen_vec_locks.get(owner, set())
+      unmatched = fill_set - vec_set
+      if unmatched:
+        fail(f"owner {owner}: preload_fill provenance {sorted(unmatched)} missing from w4_payload vec_rsp")
+    for (owner, slock), cnt in self._fill_counts_per_lock.items():
+      slot = self._slot_by_owner[owner]
+      exp_reads = int(self._slot_meta[slot]["locks"][slock]["expected_reads"])
+      if cnt > exp_reads:
+        fail(f"owner {owner} lock {slock}: preload_fill count {cnt} exceeds expected_reads {exp_reads}")
+      if slock in self._closed_locks.get(owner, set()) and cnt != exp_reads:
+        fail(
+          f"owner {owner} lock {slock}: closed with preload_fill count {cnt} != expected_reads {exp_reads}"
+        )
+    return {
+      "vec_rsp_by_producer": dict(sorted(self._vec_rsp_counts.items())),
+      "preload_fill_by_producer": dict(sorted(self._fill_counts.items())),
+      "preload_l_write_by_producer": dict(sorted(self._l_write_counts.items())),
+      "last_reader_closes": self._last_reader_closes,
+      "verified_locks_by_owner": {
+        f"ctx{c}_gen{g}": sorted(
+          {
+            f"{prod}:lock{slock}:{pside}:txn0x{mtxn:x}"
+            for prod, slock, mtxn, pside in locks
+          }
+        )
+        for (c, g), locks in sorted(self._seen_vec_locks.items())
+      },
+    }
 
 
 def _read_strict_object(path: Path) -> dict[str, Any]:
@@ -667,6 +990,7 @@ def regrade_v4_pair(
     slot_elf: dict[str, tuple[bytes, int]] = {}
     slot_pairs: dict[str, int] = {}
     slot_out_sizes: dict[str, dict[str, int]] = {}
+    slot_lock_meta: dict[str, dict[str, Any]] = {}
     for slot in ("A", "B"):
       proj = proj_by_slot[slot]
       setup = proj.identity
@@ -686,6 +1010,7 @@ def regrade_v4_pair(
       slot_out_sizes[slot] = {
         b["name"]: int(b["byte_length"]) for b in kernel["setup_policy"]["bindings"] if b["access"] == "w"
       }
+      slot_lock_meta[slot] = _build_slot_source_lock_meta(kernel["setup_policy"])
 
     # Reconcile private_l2, capacity, program pins, boundary tickets, and task_events.
     private_l2 = services["private_l2"]
@@ -868,7 +1193,66 @@ def regrade_v4_pair(
     # 8. O(1)-memory streaming remaining 4 §6 probe streams + optional 3 preserved RVV streams.
     probe_streams_summary: dict[str, Any] = {"uce_issue": uce_summary}
 
-    # 8a. w4_payload
+    # 8a. mfe_w6 FIRST (records real inbound MOVEs & wait releases for O(1) source-lock checks +
+    #     strict per-(ctx_slot, ctx_generation) outbound remote_write_ack byte accounting).
+    mfe_kinds: Counter[str] = Counter()
+    mfe_records = 0
+    outbound_ack_bytes_by_owner: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+    inbound_moves_by_owner: dict[tuple[int, int], dict[int, dict[str, int]]] = defaultdict(dict)
+    wait_releases_by_owner: dict[tuple[int, int], dict[int, int]] = defaultdict(dict)
+    for row in iter_v4_probe_stream(
+      probe_dir / "mfe_w6.jsonl",
+      stream="mfe_w6",
+      request_bounds=probe_req["streams"]["mfe_w6"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ):
+      mfe_records += 1
+      ev_kind = str(row["event_kind"])
+      mfe_kinds[ev_kind] += 1
+      pair = _probe_owner_pair(row["owner"], "mfe_w6.owner")
+      if pair not in owners:
+        fail(f"mfe_w6: unowned record {pair}")
+      if ev_kind == "submit" and row["direction"] == "inbound":
+        txn_id = int(str(row["txn_id"]), 16)
+        inbound_moves_by_owner[pair][txn_id] = {
+          "submit_edge": int(row["edge"]),
+          "frame_offset": int(row["frame_offset"]),
+          "byte_length": int(row["byte_length"]),
+          "terminal_id": int(str(row["terminal_id"]), 16),
+        }
+      elif ev_kind == "wait_release" and int(row["w6_state"]) == 1 and row["wait_event"] is not None:
+        wev_packed = int(str(row["wait_event"]), 16)
+        cur_w = wait_releases_by_owner[pair].get(wev_packed)
+        if cur_w is None or int(row["edge"]) < cur_w:
+          wait_releases_by_owner[pair][wev_packed] = int(row["edge"])
+      elif ev_kind == "remote_write_ack" and row["direction"] == "outbound" and row["remote_ack"] == 1:
+        outbound_ack_bytes_by_owner[pair] += int(row["byte_length"])
+    for pair, got_bytes in outbound_ack_bytes_by_owner.items():
+      expected_out_bytes = sum(slot_out_sizes[slot_by_owner[pair]].values())
+      if got_bytes != expected_out_bytes:
+        fail(
+          f"mfe_w6 owner {pair}: outbound remote_write_ack {got_bytes}B != expected {expected_out_bytes}B"
+        )
+    probe_streams_summary["mfe_w6"] = {
+      "records": mfe_records,
+      "kinds": dict(mfe_kinds),
+      "outbound_ack_bytes_by_owner": {
+        f"ctx{c}_gen{g}": outbound_ack_bytes_by_owner[(c, g)]
+        for c, g in sorted(outbound_ack_bytes_by_owner)
+      },
+    }
+
+    source_lock_verifier = _V4SourceLockStreamVerifier(
+      slot_meta=slot_lock_meta,
+      slot_by_owner=slot_by_owner,
+      slot_elf=slot_elf,
+      inbound_moves=inbound_moves_by_owner,
+      wait_releases=wait_releases_by_owner,
+    )
+
+    # 8b. w4_payload (with O(1) streaming V4-11 source-lock & ordinary-VLE provenance verification)
     w4_kinds: Counter[str] = Counter()
     w4_records = 0
     for row in iter_v4_probe_stream(
@@ -881,12 +1265,16 @@ def regrade_v4_pair(
     ):
       w4_records += 1
       ctx, raw_gen = _probe_owner_pair(row["owner"], "w4_payload.owner")
-      if (ctx, raw_gen) not in owners and not (raw_gen < (1 << 16) and (ctx, raw_gen) in owners_lo16):
+      resolved_w4: tuple[int, int] | None = (ctx, raw_gen) if (ctx, raw_gen) in owners else None
+      if resolved_w4 is None and raw_gen < (1 << 16):
+        resolved_w4 = owners_lo16.get((ctx, raw_gen))
+      if resolved_w4 is None:
         fail(f"w4_payload: unowned record (ctx={ctx}, gen={raw_gen})")
       w4_kinds[str(row["path_kind"])] += 1
+      source_lock_verifier.observe_w4_row(resolved_w4, row)
     probe_streams_summary["w4_payload"] = {"records": w4_records, "kinds": dict(w4_kinds)}
 
-    # 8b. w1_budget
+    # 8c. w1_budget
     rolled_back_tks = {
       tuple(uint(rb["task_key"], k, 64) for k in _OWNER_TASK_KEY_FIELDS)
       for rb in rolled_back
@@ -920,7 +1308,7 @@ def regrade_v4_pair(
       fail(f"w1_budget missing required real Tile/Group events: {sorted(missing_w1)}")
     probe_streams_summary["w1_budget"] = {"records": w1_records, "kinds": dict(w1_kinds)}
 
-    # 8c. stall_and_am (uniform N=1..4 L/M/D & concurrent MAC tracking, excluding diag_zero_or_cancel)
+    # 8d. stall_and_am (uniform N=1..4 L/M/D, concurrent MAC tracking, & source-lock cross-check)
     stall_kinds: Counter[str] = Counter()
     stall_records = 0
     per_owner_lmd: dict[str, dict[str, int]] = {}
@@ -959,6 +1347,7 @@ def regrade_v4_pair(
         else:
           fail(f"stall_and_am: unowned record (ctx={ctx}, gen={raw_gen})")
       if resolved_owner is not None:
+        source_lock_verifier.observe_stall_row(resolved_owner, row)
         inst = int(row["instance"])
         lmd_key = f"ctx{resolved_owner[0]}_gen{resolved_owner[1]}_inst{inst}"
         bucket = per_owner_lmd.setdefault(lmd_key, {"L": 0, "M": 0, "D": 0, "diag_zero_or_cancel": 0})
@@ -989,41 +1378,7 @@ def regrade_v4_pair(
       "max_same_edge_mac_instances": max_same_edge_mac_instances,
       "four_mac_edges": four_mac_edges,
     }
-
-    # 8d. mfe_w6 (strict per-(ctx_slot, ctx_generation) outbound remote_write_ack byte accounting)
-    mfe_kinds: Counter[str] = Counter()
-    mfe_records = 0
-    outbound_ack_bytes_by_owner: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
-    for row in iter_v4_probe_stream(
-      probe_dir / "mfe_w6.jsonl",
-      stream="mfe_w6",
-      request_bounds=probe_req["streams"]["mfe_w6"],
-      run=passive_run,
-      instances=instances,
-      last_edge=last_edge,
-    ):
-      mfe_records += 1
-      ev_kind = str(row["event_kind"])
-      mfe_kinds[ev_kind] += 1
-      pair = _probe_owner_pair(row["owner"], "mfe_w6.owner")
-      if pair not in owners:
-        fail(f"mfe_w6: unowned record {pair}")
-      if ev_kind == "remote_write_ack" and row["direction"] == "outbound" and row["remote_ack"] == 1:
-        outbound_ack_bytes_by_owner[pair] += int(row["byte_length"])
-    for pair, got_bytes in outbound_ack_bytes_by_owner.items():
-      expected_out_bytes = sum(slot_out_sizes[slot_by_owner[pair]].values())
-      if got_bytes != expected_out_bytes:
-        fail(
-          f"mfe_w6 owner {pair}: outbound remote_write_ack {got_bytes}B != expected {expected_out_bytes}B"
-        )
-    probe_streams_summary["mfe_w6"] = {
-      "records": mfe_records,
-      "kinds": dict(mfe_kinds),
-      "outbound_ack_bytes_by_owner": {
-        f"ctx{c}_gen{g}": outbound_ack_bytes_by_owner[(c, g)]
-        for c, g in sorted(outbound_ack_bytes_by_owner)
-      },
-    }
+    probe_streams_summary["source_locks"] = source_lock_verifier.finalize()
 
     preserved_rvv: dict[str, dict[str, Any]] | None = None
     if plan.include_rvv:

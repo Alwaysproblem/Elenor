@@ -310,9 +310,11 @@ def test_nexus_variant_flags() -> None:
   assert set(tops) == {f"coral_tile_scalar_top_{variant}" for variant in variants}
   assert len(tops) == 15
   assert ast.literal_eval(modules["nexus_cu_v4_exec_rtl"]["srcs"]) == [
+    "memory/cu_v4_source_lock_gate.sv",
     "top/cu_v4_entry_gate.sv",
     "top/cu_v4_probe_pack.sv",
   ]
+  assert "memory/cu_v4_source_lock_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_entry_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_probe_pack.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   for variant, (wrapper, core, contexts) in variants.items():
