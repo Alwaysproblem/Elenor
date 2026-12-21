@@ -99,6 +99,7 @@ V4_15_EP_BENCH = Bench(
     "memory/arena_ledger.sv",
     "w6/terminal_store.sv",
     "w6/reset_endpoint.sv",
+    "w6/cu_v4_late_echo_gate.sv",
     "w1/tile_ctrl_endpoint.sv",
     "top/tb/tb_cu_v4_last_use_ep.sv",
   ),

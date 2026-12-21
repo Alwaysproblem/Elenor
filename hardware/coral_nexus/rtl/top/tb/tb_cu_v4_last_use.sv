@@ -210,7 +210,7 @@ module tb_cu_v4_last_use;
     .clk_i(clk), .rst_ni(rst_n),
     .cu_alloc_can_o(alloc_can_w), .cu_cancel_i(cancel_i), .cu_cancel_ctx_i(cu_cancel_ctx),
     .cu_comp_stored_o(comp_stored_w), .cu_comp_refused_o(), .cu_comp_collision_o(),
-    .cu_live_events_o(),
+    .cu_live_events_o(), .wire_comp_refused_o(),
     .alloc_valid_i(alloc_valid_o), .alloc_key_i(alloc_key_o), .alloc_kind_i(alloc_kind_o),
     .alloc_producer_i(CU_ACTION_PRODUCER), .alloc_future_i(64'd1),
     .alloc_ready_o(), .alloc_reject_o(alloc_reject_w),

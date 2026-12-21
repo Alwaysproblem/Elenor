@@ -1,0 +1,11 @@
+--- a/w6/cu_v4_late_echo_gate.sv
++++ b/w6/cu_v4_late_echo_gate.sv
+@@ -36,7 +36,7 @@ module cu_v4_late_echo_gate (
+   // RETIRE: allowed iff full identity (root/launch, ticket, slot, ctx_gen) AND
+   // tile/arena/RETIRE_READY-sent metadata all match a live RUNNING ticket.
+   assign retire_allow_o =
+-      msg_valid_i & is_retire_i & exact_match & state_live_i & retire_meta_ok_i;
++      msg_valid_i & is_retire_i & exact_match & state_live_i;
+ 
+   // Any non-allowed RETIRE is dropped and hardware-counted with zero live effect.
+   assign retire_drop_o = msg_valid_i & is_retire_i & (~retire_allow_o);

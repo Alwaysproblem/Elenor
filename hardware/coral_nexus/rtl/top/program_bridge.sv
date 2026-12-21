@@ -88,6 +88,10 @@ module program_bridge
   output logic [SLOTS*64-1:0]     slot_ident_epoch_o,
   output logic [SLOTS*64-1:0]     slot_ident_addr_o,
 
+`ifdef CN_CU_V4_EXEC
+  input  logic                    reset_invalidate_i,
+  output logic                    reset_inv_ready_o,
+`endif
   output logic        invariant_error_o
 );
   // frozen generated-header CSR constant widths; repo-convention waiver.
@@ -219,6 +223,11 @@ module program_bridge
 
   logic invariant_q;
   assign invariant_error_o = invariant_q;
+`ifdef CN_CU_V4_EXEC
+  // T2G frame-boundary quiescence only (not gated on !in_valid to prevent deadlock
+  // if a queued G2T frame waits while install_service is in ST_RECV).
+  assign reset_inv_ready_o = !out_valid && (out_idx == 8'd0);
+`endif
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -343,6 +352,18 @@ module program_bridge
           end
         end
       end
+
+`ifdef CN_CU_V4_EXEC
+      if (reset_invalidate_i) begin
+        for (int k = 0; k < SLOTS; k++) begin
+          ident_valid[k] <= 1'b0;
+        end
+        pend_valid  <= 1'b0;
+        hnd_valid_q <= 1'b0;
+        in_valid    <= 1'b0;
+        in_idx      <= '0;
+      end
+`endif
     end
   end
 

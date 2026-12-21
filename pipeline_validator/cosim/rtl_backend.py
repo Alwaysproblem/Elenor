@@ -396,6 +396,13 @@ class RtlTileBackend:
       for p in self._exec_projections
       for i in (p.identity,)
     }
+    self._last_inv_run_gen: int | None = None
+    self._last_inv_mask: int = 0
+    self._active_slot_epochs: dict[int, int] = {
+      int(i.slot_address) // 4096: int(i.program_epoch)
+      for p in self._exec_projections
+      for i in (p.identity,)
+    }
     if self._vme_enabled:
       # Negotiate before allocating a session: a v2-only library must fail closed here.
       self.abi.vme_abi_info()
@@ -874,6 +881,25 @@ class RtlTileBackend:
           message_seq=decoded.message_seq,
           install_handle=handle,
         )
+      if self._exec_bound and decoded.message_type == "RESET_PHASE_ACK":
+        rphase = decoded.fields.get("phase")
+        if rphase in ("INVALIDATE_RESIDENCY", 4):
+          rgen = int(decoded.fields["run_generation"])
+          if self._last_inv_run_gen is None or rgen > self._last_inv_run_gen:
+            counters = self.abi.v4_echo_counters()
+            if counters is not None:
+              mask = int(counters["inv_epoch_mask"])
+              updated: dict[tuple[int, int, int, int], bytes] = {}
+              for (pid, ver, ep, slot_addr), digest in self._result_hashes.items():
+                slot = int(slot_addr) // 4096
+                if (mask >> slot) & 1:
+                  updated[(pid, ver, ep + 1, slot_addr)] = digest
+                  self._active_slot_epochs[slot] = ep + 1
+                else:
+                  updated[(pid, ver, ep, slot_addr)] = digest
+              self._result_hashes = updated
+              self._last_inv_mask = mask
+            self._last_inv_run_gen = rgen
       self._inbound.append(decoded)
       return
     self._t2g_partial[ch] = _InMessage(decoded, declared)
@@ -1036,6 +1062,18 @@ class RtlTileBackend:
     self._obs_records.clear()
     self._obs_t2g_body.clear()
     self._obs_setup_committed = 0
+    self._last_inv_run_gen = None
+    self._last_inv_mask = 0
+    self._result_hashes = {
+      (i.program_id, i.program_version, i.program_epoch, i.slot_address): i.package_hash
+      for p in self._exec_projections
+      for i in (p.identity,)
+    }
+    self._active_slot_epochs = {
+      int(i.slot_address) // 4096: int(i.program_epoch)
+      for p in self._exec_projections
+      for i in (p.identity,)
+    }
     self.fatal_incomplete = None
 
   def close(self) -> None:

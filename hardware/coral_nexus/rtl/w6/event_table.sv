@@ -101,6 +101,9 @@ module event_table
   output logic cu_comp_stored_o,
   output logic cu_comp_refused_o, cu_comp_collision_o,
   output logic [CONTEXT_COUNT-1:0] cu_live_events_o,
+`ifdef CN_CU_V4_EXEC
+  output logic wire_comp_refused_o,
+`endif
 `endif
   // event registration (producer bound here, kind fixed)
   input  logic                        alloc_valid_i,
@@ -881,5 +884,16 @@ module event_table
       query_o.future_uses   = tbl_q[q_bank][q_slot].future_uses;
     end
   end
+
+`ifdef CN_CU_V4_EXEC
+  // External wire EVENT_NOTIFY (source 1) rejection pulse; never coupled to internal fault.
+  generate
+    if (SOURCES > 1) begin : g_v4_wire_comp_refused
+      assign wire_comp_refused_o = comp_ready_o[1] && !comp_apply;
+    end else begin : g_v4_wire_comp_refused_zero
+      assign wire_comp_refused_o = 1'b0;
+    end
+  endgenerate
+`endif
 
 endmodule

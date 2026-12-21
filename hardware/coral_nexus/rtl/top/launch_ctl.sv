@@ -128,6 +128,10 @@ module launch_ctl
   input logic [PROG_SLOTS-1:0][31:0] cu_frame_bytes_i,
   input logic [PROG_SLOTS-1:0][5:0] cu_bindings_i,
   input logic [CONTEXT_COUNT*64-1:0] ep_desc_count_i,
+`ifdef CN_CU_V4_EXEC
+  input logic reset_invalidate_i,
+  input logic [PROG_SLOTS-1:0] reset_inv_slot_i,
+`endif
 `endif
   input  logic clk,
   input  logic rst_n,
@@ -944,6 +948,20 @@ module launch_ctl
           inv_q <= 1'b1;  // install_service accepted a setup our mirror could not hold
         end
       end
+
+`ifdef CN_CU_V4_EXEC
+      if (reset_invalidate_i) begin
+        for (int e = 0; e < SETUP_SLOTS; e++) begin
+          if (su_valid[e]) begin
+            automatic logic [63:0] su_slot_idx;
+            su_slot_idx = su_base[e] / 64'(SLOT_BYTES);
+            if (su_slot_idx < 64'(PROG_SLOTS) && reset_inv_slot_i[PROG_SLOT_W'(su_slot_idx)]) begin
+              su_epoch[e] <= su_epoch[e] + 64'd1;
+            end
+          end
+        end
+      end
+`endif
 
       // ---- generation mirror: the endpoint owner generation truncated to
       // the Core's 16-bit domain; the Core's native generation increments

@@ -859,6 +859,10 @@ class ProgramResidencyManager:
   # ------------------------------------------------------------------
   # invalidation, reset (legacy + real)
   # ------------------------------------------------------------------
+  def tile_live_identities(self, tile_id: int) -> dict[ProgramIdentity, int]:
+    """Read-only snapshot of live/pending residency identities and their current epochs on a Tile."""
+    return {rec.image.identity: rec.epoch for rec in self._tile_records(tile_id)}
+
   def invalidate_tile(self, tile_id: int) -> None:
     """A Tile reset voids that Tile's residency immediately — the installed state is gone and no
     INVALIDATE handshake exists.  Other Tiles keep theirs; only the held identities' channel

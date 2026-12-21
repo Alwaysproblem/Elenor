@@ -268,3 +268,280 @@ def terminal_credits(trace: _Trace, actions: list[dict], reports: dict, instance
     **_summary(owners, limit),
     "by_owner": owners,
   }
+
+
+_WIRE_RESET_PHASES: tuple[str, ...] = (
+  "FREEZE_ISSUE",
+  "CANCEL_UNISSUED",
+  "DRAIN",
+  "MARK_EVENTS",
+  "INVALIDATE_RESIDENCY",
+  "REBUILD_CREDIT",
+  "RESUME_DONE",
+)
+_DRAIN_FULL_MASK = 0x3F
+_REQUIRED_ANCHORS = (
+  "gen1_accept",
+  "cancel_trigger",
+  "cancel_wire",
+  "gen1_settle",
+  "reset_phases",
+  "gen2_install_e_plus_1",
+  "gen2_admit",
+  "late_echo_inject",
+  "gen2_complete",
+)
+
+
+def check_v4_cancel_reset_reuse(report: dict) -> dict:
+  """V4-16 (AT-07) independent checker for continuous same-DUT cancel -> 7-phase RESET -> reuse.
+
+  Strictly rejects all 13 traceability counterexamples:
+    bench_only_substitute, two_cold_starts_stitched, timeout_treated_as_reset,
+    old_echo_contaminates_new_gen, late_obligation_crosses_owner_or_gen,
+    duplicate_credit_return, reset_bypassing_drain, last_use_receipt_double_return_on_cancel,
+    unclosed_terminal_credit, false_wake_on_cancelled_event,
+    ctx0_or_ctx1_partial_write_after_cancel, forged_old_echo_accepted,
+    separate_simulator_instance_restart.
+  """
+  if not isinstance(report, dict):
+    fail("V4-16 report must be a mapping")
+  if report.get("timeout_seen") or report.get("verdict") == "INCOMPLETE":
+    fail("timeout_treated_as_reset: timeout or INCOMPLETE window cannot pass as reset")
+  if not report.get("full_tile_rtl") or not report.get("same_dut_continuous"):
+    fail("bench_only_substitute: V4-16 requires full-tile continuous same-DUT RTL evidence")
+  instances = report.get("instances")
+  if isinstance(instances, bool) or not isinstance(instances, int) or not 1 <= instances <= 4:
+    fail(f"invalid V4 instances {instances!r}")
+  provider = report.get("provider")
+  if provider != f"cu_exec_v4_n{instances}":
+    fail(f"bench_only_substitute: expected provider cu_exec_v4_n{instances}, got {provider!r}")
+
+  # 1. Single continuous simulator session & strictly monotonic posedge/C017 sequence window
+  sim_ids = report.get("sim_session_ids")
+  if not isinstance(sim_ids, dict):
+    fail("separate_simulator_instance_restart: missing sim_session_ids")
+  g1_sim, rst_sim, g2_sim = sim_ids.get("gen1"), sim_ids.get("reset"), sim_ids.get("gen2")
+  if not g1_sim or g1_sim != rst_sim or g1_sim != g2_sim:
+    fail("separate_simulator_instance_restart: Gen 1, RESET, and Gen 2 must share one simulator handle")
+  if report.get("port_reset_called"):
+    fail("two_cold_starts_stitched: port.reset() called between Gen 1 and Gen 2")
+
+  edges = report.get("window_edges")
+  if not isinstance(edges, dict):
+    fail("missing window_edges")
+  g1_s = uint(edges, "gen1_start")
+  g1_e = uint(edges, "gen1_end")
+  rs_s = uint(edges, "reset_start")
+  rs_e = uint(edges, "reset_end")
+  g2_s = uint(edges, "gen2_start")
+  g2_e = uint(edges, "gen2_end")
+  total_edges = uint(edges, "total_posedges")
+  if not (0 < g1_s < g1_e <= rs_s < rs_e < g2_s < g2_e <= total_edges):
+    fail(
+      f"two_cold_starts_stitched: non-monotonic continuous posedge timeline "
+      f"({g1_s}, {g1_e}, {rs_s}, {rs_e}, {g2_s}, {g2_e}, total={total_edges})"
+    )
+
+  seq_cont = report.get("seq_continuity")
+  if not isinstance(seq_cont, dict):
+    fail("two_cold_starts_stitched: missing seq_continuity")
+  if seq_cont.get("t2g_seq_gap_seen", 1) != 0 or not seq_cont.get("credits_conserved"):
+    fail("two_cold_starts_stitched: C017 T2G seq gap or unconserved channel credits")
+  if not (
+    uint(seq_cont, "gen1_g2t_ctrl_seq_end") < uint(seq_cont, "gen2_g2t_ctrl_seq_start")
+    and uint(seq_cont, "gen1_t2g_ctrl_seq_end") < uint(seq_cont, "gen2_t2g_ctrl_seq_start")
+  ):
+    fail("two_cold_starts_stitched: C017 CTRL message_seq reset or non-monotonic across Gen 1 -> Gen 2")
+
+  # 2. Exact 7-phase RESET sequence & DRAIN non-bypassability
+  reset_phases = report.get("reset_phases")
+  if not isinstance(reset_phases, list) or len(reset_phases) != len(_WIRE_RESET_PHASES):
+    fail("reset_bypassing_drain: incomplete 7-phase RESET sequence")
+  prev_ack_edge = rs_s - 1
+  drain_seen = False
+  drain_ack_edge = rs_s
+  resume_seen = False
+  for expected_phase, row in zip(_WIRE_RESET_PHASES, reset_phases, strict=True):
+    if not isinstance(row, dict) or row.get("phase") != expected_phase:
+      fail(f"reset_bypassing_drain: expected phase {expected_phase}, got {row!r}")
+    ack_edge = uint(row, "ack_edge")
+    if ack_edge <= prev_ack_edge or ack_edge > rs_e:
+      fail(f"reset_bypassing_drain: out-of-order phase edge for {expected_phase}")
+    prev_ack_edge = ack_edge
+    if expected_phase == "DRAIN":
+      if uint(row, "evidence_mask") != _DRAIN_FULL_MASK:
+        fail(f"reset_bypassing_drain: DRAIN evidence_mask must be 0x3f, got {row.get('evidence_mask')!r}")
+      if uint(row, "outstanding_at_drain") != 0:
+        fail("reset_bypassing_drain: non-zero outstanding work at DRAIN")
+      drain_seen = True
+      drain_ack_edge = ack_edge
+    elif expected_phase == "INVALIDATE_RESIDENCY":
+      rtl_mask = uint(row, "rtl_inv_mask")
+      py_mask = uint(row, "py_inv_mask")
+      if rtl_mask == 0 or rtl_mask != py_mask:
+        fail(f"INVALIDATE_RESIDENCY mask mismatch: rtl={rtl_mask:#x} py={py_mask:#x}")
+    elif expected_phase == "RESUME_DONE":
+      resume_seen = True
+  if not (drain_seen and resume_seen):
+    fail("timeout_treated_as_reset: missing DRAIN or RESUME_DONE acknowledgement")
+
+  # 3. Per-owner terminal/action accounting, conservation, and window isolation
+  for gen_name, win_lo, win_hi in (("gen1", g1_s, drain_ack_edge), ("gen2", g2_s, g2_e)):
+    owners = report.get(f"{gen_name}_owners")
+    if not isinstance(owners, list) or not owners:
+      fail(f"missing {gen_name}_owners accounting")
+    for ow in owners:
+      accepted = uint(ow, "accepted")
+      completed = uint(ow, "completed")
+      cancelled = uint(ow, "confirmed_cancelled")
+      outstanding = uint(ow, "outstanding")
+      if gen_name == "gen2" and (accepted == 0 or completed == 0):
+        fail("unclosed_terminal_credit: vacuous Gen 2 owner with zero accepted/completed actions")
+      if outstanding != 0:
+        fail(f"unclosed_terminal_credit: {gen_name} owner has outstanding={outstanding}")
+      if accepted != completed + cancelled + outstanding:
+        fail(
+          f"unclosed_terminal_credit: {gen_name} conservation mismatch "
+          f"accepted={accepted} != {completed}+{cancelled}+{outstanding}"
+        )
+      if ow.get("accept_after_freeze"):
+        fail(f"{gen_name}: action accepted after freeze")
+      if ow.get("false_wake_count", 0) != 0:
+        fail("false_wake_on_cancelled_event: parked WAIT woke ok on cancelled/error event")
+      if ow.get("cross_owner_or_gen_obligation"):
+        fail("late_obligation_crosses_owner_or_gen: obligation crossed owner or generation")
+      first_e = uint(ow, "first_edge")
+      last_e = uint(ow, "last_edge")
+      if not (win_lo <= first_e <= last_e <= win_hi):
+        fail(
+          f"late_obligation_crosses_owner_or_gen: {gen_name} edge "
+          f"[{first_e},{last_e}] outside [{win_lo},{win_hi}]"
+        )
+
+  # Monotonic move_key across Gen 1 -> Gen 2 (when both recorded)
+  mk = report.get("move_keys")
+  if isinstance(mk, dict) and mk.get("gen1_max") is not None and mk.get("gen2_min") is not None:
+    if uint(mk, "gen2_min") <= uint(mk, "gen1_max"):
+      fail("two_cold_starts_stitched: move_key not strictly monotonic across Gen 1 -> Gen 2")
+
+  # W1 budget conservation & zero double credit return (incl. in-flight MATRIX_LAST_USE)
+  w1 = report.get("w1_conservation")
+  if not isinstance(w1, dict):
+    fail("missing w1_conservation")
+  if w1.get("double_return_detected"):
+    fail("duplicate_credit_return: duplicate W1 or terminal credit return detected")
+  if w1.get("last_use_double_return"):
+    fail("last_use_receipt_double_return_on_cancel: in-flight MATRIX_LAST_USE double-returned credits")
+  if (
+    uint(w1, "used_pairs_end") != 0
+    or uint(w1, "used_terminals_end") != 0
+    or uint(w1, "reserves") != uint(w1, "releases")
+    or uint(w1, "peak_pairs") > instances
+    or uint(w1, "peak_terminals") > 2 * instances + 8
+  ):
+    fail(f"duplicate_credit_return: W1 conservation violated: {w1!r}")
+
+  # 4. Persisted-result immutability (Gen 1 Y sentinels + W6 EV_DONE immutability)
+  imm = report.get("immutability")
+  if not isinstance(imm, dict):
+    fail("missing immutability evidence")
+  if not imm.get("gen1_y_sentinel_intact"):
+    fail("ctx0_or_ctx1_partial_write_after_cancel: Gen 1 external Y sentinel bytes corrupted")
+  if uint(imm, "ev_done_overwritten") != 0:
+    fail("ctx0_or_ctx1_partial_write_after_cancel: persisted W6 EV_DONE overwritten across cancel/MARK")
+
+  # 5. Same ctx_slot AND exact same physical Frame bank range + cold Gen 2 E+1 install
+  reuse = report.get("slot_reuse")
+  if not isinstance(reuse, list) or not reuse:
+    fail("missing slot_reuse placement records")
+  reused_count = 0
+  for pair in reuse:
+    if pair.get("gen1_ctx_slot") != pair.get("gen2_ctx_slot"):
+      fail(f"slot reuse mismatch: {pair!r}")
+    reused_from_g1 = bool(pair.get("reused_from_gen1", True))
+    if reused_from_g1:
+      reused_count += 1
+      if uint(pair, "gen2_ctx_generation") <= uint(pair, "gen1_ctx_generation"):
+        fail("ctx_generation did not advance on same-slot reuse")
+      if uint(pair, "gen2_frame_generation") <= uint(pair, "gen1_frame_generation"):
+        fail("frame_generation did not advance on same-slot reuse")
+      if pair.get("gen1_bank_base") != pair.get("gen2_bank_base") or pair.get(
+        "gen1_bank_bytes"
+      ) != pair.get("gen2_bank_bytes"):
+        fail(f"physical Frame bank range changed across same-slot reuse: {pair!r}")
+    else:
+      if uint(pair, "gen2_frame_generation") < 1:
+        fail("newly installed Gen 2 context missing valid frame_generation")
+    if not pair.get("gen2_bank_bytes") or not any(int(b) > 0 for b in pair["gen2_bank_bytes"]):
+      fail("missing non-zero RTL physical Frame bank_bytes")
+    if pair.get("invalidated_in_reset"):
+      if uint(pair, "gen2_program_epoch") != uint(pair, "gen1_program_epoch") + 1:
+        fail(f"invalidated slot did not advance program_epoch by +1: {pair!r}")
+      if not pair.get("gen2_cold_install_verified"):
+        fail("missing cold PROGRAM_INSTALL(E+1) -> PROGRAM_READY(E+1) verification")
+    else:
+      if uint(pair, "gen2_program_epoch") != uint(pair, "gen1_program_epoch"):
+        fail(f"uninstalled slot unexpectedly advanced program_epoch: {pair!r}")
+  if reused_count < 1:
+    fail("slot_reuse must include at least one Gen 1 -> Gen 2 same-slot reuse record")
+
+  # 6. Live-Gen-2 late old-gen echo replay & rejection (strictly post-RESUME_DONE, pre-Gen2-end)
+  echoes = report.get("late_echoes")
+  if not isinstance(echoes, dict):
+    fail("forged_old_echo_accepted: missing late_echoes evidence")
+  inj_edge = uint(echoes, "inject_edge")
+  if not (rs_e < inj_edge and g2_s <= inj_edge < g2_e):
+    fail(
+      f"reset_bypassing_drain: late echo inject_edge={inj_edge} must lie strictly after "
+      f"RESUME_DONE ({rs_e}) and within live Gen 2 [{g2_s}, {g2_e})"
+    )
+  if echoes.get("any_echo_accepted"):
+    fail("forged_old_echo_accepted: settled old-gen echo was accepted by Gen 2")
+  for counter_key in (
+    "stale_cancels_delta",
+    "stale_retires_delta",
+    "reset_req_rejects_delta",
+    "wire_ev_refused_delta",
+    "stale_mem_rsps_delta",
+    "group_last_use_rejected_delta",
+    "group_reset_ack_rejected_delta",
+  ):
+    if uint(echoes, counter_key) < 1:
+      fail(f"forged_old_echo_accepted: expected {counter_key} >= 1, got {echoes.get(counter_key)!r}")
+  if not echoes.get("stale_bind_rejected"):
+    fail("forged_old_echo_accepted: stale epoch-E TASK_BIND was not rejected")
+
+  # 7. Gen 2 clean bitwise-exact completion & paired observation non-interference
+  g2_res = report.get("gen2_result")
+  if not isinstance(g2_res, dict) or not g2_res.get("bitwise_exact"):
+    fail("old_echo_contaminates_new_gen: Gen 2 output is not bitwise-exact")
+  if g2_res.get("faults") or g2_res.get("proto_err") or g2_res.get("fatal_code"):
+    fail(f"old_echo_contaminates_new_gen: unexpected Gen 2 fault/error: {g2_res!r}")
+  if report.get("paired_normal_passive_checked") and not report.get("paired_normal_passive_equal"):
+    fail("observation perturbation: normal and passive continuous transcripts diverged")
+
+  anchors = report.get("cancel_reuse_anchors")
+  if not isinstance(anchors, dict) or any(k not in anchors for k in _REQUIRED_ANCHORS):
+    fail("missing required CANCEL_REUSE bookmark anchors")
+
+  return {
+    "verdict": "PASS",
+    "instances": instances,
+    "provider": provider,
+    "reused_slots": reused_count,
+    "total_gen2_slots": len(reuse),
+    "reset_phases": len(reset_phases),
+    "echo_drops": {
+      k: int(echoes[k])
+      for k in (
+        "stale_cancels_delta",
+        "stale_retires_delta",
+        "reset_req_rejects_delta",
+        "wire_ev_refused_delta",
+        "stale_mem_rsps_delta",
+        "group_last_use_rejected_delta",
+        "group_reset_ack_rejected_delta",
+      )
+    },
+  }

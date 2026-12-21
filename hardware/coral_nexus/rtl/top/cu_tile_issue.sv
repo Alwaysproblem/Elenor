@@ -802,7 +802,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
         v4_phase_done_ord_q[c]<=permitted_phase[c];
         v4_phase_done_gen_q[c]<=grant_id[c];
       end
-      if(!rst_n || entry_i[c]) begin
+      if(!rst_n || entry_i[c] || !current_i[c]) begin
         v4_last_use_locked_q[c]<=1'b0;
       end else begin
         v4_last_use_locked_q[c]<=v4_lu_lock_next[c];

@@ -118,6 +118,14 @@ module coral_tile_scalar_top
   output logic [63:0] cu_v4_lu_granted_pairs_o,
   output logic [63:0] cu_v4_lu_released_pairs_o,
   output logic [63:0] cu_v4_lu_released_terms_o,
+  // V4-16: read-only invalidated-slot epoch mask and late-echo drop/reject counters.
+  output logic [PROG_SLOTS-1:0] cu_v4_inv_epoch_mask_o,
+  output logic [63:0] cu_v4_stale_cancels_o,
+  output logic [63:0] cu_v4_stale_retires_o,
+  output logic [63:0] cu_v4_stale_mem_rsps_o,
+  output logic [63:0] cu_v4_reset_req_rejects_o,
+  output logic [63:0] cu_v4_wire_ev_refused_o,
+  output logic [63:0] cu_v4_cancel_faults_o,
 `endif
 `ifdef CN_CU_R5_EXEC
   input logic [10:0] cu_table_index_i,cu_table_count_i,
@@ -411,6 +419,33 @@ module coral_tile_scalar_top
   logic [PROG_SLOTS-1:0] ident_valid;
   logic [PROG_SLOTS*64-1:0]   ident_pid, ident_ver, ident_epoch, ident_addr;
   logic [PROG_SLOTS*256-1:0]  ident_hash;
+`ifdef CN_CU_V4_EXEC
+  logic                  ep_invalidate_valid;
+  logic                  is_reset_inv_ready, pb_reset_inv_ready;
+  logic [PROG_SLOTS-1:0] is_reset_inv_slot;
+  logic                  ep_reset_resume_fire;
+  logic                  ep_reset_req_reject, ep_cancel_fault;
+  logic                  ev_wire_comp_refused;
+  logic [63:0]           mb_stale_rsp_w;
+  logic [63:0]           v4_reset_req_rejects_q, v4_wire_ev_refused_q, v4_cancel_faults_q;
+  wire ep_invalidate_fire =
+      cu_exec_session_i && ep_invalidate_valid && is_reset_inv_ready && pb_reset_inv_ready;
+  assign cu_v4_stale_mem_rsps_o    = mb_stale_rsp_w;
+  assign cu_v4_reset_req_rejects_o = v4_reset_req_rejects_q;
+  assign cu_v4_wire_ev_refused_o   = v4_wire_ev_refused_q;
+  assign cu_v4_cancel_faults_o     = v4_cancel_faults_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      v4_reset_req_rejects_q <= 64'd0;
+      v4_wire_ev_refused_q   <= 64'd0;
+      v4_cancel_faults_q     <= 64'd0;
+    end else begin
+      if (ep_reset_req_reject)  v4_reset_req_rejects_q <= v4_reset_req_rejects_q + 64'd1;
+      if (ev_wire_comp_refused) v4_wire_ev_refused_q   <= v4_wire_ev_refused_q + 64'd1;
+      if (ep_cancel_fault)      v4_cancel_faults_q     <= v4_cancel_faults_q + 64'd1;
+    end
+  end
+`endif
 
   program_bridge #(
     .SLOTS(PROG_SLOTS), .SLOT_BYTES(SLOT_BYTES)
@@ -429,6 +464,10 @@ module coral_tile_scalar_top
     .slot_ident_valid_o(ident_valid), .slot_ident_pid_o(ident_pid),
     .slot_ident_ver_o(ident_ver), .slot_ident_hash_o(ident_hash),
     .slot_ident_epoch_o(ident_epoch), .slot_ident_addr_o(ident_addr),
+`ifdef CN_CU_V4_EXEC
+    .reset_invalidate_i(ep_invalidate_fire),
+    .reset_inv_ready_o(pb_reset_inv_ready),
+`endif
     .invariant_error_o()
   );
 
@@ -481,6 +520,13 @@ module coral_tile_scalar_top
     .fault_o(is_fault), .fault_seen_o(), .fault_code_o(is_fault_code),
     .read_req_count_o(), .resp_bytes_o(), .ins_beats_o(), .install_count_o(),
     .warm_hit_count_o(), .inv_count_o()
+`ifdef CN_CU_V4_EXEC
+    ,
+    .reset_invalidate_i(ep_invalidate_fire),
+    .reset_inv_ready_o(is_reset_inv_ready),
+    .reset_inv_slot_o(is_reset_inv_slot),
+    .reset_inv_mask_o(cu_v4_inv_epoch_mask_o)
+`endif
   );
 
 
@@ -535,6 +581,19 @@ module coral_tile_scalar_top
         end
       end
     end
+`ifdef CN_CU_V4_EXEC
+    else if (ep_invalidate_fire) begin
+      for (int i = 0; i < VMEPL_SLOTS; i++) begin
+        if (vmepl_valid[i]) begin
+          automatic logic [63:0] pl_slot;
+          pl_slot = vmepl_base[i] / 64'(SLOT_BYTES);
+          if (pl_slot < 64'(PROG_SLOTS) && is_reset_inv_slot[pl_slot[$clog2(PROG_SLOTS)-1:0]]) begin
+            vmepl_epoch[i] <= vmepl_epoch[i] + 64'd1;
+          end
+        end
+      end
+    end
+`endif
   end
 
   logic [PROG_SLOTS-1:0] vme_slot_place_valid;
@@ -1594,11 +1653,21 @@ module coral_tile_scalar_top
     // held-low DM inputs are the exact evidence.
     .drain_evidence_i(tile_drain_evidence), .post_event_clear_i(!mb_t2g_valid),
     .mark_events_o(ep_mark_events), .mark_count_i(ev_mark_count),
+`ifdef CN_CU_V4_EXEC
+    .invalidate_valid_o(ep_invalidate_valid),
+    .invalidate_ready_i(cu_exec_session_i ? (is_reset_inv_ready && pb_reset_inv_ready) : 1'b1),
+`else
     .invalidate_valid_o(), .invalidate_ready_i(1'b1),
+`endif
     .refs_zero_i(refs_zero), .abandon_ready_i(ev_abandon_ready), .abandon_events_o(ep_abandon_events),
     .rebuild_valid_o(), .rebuild_ready_i(ev_live_events == '0),
     .issue_frozen_o(), .reset_active_o(ep_reset_active), .reset_done_o(ep_reset_done), .reset_failure_o(), .reset_ref_o(),
+`ifdef CN_CU_V4_EXEC
+    .is_quiescent_snapshot_o(), .stale_cancels_o(cu_v4_stale_cancels_o),
+    .cancel_fault_o(ep_cancel_fault), .reset_req_reject_o(ep_reset_req_reject),
+`else
     .is_quiescent_snapshot_o(), .stale_cancels_o(), .cancel_fault_o(), .reset_req_reject_o(),
+`endif
     // External-fault abort: the latched first fault is the owner. Severity 2
     // (tile-scoped) faults abort with TS_ERROR regardless of attribution;
     // severity 1 aborts the attributed task. The reference is the live
@@ -1652,6 +1721,8 @@ module coral_tile_scalar_top
     .cu_v4_lu_granted_pairs_o(cu_v4_lu_granted_pairs_o),
     .cu_v4_lu_released_pairs_o(cu_v4_lu_released_pairs_o),
     .cu_v4_lu_released_terms_o(cu_v4_lu_released_terms_o),
+    .reset_resume_fire_o(ep_reset_resume_fire),
+    .cu_v4_stale_retires_o(cu_v4_stale_retires_o),
 `endif
     .ctx_owner_o(ep_ctx_owner),
     .ctx_retired_o(ep_ctx_retired),
@@ -1679,6 +1750,9 @@ module coral_tile_scalar_top
     .CONTEXT_COUNT(CONTEXT_COUNT), .PROG_SLOTS(PROG_SLOTS), .TILE_ID(TILE_ID)
   ) u_fwd (
     .clk, .rst_n,
+`ifdef CN_CU_V4_EXEC
+    .reset_resume_fire_i(ep_reset_resume_fire),
+`endif
     .fwd_valid_i(ep_fwd_valid), .fwd_ready_o(ep_fwd_ready),
     .fwd_words_flat_i(ep_fwd_words), .fwd_frame_flat_i(ep_fwd_frame),
     .resp_valid_o(fc_resp_valid), .resp_ready_i(fc_resp_ready),
@@ -2853,7 +2927,11 @@ module coral_tile_scalar_top
     .fault_pulse_o(mb_fault_pulse), .fault_code_o(mb_fault_code),
     // observability counters are consumed at the C040e evidence boundary
     // upstream of this tile; they are intentionally open here, never tied.
+`ifdef CN_CU_V4_EXEC
+    .stale_rsp_o(mb_stale_rsp_w), .sent_o(), .rsps_o(),
+`else
     .stale_rsp_o(), .sent_o(), .rsps_o(),
+`endif
     .invariant_error_o(mb_inv_err)
   );
   logic mb_fault_pulse;
@@ -2925,6 +3003,9 @@ module coral_tile_scalar_top
     .cu_alloc_can_o(cu_alloc_can),.cu_cancel_i(cu_fail_stop & {CONTEXT_COUNT{cu_exec_session_i}}),.cu_cancel_ctx_i(cu_cancel_ctx),
     .cu_comp_stored_o(cu_comp_stored),
     .cu_comp_refused_o(cu_comp_refused),.cu_comp_collision_o(cu_comp_collision),.cu_live_events_o(cu_w6_live),
+`ifdef CN_CU_V4_EXEC
+    .wire_comp_refused_o(ev_wire_comp_refused),
+`endif
     .alloc_valid_i(cu_exec_session_i ? cu_alloc_valid : ev_alloc_valid),
     .alloc_key_i(cu_exec_session_i ? cu_alloc_key : ev_alloc_key),
     .alloc_kind_i(cu_exec_session_i ? cu_alloc_kind : ev_alloc_kind),
@@ -3087,6 +3168,9 @@ module coral_tile_scalar_top
     .cu_exec_session_i,.cu_policy_active_i(cu_active_cam),.cu_frame_bytes_i(cu_frame_bytes),
     .cu_reuse_ok_i(cu_reuse_ok),
     .cu_bindings_i(cu_binding_counts),.ep_desc_count_i(ep_launch_count),
+`ifdef CN_CU_V4_EXEC
+    .reset_invalidate_i(ep_invalidate_fire),.reset_inv_slot_i(is_reset_inv_slot),
+`endif
 `endif
     .core_backend_drained_i(core_backend_drained),
     .core_ctx_generation_flat_i(core_per_ctx_gen),

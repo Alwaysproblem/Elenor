@@ -1,0 +1,11 @@
+--- a/w6/cu_v4_late_echo_gate.sv
++++ b/w6/cu_v4_late_echo_gate.sv
+@@ -31,7 +31,7 @@ module cu_v4_late_echo_gate (
+   // Matched pre-FINAL tickets (!state_auth_i & !state_live_i) remain silent no-ops.
+   assign cancel_stale_or_conflict_ep_o =
+       msg_valid_i & (~is_retire_i) &
+-      ((~ticket_found_i) | (~root_eq_launch_i) | (~(slot_eq_i & ctx_gen_eq_i)));
++      1'b0;
+ 
+   // RETIRE: allowed iff full identity (root/launch, ticket, slot, ctx_gen) AND
+   // tile/arena/RETIRE_READY-sent metadata all match a live RUNNING ticket.

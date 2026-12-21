@@ -1,0 +1,31 @@
+schema: cn_v4_cancel_reuse_scenario/v1
+id: cancel_reset_reuse_n4_bilateral
+card: V4-16
+at_row: AT-07
+target: cu_c2_n4
+provider: cu_exec_v4_n4
+policy_schema: cn_cu_setup_policy/v4
+bookmark: CANCEL_REUSE
+instances: 4
+same_dut_continuous: true
+seven_phase_reset: true
+group_fail_stop_poison: true
+forbid_bench_only_or_two_cold_starts: true
+cancellation_points:
+  - ctx0_first_cancel
+  - ctx1_first_cancel
+  - bilateral_simultaneous_cancel_and_poison
+  - active_mac
+late_echo_boundaries:
+  - ctrl_cancel_task
+  - ctrl_retire
+  - ctrl_reset_phase_req
+  - event_notify_live_waiter
+  - memory_stale_mem_rsp
+  - ctrl_stale_task_bind_epoch_e
+  - group_w1_matrix_last_use
+  - group_reset_phase_ack
+counterexamples:
+  - ctx0_or_ctx1_partial_write_after_cancel
+  - forged_old_echo_accepted
+  - separate_simulator_instance_restart

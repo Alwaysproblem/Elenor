@@ -1,8 +1,8 @@
 --- a/vme/vme_settle_tracker.sv
 +++ b/vme/vme_settle_tracker.sv
-@@ -147,7 +147,7 @@
- `ifdef CN_CU_MULTI
-       if(!ent_route[c][idx][k]) return 1'b0;
+@@ -179,7 +179,7 @@
+ `elsif CN_CU_V4_EXEC
+       if(ent_drain[c][idx]) return 1'b0;
  `endif
 -      return completion_tag_i[k] == ent_tag[c][idx] && completion_gen_i[k] == ent_gen[c][idx];
 +      return completion_tag_i[k][13 +: 32] == ent_tag[c][idx][13 +: 32];

@@ -1,0 +1,18 @@
+--- a/top/cu_exec_tables.sv
++++ b/top/cu_exec_tables.sv
+@@ -167,13 +167,8 @@ module cu_exec_tables
+     end else begin
+       for(int s=0;s<SLOTS;s++) begin
+ `ifdef CN_CU_V4_EXEC
+-        if(reset_invalidate_i && reset_inv_slot_i[s]) begin
+-          seen_live[s]<=0;
+-          expected_epoch[s]<=expected_epoch[s]+64'd1;
+-        end else begin
+-          if(live_physical[s]) seen_live[s]<=1;
+-          if(seen_live[s] && !live_physical[s]) revoked[s]<=1;
+-        end
++        if(live_physical[s]) seen_live[s]<=1;
++        if(seen_live[s] && !live_physical[s]) revoked[s]<=1;
+ `else
+         if(live_physical[s]) seen_live[s]<=1;
+         if(seen_live[s] && !live_physical[s]) revoked[s]<=1;

@@ -1180,6 +1180,41 @@ class AdmissionCoordinator:
       raise AdmissionProtocolError(str(exc)) from exc
     self._exec_programs[tile] = _ExecPrograms(capacity, budgets)
 
+  def advance_exec_epochs(self, tile: int, invalidated_epochs: Mapping[ProgramIdentity, int]) -> int:
+    """Advance authorized CU exec program epochs in strict lockstep with Phase 4 INVALIDATE_RESIDENCY.
+
+    Fail-closed: requires zero live or closing tickets on `tile`, and every entry in
+    `invalidated_epochs` must advance an existing authorized `(identity, old_epoch)` by exact `+1`.
+    Old epochs are retired immediately; uninstalled slots are left untouched.
+    """
+    if not invalidated_epochs:
+      return 0
+    programs = self._exec_programs.get(tile)
+    if programs is None:
+      raise AdmissionProtocolError("CU_EXEC_TILE: tile has no exec program table")
+    if any(self._slot_owner.get(tile, {}).values()):
+      raise AdmissionProtocolError("CU_EXEC_EPOCH_ADVANCE_BUSY: live or closing tickets remain on tile")
+    updates: list[tuple[tuple[ProgramIdentity, int], tuple[ProgramIdentity, int], CuTaskBudget]] = []
+    for identity, new_epoch in invalidated_epochs.items():
+      if isinstance(new_epoch, bool) or not isinstance(new_epoch, int) or new_epoch < 1:
+        raise AdmissionProtocolError(f"CU_EXEC_EPOCH_INVALID: {new_epoch!r}")
+      old_key = (identity, new_epoch - 1)
+      old_budget = programs.budgets.get(old_key)
+      if old_budget is None:
+        raise AdmissionProtocolError(
+          f"CU_EXEC_EPOCH_MISMATCH: missing prior authorized epoch {new_epoch - 1} for {identity!r}"
+        )
+      new_key = (identity, new_epoch)
+      if new_key in programs.budgets:
+        raise AdmissionProtocolError(
+          f"CU_EXEC_EPOCH_DUPLICATE: epoch {new_epoch} already authorized for {identity!r}"
+        )
+      updates.append((old_key, new_key, programs.capacity.budget(identity, new_epoch, old_budget.pairs)))
+    for old_key, new_key, new_budget in updates:
+      del programs.budgets[old_key]
+      programs.budgets[new_key] = new_budget
+    return len(updates)
+
   def _cu_usage(self, tile: int) -> tuple[int, int]:
     """The bounded slot owners are the only ledger, including while closing."""
     pairs = terminals = 0

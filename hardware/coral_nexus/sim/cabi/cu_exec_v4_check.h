@@ -98,16 +98,47 @@ struct CnV4LastUseReceiptV1 {
   uint64_t edge_ordinal;
 };
 
+/* V4-16 read-only late-echo drop/reject counters and invalidated-slot epoch mask (64B). */
+struct CnV4EchoCountersV1 {
+  uint64_t stale_cancels;
+  uint64_t stale_retires;
+  uint64_t stale_mem_rsps;
+  uint64_t reset_req_rejects;
+  uint64_t wire_ev_refused;
+  uint64_t cancel_faults;
+  uint64_t inv_epoch_mask;
+  uint64_t reserved0;
+};
+
+/* V4-16 read-only physical Frame bank-range placement snapshot for one Context (64B). */
+struct CnV4FramePlaceV1 {
+  uint32_t valid;
+  uint32_t ctx_slot;
+  uint64_t ctx_generation;
+  uint64_t arena_generation;
+  uint32_t bank_base[4];
+  uint32_t bank_bytes[4];
+  uint64_t reserved0;
+};
+
 #if defined(__cplusplus)
 static_assert(sizeof(struct CnV4Pin) == 200u, "CnV4Pin LP64 size");
 static_assert(sizeof(struct CnV4Upload) == 80u, "CnV4Upload LP64 size");
 static_assert(sizeof(struct CnV4LastUseReceiptV1) == 144u,
               "CnV4LastUseReceiptV1 LP64 size");
+static_assert(sizeof(struct CnV4EchoCountersV1) == 64u,
+              "CnV4EchoCountersV1 LP64 size");
+static_assert(sizeof(struct CnV4FramePlaceV1) == 64u,
+              "CnV4FramePlaceV1 LP64 size");
 #else
 _Static_assert(sizeof(struct CnV4Pin) == 200u, "CnV4Pin LP64 size");
 _Static_assert(sizeof(struct CnV4Upload) == 80u, "CnV4Upload LP64 size");
 _Static_assert(sizeof(struct CnV4LastUseReceiptV1) == 144u,
                "CnV4LastUseReceiptV1 LP64 size");
+_Static_assert(sizeof(struct CnV4EchoCountersV1) == 64u,
+               "CnV4EchoCountersV1 LP64 size");
+_Static_assert(sizeof(struct CnV4FramePlaceV1) == 64u,
+               "CnV4FramePlaceV1 LP64 size");
 #endif
 
 /* Pure-C11 binary table checker for cn_cu_exec/v4. Sets *out_reason when non-NULL. */
@@ -188,6 +219,12 @@ int bp_cu_exec_attach_v4(struct CnSim* sim, uint32_t version,
 int bp_cu_v4_last_use_pop_v1(struct CnSim* sim, uint32_t version,
                              struct CnV4LastUseReceiptV1* out,
                              uint32_t out_bytes, uint32_t* out_valid);
+int bp_cu_v4_echo_counters_v1(struct CnSim* sim, uint32_t version,
+                              struct CnV4EchoCountersV1* out,
+                              uint32_t out_bytes);
+int bp_cu_v4_frame_place_v1(struct CnSim* sim, uint32_t version,
+                            uint32_t ctx_slot, struct CnV4FramePlaceV1* out,
+                            uint32_t out_bytes);
 #endif
 
 #ifdef __cplusplus

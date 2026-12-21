@@ -1,0 +1,11 @@
+--- a/w6/cu_v4_late_echo_gate.sv
++++ b/w6/cu_v4_late_echo_gate.sv
+@@ -18,7 +18,7 @@ module cu_v4_late_echo_gate (
+   output wire no_live_effect_o
+ );
+   wire exact_match;
+-  assign exact_match = root_eq_launch_i & ticket_found_i & slot_eq_i & ctx_gen_eq_i;
++  assign exact_match = root_eq_launch_i & ticket_found_i & slot_eq_i;
+ 
+   // Matched pre-START authorized ticket: latch cancel locally (never route to reset_endpoint).
+   assign cancel_latch_o = msg_valid_i & (~is_retire_i) & exact_match & state_auth_i;

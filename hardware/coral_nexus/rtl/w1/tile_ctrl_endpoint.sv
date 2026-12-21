@@ -270,6 +270,9 @@ module tile_ctrl_endpoint
   output word_t                          cu_v4_lu_granted_pairs_o,
   output word_t                          cu_v4_lu_released_pairs_o,
   output word_t                          cu_v4_lu_released_terms_o,
+  // V4-16: exact 1-cycle RESUME_DONE ACK fire edge and stale RETIRE counter.
+  output logic                           reset_resume_fire_o,
+  output word_t                          cu_v4_stale_retires_o,
 `endif
   output owner_t [CONTEXT_COUNT-1:0] ctx_owner_o,
 
@@ -385,6 +388,13 @@ module tile_ctrl_endpoint
   logic  lu_head_valid_q;
   logic [TIX_W-1:0] lu_head_tix_q;
   word_t lu_seq_ctr_q;
+  word_t v4_stale_retires_q;
+  logic  v4_le_msg_valid, v4_le_is_retire, v4_le_root_eq_launch;
+  logic  v4_le_ticket_found, v4_le_slot_eq, v4_le_ctx_gen_eq;
+  logic  v4_le_state_auth, v4_le_state_live, v4_le_retire_meta_ok;
+  logic  v4_le_cancel_latch, v4_le_cancel_live_ep, v4_le_cancel_stale_ep;
+  logic  v4_le_retire_allow, v4_le_retire_drop, v4_le_no_live_effect;
+  owner_t v4_wire_cancel_owner;
 `endif
 
   launch_desc_t ld_rec [CONTEXT_COUNT][DESC_SLOTS];
@@ -813,6 +823,96 @@ module tile_ctrl_endpoint
   // A new run epoch is admitted only with every ticket closed and no EVENT
   // byte still owed (a withdrawn hold can still owe a RESOURCE_UPDATE).
   assign endpoint_quiet = !(|ticket_live_o) && evt_fifo_empty;
+
+`ifdef CN_CU_V4_EXEC
+  // V4-16 Layer-1 combinational late-echo & generation-barrier classifier leaf.
+  always_comb begin : v4_late_echo_inputs
+    int le_t;
+    word_t le_tile, le_slot, le_gen, le_arena, le_lgen, le_rlgen;
+    v4_le_msg_valid      = st_full && (st_m == 64'(CN_MSG_CANCEL_TASK) || st_m == 64'(CN_MSG_RETIRE));
+    v4_le_is_retire      = (st_m == 64'(CN_MSG_RETIRE));
+    v4_le_root_eq_launch = 1'b0;
+    v4_le_ticket_found   = 1'b0;
+    v4_le_slot_eq        = 1'b0;
+    v4_le_ctx_gen_eq     = 1'b0;
+    v4_le_state_auth     = 1'b0;
+    v4_le_state_live     = 1'b0;
+    v4_le_retire_meta_ok = 1'b0;
+    v4_wire_cancel_owner = '0;
+    le_t = -1;
+    le_tile = 64'd0;
+    le_slot = 64'd0;
+    le_gen = 64'd0;
+    le_arena = 64'd0;
+    le_lgen = 64'd0;
+    le_rlgen = 64'd0;
+    if (st_m == 64'(CN_MSG_CANCEL_TASK)) begin
+      le_lgen  = stage_word(CN_OFF_CANCEL_TASK_LAUNCH_GENERATION);
+      le_rlgen = stage_word(CN_OFF_CANCEL_TASK_ROOT_LAUNCH_GENERATION);
+      le_slot  = stage_word(CN_OFF_CANCEL_TASK_CTX_SLOT);
+      le_gen   = stage_word(CN_OFF_CANCEL_TASK_CTX_GENERATION);
+      le_t     = find_ticket(le_lgen, le_rlgen,
+                             stage_word(CN_OFF_CANCEL_TASK_DISPATCH_ORDINAL),
+                             stage_word(CN_OFF_CANCEL_TASK_TASK_ID),
+                             stage_word(CN_OFF_CANCEL_TASK_CONTEXT_HANDLE));
+      // C017 CANCEL_TASK has no wire tile_id field; bind TILE_ID for endpoint classification.
+      v4_wire_cancel_owner.ctx = '{tile_id: TILE_ID, ctx_slot: le_slot, ctx_generation: le_gen};
+      v4_wire_cancel_owner.task_key = '{
+        launch_generation:      le_lgen,
+        root_launch_generation: le_rlgen,
+        dispatch_ordinal:       stage_word(CN_OFF_CANCEL_TASK_DISPATCH_ORDINAL),
+        task_id:                stage_word(CN_OFF_CANCEL_TASK_TASK_ID),
+        context_handle:         stage_word(CN_OFF_CANCEL_TASK_CONTEXT_HANDLE)
+      };
+      v4_le_root_eq_launch = (le_rlgen == le_lgen);
+      v4_le_ticket_found   = (le_t >= 0);
+      if (le_t >= 0) begin
+        v4_le_slot_eq    = (64'(tk_slot[le_t]) == le_slot);
+        v4_le_ctx_gen_eq = (tk_gen[le_t] == le_gen);
+        v4_le_state_auth = (tk_state[le_t] == T_AUTHORIZED);
+        v4_le_state_live = (tk_state[le_t] == T_RUNNING || tk_state[le_t] == T_RECLAIMING);
+      end
+    end else if (st_m == 64'(CN_MSG_RETIRE)) begin
+      le_lgen  = stage_word(CN_OFF_RETIRE_LAUNCH_GENERATION);
+      le_rlgen = stage_word(CN_OFF_RETIRE_ROOT_LAUNCH_GENERATION);
+      le_tile  = stage_word(CN_OFF_RETIRE_TILE_ID);
+      le_slot  = stage_word(CN_OFF_RETIRE_CTX_SLOT);
+      le_gen   = stage_word(CN_OFF_RETIRE_CTX_GENERATION);
+      le_arena = stage_word(CN_OFF_RETIRE_ARENA_ALLOC_GEN);
+      le_t     = find_ticket(le_lgen, le_rlgen,
+                             stage_word(CN_OFF_RETIRE_DISPATCH_ORDINAL),
+                             stage_word(CN_OFF_RETIRE_TASK_ID),
+                             stage_word(CN_OFF_RETIRE_CONTEXT_HANDLE));
+      v4_le_root_eq_launch = (le_rlgen == le_lgen);
+      v4_le_ticket_found   = (le_t >= 0);
+      if (le_t >= 0) begin
+        v4_le_slot_eq        = (64'(tk_slot[le_t]) == le_slot);
+        v4_le_ctx_gen_eq     = (tk_gen[le_t] == le_gen);
+        v4_le_state_live     = (tk_state[le_t] == T_RUNNING);
+        v4_le_retire_meta_ok = (le_tile == TILE_ID) && (le_arena == tk_arena[le_t]) &&
+                               ts_retire_sent[tk_slot[le_t]];
+      end
+    end
+  end
+
+  cu_v4_late_echo_gate u_v4_late_echo_gate (
+    .msg_valid_i                  (v4_le_msg_valid),
+    .is_retire_i                  (v4_le_is_retire),
+    .root_eq_launch_i             (v4_le_root_eq_launch),
+    .ticket_found_i               (v4_le_ticket_found),
+    .slot_eq_i                    (v4_le_slot_eq),
+    .ctx_gen_eq_i                 (v4_le_ctx_gen_eq),
+    .state_auth_i                 (v4_le_state_auth),
+    .state_live_i                 (v4_le_state_live),
+    .retire_meta_ok_i             (v4_le_retire_meta_ok),
+    .cancel_latch_o               (v4_le_cancel_latch),
+    .cancel_live_ep_o             (v4_le_cancel_live_ep),
+    .cancel_stale_or_conflict_ep_o(v4_le_cancel_stale_ep),
+    .retire_allow_o               (v4_le_retire_allow),
+    .retire_drop_o                (v4_le_retire_drop),
+    .no_live_effect_o             (v4_le_no_live_effect)
+  );
+`endif
 
   // A reply is taken only when both of its frames can be parked, so the ledger
   // is never held behind link backpressure.
@@ -1302,6 +1402,20 @@ module tile_ctrl_endpoint
                           stage_word(CN_OFF_CANCEL_TASK_TASK_ID),
                           stage_word(CN_OFF_CANCEL_TASK_CONTEXT_HANDLE));
           st_release[0] = 1'b1;
+`ifdef CN_CU_V4_EXEC
+          if (v4_le_cancel_latch) begin
+            dsp_t = t;
+            dsp_cancel = 1'b1;
+          end else if (v4_le_cancel_live_ep) begin
+            dsp_cancel_port = 1'b1;
+            dsp_cancel_owner = ticket_owner(t);
+          end else if (cu_exec_session_i && v4_le_cancel_stale_ep) begin
+            // Route settled/unmatched/mismatched CANCEL_TASK to reset_endpoint so
+            // CC_STALE / CC_CONFLICT are classified and counted with zero live effect.
+            dsp_cancel_port = 1'b1;
+            dsp_cancel_owner = v4_wire_cancel_owner;
+          end
+`else
           if (t >= 0 && st_full &&
               stage_word(CN_OFF_CANCEL_TASK_ROOT_LAUNCH_GENERATION) ==
               stage_word(CN_OFF_CANCEL_TASK_LAUNCH_GENERATION) &&
@@ -1317,6 +1431,7 @@ module tile_ctrl_endpoint
               dsp_cancel_owner = ticket_owner(t);
             end
           end
+`endif
         end
         CN_MSG_RETIRE: begin
           // Honored only while the terminal store has OBSERVED its
@@ -1334,6 +1449,14 @@ module tile_ctrl_endpoint
                           stage_word(CN_OFF_RETIRE_TASK_ID),
                           stage_word(CN_OFF_RETIRE_CONTEXT_HANDLE));
           st_release[0] = 1'b1;
+`ifdef CN_CU_V4_EXEC
+          if (v4_le_retire_allow) begin
+            dsp_t = t;
+            dsp_retire_auth = 1'b1;
+            dsp_state_wr = 1'b1;
+            dsp_state = T_RECLAIMING;
+          end
+`else
           if (t >= 0 && st_full &&
               stage_word(CN_OFF_RETIRE_ROOT_LAUNCH_GENERATION) ==
               stage_word(CN_OFF_RETIRE_LAUNCH_GENERATION) &&
@@ -1345,6 +1468,7 @@ module tile_ctrl_endpoint
             dsp_state_wr = 1'b1;
             dsp_state = T_RECLAIMING;
           end
+`endif
         end
         CN_MSG_RUN_BEGIN: begin
           // Presented to the epoch owner once (dsp_run_begin below); it never
@@ -1768,6 +1892,10 @@ module tile_ctrl_endpoint
   assign ts_cmd_valid = cmd_valid;
 
 `ifdef CN_CU_V4_EXEC
+  assign reset_resume_fire_o =
+      ep_ack_valid && ep_ack_ready && (ep_ack_phase == RP_RESUME) && !ep_reset_done;
+  assign cu_v4_stale_retires_o = v4_stale_retires_q;
+
   function automatic logic tk_lu_alive(input int i);
     return (i >= 0 && i < TICKET_ENTRIES) &&
            (tk_state[i] == T_RUNNING) &&
@@ -1922,6 +2050,9 @@ module tile_ctrl_endpoint
       proto_error <= 1'b0;
       proto_error_tix <= '0;
       silent_drop <= 1'b0;
+`ifdef CN_CU_V4_EXEC
+      v4_stale_retires_q <= 64'd0;
+`endif
     end else begin
       // ---- inbound stage ----
       for (int ch = 0; ch < 2; ch++) begin
@@ -1952,6 +2083,11 @@ module tile_ctrl_endpoint
 
       // ---- one inbound owned frame consumed this cycle ----
       if (st_is_owned && st_release[0]) begin
+`ifdef CN_CU_V4_EXEC
+        if (v4_le_retire_drop) begin
+          v4_stale_retires_q <= v4_stale_retires_q + 64'd1;
+        end
+`endif
         if (dsp_silent) silent_drop <= 1'b1;
         if (dsp_apply) begin
           t = dsp_t;

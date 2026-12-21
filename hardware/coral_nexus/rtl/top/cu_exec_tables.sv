@@ -46,6 +46,8 @@ module cu_exec_tables
   output logic [5:0][63:0] view_o, output logic view_valid_o,
   input logic [3:0] query_chain_i,
 `ifdef CN_CU_V4_EXEC
+  input logic reset_invalidate_i,
+  input logic [SLOTS-1:0] reset_inv_slot_i,
   output logic [23:0][63:0] chain_o, output logic chain_valid_o,
   output logic [SLOTS-1:0] last_use_enable_o,
   output logic [SLOTS-1:0][5:0] last_use_phase_o, source_lock_counts_o,
@@ -165,8 +167,18 @@ module cu_exec_tables
       end
     end else begin
       for(int s=0;s<SLOTS;s++) begin
+`ifdef CN_CU_V4_EXEC
+        if(reset_invalidate_i && reset_inv_slot_i[s]) begin
+          seen_live[s]<=0;
+          expected_epoch[s]<=expected_epoch[s]+64'd1;
+        end else begin
+          if(live_physical[s]) seen_live[s]<=1;
+          if(seen_live[s] && !live_physical[s]) revoked[s]<=1;
+        end
+`else
         if(live_physical[s]) seen_live[s]<=1;
         if(seen_live[s] && !live_physical[s]) revoked[s]<=1;
+`endif
         if(exec_i && setup_fire_i && setup_addr_i==64'(s*SLOT_BYTES)) begin
           if(counted[s] || setup_pid_i!=64'(s+1)) fault_o<=1;
           else begin counted[s]<=1;expected_pid[s]<=setup_pid_i;expected_ver[s]<=setup_ver_i;

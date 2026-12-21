@@ -169,6 +169,13 @@ module install_service
   output logic [63:0]            install_count_o,
   output logic [63:0]            warm_hit_count_o,
   output logic [63:0]            inv_count_o
+`ifdef CN_CU_V4_EXEC
+  ,
+  input  logic                   reset_invalidate_i,
+  output logic                   reset_inv_ready_o,
+  output logic [SLOTS-1:0]       reset_inv_slot_o,
+  output logic [SLOTS-1:0]       reset_inv_mask_o
+`endif
 );
   // Sealed wire constants: generated C017 layout (message ids + payload
   // word counts), never a hand copy. The harness stages the committed
@@ -571,6 +578,21 @@ module install_service
   assign warm_hit_count_o  = cnt_warm;
   assign inv_count_o       = cnt_inv;
 
+`ifdef CN_CU_V4_EXEC
+  logic [SLOTS-1:0] reset_inv_slot_w;
+  logic [SLOTS-1:0] reset_inv_mask_q;
+  always_comb begin
+    for (int k = 0; k < SLOTS; k++) begin
+      reset_inv_slot_w[k] = r_valid[k] || ((state != ST_IDLE) && (cur_sidx == SLOT_W'(k)));
+    end
+  end
+  // Quiescence gate: never abort mid-ST_COMMIT (l1_program_port.ins_q may hold responses)
+  // or mid-T2G frame emission; ST_RECV/RX_BLOB/ST_HASH can cleanly reset without deadlock.
+  assign reset_inv_ready_o = (state != ST_COMMIT) && !ins_rsp_valid_i && !tx_busy;
+  assign reset_inv_slot_o  = reset_inv_slot_w;
+  assign reset_inv_mask_o  = reset_inv_mask_q;
+`endif
+
   task automatic raise_fault(input logic [63:0] code);
     fault_pulse  <= 1'b1;
     fault_seen   <= 1'b1;
@@ -605,6 +627,9 @@ module install_service
       fault_pulse <= 1'b0; fault_seen <= 1'b0; fault_code_q <= '0;
       cnt_read_req <= '0; cnt_resp_bytes <= '0; cnt_ins <= '0;
       cnt_install <= '0; cnt_warm <= '0; cnt_inv <= '0; handle_ctr <= '0;
+`ifdef CN_CU_V4_EXEC
+      reset_inv_mask_q <= '0;
+`endif
     end else begin
       fault_pulse <= 1'b0;
 
@@ -986,6 +1011,45 @@ module install_service
         if (hit != REF_SLOTS) ref_cnt[RW'(hit)] <= ref_cnt[RW'(hit)] - 16'd1;
         else raise_fault(FC_STREAM_PROTOCOL_ERROR);
       end
+
+`ifdef CN_CU_V4_EXEC
+      // ---------------- V4-16 Phase 4 INVALIDATE_RESIDENCY ----------------
+      // Precondition-gated on refs_zero && abandon_ready && reset_inv_ready_o.
+      // Drops resident/pending records, latches exact invalidated slot mask,
+      // and advances su_epoch by +1 strictly for invalidated slots in lockstep
+      // with Group ProgramResidencyManager.invalidate_group().
+      if (reset_invalidate_i) begin
+        reset_inv_mask_q <= reset_inv_slot_w;
+        state        <= ST_IDLE;
+        rx_state     <= RX_HDR;
+        rx_widx      <= '0;
+        blob_left    <= '0;
+        blob_bytes   <= '0;
+        blob_off     <= '0;
+        sha_busy     <= 1'b0;
+        sha_done     <= 1'b0;
+        req_out      <= 1'b0;
+        noop_pend    <= 1'b0;
+        cur_recvd    <= '0;
+        commit_sent  <= '0;
+        commit_rsp   <= '0;
+        commit_fail  <= 1'b0;
+        for (int k = 0; k < SLOTS; k++) begin
+          r_valid[k] <= 1'b0;
+          r_inv[k]   <= 1'b0;
+          r_ready[k] <= 1'b0;
+        end
+        for (int i = 0; i < SETUP_SLOTS; i++) begin
+          if (su_valid[i]) begin
+            automatic logic [63:0] su_slot_idx;
+            su_slot_idx = su_base[i] / 64'(SLOT_BYTES);
+            if (su_slot_idx < 64'(SLOTS) && reset_inv_slot_w[SLOT_W'(su_slot_idx)]) begin
+              su_epoch[i] <= su_epoch[i] + 64'd1;
+            end
+          end
+        end
+      end
+`endif
     end
   end
 

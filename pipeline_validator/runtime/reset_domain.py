@@ -37,9 +37,9 @@ class ResetState(IntEnum):
   RESUME = 8
   DONE = 9
 
-# States that carry a wire reset stage (cosim/reset_phase.py STATE_TO_PHASE).
-# DONE maps to the terminal RESUME_DONE already issued at RESUME and must not
-# re-arm a stage.
+
+# States carrying a wire reset stage (cosim/reset_phase.py STATE_TO_PHASE);
+# DONE maps to terminal RESUME_DONE issued at RESUME and must not re-arm.
 _MAPPED_STAGE_STATES = (
   ResetState.STOP_QUEUE,
   ResetState.FREEZE_DISPATCH,
@@ -205,10 +205,26 @@ class ResetDomain:
           # invalidate program residency or advance to credit/cache cleanup.
           return self.state
         if group is not None and hasattr(group, "program_table"):
+          adm = getattr(group, "admission", None)
+          exec_tiles = tuple(getattr(adm, "_exec_programs", {}).keys()) if adm is not None else ()
+          pre_inv: dict[int, dict] = {}
           if self.request.domain == FaultDomain.TILE:
-            group.program_table.invalidate_tile(self.request.tile_id)
+            tid = self.request.tile_id
+            if tid in exec_tiles and hasattr(group.program_table, "tile_live_identities"):
+              live = group.program_table.tile_live_identities(tid)
+              if live:
+                pre_inv[tid] = {ident: ep + 1 for ident, ep in live.items()}
+            group.program_table.invalidate_tile(tid)
           elif self.request.domain == FaultDomain.GROUP:
+            if hasattr(group.program_table, "tile_live_identities"):
+              for tid in exec_tiles:
+                live = group.program_table.tile_live_identities(tid)
+                if live:
+                  pre_inv[tid] = {ident: ep + 1 for ident, ep in live.items()}
             group.program_table.invalidate_group()
+          if adm is not None and hasattr(adm, "advance_exec_epochs"):
+            for tid, inv_map in pre_inv.items():
+              adm.advance_exec_epochs(tid, inv_map)
         self._local_done.add(ResetState.RESET_DOMAIN)
       if self._stage_acked():
         self.state = ResetState.CLEAR_CREDIT_CACHE
@@ -416,13 +432,10 @@ class ResetDomain:
     retired = self._retired_epochs.get(tile_id, -1)
     if run_generation <= retired:
       raise ValueError(
-        f"run_generation {run_generation} for tile {tile_id} does not exceed "
-        f"the retired epoch {retired}"
+        f"run_generation {run_generation} for tile {tile_id} does not exceed the retired epoch {retired}"
       )
     self.tile_reset_links[tile_id] = _TileResetLink(
-      tile_id=tile_id,
-      run_generation=run_generation,
-      service=ResetPhaseService(),
+      tile_id=tile_id, run_generation=run_generation, service=ResetPhaseService()
     )
 
   def take_tile_reset_request(self, tile_id: int) -> BoundaryMessage | None:
@@ -491,9 +504,7 @@ class ResetDomain:
       # bindings never drop before the staged reset finishes — the same
       # guard TileGroup.reset() applies, so a direct call cannot bypass it.
       # Unbound resets keep their historical semantics.
-      raise MemoryInvariantError(
-        "reset refused: an attached reset is still awaiting real tile ACKs"
-      )
+      raise MemoryInvariantError("reset refused: an attached reset is still awaiting real tile ACKs")
     if self.tile_reset_links and not self.isolation_closure_satisfied:
       # Direct calls are protected exactly like TileGroup.reset(): an
       # attached epoch's closure obligation never drops with its bindings.

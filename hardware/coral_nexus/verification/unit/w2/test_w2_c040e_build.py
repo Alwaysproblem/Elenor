@@ -316,6 +316,7 @@ def test_nexus_variant_flags() -> None:
     "top/cu_v4_entry_gate.sv",
     "top/cu_v4_end_gate.sv",
     "top/cu_v4_last_use_gate.sv",
+    "w6/cu_v4_late_echo_gate.sv",
     "top/cu_v4_probe_pack.sv",
   ]
   assert "memory/cu_v4_source_lock_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
@@ -324,6 +325,7 @@ def test_nexus_variant_flags() -> None:
   assert "top/cu_v4_entry_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_end_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_last_use_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
+  assert "w6/cu_v4_late_echo_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_probe_pack.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   for variant, (wrapper, core, contexts) in variants.items():
     model = tops[f"coral_tile_scalar_top_{variant}"]

@@ -296,14 +296,24 @@ module vme_native_engine
     for(int i=0;i<N;i++) begin
       int c,s;
       logic [3:0] cls;
-      logic matrix_op,fp_mode,mac_mode,pc_ok;
+      logic matrix_op,fp_mode,mac_mode,pc_ok,cancel_live_gen;
       c=int'(mc_ctx_i[i]); s=int'(ctx_slot_i[c]);cls=mc_op_class_i[i];
       matrix_op=cls inside {VME_OP_MSET,VME_OP_MSET_DIM,VME_OP_TILE_SEED,VME_OP_TILE_MAC,VME_OP_TILE_DRAIN_MV,VME_OP_TILE_STORE,VME_OP_TILE_DISCARD};
       fp_mode=mc_mtype_i[i]==CU_FP32_MTYPE && mc_vtype_i[i]==CU_FP32_VTYPE;
       mac_mode=mc_mtype_i[i]==CU_BF16_TK2_MTYPE && mc_vtype_i[i]==CU_BF16_TK2_VTYPE;
       pc_ok=ctx_slot_valid_i[c] && 64'(mc_pc_i[i])>=slot_text_base_i[s*64+:64] &&
             64'(mc_pc_i[i])-slot_text_base_i[s*64+:64]<slot_text_len_i[s*64+:64];
-      exec_reject[i]=mc_inst_valid_i[i] && (!cu_live_i[c] || mc_ctx_gen_i[i]!=ctx_gen_i[c] || !pc_ok ||
+`ifdef CN_CU_V4_EXEC
+      // V4-16: An instruction already in RvvFrontEnd belonging to the exact
+      // live generation that was just cancelled drains as cancelled rather
+      // than raising a spurious mode_policy_reject / FAULT_REPORT because
+      // cu_live_i[c] dropped on cancel. Wrong-generation echoes still reject.
+      cancel_live_gen=ctx_cancel_i[c] && (mc_ctx_gen_i[i]==ctx_gen_i[c]);
+`else
+      cancel_live_gen=1'b0;
+`endif
+      exec_reject[i]=mc_inst_valid_i[i] && !cancel_live_gen &&
+        (!cu_live_i[c] || mc_ctx_gen_i[i]!=ctx_gen_i[c] || !pc_ok ||
         (matrix_op && (!cu_chain_i[c] || mc_clamp_viol_i[i] ||
 `ifdef CN_CU_R5_EXEC
           // The same family/transition and actual settled parent check applies on N1

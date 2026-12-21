@@ -491,6 +491,7 @@ verilog_library(
         "top/cu_v4_entry_gate.sv",
         "top/cu_v4_end_gate.sv",
         "top/cu_v4_last_use_gate.sv",
+        "w6/cu_v4_late_echo_gate.sv",
         "top/cu_v4_probe_pack.sv",
     ],
     hdrs = [

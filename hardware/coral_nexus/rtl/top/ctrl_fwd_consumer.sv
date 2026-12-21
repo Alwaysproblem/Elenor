@@ -34,8 +34,13 @@ module ctrl_fwd_consumer
   parameter int unsigned PROG_SLOTS = 2,
   parameter word_t TILE_ID = 64'd0
 ) (
-  input  logic clk,
-  input  logic rst_n,
+  input  logic          clk,
+  input  logic          rst_n,
+`ifdef CN_CU_V4_EXEC
+  // V4-16: exact 1-cycle RESUME_DONE ACK fire edge (gated by !ep_reset_done).
+  // Clears poison_q atomically unless a new POISON fires on the same edge.
+  input  logic          reset_resume_fire_i,
+`endif
 
   // forwarded frames from the endpoint: [0]=CTRL, [1]=EVENT
   input  logic [1:0]    fwd_valid_i,
@@ -184,6 +189,11 @@ module ctrl_fwd_consumer
           unsupported_q <= 1'b1;
         end
       end
+`ifdef CN_CU_V4_EXEC
+      if (reset_resume_fire_i && !(ctrl_fire && is_poison)) begin
+        poison_q <= 1'b0;
+      end
+`endif
 
       if (resp_valid_q && resp_ready_i) begin
         resp_valid_q <= 1'b0;

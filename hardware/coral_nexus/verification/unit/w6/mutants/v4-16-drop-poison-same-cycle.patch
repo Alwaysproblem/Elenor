@@ -1,0 +1,11 @@
+--- a/top/ctrl_fwd_consumer.sv
++++ b/top/ctrl_fwd_consumer.sv
+@@ -191,7 +191,7 @@ module ctrl_fwd_consumer
+         end
+       end
+ `ifdef CN_CU_V4_EXEC
+-      if (reset_resume_fire_i && !(ctrl_fire && is_poison)) begin
++      if (reset_resume_fire_i) begin
+         poison_q <= 1'b0;
+       end
+ `endif

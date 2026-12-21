@@ -1,0 +1,23 @@
+{
+  "module": "cu_v4_late_echo_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "msg_valid_i", "width": 1},
+    {"name": "is_retire_i", "width": 1},
+    {"name": "root_eq_launch_i", "width": 1},
+    {"name": "ticket_found_i", "width": 1},
+    {"name": "slot_eq_i", "width": 1},
+    {"name": "ctx_gen_eq_i", "width": 1},
+    {"name": "state_auth_i", "width": 1},
+    {"name": "state_live_i", "width": 1},
+    {"name": "retire_meta_ok_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "cancel_latch_o", "width": 1},
+    {"name": "cancel_live_ep_o", "width": 1},
+    {"name": "cancel_stale_or_conflict_ep_o", "width": 1},
+    {"name": "retire_allow_o", "width": 1},
+    {"name": "retire_drop_o", "width": 1},
+    {"name": "no_live_effect_o", "width": 1}
+  ]
+}

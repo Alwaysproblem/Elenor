@@ -622,6 +622,8 @@ struct CnSim {
   uint32_t v4_lu_head = 0;
   uint32_t v4_lu_count = 0;
   uint32_t v4_lu_hold_rem = 0;
+  bool v4_inv_epoch_seen = false;
+  uint64_t v4_last_inv_run_gen = 0;
 #else
   CuExecTables exec_tables{};
 #endif
@@ -1475,6 +1477,30 @@ int bp_tick(struct CnSim* sim) {
                 (hlen > 4096u) ? 4096u : hlen;  // slot-cap clamp, never a wrap
           }
         }
+#if defined(CN_CU_V4_EXEC)
+        // V4-16: On real T2G CTRL RESET_PHASE_ACK(phase=4 INVALIDATE_RESIDENCY)
+        // for a new run_generation, advance sim->setups[j].program_epoch += 1
+        // strictly for physical slots whose bit is set in top->cu_v4_inv_epoch_mask_o.
+        if (sim->exec_session && c == 0u && mtype == 37u && p1_t2g_len[c] >= 64u) {
+          uint64_t rphase = 0;
+          uint64_t rgen = 0;
+          std::memcpy(&rphase, rec.bytes + 32u, 8u);
+          std::memcpy(&rgen, rec.bytes + 40u, 8u);
+          if (rphase == 4u &&
+              (!sim->v4_inv_epoch_seen || rgen > sim->v4_last_inv_run_gen)) {
+            const uint32_t mask = static_cast<uint32_t>(top->cu_v4_inv_epoch_mask_o);
+            for (uint32_t j = 0; j < sim->cfg.setup_count; ++j) {
+              const uint32_t slot =
+                  static_cast<uint32_t>(sim->setups[j].slot_address / CN_SETUP_SLOT_BYTES);
+              if (slot < 32u && ((mask >> slot) & 1u) != 0u) {
+                sim->setups[j].program_epoch += 1u;
+              }
+            }
+            sim->v4_inv_epoch_seen = true;
+            sim->v4_last_inv_run_gen = rgen;
+          }
+        }
+#endif
       }
       n_pend += 1u;
     }

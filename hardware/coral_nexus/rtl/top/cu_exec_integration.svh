@@ -120,6 +120,7 @@
     .query_view_i(5'd0),.view_o(),.view_valid_o(),
     .query_chain_i(cu_query_chain),.chain_o(cu_chain),.chain_valid_o(cu_chain_valid),
 `ifdef CN_CU_V4_EXEC
+    .reset_invalidate_i(ep_invalidate_fire),.reset_inv_slot_i(is_reset_inv_slot),
     .last_use_enable_o(cu_slot_lu_enable),.last_use_phase_o(cu_slot_lu_phase),
     .source_lock_counts_o(),.last_use_wait_mask_o(cu_slot_lu_wait_mask),
     .source_locks_o(cu_v4_source_lock_slots),.chain_binds_o(cu_v4_chain_bind_slots),

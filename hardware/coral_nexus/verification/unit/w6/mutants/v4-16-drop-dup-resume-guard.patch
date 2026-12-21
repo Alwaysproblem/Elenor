@@ -1,0 +1,11 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -1893,7 +1893,7 @@ module tile_ctrl_endpoint
+ 
+ `ifdef CN_CU_V4_EXEC
+   assign reset_resume_fire_o =
+-      ep_ack_valid && ep_ack_ready && (ep_ack_phase == RP_RESUME) && !ep_reset_done;
++      ep_ack_valid && ep_ack_ready && (ep_ack_phase == RP_RESUME);
+   assign cu_v4_stale_retires_o = v4_stale_retires_q;
+ 
+   function automatic logic tk_lu_alive(input int i);

@@ -43,6 +43,27 @@ wire [1:0] cncu_r5_complete /*verilator public_flat*/ = u_cu_tables.complete;
 wire [1:0] cncu_v4_struct_ok /*verilator public_flat*/ = cu_table_struct_ok;
 wire [1:0] cncu_v4_unwired /*verilator public_flat*/ = cu_table_unwired;
 wire [1:0] cncu_v4_supported /*verilator public_flat*/ = cu_v4_slot_supported;
+// V4-16 read-only physical Frame placement taps (zero functional fanout; COI-audited).
+wire [CONTEXT_COUNT-1:0] cncu_v4_place_valid /*verilator public_flat*/ = ep_place_valid;
+wire [63:0] cncu_v4_place_ctx_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [63:0] cncu_v4_place_arena_gen [CONTEXT_COUNT] /*verilator public_flat*/;
+wire [31:0] cncu_v4_place_bank_base [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [31:0] cncu_v4_place_bank_bytes [CONTEXT_COUNT][4] /*verilator public_flat*/;
+for (genvar v4pc = 0; v4pc < CONTEXT_COUNT; v4pc++) begin : g_v4_place_tap
+  assign cncu_v4_place_ctx_gen[v4pc]   = ep_place_ctx_gen[v4pc*64 +: 64];
+  assign cncu_v4_place_arena_gen[v4pc] = ep_place_arena_gen[v4pc*64 +: 64];
+  for (genvar v4pb = 0; v4pb < 4; v4pb++) begin : g_v4_place_bank
+    if (v4pb < BANKS) begin : g_has_bank
+      assign cncu_v4_place_bank_base[v4pc][v4pb] =
+          {{(32-BYTE_AW){1'b0}}, ep_place_bank_base[(v4pc*BANKS + v4pb)*BYTE_AW +: BYTE_AW]};
+      assign cncu_v4_place_bank_bytes[v4pc][v4pb] =
+          {{(32-BYTE_AW){1'b0}}, ep_place_bank_bytes[(v4pc*BANKS + v4pb)*BYTE_AW +: BYTE_AW]};
+    end else begin : g_no_bank
+      assign cncu_v4_place_bank_base[v4pc][v4pb]  = 32'd0;
+      assign cncu_v4_place_bank_bytes[v4pc][v4pb] = 32'd0;
+    end
+  end
+end
 `endif
 wire [1:0] cncu_r5_slot /*verilator public_flat*/;
 wire [1:0] cncu_r5_cam /*verilator public_flat*/;

@@ -113,6 +113,7 @@ module tb_cu_v4_last_use_ep;
     .cu_v4_lu_granted_pairs_o(lu_granted_pairs),
     .cu_v4_lu_released_pairs_o(lu_released_pairs),
     .cu_v4_lu_released_terms_o(lu_released_terms),
+    .reset_resume_fire_o(), .cu_v4_stale_retires_o(),
     .ctx_owner_o(),
     .ctx_retired_o(), .ctx_retired_slot_o(), .ctx_retired_generation_o(), .ctx_retired_arena_o(),
     .ticket_live_o(), .pool_version_o(), .proto_error_o(proto_error), .proto_error_tix_o(),

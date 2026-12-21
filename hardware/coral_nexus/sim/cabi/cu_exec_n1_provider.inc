@@ -809,6 +809,51 @@ int bp_cu_v4_last_use_pop_v1(struct CnSim* sim, uint32_t version,
   *out_valid = 1u;
   return CN_OK;
 }
+
+int bp_cu_v4_echo_counters_v1(struct CnSim* sim, uint32_t version,
+                              struct CnV4EchoCountersV1* out,
+                              uint32_t out_bytes) {
+  if (sim == nullptr || out == nullptr) return CN_ERR_ARGS;
+  if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+  if (out_bytes != sizeof(struct CnV4EchoCountersV1)) return CN_ERR_RANGE;
+  if (!sim->exec_session || sim->top == nullptr) return CN_ERR_STATE;
+  std::memset(out, 0, sizeof(*out));
+  out->stale_cancels = static_cast<uint64_t>(sim->top->cu_v4_stale_cancels_o);
+  out->stale_retires = static_cast<uint64_t>(sim->top->cu_v4_stale_retires_o);
+  out->stale_mem_rsps = static_cast<uint64_t>(sim->top->cu_v4_stale_mem_rsps_o);
+  out->reset_req_rejects = static_cast<uint64_t>(sim->top->cu_v4_reset_req_rejects_o);
+  out->wire_ev_refused = static_cast<uint64_t>(sim->top->cu_v4_wire_ev_refused_o);
+  out->cancel_faults = static_cast<uint64_t>(sim->top->cu_v4_cancel_faults_o);
+  out->inv_epoch_mask = static_cast<uint64_t>(sim->top->cu_v4_inv_epoch_mask_o);
+  out->reserved0 = 0u;
+  return CN_OK;
+}
+
+int bp_cu_v4_frame_place_v1(struct CnSim* sim, uint32_t version,
+                            uint32_t ctx_slot, struct CnV4FramePlaceV1* out,
+                            uint32_t out_bytes) {
+  if (sim == nullptr || out == nullptr) return CN_ERR_ARGS;
+  if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+  if (out_bytes != sizeof(struct CnV4FramePlaceV1)) return CN_ERR_RANGE;
+  if (ctx_slot >= CN_CU_CONTEXT_COUNT) return CN_ERR_RANGE;
+  if (!sim->exec_session || sim->top == nullptr) return CN_ERR_STATE;
+  std::memset(out, 0, sizeof(*out));
+  const auto* root = sim->top->rootp;
+  out->valid = static_cast<uint32_t>((root->coral_tile_scalar_top__DOT__cncu_v4_place_valid >> ctx_slot) & 1u);
+  out->ctx_slot = ctx_slot;
+  out->ctx_generation = static_cast<uint64_t>(
+      root->coral_tile_scalar_top__DOT__cncu_v4_place_ctx_gen[ctx_slot]);
+  out->arena_generation = static_cast<uint64_t>(
+      root->coral_tile_scalar_top__DOT__cncu_v4_place_arena_gen[ctx_slot]);
+  for (uint32_t b = 0; b < 4u; ++b) {
+    out->bank_base[b] = static_cast<uint32_t>(
+        root->coral_tile_scalar_top__DOT__cncu_v4_place_bank_base[ctx_slot][b]);
+    out->bank_bytes[b] = static_cast<uint32_t>(
+        root->coral_tile_scalar_top__DOT__cncu_v4_place_bank_bytes[ctx_slot][b]);
+  }
+  out->reserved0 = 0u;
+  return CN_OK;
+}
 #endif
 
 }  // extern "C"

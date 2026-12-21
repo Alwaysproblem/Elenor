@@ -226,6 +226,37 @@ class CnV4LastUseReceiptV1(ctypes.Structure):
 assert ctypes.sizeof(CnV4LastUseReceiptV1) == 144
 
 
+class CnV4EchoCountersV1(ctypes.Structure):
+  _fields_ = [
+    ("stale_cancels", ctypes.c_uint64),
+    ("stale_retires", ctypes.c_uint64),
+    ("stale_mem_rsps", ctypes.c_uint64),
+    ("reset_req_rejects", ctypes.c_uint64),
+    ("wire_ev_refused", ctypes.c_uint64),
+    ("cancel_faults", ctypes.c_uint64),
+    ("inv_epoch_mask", ctypes.c_uint64),
+    ("reserved0", ctypes.c_uint64),
+  ]
+
+
+assert ctypes.sizeof(CnV4EchoCountersV1) == 64
+
+
+class CnV4FramePlaceV1(ctypes.Structure):
+  _fields_ = [
+    ("valid", ctypes.c_uint32),
+    ("ctx_slot", ctypes.c_uint32),
+    ("ctx_generation", ctypes.c_uint64),
+    ("arena_generation", ctypes.c_uint64),
+    ("bank_base", ctypes.c_uint32 * 4),
+    ("bank_bytes", ctypes.c_uint32 * 4),
+    ("reserved0", ctypes.c_uint64),
+  ]
+
+
+assert ctypes.sizeof(CnV4FramePlaceV1) == 64
+
+
 class CnVmeSetup(ctypes.Structure):
   _fields_ = [
     ("abi_version", ctypes.c_uint32),
@@ -667,6 +698,25 @@ class CnAbi:
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint32),
       ]
+    self._v4_echo_counters = getattr(lib, "bp_cu_v4_echo_counters_v1", None)
+    if self._v4_echo_counters is not None:
+      self._v4_echo_counters.restype = ctypes.c_int
+      self._v4_echo_counters.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(CnV4EchoCountersV1),
+        ctypes.c_uint32,
+      ]
+    self._v4_frame_place = getattr(lib, "bp_cu_v4_frame_place_v1", None)
+    if self._v4_frame_place is not None:
+      self._v4_frame_place.restype = ctypes.c_int
+      self._v4_frame_place.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(CnV4FramePlaceV1),
+        ctypes.c_uint32,
+      ]
     if self._vme_abi_info is not None:
       self._vme_abi_info.restype = ctypes.c_uint32
       self._vme_abi_info.argtypes = [ctypes.c_uint8 * 129]
@@ -949,6 +999,53 @@ class CnAbi:
       released_terminal_credits=int(raw.released_terminal_credits),
       edge_ordinal=int(raw.edge_ordinal),
     )
+
+  def v4_echo_counters(self) -> dict[str, int] | None:
+    """Read-only snapshot of V4-16 hardware late-echo drop/reject counters and inv_epoch_mask."""
+    if self._sim is None or self._v4_echo_counters is None:
+      return None
+    raw = CnV4EchoCountersV1()
+    rc = int(
+      self._v4_echo_counters(
+        self._sim, CN_V4_ABI_VERSION, ctypes.byref(raw), ctypes.sizeof(CnV4EchoCountersV1)
+      )
+    )
+    if rc == CN_ERR_STATE:
+      return None
+    if rc != CN_OK:
+      raise CnAbiError("V4_ECHO_COUNTERS_FAILED", f"rc={rc}")
+    return {
+      "stale_cancels": int(raw.stale_cancels),
+      "stale_retires": int(raw.stale_retires),
+      "stale_mem_rsps": int(raw.stale_mem_rsps),
+      "reset_req_rejects": int(raw.reset_req_rejects),
+      "wire_ev_refused": int(raw.wire_ev_refused),
+      "cancel_faults": int(raw.cancel_faults),
+      "inv_epoch_mask": int(raw.inv_epoch_mask),
+    }
+
+  def v4_frame_place(self, ctx_slot: int) -> dict[str, Any] | None:
+    """Read-only snapshot of RTL physical Frame bank_base/bank_bytes for `ctx_slot`."""
+    if self._sim is None or self._v4_frame_place is None:
+      return None
+    raw = CnV4FramePlaceV1()
+    rc = int(
+      self._v4_frame_place(
+        self._sim, CN_V4_ABI_VERSION, int(ctx_slot), ctypes.byref(raw), ctypes.sizeof(CnV4FramePlaceV1)
+      )
+    )
+    if rc == CN_ERR_STATE:
+      return None
+    if rc != CN_OK:
+      raise CnAbiError("V4_FRAME_PLACE_FAILED", f"rc={rc}")
+    return {
+      "valid": bool(raw.valid),
+      "ctx_slot": int(raw.ctx_slot),
+      "ctx_generation": int(raw.ctx_generation),
+      "arena_generation": int(raw.arena_generation),
+      "bank_base": [int(raw.bank_base[b]) for b in range(4)],
+      "bank_bytes": [int(raw.bank_bytes[b]) for b in range(4)],
+    }
 
   def destroy(self) -> None:
     if self._sim is not None:

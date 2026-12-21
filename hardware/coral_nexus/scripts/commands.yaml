@@ -89,6 +89,9 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_last_use.py
           - pipeline_validator/tests/test_cu_v4_last_use_w1.py
           - pipeline_validator/tests/test_cu_v4_last_use_rtl.py
+          - hardware/coral_nexus/verification/unit/w6/test_w6_v4_cancel_reuse.py
+          - pipeline_validator/tests/test_cu_v4_cancel_reuse_w6.py
+          - pipeline_validator/tests/test_cu_v4_cancel_reuse_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -128,6 +131,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_exec_abi.py
           - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
           - pipeline_validator/tests/test_cu_v4_last_use_w1.py
+          - pipeline_validator/tests/test_cu_v4_cancel_reuse_w6.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py
@@ -262,6 +266,8 @@ commands:
           - hardware/coral_nexus/verification/unit/w6/test_w6_c033.py
           - hardware/coral_nexus/verification/unit/w6/test_w6_c034.py
           - hardware/coral_nexus/verification/unit/w6/test_w6_cu_terminals.py
+          - hardware/coral_nexus/verification/unit/w6/test_w6_v4_cancel_reuse.py
+          - pipeline_validator/tests/test_cu_v4_cancel_reuse_w6.py
           - pipeline_validator/tests/test_w6_reset_endpoint.py
       w5:
         tests:
