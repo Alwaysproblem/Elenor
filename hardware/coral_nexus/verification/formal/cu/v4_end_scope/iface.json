@@ -1,0 +1,37 @@
+{
+  "module": "cu_v4_end_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "live_i", "width": 1},
+    {"name": "valid_end_i", "width": 1},
+    {"name": "local_busy_i", "width": 1},
+    {"name": "placement_ok_i", "width": 1},
+    {"name": "chain_engine_closed_i", "width": 1},
+    {"name": "chain_operand_closed_i", "width": 1},
+    {"name": "store_fence_closed_i", "width": 1},
+    {"name": "mfe_conflict_i", "width": 1},
+    {"name": "dep_mfe_inflight_i", "width": 1},
+    {"name": "mfe_disjoint_inflight_i", "width": 1},
+    {"name": "peer_mfe_inflight_i", "width": 1},
+    {"name": "sibling_engine_busy_i", "width": 1},
+    {"name": "live_lease_i", "width": 1},
+    {"name": "cancelling_i", "width": 1},
+    {"name": "slot_open_or_sibling_running_i", "width": 1},
+    {"name": "already_open_i", "width": 1},
+    {"name": "bank_started_i", "width": 1},
+    {"name": "bank_closing_i", "width": 1},
+    {"name": "bank_published_i", "width": 1},
+    {"name": "bank_waited_i", "width": 1},
+    {"name": "phase_durable_i", "width": 1},
+    {"name": "global_engine_closed_i", "width": 1},
+    {"name": "global_backend_drained_i", "width": 1},
+    {"name": "any_ctx_mfe_inflight_i", "width": 1},
+    {"name": "global_operands_closed_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "end_ready_o", "width": 1},
+    {"name": "bank_reopen_ok_o", "width": 1},
+    {"name": "phase_settle_ok_o", "width": 1},
+    {"name": "abort_ready_o", "width": 1}
+  ]
+}

@@ -70,7 +70,7 @@ module tb_cu_v4_operand_ingress;
     .consumed_i, .wait_rel_valid_i, .wait_rel_ok_i, .phase_rel_i, .wait_rel_key_i, .allow_o,
     .req_fire_i, .req_ctx_i, .req_gen_i, .req_addr_i, .req_pc_i, .req_mask_i, .req_seq_i, .req_sub_i,
     .rsp_valid_i, .rsp_ctx_i, .rsp_match_i, .rsp_gen_i, .rsp_seq_i, .rsp_mask_i, .rsp_sub_i, .rsp_data_i,
-    .stall_o, .fault_o, .busy_o, .fill_o, .fill_ready_i
+    .stall_o, .fault_o, .busy_o, .chain_busy_o(), .fill_o, .fill_ready_i
   );
 
   localparam logic [31:0] FBASE = 32'h0001_0000;

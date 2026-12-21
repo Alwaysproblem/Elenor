@@ -31,6 +31,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
   output logic [LANES-1:0][5:0] n1_settle_chain_o,
   output logic [LANES-1:0][31:0] n1_settle_txn_o,
   output logic [1:0] drained_banks_o,
+  output logic [1:0] drain_started_banks_o,
 `endif
   input logic [LANES-1:0] accept_i, valid_i, fire_i, tn_i, prev_vl_i,
   input logic [LANES-1:0][63:0] accept_tag_i, tag_i,
@@ -54,6 +55,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
   } shape_t;
   typedef struct packed {
     logic seeded;
+    logic drain_started;
     logic [3:0] mt;
     logic [31:0] consumed;
     logic [31:0] slice_index;
@@ -139,6 +141,20 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
                                 progress[idx0].rows == shape[idx0].row_mask;
     assign drained_banks_o[1] = b1_live && shape[idx1].row_mask != 16'd0 &&
                                 progress[idx1].rows == shape[idx1].row_mask;
+    logic [1:0] e2_drain_hit;
+    always_comb begin
+      e2_drain_hit = 2'b00;
+      for (int l = 0; l < LANES; l++) begin
+        if (n1_e2_valid_o[l] && accept_step_i[l] == VME_OP_TILE_DRAIN_MV)
+          e2_drain_hit[n1_e2_bank_o[l]] = 1'b1;
+        if (receipt[l] && expected_step[l] == VME_OP_TILE_DRAIN_MV)
+          e2_drain_hit[expected_bank[l]] = 1'b1;
+      end
+    end
+    assign drain_started_banks_o[0] = b0_live &&
+        (progress[idx0].drain_started || (|progress[idx0].rows) || e2_drain_hit[0]);
+    assign drain_started_banks_o[1] = b1_live &&
+        (progress[idx1].drain_started || (|progress[idx1].rows) || e2_drain_hit[1]);
     assign drained_o = drained_banks_o[0];
 
     wire [2:0] fold_mode[LANES];
@@ -252,7 +268,10 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
                 end else upd.first_row = advance[4:0];
               end
             end
-            if (drain) upd.rows = prior.rows | row_bit;
+            if (drain) begin
+              upd.rows = prior.rows | row_bit;
+              upd.drain_started = 1'b1;
+            end
             if (lb) begin after1 = upd; next_d1 = 1'b1; end
             else    begin after0 = upd; next_d0 = 1'b1; end
           end
@@ -310,6 +329,7 @@ module cu_r5_parent_check import vme_policy_pkg::*; #(
     assign n1_settle_chain_o = '0;
     assign n1_settle_txn_o = '0;
     assign drained_banks_o = '0;
+    assign drain_started_banks_o = '0;
 `endif
   wire [3:0] index=parent_i<10 ? parent_i[3:0] : 4'd0;
   wire bound=parent_i<10 && active_i[index];

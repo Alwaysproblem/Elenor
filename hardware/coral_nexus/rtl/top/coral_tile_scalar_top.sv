@@ -261,6 +261,10 @@ module coral_tile_scalar_top
   logic [127:0] cu_phy_e2_pc,cu_phy_drain_row;
 `ifdef CN_CU_V4_EXEC
   logic [1:0][9:0] cu_v4_first_group;
+  logic [1:0][9:0] cu_v4_store_chain_busy, cu_v4_ing_chain_busy, cu_v4_chain_operand_busy;
+  logic [3:0][31:0] cu_v4_e2_txn;
+  logic [CONTEXT_COUNT-1:0][31:0] cu_v4_end_query_txn;
+  logic [CONTEXT_COUNT-1:0] cu_v4_chain_settled;
 `endif
   localparam int unsigned INSTALL_EPOCH_BITS=64;
   logic [PROG_SLOTS-1:0] cu_active_cam;
@@ -970,8 +974,10 @@ module coral_tile_scalar_top
 `endif
 `ifdef CN_CU_V4_EXEC
     .io_ctx_cuV4FirstGroup(cu_v4_first_group),
+    .io_ctx_cuV4StoreChainBusy(cu_v4_store_chain_busy),
 `else
     .io_ctx_cuV4FirstGroup(20'd0),
+    .io_ctx_cuV4StoreChainBusy(),
 `endif
 `ifdef CN_CU_MULTI
     .io_ctx_cuRoute(cu_phy_route),.io_ctx_cuPending(cu_pending),.io_ctx_cuCancel(cu_fail_stop),
@@ -3175,6 +3181,11 @@ module coral_tile_scalar_top
     .cu_late_delta_o(cu_late_delta),.cu_matrix_count_o(cu_matrix_count),
     .cu_isolate_fire_o(cu_isolate_fire),.cu_isolate_tag_o(cu_isolate_tag),
 `endif
+`endif
+`ifdef CN_CU_V4_EXEC
+    .cu_v4_e2_txn_i(cu_v4_e2_txn),
+    .cu_v4_query_txn_i(cu_v4_end_query_txn),
+    .cu_v4_chain_settled_o(cu_v4_chain_settled),
 `endif
 `endif
     .policy_load_valid_i(policy_load_valid_i),

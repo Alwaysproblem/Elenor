@@ -1,0 +1,11 @@
+--- a/top/cu_v4_end_gate.sv
++++ b/top/cu_v4_end_gate.sv
+@@ -69,7 +69,7 @@ module cu_v4_end_gate (
+                             ((~bank_started_i) | bank_reusable);
+ 
+   assign abort_ready_o = global_engine_closed_i & global_backend_drained_i &
+-                         (~any_ctx_mfe_inflight_i) & global_operands_closed_i;
++                         1'b1 & global_operands_closed_i;
+ 
+   assign phase_settle_ok_o = phase_durable_i & global_engine_closed_i &
+                              global_operands_closed_i & ((~cancelling_i) | abort_ready_o);

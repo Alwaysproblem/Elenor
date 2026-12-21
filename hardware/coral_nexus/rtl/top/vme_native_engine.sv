@@ -58,6 +58,11 @@ module vme_native_engine
   output logic [CONTEXT_COUNT-1:0][63:0] cu_isolate_tag_o,
 `endif
 `endif
+`ifdef CN_CU_V4_EXEC
+  input  logic [N-1:0][31:0]             cu_v4_e2_txn_i,
+  input  logic [CONTEXT_COUNT-1:0][31:0] cu_v4_query_txn_i,
+  output logic [CONTEXT_COUNT-1:0]       cu_v4_chain_settled_o,
+`endif
 `endif
   input  logic                              clk_i,
   input  logic                              rst_ni,
@@ -733,6 +738,11 @@ module vme_native_engine
     .isolate_gen_i(ctx_gen_i),.isolated_o(cu_isolate_fire_o),
     .isolated_tag_o(cu_isolate_tag_o),.late_delta_o(cu_late_delta_o),
 `endif
+`endif
+`ifdef CN_CU_V4_EXEC
+    .e2_txn_i(cu_v4_e2_txn_i),
+    .query_txn_i(cu_v4_query_txn_i),
+    .chain_settled_o(cu_v4_chain_settled_o),
 `endif
     .completion_valid_i(comp_valid_w), .completion_ctx_i(comp_ctx_w),
     .completion_gen_i(comp_gen_w), .completion_tag_i(comp_tag_w),

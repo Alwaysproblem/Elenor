@@ -393,6 +393,7 @@ class CuMultiPorts(p: Parameters) extends Bundle {
   val cuR5Supply    = Option.when(p.cuLaneObs)(Input(UInt(1778.W)))
   val cuR5Reply     = Option.when(p.cuLaneObs)(Output(UInt(9.W)))
   val cuV4FirstGroup = Option.when(p.cuLaneObs)(Input(UInt(20.W)))
+  val cuV4StoreChainBusy = Option.when(p.cuLaneObs)(Output(UInt(20.W)))
   val cuV4N1Exec       = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(Bool()))
   val cuV4N1Valid      = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(4.W)))
   val cuV4N1Bank       = Option.when(p.cuLaneObs && p.cuMulti.isEmpty)(Input(UInt(4.W)))
@@ -410,6 +411,7 @@ class CuMultiPorts(p: Parameters) extends Bundle {
       child.cuR5Supply.get := cuR5Supply.get
       cuR5Reply.get := child.cuR5Reply.get
       child.cuV4FirstGroup.get := cuV4FirstGroup.get
+      cuV4StoreChainBusy.get := child.cuV4StoreChainBusy.get
       if (p.cuMulti.isEmpty) {
         child.cuV4N1Exec.get := cuV4N1Exec.get
         child.cuV4N1Valid.get := cuV4N1Valid.get

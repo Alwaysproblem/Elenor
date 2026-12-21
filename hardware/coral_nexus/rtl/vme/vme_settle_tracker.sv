@@ -57,6 +57,11 @@ module vme_settle_tracker
   output logic [CONTEXT_COUNT-1:0][TAG_W-1:0] isolated_tag_o,
   output logic [CONTEXT_COUNT-1:0][4:0] late_delta_o,
 `endif
+`ifdef CN_CU_V4_EXEC
+  input  logic [ACCEPT_LANES-1:0][31:0]  e2_txn_i,
+  input  logic [CONTEXT_COUNT-1:0][31:0] query_txn_i,
+  output logic [CONTEXT_COUNT-1:0]       chain_settled_o,
+`endif
 
   // Real VME block completions (C046 per-block fnpexp valid + tag).
   input  logic [COMPLETE_LANES-1:0]         completion_valid_i,
@@ -93,6 +98,9 @@ module vme_settle_tracker
   logic                 ent_valid [CONTEXT_COUNT][DEPTH];
   logic [TAG_W-1:0]     ent_tag   [CONTEXT_COUNT][DEPTH];
   logic [GEN_W-1:0]     ent_gen   [CONTEXT_COUNT][DEPTH];
+`ifdef CN_CU_V4_EXEC
+  logic [31:0]          ent_txn   [CONTEXT_COUNT][DEPTH];
+`endif
 `ifdef CN_CU_ISO_BARRIER
 `ifdef CN_CU_MULTI
   logic [COMPLETE_LANES-1:0] ent_route [CONTEXT_COUNT][DEPTH];
@@ -230,6 +238,23 @@ module vme_settle_tracker
   end
 
   // ----------------------------------------------------------------- state
+`ifdef CN_CU_V4_EXEC
+  always_comb begin
+    for (int c = 0; c < CONTEXT_COUNT; c++) begin
+      if (query_txn_i[c] == 32'd0) begin
+        chain_settled_o[c] = (outstanding_o[c] == '0);
+      end else begin
+        chain_settled_o[c] = 1'b1;
+        for (int i = 0; i < DEPTH; i++) begin
+          if (ent_valid[c][i] &&
+              (ent_txn[c][i] == 32'd0 || ent_txn[c][i] == query_txn_i[c])) begin
+            chain_settled_o[c] = 1'b0;
+          end
+        end
+      end
+    end
+  end
+`endif
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       fault_o <= 1'b0;
@@ -251,6 +276,9 @@ module vme_settle_tracker
           ent_valid[c][i] <= 1'b0;
           ent_tag[c][i]   <= '0;
           ent_gen[c][i]   <= '0;
+`ifdef CN_CU_V4_EXEC
+          ent_txn[c][i]   <= '0;
+`endif
         end
       end
     end else begin
@@ -374,6 +402,9 @@ module vme_settle_tracker
                 ent_valid[c][ins_idx[c][l]] <= 1'b1;
                 ent_tag[c][ins_idx[c][l]]   <= e2_accept_tag_i[l];
                 ent_gen[c][ins_idx[c][l]]   <= e2_accept_gen_i[l];
+`ifdef CN_CU_V4_EXEC
+                ent_txn[c][ins_idx[c][l]]   <= e2_txn_i[l];
+`endif
 `ifdef CN_CU_MULTI
                 ent_route[c][ins_idx[c][l]] <= drain_i[l] ? '0 : route_i[c];
 `elsif CN_CU_V4_EXEC

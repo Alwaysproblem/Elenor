@@ -53,6 +53,7 @@ module tb_cu_v4_n1_parent;
     .n1_e2_chain_o(n1_e2_chain_o), .n1_e2_txn_o(n1_e2_txn_o),
     .n1_settle_bank_o(n1_settle_bank_o), .n1_settle_chain_o(n1_settle_chain_o),
     .n1_settle_txn_o(n1_settle_txn_o), .drained_banks_o(drained_banks_o),
+    .drain_started_banks_o(),
     .accept_i(accept), .valid_i(valid), .fire_i(fire),
     .tn_i(is_tn), .prev_vl_i(prev_vl),
     .accept_tag_i(accept_tag), .tag_i(tag),

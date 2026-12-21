@@ -56,3 +56,4 @@ coralnpu:w3/1102-cu-tail-am.patch
 coralnpu:w3/1201-cu-r5-supply.patch
 coralnpu:w3/1202-cu-v4-first-group.patch
 coralnpu:w3/1203-cu-v4-n1-dual-bank.patch
+coralnpu:w3/1204-cu-v4-end-scope.patch

@@ -1,0 +1,148 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -406,7 +406,8 @@ object GenerateCoreShimSource {
+         |    output [${instructionLanes * xlen - 1}:0] cuDrainRow,
+         |    input [1777:0] cuR5Supply,
+         |    output [8:0] cuR5Reply,
+-        |    input [19:0] cuV4FirstGroup,""".stripMargin
++        |    input [19:0] cuV4FirstGroup,
++        |    output [19:0] cuV4StoreChainBusy,""".stripMargin
+     }
+     if (p.cuLaneObs && p.cuMulti.isEmpty) {
+       moduleInterface += s"""
+@@ -877,7 +878,8 @@ object GenerateCoreShimSource {
+           |      .cu_r5_reply_o(cuR5Reply)
+           |`endif
+           |`ifdef CN_CU_V4_EXEC
+-          |      ,.cu_v4_first_group_i(cuV4FirstGroup)
++          |      ,.cu_v4_first_group_i(cuV4FirstGroup),
++          |      .cu_v4_store_chain_busy_o(cuV4StoreChainBusy)
+           |`endif
+           |""".stripMargin
+     }
+@@ -906,6 +908,7 @@ object GenerateCoreShimSource {
+           |`endif
+           |`ifndef CN_CU_V4_EXEC
+           |  wire _unused_cu_v4_fg = &{1'b0, cuV4FirstGroup};
++          |  assign cuV4StoreChainBusy = 20'd0;
+           |`endif
+           |""".stripMargin
+     }
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -85,6 +85,7 @@ module RvvCore #(parameter N = 4,
+ `endif
+ `ifdef CN_CU_V4_EXEC
+   input  logic [19:0]   cu_v4_first_group_i,
++  output logic [19:0]   cu_v4_store_chain_busy_o,
+ `ifndef CN_CU_MULTI
+   input  logic          cu_v4_n1_exec_i,
+   input  logic [3:0]    cu_v4_n1_valid_i,
+@@ -622,6 +623,7 @@ module RvvCore #(parameter N = 4,
+ `endif
+ `ifdef CN_CU_V4_EXEC
+       .cu_v4_first_group_i(cu_v4_first_group_i),
++      .cu_v4_store_chain_busy_o(cu_v4_store_chain_busy_o),
+ `ifndef CN_CU_MULTI
+       .cu_e2_valid_i(e2_accept_valid_o & e2_accept_is_tile_o),
+       .cu_e2_tag_i(e2_accept_rob_tag_o),
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -65,6 +65,7 @@ module rvv_backend #(
+ `endif
+ `ifdef CN_CU_V4_EXEC
+     cu_v4_first_group_i,
++    cu_v4_store_chain_busy_o,
+ `ifndef CN_CU_MULTI
+     cu_e2_valid_i,
+     cu_e2_tag_i,
+@@ -220,6 +221,7 @@ module rvv_backend #(
+ `endif
+ `ifdef CN_CU_V4_EXEC
+     input   logic [19:0]                                cu_v4_first_group_i;
++    output  logic [19:0]                                cu_v4_store_chain_busy_o;
+ `ifndef CN_CU_MULTI
+     input   logic [`ISSUE_LANE-1:0]                     cu_e2_valid_i;
+     input   logic [`ISSUE_LANE-1:0][`ROB_TAG_WIDTH-1:0] cu_e2_tag_i;
+@@ -1443,6 +1445,9 @@ module rvv_backend #(
+     assign zvt_cancel_eff = zvt_cancel_latch_q | ctx_cancel_i | ctx_cancel_active |
+                             ctx_flush_rob | ctx_reset_i;
+ 
++`ifdef CN_CU_V4_EXEC
++    logic [CU_N-1:0][19:0] cu_v4_inst_chain_busy;
++`endif
+     for (genvar i = 0; i < CU_N; i++) begin : g_cu_zvt
+       logic [`NUM_DP_UOP-1:0] rs_push, rs_ready;
+       logic [`ZVT_LMUL-1:0] rs_pop, rs_empty, rs_present, rs_valid;
+@@ -1556,7 +1561,8 @@ module rvv_backend #(
+         .commit_tag_i(retire_in.rob_tag),
+         .fill_ready_o(cu_fill_ready[i]), .busy_o(cu_r5_busy[i]),
+         .fault_o(cu_r5_fault[i]), .mac_ready_o(operand_ready),
+-        .preload_o(operand_preload), .a_o(operand_a), .b_o(operand_b)
++        .preload_o(operand_preload), .chain_busy_o(cu_v4_inst_chain_busy[i]),
++        .a_o(operand_a), .b_o(operand_b)
+       );
+ `else
+       cu_r5_operand_store #(.INSTANCE(i), .CHECK_TXN(1'b1)) u_operands (
+@@ -1791,6 +1797,13 @@ module rvv_backend #(
+       .valid_i(cu_drain_valid), .data_i(cu_drain_data), .pop_o(cu_drain_pop),
+       .valid_o(res_vme2rvv_vld), .data_o(res_vme2rvv), .ready_i(res_vme2rvv_rdy)
+     );
++`ifdef CN_CU_V4_EXEC
++    always_comb begin
++      cu_v4_store_chain_busy_o = 20'd0;
++      for (int idx = 0; idx < CU_N; idx++)
++        cu_v4_store_chain_busy_o |= cu_v4_inst_chain_busy[idx];
++    end
++`endif
+ 
+     // The four legacy flag taps must not deliver a second copy to W2.
+     // Multi consumes all cu_flag_* slots in parallel, including in the
+@@ -2347,37 +2360,38 @@ module rvv_backend #(
+        (n1_retire_parent.valid && n1_retire_parent.tag == n1_retire_in.rob_tag &&
+         !n1_retire_parent.drain && n1_retire_parent.dispatched && !n1_retire_parent.arrived));
+     assign n1_retire_rdy = !n1_exp_empty && n1_exp_tag == n1_retire_in.rob_tag &&
+-                           (n1_retire_cancel || (n1_retire_ready && n1_retire_match));
++                           n1_retire_ready && (n1_retire_cancel || n1_retire_match);
+     assign n1_retire_fire = n1_retire_vld && n1_retire_rdy;
+     wire n1_retire_push = n1_retire_fire && !n1_retire_cancel;
+ 
+     multi_fifo #(
+       .T(VMERT_t), .M(1), .N(1), .DEPTH(N1_RETURN_DEPTH), .ASYNC_RSTN(1'b1)
+     ) u_n1_retire (
+       .clk(clk), .rst_n(rst_n), .clear(trap_flush_rvv),
+-      .push(n1_retire_push), .pushRdy(n1_retire_ready), .datain(n1_retire_in),
++      .push(n1_retire_fire), .pushRdy(n1_retire_ready), .datain(n1_retire_in),
+       .pop(n1_retire_pop), .dataout(n1_retire_head), .empty(n1_retire_empty), .entry_count(n1_retire_occupied),
+       .full(), .almost_full(), .almost_empty(), .fifo_data(), .wptr(), .rptr()
+     );
+-    assign n1_retire_head_match = !cu_v4_n1_exec_i ||
++    assign n1_retire_head_match = n1_retire_head_cancel || !cu_v4_n1_exec_i ||
+       (n1_retire_head_parent.valid && n1_retire_head_parent.tag == n1_retire_head.rob_tag &&
+        !n1_retire_head_parent.drain && n1_retire_head_parent.arrived);
+-    assign vmeRtVld = !n1_retire_empty && !n1_retire_head_cancel && n1_retire_head_match;
++    assign vmeRtVld = !n1_retire_empty && n1_retire_head_match;
+     assign vmeRt    = n1_retire_head;
+-    assign n1_retire_pop = (vmeRtVld && vmeRtRdy) || (!n1_retire_empty && n1_retire_head_cancel);
++    assign n1_retire_pop = vmeRtVld && vmeRtRdy;
+ 
+     cu_v4_operand_store #(.INSTANCE(0), .CHECK_TXN(1'b1)) u_operands (
+       .clk(clk), .rst_n(rst_n), .flush_i(trap_flush_rvv),
+       .generation_i(n1_ctx_gen), .first_group_i(cu_v4_first_group_i),
+       .supply_i(cu_r5_supply),
+       .rs_mac_i(n1_mac_full), .rs_tag_i(uop_rs2zvt[0].rob_tag), .rs_tk_i(uop_rs2zvt[0].tk),
+       .rs_txn_i(cu_v4_n1_exec_i ? n1_head_parent.txn : 32'd0),
+       .consume_i(n1_rt_admit && n1_mac_active),
+       .commit_valid_i(n1_retire_push && (!cu_v4_n1_exec_i || n1_retire_parent.mac)),
+       .commit_tag_i(n1_retire_in.rob_tag),
+       .fill_ready_o(n1_fill_ready), .busy_o(n1_operand_busy),
+       .fault_o(n1_operand_fault), .mac_ready_o(n1_operand_ready),
+-      .preload_o(n1_operand_preload), .a_o(n1_operand_a), .b_o(n1_operand_b)
++      .preload_o(n1_operand_preload), .chain_busy_o(cu_v4_store_chain_busy_o),
++      .a_o(n1_operand_a), .b_o(n1_operand_b)
+     );
+ 
+     logic [31:0] n1_hold_age_q;

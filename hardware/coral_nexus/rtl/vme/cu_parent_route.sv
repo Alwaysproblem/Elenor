@@ -36,6 +36,9 @@ module cu_parent_route import vme_policy_pkg::*; #(
   input logic [LANES-1:0][31:0] mtype_i, vtype_i, drain_i,
   input logic [LANES-1:0][3:0] mt_i,
   output logic [LANES-1:0] reject_o,
+`ifdef CN_CU_V4_EXEC
+  output logic [CHAINS-1:0] drain_started_o,
+`endif
   output logic [CHAINS-1:0] drained_o, output logic fault_o
 );
   typedef struct packed {
@@ -152,4 +155,10 @@ module cu_parent_route import vme_policy_pkg::*; #(
       end
     end
   end
+`ifdef CN_CU_V4_EXEC
+  for(genvar s=0;s<CHAINS;s++) begin : g_v4_drain_started
+    assign drain_started_o[s]=(|drained[s]) ||
+        ((|receipt) && (sel.slot==INDEX_W'(s)) && (sel.step==VME_OP_TILE_DRAIN_MV));
+  end
+`endif
 endmodule

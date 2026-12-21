@@ -968,6 +968,7 @@ module cu_v4_operand_ingress
   input  logic [255:0] rsp_data_i,
   output logic stall_o, fault_o,
   output logic [1:0] busy_o,
+  output logic [1:0][9:0] chain_busy_o,
   output fill_t fill_o,
   input  logic fill_ready_i
 );
@@ -1230,6 +1231,36 @@ module cu_v4_operand_ingress
     assign busy_o[c] = (|lock_blocks_close[c]) ||
                        read_pending[c] ||
                        (current[c] && partial[c].valid && (partial[c].gen == generation_i[c]));
+    for (genvar ch = 0; ch < MAX_CHAINS; ch++) begin : g_v4_chain_busy
+      logic sole_lock_busy;
+      always_comb begin
+        logic shared;
+        sole_lock_busy = 1'b0;
+        shared = 1'b0;
+        if (sources_i[c][ch].valid) begin
+          for (int sl = 0; sl < MAX_LOCKS; sl++) begin
+            if (lock_blocks_close[c][sl] &&
+                (chain_binds_i[c][ch].a_lock == sl[4:0] ||
+                 chain_binds_i[c][ch].b_lock == sl[4:0])) begin
+              shared = 1'b0;
+              for (int ch2 = 0; ch2 < MAX_CHAINS; ch2++) begin
+                if (ch2 != ch && sources_i[c][ch2].valid &&
+                    (chain_binds_i[c][ch2].a_lock == sl[4:0] ||
+                     chain_binds_i[c][ch2].b_lock == sl[4:0])) begin
+                  shared = 1'b1;
+                end
+              end
+              if (!shared) sole_lock_busy = 1'b1;
+            end
+          end
+        end
+      end
+      assign chain_busy_o[c][ch] =
+          (read_pending[c] && (inflight.chain == 4'(ch) || inflight.chain >= 4'd10)) ||
+          (current[c] && partial[c].valid && (partial[c].gen == generation_i[c]) &&
+           (partial[c].chain == 4'(ch) || partial[c].chain >= 4'd10)) ||
+          sole_lock_busy;
+    end
   end
 
   // =========================================================================

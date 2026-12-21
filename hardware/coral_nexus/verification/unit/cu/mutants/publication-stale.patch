@@ -1,7 +1,7 @@
 --- a/top/cu_tile_issue.sv
 +++ b/top/cu_tile_issue.sv
-@@ -67,7 +67,7 @@
-   logic [C-1:0] cancelling,cancel_seen,phase_failed,transfer_closed,abort_ready;
+@@ -125,7 +125,7 @@
+ `endif
    wire [11:0] csr=inst_i[31:20];wire [4:0] index=inst_i[19:15];
    wire present=exec_i && valid_i && rst_n && !cancelling[ctx_i];
 -  wire live=current_i[ctx_i] && issue_gen_i==owner_i[ctx_i].ctx.ctx_generation[15:0];

@@ -84,6 +84,8 @@ commands:
           - pipeline_validator/tests/test_cu_v4_first_group_rtl.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_n1_parent.py
           - pipeline_validator/tests/test_cu_v4_n1_dual_bank_rtl.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_v4_end_scope.py
+          - pipeline_validator/tests/test_cu_v4_end_scope_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -223,6 +225,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_source_lock.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_operand_store.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_n1_parent.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_v4_end_scope.py
           - pipeline_validator/tests/test_cu_exec_multi_abi.py
           - pipeline_validator/tests/test_cu_admission.py
           - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py

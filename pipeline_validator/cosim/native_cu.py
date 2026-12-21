@@ -93,9 +93,9 @@ class _Port(RtlTileBackend):
       start = injection["l2_offset"]
       self._span = (start, start + injection["byte_length"])
     self._pending: dict[int, dict] = {}
-    self._index = next(
-      (v["index"] for v in program.descriptors if v["handle"] == injection.get("handle")), None
-    )
+    self._delay_ctx: int | None = injection.get("ctx_slot")
+    self._delay_handle: str | None = injection.get("handle")
+    self._index = next((v["index"] for v in program.descriptors if v["handle"] == self._delay_handle), None)
     self._cycle = 0
     self.withheld = 0
     self._record_boundary = record_boundary
@@ -632,10 +632,20 @@ def _run(
                 )
               pins.append(pin_row)
             reservations.append(live)
-            if port._index is not None:
-              port.delay_binding = next(
-                b["binding_id"] for b in record["bindings"] if b["desc_index"] == port._index
+            if (port._delay_handle is not None or port._index is not None) and (
+              port._delay_ctx is None or ticket.ctx_slot == port._delay_ctx
+            ):
+              delay_idx = (
+                next((v["index"] for v in bound.descriptors if v["handle"] == port._delay_handle), None)
+                if port._delay_handle is not None
+                else None
               )
+              if delay_idx is None:
+                delay_idx = port._index
+              if delay_idx is not None:
+                port.delay_binding = next(
+                  b["binding_id"] for b in record["bindings"] if b["desc_index"] == delay_idx
+                )
         if port.terminal is not None:
           port.terminal.after_step(_cycle, machine, admissions)
 

@@ -1,0 +1,11 @@
+--- a/top/cu_v4_end_gate.sv
++++ b/top/cu_v4_end_gate.sv
+@@ -59,7 +59,7 @@ module cu_v4_end_gate (
+   wire bank_reusable;
+ 
+   assign end_base_ok = live_i & valid_end_i & (~local_busy_i) & placement_ok_i;
+-  assign end_dep_ok = chain_engine_closed_i & chain_operand_closed_i &
++  assign end_dep_ok = 1'b1 & chain_operand_closed_i &
+                       store_fence_closed_i & (~mfe_conflict_i) & (~dep_mfe_inflight_i);
+   assign end_ready_o = end_base_ok & end_dep_ok;
+ 

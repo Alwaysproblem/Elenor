@@ -43,10 +43,16 @@
   cu_v4_slice_pkg::v4_chain_bind_t  cu_v4_chain_binds[2][10];
   logic [CONTEXT_COUNT-1:0] cu_v4_wait_rel_valid, cu_v4_wait_rel_ok, cu_v4_phase_rel;
   event_key_t [CONTEXT_COUNT-1:0] cu_v4_wait_rel_key;
-`ifndef CN_CU_MULTI
+  logic [CONTEXT_COUNT-1:0][31:0] cu_ctx_stack_low, cu_ctx_stack_top;
+`ifdef CN_CU_MULTI
+  for (genvar e2_l = 0; e2_l < 4; e2_l++) begin : g_v4_multi_e2_txn
+    wire e2_c = vme_e2_ctx[e2_l];
+    assign cu_v4_e2_txn[e2_l] = (cu_pending[e2_c] && (|cu_phy_route[4*e2_c +: 4])) ? cu_phy_txn[e2_c] : 32'd0;
+  end
+`else
   localparam logic [11:0] CU_CSR_SELECT_N1_FORBIDDEN = 12'h7da;
   logic [CONTEXT_COUNT-1:0] cu_n1_live_lease;
-  logic [CONTEXT_COUNT-1:0][1:0] cu_n1_open, cu_n1_closing, cu_n1_drained_banks;
+  logic [CONTEXT_COUNT-1:0][1:0] cu_n1_open, cu_n1_closing, cu_n1_drained_banks, cu_n1_drain_started;
   logic [CONTEXT_COUNT-1:0][1:0][5:0] cu_n1_ord;
   logic [CONTEXT_COUNT-1:0][1:0][31:0] cu_n1_txn;
   logic [CONTEXT_COUNT-1:0][3:0] cu_n1_e2_valid, cu_n1_e2_bank, cu_n1_settle_bank;
@@ -62,6 +68,7 @@
     assign cu_v4_n1_valid[e2_l] = cu_n1_e2_valid[e2_c][e2_l];
     assign cu_v4_n1_bank[e2_l]  = cu_n1_e2_bank[e2_c][e2_l];
     assign cu_v4_n1_txn[32*e2_l +: 32] = cu_n1_e2_txn[e2_c][e2_l];
+    assign cu_v4_e2_txn[e2_l] = cu_v4_n1_valid[e2_l] ? cu_v4_n1_txn[32*e2_l +: 32] : 32'd0;
   end
 `endif
 `else
@@ -209,6 +216,9 @@
       assign cu_v4_chain_binds[c][cb]=cu_v4_chain_bind_slots[phys][cb];
       assign cu_v4_first_group[c][cb]=cu_v4_chain_bind_slots[phys][cb].first_group;
     end
+    assign cu_ctx_stack_low[c]=cu_stack_lows[phys];
+    assign cu_ctx_stack_top[c]=cu_stack_tops[phys];
+    assign cu_v4_chain_operand_busy[c]=cu_v4_ing_chain_busy[c] | cu_v4_store_chain_busy[c];
 `endif
     assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
     assign cu_operands_closed[c]=!cu_half_busy[c] &&
@@ -286,6 +296,7 @@
       .n1_open_i(2'b00),.n1_closing_i(2'b00),.n1_ord_i('0),.n1_txn_i('0),
       .n1_e2_valid_o(),.n1_e2_bank_o(),.n1_e2_chain_o(),.n1_e2_txn_o(),
       .n1_settle_bank_o(),.n1_settle_chain_o(),.n1_settle_txn_o(),.drained_banks_o(),
+      .drain_started_banks_o(),
 `else
       .n1_live_lease_i(cu_n1_live_lease[c]),.n1_select_attempt_i(cu_n1_select_attempt[c]),
       .n1_open_i(cu_n1_open[c]),.n1_closing_i(cu_n1_closing[c]),
@@ -294,6 +305,7 @@
       .n1_e2_chain_o(cu_n1_e2_chain[c]),.n1_e2_txn_o(cu_n1_e2_txn[c]),
       .n1_settle_bank_o(cu_n1_settle_bank[c]),.n1_settle_chain_o(cu_n1_settle_chain[c]),
       .n1_settle_txn_o(cu_n1_settle_txn[c]),.drained_banks_o(cu_n1_drained_banks[c]),
+      .drain_started_banks_o(cu_n1_drain_started[c]),
 `endif
 `else
       .shape_i(cu_chain),.selected_i(selected_row),
@@ -383,7 +395,8 @@
     .rsp_gen_i(vec_rsp[cu_vslot].owner.ctx_generation),.rsp_seq_i(vec_rsp[cu_vslot].owner.owner_op_seq),
     .rsp_mask_i(vec_rsp[cu_vslot].bmask),.rsp_sub_i(vec_rsp[cu_vslot].owner.subop_id),
     .rsp_data_i(vec_rsp[cu_vslot].data),.stall_o(cu_fill_stall),.fault_o(cu_fill_fault),
-    .busy_o(cu_half_busy),.fill_o(cu_supply.fill),.fill_ready_i(cu_reply.ready));
+    .busy_o(cu_half_busy),.chain_busy_o(cu_v4_ing_chain_busy),
+    .fill_o(cu_supply.fill),.fill_ready_i(cu_reply.ready));
 `else
   cu_r5_operand_ingress u_cu_ingress(
     .clk,.rst_n,.live_i(cu_live),.entry_i(core_entry_start_valid),.cancel_i(cu_fail_stop),
@@ -513,7 +526,7 @@
     .direct_drained_i(cu_r5_drained),
 `else
 `ifdef CN_CU_V4_EXEC
-    .direct_drained_i(cu_n1_drained_banks),
+    .direct_drained_i(cu_n1_drained_banks),.n1_drain_started_i(cu_n1_drain_started),
     .n1_live_lease_o(cu_n1_live_lease),.n1_open_o(cu_n1_open),
     .n1_closing_o(cu_n1_closing),.n1_ord_o(cu_n1_ord),.n1_txn_o(cu_n1_txn),
     .release_valid_o(cu_v4_n1_rel_valid),.release_txn_o(cu_v4_n1_rel_txn),
@@ -527,6 +540,12 @@
 `ifdef CN_CU_V4_EXEC
     .wait_rel_valid_o(cu_v4_wait_rel_valid),.wait_rel_ok_o(cu_v4_wait_rel_ok),
     .wait_rel_key_o(cu_v4_wait_rel_key),.phase_rel_o(cu_v4_phase_rel),
+    .chain_settled_i(cu_v4_chain_settled),.chain_operand_busy_i(cu_v4_chain_operand_busy),
+    .stack_low_i(cu_ctx_stack_low),.stack_top_i(cu_ctx_stack_top),
+    .s_vis_valid_i(cu_v4_s_vis_valid),.v_vis_valid_i(cu_v4_v_vis_valid),
+    .s_vis_gen_i(cu_v4_s_vis_gen),.v_vis_gen_i(cu_v4_v_vis_gen),
+    .s_vis_addr_i(cu_v4_s_vis_addr),.v_vis_addr_i(cu_v4_v_vis_addr),.v_vis_mask_i(cu_v4_v_vis_mask),
+    .s_vis_bc_i(cu_v4_s_vis_bc),.end_query_txn_o(cu_v4_end_query_txn),
 `endif
 `ifndef CN_CU_MULTI
     .redirect_i(vme_e1_redirect),

@@ -17,6 +17,14 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic chain_valid_i, input logic [23:0][63:0] chain_i,
   output logic [C-1:0] wait_rel_valid_o, wait_rel_ok_o, phase_rel_o,
   output event_key_t [C-1:0] wait_rel_key_o,
+  input logic [C-1:0] chain_settled_i,
+  input logic [C-1:0][9:0] chain_operand_busy_i,
+  input logic [C-1:0][31:0] stack_low_i, stack_top_i,
+  input logic [C-1:0] s_vis_valid_i, v_vis_valid_i,
+  input logic [C-1:0][15:0] s_vis_gen_i, v_vis_gen_i,
+  input logic [C-1:0][31:0] s_vis_addr_i, v_vis_addr_i, v_vis_mask_i,
+  input logic [C-1:0][2:0] s_vis_bc_i,
+  output logic [C-1:0][31:0] end_query_txn_o,
 `else
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
 `endif
@@ -26,6 +34,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 `else
 `ifdef CN_CU_V4_EXEC
   input logic [C-1:0][1:0] direct_drained_i,
+  input logic [C-1:0][1:0] n1_drain_started_i,
   output logic [C-1:0] n1_live_lease_o,
   output logic [C-1:0][1:0] n1_open_o,
   output logic [C-1:0][1:0] n1_closing_o,
@@ -103,6 +112,17 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   localparam int CHAINS=2; // one chain per logical slot
 `endif
   logic [C-1:0] cancelling,cancel_seen,phase_failed,transfer_closed,abort_ready;
+`ifdef CN_CU_V4_EXEC
+  logic [C-1:0] v4_end_ready,v4_bank_reopen_ok,v4_phase_settle_ok,v4_abort_ready;
+  logic [C-1:0][CHAINS-1:0] chain_drain_started;
+  logic [C-1:0][EVENTS-1:0] phase_dep_mfe;
+  logic [C-1:0][CHAINS-1:0][EVENTS-1:0] chain_dep_mfe,chain_dep_unissued;
+  logic [1023:0] wr_line_q [C][CHAINS];
+  logic [C-1:0][CHAINS-1:0] wr_oob_q;
+  wire [C-1:0] eff_abort_ready=v4_abort_ready;
+`else
+  wire [C-1:0] eff_abort_ready=abort_ready;
+`endif
   wire [11:0] csr=inst_i[31:20];wire [4:0] index=inst_i[19:15];
   wire present=exec_i && valid_i && rst_n && !cancelling[ctx_i];
   wire live=current_i[ctx_i] && issue_gen_i==owner_i[ctx_i].ctx.ctx_generation[15:0];
@@ -223,9 +243,13 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire control_legal=live && action_valid_i &&
       ((phase_req && funded && producers_ready && !active[ctx_i]) ||
        (chain_req && own_lease && a[10]<2 && a[11]<2 && |mapping[ctx_i][slot] &&
+`ifdef CN_CU_V4_EXEC
+        v4_bank_reopen_ok[ctx_i] && r5_chain_supported
+`else
         can_open && !(|already_open)
 `ifdef CN_CU_R5_EXEC
         && r5_chain_supported
+`endif
 `endif
         ));
   wire valid_end=$onehot(selected_end);
@@ -408,7 +432,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   cu_move_ledger #(.CONTEXTS(C),.EVENTS(EVENTS),.INSTANCES(INSTANCES)) u_ledger(.clk,.rst_n,.submit_valid_i(cu_submit_valid),
     // The withdrawal edge is never itself a failure offer. Re-arbitrate
     // after cancel so a revoked local result cannot pin a ready peer.
-    .local_settled_i(abort_ready & cancel_seen),
+    .local_settled_i(eff_abort_ready & cancel_seen),
     .submit_move_i(is_move),.dependencies_i(depword),.cancel_context_i(cancelling),.release_context_i(release_valid),
     .live_owner_i(owner_i),.context_release_key_i(release_key),.reserve_request_o(reserve_offer),
     .mfe_ready_i(physical_ready),.reserve_ready_i(alloc_can_i && !alloc_reject_i),
@@ -446,7 +470,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     local_offset:loc[ctx_i],bytes:bytes[ctx_i],ctx_slot:32'(ctx_i),ctx_generation:owner_i[ctx_i].ctx.ctx_generation[31:0],
     arena_generation:frame_gen_i[ctx_i][31:0],scope_epoch:32'd0};
   // A stale END is consumed as RSP_FAULT, never as a drain completion for the current owner.
+`ifdef CN_CU_V4_EXEC
+  wire end_ready=v4_end_ready[ctx_i];
+`else
   wire end_ready=live && valid_end && transfer_closed[ctx_i] && !local_valid;
+`endif
   // W1 reserves the entire Task budget before admission. Thus an inactive
   // owner's legal request always fits, and grant and W6 allocation are atomic.
   // Cancellation uses the same local terminal port as END, one record at a time.
@@ -456,7 +484,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     abort_chain='0;
     for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++) begin
       if(!busy && active[c] && cancelling[c] && grant_owner[c]==owner_i[c] && started[c][s] && !chain_closing[c][s] &&
-         abort_ready[c]) begin
+         eff_abort_ready[c]) begin
         abort_chain[c][s]=1;
         busy=1;
       end
@@ -517,6 +545,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign parent_chain_o[c]=(started[c][0] && !chain_closing[c][0]) ? chain_numbers[c][0] :
                              ((started[c][2] && !chain_closing[c][2]) ? chain_numbers[c][2] : chain_numbers[c][0]);
     assign drained[c]={1'b0,direct_drained_i[c][1],1'b0,direct_drained_i[c][0]};
+    assign chain_drain_started[c]={1'b0,n1_drain_started_i[c][1],1'b0,n1_drain_started_i[c][0]};
     assign n1_live_lease_o[c]=live_lease[c];
     assign n1_open_o[c]={started[c][2],started[c][0]};
     assign n1_closing_o[c]={chain_closing[c][2],chain_closing[c][0]};
@@ -532,8 +561,210 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     // The phase's own W6 record can trail a chain (e.g. a dependent
     // producer). Track the last durable edge, not the order of the offers.
     wire phase_durable=phase_stored[c] || phase_ack[c];
+`ifdef CN_CU_V4_EXEC
+    logic [CHAINS-1:0] selected_end_c,already_open_c;
+    logic [1:0] end_slot_c;
+    logic [5:0] end_ord_c;
+    logic valid_end_c;
+    always_comb begin
+      selected_end_c='0;
+      already_open_c='0;
+      end_slot_c=2'd0;
+      end_ord_c=6'h3f;
+      for(int s=0;s<CHAINS;s++) begin
+        logic reusable_cs;
+        reusable_cs=chain_closing[c][s] && chain_published[c][s] && chain_waited[c][s];
+        selected_end_c[s]=live_lease[c] && started[c][s] && !chain_closing[c][s] &&
+                          drained[c][s] && ({1'b0,index}==chain_numbers[c][s]);
+        already_open_c[s]=live_lease[c] && started[c][s] && !reusable_cs &&
+                          (chain_ordinal_i==chain_numbers[c][s]);
+        if(selected_end_c[s]) begin
+          end_slot_c=2'(s);
+          end_ord_c=chain_numbers[c][s];
+        end
+      end
+      valid_end_c=$onehot(selected_end_c);
+    end
+    assign end_query_txn_o[c]=valid_end_c ? chain_tags[c][end_slot_c] : 32'd0;
+
+    wire [32:0] frame_lo_c={1'b0,frame_cpu_i};
+    wire [32:0] frame_hi_c=frame_lo_c+{1'b0,frame_size_i[c][31:0]};
+    wire frame_bounds_ok_c=(frame_size_i[c][63:32]==32'd0) &&
+                           (frame_size_i[c][31:0]!=32'd0) &&
+                           (frame_size_i[c][31:0]<=32'd32768) &&
+                           (frame_hi_c<=33'h1_0000_0000);
+    wire [32:0] stk_lo_c=frame_lo_c+{1'b0,stack_low_i[c]};
+    wire [32:0] stk_hi_c=frame_lo_c+{1'b0,stack_top_i[c]};
+    wire has_stack_c=(stack_low_i[c]<stack_top_i[c]);
+
+    logic [1023:0] s_vis_mask_c,v_vis_mask_c;
+    logic s_vis_oob_c,v_vis_oob_c;
+    always_comb begin : comb_v4_vis_masks
+      logic [32:0] lo,hi,off_lo,off_hi_m1;
+      logic [9:0] ln_lo,ln_hi;
+      logic [4:0] vf,vl;
+      logic vfound;
+      s_vis_mask_c=1024'd0; s_vis_oob_c=1'b0;
+      v_vis_mask_c=1024'd0; v_vis_oob_c=1'b0;
+      lo=33'd0; hi=33'd0; off_lo=33'd0; off_hi_m1=33'd0;
+      ln_lo=10'd0; ln_hi=10'd0; vf=5'd0; vl=5'd0; vfound=1'b0;
+      if(s_vis_valid_i[c] && (s_vis_gen_i[c]==owner_i[c].ctx.ctx_generation[15:0]) &&
+         (s_vis_bc_i[c]!=3'd0)) begin
+        lo={1'b0,s_vis_addr_i[c]};
+        hi=lo+{30'd0,s_vis_bc_i[c]};
+        if(!(has_stack_c && (lo>=stk_lo_c) && (hi<=stk_hi_c))) begin
+          if(!frame_bounds_ok_c || (lo<frame_lo_c) || (hi>frame_hi_c)) begin
+            s_vis_oob_c=1'b1;
+          end else begin
+            off_lo=lo-frame_lo_c;
+            off_hi_m1=(hi-33'd1)-frame_lo_c;
+            ln_lo=off_lo[14:5];
+            ln_hi=off_hi_m1[14:5];
+            s_vis_mask_c=(~1024'd0 << ln_lo) & (~1024'd0 >> (10'd1023 - ln_hi));
+          end
+        end
+      end
+      if(v_vis_valid_i[c] && (v_vis_gen_i[c]==owner_i[c].ctx.ctx_generation[15:0]) &&
+         (v_vis_mask_i[c]!=32'd0)) begin
+        for(int b=0;b<32;b++) begin
+          if(v_vis_mask_i[c][b]) begin
+            if(!vfound) begin vf=5'(b); vfound=1'b1; end
+            vl=5'(b);
+          end
+        end
+        lo={1'b0,v_vis_addr_i[c]}+{28'd0,vf};
+        hi={1'b0,v_vis_addr_i[c]}+{28'd0,vl}+33'd1;
+        if(!(has_stack_c && (lo>=stk_lo_c) && (hi<=stk_hi_c))) begin
+          if(!frame_bounds_ok_c || (lo<frame_lo_c) || (hi>frame_hi_c)) begin
+            v_vis_oob_c=1'b1;
+          end else begin
+            off_lo=lo-frame_lo_c;
+            off_hi_m1=(hi-33'd1)-frame_lo_c;
+            ln_lo=off_lo[14:5];
+            ln_hi=off_hi_m1[14:5];
+            v_vis_mask_c=(~1024'd0 << ln_lo) & (~1024'd0 >> (10'd1023 - ln_hi));
+          end
+        end
+      end
+    end
+
+    wire [EVENTS-1:0] m_live_c=m_live[c*EVENTS+:EVENTS];
+    wire [EVENTS-1:0] move_ev_bit_c=(accept && is_move && selected) ? (32'd1 << event_id) : 32'd0;
+    always_ff @(posedge clk) begin
+      if(!rst_n || entry_i[c] || phase_release[c]) begin
+        phase_dep_mfe[c]<='0;
+        for(int s=0;s<CHAINS;s++) begin
+          chain_dep_mfe[c][s]<='0;
+          chain_dep_unissued[c][s]<='0;
+          wr_line_q[c][s]<=1024'd0;
+          wr_oob_q[c][s]<=1'b0;
+        end
+      end else begin
+        if(grant[c]) phase_dep_mfe[c]<=a[13][31:0] & m_live_c;
+        else         phase_dep_mfe[c]<=phase_dep_mfe[c] & m_live_c;
+        for(int s=0;s<CHAINS;s++) begin
+          if(consume[c][s]) begin
+            chain_dep_mfe[c][s]<=(phase_dep_mfe[c] & m_live_c) | (a[13][31:0] & m_live_c);
+            chain_dep_unissued[c][s]<=a[13][31:0] & ~m_live_c & ~issued[c] & ~consumed[c];
+            wr_line_q[c][s]<=1024'd0;
+            wr_oob_q[c][s]<=1'b0;
+          end else begin
+            logic [EVENTS-1:0] dep_mfe_set;
+            dep_mfe_set=chain_dep_unissued[c][s] & move_ev_bit_c;
+            chain_dep_mfe[c][s]<=(chain_dep_mfe[c][s] & m_live_c) | dep_mfe_set;
+            chain_dep_unissued[c][s]<=chain_dep_unissued[c][s] & ~move_ev_bit_c & ~consumed[c];
+            if(started[c][s] && !chain_closing[c][s] && chain_drain_started[c][s]) begin
+              wr_line_q[c][s]<=wr_line_q[c][s] | s_vis_mask_c | v_vis_mask_c;
+              wr_oob_q[c][s]<=wr_oob_q[c][s] | s_vis_oob_c | v_vis_oob_c;
+            end
+          end
+        end
+      end
+    end
+
+    wire end_track_en_c=started[c][end_slot_c] && !chain_closing[c][end_slot_c] &&
+                        chain_drain_started[c][end_slot_c];
+    wire [1023:0] eff_wr_line_c=wr_line_q[c][end_slot_c] |
+                                (end_track_en_c ? (s_vis_mask_c | v_vis_mask_c) : 1024'd0);
+    wire eff_wr_oob_c=wr_oob_q[c][end_slot_c] |
+                      (end_track_en_c ? (s_vis_oob_c | v_vis_oob_c) : 1'b0);
+    logic mfe_conflict_c;
+    always_comb begin : comb_v4_mfe_conflict
+      logic [32:0] mlo,mhi,moff_lo,moff_hi_m1;
+      logic [9:0] mln_lo,mln_hi;
+      logic [1023:0] mfe_line_mask;
+      mfe_conflict_c=1'b0;
+      mlo=33'd0; mhi=33'd0; moff_lo=33'd0; moff_hi_m1=33'd0;
+      mln_lo=10'd0; mln_hi=10'd0; mfe_line_mask=1024'd0;
+      for(int e=0;e<EVENTS;e++) begin
+        int idx;
+        idx=c*EVENTS+e;
+        if(m_live[idx]) begin
+          if(eff_wr_oob_c || !frame_bounds_ok_c || !move_named[idx] || (m_bytes[idx]==32'd0)) begin
+            mfe_conflict_c=1'b1;
+          end else begin
+            mlo={1'b0,m_first[idx]};
+            mhi=mlo+{1'b0,m_bytes[idx]};
+            if((mlo<frame_lo_c) || (mhi>frame_hi_c)) begin
+              mfe_conflict_c=1'b1;
+            end else begin
+              moff_lo=mlo-frame_lo_c;
+              moff_hi_m1=(mhi-33'd1)-frame_lo_c;
+              mln_lo=moff_lo[14:5];
+              mln_hi=moff_hi_m1[14:5];
+              mfe_line_mask=(~1024'd0 << mln_lo) & (~1024'd0 >> (10'd1023 - mln_hi));
+              if(|(eff_wr_line_c & mfe_line_mask)) mfe_conflict_c=1'b1;
+            end
+          end
+        end
+      end
+    end
+
+    wire dep_mfe_inflight_c=|(chain_dep_mfe[c][end_slot_c] & m_live_c);
+    wire chain_operand_closed_c=(end_ord_c<6'd10) ? !chain_operand_busy_i[c][end_ord_c[3:0]] : 1'b0;
+    wire store_fence_closed_c=!early_live_i[2*c+1] &&
+        !(bridge_live_i[0] && bridge_write_i[0] && (bridge_ctx_i[0]==32'(c))) &&
+        !(bridge_live_i[1] && bridge_write_i[1] && (bridge_ctx_i[1]==32'(c)));
+    wire mfe_disjoint_inflight_c=mfe_inflight_o[c] && !mfe_conflict_c && !dep_mfe_inflight_c;
+    wire peer_mfe_inflight_c=(C>1) ? mfe_inflight_o[(c==0) ? 1 : 0] : 1'b0;
+    wire sibling_engine_busy_c=!engine_closed_i[c] && chain_settled_i[c];
+
+    cu_v4_end_gate u_v4_end_gate(
+      .live_i(selected && live),
+      .valid_end_i(valid_end_c),
+      .local_busy_i(local_valid),
+      .placement_ok_i(named[c]),
+      .chain_engine_closed_i(chain_settled_i[c]),
+      .chain_operand_closed_i(chain_operand_closed_c),
+      .store_fence_closed_i(store_fence_closed_c),
+      .mfe_conflict_i(mfe_conflict_c),
+      .dep_mfe_inflight_i(dep_mfe_inflight_c),
+      .mfe_disjoint_inflight_i(mfe_disjoint_inflight_c),
+      .peer_mfe_inflight_i(peer_mfe_inflight_c),
+      .sibling_engine_busy_i(sibling_engine_busy_c),
+      .live_lease_i(live_lease[c]),
+      .cancelling_i(cancelling[c]),
+      .slot_open_or_sibling_running_i(!(|slot_routes[c][slot]) || slot_running[c][slot]),
+      .already_open_i(|already_open_c),
+      .bank_started_i(started[c][chain_index]),
+      .bank_closing_i(chain_closing[c][chain_index]),
+      .bank_published_i(chain_published[c][chain_index]),
+      .bank_waited_i(chain_waited[c][chain_index]),
+      .phase_durable_i(phase_durable),
+      .global_engine_closed_i(engine_closed_i[c]),
+      .global_backend_drained_i(end_drain_i[c]),
+      .any_ctx_mfe_inflight_i(mfe_inflight_o[c]),
+      .global_operands_closed_i(operands_closed_i[c]),
+      .end_ready_o(v4_end_ready[c]),
+      .bank_reopen_ok_o(v4_bank_reopen_ok[c]),
+      .phase_settle_ok_o(v4_phase_settle_ok[c]),
+      .abort_ready_o(v4_abort_ready[c])
+    );
+    assign group_ready[c]={2{v4_phase_settle_ok[c]}};
+`else
     assign group_ready[c]=settled[c] & {2{phase_durable}};
-    assign fail_stored[c]=active[c] && cancelling[c] && abort_ready[c] && phase_durable &&
+`endif
+    assign fail_stored[c]=active[c] && cancelling[c] && eff_abort_ready[c] && phase_durable &&
                           !(|(started[c] & ~(chain_published[c] | terminal_ack[c])));
     for(genvar s=0;s<CHAINS;s++) begin : g_chain
 `ifdef CN_CU_DUAL_BANK
@@ -586,6 +817,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       local_valid<=0;
       assert ((grant==phase_fire) && (consume==chain_fire) && !(|phase_reject));
       assert ($onehot0(terminal_ack));
+`ifdef CN_CU_V4_EXEC
+      for(int c=0;c<C;c++) for(int s=0;s<CHAINS;s++)
+        assert (!started[c][s] || chain_tags[c][s]!=32'd0);
+`endif
       for(int c=0;c<C;c++) begin
         if(grant[c]) begin
           phase_keys[c]<=alloc_key_o;phase_stored[c]<=0;
@@ -644,6 +879,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .accept_i(accept_i & ~(accept_ctx_i ^ {4{1'(c)}})),.step_i(accept_step_i),.tag_i(accept_tag_i),.pc_i(accept_pc_i),
       .settle_i(settle_i & ~(settle_ctx_i ^ {4{1'(c)}})),.settle_fire_i,.settle_tag_i,
       .mtype_i(settle_mtype_i),.vtype_i(settle_vtype_i),.drain_i(settle_drain_i),.mt_i(settle_mt_i),
+`ifdef CN_CU_V4_EXEC
+      .drain_started_o(chain_drain_started[c]),
+`endif
       .reject_o(reject[c]),.drained_o(drained[c]),.fault_o(route_fault[c]));
   end
 `else
@@ -723,6 +961,9 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       if(fault_o) begin ready_o=1;rsp_o=RSP_FAULT;end
     end
   end
+`ifdef CN_CU_V4_EXEC
+  wire _v4_unused_legacy = &{1'b0, transfer_closed, abort_ready, settled, can_open, already_open};
+`endif
 endmodule
 `ifdef CN_CU_DUAL_BANK
 `undef CN_CU_DUAL_BANK

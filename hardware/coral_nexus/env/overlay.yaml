@@ -535,6 +535,10 @@ entries:
     dst: nexus/top/cu_v4_entry_gate.sv
     mode: add
   - source: coralnpu
+    src: hardware/coral_nexus/rtl/top/cu_v4_end_gate.sv
+    dst: nexus/top/cu_v4_end_gate.sv
+    mode: add
+  - source: coralnpu
     src: hardware/coral_nexus/rtl/top/cu_v4_probe_pack.sv
     dst: nexus/top/cu_v4_probe_pack.sv
     mode: add

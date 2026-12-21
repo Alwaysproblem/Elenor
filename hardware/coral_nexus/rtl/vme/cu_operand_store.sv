@@ -857,6 +857,7 @@ module cu_v4_operand_store import cu_r5_slice_pkg::*; #(
   input  logic consume_i, commit_valid_i,
   input  logic [63:0] commit_tag_i,
   output logic fill_ready_o, busy_o, fault_o, mac_ready_o, preload_o,
+  output logic [19:0] chain_busy_o,
   output logic [511:0] a_o, b_o
 );
   localparam logic [3:0] MY_ROUTE = 4'(4'd1 << INSTANCE);
@@ -1516,6 +1517,28 @@ module cu_v4_operand_store import cu_r5_slice_pkg::*; #(
             tk2: supply_i.mac[l].tk2
           };
         end
+      end
+    end
+  end
+
+  always_comb begin
+    chain_busy_o = 20'd0;
+    if (stage_live) begin
+      if (l_block < 6'd10) chain_busy_o[int'(l_ctx)*10 + int'(l_block[3:0])] = 1'b1;
+      else                 chain_busy_o[int'(l_ctx)*10 +: 10] = 10'h3ff;
+    end
+    for (int g = 0; g < 2; g++) begin
+      if (group_busy[g]) begin
+        if (block_q[g] < 6'd10) chain_busy_o[int'(ctx_q[g])*10 + int'(block_q[g][3:0])] = 1'b1;
+        else                    chain_busy_o[int'(ctx_q[g])*10 +: 10] = 10'h3ff;
+      end
+    end
+    for (int s = 0; s < SB_DEPTH; s++) begin
+      if (sb_live[s]) begin
+        if (sb_q[s].fragment.block_id < 6'd10)
+          chain_busy_o[int'(sb_q[s].tag[0])*10 + int'(sb_q[s].fragment.block_id[3:0])] = 1'b1;
+        else
+          chain_busy_o[int'(sb_q[s].tag[0])*10 +: 10] = 10'h3ff;
       end
     end
   end
