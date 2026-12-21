@@ -813,8 +813,7 @@ module cu_exec_tables
           end
         end
       end
-      unwired=last_use_enable_o[s] ||
-              has_unwired_geom;
+      unwired=has_unwired_geom;
       slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
       table_complete_o[s]=slot_complete;
       table_struct_ok_o[s]=ok;

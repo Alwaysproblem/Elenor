@@ -1,0 +1,19 @@
+{
+  "module": "cu_v4_last_use_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    {"name": "last_use_enable_i", "width": 1},
+    {"name": "already_locked_i", "width": 1},
+    {"name": "phase_released_i", "width": 1},
+    {"name": "phase_ordinal_match_i", "width": 1},
+    {"name": "wait_mask_complete_i", "width": 1},
+    {"name": "select_pending_i", "width": 1},
+    {"name": "writebacks_closed_i", "width": 1},
+    {"name": "granted_pairs_nz_i", "width": 1}
+  ],
+  "outputs": [
+    {"name": "trigger_lock_o", "width": 1},
+    {"name": "lock_next_o", "width": 1},
+    {"name": "block_matrix_phase_o", "width": 1}
+  ]
+}

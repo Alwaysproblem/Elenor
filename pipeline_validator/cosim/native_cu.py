@@ -548,14 +548,14 @@ def _run(
           reserved_terminals=res_terms,
           free_terminals=max(0, term_cap - res_terms),
           phase_grant_mask=0,
-          last_use_locked=0,
+          last_use_locked=1 if ticket.last_use_locked else 0,
           host_cycle=host_cycle,
         )
 
       def observe(_cycle, machine):
         if record_boundary:
           port.after_step_boundary(_cycle, machine)
-        live_txns = set(machine.admission.tickets)
+        live_txns = {t.txn_id for t in machine.admission.tickets.values()}
         for txn_id, prev_ticket in list(seen_tickets.items()):
           if prev_ticket.accepted and (txn_id not in live_txns or prev_ticket.completed_cycle is not None):
             _emit_group_w1(prev_ticket, "group_retire", _cycle, machine)
@@ -563,6 +563,9 @@ def _run(
           if ticket.txn_id not in seen_tickets:
             seen_tickets[ticket.txn_id] = ticket
             _emit_group_w1(ticket, "group_plan", _cycle, machine)
+          if ticket.last_use_locked:
+            _emit_group_w1(ticket, "group_last_use_receipt", _cycle, machine)
+            _emit_group_w1(ticket, "group_last_use_ack", _cycle, machine)
           if not directed and ticket.state is AdmissionState.COMPENSATE and ticket.cu_budget is not None:
             # A stale HOLD can consume a real W1 charge without ever becoming an admission.
             # Retain that ticket through its keyed rollback ACK, not just the retry count.
@@ -658,7 +661,7 @@ def _run(
         closure_pending=port.closure_pending if multi else None,
       )
       if v4 and normal is not None:
-        live_txns = set(group.admission.tickets)
+        live_txns = {t.txn_id for t in group.admission.tickets.values()}
         for txn_id, prev_ticket in seen_tickets.items():
           if prev_ticket.accepted and (txn_id not in live_txns or prev_ticket.completed_cycle is not None):
             _emit_group_w1(prev_ticket, "group_retire", window.end_cycle, group)

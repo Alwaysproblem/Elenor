@@ -236,6 +236,7 @@ CnSim* cu_exec_new_session(const CnBeginCfg* cfg) {
   sim->top->cu_v4_sread_hold_i = 0;
   sim->top->cu_v4_swrite_hold_i = 0;
   sim->top->cu_v4_vread_hold_i = 0;
+  sim->top->cu_v4_lu_ready_i = 0;
 #endif
   cu_exec_clear_table_pins(sim->top);
   sim->top->rst_n = 1;
@@ -276,7 +277,8 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
   if (top->cu_consume_hold_i) return CN_ERR_STATE;
 #endif
 #if defined(CN_CU_V4_EXEC)
-  if (top->cu_v4_sread_hold_i || top->cu_v4_swrite_hold_i || top->cu_v4_vread_hold_i) {
+  if (top->cu_v4_sread_hold_i || top->cu_v4_swrite_hold_i ||
+      top->cu_v4_vread_hold_i || sim->v4_lu_hold_rem) {
     return CN_ERR_STATE;
   }
 #endif
@@ -315,6 +317,10 @@ int bp_cu_exercise_v1(CnSim* sim, const char* kind, uint32_t action,
     top->cu_v4_swrite_hold_i = hold_cycles;
   } else if (hold_cycles && action < kCuExecContexts && std::strcmp(kind, "hold_vec_read") == 0) {
     top->cu_v4_vread_hold_i = hold_cycles;
+  } else if (std::strcmp(kind, "hold_last_use") == 0) {
+    if (!hold_cycles || action != 0u || value != 0u) return CN_ERR_ARGS;
+    sim->v4_lu_hold_rem = hold_cycles;
+    return CN_OK;
   }
 #endif
   else return CN_ERR_ARGS;
@@ -336,6 +342,9 @@ int bp_cu_exec_caps_v1(uint32_t version, struct CnCuExecCapsV1* out,
   ctx.randReset(0);
   CnModel top(&ctx);
   top.clk = 0;
+#if defined(CN_CU_V4_EXEC)
+  top.cu_v4_lu_ready_i = 0;
+#endif
   top.rst_n = 1;
   top.eval();
   top.rst_n = 0;
@@ -779,5 +788,27 @@ int bp_cu_exec_drive_v1(struct CnSim* sim, uint32_t version,
   }
   return stage_drive_batch(sim, io);
 }
+
+#if defined(CN_CU_V4_EXEC)
+int bp_cu_v4_last_use_pop_v1(struct CnSim* sim, uint32_t version,
+                             struct CnV4LastUseReceiptV1* out,
+                             uint32_t out_bytes, uint32_t* out_valid) {
+  if (sim == nullptr || out == nullptr || out_valid == nullptr) {
+    return CN_ERR_ARGS;
+  }
+  if (version != CN_V4_ABI_VERSION) return CN_ERR_ABI;
+  if (out_bytes != sizeof(struct CnV4LastUseReceiptV1)) return CN_ERR_RANGE;
+  if (!sim->exec_session) return CN_ERR_STATE;
+  if (sim->v4_lu_count == 0u) {
+    *out_valid = 0u;
+    return CN_OK;
+  }
+  *out = sim->v4_lu_ring[sim->v4_lu_head];
+  sim->v4_lu_head = (sim->v4_lu_head + 1u) & 7u;
+  sim->v4_lu_count -= 1u;
+  *out_valid = 1u;
+  return CN_OK;
+}
+#endif
 
 }  // extern "C"

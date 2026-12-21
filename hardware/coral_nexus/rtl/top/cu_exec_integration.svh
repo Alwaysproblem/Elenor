@@ -44,6 +44,12 @@
   logic [CONTEXT_COUNT-1:0] cu_v4_wait_rel_valid, cu_v4_wait_rel_ok, cu_v4_phase_rel;
   event_key_t [CONTEXT_COUNT-1:0] cu_v4_wait_rel_key;
   logic [CONTEXT_COUNT-1:0][31:0] cu_ctx_stack_low, cu_ctx_stack_top;
+  logic [PROG_SLOTS-1:0] cu_slot_lu_enable;
+  logic [PROG_SLOTS-1:0][5:0] cu_slot_lu_phase;
+  logic [PROG_SLOTS-1:0][31:0] cu_slot_lu_wait_mask;
+  logic [CONTEXT_COUNT-1:0] cu_v4_lu_enable;
+  logic [CONTEXT_COUNT-1:0][5:0] cu_v4_lu_phase;
+  logic [CONTEXT_COUNT-1:0][31:0] cu_v4_lu_wait_mask;
 `ifdef CN_CU_MULTI
   for (genvar e2_l = 0; e2_l < 4; e2_l++) begin : g_v4_multi_e2_txn
     wire e2_c = vme_e2_ctx[e2_l];
@@ -114,7 +120,8 @@
     .query_view_i(5'd0),.view_o(),.view_valid_o(),
     .query_chain_i(cu_query_chain),.chain_o(cu_chain),.chain_valid_o(cu_chain_valid),
 `ifdef CN_CU_V4_EXEC
-    .last_use_enable_o(),.last_use_phase_o(),.source_lock_counts_o(),.last_use_wait_mask_o(),
+    .last_use_enable_o(cu_slot_lu_enable),.last_use_phase_o(cu_slot_lu_phase),
+    .source_lock_counts_o(),.last_use_wait_mask_o(cu_slot_lu_wait_mask),
     .source_locks_o(cu_v4_source_lock_slots),.chain_binds_o(cu_v4_chain_bind_slots),
     .table_complete_o(cu_table_complete),.table_struct_ok_o(cu_table_struct_ok),
     .table_unwired_o(cu_table_unwired),
@@ -219,6 +226,10 @@
     assign cu_ctx_stack_low[c]=cu_stack_lows[phys];
     assign cu_ctx_stack_top[c]=cu_stack_tops[phys];
     assign cu_v4_chain_operand_busy[c]=cu_v4_ing_chain_busy[c] | cu_v4_store_chain_busy[c];
+    assign cu_v4_lu_enable[c]=cu_slot_lu_enable[phys];
+    assign cu_v4_lu_phase[c]=cu_slot_lu_phase[phys];
+    assign cu_v4_lu_wait_mask[c]=cu_slot_lu_wait_mask[phys];
+    assign cu_v4_lsu_outstanding[c]=lsu_outstanding[c];
 `endif
     assign cu_stream[c]=cu_live[c] && cu_stream_slots[phys];
     assign cu_operands_closed[c]=!cu_half_busy[c] &&
@@ -546,6 +557,10 @@
     .s_vis_gen_i(cu_v4_s_vis_gen),.v_vis_gen_i(cu_v4_v_vis_gen),
     .s_vis_addr_i(cu_v4_s_vis_addr),.v_vis_addr_i(cu_v4_v_vis_addr),.v_vis_mask_i(cu_v4_v_vis_mask),
     .s_vis_bc_i(cu_v4_s_vis_bc),.end_query_txn_o(cu_v4_end_query_txn),
+    .last_use_enable_i(cu_v4_lu_enable),.last_use_phase_i(cu_v4_lu_phase),
+    .last_use_wait_mask_i(cu_v4_lu_wait_mask),.lsu_outstanding_i(cu_v4_lsu_outstanding),
+    .v4_last_use_fire_o(cu_v4_lu_fire),.v4_last_use_locked_o(cu_v4_lu_locked),
+    .v4_last_use_phase_gen_o(cu_v4_lu_phase_gen),.v4_last_use_pairs_o(cu_v4_lu_pairs),
 `endif
 `ifndef CN_CU_MULTI
     .redirect_i(vme_e1_redirect),

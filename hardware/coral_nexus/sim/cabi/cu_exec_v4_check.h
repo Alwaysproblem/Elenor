@@ -76,12 +76,38 @@ struct CnV4Upload {
   uint32_t reserved1;
 };
 
+/* V4-15 functional MATRIX_LAST_USE receipt (17 logical u64 words + edge_ordinal = 18 u64 = 144B). */
+struct CnV4LastUseReceiptV1 {
+  uint64_t schema_version;
+  uint64_t launch_generation;
+  uint64_t root_launch_generation;
+  uint64_t dispatch_ordinal;
+  uint64_t task_id;
+  uint64_t context_handle;
+  uint64_t tile_id;
+  uint64_t ctx_slot;
+  uint64_t ctx_generation;
+  uint64_t program_epoch;
+  uint64_t frame_generation;
+  uint64_t phase_generation;
+  uint64_t ticket_key;
+  uint64_t release_seq;
+  uint64_t granted_pairs;
+  uint64_t released_pairs;
+  uint64_t released_terminal_credits;
+  uint64_t edge_ordinal;
+};
+
 #if defined(__cplusplus)
 static_assert(sizeof(struct CnV4Pin) == 200u, "CnV4Pin LP64 size");
 static_assert(sizeof(struct CnV4Upload) == 80u, "CnV4Upload LP64 size");
+static_assert(sizeof(struct CnV4LastUseReceiptV1) == 144u,
+              "CnV4LastUseReceiptV1 LP64 size");
 #else
 _Static_assert(sizeof(struct CnV4Pin) == 200u, "CnV4Pin LP64 size");
 _Static_assert(sizeof(struct CnV4Upload) == 80u, "CnV4Upload LP64 size");
+_Static_assert(sizeof(struct CnV4LastUseReceiptV1) == 144u,
+               "CnV4LastUseReceiptV1 LP64 size");
 #endif
 
 /* Pure-C11 binary table checker for cn_cu_exec/v4. Sets *out_reason when non-NULL. */
@@ -159,6 +185,9 @@ int bp_cu_exec_bind_v4(uint32_t version, const struct CnCuExecCapsV1* expected,
 int bp_cu_exec_attach_v4(struct CnSim* sim, uint32_t version,
                          const struct CnV4Upload* rows, uint32_t size,
                          uint32_t count);
+int bp_cu_v4_last_use_pop_v1(struct CnSim* sim, uint32_t version,
+                             struct CnV4LastUseReceiptV1* out,
+                             uint32_t out_bytes, uint32_t* out_valid);
 #endif
 
 #ifdef __cplusplus

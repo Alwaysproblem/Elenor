@@ -99,6 +99,25 @@ module coral_tile_scalar_top
 `endif
 `ifdef CN_CU_V4_EXEC
   input logic [31:0] cu_v4_sread_hold_i,cu_v4_swrite_hold_i,cu_v4_vread_hold_i,
+  input  logic        cu_v4_lu_ready_i,
+  output logic        cu_v4_lu_valid_o,
+  output logic [63:0] cu_v4_lu_schema_ver_o,
+  output logic [63:0] cu_v4_lu_launch_gen_o,
+  output logic [63:0] cu_v4_lu_root_launch_gen_o,
+  output logic [63:0] cu_v4_lu_dispatch_ord_o,
+  output logic [63:0] cu_v4_lu_task_id_o,
+  output logic [63:0] cu_v4_lu_ctx_handle_o,
+  output logic [63:0] cu_v4_lu_tile_id_o,
+  output logic [63:0] cu_v4_lu_ctx_slot_o,
+  output logic [63:0] cu_v4_lu_ctx_gen_o,
+  output logic [63:0] cu_v4_lu_prog_epoch_o,
+  output logic [63:0] cu_v4_lu_frame_gen_o,
+  output logic [63:0] cu_v4_lu_phase_gen_o,
+  output logic [63:0] cu_v4_lu_ticket_key_o,
+  output logic [63:0] cu_v4_lu_release_seq_o,
+  output logic [63:0] cu_v4_lu_granted_pairs_o,
+  output logic [63:0] cu_v4_lu_released_pairs_o,
+  output logic [63:0] cu_v4_lu_released_terms_o,
 `endif
 `ifdef CN_CU_R5_EXEC
   input logic [10:0] cu_table_index_i,cu_table_count_i,
@@ -198,6 +217,12 @@ module coral_tile_scalar_top
   logic [CONTEXT_COUNT-1:0] cu_stop_seen,cu_fail_stop,cu_old_terminal,cu_w6_live,cu_ledger_mfe;
   logic [CONTEXT_COUNT-1:0] cu_end_drained;
   logic [CONTEXT_COUNT-1:0] cu_late_closed,cu_drained,cu_finish_ok,cu_reuse_ok;
+`ifdef CN_CU_V4_EXEC
+  logic [CONTEXT_COUNT-1:0]       cu_v4_lu_fire, cu_v4_lu_locked;
+  logic [CONTEXT_COUNT-1:0][63:0] cu_v4_lu_phase_gen;
+  logic [CONTEXT_COUNT-1:0][1:0]  cu_v4_lu_pairs;
+  logic [CONTEXT_COUNT-1:0][31:0] cu_v4_lsu_outstanding;
+`endif
   logic [CONTEXT_COUNT-1:0] cu_owner_idle,cu_operands_closed;
 `ifdef CN_CU_MULTI
   localparam int CU_INSTANCES=`CN_CU_INSTANCES;
@@ -1603,6 +1628,30 @@ module coral_tile_scalar_top
 `ifdef CN_CU_EXEC_N1
     .cu_exec_session_i,.cu_final_valid_o,.cu_final_key_o,
     .cu_finish_ok_i(cu_finish_ok),.cu_old_terminal_o(cu_old_terminal),
+`endif
+`ifdef CN_CU_V4_EXEC
+    .cu_v4_lu_fire_i(cu_v4_lu_fire),
+    .cu_v4_lu_phase_gen_i(cu_v4_lu_phase_gen),
+    .cu_v4_lu_pairs_i(cu_v4_lu_pairs),
+    .cu_v4_lu_valid_o(cu_v4_lu_valid_o),
+    .cu_v4_lu_ready_i(cu_v4_lu_ready_i),
+    .cu_v4_lu_schema_ver_o(cu_v4_lu_schema_ver_o),
+    .cu_v4_lu_launch_gen_o(cu_v4_lu_launch_gen_o),
+    .cu_v4_lu_root_launch_gen_o(cu_v4_lu_root_launch_gen_o),
+    .cu_v4_lu_dispatch_ord_o(cu_v4_lu_dispatch_ord_o),
+    .cu_v4_lu_task_id_o(cu_v4_lu_task_id_o),
+    .cu_v4_lu_ctx_handle_o(cu_v4_lu_ctx_handle_o),
+    .cu_v4_lu_tile_id_o(cu_v4_lu_tile_id_o),
+    .cu_v4_lu_ctx_slot_o(cu_v4_lu_ctx_slot_o),
+    .cu_v4_lu_ctx_gen_o(cu_v4_lu_ctx_gen_o),
+    .cu_v4_lu_prog_epoch_o(cu_v4_lu_prog_epoch_o),
+    .cu_v4_lu_frame_gen_o(cu_v4_lu_frame_gen_o),
+    .cu_v4_lu_phase_gen_o(cu_v4_lu_phase_gen_o),
+    .cu_v4_lu_ticket_key_o(cu_v4_lu_ticket_key_o),
+    .cu_v4_lu_release_seq_o(cu_v4_lu_release_seq_o),
+    .cu_v4_lu_granted_pairs_o(cu_v4_lu_granted_pairs_o),
+    .cu_v4_lu_released_pairs_o(cu_v4_lu_released_pairs_o),
+    .cu_v4_lu_released_terms_o(cu_v4_lu_released_terms_o),
 `endif
     .ctx_owner_o(ep_ctx_owner),
     .ctx_retired_o(ep_ctx_retired),

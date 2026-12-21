@@ -33,7 +33,7 @@ from hardware.coral_nexus.verification.checkers.cu_regrade import CuExpected
 from pipeline_validator.cosim import abi as cn_abi, cu_exec_abi as cu_exec, cu_plan
 from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.cu_launch import prepare_v4_launch
-from pipeline_validator.cosim.run import EXIT_PASS, REPO_ROOT, run_cosim
+from pipeline_validator.cosim.run import REPO_ROOT, run_cosim
 from pipeline_validator.package.binding_ir import H
 from pipeline_validator.package.cu_policy_contract import V4_SCHEMA
 from pipeline_validator.tests.test_cu_v4_package_build import _ex5_asm, _ex5_binding, _ex5_mlir
@@ -192,12 +192,7 @@ def _run_v4_scenario_raw(
   sc_path.write_text(yaml.safe_dump(scenario, sort_keys=False))
   out_dir = work_dir / "run_out"
   rc = run_cosim(
-    scenario=sc_path,
-    backend="rtl",
-    rtl_tile_mask=1,
-    config=cfg_path,
-    library=lib,
-    out=out_dir,
+    scenario=sc_path, backend="rtl", rtl_tile_mask=1, config=cfg_path, library=lib, out=out_dir
   )
   return rc, sc_path, cfg_path, lib, out_dir
 
@@ -363,12 +358,7 @@ def test_v4_11_probe_check_and_helpers_host() -> None:
     observed_inbound_txns={0},
   )
   cu_pipeline_check.v4_validate_preload_provenance(
-    ex5_pol,
-    chain=2,
-    side="B",
-    producer_kind="external_move",
-    source_lock_id=ext_lock_id,
-    move_txn=0,
+    ex5_pol, chain=2, side="B", producer_kind="external_move", source_lock_id=ext_lock_id, move_txn=0
   )
   with pytest.raises(CaptureError):
     cu_pipeline_check.v4_validate_preload_provenance(
@@ -593,12 +583,24 @@ def _local_a_ext_b_binding(
 ) -> dict[str, Any]:
   actions: list[dict[str, Any]] = [
     {
-      "kind": "move", "carrier": "static_index", "binding": 0, "direction": "l2_to_frame",
-      "l2_offset": 0, "frame_offset": 0, "byte_length": 1024, "event": 0,
+      "kind": "move",
+      "carrier": "static_index",
+      "binding": 0,
+      "direction": "l2_to_frame",
+      "l2_offset": 0,
+      "frame_offset": 0,
+      "byte_length": 1024,
+      "event": 0,
     },
     {
-      "kind": "move", "carrier": "static_index", "binding": 1, "direction": "l2_to_frame",
-      "l2_offset": 0, "frame_offset": 1024, "byte_length": 1024, "event": 1,
+      "kind": "move",
+      "carrier": "static_index",
+      "binding": 1,
+      "direction": "l2_to_frame",
+      "l2_offset": 0,
+      "frame_offset": 1024,
+      "byte_length": 1024,
+      "event": 1,
     },
     {"kind": "phase", "instances": 1, "event": 2},
     {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
@@ -619,15 +621,27 @@ def _local_a_ext_b_binding(
   if move_clobber:
     actions.append(
       {
-        "kind": "move", "carrier": "static_index", "binding": 0, "direction": "l2_to_frame",
-        "l2_offset": 0, "frame_offset": 3072, "byte_length": 32, "event": 4,
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 0,
+        "direction": "l2_to_frame",
+        "l2_offset": 0,
+        "frame_offset": 3072,
+        "byte_length": 32,
+        "event": 4,
       }
     )
     events.append({"after": [0]})
     actions.append(
       {
-        "kind": "move", "carrier": "static_index", "binding": 2, "direction": "frame_to_l2",
-        "l2_offset": 0, "frame_offset": 2048, "byte_length": 512, "event": 5,
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 2,
+        "direction": "frame_to_l2",
+        "l2_offset": 0,
+        "frame_offset": 2048,
+        "byte_length": 512,
+        "event": 5,
       }
     )
     events.append({"after": [3]})
@@ -635,8 +649,14 @@ def _local_a_ext_b_binding(
   else:
     actions.append(
       {
-        "kind": "move", "carrier": "static_index", "binding": 2, "direction": "frame_to_l2",
-        "l2_offset": 0, "frame_offset": 2048, "byte_length": 512, "event": 4,
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 2,
+        "direction": "frame_to_l2",
+        "l2_offset": 0,
+        "frame_offset": 2048,
+        "byte_length": 512,
+        "event": 4,
       }
     )
     events.append({"after": [3]})
@@ -657,18 +677,36 @@ def _local_a_ext_b_binding(
       "source_node": f"{name}_0",
       "ins": [
         {
-          "handle": "a", "external": "A", "actual_view": "l1:0", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "a",
+          "external": "A",
+          "actual_view": "l1:0",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
         {
-          "handle": "b", "external": "B", "actual_view": "l1:1", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "b",
+          "external": "B",
+          "actual_view": "l1:1",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
       ],
       "outs": [
         {
-          "handle": "y", "external": "Y", "actual_view": "l1:2", "shape": [16, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "w", "alias": None,
+          "handle": "y",
+          "external": "Y",
+          "actual_view": "l1:2",
+          "shape": [16, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "w",
+          "alias": None,
         }
       ],
       "setup_policy": {
@@ -706,12 +744,22 @@ def _local_a_ext_b_binding(
         ],
         "values": [
           {
-            "op": "binding_in", "binding": 0, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 0,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 1, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 1,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {"op": "chain_acc", "chain": 0, "occurrence": 0},
           {"op": "narrow_rne", "in": [2]},
@@ -719,8 +767,13 @@ def _local_a_ext_b_binding(
         "chain_inputs": [{"a_src": "local", "a": 0, "b_src": "external", "b": 1}],
         "outputs": [
           {
-            "binding": 2, "l2_offset": 0, "byte_length": 512, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [16, 16], "value_id": 3,
+            "binding": 2,
+            "l2_offset": 0,
+            "byte_length": 512,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [16, 16],
+            "value_id": 3,
           }
         ],
         "last_use": {"mode": "whole_task"},
@@ -731,9 +784,7 @@ def _local_a_ext_b_binding(
 
 @requires_v4_builds
 @pytest.mark.parametrize(("n", "slot"), [(1, "A"), (1, "B"), (4, "A"), (4, "B")])
-def test_live_v4_11_local_a_ext_b_and_ordinary_vle_bypass(
-  tmp_path: Path, n: int, slot: str
-) -> None:
+def test_live_v4_11_local_a_ext_b_and_ordinary_vle_bypass(tmp_path: Path, n: int, slot: str) -> None:
   work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live" / f"loc_a_ext_b_n{n}_{slot}"
   if work.exists():
     shutil.rmtree(work)
@@ -1008,18 +1059,36 @@ def _dual_local_tail_split_binding(name: str) -> dict[str, Any]:
       "source_node": f"{name}_0",
       "ins": [
         {
-          "handle": "a", "external": "A", "actual_view": "l1:0", "shape": [32, 12],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "a",
+          "external": "A",
+          "actual_view": "l1:0",
+          "shape": [32, 12],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
         {
-          "handle": "b", "external": "B", "actual_view": "l1:1", "shape": [32, 11],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "b",
+          "external": "B",
+          "actual_view": "l1:1",
+          "shape": [32, 11],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
       ],
       "outs": [
         {
-          "handle": "y", "external": "Y", "actual_view": "l1:2", "shape": [12, 11],
-          "dtype": "bf16", "layout": "contiguous", "permission": "w", "alias": None,
+          "handle": "y",
+          "external": "Y",
+          "actual_view": "l1:2",
+          "shape": [12, 11],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "w",
+          "alias": None,
         }
       ],
       "setup_policy": {
@@ -1027,18 +1096,36 @@ def _dual_local_tail_split_binding(name: str) -> dict[str, Any]:
         "task_pairs": 1,
         "actions": [
           {
-            "kind": "move", "carrier": "static_index", "binding": 0, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 0, "byte_length": 768, "event": 0,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 0,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 0,
+            "byte_length": 768,
+            "event": 0,
           },
           {
-            "kind": "move", "carrier": "static_index", "binding": 1, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 1024, "byte_length": 704, "event": 1,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 1,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 1024,
+            "byte_length": 704,
+            "event": 1,
           },
           {"kind": "phase", "instances": 1, "event": 2},
           {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
           {
-            "kind": "move", "carrier": "static_index", "binding": 2, "direction": "frame_to_l2",
-            "l2_offset": 0, "frame_offset": 2048, "byte_length": 264, "event": 4,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 2,
+            "direction": "frame_to_l2",
+            "l2_offset": 0,
+            "frame_offset": 2048,
+            "byte_length": 264,
+            "event": 4,
           },
         ],
         "events": [{"after": []}, {"after": []}, {"after": [0, 1]}, {"after": [2]}, {"after": [3]}],
@@ -1080,12 +1167,22 @@ def _dual_local_tail_split_binding(name: str) -> dict[str, Any]:
         ],
         "values": [
           {
-            "op": "binding_in", "binding": 0, "offset": 0, "byte_length": 768,
-            "dtype": "bf16", "shape": [32, 12], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 0,
+            "offset": 0,
+            "byte_length": 768,
+            "dtype": "bf16",
+            "shape": [32, 12],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 1, "offset": 0, "byte_length": 704,
-            "dtype": "bf16", "shape": [32, 11], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 1,
+            "offset": 0,
+            "byte_length": 704,
+            "dtype": "bf16",
+            "shape": [32, 11],
+            "layout": "k_major",
           },
           {"op": "chain_acc", "chain": 0, "occurrence": 0},
           {"op": "narrow_rne", "in": [2]},
@@ -1093,8 +1190,13 @@ def _dual_local_tail_split_binding(name: str) -> dict[str, Any]:
         "chain_inputs": [{"a_src": "local", "a": 0, "b_src": "local", "b": 1}],
         "outputs": [
           {
-            "binding": 2, "l2_offset": 0, "byte_length": 264, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [12, 11], "value_id": 3,
+            "binding": 2,
+            "l2_offset": 0,
+            "byte_length": 264,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [12, 11],
+            "value_id": 3,
           }
         ],
         "last_use": {"mode": "whole_task"},
@@ -1120,9 +1222,7 @@ def test_live_v4_11_dual_local_strided_tail_and_split_cross_line(tmp_path: Path)
   )
   a_bytes = _make_bf16_matrix(32, 12, seed=5)
   b_bytes = _make_bf16_matrix(32, 11, seed=9)
-  y_exp, vme_f, rvv_f = _matmul_bf16_ref(
-    a_bytes, b_bytes, m=12, n=11, k=32, a_stride=24, b_stride=22, tk=1
-  )
+  y_exp, vme_f, rvv_f = _matmul_bf16_ref(a_bytes, b_bytes, m=12, n=11, k=32, a_stride=24, b_stride=22, tk=1)
   sc_path, cfg_path, lib, out_dir = _run_v4_scenario(
     work_dir=work,
     rel_dir=rel_dir,
@@ -1435,18 +1535,36 @@ def _at05a_dyn_binding(name: str) -> dict[str, Any]:
       "source_node": f"{name}_0",
       "ins": [
         {
-          "handle": "a", "external": "A", "actual_view": "l1:0", "shape": [64, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "a",
+          "external": "A",
+          "actual_view": "l1:0",
+          "shape": [64, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
         {
-          "handle": "b", "external": "B", "actual_view": "l1:1", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "b",
+          "external": "B",
+          "actual_view": "l1:1",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
       ],
       "outs": [
         {
-          "handle": "y", "external": "Y", "actual_view": "l1:2", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "w", "alias": None,
+          "handle": "y",
+          "external": "Y",
+          "actual_view": "l1:2",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "w",
+          "alias": None,
         }
       ],
       "setup_policy": {
@@ -1454,19 +1572,37 @@ def _at05a_dyn_binding(name: str) -> dict[str, Any]:
         "task_pairs": 2,
         "actions": [
           {
-            "kind": "move", "carrier": "dynamic_range", "binding": 0, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 0, "byte_length": 2048, "event": 0,
+            "kind": "move",
+            "carrier": "dynamic_range",
+            "binding": 0,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 0,
+            "byte_length": 2048,
+            "event": 0,
           },
           {
-            "kind": "move", "carrier": "static_index", "binding": 1, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 2048, "byte_length": 1024, "event": 1,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 1,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 2048,
+            "byte_length": 1024,
+            "event": 1,
           },
           {"kind": "phase", "instances": 2, "event": 2},
           {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
           {"kind": "chain", "logical_slot": 1, "bank": 0, "event": 4},
           {
-            "kind": "move", "carrier": "static_index", "binding": 2, "direction": "frame_to_l2",
-            "l2_offset": 0, "frame_offset": 3072, "byte_length": 1024, "event": 5,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 2,
+            "direction": "frame_to_l2",
+            "l2_offset": 0,
+            "frame_offset": 3072,
+            "byte_length": 1024,
+            "event": 5,
           },
         ],
         "events": [
@@ -1492,30 +1628,73 @@ def _at05a_dyn_binding(name: str) -> dict[str, Any]:
         ],
         "chains": [
           {
-            "phase": 0, "source": "preload", "family": "reference", "m": 16, "n": 16, "k": 32,
-            "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32, "first_group": 0,
-            "a_view": 0, "b_view": 1, "a_offset": 0, "b_offset": 0, "a_stride": 32, "b_stride": 32,
-            "a_ref": 0, "b_ref": 1,
+            "phase": 0,
+            "source": "preload",
+            "family": "reference",
+            "m": 16,
+            "n": 16,
+            "k": 32,
+            "m_mask": 0xFFFF,
+            "n_mask": 0xFFFF,
+            "slice_k": 32,
+            "first_group": 0,
+            "a_view": 0,
+            "b_view": 1,
+            "a_offset": 0,
+            "b_offset": 0,
+            "a_stride": 32,
+            "b_stride": 32,
+            "a_ref": 0,
+            "b_ref": 1,
           },
           {
-            "phase": 0, "source": "preload", "family": "reference", "m": 16, "n": 16, "k": 32,
-            "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32, "first_group": 0,
-            "a_view": 0, "b_view": 1, "a_offset": 1024, "b_offset": 0, "a_stride": 32, "b_stride": 32,
-            "a_ref": 0, "b_ref": 1,
+            "phase": 0,
+            "source": "preload",
+            "family": "reference",
+            "m": 16,
+            "n": 16,
+            "k": 32,
+            "m_mask": 0xFFFF,
+            "n_mask": 0xFFFF,
+            "slice_k": 32,
+            "first_group": 0,
+            "a_view": 0,
+            "b_view": 1,
+            "a_offset": 1024,
+            "b_offset": 0,
+            "a_stride": 32,
+            "b_stride": 32,
+            "a_ref": 0,
+            "b_ref": 1,
           },
         ],
         "values": [
           {
-            "op": "binding_in", "binding": 0, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 0,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 0, "offset": 1024, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 0,
+            "offset": 1024,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 1, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 1,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {"op": "chain_acc", "chain": 0, "occurrence": 0},
           {"op": "chain_acc", "chain": 1, "occurrence": 0},
@@ -1528,12 +1707,22 @@ def _at05a_dyn_binding(name: str) -> dict[str, Any]:
         ],
         "outputs": [
           {
-            "binding": 2, "l2_offset": 0, "byte_length": 512, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [16, 16], "value_id": 5,
+            "binding": 2,
+            "l2_offset": 0,
+            "byte_length": 512,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [16, 16],
+            "value_id": 5,
           },
           {
-            "binding": 2, "l2_offset": 512, "byte_length": 512, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [16, 16], "value_id": 6,
+            "binding": 2,
+            "l2_offset": 512,
+            "byte_length": 512,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [16, 16],
+            "value_id": 6,
           },
         ],
         "last_use": {"mode": "whole_task"},
@@ -1594,9 +1783,7 @@ def test_live_v4_11_at05a_dynamic_same_event_overlap(tmp_path: Path) -> None:
     ("move_clobber", "CU_MOVE_REGION_KIND"),
   ],
 )
-def test_v4_11_static_w5_local_provenance_refusals(
-  tmp_path: Path, defect: str, expected_code: str
-) -> None:
+def test_v4_11_static_w5_local_provenance_refusals(tmp_path: Path, defect: str, expected_code: str) -> None:
   work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live" / f"neg_{defect}"
   if work.exists():
     shutil.rmtree(work)
@@ -1637,10 +1824,7 @@ def test_live_v4_11_first_group_1_wired_and_last_use_unwired_refusal(tmp_path: P
   abi = cn_abi.load(lib)
   session = cu_exec.CuExecSession(abi, target=doc_fg1, table_version=4, receipt_sha256=receipt_sha)
   begin_cfg = cn_abi.CnBeginCfg(
-    abi_version=cn_abi.CN_ABI_VERSION,
-    tile_count=1,
-    inject_fatal_at_tick=-1,
-    inject_abort_at_tick=-1,
+    abi_version=cn_abi.CN_ABI_VERSION, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1
   )
   session.bind(plan_fg1.projections, cfg=begin_cfg)
   try:
@@ -1649,41 +1833,21 @@ def test_live_v4_11_first_group_1_wired_and_last_use_unwired_refusal(tmp_path: P
   finally:
     abi.destroy()
 
-  # Deferred V4-15 capability (last_use.mode == final_matrix_wait) MUST still be refused with 21!
+  # V4-15: last_use.mode == final_matrix_wait is now wired and accepted at attach!
   binding_lu = copy.deepcopy(_ex5_binding(stage2_preload=True))
   assert binding_lu["manifest_kernel"]["setup_policy"]["last_use"]["mode"] == "final_matrix_wait"
   rel_dir, cfg_path, cfg_doc = _build_custom_v4_release(
-    work / "last_use_unwired", "v4_ex5", _ex5_mlir(), _ex5_asm(stage2_preload=True), binding_lu, 4
+    work / "last_use_wired", "v4_ex5", _ex5_mlir(), _ex5_asm(stage2_preload=True), binding_lu, 4
   )
   plan = compile_cu(rel_dir, "A", cfg_path, cfg_doc, epoch=(1 << 40) + 99, pins=(0,))
   abi = cn_abi.load(lib)
   session = cu_exec.CuExecSession(abi, target=cfg_doc, table_version=4, receipt_sha256=receipt_sha)
   session.bind(plan.projections, cfg=begin_cfg)
   try:
-    with pytest.raises(cu_exec.CuExecError, match="21:unwired_capability"):
-      session.attach(plan.projections)
-    assert session.last_reject() == (21, "unwired_capability")
+    session.attach(plan.projections)
+    assert session.last_reject() == (0, "NONE")
   finally:
     abi.destroy()
-
-  # End-to-end run_cosim must also refuse cleanly (never EXIT_PASS).
-  rc, _sc_path, _cfg_path, _lib, _out_dir = _run_v4_scenario_raw(
-    work_dir=work,
-    rel_dir=rel_dir,
-    n=4,
-    mode="ctx0",
-    pins=[0],
-    slots_by_context={0: "A"},
-    inputs={
-      "A": _make_bf16_matrix(2, 16, seed=1),
-      "B": _make_bf16_matrix(4, 16, seed=2),
-      "D": _make_bf16_matrix(32, 16, seed=3),
-      "W": _make_bf16_matrix(64, 16, seed=4),
-    },
-    epoch=(1 << 40) + 99,
-    max_cycles=16000,
-  )
-  assert rc != EXIT_PASS
 
 
 # ---------------------------------------------------------------------------
@@ -2041,18 +2205,36 @@ def _multiphase_n1_binding(name: str) -> dict[str, Any]:
       "source_node": f"{name}_0",
       "ins": [
         {
-          "handle": "a", "external": "A", "actual_view": "l1:0", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "a",
+          "external": "A",
+          "actual_view": "l1:0",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
         {
-          "handle": "b", "external": "B", "actual_view": "l1:1", "shape": [48, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "r", "alias": None,
+          "handle": "b",
+          "external": "B",
+          "actual_view": "l1:1",
+          "shape": [48, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "r",
+          "alias": None,
         },
       ],
       "outs": [
         {
-          "handle": "y", "external": "Y", "actual_view": "l1:2", "shape": [32, 16],
-          "dtype": "bf16", "layout": "contiguous", "permission": "w", "alias": None,
+          "handle": "y",
+          "external": "Y",
+          "actual_view": "l1:2",
+          "shape": [32, 16],
+          "dtype": "bf16",
+          "layout": "contiguous",
+          "permission": "w",
+          "alias": None,
         }
       ],
       "setup_policy": {
@@ -2060,20 +2242,38 @@ def _multiphase_n1_binding(name: str) -> dict[str, Any]:
         "task_pairs": 1,
         "actions": [
           {
-            "kind": "move", "carrier": "static_index", "binding": 0, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 0, "byte_length": 1024, "event": 0,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 0,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 0,
+            "byte_length": 1024,
+            "event": 0,
           },
           {
-            "kind": "move", "carrier": "static_index", "binding": 1, "direction": "l2_to_frame",
-            "l2_offset": 0, "frame_offset": 1024, "byte_length": 1536, "event": 1,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 1,
+            "direction": "l2_to_frame",
+            "l2_offset": 0,
+            "frame_offset": 1024,
+            "byte_length": 1536,
+            "event": 1,
           },
           {"kind": "phase", "instances": 1, "event": 2},
           {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
           {"kind": "phase", "instances": 1, "event": 4},
           {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 5},
           {
-            "kind": "move", "carrier": "static_index", "binding": 2, "direction": "frame_to_l2",
-            "l2_offset": 0, "frame_offset": 3072, "byte_length": 1024, "event": 6,
+            "kind": "move",
+            "carrier": "static_index",
+            "binding": 2,
+            "direction": "frame_to_l2",
+            "l2_offset": 0,
+            "frame_offset": 3072,
+            "byte_length": 1024,
+            "event": 6,
           },
         ],
         "events": [
@@ -2102,30 +2302,73 @@ def _multiphase_n1_binding(name: str) -> dict[str, Any]:
         ],
         "chains": [
           {
-            "phase": 0, "source": "preload", "family": "reference", "m": 16, "n": 16, "k": 32,
-            "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32, "first_group": 0,
-            "a_view": 4, "b_view": 1, "a_offset": 0, "b_offset": 0, "a_stride": 32, "b_stride": 32,
-            "a_ref": 3, "b_ref": 1,
+            "phase": 0,
+            "source": "preload",
+            "family": "reference",
+            "m": 16,
+            "n": 16,
+            "k": 32,
+            "m_mask": 0xFFFF,
+            "n_mask": 0xFFFF,
+            "slice_k": 32,
+            "first_group": 0,
+            "a_view": 4,
+            "b_view": 1,
+            "a_offset": 0,
+            "b_offset": 0,
+            "a_stride": 32,
+            "b_stride": 32,
+            "a_ref": 3,
+            "b_ref": 1,
           },
           {
-            "phase": 1, "source": "preload", "family": "reference", "m": 16, "n": 16, "k": 32,
-            "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32, "first_group": 0,
-            "a_view": 4, "b_view": 1, "a_offset": 0, "b_offset": 512, "a_stride": 32, "b_stride": 32,
-            "a_ref": 3, "b_ref": 1,
+            "phase": 1,
+            "source": "preload",
+            "family": "reference",
+            "m": 16,
+            "n": 16,
+            "k": 32,
+            "m_mask": 0xFFFF,
+            "n_mask": 0xFFFF,
+            "slice_k": 32,
+            "first_group": 0,
+            "a_view": 4,
+            "b_view": 1,
+            "a_offset": 0,
+            "b_offset": 512,
+            "a_stride": 32,
+            "b_stride": 32,
+            "a_ref": 3,
+            "b_ref": 1,
           },
         ],
         "values": [
           {
-            "op": "binding_in", "binding": 0, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 0,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 1, "offset": 0, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 1,
+            "offset": 0,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {
-            "op": "binding_in", "binding": 1, "offset": 512, "byte_length": 1024,
-            "dtype": "bf16", "shape": [32, 16], "layout": "k_major",
+            "op": "binding_in",
+            "binding": 1,
+            "offset": 512,
+            "byte_length": 1024,
+            "dtype": "bf16",
+            "shape": [32, 16],
+            "layout": "k_major",
           },
           {"op": "chain_acc", "chain": 0, "occurrence": 0},
           {"op": "chain_acc", "chain": 1, "occurrence": 0},
@@ -2138,12 +2381,22 @@ def _multiphase_n1_binding(name: str) -> dict[str, Any]:
         ],
         "outputs": [
           {
-            "binding": 2, "l2_offset": 0, "byte_length": 512, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [16, 16], "value_id": 5,
+            "binding": 2,
+            "l2_offset": 0,
+            "byte_length": 512,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [16, 16],
+            "value_id": 5,
           },
           {
-            "binding": 2, "l2_offset": 512, "byte_length": 512, "dtype": "bf16",
-            "layout": "contiguous_row_major", "shape": [16, 16], "value_id": 6,
+            "binding": 2,
+            "l2_offset": 512,
+            "byte_length": 512,
+            "dtype": "bf16",
+            "layout": "contiguous_row_major",
+            "shape": [16, 16],
+            "value_id": 6,
           },
         ],
         "last_use": {"mode": "whole_task"},

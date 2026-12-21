@@ -59,6 +59,7 @@ W1_EVENT_KINDS = frozenset(
     "tile_prog_residency",
     "tile_phase_open",
     "tile_phase_release",
+    "tile_matrix_last_use_commit",
     "tile_retire",
     "group_plan",
     "group_hold",
@@ -258,6 +259,16 @@ def _validate_stream_row(
     for nk in ("reserved_pairs", "free_pairs", "reserved_terminals", "free_terminals"):
       if not _is_int(row[nk]) or row[nk] < 0:
         _invalid(f"w1_budget: {nk} must be non-negative int")
+    if row["reserved_pairs"] + row["free_pairs"] != instances:
+      _invalid(
+        "w1_budget: pair conservation violated "
+        f"({row['reserved_pairs']} + {row['free_pairs']} != {instances})"
+      )
+    if row["reserved_terminals"] + row["free_terminals"] != 2 * instances + 8:
+      _invalid(
+        f"w1_budget: terminal conservation violated "
+        f"({row['reserved_terminals']} + {row['free_terminals']} != {2 * instances + 8})"
+      )
     if row["last_use_locked"] not in (0, 1) or not _is_int(row["last_use_locked"]):
       _invalid("w1_budget: last_use_locked must be 0 or 1")
 

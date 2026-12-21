@@ -1,0 +1,11 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -2324,7 +2324,7 @@ module tile_ctrl_endpoint
+           end
+         end else begin
+           for (int i = 0; i < TICKET_ENTRIES; i++) begin
+-            if (!picked_head && tk_lu_pending[i] && tk_lu_alive(i) && tk_final_rpt_fired[i]) begin
++            if (!picked_head && tk_lu_pending[i] && tk_lu_alive(i)) begin
+               picked_head = 1'b1;
+               lu_head_valid_q <= 1'b1;
+               lu_head_tix_q <= TIX_W'(i);

@@ -618,6 +618,10 @@ struct CnSim {
   uint32_t exec_table_hold_slot = 2;
   uint32_t exec_table_hold_rem = 0;
   uint32_t exec_bad_gen_hold = 0;
+  CnV4LastUseReceiptV1 v4_lu_ring[8]{};
+  uint32_t v4_lu_head = 0;
+  uint32_t v4_lu_count = 0;
+  uint32_t v4_lu_hold_rem = 0;
 #else
   CuExecTables exec_tables{};
 #endif
@@ -937,6 +941,7 @@ struct CnSim* bp_begin(const struct CnBeginCfg* cfg) {
   sim->top->cu_v4_sread_hold_i = 0;
   sim->top->cu_v4_swrite_hold_i = 0;
   sim->top->cu_v4_vread_hold_i = 0;
+  sim->top->cu_v4_lu_ready_i = 0;
 #endif
 #endif
 #if !CN_TARGET_REAL
@@ -1292,6 +1297,11 @@ int bp_tick(struct CnSim* sim) {
     cu_exec_clear_table_pins(top);
   }
 #endif
+#if defined(CN_CU_V4_EXEC)
+  const bool v4_lu_ready_now =
+      sim->exec_session && (sim->v4_lu_count < 8u) && (sim->v4_lu_hold_rem == 0u);
+  top->cu_v4_lu_ready_i = v4_lu_ready_now ? 1u : 0u;
+#endif
   top->eval();
 
   bool p1_g2t_acc[kChannelCount]{};
@@ -1302,6 +1312,33 @@ int bp_tick(struct CnSim* sim) {
   const uint32_t p1_g2t_ready = top->g2t_ready;
   const uint32_t p1_t2g_valid = top->t2g_valid;
   const uint32_t p1_t2g_words_flat = top->t2g_words_flat;
+#if defined(CN_CU_V4_EXEC)
+  const bool p1_lu_fire =
+      v4_lu_ready_now && (top->cu_v4_lu_valid_o != 0u);
+  const bool p1_lu_held =
+      sim->exec_session && (top->cu_v4_lu_valid_o != 0u) && (sim->v4_lu_hold_rem > 0u);
+  CnV4LastUseReceiptV1 p1_lu_rec{};
+  if (p1_lu_fire) {
+    p1_lu_rec.schema_version = top->cu_v4_lu_schema_ver_o;
+    p1_lu_rec.launch_generation = top->cu_v4_lu_launch_gen_o;
+    p1_lu_rec.root_launch_generation = top->cu_v4_lu_root_launch_gen_o;
+    p1_lu_rec.dispatch_ordinal = top->cu_v4_lu_dispatch_ord_o;
+    p1_lu_rec.task_id = top->cu_v4_lu_task_id_o;
+    p1_lu_rec.context_handle = top->cu_v4_lu_ctx_handle_o;
+    p1_lu_rec.tile_id = top->cu_v4_lu_tile_id_o;
+    p1_lu_rec.ctx_slot = top->cu_v4_lu_ctx_slot_o;
+    p1_lu_rec.ctx_generation = top->cu_v4_lu_ctx_gen_o;
+    p1_lu_rec.program_epoch = top->cu_v4_lu_prog_epoch_o;
+    p1_lu_rec.frame_generation = top->cu_v4_lu_frame_gen_o;
+    p1_lu_rec.phase_generation = top->cu_v4_lu_phase_gen_o;
+    p1_lu_rec.ticket_key = top->cu_v4_lu_ticket_key_o;
+    p1_lu_rec.release_seq = top->cu_v4_lu_release_seq_o;
+    p1_lu_rec.granted_pairs = top->cu_v4_lu_granted_pairs_o;
+    p1_lu_rec.released_pairs = top->cu_v4_lu_released_pairs_o;
+    p1_lu_rec.released_terminal_credits = top->cu_v4_lu_released_terms_o;
+    p1_lu_rec.edge_ordinal = 0u;
+  }
+#endif
 #if CN_HAS_NATIVE_PINS
   const bool p1_setup_fire = setup_incomplete && (top->setup_ready_o != 0u);
   const uint32_t p1_handle_valid = top->program_handle_valid_o ? 1u : 0u;
@@ -1511,6 +1548,17 @@ int bp_tick(struct CnSim* sim) {
 #if defined(CN_CU_R5_EXEC) || defined(CN_CU_V4_EXEC)
   if (p1_exec_table_hold && sim->exec_table_hold_rem > 0u) {
     sim->exec_table_hold_rem -= 1u;
+  }
+#endif
+#if defined(CN_CU_V4_EXEC)
+  if (p1_lu_held && sim->v4_lu_hold_rem > 0u) {
+    sim->v4_lu_hold_rem -= 1u;
+  }
+  if (p1_lu_fire && sim->v4_lu_count < 8u) {
+    p1_lu_rec.edge_ordinal = static_cast<uint64_t>(top->posedge_count);
+    const uint32_t tail = (sim->v4_lu_head + sim->v4_lu_count) & 7u;
+    sim->v4_lu_ring[tail] = p1_lu_rec;
+    sim->v4_lu_count += 1u;
   }
 #endif
 #endif

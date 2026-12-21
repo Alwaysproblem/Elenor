@@ -1,11 +1,11 @@
 --- a/top/cu_exec_tables.sv
 +++ b/top/cu_exec_tables.sv
-@@ -813,7 +813,7 @@
-           end
+@@ -734,7 +734,7 @@
+         for(int p=0;p<ROWS;p++) begin
+           if(p<int'(n_phases) && !phase_owned[p]) ok=1'b0;
          end
-       end
--      unwired=last_use_enable_o[s] ||
-+      unwired=
-               has_unwired_geom;
-       slot_complete=complete[s] && live_physical[s] && !revoked[s] && !fault_o;
-       table_complete_o[s]=slot_complete;
+-        if(last_use_enable_o[s]) begin
++        if(1'b0 && last_use_enable_o[s]) begin
+           if(n_phases==6'd0 || 6'(last_use_phase_o[s])!=n_phases-6'd1 ||
+              last_use_wait_mask_o[s]==32'd0 ||
+              last_use_wait_mask_o[s]!=phase_ev_masks[last_use_phase_o[s][4:0]])

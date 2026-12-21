@@ -25,6 +25,20 @@ class CuTaskBudget:
   terminal_records: int
   am_payload_bytes: int
 
+  def after_last_use(self, capacity: CuCapacity) -> CuTaskBudget:
+    """Return the residual RVV-tail budget after MATRIX_LAST_USE releases matrix pairs & chain credits.
+
+    Keeps the holder's base Context terminals (`capacity.terminals_per_context`, i.e. 4) and
+    leaves `ticket.cu_budget` non-None so final retirement (`_drop`) still closes `releases` once.
+    """
+    return CuTaskBudget(
+      identity=self.identity,
+      program_epoch=self.program_epoch,
+      pairs=0,
+      terminal_records=capacity.terminals_per_context,
+      am_payload_bytes=0,
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class CuCapacity:

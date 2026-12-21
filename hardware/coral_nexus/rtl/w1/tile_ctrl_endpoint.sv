@@ -246,6 +246,31 @@ module tile_ctrl_endpoint
   output logic [CONTEXT_COUNT-1:0] cu_final_valid_o,
   output logic [CONTEXT_COUNT*7*64-1:0] cu_final_key_o,
 `endif
+`ifdef CN_CU_V4_EXEC
+  // V4-15 functional MATRIX_LAST_USE receipt channel (Tile -> Group C-ABI, P1 valid&&ready).
+  input  logic [CONTEXT_COUNT-1:0]       cu_v4_lu_fire_i,
+  input  logic [CONTEXT_COUNT-1:0][63:0] cu_v4_lu_phase_gen_i,
+  input  logic [CONTEXT_COUNT-1:0][1:0]  cu_v4_lu_pairs_i,
+  output logic                           cu_v4_lu_valid_o,
+  input  logic                           cu_v4_lu_ready_i,
+  output word_t                          cu_v4_lu_schema_ver_o,
+  output word_t                          cu_v4_lu_launch_gen_o,
+  output word_t                          cu_v4_lu_root_launch_gen_o,
+  output word_t                          cu_v4_lu_dispatch_ord_o,
+  output word_t                          cu_v4_lu_task_id_o,
+  output word_t                          cu_v4_lu_ctx_handle_o,
+  output word_t                          cu_v4_lu_tile_id_o,
+  output word_t                          cu_v4_lu_ctx_slot_o,
+  output word_t                          cu_v4_lu_ctx_gen_o,
+  output word_t                          cu_v4_lu_prog_epoch_o,
+  output word_t                          cu_v4_lu_frame_gen_o,
+  output word_t                          cu_v4_lu_phase_gen_o,
+  output word_t                          cu_v4_lu_ticket_key_o,
+  output word_t                          cu_v4_lu_release_seq_o,
+  output word_t                          cu_v4_lu_granted_pairs_o,
+  output word_t                          cu_v4_lu_released_pairs_o,
+  output word_t                          cu_v4_lu_released_terms_o,
+`endif
   output owner_t [CONTEXT_COUNT-1:0] ctx_owner_o,
 
   // ---- physical retirement fact (C041): the matched local RETIRE ----
@@ -285,6 +310,10 @@ module tile_ctrl_endpoint
   `include "cn_offsets.svh"
   /* verilator lint_on WIDTHEXPAND */
 
+`ifdef CN_CU_V4_EXEC
+  localparam int unsigned BIND_EPOCH_IDX = CN_OFF_TASK_BIND_PROGRAM_EPOCH - CN_OFF_TASK_BIND_PROGRAM_ID;
+`endif
+
   initial begin
     assert (CONTEXT_COUNT == c029_params_pkg::C1_CONTEXTS ||
             CONTEXT_COUNT == c029_params_pkg::C2_CONTEXTS)
@@ -292,6 +321,10 @@ module tile_ctrl_endpoint
     assert (BIND_ID_W == CN_OFF_TASK_BIND_TXN_ID - CN_OFF_TASK_BIND_PROGRAM_ID &&
             BIND_HASH_W == CN_OFF_TASK_BIND_PROGRAM_EPOCH - CN_OFF_TASK_BIND_PACKAGE_HASH)
       else $fatal(1, "C040A_ASSERT endpoint TASK_BIND geometry left the generated layout");
+`ifdef CN_CU_V4_EXEC
+    assert (BIND_EPOCH_IDX == 6 && BIND_EPOCH_IDX < BIND_ID_W)
+      else $fatal(1, "C040A_ASSERT V4 BIND_EPOCH_IDX mismatch");
+`endif
     assert (TICKET_ENTRIES >= CONTEXT_COUNT && TICKET_ENTRIES <= 64 &&
 `ifdef CN_CU_EXEC_N1
             DESC_SLOTS >= 1 && DESC_SLOTS <= 32)
@@ -342,6 +375,17 @@ module tile_ctrl_endpoint
   logic tk_ts_retired [TICKET_ENTRIES];
   logic tk_reclaimed [TICKET_ENTRIES];
   logic tk_final_faulted [TICKET_ENTRIES];
+`ifdef CN_CU_V4_EXEC
+  logic  tk_final_rpt_fired [TICKET_ENTRIES];
+  logic  tk_lu_pending      [TICKET_ENTRIES];
+  logic  tk_lu_sent         [TICKET_ENTRIES];
+  word_t tk_lu_phase_gen    [TICKET_ENTRIES];
+  word_t tk_lu_release_seq  [TICKET_ENTRIES];
+  logic [1:0] tk_lu_pairs   [TICKET_ENTRIES];
+  logic  lu_head_valid_q;
+  logic [TIX_W-1:0] lu_head_tix_q;
+  word_t lu_seq_ctr_q;
+`endif
 
   launch_desc_t ld_rec [CONTEXT_COUNT][DESC_SLOTS];
   logic [DESC_AW:0] ld_count [CONTEXT_COUNT];
@@ -1723,6 +1767,62 @@ module tile_ctrl_endpoint
   assign lg_inv_rej = inv_rej_i;
   assign ts_cmd_valid = cmd_valid;
 
+`ifdef CN_CU_V4_EXEC
+  function automatic logic tk_lu_alive(input int i);
+    return (i >= 0 && i < TICKET_ENTRIES) &&
+           (tk_state[i] == T_RUNNING) &&
+           !tk_cancel[i] &&
+           !ts_aborted[tk_slot[i]] &&
+           !ep_issue_frozen &&
+           !tk_drain_issued[i];
+  endfunction
+
+  wire lu_head_alive = lu_head_valid_q && tk_lu_alive(int'(lu_head_tix_q));
+  wire lu_head_fire  = lu_head_alive && cu_v4_lu_ready_i;
+  assign cu_v4_lu_valid_o = lu_head_alive;
+
+  always_comb begin : v4_lu_outputs
+    int h;
+    h = int'(lu_head_tix_q);
+    cu_v4_lu_schema_ver_o      = 64'd0;
+    cu_v4_lu_launch_gen_o      = 64'd0;
+    cu_v4_lu_root_launch_gen_o = 64'd0;
+    cu_v4_lu_dispatch_ord_o    = 64'd0;
+    cu_v4_lu_task_id_o         = 64'd0;
+    cu_v4_lu_ctx_handle_o      = 64'd0;
+    cu_v4_lu_tile_id_o         = 64'd0;
+    cu_v4_lu_ctx_slot_o        = 64'd0;
+    cu_v4_lu_ctx_gen_o         = 64'd0;
+    cu_v4_lu_prog_epoch_o      = 64'd0;
+    cu_v4_lu_frame_gen_o       = 64'd0;
+    cu_v4_lu_phase_gen_o       = 64'd0;
+    cu_v4_lu_ticket_key_o      = 64'd0;
+    cu_v4_lu_release_seq_o     = 64'd0;
+    cu_v4_lu_granted_pairs_o   = 64'd0;
+    cu_v4_lu_released_pairs_o  = 64'd0;
+    cu_v4_lu_released_terms_o  = 64'd0;
+    if (lu_head_alive) begin
+      cu_v4_lu_schema_ver_o      = 64'd1;
+      cu_v4_lu_launch_gen_o      = tk_launch[h];
+      cu_v4_lu_root_launch_gen_o = tk_root[h];
+      cu_v4_lu_dispatch_ord_o    = tk_dispatch[h];
+      cu_v4_lu_task_id_o         = tk_task[h];
+      cu_v4_lu_ctx_handle_o      = tk_handle[h];
+      cu_v4_lu_tile_id_o         = TILE_ID;
+      cu_v4_lu_ctx_slot_o        = 64'(tk_slot[h]);
+      cu_v4_lu_ctx_gen_o         = tk_gen[h];
+      cu_v4_lu_prog_epoch_o      = ld_prog[tk_slot[h]][BIND_EPOCH_IDX];
+      cu_v4_lu_frame_gen_o       = tk_arena[h];
+      cu_v4_lu_phase_gen_o       = tk_lu_phase_gen[h];
+      cu_v4_lu_ticket_key_o      = tk_final_txn[h];
+      cu_v4_lu_release_seq_o     = tk_lu_release_seq[h];
+      cu_v4_lu_granted_pairs_o   = 64'(tk_lu_pairs[h]);
+      cu_v4_lu_released_pairs_o  = 64'(tk_lu_pairs[h]);
+      cu_v4_lu_released_terms_o  = {61'd0, tk_lu_pairs[h], 1'b0};
+    end
+  end
+`endif
+
   // ------------------------------------------------------------------
   // sequential core
   // ------------------------------------------------------------------
@@ -1775,7 +1875,20 @@ module tile_ctrl_endpoint
         tk_ts_retired[i] <= 1'b0;
         tk_reclaimed[i] <= 1'b0;
         tk_final_faulted[i] <= 1'b0;
+`ifdef CN_CU_V4_EXEC
+        tk_final_rpt_fired[i] <= 1'b0;
+        tk_lu_pending[i] <= 1'b0;
+        tk_lu_sent[i] <= 1'b0;
+        tk_lu_phase_gen[i] <= 64'd0;
+        tk_lu_release_seq[i] <= 64'd0;
+        tk_lu_pairs[i] <= 2'd0;
+`endif
       end
+`ifdef CN_CU_V4_EXEC
+      lu_head_valid_q <= 1'b0;
+      lu_head_tix_q <= '0;
+      lu_seq_ctr_q <= 64'd0;
+`endif
       for (int c = 0; c < CONTEXT_COUNT; c++) begin
         ld_count[c] <= '0;
         ld_bind_err[c] <= 1'b0;
@@ -1854,6 +1967,14 @@ module tile_ctrl_endpoint
             tk_version_stale[t] <= 1'b0;
             tk_rollback_req[t] <= 1'b0;
             tk_roll_fault_owed[t] <= 1'b0;
+`ifdef CN_CU_V4_EXEC
+            tk_final_rpt_fired[t] <= 1'b0;
+            tk_lu_pending[t] <= 1'b0;
+            tk_lu_sent[t] <= 1'b0;
+            tk_lu_phase_gen[t] <= 64'd0;
+            tk_lu_release_seq[t] <= 64'd0;
+            tk_lu_pairs[t] <= 2'd0;
+`endif
           end
           if (dsp_hold) begin
             tk_hold_txn[t] <= stage_word(CN_OFF_TASK_COMMIT_TXN_ID);
@@ -1876,8 +1997,28 @@ module tile_ctrl_endpoint
             tk_final_faulted[t] <= 1'b0;
             tk_arena[t] <= 64'd0;
             tk_bind_count[t] <= 64'd0;
+`ifdef CN_CU_V4_EXEC
+            tk_final_rpt_fired[t] <= 1'b0;
+            tk_lu_pending[t] <= 1'b0;
+            tk_lu_sent[t] <= 1'b0;
+            tk_lu_phase_gen[t] <= 64'd0;
+            tk_lu_release_seq[t] <= 64'd0;
+            tk_lu_pairs[t] <= 2'd0;
+`endif
           end
-          if (dsp_state_wr) tk_state[t] <= dsp_state;
+          if (dsp_state_wr) begin
+            tk_state[t] <= dsp_state;
+`ifdef CN_CU_V4_EXEC
+            if (dsp_state == T_FREE) begin
+              tk_final_rpt_fired[t] <= 1'b0;
+              tk_lu_pending[t] <= 1'b0;
+              tk_lu_sent[t] <= 1'b0;
+              tk_lu_phase_gen[t] <= 64'd0;
+              tk_lu_release_seq[t] <= 64'd0;
+              tk_lu_pairs[t] <= 2'd0;
+            end
+`endif
+          end
           if (dsp_req_wr) tk_req[t] <= dsp_req;
           if (dsp_version_stale) tk_version_stale[t] <= 1'b1;
           if (dsp_rollback) tk_rollback_req[t] <= 1'b1;
@@ -1942,6 +2083,14 @@ module tile_ctrl_endpoint
             end else if (tk_rollback_req[t]) begin
               // The hold never existed: the release is the answer itself.
               tk_state[t] <= T_FREE;
+`ifdef CN_CU_V4_EXEC
+              tk_final_rpt_fired[t] <= 1'b0;
+              tk_lu_pending[t] <= 1'b0;
+              tk_lu_sent[t] <= 1'b0;
+              tk_lu_phase_gen[t] <= 64'd0;
+              tk_lu_release_seq[t] <= 64'd0;
+              tk_lu_pairs[t] <= 2'd0;
+`endif
               hold_ctrl_valid <= 1'b1;
               hold_ctrl <= mk_ack(tk_plan_txn[t], CN_MSG_TICKET_ROLLBACK, OUT_COMPENSATED, 64'd0);
             end else begin
@@ -1970,6 +2119,9 @@ module tile_ctrl_endpoint
               hold_evt_valid <= 1'b1;
               hold_evt <= mk_report(64'(tk_slot[t]), tk_gen[t], pool_version + 64'd1,
                                     lg_rsp_arena_gen, RPT_FINAL);
+`ifdef CN_CU_V4_EXEC
+              hold_evt.tix <= TIX_W'(t);
+`endif
             end else if (lg_dbg_ctx_state[tk_slot[t]*4 +: 2] == LC_BOUND) begin
               // The ledger took the irrevocable step and its Frame refused: the
               // Arena exists, the installation did not. Never success, never a
@@ -1986,6 +2138,9 @@ module tile_ctrl_endpoint
               hold_evt_valid <= 1'b1;
               hold_evt <= mk_report(64'(tk_slot[t]), tk_gen[t], pool_version + 64'd1,
                                     lg_dbg_arena_gen, RPT_FINAL);
+`ifdef CN_CU_V4_EXEC
+              hold_evt.tix <= TIX_W'(t);
+`endif
             end else begin
               // Refused before the irrevocable step: still pre-FINAL.
               tk_state[t] <= T_BOUND;
@@ -1998,6 +2153,14 @@ module tile_ctrl_endpoint
             if (lg_rsp_code == L_COMPENSATED) begin
               pool_version <= pool_version + 64'd1;
               tk_state[t] <= T_FREE;
+`ifdef CN_CU_V4_EXEC
+              tk_final_rpt_fired[t] <= 1'b0;
+              tk_lu_pending[t] <= 1'b0;
+              tk_lu_sent[t] <= 1'b0;
+              tk_lu_phase_gen[t] <= 64'd0;
+              tk_lu_release_seq[t] <= 64'd0;
+              tk_lu_pairs[t] <= 2'd0;
+`endif
               hold_ctrl_valid <= 1'b1;
               hold_ctrl <= mk_ack(tk_hold_txn[t], CN_MSG_TICKET_ROLLBACK, OUT_COMPENSATED, 64'd0);
               hold_evt_valid <= 1'b1;
@@ -2020,8 +2183,17 @@ module tile_ctrl_endpoint
           end
           default: begin
             // COMPLETION_ACK: the Context slot is free again only now.
-            if (lg_rsp_code == L_OK) tk_state[t] <= T_FREE;
-            else tk_req[t] <= L_COMPLETION_ACK;
+            if (lg_rsp_code == L_OK) begin
+              tk_state[t] <= T_FREE;
+`ifdef CN_CU_V4_EXEC
+              tk_final_rpt_fired[t] <= 1'b0;
+              tk_lu_pending[t] <= 1'b0;
+              tk_lu_sent[t] <= 1'b0;
+              tk_lu_phase_gen[t] <= 64'd0;
+              tk_lu_release_seq[t] <= 64'd0;
+              tk_lu_pairs[t] <= 2'd0;
+`endif
+            end else tk_req[t] <= L_COMPLETION_ACK;
           end
         endcase
       end
@@ -2088,7 +2260,79 @@ module tile_ctrl_endpoint
         report_kind_q <= evt_out_data.rpt;
         report_version_q <= fw(evt_out_data.frame, CN_HEADER_WORDS + CN_OFF_RESOURCE_UPDATE_VERSION);
         report_arena_q <= fw(evt_out_data.frame, CN_HEADER_WORDS + CN_OFF_RESOURCE_UPDATE_ARENA_ALLOC_GEN);
+`ifdef CN_CU_V4_EXEC
+        if (evt_out_data.rpt == RPT_FINAL) begin
+          automatic int ft;
+          automatic word_t rpt_gen;
+          automatic word_t rpt_arena;
+          ft = int'(evt_out_data.tix);
+          rpt_gen = fw(evt_out_data.frame, CN_HEADER_WORDS + CN_OFF_RESOURCE_UPDATE_CTX_GENERATION);
+          rpt_arena = fw(evt_out_data.frame, CN_HEADER_WORDS + CN_OFF_RESOURCE_UPDATE_ARENA_ALLOC_GEN);
+          if (ft < TICKET_ENTRIES &&
+              (tk_state[ft] == T_AUTHORIZED || tk_state[ft] == T_RUNNING) &&
+              tk_gen[ft] == rpt_gen && tk_arena[ft] == rpt_arena) begin
+            tk_final_rpt_fired[ft] <= 1'b1;
+          end
+        end
+`endif
       end
+`ifdef CN_CU_V4_EXEC
+      // ---- V4-15 MATRIX_LAST_USE receipt capture, locked head, and per-ticket cleanup ----
+      begin
+        automatic word_t next_lu_seq;
+        automatic logic picked_head;
+        next_lu_seq = lu_seq_ctr_q;
+        picked_head = 1'b0;
+        for (int i = 0; i < TICKET_ENTRIES; i++) begin
+          if (tk_state[i] == T_FREE) begin
+            tk_final_rpt_fired[i] <= 1'b0;
+            tk_lu_pending[i] <= 1'b0;
+            tk_lu_sent[i] <= 1'b0;
+            tk_lu_phase_gen[i] <= 64'd0;
+            tk_lu_release_seq[i] <= 64'd0;
+            tk_lu_pairs[i] <= 2'd0;
+          end else if (!tk_lu_alive(i)) begin
+            tk_lu_pending[i] <= 1'b0;
+          end
+        end
+        for (int c = 0; c < CONTEXT_COUNT; c++) begin
+          if (cu_v4_lu_fire_i[c] && (cu_v4_lu_pairs_i[c] != 2'd0)) begin
+            automatic logic matched_c;
+            matched_c = 1'b0;
+            for (int i = 0; i < TICKET_ENTRIES; i++) begin
+              if (!matched_c && tk_lu_alive(i) && (int'(tk_slot[i]) == c) &&
+                  !tk_lu_pending[i] && !tk_lu_sent[i]) begin
+                matched_c = 1'b1;
+                next_lu_seq = next_lu_seq + 64'd1;
+                tk_lu_pending[i] <= 1'b1;
+                tk_lu_phase_gen[i] <= cu_v4_lu_phase_gen_i[c];
+                tk_lu_release_seq[i] <= next_lu_seq;
+                tk_lu_pairs[i] <= cu_v4_lu_pairs_i[c];
+              end
+            end
+          end
+        end
+        lu_seq_ctr_q <= next_lu_seq;
+        if (lu_head_valid_q) begin
+          if (lu_head_fire) begin
+            tk_lu_pending[int'(lu_head_tix_q)] <= 1'b0;
+            tk_lu_sent[int'(lu_head_tix_q)] <= 1'b1;
+            lu_head_valid_q <= 1'b0;
+          end else if (!tk_lu_alive(int'(lu_head_tix_q))) begin
+            tk_lu_pending[int'(lu_head_tix_q)] <= 1'b0;
+            lu_head_valid_q <= 1'b0;
+          end
+        end else begin
+          for (int i = 0; i < TICKET_ENTRIES; i++) begin
+            if (!picked_head && tk_lu_pending[i] && tk_lu_alive(i) && tk_final_rpt_fired[i]) begin
+              picked_head = 1'b1;
+              lu_head_valid_q <= 1'b1;
+              lu_head_tix_q <= TIX_W'(i);
+            end
+          end
+        end
+      end
+`endif
       if (ph_pick)
         ph_ptr <= (ph_sel == CTX_AW'(CONTEXT_COUNT - 1)) ? '0 : ph_sel + CTX_AW'(1);
 

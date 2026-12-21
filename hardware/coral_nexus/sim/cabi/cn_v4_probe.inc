@@ -581,7 +581,8 @@ void v4_tick_w1_budget(CuV4ProbeState& st, Root* root, uint64_t edge) {
   uint32_t res_terms = 0u;
   for (uint32_t c = 0; c < 2u; ++c) {
     if ((V4_TAP(ctx_live) >> c) & 1U) {
-      const uint32_t tp = V4_TAP(task_pairs)[c];
+      const uint32_t locked = (V4_TAP(last_use_locked) >> c) & 1U;
+      const uint32_t tp = locked ? 0u : V4_TAP(task_pairs)[c];
       res_pairs += tp;
       res_terms += 4u + 2u * tp;
     }
@@ -686,6 +687,15 @@ void v4_tick_w1_budget(CuV4ProbeState& st, Root* root, uint64_t edge) {
               "tile_phase_release", V4_TAP(ctx_epoch)[c], 0ull,
               V4_TAP(phase_grant_mask)[c], (V4_TAP(last_use_locked) >> c) & 1U);
     }
+  }
+  if (V4_TAP(lu_fire)) {
+    const uint32_t lslot = static_cast<uint32_t>(V4_TAP(lu_ctx_slot));
+    emit_w1(-1,
+            [&](std::ostream& o) {
+              v4_owner_for_ctx(o, root, lslot, V4_TAP(lu_ctx_gen), true);
+            },
+            "tile_matrix_last_use_commit", V4_TAP(lu_prog_epoch),
+            V4_TAP(lu_ticket_key), 0u, 1u);
   }
   if (V4_TAP(retired_fire)) {
     const uint32_t rslot = static_cast<uint32_t>(V4_TAP(retired_slot));

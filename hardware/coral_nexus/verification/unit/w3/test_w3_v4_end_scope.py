@@ -42,6 +42,7 @@ V4_14_COMMON_RTL = (
   "vme/vme_phase_group.sv",
   "vme/vme_settle_tracker.sv",
   "top/cu_v4_end_gate.sv",
+  "top/cu_v4_last_use_gate.sv",
   "top/cu_tile_issue.sv",
 )
 

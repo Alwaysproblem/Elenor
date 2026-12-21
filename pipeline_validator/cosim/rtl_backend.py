@@ -53,6 +53,7 @@ from .tile_port import (
   BackendKind,
   BoundaryMessage,
   ChannelCreditLedger,
+  CuLastUseReceipt,
 )
 
 if TYPE_CHECKING:
@@ -436,6 +437,7 @@ class RtlTileBackend:
     self.t2g_seq_gaps: list[tuple[str, int, int]] = []
     self.t2g_seq_gap_seen = 0
     self._inbound: deque[BoundaryMessage] = deque()
+    self._last_use_receipts: deque[CuLastUseReceipt] = deque()
     self._retirements: deque[cn_abi.NativeRetirement] = deque()
     self._last_step_cycle: int | None = None
     self._last_posedge = int(self.abi.status().posedge_count)
@@ -569,6 +571,12 @@ class RtlTileBackend:
       return None
     return self._retirements.popleft()
 
+  def pop_matrix_last_use(self) -> CuLastUseReceipt | None:
+    """Pop the next P1-committed V4 MATRIX_LAST_USE receipt, or None."""
+    if not self._last_use_receipts:
+      return None
+    return self._last_use_receipts.popleft()
+
   def read_vme_result(self) -> cn_abi.VmeTaskResult | None:
     """Pop the next DUT-latched task snapshot (twin ledgers), or None when none is pending.
 
@@ -686,6 +694,9 @@ class RtlTileBackend:
     if crc != cn_abi.CN_OK:
       raise cn_abi.CnAbiError("COLLECT_ERROR", f"rc={crc}")
     self._process_records(records)
+    if self._exec_bound:
+      while (lu := self.abi.pop_v4_last_use()) is not None:
+        self._last_use_receipts.append(lu)
     self._notify_observer(cycle, presented, program_gated, tuple(withheld))
 
     if trc == cn_abi.CN_ERR_FATAL_DUT:

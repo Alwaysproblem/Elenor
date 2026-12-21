@@ -58,7 +58,7 @@ from ..runtime.event_table import EventProtocolError
 from ..runtime.program_table import ProgramIdentity, ResidencyError, ResidencyState
 from . import wire
 from .native_services import ServicePacket
-from .tile_port import BoundaryMessage, TaskKey, wire_message_seq
+from .tile_port import BoundaryMessage, CuLastUseReceipt, TaskKey, wire_message_seq
 
 if TYPE_CHECKING:  # tile_group imports this module at module scope; stay import-cycle free
   from ..tile import TileAdmission
@@ -152,6 +152,8 @@ class AdmissionTicket:
   program_ref_owned: bool = False
   program_wire_ready_required: bool = False
   cu_budget: CuTaskBudget | None = None  # held through keyed rollback or retirement
+  last_use_locked: bool = False
+  last_use_receipt: CuLastUseReceipt | None = None
 
   @property
   def can_retire(self) -> bool:
@@ -208,6 +210,10 @@ class AdmissionCoordinator:
       "tickets_compensated": 0,
       "tickets_cancelled": 0,
       "tickets_completed": 0,
+      "last_use_applied": 0,
+      "last_use_duplicates": 0,
+      "last_use_rejected": 0,
+      "last_use_stale": 0,
       "acks_stale": 0,
       "resource_updates_matched": 0,
       "resource_updates_stale": 0,
@@ -820,9 +826,7 @@ class AdmissionCoordinator:
 
   # ---- parent acquisition / release (exact, reversible) ------------------
 
-  def _requested_cu_budget(
-    self, ticket: AdmissionTicket, programs: _ExecPrograms
-  ) -> CuTaskBudget | None:
+  def _requested_cu_budget(self, ticket: AdmissionTicket, programs: _ExecPrograms) -> CuTaskBudget | None:
     """Resolve the current launch and Tile epoch without reserving credit."""
     route = ticket.route
     launch = self._launches.get((route.request.binding_id, route.binding.role_id))
@@ -1241,6 +1245,101 @@ class AdmissionCoordinator:
       "releases": programs.releases,
       "holders": holders,
       "waiters": waiters,
+    }
+
+  def handle_matrix_last_use(self, tile_id: int, receipt: CuLastUseReceipt, cycle: int) -> str:
+    """Apply one Tile-originated MATRIX_LAST_USE receipt with exact R2-B2 conservation guards.
+
+    Returns one of ``"applied"``, ``"duplicate"``, ``"stale"``, or ``"rejected"``.
+    Never raises or mutates credits on duplicate, stale, cancelled, or forged receipts.
+    """
+    if not isinstance(receipt, CuLastUseReceipt):
+      raise TypeError(f"expected CuLastUseReceipt, got {type(receipt).__name__}")
+    if receipt.schema_version != 1 or receipt.tile_id != tile_id:
+      self.stats["last_use_rejected"] += 1
+      return "rejected"
+    if receipt.release_seq < 1 or receipt.phase_generation < 1:
+      self.stats["last_use_rejected"] += 1
+      return "rejected"
+    ticket = self.tickets.get((tile_id, receipt.task_key))
+    if ticket is None:
+      self.stats["last_use_stale"] += 1
+      return "stale"
+    programs = self._exec_programs.get(tile_id)
+    if (
+      programs is None
+      or ticket.state is not AdmissionState.ACCEPTED
+      or not ticket.accepted
+      or ticket.cancel_requested
+      or ticket.txn_id != receipt.ticket_key
+      or ticket.ctx_slot != receipt.ctx_slot
+      or ticket.ctx_generation != receipt.ctx_generation
+      or ticket.cu_budget is None
+      or ticket.cu_budget.program_epoch != receipt.program_epoch
+      or ticket.arena_alloc_gen is None
+      or ticket.arena_alloc_gen != receipt.frame_generation
+    ):
+      self.stats["last_use_rejected"] += 1
+      return "rejected"
+
+    if ticket.last_use_locked:
+      prev = ticket.last_use_receipt
+      if (
+        prev is not None
+        and prev.release_seq == receipt.release_seq
+        and prev.phase_generation == receipt.phase_generation
+        and prev.granted_pairs == receipt.granted_pairs
+        and prev.released_pairs == receipt.released_pairs
+        and prev.released_terminal_credits == receipt.released_terminal_credits
+        and prev.program_epoch == receipt.program_epoch
+        and prev.frame_generation == receipt.frame_generation
+      ):
+        self.stats["last_use_duplicates"] += 1
+        return "duplicate"
+      self.stats["last_use_rejected"] += 1
+      return "rejected"
+
+    cap = programs.capacity
+    if (
+      not 1 <= receipt.granted_pairs <= cap.task_limit
+      or receipt.released_pairs != receipt.granted_pairs
+      or receipt.released_terminal_credits != cap.banks_per_pair * receipt.released_pairs
+      or receipt.granted_pairs != ticket.cu_budget.pairs
+      or ticket.cu_budget.terminal_records != cap.terminals_per_context + receipt.released_terminal_credits
+    ):
+      self.stats["last_use_rejected"] += 1
+      return "rejected"
+
+    ticket.cu_budget = ticket.cu_budget.after_last_use(cap)
+    ticket.last_use_locked = True
+    ticket.last_use_receipt = receipt
+    self.stats["last_use_applied"] += 1
+    self._trace(ticket, "admission_matrix_last_use", cycle)
+    return "applied"
+
+  def cu_last_use_snapshot(self, tile: int) -> dict[str, Any] | None:
+    """Detached V4-15 MATRIX_LAST_USE snapshot without altering legacy `cu_budget_snapshot`."""
+    programs = self._exec_programs.get(tile)
+    if programs is None:
+      return None
+    locked: list[dict[str, Any]] = []
+    for ticket in self._slot_owner.get(tile, {}).values():
+      if ticket.last_use_locked and ticket.last_use_receipt is not None:
+        locked.append(
+          {
+            "txn_id": ticket.txn_id,
+            "ctx_slot": ticket.ctx_slot,
+            "ctx_generation": ticket.ctx_generation,
+            "receipt": ticket.last_use_receipt.to_dict(),
+          }
+        )
+    return {
+      "tile_id": tile,
+      "applied": self.stats["last_use_applied"],
+      "duplicates": self.stats["last_use_duplicates"],
+      "rejected": self.stats["last_use_rejected"],
+      "stale": self.stats["last_use_stale"],
+      "locked_holders": locked,
     }
 
   def register_launch(

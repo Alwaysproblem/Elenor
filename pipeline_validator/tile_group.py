@@ -1331,8 +1331,15 @@ class TileGroup:
     self._sync_l2_pool_mirror(cycle)
 
   def _trace_task_lease(
-    self, event: str, route: _GridRoute, task: TaskIdentity, tile_id: int, cycle: int, ctx_id: int,
-    *, ticket: AdmissionTicket | None = None,
+    self,
+    event: str,
+    route: _GridRoute,
+    task: TaskIdentity,
+    tile_id: int,
+    cycle: int,
+    ctx_id: int,
+    *,
+    ticket: AdmissionTicket | None = None,
   ) -> None:
     if self.tracer is None:
       return
@@ -1719,6 +1726,16 @@ class TileGroup:
           raise MemoryInvariantError(f"no lifecycle handler for {msg.message_type} from tile {tile_id}")
     if self.reset_domain.is_active:
       self.admission.cancel_all(cycle)
+    # R3-C5: Poll functional MATRIX_LAST_USE receipts strictly AFTER draining all
+    # inbound CTRL/EVENT frames (RESOURCE_UPDATE / FAULT_REPORT) and reset-domain
+    # cancellation, and BEFORE admission.advance(cycle) so WAIT_CAPACITY peers wake
+    # on the same Group cycle.
+    for tile_id, port in self.boundary_ports.items():
+      pop_lu = getattr(port, "pop_matrix_last_use", None)
+      if pop_lu is None:
+        continue
+      while (lu_receipt := pop_lu()) is not None:
+        self.admission.handle_matrix_last_use(tile_id, lu_receipt, cycle)
     self.admission.advance(cycle)
     self.retirement.advance(cycle)
     try:
@@ -1734,8 +1751,15 @@ class TileGroup:
           port.send(request)
 
   def _finish_route_task(
-    self, route: _GridRoute, task: TaskIdentity, tile_id: int, ctx_id: int, cycle: int, status: EventStatus,
-    *, ticket: AdmissionTicket | None = None,
+    self,
+    route: _GridRoute,
+    task: TaskIdentity,
+    tile_id: int,
+    ctx_id: int,
+    cycle: int,
+    status: EventStatus,
+    *,
+    ticket: AdmissionTicket | None = None,
   ) -> None:
     """Release this participant's remaining parent resources, never the root's Arena."""
     key = (route.request.binding_id, task.grid.launch_generation, tile_id)

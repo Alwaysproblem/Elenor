@@ -86,6 +86,9 @@ commands:
           - pipeline_validator/tests/test_cu_v4_n1_dual_bank_rtl.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_end_scope.py
           - pipeline_validator/tests/test_cu_v4_end_scope_rtl.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_v4_last_use.py
+          - pipeline_validator/tests/test_cu_v4_last_use_w1.py
+          - pipeline_validator/tests/test_cu_v4_last_use_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -124,6 +127,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_package_build.py
           - pipeline_validator/tests/test_cu_v4_exec_abi.py
           - pipeline_validator/tests/test_cu_v4_scenario_and_regrade.py
+          - pipeline_validator/tests/test_cu_v4_last_use_w1.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py
@@ -179,6 +183,7 @@ commands:
           - pipeline_validator/tests/test_w1_memory_service.py
           - pipeline_validator/tests/test_c040e_native_services.py
           - pipeline_validator/tests/test_w1_admission.py
+          - pipeline_validator/tests/test_cu_v4_last_use_w1.py
           - pipeline_validator/tests/test_w1_launch_binding.py
           - pipeline_validator/tests/test_w1_resource_reports.py
           - hardware/coral_nexus/verification/unit/w1/test_w1_c040a.py
@@ -226,6 +231,7 @@ commands:
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_operand_store.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_n1_parent.py
           - hardware/coral_nexus/verification/unit/w3/test_w3_v4_end_scope.py
+          - hardware/coral_nexus/verification/unit/w3/test_w3_v4_last_use.py
           - pipeline_validator/tests/test_cu_exec_multi_abi.py
           - pipeline_validator/tests/test_cu_admission.py
           - hardware/coral_nexus/verification/unit/w3/test_native_asm_ranges.py

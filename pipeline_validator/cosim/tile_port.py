@@ -30,6 +30,7 @@ BackendKind = Literal["python", "rtl", "stub"]
 VALID_BACKEND_KINDS: frozenset[str] = frozenset({"python", "rtl", "stub"})
 CS1_ELIGIBLE_BACKEND_KINDS: frozenset[str] = frozenset({"python", "rtl"})
 
+
 def wire_message_seq(frame: bytes) -> int:
   """Read word 2 of a packed C017 header returned by TilePort.send."""
   return struct.unpack_from("<Q", frame, 16)[0]
@@ -99,9 +100,71 @@ class ContextKey:
     return {"tile_id": self.tile_id, "ctx_slot": self.ctx_slot, "ctx_generation": self.ctx_generation}
 
 
+@dataclass(frozen=True)
+class CuLastUseReceipt:
+  """Pure-value MATRIX_LAST_USE receipt crossing Tile -> Group (V4-15 / CU-03, CU-08)."""
+
+  schema_version: int
+  task_key: TaskKey
+  tile_id: int
+  ctx_slot: int
+  ctx_generation: int
+  program_epoch: int
+  frame_generation: int
+  phase_generation: int
+  ticket_key: int
+  release_seq: int
+  granted_pairs: int
+  released_pairs: int
+  released_terminal_credits: int
+  edge_ordinal: int = 0
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.task_key, TaskKey):
+      raise TypeError(f"CuLastUseReceipt.task_key must be TaskKey, got {type(self.task_key).__name__}")
+    for name in (
+      "schema_version",
+      "tile_id",
+      "ctx_slot",
+      "ctx_generation",
+      "program_epoch",
+      "frame_generation",
+      "phase_generation",
+      "ticket_key",
+      "release_seq",
+      "granted_pairs",
+      "released_pairs",
+      "released_terminal_credits",
+      "edge_ordinal",
+    ):
+      val = getattr(self, name)
+      if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise TypeError(f"CuLastUseReceipt.{name} must be a non-negative int, got {val!r}")
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "schema_version": self.schema_version,
+      "task_key": self.task_key.to_wire_fields(),
+      "tile_id": self.tile_id,
+      "ctx_slot": self.ctx_slot,
+      "ctx_generation": self.ctx_generation,
+      "program_epoch": self.program_epoch,
+      "frame_generation": self.frame_generation,
+      "phase_generation": self.phase_generation,
+      "ticket_key": self.ticket_key,
+      "release_seq": self.release_seq,
+      "granted_pairs": self.granted_pairs,
+      "released_pairs": self.released_pairs,
+      "released_terminal_credits": self.released_terminal_credits,
+      "edge_ordinal": self.edge_ordinal,
+    }
+
+
 def validate_boundary_value(value: Any, *, path: str = "msg") -> None:
   """Reject any non-value Python runtime object crossing `TilePort`."""
-  if value is None or isinstance(value, (bool, int, str, bytes, memoryview, TaskKey, ContextKey)):
+  if value is None or isinstance(
+    value, (bool, int, str, bytes, memoryview, TaskKey, ContextKey, CuLastUseReceipt)
+  ):
     return
   if isinstance(value, tuple):
     for idx, item in enumerate(value):
@@ -152,7 +215,6 @@ class BoundaryMessage:
   op_seq_hint: int | None = None  # diagnostic only; NEVER used as launch or transport identity
   payload: bytes = b""
   install_handle: int | None = None
-
 
   def __post_init__(self) -> None:
     if self.message_type not in wire.MSG_INDEX:

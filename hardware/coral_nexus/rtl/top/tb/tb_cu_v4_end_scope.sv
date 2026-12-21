@@ -270,6 +270,9 @@ module tb_cu_v4_end_scope;
     .s_vis_gen_i(s_vis_gen_i), .v_vis_gen_i(v_vis_gen_i),
     .s_vis_addr_i(s_vis_addr_i), .v_vis_addr_i(v_vis_addr_i), .v_vis_mask_i(v_vis_mask_i),
     .s_vis_bc_i(s_vis_bc_i), .end_query_txn_o(end_query_txn),
+    .last_use_enable_i('0), .last_use_phase_i('0), .last_use_wait_mask_i('0),
+    .lsu_outstanding_i('0), .v4_last_use_fire_o(), .v4_last_use_locked_o(),
+    .v4_last_use_phase_gen_o(), .v4_last_use_pairs_o(),
     .phase_ordinal_i(phase_ordinal_i),
 `ifdef CN_CU_MULTI
     .direct_drained_i('0),

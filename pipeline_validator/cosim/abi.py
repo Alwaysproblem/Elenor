@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .tile_port import TaskKey
+from .tile_port import CuLastUseReceipt, TaskKey
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_STUB = REPO / "out/coral_nexus/cache/cn_abi_stub/libcn_cosim_stub.so"
@@ -195,6 +195,35 @@ class CnStatus(ctypes.Structure):
 
 class CnVmeRange(ctypes.Structure):
   _fields_ = [("begin", ctypes.c_uint64), ("end", ctypes.c_uint64)]
+
+
+CN_V4_ABI_VERSION = 4
+
+
+class CnV4LastUseReceiptV1(ctypes.Structure):
+  _fields_ = [
+    ("schema_version", ctypes.c_uint64),
+    ("launch_generation", ctypes.c_uint64),
+    ("root_launch_generation", ctypes.c_uint64),
+    ("dispatch_ordinal", ctypes.c_uint64),
+    ("task_id", ctypes.c_uint64),
+    ("context_handle", ctypes.c_uint64),
+    ("tile_id", ctypes.c_uint64),
+    ("ctx_slot", ctypes.c_uint64),
+    ("ctx_generation", ctypes.c_uint64),
+    ("program_epoch", ctypes.c_uint64),
+    ("frame_generation", ctypes.c_uint64),
+    ("phase_generation", ctypes.c_uint64),
+    ("ticket_key", ctypes.c_uint64),
+    ("release_seq", ctypes.c_uint64),
+    ("granted_pairs", ctypes.c_uint64),
+    ("released_pairs", ctypes.c_uint64),
+    ("released_terminal_credits", ctypes.c_uint64),
+    ("edge_ordinal", ctypes.c_uint64),
+  ]
+
+
+assert ctypes.sizeof(CnV4LastUseReceiptV1) == 144
 
 
 class CnVmeSetup(ctypes.Structure):
@@ -488,10 +517,7 @@ class VmeTaskResult:
     )
 
 
-def expected_abi_hash(
-  protocol_path: Path = PROTOCOL_YAML,
-  layout_path: Path = LAYOUT_JSON,
-) -> str:
+def expected_abi_hash(protocol_path: Path = PROTOCOL_YAML, layout_path: Path = LAYOUT_JSON) -> str:
   """Compute the 128-hex ABI identity `sha256(cn_protocol_v1.yaml) ++ sha256(cn_layout.json)`."""
   return (
     hashlib.sha256(protocol_path.read_bytes()).hexdigest()
@@ -603,15 +629,12 @@ class CnAbi:
     self._collect_capacity = collect_capacity
     self._collect_buf = (ctypes.c_uint8 * collect_capacity)()
     self._collect_struct = CnCollect(
-      buf=ctypes.cast(self._collect_buf, ctypes.POINTER(ctypes.c_uint8)),
-      buf_len=collect_capacity,
+      buf=ctypes.cast(self._collect_buf, ctypes.POINTER(ctypes.c_uint8)), buf_len=collect_capacity
     )
     self._slot_specs: list[dict[str, Any]] = expected_slot_geometries()
     n_slots = len(self._slot_specs)
     self._drive_slots = (CnSlot * n_slots)()
-    self._drive_Staging = [
-      (ctypes.c_uint8 * int(spec["len"]))() for spec in self._slot_specs
-    ]
+    self._drive_Staging = [(ctypes.c_uint8 * int(spec["len"]))() for spec in self._slot_specs]
     self._iov = CnIoVec(slots=self._drive_slots, slot_count=0)
 
     lib.bp_abi_info.restype = ctypes.c_uint32
@@ -634,16 +657,22 @@ class CnAbi:
     self._vme_abi_info = getattr(lib, "bp_vme_abi_info", None)
     self._vme_attach = getattr(lib, "bp_vme_attach", None)
     self._vme_status = getattr(lib, "bp_vme_status", None)
+    self._v4_lu_pop = getattr(lib, "bp_cu_v4_last_use_pop_v1", None)
+    if self._v4_lu_pop is not None:
+      self._v4_lu_pop.restype = ctypes.c_int
+      self._v4_lu_pop.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(CnV4LastUseReceiptV1),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+      ]
     if self._vme_abi_info is not None:
       self._vme_abi_info.restype = ctypes.c_uint32
       self._vme_abi_info.argtypes = [ctypes.c_uint8 * 129]
     if self._vme_attach is not None:
       self._vme_attach.restype = ctypes.c_int
-      self._vme_attach.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(CnVmeSetup),
-        ctypes.c_uint32,
-      ]
+      self._vme_attach.argtypes = [ctypes.c_void_p, ctypes.POINTER(CnVmeSetup), ctypes.c_uint32]
     if self._vme_status is not None:
       self._vme_status.restype = ctypes.c_int
       self._vme_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(CnVmeStatus)]
@@ -767,10 +796,7 @@ class CnAbi:
     if self._sim is None:
       raise CnAbiError("NOT_BEGUN")
     if buf_len <= self._collect_capacity:
-      col = CnCollect(
-        buf=ctypes.cast(self._collect_buf, ctypes.POINTER(ctypes.c_uint8)),
-        buf_len=buf_len,
-      )
+      col = CnCollect(buf=ctypes.cast(self._collect_buf, ctypes.POINTER(ctypes.c_uint8)), buf_len=buf_len)
       rc = int(self._lib.bp_collect(self._sim, ctypes.byref(col)))
       if rc != CN_OK:
         return rc, b""
@@ -857,18 +883,12 @@ class CnAbi:
       c.policy_word_count = len(setup.policy_words)
       c.asm_range_count = len(setup.asm_ranges)
       c.asm_ranges = ctypes.cast(ranges, ctypes.POINTER(CnVmeRange))
-    ptr = (
-      ctypes.cast(array, ctypes.POINTER(CnVmeSetup))
-      if setups
-      else ctypes.POINTER(CnVmeSetup)()
-    )
+    ptr = ctypes.cast(array, ctypes.POINTER(CnVmeSetup)) if setups else ctypes.POINTER(CnVmeSetup)()
     rc = int(self._vme_attach(self._sim, ptr, len(setups)))
     if rc == CN_OK:
       return
     if rc == CN_ERR_ABI:
-      raise CnAbiError(
-        "VME_SETUP_MISMATCH", "carrier identity/placement does not match a counted v2 setup"
-      )
+      raise CnAbiError("VME_SETUP_MISMATCH", "carrier identity/placement does not match a counted v2 setup")
     if rc == CN_ERR_STATE:
       raise CnAbiError("VME_ATTACH_AFTER_TICK", "bp_vme_attach must precede the first bp_tick")
     if rc == CN_ERR_ARGS:
@@ -885,6 +905,50 @@ class CnAbi:
     if rc != CN_OK:
       raise CnAbiError("VME_STATUS_FAILED", str(rc))
     return st
+
+  def pop_v4_last_use(self) -> CuLastUseReceipt | None:
+    """Pop one P1-committed V4 MATRIX_LAST_USE receipt, or None when empty / non-V4."""
+    if self._sim is None or self._v4_lu_pop is None:
+      return None
+    raw = CnV4LastUseReceiptV1()
+    valid = ctypes.c_uint32(0)
+    rc = int(
+      self._v4_lu_pop(
+        self._sim,
+        CN_V4_ABI_VERSION,
+        ctypes.byref(raw),
+        ctypes.sizeof(CnV4LastUseReceiptV1),
+        ctypes.byref(valid),
+      )
+    )
+    if rc == CN_ERR_STATE:
+      return None
+    if rc != CN_OK:
+      raise CnAbiError("V4_LAST_USE_POP_FAILED", f"rc={rc}")
+    if valid.value == 0:
+      return None
+    return CuLastUseReceipt(
+      schema_version=int(raw.schema_version),
+      task_key=TaskKey(
+        launch_generation=int(raw.launch_generation),
+        root_launch_generation=int(raw.root_launch_generation),
+        dispatch_ordinal=int(raw.dispatch_ordinal),
+        task_id=int(raw.task_id),
+        context_handle=int(raw.context_handle),
+      ),
+      tile_id=int(raw.tile_id),
+      ctx_slot=int(raw.ctx_slot),
+      ctx_generation=int(raw.ctx_generation),
+      program_epoch=int(raw.program_epoch),
+      frame_generation=int(raw.frame_generation),
+      phase_generation=int(raw.phase_generation),
+      ticket_key=int(raw.ticket_key),
+      release_seq=int(raw.release_seq),
+      granted_pairs=int(raw.granted_pairs),
+      released_pairs=int(raw.released_pairs),
+      released_terminal_credits=int(raw.released_terminal_credits),
+      edge_ordinal=int(raw.edge_ordinal),
+    )
 
   def destroy(self) -> None:
     if self._sim is not None:

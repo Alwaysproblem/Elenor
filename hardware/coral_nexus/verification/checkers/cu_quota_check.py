@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from hardware.coral_nexus.verification.checkers.cu_closure import _ENGINE, check_success
 from hardware.coral_nexus.verification.checkers.cu_edges_check import (
@@ -437,3 +438,90 @@ def check_quota(rows: list[dict], window: dict, services: dict, program: CuProgr
     raise
   except (AttributeError, IndexError, KeyError, PackageError, StopIteration, TypeError, ValueError) as exc:
     raise CaptureError("INCOMPLETE", f"malformed quota evidence: {exc}") from exc
+
+
+def check_v4_last_use_quota(
+  w1_rows: list[dict[str, Any]], *, instances: int, require_early_overlap: bool = True
+) -> dict[str, Any]:
+  """Verify V4-15 MATRIX_LAST_USE W1/W6 conservation and early peer admission overlap.
+
+  Reads passive `probe/w1_budget.jsonl` rows (`cn_cu_v4_w1_budget/v1`), verifying:
+    - Pair and terminal conservation on every row (`reserved + free == capacity`).
+    - Tile-side `tile_matrix_last_use_commit` and Group-side `group_last_use_receipt` /
+      `group_last_use_ack` causality (`tile_matrix_last_use_commit` occurs with
+      `last_use_locked == 1` before `group_retire` of the releasing Task).
+    - When `require_early_overlap=True` (N=3 two-Task 2-pair + 2-pair early release),
+      proves Task B's `group_admit` occurs strictly AFTER Task A's `group_last_use_ack`
+      and strictly BEFORE Task A's `group_retire` (Task B admitted during Task A's RVV tail).
+  """
+  if instances < 1 or instances > 4:
+    fail(f"invalid instances={instances}")
+  term_cap = 2 * instances + 8
+  tile_lu_commits: dict[int, int] = {}
+  group_lu_receipts: dict[int, int] = {}
+  group_lu_acks: dict[int, int] = {}
+  group_admits: dict[int, int] = {}
+  group_retires: dict[int, int] = {}
+  max_pairs = 0
+  max_terms = 0
+  for row in w1_rows:
+    if "event_kind" not in row:
+      continue
+    rp = int(row["reserved_pairs"])
+    fp = int(row["free_pairs"])
+    rt = int(row["reserved_terminals"])
+    ft = int(row["free_terminals"])
+    if rp < 0 or fp < 0 or rp + fp != instances:
+      fail(f"pair conservation broken: {rp} + {fp} != {instances}")
+    if rt < 0 or ft < 0 or rt + ft != term_cap:
+      fail(f"terminal conservation broken: {rt} + {ft} != {term_cap}")
+    max_pairs = max(max_pairs, rp)
+    max_terms = max(max_terms, rt)
+    kind = str(row["event_kind"])
+    tkey = int(str(row["ticket_key"]), 16)
+    seq = int(row["seq"])
+    if kind == "tile_matrix_last_use_commit":
+      if int(row["last_use_locked"]) != 1:
+        fail("tile_matrix_last_use_commit without last_use_locked=1")
+      tile_lu_commits.setdefault(tkey, seq)
+    elif kind == "group_last_use_receipt":
+      if int(row["last_use_locked"]) != 1:
+        fail("group_last_use_receipt without last_use_locked=1")
+      group_lu_receipts.setdefault(tkey, seq)
+    elif kind == "group_last_use_ack":
+      if int(row["last_use_locked"]) != 1:
+        fail("group_last_use_ack without last_use_locked=1")
+      group_lu_acks.setdefault(tkey, seq)
+    elif kind == "group_admit":
+      group_admits.setdefault(tkey, seq)
+    elif kind == "group_retire":
+      group_retires.setdefault(tkey, seq)
+
+  overlap_pairs: list[tuple[int, int]] = []
+  for a_tkey, a_ack in group_lu_acks.items():
+    a_ret = group_retires.get(a_tkey)
+    if a_tkey not in tile_lu_commits or a_tkey not in group_lu_receipts:
+      fail(f"group_last_use_ack for txn {a_tkey} missing tile commit or group receipt")
+    if a_ret is not None and not (a_ack < a_ret):
+      fail(f"group_last_use_ack ({a_ack}) did not precede group_retire ({a_ret}) for txn {a_tkey}")
+    for b_tkey, b_admit in group_admits.items():
+      if b_tkey == a_tkey:
+        continue
+      if a_ret is not None and a_ack < b_admit < a_ret:
+        overlap_pairs.append((a_tkey, b_tkey))
+
+  if require_early_overlap and not overlap_pairs:
+    fail(
+      f"no peer admitted between MATRIX_LAST_USE ack and releasing Task retire "
+      f"(admits={group_admits}, acks={group_lu_acks}, retires={group_retires})"
+    )
+  return {
+    "instances": instances,
+    "max_reserved_pairs": max_pairs,
+    "max_reserved_terminals": max_terms,
+    "tile_lu_commits": tile_lu_commits,
+    "group_lu_acks": group_lu_acks,
+    "group_admits": group_admits,
+    "group_retires": group_retires,
+    "early_overlap_pairs": overlap_pairs,
+  }

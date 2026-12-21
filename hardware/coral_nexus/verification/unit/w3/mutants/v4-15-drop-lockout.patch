@@ -1,0 +1,9 @@
+--- a/top/cu_v4_last_use_gate.sv
++++ b/top/cu_v4_last_use_gate.sv
+@@ -34,5 +34,5 @@ module cu_v4_last_use_gate (
+                           writebacks_closed_i & granted_pairs_nz_i;
+ 
+   assign lock_next_o = already_locked_i | trigger_lock_o;
+-  assign block_matrix_phase_o = already_locked_i | trigger_lock_o;
++  assign block_matrix_phase_o = 1'b0;
+ endmodule

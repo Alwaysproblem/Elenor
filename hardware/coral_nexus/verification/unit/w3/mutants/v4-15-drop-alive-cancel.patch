@@ -1,0 +1,20 @@
+--- a/w1/tile_ctrl_endpoint.sv
++++ b/w1/tile_ctrl_endpoint.sv
+@@ -1777,7 +1777,7 @@ module tile_ctrl_endpoint
+            !tk_drain_issued[i];
+   endfunction
+ 
+-  wire lu_head_alive = lu_head_valid_q && tk_lu_alive(int'(lu_head_tix_q));
++  wire lu_head_alive = lu_head_valid_q;
+   wire lu_head_fire  = lu_head_alive && cu_v4_lu_ready_i;
+   assign cu_v4_lu_valid_o = lu_head_alive;
+ 
+@@ -2318,7 +2318,7 @@ module tile_ctrl_endpoint
+             tk_lu_pending[int'(lu_head_tix_q)] <= 1'b0;
+             tk_lu_sent[int'(lu_head_tix_q)] <= 1'b1;
+             lu_head_valid_q <= 1'b0;
+-          end else if (!tk_lu_alive(int'(lu_head_tix_q))) begin
++          end else if (1'b0) begin
+             tk_lu_pending[int'(lu_head_tix_q)] <= 1'b0;
+             lu_head_valid_q <= 1'b0;
+           end

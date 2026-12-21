@@ -1,0 +1,11 @@
+--- a/top/cu_v4_last_use_gate.sv
++++ b/top/cu_v4_last_use_gate.sv
+@@ -29,7 +29,7 @@ module cu_v4_last_use_gate (
+   output wire block_matrix_phase_o
+ );
+   assign trigger_lock_o = last_use_enable_i & (~already_locked_i) &
+-                          phase_released_i & phase_ordinal_match_i &
++                          phase_released_i & 1'b1 &
+                           wait_mask_complete_i & (~select_pending_i) &
+                           writebacks_closed_i & granted_pairs_nz_i;
+ 

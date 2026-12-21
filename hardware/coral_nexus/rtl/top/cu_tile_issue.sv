@@ -25,6 +25,14 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   input logic [C-1:0][31:0] s_vis_addr_i, v_vis_addr_i, v_vis_mask_i,
   input logic [C-1:0][2:0] s_vis_bc_i,
   output logic [C-1:0][31:0] end_query_txn_o,
+  input logic [C-1:0] last_use_enable_i,
+  input logic [C-1:0][5:0] last_use_phase_i,
+  input logic [C-1:0][31:0] last_use_wait_mask_i,
+  input logic [C-1:0][31:0] lsu_outstanding_i,
+  output logic [C-1:0] v4_last_use_fire_o,
+  output logic [C-1:0] v4_last_use_locked_o,
+  output logic [C-1:0][63:0] v4_last_use_phase_gen_o,
+  output logic [C-1:0][1:0] v4_last_use_pairs_o,
 `else
   input logic chain_valid_i, input logic [18:0][63:0] chain_i,
 `endif
@@ -119,6 +127,10 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   logic [C-1:0][CHAINS-1:0][EVENTS-1:0] chain_dep_mfe,chain_dep_unissued;
   logic [1023:0] wr_line_q [C][CHAINS];
   logic [C-1:0][CHAINS-1:0] wr_oob_q;
+  logic [C-1:0] v4_phase_done_valid_q,v4_last_use_locked_q;
+  logic [C-1:0][5:0] v4_phase_done_ord_q;
+  logic [C-1:0][63:0] v4_phase_done_gen_q;
+  logic [C-1:0] v4_lu_trigger,v4_lu_lock_next,v4_block_matrix_phase;
   wire [C-1:0] eff_abort_ready=v4_abort_ready;
 `else
   wire [C-1:0] eff_abort_ready=abort_ready;
@@ -212,8 +224,17 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
   wire [C-1:0][CHAINS-1:0] reusable=chain_published & chain_waited;
   wire can_open=(!(|slot_routes[ctx_i][slot]) || slot_running[ctx_i][slot]) &&
                 (!started[ctx_i][chain_index] || reusable[ctx_i][chain_index]);
+`ifdef CN_CU_V4_EXEC
+  logic [C-1:0][1:0] eff_budget;
+  for(genvar cb=0;cb<C;cb++) begin : g_v4_eff_budget
+    assign eff_budget[cb]=v4_block_matrix_phase[cb] ? 2'd0 : budget[cb];
+  end
+  wire [2:0] reserved=(current_i[0] ? {1'b0,eff_budget[0]} : 3'd0) +
+                      (current_i[1] ? {1'b0,eff_budget[1]} : 3'd0);
+`else
   wire [2:0] reserved=(current_i[0] ? {1'b0,budget[0]} : 3'd0) +
                       (current_i[1] ? {1'b0,budget[1]} : 3'd0);
+`endif
   for(genvar s=0;s<CHAINS;s++) begin : g_lookup
     wire opened=own_lease && started[ctx_i][s];
     assign selected_end[s]=opened && !chain_closing[ctx_i][s] && drained[ctx_i][s] &&
@@ -223,8 +244,13 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign already_open[s]=opened && !reusable[ctx_i][s] && chain_ordinal_i==chain_numbers[ctx_i][s];
   end
   wire phase_req=submit && a[2][0];wire chain_req=submit && a[3][0];
+`ifdef CN_CU_V4_EXEC
+  wire funded=int'(reserved)<=INSTANCES && a[9]>0 && a[9]<=64'(eff_budget[ctx_i]) &&
+              eff_budget[ctx_i]<=(INSTANCES<=2 ? 2'd1 : 2'd2);
+`else
   wire funded=int'(reserved)<=INSTANCES && a[9]>0 && a[9]<=64'(budget[ctx_i]) &&
               budget[ctx_i]<=(INSTANCES<=2 ? 2'd1 : 2'd2);
+`endif
   // A phase may overlap the input fills, but cannot hold an instance while
   // waiting for an unissued producer. The sealed audit checks the incarnation.
   logic [C-1:0][31:0] issued;
@@ -241,7 +267,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
 `endif
   wire wait_before_end=|wait_block;
   wire control_legal=live && action_valid_i &&
-      ((phase_req && funded && producers_ready && !active[ctx_i]) ||
+      ((phase_req && funded && producers_ready && !active[ctx_i]
+`ifdef CN_CU_V4_EXEC
+        && !v4_block_matrix_phase[ctx_i]
+`endif
+       ) ||
        (chain_req && own_lease && a[10]<2 && a[11]<2 && |mapping[ctx_i][slot] &&
 `ifdef CN_CU_V4_EXEC
         v4_bank_reopen_ok[ctx_i] && r5_chain_supported
@@ -761,6 +791,55 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
       .abort_ready_o(v4_abort_ready[c])
     );
     assign group_ready[c]={2{v4_phase_settle_ok[c]}};
+
+    always_ff @(posedge clk) begin
+      if(!rst_n || entry_i[c] || cancel_i[c] || cancelling[c] || phase_fire[c]) begin
+        v4_phase_done_valid_q[c]<=1'b0;
+        v4_phase_done_ord_q[c]<=6'd0;
+        v4_phase_done_gen_q[c]<=64'd0;
+      end else if(phase_release[c] && !cancelling[c] && !phase_failed[c]) begin
+        v4_phase_done_valid_q[c]<=1'b1;
+        v4_phase_done_ord_q[c]<=permitted_phase[c];
+        v4_phase_done_gen_q[c]<=grant_id[c];
+      end
+      if(!rst_n || entry_i[c]) begin
+        v4_last_use_locked_q[c]<=1'b0;
+      end else begin
+        v4_last_use_locked_q[c]<=v4_lu_lock_next[c];
+      end
+    end
+`ifdef CN_CU_MULTI
+    wire v4_select_pending_c=pending_o[c];
+`else
+    wire v4_select_pending_c=1'b0;
+`endif
+    wire v4_phase_released_c=v4_phase_done_valid_q[c] && current_i[c] &&
+                             !cancelling[c] && !active[c] &&
+                             engine_closed_i[c] && operands_closed_i[c];
+    wire v4_phase_ord_match_c=v4_phase_done_valid_q[c] &&
+                              (v4_phase_done_ord_q[c]==last_use_phase_i[c]);
+    wire v4_wait_mask_complete_c=(last_use_wait_mask_i[c]!=32'd0) &&
+                                 ((consumed[c] & last_use_wait_mask_i[c])==last_use_wait_mask_i[c]);
+    wire v4_writebacks_closed_c=store_fence_closed_c && (lsu_outstanding_i[c]==32'd0);
+    wire v4_granted_pairs_nz_c=(budget[c]!=2'd0);
+
+    cu_v4_last_use_gate u_v4_last_use_gate(
+      .last_use_enable_i(last_use_enable_i[c]),
+      .already_locked_i(v4_last_use_locked_q[c]),
+      .phase_released_i(v4_phase_released_c),
+      .phase_ordinal_match_i(v4_phase_ord_match_c),
+      .wait_mask_complete_i(v4_wait_mask_complete_c),
+      .select_pending_i(v4_select_pending_c),
+      .writebacks_closed_i(v4_writebacks_closed_c),
+      .granted_pairs_nz_i(v4_granted_pairs_nz_c),
+      .trigger_lock_o(v4_lu_trigger[c]),
+      .lock_next_o(v4_lu_lock_next[c]),
+      .block_matrix_phase_o(v4_block_matrix_phase[c])
+    );
+    assign v4_last_use_fire_o[c]=v4_lu_trigger[c];
+    assign v4_last_use_locked_o[c]=v4_last_use_locked_q[c];
+    assign v4_last_use_phase_gen_o[c]=v4_phase_done_gen_q[c];
+    assign v4_last_use_pairs_o[c]=budget[c];
 `else
     assign group_ready[c]=settled[c] & {2{phase_durable}};
 `endif
@@ -807,7 +886,11 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     .available_i(~(owned[0] | owned[1])),.chain_i(slot_fire),.end_i(slot_end),.stored_i(slot_stored),.settled_i(group_ready),
     .grant_o(grant),.park_o(),.wake_o(),.reject_o(phase_reject),.release_o(phase_release),.stale_o(),
     .consume_o(slot_consume),.active_o(active),.waiting_o(),.failed_o(phase_failed),.instances_o(owned),.mapping_o(mapping),
-    .route_o(slot_routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner));
+    .route_o(slot_routes),.granted_phase_o(grant_id),.granted_owner_o(grant_owner)
+`ifdef CN_CU_V4_EXEC
+    ,.last_use_locked_i(v4_block_matrix_phase)
+`endif
+  );
   always_ff @(posedge clk) begin
     if(!rst_n) begin
       chain_numbers<='0;chain_banks<='0;chain_tags<='0;chain_keys<='0;phase_keys<='0;

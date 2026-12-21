@@ -361,17 +361,40 @@ module tb_cu_v4_tables;
     ck(!fault && table_complete[0] && !table_struct_ok[0] && !supported[0] && active == 2'b00,
        "structurally invalid V4 table must block BOTH supported_o and active_o");
 
-    // 6. Structurally valid but UNWIRED: last_use_enable=1 -> table_struct_ok=1, table_unwired=1,
-    //    supported=0, active_o=0 (NO active_o/exec_ref leak!).
+    // 6a. V4-15 WIRED: valid last_use_enable=1 -> table_struct_ok=1, table_unwired=0,
+    //     supported=1, active_o=2'b10, lu_enable=1, lu_phase=0, lu_mask=4.
     restart();
     count = 11'd112;
     for (int i = 0; i < 112; i++)
       send_word(i, one_chain_v4(i, 1, 0, 64'd4, 0, 0, 16, 16, 32, 64'hffff, 64'hffff,
                                 16417, 210, 16450, 457, 16417, 210, 64'd2));
     #1;
+    ck(!fault && table_complete[0] && table_struct_ok[0] && !table_unwired[0] &&
+       supported[0] && active == 2'b10 && lu_enable[0] && lu_phase[0] == 6'd0 &&
+       lu_mask[0] == 32'd4,
+       "V4-15 wired valid last_use must be supported and activate CAM 1");
+
+    // 6b. Malformed last_use_enable=1 (incomplete wait_mask) -> !table_struct_ok, !supported, active=0.
+    restart();
+    count = 11'd112;
+    for (int i = 0; i < 112; i++)
+      send_word(i, one_chain_v4(i, 1, 0, 64'd2, 0, 0, 16, 16, 32, 64'hffff, 64'hffff,
+                                16417, 210, 16450, 457, 16417, 210, 64'd2));
+    #1;
+    ck(!fault && table_complete[0] && !table_struct_ok[0] && !supported[0] && active == 2'b00,
+       "malformed last_use_wait_mask must fail table_struct_ok and block active_o");
+
+    // 6c. Structurally valid but UNWIRED geometry (tail m=8,n=16 != c048_tm12 m=12) ->
+    //     table_struct_ok=1, table_unwired=1, supported=0, active_o=0 (NO active_o/exec_ref leak!).
+    restart();
+    count = 11'd112;
+    for (int i = 0; i < 112; i++)
+      send_word(i, one_chain_v4(i, 0, 0, 0, 0, 1, 8, 16, 32, 64'h00ff, 64'hffff,
+                                12321, 210, 12322, 457, 12321, 210, 64'd2));
+    #1;
     ck(!fault && table_complete[0] && table_struct_ok[0] && table_unwired[0] &&
-       !supported[0] && active == 2'b00 && lu_enable[0],
-       "unwired last_use must block BOTH supported_o and active_o");
+       !supported[0] && active == 2'b00,
+       "unwired geometry must block BOTH supported_o and active_o");
 
     // 7a. V4-11/V4-12 WIRED: preload + source_lock with first_group=0 -> supported & stream active!
     restart();

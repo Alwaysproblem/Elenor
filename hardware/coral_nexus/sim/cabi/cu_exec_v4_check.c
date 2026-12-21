@@ -796,11 +796,6 @@ int cn_exec_check_v4_exec_table(const uint8_t* table, size_t bytes,
   const uint64_t no = v4_u64le(table + 48u);
   const uint64_t nv = v4_u64le(table + 56u);
   const uint64_t nc = v4_u64le(table + 64u);
-  const uint64_t lu_en = v4_u64le(table + 72u);
-
-  if (lu_en != 0u) {
-    return v4_fail(out_reason, CN_V4_REJ_UNWIRED_CAPABILITY, CN_ERR_ABI);
-  }
 
   const uint8_t* bindings = table + kHeader * 8u;
   const uint8_t* actions = bindings + (size_t)nb * kBinding * 8u;

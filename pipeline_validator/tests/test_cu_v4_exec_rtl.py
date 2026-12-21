@@ -32,12 +32,7 @@ from hardware.coral_nexus.verification.contracts.cu_v4_codec import (
   VIEW_STRUCT,
 )
 from hardware.coral_nexus.verification.unit.cu import run_n1_execution as n1_run
-from pipeline_validator.cosim import (
-  abi as cn_abi,
-  cu_abi as cu,
-  cu_exec_abi as cu_exec,
-  wire,
-)
+from pipeline_validator.cosim import abi as cn_abi, cu_abi as cu, cu_exec_abi as cu_exec, wire
 from pipeline_validator.cosim.cu_execution import compile_cu
 from pipeline_validator.cosim.rtl_backend import RtlTileBackend, TickObservation
 from pipeline_validator.cosim.run import _fault_records, _residual_pending, drive_group
@@ -263,9 +258,7 @@ def _build_v4_kernel_release(
       assert "cu_affine_frame:\n" in txt
       asm.write_text(
         txt.replace(
-          "cu_affine_frame:\n",
-          'cu_affine_frame:\n  nop\n.section .text,"ax",@progbits\n.option norvc\n',
-          1,
+          "cu_affine_frame:\n", 'cu_affine_frame:\n  nop\n.section .text,"ax",@progbits\n.option norvc\n', 1
         )
       )
     else:
@@ -274,11 +267,7 @@ def _build_v4_kernel_release(
       anchor = "\\entry:\n"
       assert anchor in txt
       inc.write_text(
-        txt.replace(
-          anchor,
-          '\\entry:\n  nop\n.section .text,"ax",@progbits\n.option norvc\n',
-          1,
-        )
+        txt.replace(anchor, '\\entry:\n  nop\n.section .text,"ax",@progbits\n.option norvc\n', 1)
       )
   binding = _v4_affine_binding(n) if kind == "affine" else _v4_matmul_vrf_binding(n)
   cfg_path = H / f"configs/cu_c2_n{n}.yaml"
@@ -393,12 +382,7 @@ def _pack_raw_v4_table(doc: dict[str, Any]) -> bytes:
   for v in doc["views"]:
     parts.append(
       VIEW_STRUCT.pack(
-        v["offset"],
-        v["byte_length"],
-        v["pc_begin"],
-        v["pc_end"],
-        v["readable"],
-        v["writable"],
+        v["offset"], v["byte_length"], v["pc_begin"], v["pc_end"], v["readable"], v["writable"]
       )
     )
   for ch in doc["chains"]:
@@ -531,21 +515,21 @@ def _minimal_vrf_v4_table(
         },
       ],
       "operations": [
-        {"chain": c, "seed": int(s == 0), "mac": int(s == 1), "drain": int(s == 2),
-         "pc_begin": 4 + (c * 3 + s) * 4, "pc_end": 8 + (c * 3 + s) * 4,
-         "mtype": 16450 if s == 1 else 16417, "vtype": 457 if s == 1 else 210}
+        {
+          "chain": c,
+          "seed": int(s == 0),
+          "mac": int(s == 1),
+          "drain": int(s == 2),
+          "pc_begin": 4 + (c * 3 + s) * 4,
+          "pc_end": 8 + (c * 3 + s) * 4,
+          "mtype": 16450 if s == 1 else 16417,
+          "vtype": 457 if s == 1 else 210,
+        }
         for c in (0, 1)
         for s in (0, 1, 2)
       ],
       "views": [
-        {
-          "offset": 0,
-          "byte_length": 256,
-          "pc_begin": 0,
-          "pc_end": 256,
-          "readable": 1,
-          "writable": 1,
-        }
+        {"offset": 0, "byte_length": 256, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 1}
       ],
       "chains": [
         {
@@ -679,14 +663,7 @@ def _minimal_vrf_v4_table(
       },
     ],
     "views": [
-      {
-        "offset": 0,
-        "byte_length": 256,
-        "pc_begin": 0,
-        "pc_end": 256,
-        "readable": 1,
-        "writable": 1,
-      }
+      {"offset": 0, "byte_length": 256, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 1}
     ],
     "chains": [
       {
@@ -733,34 +710,24 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
     assert _c11_exec_check(c11_v4_exec_lib, raw_ok, 256, n) == (0, 0)
 
   # Valid staging-only unwired capabilities: stage passes (0, 0), exec refuses (CN_ERR_ABI=4, 21).
-  unwired_cases = [
-    ("last_use", _minimal_vrf_v4_table(instances=4, lu_en=1), 256, 4),
-    ("unsupported_geom", _minimal_vrf_v4_table(instances=4, m=12, n=16), 256, 4),
-  ]
-  # V4-13: N=1 bank1 and N=1 same-phase multi-chain with disjoint PC windows are now wired and accepted.
-  for label, raw_n1 in (
-    ("n1_bank1", _minimal_vrf_v4_table(instances=1, bank=1)),
-    ("n1_multi_chain", _minimal_vrf_v4_table(instances=1, bank=1, two_same_phase=True)),
+  unwired_cases = [("unsupported_geom", _minimal_vrf_v4_table(instances=4, m=12, n=16), 256, 4)]
+  # V4-13/V4-15: N=1 bank1, N=1 same-phase multi-chain, and last_use_enable=1 are now wired and accepted.
+  for label, raw_wired, inst in (
+    ("n1_bank1", _minimal_vrf_v4_table(instances=1, bank=1), 1),
+    ("n1_multi_chain", _minimal_vrf_v4_table(instances=1, bank=1, two_same_phase=True), 1),
+    ("last_use_n4", _minimal_vrf_v4_table(instances=4, lu_en=1), 4),
+    ("last_use_n1", _minimal_vrf_v4_table(instances=1, lu_en=1), 1),
   ):
-    assert _c11_stage_check(c11_v4_exec_lib, raw_n1, 256, 1) == (0, 0), label
-    assert _c11_exec_check(c11_v4_exec_lib, raw_n1, 256, 1) == (0, 0), label
+    assert _c11_stage_check(c11_v4_exec_lib, raw_wired, 256, inst) == (0, 0), label
+    assert _c11_exec_check(c11_v4_exec_lib, raw_wired, 256, inst) == (0, 0), label
   for vec in kv["positive_vectors"]:
-    hdr = vec["expected_header"]
-    is_unwired = hdr["last_use_enable"] > 0
     for slot_key in ("table_a_b64", "table_b_b64"):
       raw_vec = base64.b64decode(vec[slot_key])
       label = f"{vec['id']}:{slot_key}"
-      if is_unwired:
-        unwired_cases.append((label, raw_vec, vec["text_bytes"], vec["instances"]))
-      else:
-        assert _c11_stage_check(c11_v4_exec_lib, raw_vec, vec["text_bytes"], vec["instances"]) == (
-          0,
-          0,
-        ), label
-        assert _c11_exec_check(c11_v4_exec_lib, raw_vec, vec["text_bytes"], vec["instances"]) == (
-          0,
-          0,
-        ), label
+      assert _c11_stage_check(c11_v4_exec_lib, raw_vec, vec["text_bytes"], vec["instances"]) == (0, 0), (
+        label
+      )
+      assert _c11_exec_check(c11_v4_exec_lib, raw_vec, vec["text_bytes"], vec["instances"]) == (0, 0), label
   for label, raw, tb, inst in unwired_cases:
     assert _c11_stage_check(c11_v4_exec_lib, raw, tb, inst) == (0, 0), label
     assert _c11_exec_check(c11_v4_exec_lib, raw, tb, inst) == (cu.CN_ERR_ABI, 21), label
@@ -806,33 +773,84 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
       "bindings": [{"readable": 1, "writable": 0, "byte_length": 2048}],
       "actions": [
         {
-          "inbound": 1, "outbound": 0, "phase": 0, "chain": 0, "dynamic": 0, "binding": 0,
-          "l2_offset": 0, "frame_offset": 0, "byte_length": 2048,
-          "instances": 0, "logical_slot": 0, "bank": 0, "event": 0, "after": 0,
+          "inbound": 1,
+          "outbound": 0,
+          "phase": 0,
+          "chain": 0,
+          "dynamic": 0,
+          "binding": 0,
+          "l2_offset": 0,
+          "frame_offset": 0,
+          "byte_length": 2048,
+          "instances": 0,
+          "logical_slot": 0,
+          "bank": 0,
+          "event": 0,
+          "after": 0,
         },
         {
-          "inbound": 0, "outbound": 0, "phase": 1, "chain": 0, "dynamic": 0, "binding": 0,
-          "l2_offset": 0, "frame_offset": 0, "byte_length": 0,
-          "instances": 1, "logical_slot": 0, "bank": 0, "event": 1, "after": 1,
+          "inbound": 0,
+          "outbound": 0,
+          "phase": 1,
+          "chain": 0,
+          "dynamic": 0,
+          "binding": 0,
+          "l2_offset": 0,
+          "frame_offset": 0,
+          "byte_length": 0,
+          "instances": 1,
+          "logical_slot": 0,
+          "bank": 0,
+          "event": 1,
+          "after": 1,
         },
         {
-          "inbound": 0, "outbound": 0, "phase": 0, "chain": 1, "dynamic": 0, "binding": 0,
-          "l2_offset": 0, "frame_offset": 0, "byte_length": 0,
-          "instances": 0, "logical_slot": 0, "bank": 0, "event": 2, "after": 2,
+          "inbound": 0,
+          "outbound": 0,
+          "phase": 0,
+          "chain": 1,
+          "dynamic": 0,
+          "binding": 0,
+          "l2_offset": 0,
+          "frame_offset": 0,
+          "byte_length": 0,
+          "instances": 0,
+          "logical_slot": 0,
+          "bank": 0,
+          "event": 2,
+          "after": 2,
         },
       ],
       "operations": [
         {
-          "chain": 0, "seed": 1, "mac": 0, "drain": 0,
-          "pc_begin": 4, "pc_end": 8, "mtype": 16417, "vtype": 210,
+          "chain": 0,
+          "seed": 1,
+          "mac": 0,
+          "drain": 0,
+          "pc_begin": 4,
+          "pc_end": 8,
+          "mtype": 16417,
+          "vtype": 210,
         },
         {
-          "chain": 0, "seed": 0, "mac": 1, "drain": 0,
-          "pc_begin": 8, "pc_end": 12, "mtype": 16450, "vtype": 457,
+          "chain": 0,
+          "seed": 0,
+          "mac": 1,
+          "drain": 0,
+          "pc_begin": 8,
+          "pc_end": 12,
+          "mtype": 16450,
+          "vtype": 457,
         },
         {
-          "chain": 0, "seed": 0, "mac": 0, "drain": 1,
-          "pc_begin": 12, "pc_end": 16, "mtype": 16417, "vtype": 210,
+          "chain": 0,
+          "seed": 0,
+          "mac": 0,
+          "drain": 1,
+          "pc_begin": 12,
+          "pc_end": 16,
+          "mtype": 16417,
+          "vtype": 210,
         },
       ],
       "views": (
@@ -842,20 +860,35 @@ def test_c11_v4_exec_table_unwired_and_structural_parity(c11_v4_exec_lib: ctypes
         ]
         if local_b
         else [
-          {"offset": 0, "byte_length": 2048, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 0},
+          {"offset": 0, "byte_length": 2048, "pc_begin": 0, "pc_end": 256, "readable": 1, "writable": 0}
         ]
       ),
       "chains": [
         {
-          "phase": 0, "preload": 1, "tail": 0, "m": 16, "n": 16, "k": 32,
-          "m_mask": 0xFFFF, "n_mask": 0xFFFF, "slice_k": 32,
-          "a_view": 0, "b_view": 1 if local_b else 0,
-          "a_offset": 0, "b_offset": 0 if local_b else 1024,
-          "a_stride": 32, "b_stride": 32,
-          "load_a_begin": 16, "load_a_end": 20, "load_b_begin": 20, "load_b_end": 24,
+          "phase": 0,
+          "preload": 1,
+          "tail": 0,
+          "m": 16,
+          "n": 16,
+          "k": 32,
+          "m_mask": 0xFFFF,
+          "n_mask": 0xFFFF,
+          "slice_k": 32,
+          "a_view": 0,
+          "b_view": 1 if local_b else 0,
+          "a_offset": 0,
+          "b_offset": 0 if local_b else 1024,
+          "a_stride": 32,
+          "b_stride": 32,
+          "load_a_begin": 16,
+          "load_a_end": 20,
+          "load_b_begin": 20,
+          "load_b_end": 24,
           "first_group": first_group,
-          "a_source_kind": 0, "a_source_lock": 0,
-          "b_source_kind": 1 if local_b else 0, "b_source_lock": 1,
+          "a_source_kind": 0,
+          "a_source_lock": 0,
+          "b_source_kind": 1 if local_b else 0,
+          "b_source_lock": 1,
         }
       ],
       "source_locks": locks,
@@ -897,14 +930,7 @@ def test_live_v4_n1_to_n4_receipt_caps_readback_and_probe(
   monkeypatch.setenv("CN041_PROBE_DIR", str(probe_dir))
   out_dir = tmp_path / f"run_n{n}"
   passed = n1_run.run(
-    rel_dir,
-    "A",
-    cfg_path,
-    lib,
-    out_dir,
-    epoch=(1 << 40) + n,
-    budget=16000,
-    receipt_sha256=receipt_sha,
+    rel_dir, "A", cfg_path, lib, out_dir, epoch=(1 << 40) + n, budget=16000, receipt_sha256=receipt_sha
   )
   assert passed is True
   receipt = json.loads((out_dir / "receipt.json").read_text())
@@ -914,9 +940,7 @@ def test_live_v4_n1_to_n4_receipt_caps_readback_and_probe(
   assert receipt["residual"] == []
   assert receipt["task_flags_and_identity_match"] is True
   entries, _stores = read_v4_entry(
-    probe_dir / "v4_entry.jsonl",
-    instances=n,
-    last_edge=receipt["status"]["0"]["posedge_count"],
+    probe_dir / "v4_entry.jsonl", instances=n, last_edge=receipt["status"]["0"]["posedge_count"]
   )
   assert any(row["struct_ok"] == 3 and row["unwired"] == 0 and row["supported"] > 0 for row in entries)
   assert all(row["mover_valid"] == 0 and row["legacy"] == 0 for row in entries)
@@ -1051,9 +1075,7 @@ def test_live_v4_at04_negative_controls(tmp_path: Path, monkeypatch: pytest.Monk
   )
   rec_tbl = json.loads((out_tbl / "receipt.json").read_text())
   e_tbl, _ = read_v4_entry(
-    p_tbl / "v4_entry.jsonl",
-    instances=1,
-    last_edge=rec_tbl["status"]["0"]["posedge_count"],
+    p_tbl / "v4_entry.jsonl", instances=1, last_edge=rec_tbl["status"]["0"]["posedge_count"]
   )
   held_tbl = [row for row in e_tbl if (row["complete"] & 1) == 0 and row["accepted"] > 0]
   assert held_tbl, "expected at least one held edge while table incomplete"
@@ -1073,9 +1095,7 @@ def test_live_v4_at04_negative_controls(tmp_path: Path, monkeypatch: pytest.Monk
   )
   rec_frm = json.loads((out_frm / "receipt.json").read_text())
   e_frm, _ = read_v4_entry(
-    p_frm / "v4_entry.jsonl",
-    instances=1,
-    last_edge=rec_frm["status"]["0"]["posedge_count"],
+    p_frm / "v4_entry.jsonl", instances=1, last_edge=rec_frm["status"]["0"]["posedge_count"]
   )
   held_frm = [row for row in e_frm if row["perturb"] == 1 and row["accepted"] > 0]
   assert held_frm, "expected at least one held edge during timed stale_generation"
@@ -1158,18 +1178,13 @@ def test_live_v4_unwired_capability_refusal(tmp_path: Path, n: int) -> None:
   abi = cn_abi.load(lib)
   session = cu_exec.CuExecSession(abi, target=cfg, table_version=4, receipt_sha256=receipt_sha)
   begin_cfg = cn_abi.CnBeginCfg(
-    abi_version=cn_abi.CN_ABI_VERSION,
-    tile_count=1,
-    inject_fatal_at_tick=-1,
-    inject_abort_at_tick=-1,
+    abi_version=cn_abi.CN_ABI_VERSION, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1
   )
   session.bind(plan.projections, cfg=begin_cfg)
   try:
-    with pytest.raises(cu_exec.CuExecError, match="21:unwired_capability"):
-      session.attach(plan.projections)
-    assert session.last_reject() == (21, "unwired_capability")
-    with pytest.raises(cu_exec.CuExecError, match="EXEC_READBACK_FAILED"):
-      session.read_table(0)
+    # V4-15: last_use_enable=1 is now wired end-to-end; attach succeeds and readback matches verbatim.
+    session.attach(plan.projections)
+    assert session.read_table(0) == plan.projections[0].table_bytes
   finally:
     abi.destroy()
 
