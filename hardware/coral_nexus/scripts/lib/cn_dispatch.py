@@ -75,7 +75,8 @@ def main() -> None:
     if suite is None:
       print(f"error: unit requires --suite; known: {', '.join(sorted(suites))}", file=sys.stderr)
       raise SystemExit(EXIT_USAGE)
-    if suite not in suites:
+    suite_parts = suite.split(",")
+    if not suite_parts or any(not part or part not in suites for part in suite_parts):
       print(f"error: unknown suite {suite!r}; known: {', '.join(sorted(suites))}", file=sys.stderr)
       raise SystemExit(EXIT_UNKNOWN)
     argv = ["--suite", suite, *cleaned]

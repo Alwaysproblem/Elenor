@@ -476,6 +476,16 @@ if [ -n "$mutant" ]; then
   echo "[build] applied verification mutant $mutant ($mutation_sha) to the materialized copy only"
 fi
 
+SHARED_BAZEL_ROOT="${CN_BUILD_BAZEL_ROOT:-}"
+if [ -n "$SHARED_BAZEL_ROOT" ]; then
+  if [ -n "$mutant" ]; then
+    echo "error: build: CN_BUILD_BAZEL_ROOT cannot be combined with --verification-mutant" >&2
+    exit 3
+  fi
+  mkdir -p "$SHARED_BAZEL_ROOT"
+  SHARED_BAZEL_ROOT="$(cd "$SHARED_BAZEL_ROOT" && pwd)"
+fi
+
 # ---- in-container offline build script (written into /out, executed inside)
 cat > "$out/cosim_build_inside.sh" <<'INSIDE'
 #!/usr/bin/env bash
@@ -484,9 +494,10 @@ cat > "$out/cosim_build_inside.sh" <<'INSIDE'
 # copies it plus its digests into /out.
 set -euo pipefail
 TARGET="$1"
+BAZEL_ROOT="${CN_INSIDE_BAZEL_ROOT:-/work/bazel-root}"
 cd /work/coralnpu
-mkdir -p /work/bazel-root /tmp/bazel-out
-bazel --output_user_root=/work/bazel-root build -c opt \
+mkdir -p "$BAZEL_ROOT" /tmp/bazel-out
+bazel --output_user_root="$BAZEL_ROOT" build -c opt \
   --disk_cache=/bcache/disk --repository_cache=/bcache/repo \
   --vendor_dir=/bcache/vendor --symlink_prefix=/tmp/bazel- \
   "$TARGET" > /out/bazel-build.log 2>&1
@@ -494,7 +505,7 @@ rc=$?
 echo "$rc" > /out/bazel-build-exit-code
 cat /out/bazel-build.log
 [ "$rc" = 0 ]
-exec_root="$(bazel --output_user_root=/work/bazel-root info output_base)/execroot/_main"
+exec_root="$(bazel --output_user_root="$BAZEL_ROOT" info output_base)/execroot/_main"
 soname="${TARGET##*:}"
 so="$(ls "$exec_root"/bazel-out/*/bin/sim/cabi/"$soname" 2>/dev/null | head -1)"
 [ -n "$so" ] && [ -f "$so" ] || { echo "error: built library not found under bazel-out" >&2; exit 1; }
@@ -502,6 +513,9 @@ rm -f /out/libcn_cosim.so
 cp -f "$so" /out/libcn_cosim.so
 sha256sum /out/libcn_cosim.so | awk '{print $1}' > /out/library.sha256
 sha256sum "$so" | awk -v p="$so" '{print $1"  "p}' > /out/bazel-artifact.sha256
+if [ "$BAZEL_ROOT" != "/work/bazel-root" ]; then
+  bazel --output_user_root="$BAZEL_ROOT" shutdown >/dev/null 2>&1 || true
+fi
 # dynamic-link smoke: the library must load and export the ABI v2 entry points.
 python3 - <<'PYEOF'
 import ctypes
@@ -647,11 +661,16 @@ PYEOF
 INSIDE
 chmod +x "$out/cosim_build_inside.sh"
 
+DOCKER_BAZEL_ARGS=()
+if [ -n "$SHARED_BAZEL_ROOT" ]; then
+  DOCKER_BAZEL_ARGS+=(-e CN_INSIDE_BAZEL_ROOT=/bazel-root -v "$SHARED_BAZEL_ROOT:/bazel-root")
+fi
 echo "[build] starting offline Bazel build of $BAZEL_TARGET inside $image (network=none)"
 docker run --rm --network=none --user "$(id -u):$(id -g)" \
   -e HOME=/tmp \
   -e "CN_EXPECT_VME_NATIVE=$VME_NATIVE" \
   -e "CN_EXPECT_CU_TRANSPORT=$CU_TRANSPORT" \
+  "${DOCKER_BAZEL_ARGS[@]}" \
   -v "$WORK:/work" -v "$out:/out" \
   -v "$SEED_ROOT/disk-cache:/bcache/disk" \
   -v "$SEED_ROOT/repo-cache:/bcache/repo" \

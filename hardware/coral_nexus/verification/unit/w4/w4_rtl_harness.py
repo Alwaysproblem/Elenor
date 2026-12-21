@@ -39,6 +39,10 @@ import gen_memory_params as memory_params  # noqa: E402
 RTL = H / "rtl/memory"
 MUTANTS = H / "verification/unit/w4/mutants"
 CACHE = REPO / "out/coral_nexus/cache/w2_bazel"
+PREBUILT_VERILATOR_CANDIDATES = (
+  REPO / "out/coral_nexus/cache/cn_abi_stub/verilator-5.052",
+  REPO / "out/coral_nexus/C017/build/verilator-5.052",
+)
 
 TOOLCHAIN = [
   "set -euo pipefail",
@@ -52,7 +56,17 @@ VERILATOR_READY = [
   "$BZL build $COMMON @verilator//:verilator_bin > /out/verilator-tool.log 2>&1",
   "VEXE=(/tmp/bazel-bin/external/*/verilator_bin)",
   'test "${#VEXE[@]}" -eq 1',
+  'export VEXE_BIN="${VEXE[0]}"',
   'export VERILATOR_ROOT="${VEXE[0]}.runfiles/$(basename "$(dirname "${VEXE[0]}")")"',
+  'test -f "$VERILATOR_ROOT/include/verilated.mk"',
+  "export VERILATOR_CXX=g++ VERILATOR_AR=ar VERILATOR_PYTHON3=python3",
+]
+PREBUILT_VERILATOR_READY = [
+  "VEXE=(/v5052/bin/verilator_bin)",
+  'export VEXE_BIN="${VEXE[0]}"',
+  '"$VEXE_BIN" --version > /out/verilator-tool.log 2>&1',
+  'grep -q "Verilator 5\\.052" /out/verilator-tool.log',
+  "export VERILATOR_ROOT=/v5052",
   'test -f "$VERILATOR_ROOT/include/verilated.mk"',
   "export VERILATOR_CXX=g++ VERILATOR_AR=ar VERILATOR_PYTHON3=python3",
 ]
@@ -115,7 +129,30 @@ def _label(bench: Bench, contexts: int | None, prefix: str) -> str:
   return f"{prefix}{suffix}-{bench.top}"
 
 
-def _compile_and_run(label: str, bench: Bench, root: str, contexts: int | None) -> list[str]:
+def _prebuilt_verilator() -> Path | None:
+  if os.environ.get("CN_HARNESS_USE_BAZEL_VERILATOR") == "1":
+    return None
+  for candidate in PREBUILT_VERILATOR_CANDIDATES:
+    if (candidate / "bin/verilator_bin").is_file() and (candidate / "include/verilated.mk").is_file():
+      return candidate
+  return None
+
+
+def _harness_jobs(spec: Slice) -> int:
+  if spec.service is not None:
+    return 1
+  raw = os.environ.get("CN_HARNESS_JOBS", "4")
+  try:
+    parsed = int(raw)
+  except ValueError as exc:
+    raise AssertionError(f"invalid CN_HARNESS_JOBS={raw!r}: expected positive integer") from exc
+  assert parsed >= 1, f"invalid CN_HARNESS_JOBS={raw!r}: must be >= 1"
+  return min(6, parsed)
+
+
+def _compile_and_run(
+  label: str, bench: Bench, root: str, contexts: int | None, *, vjobs: int = 4
+) -> list[str]:
   sources = " ".join(shlex.quote(f"{root}/{path}") for path in bench.sources)
   extra = " ".join(shlex.quote(path.format(contexts=contexts)) for path in bench.extra_sources)
   gen = "" if contexts is None else f"-GCONTEXT_COUNT={contexts} "
@@ -123,7 +160,7 @@ def _compile_and_run(label: str, bench: Bench, root: str, contexts: int | None) 
   run_args = " ".join(shlex.quote(arg.format(label=label)) for arg in bench.run_args)
   return [
     "rc=0",
-    f'"${{VEXE[0]}}" --binary --timing --assert -j 4 --top-module {bench.top} {gen}{args} '
+    f'"$VEXE_BIN" --binary --timing --assert -j {vjobs} --top-module {bench.top} {gen}{args} '
     f"--Mdir /out/obj-{label} {sources} {extra} > /out/{label}.build.log 2>&1 || rc=$?",
     f'printf "%s\\n" "$rc" > /out/{label}.build.rc',
     f"if (( rc == 0 )); then timeout {bench.timeout_s} /out/obj-{label}/V{bench.top} {run_args} "
@@ -164,44 +201,68 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
   before = _sha(sorted(required))
   (evidence / "source-sha256.json").write_text(json.dumps(before, indent=2) + "\n")
 
-  materialize = subprocess.run(
-    [
-      sys.executable,
-      str(H / "scripts/lib/sources_tool.py"),
-      "materialize",
-      "--lock",
-      str(H / "env/sources.lock"),
-      "--sources",
-      "coralnpu",
-      "--out",
-      str(work),
-    ],
-    capture_output=True,
-    text=True,
-    check=False,
+  steps = (*spec.pre_toolchain_steps, *spec.post_toolchain_steps)
+  needs_bazel = any("$BZL" in s or "bazel" in s for s in steps)
+  needs_work_tree = (
+    needs_bazel
+    or bool(steps)
+    or any(
+      "/work/" in x or "nexus/" in x for b in (*spec.benches, spec.mutant_bench) for x in b.extra_sources
+    )
   )
-  (evidence / "materialize.log").write_text(materialize.stdout + materialize.stderr)
-  assert materialize.returncode == 0, materialize.stderr
-  for name in ("disk", "repo", "vendor"):
-    assert (CACHE / name).is_dir(), f"missing pinned offline Bazel cache {name}"
+  prebuilt = None if needs_bazel else _prebuilt_verilator()
 
-  script = [*TOOLCHAIN, *spec.pre_toolchain_steps, *VERILATOR_READY, *spec.post_toolchain_steps]
+  if needs_work_tree:
+    materialize = subprocess.run(
+      [
+        sys.executable,
+        str(H / "scripts/lib/sources_tool.py"),
+        "materialize",
+        "--lock",
+        str(H / "env/sources.lock"),
+        "--sources",
+        "coralnpu",
+        "--out",
+        str(work),
+      ],
+      capture_output=True,
+      text=True,
+      check=False,
+    )
+    (evidence / "materialize.log").write_text(materialize.stdout + materialize.stderr)
+    assert materialize.returncode == 0, materialize.stderr
+  else:
+    (work / "coralnpu").mkdir(parents=True, exist_ok=True)
+    (evidence / "materialize.log").write_text("skipped: pure-SV slice without /work/coralnpu references\n")
+
+  if prebuilt is None:
+    for name in ("disk", "repo", "vendor"):
+      assert (CACHE / name).is_dir(), f"missing pinned offline Bazel cache {name}"
+
+  verilator_setup = VERILATOR_READY if prebuilt is None else PREBUILT_VERILATOR_READY
+  script = [*TOOLCHAIN, *spec.pre_toolchain_steps, *verilator_setup, *spec.post_toolchain_steps]
+  parallel_jobs = _harness_jobs(spec)
+  vjobs = 3 if parallel_jobs > 1 else 4
+  case_scripts: list[tuple[str, list[str]]] = []
   negative = []
   mutant_contexts = spec.mutant_contexts if spec.mutant_contexts is not None else requested
   for index, patch in enumerate(mutants):
     label = f"red-{index}"
     variant = f"/out/variant-{index}"
     patch_path = shlex.quote(f"/mutants/{patch.name}")
-    script.extend(
-      [
-        f"cp -a /rtl {variant}",
-        f"git -C {variant} apply --check {patch_path} > /out/{label}.patch.log 2>&1",
-        f"git -C {variant} apply {patch_path} >> /out/{label}.patch.log 2>&1",
-        *_compile_and_run(
-          label, spec.mutant_bench, variant, mutant_contexts if spec.mutant_bench.contexts else None
-        ),
-      ]
-    )
+    cmds = [
+      f"cp -a /rtl {variant}",
+      f"git -C {variant} apply --check {patch_path} > /out/{label}.patch.log 2>&1",
+      f"git -C {variant} apply {patch_path} >> /out/{label}.patch.log 2>&1",
+      *_compile_and_run(
+        label,
+        spec.mutant_bench,
+        variant,
+        mutant_contexts if spec.mutant_bench.contexts else None,
+        vjobs=vjobs,
+      ),
+    ]
+    case_scripts.append((label, cmds))
     negative.append({"label": label, "patch": patch.name})
   positive = []
   for bench in spec.benches:
@@ -209,11 +270,24 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
       if contexts is not None and contexts not in counts:
         continue
       label = _label(bench, contexts, "green")
-      script.extend(_compile_and_run(label, bench, "/rtl", contexts))
+      case_scripts.append((label, _compile_and_run(label, bench, "/rtl", contexts, vjobs=vjobs)))
       positive.append({"label": label, "top": bench.top, "context_count": contexts})
+  if parallel_jobs == 1:
+    for _label_name, cmds in case_scripts:
+      script.extend(cmds)
+  else:
+    case_paths: list[str] = []
+    for idx, (label, cmds) in enumerate(case_scripts):
+      fname = f"case-{idx:03d}-{label}.sh"
+      (evidence / fname).write_text("\n".join(["set -euo pipefail", *cmds]) + "\n")
+      case_paths.append(shlex.quote(f"/out/{fname}"))
+    script.append(f"printf '%s\\n' {' '.join(case_paths)} | xargs -r -n 1 -P {parallel_jobs} bash")
   (evidence / "run.sh").write_text("\n".join(script) + "\n")
 
   image = json.loads((H / "env/image.lock").read_text())["tag"]
+  tool_mount = (
+    ["-v", f"{CACHE.resolve()}:/bcache"] if prebuilt is None else ["-v", f"{prebuilt.resolve()}:/v5052:ro"]
+  )
   command = [
     "docker",
     "run",
@@ -223,8 +297,7 @@ def run_slice(spec: Slice, tmp_path_factory: pytest.TempPathFactory) -> dict[str
     f"{os.getuid()}:{os.getgid()}",
     "-e",
     "HOME=/tmp",
-    "-v",
-    f"{CACHE.resolve()}:/bcache",
+    *tool_mount,
     "-v",
     f"{work.resolve()}:/work",
     "-v",

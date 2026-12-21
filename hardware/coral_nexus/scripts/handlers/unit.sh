@@ -35,13 +35,26 @@ sys.path.insert(0, str(root / "hardware/coral_nexus/scripts/lib"))
 from sources_tool import load_yaml_limited  # noqa: E402
 
 registry = load_yaml_limited(root / "hardware/coral_nexus/scripts/commands.yaml")
-entry = registry["commands"]["unit"]["suites"][suite]
-print("\n".join(entry["tests"]))
+seen: set[str] = set()
+ordered: list[str] = []
+for name in suite.split(","):
+  entry = registry["commands"]["unit"]["suites"][name]
+  for test in entry["tests"]:
+    if test not in seen:
+      seen.add(test)
+      ordered.append(test)
+print("\n".join(ordered))
 PY
 )"
 [ -n "$tests" ] || { echo "error: suite $suite has no tests registered" >&2; exit 3; }
 
-CN_UNIT_CONFIG="$config" conda run -n elenor-validator python -m pytest -n0 -q $tests \
+jobs="${CN_UNIT_JOBS:-0}"
+case "$jobs" in
+  auto|[0-9]|[1-9][0-9]*) ;;
+  *) echo "error: unit: invalid CN_UNIT_JOBS=$jobs" >&2; exit 2 ;;
+esac
+
+CN_UNIT_CONFIG="$config" conda run -n elenor-validator python -m pytest -n "$jobs" -q $tests \
   --basetemp "$out/pytest" \
   > "$out/pytest.log" 2>&1
 rc=$?
