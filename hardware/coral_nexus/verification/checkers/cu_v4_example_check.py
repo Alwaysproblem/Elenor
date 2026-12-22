@@ -23,7 +23,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,10 @@ from hardware.coral_nexus.verification.checkers.cu_v4_general_check import (
   _resolve_owner,
   _slot_policies_and_bases,
 )
-from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
+from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import (
+  W1_TILE_GLOBAL_KINDS,
+  iter_v4_probe_stream,
+)
 from hardware.coral_nexus.verification.checkers.cu_v4_regrade import _FRAME_CPU_BASE
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import (
   _UOP_HEADER_KEYS,
@@ -201,6 +204,7 @@ def _pair_falu_active_elements(
   split_edge_by_owner: Mapping[tuple[int, int], int] | None = None,
   split_cvt_out: dict[tuple[int, int], list[int]] | None = None,
   relu_intervals_out: dict[tuple[int, int], list[tuple[int, int]]] | None = None,
+  on_return: Callable[[tuple[int, int], int, int, int, int], None] | None = None,
 ) -> dict[tuple[int, int], dict[int, int]]:
   """Stream `rvv_falu_uop.jsonl` in O(1) memory, pair issue/return 1-to-1, sum active elements."""
   uop_path = probe_dir / "rvv_falu_uop.jsonl"
@@ -362,6 +366,8 @@ def _pair_falu_active_elements(
               and iss_edge > split_edge_by_owner[owner]
             ):
               relu_intervals_out[owner].append((iss_edge, edge))
+          if on_return is not None:
+            on_return(owner, utype, iss_edge, edge, n_elems)
   except OSError as exc:
     raise CaptureError("INCOMPLETE", f"cannot read rvv_falu_uop.jsonl: {exc}") from exc
 
@@ -2779,11 +2785,1523 @@ def verify_ex4_vs_pure_matmul_and_signed_zero(
   }
 
 
+def _resolve_ex5_layout_and_events(
+  policy: Mapping[str, Any], frame_env: Mapping[str, Any], frame_offsets: Mapping[str, int] | None
+) -> dict[str, Any]:
+  """Dynamically resolve Ex5 external/scratch Frame offsets and event IDs from policy + frame_envelope."""
+  bindings = list(policy["bindings"])
+  b_by_name = {str(b["name"]): idx for idx, b in enumerate(bindings)}
+  for req in ("A", "B", "D", "W", "Y"):
+    if req not in b_by_name:
+      fail(f"Ex5 policy missing required external binding {req!r}")
+
+  actions = list(policy["actions"])
+  in_moves_by_name: dict[str, dict[str, Any]] = {}
+  out_moves: list[dict[str, Any]] = []
+  phase_events: list[int] = []
+  chain_events: list[int] = []
+  for act in actions:
+    kind = act.get("kind")
+    if kind == "move":
+      bname = str(bindings[int(act["binding"])]["name"])
+      if act["direction"] == "l2_to_frame":
+        if bname in in_moves_by_name:
+          fail(f"Ex5 policy has duplicate inbound MOVE for {bname}")
+        in_moves_by_name[bname] = dict(act)
+      elif act["direction"] == "frame_to_l2":
+        out_moves.append(dict(act))
+      else:
+        fail(f"Ex5 policy unexpected MOVE direction {act['direction']!r}")
+    elif kind == "phase":
+      phase_events.append(int(act["event"]))
+    elif kind == "chain":
+      chain_events.append(int(act["event"]))
+
+  if set(in_moves_by_name) != {"A", "B", "D", "W"}:
+    fail(f"Ex5 policy must have inbound MOVEs for A,B,D,W; got {sorted(in_moves_by_name)}")
+  if len(out_moves) != 1 or str(bindings[int(out_moves[0]["binding"])]["name"]) != "Y":
+    fail(f"Ex5 policy must have exactly 1 outbound MOVE for Y; got {out_moves}")
+  if len(phase_events) != 2 or len(chain_events) != 4:
+    fail(f"Ex5 policy must have 2 phases and 4 chains; got {len(phase_events)}, {len(chain_events)}")
+
+  offsets: dict[str, int] = {
+    "A": int(in_moves_by_name["A"]["frame_offset"]),
+    "B": int(in_moves_by_name["B"]["frame_offset"]),
+    "D": int(in_moves_by_name["D"]["frame_offset"]),
+    "W": int(in_moves_by_name["W"]["frame_offset"]),
+    "Y": int(out_moves[0]["frame_offset"]),
+  }
+  lengths: dict[str, int] = {
+    "A": int(in_moves_by_name["A"]["byte_length"]),
+    "B": int(in_moves_by_name["B"]["byte_length"]),
+    "D": int(in_moves_by_name["D"]["byte_length"]),
+    "W": int(in_moves_by_name["W"]["byte_length"]),
+    "Y": int(out_moves[0]["byte_length"]),
+  }
+
+  # Collect declared scratch regions from frame_envelope (named l1:5..l1:8, never hardcoded offsets).
+  scratch_1024: list[int] = []
+  scratch_64: list[int] = []
+  for r in frame_env.get("regions", ()):
+    if str(r.get("kind", "")) != "scratch":
+      continue
+    sz = int(r["size_bytes"])
+    off = int(r["offset"])
+    if sz == 1024:
+      scratch_1024.append(off)
+    elif sz == 64:
+      scratch_64.append(off)
+    else:
+      fail(f"Ex5 unexpected scratch region size {sz} at Frame {off}")
+  if len(scratch_1024) != 3 or len(scratch_64) > 1:
+    fail(
+      f"Ex5 frame_envelope expected 3x1024 B (+ optional 1x64 B) scratch regions, "
+      f"got 1024B={scratch_1024}, 64B={scratch_64}"
+    )
+
+  if frame_offsets is not None:
+    for key in ("C", "T", "TK"):
+      if key not in frame_offsets:
+        fail(f"frame_offsets override missing required key {key!r}")
+      offsets[key] = int(frame_offsets[key])
+      lengths[key] = 1024
+    if "wide" in frame_offsets:
+      offsets["wide"] = int(frame_offsets["wide"])
+      lengths["wide"] = 64
+  elif scratch_64:
+    offsets["wide"] = scratch_64[0]
+    lengths["wide"] = 64
+
+  return {
+    "offsets": offsets,
+    "lengths": lengths,
+    "scratch_1024": tuple(scratch_1024),
+    "explicit_scratch": frame_offsets is not None,
+    "in_move_events": {k: int(v["event"]) for k, v in in_moves_by_name.items()},
+    "out_y_event": int(out_moves[0]["event"]),
+    "phase_events": tuple(phase_events),
+    "chain_events": tuple(chain_events),
+    "has_wide": "wide" in offsets,
+  }
+
+
+def _verify_ex5_policy_dag(policy: Mapping[str, Any], *, stage2_preload: bool) -> None:
+  """Verify Ex5 2-phase 4-chain policy DAG, shared local TK, intermediate narrow_rne, and last_use."""
+  chains = list(policy.get("chains", ()))
+  if len(chains) != 4:
+    fail(f"Ex5 policy expected 4 chains, got {len(chains)}")
+  for idx, (exp_phase, ch) in enumerate(zip((0, 0, 1, 1), chains, strict=True)):
+    if int(ch.get("phase", -1)) != exp_phase:
+      fail(f"Ex5 chains[{idx}].phase={ch.get('phase')} != expected {exp_phase}")
+    exp_src = "preload" if (stage2_preload and idx >= 2) else "vrf"
+    if str(ch.get("source")) != exp_src:
+      fail(f"Ex5 chains[{idx}].source={ch.get('source')!r} != expected {exp_src!r}")
+    if int(ch.get("m", 0)) != 16 or int(ch.get("n", 0)) != 16 or int(ch.get("k", 0)) != 32:
+      fail(f"Ex5 chains[{idx}] geometry ({ch.get('m')},{ch.get('n')},{ch.get('k')}) != (16,16,32)")
+
+  chain_inputs = list(policy.get("chain_inputs", ()))
+  values = list(policy.get("values", ()))
+  outputs = list(policy.get("outputs", ()))
+  if len(chain_inputs) != 4 or len(outputs) != 2:
+    fail(f"Ex5 policy expected 4 chain_inputs and 2 outputs, got {len(chain_inputs)}, {len(outputs)}")
+
+  if chain_inputs[2].get("a_src") != "local" or chain_inputs[3].get("a_src") != "local":
+    fail(f"Ex5 Stage 2 chains must declare local TK input: {chain_inputs[2:]}")
+  if chain_inputs[2].get("b_src") != "external" or chain_inputs[3].get("b_src") != "external":
+    fail(f"Ex5 Stage 2 chains must declare external W input: {chain_inputs[2:]}")
+  tk_vid = int(chain_inputs[2]["a"])
+  if int(chain_inputs[3]["a"]) != tk_vid:
+    fail(
+      f"Ex5 Stage 2 chains must share identical TK value_id: c2.a={tk_vid} != c3.a={chain_inputs[3]['a']}"
+    )
+  tk_node = values[tk_vid]
+  if tk_node.get("op") != "concat" or int(tk_node.get("axis", -1)) != 0 or len(tk_node.get("in", ())) != 2:
+    fail(f"Ex5 shared TK node {tk_vid} must be concat(..., axis=0), got {tk_node}")
+
+  for half, tr_vid in enumerate(tk_node["in"]):
+    tr_node = values[int(tr_vid)]
+    if tr_node.get("op") != "transpose" or len(tr_node.get("in", ())) != 1:
+      fail(f"Ex5 TK input {half} must be transpose, got {tr_node}")
+    t_narrow = values[int(tr_node["in"][0])]
+    if t_narrow.get("op") != "narrow_rne" or len(t_narrow.get("in", ())) != 1:
+      fail(f"Ex5 T[{half}] must end with narrow_rne (elided intermediate narrow), got {t_narrow}")
+    fadd_node = values[int(t_narrow["in"][0])]
+    if fadd_node.get("op") != "fadd" or len(fadd_node.get("in", ())) != 2:
+      fail(f"Ex5 T[{half}] must be fadd(widen(C), widen(D)), got {fadd_node}")
+    w_nodes = [values[int(x)] for x in fadd_node["in"]]
+    if any(w.get("op") != "widen_bf16_fp32" or len(w.get("in", ())) != 1 for w in w_nodes):
+      fail(f"Ex5 fadd[{half}] inputs must both be widen_bf16_fp32, got {w_nodes}")
+    leaf_ops = [values[int(w["in"][0])] for w in w_nodes]
+    c_narrows = [n for n in leaf_ops if n.get("op") == "narrow_rne"]
+    d_binds = [n for n in leaf_ops if n.get("op") == "binding_in"]
+    if len(c_narrows) != 1 or len(d_binds) != 1:
+      fail(f"Ex5 fadd[{half}] must combine narrow_rne(chain_acc({half})) + binding_in(D), got {leaf_ops}")
+    c_acc = values[int(c_narrows[0]["in"][0])]
+    if c_acc.get("op") != "chain_acc" or int(c_acc.get("chain", -1)) != half:
+      fail(f"Ex5 C[{half}] must come from chain_acc(chain={half}), got {c_acc}")
+
+  for half, out_spec in enumerate(outputs):
+    y_narrow = values[int(out_spec["value_id"])]
+    if y_narrow.get("op") != "narrow_rne" or len(y_narrow.get("in", ())) != 1:
+      fail(f"Ex5 output[{half}] must be narrow_rne(chain_acc({2 + half})), got {y_narrow}")
+    y_acc = values[int(y_narrow["in"][0])]
+    if y_acc.get("op") != "chain_acc" or int(y_acc.get("chain", -1)) != 2 + half:
+      fail(f"Ex5 output[{half}] must trace to chain_acc(chain={2 + half}), got {y_acc}")
+
+  lu_pol = policy.get("last_use")
+  if (
+    not isinstance(lu_pol, Mapping)
+    or lu_pol.get("mode") != "final_matrix_wait"
+    or int(lu_pol.get("final_phase", -1)) != 1
+  ):
+    fail(f"Ex5 policy must declare last_use final_matrix_wait on final_phase=1, got {lu_pol}")
+
+
+def _verify_ex5_falu_three_phase_split(
+  probe_dir: Path,
+  *,
+  last_edge: int,
+  owners: set[tuple[int, int]],
+  owners_lo16: Mapping[tuple[int, int], tuple[int, int]],
+  rel0_edge: Mapping[tuple[int, int], int],
+  open1_edge: Mapping[tuple[int, int], int],
+  tile_lu_edge: Mapping[tuple[int, int], int],
+) -> tuple[
+  dict[tuple[int, int], dict[int, int]],
+  dict[tuple[int, int], tuple[int, int, int]],
+  dict[tuple[int, int], set[int]],
+]:
+  """Stream `rvv_falu_uop.jsonl` via `_pair_falu_active_elements` and check Ex5's 3-phase split."""
+  cvt_split: dict[tuple[int, int], list[int]] = {p: [0, 0, 0] for p in owners}
+  falu_edges: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
+
+  def _on_ret(owner: tuple[int, int], utype: int, iss_edge: int, edge: int, n_elems: int) -> None:
+    r0 = rel0_edge[owner]
+    o1 = open1_edge[owner]
+    lu = tile_lu_edge[owner]
+    if utype == FALU_FMA:
+      if not (r0 < iss_edge <= edge < o1):
+        fail(
+          f"rvv_falu_uop: owner {owner} FALU_FMA [{iss_edge},{edge}] outside "
+          f"mid-phase Add window ({r0}, {o1})"
+        )
+    elif utype == FALU_CVT:
+      if edge < r0:
+        cvt_split[owner][0] += n_elems
+      elif r0 < iss_edge <= edge < o1:
+        cvt_split[owner][1] += n_elems
+      elif o1 < iss_edge <= edge < lu:
+        cvt_split[owner][2] += n_elems
+      else:
+        fail(
+          f"rvv_falu_uop: owner {owner} FALU_CVT [{iss_edge},{edge}] straddles phase boundary "
+          f"(rel0={r0}, open1={o1}, tile_lu={lu})"
+        )
+
+  elems = _pair_falu_active_elements(
+    probe_dir,
+    last_edge=last_edge,
+    owners=owners,
+    owners_lo16=owners_lo16,
+    edges_out=falu_edges,
+    on_return=_on_ret,
+  )
+  return elems, {p: (v[0], v[1], v[2]) for p, v in cvt_split.items()}, falu_edges
+
+
+def verify_ex5_matmul_add_matmul(
+  dest: Path,
+  launch: V4Launch,
+  report: Mapping[str, Any],
+  *,
+  expected_intermediates_by_ctx: Mapping[int, Mapping[str, bytes]],
+  frame_offsets: Mapping[str, int] | None = None,
+  stage2_preload: bool = False,
+  include_full_tk_table: bool = False,
+  require_dual_overlap: bool = False,
+  require_cross_owner_vme_overlap: bool = False,
+  require_all_four_instances: bool = False,
+) -> dict[str, Any]:
+  """Verify Ex5 (`cu_n4_matmul_add_matmul`) VRF, Stage 2 PRELOAD, or alt-layout live N=4 runs.
+
+  Implements all Plan §4.2, §5.1-§5.4, §6 (`EX5/TK`), §7.1-§7.2, and CP1/2 BLOCKER-1..4 / CONCERN-1..6
+  invariants in O(1) streaming memory without hardcoding Ex5 Frame offsets, action IDs, or registers.
+  """
+  _require_v4_dual_slots(report)
+  normal = dest / "normal"
+  passive = dest / "passive"
+  probe_dir, probe_req, passive_run, instances, last_edge = _load_probe_context(
+    passive,
+    last_edge=int(report["probe_bundle"]["last_edge"]),
+    instances=int(report["probe_bundle"]["instances"]),
+    run_id=str(report["probe_bundle"]["run"]),
+  )
+  window = read_pair_window(normal, passive)
+  owners, owners_lo32, owners_lo16, slot_by_owner = _build_owner_maps(report)
+  policies, text_bases, slot_text = _slot_policies_and_bases(launch)
+
+  owner_by_task_key: dict[tuple[int, int, int, int, int], tuple[int, int]] = {}
+  for adm in events(window, "admissions"):
+    own = adm["owner"]
+    pair = (int(own["ctx_slot"]), int(own["ctx_generation"]))
+    owner_by_task_key[_task_key_tuple(own["task_key"])] = pair
+  if set(owner_by_task_key.values()) != owners:
+    fail(f"admissions task_key map mismatch: {sorted(owner_by_task_key.values())} != {sorted(owners)}")
+
+  # 1. Policy DAG & dynamic layout/event resolution per active slot (zero hardcoded Ex5 offsets).
+  slot_layouts: dict[str, dict[str, Any]] = {}
+  for slot in sorted(set(slot_by_owner.values())):
+    pol = policies[slot]
+    _verify_ex5_policy_dag(pol, stage2_preload=stage2_preload)
+    pkg_kernel = launch.program.release.packages[slot].view["binding_manifest"]["kernels"][0]
+    slot_layouts[slot] = _resolve_ex5_layout_and_events(pol, pkg_kernel["frame_envelope"], frame_offsets)
+
+  # 2. MFE W6 stream: 4 inbound MOVEs (A,B,D,W = 6,144 B) + 1 outbound Y (1,024 B), <= 1 in-flight/dir,
+  #    exact terminal_id == wait_event matching, 0-index-safe w_move_txn, Stage 1 & Stage 2 chain waits.
+  mfe_in_moves: dict[tuple[int, int], list[tuple[int, int, int, int, int]]] = {p: [] for p in owners}
+  mfe_out_moves: dict[tuple[int, int], list[tuple[int, int, int, int, int]]] = {p: [] for p in owners}
+  submit_tid_info: dict[tuple[tuple[int, int], int], tuple[str, int, int, int]] = {}
+  inflight_moves: dict[tuple[tuple[int, int], str], set[int]] = defaultdict(set)
+  max_inflight_by_dir: dict[tuple[tuple[int, int], str], int] = defaultdict(int)
+  completed_move_txns: set[tuple[tuple[int, int], int]] = set()
+  w_move_txn: dict[tuple[int, int], int] = {}
+  wait_release_by_event: dict[tuple[int, int], dict[int, int]] = {p: {} for p in owners}
+  last_y_ack_edge: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  first_y_submit_edge: dict[tuple[int, int], int] = {}
+  mfe_engine_edges: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
+
+  for row in iter_v4_probe_stream(
+    probe_dir / "mfe_w6.jsonl",
+    stream="mfe_w6",
+    request_bounds=probe_req["streams"]["mfe_w6"],
+    run=passive_run,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "mfe_w6.owner")
+    evk = str(row["event_kind"])
+    direction = str(row["direction"])
+    edge = int(row["edge"])
+    mfe_engine_edges[pair].add(edge)
+    foff = int(row["frame_offset"])
+    blen = int(row["byte_length"])
+    tid = _parse_int_or_hex(row["terminal_id"], "mfe_w6.terminal_id")
+    txn = _parse_int_or_hex(row["txn_id"], "mfe_w6.txn_id")
+    lay = slot_layouts[slot_by_owner[pair]]
+    offs = lay["offsets"]
+    lens = lay["lengths"]
+
+    if evk == "submit":
+      if direction == "inbound":
+        mfe_in_moves[pair].append((edge, foff, blen, tid, txn))
+        if foff == offs["W"] and blen == lens["W"]:
+          w_move_txn[pair] = txn
+      elif direction == "outbound":
+        if foff != offs["Y"] or blen != lens["Y"]:
+          fail(
+            f"intermediate_C_T_TK_external_move: owner {pair} outbound MOVE "
+            f"[{foff},+{blen}) != Y [{offs['Y']},+{lens['Y']})"
+          )
+        mfe_out_moves[pair].append((edge, foff, blen, tid, txn))
+        if pair not in first_y_submit_edge or edge < first_y_submit_edge[pair]:
+          first_y_submit_edge[pair] = edge
+      else:
+        fail(f"mfe_w6 owner {pair}: unexpected submit direction {direction!r}")
+      submit_tid_info[(pair, tid)] = (direction, foff, blen, txn)
+      inflight_moves[(pair, direction)].add(tid)
+      cur_cnt = len(inflight_moves[(pair, direction)])
+      if cur_cnt > max_inflight_by_dir[(pair, direction)]:
+        max_inflight_by_dir[(pair, direction)] = cur_cnt
+      if cur_cnt > 1:
+        fail(
+          f"ten_descriptor_mfe_overflow: owner {pair} had {cur_cnt} concurrent in-flight "
+          f"{direction} MFE moves at edge {edge} (limit 1)"
+        )
+    elif evk in ("remote_write_ack", "terminal_store"):
+      sinfo = submit_tid_info.get((pair, tid))
+      if evk == "remote_write_ack" and direction == "outbound" and int(row["remote_ack"]) == 1:
+        if edge > last_y_ack_edge[pair]:
+          last_y_ack_edge[pair] = edge
+      if evk == "terminal_store" and sinfo is not None:
+        sdir, _sfoff, _sblen, stxn = sinfo
+        inflight_moves[(pair, sdir)].discard(tid)
+        completed_move_txns.add((pair, stxn))
+    elif evk == "wait_release":
+      we_raw = row.get("wait_event")
+      if we_raw is None:
+        fail(f"mfe_w6 owner {pair}: wait_release missing wait_event at edge {edge}")
+      we_id = _parse_int_or_hex(we_raw, "mfe_w6.wait_event")
+      if int(row.get("w6_state", 0)) != 1:
+        fail(f"mfe_w6 owner {pair}: wait_release w6_state={row.get('w6_state')} != 1 at edge {edge}")
+      if we_id != tid:
+        fail(f"mfe_w6 owner {pair}: wait_release wait_event 0x{we_id:x} != terminal_id 0x{tid:x}")
+      sinfo = submit_tid_info.get((pair, we_id))
+      if sinfo is not None:
+        inflight_moves[(pair, sinfo[0])].discard(we_id)
+        completed_move_txns.add((pair, sinfo[3]))
+      local_ev = we_id >> 32
+      prev_ev = wait_release_by_event[pair].get(local_ev)
+      if prev_ev is None or edge > prev_ev:
+        wait_release_by_event[pair][local_ev] = edge
+
+  for pair in sorted(owners):
+    lay = slot_layouts[slot_by_owner[pair]]
+    offs = lay["offsets"]
+    lens = lay["lengths"]
+    got_in = {(foff, blen) for _e, foff, blen, _t, _tx in mfe_in_moves[pair]}
+    want_in = {(offs[k], lens[k]) for k in ("A", "B", "D", "W")}
+    if len(mfe_in_moves[pair]) != 4 or got_in != want_in:
+      fail(
+        f"ten_descriptor_mfe_overflow: owner {pair} inbound MOVEs {sorted(got_in)} "
+        f"(count={len(mfe_in_moves[pair])}) != expected {sorted(want_in)}"
+      )
+    if len(mfe_out_moves[pair]) != 1:
+      fail(
+        f"intermediate_C_T_TK_external_move: owner {pair} expected 1 outbound Y MOVE, "
+        f"got {len(mfe_out_moves[pair])}"
+      )
+    if pair not in w_move_txn:
+      fail(f"mfe_w6: owner {pair} missing W inbound submit txn_id")
+    for k, ev_id in lay["in_move_events"].items():
+      if ev_id not in wait_release_by_event[pair]:
+        fail(f"mfe_w6: owner {pair} missing wait_release for inbound {k} (event {ev_id})")
+    for ch_ev in lay["chain_events"]:
+      if ch_ev not in wait_release_by_event[pair]:
+        fail(f"mfe_w6: owner {pair} missing wait_release for chain event {ch_ev}")
+    if lay["out_y_event"] not in wait_release_by_event[pair]:
+      fail(f"mfe_w6: owner {pair} missing wait_release for outbound Y (event {lay['out_y_event']})")
+
+  if len(completed_move_txns) != 5 * len(owners):
+    fail(
+      f"ten_descriptor_mfe_overflow: expected {5 * len(owners)} distinct completed MFE move txns, "
+      f"got {len(completed_move_txns)}"
+    )
+
+  # 3. W1 2-phase & per-owner mid-Ex5 retention + global conservation (BLOCKER-4).
+  w1_rows: list[dict[str, Any]] = []
+  phase_opens: dict[tuple[int, int], list[tuple[int, int]]] = {p: [] for p in owners}
+  phase_rels: dict[tuple[int, int], list[tuple[int, int]]] = {p: [] for p in owners}
+  lu_commits: dict[tuple[int, int], list[tuple[int, int]]] = {p: [] for p in owners}
+  lu_receipts: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  lu_acks: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  retires: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  owner_state: dict[tuple[int, int], str] = dict.fromkeys(owners, "none")
+  tile_owner_state: dict[tuple[int, int], str] = dict.fromkeys(owners, "none")
+  term_cap = 2 * instances + 8
+  peak_reserved_pairs = 0
+  peak_reserved_terminals = 0
+
+  for row in iter_v4_probe_stream(
+    probe_dir / "w1_budget.jsonl",
+    stream="w1_budget",
+    request_bounds=probe_req["streams"]["w1_budget"],
+    run=passive_run,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    w1_rows.append(row)
+    evk = str(row["event_kind"])
+    if evk in W1_TILE_GLOBAL_KINDS:
+      continue
+    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w1_budget.owner")
+    seq = int(row["seq"])
+    rp = int(row["reserved_pairs"])
+    fp = int(row["free_pairs"])
+    rt = int(row["reserved_terminals"])
+    ft = int(row["free_terminals"])
+    if rp + fp != instances or rt + ft != term_cap:
+      fail(f"w1_budget conservation violation at seq {seq}: pairs=({rp},{fp}) terms=({rt},{ft})")
+    if rp > peak_reserved_pairs:
+      peak_reserved_pairs = rp
+    if rt > peak_reserved_terminals:
+      peak_reserved_terminals = rt
+    if evk == "tile_phase_open":
+      if int(row["last_use_locked"]) != 0 or tile_owner_state.get(pair) != "active":
+        fail(f"early_w1_release_between_phases: owner {pair} tile_phase_open has last_use_locked=1")
+      tile_exp_rp = sum(2 for st in tile_owner_state.values() if st == "active")
+      tile_exp_rt = sum(
+        8 if st == "active" else 4 if st == "after_last_use" else 0 for st in tile_owner_state.values()
+      )
+      if rp != tile_exp_rp or rt != tile_exp_rt:
+        fail(
+          f"early_w1_release_between_phases: owner {pair} tile_phase_open at seq {seq} "
+          f"(pairs={rp}, terms={rt}) != expected (pairs={tile_exp_rp}, terms={tile_exp_rt})"
+        )
+      grant_id = _parse_int_or_hex(row["ticket_key"], "w1_budget.ticket_key")
+      phase_opens[pair].append((int(row["edge"]), grant_id))
+    elif evk == "tile_phase_release":
+      if int(row["last_use_locked"]) != 0 or tile_owner_state.get(pair) != "active":
+        fail(f"early_w1_release_between_phases: owner {pair} tile_phase_release has last_use_locked=1")
+      tile_exp_rp = sum(2 for st in tile_owner_state.values() if st == "active")
+      tile_exp_rt = sum(
+        8 if st == "active" else 4 if st == "after_last_use" else 0 for st in tile_owner_state.values()
+      )
+      if rp != tile_exp_rp or rt != tile_exp_rt:
+        fail(
+          f"early_w1_release_between_phases: owner {pair} tile_phase_release at seq {seq} "
+          f"(pairs={rp}, terms={rt}) != expected (pairs={tile_exp_rp}, terms={tile_exp_rt})"
+        )
+      pmask = _parse_int_or_hex(row["phase_grant_mask"], "w1_budget.phase_grant_mask")
+      if pmask.bit_count() != 2:
+        fail(f"w1_budget: owner {pair} tile_phase_release mask 0x{pmask:x} does not release 2 instances")
+      phase_rels[pair].append((int(row["edge"]), pmask))
+    elif evk == "tile_matrix_last_use_commit":
+      if int(row["last_use_locked"]) != 1:
+        fail(f"w1_budget: owner {pair} tile_matrix_last_use_commit missing last_use_locked=1")
+      lu_commits[pair].append((seq, int(row["edge"])))
+      owner_state[pair] = "after_last_use"
+      tile_owner_state[pair] = "after_last_use"
+    elif evk == "tile_retire":
+      owner_state[pair] = "retired"
+      tile_owner_state[pair] = "retired"
+    elif evk == "group_admit":
+      tile_owner_state[pair] = "active"
+      if all(st == "none" for st in owner_state.values()):
+        for ow in owners:
+          owner_state[ow] = "active"
+      else:
+        owner_state[pair] = "active"
+    elif evk == "group_last_use_receipt":
+      if int(row["last_use_locked"]) != 1:
+        fail(f"w1_budget: owner {pair} group_last_use_receipt missing last_use_locked=1")
+      lu_receipts[pair].append(seq)
+      owner_state[pair] = "after_last_use"
+    elif evk == "group_last_use_ack":
+      if int(row["last_use_locked"]) != 1:
+        fail(f"w1_budget: owner {pair} group_last_use_ack missing last_use_locked=1")
+      lu_acks[pair].append(seq)
+      owner_state[pair] = "after_last_use"
+    elif evk == "group_retire":
+      retires[pair].append(seq)
+      owner_state[pair] = "retired"
+
+    if evk in (
+      "group_admit",
+      "tile_matrix_last_use_commit",
+      "group_last_use_receipt",
+      "group_last_use_ack",
+      "tile_retire",
+      "group_retire",
+    ):
+      exp_rp = sum(2 for st in owner_state.values() if st == "active")
+      exp_rt = sum(
+        8 if st == "active" else 4 if st == "after_last_use" else 0 for st in owner_state.values()
+      )
+      if rp != exp_rp or rt != exp_rt:
+        fail(
+          f"w1_budget dual conservation mismatch at seq {seq} ({evk} owner {pair}): "
+          f"got (pairs={rp}, terms={rt}) != expected (pairs={exp_rp}, terms={exp_rt})"
+        )
+
+  w1_quota = check_v4_last_use_quota(w1_rows, instances=instances, require_early_overlap=False)
+  if len(owners) == 2 and (peak_reserved_pairs != 4 or peak_reserved_terminals != 16):
+    fail(
+      f"Ex5 dual mode failed simultaneous W1 co-residency: peak (pairs={peak_reserved_pairs}, "
+      f"terminals={peak_reserved_terminals}) != (4, 16)"
+    )
+
+  phase0_gen: dict[tuple[int, int], int] = {}
+  phase1_gen: dict[tuple[int, int], int] = {}
+  open0_edge: dict[tuple[int, int], int] = {}
+  rel0_edge: dict[tuple[int, int], int] = {}
+  open1_edge: dict[tuple[int, int], int] = {}
+  rel1_edge: dict[tuple[int, int], int] = {}
+  tile_lu_edge: dict[tuple[int, int], int] = {}
+  s1_wait_edge: dict[tuple[int, int], int] = {}
+  s2_wait_edge: dict[tuple[int, int], int] = {}
+
+  for pair in sorted(owners):
+    if len(phase_opens[pair]) != 2 or len(phase_rels[pair]) != 2:
+      fail(
+        f"same_phase_reopen_after_stage1_end: owner {pair} expected 2 phase opens and 2 releases, "
+        f"got opens={phase_opens[pair]}, rels={phase_rels[pair]}"
+      )
+    (o0, g0), (o1, g1) = phase_opens[pair]
+    (r0, _m0), (r1, _m1) = phase_rels[pair]
+    if not (g0 < g1):
+      fail(
+        f"same_phase_reopen_after_stage1_end: owner {pair} phase generations not strictly "
+        f"increasing ({g0}, {g1})"
+      )
+    if not (o0 < r0 < o1 < r1):
+      fail(f"owner {pair}: non-sequential 2-phase timeline open0={o0}, rel0={r0}, open1={o1}, rel1={r1}")
+    phase0_gen[pair] = g0
+    phase1_gen[pair] = g1
+    open0_edge[pair] = o0
+    rel0_edge[pair] = r0
+    open1_edge[pair] = o1
+    rel1_edge[pair] = r1
+
+    if (
+      len(lu_commits[pair]) != 1
+      or len(lu_receipts[pair]) != 1
+      or len(lu_acks[pair]) != 1
+      or len(retires[pair]) != 1
+    ):
+      fail(
+        f"early_w1_release_between_phases: owner {pair} expected exact 1 MATRIX_LAST_USE & retire, "
+        f"got commits={lu_commits[pair]}, receipts={lu_receipts[pair]}, "
+        f"acks={lu_acks[pair]}, retires={retires[pair]}"
+      )
+    c_seq, c_edge = lu_commits[pair][0]
+    if not (c_seq < lu_receipts[pair][0] < lu_acks[pair][0] < retires[pair][0]):
+      fail(f"owner {pair}: non-causal W1 last_use sequence")
+
+    lay = slot_layouts[slot_by_owner[pair]]
+    w_c0 = wait_release_by_event[pair][lay["chain_events"][0]]
+    w_c1 = wait_release_by_event[pair][lay["chain_events"][1]]
+    w_c2 = wait_release_by_event[pair][lay["chain_events"][2]]
+    w_c3 = wait_release_by_event[pair][lay["chain_events"][3]]
+    s1_wait_edge[pair] = max(w_c0, w_c1)
+    s2_wait_edge[pair] = max(w_c2, w_c3)
+    if not (r1 < c_edge and s2_wait_edge[pair] < c_edge):
+      fail(
+        f"premature_w1_release_mid_ex5: owner {pair} tile_matrix_last_use_commit at edge {c_edge} "
+        f"preceded Phase 1 release ({r1}) or Stage 2 wait ({s2_wait_edge[pair]})"
+      )
+    tile_lu_edge[pair] = c_edge
+
+  # 4. Passive boundary.json + services.json: 5 bound descriptors/owner (10 simultaneous in dual,
+  #    disjoint L2 backing_ids) + full Plan §5.2 common epilogue.
+  boundary = json.loads((passive / "boundary.json").read_text(encoding="utf-8"))
+  services = json.loads((passive / "services.json").read_text(encoding="utf-8"))
+  bind_counts: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  bind_descs: dict[tuple[int, int], list[dict[str, Any]]] = {p: [] for p in owners}
+  input_rel_edges: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  output_rdy_edges: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  retire_rdy_edges: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  retire_edges: dict[tuple[int, int], list[int]] = {p: [] for p in owners}
+  completion_recs: dict[tuple[int, int], list[tuple[int, str, int]]] = {p: [] for p in owners}
+
+  for msg in boundary.get("messages", ()):
+    mtype = msg.get("type")
+    fields = msg.get("fields")
+    if not isinstance(fields, dict):
+      continue
+    if mtype == "TASK_BIND":
+      p_ctx = (int(fields["ctx_slot"]), int(fields["ctx_generation"]))
+      if p_ctx in bind_counts:
+        bind_counts[p_ctx].append(int(fields["desc_count"]))
+      continue
+    if mtype == "TASK_BIND_DESC":
+      p_ctx = (int(fields["ctx_slot"]), int(fields["ctx_generation"]))
+      if p_ctx in bind_descs:
+        bind_descs[p_ctx].append(fields)
+      continue
+    if mtype not in ("PHASE_SIGNAL", "RETIRE_READY", "RETIRE", "TASK_COMPLETION"):
+      continue
+    tk = _task_key_tuple(fields)
+    msg_pair = owner_by_task_key.get(tk)
+    if msg_pair is None:
+      fail(f"boundary.json {mtype}: unrecognized task_key {tk}")
+    edge = int(msg["edge"])
+    if mtype == "PHASE_SIGNAL":
+      sig_dir = str(fields.get("direction", ""))
+      if sig_dir == "input_released":
+        input_rel_edges[msg_pair].append(edge)
+      elif sig_dir == "output_ready":
+        output_rdy_edges[msg_pair].append(edge)
+      else:
+        fail(f"boundary.json PHASE_SIGNAL owner {msg_pair}: unexpected direction {sig_dir!r}")
+    elif mtype == "RETIRE_READY":
+      retire_rdy_edges[msg_pair].append(edge)
+    elif mtype == "RETIRE":
+      retire_edges[msg_pair].append(edge)
+    elif mtype == "TASK_COMPLETION":
+      completion_recs[msg_pair].append(
+        (edge, str(fields.get("status", "")), int(fields.get("first_fault_ref", -1)))
+      )
+
+  private_l2 = list(services.get("private_l2", ()))
+  seen_backings: set[str] = set()
+  seen_allocs: set[str] = set()
+  l2_per_owner: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  for entry in private_l2:
+    ep = (int(entry["ctx_slot"]), int(entry["ctx_generation"]))
+    if ep not in l2_per_owner:
+      continue
+    bid_str = str(entry["backing_id"])
+    aid_str = str(entry["allocation_id"])
+    if bid_str in seen_backings or aid_str in seen_allocs:
+      fail(f"cross_context_tk_or_descriptor_aliasing: duplicate L2 backing/alloc {bid_str!r}/{aid_str!r}")
+    seen_backings.add(bid_str)
+    seen_allocs.add(aid_str)
+    l2_per_owner[ep] += 1
+
+  total_bound_descs = 0
+  epilogue_summary: dict[str, dict[str, int]] = {}
+  for pair in sorted(owners):
+    if bind_counts[pair] != [5] or len(bind_descs[pair]) != 5 or l2_per_owner[pair] != 5:
+      fail(
+        f"ten_descriptor_mfe_overflow: owner {pair} expected 5 bound descriptors & 5 disjoint L2 "
+        f"allocations, got bind_counts={bind_counts[pair]}, descs={len(bind_descs[pair])}, "
+        f"l2={l2_per_owner[pair]}"
+      )
+    desc_ids = {int(d["binding_id"]) for d in bind_descs[pair]}
+    if len(desc_ids) != 5:
+      fail(f"cross_context_tk_or_descriptor_aliasing: owner {pair} non-distinct binding_ids {desc_ids}")
+    total_bound_descs += 5
+
+    if (
+      len(input_rel_edges[pair]) != 1
+      or len(output_rdy_edges[pair]) != 1
+      or len(retire_rdy_edges[pair]) != 1
+      or len(retire_edges[pair]) != 1
+      or len(completion_recs[pair]) != 1
+    ):
+      fail(f"owner {pair}: incomplete Plan §5.2 common epilogue in boundary.json")
+    lay = slot_layouts[slot_by_owner[pair]]
+    max_in_wait = max(wait_release_by_event[pair][ev] for ev in lay["in_move_events"].values())
+    y_wait = wait_release_by_event[pair][lay["out_y_event"]]
+    e_in_rel = input_rel_edges[pair][0]
+    e_out_rdy = output_rdy_edges[pair][0]
+    e_ret_rdy = retire_rdy_edges[pair][0]
+    e_ret = retire_edges[pair][0]
+    e_comp, comp_status, comp_fault = completion_recs[pair][0]
+    if comp_status != "DONE" or comp_fault != 0:
+      fail(f"owner {pair}: TASK_COMPLETION status={comp_status!r} fault={comp_fault} != ('DONE', 0)")
+    if not (max_in_wait < e_in_rel < e_out_rdy):
+      fail(
+        f"owner {pair}: non-causal INPUT_RELEASED {e_in_rel} "
+        f"vs max_in_wait={max_in_wait}, out_rdy={e_out_rdy}"
+      )
+    if not (last_y_ack_edge[pair] < y_wait < e_out_rdy < e_ret_rdy < e_ret < e_comp):
+      fail(
+        f"owner {pair}: non-causal epilogue ack={last_y_ack_edge[pair]}, y_wait={y_wait}, "
+        f"out_rdy={e_out_rdy}, ret_rdy={e_ret_rdy}, ret={e_ret}, comp={e_comp}"
+      )
+    epilogue_summary[f"ctx{pair[0]}_gen{pair[1]}"] = {
+      "input_released_edge": e_in_rel,
+      "first_y_submit_edge": first_y_submit_edge[pair],
+      "last_y_ack_edge": last_y_ack_edge[pair],
+      "y_wait_release_edge": y_wait,
+      "output_ready_edge": e_out_rdy,
+      "retire_ready_edge": e_ret_rdy,
+      "retire_edge": e_ret,
+      "task_completion_edge": e_comp,
+    }
+
+  # 5. 4-chain matrix verification + earliest `compute` edge join per (owner, chain, kord).
+  tag_to_chain_ord: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
+  chain_kpair_counter: dict[tuple[tuple[int, int], int], int] = Counter()
+  for row in iter_v4_probe_stream(
+    probe_dir / "uce_issue.jsonl",
+    stream="uce_issue",
+    request_bounds=probe_req["streams"]["uce_issue"],
+    run=passive_run,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    if str(row["stage"]) != "e2_accept":
+      continue
+    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "uce_issue.owner")
+    slot = slot_by_owner[pair]
+    rel_pc = _parse_int_or_hex(row["pc"], "uce_issue.pc") - text_bases[slot]
+    op_row = _resolve_e2_op(policies[slot], slot_text[slot], rel_pc, instances=instances)
+    if op_row is not None and op_row.get("step") == "mac":
+      ch_idx = int(op_row["chain"])
+      ptag = _parse_int_or_hex(row["parent_tag"], "uce_issue.parent_tag")
+      kord = chain_kpair_counter[(pair, ch_idx)]
+      chain_kpair_counter[(pair, ch_idx)] += 1
+      tag_to_chain_ord[(pair, ptag)] = (ch_idx, kord)
+
+  chain_macs: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
+  chain_tags: dict[tuple[int, int], dict[int, set[int]]] = {p: defaultdict(set) for p in owners}
+  chain_phase_gens: dict[tuple[int, int], dict[int, set[int]]] = {p: defaultdict(set) for p in owners}
+  stage_instances: dict[tuple[int, int], dict[int, set[int]]] = {p: {0: set(), 1: set()} for p in owners}
+  stage_inst_compute_edges: dict[tuple[tuple[int, int], int, int], set[int]] = defaultdict(set)
+  owner_compute_edges: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
+  inst_compute_edges: dict[int, set[int]] = {i: set() for i in range(instances)}
+  all_active_instances: set[int] = set()
+  stage2_compute_first: dict[tuple[tuple[int, int], int, int], int] = {}
+  seen_mac_coords: set[tuple[tuple[int, int], int, int, int, int, int]] = set()
+
+  for row in iter_pair_rows(passive, window, instances=instances):
+    inst = uint(row, "instance", 4)
+    edge = int(row["edge"])
+    pg_raw = row.get("phase_generation")
+    pg = -1 if pg_raw is None else int(pg_raw)
+    row_owner_obj = row.get("owner")
+    row_owner: tuple[int, int] | None = None
+    if (
+      isinstance(row_owner_obj, dict) and "ctx_slot" in row_owner_obj and "ctx_generation" in row_owner_obj
+    ):
+      row_owner = _resolve_owner(row_owner_obj, owners, owners_lo32, owners_lo16, "edges.owner")
+    for comp in events(row, "compute"):
+      vlanes = int(comp.get("valid_lanes", 0))
+      if vlanes <= 0:
+        continue
+      if vlanes != 32:
+        fail(f"edges.jsonl edge {edge} inst {inst}: compute valid_lanes={vlanes} != 32")
+      tag_val = int(comp["tag"])
+      matched_owner = row_owner
+      if matched_owner is None or (matched_owner, tag_val) not in tag_to_chain_ord:
+        cands = [p for p in owners if (p, tag_val) in tag_to_chain_ord]
+        if len(cands) != 1:
+          fail(f"edges.jsonl edge {edge}: cannot resolve owner for compute tag 0x{tag_val:x}")
+        matched_owner = cands[0]
+      ch_idx, kord = tag_to_chain_ord[(matched_owner, tag_val)]
+      coord_key = (
+        matched_owner,
+        ch_idx,
+        tag_val,
+        int(comp.get("pe_block", 0)),
+        int(comp.get("strip", 0)),
+        int(comp.get("mt_index", 0)),
+      )
+      if coord_key in seen_mac_coords:
+        fail(f"edges.jsonl compute: duplicate MAC coord {coord_key}")
+      seen_mac_coords.add(coord_key)
+      chain_macs[matched_owner][ch_idx] += vlanes
+      chain_tags[matched_owner][ch_idx].add(tag_val)
+      chain_phase_gens[matched_owner][ch_idx].add(pg)
+      stage_id = 0 if ch_idx < 2 else 1
+      stage_instances[matched_owner][stage_id].add(inst)
+      stage_inst_compute_edges[(matched_owner, stage_id, inst)].add(edge)
+      owner_compute_edges[matched_owner].add(edge)
+      inst_compute_edges[inst].add(edge)
+      all_active_instances.add(inst)
+      if ch_idx in (2, 3):
+        ck = (matched_owner, ch_idx, kord)
+        prev = stage2_compute_first.get(ck)
+        if prev is None or edge < prev:
+          stage2_compute_first[ck] = edge
+
+  for pair in sorted(owners):
+    for ch_idx in range(4):
+      if chain_macs[pair][ch_idx] != 8192:
+        fail(
+          f"dropped_fanout_consumer: owner {pair} chain {ch_idx} effective MACs "
+          f"{chain_macs[pair][ch_idx]} != 8192"
+        )
+      if len(chain_tags[pair][ch_idx]) != 16:
+        fail(
+          f"owner {pair} chain {ch_idx}: expected 16 TK2 parent tags, got {len(chain_tags[pair][ch_idx])}"
+        )
+      want_pg = phase0_gen[pair] if ch_idx < 2 else phase1_gen[pair]
+      if chain_phase_gens[pair][ch_idx] != {want_pg}:
+        fail(
+          f"same_phase_reopen_after_stage1_end: owner {pair} chain {ch_idx} phase_generations "
+          f"{sorted(chain_phase_gens[pair][ch_idx])} != expected [{want_pg}]"
+        )
+    if len(stage_instances[pair][0]) != 2 or len(stage_instances[pair][1]) != 2:
+      fail(
+        f"owner {pair}: expected 2 distinct physical VME instances per phase, "
+        f"got stage0={sorted(stage_instances[pair][0])}, stage1={sorted(stage_instances[pair][1])}"
+      )
+    if sum(chain_macs[pair].values()) != 32768:
+      fail(f"owner {pair}: total MACs {sum(chain_macs[pair].values())} != 32768")
+
+  if require_all_four_instances and len(owners) == 2 and all_active_instances != {0, 1, 2, 3}:
+    fail(f"Ex5 dual expected all 4 physical VME instances {{0,1,2,3}}, got {sorted(all_active_instances)}")
+
+  # Stage 2 PRELOAD stall_and_am provenance cross-check (BLOCKER-2).
+  preload_fills_by_owner: dict[tuple[int, int], Counter[str]] = {p: Counter() for p in owners}
+  if stage2_preload:
+    for row in iter_v4_probe_stream(
+      probe_dir / "stall_and_am.jsonl",
+      stream="stall_and_am",
+      request_bounds=probe_req["streams"]["stall_and_am"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ):
+      if str(row.get("source_delivery_kind")) != "preload_fill":
+        continue
+      pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
+      pk = str(row.get("producer_kind", ""))
+      preload_fills_by_owner[pair][pk] += 1
+    for pair in sorted(owners):
+      if (
+        preload_fills_by_owner[pair]["local_frame"] != 64
+        or preload_fills_by_owner[pair]["external_move"] != 64
+      ):
+        fail(
+          f"local_tk_and_external_w_producer_confused: owner {pair} stall_and_am preload_fill "
+          f"counts {dict(preload_fills_by_owner[pair])} != {{'local_frame': 64, 'external_move': 64}}"
+        )
+
+  # 6. RVV FALU 3-phase split: FMA == 512 in (rel0, open1), CVT == 512+512+512, CMP == 0, TBL == 0.
+  falu_elems, cvt_split, falu_edges = _verify_ex5_falu_three_phase_split(
+    probe_dir,
+    last_edge=last_edge,
+    owners=owners,
+    owners_lo16=owners_lo16,
+    rel0_edge=rel0_edge,
+    open1_edge=open1_edge,
+    tile_lu_edge=tile_lu_edge,
+  )
+  for pair in sorted(owners):
+    got = falu_elems[pair]
+    if got[FALU_FMA] != 512:
+      fail(f"skipped_vfadd: owner {pair} FALU_FMA active elements {got[FALU_FMA]} != 512")
+    if got[FALU_CMP] != 0 or got[FALU_TBL] != 0:
+      fail(f"owner {pair}: unexpected CMP/TBL uops in Ex5: {got}")
+    if got[FALU_CVT] != 1536 or cvt_split[pair] != (512, 512, 512):
+      fail(f"owner {pair}: FALU_CVT total/split {got[FALU_CVT]}/{cvt_split[pair]} != 1536/(512,512,512)")
+
+  # 6b. Classify the 3 declared 1,024 B scratch regions (C, T, TK) per slot from observed
+  #     phase-separated access roles when caller did not supply explicit `frame_offsets`.
+  if frame_offsets is None:
+    slot_c_cands: dict[str, set[int]] = defaultdict(set)
+    slot_t_vec_w: dict[str, set[int]] = defaultdict(set)
+    slot_t_scl_r: dict[str, set[int]] = defaultdict(set)
+    slot_tk_scl_w: dict[str, set[int]] = defaultdict(set)
+    for row in iter_v4_probe_stream(
+      probe_dir / "w4_payload.jsonl",
+      stream="w4_payload",
+      request_bounds=probe_req["streams"]["w4_payload"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ):
+      pkind = str(row["path_kind"])
+      if pkind not in ("vec_req", "scalar_req"):
+        continue
+      pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
+      addr = int(row["addr"])
+      if addr < _FRAME_CPU_BASE:
+        continue
+      foff = addr - _FRAME_CPU_BASE
+      slot = slot_by_owner[pair]
+      s1024 = slot_layouts[slot]["scratch_1024"]
+      reg_off = next((o for o in s1024 if o <= foff < o + 1024), None)
+      if reg_off is None:
+        continue
+      edge = int(row["edge"])
+      be = int(str(row["byte_enable"]), 16)
+      bm = int(str(row["byte_mask"]), 16)
+      is_w = be != 0
+      r0 = rel0_edge[pair]
+      o1 = open1_edge[pair]
+      if pkind == "vec_req" and is_w and edge < r0:
+        slot_c_cands[slot].add(reg_off)
+      elif pkind == "vec_req" and is_w and r0 < edge < o1:
+        slot_t_vec_w[slot].add(reg_off)
+      elif pkind == "scalar_req" and (not is_w) and bm.bit_count() == 2 and r0 < edge < o1:
+        slot_t_scl_r[slot].add(reg_off)
+      elif pkind == "scalar_req" and is_w and be.bit_count() == 2 and r0 < edge < o1:
+        slot_tk_scl_w[slot].add(reg_off)
+
+    for slot, lay in slot_layouts.items():
+      c_set = slot_c_cands[slot]
+      t_set = slot_t_vec_w[slot] & slot_t_scl_r[slot]
+      tk_set = slot_tk_scl_w[slot]
+      if len(c_set) != 1 or len(t_set) != 1 or len(tk_set) != 1:
+        fail(
+          f"slot {slot}: cannot uniquely classify scratch roles from frame_envelope {lay['scratch_1024']}: "
+          f"C={sorted(c_set)}, T={sorted(t_set)}, TK={sorted(tk_set)}"
+        )
+      c_off, t_off, tk_off = next(iter(c_set)), next(iter(t_set)), next(iter(tk_set))
+      if {c_off, t_off, tk_off} != set(lay["scratch_1024"]):
+        fail(
+          f"slot {slot}: classified scratch roles {{C={c_off}, T={t_off}, TK={tk_off}}} "
+          f"do not match declared 1024B scratch regions {lay['scratch_1024']}"
+        )
+      if stage2_preload:
+        p_views = policies[slot]["views"]
+        lf_offs = {
+          int(p_views[int(ch["a_view"])]["offset"]) + int(ch.get("a_offset", 0))
+          for ch in policies[slot]["chains"][2:4]
+        }
+        if lf_offs != {tk_off}:
+          fail(
+            f"slot {slot}: Stage 2 PRELOAD local A view offsets {sorted(lf_offs)} "
+            f"!= classified TK offset {tk_off}"
+          )
+      lay["offsets"]["C"] = c_off
+      lay["offsets"]["T"] = t_off
+      lay["offsets"]["TK"] = tk_off
+      lay["lengths"]["C"] = 1024
+      lay["lengths"]["T"] = 1024
+      lay["lengths"]["TK"] = 1024
+
+  # 7. Full 512-element end-to-end W4 payload + cross-path ordering verification.
+  pending_reqs: dict[tuple[tuple[int, int], str, str], tuple[int, bool, int, int, bytes]] = {}
+  # Per-element records [owner][512]: elem_idx = 256*b + 16*m + n (C/D/T/Y) or 16*k + m (TK).
+  c_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  c_reads: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  d_reads: dict[tuple[int, int], list[list[tuple[int, int, int, str]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  t_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  t_reads: dict[tuple[int, int], list[list[tuple[int, int, int, str]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  tk_writes: dict[tuple[int, int], list[list[tuple[int, int, int, str]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  tk_reads: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  y_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  y_reads: dict[tuple[int, int], list[list[tuple[int, int]]]] = {
+    p: [[] for _ in range(512)] for p in owners
+  }
+  # wide 64B = 16 FP32 words: [owner][16] -> list of (req_edge, rsp_edge, u32_val)
+  wide_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(16)] for p in owners
+  }
+  wide_reads: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(16)] for p in owners
+  }
+  a_read_bytes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  b0_read_bytes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  b1_read_bytes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  w0_read_bytes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  w1_read_bytes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  # Stage 2 PRELOAD lock & producer tracking per owner
+  tk_preload_rows: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  tk_preload_locks: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
+  tk_preload_closes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  w0_preload_rows: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  w1_preload_rows: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+  w_preload_locks: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
+  w_preload_closes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
+
+  for row in iter_v4_probe_stream(
+    probe_dir / "w4_payload.jsonl",
+    stream="w4_payload",
+    request_bounds=probe_req["streams"]["w4_payload"],
+    run=passive_run,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    pkind = str(row["path_kind"])
+    if pkind not in ("vec_req", "vec_rsp", "scalar_req", "scalar_rsp"):
+      continue
+    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
+    channel = "vec" if pkind.startswith("vec_") else "scalar"
+    req_id = str(row["req_id"])
+    edge = int(row["edge"])
+    rkey = (pair, channel, req_id)
+
+    if pkind in ("vec_req", "scalar_req"):
+      if rkey in pending_reqs:
+        fail(f"w4_payload owner {pair}: duplicate in-flight {pkind} req_id={req_id} at edge {edge}")
+      be = int(str(row["byte_enable"]), 16)
+      bm = int(str(row["byte_mask"]), 16)
+      is_write = be != 0
+      mask = be if is_write else bm
+      addr = int(row["addr"])
+      phex = str(row.get("payload_hex", ""))
+      wbytes = bytes.fromhex(phex) if (is_write and phex) else b""
+      pending_reqs[rkey] = (edge, is_write, addr, mask, wbytes)
+      continue
+
+    if int(row.get("resp_status", 0)) != 0:
+      fail(f"w4_payload owner {pair}: {pkind} non-zero resp_status={row['resp_status']} at edge {edge}")
+    latched = pending_reqs.pop(rkey, None)
+    if latched is None:
+      fail(f"w4_payload owner {pair}: unmatched {pkind} req_id={req_id} at edge {edge}")
+    req_edge, is_write, addr, mask, wbytes = latched
+    want_vis = 1 if is_write else 0
+    if int(row.get("visible", -1)) != want_vis:
+      fail(f"w4_payload owner {pair}: {pkind} visible={row.get('visible')} != {want_vis}")
+    if edge < req_edge:
+      fail(f"w4_payload owner {pair}: {pkind} rsp_edge {edge} < req_edge {req_edge}")
+    if addr < _FRAME_CPU_BASE:
+      continue
+    foff_base = addr - _FRAME_CPU_BASE
+    lay = slot_layouts[slot_by_owner[pair]]
+    offs = lay["offsets"]
+    has_wide = bool(lay["has_wide"])
+    phex = str(row.get("payload_hex", ""))
+    rbytes = bytes.fromhex(phex) if ((not is_write) and phex) else b""
+    payload_bytes = wbytes if is_write else rbytes
+
+    if channel == "scalar":
+      bc = mask.bit_count()
+      # Check immutable inputs A, B, D, W
+      for inp_name, inp_len in (("A", 1024), ("B", 2048), ("D", 1024), ("W", 2048)):
+        ioff = offs[inp_name]
+        if foff_base < ioff + inp_len and ioff < foff_base + bc:
+          if is_write:
+            fail(f"owner {pair}: illegal scalar write to immutable input {inp_name} at Frame {foff_base}")
+      if bc == 2:
+        if len(payload_bytes) < 2:
+          fail(f"w4_payload owner {pair}: scalar 2B missing payload at edge {edge}")
+        u16_val = int.from_bytes(payload_bytes[:2], "little")
+        if not is_write and offs["D"] <= foff_base < offs["D"] + 1024:
+          d_reads[pair][(foff_base - offs["D"]) // 2].append((req_edge, edge, u16_val, "scalar"))
+        elif not is_write and offs["T"] <= foff_base < offs["T"] + 1024:
+          t_reads[pair][(foff_base - offs["T"]) // 2].append((req_edge, edge, u16_val, "scalar"))
+        elif is_write and offs["TK"] <= foff_base < offs["TK"] + 1024:
+          tk_writes[pair][(foff_base - offs["TK"]) // 2].append((req_edge, edge, u16_val, "scalar"))
+        elif is_write and (
+          offs["C"] <= foff_base < offs["C"] + 1024 or offs["Y"] <= foff_base < offs["Y"] + 1024
+        ):
+          fail(f"w4_payload owner {pair}: unexpected scalar 2B write at Frame {foff_base}")
+      elif bc == 4 and has_wide and offs["wide"] <= foff_base < offs["wide"] + 64:
+        if len(payload_bytes) < 4:
+          fail(f"w4_payload owner {pair}: scalar 4B wide missing payload at edge {edge}")
+        u32_val = int.from_bytes(payload_bytes[:4], "little")
+        w_idx = (foff_base - offs["wide"]) // 4
+        if is_write:
+          wide_writes[pair][w_idx].append((req_edge, edge, u32_val))
+        else:
+          fail(f"w4_payload owner {pair}: unexpected scalar read from wide at Frame {foff_base}")
+      continue
+
+    # Vector channel (`vec_req`/`vec_rsp`, 32B-aligned addr + bitmask `mask`).
+    active_b = [b for b in range(32) if (mask >> b) & 1]
+    if not active_b:
+      continue
+    # Check immutable external inputs A, B, D, W first.
+    for b in active_b:
+      boff = foff_base + b
+      if offs["A"] <= boff < offs["A"] + 1024:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input A at Frame {boff}")
+        a_read_bytes[pair] += 1
+      elif offs["B"] <= boff < offs["B"] + 1024:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input B0 at Frame {boff}")
+        b0_read_bytes[pair] += 1
+      elif offs["B"] + 1024 <= boff < offs["B"] + 2048:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input B1 at Frame {boff}")
+        b1_read_bytes[pair] += 1
+      elif offs["D"] <= boff < offs["D"] + 1024:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input D at Frame {boff}")
+      elif offs["W"] <= boff < offs["W"] + 1024:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input W0 at Frame {boff}")
+        w0_read_bytes[pair] += 1
+      elif offs["W"] + 1024 <= boff < offs["W"] + 2048:
+        if is_write:
+          fail(f"owner {pair}: illegal vec write to immutable input W1 at Frame {boff}")
+        w1_read_bytes[pair] += 1
+
+    # Stage 2 PRELOAD provenance check on full 32B `vec_rsp` rows for TK and W.
+    if stage2_preload and not is_write and mask == 0xFFFFFFFF:
+      if offs["TK"] <= foff_base < offs["TK"] + 1024:
+        pk_row = str(row.get("producer_kind", ""))
+        pside = row.get("preload_side")
+        mtxn_str = str(row.get("move_txn", ""))
+        slock = row.get("source_lock_id")
+        if pk_row != "local_frame" or pside != "A" or mtxn_str != "0x0" or type(slock) is not int:
+          fail(
+            f"local_tk_and_external_w_producer_confused: owner {pair} TK preload row at edge {edge} "
+            f"got producer_kind={pk_row!r}, side={pside!r}, move_txn={mtxn_str!r}, lock={slock!r}"
+          )
+        tk_preload_rows[pair] += 1
+        tk_preload_locks[pair].add(slock)
+        if int(row.get("last_reader_close", 0)) == 1:
+          if tk_preload_rows[pair] != 64:
+            fail(
+              f"local_tk_and_external_w_producer_confused: owner {pair} TK last_reader_close "
+              f"fired early at row {tk_preload_rows[pair]}/64"
+            )
+          tk_preload_closes[pair] += 1
+      elif offs["W"] <= foff_base < offs["W"] + 2048:
+        pk_row = str(row.get("producer_kind", ""))
+        pside = row.get("preload_side")
+        mtxn_raw = row.get("move_txn")
+        slock = row.get("source_lock_id")
+        mtxn_val = _parse_int_or_hex(mtxn_raw, "w4_payload.move_txn") if mtxn_raw is not None else -1
+        if (
+          pk_row != "external_move"
+          or pside != "B"
+          or mtxn_val != w_move_txn[pair]
+          or type(slock) is not int
+        ):
+          fail(
+            f"local_tk_and_external_w_producer_confused: owner {pair} W preload row at edge {edge} "
+            f"got producer_kind={pk_row!r}, side={pside!r}, move_txn={mtxn_raw!r} "
+            f"(expected 0x{w_move_txn[pair]:x}), lock={slock!r}"
+          )
+        if foff_base < offs["W"] + 1024:
+          w0_preload_rows[pair] += 1
+        else:
+          w1_preload_rows[pair] += 1
+        w_preload_locks[pair].add(slock)
+        if int(row.get("last_reader_close", 0)) == 1:
+          w_preload_closes[pair] += 1
+
+    # Decode 4B FP32 reads on `wide` (vle32.v) when present.
+    if has_wide and not is_write and offs["wide"] <= foff_base < offs["wide"] + 64:
+      for b in range(0, 32, 4):
+        if ((mask >> b) & 0xF) != 0xF:
+          continue
+        boff = foff_base + b
+        if offs["wide"] <= boff < offs["wide"] + 64:
+          u32_val = int.from_bytes(payload_bytes[b : b + 4], "little")
+          wide_reads[pair][(boff - offs["wide"]) // 4].append((req_edge, edge, u32_val))
+      continue
+
+    # Decode 2B BF16 halfwords for C, D (alt-layout), T, TK, Y.
+    for b in range(0, 32, 2):
+      if ((mask >> b) & 0x3) != 0x3:
+        continue
+      boff = foff_base + b
+      u16_val = int.from_bytes(payload_bytes[b : b + 2], "little")
+      if offs["C"] <= boff < offs["C"] + 1024:
+        idx = (boff - offs["C"]) // 2
+        (c_writes if is_write else c_reads)[pair][idx].append((req_edge, edge, u16_val))
+      elif (not is_write) and offs["D"] <= boff < offs["D"] + 1024:
+        d_reads[pair][(boff - offs["D"]) // 2].append((req_edge, edge, u16_val, "vec"))
+      elif offs["T"] <= boff < offs["T"] + 1024:
+        idx = (boff - offs["T"]) // 2
+        if is_write:
+          t_writes[pair][idx].append((req_edge, edge, u16_val))
+        else:
+          t_reads[pair][idx].append((req_edge, edge, u16_val, "vec"))
+      elif offs["TK"] <= boff < offs["TK"] + 1024:
+        idx = (boff - offs["TK"]) // 2
+        if is_write:
+          tk_writes[pair][idx].append((req_edge, edge, u16_val, "vec"))
+        else:
+          tk_reads[pair][idx].append((req_edge, edge, u16_val))
+      elif offs["Y"] <= boff < offs["Y"] + 1024:
+        idx = (boff - offs["Y"]) // 2
+        if is_write:
+          y_writes[pair][idx].append((req_edge, edge, u16_val))
+        else:
+          y_reads[pair][idx].append((req_edge, edge))
+
+  if pending_reqs:
+    fail(f"w4_payload: {len(pending_reqs)} unclosed pending req(s) at EOF")
+
+  # Verify ALL 512 elements per owner across C -> D(+wide) -> T -> TK -> Stage 2 compute -> Y!
+  bookmark_coords = ((0, 0), (15, 31), (0, 15), (0, 16), (3, 19))
+  bookmarks_out: dict[str, dict[str, dict[str, Any]]] = {}
+  full_tables_out: dict[str, list[dict[str, Any]]] = {}
+
+  for pair in sorted(owners):
+    ctx_id = pair[0]
+    lay = slot_layouts[slot_by_owner[pair]]
+    has_wide = bool(lay["has_wide"])
+    exp = expected_intermediates_by_ctx.get(ctx_id)
+    if exp is None:
+      fail(f"missing expected_intermediates_by_ctx entry for ctx {ctx_id}")
+    exp_c = struct.unpack("<512H", exp["C"])
+    exp_d = struct.unpack("<512H", exp["D"])
+    exp_t = struct.unpack("<512H", exp["T"])
+    exp_y = struct.unpack("<512H", exp["Y"])
+
+    if a_read_bytes[pair] != 1024 or b0_read_bytes[pair] != 1024 or b1_read_bytes[pair] != 1024:
+      fail(
+        f"owner {pair}: Stage 1 read bytes (A={a_read_bytes[pair]}, B0={b0_read_bytes[pair]}, "
+        f"B1={b1_read_bytes[pair]}) != (1024, 1024, 1024)"
+      )
+    if w0_read_bytes[pair] != 1024 or w1_read_bytes[pair] != 1024:
+      fail(
+        f"owner {pair}: Stage 2 W read bytes ({w0_read_bytes[pair]}, {w1_read_bytes[pair]}) != (1024, 1024)"
+      )
+
+    if stage2_preload:
+      if (
+        tk_preload_rows[pair] != 64
+        or len(tk_preload_locks[pair]) != 1
+        or tk_preload_closes[pair] != 1
+        or w0_preload_rows[pair] != 32
+        or w1_preload_rows[pair] != 32
+        or len(w_preload_locks[pair]) != 2
+        or w_preload_closes[pair] != 2
+        or (tk_preload_locks[pair] & w_preload_locks[pair])
+      ):
+        fail(
+          f"local_tk_and_external_w_producer_confused: owner {pair} preload summary mismatch "
+          f"(tk_rows={tk_preload_rows[pair]}, tk_locks={sorted(tk_preload_locks[pair])}, "
+          f"tk_closes={tk_preload_closes[pair]}, w_rows=({w0_preload_rows[pair]},{w1_preload_rows[pair]}), "
+          f"w_locks={sorted(w_preload_locks[pair])}, w_closes={w_preload_closes[pair]})"
+        )
+
+    w_c0 = wait_release_by_event[pair][lay["chain_events"][0]]
+    w_c1 = wait_release_by_event[pair][lay["chain_events"][1]]
+    in_d_wait = wait_release_by_event[pair][lay["in_move_events"]["D"]]
+    want_tk_reads = 2 if stage2_preload else 1
+    want_d_chan = "scalar" if has_wide else "vec"
+
+    # Verify wide sw -> vle32.v RAW and vle32.v -> next sw WAR across all 32 iters x 16 FP32 words.
+    wide_rsp_by_elem: dict[int, int] = {}
+    if has_wide:
+      for w_idx in range(16):
+        ww = wide_writes[pair][w_idx]
+        wr = wide_reads[pair][w_idx]
+        if len(ww) != 32 or len(wr) != 32:
+          fail(
+            f"owner {pair} wide word {w_idx}: expected 32 sw writes & 32 vle32 reads, "
+            f"got ({len(ww)}, {len(wr)})"
+          )
+        for it in range(32):
+          sw_req, sw_vis, sw_u32 = ww[it]
+          vr_req, vr_rsp, vr_u32 = wr[it]
+          if not (sw_req <= sw_vis < vr_req <= vr_rsp):
+            fail(
+              f"sw_vle32_stale_read: owner {pair} wide word {w_idx} iter {it} "
+              f"sw=({sw_req},{sw_vis}) vs vle32=({vr_req},{vr_rsp})"
+            )
+          if it + 1 < 32 and not (vr_rsp < ww[it + 1][0]):
+            fail(
+              f"sw_vle32_war_violation: owner {pair} wide word {w_idx} iter {it} "
+              f"vle32_rsp={vr_rsp} >= next_sw_req={ww[it + 1][0]}"
+            )
+          # Map (iter, w_idx) back to physical D/C/T element index `elem_phys = 16*it + w_idx`.
+          elem_phys = 16 * it + w_idx
+          b_blk = elem_phys // 256
+          rem = elem_phys % 256
+          m_r, n_c = rem // 16, rem % 16
+          k_log = 16 * b_blk + n_c
+          want_fp32 = exp_d[m_r * 32 + k_log] << 16
+          if sw_u32 != want_fp32 or vr_u32 != want_fp32:
+            fail(
+              f"D_wide mismatch at (m={m_r}, k={k_log}): sw=0x{sw_u32:08x}, vle32=0x{vr_u32:08x} "
+              f"!= expected 0x{want_fp32:08x}"
+            )
+          wide_rsp_by_elem[elem_phys] = vr_rsp
+
+    owner_bmarks: dict[str, dict[str, Any]] = {}
+    owner_table: list[dict[str, Any]] = []
+    for m_r in range(16):
+      for k_c in range(32):
+        b_blk = k_c >> 4
+        n_c = k_c & 15
+        elem_phys = 256 * b_blk + 16 * m_r + n_c
+        tk_idx = 16 * k_c + m_r
+        log_idx = 32 * m_r + k_c
+
+        cw = c_writes[pair][elem_phys]
+        cr = c_reads[pair][elem_phys]
+        if len(cw) != 1 or len(cr) != 1:
+          fail(f"owner {pair} C(m={m_r},k={k_c}): expected 1 write & 1 read, got ({len(cw)},{len(cr)})")
+        cw_req, cw_vis, cw_val = cw[0]
+        cr_req, cr_rsp, cr_val = cr[0]
+        if cw_val != exp_c[log_idx] or cr_val != exp_c[log_idx]:
+          fail(
+            f"C mismatch at (m={m_r}, k={k_c}): write=0x{cw_val:04x}, read=0x{cr_val:04x} "
+            f"!= expected 0x{exp_c[log_idx]:04x}"
+          )
+        blk_wait = w_c0 if b_blk == 0 else w_c1
+        if not (cw_req <= cw_vis < blk_wait and s1_wait_edge[pair] < cr_req <= cr_rsp):
+          fail(
+            f"stage2_read_before_stage1_wait: owner {pair} C(m={m_r},k={k_c}) "
+            f"cw_vis={cw_vis}, blk_wait={blk_wait}, s1_wait={s1_wait_edge[pair]}, cr_req={cr_req}"
+          )
+
+        dr = d_reads[pair][elem_phys]
+        if len(dr) != 1 or dr[0][3] != want_d_chan:
+          fail(f"owner {pair} D(m={m_r},k={k_c}): expected 1 {want_d_chan} read, got {dr}")
+        dr_req, dr_rsp, dr_val, _dch = dr[0]
+        if dr_val != exp_d[log_idx]:
+          fail(f"D mismatch at (m={m_r}, k={k_c}): read=0x{dr_val:04x} != expected 0x{exp_d[log_idx]:04x}")
+        if not (in_d_wait < dr_req <= dr_rsp):
+          fail(f"owner {pair} D(m={m_r},k={k_c}): read {dr_req} preceded inbound D wait {in_d_wait}")
+
+        tw = t_writes[pair][elem_phys]
+        tr = t_reads[pair][elem_phys]
+        if len(tw) != 1 or len(tr) != 1 or tr[0][3] != "scalar":
+          fail(f"owner {pair} T(m={m_r},k={k_c}): expected 1 vec write & 1 scalar lhu, got ({tw},{tr})")
+        tw_req, tw_vis, tw_val = tw[0]
+        tr_req, tr_rsp, tr_val, _tch = tr[0]
+        if tw_val != exp_t[log_idx] or tr_val != exp_t[log_idx]:
+          fail(
+            f"skipped_vfadd_or_T_mismatch at (m={m_r}, k={k_c}): write=0x{tw_val:04x}, read=0x{tr_val:04x} "
+            f"!= expected 0x{exp_t[log_idx]:04x}"
+          )
+        d_src_rsp = wide_rsp_by_elem[elem_phys] if has_wide else dr_rsp
+        if not (max(cr_rsp, d_src_rsp) < tw_req <= tw_vis < tr_req <= tr_rsp):
+          fail(
+            f"vse16_lhu_causality_violation: owner {pair} T(m={m_r},k={k_c}) "
+            f"src_rsp={max(cr_rsp, d_src_rsp)}, tw=({tw_req},{tw_vis}), lhu=({tr_req},{tr_rsp})"
+          )
+
+        tkw = tk_writes[pair][tk_idx]
+        tkr = tk_reads[pair][tk_idx]
+        if len(tkw) != 1 or tkw[0][3] != "scalar":
+          fail(
+            f"half_line_missing_marks_ready: owner {pair} TK(m={m_r},k={k_c}) "
+            f"expected 1 scalar sh write, got {tkw}"
+          )
+        tkw_req, tkw_vis, tkw_val, _tkch = tkw[0]
+        if tkw_val != exp_t[log_idx]:
+          fail(
+            f"wrong_tk_sh_transpose_offset at (m={m_r}, k={k_c}): TK sh write=0x{tkw_val:04x} "
+            f"!= expected T[m,k]=0x{exp_t[log_idx]:04x}"
+          )
+        if len(tkr) != want_tk_reads:
+          fail(
+            f"owner {pair} TK(m={m_r},k={k_c}): expected {want_tk_reads} Stage 2 vec read(s), "
+            f"got {len(tkr)}"
+          )
+        kpair = k_c >> 1
+        c2_cf = stage2_compute_first[(pair, 2, kpair)]
+        c3_cf = stage2_compute_first[(pair, 3, kpair)]
+        for tkr_idx, (tkr_req, tkr_rsp, tkr_val) in enumerate(tkr):
+          if tkr_val != exp_t[log_idx]:
+            fail(
+              f"wrong_tk_sh_transpose_offset at (m={m_r}, k={k_c}): "
+              f"TK Stage 2 read[{tkr_idx}]=0x{tkr_val:04x} != expected 0x{exp_t[log_idx]:04x}"
+            )
+          if not (tr_rsp < tkw_req <= tkw_vis < tkr_req <= tkr_rsp):
+            fail(
+              f"stage2_read_before_stage1_wait: owner {pair} TK(m={m_r},k={k_c}) "
+              f"lhu_rsp={tr_rsp}, sh=({tkw_req},{tkw_vis}), tk_read=({tkr_req},{tkr_rsp})"
+            )
+          if not stage2_preload:
+            if not (tkr_rsp < min(c2_cf, c3_cf)):
+              fail(
+                f"owner {pair} TK(m={m_r},k={k_c}): shared TK read_rsp={tkr_rsp} >= "
+                f"min(c2_compute={c2_cf}, c3_compute={c3_cf})"
+              )
+          else:
+            target_cf = c2_cf if tkr_idx == 0 else c3_cf
+            if not (tkr_rsp < target_cf):
+              fail(
+                f"owner {pair} TK(m={m_r},k={k_c}): preload read[{tkr_idx}] rsp={tkr_rsp} >= "
+                f"chain_{2 + tkr_idx}_compute={target_cf}"
+              )
+
+        yw = y_writes[pair][elem_phys]
+        yr = y_reads[pair][elem_phys]
+        if len(yr) != 0 or len(yw) != 1:
+          fail(
+            f"owner {pair} Y(m={m_r},n={k_c}): expected 1 write & 0 CPU reads, got ({len(yw)},{len(yr)})"
+          )
+        yw_req, yw_vis, yw_val = yw[0]
+        if yw_val != exp_y[log_idx]:
+          fail(f"Y mismatch at (m={m_r}, n={k_c}): write=0x{yw_val:04x} != expected 0x{exp_y[log_idx]:04x}")
+        if not (yw_req <= yw_vis < first_y_submit_edge[pair]):
+          fail(
+            f"owner {pair} Y(m={m_r},n={k_c}): y_vis={yw_vis} >= first_y_submit={first_y_submit_edge[pair]}"
+          )
+
+        if include_full_tk_table or (m_r, k_c) in bookmark_coords:
+          rec = {
+            "m": m_r,
+            "k": k_c,
+            "c_hex": f"0x{cw_val:04x}",
+            "d_hex": f"0x{dr_val:04x}",
+            "t_hex": f"0x{tw_val:04x}",
+            "tk_hex": f"0x{tkw_val:04x}",
+            "c_vis_edge": cw_vis,
+            "t_vis_edge": tw_vis,
+            "lhu_rsp_edge": tr_rsp,
+            "sh_vis_edge": tkw_vis,
+            "tk_read_rsp_edges": [r[1] for r in tkr],
+            "c2_compute_first_edge": c2_cf,
+            "c3_compute_first_edge": c3_cf,
+          }
+          if (m_r, k_c) in bookmark_coords:
+            owner_bmarks[f"({m_r},{k_c})"] = rec
+          if include_full_tk_table:
+            owner_table.append(rec)
+
+    okey = f"ctx{pair[0]}_gen{pair[1]}"
+    bookmarks_out[okey] = owner_bmarks
+    if include_full_tk_table:
+      full_tables_out[okey] = owner_table
+
+  # 8. Honest per-(owner, phase) & dual overlap summary (never claiming FOUR_MAC or triple-LMD).
+  engine_edges: dict[tuple[int, int], set[int]] = {
+    pair: (owner_compute_edges[pair] | falu_edges[pair] | mfe_engine_edges[pair]) for pair in owners
+  }
+  intra_phase_span: dict[str, dict[str, int]] = {}
+  intra_phase_same_edge: dict[str, dict[str, int]] = {}
+  for pair in sorted(owners):
+    pkey = f"ctx{pair[0]}_gen{pair[1]}"
+    intra_phase_span[pkey] = {}
+    intra_phase_same_edge[pkey] = {}
+    for stage_id, sname in ((0, "stage1"), (1, "stage2")):
+      ia, ib = sorted(stage_instances[pair][stage_id])
+      ea = stage_inst_compute_edges[(pair, stage_id, ia)]
+      eb = stage_inst_compute_edges[(pair, stage_id, ib)]
+      if not ea or not eb:
+        fail(f"owner {pair} {sname}: empty compute edge set on instance {ia} or {ib}")
+      span_ov = max(0, min(max(ea), max(eb)) - max(min(ea), min(eb)))
+      if not (stage2_preload and stage_id == 1) and span_ov <= 0:
+        fail(f"owner {pair} {sname}: 2-VME instances ({ia},{ib}) did not interleave over a shared span")
+      intra_phase_span[pkey][sname] = span_ov
+      intra_phase_same_edge[pkey][sname] = len(ea & eb)
+
+  overlap_info: dict[str, Any] | None = None
+  if len(owners) == 2:
+    p0, p1 = sorted(owners)
+    e0, e1 = owner_compute_edges[p0], owner_compute_edges[p1]
+    eng0, eng1 = engine_edges[p0], engine_edges[p1]
+    eng_ov_start = max(min(eng0), min(eng1))
+    eng_ov_end = min(max(eng0), max(eng1))
+    vme_span_ov = max(0, min(max(e0), max(e1)) - max(min(e0), min(e1)))
+    same_edge_4vme = (
+      len(inst_compute_edges[0] & inst_compute_edges[1] & inst_compute_edges[2] & inst_compute_edges[3])
+      if {0, 1, 2, 3}.issubset(inst_compute_edges)
+      else 0
+    )
+    overlap_info = {
+      "intra_phase_vme_interleaved_span_edges": intra_phase_span,
+      "intra_phase_same_edge_vme_mac_beats": intra_phase_same_edge,
+      "all_active_instances": sorted(all_active_instances),
+      "peak_reserved_pairs": peak_reserved_pairs,
+      "peak_reserved_terminals": peak_reserved_terminals,
+      "cross_owner_engine_interleaved_span_window": [eng_ov_start, eng_ov_end],
+      "cross_owner_engine_interleaved_span_edges": max(0, eng_ov_end - eng_ov_start),
+      "cross_owner_same_edge_engine_beats": len(eng0 & eng1),
+      "cross_owner_vme_interleaved_span_edges": vme_span_ov,
+      "cross_owner_same_edge_vme_mac_beats": len(e0 & e1),
+      "same_edge_4vme_mac_beats": same_edge_4vme,
+      "cross_owner_parallel_4vme_compute_observed": bool(same_edge_4vme > 0),
+    }
+    if require_dual_overlap and overlap_info["cross_owner_engine_interleaved_span_edges"] <= 0:
+      fail("Ex5 dual run has ZERO cross-owner engine interleaved span overlap")
+    if require_cross_owner_vme_overlap and overlap_info["cross_owner_same_edge_vme_mac_beats"] <= 0:
+      fail("Ex5 dual run has ZERO cross-owner same-edge VME MAC handshakes")
+
+  return {
+    "owners": sorted(owners),
+    "stage2_preload": stage2_preload,
+    "total_bound_descriptors": total_bound_descs,
+    "completed_move_txns": len(completed_move_txns),
+    "max_inflight_moves_by_dir": {
+      f"ctx{p[0]}_gen{p[1]}_{d}": cnt for (p, d), cnt in sorted(max_inflight_by_dir.items())
+    },
+    "per_owner_phase_gens": {
+      f"ctx{c}_gen{g}": [phase0_gen[(c, g)], phase1_gen[(c, g)]] for c, g in sorted(owners)
+    },
+    "per_owner_stage_instances": {
+      f"ctx{c}_gen{g}": {
+        "stage1": sorted(stage_instances[(c, g)][0]),
+        "stage2": sorted(stage_instances[(c, g)][1]),
+      }
+      for c, g in sorted(owners)
+    },
+    "all_active_instances": sorted(all_active_instances),
+    "per_owner_total_macs": {f"ctx{c}_gen{g}": sum(chain_macs[(c, g)].values()) for c, g in sorted(owners)},
+    "per_owner_falu_elems": {
+      f"ctx{c}_gen{g}": {
+        "fma": falu_elems[(c, g)][FALU_FMA],
+        "cvt_split": list(cvt_split[(c, g)]),
+        "cmp": falu_elems[(c, g)][FALU_CMP],
+        "tbl": falu_elems[(c, g)][FALU_TBL],
+      }
+      for c, g in sorted(owners)
+    },
+    "per_owner_epilogue": epilogue_summary,
+    "w1_quota": w1_quota,
+    "ex5_tk_bookmarks": bookmarks_out,
+    **({"ex5_tk_table": full_tables_out} if include_full_tk_table else {}),
+    "dual_overlap": overlap_info,
+    "substitutes_for_four_mac": False,
+    "substitutes_for_triple_lmd": False,
+    "report_verdict": report.get("verdict"),
+  }
+
+
 __all__ = [
   "measure_capture_stream_sizes",
   "summarize_dual_vme_overlap",
   "verify_dual_block_matmul_a_sharing",
   "verify_ex4_vs_pure_matmul_and_signed_zero",
+  "verify_ex5_matmul_add_matmul",
   "verify_kloop_preload_slices",
   "verify_kloop_serial_control",
   "verify_matmul_relu_fusion",

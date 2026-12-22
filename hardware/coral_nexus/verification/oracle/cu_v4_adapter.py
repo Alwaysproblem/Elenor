@@ -1193,6 +1193,12 @@ def verify_adapter_package_consistency(
             f"values missing unique binding_in for {c.external_name}@{seg.l2_offset}",
           )
         vin = matching_ins[0]
+        if int(vin["byte_length"]) != seg.byte_length:
+          raise AdapterLayoutError(
+            "ADAPTER_DECLARATION_MISMATCH",
+            f"values[{c.external_name}@{seg.l2_offset}]: "
+            f"byte_length {vin['byte_length']} != {seg.byte_length}",
+          )
         actual_shape = tuple(int(d) for d in vin["shape"])
         if actual_shape != seg.shape:
           raise _classify_shape_mismatch(
@@ -1461,6 +1467,168 @@ def ex4_matmul_relu_contracts() -> tuple[TensorLayoutContract, ...]:
   return ex2_matmul_contracts()
 
 
+def ex5_matmul_add_matmul_contracts() -> tuple[TensorLayoutContract, ...]:
+  """Canonical Plan §5.1-§5.3 layout contracts for Ex5 (`cu_n4_matmul_add_matmul`).
+
+  External bindings: A[16,32] (`0:1024`), B[32,32] (`1024:2048`), D[16,32] (`3072:1024`),
+  W[32,32] (`4096:2048`), and Y[16,32] (`6144:1024`). Intermediates C/T/TK/wide stay L1-only.
+  """
+  return (
+    TensorLayoutContract(
+      external_name="A",
+      handle="a",
+      permission="r",
+      transform="a_k_major",
+      logical_shape=(16, 32),
+      physical_shape=(32, 16),
+      frame_offset=0,
+      m_mask=0xFFFF,
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=1024,
+          shape=(32, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_side="a",
+          shared_chains=(0, 1),
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="B",
+      handle="b",
+      permission="r",
+      transform="b_col_blocks_k_major",
+      logical_shape=(32, 32),
+      physical_shape=(64, 16),
+      frame_offset=1024,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=1024,
+          shape=(32, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=0,
+          chain_side="b",
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=1024,
+          byte_length=1024,
+          shape=(32, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=1,
+          chain_side="b",
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="D",
+      handle="d",
+      permission="r",
+      transform="row_blocks_16x16",
+      logical_shape=(16, 32),
+      physical_shape=(32, 16),
+      frame_offset=3072,
+      m_mask=0xFFFF,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=None,
+          chain_side=None,
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=512,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=None,
+          chain_side=None,
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="W",
+      handle="w",
+      permission="r",
+      transform="b_col_blocks_k_major",
+      logical_shape=(32, 32),
+      physical_shape=(64, 16),
+      frame_offset=4096,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=1024,
+          shape=(32, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=2,
+          chain_side="b",
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=1024,
+          byte_length=1024,
+          shape=(32, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=3,
+          chain_side="b",
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="Y",
+      handle="y",
+      permission="w",
+      transform="row_blocks_16x16",
+      logical_shape=(16, 32),
+      physical_shape=(32, 16),
+      frame_offset=6144,
+      m_mask=0xFFFF,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=2,
+          chain_side="out",
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=512,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=3,
+          chain_side="out",
+        ),
+      ),
+    ),
+  )
+
+
 __all__ = [
   "ADAPTER_MAPPING_VERSION",
   "BF16_BYTES",
@@ -1476,6 +1644,7 @@ __all__ = [
   "ex2_matmul_contracts",
   "ex3_matmul_kloop_contracts",
   "ex4_matmul_relu_contracts",
+  "ex5_matmul_add_matmul_contracts",
   "pack_a",
   "pack_b",
   "pack_d",

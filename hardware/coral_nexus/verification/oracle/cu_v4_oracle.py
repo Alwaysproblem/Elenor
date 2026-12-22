@@ -511,6 +511,65 @@ def eval_logical_matmul_relu_bf16(
   return bf16_pack(y_lanes), c_logical
 
 
+def eval_logical_matmul_add_matmul_bf16(
+  a_logical: bytes,
+  b_logical: bytes,
+  d_logical: bytes,
+  w_logical: bytes,
+  *,
+  m: int = 16,
+  n: int = 32,
+  k1: int = 32,
+  k2: int = 32,
+  tk1_schedule: Sequence[int] = (2,) * 16,
+  tk2_schedule: Sequence[int] = (2,) * 16,
+  ledger: OracleLedger,
+  m_mask: int | None = None,
+  n_masks: Sequence[int] | None = None,
+  frm: int = FRM_RNE,
+) -> dict[str, bytes]:
+  """Independent logical Ex5 oracle: `C=N(M(A,B))`, `T=N(fadd(W(C),W(D)))`, `TK=T^T`, `Y=N(M(T,W))`.
+
+  Operates directly on logical row-major user inputs without sharing any adapter indexing code.
+  Accumulates all VME and RVV flags across Stage 1, RVV Add, and Stage 2 into `ledger` and returns
+  `{"C": c_logical, "T": t_logical, "TK": tk_k_major, "Y": y_logical}` where `TK[k, m] = T[m, k]`.
+  """
+  if len(d_logical) != 2 * m * k2:
+    raise ValueError(f"d_logical length {len(d_logical)} != 2*{m}*{k2}")
+  if len(w_logical) != 2 * k2 * n:
+    raise ValueError(f"w_logical length {len(w_logical)} != 2*{k2}*{n}")
+
+  c_logical = eval_logical_matmul_bf16(
+    a_logical,
+    b_logical,
+    m=m,
+    n=k2,
+    k=k1,
+    tk_schedule=tk1_schedule,
+    ledger=ledger,
+    m_mask=m_mask,
+    n_masks=None,
+    frm=frm,
+  )
+  t_lanes = eval_rvv_add_bf16(bf16_unpack(c_logical), bf16_unpack(d_logical), ledger, frm=frm)
+  t_logical = bf16_pack(t_lanes)
+  tk_lanes = eval_transpose_2d(t_lanes, m, k2)
+  tk_k_major = bf16_pack(tk_lanes)
+  y_logical = eval_logical_matmul_bf16(
+    t_logical,
+    w_logical,
+    m=m,
+    n=n,
+    k=k2,
+    tk_schedule=tk2_schedule,
+    ledger=ledger,
+    m_mask=m_mask,
+    n_masks=n_masks,
+    frm=frm,
+  )
+  return {"C": c_logical, "T": t_logical, "TK": tk_k_major, "Y": y_logical}
+
+
 def make_expected(outputs: Mapping[str, bytes], ledger: OracleLedger) -> CuExpected:
   """Build a `CuExpected` entry from independent oracle output bytes and separate flag ledger."""
   return CuExpected(outputs=dict(outputs), vme_flags=ledger.vme_flags, rvv_flags=ledger.rvv_flags)
@@ -551,6 +610,7 @@ __all__ = [
   "bf16_pack",
   "bf16_unpack",
   "eval_concat_2d",
+  "eval_logical_matmul_add_matmul_bf16",
   "eval_logical_matmul_bf16",
   "eval_logical_matmul_relu_bf16",
   "eval_logical_pow_bf16",
