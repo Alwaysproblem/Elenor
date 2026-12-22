@@ -1,0 +1,35 @@
+schema: cn_v4_multi_mac_scenario/v1
+card: V4-23
+signoff_scope: diagnostic_completeness_only
+capability_gate_deferred_to: V4-24
+policy_schema: cn_cu_setup_policy/v4
+target: cu_c2_n3
+target_config: hardware/coral_nexus/configs/cu_c2_n3.yaml
+provider: cu_exec_v4_n3
+pool_layout: "2+1"
+topology: "2+1"
+mode: dual
+expected_instances: [0, 1, 2]
+expected_tasks: 2
+expected_instances_per_task: [2, 1]
+slots:
+  A:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_mac_s2_n3.yaml
+  B:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s1.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s1.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_mac_s1_n3.yaml
+asymmetric_dual_am_slot_b:
+  mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_asym_s1.mlir
+  asm: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_asym_s1.S
+  binding: hardware/coral_nexus/kernels/bindings/cu_v4_mac_asym_s1_n3.yaml
+traceability_rows:
+  - at01_v4_single_ctx_multi_vme
+  - at02_v4_pool_contention_and_four_mac
+counterexamples:
+  - subblock_counted_as_instance
+  - wrong_bound_return
+  - cross_run_or_adjacent_edge_stitching
+  - fourth_instance_zero_mask_or_cancelled

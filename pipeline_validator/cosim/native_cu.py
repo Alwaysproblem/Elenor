@@ -328,6 +328,7 @@ class _Port(RtlTileBackend):
         req is not None
         and req["binding_id"] == self.delay_binding
         and bool(req["mem_op"]) == self._direction
+        and (self._delay_ctx is None or req["ctx_slot"] == self._delay_ctx)
       ):
         if self._span is not None:
           start, end = self._span

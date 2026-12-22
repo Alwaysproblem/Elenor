@@ -1,0 +1,47 @@
+schema: cn_v4_multi_mac_scenario/v1
+card: V4-23
+signoff_scope: diagnostic_completeness_only
+capability_gate_deferred_to: V4-24
+policy_schema: cn_cu_setup_policy/v4
+target: cu_c2_n4
+target_config: hardware/coral_nexus/configs/cu_c2_n4.yaml
+provider: cu_exec_v4_n4
+pool_layout: "2+2"
+topology: "2+2"
+mode: dual
+bookmark: FOUR_MAC
+expected_instances: [0, 1, 2, 3]
+expected_tasks: 2
+expected_instances_per_task: [2, 2]
+slots:
+  A:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_mac_s2_n4.yaml
+  B:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_mac_s2.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_mac_s2_n4.yaml
+paired_schedule_controls:
+  vrf_interleaved:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_n4_matmul.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_n4_matmul.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_n4_matmul.yaml
+  kloop_streaming_prefetch:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_n4_matmul_kloop.yaml
+traceability_rows:
+  - four_mac_n4_2plus2
+  - at01_v4_single_ctx_multi_vme
+  - at02_v4_pool_contention_and_four_mac
+counterexamples:
+  - full_grant_without_4_active_macs
+  - fourth_instance_zero_mask_or_cancelled
+  - same_instance_multiple_pe_blocks_counted_as_instances
+  - cross_run_or_adjacent_edge_stitching
+  - artificial_fixed_delay_or_injected_alignment_used_to_sign_capability
+  - reverse_submit_starvation
+  - single_side_backpressure_corrupts_peer
+  - wrong_bound_return
+  - duplicate_or_recomputed_macs

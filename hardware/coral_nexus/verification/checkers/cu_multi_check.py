@@ -8,8 +8,10 @@ accepts is a concurrency witness; E2, retirement and busy are not substitutes.
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
-from collections import deque
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1680,3 +1682,1289 @@ def check_multi(
     raise CaptureError("FAIL", f"unauthorized selector or chain: {exc}") from exc
   except (KeyError, IndexError, TypeError, ValueError, OSError, StopIteration) as exc:
     raise CaptureError("INCOMPLETE", f"missing or malformed multi-instance evidence: {exc}") from exc
+
+
+# ===========================================================================
+# V4-23: O(1)-Memory Streaming Concurrent MAC & FOUR_MAC Diagnostics
+# (AT-01, AT-02, four_mac_n4_2plus2; signoff_scope: diagnostic_completeness_only)
+# ===========================================================================
+
+_V4_MULTI_TOPOLOGIES = frozenset(("1", "single_1", "single_2", "1+1", "2+1", "2+2"))
+_V4_PIPELINE_RETURN_STAGES = frozenset(("vmert", "commit", "settle", "retire", "fpexp", "flags"))
+_V4_RETIRED_TAG_RING_LIMIT = 256
+
+
+def _v4_extract_task_key(owner_obj: Any, where: str) -> tuple[int, int, int, int, int]:
+  """Extract the full 5-tuple TaskKey from an owner dict (CONCERN-3)."""
+  from hardware.coral_nexus.verification.checkers.cu_pipeline_check import _v4_hex_int
+
+  if not isinstance(owner_obj, Mapping) or not isinstance(owner_obj.get("task_key"), Mapping):
+    fail(f"{where}: owner missing full 5-tuple task_key")
+  tk = owner_obj["task_key"]
+  return (
+    _v4_hex_int(tk["launch_generation"], f"{where}.launch_generation"),
+    _v4_hex_int(tk["root_launch_generation"], f"{where}.root_launch_generation"),
+    _v4_hex_int(tk["dispatch_ordinal"], f"{where}.dispatch_ordinal"),
+    _v4_hex_int(tk["task_id"], f"{where}.task_id"),
+    _v4_hex_int(tk["context_handle"], f"{where}.context_handle"),
+  )
+
+
+def _v4_expected_chain_macs(pol: Mapping[str, Any]) -> dict[int, int]:
+  """Compute exact mathematical BF16 MAC count per logical chain from setup_policy/v4."""
+  out: dict[int, int] = {}
+  for idx, ch in enumerate(pol.get("chains", ())):
+    m_active = int(ch["m_mask"]).bit_count() if "m_mask" in ch else int(ch["m"])
+    n_active = int(ch["n_mask"]).bit_count() if "n_mask" in ch else int(ch["n"])
+    out[idx] = m_active * n_active * int(ch["k"])
+  return out
+
+
+def _v4_policy_chain_banks(pol: Mapping[str, Any]) -> dict[int, tuple[int, int]]:
+  """Map chain index -> (logical_slot, am_bank) from chain actions in setup_policy/v4."""
+  chain_actions = [a for a in pol.get("actions", ()) if a.get("kind") == "chain"]
+  return {idx: (int(a["logical_slot"]), int(a["bank"])) for idx, a in enumerate(chain_actions)}
+
+
+def _v4_detect_services_injection(
+  services_doc: Mapping[str, Any] | None,
+) -> tuple[bool, list[str], dict[int, int]]:
+  """Inspect passive/services.json for injected MEMORY-link delays (BLOCKER-4 + Note #3).
+
+  Joins services["delays"][*]["segment"] against services["requests"][*]["txn_id"] to attribute
+  delayed beats per ctx_slot accurately.
+  """
+  if not isinstance(services_doc, Mapping):
+    return False, [], {}
+  sources: list[str] = []
+  delayed_by_ctx: dict[int, int] = {}
+  txn_to_ctx: dict[int, int] = {}
+  for req in services_doc.get("requests") or ():
+    if isinstance(req, Mapping) and "txn_id" in req and "ctx_slot" in req:
+      txn_to_ctx[int(req["txn_id"])] = int(req["ctx_slot"])
+  delays = services_doc.get("delays")
+  if isinstance(delays, list) and delays:
+    sources.append(f"services.delays:{len(delays)}")
+    for d in delays:
+      if not isinstance(d, Mapping):
+        continue
+      seg = d.get("segment")
+      ctx = txn_to_ctx.get(int(seg)) if seg is not None else None
+      if ctx is None and "ctx_slot" in d:
+        ctx = int(d["ctx_slot"])
+      if ctx is not None:
+        delayed_by_ctx[ctx] = delayed_by_ctx.get(ctx, 0) + 1
+  if services_doc.get("injection") is not None:
+    sources.append("services.injection")
+  withheld = services_doc.get("withheld")
+  if isinstance(withheld, int) and withheld > 0:
+    sources.append(f"services.withheld:{withheld}")
+  return bool(sources), sources, delayed_by_ctx
+
+
+def _v4_classify_unmet_prereq(
+  stall_hist: Counter[str], *, in_grant: bool, l_fires: int, d_valids: int
+) -> str:
+  """Classify first unmet prerequisite for V4-24 root-cause attribution (Plan §7.3(6))."""
+  if not in_grant:
+    return "no_grant"
+  if not stall_hist:
+    if l_fires > 0:
+      return "operand_preload_in_flight"
+    if d_valids > 0:
+      return "am_drain_in_flight"
+    return "no_parent_or_idle"
+  top = stall_hist.most_common(1)[0][0]
+  if top in ("issue", "no_parent"):
+    return "no_parent_or_issue"
+  if top in ("vrf_lsu", "operand", "missing_row"):
+    return "operand_or_vrf_lsu"
+  if top in ("am_seed", "am_drain", "drain"):
+    return "am_seed_or_drain"
+  if top in ("bank", "route", "rs_rob"):
+    return "route_or_bank_conflict"
+  if top in ("mfe", "credit"):
+    return "mfe_or_credit"
+  return f"stall:{top}"
+
+
+def v4_diagnose_concurrent_mac_streams(
+  *,
+  instances: int,
+  policies_by_slot: Mapping[str, Mapping[str, Any]],
+  slot_by_owner: Mapping[tuple[int, int], str],
+  edges_rows: Iterable[dict[str, Any]],
+  stall_rows: Iterable[dict[str, Any]],
+  w1_rows: Iterable[dict[str, Any]],
+  uce_rows: Iterable[dict[str, Any]] = (),
+  mfe_rows: Iterable[dict[str, Any]] = (),
+  expected_run: str | None = None,
+  tile_id: int = 0,
+  topology: str = "2+2",
+  injected: bool = False,
+  services_doc: Mapping[str, Any] | None = None,
+  task_limit: int | None = None,
+  owner_task_keys: Mapping[tuple[int, int], tuple[int, int, int, int, int]] | None = None,
+) -> dict[str, Any]:
+  """O(1)-memory streaming concurrent MAC & FOUR_MAC diagnostic checker for V4-23.
+
+  Authenticates E2 -> PE -> Return provenance, 1-to-1 (edge, inst, pe_block) cross-stream parity,
+  physical-instance deduplication, exact mathematical MAC work, full 5-tuple TaskKey distinctness,
+  quota bounds, raw-stream injection detection, bank_live dual-AM capacity, and bounded O(1)
+  full-grant partial-MAC diagnostic snapshots. Never promotes injected or incomplete runs to PASS.
+  """
+  from hardware.coral_nexus.verification.checkers.cu_pipeline_check import (
+    _V4_STALL_NAMES,
+    _v4_compute_shared_grant_intervals,
+    _v4_edge_in_intervals,
+    _v4_find_grant_for_inst,
+    _v4_hex_int,
+    _v4_owner_pair,
+    _v4_resolve_owner,
+  )
+
+  if instances not in (1, 2, 3, 4):
+    fail(f"unsupported physical_instance_count {instances}")
+  if topology not in _V4_MULTI_TOPOLOGIES:
+    fail(f"unsupported V4-23 topology {topology!r}")
+
+  known_owners = set(slot_by_owner.keys())
+  owners_lo16: dict[tuple[int, int], tuple[int, int]] = {}
+  owners_lo32: dict[tuple[int, int], tuple[int, int]] = {}
+  for c_slot, c_gen in known_owners:
+    owners_lo16[(c_slot, c_gen & 0xFFFF)] = (c_slot, c_gen)
+    owners_lo32[(c_slot, c_gen & 0xFFFFFFFF)] = (c_slot, c_gen)
+
+  locked_run = expected_run
+  task_key_by_owner: dict[tuple[int, int], tuple[int, int, int, int, int]] = (
+    dict(owner_task_keys) if owner_task_keys is not None else {}
+  )
+
+  def _check_run(row: Mapping[str, Any], stream_name: str) -> None:
+    nonlocal locked_run
+    r_run = row.get("run")
+    if not isinstance(r_run, str) or not r_run:
+      fail(f"{stream_name}: missing run digest")
+    if locked_run is None:
+      locked_run = r_run
+    elif r_run != locked_run:
+      fail(f"cross_run_or_adjacent_edge_stitching: {stream_name} run {r_run} != {locked_run}")
+    if "tile" in row and row["tile"] is not None and int(row["tile"]) != tile_id:
+      fail(f"cross_tile_stitching: {stream_name} tile {row['tile']} != {tile_id}")
+
+  def _record_tk(own: tuple[int, int], owner_obj: Any, where: str) -> None:
+    if isinstance(owner_obj, Mapping) and isinstance(owner_obj.get("task_key"), Mapping):
+      tk = _v4_extract_task_key(owner_obj, where)
+      prev = task_key_by_owner.get(own)
+      if prev is not None and prev != tk:
+        fail(f"conflicting_task_key: owner {own} changed task_key {prev} -> {tk}")
+      task_key_by_owner[own] = tk
+
+  # Precompute policy metadata (banks, operations, exact expected MAC counts).
+  pol_banks: dict[str, dict[int, tuple[int, int]]] = {}
+  pol_ops: dict[str, list[Mapping[str, Any]]] = {}
+  pol_exp_macs: dict[str, dict[int, int]] = {}
+  for sname, pol in policies_by_slot.items():
+    pol_banks[sname] = _v4_policy_chain_banks(pol)
+    pol_ops[sname] = list(pol.get("operations", ()))
+    pol_exp_macs[sname] = _v4_expected_chain_macs(pol)
+
+  # ---- 1. Parse W1 phase grants (t_open, t_rel, grant_mask, quota) ----
+  open_grants: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+  closed_grants: list[dict[str, Any]] = []
+  for row in w1_rows:
+    _check_run(row, "w1_budget")
+    ek = str(row.get("event_kind", ""))
+    if ek not in ("tile_phase_open", "tile_phase_release"):
+      continue
+    o_ctx, o_gen = _v4_owner_pair(row["owner"], f"w1_budget.{ek}")
+    own = _v4_resolve_owner(o_ctx, o_gen, known_owners, owners_lo16, owners_lo32, f"w1_budget.{ek}")
+    _record_tk(own, row["owner"], f"w1_budget.{ek}")
+    edge = uint(row, "edge")
+    mask = _v4_hex_int(row.get("phase_grant_mask", "0x0"), f"w1_budget.{ek}.phase_grant_mask")
+    if ek == "tile_phase_open":
+      open_grants[own].append({"owner": own, "t_open": edge, "open_mask": mask, "phase_generation": 0})
+    else:
+      if not open_grants[own]:
+        fail(f"w1_budget.tile_phase_release@{edge} without prior tile_phase_open for owner {own}")
+      g = open_grants[own].pop(0)
+      g["t_rel"] = edge
+      g["grant_mask"] = mask if mask != 0 else g["open_mask"]
+      if g["grant_mask"] == 0:
+        fail(f"w1_budget.tile_phase_release@{edge} has zero grant_mask for owner {own}")
+      if g["grant_mask"] >= (1 << instances):
+        fail(
+          f"w1_budget.tile_phase_release@{edge}: grant_mask {g['grant_mask']:#x} "
+          f"exceeds instances={instances}"
+        )
+      sname = slot_by_owner[own]
+      tp = int(policies_by_slot[sname]["task_pairs"])
+      if g["grant_mask"].bit_count() != tp:
+        fail(
+          f"over_or_under_quota_grant: owner {own} grant_mask {g['grant_mask']:#x} "
+          f"count={g['grant_mask'].bit_count()} != task_pairs={tp}"
+        )
+      if task_limit is not None and g["grant_mask"].bit_count() > task_limit:
+        fail(
+          f"over_quota_grant: owner {own} grant_mask {g['grant_mask']:#x} "
+          f"exceeds target task_limit={task_limit}"
+        )
+      closed_grants.append(g)
+  for own, rem in open_grants.items():
+    if rem:
+      fail(f"unclosed tile_phase_open for owner {own}: {rem}")
+  closed_grants.sort(key=lambda g: (int(g["t_open"]), int(g["t_rel"]), g["owner"]))
+
+  # Touch mfe_rows only to verify run lock (keeps streaming O(1)).
+  for row in mfe_rows:
+    _check_run(row, "mfe_w6")
+
+  # ---- 2. Independent raw injection detection from services.json (BLOCKER-4) ----
+  svc_inj, svc_inj_sources, delayed_beats_by_ctx = _v4_detect_services_injection(services_doc)
+  raw_injection_sources: list[str] = list(svc_inj_sources)
+  raw_injection_edges: list[int] = []
+
+  # ---- 3. Lockstep O(1) streaming of edges.jsonl, stall_and_am.jsonl, uce_issue.jsonl ----
+  edge_iter = iter(edges_rows)
+  stall_iter = iter(stall_rows)
+  uce_iter = iter(uce_rows)
+  next_edge_row = next(edge_iter, None)
+  next_stall_row = next(stall_iter, None)
+  next_uce_row = next(uce_iter, None)
+
+  phase_open_edges_mapping: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
+  # Bounded O(1) active parent table (ROB/RS depth per context) + ring of recently retired tags.
+  active_parents: dict[int, dict[str, Any]] = {}
+  retired_tag_ring: deque[int] = deque()
+  retired_tag_owner: dict[int, tuple[int, int]] = {}
+
+  def _retire_parent(tag_id: int, own_pair: tuple[int, int]) -> None:
+    active_parents.pop(tag_id, None)
+    if tag_id not in retired_tag_owner:
+      retired_tag_ring.append(tag_id)
+      retired_tag_owner[tag_id] = own_pair
+      while len(retired_tag_ring) > _V4_RETIRED_TAG_RING_LIMIT:
+        old_t = retired_tag_ring.popleft()
+        retired_tag_owner.pop(old_t, None)
+
+  # Exact O(1) counters & bounded samples:
+  seen_edges_count = 0
+  actual_macs_by_owner_chain: dict[tuple[tuple[int, int], int], int] = defaultdict(int)
+  actual_macs_by_owner_inst: dict[tuple[tuple[int, int], int], int] = defaultdict(int)
+  chain_mac_bounds: dict[tuple[tuple[int, int], int], list[int]] = {}
+  per_inst_mac_edges_count: dict[int, int] = dict.fromkeys(range(instances), 0)
+  per_inst_mac_bounds: dict[int, list[int] | None] = dict.fromkeys(range(instances), None)
+  per_inst_diag_zero_cancel: dict[int, int] = dict.fromkeys(range(instances), 0)
+  per_inst_stall_hist: dict[int, Counter[str]] = {i: Counter() for i in range(instances)}
+  per_inst_l_fires: dict[int, int] = dict.fromkeys(range(instances), 0)
+  per_inst_d_valids: dict[int, int] = dict.fromkeys(range(instances), 0)
+  observed_am_banks_by_inst: dict[int, set[int]] = {i: set() for i in range(instances)}
+
+  max_live_am_banks = 0
+  four_live_am_edges_count = 0
+  four_live_am_sample_edges: list[int] = []
+
+  same_task_2vme_count: dict[str, int] = defaultdict(int)
+  same_task_2vme_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+  cross_task_mac_count = 0
+  cross_task_mac_samples: list[dict[str, Any]] = []
+  all_n_mac_count = 0
+  all_n_mac_samples: list[dict[str, Any]] = []
+
+  active_inst_histogram: Counter[int] = Counter()
+  shared_active_inst_histogram: Counter[int] = Counter()
+  max_simultaneous_mac_instances = 0
+  peak_edge_snapshot: dict[str, Any] | None = None
+
+  # O(1)-capped full-grant partial-MAC diagnostic snapshots (first 4, peak/closest-to-N 4, last 4):
+  partial_first: list[dict[str, Any]] = []
+  partial_peak: list[dict[str, Any]] = []
+  partial_last: deque[dict[str, Any]] = deque(maxlen=4)
+  partial_total_edges = 0
+
+  # Adjacent-edge stitching detector (O(1) state: only previous edge):
+  prev_mac_edge: int | None = None
+  prev_mac_insts: set[int] = set()
+  stitched_adjacent_pairs: list[list[int]] = []
+
+  # Closest gap tracking for missing instances inside shared full-pool window (O(1) per inst):
+  last_mac_edge_by_inst: dict[int, int | None] = dict.fromkeys(range(instances), None)
+  closest_gap_to_full: int | None = None
+
+  shared_intervals = _v4_compute_shared_grant_intervals(closed_grants, instances)
+  row_line_counter = 1  # 1-based JSONL line number (line 1 is header, first row is line 2)
+
+  def _pull_batch(
+    it: Any, cur_row: dict[str, Any] | None, target_edge: int
+  ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    out: list[dict[str, Any]] = []
+    while cur_row is not None and uint(cur_row, "edge") == target_edge:
+      out.append(cur_row)
+      cur_row = next(it, None)
+    return out, cur_row
+
+  while next_edge_row is not None or next_stall_row is not None or next_uce_row is not None:
+    cand = [
+      uint(r, "edge") for r in (next_edge_row, next_stall_row, next_uce_row) if r is not None
+    ]
+    cur_edge = min(cand)
+    e_batch, next_edge_row = _pull_batch(edge_iter, next_edge_row, cur_edge)
+    s_batch, next_stall_row = _pull_batch(stall_iter, next_stall_row, cur_edge)
+    u_batch, next_uce_row = _pull_batch(uce_iter, next_uce_row, cur_edge)
+
+    # ---- 3a. Parse stall_and_am batch at cur_edge (indexed by (inst, pe_block)) ----
+    eff_stall_by_inst_block: dict[tuple[int, int], tuple[tuple[int, int], dict[str, Any]]] = {}
+    zero_cancel_blocks: set[tuple[int, int]] = set()
+    stall_kind_by_inst: dict[int, str] = {}
+    stall_bits_at_edge: dict[int, list[str]] = defaultdict(list)
+
+    for srow in s_batch:
+      _check_run(srow, "stall_and_am")
+      s_inst = uint(srow, "instance", 4)
+      if s_inst >= instances:
+        fail(f"stall_and_am@{cur_edge}: instance {s_inst} >= {instances}")
+      sdk = str(srow.get("source_delivery_kind", ""))
+      if sdk:
+        stall_kind_by_inst[s_inst] = sdk
+      sbits_raw = srow.get("stall_bits", [])
+      if isinstance(sbits_raw, list):
+        for bn in sbits_raw:
+          bns = str(bn)
+          per_inst_stall_hist[s_inst][bns] += 1
+          if bns not in stall_bits_at_edge[s_inst]:
+            stall_bits_at_edge[s_inst].append(bns)
+      elif sbits_raw:
+        sbits = _v4_hex_int(sbits_raw, "stall_and_am.stall_bits")
+        for bi, bname in enumerate(_V4_STALL_NAMES):
+          if (sbits >> bi) & 1:
+            per_inst_stall_hist[s_inst][bname] += 1
+            if bname not in stall_bits_at_edge[s_inst]:
+              stall_bits_at_edge[s_inst].append(bname)
+
+      pe_blk = int(srow["pe_block"]) if srow.get("pe_block") is not None else 0
+      if sdk == "diag_zero_or_cancel" or int(srow.get("diag_zero_or_cancel", 0)) == 1:
+        per_inst_diag_zero_cancel[s_inst] += 1
+        zero_cancel_blocks.add((s_inst, pe_blk))
+        continue
+      if sdk in ("preload_mac", "vrf_mac"):
+        amask = _v4_hex_int(srow.get("active_mask", "0x0"), "stall_and_am.active_mask")
+        eff = int(srow.get("effective_work", 0))
+        if eff <= 0 or amask == 0:
+          per_inst_diag_zero_cancel[s_inst] += 1
+          zero_cancel_blocks.add((s_inst, pe_blk))
+          continue
+        if srow.get("owner") is None:
+          fail(f"stall_and_am.{sdk}@{cur_edge} inst {s_inst} missing owner")
+        sc, sg = _v4_owner_pair(srow["owner"], f"stall_and_am.{sdk}@{cur_edge}")
+        s_own = _v4_resolve_owner(
+          sc, sg, known_owners, owners_lo16, owners_lo32, f"stall_and_am.{sdk}@{cur_edge}"
+        )
+        _record_tk(s_own, srow["owner"], f"stall_and_am.{sdk}@{cur_edge}")
+        if (s_inst, pe_blk) in eff_stall_by_inst_block:
+          fail(f"stall_and_am@{cur_edge}: duplicate MAC row for inst={s_inst} pe_block={pe_blk}")
+        eff_stall_by_inst_block[(s_inst, pe_blk)] = (s_own, srow)
+
+    # ---- 3b. Process edges.jsonl batch at cur_edge ----
+    active_insts_at_edge: dict[int, dict[str, Any]] = {}
+    edge_line_by_inst: dict[int, int] = {}
+    edge_row_by_inst: dict[int, dict[str, Any]] = {}
+
+    if e_batch:
+      seen_edges_count += 1
+      if len(e_batch) != instances:
+        fail(f"edges.jsonl edge {cur_edge}: expected {instances} rows, got {len(e_batch)}")
+      seen_inst_mask = 0
+      tile_live_am = 0
+
+      # Pass 1 over e_batch: register line numbers, run/owner/grant checks, phase_open, frontend E2/mode.
+      for row in e_batch:
+        row_line_counter += 1
+        _check_run(row, "edges")
+        inst = uint(row, "instance", 4)
+        if inst >= instances or (seen_inst_mask & (1 << inst)):
+          fail(f"edges.jsonl edge {cur_edge}: invalid or duplicate instance {inst}")
+        seen_inst_mask |= 1 << inst
+        edge_line_by_inst[inst] = row_line_counter
+        edge_row_by_inst[inst] = row
+
+        # Raw injection detection on edges.vector & edges.operand[] (BLOCKER-4):
+        vec_obj = row.get("vector")
+        if isinstance(vec_obj, Mapping) and int(vec_obj.get("injected", 0)) == 1:
+          if "edges.vector.injected" not in raw_injection_sources:
+            raw_injection_sources.append("edges.vector.injected")
+          if len(raw_injection_edges) < 16:
+            raw_injection_edges.append(cur_edge)
+        for op_ev in row.get("operand") or ():
+          if isinstance(op_ev, Mapping) and int(op_ev.get("injected", 0)) == 1:
+            if "edges.operand.injected" not in raw_injection_sources:
+              raw_injection_sources.append("edges.operand.injected")
+            if len(raw_injection_edges) < 16:
+              raw_injection_edges.append(cur_edge)
+
+        # bank_live & l_fire / d_valid tracking (CONCERN-1 + Note #2):
+        blive = int(row.get("bank_live") or 0)
+        tile_live_am += blive.bit_count()
+        for bk in (0, 1):
+          if (blive >> bk) & 1:
+            observed_am_banks_by_inst[inst].add(bk)
+        if row.get("l_fire"):
+          per_inst_l_fires[inst] += 1
+        if row.get("d_valid"):
+          per_inst_d_valids[inst] += 1
+
+        # phase_open mapping capture (entries & transport):
+        for fld in ("entries", "transport"):
+          for item in row.get(fld) or ():
+            if str(item.get("stage", "")) == "phase_open" and isinstance(item.get("owner"), Mapping):
+              pc, pg = _v4_owner_pair(item["owner"], f"edges.phase_open@{cur_edge}")
+              p_own = _v4_resolve_owner(
+                pc, pg, known_owners, owners_lo16, owners_lo32, f"edges.phase_open@{cur_edge}"
+              )
+              _record_tk(p_own, item["owner"], f"edges.phase_open@{cur_edge}")
+              mapping = item.get("mapping")
+              if isinstance(mapping, list) and len(mapping) == 2:
+                phase_open_edges_mapping[(p_own, cur_edge)] = (
+                  int(mapping[0]) | int(mapping[1]),
+                  int(item.get("grant_generation", 0)),
+                )
+
+        # frontend E2 / mode / rv_done binding (BLOCKER-2 + Note #1):
+        for fev in row.get("frontend") or ():
+          fstg = str(fev.get("stage", ""))
+          if fstg == "e2":
+            if int(fev.get("armed", 0)) != 1:
+              fail(f"edges.frontend.e2@{cur_edge}: unarmed E2 event")
+            tag_id = uint(fev, "tag")
+            f_ctx = uint(fev, "ctx_slot", 1)
+            t_ctx, t_gen_lo16, _t_seq = _tag_key(tag_id)
+            if t_ctx != f_ctx:
+              fail(f"edges.frontend.e2@{cur_edge}: tag ctx {t_ctx} != ctx_slot {f_ctx}")
+            f_own = _v4_resolve_owner(
+              f_ctx, t_gen_lo16, known_owners, owners_lo16, owners_lo32, f"edges.frontend.e2@{cur_edge}"
+            )
+            imask = uint(fev, "instance_mask", 4)
+            am_bk = uint(fev, "am_bank", 1)
+            op_idx = uint(fev, "operation", 6)
+            cls = uint(fev, "class", 4)
+            if imask == 0 or imask >= (1 << instances):
+              fail(f"edges.frontend.e2@{cur_edge}: invalid instance_mask {imask:#x}")
+            for pi in range(instances):
+              if (imask >> pi) & 1:
+                g_pi = _v4_find_grant_for_inst(closed_grants, cur_edge, pi)
+                if g_pi is None or g_pi["owner"] != f_own:
+                  fail(
+                    f"edges.frontend.e2@{cur_edge}: owner {f_own} lacks active grant on inst {pi}"
+                  )
+            sname = slot_by_owner[f_own]
+            if op_idx >= len(pol_ops[sname]):
+              fail(f"edges.frontend.e2@{cur_edge}: unauthorized operation index {op_idx}")
+            ch_idx = int(pol_ops[sname][op_idx]["chain"])
+            exp_bk = pol_banks[sname][ch_idx][1]
+            if am_bk != exp_bk:
+              fail(
+                f"edges.frontend.e2@{cur_edge}: am_bank {am_bk} != policy bank {exp_bk} for chain {ch_idx}"
+              )
+            if tag_id in active_parents:
+              fail(f"edges.frontend.e2@{cur_edge}: duplicate live parent tag {tag_id:#x}")
+            active_parents[tag_id] = {
+              "owner": f_own,
+              "instance_mask": imask,
+              "am_bank": am_bk,
+              "operation": op_idx,
+              "chain": ch_idx,
+              "cls": cls,
+              "mode_checked": False,
+              "seen_strips": set(),
+              "total_lanes": 0,
+            }
+          elif fstg == "mode":
+            tag_id = uint(fev, "tag")
+            if int(fev.get("accepted", 0)) != 1 or tag_id not in active_parents:
+              fail(f"edges.frontend.mode@{cur_edge}: rejected or unknown parent tag {tag_id:#x}")
+            active_parents[tag_id]["mode_checked"] = True
+          elif fstg == "rv_done":
+            d_ctx = uint(fev, "ctx_slot", 1)
+            d_gen = uint(fev, "ctx_generation", 16)
+            d_seq = uint(fev, "op_seq", 32)
+            for tid_k, pinfo in list(active_parents.items()):
+              if pinfo["cls"] == 6 and _tag_key(tid_k) == (d_ctx, d_gen, d_seq):
+                _retire_parent(tid_k, pinfo["owner"])
+                break
+
+      if seen_inst_mask != (1 << instances) - 1:
+        fail(f"edges.jsonl edge {cur_edge}: incomplete instance mask {seen_inst_mask:#x}")
+      if tile_live_am > max_live_am_banks:
+        max_live_am_banks = tile_live_am
+      if tile_live_am >= 4:
+        four_live_am_edges_count += 1
+        if len(four_live_am_sample_edges) < 16:
+          four_live_am_sample_edges.append(cur_edge)
+
+      # Second pass over e_batch: compute[] (1-to-1 parity with stall_and_am) & pipeline returns.
+      for inst in range(instances):
+        row = edge_row_by_inst[inst]
+        active_g = _v4_find_grant_for_inst(closed_grants, cur_edge, inst)
+        row_own: tuple[int, int] | None = None
+        if row.get("owner") is not None:
+          rc, rg = _v4_owner_pair(row["owner"], f"edges.owner@{cur_edge}")
+          row_own = _v4_resolve_owner(
+            rc, rg, known_owners, owners_lo16, owners_lo32, f"edges.owner@{cur_edge}"
+          )
+          _record_tk(row_own, row["owner"], f"edges.owner@{cur_edge}")
+        if instances > 1 and row_own is not None:
+          if active_g is None or active_g["owner"] != row_own:
+            fail(
+              f"edges.jsonl edge {cur_edge} inst {inst}: row owner {row_own} "
+              f"disagrees with active phase grant {active_g}"
+            )
+          rpg = row.get("phase_generation")
+          if rpg is not None:
+            pg_int = int(rpg)
+            if int(active_g["phase_generation"]) == 0:
+              active_g["phase_generation"] = pg_int
+            elif active_g.get("edges_phase_gen") is None:
+              active_g["edges_phase_gen"] = pg_int
+              active_g["phase_generation"] = pg_int
+            elif int(active_g["edges_phase_gen"]) != pg_int:
+              fail(
+                f"edges.jsonl edge {cur_edge} inst {inst}: phase_generation {pg_int} "
+                f"!= {active_g['edges_phase_gen']}"
+              )
+
+        # Validate compute[] (bf16_pe_accept) with 1-to-1 (edge, inst, pe_block) stall_and_am parity:
+        inst_lanes = 0
+        inst_chains: set[int] = set()
+        inst_blocks_seen: set[int] = set()
+        eff_own: tuple[int, int] | None = row_own if instances > 1 else (
+          active_g["owner"] if active_g is not None else row_own
+        )
+        for comp in row.get("compute") or ():
+          if comp.get("stage") != "bf16_pe_accept":
+            fail(f"edges.compute@{cur_edge} inst {inst}: unexpected stage {comp.get('stage')!r}")
+          pe_blk = uint(comp, "pe_block", 2)
+          if pe_blk in inst_blocks_seen:
+            fail(f"edges.compute@{cur_edge} inst {inst}: duplicate pe_block {pe_blk} on same edge")
+          inst_blocks_seen.add(pe_blk)
+          vlanes = uint(comp, "valid_lanes", 32)
+          has_mask = comp.get("mask") is not None
+          cmask = _v4_hex_int(comp["mask"], f"edges.compute.mask@{cur_edge}") if has_mask else -1
+          if vlanes <= 0 or (has_mask and cmask == 0):
+            per_inst_diag_zero_cancel[inst] += 1
+            continue
+          if has_mask and cmask.bit_count() != vlanes * 2:
+            fail(
+              f"fourth_instance_zero_mask_or_cancelled: edges.compute@{cur_edge} inst {inst} "
+              f"pe_block {pe_blk} mask.bit_count={cmask.bit_count()} != valid_lanes*2={vlanes * 2}"
+            )
+          if (inst, pe_blk) in zero_cancel_blocks:
+            fail(
+              f"fourth_instance_zero_mask_or_cancelled: edges.compute@{cur_edge} inst {inst} "
+              f"pe_block {pe_blk} collides with stall_and_am diag_zero_or_cancel"
+            )
+          s_entry = eff_stall_by_inst_block.pop((inst, pe_blk), None)
+          if s_entry is None:
+            fail(
+              f"edges/stall_and_am MAC parity mismatch: edges.compute@{cur_edge} inst {inst} "
+              f"pe_block {pe_blk} lacks corroborating effective stall_and_am row"
+            )
+          s_own, srow = s_entry
+          if eff_own is None or active_g is None or active_g["owner"] != s_own or eff_own != s_own:
+            fail(
+              f"cross_owner_mac_stitching: edges/stall@{cur_edge} inst {inst} "
+              f"owner mismatch ({eff_own} vs {s_own} vs grant {active_g})"
+            )
+          s_eff = int(srow.get("effective_work", 0))
+          s_mask = _v4_hex_int(srow.get("active_mask", "0x0"), "stall_and_am.active_mask")
+          if s_eff != vlanes or (has_mask and s_mask != cmask):
+            fail(
+              f"edges/stall_and_am MAC parity mismatch: edge {cur_edge} inst {inst} pe_block {pe_blk} "
+              f"stall=(work={s_eff}, mask={s_mask:#x}) != edges=(lanes={vlanes}, mask={cmask:#x})"
+            )
+          mt_idx = uint(comp, "mt_index", 4)
+          if instances > 1:
+            tag_id = uint(comp, "tag")
+            strip = uint(comp, "strip", 2)
+            pinfo_c = active_parents.get(tag_id)
+            if pinfo_c is None or pinfo_c["cls"] != 5:
+              fail(
+                f"unaccepted_or_foreign_pe_tag: edges.compute@{cur_edge} inst {inst} "
+                f"tag {tag_id:#x} not an E2-accepted MAC parent"
+              )
+            if not pinfo_c["mode_checked"]:
+              fail(
+                f"unaccepted_or_foreign_pe_tag: edges.compute@{cur_edge} inst {inst} "
+                f"tag {tag_id:#x} lacks frontend.mode acceptance"
+              )
+            if pinfo_c["owner"] != eff_own or not ((pinfo_c["instance_mask"] >> inst) & 1):
+              fail(
+                f"unaccepted_or_foreign_pe_tag: edges.compute@{cur_edge} inst {inst} "
+                f"tag {tag_id:#x} belongs to owner={pinfo_c['owner']} mask={pinfo_c['instance_mask']:#x}"
+              )
+            if mt_idx != 4 * int(pinfo_c["am_bank"]):
+              fail(
+                f"wrong_bank_mt_index: edges.compute@{cur_edge} inst {inst} "
+                f"mt_index={mt_idx} != 4*am_bank={4 * int(pinfo_c['am_bank'])}"
+              )
+            if (pe_blk, strip) in pinfo_c["seen_strips"]:
+              fail(
+                f"duplicate_or_recomputed_macs: edges.compute@{cur_edge} inst {inst} "
+                f"replayed (tag={tag_id:#x}, pe_block={pe_blk}, strip={strip})"
+              )
+            pinfo_c["seen_strips"].add((pe_blk, strip))
+            pinfo_c["total_lanes"] += vlanes
+            ch_id = int(pinfo_c["chain"])
+            if str(srow.get("source_delivery_kind")) == "preload_mac" and srow.get("chain") is not None:
+              if int(srow["chain"]) != ch_id:
+                fail(
+                  f"edges/stall_and_am MAC parity mismatch: edge {cur_edge} inst {inst} "
+                  f"preload_mac chain {srow['chain']} != E2 chain {ch_id}"
+                )
+            observed_am_banks_by_inst[inst].add(int(pinfo_c["am_bank"]))
+          else:
+            ch_id = int(srow["chain"]) if srow.get("chain") is not None else uint(comp, "logical_chain")
+            pol_bk = pol_banks[slot_by_owner[eff_own]][ch_id][1]
+            s_bk = int(srow["bank"]) if srow.get("bank") is not None else -1
+            if s_bk != pol_bk or mt_idx != 4 * pol_bk:
+              fail(
+                f"wrong_bank_mt_index: N=1 edge {cur_edge} chain {ch_id} "
+                f"stall_bank={s_bk} mt_index={mt_idx} expected bank={pol_bk}"
+              )
+            observed_am_banks_by_inst[inst].add(pol_bk)
+
+          actual_macs_by_owner_chain[(eff_own, ch_id)] += vlanes
+          actual_macs_by_owner_inst[(eff_own, inst)] += vlanes
+          bnds = chain_mac_bounds.get((eff_own, ch_id))
+          if bnds is None:
+            chain_mac_bounds[(eff_own, ch_id)] = [cur_edge, cur_edge]
+          else:
+            bnds[1] = cur_edge
+          inst_lanes += vlanes
+          inst_chains.add(ch_id)
+
+        if inst_lanes > 0 and eff_own is not None and active_g is not None:
+          per_inst_mac_edges_count[inst] += 1
+          ibnds = per_inst_mac_bounds[inst]
+          if ibnds is None:
+            per_inst_mac_bounds[inst] = [cur_edge, cur_edge]
+          else:
+            ibnds[1] = cur_edge
+          last_mac_edge_by_inst[inst] = cur_edge
+          # Physical-instance deduplication: all pe_blocks on inst collapse into ONE physical entry!
+          active_insts_at_edge[inst] = {
+            "instance": inst,
+            "owner": eff_own,
+            "owner_str": f"ctx{eff_own[0]}_gen{eff_own[1]}",
+            "task_key": task_key_by_owner.get(eff_own),
+            "phase_generation": int(active_g["phase_generation"]),
+            "logical_chains": sorted(inst_chains),
+            "valid_lanes": inst_lanes,
+            "pe_blocks": len(inst_blocks_seen),
+            "line": edge_line_by_inst[inst],
+          }
+
+        # Validate edges.pipeline returns/flags (BLOCKER-2: wrong_bound_return):
+        for pev in row.get("pipeline") or ():
+          pstg = str(pev.get("stage", ""))
+          if pstg not in _V4_PIPELINE_RETURN_STAGES:
+            continue
+          tag_id = uint(pev, "tag")
+          pinfo_p = active_parents.get(tag_id)
+          if pinfo_p is None:
+            fail(
+              f"wrong_bound_return: edges.pipeline.{pstg}@{cur_edge} inst {inst} unknown tag {tag_id:#x}"
+            )
+          if (
+            eff_own is None
+            or pinfo_p["owner"] != eff_own
+            or not ((pinfo_p["instance_mask"] >> inst) & 1)
+          ):
+            fail(
+              f"wrong_bound_return: edges.pipeline.{pstg}@{cur_edge} inst {inst} "
+              f"tag {tag_id:#x} owner={pinfo_p['owner']} mask={pinfo_p['instance_mask']:#x} "
+              f"disagrees with inst owner={eff_own}"
+            )
+          if pstg == "retire":
+            if pinfo_p["cls"] == 5 and pinfo_p["total_lanes"] <= 0:
+              fail(f"edges.pipeline.retire@{cur_edge} inst {inst} MAC tag {tag_id:#x} had 0 lanes")
+            _retire_parent(tag_id, pinfo_p["owner"])
+
+    # Ensure no unmatched effective stall_and_am MAC rows remain at cur_edge (BLOCKER-3):
+    if eff_stall_by_inst_block:
+      fail(
+        f"edges/stall_and_am MAC parity mismatch: edge {cur_edge} effective stall_and_am "
+        f"rows without matching edges.compute: {sorted(eff_stall_by_inst_block.keys())}"
+      )
+
+    # ---- 3c. Process uce_issue.jsonl returns in lockstep (BLOCKER-2: wrong_bound_return) ----
+    for urow in u_batch:
+      _check_run(urow, "uce_issue")
+      if str(urow.get("stage", "")) != "return":
+        continue
+      rsrc = str(urow.get("return_source", ""))
+      if rsrc not in ("vme_rt", "vme_drain"):
+        continue
+      uc, ug = _v4_owner_pair(urow["owner"], f"uce_issue.return@{cur_edge}")
+      u_own = _v4_resolve_owner(
+        uc, ug, known_owners, owners_lo16, owners_lo32, f"uce_issue.return@{cur_edge}"
+      )
+      _record_tk(u_own, urow["owner"], f"uce_issue.return@{cur_edge}")
+      if instances > 1 and urow.get("parent_tag") is not None:
+        ptag = _v4_hex_int(urow["parent_tag"], f"uce_issue.return.parent_tag@{cur_edge}")
+        tag_own: tuple[int, int] | None = None
+        if ptag in active_parents:
+          tag_own = active_parents[ptag]["owner"]
+        elif ptag in retired_tag_owner:
+          tag_own = retired_tag_owner[ptag]
+        if tag_own is None or tag_own != u_own:
+          fail(
+            f"wrong_bound_return: uce_issue.return({rsrc})@{cur_edge} owner {u_own} "
+            f"parent_tag {ptag:#x} belongs to {tag_own}"
+          )
+
+    # ---- 3d. Same-edge concurrency & full-grant partial-MAC snapshot accumulation ----
+    n_active = len(active_insts_at_edge)
+    in_shared = _v4_edge_in_intervals(shared_intervals, cur_edge)
+    if n_active > 0 or in_shared:
+      active_inst_histogram[n_active] += 1
+    if in_shared:
+      shared_active_inst_histogram[n_active] += 1
+
+    if n_active > 0:
+      # Per-owner simultaneous instance count (AT-01 N=3/4 2-VME):
+      by_own_at_edge: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+      for rec in active_insts_at_edge.values():
+        by_own_at_edge[rec["owner"]].append(rec)
+
+      for own_k, recs in by_own_at_edge.items():
+        if len(recs) >= 2:
+          ostr = f"ctx{own_k[0]}_gen{own_k[1]}"
+          same_task_2vme_count[ostr] += 1
+          if len(same_task_2vme_samples[ostr]) < 8:
+            same_task_2vme_samples[ostr].append(
+              {
+                "edge": cur_edge,
+                "instances": [
+                  {k: v for k, v in r.items() if k not in ("owner", "task_key")} for r in recs
+                ],
+              }
+            )
+
+      # Distinct full 5-tuple TaskKeys at cur_edge (CONCERN-3, fail-closed without fallback):
+      distinct_tks = {
+        rec["task_key"] for rec in active_insts_at_edge.values() if rec["task_key"] is not None
+      }
+      if len(by_own_at_edge) >= 2 and len(distinct_tks) >= 2:
+        cross_task_mac_count += 1
+        if len(cross_task_mac_samples) < 8:
+          cross_task_mac_samples.append(
+            {
+              "edge": cur_edge,
+              "instances": [
+                {k: v for k, v in active_insts_at_edge[i].items() if k not in ("owner", "task_key")}
+                for i in sorted(active_insts_at_edge)
+              ],
+            }
+          )
+
+      # Peak active instance snapshot:
+      if n_active > max_simultaneous_mac_instances:
+        max_simultaneous_mac_instances = n_active
+        peak_edge_snapshot = {
+          "edge": cur_edge,
+          "in_shared_full_pool_window": in_shared,
+          "active_count": n_active,
+          "instances": [
+            {k: v for k, v in active_insts_at_edge[i].items() if k not in ("owner", "task_key")}
+            for i in sorted(active_insts_at_edge)
+          ],
+        }
+
+      # Full-pool all-N predicate (1+1, 2+1, 2+2 FOUR_MAC):
+      full_hit = False
+      if in_shared and n_active == instances and len(by_own_at_edge) == 2 and len(distinct_tks) == 2:
+        counts_sorted = sorted(len(v) for v in by_own_at_edge.values())
+        if (
+          (topology == "1+1" and instances == 2 and counts_sorted == [1, 1])
+          or (topology == "2+1" and instances == 3 and counts_sorted == [1, 2])
+          or (topology == "2+2" and instances == 4 and counts_sorted == [2, 2])
+        ):
+          full_hit = True
+          all_n_mac_count += 1
+          if len(all_n_mac_samples) < 16:
+            all_n_mac_samples.append(
+              {
+                "edge": cur_edge,
+                "run": locked_run,
+                "tile": tile_id,
+                "instances": [
+                  {
+                    k: v
+                    for k, v in active_insts_at_edge[i].items()
+                    if k not in ("owner", "task_key")
+                  }
+                  for i in range(instances)
+                ],
+              }
+            )
+
+      # Adjacent-edge stitching detector (NEVER merges into all_n_mac_count!):
+      cur_inst_set = set(active_insts_at_edge.keys())
+      if (
+        prev_mac_edge is not None
+        and cur_edge == prev_mac_edge + 1
+        and len(prev_mac_insts) < instances
+        and len(cur_inst_set) < instances
+        and (prev_mac_insts | cur_inst_set) == set(range(instances))
+        and len(stitched_adjacent_pairs) < 8
+      ):
+        stitched_adjacent_pairs.append([prev_mac_edge, cur_edge])
+      prev_mac_edge = cur_edge
+      prev_mac_insts = cur_inst_set
+
+      # Closest-gap calculation when some instances are missing:
+      if in_shared and not full_hit:
+        missing_now = [i for i in range(instances) if i not in active_insts_at_edge]
+        if missing_now and all(last_mac_edge_by_inst[m] is not None for m in missing_now):
+          gap_now = max(cur_edge - int(last_mac_edge_by_inst[m]) for m in missing_now)  # type: ignore[arg-type]
+          if closest_gap_to_full is None or gap_now < closest_gap_to_full:
+            closest_gap_to_full = gap_now
+
+      # Full-grant partial-MAC diagnostic snapshot (Plan §6 line 263, O(1)-capped to 12 entries!):
+      if in_shared and 1 <= n_active < instances:
+        partial_total_edges += 1
+        missing_facts: list[dict[str, Any]] = []
+        for mi in range(instances):
+          if mi in active_insts_at_edge:
+            continue
+          mrow = edge_row_by_inst.get(mi, {})
+          mg = _v4_find_grant_for_inst(closed_grants, cur_edge, mi)
+          missing_facts.append(
+            {
+              "instance": mi,
+              "owner": f"ctx{mg['owner'][0]}_gen{mg['owner'][1]}" if mg is not None else None,
+              "phase_generation": int(mg["phase_generation"]) if mg is not None else None,
+              "stall_bits": list(stall_bits_at_edge.get(mi, ())),
+              "source_delivery_kind": stall_kind_by_inst.get(mi),
+              "l_fire": int(mrow.get("l_fire") or 0),
+              "d_valid": int(mrow.get("d_valid") or 0),
+              "bank_live": int(mrow.get("bank_live") or 0),
+              "line": edge_line_by_inst.get(mi),
+            }
+          )
+        snap = {
+          "edge": cur_edge,
+          "active_count": n_active,
+          "active_instances": sorted(active_insts_at_edge.keys()),
+          "missing_instances": [mf["instance"] for mf in missing_facts],
+          "missing_facts": missing_facts,
+        }
+        if len(partial_first) < 4:
+          partial_first.append(snap)
+        partial_last.append(snap)
+        if not partial_peak or n_active > partial_peak[0]["active_count"]:
+          partial_peak = [snap]
+        elif n_active == partial_peak[0]["active_count"] and len(partial_peak) < 4:
+          partial_peak.append(snap)
+
+  # ---- 4. Post-EOF Integrity & Anti-Forgery Assertions ----
+  # 4a. Fail-closed phase_open mapping parity on MULTI:
+  for g in closed_grants:
+    own = g["owner"]
+    t_open = int(g["t_open"])
+    rel_mask = int(g["grant_mask"])
+    if instances == 1:
+      if rel_mask != 1:
+        fail(f"N=1 phase_release mask {rel_mask:#x} != 0x1 for owner {own}")
+    else:
+      pmap = phase_open_edges_mapping.get((own, t_open))
+      if pmap is None:
+        fail(
+          f"phase_release_mask_mismatch_mapping: owner {own} t_open={t_open} "
+          f"missing edges.jsonl phase_open record"
+        )
+      open_mask, open_gg = pmap
+      if rel_mask != open_mask:
+        fail(
+          f"phase_release_mask_mismatch_mapping: owner {own} t_open={t_open} "
+          f"release_mask={rel_mask:#x} != phase_open mapping={open_mask:#x}"
+        )
+      if int(g["phase_generation"]) == 0 and open_gg > 0:
+        g["phase_generation"] = open_gg
+
+  # 4b. Fail-closed independent injection refusal (BLOCKER-4):
+  raw_injection_detected = bool(raw_injection_sources) or svc_inj
+  if raw_injection_detected and not injected:
+    fail(
+      f"artificial_fixed_delay_or_injected_alignment_used_to_sign_capability: "
+      f"raw injection detected ({raw_injection_sources}) while injected=False"
+    )
+
+  # 4c. Exact mathematical MAC work conservation per (owner, chain) (BLOCKER-2):
+  mac_work_by_owner: dict[str, dict[str, Any]] = {}
+  for own in sorted(known_owners):
+    ostr = f"ctx{own[0]}_gen{own[1]}"
+    sname = slot_by_owner[own]
+    exp_map = pol_exp_macs[sname]
+    per_ch_rep: dict[str, dict[str, int]] = {}
+    for ch_id, exp_v in sorted(exp_map.items()):
+      got_v = int(actual_macs_by_owner_chain.get((own, ch_id), 0))
+      if got_v != exp_v:
+        fail(
+          f"duplicate_or_recomputed_macs: owner {own} chain {ch_id} "
+          f"actual effective MACs {got_v} != expected {exp_v}"
+        )
+      per_ch_rep[str(ch_id)] = {"expected": exp_v, "actual": got_v}
+    mac_work_by_owner[ostr] = per_ch_rep
+
+  # 4d. Asymmetric dual-AM continuation diagnostic (CONCERN-1):
+  asym_continuations: list[dict[str, Any]] = []
+  for own in sorted(known_owners):
+    sname = slot_by_owner[own]
+    pol = policies_by_slot[sname]
+    by_slot: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+    for ch_id, ch_spec in enumerate(pol.get("chains", ())):
+      lslot, bk = pol_banks[sname][ch_id]
+      by_slot[lslot].append((ch_id, bk, int(ch_spec["k"])))
+    for lslot, entries in by_slot.items():
+      if len(entries) == 2 and entries[0][2] != entries[1][2]:
+        entries.sort(key=lambda t: t[2])
+        short_ch, short_bk, short_k = entries[0]
+        long_ch, long_bk, long_k = entries[1]
+        sb = chain_mac_bounds.get((own, short_ch))
+        lb = chain_mac_bounds.get((own, long_ch))
+        cont_ok = bool(sb is not None and lb is not None and lb[1] > sb[1])
+        asym_continuations.append(
+          {
+            "owner": f"ctx{own[0]}_gen{own[1]}",
+            "logical_slot": lslot,
+            "short_chain": short_ch,
+            "short_bank": short_bk,
+            "short_k": short_k,
+            "short_mac_span": sb,
+            "long_chain": long_ch,
+            "long_bank": long_bk,
+            "long_k": long_k,
+            "long_mac_span": lb,
+            "continued_after_short_chain": cont_ok,
+          }
+        )
+
+  # Deduplicate capped partial_mac_windows (<= 12 entries: first 4, peak 4, last 4):
+  partial_windows_capped: list[dict[str, Any]] = []
+  seen_pe: set[int] = set()
+  for bucket in (partial_first, partial_peak, list(partial_last)):
+    for item in bucket:
+      if item["edge"] not in seen_pe:
+        seen_pe.add(item["edge"])
+        partial_windows_capped.append(item)
+
+  # ---- 5. Honest Capability Verdict & Pinpointed V4-24 Blocker Attribution ----
+  blockers_for_v4_24: list[dict[str, Any]] = []
+  missing_instances: list[int] = []
+  cap_ok = False
+
+  if injected or raw_injection_detected:
+    cap_ok = False
+    blockers_for_v4_24.append(
+      {
+        "reason": "injected_run_cannot_sign_capability",
+        "raw_injection_sources": raw_injection_sources,
+      }
+    )
+  elif topology in ("1", "single_1"):
+    granted = sorted(
+      {i for g in closed_grants for i in range(instances) if (int(g["grant_mask"]) >> i) & 1}
+    )
+    cap_ok = bool(granted) and all(per_inst_mac_edges_count[i] > 0 for i in granted)
+    missing_instances = [i for i in granted if per_inst_mac_edges_count[i] == 0]
+  elif topology == "single_2":
+    if len(known_owners) != 1:
+      fail(f"topology 'single_2' expects 1 owner, got {len(known_owners)}")
+    sole_own = next(iter(known_owners))
+    sole_str = f"ctx{sole_own[0]}_gen{sole_own[1]}"
+    cap_ok = same_task_2vme_count.get(sole_str, 0) > 0
+    if not cap_ok:
+      granted = sorted(
+        {i for g in closed_grants for i in range(instances) if (int(g["grant_mask"]) >> i) & 1}
+      )
+      missing_instances = granted
+  else:
+    # Full-pool 1+1, 2+1, 2+2 (FOUR_MAC):
+    cap_ok = bool(shared_intervals) and all_n_mac_count > 0
+    if not cap_ok:
+      peak_active = (
+        {int(item["instance"]) for item in peak_edge_snapshot["instances"]}
+        if peak_edge_snapshot is not None
+        else set()
+      )
+      missing_instances = [i for i in range(instances) if i not in peak_active]
+      reasons: list[str] = []
+      if not shared_intervals:
+        reasons.append("empty_shared_full_pool_grant_window")
+      if stitched_adjacent_pairs:
+        reasons.append("adjacent_edges_stitched_only")
+      else:
+        reasons.append(f"max_simultaneous_mac_instances_{max_simultaneous_mac_instances}_below_{instances}")
+      for inst in range(instances):
+        in_g = any((int(g["grant_mask"]) >> inst) & 1 for g in closed_grants)
+        blockers_for_v4_24.append(
+          {
+            "instance": inst,
+            "reasons": reasons,
+            "mac_edges_count": per_inst_mac_edges_count[inst],
+            "mac_span": per_inst_mac_bounds[inst],
+            "first_unmet_prerequisite": _v4_classify_unmet_prereq(
+              per_inst_stall_hist[inst],
+              in_grant=in_g,
+              l_fires=per_inst_l_fires[inst],
+              d_valids=per_inst_d_valids[inst],
+            ),
+            "dominant_stall_bits": dict(per_inst_stall_hist[inst].most_common(5)),
+            "closest_gap_to_full": closest_gap_to_full,
+          }
+        )
+
+  four_mac_bookmark: dict[str, Any] | None = None
+  if topology == "2+2" and instances == 4:
+    four_mac_bookmark = {
+      "bookmark": "FOUR_MAC",
+      "verdict": "PASS" if cap_ok else "FAIL",
+      "injected_run": bool(injected or raw_injection_detected),
+      "all_four_mac_edges_count": all_n_mac_count,
+      "sample_witnesses": all_n_mac_samples[:8],
+      "max_simultaneous_mac_instances": max_simultaneous_mac_instances,
+      "peak_edge_snapshot": peak_edge_snapshot,
+      "full_grant_partial_mac_total_edges": partial_total_edges,
+      "full_grant_partial_mac_windows": partial_windows_capped,
+      "stitched_adjacent_pairs": stitched_adjacent_pairs,
+    }
+
+  return {
+    "schema": "cn_cu_v4_multi_mac_diag/v1",
+    "run": locked_run,
+    "tile": tile_id,
+    "instances": instances,
+    "topology": topology,
+    "injected_run": bool(injected or raw_injection_detected),
+    "raw_injection_detected": raw_injection_detected,
+    "raw_injection_sources": raw_injection_sources,
+    "delayed_beats_by_ctx": delayed_beats_by_ctx,
+    "edges_streamed": seen_edges_count,
+    "shared_full_pool_grant_window": [list(iv) for iv in shared_intervals],
+    "phase_grants": [
+      {
+        "owner": f"ctx{g['owner'][0]}_gen{g['owner'][1]}",
+        "ctx_slot": g["owner"][0],
+        "t_open": int(g["t_open"]),
+        "t_rel": int(g["t_rel"]),
+        "phase_grant_mask": hex(int(g["grant_mask"])),
+        "phase_generation": int(g["phase_generation"]),
+      }
+      for g in closed_grants
+    ],
+    "mac_work_by_owner": mac_work_by_owner,
+    "per_instance": {
+      str(i): {
+        "mac_edges_count": per_inst_mac_edges_count[i],
+        "mac_span": per_inst_mac_bounds[i],
+        "observed_am_banks": sorted(observed_am_banks_by_inst[i]),
+        "diag_zero_or_cancel": per_inst_diag_zero_cancel[i],
+        "stall_bits_histogram": dict(per_inst_stall_hist[i]),
+      }
+      for i in range(instances)
+    },
+    "dual_am_capacity": {
+      "max_live_am_banks": max_live_am_banks,
+      "four_live_am_edges_count": four_live_am_edges_count,
+      "four_live_am_sample_edges": four_live_am_sample_edges,
+      "asymmetric_continuations": asym_continuations,
+    },
+    "concurrency": {
+      "max_simultaneous_mac_instances": max_simultaneous_mac_instances,
+      "active_instance_histogram": {str(k): v for k, v in sorted(active_inst_histogram.items())},
+      "shared_window_active_histogram": {
+        str(k): v for k, v in sorted(shared_active_inst_histogram.items())
+      },
+      "same_task_2vme_mac_counts": dict(sorted(same_task_2vme_count.items())),
+      "same_task_2vme_samples": dict(sorted(same_task_2vme_samples.items())),
+      "cross_task_mac_count": cross_task_mac_count,
+      "cross_task_mac_samples": cross_task_mac_samples,
+      "all_n_mac_count": all_n_mac_count,
+      "all_n_mac_samples": all_n_mac_samples,
+      "stitched_adjacent_pairs": stitched_adjacent_pairs,
+      "peak_edge_snapshot": peak_edge_snapshot,
+      "closest_gap_to_full": closest_gap_to_full,
+      "full_grant_partial_mac_total_edges": partial_total_edges,
+      "full_grant_partial_mac_windows": partial_windows_capped,
+    },
+    "four_mac_bookmark": four_mac_bookmark,
+    "integrity_verdict": "PASS",
+    "capability_verdict": "PASS" if cap_ok else "FAIL",
+    "missing_instances": missing_instances,
+    "blockers_for_v4_24": blockers_for_v4_24,
+  }
+
+
+def v4_diagnose_concurrent_mac_capture(
+  capture_dir: Path,
+  *,
+  instances: int,
+  policies_by_slot: Mapping[str, Mapping[str, Any]],
+  slot_by_owner: Mapping[tuple[int, int], str],
+  topology: str,
+  injected: bool = False,
+  task_limit: int | None = None,
+) -> dict[str, Any]:
+  """Stream a cn_cu_v4_onetile/v1 capture directory through v4_diagnose_concurrent_mac_streams."""
+  from hardware.coral_nexus.verification.checkers.cu_edges_check import iter_pair_rows
+  from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
+  from pipeline_validator.cosim.cu_capture import file_sha256
+
+  passive = capture_dir / "passive"
+  probe_dir = passive / "probe"
+  win = json.loads((passive / "window.json").read_text(encoding="utf-8"))
+  last_edge = uint(win["status"]["0"], "posedge_count", 32)
+  passive_run = file_sha256(passive / "manifest.json")
+  probe_req = json.loads((probe_dir / "request.json").read_text(encoding="utf-8"))
+  streams_req = probe_req["streams"]
+  svc_path = passive / "services.json"
+  services_doc = json.loads(svc_path.read_text(encoding="utf-8")) if svc_path.is_file() else None
+
+  owner_tks: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
+  for adm in win.get("admissions", ()):
+    ow = adm["owner"]
+    okey = (int(ow["ctx_slot"]), int(ow["ctx_generation"]))
+    owner_tks[okey] = _v4_extract_task_key(ow, "window.admissions")
+
+  return v4_diagnose_concurrent_mac_streams(
+    instances=instances,
+    policies_by_slot=policies_by_slot,
+    slot_by_owner=slot_by_owner,
+    edges_rows=iter_pair_rows(passive, win, instances=instances),
+    stall_rows=iter_v4_probe_stream(
+      probe_dir / "stall_and_am.jsonl",
+      stream="stall_and_am",
+      request_bounds=streams_req["stall_and_am"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ),
+    w1_rows=iter_v4_probe_stream(
+      probe_dir / "w1_budget.jsonl",
+      stream="w1_budget",
+      request_bounds=streams_req["w1_budget"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ),
+    uce_rows=iter_v4_probe_stream(
+      probe_dir / "uce_issue.jsonl",
+      stream="uce_issue",
+      request_bounds=streams_req["uce_issue"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ),
+    mfe_rows=iter_v4_probe_stream(
+      probe_dir / "mfe_w6.jsonl",
+      stream="mfe_w6",
+      request_bounds=streams_req["mfe_w6"],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    ),
+    expected_run=passive_run,
+    tile_id=0,
+    topology=topology,
+    injected=injected,
+    services_doc=services_doc,
+    task_limit=task_limit,
+    owner_task_keys=owner_tks,
+  )
+
+
+def v4_evaluate_multi_control(
+  control_kind: str,
+  *,
+  baseline_diag: Mapping[str, Any],
+  control_diag: Mapping[str, Any],
+  baseline_metrics: Mapping[str, Any] | None = None,
+  control_metrics: Mapping[str, Any] | None = None,
+  min_shift: int = 150,
+) -> dict[str, Any]:
+  """Evaluate AT-02 reverse-submit fairness (MAT-19) & single-side backpressure isolation."""
+  if control_kind == "reverse_submit":
+    fwd_grants = baseline_diag["phase_grants"]
+    rev_grants = control_diag["phase_grants"]
+    if len(fwd_grants) < 2 or len(rev_grants) < 2:
+      fail("reverse_submit_starvation: expected at least 2 phase grants in both forward and reverse runs")
+    fwd_first_ctx = int(fwd_grants[0]["ctx_slot"])
+    rev_first_ctx = int(rev_grants[0]["ctx_slot"])
+    if rev_first_ctx == fwd_first_ctx:
+      fail(
+        f"reverse_submit_starvation: first granted context did not reverse "
+        f"(fwd={fwd_first_ctx}, rev={rev_first_ctx})"
+      )
+    fwd_masks = {int(g["ctx_slot"]): int(str(g["phase_grant_mask"]), 16) for g in fwd_grants}
+    rev_masks = {int(g["ctx_slot"]): int(str(g["phase_grant_mask"]), 16) for g in rev_grants}
+    if fwd_masks.get(0) == rev_masks.get(0) or fwd_masks.get(1) == rev_masks.get(1):
+      fail(
+        f"hardcoded_physical_instance_in_program: physical grant masks failed to flip under reverse submit "
+        f"(fwd={fwd_masks}, rev={rev_masks})"
+      )
+    if baseline_diag.get("integrity_verdict") != "PASS" or control_diag.get("integrity_verdict") != "PASS":
+      fail("reverse_submit_starvation: integrity failure in forward or reverse run")
+    return {
+      "control": control_kind,
+      "verdict": "PASS",
+      "fwd_first_ctx": fwd_first_ctx,
+      "rev_first_ctx": rev_first_ctx,
+      "fwd_masks": {str(k): hex(v) for k, v in sorted(fwd_masks.items())},
+      "rev_masks": {str(k): hex(v) for k, v in sorted(rev_masks.items())},
+      "rev_all_n_mac_count": int(control_diag["concurrency"]["all_n_mac_count"]),
+    }
+
+  if control_kind == "single_side_backpressure":
+    bm = baseline_metrics or {}
+    cm = control_metrics or {}
+    target_ctx = int(cm.get("target_ctx", 0))
+    peer_ctx = 1 - target_ctx
+    delayed = {int(k): int(v) for k, v in (control_diag.get("delayed_beats_by_ctx") or {}).items()}
+    if delayed.get(target_ctx, 0) <= 0:
+      fail(f"single_side_backpressure_corrupts_peer: target ctx{target_ctx} had 0 delayed beats")
+    if delayed.get(peer_ctx, 0) != 0:
+      fail(
+        f"single_side_backpressure_corrupts_peer: peer ctx{peer_ctx} unexpectedly delayed "
+        f"({delayed.get(peer_ctx)} beats)"
+      )
+    if not control_diag.get("injected_run") or control_diag.get("capability_verdict") != "FAIL":
+      fail(
+        "artificial_fixed_delay_or_injected_alignment_used_to_sign_capability: "
+        "injected backpressure run MUST NOT pass capability_verdict"
+      )
+    b_close = int(bm["target_inbound_close"])
+    c_close = int(cm["target_inbound_close"])
+    shift = c_close - b_close
+    if shift < min_shift:
+      fail(
+        f"single_side_backpressure_corrupts_peer: target ctx{target_ctx} inbound close shift "
+        f"{shift} < {min_shift}"
+      )
+    peer_first_mac = int(cm["peer_first_mac"])
+    if not (peer_first_mac < c_close):
+      fail(
+        f"single_side_backpressure_corrupts_peer: peer ctx{peer_ctx} first MAC ({peer_first_mac}) "
+        f"did not progress before target ctx{target_ctx} delayed inbound close ({c_close})"
+      )
+    return {
+      "control": control_kind,
+      "verdict": "PASS",
+      "target_ctx": target_ctx,
+      "peer_ctx": peer_ctx,
+      "delayed_beats_by_ctx": {str(k): v for k, v in sorted(delayed.items())},
+      "target_inbound_shift": shift,
+      "peer_first_mac": peer_first_mac,
+      "target_inbound_close": c_close,
+    }
+
+  fail(f"unknown V4-23 multi-MAC control kind: {control_kind!r}")
