@@ -24,6 +24,9 @@ invariants from raw §6 passive probe streams (`mfe_w6.jsonl`, `stall_and_am.jso
 
 from __future__ import annotations
 
+import functools
+import json
+import struct
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -52,6 +55,13 @@ from pipeline_validator.cosim.cu_launch import V4Launch, prepare_v4_launch
 from pipeline_validator.cosim.run import CosimInputError
 
 _HEX_PREFIX = "0x"
+_OP_V2_JSON = Path(__file__).resolve().parents[2] / "protocol/cu_operation_known_vectors_v2.json"
+
+
+@functools.lru_cache(maxsize=1)
+def _selector_csr_addr() -> int:
+  doc = json.loads(_OP_V2_JSON.read_text(encoding="utf-8"))
+  return int(doc["address"])
 
 
 def _parse_int_or_hex(val: Any, label: str) -> int:
@@ -115,16 +125,20 @@ def _build_owner_maps(
   return owners, owners_lo32, owners_lo16, slot_by_owner
 
 
-def _slot_policies_and_bases(launch: V4Launch) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+def _slot_policies_and_bases(
+  launch: V4Launch,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, bytes]]:
   policies: dict[str, dict[str, Any]] = {}
   text_bases: dict[str, int] = {}
+  slot_text: dict[str, bytes] = {}
   proj_by_slot = {"A": launch.program.projections[0], "B": launch.program.projections[1]}
   for slot in ("A", "B"):
     pkg = launch.program.release.packages[slot]
     (kernel,) = pkg.view["binding_manifest"]["kernels"]
     policies[slot] = dict(kernel["setup_policy"])
     text_bases[slot] = int(proj_by_slot[slot].identity.text_base)
-  return policies, text_bases
+    slot_text[slot] = bytes(pkg.text)
+  return policies, text_bases, slot_text
 
 
 def _match_op_by_rel_pc(policy: Mapping[str, Any], rel_pc: int, step: str) -> dict[str, Any] | None:
@@ -133,6 +147,48 @@ def _match_op_by_rel_pc(policy: Mapping[str, Any], rel_pc: int, step: str) -> di
       continue
     if int(op["pc_begin"]) <= rel_pc < int(op["pc_end"]):
       return op
+  return None
+
+
+def _resolve_e2_op(
+  policy: Mapping[str, Any], text: bytes | None, rel_pc: int, *, instances: int
+) -> dict[str, Any] | None:
+  """Resolve exact operation row for an `e2_accept` parent site.
+
+  For `instances >= 2`, decode the immediately preceding `csrrwi x0, nexus.cu.chain.select, op_idx`
+  instruction at `rel_pc - 4` in the executed slot ELF so interleaved multi-chain kernels with
+  overlapping `[pc_begin, pc_end)` bounding boxes attribute every MAC/seed/drain to its exact
+  operation row and chain. For `instances == 1` (no SELECT CSR; strictly disjoint spans), match by
+  relative PC window.
+  """
+  ops = policy.get("operations", [])
+  if not ops:
+    return None
+  if instances >= 2 and text is not None and 4 <= rel_pc <= len(text):
+    prev_word = struct.unpack_from("<I", text, rel_pc - 4)[0]
+    sel_pattern = (_selector_csr_addr() << 20) | (5 << 12) | 0x73
+    if (prev_word & 0xFFF07FFF) == sel_pattern:
+      op_idx = (prev_word >> 15) & 31
+      if not 0 <= op_idx < len(ops):
+        fail(f"rel_pc=0x{rel_pc:x}: preceding SELECT op_idx={op_idx} out of range (len={len(ops)})")
+      op_row = ops[op_idx]
+      if not (int(op_row["pc_begin"]) <= rel_pc < int(op_row["pc_end"])):
+        fail(
+          f"rel_pc=0x{rel_pc:x}: preceding SELECT op_idx={op_idx} span "
+          f"[{op_row['pc_begin']}, {op_row['pc_end']}) does not contain parent"
+        )
+      return op_row
+  for step in ("mac", "seed", "drain"):
+    matches = [
+      op for op in ops if op.get("step") == step and int(op["pc_begin"]) <= rel_pc < int(op["pc_end"])
+    ]
+    if len(matches) > 1:
+      fail(
+        f"rel_pc=0x{rel_pc:x}: ambiguous overlapping {step} spans ({len(matches)} matches) "
+        f"without preceding SELECT CSR"
+      )
+    if len(matches) == 1:
+      return matches[0]
   return None
 
 
@@ -237,6 +293,7 @@ def _verify_mac_and_seed_accounting(
   slot_by_owner: Mapping[tuple[int, int], str],
   policies: Mapping[str, dict[str, Any]],
   text_bases: Mapping[str, int],
+  slot_text: Mapping[str, bytes] | None = None,
 ) -> dict[str, Any]:
   # 1. Stream stall_and_am.jsonl: verify active_mask == 2 * effective_work & diag_zero_or_cancel == 0.
   stall_vrf_total: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
@@ -303,13 +360,15 @@ def _verify_mac_and_seed_accounting(
     abs_pc = _parse_int_or_hex(row["pc"], "uce_issue.pc")
     rel_pc = abs_pc - text_bases[slot]
     ptag_raw = row.get("parent_tag")
-    mac_op = _match_op_by_rel_pc(pol, rel_pc, "mac")
-    if mac_op is not None:
+    op_row = _resolve_e2_op(
+      pol, slot_text[slot] if slot_text is not None else None, rel_pc, instances=instances
+    )
+    if op_row is not None and op_row.get("step") == "mac":
       if ptag_raw is None:
         fail(f"uce_issue e2_accept owner {pair} rel_pc=0x{rel_pc:x}: missing parent_tag on MAC op")
       ptag = _parse_int_or_hex(ptag_raw, "uce_issue.parent_tag")
-      tag_to_mac_chain[(pair, ptag)] = int(mac_op["chain"])
-    elif _match_op_by_rel_pc(pol, rel_pc, "seed") is not None:
+      tag_to_mac_chain[(pair, ptag)] = int(op_row["chain"])
+    elif op_row is not None and op_row.get("step") == "seed":
       seed_count_by_owner[pair] += 1
 
   # 3. Stream edges.jsonl compute events: join (owner, compute.tag) -> chain, split by chain source,
@@ -545,7 +604,7 @@ def check_v4_general_pair(
   window = read_pair_window(normal, passive)
 
   owners, owners_lo32, owners_lo16, slot_by_owner = _build_owner_maps(report)
-  policies, text_bases = _slot_policies_and_bases(launch)
+  policies, text_bases, slot_text = _slot_policies_and_bases(launch)
 
   mfe_summary = _verify_outbound_mfe(
     probe_dir,
@@ -575,6 +634,7 @@ def check_v4_general_pair(
     slot_by_owner=slot_by_owner,
     policies=policies,
     text_bases=text_bases,
+    slot_text=slot_text,
   )
 
   raw_chain_macs: dict[tuple[int, int], Counter[int]] = mac_summary.pop("_raw_chain_macs")

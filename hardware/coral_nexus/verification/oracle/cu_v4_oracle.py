@@ -380,6 +380,102 @@ def eval_concat_2d(
   raise ValueError(f"concat axis must be 0 or 1, got {axis}")
 
 
+def eval_logical_pow_bf16(x_logical: bytes, ledger: OracleLedger, *, frm: int = FRM_RNE) -> bytes:
+  """Independent logical BF16 square oracle: `Y[i] = narrow_rne(fmul(widen(X[i]), widen(X[i])))`.
+
+  Operates directly on logical user bytes without importing or sharing any adapter index code.
+  """
+  lanes = bf16_unpack(x_logical)
+  out_lanes = eval_rvv_square_bf16(lanes, ledger, frm=frm)
+  return bf16_pack(out_lanes)
+
+
+def eval_logical_matmul_bf16(
+  a_logical: bytes,
+  b_logical: bytes,
+  *,
+  m: int,
+  n: int,
+  k: int,
+  tk_schedule: Sequence[int],
+  ledger: OracleLedger,
+  m_mask: int | None = None,
+  n_masks: Sequence[int] | None = None,
+  frm: int = FRM_RNE,
+) -> bytes:
+  """Independent logical row-major BF16 matmul oracle (`A[m,k] @ B[k,n] -> Y[m,n]`).
+
+  Reads directly from logical row-major user inputs (`A[r, kk]` at `2*(r*k + kk)`, `B[kk, c]` at
+  `2*(kk*n + c)`) and writes directly to logical row-major `Y[r, c]` at `2*(r*n + c)`. Never
+  shares any indexing code with `cu_v4_adapter.py`, preventing pack/unpack same-bug cancellation.
+  """
+  if not (1 <= m <= 16) or n < 1 or k < 1:
+    raise ValueError(f"invalid logical matmul shape ({m}, {n}, {k})")
+  if len(a_logical) != 2 * m * k:
+    raise ValueError(f"a_logical length {len(a_logical)} != 2*{m}*{k}")
+  if len(b_logical) != 2 * k * n:
+    raise ValueError(f"b_logical length {len(b_logical)} != 2*{k}*{n}")
+  if not tk_schedule or any(t not in (1, 2) for t in tk_schedule) or sum(tk_schedule) != k:
+    raise ValueError(f"invalid tk_schedule {tk_schedule!r} for k={k}")
+
+  num_blocks = len(n_masks) if n_masks is not None else (n + 15) // 16
+  active_rows = tuple(range(m)) if m_mask is None else tuple(i for i in range(16) if (m_mask >> i) & 1)
+  if len(active_rows) != m:
+    raise ValueError(f"m_mask 0x{m_mask or 0:x} active count {len(active_rows)} != m={m}")
+  if active_rows != tuple(range(m)):
+    raise ValueError(
+      f"m_mask 0x{m_mask or 0:x} must be a contiguous prefix mask ((1<<{m})-1) matching VME MSETTM"
+    )
+
+  if n_masks is not None:
+    if num_blocks < 1:
+      raise ValueError("n_masks must be non-empty")
+    block_col_lists = [tuple(j for j in range(16) if (mask >> j) & 1) for mask in n_masks]
+    for b_idx, (mask, cols) in enumerate(zip(n_masks, block_col_lists, strict=True)):
+      if cols != tuple(range(len(cols))):
+        raise ValueError(
+          f"n_masks[{b_idx}] 0x{mask:x} must be a contiguous prefix mask matching VME MSETTN"
+        )
+    if sum(len(cols) for cols in block_col_lists) != n:
+      raise ValueError("n_masks active column total != n")
+  else:
+    block_col_lists = [tuple(range(min(16, n - 16 * b))) for b in range(num_blocks)]
+
+  y_lanes = [0] * (m * n)
+  col_base = 0
+  for b_cols in block_col_lists:
+    tn = len(b_cols)
+    if tn == 0:
+      continue
+    acc: tuple[tuple[int, ...], ...] = ((0,) * 16,) * 16
+    kk = 0
+    for tk in tk_schedule:
+      a_tile = [[0] * tk for _ in range(16)]
+      b_tile = [[0] * tk for _ in range(16)]
+      for t in range(tk):
+        k_idx = kk + t
+        for r_log, r_phys in enumerate(active_rows):
+          a_tile[r_phys][t] = struct.unpack_from("<H", a_logical, 2 * (r_log * k + k_idx))[0]
+        for c_off, c_phys in enumerate(b_cols):
+          c_log = col_base + c_off
+          b_tile[c_phys][t] = struct.unpack_from("<H", b_logical, 2 * (k_idx * n + c_log))[0]
+      step_res = vtfmm_tile(
+        acc, a_tile, b_tile, tm=max(active_rows) + 1, tn=max(b_cols) + 1, tk=tk, frm=frm
+      )
+      acc = step_res.tile
+      ledger.add_vme(step_res.fflags_delta)
+      kk += tk
+
+    for r_log, r_phys in enumerate(active_rows):
+      row_fp32 = tuple(acc[r_phys][c_phys] for c_phys in b_cols)
+      row_bf16 = eval_rvv_narrow(row_fp32, ledger, frm=frm)
+      for c_off, val in enumerate(row_bf16):
+        y_lanes[r_log * n + col_base + c_off] = val
+    col_base += tn
+
+  return bf16_pack(y_lanes)
+
+
 def make_expected(outputs: Mapping[str, bytes], ledger: OracleLedger) -> CuExpected:
   """Build a `CuExpected` entry from independent oracle output bytes and separate flag ledger."""
   return CuExpected(outputs=dict(outputs), vme_flags=ledger.vme_flags, rvv_flags=ledger.rvv_flags)
@@ -420,6 +516,8 @@ __all__ = [
   "bf16_pack",
   "bf16_unpack",
   "eval_concat_2d",
+  "eval_logical_matmul_bf16",
+  "eval_logical_pow_bf16",
   "eval_rvv_add_bf16",
   "eval_rvv_affine_bf16",
   "eval_rvv_binary",

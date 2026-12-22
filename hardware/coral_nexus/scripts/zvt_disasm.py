@@ -28,6 +28,8 @@ Usage::
 
 from __future__ import annotations
 
+import functools
+import json
 import re
 import sys
 from collections.abc import Callable
@@ -72,6 +74,14 @@ _LOAD_FP, _STORE_FP = 0b0000111, 0b0100111
 _OPMVX, _OPCFG = 0b110, 0b111
 
 _RE_LINE = re.compile(r"^(?P<addr>\s*[0-9a-f]+:\s+)(?P<word>[0-9a-f]{8})(?P<gap>\s+)<unknown>(?P<rest>.*)$")
+_RE_DISASM_LINE = re.compile(
+  r"^(?P<addr>\s*[0-9a-f]+:\s+)(?P<word>[0-9a-f]{8})(?P<gap>\s+)"
+  r"(?P<mnem>[A-Za-z0-9_.]+)(?P<op_gap>\s+)(?P<ops>.*)$"
+)
+_SYSTEM_OPCODE = 0x73
+_CSR_FUNCT3 = frozenset({1, 2, 3, 5, 6, 7})
+_PROTOCOL_DIR = Path(__file__).resolve().parents[1] / "protocol"
+_SCRIPTS_LIB_DIR = Path(__file__).resolve().parent / "lib"
 
 Form = tuple[str, tuple[int, int], Callable[[int], str] | None]
 
@@ -209,18 +219,91 @@ def zvt_mnemonic(word: int) -> str | None:
   return None
 
 
+@functools.lru_cache(maxsize=1)
+def nexus_csr_names() -> dict[int, str]:
+  """Load allocator-backed Nexus/CU CSR address -> friendly name map (zero handwritten addresses).
+
+  Reads the pure-JSON allocator-pinned files (`cn_layout.json`, `cu_carriers_known_vectors_v1.json`,
+  `cu_operation_known_vectors_v2.json`) and cross-checks against `scripts/lib/cu_carriers.py`
+  (`allocate()` + `operation_address()`) whenever PyYAML is importable.
+  """
+  mapping: dict[int, str] = {}
+
+  def _put(addr: int, name: str) -> None:
+    prev = mapping.get(addr)
+    if prev is not None and prev != name:
+      raise RuntimeError(f"conflicting Nexus CSR allocation at 0x{addr:03x}: {prev!r} vs {name!r}")
+    mapping[addr] = name
+
+  layout = json.loads((_PROTOCOL_DIR / "generated/cn_layout.json").read_text(encoding="utf-8"))
+  for row in layout["csr"]:
+    _put(int(row["address"]), str(row["name"]))
+
+  v1 = json.loads((_PROTOCOL_DIR / "cu_carriers_known_vectors_v1.json").read_text(encoding="utf-8"))
+  for name, raw_addr in v1["expected_addresses"].items():
+    _put(int(str(raw_addr), 0), str(name))
+
+  v2 = json.loads((_PROTOCOL_DIR / "cu_operation_known_vectors_v2.json").read_text(encoding="utf-8"))
+  _put(int(v2["address"]), str(v2["csr"]))
+
+  try:
+    import yaml  # noqa: F401
+  except ImportError:
+    return mapping
+
+  lib_str = str(_SCRIPTS_LIB_DIR)
+  if lib_str not in sys.path:
+    sys.path.insert(0, lib_str)
+  import cu_carriers
+
+  alloc_csrs, _ = cu_carriers.allocate()
+  alloc_map = {int(r["address"]): str(r["name"]) for r in alloc_csrs}
+  alloc_map[int(cu_carriers.operation_address())] = str(cu_carriers.OPERATION_CSR)
+  if alloc_map != mapping:
+    raise RuntimeError(f"Nexus CSR JSON pins drifted from cu_carriers allocator: {mapping} != {alloc_map}")
+  return mapping
+
+
+def _annotate_nexus_csr_line(stripped: str, csr_map: dict[int, str]) -> str | None:
+  """Substitute raw 0x7xx operand on a SYSTEM CSR line strictly after the mnemonic."""
+  m = _RE_DISASM_LINE.match(stripped)
+  if m is None:
+    return None
+  word = int(m["word"], 16)
+  if (word & 0x7F) != _SYSTEM_OPCODE or ((word >> 12) & 0x7) not in _CSR_FUNCT3:
+    return None
+  csr_addr = (word >> 20) & 0xFFF
+  friendly = csr_map.get(csr_addr)
+  if friendly is None:
+    return None
+  ops = m["ops"]
+  if friendly in ops:
+    return None
+  pat = re.compile(rf"\b(?:0x0*{csr_addr:x}|{csr_addr})\b", re.IGNORECASE)
+  new_ops, count = pat.subn(friendly, ops, count=1)
+  if count == 0:
+    new_ops = ops
+  return f"{m['addr']}{m['word']}{m['gap']}{m['mnem']}{m['op_gap']}{new_ops}  # csr=0x{csr_addr:03x}"
+
+
 def complete(text: str) -> str:
-  """Replace every ``<unknown>`` that is a known Zvt word; return every other line unchanged."""
+  """Decode Zvt ``<unknown>`` words and annotate Nexus/CU CSR operands; leave other lines unchanged."""
+  csr_map = nexus_csr_names()
   lines = []
   for line in text.splitlines(keepends=True):
     stripped = line.rstrip("\r\n")
+    eol = line[len(stripped) :]
     match = _RE_LINE.match(stripped)
     mnemonic = zvt_mnemonic(int(match["word"], 16)) if match else None
-    if match is None or mnemonic is None:
-      lines.append(line)
+    if match is not None and mnemonic is not None:
+      body = match["addr"] + match["word"] + match["gap"] + mnemonic + match["rest"]
+      lines.append(body + eol)
       continue
-    body = match["addr"] + match["word"] + match["gap"] + mnemonic + match["rest"]
-    lines.append(body + line[len(stripped) :])
+    csr_body = _annotate_nexus_csr_line(stripped, csr_map)
+    if csr_body is not None:
+      lines.append(csr_body + eol)
+      continue
+    lines.append(line)
   return "".join(lines)
 
 
