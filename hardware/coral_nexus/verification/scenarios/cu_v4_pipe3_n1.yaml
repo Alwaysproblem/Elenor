@@ -1,0 +1,40 @@
+schema: cn_v4_pipe3_scenario/v1
+id: triple_lmd_n1
+card: V4-22
+signoff_scope: diagnostic_completeness_only
+target: cu_c2_n1
+target_config: hardware/coral_nexus/configs/cu_c2_n1.yaml
+provider: cu_exec_v4_n1
+policy_schema: cn_cu_setup_policy/v4
+pool_layout: "1"
+mode: ctx0
+expected_instances: [0]
+bookmarks: [LMD/0, END_SCOPE, Y_VISIBLE]
+at_rows: [AT-02b, AT-05, AT-05a]
+slots:
+  A:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1_n1.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml
+    task_pairs: 1
+    first_groups: [0, 1, 0]
+    am_banks: [0, 1, 0]
+    forbid_select_csr: true
+  B:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1_n1.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml
+    task_pairs: 1
+    first_groups: [0, 1, 0]
+    am_banks: [0, 1, 0]
+    forbid_select_csr: true
+counterexamples:
+  - adjacent_edges_LM_then_MD_stitched
+  - delayed_drain_or_last_read_premature_am0_reuse
+  - ambiguous_n1_parent_window_accepted
+  - selector_csr_present_on_n1
+  - return_routed_to_wrong_bank
+  - delayed_drain_c2_preempts_am0
+  - alias_fails_to_wait
+  - delayed_final_ack_publishes_early
+  - disjoint_range_falsely_blocked

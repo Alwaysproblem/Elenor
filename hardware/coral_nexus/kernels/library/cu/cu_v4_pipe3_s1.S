@@ -1,0 +1,188 @@
+/* V4-22 1-slot 3-block rotating PRELOAD pipeline kernel for N >= 2 (uses CU_P3_SELECT).
+ * Frame layout (8192 B, 1024 B stripe-rounded):
+ *   A buffer [0, 3072):    half 0 = 0:1024 (A0, reused by A2), half 1 = 1024:1024 (A1)
+ *   B buffer [3072, 6144): half 0 = 3072:1024 (B0, reused by B2), half 1 = 4096:1024 (B1)
+ *   Y buffer [6144, 7680): half 0 = 6144:512 (Y0, reused by Y2), half 1 = 6656:512 (Y1)
+ * Actions (13 static_index):
+ *   0=A0, 1=B0, 2=phase(1), 3=C0(b0), 4=A1, 5=B1, 6=C1(b1),
+ *   7=A2(reuses A0@0), 8=B2(reuses B0@3072), 9=C2(b0),
+ *   10=Y0@6144->l2:0, 11=Y1@6656->l2:512, 12=Y2@6144->l2:1024(reuses Y0@6144). */
+#include "cu_v4_pipe3.inc"
+
+CU_P3_ENTRY cu_v4_pipe3_s1
+  /* Load initial block 0 inputs (A0@0, B0@3072), open Phase 0, open C0 (AM0) & C1 (AM1). */
+  CU_P3_SUBMIT 0
+  CN_WAIT 0
+  CU_P3_SUBMIT 1
+  CN_WAIT 1
+  CU_P3_SUBMIT 2
+  CN_WAIT 2
+
+  CU_P3_SUBMIT 3
+  CU_P3_SUBMIT 6
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 0
+  VTZERO 0
+  CU_P3_SELECT 3
+  VTZERO 0
+
+  /* Submit A1@1024 (half 1) BEFORE C0 preload loop -> inbound MFE write to half 1 overlaps
+   * C0's L1 preload reads from half 0 (AT-05a Level-1 input double-buffer). */
+  CU_P3_SUBMIT 4
+
+  mv s0,a0
+  CU_P3_ADD_A0 s1,3072
+  li t3,16
+.Lc0_preload:
+  CN_VSET_E16_M2 16
+__cn_load_a_begin_0:
+  vle16.v v8,(s0)
+  addi s0,s0,32
+  vle16.v v12,(s0)
+__cn_load_a_end_0:
+  addi s0,s0,32
+__cn_load_b_begin_0:
+  vle16.v v16,(s1)
+  addi s1,s1,32
+  vle16.v v20,(s1)
+__cn_load_b_end_0:
+  addi s1,s1,32
+  addi t3,t3,-1
+  bne t3,x0,.Lc0_preload
+
+  /* Wait A1, submit A2@0 (reuses A0 half 0, WAR-guarded by A0 last_reader_close!), then run
+   * tight C0 MAC burst so inbound A2 MFE overlaps continuous M(C0) (AT-05 inbound). */
+  CN_WAIT 4
+  CU_P3_SUBMIT 7
+
+  CU_P3_TK2_MODE 16
+  li t3,16
+.Lc0_mac:
+  CU_P3_SELECT 1
+  VTFMM_ALT 0,8,16
+  addi t3,t3,-1
+  bne t3,x0,.Lc0_mac
+
+  CN_WAIT 7
+  CU_P3_SUBMIT 5
+  CN_WAIT 5
+  CU_P3_SUBMIT 8
+  CN_WAIT 8
+  CN_SIGNAL_PHASE 0
+
+  /* 3-way pipeline loop (16 iters, zero false VRF scoreboard dependencies):
+   *   L(C1): v8,v12,v16,v20  |  M(C1 on AM1, fg1): VTFMM_ALT 0,8,16
+   *   D(C0 on AM0): VTMV_V_T 24,RX_T0 -> v24..v27 -> v28 -> Y0@6144
+   *   Early L(C2 into freed fg0): v0,v2 (A2) and v4,v6 (B2) */
+  CU_P3_ADD_A0 s0,1024
+  CU_P3_ADD_A0 s1,4096
+  mv s2,a0
+  CU_P3_ADD_A0 s3,3072
+  CU_P3_ADD_A0 t1,6144
+  li t0,0
+  li t3,16
+.Lpipe_loop:
+  CN_VSET_E16_M2 16
+__cn_load_a_begin_1:
+  vle16.v v8,(s0)
+  addi s0,s0,32
+  vle16.v v12,(s0)
+__cn_load_a_end_1:
+  addi s0,s0,32
+__cn_load_b_begin_1:
+  vle16.v v16,(s1)
+  addi s1,s1,32
+  vle16.v v20,(s1)
+__cn_load_b_end_1:
+  addi s1,s1,32
+
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 2
+  VTMV_V_T 24,RX_T0
+  CN_VSET_E16_M2 16
+  CU_P3_TK2_MODE 16
+__cn_load_a_begin_2:
+  vle16.v v0,(s2)
+  addi s2,s2,32
+  vle16.v v4,(s2)
+__cn_load_a_end_2:
+  addi s2,s2,32
+  CU_P3_SELECT 4
+  VTFMM_ALT 0,8,16
+__cn_load_b_begin_2:
+  vle16.v v18,(s3)
+  addi s3,s3,32
+  vle16.v v22,(s3)
+__cn_load_b_end_2:
+  addi s3,s3,32
+
+  CN_VSET_E16_M2 16
+  vfncvtbf16.f.f.w v28,v24
+  vse16.v v28,(t1)
+  addi t1,t1,32
+  addi t0,t0,1
+  addi t3,t3,-1
+  bne t3,x0,.Lpipe_loop
+
+  /* Close C0 & wait AM0 release, open & seed C2 on AM0 FIRST, then submit outbound Y0
+   * right before tight M(C2) burst so Y0 frame_read overlaps continuous M(C2) (AT-05 outbound). */
+  CU_P3_CHAIN_END 0
+  CN_WAIT 3
+  CU_P3_SUBMIT 9
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 6
+  VTZERO 0
+  CU_P3_SUBMIT 10
+
+  CU_P3_TK2_MODE 16
+  li t3,16
+.Lc2_mac:
+  CU_P3_SELECT 7
+  VTFMM_ALT 0,0,18
+  addi t3,t3,-1
+  bne t3,x0,.Lc2_mac
+
+  /* Drain C1 (AM1 -> Y1@6656), then close C1 STRICTLY BEFORE WAIT Y0 (Control E). */
+  CU_P3_ADD_A0 t1,6656
+  li t0,0
+  li t3,16
+.Lc1_dr:
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 5
+  VTMV_V_T 24,RX_T0
+  CN_VSET_E16_M2 16
+  vfncvtbf16.f.f.w v28,v24
+  vse16.v v28,(t1)
+  addi t1,t1,32
+  addi t0,t0,1
+  addi t3,t3,-1
+  bne t3,x0,.Lc1_dr
+
+  CU_P3_CHAIN_END 1
+  CN_WAIT 6
+  CN_WAIT 10
+  CU_P3_SUBMIT 11
+
+  /* Drain C2 (AM0 -> Y2@6144, reusing Y0's L1 half strictly after WAIT Y0!). */
+  CU_P3_ADD_A0 t1,6144
+  li t0,0
+  li t3,16
+.Lc2_dr:
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 8
+  VTMV_V_T 24,RX_T0
+  CN_VSET_E16_M2 16
+  vfncvtbf16.f.f.w v28,v24
+  vse16.v v28,(t1)
+  addi t1,t1,32
+  addi t0,t0,1
+  addi t3,t3,-1
+  bne t3,x0,.Lc2_dr
+
+  CU_P3_CHAIN_END 2
+  CN_WAIT 9
+  CN_WAIT 11
+  CU_P3_SUBMIT 12
+  CN_WAIT 12
+  CN_SIGNAL_PHASE 1
+  CN_TASK_RET

@@ -1,0 +1,319 @@
+schema: cn_binding/v1
+kernel: cu_v4_pipe3_s1
+layout: [A, B]
+numeric_profile_id: w3_bf16_fp32_rod_v1
+target: cu_c2_n2
+patch_mask: []
+manifest_kernel:
+  entry_class: cu_frame
+  kernel_id: K-CU-V4-PIPE3-S1-N2
+  kernel_version: 1
+  source_node: cu_v4_pipe3_s1
+  ins:
+    - handle: a
+      external: A
+      actual_view: l1:0
+      shape: [96, 16]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+    - handle: b
+      external: B
+      actual_view: l1:1
+      shape: [96, 16]
+      dtype: bf16
+      layout: contiguous
+      permission: r
+      alias: null
+  outs:
+    - handle: y
+      external: Y
+      actual_view: l1:2
+      shape: [48, 16]
+      dtype: bf16
+      layout: contiguous
+      permission: w
+      alias: null
+  setup_policy:
+    schema: cn_cu_setup_policy/v4
+    task_pairs: 1
+    actions:
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 0,
+          byte_length: 1024,
+          event: 0,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 0,
+          frame_offset: 3072,
+          byte_length: 1024,
+          event: 1,
+        }
+      - { kind: phase, instances: 1, event: 2 }
+      - { kind: chain, logical_slot: 0, bank: 0, event: 3 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 1024,
+          frame_offset: 1024,
+          byte_length: 1024,
+          event: 4,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 1024,
+          frame_offset: 4096,
+          byte_length: 1024,
+          event: 5,
+        }
+      - { kind: chain, logical_slot: 0, bank: 1, event: 6 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 0,
+          direction: l2_to_frame,
+          l2_offset: 2048,
+          frame_offset: 0,
+          byte_length: 1024,
+          event: 7,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 1,
+          direction: l2_to_frame,
+          l2_offset: 2048,
+          frame_offset: 3072,
+          byte_length: 1024,
+          event: 8,
+        }
+      - { kind: chain, logical_slot: 0, bank: 0, event: 9 }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 0,
+          frame_offset: 6144,
+          byte_length: 512,
+          event: 10,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 512,
+          frame_offset: 6656,
+          byte_length: 512,
+          event: 11,
+        }
+      - {
+          kind: move,
+          carrier: static_index,
+          binding: 2,
+          direction: frame_to_l2,
+          l2_offset: 1024,
+          frame_offset: 6144,
+          byte_length: 512,
+          event: 12,
+        }
+    events:
+      - after: []
+      - after: []
+      - after: [0, 1]
+      - after: [2]
+      - after: []
+      - after: []
+      - after: [2]
+      - after: []
+      - after: []
+      - after: [2, 3]
+      - after: [3]
+      - after: [6]
+      - after: [9]
+    operations:
+      - { chain: 0, step: seed, mode: FP32-MAC }
+      - { chain: 0, step: mac, mode: BF16-MAC-TK2 }
+      - { chain: 0, step: drain, mode: FP32-MAC }
+      - { chain: 1, step: seed, mode: FP32-MAC }
+      - { chain: 1, step: mac, mode: BF16-MAC-TK2 }
+      - { chain: 1, step: drain, mode: FP32-MAC }
+      - { chain: 2, step: seed, mode: FP32-MAC }
+      - { chain: 2, step: mac, mode: BF16-MAC-TK2 }
+      - { chain: 2, step: drain, mode: FP32-MAC }
+    views:
+      - { offset: 0, byte_length: 3072, readable: true, writable: true }
+      - { offset: 3072, byte_length: 3072, readable: true, writable: true }
+      - { offset: 6144, byte_length: 1536, readable: true, writable: true }
+    chains:
+      - {
+          phase: 0,
+          source: preload,
+          family: reference,
+          m: 16,
+          n: 16,
+          k: 32,
+          m_mask: 65535,
+          n_mask: 65535,
+          slice_k: 32,
+          first_group: 0,
+          a_view: 0,
+          b_view: 1,
+          a_offset: 0,
+          b_offset: 0,
+          a_stride: 32,
+          b_stride: 32,
+          a_ref: 0,
+          b_ref: 1,
+        }
+      - {
+          phase: 0,
+          source: preload,
+          family: reference,
+          m: 16,
+          n: 16,
+          k: 32,
+          m_mask: 65535,
+          n_mask: 65535,
+          slice_k: 32,
+          first_group: 1,
+          a_view: 0,
+          b_view: 1,
+          a_offset: 1024,
+          b_offset: 1024,
+          a_stride: 32,
+          b_stride: 32,
+          a_ref: 4,
+          b_ref: 5,
+        }
+      - {
+          phase: 0,
+          source: preload,
+          family: reference,
+          m: 16,
+          n: 16,
+          k: 32,
+          m_mask: 65535,
+          n_mask: 65535,
+          slice_k: 32,
+          first_group: 0,
+          a_view: 0,
+          b_view: 1,
+          a_offset: 0,
+          b_offset: 0,
+          a_stride: 32,
+          b_stride: 32,
+          a_ref: 7,
+          b_ref: 8,
+        }
+    values:
+      - {
+          op: binding_in,
+          binding: 0,
+          offset: 0,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - {
+          op: binding_in,
+          binding: 1,
+          offset: 0,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - {
+          op: binding_in,
+          binding: 0,
+          offset: 1024,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - {
+          op: binding_in,
+          binding: 1,
+          offset: 1024,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - {
+          op: binding_in,
+          binding: 0,
+          offset: 2048,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - {
+          op: binding_in,
+          binding: 1,
+          offset: 2048,
+          byte_length: 1024,
+          dtype: bf16,
+          shape: [32, 16],
+          layout: k_major,
+        }
+      - { op: chain_acc, chain: 0, occurrence: 0 }
+      - { op: narrow_rne, in: [6] }
+      - { op: chain_acc, chain: 1, occurrence: 0 }
+      - { op: narrow_rne, in: [8] }
+      - { op: chain_acc, chain: 2, occurrence: 0 }
+      - { op: narrow_rne, in: [10] }
+    chain_inputs:
+      - { a_src: external, a: 0, b_src: external, b: 1 }
+      - { a_src: external, a: 2, b_src: external, b: 3 }
+      - { a_src: external, a: 4, b_src: external, b: 5 }
+    outputs:
+      - {
+          binding: 2,
+          l2_offset: 0,
+          byte_length: 512,
+          value_id: 7,
+          dtype: bf16,
+          shape: [16, 16],
+          layout: contiguous_row_major,
+        }
+      - {
+          binding: 2,
+          l2_offset: 512,
+          byte_length: 512,
+          value_id: 9,
+          dtype: bf16,
+          shape: [16, 16],
+          layout: contiguous_row_major,
+        }
+      - {
+          binding: 2,
+          l2_offset: 1024,
+          byte_length: 512,
+          value_id: 11,
+          dtype: bf16,
+          shape: [16, 16],
+          layout: contiguous_row_major,
+        }
+    last_use:
+      mode: whole_task

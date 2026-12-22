@@ -1,0 +1,34 @@
+schema: cn_v4_pipe3_scenario/v1
+id: triple_lmd_n3_2plus1
+card: V4-22
+signoff_scope: diagnostic_completeness_only
+target: cu_c2_n3
+target_config: hardware/coral_nexus/configs/cu_c2_n3.yaml
+provider: cu_exec_v4_n3
+policy_schema: cn_cu_setup_policy/v4
+pool_layout: "2+1"
+mode: dual
+expected_instances: [0, 1, 2]
+bookmarks: [LMD/0, LMD/1, LMD/2, END_SCOPE, Y_VISIBLE]
+at_rows: [AT-02, AT-02b, AT-05, AT-05a]
+at02_scope_note: "V4-22 diagnoses 2+1 dual-AM capacity and 3-block pipelines; FOUR_MAC/reverse-submit/single-side backpressure belong to V4-23/V4-24."
+slots:
+  A:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s2.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s2.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n3.yaml
+    task_pairs: 2
+    first_groups: [0, 1, 0, 0, 1, 0]
+    am_banks: [0, 1, 0, 0, 1, 0]
+  B:
+    mlir: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1.mlir
+    asm: hardware/coral_nexus/kernels/library/cu/cu_v4_pipe3_s1.S
+    binding: hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n3.yaml
+    task_pairs: 1
+    first_groups: [0, 1, 0]
+    am_banks: [0, 1, 0]
+counterexamples:
+  - only_two_of_three_instances_hit_triple
+  - wrong_generation_or_stale_row_counted_as_L
+  - adjacent_edge_LM_and_MD_without_triple
+  - cross_instance_md_substituted
