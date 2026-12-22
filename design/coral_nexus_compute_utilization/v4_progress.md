@@ -8,40 +8,41 @@
 
 ## 任务卡状态总表
 
-| 卡号 | 状态 | 依赖 | 提交 | 收据路径 | 独立 Advisor（需求 + 代码） |
-| --- | --- | --- | --- | --- | --- |
-| V4-01 | VERIFIED | — | `60f6300b` | `out/coral_nexus/V4-01/attempt-002/receipt.json` | APPROVED (R2: 0 blocker, 0 warning; R1 4B+3W fixed) |
-| V4-02 | VERIFIED | V4-01 | `f509ad20` | `out/coral_nexus/V4-02/attempt-002/receipt.json` | APPROVED x2 (R2: `V4CapacityOpsReview` + `V4CompatibilityReview`, 0 blockers; R1 5B+5W fixed) |
-| V4-03 | VERIFIED | V4-02 | `21f3a5d3` | `out/coral_nexus/V4-03/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 non-blocking warnings; pre-impl 4B+3W & R1 3B+2W fixed) |
-| V4-04 | VERIFIED | V4-03 | `6867b69c` | `out/coral_nexus/V4-04/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 residual notes; pre-impl 7B+7W & R1 2B+4W fixed) |
-| V4-05 | VERIFIED | V4-03, V4-04 | `799e0883` | `out/coral_nexus/V4-05/attempt-001/receipt.json` | APPROVED (R1: 0 blockers, 4 non-blocking notes; pre-impl 5B+4C closed/handed off) |
-| V4-06 | VERIFIED | V4-02, V4-05 | `2d1ce14c` | `out/coral_nexus/V4-06/attempt-001/receipt.json` | APPROVED (R1: 0 blockers, 3 non-blocking notes; pre-impl 7B+6P resolved) |
-| V4-07 | VERIFIED | V4-06 | `c65ee333` | `out/coral_nexus/V4-07/attempt-001/receipt.json` | APPROVED (R2: 0 blockers; pre-impl R2 approved; CP5 R1 3 test/evidence blockers closed, 0 RTL/C++/formal/build defects) |
-| V4-08 | VERIFIED | V4-02, V4-07 | `c17466d` | `out/coral_nexus/V4-08/attempt-002/receipt.json` | APPROVED (R2: 0 blockers; pre-impl R2 approved; CP5 R1 5B+2W all closed & re-verified on synchronized final bytes) |
-| V4-09 | VERIFIED | V4-05..V4-08 | `e6e0ab5` | `out/coral_nexus/V4-09/attempt-001/receipt.json` | APPROVED (CP1/2 R2 5B+6S closed; CP5 R1 APPROVED 0 blockers, 3 non-blocking notes) |
-| V4-10 | VERIFIED | V4-04, V4-09 | `016dbc6` | `out/coral_nexus/V4-10/attempt-001/receipt.json` | APPROVED (CP1/2 R2 3B+5C closed; CP5 R1 APPROVED 0 blockers, 2 test tidy-ups applied & re-verified) |
-| V4-11 | VERIFIED | V4-05, V4-10 | `245d9b8` | `out/coral_nexus/V4-11/attempt-002/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 3B+5A all closed & re-verified in attempt-002 -> CP5 R2 APPROVED 0 blockers) |
-| V4-12 | VERIFIED | V4-11 | `c488879` | `out/coral_nexus/V4-12/attempt-001/receipt.json` | APPROVED (CP1/2 R2 APPROVED; CP5 R1 1 test-only blocker B1 + 3 advisories closed & re-verified -> CP5 R2 APPROVED 0 blockers) |
-| V4-13 | VERIFIED | V4-05, V4-12 | `359d442` | `out/coral_nexus/V4-13/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED w/ guards R2-C1 & R2-C2; CP5 R1 APPROVED 0 blockers) |
-| V4-14 | VERIFIED | V4-10, V4-12, V4-13 | `d00df54` | `out/coral_nexus/V4-14/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 2B+obs fixed & re-verified in r3 -> CP5 R2 APPROVED 0 blockers) |
-| V4-15 | VERIFIED | V4-02, V4-14 | `48aad5a` | `out/coral_nexus/V4-15/attempt-001/receipt.json` | APPROVED (CP1/2 R3 APPROVED; CP5 R1 1B Layer-1 mutant CLI fixed -> CP5 R2 APPROVED 0 blockers) |
-| V4-16 | VERIFIED | V4-15 | V4-16 commit | `out/coral_nexus/V4-16/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 0 RTL blockers, 2 Python/test blockers + C1/C2/N1 all fixed -> CP5 R2 APPROVED 0 blockers, 0 concerns) |
-| V4-17 | NOT_STARTED | V4-03..V4-16 | — | — | — |
-| V4-18 | NOT_STARTED | V4-09, V4-17 | — | — | — |
-| V4-19 | NOT_STARTED | V4-12, V4-18 | — | — | — |
-| V4-20 | NOT_STARTED | V4-14, V4-18, V4-19 | — | — | — |
-| V4-21 | NOT_STARTED | V4-10, V4-11, V4-15, V4-20 | — | — | — |
-| V4-22 | NOT_STARTED | V4-12..V4-14, V4-21 | — | — | — |
-| V4-23 | NOT_STARTED | V4-08, V4-19, V4-22 | — | — | — |
-| V4-24 | NOT_STARTED | V4-22, V4-23 | — | — | — |
-| V4-25 | NOT_STARTED | V4-16, V4-21, V4-24 | — | — | — |
-| V4-26 | NOT_STARTED | V4-25 | — | — | — |
-| V4-27 | NOT_STARTED | V4-25, V4-26 | — | — | — |
-| V4-28 | NOT_STARTED | V4-27 | — | — | — |
+| 卡号  | 状态        | 依赖                       | 提交         | 收据路径                                         | 独立 Advisor（需求 + 代码）                                                                                                             |
+| ----- | ----------- | -------------------------- | ------------ | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| V4-01 | VERIFIED    | —                          | `60f6300b`   | `out/coral_nexus/V4-01/attempt-002/receipt.json` | APPROVED (R2: 0 blocker, 0 warning; R1 4B+3W fixed)                                                                                     |
+| V4-02 | VERIFIED    | V4-01                      | `f509ad20`   | `out/coral_nexus/V4-02/attempt-002/receipt.json` | APPROVED x2 (R2: `V4CapacityOpsReview` + `V4CompatibilityReview`, 0 blockers; R1 5B+5W fixed)                                           |
+| V4-03 | VERIFIED    | V4-02                      | `21f3a5d3`   | `out/coral_nexus/V4-03/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 non-blocking warnings; pre-impl 4B+3W & R1 3B+2W fixed)                                                     |
+| V4-04 | VERIFIED    | V4-03                      | `6867b69c`   | `out/coral_nexus/V4-04/attempt-002/receipt.json` | APPROVED (R2: 0 blockers, 2 residual notes; pre-impl 7B+7W & R1 2B+4W fixed)                                                            |
+| V4-05 | VERIFIED    | V4-03, V4-04               | `799e0883`   | `out/coral_nexus/V4-05/attempt-001/receipt.json` | APPROVED (R1: 0 blockers, 4 non-blocking notes; pre-impl 5B+4C closed/handed off)                                                       |
+| V4-06 | VERIFIED    | V4-02, V4-05               | `2d1ce14c`   | `out/coral_nexus/V4-06/attempt-001/receipt.json` | APPROVED (R1: 0 blockers, 3 non-blocking notes; pre-impl 7B+6P resolved)                                                                |
+| V4-07 | VERIFIED    | V4-06                      | `c65ee333`   | `out/coral_nexus/V4-07/attempt-001/receipt.json` | APPROVED (R2: 0 blockers; pre-impl R2 approved; CP5 R1 3 test/evidence blockers closed, 0 RTL/C++/formal/build defects)                 |
+| V4-08 | VERIFIED    | V4-02, V4-07               | `c17466d`    | `out/coral_nexus/V4-08/attempt-002/receipt.json` | APPROVED (R2: 0 blockers; pre-impl R2 approved; CP5 R1 5B+2W all closed & re-verified on synchronized final bytes)                      |
+| V4-09 | VERIFIED    | V4-05..V4-08               | `e6e0ab5`    | `out/coral_nexus/V4-09/attempt-001/receipt.json` | APPROVED (CP1/2 R2 5B+6S closed; CP5 R1 APPROVED 0 blockers, 3 non-blocking notes)                                                      |
+| V4-10 | VERIFIED    | V4-04, V4-09               | `016dbc6`    | `out/coral_nexus/V4-10/attempt-001/receipt.json` | APPROVED (CP1/2 R2 3B+5C closed; CP5 R1 APPROVED 0 blockers, 2 test tidy-ups applied & re-verified)                                     |
+| V4-11 | VERIFIED    | V4-05, V4-10               | `245d9b8`    | `out/coral_nexus/V4-11/attempt-002/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 3B+5A all closed & re-verified in attempt-002 -> CP5 R2 APPROVED 0 blockers)                           |
+| V4-12 | VERIFIED    | V4-11                      | `c488879`    | `out/coral_nexus/V4-12/attempt-001/receipt.json` | APPROVED (CP1/2 R2 APPROVED; CP5 R1 1 test-only blocker B1 + 3 advisories closed & re-verified -> CP5 R2 APPROVED 0 blockers)           |
+| V4-13 | VERIFIED    | V4-05, V4-12               | `359d442`    | `out/coral_nexus/V4-13/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED w/ guards R2-C1 & R2-C2; CP5 R1 APPROVED 0 blockers)                                                           |
+| V4-14 | VERIFIED    | V4-10, V4-12, V4-13        | `d00df54`    | `out/coral_nexus/V4-14/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 2B+obs fixed & re-verified in r3 -> CP5 R2 APPROVED 0 blockers)                                        |
+| V4-15 | VERIFIED    | V4-02, V4-14               | `48aad5a`    | `out/coral_nexus/V4-15/attempt-001/receipt.json` | APPROVED (CP1/2 R3 APPROVED; CP5 R1 1B Layer-1 mutant CLI fixed -> CP5 R2 APPROVED 0 blockers)                                          |
+| V4-16 | VERIFIED    | V4-15                      | V4-16 commit | `out/coral_nexus/V4-16/attempt-001/receipt.json` | APPROVED (CP1/2 APPROVED; CP5 R1 0 RTL blockers, 2 Python/test blockers + C1/C2/N1 all fixed -> CP5 R2 APPROVED 0 blockers, 0 concerns) |
+| V4-17 | NOT_STARTED | V4-03..V4-16               | —            | —                                                | —                                                                                                                                       |
+| V4-18 | NOT_STARTED | V4-09, V4-17               | —            | —                                                | —                                                                                                                                       |
+| V4-19 | NOT_STARTED | V4-12, V4-18               | —            | —                                                | —                                                                                                                                       |
+| V4-20 | NOT_STARTED | V4-14, V4-18, V4-19        | —            | —                                                | —                                                                                                                                       |
+| V4-21 | NOT_STARTED | V4-10, V4-11, V4-15, V4-20 | —            | —                                                | —                                                                                                                                       |
+| V4-22 | NOT_STARTED | V4-12..V4-14, V4-21        | —            | —                                                | —                                                                                                                                       |
+| V4-23 | NOT_STARTED | V4-08, V4-19, V4-22        | —            | —                                                | —                                                                                                                                       |
+| V4-24 | NOT_STARTED | V4-22, V4-23               | —            | —                                                | —                                                                                                                                       |
+| V4-25 | NOT_STARTED | V4-16, V4-21, V4-24        | —            | —                                                | —                                                                                                                                       |
+| V4-26 | NOT_STARTED | V4-25                      | —            | —                                                | —                                                                                                                                       |
+| V4-27 | NOT_STARTED | V4-25, V4-26               | —            | —                                                | —                                                                                                                                       |
+| V4-28 | NOT_STARTED | V4-27                      | —            | —                                                | —                                                                                                                                       |
 
 ## 阶段收据与审计摘要
 
 ### V4-01（VERIFIED）
+
 - 矩阵路径：`hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml`（SHA-256：`416d6bd6e9aea8410377624861282890e815479419436b295c57dd61390ba54e`）
 - 覆盖规模：49 条需求（`CU-01..08`、11 `AT-*`、`MAT-01..24`、`P1-01..05`、`P2-01`）、67 行（含 15 对正式五例 + 5 槽互换对照、独立 `FOUR_MAC` 硬门、10 条 `N=1..4` 逐实例 L/M/D 见证、4 条同 DUT 连续取消/7 相 RESET/换代复用行、R5 修缮行、§5.4 泛化与对照行、11 条同版 v4 AT 行、9 条 facts-only profile 行、4 条隔离旧版回归行）、28 卡串行依赖图。
 - 验证收据：`out/coral_nexus/V4-01/attempt-002/receipt.json`（`ruff` + `mypy` 零告警、`test_cu_v4_traceability.py` 14 passed、`--check` PASS、`cn sources verify` PASS、`cn unit --suite cu` 47 passed、`cn gate --stage G1` PASS、`cn gate --stage G1 --scope cu` PASS）。
@@ -49,6 +50,7 @@
 - 下一步可执行任务：**V4-02**（v4 policy/exec/source-lock/first_group/last-use 契约、已知向量、容量上界核算、LeanHardware 形式目标、双作用域新 seal 独立复批）。
 
 ### V4-02（VERIFIED）
+
 - 冻结契约与 R6 封签：`hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v6.json`（SHA-256：`5cd09b5368a2f4f86c89a763b3956f23156d1abf2608c7e4f8943b4d8f740c16`，扩展 R5 封签 `03650e02...`，`candidate_sha256 = 030b707feed7bce36833448d29dfc9e0136b6e86fe2bc0cfb047fa85c15b64d7`，`evidence_sha256 = 19e87097156799bdcf38dd661fa4e54a4303331505ef1beb53312d97f344714a`）；严格保持 `development_verification_only=true`、`execution_authorized=false`、`performance_authorized=false`，且 CS1 v13 + R2..R5 全部字节零漂移、R5 消费者（`require_r5_interface()` 与 `test_cu_helper_order.py`）与 R6 严格隔离。
 - 三独立容量域与关键合同：`cn_cu_setup_policy/v4`（canonical JSON `<= 7,888 B`，显式禁止 `direct_fp32_passthrough`、联合 `values+chain_inputs+chain_acc` 无环/死链检查、非空 phase 与 chain→phase 传递事件依赖、`last_use.final_phase == count(phase)-1`）、`cn_cu_exec/v4`（保守独立段上界 `1,501 words / 12,008 B < 2^11`，紧同时有效表上界 `1,372 words / 10,976 B`，按 `(kind, ref, view, offset, span, value_id)` 去重 `source_locks[]` 使 `six_chain_full_pool_dyn10` 得 `S=12 / 564 words / 4,512 B` 而 Ex5 共享 `TK` 合并为 `1` 锁 `expected_reads=64`，禁止零消费者锁）、单槽 ITCM `<= 4,096 B`；`cu_v4_control_and_probe.yaml` 保留 `cn_cu_edges/v1` 与原版 RVV 流并增设含 `mfe_w6` 在内的只读 P1 侧流。
 - 形式证明与对称编解码：`V4Spec.lean` / `V4Capacity.lean` 在 Lean 4.29.0 下冷重放通过（零警告、仅标准公理 `[propext, Classical.choice, Quot.sound]`、3/3 负变异体击杀，并绑定 `CapacityReview.Ledger` 16-row drain prefix 与 `W1 MATRIX_LAST_USE` 守恒/幂等性）；`cu_v4_codec.py` 与独立 C++17 `cu_exec_v4_table.h`（`-Wall -Wextra -Werror`）在 6 个正向量与 16 个负二进制向量上 100% 对称一致。
@@ -57,6 +59,7 @@
 - 下一步可执行任务：**V4-03**（v4 惰性坐标 DAG 与 `validate_v4_policy` 静态/符号验证器）。
 
 ### V4-03（VERIFIED）
+
 - 惰性坐标 DAG 与输出证明器：`pipeline_validator/package/cu_values.py`（保留 v3 `Term`/`OutputProof` 零变更，新增 `CoordTerm`、`V4ValueGraph` 与 `V4OutputProof`），支持显式 `widen_bf16_fp32`/`narrow_rne`（禁止 `direct_fp32_passthrough`）、严格标量广播、2D `transpose`、双轴 `concat`、`binding_select`、联合 `values+chain_inputs+chain_acc` 无环/可达性检查、每段 `<= 32` 节点与深度 `<= 16` 限制、按 `(value_id, coord, selection_index)` 建键且上限 `<= 4096` 的有界 LRU 缓存（在缓存前先校验 `selection_index` 类型，非 int/负数抛 `CU_SELECTION_DOMAIN`），以及防重复 `(action, incarnation)`（`CU_OUTPUT_ORDER`）、非出站/零长 MOVE 拦截与完整覆盖率校验的多链/汇合/扇出输出证明。
 - Policy v4 契约与追溯矩阵：`pipeline_validator/package/cu_policy_contract.py`（保留 v1/v2/v3 与 `require_r5_interface()` 零变更，新增 `require_v4_interface()` 锁定 R6 封签 `5cd09b53...`、`validate_v4_policy()`、`project_v4_source_locks()` 与 `1501 words` 表容量检查，显式拒绝 `cu_c2_n3_rvv` 报 `CU_TARGET`）；`cu_v4_traceability.{yaml,py}` 在不改动 `legacy_rejection_sets` 的前提下以严格不相交的 `version_families.new_cu_v4.additive_package_rejection_codes` 登记新增 v4 拒收码（矩阵 SHA-256：`57c3e5e4ba1b216c56446b52accb5e8a046f74bcfb9d26c3670cf7daa2f37ed6`），并在 `commands.yaml` 将 `test_cu_v4_values_and_policy.py` 同时注册到 `cu` 与 `contracts` 套件。
 - 验证收据：`out/coral_nexus/V4-03/attempt-002/receipt.json`（`ruff` 0 错、`mypy` 0 错、`test_cu_v4_values_and_policy.py` 12 passed、`test_cu_progress.py + test_cu_package_build.py` 187 passed、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1883 passed / 0 failed、全量 `cn unit --suite cu` 65 passed / 0 failed，含 512 MiB `RLIMIT_AS` 内存边界与深度 16 三叉菱形 DAG 压力测试）。
@@ -64,6 +67,7 @@
 - 下一步可执行任务：**V4-04**（`cu_progress.py` / `cu_selection.py` / `cu_lifetime.py` / `cu_instruction_coverage.py` 扩展，支持 v4 `cu_progress_audit/v7`、P1-01/03/04、P2-01、事件 DAG、`source_locks` 释放与多链顺序验证）。
 
 ### V4-04（VERIFIED）
+
 - 路径敏感进度与生命周期审计（`cn_cu_progress_audit/v7`）：在保持 v1/v2/v3 旧路径与 `legacy_rejection_sets` 零变更的前提下，分别扩展 `pipeline_validator/package/instruction_coverage.py`（`audit_v4_cfg()` 支持可约前向 `bne`、异计数器良括号嵌套倒数循环与循环内精确一次递减 DP，禁止 `SELECT` 与矩阵父指令间跳转及 N=1 选择器；`require_v4_widen_capability()` 门控通用拓宽）、`cu_lifetime.py`（`V4Cell`/`V4Memory` 元素级 2B/4B 追踪含半单元清零与跨 4B 分裂 `CU_DATA_PROVENANCE` 拦截；`V4FrameLifetime` 输入复用纪元覆盖 `pc_begin >= 0` 且防前向 `bne` 绕过；`overlapping_regions()` 拒绝区段空隙）、`cu_selection.py`（`V4PathBudget` 限 `64` 路径 / `16384` 总步，`V4Selection` 含域外 `first_bad` 硬件拒收检查）以及 `cu_progress.py`（`V4_VERSION = "cn_cu_progress_audit/v7"`、有符号步长与 `lui 0xFFFFF`、通用 `vzext.vf2 + vsll.vi 16` 拓宽、统一外部/本地 PRELOAD `source_locks` 含跨相 PRELOAD PC 窗拦截 `CU_OPERAND_WAIT` 与线性 MOVE 偏移对齐 `(l_start - frame_off) == (leaf_l2 - l2_off)` 防幽灵锁激活、独立 `first_group` 与预 OPEN C2 预装、`N=1` 无 `SELECT` 消歧、`last_use` 单开与切点后锁死、出站 MOVE 完成时失效重叠 `path_assumptions`）。
 - 测试与注册：`pipeline_validator/tests/test_cu_v4_progress.py` 新增 16 个机器码级参数化测试函数覆盖 Ex1/Ex4/Ex5、P1-01..04、P2-01、3 块 L/M/D、12×11×5 双家族尾块、跨相 PRELOAD PC 窗、合并预取+Frame 复用防幽灵锁与双层正例嵌套循环，并同步注册到 `commands.yaml` 的 `cu` 与 `contracts` 套件；新增 v4 拒收码仅登记于 `cu_v4_traceability.yaml` 的 `additive_package_rejection_codes`（矩阵 SHA-256：`8e3958182c000b2108f94e6b930a11dde0ebb2dfc06c7e7ae7d5dd4f0da83dde`）。
 - 验证收据：`out/coral_nexus/V4-04/attempt-002/receipt.json`（`ruff` 0 错、`mypy` 0 错、42 项 v4 目标测试全过、187 项 v3 回归全过、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1899 passed / 0 failed、全量 `cn unit --suite cu` 81 passed / 0 failed）。
@@ -71,6 +75,7 @@
 - 下一步可执行任务：**V4-05**（`cu_kernel_build.py` 与 `binding_ir`/`cu_frame`/`cu_operation`/`cu_operand`/`seal` 扩展，支持 `cn_cu_setup_policy/v4` 打包、ELF 证明串联、`cn_cu_exec/v4` 表编码与 release 封签）。
 
 ### V4-05（VERIFIED）
+
 - 双槽 v4 打包、ELF 符号窗与加载器认证：在保持 v1/v2/v3 旧路径与 `legacy_rejection_sets` 零变更的前提下，分别扩展 `pipeline_validator/package/seal.py`（`elf_exec_symbols()` 基于 text-only `_elf_layout()` 严格校验 ELF/symtab，跳过 `$` RISC-V 映射符号并拒绝重复或非可执行段 `__cn_*` 标记报 `IMAGE_NOT_ELF`）、`cu_operand.py`（`v4_operand_group()` 拒收 `bool`，`v4_operand_plan()` 以 O(1) 空间输出 `slice_count`/`first_group`/`last_group`/`group_period` 与 `project_v4_source_locks()`）、`cu_operation.py`（新增 `last_use_plan()`，`OperationSelector` 非缓存调用 `require_v4_interface()`，排除 `cu_c2_n3_rvv`，支持 N=1 成对不相交 `(phase, step)`、`resolve_n1_row()` 与 `present()` 自动消歧、`1 <= m <= tm` 适配 `12×11×5` 双家族、`_normal_completed` 与取消安全 `last_use_ready` 及 `final_matrix_wait` 阶段重开锁死）、`binding_ir.py`（`V4_SCHEMA` 分支先跑 `validate_v4_policy()` 再校验 `cu_progress.version == cn_cu_progress_audit/v7`）、`cu_frame.py`（`check_v4_frame_views()` 拒绝 Frame 未分配空隙同时允许连续跨类视图适配 R6 `n1_dual_am_no_selector`，绑定 v7 + R6 封签并在 `certify()` 中逐路径复核 `source_locks`、`last_use_proof` 与 `operand_slices`）以及 `hardware/coral_nexus/scripts/lib/cu_kernel_build.py`（双槽独立链接、`TemporaryDirectory` 原子落盘零半成品、严检 `__cn_op_*`/`__cn_view_*`/`__cn_load_*` 与双权威冲突、`N >= 2` `SELECT`+次条父指令步长校核与 `N == 1` 禁用 `SELECT`/窗消歧）。
 - 测试与注册：`pipeline_validator/tests/test_cu_v4_package_build.py` 覆盖真 RV32 双槽编译/封签/重载（vector-only pow、Ex5 双相 VRF/本地 PRELOAD + `last_use`、N=4 交错 PRELOAD + `first_group`、N=1 双 bank 无 `SELECT` + 跨类视图 + 空隙拒收 + `12×11×5` 多模式消歧、多路径 `binding_select` + 已证明栈与重叠拒收、12 项 Slot-B 重算哈希篡改拒收、伪 v4/标记健全性/单槽 B 失败零半成品及 `OperationSelector`/O(1) `v4_operand_plan` 契约），已同步注册至 `commands.yaml` 的 `cu` 与 `contracts` 套件；新增 v4 拒收码仅登记于 `cu_v4_traceability.yaml` 的 `additive_package_rejection_codes`（矩阵 SHA-256：`a79864d3b841bf6ace667557f061888e98543939c9fedeb5b92785478ecd987c`）。
 - 验证收据：`out/coral_nexus/V4-05/attempt-001/receipt.json`（`ruff` 0 错、`mypy` 0 错、85 项 v4 目标测试全过、187 项 v3 回归全过、`cu_v4_traceability.py --check` PASS、`cn sources verify` PASS、legacy `G1` 8/8 PASS、`G1 --scope cu` 9/9 PASS、全量 `cn unit --suite contracts` 1919 passed / 0 failed、全量 `cn unit --suite cu` 101 passed / 0 failed）。
@@ -79,6 +84,7 @@
 - 下一步可执行任务：**V4-06**（`pipeline_validator/cosim/{cu_abi,cu_exec_abi,cu_exec_projection,program_prepare}.py`、`hardware/coral_nexus/sim/cabi/` 与 LeanHardware 形式证明扩展，支持 `cn_cu_exec/v4` 运行时投影与 C-ABI）。
 
 ### V4-06（VERIFIED）
+
 - 独立 v4 投影、受信任提交、C11/Python 字节一致校验与双槽原子暂存：
   - C11 与构建链路：`hardware/coral_nexus/scripts/lib/gen_cu_caps_table.py` 新增 `--v4-stage-header` 动态校验 R6 契约摘要（`d71baecb...`）、R5 前序封签与双家族模式表并派生 `kV4Staging`/`kV4Modes`；新增 `hardware/coral_nexus/sim/cabi/cu_exec_v4_check.{h,c}` 实现 20 项 `CnV4RejectClass`、零填充 LP64 结构 `CnV4Pin`（200 B）与 `CnV4Upload`（80 B）、纯 C11 `cn_exec_check_v4_table`（`-std=c11 -Wall -Wextra -Werror` 与 `cu_v4_codec.py` 及 6 正/16 负 R6 向量 100% 字节/拒收一致）、`cn_cu_rej_to_v4_reject` 与支持 64 位多代原子回滚的 `CnV4ShadowStore`；在 `cn_abi.cc`、`sim/cabi/BUILD.bazel`（仅 `cn_abi_cu_c2` 启用 `CN_CU_V4_STAGE`，零未编译 `CN_CU_V4_EXEC` 死代码）、`env/overlay.yaml`（8 项 `mode: add`）、`build_config_stage.sh`（写入全部 `v4_staging` 与 `v4_session_pins`）及 `test_w2_c040e_build.py` 中完成离线 Verilated `libcn_cosim_cu_c2.so` 接线与 legacy/R5/V4 三向互斥。
   - Python 运行时与 Concern A 闭环：`pipeline_validator/cosim/cu_abi.py` 新增直承 `CuTrustedCommit` 的 `V4Commit`（非 `R5Commit` 子类，含归一化栈边界与全部 14 项 `commit_metadata()` 字段）、`V4Upload`、`_V4Pin`/`_V4Upload`、`v4_target_pins()`（显式非缓存 `require_v4_interface()`）、`verify_v4_receipt()`（核验全部 10 项 `session_pins` 与 R6 封签）与 `V4Staging`；`cu_exec_projection.py` 新增 `project_v4_table()`（复用 `v4_operand_plan` 与 `last_use_plan`）与 `CuExecProjection.v4_commit`（禁止同时携带 `r5_commit` 与 `v4_commit`）；`program_prepare.py` 闭环 Concern A（`_cu_release_kernels_equivalent` 支持 `MappingProxyType`，允许双槽 v4 链接 PC 偏移并拒收一切非 PC 语义漂移与混版）及 `cu_staging_commit` 完整 u64 `program_epoch` 投影；`cu_exec_abi.py` 扩展 `verify_exec_receipt(table_version=4)` 与 `CuExecSession(table_version=4)`。
@@ -88,6 +94,7 @@
 - 下一步可执行任务：**V4-07**（`cu_exec_v4_n1..4` 专用执行提供者、`CN_BUILD_CU_V4=1` 离线构建与读回、RTL 入口门控与 `V4-07_v4_entry_gate` 形式证明）。
 
 ### V4-07（VERIFIED）
+
 - 专用 v4 执行提供者（`cu_exec_v4_n1..4`）、RTL 7 段流式表与 `cu_v4_entry_gate` 入口门控：
   - 生产 RTL：新增 [cu_v4_entry_gate.sv](../../hardware/coral_nexus/rtl/top/cu_v4_entry_gate.sv)（12 输入 / 3 输出组合门控叶子，统一门控 `slot_supported_o`、`cu_entry_o` 与 `legacy_entry_o`，零静默旧路径降级）；扩展 [cu_exec_tables.sv](../../hardware/coral_nexus/rtl/top/cu_exec_tables.sv)（`CN_CU_V4_EXEC` 7 段流式接收 `HEADER=13`、`MIN_WORDS=36`、`MAX_WORDS=1501`、`frame_o<=31744`、24 字 `chains`、8 字 `source_locks`、`O(ROWS^2)` 事件 DAG 无环检查、`has_unwired_geom` 与 C11 精确对齐结构/未接线分类、无环 `g_v4_active_cam` 门控 `active_o[cam]=supported_o[s]`，且 legacy/R5 `#else` 原样保留）、[cu_exec_integration.svh](../../hardware/coral_nexus/rtl/top/cu_exec_integration.svh)、[cu_tile_issue.sv](../../hardware/coral_nexus/rtl/top/cu_tile_issue.sv) 与 [cu_probe_inc.svh](../../hardware/coral_nexus/rtl/top/cu_probe_inc.svh)（接入 `w1_ticket_ready_i && frame_gen_match_i && bindings_sp_ok_i` 并导出 `cncu_v4_{struct_ok,unwired,supported}`）。
   - Overlay、Bazel、Host C/C++ ABI 与 Python 接线：在 `overlay.yaml`、`nexus/BUILD.bazel`（隔离 `nexus_cu_v4_exec_rtl` 与 `coral_tile_scalar_top_cu_exec_v4_n{1..4}`）、`sim/cabi/BUILD.bazel`（`libcn_cosim_cu_exec_v4_n{1..4}.so` 零 `CN_CU_R5_*` 宏/依赖）完成构建隔离；`cu_exec_v4_check.{h,c}` 新增执行态专用 `CN_V4_REJ_UNWIRED_CAPABILITY=21` 与 `cn_exec_check_v4_exec_table`（保持 1..20 冻结暂存拒收码零漂移）；`cn_abi.cc`、`cu_exec_n1_provider.inc`、`cn_cu_probe.inc` 与 `cn041_probe.inc` 实现 v4 执行会话、`hold_table`/定时 `stale_generation`、双向 V4/R5 拒收及 `v4_entry.jsonl`（`cn_probe_v4_entry/v1`）；`build_config_stage.sh` 实现 `CN_BUILD_CU_V4=0|1` 严互斥与容器内真模型实库读回绑定；Python 侧完成 `cu_abi.py`、`cu_exec_abi.py`、`cu_execution.py`、`cu_edges_check.py`（`read_v4_entry`）与 `run_n1_execution.py` 对接。
@@ -101,6 +108,7 @@
 - 下一步可执行任务：**V4-08**（`cn_cu_v4_probe/v1` 只读 §6 探针、P1-02 原版 RVV / 独立矩阵双侧并发观测与 `v4_probe` 校验器/形式不变量）。
 
 ### V4-08（VERIFIED）
+
 - §6 只读观察侧流（`cn_cu_v4_probe/v1`）、严格非干扰与 `AT-06` 同拥有者 RVV/矩阵并发重叠验证：
   - 生产 RTL 与构建隔离：新增组合叶子 [cu_v4_probe_pack.sv](../../hardware/coral_nexus/rtl/top/cu_v4_probe_pack.sv)（16 输入有效工作/源交付/10 位规范停顿位打包）及 65,536 穷举测试台 [tb_cu_v4_probe_pack.sv](../../hardware/coral_nexus/rtl/top/tb/tb_cu_v4_probe_pack.sv) 与 4 个可编译 RTL 变异体补丁（`v4_probe-{count-zero-mask,count-cancelled,forge-vrf-preload,drop-stall-bit}.patch`）；[cu_probe_inc.svh](../../hardware/coral_nexus/rtl/top/cu_probe_inc.svh) 严格在 `` `ifdef CN_CU_V4_EXEC `` 内新增只读探针接线（对齐 `l1_bank` `rissue`/`rfire`、`u_lsu.v_cursor==32` 终端写、全 17 字 `g2t_ctrl`/`t2g_ctrl`/`t2g_evt` W1 链路帧、无掩码 `wait_release` 与不可变 512 位账本拥有者、`dp_any_elig && dp_ctx == owner_c` 限定 `st_rs_rob` 及 N=1 真 `uop_zvt[0].rob_tag`），并更新 `overlay.yaml`、`nexus/BUILD.bazel`、`sim/cabi/BUILD.bazel`、`build_config_stage.sh` 与 `test_w2_c040e_build.py` 保持与 R5/CS1 零泄漏隔离。
   - C++17 侧流写入器与 O(1) 严苛校验器：新增 [cn_v4_probe.inc](../../hardware/coral_nexus/sim/cabi/cn_v4_probe.inc) 并仅在 `#if defined(CN_CU_V4_EXEC)` 下接入 [cn_abi.cc](../../hardware/coral_nexus/sim/cabi/cn_abi.cc)，实现 `bp_cu_v4_probe_open_v1`、`bp_cu_v4_probe_w1_event_v1` 与全部 5 条 §6 流（`w4_payload`、`w1_budget` 基于 `cn_messages.h` `cn_msgs[]` 与被动 `txn_map`/`task_map` 真解析双 Context 链路拍、零硬编码 `ctx=0`；`stall_and_am`；`uce_issue` 与 `retirements.jsonl` 精确 16 字对齐；`mfe_w6` 仅在出站 `remote_rsp && remote_match && remote_status==0` 单次发射 `remote_write_ack` / `remote_ack=1` 且 `term_ack_fire` 绝不误标），32 位饱和上界（`4294967295` 接受 / `4294967296` `INCOMPLETE`）、64 位无损十六进制串及单流独立溢出零反压；扩展 [cu_capture.py](../../pipeline_validator/cosim/cu_capture.py)（原 v1/R5 API 与 5 字段 `passive/request.json`、`cn_cu_edges/v1` 零改动）并新增动态读取冻结 YAML 的 O(1) 校验器 [cu_v4_probe_check.py](../../hardware/coral_nexus/verification/checkers/cu_v4_probe_check.py)。
@@ -115,6 +123,7 @@
 - 下一步可执行任务：**V4-09**（版本化正式 v4 场景、自定义输入、多槽/多代流式驱动与 O(1) 流式复评器）。
 
 ### V4-09（VERIFIED）
+
 - 版本化正式 v4 场景、自定义输入、多槽/分槽组合驱动与 O(1) 流式复评器（`requires_leanhardware: false`，复用 V4-08 同步实库 `builds_sync/v4_n{1..4}`）：
   - 正式场景与调度编译：[cu_plan.py](../../pipeline_validator/cosim/cu_plan.py) 新增 `cn_cu_v4_onetile/v1`、`V4Plan`、`default_v4_capture` 与 `resolve_v4_plan`（单源导入 `V4_TARGETS` 显式拒绝 `cu_c2_n3_rvv` 与 N=1 `dual`，13 项必填字段严校、`max_edges <= 2^32`、`bool` 安全的 `slots_by_context`、有界元数据 `oracle_profile` 禁止夹带期望输出字节、单 release 或分槽 `{A, B}` 组合及外部 `witness`）；[cu_schedule.py](../../pipeline_validator/cosim/cu_schedule.py) 新增全池跨槽统一步长的 `private_bindings_by_context` 与异构 L2 SPM 累加/符号冲突校验的 `build_composed_schedule`；[cu_execution.py](../../pipeline_validator/cosim/cu_execution.py) 新增 `compile_cu_v4`（双槽 `V4_SCHEMA` + `cn_cu_progress_audit/v7` 校验、显式 `("A", "B")` 投影序、`compose_exec_releases` 与异构 `standalone:{ctx}:` 前缀指令逐条校核）；[cu_launch.py](../../pipeline_validator/cosim/cu_launch.py) 新增 `V4Launch` 与 `prepare_v4_launch`（显式分离 `dual_slot_verification` 与逐 owner 实际执行槽、核验 `witness` 摘要、`oracle_profile.numeric_profile` 与自定义输入字节/摘要）。
   - 真实 Group/ByteStore/双跑驱动与边界日志：[run.py](../../pipeline_validator/cosim/run.py) 接入 `cn_cu_v4_onetile/v1` 路由；[cu_tasks.py](../../pipeline_validator/cosim/cu_tasks.py) 支持 `task_flags` 按 `(ctx_slot, ctx_generation)` / `ctx_slot` 回退查询；[cu_capture.py](../../pipeline_validator/cosim/cu_capture.py) 扩展 `evidence_digests_v4`（保持默认 19 项 V4-08 行为不变）；[native_cu.py](../../pipeline_validator/cosim/native_cu.py) 完整保留旧版 `cn_cu_inputs/v1` 与 `run_inputs` 零变更，新增 `_Port` 可选 `cn_cu_workload_boundary/v1`（`boundary.json`）记录、v4 `scoped_v4_probe_env` + `start_passive_v4` + 绑定 `passive_nonce` 至 `CN_RVV_SUPPLY_RUN`、真实 Group W1 事件（`group_plan`/`group_rollback`/`group_admit`/`group_retire`，诚实 `link_beat=None`）、同槽双 Context `view.refs` 仅计 `state=="accepted"` 防竞态与双槽 `view.refs==0` 闭合，以及 `run_v4_scenario`（无 oracle 仅报执行事实 `verdict: "NOT_EVALUATED"`, `execution: "DONE"`, `numerics/performance: "NOT_EVALUATED"`，严禁写 `run_end.json` 封印并返回退出码 `1`）。
@@ -124,6 +133,7 @@
 - 下一步可执行任务：**V4-10**（W4 跨通路 RAW/WAR/WAW 真实请求与 bank 完成验证及必要互锁修缮 + LeanHardware 证明）。
 
 ### V4-10（VERIFIED）
+
 - W4 跨通路标量↔向量字节精确互锁、公平仲裁、无 NOP/无 fence 真核实测与 LeanHardware 形式证明（`requires_leanhardware: true`）：
   - 生产 RTL / Chisel 与验证 hold 接线：
     - 新增独立纯 Verilog-2005 组合门控叶子 [cu_v4_cross_order_gate.sv](../../hardware/coral_nexus/rtl/memory/cu_v4_cross_order_gate.sv)（零包依赖，单条 `(cand_valid, cand_write, cand_started, cand_gen, cand_seq, other_valid, other_write, other_gen, other_seq, addr_overlap)` 精确门控 RAW/WAR/WAW、放行 RAR 与不相交访问并保证已启动多拍向量访问 `cand_started` 无条件排空），并在全部 15 个仓库自有调用方（`overlay.yaml`、`nexus/BUILD.bazel`、`w2`/`w3`/`w4`/`w5`/`w6`/`vme` 单测）中置于 `lsu_mslot.sv` 之前完成接线。
@@ -142,6 +152,7 @@
 - 下一步可执行任务：**V4-11**（`cu_operand_ingress.sv` 统一外部/本地源锁与消费者计划 + 校验器与 LeanHardware 形式证明）。
 
 ### V4-11（VERIFIED）
+
 - 统一外部/本地 PRELOAD 来源锁（`cu_v4_operand_ingress`）、本地写者字节级 provenance、共享扇出与最后读者释放、全 Tile 同步实库验证及 LeanHardware 形式证明（`requires_leanhardware: true`）：
   - 生产 RTL 与构建接线：
     - 新增独立纯组合叶子 [cu_v4_source_lock_gate.sv](../../hardware/coral_nexus/rtl/memory/cu_v4_source_lock_gate.sv)（`sha256=ee85b2375273b01c...`），统一门控 `bypass_o`、`req_auth_o`、`req_fault_o`、`rsp_auth_o`、`release_o` 与 `store_block_o`；新增内部类型包 [cu_v4_slice.svh](../../hardware/coral_nexus/rtl/scalar/cu_v4_slice.svh)（保持 `cu_r5_slice.svh` 字节不变）。
@@ -160,6 +171,7 @@
 - 下一步可执行任务：**V4-12**（`cu_operand_store.sv` 独立 `first_group` 与轮换操作数组复用、`P1-03 · CU-06` + LeanHardware 形式证明）。
 
 ### V4-12（VERIFIED）
+
 - 独立 `first_group ∈ {0, 1}` 与轮换操作数组复用（`P1-03 · CU-06`，`cu_v4_operand_store` + `cu_v4_operand_group_gate`，`requires_leanhardware: true`）：
   - 生产 RTL / Chisel / 补丁与 C11 接线：
     - 新增独立纯 Verilog-2005 组合门控叶子 [cu_v4_operand_group_gate.sv](../../hardware/coral_nexus/rtl/vme/cu_v4_operand_group_gate.sv)（`sha256=a71ca8a7c8390c21...`），统一计算 `g = (first_group + slice_index) mod 2` 并门控写入/消费/末消费+VMERT+零其他引用释放与防覆盖。
@@ -176,6 +188,7 @@
 - 下一步可执行任务：**V4-13**（`P1-04 · CU-04` — N=1 同槽双 bank 无 `SELECT` 选链与返回 + LeanHardware 形式证明）。
 
 ### V4-13（VERIFIED）
+
 - 新 N=1 单 VME 同槽双 AM bank 无 `SELECT` 选链与返回（`P1-04 · CU-04`，Plan §4.3 / §7.2 `AT-01`/`AT-02b`，`requires_leanhardware: true`）：
   - 生产 RTL / Chisel / 补丁、探针与 C11 接线：
     - 新增独立纯 Verilog-2005 组合选链门控叶子 [cu_v4_n1_select_gate.sv](../../hardware/coral_nexus/rtl/vme/cu_v4_n1_select_gate.sv)（`sha256=ec80f20c08961ada...`，零可变 `n1_owner_q` 状态，满足 CP1/2 守卫 `R2-C1`），严格依据单义活动父窗口匹配与开放 bank 状态选择 `bank ∈ {0, 1}` 并拒绝 `0x7da`（`SELECT`）、多窗口歧义、关闭中/未开放 bank 与并排 drain 冲突；新增 [1203-cu-v4-n1-dual-bank.patch](../../hardware/coral_nexus/patches/w3/1203-cu-v4-n1-dual-bank.patch)（以 `CN_CU_DUAL_AM` 解耦双 AM bank 与多 VME 路由，完整保持 `r5_n1`/`cs1_c2` 零变更）与 [UopTag.scala](../../hardware/coral_nexus/rtl/scalar/UopTag.scala) 传递 N=1 链号/bank 元数据。
@@ -193,6 +206,7 @@
 - 下一步可执行任务：**V4-14**（`P1-05 · CU-03, CU-06` — 缩窄 END 依赖，拆清 END/bank/phase 与整 Task drain + LeanHardware 形式证明）。
 
 ### V4-14（VERIFIED）
+
 - 缩窄链 `END` 依赖，显式拆分四类释放点（链 `END`、bank 重开/phase 交接、W1 last-use［延至 V4-15］与整 Task 退休/取消，`P1-05 · CU-03, CU-06`，`requires_leanhardware: true`）：
   - 生产 RTL / Chisel / 补丁与构建接线：
     - 新增独立纯 Verilog-2005 组合门控叶子 [cu_v4_end_gate.sv](../../hardware/coral_nexus/rtl/top/cu_v4_end_gate.sv)（`sha256=fa5bb1fbdb30841f...`），分别输出窄化链 `end_ready_o`（仅闭合本链 engine、本链 operand ingress/store、本链 `drain_started`、同 Context store fence、因果依赖 MFE 与地址冲突同 Context MFE，放行不相交同 Context MFE 与对端 Context MFE）、需 `WAIT` 的 `bank_reopen_ok_o` 与保持整 Context 全闭合的 `phase_settle_ok_o` / `abort_ready_o`。
@@ -209,6 +223,7 @@
 - 下一步可执行任务：完成用户批准的测试基础设施提速独立提交（`d09488d`，优化 `w4_rtl_harness.py` / `unit.sh` / `cn_dispatch.py` / `build_config_stage.sh`），随后进入 **V4-15**（`P2-01 · CU-03, CU-08` — `last_use` 回执与 W1/W3/W6 守恒 + C022 纯 Python 等价与 LeanHardware 形式证明）。
 
 ### V4-15（VERIFIED）
+
 - `MATRIX_LAST_USE` 功能回执、W1/W3/W6 额度守恒、单调锁死与 C022 纯 Python 等价（`P2-01 · CU-03, CU-08`，Plan §4.4 / §8.2 / §9.2，`requires_leanhardware: true`；前置用户批准的测试基础设施提速独立提交 `d09488d`）：
   - 生产 RTL / 构建与 C-ABI / 探针接线：
     - 新增纯 Verilog-2005 组合门控叶子 [cu_v4_last_use_gate.sv](../../hardware/coral_nexus/rtl/top/cu_v4_last_use_gate.sv)（`sha256=de07e166b526857a...`），单调计算 `trigger_o`/`lock_next_o`/`block_matrix_phase_o`，严格要求 `last_use_enable_i && !already_locked_i && phase_released_i && phase_ordinal_match_i && wait_mask_complete_i && !select_pending_i && writebacks_closed_i && granted_pairs_nz_i`。
@@ -228,6 +243,7 @@
 - 下一步可执行任务：**V4-16**（`AT-07` — 连续同 DUT 取消、七阶段 RESET 握手、同号 Context/Frame 换代复用、迟到旧代副本拒收与终态信用全闭合 + LeanHardware 形式证明）。
 
 ### V4-16（VERIFIED，commit `cf4db9b`）
+
 - 连续同 DUT 取消、七阶段 `RESET` 握手、同号 Context / Frame 换代复用、8 类迟到旧代回声拒收与终态信用全闭合（`AT-07`，Plan §4.5 / §7 / §9.2，`requires_leanhardware: true`）：
   - 生产 RTL、构建隔离与 C-ABI 扩展：
     - 新增纯组合门控叶子 [cu_v4_late_echo_gate.sv](../../hardware/coral_nexus/rtl/w6/cu_v4_late_echo_gate.sv)（`sha256=843cd445d974af67...`，仅注册于 `nexus_cu_v4_exec_rtl`，与 R5/CS1 严格隔离），互斥分类 6 类迟到旧代控制回声并防 `RP_RESUME` 重复清 `POISON`。
@@ -246,6 +262,7 @@
 - 下一步可执行任务：**V4-17**（补齐通用 `ex1_pow` 与 P1-01/P1-02 泛化验证示例与全套产物流水线）。
 
 ### V4-17（VERIFIED，commit `9a88e89`）
+
 - 通用执行模型正反例、独立位精确整数 Oracle 与实时 `N=4` RTL 验收套件（`AT-03, AT-04, P1-01..P1-03`，Plan §5.4 / §7 / §8.2，`requires_leanhardware: false`，零 RTL / C-ABI / 冻结改动，直接复用 V4-16 同步实库 `builds_sync/v4_n4/libcn_cosim.so`，`sha256=01587d68dd554fe0...`、`materialize_manifest_sha256=d3f1bb43d405f1ee...`、`cu_source_sha256=52c243d32c386e6b...`）：
   - 新增与修改交付物：
     - 独立位精确参考 Oracle [cu_v4_oracle.py](../../hardware/coral_nexus/verification/oracle/cu_v4_oracle.py)（`sha256=cb67769b868e0e84...`）：纯整数 / `Fraction` 复用 C047 原语、原生 `(u16 << 16)` 零标志位拓宽、按 owner 独立的 `OracleLedger`，覆盖 VME matmul、RVV affine / ReLU / square / add 及非方阵 transpose / concat。
@@ -263,7 +280,8 @@
 - 独立 Advisor（需求 + 代码）：Checkpoint 1/2 经 R1（`d5ceb578-987a-4fb7-8b08-b42f22ad5c96`）、R2（`4bd0b04e-6180-4b5a-8c1b-d65ceda836cc`）完善后，R3（`ea4e6f4b-42b8-4a10-b197-bbb2e37357f2`）裁定 **APPROVED（0 blockers）**；Checkpoint 5 Round 1（`9017bda6-19bf-4d06-9fdc-27a4b9f84df0`）指出 3 项阻塞（扇出 MAC 重复计账测试重言、Case 1a WAR 存在 RAW 依赖、bank-0 复用漏 reseed 反例）及 3 项关注点，全部在 `attempt-002` 实修并复验终版字节后，Round 2（`b944ab84-0f1e-49f6-9aee-7c91338adcdb`）裁定 **PASS / APPROVED（0 blockers, 0 concerns）**。
 - 下一步可执行任务：**V4-18**（标准矩阵适配器、`cu_n4_pow` / `cu_n4_matmul` 双槽 kernel 与 binding，验纯向量零矩阵事件、双块全宽与实际 A 共享）。
 
-### V4-18（VERIFIED）
+### V4-18（VERIFIED，提交 `b44d75e`）
+
 - 标准矩阵布局适配器、`zvt_disasm` Nexus CSR 完整反汇编、Ex1 `cu_n4_pow` 与 Ex2 `cu_n4_matmul` 双槽 kernel / binding 及实时 `N=4` RTL 验收（Plan §5.1 / §5.2 / §6.2(4) / §7.1–7.2 / §8.3 / §9.1，`requires_leanhardware: false`，零 RTL / C-ABI / 冻结改动，复用 V4-16 同步实库 `builds_sync/v4_n4/libcn_cosim.so`，`sha256=01587d68dd554fe0...`、`materialize_manifest_sha256=d3f1bb43d405f1ee...`、`cu_source_sha256=52c243d32c386e6b...`）：
   - 新增与修改交付物（共 15 文件）：
     - 布局适配器 [cu_v4_adapter.py](../../hardware/coral_nexus/verification/oracle/cu_v4_adapter.py)（`ADAPTER_MAPPING_VERSION = "cn_cu_v4_layout_adapter/v1"`）：提供零拷贝 `pack/unpack_identity` 及 `pack/unpack_{a,b,w,d,y}`（含 `m_mask` / `n_masks` 尾道隔离、`counts_toward_dut_cycles=False` 宿主机开销元信息）、四方 + 分段 DAG 一致性校验 `verify_adapter_package_consistency`（覆盖全部 5 类等字节编码错误 `ADAPTER_SWAPPED_HALVES` / `ADAPTER_WRONG_AXIS` / `ADAPTER_WRONG_STRIDE` / `ADAPTER_DECLARATION_MISMATCH` / `ADAPTER_TAIL_MASK_MISMATCH`）及 `ex1_pow_contracts` / `ex2_matmul_contracts`。
@@ -280,3 +298,22 @@
     - `cn sources verify` **PASS**、`cn unit --suite contracts`（`CN_UNIT_JOBS=4`）**1999 passed / 46 skipped / 0 failed（77.79s）**、`cn unit --suite w7`（`CN_UNIT_JOBS=4`）**1172 passed / 14 skipped / 0 failed（1031.77s）**、`G1` **8/8 OK**、`G1 --scope cu` **9/9 OK（`cu.seal` 通过）**、`ruff format --check` / `ruff check` / `mypy` / `format_mlir.py --check` / `pre-commit run --files` 全部零错误；未触及的 2h `w2` 与 41m `w4` 按批准范围优化跳过。
 - 独立 Advisor（需求 + 代码）：Checkpoint 1/2（会话 `ca54c046-b5bc-4ba2-9d5b-b6a1bcbbc9a7`）经 R1 修订 3 项阻塞与 3 项关注点后，R2 裁定 **PASS（APPROVED，0 blockers, 0 concerns）**；Checkpoint 5（会话 `41fbeeca-f017-4014-ac98-6a89454ed596`）R1 指出 2 项阻塞（`BLOCKER-1` 交错跨度与同拍 MAC 握手及 4-VME 谓词混淆、`BLOCKER-2` E1/E3a/E3b 撞 `INCOMPLETE` 解析错未抵达目标 `FAIL` 语义断言）及 3 项关注点，全部在 `attempt-002` 实修并复验终版字节后，R2 裁定 **PASS（0 blockers, 0 concerns）**。
 - 下一步可执行任务：**V4-19**（Ex3 `cu_n4_matmul_kloop` 跨 K 块双缓冲流水、长 K 块循环与实时 `N=4` 多 Context 验收）。
+
+### V4-19（VERIFIED）
+
+- Ex3 `cu_n4_matmul_kloop` 8-slice（`K=256, slice_k=32`）跨 K 块双缓冲 PRELOAD kernel / binding、串行非 PRELOAD 与 `first_group=1` 实时对照、流式 O(1) 校验器及实时 `N=4` RTL 验收（Plan §4.3 / §5.1–5.2 / §6.2(2–4) / §7.1–7.2 / §8.3，`requires_leanhardware: false`，零 RTL / C-ABI / 冻结改动，复用 V4-16 同步实库 `builds_sync/v4_n4/libcn_cosim.so`，`sha256=01587d68dd554fe0...`、`materialize_manifest_sha256=d3f1bb43d405f1ee...`、`cu_source_sha256=52c243d32c386e6b...`）：
+  - 新增与修改交付物（共 8 文件）：
+    - 双槽 Kernel 与 Binding：[cu_n4_matmul_kloop.mlir](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.mlir)（`A <256x16xbf16>` `0:8192`、`B <512x16xbf16>` `8192:16384`、`Y <32x16xbf16>` `24576:1024`，零 scratch，保留 `25600 B`，100 列格式化通过）、[cu_n4_matmul_kloop.S](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.S)（仅包含 `cu_n4_common.inc`，42 三元组 + 2 尾声二元组共 128 TK2 对 = 256 K 行 = 8 slices、每 Context 131,072 MACs，内嵌 `__cn_load_{a,b}_{begin,end}_{0,1}` ELF 标记）、[cu_n4_matmul_kloop.yaml](../../hardware/coral_nexus/kernels/bindings/cu_n4_matmul_kloop.yaml)（`cn_cu_setup_policy/v4`、`task_pairs: 2`、`phase: 0`、`a_ref: 0, b_ref: 1`、`source: preload`、`slice_k: 32`、`first_group: 0`、无手写 `load_*_begin/end`、`last_use: final_matrix_wait`、`cn.sh package` `reload_identical=true`，Slot A `06cbe2d9f1c2f28a...` / Slot B `617ffa1b6141b3a9...`）。
+    - 适配器与流式校验器：[cu_v4_adapter.py](../../hardware/coral_nexus/verification/oracle/cu_v4_adapter.py) 新增 `ex3_matmul_kloop_contracts()`；[cu_v4_example_check.py](../../hardware/coral_nexus/verification/checkers/cu_v4_example_check.py) 将 `_pair_falu_active_elements` 重构为真 O(1) 流式读取（并封装 `rvv_service.jsonl` 头解析错误为 `INCOMPLETE`），新增 `measure_capture_stream_sizes`、`verify_preload_slot_markers`、2-pass O(1) 流式 `verify_kloop_preload_slices`（含 NOTE-1 严格 `edge > prev_release_edge` 活组覆写保护、全 8 slice `release_edge` 完备性、每 parent `tag_macs == 512`、`(owner, tag)` 与 `(chain, slice)` 作用域、精确 `"external_move"` `source_locks` 计数、含 `scalar_req` 的 W4 `Y` 零读守卫、按 `(owner, chain)` 计数的真相邻 slice `L(j+1) ∩ M(j) >= 1` 及 `substitutes_for_triple_lmd = False`）与 `verify_kloop_serial_control`。
+    - 测试与注册：[test_cu_v4_ex3_kloop_package.py](../../pipeline_validator/tests/test_cu_v4_ex3_kloop_package.py)（宿主机打包、ELF 标记与手改 PC / Slot B 错配拒收、零 `<unknown>` 反汇编、逻辑 Oracle 测试）、[test_cu_v4_ex3_kloop_rtl.py](../../pipeline_validator/tests/test_cu_v4_ex3_kloop_rtl.py)（实时 `N=4` RTL `ctx0`/`ctx1`/`dual`/`slot_swap`、串行 `source: vrf` K=256 对照、`first_group=1` 实时对照、流式 O(1) 内存上界与全部带显式 `verdict` + `match=` 的 Ex3 追溯反例 `K1..K6b`，含 NOTE-2 同 slice 与跨 slice 同奇偶 `wrong_slice_k_order`）及 [commands.yaml](../../hardware/coral_nexus/scripts/commands.yaml)。
+  - 硬件实测流式资源与诚实重叠披露（`out/coral_nexus/V4-19/attempt-002/ex3_dual_resources.json`）：
+    - `dual_last_edge = 41,545`（相对 `max_cycles_budget = 600,000` 充裕），`edges.jsonl = 166,182 行 / 112,496,055 B (~107.3 MiB)`，`boundary.json = 685,282 B`；流式 `tracemalloc` 峰值保持 O(1) 平坦（`ctx0 = 13.0 MiB`、`ctx1/dual/slot_swap = 13.5 MiB`），`max_rss_kib = 143,440` KiB。
+    - 真相邻 slice `L(j+1) ∩ M(j)` 同拍握手次数：`ctx0` `c0=10, c1=10`、`ctx1` `c0=10, c1=10`、`dual` `ctx0_c0=6, ctx0_c1=6, ctx1_c0=6, ctx1_c1=5`、`slot_swap` `ctx0_c0=6, ctx0_c1=6, ctx1_c0=6, ctx1_c1=5`。
+    - 全部 4 台物理 VME `{0,1,2,3}` 均活跃（`ctx0 -> {0,1}`、`ctx1 -> {2,3}`）；交错执行跨度重叠（`intra: 26,725 / 26,537`、`cross_vme: 25,279`、`cross_engine: 36,067`）与精确同拍 MAC 握手严格分列：`intra_owner_same_edge_vme_mac_beats = {ctx0: 0, ctx1: 0}`、`cross_owner_same_edge_vme_mac_beats = 0`、`same_edge_4vme_mac_beats = 0`、`cross_owner_parallel_4vme_compute_observed = False`、`substitutes_for_triple_lmd = False`。
+  - 终版 `attempt-002` 验证收据：`out/coral_nexus/V4-19/attempt-002/receipt.json`：
+    - 反汇编：`out/coral_nexus/V4-19/attempt-001/disasm/cu_n4_matmul_kloop_slot_{A,B}.disasm` 均 202 行、**0 `<unknown>`**、各 31 条 Nexus CSR 友好名注解。
+    - 容器内实时 `N=4` RTL `test_cu_v4_ex3_kloop_rtl.py`（`-n 4`）：**2 passed / 0 skipped / 0 failed（951.22s）**；Ex1/Ex2 回归 `test_cu_v4_ex1_ex2_rtl.py`（`-n 4`）：**2 passed / 0 skipped / 0 failed（78.47s）**。
+    - 宿主机 pytest（`test_cu_v4_ex3_kloop_package.py` + `test_cu_v4_ex1_ex2_adapter_and_package.py` + `test_cu_v4_general_negatives_and_mutants.py` + `test_zvt_disasm.py` + `test_cu_v4_traceability.py`）：**90 passed / 0 failed（37.41s）**。
+    - `cn sources verify` **PASS**、`cn unit --suite contracts`（`CN_UNIT_JOBS=4`）**2004 passed / 46 skipped / 0 failed（65.33s）**、`cn unit --suite w7`（`CN_UNIT_JOBS=4`）**1177 passed / 14 skipped / 0 failed（938.10s）**、`G1` **8/8 OK**、`G1 --scope cu` **9/9 OK（`cu.seal` 通过）**、`ruff format --check` / `ruff check` / `mypy` / `format_mlir.py --check` / `pre-commit run --files` 全部零错误；未触及的 2h `w2` 与 41m `w4` 按批准范围优化跳过。
+- 独立 Advisor（需求 + 代码）：Checkpoint 1/2（会话 `c98e61c5-3c84-46b9-bb65-a3c08ab92bf7`）经 R1 修订 3 项阻塞与 5 项关注点后，R2 裁定 **PASS（APPROVED，0 blockers, 0 concerns，带 2 条实现 NOTE 全部落地）**；Checkpoint 5（会话 `ddeb15f5-9e1a-42b0-8d0a-ae696fcf5613`）R1 裁定 0 阻塞 + 2 项非阻塞关注点（`CONCERN-1` 勿在测试内硬编码覆写 `attempt-001/ex3_dual_resources.json`、`CONCERN-2` 末 slice 6/7 `release_edge` + 每 parent `tag_macs` + W4 `scalar_req` + key 作用域加固）及 1 条 NOTE，全部在 `attempt-002` 实修并复验终版字节后，R2 裁定 **PASS（APPROVED，0 blockers, 0 concerns）**。
+- 下一步可执行任务：**V4-20**（Ex4 `cu_n4_matmul_relu` 融合 kernel 与 binding，验 `FMA/CMP` 真实 RVV 后处理、双槽与实时 `N=4` 多 Context 验收）。

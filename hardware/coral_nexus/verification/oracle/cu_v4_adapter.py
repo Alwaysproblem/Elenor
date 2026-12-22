@@ -1359,6 +1359,99 @@ def ex2_matmul_contracts() -> tuple[TensorLayoutContract, ...]:
   )
 
 
+def ex3_matmul_kloop_contracts() -> tuple[TensorLayoutContract, ...]:
+  """Canonical Plan §5.1/§5.2 layout contracts for Ex3 (`cu_n4_matmul_kloop`: A[16,256]@B[256,32])."""
+  return (
+    TensorLayoutContract(
+      external_name="A",
+      handle="a",
+      permission="r",
+      transform="a_k_major",
+      logical_shape=(16, 256),
+      physical_shape=(256, 16),
+      frame_offset=0,
+      m_mask=0xFFFF,
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=8192,
+          shape=(256, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_side="a",
+          shared_chains=(0, 1),
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="B",
+      handle="b",
+      permission="r",
+      transform="b_col_blocks_k_major",
+      logical_shape=(256, 32),
+      physical_shape=(512, 16),
+      frame_offset=8192,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=8192,
+          shape=(256, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=0,
+          chain_side="b",
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=8192,
+          byte_length=8192,
+          shape=(256, 16),
+          layout="k_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=1,
+          chain_side="b",
+        ),
+      ),
+    ),
+    TensorLayoutContract(
+      external_name="Y",
+      handle="y",
+      permission="w",
+      transform="row_blocks_16x16",
+      logical_shape=(16, 32),
+      physical_shape=(32, 16),
+      frame_offset=24576,
+      m_mask=0xFFFF,
+      n_masks=(0xFFFF, 0xFFFF),
+      segments=(
+        SegmentExpectation(
+          block_index=0,
+          l2_offset=0,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=0,
+          chain_side="out",
+        ),
+        SegmentExpectation(
+          block_index=1,
+          l2_offset=512,
+          byte_length=512,
+          shape=(16, 16),
+          layout="contiguous_row_major",
+          physical_row_stride_bytes=TILE_ROW_STRIDE_BYTES,
+          chain_index=1,
+          chain_side="out",
+        ),
+      ),
+    ),
+  )
+
+
 __all__ = [
   "ADAPTER_MAPPING_VERSION",
   "BF16_BYTES",
@@ -1372,6 +1465,7 @@ __all__ = [
   "TensorLayoutContract",
   "ex1_pow_contracts",
   "ex2_matmul_contracts",
+  "ex3_matmul_kloop_contracts",
   "pack_a",
   "pack_b",
   "pack_d",
