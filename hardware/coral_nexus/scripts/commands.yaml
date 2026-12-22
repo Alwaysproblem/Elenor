@@ -98,6 +98,8 @@ commands:
           - pipeline_validator/tests/test_cu_v4_ex1_ex2_rtl.py
           - pipeline_validator/tests/test_cu_v4_ex3_kloop_package.py
           - pipeline_validator/tests/test_cu_v4_ex3_kloop_rtl.py
+          - pipeline_validator/tests/test_cu_v4_ex4_relu_package.py
+          - pipeline_validator/tests/test_cu_v4_ex4_relu_rtl.py
           - pipeline_validator/tests/test_cu_exec_projection.py
       environment:
         tests:
@@ -141,6 +143,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_general_negatives_and_mutants.py
           - pipeline_validator/tests/test_cu_v4_ex1_ex2_adapter_and_package.py
           - pipeline_validator/tests/test_cu_v4_ex3_kloop_package.py
+          - pipeline_validator/tests/test_cu_v4_ex4_relu_package.py
           - pipeline_validator/tests/test_cu_operation.py
           - pipeline_validator/tests/test_cu_setup_policy.py
           - pipeline_validator/tests/test_cu_setup_abi.py
@@ -181,6 +184,7 @@ commands:
           - pipeline_validator/tests/test_cu_v4_general_negatives_and_mutants.py
           - pipeline_validator/tests/test_cu_v4_ex1_ex2_adapter_and_package.py
           - pipeline_validator/tests/test_cu_v4_ex3_kloop_package.py
+          - pipeline_validator/tests/test_cu_v4_ex4_relu_package.py
           - hardware/coral_nexus/verification/checkers/test_cu_gates.py
           - hardware/coral_nexus/verification/checkers/test_cu_gate_review_v2.py
           - hardware/coral_nexus/verification/checkers/test_cu_gate_metrics_v2.py

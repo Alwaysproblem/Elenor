@@ -1452,6 +1452,15 @@ def ex3_matmul_kloop_contracts() -> tuple[TensorLayoutContract, ...]:
   )
 
 
+def ex4_matmul_relu_contracts() -> tuple[TensorLayoutContract, ...]:
+  """Canonical Plan §5.1/§5.2 layout contracts for Ex4 (`cu_n4_matmul_relu`: A[16,32]@B[32,32]+ReLU).
+
+  External L2 bindings (`A`, `B`, `Y`) match Ex2 identically; intermediate `C` (`4096:1024`) and
+  `zero` (`5120:32`) are strictly internal L1 Frame scratch and never appear as L2 bindings.
+  """
+  return ex2_matmul_contracts()
+
+
 __all__ = [
   "ADAPTER_MAPPING_VERSION",
   "BF16_BYTES",
@@ -1466,6 +1475,7 @@ __all__ = [
   "ex1_pow_contracts",
   "ex2_matmul_contracts",
   "ex3_matmul_kloop_contracts",
+  "ex4_matmul_relu_contracts",
   "pack_a",
   "pack_b",
   "pack_d",

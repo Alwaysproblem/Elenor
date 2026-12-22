@@ -476,6 +476,41 @@ def eval_logical_matmul_bf16(
   return bf16_pack(y_lanes)
 
 
+def eval_logical_matmul_relu_bf16(
+  a_logical: bytes,
+  b_logical: bytes,
+  *,
+  m: int,
+  n: int,
+  k: int,
+  tk_schedule: Sequence[int],
+  ledger: OracleLedger,
+  m_mask: int | None = None,
+  n_masks: Sequence[int] | None = None,
+  frm: int = FRM_RNE,
+) -> tuple[bytes, bytes]:
+  """Independent logical Ex4 oracle: `C = N(M(A, B))`, `Y = N(fmax(W(C), +0.0))`.
+
+  Operates directly on logical row-major user inputs without sharing any adapter indexing code.
+  Accumulates VME flags + drain `narrow_rne` flags + RVV `vfmax.vv` + final `narrow_rne` flags
+  into `ledger` and returns `(y_logical, c_logical)`.
+  """
+  c_logical = eval_logical_matmul_bf16(
+    a_logical,
+    b_logical,
+    m=m,
+    n=n,
+    k=k,
+    tk_schedule=tk_schedule,
+    ledger=ledger,
+    m_mask=m_mask,
+    n_masks=n_masks,
+    frm=frm,
+  )
+  y_lanes = eval_rvv_relu_bf16(bf16_unpack(c_logical), ledger, frm=frm)
+  return bf16_pack(y_lanes), c_logical
+
+
 def make_expected(outputs: Mapping[str, bytes], ledger: OracleLedger) -> CuExpected:
   """Build a `CuExpected` entry from independent oracle output bytes and separate flag ledger."""
   return CuExpected(outputs=dict(outputs), vme_flags=ledger.vme_flags, rvv_flags=ledger.rvv_flags)
@@ -517,6 +552,7 @@ __all__ = [
   "bf16_unpack",
   "eval_concat_2d",
   "eval_logical_matmul_bf16",
+  "eval_logical_matmul_relu_bf16",
   "eval_logical_pow_bf16",
   "eval_rvv_add_bf16",
   "eval_rvv_affine_bf16",
