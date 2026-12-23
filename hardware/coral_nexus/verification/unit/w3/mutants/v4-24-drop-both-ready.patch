@@ -1,0 +1,11 @@
+--- a/vme/cu_v4_supply_arb_gate.sv
++++ b/vme/cu_v4_supply_arb_gate.sv
+@@ -38,7 +38,7 @@
+   assign hint_ctx_o = hint_valid_o & want_ctx;
+ 
+   assign next_streak_reset_o = clear_i | (~enable_i);
+-  assign contested_accept = (~next_streak_reset_o) & both_ready_i & accept_i;
++  assign contested_accept = (~next_streak_reset_o) & accept_i;
+   assign same_ctx = ~(accept_ctx_i ^ streak_ctx_i);
+ 
+   assign next_streak_load1_o = contested_accept & (~same_ctx);

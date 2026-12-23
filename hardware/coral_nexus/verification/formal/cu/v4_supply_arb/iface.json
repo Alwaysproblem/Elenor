@@ -1,0 +1,23 @@
+{
+  "module": "cu_v4_supply_arb_gate",
+  "timebase": "fullCycle",
+  "inputs": [
+    { "name": "enable_i", "width": 1 },
+    { "name": "both_ready_i", "width": 1 },
+    { "name": "c0_behind_i", "width": 1 },
+    { "name": "c1_behind_i", "width": 1 },
+    { "name": "streak_ctx_i", "width": 1 },
+    { "name": "streak_at_max_i", "width": 1 },
+    { "name": "accept_i", "width": 1 },
+    { "name": "accept_ctx_i", "width": 1 },
+    { "name": "clear_i", "width": 1 }
+  ],
+  "outputs": [
+    { "name": "hint_valid_o", "width": 1 },
+    { "name": "hint_ctx_o", "width": 1 },
+    { "name": "next_streak_reset_o", "width": 1 },
+    { "name": "next_streak_inc_o", "width": 1 },
+    { "name": "next_streak_load1_o", "width": 1 },
+    { "name": "next_streak_ctx_o", "width": 1 }
+  ]
+}

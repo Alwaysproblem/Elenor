@@ -410,6 +410,10 @@ class ContextIssueArbiterIO(p: Parameters) extends Bundle {
   val rrPtr      = Output(UInt(p.ctxBits.W))              // rotating pointer (audit)
   val serviceCount  = Output(Vec(p.contextCount, UInt(16.W))) // per-ctx accepted services
   val acceptedTotal = Output(UInt(16.W))                     // accepted issue opportunities
+  // V4-24 (p.cuMulti-only): occupancy-aware supply-steering hint ([1]=valid, [0]=ctx) and
+  // contested-beat observation; absent on all non-multi targets.
+  val supplyHint    = p.cuMulti.map(_ => Input(UInt(2.W)))
+  val bothReady     = p.cuMulti.map(_ => Output(Bool()))
 }
 
 /** Bounded round-robin issue arbitration over ContextManager eligibility (C027 / SCH-03).
@@ -447,10 +451,19 @@ class ContextIssueArbiter(p: Parameters) extends Module {
   if (p.contextCount == 1) {
     sel := 0.U
     io.grant(0) := ready(0)
+    io.bothReady.foreach { br => br := false.B }
   } else {
     val order       = Seq.tabulate(p.contextCount)(i => rotIdx(i))
     val rotatedRdy  = VecInit.tabulate(p.contextCount)(i => ready(rotIdx(i)))
-    sel := PriorityMux(rotatedRdy.toSeq, order)
+    val rrSel       = PriorityMux(rotatedRdy.toSeq, order)
+    val bothRdy     = if (p.contextCount >= 2) ready(0) && ready(1) else false.B
+    if (p.cuMulti.nonEmpty && p.contextCount >= 2) {
+      val h = io.supplyHint.get
+      sel := Mux(bothRdy && h(1), h(0).asUInt.pad(p.ctxBits), rrSel)
+    } else {
+      sel := rrSel
+    }
+    io.bothReady.foreach { br => br := bothRdy }
     for (c <- 0 until p.contextCount) {
       io.grant(c) := anyReady && (sel === c.U)
     }

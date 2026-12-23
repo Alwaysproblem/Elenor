@@ -53,11 +53,11 @@ import cu_kernel_build  # noqa: E402
 
 _REPO_BINDINGS = [
   ("cu_v4_mac_s1_n1.yaml", "cu_c2_n1.yaml", 9216, 0),
-  ("cu_v4_mac_s1_n2.yaml", "cu_c2_n2.yaml", 9216, 3),
-  ("cu_v4_mac_s1_n3.yaml", "cu_c2_n3.yaml", 9216, 3),
-  ("cu_v4_mac_s2_n3.yaml", "cu_c2_n3.yaml", 13312, 6),
-  ("cu_v4_mac_s2_n4.yaml", "cu_c2_n4.yaml", 13312, 6),
-  ("cu_v4_mac_asym_s1_n3.yaml", "cu_c2_n3.yaml", 8192, 6),
+  ("cu_v4_mac_s1_n2.yaml", "cu_c2_n2.yaml", 9216, 18),
+  ("cu_v4_mac_s1_n3.yaml", "cu_c2_n3.yaml", 9216, 18),
+  ("cu_v4_mac_s2_n3.yaml", "cu_c2_n3.yaml", 13312, 36),
+  ("cu_v4_mac_s2_n4.yaml", "cu_c2_n4.yaml", 13312, 36),
+  ("cu_v4_mac_asym_s1_n3.yaml", "cu_c2_n3.yaml", 8192, 36),
 ]
 
 _REPO_SCENARIOS = [
@@ -115,12 +115,7 @@ def test_v4_23_repo_bindings_build_disasm_and_bounds(tmp_path: Path) -> None:
       assert s_meta["text_bytes"] <= 4096
       n_inst = int(cfg["capabilities"]["physical_instance_count"])
       prog = compile_cu(
-        out,
-        slot,
-        H / "configs" / cfg_name,
-        cfg,
-        epoch=1,
-        pins=(0,) if n_inst > 1 else None,
+        out, slot, H / "configs" / cfg_name, cfg, epoch=1, pins=(0,) if n_inst > 1 else None
       )
       assert _count_cu_select_words(prog.image.text) == exp_sel, f"{bind_name} slot {slot}"
       pol_bytes = canonical(prog.image.to_dict()["binding_manifest"]["kernels"][0]["setup_policy"])
@@ -140,7 +135,7 @@ def test_v4_23_package_negative_refusals(tmp_path: Path) -> None:
   with pytest.raises((cu_kernel_build.BuildError, PackageError, ValueError, RuntimeError)):
     cu_kernel_build.build(bad_n2, cfg_n2, tmp_path / "bad_n2_two_vme")
 
-  # 2. N=1 rejects CU_SELECT (0x7da) kernel (cu_v4_mac_s1 has 3 CU_SELECT instructions).
+  # 2. N=1 rejects CU_SELECT (0x7da) kernel (cu_v4_mac_s1 has 18 CU_SELECT instructions).
   cfg_n1 = _load_cfg("cu_c2_n1.yaml")
   bad_n1 = copy.deepcopy(_load_binding("cu_v4_mac_s1_n2.yaml"))
   bad_n1["target"] = "cu_c2_n1"
@@ -204,9 +199,7 @@ def _mini_policy(task_pairs: int, chains_spec: list[tuple[int, int, int]]) -> di
 
   chains_spec: list of (logical_slot, bank, k) where each chain uses m=16, n=16, k=2*n_tk2.
   """
-  actions: list[dict[str, Any]] = [
-    {"kind": "phase", "instances": task_pairs, "event": 0},
-  ]
+  actions: list[dict[str, Any]] = [{"kind": "phase", "instances": task_pairs, "event": 0}]
   ops: list[dict[str, Any]] = []
   chains: list[dict[str, Any]] = []
   for idx, (lslot, bk, k_val) in enumerate(chains_spec):
@@ -264,13 +257,8 @@ def _build_multi_fixture(
     ]
   elif topology == "2+1":
     n, task_limit = 3, 2
-    pol_b = (
-      _mini_policy(1, [(0, 0, 2), (0, 1, 4)]) if asymmetric_dual_am else _mini_policy(1, [(0, 0, 2)])
-    )
-    owners = [
-      ("A", 0, 1, [0, 1], _mini_policy(2, [(0, 0, 2), (1, 0, 2)])),
-      ("B", 1, 2, [2], pol_b),
-    ]
+    pol_b = _mini_policy(1, [(0, 0, 2), (0, 1, 4)]) if asymmetric_dual_am else _mini_policy(1, [(0, 0, 2)])
+    owners = [("A", 0, 1, [0, 1], _mini_policy(2, [(0, 0, 2), (1, 0, 2)])), ("B", 1, 2, [2], pol_b)]
   else:  # "2+2"
     n, task_limit = 4, 2
     owners = [
@@ -803,7 +791,7 @@ def test_v4_23_missing_frontend_mode_rejected() -> None:
   fx = _build_multi_fixture("2+2")
   for er in fx["edges_rows"]:
     er["frontend"] = [ev for ev in er.get("frontend", []) if ev.get("stage") != "mode"]
-  with pytest.raises(CaptureError, match="lacks frontend.mode acceptance"):
+  with pytest.raises(CaptureError, match=r"lacks frontend\.mode acceptance"):
     _run_diag(fx)
 
 

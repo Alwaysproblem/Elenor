@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import sys
 from collections.abc import Mapping
@@ -50,7 +51,22 @@ if _LIB_DIR not in sys.path:
   sys.path.insert(0, _LIB_DIR)
 import cu_kernel_build  # noqa: E402
 
-V4_22_OUT_ROOT = REPO_ROOT / "out/coral_nexus/V4-22/attempt-001"
+_V4_16_SYNC_ROOT = (REPO_ROOT / "out/coral_nexus/V4-16/attempt-001/builds_sync").resolve()
+
+
+def _resolve_v4_22_out_root() -> Path:
+  env_diag = os.environ.get("CN_CU_V4_DIAG_OUT_ROOT")
+  if env_diag:
+    return Path(env_diag) / "v4_22"
+  env_build = os.environ.get("CN_CU_V4_BUILD_ROOT")
+  if env_build:
+    resolved = Path(env_build).resolve()
+    if resolved != _V4_16_SYNC_ROOT:
+      return resolved.parent / "regress_diag/v4_22"
+  return REPO_ROOT / "out/coral_nexus/V4-22/attempt-001"
+
+
+V4_22_OUT_ROOT = _resolve_v4_22_out_root()
 V4_22_LIVE_ROOT = V4_22_OUT_ROOT / "pytest_live"
 V4_22_DIAG_ROOT = V4_22_OUT_ROOT / "diagnostics"
 
@@ -201,8 +217,9 @@ def _run_v4_uninjected(
   expected_by_ctx: Mapping[int, CuExpected],
   epoch: int = 1,
   max_cycles: int = 240000,
+  lib_receipt: tuple[Path, str] | None = None,
 ) -> tuple[Path, V4Launch, dict[str, Any]]:
-  lib_path, receipt_sha = _v4_lib_and_receipt(n)
+  lib_path, receipt_sha = _v4_lib_and_receipt(n) if lib_receipt is None else lib_receipt
   cfg_path = H / f"configs/cu_c2_n{n}.yaml"
   cap_dir = work / "capture"
   if cap_dir.exists():
@@ -242,11 +259,7 @@ def _run_v4_uninjected(
   assert rc == 1, f"oracle-free run_v4_scenario must return EXIT_FAIL=1, got {rc}"
   launch = prepare_v4_launch(scen, scen_path, cfg_path, lib_path, mask=1)
   rep = cu_v4_regrade.regrade_v4_directory(
-    scen_path,
-    cfg_path,
-    lib_path,
-    cap_dir,
-    oracle=lambda _inp: {c: expected_by_ctx[c] for c in pins},
+    scen_path, cfg_path, lib_path, cap_dir, oracle=lambda _inp: {c: expected_by_ctx[c] for c in pins}
   )
   assert rep["verdict"] == "PASS", f"regrade_v4_directory failed: {rep}"
   return cap_dir, launch, rep
@@ -264,8 +277,9 @@ def _run_v4_pair_injected(
   epoch: int,
   inject: Mapping[str, Any] | None = None,
   max_cycles: int = 240000,
+  lib_receipt: tuple[Path, str] | None = None,
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-  lib_path, receipt_sha = _v4_lib_and_receipt(n)
+  lib_path, receipt_sha = _v4_lib_and_receipt(n) if lib_receipt is None else lib_receipt
   cfg_path = H / f"configs/cu_c2_n{n}.yaml"
   pins = [0] if mode == "ctx0" else [1] if mode == "ctx1" else [0, 1]
   in_dir = work / "inputs"

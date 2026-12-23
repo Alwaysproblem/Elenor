@@ -566,4 +566,54 @@ class W2_04_SchedParkSpec extends AnyFreeSpec with ChiselSim {
       dut.io.arbio.grant(0).expect(true.B)
     }
   }
+
+  "CuMulti supplyHint steers only when bothReady and preserves work conservation and peer rr" in {
+    val p = new Parameters
+    p.contextCount       = 2
+    p.enableVerification = false
+    p.enableFloat        = true
+    p.enableRvv          = true
+    p.enableVme          = true
+    p.cuMulti            = Some(new CuMultiLayout(p))
+    simulate(new ContextIssueArbiter(p)) { dut =>
+      dut.io.eligible(0).poke(true.B)
+      dut.io.eligible(1).poke(true.B)
+      dut.io.blocked(0).poke(false.B)
+      dut.io.blocked(1).poke(false.B)
+      dut.io.issueAccepted.poke(true.B)
+      dut.io.supplyHint.get.poke(0.U)
+      dut.reset.poke(true.B)
+      dut.clock.step()
+      dut.reset.poke(false.B)
+
+      // Both ready, hint inactive (2'b00) -> exact 1:1 RR (0, 1, 0).
+      dut.io.bothReady.get.expect(true.B)
+      dut.io.grantIdx.expect(0.U)
+      dut.clock.step()
+      dut.io.grantIdx.expect(1.U)
+      dut.clock.step()
+      dut.io.grantIdx.expect(0.U)
+
+      // Hint ctx 1 (2'b11) while bothReady -> selects 1 and sets rr := 0.
+      dut.io.supplyHint.get.poke(3.U)
+      dut.io.grantIdx.expect(1.U)
+      dut.io.grant(1).expect(true.B)
+      dut.clock.step()
+      dut.io.rrPtr.expect(0.U)
+
+      // Drop hint (2'b00) -> rr already points to peer 0, immediately serving 0.
+      dut.io.supplyHint.get.poke(0.U)
+      dut.io.grantIdx.expect(0.U)
+      dut.io.grant(0).expect(true.B)
+      dut.clock.step()
+
+      // Work conservation: hint ctx 1 (2'b11) while ctx 1 is blocked -> must grant ready ctx 0!
+      dut.io.blocked(1).poke(true.B)
+      dut.io.supplyHint.get.poke(3.U)
+      dut.io.bothReady.get.expect(false.B)
+      dut.io.grantValid.expect(true.B)
+      dut.io.grantIdx.expect(0.U)
+      dut.io.grant(0).expect(true.B)
+    }
+  }
 }

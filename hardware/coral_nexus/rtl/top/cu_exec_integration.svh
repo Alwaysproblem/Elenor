@@ -55,6 +55,13 @@
     wire e2_c = vme_e2_ctx[e2_l];
     assign cu_v4_e2_txn[e2_l] = (cu_pending[e2_c] && (|cu_phy_route[4*e2_c +: 4])) ? cu_phy_txn[e2_c] : 32'd0;
   end
+  cu_v4_supply_arb #(.INSTANCES(CU_INSTANCES), .DEADBAND(1), .MAX_STREAK(7)) u_cu_arb (
+    .clk(clk), .rst_n(rst_n),
+    .live_i(cu_live), .cancel_i(cu_fail_stop), .stream_i(cu_stream),
+    .phase_id_i(cu_phase_id), .mapping_i(cu_mapping),
+    .inst_filled_i(cu_v4_arb_filled), .arb_obs_i(cu_v4_arb_obs),
+    .supply_hint_o(cu_v4_arb_hint)
+  );
 `else
   localparam logic [11:0] CU_CSR_SELECT_N1_FORBIDDEN = 12'h7da;
   logic [CONTEXT_COUNT-1:0] cu_n1_live_lease;

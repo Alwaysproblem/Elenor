@@ -36,12 +36,10 @@ __cn_load_b_begin_0:
 .globl __cn_load_b_end_0
 __cn_load_b_end_0:
 
-  li s0,16
-.Lasym_mac0:
+  .rept 16
   CU_V4_SELECT 2
   VTFMM_ALT 0,8,16
-  addi s0,s0,-1
-  bne s0,x0,.Lasym_mac0
+  .endr
 
   /* Drain & close short chain C0 on AM0 (releases G0 & AM0 while AM1 stays live). */
   CU_V4_DRAIN_CHAIN 0,4,7168
@@ -74,12 +72,10 @@ __cn_load_b_begin_1:
 .globl __cn_load_b_end_1
 __cn_load_b_end_1:
 
-  li s0,16
-.Lasym_mac1:
+  .rept 16
   CU_V4_SELECT 3
   VTFMM_ALT 0,8,16
-  addi s0,s0,-1
-  bne s0,x0,.Lasym_mac1
+  .endr
 
   addi t3,t3,-1
   bne t3,x0,.Lasym_c1_slice

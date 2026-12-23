@@ -269,6 +269,11 @@ module coral_tile_scalar_top
   logic [79:0] cu_phy_flag_bits;
   logic [31:0] cu_select_pc;
   logic cu_phy_fault,cu_select_fire;
+`ifdef CN_CU_V4_EXEC
+  logic [3:0][7:0] cu_v4_arb_filled;
+  logic [1:0] cu_v4_arb_hint;
+  logic [2:0] cu_v4_arb_obs;
+`endif
 `else
   localparam int CU_INSTANCES=1;
 `ifdef CN_CU_R5_EXEC
@@ -1082,6 +1087,15 @@ module coral_tile_scalar_top
     .io_ctx_cuFlagValid(cu_phy_flag_valid),.io_ctx_cuFlagTag(cu_phy_flag_tag),.io_ctx_cuFlagBits(cu_phy_flag_bits),
     .io_ctx_cuSelectPc(cu_select_pc),
     .io_ctx_cuIntervene(cu_intervene),.io_ctx_cuInstances(cu_instance_count),.io_ctx_cuFault(cu_phy_fault),
+`ifdef CN_CU_V4_EXEC
+    .io_ctx_cuV4SupplyFilled(cu_v4_arb_filled),
+    .io_ctx_cuV4SupplyHint(cu_v4_arb_hint),
+    .io_ctx_cuV4ArbObs(cu_v4_arb_obs),
+`else
+    .io_ctx_cuV4SupplyFilled(),
+    .io_ctx_cuV4SupplyHint(2'd0),
+    .io_ctx_cuV4ArbObs(),
+`endif
 `else
 `ifdef CN_CU_V4_EXEC
     .io_ctx_cuV4N1Exec(cu_exec_session_i),.io_ctx_cuV4N1Valid(cu_v4_n1_valid),

@@ -1,0 +1,12 @@
+diff --git a/hdl/chisel/src/coralnpu/scalar/SCore.scala b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+--- a/hdl/chisel/src/coralnpu/scalar/SCore.scala
++++ b/hdl/chisel/src/coralnpu/scalar/SCore.scala
+@@ -582,6 +582,8 @@ object SCore {
+     io.ctx.cuScalarIsolate.get := cuIsolate.get.asUInt
+     io.ctx.cuSelectPc.get := dispatch.io.inst(0).bits.addr
+     scheduler.io.cuPending.get := pending
++    scheduler.io.cuSupplyHint.get := io.ctx.cuV4SupplyHint.get
++    io.ctx.cuV4ArbObs.get := Cat(scheduler.io.cuArbBothReady.get, scheduler.io.issueAccepted, scheduler.io.selIdx)
+     dispatch.io.cuPending.get := pending(activeCtx)
+     io.ctx.cuIntervene.get := Mux(dispatch.io.cuIntervene.get, scheduler.io.selOH.asUInt, 0.U)
+ 

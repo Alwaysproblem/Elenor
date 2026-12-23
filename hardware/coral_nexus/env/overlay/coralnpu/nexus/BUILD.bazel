@@ -488,6 +488,8 @@ verilog_library(
         "memory/cu_v4_source_lock_gate.sv",
         "vme/cu_v4_operand_group_gate.sv",
         "vme/cu_v4_n1_select_gate.sv",
+        "vme/cu_v4_supply_arb_gate.sv",
+        "vme/cu_v4_supply_arb.sv",
         "top/cu_v4_entry_gate.sv",
         "top/cu_v4_end_gate.sv",
         "top/cu_v4_last_use_gate.sv",

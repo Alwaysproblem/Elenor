@@ -125,25 +125,21 @@ __cn_load_b_end_3:
   CN_WAIT 8
   CN_SIGNAL_PHASE 0
 
-  /* Simultaneous 2-slot 3-way pipeline loop (16 iters, zero false VRF scoreboard dependencies):
-   *   L(C1)/L(C4): v8,v12,v16,v20  |  M(C1)/M(C4): VTFMM_ALT 0,8,16
-   *   D(C0)/D(C3): VTMV_V_T 24,RX_T0 -> v24..v27 -> v28 -> Y0@12288 / Y3@13312
-   *   Early L(C2)/L(C5): v0,v2 (A) and v4,v6 (B) */
+  /* Stage 1 (VME_Cluster_Scheduler_v0.1.md §4): preload C1 (slot 0 G1) and C4 (slot 1 G1)
+   * before .Lpipe_loop so both G1 groups are 100% READY with zero L(C1)/L(C4) contention. */
   CU_P3_ADD_A0 s0,1024
   CU_P3_ADD_A0 s1,7168
-  mv s2,a0
-  CU_P3_ADD_A0 s3,6144
   CU_P3_ADD_A0 s4,3072
   CU_P3_ADD_A0 s5,9216
+  mv s2,a0
+  CU_P3_ADD_A0 s3,6144
   CU_P3_ADD_A0 s6,2048
   CU_P3_ADD_A0 s7,8192
   CU_P3_ADD_A0 s8,12288
   CU_P3_ADD_A0 s9,13312
-  li t0,0
-  li t3,16
-.Lpipe_loop:
-  /* --- Slot 0 triple burst --- */
   CN_VSET_E16_M2 16
+  li t3,16
+.Lc1_preload:
 __cn_load_a_begin_1:
   vle16.v v8,(s0)
   addi s0,s0,32
@@ -156,33 +152,11 @@ __cn_load_b_begin_1:
   vle16.v v20,(s1)
 __cn_load_b_end_1:
   addi s1,s1,32
+  addi t3,t3,-1
+  bne t3,x0,.Lc1_preload
 
-  CU_P3_ACC_MODE
-  CU_P3_SELECT 2
-  VTMV_V_T 24,RX_T0
-  CN_VSET_E16_M2 16
-  CU_P3_TK2_MODE 16
-__cn_load_a_begin_2:
-  vle16.v v0,(s2)
-  addi s2,s2,32
-  vle16.v v4,(s2)
-__cn_load_a_end_2:
-  addi s2,s2,32
-  CU_P3_SELECT 4
-  VTFMM_ALT 0,8,16
-__cn_load_b_begin_2:
-  vle16.v v18,(s3)
-  addi s3,s3,32
-  vle16.v v22,(s3)
-__cn_load_b_end_2:
-  addi s3,s3,32
-
-  CN_VSET_E16_M2 16
-  vfncvtbf16.f.f.w v28,v24
-  vse16.v v28,(s8)
-  addi s8,s8,32
-
-  /* --- Slot 1 triple burst --- */
+  li t3,16
+.Lc4_preload:
 __cn_load_a_begin_4:
   vle16.v v8,(s4)
   addi s4,s4,32
@@ -195,7 +169,42 @@ __cn_load_b_begin_4:
   vle16.v v20,(s5)
 __cn_load_b_end_4:
   addi s5,s5,32
+  addi t3,t3,-1
+  bne t3,x0,.Lc4_preload
 
+  /* Stage 2 simultaneous 2-slot 3-way pipeline loop (16 iters, zero configCapable ops between
+   * L(C2)/L(C5) and M(C1)/M(C4); CN_VSET_E16_M2 16 retained before vfncvtbf16 to clear mode):
+   *   D(C0)/D(C3): VTMV_V_T 24,RX_T0 -> v24..v27 -> v28 -> Y0@12288 / Y3@13312
+   *   L(C2)/L(C5): v0,v4 (A) and v18,v22 (B)  |  M(C1)/M(C4) from ready G1: VTFMM_ALT 0,8,16 */
+  li t0,0
+  li t3,16
+.Lpipe_loop:
+  /* --- Slot 0 triple burst --- */
+  CU_P3_ACC_MODE
+  CU_P3_SELECT 2
+  VTMV_V_T 24,RX_T0
+  CN_VSET_E16_M2 16
+  CU_P3_TK2_MODE 16
+__cn_load_a_begin_2:
+  vle16.v v0,(s2)
+  addi s2,s2,32
+  vle16.v v4,(s2)
+__cn_load_a_end_2:
+  addi s2,s2,32
+__cn_load_b_begin_2:
+  vle16.v v18,(s3)
+  addi s3,s3,32
+  vle16.v v22,(s3)
+__cn_load_b_end_2:
+  addi s3,s3,32
+  CU_P3_SELECT 4
+  VTFMM_ALT 0,8,16
+  CN_VSET_E16_M2 16
+  vfncvtbf16.f.f.w v28,v24
+  vse16.v v28,(s8)
+  addi s8,s8,32
+
+  /* --- Slot 1 triple burst --- */
   CU_P3_ACC_MODE
   CU_P3_SELECT 11
   VTMV_V_T 24,RX_T0
@@ -207,15 +216,14 @@ __cn_load_a_begin_5:
   vle16.v v4,(s6)
 __cn_load_a_end_5:
   addi s6,s6,32
-  CU_P3_SELECT 13
-  VTFMM_ALT 0,8,16
 __cn_load_b_begin_5:
   vle16.v v18,(s7)
   addi s7,s7,32
   vle16.v v22,(s7)
 __cn_load_b_end_5:
   addi s7,s7,32
-
+  CU_P3_SELECT 13
+  VTFMM_ALT 0,8,16
   CN_VSET_E16_M2 16
   vfncvtbf16.f.f.w v28,v24
   vse16.v v28,(s9)

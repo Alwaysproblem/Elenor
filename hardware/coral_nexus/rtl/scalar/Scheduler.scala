@@ -117,6 +117,8 @@ class Scheduler(p: Parameters) extends Module {
     // Gated on p.enableVme so scalar-only builds keep identical IO.
     val vmeE1Allow = Option.when(p.enableVme)(Input(Vec(p.contextCount, Bool())))
     val cuPending = p.cuMulti.map(_ => Input(UInt(p.contextCount.W)))
+    val cuSupplyHint = p.cuMulti.map(_ => Input(UInt(2.W)))
+    val cuArbBothReady = p.cuMulti.map(_ => Output(Bool()))
     val vmeE1ReqValid = Option.when(p.enableVme)(Output(Vec(p.contextCount, Bool())))
     val vmeE1HeadOpSeq =
       Option.when(p.enableVme)(Output(Vec(p.contextCount, UInt(p.ownerOpSeqBits.W))))
@@ -275,6 +277,8 @@ class Scheduler(p: Parameters) extends Module {
   arb.io.eligible := VecInit(eligible)
   arb.io.blocked := VecInit((0 until p.contextCount).map(c => eligible(c) && headBlocked(c)))
   arb.io.issueAccepted := io.issueAccepted
+  io.cuSupplyHint.foreach { h => arb.io.supplyHint.get := h }
+  io.cuArbBothReady.foreach { br => br := arb.io.bothReady.get }
 
   io.selValid := arb.io.grantValid
   io.selIdx := arb.io.grantIdx

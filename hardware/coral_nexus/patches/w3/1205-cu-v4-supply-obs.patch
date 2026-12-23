@@ -1,0 +1,130 @@
+diff --git a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+--- a/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
++++ b/hdl/chisel/src/coralnpu/rvv/RvvCore.scala
+@@ -398,7 +398,8 @@ object GenerateCoreShimSource {
+         |    output [${m.flags * p.nativeRobTagBits - 1}:0] cuFlagTag,
+         |    output [${m.flags * 5 - 1}:0] cuFlagBits,
+         |    output cuFault,
+-        |    output [${log2Ceil(m.slots + 1) - 1}:0] cuInstances,""".stripMargin
++        |    output [${log2Ceil(m.slots + 1) - 1}:0] cuInstances,
++        |    output [31:0] cuV4SupplyFilled,""".stripMargin
+     }
+     if (p.cuLaneObs) {
+       moduleInterface += s"""
+@@ -883,6 +884,15 @@ object GenerateCoreShimSource {
+           |`endif
+           |""".stripMargin
+     }
++    if (p.cuMulti.nonEmpty) {
++      coreInstantiation +=
++        """`ifdef CN_CU_MULTI
++          |`ifdef CN_CU_V4_EXEC
++          |      ,.cu_v4_supply_filled_o(cuV4SupplyFilled)
++          |`endif
++          |`endif
++          |""".stripMargin
++    }
+     if (p.cuLaneObs && p.cuMulti.isEmpty) {
+       coreInstantiation +=
+         """`ifndef CN_CU_MULTI
+@@ -912,6 +922,13 @@ object GenerateCoreShimSource {
+           |`endif
+           |""".stripMargin
+     }
++    if (p.cuMulti.nonEmpty) {
++      coreInstantiation +=
++        """`ifndef CN_CU_V4_EXEC
++          |  assign cuV4SupplyFilled = 32'd0;
++          |`endif
++          |""".stripMargin
++    }
+     if (p.cuLaneObs && p.cuMulti.isEmpty) {
+       coreInstantiation +=
+         """`ifndef CN_CU_V4_EXEC
+diff --git a/hdl/verilog/rvv/design/RvvCore.sv b/hdl/verilog/rvv/design/RvvCore.sv
+--- a/hdl/verilog/rvv/design/RvvCore.sv
++++ b/hdl/verilog/rvv/design/RvvCore.sv
+@@ -86,7 +86,9 @@ module RvvCore #(parameter N = 4,
+ `ifdef CN_CU_V4_EXEC
+   input  logic [19:0]   cu_v4_first_group_i,
+   output logic [19:0]   cu_v4_store_chain_busy_o,
+-`ifndef CN_CU_MULTI
++`ifdef CN_CU_MULTI
++  output logic [31:0]   cu_v4_supply_filled_o,
++`else
+   input  logic          cu_v4_n1_exec_i,
+   input  logic [3:0]    cu_v4_n1_valid_i,
+   input  logic [3:0]    cu_v4_n1_bank_i,
+@@ -624,7 +626,9 @@ module RvvCore #(parameter N = 4,
+ `ifdef CN_CU_V4_EXEC
+       .cu_v4_first_group_i(cu_v4_first_group_i),
+       .cu_v4_store_chain_busy_o(cu_v4_store_chain_busy_o),
+-`ifndef CN_CU_MULTI
++`ifdef CN_CU_MULTI
++      .cu_v4_supply_filled_o(cu_v4_supply_filled_o),
++`else
+       .cu_e2_valid_i(e2_accept_valid_o & e2_accept_is_tile_o),
+       .cu_e2_tag_i(e2_accept_rob_tag_o),
+       .cu_e2_class_i(cu_e2_class),
+diff --git a/hdl/verilog/rvv/design/rvv_backend.sv b/hdl/verilog/rvv/design/rvv_backend.sv
+--- a/hdl/verilog/rvv/design/rvv_backend.sv
++++ b/hdl/verilog/rvv/design/rvv_backend.sv
+@@ -66,7 +66,9 @@ module rvv_backend #(
+ `ifdef CN_CU_V4_EXEC
+     cu_v4_first_group_i,
+     cu_v4_store_chain_busy_o,
+-`ifndef CN_CU_MULTI
++`ifdef CN_CU_MULTI
++    cu_v4_supply_filled_o,
++`else
+     cu_e2_valid_i,
+     cu_e2_tag_i,
+     cu_e2_class_i,
+@@ -222,7 +224,9 @@ module rvv_backend #(
+ `ifdef CN_CU_V4_EXEC
+     input   logic [19:0]                                cu_v4_first_group_i;
+     output  logic [19:0]                                cu_v4_store_chain_busy_o;
+-`ifndef CN_CU_MULTI
++`ifdef CN_CU_MULTI
++    output  logic [31:0]                                cu_v4_supply_filled_o;
++`else
+     input   logic [`ISSUE_LANE-1:0]                     cu_e2_valid_i;
+     input   logic [`ISSUE_LANE-1:0][`ROB_TAG_WIDTH-1:0] cu_e2_tag_i;
+     input   logic [`ISSUE_LANE-1:0][3:0]                cu_e2_class_i;
+@@ -1447,6 +1451,7 @@ module rvv_backend #(
+ 
+ `ifdef CN_CU_V4_EXEC
+     logic [CU_N-1:0][19:0] cu_v4_inst_chain_busy;
++    logic [CU_N-1:0][7:0]  cu_v4_inst_filled;
+ `endif
+     for (genvar i = 0; i < CU_N; i++) begin : g_cu_zvt
+       logic [`NUM_DP_UOP-1:0] rs_push, rs_ready;
+@@ -1562,6 +1567,7 @@ module rvv_backend #(
+         .fill_ready_o(cu_fill_ready[i]), .busy_o(cu_r5_busy[i]),
+         .fault_o(cu_r5_fault[i]), .mac_ready_o(operand_ready),
+         .preload_o(operand_preload), .chain_busy_o(cu_v4_inst_chain_busy[i]),
++        .supply_filled_o(cu_v4_inst_filled[i]),
+         .a_o(operand_a), .b_o(operand_b)
+       );
+ `else
+@@ -1800,8 +1806,11 @@ module rvv_backend #(
+ `ifdef CN_CU_V4_EXEC
+     always_comb begin
+       cu_v4_store_chain_busy_o = 20'd0;
+-      for (int idx = 0; idx < CU_N; idx++)
++      cu_v4_supply_filled_o = 32'd0;
++      for (int idx = 0; idx < CU_N; idx++) begin
+         cu_v4_store_chain_busy_o |= cu_v4_inst_chain_busy[idx];
++        cu_v4_supply_filled_o[idx*8 +: 8] = cu_v4_inst_filled[idx];
++      end
+     end
+ `endif
+ 
+@@ -2391,6 +2400,7 @@ module rvv_backend #(
+       .fill_ready_o(n1_fill_ready), .busy_o(n1_operand_busy),
+       .fault_o(n1_operand_fault), .mac_ready_o(n1_operand_ready),
+       .preload_o(n1_operand_preload), .chain_busy_o(cu_v4_store_chain_busy_o),
++      .supply_filled_o(),
+       .a_o(n1_operand_a), .b_o(n1_operand_b)
+     );
+ 

@@ -1,0 +1,11 @@
+--- a/vme/cu_v4_supply_arb_gate.sv
++++ b/vme/cu_v4_supply_arb_gate.sv
+@@ -34,7 +34,7 @@
+   assign want_eq_streak = ~(want_ctx ^ streak_ctx_i);
+   assign capped = streak_at_max_i & want_eq_streak;
+ 
+-  assign hint_valid_o = want_valid & (~capped);
++  assign hint_valid_o = want_valid;
+   assign hint_ctx_o = hint_valid_o & want_ctx;
+ 
+   assign next_streak_reset_o = clear_i | (~enable_i);

@@ -858,6 +858,7 @@ module cu_v4_operand_store import cu_r5_slice_pkg::*; #(
   input  logic [63:0] commit_tag_i,
   output logic fill_ready_o, busy_o, fault_o, mac_ready_o, preload_o,
   output logic [19:0] chain_busy_o,
+  output logic [7:0] supply_filled_o,
   output logic [511:0] a_o, b_o
 );
   localparam logic [3:0] MY_ROUTE = 4'(4'd1 << INSTANCE);
@@ -1542,5 +1543,27 @@ module cu_v4_operand_store import cu_r5_slice_pkg::*; #(
       end
     end
   end
+
+  // V4-24: Registered per-instance filled row count across live non-killed groups (0..128).
+  // Pipelined by 1 cycle to sever any combinational path from supply_i.{cancel,stream,phase}
+  // to the UCE supply arbiter (VME_Cluster_Scheduler_v0.1.md §3).
+  logic [7:0] supply_filled_d, supply_filled_q;
+  always_comb begin
+    supply_filled_d = 8'd0;
+    for (int g = 0; g < 2; g++) begin
+      if (live_q[g] && !kill[g]) begin
+        for (int s = 0; s < 2; s++) begin
+          for (int r = 0; r < 32; r++) begin
+            supply_filled_d = supply_filled_d + {7'd0, rows_q[g][s][r]};
+          end
+        end
+      end
+    end
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) supply_filled_q <= 8'd0;
+    else        supply_filled_q <= supply_filled_d;
+  end
+  assign supply_filled_o = supply_filled_q;
 endmodule
 `endif

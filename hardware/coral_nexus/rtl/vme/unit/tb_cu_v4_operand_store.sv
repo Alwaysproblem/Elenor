@@ -31,7 +31,7 @@ module tb_cu_v4_operand_store;
     .rs_mac_i, .rs_tag_i, .rs_tk_i, .rs_txn_i,
     .consume_i, .commit_valid_i, .commit_tag_i,
     .fill_ready_o, .busy_o, .fault_o, .mac_ready_o, .preload_o,
-    .chain_busy_o(),
+    .chain_busy_o(), .supply_filled_o(),
     .a_o, .b_o
   );
 

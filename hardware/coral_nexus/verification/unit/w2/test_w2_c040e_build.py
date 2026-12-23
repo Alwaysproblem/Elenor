@@ -313,6 +313,8 @@ def test_nexus_variant_flags() -> None:
     "memory/cu_v4_source_lock_gate.sv",
     "vme/cu_v4_operand_group_gate.sv",
     "vme/cu_v4_n1_select_gate.sv",
+    "vme/cu_v4_supply_arb_gate.sv",
+    "vme/cu_v4_supply_arb.sv",
     "top/cu_v4_entry_gate.sv",
     "top/cu_v4_end_gate.sv",
     "top/cu_v4_last_use_gate.sv",
@@ -322,6 +324,8 @@ def test_nexus_variant_flags() -> None:
   assert "memory/cu_v4_source_lock_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "vme/cu_v4_operand_group_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "vme/cu_v4_n1_select_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
+  assert "vme/cu_v4_supply_arb_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
+  assert "vme/cu_v4_supply_arb.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_entry_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_end_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])
   assert "top/cu_v4_last_use_gate.sv" not in _flags(text, modules["nexus_cu_exec_rtl"]["srcs"])

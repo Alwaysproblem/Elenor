@@ -52,22 +52,40 @@ if _LIB_DIR not in sys.path:
   sys.path.insert(0, _LIB_DIR)
 import cu_kernel_build  # noqa: E402
 
-BUILD_ROOT = Path(
-  os.environ.get("CN_CU_V4_BUILD_ROOT", str(REPO_ROOT / "out/coral_nexus/V4-16/attempt-001/builds_sync"))
-)
-V4_23_ROOT = REPO_ROOT / "out/coral_nexus/V4-23/attempt-001"
+_V4_16_SYNC_ROOT = (REPO_ROOT / "out/coral_nexus/V4-16/attempt-001/builds_sync").resolve()
+
+
+def _resolve_v4_23_out_root() -> Path:
+  env_diag = os.environ.get("CN_CU_V4_DIAG_OUT_ROOT")
+  if env_diag:
+    return Path(env_diag) / "v4_23"
+  env_build = os.environ.get("CN_CU_V4_BUILD_ROOT")
+  if env_build:
+    resolved = Path(env_build).resolve()
+    if resolved != _V4_16_SYNC_ROOT:
+      return resolved.parent / "regress_diag/v4_23"
+  return REPO_ROOT / "out/coral_nexus/V4-23/attempt-001"
+
+
+BUILD_ROOT_ENV = os.environ.get("CN_CU_V4_BUILD_ROOT")
+BUILD_ROOT: Path | None = Path(BUILD_ROOT_ENV) if BUILD_ROOT_ENV else None
+V4_23_ROOT = _resolve_v4_23_out_root()
 V4_23_LIVE_ROOT = V4_23_ROOT / "pytest_live"
 V4_23_DIAG_ROOT = V4_23_ROOT / "diagnostics"
 
 
 def _have_all_v4_builds() -> bool:
-  return all((BUILD_ROOT / f"v4_n{n}" / "libcn_cosim.so").is_file() for n in (1, 2, 3, 4))
+  return BUILD_ROOT is not None and all(
+    (BUILD_ROOT / f"v4_n{n}" / "libcn_cosim.so").is_file() for n in (1, 2, 3, 4)
+  )
 
 
-requires_v4_builds = pytest.mark.skipif(
-  not _have_all_v4_builds(),
-  reason=f"Requires synchronized V4-16 v4_n1..4 builds under {BUILD_ROOT}",
+_SKIP_REASON = (
+  "CN_CU_V4_BUILD_ROOT not set (run inside coral-nexus-builder:c002 with CN_CU_V4_BUILD_ROOT=...)"
+  if BUILD_ROOT is None
+  else f"Requires synchronized v4_n1..4 builds under {BUILD_ROOT}"
 )
+requires_v4_builds = pytest.mark.skipif(not _have_all_v4_builds(), reason=_SKIP_REASON)
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -75,6 +93,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _lib_and_receipt(n: int) -> tuple[Path, str]:
+  assert BUILD_ROOT is not None
   d = BUILD_ROOT / f"v4_n{n}"
   lib = d / "libcn_cosim.so"
   meta = json.loads((d / "build_meta.json").read_text(encoding="utf-8"))
@@ -141,11 +160,7 @@ def _make_k_major_matrix(k: int, n_cols: int, *, seed: int, scale: float = 0.25)
 
 
 def _make_mac_inputs_and_oracle(
-  *,
-  k_chains: list[int],
-  ctx_seed: int,
-  inject_of: bool = False,
-  inject_nx: bool = False,
+  *, k_chains: list[int], ctx_seed: int, inject_of: bool = False, inject_nx: bool = False
 ) -> tuple[dict[str, bytes], CuExpected]:
   """Build shared-A (max K) + concatenated B blocks + pure-integer oracle expected Y & flags."""
   k_max = max(k_chains)
@@ -243,11 +258,12 @@ def _run_v4_live(
   epoch: int,
   max_cycles: int = 350000,
   inject: dict[str, Any] | None = None,
+  lib_receipt: tuple[Path, str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
   if work.exists():
     shutil.rmtree(work)
   work.mkdir(parents=True)
-  lib, receipt_sha = _lib_and_receipt(n)
+  lib, receipt_sha = _lib_and_receipt(n) if lib_receipt is None else lib_receipt
   cfg_path = H / f"configs/cu_c2_n{n}.yaml"
   in_spec = _write_input_files(work / "inputs", inputs_by_ctx)
   rel_field: str | dict[str, str] = (
@@ -283,11 +299,7 @@ def _run_v4_live(
     rc = native_cu.run_v4_scenario(scen_doc, scen_path, cfg_path, lib, 1, out_dir)
     assert rc == 1, f"oracle-free run_v4_scenario must return EXIT_FAIL=1, got {rc}"
     rep = cu_v4_regrade.regrade_v4_directory(
-      scen_path,
-      cfg_path,
-      lib,
-      out_dir,
-      oracle=lambda _inp: {c: expected_by_ctx[c] for c in pins},
+      scen_path, cfg_path, lib, out_dir, oracle=lambda _inp: {c: expected_by_ctx[c] for c in pins}
     )
     assert rep["verdict"] == "PASS", f"regrade_v4_directory failed: {rep}"
     return out_dir, rep
@@ -536,11 +548,7 @@ def test_live_v4_23_at01_single_ctx_n1_to_n4_and_n2_refusal() -> None:
       v4_uploads[idx].reserved1 = 0
     attach_rc = int(
       session._attach_fn(
-        abi_n2._sim,
-        cu_exec.EXEC_V4_ABI_VERSION,
-        v4_uploads,
-        ctypes.sizeof(cu_exec._V4Upload),
-        2,
+        abi_n2._sim, cu_exec.EXEC_V4_ABI_VERSION, v4_uploads, ctypes.sizeof(cu_exec._V4Upload), 2
       )
     )
     del env_keep, v4_table_keep

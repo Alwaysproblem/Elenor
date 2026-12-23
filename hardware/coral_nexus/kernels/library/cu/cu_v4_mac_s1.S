@@ -39,12 +39,11 @@ __cn_load_b_begin_0:
 .globl __cn_load_b_end_0
 __cn_load_b_end_0:
 
-  li s0,16
-.Ls1_mac:
+  /* Straight-line unrolled 16-pair MAC burst (zero taken-branch IBus refills). */
+  .rept 16
   CU_V4_SELECT 1
   VTFMM_ALT 0,8,16
-  addi s0,s0,-1
-  bne s0,x0,.Ls1_mac
+  .endr
 
   addi t3,t3,-1
   bne t3,x0,.Ls1_slice

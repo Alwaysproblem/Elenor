@@ -292,6 +292,7 @@ class PerCtxFetchMux(p: Parameters, val maxOutstanding: Int) extends Module {
   arb.io.eligible      := Mux(stageValid, stagedOneHot, wantOffer)
   arb.io.blocked       := VecInit.fill(nCtx)(false.B)
   arb.io.issueAccepted := stageFire
+  arb.io.supplyHint.foreach(_ := 0.U)
 
   private val fillNow = !stageValid && arb.io.grantValid
   when(fillNow) {

@@ -61,15 +61,14 @@ __cn_load_b_begin_1:
 .globl __cn_load_b_end_1
 __cn_load_b_end_1:
 
-  /* Back-to-back alternating dual-VME MAC burst (16 pairs x 2 VMEs, zero LSU instructions). */
-  li s0,16
-.Ls2_burst:
+  /* Straight-line unrolled alternating dual-VME MAC burst (16 pairs x 2 VMEs, zero
+   * taken-branch IBus refills and zero LSU instructions inside the burst). */
+  .rept 16
   CU_V4_SELECT 2
   VTFMM_ALT 0,8,16
   CU_V4_SELECT 3
   VTFMM_ALT 0,8,16
-  addi s0,s0,-1
-  bne s0,x0,.Ls2_burst
+  .endr
 
   addi t3,t3,-1
   bne t3,x0,.Ls2_slice
