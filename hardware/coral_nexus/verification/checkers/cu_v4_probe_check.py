@@ -725,8 +725,11 @@ def check_at06_rvv_matrix_overlap(
     _invalid("AT-06 requires both probe/rvv_falu_uop.jsonl and probe/stall_and_am.jsonl")
 
   # 1. Stream rvv_falu_uop.jsonl into per-(ctx, gen16) active [issue, return] intervals.
-  open_slots: dict[tuple[int, int, int], int] = {}
+  # Only uops with non-zero active_byte_mask count as real active RVV execution (rejects vl==0 /
+  # zero-mask uops and queue-only traces with no active FALU return).
+  open_slots: dict[tuple[int, int, int], tuple[int, int]] = {}
   intervals_by_owner: dict[tuple[int, int], list[tuple[int, int]]] = {}
+  zero_active_mask_uops = 0
   uop_complete = False
   with uop_path.open("rb") as fp:
     hdr, _ = _line(fp, _CONTROL_LIMIT)
@@ -744,11 +747,16 @@ def check_at06_rvv_matrix_overlap(
       gen16 = int(row["ctx_generation"]) & 0xFFFF
       rob = int(row["rob_entry"])
       edge = int(row["edge"])
+      abm = int(row.get("active_byte_mask", 0))
       key = (ctx, gen16, rob)
       if ev == "issue":
-        open_slots[key] = edge
+        open_slots[key] = (edge, abm)
       elif ev == "return":
-        start = open_slots.pop(key, edge)
+        start, issue_abm = open_slots.pop(key, (edge, abm))
+        eff_abm = abm if "active_byte_mask" in row else issue_abm
+        if eff_abm <= 0:
+          zero_active_mask_uops += 1
+          continue
         intervals_by_owner.setdefault((ctx, gen16), []).append((start, edge))
   if not uop_complete:
     _invalid("rvv_falu_uop.jsonl missing complete trailer")
@@ -828,5 +836,6 @@ def check_at06_rvv_matrix_overlap(
     "cross_owner_overlap_count": len(cross_owner_overlaps),
     "effective_mac_count": effective_mac_edges,
     "diag_zero_or_cancel_count": diag_zero_or_cancel,
+    "zero_active_mask_uops": zero_active_mask_uops,
     "sample_overlap": same_owner_overlaps[0] if same_owner_overlaps else None,
   }

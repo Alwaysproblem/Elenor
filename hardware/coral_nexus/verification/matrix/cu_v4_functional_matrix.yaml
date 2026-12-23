@@ -1,0 +1,164 @@
+# V4-25 canonical functional, architecture, same-version AT, and segregated legacy matrix.
+# Pins immutable V4-01 cu_v4_traceability.yaml without mutating it; byte-pinned in .prettierignore (R7).
+# Exact row parity: 54 v4 non-profile rows + 4 segregated legacy rows = 58 non-profile rows
+# (+ 9 facts_only_profile_experiments rows explicitly deferred to V4-26 = 67 total in V4-01).
+schema: cn_cu_v4_functional_matrix/v1
+card: V4-25
+scope: v4_25_examples_and_at_functional
+review_state_cap: MACHINE_VERIFIED_AWAITING_DOWNSTREAM_CARDS
+
+traceability_pin:
+  path: hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml
+  sha256: a79864d3b841bf6ace667557f061888e98543939c9fedeb5b92785478ecd987c
+
+governance:
+  forbid_targets: [cu_c2_n3_rvv, n4_unit_only]
+  forbid_aggregate_pass_padding: true
+  forbid_legacy_filling_v4_row: true
+  d_variant_scope: suspended_original_rvv_only
+  verdict_precedence:
+    - { verdict: input_error, exit_code: 3, priority: 1 }
+    - { verdict: FAIL, exit_code: 1, priority: 2 }
+    - { verdict: INCOMPLETE, exit_code: 2, priority: 3 }
+    - { verdict: PASS, exit_code: 0, priority: 4 }
+  route_a_controls:
+    active_in_v4_25: [R1, R2, R3, R4, R5, R6, R7]
+    deferred_to_v4_26: [R8, R9]
+  deferred_scope:
+    v4_26_profile_rows:
+      - prof_dense_steady
+      - prof_short_tail
+      - prof_fused_3block
+      - prof_rvv_steady_original
+      - prof_dual_contention
+      - prof_ablation_n3_4cell
+      - prof_control_mfe_prefetch
+      - prof_control_w1_last_use
+      - prof_peak_per_instance_n1_to_n4
+    v4_27_deliverables: [derived_disasm, derived_trace_txt, derived_perfetto_json, derived_bookmarks_json, derived_sql_audit, offline_readonly_archive_replay]
+    v4_28_signoff: explicit_user_trace_review_required
+
+expected_counts:
+  v4_non_profile_rows: 54
+  legacy_regression_rows: 4
+  total_non_profile_rows: 58
+  deferred_profile_rows: 9
+  traceability_total_rows: 67
+  five_examples_15_pairs: 15
+  five_examples_slot_swap_controls: 5
+  per_instance_lmd_witnesses: 10
+
+required_bookmark_families:
+  - FOUR_MAC
+  - LMD/0
+  - LMD/1
+  - LMD/2
+  - LMD/3
+  - EX5/TK
+  - END_SCOPE
+  - LAST_USE
+  - CANCEL_REUSE
+  - Y_VISIBLE
+
+# ---------------------------------------------------------------------------
+# 1. Exact 15 formal example pairs (strictly separated from 5 slot-swap rows)
+# ---------------------------------------------------------------------------
+five_examples_15_pairs:
+  - { id: ex1_pow_ctx0, group: five_examples_15_pairs, example: cu_n4_pow, mode: ctx0, at_refs: [AT-03, AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_pow/ctx0, checker_id: verify_ex1_pow, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex1_pow_ctx1, group: five_examples_15_pairs, example: cu_n4_pow, mode: ctx1, at_refs: [AT-03, AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_pow/ctx1, checker_id: verify_ex1_pow, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex1_pow_dual, group: five_examples_15_pairs, example: cu_n4_pow, mode: dual, at_refs: [AT-06], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A, ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_pow/dual, checker_id: verify_ex1_pow, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex2_matmul_ctx0, group: five_examples_15_pairs, example: cu_n4_matmul, mode: ctx0, at_refs: [AT-01, AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul/ctx0, checker_id: verify_ex2_matmul, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex2_matmul_ctx1, group: five_examples_15_pairs, example: cu_n4_matmul, mode: ctx1, at_refs: [AT-01, AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul/ctx1, checker_id: verify_ex2_matmul, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex2_matmul_dual, group: five_examples_15_pairs, example: cu_n4_matmul, mode: dual, at_refs: [AT-02], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A, ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul/dual, checker_id: verify_ex2_matmul, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex3_matmul_kloop_ctx0, group: five_examples_15_pairs, example: cu_n4_matmul_kloop, mode: ctx0, at_refs: [AT-01], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_kloop/ctx0, checker_id: verify_ex3_kloop, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex3_matmul_kloop_ctx1, group: five_examples_15_pairs, example: cu_n4_matmul_kloop, mode: ctx1, at_refs: [AT-01], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_kloop/ctx1, checker_id: verify_ex3_kloop, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex3_matmul_kloop_dual, group: five_examples_15_pairs, example: cu_n4_matmul_kloop, mode: dual, at_refs: [AT-02, AT-05a], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A, ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_kloop/dual, checker_id: verify_ex3_kloop, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex4_matmul_relu_ctx0, group: five_examples_15_pairs, example: cu_n4_matmul_relu, mode: ctx0, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_relu/ctx0, checker_id: verify_ex4_relu, bookmark_tags: [LAST_USE], segregated_legacy: false }
+  - { id: ex4_matmul_relu_ctx1, group: five_examples_15_pairs, example: cu_n4_matmul_relu, mode: ctx1, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_relu/ctx1, checker_id: verify_ex4_relu, bookmark_tags: [LAST_USE], segregated_legacy: false }
+  - { id: ex4_matmul_relu_dual, group: five_examples_15_pairs, example: cu_n4_matmul_relu, mode: dual, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A, ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_relu/dual, checker_id: verify_ex4_relu, bookmark_tags: [LAST_USE], segregated_legacy: false }
+  - { id: ex5_matmul_add_matmul_ctx0, group: five_examples_15_pairs, example: cu_n4_matmul_add_matmul, mode: ctx0, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_add_matmul/ctx0, checker_id: verify_ex5_mam, bookmark_tags: [EX5/TK], segregated_legacy: false }
+  - { id: ex5_matmul_add_matmul_ctx1, group: five_examples_15_pairs, example: cu_n4_matmul_add_matmul, mode: ctx1, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_add_matmul/ctx1, checker_id: verify_ex5_mam, bookmark_tags: [EX5/TK], segregated_legacy: false }
+  - { id: ex5_matmul_add_matmul_dual, group: five_examples_15_pairs, example: cu_n4_matmul_add_matmul, mode: dual, at_refs: [AT-02, AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: A, ctx1: B }, evidence_kind: v4_example_pair, raw_relpath: runs/cu_n4_matmul_add_matmul/dual, checker_id: verify_ex5_mam, bookmark_tags: [EX5/TK], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 2. Exact 5 formal example slot-swap controls (strictly separate from 15 pairs)
+# ---------------------------------------------------------------------------
+five_examples_slot_swap_controls:
+  - { id: ex1_pow_slot_swap, group: five_examples_slot_swap_controls, example: cu_n4_pow, mode: slot_swap, at_refs: [AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: B, ctx1: A }, evidence_kind: v4_example_slot_swap, raw_relpath: runs/cu_n4_pow/slot_swap, checker_id: verify_ex1_pow, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex2_matmul_slot_swap, group: five_examples_slot_swap_controls, example: cu_n4_matmul, mode: slot_swap, at_refs: [AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: B, ctx1: A }, evidence_kind: v4_example_slot_swap, raw_relpath: runs/cu_n4_matmul/slot_swap, checker_id: verify_ex2_matmul, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex3_matmul_kloop_slot_swap, group: five_examples_slot_swap_controls, example: cu_n4_matmul_kloop, mode: slot_swap, at_refs: [AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: B, ctx1: A }, evidence_kind: v4_example_slot_swap, raw_relpath: runs/cu_n4_matmul_kloop/slot_swap, checker_id: verify_ex3_kloop, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex4_matmul_relu_slot_swap, group: five_examples_slot_swap_controls, example: cu_n4_matmul_relu, mode: slot_swap, at_refs: [AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: B, ctx1: A }, evidence_kind: v4_example_slot_swap, raw_relpath: runs/cu_n4_matmul_relu/slot_swap, checker_id: verify_ex4_relu, bookmark_tags: [], segregated_legacy: false }
+  - { id: ex5_matmul_add_matmul_slot_swap, group: five_examples_slot_swap_controls, example: cu_n4_matmul_add_matmul, mode: slot_swap, at_refs: [AT-04], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, slots: { ctx0: B, ctx1: A }, evidence_kind: v4_example_slot_swap, raw_relpath: runs/cu_n4_matmul_add_matmul/slot_swap, checker_id: verify_ex5_mam, bookmark_tags: [], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 3. Independent FOUR_MAC hard gate (1 row)
+# ---------------------------------------------------------------------------
+four_mac_gate:
+  - { id: four_mac_n4_2plus2, group: four_mac_gate, at_refs: [AT-02], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_four_mac_raw, raw_relpath: architecture/four_mac_n4_2plus2, checker_id: check_four_mac_raw, bookmark_tags: [FOUR_MAC], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 4. Per-instance triple L/M/D across N=1..4 (4 rows = 10 explicit witnesses)
+# ---------------------------------------------------------------------------
+per_instance_triple_lmd:
+  - { id: triple_lmd_n1, group: per_instance_triple_lmd, at_refs: [AT-02b, AT-05a], targets: [cu_c2_n1], providers: [cu_exec_v4_n1], build_keys: [v4_n1], policy_schema: cn_cu_setup_policy/v4, required_instances: [0], evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/triple_lmd_n1, checker_id: check_triple_lmd_raw, bookmark_tags: [LMD/0, Y_VISIBLE], segregated_legacy: false }
+  - { id: triple_lmd_n2_1plus1, group: per_instance_triple_lmd, at_refs: [AT-02b, AT-05a], targets: [cu_c2_n2], providers: [cu_exec_v4_n2], build_keys: [v4_n2], policy_schema: cn_cu_setup_policy/v4, required_instances: [0, 1], evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/triple_lmd_n2_1plus1, checker_id: check_triple_lmd_raw, bookmark_tags: [LMD/0, LMD/1], segregated_legacy: false }
+  - { id: triple_lmd_n3_2plus1, group: per_instance_triple_lmd, at_refs: [AT-02b, AT-05a], targets: [cu_c2_n3], providers: [cu_exec_v4_n3], build_keys: [v4_n3], policy_schema: cn_cu_setup_policy/v4, required_instances: [0, 1, 2], evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/triple_lmd_n3_2plus1, checker_id: check_triple_lmd_raw, bookmark_tags: [LMD/0, LMD/1, LMD/2], segregated_legacy: false }
+  - { id: triple_lmd_n4_2plus2, group: per_instance_triple_lmd, at_refs: [AT-02b, AT-05, AT-05a], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, required_instances: [0, 1, 2, 3], evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/triple_lmd_n4_2plus2, checker_id: check_triple_lmd_raw, bookmark_tags: [LMD/0, LMD/1, LMD/2, LMD/3, Y_VISIBLE], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 5. Continuous same-DUT cancel + 7-phase RESET + reuse across N=1..4 (4 rows)
+# ---------------------------------------------------------------------------
+continuous_cancel_reset_reuse:
+  - { id: cancel_reset_reuse_n1, group: continuous_cancel_reset_reuse, at_refs: [AT-07], targets: [cu_c2_n1], providers: [cu_exec_v4_n1], build_keys: [v4_n1], policy_schema: cn_cu_setup_policy/v4, cancel_points: [mid_dma_load, active_mac], evidence_kind: v4_cancel_reset_raw, raw_relpath: architecture/cancel_reset_reuse_n1, checker_id: check_cancel_reset_raw, bookmark_tags: [CANCEL_REUSE], segregated_legacy: false }
+  - { id: cancel_reset_reuse_n2, group: continuous_cancel_reset_reuse, at_refs: [AT-07], targets: [cu_c2_n2], providers: [cu_exec_v4_n2], build_keys: [v4_n2], policy_schema: cn_cu_setup_policy/v4, cancel_points: [drain_or_mid_rvv_tail, during_memory_backpressure], evidence_kind: v4_cancel_reset_raw, raw_relpath: architecture/cancel_reset_reuse_n2, checker_id: check_cancel_reset_raw, bookmark_tags: [CANCEL_REUSE], segregated_legacy: false }
+  - { id: cancel_reset_reuse_n3, group: continuous_cancel_reset_reuse, at_refs: [AT-07], targets: [cu_c2_n3], providers: [cu_exec_v4_n3], build_keys: [v4_n3], policy_schema: cn_cu_setup_policy/v4, cancel_points: [during_matrix_last_use_hold, cross_line_split_preload, preload_partial_write, w6_backpressure], evidence_kind: v4_cancel_reset_raw, raw_relpath: architecture/cancel_reset_reuse_n3, checker_id: check_cancel_reset_raw, bookmark_tags: [CANCEL_REUSE], segregated_legacy: false }
+  - { id: cancel_reset_reuse_n4_bilateral, group: continuous_cancel_reset_reuse, at_refs: [AT-07], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, cancel_points: [ctx0_first_cancel, ctx1_first_cancel, bilateral_simultaneous_cancel_and_poison], evidence_kind: v4_cancel_reset_raw, raw_relpath: architecture/cancel_reset_reuse_n4_bilateral, checker_id: check_cancel_reset_raw, bookmark_tags: [CANCEL_REUSE], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 6. R5 repair rows (7 rows)
+# ---------------------------------------------------------------------------
+r5_repair_rows:
+  - { id: repair_p1_01_dynamic_order_and_select, group: r5_repair_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/repair_p1_01_dynamic_order_and_select, checker_id: check_repair_p1_01_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: repair_p1_02_general_value_dag_and_widen, group: r5_repair_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_refusal_evidence, raw_relpath: architecture/repair_p1_02_general_value_dag_and_widen, checker_id: check_refusal_evidence, bookmark_tags: [], segregated_legacy: false }
+  - { id: repair_p1_03_independent_first_group, group: r5_repair_rows, at_refs: [AT-05a], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/repair_p1_03_independent_first_group, checker_id: check_repair_p1_03_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: repair_p1_04_n1_dual_am_no_selector, group: r5_repair_rows, at_refs: [AT-02b], targets: [cu_c2_n1], providers: [cu_exec_v4_n1], build_keys: [v4_n1], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/repair_p1_04_n1_dual_am_no_selector, checker_id: check_repair_p1_04_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: repair_p1_05_narrowed_end_scope, group: r5_repair_rows, at_refs: [AT-05], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/repair_p1_05_narrowed_end_scope, checker_id: check_repair_p1_05_raw, bookmark_tags: [END_SCOPE], segregated_legacy: false }
+  - { id: repair_p2_01_last_use_w1_reclaim, group: r5_repair_rows, at_refs: [AT-02a], targets: [cu_c2_n3], providers: [cu_exec_v4_n3], build_keys: [v4_n3], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_last_use_raw, raw_relpath: architecture/repair_p2_01_last_use_w1_reclaim, checker_id: check_last_use_raw, bookmark_tags: [LAST_USE], segregated_legacy: false }
+  - { id: repair_w4_cross_path_ordering, group: r5_repair_rows, at_refs: [AT-05], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/repair_w4_cross_path_ordering, checker_id: check_repair_w4_cross_raw, bookmark_tags: [], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 7. Generalization rows (§5.2 / §5.3 / §5.4 — 7 rows)
+# ---------------------------------------------------------------------------
+generalization_rows:
+  - { id: gen_matmul_rvv_left_and_right_vrf_preload, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_matmul_rvv_left_and_right_vrf_preload, checker_id: check_general_v4_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: gen_chained_matmul_ab_c, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_chained_matmul_ab_c, checker_id: check_general_v4_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: gen_confluence_ab_plus_cd, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_confluence_ab_plus_cd, checker_id: check_general_v4_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: gen_ex5_stage2_local_preload_control, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_ex5_stage2_local_preload_control, checker_id: check_ex5_stage2_preload_raw, bookmark_tags: [EX5/TK], segregated_legacy: false }
+  - { id: gen_matmul_rvv_matmul_alt_layout, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_matmul_rvv_matmul_alt_layout, checker_id: check_ex5_alt_layout_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: gen_non_builtin_affine_and_ex3_ex4_controls, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_non_builtin_affine_and_ex3_ex4_controls, checker_id: check_affine_ex3_ex4_controls_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: gen_non_square_two_axis_and_tail_12x11x5, group: generalization_rows, at_refs: [AT-03], targets: [cu_c2_n4], providers: [cu_exec_v4_n4], build_keys: [v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/gen_non_square_two_axis_and_tail_12x11x5, checker_id: check_general_v4_raw, bookmark_tags: [], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 8. Same-version v4 AT functional / stress / rejection rows (11 rows)
+# ---------------------------------------------------------------------------
+same_version_at_rows:
+  - { id: at01_v4_single_ctx_multi_vme, group: same_version_at_rows, at: AT-01, at_refs: [AT-01], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_four_mac_raw, raw_relpath: architecture/at01_v4_single_ctx_multi_vme, checker_id: check_at01_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: at02_v4_pool_contention_and_four_mac, group: same_version_at_rows, at: AT-02, at_refs: [AT-02], targets: [cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_four_mac_raw, raw_relpath: architecture/four_mac_n4_2plus2, checker_id: check_at02_raw, bookmark_tags: [FOUR_MAC], segregated_legacy: false }
+  - { id: at02a_v4_quota_and_deadlock_controls, group: same_version_at_rows, at: AT-02a, at_refs: [AT-02a], targets: [cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_refusal_evidence, raw_relpath: architecture/at02a_v4_quota_and_deadlock_controls, checker_id: check_at02a_raw, bookmark_tags: [LAST_USE], segregated_legacy: false }
+  - { id: at02b_v4_per_vme_compute_drain_n1_to_n4, group: same_version_at_rows, at: AT-02b, at_refs: [AT-02b], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/pipe_controls, checker_id: check_at02b_raw, bookmark_tags: [LMD/0, LMD/1, LMD/2, LMD/3], segregated_legacy: false }
+  - { id: at03_v4_custom_fusion_and_general_programs, group: same_version_at_rows, at: AT-03, at_refs: [AT-03], targets: [cu_c2_n1, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n4], build_keys: [v4_n1, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_general_raw, raw_relpath: architecture/at03_v4_custom_fusion_and_general_programs, checker_id: check_at03_raw, bookmark_tags: [EX5/TK], segregated_legacy: false }
+  - { id: at04_v4_entry_and_move_ownership, group: same_version_at_rows, at: AT-04, at_refs: [AT-04], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_refusal_evidence, raw_relpath: architecture/at04_v4_entry_and_move_ownership, checker_id: check_at04_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: at05_v4_subregion_pipeline_and_visibility, group: same_version_at_rows, at: AT-05, at_refs: [AT-05], targets: [cu_c2_n1, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n4], build_keys: [v4_n1, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/pipe_controls, checker_id: check_at05_raw, bookmark_tags: [Y_VISIBLE, END_SCOPE], segregated_legacy: false }
+  - { id: at05a_v4_two_level_double_buffer_and_triple_lmd, group: same_version_at_rows, at: AT-05a, at_refs: [AT-05a], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_triple_lmd_raw, raw_relpath: architecture/pipe_controls, checker_id: check_at05a_raw, bookmark_tags: [LMD/0, LMD/1, LMD/2, LMD/3], segregated_legacy: false }
+  - { id: at06_v4_original_rvv_functional_and_overlap, group: same_version_at_rows, at: AT-06, at_refs: [AT-06], targets: [cu_c2_n2, cu_c2_n4], providers: [cu_exec_v4_n2, cu_exec_v4_n4], build_keys: [v4_n2, v4_n4], policy_schema: cn_cu_setup_policy/v4, d_variant_scope: suspended_original_rvv_only, evidence_kind: v4_at06_rvv_raw, raw_relpath: architecture/at06_v4_original_rvv_functional_and_overlap, checker_id: check_at06_rvv_raw, bookmark_tags: [], segregated_legacy: false }
+  - { id: at07_v4_cancel_reset_and_same_slot_reuse, group: same_version_at_rows, at: AT-07, at_refs: [AT-07], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, evidence_kind: v4_cancel_reset_raw, raw_relpath: architecture/cancel_reset_reuse_n4_bilateral, checker_id: check_at07_raw, bookmark_tags: [CANCEL_REUSE], segregated_legacy: false }
+  - { id: at08_v4_facts_only_profile_and_regression, group: same_version_at_rows, at: AT-08, at_refs: [AT-08], targets: [cs1_c2, cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cs1_c2, cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [cs1_c2, cs1_c2_vme, v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: cn_cu_setup_policy/v4, functional_regression_scope: V4-25, facts_only_profile_scope: DEFERRED_TO_V4_26, evidence_kind: v4_refusal_evidence, raw_relpath: architecture/legacy, checker_id: check_at08_v4_25_scope, bookmark_tags: [], segregated_legacy: false }
+
+# ---------------------------------------------------------------------------
+# 9. Strictly segregated legacy regression rows (4 rows; NEVER fill v4 rows)
+# ---------------------------------------------------------------------------
+legacy_regression_rows:
+  - { id: legacy_reg_cs1_matmul_dual, group: legacy_regression_rows, at_refs: [AT-08], targets: [cs1_c2], providers: [cs1_c2_vme], build_keys: [cs1_c2_vme], policy_schema: null, evidence_kind: legacy_cs1_matmul_raw, raw_relpath: architecture/legacy/cs1_c2_matmul_dual, checker_id: check_legacy_cs1_matmul_raw, bookmark_tags: [], segregated_legacy: true, satisfies_v4_row: false }
+  - { id: legacy_reg_cs1_rvv_smoke, group: legacy_regression_rows, at_refs: [AT-08], targets: [cs1_c2], providers: [cs1_c2_vme], build_keys: [cs1_c2_vme], policy_schema: null, evidence_kind: legacy_cs1_rvv_raw, raw_relpath: architecture/legacy/cs1_c2_rvv_smoke, checker_id: check_legacy_cs1_rvv_raw, bookmark_tags: [], segregated_legacy: true, satisfies_v4_row: false }
+  - { id: legacy_reg_r5_v3_and_v1_v2_packages, group: legacy_regression_rows, at_refs: [AT-08], targets: [cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [cu_exec_r5_n1, cu_exec_r5_n2, cu_exec_v4_n1, cu_exec_v4_n2, cu_exec_v4_n3, cu_exec_v4_n4], build_keys: [r5_n1, r5_n2, v4_n1, v4_n2, v4_n3, v4_n4], policy_schema: null, evidence_kind: legacy_r5_isolation_raw, raw_relpath: architecture/legacy/r5_v1_v2_isolation, checker_id: check_legacy_r5_isolation_raw, bookmark_tags: [], segregated_legacy: true, satisfies_v4_row: false }
+  - { id: legacy_reg_g1_and_g1_cu_seals, group: legacy_regression_rows, at_refs: [AT-08], targets: [cs1_c2, cu_c2_n1, cu_c2_n2, cu_c2_n3, cu_c2_n4], providers: [frozen_g1], build_keys: [], policy_schema: null, evidence_kind: legacy_g1_gates_raw, raw_relpath: gates, checker_id: check_legacy_g1_gates_raw, bookmark_tags: [], segregated_legacy: true, satisfies_v4_row: false }
