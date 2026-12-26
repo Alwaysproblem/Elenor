@@ -793,7 +793,7 @@ module cu_tile_issue import c033_event_pkg::*; import c032_mfe_pkg::*; import c0
     assign group_ready[c]={2{v4_phase_settle_ok[c]}};
 
     always_ff @(posedge clk) begin
-      if(!rst_n || entry_i[c] || cancel_i[c] || cancelling[c] || phase_fire[c]) begin
+      if(!rst_n || entry_i[c] || !current_i[c] || cancel_i[c] || cancelling[c] || phase_fire[c]) begin
         v4_phase_done_valid_q[c]<=1'b0;
         v4_phase_done_ord_q[c]<=6'd0;
         v4_phase_done_gen_q[c]<=64'd0;

@@ -705,6 +705,39 @@ module tb_cu_v4_last_use;
     run_one_phase(1, 0, 2, 0, 3, demand_c0);
     ck(!any_protocol_error_o && !st_fault, "final_clean: zero protocol errors");
 
+    // =========================================================================
+    // 3. warm_slot_reuse (V4-26 regression): retiring ctx0 (!current_i) and
+    //    re-placing a new generation (current_i=1 BEFORE entry_i=1) MUST NOT
+    //    spuriously fire MATRIX_LAST_USE from stale gen=10 v4_phase_done_valid_q!
+    // =========================================================================
+    current_i[1] = 1'b0;
+    current_i[0] = 1'b0;
+    tick();
+    owner_i[0].ctx.ctx_generation = 64'd30;
+    last_use_enable_i[0] = 1'b1;
+    last_use_phase_i[0] = 6'd1;
+    last_use_wait_mask_i[0] = (demand_c0 == 2) ? 32'h0001_8000 : 32'h0000_8000;
+    current_i[0] = 1'b1;
+    for (int cy = 0; cy < 4; cy++) begin
+      #1;
+      ck(!v4_last_use_fire_o[0] && !v4_last_use_locked_o[0],
+         "warm_slot_reuse: stale phase_done must not fire before entry_i");
+      tick();
+    end
+    entry_i[0] = 1'b1; tick(); entry_i[0] = 1'b0; tick();
+    last_use_phase_i[0] = 6'd0;
+    last_use_wait_mask_i[0] = (demand_c0 == 2) ? 32'h0000_1800 : 32'h0000_0800;
+    run_one_phase(0, 0, 10, 0, 11, demand_c0);
+    do_wait(0, 11, "warm_reuse_wait_0:");
+    if (demand_c0 == 2) do_wait(0, 12, "warm_reuse_wait_1:");
+    #1;
+    ck(v4_last_use_fire_o[0] && v4_last_use_pairs_o[0] == exp_pairs_c0,
+       "warm_slot_reuse: new generation fires MATRIX_LAST_USE only after its own phase");
+    tick();
+    ck(v4_last_use_locked_o[0] && !v4_last_use_fire_o[0],
+       "warm_slot_reuse: locked after new generation commit");
+    ck(!any_protocol_error_o && !st_fault, "warm_slot_reuse: zero protocol errors");
+
 `ifdef CN_CU_MULTI
     $display("V4_15_PASS tb_cu_v4_last_use MULTI checks=%0d", checks);
 `else

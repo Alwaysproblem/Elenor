@@ -1,0 +1,1672 @@
+# Byte-pinned V4-26 Facts-Only Profile & Peak Diagnosis Pre-Registration (protected by .prettierignore)
+schema: cn_cu_v4_profile_prereg/v1
+card: V4-26
+authority:
+  perf_verdict: facts_only
+  threshold_evaluated: false
+  thresholds: null
+  e3: NOT_EVALUATED
+  d_variant: suspended
+  forbid_theoretical_peak_as_measured: true
+  retain_all_regressions: true
+  never_sum_overlapping_waits: true
+sampling:
+  temperatures:
+  - cold
+  - warm
+  repetition_ids:
+  - 1
+  - 2
+  - 3
+  batch_launch_id_fields:
+  - batch
+  - launch_nonce
+  - peak_p_batch
+  - peak_q_batch
+  expected_measurement_pairs: 330
+  expected_peak_pairs: 60
+  expected_total_sessions: 780
+  expected_distinct_ids: 784
+  queue_wait_reduction:
+    stage1_per_repetition:
+    - batch_queue
+    - max_task_queue
+    - median_task_queue
+    stage2_across_repetitions: median_of_3
+storage:
+  passive_jsonl_compression: gzip_lossless_v1
+  deterministic_gzip: true
+  verify_decompressed_byte_cap_enforced: true
+  uncompressed_files:
+  - manifest.json
+  - window.json
+  - request.json
+  - probe/request.json
+  - services.json
+  - boundary.json
+  - retirements.jsonl
+  - '*.bin'
+  compressed_passive_streams:
+  - edges.jsonl.gz
+  - n1_pe.jsonl.gz
+  - probe/*.jsonl.gz
+limits:
+  boundary:
+    max_beats: 100000
+    max_tickets: 128
+    max_file_bytes: 33554432
+  edges:
+    max_edges: 4194304
+    max_edge_records: 16777216
+    max_row_bytes: 65536
+    max_total_bytes: 4294967296
+  v4_streams:
+    w4_payload:
+      max_edges: 4194304
+      max_edge_records: 8388608
+      max_row_bytes: 16384
+      max_total_bytes: 1073741824
+    w1_budget:
+      max_edges: 4194304
+      max_edge_records: 8388608
+      max_row_bytes: 16384
+      max_total_bytes: 1073741824
+    stall_and_am:
+      max_edges: 4194304
+      max_edge_records: 8388608
+      max_row_bytes: 16384
+      max_total_bytes: 1073741824
+    uce_issue:
+      max_edges: 4194304
+      max_edge_records: 8388608
+      max_row_bytes: 16384
+      max_total_bytes: 1073741824
+    mfe_w6:
+      max_edges: 4194304
+      max_edge_records: 8388608
+      max_row_bytes: 16384
+      max_total_bytes: 1073741824
+smoke_gate_maxima:
+  max_boundary_beats: 27660
+  max_boundary_tickets: 33
+  max_boundary_bytes: 5826894
+  max_edges_bytes: 975664293
+  max_stall_and_am_bytes: 469770596
+  max_uce_issue_bytes: 453575001
+  max_w4_payload_bytes: 54768413
+  max_mfe_w6_bytes: 16869451
+  max_w1_budget_bytes: 288305
+measurements:
+  active_rows:
+  - id: dense_steady/B_serial
+    workload: dense_steady
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/C_same_task_pair
+    workload: dense_steady
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/N4_same_task_pair
+    workload: dense_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/B_dual_grouped
+    workload: dense_steady
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/B_dual_interleaved
+    workload: dense_steady
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/pool_control_dual_grouped
+    workload: dense_steady
+    variant: pool_control
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/pool_control_dual_interleaved
+    workload: dense_steady
+    variant: pool_control
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/C_dual_grouped
+    workload: dense_steady
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/C_dual_interleaved
+    workload: dense_steady
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/N4_dual_grouped
+    workload: dense_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: dense_steady/N4_dual_interleaved
+    workload: dense_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: dense_steady_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: short_tail/A_single
+    workload: short_tail
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 660
+    work_unit: mac
+    controls_group: short_tail_single
+    steady_exclusions: null
+  - id: short_tail/A_batch
+    workload: short_tail
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 1320
+    work_unit: mac
+    controls_group: short_tail_batch
+    steady_exclusions: null
+  - id: short_tail/B_single
+    workload: short_tail
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 660
+    work_unit: mac
+    controls_group: short_tail_single
+    steady_exclusions: null
+  - id: short_tail/B_batch
+    workload: short_tail
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1320
+    work_unit: mac
+    controls_group: short_tail_batch
+    steady_exclusions: null
+  - id: short_tail/C_single
+    workload: short_tail
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 660
+    work_unit: mac
+    controls_group: short_tail_single
+    steady_exclusions: null
+  - id: short_tail/C_batch
+    workload: short_tail
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1320
+    work_unit: mac
+    controls_group: short_tail_batch
+    steady_exclusions: null
+  - id: short_tail/N4_single
+    workload: short_tail
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 660
+    work_unit: mac
+    controls_group: short_tail_single
+    steady_exclusions: null
+  - id: short_tail/N4_batch
+    workload: short_tail
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 1320
+    work_unit: mac
+    controls_group: short_tail_batch
+    steady_exclusions: null
+  - id: fused/A_nonfused
+    workload: fused
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: fused_3block
+    steady_exclusions: null
+  - id: fused/B_fused
+    workload: fused
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: fused_3block
+    steady_exclusions: null
+  - id: fused/C_fused
+    workload: fused
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: fused_3block
+    steady_exclusions: null
+  - id: fused/N4_fused
+    workload: fused
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: fused_3block
+    steady_exclusions: null
+  - id: rvv_steady/C_single
+    workload: rvv_steady
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 4096
+    work_unit: element
+    controls_group: rvv_steady_single
+    steady_exclusions: null
+  - id: rvv_steady/C_dual
+    workload: rvv_steady
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: element
+    controls_group: rvv_steady_dual
+    steady_exclusions: null
+  - id: rvv_steady/N4_single
+    workload: rvv_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 4096
+    work_unit: element
+    controls_group: rvv_steady_single
+    steady_exclusions: null
+  - id: rvv_steady/N4_dual
+    workload: rvv_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: element
+    controls_group: rvv_steady_dual
+    steady_exclusions: null
+  - id: dual_contention/A_ctx0
+    workload: dual_contention
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx0
+    steady_exclusions: null
+  - id: dual_contention/A_ctx1
+    workload: dual_contention
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx1
+    steady_exclusions: null
+  - id: dual_contention/A_dual
+    workload: dual_contention
+    variant: A
+    target: cs1_c2
+    provider_kind: legacy_vme
+    expected_program_epoch: 0
+    work: 16384
+    work_unit: mac
+    controls_group: dual_contention_dual
+    steady_exclusions: null
+  - id: dual_contention/B_ctx0
+    workload: dual_contention
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx0
+    steady_exclusions: null
+  - id: dual_contention/B_ctx1
+    workload: dual_contention
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx1
+    steady_exclusions: null
+  - id: dual_contention/B_dual
+    workload: dual_contention
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 16384
+    work_unit: mac
+    controls_group: dual_contention_dual
+    steady_exclusions: null
+  - id: dual_contention/pool_control_ctx0
+    workload: dual_contention
+    variant: pool_control
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx0
+    steady_exclusions: null
+  - id: dual_contention/pool_control_ctx1
+    workload: dual_contention
+    variant: pool_control
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx1
+    steady_exclusions: null
+  - id: dual_contention/pool_control_dual
+    workload: dual_contention
+    variant: pool_control
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    expected_program_epoch: 0
+    work: 16384
+    work_unit: mac
+    controls_group: dual_contention_dual
+    steady_exclusions: null
+  - id: dual_contention/C_ctx0
+    workload: dual_contention
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx0
+    steady_exclusions: null
+  - id: dual_contention/C_ctx1
+    workload: dual_contention
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx1
+    steady_exclusions: null
+  - id: dual_contention/C_dual
+    workload: dual_contention
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 16384
+    work_unit: mac
+    controls_group: dual_contention_dual
+    steady_exclusions: null
+  - id: dual_contention/N4_ctx0
+    workload: dual_contention
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx0
+    steady_exclusions: null
+  - id: dual_contention/N4_ctx1
+    workload: dual_contention
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 8192
+    work_unit: mac
+    controls_group: dual_contention_ctx1
+    steady_exclusions: null
+  - id: dual_contention/N4_dual
+    workload: dual_contention
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 16384
+    work_unit: mac
+    controls_group: dual_contention_dual
+    steady_exclusions: null
+  - id: ablation/serial
+    workload: ablation
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: ablation_n3_3block
+    steady_exclusions: null
+  - id: ablation/operand_double_only
+    workload: ablation
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: ablation_n3_3block
+    steady_exclusions: null
+  - id: ablation/am_double_only
+    workload: ablation
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: ablation_n3_3block
+    steady_exclusions: null
+  - id: ablation/both_double
+    workload: ablation
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 24576
+    work_unit: mac
+    controls_group: ablation_n3_3block
+    steady_exclusions: null
+  - id: control_mfe_prefetch/n1_serial
+    workload: control_mfe_prefetch
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: control_mfe_prefetch_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: control_mfe_prefetch/n1_prefetched
+    workload: control_mfe_prefetch
+    variant: B
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: control_mfe_prefetch_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: control_mfe_prefetch/n3_serial
+    workload: control_mfe_prefetch
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: control_mfe_prefetch_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: control_mfe_prefetch/n3_prefetched
+    workload: control_mfe_prefetch
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 1048576
+    work_unit: mac
+    controls_group: control_mfe_prefetch_16b
+    steady_exclusions:
+    - 4
+    - 4
+  - id: control_w1_last_use/n3_whole_task
+    workload: control_w1_last_use
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 32768
+    work_unit: mac
+    controls_group: control_w1_last_use
+    steady_exclusions: null
+  - id: control_w1_last_use/n3_last_use
+    workload: control_w1_last_use
+    variant: C
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    expected_program_epoch: 0
+    work: 32768
+    work_unit: mac
+    controls_group: control_w1_last_use
+    steady_exclusions: null
+  - id: control_w1_last_use/n4_whole_task
+    workload: control_w1_last_use
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 32768
+    work_unit: mac
+    controls_group: control_w1_last_use
+    steady_exclusions: null
+  - id: control_w1_last_use/n4_last_use
+    workload: control_w1_last_use
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 32768
+    work_unit: mac
+    controls_group: control_w1_last_use
+    steady_exclusions: null
+  scaling_rows:
+  - id: dense_steady/N4_dual_2x_scale
+    workload: dense_steady
+    variant: N4
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    expected_program_epoch: 0
+    work: 2097152
+    work_unit: mac
+    controls_group: dense_steady_32b_scaling
+    steady_exclusions:
+    - 8
+    - 8
+    segregated_scaling: true
+  suspended_d_rows:
+  - dense_steady/D_serial
+  - dense_steady/D_dual_grouped
+  - dense_steady/D_dual_interleaved
+  - short_tail/D_single
+  - short_tail/D_batch
+  - fused/D_fused
+  active_comparisons:
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/C_same_task_pair
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/N4_same_task_pair
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/B_dual_grouped
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/pool_control_dual_grouped
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/C_dual_grouped
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/N4_dual_grouped
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/B_dual_interleaved
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/pool_control_dual_interleaved
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/C_dual_interleaved
+    axis: vs_b_serial
+  - baseline: dense_steady/B_serial
+    candidate: dense_steady/N4_dual_interleaved
+    axis: vs_b_serial
+  - baseline: dense_steady/C_same_task_pair
+    candidate: dense_steady/N4_same_task_pair
+    axis: n_scaling_n3_to_n4
+  - baseline: dense_steady/B_dual_grouped
+    candidate: dense_steady/pool_control_dual_grouped
+    axis: n_scaling_B_to_pool_control
+  - baseline: dense_steady/B_dual_interleaved
+    candidate: dense_steady/pool_control_dual_interleaved
+    axis: n_scaling_B_to_pool_control
+  - baseline: dense_steady/B_dual_grouped
+    candidate: dense_steady/C_dual_grouped
+    axis: n_scaling_B_to_C
+  - baseline: dense_steady/B_dual_interleaved
+    candidate: dense_steady/C_dual_interleaved
+    axis: n_scaling_B_to_C
+  - baseline: dense_steady/B_dual_grouped
+    candidate: dense_steady/N4_dual_grouped
+    axis: n_scaling_B_to_N4
+  - baseline: dense_steady/B_dual_interleaved
+    candidate: dense_steady/N4_dual_interleaved
+    axis: n_scaling_B_to_N4
+  - baseline: dense_steady/pool_control_dual_grouped
+    candidate: dense_steady/C_dual_grouped
+    axis: n_scaling_pool_control_to_C
+  - baseline: dense_steady/pool_control_dual_interleaved
+    candidate: dense_steady/C_dual_interleaved
+    axis: n_scaling_pool_control_to_C
+  - baseline: dense_steady/pool_control_dual_grouped
+    candidate: dense_steady/N4_dual_grouped
+    axis: n_scaling_pool_control_to_N4
+  - baseline: dense_steady/pool_control_dual_interleaved
+    candidate: dense_steady/N4_dual_interleaved
+    axis: n_scaling_pool_control_to_N4
+  - baseline: dense_steady/C_dual_grouped
+    candidate: dense_steady/N4_dual_grouped
+    axis: n_scaling_C_to_N4
+  - baseline: dense_steady/C_dual_interleaved
+    candidate: dense_steady/N4_dual_interleaved
+    axis: n_scaling_C_to_N4
+  - baseline: dense_steady/B_dual_grouped
+    candidate: dense_steady/B_dual_interleaved
+    axis: schedule_grouped_vs_interleaved
+  - baseline: dense_steady/pool_control_dual_grouped
+    candidate: dense_steady/pool_control_dual_interleaved
+    axis: schedule_grouped_vs_interleaved
+  - baseline: dense_steady/C_dual_grouped
+    candidate: dense_steady/C_dual_interleaved
+    axis: schedule_grouped_vs_interleaved
+  - baseline: dense_steady/N4_dual_grouped
+    candidate: dense_steady/N4_dual_interleaved
+    axis: schedule_grouped_vs_interleaved
+  - baseline: short_tail/A_single
+    candidate: short_tail/B_single
+    axis: short_tail_single_A_to_B
+  - baseline: short_tail/A_single
+    candidate: short_tail/C_single
+    axis: short_tail_single_A_to_C
+  - baseline: short_tail/A_single
+    candidate: short_tail/N4_single
+    axis: short_tail_single_A_to_N4
+  - baseline: short_tail/B_single
+    candidate: short_tail/C_single
+    axis: short_tail_single_B_to_C
+  - baseline: short_tail/B_single
+    candidate: short_tail/N4_single
+    axis: short_tail_single_B_to_N4
+  - baseline: short_tail/C_single
+    candidate: short_tail/N4_single
+    axis: short_tail_single_C_to_N4
+  - baseline: short_tail/A_batch
+    candidate: short_tail/B_batch
+    axis: short_tail_batch_A_to_B
+  - baseline: short_tail/A_batch
+    candidate: short_tail/C_batch
+    axis: short_tail_batch_A_to_C
+  - baseline: short_tail/A_batch
+    candidate: short_tail/N4_batch
+    axis: short_tail_batch_A_to_N4
+  - baseline: short_tail/B_batch
+    candidate: short_tail/C_batch
+    axis: short_tail_batch_B_to_C
+  - baseline: short_tail/B_batch
+    candidate: short_tail/N4_batch
+    axis: short_tail_batch_B_to_N4
+  - baseline: short_tail/C_batch
+    candidate: short_tail/N4_batch
+    axis: short_tail_batch_C_to_N4
+  - baseline: fused/A_nonfused
+    candidate: fused/B_fused
+    axis: fused_vs_baseline
+  - baseline: fused/A_nonfused
+    candidate: fused/C_fused
+    axis: fused_vs_baseline
+  - baseline: fused/A_nonfused
+    candidate: fused/N4_fused
+    axis: fused_vs_baseline
+  - baseline: fused/B_fused
+    candidate: fused/C_fused
+    axis: fused_vs_baseline
+  - baseline: fused/B_fused
+    candidate: fused/N4_fused
+    axis: fused_vs_baseline
+  - baseline: fused/C_fused
+    candidate: fused/N4_fused
+    axis: fused_vs_baseline
+  - baseline: rvv_steady/C_single
+    candidate: rvv_steady/N4_single
+    axis: rvv_non_regression_n3_to_n4
+  - baseline: rvv_steady/C_dual
+    candidate: rvv_steady/N4_dual
+    axis: rvv_non_regression_n3_to_n4
+  - baseline: dual_contention/A_dual
+    candidate: dual_contention/B_dual
+    axis: dual_contention_A_to_B
+  - baseline: dual_contention/A_dual
+    candidate: dual_contention/pool_control_dual
+    axis: dual_contention_A_to_pool_control
+  - baseline: dual_contention/A_dual
+    candidate: dual_contention/C_dual
+    axis: dual_contention_A_to_C
+  - baseline: dual_contention/A_dual
+    candidate: dual_contention/N4_dual
+    axis: dual_contention_A_to_N4
+  - baseline: dual_contention/B_dual
+    candidate: dual_contention/pool_control_dual
+    axis: dual_contention_B_to_pool_control
+  - baseline: dual_contention/B_dual
+    candidate: dual_contention/C_dual
+    axis: dual_contention_B_to_C
+  - baseline: dual_contention/B_dual
+    candidate: dual_contention/N4_dual
+    axis: dual_contention_B_to_N4
+  - baseline: dual_contention/pool_control_dual
+    candidate: dual_contention/C_dual
+    axis: dual_contention_pool_control_to_C
+  - baseline: dual_contention/pool_control_dual
+    candidate: dual_contention/N4_dual
+    axis: dual_contention_pool_control_to_N4
+  - baseline: dual_contention/C_dual
+    candidate: dual_contention/N4_dual
+    axis: dual_contention_C_to_N4
+  - baseline: dual_contention/A_ctx0
+    candidate: dual_contention/B_ctx0
+    axis: dual_contention_solo_ctx0
+  - baseline: dual_contention/B_ctx0
+    candidate: dual_contention/C_ctx0
+    axis: dual_contention_solo_ctx0
+  - baseline: dual_contention/C_ctx0
+    candidate: dual_contention/N4_ctx0
+    axis: dual_contention_solo_ctx0
+  - baseline: dual_contention/A_ctx1
+    candidate: dual_contention/B_ctx1
+    axis: dual_contention_solo_ctx1
+  - baseline: dual_contention/B_ctx1
+    candidate: dual_contention/C_ctx1
+    axis: dual_contention_solo_ctx1
+  - baseline: dual_contention/C_ctx1
+    candidate: dual_contention/N4_ctx1
+    axis: dual_contention_solo_ctx1
+  - baseline: ablation/serial
+    candidate: ablation/operand_double_only
+    axis: ablation_operand_double
+  - baseline: ablation/serial
+    candidate: ablation/am_double_only
+    axis: ablation_am_double
+  - baseline: ablation/serial
+    candidate: ablation/both_double
+    axis: ablation_both_double
+  - baseline: ablation/operand_double_only
+    candidate: ablation/both_double
+    axis: ablation_add_am_double
+  - baseline: ablation/am_double_only
+    candidate: ablation/both_double
+    axis: ablation_add_operand_double
+  - baseline: control_mfe_prefetch/n1_serial
+    candidate: control_mfe_prefetch/n1_prefetched
+    axis: mfe_prefetch_n1
+    alias: B_serial_vs_buffered
+  - baseline: control_mfe_prefetch/n3_serial
+    candidate: control_mfe_prefetch/n3_prefetched
+    axis: mfe_prefetch_n3
+  - baseline: control_mfe_prefetch/n1_serial
+    candidate: control_mfe_prefetch/n3_serial
+    axis: mfe_prefetch_n1_to_n3_serial
+  - baseline: control_mfe_prefetch/n1_prefetched
+    candidate: control_mfe_prefetch/n3_prefetched
+    axis: mfe_prefetch_n1_to_n3_prefetched
+  - baseline: control_w1_last_use/n3_whole_task
+    candidate: control_w1_last_use/n3_last_use
+    axis: w1_last_use_reclaim_n3
+  - baseline: control_w1_last_use/n4_whole_task
+    candidate: control_w1_last_use/n4_last_use
+    axis: w1_last_use_reclaim_n4
+  - baseline: control_w1_last_use/n3_whole_task
+    candidate: control_w1_last_use/n4_whole_task
+    axis: w1_last_use_n3_to_n4_whole
+  - baseline: control_w1_last_use/n3_last_use
+    candidate: control_w1_last_use/n4_last_use
+    axis: w1_last_use_n3_to_n4_reclaim
+  contention_ratios:
+  - variant: A
+    ctx0: dual_contention/A_ctx0
+    ctx1: dual_contention/A_ctx1
+    dual: dual_contention/A_dual
+  - variant: B
+    ctx0: dual_contention/B_ctx0
+    ctx1: dual_contention/B_ctx1
+    dual: dual_contention/B_dual
+  - variant: pool_control
+    ctx0: dual_contention/pool_control_ctx0
+    ctx1: dual_contention/pool_control_ctx1
+    dual: dual_contention/pool_control_dual
+  - variant: C
+    ctx0: dual_contention/C_ctx0
+    ctx1: dual_contention/C_ctx1
+    dual: dual_contention/C_dual
+  - variant: N4
+    ctx0: dual_contention/N4_ctx0
+    ctx1: dual_contention/N4_ctx1
+    dual: dual_contention/N4_dual
+peak_diagnosis:
+  instances: 10
+  modes:
+  - BF16-MAC-TK2
+  - BF16-MAC-TK1
+  - BF16-TAIL
+  launch_policies:
+  - peak_p
+  - peak_q
+  pairs:
+  - id: cu_c2_n1_vme0_tk2_peak_p
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n1_vme0_tk1_peak_p
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n1_vme0_tail_peak_p
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n2_vme0_tk2_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n2_vme0_tk1_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n2_vme0_tail_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n2_vme1_tk2_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n2_vme1_tk1_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n2_vme1_tail_peak_p
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme0_tk2_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme0_tk1_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme0_tail_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme1_tk2_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme1_tk1_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme1_tail_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme2_tk2_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme2_tk1_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme2_tail_peak_p
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme0_tk2_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme0_tk1_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme0_tail_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme1_tk2_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme1_tk1_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme1_tail_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme2_tk2_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme2_tk1_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme2_tail_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme3_tk2_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-MAC-TK2
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme3_tk1_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-MAC-TK1
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme3_tail_peak_p
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-TAIL
+    launch_policy: peak_p
+    peer_gate: all_programs_ready_then_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n1_vme0_tk2_peak_q
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n1_vme0_tk1_peak_q
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n1_vme0_tail_peak_q
+    target: cu_c2_n1
+    provider_kind: cu_v4_n1
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n2_vme0_tk2_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n2_vme0_tk1_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n2_vme0_tail_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n2_vme1_tk2_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n2_vme1_tk1_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n2_vme1_tail_peak_q
+    target: cu_c2_n2
+    provider_kind: cu_v4_n2
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme0_tk2_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme0_tk1_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme0_tail_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme1_tk2_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme1_tk1_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme1_tail_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n3_vme2_tk2_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n3_vme2_tk1_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n3_vme2_tail_peak_q
+    target: cu_c2_n3
+    provider_kind: cu_v4_n3
+    instance: 2
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme0_tk2_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme0_tk1_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme0_tail_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 0
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: not_applicable_instance_0
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme1_tk2_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme1_tk1_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme1_tail_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 1
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: single_chain_peer_dispatch_order
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme2_tk2_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme2_tk1_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme2_tail_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 2
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48
+  - id: cu_c2_n4_vme3_tk2_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-MAC-TK2
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 2
+    k: 8
+    peak_macs_per_edge: 128
+  - id: cu_c2_n4_vme3_tk1_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-MAC-TK1
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 16
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 64
+  - id: cu_c2_n4_vme3_tail_peak_q
+    target: cu_c2_n4
+    provider_kind: cu_v4_n4
+    instance: 3
+    mode: BF16-TAIL
+    launch_policy: peak_q
+    peer_gate: dual_chain_peer_input_released
+    m: 12
+    tn: 16
+    tk: 1
+    k: 4
+    peak_macs_per_edge: 48

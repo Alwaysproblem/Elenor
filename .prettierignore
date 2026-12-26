@@ -46,3 +46,5 @@
 /hardware/coral_nexus/protocol/cu_exec_v4_known_vectors.json
 # V4-25 canonical functional & AT matrix is SHA-256 pinned in external witnesses and receipts (R7).
 /hardware/coral_nexus/verification/matrix/cu_v4_functional_matrix.yaml
+# V4-26 facts_only profile & peak pre-registration YAML is byte-pinned (R7).
+/hardware/coral_nexus/verification/matrix/cu_v4_profile_prereg.yaml
