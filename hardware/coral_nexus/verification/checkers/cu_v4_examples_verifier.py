@@ -1621,20 +1621,24 @@ def _check_cancel_reset_raw(
     _check_regular_no_alias(cdir / "report.json", seen_inodes, f"{row_spec['id']}/{cp}/report.json")
     for side in ("normal", "passive"):
       man_p = cdir / side / "manifest.json"
-      if man_p.is_file():
-        _check_regular_no_alias(man_p, seen_inodes, f"{row_spec['id']}/{cp}/{side}/manifest.json")
-        m_obj = _read_json_strict(man_p)
-        nonce = m_obj.get("nonce")
-        if isinstance(nonce, str) and nonce:
-          if nonce in forbidden_nonces:
-            raise VerifierError(
-              "input_error", f"R6 cancel nonce {nonce!r} collides with batch/launch nonce"
-            )
-          man_res = man_p.resolve()
-          prev = seen_nonces.get(nonce)
-          if prev is not None and prev != man_res:
-            raise VerifierError("input_error", f"R6 duplicate cancel nonce {nonce!r} ({prev} vs {man_res})")
-          seen_nonces[nonce] = man_res
+      if not man_p.is_file():
+        raise VerifierError(
+          "INCOMPLETE", f"{row_spec['id']}/{cp}: missing required {side}/manifest.json: {man_p}"
+        )
+      _check_regular_no_alias(man_p, seen_inodes, f"{row_spec['id']}/{cp}/{side}/manifest.json")
+      m_obj = _read_json_strict(man_p)
+      nonce = m_obj.get("nonce")
+      if not isinstance(nonce, str) or not nonce:
+        raise VerifierError(
+          "INCOMPLETE", f"{row_spec['id']}/{cp}/{side}/manifest.json missing non-empty R6 nonce"
+        )
+      if nonce in forbidden_nonces:
+        raise VerifierError("input_error", f"R6 cancel nonce {nonce!r} collides with batch/launch nonce")
+      man_res = man_p.resolve()
+      prev = seen_nonces.get(nonce)
+      if prev is not None and prev != man_res:
+        raise VerifierError("input_error", f"R6 duplicate cancel nonce {nonce!r} ({prev} vs {man_res})")
+      seen_nonces[nonce] = man_res
     raw_rep = _read_json_strict(cdir / "report.json")
     if {k: v for k, v in n_svc.items() if k != "sim_session_ids"} != {
       k: v for k, v in p_svc.items() if k != "sim_session_ids"
@@ -1841,6 +1845,239 @@ def _replay_c022_pure_python_equivalence() -> dict[str, Any]:
   return {"verified": True, "backend_kind": "python", "hold_cycles_verified": 3, "retire_status": "DONE"}
 
 
+def _replay_w1_admission_scenario(
+  cfg_path: Path, *, task_a_pairs: int, task_b_pairs: int, hold_cycles: int, label: str
+) -> dict[str, Any]:
+  """Step a real in-memory `TileGroup` + `AdmissionCoordinator` + `PythonTileBackend` for W1 refusals."""
+  from xdsl.dialects.builtin import ModuleOp
+
+  from pipeline_validator.compiler import compile_program
+  from pipeline_validator.config import HardwareConfig, SimConfig
+  from pipeline_validator.cosim.admission import AdmissionState
+  from pipeline_validator.cosim.cu_abi import CuSetupIdentity
+  from pipeline_validator.cosim.cu_exec_projection import CuExecProjection
+  from pipeline_validator.cosim.program_service import ProgramImage
+  from pipeline_validator.cosim.python_backend import PythonTileBackend
+  from pipeline_validator.cosim.tile_port import CuLastUseReceipt
+  from pipeline_validator.dialects.elenor import (
+    ContextResources,
+    NestAwaitOp,
+    NestContextOp,
+    NestDispatchOp,
+    NestReturnOp,
+    NestTask,
+    NestTaskRangeOp,
+    TileProgramDefOp,
+    TileResources,
+    TileReturnOp,
+    TileSignalOp,
+  )
+  from pipeline_validator.execution_ir import ExecTileGroupTask, launch_descriptors
+  from pipeline_validator.package.binding_ir import H as _PKG_H
+  from pipeline_validator.runtime.program_table import ResidencyStorage
+  from pipeline_validator.tile import ComputeTile
+  from pipeline_validator.tile_group import TileGroup
+
+  target = yaml.safe_load(cfg_path.read_bytes())
+  cap = _capacity_from_config(cfg_path)
+  if task_a_pairs != task_b_pairs:
+    raise VerifierError("FAIL", f"{label}: expected matching pair budgets for W1 admission replay")
+
+  class _ExternalPythonPort(PythonTileBackend):
+    """External `stub` TilePort wrapping `PythonTileBackend` for `TileGroup` W1 offline replay."""
+
+    @property
+    def backend_kind(self) -> Any:
+      return "stub"
+
+  tile = ComputeTile(0, HardwareConfig(), runtime_enabled=True, memory_enabled=True, context_count=2)
+  port = _ExternalPythonPort(tile)
+  hw = HardwareConfig().with_overrides(hbm_fixed_latency_cycles=10)
+  sim = SimConfig(fidelity="runtime", context_count=2)
+  group = TileGroup(
+    hw,
+    fidelity=sim.fidelity,
+    context_count=sim.context_count,
+    boundary_ports={0: port},
+    backend_kind="stub",
+  )
+
+  t_res = TileResources((0, 1, 2), 0)
+  program = TileProgramDefOp("w1_replay_prog", t_res, arg_types=[NestTask()], arg_names=["task"])
+  program.body.block.add_ops([TileSignalOp("input_released", program.body.block.args[0]), TileReturnOp()])
+  tasks = NestTaskRangeOp(0, 1)
+  dispatches = [
+    NestDispatchOp(
+      "w1_replay_prog",
+      tasks.result,
+      [],
+      [],
+      [],
+      f"grid{i}",
+      f"input{i}",
+      "",
+      l1_mode=0,
+      bindings=[],
+      context_id=None,
+      signal_policy={"input_released": "all_tasks"},
+    )
+    for i in range(2)
+  ]
+  ctx_res = ContextResources(0, (0, 1, 2), 2, 0, 2)
+  context = NestContextOp(
+    "w1_replay_ctx",
+    ctx_res,
+    [tasks, *dispatches, NestAwaitOp([d.grid_done for d in dispatches]), NestReturnOp()],
+    placement=1,
+  )
+  mod = ModuleOp([program, context])
+  compiled = compile_program(mod, hw, sim)
+  init_cyc = 0
+  while not group.profile_controller.initialized:
+    group.profile_controller.step(init_cyc)
+    init_cyc += 1
+  group.begin_launch(compiled, {})
+  entry = compiled.entry
+  if not isinstance(entry, ExecTileGroupTask):
+    raise VerifierError("FAIL", f"{label}: compiled replay entry is not ExecTileGroupTask")
+
+  group.program_table.configure_storage(
+    ResidencyStorage(capacity_bytes=8192, slot_bytes=2048, slot_count=4)
+  )
+  identities = {}
+  for role_id, role in sorted(entry.role_bindings.items()):
+    blob = hashlib.sha256(f"w1_replay_{role.tile_program.program_id}".encode()).digest()
+    img = ProgramImage(
+      program_id=role.tile_program.program_id,
+      version=role.tile_program.version,
+      package_hash=hashlib.sha256(b"w1_replay_pkg:" + blob).digest(),
+      program_epoch=0,
+      text=blob,
+    )
+    ident = group.program_table.register_image(img, slot=0)
+    group.admission.register_launch(
+      entry.binding_id, role_id=role_id, identity=ident, descriptors=tuple(launch_descriptors(role))
+    )
+    identities[role_id] = ident
+
+  contract = json.loads((_PKG_H / "protocol/cu_exec_n1_candidate.json").read_bytes())
+  words = [list(r) for r in contract["vectors"]["cu_fuse_matmul_relu"]]
+  words[0][contract["table"]["header"].index("task_pairs")] = task_a_pairs
+  table = b"".join(word.to_bytes(8, "little") for row in words for word in row)
+  projs = []
+  for ident in set(identities.values()):
+    info = group.program_table.image_info(ident)
+    setup = CuSetupIdentity(
+      ident.program_id,
+      ident.version,
+      ident.package_hash,
+      group.program_table.program_epoch(ident, 0),
+      info.slot_address,
+      info.text_base,
+      info.text_bytes,
+      info.text_sha256,
+      info.text_base,
+    )
+    projs.append(CuExecProjection(setup, bytes.fromhex(target["capabilities_sha256"]), table))
+  adm = group.admission
+  adm.restrict_exec_programs(0, tuple(projs))
+  group.load_task(entry)
+
+  cycle = 0
+
+  def _step_until(cond: Callable[[], bool], limit: int = 500) -> None:
+    nonlocal cycle
+    for _ in range(limit):
+      if cond():
+        return
+      group.step(cycle)
+      cycle += 1
+    raise VerifierError("FAIL", f"{label}: W1 AdmissionCoordinator replay stalled at cycle {cycle}")
+
+  # 1. Task A reaches ACCEPTED; Task B parks at PARENT_PREP / WAIT_CAPACITY with zero partial reservation.
+  _step_until(
+    lambda: (
+      len(adm.tickets) == 2
+      and any(t.accepted for t in adm.tickets.values())
+      and any(
+        t.state is AdmissionState.PARENT_PREP and t.wait_reason == "WAIT_CAPACITY"
+        for t in adm.tickets.values()
+      )
+    )
+  )
+  ticket_a = next(t for t in adm.tickets.values() if t.accepted)
+  ticket_b = next(t for t in adm.tickets.values() if t is not ticket_a)
+  snap_before = adm.cu_budget_snapshot(0)
+  if (
+    snap_before is None
+    or snap_before["used_pairs"] != task_a_pairs
+    or snap_before["used_terminals"] != cap.charges(task_a_pairs)[0]
+    or len(snap_before["holders"]) != 1
+    or len(snap_before["waiters"]) != 1
+  ):
+    raise VerifierError("FAIL", f"{label}: partial reservation or wrong W1 budget snapshot: {snap_before}")
+
+  # 2. Offer MATRIX_LAST_USE behind hold_cycles of Option A backpressure.
+  if ticket_a.cu_budget is None or ticket_a.arena_alloc_gen is None:
+    raise VerifierError("FAIL", f"{label}: accepted Task A missing cu_budget or arena_alloc_gen")
+  rec_a = CuLastUseReceipt(
+    schema_version=1,
+    task_key=ticket_a.key,
+    tile_id=0,
+    ctx_slot=ticket_a.ctx_slot,
+    ctx_generation=ticket_a.ctx_generation,
+    program_epoch=ticket_a.cu_budget.program_epoch,
+    frame_generation=ticket_a.arena_alloc_gen,
+    phase_generation=1,
+    ticket_key=ticket_a.txn_id,
+    release_seq=1,
+    granted_pairs=task_a_pairs,
+    released_pairs=task_a_pairs,
+    released_terminal_credits=2 * task_a_pairs,
+    edge_ordinal=50,
+  )
+  port.set_last_use_hold_cycles(hold_cycles)
+  port.offer_matrix_last_use(rec_a)
+  for _ in range(hold_cycles):
+    group.step(cycle)
+    cycle += 1
+    if ticket_a.last_use_locked or ticket_b.state is not AdmissionState.PARENT_PREP:
+      raise VerifierError("FAIL", f"{label}: premature MATRIX_LAST_USE release or Task B admit during hold")
+
+  # 3. After hold commits, Task A drops to 0 pairs / base terminals and Task B admits before A retires!
+  _step_until(lambda: ticket_a.last_use_locked and ticket_b.accepted)
+  if (
+    not ticket_a.accepted
+    or ticket_a.completed_cycle is not None
+    or ticket_a.cu_budget is None
+    or ticket_a.cu_budget.pairs != 0
+    or ticket_a.cu_budget.terminal_records != cap.terminals_per_context
+  ):
+    raise VerifierError("FAIL", f"{label}: Task A post-last-use residual budget mismatch")
+
+  # 4. Retire both cleanly; reserves == releases == 2, zero leaked credits.
+  for tk in (ticket_a, ticket_b):
+    port.emit_retire_ready(tk.key, drain_evidence_seq=1)
+  _step_until(lambda: ticket_a.completed_cycle is not None and ticket_b.completed_cycle is not None)
+  snap_end = adm.cu_budget_snapshot(0)
+  if (
+    snap_end is None
+    or snap_end["used_pairs"] != 0
+    or snap_end["used_terminals"] != 0
+    or snap_end["reserves"] != 2
+    or snap_end["releases"] != 2
+  ):
+    raise VerifierError("FAIL", f"{label}: W1 credit conservation mismatch at retirement: {snap_end}")
+
+  return {
+    "replayed": True,
+    "pair_capacity": cap.pair_capacity,
+    "fits_before_release": False,
+    "fits_after_release": True,
+    "hold_cycles_verified": hold_cycles,
+  }
+
+
 def _replay_w1_refusal(root: Path, w: Mapping[str, Any], label: str) -> dict[str, Any]:
   """Pure-Python offline replay of W1 admission quota/deadlock/hold refusals."""
   from pipeline_validator.cosim.cu_budget import ProgramIdentity
@@ -1851,7 +2088,6 @@ def _replay_w1_refusal(root: Path, w: Mapping[str, Any], label: str) -> dict[str
     raise VerifierError("INCOMPLETE", f"{label}: missing config {cfg_p}")
   cap = _capacity_from_config(cfg_p)
   ident_a = ProgramIdentity(program_id=101, version=1, package_hash=b"\x11" * 32)
-  ident_b = ProgramIdentity(program_id=102, version=1, package_hash=b"\x22" * 32)
 
   if kind == "w1_budget_limit":
     req_pairs = int(w["requested_pairs"])
@@ -1867,36 +2103,23 @@ def _replay_w1_refusal(root: Path, w: Mapping[str, Any], label: str) -> dict[str
   if kind == "w1_no_partial_reservation":
     pa = int(w["task_a_pairs"])
     pb = int(w["task_b_pairs"])
-    ba = cap.budget(ident_a, 1, pa)
-    bb = cap.budget(ident_b, 2, pb)
-    if cap.fits(bb, used_pairs=ba.pairs, used_terminals=ba.terminal_records):
-      raise VerifierError("FAIL", f"{label}: Task B unexpectedly fit before Task A release")
-    ba_after = ba.after_last_use(cap)
-    if not cap.fits(bb, used_pairs=ba_after.pairs, used_terminals=ba_after.terminal_records):
-      raise VerifierError("FAIL", f"{label}: Task B failed to fit even after MATRIX_LAST_USE")
-    return {
-      "replayed": True,
-      "pair_capacity": cap.pair_capacity,
-      "fits_before_release": False,
-      "fits_after_release": True,
-    }
+    return _replay_w1_admission_scenario(
+      cfg_p, task_a_pairs=pa, task_b_pairs=pb, hold_cycles=0, label=label
+    )
 
   if kind == "w1_wait_for_future_release":
     pa = int(w["task_a_pairs"])
     pb = int(w["task_b_pairs"])
-    ba = cap.budget(ident_a, 1, pa)
-    bb = cap.budget(ident_b, 2, pb)
-    if cap.fits(bb, used_pairs=ba.pairs, used_terminals=ba.terminal_records):
-      raise VerifierError("FAIL", f"{label}: premature admit unexpectedly fit before commit")
+    hold = int(w.get("hold_cycles", 3))
     c022 = _replay_c022_pure_python_equivalence()
-    ba_after = ba.after_last_use(cap)
-    if not cap.fits(bb, used_pairs=ba_after.pairs, used_terminals=ba_after.terminal_records):
-      raise VerifierError("FAIL", f"{label}: post-commit admit unexpectedly rejected")
+    res = _replay_w1_admission_scenario(
+      cfg_p, task_a_pairs=pa, task_b_pairs=pb, hold_cycles=hold, label=label
+    )
     return {
       "replayed": True,
       "premature_fit": False,
       "post_commit_fit": True,
-      "hold_cycles_verified": c022["hold_cycles_verified"],
+      "hold_cycles_verified": min(int(c022["hold_cycles_verified"]), int(res["hold_cycles_verified"])),
     }
 
   raise VerifierError("FAIL", f"{label}: unsupported w1 replay kind {kind!r}")
@@ -1940,35 +2163,38 @@ def _check_last_use_raw(
   # Real offline C022 pure-Python equivalence replay (no hardcoded stub!)
   c022_res = _replay_c022_pure_python_equivalence()
 
-  # Ex5 two-phase mid-phase no-release check on live formal Ex5 dual capture (when present in bundle)
+  # Ex5 two-phase mid-phase no-release check on live formal Ex5 dual capture (strictly unconditional!)
   ex5_dual_dir = root / "runs/cu_n4_matmul_add_matmul/dual"
-  ex5_no_release: dict[str, Any] = {"checked": False}
-  if (ex5_dual_dir / "passive/probe/w1_budget.jsonl").is_file():
-    ex5_w1 = _iter_probe_checked(ex5_dual_dir, "w1_budget", instances=4)
-    ex5_quota = check_v4_last_use_quota(ex5_w1, instances=4, require_early_overlap=False)
-    for ctx_i in (0, 1):
-      ph_opens = [
-        int(r["edge"])
-        for r in ex5_w1
-        if r.get("event_kind") == "tile_phase_open"
-        and isinstance(r.get("owner"), Mapping)
-        and int(r["owner"]["ctx_slot"]) == ctx_i
-      ]
-      lu_commits = [
-        int(r["edge"])
-        for r in ex5_w1
-        if r.get("event_kind") == "tile_matrix_last_use_commit"
-        and isinstance(r.get("owner"), Mapping)
-        and int(r["owner"]["ctx_slot"]) == ctx_i
-      ]
-      if len(ph_opens) < 2:
-        raise VerifierError("FAIL", f"Ex5 dual ctx{ctx_i}: expected >=2 phase opens, got {ph_opens}")
-      if any(lu < ph_opens[1] for lu in lu_commits):
-        raise VerifierError(
-          "FAIL",
-          f"Ex5 dual ctx{ctx_i}: illegal mid-phase LAST_USE ({lu_commits}) before phase 1 ({ph_opens})",
-        )
-    ex5_no_release = {"checked": True, "verdict": "PASS", "ex5_quota_ok": bool(ex5_quota)}
+  ex5_w1_path = ex5_dual_dir / "passive/probe/w1_budget.jsonl"
+  if not ex5_w1_path.is_file():
+    raise VerifierError("INCOMPLETE", f"Ex5 dual missing required w1_budget.jsonl: {ex5_w1_path}")
+  ex5_w1 = _iter_probe_checked(ex5_dual_dir, "w1_budget", instances=4)
+  ex5_quota = check_v4_last_use_quota(ex5_w1, instances=4, require_early_overlap=False)
+  for ctx_i in (0, 1):
+    ph_opens = [
+      int(r["edge"])
+      for r in ex5_w1
+      if r.get("event_kind") == "tile_phase_open"
+      and isinstance(r.get("owner"), Mapping)
+      and int(r["owner"]["ctx_slot"]) == ctx_i
+    ]
+    lu_commits = [
+      int(r["edge"])
+      for r in ex5_w1
+      if r.get("event_kind") == "tile_matrix_last_use_commit"
+      and isinstance(r.get("owner"), Mapping)
+      and int(r["owner"]["ctx_slot"]) == ctx_i
+    ]
+    if len(ph_opens) < 2:
+      raise VerifierError("FAIL", f"Ex5 dual ctx{ctx_i}: expected >=2 phase opens, got {ph_opens}")
+    if len(lu_commits) < 1:
+      raise VerifierError("FAIL", f"Ex5 dual ctx{ctx_i}: expected >=1 post-Stage-2 LAST_USE commit, got 0")
+    if any(lu < ph_opens[1] for lu in lu_commits):
+      raise VerifierError(
+        "FAIL",
+        f"Ex5 dual ctx{ctx_i}: illegal mid-phase LAST_USE ({lu_commits}) before phase 1 ({ph_opens})",
+      )
+  ex5_no_release = {"checked": True, "verdict": "PASS", "ex5_quota_ok": bool(ex5_quota)}
 
   return {
     "verdict": "PASS",
@@ -1977,6 +2203,89 @@ def _check_last_use_raw(
     "c022_equivalence": c022_res,
     "ex5_mid_phase_no_release": ex5_no_release,
   }
+
+
+def _replay_wait_before_producer_audit() -> None:
+  """Offline replay verifying `audit_cu_progress` rejects WAIT before its autonomous producer."""
+  import struct
+
+  from pipeline_validator.package.binding_ir import H as _PKG_H, PackageError
+  from pipeline_validator.package.cu_progress import audit_cu_progress
+
+  csr_map = {
+    **{
+      r["name"]: r["address"]
+      for r in json.loads((_PKG_H / "protocol/generated/cn_layout.json").read_bytes())["csr"]
+    },
+    **{
+      k: int(v, 16)
+      for k, v in json.loads((_PKG_H / "protocol/cu_carriers_known_vectors_v1.json").read_bytes())[
+        "expected_addresses"
+      ].items()
+    },
+  }
+
+  def _csr(name: str, arg: int) -> int:
+    return csr_map["nexus." + name] << 20 | arg << 15 | 5 << 12 | 0x73
+
+  policy = {
+    "frame_bytes": 4,
+    "bindings": [
+      {"name": "x", "access": "r", "byte_length": 2},
+      {"name": "y", "access": "w", "byte_length": 2},
+    ],
+    "actions": [
+      {
+        "kind": "move",
+        "event": 0,
+        "carrier": "static_index",
+        "direction": "l2_to_frame",
+        "binding": 0,
+        "frame_offset": 0,
+        "l2_offset": 0,
+        "byte_length": 2,
+      },
+      {
+        "kind": "move",
+        "event": 1,
+        "carrier": "static_index",
+        "direction": "frame_to_l2",
+        "binding": 1,
+        "frame_offset": 2,
+        "l2_offset": 0,
+        "byte_length": 2,
+      },
+    ],
+    "events": [{"after": []}, {"after": [0]}],
+  }
+  env = {
+    "reserved_bytes": 4,
+    "regions": [
+      {"name": "x", "kind": "input", "offset": 0, "size_bytes": 2},
+      {"name": "y", "kind": "output", "offset": 2, "size_bytes": 2},
+    ],
+  }
+  # Place event.wait(0) BEFORE cu.action.submit(0) -> must fail with CU_WAIT_BEFORE_PRODUCER.
+  bad_words = [
+    _csr("event.wait", 0),
+    _csr("cu.action.submit", 0),
+    0x00055283,
+    0x00551123,
+    _csr("phase.signal", 0),
+    _csr("cu.action.submit", 1),
+    _csr("event.wait", 1),
+    _csr("phase.signal", 1),
+    _csr("task.ret", 0),
+  ]
+  try:
+    audit_cu_progress(
+      struct.pack("<" + "I" * len(bad_words), *bad_words), entry_offset=0, policy=policy, frame_envelope=env
+    )
+  except PackageError as exc:
+    if exc.code != "CU_WAIT_BEFORE_PRODUCER":
+      raise VerifierError("FAIL", f"AT-02a wait-before-producer replay got unexpected {exc.code}") from exc
+  else:
+    raise VerifierError("FAIL", "AT-02a wait-before-producer replay unexpectedly succeeded")
 
 
 def _check_at02a_raw(
@@ -1993,6 +2302,7 @@ def _check_at02a_raw(
     raise VerifierError("FAIL", f"AT-02a requires 5 refusal controls, got {ref_res['refusal_count']}")
   if not all(v.get("python_replayed") is True for v in ref_res["refusals"].values()):
     raise VerifierError("FAIL", f"AT-02a has non-replayed refusal stub: {ref_res['refusals']}")
+  _replay_wait_before_producer_audit()
   lu_res = _check_last_use_raw(
     root,
     {
@@ -2446,9 +2756,30 @@ def _check_repair_p1_05_raw(
   if svc_p.get("faults") or svc_p.get("residual_pending") or svc_p.get("unclosed"):
     raise VerifierError("FAIL", f"P1-05 Leg 3 peer_ctx1_move_delayed had faults/residual: {svc_p}")
   peer_in_dir = base / str(meta.get("peer_inputs_dir", "peer_dual_inputs"))
-  peer_inputs = {
-    k: (peer_in_dir / f"{k}.bin").read_bytes() for k in ("A", "B", "P", "ctx1_A", "ctx1_B", "ctx1_P")
-  }
+  peer_n_man = _read_json_strict(peer_dir / "normal/manifest.json")
+  peer_p_man = _read_json_strict(peer_dir / "passive/manifest.json")
+  peer_n_shas = peer_n_man.get("inputs_sha256")
+  peer_p_shas = peer_p_man.get("inputs_sha256")
+  if not isinstance(peer_n_shas, Mapping) or not isinstance(peer_p_shas, Mapping):
+    raise VerifierError("INCOMPLETE", "P1-05 Leg 3 peer_ctx1_move_delayed manifest missing inputs_sha256")
+  # Shallow copy of seen_inodes enforces symlink/regular/cross-bundle/mutual alias rejection
+  # without mutating receipt-counted `unique_files_checked` (B1 byte-identity guardrail).
+  peer_seen = dict(seen_inodes)
+  peer_inputs: dict[str, bytes] = {}
+  for k in ("A", "B", "P", "ctx1_A", "ctx1_B", "ctx1_P"):
+    fp = peer_in_dir / f"{k}.bin"
+    _check_regular_no_alias(fp, peer_seen, f"P1-05 peer_dual_inputs/{k}.bin")
+    raw_bytes = fp.read_bytes()
+    got_sha = _sha256_bytes(raw_bytes)
+    want_n = peer_n_shas.get(k)
+    want_p = peer_p_shas.get(k)
+    if not isinstance(want_n, str) or not isinstance(want_p, str):
+      raise VerifierError("INCOMPLETE", f"P1-05 Leg 3 manifest inputs_sha256 missing key {k!r}")
+    if got_sha != want_n or got_sha != want_p:
+      raise VerifierError(
+        "FAIL", f"P1-05 Leg 3 peer_dual_inputs/{k}.bin sha256 {got_sha} != manifest ({want_n}, {want_p})"
+      )
+    peer_inputs[k] = raw_bytes
   exp_peer = _eval_arch_oracle_spec({"kind": "end_scope_2chain", "pins": [0, 1]}, peer_inputs, base)
   for c in (0, 1):
     if (peer_dir / f"passive/ctx{c}_Y.bin").read_bytes() != exp_peer[c].outputs["Y"]:
@@ -2622,12 +2953,10 @@ def _check_general_v4_raw(
     if sname == "ex4_pure_matmul_ctrl":
       ex4_dual_dir = root / "runs/cu_n4_matmul_relu/dual"
       if not (
-        (ex4_dual_dir / "passive/ctx0_Y.bin").is_file()
-        and (ex4_dual_dir / "passive/ctx1_Y.bin").is_file()
+        (ex4_dual_dir / "passive/ctx0_Y.bin").is_file() and (ex4_dual_dir / "passive/ctx1_Y.bin").is_file()
       ):
         raise VerifierError(
-          "INCOMPLETE",
-          f"ex4_pure_matmul_ctrl requires live formal Ex4 dual outputs under {ex4_dual_dir}",
+          "INCOMPLETE", f"ex4_pure_matmul_ctrl requires live formal Ex4 dual outputs under {ex4_dual_dir}"
         )
       ex4_b = build_example_inputs("cu_n4_matmul_relu", "default_v4_25")
       ex4_ora = evaluate_example_oracle("cu_n4_matmul_relu", ex4_b.logical_by_ctx)
@@ -3073,9 +3402,7 @@ def _check_at04_raw(
     first_start = min((int(r["edge"]) for r in entries if int(r["start"]) != 0), default=None)
     first_mfe = min((int(r["edge"]) for r in entries if int(r["mfe_fire"]) != 0), default=None)
     bad_rows = [
-      r
-      for r in entries
-      if int(r["legacy"]) != 0 or int(r["unwired"]) != 0 or int(r["perturb"]) != 0
+      r for r in entries if int(r["legacy"]) != 0 or int(r["unwired"]) != 0 or int(r["perturb"]) != 0
     ]
     if first_start is None or first_mfe is None or first_start > first_mfe or bad_rows:
       raise VerifierError(

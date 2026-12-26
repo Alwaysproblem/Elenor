@@ -1,0 +1,2145 @@
+"""Card V4-27: Official §6 derived trace builder, self-contained archive packager & offline verifier CLI.
+
+Builds:
+  <out>/
+    v4_25/                    (clean copy of attempt-v4-25-r2)
+    v4_26/                    (clean copy of attempt-v4-26-r2)
+    derived/                  (README.md, index.json, bookmarks.json, ex5_counterexamples.json, ~76 runs)
+    formal/                   (V4-24 3-layer LeanHardware audit + V4-26 coi_r2 reports)
+    gates/                    (V4-27 fresh sources verify, G1, G1 --scope cu)
+    witnesses/                (0o444 copies of V4-25 & V4-26 external witnesses)
+    tools/                    (trace_processor_shell, llvm-objdump, replay_offline.py, repo_snapshot/)
+    archive_manifest.json     (SHA-256 & byte size of every member)
+    receipt.json              (machine verdict capped at READY_FOR_USER_TRACE_REVIEW)
+
+And publishes outside <out> (0o444):
+  archive-v4-27.tar.gz        (deterministic normalized 0o444/0o555 self-contained tarball)
+  archive-v4-27.tar.gz.sha256
+  witness-v4-27-external.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tarfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[5]
+if str(_REPO_ROOT) not in sys.path:
+  sys.path.insert(0, str(_REPO_ROOT))
+
+from hardware.coral_nexus.verification.checkers.cu_v4_archive_verifier import (  # noqa: E402
+  REQUIRED_REVIEW_STATE,
+  VERDICT_EXIT,
+  verify_derived_and_archive,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_derived_trace import (  # noqa: E402
+  DEFAULT_MAX_EVENTS_PER_VOLUME,
+  DEFAULT_OBJDUMP_BIN,
+  DEFAULT_TRACE_PROCESSOR_BIN,
+  build_elf_index,
+  build_ex5_512_table,
+  build_ex5_first_diff_counterexamples,
+  detect_capture_profile,
+  emit_perfetto_traces,
+  extract_raw_capture_facts,
+  generate_and_verify_disasm,
+  run_perfetto_sql_audit,
+  sha256_file,
+  write_trace_txt,
+)
+from pipeline_validator.cosim.run import REPO_ROOT  # noqa: E402
+
+
+@dataclass(frozen=True)
+class DerivedRunSpec:
+  run_id: str
+  group: str  # "formal_15" | "slot_swap_5" | "architecture" | "repair" | "profile" | "peak"
+  case_label: str
+  mode_label: str
+  raw_capture_relpath: str  # relative to archive root
+  out_subdir: str  # relative to derived/
+  stem: str
+  require_four_mac: bool = False
+  require_triple_instances: tuple[int, ...] | None = None
+  require_empty_triple: bool = False
+  is_ex5: bool = False
+  stage2_preload: bool = False
+  bookmark_tags: tuple[str, ...] = ()
+  note: str = ""
+
+
+def build_official_run_roster() -> list[DerivedRunSpec]:
+  """Complete V4-27 derived run roster covering Plan §6, §8.3, §9.1 & B5."""
+  roster: list[DerivedRunSpec] = []
+
+  # Group A: All 15 formal example pairs
+  examples = (
+    ("cu_n4_pow", "Ex1 pure-RVV pow"),
+    ("cu_n4_matmul", "Ex2 2-block matmul (shared A)"),
+    ("cu_n4_matmul_kloop", "Ex3 8-slice K-loop preload"),
+    ("cu_n4_matmul_relu", "Ex4 fused matmul + ReLU"),
+    ("cu_n4_matmul_add_matmul", "Ex5 2-phase 4-chain matmul+add+matmul"),
+  )
+  for ex, desc in examples:
+    for mode in ("ctx0", "ctx1", "dual"):
+      btags: tuple[str, ...] = ()
+      if ex == "cu_n4_matmul_relu":
+        btags = ("LAST_USE",)
+      elif ex == "cu_n4_matmul_add_matmul":
+        btags = ("EX5/TK", "LAST_USE") if mode == "dual" else ("EX5/TK",)
+      elif ex == "cu_n4_matmul" and mode == "dual":
+        btags = ("Y_VISIBLE",)
+      roster.append(
+        DerivedRunSpec(
+          run_id=f"{ex}/{mode}",
+          group="formal_15",
+          case_label=ex,
+          mode_label=mode,
+          raw_capture_relpath=f"v4_25/runs/{ex}/{mode}",
+          out_subdir=f"{ex}/{mode}",
+          stem=f"{ex}_{mode}",
+          is_ex5=(ex == "cu_n4_matmul_add_matmul"),
+          bookmark_tags=btags,
+          note=desc,
+        )
+      )
+
+  # Group B: All 5 formal slot-swap controls
+  for ex, desc in examples:
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"{ex}/slot_swap",
+        group="slot_swap_5",
+        case_label=ex,
+        mode_label="slot_swap",
+        raw_capture_relpath=f"v4_25/runs/{ex}/slot_swap",
+        out_subdir=f"{ex}/slot_swap",
+        stem=f"{ex}_slot_swap",
+        is_ex5=(ex == "cu_n4_matmul_add_matmul"),
+        bookmark_tags=("EX5/TK",) if ex == "cu_n4_matmul_add_matmul" else (),
+        note=f"{desc} (slot-swap ctx0->B, ctx1->A)",
+      )
+    )
+
+  # Group C1: FOUR_MAC (all 4 subcases)
+  for sub, req_fm, note in (
+    ("default_2plus2", True, "FOUR_MAC uninjected 2+2 hard gate + partial-grant counter-evidence"),
+    ("slot_swap_2plus2", True, "FOUR_MAC slot-swap 2+2"),
+    ("reverse_submit_2plus2", True, "FOUR_MAC reverse-submit [1,0] 2+2"),
+    ("single_side_backpressure_2plus2", False, "FOUR_MAC single-side backpressure control"),
+  ):
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"four_mac_n4_2plus2/{sub}",
+        group="architecture",
+        case_label="four_mac_n4_2plus2",
+        mode_label=sub,
+        raw_capture_relpath=f"v4_25/architecture/four_mac_n4_2plus2/{sub}",
+        out_subdir=f"architecture/four_mac_n4_2plus2/{sub}",
+        stem=f"four_mac_{sub}",
+        require_four_mac=req_fm,
+        bookmark_tags=("FOUR_MAC",) if sub == "default_2plus2" else (),
+        note=note,
+      )
+    )
+
+  # Group C2: Per-instance triple L/M/D across N=1..4
+  for name, insts, btags in (
+    ("triple_lmd_n1", (0,), ("LMD/0", "Y_VISIBLE")),
+    ("triple_lmd_n2_1plus1", (0, 1), ("LMD/0", "LMD/1")),
+    ("triple_lmd_n3_2plus1", (0, 1, 2), ("LMD/0", "LMD/1", "LMD/2")),
+    ("triple_lmd_n4_2plus2", (0, 1, 2, 3), ("LMD/0", "LMD/1", "LMD/2", "LMD/3", "Y_VISIBLE")),
+  ):
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"{name}/full_pool",
+        group="architecture",
+        case_label=name,
+        mode_label="full_pool",
+        raw_capture_relpath=f"v4_25/architecture/{name}/full_pool",
+        out_subdir=f"architecture/{name}/full_pool",
+        stem=f"{name}_full_pool",
+        require_triple_instances=insts,
+        bookmark_tags=btags,
+        note=f"Per-instance triple L/M/D full-pool witness ({name})",
+      )
+    )
+
+  # Group C3: All 8 pipe_controls (Controls B, C, E, F x N=1, N=4)
+  for ctrl, note, btags in (
+    ("ctrl_b_hold_c0_mac_n1", "Control B (N=1): hold C0 MAC consume -> C2 operand write waits", ()),
+    ("ctrl_b_hold_c0_mac_n4", "Control B (N=4): hold C0 MAC consume -> C2 operand write waits", ()),
+    ("ctrl_c_hold_c0_drain_n1", "Control C (N=1): delayed C0 drain -> C2 waits for AM0 safe release", ()),
+    (
+      "ctrl_c_hold_c0_drain_n4",
+      "Control C (N=4): delayed C0 drain -> C2 waits for AM0 safe release",
+      ("LMD_DELAYED_DRAIN",),
+    ),
+    ("ctrl_e_delay_write_y0_n1", "Control E (N=1): delay Y0 write -> C1 advances, Y2 waits", ()),
+    ("ctrl_e_delay_write_y0_n4", "Control E (N=4): delay Y0 write -> C1 advances, Y2 waits", ()),
+    (
+      "ctrl_f_delay_write_final_y_n1",
+      "Control F (N=1): delayed final Y remote ACK blocks early OUTPUT_READY",
+      ("Y_VISIBLE_DELAYED",),
+    ),
+    (
+      "ctrl_f_delay_write_final_y_n4",
+      "Control F (N=4): delayed final Y remote ACK blocks early OUTPUT_READY",
+      ("Y_VISIBLE_DELAYED",),
+    ),
+  ):
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"pipe_controls/{ctrl}",
+        group="repair",
+        case_label="pipe_controls",
+        mode_label=ctrl,
+        raw_capture_relpath=f"v4_25/architecture/pipe_controls/{ctrl}",
+        out_subdir=f"architecture/pipe_controls/{ctrl}",
+        stem=ctrl,
+        bookmark_tags=btags,
+        note=note,
+      )
+    )
+
+  # Group C4: All 4 P1-05 narrowed END scope legs
+  for leg, note in (
+    ("baseline", "P1-05 baseline uninjected"),
+    ("related_store_held", "P1-05 counterexample: related store held >=250 cyc blocks C0 END"),
+    ("disjoint_p_delayed", "P1-05 positive: disjoint own prefetch delayed >=350 cyc, C0 END advances"),
+    ("peer_ctx1_move_delayed", "P1-05 positive: peer ctx1 move delayed >=350 cyc, ctx0 C0 END advances"),
+  ):
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"repair_p1_05_narrowed_end_scope/{leg}",
+        group="repair",
+        case_label="repair_p1_05_narrowed_end_scope",
+        mode_label=leg,
+        raw_capture_relpath=f"v4_25/architecture/repair_p1_05_narrowed_end_scope/{leg}",
+        out_subdir=f"architecture/repair_p1_05_narrowed_end_scope/{leg}",
+        stem=f"end_scope_{leg}",
+        bookmark_tags=("END_SCOPE",),
+        note=note,
+      )
+    )
+
+  # Group C5: All 11 continuous same-DUT cancel + 7-phase RESET + reuse points across N=1..4
+  cancel_specs = (
+    ("cancel_reset_reuse_n1", ("mid_dma_load", "active_mac")),
+    ("cancel_reset_reuse_n2", ("drain_or_mid_rvv_tail", "during_memory_backpressure")),
+    (
+      "cancel_reset_reuse_n3",
+      (
+        "during_matrix_last_use_hold",
+        "cross_line_split_preload",
+        "preload_partial_write",
+        "w6_backpressure",
+      ),
+    ),
+    (
+      "cancel_reset_reuse_n4_bilateral",
+      ("ctx0_first_cancel", "ctx1_first_cancel", "bilateral_simultaneous_cancel_and_poison"),
+    ),
+  )
+  for cdir, cps in cancel_specs:
+    for cp in cps:
+      roster.append(
+        DerivedRunSpec(
+          run_id=f"{cdir}/{cp}",
+          group="architecture",
+          case_label=cdir,
+          mode_label=cp,
+          raw_capture_relpath=f"v4_25/architecture/{cdir}/{cp}",
+          out_subdir=f"architecture/{cdir}/{cp}",
+          stem=f"{cdir}_{cp}",
+          bookmark_tags=("CANCEL_REUSE",),
+          note=f"Continuous same-DUT cancel + 7-phase RESET + Gen2 reuse + late-echo rejection ({cp})",
+        )
+      )
+
+  # Group C6: Remaining R5 repairs, AT-01, AT-03, AT-06 N=4 triad, and all 7 generalization families
+  extra_arch = (
+    (
+      "repair",
+      "repair_p1_01_dynamic_order_and_select",
+      "order_pq",
+      False,
+      False,
+      (),
+      "P1-01 dynamic order P->Q",
+    ),
+    (
+      "repair",
+      "repair_p1_01_dynamic_order_and_select",
+      "order_qp",
+      False,
+      False,
+      (),
+      "P1-01 dynamic order Q->P (same ELF)",
+    ),
+    (
+      "repair",
+      "repair_p1_03_independent_first_group",
+      "kloop_fg1",
+      False,
+      False,
+      (),
+      "P1-03 independent first_group=1",
+    ),
+    (
+      "repair",
+      "repair_p1_04_n1_dual_am_no_selector",
+      "n1_dual_am",
+      False,
+      False,
+      (),
+      "P1-04 N=1 dual AM without selector",
+    ),
+    (
+      "repair",
+      "repair_p2_01_last_use_w1_reclaim",
+      "n3_peer_wake",
+      False,
+      False,
+      ("LAST_USE",),
+      "P2-01 N=3 MATRIX_LAST_USE peer wake in RVV tail",
+    ),
+    (
+      "repair",
+      "repair_w4_cross_path_ordering",
+      "ex5_raw_triad",
+      False,
+      False,
+      (),
+      "W4 cross-path RAW triad (sw->vle32, vse16->lhu, sh->vle16)",
+    ),
+    (
+      "architecture",
+      "at01_v4_single_ctx_multi_vme",
+      "n4",
+      False,
+      False,
+      (),
+      "AT-01 N=4 single-Context 2-VME MAC overlap",
+    ),
+    (
+      "architecture",
+      "at03_v4_custom_fusion_and_general_programs",
+      "non_builtin_affine_inplace",
+      False,
+      False,
+      (),
+      "AT-03 non-builtin affine 3x-1.5 fusion",
+    ),
+    (
+      "architecture",
+      "at06_v4_original_rvv_functional_and_overlap",
+      "n4_at06a_tail_diffcfg",
+      False,
+      False,
+      (),
+      "AT-06a original RVV tail mask + differing vtype/LMUL",
+    ),
+    (
+      "architecture",
+      "at06_v4_original_rvv_functional_and_overlap",
+      "n4_at06b_same_owner_overlap",
+      False,
+      False,
+      (),
+      "AT-06b same-owner RVV + independent matrix overlap",
+    ),
+    (
+      "architecture",
+      "at06_v4_original_rvv_functional_and_overlap",
+      "n4_at06c_cross_ctx_fake_overlap",
+      False,
+      False,
+      (),
+      "AT-06c counterexample: cross-Context non-overlap control",
+    ),
+    (
+      "architecture",
+      "gen_ex5_stage2_local_preload_control",
+      "dual",
+      True,
+      True,
+      ("EX5/TK",),
+      "Ex5 Stage-2 local-PRELOAD control (512-elem table)",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "left_local_vrf",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV left local VRF",
+    ),
+    ("architecture", "gen_chained_matmul_ab_c", "vrf_chain", False, False, (), "Gen §5.4 chained (A@B)@C"),
+    (
+      "architecture",
+      "gen_confluence_ab_plus_cd",
+      "confluence",
+      False,
+      False,
+      (),
+      "Gen §5.4 confluence (A@B)+(C@D)",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_matmul_alt_layout",
+      "ctx0",
+      False,
+      False,
+      (),
+      "Gen §5.4 Ex5 alternate layout",
+    ),
+    (
+      "architecture",
+      "gen_non_builtin_affine_and_ex3_ex4_controls",
+      "ex3_serial_vrf_ctrl",
+      False,
+      False,
+      (),
+      "Ex3 serial VRF control",
+    ),
+    (
+      "architecture",
+      "gen_non_builtin_affine_and_ex3_ex4_controls",
+      "ex4_pure_matmul_ctrl",
+      False,
+      False,
+      (),
+      "Ex4 pure-matmul control",
+    ),
+    (
+      "architecture",
+      "gen_non_square_two_axis_and_tail_12x11x5",
+      "tail_12x11x5",
+      False,
+      False,
+      (),
+      "Gen §5.4 tail 12x11x5 (exact 660 MACs)",
+    ),
+  )
+  for grp, case_n, sub, is_ex5, s2p, btags, note in extra_arch:
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"{case_n}/{sub}",
+        group=grp,
+        case_label=case_n,
+        mode_label=sub,
+        raw_capture_relpath=f"v4_25/architecture/{case_n}/{sub}",
+        out_subdir=f"architecture/{case_n}/{sub}",
+        stem=f"{case_n}_{sub}",
+        is_ex5=is_ex5,
+        stage2_preload=s2p,
+        bookmark_tags=btags,
+        note=note,
+      )
+    )
+
+  # Group D: Representative V4-26 facts-only profile & peak witnesses across EVERY family
+  profile_runs = (
+    (
+      "dense_steady/B_serial/cold/rep1",
+      "dense_steady",
+      "B_serial_cold_rep1",
+      None,
+      False,
+      (),
+      "Dense steady B (v4 N=1) cold rep1",
+    ),
+    (
+      "dense_steady/N4_dual_interleaved/cold/rep1",
+      "dense_steady",
+      "N4_dual_interleaved_cold_rep1",
+      None,
+      False,
+      (),
+      "Dense steady N=4 dual interleaved cold rep1",
+    ),
+    (
+      "dense_steady/N4_dual_interleaved/warm/rep1",
+      "dense_steady",
+      "N4_dual_interleaved_warm_rep1",
+      None,
+      False,
+      (),
+      "Dense steady N=4 dual interleaved warm rep1",
+    ),
+    (
+      "dense_steady/N4_dual_2x_scale/cold/rep1",
+      "dense_steady",
+      "N4_dual_2x_scale_cold_rep1",
+      None,
+      False,
+      (),
+      "Segregated N=4 2x-work scaling cold rep1",
+    ),
+    (
+      "ablation/serial/cold/rep1",
+      "ablation",
+      "serial_cold_rep1",
+      None,
+      True,
+      (),
+      "4-cell ablation: serial (Q3=0)",
+    ),
+    (
+      "ablation/operand_double_only/cold/rep1",
+      "ablation",
+      "operand_double_only_cold_rep1",
+      None,
+      True,
+      (),
+      "4-cell ablation: L/M only (Q3=0)",
+    ),
+    (
+      "ablation/am_double_only/cold/rep1",
+      "ablation",
+      "am_double_only_cold_rep1",
+      None,
+      True,
+      (),
+      "4-cell ablation: M/D only (Q3=0)",
+    ),
+    (
+      "ablation/both_double/cold/rep1",
+      "ablation",
+      "both_double_cold_rep1",
+      (0,),
+      False,
+      (),
+      "4-cell ablation: both double-buffered (Q3 non-empty on leased inst 0)",
+    ),
+    (
+      "control_mfe_prefetch/n1_serial/cold/rep1",
+      "control_mfe_prefetch",
+      "n1_serial_cold_rep1",
+      None,
+      False,
+      (),
+      "MFE prefetch control: N=1 serial",
+    ),
+    (
+      "control_mfe_prefetch/n1_prefetched/cold/rep1",
+      "control_mfe_prefetch",
+      "n1_prefetched_cold_rep1",
+      None,
+      False,
+      (),
+      "MFE prefetch control: N=1 prefetched",
+    ),
+    (
+      "control_w1_last_use/n3_whole_task/cold/rep1",
+      "control_w1_last_use",
+      "n3_whole_task_cold_rep1",
+      None,
+      False,
+      ("LAST_USE_WHOLE",),
+      "W1 last-use counterexample: old whole-task hold (N=3)",
+    ),
+    (
+      "control_w1_last_use/n3_last_use/cold/rep1",
+      "control_w1_last_use",
+      "n3_last_use_cold_rep1",
+      None,
+      False,
+      ("LAST_USE",),
+      "W1 last-use matched positive: early release (N=3)",
+    ),
+    (
+      "fused/A_nonfused/cold/rep1",
+      "fused",
+      "A_nonfused_cold_rep1",
+      None,
+      False,
+      (),
+      "Legacy A (cs1_c2) non-fused 3-block baseline (N/A V4 probes)",
+    ),
+    (
+      "fused/N4_fused/cold/rep1",
+      "fused",
+      "N4_fused_cold_rep1",
+      None,
+      False,
+      (),
+      "v4 N=4 fused 3-block ReLU",
+    ),
+    (
+      "short_tail/N4_batch/cold/rep1",
+      "short_tail",
+      "N4_batch_cold_rep1",
+      None,
+      False,
+      (),
+      "Short-tail 12x11x5 dual wave N=4",
+    ),
+    (
+      "rvv_steady/N4_dual/cold/rep1",
+      "rvv_steady",
+      "N4_dual_cold_rep1",
+      None,
+      False,
+      (),
+      "Original RVV steady 4096-elem dual N=4",
+    ),
+    (
+      "dual_contention/N4_dual/cold/rep1",
+      "dual_contention",
+      "N4_dual_cold_rep1",
+      None,
+      False,
+      (),
+      "Dual-Context contention N=4",
+    ),
+  )
+  for rel, case_n, mode_n, req_tr, req_empty, btags, note in profile_runs:
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"profile/{rel}",
+        group="profile",
+        case_label=case_n,
+        mode_label=mode_n,
+        raw_capture_relpath=f"v4_26/profile/runs/{rel}",
+        out_subdir=f"profile/{case_n}/{mode_n}",
+        stem=f"prof_{case_n}_{mode_n}",
+        require_triple_instances=req_tr,
+        require_empty_triple=req_empty,
+        bookmark_tags=btags,
+        note=note,
+      )
+    )
+
+  # Peak diagnosis representatives (REACHED + NOT_REACHED + N=3 inst 2 + N=4 inst 0 & inst 3)
+  peak_runs = (
+    ("cu_c2_n3_vme2_tk2_peak_q", "Peak diagnosis: historical N=3 instance 2 (peak_q)"),
+    ("cu_c2_n4_vme3_tk2_peak_q", "Peak diagnosis: N=4 instance 3 (peak_q)"),
+    ("cu_c2_n4_vme0_tk2_peak_q", "Peak diagnosis: N=4 instance 0 single-slot (peak_q)"),
+    ("cu_c2_n4_vme3_tk2_peak_p", "Peak diagnosis: N=4 instance 3 NOT_REACHED attribution (peak_p)"),
+  )
+  for pid, note in peak_runs:
+    roster.append(
+      DerivedRunSpec(
+        run_id=f"peak/{pid}",
+        group="peak",
+        case_label="peak",
+        mode_label=pid,
+        raw_capture_relpath=f"v4_26/profile/peak/{pid}",
+        out_subdir=f"profile/peak/{pid}",
+        stem=pid,
+        note=note,
+      )
+    )
+
+  return roster
+
+
+def _copy_regular_tree(src: Path, dst: Path, *, exclude_dirs: frozenset[str] = frozenset()) -> None:
+  """Copy directory tree strictly as regular files (zero symlinks)."""
+  for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+    dirnames[:] = sorted(d for d in dirnames if d not in exclude_dirs)
+    rel_dir = Path(dirpath).relative_to(src)
+    (dst / rel_dir).mkdir(parents=True, exist_ok=True)
+    for fn in sorted(filenames):
+      sp = Path(dirpath) / fn
+      if sp.is_symlink() or not sp.is_file():
+        continue
+      dp = dst / rel_dir / fn
+      shutil.copyfile(sp, dp)
+
+
+def _stage_repo_snapshot(out_root: Path) -> None:
+  """Bundle minimal zero-repo-mount replay closure into `<out>/tools/repo_snapshot/` (B3 + R2-C3)."""
+  snap = out_root / "tools/repo_snapshot"
+  snap.mkdir(parents=True, exist_ok=True)
+  shutil.copyfile(REPO_ROOT / ".prettierignore", snap / ".prettierignore")
+  _copy_regular_tree(
+    REPO_ROOT / "pipeline_validator",
+    snap / "pipeline_validator",
+    exclude_dirs=frozenset({"__pycache__", "tests", ".pytest_cache", ".mypy_cache"}),
+  )
+  for init_rel in ("hardware/__init__.py", "hardware/coral_nexus/__init__.py"):
+    src = REPO_ROOT / init_rel
+    if src.is_file():
+      dst = snap / init_rel
+      dst.parent.mkdir(parents=True, exist_ok=True)
+      shutil.copyfile(src, dst)
+  for sub in ("configs", "env", "kernels", "patches", "protocol", "rtl", "scripts", "sim", "verification"):
+    _copy_regular_tree(
+      REPO_ROOT / f"hardware/coral_nexus/{sub}",
+      snap / f"hardware/coral_nexus/{sub}",
+      exclude_dirs=frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".lake", "formal"}),
+    )
+  # Include the 7 formal CU `.lean` specification files hashed by `cu_freeze.run("verify")`!
+  formal_cu_src = REPO_ROOT / "hardware/coral_nexus/verification/formal/cu"
+  if formal_cu_src.is_dir():
+    _copy_regular_tree(
+      formal_cu_src,
+      snap / "hardware/coral_nexus/verification/formal/cu",
+      exclude_dirs=frozenset({"__pycache__", ".lake"}),
+    )
+
+
+def _write_replay_offline_script(out_root: Path) -> None:
+  """Write standalone zero-repo-mount offline replay entrypoint into `<out>/tools/replay_offline.py`."""
+  script = '''#!/usr/bin/env python3
+"""Standalone zero-repo-mount offline replay entrypoint for Coral Nexus V4-27 archive."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def main(argv: list[str] | None = None) -> int:
+  archive_root = Path(__file__).resolve().parent.parent
+  snap = archive_root / "tools" / "repo_snapshot"
+  # Isolate sys.path so imports resolve strictly from inside the unpacked archive!
+  sys.path.insert(0, str(snap))
+
+  from hardware.coral_nexus.verification.checkers.cu_v4_archive_verifier import (
+    verify_derived_and_archive,
+  )
+
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--external-witness", type=Path, required=True)
+  ap.add_argument("--witness-sha256", required=True)
+  ap.add_argument("--compare-receipt", action="store_true")
+  ap.add_argument("--skip-sub-verifiers", action="store_true")
+  args = ap.parse_args(argv)
+
+  receipt, rc = verify_derived_and_archive(
+    archive_root,
+    external_witness_path=args.external_witness,
+    external_witness_sha256=args.witness_sha256,
+    trace_processor_bin=archive_root / "tools" / "trace_processor_shell",
+    objdump_bin=archive_root / "tools" / "llvm-objdump",
+    run_sub_verifiers=not args.skip_sub_verifiers,
+    require_full_archive_sections=True,
+    compare_receipt_path=(archive_root / "receipt.json") if args.compare_receipt else None,
+  )
+  sys.stdout.write(
+    json.dumps(
+      {
+        "verdict": receipt["verdict"],
+        "exit_code": receipt["exit_code"],
+        "review_state": receipt["review_state"],
+        "manifest_counts": receipt["manifest_counts"],
+        "derived_counts": receipt["derived_counts"],
+        "sub_receipts": receipt["sub_receipts"],
+        "errors": receipt["errors"][:10],
+      },
+      indent=2,
+      sort_keys=True,
+    )
+    + "\\n"
+  )
+  return rc
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
+'''
+  rp = out_root / "tools/replay_offline.py"
+  if rp.exists():
+    os.chmod(rp, 0o755)
+  rp.write_text(script, encoding="utf-8")
+  os.chmod(rp, 0o555)
+
+
+def _stage_formal_evidence(out_root: Path, coi_r2_dir: Path, v4_24_dir: Path) -> None:
+  """Copy V4-24 3-layer LeanHardware audit + V4-26 coi_r2 reports into `<out>/formal/`."""
+  coi_dst = out_root / "formal/coi_r2"
+  coi_dst.mkdir(parents=True, exist_ok=True)
+  for src_rel, dst_name in (
+    ("v4_n1/v4_n1_coi_report.json", "v4_n1_coi_report.json"),
+    ("v4_n4/v4_n4_coi_report.json", "v4_n4_coi_report.json"),
+    ("v4_n1_mut/v4_n1_mutant_coi_report.json", "v4_n1_mutant_coi_report.json"),
+  ):
+    sp = coi_r2_dir / src_rel
+    if not sp.is_file():
+      raise FileNotFoundError(f"missing COI report: {sp}")
+    shutil.copyfile(sp, coi_dst / dst_name)
+
+  v24_dst = out_root / "formal/v4_24"
+  v24_dst.mkdir(parents=True, exist_ok=True)
+  for src_rel, dst_rel in (
+    ("formal/audit.json", "audit.json"),
+    ("receipt.json", "receipt.json"),
+    ("formal/leaf_green/cold/audit.json", "leaf_green_cold_audit.json"),
+    ("formal/leaf_green/cold/result.json", "leaf_green_cold_result.json"),
+    ("formal/leaf_green/cold/proof.json", "leaf_green_cold_proof.json"),
+    ("formal/leaf_green/cold/build.json", "leaf_green_cold_build.json"),
+  ):
+    sp = v4_24_dir / src_rel
+    if not sp.is_file():
+      raise FileNotFoundError(f"missing V4-24 formal artifact: {sp}")
+    shutil.copyfile(sp, v24_dst / dst_rel)
+  mut_dst = v24_dst / "mutants_rtl"
+  mut_dst.mkdir(parents=True, exist_ok=True)
+  for mp in sorted((v4_24_dir / "formal/mutants_rtl").glob("*/run/cold/result.json")):
+    shutil.copyfile(mp, mut_dst / f"{mp.parents[2].name}_result.json")
+  spec_dst = v24_dst / "mutants_spec"
+  spec_dst.mkdir(parents=True, exist_ok=True)
+  for sp in sorted((v4_24_dir / "formal/mutants_spec").glob("*.log")):
+    shutil.copyfile(sp, spec_dst / sp.name)
+
+
+def _extract_run_bookmarks(
+  spec: DerivedRunSpec, facts: Mapping[str, Any], ex5_table: Mapping[str, Any] | None, root: Path
+) -> list[dict[str, Any]]:
+  """Extract structured positive + counter-evidence bookmarks with exact raw file:line & SHA-256."""
+  bms: list[dict[str, Any]] = []
+  stall_meta = facts["stall_meta"]
+  mfe_meta = facts["mfe_meta"]
+  svc_meta = facts["services_meta"]
+
+  def _find_stall_line(edge: int, inst: int) -> int:
+    for rec in facts["agg_lmd"].values():
+      if rec["edge"] == edge and rec["instance"] == inst and rec.get("raw_lines"):
+        return int(rec["raw_lines"][0])
+    return 2
+
+  # 1. FOUR_MAC positive + partial-grant counter-evidence
+  if "FOUR_MAC" in spec.bookmark_tags and facts["raw_four_mac_edges"]:
+    e0 = int(facts["raw_four_mac_edges"][0])
+    bms.append(
+      {
+        "bookmark": "FOUR_MAC",
+        "family": "FOUR_MAC",
+        "kind": "positive",
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "run": spec.run_id,
+        "edge": e0,
+        "track": "VME 0..3 / M",
+        "owner": "ctx0_gen0+ctx1_gen0",
+        "instance": "0,1,2,3",
+        "phase": "2+2_shared_grant",
+        "chain": None,
+        "pc": None,
+        "tag": None,
+        "summary": (
+          f"Same-edge 4-instance effective PE MAC handshake "
+          f"({len(facts['raw_four_mac_edges'])} total beats, first edge={e0})"
+        ),
+        "raw_file": stall_meta["relpath"],
+        "compressed": stall_meta["compressed"],
+        "raw_line": _find_stall_line(e0, 0),
+        "line_index": 0,
+        "raw_sha256": stall_meta["sha256"],
+      }
+    )
+    if facts["raw_partial_grant_samples"]:
+      ps = facts["raw_partial_grant_samples"][0]
+      pe = int(ps["edge"])
+      bms.append(
+        {
+          "bookmark": "FOUR_MAC_PARTIAL_GRANT",
+          "family": "FOUR_MAC_PARTIAL_GRANT",
+          "kind": "counterexample",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": pe,
+          "track": "VME 0..3 / M",
+          "owner": "ctx0_gen0+ctx1_gen0",
+          "instance": ",".join(str(x) for x in ps["missing_instances"]),
+          "phase": "2+2_shared_grant",
+          "chain": None,
+          "pc": None,
+          "tag": None,
+          "summary": (
+            f"Full 0xF grant window with <4 active MACs: active={ps['active_mac_instances']}, "
+            f"missing={ps['missing_instances']}, stalls={ps['missing_stall_bits']}"
+          ),
+          "raw_file": stall_meta["relpath"],
+          "compressed": stall_meta["compressed"],
+          "raw_line": _find_stall_line(
+            pe, ps["active_mac_instances"][0] if ps["active_mac_instances"] else 0
+          ),
+          "line_index": 0,
+          "raw_sha256": stall_meta["sha256"],
+        }
+      )
+
+  # 2. LMD/0..3 positive + stitched-only / wrong-instance counter-evidence
+  for i in range(4):
+    tag = f"LMD/{i}"
+    if tag in spec.bookmark_tags:
+      hit = next(((sc, e) for sc, e in facts["raw_triple_lmd"] if sc.endswith(f"|inst={i}")), None)
+      if hit is not None:
+        sc, te = hit
+        bms.append(
+          {
+            "bookmark": tag,
+            "family": tag,
+            "kind": "positive",
+            "case": spec.case_label,
+            "mode": spec.mode_label,
+            "run": spec.run_id,
+            "edge": te,
+            "track": f"VME {i} / L,M,D",
+            "owner": sc.split("|")[2].replace("owner=", ""),
+            "instance": i,
+            "phase": sc.split("|")[3],
+            "chain": "block0+1+2",
+            "pc": None,
+            "tag": None,
+            "summary": f"Single-edge triple L(C2) & M(C1) & D(C0) on physical VME {i} ({sc})",
+            "raw_file": stall_meta["relpath"],
+            "compressed": stall_meta["compressed"],
+            "raw_line": _find_stall_line(te, i),
+            "line_index": 0,
+            "raw_sha256": stall_meta["sha256"],
+          }
+        )
+  if spec.run_id == "triple_lmd_n4_2plus2/full_pool":
+    if facts["raw_lmd_stitched_only"]:
+      st0 = facts["raw_lmd_stitched_only"][0]
+      bms.append(
+        {
+          "bookmark": "LMD_STITCHED_ONLY",
+          "family": "LMD_STITCHED_ONLY",
+          "kind": "counterexample",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": int(st0["lm_edge"]),
+          "track": f"VME {st0['instance']} / L,M,D",
+          "owner": None,
+          "instance": int(st0["instance"]),
+          "phase": None,
+          "chain": None,
+          "pc": None,
+          "tag": None,
+          "summary": (
+            f"Non-simultaneous pairwise-only L&M@{st0['lm_edge']} vs M&D@{st0['md_edge']} "
+            f"(gap={st0.get('edge_gap', abs(int(st0['lm_edge']) - int(st0['md_edge'])))} edges) "
+            f"on VME {st0['instance']} (explicitly NEVER stitched into triple L/M/D)"
+          ),
+          "raw_file": stall_meta["relpath"],
+          "compressed": stall_meta["compressed"],
+          "raw_line": _find_stall_line(int(st0["lm_edge"]), int(st0["instance"])),
+          "line_index": 0,
+          "raw_sha256": stall_meta["sha256"],
+        }
+      )
+    if facts["raw_lmd_wrong_inst"]:
+      wi0 = facts["raw_lmd_wrong_inst"][0]
+      bms.append(
+        {
+          "bookmark": "LMD_WRONG_INSTANCE",
+          "family": "LMD_STITCHED_ONLY",
+          "kind": "counterexample",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": int(wi0["edge"]),
+          "track": "VME 0..3 / L,M,D",
+          "owner": None,
+          "instance": f"L:{wi0['l2_instances']}/MD:{wi0['md_instances']}",
+          "phase": None,
+          "chain": None,
+          "pc": None,
+          "tag": None,
+          "summary": (
+            f"Cross-instance L(C2) on {wi0['l2_instances']} vs M&D on {wi0['md_instances']} "
+            "(NEVER stitched across instances)"
+          ),
+          "raw_file": stall_meta["relpath"],
+          "compressed": stall_meta["compressed"],
+          "raw_line": _find_stall_line(int(wi0["edge"]), wi0["l2_instances"][0]),
+          "line_index": 0,
+          "raw_sha256": stall_meta["sha256"],
+        }
+      )
+  if "LMD_DELAYED_DRAIN" in spec.bookmark_tags:
+    # Control C: delayed C0 drain -> C2 waits for AM0 safe release
+    d_rec = next((r for r in facts["agg_lmd"].values() if r["name"] == "CU.D"), None)
+    if d_rec is not None:
+      bms.append(
+        {
+          "bookmark": "LMD_DELAYED_DRAIN_AM0_WAIT",
+          "family": "LMD_DELAYED_DRAIN_AM0_WAIT",
+          "kind": "counterexample",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": int(d_rec["edge"]),
+          "track": f"VME {d_rec['instance']} / D",
+          "owner": d_rec["owner"],
+          "instance": int(d_rec["instance"]),
+          "phase": None,
+          "chain": int(d_rec["chain"]),
+          "pc": None,
+          "tag": None,
+          "summary": (
+            "Control C delayed C0 drain proving C2 waits for AM0 safe release (zero AM0 preemption)"
+          ),
+          "raw_file": stall_meta["relpath"],
+          "compressed": stall_meta["compressed"],
+          "raw_line": int(d_rec["raw_lines"][0]),
+          "line_index": 0,
+          "raw_sha256": stall_meta["sha256"],
+        }
+      )
+
+  # 3. EX5/TK bookmarks (first (0,0), last (15,31), k=15/16 (0,15)/(0,16), off-diagonal (3,19))
+  if "EX5/TK" in spec.bookmark_tags and ex5_table is not None:
+    w4_src = ex5_table["sources"]["w4_payload"]
+    for okey, bm_map in sorted(ex5_table["bookmarks"].items()):
+      for coord_lbl in ("(0,0)", "(15,31)", "(0,15)", "(0,16)", "(3,19)"):
+        rec = bm_map.get(coord_lbl)
+        if rec is None:
+          continue
+        bms.append(
+          {
+            "bookmark": f"EX5/TK/{okey}{coord_lbl}",
+            "family": "EX5/TK",
+            "kind": "positive",
+            "case": spec.case_label,
+            "mode": spec.mode_label,
+            "run": spec.run_id,
+            "edge": int(rec["sh_vis_edge"]),
+            "track": "Frame / W4",
+            "owner": okey,
+            "instance": None,
+            "phase": "stage1->transpose->stage2",
+            "chain": "C2+C3",
+            "pc": None,
+            "tag": None,
+            "summary": (
+              f"Ex5 {okey} {coord_lbl}: C={rec['c_hw_hex']}@{rec['c_vis_edge']} + D={rec['d_hw_hex']} "
+              f"-> T={rec['t_hw_hex']}@{rec['t_vis_edge']} -> lhu@{rec['lhu_rsp_edge']} "
+              f"-> sh TK={rec['tk_hw_hex']}@{rec['sh_vis_edge']} -> TK_rd@{rec['tk_read_rsp_edges']} "
+              f"-> C2@{rec['c2_compute_first_edge']}/C3@{rec['c3_compute_first_edge']} "
+              f"-> Y={rec['y_hw_hex']}@{rec['y_vis_edge']}"
+            ),
+            "raw_file": w4_src["relpath"],
+            "compressed": w4_src["compressed"],
+            "raw_line": int(rec["sh_vis_line"]),
+            "line_index": 0,
+            "raw_sha256": w4_src["sha256"],
+          }
+        )
+
+  # 4. END_SCOPE positive & held counter-evidence
+  if "END_SCOPE" in spec.bookmark_tags and facts["end_retire_by_owner_chain"]:
+    first_k, first_v = sorted(facts["end_retire_by_owner_chain"].items())[0]
+    is_held = spec.mode_label == "related_store_held"
+    bms.append(
+      {
+        "bookmark": "END_SCOPE_HELD" if is_held else f"END_SCOPE/{spec.mode_label}",
+        "family": "END_SCOPE_HELD" if is_held else "END_SCOPE",
+        "kind": "counterexample" if is_held else "positive",
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "run": spec.run_id,
+        "edge": int(first_v["edge"]),
+        "track": "VME 0 / lease",
+        "owner": first_k.split("_ch")[0],
+        "instance": 0,
+        "phase": None,
+        "chain": int(first_k.split("_ch")[1]),
+        "pc": None,
+        "tag": None,
+        "summary": spec.note,
+        "raw_file": first_v["raw_file"],
+        "compressed": first_v["compressed"],
+        "raw_line": int(first_v["raw_line"]),
+        "line_index": 0,
+        "raw_sha256": first_v["raw_sha256"],
+      }
+    )
+
+  # 5. LAST_USE positive & whole-task / mid-phase counter-evidence
+  if "LAST_USE" in spec.bookmark_tags and facts["last_use_milestones"]:
+    lu = facts["last_use_milestones"][0]
+    bms.append(
+      {
+        "bookmark": "LAST_USE"
+        if spec.run_id == "repair_p2_01_last_use_w1_reclaim/n3_peer_wake"
+        else f"LAST_USE/{spec.run_id}",
+        "family": "LAST_USE",
+        "kind": "positive",
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "run": spec.run_id,
+        "edge": int(lu["edge"]),
+        "track": f"Task ctx{lu['ctx_slot']} (W1/phase/retire)",
+        "owner": lu["owner"],
+        "instance": None,
+        "phase": "post_final_matrix_phase",
+        "chain": None,
+        "pc": None,
+        "tag": None,
+        "summary": (
+          f"MATRIX_LAST_USE commit at edge {lu['edge']} "
+          f"(reserved_pairs={lu['reserved_pairs']}, free_pairs={lu['free_pairs']})"
+        ),
+        "raw_file": lu["raw_file"],
+        "compressed": lu["compressed"],
+        "raw_line": int(lu["raw_line"]),
+        "line_index": 0,
+        "raw_sha256": lu["raw_sha256"],
+      }
+    )
+    if spec.run_id == "cu_n4_matmul_add_matmul/dual":
+      # Ex5 Stage-1/Stage-2 mid-phase no-release counter-evidence
+      rel_ev = next((w for w in facts["w1_dut_events"] if w["event_kind"] == "tile_phase_release"), None)
+      if rel_ev is not None:
+        bms.append(
+          {
+            "bookmark": "LAST_USE_EX5_MID_PHASE_NO_RELEASE",
+            "family": "LAST_USE_COUNTEREXAMPLE",
+            "kind": "counterexample",
+            "case": spec.case_label,
+            "mode": spec.mode_label,
+            "run": spec.run_id,
+            "edge": int(rel_ev["edge"]),
+            "track": "Task ctx0 (W1/phase/retire)",
+            "owner": "ctx0_gen0",
+            "instance": None,
+            "phase": "stage1_release_only",
+            "chain": None,
+            "pc": None,
+            "tag": None,
+            "summary": (
+              "Ex5 Stage-1 boundary emits lease tile_phase_release only "
+              "(ZERO mid-phase MATRIX_LAST_USE before Stage-2)"
+            ),
+            "raw_file": rel_ev["raw_file"],
+            "compressed": rel_ev["compressed"],
+            "raw_line": int(rel_ev["raw_line"]),
+            "line_index": 0,
+            "raw_sha256": rel_ev["raw_sha256"],
+          }
+        )
+  if "LAST_USE_WHOLE" in spec.bookmark_tags and facts["w1_dut_events"]:
+    w0 = facts["w1_dut_events"][-1]
+    bms.append(
+      {
+        "bookmark": "LAST_USE_WHOLE_TASK_CONTROL",
+        "family": "LAST_USE_COUNTEREXAMPLE",
+        "kind": "counterexample",
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "run": spec.run_id,
+        "edge": int(w0["edge"]),
+        "track": "Task ctx0 (W1/phase/retire)",
+        "owner": "ctx0_gen0",
+        "instance": None,
+        "phase": "whole_task_hold",
+        "chain": None,
+        "pc": None,
+        "tag": None,
+        "summary": (
+          "Matched N=3 whole-task hold control "
+          "(ZERO MATRIX_LAST_USE commits; peer waits until full retirement)"
+        ),
+        "raw_file": w0["raw_file"],
+        "compressed": w0["compressed"],
+        "raw_line": int(w0["raw_line"]),
+        "line_index": 0,
+        "raw_sha256": w0["raw_sha256"],
+      }
+    )
+
+  # 6. CANCEL_REUSE positive + late-echo rejection counter-evidence
+  if "CANCEL_REUSE" in spec.bookmark_tags and isinstance(facts.get("cancel_anchors"), Mapping):
+    ca = facts["cancel_anchors"]
+    ce_trig = int(ca.get("cancel_trigger", 1))
+    bms.append(
+      {
+        "bookmark": "CANCEL_REUSE"
+        if spec.run_id == "cancel_reset_reuse_n4_bilateral/bilateral_simultaneous_cancel_and_poison"
+        else f"CANCEL_REUSE/{spec.mode_label}",
+        "family": "CANCEL_REUSE",
+        "kind": "positive",
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "run": spec.run_id,
+        "edge": ce_trig,
+        "track": "Boundary / Reset",
+        "owner": "gen1->reset->gen2",
+        "instance": None,
+        "phase": "7_phase_reset_continuous",
+        "chain": None,
+        "pc": None,
+        "tag": None,
+        "summary": (
+          f"Same-DUT continuous cancel@{ce_trig} -> 7-phase RESET "
+          f"-> Gen2 install@{ca.get('gen2_install_e_plus_1')} "
+          f"-> Gen2 complete@{ca.get('gen2_complete')} "
+          f"(port_reset_called={svc_meta.get('port_reset_called')})"
+        ),
+        "raw_file": svc_meta["relpath"],
+        "compressed": None,
+        "raw_line": 1,
+        "line_index": 0,
+        "raw_sha256": svc_meta["sha256"],
+      }
+    )
+    le_edge = ca.get("late_echo_inject")
+    if isinstance(le_edge, int):
+      bms.append(
+        {
+          "bookmark": "CANCEL_LATE_ECHO_REJECTED"
+          if spec.run_id == "cancel_reset_reuse_n4_bilateral/bilateral_simultaneous_cancel_and_poison"
+          else f"CANCEL_LATE_ECHO_REJECTED/{spec.mode_label}",
+          "family": "CANCEL_LATE_ECHO_REJECTED",
+          "kind": "counterexample",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": le_edge,
+          "track": "Boundary / Reset",
+          "owner": "stale_gen1_rejected_by_gen2",
+          "instance": None,
+          "phase": "post_reset_gen2",
+          "chain": None,
+          "pc": None,
+          "tag": None,
+          "summary": (
+            f"Late stale Gen-1 echo injected@{le_edge} rejected (late_echoes={facts.get('late_echoes')})"
+          ),
+          "raw_file": svc_meta["relpath"],
+          "compressed": None,
+          "raw_line": 1,
+          "line_index": 0,
+          "raw_sha256": svc_meta["sha256"],
+        }
+      )
+
+  # 7. Y_VISIBLE positive (admit -> store -> MFE -> remote_ack -> OUTPUT_READY) & delayed-ACK CE
+  if ("Y_VISIBLE" in spec.bookmark_tags or "Y_VISIBLE_DELAYED" in spec.bookmark_tags) and facts[
+    "mfe_out_moves"
+  ]:
+    last_out = max(
+      (m for m in facts["mfe_out_moves"] if m.get("remote_ack") is not None),
+      key=lambda m: int(m["remote_ack"]),
+      default=None,
+    )
+    if last_out is not None:
+      is_del = "Y_VISIBLE_DELAYED" in spec.bookmark_tags
+      bms.append(
+        {
+          "bookmark": "Y_VISIBLE_ACK_DELAYED"
+          if is_del
+          else (
+            "Y_VISIBLE"
+            if spec.run_id == "triple_lmd_n4_2plus2/full_pool"
+            else f"Y_VISIBLE/{spec.case_label}"
+          ),
+          "family": "Y_VISIBLE_ACK_DELAYED" if is_del else "Y_VISIBLE",
+          "kind": "counterexample" if is_del else "positive",
+          "case": spec.case_label,
+          "mode": spec.mode_label,
+          "run": spec.run_id,
+          "edge": int(last_out["remote_ack"]),
+          "track": f"MFE ctx{last_out['owner'][0]} outbound",
+          "owner": f"ctx{last_out['owner'][0]}_gen{last_out['owner'][1]}",
+          "instance": None,
+          "phase": "outbound_publish",
+          "chain": None,
+          "pc": None,
+          "tag": last_out["txn_id"],
+          "summary": (
+            f"first_admit@{facts['first_admit_edge']} -> submit@{last_out['submit']} -> "
+            f"local_close@{last_out['local_close']} -> remote_ack@{last_out['remote_ack']} -> "
+            f"wait_release@{last_out['wait_release']} -> OUTPUT_READY@{facts['output_ready_by_owner']}"
+          ),
+          "raw_file": mfe_meta["relpath"],
+          "compressed": mfe_meta["compressed"],
+          "raw_line": int(last_out["remote_ack_line"]),
+          "line_index": 0,
+          "raw_sha256": mfe_meta["sha256"],
+        }
+      )
+
+  return bms
+
+
+def _render_derived_readme(
+  out_root: Path,
+  run_records: Sequence[Mapping[str, Any]],
+  bookmarks: Sequence[Mapping[str, Any]],
+  ex5_ce: Mapping[str, Any],
+  v25_receipt: Mapping[str, Any],
+  v26_receipt: Mapping[str, Any],
+  v24_formal: Mapping[str, Any],
+  coi_reports: Mapping[str, Mapping[str, Any]],
+) -> str:
+  """Render human-first Chinese landing page `derived/README.md` (zero absolute host paths!)."""
+  by_id = {str(r["id"]): r for r in run_records}
+
+  def _link_from_derived(rel_from_root: str, label: str | None = None) -> str:
+    # derived/README.md lives at <root>/derived/README.md
+    if rel_from_root.startswith("derived/"):
+      rel = rel_from_root[len("derived/") :]
+    else:
+      rel = f"../{rel_from_root}"
+    return f"[{label or Path(rel).name}]({rel})"
+
+  def _run_links(rid: str) -> str:
+    r = by_id.get(rid)
+    if r is None:
+      return "N/A"
+    p_links = " / ".join(
+      _link_from_derived(p, "Perfetto" if i == 0 else f"p{i}") for i, p in enumerate(r["perfetto_relpaths"])
+    )
+    parts = [
+      p_links,
+      _link_from_derived(r["trace_txt_relpath"], "trace.txt"),
+      _link_from_derived(r["disasm_relpath"], "disasm.txt"),
+      _link_from_derived(r["sql_audit_relpath"], "sql-audit"),
+    ]
+    if r.get("ex5_512_relpath"):
+      parts.append(_link_from_derived(r["ex5_512_relpath"], "512-table"))
+    return " · ".join(parts)
+
+  def _find_bm(fam: str, kind: str | None = None, run_id: str | None = None) -> Mapping[str, Any] | None:
+    for b in bookmarks:
+      if (
+        b.get("family") == fam
+        and (kind is None or b.get("kind") == kind)
+        and (run_id is None or b.get("run") == run_id)
+      ):
+        return b
+    return None
+
+  bm_fm = _find_bm("FOUR_MAC", "positive", "four_mac_n4_2plus2/default_2plus2")
+  bm_fm_ce = _find_bm("FOUR_MAC_PARTIAL_GRANT", "counterexample", "four_mac_n4_2plus2/default_2plus2")
+  bm_lmd0 = _find_bm("LMD/0", "positive", "triple_lmd_n4_2plus2/full_pool")
+  bm_lmd3 = _find_bm("LMD/3", "positive", "triple_lmd_n4_2plus2/full_pool")
+  bm_lmd_st = _find_bm("LMD_STITCHED_ONLY", "counterexample", "triple_lmd_n4_2plus2/full_pool")
+  bm_lmd_dd = _find_bm(
+    "LMD_DELAYED_DRAIN_AM0_WAIT", "counterexample", "pipe_controls/ctrl_c_hold_c0_drain_n4"
+  )
+  bm_ex5 = _find_bm("EX5/TK", "positive", "cu_n4_matmul_add_matmul/dual")
+  bm_es_disj = _find_bm("END_SCOPE", "positive", "repair_p1_05_narrowed_end_scope/disjoint_p_delayed")
+  bm_es_peer = _find_bm("END_SCOPE", "positive", "repair_p1_05_narrowed_end_scope/peer_ctx1_move_delayed")
+  bm_es_ce = _find_bm(
+    "END_SCOPE_HELD", "counterexample", "repair_p1_05_narrowed_end_scope/related_store_held"
+  )
+  bm_lu = _find_bm("LAST_USE", "positive", "repair_p2_01_last_use_w1_reclaim/n3_peer_wake")
+  bm_cr = _find_bm(
+    "CANCEL_REUSE", "positive", "cancel_reset_reuse_n4_bilateral/bilateral_simultaneous_cancel_and_poison"
+  )
+  bm_cr_ce = _find_bm(
+    "CANCEL_LATE_ECHO_REJECTED",
+    "counterexample",
+    "cancel_reset_reuse_n4_bilateral/bilateral_simultaneous_cancel_and_poison",
+  )
+  bm_yv = _find_bm("Y_VISIBLE", "positive", "triple_lmd_n4_2plus2/full_pool")
+  bm_yv_ce_n4 = _find_bm(
+    "Y_VISIBLE_ACK_DELAYED", "counterexample", "pipe_controls/ctrl_f_delay_write_final_y_n4"
+  )
+  bm_yv_ce_n1 = _find_bm(
+    "Y_VISIBLE_ACK_DELAYED", "counterexample", "pipe_controls/ctrl_f_delay_write_final_y_n1"
+  )
+
+  ctx1_ce = ex5_ce.get("contexts", {}).get("ctx1", {})
+  wt_diff = ctx1_ce.get("wrong_transpose", {}).get("first_y_diff", {})
+  wr_diff = ctx1_ce.get("wrong_rounding", {}).get("primary_first_diff", {})
+
+  lines: list[str] = [
+    "# Coral Nexus N=4 示例与 Policy v4 派生 Trace 交接首页 (Card V4-27)",
+    "",
+    (
+      f"> **当前复审状态**: `review_state: {REQUIRED_REVIEW_STATE}` "
+      "(机器验证与独立复核已完成, **尚未最终签收**; 最终联合验收 **Card V4-28** "
+      "须待用户亲自审阅本页、全窗 Perfetto Trace、反汇编、书签与反例后明确裁决)."
+    ),
+    (
+      "> **明确非目标与边界**: D 变体 RVV 硬件扩展保持 `suspended_original_rvv_only`; "
+      "性能批次仅报事实 (`perf_verdict: facts_only`), **未评估且未批准 E3 性能门** "
+      "(`e3: NOT_EVALUATED`); 不宣称硅片频率、面积或功耗; 不修改 `tasks.md`、旧冻结封印或上游子模块."
+    ),
+    "",
+    "## 置顶观察指南 (按 Plan §6 书签名在 Perfetto 中直接搜索定位)",
+    "",
+    (
+      "所有 Perfetto 文件均采用 `1 us = 1 DUT posedge` (SQL 中 `ts / 1000 = edge`), "
+      "物理实例按 `VME 0`..`VME 3` 显式分组, 无需猜测轨道归属. "
+      "点击下方链接即可打开对应全窗 Trace、文本时间线、零 `<unknown>` 反汇编、SQL 审计报告与原始证据."
+    ),
+    "",
+    "| 搜索书签 | 正例见证 (你应当看到什么) | 反证见证 (必须能追到的反例) |",
+    "| --- | --- | --- |",
+    (
+      f"| `FOUR_MAC` | {_run_links('four_mac_n4_2plus2/default_2plus2')} - 书签 `FOUR_MAC` "
+      f"(首拍 edge `{bm_fm['edge'] if bm_fm else 'N/A'}`, 共 "
+      f"`{by_id['four_mac_n4_2plus2/default_2plus2']['sql_q2_count']}` 拍): "
+      "同一竖线上 `VME 0..3 / M` 均有有效 PE 握手, 分属两 Context 互斥 grant | "
+      f"满授予 `0xF` 窗口内缺有效 MAC 拍: `FOUR_MAC_PARTIAL_GRANT` "
+      f"(edge `{bm_fm_ce['edge'] if bm_fm_ce else 'N/A'}`, 见 [bookmarks.json](bookmarks.json) "
+      "列出缺实例与当拍 stall_bits) 及单侧背压对照 "
+      f"{_run_links('four_mac_n4_2plus2/single_side_backpressure_2plus2')} |"
+    ),
+    (
+      f"| `LMD/0..3` | N=4 满池 {_run_links('triple_lmd_n4_2plus2/full_pool')} "
+      f"(`LMD/0`@{bm_lmd0['edge'] if bm_lmd0 else 'N/A'} .. "
+      f"`LMD/3`@{bm_lmd3['edge'] if bm_lmd3 else 'N/A'}, 共 "
+      f"`{by_id['triple_lmd_n4_2plus2/full_pool']['sql_q3_count']}` 拍覆盖 `[0,1,2,3]`) "
+      "及 N=1/2/3: 同实例同拍 `CU.L(block=2) & CU.M(block=1) & CU.D(block=0)`, "
+      "显示 group 代次与 AM0/AM1 | "
+      f"非同拍两两重叠 `LMD_STITCHED_ONLY` (edge `{bm_lmd_st['edge'] if bm_lmd_st else 'N/A'}`)、"
+      "跨实例不拼接 (由 SQL Q3 `scope_key` 强制隔离)、"
+      "延迟末读与 C2 等待 AM0 安全释放 `LMD_DELAYED_DRAIN_AM0_WAIT` "
+      f"(edge `{bm_lmd_dd['edge'] if bm_lmd_dd else 'N/A'}`, "
+      f"{_run_links('pipe_controls/ctrl_c_hold_c0_drain_n4')} / "
+      f"{_run_links('pipe_controls/ctrl_b_hold_c0_mac_n4')}) "
+      "及四格消融 `serial`/`operand_double_only`/`am_double_only` (`Q3=0`) |"
+    ),
+    (
+      f"| `EX5/TK` | {_run_links('cu_n4_matmul_add_matmul/dual')} 与本地 PRELOAD 对照 "
+      f"{_run_links('gen_ex5_stage2_local_preload_control/dual')} - "
+      "书签 `EX5/TK/ctx0_gen0(0,0)`..`(15,31)`、`(0,15)`/`(0,16)`、`(3,19)` "
+      f"(首书签 edge `{bm_ex5['edge'] if bm_ex5 else 'N/A'}`), "
+      "[512 项完整原始表](cu_n4_matmul_add_matmul/dual/ex5_512_table.json) "
+      "逐项串联 `C, D -> Add -> T -> lhu/sh -> TK -> C2/C3 -> Y` | "
+      "数值首差异定位 [ex5_counterexamples.json](ex5_counterexamples.json) "
+      f"(错转置首个 Y 差异 `(m={wt_diff.get('m')}, n={wt_diff.get('n')})` "
+      f"`{wt_diff.get('oracle_y_hex')}` vs `{wt_diff.get('wrong_transpose_y_hex')}`; "
+      f"错舍入/省收窄首个差异 `{wr_diff.get('stage')}` "
+      f"`(m={wr_diff.get('m')}, k={wr_diff.get('k')})` "
+      f"`{wr_diff.get('oracle_t_hex')}` vs `{wr_diff.get('elided_narrow_t_hex')}`) + 静态合同拒收 "
+      "[wrong_concat_axis_transpose.json]"
+      "(../v4_25/architecture/repair_p1_02_general_value_dag_and_widen/wrong_concat_axis_transpose.json) / "
+      "[skipped_narrow_fp32_passthrough.json]"
+      "(../v4_25/architecture/repair_p1_02_general_value_dag_and_widen/"
+      "skipped_narrow_fp32_passthrough.json) |"
+    ),
+    (
+      f"| `END_SCOPE` | {_run_links('repair_p1_05_narrowed_end_scope/disjoint_p_delayed')} "
+      f"(edge `{bm_es_disj['edge'] if bm_es_disj else 'N/A'}`) 与 "
+      f"{_run_links('repair_p1_05_narrowed_end_scope/peer_ctx1_move_delayed')} "
+      f"(edge `{bm_es_peer['edge'] if bm_es_peer else 'N/A'}`): "
+      "不相交自预取与对端搬运在途时本链 END 正常前进 | "
+      f"同范围 store 延迟保护 END: `END_SCOPE_HELD` "
+      f"(edge `{bm_es_ce['edge'] if bm_es_ce else 'N/A'}`, "
+      f"{_run_links('repair_p1_05_narrowed_end_scope/related_store_held')}, "
+      "END 延迟 >=180 拍且严格晚于最后可见 store) |"
+    ),
+    (
+      f"| `LAST_USE` | N=3 提前释放唤醒对端 {_run_links('repair_p2_01_last_use_w1_reclaim/n3_peer_wake')} "
+      f"(`LAST_USE`@{bm_lu['edge'] if bm_lu else 'N/A'}, W1 `free_pairs` 改变后 B 在 A 的 RVV 尾段获授) "
+      f"与匹配正例 {_run_links('profile/control_w1_last_use/n3_last_use/cold/rep1')} | "
+      f"四类反证: (1) 旧整 Task 对照 {_run_links('profile/control_w1_last_use/n3_whole_task/cold/rep1')}; "
+      f"(2) 回执背压 3 拍保持 {_run_links('cancel_reset_reuse_n3/during_matrix_last_use_hold')} 与 "
+      "[wait_for_future_release.json]"
+      "(../v4_25/architecture/at02a_v4_quota_and_deadlock_controls/wait_for_future_release.json); "
+      "(3) 重复消息幂等 (见 [v4_25/receipt.json](../v4_25/receipt.json) 与 C022/W1 单测门); "
+      "(4) Ex5 中段未结束后续阶段无早释放 (`LAST_USE_EX5_MID_PHASE_NO_RELEASE`, "
+      f"{_run_links('cu_n4_matmul_add_matmul/dual')}) |"
+    ),
+    (
+      "| `CANCEL_REUSE` | N=4 双向同时取消 "
+      f"{_run_links('cancel_reset_reuse_n4_bilateral/bilateral_simultaneous_cancel_and_poison')} "
+      f"(`CANCEL_REUSE`@{bm_cr['edge'] if bm_cr else 'N/A'}) 及 N=1..4 全部 11 个取消点: "
+      "单连续 DUT 窗 (`same_dut_continuous=true, port_reset_called=false`) "
+      "内完成受理 -> 冻结 -> 7 阶段 RESET -> 同槽新代 -> 正确输出 | "
+      f"迟到旧代回波注入拒收: `CANCEL_LATE_ECHO_REJECTED` "
+      f"(edge `{bm_cr_ce['edge'] if bm_cr_ce else 'N/A'}`, `any_echo_accepted=false`, "
+      "`group_last_use_gen_mismatch_rejected_delta=1`), 绝不拼接两个冷窗 |"
+    ),
+    (
+      f"| `Y_VISIBLE` | {_run_links('triple_lmd_n4_2plus2/full_pool')} "
+      f"(`Y_VISIBLE`@{bm_yv['edge'] if bm_yv else 'N/A'}) 与 {_run_links('triple_lmd_n1/full_pool')}: "
+      "串联首次接纳 -> 最后有效写 -> MFE 本地读 -> `local_close` -> 远端写 ACK -> WAIT 释放 "
+      "-> `OUTPUT_READY` -> Task 退休 | "
+      f"延迟最后远端 ACK 防提前发布: `Y_VISIBLE_ACK_DELAYED` "
+      f"(N=4 edge `{bm_yv_ce_n4['edge'] if bm_yv_ce_n4 else 'N/A'}` "
+      f"{_run_links('pipe_controls/ctrl_f_delay_write_final_y_n4')} 与 "
+      f"N=1 edge `{bm_yv_ce_n1['edge'] if bm_yv_ce_n1 else 'N/A'}` "
+      f"{_run_links('pipe_controls/ctrl_f_delay_write_final_y_n1')}, "
+      "证明 `OUTPUT_READY` 严格晚于延迟后的 ACK) |"
+    ),
+    "",
+    (
+      "核心机器索引: [index.json](index.json) · [bookmarks.json](bookmarks.json) · "
+      "[ex5_counterexamples.json](ex5_counterexamples.json) · [V4-25 收据](../v4_25/receipt.json) · "
+      "[V4-26 收据](../v4_26/profile/receipt.json) · [归档清单](../archive_manifest.json) "
+      "(归档根 `receipt.json` 在离线验签通过后写出)"
+    ),
+    "",
+  ]
+
+  def _add_table(title: str, group_filter: str) -> None:
+    rows = [r for r in run_records if r["group"] == group_filter]
+    lines.extend(
+      [
+        f"## {title} (共 {len(rows)} 项)",
+        "",
+        (
+          "| 用例 | 模式 / 子例 | 实际执行槽 (未执行显式标注) | "
+          "派生产物 (Perfetto / Trace / Disasm / SQL) | SQL 核对 (Q1/Q2/Q3/LMD) | 原始证据 |"
+        ),
+        "| --- | --- | --- | --- | --- | --- |",
+      ]
+    )
+    for r in rows:
+      slots_desc = ", ".join(f"{k}:{v['status']}" for k, v in sorted(r["slots_summary"].items()))
+      sql_desc = (
+        f"`{r['sql_verdict']}` (Q1={r['sql_q1_errors']}, Q2={r['sql_q2_count']}, "
+        f"Q3={r['sql_q3_count']}, LMD={r['sql_lmd_count']})"
+      )
+      lines.append(
+        f"| `{r['case']}` | `{r['mode']}` | {slots_desc} | {_run_links(r['id'])} | "
+        f"{sql_desc} | {_link_from_derived(r['raw_capture_relpath'], 'raw')} |"
+      )
+    lines.append("")
+
+  _add_table("1. 正式五例 15 对 (ctx0 / ctx1 / dual)", "formal_15")
+  _add_table("2. 正式五例 5 项槽位交换对照 (slot_swap: ctx0->B, ctx1->A)", "slot_swap_5")
+  _add_table("3. 架构专项、全部 11 项连续取消复位重用与泛化见证", "architecture")
+  _add_table("4. R5 修缮正反例与 8 项流水线/可见性延迟对照", "repair")
+
+  # Static refusal controls & segregated legacy regression rows from V4-25
+  lines.extend(
+    [
+      "### 4.1 静态合同拒收、准入死锁拒收与隔离旧版回归索引 (V4-25 58/58 完整覆盖)",
+      "",
+      (
+        "- **P1-02 通用 Value DAG 拒收反例**: "
+        "[refusals_index.json]"
+        "(../v4_25/architecture/repair_p1_02_general_value_dag_and_widen/refusals_index.json) "
+        "(`wrong_concat_axis_transpose`、`skipped_narrow_fp32_passthrough`、"
+        "`dead_chain_unreachable`、`joint_event_value_cycle`、`u32_k_preload_overflow_oom`)"
+      ),
+      (
+        "- **AT-02a W1 准入配额与死锁拒收**: "
+        "[refusals_index.json]"
+        "(../v4_25/architecture/at02a_v4_quota_and_deadlock_controls/refusals_index.json) "
+        "(`over_quota_grant`、`hold_one_wait_two`、`cross_owner_cycle`、"
+        "`wait_before_producer_or_end`、`wait_for_future_release` + 离线 `CU_WAIT_BEFORE_PRODUCER` 重放)"
+      ),
+      (
+        "- **AT-04 入口与搬运所有权拒收**: "
+        "[refusals_index.json](../v4_25/architecture/at04_v4_entry_and_move_ownership/refusals_index.json)"
+      ),
+      (
+        "- **隔离旧版回归 (绝不顶替 v4 行)**: "
+        "[v4_25/architecture/legacy](../v4_25/architecture/legacy) "
+        "(`cs1_c2_matmul_dual`、`cs1_c2_rvv_smoke`、`r5_v1_v2_isolation`) "
+        "及 [v4_25/gates](../v4_25/gates) (`G1` 与 `G1 --scope cu` 双封印)"
+      ),
+      "",
+    ]
+  )
+
+  _add_table("5. V4-26 事实型 Profile 代表性样本 (仅报事实, `e3=NOT_EVALUATED`)", "profile")
+  _add_table("6. V4-26 逐实例峰值诊断代表性样本 (含 REACHED 与 NOT_REACHED 归因)", "peak")
+
+  # Full R9 retained regressions & suspended D-variant summary from V4-26 (never hide regressions!)
+  regs = v26_receipt.get("regressions_retained", [])
+  susp_d = v26_receipt.get("suspended_d_rows", [])
+  v26_counts = v26_receipt.get("counts", {})
+  susp_d_desc = ", ".join(f"`{d['id']}` (`{d['status']}`)" for d in susp_d)
+  lines.extend(
+    [
+      (
+        "### 6.1 V4-26 R9 保留退化与暂停范围 (绝不隐去任何退化; "
+        "完整 390 行见 [v4_26/profile/receipt.json](../v4_26/profile/receipt.json))"
+      ),
+      "",
+      (
+        f"- **测量汇总**: `{v26_counts.get('measurement_pairs_pass')}/"
+        f"{v26_counts.get('measurement_pairs_total')}` measurement PASS, "
+        f"`{v26_counts.get('peak_pairs_pass')}/{v26_counts.get('peak_pairs_total')}` peak PASS "
+        f"(`REACHED={v26_counts.get('peak_reached')}`, "
+        f"`NOT_REACHED={v26_counts.get('peak_not_reached')}`), "
+        f"`{v26_counts.get('comparisons_total')}` 项匹配比较, **保留 `{len(regs)}` 项退化** "
+        "(主窗或排队窗任一退化均原样保留)."
+      ),
+      f"- **暂停范围 (D 变体)**: {susp_d_desc}",
+      "",
+      "| # | 轴 / 基线 -> 候选 | 温度 | 退化标志 | 主窗 / 排队窗增量 (精确事实) |",
+      "| --- | --- | --- | --- | --- |",
+    ]
+  )
+  for idx_reg, reg in enumerate(regs[:20], 1):
+    axis = str(reg.get("axis") or "")
+    base_id = str(reg.get("baseline") or "")
+    cand_id = str(reg.get("candidate") or "")
+    cid = f"{axis}: {base_id} -> {cand_id}" if (base_id and cand_id) else f"reg_{idx_reg}"
+    temp = str(reg.get("temperature", ""))
+    flags = [
+      lbl
+      for key, lbl in (
+        ("task_window_regression", "task_win"),
+        ("enqueue_window_regression", "enq_win"),
+        ("queue_wait_regression", "q_wait"),
+        ("steady_window_regression", "steady"),
+      )
+      if reg.get(key) is True
+    ]
+    kind = ",".join(flags) if flags else "window_or_queue"
+    lat_s = reg.get("latency_regression_str")
+    qlat_s = reg.get("queued_latency_regression_str")
+    be = reg.get("baseline_edges")
+    ce = reg.get("candidate_edges")
+    if lat_s is not None and qlat_s is not None:
+      val = f"lat={lat_s}, queued={qlat_s} (edges {be}->{ce})"
+    else:
+      val = json.dumps(reg, sort_keys=True)[:90]
+    lines.append(f"| {idx_reg} | `{cid}` | `{temp}` | `{kind}` | `{val}` |")
+  if len(regs) > 20:
+    lines.append(
+      f"| ... | 其余 `{len(regs) - 20}` 项保留退化全集 | - | - | "
+      "见 [v4_26/profile/receipt.json](../v4_26/profile/receipt.json) `regressions_retained` |"
+    )
+  lines.append("")
+
+  # Exact 3-layer formal proof classification + COI reports (R2-C3)
+  layers = v24_formal.get("layers", {})
+  l1 = layers.get("layer1", {})
+  l2 = layers.get("layer2", {})
+  l3 = layers.get("layer3", {})
+  c_n1 = coi_reports["v4_n1"]
+  c_n4 = coi_reports["v4_n4"]
+  c_mut = coi_reports["v4_n1_mut"]
+  lines.extend(
+    [
+      "## 7. 形式化证明与只读 Tap 影响锥 (COI) 边界 (精确分类, 绝不夸大)",
+      "",
+      "| 目标 | 归档证明件 | 机器分类 | 严格边界说明 |",
+      "| --- | --- | --- | --- |",
+      (
+        "| `V4-24a_supply_arb_gate` | [audit.json](../formal/v4_24/audit.json) · "
+        "[leaf_green_cold_audit.json](../formal/v4_24/leaf_green_cold_audit.json) | "
+        f"`{l1.get('classification')}` (`cold_replay_proved={l1.get('cold_replay_proved')}`) | "
+        "生产 RTL `v2lean` 导入 + 独立冷重放, 6/6 RTL 变异全杀 |"
+      ),
+      (
+        f"| `V4-24b_supply_arb_protocol` | [audit.json](../formal/v4_24/audit.json) | "
+        f"`{l2.get('classification')}` | 抽象协议模型证明, **不等于** RTL 到规格精化证明 |"
+      ),
+      (
+        f"| `V4-24c_whole_tile_four_mac_and_triple_lmd` | [audit.json](../formal/v4_24/audit.json) | "
+        f"`{l3.get('classification')}` | 超出无环 `v2lean` 叶子边界, 整 Tile 活性仅做有界验证与 RTL 证据 |"
+      ),
+      (
+        "| `builds_sync_r2 COI (v4_n1)` | "
+        "[v4_n1_coi_report.json](../formal/coi_r2/v4_n1_coi_report.json) | "
+        f"`{c_n1['classification']}` | `probe_seed_count={c_n1.get('probe_seed_count')}`, "
+        f"`pass={c_n1.get('pass')}` |"
+      ),
+      (
+        "| `builds_sync_r2 COI (v4_n4)` | "
+        "[v4_n4_coi_report.json](../formal/coi_r2/v4_n4_coi_report.json) | "
+        f"`{c_n4['classification']}` | `probe_seed_count={c_n4.get('probe_seed_count')}`, "
+        f"`pass={c_n4.get('pass')}` |"
+      ),
+      (
+        "| `builds_sync_r2 COI mutant` | "
+        "[v4_n1_mutant_coi_report.json](../formal/coi_r2/v4_n1_mutant_coi_report.json) | "
+        f"`{c_mut['classification']}` | 注入探针扇出变异被精确检出 (`pass={c_mut.get('pass')}`) |"
+      ),
+      "",
+      "## 8. 断网只读空目录离线复判命令 (Plan §9.3)",
+      "",
+      "```bash",
+      "# 1. 在空目录解包并置只读 (归档外核对 SHA-256 与外部见证)",
+      "umask 022 && mkdir -p ./v4_27_replay && tar -xzf archive-v4-27.tar.gz -C ./v4_27_replay",
+      "chmod -R a-w ./v4_27_replay",
+      "# 2. 无需挂载原仓库或缓存、断网执行离线收据复算并逐字节比对 V4-25 / V4-26 / V4-27 三份收据",
+      "python3 ./v4_27_replay/tools/replay_offline.py \\",
+      "  --external-witness /path/outside/witness-v4-27-external.json \\",
+      "  --witness-sha256 <WITNESS_SHA256> --compare-receipt",
+      "```",
+      "",
+    ]
+  )
+  return "\n".join(lines)
+
+
+def _create_normalized_tarball(src_root: Path, tar_path: Path) -> str:
+  """Create deterministic `archive-v4-27.tar.gz` with exact `0o444` regular files & `0o555` dirs/tools."""
+  exec_rels = frozenset({"tools/trace_processor_shell", "tools/llvm-objdump", "tools/replay_offline.py"})
+  entries: list[Path] = []
+  for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    dp = Path(dirpath)
+    if dp != src_root:
+      entries.append(dp)
+    for fn in filenames:
+      entries.append(dp / fn)
+
+  tar_path.parent.mkdir(parents=True, exist_ok=True)
+  with tarfile.open(tar_path, "w:gz", compresslevel=1) as tf:
+    for p in entries:
+      rel = p.relative_to(src_root).as_posix()
+      ti = tf.gettarinfo(str(p), arcname=rel)
+      ti.uid = 0
+      ti.gid = 0
+      ti.uname = ""
+      ti.gname = ""
+      ti.mtime = 1700000000
+      if p.is_dir():
+        ti.mode = 0o555
+        tf.addfile(ti)
+      else:
+        ti.mode = 0o555 if rel in exec_rels else 0o444
+        with p.open("rb") as fh:
+          tf.addfile(ti, fh)
+  return sha256_file(tar_path)
+
+
+def build_v4_27_archive(
+  *,
+  out_root: Path,
+  v4_25_src: Path,
+  v4_25_witness: Path,
+  v4_26_src: Path,
+  v4_26_enrollment: Path,
+  v4_26_witness: Path,
+  coi_r2_dir: Path,
+  v4_24_dir: Path,
+  tar_out: Path,
+  external_witness_out: Path,
+  trace_processor_bin: Path = DEFAULT_TRACE_PROCESSOR_BIN,
+  objdump_bin: Path = DEFAULT_OBJDUMP_BIN,
+  max_events_per_volume: int = DEFAULT_MAX_EVENTS_PER_VOLUME,
+  run_full_sub_verifiers: bool = True,
+) -> dict[str, Any]:
+  """Assemble complete V4-27 archive, generate all ~76 derived runs, verify, and pack tarball."""
+  out_root.mkdir(parents=True, exist_ok=True)
+
+  # 1. Stage v4_25/, v4_26/, witnesses/, formal/, tools/ (preserve existing gates/ if pre-generated)
+  if not (out_root / "v4_25").exists():
+    print(f"[V4-27] copying v4_25 from {v4_25_src}...", flush=True)
+    _copy_regular_tree(v4_25_src, out_root / "v4_25")
+  if not (out_root / "v4_26").exists():
+    print(f"[V4-27] copying v4_26 from {v4_26_src}...", flush=True)
+    _copy_regular_tree(v4_26_src, out_root / "v4_26")
+
+  wit_dir = out_root / "witnesses"
+  wit_dir.mkdir(parents=True, exist_ok=True)
+  for src_w, dst_name in (
+    (v4_25_witness, "witness-v4-25-r2-external.yaml"),
+    (v4_26_enrollment, "enrollment-v4-26-r2-external.json"),
+    (v4_26_witness, "witness-v4-26-r2-external.json"),
+  ):
+    dp = wit_dir / dst_name
+    if dp.exists():
+      os.chmod(dp, 0o644)
+    shutil.copyfile(src_w, dp)
+    os.chmod(dp, 0o444)
+
+  print("[V4-27] staging formal/ and tools/...", flush=True)
+  _stage_formal_evidence(out_root, coi_r2_dir, v4_24_dir)
+  tools_dir = out_root / "tools"
+  tools_dir.mkdir(parents=True, exist_ok=True)
+  for src_bin, dst_name in ((trace_processor_bin, "trace_processor_shell"), (objdump_bin, "llvm-objdump")):
+    dp = tools_dir / dst_name
+    if dp.exists():
+      os.chmod(dp, 0o755)
+    shutil.copyfile(src_bin, dp)
+    os.chmod(dp, 0o555)
+  _stage_repo_snapshot(out_root)
+  _write_replay_offline_script(out_root)
+
+  # 2. Build ELF index strictly from inside out_root and derive all ~76 runs!
+  derived_dir = out_root / "derived"
+  derived_dir.mkdir(parents=True, exist_ok=True)
+  elf_index = build_elf_index(
+    [out_root / "v4_25/packages", out_root / "v4_25/architecture", out_root / "v4_26/packages"]
+  )
+  disasm_cache: dict[str, dict[str, Any]] = {}
+
+  ex5_in_dir = out_root / "v4_25/inputs/cu_n4_matmul_add_matmul/logical"
+  ex5_inputs_by_ctx = {
+    c: {k: (ex5_in_dir / f"ctx{c}_{k}.bin").read_bytes() for k in ("A", "B", "D", "W")} for c in (0, 1)
+  }
+  ex5_ce = build_ex5_first_diff_counterexamples(ex5_inputs_by_ctx)
+  ex5_ce_path = derived_dir / "ex5_counterexamples.json"
+  ex5_ce_path.write_text(json.dumps(ex5_ce, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+  roster = build_official_run_roster()
+  run_records: list[dict[str, Any]] = []
+  all_bookmarks: list[dict[str, Any]] = []
+
+  print(f"[V4-27] deriving {len(roster)} runs (disasm + trace.txt + Perfetto + SQL audit)...", flush=True)
+  for idx_r, spec in enumerate(roster, 1):
+    cdir = out_root / spec.raw_capture_relpath
+    if not cdir.is_dir():
+      raise FileNotFoundError(f"roster capture directory missing: {cdir}")
+    r_out = derived_dir / spec.out_subdir
+    r_out.mkdir(parents=True, exist_ok=True)
+
+    prof = detect_capture_profile(cdir, elf_index)
+    disasm_p = r_out / f"{spec.stem}.disasm.txt"
+    dinfo = generate_and_verify_disasm(
+      cdir, prof, disasm_p, objdump_bin=tools_dir / "llvm-objdump", disasm_cache=disasm_cache
+    )
+    facts = extract_raw_capture_facts(cdir, prof, dinfo, rel_prefix=spec.raw_capture_relpath)
+
+    ex5_table: dict[str, Any] | None = None
+    ex5_rel: str | None = None
+    if spec.is_ex5:
+      ex5_table = build_ex5_512_table(
+        cdir,
+        prof,
+        dinfo,
+        ex5_inputs_by_ctx,
+        rel_prefix=spec.raw_capture_relpath,
+        stage2_preload=spec.stage2_preload,
+      )
+      ex5_p = r_out / "ex5_512_table.json"
+      ex5_p.write_text(json.dumps(ex5_table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+      ex5_rel = ex5_p.relative_to(out_root).as_posix()
+
+    run_bms = _extract_run_bookmarks(spec, facts, ex5_table, out_root)
+    all_bookmarks.extend(run_bms)
+
+    vols = emit_perfetto_traces(
+      facts,
+      run_bms,
+      r_out,
+      spec.stem,
+      include_vme=prof.has_v4_probes,
+      max_events_per_volume=max_events_per_volume,
+    )
+    vol_paths = [v["path"] for v in vols]
+    sql_audit = run_perfetto_sql_audit(
+      vol_paths,
+      facts,
+      run_bms,
+      trace_processor_bin=tools_dir / "trace_processor_shell",
+      require_four_mac=spec.require_four_mac,
+      require_triple_instances=spec.require_triple_instances,
+      require_empty_triple=spec.require_empty_triple,
+      include_vme=prof.has_v4_probes,
+    )
+    if sql_audit["verdict"] != "PASS":
+      raise RuntimeError(f"SQL audit failed on {spec.run_id}: {sql_audit['errors']}")
+    sa_p = r_out / "sql-audit.json"
+    sa_p.write_text(json.dumps(sql_audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    trace_p = r_out / f"{spec.stem}.trace.txt"
+    trace_sha = write_trace_txt(
+      trace_p,
+      run_label=spec.run_id,
+      profile=prof,
+      disasm_info=dinfo,
+      facts=facts,
+      sql_audit=sql_audit,
+      bookmarks_for_run=run_bms,
+    )
+
+    run_records.append(
+      {
+        "id": spec.run_id,
+        "group": spec.group,
+        "case": spec.case_label,
+        "mode": spec.mode_label,
+        "note": spec.note,
+        "profile_kind": prof.kind,
+        "instances": prof.instances,
+        "last_edge": prof.last_edge,
+        "raw_capture_relpath": spec.raw_capture_relpath,
+        "disasm_relpath": disasm_p.relative_to(out_root).as_posix(),
+        "disasm_sha256": dinfo["disasm_sha256"],
+        "trace_txt_relpath": trace_p.relative_to(out_root).as_posix(),
+        "trace_txt_sha256": trace_sha,
+        "perfetto_relpaths": [v["path"].relative_to(out_root).as_posix() for v in vols],
+        "perfetto_volumes": [
+          {
+            "relpath": v["path"].relative_to(out_root).as_posix(),
+            "first_edge": v["first_edge"],
+            "last_edge": v["last_edge"],
+            "event_count": v["event_count"],
+            "bytes": v["bytes"],
+            "sha256": v["sha256"],
+          }
+          for v in vols
+        ],
+        "sql_audit_relpath": sa_p.relative_to(out_root).as_posix(),
+        "sql_audit_sha256": sha256_file(sa_p),
+        "sql_verdict": sql_audit["verdict"],
+        "sql_q1_errors": len(sql_audit["q1_stats_errors"]),
+        "sql_q2_count": sql_audit["q2_four_mac_edges_count"],
+        "sql_q3_count": sql_audit["q3_triple_lmd_count"],
+        "sql_lmd_count": sql_audit["lmd_multiset_count"],
+        "require_four_mac": spec.require_four_mac,
+        "require_triple_instances": list(spec.require_triple_instances)
+        if spec.require_triple_instances
+        else None,
+        "require_empty_triple": spec.require_empty_triple,
+        "ex5_512_relpath": ex5_rel,
+        "stage2_preload": spec.stage2_preload,
+        "slots_summary": dinfo["slots"],
+        "bookmark_count": len(run_bms),
+      }
+    )
+    if idx_r % 15 == 0 or idx_r == len(roster):
+      print(f"  derived {idx_r}/{len(roster)} ({spec.run_id}: {sql_audit['verdict']})", flush=True)
+
+  # Add deterministic Ex5 numerical counterexample bookmark + AT-02a backpressure counterexample bookmark
+  all_bookmarks.append(
+    {
+      "bookmark": "EX5_WRONG_TRANSPOSE_AND_ROUNDING_FIRST_DIFF",
+      "family": "EX5_COUNTEREXAMPLE",
+      "kind": "counterexample",
+      "case": "cu_n4_matmul_add_matmul",
+      "mode": "dual",
+      "run": "cu_n4_matmul_add_matmul/dual",
+      "edge": None,
+      "track": "Oracle / Ex5",
+      "owner": "ctx0+ctx1",
+      "instance": None,
+      "phase": "stage1+stage2",
+      "chain": None,
+      "pc": None,
+      "tag": None,
+      "summary": (
+        "Deterministic Ex5 first-difference localization for wrong transpose, "
+        "skipped Add, and elided Stage-1 RNE narrow"
+      ),
+      "raw_file": "derived/ex5_counterexamples.json",
+      "compressed": None,
+      "raw_line": 1,
+      "line_index": 0,
+      "raw_sha256": sha256_file(ex5_ce_path),
+    }
+  )
+  at02a_hold_rel = "v4_25/architecture/at02a_v4_quota_and_deadlock_controls/wait_for_future_release.json"
+  all_bookmarks.append(
+    {
+      "bookmark": "LAST_USE_RECEIPT_BACKPRESSURE_HOLD",
+      "family": "LAST_USE_COUNTEREXAMPLE",
+      "kind": "counterexample",
+      "case": "at02a_v4_quota_and_deadlock_controls",
+      "mode": "wait_for_future_release",
+      "run": "at02a_v4_quota_and_deadlock_controls",
+      "edge": None,
+      "track": "Task ctx0 (W1/phase/retire)",
+      "owner": "ctx0_gen0",
+      "instance": None,
+      "phase": "option_a_3cycle_hold",
+      "chain": None,
+      "pc": None,
+      "tag": None,
+      "summary": "3-cycle Option A MATRIX_LAST_USE receipt backpressure prevents premature peer admission",
+      "raw_file": at02a_hold_rel,
+      "compressed": None,
+      "raw_line": 1,
+      "line_index": 0,
+      "raw_sha256": sha256_file(out_root / at02a_hold_rel),
+    }
+  )
+
+  # 3. Write derived/bookmarks.json, derived/index.json, derived/README.md
+  bm_path = derived_dir / "bookmarks.json"
+  bm_doc = {
+    "schema": "cn_cu_v4_bookmarks/v1",
+    "bookmark_count": len(all_bookmarks),
+    "bookmarks": all_bookmarks,
+  }
+  bm_path.write_text(json.dumps(bm_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+  idx_path = derived_dir / "index.json"
+  idx_doc = {
+    "schema": "cn_cu_v4_derived_index/v1",
+    "review_state": REQUIRED_REVIEW_STATE,
+    "run_count": len(run_records),
+    "runs": run_records,
+  }
+  idx_path.write_text(json.dumps(idx_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+  v25_rec = json.loads((out_root / "v4_25/receipt.json").read_text(encoding="utf-8"))
+  v26_rec = json.loads((out_root / "v4_26/profile/receipt.json").read_text(encoding="utf-8"))
+  v24_formal = json.loads((out_root / "formal/v4_24/audit.json").read_text(encoding="utf-8"))
+  coi_reports = {
+    "v4_n1": json.loads((out_root / "formal/coi_r2/v4_n1_coi_report.json").read_text(encoding="utf-8")),
+    "v4_n4": json.loads((out_root / "formal/coi_r2/v4_n4_coi_report.json").read_text(encoding="utf-8")),
+    "v4_n1_mut": json.loads(
+      (out_root / "formal/coi_r2/v4_n1_mutant_coi_report.json").read_text(encoding="utf-8")
+    ),
+  }
+  readme_text = _render_derived_readme(
+    out_root, run_records, all_bookmarks, ex5_ce, v25_rec, v26_rec, v24_formal, coi_reports
+  )
+  readme_p = derived_dir / "README.md"
+  readme_p.write_text(readme_text, encoding="utf-8")
+
+  # 4. Build archive_manifest.json (covering EVERY file inside out_root except manifest & receipt)
+  print("[V4-27] hashing all archive members into archive_manifest.json...", flush=True)
+  manifest_files: dict[str, dict[str, Any]] = {}
+  for dirpath, dirnames, filenames in os.walk(out_root, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    for fn in filenames:
+      fp = Path(dirpath) / fn
+      rel = fp.relative_to(out_root).as_posix()
+      if rel in ("archive_manifest.json", "receipt.json"):
+        continue
+      manifest_files[rel] = {"bytes": fp.stat().st_size, "sha256": sha256_file(fp)}
+  man_doc = {
+    "schema": "cn_cu_v4_archive_manifest/v1",
+    "card": "V4-27",
+    "file_count": len(manifest_files),
+    "files": manifest_files,
+  }
+  man_p = out_root / "archive_manifest.json"
+  man_p.write_text(json.dumps(man_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  man_sha = sha256_file(man_p)
+
+  # 5. Publish external 0o444 witness outside out_root
+  if external_witness_out.exists():
+    os.chmod(external_witness_out, 0o644)
+  ext_wit = {
+    "schema": "cn_cu_v4_archive_witness/v1",
+    "card": "V4-27",
+    "review_state": REQUIRED_REVIEW_STATE,
+    "archive_manifest_sha256": man_sha,
+    "v4_25_witness_sha256": sha256_file(out_root / "witnesses/witness-v4-25-r2-external.yaml"),
+    "v4_25_receipt_sha256": sha256_file(out_root / "v4_25/receipt.json"),
+    "v4_26_enrollment_sha256": sha256_file(out_root / "witnesses/enrollment-v4-26-r2-external.json"),
+    "v4_26_witness_sha256": sha256_file(out_root / "witnesses/witness-v4-26-r2-external.json"),
+    "v4_26_receipt_sha256": sha256_file(out_root / "v4_26/profile/receipt.json"),
+    "derived_index_sha256": sha256_file(idx_path),
+    "derived_bookmarks_sha256": sha256_file(bm_path),
+    "derived_readme_sha256": sha256_file(readme_p),
+  }
+  external_witness_out.parent.mkdir(parents=True, exist_ok=True)
+  external_witness_out.write_text(json.dumps(ext_wit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  os.chmod(external_witness_out, 0o444)
+  ext_wit_sha = sha256_file(external_witness_out)
+
+  # 6. Run full pure-offline verification to emit canonical receipt.json
+  print("[V4-27] running full offline verification to emit receipt.json...", flush=True)
+  receipt, rc = verify_derived_and_archive(
+    out_root,
+    external_witness_path=external_witness_out,
+    external_witness_sha256=ext_wit_sha,
+    trace_processor_bin=tools_dir / "trace_processor_shell",
+    objdump_bin=tools_dir / "llvm-objdump",
+    run_sub_verifiers=run_full_sub_verifiers,
+    require_full_archive_sections=True,
+  )
+  rec_p = out_root / "receipt.json"
+  rec_p.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  if rc != 0 or receipt["verdict"] != "PASS":
+    raise RuntimeError(f"V4-27 build verification failed (rc={rc}): {receipt['errors'][:10]}")
+
+  # 7. Create deterministic normalized tarball + external 0o444 .sha256
+  print(f"[V4-27] packing normalized archive tarball {tar_out}...", flush=True)
+  tar_sha = _create_normalized_tarball(out_root, tar_out)
+  sha_file = Path(f"{tar_out}.sha256")
+  if sha_file.exists():
+    os.chmod(sha_file, 0o644)
+  sha_file.write_text(f"{tar_sha}  {tar_out.name}\n", encoding="utf-8")
+  os.chmod(sha_file, 0o444)
+
+  return {
+    "verdict": receipt["verdict"],
+    "review_state": receipt["review_state"],
+    "archive_root": str(out_root),
+    "tar_path": str(tar_out),
+    "tar_sha256": tar_sha,
+    "external_witness_path": str(external_witness_out),
+    "external_witness_sha256": ext_wit_sha,
+    "receipt_sha256": sha256_file(rec_p),
+    "manifest_sha256": man_sha,
+    "manifest_files": len(manifest_files),
+    "derived_runs": len(run_records),
+    "bookmarks": len(all_bookmarks),
+  }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+  ap = argparse.ArgumentParser(description=__doc__)
+  sub = ap.add_subparsers(dest="cmd", required=True)
+
+  bp = sub.add_parser("build")
+  bp.add_argument("--out-root", type=Path, required=True)
+  bp.add_argument("--v4-25-src", type=Path, required=True)
+  bp.add_argument("--v4-25-witness", type=Path, required=True)
+  bp.add_argument("--v4-26-src", type=Path, required=True)
+  bp.add_argument("--v4-26-enrollment", type=Path, required=True)
+  bp.add_argument("--v4-26-witness", type=Path, required=True)
+  bp.add_argument("--coi-r2-dir", type=Path, required=True)
+  bp.add_argument("--v4-24-dir", type=Path, required=True)
+  bp.add_argument("--tar-out", type=Path, required=True)
+  bp.add_argument("--external-witness-out", type=Path, required=True)
+  bp.add_argument("--max-events-per-volume", type=int, default=DEFAULT_MAX_EVENTS_PER_VOLUME)
+
+  vp = sub.add_parser("verify")
+  vp.add_argument("--root", type=Path, required=True)
+  vp.add_argument("--external-witness", type=Path, required=True)
+  vp.add_argument("--witness-sha256", required=True)
+  vp.add_argument("--trace-processor", type=Path, default=DEFAULT_TRACE_PROCESSOR_BIN)
+  vp.add_argument("--objdump", type=Path, default=DEFAULT_OBJDUMP_BIN)
+  vp.add_argument("--readonly", action="store_true")
+  vp.add_argument("--compare-receipt", action="store_true")
+  vp.add_argument("--skip-sub-verifiers", action="store_true")
+
+  args = ap.parse_args(argv)
+  if args.cmd == "build":
+    summary = build_v4_27_archive(
+      out_root=args.out_root,
+      v4_25_src=args.v4_25_src,
+      v4_25_witness=args.v4_25_witness,
+      v4_26_src=args.v4_26_src,
+      v4_26_enrollment=args.v4_26_enrollment,
+      v4_26_witness=args.v4_26_witness,
+      coi_r2_dir=args.coi_r2_dir,
+      v4_24_dir=args.v4_24_dir,
+      tar_out=args.tar_out,
+      external_witness_out=args.external_witness_out,
+      max_events_per_volume=args.max_events_per_volume,
+    )
+    sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return 0
+
+  if args.cmd == "verify":
+    receipt, rc = verify_derived_and_archive(
+      args.root,
+      external_witness_path=args.external_witness,
+      external_witness_sha256=args.witness_sha256,
+      trace_processor_bin=args.trace_processor,
+      objdump_bin=args.objdump,
+      run_sub_verifiers=not args.skip_sub_verifiers,
+      require_full_archive_sections=True,
+      compare_receipt_path=(args.root / "receipt.json") if args.compare_receipt else None,
+    )
+    sys.stdout.write(
+      json.dumps(
+        {
+          "verdict": receipt["verdict"],
+          "exit_code": receipt["exit_code"],
+          "review_state": receipt["review_state"],
+          "manifest_counts": receipt["manifest_counts"],
+          "derived_counts": receipt["derived_counts"],
+          "sub_receipts": receipt["sub_receipts"],
+          "errors": receipt["errors"][:10],
+        },
+        indent=2,
+        sort_keys=True,
+      )
+      + "\n"
+    )
+    return rc
+  return VERDICT_EXIT["input_error"]
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
