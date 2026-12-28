@@ -522,6 +522,26 @@ def run_container_coi(
     report["instances"] = instances
     report["mutate_fanout"] = mutate_fanout
     report["verilator_elaborated"] = True
+    src_bind: dict[str, Any] = {}
+    mat_p = work_dir / "materialize_manifest.json"
+    if mat_p.is_file():
+      mat_bytes = mat_p.read_bytes()
+      src_bind["materialize_manifest_sha256"] = hashlib.sha256(mat_bytes).hexdigest()
+      try:
+        mat_obj = json.loads(mat_bytes.decode("utf-8"))
+        if isinstance(mat_obj, dict) and isinstance(mat_obj.get("work_tree_digest"), str):
+          src_bind["work_tree_digest"] = mat_obj["work_tree_digest"]
+      except ValueError:
+        pass
+    for key_name, rel_p in (
+      ("cu_probe_inc_sha256", "coralnpu/nexus/top/cu_probe_inc.svh"),
+      ("coral_tile_scalar_top_sha256", "coralnpu/nexus/top/coral_tile_scalar_top.sv"),
+    ):
+      fp = work_dir / rel_p
+      if fp.is_file():
+        src_bind[key_name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    if src_bind:
+      report["source_binding"] = src_bind
     (out_dir / f"v4_n{instances}{'_mutant' if mutate_fanout else ''}_coi_report.json").write_text(
       json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

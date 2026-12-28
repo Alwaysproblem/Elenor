@@ -462,6 +462,9 @@ def check_v4_last_use_quota(
   group_lu_acks: dict[int, int] = {}
   group_admits: dict[int, int] = {}
   group_retires: dict[int, int] = {}
+  dut_lu_commit_by_owner: dict[tuple[int, int], int] = {}
+  dut_phase_open_by_owner: dict[tuple[int, int], list[int]] = {}
+  owner_by_tkey: dict[int, tuple[int, int]] = {}
   max_pairs = 0
   max_terms = 0
   for row in w1_rows:
@@ -480,6 +483,19 @@ def check_v4_last_use_quota(
     kind = str(row["event_kind"])
     tkey = int(str(row["ticket_key"]), 16)
     seq = int(row["seq"])
+    ow_raw = row.get("owner")
+    ed_raw = row.get("edge")
+    if isinstance(ow_raw, dict) and ed_raw is not None:
+      ctx_s = int(ow_raw["ctx_slot"])
+      gen_raw = ow_raw["ctx_generation"]
+      ctx_g = int(gen_raw, 16) if isinstance(gen_raw, str) else int(gen_raw)
+      okey = (ctx_s, ctx_g)
+      if kind == "tile_matrix_last_use_commit":
+        dut_lu_commit_by_owner.setdefault(okey, int(ed_raw))
+      elif kind == "tile_phase_open":
+        dut_phase_open_by_owner.setdefault(okey, []).append(int(ed_raw))
+      if kind in ("group_admit", "group_last_use_ack", "tile_matrix_last_use_commit"):
+        owner_by_tkey.setdefault(tkey, okey)
     if kind == "tile_matrix_last_use_commit":
       if int(row["last_use_locked"]) != 1:
         fail("tile_matrix_last_use_commit without last_use_locked=1")
@@ -524,4 +540,9 @@ def check_v4_last_use_quota(
     "group_admits": group_admits,
     "group_retires": group_retires,
     "early_overlap_pairs": overlap_pairs,
+    "owner_by_tkey": {str(tk): f"ctx{c}_gen{g}" for tk, (c, g) in sorted(owner_by_tkey.items())},
+    "dut_lu_commit_by_owner": {f"ctx{c}_gen{g}": e for (c, g), e in sorted(dut_lu_commit_by_owner.items())},
+    "dut_phase_open_by_owner": {
+      f"ctx{c}_gen{g}": sorted(es) for (c, g), es in sorted(dut_phase_open_by_owner.items())
+    },
   }

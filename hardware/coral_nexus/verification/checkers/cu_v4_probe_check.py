@@ -307,6 +307,39 @@ def _validate_stream_row(
       allow_fields=(row["source_delivery_kind"] in ("preload_fill", "preload_l_write")),
       allow_bypass=False,
     )
+    sdk = row["source_delivery_kind"]
+    if "parent_tag" in row:
+      if sdk not in ("preload_mac", "vrf_mac", "diag_zero_or_cancel") or not _is_hex_str(row["parent_tag"]):
+        _invalid(f"stall_and_am: invalid parent_tag {row['parent_tag']!r} on {sdk}")
+    if "pe_strip" in row:
+      if (
+        sdk not in ("preload_mac", "vrf_mac", "diag_zero_or_cancel")
+        or not _is_int(row["pe_strip"])
+        or row["pe_strip"] < 0
+      ):
+        _invalid(f"stall_and_am: invalid pe_strip {row['pe_strip']!r} on {sdk}")
+    for arr_k in ("pe_a", "pe_b"):
+      if arr_k in row:
+        vals = row[arr_k]
+        if (
+          sdk not in ("preload_mac", "vrf_mac", "diag_zero_or_cancel")
+          or not isinstance(vals, list)
+          or not vals
+          or any(not _is_int(x) or not (0 <= x < (1 << 32)) for x in vals)
+        ):
+          _invalid(f"stall_and_am: invalid {arr_k} array on {sdk}")
+    if "drain_txn" in row:
+      if sdk != "am_drain" or not _is_hex_str(row["drain_txn"]):
+        _invalid(f"stall_and_am: invalid drain_txn {row['drain_txn']!r} on {sdk}")
+    if "l_word" in row:
+      if sdk != "preload_l_write" or not _is_int(row["l_word"]) or not (0 <= row["l_word"] <= 7):
+        _invalid(f"stall_and_am: invalid l_word {row['l_word']!r} on {sdk}")
+    if "l_slice" in row:
+      if sdk != "preload_l_write" or not _is_int(row["l_slice"]) or row["l_slice"] < 0:
+        _invalid(f"stall_and_am: invalid l_slice {row['l_slice']!r} on {sdk}")
+    if "l_incarnation" in row:
+      if sdk != "preload_l_write" or not _is_hex_str(row["l_incarnation"]):
+        _invalid(f"stall_and_am: invalid l_incarnation {row['l_incarnation']!r} on {sdk}")
 
   elif stream == "uce_issue":
     _check_owner(row["owner"])
@@ -724,11 +757,14 @@ def check_at06_rvv_matrix_overlap(
   if not uop_path.is_file() or not stall_path.is_file():
     _invalid("AT-06 requires both probe/rvv_falu_uop.jsonl and probe/stall_and_am.jsonl")
 
-  # 1. Stream rvv_falu_uop.jsonl into per-(ctx, gen16) active [issue, return] intervals.
-  # Only uops with non-zero active_byte_mask count as real active RVV execution (rejects vl==0 /
-  # zero-mask uops and queue-only traces with no active FALU return).
-  open_slots: dict[tuple[int, int, int], tuple[int, int]] = {}
+  # 1. Stream rvv_falu_uop.jsonl into strictly 1-to-1 paired active [issue, return] intervals (R15).
+  # Pair on full uop identity (ctx_slot, ctx_generation, op_seq, rob_entry, uop_idx, uop_type) matching
+  # rvv_at06_check.py:307-368: reject orphan returns, duplicate issues/returns, unreturned issues,
+  # metadata/causal-edge mismatches, and exclude zero active_byte_mask uops from positive evidence.
+  issue_by_key: dict[tuple[int, int, int, int, int, int], dict[str, int]] = {}
+  matched_issue_keys: set[tuple[int, int, int, int, int, int]] = set()
   intervals_by_owner: dict[tuple[int, int], list[tuple[int, int]]] = {}
+  issue_edges_by_owner: dict[tuple[int, int], set[int]] = {}
   zero_active_mask_uops = 0
   uop_complete = False
   with uop_path.open("rb") as fp:
@@ -744,26 +780,61 @@ def check_at06_rvv_matrix_overlap(
         uop_complete = True
         break
       ctx = int(row["ctx_slot"])
-      gen16 = int(row["ctx_generation"]) & 0xFFFF
+      gen = int(row["ctx_generation"])
+      gen16 = gen & 0xFFFF
+      op_seq = int(row["op_seq"])
       rob = int(row["rob_entry"])
+      uop_idx = int(row["uop_idx"])
+      uop_type = int(row["uop_type"])
+      unit = int(row["unit"])
+      last_uop = int(row["last_uop"])
+      sew = int(row["sew"])
       edge = int(row["edge"])
-      abm = int(row.get("active_byte_mask", 0))
-      key = (ctx, gen16, rob)
+      abm = int(row["active_byte_mask"])
+      key = (ctx, gen, op_seq, rob, uop_idx, uop_type)
       if ev == "issue":
-        open_slots[key] = (edge, abm)
+        if key in issue_by_key:
+          raise CaptureError("FAIL", f"AT-06: duplicate FALU issue uop identity {key} at edge {edge}")
+        issue_by_key[key] = {
+          "edge": edge,
+          "unit": unit,
+          "last_uop": last_uop,
+          "sew": sew,
+          "active_byte_mask": abm,
+        }
       elif ev == "return":
-        start, issue_abm = open_slots.pop(key, (edge, abm))
-        eff_abm = abm if "active_byte_mask" in row else issue_abm
-        if eff_abm <= 0:
+        iss = issue_by_key.get(key)
+        if iss is None or key in matched_issue_keys:
+          raise CaptureError(
+            "FAIL", f"AT-06: orphan or duplicate FALU return uop identity {key} at edge {edge}"
+          )
+        if (
+          iss["unit"] != unit
+          or iss["last_uop"] != last_uop
+          or iss["sew"] != sew
+          or iss["active_byte_mask"] != abm
+          or not (iss["edge"] < edge)
+        ):
+          raise CaptureError("FAIL", f"AT-06: FALU issue/return metadata or causal edge mismatch for {key}")
+        matched_issue_keys.add(key)
+        if abm <= 0:
           zero_active_mask_uops += 1
           continue
-        intervals_by_owner.setdefault((ctx, gen16), []).append((start, edge))
+        intervals_by_owner.setdefault((ctx, gen16), []).append((iss["edge"], edge))
+        issue_edges_by_owner.setdefault((ctx, gen16), set()).add(iss["edge"])
   if not uop_complete:
     _invalid("rvv_falu_uop.jsonl missing complete trailer")
+  if len(matched_issue_keys) != len(issue_by_key):
+    raise CaptureError(
+      "FAIL", f"AT-06: unreturned FALU issue uops ({len(issue_by_key) - len(matched_issue_keys)})"
+    )
 
   # 2. Stream stall_and_am.jsonl and classify effective MAC edges.
   same_owner_overlaps: list[dict[str, Any]] = []
   cross_owner_overlaps: list[dict[str, Any]] = []
+  by_owner_records: dict[str, int] = {}
+  by_owner_edges: dict[str, set[int]] = {}
+  by_owner_issue_same_edges: dict[str, set[int]] = {}
   effective_mac_edges = 0
   diag_zero_or_cancel = 0
   stall_complete = False
@@ -798,17 +869,23 @@ def check_at06_rvv_matrix_overlap(
       m_gen16 = int(str(owner["ctx_generation"]), 16) & 0xFFFF
       m_edge = int(row["edge"])
       same_intervals = intervals_by_owner.get((m_ctx, m_gen16), ())
-      if m_ctx == expected_owner_ctx and any(s <= m_edge <= e for s, e in same_intervals):
-        same_owner_overlaps.append(
-          {
-            "edge": m_edge,
-            "ctx_slot": m_ctx,
-            "ctx_generation_16": m_gen16,
-            "instance": row["instance"],
-            "effective_work": eff,
-            "source_delivery_kind": kind,
-          }
-        )
+      if any(s <= m_edge <= e for s, e in same_intervals):
+        okey = f"ctx{m_ctx}_gen{m_gen16}"
+        by_owner_records[okey] = by_owner_records.get(okey, 0) + 1
+        by_owner_edges.setdefault(okey, set()).add(m_edge)
+        if m_edge in issue_edges_by_owner.get((m_ctx, m_gen16), set()):
+          by_owner_issue_same_edges.setdefault(okey, set()).add(m_edge)
+        if m_ctx == expected_owner_ctx:
+          same_owner_overlaps.append(
+            {
+              "edge": m_edge,
+              "ctx_slot": m_ctx,
+              "ctx_generation_16": m_gen16,
+              "instance": row["instance"],
+              "effective_work": eff,
+              "source_delivery_kind": kind,
+            }
+          )
       else:
         for (o_ctx, _o_gen), ivs in intervals_by_owner.items():
           if o_ctx != m_ctx and any(s <= m_edge <= e for s, e in ivs):
@@ -829,11 +906,24 @@ def check_at06_rvv_matrix_overlap(
       "FAIL", f"AT-06 negative control unexpectedly observed {len(same_owner_overlaps)} same-owner overlaps"
     )
 
+  same_distinct_edges = sorted({int(x["edge"]) for x in same_owner_overlaps})
+  cross_distinct_edges = sorted({int(x["edge"]) for x in cross_owner_overlaps})
+  per_owner_summary = {
+    okey: {
+      "pe_records": by_owner_records[okey],
+      "distinct_dut_edges": len(by_owner_edges.get(okey, set())),
+      "issue_same_edge_count": len(by_owner_issue_same_edges.get(okey, set())),
+    }
+    for okey in sorted(by_owner_records)
+  }
   return {
     "expected_owner_ctx": expected_owner_ctx,
     "expect_overlap": expect_overlap,
     "same_owner_overlap_count": len(same_owner_overlaps),
+    "same_owner_distinct_edges": len(same_distinct_edges),
     "cross_owner_overlap_count": len(cross_owner_overlaps),
+    "cross_owner_distinct_edges": len(cross_distinct_edges),
+    "by_owner": per_owner_summary,
     "effective_mac_count": effective_mac_edges,
     "diag_zero_or_cancel_count": diag_zero_or_cancel,
     "zero_active_mask_uops": zero_active_mask_uops,

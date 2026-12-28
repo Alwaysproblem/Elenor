@@ -71,7 +71,11 @@ if _LIB_DIR not in sys.path:
 import cu_kernel_build  # noqa: E402
 
 _CFG_N4 = H / "configs/cu_c2_n4.yaml"
-V4_19_OUT_ROOT = REPO_ROOT / "out/coral_nexus/V4-19/pytest_live"
+import tempfile
+
+V4_19_OUT_ROOT = Path(
+  os.environ.get("CN_PYTEST_LIVE_ROOT", str(Path(tempfile.gettempdir()) / f"cn_v4_19_live_{os.getpid()}"))
+)
 _EX3_MAX_CYCLES = 600000
 
 

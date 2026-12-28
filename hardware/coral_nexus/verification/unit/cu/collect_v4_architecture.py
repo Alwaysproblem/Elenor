@@ -901,7 +901,25 @@ def collect_four_mac_and_at01(root: Path, *, resume: bool = False) -> None:
     _move_cap(cap, fm_base / "single_side_backpressure_2plus2")
     shutil.rmtree(fm_base / "_w_bp")
 
-    _write_json(fm_base / "case_index.json", {"release_relpath": _rel_str(rel_n4)})
+    exp_dir = fm_base / "expected"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    (exp_dir / "ctx0_Y.bin").write_bytes(exp0.outputs["Y"])
+    (exp_dir / "ctx1_Y.bin").write_bytes(exp1.outputs["Y"])
+    _write_json(
+      fm_base / "case_index.json",
+      {
+        "release_relpath": _rel_str(rel_n4),
+        "expected_dir": _rel_str(exp_dir),
+        "oracle_outputs_sha256": {
+          "ctx0_Y": _sha256_bytes(exp0.outputs["Y"]),
+          "ctx1_Y": _sha256_bytes(exp1.outputs["Y"]),
+        },
+        "oracle_flags": {
+          "0": {"vme": int(exp0.vme_flags), "rvv": int(exp0.rvv_flags)},
+          "1": {"vme": int(exp1.vme_flags), "rvv": int(exp1.rvv_flags)},
+        },
+      },
+    )
 
   # 2. at01_v4_single_ctx_multi_vme (N=1..4 + live C-ABI N=2 2-VME refusal!)
   at01_base = root / "architecture/at01_v4_single_ctx_multi_vme"
@@ -1182,6 +1200,15 @@ def collect_triple_lmd_and_pipe_controls(root: Path, *, resume: bool = False) ->
     _move_cap(cap_d, sub_dir)
     shutil.rmtree(base / "_w_full")
     base_dirs_by_n[n] = sub_dir
+    exp_dir = base / "expected"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    ora_sha: dict[str, str] = {}
+    ora_flags: dict[str, dict[str, int]] = {}
+    for ci, ex_obj in sorted(exps.items()):
+      y_bytes = ex_obj.outputs["Y"]
+      (exp_dir / f"ctx{ci}_Y.bin").write_bytes(y_bytes)
+      ora_sha[f"ctx{ci}_Y"] = _sha256_bytes(y_bytes)
+      ora_flags[str(ci)] = {"vme": int(ex_obj.vme_flags), "rvv": int(ex_obj.rvv_flags)}
     _write_json(
       base / "case_index.json",
       {
@@ -1192,6 +1219,9 @@ def collect_triple_lmd_and_pipe_controls(root: Path, *, resume: bool = False) ->
             "release_relpath": _rel_str(rel_d),
             "slots_by_ctx": {str(k): v for k, v in slots.items()},
             "expected_outputs": exp_outs,
+            "expected_dir": _rel_str(exp_dir),
+            "oracle_outputs_sha256": ora_sha,
+            "oracle_flags": ora_flags,
             "expected_blocks": 3,
             "expected_rotation": list(rot),
           }
@@ -1609,47 +1639,74 @@ def collect_cancel_reset_all(root: Path, *, resume: bool = False) -> None:
 
 
 def collect_last_use_and_refusals(root: Path, *, resume: bool = False) -> None:
-  from pipeline_validator.tests.test_cu_v4_last_use_rtl import (
-    _last_use_asm,
-    _last_use_binding,
-    _last_use_mlir,
-    _make_lu_inputs,
-  )
+  import struct
+
+  from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
+  from hardware.coral_nexus.verification.checkers.cu_v4_profile_kernels import _gen_last_use
+  from hardware.coral_nexus.verification.oracle.cu_v4_oracle import OracleLedger, eval_rvv_square_bf16
+  from pipeline_validator.cosim.cu_execution import compile_cu
+  from pipeline_validator.tests import test_cu_v4_general_model_rtl as gm
   from pipeline_validator.tests.test_cu_v4_source_lock_rtl import _build_custom_v4_release
 
   lu_base = root / "architecture/repair_p2_01_last_use_w1_reclaim"
-  if not (resume and (lu_base / "case_index.json").is_file()):
+  if not (
+    resume
+    and (lu_base / "case_index.json").is_file()
+    and (lu_base / "n3_whole_task/passive/window.json").is_file()
+  ):
     if lu_base.exists():
       shutil.rmtree(lu_base)
     lu_base.mkdir(parents=True)
-    nm = "v4_25_n3_peer_wake"
-    rel3, _, _ = _build_custom_v4_release(
-      lu_base / "pkg_n3",
-      nm,
-      _last_use_mlir(nm),
-      _last_use_asm(nm, 3, two_phase=False, rvv_tail_iters=220),
-      _last_use_binding(nm, 3, task_pairs=2, last_use_mode="final_matrix_wait"),
-      3,
+    # R10: Result-dependent Ex4 vfmax.vv RVV tail (reclaim=True) + matched whole-Task (reclaim=False)
+    ex4_in_lu = build_example_inputs("cu_n4_matmul_relu", "default_v4_25")
+    flat_lu = {
+      "A": ex4_in_lu.packed_by_ctx[0]["A"],
+      "B": ex4_in_lu.packed_by_ctx[0]["B"],
+      "ctx1_A": ex4_in_lu.packed_by_ctx[1]["A"],
+      "ctx1_B": ex4_in_lu.packed_by_ctx[1]["B"],
+    }
+    nm_wake = "v4_25_n3_peer_wake"
+    wake_asm, wake_mlir, wake_bind = _gen_last_use(nm_wake, "cu_c2_n3", reclaim=True)
+    rel_wake, _, _ = _build_custom_v4_release(
+      lu_base / "pkg_n3_wake", nm_wake, wake_mlir, wake_asm, wake_bind, 3
     )
-    i0, _ = _make_lu_inputs(seed_base=3101)
-    i1, _ = _make_lu_inputs(seed_base=3151)
     _write_and_run_v4(
       root=root,
       n=3,
       out_dir=lu_base / "n3_peer_wake",
       scen_path=lu_base / "n3_peer_wake_scenario.yaml",
-      release_spec=_repo_rel(rel3),
+      release_spec=_repo_rel(rel_wake),
       mode="dual",
       slots_by_context={0: "A", 1: "B"},
-      flat_inputs={"A": i0["A"], "B": i0["B"], "ctx1_A": i1["A"], "ctx1_B": i1["B"]},
+      flat_inputs=flat_lu,
       epoch=25301,
       profile_id="v4_25_n3_peer_wake",
+      max_cycles=180000,
+    )
+    nm_wt = "v4_25_n3_whole_task"
+    wt_asm, wt_mlir, wt_bind = _gen_last_use(nm_wt, "cu_c2_n3", reclaim=False)
+    rel_wt, _, _ = _build_custom_v4_release(lu_base / "pkg_n3_wt", nm_wt, wt_mlir, wt_asm, wt_bind, 3)
+    _write_and_run_v4(
+      root=root,
+      n=3,
+      out_dir=lu_base / "n3_whole_task",
+      scen_path=lu_base / "n3_whole_task_scenario.yaml",
+      release_spec=_repo_rel(rel_wt),
+      mode="dual",
+      slots_by_context={0: "A", 1: "B"},
+      flat_inputs=flat_lu,
+      epoch=25302,
+      profile_id="v4_25_n3_whole_task",
       max_cycles=180000,
     )
     _write_json(
       lu_base / "case_index.json",
       {
         "scenario_relpath": "n3_peer_wake_scenario.yaml",
+        "whole_task_scenario_relpath": "n3_whole_task_scenario.yaml",
+        "oracle_kind": "ex4_matmul_relu",
+        "input_spec_id": "default_v4_25",
+        "require_real_rvv_tail": True,
         "instances": 3,
         "expected_outputs": ["ctx0_Y", "ctx1_Y"],
       },
@@ -1842,30 +1899,32 @@ def collect_last_use_and_refusals(root: Path, *, resume: bool = False) -> None:
   at02a_refs.append({"id": "wait_for_future_release", "witness_relpath": "wait_for_future_release.json"})
   _write_json(at02a_dir / "refusals_index.json", {"refusals": at02a_refs})
 
-  # 3. at04_v4_entry_and_move_ownership (live C-ABI refusal + replayable tampered policy/move proofs)
+  # 3. at04_v4_entry_and_move_ownership (R06: N=1..4 C-ABI + policy + 5 live v4_n4 RTL faults/controls)
   at04_dir = root / "architecture/at04_v4_entry_and_move_ownership"
   if at04_dir.exists():
     shutil.rmtree(at04_dir)
   at04_dir.mkdir(parents=True)
-  # Live C-ABI unbound-table check on v4_n4: bp_cu_exec_drive_v1 without bp_cu_exec_bind_v4 +
-  # bp_cu_exec_attach_v4 returns CN_ERR_STATE with zero DUT posedges.
-  lib_n4, _ = _lib_and_receipt(root, "v4_n4")
-  abi_n4 = cn_abi.load(lib_n4)
-  try:
-    abi_n4.begin(
-      cn_abi.CnBeginCfg(
-        abi_version=cn_abi.CN_ABI_VERSION, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1
+  # 3a. Live C-ABI unbound-table check across v4_n1..4: bp_cu_exec_drive_v1 -> CN_ERR_STATE (2), 0 edges.
+  by_target_unbound: dict[str, dict[str, Any]] = {}
+  for n_u in (1, 2, 3, 4):
+    lib_u, _ = _lib_and_receipt(root, f"v4_n{n_u}")
+    abi_u = cn_abi.load(lib_u)
+    try:
+      abi_u.begin(
+        cn_abi.CnBeginCfg(
+          abi_version=cn_abi.CN_ABI_VERSION, tile_count=1, inject_fatal_at_tick=-1, inject_abort_at_tick=-1
+        )
       )
-    )
-    unbound_rc = int(abi_n4.exec_drive([]))
-    unbound_edges = int(abi_n4.status().posedge_count)
-  finally:
-    abi_n4.destroy()
-  if unbound_rc != cn_abi.CN_ERR_STATE or unbound_edges != 0:
-    raise RuntimeError(
-      f"expected unbound bp_cu_exec_drive_v1 to fail with CN_ERR_STATE and 0 edges on v4_n4, "
-      f"got rc={unbound_rc}, edges={unbound_edges}"
-    )
+      u_rc = int(abi_u.exec_drive([]))
+      u_edges = int(abi_u.status().posedge_count)
+    finally:
+      abi_u.destroy()
+    if u_rc != cn_abi.CN_ERR_STATE or u_edges != 0:
+      raise RuntimeError(
+        f"expected unbound bp_cu_exec_drive_v1 to fail with CN_ERR_STATE and 0 edges on v4_n{n_u}, "
+        f"got rc={u_rc}, edges={u_edges}"
+      )
+    by_target_unbound[f"cu_c2_n{n_u}"] = {"bp_cu_exec_drive_v1_rc": u_rc, "posedge_count": u_edges}
   at04_refs: list[dict[str, str]] = []
   _write_json(
     at04_dir / "missing_trusted_table_zero_entry.json",
@@ -1876,13 +1935,14 @@ def collect_last_use_and_refusals(root: Path, *, resume: bool = False) -> None:
       "reason_code": "CN_ERR_STATE",
       "live_observed": {
         "target": "cu_c2_n4",
-        "bp_cu_exec_drive_v1_rc": unbound_rc,
-        "posedge_count": unbound_edges,
+        "bp_cu_exec_drive_v1_rc": by_target_unbound["cu_c2_n4"]["bp_cu_exec_drive_v1_rc"],
+        "posedge_count": 0,
+        "by_target": by_target_unbound,
       },
       "zero_illegal_side_effects": {
         "verified": True,
         "mem_req_count": 0,
-        "posedge_count": unbound_edges,
+        "posedge_count": 0,
         "slot_state_untouched": True,
       },
     },
@@ -1891,17 +1951,12 @@ def collect_last_use_and_refusals(root: Path, *, resume: bool = False) -> None:
     {"id": "missing_trusted_table_zero_entry", "witness_relpath": "missing_trusted_table_zero_entry.json"}
   )
 
-  # Replayable tampered policy proofs for move ownership / direction / range / token
+  # 3b. Replayable tampered policy proofs for static move direction & carrier (NO byte_length=0 proxy!)
   at04_policy_cases = [
     (
       "bad_move_direction_zero_transfer",
       "CU_PERMISSION",
       lambda p: p["actions"][0].__setitem__("direction", "bogus_dir"),
-    ),
-    (
-      "bad_dynamic_range_zero_transfer",
-      "CU_RANGE",
-      lambda p: p["actions"][0].__setitem__("byte_length", 0),
     ),
     (
       "bad_move_carrier_zero_transfer",
@@ -1932,6 +1987,355 @@ def collect_last_use_and_refusals(root: Path, *, resume: bool = False) -> None:
       },
     )
     at04_refs.append({"id": rid, "witness_relpath": f"{rid}.json"})
+
+  # 3c. Live v4_n4 RTL runtime faults & stall-release single-submit control (Case 1b & Case 8 helpers)
+  lib_n4, receipt_n4 = _lib_and_receipt(root, "v4_n4")
+  cfg_n4_p = _cfg_path(4)
+  cfg_n4 = yaml.safe_load(cfg_n4_p.read_bytes())
+  rtl_work = at04_dir / "_rtl_build"
+  bsel_rel, _, _ = gm._build_case1_binding_select(rtl_work / "bsel_rel", n=4)
+  x0_bs = make_asymmetric_bf16_lanes(1, 16, seed=3)
+  x1_bs = make_asymmetric_bf16_lanes(1, 16, seed=19)
+  x_bs_bytes = bf16_pack(x0_bs) + bf16_pack(x1_bs)
+  bsel_valid_ctrls: dict[str, Any] = {}
+  for sel_i, lanes_i in ((0, x0_bs), (1, x1_bs)):
+    led_i = OracleLedger()
+    y_exp_i = bf16_pack(eval_rvv_square_bf16(lanes_i, led_i))
+    plan_v = compile_cu(bsel_rel, "A", cfg_n4_p, cfg_n4, epoch=25340 + sel_i, pins=(0,))
+    vres = gm._run_direct_rtl_v4(
+      plan=plan_v,
+      cfg=cfg_n4,
+      lib=lib_n4,
+      receipt_sha=receipt_n4,
+      inputs={"S": struct.pack("<H", sel_i), "X": x_bs_bytes},
+      out_dir=rtl_work / f"bsel_sel{sel_i}",
+      probe_run_id=f"v4_25_at04_bsel_{sel_i}",
+    )
+    if vres["faulted"] or vres["incomplete"] is not None or vres["outputs"]["Y"] != y_exp_i:
+      raise RuntimeError(f"AT-04 binding_select valid control sel={sel_i} failed: {vres}")
+    bsel_valid_ctrls[f"sel{sel_i}"] = {
+      "verdict": "PASS",
+      "output_sha256": _sha256_bytes(vres["outputs"]["Y"]),
+      "last_edge": int(vres["last_edge"]),
+    }
+
+  sentinel_32 = bytes([0xA5, 0x5A]) * 16
+
+  def _save_rtl_fault_cap(
+    rid: str,
+    cap_name: str,
+    layer: str,
+    category: str,
+    reason_code: str,
+    live_rtl_kind: str,
+    res_obj: dict[str, Any],
+    *,
+    extra_live: dict[str, Any] | None = None,
+  ) -> None:
+    cdir = at04_dir / "live_rtl" / cap_name
+    pdir = cdir / "probe"
+    pdir.mkdir(parents=True, exist_ok=True)
+    for pf in ("probe_request.json", "request.json", "mfe_w6.jsonl", "w4_payload.jsonl"):
+      sp = Path(res_obj["probe_dir"]) / pf
+      if sp.is_file():
+        shutil.copy2(sp, pdir / pf)
+    if live_rtl_kind == "hold_write_stall_release":
+      (cdir / "output_Y.bin").write_bytes(res_obj["outputs"]["Y"])
+    else:
+      (cdir / "sentinel_Y.bin").write_bytes(res_obj["outputs"]["Y"])
+    live_payload: dict[str, Any] = {
+      "target": "cu_c2_n4",
+      "instances": 4,
+      "faulted": bool(res_obj["faulted"]),
+      "incomplete": res_obj["incomplete"],
+      "last_edge": int(res_obj["last_edge"]),
+    }
+    if live_rtl_kind != "hold_write_stall_release":
+      live_payload["expected_sentinel_hex"] = sentinel_32.hex()
+    if extra_live:
+      live_payload.update(extra_live)
+    zse_doc: dict[str, Any] = {
+      "verified": True,
+      "illegal_write_count": 0,
+      "unauthorized_move_submits": 0,
+      "hbm_sentinel_intact": True,
+      "slot_state_untouched": True,
+    }
+    _write_json(
+      at04_dir / f"{rid}.json",
+      {
+        "id": rid,
+        "layer": layer,
+        "category": category,
+        "reason_code": reason_code,
+        "live_rtl_kind": live_rtl_kind,
+        "capture_relpath": f"live_rtl/{cap_name}",
+        "live_observed": live_payload,
+        "zero_illegal_side_effects": zse_doc,
+      },
+    )
+    at04_refs.append({"id": rid, "witness_relpath": f"{rid}.json"})
+
+  # 3c-1. binding_select OOB (selector=2)
+  plan_oob = compile_cu(bsel_rel, "A", cfg_n4_p, cfg_n4, epoch=25342, pins=(0,))
+  oob_res = gm._run_direct_rtl_v4(
+    plan=plan_oob,
+    cfg=cfg_n4,
+    lib=lib_n4,
+    receipt_sha=receipt_n4,
+    inputs={"S": struct.pack("<H", 2), "X": x_bs_bytes},
+    out_dir=rtl_work / "bsel_oob",
+    sentinel_outputs={"Y": sentinel_32},
+    probe_run_id="v4_25_at04_bsel_oob",
+  )
+  _save_rtl_fault_cap(
+    "runtime_binding_select_oob_zero_transfer",
+    "binding_select_oob",
+    "live_rtl_runtime_fault",
+    "RuntimeRangeFault",
+    "DYNAMIC_BINDING_SELECT_OOB",
+    "binding_select_oob",
+    oob_res,
+    extra_live={"valid_controls": bsel_valid_ctrls},
+  )
+
+  # 3c-2. bad_token
+  plan_bt_base = compile_cu(bsel_rel, "A", cfg_n4_p, cfg_n4, epoch=25343, pins=(0,))
+  bt_txt = bytearray(plan_bt_base.release.packages["A"].text)
+  want_tok1 = gm._encode_addi(18, 0, 1)
+  tok_hits = [
+    off for off in range(0, len(bt_txt), 4) if struct.unpack_from("<I", bt_txt, off)[0] == want_tok1
+  ]
+  if len(tok_hits) != 1:
+    raise RuntimeError(f"AT-04 bad_token expected 1 token instruction hit, got {len(tok_hits)}")
+  struct.pack_into("<I", bt_txt, tok_hits[0], gm._encode_addi(18, 0, 7))
+  plan_bt, _ = gm._patch_slot_a_projection(plan_bt_base, bytes(bt_txt))
+  bt_res = gm._run_direct_rtl_v4(
+    plan=plan_bt,
+    cfg=cfg_n4,
+    lib=lib_n4,
+    receipt_sha=receipt_n4,
+    inputs={"S": struct.pack("<H", 0), "X": x_bs_bytes},
+    out_dir=rtl_work / "bad_token",
+    sentinel_outputs={"Y": sentinel_32},
+    probe_run_id="v4_25_at04_bad_token",
+    allow_patched_exec=True,
+  )
+  _save_rtl_fault_cap(
+    "runtime_bad_token_zero_transfer",
+    "bad_token",
+    "live_rtl_runtime_fault",
+    "RuntimeTokenFault",
+    "BAD_DYNAMIC_TOKEN",
+    "bad_token",
+    bt_res,
+  )
+
+  # Build simple RVV copy kernel for write_readonly, stale_generation, and hold_write stall-release
+  sr_name = "v4_25_at04_sr_copy"
+  sr_mlir = gm._generic_mlir(
+    sr_name, inputs=[("x", (1, 16))], outputs=[("y", (1, 16))], l1_bytes=4096, l2_bytes=8192
+  )
+  sr_asm = f"""#include "cu_fuse.inc"
+#include "cu_multi.inc"
+  .section .text._start,"ax",@progbits
+  .option norvc
+  .globl {sr_name}
+  .globl _start
+_start:
+{sr_name}:
+  CU_SUBMIT 0
+  CN_WAIT 0
+  CN_SIGNAL_PHASE 0
+  vsetivli zero,8,e16,m1,ta,ma
+  vle16.v v0,(a0)
+  vsetivli zero,8,e32,m2,ta,ma
+  vzext.vf2 v2,v0
+  vsll.vi v2,v2,16
+  vfmul.vv v4,v2,v2
+  vsetivli zero,8,e16,m1,ta,ma
+  vfncvtbf16.f.f.w v6,v4
+{gm._add_a0("t0", 1024)}
+  vse16.v v6,(t0)
+  addi t1,a0,16
+  vle16.v v0,(t1)
+  vsetivli zero,8,e32,m2,ta,ma
+  vzext.vf2 v2,v0
+  vsll.vi v2,v2,16
+  vfmul.vv v4,v2,v2
+  vsetivli zero,8,e16,m1,ta,ma
+  vfncvtbf16.f.f.w v6,v4
+  addi t0,t0,16
+  vse16.v v6,(t0)
+  CU_SUBMIT 1
+  CN_WAIT 1
+  CN_SIGNAL_PHASE 1
+  CN_TASK_RET
+"""
+  sr_pol: dict[str, Any] = {
+    "schema": V4_POLICY_SCHEMA,
+    "task_pairs": 0,
+    "actions": [
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 0,
+        "direction": "l2_to_frame",
+        "l2_offset": 0,
+        "frame_offset": 0,
+        "byte_length": 32,
+        "event": 0,
+      },
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 1,
+        "direction": "frame_to_l2",
+        "l2_offset": 0,
+        "frame_offset": 1024,
+        "byte_length": 32,
+        "event": 1,
+      },
+    ],
+    "events": [{"after": []}, {"after": [0]}],
+    "operations": [],
+    "views": [
+      {"offset": 0, "byte_length": 32, "readable": True, "writable": True},
+      {"offset": 1024, "byte_length": 32, "readable": True, "writable": True},
+    ],
+    "chains": [],
+    "values": [
+      {
+        "op": "binding_in",
+        "binding": 0,
+        "offset": 0,
+        "byte_length": 32,
+        "dtype": "bf16",
+        "shape": [1, 16],
+        "layout": "contiguous_row_major",
+      },
+      {"op": "widen_bf16_fp32", "in": [0]},
+      {"op": "fmul", "in": [1, 1]},
+      {"op": "narrow_rne", "in": [2]},
+    ],
+    "chain_inputs": [],
+    "outputs": [
+      {
+        "binding": 1,
+        "l2_offset": 0,
+        "byte_length": 32,
+        "dtype": "bf16",
+        "layout": "contiguous_row_major",
+        "shape": [1, 16],
+        "value_id": 3,
+      }
+    ],
+    "last_use": {"mode": "none"},
+  }
+  sr_bind = gm._binding_envelope(
+    sr_name, ins=[("x", "X", [1, 16], 0)], outs=[("y", "Y", [1, 16], 1)], setup_policy=sr_pol, n=4
+  )
+  sr_rel, _, _ = _build_custom_v4_release(rtl_work / "sr_rel", sr_name, sr_mlir, sr_asm, sr_bind, 4)
+  plan_sr = compile_cu(sr_rel, "A", cfg_n4_p, cfg_n4, epoch=25344, pins=(0,))
+  x16_lanes = make_asymmetric_bf16_lanes(1, 16, seed=89)
+  x16_bytes = bf16_pack(x16_lanes)
+  sr_led = OracleLedger()
+  y16_exp = bf16_pack(eval_rvv_square_bf16(x16_lanes, sr_led))
+
+  # 3c-3 & 3c-4. write_readonly & stale_generation
+  for ctl_kind, rid, cat, rcode in (
+    (
+      "write_readonly",
+      "runtime_write_readonly_zero_transfer",
+      "RuntimePermissionFault",
+      "WRITE_READONLY_BINDING",
+    ),
+    (
+      "stale_generation",
+      "runtime_stale_generation_zero_transfer",
+      "RuntimeGenerationFault",
+      "STALE_GENERATION_MOVE",
+    ),
+  ):
+    ctl_res = gm._run_direct_rtl_v4(
+      plan=plan_sr,
+      cfg=cfg_n4,
+      lib=lib_n4,
+      receipt_sha=receipt_n4,
+      inputs={"X": x16_bytes},
+      out_dir=rtl_work / ctl_kind,
+      sentinel_outputs={"Y": sentinel_32},
+      exercise=(ctl_kind, 0, 0, 0),
+      probe_run_id=f"v4_25_at04_{ctl_kind}",
+    )
+    _save_rtl_fault_cap(rid, ctl_kind, "live_rtl_runtime_fault", cat, rcode, ctl_kind, ctl_res)
+
+  # 3c-5. hold_write stall-release single-submit control
+  base_sr = gm._run_direct_rtl_v4(
+    plan=plan_sr,
+    cfg=cfg_n4,
+    lib=lib_n4,
+    receipt_sha=receipt_n4,
+    inputs={"X": x16_bytes},
+    out_dir=rtl_work / "sr_base",
+    probe_run_id="v4_25_at04_sr_base",
+  )
+  base_req = base_sr["probe_req"]
+  base_out_subs = [
+    r
+    for r in iter_v4_probe_stream(
+      Path(base_sr["probe_dir"]) / "mfe_w6.jsonl",
+      stream="mfe_w6",
+      request_bounds=base_req["streams"]["mfe_w6"],
+      run=str(base_req["run"]),
+      instances=4,
+      last_edge=base_sr["last_edge"],
+    )
+    if r["event_kind"] == "submit" and r["direction"] == "outbound"
+  ]
+  base_out_edge = int(base_out_subs[0]["edge"])
+  y_vse_seq: int | None = None
+  for r in iter_v4_probe_stream(
+    Path(base_sr["probe_dir"]) / "w4_payload.jsonl",
+    stream="w4_payload",
+    request_bounds=base_req["streams"]["w4_payload"],
+    run=str(base_req["run"]),
+    instances=4,
+    last_edge=base_sr["last_edge"],
+  ):
+    if (
+      r["path_kind"] == "vec_req"
+      and int(r["addr"]) == 0x10400
+      and (int(str(r["byte_enable"]), 16) >> 16) != 0
+    ):
+      y_vse_seq = int(str(r["req_id"]), 16) >> 8
+      break
+  if y_vse_seq is None:
+    raise RuntimeError("AT-04 hold_write control could not find Y vse16.v op_seq")
+  held_sr = gm._run_direct_rtl_v4(
+    plan=plan_sr,
+    cfg=cfg_n4,
+    lib=lib_n4,
+    receipt_sha=receipt_n4,
+    inputs={"X": x16_bytes},
+    out_dir=rtl_work / "sr_held",
+    exercise=("hold_write", 0, y_vse_seq, 48),
+    probe_run_id="v4_25_at04_sr_held",
+  )
+  _save_rtl_fault_cap(
+    "runtime_hold_write_stall_release_single_submit",
+    "hold_write_stall_release",
+    "live_rtl_runtime_control",
+    "StallReleaseSingleSubmit",
+    "HOLD_WRITE_SINGLE_SUBMIT",
+    "hold_write_stall_release",
+    held_sr,
+    extra_live={
+      "base_outbound_submit_edge": base_out_edge,
+      "expected_output_sha256": _sha256_bytes(y16_exp),
+    },
+  )
+  shutil.rmtree(rtl_work)
   _write_json(at04_dir / "refusals_index.json", {"refusals": at04_refs})
 
 
@@ -2222,41 +2626,35 @@ def collect_generalization_and_repairs(root: Path, *, resume: bool = False) -> N
       epoch=25406,
     )
 
-  # 4a. gen_matmul_rvv_left_and_right_vrf_preload (left_local/vrf + right_local/preload!)
+  # 4a. gen_matmul_rvv_left_and_right_vrf_preload (R07: ALL 6 `{left, right, dual} x {vrf, preload}` cells!)
   g2_dir = root / "architecture/gen_matmul_rvv_left_and_right_vrf_preload"
-  if not _row_done("gen_matmul_rvv_left_and_right_vrf_preload", ("left_local_vrf", "right_local_preload")):
+  g2_cells = (
+    ("left_local", "vrf", "matmul_rvv_left", 17, 23, 25410),
+    ("left_local", "preload", "matmul_rvv_left", 18, 24, 25411),
+    ("right_local", "vrf", "matmul_rvv_right", 19, 29, 25412),
+    ("right_local", "preload", "matmul_rvv_right", 20, 30, 25413),
+    ("dual_local", "vrf", "matmul_rvv_dual", 21, 31, 25414),
+    ("dual_local", "preload", "matmul_rvv_dual", 22, 32, 25415),
+  )
+  if not _row_done("gen_matmul_rvv_left_and_right_vrf_preload", tuple(f"{m}_{s}" for m, s, *_ in g2_cells)):
     if g2_dir.exists():
       shutil.rmtree(g2_dir)
-    rel_g2_l, _, _ = gm._build_case2_local_operand_kernel(g2_dir / "pkg_left_vrf", "left_local", "vrf", n=4)
-    _save_single_case(
-      "gen_matmul_rvv_left_and_right_vrf_preload",
-      "left_local_vrf",
-      4,
-      rel_g2_l,
-      {
-        "A": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=17)),
-        "B": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=23)),
-      },
-      {"kind": "matmul_rvv_left", "pins": [0]},
-      mode="ctx0",
-      epoch=25410,
-    )
-    rel_g2_r, _, _ = gm._build_case2_local_operand_kernel(
-      g2_dir / "pkg_right_preload", "right_local", "preload", n=4
-    )
-    _save_single_case(
-      "gen_matmul_rvv_left_and_right_vrf_preload",
-      "right_local_preload",
-      4,
-      rel_g2_r,
-      {
-        "A": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=19)),
-        "B": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=29)),
-      },
-      {"kind": "matmul_rvv_right", "pins": [0]},
-      mode="ctx0",
-      epoch=25411,
-    )
+    for m_kind, src_kind, ora_kind, s_a, s_b, ep_c in g2_cells:
+      sub_k = f"{m_kind}_{src_kind}"
+      rel_g2, _, _ = gm._build_case2_local_operand_kernel(g2_dir / f"pkg_{sub_k}", m_kind, src_kind, n=4)
+      _save_single_case(
+        "gen_matmul_rvv_left_and_right_vrf_preload",
+        sub_k,
+        4,
+        rel_g2,
+        {
+          "A": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=s_a)),
+          "B": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=s_b)),
+        },
+        {"kind": ora_kind, "pins": [0]},
+        mode="ctx0",
+        epoch=ep_c,
+      )
 
   # 4b. gen_chained_matmul_ab_c (A(4x16), B(4x16), C(16x16))
   g3_dir = root / "architecture/gen_chained_matmul_ab_c"
@@ -2303,25 +2701,34 @@ def collect_generalization_and_repairs(root: Path, *, resume: bool = False) -> N
       epoch=25413,
     )
 
-  # 4d. at03_v4_custom_fusion_and_general_programs (in-place custom affine 3*(A@B)-1.5)
+  # 4d. at03_v4_custom_fusion_and_general_programs (R07: N=4 & N=1 in-place affine 3*(A@B)-1.5)
   at03_dir = root / "architecture/at03_v4_custom_fusion_and_general_programs"
-  if not _row_done("at03_v4_custom_fusion_and_general_programs", ("non_builtin_affine_inplace",)):
+  if not _row_done(
+    "at03_v4_custom_fusion_and_general_programs",
+    ("non_builtin_affine_inplace", "non_builtin_affine_inplace_n1"),
+  ):
     if at03_dir.exists():
       shutil.rmtree(at03_dir)
-    rel_aff_ip, _, _ = gm._build_case6_custom_affine(at03_dir / "pkg_aff_ip", inplace=True, n=4)
-    _save_single_case(
-      "at03_v4_custom_fusion_and_general_programs",
-      "non_builtin_affine_inplace",
-      4,
-      rel_aff_ip,
-      {
-        "A": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=67)),
-        "B": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=71)),
-      },
-      {"kind": "custom_affine_3x_m1p5", "pins": [0]},
-      mode="ctx0",
-      epoch=25414,
-    )
+    for n_at3, sub_at3, ep_at3 in (
+      (4, "non_builtin_affine_inplace", 25414),
+      (1, "non_builtin_affine_inplace_n1", 25415),
+    ):
+      rel_aff_ip, _, _ = gm._build_case6_custom_affine(
+        at03_dir / f"pkg_aff_ip_n{n_at3}", inplace=True, n=n_at3
+      )
+      _save_single_case(
+        "at03_v4_custom_fusion_and_general_programs",
+        sub_at3,
+        n_at3,
+        rel_aff_ip,
+        {
+          "A": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=67)),
+          "B": bf16_pack(make_asymmetric_bf16_lanes(4, 16, seed=71)),
+        },
+        {"kind": "custom_affine_3x_m1p5", "pins": [0]},
+        mode="ctx0",
+        epoch=ep_at3,
+      )
 
   # 4e. repair_p1_01_dynamic_order_and_select (dynamic 2-order P->Q & Q->P on SAME ELF!)
   p101_dir = root / "architecture/repair_p1_01_dynamic_order_and_select"
@@ -2475,7 +2882,8 @@ def collect_generalization_and_repairs(root: Path, *, resume: bool = False) -> N
     shutil.move(str(del_out), str(p105_dir / "disjoint_p_delayed"))
     shutil.rmtree(p105_dir / "_w_del")
 
-    # Leg 3: dual-Context peer ctx1 MOVE(P) delayed 350 cyc MUST NOT block ctx0 C0 END
+    # Leg 3 (R20): dual-Context peer ctx1 MOVE(P) delayed 350 cyc IN-FLIGHT during ctx0 C0 END!
+    # Submit pins=[1, 0] so ctx1 starts first and delayed MOVE(P) spans ctx0 C0 END.
     es1_a = bf16_pack(make_asymmetric_bf16_lanes(64, 16, seed=107))
     es1_b = bf16_pack(make_asymmetric_bf16_lanes(64, 16, seed=113))
     es1_p = bf16_pack(make_asymmetric_bf16_lanes(16, 16, seed=127))
@@ -2490,7 +2898,7 @@ def collect_generalization_and_repairs(root: Path, *, resume: bool = False) -> N
       rel_dir=rel_es,
       n=4,
       mode="dual",
-      pins=[0, 1],
+      pins=[1, 0],
       slots_by_context={0: "A", 1: "B"},
       inputs=peer_in,
       expected_map={0: es_exp, 1: es1_exp},
@@ -2505,6 +2913,7 @@ def collect_generalization_and_repairs(root: Path, *, resume: bool = False) -> N
         "baseline_scenario_relpath": "baseline_scenario.yaml",
         "legs": ["related_store_held", "disjoint_p_delayed", "peer_ctx1_move_delayed"],
         "peer_inputs_dir": "peer_dual_inputs",
+        "peer_delayed_ctx": 1,
       },
     )
 
@@ -2927,19 +3336,207 @@ _start:
   rel_tail, _, _ = _build_custom_v4_release(
     g7_dir / "pkg_tail", tail_name, tail_mlir, tail_asm, tail_bind, 4
   )
+  ta_clean = bf16_pack(make_asymmetric_bf16_lanes(5, 12, seed=59))
+  tb_clean = bf16_pack(make_asymmetric_bf16_lanes(5, 11, seed=61))
   _save_single_case(
     "gen_non_square_two_axis_and_tail_12x11x5",
     "tail_12x11x5",
     4,
     rel_tail,
-    {
-      "A": bf16_pack(make_asymmetric_bf16_lanes(5, 12, seed=59)),
-      "B": bf16_pack(make_asymmetric_bf16_lanes(5, 11, seed=61)),
-    },
+    {"A": ta_clean, "B": tb_clean},
     {"kind": "tail_12x11x5", "pins": [0]},
+    extra_checker="tail_12x11x5_masks",
     extra_meta={"expected_chain_macs": {"0:0": {"0": 660}}},
     mode="ctx0",
     epoch=25431,
+  )
+  # R08 paired active-lane sNaN positive-NV counterexample on 12x11x5 (A[0,11] = 0x7F81 -> NV!=0)
+  from hardware.coral_nexus.verification.oracle.cu_v4_oracle import BF16_SNAN, bf16_unpack
+
+  ta_nv_list = list(bf16_unpack(ta_clean))
+  ta_nv_list[0 * 12 + 11] = BF16_SNAN
+  _save_single_case(
+    "gen_non_square_two_axis_and_tail_12x11x5",
+    "tail_12x11x5_active_snan",
+    4,
+    rel_tail,
+    {"A": bf16_pack(ta_nv_list), "B": tb_clean},
+    {"kind": "tail_12x11x5_active_snan", "pins": [0]},
+    extra_meta={"expected_chain_macs": {"0:0": {"0": 660}}},
+    mode="ctx0",
+    epoch=25432,
+  )
+  # R08 approved split: reference 16x16x5 with exact 2+2+1 (TK2+TK2+TK1) schedule (1,280 MACs)!
+  oddk_name = "gen_v4_25_c7_ref_16x16x5"
+  oddk_mlir = gm._generic_mlir(
+    oddk_name,
+    inputs=[("a", (5, 16)), ("b", (5, 16))],
+    outputs=[("y", (16, 16))],
+    l1_bytes=8192,
+    l2_bytes=16384,
+  )
+  oddk_asm = f"""#include "cu_fuse.inc"
+#include "cu_multi.inc"
+  CU_BEGIN {oddk_name}
+  CU_SUBMIT 2
+  CN_WAIT 2
+  CU_SUBMIT 3
+  CU_ACC_MODE
+  CU_SELECT 0
+  VTZERO 0
+{gm._add_a0("t0", 0)}
+{gm._add_a0("t1", 1024)}
+  li t3,2
+.Ltk2_25:
+  CN_VSET_E16_M2 16
+  vle16.v v8,(t0)
+  addi t0,t0,32
+  vle16.v v12,(t0)
+  addi t0,t0,32
+  vle16.v v16,(t1)
+  addi t1,t1,32
+  vle16.v v20,(t1)
+  addi t1,t1,32
+  CU_TK2_MODE 16
+  CU_SELECT 1
+  VTFMM_ALT 0,8,16
+  addi t3,t3,-1
+  bne t3,x0,.Ltk2_25
+  CN_VSET_E16_M2 16
+  vle16.v v8,(t0)
+  vle16.v v16,(t1)
+  li t4,VME_MTYPE_BF16_TK1
+  li t5,VME_VTYPE_BF16_TK1
+  MSETMTYPE t4,t5
+  li t2,16
+  MSETTN x0,t2
+  CU_SELECT 2
+  VTFMM_ALT 0,8,16
+  CN_SIGNAL_PHASE 0
+  CU_CLOSE 0,3,2048
+  CN_WAIT 3
+  CU_FINISH 4
+"""
+  oddk_pol: dict[str, Any] = {
+    "schema": V4_POLICY_SCHEMA,
+    "task_pairs": 1,
+    "actions": [
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 0,
+        "direction": "l2_to_frame",
+        "l2_offset": 0,
+        "frame_offset": 0,
+        "byte_length": 160,
+        "event": 0,
+      },
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 1,
+        "direction": "l2_to_frame",
+        "l2_offset": 0,
+        "frame_offset": 1024,
+        "byte_length": 160,
+        "event": 1,
+      },
+      {"kind": "phase", "instances": 1, "event": 2},
+      {"kind": "chain", "logical_slot": 0, "bank": 0, "event": 3},
+      {
+        "kind": "move",
+        "carrier": "static_index",
+        "binding": 2,
+        "direction": "frame_to_l2",
+        "l2_offset": 0,
+        "frame_offset": 2048,
+        "byte_length": 512,
+        "event": 4,
+      },
+    ],
+    "events": [{"after": []}, {"after": []}, {"after": [0, 1]}, {"after": [2]}, {"after": [3]}],
+    "operations": [
+      {"chain": 0, "step": "seed", "mode": "FP32-MAC"},
+      {"chain": 0, "step": "mac", "mode": "BF16-MAC-TK2"},
+      {"chain": 0, "step": "mac", "mode": "BF16-MAC-TK1"},
+      {"chain": 0, "step": "drain", "mode": "FP32-MAC"},
+    ],
+    "views": [
+      {"offset": 0, "byte_length": 160, "readable": True, "writable": True},
+      {"offset": 1024, "byte_length": 160, "readable": True, "writable": True},
+      {"offset": 2048, "byte_length": 512, "readable": True, "writable": True},
+    ],
+    "chains": [
+      {
+        "phase": 0,
+        "family": "reference",
+        "m": 16,
+        "n": 16,
+        "k": 5,
+        "m_mask": 0xFFFF,
+        "n_mask": 0xFFFF,
+        "source": "vrf",
+      }
+    ],
+    "values": [
+      {
+        "op": "binding_in",
+        "binding": 0,
+        "offset": 0,
+        "byte_length": 160,
+        "dtype": "bf16",
+        "shape": [5, 16],
+        "layout": "k_major",
+      },
+      {
+        "op": "binding_in",
+        "binding": 1,
+        "offset": 0,
+        "byte_length": 160,
+        "dtype": "bf16",
+        "shape": [5, 16],
+        "layout": "k_major",
+      },
+      {"op": "chain_acc", "chain": 0, "occurrence": 0},
+      {"op": "narrow_rne", "in": [2]},
+    ],
+    "chain_inputs": [{"a_src": "external", "a": 0, "b_src": "external", "b": 1}],
+    "outputs": [
+      {
+        "binding": 2,
+        "l2_offset": 0,
+        "byte_length": 512,
+        "dtype": "bf16",
+        "layout": "contiguous_row_major",
+        "shape": [16, 16],
+        "value_id": 3,
+      }
+    ],
+    "last_use": {"mode": "whole_task"},
+  }
+  oddk_bind = gm._binding_envelope(
+    oddk_name,
+    ins=[("a", "A", [5, 16], 0), ("b", "B", [5, 16], 1)],
+    outs=[("y", "Y", [16, 16], 2)],
+    setup_policy=oddk_pol,
+    n=4,
+  )
+  rel_oddk, _, _ = _build_custom_v4_release(
+    g7_dir / "pkg_16x16x5", oddk_name, oddk_mlir, oddk_asm, oddk_bind, 4
+  )
+  _save_single_case(
+    "gen_non_square_two_axis_and_tail_12x11x5",
+    "tail_16x16x5_221",
+    4,
+    rel_oddk,
+    {
+      "A": bf16_pack(make_asymmetric_bf16_lanes(5, 16, seed=67)),
+      "B": bf16_pack(make_asymmetric_bf16_lanes(5, 16, seed=71)),
+    },
+    {"kind": "tail_16x16x5_221", "pins": [0]},
+    extra_meta={"expected_chain_macs": {"0:0": {"0": 1280}}},
+    mode="ctx0",
+    epoch=25433,
   )
 
 

@@ -2244,6 +2244,8 @@ def verify_matmul_relu_fusion(
     p: [[] for _ in range(expected_y_bytes)] for p in owners
   }
 
+  bank_writes_by_req: dict[tuple[tuple[int, int], int], list[tuple[int, int, bytes]]] = defaultdict(list)
+
   for row in iter_v4_probe_stream(
     probe_dir / "w4_payload.jsonl",
     stream="w4_payload",
@@ -2253,6 +2255,14 @@ def verify_matmul_relu_fusion(
     last_edge=last_edge,
   ):
     pkind = str(row["path_kind"])
+    if pkind == "bank_write":
+      pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
+      breq = int(str(row["req_id"]), 16)
+      bw_en = int(str(row["byte_enable"]), 16)
+      bw_hex = str(row.get("payload_hex", ""))
+      bw_bytes = bytes.fromhex(bw_hex) if bw_hex else b""
+      bank_writes_by_req[(pair, breq >> 16)].append((int(row["addr"]), bw_en, bw_bytes))
+      continue
     if pkind not in ("vec_req", "vec_rsp", "scalar_req", "scalar_rsp"):
       continue
     pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
@@ -3514,6 +3524,10 @@ def verify_ex5_matmul_add_matmul(
   inst_compute_edges: dict[int, set[int]] = {i: set() for i in range(instances)}
   all_active_instances: set[int] = set()
   stage2_compute_first: dict[tuple[tuple[int, int], int, int], int] = {}
+  stage2_edges_pe_a: dict[tuple[tuple[int, int], int, int, int, int], tuple[int, ...]] = {}
+  stage2_edges_pe_b: dict[tuple[tuple[int, int], int, int, int, int], tuple[int, ...]] = {}
+  stage2_stall_pe_a: dict[tuple[tuple[int, int], int, int, int, int], tuple[int, ...]] = {}
+  stage2_stall_pe_b: dict[tuple[tuple[int, int], int, int, int, int], tuple[int, ...]] = {}
   seen_mac_coords: set[tuple[tuple[int, int], int, int, int, int, int]] = set()
 
   for row in iter_pair_rows(passive, window, instances=instances):
@@ -3566,6 +3580,14 @@ def verify_ex5_matmul_add_matmul(
         prev = stage2_compute_first.get(ck)
         if prev is None or edge < prev:
           stage2_compute_first[ck] = edge
+        if "a" in comp and isinstance(comp["a"], list):
+          stage2_edges_pe_a[
+            (matched_owner, ch_idx, kord, int(comp.get("pe_block", 0)), int(comp.get("strip", 0)))
+          ] = tuple(int(x) for x in comp["a"])
+        if "b" in comp and isinstance(comp["b"], list):
+          stage2_edges_pe_b[
+            (matched_owner, ch_idx, kord, int(comp.get("pe_block", 0)), int(comp.get("strip", 0)))
+          ] = tuple(int(x) for x in comp["b"])
 
   for pair in sorted(owners):
     for ch_idx in range(4):
@@ -3595,22 +3617,49 @@ def verify_ex5_matmul_add_matmul(
   if require_all_four_instances and len(owners) == 2 and all_active_instances != {0, 1, 2, 3}:
     fail(f"Ex5 dual expected all 4 physical VME instances {{0,1,2,3}}, got {sorted(all_active_instances)}")
 
-  # Stage 2 PRELOAD stall_and_am provenance cross-check (BLOCKER-2).
+  # Stage 2 PRELOAD provenance & R04/R18 PE A-operand + chain verification from stall_and_am.jsonl.
   preload_fills_by_owner: dict[tuple[int, int], Counter[str]] = {p: Counter() for p in owners}
-  if stage2_preload:
-    for row in iter_v4_probe_stream(
-      probe_dir / "stall_and_am.jsonl",
-      stream="stall_and_am",
-      request_bounds=probe_req["streams"]["stall_and_am"],
-      run=passive_run,
-      instances=instances,
-      last_edge=last_edge,
-    ):
-      if str(row.get("source_delivery_kind")) != "preload_fill":
-        continue
+  for row in iter_v4_probe_stream(
+    probe_dir / "stall_and_am.jsonl",
+    stream="stall_and_am",
+    request_bounds=probe_req["streams"]["stall_and_am"],
+    run=passive_run,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    sdk = str(row.get("source_delivery_kind", ""))
+    if sdk == "preload_fill":
+      if stage2_preload:
+        pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
+        pk = str(row.get("producer_kind", ""))
+        preload_fills_by_owner[pair][pk] += 1
+      continue
+    if sdk in ("vrf_mac", "preload_mac") and row.get("parent_tag") is not None:
       pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
-      pk = str(row.get("producer_kind", ""))
-      preload_fills_by_owner[pair][pk] += 1
+      ptag_s = _parse_int_or_hex(row["parent_tag"], "stall_and_am.parent_tag")
+      co_s = tag_to_chain_ord.get((pair, ptag_s))
+      if co_s is None:
+        fail(
+          f"stall_and_am.{sdk} edge {row['edge']}: parent_tag 0x{ptag_s:x} for owner {pair} "
+          f"not found in uce_issue e2_accept MAC tags"
+        )
+      ch_s, kord_s = co_s
+      if row.get("chain") != ch_s:
+        fail(
+          f"stall_and_am.{sdk} edge {row['edge']}: chain {row.get('chain')!r} != expected {ch_s} "
+          f"for parent_tag 0x{ptag_s:x}"
+        )
+      if (
+        ch_s in (2, 3)
+        and isinstance(row.get("pe_a"), list)
+        and row.get("pe_block") is not None
+        and row.get("pe_strip") is not None
+      ):
+        pk_s = (pair, ch_s, kord_s, int(row["pe_block"]), int(row["pe_strip"]))
+        stage2_stall_pe_a[pk_s] = tuple(int(x) for x in row["pe_a"])
+        if isinstance(row.get("pe_b"), list) and len(row["pe_b"]) >= 8:
+          stage2_stall_pe_b[pk_s] = tuple(int(x) for x in row["pe_b"][:8])
+  if stage2_preload:
     for pair in sorted(owners):
       if (
         preload_fills_by_owner[pair]["local_frame"] != 64
@@ -3767,6 +3816,8 @@ def verify_ex5_matmul_add_matmul(
   w_preload_locks: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
   w_preload_closes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
 
+  bank_writes_by_req: dict[tuple[tuple[int, int], int], list[tuple[int, int, bytes]]] = defaultdict(list)
+
   for row in iter_v4_probe_stream(
     probe_dir / "w4_payload.jsonl",
     stream="w4_payload",
@@ -3776,6 +3827,14 @@ def verify_ex5_matmul_add_matmul(
     last_edge=last_edge,
   ):
     pkind = str(row["path_kind"])
+    if pkind == "bank_write":
+      pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
+      breq = int(str(row["req_id"]), 16)
+      bw_en = int(str(row["byte_enable"]), 16)
+      bw_hex = str(row.get("payload_hex", ""))
+      bw_bytes = bytes.fromhex(bw_hex) if bw_hex else b""
+      bank_writes_by_req[(pair, breq >> 16)].append((int(row["addr"]), bw_en, bw_bytes))
+      continue
     if pkind not in ("vec_req", "vec_rsp", "scalar_req", "scalar_rsp"):
       continue
     pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
@@ -3817,6 +3876,34 @@ def verify_ex5_matmul_add_matmul(
     phex = str(row.get("payload_hex", ""))
     rbytes = bytes.fromhex(phex) if ((not is_write) and phex) else b""
     payload_bytes = wbytes if is_write else rbytes
+    if is_write:
+      req_id_int = int(req_id, 16)
+      bws = bank_writes_by_req.get((pair, req_id_int >> 8))
+      if not bws:
+        fail(
+          f"R04 missing w4_payload bank_write for owner {pair} {channel} req_id={req_id} "
+          f"addr=0x{addr:x} at edge {edge}"
+        )
+      line_off = addr & 31
+      matched_bw = False
+      for _bw_addr, bw_en, bw_bytes in bws:
+        if len(bw_bytes) < 32:
+          continue
+        active_pos = [j for j in range(32) if (mask >> j) & 1]
+        if all(
+          ((bw_en >> (line_off + j)) & 1) == 1
+          and j < len(payload_bytes)
+          and (line_off + j) < len(bw_bytes)
+          and bw_bytes[line_off + j] == payload_bytes[j]
+          for j in active_pos
+        ):
+          matched_bw = True
+          break
+      if not matched_bw:
+        fail(
+          f"w4_payload bank_write mismatch for owner {pair} {channel} req_id={req_id} "
+          f"addr=0x{addr:x} at edge {edge}"
+        )
 
     if channel == "scalar":
       bc = mask.bit_count()
@@ -3988,6 +4075,51 @@ def verify_ex5_matmul_add_matmul(
     exp_d = struct.unpack("<512H", exp["D"])
     exp_t = struct.unpack("<512H", exp["T"])
     exp_y = struct.unpack("<512H", exp["Y"])
+    w_raw = (
+      launch.inputs.get(f"ctx{ctx_id}_W")
+      or (launch.inputs.get("W") if (ctx_id == 0 or len(owners) == 1) else None)
+      or exp.get("W")
+    )
+    if not isinstance(w_raw, (bytes, bytearray)) or len(w_raw) != 2048:
+      fail(f"R04 missing 2048B W input for owner {pair} PE B verification")
+    exp_w = struct.unpack("<1024H", w_raw)
+    for ch_w in (2, 3):
+      blk_off = (ch_w - 2) * 512
+      for kp_w in range(16):
+        for pb_w in range(4):
+          n_loc = (pb_w % 2) * 8
+          exp_pb = tuple(
+            exp_w[blk_off + (2 * kp_w) * 16 + n_loc + j]
+            | (exp_w[blk_off + (2 * kp_w + 1) * 16 + n_loc + j] << 16)
+            for j in range(8)
+          )
+          for st_w in range(4):
+            pk_w = (pair, ch_w, kp_w, pb_w, st_w)
+            sb_words = stage2_stall_pe_b.get(pk_w)
+            if sb_words is None:
+              fail(
+                f"R04 missing stall_and_am pe_b for owner {pair} "
+                f"chain={ch_w} kpair={kp_w} pe_block={pb_w} strip={st_w}"
+              )
+            if sb_words != exp_pb:
+              fail(
+                f"R04 stall_and_am pe_b mismatch for owner {pair} "
+                f"chain={ch_w} kpair={kp_w} pe_block={pb_w} strip={st_w}: "
+                f"got {sb_words} != expected {exp_pb}"
+              )
+            if stage2_preload or stage2_edges_pe_b:
+              eb_words = stage2_edges_pe_b.get(pk_w)
+              if eb_words is None:
+                fail(
+                  f"R04 missing edges.compute.b for owner {pair} "
+                  f"chain={ch_w} kpair={kp_w} pe_block={pb_w} strip={st_w}"
+                )
+              if eb_words[:8] != exp_pb:
+                fail(
+                  f"R04 edges.compute.b mismatch for owner {pair} "
+                  f"chain={ch_w} kpair={kp_w} pe_block={pb_w} strip={st_w}: "
+                  f"got {eb_words[:8]} != expected {exp_pb}"
+                )
 
     if a_read_bytes[pair] != 1024 or b0_read_bytes[pair] != 1024 or b1_read_bytes[pair] != 1024:
       fail(
@@ -4135,8 +4267,42 @@ def verify_ex5_matmul_add_matmul(
             f"got {len(tkr)}"
           )
         kpair = k_c >> 1
+        k_half = k_c & 1
+        pe_blk_l = 2 * (m_r >> 3)
+        pe_strip = (m_r >> 1) & 3
+        row_in_strip = m_r & 1
         c2_cf = stage2_compute_first[(pair, 2, kpair)]
         c3_cf = stage2_compute_first[(pair, 3, kpair)]
+        for ch_s2 in (2, 3):
+          for pblk in (pe_blk_l, pe_blk_l + 1):
+            pk_key = (pair, ch_s2, kpair, pblk, pe_strip)
+            pe_words = stage2_stall_pe_a.get(pk_key)
+            if pe_words is None or row_in_strip >= len(pe_words):
+              fail(
+                f"R04 missing stall_and_am pe_a for owner {pair} (m={m_r},k={k_c}) "
+                f"chain={ch_s2} kpair={kpair} pe_block={pblk} strip={pe_strip}"
+              )
+            got_u16 = (pe_words[row_in_strip] >> (16 * k_half)) & 0xFFFF
+            if got_u16 != exp_t[log_idx]:
+              fail(
+                f"R04 stall_and_am pe_a mismatch for owner {pair} (m={m_r},k={k_c}) "
+                f"chain={ch_s2} pe_block={pblk} strip={pe_strip}: "
+                f"got 0x{got_u16:04x} != expected 0x{exp_t[log_idx]:04x}"
+              )
+            if stage2_preload or stage2_edges_pe_a:
+              ed_words = stage2_edges_pe_a.get(pk_key)
+              if ed_words is None or row_in_strip >= len(ed_words):
+                fail(
+                  f"R04 missing edges.compute.a for owner {pair} (m={m_r},k={k_c}) "
+                  f"chain={ch_s2} kpair={kpair} pe_block={pblk} strip={pe_strip}"
+                )
+              got_ed_u16 = (ed_words[row_in_strip] >> (16 * k_half)) & 0xFFFF
+              if got_ed_u16 != exp_t[log_idx]:
+                fail(
+                  f"R04 edges.compute.a mismatch for owner {pair} (m={m_r},k={k_c}) "
+                  f"chain={ch_s2} pe_block={pblk} strip={pe_strip}: "
+                  f"got 0x{got_ed_u16:04x} != expected 0x{exp_t[log_idx]:04x}"
+                )
         for tkr_idx, (tkr_req, tkr_rsp, tkr_val) in enumerate(tkr):
           if tkr_val != exp_t[log_idx]:
             fail(

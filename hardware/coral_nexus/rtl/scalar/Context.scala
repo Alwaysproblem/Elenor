@@ -425,6 +425,15 @@ class ContextIssueArbiterIO(p: Parameters) extends Bundle {
   * the bound in accepted ISSUE OPPORTUNITIES (never cycles) keeps it independent of any
   * stall reason timing. This is a standalone production component: C028 consumes it for
   * per-context fetch/dispatch selection; nothing wires it into SCore implicitly.
+  *
+  * Approved v4-only exception (R09 / `cu_v4_review_amendments.yaml`): when `p.cuMulti`
+  * is enabled (`CN_CU_V4_EXEC && CN_CU_MULTI`, `contextCount >= 2`) and both active
+  * PRELOAD Contexts are simultaneously ready, `supplyHint` driven by `cu_v4_supply_arb`
+  * (`MAX_STREAK = 7`) may steer consecutive contested grants to the behind Context up to
+  * 7 accepted opportunities before yielding to strict RR, establishing an approved
+  * 8-accepted-opportunity worst-case service bound strictly on V4 multi-VME PRELOAD
+  * dual-Context runs. All legacy/CS1/R5/N=1 and non-PRELOAD paths omit or hold
+  * `supplyHint(1) = 0` and preserve the unmodified `contextCount = 2` RR service bound.
   */
 class ContextIssueArbiter(p: Parameters) extends Module {
   val io = IO(new ContextIssueArbiterIO(p))

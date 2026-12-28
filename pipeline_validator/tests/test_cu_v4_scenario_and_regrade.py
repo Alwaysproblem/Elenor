@@ -512,6 +512,19 @@ def _make_synthetic_v4_fixture(
       ret_hash.update(struct.pack("<7I", 0, ctx, gen32, op_seq, 0, base_pc + pc_off, word))
       uce_rows.append(
         {
+          "edge": max(1, edge - 1),
+          "owner": hex_owner(ow),
+          "lane": 0,
+          "stage": "issue",
+          "op_seq": op_seq,
+          "pc": hex(base_pc + pc_off),
+          "insn_word": hex(word),
+          "parent_tag": None,
+          "valid_ready": "11",
+        }
+      )
+      uce_rows.append(
+        {
           "edge": edge,
           "owner": hex_owner(ow),
           "lane": 0,

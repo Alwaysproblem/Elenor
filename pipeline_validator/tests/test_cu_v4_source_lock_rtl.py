@@ -785,9 +785,7 @@ def _local_a_ext_b_binding(
 @requires_v4_builds
 @pytest.mark.parametrize(("n", "slot"), [(1, "A"), (1, "B"), (4, "A"), (4, "B")])
 def test_live_v4_11_local_a_ext_b_and_ordinary_vle_bypass(tmp_path: Path, n: int, slot: str) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live" / f"loc_a_ext_b_n{n}_{slot}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"loc_a_ext_b_n{n}_{slot}"
   work.mkdir(parents=True)
   name = f"v4_11_laeb_n{n}"
   rel_dir, _cfg_path, _cfg_doc = _build_custom_v4_release(
@@ -1207,9 +1205,7 @@ def _dual_local_tail_split_binding(name: str) -> dict[str, Any]:
 
 @requires_v4_builds
 def test_live_v4_11_dual_local_strided_tail_and_split_cross_line(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/dual_local_tail_split"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "dual_local_tail_split"
   work.mkdir(parents=True)
   name = "v4_11_tail_split"
   rel_dir, _cfg_path, _cfg_doc = _build_custom_v4_release(
@@ -1296,9 +1292,7 @@ def _ex5_oracle(a_bytes: bytes, b_bytes: bytes, d_bytes: bytes, w_bytes: bytes) 
 @requires_v4_builds
 @pytest.mark.parametrize("mode", ["ctx0", "dual"])
 def test_live_v4_11_ex5_shared_local_fanout_and_dual_context(tmp_path: Path, mode: str) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live" / f"ex5_fanout_{mode}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"ex5_fanout_{mode}"
   work.mkdir(parents=True)
   binding = copy.deepcopy(_ex5_binding(stage2_preload=True))
   pol = binding["manifest_kernel"]["setup_policy"]
@@ -1733,9 +1727,7 @@ def _at05a_dyn_binding(name: str) -> dict[str, Any]:
 
 @requires_v4_builds
 def test_live_v4_11_at05a_dynamic_same_event_overlap(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/at05a_dyn"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "at05a_dyn"
   work.mkdir(parents=True)
   name = "v4_11_at05a"
   rel_dir, _cfg_path, _cfg_doc = _build_custom_v4_release(
@@ -1784,9 +1776,7 @@ def test_live_v4_11_at05a_dynamic_same_event_overlap(tmp_path: Path) -> None:
   ],
 )
 def test_v4_11_static_w5_local_provenance_refusals(tmp_path: Path, defect: str, expected_code: str) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live" / f"neg_{defect}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"neg_{defect}"
   work.mkdir(parents=True)
   name = f"v4_11_neg_{defect}"
   asm_src = _local_a_ext_b_asm(
@@ -1808,9 +1798,7 @@ def test_v4_11_static_w5_local_provenance_refusals(tmp_path: Path, defect: str, 
 
 @requires_v4_builds
 def test_live_v4_11_first_group_1_wired_and_last_use_unwired_refusal(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/neg_last_use_unwired"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg_last_use_unwired"
   work.mkdir(parents=True)
   # V4-12 wired first_group == 1: with last_use=whole_task, attach succeeds!
   binding_fg1 = copy.deepcopy(_ex5_binding(stage2_preload=True))
@@ -1951,9 +1939,7 @@ def _ext_a_local_b_binding(name: str) -> dict[str, Any]:
 
 @requires_v4_builds
 def test_live_v4_11_ext_a_local_b_n4(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/ext_a_loc_b_n4"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "ext_a_loc_b_n4"
   work.mkdir(parents=True)
   name = "v4_11_ealb_n4"
   rel_dir, _cfg_path, _cfg_doc = _build_custom_v4_release(
@@ -2407,9 +2393,7 @@ def _multiphase_n1_binding(name: str) -> dict[str, Any]:
 
 @requires_v4_builds
 def test_live_v4_11_multiphase_shared_local_and_static_ext_n1(tmp_path: Path) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-11/pytest_live/multiphase_n1"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "multiphase_n1"
   work.mkdir(parents=True)
   name = "v4_11_mp_n1"
   rel_dir, _cfg_path, _cfg_doc = _build_custom_v4_release(

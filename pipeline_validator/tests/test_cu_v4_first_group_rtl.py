@@ -21,6 +21,7 @@ import copy
 import ctypes
 import json
 import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -809,10 +810,8 @@ def _rot3_oracle(a_bytes: bytes, b_bytes: bytes) -> CuExpected:
 
 @requires_v4_builds
 @pytest.mark.parametrize("first_group", [0, 1])
-def test_live_v4_12_n1_long_k_first_group_0_and_1(first_group: int) -> None:
-  work = REPO_ROOT / "out/coral_nexus/V4-12/pytest_live" / f"n1_longk_fg{first_group}"
-  if work.exists():
-    shutil.rmtree(work)
+def test_live_v4_12_n1_long_k_first_group_0_and_1(tmp_path: Path, first_group: int) -> None:
+  work = tmp_path / f"n1_longk_fg{first_group}"
   work.mkdir(parents=True)
   name = f"v4_12_longk_fg{first_group}"
   lk_bind = _longk_n1_binding(name, first_group=first_group)
@@ -858,12 +857,10 @@ def test_live_v4_12_n1_long_k_first_group_0_and_1(first_group: int) -> None:
   ],
 )
 def test_live_v4_12_rotating_010_and_101_early_c2_preload(
-  n: int, first_groups: tuple[int, int, int]
+  tmp_path: Path, n: int, first_groups: tuple[int, int, int]
 ) -> None:
   tag = "".join(str(x) for x in first_groups)
-  work = REPO_ROOT / "out/coral_nexus/V4-12/pytest_live" / f"n{n}_rot_{tag}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n{n}_rot_{tag}"
   work.mkdir(parents=True)
   name = f"v4_12_rot_{tag}"
   binding = _rot3_binding(name, n, first_groups=first_groups)
@@ -925,13 +922,11 @@ def test_live_v4_12_rotating_010_and_101_early_c2_preload(
 
 
 @requires_v4_builds
-def test_live_v4_12_delayed_consume_backpressure_protects_live_group() -> None:
+def test_live_v4_12_delayed_consume_backpressure_protects_live_group(tmp_path: Path) -> None:
   """Delay C0's final MAC consumption via hold_consume=256 on C0's exact op_seq in 0->1->0;
   verify >=256 hold edges occur, C0's group-0 release shifts >=256 edges, early C2 strictly waits
   until after C0's delayed release (`first_c2_l_edge >= held_release_edge`), and outputs stay bit-exact."""
-  work = REPO_ROOT / "out/coral_nexus/V4-12/pytest_live/n4_rot_010_hold_consume"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n4_rot_010_hold_consume"
   work.mkdir(parents=True)
   name = "v4_12_rot_hold"
   binding = _rot3_binding(name, 4, first_groups=(0, 1, 0))
@@ -1071,11 +1066,9 @@ def test_live_v4_12_delayed_consume_backpressure_protects_live_group() -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("mode", ["ctx0", "dual"])
-def test_live_v4_12_ex5_stage2_preload_first_group_1(mode: str) -> None:
+def test_live_v4_12_ex5_stage2_preload_first_group_1(tmp_path: Path, mode: str) -> None:
   """Ex5 with stage2_preload=True (`c3.first_group == 1`, `last_use=whole_task`) on N=4."""
-  work = REPO_ROOT / "out/coral_nexus/V4-12/pytest_live" / f"n4_ex5_fg1_{mode}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n4_ex5_fg1_{mode}"
   work.mkdir(parents=True)
   binding = copy.deepcopy(_ex5_binding(stage2_preload=True))
   binding["manifest_kernel"]["setup_policy"]["last_use"] = {"mode": "whole_task"}

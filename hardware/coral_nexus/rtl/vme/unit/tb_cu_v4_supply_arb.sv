@@ -230,6 +230,82 @@ module tb_cu_v4_supply_arb;
     #1;
     ck(supply_hint_o === 2'b10, "enable_guard: re-enable resumes fresh steering");
 
+    // -------------------------------------------------------------------------
+    // T6 (R09): Accepted-opportunity bound verification across:
+    //   (a) continuous 64-beat both-ready run (inter-service gap <= 8 opportunities)
+    //   (b) intermittent accepted=0 backpressure (unaccepted cycles do not advance streak)
+    //   (c) mid-streak hint flip when behind-context swaps
+    //   (d) re-entry after cancel & phase-change
+    // -------------------------------------------------------------------------
+    reset_dut();
+    rr_q = 1'b0;
+    live_i = 2'b11; cancel_i = 2'b00; stream_i = 2'b11;
+    phase_id_i[0] = 64'd10; phase_id_i[1] = 64'd20;
+    mapping_i[0][0] = 4'b0001; mapping_i[0][1] = 4'b0010;
+    mapping_i[1][0] = 4'b0100; mapping_i[1][1] = 4'b1000;
+    inst_filled_i[0] = 8'd48; inst_filled_i[1] = 8'd48;
+    inst_filled_i[2] = 8'd0;  inst_filled_i[3] = 8'd0; // ctx1 behind
+    #1;
+    begin
+      int gap0, gap1, max_gap0, max_gap1;
+      gap0 = 0; gap1 = 0; max_gap0 = 0; max_gap1 = 0;
+      for (int k = 0; k < 64; k++) begin
+        // Inject intermittent accepted=0 backpressure every 3rd beat: must NOT change hint or streak!
+        if ((k % 3) == 1) begin
+          logic [1:0] hint_before;
+          hint_before = supply_hint_o;
+          sim_beat(1'b1, 1'b1, 1'b0, w);
+          ck(supply_hint_o === hint_before, "r09_backpressure: accepted=0 must not perturb hint/streak");
+        end
+        sim_beat(1'b1, 1'b1, 1'b1, w);
+        if (w == 1'b0) begin
+          gap0 = 0;
+          gap1++;
+        end else begin
+          gap1 = 0;
+          gap0++;
+        end
+        if (gap0 > max_gap0) max_gap0 = gap0;
+        if (gap1 > max_gap1) max_gap1 = gap1;
+      end
+      ck(max_gap0 <= 7 && max_gap1 <= 7,
+         "r09_opp_bound: consecutive peer wins must stay <= 7 (service within 8 accepted opportunities)");
+    end
+
+    // Mid-streak hint flip (after 4 wins by ctx1, swap occupancy so ctx0 is behind).
+    reset_dut();
+    rr_q = 1'b0;
+    live_i = 2'b11; cancel_i = 2'b00; stream_i = 2'b11;
+    phase_id_i[0] = 64'd11; phase_id_i[1] = 64'd21;
+    mapping_i[0][0] = 4'b0001; mapping_i[0][1] = 4'b0010;
+    mapping_i[1][0] = 4'b0100; mapping_i[1][1] = 4'b1000;
+    inst_filled_i[0] = 8'd40; inst_filled_i[1] = 8'd40;
+    inst_filled_i[2] = 8'd0;  inst_filled_i[3] = 8'd0;
+    #1;
+    for (int k = 0; k < 4; k++) begin
+      sim_beat(1'b1, 1'b1, 1'b1, w);
+      ck(w === 1'b1, "r09_flip: ctx1 wins before swap");
+    end
+    inst_filled_i[0] = 8'd4;  inst_filled_i[1] = 8'd4;
+    inst_filled_i[2] = 8'd40; inst_filled_i[3] = 8'd40;
+    #1;
+    ck(supply_hint_o === 2'b10, "r09_flip: mid-streak swap must immediately hint ctx0");
+    for (int k = 0; k < 7; k++) begin
+      sim_beat(1'b1, 1'b1, 1'b1, w);
+      ck(w === 1'b0, "r09_flip: ctx0 gets bounded 7 wins after swap");
+    end
+    ck(supply_hint_o === 2'b00, "r09_flip: ctx0 must cap at streak=7 after mid-streak swap");
+
+    // Re-entry after cancel & phase-id change resets streak cleanly.
+    cancel_i = 2'b01;
+    #1;
+    ck(supply_hint_o === 2'b00, "r09_reentry: cancel must force neutral");
+    step_clk();
+    cancel_i = 2'b00;
+    phase_id_i[0] = 64'd12;
+    #1;
+    ck(supply_hint_o === 2'b10, "r09_reentry: re-entry after cancel/phase-change resumes clean steering");
+
     $display("V4_24_PASS tb_cu_v4_supply_arb");
     $finish;
   end

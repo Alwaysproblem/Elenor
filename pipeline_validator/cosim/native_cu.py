@@ -7,6 +7,7 @@ import hashlib
 import json
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -109,7 +110,9 @@ class _Port(RtlTileBackend):
     self._b_messages: list[dict[str, Any]] = []
     self._b_last_header: dict[tuple[str, str], dict[str, Any]] = {}
     self._b_routes: list[dict[str, Any]] = []
+    self._b_route_base: int = 0
     self._b_tickets: dict[int, dict[str, Any]] = {}
+    self._b_tickets_prev: list[dict[str, Any]] = []
     self._b_reply_queue: list[dict[str, Any]] = []
     self.probe_bind_reject_edge: int | None = None
     self._port_reset_count: int = 0
@@ -196,13 +199,14 @@ class _Port(RtlTileBackend):
       self._b_error = "boundary observer detached from live Tile or Group step"
       return
     self._b_sampled = self._b_edge
-    if group._route_sequence != len(self._b_routes):
+    epoch_routes = len(self._b_routes) - self._b_route_base
+    if group._route_sequence != epoch_routes:
       for route in group._grid_routes.values():
-        if route.ready_seq < len(self._b_routes):
+        if route.ready_seq < epoch_routes:
           continue
         trace = group._role_trace[route.event_id]
         if (
-          route.ready_seq != len(self._b_routes)
+          route.ready_seq != epoch_routes
           or trace.start_cycle != cycle
           or len(self._b_routes) >= _BOUNDARY_MAX_TICKETS
           or 0 not in route.expected
@@ -218,10 +222,14 @@ class _Port(RtlTileBackend):
             "group_cycle": cycle,
           }
         )
+        epoch_routes += 1
     for ticket in group.admission.tickets.values():
       row = self._b_tickets.get(ticket.txn_id)
       if row is None:
-        if ticket.created_cycle != cycle or len(self._b_tickets) >= _BOUNDARY_MAX_TICKETS:
+        if (
+          ticket.created_cycle != cycle
+          or len(self._b_tickets_prev) + len(self._b_tickets) >= _BOUNDARY_MAX_TICKETS
+        ):
           self._b_error = "missing ticket enqueue or boundary ticket overflow"
           return
         row = {
@@ -280,6 +288,14 @@ class _Port(RtlTileBackend):
           ],
         )
 
+  def begin_next_group_epoch(self) -> None:
+    """Preserve prior-epoch boundary tickets across quiescent Group.reset() on the same DUT."""
+    if not self._record_boundary:
+      return
+    # TileGroup._route_sequence stays monotonic across Group.reset(); only tickets reset.
+    self._b_tickets_prev.extend(self._b_tickets.values())
+    self._b_tickets.clear()
+
   def save_boundary(self, dest: Path) -> None:
     if not self._record_boundary:
       return
@@ -293,7 +309,7 @@ class _Port(RtlTileBackend):
       "last_edge": self._b_sampled,
       "beat_count": self._b_beats,
       "routes": self._b_routes,
-      "tickets": list(self._b_tickets.values()),
+      "tickets": [*self._b_tickets_prev, *self._b_tickets.values()],
       "reply_queue": self._b_reply_queue,
       "messages": self._b_messages,
     }
@@ -1033,6 +1049,31 @@ _V4_CANCEL_POINTS = frozenset(
 )
 
 
+def _int0(v: Any) -> int:
+  return int(v, 0) if isinstance(v, str) else int(v)
+
+
+def _full_owner_key(owner: Any) -> tuple[int, int, int, int, int, int, int, int] | None:
+  if not isinstance(owner, dict):
+    return None
+  tk = owner.get("task_key")
+  if not isinstance(tk, dict):
+    return None
+  try:
+    return (
+      _int0(owner.get("tile_id", 0)),
+      _int0(owner["ctx_slot"]),
+      _int0(owner["ctx_generation"]),
+      _int0(tk["launch_generation"]),
+      _int0(tk["root_launch_generation"]),
+      _int0(tk["dispatch_ordinal"]),
+      _int0(tk["task_id"]),
+      _int0(tk["context_handle"]),
+    )
+  except (KeyError, TypeError, ValueError):
+    return None
+
+
 def _v4_read_w6_owner_stats(
   edges_path: Path,
   gen1_owners: list[dict[str, Any]],
@@ -1041,21 +1082,41 @@ def _v4_read_w6_owner_stats(
   *,
   drain_ack_edge: int | None = None,
   cancel_wire_by_owner: dict[tuple[int, int], int] | None = None,
+  manifest_path: Path | None = None,
+  mfe_w6_path: Path | None = None,
+  require_trailer: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int | None], int]:
-  """Parse real passive/edges.jsonl W6 receipts into per-owner action/terminal accounting."""
+  """Parse real passive/edges.jsonl W6 receipts into per-transaction, per-owner accounting (R02)."""
   g1_by_key = {(int(o["ctx_slot"]), int(o["ctx_generation"])): dict(o) for o in gen1_owners}
   g2_by_key = {(int(o["ctx_slot"]), int(o["ctx_generation"])): dict(o) for o in gen2_owners}
   all_owners = {**g1_by_key, **g2_by_key}
   for ow in all_owners.values():
-    ow.setdefault("accepted", 0)
-    ow.setdefault("completed", 0)
-    ow.setdefault("confirmed_cancelled", 0)
-    ow.setdefault("outstanding", 0)
-    ow.setdefault("accept_after_freeze", False)
-    ow.setdefault("false_wake_count", 0)
-    ow.setdefault("cross_owner_or_gen_obligation", False)
+    ow["accepted"] = 0
+    ow["completed"] = 0
+    ow["confirmed_cancelled"] = 0
+    ow["outstanding"] = 0
+    ow["accept_after_freeze"] = False
+    ow["false_wake_count"] = 0
+    ow["cross_owner_or_gen_obligation"] = False
+
+  # Resolve full TaskKey and admitted frame_generation per (ctx_slot, ctx_generation) from manifest.json.
+  man_p = manifest_path if manifest_path is not None else edges_path.parent / "manifest.json"
+  admitted_full_owner: dict[tuple[int, int], tuple[int, int, int, int, int, int, int, int]] = {}
+  admitted_fgen: dict[tuple[int, int], int] = {}
+  if man_p.is_file():
+    man_obj = json.loads(man_p.read_text(encoding="utf-8"))
+    for adm in man_obj.get("admissions") or ():
+      if not isinstance(adm, dict):
+        continue
+      fk = _full_owner_key(adm.get("owner"))
+      if fk is not None:
+        ok = (fk[1], fk[2])
+        admitted_full_owner[ok] = fk
+        if "frame_generation" in adm:
+          admitted_fgen[ok] = int(adm["frame_generation"])
 
   freeze_by_owner: dict[tuple[int, int], int] = {}
+  open_txns: dict[tuple[int, int, int, int, int], int] = {}
   ev_status: dict[tuple[int, int, int, int, int], int] = {}
   ev_done_overwritten = 0
   g1_moves: list[int] = []
@@ -1063,6 +1124,15 @@ def _v4_read_w6_owner_stats(
   g1_lo = window_edges["gen1_start"]
   g1_hi = drain_ack_edge if drain_ack_edge is not None else window_edges["reset_start"]
   g2_lo, g2_hi = window_edges["gen2_start"], window_edges["gen2_end"]
+  saw_trailer = False
+
+  def _check_full_owner(ok: tuple[int, int], owner_obj: Any, ow: dict[str, Any]) -> None:
+    if not isinstance(owner_obj, dict) or "task_key" not in owner_obj:
+      return
+    exp_fk = admitted_full_owner.get(ok)
+    got_fk = _full_owner_key(owner_obj)
+    if exp_fk is not None and got_fk != exp_fk:
+      ow["cross_owner_or_gen_obligation"] = True
 
   with edges_path.open("r", encoding="utf-8") as fh:
     for line in fh:
@@ -1070,18 +1140,26 @@ def _v4_read_w6_owner_stats(
       if not line:
         continue
       row = json.loads(line)
+      if row.get("event") == "end" or row.get("complete") is True:
+        if row.get("complete") is True and row.get("overflow") is True:
+          raise CaptureError("INCOMPLETE", f"edges.jsonl overflowed: {edges_path.name}")
+        saw_trailer = True
+        continue
       if "edge" not in row or int(row.get("instance", 0)) != 0:
         continue
       edge = int(row["edge"])
       closure_list = row.get("closure")
       if isinstance(closure_list, list):
-        for ev in closure_list:
+        _stage_ord = {"task_abort": 0, "alloc": 1, "w6": 2, "wait_release": 3}
+        for ev in sorted(closure_list, key=lambda item: _stage_ord.get(str(item.get("stage")), 4)):
           stage = ev.get("stage")
           if stage == "task_abort":
             owner = ev.get("owner") or {}
             ok = (int(owner.get("ctx_slot", -1)), int(owner.get("ctx_generation", -1)))
-            if ok in all_owners and ok not in freeze_by_owner:
-              freeze_by_owner[ok] = edge
+            if ok in all_owners:
+              _check_full_owner(ok, owner, all_owners[ok])
+              if ok not in freeze_by_owner:
+                freeze_by_owner[ok] = edge
           elif stage == "alloc":
             ok = (int(ev["ctx_slot"]), int(ev["ctx_generation"]))
             ow_opt = all_owners.get(ok)
@@ -1090,6 +1168,14 @@ def _v4_read_w6_owner_stats(
                 item["cross_owner_or_gen_obligation"] = True
               continue
             ow = ow_opt
+            fgen = int(ev["frame_generation"])
+            if ok in admitted_fgen and fgen != admitted_fgen[ok]:
+              ow["cross_owner_or_gen_obligation"] = True
+            ekey = (ok[0], ok[1], int(ev["logical_slot"]), fgen, int(ev["incarnation"]))
+            if ekey in open_txns or ekey in ev_status:
+              ow["cross_owner_or_gen_obligation"] = True
+            else:
+              open_txns[ekey] = edge
             ow["accepted"] += 1
             ow["outstanding"] += 1
             ow["first_edge"] = min(int(ow["first_edge"]), edge)
@@ -1117,17 +1203,19 @@ def _v4_read_w6_owner_stats(
                 item["cross_owner_or_gen_obligation"] = True
               continue
             ow = ow_opt
-            ekey = (
-              int(ev["ctx_slot"]),
-              int(ev["ctx_generation"]),
-              int(ev["logical_slot"]),
-              int(ev["frame_generation"]),
-              int(ev["incarnation"]),
-            )
+            fgen = int(ev["frame_generation"])
+            if ok in admitted_fgen and fgen != admitted_fgen[ok]:
+              ow["cross_owner_or_gen_obligation"] = True
+            ekey = (ok[0], ok[1], int(ev["logical_slot"]), fgen, int(ev["incarnation"]))
             st = int(ev.get("status", 0))
             prev_st = ev_status.get(ekey)
             if prev_st == 1:
               ev_done_overwritten += 1
+            if ekey not in open_txns:
+              # Duplicate terminal, unknown incarnation/slot/frame_gen, or unaccepted obligation.
+              ow["cross_owner_or_gen_obligation"] = True
+            else:
+              open_txns.pop(ekey)
             ev_status[ekey] = st
             if st == 1:
               ow["completed"] += 1
@@ -1145,13 +1233,13 @@ def _v4_read_w6_owner_stats(
               continue
             ow = ow_opt
             ekey = (
-              int(ev["ctx_slot"]),
-              int(ev["ctx_generation"]),
+              ok[0],
+              ok[1],
               int(ev["logical_slot"]),
               int(ev["frame_generation"]),
               int(ev["incarnation"]),
             )
-            if int(ev.get("ok", 0)) == 1 and ev_status.get(ekey, 1) != 1:
+            if int(ev.get("ok", 0)) == 1 and ev_status.get(ekey) != 1:
               ow["false_wake_count"] += 1
       else:
         for ev in row.get("transport") or ():
@@ -1166,6 +1254,15 @@ def _v4_read_w6_owner_stats(
               item["cross_owner_or_gen_obligation"] = True
             continue
           ow = ow_opt
+          _check_full_owner(ok, owner, ow)
+          fgen = int(ev.get("frame_generation", admitted_fgen.get(ok, 0)))
+          if ok in admitted_fgen and fgen != admitted_fgen[ok]:
+            ow["cross_owner_or_gen_obligation"] = True
+          ekey = (ok[0], ok[1], int(ev["logical_slot"]), fgen, int(ev["incarnation"]))
+          if ekey in open_txns or ekey in ev_status:
+            ow["cross_owner_or_gen_obligation"] = True
+          else:
+            open_txns[ekey] = edge
           ow["accepted"] += 1
           ow["outstanding"] += 1
           ow["first_edge"] = min(int(ow["first_edge"]), edge)
@@ -1194,11 +1291,18 @@ def _v4_read_w6_owner_stats(
               item["cross_owner_or_gen_obligation"] = True
             continue
           ow = ow_opt
-          ekey = (ok[0], ok[1], int(ev["logical_slot"]), 0, int(ev["incarnation"]))
+          _check_full_owner(ok, owner, ow)
+          fgen = int(ev.get("frame_generation", admitted_fgen.get(ok, 0)))
+          ekey = (ok[0], ok[1], int(ev["logical_slot"]), fgen, int(ev["incarnation"]))
           st = 1 if ev.get("terminal_state") == "done" else 2
           prev_st = ev_status.get(ekey)
           if prev_st == 1:
             ev_done_overwritten += 1
+          if ekey not in open_txns:
+            # Per-transaction closure failure: wrong incarnation/slot/frame_gen or duplicate terminal.
+            ow["cross_owner_or_gen_obligation"] = True
+          else:
+            open_txns.pop(ekey)
           ev_status[ekey] = st
           if st == 1:
             ow["completed"] += 1
@@ -1209,6 +1313,50 @@ def _v4_read_w6_owner_stats(
           else:
             ow["outstanding"] = int(ow["outstanding"]) - 1
           ow["last_edge"] = max(int(ow["last_edge"]), edge)
+
+  if require_trailer and not saw_trailer:
+    raise CaptureError("INCOMPLETE", f"edges.jsonl missing end trailer: {edges_path.name}")
+
+  # Any accepted transaction still unclosed at EOF fails closure for its owner.
+  for ekey in open_txns:
+    ow_opt = all_owners.get((ekey[0], ekey[1]))
+    if ow_opt is not None:
+      ow_opt["cross_owner_or_gen_obligation"] = True
+
+  # Cross-check mfe_w6.jsonl WAIT release / park records when available (covers N=1 WAIT closure too).
+  w6_p = mfe_w6_path if mfe_w6_path is not None else edges_path.parent / "probe/mfe_w6.jsonl"
+  if w6_p.is_file():
+    w6_trailer = False
+    ev_by_slot_inc = {(k[0], k[1], k[2], k[4]): st for k, st in ev_status.items()}
+    with w6_p.open("r", encoding="utf-8") as wfh:
+      for wline in wfh:
+        wline = wline.strip()
+        if not wline:
+          continue
+        wrow = json.loads(wline)
+        if wrow.get("event") == "end" or wrow.get("complete") is True:
+          if wrow.get("complete") is True and wrow.get("overflow") is True:
+            raise CaptureError("INCOMPLETE", f"mfe_w6.jsonl overflowed: {w6_p.name}")
+          w6_trailer = True
+          continue
+        if wrow.get("event_kind") != "wait_release":
+          continue
+        wowner = wrow.get("owner") or {}
+        ok = (_int0(wowner.get("ctx_slot", -1)), _int0(wowner.get("ctx_generation", -1)))
+        ow_opt = all_owners.get(ok)
+        if ow_opt is None:
+          continue
+        _check_full_owner(ok, wowner, ow_opt)
+        tid = wrow.get("terminal_id")
+        if tid is not None:
+          tid_i = _int0(tid)
+          lslot = (tid_i >> 32) & 0xFFFFFFFF
+          inc = tid_i & 0xFFFFFFFF
+          ev_st = ev_by_slot_inc.get((ok[0], ok[1], lslot, inc))
+          if int(wrow.get("wait_ok", 1)) == 1 and ev_st is not None and ev_st != 1:
+            ow_opt["false_wake_count"] += 1
+    if require_trailer and not w6_trailer:
+      raise CaptureError("INCOMPLETE", f"mfe_w6.jsonl missing end trailer: {w6_p.name}")
 
   move_keys: dict[str, int | None] = {
     "gen1_max": max(g1_moves) if g1_moves else None,
@@ -1261,7 +1409,7 @@ def _run_v4_cancel_reset_reuse_once(
 
   with probe_env_cm:
     port = _Port(
-      gen1_program, library, directory, inject, receipt_sha256=receipt_sha256, record_boundary=False
+      gen1_program, library, directory, inject, receipt_sha256=receipt_sha256, record_boundary=True
     )
     store = ByteStore()
     try:
@@ -1285,6 +1433,7 @@ def _run_v4_cancel_reset_reuse_once(
       cancel_wire_edges: list[int] = []
       cancel_wire_by_owner: dict[tuple[int, int], int] = {}
       prog_ready_edges: list[tuple[int, int, int, int]] = []  # (edge, pid, epoch, seq)
+      g1_mem_rsp_headers: list[dict[str, int]] = []
       w6_bp_release_edge: int | None = None
       w6_bp_t2g_after_release = 0
 
@@ -1295,7 +1444,19 @@ def _run_v4_cancel_reset_reuse_once(
         for beat in tick.g2t_accepted:
           if beat.beat_index != 0:
             continue
-          if beat.channel == "CTRL":
+          if beat.channel == "MEMORY" and beat.message_type == "MEM_RSP" and reset_req_first_edge is None:
+            mhdr = wire.unpack(beat.beat, (wire.CHANNELS.index("MEMORY"), wire.DIRS.index("G2T")))
+            g1_mem_rsp_headers.append(
+              {
+                "edge": edge,
+                "txn_id": int(mhdr.values["txn_id"]),
+                "slice_id": int(mhdr.values["slice_id"]),
+                "binding_generation": int(mhdr.values["binding_generation"]),
+                "visibility": int(mhdr.values["visibility"]),
+                "status": int(mhdr.values["status"]),
+              }
+            )
+          elif beat.channel == "CTRL":
             ctrl_g2t_seqs.append((edge, beat.message_type, int(beat.message_seq)))
             if beat.message_type == "CANCEL_TASK":
               cancel_wire_edges.append(edge)
@@ -1409,6 +1570,7 @@ def _run_v4_cancel_reset_reuse_once(
         nonlocal g1_dual_second_cancel_cycle, g1_second_cancel_ctx
         nonlocal w6_bp_active, w6_bp_start_cyc, w6_bp_start_edge, w6_bp_cancel_cyc
         nonlocal w6_bp_release_edge, w6_bp_cycles
+        port.after_step_boundary(_cyc, machine)
         _record_peak(machine)
         cur_edge = int(port.abi.status().posedge_count)
 
@@ -1646,6 +1808,7 @@ def _run_v4_cancel_reset_reuse_once(
 
       # ---- QUIESCENT GROUP RECOVERY (NEVER port.reset()!) -> GEN 2 ON SAME DUT ----
       group.reset()
+      port.begin_next_group_epoch()
       group.begin_launch(gen2_program.program, gen2_program.bindings)
       # If Gen 2 uses an expanded bindings set (e.g. partial-slot Slot A -> Slot A+B), begin_launch
       # reset group.hbm; re-bind the immutable program text source ranges into group.hbm so the
@@ -1697,6 +1860,7 @@ def _run_v4_cancel_reset_reuse_once(
       echo_injected = False
       echo_inject_edge: int | None = None
       echo_before: dict[str, int] | None = None
+      replayed_mem_rsp: dict[str, int] | None = None
       group_lu_stale_before = 0
       group_lu_stale_after = 0
       group_lu_gen_rej_before = 0
@@ -1717,9 +1881,10 @@ def _run_v4_cancel_reset_reuse_once(
       port.pop_retirement = _hooked_pop_ret_g2  # type: ignore[method-assign]
 
       def _observe_g2(_cyc: int, machine: Any) -> None:
-        nonlocal g2_admitted_cycle, echo_injected, echo_inject_edge, echo_before
+        nonlocal g2_admitted_cycle, echo_injected, echo_inject_edge, echo_before, replayed_mem_rsp
         nonlocal group_lu_stale_before, group_lu_stale_after
         nonlocal group_lu_gen_rej_before, group_lu_gen_rej_after, group_rst_ack_rej
+        port.after_step_boundary(_cyc, machine)
         _record_peak(machine)
         cur_edge = int(port.abi.status().posedge_count)
 
@@ -1815,13 +1980,22 @@ def _run_v4_cancel_reset_reuse_once(
               },
             )
           )
-          # 5. Stale unknown-txn MEM_RSP on MEMORY
+          # 5. Replay a real settled Gen-1 MEM_RSP header (header-only, NO body beat per mem_bridge.sv:477)
+          if not g1_mem_rsp_headers:
+            fail("forged_old_echo_accepted: no settled Gen-1 MEM_RSP header captured for replay")
+          replayed_mem_rsp = dict(g1_mem_rsp_headers[0])
           port.send(
             BoundaryMessage(
               "MEM_RSP",
               "MEMORY",
               "G2T",
-              {"txn_id": 0x7FFFEE01, "slice_id": 0, "binding_generation": 0, "visibility": 0, "status": 0},
+              {
+                "txn_id": replayed_mem_rsp["txn_id"],
+                "slice_id": replayed_mem_rsp["slice_id"],
+                "binding_generation": replayed_mem_rsp["binding_generation"],
+                "visibility": replayed_mem_rsp["visibility"],
+                "status": replayed_mem_rsp["status"],
+              },
             )
           )
           # 6. Stale epoch-E TASK_BIND pre-scan on live Gen-2 CnSim* (zero-side-effect refusal)
@@ -2065,6 +2239,23 @@ def _run_v4_cancel_reset_reuse_once(
         for ctx in sorted(g2_admissions)
       ]
 
+      g2_results = []
+      while (vme_res := port.read_vme_result()) is not None:
+        g2_results.append(vme_res)
+      g2_adm_by_ow = {
+        (int(g2_place[ctx]["ctx_slot"]), int(g2_place[ctx]["ctx_gen"])): {
+          k: v for k, v in rec.items() if k != "accept_edge"
+        }
+        for ctx, rec in g2_admissions.items()
+      }
+      g2_setups_by_ow = {
+        (int(g2_place[ctx]["ctx_slot"]), int(g2_place[ctx]["ctx_gen"])): replace(
+          g2_selected[ctx].setup, program_epoch=int(g2_place[ctx]["program_epoch"])
+        )
+        for ctx in g2_admissions
+      }
+      g2_flags = task_flags(g2_results, g2_adm_by_ow, g2_setups_by_ow)
+
       combined_window_admissions = [
         {k: v for k, v in rec.items() if k != "accept_edge"} for rec in g1_admissions.values()
       ] + [{k: v for k, v in rec.items() if k != "accept_edge"} for rec in g2_admissions.values()]
@@ -2075,10 +2266,11 @@ def _run_v4_cancel_reset_reuse_once(
         admissions=combined_window_admissions,
         first_edge=first_edge,
         window=w2,
-        flags=[],
+        flags=g2_flags,
         outputs=g2_outputs,
         nonce=passive_nonce,
       )
+      port.save_boundary(directory)
 
       report: dict[str, Any] = {
         "verdict": "PASS",
@@ -2145,12 +2337,31 @@ def _run_v4_cancel_reset_reuse_once(
             + (group_lu_gen_rej_after - group_lu_gen_rej_before)
           ),
           "group_reset_ack_rejected_delta": group_rst_ack_rej,
+          "gen1_settled_mem_rsp_count": len(g1_mem_rsp_headers),
+          "replayed_mem_rsp_header": replayed_mem_rsp,
+          "hardware_rejections": {
+            "stale_cancels_delta": int(echo_after["stale_cancels"]) - int(echo_before["stale_cancels"]),
+            "stale_retires_delta": int(echo_after["stale_retires"]) - int(echo_before["stale_retires"]),
+            "reset_req_rejects_delta": (
+              int(echo_after["reset_req_rejects"]) - int(echo_before["reset_req_rejects"])
+            ),
+            "wire_ev_refused_delta": int(echo_after["wire_ev_refused"])
+            - int(echo_before["wire_ev_refused"]),
+            "stale_mem_rsps_delta": int(echo_after["stale_mem_rsps"]) - int(echo_before["stale_mem_rsps"]),
+            "stale_bind_rejected": port.probe_bind_reject_edge is not None,
+          },
+          "python_group_rejections": {
+            "group_last_use_stale_delta": group_lu_stale_after - group_lu_stale_before,
+            "group_last_use_gen_mismatch_rejected_delta": group_lu_gen_rej_after - group_lu_gen_rej_before,
+            "group_reset_ack_rejected_delta": group_rst_ack_rej,
+          },
         },
         "gen2_result": {
           "bitwise_exact": bitwise_exact,
           "faults": faults_g2,
           "proto_err": int(st_final.proto_err),
           "fatal_code": int(st_final.fatal_code),
+          "flags": g2_flags,
           "output_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(g2_outputs.items())},
         },
         "cancel_reuse_anchors": {
@@ -2230,6 +2441,8 @@ def run_v4_cancel_reset_reuse(
     passive_full["window_edges"],
     drain_ack_edge=drain_ack_edge,
     cancel_wire_by_owner=cancel_by_owner,
+    manifest_path=out / "passive/manifest.json",
+    mfe_w6_path=out / "passive/probe/mfe_w6.jsonl",
   )
   report = {k: v for k, v in passive_full.items() if k != "cancel_wire_by_owner"}
   report["gen1_owners"] = g1_owners

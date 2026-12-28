@@ -172,6 +172,25 @@ struct CuV4ProbeState {
     uint32_t move_txn = 0u;
   };
   V4StagedPreload staged_preload[4];
+  struct V4PopMeta {
+    bool valid = false;
+    bool has_txn = false;
+    uint64_t tag = 0u;
+    int chain = -1;
+    int bank = -1;
+    uint32_t txn = 0u;
+  };
+  V4PopMeta pop_meta[4][256];
+  uint32_t pop_meta_next[4] = {};
+  struct V4TxnChain {
+    bool valid = false;
+    uint32_t txn = 0u;
+    int chain = -1;
+    int bank = -1;
+    int ctx = -1;
+  };
+  V4TxnChain txn_chain[256];
+  uint32_t txn_chain_next = 0u;
 };
 
 namespace {
@@ -706,11 +725,158 @@ void v4_tick_w1_budget(CuV4ProbeState& st, Root* root, uint64_t edge) {
   }
 }
 
+#ifdef CN_CU_MULTI
+void v4_record_txn_chain(CuV4ProbeState& st, uint32_t txn, int chain, int bank, int ctx) {
+  for (size_t i = 0; i < 256u; ++i) {
+    if (st.txn_chain[i].valid && st.txn_chain[i].txn == txn) {
+      st.txn_chain[i].chain = chain;
+      st.txn_chain[i].bank = bank;
+      st.txn_chain[i].ctx = ctx;
+      return;
+    }
+  }
+  auto& ent = st.txn_chain[st.txn_chain_next & 255u];
+  st.txn_chain_next += 1u;
+  ent.valid = true;
+  ent.txn = txn;
+  ent.chain = chain;
+  ent.bank = bank;
+  ent.ctx = ctx;
+}
+
+template <typename Root>
+void v4_refresh_chain_table(CuV4ProbeState& st, Root* root) {
+  for (uint32_t c = 0; c < 2u; ++c) {
+    for (uint32_t s = 0; s < 4u; ++s) {
+      if (V4_TAP(chain_started)[c][s]) {
+        v4_record_txn_chain(st, static_cast<uint32_t>(V4_TAP(chain_tag)[c][s]),
+                            static_cast<int>(V4_TAP(chain_num)[c][s]),
+                            static_cast<int>(V4_TAP(chain_bank)[c][s]),
+                            static_cast<int>(c));
+      }
+    }
+  }
+}
+
+template <typename Root>
+bool v4_lookup_chain_by_txn(const CuV4ProbeState& st, Root* root, uint32_t txn,
+                            int& out_chain, int& out_bank, int& out_ctx) {
+  for (uint32_t c = 0; c < 2u; ++c) {
+    for (uint32_t s = 0; s < 4u; ++s) {
+      if (V4_TAP(chain_started)[c][s] &&
+          static_cast<uint32_t>(V4_TAP(chain_tag)[c][s]) == txn) {
+        out_chain = static_cast<int>(V4_TAP(chain_num)[c][s]);
+        out_bank = static_cast<int>(V4_TAP(chain_bank)[c][s]);
+        out_ctx = static_cast<int>(c);
+        return true;
+      }
+    }
+  }
+  for (size_t i = 0; i < 256u; ++i) {
+    if (st.txn_chain[i].valid && st.txn_chain[i].txn == txn) {
+      out_chain = st.txn_chain[i].chain;
+      out_bank = st.txn_chain[i].bank;
+      out_ctx = st.txn_chain[i].ctx;
+      return true;
+    }
+  }
+  return false;
+}
+
+void v4_record_pop_meta(CuV4ProbeState& st, uint32_t p, uint64_t tag,
+                        int chain, int bank, uint32_t txn) {
+  if (p >= 4u) return;
+  for (size_t i = 0; i < 256u; ++i) {
+    if (st.pop_meta[p][i].valid && st.pop_meta[p][i].tag == tag) {
+      if (chain >= 0 || st.pop_meta[p][i].chain < 0) st.pop_meta[p][i].chain = chain;
+      if (bank >= 0) st.pop_meta[p][i].bank = bank;
+      st.pop_meta[p][i].txn = txn;
+      st.pop_meta[p][i].has_txn = true;
+      return;
+    }
+  }
+  auto& ent = st.pop_meta[p][st.pop_meta_next[p] & 255u];
+  st.pop_meta_next[p] += 1u;
+  ent.valid = true;
+  ent.has_txn = true;
+  ent.tag = tag;
+  ent.chain = chain;
+  ent.bank = bank;
+  ent.txn = txn;
+}
+
+const CuV4ProbeState::V4PopMeta* v4_find_pop_meta(const CuV4ProbeState& st,
+                                                  uint32_t p, uint64_t tag) {
+  if (p >= 4u) return nullptr;
+  for (size_t i = 0; i < 256u; ++i) {
+    if (st.pop_meta[p][i].valid && st.pop_meta[p][i].tag == tag) {
+      return &st.pop_meta[p][i];
+    }
+  }
+  return nullptr;
+}
+#endif
+
+template <typename ArrA, typename ArrB>
+std::string v4_pe_extra_json(uint64_t pe_tag, uint32_t pe_strip,
+                             const ArrA& pe_a, const ArrB& pe_b) {
+  std::ostringstream ex;
+  ex << ",\"parent_tag\":\"" << v4_hex_u64(pe_tag)
+     << "\",\"pe_strip\":" << pe_strip << ",\"pe_a\":[";
+  for (size_t i = 0; i < pe_a.size(); ++i) {
+    if (i > 0u) ex << ',';
+    ex << static_cast<uint32_t>(pe_a[i]);
+  }
+  ex << "],\"pe_b\":[";
+  for (size_t j = 0; j < pe_b.size(); ++j) {
+    if (j > 0u) ex << ',';
+    ex << static_cast<uint32_t>(pe_b[j]);
+  }
+  ex << ']';
+  return ex.str();
+}
+
 // ---- Stream 2: probe/stall_and_am.jsonl (cn_cu_v4_stall_and_am/v1) ----
 template <typename Root>
 void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
   auto& s = st.streams[2];
   if (s.io_error || s.overflow) return;
+
+#ifdef CN_CU_MULTI
+  v4_refresh_chain_table(st, root);
+  for (size_t l = 0; l < CU_TAP(e2_tag).size(); ++l) {
+    if (!((CU_TAP(e2) >> l) & 1U)) continue;
+    const uint64_t e2_tag = CU_TAP(e2_tag)[l];
+    const uint32_t e2_route = static_cast<uint32_t>(CU_TAP(e2_route)[l]);
+    const int e2_bk = static_cast<int>(CU_TAP(e2_bank)[l]);
+    const uint32_t e2_txn = static_cast<uint32_t>(CU_TAP(e2_txn)[l]);
+    int e2_ch = -1;
+    int lu_bk = -1;
+    int lu_ctx = -1;
+    v4_lookup_chain_by_txn(st, root, e2_txn, e2_ch, lu_bk, lu_ctx);
+    for (uint32_t p = 0; p < st.instances && p < 4u; ++p) {
+      if ((e2_route >> p) & 1u) {
+        v4_record_pop_meta(st, p, e2_tag, e2_ch, e2_bk, e2_txn);
+      }
+    }
+  }
+  for (uint32_t p = 0; p < st.instances && p < 4u; ++p) {
+    const uint32_t pop_mask = static_cast<uint32_t>(CU_TAP(pop)[p]);
+    if (pop_mask == 0u) continue;
+    const int pop_bk = static_cast<int>(CU_TAP(pop_bank)[p]);
+    const uint32_t pop_txn = static_cast<uint32_t>(CU_TAP(pop_txn)[p]);
+    int pop_ch = -1;
+    int lu_bk = -1;
+    int lu_ctx = -1;
+    v4_lookup_chain_by_txn(st, root, pop_txn, pop_ch, lu_bk, lu_ctx);
+    const size_t nch = CU_TAP(pop_tag)[p].size();
+    for (size_t k = 0; k < nch; ++k) {
+      if ((pop_mask >> k) & 1u) {
+        v4_record_pop_meta(st, p, CU_TAP(pop_tag)[p][k], pop_ch, pop_bk, pop_txn);
+      }
+    }
+  }
+#endif
 
   auto write_stall_array = [](std::ostream& out, uint32_t mask10) {
     out << '[';
@@ -737,7 +903,8 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
                        int pe_blk, unsigned diag_zc, uint32_t smask,
                        const char* prod_kind = nullptr, int src_lock = -1,
                        bool has_mtxn = false, uint32_t mtxn = 0u,
-                       const char* pside = nullptr) {
+                       const char* pside = nullptr,
+                       const std::string& extra_json = "") {
       if (!v4_stream_edge_open(s, edge, 1u)) {
         s.overflow = true;
         return;
@@ -771,6 +938,9 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
         if (!has_mtxn) out << "null"; else out << '"' << v4_hex_u32(mtxn) << '"';
         out << ",\"preload_side\":";
         if (pside == nullptr) out << "null"; else out << '"' << pside << '"';
+      }
+      if (!extra_json.empty()) {
+        out << extra_json;
       }
       out << '}';
       v4_stream_write_row(s, out.str());
@@ -833,11 +1003,16 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const int slock = has_st ? static_cast<int>(st.staged_preload[0].lock_id) : -1;
       const uint32_t mtxn = loc ? 0u : static_cast<uint32_t>(V4_TAP(n1_l_txn));
       const uint32_t lside = V4_TAP(n1_l_side) ? 1u : 0u;
+      std::ostringstream lex;
+      lex << ",\"l_word\":" << static_cast<uint32_t>(V4_TAP(n1_l_word))
+          << ",\"l_slice\":" << static_cast<uint32_t>(V4_TAP(n1_l_slice))
+          << ",\"l_incarnation\":\"" << v4_hex_u64(V4_TAP(n1_l_incarnation)) << '"';
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, lc, V4_TAP(n1_l_gen), true); },
               static_cast<int>(V4_TAP(n1_l_block)), -1, static_cast<int>(lg),
               V4_TAP(inst_ggen)[0][lg], static_cast<int>(V4_TAP(n1_l_row)),
               0ull, 0u, "preload_l_write", -1, V4_TAP(n1_l_data), -1, 0u, stall_mask,
-              loc ? "local_frame" : "external_move", slock, true, mtxn, lside ? "B" : "A");
+              loc ? "local_frame" : "external_move", slock, true, mtxn, lside ? "B" : "A",
+              lex.str());
     }
 #endif
 
@@ -857,19 +1032,34 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
                                   : (CU_TAP(mac_group)[p] ? 1u : 0u);
       const uint64_t ggen = is_pre ? static_cast<uint64_t>(V4_TAP(pe_ggen)[p][b])
                                    : V4_TAP(inst_ggen)[p][grp];
-      const int ch = is_pre ? static_cast<int>(V4_TAP(pe_block)[p][b])
-                            : static_cast<int>(CU_TAP(mac_block)[p]);
-      const int bk = static_cast<int>(CU_TAP(pop_bank)[p]);
-      const uint32_t oc = CU_TAP(mac_ctx)[p];
-      const uint64_t og = CU_TAP(mac_gen)[p];
       const uint64_t pe_tag = CU_TAP(pe_tag)[p][b];
+      const auto* pm = v4_find_pop_meta(st, p, pe_tag);
+      int ch = static_cast<int>(CU_TAP(mac_block)[p]);
+      if (is_pre) {
+        ch = static_cast<int>(V4_TAP(pe_block)[p][b]);
+      } else if (pm != nullptr && pm->chain >= 0) {
+        ch = pm->chain;
+      } else if (pm != nullptr && pm->has_txn) {
+        int lu_ch = -1;
+        int lu_bk = -1;
+        int lu_ctx = -1;
+        if (v4_lookup_chain_by_txn(st, root, pm->txn, lu_ch, lu_bk, lu_ctx) && lu_ch >= 0) {
+          ch = lu_ch;
+        }
+      }
+      const int bk = (pm != nullptr && pm->bank >= 0)
+                         ? pm->bank
+                         : static_cast<int>(CU_TAP(pop_bank)[p]);
       const uint32_t tag_ctx = static_cast<uint32_t>(pe_tag & 1ull);
       const uint64_t tag_gen = (pe_tag >> V4_TAP(tag_gen_lsb)) & 0xffffull;
-      (void)oc; (void)og;
+      const std::string pex = v4_pe_extra_json(
+          pe_tag, static_cast<uint32_t>(CU_TAP(pe_strip)[p][b]),
+          CU_TAP(pe_a)[p][b], CU_TAP(pe_b)[p][b]);
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, tag_ctx, tag_gen, true); },
               ch, bk, static_cast<int>(grp), ggen,
               static_cast<int>(V4_TAP(inst_cursor)[p][grp]), rmask, lanes,
-              kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask);
+              kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask,
+              nullptr, -1, false, 0u, nullptr, pex);
 #else
       const uint32_t grp = is_pre ? (V4_TAP(pe_group)[0][b] ? 1u : 0u)
                                   : (V4_TAP(n1_mac_group) ? 1u : 0u);
@@ -880,30 +1070,42 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
       const uint64_t pe_tag = CU_TAP(pe_tag)[b];
       const uint32_t tag_ctx = static_cast<uint32_t>(pe_tag & 1ull);
       const uint64_t tag_gen = (pe_tag >> V4_TAP(tag_gen_lsb)) & 0xffffull;
+      const std::string pex = v4_pe_extra_json(
+          pe_tag, static_cast<uint32_t>(CU_TAP(pe_strip)[b]),
+          V4_TAP(n1_pe_a)[b], V4_TAP(n1_pe_b)[b]);
       emit_st([&](std::ostream& o) { v4_owner_for_ctx(o, root, tag_ctx, tag_gen, true); },
               ch, static_cast<int>(V4_TAP(n1_pe_bank)[b]),
               static_cast<int>(grp), ggen,
               static_cast<int>(V4_TAP(inst_cursor)[0][grp]), rmask, lanes,
-              kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask);
+              kind, -1, 0u, static_cast<int>(b), diag ? 1u : 0u, bsmask,
+              nullptr, -1, false, 0u, nullptr, pex);
 #endif
     }
 
     // AM drain beat (32-bit cu_am_readout beat on BOTH MULTI and V4 N=1 dual-AM).
 #ifdef CN_CU_MULTI
     if (CU_TAP(d_fire) & bit) {
+      const uint32_t dtxn = static_cast<uint32_t>(CU_TAP(d_txn)[p]);
+      int d_ch = -1;
+      int d_bk_lu = -1;
+      int d_ctx_lu = -1;
+      v4_lookup_chain_by_txn(st, root, dtxn, d_ch, d_bk_lu, d_ctx_lu);
+      const std::string dex = ",\"drain_txn\":\"" + v4_hex_u32(dtxn) + "\"";
       emit_st([&](std::ostream& o) {
                 if (mapped) v4_owner_for_ctx(o, root, owner_c, 0u, false);
                 else o << "null";
               },
-              -1, static_cast<int>(CU_TAP(d_bank)[p]), -1, 0ull, -1, 0ull, 0u,
+              d_ch, static_cast<int>(CU_TAP(d_bank)[p]), -1, 0ull, -1, 0ull, 0u,
               "am_drain", static_cast<int>(CU_TAP(d_row)[p]), CU_TAP(d_data)[p],
-              -1, 0u, stall_mask);
+              -1, 0u, stall_mask, nullptr, -1, false, 0u, nullptr, dex);
     }
 #else
     if (V4_TAP(n1_d_fire)) {
       const bool dhit = V4_TAP(n1_d_hit) != 0;
       const uint32_t dctx = dhit ? (V4_TAP(n1_d_ctx) ? 1u : 0u) : owner_c;
       const uint64_t dgen = V4_TAP(n1_d_gen);
+      const std::string dex =
+          ",\"drain_txn\":\"" + v4_hex_u32(static_cast<uint32_t>(V4_TAP(n1_d_txn))) + "\"";
       emit_st([&](std::ostream& o) {
                 if (dhit) v4_owner_for_ctx(o, root, dctx, dgen, true);
                 else if (mapped) v4_owner_for_ctx(o, root, owner_c, 0u, false);
@@ -913,7 +1115,7 @@ void v4_tick_stall_and_am(CuV4ProbeState& st, Root* root, uint64_t edge) {
               static_cast<int>(V4_TAP(n1_d_bank)),
               -1, 0ull, -1, 0ull, 0u, "am_drain",
               static_cast<int>(V4_TAP(n1_d_row)), V4_TAP(n1_d_data),
-              -1, 0u, stall_mask);
+              -1, 0u, stall_mask, nullptr, -1, false, 0u, nullptr, dex);
     }
 #endif
 

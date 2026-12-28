@@ -362,6 +362,7 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
   drain_seen = False
   drain_ack_edge = rs_s
   resume_seen = False
+  expected_run_gen: int | None = None
   for expected_phase, row in zip(_WIRE_RESET_PHASES, reset_phases, strict=True):
     if not isinstance(row, dict) or row.get("phase") != expected_phase:
       fail(f"reset_bypassing_drain: expected phase {expected_phase}, got {row!r}")
@@ -369,20 +370,49 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
     if ack_edge <= prev_ack_edge or ack_edge > rs_e:
       fail(f"reset_bypassing_drain: out-of-order phase edge for {expected_phase}")
     prev_ack_edge = ack_edge
+    rgen = uint(row, "run_generation")
+    if rgen < 1:
+      fail(f"reset_bypassing_drain: invalid run_generation={rgen} for {expected_phase}")
+    if expected_run_gen is None:
+      expected_run_gen = rgen
+    elif rgen != expected_run_gen:
+      fail(
+        f"reset_bypassing_drain: run_generation mismatch {rgen} != {expected_run_gen} on {expected_phase}"
+      )
+    ev_mask = uint(row, "evidence_mask")
+    pending_to_reset = uint(row, "pending_to_reset")
     if expected_phase == "DRAIN":
-      if uint(row, "evidence_mask") != _DRAIN_FULL_MASK:
+      if ev_mask != _DRAIN_FULL_MASK:
         fail(f"reset_bypassing_drain: DRAIN evidence_mask must be 0x3f, got {row.get('evidence_mask')!r}")
       if uint(row, "outstanding_at_drain") != 0:
         fail("reset_bypassing_drain: non-zero outstanding work at DRAIN")
+      if pending_to_reset != 0:
+        fail(f"reset_bypassing_drain: DRAIN must have pending_to_reset=0, got {pending_to_reset}")
       drain_seen = True
       drain_ack_edge = ack_edge
+    elif expected_phase == "MARK_EVENTS":
+      if ev_mask != 0:
+        fail(f"reset_bypassing_drain: MARK_EVENTS must have evidence_mask=0, got {ev_mask:#x}")
+      exp_mark = uint(row, "expected_pending_to_reset") if "expected_pending_to_reset" in row else 0
+      if pending_to_reset != exp_mark:
+        fail(
+          f"reset_bypassing_drain: MARK_EVENTS pending_to_reset={pending_to_reset} != expected {exp_mark}"
+        )
     elif expected_phase == "INVALIDATE_RESIDENCY":
+      if ev_mask != 0 or pending_to_reset != 0:
+        fail(f"INVALIDATE_RESIDENCY unexpected mask/pending: {ev_mask:#x}/{pending_to_reset}")
       rtl_mask = uint(row, "rtl_inv_mask")
       py_mask = uint(row, "py_inv_mask")
       if rtl_mask == 0 or rtl_mask != py_mask:
         fail(f"INVALIDATE_RESIDENCY mask mismatch: rtl={rtl_mask:#x} py={py_mask:#x}")
-    elif expected_phase == "RESUME_DONE":
-      resume_seen = True
+    else:
+      if ev_mask != 0 or pending_to_reset != 0:
+        fail(
+          f"reset_bypassing_drain: {expected_phase} must have zero mask/pending, "
+          f"got {ev_mask:#x}/{pending_to_reset}"
+        )
+      if expected_phase == "RESUME_DONE":
+        resume_seen = True
   if not (drain_seen and resume_seen):
     fail("timeout_treated_as_reset: missing DRAIN or RESUME_DONE acknowledgement")
 
@@ -511,6 +541,31 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
       fail(f"forged_old_echo_accepted: expected {counter_key} >= 1, got {echoes.get(counter_key)!r}")
   if not echoes.get("stale_bind_rejected"):
     fail("forged_old_echo_accepted: stale epoch-E TASK_BIND was not rejected")
+  if "replayed_mem_rsp_header" in echoes:
+    rmr = echoes.get("replayed_mem_rsp_header")
+    if not isinstance(rmr, dict) or "txn_id" not in rmr or int(rmr["txn_id"]) == 0x7FFFEE01:
+      fail(f"forged_old_echo_accepted: invalid settled Gen-1 replayed_mem_rsp_header: {rmr!r}")
+  if "hardware_rejections" in echoes and "python_group_rejections" in echoes:
+    hw_r = echoes["hardware_rejections"]
+    py_r = echoes["python_group_rejections"]
+    if not isinstance(hw_r, dict) or not isinstance(py_r, dict):
+      fail("forged_old_echo_accepted: malformed hardware/python_group rejection split")
+    for k in (
+      "stale_cancels_delta",
+      "stale_retires_delta",
+      "reset_req_rejects_delta",
+      "wire_ev_refused_delta",
+      "stale_mem_rsps_delta",
+    ):
+      if uint(hw_r, k) != uint(echoes, k):
+        fail(f"forged_old_echo_accepted: hardware_rejections[{k}] mismatch")
+    for k in (
+      "group_last_use_stale_delta",
+      "group_last_use_gen_mismatch_rejected_delta",
+      "group_reset_ack_rejected_delta",
+    ):
+      if uint(py_r, k) != uint(echoes, k):
+        fail(f"forged_old_echo_accepted: python_group_rejections[{k}] mismatch")
 
   # 7. Gen 2 clean bitwise-exact completion & paired observation non-interference
   g2_res = report.get("gen2_result")

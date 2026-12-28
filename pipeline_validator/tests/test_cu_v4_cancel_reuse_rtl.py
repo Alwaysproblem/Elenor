@@ -12,8 +12,8 @@ and non-vacuous rejection of all 8 late old-gen echo boundaries during live Gen 
 
 from __future__ import annotations
 
+import hashlib
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +21,6 @@ import pytest
 
 from pipeline_validator.cosim import native_cu
 from pipeline_validator.cosim.cu_execution import compile_cu_v4
-from pipeline_validator.cosim.run import REPO_ROOT
 from pipeline_validator.tests.test_cu_v4_last_use_rtl import (
   _last_use_asm,
   _last_use_binding,
@@ -91,12 +90,35 @@ def _run_cancel_case(
   )
   g1_inputs = _launch_inputs_for(g1_plan, g1_raw_inputs, g1_pins)
   g2_inputs = _launch_inputs_for(g2_plan, g2_raw_inputs, g2_pins)
+  g2_in_dir = work / "gen2_inputs"
+  g2_in_dir.mkdir(parents=True, exist_ok=True)
+  for k, v in sorted(g2_inputs.items()):
+    (g2_in_dir / f"{k}.bin").write_bytes(v)
+  elf_shas: dict[str, str] = {}
+  for sl in sorted(set(g1_slots.values()) | set(g2_slots.values())):
+    ep = rel_dir / sl / "image.elf"
+    if ep.is_file():
+      elf_shas[sl] = hashlib.sha256(ep.read_bytes()).hexdigest()
+  oracle_kind = (
+    "cancel_tail_12x11x32"
+    if cancel_point in ("cross_line_split_preload", "preload_partial_write")
+    else "end_scope_2chain"
+  )
   identity = {
     "case": case_id,
     "card": "V4-16",
     "instances": n,
     "cancel_point": cancel_point,
     "epoch": epoch,
+    "library_sha256": hashlib.sha256(lib.read_bytes()).hexdigest(),
+    "build_receipt_sha256": receipt_sha,
+    "elf_sha256": elf_shas,
+    "g1_slots": {str(k): v for k, v in sorted(g1_slots.items())},
+    "g2_slots": {str(k): v for k, v in sorted(g2_slots.items())},
+    "gen1_inputs_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(g1_inputs.items())},
+    "gen2_inputs_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(g2_inputs.items())},
+    "inputs_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(g2_inputs.items())},
+    "oracle_spec": {"kind": oracle_kind, "pins": [int(c) for c in g2_pins]},
   }
   return native_cu.run_v4_cancel_reset_reuse(
     gen1_program=g1_plan,
@@ -118,11 +140,9 @@ def _run_cancel_case(
 
 @requires_v4_builds
 @pytest.mark.parametrize("cancel_point", ["mid_dma_load", "active_mac"])
-def test_live_v4_16_n1_cancel_reset_reuse(cancel_point: str) -> None:
+def test_live_v4_16_n1_cancel_reset_reuse(cancel_point: str, tmp_path: Path) -> None:
   """Traceability row cancel_reset_reuse_n1: Plan §4.5 mid_dma_load & active_mac on cu_exec_v4_n1."""
-  work = REPO_ROOT / f"out/coral_nexus/V4-16/pytest_live/n1_{cancel_point}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n1_{cancel_point}"
   work.mkdir(parents=True)
 
   name = f"v4_16_n1_{cancel_point}"
@@ -161,11 +181,9 @@ def test_live_v4_16_n1_cancel_reset_reuse(cancel_point: str) -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("cancel_point", ["drain_or_mid_rvv_tail", "during_memory_backpressure"])
-def test_live_v4_16_n2_cancel_reset_reuse(cancel_point: str) -> None:
+def test_live_v4_16_n2_cancel_reset_reuse(cancel_point: str, tmp_path: Path) -> None:
   """Traceability row cancel_reset_reuse_n2: drain_or_mid_rvv_tail & during_memory_backpressure on N=2."""
-  work = REPO_ROOT / f"out/coral_nexus/V4-16/pytest_live/n2_{cancel_point}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n2_{cancel_point}"
   work.mkdir(parents=True)
 
   name = f"v4_16_n2_{cancel_point}"
@@ -204,11 +222,9 @@ def test_live_v4_16_n2_cancel_reset_reuse(cancel_point: str) -> None:
 
 
 @requires_v4_builds
-def test_live_v4_16_n3_last_use_hold_and_partial_slot_reuse() -> None:
+def test_live_v4_16_n3_last_use_hold_and_partial_slot_reuse(tmp_path: Path) -> None:
   """Row cancel_reset_reuse_n3: during_matrix_last_use_hold + partial-slot Slot-A(E+1)/Slot-B(E)."""
-  work = REPO_ROOT / "out/coral_nexus/V4-16/pytest_live/n3_last_use_hold_partial_slot"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n3_last_use_hold_partial_slot"
   work.mkdir(parents=True)
 
   name = "v4_16_n3_lu_hold"
@@ -279,11 +295,9 @@ def test_live_v4_16_n3_last_use_hold_and_partial_slot_reuse() -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("cancel_point", ["cross_line_split_preload", "preload_partial_write"])
-def test_live_v4_16_n3_preload_cancel_reset_reuse(cancel_point: str) -> None:
+def test_live_v4_16_n3_preload_cancel_reset_reuse(cancel_point: str, tmp_path: Path) -> None:
   """Row cancel_reset_reuse_n3: live N=3 cross-line split PRELOAD & partial operand-store write cancel."""
-  work = REPO_ROOT / f"out/coral_nexus/V4-16/pytest_live/n3_{cancel_point}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n3_{cancel_point}"
   work.mkdir(parents=True)
 
   name = f"v4_16_n3_{cancel_point}"
@@ -401,11 +415,9 @@ def test_live_v4_16_n3_preload_cancel_reset_reuse(cancel_point: str) -> None:
 
 
 @requires_v4_builds
-def test_live_v4_16_n3_w6_backpressure_cancel_reset_reuse() -> None:
+def test_live_v4_16_n3_w6_backpressure_cancel_reset_reuse(tmp_path: Path) -> None:
   """Row cancel_reset_reuse_n3: live N=3 cancel under real W6 T2G (CTRL+EVENT) backpressure."""
-  work = REPO_ROOT / "out/coral_nexus/V4-16/pytest_live/n3_w6_backpressure"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n3_w6_backpressure"
   work.mkdir(parents=True)
 
   name = "v4_16_n3_w6_bp"
@@ -454,11 +466,9 @@ def test_live_v4_16_n3_w6_backpressure_cancel_reset_reuse() -> None:
 @pytest.mark.parametrize(
   "cancel_point", ["ctx0_first_cancel", "ctx1_first_cancel", "bilateral_simultaneous_cancel_and_poison"]
 )
-def test_live_v4_16_n4_bilateral_cancel_reset_reuse(cancel_point: str) -> None:
+def test_live_v4_16_n4_bilateral_cancel_reset_reuse(cancel_point: str, tmp_path: Path) -> None:
   """Traceability row cancel_reset_reuse_n4_bilateral: all 3 dual-Context cancellation points on N=4."""
-  work = REPO_ROOT / f"out/coral_nexus/V4-16/pytest_live/n4_{cancel_point}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n4_{cancel_point}"
   work.mkdir(parents=True)
 
   name = f"v4_16_n4_{cancel_point}"

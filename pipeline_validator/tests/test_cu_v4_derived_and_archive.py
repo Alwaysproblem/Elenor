@@ -1080,3 +1080,365 @@ def test_bookmark_header_line_tamper_and_full_roster_contract_enforcement(tmp_pa
   )
   assert rc_full == 1 and rec_full["verdict"] == "FAIL"
   assert any("missing mandatory core run" in e["message"] for e in rec_full["errors"])
+
+
+def test_wave1_r28_missing_with_compare_receipt_preserves_incomplete_and_not_ready(tmp_path: Path) -> None:
+  """R28 regression: missing member with --compare-receipt stays INCOMPLETE (2) + NOT_READY_INCOMPLETE."""
+  arch_root, wit_p, wit_sha, objdump = _build_synthetic_n4_archive(tmp_path)
+  # Partial check (run_sub_verifiers=False) MUST NOT claim READY_FOR_USER_TRACE_REVIEW!
+  rec_part, rc_part = verify_derived_and_archive(
+    arch_root,
+    external_witness_path=wit_p,
+    external_witness_sha256=wit_sha,
+    trace_processor_bin=_TP_BIN,
+    objdump_bin=objdump,
+    run_sub_verifiers=False,
+    require_full_archive_sections=False,
+    compare_receipt_path=arch_root / "receipt.json",
+  )
+  assert rc_part == 0 and rec_part["verdict"] == "PASS"
+  assert rec_part["review_state"] == "NOT_READY_PARTIAL_CHECK"
+
+  # Delete trace.txt & verify WITH compare_receipt_path -> stays rc=2 / INCOMPLETE / NOT_READY_INCOMPLETE!
+  tr_p = arch_root / "derived/synth/dual/synth_dual.trace.txt"
+  backup = tr_p.read_bytes()
+  tr_p.unlink()
+  rec_miss, rc_miss = verify_derived_and_archive(
+    arch_root,
+    external_witness_path=wit_p,
+    external_witness_sha256=wit_sha,
+    trace_processor_bin=_TP_BIN,
+    objdump_bin=objdump,
+    run_sub_verifiers=False,
+    require_full_archive_sections=False,
+    compare_receipt_path=arch_root / "receipt.json",
+  )
+  assert rc_miss == 2 and rec_miss["verdict"] == "INCOMPLETE"
+  assert rec_miss["review_state"] == "NOT_READY_INCOMPLETE"
+  tr_p.write_bytes(backup)
+
+
+def test_wave1_r19_r22_r29_r30_trace_txt_tamper_and_owner_attribution(tmp_path: Path) -> None:
+  """R19/R22/R29/R30: trace.txt tamper, wrong bookmark owner, reverse_submit TaskKey, split clipping."""
+  arch_root, wit_p, _wit_sha, objdump = _build_synthetic_n4_archive(tmp_path, max_events_per_volume=6)
+  # R29: Verify split volumes emit full_dut_window, volume_edge_range & continuation slices!
+  idx = json.loads((arch_root / "derived/index.json").read_text(encoding="utf-8"))
+  vols = idx["runs"][0]["perfetto_relpaths"]
+  assert len(vols) >= 2
+  vol_docs = [json.loads((arch_root / vr).read_text(encoding="utf-8")) for vr in vols]
+  for vd in vol_docs:
+    assert "full_dut_window" in vd["otherData"] and "volume_edge_range" in vd["otherData"]
+  assert any(ev.get("args", {}).get("continuation") == 1 for vd in vol_docs[1:] for ev in vd["traceEvents"])
+
+  # R22: Tamper trace.txt content and re-sign -> verifier recomputes trace.txt and MUST FAIL!
+  tr_p = arch_root / "derived/synth/dual/synth_dual.trace.txt"
+  orig_tr = tr_p.read_text(encoding="utf-8")
+  assert "Concurrent active VME distribution" in orig_tr
+  tr_p.write_text(orig_tr + "# tampered line\n", encoding="utf-8")
+  wit_p, wit_sha = _resign_synthetic_archive(arch_root, wit_p)
+  rec_tr, rc_tr = verify_derived_and_archive(
+    arch_root,
+    external_witness_path=wit_p,
+    external_witness_sha256=wit_sha,
+    trace_processor_bin=_TP_BIN,
+    objdump_bin=objdump,
+    run_sub_verifiers=False,
+    require_full_archive_sections=False,
+  )
+  assert rc_tr == 1 and rec_tr["verdict"] == "FAIL"
+  assert any("trace.txt content differs" in e["message"] for e in rec_tr["errors"])
+  tr_p.write_text(orig_tr, encoding="utf-8")
+
+  # R22: Bookmark pointing to wrong single owner ctx1_gen0 when raw_line 2 is ctx0_gen0 -> MUST FAIL!
+  bm_p = arch_root / "derived/bookmarks.json"
+  bdoc = json.loads(bm_p.read_text(encoding="utf-8"))
+  bdoc["bookmarks"][0]["owner"] = "ctx1_gen0"
+  bm_p.write_text(json.dumps(bdoc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  wit_p, wit_sha = _resign_synthetic_archive(arch_root, wit_p)
+  rec_ow, rc_ow = verify_derived_and_archive(
+    arch_root,
+    external_witness_path=wit_p,
+    external_witness_sha256=wit_sha,
+    trace_processor_bin=_TP_BIN,
+    objdump_bin=objdump,
+    run_sub_verifiers=False,
+    require_full_archive_sections=False,
+  )
+  assert rc_ow == 1 and rec_ow["verdict"] == "FAIL"
+  assert any("owner ctx1_gen0 != raw_line 2 owner ctx0_gen0" in e["message"] for e in rec_ow["errors"])
+
+  # R19: Reverse-submit boundary.json maps dispatch_ordinal 0 -> ctx1_gen0, 1 -> ctx0_gen0; duplicate fails!
+  cap_dir = arch_root / "v4_25/runs/synth/dual"
+  (cap_dir / "passive/boundary.json").write_text(
+    json.dumps(
+      {
+        "messages": [
+          {
+            "edge": 2,
+            "type": "TASK_COMMIT_FINAL",
+            "fields": {
+              "ctx_slot": 1,
+              "ctx_generation": 0,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 0,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 3,
+            "type": "TASK_COMMIT_FINAL",
+            "fields": {
+              "ctx_slot": 0,
+              "ctx_generation": 0,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 1,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 15,
+            "type": "PHASE_SIGNAL",
+            "fields": {
+              "direction": "output_ready",
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 0,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 16,
+            "type": "PHASE_SIGNAL",
+            "fields": {
+              "direction": "output_ready",
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 1,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+        ]
+      }
+    ),
+    encoding="utf-8",
+  )
+  elf_idx = build_elf_index([arch_root / "packages"])
+  prof = detect_capture_profile(cap_dir, elf_idx)
+  dinfo = generate_and_verify_disasm(cap_dir, prof, tmp_path / "r19.disasm.txt", objdump_bin=objdump)
+  facts_rev = extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
+  assert facts_rev["output_ready_by_owner"] == {"ctx0_gen0": 16, "ctx1_gen0": 15}
+
+  # Duplicate output_ready publish for ctx1_gen0 MUST FAIL!
+  bnd_dup = json.loads((cap_dir / "passive/boundary.json").read_text(encoding="utf-8"))
+  bnd_dup["messages"].append(
+    {
+      "edge": 17,
+      "type": "PHASE_SIGNAL",
+      "fields": {
+        "direction": "output_ready",
+        "launch_generation": 0,
+        "root_launch_generation": 0,
+        "dispatch_ordinal": 0,
+        "task_id": 0,
+        "context_handle": 0,
+      },
+    }
+  )
+  (cap_dir / "passive/boundary.json").write_text(json.dumps(bnd_dup), encoding="utf-8")
+  from hardware.coral_nexus.verification.checkers.cu_v4_derived_trace import DerivedTraceError
+
+  with pytest.raises(DerivedTraceError, match="duplicate output_ready"):
+    extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
+
+
+def test_cp5_blocker2_multigen_uce_e2_owner_and_r30_warm_window_summary(tmp_path: Path) -> None:
+  """BLOCKER-2 + CONCERN-1: multi-gen UCE.E2 attributes live ctx_generation (>0) & warm window_summary != null."""
+  arch_root, _wit_p, _wit_sha, objdump = _build_synthetic_n4_archive(tmp_path)
+  cap_dir = arch_root / "v4_25/runs/synth/dual"
+  passive = cap_dir / "passive"
+  # Mark as warm prime capture (prime_p0.bin + ctx0_gen0 prime + ctx0_gen3 & ctx1_gen2 measured)
+  (passive / "prime_p0.bin").write_bytes(b"\x00" * 16)
+  (passive / "boundary.json").write_text(
+    json.dumps(
+      {
+        "messages": [
+          {
+            "edge": 2,
+            "type": "TASK_COMMIT",
+            "fields": {
+              "ctx_slot": 0,
+              "ctx_generation": 0,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 0,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 4,
+            "type": "RETIRE",
+            "fields": {
+              "ctx_slot": 0,
+              "ctx_generation": 0,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 0,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 5,
+            "type": "TASK_COMMIT",
+            "fields": {
+              "ctx_slot": 0,
+              "ctx_generation": 3,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 1,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 6,
+            "type": "TASK_COMMIT",
+            "fields": {
+              "ctx_slot": 1,
+              "ctx_generation": 2,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 2,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 14,
+            "type": "RETIRE",
+            "fields": {
+              "ctx_slot": 0,
+              "ctx_generation": 3,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 1,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+          {
+            "edge": 15,
+            "type": "RETIRE",
+            "fields": {
+              "ctx_slot": 1,
+              "ctx_generation": 2,
+              "launch_generation": 0,
+              "root_launch_generation": 0,
+              "dispatch_ordinal": 2,
+              "task_id": 0,
+              "context_handle": 0,
+            },
+          },
+        ]
+      }
+    ),
+    encoding="utf-8",
+  )
+  # Add ctx0_gen3 & ctx1_gen2 to window admissions + uce_issue e2_accept + edges frontend e2!
+  win_p = passive / "window.json"
+  wdoc = json.loads(win_p.read_text(encoding="utf-8"))
+  wdoc["admissions"].extend(
+    [
+      {
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": 3,
+          "task_key": {
+            "launch_generation": 0,
+            "root_launch_generation": 0,
+            "dispatch_ordinal": 1,
+            "task_id": 0,
+            "context_handle": 0,
+          },
+        }
+      },
+      {
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": 2,
+          "task_key": {
+            "launch_generation": 0,
+            "root_launch_generation": 0,
+            "dispatch_ordinal": 2,
+            "task_id": 0,
+            "context_handle": 0,
+          },
+        }
+      },
+    ]
+  )
+  win_p.write_text(json.dumps(wdoc), encoding="utf-8")
+
+  uce_p = passive / "probe/uce_issue.jsonl"
+  e2_u_rec = json.dumps(
+    {
+      "seq": 900,
+      "edge": 10,
+      "stage": "e2_accept",
+      "lane": 0,
+      "owner": {"tile_id": 0, "ctx_slot": 0, "ctx_generation": "0x3"},
+      "parent_tag": "0x777",
+      "pc": "0x0",
+    },
+    separators=(",", ":"),
+  )
+  if uce_p.is_file():
+    u_lines = uce_p.read_text(encoding="utf-8").splitlines()
+    uce_p.write_text("\n".join([*u_lines[:-1], e2_u_rec, u_lines[-1]]) + "\n", encoding="utf-8")
+  else:
+    uce_p.write_text(
+      "\n".join(['{"schema":"cn_cu_v4_uce_issue/v1"}', e2_u_rec, '{"event":"end","records":1}']) + "\n",
+      encoding="utf-8",
+    )
+
+  ed_p = passive / "edges.jsonl"
+  ed_lines = ed_p.read_text(encoding="utf-8").splitlines()
+  ed_row = json.dumps(
+    {
+      "edge": 10,
+      "instance": 0,
+      "frontend": [
+        {
+          "stage": "e2",
+          "tag": 0x777,
+          "ctx_slot": 0,
+          "pc": 0,
+          "operation": 0,
+          "instance_mask": 1,
+          "am_bank": 0,
+        }
+      ],
+    },
+    separators=(",", ":"),
+  )
+  ed_p.write_text("\n".join([*ed_lines[:-1], ed_row, ed_lines[-1]]) + "\n", encoding="utf-8")
+
+  elf_idx = build_elf_index([arch_root / "packages"])
+  prof = detect_capture_profile(cap_dir, elf_idx)
+  dinfo = generate_and_verify_disasm(cap_dir, prof, tmp_path / "mgen.disasm.txt", objdump_bin=objdump)
+  facts = extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
+  e2_hits = [ev for ev in facts["e2_events"] if ev["tag"] == 0x777]
+  assert len(e2_hits) == 1 and e2_hits[0]["owner"] == (0, 3), e2_hits
+  ws = facts["window_summary"]
+  assert ws["warm_prime_excluded_range"] == [2, 4], ws
+  assert ws["measured_main_window"] == [5, 15], ws
+  assert ws["steady_interval"] == [6, 14], ws

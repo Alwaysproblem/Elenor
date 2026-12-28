@@ -915,13 +915,11 @@ def _make_inputs(seed_base: int) -> tuple[dict[str, bytes], CuExpected]:
 
 @requires_v4_builds
 @pytest.mark.parametrize("n", [4, 1])
-def test_live_v4_14_controls_1a_1b_2_4_5_6(n: int) -> None:
+def test_live_v4_14_controls_1a_1b_2_4_5_6(tmp_path: Path, n: int) -> None:
   """Baseline + Controls 1a (hold_write), 1b (hold_scalar_write), 2 (disjoint prefetch),
   4 (sibling C1 MAC hold_consume), 5 (own C0 MAC hold_consume), and 6 (CE-2A outbound Y0 +
   CE-2B stack spill) on BOTH v4_n4 and v4_n1."""
-  work = REPO_ROOT / "out/coral_nexus/V4-14/pytest_live" / f"n{n}_main"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n{n}_main"
   work.mkdir(parents=True)
   name = f"v4_14_end_n{n}"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1105,13 +1103,11 @@ def test_live_v4_14_controls_1a_1b_2_4_5_6(n: int) -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("n", [4, 1])
-def test_live_v4_14_control_1c_causal_dep_mfe_blocks_c0_end(n: int) -> None:
+def test_live_v4_14_control_1c_causal_dep_mfe_blocks_c0_end(tmp_path: Path, n: int) -> None:
   """Control 1c: causal-dep inbound MOVE(P) (events[3].after=[2,5], submitted after CN_WAIT 2
   and before CU_SUBMIT 3) delayed 4500 cyc finishes strictly after C0 drain stores and proves
   cu_v4_end_gate.dep_mfe_inflight_i genuinely holds C0 END."""
-  work = REPO_ROOT / "out/coral_nexus/V4-14/pytest_live" / f"n{n}_c1c_dep_mfe"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n{n}_c1c_dep_mfe"
   work.mkdir(parents=True)
   name = f"v4_14_dep_n{n}"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1148,12 +1144,10 @@ def test_live_v4_14_control_1c_causal_dep_mfe_blocks_c0_end(n: int) -> None:
 
 
 @requires_v4_builds
-def test_live_v4_14_control_3_dual_peer_mfe_non_interference() -> None:
+def test_live_v4_14_control_3_dual_peer_mfe_non_interference(tmp_path: Path) -> None:
   """Control 3: in v4_n4 dual mode, symmetric peer inbound MOVE(P) delayed 350 cyc on ctx1 (run 1)
   and ctx0 (run 2) does NOT block the opposite Context's END, and both contexts pass narrowed END."""
-  work = REPO_ROOT / "out/coral_nexus/V4-14/pytest_live/n4_c3_dual_peer"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n4_c3_dual_peer"
   work.mkdir(parents=True)
   name = "v4_14_dual_n4"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1220,12 +1214,10 @@ def test_live_v4_14_control_3_dual_peer_mfe_non_interference() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_14_task_pairs_2_vme1_and_ctx1_end_scope() -> None:
+def test_live_v4_14_task_pairs_2_vme1_and_ctx1_end_scope(tmp_path: Path) -> None:
   """B1 regression: live v4_n4 task_pairs=2 (VME 0+1 on ctx1-only where ctx0 is idle, plus dual
   all-4-VME VME 0..3) directly verifies cu_phy_route[4*e2_c +: 4] for ctx1 and non-VME0 instances."""
-  work = REPO_ROOT / "out/coral_nexus/V4-14/pytest_live/n4_tp2_ctx1_dual"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n4_tp2_ctx1_dual"
   work.mkdir(parents=True)
   name = "v4_14_tp2_n4"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1332,12 +1324,10 @@ def test_live_v4_14_task_pairs_2_vme1_and_ctx1_end_scope() -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("n", [4, 1])
-def test_live_v4_14_control_7_cancel_during_delayed_disjoint_mfe_and_recovery(n: int) -> None:
+def test_live_v4_14_control_7_cancel_during_delayed_disjoint_mfe_and_recovery(tmp_path: Path, n: int) -> None:
   """Control 7: cancel during withheld disjoint MOVE(P) waits for full drain, zero residual,
   then recovers cleanly on a subsequent epoch."""
-  work = REPO_ROOT / "out/coral_nexus/V4-14/pytest_live" / f"n{n}_c7_cancel"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n{n}_c7_cancel"
   work.mkdir(parents=True)
   name = f"v4_14_c7_n{n}"
   rel_dir, cfg_path, cfg = _build_custom_v4_release(

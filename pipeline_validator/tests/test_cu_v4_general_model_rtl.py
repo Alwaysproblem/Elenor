@@ -75,7 +75,11 @@ from pipeline_validator.tests.test_cu_v4_source_lock_rtl import (
 )
 from pipeline_validator.tile_group import TileGroup
 
-V4_17_OUT_ROOT = REPO_ROOT / "out/coral_nexus/V4-17/pytest_live"
+import tempfile
+
+V4_17_OUT_ROOT = Path(
+  os.environ.get("CN_PYTEST_LIVE_ROOT", str(Path(tempfile.gettempdir()) / f"cn_v4_17_live_{os.getpid()}"))
+)
 _FRAME_CPU_BASE = 0x10000
 _CSR_CU_SUBMIT = 0x7D4
 
@@ -2861,7 +2865,31 @@ def _build_case6_custom_affine(
   )
   sw_scale = "\n".join(f"  sw t4,{4 * lane}(t0)" for lane in range(8))
   sw_bias = "\n".join(f"  sw t5,{4 * lane}(t1)" for lane in range(8))
-  asm_src = f"""/* V4-17 Case 6: Non-built-in affine 3.0*(A@B) - 1.5 (inplace={inplace}). */
+  if n > 1:
+    seed_block = "  CU_SELECT 0\n  VTZERO 0"
+    mac_block = "  CU_SELECT 1\n  VTFMM_ALT 0,8,16"
+    close_block = f"  CU_CLOSE 0,2,{c_off}"
+  else:
+    seed_block = "__cn_op_begin_0:\n  VTZERO 0\n__cn_op_end_0:"
+    mac_block = "__cn_op_begin_1:\n  VTFMM_ALT 0,8,16\n__cn_op_end_1:"
+    close_block = f"""  li t1,{c_off}
+  add t1,a0,t1
+  li t0,0
+  li t3,16
+.Ldrain_n1:
+  CU_ACC_MODE
+__cn_op_begin_2:
+  VTMV_V_T 4,RX_T0
+__cn_op_end_2:
+  CN_VSET_E16_M2 16
+  vfncvtbf16.f.f.w v24,v4
+  vse16.v v24,(t1)
+  addi t1,t1,32
+  addi t0,t0,1
+  addi t3,t3,-1
+  bne t3,x0,.Ldrain_n1
+  csrrwi x0,CN_CSR_NEXUS_CU_CHAIN_END,0"""
+  asm_src = f"""/* V4-17 Case 6: Non-built-in affine 3.0*(A@B) - 1.5 (inplace={inplace}, n={n}). */
 #include "cu_fuse.inc"
 #include "cu_multi.inc"
 
@@ -2870,8 +2898,7 @@ def _build_case6_custom_affine(
   CN_WAIT 2
   CU_SUBMIT 3
   CU_ACC_MODE
-  CU_SELECT 0
-  VTZERO 0
+{seed_block}
 {_add_a0("t0", 0)}
 {_add_a0("t1", 1024)}
   li t3,2
@@ -2886,12 +2913,11 @@ def _build_case6_custom_affine(
   vle16.v v20,(t1)
   addi t1,t1,32
   CU_TK2_MODE 16
-  CU_SELECT 1
-  VTFMM_ALT 0,8,16
+{mac_block}
   addi t3,t3,-1
   bne t3,x0,.Lkloop
   CN_SIGNAL_PHASE 0
-  CU_CLOSE 0,2,{c_off}
+{close_block}
   CN_WAIT 3
 
 {_add_a0("t0", 4096)}

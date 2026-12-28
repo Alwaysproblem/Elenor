@@ -1,0 +1,75 @@
+# User-approved remediation contract addendum for V4-01..V4-27 acceptance review (R08, R09, 7 comments).
+# Preserves immutable V4-01 cu_v4_traceability.yaml, byte-pinned cu_v4_functional_matrix.yaml,
+# and frozen hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json without mutation.
+schema: cn_cu_v4_review_amendments/v1
+review_source: review/V4_01_25_acceptance_review.md
+baseline_commit: 49d4c70
+
+immutable_pins:
+  cu_v4_traceability_yaml:
+    path: hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml
+    sha256: a79864d3b841bf6ace667557f061888e98543939c9fedeb5b92785478ecd987c
+  w5_c048_mode_tables:
+    path: hardware/coral_nexus/protocol/w5_c048_mode_tables_v1.json
+    status: FROZEN_UNMODIFIED
+
+approved_amendments:
+  R08:
+    decision: A1_SPLIT_TAIL_WITNESSES_KEEP_FROZEN_MODE_TABLE
+    target_row: gen_non_square_two_axis_and_tail_12x11x5
+    rationale: >-
+      Frozen w5_c048_mode_tables_v1.json restricts c048_tm12 (M=12, N=11) to TK=1 (5xTK1).
+      Rather than mutating the frozen mode table, R08 is closed via two same-version real-RTL
+      captures enforced by cu_v4_examples_verifier.py under gen_non_square_two_axis_and_tail_12x11x5:
+    required_subcases:
+      - name: tail_12x11x5
+        geometry: "12x11x5"
+        mode: c048_tm12
+        k_steps: "5xTK1"
+        exact_effective_macs: 660
+        checks:
+          [inactive_lane_snan_isolation, exact_mac_count, independent_oracle]
+      - name: tail_12x11x5_active_snan
+        geometry: "12x11x5"
+        mode: c048_tm12
+        checks: [active_lane_snan_sets_nv_counterexample]
+      - name: tail_16x16x5_221
+        geometry: "16x16x5"
+        k_steps: "2+2+1 (TK2+TK2+TK1)"
+        exact_effective_macs: 1280
+        checks: [exact_3_parent_tags, exact_mac_count, independent_oracle]
+
+  R09:
+    decision: A2_APPROVED_V4_ONLY_8_OPPORTUNITY_BOUND_EXCEPTION
+    rtl_module: hardware/coral_nexus/rtl/vme/cu_v4_supply_arb.sv
+    scope: "CN_CU_V4_EXEC && CN_CU_MULTI with both PRELOAD contexts ready"
+    max_streak: 7
+    service_bound_opportunities: 8
+    legacy_cs1_r5_behavior: "Unchanged strict 2-opportunity round-robin"
+    verification:
+      tb: hardware/coral_nexus/rtl/vme/unit/tb_cu_v4_supply_arb.sv
+      sequences:
+        [continuous_both_ready, intermittent_backpressure, hint_flip, reentry]
+
+approved_scoped_comments:
+  R13:
+    disposition: PUSHBACK
+    summary: "Keep 32 B line-level wr_line_q in cu_tile_issue.sv; byte-level FF blowup (655 Kb) violates Plan §1; resources.py 1,024 B stripe separation guarantees inter-buffer isolation."
+  R14:
+    disposition: PUSHBACK
+    summary: "Keep fail-closed source-lock/re-read policy in cu_policy_contract.py / cu_progress.py signed off in V4-04/attempt-002/receipt.json."
+  R12:
+    disposition: PARTIAL
+    summary: "Migrated live pytest RTL tests to tmp_path/isolated dirs; historical closed cards V4-12..V4-21 receipts (0/5 referencing pytest_live/) remain archival."
+  R06:
+    disposition: PARTIAL
+    summary: "Fixed AT-04 collector & verifier (N=1..4 live C-ABI unbound + v4_n4 live RTL runtime faults + N=2 over-quota pin; dropped byte_length=0 proxy). Keep AT-02a; do not 4x-duplicate heavy RTL fault runs across N=1..4."
+  R22:
+    disposition: PARTIAL
+    summary: "Single-batch full SQL multiset audit across all categories + full sql-audit.json equality + trace.txt recomputation + tightened bookmark checks + compact independent raw-JSONL cross-check. No cloned 600-line extractor or 256-bit W4 hex in Perfetto."
+  R27:
+    disposition: PARTIAL
+    summary: "Bundle JUnit per-ID reconciliation, C022 4-scenario equivalence, COI source-tree digest binding, per-card dependency map, R26 warm-reuse audit, and deep verifier checks on cold-replay/mutant logs. Do not re-run cold Lean replays on unchanged leaves."
+  R29:
+    disposition: PARTIAL
+    summary: "Clip cross-volume ph='X' spans with continuations + full_dut_window/volume_edge_range; derive all 59+ arch captures; lock full roster; attach W4 bank/visible/deliver args in-place; emit UCE.return + coalesced lane==0 stall spans + inputs_sha256. No 490k raw multi-lane UCE stalls or 4 W4 sub-phase tracks."

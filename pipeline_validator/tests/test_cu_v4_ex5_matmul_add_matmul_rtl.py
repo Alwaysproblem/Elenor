@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping
@@ -69,7 +70,11 @@ if _LIB_DIR not in sys.path:
 import cu_kernel_build  # noqa: E402
 
 _CFG_N4 = H / "configs/cu_c2_n4.yaml"
-V4_21_OUT_ROOT = REPO_ROOT / "out/coral_nexus/V4-21/pytest_live"
+import tempfile
+
+V4_21_OUT_ROOT = Path(
+  os.environ.get("CN_PYTEST_LIVE_ROOT", str(Path(tempfile.gettempdir()) / f"cn_v4_21_live_{os.getpid()}"))
+)
 _EX5_MAX_CYCLES = 200000
 
 
@@ -297,23 +302,39 @@ def test_ex5_vrf_live_ctx0_ctx1_dual_slot_swap_and_counterexamples() -> None:
   # E5-1: wrong_tk_sh_transpose_offset -> identifies exact first wrong (m, k) coordinate!
   ce1 = _clone_capture(dual_cap, ce_root / "e5_1_wrong_tk_sh")
   w4_lines = (ce1 / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  mutated = False
-  out_l = [w4_lines[0]]
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
+  target_addr = 65536 + 9216 + 32 * 5 + 2 * 3  # (m=3, k=5)
+  w4_rows = [json.loads(ln) for ln in w4_lines[1:-1]]
+  mutated_req_id: int | None = None
+  mutated_slot: int | None = None
+  for r in w4_rows:
     if (
-      not mutated
+      mutated_req_id is None
       and r.get("path_kind") == "scalar_req"
       and int(r.get("byte_enable", "0"), 16) == 3
-      and int(r["addr"]) == 65536 + 9216 + 32 * 5 + 2 * 3  # (m=3, k=5)
+      and int(r["addr"]) == target_addr
     ):
       raw = bytearray(bytes.fromhex(r["payload_hex"]))
       raw[0] ^= 0xFF
       r["payload_hex"] = raw.hex()
-      mutated = True
-    out_l.append(json.dumps(r, separators=(",", ":")))
-  assert mutated
-  out_l.append(w4_lines[-1])
+      mutated_req_id = int(str(r["req_id"]), 16)
+      mutated_slot = int(r["owner"]["ctx_slot"])
+      break
+  assert mutated_req_id is not None and mutated_slot is not None
+  mutated_bw = False
+  line_off = target_addr & 31
+  for r in w4_rows:
+    if (
+      r.get("path_kind") == "bank_write"
+      and int(r["owner"]["ctx_slot"]) == mutated_slot
+      and (int(str(r["req_id"]), 16) >> 8) == mutated_req_id
+    ):
+      bw = bytearray(bytes.fromhex(r["payload_hex"]))
+      bw[line_off] ^= 0xFF
+      r["payload_hex"] = bw.hex()
+      mutated_bw = True
+      break
+  assert mutated_bw
+  out_l = [w4_lines[0], *(json.dumps(r, separators=(",", ":")) for r in w4_rows), w4_lines[-1]]
   _update_stream_trailer_and_request(ce1, "w4_payload", out_l)
   with pytest.raises(CaptureError, match=r"wrong_tk_sh_transpose_offset at \(m=3, k=5\)") as exc1:
     verify_ex5_matmul_add_matmul(ce1, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)

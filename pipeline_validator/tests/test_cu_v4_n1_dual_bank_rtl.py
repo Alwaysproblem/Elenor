@@ -1710,11 +1710,9 @@ def _patch_hbm_word(store: ByteStore, base_iova: int, rel_off: int, new_word: in
 
 
 @requires_v4_builds
-def test_live_v4_13_n1_dual_am_md_without_select() -> None:
+def test_live_v4_13_n1_dual_am_md_without_select(tmp_path: Path) -> None:
   """Concurrent M(C1, bank1) ∩ D(C0, bank0) on v4_n1 with ZERO SELECTs."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/n1_dual_md_vrf"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n1_dual_md_vrf"
   work.mkdir(parents=True)
   name = "v4_13_dual_md"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1766,11 +1764,9 @@ def test_live_v4_13_n1_dual_am_md_without_select() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_n1_dual_am_backpressure_md_hold_consume() -> None:
+def test_live_v4_13_n1_dual_am_backpressure_md_hold_consume(tmp_path: Path) -> None:
   """Hold C0's AM0 drain via hold_consume while C1 runs MACs on AM1 -> concurrent M∩D & bit-exact."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/n1_dual_md_hold"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n1_dual_md_hold"
   work.mkdir(parents=True)
   name = "v4_13_dual_md_hold"
   rel_dir, cfg_path, cfg = _build_custom_v4_release(
@@ -1868,11 +1864,9 @@ def test_live_v4_13_n1_dual_am_backpressure_md_hold_consume() -> None:
 
 @requires_v4_builds
 @pytest.mark.parametrize("mode", ["ctx0", "dual"])
-def test_live_v4_13_n1_bank1_only_ctx0_and_dual(mode: str) -> None:
+def test_live_v4_13_n1_bank1_only_ctx0_and_dual(tmp_path: Path, mode: str) -> None:
   """Single chain on bank 1 ONLY in ctx0 and dual contexts (R2-C1: no mutable n1_owner_q)."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live" / f"n1_bank1_only_{mode}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n1_bank1_only_{mode}"
   work.mkdir(parents=True)
   name = f"v4_13_bank1_{mode}"
   rel_dir, _cfg_p, _cfg_d = _build_custom_v4_release(
@@ -1922,11 +1916,9 @@ def test_live_v4_13_n1_bank1_only_ctx0_and_dual(mode: str) -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_n1_concurrent_dual_ctx_matrix_and_rvv() -> None:
+def test_live_v4_13_n1_concurrent_dual_ctx_matrix_and_rvv(tmp_path: Path) -> None:
   """Concurrent dual-Context on v4_n1: ctx0 dual-bank matrix (pairs=1) + ctx1 pure RVV (pairs=0)."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/n1_dual_concurrent_mat_rvv"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n1_dual_concurrent_mat_rvv"
   work.mkdir(parents=True)
   rel_mat, cfg_path, _cfg_d = _build_custom_v4_release(
     work / "mat",
@@ -2008,13 +2000,11 @@ def test_live_v4_13_n1_concurrent_dual_ctx_matrix_and_rvv() -> None:
   ],
 )
 def test_live_v4_13_n1_rot3_preload_lmd_and_shared_source_lock(
-  first_groups: tuple[int, int, int], shared_a: bool
+  tmp_path: Path, first_groups: tuple[int, int, int], shared_a: bool
 ) -> None:
   """3-block rotating AM0->AM1->AM0 PRELOAD on v4_n1 (0->1->0, 1->0->1, and shared A lock)."""
   tag = "".join(str(x) for x in first_groups) + ("_sharedA" if shared_a else "")
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live" / f"n1_rot3_{tag}"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / f"n1_rot3_{tag}"
   work.mkdir(parents=True)
   name = f"v4_13_rot3_{tag}"
   if shared_a:
@@ -2103,11 +2093,9 @@ def test_live_v4_13_n1_rot3_preload_lmd_and_shared_source_lock(
 
 
 @requires_v4_builds
-def test_live_v4_13_neg1_overlapping_pc_windows_rejected_live() -> None:
+def test_live_v4_13_neg1_overlapping_pc_windows_rejected_live(tmp_path: Path) -> None:
   """Overlapping same-phase same-step PC windows refused by live v4_n1 attach (reject class 26)."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/neg1_overlap"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg1_overlap"
   work.mkdir(parents=True)
   name = "v4_13_neg1_ov"
   rel_dir, cfg_path, cfg = _build_custom_v4_release(
@@ -2160,11 +2148,9 @@ def test_live_v4_13_neg1_overlapping_pc_windows_rejected_live() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_neg2_select_csr_traps_on_n1() -> None:
+def test_live_v4_13_neg2_select_csr_traps_on_n1(tmp_path: Path) -> None:
   """0x7da (CU_SELECT) is statically refused by W5 AND traps dynamically as illegal CSR on v4_n1."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/neg2_select_trap"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg2_select_trap"
   work.mkdir(parents=True)
   # 1. Static refusal when ASM emits CU_SELECT on target cu_c2_n1.
   bad_asm = _n1_dual_md_vrf_asm("v4_13_sel_static").replace("  nop\n", "  CU_SELECT 0\n", 1)
@@ -2225,12 +2211,10 @@ def test_live_v4_13_neg2_select_csr_traps_on_n1() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_neg3_unmatched_and_closed_bank_parent_isolation() -> None:
+def test_live_v4_13_neg3_unmatched_and_closed_bank_parent_isolation(tmp_path: Path) -> None:
   """(a) Unmatched parent PC on ctx0 faults strictly on ctx0 while peer ctx1 (bank-1-only) completes
   bit-exact; (b) closed-bank parent after CHAIN_END 0 faults cleanly with untouched Y."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/neg3_unmatched_iso"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg3_unmatched_iso"
   work.mkdir(parents=True)
   rel_bad, cfg_path, cfg = _build_custom_v4_release(
     work / "bad",
@@ -2344,12 +2328,10 @@ def test_live_v4_13_neg3_unmatched_and_closed_bank_parent_isolation() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_neg4_delayed_drain_c2_preempts_am0() -> None:
+def test_live_v4_13_neg4_delayed_drain_c2_preempts_am0(tmp_path: Path) -> None:
   """(a) Illegal early AM0 reopen (C2 before C0 W6 WAIT) is refused on v4_n1.
   (b) Delayed C0 drain via hold_consume protects AM0 so C2 safely finishes with bit-exact Y0/Y1/Y2."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/neg4_delayed_drain_am0"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg4_delayed_drain_am0"
   work.mkdir(parents=True)
   name = "v4_13_rot3_neg4"
   rel_dir, cfg_path, cfg = _build_custom_v4_release(
@@ -2461,11 +2443,9 @@ def test_live_v4_13_neg4_delayed_drain_c2_preempts_am0() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_13_neg5_midflight_cancel_dual_bank_n1() -> None:
+def test_live_v4_13_neg5_midflight_cancel_dual_bank_n1(tmp_path: Path) -> None:
   """Mid-flight CANCEL while both AM0 and AM1 are active on v4_n1 closes cleanly with zero residual."""
-  work = REPO_ROOT / "out/coral_nexus/V4-13/pytest_live/neg5_cancel_dual_bank"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "neg5_cancel_dual_bank"
   work.mkdir(parents=True)
   name = "v4_13_cancel_db"
   rel_dir, cfg_path, cfg = _build_custom_v4_release(

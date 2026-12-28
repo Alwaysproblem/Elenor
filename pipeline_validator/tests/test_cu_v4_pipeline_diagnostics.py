@@ -240,7 +240,7 @@ def _build_full_pool_fixture(
   *,
   run_id: str = "a" * 64,
   early_a2_submit_before_lrc: bool = False,
-  multi_rs_head_lag: bool = True,
+  multi_rs_head_lag: bool = False,
   word0_pre_edge_ggen: bool = True,
   n1_null_edges_owner: bool = True,
 ) -> dict[str, Any]:
@@ -588,6 +588,8 @@ def _build_full_pool_fixture(
           }
         )
         er22["compute"].append({"valid_lanes": 16, "mt_index": 0})
+      else:
+        er22["compute"].append({"valid_lanes": 16, "mt_index": 0})
       stall_rows.extend(
         [
           {
@@ -684,6 +686,8 @@ def _build_full_pool_fixture(
           )
           er_tr["compute"].append({"valid_lanes": 16, "mt_index": 4})  # bank 1!
           er_tr["D"].append({"logical_chain": c0, "am_bank": 0})
+        else:
+          er_tr["compute"].append({"valid_lanes": 16, "mt_index": 4})  # bank 1!
         stall_rows.extend(
           [
             {
@@ -719,7 +723,7 @@ def _build_full_pool_fixture(
               "owner": own_obj,
               "source_delivery_kind": "am_drain",
               "stall_bits": "0x0",
-              "chain": c0 if n == 1 else None,  # MULTI am_drain.chain is null!
+              "chain": c0,
               "bank": 0,
             },
           ]
@@ -748,6 +752,8 @@ def _build_full_pool_fixture(
       if n > 1:
         er75["owner"] = own_obj
         er75["phase_generation"] = 1
+        er75["compute"].append({"valid_lanes": 16, "mt_index": 0})
+      else:
         er75["compute"].append({"valid_lanes": 16, "mt_index": 0})
       stall_rows.append(
         {
@@ -999,7 +1005,7 @@ def test_v4_22_positive_full_pool_and_probe_fidelity(n: int) -> None:
   fx = _build_full_pool_fixture(
     n,
     early_a2_submit_before_lrc=True,  # Hardware source-lock WAR allows submit <= lrc < frame_write!
-    multi_rs_head_lag=True,
+    multi_rs_head_lag=False,
     word0_pre_edge_ggen=True,
     n1_null_edges_owner=True,
   )
@@ -1199,6 +1205,22 @@ def test_v4_22_ce_integrity_and_forgery_rejections() -> None:
 
   # 2c. delayed_last_consume_early_group_overwrite on N=1: C0 last MAC occurs at/after C2 L overwrite!
   fx = _build_full_pool_fixture(1)
+  fx["edges_rows"].append(
+    {
+      "run": fx["expected_run"],
+      "edge": 50,
+      "instance": 0,
+      "owner": None,
+      "phase_generation": None,
+      "entries": [],
+      "transport": [],
+      "L": [],
+      "operand": [],
+      "compute": [{"valid_lanes": 16, "mt_index": 0}],
+      "D": [],
+    }
+  )
+  fx["edges_rows"].sort(key=lambda r: (int(r["edge"]), int(r["instance"])))
   fx["stall_rows"].append(
     {
       "run": fx["expected_run"],
@@ -1516,6 +1538,8 @@ def test_v4_22_ce_shared_window_outbound_forgery_and_zero_cancel() -> None:
         )
         er1["compute"].append({"valid_lanes": 16, "mt_index": 4})
         er1["D"].append({"logical_chain": 0, "am_bank": 0})
+      elif r["edge"] == 195:
+        er1["compute"].append({"valid_lanes": 16, "mt_index": 0})
   fx["edges_rows"].sort(key=lambda r: (int(r["edge"]), int(r["instance"])))
   fx["stall_rows"].sort(key=lambda r: (int(r["edge"]), int(r["instance"])))
   fx["w1_rows"].sort(key=lambda r: int(r["edge"]))
@@ -1544,6 +1568,9 @@ def test_v4_22_ce_shared_window_outbound_forgery_and_zero_cancel() -> None:
     if r["edge"] in (45, 46) and r["source_delivery_kind"] == "preload_mac":
       r["active_mask"] = "0x0"
       r["effective_work"] = 0
+  for r in fx["edges_rows"]:
+    if r["edge"] in (45, 46):
+      r["compute"] = []
   rep = _run_diag(fx)
   assert rep["integrity_verdict"] == "PASS"
   assert rep["capability_verdict"] == "FAIL"

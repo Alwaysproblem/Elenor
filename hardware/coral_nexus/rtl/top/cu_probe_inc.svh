@@ -1189,6 +1189,21 @@ logic                    cncu_v4_pe_group [V4_PROBE_INST][`NUM_BLK] /*verilator 
 logic [31:0]             cncu_v4_pe_ggen [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
 logic [5:0]              cncu_v4_pe_block [V4_PROBE_INST][`NUM_BLK] /*verilator public_flat*/;
 
+`ifdef CN_CU_MULTI
+wire        cncu_v4_chain_started [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [31:0] cncu_v4_chain_tag     [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire [5:0]  cncu_v4_chain_num     [CONTEXT_COUNT][4] /*verilator public_flat*/;
+wire        cncu_v4_chain_bank    [CONTEXT_COUNT][4] /*verilator public_flat*/;
+for (genvar v4c = 0; v4c < CONTEXT_COUNT; v4c++) begin : g_v4_probe_chain_tbl
+  for (genvar v4s = 0; v4s < 4; v4s++) begin : g_v4_probe_chain_slot
+    assign cncu_v4_chain_started[v4c][v4s] = u_cu_issue.active[v4c] && u_cu_issue.started[v4c][v4s];
+    assign cncu_v4_chain_tag[v4c][v4s]     = u_cu_issue.chain_tags[v4c][v4s];
+    assign cncu_v4_chain_num[v4c][v4s]     = u_cu_issue.chain_numbers[v4c][v4s];
+    assign cncu_v4_chain_bank[v4c][v4s]    = u_cu_issue.chain_banks[v4c][v4s];
+  end
+end
+`endif
+
 `ifndef CN_CU_MULTI
 // N=1 operand store, VME returns, and real MT drain (zvtCtrl.isMv2Rvv) taps.
 wire        cncu_v4_n1_fill_fire /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_fire;
@@ -1206,6 +1221,8 @@ wire [5:0]  cncu_v4_n1_l_block /*verilator public_flat*/ = `CU_BACKEND.u_operand
 wire [4:0]  cncu_v4_n1_l_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_row;
 wire [2:0]  cncu_v4_n1_l_word /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_word;
 wire [31:0] cncu_v4_n1_l_data /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_data;
+wire [31:0] cncu_v4_n1_l_slice /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_slice;
+wire [63:0] cncu_v4_n1_l_incarnation /*verilator public_flat*/ = `CU_BACKEND.u_operands.l_incarnation;
 wire        cncu_v4_n1_fill_group /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_group_i;
 wire [5:0]  cncu_v4_n1_fill_block /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_block_i;
 wire [4:0]  cncu_v4_n1_fill_row /*verilator public_flat*/ = `CU_BACKEND.u_operands.fill_row_i;
@@ -1234,6 +1251,7 @@ wire        cncu_v4_n1_d_fire /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_f
 wire        cncu_v4_n1_d_bank /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_bank;
 wire [31:0] cncu_v4_n1_d_row /*verilator public_flat*/ = 32'(`CU_BACKEND.vme.cu_d_row);
 wire [31:0] cncu_v4_n1_d_data /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_data;
+wire [31:0] cncu_v4_n1_d_txn /*verilator public_flat*/ = `CU_BACKEND.vme.cu_d_txn;
 logic [5:0]  cncu_v4_n1_d_chain /*verilator public_flat*/;
 logic        cncu_v4_n1_d_ctx /*verilator public_flat*/;
 logic [15:0] cncu_v4_n1_d_gen /*verilator public_flat*/;
@@ -1260,6 +1278,18 @@ end
 // V4-13: Per-PE-block bank and logical chain resolved strictly from n1_parent_q + active started slots.
 logic        cncu_v4_n1_pe_bank [`NUM_BLK] /*verilator public_flat*/;
 logic [5:0]  cncu_v4_n1_pe_chain [`NUM_BLK] /*verilator public_flat*/;
+wire [31:0]  cncu_v4_n1_pe_a [`NUM_BLK][`TE/2*`COMPRATIO] /*verilator public_flat*/;
+wire [31:0]  cncu_v4_n1_pe_b [`NUM_BLK][`TE/2] /*verilator public_flat*/;
+for (genvar v4pb = 0; v4pb < `NUM_BLK; v4pb++) begin : g_v4_n1_pe_ab
+  for (genvar v4i = 0; v4i < `TE/2*`COMPRATIO; v4i++) begin : g_v4_n1_pe_a
+    assign cncu_v4_n1_pe_a[v4pb][v4i] =
+        `CU_BACKEND.vme.zvtPeArray.peBlkID[v4pb].peBlock.blkCmd.vaInfo.va[v4i];
+  end
+  for (genvar v4j = 0; v4j < `TE/2; v4j++) begin : g_v4_n1_pe_b
+    assign cncu_v4_n1_pe_b[v4pb][v4j] =
+        `CU_BACKEND.vme.zvtPeArray.peBlkID[v4pb].peBlock.blkCmd.vbInfo.vb[v4j];
+  end
+end
 for (genvar v4pb = 0; v4pb < `NUM_BLK; v4pb++) begin : g_v4_n1_pe_meta
   wire [63:0] ptag = `CU_BACKEND.vme.zvtPeArray.peBlkID[v4pb].peBlock.blkCmd.vaInfo.rob_tag;
   wire [4:0]  pslot = ptag[4:0];
@@ -1384,8 +1414,14 @@ for (genvar v4p = 0; v4p < V4_PROBE_INST; v4p++) begin : g_v4_probe_inst
       cncu_v4_pe_block[v4p][v4b] = 6'd0;
       for (int v4j = 0; v4j < cu_r5_slice_pkg::MAC_RECEIPTS; v4j++) begin
         if (sb_preload_hit[v4j]) begin
-          cncu_v4_pe_group[v4p][v4b] = `V4_OP.sb_q[v4j].group_id;
-          cncu_v4_pe_ggen[v4p][v4b]  = `V4_OP.sb_q[v4j].group_gen;
+          automatic logic exp_g;
+          exp_g = `V4_OP.sb_q[v4j].consumed
+                      ? `V4_OP.sb_q[v4j].group_id
+                      : (`V4_OP.sb_q[v4j].first_group ^ `V4_OP.sb_q[v4j].fragment.slice_index[0]);
+          cncu_v4_pe_group[v4p][v4b] = exp_g;
+          cncu_v4_pe_ggen[v4p][v4b]  = `V4_OP.sb_q[v4j].consumed
+                                           ? `V4_OP.sb_q[v4j].group_gen
+                                           : `V4_OP.group_gen_q[exp_g];
           cncu_v4_pe_block[v4p][v4b] = `V4_OP.sb_q[v4j].fragment.block_id;
         end
       end

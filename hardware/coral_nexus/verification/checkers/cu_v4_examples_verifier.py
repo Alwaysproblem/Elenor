@@ -15,7 +15,9 @@ Strictly zero `dlopen` of `libcn_cosim.so` and zero Docker execution during `ver
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -62,6 +64,7 @@ from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import (
   iter_v4_probe_stream,
 )
 from hardware.coral_nexus.verification.checkers.cu_v4_regrade import regrade_v4_pair
+from hardware.coral_nexus.verification.checkers.rvv_at06_check import _read_falu_uop_stream
 from hardware.coral_nexus.verification.matrix.cu_v4_functional_matrix import (
   DEFAULT_MATRIX,
   all_matrix_rows,
@@ -88,6 +91,10 @@ from pipeline_validator.cosim.run import REPO_ROOT, CosimInputError
 from pipeline_validator.package import PackageError, parse_strict
 from pipeline_validator.package.cu_policy_contract import validate_v4_policy
 from pipeline_validator.package.cu_progress import report_digest
+
+REQUIRED_G1_CHECKS: dict[str, int] = dict(
+  importlib.import_module("hardware.coral_nexus.verification.gates").REQUIRED_G1_CHECKS
+)
 
 WITNESS_SCHEMA = "cn_cu_v4_run_witness/v1"
 PREPARE_SCHEMA = "cn_cu_v4_prepare_manifest/v1"
@@ -1394,6 +1401,99 @@ def _extract_pipe_control_milestones(
   }
 
 
+def _verify_cap_outputs_and_flags(
+  root: Path,
+  cap_dir: Path,
+  *,
+  label: str,
+  expected_outputs_sha256: Mapping[str, str] | None,
+  expected_flags: Mapping[str, Mapping[str, int]] | None,
+  expected_dir_rel: str | None = None,
+) -> dict[str, Any]:
+  """R03: Independently re-verify raw output binaries and FP flags against oracle & window streams."""
+  rep_p = cap_dir / "report.json"
+  rep: dict[str, Any] | None = _read_json_strict(rep_p) if rep_p.is_file() else None
+  nw = _read_json_strict(cap_dir / "normal/window.json")
+  pw = _read_json_strict(cap_dir / "passive/window.json")
+  rep_outs: Mapping[str, Any] | None = None
+  if rep is not None:
+    ro = rep.get("outputs")
+    if not isinstance(ro, Mapping) or not ro:
+      raise VerifierError("FAIL", f"{label}: report.json missing outputs mapping")
+    rep_outs = ro
+  exp_dir = (root / expected_dir_rel) if expected_dir_rel else None
+  if expected_outputs_sha256 is not None:
+    out_names = sorted(expected_outputs_sha256.keys())
+  elif rep_outs is not None:
+    out_names = sorted(rep_outs.keys())
+  else:
+    nw_outs = nw.get("outputs")
+    if not isinstance(nw_outs, Mapping) or not nw_outs:
+      raise VerifierError("FAIL", f"{label}: normal/window.json missing outputs mapping")
+    out_names = sorted(nw_outs.keys())
+  if rep_outs is not None and set(out_names) != set(rep_outs.keys()):
+    raise VerifierError("FAIL", f"{label}: report outputs {sorted(rep_outs)} != expected {out_names}")
+  verified_shas: dict[str, str] = {}
+  for name in out_names:
+    nb_p = cap_dir / "normal" / f"{name}.bin"
+    pb_p = cap_dir / "passive" / f"{name}.bin"
+    if not nb_p.is_file() or not pb_p.is_file():
+      raise VerifierError("INCOMPLETE", f"{label}: missing raw output binary {name}.bin")
+    n_bytes = nb_p.read_bytes()
+    p_bytes = pb_p.read_bytes()
+    if n_bytes != p_bytes:
+      raise VerifierError("FAIL", f"{label}: normal/{name}.bin != passive/{name}.bin")
+    sha = _sha256_bytes(n_bytes)
+    if rep_outs is not None and sha != str(rep_outs[name]):
+      raise VerifierError("FAIL", f"{label}: {name}.bin sha256 {sha} != report {rep_outs[name]}")
+    for side_lbl, wdoc in (("normal", nw), ("passive", pw)):
+      w_outs = wdoc.get("outputs") or {}
+      if isinstance(w_outs, Mapping) and name in w_outs:
+        w_val = w_outs[name]
+        w_sha = w_val.get("sha256") if isinstance(w_val, Mapping) else w_val
+        if isinstance(w_sha, str) and w_sha != sha:
+          raise VerifierError("FAIL", f"{label}: {side_lbl} window {name} sha {w_sha} != {sha}")
+    if expected_outputs_sha256 is not None and sha != str(expected_outputs_sha256[name]):
+      raise VerifierError(
+        "FAIL", f"{label}: {name}.bin sha256 {sha} != oracle {expected_outputs_sha256[name]}"
+      )
+    if exp_dir is not None:
+      ref_p = exp_dir / f"{name}.bin"
+      if not ref_p.is_file():
+        raise VerifierError("INCOMPLETE", f"{label}: missing oracle reference {ref_p}")
+      if n_bytes != ref_p.read_bytes():
+        raise VerifierError("FAIL", f"{label}: {name}.bin bytes differ from oracle {ref_p}")
+    verified_shas[name] = sha
+
+  def _norm_flags(rows: Any, src: str) -> dict[int, tuple[int, int]]:
+    if not isinstance(rows, list) or not rows:
+      raise VerifierError("FAIL", f"{label}: {src} missing non-empty flags list")
+    out: dict[int, tuple[int, int]] = {}
+    for r in rows:
+      if not isinstance(r, Mapping) or "ctx_slot" not in r:
+        raise VerifierError("FAIL", f"{label}: malformed flag entry in {src}: {r}")
+      c = int(r["ctx_slot"])
+      out[c] = (int(r.get("vme", 0)), int(r.get("rvv", 0)))
+    return out
+
+  f_norm = _norm_flags(nw.get("flags"), "normal/window.json")
+  f_pass = _norm_flags(pw.get("flags"), "passive/window.json")
+  if f_norm != f_pass:
+    raise VerifierError("FAIL", f"{label}: flags mismatch normal={f_norm} passive={f_pass}")
+  if rep is not None:
+    f_rep = _norm_flags(rep.get("flags"), "report.json")
+    if f_rep != f_norm:
+      raise VerifierError("FAIL", f"{label}: flags mismatch report={f_rep} normal={f_norm}")
+  if expected_flags is not None:
+    want = {int(k): (int(v["vme"]), int(v["rvv"])) for k, v in expected_flags.items()}
+    if f_norm != want:
+      raise VerifierError("FAIL", f"{label}: hardware flags {f_norm} != oracle {want}")
+  return {
+    "outputs_sha256": verified_shas,
+    "flags": {str(k): {"vme": v[0], "rvv": v[1]} for k, v in sorted(f_norm.items())},
+  }
+
+
 def _check_four_mac_raw(
   root: Path,
   row_spec: Mapping[str, Any],
@@ -1436,6 +1536,17 @@ def _check_four_mac_raw(
     raise VerifierError("FAIL", f"FOUR_MAC default raw regrade failed: {diag_def.get('blockers')}")
   if int(diag_def["concurrency"]["all_n_mac_count"]) <= 0:
     raise VerifierError("FAIL", "FOUR_MAC default has zero same-edge 4-instance MAC beats")
+  ora_sha = meta.get("oracle_outputs_sha256")
+  ora_flags = meta.get("oracle_flags")
+  exp_dir_rel = meta.get("expected_dir")
+  def_num = _verify_cap_outputs_and_flags(
+    root,
+    default_dir,
+    label="FOUR_MAC/default_2plus2",
+    expected_outputs_sha256=ora_sha,
+    expected_flags=ora_flags,
+    expected_dir_rel=exp_dir_rel,
+  )
 
   # 2. Slot-swap uninjected 2+2
   swap_dir = base / "slot_swap_2plus2"
@@ -1457,6 +1568,14 @@ def _check_four_mac_raw(
   )
   if diag_swap["integrity_verdict"] != "PASS" or diag_swap["capability_verdict"] != "PASS":
     raise VerifierError("FAIL", f"FOUR_MAC slot_swap raw regrade failed: {diag_swap.get('blockers')}")
+  _verify_cap_outputs_and_flags(
+    root,
+    swap_dir,
+    label="FOUR_MAC/slot_swap_2plus2",
+    expected_outputs_sha256=ora_sha,
+    expected_flags=ora_flags,
+    expected_dir_rel=exp_dir_rel,
+  )
 
   # 3. Reverse submit [1, 0] uninjected 2+2
   rev_dir = base / "reverse_submit_2plus2"
@@ -1481,6 +1600,14 @@ def _check_four_mac_raw(
   )
   if diag_rev["capability_verdict"] != "PASS" or ctrl_rev["verdict"] != "PASS":
     raise VerifierError("FAIL", f"FOUR_MAC reverse_submit failed: {ctrl_rev}")
+  _verify_cap_outputs_and_flags(
+    root,
+    rev_dir,
+    label="FOUR_MAC/reverse_submit_2plus2",
+    expected_outputs_sha256=ora_sha,
+    expected_flags=ora_flags,
+    expected_dir_rel=exp_dir_rel,
+  )
 
   # 4. Context-scoped single-side backpressure control (injected=True, baseline purity preserved!)
   bp_dir = base / "single_side_backpressure_2plus2"
@@ -1517,6 +1644,14 @@ def _check_four_mac_raw(
     or ctrl_bp["verdict"] != "PASS"
   ):
     raise VerifierError("FAIL", f"FOUR_MAC single_side_backpressure failed: {ctrl_bp}")
+  _verify_cap_outputs_and_flags(
+    root,
+    bp_dir,
+    label="FOUR_MAC/single_side_backpressure_2plus2",
+    expected_outputs_sha256=ora_sha,
+    expected_flags=ora_flags,
+    expected_dir_rel=exp_dir_rel,
+  )
 
   return {
     "verdict": "PASS",
@@ -1526,6 +1661,7 @@ def _check_four_mac_raw(
     "reverse_submit_all_n_mac_count": int(diag_rev["concurrency"]["all_n_mac_count"]),
     "reverse_submit_control": ctrl_rev["verdict"],
     "backpressure_control": ctrl_bp["verdict"],
+    "numerics": def_num,
   }
 
 
@@ -1577,6 +1713,14 @@ def _check_triple_lmd_raw(
         raise VerifierError(
           "FAIL", f"{row_spec['id']}/{sub_name}: instance {inst} missing triple LMD witness"
         )
+    sub_num = _verify_cap_outputs_and_flags(
+      root,
+      sub_dir,
+      label=f"{row_spec['id']}/{sub_name}",
+      expected_outputs_sha256=sub_cfg.get("oracle_outputs_sha256"),
+      expected_flags=sub_cfg.get("oracle_flags"),
+      expected_dir_rel=sub_cfg.get("expected_dir"),
+    )
     sub_results[sub_name] = {
       "l1_verdict": diag["level1_input_double_buffer"]["verdict"],
       "triple_by_inst": {
@@ -1585,6 +1729,7 @@ def _check_triple_lmd_raw(
       "md_by_inst": {
         str(i): len(diag["per_instance_md"]["by_instance"][str(i)]["md_edges"]) for i in req_insts
       },
+      "numerics": sub_num,
     }
   return {"verdict": "PASS", "instances": req_insts, "subcases": sub_results}
 
@@ -1619,6 +1764,8 @@ def _check_cancel_reset_raw(
       cdir / "passive/edges.jsonl", seen_inodes, f"{row_spec['id']}/{cp}/passive/edges"
     )
     _check_regular_no_alias(cdir / "report.json", seen_inodes, f"{row_spec['id']}/{cp}/report.json")
+    man_objs: dict[str, dict[str, Any]] = {}
+    win_objs: dict[str, dict[str, Any]] = {}
     for side in ("normal", "passive"):
       man_p = cdir / side / "manifest.json"
       if not man_p.is_file():
@@ -1627,6 +1774,7 @@ def _check_cancel_reset_raw(
         )
       _check_regular_no_alias(man_p, seen_inodes, f"{row_spec['id']}/{cp}/{side}/manifest.json")
       m_obj = _read_json_strict(man_p)
+      man_objs[side] = m_obj
       nonce = m_obj.get("nonce")
       if not isinstance(nonce, str) or not nonce:
         raise VerifierError(
@@ -1639,6 +1787,31 @@ def _check_cancel_reset_raw(
       if prev is not None and prev != man_res:
         raise VerifierError("input_error", f"R6 duplicate cancel nonce {nonce!r} ({prev} vs {man_res})")
       seen_nonces[nonce] = man_res
+      win_p = cdir / side / "window.json"
+      if not win_p.is_file():
+        raise VerifierError(
+          "INCOMPLETE", f"{row_spec['id']}/{cp}: missing required {side}/window.json: {win_p}"
+        )
+      _check_regular_no_alias(win_p, seen_inodes, f"{row_spec['id']}/{cp}/{side}/window.json")
+      win_objs[side] = _read_json_strict(win_p)
+      ret_p = cdir / side / "retirements.jsonl"
+      if not ret_p.is_file():
+        raise VerifierError(
+          "INCOMPLETE", f"{row_spec['id']}/{cp}: missing required {side}/retirements.jsonl: {ret_p}"
+        )
+      _check_regular_no_alias(ret_p, seen_inodes, f"{row_spec['id']}/{cp}/{side}/retirements.jsonl")
+    if (cdir / "normal/retirements.jsonl").read_bytes() != (
+      cdir / "passive/retirements.jsonl"
+    ).read_bytes():
+      raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: normal vs passive retirements.jsonl diverged")
+    if win_objs["normal"].get("closed") is not True or win_objs["passive"].get("closed") is not True:
+      raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: normal/passive window not closed")
+    if (
+      win_objs["normal"].get("incomplete") is not None or win_objs["passive"].get("incomplete") is not None
+    ):
+      raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: normal/passive window marked incomplete")
+    if win_objs["normal"].get("flags") != win_objs["passive"].get("flags"):
+      raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: normal vs passive window flags diverged")
     raw_rep = _read_json_strict(cdir / "report.json")
     if {k: v for k, v in n_svc.items() if k != "sim_session_ids"} != {
       k: v for k, v in p_svc.items() if k != "sim_session_ids"
@@ -1646,14 +1819,142 @@ def _check_cancel_reset_raw(
       raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: normal vs passive services diverged")
     if p_svc.get("same_dut_continuous") is not True or p_svc.get("port_reset_called") is not False:
       raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: not continuous same-DUT without port.reset")
+
+    # R01 (P0): Read actual Gen-2 output `.bin` files on BOTH normal and passive sides, verify
+    # byte-for-byte parity, services/window SHA-256 parity, and independent oracle parity!
+    exp_sha_map = p_svc.get("gen2_result", {}).get("output_sha256")
+    if not isinstance(exp_sha_map, Mapping) or not exp_sha_map:
+      raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: missing gen2_result.output_sha256")
+    win_n_out = win_objs["normal"].get("outputs") or {}
+    win_p_out = win_objs["passive"].get("outputs") or {}
+    if dict(win_n_out) != dict(exp_sha_map) or dict(win_p_out) != dict(exp_sha_map):
+      raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: window.json outputs diverged from services.json")
+    actual_y_by_side: dict[str, dict[str, bytes]] = {"normal": {}, "passive": {}}
+    for out_name, exp_sha in sorted(exp_sha_map.items()):
+      for side in ("normal", "passive"):
+        yp = cdir / side / f"{out_name}.bin"
+        if not yp.is_file():
+          raise VerifierError(
+            "INCOMPLETE", f"{row_spec['id']}/{cp}: missing required Gen-2 output {side}/{out_name}.bin"
+          )
+        _check_regular_no_alias(yp, seen_inodes, f"{row_spec['id']}/{cp}/{side}/{out_name}.bin")
+        raw_b = yp.read_bytes()
+        actual_y_by_side[side][out_name] = raw_b
+        got_sha = hashlib.sha256(raw_b).hexdigest()
+        if got_sha != str(exp_sha):
+          # Locate exact first differing byte against the peer side if peer matches exp_sha.
+          peer = "passive" if side == "normal" else "normal"
+          peer_p = cdir / peer / f"{out_name}.bin"
+          diff_detail = f"sha256 {got_sha[:12]} != expected {str(exp_sha)[:12]}"
+          if peer_p.is_file():
+            peer_b = peer_p.read_bytes()
+            fdiff = next(
+              (i for i in range(min(len(raw_b), len(peer_b))) if raw_b[i] != peer_b[i]),
+              min(len(raw_b), len(peer_b)) if len(raw_b) != len(peer_b) else None,
+            )
+            if fdiff is not None and fdiff < min(len(raw_b), len(peer_b)):
+              diff_detail += (
+                f", first_diff_byte={fdiff} (got 0x{raw_b[fdiff]:02x}, expected 0x{peer_b[fdiff]:02x})"
+              )
+          raise VerifierError(
+            "FAIL", f"{row_spec['id']}/{cp}: Gen-2 output {side}/{out_name}.bin mismatch ({diff_detail})"
+          )
+      nb, pb = actual_y_by_side["normal"][out_name], actual_y_by_side["passive"][out_name]
+      if nb != pb:
+        fdiff = next((i for i in range(min(len(nb), len(pb))) if nb[i] != pb[i]), min(len(nb), len(pb)))
+        raise VerifierError(
+          "FAIL", f"{row_spec['id']}/{cp}: normal vs passive {out_name}.bin diverged at byte {fdiff}"
+        )
+
+    # Independent Gen-2 oracle + full manifest/flags/boundary check when gen2_inputs exist (R01/R02)
+    g2_in_dir = cdir / "gen2_inputs"
+    p_man = man_objs["passive"]
+    if g2_in_dir.is_dir() or "oracle_spec" in p_man or "library_sha256" in p_man:
+      for req_k in ("library_sha256", "elf_sha256", "inputs_sha256", "oracle_spec"):
+        if req_k not in p_man or not p_man[req_k]:
+          raise VerifierError(
+            "INCOMPLETE", f"{row_spec['id']}/{cp}: cancel passive/manifest.json missing {req_k}"
+          )
+      if not g2_in_dir.is_dir():
+        raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: missing gen2_inputs/ directory")
+      in_shas = p_man["inputs_sha256"]
+      flat_g2_in: dict[str, bytes] = {}
+      for in_k, exp_in_sha in sorted(in_shas.items()):
+        ip = g2_in_dir / f"{in_k}.bin"
+        if not ip.is_file():
+          raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: missing gen2_inputs/{in_k}.bin")
+        _check_regular_no_alias(ip, seen_inodes, f"{row_spec['id']}/{cp}/gen2_inputs/{in_k}.bin")
+        ib = ip.read_bytes()
+        if hashlib.sha256(ib).hexdigest() != str(exp_in_sha):
+          raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: gen2_inputs/{in_k}.bin SHA-256 mismatch")
+        flat_g2_in[in_k] = ib
+      # Normalize single-context `ctx0_A` / `A` keys for `_eval_arch_oracle_spec`.
+      eval_in = dict(flat_g2_in)
+      if "A" not in eval_in and "ctx0_A" in eval_in:
+        eval_in["A"] = eval_in["ctx0_A"]
+        eval_in["B"] = eval_in["ctx0_B"]
+      exp_by_ctx = _eval_arch_oracle_spec(p_man["oracle_spec"], eval_in, cdir)
+      for c_idx, exp_obj in sorted(exp_by_ctx.items()):
+        exp_y = exp_obj.outputs["Y"]
+        out_key = f"ctx{c_idx}_Y" if f"ctx{c_idx}_Y" in actual_y_by_side["passive"] else "Y"
+        got_y = actual_y_by_side["passive"].get(out_key)
+        if got_y is None:
+          raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: missing Gen-2 output for ctx{c_idx}")
+        if got_y != exp_y:
+          fdiff = next(
+            (i for i in range(min(len(got_y), len(exp_y))) if got_y[i] != exp_y[i]),
+            min(len(got_y), len(exp_y)),
+          )
+          raise VerifierError(
+            "FAIL",
+            f"{row_spec['id']}/{cp}: independent oracle mismatch for owner ctx{c_idx} ({out_key}) at "
+            f"byte {fdiff} (got 0x{got_y[fdiff]:02x}, expected 0x{exp_y[fdiff]:02x})",
+          )
+      # Verify real non-empty Gen-2 per-owner flags and boundary.json on both sides.
+      g2_flags = win_objs["passive"].get("flags")
+      if not isinstance(g2_flags, list) or len(g2_flags) != len(exp_by_ctx):
+        raise VerifierError(
+          "FAIL", f"{row_spec['id']}/{cp}: expected {len(exp_by_ctx)} Gen-2 flag rows, got {g2_flags!r}"
+        )
+      flags_by_ctx = {int(f["ctx_slot"]): f for f in g2_flags if isinstance(f, Mapping) and "ctx_slot" in f}
+      for c_idx, exp_obj in sorted(exp_by_ctx.items()):
+        frow = flags_by_ctx.get(c_idx)
+        if (
+          frow is None
+          or int(frow.get("vme", -1)) != int(exp_obj.vme_flags)
+          or int(frow.get("rvv", -1)) != int(exp_obj.rvv_flags)
+        ):
+          raise VerifierError(
+            "FAIL",
+            f"{row_spec['id']}/{cp}: Gen-2 flags mismatch for ctx{c_idx}: got {frow!r}, "
+            f"expected vme={exp_obj.vme_flags} rvv={exp_obj.rvv_flags}",
+          )
+      for side in ("normal", "passive"):
+        bp = cdir / side / "boundary.json"
+        if not bp.is_file():
+          raise VerifierError("INCOMPLETE", f"{row_spec['id']}/{cp}: missing {side}/boundary.json")
+        _check_regular_no_alias(bp, seen_inodes, f"{row_spec['id']}/{cp}/{side}/boundary.json")
+        b_obj = _read_json_strict(bp)
+        man_sha = _sha256_file(cdir / side / "manifest.json")
+        if b_obj.get("session") != man_sha:
+          raise VerifierError(
+            "FAIL", f"{row_spec['id']}/{cp}: {side}/boundary.json session digest mismatch"
+          )
+
     drain_ack = int(p_svc["cancel_reuse_anchors"]["reset_phases"]["DRAIN"])
-    g1_ow, g2_ow, move_keys, ev_over = native_cu._v4_read_w6_owner_stats(
-      cdir / "passive/edges.jsonl",
-      p_svc["gen1_owners"],
-      p_svc["gen2_owners"],
-      p_svc["window_edges"],
-      drain_ack_edge=drain_ack,
-    )
+    try:
+      g1_ow, g2_ow, move_keys, ev_over = native_cu._v4_read_w6_owner_stats(
+        cdir / "passive/edges.jsonl",
+        p_svc["gen1_owners"],
+        p_svc["gen2_owners"],
+        p_svc["window_edges"],
+        drain_ack_edge=drain_ack,
+        manifest_path=cdir / "passive/manifest.json",
+        mfe_w6_path=cdir / "passive/probe/mfe_w6.jsonl",
+        require_trailer=True,
+      )
+    except CaptureError as exc:
+      raise VerifierError(exc.verdict, f"{row_spec['id']}/{cp}: {exc}") from exc
     recomputed = dict(p_svc)
     recomputed["sim_session_ids"] = raw_rep.get("sim_session_ids")
     recomputed["gen1_owners"] = g1_ow
@@ -1662,7 +1963,10 @@ def _check_cancel_reset_raw(
     recomputed["immutability"] = dict(p_svc["immutability"], ev_done_overwritten=ev_over)
     recomputed["paired_normal_passive_checked"] = True
     recomputed["paired_normal_passive_equal"] = True
-    grade = cu_terminal_credits.check_v4_cancel_reset_reuse(recomputed)
+    try:
+      grade = cu_terminal_credits.check_v4_cancel_reset_reuse(recomputed)
+    except CaptureError as exc:
+      raise VerifierError(exc.verdict, f"{row_spec['id']}/{cp}: {exc}") from exc
     if grade.get("verdict") != "PASS":
       raise VerifierError("FAIL", f"{row_spec['id']}/{cp}: check_v4_cancel_reset_reuse failed: {grade}")
     echoes = p_svc["late_echoes"]
@@ -2125,6 +2429,74 @@ def _replay_w1_refusal(root: Path, w: Mapping[str, Any], label: str) -> dict[str
   raise VerifierError("FAIL", f"{label}: unsupported w1 replay kind {kind!r}")
 
 
+def _pair_falu_uops_for_owner(
+  cap_dir: Path, *, instances: int, ctx_slot: int, require_nonzero_mask: bool = True
+) -> list[dict[str, Any]]:
+  """Strict 1-to-1 pairing of `rvv_falu_uop.jsonl` issue/return records for a given owner context."""
+  _ = instances
+  passive = cap_dir / "passive"
+  win = _read_json_strict(passive / "window.json")
+  status_map = win.get("status")
+  if isinstance(status_map, Mapping) and "0" in status_map:
+    last_edge = int(status_map["0"]["posedge_count"])
+  elif "last_edge" in win:
+    last_edge = int(win["last_edge"])
+  else:
+    raise VerifierError("INCOMPLETE", f"missing posedge_count/last_edge in {passive / 'window.json'}")
+  try:
+    _hdr, uop_rows = _read_falu_uop_stream(
+      passive / "probe/rvv_falu_uop.jsonl",
+      expected_rs_lanes=2,
+      expected_last_edge=last_edge,
+    )
+  except CaptureError as exc:
+    raise VerifierError(exc.verdict, str(exc)) from exc
+  open_uops: dict[tuple[int, int, int, int, int, int], dict[str, Any]] = {}
+  paired: list[dict[str, Any]] = []
+  for row in uop_rows:
+    if int(row["ctx_slot"]) != ctx_slot:
+      continue
+    ev = str(row["event"])
+    key = (
+      int(row["ctx_slot"]),
+      int(row["ctx_generation"]),
+      int(row["op_seq"]),
+      int(row["rob_entry"]),
+      int(row["uop_idx"]),
+      int(row["uop_type"]),
+    )
+    edge = int(row["edge"])
+    abm = int(row["active_byte_mask"])
+    if ev == "issue":
+      if key in open_uops:
+        raise VerifierError("FAIL", f"{cap_dir}: duplicate FALU uop issue for key {key}")
+      open_uops[key] = {"issue_edge": edge, "active_byte_mask": abm, "unit": int(row["unit"])}
+    elif ev == "return":
+      iss = open_uops.pop(key, None)
+      if iss is None:
+        raise VerifierError("FAIL", f"{cap_dir}: orphan FALU uop return for key {key}")
+      if edge < int(iss["issue_edge"]):
+        raise VerifierError(
+          "FAIL", f"{cap_dir}: FALU uop return ({edge}) before issue ({iss['issue_edge']})"
+        )
+      if abm != int(iss["active_byte_mask"]):
+        raise VerifierError("FAIL", f"{cap_dir}: FALU uop active_byte_mask mismatch on {key}")
+      if require_nonzero_mask and abm == 0:
+        continue
+      paired.append(
+        {
+          "key": key,
+          "uop_type": key[5],
+          "issue_edge": int(iss["issue_edge"]),
+          "return_edge": edge,
+          "active_byte_mask": abm,
+        }
+      )
+  if open_uops:
+    raise VerifierError("FAIL", f"{cap_dir}: unreturned FALU uops for ctx{ctx_slot}: {len(open_uops)}")
+  return paired
+
+
 def _check_last_use_raw(
   root: Path,
   row_spec: Mapping[str, Any],
@@ -2133,7 +2505,7 @@ def _check_last_use_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Re-verify P2-01 N=3 peer wake (regrade + oracle + W1 quota), C022 Python replay & Ex5 no-release."""
+  """Re-verify P2-01 N=3 peer wake (real RVV tail + matched whole-Task control + W1 quota), C022 & Ex5."""
   base = root / str(row_spec["raw_relpath"])
   if not base.is_dir():
     raise VerifierError("INCOMPLETE", f"missing last_use raw directory: {base}")
@@ -2153,14 +2525,123 @@ def _check_last_use_raw(
   launch_w = _prepare_launch_from_root(
     scen_doc, scen_p, root, root / "configs/cu_c2_n3.yaml", root / "builds_sync/v4_n3/libcn_cosim.so"
   )
-  exp_w = _eval_arch_oracle_spec({"kind": "end_scope_2chain", "pins": [0, 1]}, launch_w.inputs, base)
+  oracle_kind = str(meta.get("oracle_kind", "end_scope_2chain"))
+  if oracle_kind == "ex4_matmul_relu":
+    exp_w = _eval_arch_oracle_spec(
+      {
+        "kind": "formal_example",
+        "example": "cu_n4_matmul_relu",
+        "input_spec_id": str(meta.get("input_spec_id", "default_v4_25")),
+        "pins": [0, 1],
+      },
+      launch_w.inputs,
+      base,
+    )
+  else:
+    exp_w = _eval_arch_oracle_spec({"kind": "end_scope_2chain", "pins": [0, 1]}, launch_w.inputs, base)
   rep_w = regrade_v4_pair(launch_w, wake_dir, oracle=_const_oracle(exp_w), verify_published=True)
   w1_rows = _load_w1_rows(wake_dir, rep_w)
   quota_wake = check_v4_last_use_quota(w1_rows, instances=3, require_early_overlap=True)
   if int(quota_wake.get("instances", 0)) != 3 or not quota_wake.get("early_overlap_pairs"):
     raise VerifierError("FAIL", f"last_use n3_peer_wake failed: {quota_wake}")
 
-  # Real offline C022 pure-Python equivalence replay (no hardcoded stub!)
+  # R10: Require real active result-dependent RVV tail overlap (vfmax.vv) + matched whole-Task control.
+  rvv_tail_witness: dict[str, Any] = {"required": oracle_kind == "ex4_matmul_relu"}
+  whole_task_res: dict[str, Any] | None = None
+  if oracle_kind == "ex4_matmul_relu" or meta.get("require_real_rvv_tail") is True:
+    if not (wake_dir / "passive/probe/rvv_falu_uop.jsonl").is_file():
+      raise VerifierError("INCOMPLETE", "R10 n3_peer_wake missing passive/probe/rvv_falu_uop.jsonl")
+    lu_by_own = quota_wake.get("dut_lu_commit_by_owner") or {}
+    ph_by_own = quota_wake.get("dut_phase_open_by_owner") or {}
+    ow_by_tkey = quota_wake.get("owner_by_tkey") or {}
+    a_tkey, b_tkey = quota_wake["early_overlap_pairs"][0]
+    rel_key = str(ow_by_tkey.get(str(a_tkey), ""))
+    woke_key = str(ow_by_tkey.get(str(b_tkey), ""))
+    if not rel_key.startswith("ctx") or not woke_key.startswith("ctx"):
+      raise VerifierError(
+        "FAIL",
+        f"R10 n3_peer_wake could not resolve owner keys for overlap pair "
+        f"({a_tkey}, {b_tkey}): {ow_by_tkey}",
+      )
+    rel_ctx = int(rel_key.split("_")[0].removeprefix("ctx"))
+    a_lu_edge = lu_by_own.get(rel_key)
+    b_ph_edges = ph_by_own.get(woke_key) or []
+    if a_lu_edge is None or not b_ph_edges:
+      raise VerifierError(
+        "FAIL",
+        f"R10 n3_peer_wake missing DUT last-use ({rel_key}={a_lu_edge}) "
+        f"or peer phase open ({woke_key}={b_ph_edges})",
+      )
+    b_phase_open = min(int(e) for e in b_ph_edges)
+    a_falu_uops = _pair_falu_uops_for_owner(
+      wake_dir, instances=3, ctx_slot=rel_ctx, require_nonzero_mask=True
+    )
+    if not a_falu_uops:
+      raise VerifierError("FAIL", f"R10 n3_peer_wake: zero active paired FALU uops for {rel_key}")
+    post_lu_uops = [u for u in a_falu_uops if int(u["return_edge"]) > int(a_lu_edge)]
+    post_peer_open_uops = [u for u in post_lu_uops if int(u["return_edge"]) > b_phase_open]
+    a_last_falu_ret = max(int(u["return_edge"]) for u in a_falu_uops)
+    if not (int(a_lu_edge) < b_phase_open < a_last_falu_ret) or not post_peer_open_uops:
+      raise VerifierError(
+        "FAIL",
+        f"R10 n3_peer_wake lacks active RVV tail overlap after peer phase open: "
+        f"a_lu={a_lu_edge}, b_phase_open={b_phase_open}, a_last_falu_ret={a_last_falu_ret}, "
+        f"post_peer_uops={len(post_peer_open_uops)}",
+      )
+    rvv_tail_witness = {
+      "required": True,
+      "releasing_owner": rel_key,
+      "woken_owner": woke_key,
+      "a_lu_commit_edge": int(a_lu_edge),
+      "b_phase_open_edge": b_phase_open,
+      "a_last_falu_return_edge": a_last_falu_ret,
+      "paired_active_falu_uops": len(a_falu_uops),
+      "uops_active_after_b_phase_open": len(post_peer_open_uops),
+    }
+
+    # Matched whole-Task control (`n3_whole_task`) must block B until A finishes!
+    wt_dir = base / "n3_whole_task"
+    if not wt_dir.is_dir():
+      raise VerifierError("INCOMPLETE", f"R10 missing matched whole-Task control dir: {wt_dir}")
+    _check_capture_dir_hygiene(
+      wt_dir,
+      expected_outputs=("ctx0_Y", "ctx1_Y"),
+      seen_inodes=seen_inodes,
+      seen_nonces=seen_nonces,
+      forbidden_nonces=forbidden_nonces,
+    )
+    check_normal_vs_passive_non_interference(wt_dir / "normal", wt_dir / "passive")
+    wt_scen_p = base / str(meta.get("whole_task_scenario_relpath", "n3_whole_task_scenario.yaml"))
+    wt_scen_doc = yaml.load(wt_scen_p.read_bytes(), Loader=_StrictHwYamlLoader)
+    launch_wt = _prepare_launch_from_root(
+      wt_scen_doc,
+      wt_scen_p,
+      root,
+      root / "configs/cu_c2_n3.yaml",
+      root / "builds_sync/v4_n3/libcn_cosim.so",
+    )
+    rep_wt = regrade_v4_pair(launch_wt, wt_dir, oracle=_const_oracle(exp_w), verify_published=True)
+    wt_w1 = _load_w1_rows(wt_dir, rep_wt)
+    quota_wt = check_v4_last_use_quota(wt_w1, instances=3, require_early_overlap=False)
+    if quota_wt.get("early_overlap_pairs"):
+      raise VerifierError(
+        "FAIL",
+        f"R10 n3_whole_task control unexpectedly showed early overlap: {quota_wt['early_overlap_pairs']}",
+      )
+    if quota_wt.get("dut_lu_commit_by_owner"):
+      raise VerifierError(
+        "FAIL",
+        "R10 n3_whole_task control unexpectedly emitted MATRIX_LAST_USE: "
+        f"{quota_wt['dut_lu_commit_by_owner']}",
+      )
+    whole_task_res = {
+      "verdict": "PASS",
+      "posedge_count": int(rep_wt["posedge_count"]),
+      "early_overlap_pairs": 0,
+      "lu_commits": 0,
+    }
+
+  # Pure-Python 3-cycle Option A hold probe (distinct from full C022 4-scenario equivalence gate!)
   c022_res = _replay_c022_pure_python_equivalence()
 
   # Ex5 two-phase mid-phase no-release check on live formal Ex5 dual capture (strictly unconditional!)
@@ -2196,13 +2677,18 @@ def _check_last_use_raw(
       )
   ex5_no_release = {"checked": True, "verdict": "PASS", "ex5_quota_ok": bool(ex5_quota)}
 
-  return {
+  out_lu: dict[str, Any] = {
     "verdict": "PASS",
     "n3_peer_wake": quota_wake,
     "n3_posedge_count": int(rep_w["posedge_count"]),
+    "rvv_tail_witness": rvv_tail_witness,
+    "python_3cycle_hold_probe": c022_res,
     "c022_equivalence": c022_res,
     "ex5_mid_phase_no_release": ex5_no_release,
   }
+  if whole_task_res is not None:
+    out_lu["n3_whole_task_control"] = whole_task_res
+  return out_lu
 
 
 def _replay_wait_before_producer_audit() -> None:
@@ -2473,6 +2959,273 @@ def _check_at06_rvv_raw(
   return out
 
 
+_REQUIRED_REFUSAL_CONTRACTS: dict[str, dict[str, dict[str, Any]]] = {
+  "repair_p1_02_general_value_dag_and_widen": {
+    "dead_chain_unreachable": {
+      "layer": "package_contract",
+      "category": "PackageError",
+      "reason_code": "CU_DEAD_CHAIN",
+      "replay_kind": "v4_policy_validate",
+    },
+    "joint_event_value_cycle": {
+      "layer": "package_contract",
+      "category": "PackageError",
+      "reason_code": "CU_EVENT_CYCLE",
+      "replay_kind": "v4_policy_validate",
+    },
+    "skipped_narrow_fp32_passthrough": {
+      "layer": "package_contract",
+      "category": "PackageError",
+      "reason_code": "CU_DIRECT_FP32_PASSTHROUGH",
+      "replay_kind": "v4_policy_validate",
+    },
+    "wrong_concat_axis_transpose": {
+      "layer": "package_contract",
+      "category": "PackageError",
+      "reason_code": "CU_OUTPUT_SHAPE",
+      "replay_kind": "v4_policy_validate",
+    },
+    "u32_k_preload_overflow_oom": {
+      "layer": "package_contract",
+      "category": "PackageError",
+      "reason_code": "CU_PRELOAD_OVERFLOW",
+      "replay_kind": "v4_policy_validate",
+    },
+  },
+  "at02a_v4_quota_and_deadlock_controls": {
+    "over_quota_grant": {
+      "layer": "w1_admission",
+      "category": "QUOTA_EXCEEDED",
+      "reason_code": "CU_TASK_LIMIT",
+      "replay_kind": "w1_budget_limit",
+    },
+    "hold_one_wait_two": {
+      "layer": "w1_admission",
+      "category": "DEADLOCK_GUARD",
+      "reason_code": "WAIT_CAPACITY",
+      "replay_kind": "w1_no_partial_reservation",
+    },
+    "cross_owner_cycle": {
+      "layer": "package_contract",
+      "category": "CU_EVENT_CYCLE",
+      "reason_code": "CU_EVENT_CYCLE",
+      "replay_kind": "v4_policy_validate",
+    },
+    "wait_before_producer_or_end": {
+      "layer": "package_contract",
+      "category": "CU_PHASE_ORDER",
+      "reason_code": "CU_PHASE_ORDER",
+      "replay_kind": "v4_policy_validate",
+    },
+    "wait_for_future_release": {
+      "layer": "w1_admission",
+      "category": "DEADLOCK_GUARD",
+      "reason_code": "W1_PREMATURE_ADMIT_REFUSED",
+      "replay_kind": "w1_wait_for_future_release",
+    },
+  },
+  "at01_n2_refusal": {
+    "at01_n2_two_vme_refusal": {
+      "layer": "cabi_bind_attach",
+      "category": "EXEC_TASK_QUOTA",
+      "reason_code": "table_exceeds_12008_bytes_or_1501_words_or_count_cap",
+      "exact_rc": 3,
+      "rc_key": "cabi_attach_rc",
+      "exact_target": "cu_c2_n2",
+    }
+  },
+  "at04_v4_entry_and_move_ownership": {
+    "missing_trusted_table_zero_entry": {
+      "layer": "cabi_entry_gate",
+      "category": "AbiStateError",
+      "reason_code": "CN_ERR_STATE",
+      "exact_rc": 2,
+      "rc_key": "bp_cu_exec_drive_v1_rc",
+      "require_targets": ("cu_c2_n1", "cu_c2_n2", "cu_c2_n3", "cu_c2_n4"),
+    },
+    "bad_move_direction_zero_transfer": {
+      "layer": "package_and_mover_gate",
+      "category": "PackageError",
+      "reason_code": "CU_PERMISSION",
+      "replay_kind": "v4_policy_validate",
+    },
+    "bad_move_carrier_zero_transfer": {
+      "layer": "package_and_mover_gate",
+      "category": "PackageError",
+      "reason_code": "CU_MOVE_CARRIER",
+      "replay_kind": "v4_policy_validate",
+    },
+    "runtime_binding_select_oob_zero_transfer": {
+      "layer": "live_rtl_runtime_fault",
+      "category": "RuntimeRangeFault",
+      "reason_code": "DYNAMIC_BINDING_SELECT_OOB",
+      "live_rtl_kind": "binding_select_oob",
+    },
+    "runtime_bad_token_zero_transfer": {
+      "layer": "live_rtl_runtime_fault",
+      "category": "RuntimeTokenFault",
+      "reason_code": "BAD_DYNAMIC_TOKEN",
+      "live_rtl_kind": "bad_token",
+    },
+    "runtime_write_readonly_zero_transfer": {
+      "layer": "live_rtl_runtime_fault",
+      "category": "RuntimePermissionFault",
+      "reason_code": "WRITE_READONLY_BINDING",
+      "live_rtl_kind": "write_readonly",
+    },
+    "runtime_stale_generation_zero_transfer": {
+      "layer": "live_rtl_runtime_fault",
+      "category": "RuntimeGenerationFault",
+      "reason_code": "STALE_GENERATION_MOVE",
+      "live_rtl_kind": "stale_generation",
+    },
+    "runtime_hold_write_stall_release_single_submit": {
+      "layer": "live_rtl_runtime_control",
+      "category": "StallReleaseSingleSubmit",
+      "reason_code": "HOLD_WRITE_SINGLE_SUBMIT",
+      "live_rtl_kind": "hold_write_stall_release",
+    },
+  },
+}
+
+
+def _check_zero_side_effects_strict(zse: Any, label: str) -> None:
+  """Fail closed on non-zero side-effect counters or False sentinel flags (R06)."""
+  if not isinstance(zse, dict) or not zse:
+    raise VerifierError("FAIL", f"{label}: zero_illegal_side_effects must be non-empty dict")
+  if zse.get("verified") is not True:
+    raise VerifierError("FAIL", f"{label}: zero_illegal_side_effects.verified != true")
+  for zero_key in (
+    "mem_req_count",
+    "posedge_count",
+    "w1_credits_leaked",
+    "illegal_write_count",
+    "unauthorized_move_submits",
+  ):
+    if zero_key in zse:
+      val = zse[zero_key]
+      if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+        raise VerifierError("FAIL", f"{label}: zero_illegal_side_effects.{zero_key}={val!r} != 0")
+  for bool_key in ("hbm_sentinel_intact", "slot_state_untouched", "sentinel_intact"):
+    if bool_key in zse and zse[bool_key] is not True:
+      raise VerifierError(
+        "FAIL", f"{label}: zero_illegal_side_effects.{bool_key}={zse[bool_key]!r} != true"
+      )
+
+
+def _verify_live_rtl_refusal_artifact(
+  base: Path, w: Mapping[str, Any], kind: str, label: str, seen_inodes: dict[tuple[int, int], Path]
+) -> dict[str, Any]:
+  """Independently re-verify raw probe streams & sentinel/control outputs for live RTL refusals (R06)."""
+  live = w.get("live_observed")
+  if not isinstance(live, Mapping):
+    raise VerifierError("FAIL", f"{label}: missing live_observed dict for {kind}")
+  cap_rel = w.get("capture_relpath")
+  if not isinstance(cap_rel, str) or not cap_rel:
+    raise VerifierError("INCOMPLETE", f"{label}: missing capture_relpath for live RTL {kind}")
+  cap_dir = base / cap_rel
+  probe_dir = cap_dir / "probe"
+  req_p = probe_dir / "probe_request.json"
+  if not req_p.is_file():
+    req_p = probe_dir / "request.json"
+  _check_regular_no_alias(req_p, seen_inodes, f"{label}/probe_request.json")
+  req = _read_json_strict(req_p)
+  last_edge = int(live.get("last_edge", -1))
+  if last_edge <= 0:
+    raise VerifierError("FAIL", f"{label}: invalid live_observed.last_edge={last_edge}")
+  mfe_p = probe_dir / "mfe_w6.jsonl"
+  _check_regular_no_alias(mfe_p, seen_inodes, f"{label}/mfe_w6.jsonl")
+  subs = [
+    r
+    for r in iter_v4_probe_stream(
+      mfe_p,
+      stream="mfe_w6",
+      request_bounds=req["streams"]["mfe_w6"],
+      run=str(req["run"]),
+      instances=int(live.get("instances", 4)),
+      last_edge=last_edge,
+    )
+    if r.get("event_kind") == "submit"
+  ]
+
+  if kind == "hold_write_stall_release":
+    if live.get("faulted") is not False or live.get("incomplete") is not None:
+      raise VerifierError("FAIL", f"{label}: stall-release control faulted or incomplete: {live}")
+    out_subs = [r for r in subs if r.get("direction") == "outbound"]
+    if len(subs) != 2 or len(out_subs) != 1:
+      raise VerifierError("FAIL", f"{label}: expected exactly 2 submits (1 outbound), got {len(subs)}")
+    w4_p = probe_dir / "w4_payload.jsonl"
+    _check_regular_no_alias(w4_p, seen_inodes, f"{label}/w4_payload.jsonl")
+    vwr_edges = [
+      int(r["edge"])
+      for r in iter_v4_probe_stream(
+        w4_p,
+        stream="w4_payload",
+        request_bounds=req["streams"]["w4_payload"],
+        run=str(req["run"]),
+        instances=int(live.get("instances", 4)),
+        last_edge=last_edge,
+      )
+      if r.get("path_kind") == "vec_rsp"
+      and int(r.get("visible", 0)) == 1
+      and int(r.get("addr", 0)) >= 0x10400
+    ]
+    if not vwr_edges:
+      raise VerifierError("FAIL", f"{label}: missing visible vector store response in w4_payload.jsonl")
+    held_out_edge = int(out_subs[0]["edge"])
+    held_wr_edge = max(vwr_edges)
+    base_out_edge = int(live.get("base_outbound_submit_edge", -1))
+    if base_out_edge <= 0 or held_out_edge < base_out_edge + 30 or held_out_edge <= held_wr_edge:
+      raise VerifierError(
+        "FAIL",
+        f"{label}: hold_write did not stall single outbound submit (held={held_out_edge}, "
+        f"base={base_out_edge}, wr_vis={held_wr_edge})",
+      )
+    yp = cap_dir / "output_Y.bin"
+    _check_regular_no_alias(yp, seen_inodes, f"{label}/output_Y.bin")
+    if _sha256_file(yp) != str(live.get("expected_output_sha256", "")):
+      raise VerifierError("FAIL", f"{label}: stall-release output_Y.bin SHA-256 mismatch")
+    return {
+      "live_rtl_verified": True,
+      "submits": len(subs),
+      "held_out_edge": held_out_edge,
+      "base_out_edge": base_out_edge,
+    }
+
+  # Faulting runtime negative cases: fault cleanly (not timeout), keep sentinel intact, zero submits.
+  if live.get("faulted") is not True or live.get("incomplete") is not None:
+    raise VerifierError("FAIL", f"{label}: runtime negative did not fault cleanly: {live}")
+  yp = cap_dir / "sentinel_Y.bin"
+  _check_regular_no_alias(yp, seen_inodes, f"{label}/sentinel_Y.bin")
+  exp_sent = bytes.fromhex(str(live.get("expected_sentinel_hex", "")))
+  if not exp_sent or yp.read_bytes() != exp_sent:
+    raise VerifierError("FAIL", f"{label}: sentinel_Y.bin corrupted or missing expected_sentinel_hex")
+  if kind in ("binding_select_oob", "bad_token"):
+    if not all(r.get("direction") == "inbound" and int(r.get("byte_length", -1)) == 2 for r in subs):
+      raise VerifierError("FAIL", f"{label}: unauthorized mfe_w6 submits on {kind}: {subs}")
+    if kind == "binding_select_oob":
+      # Also verify paired valid selector=0 and selector=1 controls produced distinct exact outputs!
+      ctrls = live.get("valid_controls")
+      if not isinstance(ctrls, Mapping) or "sel0" not in ctrls or "sel1" not in ctrls:
+        raise VerifierError("FAIL", f"{label}: missing valid_controls sel0/sel1 for binding_select_oob")
+      s0_sha = str(ctrls["sel0"].get("output_sha256", ""))
+      s1_sha = str(ctrls["sel1"].get("output_sha256", ""))
+      if (
+        not s0_sha
+        or not s1_sha
+        or s0_sha == s1_sha
+        or ctrls["sel0"].get("verdict") != "PASS"
+        or ctrls["sel1"].get("verdict") != "PASS"
+      ):
+        raise VerifierError("FAIL", f"{label}: invalid or aliased valid_controls: {ctrls}")
+  elif kind in ("write_readonly", "stale_generation"):
+    if subs:
+      raise VerifierError("FAIL", f"{label}: {kind} emitted unexpected mfe_w6 submits: {subs}")
+  else:
+    raise VerifierError("input_error", f"{label}: unsupported live_rtl_kind {kind!r}")
+  return {"live_rtl_verified": True, "submits": len(subs), "sentinel_intact": True}
+
+
 def _check_refusal_evidence(
   root: Path,
   row_spec: Mapping[str, Any],
@@ -2481,7 +3234,7 @@ def _check_refusal_evidence(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Verify Plan §9.3 L489 structured refusal/negative witnesses (plus pure-Python live replay)."""
+  """Verify Plan §9.3 L489 structured refusal/negative witnesses with strict R06 contract enforcement."""
   base = root / str(row_spec["raw_relpath"])
   if not base.is_dir():
     raise VerifierError("INCOMPLETE", f"missing refusal evidence dir: {base}")
@@ -2492,28 +3245,59 @@ def _check_refusal_evidence(
   if not isinstance(cases, list) or not cases:
     raise VerifierError("INCOMPLETE", f"{row_spec['id']}: refusals_index.json has empty refusals list")
 
+  row_id = str(row_spec["id"])
+  contract_map = (arch_spec.get("refusal_contracts") or {}).get(row_id) or _REQUIRED_REFUSAL_CONTRACTS.get(
+    row_id
+  )
+  seen_ids: set[str] = set()
+  for entry in cases:
+    nid = str(entry["id"])
+    if nid in seen_ids:
+      raise VerifierError("FAIL", f"{row_id}: duplicate refusal entry id {nid!r}")
+    seen_ids.add(nid)
+  if isinstance(contract_map, Mapping):
+    req_ids = set(contract_map.keys())
+    if seen_ids != req_ids:
+      raise VerifierError(
+        "FAIL",
+        f"{row_id}: refusal id set mismatch: missing={sorted(req_ids - seen_ids)}, "
+        f"extra={sorted(seen_ids - req_ids)}",
+      )
+
   verified: dict[str, Any] = {}
   for entry in cases:
     nid = str(entry["id"])
+    label = f"{row_id}/{nid}"
     w_p = base / str(entry["witness_relpath"])
-    _check_regular_no_alias(w_p, seen_inodes, f"{row_spec['id']}/{nid}")
+    _check_regular_no_alias(w_p, seen_inodes, label)
     w = _read_json_strict(w_p)
     for req_k in ("layer", "category", "reason_code", "zero_illegal_side_effects"):
       if req_k not in w or not w[req_k]:
-        raise VerifierError("FAIL", f"{row_spec['id']}/{nid}: refusal witness missing §9.3 field {req_k!r}")
-    zse = w["zero_illegal_side_effects"]
-    if not isinstance(zse, dict) or not zse:
-      raise VerifierError(
-        "FAIL", f"{row_spec['id']}/{nid}: zero_illegal_side_effects must be non-empty dict"
-      )
-    if zse.get("verified") is not True:
-      raise VerifierError("FAIL", f"{row_spec['id']}/{nid}: zero_illegal_side_effects.verified != true")
+        raise VerifierError("FAIL", f"{label}: refusal witness missing §9.3 field {req_k!r}")
+    _check_zero_side_effects_strict(w["zero_illegal_side_effects"], label)
+
+    spec_c = contract_map.get(nid) if isinstance(contract_map, Mapping) else None
+    if isinstance(spec_c, Mapping):
+      for ck in ("layer", "category", "reason_code"):
+        if str(w[ck]) != str(spec_c[ck]):
+          raise VerifierError("FAIL", f"{label}: {ck}={w[ck]!r} != pinned {spec_c[ck]!r}")
+
     replay_kind = w.get("python_replay_kind")
     live_obs = w.get("live_observed")
+    live_rtl_kind = spec_c.get("live_rtl_kind") if isinstance(spec_c, Mapping) else w.get("live_rtl_kind")
     replayed_ok = False
-    if replay_kind == "v4_policy_validate":
+    live_rtl_ok = False
+    if live_rtl_kind is not None:
+      _verify_live_rtl_refusal_artifact(base, w, str(live_rtl_kind), label, seen_inodes)
+      live_rtl_ok = True
+    elif replay_kind == "v4_policy_validate":
       pol_p = w_p.parent / str(w["artifact_file"])
       pol_doc = _read_json_strict(pol_p)
+      # Reject byte_length==0 proxy masquerading as dynamic range refusal (R06)!
+      if nid == "bad_dynamic_range_zero_transfer":
+        raise VerifierError(
+          "FAIL", f"{label}: static byte_length=0 proxy cannot substitute for dynamic range"
+        )
       cfg_n4 = yaml.safe_load((root / "configs/cu_c2_n4.yaml").read_bytes())
       pol_sha = sha256_hex(canonical_bytes(pol_doc))
       try:
@@ -2523,36 +3307,65 @@ def _check_refusal_evidence(
       except PackageError as exc:
         if exc.code != w["reason_code"]:
           raise VerifierError(
-            "FAIL", f"{row_spec['id']}/{nid}: live policy replay code {exc.code!r} != {w['reason_code']!r}"
+            "FAIL", f"{label}: live policy replay code {exc.code!r} != {w['reason_code']!r}"
           ) from exc
       else:
-        raise VerifierError(
-          "FAIL", f"{row_spec['id']}/{nid}: tampered policy unexpectedly passed validate_v4_policy"
-        )
+        raise VerifierError("FAIL", f"{label}: tampered policy unexpectedly passed validate_v4_policy")
       replayed_ok = True
     elif replay_kind in ("w1_budget_limit", "w1_no_partial_reservation", "w1_wait_for_future_release"):
-      _replay_w1_refusal(root, w, f"{row_spec['id']}/{nid}")
+      _replay_w1_refusal(root, w, label)
       replayed_ok = True
     elif replay_kind is not None:
-      raise VerifierError("FAIL", f"{row_spec['id']}/{nid}: unknown python_replay_kind {replay_kind!r}")
+      raise VerifierError("FAIL", f"{label}: unknown python_replay_kind {replay_kind!r}")
     else:
-      # Fail closed on static JSON stubs lacking both Python replay and real live C-ABI refusal RC!
+      # Fail closed on static JSON stubs lacking both Python replay and exact live C-ABI refusal RC!
       if not isinstance(live_obs, Mapping):
         raise VerifierError(
-          "FAIL",
-          f"{row_spec['id']}/{nid}: unexecuted static refusal stub (missing replay and live_observed)",
+          "FAIL", f"{label}: unexecuted static refusal stub (missing replay and live_observed)"
         )
-      obs_rc = live_obs.get("cabi_attach_rc", live_obs.get("bp_cu_exec_drive_v1_rc"))
-      if not isinstance(obs_rc, int) or obs_rc == 0 or int(live_obs.get("posedge_count", -1)) != 0:
+      rc_key = str(spec_c["rc_key"]) if isinstance(spec_c, Mapping) and "rc_key" in spec_c else None
+      obs_rc = (
+        live_obs.get(rc_key)
+        if rc_key is not None
+        else live_obs.get("cabi_attach_rc", live_obs.get("bp_cu_exec_drive_v1_rc"))
+      )
+      if isinstance(obs_rc, bool) or not isinstance(obs_rc, int) or obs_rc == 0:
+        raise VerifierError("FAIL", f"{label}: invalid live_observed refusal rc: {live_obs}")
+      if isinstance(spec_c, Mapping) and "exact_rc" in spec_c and obs_rc != int(spec_c["exact_rc"]):
         raise VerifierError(
-          "FAIL", f"{row_spec['id']}/{nid}: invalid live_observed refusal evidence: {live_obs}"
+          "FAIL", f"{label}: live_observed rc={obs_rc} != pinned exact_rc={spec_c['exact_rc']}"
         )
+      if int(live_obs.get("posedge_count", -1)) != 0:
+        raise VerifierError("FAIL", f"{label}: live_observed posedge_count != 0: {live_obs}")
+      if isinstance(spec_c, Mapping) and "exact_target" in spec_c:
+        if str(live_obs.get("target")) != str(spec_c["exact_target"]):
+          raise VerifierError(
+            "FAIL", f"{label}: target={live_obs.get('target')!r} != {spec_c['exact_target']!r}"
+          )
+      if isinstance(spec_c, Mapping) and "require_targets" in spec_c:
+        by_t = live_obs.get("by_target")
+        if not isinstance(by_t, Mapping):
+          raise VerifierError("FAIL", f"{label}: missing live_observed.by_target for N=1..4 C-ABI checks")
+        req_t = tuple(spec_c["require_targets"])
+        if set(by_t.keys()) != set(req_t):
+          raise VerifierError(
+            "FAIL", f"{label}: by_target mismatch: {sorted(by_t.keys())} != {list(req_t)}"
+          )
+        for tn in req_t:
+          tr = by_t[tn]
+          if (
+            not isinstance(tr, Mapping)
+            or int(tr.get(rc_key or "bp_cu_exec_drive_v1_rc", -1)) != int(spec_c["exact_rc"])
+            or int(tr.get("posedge_count", -1)) != 0
+          ):
+            raise VerifierError("FAIL", f"{label}: invalid per-target C-ABI refusal on {tn}: {tr}")
     verified[nid] = {
       "layer": w["layer"],
       "category": w["category"],
       "reason_code": w["reason_code"],
       "python_replayed": replayed_ok,
-      "live_cabi_refused": isinstance(live_obs, Mapping),
+      "live_cabi_refused": isinstance(live_obs, Mapping) and not live_rtl_ok,
+      "live_rtl_verified": live_rtl_ok,
     }
   return {"verdict": "PASS", "refusal_count": len(verified), "refusals": verified}
 
@@ -2644,6 +3457,7 @@ def _extract_end_scope_edges(cap_dir: Path, *, ctx_slot: int) -> dict[str, int |
     if last_vse_done is None:
       last_vse_done = last_vse_retire
   p_txn: str | None = None
+  p_submit: int | None = None
   p_done: int | None = None
   for row in _iter_probe_checked(cap_dir, "mfe_w6", instances=4):
     if int(row["owner"]["ctx_slot"]) != ctx_slot:
@@ -2651,9 +3465,10 @@ def _extract_end_scope_edges(cap_dir: Path, *, ctx_slot: int) -> dict[str, int |
     ek = row.get("event_kind")
     if ek == "submit" and row.get("direction") == "inbound" and int(row.get("frame_offset", -1)) == 4096:
       p_txn = str(row["txn_id"])
+      p_submit = int(row["edge"])
     elif ek in ("local_close", "terminal_store") and p_txn is not None and str(row.get("txn_id")) == p_txn:
       p_done = int(row["edge"])
-  return {"c0_end": c0_end, "last_vse_done": last_vse_done, "p_done": p_done}
+  return {"c0_end": c0_end, "last_vse_done": last_vse_done, "p_submit": p_submit, "p_done": p_done}
 
 
 def _check_repair_p1_05_raw(
@@ -2736,10 +3551,11 @@ def _check_repair_p1_05_raw(
   del_edges = _extract_end_scope_edges(del_dir, ctx_slot=0)
   if (
     del_edges["c0_end"] is None
+    or del_edges["p_submit"] is None
     or del_edges["p_done"] is None
-    or not (del_edges["c0_end"] < del_edges["p_done"] - 150)
+    or not (del_edges["p_submit"] < del_edges["c0_end"] < del_edges["p_done"] - 150)
   ):
-    raise VerifierError("FAIL", f"P1-05 Leg 2 disjoint MOVE(P) stalled C0 END: {del_edges}")
+    raise VerifierError("FAIL", f"P1-05 Leg 2 disjoint MOVE(P) stalled or missed C0 END: {del_edges}")
 
   # Leg 3: dual-Context peer ctx1 MOVE(P) delayed 350 cyc MUST NOT block ctx0 C0 END
   peer_dir = base / "peer_ctx1_move_delayed"
@@ -2786,13 +3602,22 @@ def _check_repair_p1_05_raw(
       raise VerifierError("FAIL", f"P1-05 Leg 3 peer_ctx1_move_delayed ctx{c}_Y mismatched oracle")
   p0_edges = _extract_end_scope_edges(peer_dir, ctx_slot=0)
   p1_edges = _extract_end_scope_edges(peer_dir, ctx_slot=1)
+  delayed_peer_ctx = int(meta.get("peer_delayed_ctx", 1))
+  target_ctx = 1 - delayed_peer_ctx
+  peer_edges = p1_edges if delayed_peer_ctx == 1 else p0_edges
+  target_edges = p0_edges if target_ctx == 0 else p1_edges
+  # R20: Require peer MOVE(P) to already be IN-FLIGHT when target C0 END executes AND delayed >= 350!
   if (
-    p0_edges["c0_end"] is None
-    or p1_edges["p_done"] is None
-    or not (p0_edges["c0_end"] < p1_edges["p_done"])
+    target_edges["c0_end"] is None
+    or peer_edges["p_submit"] is None
+    or peer_edges["p_done"] is None
+    or not (peer_edges["p_submit"] < target_edges["c0_end"] < peer_edges["p_done"])
+    or (peer_edges["p_done"] - peer_edges["p_submit"]) < 350
   ):
     raise VerifierError(
-      "FAIL", f"P1-05 Leg 3 peer ctx1 MOVE(P) blocked ctx0 C0 END: {p0_edges} vs {p1_edges}"
+      "FAIL",
+      f"P1-05 Leg 3 peer ctx{delayed_peer_ctx} MOVE(P) did not overlap target ctx{target_ctx} C0 END "
+      f"(R20): target={target_edges} vs peer={peer_edges}",
     )
 
   return {
@@ -2800,8 +3625,25 @@ def _check_repair_p1_05_raw(
     "baseline_posedge": int(rep_b["posedge_count"]),
     "leg1_related_store_shift": hold_edges["c0_end"] - base_edges["c0_end"],
     "leg2_disjoint_margin_edges": del_edges["p_done"] - del_edges["c0_end"],
-    "leg3_peer_margin_edges": p1_edges["p_done"] - p0_edges["c0_end"],
+    "leg3_peer_margin_edges": peer_edges["p_done"] - target_edges["c0_end"],
+    "leg3_peer_inflight_lead_edges": target_edges["c0_end"] - peer_edges["p_submit"],
   }
+
+
+def _w4_owner_tuple(ow: Any) -> tuple[int, int, int, int, int, int, int, int]:
+  if not isinstance(ow, Mapping) or not isinstance(ow.get("task_key"), Mapping):
+    raise VerifierError("FAIL", f"W4 triad record missing full owner/task_key: {ow!r}")
+  tk = ow["task_key"]
+  return (
+    int(ow["tile_id"]),
+    int(ow["ctx_slot"]),
+    int(str(ow["ctx_generation"]), 0),
+    int(str(tk["launch_generation"]), 0),
+    int(str(tk["root_launch_generation"]), 0),
+    int(str(tk["dispatch_ordinal"]), 0),
+    int(str(tk["task_id"]), 0),
+    int(str(tk["context_handle"]), 0),
+  )
 
 
 def _check_repair_w4_cross_raw(
@@ -2812,30 +3654,348 @@ def _check_repair_w4_cross_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Verify W4 cross-path Ex5 RAW triad (sw->vle32.v, vse16.v->lhu, sh->vle16.v) directly on raw streams."""
+  """R24: Byte-exact RAW closure for sw->vle32.v, vse16.v->lhu, sh->vle16.v joining UCE + W4 streams."""
   res = _check_general_v4_raw(root, row_spec, arch_spec, seen_inodes, seen_nonces, forbidden_nonces)
   base = root / str(row_spec["raw_relpath"])
   sdir = base / "ex5_raw_triad"
   s0 = 0x10000 + 2048
-  saw_sw = saw_vse = saw_sh = saw_vle16 = False
+
+  # 1. Index decoded UCE issue instructions by (full_owner, op_seq).
+  uce_by_seq: dict[tuple[tuple[int, ...], int], tuple[int, int, int]] = {}
+  for row in _iter_probe_checked(sdir, "uce_issue", instances=4):
+    if row.get("stage") != "issue":
+      continue
+    ow_t = _w4_owner_tuple(row.get("owner"))
+    op_seq = int(row["op_seq"])
+    key = (ow_t, op_seq)
+    if key in uce_by_seq:
+      raise VerifierError("FAIL", f"W4 RAW triad duplicate UCE issue for op_seq={op_seq}")
+    uce_by_seq[key] = (int(row["edge"]), int(str(row["pc"]), 16), int(str(row["insn_word"]), 16))
+
+  # 2. Group W4 transactions by (full_owner, frame_generation, op_seq).
+  txns: dict[tuple[tuple[int, ...], int, int], dict[str, dict[str, Any]]] = {}
   for r in _iter_probe_checked(sdir, "w4_payload", instances=4):
-    pk = r.get("path_kind")
-    addr = int(r.get("addr", -1))
-    if pk == "scalar_req" and addr == s0 + 28:
-      saw_sw = True
-    elif pk == "vec_req" and addr == s0 + 32 and r.get("payload_hex", "") != "":
-      saw_vse = True
-    elif pk == "scalar_req" and addr == s0 + 78:
-      saw_sh = True
-    elif pk == "vec_req" and addr == s0 + 64 and r.get("payload_hex", "") == "":
-      saw_vle16 = True
-  if not (saw_sw and saw_vse and saw_sh and saw_vle16):
-    raise VerifierError(
-      "FAIL",
-      f"W4 RAW triad missing w4_payload evidence: sw={saw_sw} vse={saw_vse} sh={saw_sh} vle16={saw_vle16}",
-    )
+    pk = str(r.get("path_kind", ""))
+    if pk not in (
+      "scalar_req",
+      "scalar_rsp",
+      "vec_req",
+      "vec_rsp",
+      "bank_write",
+      "store_visible",
+      "bank_read_issue",
+      "bank_read_deliver",
+    ):
+      continue
+    req_raw = int(str(r.get("req_id", "0")), 0)
+    # Ignore non-CPU DMA/external mover requests (req_id < 0x100).
+    if req_raw < 0x100:
+      continue
+    if pk in ("scalar_req", "scalar_rsp", "vec_req", "vec_rsp"):
+      op_seq = req_raw >> 8
+    else:
+      op_seq = req_raw >> 16
+    ow_t = _w4_owner_tuple(r.get("owner"))
+    fg = int(str(r.get("frame_generation", "0")), 0)
+    if fg < 1:
+      raise VerifierError("FAIL", f"W4 RAW triad invalid frame_generation={fg} on {pk} op_seq={op_seq}")
+    tkey = (ow_t, fg, op_seq)
+    bucket = txns.setdefault(tkey, {})
+    if pk in bucket:
+      raise VerifierError("FAIL", f"W4 RAW triad duplicate stage {pk} for op_seq=0x{op_seq:x}")
+    bucket[pk] = r
+
+  # 3. Walk triad transactions in request-edge order, enforcing exact opcode, stages, order, mask & payload!
+  ordered_txns = sorted(
+    (
+      (int((st.get("scalar_req") or st.get("vec_req") or {"edge": 10**9})["edge"]), tkey, st)
+      for tkey, st in txns.items()
+      if "scalar_req" in st or "vec_req" in st
+    ),
+    key=lambda x: (x[0], x[1][2]),
+  )
+
+  # shadow_mem[addr] = (byte_val, store_visible_edge, bank_write_edge, op_seq, producer_tag)
+  shadow_mem: dict[int, tuple[int, int, int, int, str]] = {}
+  leg_counts = {"sw_to_vle32": 0, "vse16_to_lhu": 0, "sh_to_vle16": 0}
+  store_counts = {"sw": 0, "vse16": 0, "sh": 0}
+
+  for _req_edge, (ow_txn, _fg, op_seq), st in ordered_txns:
+    req = st.get("scalar_req") or st.get("vec_req")
+    assert req is not None
+    addr = int(req.get("addr", -1))
+    if not (s0 <= addr < s0 + 80):
+      continue
+    uce_info = uce_by_seq.get((ow_txn, op_seq))
+    if uce_info is None:
+      raise VerifierError("FAIL", f"W4 RAW triad missing UCE issue for op_seq=0x{op_seq:x} addr={addr}")
+    _iss_edge, _pc, insn = uce_info
+    op_f3 = insn & 0x707F
+    off = addr - s0
+    line_off = addr & 31
+
+    # --- Stores ---
+    is_sw = off < 32 and op_f3 == 0x2023 and "scalar_req" in st
+    is_vse16 = off == 32 and op_f3 == 0x5027 and "vec_req" in st
+    is_sh = 64 <= off < 80 and op_f3 == 0x1023 and "scalar_req" in st
+    if is_sw or is_vse16 or is_sh:
+      width = 4 if is_sw else (16 if is_vse16 else 2)
+      st_tag = "sw" if is_sw else ("vse16" if is_vse16 else "sh")
+      rsp_k = "vec_rsp" if is_vse16 else "scalar_rsp"
+      for need in ("bank_write", "store_visible", rsp_k):
+        if need not in st:
+          raise VerifierError("FAIL", f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} missing stage {need}")
+      bw, sv, rsp = st["bank_write"], st["store_visible"], st[rsp_k]
+      e_req, e_bw, e_sv, e_rsp = int(req["edge"]), int(bw["edge"]), int(sv["edge"]), int(rsp["edge"])
+      if not (e_req < e_bw < e_sv <= e_rsp):
+        raise VerifierError(
+          "FAIL",
+          f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} stage order violation: "
+          f"req={e_req} bw={e_bw} sv={e_sv} rsp={e_rsp}",
+        )
+      if (
+        int(sv.get("visible", 0)) != 1
+        or int(rsp.get("visible", 0)) != 1
+        or int(rsp.get("resp_status", -1)) != 0
+      ):
+        raise VerifierError("FAIL", f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} bad visibility/status")
+      exp_req_be = (1 << width) - 1
+      exp_bw_be = exp_req_be << line_off
+      if int(str(req.get("byte_enable", "0")), 0) != exp_req_be:
+        raise VerifierError("FAIL", f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} bad req byte_enable")
+      if int(str(bw.get("byte_enable", "0")), 0) != exp_bw_be:
+        raise VerifierError(
+          "FAIL",
+          f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} bank_write byte_enable "
+          f"{bw.get('byte_enable')} != {hex(exp_bw_be)}",
+        )
+      req_bytes = bytes.fromhex(str(req.get("payload_hex", "")))[:width]
+      bw_bytes = bytes.fromhex(str(bw.get("payload_hex", "")))
+      if len(req_bytes) != width or len(bw_bytes) < line_off + width:
+        raise VerifierError("FAIL", f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} truncated payload_hex")
+      bw_slice = bw_bytes[line_off : line_off + width]
+      if req_bytes != bw_slice:
+        raise VerifierError(
+          "FAIL",
+          f"W4 RAW triad {st_tag} op_seq=0x{op_seq:x} addr={addr}: req payload {req_bytes.hex()} != "
+          f"bank_write {bw_slice.hex()}",
+        )
+      for i, bval in enumerate(bw_slice):
+        shadow_mem[addr + i] = (bval, e_sv, e_bw, op_seq, st_tag)
+      store_counts[st_tag] += 1
+      continue
+
+    # --- Loads ---
+    is_vle32 = off == 0 and op_f3 == 0x6007 and "vec_req" in st
+    is_lhu = 32 <= off < 48 and op_f3 == 0x5003 and "scalar_req" in st
+    is_vle16 = off == 64 and op_f3 == 0x5007 and "vec_req" in st
+    if is_vle32 or is_lhu or is_vle16:
+      width = 32 if is_vle32 else (2 if is_lhu else 16)
+      leg = "sw_to_vle32" if is_vle32 else ("vse16_to_lhu" if is_lhu else "sh_to_vle16")
+      want_prod = "sw" if is_vle32 else ("vse16" if is_lhu else "sh")
+      rsp_k = "scalar_rsp" if is_lhu else "vec_rsp"
+      for need in ("bank_read_issue", "bank_read_deliver", rsp_k):
+        if need not in st:
+          raise VerifierError("FAIL", f"W4 RAW triad {leg} op_seq=0x{op_seq:x} missing stage {need}")
+      bri, brd, rsp = st["bank_read_issue"], st["bank_read_deliver"], st[rsp_k]
+      e_req, e_bri, e_brd, e_rsp = int(req["edge"]), int(bri["edge"]), int(brd["edge"]), int(rsp["edge"])
+      if not (e_req < e_bri <= e_brd < e_rsp):
+        raise VerifierError(
+          "FAIL",
+          f"W4 RAW triad {leg} op_seq=0x{op_seq:x} load stage order violation: "
+          f"req={e_req} bri={e_bri} brd={e_brd} rsp={e_rsp}",
+        )
+      if int(rsp.get("resp_status", -1)) != 0:
+        raise VerifierError("FAIL", f"W4 RAW triad {leg} op_seq=0x{op_seq:x} non-zero resp_status")
+      exp_req_bm = (1 << width) - 1
+      exp_bank_bm = exp_req_bm << line_off
+      if int(str(req.get("byte_mask", "0")), 0) != exp_req_bm:
+        raise VerifierError("FAIL", f"W4 RAW triad {leg} op_seq=0x{op_seq:x} bad load req byte_mask")
+      if (
+        int(str(bri.get("byte_mask", "0")), 0) != exp_bank_bm
+        or int(str(brd.get("byte_mask", "0")), 0) != exp_bank_bm
+      ):
+        raise VerifierError("FAIL", f"W4 RAW triad {leg} op_seq=0x{op_seq:x} bad bank read byte_mask")
+      brd_bytes = bytes.fromhex(str(brd.get("payload_hex", "")))
+      rsp_bytes = bytes.fromhex(str(rsp.get("payload_hex", "")))
+      if len(brd_bytes) < line_off + width or len(rsp_bytes) < width:
+        raise VerifierError("FAIL", f"W4 RAW triad {leg} op_seq=0x{op_seq:x} truncated read payload_hex")
+      brd_slice = brd_bytes[line_off : line_off + width]
+      rsp_slice = rsp_bytes[:width]
+      if brd_slice != rsp_slice:
+        raise VerifierError(
+          "FAIL",
+          f"W4 RAW triad {leg} op_seq=0x{op_seq:x} addr={addr}: bank_read_deliver {brd_slice.hex()} != "
+          f"{rsp_k} {rsp_slice.hex()}",
+        )
+      for i in range(width):
+        ent = shadow_mem.get(addr + i)
+        if ent is None or ent[4] != want_prod:
+          raise VerifierError(
+            "FAIL",
+            f"W4 RAW triad {leg} op_seq=0x{op_seq:x}: missing {want_prod} producer at addr={addr + i}",
+          )
+        exp_b, prod_sv, prod_bw, prod_seq, _ = ent
+        if not (prod_bw < e_bri and prod_sv <= e_bri):
+          raise VerifierError(
+            "FAIL",
+            f"W4 RAW triad {leg} op_seq=0x{op_seq:x} addr={addr + i}: RAW order violation "
+            f"(prod op_seq=0x{prod_seq:x} bw={prod_bw} sv={prod_sv} vs load bri={e_bri})",
+          )
+        if brd_slice[i] != exp_b or rsp_slice[i] != exp_b:
+          raise VerifierError(
+            "FAIL",
+            f"W4 RAW triad {leg} op_seq=0x{op_seq:x} addr={addr + i} byte={i}: "
+            f"read 0x{brd_slice[i]:02x}/0x{rsp_slice[i]:02x} != written 0x{exp_b:02x}",
+          )
+      leg_counts[leg] += 1
+
+  if leg_counts["sw_to_vle32"] < 2 or leg_counts["vse16_to_lhu"] < 8 or leg_counts["sh_to_vle16"] < 2:
+    raise VerifierError("FAIL", f"W4 RAW triad incomplete closure: legs={leg_counts} stores={store_counts}")
   res["raw_triad_w4_verified"] = True
+  res["raw_triad_legs"] = leg_counts
+  res["raw_triad_stores"] = store_counts
   return res
+
+
+_REQUIRED_GENERAL_SUBCASE_CONTRACTS: dict[str, dict[str, dict[str, Any]]] = {
+  "gen_ex5_stage2_local_preload_control": {
+    "dual": {
+      "instances": 4,
+      "oracle_kind": "formal_example",
+      "extra_checker": "ex5_stage2_preload",
+      "require_dual_overlap": True,
+      "expected_outputs": ["ctx0_Y", "ctx1_Y"],
+    }
+  },
+  "gen_matmul_rvv_matmul_alt_layout": {
+    "ctx0": {
+      "instances": 4,
+      "oracle_kind": "formal_example",
+      "extra_checker": "ex5_alt_layout",
+      "expected_outputs": ["ctx0_Y"],
+    }
+  },
+  "gen_non_builtin_affine_and_ex3_ex4_controls": {
+    "non_builtin_affine_oop": {
+      "instances": 4,
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+      "expected_outputs": ["ctx0_Y"],
+    },
+    "ex3_serial_vrf_ctrl": {
+      "instances": 4,
+      "oracle_kind": "formal_example",
+      "extra_checker": "ex3_serial_control",
+      "expected_outputs": ["ctx0_Y"],
+    },
+    "ex4_inplace_dual": {
+      "instances": 4,
+      "oracle_kind": "formal_example",
+      "extra_checker": "ex4_inplace",
+      "require_dual_overlap": True,
+      "expected_outputs": ["ctx0_Y", "ctx1_Y"],
+    },
+    "ex4_pure_matmul_ctrl": {
+      "instances": 4,
+      "oracle_kind": "ex4_pure_matmul",
+      "extra_checker": None,
+      "expected_outputs": ["ctx0_Y", "ctx1_Y"],
+    },
+  },
+  "gen_matmul_rvv_left_and_right_vrf_preload": {
+    "left_local_vrf": {"instances": 4, "oracle_kind": "matmul_rvv_left", "extra_checker": None},
+    "left_local_preload": {"instances": 4, "oracle_kind": "matmul_rvv_left", "extra_checker": None},
+    "right_local_vrf": {"instances": 4, "oracle_kind": "matmul_rvv_right", "extra_checker": None},
+    "right_local_preload": {"instances": 4, "oracle_kind": "matmul_rvv_right", "extra_checker": None},
+    "dual_local_vrf": {"instances": 4, "oracle_kind": "matmul_rvv_dual", "extra_checker": None},
+    "dual_local_preload": {"instances": 4, "oracle_kind": "matmul_rvv_dual", "extra_checker": None},
+  },
+  "gen_chained_matmul_ab_c": {
+    "vrf_chain": {"instances": 4, "oracle_kind": "chained_matmul_ab_c", "extra_checker": None}
+  },
+  "gen_confluence_ab_plus_cd": {
+    "confluence": {
+      "instances": 4,
+      "oracle_kind": "confluence_ab_plus_cd",
+      "extra_checker": None,
+      "expected_outputs": ["ctx0_Y0", "ctx0_Y1"],
+    }
+  },
+  "at03_v4_custom_fusion_and_general_programs": {
+    "non_builtin_affine_inplace": {
+      "instances": 4,
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+    },
+    "non_builtin_affine_inplace_n1": {
+      "instances": 1,
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+    },
+  },
+  "repair_p1_01_dynamic_order_and_select": {
+    "order_pq": {
+      "instances": 4,
+      "oracle_kind": "dyn2order_select",
+      "extra_checker": "dyn2order",
+      "expected_order": "P_before_Q",
+      "expected_outputs": ["ctx0_YP", "ctx0_YQ"],
+    },
+    "order_qp": {
+      "instances": 4,
+      "oracle_kind": "dyn2order_select",
+      "extra_checker": "dyn2order",
+      "expected_order": "Q_before_P",
+      "expected_outputs": ["ctx0_YP", "ctx0_YQ"],
+    },
+  },
+  "repair_p1_03_independent_first_group": {
+    "kloop_fg1": {
+      "instances": 4,
+      "oracle_kind": "formal_example",
+      "extra_checker": "ex3_first_group_1",
+      "expected_outputs": ["ctx0_Y"],
+    }
+  },
+  "repair_w4_cross_path_ordering": {
+    "ex5_raw_triad": {
+      "instances": 4,
+      "oracle_kind": "w4_ex5_raw_triad",
+      "extra_checker": None,
+      "expected_outputs": ["ctx0_Y"],
+    }
+  },
+  "gen_non_square_two_axis_and_tail_12x11x5": {
+    "non_square_8x16_concat": {
+      "instances": 4,
+      "oracle_kind": "non_square_8x16_concat",
+      "extra_checker": None,
+      "expected_outputs": ["ctx0_Y_AX0", "ctx0_Y_AX1"],
+    },
+    "tail_12x11x5": {
+      "instances": 4,
+      "oracle_kind": "tail_12x11x5",
+      "extra_checker": "tail_12x11x5_masks",
+      "expected_chain_macs": {"0:0": {"0": 660}},
+      "expected_outputs": ["ctx0_Y"],
+    },
+    "tail_12x11x5_active_snan": {
+      "instances": 4,
+      "oracle_kind": "tail_12x11x5_active_snan",
+      "extra_checker": None,
+      "expected_chain_macs": {"0:0": {"0": 660}},
+      "expected_outputs": ["ctx0_Y"],
+    },
+    "tail_16x16x5_221": {
+      "instances": 4,
+      "oracle_kind": "tail_16x16x5_221",
+      "extra_checker": None,
+      "expected_chain_macs": {"0:0": {"0": 1280}},
+      "expected_outputs": ["ctx0_Y"],
+    },
+  },
+}
 
 
 def _check_general_v4_raw(
@@ -2846,7 +4006,7 @@ def _check_general_v4_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Re-verify raw paired `normal/`+`passive/` captures for generalization & R5 repair rows."""
+  """Re-verify raw paired `normal/`+`passive/` captures with strict R07 pinned subcase contracts."""
   base = root / str(row_spec["raw_relpath"])
   if not base.is_dir():
     raise VerifierError("INCOMPLETE", f"missing general/repair raw directory: {base}")
@@ -2855,9 +4015,65 @@ def _check_general_v4_raw(
   if not isinstance(subcases, dict) or not subcases:
     raise VerifierError("INCOMPLETE", f"{row_spec['id']}: case_index.json missing subcases")
 
+  row_id = str(row_spec["id"])
+  sub_contracts = (arch_spec.get("subcase_contracts") or {}).get(
+    row_id
+  ) or _REQUIRED_GENERAL_SUBCASE_CONTRACTS.get(row_id)
+  if isinstance(sub_contracts, Mapping):
+    want_subs = set(sub_contracts.keys())
+    got_subs = set(subcases.keys())
+    if got_subs != want_subs:
+      raise VerifierError(
+        "FAIL",
+        f"{row_id}: R07 subcase set mismatch: missing={sorted(want_subs - got_subs)}, "
+        f"extra={sorted(got_subs - want_subs)}",
+      )
+
   results: dict[str, Any] = {}
   for sname, scfg in sorted(subcases.items()):
     sdir = base / sname
+    sc = sub_contracts.get(sname) if isinstance(sub_contracts, Mapping) else None
+    if isinstance(sc, Mapping):
+      if int(scfg.get("instances", -1)) != int(sc["instances"]):
+        raise VerifierError(
+          "FAIL", f"{row_id}/{sname}: instances={scfg.get('instances')} != pinned {sc['instances']}"
+        )
+      if str((scfg.get("oracle_spec") or {}).get("kind")) != str(sc["oracle_kind"]):
+        raise VerifierError(
+          "FAIL",
+          f"{row_id}/{sname}: oracle_kind={(scfg.get('oracle_spec') or {}).get('kind')!r} "
+          f"!= {sc['oracle_kind']!r}",
+        )
+      if scfg.get("extra_checker") != sc.get("extra_checker"):
+        raise VerifierError(
+          "FAIL",
+          f"{row_id}/{sname}: extra_checker={scfg.get('extra_checker')!r} "
+          f"!= pinned {sc.get('extra_checker')!r}",
+        )
+      if "expected_order" in sc and scfg.get("expected_order") != sc["expected_order"]:
+        raise VerifierError(
+          "FAIL",
+          f"{row_id}/{sname}: expected_order={scfg.get('expected_order')!r} "
+          f"!= pinned {sc['expected_order']!r}",
+        )
+      if sc.get("require_dual_overlap") is True and scfg.get("require_dual_overlap") is not True:
+        raise VerifierError("FAIL", f"{row_id}/{sname}: weakened require_dual_overlap != True")
+      if scfg.get("forbid_intermediate_l2_writes", True) is not True:
+        raise VerifierError("FAIL", f"{row_id}/{sname}: weakened forbid_intermediate_l2_writes != True")
+      if "expected_outputs" in sc and list(scfg.get("expected_outputs") or ()) != list(
+        sc["expected_outputs"]
+      ):
+        raise VerifierError(
+          "FAIL",
+          f"{row_id}/{sname}: expected_outputs={scfg.get('expected_outputs')} != {sc['expected_outputs']}",
+        )
+      if "expected_chain_macs" in sc and scfg.get("expected_chain_macs") != sc["expected_chain_macs"]:
+        raise VerifierError(
+          "FAIL",
+          f"{row_id}/{sname}: expected_chain_macs={scfg.get('expected_chain_macs')} "
+          f"!= {sc['expected_chain_macs']}",
+        )
+
     n_inst = int(scfg["instances"])
     cfg_p = root / f"configs/cu_c2_n{n_inst}.yaml"
     lib_p = root / f"builds_sync/v4_n{n_inst}/libcn_cosim.so"
@@ -2938,6 +4154,8 @@ def _check_general_v4_raw(
         last_edge=int(rep["probe_bundle"]["last_edge"]),
       )
       exp_order = scfg.get("expected_order")
+      if exp_order not in ("P_before_Q", "Q_before_P"):
+        raise VerifierError("input_error", f"dyn2order {sname}: invalid expected_order={exp_order!r}")
       if (
         int(extra_res.get("p_access_count", 0)) <= 0
         or int(extra_res.get("q_access_count", 0)) <= 0
@@ -2949,6 +4167,27 @@ def _check_general_v4_raw(
         raise VerifierError("FAIL", f"dyn2order {sname}: expected P_before_Q, got {extra_res}")
       if exp_order == "Q_before_P" and not (int(extra_res["q_max_edge"]) < int(extra_res["p_min_edge"])):
         raise VerifierError("FAIL", f"dyn2order {sname}: expected Q_before_P, got {extra_res}")
+    elif extra_check == "tail_12x11x5_masks":
+      a_bmasks: set[int] = set()
+      b_bmasks: set[int] = set()
+      for w4r in _iter_probe_checked(sdir, "w4_payload", instances=n_inst):
+        if w4r.get("path_kind") == "vec_rsp" and int(w4r.get("visible", 0)) == 0:
+          a_off = int(w4r["addr"]) - 0x10000
+          bm = int(str(w4r["byte_mask"]), 16)
+          if a_off == 0:
+            a_bmasks.add(bm)
+          elif a_off == 1024:
+            b_bmasks.add(bm)
+      if 0x00FFFFFF not in a_bmasks or 0x003FFFFF not in b_bmasks:
+        raise VerifierError(
+          "FAIL", f"tail_12x11x5_masks: missing 24B/22B tail byte_masks: a={a_bmasks} b={b_bmasks}"
+        )
+      extra_res = {"a_byte_masks": sorted(a_bmasks), "b_byte_masks": sorted(b_bmasks)}
+    elif extra_check is not None:
+      raise VerifierError("input_error", f"{row_id}/{sname}: unknown extra_checker {extra_check!r}")
+    if extra_check is not None and extra_res is None:
+      raise VerifierError("FAIL", f"{row_id}/{sname}: extra_checker {extra_check!r} returned None")
+
     live_ex4_xchk: dict[str, Any] | None = None
     if sname == "ex4_pure_matmul_ctrl":
       ex4_dual_dir = root / "runs/cu_n4_matmul_relu/dual"
@@ -2981,12 +4220,36 @@ def _check_general_v4_raw(
       "verdict": rep["verdict"],
       "posedge_count": int(rep["posedge_count"]),
       "extra_checked": extra_check,
-      "extra_ok": extra_res is not None or extra_check is None,
+      "extra_ok": True,
     }
     if live_ex4_xchk is not None:
       row_out["live_ex4_vs_pure_matmul_rtl"] = live_ex4_xchk
     results[sname] = row_out
   return {"verdict": "PASS", "subcases": results}
+
+
+def _check_at03_raw(
+  root: Path,
+  row_spec: Mapping[str, Any],
+  arch_spec: Mapping[str, Any],
+  seen_inodes: dict[tuple[int, int], Path],
+  seen_nonces: dict[str, Path],
+  forbidden_nonces: set[str],
+) -> dict[str, Any]:
+  """R07: AT-03 verifies both N=4 & N=1 custom-fusion captures plus same-batch generalization rows."""
+  res = _check_general_v4_raw(root, row_spec, arch_spec, seen_inodes, seen_nonces, forbidden_nonces)
+  required_refs = (
+    "gen_matmul_rvv_left_and_right_vrf_preload",
+    "gen_chained_matmul_ab_c",
+    "gen_confluence_ab_plus_cd",
+    "gen_non_square_two_axis_and_tail_12x11x5",
+  )
+  declared = {str(r) for r in (arch_spec.get("rows") or ())}
+  missing_refs = [r for r in required_refs if r not in declared or not (root / "architecture" / r).is_dir()]
+  if missing_refs:
+    raise VerifierError("INCOMPLETE", f"AT-03 missing required same-batch companion rows: {missing_refs}")
+  res["companion_generalization_rows"] = list(required_refs)
+  return res
 
 
 def _eval_arch_oracle_spec(
@@ -3156,6 +4419,28 @@ def _eval_arch_oracle_spec(
       )
       out[c] = make_expected({"Y": bf16_pack(y)}, led)
     return out
+  if kind == "matmul_rvv_dual":
+    pins = [int(c) for c in oracle_spec["pins"]]
+    out = {}
+    for c in pins:
+      p = "" if c == 0 else f"ctx{c}_"
+      led = OracleLedger()
+      a_sq = eval_rvv_square_bf16(bf16_unpack(flat_inputs[f"{p}A"]), led)
+      b_u = bf16_unpack(flat_inputs[f"{p}B"])
+      b_dbl = eval_rvv_add_bf16(b_u, b_u, led)
+      y = eval_vme_matmul_bf16(
+        bf16_pack(a_sq),
+        bf16_pack(b_dbl),
+        m=16,
+        n=16,
+        k=4,
+        a_stride=32,
+        b_stride=32,
+        tk_schedule=(2, 2),
+        ledger=led,
+      )
+      out[c] = make_expected({"Y": bf16_pack(y)}, led)
+    return out
   if kind == "non_square_8x16_concat":
     pins = [int(c) for c in oracle_spec["pins"]]
     out = {}
@@ -3189,6 +4474,67 @@ def _eval_arch_oracle_spec(
       )
       if led.vme_flags != 0:
         raise VerifierError("FAIL", f"tail_12x11x5 oracle unexpected non-zero vme_flags: {led.vme_flags}")
+      out[c] = make_expected({"Y": bf16_pack(y)}, led)
+    return out
+  if kind == "tail_12x11x5_active_snan":
+    pins = [int(c) for c in oracle_spec["pins"]]
+    out = {}
+    for c in pins:
+      p = "" if c == 0 else f"ctx{c}_"
+      led = OracleLedger()
+      y = eval_vme_matmul_bf16(
+        flat_inputs[f"{p}A"],
+        flat_inputs[f"{p}B"],
+        m=12,
+        n=11,
+        k=5,
+        a_stride=24,
+        b_stride=22,
+        tk_schedule=(1, 1, 1, 1, 1),
+        ledger=led,
+      )
+      if (led.vme_flags & 0x10) == 0:
+        raise VerifierError(
+          "FAIL", f"tail_12x11x5_active_snan oracle expected NV flag, got {led.vme_flags}"
+        )
+      out[c] = make_expected({"Y": bf16_pack(y)}, led)
+    return out
+  if kind == "tail_16x16x5_221":
+    pins = [int(c) for c in oracle_spec["pins"]]
+    out = {}
+    for c in pins:
+      p = "" if c == 0 else f"ctx{c}_"
+      led = OracleLedger()
+      y = eval_vme_matmul_bf16(
+        flat_inputs[f"{p}A"],
+        flat_inputs[f"{p}B"],
+        m=16,
+        n=16,
+        k=5,
+        a_stride=32,
+        b_stride=32,
+        tk_schedule=(2, 2, 1),
+        ledger=led,
+      )
+      out[c] = make_expected({"Y": bf16_pack(y)}, led)
+    return out
+  if kind == "cancel_tail_12x11x32":
+    pins = [int(c) for c in oracle_spec["pins"]]
+    out = {}
+    for c in pins:
+      p = "" if c == 0 else f"ctx{c}_"
+      led = OracleLedger()
+      y = eval_vme_matmul_bf16(
+        flat_inputs[f"{p}A"],
+        flat_inputs[f"{p}B"],
+        m=12,
+        n=11,
+        k=32,
+        a_stride=24,
+        b_stride=22,
+        tk_schedule=(1,) * 32,
+        ledger=led,
+      )
       out[c] = make_expected({"Y": bf16_pack(y)}, led)
     return out
   if kind == "dyn2order_select":
@@ -3582,6 +4928,102 @@ def _check_at02_raw(
   return {"verdict": "PASS", "n4_four_mac": fm, "n2_1plus1": n2["verdict"], "n3_2plus1": n3["verdict"]}
 
 
+def validate_g1_gate_report(
+  doc: Mapping[str, Any], *, want_scope: str | None, expected_cu_seal: str | None = None, label: str = "G1"
+) -> dict[str, Any]:
+  """R11: Shared authoritative G1 / G1 --scope cu gate validator bound to `gates.REQUIRED_G1_CHECKS`."""
+  if doc.get("schema") != "cn_gate/v1" or doc.get("stage") != "G1":
+    raise VerifierError(
+      "FAIL", f"{label}: invalid schema={doc.get('schema')!r} or stage={doc.get('stage')!r}"
+    )
+  if doc.get("pass") is not True or doc.get("exit_code") != 0:
+    raise VerifierError(
+      "FAIL",
+      f"{label}: gate did not pass cleanly (pass={doc.get('pass')!r}, exit={doc.get('exit_code')!r})",
+    )
+  got_scope = doc.get("scope")
+  if want_scope is None and got_scope is not None:
+    raise VerifierError("FAIL", f"{label}: plain G1 unexpectedly carries scope={got_scope!r}")
+  if want_scope is not None and got_scope != want_scope:
+    raise VerifierError("FAIL", f"{label}: expected scope={want_scope!r}, got {got_scope!r}")
+  checks = doc.get("checks")
+  if not isinstance(checks, list) or not checks:
+    raise VerifierError("FAIL", f"{label}: missing or empty checks list")
+
+  expected_names = {"gate.spec", *REQUIRED_G1_CHECKS.keys()}
+  if want_scope == "cu":
+    expected_names.add("cu.seal")
+  seen_names: list[str] = []
+  by_name: dict[str, Mapping[str, Any]] = {}
+  for c in checks:
+    if not isinstance(c, Mapping):
+      raise VerifierError("FAIL", f"{label}: non-mapping check entry {c!r}")
+    cname = str(c.get("check", ""))
+    if not cname or cname in by_name:
+      raise VerifierError("FAIL", f"{label}: missing or duplicate check name {cname!r}")
+    if c.get("ok") is not True:
+      raise VerifierError("FAIL", f"{label}: check {cname!r} ok != True ({c!r})")
+    seen_names.append(cname)
+    by_name[cname] = c
+  if set(seen_names) != expected_names or len(seen_names) != len(expected_names):
+    raise VerifierError(
+      "FAIL",
+      f"{label}: check set mismatch vs authoritative REQUIRED_G1_CHECKS: "
+      f"missing={sorted(expected_names - set(seen_names))}, "
+      f"extra={sorted(set(seen_names) - expected_names)}",
+    )
+  cu_seal_detail: str | None = None
+  if want_scope == "cu":
+    cu_seal_detail = str(by_name["cu.seal"].get("detail", ""))
+    if len(cu_seal_detail) < 64:
+      raise VerifierError("FAIL", f"{label}: invalid cu.seal detail {cu_seal_detail!r}")
+    if expected_cu_seal and str(expected_cu_seal) not in cu_seal_detail:
+      raise VerifierError(
+        "FAIL", f"{label}: cu.seal detail {cu_seal_detail!r} missing expected seal {expected_cu_seal!r}"
+      )
+  return {
+    "checks_count": len(seen_names),
+    "scope": "default" if want_scope is None else want_scope,
+    "cu_seal_detail": cu_seal_detail,
+  }
+
+
+@functools.lru_cache(maxsize=1)
+def _legacy_cs1_matmul_oracle() -> dict[int, tuple[bytes, int, int]]:
+  """Independent pure-integer C047 oracle for segregated legacy `cs1_c2` `matmul_kblock` (R11)."""
+  from hardware.coral_nexus.verification.oracle import vme_dual_context_scenarios as vdual
+
+  doc = vdual.build_dual_document()
+  out: dict[int, tuple[bytes, int, int]] = {}
+  for c in (0, 1):
+    eb = doc["expected_blob"][f"ctx{c}"]
+    out[c] = (
+      bytes.fromhex(str(eb["output_bf16_hex"])),
+      int(eb["vme_flags_delta"]),
+      int(eb["rvv_flags_delta"]),
+    )
+  return out
+
+
+@functools.lru_cache(maxsize=1)
+def _legacy_cs1_rvv_oracle() -> dict[str, tuple[bytes, int, dict[str, int]]]:
+  """Independent pure-integer W5 RVV oracle for segregated legacy `cs1_c2` 12-case smoke (R11)."""
+  from hardware.coral_nexus.verification.oracle import rvv_kernel_scenarios as wrvv
+
+  doc = wrvv.build_scenario_document()
+  cases_by_name = {str(c["name"]): c for c in doc["cases"]}
+  out: dict[str, tuple[bytes, int, dict[str, int]]] = {}
+  for cname, eb in doc["expected_blob"].items():
+    cinfo = cases_by_name[cname]
+    exp_wit = wrvv.witness_for(str(cinfo["family"]), int(cinfo["n"]), variant=str(cinfo["variant"]))
+    out[str(cname)] = (
+      bytes.fromhex(str(eb["output_bf16_hex"])),
+      int(eb["rvv_flags_delta"]),
+      {str(k): int(v) for k, v in exp_wit.items()},
+    )
+  return out
+
+
 def _check_legacy_cs1_matmul_raw(
   root: Path,
   row_spec: Mapping[str, Any],
@@ -3590,11 +5032,12 @@ def _check_legacy_cs1_matmul_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Verify segregated legacy `cs1_c2` `matmul_dual_onetile` (`ctx0`, `ctx1`, `dual`) on `cs1_c2_vme`."""
+  """Verify segregated legacy `cs1_c2` `matmul_dual_onetile` incl. raw outputs (R11)."""
   base = root / str(row_spec["raw_relpath"])
   lib_sha = _sha256_file(root / "builds_sync/cs1_c2_vme/libcn_cosim.so")
   out: dict[str, Any] = {}
-  for mode in ("ctx0", "ctx1", "dual"):
+  output_hashes_by_mode: dict[str, dict[int, str]] = {}
+  for mode, ctxs in (("ctx0", (0,)), ("ctx1", (1,)), ("dual", (0, 1))):
     mdir = base / mode
     for fname in ("manifest.json", "report.json", "run_end.json", "retirements.jsonl"):
       _check_regular_no_alias(mdir / fname, seen_inodes, f"legacy_cs1_matmul/{mode}/{fname}")
@@ -3605,6 +5048,17 @@ def _check_legacy_cs1_matmul_raw(
       raise VerifierError("input_error", f"legacy cs1_c2 matmul/{mode}: library sha mismatch vs cs1_c2_vme")
     if rep.get("verdict") != "PASS" or end.get("verdict") != "PASS":
       raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: verdict != PASS")
+    if (
+      rep.get("credit_ok") is not True
+      or rep.get("seq_closed") is not True
+      or rep.get("sequencer_faulted") is not False
+      or rep.get("reset_stage") != "IDLE"
+      or rep.get("failures")
+      or rep.get("fault_records")
+      or rep.get("residual_pending")
+      or rep.get("unclosed")
+    ):
+      raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: report closure/credit/fault check failed")
     if end.get("manifest_sha256") != _sha256_file(mdir / "manifest.json") or end.get(
       "report_sha256"
     ) != _sha256_file(mdir / "report.json"):
@@ -3612,7 +5066,67 @@ def _check_legacy_cs1_matmul_raw(
     ret_sha = _sha256_file(mdir / "retirements.jsonl")
     if rep.get("retirements_sha256") != ret_sha:
       raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: retirements.jsonl sha mismatch")
-    out[mode] = {"verdict": "PASS", "retirements_sha256": ret_sha}
+    rep_outs = rep.get("outputs")
+    if not isinstance(rep_outs, Mapping):
+      raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: missing report.outputs")
+    rep_roles = rep.get("roles")
+    if not isinstance(rep_roles, Mapping):
+      raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: missing report.roles")
+    matmul_oracle = _legacy_cs1_matmul_oracle()
+    mode_shas: dict[int, str] = {}
+    for c in ctxs:
+      yp = mdir / f"output_ctx{c}.bin"
+      if not yp.is_file():
+        raise VerifierError("INCOMPLETE", f"legacy cs1_c2 matmul/{mode}: missing output_ctx{c}.bin")
+      _check_regular_no_alias(yp, seen_inodes, f"legacy_cs1_matmul/{mode}/output_ctx{c}.bin")
+      got_bytes = yp.read_bytes()
+      exp_bytes, exp_vme_f, exp_rvv_f = matmul_oracle[c]
+      if got_bytes != exp_bytes:
+        first_diff = next(
+          (i for i, (a, b) in enumerate(zip(got_bytes, exp_bytes, strict=False)) if a != b),
+          min(len(got_bytes), len(exp_bytes)),
+        )
+        raise VerifierError(
+          "FAIL",
+          f"legacy cs1_c2 matmul/{mode}: independent oracle mismatch for ctx{c} at byte {first_diff} "
+          f"(got {len(got_bytes)}B vs expected {len(exp_bytes)}B)",
+        )
+      got_sha = hashlib.sha256(got_bytes).hexdigest()
+      cout = rep_outs.get(f"ctx{c}")
+      if not isinstance(cout, Mapping):
+        raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: missing report.outputs.ctx{c}")
+      if got_sha != str(cout.get("actual_output_sha256")) or got_sha != str(
+        cout.get("expected_output_sha256")
+      ):
+        raise VerifierError(
+          "FAIL", f"legacy cs1_c2 matmul/{mode}: output_ctx{c}.bin sha256 {got_sha} != report {cout}"
+        )
+      crole = rep_roles.get(f"ctx{c}")
+      if not isinstance(crole, Mapping):
+        raise VerifierError("FAIL", f"legacy cs1_c2 matmul/{mode}: missing report.roles.ctx{c}")
+      obs_flags = crole.get("observed_flags")
+      if (
+        not isinstance(obs_flags, Mapping)
+        or int(obs_flags.get("vme", -1)) != exp_vme_f
+        or int(obs_flags.get("rvv", -1)) != exp_rvv_f
+      ):
+        raise VerifierError(
+          "FAIL",
+          f"legacy cs1_c2 matmul/{mode}: independent oracle flag mismatch for ctx{c}: "
+          f"got {obs_flags} != expected {{'vme': {exp_vme_f}, 'rvv': {exp_rvv_f}}}",
+        )
+      mode_shas[c] = got_sha
+    output_hashes_by_mode[mode] = mode_shas
+    out[mode] = {
+      "verdict": "PASS",
+      "retirements_sha256": ret_sha,
+      "output_sha256": {f"ctx{c}": s for c, s in sorted(mode_shas.items())},
+    }
+  if (
+    output_hashes_by_mode["dual"][0] != output_hashes_by_mode["ctx0"][0]
+    or output_hashes_by_mode["dual"][1] != output_hashes_by_mode["ctx1"][1]
+  ):
+    raise VerifierError("FAIL", "legacy cs1_c2 matmul: dual outputs diverged from single ctx0/ctx1")
   return {"verdict": "PASS", "segregated_legacy": True, "satisfies_v4_row": False, "modes": out}
 
 
@@ -3624,7 +5138,7 @@ def _check_legacy_cs1_rvv_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """Verify segregated legacy `cs1_c2` `w5_rvv_smoke` (12 cases) on production `cs1_c2_vme`."""
+  """Verify segregated legacy `cs1_c2` `w5_rvv_smoke` (12 cases) incl. raw `output.bin` & flags (R11)."""
   base = root / str(row_spec["raw_relpath"])
   lib_sha = _sha256_file(root / "builds_sync/cs1_c2_vme/libcn_cosim.so")
   expected_cases = (
@@ -3644,7 +5158,7 @@ def _check_legacy_cs1_rvv_raw(
   out: dict[str, Any] = {}
   for cname in expected_cases:
     cdir = base / cname
-    for fname in ("manifest.json", "report.json", "run_end.json", "retirements.jsonl"):
+    for fname in ("manifest.json", "report.json", "run_end.json", "retirements.jsonl", "output.bin"):
       _check_regular_no_alias(cdir / fname, seen_inodes, f"legacy_cs1_rvv/{cname}/{fname}")
     man = _read_json_strict(cdir / "manifest.json")
     rep = _read_json_strict(cdir / "report.json")
@@ -3653,6 +5167,36 @@ def _check_legacy_cs1_rvv_raw(
       raise VerifierError("input_error", f"legacy cs1_c2 rvv/{cname}: library sha mismatch vs cs1_c2_vme")
     if rep.get("verdict") != "PASS" or end.get("verdict") != "PASS":
       raise VerifierError("FAIL", f"legacy cs1_c2 rvv/{cname}: verdict != PASS")
+    if (
+      rep.get("credit_ok") is not True
+      or rep.get("seq_closed") is not True
+      or rep.get("sequencer_faulted") is not False
+      or rep.get("reset_stage") != "IDLE"
+      or rep.get("failures")
+      or rep.get("fault_records")
+      or rep.get("residual_pending")
+      or rep.get("unclosed")
+      or rep.get("unverified_guards")
+    ):
+      raise VerifierError("FAIL", f"legacy cs1_c2 rvv/{cname}: report closure/credit/guard check failed")
+    rvv_oracle = _legacy_cs1_rvv_oracle()
+    exp_bytes, exp_rvv_f, exp_wit = rvv_oracle[cname]
+    if (
+      int(rep.get("observed_ledger", -1)) != exp_rvv_f
+      or int(rep.get("expected_rvv_flags", -2)) != exp_rvv_f
+    ):
+      raise VerifierError(
+        "FAIL",
+        f"legacy cs1_c2 rvv/{cname}: independent oracle flag mismatch: "
+        f"observed={rep.get('observed_ledger')} report_expected={rep.get('expected_rvv_flags')} "
+        f"oracle={exp_rvv_f}",
+      )
+    if rep.get("witness_counts") != exp_wit or rep.get("expected_witness") != exp_wit:
+      raise VerifierError(
+        "FAIL",
+        f"legacy cs1_c2 rvv/{cname}: independent oracle witness mismatch: "
+        f"got={rep.get('witness_counts')} oracle={exp_wit}",
+      )
     if end.get("manifest_sha256") != _sha256_file(cdir / "manifest.json") or end.get(
       "report_sha256"
     ) != _sha256_file(cdir / "report.json"):
@@ -3660,7 +5204,30 @@ def _check_legacy_cs1_rvv_raw(
     ret_sha = _sha256_file(cdir / "retirements.jsonl")
     if rep.get("retirements_sha256") != ret_sha:
       raise VerifierError("FAIL", f"legacy cs1_c2 rvv/{cname}: retirements.jsonl sha mismatch")
-    out[cname] = {"verdict": "PASS", "retirements_sha256": ret_sha}
+    got_bytes = (cdir / "output.bin").read_bytes()
+    if got_bytes != exp_bytes:
+      first_diff = next(
+        (i for i, (a, b) in enumerate(zip(got_bytes, exp_bytes, strict=False)) if a != b),
+        min(len(got_bytes), len(exp_bytes)),
+      )
+      raise VerifierError(
+        "FAIL",
+        f"legacy cs1_c2 rvv/{cname}: independent oracle mismatch on output.bin at byte {first_diff} "
+        f"(got {len(got_bytes)}B vs expected {len(exp_bytes)}B)",
+      )
+    out_sha = hashlib.sha256(got_bytes).hexdigest()
+    if out_sha != str(rep.get("actual_output_sha256")) or out_sha != str(rep.get("expected_output_sha256")):
+      raise VerifierError(
+        "FAIL",
+        f"legacy cs1_c2 rvv/{cname}: output.bin sha256 {out_sha} != report "
+        f"({rep.get('actual_output_sha256')}, {rep.get('expected_output_sha256')})",
+      )
+    out[cname] = {
+      "verdict": "PASS",
+      "retirements_sha256": ret_sha,
+      "output_sha256": out_sha,
+      "rvv_flags": int(rep["observed_ledger"]),
+    }
   return {"verdict": "PASS", "segregated_legacy": True, "satisfies_v4_row": False, "cases": out}
 
 
@@ -3768,7 +5335,7 @@ def _check_legacy_g1_gates_raw(
   seen_nonces: dict[str, Path],
   forbidden_nonces: set[str],
 ) -> dict[str, Any]:
-  """R2: verify distinct non-aliased `gates/g1/g1_gate_report.json` vs `gates/g1_cu/g1_gate_report.json`."""
+  """R2/R11: verify non-aliased `g1` vs `g1_cu` reports against authoritative `REQUIRED_G1_CHECKS`."""
   g1_p = root / "gates/g1/g1_gate_report.json"
   g1_cu_p = root / "gates/g1_cu/g1_gate_report.json"
   _check_regular_no_alias(g1_p, seen_inodes, "gates/g1/g1_gate_report.json")
@@ -3776,47 +5343,23 @@ def _check_legacy_g1_gates_raw(
   g1 = _read_json_strict(g1_p)
   g1_cu = _read_json_strict(g1_cu_p)
 
-  if g1.get("stage") != "G1" or g1.get("scope") is not None or g1.get("pass") is not True:
-    raise VerifierError(
-      "FAIL", f"R2 plain G1 report invalid or swapped: stage={g1.get('stage')!r} scope={g1.get('scope')!r}"
-    )
-  g1_checks = g1.get("checks", [])
-  if (
-    not isinstance(g1_checks, list)
-    or len(g1_checks) != 8
-    or not all(c.get("ok") is True for c in g1_checks)
-  ):
-    raise VerifierError("FAIL", f"R2 plain G1 expected 8 passing checks, got {len(g1_checks)}")
-
-  if g1_cu.get("stage") != "G1" or g1_cu.get("scope") != "cu" or g1_cu.get("pass") is not True:
-    raise VerifierError(
-      "FAIL",
-      f"R2 G1 --scope cu invalid or swapped: stage={g1_cu.get('stage')!r} scope={g1_cu.get('scope')!r}",
-    )
-  cu_checks = g1_cu.get("checks", [])
-  if (
-    not isinstance(cu_checks, list)
-    or len(cu_checks) != 9
-    or not all(c.get("ok") is True for c in cu_checks)
-  ):
-    raise VerifierError("FAIL", f"R2 G1 --scope cu expected 9 passing checks, got {len(cu_checks)}")
-  seal_row = next((c for c in cu_checks if c.get("check") == "cu.seal"), None)
-  if seal_row is None:
-    raise VerifierError("FAIL", "R2 G1 --scope cu missing cu.seal check")
+  g1_res = validate_g1_gate_report(g1, want_scope=None, label="R2 plain G1")
   expected_seal = arch_spec.get("expected_cu_seal_sha256")
-  if expected_seal and str(expected_seal) not in str(seal_row.get("detail", "")):
-    raise VerifierError(
-      "FAIL", f"R2 cu.seal detail {seal_row.get('detail')!r} missing expected seal {expected_seal!r}"
-    )
+  g1_cu_res = validate_g1_gate_report(
+    g1_cu,
+    want_scope="cu",
+    expected_cu_seal=str(expected_seal) if expected_seal else None,
+    label="R2 G1 --scope cu",
+  )
   return {
     "verdict": "PASS",
     "segregated_legacy": True,
     "satisfies_v4_row": False,
-    "g1_checks": len(g1_checks),
+    "g1_checks": g1_res["checks_count"],
     "g1_sha256": _sha256_file(g1_p),
-    "g1_cu_checks": len(cu_checks),
+    "g1_cu_checks": g1_cu_res["checks_count"],
     "g1_cu_sha256": _sha256_file(g1_cu_p),
-    "cu_seal_detail": seal_row.get("detail"),
+    "cu_seal_detail": g1_cu_res["cu_seal_detail"],
   }
 
 
@@ -3900,7 +5443,7 @@ ARCHITECTURE_CHECKERS: dict[str, ArchitectureChecker] = {
   "check_at02_raw": _check_at02_raw,
   "check_at02a_raw": _check_at02a_raw,
   "check_at02b_raw": _check_at02b_raw,
-  "check_at03_raw": _check_general_v4_raw,
+  "check_at03_raw": _check_at03_raw,
   "check_at04_raw": _check_at04_raw,
   "check_at05_raw": _check_at05_raw,
   "check_at05a_raw": _check_at05a_raw,

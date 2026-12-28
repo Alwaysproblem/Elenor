@@ -733,19 +733,32 @@ def _passive_stream_view(
     yield view_dir
 
 
-def check_row7_mfe_overlap(pair: Path, *, n: int, prefetched: bool) -> dict[str, Any]:
-  """CONCERN-3.1 exact join for Row 7 MFE Frame-write x PE effective compute overlap.
+def check_row7_mfe_overlap(
+  pair: Path,
+  *,
+  n: int,
+  prefetched: bool,
+  measured_window: tuple[int, int] | None = None,
+  measured_owners: set[tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+  """CONCERN-3.1 + R25 exact join for Row 7 MFE Frame-write x PE effective compute overlap.
 
   Joins `edges.jsonl` `transport` `stage=="frame_write"` against same-edge `w4_payload.jsonl`
   `bank_write` on `int(w4["req_id"], 16) == edges["segment"] == int(mfe_w6["terminal_id"], 16)` AND
   `edges["move_key"] == int(mfe_w6["txn_id"], 16)` within enclosing `mfe_w6.jsonl` `inbound`
   `[seg_req, local_close]` intervals coinciding with same-owner `effective_work > 0` PE edges.
+  Under R25, partitions overlap edges into `measured` (strictly inside measured_window AND
+  belonging to measured_owners) vs `prime` vs `full_session`, enforcing PASS/FAIL strictly on
+  `measured` so warm priming can never substitute for the measured window.
   """
   passive = pair / "passive"
   probe_dir = passive / "probe"
   w4_rows = _read_jsonl_body(probe_dir / "w4_payload.jsonl")
   mfe_rows = _read_jsonl_body(probe_dir / "mfe_w6.jsonl")
   stall_rows = _read_jsonl_body(probe_dir / "stall_and_am.jsonl")
+  measured_owners_lo16 = (
+    {(c, g & 0xFFFF) for c, g in measured_owners} if measured_owners is not None else None
+  )
 
   # Index w4_payload bank_write by (edge, segment_id) where segment_id = int(req_id, 16) (CONCERN-3.1!).
   w4_bw: set[tuple[int, int]] = set()
@@ -778,7 +791,9 @@ def check_row7_mfe_overlap(pair: Path, *, n: int, prefetched: bool) -> dict[str,
 
   pair_win = read_pair_window(pair / "normal", passive)
   verified_fw_edges: set[int] = set()
-  overlap_edges: set[int] = set()
+  measured_overlap_edges: set[int] = set()
+  prime_overlap_edges: set[int] = set()
+  full_overlap_edges: set[int] = set()
   unmatched_fw = 0
   for row in iter_pair_rows(passive, pair_win, instances=n):
     edge = int(row["edge"])
@@ -789,45 +804,66 @@ def check_row7_mfe_overlap(pair: Path, *, n: int, prefetched: bool) -> dict[str,
       seg = int(tr["segment"])
       ctx_s = int(tr["ctx_slot"])
       ctx_g = int(tr["ctx_generation"]) & 0xFFFF
-      # CONCERN-3.1 exact 3-way join:
-      #   int(w4_bank_write["req_id"], 16) == edges["segment"] == int(mfe_w6["terminal_id"], 16)
-      #   AND edges["move_key"] == int(mfe_w6["txn_id"], 16)
-      #   AND edge within mfe_w6 inbound [seg_req, local_close]
       fw_span = seg_span.get((mk, seg))
       if (edge, seg) not in w4_bw or fw_span is None or not (fw_span[0] <= edge <= fw_span[1]):
         unmatched_fw += 1
         continue
       verified_fw_edges.add(edge)
       if (edge, ctx_s, ctx_g) in mac_edges:
-        overlap_edges.add(edge)
+        full_overlap_edges.add(edge)
+        in_win = measured_window is None or (measured_window[0] <= edge <= measured_window[1])
+        in_own = measured_owners_lo16 is None or ((ctx_s, ctx_g) in measured_owners_lo16)
+        if in_win and in_own:
+          measured_overlap_edges.add(edge)
+        else:
+          prime_overlap_edges.add(edge)
   if unmatched_fw > 0:
     raise ProfileVerifyError(
       "FAIL",
       f"Row 7 CONCERN-3.1 join failed: {unmatched_fw} frame_write beats "
       "failed w4_payload/mfe_w6 segment join",
     )
-  if prefetched and not overlap_edges:
-    raise ProfileVerifyError("FAIL", "Row 7 prefetched run had 0 MFE frame_write x MAC overlap edges")
-  if not prefetched and overlap_edges:
+  if prefetched and not measured_overlap_edges:
     raise ProfileVerifyError(
-      "FAIL", f"Row 7 serial run had unexpected {len(overlap_edges)} MFE frame_write x MAC overlap edges"
+      "FAIL",
+      f"Row 7 prefetched run had 0 measured MFE frame_write x MAC overlap edges "
+      f"(prime={len(prime_overlap_edges)}, full={len(full_overlap_edges)})",
+    )
+  if not prefetched and measured_overlap_edges:
+    raise ProfileVerifyError(
+      "FAIL",
+      f"Row 7 serial run had unexpected {len(measured_overlap_edges)} measured MFE frame_write x MAC "
+      "overlap edges",
     )
   return {
     "n": n,
     "verified_frame_write_edges": len(verified_fw_edges),
-    "mfe_mac_overlap_edges": len(overlap_edges),
-    "sample_overlap_edges": sorted(overlap_edges)[:16],
+    "mfe_mac_overlap_edges": len(measured_overlap_edges),
+    "measured_mfe_mac_overlap_edges": len(measured_overlap_edges),
+    "prime_mfe_mac_overlap_edges": len(prime_overlap_edges),
+    "full_session_mfe_mac_overlap_edges": len(full_overlap_edges),
+    "sample_overlap_edges": sorted(measured_overlap_edges)[:16],
   }
 
 
-def check_row6_ablation_overlaps(pair: Path, cell: str, *, n: int = 3) -> dict[str, Any]:
-  """CONCERN-3: Reconstruct Row 6 cross-block L/M/D witnesses strictly from edges.jsonl."""
+def check_row6_ablation_overlaps(
+  pair: Path,
+  cell: str,
+  *,
+  n: int = 3,
+  measured_window: tuple[int, int] | None = None,
+  measured_owners: set[tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+  """CONCERN-3 + R25: Reconstruct Row 6 cross-block L/M/D witnesses strictly from edges.jsonl.
+
+  Partitions edges into `measured` (strictly inside measured_window AND owner in measured_owners)
+  vs `prime` vs `full_session`, and enforces all PASS/FAIL ablation assertions strictly on `measured`.
+  """
   passive = pair / "passive"
   pair_win = read_pair_window(pair / "normal", passive)
   l_map: dict[tuple[int, tuple[int, ...], int, int], set[int]] = defaultdict(set)
   m_map: dict[tuple[int, tuple[int, ...], int, int], set[int]] = defaultdict(set)
   d_map: dict[tuple[int, tuple[int, ...], int, int], set[int]] = defaultdict(set)
-  # Track parent tag -> logical_chain from edges.jsonl `operand` (stage=="consume") and `pipeline` (rs_pop)
   tag_to_chain: dict[int, int] = {}
   pending_compute: list[tuple[int, tuple[int, ...], int, int, int]] = []
   for row in iter_pair_rows(passive, pair_win, instances=n):
@@ -839,16 +875,13 @@ def check_row6_ablation_overlaps(pair: Path, cell: str, *, n: int = 3) -> dict[s
     own = owner_key(own_raw)
     pgen = int(row["phase_generation"])
     key = (edge, own, pgen, inst)
-    # Build move_key -> logical_chain map from active chains[] on this edge
     mk_to_ch: dict[int, int] = {}
     for ch_obj in row.get("chains") or ():
       if isinstance(ch_obj, dict) and ch_obj.get("logical_chain") is not None:
         mk_to_ch[int(ch_obj["move_key"])] = int(ch_obj["logical_chain"])
-    # L: edges.jsonl `L` list (cn_cu_probe.inc:347-357) carries `block` (= logical_chain)
     for l_ev in row.get("L") or ():
       if l_ev.get("block") is not None:
         l_map[key].add(int(l_ev["block"]))
-    # Map parent tags -> logical_chain via `operand` consume (`block`) and `pipeline` rs_pop (`move_key`)
     for op_ev in row.get("operand") or ():
       if (
         op_ev.get("stage") == "consume" and op_ev.get("tag") is not None and op_ev.get("block") is not None
@@ -859,14 +892,12 @@ def check_row6_ablation_overlaps(pair: Path, cell: str, *, n: int = 3) -> dict[s
         ch_id = mk_to_ch.get(int(pip["move_key"]))
         if ch_id is not None:
           tag_to_chain[int(pip["tag"])] = ch_id
-    # M: edges.jsonl `compute` list on N=1 carries `logical_chain` directly (or `tag` on N>1)
     for comp in row.get("compute") or ():
       if int(comp.get("valid_lanes", 0)) > 0:
         if comp.get("logical_chain") is not None:
           m_map[key].add(int(comp["logical_chain"]))
         elif comp.get("tag") is not None:
           pending_compute.append((edge, own, pgen, inst, int(comp["tag"])))
-    # D: edges.jsonl `D` list (cn_cu_probe.inc:461-470) carries `logical_chain`
     for dr in row.get("D") or ():
       if dr.get("logical_chain") is not None:
         d_map[key].add(int(dr["logical_chain"]))
@@ -885,45 +916,68 @@ def check_row6_ablation_overlaps(pair: Path, cell: str, *, n: int = 3) -> dict[s
   md_edges: list[int] = []
   ld_edges: list[int] = []
   lmd_edges: list[int] = []
+  prime_lm: list[int] = []
+  prime_md: list[int] = []
+  prime_ld: list[int] = []
+  prime_lmd: list[int] = []
   for key in sorted(all_keys):
+    edge, own, _pgen, _inst = key
     ls, ms, ds = l_map.get(key, set()), m_map.get(key, set()), d_map.get(key, set())
     has_lm = any(lc > mc for lc in ls for mc in ms)
     has_md = any(mc > dc for mc in ms for dc in ds)
     has_ld = any(lc > dc for lc in ls for dc in ds)
     has_lmd = any(lc > mc > dc for lc in ls for mc in ms for dc in ds)
-    if has_lm:
-      lm_edges.append(key[0])
-    if has_md:
-      md_edges.append(key[0])
-    if has_ld:
-      ld_edges.append(key[0])
-    if has_lmd:
-      lmd_edges.append(key[0])
+    in_win = measured_window is None or (measured_window[0] <= edge <= measured_window[1])
+    in_own = measured_owners is None or ((int(own[1]), int(own[2])) in measured_owners)
+    is_measured = in_win and in_own
+    if is_measured:
+      if has_lm:
+        lm_edges.append(edge)
+      if has_md:
+        md_edges.append(edge)
+      if has_ld:
+        ld_edges.append(edge)
+      if has_lmd:
+        lmd_edges.append(edge)
+    else:
+      if has_lm:
+        prime_lm.append(edge)
+      if has_md:
+        prime_md.append(edge)
+      if has_ld:
+        prime_ld.append(edge)
+      if has_lmd:
+        prime_lmd.append(edge)
 
   if cell == "serial":
     if lm_edges or md_edges or ld_edges or lmd_edges:
       raise ProfileVerifyError(
         "FAIL",
-        f"ablation/serial has forbidden cross-block overlap: "
+        f"ablation/serial has forbidden measured cross-block overlap: "
         f"LM={len(lm_edges)} MD={len(md_edges)} LD={len(ld_edges)} LMD={len(lmd_edges)}",
       )
   elif cell == "operand_double_only":
     if not lm_edges or md_edges or ld_edges or lmd_edges:
       raise ProfileVerifyError(
         "FAIL",
-        f"ablation/operand_double_only overlap violation: "
-        f"LM={len(lm_edges)} MD={len(md_edges)} LD={len(ld_edges)} LMD={len(lmd_edges)}",
+        f"ablation/operand_double_only measured overlap violation: "
+        f"LM={len(lm_edges)} MD={len(md_edges)} LD={len(ld_edges)} LMD={len(lmd_edges)} "
+        f"(prime LM={len(prime_lm)})",
       )
   elif cell == "am_double_only":
     if lm_edges or not md_edges or lmd_edges:
       raise ProfileVerifyError(
         "FAIL",
-        f"ablation/am_double_only overlap violation: "
-        f"LM={len(lm_edges)} MD={len(md_edges)} LD={len(ld_edges)} LMD={len(lmd_edges)}",
+        f"ablation/am_double_only measured overlap violation: "
+        f"LM={len(lm_edges)} MD={len(md_edges)} LD={len(ld_edges)} LMD={len(lmd_edges)} "
+        f"(prime MD={len(prime_md)})",
       )
   elif cell == "both_double":
     if not lmd_edges:
-      raise ProfileVerifyError("FAIL", "ablation/both_double missing required L∩M∩D triple witness")
+      raise ProfileVerifyError(
+        "FAIL",
+        f"ablation/both_double missing required measured L∩M∩D triple witness (prime LMD={len(prime_lmd)})",
+      )
 
   return {
     "cell": cell,
@@ -931,6 +985,14 @@ def check_row6_ablation_overlaps(pair: Path, cell: str, *, n: int = 3) -> dict[s
     "cross_MD_edges": len(md_edges),
     "cross_LD_edges": len(ld_edges),
     "cross_LMD_edges": len(lmd_edges),
+    "prime_cross_LM_edges": len(prime_lm),
+    "prime_cross_MD_edges": len(prime_md),
+    "prime_cross_LD_edges": len(prime_ld),
+    "prime_cross_LMD_edges": len(prime_lmd),
+    "full_session_cross_LM_edges": len(lm_edges) + len(prime_lm),
+    "full_session_cross_MD_edges": len(md_edges) + len(prime_md),
+    "full_session_cross_LD_edges": len(ld_edges) + len(prime_ld),
+    "full_session_cross_LMD_edges": len(lmd_edges) + len(prime_lmd),
     "stall_and_am_drain_rows": stall_drain_count,
     "sample_lmd_edges": lmd_edges[:8],
   }
@@ -1539,10 +1601,28 @@ def verify_profile_bundle(
                   pdir, last_edge=last_edge, supply_run=p_nonce
                 )
               elif row_obj.workload == "ablation":
-                rec["ablation_overlaps"] = check_row6_ablation_overlaps(view_dir, row_obj.name, n=n_inst)
+                m_win = (int(brep["admission_edge"]), int(brep["final_l2_ack_edge"]))
+                m_own = {
+                  (int(w["ctx_slot"]), int(w["ctx_generation"]))
+                  for w in brep["wave_windows"]
+                  if not w["warmup"]
+                }
+                rec["ablation_overlaps"] = check_row6_ablation_overlaps(
+                  view_dir, row_obj.name, n=n_inst, measured_window=m_win, measured_owners=m_own
+                )
               elif row_obj.workload == "control_mfe_prefetch":
+                m_win = (int(brep["admission_edge"]), int(brep["final_l2_ack_edge"]))
+                m_own = {
+                  (int(w["ctx_slot"]), int(w["ctx_generation"]))
+                  for w in brep["wave_windows"]
+                  if not w["warmup"]
+                }
                 rec["mfe_overlap"] = check_row7_mfe_overlap(
-                  view_dir, n=n_inst, prefetched=row_obj.name.endswith("prefetched")
+                  view_dir,
+                  n=n_inst,
+                  prefetched=row_obj.name.endswith("prefetched"),
+                  measured_window=m_win,
+                  measured_owners=m_own,
                 )
               elif row_obj.workload == "control_w1_last_use":
                 w1_rows = _read_jsonl_body(pdir / "w1_budget.jsonl")

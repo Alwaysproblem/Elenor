@@ -2011,10 +2011,13 @@ def v4_diagnose_full_pool_streams(
 
     edge_mfe_writes: list[tuple[tuple[int, int], int, int, int]] = []
     edge_mfe_reads: list[tuple[tuple[int, int], int, int, int, int]] = []
-    # Per-instance records extracted from edges.jsonl on MULTI (N >= 2):
+    # Per-instance records extracted from edges.jsonl (both N=1 and MULTI):
     edges_l_by_inst: dict[int, list[tuple[tuple[int, int], int, int, int, int]]] = defaultdict(list)
     edges_d_by_inst: dict[int, list[tuple[int, int]]] = defaultdict(list)
     edges_mt_by_inst: dict[int, list[int]] = defaultdict(list)
+    edges_comp_by_inst: dict[int, list[tuple[int | None, int | None, int | None, int | None, int]]] = (
+      defaultdict(list)
+    )
 
     if e_batch:
       seen_edges_count += 1
@@ -2187,8 +2190,20 @@ def v4_diagnose_full_pool_streams(
               tag_meta[(op_own, tag_v)] = (ch_op, sidx_op, grp_op)
 
           for comp in row.get("compute") or ():
-            if uint(comp, "valid_lanes") > 0 and comp.get("mt_index") is not None:
-              edges_mt_by_inst[inst].append(uint(comp, "mt_index"))
+            vlanes_e = uint(comp, "valid_lanes")
+            if vlanes_e > 0:
+              mt_e = uint(comp, "mt_index") if comp.get("mt_index") is not None else None
+              if mt_e is not None:
+                edges_mt_by_inst[inst].append(mt_e)
+              edges_comp_by_inst[inst].append(
+                (
+                  int(comp["tag"]) if comp.get("tag") is not None else None,
+                  uint(comp, "pe_block") if comp.get("pe_block") is not None else None,
+                  uint(comp, "strip") if comp.get("strip") is not None else None,
+                  mt_e,
+                  vlanes_e,
+                )
+              )
 
           for dr in row.get("D") or ():
             if dr.get("logical_chain") is not None:
@@ -2200,6 +2215,22 @@ def v4_diagnose_full_pool_streams(
               else:
                 d_bk = -1
               edges_d_by_inst[inst].append((d_ch, d_bk))
+        else:
+          for comp in row.get("compute") or ():
+            vlanes_e = uint(comp, "valid_lanes")
+            if vlanes_e > 0:
+              mt_e = uint(comp, "mt_index") if comp.get("mt_index") is not None else None
+              if mt_e is not None:
+                edges_mt_by_inst[inst].append(mt_e)
+              edges_comp_by_inst[inst].append(
+                (
+                  int(comp["tag"]) if comp.get("tag") is not None else None,
+                  uint(comp, "pe_block") if comp.get("pe_block") is not None else None,
+                  uint(comp, "strip") if comp.get("strip") is not None else None,
+                  mt_e,
+                  vlanes_e,
+                )
+              )
       if seen_inst_mask != (1 << instances) - 1:
         fail(f"edges.jsonl edge {cur_edge}: incomplete instance mask {seen_inst_mask:#x}")
 
@@ -2261,6 +2292,10 @@ def v4_diagnose_full_pool_streams(
               f"stall=({own}, ch={ch}, grp={grp}) edges={el_list}"
             )
           sidx = matched_el[0][3]
+        elif row.get("l_slice") is not None:
+          sidx = int(row["l_slice"])
+          if row.get("l_word") is not None and not (0 <= int(row["l_word"]) <= 7):
+            fail(f"N=1 preload_l_write invalid l_word {row['l_word']} at edge {cur_edge}")
         v4_validate_operand_group(dict(pol), chain=ch, slice_index=sidx, operand_group=grp)
         cmeta = s_meta["chains"][ch]
         if row_idx_opt is not None and (row_idx_opt < 0 or row_idx_opt >= cmeta["slice_k"]):
@@ -2349,32 +2384,80 @@ def v4_diagnose_full_pool_streams(
         if eff <= 0 or amask == 0:
           per_inst_diag_zero_cancel[inst] += 1
           continue
+        if row.get("chain") is None:
+          fail(f"stall_and_am.{sdk}@{cur_edge} inst {inst}: missing chain")
         ch = int(row["chain"])
         cmeta = s_meta["chains"][ch]
         mac_ggen = _v4_hex_int(row.get("group_generation", "0x0"), "stall_and_am.group_generation")
-        if sdk == "preload_mac" and mac_ggen > 0 and row.get("operand_group") is not None:
+        ptag_opt = (
+          _v4_hex_int(row["parent_tag"], "stall_and_am.parent_tag")
+          if row.get("parent_tag") is not None
+          else None
+        )
+        pe_blk_opt = int(row["pe_block"]) if row.get("pe_block") is not None else None
+        pe_strip_opt = int(row["pe_strip"]) if row.get("pe_strip") is not None else None
+        if sdk == "preload_mac":
+          if row.get("operand_group") is None or mac_ggen <= 0:
+            fail(
+              f"stall_and_am.preload_mac@{cur_edge} inst {inst} chain {ch}: "
+              f"missing operand_group={row.get('operand_group')!r} or zero group_generation={mac_ggen}"
+            )
           grp = int(row["operand_group"])
-          v4_validate_operand_group(dict(pol), chain=ch, slice_index=0, operand_group=grp)
+          sidx_m = 0
+          if ptag_opt is not None and (own, ptag_opt) in tag_meta:
+            t_ch, sidx_m, t_grp = tag_meta[(own, ptag_opt)]
+            if t_ch != ch or t_grp != grp:
+              fail(
+                f"stall_and_am/edges operand mismatch at edge {cur_edge} inst {inst}: "
+                f"tag 0x{ptag_opt:x} stall=(ch={ch},grp={grp}) != edges=(ch={t_ch},grp={t_grp})"
+              )
+          v4_validate_operand_group(dict(pol), chain=ch, slice_index=sidx_m, operand_group=grp)
         else:
-          grp = int(cmeta["first_group"])
-        # BLOCKER-3a: authoritative AM bank resolution.
+          grp = (
+            int(row["operand_group"])
+            if row.get("operand_group") is not None
+            else int(cmeta["first_group"])
+          )
+        # R03: authoritative bidirectional AM bank verification on BOTH N=1 and MULTI (no policy fallback).
         pol_bank = int(cmeta["bank"])
-        if instances == 1:
-          got_bk = int(row["bank"]) if row.get("bank") is not None else -1
-          if got_bk != pol_bank:
-            fail(
-              f"return_routed_to_wrong_bank: N=1 edge {cur_edge} chain {ch} "
-              f"preload_mac bank {got_bk} != policy bank {pol_bank}"
-            )
-          true_bank = got_bk
-        else:
-          true_bank = pol_bank
-          mts = edges_mt_by_inst.get(inst, ())
-          if mts and all((0 <= mt < 4) != (true_bank == 0) for mt in mts):
-            fail(
-              f"edges.compute mt_index {mts} disagrees with policy bank {true_bank} "
-              f"for chain {ch} at edge {cur_edge} inst {inst}"
-            )
+        got_bk = int(row["bank"]) if row.get("bank") is not None else -1
+        if got_bk != pol_bank:
+          fail(
+            f"return_routed_to_wrong_bank: edge {cur_edge} inst {inst} chain {ch} "
+            f"{sdk} bank {got_bk} != policy bank {pol_bank}"
+          )
+        true_bank = got_bk
+        # R03: strict 1:1 bidirectional parity between stall_and_am MAC and edges.jsonl compute.
+        comp_cands = edges_comp_by_inst.get(inst)
+        if not comp_cands:
+          fail(
+            f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst}: "
+            f"missing edges.compute for {sdk} ch={ch} pe_block={pe_blk_opt} eff={eff}"
+          )
+        match_idx: int | None = None
+        for ci, (c_tag, c_blk, c_strip, _c_mt, c_lanes) in enumerate(comp_cands):
+          if c_lanes != eff:
+            continue
+          if pe_blk_opt is not None and c_blk is not None and c_blk != pe_blk_opt:
+            continue
+          if ptag_opt is not None and c_tag is not None and c_tag != ptag_opt:
+            continue
+          if pe_strip_opt is not None and c_strip is not None and c_strip != pe_strip_opt:
+            continue
+          match_idx = ci
+          break
+        if match_idx is None:
+          fail(
+            f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst}: "
+            f"no edges.compute matched {sdk} ch={ch} tag={row.get('parent_tag')} "
+            f"pe_block={pe_blk_opt} strip={pe_strip_opt} eff={eff} in {comp_cands}"
+          )
+        _m_tag, _m_blk, _m_strip, m_mt, _m_lanes = comp_cands.pop(match_idx)
+        if m_mt is not None and ((0 <= m_mt < 4) != (true_bank == 0)):
+          fail(
+            f"edges.compute mt_index {m_mt} disagrees with bank {true_bank} "
+            f"for chain {ch} at edge {cur_edge} inst {inst}"
+          )
         observed_banks_by_inst[inst].add(true_bank)
         observed_groups_by_inst_chain[(inst, ch)].add(grp)
         last_mac_edge_by_chain[(own, inst, ch)] = cur_edge
@@ -2397,11 +2480,21 @@ def v4_diagnose_full_pool_streams(
               f"return_routed_to_wrong_bank: N=1 edge {cur_edge} am_drain chain {d_ch} "
               f"bank {d_bank} != policy bank {pol_bk}"
             )
+          if (
+            row.get("drain_txn") is not None
+            and _v4_hex_int(row["drain_txn"], "stall_and_am.drain_txn") == 0
+          ):
+            fail(f"N=1 stall_and_am.am_drain zero drain_txn at edge {cur_edge}")
         else:
           ed_list = edges_d_by_inst.get(inst, [])
           if not ed_list:
             fail(f"MULTI stall_and_am.am_drain at edge {cur_edge} inst {inst} missing edges.D record")
           d_ch, ed_bk = ed_list[0]
+          if row.get("chain") is not None and int(row["chain"]) != d_ch:
+            fail(
+              f"MULTI am_drain chain mismatch at edge {cur_edge} inst {inst}: "
+              f"stall={row['chain']} != edges={d_ch}"
+            )
           pol_bk = int(s_meta["chains"][d_ch]["bank"])
           if d_bank != pol_bk or (ed_bk >= 0 and ed_bk != d_bank):
             fail(
@@ -2415,6 +2508,14 @@ def v4_diagnose_full_pool_streams(
         if s_meta["chains"][d_ch]["block_pos"] == 0:
           if not per_inst_d_c0[inst] or per_inst_d_c0[inst][-1] != cur_edge:
             per_inst_d_c0[inst].append(cur_edge)
+
+    # R03: fail closed if edges.jsonl emitted any compute beat unmatched by stall_and_am.
+    for inst_u, rem_comps in edges_comp_by_inst.items():
+      if rem_comps:
+        fail(
+          f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst_u}: "
+          f"{len(rem_comps)} edges.compute event(s) absent from stall_and_am: {rem_comps}"
+        )
 
     # ---- Same-edge Dimension 1 (Level-1 MFE inbound write ∩ disjoint L1 vec_rsp read) ----
     for w_own, w_lo, w_hi, _w_txn in edge_mfe_writes:

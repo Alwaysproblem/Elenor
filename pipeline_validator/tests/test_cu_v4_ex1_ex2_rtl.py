@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import sys
 from collections.abc import Mapping
@@ -79,7 +80,11 @@ if str(_SCRIPTS_LIB_DIR) not in sys.path:
 
 import cu_kernel_build  # noqa: E402
 
-V4_18_OUT_ROOT = REPO_ROOT / "out/coral_nexus/V4-18/pytest_live"
+import tempfile
+
+V4_18_OUT_ROOT = Path(
+  os.environ.get("CN_PYTEST_LIVE_ROOT", str(Path(tempfile.gettempdir()) / f"cn_v4_18_live_{os.getpid()}"))
+)
 _CFG_N4 = H / "configs/cu_c2_n4.yaml"
 
 

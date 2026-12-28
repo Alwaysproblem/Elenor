@@ -273,7 +273,13 @@ def test_v4_25_at06_rejects_queue_only_and_zero_active_byte_mask(tmp_path: Path)
         "event": "issue",
         "ctx_slot": 0,
         "ctx_generation": 0,
+        "op_seq": 10,
         "rob_entry": 1,
+        "uop_idx": 0,
+        "uop_type": 1,
+        "sew": 2,
+        "unit": 0,
+        "last_uop": 1,
         "active_byte_mask": 0,
       },
       {
@@ -281,13 +287,45 @@ def test_v4_25_at06_rejects_queue_only_and_zero_active_byte_mask(tmp_path: Path)
         "event": "return",
         "ctx_slot": 0,
         "ctx_generation": 0,
+        "op_seq": 10,
         "rob_entry": 1,
+        "uop_idx": 0,
+        "uop_type": 1,
+        "sew": 2,
+        "unit": 0,
+        "last_uop": 1,
         "active_byte_mask": 0,
       },
     ],
   )
   with pytest.raises(CaptureError, match="zero same-owner RVV/matrix overlaps"):
     check_at06_rvv_matrix_overlap(p_zero, expected_owner_ctx=0, expect_overlap=True)
+
+  # Case B2 (R15): Orphan return without matching issue MUST FAIL (cannot forge overlap)!
+  p_orphan = tmp_path / "orphan_return"
+  _write_probe_jsonl(p_orphan / "stall_and_am.jsonl", "stall_and_am", [mac_row])
+  _write_probe_jsonl(
+    p_orphan / "rvv_falu_uop.jsonl",
+    "rvv_falu_uop",
+    [
+      {
+        "edge": 100,
+        "event": "return",
+        "ctx_slot": 0,
+        "ctx_generation": 0,
+        "op_seq": 10,
+        "rob_entry": 1,
+        "uop_idx": 0,
+        "uop_type": 1,
+        "sew": 2,
+        "unit": 0,
+        "last_uop": 1,
+        "active_byte_mask": 0xFFFF,
+      }
+    ],
+  )
+  with pytest.raises(CaptureError, match="orphan"):
+    check_at06_rvv_matrix_overlap(p_orphan, expected_owner_ctx=0, expect_overlap=True)
 
   # Case C: Non-zero active_byte_mask spanning edge 100 PASSES cleanly!
   p_ok = tmp_path / "ok_mask"
@@ -301,7 +339,13 @@ def test_v4_25_at06_rejects_queue_only_and_zero_active_byte_mask(tmp_path: Path)
         "event": "issue",
         "ctx_slot": 0,
         "ctx_generation": 0,
+        "op_seq": 11,
         "rob_entry": 1,
+        "uop_idx": 0,
+        "uop_type": 1,
+        "sew": 2,
+        "unit": 0,
+        "last_uop": 1,
         "active_byte_mask": 0xFFFF,
       },
       {
@@ -309,7 +353,13 @@ def test_v4_25_at06_rejects_queue_only_and_zero_active_byte_mask(tmp_path: Path)
         "event": "return",
         "ctx_slot": 0,
         "ctx_generation": 0,
+        "op_seq": 11,
         "rob_entry": 1,
+        "uop_idx": 0,
+        "uop_type": 1,
+        "sew": 2,
+        "unit": 0,
+        "last_uop": 1,
         "active_byte_mask": 0xFFFF,
       },
     ],
@@ -531,18 +581,24 @@ def test_v4_25_r1_r2_r6_hygiene_and_g1_swap_controls(tmp_path: Path) -> None:
     )
   assert e_ex.value.exit_code == 3
 
-  # R2: distinct G1 vs G1 --scope cu reports pass; swapped/aliased reports fail!
+  # R2 / R11: distinct G1 vs G1 --scope cu reports bound to gates.REQUIRED_G1_CHECKS!
+  req_g1_checks = importlib.import_module("hardware.coral_nexus.verification.gates").REQUIRED_G1_CHECKS
+
   g_root = tmp_path / "g1_bundle"
   (g_root / "gates/g1").mkdir(parents=True)
   (g_root / "gates/g1_cu").mkdir(parents=True)
   seal = "deadbeef" * 8
-  g1_doc = {"stage": "G1", "pass": True, "checks": [{"check": f"c{i}", "ok": True} for i in range(8)]}
+  base_checks = [{"check": "gate.spec", "ok": True, "detail": "ok"}] + [
+    {"check": name, "ok": True, "detail": "ok"} for name in req_g1_checks
+  ]
+  g1_doc = {"schema": "cn_gate/v1", "stage": "G1", "pass": True, "exit_code": 0, "checks": base_checks}
   g1_cu_doc = {
+    "schema": "cn_gate/v1",
     "stage": "G1",
     "scope": "cu",
     "pass": True,
-    "checks": [{"check": f"c{i}", "ok": True} for i in range(8)]
-    + [{"check": "cu.seal", "ok": True, "detail": f"seal={seal}"}],
+    "exit_code": 0,
+    "checks": [*base_checks, {"check": "cu.seal", "ok": True, "detail": seal}],
   }
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_doc), encoding="utf-8")
   (g_root / "gates/g1_cu/g1_gate_report.json").write_text(json.dumps(g1_cu_doc), encoding="utf-8")
@@ -553,9 +609,21 @@ def test_v4_25_r1_r2_r6_hygiene_and_g1_swap_controls(tmp_path: Path) -> None:
     ok_g1["verdict"] == "PASS" and ok_g1["segregated_legacy"] is True and ok_g1["satisfies_v4_row"] is False
   )
 
+  # R11: duplicate gate.spec replacing seal.joint MUST fail closed!
+  dup_checks = [
+    c if c["check"] != "seal.joint" else {"check": "gate.spec", "ok": True, "detail": "dup"}
+    for c in base_checks
+  ]
+  g1_dup_doc = {**g1_doc, "checks": dup_checks}
+  (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_dup_doc), encoding="utf-8")
+  with pytest.raises(VerifierError, match="duplicate"):
+    _check_legacy_g1_gates_raw(
+      g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
+    )
+
   # Swap g1 and g1_cu -> FAIL
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_cu_doc), encoding="utf-8")
-  with pytest.raises(VerifierError, match="plain G1 report invalid or swapped"):
+  with pytest.raises(VerifierError, match="unexpectedly carries scope"):
     _check_legacy_g1_gates_raw(
       g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
     )
@@ -779,3 +847,213 @@ def test_v4_25_round2_refusal_stub_and_full_scope_completeness(tmp_path: Path) -
     verify_v4_examples_and_matrix(root, w_full, w_full_sha, readonly=True)
   assert e_r3.value.exit_code == 3
   _chmod_tree_writable(root)
+
+
+def test_wave1_r06_r07_r20_fail_closed_regressions(tmp_path: Path) -> None:
+  """Wave 1 R06/R07/R20 regressions: byte_length=0 proxy, unknown extra_checker, missing subcase."""
+  from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import _check_general_v4_raw
+
+  # R06: byte_length=0 proxy & shrunken refusal list MUST fail closed
+  ref_root = tmp_path / "r06_proxy"
+  rdir = ref_root / "architecture/at04_v4_entry_and_move_ownership"
+  rdir.mkdir(parents=True)
+  (rdir / "proxy.json").write_text(
+    json.dumps(
+      {
+        "id": "binding_select_oob",
+        "layer": "c_abi_policy",
+        "category": "SELECTOR_OOB",
+        "reason_code": "INVALID_SELECTOR",
+        "python_replay_kind": "compile_time_policy",
+        "byte_length": 0,
+        "zero_illegal_side_effects": {"verified": True, "posedge_count": 0},
+      }
+    ),
+    encoding="utf-8",
+  )
+  (rdir / "refusals_index.json").write_text(
+    json.dumps({"refusals": [{"id": "binding_select_oob", "witness_relpath": "proxy.json"}]}),
+    encoding="utf-8",
+  )
+  with pytest.raises(VerifierError):
+    _check_refusal_evidence(
+      ref_root,
+      {
+        "id": "at04_v4_entry_and_move_ownership",
+        "raw_relpath": "architecture/at04_v4_entry_and_move_ownership",
+      },
+      {},
+      {},
+      {},
+      set(),
+    )
+
+  # R07: unknown extra_checker raises input_error & missing required subcase (order_qp) raises FAIL!
+  g_root = tmp_path / "r07_gen"
+  gdir = g_root / "architecture/repair_p1_01_dynamic_order_and_select"
+  (gdir / "order_pq").mkdir(parents=True)
+  (gdir / "case_index.json").write_text(
+    json.dumps(
+      {"subcases": {"order_pq": {"capture_subdir": "order_pq", "extra_checker": "invalid_check"}}}
+    ),
+    encoding="utf-8",
+  )
+  with pytest.raises(VerifierError) as exc_r07:
+    _check_general_v4_raw(
+      g_root,
+      {
+        "id": "repair_p1_01_dynamic_order_and_select",
+        "raw_relpath": "architecture/repair_p1_01_dynamic_order_and_select",
+      },
+      {},
+      {},
+      {},
+      set(),
+    )
+  assert exc_r07.value.exit_code in (1, 3)
+
+
+def test_r11_legacy_cs1_matmul_and_rvv_resigned_1bit_flip_caught_by_independent_oracle(
+  tmp_path: Path,
+) -> None:
+  """BLOCKER-1 (R11): re-signed 1-bit output flips in legacy cs1_c2 matmul/rvv MUST fail independent oracle."""
+  from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import (
+    _check_legacy_cs1_matmul_raw,
+    _check_legacy_cs1_rvv_raw,
+    _legacy_cs1_matmul_oracle,
+    _legacy_cs1_rvv_oracle,
+  )
+
+  # 1. Seed a minimal legacy cs1_c2_matmul_dual directory with valid oracle bytes, then flip 1 bit & re-sign!
+  root = tmp_path / "leg_r11"
+  lib_p = root / "builds_sync/cs1_c2_vme/libcn_cosim.so"
+  lib_p.parent.mkdir(parents=True)
+  lib_p.write_bytes(b"fake-cs1-lib")
+  lib_sha = _sha256_bytes(lib_p.read_bytes())
+  mat_ora = _legacy_cs1_matmul_oracle()
+
+  mbase = root / "architecture/legacy/cs1_c2_matmul_dual"
+  for mode, ctxs in (("ctx0", (0,)), ("ctx1", (1,)), ("dual", (0, 1))):
+    mdir = mbase / mode
+    mdir.mkdir(parents=True)
+    ret_p = mdir / "retirements.jsonl"
+    ret_p.write_text('{"event":"end"}\n', encoding="utf-8")
+    ret_sha = _sha256_bytes(ret_p.read_bytes())
+    man_p = mdir / "manifest.json"
+    man_p.write_text(json.dumps({"library_sha256": lib_sha}), encoding="utf-8")
+    outs_rep: dict[str, Any] = {}
+    roles_rep: dict[str, Any] = {}
+    for c in ctxs:
+      raw_b, vme_f, rvv_f = mat_ora[c]
+      if c == 0:
+        bmut = bytearray(raw_b)
+        bmut[0] ^= 0x01  # 1-bit flip on ctx0!
+        raw_b = bytes(bmut)
+      yp = mdir / f"output_ctx{c}.bin"
+      yp.write_bytes(raw_b)
+      ysha = _sha256_bytes(raw_b)
+      # Re-sign BOTH actual AND expected inside report.json!
+      outs_rep[f"ctx{c}"] = {"actual_output_sha256": ysha, "expected_output_sha256": ysha}
+      roles_rep[f"ctx{c}"] = {"observed_flags": {"vme": vme_f, "rvv": rvv_f}}
+    rep_p = mdir / "report.json"
+    rep_p.write_text(
+      json.dumps(
+        {
+          "verdict": "PASS",
+          "credit_ok": True,
+          "seq_closed": True,
+          "sequencer_faulted": False,
+          "reset_stage": "IDLE",
+          "failures": [],
+          "fault_records": [],
+          "residual_pending": [],
+          "unclosed": [],
+          "retirements_sha256": ret_sha,
+          "outputs": outs_rep,
+          "roles": roles_rep,
+        }
+      ),
+      encoding="utf-8",
+    )
+    (mdir / "run_end.json").write_text(
+      json.dumps(
+        {
+          "verdict": "PASS",
+          "manifest_sha256": _sha256_bytes(man_p.read_bytes()),
+          "report_sha256": _sha256_bytes(rep_p.read_bytes()),
+        }
+      ),
+      encoding="utf-8",
+    )
+  with pytest.raises(VerifierError, match="independent oracle mismatch for ctx0 at byte 0"):
+    _check_legacy_cs1_matmul_raw(
+      root,
+      {"id": "legacy_reg_cs1_matmul_dual", "raw_relpath": "architecture/legacy/cs1_c2_matmul_dual"},
+      {},
+      {},
+      {},
+      set(),
+    )
+
+  # 2. Seed legacy cs1_c2_rvv_smoke with valid oracle bytes except re-signed 1-bit flip on `pow`!
+  rvv_ora = _legacy_cs1_rvv_oracle()
+  rbase = root / "architecture/legacy/cs1_c2_rvv_smoke"
+  for cname, (exp_b, exp_f, exp_w) in rvv_ora.items():
+    cdir = rbase / cname
+    cdir.mkdir(parents=True)
+    ret_p = cdir / "retirements.jsonl"
+    ret_p.write_text('{"event":"end"}\n', encoding="utf-8")
+    ret_sha = _sha256_bytes(ret_p.read_bytes())
+    man_p = cdir / "manifest.json"
+    man_p.write_text(json.dumps({"library_sha256": lib_sha}), encoding="utf-8")
+    raw_b = exp_b
+    if cname == "pow":
+      bmut = bytearray(raw_b)
+      bmut[0] ^= 0x01
+      raw_b = bytes(bmut)
+    (cdir / "output.bin").write_bytes(raw_b)
+    ysha = _sha256_bytes(raw_b)
+    rep_p = cdir / "report.json"
+    rep_p.write_text(
+      json.dumps(
+        {
+          "verdict": "PASS",
+          "credit_ok": True,
+          "seq_closed": True,
+          "sequencer_faulted": False,
+          "reset_stage": "IDLE",
+          "failures": [],
+          "fault_records": [],
+          "residual_pending": [],
+          "unclosed": [],
+          "unverified_guards": [],
+          "observed_ledger": exp_f,
+          "expected_rvv_flags": exp_f,
+          "witness_counts": exp_w,
+          "expected_witness": exp_w,
+          "retirements_sha256": ret_sha,
+          "actual_output_sha256": ysha,
+          "expected_output_sha256": ysha,
+        }
+      ),
+      encoding="utf-8",
+    )
+    (cdir / "run_end.json").write_text(
+      json.dumps(
+        {
+          "verdict": "PASS",
+          "manifest_sha256": _sha256_bytes(man_p.read_bytes()),
+          "report_sha256": _sha256_bytes(rep_p.read_bytes()),
+        }
+      ),
+      encoding="utf-8",
+    )
+  with pytest.raises(VerifierError, match="legacy cs1_c2 rvv/pow: independent oracle mismatch on output.bin at byte 0"):
+    _check_legacy_cs1_rvv_raw(
+      root,
+      {"id": "legacy_reg_cs1_rvv_smoke", "raw_relpath": "architecture/legacy/cs1_c2_rvv_smoke"},
+      {},
+      {},
+      {},
+      set(),
+    )

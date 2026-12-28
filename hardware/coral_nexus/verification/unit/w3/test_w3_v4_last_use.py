@@ -1,4 +1,4 @@
-"""V4-15 (P2-01 · CU-03, CU-08): Standalone Verilator TBs + 6 W3/W1 RTL mutants (MULTI, V4_N1, EP)."""
+"""V4-15/V4-26 (P2-01 · CU-03, CU-08): Standalone Verilator TBs + 7 W3/W1 RTL mutants (MULTI, V4_N1, EP)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ V4_15_W3_KILLS = {
   "v4-15-drop-ord-match.patch": "drop_ord_match:",
   "v4-15-drop-wait-mask.patch": "drop_wait_mask:",
   "v4-15-drop-lockout.patch": "drop_lockout:",
+  "v4-26-drop-warm-phase-done-clear.patch": "warm_slot_reuse:",
 }
 
 V4_15_EP_KILLS = {

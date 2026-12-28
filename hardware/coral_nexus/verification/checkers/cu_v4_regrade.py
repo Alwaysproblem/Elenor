@@ -184,9 +184,9 @@ class _V4SourceLockStreamVerifier:
     self._fill_counts: Counter[str] = Counter()
     self._fill_counts_per_lock: Counter[tuple[tuple[int, int], int]] = Counter()
     self._close_counts: Counter[tuple[tuple[int, int], int]] = Counter()
-    self._n1_pending_groups: dict[
-      tuple[tuple[int, int], int, str], deque[dict[int, tuple[int, int]]]
-    ] = defaultdict(deque)
+    self._n1_pending_groups: dict[tuple[tuple[int, int], int, str], deque[dict[int, tuple[int, int]]]] = (
+      defaultdict(deque)
+    )
     self._n1_groups_by_owner_chain: dict[tuple[tuple[int, int], int], list[int]] = defaultdict(list)
     self._l_write_counts: Counter[str] = Counter()
     self._last_reader_closes = 0
@@ -194,9 +194,7 @@ class _V4SourceLockStreamVerifier:
     self._seen_fill_locks: dict[tuple[int, int], set[tuple[str, int, int, str]]] = defaultdict(set)
     self._move_clobber_idx: dict[tuple[int, int], int] = defaultdict(int)
     self._sorted_moves: dict[tuple[int, int], list[tuple[int, int, int]]] = {
-      owner: sorted(
-        (m["submit_edge"], m["frame_offset"], m["byte_length"]) for m in moves.values()
-      )
+      owner: sorted((m["submit_edge"], m["frame_offset"], m["byte_length"]) for m in moves.values())
       for owner, moves in inbound_moves.items()
     }
 
@@ -306,9 +304,7 @@ class _V4SourceLockStreamVerifier:
         fail(f"w4_payload vec_rsp at edge {edge}: source_lock_id {slock} out of range for slot {slot}")
       lk = locks[slock]
       if lk["producer_kind"] != prod:
-        fail(
-          f"w4_payload vec_rsp at edge {edge}: lock {slock} declared {lk['producer_kind']}, got {prod}"
-        )
+        fail(f"w4_payload vec_rsp at edge {edge}: lock {slock} declared {lk['producer_kind']}, got {prod}")
       if pside not in lk["allowed_sides"]:
         fail(f"w4_payload vec_rsp at edge {edge}: lock {slock} unexpected side {pside}")
       addr = int(row["addr"])
@@ -396,15 +392,20 @@ class _V4SourceLockStreamVerifier:
     sdk = str(row["source_delivery_kind"])
     if sdk not in ("preload_fill", "preload_l_write"):
       return
+    slot = self._slot_by_owner[owner]
+    locks = self._slot_meta[slot]["locks"]
     if "producer_kind" not in row:
+      if locks:
+        fail(
+          f"stall_and_am {sdk} at edge {row.get('edge')}: missing producer_kind "
+          f"for slot {slot} declaring {len(locks)} source_lock(s)"
+        )
       return
     edge = int(row["edge"])
     prod = str(row["producer_kind"])
     slock = int(row["source_lock_id"])
     mtxn = int(str(row["move_txn"]), 16)
     pside = str(row["preload_side"])
-    slot = self._slot_by_owner[owner]
-    locks = self._slot_meta[slot]["locks"]
     if not 0 <= slock < len(locks):
       fail(f"stall_and_am {sdk} at edge {edge}: source_lock_id {slock} out of range for slot {slot}")
     lk = locks[slock]
@@ -475,10 +476,7 @@ class _V4SourceLockStreamVerifier:
       "last_reader_closes": self._last_reader_closes,
       "verified_locks_by_owner": {
         f"ctx{c}_gen{g}": sorted(
-          {
-            f"{prod}:lock{slock}:{pside}:txn0x{mtxn:x}"
-            for prod, slock, mtxn, pside in locks
-          }
+          {f"{prod}:lock{slock}:{pside}:txn0x{mtxn:x}" for prod, slock, mtxn, pside in locks}
         )
         for (c, g), locks in sorted(self._seen_vec_locks.items())
       },
@@ -745,6 +743,14 @@ def _stream_retire_and_uce_lockstep(
   cur_uce_edge: int | None = None
   cur_uce_retires: Counter[tuple[int, int, int, int, int]] = Counter()
   deferred_fail: str | None = None
+  expected_tk_by_owner = {
+    pair: (uint(adm["owner"], "tile_id", 16), _admission_task_key_tuple(adm["owner"]))
+    for pair, adm in owners.items()
+  }
+  issued_ops: dict[tuple[tuple[int, int], int], tuple[int, int, int]] = {}
+  retired_ops: set[tuple[tuple[int, int], int]] = set()
+  e2_by_op: dict[tuple[tuple[int, int], int], tuple[int, int | None]] = {}
+  prev_issue_op_seq: dict[tuple[int, int], int] = {}
 
   def flush_uce_edge(edge: int) -> None:
     nonlocal deferred_fail
@@ -764,7 +770,8 @@ def _stream_retire_and_uce_lockstep(
     uce_records += 1
     stage = str(row["stage"])
     uce_kinds[stage] += 1
-    ctx, raw_gen = _probe_owner_pair(row["owner"], "uce_issue.owner")
+    row_owner = row["owner"]
+    ctx, raw_gen = _probe_owner_pair(row_owner, "uce_issue.owner")
     owner: tuple[int, int] | None = (ctx, raw_gen) if (ctx, raw_gen) in owners else None
     if owner is None and stage == "retire" and raw_gen < (1 << 32):
       owner = owners_lo32.get((ctx, raw_gen))
@@ -774,15 +781,77 @@ def _stream_retire_and_uce_lockstep(
       if deferred_fail is None:
         deferred_fail = f"uce_issue {stage}: unowned (ctx={ctx}, gen={raw_gen})"
       continue
-    if stage == "e2_accept" and row["pc"] is not None:
+    # R05: Validate full owner identity (tile_id + all 5 task_key fields) on every stage.
+    row_tile = uint(row_owner, "tile_id", 16)
+    row_tk = _probe_task_key_tuple(row_owner, f"uce_issue.{stage}.owner")
+    exp_tile, exp_tk = expected_tk_by_owner[owner]
+    if (row_tile != exp_tile or row_tk != exp_tk) and deferred_fail is None:
+      deferred_fail = (
+        f"uce_issue {stage} owner task_key mismatch for ctx{owner[0]}_gen{owner[1]}: "
+        f"got (tile={row_tile}, tk={row_tk}) != expected (tile={exp_tile}, tk={exp_tk})"
+      )
+    edge = int(row["edge"])
+    if stage == "issue" and str(row.get("valid_ready", "")) == "11":
+      pc_val = _parse_hex_u64(row["pc"], "uce_issue.issue.pc")
+      insn_val = _parse_hex_u64(row["insn_word"], "uce_issue.issue.insn_word")
+      op_seq = int(row["op_seq"])
+      slot = slot_by_owner[owner]
+      text, text_base = slot_elf[slot]
+      offset = pc_val - text_base
+      if (offset < 0 or offset + 4 > len(text) or offset % 4 != 0) and deferred_fail is None:
+        deferred_fail = f"uce_issue issue PC 0x{pc_val:x} outside slot {slot} .text"
+      elif (
+        0 <= offset <= len(text) - 4
+        and offset % 4 == 0
+        and struct.unpack_from("<I", text, offset)[0] != insn_val
+        and deferred_fail is None
+      ):
+        deferred_fail = (
+          f"uce_issue issue word 0x{insn_val:08x} at 0x{pc_val:x} differs from slot {slot} ELF"
+        )
+      op_key = (owner, op_seq)
+      prev_seq = prev_issue_op_seq.get(owner)
+      if (op_key in issued_ops or (prev_seq is not None and op_seq <= prev_seq)) and deferred_fail is None:
+        deferred_fail = (
+          f"uce_issue duplicate or non-monotonic op_seq={op_seq} for ctx{owner[0]}_gen{owner[1]} "
+          f"(prev={prev_seq})"
+        )
+      prev_issue_op_seq[owner] = op_seq
+      issued_ops[op_key] = (edge, pc_val, insn_val)
+    elif stage == "e2_accept" and row["pc"] is not None:
       pc_val = _parse_hex_u64(row["pc"], "uce_issue.pc")
+      op_seq = int(row["op_seq"])
       slot = slot_by_owner[owner]
       text, text_base = slot_elf[slot]
       if not text_base <= pc_val < text_base + len(text):
         if deferred_fail is None:
           deferred_fail = f"uce_issue e2_accept PC 0x{pc_val:x} outside slot {slot} .text"
-    if stage == "retire" and int(row["edge"]) >= first_edge:
-      edge = int(row["edge"])
+      iss = issued_ops.get((owner, op_seq))
+      if iss is None or iss[0] > edge or iss[1] != pc_val:
+        if deferred_fail is None:
+          deferred_fail = (
+            f"uce_issue e2_accept op_seq={op_seq} pc=0x{pc_val:x} lacks prior matching issue "
+            f"for ctx{owner[0]}_gen{owner[1]} (iss={iss!r}, edge={edge})"
+          )
+      ptag = _parse_hex_u64(row["parent_tag"], "uce_issue.parent_tag") if row.get("parent_tag") else None
+      e2_by_op[(owner, op_seq)] = (edge, ptag)
+    elif stage == "return":
+      op_seq = int(row["op_seq"])
+      iss = issued_ops.get((owner, op_seq))
+      if (iss is None or iss[0] > edge) and deferred_fail is None:
+        deferred_fail = (
+          f"uce_issue return op_seq={op_seq} at edge {edge} lacks prior matching issue "
+          f"for ctx{owner[0]}_gen{owner[1]}"
+        )
+      e2_info = e2_by_op.get((owner, op_seq))
+      ptag = _parse_hex_u64(row["parent_tag"], "uce_issue.parent_tag") if row.get("parent_tag") else None
+      if e2_info is not None and deferred_fail is None:
+        if e2_info[0] > edge or (ptag is not None and e2_info[1] is not None and ptag != e2_info[1]):
+          deferred_fail = (
+            f"uce_issue return op_seq={op_seq} parent_tag/edge mismatch vs e2_accept "
+            f"(e2={e2_info!r}, ret_edge={edge}, ret_tag={ptag!r})"
+          )
+    elif stage == "retire" and edge >= first_edge:
       if cur_uce_edge is not None and edge != cur_uce_edge:
         flush_uce_edge(cur_uce_edge)
         cur_uce_retires = Counter()
@@ -790,6 +859,16 @@ def _stream_retire_and_uce_lockstep(
       pc_val = _parse_hex_u64(row["pc"], "uce_issue.pc")
       insn_val = _parse_hex_u64(row["insn_word"], "uce_issue.insn_word")
       op_seq = int(row["op_seq"])
+      op_key = (owner, op_seq)
+      iss = issued_ops.get(op_key)
+      if (iss is None or iss[0] > edge or iss[1] != pc_val or iss[2] != insn_val) and deferred_fail is None:
+        deferred_fail = (
+          f"uce_issue retire op_seq={op_seq} pc=0x{pc_val:x} word=0x{insn_val:08x} lacks matching issue "
+          f"for ctx{owner[0]}_gen{owner[1]} (iss={iss!r}, edge={edge})"
+        )
+      if op_key in retired_ops and deferred_fail is None:
+        deferred_fail = f"uce_issue duplicate retire op_seq={op_seq} for ctx{owner[0]}_gen{owner[1]}"
+      retired_ops.add(op_key)
       cur_uce_retires[(ctx, raw_gen & 0xFFFFFFFF, op_seq, pc_val, insn_val)] += 1
 
   # Both streams must drain completely before issuing any verdict.
@@ -810,6 +889,10 @@ def _stream_retire_and_uce_lockstep(
     fail(f"retirements.jsonl has {retire_count} records, expected {expected_retires}")
   if deferred_fail is not None:
     fail(deferred_fail)
+  if set(issued_ops) != retired_ops:
+    unretired = len(set(issued_ops) - retired_ops)
+    unissued = len(retired_ops - set(issued_ops))
+    fail(f"uce_issue issue/retire op_seq parity mismatch: unretired={unretired}, unissued={unissued}")
   if set(per_owner_retires) != set(owners):
     fail("one or more admitted owners produced zero retirements")
 
@@ -868,9 +951,7 @@ def _stream_edges_summary(
       return owners_lo16.get((ctx_val, raw_gen))
     return None
 
-  def _check_v4_group(
-    owner: tuple[int, int], ch: int, sidx: int, grp: int, where: str, edge: int
-  ) -> None:
+  def _check_v4_group(owner: tuple[int, int], ch: int, sidx: int, grp: int, where: str, edge: int) -> None:
     if slot_meta is None or slot_by_owner is None:
       return
     slot = slot_by_owner.get(owner)
@@ -1076,8 +1157,7 @@ def _stream_edges_summary(
     "active_owner_edges": dict(sorted(active_owner_edges.items())),
     "operand_groups": {
       "observed_groups_by_owner_chain": {
-        f"ctx{own[0]}_gen{own[1]}_c{ch}": sorted(gs)
-        for (own, ch), gs in sorted(observed_groups.items())
+        f"ctx{own[0]}_gen{own[1]}_c{ch}": sorted(gs) for (own, ch), gs in sorted(observed_groups.items())
       },
       "max_group_generation": {
         f"ctx{own[0]}_gen{own[1]}_inst{inst}_g{grp}": gg
@@ -1246,8 +1326,9 @@ def regrade_v4_pair(
         raise CaptureError("input_error", f"ambiguous 32-bit ctx_generation alias on ctx {ctx}")
       owners_lo32[k32] = pair
       k16 = (ctx, gen & 0xFFFF)
-      if k16 not in owners_lo16:
-        owners_lo16[k16] = pair
+      if k16 in owners_lo16:
+        raise CaptureError("input_error", f"ambiguous 16-bit ctx_generation alias on ctx {ctx}")
+      owners_lo16[k16] = pair
 
     proj_by_slot = {"A": program.projections[0], "B": program.projections[1]}
     slot_by_sig: dict[tuple[int, int, str, int, int, int], str] = {}
@@ -1622,18 +1703,14 @@ def regrade_v4_pair(
                   continue
                 if d_ch is not None and l_ch == d_ch:
                   continue
-                if m_sdk == "preload_mac" and (
-                  l_grp is None or m_grp is None or l_grp == m_grp
-                ):
+                if m_sdk == "preload_mac" and (l_grp is None or m_grp is None or l_grp == m_grp):
                   continue
                 lmd_hit = True
                 break
         if md_hit:
           same_edge_md_by_instance[str(inst_idx)] = same_edge_md_by_instance.get(str(inst_idx), 0) + 1
         if lmd_hit:
-          same_edge_lmd_by_instance[str(inst_idx)] = (
-            same_edge_lmd_by_instance.get(str(inst_idx), 0) + 1
-          )
+          same_edge_lmd_by_instance[str(inst_idx)] = same_edge_lmd_by_instance.get(str(inst_idx), 0) + 1
       cur_mac_instances.clear()
       cur_edge_l.clear()
       cur_edge_m.clear()

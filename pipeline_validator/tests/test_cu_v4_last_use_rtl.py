@@ -576,11 +576,9 @@ def _read_w1_rows(out_dir: Path) -> list[dict[str, Any]]:
 
 
 @requires_v4_builds
-def test_live_v4_15_n3_early_peer_admission_vs_whole_task_and_hold() -> None:
+def test_live_v4_15_n3_early_peer_admission_vs_whole_task_and_hold(tmp_path: Path) -> None:
   """Live v4_n3: 2-pair A + 2-pair B early peer admission, whole-Task control, and 250-cyc hold."""
-  work = REPO_ROOT / "out/coral_nexus/V4-15/pytest_live/n3_early_vs_whole"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n3_early_vs_whole"
   work.mkdir(parents=True)
 
   name_early = "v4_15_lu_early_n3"
@@ -679,11 +677,9 @@ def test_live_v4_15_n3_early_peer_admission_vs_whole_task_and_hold() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_15_n3_two_phase_ex5_non_trigger_control() -> None:
+def test_live_v4_15_n3_two_phase_ex5_non_trigger_control(tmp_path: Path) -> None:
   """Live v4_n3 2-phase Ex5 control: Phase 0 MUST NOT trigger MATRIX_LAST_USE; Phase 1 MUST."""
-  work = REPO_ROOT / "out/coral_nexus/V4-15/pytest_live/n3_two_phase_ex5"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n3_two_phase_ex5"
   work.mkdir(parents=True)
 
   name = "v4_15_ex5_2p_n3"
@@ -733,11 +729,9 @@ def test_live_v4_15_n3_two_phase_ex5_non_trigger_control() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_15_n3_cancel_during_hold_and_recovery() -> None:
+def test_live_v4_15_n3_cancel_during_hold_and_recovery(tmp_path: Path) -> None:
   """Live v4_n3: cancel while MATRIX_LAST_USE is held drops uncommitted receipt & recovers cleanly."""
-  work = REPO_ROOT / "out/coral_nexus/V4-15/pytest_live/n3_cancel_hold"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n3_cancel_hold"
   work.mkdir(parents=True)
 
   name = "v4_15_cancel_n3"
@@ -834,11 +828,9 @@ def test_live_v4_15_n3_cancel_during_hold_and_recovery() -> None:
 
 
 @requires_v4_builds
-def test_live_v4_15_n1_and_n4_two_slot_cap() -> None:
+def test_live_v4_15_n1_and_n4_two_slot_cap(tmp_path: Path) -> None:
   """Live v4_n1 (1-pair) and v4_n4 (2-pair + 2-pair 2-slot physical cap) MATRIX_LAST_USE controls."""
-  work = REPO_ROOT / "out/coral_nexus/V4-15/pytest_live/n1_and_n4"
-  if work.exists():
-    shutil.rmtree(work)
+  work = tmp_path / "n1_and_n4"
   work.mkdir(parents=True)
 
   # 1. v4_n1 (1-pair)

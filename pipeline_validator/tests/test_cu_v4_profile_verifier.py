@@ -913,3 +913,106 @@ def test_runner_ast_contains_zero_oracle_or_verdict_math() -> None:
       assert not any(f in mod for f in forbidden), f"runner imports forbidden module {mod}"
       for alias in node.names:
         assert alias.name not in forbidden, f"runner imports forbidden symbol {alias.name}"
+
+
+def test_wave1_r25_warm_prime_only_lmd_fails_closed(tmp_path: Path) -> None:
+  """R25 regression: warm-run Row 6 MUST NOT pass on prime-only L∩M∩D when measured window has 0."""
+  from hardware.coral_nexus.verification.checkers.cu_v4_profile_verifier import check_row6_ablation_overlaps
+  from hardware.coral_nexus.verification.contracts import cu_perf_observation_v1 as obs_c
+
+  pair = tmp_path / "warm_prime_only"
+  norm = pair / "normal"
+  passive = pair / "passive"
+  probe = passive / "probe"
+  norm.mkdir(parents=True)
+  probe.mkdir(parents=True)
+
+  def _mk_ow(gen_i: int) -> dict[str, Any]:
+    return {
+      "tile_id": 0,
+      "ctx_slot": 0,
+      "ctx_generation": gen_i,
+      "task_key": {
+        "launch_generation": 0,
+        "root_launch_generation": 0,
+        "dispatch_ordinal": gen_i,
+        "task_id": 0,
+        "context_handle": 0,
+      },
+    }
+
+  adms = [{"owner": _mk_ow(0)}, {"owner": _mk_ow(1)}]
+  last_edge = 20
+  win = {
+    "closed": True,
+    "incomplete": None,
+    "admissions": adms,
+    "outputs": {},
+    "first_edge": 1,
+    "status": {"0": {"posedge_count": last_edge}},
+  }
+  for d, mode, nonce in ((norm, "normal", "n1"), (passive, "passive", "n2")):
+    (d / "manifest.json").write_text(
+      json.dumps({"schema": "cn_cu_run_identity/v1", "mode": mode, "nonce": nonce, "admissions": adms}),
+      encoding="utf-8",
+    )
+    (d / "window.json").write_text(json.dumps(win), encoding="utf-8")
+    (d / "retirements.jsonl").write_text("", encoding="utf-8")
+
+  run_sha = hashlib.sha256((passive / "manifest.json").read_bytes()).hexdigest()
+  req = {
+    "schema": "cn_cu_capture_request/v1",
+    "run": run_sha,
+    "max_edges": 1000,
+    "max_edge_records": 1000,
+    "max_row_bytes": 65536,
+    "max_total_bytes": 10_000_000,
+  }
+  (passive / "request.json").write_text(json.dumps(req), encoding="utf-8")
+  bounds = obs_c.CaptureSession(run_sha).negotiate(req)
+
+  # Prime owner ctx0_gen0 at edge 5 has full L∩M∩D; measured owner ctx0_gen1 at edge 15 has ZERO L∩M∩D!
+  edges_rows: list[dict[str, Any]] = [
+    {
+      "schema": "cn_cu_edges/v1",
+      "run_identity_digest": run_sha,
+      "capture_request_digest": bounds["request_sha256"],
+    }
+  ]
+  for e in range(1, last_edge + 1):
+    gen = 0 if e < 10 else 1
+    row: dict[str, Any] = {
+      "edge": e,
+      "run": run_sha,
+      "tile": 0,
+      "instance": 0,
+      "owner": _mk_ow(gen),
+      "phase_generation": gen + 1,
+      "L": [],
+      "compute": [],
+      "D": [],
+    }
+    if e == 5:
+      row["L"] = [{"block": 2, "valid_bytes": 4}]
+      row["compute"] = [{"valid_lanes": 32, "logical_chain": 1}]
+      row["D"] = [{"logical_chain": 0}]
+    elif e == 15:
+      row["L"] = [{"block": 2, "valid_bytes": 4}]
+      row["D"] = [{"logical_chain": 0}]
+    edges_rows.append(row)
+  edges_rows.append({"complete": True, "records": last_edge})
+  (passive / "edges.jsonl").write_text(
+    "\n".join(json.dumps(r) for r in edges_rows) + "\n", encoding="utf-8"
+  )
+  (probe / "stall_and_am.jsonl").write_text(
+    json.dumps({"schema": "cn_cu_v4_stall_and_am/v1"})
+    + "\n"
+    + json.dumps({"complete": True, "overflow": False, "records": 0})
+    + "\n",
+    encoding="utf-8",
+  )
+
+  with pytest.raises(ProfileVerifyError, match=r"missing required measured L∩M∩D.*prime LMD=1"):
+    check_row6_ablation_overlaps(
+      pair, cell="both_double", n=1, measured_window=(10, 20), measured_owners={(0, 1)}
+    )

@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import tarfile
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,13 +91,11 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
   )
   for ex, desc in examples:
     for mode in ("ctx0", "ctx1", "dual"):
-      btags: tuple[str, ...] = ()
+      btags: tuple[str, ...] = ("Y_VISIBLE",)
       if ex == "cu_n4_matmul_relu":
-        btags = ("LAST_USE",)
+        btags = ("LAST_USE", "Y_VISIBLE")
       elif ex == "cu_n4_matmul_add_matmul":
-        btags = ("EX5/TK", "LAST_USE") if mode == "dual" else ("EX5/TK",)
-      elif ex == "cu_n4_matmul" and mode == "dual":
-        btags = ("Y_VISIBLE",)
+        btags = ("EX5/TK", "LAST_USE", "Y_VISIBLE") if mode == "dual" else ("EX5/TK", "Y_VISIBLE")
       roster.append(
         DerivedRunSpec(
           run_id=f"{ex}/{mode}",
@@ -124,7 +123,7 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
         out_subdir=f"{ex}/slot_swap",
         stem=f"{ex}_slot_swap",
         is_ex5=(ex == "cu_n4_matmul_add_matmul"),
-        bookmark_tags=("EX5/TK",) if ex == "cu_n4_matmul_add_matmul" else (),
+        bookmark_tags=("EX5/TK", "Y_VISIBLE") if ex == "cu_n4_matmul_add_matmul" else ("Y_VISIBLE",),
         note=f"{desc} (slot-swap ctx0->B, ctx1->A)",
       )
     )
@@ -314,12 +313,48 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
     ),
     (
       "repair",
+      "repair_p2_01_last_use_w1_reclaim",
+      "n3_whole_task",
+      False,
+      False,
+      ("LAST_USE_WHOLE",),
+      "P2-01 N=3 matched whole-task hold control (no MATRIX_LAST_USE)",
+    ),
+    (
+      "repair",
       "repair_w4_cross_path_ordering",
       "ex5_raw_triad",
       False,
       False,
       (),
       "W4 cross-path RAW triad (sw->vle32, vse16->lhu, sh->vle16)",
+    ),
+    (
+      "architecture",
+      "at01_v4_single_ctx_multi_vme",
+      "n1",
+      False,
+      False,
+      (),
+      "AT-01 N=1 single-Context baseline",
+    ),
+    (
+      "architecture",
+      "at01_v4_single_ctx_multi_vme",
+      "n2",
+      False,
+      False,
+      (),
+      "AT-01 N=2 single-Context 2-VME",
+    ),
+    (
+      "architecture",
+      "at01_v4_single_ctx_multi_vme",
+      "n3",
+      False,
+      False,
+      (),
+      "AT-01 N=3 single-Context multi-VME",
     ),
     (
       "architecture",
@@ -337,7 +372,34 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
       False,
       False,
       (),
-      "AT-03 non-builtin affine 3x-1.5 fusion",
+      "AT-03 non-builtin affine 3x-1.5 fusion (N=4)",
+    ),
+    (
+      "architecture",
+      "at03_v4_custom_fusion_and_general_programs",
+      "non_builtin_affine_inplace_n1",
+      False,
+      False,
+      (),
+      "AT-03 non-builtin affine 3x-1.5 fusion (N=1)",
+    ),
+    (
+      "architecture",
+      "at06_v4_original_rvv_functional_and_overlap",
+      "n2_at06a_tail_diffcfg",
+      False,
+      False,
+      (),
+      "AT-06a (N=2) original RVV tail mask + differing vtype/LMUL",
+    ),
+    (
+      "architecture",
+      "at06_v4_original_rvv_functional_and_overlap",
+      "n2_at06b_same_owner_overlap",
+      False,
+      False,
+      (),
+      "AT-06b (N=2) same-owner RVV + independent matrix overlap",
     ),
     (
       "architecture",
@@ -384,6 +446,51 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
       (),
       "Gen §5.4 matmul->RVV left local VRF",
     ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "left_local_preload",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV left local PRELOAD",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "dual_local_vrf",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV dual local VRF",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "right_local_vrf",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV right local VRF",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "right_local_preload",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV right local PRELOAD",
+    ),
+    (
+      "architecture",
+      "gen_matmul_rvv_left_and_right_vrf_preload",
+      "dual_local_preload",
+      False,
+      False,
+      (),
+      "Gen §5.4 matmul->RVV dual local PRELOAD",
+    ),
     ("architecture", "gen_chained_matmul_ab_c", "vrf_chain", False, False, (), "Gen §5.4 chained (A@B)@C"),
     (
       "architecture",
@@ -423,12 +530,57 @@ def build_official_run_roster() -> list[DerivedRunSpec]:
     ),
     (
       "architecture",
+      "gen_non_builtin_affine_and_ex3_ex4_controls",
+      "ex4_inplace_dual",
+      False,
+      False,
+      (),
+      "Ex4 in-place dual control",
+    ),
+    (
+      "architecture",
+      "gen_non_builtin_affine_and_ex3_ex4_controls",
+      "non_builtin_affine_oop",
+      False,
+      False,
+      (),
+      "Non-builtin affine out-of-place control",
+    ),
+    (
+      "architecture",
+      "gen_non_square_two_axis_and_tail_12x11x5",
+      "non_square_8x16_concat",
+      False,
+      False,
+      (),
+      "Gen §5.4 non-square 8x16 two-axis concat",
+    ),
+    (
+      "architecture",
       "gen_non_square_two_axis_and_tail_12x11x5",
       "tail_12x11x5",
       False,
       False,
       (),
-      "Gen §5.4 tail 12x11x5 (exact 660 MACs)",
+      "Gen §5.4 tail 12x11x5 (5xTK1, exact 660 MACs + inactive sNaN isolation)",
+    ),
+    (
+      "architecture",
+      "gen_non_square_two_axis_and_tail_12x11x5",
+      "tail_12x11x5_active_snan",
+      False,
+      False,
+      (),
+      "Gen §5.4 tail 12x11x5 active-lane sNaN counterexample",
+    ),
+    (
+      "architecture",
+      "gen_non_square_two_axis_and_tail_12x11x5",
+      "tail_16x16x5_221",
+      False,
+      False,
+      (),
+      "Gen §5.4 tail 16x16x5 2+2+1 (TK2+TK2+TK1, exact 1280 MACs)",
     ),
   )
   for grp, case_n, sub, is_ex5, s2p, btags, note in extra_arch:
@@ -691,6 +843,55 @@ def _stage_repo_snapshot(out_root: Path) -> None:
     )
 
 
+def _stage_py_deps(out_root: Path, wheels_dir: Path | None = None) -> dict[str, Any]:
+  """R17: Unpack locked offline pure-Python wheels into `<out>/tools/py_deps/` for offline replay."""
+  wdir = (REPO_ROOT / "out/coral_nexus/cache/cosim_wheels") if wheels_dir is None else wheels_dir
+  if not wdir.is_dir():
+    raise FileNotFoundError(f"R17 offline wheel cache not found: {wdir}")
+  deps_dir = out_root / "tools/py_deps"
+  if deps_dir.exists():
+    shutil.rmtree(deps_dir)
+  deps_dir.mkdir(parents=True, exist_ok=True)
+  whls = sorted(wdir.glob("*.whl"))
+  if not whls:
+    raise FileNotFoundError(f"R17 no .whl files found in {wdir}")
+  manifest_wheels: list[dict[str, Any]] = []
+  for whl in whls:
+    top_pkgs: set[str] = set()
+    with zipfile.ZipFile(whl, "r") as zf:
+      for zi in zf.infolist():
+        if zi.is_dir():
+          continue
+        rel = zi.filename
+        if rel.startswith("/") or ".." in Path(rel).parts:
+          raise ValueError(f"R17 illegal path in wheel {whl.name}: {rel!r}")
+        if "__pycache__" in Path(rel).parts or rel.endswith(".pyc"):
+          continue
+        dst = deps_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(zi, "r") as src_f, dst.open("wb") as dst_f:
+          shutil.copyfileobj(src_f, dst_f)
+        top = Path(rel).parts[0]
+        if not top.endswith(".dist-info") and not top.endswith(".data"):
+          top_pkgs.add(top[:-3] if top.endswith(".py") else top)
+    manifest_wheels.append(
+      {
+        "filename": whl.name,
+        "bytes": whl.stat().st_size,
+        "sha256": sha256_file(whl),
+        "top_level_packages": sorted(top_pkgs),
+      }
+    )
+  doc = {
+    "schema": "cn_cu_v4_py_deps_manifest/v1",
+    "wheel_count": len(manifest_wheels),
+    "wheels": manifest_wheels,
+  }
+  mp = out_root / "tools/py_deps_manifest.json"
+  mp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  return doc
+
+
 def _write_replay_offline_script(out_root: Path) -> None:
   """Write standalone zero-repo-mount offline replay entrypoint into `<out>/tools/replay_offline.py`."""
   script = '''#!/usr/bin/env python3
@@ -706,8 +907,12 @@ from pathlib import Path
 
 def main(argv: list[str] | None = None) -> int:
   archive_root = Path(__file__).resolve().parent.parent
+  py_deps = archive_root / "tools" / "py_deps"
   snap = archive_root / "tools" / "repo_snapshot"
-  # Isolate sys.path so imports resolve strictly from inside the unpacked archive!
+  # Isolate sys.path so imports (including xdsl/immutabledict/ordered_set/typing_extensions)
+  # resolve strictly from inside the unpacked archive with ZERO host mounts or external /deps!
+  if py_deps.is_dir():
+    sys.path.insert(0, str(py_deps))
   sys.path.insert(0, str(snap))
 
   from hardware.coral_nexus.verification.checkers.cu_v4_archive_verifier import (
@@ -760,16 +965,18 @@ if __name__ == "__main__":
   os.chmod(rp, 0o555)
 
 
-def _stage_formal_evidence(out_root: Path, coi_r2_dir: Path, v4_24_dir: Path) -> None:
-  """Copy V4-24 3-layer LeanHardware audit + V4-26 coi_r2 reports into `<out>/formal/`."""
-  coi_dst = out_root / "formal/coi_r2"
+def _stage_formal_evidence(
+  out_root: Path, coi_dir: Path, v4_24_dir: Path, *, coi_subdir: str = "coi_r3"
+) -> None:
+  """Copy V4-24 3-layer LeanHardware audit + synchronized elaborated COI reports into `<out>/formal/`."""
+  coi_dst = out_root / f"formal/{coi_subdir}"
   coi_dst.mkdir(parents=True, exist_ok=True)
   for src_rel, dst_name in (
     ("v4_n1/v4_n1_coi_report.json", "v4_n1_coi_report.json"),
     ("v4_n4/v4_n4_coi_report.json", "v4_n4_coi_report.json"),
     ("v4_n1_mut/v4_n1_mutant_coi_report.json", "v4_n1_mutant_coi_report.json"),
   ):
-    sp = coi_r2_dir / src_rel
+    sp = coi_dir / src_rel
     if not sp.is_file():
       raise FileNotFoundError(f"missing COI report: {sp}")
     shutil.copyfile(sp, coi_dst / dst_name)
@@ -967,9 +1174,37 @@ def _extract_run_bookmarks(
           "raw_sha256": stall_meta["sha256"],
         }
       )
+
+  def _load_pipe_ctrl_meta(ctrl_name: str) -> Mapping[str, Any]:
+    idx_p = root / "v4_25/architecture/pipe_controls/case_index.json"
+    if idx_p.is_file():
+      try:
+        doc = json.loads(idx_p.read_text(encoding="utf-8"))
+        ctrls = doc.get("controls", {})
+        if isinstance(ctrls, Mapping) and isinstance(ctrls.get(ctrl_name), Mapping):
+          return ctrls[ctrl_name]
+      except (OSError, ValueError):
+        pass
+    return {}
+
   if "LMD_DELAYED_DRAIN" in spec.bookmark_tags:
-    # Control C: delayed C0 drain -> C2 waits for AM0 safe release
-    d_rec = next((r for r in facts["agg_lmd"].values() if r["name"] == "CU.D"), None)
+    # R21: Select the delayed final C0 drain edge for the registered target ctx_slot (not first CU.D!)
+    cmeta = _load_pipe_ctrl_meta(spec.mode_label)
+    target_ctx = int(cmeta.get("ctx_slot", 0))
+    d_recs = [
+      r
+      for r in facts["agg_lmd"].values()
+      if r["name"] == "CU.D"
+      and str(r.get("owner", "")).startswith(f"ctx{target_ctx}_")
+      and int(r.get("block", -1)) == 0
+    ]
+    if not d_recs:
+      d_recs = [
+        r
+        for r in facts["agg_lmd"].values()
+        if r["name"] == "CU.D" and str(r.get("owner", "")).startswith(f"ctx{target_ctx}_")
+      ]
+    d_rec = max(d_recs, key=lambda r: int(r["edge"]), default=None)
     if d_rec is not None:
       bms.append(
         {
@@ -983,16 +1218,18 @@ def _extract_run_bookmarks(
           "track": f"VME {d_rec['instance']} / D",
           "owner": d_rec["owner"],
           "instance": int(d_rec["instance"]),
-          "phase": None,
+          "phase": "delayed_final_c0_drain",
           "chain": int(d_rec["chain"]),
           "pc": None,
           "tag": None,
           "summary": (
-            "Control C delayed C0 drain proving C2 waits for AM0 safe release (zero AM0 preemption)"
+            f"Control C delayed final C0 drain on ctx{target_ctx} at edge {d_rec['edge']} "
+            f"(min_shift={cmeta.get('kwargs', {}).get('min_shift', 'N/A')} cyc; "
+            f"proves C2 waits for AM0 safe release with zero preemption)"
           ),
           "raw_file": stall_meta["relpath"],
           "compressed": stall_meta["compressed"],
-          "raw_line": int(d_rec["raw_lines"][0]),
+          "raw_line": int(d_rec["raw_lines"][-1]),
           "line_index": 0,
           "raw_sha256": stall_meta["sha256"],
         }
@@ -1130,26 +1367,42 @@ def _extract_run_bookmarks(
           }
         )
   if "LAST_USE_WHOLE" in spec.bookmark_tags and facts["w1_dut_events"]:
-    w0 = facts["w1_dut_events"][-1]
+    # R21: Pick actual owner-attributed tile_retire/phase_release event (never hardcode ctx0 on ctx1!)
+    w0 = next(
+      (
+        w
+        for w in reversed(facts["w1_dut_events"])
+        if w.get("owner") is not None and w.get("event_kind") in ("tile_retire", "tile_phase_release")
+      ),
+      next(
+        (w for w in reversed(facts["w1_dut_events"]) if w.get("owner") is not None),
+        facts["w1_dut_events"][-1],
+      ),
+    )
+    w0_ow = w0.get("owner")
+    w0_ctx = int(w0_ow[0]) if w0_ow is not None else 0
+    w0_owner_str = f"ctx{w0_ow[0]}_gen{w0_ow[1]}" if w0_ow is not None else "tile"
     bms.append(
       {
-        "bookmark": "LAST_USE_WHOLE_TASK_CONTROL",
+        "bookmark": "LAST_USE_WHOLE_TASK_CONTROL"
+        if spec.run_id == "profile/control_w1_last_use/n3_whole_task/cold/rep1"
+        else f"LAST_USE_WHOLE_TASK_CONTROL/{spec.case_label}",
         "family": "LAST_USE_COUNTEREXAMPLE",
         "kind": "counterexample",
         "case": spec.case_label,
         "mode": spec.mode_label,
         "run": spec.run_id,
         "edge": int(w0["edge"]),
-        "track": "Task ctx0 (W1/phase/retire)",
-        "owner": "ctx0_gen0",
+        "track": f"Task ctx{w0_ctx} (W1/phase/retire)",
+        "owner": w0_owner_str,
         "instance": None,
         "phase": "whole_task_hold",
         "chain": None,
         "pc": None,
         "tag": None,
         "summary": (
-          "Matched N=3 whole-task hold control "
-          "(ZERO MATRIX_LAST_USE commits; peer waits until full retirement)"
+          f"Matched N=3 whole-task hold control ({w0_owner_str} {w0['event_kind']}@{w0['edge']}; "
+          f"ZERO MATRIX_LAST_USE commits; peer waits until full retirement)"
         ),
         "raw_file": w0["raw_file"],
         "compressed": w0["compressed"],
@@ -1225,25 +1478,30 @@ def _extract_run_bookmarks(
         }
       )
 
-  # 7. Y_VISIBLE positive (admit -> store -> MFE -> remote_ack -> OUTPUT_READY) & delayed-ACK CE
+  # 7. Y_VISIBLE positive (admit -> store -> MFE -> remote_ack -> OUTPUT_READY) & R21 delayed-ACK CE
   if ("Y_VISIBLE" in spec.bookmark_tags or "Y_VISIBLE_DELAYED" in spec.bookmark_tags) and facts[
     "mfe_out_moves"
   ]:
-    last_out = max(
-      (m for m in facts["mfe_out_moves"] if m.get("remote_ack") is not None),
-      key=lambda m: int(m["remote_ack"]),
-      default=None,
-    )
+    is_del = "Y_VISIBLE_DELAYED" in spec.bookmark_tags
+    cand_outs = [m for m in facts["mfe_out_moves"] if m.get("remote_ack") is not None]
+    ctrl_info: Mapping[str, Any] = {}
+    if is_del:
+      # R21: Filter strictly to the registered target ctx_slot from pipe_controls/case_index.json!
+      ctrl_info = _load_pipe_ctrl_meta(spec.mode_label)
+      tgt_ctx = int(ctrl_info.get("ctx_slot", 0))
+      ctx_outs = [m for m in cand_outs if int(m["owner"][0]) == tgt_ctx]
+      if ctx_outs:
+        cand_outs = ctx_outs
+    last_out = max(cand_outs, key=lambda m: int(m["remote_ack"]), default=None)
     if last_out is not None:
-      is_del = "Y_VISIBLE_DELAYED" in spec.bookmark_tags
+      ow_k = f"ctx{last_out['owner'][0]}_gen{last_out['owner'][1]}"
+      ow_or = facts["output_ready_by_owner"].get(ow_k)
       bms.append(
         {
           "bookmark": "Y_VISIBLE_ACK_DELAYED"
           if is_del
           else (
-            "Y_VISIBLE"
-            if spec.run_id == "triple_lmd_n4_2plus2/full_pool"
-            else f"Y_VISIBLE/{spec.case_label}"
+            "Y_VISIBLE" if spec.run_id == "triple_lmd_n4_2plus2/full_pool" else f"Y_VISIBLE/{spec.run_id}"
           ),
           "family": "Y_VISIBLE_ACK_DELAYED" if is_del else "Y_VISIBLE",
           "kind": "counterexample" if is_del else "positive",
@@ -1252,16 +1510,18 @@ def _extract_run_bookmarks(
           "run": spec.run_id,
           "edge": int(last_out["remote_ack"]),
           "track": f"MFE ctx{last_out['owner'][0]} outbound",
-          "owner": f"ctx{last_out['owner'][0]}_gen{last_out['owner'][1]}",
+          "owner": ow_k,
           "instance": None,
-          "phase": "outbound_publish",
+          "phase": "outbound_publish_delayed_target" if is_del else "outbound_publish",
           "chain": None,
           "pc": None,
           "tag": last_out["txn_id"],
           "summary": (
+            f"owner={ow_k} txn={last_out['txn_id']} "
+            f"(min_shift={ctrl_info.get('kwargs', {}).get('min_shift', 0) if is_del else 0}): "
             f"first_admit@{facts['first_admit_edge']} -> submit@{last_out['submit']} -> "
             f"local_close@{last_out['local_close']} -> remote_ack@{last_out['remote_ack']} -> "
-            f"wait_release@{last_out['wait_release']} -> OUTPUT_READY@{facts['output_ready_by_owner']}"
+            f"wait_release@{last_out['wait_release']} -> OUTPUT_READY@{ow_or}"
           ),
           "raw_file": mfe_meta["relpath"],
           "compressed": mfe_meta["compressed"],
@@ -1635,32 +1895,40 @@ def _render_derived_readme(
         f"`{l3.get('classification')}` | 超出无环 `v2lean` 叶子边界, 整 Tile 活性仅做有界验证与 RTL 证据 |"
       ),
       (
-        "| `builds_sync_r2 COI (v4_n1)` | "
-        "[v4_n1_coi_report.json](../formal/coi_r2/v4_n1_coi_report.json) | "
+        f"| `{coi_reports.get('_label', 'coi_r3')} COI (v4_n1)` | "
+        f"[v4_n1_coi_report.json](../formal/{coi_reports.get('_subdir', 'coi_r3')}/"
+        "v4_n1_coi_report.json) | "
         f"`{c_n1['classification']}` | `probe_seed_count={c_n1.get('probe_seed_count')}`, "
         f"`pass={c_n1.get('pass')}` |"
       ),
       (
-        "| `builds_sync_r2 COI (v4_n4)` | "
-        "[v4_n4_coi_report.json](../formal/coi_r2/v4_n4_coi_report.json) | "
+        f"| `{coi_reports.get('_label', 'coi_r3')} COI (v4_n4)` | "
+        f"[v4_n4_coi_report.json](../formal/{coi_reports.get('_subdir', 'coi_r3')}/"
+        "v4_n4_coi_report.json) | "
         f"`{c_n4['classification']}` | `probe_seed_count={c_n4.get('probe_seed_count')}`, "
         f"`pass={c_n4.get('pass')}` |"
       ),
       (
-        "| `builds_sync_r2 COI mutant` | "
-        "[v4_n1_mutant_coi_report.json](../formal/coi_r2/v4_n1_mutant_coi_report.json) | "
+        f"| `{coi_reports.get('_label', 'coi_r3')} COI mutant` | "
+        f"[v4_n1_mutant_coi_report.json](../formal/{coi_reports.get('_subdir', 'coi_r3')}/"
+        "v4_n1_mutant_coi_report.json) | "
         f"`{c_mut['classification']}` | 注入探针扇出变异被精确检出 (`pass={c_mut.get('pass')}`) |"
       ),
       "",
-      "## 8. 断网只读空目录离线复判命令 (Plan §9.3)",
+      "## 8. 断网只读空目录离线复判命令 (Plan §9.3, 零宿主 Python / 零外部 `/deps` 挂载)",
       "",
       "```bash",
-      "# 1. 在空目录解包并置只读 (归档外核对 SHA-256 与外部见证)",
-      "umask 022 && mkdir -p ./v4_27_replay && tar -xzf archive-v4-27.tar.gz -C ./v4_27_replay",
-      "chmod -R a-w ./v4_27_replay",
-      "# 2. 无需挂载原仓库或缓存、断网执行离线收据复算并逐字节比对 V4-25 / V4-26 / V4-27 三份收据",
-      "python3 ./v4_27_replay/tools/replay_offline.py \\",
-      "  --external-witness /path/outside/witness-v4-27-external.json \\",
+      "# 1. 在空目录解包并核对归档外 SHA-256 与外部见证",
+      "U=$(mktemp -d)",
+      "sha256sum -c archive-v4-27-r2.tar.gz.sha256",
+      'tar -xzf archive-v4-27-r2.tar.gz --no-same-owner -C "$U"',
+      "# 2. 在锁定只读断网容器中零宿主挂载、零外部 /deps 直接复判 V4-25 / V4-26 / V4-27 三份收据",
+      "docker run --rm --pull=never --network=none --read-only \\",
+      '  --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,noexec,nosuid,size=4g -e HOME=/tmp \\',
+      '  -v "$U:/evidence:ro" \\',
+      '  -v "/path/outside/witness-v4-27-r2-external.json:/witness.json:ro" -w /tmp \\',
+      "  coral-nexus-builder:c002 python3 -B /evidence/tools/replay_offline.py \\",
+      "  --external-witness /witness.json \\",
       "  --witness-sha256 <WITNESS_SHA256> --compare-receipt",
       "```",
       "",
@@ -1718,8 +1986,11 @@ def build_v4_27_archive(
   objdump_bin: Path = DEFAULT_OBJDUMP_BIN,
   max_events_per_volume: int = DEFAULT_MAX_EVENTS_PER_VOLUME,
   run_full_sub_verifiers: bool = True,
+  coi_subdir: str = "coi_r3",
+  require_pe_ab: bool = True,
+  wheels_dir: Path | None = None,
 ) -> dict[str, Any]:
-  """Assemble complete V4-27 archive, generate all ~76 derived runs, verify, and pack tarball."""
+  """Assemble complete V4-27 archive, generate all derived runs, verify, and pack tarball."""
   out_root.mkdir(parents=True, exist_ok=True)
 
   # 1. Stage v4_25/, v4_26/, witnesses/, formal/, tools/ (preserve existing gates/ if pre-generated)
@@ -1732,10 +2003,13 @@ def build_v4_27_archive(
 
   wit_dir = out_root / "witnesses"
   wit_dir.mkdir(parents=True, exist_ok=True)
+  v25_wname = v4_25_witness.name
+  v26_ename = v4_26_enrollment.name
+  v26_wname = v4_26_witness.name
   for src_w, dst_name in (
-    (v4_25_witness, "witness-v4-25-r2-external.yaml"),
-    (v4_26_enrollment, "enrollment-v4-26-r2-external.json"),
-    (v4_26_witness, "witness-v4-26-r2-external.json"),
+    (v4_25_witness, v25_wname),
+    (v4_26_enrollment, v26_ename),
+    (v4_26_witness, v26_wname),
   ):
     dp = wit_dir / dst_name
     if dp.exists():
@@ -1743,8 +2017,8 @@ def build_v4_27_archive(
     shutil.copyfile(src_w, dp)
     os.chmod(dp, 0o444)
 
-  print("[V4-27] staging formal/ and tools/...", flush=True)
-  _stage_formal_evidence(out_root, coi_r2_dir, v4_24_dir)
+  print("[V4-27] staging formal/ and tools/ (including R17 bundled pure-Python wheels)...", flush=True)
+  _stage_formal_evidence(out_root, coi_r2_dir, v4_24_dir, coi_subdir=coi_subdir)
   tools_dir = out_root / "tools"
   tools_dir.mkdir(parents=True, exist_ok=True)
   for src_bin, dst_name in ((trace_processor_bin, "trace_processor_shell"), (objdump_bin, "llvm-objdump")):
@@ -1753,6 +2027,7 @@ def build_v4_27_archive(
       os.chmod(dp, 0o755)
     shutil.copyfile(src_bin, dp)
     os.chmod(dp, 0o555)
+  _stage_py_deps(out_root, wheels_dir=wheels_dir)
   _stage_repo_snapshot(out_root)
   _write_replay_offline_script(out_root)
 
@@ -1801,12 +2076,41 @@ def build_v4_27_archive(
         ex5_inputs_by_ctx,
         rel_prefix=spec.raw_capture_relpath,
         stage2_preload=spec.stage2_preload,
+        require_pe_ab=require_pe_ab,
       )
       ex5_p = r_out / "ex5_512_table.json"
       ex5_p.write_text(json.dumps(ex5_table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
       ex5_rel = ex5_p.relative_to(out_root).as_posix()
 
     run_bms = _extract_run_bookmarks(spec, facts, ex5_table, out_root)
+    if spec.run_id == "cu_n4_matmul_add_matmul/dual":
+      run_bms.append(
+        {
+          "bookmark": "EX5_WRONG_TRANSPOSE_AND_ROUNDING_FIRST_DIFF",
+          "family": "EX5_COUNTEREXAMPLE",
+          "kind": "counterexample",
+          "case": "cu_n4_matmul_add_matmul",
+          "mode": "dual",
+          "run": "cu_n4_matmul_add_matmul/dual",
+          "edge": None,
+          "track": "Oracle / Ex5",
+          "owner": "ctx0+ctx1",
+          "instance": None,
+          "phase": "stage1+stage2",
+          "chain": None,
+          "pc": None,
+          "tag": None,
+          "summary": (
+            "Deterministic Ex5 first-difference localization for wrong transpose, "
+            "skipped Add, and elided Stage-1 RNE narrow"
+          ),
+          "raw_file": "derived/ex5_counterexamples.json",
+          "compressed": None,
+          "raw_line": 1,
+          "line_index": 0,
+          "raw_sha256": sha256_file(ex5_ce_path),
+        }
+      )
     all_bookmarks.extend(run_bms)
 
     vols = emit_perfetto_traces(
@@ -1885,6 +2189,7 @@ def build_v4_27_archive(
         "require_empty_triple": spec.require_empty_triple,
         "ex5_512_relpath": ex5_rel,
         "stage2_preload": spec.stage2_preload,
+        "require_pe_ab": bool(require_pe_ab and spec.is_ex5),
         "slots_summary": dinfo["slots"],
         "bookmark_count": len(run_bms),
       }
@@ -1892,34 +2197,7 @@ def build_v4_27_archive(
     if idx_r % 15 == 0 or idx_r == len(roster):
       print(f"  derived {idx_r}/{len(roster)} ({spec.run_id}: {sql_audit['verdict']})", flush=True)
 
-  # Add deterministic Ex5 numerical counterexample bookmark + AT-02a backpressure counterexample bookmark
-  all_bookmarks.append(
-    {
-      "bookmark": "EX5_WRONG_TRANSPOSE_AND_ROUNDING_FIRST_DIFF",
-      "family": "EX5_COUNTEREXAMPLE",
-      "kind": "counterexample",
-      "case": "cu_n4_matmul_add_matmul",
-      "mode": "dual",
-      "run": "cu_n4_matmul_add_matmul/dual",
-      "edge": None,
-      "track": "Oracle / Ex5",
-      "owner": "ctx0+ctx1",
-      "instance": None,
-      "phase": "stage1+stage2",
-      "chain": None,
-      "pc": None,
-      "tag": None,
-      "summary": (
-        "Deterministic Ex5 first-difference localization for wrong transpose, "
-        "skipped Add, and elided Stage-1 RNE narrow"
-      ),
-      "raw_file": "derived/ex5_counterexamples.json",
-      "compressed": None,
-      "raw_line": 1,
-      "line_index": 0,
-      "raw_sha256": sha256_file(ex5_ce_path),
-    }
-  )
+  # Add AT-02a backpressure counterexample bookmark
   at02a_hold_rel = "v4_25/architecture/at02a_v4_quota_and_deadlock_controls/wait_for_future_release.json"
   all_bookmarks.append(
     {
@@ -1959,6 +2237,12 @@ def build_v4_27_archive(
   idx_doc = {
     "schema": "cn_cu_v4_derived_index/v1",
     "review_state": REQUIRED_REVIEW_STATE,
+    "profile_selection_policy": (
+      "All 20 formal example/slot_swap runs + 100% of V4-25 architecture/repair/generalization "
+      "captures have derived Perfetto+trace+disasm+SQL; V4-26 profile families include canonical "
+      "rep1 representatives per family/ablation/control (all 390 raw V4-26 pairs remain verified "
+      "offline inside v4_26/)."
+    ),
     "run_count": len(run_records),
     "runs": run_records,
   }
@@ -1967,11 +2251,19 @@ def build_v4_27_archive(
   v25_rec = json.loads((out_root / "v4_25/receipt.json").read_text(encoding="utf-8"))
   v26_rec = json.loads((out_root / "v4_26/profile/receipt.json").read_text(encoding="utf-8"))
   v24_formal = json.loads((out_root / "formal/v4_24/audit.json").read_text(encoding="utf-8"))
-  coi_reports = {
-    "v4_n1": json.loads((out_root / "formal/coi_r2/v4_n1_coi_report.json").read_text(encoding="utf-8")),
-    "v4_n4": json.loads((out_root / "formal/coi_r2/v4_n4_coi_report.json").read_text(encoding="utf-8")),
+  coi_reports: dict[str, Any] = {
+    "_subdir": coi_subdir,
+    "_label": f"builds_sync_r3 ({coi_subdir})"
+    if coi_subdir == "coi_r3"
+    else f"builds_sync_r2 ({coi_subdir})",
+    "v4_n1": json.loads(
+      (out_root / f"formal/{coi_subdir}/v4_n1_coi_report.json").read_text(encoding="utf-8")
+    ),
+    "v4_n4": json.loads(
+      (out_root / f"formal/{coi_subdir}/v4_n4_coi_report.json").read_text(encoding="utf-8")
+    ),
     "v4_n1_mut": json.loads(
-      (out_root / "formal/coi_r2/v4_n1_mutant_coi_report.json").read_text(encoding="utf-8")
+      (out_root / f"formal/{coi_subdir}/v4_n1_mutant_coi_report.json").read_text(encoding="utf-8")
     ),
   }
   readme_text = _render_derived_readme(
@@ -2010,10 +2302,13 @@ def build_v4_27_archive(
     "card": "V4-27",
     "review_state": REQUIRED_REVIEW_STATE,
     "archive_manifest_sha256": man_sha,
-    "v4_25_witness_sha256": sha256_file(out_root / "witnesses/witness-v4-25-r2-external.yaml"),
+    "v4_25_witness_relpath": f"witnesses/{v25_wname}",
+    "v4_25_witness_sha256": sha256_file(out_root / f"witnesses/{v25_wname}"),
     "v4_25_receipt_sha256": sha256_file(out_root / "v4_25/receipt.json"),
-    "v4_26_enrollment_sha256": sha256_file(out_root / "witnesses/enrollment-v4-26-r2-external.json"),
-    "v4_26_witness_sha256": sha256_file(out_root / "witnesses/witness-v4-26-r2-external.json"),
+    "v4_26_enrollment_relpath": f"witnesses/{v26_ename}",
+    "v4_26_enrollment_sha256": sha256_file(out_root / f"witnesses/{v26_ename}"),
+    "v4_26_witness_relpath": f"witnesses/{v26_wname}",
+    "v4_26_witness_sha256": sha256_file(out_root / f"witnesses/{v26_wname}"),
     "v4_26_receipt_sha256": sha256_file(out_root / "v4_26/profile/receipt.json"),
     "derived_index_sha256": sha256_file(idx_path),
     "derived_bookmarks_sha256": sha256_file(bm_path),
@@ -2076,7 +2371,9 @@ def main(argv: Sequence[str] | None = None) -> int:
   bp.add_argument("--v4-26-src", type=Path, required=True)
   bp.add_argument("--v4-26-enrollment", type=Path, required=True)
   bp.add_argument("--v4-26-witness", type=Path, required=True)
-  bp.add_argument("--coi-r2-dir", type=Path, required=True)
+  bp.add_argument("--coi-r2-dir", "--coi-dir", dest="coi_r2_dir", type=Path, required=True)
+  bp.add_argument("--coi-subdir", default="coi_r3")
+  bp.add_argument("--no-require-pe-ab", action="store_true")
   bp.add_argument("--v4-24-dir", type=Path, required=True)
   bp.add_argument("--tar-out", type=Path, required=True)
   bp.add_argument("--external-witness-out", type=Path, required=True)
@@ -2102,6 +2399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       v4_26_enrollment=args.v4_26_enrollment,
       v4_26_witness=args.v4_26_witness,
       coi_r2_dir=args.coi_r2_dir,
+      coi_subdir=args.coi_subdir,
+      require_pe_ab=not args.no_require_pe_ab,
       v4_24_dir=args.v4_24_dir,
       tar_out=args.tar_out,
       external_witness_out=args.external_witness_out,
