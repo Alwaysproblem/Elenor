@@ -23,8 +23,12 @@ This AGENTS.md scopes guidance to `gen_docs_config`. Parent AGENTS guidance stil
 
 <!-- OMX:AGENTS-INIT:MANUAL:START -->
 
-## Local Notes
+## PDF 模板的修改与验证
 
-- Add subtree-specific constraints, ownership notes, and test commands here.
-- Keep notes scoped to this directory and its children.
+这里只管 `eisvogel.latex`。项目规则见[根目录](../AGENTS.md)；本地约定写在这个手工区，避免 `omx agents-init` 刷新时丢失。
+
+- 先核对 [PDF 入口](../scripts/generate_pdf.sh) 的 Pandoc 参数、模板变量和 LaTeX 条件块。不要为单份设计稿写死标题、字体路径或文件名。
+- 改模板时，从仓库根用临时副本导出：`bash scripts/generate_pdf.sh -f <仓库内样稿.md>`。默认 XeLaTeX；涉及代码块时分别检查默认 listings 和 `-nl`。脚本会写同名 PDF，不覆盖用户已有产物。
+- 检查输出非空，并查看受影响的中文、标题层级、分页、表格或代码块。容器内找不到模板时核对 `/data` 挂载与 `--template` 路径。没有实际渲染时只报告静态检查。
+
 <!-- OMX:AGENTS-INIT:MANUAL:END -->
