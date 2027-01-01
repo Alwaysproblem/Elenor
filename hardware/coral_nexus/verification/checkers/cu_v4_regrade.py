@@ -36,6 +36,7 @@ from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import (
   iter_v4_probe_stream,
   verify_preserved_rvv_streams,
 )
+from hardware.coral_nexus.verification.checkers.cu_v4_return_check import UceReturnStreamVerifier
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v1 as obs_contract
 from pipeline_validator.config import _StrictHwYamlLoader
 from pipeline_validator.cosim import abi, wire
@@ -666,6 +667,7 @@ def _stream_retire_and_uce_lockstep(
   owners_lo16: dict[tuple[int, int], tuple[int, int]],
   slot_by_owner: dict[tuple[int, int], str],
   slot_elf: dict[str, tuple[bytes, int]],
+  return_verifier: UceReturnStreamVerifier | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
   """Stream passive/retirements.jsonl and probe/uce_issue.jsonl in O(1) lockstep per edge.
 
@@ -747,10 +749,16 @@ def _stream_retire_and_uce_lockstep(
     pair: (uint(adm["owner"], "tile_id", 16), _admission_task_key_tuple(adm["owner"]))
     for pair, adm in owners.items()
   }
-  issued_ops: dict[tuple[tuple[int, int], int], tuple[int, int, int]] = {}
-  retired_ops: set[tuple[tuple[int, int], int]] = set()
-  e2_by_op: dict[tuple[tuple[int, int], int], tuple[int, int | None]] = {}
-  prev_issue_op_seq: dict[tuple[int, int], int] = {}
+  rv = (
+    return_verifier
+    if return_verifier is not None
+    else UceReturnStreamVerifier(
+      instances=instances,
+      owners=owners,
+      slot_by_owner=slot_by_owner,
+      slot_elf=slot_elf,
+    )
+  )
 
   def flush_uce_edge(edge: int) -> None:
     nonlocal deferred_fail
@@ -775,7 +783,7 @@ def _stream_retire_and_uce_lockstep(
     owner: tuple[int, int] | None = (ctx, raw_gen) if (ctx, raw_gen) in owners else None
     if owner is None and stage == "retire" and raw_gen < (1 << 32):
       owner = owners_lo32.get((ctx, raw_gen))
-    if owner is None and stage == "return" and raw_gen < (1 << 16):
+    if owner is None and stage in ("e2_accept", "return") and raw_gen < (1 << 16):
       owner = owners_lo16.get((ctx, raw_gen))
     if owner is None:
       if deferred_fail is None:
@@ -791,67 +799,10 @@ def _stream_retire_and_uce_lockstep(
         f"got (tile={row_tile}, tk={row_tk}) != expected (tile={exp_tile}, tk={exp_tk})"
       )
     edge = int(row["edge"])
-    if stage == "issue" and str(row.get("valid_ready", "")) == "11":
-      pc_val = _parse_hex_u64(row["pc"], "uce_issue.issue.pc")
-      insn_val = _parse_hex_u64(row["insn_word"], "uce_issue.issue.insn_word")
-      op_seq = int(row["op_seq"])
-      slot = slot_by_owner[owner]
-      text, text_base = slot_elf[slot]
-      offset = pc_val - text_base
-      if (offset < 0 or offset + 4 > len(text) or offset % 4 != 0) and deferred_fail is None:
-        deferred_fail = f"uce_issue issue PC 0x{pc_val:x} outside slot {slot} .text"
-      elif (
-        0 <= offset <= len(text) - 4
-        and offset % 4 == 0
-        and struct.unpack_from("<I", text, offset)[0] != insn_val
-        and deferred_fail is None
-      ):
-        deferred_fail = (
-          f"uce_issue issue word 0x{insn_val:08x} at 0x{pc_val:x} differs from slot {slot} ELF"
-        )
-      op_key = (owner, op_seq)
-      prev_seq = prev_issue_op_seq.get(owner)
-      if (op_key in issued_ops or (prev_seq is not None and op_seq <= prev_seq)) and deferred_fail is None:
-        deferred_fail = (
-          f"uce_issue duplicate or non-monotonic op_seq={op_seq} for ctx{owner[0]}_gen{owner[1]} "
-          f"(prev={prev_seq})"
-        )
-      prev_issue_op_seq[owner] = op_seq
-      issued_ops[op_key] = (edge, pc_val, insn_val)
-    elif stage == "e2_accept" and row["pc"] is not None:
-      pc_val = _parse_hex_u64(row["pc"], "uce_issue.pc")
-      op_seq = int(row["op_seq"])
-      slot = slot_by_owner[owner]
-      text, text_base = slot_elf[slot]
-      if not text_base <= pc_val < text_base + len(text):
-        if deferred_fail is None:
-          deferred_fail = f"uce_issue e2_accept PC 0x{pc_val:x} outside slot {slot} .text"
-      iss = issued_ops.get((owner, op_seq))
-      if iss is None or iss[0] > edge or iss[1] != pc_val:
-        if deferred_fail is None:
-          deferred_fail = (
-            f"uce_issue e2_accept op_seq={op_seq} pc=0x{pc_val:x} lacks prior matching issue "
-            f"for ctx{owner[0]}_gen{owner[1]} (iss={iss!r}, edge={edge})"
-          )
-      ptag = _parse_hex_u64(row["parent_tag"], "uce_issue.parent_tag") if row.get("parent_tag") else None
-      e2_by_op[(owner, op_seq)] = (edge, ptag)
-    elif stage == "return":
-      op_seq = int(row["op_seq"])
-      iss = issued_ops.get((owner, op_seq))
-      if (iss is None or iss[0] > edge) and deferred_fail is None:
-        deferred_fail = (
-          f"uce_issue return op_seq={op_seq} at edge {edge} lacks prior matching issue "
-          f"for ctx{owner[0]}_gen{owner[1]}"
-        )
-      e2_info = e2_by_op.get((owner, op_seq))
-      ptag = _parse_hex_u64(row["parent_tag"], "uce_issue.parent_tag") if row.get("parent_tag") else None
-      if e2_info is not None and deferred_fail is None:
-        if e2_info[0] > edge or (ptag is not None and e2_info[1] is not None and ptag != e2_info[1]):
-          deferred_fail = (
-            f"uce_issue return op_seq={op_seq} parent_tag/edge mismatch vs e2_accept "
-            f"(e2={e2_info!r}, ret_edge={edge}, ret_tag={ptag!r})"
-          )
-    elif stage == "retire" and edge >= first_edge:
+    rv.observe_uce_row(row, owner)
+    if rv.first_error is not None and deferred_fail is None:
+      deferred_fail = rv.first_error
+    if stage == "retire" and edge >= first_edge:
       if cur_uce_edge is not None and edge != cur_uce_edge:
         flush_uce_edge(cur_uce_edge)
         cur_uce_retires = Counter()
@@ -859,16 +810,6 @@ def _stream_retire_and_uce_lockstep(
       pc_val = _parse_hex_u64(row["pc"], "uce_issue.pc")
       insn_val = _parse_hex_u64(row["insn_word"], "uce_issue.insn_word")
       op_seq = int(row["op_seq"])
-      op_key = (owner, op_seq)
-      iss = issued_ops.get(op_key)
-      if (iss is None or iss[0] > edge or iss[1] != pc_val or iss[2] != insn_val) and deferred_fail is None:
-        deferred_fail = (
-          f"uce_issue retire op_seq={op_seq} pc=0x{pc_val:x} word=0x{insn_val:08x} lacks matching issue "
-          f"for ctx{owner[0]}_gen{owner[1]} (iss={iss!r}, edge={edge})"
-        )
-      if op_key in retired_ops and deferred_fail is None:
-        deferred_fail = f"uce_issue duplicate retire op_seq={op_seq} for ctx{owner[0]}_gen{owner[1]}"
-      retired_ops.add(op_key)
       cur_uce_retires[(ctx, raw_gen & 0xFFFFFFFF, op_seq, pc_val, insn_val)] += 1
 
   # Both streams must drain completely before issuing any verdict.
@@ -879,6 +820,9 @@ def _stream_retire_and_uce_lockstep(
     trailing_bucket = pull_retire_edge(trailing_edge)
     if trailing_bucket and deferred_fail is None:
       deferred_fail = f"retirements.jsonl has records at edge {trailing_edge} absent from uce_issue.jsonl"
+  rv.finalize_uce()
+  if rv.first_error is not None and deferred_fail is None:
+    deferred_fail = rv.first_error
 
   # Truncation check MUST precede parity FAIL so dropped final lines report INCOMPLETE.
   if retire_count < expected_retires:
@@ -889,10 +833,6 @@ def _stream_retire_and_uce_lockstep(
     fail(f"retirements.jsonl has {retire_count} records, expected {expected_retires}")
   if deferred_fail is not None:
     fail(deferred_fail)
-  if set(issued_ops) != retired_ops:
-    unretired = len(set(issued_ops) - retired_ops)
-    unissued = len(retired_ops - set(issued_ops))
-    fail(f"uce_issue issue/retire op_seq parity mismatch: unretired={unretired}, unissued={unissued}")
   if set(per_owner_retires) != set(owners):
     fail("one or more admitted owners produced zero retirements")
 
@@ -914,6 +854,7 @@ def _stream_edges_summary(
   slot_meta: Mapping[str, dict[str, Any]] | None = None,
   slot_by_owner: Mapping[tuple[int, int], str] | None = None,
   owners_lo16: Mapping[tuple[int, int], tuple[int, int]] | None = None,
+  return_verifier: UceReturnStreamVerifier | None = None,
 ) -> dict[str, Any]:
   """Consume passive/edges.jsonl to EOF in O(1) memory, grouping exactly N rows per DUT edge."""
   first_edge = uint(window, "first_edge", 32)
@@ -1115,6 +1056,10 @@ def _stream_edges_summary(
             ok = owner_key(val["owner"])
             if ok not in admitted_owner_keys:
               fail(f"edges.jsonl {opt_field} at edge {edge}: unowned record")
+      if return_verifier is not None:
+        return_verifier.observe_edges_row(
+          row, edge=edge, inst=inst, owners_lo16=owners_lo16 if owners_lo16 is not None else {}
+        )
     if seen_inst != (1 << instances) - 1:
       raise CaptureError("INCOMPLETE", f"edges.jsonl edge {edge}: incomplete instance mask {seen_inst:#x}")
 
@@ -1512,6 +1457,12 @@ def regrade_v4_pair(
     expected_retires = uint(status, "retire_records", 64)
     if uint(services, "retirements", 64) != expected_retires:
       fail("services.json retirements count differs from DUT status.retire_records")
+    return_verifier = UceReturnStreamVerifier(
+      instances=instances,
+      owners=owners,
+      slot_by_owner=slot_by_owner,
+      slot_elf=slot_elf,
+    )
     retire_summary, uce_summary = _stream_retire_and_uce_lockstep(
       passive / "retirements.jsonl",
       probe_dir / "uce_issue.jsonl",
@@ -1526,6 +1477,7 @@ def regrade_v4_pair(
       owners_lo16=owners_lo16,
       slot_by_owner=slot_by_owner,
       slot_elf=slot_elf,
+      return_verifier=return_verifier,
     )
     if services.get("retirement_identity_sha256") != retire_summary["identity_sha256"]:
       fail("retirement_identity_sha256 differs from streamed retirements.jsonl")
@@ -1539,6 +1491,7 @@ def regrade_v4_pair(
       slot_meta=slot_lock_meta,
       slot_by_owner=slot_by_owner,
       owners_lo16=owners_lo16,
+      return_verifier=return_verifier,
     )
 
     # 8. O(1)-memory streaming remaining 4 §6 probe streams + optional 3 preserved RVV streams.
@@ -1624,6 +1577,7 @@ def regrade_v4_pair(
         fail(f"w4_payload: unowned record (ctx={ctx}, gen={raw_gen})")
       w4_kinds[str(row["path_kind"])] += 1
       source_lock_verifier.observe_w4_row(resolved_w4, row)
+      return_verifier.observe_w4_row(resolved_w4, row)
     probe_streams_summary["w4_payload"] = {"records": w4_records, "kinds": dict(w4_kinds)}
 
     # 8c. w1_budget
@@ -1731,6 +1685,7 @@ def regrade_v4_pair(
       cur_edge = edge
       sdk = str(row["source_delivery_kind"])
       stall_kinds[sdk] += 1
+      return_verifier.observe_stall_row(row)
       owner_obj = row["owner"]
       resolved_owner: tuple[int, int] | None = None
       if owner_obj is not None:
@@ -1788,6 +1743,12 @@ def regrade_v4_pair(
     preserved_rvv: dict[str, dict[str, Any]] | None = None
     if plan.include_rvv:
       preserved_rvv = verify_preserved_rvv_streams(probe_dir, last_edge=last_edge, supply_run=pass_nonce)
+      return_verifier.stream_rvv_falu_returns(
+        probe_dir / "rvv_falu_uop.jsonl", owners_lo16=owners_lo16
+      )
+    uce_summary["return_evidence"] = return_verifier.finalize_cross_streams(
+      require_w4=True, require_edges=(instances > 1), require_stall=True
+    )
 
     # 9. Verify outputs (multi-gen safe labels) and 64-bit multi-gen flags bijection.
     gens_per_ctx: Counter[int] = Counter(ctx for ctx, _ in owners)

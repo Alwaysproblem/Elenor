@@ -37,6 +37,7 @@ import yaml
 
 from hardware.coral_nexus.verification.checkers import cu_multi_check, cu_v4_regrade
 from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError
+from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import _load_policies_from_release
 from hardware.coral_nexus.verification.checkers.cu_v4_regrade import CuExpected
 from hardware.coral_nexus.verification.oracle import cu_v4_oracle
 from pipeline_validator.cosim import abi as cn_abi, cu_exec_abi as cu_exec, native_cu
@@ -114,7 +115,6 @@ def _build_repo_release(
   work: Path, n: int, binding_by_slot: dict[str, str]
 ) -> tuple[Path | dict[str, Path], dict[str, dict[str, Any]]]:
   cfg = _load_yaml(H / f"configs/cu_c2_n{n}.yaml")
-  pols: dict[str, dict[str, Any]] = {}
   rels: dict[str, Path] = {}
   for slot, bname in binding_by_slot.items():
     doc = _load_yaml(H / "kernels/bindings" / bname)
@@ -124,12 +124,9 @@ def _build_repo_release(
     rep = cu_kernel_build.build(doc, cfg, out)
     assert rep["reload_identical"] is True
     rels[slot] = out
-    pols[slot] = doc["manifest_kernel"]["setup_policy"]
-  if len(rels) == 1:
-    only_rel = next(iter(rels.values()))
-    only_pol = next(iter(pols.values()))
-    return only_rel, {"A": only_pol, "B": only_pol}
-  return rels, pols
+  release = rels if "B" in rels else rels["A"]
+  # Only the linked packages carry the PC ranges used to attribute E2 accepts.
+  return release, _load_policies_from_release(release)
 
 
 # ---------------------------------------------------------------------------

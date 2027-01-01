@@ -14,7 +14,8 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,12 @@ from hardware.coral_nexus.verification.checkers.cu_v4_example_check import (
   verify_slot_disasm_zero_unknown,
 )
 from hardware.coral_nexus.verification.checkers.cu_v4_general_check import check_v4_general_run
+from hardware.coral_nexus.verification.checkers.cu_v4_w4_evidence import (
+  decode_req_id,
+  expected_vec_bank_txn,
+  match_scalar_bank_txn,
+  parse_full_owner,
+)
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import FALU_CVT, FALU_FMA
 from hardware.coral_nexus.verification.oracle.cu_v4_adapter import (
   pack_a,
@@ -158,20 +165,88 @@ def _mutate_jsonl_file(path: Path, transform: Callable[[list[str]], list[str]]) 
 
 def _update_stream_trailer_and_request(cap_dir: Path, stream_name: str, new_lines: list[str]) -> None:
   """Update a V4 probe JSONL stream's monotonic edge order, seq numbers, and trailer record count."""
-  probe_dir = cap_dir / "passive/probe"
-  path = probe_dir / f"{stream_name}.jsonl"
-  hdr_raw = new_lines[0]
-  body_objs = [json.loads(ln) for ln in new_lines[1:-1]]
-  trl = json.loads(new_lines[-1])
+  _write_probe_rows(
+    cap_dir, stream_name, new_lines[0], [json.loads(s) for s in new_lines[1:-1]], json.loads(new_lines[-1])
+  )
+
+
+def _write_probe_rows(
+  cap_dir: Path, stream_name: str, header: str, body_objs: list[dict[str, Any]], trl: dict[str, Any]
+) -> None:
+  path = cap_dir / "passive/probe" / f"{stream_name}.jsonl"
   if stream_name != "w1_budget":
     body_objs.sort(key=lambda r: int(r["edge"]))
-  reseq: list[str] = []
-  for idx, row in enumerate(body_objs):
-    row["seq"] = idx
-    reseq.append(json.dumps(row, separators=(",", ":")))
-  trl["records"] = len(reseq)
-  out_lines = [hdr_raw, *reseq, json.dumps(trl, separators=(",", ":"))]
-  path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+  trl["records"] = len(body_objs)
+  with path.open("w", encoding="utf-8") as out:
+    print(header, file=out)
+    for idx, row in enumerate(body_objs):
+      row["seq"] = idx
+      print(json.dumps(row, separators=(",", ":")), file=out)
+    print(json.dumps(trl, separators=(",", ":")), file=out)
+
+
+@contextmanager
+def _edit_probe(cap: Path, name: str = "w4_payload") -> Iterator[list[dict[str, Any]]]:
+  with (cap / f"passive/probe/{name}.jsonl").open(encoding="utf-8") as src:
+    header = next(src).rstrip("\n")
+    rows = [json.loads(s) for s in src]
+  trailer = rows.pop()
+  yield rows
+  _write_probe_rows(cap, name, header, rows, trailer)
+
+
+def _scalar_store(
+  rows: list[dict[str, Any]], req: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+  """Find the physical write, visibility and response for one aligned Ex5 scalar store."""
+  owner = parse_full_owner(req["owner"], "scalar_req")
+  seq, _ = decode_req_id(int(req["req_id"], 16))
+  write, visible, rsp = (
+    r
+    for r in rows
+    if r["owner"] == req["owner"]
+    and r["frame_generation"] == req["frame_generation"]
+    and (
+      (r["path_kind"] == "scalar_rsp" and r["req_id"] == req["req_id"])
+      or (
+        r["path_kind"] in ("bank_write", "store_visible")
+        and match_scalar_bank_txn(int(r["req_id"], 16), owner, seq) is not None
+      )
+    )
+  )
+  assert write["path_kind"] == "bank_write" and visible["path_kind"] == "store_visible"
+  assert write["req_id"] == visible["req_id"] and visible["addr"] == req["addr"]
+  return write, visible, rsp
+
+
+def _first_vec_read(rows: Iterable[dict[str, Any]], addr: int) -> dict[str, Any]:
+  return next(
+    r
+    for r in rows
+    if r["path_kind"] == "vec_req"
+    and r["owner"]["ctx_slot"] == 0
+    and r["addr"] == addr
+    and int(r["byte_enable"], 16) == 0
+  )
+
+
+def _delay_store_until_read(cap: Path, addr: int) -> None:
+  """Keep both UCE issues intact; make the last store visible on, not before, the load request."""
+  with _edit_probe(cap) as rows:
+    read = _first_vec_read(rows, addr & ~31)
+    store = next(
+      r
+      for r in rows
+      if r["path_kind"] == "scalar_req"
+      and r["owner"] == read["owner"]
+      and r["addr"] == addr
+      and int(r["byte_enable"], 16) != 0
+    )
+    write, visible, rsp = _scalar_store(rows, store)
+    delay = read["edge"] - visible["edge"]
+    assert delay > 0
+    for event in (write, visible, rsp):
+      event["edge"] += delay
 
 
 def _pack_ex5_inputs(
@@ -301,41 +376,36 @@ def test_ex5_vrf_live_ctx0_ctx1_dual_slot_swap_and_counterexamples() -> None:
 
   # E5-1: wrong_tk_sh_transpose_offset -> identifies exact first wrong (m, k) coordinate!
   ce1 = _clone_capture(dual_cap, ce_root / "e5_1_wrong_tk_sh")
-  w4_lines = (ce1 / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  target_addr = 65536 + 9216 + 32 * 5 + 2 * 3  # (m=3, k=5)
-  w4_rows = [json.loads(ln) for ln in w4_lines[1:-1]]
-  mutated_req_id: int | None = None
-  mutated_slot: int | None = None
-  for r in w4_rows:
-    if (
-      mutated_req_id is None
-      and r.get("path_kind") == "scalar_req"
-      and int(r.get("byte_enable", "0"), 16) == 3
-      and int(r["addr"]) == target_addr
-    ):
-      raw = bytearray(bytes.fromhex(r["payload_hex"]))
-      raw[0] ^= 0xFF
-      r["payload_hex"] = raw.hex()
-      mutated_req_id = int(str(r["req_id"]), 16)
-      mutated_slot = int(r["owner"]["ctx_slot"])
-      break
-  assert mutated_req_id is not None and mutated_slot is not None
-  mutated_bw = False
-  line_off = target_addr & 31
-  for r in w4_rows:
-    if (
-      r.get("path_kind") == "bank_write"
-      and int(r["owner"]["ctx_slot"]) == mutated_slot
-      and (int(str(r["req_id"]), 16) >> 8) == mutated_req_id
-    ):
-      bw = bytearray(bytes.fromhex(r["payload_hex"]))
-      bw[line_off] ^= 0xFF
-      r["payload_hex"] = bw.hex()
-      mutated_bw = True
-      break
-  assert mutated_bw
-  out_l = [w4_lines[0], *(json.dumps(r, separators=(",", ":")) for r in w4_rows), w4_lines[-1]]
-  _update_stream_trailer_and_request(ce1, "w4_payload", out_l)
+  with _edit_probe(ce1) as rows:
+    target_addr = 65536 + 9216 + 32 * 5 + 2 * 3  # (m=3, k=5)
+    lane = target_addr & 31
+    read = _first_vec_read(rows, target_addr - lane)
+    (store,) = (
+      r
+      for r in rows
+      if r["path_kind"] == "scalar_req"
+      and r["owner"] == read["owner"]
+      and r["addr"] == target_addr
+      and int(r["byte_enable"], 16) == 3
+    )
+    write, _, _ = _scalar_store(rows, store)
+    seq, _ = decode_req_id(int(read["req_id"], 16))
+    bank_id = expected_vec_bank_txn(parse_full_owner(read["owner"], "vec_req"), seq, 0)
+    deliver, rsp = (
+      r
+      for r in rows
+      if r["owner"] == read["owner"]
+      and r["frame_generation"] == read["frame_generation"]
+      and (
+        (r["path_kind"] == "bank_read_deliver" and int(r["req_id"], 16) == bank_id)
+        or (r["path_kind"] == "vec_rsp" and r["req_id"] == read["req_id"])
+      )
+    )
+    # A consistent but wrong TK value must reach the transpose oracle, not fail W4 byte parity.
+    for event, offset in ((store, 0), (write, lane), (deliver, lane), (rsp, lane)):
+      payload = bytearray.fromhex(event["payload_hex"])
+      payload[offset] ^= 0xFF
+      event["payload_hex"] = payload.hex()
   with pytest.raises(CaptureError, match=r"wrong_tk_sh_transpose_offset at \(m=3, k=5\)") as exc1:
     verify_ex5_matmul_add_matmul(ce1, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)
   assert exc1.value.verdict == "FAIL"
@@ -441,71 +511,37 @@ def test_ex5_vrf_live_ctx0_ctx1_dual_slot_swap_and_counterexamples() -> None:
     verify_ex5_matmul_add_matmul(ce5, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)
   assert exc5.value.verdict == "FAIL"
 
-  # E5-6a: stage2_read_before_stage1_wait (shift first C Add read edge <= s1_wait_edge)
+  # E5-6a: move the last Stage 1 WAIT release onto the C read, preserving issue -> request.
   ce6a = _clone_capture(dual_cap, ce_root / "e5_6a_early_c_read")
-  w4_lines = (ce6a / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  out_l = [w4_lines[0]]
-  mutated = False
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
-    if (
-      not mutated
-      and r.get("path_kind") == "vec_req"
-      and int(r.get("byte_enable", "0"), 16) == 0
-      and int(r["addr"]) == 65536 + 7168
-    ):
-      r["edge"] = 1
-      mutated = True
-    out_l.append(json.dumps(r, separators=(",", ":")))
-  assert mutated
-  out_l.append(w4_lines[-1])
-  _update_stream_trailer_and_request(ce6a, "w4_payload", out_l)
+  with (ce6a / "passive/probe/w4_payload.jsonl").open(encoding="utf-8") as src:
+    next(src)
+    c_read = _first_vec_read((json.loads(s) for s in src), 65536 + 7168)
+  with _edit_probe(ce6a, "mfe_w6") as moves:
+    wait = max(
+      (
+        r
+        for r in moves
+        if r["event_kind"] == "wait_release"
+        and r["owner"] == c_read["owner"]
+        and r["edge"] < c_read["edge"]
+      ),
+      key=lambda r: r["edge"],
+    )
+    wait["edge"] = c_read["edge"]
   with pytest.raises(CaptureError, match="stage2_read_before_stage1_wait") as exc6a:
     verify_ex5_matmul_add_matmul(ce6a, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)
   assert exc6a.value.verdict == "FAIL"
 
-  # E5-6b: stage2_read_before_stage1_wait on TK (shift first TK vec_req edge to 1 <= sh_vis)
+  # E5-6b: the last TK halfword is not yet visible when its vector read is requested.
   ce6b = _clone_capture(dual_cap, ce_root / "e5_6b_early_tk_read")
-  w4_lines = (ce6b / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  out_l = [w4_lines[0]]
-  mutated = False
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
-    if (
-      not mutated
-      and r.get("path_kind") == "vec_req"
-      and int(r.get("byte_enable", "0"), 16) == 0
-      and int(r["addr"]) == 65536 + 9216
-    ):
-      r["edge"] = 1
-      mutated = True
-    out_l.append(json.dumps(r, separators=(",", ":")))
-  assert mutated
-  out_l.append(w4_lines[-1])
-  _update_stream_trailer_and_request(ce6b, "w4_payload", out_l)
+  _delay_store_until_read(ce6b, 65536 + 9216 + 1022)
   with pytest.raises(CaptureError, match="stage2_read_before_stage1_wait") as exc6b:
     verify_ex5_matmul_add_matmul(ce6b, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)
   assert exc6b.value.verdict == "FAIL"
 
-  # E5-6c: sw_vle32_stale_read (shift first wide vle32.v read edge to 1 <= sw_vis)
+  # E5-6c: the final sw of the first wide line races its vle32.v.
   ce6c = _clone_capture(dual_cap, ce_root / "e5_6c_sw_vle32_stale")
-  w4_lines = (ce6c / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  out_l = [w4_lines[0]]
-  mutated = False
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
-    if (
-      not mutated
-      and r.get("path_kind") == "vec_req"
-      and int(r.get("byte_enable", "0"), 16) == 0
-      and int(r["addr"]) == 65536 + 10240
-    ):
-      r["edge"] = 1
-      mutated = True
-    out_l.append(json.dumps(r, separators=(",", ":")))
-  assert mutated
-  out_l.append(w4_lines[-1])
-  _update_stream_trailer_and_request(ce6c, "w4_payload", out_l)
+  _delay_store_until_read(ce6c, 65536 + 10240 + 28)
   with pytest.raises(CaptureError, match="sw_vle32_stale_read") as exc6c:
     verify_ex5_matmul_add_matmul(ce6c, dual_launch, dual_report, expected_intermediates_by_ctx=inter_by_ctx)
   assert exc6c.value.verdict == "FAIL"
@@ -706,33 +742,27 @@ def test_ex5_stage2_local_preload_and_alt_layout_live_controls() -> None:
     )
   assert exc_p1.value.verdict == "FAIL"
 
-  # Dynamic Control A counterexample 2: `half_line_missing_marks_ready` (drop 16 B half-line `m=8..15`
-  # of TK row k=0 `scalar_req`+`scalar_rsp` writes before Stage 2 PRELOAD vec_rsp!)
+  # half_line_missing_marks_ready: remove all four observations for each of the eight missing SHs.
+  # R04 must reject the full-width PRELOAD at the first uninitialized byte, not an orphan bank write.
   ce_p2 = _clone_capture(preload_dual_cap, root / "ce_p2_half_line_missing")
-  w4_lines = (ce_p2 / "passive/probe/w4_payload.jsonl").read_text(encoding="utf-8").splitlines()
-  dropped_rids: set[tuple[int, str]] = set()
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
-    if (
-      r.get("path_kind") == "scalar_req"
-      and int(r.get("byte_enable", "0"), 16) == 3
-      and int(r["owner"]["ctx_slot"]) == 0
-      and 65536 + 9216 + 16 <= int(r["addr"]) < 65536 + 9216 + 32
-    ):
-      dropped_rids.add((0, str(r["req_id"])))
-  assert len(dropped_rids) == 8
-  out_l = [w4_lines[0]]
-  for ln in w4_lines[1:-1]:
-    r = json.loads(ln)
-    if (
-      r.get("path_kind") in ("scalar_req", "scalar_rsp")
-      and (int(r["owner"]["ctx_slot"]), str(r["req_id"])) in dropped_rids
-    ):
-      continue
-    out_l.append(json.dumps(r, separators=(",", ":")))
-  out_l.append(w4_lines[-1])
-  _update_stream_trailer_and_request(ce_p2, "w4_payload", out_l)
-  with pytest.raises(CaptureError, match="half_line_missing_marks_ready") as exc_p2:
+  with _edit_probe(ce_p2) as rows:
+    tk_base = 65536 + 9216
+    read = _first_vec_read(rows, tk_base)
+    assert int(read["byte_mask"], 16) == 0xFFFFFFFF
+    missing = [
+      r
+      for r in rows
+      if r["path_kind"] == "scalar_req"
+      and r["owner"] == read["owner"]
+      and int(r["byte_enable"], 16) == 3
+      and tk_base + 16 <= r["addr"] < tk_base + 32
+    ]
+    assert sorted(r["addr"] for r in missing) == list(range(tk_base + 16, tk_base + 32, 2))
+    dropped = {r["seq"] for req in missing for r in (req, *_scalar_store(rows, req))}
+    assert len(dropped) == 32
+    rows[:] = [r for r in rows if r["seq"] not in dropped]
+  first_missing = rf"uninitialized or cross-owner/cross-frame read .*cpu_addr={tk_base + 16:#x}\).*ctx=0 "
+  with pytest.raises(CaptureError, match=first_missing) as exc_p2:
     verify_ex5_matmul_add_matmul(
       ce_p2,
       preload_dual_launch,

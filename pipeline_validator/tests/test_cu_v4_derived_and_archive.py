@@ -29,10 +29,15 @@ Runs 100% deterministically on host AND inside the locked read-only container (`
 
 from __future__ import annotations
 
+import copy
 import gzip
+import hashlib
 import json
 import os
+import shutil
 import struct
+from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,8 +48,10 @@ from hardware.coral_nexus.verification.checkers.cu_v4_archive_verifier import (
   combine_verdicts,
   verify_derived_and_archive,
 )
+from hardware.coral_nexus.verification.checkers.cu_v4_boundary_check import SCHEMA as BOUNDARY_SCHEMA
 from hardware.coral_nexus.verification.checkers.cu_v4_derived_trace import (
   DEFAULT_TRACE_PROCESSOR_BIN,
+  DerivedTraceError,
   build_elf_index,
   detect_capture_profile,
   emit_perfetto_traces,
@@ -62,11 +69,16 @@ from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import (
   _replay_w1_admission_scenario,
   _replay_wait_before_producer_audit,
 )
+from hardware.coral_nexus.verification.checkers.cu_v4_return_check import expected_parent_tag
+from pipeline_validator.cosim import wire
+from pipeline_validator.cosim.memory_service import STATUS_OK, VIS_L2, VIS_NONE
+from pipeline_validator.cosim.native_services import L2_SCOPE_EPOCH
 from pipeline_validator.cosim.run import REPO_ROOT
 
 _TP_BIN = DEFAULT_TRACE_PROCESSOR_BIN
 _NOP_WORD = 0x00000013  # addi x0, x0, 0
 _RET_WORD = 0x00008067  # jalr x0, x1, 0
+_VTFMM_WORD = 0xF2000077  # vtfmm.tvv (valid ZVT/VME MAC)
 
 
 def _make_minimal_elf32(text_base: int, words: list[int]) -> bytes:
@@ -120,7 +132,7 @@ def _make_objdump_shim(tmp_path: Path) -> Path:
     "    print('Disassembly of section .text:')\n"
     "    for j in range(0, sz, 4):\n"
     "      w = struct.unpack_from('<I', data, off + j)[0]\n"
-    "      mnem = 'nop' if w == 0x00000013 else 'ret'\n"
+    "      mnem = 'nop' if w == 0x00000013 else ('vtfmm.tvv' if w == 0xF2000077 else 'ret')\n"
     "      print(f'  {addr + j:x}:\\t{w:08x}\\t{mnem}')\n",
     encoding="utf-8",
   )
@@ -136,6 +148,446 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]], *, gz: bool = False) ->
       fh.write(body)
   else:
     path.write_text(body, encoding="utf-8")
+
+
+def _write_formal_synthetic_boundary(
+  passive: Path,
+  *,
+  elf_shas: dict[str, str],
+  tasks_spec: Sequence[dict[str, Any]],
+  last_edge: int = 80,
+  scenario: dict[str, Any] | None = None,
+  program_epoch: int = 0,
+  extra_messages: Sequence[dict[str, Any]] = (),
+) -> tuple[str, dict[str, Any]]:
+  """Build a strictly valid `cn_cu_workload_boundary/v1` manifest, window & boundary.json.
+
+  Every `tasks_spec` item defines:
+    ctx_slot, ctx_generation, dispatch_ordinal, enqueue_edge, commit_edge,
+    final_edge, write_ack_edge, output_ready_edge, retire_edge, done_edge,
+    and optional io_bytes (default 16).
+  Uses real `wire.pack` headers, `VIS_L2` write ACKs, `routes`, `tickets`, `PROGRAM_*`,
+  and SHA-256 `session` binding (zero fake boundaries and zero RETIRE-as-ACK fallback!).
+  """
+  pkg_bytes = b"\x13\x00\x00\x00\x67\x80\x00\x00"  # 8-byte valid image payload
+  pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
+
+  admissions: list[dict[str, Any]] = []
+  for idx, ts in enumerate(tasks_spec):
+    io_bytes = int(ts.get("io_bytes", 16))
+    ctx = int(ts["ctx_slot"])
+    gen = int(ts["ctx_generation"])
+    disp = int(ts["dispatch_ordinal"])
+    admissions.append(
+      {
+        "frame_generation": idx + 1,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": ctx,
+          "ctx_generation": gen,
+          "task_key": {
+            "launch_generation": 0,
+            "root_launch_generation": 0,
+            "dispatch_ordinal": disp,
+            "task_id": 0,
+            "context_handle": 0,
+          },
+        },
+        "bindings": [
+          {
+            "desc_index": 0,
+            "binding_id": 1,
+            "binding_generation": 1,
+            "binding_bytes": io_bytes,
+            "binding_offset": 0,
+            "bytes": io_bytes,
+            "dir_in": 1,
+            "readable": 1,
+            "writable": 0,
+            "frame_offset": 0,
+          },
+          {
+            "desc_index": 1,
+            "binding_id": 2,
+            "binding_generation": 1,
+            "binding_bytes": io_bytes,
+            "binding_offset": 0,
+            "bytes": io_bytes,
+            "dir_in": 0,
+            "readable": 0,
+            "writable": 1,
+            "frame_offset": 1024,
+          },
+        ],
+      }
+    )
+
+  man_doc: dict[str, Any] = {
+    "mode": "passive",
+    "nonce": "synth-formal-nonce-001",
+    "elf_sha256": elf_shas,
+    "admissions": admissions,
+    "residency": "cold",
+    "program_epoch": program_epoch,
+  }
+  if scenario is not None:
+    man_doc["scenario"] = scenario
+  man_raw = (json.dumps(man_doc, sort_keys=True) + "\n").encode("utf-8")
+  (passive / "manifest.json").write_bytes(man_raw)
+  session = hashlib.sha256(man_raw).hexdigest()
+
+  win_doc: dict[str, Any] = {
+    "closed": True,
+    "incomplete": None,
+    "first_edge": 1,
+    "status": {
+      "0": {
+        "posedge_count": last_edge,
+        "fatal_code": 0,
+        "message_seq_gap_seen": 0,
+        "proto_err": 0,
+        "staged_pending": 0,
+        "setup_committed": 1,
+        "setup_total": 1,
+      }
+    },
+    "admissions": admissions,
+  }
+  (passive / "window.json").write_text(json.dumps(win_doc, sort_keys=True) + "\n", encoding="utf-8")
+
+  # Collect raw events (edge, order_tiebreak, msg_type, fields, body, install_handle, meta_tag)
+  raw_events: list[tuple[int, int, str, dict[str, Any], list[list[Any]], int | None, Any]] = []
+  order_i = 0
+
+  def _push(
+    edge: int,
+    mtype: str,
+    fields: dict[str, Any],
+    *,
+    body: list[list[Any]] | None = None,
+    install_handle: int | None = None,
+    meta: Any = None,
+  ) -> None:
+    nonlocal order_i
+    order_i += 1
+    raw_events.append((edge, order_i, mtype, fields, body or [], install_handle, meta))
+
+  _push(1, "RUN_BEGIN", {"run_generation": 1})
+  prog_id = {"program_id": 1, "version": 1, "package_hash": pkg_hash, "program_epoch": program_epoch}
+  # Program install begins right after Task 0's cold bind acquire_edge (acq < install < ready < final)
+  first_task = min(tasks_spec, key=lambda t: int(t["enqueue_edge"]))
+  p0_base = int(first_task["commit_edge"]) + 6  # Task 0 bind_ack_e == commit_edge + 5 == acq_e
+  _push(p0_base, "PROGRAM_INSTALL", {**prog_id, "slot": 0})
+  _push(p0_base + 1, "PROGRAM_READ_REQ", dict(prog_id))
+  _push(
+    p0_base + 2,
+    "PROGRAM_READ_RESP",
+    {**prog_id, "hbm_chunk_len": len(pkg_bytes)},
+    body=[[p0_base + 3, pkg_bytes.hex()]],
+  )
+  _push(
+    p0_base + 4,
+    "PROGRAM_INSTALL_ACK",
+    {**prog_id, "installed_len": len(pkg_bytes), "measured_hash": pkg_hash},
+    install_handle=0,
+  )
+  _push(p0_base + 5, "PROGRAM_READY", {**prog_id, "local_handle": 0}, meta="prog_ready")
+
+  routes: list[dict[str, Any]] = []
+  tickets: list[dict[str, Any]] = []
+  mem_txn_id = 100
+
+  def _body_chunks(start_edge: int, length: int) -> list[list[Any]]:
+    padded = ((length + 7) // 8) * 8
+    chunks: list[list[Any]] = []
+    rem = padded
+    cur_e = start_edge
+    while rem > 0:
+      take = min(64, rem)
+      cur_e += 1
+      chunks.append([cur_e, ("00" * take)])
+      rem -= take
+    return chunks
+
+  # Sort routes by enqueue_edge so routes are strictly monotonic
+  indexed_tasks = sorted(enumerate(tasks_spec), key=lambda pair: (int(pair[1]["enqueue_edge"]), pair[0]))
+  for rseq, (orig_idx, ts) in enumerate(indexed_tasks):
+    adm = admissions[orig_idx]
+    ctx = int(ts["ctx_slot"])
+    gen = int(ts["ctx_generation"])
+    disp = int(ts["dispatch_ordinal"])
+    io_bytes = int(ts.get("io_bytes", 16))
+    tk_fields = dict(adm["owner"]["task_key"])
+    ctx_fields = {"ctx_slot": ctx, "ctx_generation": gen}
+    fgen = int(adm["frame_generation"])
+    txn_id = rseq + 1
+    enq_e = int(ts["enqueue_edge"])
+    commit_e = int(ts["commit_edge"])
+    final_e = int(ts["final_edge"])
+    wack_e = int(ts["write_ack_edge"])
+    oready_e = int(ts["output_ready_edge"])
+    ret_e = int(ts["retire_edge"])
+    done_e = int(ts["done_edge"])
+
+    routes.append(
+      {
+        "task_key": tk_fields,
+        "ctx_slot": ctx,
+        "route_seq": rseq,
+        "enqueue_edge": enq_e,
+        "group_cycle": enq_e + 10,
+      }
+    )
+
+    plan_enq = enq_e
+    plan_e = commit_e - 2
+    plan_ack_e = commit_e - 1
+    hold_e = commit_e + 1
+    desc0_e = commit_e + 2
+    desc1_e = commit_e + 3
+    bind_e = commit_e + 4
+    bind_ack_e = commit_e + 5
+    acq_e = bind_ack_e
+    acc_e = final_e + 1
+
+    _push(
+      plan_e,
+      "TASK_PLAN",
+      {**tk_fields, "pool_epoch": 0, "pool_version": 0, "txn_id": txn_id},
+      meta=("plan", rseq),
+    )
+    _push(
+      plan_ack_e,
+      "ACK",
+      {
+        "ack_for_message_type": "TASK_PLAN",
+        "op_seq": 0,
+        "outcome": "ACCEPTED",
+        "txn_id": txn_id,
+        "wait_reason": None,
+      },
+    )
+    _push(
+      commit_e,
+      "TASK_COMMIT",
+      {
+        **tk_fields,
+        **ctx_fields,
+        "l1_reserved_bytes": 3072,
+        "l1_stripe_bytes": 64,
+        "pool_version": 0,
+        "txn_id": txn_id,
+      },
+    )
+    _push(
+      hold_e,
+      "ACK",
+      {
+        "ack_for_message_type": "TASK_COMMIT",
+        "op_seq": 0,
+        "outcome": "HOLD_READY",
+        "txn_id": txn_id,
+        "wait_reason": None,
+      },
+    )
+    _push(hold_e, "RESOURCE_UPDATE", {"arena_alloc_gen": fgen, **ctx_fields, "tile_id": 0, "version": 1})
+    _push(desc0_e, "TASK_BIND_DESC", {**adm["bindings"][0], **ctx_fields, "txn_id": txn_id})
+    _push(desc1_e, "TASK_BIND_DESC", {**adm["bindings"][1], **ctx_fields, "txn_id": txn_id})
+    _push(bind_e, "TASK_BIND", {**prog_id, **ctx_fields, "desc_count": 2, "txn_id": txn_id})
+    _push(
+      bind_ack_e,
+      "ACK",
+      {
+        "ack_for_message_type": "TASK_BIND",
+        "op_seq": 0,
+        "outcome": "ACCEPTED",
+        "txn_id": txn_id,
+        "wait_reason": None,
+      },
+    )
+    _push(final_e, "TASK_COMMIT_FINAL", {**tk_fields, **ctx_fields, "txn_id": txn_id})
+    _push(
+      acc_e,
+      "ACK",
+      {
+        "ack_for_message_type": "TASK_COMMIT_FINAL",
+        "op_seq": 0,
+        "outcome": "ACCEPTED",
+        "txn_id": txn_id,
+        "wait_reason": None,
+      },
+    )
+
+    # Inbound L2 read (binding 1) + Outbound L2 write (binding 2, VIS_L2 ACK at wack_e!)
+    n_body = max(1, (io_bytes + 63) // 64)
+    rd_txn = mem_txn_id
+    mem_txn_id += 1
+    rd_req_e = acc_e + 1
+    rd_q_e = rd_req_e
+    rd_rsp_e = rd_req_e + 1
+    rd_body = _body_chunks(rd_rsp_e, io_bytes)
+    rd_term_e = rd_body[-1][0] + 1
+    _push(
+      rd_req_e,
+      "MEM_REQ",
+      {
+        "arena_alloc_gen": fgen,
+        "binding_generation": 1,
+        "binding_id": 1,
+        "binding_offset": 0,
+        **ctx_fields,
+        "length": io_bytes,
+        "mem_op": 0,
+        "scope_epoch": L2_SCOPE_EPOCH,
+        "slice_count": 1,
+        "slice_id": 0,
+        "tile_id": 0,
+        "txn_id": rd_txn,
+      },
+    )
+    _push(
+      rd_rsp_e,
+      "MEM_RSP",
+      {
+        "binding_generation": 1,
+        "slice_id": 0,
+        "status": STATUS_OK,
+        "txn_id": rd_txn,
+        "visibility": VIS_NONE,
+      },
+      body=rd_body,
+      meta=("mem_rsp", rd_q_e),
+    )
+    _push(
+      rd_term_e,
+      "TERMINAL_ACK",
+      {"final_state": "COMPLETED", "slice_count": 1, "slice_id": 0, "txn_id": rd_txn},
+    )
+
+    wr_txn = mem_txn_id
+    mem_txn_id += 1
+    wr_req_e = wack_e - n_body - 1
+    wr_body = _body_chunks(wr_req_e, io_bytes)
+    wr_q_e = wr_body[-1][0]
+    wr_term_e = wack_e + 1
+    _push(
+      wr_req_e,
+      "MEM_REQ",
+      {
+        "arena_alloc_gen": fgen,
+        "binding_generation": 1,
+        "binding_id": 2,
+        "binding_offset": 0,
+        **ctx_fields,
+        "length": io_bytes,
+        "mem_op": 1,
+        "scope_epoch": L2_SCOPE_EPOCH,
+        "slice_count": 1,
+        "slice_id": 0,
+        "tile_id": 0,
+        "txn_id": wr_txn,
+      },
+      body=wr_body,
+    )
+    _push(
+      wack_e,
+      "MEM_RSP",
+      {"binding_generation": 1, "slice_id": 0, "status": STATUS_OK, "txn_id": wr_txn, "visibility": VIS_L2},
+      meta=("mem_rsp", wr_q_e),
+    )
+    _push(
+      wr_term_e,
+      "TERMINAL_ACK",
+      {"final_state": "COMPLETED", "slice_count": 1, "slice_id": 0, "txn_id": wr_txn},
+    )
+
+    _push(oready_e, "PHASE_SIGNAL", {**tk_fields, "direction": "output_ready"})
+    _push(ret_e - 1, "RETIRE_READY", {**tk_fields, **ctx_fields, "drain_evidence_seq": rseq + 1})
+    _push(ret_e, "RETIRE", {**tk_fields, **ctx_fields, "arena_alloc_gen": fgen, "tile_id": 0})
+    _push(done_e, "TASK_COMPLETION", {**tk_fields, "first_fault_ref": 0, "status": "DONE"})
+
+    tickets.append(
+      {
+        "txn_id": txn_id,
+        "plan_seq": -1,  # filled after link sequencing
+        "plan_enqueue_edge": plan_enq,
+        "route_seq": rseq,
+        "task_key": tk_fields,
+        "acquire_edge": acq_e,
+        "pending": (rseq == 0),
+        "acquire_handle": None if (rseq == 0) else 0,
+        "completion_id": 1,
+        "accepted_edge": acc_e,
+        "program_id": 1,
+        "version": 1,
+        "package_hash": pkg_hash,
+        "slot": 0,
+        "epoch": program_epoch,
+        "local_handle": 0,
+        "ready_seq": -1,  # filled after link sequencing
+        "bindings": [
+          {
+            "binding_id": 1,
+            "generation": 1,
+            "allocation_id": f"l2:alloc:{rseq}:in",
+            "backing_id": f"l2:back:{rseq}:in",
+            "bytes": io_bytes,
+          },
+          {
+            "binding_id": 2,
+            "generation": 1,
+            "allocation_id": f"l2:alloc:{rseq}:out",
+            "backing_id": f"l2:back:{rseq}:out",
+            "bytes": io_bytes,
+          },
+        ],
+      }
+    )
+
+  for em in extra_messages:
+    _push(int(em["edge"]), str(em["type"]), dict(em["fields"]))
+
+  # Sort messages by (edge, tiebreak) and assign monotonic per-(channel, dir) sequence numbers
+  raw_events.sort(key=lambda x: (x[0], x[1]))
+  link_seq: dict[tuple[int, int], int] = defaultdict(int)
+  messages: list[dict[str, Any]] = []
+  reply_queue: list[dict[str, Any]] = []
+  prog_ready_seq = 0
+  beats = 0
+  for edge, _ord, mtype, fields, body, ih, meta in raw_events:
+    spec = wire.MESSAGES[wire.MSG_INDEX[mtype]]
+    link = (spec["channel"], spec["dir"])
+    seq = link_seq[link]
+    link_seq[link] += 1
+    row: dict[str, Any] = {"edge": edge, "type": mtype, "seq": seq, "fields": fields}
+    if body:
+      row["body"] = body
+    if ih is not None:
+      row["install_handle"] = ih
+    messages.append(row)
+    beats += 1 + len(body)
+    if meta == "prog_ready":
+      prog_ready_seq = seq
+    elif isinstance(meta, tuple) and meta[0] == "plan":
+      tickets[meta[1]]["plan_seq"] = seq
+    elif isinstance(meta, tuple) and meta[0] == "mem_rsp":
+      reply_queue.append({"edge": int(meta[1]), "header": wire.pack("MEM_RSP", fields, seq).hex()})
+
+  for tkt in tickets:
+    tkt["ready_seq"] = prog_ready_seq
+
+  bnd_doc: dict[str, Any] = {
+    "schema": BOUNDARY_SCHEMA,
+    "session": session,
+    "last_edge": last_edge,
+    "beat_count": beats,
+    "routes": routes,
+    "tickets": tickets,
+    "reply_queue": reply_queue,
+    "messages": messages,
+  }
+  (passive / "boundary.json").write_text(json.dumps(bnd_doc, sort_keys=True) + "\n", encoding="utf-8")
+  return session, bnd_doc
 
 
 def _build_synthetic_n4_archive(
@@ -171,50 +623,159 @@ def _build_synthetic_n4_archive(
       json.dumps({"binding_manifest": {"kernels": [{"setup_policy": pol}]}}), encoding="utf-8"
     )
 
-  # 2. Capture directory with FOUR_MAC at edge 10 and triple L/M/D across inst 0,1,2,3 at edge 12!
+  # 2. Capture directory with FOUR_MAC at edge 10 and triple L/M/D across inst 0,1,2,3 at edge 12,
+  #    backed by a genuine formal cn_cu_workload_boundary/v1 session (R30, zero fake boundary)!
   cap_rel = "v4_25/runs/synth/dual"
   cap_dir = arch_root / cap_rel
   passive = cap_dir / "passive"
   probe = passive / "probe"
   probe.mkdir(parents=True, exist_ok=True)
 
-  man_p = passive / "manifest.json"
-  man_p.write_text(
-    json.dumps(
+  run_id, _bnd = _write_formal_synthetic_boundary(
+    passive,
+    elf_shas=elf_shas,
+    last_edge=80,
+    tasks_spec=[
       {
-        "elf_sha256": elf_shas,
-        "admissions": [
-          {"owner": {"ctx_slot": 0, "ctx_generation": 0}},
-          {"owner": {"ctx_slot": 1, "ctx_generation": 0}},
-        ],
-      }
-    ),
-    encoding="utf-8",
-  )
-  run_id = sha256_file(man_p)
-  (passive / "window.json").write_text(
-    json.dumps(
+        "ctx_slot": 0,
+        "ctx_generation": 0,
+        "dispatch_ordinal": 0,
+        "enqueue_edge": 2,
+        "commit_edge": 5,
+        "final_edge": 18,
+        "write_ack_edge": 40,
+        "output_ready_edge": 42,
+        "retire_edge": 45,
+        "done_edge": 47,
+      },
       {
-        "status": {"0": {"posedge_count": 20}},
-        "admissions": [
-          {"owner": {"ctx_slot": 0, "ctx_generation": 0}},
-          {"owner": {"ctx_slot": 1, "ctx_generation": 0}},
-        ],
-      }
-    ),
-    encoding="utf-8",
+        "ctx_slot": 1,
+        "ctx_generation": 0,
+        "dispatch_ordinal": 1,
+        "enqueue_edge": 20,
+        "commit_edge": 23,
+        "final_edge": 30,
+        "write_ack_edge": 60,
+        "output_ready_edge": 62,
+        "retire_edge": 65,
+        "done_edge": 67,
+      },
+    ],
   )
   (passive / "services.json").write_text(json.dumps({"faults": [], "flags": []}), encoding="utf-8")
-  (passive / "boundary.json").write_text(json.dumps({"messages": []}), encoding="utf-8")
-  # Retirements matching Slot A (0x0) for ctx0 and Slot B (0x1000) for ctx1
+  # Retirements matching Slot A (0x0) for ctx0 and Slot B (0x1000) for ctx1, paired with uce_issue.jsonl!
   _write_jsonl(
     passive / "retirements.jsonl",
     [
-      {"edge_ordinal": 5, "lane": 0, "tile": 0, "words": [0, 0, 0, 0, 0x0, _NOP_WORD] + [0] * 10},
-      {"edge_ordinal": 6, "lane": 0, "tile": 0, "words": [1, 0, 0, 0, 0x1000, _NOP_WORD] + [0] * 10},
+      {"edge_ordinal": 15, "lane": 0, "tile": 0, "words": [0, 0, 0, 0, 0x0, _NOP_WORD] + [0] * 10},
+      {"edge_ordinal": 33, "lane": 0, "tile": 0, "words": [1, 0, 0, 0, 0x1000, _NOP_WORD] + [0] * 10},
     ],
   )
   ext = ".gz" if gz_streams else ""
+  _write_jsonl(
+    probe / f"uce_issue.jsonl{ext}",
+    [
+      {"schema": "cn_cu_v4_uce_issue/v1", "instances": 4},
+      {
+        "seq": 0,
+        "edge": 14,
+        "stage": "issue",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 1,
+        "edge": 15,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 2,
+        "edge": 32,
+        "stage": "issue",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 3,
+        "edge": 33,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {"complete": True, "records": 4},
+    ],
+    gz=gz_streams,
+  )
   # W1 budget: Group-cycle edge=None row (excluded from DUT timeline) + DUT opens/releases + counters
   _write_jsonl(
     probe / f"w1_budget.jsonl{ext}",
@@ -551,12 +1112,97 @@ def test_v4_25_cancel_unconditional_manifest_and_nonce(tmp_path: Path) -> None:
 
 
 def test_v4_25_last_use_unconditional_ex5_missing_raises_incomplete(tmp_path: Path) -> None:
-  # Verify _check_last_use_raw fails INCOMPLETE if Ex5 w1_budget.jsonl is missing
-  lu = tmp_path / "repair_p2_01"
-  lu.mkdir(parents=True)
-  with pytest.raises(VerifierError) as exc:
-    _check_last_use_raw(tmp_path, {"id": "p2", "raw_relpath": "repair_p2_01"}, {}, {}, {}, set())
-  assert exc.value.verdict == "INCOMPLETE"
+  """Verify strict empty arch_spec refusal, pin check, unconditional Ex5 INCOMPLETE/2, PASS & FAIL/1."""
+  from hardware.coral_nexus.verification.unit.cu.register_v4_25_witness import (
+    _pin_inputs_dir,
+    _pin_v4_dual_slot_program_unrestricted,
+  )
+  from pipeline_validator.tests.test_cu_v4_n4_examples_runner import _build_synthetic_strict_arch_scope
+
+  r3_root = REPO_ROOT / "out/coral_nexus/n4-examples/attempt-v4-25-r3"
+  r3_p2 = r3_root / "architecture/repair_p2_01_last_use_w1_reclaim"
+  assert r3_p2.is_dir(), f"missing read-only r3 P2-01 fixture: {r3_p2}"
+
+  # Stage an isolated regular-file copy of real P2-01 (n3_peer_wake + n3_whole_task) WITHOUT Ex5 dual.
+  root = tmp_path / "p201_staged"
+  (root / "configs").mkdir(parents=True)
+  shutil.copy2(REPO_ROOT / "hardware/coral_nexus/configs/cu_c2_n3.yaml", root / "configs/cu_c2_n3.yaml")
+  b3_src = r3_root / "builds_sync/v4_n3"
+  b3_dst = root / "builds_sync/v4_n3"
+  (b3_dst / "work").mkdir(parents=True)
+  for fn in ("libcn_cosim.so", "build_meta.json", "provider_readback.json", "cu_exec_v4_n3_readback.json"):
+    shutil.copy2(b3_src / fn, b3_dst / fn)
+  shutil.copy2(b3_src / "work/materialize_manifest.json", b3_dst / "work/materialize_manifest.json")
+  p2_dst = root / "architecture/repair_p2_01_last_use_w1_reclaim"
+  shutil.copytree(r3_p2, p2_dst)
+
+  # Build real compliant strict arch_spec pinning the staged dual-slot A/B programs & inputs.
+  arch_spec = _build_synthetic_strict_arch_scope()
+  p201_c = arch_spec["arch_row_contracts"]["repair_p2_01_last_use_w1_reclaim"]
+  p201_c["controls"]["n3_peer_wake"]["program"] = _pin_v4_dual_slot_program_unrestricted(
+    p2_dst / "pkg_n3_wake/rel_v4_25_n3_peer_wake_n3", label="p201.wake"
+  )
+  p201_c["controls"]["n3_whole_task"]["program"] = _pin_v4_dual_slot_program_unrestricted(
+    p2_dst / "pkg_n3_wt/rel_v4_25_n3_whole_task_n3", label="p201.wt"
+  )
+  in_pin = _pin_inputs_dir(p2_dst / "n3_peer_wake_inputs", ("A", "B", "ctx1_A", "ctx1_B"), label="p201.in")
+  p201_c["controls"]["n3_peer_wake"]["input_sha256"] = copy.deepcopy(in_pin)
+  p201_c["controls"]["n3_whole_task"]["input_sha256"] = copy.deepcopy(in_pin)
+  row_spec = {
+    "id": "repair_p2_01_last_use_w1_reclaim",
+    "raw_relpath": "architecture/repair_p2_01_last_use_w1_reclaim",
+  }
+
+  # 1. Strict gate: empty arch_spec MUST be rejected up front with input_error (exit 3).
+  with pytest.raises(VerifierError, match="strict registration required") as exc_empty:
+    _check_last_use_raw(root, row_spec, {}, {}, {}, set())
+  assert exc_empty.value.verdict == "input_error" and exc_empty.value.exit_code == 3
+
+  # 2. Tampered dual-slot program pin MUST be rejected with input_error (exit 3).
+  arch_bad_pin = copy.deepcopy(arch_spec)
+  arch_bad_pin["arch_row_contracts"]["repair_p2_01_last_use_w1_reclaim"]["controls"]["n3_peer_wake"][
+    "program"
+  ]["slots"]["B"]["elf_sha256"] = "0" * 64
+  with pytest.raises(VerifierError, match="witness pin") as exc_pin:
+    _check_last_use_raw(root, row_spec, arch_bad_pin, {}, {}, set())
+  assert exc_pin.value.verdict == "input_error" and exc_pin.value.exit_code == 3
+
+  # 3. Complete pinned P2-01 scenario missing Ex5 dual w1_budget.jsonl -> INCOMPLETE (exit 2)!
+  with pytest.raises(VerifierError, match=r"Ex5 dual missing required w1_budget\.jsonl") as exc_miss:
+    _check_last_use_raw(root, row_spec, arch_spec, {}, {}, set())
+  assert exc_miss.value.verdict == "INCOMPLETE" and exc_miss.value.exit_code == 2
+
+  # 4. Restore real Ex5 dual w1_budget.jsonl -> PASS; stripping lu_commits -> FAIL (exit 1)!
+  ex5_src = r3_root / "runs/cu_n4_matmul_add_matmul/dual/passive"
+  ex5_dst = root / "runs/cu_n4_matmul_add_matmul/dual/passive"
+  (ex5_dst / "probe").mkdir(parents=True)
+  for rel in ("manifest.json", "window.json", "probe/request.json", "probe/w1_budget.jsonl"):
+    shutil.copy2(ex5_src / rel, ex5_dst / rel)
+  res_ok = _check_last_use_raw(root, row_spec, arch_spec, {}, {}, set())
+  assert res_ok["verdict"] == "PASS" and res_ok["ex5_mid_phase_no_release"]["verdict"] == "PASS"
+
+  w1_p = ex5_dst / "probe/w1_budget.jsonl"
+  w1_lines = w1_p.read_text(encoding="utf-8").splitlines()
+  kept_lines = [w1_lines[0]]
+  seq_i = 0
+  for ln in w1_lines[1:-1]:
+    obj = json.loads(ln)
+    if obj.get("event_kind") in (
+      "tile_matrix_last_use_commit",
+      "group_last_use_receipt",
+      "group_last_use_ack",
+    ):
+      continue
+    obj["seq"] = seq_i
+    seq_i += 1
+    kept_lines.append(json.dumps(obj, separators=(",", ":")))
+  trailer = json.loads(w1_lines[-1])
+  trailer["records"] = seq_i
+  kept_lines.append(json.dumps(trailer, separators=(",", ":")))
+  w1_p.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+  with pytest.raises(VerifierError, match="expected >=1 post-Stage-2 LAST_USE commit, got 0") as exc_lu:
+    _check_last_use_raw(root, row_spec, arch_spec, {}, {}, set())
+  assert exc_lu.value.verdict == "FAIL" and exc_lu.value.exit_code == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1068,7 +1714,7 @@ def test_bookmark_header_line_tamper_and_full_roster_contract_enforcement(tmp_pa
   assert rc == 1 and rec["verdict"] == "FAIL"
   assert any("raw_line 1 edge None" in e["message"] for e in rec["errors"])
 
-  # Full-archive roster enforcement rejects missing core runs / weakened require_four_mac
+  # Full-archive 108-roster enforcement rejects missing runs & unexpected extra runs
   rec_full, rc_full = verify_derived_and_archive(
     arch_root,
     external_witness_path=wit_p,
@@ -1079,7 +1725,8 @@ def test_bookmark_header_line_tamper_and_full_roster_contract_enforcement(tmp_pa
     require_full_archive_sections=True,
   )
   assert rc_full == 1 and rec_full["verdict"] == "FAIL"
-  assert any("missing mandatory core run" in e["message"] for e in rec_full["errors"])
+  assert any("mandatory 108-roster run" in e["message"] for e in rec_full["errors"])
+  assert any("unexpected extra run IDs" in e["message"] for e in rec_full["errors"])
 
 
 def test_wave1_r28_missing_with_compare_receipt_preserves_incomplete_and_not_ready(tmp_path: Path) -> None:
@@ -1116,6 +1763,206 @@ def test_wave1_r28_missing_with_compare_receipt_preserves_incomplete_and_not_rea
   assert rc_miss == 2 and rec_miss["verdict"] == "INCOMPLETE"
   assert rec_miss["review_state"] == "NOT_READY_INCOMPLETE"
   tr_p.write_bytes(backup)
+
+
+def test_v4_27_sub_verifier_verdict_propagation_and_missing_receipt_handling(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Sub-verifier rc propagation (0/1/2/3), missing v4_25/v4_26 receipts, and compound precedence."""
+  import hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier as v25_mod
+  import hardware.coral_nexus.verification.checkers.cu_v4_profile_verifier as v26_mod
+
+  arch_root, wit_p, _wit_sha, objdump = _build_synthetic_n4_archive(tmp_path)
+
+  # Populate minimal v4_25/v4_26 witness + receipt files inside archive & bind into external witness
+  (arch_root / "witnesses").mkdir(parents=True, exist_ok=True)
+  v25_wit = arch_root / "witnesses/witness-v4-25-r3-external.yaml"
+  v26_enr = arch_root / "witnesses/enrollment-v4-26-r3-external.json"
+  v26_wit = arch_root / "witnesses/witness-v4-26-r3-external.json"
+  v25_wit.write_text("schema: cn_cu_v4_run_witness/v1\n", encoding="utf-8")
+  v26_enr.write_text('{"schema":"cn_cu_v4_profile_enrollment/v1"}\n', encoding="utf-8")
+  v26_wit.write_text('{"schema":"cn_cu_v4_profile_witness/v1"}\n', encoding="utf-8")
+
+  pass_r25 = {"verdict": "PASS", "exit_code": 0, "counts": {"errors": 0}, "errors": []}
+  pass_r26 = {
+    "verdict": "PASS",
+    "r2_gates": {"v6_extends_v5_parity": True},
+    "authority": {"perf_verdict": "facts_only", "e3": "NOT_EVALUATED"},
+    "counts": {"measurement_pairs_pass": 330, "peak_pairs_pass": 60},
+    "errors": [],
+  }
+  v25_rec_p = arch_root / "v4_25/receipt.json"
+  v26_rec_p = arch_root / "v4_26/profile/receipt.json"
+  v26_rec_p.parent.mkdir(parents=True, exist_ok=True)
+  v25_rec_bytes = (json.dumps(pass_r25, indent=2, sort_keys=True) + "\n").encode("utf-8")
+  v26_rec_bytes = (json.dumps(pass_r26, indent=2, sort_keys=True) + "\n").encode("utf-8")
+  v25_rec_p.write_bytes(v25_rec_bytes)
+  v26_rec_p.write_bytes(v26_rec_bytes)
+
+  wit_p, _ = _resign_synthetic_archive(arch_root, wit_p)
+  os.chmod(wit_p, 0o644)
+  wdoc = json.loads(wit_p.read_text(encoding="utf-8"))
+  wdoc.update(
+    {
+      "v4_25_witness_relpath": "witnesses/witness-v4-25-r3-external.yaml",
+      "v4_25_witness_sha256": sha256_file(v25_wit),
+      "v4_25_receipt_sha256": sha256_file(v25_rec_p),
+      "v4_26_enrollment_relpath": "witnesses/enrollment-v4-26-r3-external.json",
+      "v4_26_enrollment_sha256": sha256_file(v26_enr),
+      "v4_26_witness_relpath": "witnesses/witness-v4-26-r3-external.json",
+      "v4_26_witness_sha256": sha256_file(v26_wit),
+      "v4_26_receipt_sha256": sha256_file(v26_rec_p),
+    }
+  )
+  wit_p.write_text(json.dumps(wdoc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  os.chmod(wit_p, 0o444)
+  wit_sha = sha256_file(wit_p)
+
+  state: dict[str, Any] = {
+    "v25_fn": lambda *_a, **_kw: (pass_r25, 0),
+    "v26_fn": lambda **_kw: (pass_r26, 0),
+  }
+  monkeypatch.setattr(v25_mod, "verify_v4_examples_and_matrix", lambda *a, **kw: state["v25_fn"](*a, **kw))
+  monkeypatch.setattr(v26_mod, "verify_profile_bundle", lambda **kw: state["v26_fn"](**kw))
+
+  def _run() -> tuple[dict[str, Any], int]:
+    return verify_derived_and_archive(
+      arch_root,
+      external_witness_path=wit_p,
+      external_witness_sha256=wit_sha,
+      trace_processor_bin=_TP_BIN,
+      objdump_bin=objdump,
+      run_sub_verifiers=True,
+      require_full_archive_sections=False,
+      compare_receipt_path=arch_root / "receipt.json",
+    )
+
+  # Seed stored archive receipt for compare_receipt_path checks
+  rec_init, rc_init = verify_derived_and_archive(
+    arch_root,
+    external_witness_path=wit_p,
+    external_witness_sha256=wit_sha,
+    trace_processor_bin=_TP_BIN,
+    objdump_bin=objdump,
+    run_sub_verifiers=True,
+    require_full_archive_sections=False,
+  )
+  assert rc_init == 0 and rec_init["verdict"] == "PASS", rec_init["errors"]
+  (arch_root / "receipt.json").write_text(
+    json.dumps(rec_init, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+  )
+
+  # 1. Clean replay -> rc=0 (PASS)
+  rec0, rc0 = _run()
+  assert rc0 == 0 and rec0["verdict"] == "PASS"
+
+  # 2. Missing v4_25/receipt.json -> BOTH V4-25 & V4-26 return INCOMPLETE (2), archive MUST stay rc=2!
+  v25_rec_p.unlink()
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "INCOMPLETE", "exit_code": 2, "counts": {"errors": 1}, "errors": [{"detail": "missing"}]},
+    2,
+  )
+  state["v26_fn"] = lambda **_kw: (
+    {"verdict": "INCOMPLETE", "errors": [{"code": "INCOMPLETE", "detail": "missing v4_25 receipt"}]},
+    2,
+  )
+  rec_m25, rc_m25 = _run()
+  assert rc_m25 == 2 and rec_m25["verdict"] == "INCOMPLETE", rec_m25["errors"]
+  assert rec_m25["review_state"] == "NOT_READY_INCOMPLETE"
+  assert rec_m25["sub_receipts"]["v4_25"]["receipt_sha256"] is None
+  v25_rec_p.write_bytes(v25_rec_bytes)
+
+  # 3. Missing v4_26/profile/receipt.json -> stays rc=2 (INCOMPLETE), NOT FileNotFoundError->FAIL!
+  v26_rec_p.unlink()
+  state["v25_fn"] = lambda *_a, **_kw: (pass_r25, 0)
+  state["v26_fn"] = lambda **_kw: (pass_r26, 0)
+  rec_m26, rc_m26 = _run()
+  assert rc_m26 == 2 and rec_m26["verdict"] == "INCOMPLETE", rec_m26["errors"]
+  assert rec_m26["sub_receipts"]["v4_26"]["receipt_sha256"] is None
+  v26_rec_p.write_bytes(v26_rec_bytes)
+
+  # 4. V4-25 returns INCOMPLETE (2) (e.g. missing run file, receipt intact) -> stays rc=2!
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "INCOMPLETE", "exit_code": 2, "counts": {"errors": 1}, "errors": [{"detail": "missing Y"}]},
+    2,
+  )
+  rec_i25, rc_i25 = _run()
+  assert rc_i25 == 2 and rec_i25["verdict"] == "INCOMPLETE", rec_i25["errors"]
+
+  # 5. V4-25 raises VerifierError("INCOMPLETE") -> stays rc=2 (NOT upgraded to 1)!
+  def _raise_inc(*_a: Any, **_kw: Any) -> Any:
+    raise VerifierError("INCOMPLETE", "missing sources_report.json")
+
+  state["v25_fn"] = _raise_inc
+  rec_ri25, rc_ri25 = _run()
+  assert rc_ri25 == 2 and rec_ri25["verdict"] == "INCOMPLETE", rec_ri25["errors"]
+
+  # 6. V4-25 returns input_error (3) (e.g. R01 Y.bin alias) -> stays rc=3 (NOT downgraded to 1)!
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "input_error", "exit_code": 3, "counts": {"errors": 1}, "errors": [{"detail": "Y.bin"}]},
+    3,
+  )
+  rec_e3, rc_e3 = _run()
+  assert rc_e3 == 3 and rec_e3["verdict"] == "input_error", rec_e3["errors"]
+
+  # 7. V4-25 raises VerifierError("input_error") -> stays rc=3 (NOT downgraded to 1)!
+  def _raise_ie(*_a: Any, **_kw: Any) -> Any:
+    raise VerifierError("input_error", "bad witness")
+
+  state["v25_fn"] = _raise_ie
+  rec_rie, rc_rie = _run()
+  assert rc_rie == 3 and rec_rie["verdict"] == "input_error", rec_rie["errors"]
+
+  # 8. V4-26 returns INCOMPLETE (2) (missing run, receipt intact) -> stays rc=2 (no derived FAIL)!
+  state["v25_fn"] = lambda *_a, **_kw: (pass_r25, 0)
+  state["v26_fn"] = lambda **_kw: (
+    {
+      "verdict": "INCOMPLETE",
+      "r2_gates": {"v6_extends_v5_parity": True},
+      "errors": [{"code": "INCOMPLETE", "detail": "missing pair"}],
+    },
+    2,
+  )
+  rec_i26, rc_i26 = _run()
+  assert rc_i26 == 2 and rec_i26["verdict"] == "INCOMPLETE", rec_i26["errors"]
+
+  # 9. Compound precedence: V4-25 INCOMPLETE (2) + independent V4-26 v6_parity=False (FAIL, 1) -> rc=1!
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "INCOMPLETE", "exit_code": 2, "counts": {"errors": 1}, "errors": []},
+    2,
+  )
+  state["v26_fn"] = lambda **_kw: (
+    {"verdict": "INCOMPLETE", "r2_gates": {"v6_extends_v5_parity": False}, "errors": []},
+    2,
+  )
+  rec_c1, rc_c1 = _run()
+  assert rc_c1 == 1 and rec_c1["verdict"] == "FAIL", rec_c1["errors"]
+
+  # 10. Compound precedence: V4-25 FAIL (1) + V4-26 input_error (3) -> rc=3!
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "FAIL", "exit_code": 1, "counts": {"errors": 1}, "errors": []},
+    1,
+  )
+  state["v26_fn"] = lambda **_kw: ({"verdict": "input_error", "errors": []}, 3)
+  rec_c3, rc_c3 = _run()
+  assert rc_c3 == 3 and rec_c3["verdict"] == "input_error", rec_c3["errors"]
+
+  # 11. Compound precedence: V4-25 INCOMPLETE (2) + tampered v4_25/receipt.json (FAIL, 1) -> rc=1!
+  v25_rec_p.write_bytes(v25_rec_bytes + b" ")
+  state["v25_fn"] = lambda *_a, **_kw: (
+    {"verdict": "INCOMPLETE", "exit_code": 2, "counts": {"errors": 1}, "errors": []},
+    2,
+  )
+  state["v26_fn"] = lambda **_kw: (pass_r26, 0)
+  rec_ct, rc_ct = _run()
+  assert rc_ct == 1 and rec_ct["verdict"] == "FAIL", rec_ct["errors"]
+  v25_rec_p.write_bytes(v25_rec_bytes)
+
+  # 12. Restored clean -> rc=0 (PASS) byte-identical!
+  state["v25_fn"] = lambda *_a, **_kw: (pass_r25, 0)
+  state["v26_fn"] = lambda **_kw: (pass_r26, 0)
+  rec_rest, rc_rest = _run()
+  assert rc_rest == 0 and rec_rest["verdict"] == "PASS" and not rec_rest["errors"]
 
 
 def test_wave1_r19_r22_r29_r30_trace_txt_tamper_and_owner_attribution(tmp_path: Path) -> None:
@@ -1167,261 +2014,472 @@ def test_wave1_r19_r22_r29_r30_trace_txt_tamper_and_owner_attribution(tmp_path: 
   assert rc_ow == 1 and rec_ow["verdict"] == "FAIL"
   assert any("owner ctx1_gen0 != raw_line 2 owner ctx0_gen0" in e["message"] for e in rec_ow["errors"])
 
-  # R19: Reverse-submit boundary.json maps dispatch_ordinal 0 -> ctx1_gen0, 1 -> ctx0_gen0; duplicate fails!
+  # R19: Reverse-submit formal boundary maps dispatch_ordinal 0 -> ctx1, 1 -> ctx0; duplicate fails!
   cap_dir = arch_root / "v4_25/runs/synth/dual"
-  (cap_dir / "passive/boundary.json").write_text(
-    json.dumps(
+  passive_rev = cap_dir / "passive"
+  elf_shas_rev = json.loads((passive_rev / "manifest.json").read_text(encoding="utf-8"))["elf_sha256"]
+  rev_tasks = [
+    {
+      "ctx_slot": 1,
+      "ctx_generation": 0,
+      "dispatch_ordinal": 0,
+      "enqueue_edge": 2,
+      "commit_edge": 5,
+      "final_edge": 18,
+      "write_ack_edge": 40,
+      "output_ready_edge": 42,
+      "retire_edge": 45,
+      "done_edge": 47,
+    },
+    {
+      "ctx_slot": 0,
+      "ctx_generation": 0,
+      "dispatch_ordinal": 1,
+      "enqueue_edge": 20,
+      "commit_edge": 23,
+      "final_edge": 30,
+      "write_ack_edge": 60,
+      "output_ready_edge": 62,
+      "retire_edge": 65,
+      "done_edge": 67,
+    },
+  ]
+  _write_formal_synthetic_boundary(passive_rev, elf_shas=elf_shas_rev, last_edge=80, tasks_spec=rev_tasks)
+  # Match uce_issue.jsonl task_keys to reverse-submit dispatch_ordinals (ctx1->0, ctx0->1)
+  _write_jsonl(
+    passive_rev / "probe/uce_issue.jsonl.gz",
+    [
+      {"schema": "cn_cu_v4_uce_issue/v1", "instances": 4},
       {
-        "messages": [
-          {
-            "edge": 2,
-            "type": "TASK_COMMIT_FINAL",
-            "fields": {
-              "ctx_slot": 1,
-              "ctx_generation": 0,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 0,
-              "task_id": 0,
-              "context_handle": 0,
-            },
+        "seq": 0,
+        "edge": 14,
+        "stage": "issue",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-          {
-            "edge": 3,
-            "type": "TASK_COMMIT_FINAL",
-            "fields": {
-              "ctx_slot": 0,
-              "ctx_generation": 0,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 1,
-              "task_id": 0,
-              "context_handle": 0,
-            },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 1,
+        "edge": 15,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-          {
-            "edge": 15,
-            "type": "PHASE_SIGNAL",
-            "fields": {
-              "direction": "output_ready",
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 0,
-              "task_id": 0,
-              "context_handle": 0,
-            },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 2,
+        "edge": 32,
+        "stage": "issue",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-          {
-            "edge": 16,
-            "type": "PHASE_SIGNAL",
-            "fields": {
-              "direction": "output_ready",
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 1,
-              "task_id": 0,
-              "context_handle": 0,
-            },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 3,
+        "edge": 33,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-        ]
-      }
-    ),
-    encoding="utf-8",
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {"complete": True, "records": 4},
+    ],
+    gz=False,
   )
+  # Ensure plain uce_issue.jsonl (not .gz) matches _build_synthetic_n4_archive(gz_streams=False)
+  (passive_rev / "probe/uce_issue.jsonl.gz").rename(passive_rev / "probe/uce_issue.jsonl")
   elf_idx = build_elf_index([arch_root / "packages"])
   prof = detect_capture_profile(cap_dir, elf_idx)
   dinfo = generate_and_verify_disasm(cap_dir, prof, tmp_path / "r19.disasm.txt", objdump_bin=objdump)
   facts_rev = extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
-  assert facts_rev["output_ready_by_owner"] == {"ctx0_gen0": 16, "ctx1_gen0": 15}
+  assert facts_rev["output_ready_by_owner"] == {"ctx0_gen0": 62, "ctx1_gen0": 42}
 
   # Duplicate output_ready publish for ctx1_gen0 MUST FAIL!
-  bnd_dup = json.loads((cap_dir / "passive/boundary.json").read_text(encoding="utf-8"))
-  bnd_dup["messages"].append(
-    {
-      "edge": 17,
-      "type": "PHASE_SIGNAL",
-      "fields": {
-        "direction": "output_ready",
-        "launch_generation": 0,
-        "root_launch_generation": 0,
-        "dispatch_ordinal": 0,
-        "task_id": 0,
-        "context_handle": 0,
-      },
-    }
+  _write_formal_synthetic_boundary(
+    passive_rev,
+    elf_shas=elf_shas_rev,
+    last_edge=80,
+    tasks_spec=rev_tasks,
+    extra_messages=[
+      {
+        "edge": 43,
+        "type": "PHASE_SIGNAL",
+        "fields": {
+          "direction": "output_ready",
+          "launch_generation": 0,
+          "root_launch_generation": 0,
+          "dispatch_ordinal": 0,
+          "task_id": 0,
+          "context_handle": 0,
+        },
+      }
+    ],
   )
-  (cap_dir / "passive/boundary.json").write_text(json.dumps(bnd_dup), encoding="utf-8")
-  from hardware.coral_nexus.verification.checkers.cu_v4_derived_trace import DerivedTraceError
-
   with pytest.raises(DerivedTraceError, match="duplicate output_ready"):
     extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
 
 
 def test_cp5_blocker2_multigen_uce_e2_owner_and_r30_warm_window_summary(tmp_path: Path) -> None:
-  """BLOCKER-2 + CONCERN-1: multi-gen UCE.E2 attributes live ctx_generation (>0) & warm window_summary != null."""
+  """BLOCKER-2 + R30: multi-gen UCE.E2 attributes ctx_generation (>0) & formal warm window."""
   arch_root, _wit_p, _wit_sha, objdump = _build_synthetic_n4_archive(tmp_path)
   cap_dir = arch_root / "v4_25/runs/synth/dual"
   passive = cap_dir / "passive"
-  # Mark as warm prime capture (prime_p0.bin + ctx0_gen0 prime + ctx0_gen3 & ctx1_gen2 measured)
-  (passive / "prime_p0.bin").write_bytes(b"\x00" * 16)
-  (passive / "boundary.json").write_text(
-    json.dumps(
+  elf_shas = json.loads((passive / "manifest.json").read_text(encoding="utf-8"))["elf_sha256"]
+  # Equip Slot A ELF with a genuine ZVT/VME MAC instruction at PC=0x4 so ctx0_gen3 E2+vme_rt is legal.
+  slot_a_elf = arch_root / "packages/synth_n4/A/image.elf"
+  slot_a_elf.write_bytes(_make_minimal_elf32(0x0, [_NOP_WORD, _VTFMM_WORD, _RET_WORD]))
+  elf_shas["A"] = sha256_file(slot_a_elf)
+  gen3_tag = expected_parent_tag(0, 3, 0)
+
+  # Formal preregistered warm profile (`dual_contention/N4_dual`, warm, steady_exclusions=None):
+  #   wave 0: prime_ctx0 (ctx0_gen0) enqueue=2, commit=5, vis_l2_ack=34, retire=37, done=38
+  #   wave 1: ctx0       (ctx0_gen3) enqueue=40, commit=43, vis_l2_ack=82, retire=87, done=88
+  #   wave 2: ctx1       (ctx1_gen2) enqueue=42, commit=52, vis_l2_ack=102, retire=107, done=108
+  warm_scenario = {
+    "schema": "cn_cu_v4_profile_run/v1",
+    "workload": "dual_contention",
+    "row_key": "dual_contention/N4_dual",
+    "row": "N4_dual",
+    "variant": "N4",
+    "target": "cu_c2_n4",
+    "temperature": "warm",
+    "provider_kind": "cu_v4_n4",
+    "expected_program_epoch": 0,
+  }
+  _write_formal_synthetic_boundary(
+    passive,
+    elf_shas=elf_shas,
+    last_edge=130,
+    scenario=warm_scenario,
+    program_epoch=0,
+    tasks_spec=[
       {
-        "messages": [
-          {
-            "edge": 2,
-            "type": "TASK_COMMIT",
-            "fields": {
-              "ctx_slot": 0,
-              "ctx_generation": 0,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 0,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-          {
-            "edge": 4,
-            "type": "RETIRE",
-            "fields": {
-              "ctx_slot": 0,
-              "ctx_generation": 0,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 0,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-          {
-            "edge": 5,
-            "type": "TASK_COMMIT",
-            "fields": {
-              "ctx_slot": 0,
-              "ctx_generation": 3,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 1,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-          {
-            "edge": 6,
-            "type": "TASK_COMMIT",
-            "fields": {
-              "ctx_slot": 1,
-              "ctx_generation": 2,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 2,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-          {
-            "edge": 14,
-            "type": "RETIRE",
-            "fields": {
-              "ctx_slot": 0,
-              "ctx_generation": 3,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 1,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-          {
-            "edge": 15,
-            "type": "RETIRE",
-            "fields": {
-              "ctx_slot": 1,
-              "ctx_generation": 2,
-              "launch_generation": 0,
-              "root_launch_generation": 0,
-              "dispatch_ordinal": 2,
-              "task_id": 0,
-              "context_handle": 0,
-            },
-          },
-        ]
-      }
-    ),
-    encoding="utf-8",
+        "ctx_slot": 0,
+        "ctx_generation": 0,
+        "dispatch_ordinal": 0,
+        "enqueue_edge": 2,
+        "commit_edge": 5,
+        "final_edge": 18,
+        "write_ack_edge": 42,
+        "output_ready_edge": 44,
+        "retire_edge": 46,
+        "done_edge": 47,
+        "io_bytes": 16,
+      },
+      {
+        "ctx_slot": 0,
+        "ctx_generation": 3,
+        "dispatch_ordinal": 1,
+        "enqueue_edge": 48,
+        "commit_edge": 51,
+        "final_edge": 58,
+        "write_ack_edge": 90,
+        "output_ready_edge": 93,
+        "retire_edge": 95,
+        "done_edge": 96,
+        "io_bytes": 16,
+      },
+      {
+        "ctx_slot": 1,
+        "ctx_generation": 2,
+        "dispatch_ordinal": 2,
+        "enqueue_edge": 50,
+        "commit_edge": 66,
+        "final_edge": 73,
+        "write_ack_edge": 110,
+        "output_ready_edge": 113,
+        "retire_edge": 115,
+        "done_edge": 116,
+        "io_bytes": 16,
+      },
+    ],
   )
-  # Add ctx0_gen3 & ctx1_gen2 to window admissions + uce_issue e2_accept + edges frontend e2!
-  win_p = passive / "window.json"
-  wdoc = json.loads(win_p.read_text(encoding="utf-8"))
-  wdoc["admissions"].extend(
+  # Decoy filename must NOT affect formal R30 warm-prime detection
+  (cap_dir / "prime_p0.bin").write_bytes(b"decoy")
+  # Pair retirements.jsonl & uce_issue.jsonl (including ctx0_gen3 issue -> e2_accept -> vme_rt -> retire!)
+  _write_jsonl(
+    passive / "retirements.jsonl",
     [
+      {"edge_ordinal": 15, "lane": 0, "tile": 0, "words": [0, 0, 0, 0, 0x0, _NOP_WORD] + [0] * 10},
+      {"edge_ordinal": 56, "lane": 0, "tile": 0, "words": [0, 3, 0, 0, 0x4, _VTFMM_WORD] + [0] * 10},
+      {"edge_ordinal": 80, "lane": 0, "tile": 0, "words": [1, 2, 0, 0, 0x1000, _NOP_WORD] + [0] * 10},
+    ],
+  )
+  _write_jsonl(
+    passive / "probe/uce_issue.jsonl",
+    [
+      {"schema": "cn_cu_v4_uce_issue/v1", "instances": 4},
       {
+        "seq": 0,
+        "edge": 14,
+        "stage": "issue",
+        "lane": 0,
         "owner": {
           "tile_id": 0,
           "ctx_slot": 0,
-          "ctx_generation": 3,
+          "ctx_generation": "0x0",
           "task_key": {
-            "launch_generation": 0,
-            "root_launch_generation": 0,
-            "dispatch_ordinal": 1,
-            "task_id": 0,
-            "context_handle": 0,
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-        }
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
       },
       {
+        "seq": 1,
+        "edge": 15,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x0",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x0",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x0",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 2,
+        "edge": 54,
+        "stage": "issue",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x3",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x4",
+        "insn_word": hex(_VTFMM_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 3,
+        "edge": 55,
+        "stage": "e2_accept",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x3",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x4",
+        "insn_word": None,
+        "parent_tag": hex(gen3_tag),
+        "return_source": None,
+      },
+      {
+        "seq": 4,
+        "edge": 55,
+        "stage": "return",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x3",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": None,
+        "insn_word": None,
+        "parent_tag": hex(gen3_tag),
+        "return_source": "vme_rt",
+      },
+      {
+        "seq": 5,
+        "edge": 56,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 0,
+          "ctx_generation": "0x3",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x1",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x4",
+        "insn_word": hex(_VTFMM_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {
+        "seq": 6,
+        "edge": 79,
+        "stage": "issue",
+        "lane": 0,
         "owner": {
           "tile_id": 0,
           "ctx_slot": 1,
-          "ctx_generation": 2,
+          "ctx_generation": "0x2",
           "task_key": {
-            "launch_generation": 0,
-            "root_launch_generation": 0,
-            "dispatch_ordinal": 2,
-            "task_id": 0,
-            "context_handle": 0,
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x2",
+            "task_id": "0x0",
+            "context_handle": "0x0",
           },
-        }
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
       },
-    ]
+      {
+        "seq": 7,
+        "edge": 80,
+        "stage": "retire",
+        "lane": 0,
+        "owner": {
+          "tile_id": 0,
+          "ctx_slot": 1,
+          "ctx_generation": "0x2",
+          "task_key": {
+            "launch_generation": "0x0",
+            "root_launch_generation": "0x0",
+            "dispatch_ordinal": "0x2",
+            "task_id": "0x0",
+            "context_handle": "0x0",
+          },
+        },
+        "op_seq": 0,
+        "valid_ready": "11",
+        "pc": "0x1000",
+        "insn_word": hex(_NOP_WORD),
+        "parent_tag": None,
+        "return_source": None,
+      },
+      {"complete": True, "records": 8},
+    ],
   )
-  win_p.write_text(json.dumps(wdoc), encoding="utf-8")
-
-  uce_p = passive / "probe/uce_issue.jsonl"
-  e2_u_rec = json.dumps(
-    {
-      "seq": 900,
-      "edge": 10,
-      "stage": "e2_accept",
-      "lane": 0,
-      "owner": {"tile_id": 0, "ctx_slot": 0, "ctx_generation": "0x3"},
-      "parent_tag": "0x777",
-      "pc": "0x0",
-    },
-    separators=(",", ":"),
-  )
-  if uce_p.is_file():
-    u_lines = uce_p.read_text(encoding="utf-8").splitlines()
-    uce_p.write_text("\n".join([*u_lines[:-1], e2_u_rec, u_lines[-1]]) + "\n", encoding="utf-8")
-  else:
-    uce_p.write_text(
-      "\n".join(['{"schema":"cn_cu_v4_uce_issue/v1"}', e2_u_rec, '{"event":"end","records":1}']) + "\n",
-      encoding="utf-8",
-    )
-
   ed_p = passive / "edges.jsonl"
   ed_lines = ed_p.read_text(encoding="utf-8").splitlines()
   ed_row = json.dumps(
     {
-      "edge": 10,
+      "edge": 55,
       "instance": 0,
       "frontend": [
         {
           "stage": "e2",
-          "tag": 0x777,
+          "tag": gen3_tag,
           "ctx_slot": 0,
-          "pc": 0,
+          "pc": 4,
           "operation": 0,
           "instance_mask": 1,
           "am_bank": 0,
@@ -1436,9 +2494,49 @@ def test_cp5_blocker2_multigen_uce_e2_owner_and_r30_warm_window_summary(tmp_path
   prof = detect_capture_profile(cap_dir, elf_idx)
   dinfo = generate_and_verify_disasm(cap_dir, prof, tmp_path / "mgen.disasm.txt", objdump_bin=objdump)
   facts = extract_raw_capture_facts(cap_dir, prof, dinfo, rel_prefix="v4_25/runs/synth/dual")
-  e2_hits = [ev for ev in facts["e2_events"] if ev["tag"] == 0x777]
+  e2_hits = [ev for ev in facts["e2_events"] if ev["tag"] == gen3_tag]
   assert len(e2_hits) == 1 and e2_hits[0]["owner"] == (0, 3), e2_hits
+  assert e2_hits[0]["source"] == "edges.frontend.e2+uce_issue.e2_accept"
   ws = facts["window_summary"]
-  assert ws["warm_prime_excluded_range"] == [2, 4], ws
-  assert ws["measured_main_window"] == [5, 15], ws
-  assert ws["steady_interval"] == [6, 14], ws
+  # R30 assertions: formal priming [enqueue..done], measured [COMMIT..VIS_L2 MEM_RSP ACK] (< RETIRE!),
+  # steady_interval=None (NOT context lifecycle overlap), and context_overlap_span separated!
+  assert ws["warm_prime_excluded_range"] == [2, 47], ws
+  assert ws["measured_main_window"] == [51, 110], ws
+  assert ws["measured_main_window_edges"] == 60, ws
+  assert ws["steady_interval"] is None, ws
+  assert ws["context_overlap_span"] == [66, 90], ws
+  lc_by_ow = {lc["owner"]: lc for lc in facts["task_lifecycle"]}
+  assert lc_by_ow["ctx1_gen2"]["boundary_remote_ack_edge"] == 110
+  assert lc_by_ow["ctx1_gen2"]["retire_edge"] == 115
+  assert lc_by_ow["ctx1_gen2"]["boundary_remote_ack_edge"] < lc_by_ow["ctx1_gen2"]["retire_edge"]
+
+
+def test_bookmark_verifier_rejects_lowbit_gen_spoof_and_instance_mismatch(tmp_path: Path) -> None:
+  """D3 regression: _verify_bookmarks rejects 16-bit ctx_generation spoof & wrong instance/track."""
+  from hardware.coral_nexus.verification.checkers.cu_v4_archive_verifier import _verify_bookmarks
+
+  arch_root, _wit_p, _wit_sha, _objdump = _build_synthetic_n4_archive(tmp_path)
+  bm_p = arch_root / "derived/bookmarks.json"
+  bdoc = json.loads(bm_p.read_text(encoding="utf-8"))
+  orig_bm = copy.deepcopy(bdoc["bookmarks"][0])
+
+  # 1. 16-bit low-bit generation spoof: raw_line 2 has ctx0_gen0; ctx0_gen65536 MUST FAIL!
+  bm_spoof = {**orig_bm, "owner": "ctx0_gen65536"}
+  bm_p.write_text(json.dumps({"bookmarks": [bm_spoof]}, indent=2) + "\n", encoding="utf-8")
+  _, errs_gen = _verify_bookmarks(arch_root, bm_p, require_all_families=False, trace_processor_bin=_TP_BIN)
+  assert any(
+    v == "FAIL" and "owner ctx0_gen65536 != raw_line 2 owner ctx0_gen0" in m for v, m in errs_gen
+  ), errs_gen
+
+  # 2. Wrong instance/track on per-instance stream row (raw_line 2 is instance=0) -> FAIL!
+  bm_inst = {
+    **orig_bm,
+    "bookmark": "LMD/1",
+    "family": "LMD/1",
+    "owner": "ctx0_gen0",
+    "instance": 1,
+    "track": "VME 1 / L,M,D",
+  }
+  bm_p.write_text(json.dumps({"bookmarks": [bm_inst]}, indent=2) + "\n", encoding="utf-8")
+  _, errs_inst = _verify_bookmarks(arch_root, bm_p, require_all_families=False, trace_processor_bin=_TP_BIN)
+  assert any(v == "FAIL" and "instance 1 != raw_line 2 instance 0" in m for v, m in errs_inst), errs_inst

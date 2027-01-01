@@ -1,0 +1,4490 @@
+"""Shared R07 subcase/triple-LMD contract verifier & R08 physical tail/sNaN verifier.
+
+Enforces two P1 review gates without trusting `case_index.json`, totals, names, or cycle numbers:
+
+1. **R07 (General subcases, 6-cell `{left,right,dual} x {vrf,preload}`, triple-LMD roster & external
+   registration)**:
+   - Merges optional external witness `architecture_scope.{subcase_contracts,triple_lmd_contracts}`
+     with authoritative semantic baselines while strictly rejecting empty, unknown, missing, extra,
+     or weakened rows/subcases (including emptied `triple_lmd` `subcases: {}`).
+   - Independently authenticates every subcase from real compiled v4 programs, slot ELFs, writable
+     and readable bindings, `normal/passive` manifests, build libraries, and real consumption streams
+     (`w4_payload.jsonl`, `stall_and_am.jsonl`, `edges.jsonl`, `uce_issue.jsonl`, `mfe_w6.jsonl`).
+   - Enforces all 6 `{left,right,dual} x {vrf,preload}` cells: `vrf` vs `preload` policy/ELF/stream
+     source mode, left/right/dual input roles in `chain_inputs` and `values` DAG, PRELOAD
+     `local_frame`/`external_move` source locks + `last_reader_closes` + bypass + `l_beats`, and
+     VRF zero-preload + real local Frame scratch `vse16 -> bypass vle16` consumption.
+   - Enforces cross-subcase invariants: `repair_p1_01` `order_pq`/`order_qp` same ELF + same `P/Q` +
+     distinct `S` (`0` vs `1`), `gen_matmul_rvv_left_and_right_vrf_preload` 6 distinct ELFs/sessions,
+     and `gen_non_square_two_axis_and_tail_12x11x5` paired active-sNaN contrast + geometry split.
+
+2. **R08 (A1 split tail witnesses: `12x11x5` `5xTK1` sNaN isolation + active NV + `16x16x5` `2+2+1`)**:
+   - Reuses R03 `V4PhysicalJoinVerifier` (`cu_v4_physical_join.py`) in a single lockstep streaming
+     pass to prove per-parent count, strict `op_seq` order, Zvt `mtype` width (`tm/tk/mtwiden`),
+     exact per-parent `(pe_block, strip)` active mask & MAC counts (`5 x 132` vs `512/512/256`),
+     exact PE `pe_a`/`pe_b` input words (including inactive-lane `0x7f81` sNaN arrival on `pe_b` in
+     `12x11x5` and active `0x7f81` arrival in `tail_12x11x5_active_snan`), and 1:1 per-parent
+     `pipeline.retire` + `uce_issue.return(vme_rt)` closure.
+   - Reuses R04/R24 `verify_w4_physical_stream` (`cu_v4_w4_evidence.py`) to prove real `0x7f81` sNaN
+     prefill (`sh -> bank_write -> store_visible`), zero subsequent overwrite of the 32 B scratch
+     buffer, per-K-step full-32 B `0x7f81` readback into the exact `VTFMM_ALT` source vector
+     registers (`vs2`/`vs1`), and exact 24 B (`vl=12`) / 22 B (`vl=11`) tail-masked A/B loads.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import struct
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from hardware.coral_nexus.verification.checkers.cu_edges_check import (
+  CaptureError,
+  iter_pair_rows,
+  read_pair_window,
+  uint,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_physical_join import (
+  V4PhysicalJoinVerifier,
+  extract_task_key,
+  iter_lockstep_edge_batches,
+  parse_uint_or_hex,
+  parse_w1_phase_grants,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
+from hardware.coral_nexus.verification.checkers.cu_v4_row_contracts import (
+  REQUIRED_ARCH_ROW_CONTRACTS,
+  REQUIRED_COMPOSITE_ROW_REFS,
+  REQUIRED_LEGACY_CONTRACTS,
+  RowContractError,
+  is_nonzero_hex64,
+  validate_external_arch_row_contracts,
+  validate_external_cancel_contracts,
+  validate_external_legacy_contracts,
+  validate_full_38_row_coverage,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_w4_evidence import (
+  FRAME_CPU_BASE,
+  W4CompletedTxn,
+  derive_owner_frames_and_mfe,
+  verify_w4_physical_stream,
+)
+from hardware.coral_nexus.verification.oracle.cu_v4_arch_oracle import build_authoritative_arch_flat_inputs
+from pipeline_validator.cosim.cu_abi import canonical_bytes, sha256_hex
+from pipeline_validator.cosim.cu_capture import file_sha256
+from pipeline_validator.cosim.cu_launch import V4Launch
+from pipeline_validator.cosim.cu_tasks import output_bindings
+from pipeline_validator.package import (
+  PackageError,
+  package_hash as compute_package_hash,
+  verify as verify_package_seal,
+  verify_image,
+)
+
+BF16_SNAN_U16 = 0x7F81
+BF16_SNAN_LINE = b"\x81\x7f" * 16
+VME_NV_FLAG_BIT = 0x10
+
+_SELECTOR_CSR_ADDR = 0x7DA
+_SELECTOR_CSR_PATTERN = (_SELECTOR_CSR_ADDR << 20) | (5 << 12) | 0x73
+_VTFMM_ALT_OPCODE = 0x77
+_VSETIVLI_OPCODE = 0x57
+_VSETIVLI_FUNCT3 = 0x7
+_VLE16_OPCODE = 0x07
+_VLE16_FUNCT3 = 0x5
+
+_FORBIDDEN_APPROVAL_PREFIXES: tuple[str, ...] = (
+  "PENDING_",
+  "DRAFT",
+  "UNAPPROVED",
+  "SELF_",
+  "AUTO_",
+  "TODO",
+)
+_FORBIDDEN_APPROVAL_TOKENS: frozenset[str] = frozenset(
+  {
+    "PENDING",
+    "DRAFT",
+    "UNAPPROVED",
+    "SELF",
+    "SELFSIGNED",
+    "AUTO",
+    "AUTOGEN",
+    "AUTOGENERATED",
+    "TODO",
+    "TBD",
+    "FIXME",
+    "PLACEHOLDER",
+    "UNSIGNED",
+    "NONE",
+    "NULL",
+    "UNKNOWN",
+    "DUMMY",
+    "FAKE",
+    "STUB",
+    "WIP",
+  }
+)
+_FORBIDDEN_APPROVAL_SUBSTRINGS: tuple[str, ...] = (
+  "PENDING",
+  "DRAFT",
+  "UNAPPROVED",
+  "SELF_SIGN",
+  "SELFSIGN",
+  "AUTO_APPROV",
+  "AUTOAPPROV",
+  "TODO",
+  "PLACEHOLDER",
+  "UNSIGNED",
+)
+
+AMENDMENTS_RELPATH = "hardware/coral_nexus/verification/matrix/cu_v4_review_amendments.yaml"
+AUTHORITATIVE_AMENDMENTS_SHA256 = "50aca1a5605fb194db5674641336028b07247722c69219eb896aca40b484407e"
+EXPECTED_PROVENANCE_GENERATOR = "hardware/coral_nexus/verification/unit/cu/register_v4_25_witness.py"
+REQUIRED_BUILD_KEYS: frozenset[str] = frozenset(
+  {"v4_n4", "v4_n3", "v4_n2", "v4_n1", "r5_n2", "r5_n1", "cs1_c2", "cs1_c2_vme"}
+)
+REQUIRED_FORMAL_EXAMPLES: tuple[str, ...] = (
+  "cu_n4_pow",
+  "cu_n4_matmul",
+  "cu_n4_matmul_kloop",
+  "cu_n4_matmul_relu",
+  "cu_n4_matmul_add_matmul",
+)
+REQUIRED_EXAMPLE_MODES: frozenset[str] = frozenset({"ctx0", "ctx1", "dual", "slot_swap"})
+FULL_SCOPE = "v4_25_examples_and_at_functional"
+STRICT_REGISTRATION_MODE = "strict_v4_25_r07_r08"
+HISTORICAL_PUBLISHED_R3_WITNESS_SHA256 = "15869389c6d0582c3dfaf5fe7272384d8c9c624ab2aa1e638de232949d174657"
+
+# Unforgeable in-process runtime marker attached ONLY by `load_and_verify_witness` /
+# `verify_v4_examples_and_matrix` when authenticating the single published historical r3 witness
+# digest in readonly historical re-evaluation mode. YAML/JSON can never construct this token.
+_HISTORICAL_REGRADE_MARKER_KEY = "__r07_historical_regrade_marker__"
+_HISTORICAL_REGRADE_TOKEN = object()
+
+REQUIRED_AT04_POLICY_ARTIFACTS: tuple[str, ...] = (
+  "bad_move_direction_zero_transfer_policy.json",
+  "bad_move_carrier_zero_transfer_policy.json",
+)
+REQUIRED_AT04_LIVE_RTL_INPUTS: dict[str, tuple[str, ...]] = {
+  "binding_select_ctrl_sel0": ("S", "X"),
+  "binding_select_ctrl_sel1": ("S", "X"),
+  "binding_select_oob": ("S", "X"),
+  "bad_token": ("S", "X"),
+  "write_readonly": ("X",),
+  "stale_generation": ("X",),
+  "hold_write_baseline": ("X",),
+  "hold_write_stall_release": ("X",),
+}
+
+
+class R07R08CheckError(RuntimeError):
+  """Structured R07/R08 verification error carrying an exact Plan §9.3 verdict."""
+
+  def __init__(self, verdict: str, message: str) -> None:
+    if verdict not in ("FAIL", "INCOMPLETE", "input_error"):
+      raise ValueError(f"unsupported verdict {verdict!r}")
+    super().__init__(message)
+    self.verdict = verdict
+
+
+def _is_hex64(val: Any) -> bool:
+  return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+
+def _sha256_bytes(data: bytes) -> str:
+  return hashlib.sha256(data).hexdigest()
+
+
+def _to_plain_json(obj: Any) -> Any:
+  if isinstance(obj, Mapping):
+    return {str(k): _to_plain_json(v) for k, v in obj.items()}
+  if isinstance(obj, (list, tuple)):
+    return [_to_plain_json(v) for v in obj]
+  return obj
+
+
+# ---------------------------------------------------------------------------
+# Authoritative R07 Subcase & Triple-LMD Semantic Contracts
+# (Single source of truth shared by verifier AND controlled witness generator)
+# ---------------------------------------------------------------------------
+
+REQUIRED_GENERAL_SUBCASE_CONTRACTS: dict[str, dict[str, dict[str, Any]]] = {
+  "gen_ex5_stage2_local_preload_control": {
+    "dual": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "dual",
+      "pins": [0, 1],
+      "slots_by_context": {"0": "A", "1": "B"},
+      "input_names": ["A", "B", "D", "W", "ctx1_A", "ctx1_B", "ctx1_D", "ctx1_W"],
+      "input_byte_lengths": {"A": 1024, "B": 2048, "D": 1024, "W": 2048},
+      "output_names": ["ctx0_Y", "ctx1_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "formal_example",
+      "oracle_example": "cu_n4_matmul_add_matmul",
+      "extra_checker": "ex5_stage2_preload",
+      "require_dual_overlap": True,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf", "preload", "preload"],
+      "chain_input_roles": [
+        ["external", "external"],
+        ["external", "external"],
+        ["local", "external"],
+        ["local", "external"],
+      ],
+      "chain_first_groups": [None, None, 0, 1],
+      "chain_families": ["reference", "reference", "reference", "reference"],
+      "seed_count": 4,
+      "am_banks": [0],
+      "chain_macs": {"0": 8192, "1": 8192, "2": 8192, "3": 8192},
+      "preload_locks": {
+        "sides": {"A": "local_frame", "B": "external_move"},
+        "lock_count": 3,
+        "require_ordinary_vle_bypass": True,
+      },
+    }
+  },
+  "gen_matmul_rvv_matmul_alt_layout": {
+    "ctx0": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B", "D", "W"],
+      "input_byte_lengths": {"A": 1024, "B": 2048, "D": 1024, "W": 2048},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "formal_example",
+      "oracle_example": "cu_n4_matmul_add_matmul",
+      "extra_checker": "ex5_alt_layout",
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf", "vrf", "vrf"],
+      "chain_input_roles": [
+        ["external", "external"],
+        ["external", "external"],
+        ["local", "external"],
+        ["local", "external"],
+      ],
+      "chain_first_groups": [None, None, None, None],
+      "chain_families": ["reference", "reference", "reference", "reference"],
+      "seed_count": 4,
+      "am_banks": [0],
+      "chain_macs": {"0": 8192, "1": 8192, "2": 8192, "3": 8192},
+    }
+  },
+  "gen_non_builtin_affine_and_ex3_ex4_controls": {
+    "non_builtin_affine_oop": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+    },
+    "ex3_serial_vrf_ctrl": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 8192, "B": 16384},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "formal_example",
+      "oracle_example": "cu_n4_matmul_kloop",
+      "extra_checker": "ex3_serial_control",
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf"],
+      "chain_input_roles": [["external", "external"], ["external", "external"]],
+      "chain_first_groups": [None, None],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 65536, "1": 65536},
+    },
+    "ex4_inplace_dual": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "dual",
+      "pins": [0, 1],
+      "slots_by_context": {"0": "A", "1": "B"},
+      "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+      "input_byte_lengths": {"A": 1024, "B": 2048},
+      "output_names": ["ctx0_Y", "ctx1_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "formal_example",
+      "oracle_example": "cu_n4_matmul_relu",
+      "extra_checker": "ex4_inplace",
+      "require_dual_overlap": True,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf"],
+      "chain_input_roles": [["external", "external"], ["external", "external"]],
+      "chain_first_groups": [None, None],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 8192, "1": 8192},
+    },
+    "ex4_pure_matmul_ctrl": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "dual",
+      "pins": [0, 1],
+      "slots_by_context": {"0": "A", "1": "B"},
+      "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+      "input_byte_lengths": {"A": 1024, "B": 2048},
+      "output_names": ["ctx0_Y", "ctx1_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "ex4_pure_matmul",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf"],
+      "chain_input_roles": [["external", "external"], ["external", "external"]],
+      "chain_first_groups": [None, None],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 8192, "1": 8192},
+    },
+  },
+  "gen_matmul_rvv_left_and_right_vrf_preload": {
+    "left_local_vrf": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_left",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["local", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "vrf_local_sides": ["A"],
+    },
+    "left_local_preload": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_left",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["preload"],
+      "chain_input_roles": [["local", "external"]],
+      "chain_first_groups": [0],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "preload_locks": {
+        "sides": {"A": "local_frame", "B": "external_move"},
+        "lock_count": 2,
+        "require_ordinary_vle_bypass": True,
+        "l_beats": 64,
+      },
+    },
+    "right_local_vrf": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_right",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "local"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "vrf_local_sides": ["B"],
+    },
+    "right_local_preload": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_right",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["preload"],
+      "chain_input_roles": [["external", "local"]],
+      "chain_first_groups": [0],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "preload_locks": {
+        "sides": {"A": "external_move", "B": "local_frame"},
+        "lock_count": 2,
+        "require_ordinary_vle_bypass": True,
+        "l_beats": 64,
+      },
+    },
+    "dual_local_vrf": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_dual",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["local", "local"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "vrf_local_sides": ["A", "B"],
+    },
+    "dual_local_preload": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "matmul_rvv_dual",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["preload"],
+      "chain_input_roles": [["local", "local"]],
+      "chain_first_groups": [0],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+      "preload_locks": {
+        "sides": {"A": "local_frame", "B": "local_frame"},
+        "lock_count": 2,
+        "require_ordinary_vle_bypass": True,
+        "l_beats": 64,
+      },
+    },
+  },
+  "gen_chained_matmul_ab_c": {
+    "vrf_chain": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B", "C"],
+      "input_byte_lengths": {"A": 128, "B": 128, "C": 512},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "chained_matmul_ab_c",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf"],
+      "chain_input_roles": [["external", "external"], ["local", "external"]],
+      "chain_first_groups": [None, None],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024, "1": 4096},
+    }
+  },
+  "gen_confluence_ab_plus_cd": {
+    "confluence": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B", "C", "D", "E"],
+      "input_byte_lengths": {"A": 128, "B": 128, "C": 192, "D": 192, "E": 512},
+      "output_names": ["ctx0_Y0", "ctx0_Y1"],
+      "output_byte_lengths": {"Y0": 512, "Y1": 512},
+      "oracle_kind": "confluence_ab_plus_cd",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf", "vrf"],
+      "chain_input_roles": [["external", "external"], ["external", "external"]],
+      "chain_first_groups": [None, None],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024, "1": 1536},
+    }
+  },
+  "at03_v4_custom_fusion_and_general_programs": {
+    "non_builtin_affine_inplace": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+    },
+    "non_builtin_affine_inplace_n1": {
+      "instances": 1,
+      "target": "cu_c2_n1",
+      "build_key": "v4_n1",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 128, "B": 128},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "custom_affine_3x_m1p5",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1024},
+    },
+  },
+  "repair_p1_01_dynamic_order_and_select": {
+    "order_pq": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["P", "Q", "S"],
+      "input_byte_lengths": {"P": 256, "Q": 256, "S": 2},
+      "output_names": ["ctx0_YP", "ctx0_YQ"],
+      "output_byte_lengths": {"YP": 256, "YQ": 256},
+      "oracle_kind": "dyn2order_select",
+      "extra_checker": "dyn2order",
+      "order_direction": "P_before_Q",
+      "selector_u16": 0,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": [],
+      "chain_input_roles": [],
+      "chain_first_groups": [],
+      "chain_families": [],
+      "seed_count": 0,
+      "am_banks": [],
+      "chain_macs": {},
+    },
+    "order_qp": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["P", "Q", "S"],
+      "input_byte_lengths": {"P": 256, "Q": 256, "S": 2},
+      "output_names": ["ctx0_YP", "ctx0_YQ"],
+      "output_byte_lengths": {"YP": 256, "YQ": 256},
+      "oracle_kind": "dyn2order_select",
+      "extra_checker": "dyn2order",
+      "order_direction": "Q_before_P",
+      "selector_u16": 1,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": [],
+      "chain_input_roles": [],
+      "chain_first_groups": [],
+      "chain_families": [],
+      "seed_count": 0,
+      "am_banks": [],
+      "chain_macs": {},
+    },
+  },
+  "repair_p1_03_independent_first_group": {
+    "kloop_fg1": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 8192, "B": 16384},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 1024},
+      "oracle_kind": "formal_example",
+      "oracle_example": "cu_n4_matmul_kloop",
+      "extra_checker": "ex3_first_group_1",
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["preload", "preload"],
+      "chain_input_roles": [["external", "external"], ["external", "external"]],
+      "chain_first_groups": [1, 1],
+      "chain_families": ["reference", "reference"],
+      "seed_count": 2,
+      "am_banks": [0],
+      "chain_macs": {"0": 65536, "1": 65536},
+      "preload_locks": {
+        "sides": {"A": "external_move", "B": "external_move"},
+        "lock_count": 3,
+        "require_ordinary_vle_bypass": False,
+      },
+    }
+  },
+  "repair_w4_cross_path_ordering": {
+    "ex5_raw_triad": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["X"],
+      "input_byte_lengths": {"X": 32},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 32},
+      "oracle_kind": "w4_ex5_raw_triad",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": [],
+      "chain_input_roles": [],
+      "chain_first_groups": [],
+      "chain_families": [],
+      "seed_count": 0,
+      "am_banks": [],
+      "chain_macs": {},
+    }
+  },
+  "gen_non_square_two_axis_and_tail_12x11x5": {
+    "non_square_8x16_concat": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["U0", "U1"],
+      "input_byte_lengths": {"U0": 256, "U1": 256},
+      "output_names": ["ctx0_Y_AX0", "ctx0_Y_AX1"],
+      "output_byte_lengths": {"Y_AX0": 512, "Y_AX1": 512},
+      "oracle_kind": "non_square_8x16_concat",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": [],
+      "chain_input_roles": [],
+      "chain_first_groups": [],
+      "chain_families": [],
+      "seed_count": 0,
+      "am_banks": [],
+      "chain_macs": {},
+    },
+    "tail_12x11x5": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 120, "B": 110},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 264},
+      "oracle_kind": "tail_12x11x5",
+      "extra_checker": "tail_12x11x5_masks",
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["c048_tm12"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 660},
+      "tail_contract": {
+        "m": 12,
+        "n": 11,
+        "k": 5,
+        "family": "c048_tm12",
+        "tk_schedule": [1, 1, 1, 1, 1],
+        "per_parent_macs": [132, 132, 132, 132, 132],
+        "snan_prefill": True,
+        "require_nv": False,
+        "contrast_peer": "tail_12x11x5_active_snan",
+      },
+    },
+    "tail_12x11x5_active_snan": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 120, "B": 110},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 264},
+      "oracle_kind": "tail_12x11x5_active_snan",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["c048_tm12"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 660},
+      "tail_contract": {
+        "m": 12,
+        "n": 11,
+        "k": 5,
+        "family": "c048_tm12",
+        "tk_schedule": [1, 1, 1, 1, 1],
+        "per_parent_macs": [132, 132, 132, 132, 132],
+        "snan_prefill": True,
+        "require_nv": True,
+        "contrast_peer": "tail_12x11x5",
+      },
+    },
+    "tail_16x16x5_221": {
+      "instances": 4,
+      "target": "cu_c2_n4",
+      "build_key": "v4_n4",
+      "mode": "ctx0",
+      "pins": [0],
+      "slots_by_context": {"0": "A"},
+      "input_names": ["A", "B"],
+      "input_byte_lengths": {"A": 160, "B": 160},
+      "output_names": ["ctx0_Y"],
+      "output_byte_lengths": {"Y": 512},
+      "oracle_kind": "tail_16x16x5_221",
+      "extra_checker": None,
+      "require_dual_overlap": False,
+      "forbid_intermediate_l2_writes": True,
+      "chain_sources": ["vrf"],
+      "chain_input_roles": [["external", "external"]],
+      "chain_first_groups": [None],
+      "chain_families": ["reference"],
+      "seed_count": 1,
+      "am_banks": [0],
+      "chain_macs": {"0": 1280},
+      "tail_contract": {
+        "m": 16,
+        "n": 16,
+        "k": 5,
+        "family": "reference",
+        "tk_schedule": [2, 2, 1],
+        "per_parent_macs": [512, 512, 256],
+        "snan_prefill": False,
+        "require_nv": False,
+      },
+    },
+  },
+}
+
+
+def _pipe3_slot_spec(
+  chains: int,
+) -> tuple[list[str], list[list[str]], list[int], dict[str, dict[str, int]]]:
+  if chains == 3:
+    return (
+      ["preload", "preload", "preload"],
+      [["external", "external"], ["external", "external"], ["external", "external"]],
+      [0, 1, 0],
+      {"inputs": {"A": 3072, "B": 3072}, "outputs": {"Y": 1536}},
+    )
+  if chains == 6:
+    return (
+      ["preload"] * 6,
+      [["external", "external"]] * 6,
+      [0, 1, 0, 0, 1, 0],
+      {"inputs": {"A": 6144, "B": 6144}, "outputs": {"Y": 3072}},
+    )
+  raise ValueError(f"unsupported pipe3 chain count {chains}")
+
+
+def _mac_slot_spec(chains: int) -> tuple[list[str], list[list[str]], list[int], dict[str, dict[str, int]]]:
+  if chains == 1:
+    return (
+      ["preload"],
+      [["external", "external"]],
+      [0],
+      {"inputs": {"A": 4096, "B": 4096}, "outputs": {"Y": 512}},
+    )
+  if chains == 2:
+    return (
+      ["preload", "preload"],
+      [["external", "external"], ["external", "external"]],
+      [0, 0],
+      {"inputs": {"A": 4096, "B": 8192}, "outputs": {"Y": 1024}},
+    )
+  raise ValueError(f"unsupported mac chain count {chains}")
+
+
+def _make_slot_policy_fields(
+  slot_a: tuple[list[str], list[list[str]], list[int], dict[str, dict[str, int]]],
+  slot_b: tuple[list[str], list[list[str]], list[int], dict[str, dict[str, int]]],
+) -> dict[str, Any]:
+  return {
+    "chain_sources_by_slot": {"A": slot_a[0], "B": slot_b[0]},
+    "chain_input_roles_by_slot": {"A": slot_a[1], "B": slot_b[1]},
+    "am_banks_by_slot": {"A": slot_a[2], "B": slot_b[2]},
+    "binding_byte_lengths_by_slot": {"A": slot_a[3], "B": slot_b[3]},
+  }
+
+
+REQUIRED_TRIPLE_LMD_CONTRACTS: dict[str, dict[str, Any]] = {
+  "triple_lmd_n1": {
+    "instances": 1,
+    "target": "cu_c2_n1",
+    "build_key": "v4_n1",
+    "required_instances": [0],
+    "subcases": {
+      "full_pool": {
+        "pool_layout": "1",
+        "pins": [0],
+        "slots_by_context": {"0": "A"},
+        "input_names": ["A", "B"],
+        "output_names": ["ctx0_Y"],
+        "blocks": 3,
+        "rotation": [0, 1, 0],
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 3},
+        "authoritative_source": "cu_v4_arch_oracle.build_triple_lmd_flat_inputs('triple_lmd_n1')",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+        },
+        **_make_slot_policy_fields(_pipe3_slot_spec(3), _pipe3_slot_spec(3)),
+      }
+    },
+  },
+  "triple_lmd_n2_1plus1": {
+    "instances": 2,
+    "target": "cu_c2_n2",
+    "build_key": "v4_n2",
+    "required_instances": [0, 1],
+    "subcases": {
+      "full_pool": {
+        "pool_layout": "1+1",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+        "output_names": ["ctx0_Y", "ctx1_Y"],
+        "blocks": 3,
+        "rotation": [0, 1, 0],
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 3, "1": 3},
+        "authoritative_source": "cu_v4_arch_oracle.build_triple_lmd_flat_inputs('triple_lmd_n2_1plus1')",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n2.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n2.yaml",
+        },
+        **_make_slot_policy_fields(_pipe3_slot_spec(3), _pipe3_slot_spec(3)),
+      }
+    },
+  },
+  "triple_lmd_n3_2plus1": {
+    "instances": 3,
+    "target": "cu_c2_n3",
+    "build_key": "v4_n3",
+    "required_instances": [0, 1, 2],
+    "subcases": {
+      "full_pool": {
+        "pool_layout": "2+1",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+        "output_names": ["ctx0_Y", "ctx1_Y"],
+        "blocks": 3,
+        "rotation": [0, 1, 0],
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 6, "1": 3},
+        "authoritative_source": "cu_v4_arch_oracle.build_triple_lmd_flat_inputs('triple_lmd_n3_2plus1')",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n3.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n3.yaml",
+        },
+        **_make_slot_policy_fields(_pipe3_slot_spec(6), _pipe3_slot_spec(3)),
+      }
+    },
+  },
+  "triple_lmd_n4_2plus2": {
+    "instances": 4,
+    "target": "cu_c2_n4",
+    "build_key": "v4_n4",
+    "required_instances": [0, 1, 2, 3],
+    "subcases": {
+      "full_pool": {
+        "pool_layout": "2+2",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+        "output_names": ["ctx0_Y", "ctx1_Y"],
+        "blocks": 3,
+        "rotation": [0, 1, 0],
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 6, "1": 6},
+        "authoritative_source": "cu_v4_arch_oracle.build_triple_lmd_flat_inputs('triple_lmd_n4_2plus2')",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n4.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n4.yaml",
+        },
+        **_make_slot_policy_fields(_pipe3_slot_spec(6), _pipe3_slot_spec(6)),
+      }
+    },
+  },
+}
+
+REQUIRED_ARCH_ORACLE_CONTRACTS: dict[str, dict[str, Any]] = {
+  "four_mac_n4_2plus2": {
+    "instances": 4,
+    "target": "cu_c2_n4",
+    "build_key": "v4_n4",
+    "oracle_kind": "shared_a_multi_chain",
+    "m": 16,
+    "n": 16,
+    "tk_step": 2,
+    "k_chains_by_context": {"0": [128, 128], "1": [128, 128]},
+    "authoritative_source": "cu_v4_arch_oracle.build_four_mac_flat_inputs()",
+    "binding_yaml_by_slot": {
+      "A": "hardware/coral_nexus/kernels/bindings/cu_v4_mac_s2_n4.yaml",
+      "B": "hardware/coral_nexus/kernels/bindings/cu_v4_mac_s2_n4.yaml",
+    },
+    "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+    "output_names": ["ctx0_Y", "ctx1_Y"],
+    **_make_slot_policy_fields(_mac_slot_spec(2), _mac_slot_spec(2)),
+    "subcases": {
+      "default_2plus2": {
+        "topology": "2+2",
+        "mode": "dual",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "injected": False,
+        "task_limit": 2,
+      },
+      "slot_swap_2plus2": {
+        "topology": "2+2",
+        "mode": "dual",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "B", "1": "A"},
+        "injected": False,
+        "task_limit": 2,
+      },
+      "reverse_submit_2plus2": {
+        "topology": "2+2",
+        "mode": "dual",
+        "pins": [1, 0],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "injected": False,
+        "task_limit": 2,
+      },
+      "single_side_backpressure_2plus2": {
+        "topology": "2+2",
+        "mode": "dual",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "injected": True,
+        "task_limit": 2,
+      },
+    },
+  },
+  "repair_p1_04_n1_dual_am_no_selector": {
+    "instances": 1,
+    "target": "cu_c2_n1",
+    "build_key": "v4_n1",
+    "pool_layout": "1",
+    "mode": "ctx0",
+    "pins": [0],
+    "slots_by_context": {"0": "A"},
+    "oracle_kind": "pipe3_independent_blocks",
+    "m": 16,
+    "n": 16,
+    "k": 32,
+    "tk_step": 2,
+    "blocks_by_context": {"0": 3},
+    "authoritative_source": "cu_v4_arch_oracle.build_repair_p1_04_flat_inputs()",
+    "binding_yaml_by_slot": {
+      "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+      "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+    },
+    "input_names": ["A", "B"],
+    "output_names": ["ctx0_Y"],
+    **_make_slot_policy_fields(_pipe3_slot_spec(3), _pipe3_slot_spec(3)),
+  },
+  "at01_v4_single_ctx_multi_vme": {
+    "targets": {
+      f"n{n}": {
+        "instances": n,
+        "target": f"cu_c2_n{n}",
+        "build_key": f"v4_n{n}",
+        "topology": "single_1" if n <= 2 else "single_2",
+        "task_limit": 1 if n <= 2 else 2,
+        "expected_max_sim": 1 if n <= 2 else 2,
+        "mode": "ctx0",
+        "pins": [0],
+        "slots_by_context": {"0": "A"},
+        "oracle_kind": "shared_a_multi_chain",
+        "m": 16,
+        "n": 16,
+        "tk_step": 2,
+        "k_chains_by_context": {"0": [128] if n <= 2 else [128, 128]},
+        "authoritative_source": f"cu_v4_arch_oracle.build_at01_flat_inputs(n={n})",
+        "binding_yaml_by_slot": {
+          "A": f"hardware/coral_nexus/kernels/bindings/cu_v4_mac_s{1 if n <= 2 else 2}_n{n}.yaml",
+          "B": f"hardware/coral_nexus/kernels/bindings/cu_v4_mac_s{1 if n <= 2 else 2}_n{n}.yaml",
+        },
+        "input_names": ["A", "B"],
+        "output_names": ["ctx0_Y"],
+        **_make_slot_policy_fields(_mac_slot_spec(1 if n <= 2 else 2), _mac_slot_spec(1 if n <= 2 else 2)),
+      }
+      for n in (1, 2, 3, 4)
+    }
+  },
+  "pipe_controls": {
+    "groups": {
+      "n1": {
+        "instances": 1,
+        "target": "cu_c2_n1",
+        "build_key": "v4_n1",
+        "baseline_row": "triple_lmd_n1",
+        "pool_layout": "1",
+        "mode": "ctx0",
+        "pins": [0],
+        "slots_by_context": {"0": "A"},
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 3},
+        "authoritative_source": "cu_v4_arch_oracle.build_pipe_control_flat_inputs(n=1)",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s1_n1.yaml",
+        },
+        "input_names": ["A", "B"],
+        "output_names": ["ctx0_Y"],
+        "controls": [
+          "ctrl_b_hold_c0_mac_n1",
+          "ctrl_c_hold_c0_drain_n1",
+          "ctrl_e_delay_write_y0_n1",
+          "ctrl_f_delay_write_final_y_n1",
+        ],
+        **_make_slot_policy_fields(_pipe3_slot_spec(3), _pipe3_slot_spec(3)),
+      },
+      "n4": {
+        "instances": 4,
+        "target": "cu_c2_n4",
+        "build_key": "v4_n4",
+        "baseline_row": "triple_lmd_n4_2plus2",
+        "pool_layout": "2+2",
+        "mode": "dual",
+        "pins": [0, 1],
+        "slots_by_context": {"0": "A", "1": "B"},
+        "oracle_kind": "pipe3_independent_blocks",
+        "m": 16,
+        "n": 16,
+        "k": 32,
+        "tk_step": 2,
+        "blocks_by_context": {"0": 6, "1": 6},
+        "authoritative_source": "cu_v4_arch_oracle.build_pipe_control_flat_inputs(n=4)",
+        "binding_yaml_by_slot": {
+          "A": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n4.yaml",
+          "B": "hardware/coral_nexus/kernels/bindings/cu_v4_pipe3_s2_n4.yaml",
+        },
+        "input_names": ["A", "B", "ctx1_A", "ctx1_B"],
+        "output_names": ["ctx0_Y", "ctx1_Y"],
+        "controls": [
+          "ctrl_b_hold_c0_mac_n4",
+          "ctrl_c_hold_c0_drain_n4",
+          "ctrl_e_delay_write_y0_n4",
+          "ctrl_f_delay_write_final_y_n4",
+        ],
+        **_make_slot_policy_fields(_pipe3_slot_spec(6), _pipe3_slot_spec(6)),
+      },
+    }
+  },
+}
+
+_ALLOWED_GENERAL_EXTRA_PIN_KEYS = frozenset({"program", "input_sha256", "input_spec_id"})
+_ALLOWED_TRIPLE_EXTRA_PIN_KEYS = frozenset({"program", "input_sha256"})
+_ALLOWED_PROGRAM_TOP_KEYS = frozenset({"slots", "release_yaml_sha256", "slot_freeze_sha256"})
+_ALLOWED_PROGRAM_SLOT_KEYS = frozenset(
+  {
+    "release_yaml_sha256",
+    "slot_freeze_sha256",
+    "elf_sha256",
+    "package_hash",
+    "policy_sha256",
+    "text_sha256",
+    "progress_sha256",
+  }
+)
+_REQUIRED_PROGRAM_SLOT_KEYS = ("elf_sha256", "package_hash", "policy_sha256")
+
+
+def export_authoritative_subcase_contracts() -> dict[str, dict[str, dict[str, Any]]]:
+  """Return a deep copy of authoritative R07/R08 general subcase contracts for witness registration."""
+  return copy.deepcopy(REQUIRED_GENERAL_SUBCASE_CONTRACTS)
+
+
+def export_authoritative_triple_lmd_contracts() -> dict[str, dict[str, Any]]:
+  """Return a deep copy of authoritative R07 triple-LMD contracts for witness registration."""
+  return copy.deepcopy(REQUIRED_TRIPLE_LMD_CONTRACTS)
+
+
+def export_authoritative_arch_oracle_contracts() -> dict[str, dict[str, Any]]:
+  """Return a deep copy of authoritative BLOCKER-1 arch oracle contracts for witness registration."""
+  return copy.deepcopy(REQUIRED_ARCH_ORACLE_CONTRACTS)
+
+
+def is_historical_published_r3_witness(
+  doc: Mapping[str, Any], witness_sha256: str | None, *, allow_historical_regrade: bool
+) -> bool:
+  """Return True ONLY for the exact single published historical r3 witness digest in regrade mode."""
+  if not allow_historical_regrade or witness_sha256 != HISTORICAL_PUBLISHED_R3_WITNESS_SHA256:
+    return False
+  if str(doc.get("scope", "")) != FULL_SCOPE:
+    return False
+  if doc.get("registration_mode") is not None:
+    return False
+  arch_scope = doc.get("architecture_scope")
+  if not isinstance(arch_scope, Mapping):
+    return False
+  return "subcase_contracts" not in arch_scope and "triple_lmd_contracts" not in arch_scope
+
+
+def attach_historical_regrade_marker(arch_scope: dict[str, Any], witness_sha256: str) -> None:
+  """Attach the unforgeable runtime historical regrade marker ONLY for the published r3 digest."""
+  if witness_sha256 != HISTORICAL_PUBLISHED_R3_WITNESS_SHA256:
+    raise R07R08CheckError(
+      "input_error", f"refused to attach historical regrade marker for non-r3 digest {witness_sha256!r}"
+    )
+  arch_scope[_HISTORICAL_REGRADE_MARKER_KEY] = (
+    _HISTORICAL_REGRADE_TOKEN,
+    HISTORICAL_PUBLISHED_R3_WITNESS_SHA256,
+  )
+
+
+def is_historical_regrade_arch_spec(arch_spec: Mapping[str, Any]) -> bool:
+  """Check whether `arch_spec` carries the unforgeable runtime marker for published historical r3."""
+  marker = arch_spec.get(_HISTORICAL_REGRADE_MARKER_KEY)
+  return (
+    isinstance(marker, tuple)
+    and len(marker) == 2
+    and marker[0] is _HISTORICAL_REGRADE_TOKEN
+    and marker[1] == HISTORICAL_PUBLISHED_R3_WITNESS_SHA256
+  )
+
+
+# ---------------------------------------------------------------------------
+# R07 External Witness & Registration Validation (Fail-Closed, Non-Weakening)
+# ---------------------------------------------------------------------------
+
+
+def _reject_internal_marker_keys(mapping: Mapping[str, Any], label: str) -> None:
+  for k in mapping:
+    ks = str(k)
+    if ks.startswith("_"):
+      raise R07R08CheckError("input_error", f"{label} contains forbidden internal key {ks!r}")
+
+
+def _validate_program_pin(pin: Any, *, executed_slots: Sequence[str], label: str) -> None:
+  """Strictly validate a non-empty real-slot `program` pin (no empty `{}` or missing slot hashes)."""
+  if not isinstance(pin, Mapping) or not pin:
+    raise R07R08CheckError("input_error", f"{label}.program must be a non-empty mapping")
+  unknown_top = set(pin.keys()) - _ALLOWED_PROGRAM_TOP_KEYS
+  if unknown_top:
+    raise R07R08CheckError("input_error", f"{label}.program unknown keys: {sorted(unknown_top)}")
+  for k in ("release_yaml_sha256", "slot_freeze_sha256"):
+    if k in pin and not _is_hex64(pin[k]):
+      raise R07R08CheckError("input_error", f"{label}.program.{k} must be 64-hex sha256")
+  slots = pin.get("slots")
+  if not isinstance(slots, Mapping) or not slots:
+    raise R07R08CheckError("input_error", f"{label}.program.slots must be a non-empty mapping")
+  exec_set = set(executed_slots)
+  if not exec_set or not exec_set.issubset({"A", "B"}):
+    raise R07R08CheckError("input_error", f"{label}: invalid executed_slots={sorted(exec_set)}")
+  slot_keys = set(slots.keys())
+  if not slot_keys.issubset({"A", "B"}):
+    raise R07R08CheckError(
+      "input_error", f"{label}.program.slots contains invalid slot key(s): {sorted(slot_keys - {'A', 'B'})}"
+    )
+  if not exec_set.issubset(slot_keys):
+    raise R07R08CheckError(
+      "input_error",
+      f"{label}.program.slots missing required executed slot(s): {sorted(exec_set - slot_keys)}",
+    )
+  for s in sorted(slot_keys):
+    sp = slots[s]
+    if not isinstance(sp, Mapping) or not sp:
+      raise R07R08CheckError("input_error", f"{label}.program.slots.{s} must be a non-empty mapping")
+    unknown_slot = set(sp.keys()) - _ALLOWED_PROGRAM_SLOT_KEYS
+    if unknown_slot:
+      raise R07R08CheckError(
+        "input_error", f"{label}.program.slots.{s} unknown keys: {sorted(unknown_slot)}"
+      )
+    for req_fld in _REQUIRED_PROGRAM_SLOT_KEYS:
+      if req_fld not in sp or not _is_hex64(sp[req_fld]):
+        raise R07R08CheckError(
+          "input_error", f"{label}.program.slots.{s}.{req_fld} must be a 64-hex sha256"
+        )
+    for rel_fld in ("release_yaml_sha256", "slot_freeze_sha256"):
+      slot_val = sp.get(rel_fld)
+      top_val = pin.get(rel_fld)
+      if slot_val is not None and not _is_hex64(slot_val):
+        raise R07R08CheckError(
+          "input_error", f"{label}.program.slots.{s}.{rel_fld} must be a 64-hex sha256"
+        )
+      if slot_val is not None and top_val is not None and slot_val != top_val:
+        raise R07R08CheckError(
+          "input_error",
+          f"{label}.program.slots.{s}.{rel_fld} ({slot_val}) conflicts with "
+          f"top-level {rel_fld} ({top_val})",
+        )
+      if slot_val is None and top_val is None:
+        raise R07R08CheckError(
+          "input_error",
+          f"{label}.program.slots.{s} missing required {rel_fld} (neither per-slot nor top-level)",
+        )
+    for opt_fld in ("text_sha256", "progress_sha256"):
+      if opt_fld in sp and not _is_hex64(sp[opt_fld]):
+        raise R07R08CheckError(
+          "input_error", f"{label}.program.slots.{s}.{opt_fld} must be a 64-hex sha256"
+        )
+
+
+def _validate_input_sha_pin(pin: Any, expected_names: Sequence[str], label: str) -> None:
+  """Strictly validate a non-empty `input_sha256` mapping covering the exact required inputs."""
+  if not expected_names:
+    raise R07R08CheckError("input_error", f"{label}: contract has empty expected input_names")
+  if not isinstance(pin, Mapping) or not pin:
+    raise R07R08CheckError("input_error", f"{label}.input_sha256 must be a non-empty mapping")
+  for k, v in pin.items():
+    if not _is_hex64(v):
+      raise R07R08CheckError("input_error", f"{label}.input_sha256.{k} invalid sha256: {v!r}")
+  if set(pin.keys()) != set(expected_names):
+    raise R07R08CheckError(
+      "input_error", f"{label}.input_sha256 keys {sorted(pin)} != required inputs {sorted(expected_names)}"
+    )
+
+
+def _validate_at04_control_pins(raw: Any) -> None:
+  """Strictly validate pre-capture AT-04 refusal policy & live-RTL control input digests."""
+  if not isinstance(raw, Mapping) or not raw:
+    raise R07R08CheckError("input_error", "architecture_scope.at04_control_pins must be non-empty mapping")
+  allowed_top = {"policy_artifacts_sha256", "live_rtl_inputs_sha256"}
+  if set(raw.keys()) != allowed_top:
+    raise R07R08CheckError(
+      "input_error", f"at04_control_pins keys {sorted(raw.keys())} != required {sorted(allowed_top)}"
+    )
+  pol_pins = raw["policy_artifacts_sha256"]
+  if not isinstance(pol_pins, Mapping) or set(pol_pins.keys()) != set(REQUIRED_AT04_POLICY_ARTIFACTS):
+    raise R07R08CheckError(
+      "input_error",
+      "at04_control_pins.policy_artifacts_sha256 keys mismatch: "
+      f"want {list(REQUIRED_AT04_POLICY_ARTIFACTS)}",
+    )
+  for fname, digest in pol_pins.items():
+    if not _is_hex64(digest):
+      raise R07R08CheckError(
+        "input_error", f"at04_control_pins.policy_artifacts_sha256.{fname} invalid sha256: {digest!r}"
+      )
+  live_pins = raw["live_rtl_inputs_sha256"]
+  if not isinstance(live_pins, Mapping) or set(live_pins.keys()) != set(REQUIRED_AT04_LIVE_RTL_INPUTS):
+    raise R07R08CheckError(
+      "input_error",
+      f"at04_control_pins.live_rtl_inputs_sha256 keys mismatch: "
+      f"want {sorted(REQUIRED_AT04_LIVE_RTL_INPUTS)}",
+    )
+  for ctrl_name, req_inputs in REQUIRED_AT04_LIVE_RTL_INPUTS.items():
+    _validate_input_sha_pin(
+      live_pins[ctrl_name], req_inputs, f"at04_control_pins.live_rtl_inputs_sha256.{ctrl_name}"
+    )
+  # Selector controls sel0, sel1, oob must use pairwise-distinct S inputs and identical X input!
+  s_digests = {
+    live_pins["binding_select_ctrl_sel0"]["S"],
+    live_pins["binding_select_ctrl_sel1"]["S"],
+    live_pins["binding_select_oob"]["S"],
+  }
+  if len(s_digests) != 3:
+    raise R07R08CheckError(
+      "input_error", "at04_control_pins: binding_select sel0/sel1/oob selector S digests must be distinct"
+    )
+  if not (
+    live_pins["binding_select_ctrl_sel0"]["X"]
+    == live_pins["binding_select_ctrl_sel1"]["X"]
+    == live_pins["binding_select_oob"]["X"]
+  ):
+    raise R07R08CheckError(
+      "input_error", "at04_control_pins: binding_select sel0/sel1/oob must share identical X input"
+    )
+  if live_pins["hold_write_baseline"]["X"] != live_pins["hold_write_stall_release"]["X"]:
+    raise R07R08CheckError(
+      "input_error", "at04_control_pins: hold_write baseline and held capture must share identical X input"
+    )
+
+
+def validate_approved_by(doc: Mapping[str, Any]) -> None:
+  """Reject empty, placeholder, draft, auto-approved, or self-signed `approved_by` strings (A5)."""
+  raw_val = doc.get("approved_by")
+  if not isinstance(raw_val, str) or not raw_val.strip():
+    raise R07R08CheckError(
+      "input_error", f"witness approved_by={raw_val!r} is unapproved/draft or self-signed placeholder"
+    )
+  approved_by = raw_val.strip()
+  up = approved_by.upper()
+  tokens = {tok for tok in re.split(r"[^A-Z0-9]+", up) if tok}
+  if (
+    any(up.startswith(pref) for pref in _FORBIDDEN_APPROVAL_PREFIXES)
+    or bool(tokens & _FORBIDDEN_APPROVAL_TOKENS)
+    or any(sub in up for sub in _FORBIDDEN_APPROVAL_SUBSTRINGS)
+  ):
+    raise R07R08CheckError(
+      "input_error", f"witness approved_by={approved_by!r} is unapproved/draft or self-signed placeholder"
+    )
+  for other_k in ("batch_id", "attempt_id", "launch_nonce"):
+    other_v = doc.get(other_k)
+    if isinstance(other_v, str) and other_v.strip() == approved_by:
+      raise R07R08CheckError("input_error", f"witness approved_by={approved_by!r} cannot alias {other_k}")
+
+
+def validate_packages_and_builds_pins(doc: Mapping[str, Any], *, require_full_formal: bool) -> None:
+  """Validate sources, builds, packages (both A & B slots!), and examples mappings (A6)."""
+  sources = doc.get("sources")
+  if not isinstance(sources, Mapping):
+    raise R07R08CheckError("input_error", "witness sources must be a mapping")
+  for sk in ("sources_report_sha256", "materialize_manifest_sha256"):
+    if not _is_hex64(sources.get(sk)):
+      raise R07R08CheckError("input_error", f"witness sources.{sk} must be 64-hex sha256")
+
+  builds = doc.get("builds")
+  if not isinstance(builds, Mapping) or not builds:
+    raise R07R08CheckError("input_error", "witness builds must be a non-empty mapping")
+  if require_full_formal and set(builds.keys()) != REQUIRED_BUILD_KEYS:
+    raise R07R08CheckError(
+      "input_error",
+      f"strict witness builds set mismatch: missing={sorted(REQUIRED_BUILD_KEYS - set(builds))}, "
+      f"extra={sorted(set(builds) - REQUIRED_BUILD_KEYS)}",
+    )
+  for bkey, bentry in builds.items():
+    if not isinstance(bentry, Mapping):
+      raise R07R08CheckError("input_error", f"witness builds.{bkey} must be a mapping")
+    if not isinstance(bentry.get("target"), str) or not bentry["target"].strip():
+      raise R07R08CheckError("input_error", f"witness builds.{bkey}.target missing")
+    for bfld in ("library_sha256", "receipt_sha256"):
+      if not _is_hex64(bentry.get(bfld)):
+        raise R07R08CheckError("input_error", f"witness builds.{bkey}.{bfld} must be 64-hex sha256")
+
+  packages = doc.get("packages")
+  if not isinstance(packages, Mapping) or not packages:
+    raise R07R08CheckError("input_error", "witness packages must be a non-empty mapping")
+  req_ex_set = set(REQUIRED_FORMAL_EXAMPLES)
+  unknown_pkgs = set(packages.keys()) - req_ex_set
+  if unknown_pkgs:
+    raise R07R08CheckError("input_error", f"witness packages unknown examples: {sorted(unknown_pkgs)}")
+  if require_full_formal and set(packages.keys()) != req_ex_set:
+    raise R07R08CheckError(
+      "input_error",
+      f"strict witness packages missing formal example(s): {sorted(req_ex_set - set(packages))}",
+    )
+  for ex_name, ppin in sorted(packages.items()):
+    if not isinstance(ppin, Mapping):
+      raise R07R08CheckError("input_error", f"witness packages.{ex_name} must be a mapping")
+    for pfld in ("release_yaml_sha256", "slot_freeze_sha256"):
+      if not _is_hex64(ppin.get(pfld)):
+        raise R07R08CheckError("input_error", f"witness packages.{ex_name}.{pfld} must be 64-hex sha256")
+    slots = ppin.get("slots")
+    if not isinstance(slots, Mapping) or set(slots.keys()) != {"A", "B"}:
+      raise R07R08CheckError(
+        "input_error",
+        f"witness packages.{ex_name}.slots must pin exact dual slots ['A', 'B'], got "
+        f"{sorted(slots.keys()) if isinstance(slots, Mapping) else slots!r}",
+      )
+    for slot in ("A", "B"):
+      spin = slots[slot]
+      if not isinstance(spin, Mapping):
+        raise R07R08CheckError("input_error", f"witness packages.{ex_name}.slots.{slot} must be mapping")
+      for sfld in ("elf_sha256", "package_hash"):
+        if not _is_hex64(spin.get(sfld)):
+          raise R07R08CheckError(
+            "input_error", f"witness packages.{ex_name}.slots.{slot}.{sfld} must be 64-hex sha256"
+          )
+    if slots["A"]["elf_sha256"] == slots["B"]["elf_sha256"]:
+      raise R07R08CheckError(
+        "input_error", f"witness packages.{ex_name}: slots A and B must have distinct elf_sha256"
+      )
+    if slots["A"]["package_hash"] == slots["B"]["package_hash"]:
+      raise R07R08CheckError(
+        "input_error", f"witness packages.{ex_name}: slots A and B must have distinct package_hash"
+      )
+
+  examples = doc.get("examples")
+  if not isinstance(examples, Mapping) or not examples:
+    raise R07R08CheckError("input_error", "witness examples must be a non-empty mapping")
+  unknown_ex = set(examples.keys()) - req_ex_set
+  if unknown_ex:
+    raise R07R08CheckError("input_error", f"witness examples unknown entries: {sorted(unknown_ex)}")
+  if require_full_formal and set(examples.keys()) != req_ex_set:
+    raise R07R08CheckError(
+      "input_error",
+      f"strict witness examples missing formal example(s): {sorted(req_ex_set - set(examples))}",
+    )
+  for ex_name, ex_cfg in sorted(examples.items()):
+    if ex_name not in packages:
+      raise R07R08CheckError("input_error", f"witness example {ex_name!r} missing packages pin")
+    if not isinstance(ex_cfg, Mapping):
+      raise R07R08CheckError("input_error", f"witness examples.{ex_name} must be mapping")
+    modes = ex_cfg.get("modes")
+    if not isinstance(modes, list):
+      raise R07R08CheckError("input_error", f"witness examples.{ex_name}.modes must be list")
+    if require_full_formal and set(modes) != REQUIRED_EXAMPLE_MODES:
+      raise R07R08CheckError(
+        "input_error",
+        f"strict witness examples.{ex_name}.modes {modes!r} != required {sorted(REQUIRED_EXAMPLE_MODES)}",
+      )
+
+
+def _validate_registration_provenance(doc: Mapping[str, Any], arch_scope: Mapping[str, Any]) -> None:
+  """Validate mandatory strict registration provenance & zero raw-capture stream reads (A4)."""
+  prov = doc.get("registration_provenance")
+  if not isinstance(prov, Mapping) or not prov:
+    raise R07R08CheckError(
+      "input_error", f"{STRICT_REGISTRATION_MODE} requires non-empty registration_provenance"
+    )
+  _reject_internal_marker_keys(prov, "witness.registration_provenance")
+  if prov.get("raw_capture_streams_read") is not False:
+    raise R07R08CheckError(
+      "input_error",
+      "witness registration_provenance.raw_capture_streams_read must be False "
+      f"(got {prov.get('raw_capture_streams_read')!r})",
+    )
+  if str(prov.get("generator", "")) != EXPECTED_PROVENANCE_GENERATOR:
+    raise R07R08CheckError(
+      "input_error",
+      f"witness registration_provenance.generator={prov.get('generator')!r} != "
+      f"{EXPECTED_PROVENANCE_GENERATOR!r}",
+    )
+  if prov.get("mode") not in ("baseline_and_precapture", "baseline_witness", "precapture_sources"):
+    raise R07R08CheckError(
+      "input_error", f"witness registration_provenance.mode invalid: {prov.get('mode')!r}"
+    )
+  if not _is_hex64(prov.get("arch_precapture_map_sha256")):
+    raise R07R08CheckError(
+      "input_error", "witness registration_provenance.arch_precapture_map_sha256 must be 64-hex"
+    )
+  base_sha = prov.get("baseline_witness_sha256")
+  if base_sha is not None and not _is_hex64(base_sha):
+    raise R07R08CheckError(
+      "input_error", "witness registration_provenance.baseline_witness_sha256 must be 64-hex or null"
+    )
+  for bk in ("builds_sync_verified", "sources_report_verified", "packages_verified"):
+    if not isinstance(prov.get(bk), bool):
+      raise R07R08CheckError("input_error", f"witness registration_provenance.{bk} must be bool")
+  for pkey, ref_obj in (
+    ("matrix_sha256", doc.get("matrix_ref")),
+    ("traceability_sha256", doc.get("traceability_ref")),
+    ("amendments_sha256", arch_scope.get("amendments_ref")),
+  ):
+    pval = prov.get(pkey)
+    if not _is_hex64(pval):
+      raise R07R08CheckError("input_error", f"witness registration_provenance.{pkey} must be 64-hex")
+    if isinstance(ref_obj, Mapping) and pval != ref_obj.get("sha256"):
+      raise R07R08CheckError(
+        "input_error",
+        f"witness registration_provenance.{pkey} ({pval}) != ref sha256 ({ref_obj.get('sha256')})",
+      )
+
+
+def validate_witness_approval_and_contracts(
+  doc: Mapping[str, Any], *, witness_sha256: str | None = None, allow_historical_regrade: bool = False
+) -> None:
+  """Validate approval fields, anti-downgrade full-scope rules, and complete 38-row external pins."""
+  _reject_internal_marker_keys(doc, "witness")
+  validate_approved_by(doc)
+  if "self_signed" in doc and doc["self_signed"] is not False:
+    raise R07R08CheckError("input_error", f"witness self_signed must be False, got {doc['self_signed']!r}")
+  reg_status = doc.get("registration_status")
+  if reg_status is not None and reg_status != "APPROVED":
+    raise R07R08CheckError(
+      "input_error",
+      f"witness registration_status={reg_status!r} != 'APPROVED' (draft witness cannot be used)",
+    )
+  raw_prov = doc.get("registration_provenance")
+  if raw_prov is not None:
+    if not isinstance(raw_prov, Mapping) or raw_prov.get("raw_capture_streams_read") is not False:
+      raise R07R08CheckError(
+        "input_error", "witness registration_provenance.raw_capture_streams_read must be False"
+      )
+
+  scope = str(doc.get("scope", ""))
+  reg_mode = doc.get("registration_mode")
+  arch_scope = doc.get("architecture_scope")
+  raw_builds = doc.get("builds")
+  builds: Mapping[str, Any] = raw_builds if isinstance(raw_builds, Mapping) else {}
+  raw_pkgs = doc.get("packages")
+  packages: Mapping[str, Any] = raw_pkgs if isinstance(raw_pkgs, Mapping) else {}
+
+  if "architecture_scope" in doc:
+    if not isinstance(arch_scope, Mapping) or not arch_scope:
+      raise R07R08CheckError("input_error", "witness architecture_scope must be a non-empty mapping")
+    _reject_internal_marker_keys(arch_scope, "witness.architecture_scope")
+
+  if reg_mode is not None and reg_mode != STRICT_REGISTRATION_MODE:
+    raise R07R08CheckError("input_error", f"unsupported witness registration_mode={reg_mode!r}")
+
+  # Single exact published historical r3 witness exception (readonly regrade ONLY!).
+  if is_historical_published_r3_witness(
+    doc, witness_sha256, allow_historical_regrade=allow_historical_regrade
+  ):
+    return
+  if witness_sha256 == HISTORICAL_PUBLISHED_R3_WITNESS_SHA256 and not allow_historical_regrade:
+    raise R07R08CheckError(
+      "input_error",
+      f"historical published r3 witness ({HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...) is permitted "
+      "ONLY for readonly historical re-evaluation, not new-batch prepare/run/seal",
+    )
+
+  # A1 anti-downgrade: formal production scope MUST NOT be bypassed by renaming `scope`!
+  if scope != FULL_SCOPE:
+    raise R07R08CheckError(
+      "input_error",
+      f"witness scope={scope!r} != required formal scope {FULL_SCOPE!r} "
+      "(cannot downgrade or bypass strict pre-registration by renaming scope)",
+    )
+  if reg_mode != STRICT_REGISTRATION_MODE:
+    raise R07R08CheckError(
+      "input_error",
+      f"full-scope witness ({FULL_SCOPE!r}) requires registration_mode={STRICT_REGISTRATION_MODE!r} "
+      f"(cannot delete or omit registration_mode outside single published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if reg_status != "APPROVED":
+    raise R07R08CheckError(
+      "input_error", f"{STRICT_REGISTRATION_MODE} requires registration_status='APPROVED'"
+    )
+  if doc.get("self_signed") is not False:
+    raise R07R08CheckError("input_error", f"{STRICT_REGISTRATION_MODE} requires self_signed=False")
+  if not isinstance(arch_scope, Mapping) or not arch_scope:
+    raise R07R08CheckError("input_error", f"{STRICT_REGISTRATION_MODE} requires architecture_scope")
+
+  # A6: validate sources, all 8 builds, all 5 formal dual-slot A/B packages, and all 5 examples.
+  validate_packages_and_builds_pins(doc, require_full_formal=True)
+
+  # A2: validate amendments_ref path AND exact committed digest.
+  am_ref = arch_scope.get("amendments_ref")
+  if (
+    not isinstance(am_ref, Mapping)
+    or str(am_ref.get("path", "")) != AMENDMENTS_RELPATH
+    or not _is_hex64(am_ref.get("sha256"))
+  ):
+    raise R07R08CheckError(
+      "input_error", f"{STRICT_REGISTRATION_MODE} missing valid architecture_scope.amendments_ref"
+    )
+  if am_ref["sha256"] != AUTHORITATIVE_AMENDMENTS_SHA256:
+    raise R07R08CheckError(
+      "input_error",
+      f"witness amendments_ref mismatch: got {am_ref['sha256']} != authoritative "
+      f"{AUTHORITATIVE_AMENDMENTS_SHA256}",
+    )
+
+  # A3 / B3: strict mode MUST pin a non-zero 64-hex expected_cu_seal_sha256.
+  cu_seal = arch_scope.get("expected_cu_seal_sha256")
+  if not is_nonzero_hex64(cu_seal):
+    raise R07R08CheckError(
+      "input_error",
+      f"{STRICT_REGISTRATION_MODE} requires valid non-zero architecture_scope.expected_cu_seal_sha256 "
+      f"(got {cu_seal!r})",
+    )
+
+  # A4: validate mandatory pre-capture provenance.
+  _validate_registration_provenance(doc, arch_scope)
+
+  for req_sec in (
+    "subcase_contracts",
+    "triple_lmd_contracts",
+    "arch_oracle_contracts",
+    "at04_control_pins",
+    "cancel_contracts",
+    "arch_row_contracts",
+    "legacy_contracts",
+    "composite_row_refs",
+  ):
+    if req_sec not in arch_scope:
+      raise R07R08CheckError(
+        "input_error", f"{STRICT_REGISTRATION_MODE} requires architecture_scope.{req_sec}"
+      )
+
+  _validate_external_subcase_contracts(arch_scope["subcase_contracts"], builds=builds, require_pins=True)
+  _validate_external_triple_lmd_contracts(
+    arch_scope["triple_lmd_contracts"], builds=builds, require_pins=True
+  )
+  _validate_external_arch_oracle_contracts(
+    arch_scope["arch_oracle_contracts"],
+    builds=builds,
+    triple_lmd_contracts=arch_scope.get("triple_lmd_contracts"),
+    require_pins=True,
+  )
+  _validate_at04_control_pins(arch_scope["at04_control_pins"])
+  try:
+    validate_external_cancel_contracts(arch_scope["cancel_contracts"], builds=builds, require_pins=True)
+    validate_external_arch_row_contracts(arch_scope["arch_row_contracts"], builds=builds, packages=packages)
+    validate_external_legacy_contracts(
+      arch_scope["legacy_contracts"], builds=builds, expected_cu_seal_sha256=str(cu_seal)
+    )
+    validate_full_38_row_coverage(arch_scope)
+  except RowContractError as exc:
+    raise R07R08CheckError(exc.verdict, str(exc)) from exc
+
+
+def _validate_external_subcase_contracts(
+  raw: Any, *, builds: Mapping[str, Any], require_pins: bool = True
+) -> None:
+  if not isinstance(raw, Mapping) or not raw:
+    raise R07R08CheckError("input_error", "architecture_scope.subcase_contracts must be non-empty mapping")
+  want_rows = set(REQUIRED_GENERAL_SUBCASE_CONTRACTS)
+  got_rows = set(raw.keys())
+  if got_rows != want_rows:
+    raise R07R08CheckError(
+      "input_error",
+      f"subcase_contracts row set mismatch: missing={sorted(want_rows - got_rows)}, "
+      f"extra={sorted(got_rows - want_rows)}",
+    )
+  for rid, auth_subs in REQUIRED_GENERAL_SUBCASE_CONTRACTS.items():
+    ext_subs = raw[rid]
+    if not isinstance(ext_subs, Mapping) or not ext_subs:
+      raise R07R08CheckError("input_error", f"subcase_contracts.{rid} must be non-empty mapping")
+    if set(ext_subs.keys()) != set(auth_subs.keys()):
+      raise R07R08CheckError(
+        "input_error",
+        f"subcase_contracts.{rid} subcase set mismatch: "
+        f"missing={sorted(set(auth_subs) - set(ext_subs))}, "
+        f"extra={sorted(set(ext_subs) - set(auth_subs))}",
+      )
+    for sname, auth_sc in auth_subs.items():
+      ext_sc = ext_subs[sname]
+      if not isinstance(ext_sc, Mapping):
+        raise R07R08CheckError("input_error", f"subcase_contracts.{rid}.{sname} must be a mapping")
+      unknown_keys = set(ext_sc.keys()) - set(auth_sc.keys()) - _ALLOWED_GENERAL_EXTRA_PIN_KEYS
+      if unknown_keys:
+        raise R07R08CheckError(
+          "input_error", f"subcase_contracts.{rid}.{sname} unknown keys: {sorted(unknown_keys)}"
+        )
+      for k, want_val in auth_sc.items():
+        if k not in ext_sc or ext_sc[k] != want_val:
+          raise R07R08CheckError(
+            "input_error",
+            f"subcase_contracts.{rid}.{sname}.{k}={ext_sc.get(k)!r} weakens/mismatches "
+            f"authoritative {want_val!r}",
+          )
+      bkey = str(auth_sc["build_key"])
+      if builds and bkey not in builds:
+        raise R07R08CheckError(
+          "input_error", f"subcase_contracts.{rid}.{sname} references missing build {bkey!r}"
+        )
+      if require_pins or "program" in ext_sc:
+        if "program" not in ext_sc:
+          raise R07R08CheckError(
+            "input_error", f"subcase_contracts.{rid}.{sname} missing required external program pin"
+          )
+        # BLOCKER-3: pin BOTH slots A and B even when only one slot executes!
+        _validate_program_pin(
+          ext_sc["program"], executed_slots=("A", "B"), label=f"subcase_contracts.{rid}.{sname}"
+        )
+        p_slots = ext_sc["program"]["slots"]
+        if p_slots["A"]["elf_sha256"] == p_slots["B"]["elf_sha256"]:
+          raise R07R08CheckError(
+            "input_error",
+            f"subcase_contracts.{rid}.{sname}: dual-slot program pins A and B must have distinct ELFs",
+          )
+        if p_slots["A"]["package_hash"] == p_slots["B"]["package_hash"]:
+          raise R07R08CheckError(
+            "input_error",
+            f"subcase_contracts.{rid}.{sname}: dual-slot A and B must have distinct package_hash",
+          )
+      if require_pins or "input_sha256" in ext_sc:
+        if "input_sha256" not in ext_sc:
+          raise R07R08CheckError(
+            "input_error", f"subcase_contracts.{rid}.{sname} missing required external input_sha256 pin"
+          )
+        _validate_input_sha_pin(
+          ext_sc["input_sha256"], auth_sc["input_names"], f"subcase_contracts.{rid}.{sname}"
+        )
+
+  if require_pins:
+    # External registration-time cross-subcase invariants (fail before capture/verify!).
+    six = raw["gen_matmul_rvv_left_and_right_vrf_preload"]
+    seen_elfs: dict[str, str] = {}
+    seen_pols: dict[str, str] = {}
+    for sname, sc in sorted(six.items()):
+      ea = sc["program"]["slots"]["A"]["elf_sha256"]
+      pa = sc["program"]["slots"]["A"]["policy_sha256"]
+      if ea in seen_elfs:
+        raise R07R08CheckError(
+          "input_error",
+          f"subcase_contracts six-cell {seen_elfs[ea]!r} and {sname!r} share identical elf_sha256 {ea}",
+        )
+      if pa in seen_pols:
+        raise R07R08CheckError(
+          "input_error",
+          f"subcase_contracts six-cell {seen_pols[pa]!r} and {sname!r} share identical policy_sha256 {pa}",
+        )
+      seen_elfs[ea] = sname
+      seen_pols[pa] = sname
+
+    p101 = raw["repair_p1_01_dynamic_order_and_select"]
+    if p101["order_pq"]["program"]["slots"] != p101["order_qp"]["program"]["slots"]:
+      raise R07R08CheckError(
+        "input_error",
+        "subcase_contracts.repair_p1_01: order_pq and order_qp must share identical dual-slot program pins",
+      )
+    for k in ("P", "Q"):
+      if p101["order_pq"]["input_sha256"][k] != p101["order_qp"]["input_sha256"][k]:
+        raise R07R08CheckError(
+          "input_error", f"subcase_contracts.repair_p1_01: order_pq and order_qp input {k} must match"
+        )
+    if p101["order_pq"]["input_sha256"]["S"] == p101["order_qp"]["input_sha256"]["S"]:
+      raise R07R08CheckError(
+        "input_error", "subcase_contracts.repair_p1_01: order_pq and order_qp selector S must differ"
+      )
+
+    tail = raw["gen_non_square_two_axis_and_tail_12x11x5"]
+    if tail["tail_12x11x5"]["program"]["slots"] != tail["tail_12x11x5_active_snan"]["program"]["slots"]:
+      raise R07R08CheckError(
+        "input_error",
+        "subcase_contracts tail_12x11x5 and tail_12x11x5_active_snan "
+        "must share identical dual-slot program pins",
+      )
+    if tail["tail_12x11x5"]["input_sha256"]["B"] != tail["tail_12x11x5_active_snan"]["input_sha256"]["B"]:
+      raise R07R08CheckError(
+        "input_error", "subcase_contracts tail_12x11x5 and tail_12x11x5_active_snan input B must match"
+      )
+    if tail["tail_12x11x5"]["input_sha256"]["A"] == tail["tail_12x11x5_active_snan"]["input_sha256"]["A"]:
+      raise R07R08CheckError(
+        "input_error", "subcase_contracts tail_12x11x5 and tail_12x11x5_active_snan input A must differ"
+      )
+    if (
+      tail["tail_12x11x5"]["program"]["slots"]["A"]["elf_sha256"]
+      == tail["tail_16x16x5_221"]["program"]["slots"]["A"]["elf_sha256"]
+    ):
+      raise R07R08CheckError(
+        "input_error", "subcase_contracts tail_12x11x5 and tail_16x16x5_221 must pin distinct ELFs"
+      )
+
+
+def _validate_external_triple_lmd_contracts(
+  raw: Any, *, builds: Mapping[str, Any], require_pins: bool = True
+) -> None:
+  if not isinstance(raw, Mapping) or not raw:
+    raise R07R08CheckError(
+      "input_error", "architecture_scope.triple_lmd_contracts must be non-empty mapping"
+    )
+  want_rows = set(REQUIRED_TRIPLE_LMD_CONTRACTS)
+  got_rows = set(raw.keys())
+  if got_rows != want_rows:
+    raise R07R08CheckError(
+      "input_error",
+      f"triple_lmd_contracts row set mismatch: missing={sorted(want_rows - got_rows)}, "
+      f"extra={sorted(got_rows - want_rows)}",
+    )
+  for rid, auth_row in REQUIRED_TRIPLE_LMD_CONTRACTS.items():
+    ext_row = raw[rid]
+    if not isinstance(ext_row, Mapping):
+      raise R07R08CheckError("input_error", f"triple_lmd_contracts.{rid} must be a mapping")
+    unknown_row = set(ext_row.keys()) - set(auth_row.keys())
+    if unknown_row:
+      raise R07R08CheckError(
+        "input_error", f"triple_lmd_contracts.{rid} unknown keys: {sorted(unknown_row)}"
+      )
+    for k in ("instances", "target", "build_key", "required_instances"):
+      if ext_row.get(k) != auth_row[k]:
+        raise R07R08CheckError(
+          "input_error", f"triple_lmd_contracts.{rid}.{k}={ext_row.get(k)!r} != {auth_row[k]!r}"
+        )
+    if builds and auth_row["build_key"] not in builds:
+      raise R07R08CheckError(
+        "input_error", f"triple_lmd_contracts.{rid} missing build {auth_row['build_key']}"
+      )
+    ext_subs = ext_row.get("subcases")
+    auth_subs = auth_row["subcases"]
+    if not isinstance(ext_subs, Mapping) or set(ext_subs.keys()) != set(auth_subs.keys()):
+      raise R07R08CheckError(
+        "input_error",
+        f"triple_lmd_contracts.{rid}.subcases mismatch: got={ext_subs!r} want={sorted(auth_subs)}",
+      )
+    for sname, auth_sc in auth_subs.items():
+      ext_sc = ext_subs[sname]
+      if not isinstance(ext_sc, Mapping):
+        raise R07R08CheckError("input_error", f"triple_lmd_contracts.{rid}.{sname} must be mapping")
+      unknown = set(ext_sc.keys()) - set(auth_sc.keys()) - _ALLOWED_TRIPLE_EXTRA_PIN_KEYS
+      if unknown:
+        raise R07R08CheckError(
+          "input_error", f"triple_lmd_contracts.{rid}.{sname} unknown keys: {sorted(unknown)}"
+        )
+      for k, want_val in auth_sc.items():
+        if k not in ext_sc or ext_sc[k] != want_val:
+          raise R07R08CheckError(
+            "input_error", f"triple_lmd_contracts.{rid}.{sname}.{k}={ext_sc.get(k)!r} != {want_val!r}"
+          )
+      if require_pins or "program" in ext_sc:
+        if "program" not in ext_sc:
+          raise R07R08CheckError(
+            "input_error", f"triple_lmd_contracts.{rid}.{sname} missing required external program pin"
+          )
+        _validate_program_pin(
+          ext_sc["program"], executed_slots=("A", "B"), label=f"triple_lmd_contracts.{rid}.{sname}"
+        )
+        p_slots = ext_sc["program"]["slots"]
+        if p_slots["A"]["elf_sha256"] == p_slots["B"]["elf_sha256"]:
+          raise R07R08CheckError(
+            "input_error",
+            f"triple_lmd_contracts.{rid}.{sname}: dual-slot program pins A and B must have distinct ELFs",
+          )
+      if require_pins or "input_sha256" in ext_sc:
+        if "input_sha256" not in ext_sc:
+          raise R07R08CheckError(
+            "input_error", f"triple_lmd_contracts.{rid}.{sname} missing required external input_sha256 pin"
+          )
+        _validate_input_sha_pin(
+          ext_sc["input_sha256"], auth_sc["input_names"], f"triple_lmd_contracts.{rid}.{sname}"
+        )
+
+  if require_pins:
+    n3_slots = raw["triple_lmd_n3_2plus1"]["subcases"]["full_pool"]["program"]["slots"]
+    if (
+      n3_slots["A"]["elf_sha256"] == n3_slots["B"]["elf_sha256"]
+      or n3_slots["A"]["policy_sha256"] == n3_slots["B"]["policy_sha256"]
+    ):
+      raise R07R08CheckError(
+        "input_error",
+        "triple_lmd_contracts.triple_lmd_n3_2plus1.full_pool: 2+1 composed slots A and B must differ",
+      )
+
+
+def _validate_pinned_arch_oracle_unit(
+  ext_u: Any, auth_u: Mapping[str, Any], *, builds: Mapping[str, Any], require_pins: bool, label: str
+) -> None:
+  if not isinstance(ext_u, Mapping):
+    raise R07R08CheckError("input_error", f"{label} must be a mapping")
+  unknown = set(ext_u.keys()) - set(auth_u.keys()) - _ALLOWED_TRIPLE_EXTRA_PIN_KEYS
+  if unknown:
+    raise R07R08CheckError("input_error", f"{label} unknown keys: {sorted(unknown)}")
+  for k, want_val in auth_u.items():
+    if k not in ext_u or ext_u[k] != want_val:
+      raise R07R08CheckError("input_error", f"{label}.{k}={ext_u.get(k)!r} != {want_val!r}")
+  bkey = str(auth_u["build_key"])
+  if builds and bkey not in builds:
+    raise R07R08CheckError("input_error", f"{label} references missing build {bkey!r}")
+  if require_pins or "program" in ext_u:
+    if "program" not in ext_u:
+      raise R07R08CheckError("input_error", f"{label} missing required external program pin")
+    _validate_program_pin(ext_u["program"], executed_slots=("A", "B"), label=label)
+    p_slots = ext_u["program"]["slots"]
+    if p_slots["A"]["elf_sha256"] == p_slots["B"]["elf_sha256"]:
+      raise R07R08CheckError(
+        "input_error", f"{label}: dual-slot program pins A and B must have distinct ELFs"
+      )
+  if require_pins or "input_sha256" in ext_u:
+    if "input_sha256" not in ext_u:
+      raise R07R08CheckError("input_error", f"{label} missing required external input_sha256 pin")
+    _validate_input_sha_pin(ext_u["input_sha256"], auth_u["input_names"], label)
+
+
+def _validate_external_arch_oracle_contracts(
+  raw: Any, *, builds: Mapping[str, Any], triple_lmd_contracts: Any = None, require_pins: bool = True
+) -> None:
+  if not isinstance(raw, Mapping) or not raw:
+    raise R07R08CheckError(
+      "input_error", "architecture_scope.arch_oracle_contracts must be non-empty mapping"
+    )
+  want_rows = set(REQUIRED_ARCH_ORACLE_CONTRACTS)
+  got_rows = set(raw.keys())
+  if got_rows != want_rows:
+    raise R07R08CheckError(
+      "input_error",
+      f"arch_oracle_contracts row set mismatch: missing={sorted(want_rows - got_rows)}, "
+      f"extra={sorted(got_rows - want_rows)}",
+    )
+  _validate_pinned_arch_oracle_unit(
+    raw["four_mac_n4_2plus2"],
+    REQUIRED_ARCH_ORACLE_CONTRACTS["four_mac_n4_2plus2"],
+    builds=builds,
+    require_pins=require_pins,
+    label="arch_oracle_contracts.four_mac_n4_2plus2",
+  )
+  _validate_pinned_arch_oracle_unit(
+    raw["repair_p1_04_n1_dual_am_no_selector"],
+    REQUIRED_ARCH_ORACLE_CONTRACTS["repair_p1_04_n1_dual_am_no_selector"],
+    builds=builds,
+    require_pins=require_pins,
+    label="arch_oracle_contracts.repair_p1_04_n1_dual_am_no_selector",
+  )
+
+  # at01_v4_single_ctx_multi_vme: targets n1..n4
+  ext_at01 = raw["at01_v4_single_ctx_multi_vme"]
+  auth_at01_t = REQUIRED_ARCH_ORACLE_CONTRACTS["at01_v4_single_ctx_multi_vme"]["targets"]
+  if (
+    not isinstance(ext_at01, Mapping)
+    or set(ext_at01.keys()) != {"targets"}
+    or not isinstance(ext_at01["targets"], Mapping)
+    or set(ext_at01["targets"].keys()) != set(auth_at01_t.keys())
+  ):
+    raise R07R08CheckError(
+      "input_error", f"arch_oracle_contracts.at01_v4_single_ctx_multi_vme targets != {sorted(auth_at01_t)}"
+    )
+  seen_at01_in: set[tuple[str, str]] = set()
+  for tkey, auth_t in sorted(auth_at01_t.items()):
+    ext_t = ext_at01["targets"][tkey]
+    _validate_pinned_arch_oracle_unit(
+      ext_t,
+      auth_t,
+      builds=builds,
+      require_pins=require_pins,
+      label=f"arch_oracle_contracts.at01_v4_single_ctx_multi_vme.targets.{tkey}",
+    )
+    if require_pins:
+      pair = (ext_t["input_sha256"]["A"], ext_t["input_sha256"]["B"])
+      if pair in seen_at01_in:
+        raise R07R08CheckError(
+          "input_error",
+          f"arch_oracle_contracts.at01_v4_single_ctx_multi_vme.{tkey}: duplicate A/B input pin",
+        )
+      seen_at01_in.add(pair)
+
+  # pipe_controls: groups n1, n4 (pinned to match triple_lmd_n1 / triple_lmd_n4_2plus2)
+  ext_pc = raw["pipe_controls"]
+  auth_pc_g = REQUIRED_ARCH_ORACLE_CONTRACTS["pipe_controls"]["groups"]
+  if (
+    not isinstance(ext_pc, Mapping)
+    or set(ext_pc.keys()) != {"groups"}
+    or not isinstance(ext_pc["groups"], Mapping)
+    or set(ext_pc["groups"].keys()) != set(auth_pc_g.keys())
+  ):
+    raise R07R08CheckError(
+      "input_error", f"arch_oracle_contracts.pipe_controls groups != {sorted(auth_pc_g)}"
+    )
+  for gkey, auth_g in sorted(auth_pc_g.items()):
+    ext_g = ext_pc["groups"][gkey]
+    _validate_pinned_arch_oracle_unit(
+      ext_g,
+      auth_g,
+      builds=builds,
+      require_pins=require_pins,
+      label=f"arch_oracle_contracts.pipe_controls.groups.{gkey}",
+    )
+    if require_pins and isinstance(triple_lmd_contracts, Mapping):
+      b_row = str(auth_g["baseline_row"])
+      base_sc = (
+        triple_lmd_contracts.get(b_row, {}).get("subcases", {}).get("full_pool")
+        if isinstance(triple_lmd_contracts.get(b_row), Mapping)
+        else None
+      )
+      if isinstance(base_sc, Mapping):
+        if ext_g["program"] != base_sc.get("program"):
+          raise R07R08CheckError(
+            "input_error",
+            f"arch_oracle_contracts.pipe_controls.{gkey}.program diverges from {b_row}.full_pool.program",
+          )
+        if ext_g["input_sha256"] != base_sc.get("input_sha256"):
+          raise R07R08CheckError(
+            "input_error",
+            f"arch_oracle_contracts.pipe_controls.{gkey}.input_sha256 diverges from {b_row}.full_pool",
+          )
+
+
+def resolve_arch_oracle_row_contract(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, Any]:
+  """Resolve strict external contract for BLOCKER-1 oracle rows (anti-downgrade)."""
+  auth = REQUIRED_ARCH_ORACLE_CONTRACTS.get(row_id)
+  if auth is None:
+    raise R07R08CheckError("input_error", f"unregistered arch_oracle row {row_id!r}")
+  ext_all = arch_spec.get("arch_oracle_contracts")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return copy.deepcopy(auth)
+    raise R07R08CheckError(
+      "input_error",
+      f"strict registration required for {row_id!r}: missing architecture_scope.arch_oracle_contracts "
+      f"(empty arch_spec / unregistered fallback forbidden outside published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"external arch_oracle_contracts missing row {row_id!r}")
+  _validate_external_arch_oracle_contracts(
+    ext_all, builds={}, triple_lmd_contracts=arch_spec.get("triple_lmd_contracts"), require_pins=True
+  )
+  return copy.deepcopy(dict(ext_all[row_id]))
+
+
+def resolve_general_row_contracts(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+  """Resolve strict external contracts for a general/repair/AT-03 row (anti-downgrade)."""
+  auth = REQUIRED_GENERAL_SUBCASE_CONTRACTS.get(row_id)
+  if auth is None:
+    raise R07R08CheckError("input_error", f"R07 unregistered general row {row_id!r}")
+  ext_all = arch_spec.get("subcase_contracts")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return copy.deepcopy(auth)
+    raise R07R08CheckError(
+      "input_error",
+      f"R07 strict registration required for {row_id!r}: missing architecture_scope.subcase_contracts "
+      f"(empty arch_spec / unregistered fallback forbidden outside published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"R07 external subcase_contracts missing row {row_id!r}")
+  _validate_external_subcase_contracts(ext_all, builds={}, require_pins=True)
+  return copy.deepcopy(dict(ext_all[row_id]))
+
+
+def resolve_triple_lmd_row_contract(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, Any]:
+  """Resolve strict external contract for a `triple_lmd_*` row (anti-downgrade)."""
+  auth = REQUIRED_TRIPLE_LMD_CONTRACTS.get(row_id)
+  if auth is None:
+    raise R07R08CheckError("input_error", f"R07 unregistered triple_lmd row {row_id!r}")
+  ext_all = arch_spec.get("triple_lmd_contracts")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return copy.deepcopy(auth)
+    raise R07R08CheckError(
+      "input_error",
+      f"R07 strict registration required for {row_id!r}: missing architecture_scope.triple_lmd_contracts "
+      f"(empty arch_spec / unregistered fallback forbidden outside published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"R07 external triple_lmd_contracts missing row {row_id!r}")
+  _validate_external_triple_lmd_contracts(ext_all, builds={}, require_pins=True)
+  return copy.deepcopy(dict(ext_all[row_id]))
+
+
+def resolve_arch_row_contract(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, Any] | None:
+  """Resolve external `arch_row_contracts[row_id]` (fail-closed outside published historical r3)."""
+  if row_id not in REQUIRED_ARCH_ROW_CONTRACTS:
+    raise R07R08CheckError("input_error", f"unregistered arch_row_contracts row {row_id!r}")
+  ext_all = arch_spec.get("arch_row_contracts")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return None
+    raise R07R08CheckError(
+      "input_error",
+      f"strict registration required for {row_id!r}: missing architecture_scope.arch_row_contracts "
+      f"(empty arch_spec / unregistered fallback forbidden outside published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"external arch_row_contracts missing row {row_id!r}")
+  try:
+    validate_external_arch_row_contracts(ext_all, builds={}, packages=None)
+  except RowContractError as exc:
+    raise R07R08CheckError(exc.verdict, str(exc)) from exc
+  return copy.deepcopy(dict(ext_all[row_id]))
+
+
+def resolve_legacy_row_contract(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, Any] | None:
+  """Resolve external `legacy_contracts[row_id]` (fail-closed outside published historical r3)."""
+  if row_id not in REQUIRED_LEGACY_CONTRACTS:
+    raise R07R08CheckError("input_error", f"unregistered legacy_contracts row {row_id!r}")
+  ext_all = arch_spec.get("legacy_contracts")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return None
+    raise R07R08CheckError(
+      "input_error",
+      f"strict registration required for {row_id!r}: missing architecture_scope.legacy_contracts "
+      f"(empty arch_spec / unregistered fallback forbidden outside published r3 digest "
+      f"{HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"external legacy_contracts missing row {row_id!r}")
+  exp_seal = arch_spec.get("expected_cu_seal_sha256")
+  try:
+    validate_external_legacy_contracts(
+      ext_all, builds={}, expected_cu_seal_sha256=str(exp_seal) if isinstance(exp_seal, str) else None
+    )
+  except RowContractError as exc:
+    raise R07R08CheckError(exc.verdict, str(exc)) from exc
+  return copy.deepcopy(dict(ext_all[row_id]))
+
+
+def resolve_composite_row_ref(row_id: str, arch_spec: Mapping[str, Any]) -> dict[str, Any] | None:
+  """Resolve external `composite_row_refs[row_id]` (fail-closed outside published historical r3)."""
+  if row_id not in REQUIRED_COMPOSITE_ROW_REFS:
+    raise R07R08CheckError("input_error", f"unregistered composite_row_refs row {row_id!r}")
+  ext_all = arch_spec.get("composite_row_refs")
+  if ext_all is None:
+    if is_historical_regrade_arch_spec(arch_spec):
+      return None
+    raise R07R08CheckError(
+      "input_error",
+      f"strict registration required for composite row {row_id!r}: missing "
+      f"architecture_scope.composite_row_refs (unregistered fallback forbidden outside published r3 "
+      f"digest {HISTORICAL_PUBLISHED_R3_WITNESS_SHA256[:12]}...)",
+    )
+  if not isinstance(ext_all, Mapping) or row_id not in ext_all:
+    raise R07R08CheckError("input_error", f"external composite_row_refs missing row {row_id!r}")
+  auth_spec = REQUIRED_COMPOSITE_ROW_REFS[row_id]
+  ext_spec = ext_all[row_id]
+  if not isinstance(ext_spec, Mapping) or dict(ext_spec) != auth_spec:
+    raise R07R08CheckError(
+      "input_error", f"composite_row_refs.{row_id}={ext_spec!r} != authoritative {auth_spec!r}"
+    )
+  return copy.deepcopy(dict(ext_spec))
+
+
+def verify_at04_control_pins(root: Path, pins: Mapping[str, Any]) -> dict[str, Any]:
+  """Verify pre-registered AT-04 refusal policy & live-RTL control inputs against files on disk."""
+  _validate_at04_control_pins(pins)
+  at04_dir = root / "architecture/at04_v4_entry_and_move_ownership"
+  if at04_dir.is_symlink() or not at04_dir.is_dir():
+    raise R07R08CheckError("INCOMPLETE", f"AT-04 control pin check: missing directory {at04_dir}")
+  for fname, want_sha in sorted(pins["policy_artifacts_sha256"].items()):
+    fp = at04_dir / fname
+    if fp.is_symlink():
+      raise R07R08CheckError("input_error", f"AT-04 control pin symlink forbidden: {fp}")
+    if not fp.is_file():
+      raise R07R08CheckError("INCOMPLETE", f"AT-04 control pin missing policy file: {fp}")
+    got_sha = file_sha256(fp)
+    if got_sha != want_sha:
+      raise R07R08CheckError(
+        "input_error", f"AT-04 policy artifact {fname} sha256 {got_sha} != witness pin {want_sha}"
+      )
+  for ctrl_name, in_map in sorted(pins["live_rtl_inputs_sha256"].items()):
+    in_dir = at04_dir / "live_rtl" / ctrl_name / "inputs"
+    if in_dir.is_symlink() or not in_dir.is_dir():
+      raise R07R08CheckError("INCOMPLETE", f"AT-04 control pin missing inputs dir: {in_dir}")
+    for iname, want_sha in sorted(in_map.items()):
+      fp = in_dir / f"{iname}.bin"
+      if fp.is_symlink():
+        raise R07R08CheckError("input_error", f"AT-04 control pin symlink forbidden: {fp}")
+      if not fp.is_file():
+        raise R07R08CheckError("INCOMPLETE", f"AT-04 control pin missing input file: {fp}")
+      got_sha = file_sha256(fp)
+      if got_sha != want_sha:
+        raise R07R08CheckError(
+          "input_error",
+          f"AT-04 control {ctrl_name} input {iname}.bin sha256 {got_sha} != witness pin {want_sha}",
+        )
+  return {
+    "policy_artifacts_pinned": len(pins["policy_artifacts_sha256"]),
+    "live_rtl_controls_pinned": len(pins["live_rtl_inputs_sha256"]),
+  }
+
+
+# ---------------------------------------------------------------------------
+# R07 Real ELF, Binding, Policy, Slot, Manifest & Consumption Enforcement
+# ---------------------------------------------------------------------------
+
+
+def _normalize_slots_by_ctx(raw: Mapping[Any, Any]) -> dict[int, str]:
+  return {int(k): str(v) for k, v in raw.items()}
+
+
+def _trace_value_binding_roots(values: Sequence[Mapping[str, Any]], val_id: int) -> set[int]:
+  """Collect all `binding_in` binding indices reachable from value node `val_id`."""
+  seen: set[int] = set()
+  roots: set[int] = set()
+  stack = [val_id]
+  while stack:
+    vid = stack.pop()
+    if vid in seen:
+      continue
+    seen.add(vid)
+    if not (0 <= vid < len(values)):
+      raise R07R08CheckError("FAIL", f"value node id {vid} out of range (len={len(values)})")
+    node = values[vid]
+    op = str(node.get("op", ""))
+    if op == "binding_in":
+      roots.add(int(node["binding"]))
+    for child in node.get("in") or ():
+      stack.append(int(child))
+  return roots
+
+
+def _decode_vle16_vd(insn_word: int) -> int | None:
+  if (insn_word & 0x7F) == _VLE16_OPCODE and ((insn_word >> 12) & 0x7) == _VLE16_FUNCT3:
+    return (insn_word >> 7) & 0x1F
+  return None
+
+
+def _decode_vsetivli_vl(insn_word: int) -> int | None:
+  if (
+    (insn_word & 0x7F) == _VSETIVLI_OPCODE
+    and ((insn_word >> 12) & 0x7) == _VSETIVLI_FUNCT3
+    and ((insn_word >> 30) & 0x3) == 0x3
+  ):
+    return (insn_word >> 15) & 0x1F
+  return None
+
+
+def _decode_vtfmm_alt_regs(insn_word: int) -> tuple[int, int] | None:
+  """Return `(vs2_a_reg, vs1_b_reg)` for `vtfmm.alt.tvv` (`0x77` opcode, `funct3=0b001`)."""
+  if (insn_word & 0x7F) == _VTFMM_ALT_OPCODE and ((insn_word >> 12) & 0x7) == 0x1:
+    vs1 = (insn_word >> 15) & 0x1F
+    vs2 = (insn_word >> 20) & 0x1F
+    return (vs2, vs1)
+  return None
+
+
+def _elf_has_selector_csr(slot_text: bytes) -> bool:
+  for off in range(0, len(slot_text) - (len(slot_text) % 4), 4):
+    w = struct.unpack_from("<I", slot_text, off)[0]
+    if (w & 0xFFF07FFF) == _SELECTOR_CSR_PATTERN:
+      return True
+  return False
+
+
+def _verify_preload_elf_windows(slot_text: bytes, chain: Mapping[str, Any], label: str) -> None:
+  for side_lbl, b_key, e_key in (("A", "load_a_begin", "load_a_end"), ("B", "load_b_begin", "load_b_end")):
+    beg = int(chain.get(b_key, -1))
+    end = int(chain.get(e_key, -1))
+    if beg < 0 or end <= beg or end > len(slot_text) or (beg % 4) != 0 or (end % 4) != 0:
+      raise R07R08CheckError(
+        "FAIL", f"{label}: invalid PRELOAD {side_lbl} ELF PC window [{beg}, {end}) (text={len(slot_text)})"
+      )
+    vle_count = sum(
+      1
+      for off in range(beg, end, 4)
+      if _decode_vle16_vd(struct.unpack_from("<I", slot_text, off)[0]) is not None
+    )
+    if vle_count <= 0:
+      raise R07R08CheckError(
+        "FAIL", f"{label}: PRELOAD {side_lbl} ELF window [{beg:#x}, {end:#x}) has zero vle16.v instructions"
+      )
+
+
+def verify_general_subcase_pre_regrade(
+  *,
+  row_id: str,
+  sname: str,
+  contract: Mapping[str, Any],
+  scfg: Mapping[str, Any],
+  scen_doc: Mapping[str, Any],
+  launch: V4Launch,
+  cap_dir: Path,
+  lib_path: Path,
+  require_pins: bool = True,
+) -> dict[str, Any]:
+  """Enforce R07 external + real ELF/binding/policy/slot/manifest/input invariants BEFORE regrade."""
+  label = f"{row_id}/{sname}"
+  want_n = int(contract["instances"])
+  want_target = str(contract["target"])
+  want_mode = str(contract["mode"])
+  want_pins = [int(p) for p in contract["pins"]]
+  want_slots = _normalize_slots_by_ctx(contract["slots_by_context"])
+  want_in_names = sorted(str(x) for x in contract["input_names"])
+  want_in_lens = {str(k): int(v) for k, v in contract["input_byte_lengths"].items()}
+  want_out_names = list(contract["output_names"])
+  want_out_lens = {str(k): int(v) for k, v in contract["output_byte_lengths"].items()}
+
+  # 1. Cross-check case_index.json against authoritative contract (NEVER trust case_index!).
+  if int(scfg.get("instances", -1)) != want_n:
+    raise R07R08CheckError("FAIL", f"{label}: case_index instances={scfg.get('instances')} != {want_n}")
+  raw_ospec = scfg.get("oracle_spec")
+  if not isinstance(raw_ospec, Mapping) or str(raw_ospec.get("kind")) != str(contract["oracle_kind"]):
+    raise R07R08CheckError(
+      "FAIL", f"{label}: case_index oracle_spec={raw_ospec!r} != {contract['oracle_kind']!r}"
+    )
+  if "oracle_example" in contract and str(raw_ospec.get("example")) != str(contract["oracle_example"]):
+    raise R07R08CheckError(
+      "FAIL",
+      f"{label}: case_index oracle_spec.example={raw_ospec.get('example')!r} "
+      f"!= {contract['oracle_example']!r}",
+    )
+  if [int(p) for p in (raw_ospec.get("pins") or ())] != want_pins:
+    raise R07R08CheckError("FAIL", f"{label}: case_index oracle_spec.pins != {want_pins}")
+  if scfg.get("extra_checker") != contract.get("extra_checker"):
+    raise R07R08CheckError(
+      "FAIL", f"{label}: extra_checker={scfg.get('extra_checker')!r} != {contract.get('extra_checker')!r}"
+    )
+  if "order_direction" in contract and scfg.get("expected_order") != contract["order_direction"]:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: expected_order={scfg.get('expected_order')!r} != {contract['order_direction']!r}"
+    )
+  if contract.get("require_dual_overlap") is True and scfg.get("require_dual_overlap") is not True:
+    raise R07R08CheckError("FAIL", f"{label}: weakened require_dual_overlap != True")
+  if scfg.get("forbid_intermediate_l2_writes", True) is not True:
+    raise R07R08CheckError("FAIL", f"{label}: weakened forbid_intermediate_l2_writes != True")
+  if list(scfg.get("expected_outputs") or ()) != want_out_names:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: case_index expected_outputs={scfg.get('expected_outputs')} != {want_out_names}"
+    )
+  if scfg.get("expected_chain_macs") is not None:
+    want_ci_macs = {f"{c}:0": dict(contract["chain_macs"]) for c in want_pins}
+    if scfg.get("expected_chain_macs") != want_ci_macs:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label}: case_index expected_chain_macs={scfg.get('expected_chain_macs')} != {want_ci_macs}",
+      )
+
+  # 2. Authenticate scenario YAML & compiled V4Launch (target, mode, pins, slots, inputs, outputs).
+  if str(scen_doc.get("target")) != want_target:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: scenario target={scen_doc.get('target')!r} != {want_target!r}"
+    )
+  if str(scen_doc.get("mode")) != want_mode:
+    raise R07R08CheckError("FAIL", f"{label}: scenario mode={scen_doc.get('mode')!r} != {want_mode!r}")
+  if list(launch.plan.pins) != want_pins:
+    raise R07R08CheckError("FAIL", f"{label}: scenario pins={list(launch.plan.pins)} != {want_pins}")
+  if dict(launch.plan.slots_by_context) != want_slots:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: scenario slots_by_context={launch.plan.slots_by_context} != {want_slots}"
+    )
+  if sorted(launch.inputs.keys()) != want_in_names:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: scenario inputs {sorted(launch.inputs)} != required {want_in_names}"
+    )
+
+  # Derive exact writable outputs directly from compiled v4 program bindings!
+  comp_outs_by_ctx = output_bindings(launch.program)
+  comp_outs: dict[str, Any] = {}
+  for ctx_i, ctx_map in comp_outs_by_ctx.items():
+    for oname, binfo in ctx_map.items():
+      full_lbl = oname if oname.startswith(f"ctx{ctx_i}_") else f"ctx{ctx_i}_{oname}"
+      comp_outs[full_lbl] = binfo
+  got_out_names = sorted(comp_outs.keys())
+  if got_out_names != sorted(want_out_names):
+    raise R07R08CheckError(
+      "FAIL", f"{label}: compiled writable bindings {got_out_names} != required {sorted(want_out_names)}"
+    )
+  for oname, binfo in comp_outs.items():
+    local_nm = oname.split("_", 1)[1] if oname.startswith("ctx") and "_" in oname else oname
+    if local_nm not in want_out_lens or int(binfo.size_bytes) != want_out_lens[local_nm]:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label}: compiled output {oname} size_bytes={binfo.size_bytes} "
+        f"!= required {want_out_lens.get(local_nm)}",
+      )
+
+  # Verify input byte lengths & optional selector / input_sha256 pins.
+  actual_in_shas = {k: _sha256_bytes(v) for k, v in launch.inputs.items()}
+  for fname, raw_b in launch.inputs.items():
+    local_nm = fname.split("_", 1)[1] if fname.startswith("ctx") and "_" in fname else fname
+    if local_nm not in want_in_lens or len(raw_b) != want_in_lens[local_nm]:
+      raise R07R08CheckError(
+        "FAIL", f"{label}: input {fname} length={len(raw_b)} != required {want_in_lens.get(local_nm)}"
+      )
+  if "selector_u16" in contract:
+    got_sel = struct.unpack("<H", launch.inputs["S"])[0]
+    if got_sel != int(contract["selector_u16"]):
+      raise R07R08CheckError(
+        "FAIL", f"{label}: selector S={got_sel} != required {contract['selector_u16']}"
+      )
+  if require_pins or "input_sha256" in contract:
+    if "input_sha256" not in contract:
+      raise R07R08CheckError("input_error", f"{label}: missing required external input_sha256 pin")
+    _validate_input_sha_pin(contract["input_sha256"], want_in_names, label)
+    for k, want_sha in contract["input_sha256"].items():
+      if actual_in_shas.get(k) != want_sha:
+        raise R07R08CheckError(
+          "input_error", f"{label}: input {k} sha256 {actual_in_shas.get(k)} != witness pin {want_sha}"
+        )
+
+  # 3. Verify real ELF, policy chains, chain_inputs, values DAG, and bindings on every executed slot.
+  want_sources = list(contract["chain_sources"])
+  want_roles = [tuple(r) for r in contract["chain_input_roles"]]
+  want_fgs = list(contract["chain_first_groups"])
+  want_fams = list(contract["chain_families"])
+  want_banks = sorted(int(b) for b in contract["am_banks"])
+  want_seeds = int(contract["seed_count"])
+  want_macs = {int(k): int(v) for k, v in contract["chain_macs"].items()}
+
+  slot_meta = launch.dual_slot_verification["slots"]
+  if slot_meta["A"]["elf_sha256"] == slot_meta["B"]["elf_sha256"]:
+    raise R07R08CheckError("FAIL", f"{label}: dual-slot release A and B ELFs must be distinct")
+  if slot_meta["A"]["package_hash"] == slot_meta["B"]["package_hash"]:
+    raise R07R08CheckError("FAIL", f"{label}: dual-slot release A and B package_hash must be distinct")
+  local_scratch_spans_by_slot: dict[str, list[tuple[int, int]]] = {}
+  preload_view_spans_by_slot: dict[str, dict[tuple[int, str], tuple[int, int, str]]] = {}
+
+  # BLOCKER-3: verify BOTH real slots A and B even when only one slot executes!
+  for slot in ("A", "B"):
+    pkg = launch.program.release.packages[slot]
+    (kernel,) = pkg.view["binding_manifest"]["kernels"]
+    pol = kernel["setup_policy"]
+    slot_text = bytes(pkg.text)
+
+    if pol.get("schema") != "cn_cu_setup_policy/v4":
+      raise R07R08CheckError("input_error", f"{label} slot {slot}: non-v4 policy {pol.get('schema')!r}")
+
+    # Verify bindings in policy match required input/output binding schemas.
+    pol_in = {b["name"]: int(b["byte_length"]) for b in pol["bindings"] if b["access"] == "r"}
+    pol_out = {b["name"]: int(b["byte_length"]) for b in pol["bindings"] if b["access"] == "w"}
+    if pol_in != want_in_lens:
+      raise R07R08CheckError(
+        "FAIL", f"{label} slot {slot}: policy read bindings {pol_in} != {want_in_lens}"
+      )
+    if pol_out != want_out_lens:
+      raise R07R08CheckError(
+        "FAIL", f"{label} slot {slot}: policy write bindings {pol_out} != {want_out_lens}"
+      )
+
+    # Verify chains, sources, families, first_group, banks, and ELF SELECT/PRELOAD windows.
+    chains = list(pol.get("chains") or ())
+    chain_inputs = list(pol.get("chain_inputs") or ())
+    chain_actions = [a for a in pol.get("actions") or () if a.get("kind") == "chain"]
+    if len(chains) != len(want_sources) or len(chain_inputs) != len(want_roles):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} slot {slot}: policy has {len(chains)} chains / {len(chain_inputs)} chain_inputs "
+        f"!= required {len(want_sources)}",
+      )
+    if len(chain_actions) != want_seeds:
+      raise R07R08CheckError(
+        "FAIL", f"{label} slot {slot}: chain actions {len(chain_actions)} != required seeds {want_seeds}"
+      )
+    got_banks = sorted({int(a["bank"]) for a in chain_actions})
+    if got_banks != want_banks:
+      raise R07R08CheckError("FAIL", f"{label} slot {slot}: policy banks {got_banks} != {want_banks}")
+
+    if want_n == 1 and _elf_has_selector_csr(slot_text):
+      raise R07R08CheckError("FAIL", f"{label} slot {slot}: N=1 ELF must not contain SELECT CSR")
+    if want_n >= 2 and chains and not _elf_has_selector_csr(slot_text):
+      raise R07R08CheckError("FAIL", f"{label} slot {slot}: MULTI matrix ELF missing SELECT CSR")
+
+    # Classify Frame spans from inbound/outbound move actions vs scratch views.
+    in_move_spans: dict[int, tuple[int, int]] = {}
+    out_move_spans: list[tuple[int, int]] = []
+    for act in pol.get("actions") or ():
+      if act.get("kind") != "move":
+        continue
+      span = (int(act["frame_offset"]), int(act["frame_offset"]) + int(act["byte_length"]))
+      if act.get("direction") == "l2_to_frame":
+        in_move_spans[int(act["binding"])] = span
+      elif act.get("direction") == "frame_to_l2":
+        out_move_spans.append(span)
+
+    all_ext_spans = list(in_move_spans.values()) + out_move_spans
+    views = list(pol.get("views") or ())
+    scratch_spans: list[tuple[int, int]] = []
+    for vw in views:
+      vspan = (int(vw["offset"]), int(vw["offset"]) + int(vw["byte_length"]))
+      if not any(max(vspan[0], e[0]) < min(vspan[1], e[1]) for e in all_ext_spans):
+        if vspan not in scratch_spans:
+          scratch_spans.append(vspan)
+    local_scratch_spans_by_slot[slot] = sorted(scratch_spans)
+    pl_views: dict[tuple[int, str], tuple[int, int, str]] = {}
+
+    values = list(pol.get("values") or ())
+    bname_by_idx = {i: str(b["name"]) for i, b in enumerate(pol["bindings"])}
+    for ci, (ch, cin) in enumerate(zip(chains, chain_inputs, strict=True)):
+      got_src = str(ch.get("source"))
+      if got_src != want_sources[ci]:
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: source={got_src!r} != required {want_sources[ci]!r}"
+        )
+      got_role = (str(cin.get("a_src")), str(cin.get("b_src")))
+      if got_role != want_roles[ci]:
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: chain_inputs={got_role} != required {want_roles[ci]}"
+        )
+      if str(ch.get("family")) != str(want_fams[ci]):
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: family={ch.get('family')!r} != {want_fams[ci]!r}"
+        )
+      m_act = int(ch["m_mask"]).bit_count() if "m_mask" in ch else int(ch["m"])
+      n_act = int(ch["n_mask"]).bit_count() if "n_mask" in ch else int(ch["n"])
+      pol_macs = m_act * n_act * int(ch["k"])
+      if pol_macs != want_macs.get(ci):
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: policy MACs {pol_macs} != {want_macs.get(ci)}"
+        )
+
+      # Verify values DAG matches local vs external input role (no raw external posing as local!).
+      for side_lbl, vid_key, src_key in (("A", "a", "a_src"), ("B", "b", "b_src")):
+        vid = int(cin[vid_key])
+        vnode = values[vid]
+        vop = str(vnode.get("op", ""))
+        src_kind = str(cin[src_key])
+        if src_kind == "external":
+          if vop != "binding_in":
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} slot {slot} chain {ci} side {side_lbl}: external role must reference "
+              f"binding_in, got op={vop!r}",
+            )
+          if row_id == "gen_matmul_rvv_left_and_right_vrf_preload":
+            bname = bname_by_idx.get(int(vnode["binding"]))
+            if bname != side_lbl:
+              raise R07R08CheckError(
+                "FAIL", f"{label} chain {ci} side {side_lbl}: external binding {bname!r} != {side_lbl!r}"
+              )
+        else:
+          if vop == "binding_in":
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} slot {slot} chain {ci} side {side_lbl}: local role cannot reference raw binding_in",
+            )
+          if row_id == "gen_matmul_rvv_left_and_right_vrf_preload":
+            roots = {bname_by_idx.get(bi) for bi in _trace_value_binding_roots(values, vid)}
+            if roots != {side_lbl}:
+              raise R07R08CheckError(
+                "FAIL",
+                f"{label} chain {ci} side {side_lbl}: local value DAG roots {roots} != {{{side_lbl!r}}}",
+              )
+
+      if got_src == "preload":
+        if want_fgs[ci] is not None and int(ch.get("first_group", -1)) != int(want_fgs[ci]):
+          raise R07R08CheckError(
+            "FAIL", f"{label} slot {slot} chain {ci}: first_group={ch.get('first_group')} != {want_fgs[ci]}"
+          )
+        _verify_preload_elf_windows(slot_text, ch, f"{label} slot {slot} chain {ci}")
+        for side_lbl, vw_key, src_key in (("A", "a_view", "a_src"), ("B", "b_view", "b_src")):
+          vw = views[int(ch[vw_key])]
+          vspan = (int(vw["offset"]), int(vw["offset"]) + int(vw["byte_length"]))
+          src_kind = str(cin[src_key])
+          overlaps_ext = any(max(vspan[0], e[0]) < min(vspan[1], e[1]) for e in in_move_spans.values())
+          if src_kind == "local" and overlaps_ext:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} slot {slot} chain {ci} side {side_lbl}: local PRELOAD view {vspan} "
+              f"overlaps external inbound move {in_move_spans}",
+            )
+          if src_kind == "external" and not overlaps_ext:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} slot {slot} chain {ci} side {side_lbl}: external PRELOAD view {vspan} "
+              f"does not match any inbound move {in_move_spans}",
+            )
+          pl_views[(ci, side_lbl)] = (vspan[0], vspan[1], src_kind)
+      else:
+        for forbidden_pl in ("load_a_begin", "load_b_begin", "a_view", "b_view"):
+          if forbidden_pl in ch:
+            raise R07R08CheckError(
+              "FAIL", f"{label} slot {slot} chain {ci}: VRF chain carries PRELOAD key {forbidden_pl!r}"
+            )
+    preload_view_spans_by_slot[slot] = pl_views
+
+  # 4. Verify external witness dual-slot A/B program pins & capture manifest consistency (both sides!).
+  prog_pin = contract.get("program")
+  if require_pins or prog_pin is not None:
+    if prog_pin is None:
+      raise R07R08CheckError("input_error", f"{label}: missing required external program pin")
+    _validate_program_pin(prog_pin, executed_slots=("A", "B"), label=label)
+    for s in ("A", "B"):
+      sp = prog_pin["slots"][s]
+      sm = slot_meta[s]
+      want_rel = sp.get("release_yaml_sha256", prog_pin.get("release_yaml_sha256"))
+      want_frz = sp.get("slot_freeze_sha256", prog_pin.get("slot_freeze_sha256"))
+      if sm["release_sha256"] != want_rel:
+        raise R07R08CheckError(
+          "input_error",
+          f"{label} slot {s}: release_yaml_sha256 {sm['release_sha256']} != witness pin {want_rel}",
+        )
+      if sm["slot_freeze_sha256"] != want_frz:
+        raise R07R08CheckError(
+          "input_error",
+          f"{label} slot {s}: slot_freeze_sha256 {sm['slot_freeze_sha256']} != witness pin {want_frz}",
+        )
+      for fld in ("elf_sha256", "package_hash", "text_sha256", "progress_sha256"):
+        if fld in sp and sm[fld] != sp[fld]:
+          raise R07R08CheckError(
+            "input_error", f"{label} slot {s}: {fld} {sm[fld]} != witness pin {sp[fld]}"
+          )
+      pkg = launch.program.release.packages[s]
+      (kernel,) = pkg.view["binding_manifest"]["kernels"]
+      got_psha = sha256_hex(canonical_bytes(_to_plain_json(kernel["setup_policy"])))
+      if got_psha != sp["policy_sha256"]:
+        raise R07R08CheckError(
+          "input_error", f"{label} slot {s}: policy_sha256 {got_psha} != witness pin {sp['policy_sha256']}"
+        )
+
+  lib_sha = file_sha256(lib_path)
+  for side in ("normal", "passive"):
+    man_p = cap_dir / side / "manifest.json"
+    if not man_p.is_file():
+      raise R07R08CheckError("INCOMPLETE", f"{label}: missing {side}/manifest.json")
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    if man.get("library_sha256") != lib_sha:
+      raise R07R08CheckError(
+        "input_error", f"{label} {side}: manifest library_sha256 {man.get('library_sha256')} != {lib_sha}"
+      )
+    if man.get("inputs_sha256") != actual_in_shas:
+      raise R07R08CheckError("FAIL", f"{label} {side}: manifest inputs_sha256 != scenario/disk inputs")
+    man_elf = man.get("elf_sha256")
+    if not isinstance(man_elf, Mapping):
+      raise R07R08CheckError("input_error", f"{label} {side}: manifest missing elf_sha256 mapping")
+    for s in ("A", "B"):
+      if man_elf.get(s) != slot_meta[s]["elf_sha256"]:
+        raise R07R08CheckError("input_error", f"{label} {side}: manifest elf_sha256[{s}] != release ELF")
+
+  return {
+    "elf_sha256": {s: slot_meta[s]["elf_sha256"] for s in ("A", "B")},
+    "inputs_sha256": actual_in_shas,
+    "local_scratch_spans_by_slot": local_scratch_spans_by_slot,
+    "preload_view_spans_by_slot": preload_view_spans_by_slot,
+  }
+
+
+def build_general_check_expectations(
+  contract: Mapping[str, Any],
+) -> tuple[
+  dict[tuple[int, int], dict[int, int]],
+  dict[tuple[int, int], int],
+  dict[tuple[int, int], set[int]],
+  dict[tuple[int, int], str],
+  dict[tuple[int, int], dict[str, Any]] | None,
+]:
+  """Build strict per-owner expectations passed directly to `check_v4_general_pair`."""
+  pins = [int(p) for p in contract["pins"]]
+  slots = _normalize_slots_by_ctx(contract["slots_by_context"])
+  macs_single = {int(k): int(v) for k, v in contract["chain_macs"].items()}
+  seeds_single = int(contract["seed_count"])
+  banks_single = {int(b) for b in contract["am_banks"]}
+
+  exp_macs = {(c, 0): dict(macs_single) for c in pins}
+  exp_seeds = {(c, 0): seeds_single for c in pins}
+  exp_banks = {(c, 0): set(banks_single) for c in pins}
+  exp_slots = {(c, 0): slots[c] for c in pins}
+
+  exp_preload: dict[tuple[int, int], dict[str, Any]] | None = None
+  pl = contract.get("preload_locks")
+  if isinstance(pl, Mapping):
+    spec = {
+      "sides": dict(pl["sides"]),
+      "expected_locks": int(pl["lock_count"]),
+      "expect_ordinary_vle_bypass": bool(pl.get("require_ordinary_vle_bypass", False)),
+    }
+    exp_preload = {(c, 0): dict(spec) for c in pins}
+  return exp_macs, exp_seeds, exp_banks, exp_slots, exp_preload
+
+
+def verify_general_subcase_consumption_post_regrade(
+  *,
+  row_id: str,
+  sname: str,
+  contract: Mapping[str, Any],
+  pre_meta: Mapping[str, Any],
+  launch: V4Launch,
+  cap_dir: Path,
+  rep: Mapping[str, Any],
+) -> dict[str, Any]:
+  """Verify real VRF vs PRELOAD consumption, source locks, and local scratch RAW in streams."""
+  label = f"{row_id}/{sname}"
+  pins = [int(p) for p in contract["pins"]]
+  slots = _normalize_slots_by_ctx(contract["slots_by_context"])
+  chain_sources = list(contract["chain_sources"])
+  chain_macs = {int(k): int(v) for k, v in contract["chain_macs"].items()}
+  want_vrf_total = sum(chain_macs[ci] for ci, src in enumerate(chain_sources) if src == "vrf")
+  want_preload_total = sum(chain_macs[ci] for ci, src in enumerate(chain_sources) if src == "preload")
+
+  mac_acc = rep["general_check"]["mac_accounting"]
+  pjoin = mac_acc["physical_join"]
+  sl_summary = rep["probe_bundle"]["streams"].get("source_locks") or {}
+
+  for c in pins:
+    okey = f"ctx{c}_gen0"
+    got_vrf = int(mac_acc["per_owner_vrf_mac_total"].get(okey, -1))
+    got_pre = int(mac_acc["per_owner_preload_mac_total"].get(okey, -1))
+    if got_vrf != want_vrf_total or got_pre != want_preload_total:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} {okey}: VRF/PRELOAD MAC split mismatch: got (vrf={got_vrf}, preload={got_pre}) "
+        f"!= required (vrf={want_vrf_total}, preload={want_preload_total})",
+      )
+
+  pl_contract = contract.get("preload_locks")
+  if isinstance(pl_contract, Mapping):
+    if "l_beats" in pl_contract and int(pjoin["l_beats"]) != int(pl_contract["l_beats"]):
+      raise R07R08CheckError(
+        "FAIL", f"{label}: physical_join l_beats={pjoin['l_beats']} != {pl_contract['l_beats']}"
+      )
+    if int(pjoin["l_beats"]) <= 0:
+      raise R07R08CheckError("FAIL", f"{label}: PRELOAD subcase has zero authenticated L beats")
+    # Check local_frame locks never forge a non-zero move_txn, and external_move locks match real
+    # inbound MFE move submits whose Frame span covers the policy's PRELOAD view!
+    mfe_in_spans: dict[tuple[int, int], tuple[int, int]] = {}
+    probe_dir = cap_dir / "passive/probe"
+    req = _load_probe_req(probe_dir)
+    for mrow in iter_v4_probe_stream(
+      probe_dir / "mfe_w6.jsonl",
+      stream="mfe_w6",
+      request_bounds=req["streams"]["mfe_w6"],
+      run=str(rep["probe_bundle"]["run"]),
+      instances=int(contract["instances"]),
+      last_edge=int(rep["probe_bundle"]["last_edge"]),
+    ):
+      if mrow.get("event_kind") == "submit" and mrow.get("direction") == "inbound":
+        ow = mrow.get("owner")
+        if isinstance(ow, Mapping):
+          mfe_in_spans[(int(ow["ctx_slot"]), int(str(mrow["txn_id"]), 16))] = (
+            int(mrow["frame_offset"]),
+            int(mrow["frame_offset"]) + int(mrow["byte_length"]),
+          )
+    pl_views_by_slot = pre_meta["preload_view_spans_by_slot"]
+    for c in pins:
+      okey = f"ctx{c}_gen0"
+      slot_views = pl_views_by_slot.get(slots[c], {})
+      entries = list((sl_summary.get("verified_locks_by_owner") or {}).get(okey, ()))
+      for ent in entries:
+        pkind, _ltok, side_lbl, txn_tok = ent.split(":")
+        txn_val = int(txn_tok.removeprefix("txn"), 16)
+        if pkind == "local_frame":
+          if txn_val != 0:
+            raise R07R08CheckError(
+              "FAIL", f"{label} {okey}: local_frame lock forged non-zero move_txn ({ent})"
+            )
+        elif pkind == "external_move":
+          mspan = mfe_in_spans.get((c, txn_val))
+          if mspan is None:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} {okey}: external_move lock {ent} references unknown inbound MFE txn {txn_val:#x}",
+            )
+          side_ext_views = [
+            (v0, v1)
+            for (_ci, slbl), (v0, v1, sk) in slot_views.items()
+            if slbl == side_lbl and sk == "external"
+          ]
+          if side_ext_views and not any(mspan[0] <= v0 and v1 <= mspan[1] for v0, v1 in side_ext_views):
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} {okey}: external_move lock {ent} MFE span {mspan} does not cover "
+              f"side {side_lbl} PRELOAD views {side_ext_views}",
+            )
+  else:
+    if int(pjoin["l_beats"]) != 0:
+      raise R07R08CheckError(
+        "FAIL", f"{label}: non-PRELOAD subcase unexpectedly observed l_beats={pjoin['l_beats']}"
+      )
+    if int(sl_summary.get("last_reader_closes", 0)) != 0:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label}: non-PRELOAD subcase unexpectedly observed last_reader_closes="
+        f"{sl_summary.get('last_reader_closes')}",
+      )
+    if any((sl_summary.get("verified_locks_by_owner") or {}).values()):
+      raise R07R08CheckError(
+        "FAIL", f"{label}: non-PRELOAD subcase unexpectedly observed PRELOAD locks: {sl_summary}"
+      )
+
+  # For VRF local-operand cells (and PRELOAD local-operand cells), prove local scratch Frame spans
+  # were actually written locally (vec/scalar write) and read back before MAC via W4!
+  vrf_local_sides = list(contract.get("vrf_local_sides") or ())
+  preload_local_count = (
+    sum(1 for v in pl_contract["sides"].values() if v == "local_frame")
+    if isinstance(pl_contract, Mapping)
+    else 0
+  )
+  if vrf_local_sides or preload_local_count > 0:
+    _verify_local_scratch_w4_consumption(
+      label=label,
+      cap_dir=cap_dir,
+      instances=int(contract["instances"]),
+      rep=rep,
+      pins=pins,
+      slots=slots,
+      scratch_spans_by_slot=pre_meta["local_scratch_spans_by_slot"],
+      expected_local_count=len(vrf_local_sides) if vrf_local_sides else preload_local_count,
+      expect_preload=isinstance(pl_contract, Mapping),
+    )
+
+  return {
+    "vrf_mac_total": want_vrf_total,
+    "preload_mac_total": want_preload_total,
+    "l_beats": int(pjoin["l_beats"]),
+    "m_beats": int(pjoin["m_beats"]),
+    "d_beats": int(pjoin["d_beats"]),
+    "e2_parents": int(pjoin["e2_parents"]),
+    "source_locks_closed": int(sl_summary.get("last_reader_closes", 0)),
+  }
+
+
+def _load_probe_req(probe_dir: Path) -> dict[str, Any]:
+  req_p = probe_dir / "probe_request.json"
+  if not req_p.is_file():
+    req_p = probe_dir / "request.json"
+  if not req_p.is_file():
+    raise R07R08CheckError("INCOMPLETE", f"missing probe request JSON in {probe_dir}")
+  return json.loads(req_p.read_text(encoding="utf-8"))
+
+
+def _verify_local_scratch_w4_consumption(
+  *,
+  label: str,
+  cap_dir: Path,
+  instances: int,
+  rep: Mapping[str, Any],
+  pins: Sequence[int],
+  slots: Mapping[int, str],
+  scratch_spans_by_slot: Mapping[str, Sequence[tuple[int, int]]],
+  expected_local_count: int,
+  expect_preload: bool,
+) -> None:
+  probe_dir = cap_dir / "passive/probe"
+  req = _load_probe_req(probe_dir)
+  run_id = str(rep["probe_bundle"]["run"])
+  last_edge = int(rep["probe_bundle"]["last_edge"])
+
+  writes_by_ctx_span: dict[tuple[int, tuple[int, int]], int] = defaultdict(int)
+  reads_by_ctx_span: dict[tuple[int, tuple[int, int]], set[str]] = defaultdict(set)
+  write_max_edge: dict[tuple[int, tuple[int, int]], int] = {}
+  read_min_edge: dict[tuple[int, tuple[int, int]], int] = {}
+
+  for row in iter_v4_probe_stream(
+    probe_dir / "w4_payload.jsonl",
+    stream="w4_payload",
+    request_bounds=req["streams"]["w4_payload"],
+    run=run_id,
+    instances=instances,
+    last_edge=last_edge,
+  ):
+    ow = row.get("owner")
+    if not isinstance(ow, Mapping):
+      continue
+    ctx = int(ow["ctx_slot"])
+    if ctx not in slots:
+      continue
+    pk = str(row.get("path_kind", ""))
+    addr = int(row.get("addr", 0))
+    if addr < FRAME_CPU_BASE:
+      continue
+    foff = addr - FRAME_CPU_BASE
+    spans = scratch_spans_by_slot.get(slots[ctx], ())
+    matched = next((sp for sp in spans if sp[0] <= foff < sp[1]), None)
+    if matched is None:
+      continue
+    edge = int(row["edge"])
+    key = (ctx, matched)
+    if pk in ("vec_req", "scalar_req") and int(str(row["byte_enable"]), 16) != 0:
+      writes_by_ctx_span[key] += int(str(row["byte_enable"]), 16).bit_count()
+      write_max_edge[key] = max(write_max_edge.get(key, -1), edge)
+    elif pk == "vec_rsp" and int(row.get("visible", 0)) == 0:
+      pkind = str(row.get("producer_kind", ""))
+      reads_by_ctx_span[key].add(pkind)
+      read_min_edge[key] = min(read_min_edge.get(key, 10**18), edge)
+
+  want_pkind = "local_frame" if expect_preload else "bypass"
+  for c in pins:
+    spans = list(scratch_spans_by_slot.get(slots[c], ()))
+    if len(spans) < expected_local_count:
+      raise R07R08CheckError(
+        "FAIL", f"{label} ctx{c}: expected >= {expected_local_count} local scratch view(s), found {spans}"
+      )
+    consumed_spans = 0
+    for sp in spans:
+      key = (c, sp)
+      wbytes = writes_by_ctx_span.get(key, 0)
+      rkinds = reads_by_ctx_span.get(key, set())
+      if wbytes <= 0 or want_pkind not in rkinds:
+        continue
+      if read_min_edge.get(key, -1) <= write_max_edge.get(key, 10**18):
+        continue
+      consumed_spans += 1
+    if consumed_spans < expected_local_count:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} ctx{c}: local scratch W4 write->{want_pkind} read proof failed: "
+        f"verified {consumed_spans}/{expected_local_count} spans (writes={dict(writes_by_ctx_span)}, "
+        f"reads={dict(reads_by_ctx_span)})",
+      )
+
+
+def verify_general_row_cross_subcase_invariants(
+  *,
+  row_id: str,
+  pre_by_sub: Mapping[str, Mapping[str, Any]],
+  cap_by_sub: Mapping[str, Path],
+  inputs_by_sub: Mapping[str, Mapping[str, bytes]],
+  flags_by_sub: Mapping[str, Mapping[int, tuple[int, int]]],
+  tail_by_sub: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+  """Enforce row-level cross-subcase invariants (6-cell distinctness, dyn2order same ELF, R08 contrast)."""
+  if row_id == "gen_matmul_rvv_left_and_right_vrf_preload":
+    seen_elf_a: dict[str, str] = {}
+    for sname, pm in sorted(pre_by_sub.items()):
+      ea = str(pm["elf_sha256"]["A"])
+      if ea in seen_elf_a:
+        raise R07R08CheckError(
+          "FAIL", f"{row_id}: 6-cell subcases {seen_elf_a[ea]!r} and {sname!r} share identical ELF {ea}"
+        )
+      seen_elf_a[ea] = sname
+    return {"distinct_six_cell_elfs": len(seen_elf_a)}
+
+  if row_id == "repair_p1_01_dynamic_order_and_select":
+    pq_elf = pre_by_sub["order_pq"]["elf_sha256"]
+    qp_elf = pre_by_sub["order_qp"]["elf_sha256"]
+    if pq_elf != qp_elf:
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}: order_pq and order_qp must execute the exact same ELF ({pq_elf} != {qp_elf})"
+      )
+    for k in ("P", "Q"):
+      if inputs_by_sub["order_pq"][k] != inputs_by_sub["order_qp"][k]:
+        raise R07R08CheckError("FAIL", f"{row_id}: order_pq and order_qp input {k} diverged")
+    if inputs_by_sub["order_pq"]["S"] == inputs_by_sub["order_qp"]["S"]:
+      raise R07R08CheckError("FAIL", f"{row_id}: order_pq and order_qp selector S must differ")
+    return {"same_elf_verified": True}
+
+  if row_id == "gen_non_square_two_axis_and_tail_12x11x5":
+    # 1. Clean 12x11x5 vs active-sNaN 12x11x5 contrast: SAME ELF, SAME B, A differs ONLY by active 0x7f81,
+    #    VME flags strictly 0 -> NV(0x10)!
+    clean_elf = pre_by_sub["tail_12x11x5"]["elf_sha256"]
+    act_elf = pre_by_sub["tail_12x11x5_active_snan"]["elf_sha256"]
+    if clean_elf != act_elf:
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}: tail_12x11x5 and tail_12x11x5_active_snan must use the exact same ELF"
+      )
+    if inputs_by_sub["tail_12x11x5"]["B"] != inputs_by_sub["tail_12x11x5_active_snan"]["B"]:
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}: tail_12x11x5 and tail_12x11x5_active_snan input B must match"
+      )
+    a_clean = struct.unpack("<60H", inputs_by_sub["tail_12x11x5"]["A"])
+    a_act = struct.unpack("<60H", inputs_by_sub["tail_12x11x5_active_snan"]["A"])
+    b_clean = struct.unpack("<55H", inputs_by_sub["tail_12x11x5"]["B"])
+    if any((w & 0x7FFF) > 0x7F80 for w in a_clean) or any((w & 0x7FFF) > 0x7F80 for w in b_clean):
+      raise R07R08CheckError("FAIL", f"{row_id}: tail_12x11x5 clean inputs unexpectedly contain NaN")
+    diffs = [(i, a_clean[i], a_act[i]) for i in range(60) if a_clean[i] != a_act[i]]
+    if not diffs or not all(v_act == BF16_SNAN_U16 for _i, _vc, v_act in diffs):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{row_id}: tail_12x11x5_active_snan input A must differ from clean strictly by "
+        f"active 0x7f81 sNaN: diffs={diffs}",
+      )
+    clean_vme = flags_by_sub["tail_12x11x5"][0][0]
+    act_vme = flags_by_sub["tail_12x11x5_active_snan"][0][0]
+    if clean_vme != 0 or (act_vme & VME_NV_FLAG_BIT) == 0:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{row_id}: R08 active-NV contrast failed: clean vme_flags={clean_vme} (want 0), "
+        f"active_snan vme_flags={act_vme} (want NV bit 0x10 set)",
+      )
+    # 2. A1 split: tail_12x11x5 (5xTK1) and tail_16x16x5_221 (2+2+1) MUST be distinct captures/ELFs.
+    elf_221 = pre_by_sub["tail_16x16x5_221"]["elf_sha256"]
+    if elf_221 == clean_elf:
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}: tail_12x11x5 and tail_16x16x5_221 must not share the same ELF"
+      )
+    if (cap_by_sub["tail_12x11x5"] / "passive/manifest.json").resolve() == (
+      cap_by_sub["tail_16x16x5_221"] / "passive/manifest.json"
+    ).resolve():
+      raise R07R08CheckError("FAIL", f"{row_id}: two geometries cannot alias the same capture")
+    return {
+      "active_snan_contrast": {
+        "same_elf": True,
+        "injected_a_indices": [d[0] for d in diffs],
+        "clean_vme_flags": clean_vme,
+        "active_snan_vme_flags": act_vme,
+      },
+      "a1_split_geometries_distinct": True,
+      "tail_schedules": {k: v["tk_schedule"] for k, v in sorted(tail_by_sub.items()) if "tk_schedule" in v},
+    }
+  return {}
+
+
+# ---------------------------------------------------------------------------
+# R07 Triple-LMD Roster & Real Package/Manifest Validation
+# ---------------------------------------------------------------------------
+
+
+def validate_triple_lmd_case_index_and_manifests(
+  *,
+  root: Path,
+  row_id: str,
+  row_spec: Mapping[str, Any],
+  arch_spec: Mapping[str, Any],
+  meta: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+  """Forbid empty/unknown/weakened `triple_lmd` subcases and verify roster against contract."""
+  contract = resolve_triple_lmd_row_contract(row_id, arch_spec)
+  want_n = int(contract["instances"])
+  want_req = list(contract["required_instances"])
+  if list(row_spec.get("required_instances") or ()) != want_req:
+    raise R07R08CheckError("input_error", f"{row_id}: row_spec required_instances != contract {want_req}")
+  if int(meta.get("instances", -1)) != want_n:
+    raise R07R08CheckError("FAIL", f"{row_id}: case_index instances={meta.get('instances')} != {want_n}")
+
+  raw_subs = meta.get("subcases")
+  if not isinstance(raw_subs, Mapping) or not raw_subs:
+    raise R07R08CheckError("FAIL", f"{row_id}: R07 empty or missing triple_lmd subcases")
+  want_subs = contract["subcases"]
+  if set(raw_subs.keys()) != set(want_subs.keys()):
+    raise R07R08CheckError(
+      "FAIL",
+      f"{row_id}: R07 triple_lmd subcase roster mismatch: "
+      f"missing={sorted(set(want_subs) - set(raw_subs))}, "
+      f"extra={sorted(set(raw_subs) - set(want_subs))}",
+    )
+
+  validated_subs: dict[str, dict[str, Any]] = {}
+  for sname, sc_want in want_subs.items():
+    scfg = raw_subs[sname]
+    if not isinstance(scfg, Mapping):
+      raise R07R08CheckError("FAIL", f"{row_id}/{sname}: subcase config must be mapping")
+    if str(scfg.get("pool_layout", "")) != str(sc_want["pool_layout"]):
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}/{sname}: pool_layout={scfg.get('pool_layout')!r} != {sc_want['pool_layout']!r}"
+      )
+    got_slots = _normalize_slots_by_ctx(scfg.get("slots_by_ctx") or {})
+    want_slots = _normalize_slots_by_ctx(sc_want["slots_by_context"])
+    if got_slots != want_slots:
+      raise R07R08CheckError("FAIL", f"{row_id}/{sname}: slots_by_ctx={got_slots} != {want_slots}")
+    if list(scfg.get("expected_outputs") or ()) != list(sc_want["output_names"]):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{row_id}/{sname}: expected_outputs={scfg.get('expected_outputs')} != {sc_want['output_names']}",
+      )
+    if int(scfg.get("expected_blocks", -1)) != int(sc_want["blocks"]):
+      raise R07R08CheckError(
+        "FAIL", f"{row_id}/{sname}: expected_blocks={scfg.get('expected_blocks')} != {sc_want['blocks']}"
+      )
+    if list(scfg.get("expected_rotation") or ()) != list(sc_want["rotation"]):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{row_id}/{sname}: expected_rotation={scfg.get('expected_rotation')} != {sc_want['rotation']}",
+      )
+    row_root_p = (root / str(row_spec["raw_relpath"])).resolve()
+    raw_in_rel = scfg.get("inputs_relpath")
+    if raw_in_rel is not None:
+      in_p = root / str(raw_in_rel)
+      if in_p.is_symlink() or not in_p.resolve().is_relative_to(row_root_p):
+        raise R07R08CheckError(
+          "input_error", f"{row_id}/{sname}: inputs_relpath {raw_in_rel!r} escapes row root or is symlink"
+        )
+    # BLOCKER-1: NEVER trust collector-written oracle_outputs_sha256 / oracle_flags / expected_dir.
+    validated_subs[sname] = dict(sc_want)
+  return contract, validated_subs
+
+
+def _verify_single_release_slot(
+  rdir: Path, slot: str, *, root_resolved: Path, instances: int, label: str
+) -> dict[str, Any]:
+  """Verify one `(release_dir, slot)` member: seals, ELF image, v4 policy, SELECT CSR, PRELOAD PCs."""
+  if rdir.is_symlink() or not rdir.resolve().is_relative_to(root_resolved):
+    raise R07R08CheckError("input_error", f"{label} slot {slot}: release dir escapes root or is symlink")
+  elf_p = rdir / slot / "image.elf"
+  pkg_p = rdir / slot / "package.json"
+  rel_p = rdir / "release.yaml"
+  frz_p = rdir / "slot_freeze.json"
+  for p in (elf_p, pkg_p, rel_p, frz_p):
+    if p.is_symlink():
+      raise R07R08CheckError("input_error", f"{label} slot {slot}: symlink forbidden for {p}")
+    if not p.is_file():
+      raise R07R08CheckError("INCOMPLETE", f"{label} slot {slot}: missing release member {p}")
+  elf_bytes = elf_p.read_bytes()
+  pkg_obj = json.loads(pkg_p.read_text(encoding="utf-8"))
+  try:
+    verify_package_seal(pkg_obj)
+    calc_pkg_hash = compute_package_hash(pkg_obj)
+    slot_text = bytes(verify_image(pkg_obj, elf_bytes))
+  except PackageError as exc:
+    raise R07R08CheckError(
+      "FAIL", f"{label} slot {slot}: sealed package/ELF verification failed: {exc}"
+    ) from exc
+  if str(pkg_obj.get("package_hash", "")) != calc_pkg_hash:
+    raise R07R08CheckError("FAIL", f"{label} slot {slot}: package_hash mismatch vs recomputed seal")
+  (kernel,) = pkg_obj["binding_manifest"]["kernels"]
+  pol_obj = kernel["setup_policy"]
+  if pol_obj.get("schema") != "cn_cu_setup_policy/v4":
+    raise R07R08CheckError("input_error", f"{label} slot {slot}: non-v4 policy")
+  if instances == 1 and _elf_has_selector_csr(slot_text):
+    raise R07R08CheckError("FAIL", f"{label} slot {slot}: N=1 ELF must not contain SELECT CSR")
+  if instances >= 2 and not _elf_has_selector_csr(slot_text):
+    raise R07R08CheckError("FAIL", f"{label} slot {slot}: MULTI ELF missing SELECT CSR")
+  for ci, ch in enumerate(pol_obj.get("chains") or ()):
+    if str(ch.get("source")) == "preload":
+      _verify_preload_elf_windows(slot_text, ch, f"{label} slot {slot} chain {ci}")
+  return {
+    "elf_sha256": _sha256_bytes(elf_bytes),
+    "package_hash": calc_pkg_hash,
+    "release_yaml_sha256": file_sha256(rel_p),
+    "slot_freeze_sha256": file_sha256(frz_p),
+    "policy_sha256": sha256_hex(canonical_bytes(_to_plain_json(pol_obj))),
+    "text_sha256": _sha256_bytes(slot_text),
+    "policy": pol_obj,
+  }
+
+
+def _verify_arch_slot_policy_semantics(
+  pol: Mapping[str, Any], *, slot: str, contract_spec: Mapping[str, Any], label: str
+) -> None:
+  """Dynamically verify slot policy bindings, chain geometry, values DAG, and outputs against contract."""
+  bindings_want = contract_spec["binding_byte_lengths_by_slot"][slot]
+  pol_in = {b["name"]: int(b["byte_length"]) for b in pol["bindings"] if b["access"] == "r"}
+  pol_out = {b["name"]: int(b["byte_length"]) for b in pol["bindings"] if b["access"] == "w"}
+  if pol_in != dict(bindings_want["inputs"]):
+    raise R07R08CheckError(
+      "FAIL", f"{label} slot {slot}: policy read bindings {pol_in} != {bindings_want['inputs']}"
+    )
+  if pol_out != dict(bindings_want["outputs"]):
+    raise R07R08CheckError(
+      "FAIL", f"{label} slot {slot}: policy write bindings {pol_out} != {bindings_want['outputs']}"
+    )
+  chains = list(pol.get("chains") or ())
+  chain_inputs = list(pol.get("chain_inputs") or ())
+  chain_actions = [a for a in pol.get("actions") or () if a.get("kind") == "chain"]
+  want_sources = list(contract_spec["chain_sources_by_slot"][slot])
+  want_roles = list(contract_spec["chain_input_roles_by_slot"][slot])
+  want_banks = list(contract_spec["am_banks_by_slot"][slot])
+  got_sources = [str(c.get("source")) for c in chains]
+  if got_sources != want_sources:
+    raise R07R08CheckError(
+      "FAIL", f"{label} slot {slot}: policy chain sources {got_sources} != {want_sources}"
+    )
+  got_roles = [[str(ci.get("a_src")), str(ci.get("b_src"))] for ci in chain_inputs]
+  if got_roles != want_roles:
+    raise R07R08CheckError("FAIL", f"{label} slot {slot}: policy chain_inputs {got_roles} != {want_roles}")
+  got_banks = [int(a["bank"]) for a in chain_actions]
+  if got_banks != want_banks:
+    raise R07R08CheckError("FAIL", f"{label} slot {slot}: policy chain banks {got_banks} != {want_banks}")
+
+  bname_by_idx = {i: str(b["name"]) for i, b in enumerate(pol["bindings"])}
+  values = list(pol.get("values") or ())
+  okind = str(contract_spec["oracle_kind"])
+  want_m = int(contract_spec.get("m", 16))
+  want_n = int(contract_spec.get("n", 16))
+  a_stride = 2 * want_m
+  b_stride = 2 * want_n
+  cum_b_off = 0
+  for ci, (ch, cin) in enumerate(zip(chains, chain_inputs, strict=True)):
+    cm, cn, ck = int(ch["m"]), int(ch["n"]), int(ch["k"])
+    if (
+      cm != want_m
+      or cn != want_n
+      or int(ch.get("m_mask", 0)) != ((1 << want_m) - 1)
+      or int(ch.get("n_mask", 0)) != ((1 << want_n) - 1)
+    ):
+      raise R07R08CheckError(
+        "FAIL", f"{label} slot {slot} chain {ci}: geometry/masks mismatch ({cm}x{cn}x{ck})"
+      )
+    a_node = values[int(cin["a"])]
+    b_node = values[int(cin["b"])]
+    if str(a_node.get("op")) != "binding_in" or bname_by_idx.get(int(a_node["binding"])) != "A":
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} chain {ci}: side A must read binding_in 'A'")
+    if str(b_node.get("op")) != "binding_in" or bname_by_idx.get(int(b_node["binding"])) != "B":
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} chain {ci}: side B must read binding_in 'B'")
+    if str(a_node.get("layout")) != "k_major" or str(b_node.get("layout")) != "k_major":
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} chain {ci}: A/B layout must be k_major")
+    if okind == "pipe3_independent_blocks":
+      want_k = int(contract_spec.get("k", 32))
+      blk_a = want_k * a_stride
+      blk_b = want_k * b_stride
+      if (
+        ck != want_k
+        or int(a_node["offset"]) != ci * blk_a
+        or int(a_node["byte_length"]) != blk_a
+        or int(b_node["offset"]) != ci * blk_b
+        or int(b_node["byte_length"]) != blk_b
+      ):
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: pipe3 block slice offset/len mismatch (k={ck})"
+        )
+    elif okind == "shared_a_multi_chain":
+      want_a_len = ck * a_stride
+      want_b_len = ck * b_stride
+      if (
+        int(a_node["offset"]) != 0
+        or int(a_node["byte_length"]) != want_a_len
+        or int(b_node["offset"]) != cum_b_off
+        or int(b_node["byte_length"]) != want_b_len
+      ):
+        raise R07R08CheckError(
+          "FAIL", f"{label} slot {slot} chain {ci}: shared-A/B slice offset/len mismatch (k={ck})"
+        )
+      cum_b_off += want_b_len
+    else:
+      raise R07R08CheckError("input_error", f"{label}: unsupported oracle_kind {okind!r}")
+
+  outputs = list(pol.get("outputs") or ())
+  if len(outputs) != len(chains):
+    raise R07R08CheckError(
+      "FAIL", f"{label} slot {slot}: outputs count {len(outputs)} != chains {len(chains)}"
+    )
+  tile_bytes = 2 * want_m * want_n
+  for ci, odesc in enumerate(outputs):
+    if (
+      bname_by_idx.get(int(odesc["binding"])) != "Y"
+      or int(odesc["l2_offset"]) != ci * tile_bytes
+      or int(odesc["byte_length"]) != tile_bytes
+      or list(odesc.get("shape") or ()) != [want_m, want_n]
+    ):
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} output[{ci}]: unexpected Y span/shape {odesc}")
+    v_narrow = values[int(odesc["value_id"])]
+    if str(v_narrow.get("op")) != "narrow_rne" or len(v_narrow.get("in") or ()) != 1:
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} output[{ci}]: must narrow_rne chain_acc")
+    v_acc = values[int(v_narrow["in"][0])]
+    if str(v_acc.get("op")) != "chain_acc" or int(v_acc.get("chain", -1)) != ci:
+      raise R07R08CheckError("FAIL", f"{label} slot {slot} output[{ci}]: narrow source != chain_acc({ci})")
+
+
+def verify_arch_oracle_release_dual_slot(
+  *,
+  root: Path,
+  label: str,
+  instances: int,
+  build_key: str,
+  contract_spec: Mapping[str, Any],
+  release_spec: Path | Mapping[str, Path],
+  require_pins: bool,
+) -> dict[str, Any]:
+  """Verify complete dual-slot A/B release(s), policy semantics, build library, and external pins."""
+  lib_p = root / "builds_sync" / build_key / "libcn_cosim.so"
+  if lib_p.is_symlink():
+    raise R07R08CheckError("input_error", f"{label}: build library symlink forbidden: {lib_p}")
+  if not lib_p.is_file():
+    raise R07R08CheckError("INCOMPLETE", f"{label}: missing build library {lib_p}")
+  lib_sha = file_sha256(lib_p)
+
+  root_resolved = root.resolve()
+  active_meta: dict[str, dict[str, Any]] = {}
+  if isinstance(release_spec, Mapping):
+    if set(release_spec.keys()) != {"A", "B"}:
+      raise R07R08CheckError("input_error", f"{label}: composed release must provide exact slots A and B")
+    for s in ("A", "B"):
+      comp_dir = release_spec[s]
+      # Every complete component release MUST pass full dual-slot A/B seal + ELF verification!
+      comp_a = _verify_single_release_slot(
+        comp_dir, "A", root_resolved=root_resolved, instances=instances, label=f"{label}[rel_{s}]"
+      )
+      comp_b = _verify_single_release_slot(
+        comp_dir, "B", root_resolved=root_resolved, instances=instances, label=f"{label}[rel_{s}]"
+      )
+      if comp_a["elf_sha256"] == comp_b["elf_sha256"]:
+        raise R07R08CheckError(
+          "FAIL", f"{label}[rel_{s}]: complete release A and B ELFs must be distinct relocated images"
+        )
+      active_meta[s] = comp_a if s == "A" else comp_b
+  else:
+    active_meta["A"] = _verify_single_release_slot(
+      release_spec, "A", root_resolved=root_resolved, instances=instances, label=label
+    )
+    active_meta["B"] = _verify_single_release_slot(
+      release_spec, "B", root_resolved=root_resolved, instances=instances, label=label
+    )
+    if active_meta["A"]["elf_sha256"] == active_meta["B"]["elf_sha256"]:
+      raise R07R08CheckError(
+        "FAIL", f"{label}: complete release A and B ELFs must be distinct relocated images"
+      )
+
+  for s in ("A", "B"):
+    _verify_arch_slot_policy_semantics(
+      active_meta[s]["policy"], slot=s, contract_spec=contract_spec, label=label
+    )
+
+  prog_pin = contract_spec.get("program")
+  if require_pins or prog_pin is not None:
+    if prog_pin is None:
+      raise R07R08CheckError("input_error", f"{label}: missing required external program pin")
+    _validate_program_pin(prog_pin, executed_slots=("A", "B"), label=label)
+    for s in ("A", "B"):
+      sp = prog_pin["slots"][s]
+      am = active_meta[s]
+      want_rel = sp.get("release_yaml_sha256", prog_pin.get("release_yaml_sha256"))
+      want_frz = sp.get("slot_freeze_sha256", prog_pin.get("slot_freeze_sha256"))
+      for fld, want_v in (
+        ("release_yaml_sha256", want_rel),
+        ("slot_freeze_sha256", want_frz),
+        ("elf_sha256", sp["elf_sha256"]),
+        ("package_hash", sp["package_hash"]),
+        ("policy_sha256", sp["policy_sha256"]),
+      ):
+        if am[fld] != want_v:
+          raise R07R08CheckError(
+            "input_error", f"{label} slot {s}: {fld} {am[fld]} != witness pin {want_v}"
+          )
+      if "text_sha256" in sp and am["text_sha256"] != sp["text_sha256"]:
+        raise R07R08CheckError(
+          "input_error",
+          f"{label} slot {s}: text_sha256 {am['text_sha256']} != witness pin {sp['text_sha256']}",
+        )
+
+  return {
+    "lib_sha": lib_sha,
+    "elf_by_slot": {s: active_meta[s]["elf_sha256"] for s in ("A", "B")},
+    "pols_by_slot": {s: dict(active_meta[s]["policy"]) for s in ("A", "B")},
+  }
+
+
+def load_and_verify_arch_raw_inputs(
+  *,
+  root: Path,
+  row_root: Path,
+  label: str,
+  arch_spec: Mapping[str, Any],
+  contract_spec: Mapping[str, Any],
+  slots_by_context: Mapping[int, str],
+  pols_by_slot: Mapping[str, Mapping[str, Any]],
+  inputs_relpath: str | None,
+  default_inputs_subdir: str,
+  historical_row_id: str,
+  historical_sub_id: str | None = None,
+  require_pins: bool,
+) -> tuple[dict[str, bytes], dict[str, str], str]:
+  """Load raw inputs from disk (strict) or certified historical r3 source; verify lengths & pins."""
+  want_in_names = list(contract_spec["input_names"])
+  # Dynamically derive expected input names & byte lengths from verified slot policies + slots_by_context.
+  expected_in_lens: dict[str, int] = {}
+  for ctx, slot in sorted(slots_by_context.items()):
+    pref = "" if ctx == 0 else f"ctx{ctx}_"
+    for b in pols_by_slot[slot]["bindings"]:
+      if b["access"] == "r":
+        expected_in_lens[f"{pref}{b['name']}"] = int(b["byte_length"])
+  if sorted(expected_in_lens.keys()) != sorted(want_in_names):
+    raise R07R08CheckError(
+      "FAIL",
+      f"{label}: compiled readable bindings {sorted(expected_in_lens)} != contract {sorted(want_in_names)}",
+    )
+
+  row_root_resolved = row_root.resolve()
+  if inputs_relpath is not None:
+    cand = root / inputs_relpath
+    if cand.is_symlink() or not cand.resolve().is_relative_to(row_root_resolved):
+      raise R07R08CheckError(
+        "input_error", f"{label}: inputs_relpath {inputs_relpath!r} escapes row root or is symlink"
+      )
+    inputs_dir = cand
+  else:
+    inputs_dir = row_root / default_inputs_subdir
+
+  if inputs_dir.is_symlink():
+    raise R07R08CheckError("input_error", f"{label}: inputs directory symlink forbidden: {inputs_dir}")
+
+  raw_inputs: dict[str, bytes] = {}
+  if inputs_dir.is_dir():
+    want_files = {f"{nm}.bin" for nm in want_in_names}
+    actual_entries = sorted(inputs_dir.iterdir())
+    for child in actual_entries:
+      if child.is_symlink():
+        raise R07R08CheckError("input_error", f"{label}: input symlink forbidden: {child}")
+      if child.name not in want_files:
+        raise R07R08CheckError(
+          "input_error", f"{label}: unwitnessed extra file in inputs dir: {child.name}"
+        )
+    for nm in want_in_names:
+      fp = inputs_dir / f"{nm}.bin"
+      if not fp.is_file():
+        raise R07R08CheckError("INCOMPLETE", f"{label}: missing persisted raw input {fp}")
+      data = fp.read_bytes()
+      if len(data) != expected_in_lens[nm]:
+        raise R07R08CheckError(
+          "FAIL", f"{label}: raw input {nm}.bin length {len(data)} != policy {expected_in_lens[nm]}"
+        )
+      raw_inputs[nm] = data
+    input_origin = "disk"
+  else:
+    if inputs_relpath is not None or not is_historical_regrade_arch_spec(arch_spec):
+      raise R07R08CheckError(
+        "INCOMPLETE",
+        f"{label}: missing persisted raw inputs directory {inputs_dir} "
+        "(strict batch cannot pass without persisted raw inputs)",
+      )
+    raw_inputs = build_authoritative_arch_flat_inputs(historical_row_id, historical_sub_id)
+    if set(raw_inputs.keys()) != set(want_in_names):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label}: historical authoritative inputs {sorted(raw_inputs)} "
+        f"!= expected {sorted(want_in_names)}",
+      )
+    for nm, data in raw_inputs.items():
+      if len(data) != expected_in_lens[nm]:
+        raise R07R08CheckError(
+          "FAIL", f"{label}: historical input {nm} length {len(data)} != policy {expected_in_lens[nm]}"
+        )
+    input_origin = "historical_r3_authoritative_source"
+
+  actual_in_shas = {nm: _sha256_bytes(data) for nm, data in raw_inputs.items()}
+  in_pin = contract_spec.get("input_sha256")
+  if require_pins or in_pin is not None:
+    if in_pin is None:
+      raise R07R08CheckError("input_error", f"{label}: missing required external input_sha256 pin")
+    _validate_input_sha_pin(in_pin, want_in_names, label)
+    if actual_in_shas != dict(in_pin):
+      raise R07R08CheckError(
+        "input_error", f"{label}: raw inputs sha256 {actual_in_shas} != external witness pin {dict(in_pin)}"
+      )
+  elif input_origin == "disk" and is_historical_regrade_arch_spec(arch_spec):
+    auth_raw = build_authoritative_arch_flat_inputs(historical_row_id, historical_sub_id)
+    auth_shas = {nm: _sha256_bytes(data) for nm, data in auth_raw.items()}
+    if actual_in_shas != auth_shas:
+      raise R07R08CheckError(
+        "input_error",
+        f"{label}: disk inputs sha256 {actual_in_shas} != historical r3 authoritative {auth_shas}",
+      )
+  return raw_inputs, actual_in_shas, input_origin
+
+
+def verify_arch_capture_manifest(
+  *,
+  cap_dir: Path,
+  label: str,
+  target: str,
+  instances: int,
+  pins: Sequence[int],
+  slots_by_context: Mapping[int, str],
+  pols_by_slot: Mapping[str, Mapping[str, Any]],
+  elf_by_slot: Mapping[str, str],
+  lib_sha: str,
+  actual_in_shas: Mapping[str, str],
+  want_outs: Sequence[str],
+) -> tuple[str, ...]:
+  """Verify capture manifests: dual-slot ELFs, inputs_sha256, slots/pins, bindings, admissions."""
+  # Dynamically derive writable output names & expected scenario binding sizes/permissions from policies.
+  derived_outs: list[str] = []
+  derived_bindings: dict[str, tuple[str, int]] = {}
+  for ctx, slot in sorted(slots_by_context.items()):
+    pref = "" if ctx == 0 else f"ctx{ctx}_"
+    for b in pols_by_slot[slot]["bindings"]:
+      bname = f"{pref}{b['name']}"
+      derived_bindings[bname] = (str(b["access"]), int(b["byte_length"]))
+      if b["access"] == "w":
+        derived_outs.append(f"ctx{ctx}_{b['name']}")
+  if sorted(derived_outs) != sorted(str(x) for x in want_outs):
+    raise R07R08CheckError(
+      "FAIL", f"{label}: compiled writable bindings {sorted(derived_outs)} != required {sorted(want_outs)}"
+    )
+
+  want_slots_norm = {int(k): str(v) for k, v in slots_by_context.items()}
+  want_pins_list = [int(p) for p in pins]
+  adm_owners_by_side: dict[str, list[tuple[int, int]]] = {}
+
+  for side in ("normal", "passive"):
+    man_p = cap_dir / side / "manifest.json"
+    win_p = cap_dir / side / "window.json"
+    for fp in (man_p, win_p):
+      if fp.is_symlink():
+        raise R07R08CheckError("input_error", f"{label}: symlink forbidden for {fp}")
+      if not fp.is_file():
+        raise R07R08CheckError("INCOMPLETE", f"{label}: missing {side}/{fp.name}")
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    win = json.loads(win_p.read_text(encoding="utf-8"))
+    if man.get("library_sha256") != lib_sha:
+      raise R07R08CheckError(
+        "input_error", f"{label} {side}: library_sha256 {man.get('library_sha256')} != {lib_sha}"
+      )
+    man_elf = man.get("elf_sha256")
+    if not isinstance(man_elf, Mapping):
+      raise R07R08CheckError("input_error", f"{label} {side}: manifest missing elf_sha256 mapping")
+    for s in ("A", "B"):
+      if man_elf.get(s) != elf_by_slot[s]:
+        raise R07R08CheckError(
+          "input_error", f"{label} {side}: elf_sha256[{s}] {man_elf.get(s)} != release ELF {elf_by_slot[s]}"
+        )
+    man_in = man.get("inputs_sha256")
+    if not isinstance(man_in, Mapping) or dict(man_in) != dict(actual_in_shas):
+      raise R07R08CheckError(
+        "FAIL", f"{label} {side}: manifest inputs_sha256 {man_in} != raw inputs {dict(actual_in_shas)}"
+      )
+    scen = man.get("scenario")
+    if not isinstance(scen, Mapping):
+      raise R07R08CheckError("FAIL", f"{label} {side}: manifest missing scenario mapping")
+    if str(scen.get("target", "")) != target or int(scen.get("instances", -1)) != instances:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} {side}: manifest target/instances ({scen.get('target')!r}, {scen.get('instances')}) "
+        f"!= ({target!r}, {instances})",
+      )
+    got_pins = [int(p) for p in (scen.get("pins") or ())]
+    if got_pins != want_pins_list:
+      raise R07R08CheckError("FAIL", f"{label} {side}: manifest pins {got_pins} != {want_pins_list}")
+    got_slots = _normalize_slots_by_ctx(scen.get("slots_by_context") or {})
+    if got_slots != want_slots_norm:
+      raise R07R08CheckError(
+        "FAIL", f"{label} {side}: manifest slots_by_context {got_slots} != {want_slots_norm}"
+      )
+    scen_b = scen.get("bindings")
+    if not isinstance(scen_b, Mapping) or set(scen_b.keys()) != set(derived_bindings.keys()):
+      raise R07R08CheckError(
+        "FAIL", f"{label} {side}: manifest scenario.bindings keys mismatch vs slot policies"
+      )
+    for bname, (want_perm, want_len) in derived_bindings.items():
+      bdesc = scen_b[bname]
+      if (
+        not isinstance(bdesc, Mapping)
+        or str(bdesc.get("permissions", "")) != want_perm
+        or int(bdesc.get("size_bytes", -1)) != want_len
+      ):
+        raise R07R08CheckError(
+          "FAIL",
+          f"{label} {side}: manifest binding {bname} {bdesc} != (perm={want_perm!r}, bytes={want_len})",
+        )
+    adms = win.get("admissions")
+    if not isinstance(adms, list) or not adms:
+      raise R07R08CheckError("FAIL", f"{label} {side}: window.json missing non-empty admissions")
+    owners = sorted((int(a["owner"]["ctx_slot"]), int(a["owner"]["ctx_generation"])) for a in adms)
+    if {c for c, _g in owners} != set(want_slots_norm.keys()):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} {side}: window admissions contexts {sorted({c for c, _g in owners})} "
+        f"!= expected {sorted(want_slots_norm.keys())}",
+      )
+    adm_owners_by_side[side] = owners
+
+  if adm_owners_by_side["normal"] != adm_owners_by_side["passive"]:
+    raise R07R08CheckError(
+      "FAIL",
+      f"{label}: normal vs passive window admissions mismatch "
+      f"({adm_owners_by_side['normal']} != {adm_owners_by_side['passive']})",
+    )
+  return tuple(sorted(derived_outs))
+
+
+def verify_triple_lmd_subcase_bindings_and_manifests(
+  *,
+  root: Path,
+  row_id: str,
+  sname: str,
+  contract: Mapping[str, Any],
+  sub_contract: Mapping[str, Any],
+  sub_dir: Path,
+  release_spec: Path | Mapping[str, Path],
+  pols: Mapping[str, Mapping[str, Any]] | None = None,
+  arch_spec: Mapping[str, Any],
+  inputs_relpath: str | None = None,
+  require_pins: bool = True,
+) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], tuple[str, ...], str]:
+  """Verify full A/B triple-LMD release, dynamic policy/slots/manifests, and authenticated raw inputs."""
+  _ = pols
+  label = f"{row_id}/{sname}"
+  want_n = int(contract["instances"])
+  want_slots = _normalize_slots_by_ctx(sub_contract["slots_by_context"])
+  rel_meta = verify_arch_oracle_release_dual_slot(
+    root=root,
+    label=label,
+    instances=want_n,
+    build_key=str(contract["build_key"]),
+    contract_spec=sub_contract,
+    release_spec=release_spec,
+    require_pins=require_pins,
+  )
+  raw_inputs, actual_in_shas, input_origin = load_and_verify_arch_raw_inputs(
+    root=root,
+    row_root=sub_dir.parent,
+    label=label,
+    arch_spec=arch_spec,
+    contract_spec=sub_contract,
+    slots_by_context=want_slots,
+    pols_by_slot=rel_meta["pols_by_slot"],
+    inputs_relpath=inputs_relpath,
+    default_inputs_subdir=f"{sname}_inputs",
+    historical_row_id=row_id,
+    require_pins=require_pins,
+  )
+  derived_outs = verify_arch_capture_manifest(
+    cap_dir=sub_dir,
+    label=label,
+    target=str(contract["target"]),
+    instances=want_n,
+    pins=sub_contract["pins"],
+    slots_by_context=want_slots,
+    pols_by_slot=rel_meta["pols_by_slot"],
+    elf_by_slot=rel_meta["elf_by_slot"],
+    lib_sha=rel_meta["lib_sha"],
+    actual_in_shas=actual_in_shas,
+    want_outs=sub_contract["output_names"],
+  )
+  return raw_inputs, rel_meta["pols_by_slot"], derived_outs, input_origin
+
+
+# ---------------------------------------------------------------------------
+# R08 Physical Tail Proof (Per-Parent 5xTK1 & 2+2+1 via R03 Join + W4 sNaN)
+# ---------------------------------------------------------------------------
+
+
+def _expected_pe_shapes_for_parent(m: int, n: int, tk: int) -> dict[tuple[int, int], tuple[int, int]]:
+  """Compute exact `(pe_block, strip) -> (valid_lanes, active_mask)` from `(M, N, TK)` geometry."""
+  col_bits = 0x3 if tk == 1 else (0xF if tk == 2 else 0)
+  if col_bits == 0:
+    raise R07R08CheckError("input_error", f"unsupported TK width {tk}")
+  shapes: dict[tuple[int, int], tuple[int, int]] = {}
+  for pe_block in range(4):
+    rb, cb = pe_block // 2, pe_block % 2
+    row_mask_32 = 0
+    active_cols = 0
+    for cl in range(8):
+      if 8 * cb + cl < n:
+        row_mask_32 |= col_bits << (4 * cl)
+        active_cols += 1
+    if active_cols == 0:
+      continue
+    for strip in range(4):
+      r0 = 8 * rb + 2 * strip
+      r1 = r0 + 1
+      mask64 = 0
+      active_rows = 0
+      if r0 < m:
+        mask64 |= row_mask_32
+        active_rows += 1
+      if r1 < m:
+        mask64 |= row_mask_32 << 32
+        active_rows += 1
+      if active_rows > 0:
+        shapes[(pe_block, strip)] = (active_rows * active_cols * tk, mask64)
+  return shapes
+
+
+def _normalize_boundary_wire_padding(bnd: Mapping[str, Any]) -> dict[str, Any]:
+  """Trim 8-byte wire-beat trailing zero pad on inbound MEM_RSP bodies (e.g. 46 B -> 48 B)."""
+  out = copy.deepcopy(dict(bnd))
+  req_len: dict[int, int] = {}
+  for msg in out.get("messages") or ():
+    mt = msg.get("type")
+    fields = msg.get("fields") or {}
+    if mt == "MEM_REQ":
+      req_len[int(fields["txn_id"])] = int(fields["length"])
+    elif mt == "MEM_RSP" and msg.get("body"):
+      tid = int(fields["txn_id"])
+      want = req_len.get(tid)
+      if want is not None:
+        raw = bytes.fromhex("".join(str(seg[1]) for seg in msg["body"]))
+        padded_len = ((want + 7) // 8) * 8
+        if len(raw) != want and len(raw) == padded_len and all(b == 0 for b in raw[want:]):
+          msg["body"] = [[0, raw[:want].hex()]]
+  return out
+
+
+@dataclass(slots=True)
+class _TailMacParentRec:
+  tag: int
+  op_seq: int
+  pc: int
+  operation: int
+  e2_edge: int
+  mtype: int | None = None
+  vtype: int | None = None
+  mode_edge: int | None = None
+  retire_edge: int | None = None
+  vme_rt_edge: int | None = None
+  last_mac_edge: int = -1
+  total_lanes: int = 0
+  shapes: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
+  pe_words: dict[tuple[int, int], tuple[list[int], list[int]]] = field(default_factory=dict)
+
+
+def _verify_tail_parents_physical_join(
+  *,
+  label: str,
+  cap_dir: Path,
+  launch: V4Launch,
+  rep: Mapping[str, Any],
+  m: int,
+  n: int,
+  k: int,
+  family: str,
+  tk_schedule: Sequence[int],
+  per_parent_macs: Sequence[int],
+  require_inactive_pe_snan: bool,
+  require_active_pe_snan: bool,
+) -> tuple[list[_TailMacParentRec], dict[str, Any]]:
+  """Reuse R03 `V4PhysicalJoinVerifier` to prove per-parent count/order/width/MAC/PE/return."""
+  normal = cap_dir / "normal"
+  passive = cap_dir / "passive"
+  probe_dir = passive / "probe"
+  probe_req = _load_probe_req(probe_dir)
+  window = read_pair_window(normal, passive)
+  instances = int(rep["probe_bundle"]["instances"])
+  last_edge = int(rep["probe_bundle"]["last_edge"])
+  passive_run = str(rep["probe_bundle"]["run"])
+  streams_req = probe_req["streams"]
+
+  policies: dict[str, dict[str, Any]] = {}
+  text_bases: dict[str, int] = {}
+  slot_text: dict[str, bytes] = {}
+  proj_by_slot = {"A": launch.program.projections[0], "B": launch.program.projections[1]}
+  for s in ("A", "B"):
+    pkg = launch.program.release.packages[s]
+    (kernel,) = pkg.view["binding_manifest"]["kernels"]
+    policies[s] = dict(kernel["setup_policy"])
+    text_bases[s] = int(proj_by_slot[s].identity.text_base)
+    slot_text[s] = bytes(pkg.text)
+
+  owners: set[tuple[int, int]] = set()
+  owners_lo16: dict[tuple[int, int], tuple[int, int]] = {}
+  owners_lo32: dict[tuple[int, int], tuple[int, int]] = {}
+  slot_by_owner: dict[tuple[int, int], str] = {}
+  tk_map: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
+  by_owner = rep["executed_slots"]["by_owner"]
+  for adm in window.get("admissions") or ():
+    ow = adm["owner"]
+    pair = (uint(ow, "ctx_slot", 1), uint(ow, "ctx_generation", 64))
+    owners.add(pair)
+    owners_lo16[(pair[0], pair[1] & 0xFFFF)] = pair
+    owners_lo32[(pair[0], pair[1] & 0xFFFFFFFF)] = pair
+    slot_by_owner[pair] = str(by_owner[f"ctx{pair[0]}_gen{pair[1]}"]["slot"])
+    tk_map[pair] = extract_task_key(ow, "window.admissions")
+
+  if len(owners) != 1:
+    raise R07R08CheckError("FAIL", f"{label}: tail witness expects 1 owner, got {sorted(owners)}")
+  (owner,) = sorted(owners)
+  slot_pol = policies[slot_by_owner[owner]]
+  ops = list(slot_pol.get("operations") or ())
+
+  def _stream(name: str) -> Any:
+    return iter_v4_probe_stream(
+      probe_dir / f"{name}.jsonl",
+      stream=name,
+      request_bounds=streams_req[name],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
+    )
+
+  def _check_w1_run(row: Mapping[str, Any], sname: str) -> None:
+    if row.get("run") != passive_run:
+      raise R07R08CheckError("FAIL", f"{label}: {sname} run mismatch")
+
+  def _check_w1_owner(own: tuple[int, int], owner_obj: Any, where: str) -> None:
+    tk = extract_task_key(owner_obj, where)
+    if tk_map.get(own) != tk:
+      raise R07R08CheckError("FAIL", f"{label}: {where} task_key mismatch")
+
+  try:
+    closed_grants = parse_w1_phase_grants(
+      _stream("w1_budget"),
+      instances=instances,
+      policies_by_slot=policies,
+      slot_by_owner=slot_by_owner,
+      known_owners=owners,
+      owners_lo16=owners_lo16,
+      owners_lo32=owners_lo32,
+      check_run=_check_w1_run,
+      record_owner=_check_w1_owner,
+      check_quota=False,
+    )
+    joiner = V4PhysicalJoinVerifier(
+      instances=instances,
+      policies_by_slot=policies,
+      slot_by_owner=slot_by_owner,
+      closed_grants=closed_grants,
+      expected_run=passive_run,
+      tile_id=0,
+      owner_task_keys=tk_map,
+      text_bases_by_slot=text_bases,
+      slot_text_by_slot=slot_text,
+      strict=True,
+      expect_w4_stream=True,
+      expect_uce_stream=True,
+    )
+
+    parents_by_tag: dict[int, _TailMacParentRec] = {}
+    parents_in_e2_order: list[_TailMacParentRec] = []
+
+    for cur_edge, e_batch, s_batch, u_batch, w4_batch in iter_lockstep_edge_batches(
+      iter_pair_rows(passive, window, instances=instances),
+      _stream("stall_and_am"),
+      _stream("uce_issue"),
+      _stream("w4_payload"),
+    ):
+      facts = joiner.step_edge(cur_edge, e_batch, s_batch, u_batch, w4_batch)
+      if any(facts.diag_zero_cancel_by_inst.values()):
+        raise R07R08CheckError("FAIL", f"{label}: unexpected diag_zero_or_cancel at edge {cur_edge}")
+
+      # Index stall_and_am MAC pe_a/pe_b by (parent_tag, pe_block, pe_strip).
+      s_pe_map: dict[tuple[int, int, int], tuple[list[int], list[int]]] = {}
+      for srow in s_batch:
+        if srow.get("source_delivery_kind") in ("vrf_mac", "preload_mac"):
+          pt = parse_uint_or_hex(srow["parent_tag"], "stall_and_am.parent_tag")
+          pb = int(srow["pe_block"])
+          ps = int(srow["pe_strip"])
+          s_pe_map[(pt, pb, ps)] = (
+            [int(x) for x in srow.get("pe_a") or ()],
+            [int(x) for x in srow.get("pe_b") or ()],
+          )
+
+      # Collect authenticated E2 MAC parents, frontend.mode widths, and pipeline retirements.
+      for erow in e_batch:
+        for fev in erow.get("frontend") or ():
+          fstg = str(fev.get("stage", ""))
+          if fstg == "e2" and int(fev.get("class", -1)) == 5:
+            tag_id = int(fev["tag"])
+            op_seq = (tag_id >> 13) & 0xFFFFFFFF
+            rec = _TailMacParentRec(
+              tag=tag_id,
+              op_seq=op_seq,
+              pc=int(fev["pc"]),
+              operation=int(fev["operation"]),
+              e2_edge=cur_edge,
+            )
+            parents_by_tag[tag_id] = rec
+            parents_in_e2_order.append(rec)
+          elif fstg == "mode" and int(fev.get("class", -1)) == 5:
+            tag_id = int(fev["tag"])
+            mode_rec = parents_by_tag.get(tag_id)
+            if mode_rec is None:
+              raise R07R08CheckError("FAIL", f"{label}: frontend.mode for unknown MAC tag {tag_id:#x}")
+            mode_rec.mtype = int(fev["mtype"])
+            mode_rec.vtype = int(fev["vtype"])
+            mode_rec.mode_edge = cur_edge
+        for pev in erow.get("pipeline") or ():
+          if str(pev.get("stage", "")) == "retire":
+            tag_id = int(pev["tag"])
+            ret_rec = parents_by_tag.get(tag_id)
+            if ret_rec is not None:
+              ret_rec.retire_edge = cur_edge
+
+      # Accumulate R03-authenticated M beats onto their exact parent.
+      for mb in facts.m_beats:
+        if mb.parent_tag is None or mb.parent_tag not in parents_by_tag or mb.strip is None:
+          raise R07R08CheckError("FAIL", f"{label}: M beat at edge {cur_edge} missing MAC parent")
+        m_rec = parents_by_tag[mb.parent_tag]
+        m_rec.total_lanes += mb.valid_lanes
+        m_rec.last_mac_edge = max(m_rec.last_mac_edge, cur_edge)
+        m_rec.shapes[(mb.pe_block, mb.strip)] = (mb.valid_lanes, mb.active_mask)
+        pe_pair = s_pe_map.get((mb.parent_tag, mb.pe_block, mb.strip))
+        if pe_pair is None or len(pe_pair[0]) < 2 or len(pe_pair[1]) < 8:
+          raise R07R08CheckError(
+            "FAIL",
+            f"{label}: missing PE pe_a/pe_b operands at edge {cur_edge} tag={mb.parent_tag:#x} "
+            f"blk={mb.pe_block} strip={mb.strip}",
+          )
+        m_rec.pe_words[(mb.pe_block, mb.strip)] = pe_pair
+
+      # Record exact uce_issue.return(vme_rt) per MAC parent.
+      for urow in u_batch:
+        if str(urow.get("stage", "")) == "return" and str(urow.get("return_source", "")) == "vme_rt":
+          pt = parse_uint_or_hex(urow["parent_tag"], "uce_issue.return.parent_tag")
+          rt_rec = parents_by_tag.get(pt)
+          if rt_rec is not None:
+            rt_rec.vme_rt_edge = cur_edge
+
+    summary = joiner.finish()
+  except CaptureError as exc:
+    raise R07R08CheckError(exc.verdict, f"{label}: R03 physical join failed: {exc}") from exc
+
+  # Verify exact per-parent count, strict op_seq order, width, shapes, MACs, PE operands, returns!
+  if len(parents_in_e2_order) != len(tk_schedule):
+    raise R07R08CheckError(
+      "FAIL",
+      f"{label}: MAC parent count {len(parents_in_e2_order)} != required {len(tk_schedule)} "
+      f"(schedule={list(tk_schedule)})",
+    )
+  by_seq = sorted(parents_in_e2_order, key=lambda r: r.op_seq)
+  if [r.tag for r in by_seq] != [r.tag for r in parents_in_e2_order]:
+    raise R07R08CheckError("FAIL", f"{label}: MAC parent E2 acceptance order disagrees with op_seq order")
+  if len({r.tag for r in by_seq}) != len(by_seq) or len({r.op_seq for r in by_seq}) != len(by_seq):
+    raise R07R08CheckError("FAIL", f"{label}: duplicate MAC parent tag or op_seq")
+
+  a_u16 = struct.unpack(f"<{k * m}H", launch.inputs["A"])
+  b_u16 = struct.unpack(f"<{k * n}H", launch.inputs["B"])
+
+  k_cur = 0
+  active_snan_hits = 0
+  inactive_snan_hits = 0
+  parent_reports: list[dict[str, Any]] = []
+
+  for idx, (rec, want_tk, want_mac) in enumerate(zip(by_seq, tk_schedule, per_parent_macs, strict=True)):
+    if rec.mtype is None or rec.mode_edge is None:
+      raise R07R08CheckError("FAIL", f"{label} parent[{idx}] {rec.tag:#x}: missing frontend.mode")
+    dec_tm = (rec.mtype >> 10) & 0x3FFF
+    dec_tk = (rec.mtype >> 5) & 0x7
+    dec_widen = rec.mtype & 0x3
+    if dec_tm != m or dec_tk != want_tk or dec_widen != 2:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} parent[{idx}] {rec.tag:#x}: decoded mtype={rec.mtype} -> (tm={dec_tm}, tk={dec_tk}, "
+        f"mtwiden={dec_widen}) != required (tm={m}, tk={want_tk}, mtwiden=2)",
+      )
+    op_mode = str(ops[rec.operation].get("mode", ""))
+    if family == "c048_tm12":
+      if op_mode != "BF16-TAIL":
+        raise R07R08CheckError(
+          "FAIL", f"{label} parent[{idx}] {rec.tag:#x}: policy mode {op_mode!r} != 'BF16-TAIL'"
+        )
+    else:
+      want_mode = "BF16-MAC-TK2" if want_tk == 2 else "BF16-MAC-TK1"
+      if op_mode != want_mode:
+        raise R07R08CheckError(
+          "FAIL", f"{label} parent[{idx}] {rec.tag:#x}: policy mode {op_mode!r} != {want_mode!r}"
+        )
+    if rec.total_lanes != want_mac or rec.total_lanes != m * n * want_tk:
+      raise R07R08CheckError(
+        "FAIL", f"{label} parent[{idx}] {rec.tag:#x}: MAC count {rec.total_lanes} != required {want_mac}"
+      )
+    exp_shapes = _expected_pe_shapes_for_parent(m, n, want_tk)
+    if rec.shapes != exp_shapes:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} parent[{idx}] {rec.tag:#x}: PE (block,strip)->(lanes,mask) mismatch: "
+        f"got {len(rec.shapes)} beats != expected {len(exp_shapes)}",
+      )
+    if rec.retire_edge is None or rec.vme_rt_edge is None:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} parent[{idx}] {rec.tag:#x}: missing return (pipeline_retire={rec.retire_edge}, "
+        f"vme_rt={rec.vme_rt_edge})",
+      )
+    if not (rec.e2_edge < rec.last_mac_edge <= rec.retire_edge) or not (rec.e2_edge < rec.vme_rt_edge):
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} parent[{idx}] {rec.tag:#x}: invalid parent timeline "
+        f"(e2={rec.e2_edge}, last_mac={rec.last_mac_edge}, retire={rec.retire_edge}, rt={rec.vme_rt_edge})",
+      )
+
+    # Verify exact PE A/B operand words against real inputs AND inactive/active 0x7f81 sNaN arrival!
+    for (pb, ps), (pa_words, pb_words) in sorted(rec.pe_words.items()):
+      rb, cb = pb // 2, pb % 2
+      for rl in range(2):
+        row_i = 8 * rb + 2 * ps + rl
+        if row_i < m:
+          if want_tk == 1:
+            exp_a = a_u16[k_cur * m + row_i]
+            got_a = pa_words[rl] & 0xFFFF
+            if got_a != exp_a:
+              raise R07R08CheckError(
+                "FAIL",
+                f"{label} parent[{idx}] blk={pb} strip={ps} row={row_i}: "
+                f"pe_a={got_a:#x} != A[{k_cur},{row_i}]={exp_a:#x}",
+              )
+            if exp_a == BF16_SNAN_U16:
+              active_snan_hits += 1
+          else:
+            exp_a = (a_u16[(k_cur + 1) * m + row_i] << 16) | a_u16[k_cur * m + row_i]
+            if pa_words[rl] != exp_a:
+              raise R07R08CheckError(
+                "FAIL",
+                f"{label} parent[{idx}] blk={pb} strip={ps} row={row_i}: "
+                f"pe_a={pa_words[rl]:#x} != packed A[{k_cur}:{k_cur + 2},{row_i}]={exp_a:#x}",
+              )
+        elif require_inactive_pe_snan:
+          got_inact_a = pa_words[rl] & 0xFFFF
+          if got_inact_a != BF16_SNAN_U16:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} parent[{idx}] blk={pb} strip={ps} inactive row={row_i}: "
+              f"expected sNaN 0x7f81 arrival at PE, got {got_inact_a:#x}",
+            )
+          inactive_snan_hits += 1
+      for cl in range(8):
+        col_i = 8 * cb + cl
+        if col_i < n:
+          if want_tk == 1:
+            exp_b = b_u16[k_cur * n + col_i]
+            got_b = pb_words[cl] & 0xFFFF
+            if got_b != exp_b:
+              raise R07R08CheckError(
+                "FAIL",
+                f"{label} parent[{idx}] blk={pb} strip={ps} col={col_i}: "
+                f"pe_b={got_b:#x} != B[{k_cur},{col_i}]={exp_b:#x}",
+              )
+            if exp_b == BF16_SNAN_U16:
+              active_snan_hits += 1
+          else:
+            exp_b = (b_u16[(k_cur + 1) * n + col_i] << 16) | b_u16[k_cur * n + col_i]
+            if pb_words[cl] != exp_b:
+              raise R07R08CheckError(
+                "FAIL",
+                f"{label} parent[{idx}] blk={pb} strip={ps} col={col_i}: "
+                f"pe_b={pb_words[cl]:#x} != packed B[{k_cur}:{k_cur + 2},{col_i}]={exp_b:#x}",
+              )
+        elif require_inactive_pe_snan:
+          got_inact = pb_words[cl] & 0xFFFF
+          if got_inact != BF16_SNAN_U16:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} parent[{idx}] blk={pb} strip={ps} inactive col={col_i}: "
+              f"expected sNaN 0x7f81 arrival at PE, got {got_inact:#x}",
+            )
+          inactive_snan_hits += 1
+
+    k_cur += want_tk
+    parent_reports.append(
+      {
+        "tag": hex(rec.tag),
+        "op_seq": rec.op_seq,
+        "tm": dec_tm,
+        "tk": dec_tk,
+        "macs": rec.total_lanes,
+        "beats": len(rec.shapes),
+        "retire_edge": rec.retire_edge,
+        "vme_rt_edge": rec.vme_rt_edge,
+      }
+    )
+
+  if k_cur != k:
+    raise R07R08CheckError("FAIL", f"{label}: covered K={k_cur} != required K={k}")
+  if require_inactive_pe_snan and inactive_snan_hits <= 0:
+    raise R07R08CheckError("FAIL", f"{label}: zero inactive-lane sNaN arrivals observed at PE")
+  if require_active_pe_snan and active_snan_hits <= 0:
+    raise R07R08CheckError("FAIL", f"{label}: active-sNaN run never delivered 0x7f81 on an active PE lane")
+  if not require_active_pe_snan and active_snan_hits > 0:
+    raise R07R08CheckError("FAIL", f"{label}: clean tail run unexpectedly delivered 0x7f81 on active lane")
+
+  return by_seq, {
+    "geometry": f"{m}x{n}x{k}",
+    "family": family,
+    "tk_schedule": list(tk_schedule),
+    "parent_count": len(by_seq),
+    "parents": parent_reports,
+    "inactive_pe_snan_arrivals": inactive_snan_hits,
+    "active_pe_snan_arrivals": active_snan_hits,
+    "physical_join_d_beats": summary.d_beats_total,
+  }
+
+
+def _verify_tail_snan_w4_and_masks(
+  *,
+  label: str,
+  cap_dir: Path,
+  launch: V4Launch,
+  rep: Mapping[str, Any],
+  mac_parents: Sequence[_TailMacParentRec],
+  m: int,
+  n: int,
+  k: int,
+) -> dict[str, Any]:
+  """Prove real 0x7f81 sNaN prefill, non-overwrite, per-K readback, and 24B/22B tail masks via W4."""
+  passive = cap_dir / "passive"
+  probe_dir = passive / "probe"
+  probe_req = _load_probe_req(probe_dir)
+  win = json.loads((passive / "window.json").read_text(encoding="utf-8"))
+  raw_bnd = json.loads((passive / "boundary.json").read_text(encoding="utf-8"))
+  bnd = _normalize_boundary_wire_padding(raw_bnd)
+  instances = int(rep["probe_bundle"]["instances"])
+  last_edge = int(rep["probe_bundle"]["last_edge"])
+  run_id = str(rep["probe_bundle"]["run"])
+
+  # Derive exact A, B, and sNaN scratch Frame offsets from real policy (NEVER hardcoded!).
+  slot = str(launch.plan.slots_by_context[0])
+  pkg = launch.program.release.packages[slot]
+  (kernel,) = pkg.view["binding_manifest"]["kernels"]
+  pol = kernel["setup_policy"]
+  in_foffs: dict[int, tuple[int, int]] = {}
+  out_foffs: list[tuple[int, int]] = []
+  for act in pol["actions"]:
+    if act.get("kind") != "move":
+      continue
+    span = (int(act["frame_offset"]), int(act["frame_offset"]) + int(act["byte_length"]))
+    if act.get("direction") == "l2_to_frame":
+      in_foffs[int(act["binding"])] = span
+    elif act.get("direction") == "frame_to_l2":
+      out_foffs.append(span)
+  bidx_by_name = {str(b["name"]): i for i, b in enumerate(pol["bindings"])}
+  a_span = in_foffs[bidx_by_name["A"]]
+  b_span = in_foffs[bidx_by_name["B"]]
+  ext_spans = list(in_foffs.values()) + out_foffs
+  scratch_views = [
+    (int(v["offset"]), int(v["offset"]) + int(v["byte_length"]))
+    for v in pol["views"]
+    if not any(
+      max(int(v["offset"]), e[0]) < min(int(v["offset"]) + int(v["byte_length"]), e[1]) for e in ext_spans
+    )
+  ]
+  if len(scratch_views) != 1 or (scratch_views[0][1] - scratch_views[0][0]) != 32:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: expected single 32 B sNaN scratch view in policy, found {scratch_views}"
+    )
+  snan_lo, snan_hi = scratch_views[0]
+  snan_cpu_lo, snan_cpu_hi = FRAME_CPU_BASE + snan_lo, FRAME_CPU_BASE + snan_hi
+
+  # Stream-collect uce_issue instruction words (for vsetivli vl, vle16 vd, VTFMM_ALT vs2/vs1)
+  # alongside full RTL-exact W4 physical verification (reusing R04/R24 verify_w4_physical_stream!).
+  uce_insns_by_seq: dict[int, int] = {}
+  uce_seq_order: list[tuple[int, int]] = []
+
+  def _uce_tap() -> Any:
+    for row in iter_v4_probe_stream(
+      probe_dir / "uce_issue.jsonl",
+      stream="uce_issue",
+      request_bounds=probe_req["streams"]["uce_issue"],
+      run=run_id,
+      instances=instances,
+      last_edge=last_edge,
+    ):
+      if str(row.get("stage", "")) == "issue" and row.get("insn_word") is not None:
+        seq = int(row["op_seq"])
+        iw = parse_uint_or_hex(row["insn_word"], "uce_issue.insn_word")
+        uce_insns_by_seq[seq] = iw
+        uce_seq_order.append((seq, iw))
+      yield row
+
+  completed: list[W4CompletedTxn] = []
+  try:
+    frames, mfe_txns = derive_owner_frames_and_mfe(win, bnd)
+    w4_stream = iter_v4_probe_stream(
+      probe_dir / "w4_payload.jsonl",
+      stream="w4_payload",
+      request_bounds=probe_req["streams"]["w4_payload"],
+      run=run_id,
+      instances=instances,
+      last_edge=last_edge,
+    )
+    verify_w4_physical_stream(
+      w4_stream,
+      frames=frames,
+      uce_rows=_uce_tap(),
+      mfe_txns=mfe_txns,
+      require_uce_issue=True,
+      on_txn=completed.append,
+    )
+  except CaptureError as exc:
+    raise R07R08CheckError(exc.verdict, f"{label}: W4 physical sNaN verification failed: {exc}") from exc
+
+  first_mac_e2 = mac_parents[0].e2_edge
+  last_mac_ret = max(int(p.retire_edge or p.last_mac_edge) for p in mac_parents)
+
+  # 1. Verify ALL 32 bytes of [snan_cpu_lo, snan_cpu_hi) were prefilled with 0x7f81 BEFORE first MAC
+  #    and NEVER overwritten anywhere before the final MAC completes!
+  prefill_bytes: dict[int, tuple[int, int, int]] = {}  # off 0..31 -> (byte_val, op_seq, store_vis_edge)
+  for txn in completed:
+    if not txn.is_write:
+      continue
+    if txn.channel == "scalar":
+      w_lo, w_hi = txn.cpu_addr, txn.cpu_addr + len(txn.payload_bytes)
+      if max(w_lo, snan_cpu_lo) < min(w_hi, snan_cpu_hi):
+        if txn.rsp_edge >= first_mac_e2:
+          raise R07R08CheckError(
+            "FAIL",
+            f"{label}: sNaN scratch buffer overwritten at edge {txn.rsp_edge} "
+            f"(first MAC e2={first_mac_e2})",
+          )
+        for bi, bval in enumerate(txn.payload_bytes):
+          off = (txn.cpu_addr + bi) - snan_cpu_lo
+          if 0 <= off < 32:
+            if off in prefill_bytes:
+              raise R07R08CheckError("FAIL", f"{label}: sNaN scratch byte {off} overwritten during prefill")
+            prefill_bytes[off] = (bval, txn.op_seq, int(txn.store_vis_edge or txn.rsp_edge))
+    else:
+      for bi in range(32):
+        if (txn.mask >> bi) & 1:
+          caddr = txn.cpu_addr + bi
+          if snan_cpu_lo <= caddr < snan_cpu_hi and txn.req_edge <= last_mac_ret:
+            raise R07R08CheckError(
+              "FAIL", f"{label}: vector write touched sNaN scratch byte {caddr - snan_cpu_lo}"
+            )
+
+  if len(prefill_bytes) != 32:
+    raise R07R08CheckError(
+      "FAIL", f"{label}: incomplete sNaN scratch prefill: {len(prefill_bytes)}/32 bytes written"
+    )
+  prefill_assembled = bytes(prefill_bytes[i][0] for i in range(32))
+  if prefill_assembled != BF16_SNAN_LINE:
+    raise R07R08CheckError(
+      "FAIL",
+      f"{label}: sNaN scratch prefill bytes {prefill_assembled.hex()} != "
+      f"16x 0x7f81 ({BF16_SNAN_LINE.hex()})",
+    )
+  prefill_op_seqs = {i: prefill_bytes[i][1] for i in range(32)}
+  prefill_done_edge = max(v[2] for v in prefill_bytes.values())
+
+  # Group all vector reads by op_seq (handling 1- or 2-compound cross-32B-line loads cleanly!).
+  vec_reads_by_seq: dict[int, list[W4CompletedTxn]] = defaultdict(list)
+  for txn in completed:
+    if not txn.is_write and txn.channel == "vec":
+      vec_reads_by_seq[txn.op_seq].append(txn)
+
+  # Map each op_seq -> most recent preceding vsetivli vl.
+  vl_at_seq: dict[int, int] = {}
+  cur_vl: int | None = None
+  for seq, iw in sorted(uce_seq_order):
+    vl_dec = _decode_vsetivli_vl(iw)
+    if vl_dec is not None:
+      cur_vl = vl_dec
+    elif cur_vl is not None:
+      vl_at_seq[seq] = cur_vl
+
+  # 2. For EACH of the K=5 parents (in strict op_seq order), verify strictly before this parent's MAC:
+  #    - Two full-32B sNaN prefill vle16 reads into the EXACT VTFMM_ALT (vs2, vs1) registers,
+  #      delivered as 16x 0x7f81 from the original unoverwritten sh prefill stores!
+  #    - One active-A tail vle16 read (2*M = 24 B, vl=12, matching exact A[k, :] bytes from MFE) into vs2!
+  #    - One active-B tail vle16 read (2*N = 22 B, vl=11, matching exact B[k, :] bytes from MFE) into vs1!
+  a_bytes = launch.inputs["A"]
+  b_bytes = launch.inputs["B"]
+  a_row_bytes = 2 * m
+  b_row_bytes = 2 * n
+  a_cpu_base = FRAME_CPU_BASE + a_span[0]
+  b_cpu_base = FRAME_CPU_BASE + b_span[0]
+
+  prev_mac_seq = -1
+  snan_readbacks_verified = 0
+  a_masks_verified: list[int] = []
+  b_masks_verified: list[int] = []
+
+  for k_idx, prec in enumerate(mac_parents):
+    mac_iw = uce_insns_by_seq.get(prec.op_seq)
+    if mac_iw is None:
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: missing uce_issue insn for MAC op_seq={prec.op_seq}"
+      )
+    mac_regs = _decode_vtfmm_alt_regs(mac_iw)
+    if mac_regs is None:
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: MAC op_seq={prec.op_seq} insn {mac_iw:#x} is not vtfmm.alt.tvv"
+      )
+    vs2_a_reg, vs1_b_reg = mac_regs
+
+    # Collect vector read instructions strictly between previous MAC op_seq and this MAC op_seq.
+    win_seqs = sorted(s for s in vec_reads_by_seq if prev_mac_seq < s < prec.op_seq)
+    snan_reads_in_step: list[tuple[int, int]] = []  # (op_seq, vd)
+    a_reads_in_step: list[tuple[int, int, int, bytes]] = []  # (op_seq, vd, total_mask_bytes, data)
+    b_reads_in_step: list[tuple[int, int, int, bytes]] = []
+
+    for rseq in win_seqs:
+      txns = sorted(vec_reads_by_seq[rseq], key=lambda t: t.cpu_addr)
+      riw = uce_insns_by_seq.get(rseq)
+      vd = _decode_vle16_vd(riw) if riw is not None else None
+      if vd is None:
+        raise R07R08CheckError("FAIL", f"{label} k={k_idx}: vec read op_seq={rseq} is not vle16.v")
+
+      # Reassemble exact masked bytes in CPU address order from verified W4 compounds.
+      addr_byte_pairs: list[tuple[int, int]] = []
+      for t in txns:
+        for bi in range(32):
+          if (t.mask >> bi) & 1:
+            addr_byte_pairs.append((t.cpu_addr + bi, t.payload_bytes[bi]))
+      addr_byte_pairs.sort(key=lambda x: x[0])
+      if not addr_byte_pairs:
+        raise R07R08CheckError("FAIL", f"{label} k={k_idx}: zero-mask vector read op_seq={rseq}")
+      lo_addr = addr_byte_pairs[0][0]
+      hi_addr = addr_byte_pairs[-1][0] + 1
+      if [ab[0] for ab in addr_byte_pairs] != list(range(lo_addr, hi_addr)):
+        raise R07R08CheckError("FAIL", f"{label} k={k_idx}: non-contiguous vec read op_seq={rseq}")
+      assembled = bytes(ab[1] for ab in addr_byte_pairs)
+
+      if lo_addr == snan_cpu_lo and hi_addr == snan_cpu_hi:
+        if len(txns) != 1 or txns[0].mask != 0xFFFFFFFF or assembled != BF16_SNAN_LINE:
+          raise R07R08CheckError(
+            "FAIL",
+            f"{label} k={k_idx}: sNaN readback op_seq={rseq} corrupted "
+            f"(mask={txns[0].mask:#x}, bytes={assembled.hex()})",
+          )
+        if txns[0].req_edge <= prefill_done_edge:
+          raise R07R08CheckError("FAIL", f"{label} k={k_idx}: sNaN readback before prefill visible")
+        for bi in range(32):
+          sh = txns[0].read_producers.get(bi)
+          if sh is None or sh.producer_op_seq != prefill_op_seqs[bi] or sh.value != BF16_SNAN_LINE[bi]:
+            raise R07R08CheckError(
+              "FAIL",
+              f"{label} k={k_idx}: sNaN readback op_seq={rseq} byte {bi} producer mismatch "
+              f"(got {sh}, expected prefill op_seq={prefill_op_seqs[bi]})",
+            )
+        if vl_at_seq.get(rseq) != 16:
+          raise R07R08CheckError(
+            "FAIL", f"{label} k={k_idx}: sNaN readback op_seq={rseq} vl={vl_at_seq.get(rseq)} != 16"
+          )
+        snan_reads_in_step.append((rseq, vd))
+        snan_readbacks_verified += 1
+      elif a_cpu_base <= lo_addr and hi_addr <= FRAME_CPU_BASE + a_span[1]:
+        want_lo = a_cpu_base + k_idx * a_row_bytes
+        want_data = a_bytes[k_idx * a_row_bytes : (k_idx + 1) * a_row_bytes]
+        if lo_addr != want_lo or len(assembled) != a_row_bytes or assembled != want_data:
+          raise R07R08CheckError(
+            "FAIL",
+            f"{label} k={k_idx}: A tail load op_seq={rseq} mismatch: "
+            f"addr={lo_addr:#x} len={len(assembled)} (want addr={want_lo:#x} len={a_row_bytes})",
+          )
+        if vl_at_seq.get(rseq) != m:
+          raise R07R08CheckError(
+            "FAIL", f"{label} k={k_idx}: A tail load op_seq={rseq} vl={vl_at_seq.get(rseq)} != {m}"
+          )
+        if any(sh.producer_channel != "mfe" for t in txns for sh in t.read_producers.values()):
+          raise R07R08CheckError("FAIL", f"{label} k={k_idx}: A tail load did not read MFE input")
+        a_reads_in_step.append((rseq, vd, len(assembled), assembled))
+        a_masks_verified.extend(t.mask for t in txns)
+      elif b_cpu_base <= lo_addr and hi_addr <= FRAME_CPU_BASE + b_span[1]:
+        want_lo = b_cpu_base + k_idx * b_row_bytes
+        want_data = b_bytes[k_idx * b_row_bytes : (k_idx + 1) * b_row_bytes]
+        if lo_addr != want_lo or len(assembled) != b_row_bytes or assembled != want_data:
+          raise R07R08CheckError(
+            "FAIL",
+            f"{label} k={k_idx}: B tail load op_seq={rseq} mismatch: "
+            f"addr={lo_addr:#x} len={len(assembled)} (want addr={want_lo:#x} len={b_row_bytes})",
+          )
+        if vl_at_seq.get(rseq) != n:
+          raise R07R08CheckError(
+            "FAIL", f"{label} k={k_idx}: B tail load op_seq={rseq} vl={vl_at_seq.get(rseq)} != {n}"
+          )
+        if any(sh.producer_channel != "mfe" for t in txns for sh in t.read_producers.values()):
+          raise R07R08CheckError("FAIL", f"{label} k={k_idx}: B tail load did not read MFE input")
+        b_reads_in_step.append((rseq, vd, len(assembled), assembled))
+        b_masks_verified.extend(t.mask for t in txns)
+
+    # Ordering proof inside each K-step: sNaN prefill into vs2/vs1 BEFORE partial active A/B tail load!
+    snan_by_reg = {vd: seq for seq, vd in snan_reads_in_step}
+    if len(snan_reads_in_step) != 2 or set(snan_by_reg.keys()) != {vs2_a_reg, vs1_b_reg}:
+      raise R07R08CheckError(
+        "FAIL",
+        f"{label} k={k_idx}: expected 2 full-32B sNaN prefill loads into MAC regs "
+        f"({vs2_a_reg}, {vs1_b_reg}), got {snan_reads_in_step}",
+      )
+    if len(a_reads_in_step) != 1 or a_reads_in_step[0][1] != vs2_a_reg:
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: expected 1 active-A tail load into v{vs2_a_reg}, got {a_reads_in_step}"
+      )
+    if len(b_reads_in_step) != 1 or b_reads_in_step[0][1] != vs1_b_reg:
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: expected 1 active-B tail load into v{vs1_b_reg}, got {b_reads_in_step}"
+      )
+    if not (snan_by_reg[vs2_a_reg] < a_reads_in_step[0][0] < prec.op_seq):
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: sNaN prefill must precede active A tail load before MAC"
+      )
+    if not (snan_by_reg[vs1_b_reg] < b_reads_in_step[0][0] < prec.op_seq):
+      raise R07R08CheckError(
+        "FAIL", f"{label} k={k_idx}: sNaN prefill must precede active B tail load before MAC"
+      )
+    prev_mac_seq = prec.op_seq
+
+  if snan_readbacks_verified != 2 * k:
+    raise R07R08CheckError("FAIL", f"{label}: sNaN readback count {snan_readbacks_verified} != {2 * k}")
+
+  return {
+    "snan_scratch_offset": snan_lo,
+    "snan_prefill_bytes": 32,
+    "snan_unoverwritten": True,
+    "snan_readbacks": snan_readbacks_verified,
+    "a_tail_byte_masks": sorted(set(a_masks_verified)),
+    "b_tail_byte_masks": sorted(set(b_masks_verified)),
+  }
+
+
+def verify_tail_subcase_r08(
+  *,
+  row_id: str,
+  sname: str,
+  tail_contract: Mapping[str, Any],
+  cap_dir: Path,
+  launch: V4Launch,
+  rep: Mapping[str, Any],
+) -> dict[str, Any]:
+  """Full R08 verification for `tail_12x11x5`, `tail_12x11x5_active_snan`, and `tail_16x16x5_221`."""
+  label = f"{row_id}/{sname}"
+  m = int(tail_contract["m"])
+  n = int(tail_contract["n"])
+  k = int(tail_contract["k"])
+  family = str(tail_contract["family"])
+  tk_schedule = [int(x) for x in tail_contract["tk_schedule"]]
+  per_parent_macs = [int(x) for x in tail_contract["per_parent_macs"]]
+  snan_prefill = bool(tail_contract["snan_prefill"])
+  require_nv = bool(tail_contract["require_nv"])
+
+  # 1. R03 physical join per-parent count, order, width, MACs, PE operands, and returns.
+  mac_parents, join_info = _verify_tail_parents_physical_join(
+    label=label,
+    cap_dir=cap_dir,
+    launch=launch,
+    rep=rep,
+    m=m,
+    n=n,
+    k=k,
+    family=family,
+    tk_schedule=tk_schedule,
+    per_parent_macs=per_parent_macs,
+    require_inactive_pe_snan=snan_prefill,
+    require_active_pe_snan=require_nv,
+  )
+
+  # 2. Verify hardware VME flags directly from verified regrade flags.
+  flags_by_ctx = {int(f["ctx_slot"]): (int(f["vme"]), int(f["rvv"])) for f in rep["flags"]}
+  if 0 not in flags_by_ctx:
+    raise R07R08CheckError("FAIL", f"{label}: missing ctx0 hardware flags")
+  vme_f, _rvv_f = flags_by_ctx[0]
+  if require_nv:
+    if (vme_f & VME_NV_FLAG_BIT) == 0:
+      raise R07R08CheckError("FAIL", f"{label}: expected VME NV flag (0x10), got vme_flags={vme_f}")
+  elif vme_f != 0:
+    raise R07R08CheckError("FAIL", f"{label}: expected zero VME flags, got vme_flags={vme_f}")
+
+  # 3. For `tail_12x11x5` & `tail_12x11x5_active_snan`: W4 physical sNaN prefill/non-overwrite/readback
+  #    and per-K 24B/22B tail masks!
+  out: dict[str, Any] = {**join_info, "vme_flags": vme_f}
+  if snan_prefill:
+    out["w4_snan_tail"] = _verify_tail_snan_w4_and_masks(
+      label=label, cap_dir=cap_dir, launch=launch, rep=rep, mac_parents=mac_parents, m=m, n=n, k=k
+    )
+  return out

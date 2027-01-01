@@ -410,6 +410,37 @@ class V4W1ProbeHook:
         self._emit(prev_ticket, "group_retire", end_cycle, machine)
 
 
+@dataclass(frozen=True, slots=True)
+class WaveWindowSpec:
+  """Lightweight formal wave-roster descriptor shared by boundary/window graders."""
+
+  wave_id: str
+  ctx: int
+  slot: str
+  warmup: bool = False
+  dependencies: tuple[str, ...] = ()
+  input_from: str | None = None
+  blocks: int = 1
+  block_sizes: tuple[int, ...] | None = None
+  useful_macs: int = 0
+
+
+def wave_window_spec_from_wave(wave: WaveSpec) -> WaveWindowSpec:
+  """Convert a full `WaveSpec` (with oracle case) into a `WaveWindowSpec`."""
+  blocks = wave.case.per_block_y or (wave.case.outputs["Y"],)
+  return WaveWindowSpec(
+    wave_id=wave.wave_id,
+    ctx=wave.ctx,
+    slot=wave.slot,
+    warmup=wave.warmup,
+    dependencies=wave.dependencies,
+    input_from=wave.input_from,
+    blocks=wave.case.blocks,
+    block_sizes=tuple(len(b) for b in blocks),
+    useful_macs=wave.case.useful_macs,
+  )
+
+
 @dataclass
 class _Task:
   wave: WaveSpec
@@ -430,43 +461,81 @@ class _Task:
   write_bytes: int = 0
 
 
+@dataclass
+class _ReplayTask:
+  wave: WaveWindowSpec
+  formal_wave: bool
+  owner: perf.Owner
+  frame: int
+  views: list[dict[str, Any]]
+  program: perf.Program | None = None
+  admission: perf.Admission | None = None
+  route_seq: int = -1
+  successful_txn_id: int = -1
+  plan_edge: int | None = None
+  final: int = 0
+  accepted_edge: int = 0
+  retire_ready_edge: int | None = None
+  retire_edge: int | None = None
+  done: int = 0
+  completion_status: str = "DONE"
+  output_ready_edge: int | None = None
+  late_echo_retire_edges: list[int] = field(default_factory=list)
+  bindings: list[perf.Binding] = field(default_factory=list)
+  allocations: list[str] = field(default_factory=list)
+  writes: list[perf.Ack] = field(default_factory=list)
+  final_l2_ack_edge_seen: int = -1
+  final_l2_ack_msg_index: int | None = None
+  first_read: int | None = None
+  plan_edges: list[int] = field(default_factory=list)
+  read_bytes: int = 0
+  write_bytes: int = 0
+
+
+def _read_boundary_session(
+  directory: Path, mode: str, limits: BoundaryLimits
+) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+  manifest_bytes = (directory / "manifest.json").read_bytes()
+  manifest = parse_strict(manifest_bytes.decode())
+  window = parse_strict((directory / "window.json").read_text(encoding="utf-8"))
+  path = directory / "boundary.json"
+  if path.stat().st_size > limits.max_file_bytes:
+    raise CaptureError(
+      "INCOMPLETE", f"boundary byte overflow ({path.stat().st_size} > {limits.max_file_bytes})"
+    )
+  journal = parse_strict(path.read_text(encoding="utf-8"))
+  session = journal.pop("session")
+  nonce = manifest.pop("nonce")
+  if (
+    journal["schema"] != SCHEMA
+    or manifest.pop("mode") != mode
+    or type(nonce) is not str
+    or not nonce
+    or session != hashlib.sha256(manifest_bytes).hexdigest()
+  ):
+    raise CaptureError("input_error", "wrong boundary schema, mode or session")
+  status = window["status"]["0"]
+  if (
+    window["closed"] is not True
+    or window["incomplete"] is not None
+    or uint(window, "first_edge") != 1
+    or uint(journal, "last_edge", 32) != uint(status, "posedge_count", 32)
+    or any(uint(status, k) for k in ("fatal_code", "message_seq_gap_seen", "proto_err", "staged_pending"))
+    or uint(status, "setup_committed") != uint(status, "setup_total")
+  ):
+    raise CaptureError("INCOMPLETE", "unclosed, truncated or interrupted boundary session")
+  if canonical(window["admissions"]) != canonical(manifest["admissions"]):
+    fail("admitted owners or binding generations differ from manifest")
+  return nonce, session, manifest, window, journal
+
+
 def _pair(
   normal: Path, passive: Path, limits: BoundaryLimits
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
-  runs = []
-  for directory, mode in ((normal, "normal"), (passive, "passive")):
-    manifest_bytes = (directory / "manifest.json").read_bytes()
-    manifest = parse_strict(manifest_bytes.decode())
-    window = parse_strict((directory / "window.json").read_text(encoding="utf-8"))
-    path = directory / "boundary.json"
-    if path.stat().st_size > limits.max_file_bytes:
-      raise CaptureError(
-        "INCOMPLETE", f"boundary byte overflow ({path.stat().st_size} > {limits.max_file_bytes})"
-      )
-    journal = parse_strict(path.read_text(encoding="utf-8"))
-    session = journal.pop("session")
-    nonce = manifest.pop("nonce")
-    if (
-      journal["schema"] != SCHEMA
-      or manifest.pop("mode") != mode
-      or type(nonce) is not str
-      or not nonce
-      or session != hashlib.sha256(manifest_bytes).hexdigest()
-    ):
-      raise CaptureError("input_error", "wrong boundary schema, mode or session")
-    status = window["status"]["0"]
-    if (
-      window["closed"] is not True
-      or window["incomplete"] is not None
-      or uint(window, "first_edge") != 1
-      or uint(journal, "last_edge", 32) != uint(status, "posedge_count", 32)
-      or any(uint(status, k) for k in ("fatal_code", "message_seq_gap_seen", "proto_err", "staged_pending"))
-      or uint(status, "setup_committed") != uint(status, "setup_total")
-    ):
-      raise CaptureError("INCOMPLETE", "unclosed, truncated or interrupted boundary session")
-    if canonical(window["admissions"]) != canonical(manifest["admissions"]):
-      fail("admitted owners or binding generations differ from manifest")
-    runs.append((nonce, session, manifest, window, journal))
+  runs = [
+    _read_boundary_session(normal, "normal", limits),
+    _read_boundary_session(passive, "passive", limits),
+  ]
   if runs[0][0] == runs[1][0] or canonical(runs[0][2]) != canonical(runs[1][2]):
     raise CaptureError("input_error", "not distinct boundary runs of the same subject")
   if canonical(runs[0][3:]) != canonical(runs[1][3:]):
@@ -1126,6 +1195,26 @@ def _derive(
   return windows, block_owner
 
 
+def _format_steady_window(
+  scope: perf.Windows, block_owner: Mapping[int, tuple[perf.Admission, int]]
+) -> dict[str, Any] | None:
+  if scope.steady is None:
+    return None
+  interior = scope.interior
+  completion_order = sorted(interior, key=lambda b: scope.blocks[b].last)
+  earliest = min(block_owner[b][0].edge for b in interior)
+  return {
+    **_span(scope.steady.first, scope.steady.last),
+    "admission_through_ack": _span(earliest, scope.steady.last),
+    "interior_blocks": len(interior),
+    "block_ids": list(interior),
+    "completion_order": completion_order,
+    "intervals": [scope.blocks[b].last - scope.blocks[a].last for a, b in pairwise(completion_order)],
+    "blocks": [{"id": i, **_span(block.first, block.last)} for i, block in scope.blocks.items()],
+    "useful_macs": sum(block_owner[i][1] for i in interior),
+  }
+
+
 def _report(
   tasks: list[_Task],
   installs: dict[perf.Program, perf.Install],
@@ -1190,21 +1279,9 @@ def _report(
         },
       }
     )
-  steady = None
-  if scope.steady is not None:
-    interior = scope.interior
-    completion_order = sorted(interior, key=lambda b: scope.blocks[b].last)
-    earliest = min(block_owner[b][0].admission.edge for b in interior)
-    steady = {
-      **_span(scope.steady.first, scope.steady.last),
-      "admission_through_ack": _span(earliest, scope.steady.last),
-      "interior_blocks": len(interior),
-      "block_ids": list(interior),
-      "completion_order": completion_order,
-      "intervals": [scope.blocks[b].last - scope.blocks[a].last for a, b in pairwise(completion_order)],
-      "blocks": [{"id": i, **_span(block.first, block.last)} for i, block in scope.blocks.items()],
-      "useful_macs": sum(block_owner[i][1] for i in interior),
-    }
+  steady = _format_steady_window(
+    scope, {b: (task.admission, macs) for b, (task, macs) in block_owner.items()}
+  )
   reads = sum(t.read_bytes for t in measured)
   writes = sum(t.write_bytes for t in measured)
   return {
@@ -1314,6 +1391,932 @@ def grade_v4_boundary(
     result["wire_cohort"] = _wire_cohort_summary(messages)
     result["session"] = session
     return result
+  except CaptureError:
+    raise
+  except ObservationError as exc:
+    raise CaptureError(exc.code, exc.detail) from exc
+  except (
+    OSError,
+    PackageError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    wire.WireError,
+  ) as exc:
+    raise CaptureError("INCOMPLETE", f"missing or malformed boundary evidence: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Shared Pure-Boundary Window Replayer (R30/P1: reuses cu_perf_windows_v2)
+# ---------------------------------------------------------------------------
+
+
+def _programs_from_boundary(
+  messages: dict[str, list[dict[str, Any]]],
+  session: str,
+  *,
+  expected_program_epoch: int | None,
+  allow_multi_epoch: bool = False,
+) -> tuple[
+  dict[tuple[int, int, str, int], perf.Program], dict[perf.Program, perf.Install], dict[perf.Program, int]
+]:
+  if expected_program_epoch is not None and (
+    type(expected_program_epoch) is not int or expected_program_epoch < 0
+  ):
+    raise CaptureError("input_error", f"invalid expected_program_epoch={expected_program_epoch!r}")
+  names = (
+    "PROGRAM_INSTALL",
+    "PROGRAM_READ_REQ",
+    "PROGRAM_READ_RESP",
+    "PROGRAM_INSTALL_ACK",
+    "PROGRAM_READY",
+  )
+  streams: dict[tuple[int, int, str, int], dict[str, list[dict[str, Any]]]] = defaultdict(
+    lambda: defaultdict(list)
+  )
+  for name in names:
+    for row in messages[name]:
+      f = row["fields"]
+      key = (int(f["program_id"]), int(f["version"]), str(f["package_hash"]), int(f["program_epoch"]))
+      if expected_program_epoch is not None and key[3] != expected_program_epoch:
+        raise CaptureError(
+          "input_error", f"wrong PROGRAM epoch {key[3]} (expected {expected_program_epoch})"
+        )
+      streams[key][name].append(row)
+  if not streams:
+    raise CaptureError("INCOMPLETE", "missing PROGRAM_INSTALL/READY boundary messages")
+
+  programs_by_key: dict[tuple[int, int, str, int], perf.Program] = {}
+  installs: dict[perf.Program, perf.Install] = {}
+  ready_seq: dict[perf.Program, int] = {}
+  seen_id_ver: set[tuple[int, int]] = set()
+  for key, stream in streams.items():
+    pid, ver, pkg_hex, epoch = key
+    if not allow_multi_epoch and (pid, ver) in seen_id_ver:
+      fail("conflicting PROGRAM identity or epoch inside single session")
+    seen_id_ver.add((pid, ver))
+    start = _one(stream["PROGRAM_INSTALL"], "PROGRAM_INSTALL")
+    ack = _one(stream["PROGRAM_INSTALL_ACK"], "PROGRAM_INSTALL_ACK")
+    ready = _one(stream["PROGRAM_READY"], "PROGRAM_READY")
+    local = uint(ack, "install_handle")
+    if ready["fields"]["local_handle"] != local:
+      fail("PROGRAM_READY local_handle differs from PROGRAM_INSTALL_ACK")
+    requests, responses = stream["PROGRAM_READ_REQ"], stream["PROGRAM_READ_RESP"]
+    installed_len = uint(ack["fields"], "installed_len")
+    if (
+      not installed_len
+      or len(requests) != len(responses)
+      or len(requests) != (installed_len + CHUNK_BYTES - 1) // CHUNK_BYTES
+    ):
+      raise CaptureError("INCOMPLETE", "missing PROGRAM request/response or text extent")
+    tail = start["edge"]
+    text = bytearray()
+    for req, rsp in zip(requests, responses, strict=True):
+      chunk_len = uint(rsp["fields"], "hbm_chunk_len")
+      if not tail < req["edge"] < rsp["edge"] or not 0 < chunk_len <= CHUNK_BYTES:
+        fail("PROGRAM chunk order or chunk length invalid")
+      text.extend(_payload(rsp, chunk_len))
+      tail = _end(rsp)
+    if (
+      len(text) != installed_len
+      or hashlib.sha256(text).hexdigest() != ack["fields"]["measured_hash"]
+      or not tail < ack["edge"] < ready["edge"]
+    ):
+      fail("PROGRAM measured image hash or INSTALL_ACK/READY order mismatch")
+    prog = perf.Program(pid, ver, bytes.fromhex(pkg_hex), uint(start["fields"], "slot"), epoch)
+    programs_by_key[key] = prog
+    installs[prog] = perf.Install(session, prog, start["edge"], ready["edge"], local)
+    ready_seq[prog] = ready["seq"]
+  return programs_by_key, installs, ready_seq
+
+
+def _replay_roster(
+  waves: Sequence[WaveWindowSpec] | None, window: dict[str, Any], session: str
+) -> list[_ReplayTask]:
+  admissions = window.get("admissions")
+  if not isinstance(admissions, list) or not admissions:
+    raise CaptureError("INCOMPLETE", "missing window admissions")
+  by_tk: dict[tuple[int, int, int, int, int], _ReplayTask] = {}
+  seen_cg: set[tuple[int, int]] = set()
+  if waves is not None:
+    by_ordinal: dict[int, _ReplayTask] = {}
+    for row in admissions:
+      tile, ctx, generation, launch, root, ordinal, task_id, handle = owner_key(row["owner"])
+      if tile or ordinal >= len(waves) or ordinal in by_ordinal or waves[ordinal].ctx != ctx:
+        raise CaptureError("input_error", "wrong wave, Tile or Context owner")
+      if (launch, root, task_id, handle) != (0, 0, 0, 0):
+        raise CaptureError("input_error", "foreign root or logical TaskKey")
+      if (ctx, generation) in seen_cg:
+        fail("duplicate (ctx_slot, ctx_generation) in admissions")
+      seen_cg.add((ctx, generation))
+      wave = waves[ordinal]
+      owner = perf.Owner(session, (launch, root, ordinal, task_id, handle), ctx, generation)
+      by_ordinal[ordinal] = _ReplayTask(
+        wave=wave,
+        formal_wave=True,
+        owner=owner,
+        frame=uint(row, "frame_generation"),
+        views=list(row["bindings"]),
+      )
+    if len(by_ordinal) != len(waves):
+      raise CaptureError("INCOMPLETE", "missing wave admission owner")
+    return [by_ordinal[i] for i in range(len(waves))]
+
+  ordered: list[tuple[tuple[int, int, int, int, int], _ReplayTask]] = []
+  for idx, row in enumerate(admissions):
+    tile, ctx, generation, launch, root, ordinal, task_id, handle = owner_key(row["owner"])
+    if tile:
+      raise CaptureError("input_error", "non-zero Tile owner in oneTile boundary")
+    tk = (launch, root, ordinal, task_id, handle)
+    if tk in by_tk or (ctx, generation) in seen_cg:
+      fail("duplicate TaskKey or (ctx_slot, ctx_generation) in admissions")
+    seen_cg.add((ctx, generation))
+    owner = perf.Owner(session, tk, ctx, generation)
+    w_spec = WaveWindowSpec(wave_id=f"task_{idx}", ctx=ctx, slot="A")
+    rt = _ReplayTask(
+      wave=w_spec,
+      formal_wave=False,
+      owner=owner,
+      frame=uint(row, "frame_generation"),
+      views=list(row["bindings"]),
+    )
+    by_tk[tk] = rt
+    ordered.append((tk, rt))
+  ordered.sort(key=lambda item: item[0])
+  return [rt for _, rt in ordered]
+
+
+def _replay_bindings(t: _ReplayTask, ticket: dict[str, Any]) -> None:
+  t_binds = ticket.get("bindings")
+  if not isinstance(t_binds, list) or len(t_binds) != len(t.views) or not t.views:
+    raise CaptureError("input_error", "ticket bindings differ from admission descriptors")
+  for i, (desc, handle) in enumerate(zip(t.views, t_binds, strict=True)):
+    read = uint(desc, "readable", 1)
+    write = uint(desc, "writable", 1)
+    dir_in = uint(desc, "dir_in", 1)
+    size = uint(desc, "bytes")
+    if (read == write) or (dir_in != read) or not size:
+      fail("malformed L2 descriptor direction or byte extent")
+    generation = uint(handle, "generation")
+    if (
+      uint(handle, "binding_id") != i + 1
+      or uint(handle, "bytes") != size
+      or not generation
+      or any(type(handle[k]) is not str or not handle[k] for k in ("allocation_id", "backing_id"))
+    ):
+      fail("wrong live L2 allocation identity, generation or extent")
+    required = {
+      "desc_index": i,
+      "binding_id": i + 1,
+      "binding_generation": generation,
+      "binding_bytes": size,
+      "binding_offset": 0,
+      "bytes": size,
+      "dir_in": read,
+      "readable": read,
+      "writable": write,
+    }
+    if any(uint(desc, k) != v for k, v in required.items()):
+      fail("L2 descriptor differs from live binding generation or extent")
+    t.allocations.append(handle["allocation_id"])
+    t.bindings.append(perf.Binding(t.owner, i + 1, generation, handle["backing_id"]))
+
+
+def _tk_tuple(fields: dict[str, Any]) -> tuple[int, int, int, int, int]:
+  return (
+    uint(fields, "launch_generation"),
+    uint(fields, "root_launch_generation"),
+    uint(fields, "dispatch_ordinal"),
+    uint(fields, "task_id"),
+    uint(fields, "context_handle"),
+  )
+
+
+def _replay_admissions(
+  tasks: list[_ReplayTask],
+  journal: dict[str, Any],
+  messages: dict[str, list[dict[str, Any]]],
+  programs_by_key: Mapping[tuple[int, int, str, int], perf.Program],
+  installs: dict[perf.Program, perf.Install],
+  ready_seq: dict[perf.Program, int],
+  limits: BoundaryLimits,
+  *,
+  allow_cancel_reset: bool,
+) -> None:
+  tickets, routes = journal["tickets"], journal["routes"]
+  if len(routes) != len(tasks):
+    raise CaptureError("INCOMPLETE", "missing or extra Grid registration")
+  previous_edge = previous_cycle = 0
+  for seq, route in enumerate(routes):
+    edge = uint(route, "enqueue_edge", 32)
+    cycle = uint(route, "group_cycle")
+    if (
+      uint(route, "route_seq") != seq
+      or not 0 < edge <= journal["last_edge"]
+      or edge < previous_edge
+      or cycle < previous_cycle
+      or (seq and (cycle == previous_cycle) != (edge == previous_edge))
+    ):
+      fail("misordered Grid Route registration")
+    previous_edge, previous_cycle = edge, cycle
+  if len(tickets) > limits.max_tickets:
+    raise CaptureError("INCOMPLETE", f"boundary ticket overflow ({len(tickets)} > {limits.max_tickets})")
+  by_tk = {t.owner.task_key: t for t in tasks}
+  by_id = {t.wave.wave_id: t for t in tasks}
+  if len(by_tk) != len(tasks) or len(by_id) != len(tasks):
+    raise CaptureError("input_error", "duplicate workload task key or wave id")
+
+  stages: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+  for name in (
+    "TASK_PLAN",
+    "TASK_COMMIT",
+    "TASK_BIND_DESC",
+    "TASK_BIND",
+    "TASK_COMMIT_FINAL",
+    "TICKET_ROLLBACK",
+    "ACK",
+  ):
+    for row in messages[name]:
+      f = row["fields"]
+      key = name if name != "ACK" else f"ACK:{f['ack_for_message_type']}"
+      stages[f["txn_id"]][key].append(row)
+
+  retirement = ("RETIRE_READY", "RETIRE", "TASK_COMPLETION")
+  if not allow_cancel_reset and any(len(messages[name]) != len(tasks) for name in retirement):
+    raise CaptureError("INCOMPLETE", "missing or extra retirement owner")
+  if allow_cancel_reset and len(messages["TASK_COMPLETION"]) != len(tasks):
+    raise CaptureError("INCOMPLETE", "missing or extra TASK_COMPLETION owner")
+
+  enrolled: dict[perf.Owner, int] = {}
+  live: list[tuple[_ReplayTask, dict[str, Any], int]] = []
+  completion = {p: i + 1 for i, p in enumerate(sorted(installs, key=lambda p: installs[p].start))}
+  for ticket in tickets:
+    txn = uint(ticket, "txn_id")
+    if txn not in stages:
+      raise CaptureError("INCOMPLETE", "ticket missing corresponding control transaction")
+    stage = stages.pop(txn)
+    tk = _tk_tuple(ticket["task_key"])
+    t = by_tk.get(tk)
+    if t is None:
+      raise CaptureError("input_error", "ticket names unregistered task")
+    task_key = TaskKey(*t.owner.task_key).to_wire_fields()
+    context = {"ctx_slot": t.owner.ctx_slot, "ctx_generation": t.owner.ctx_generation}
+    if canonical(ticket["task_key"]) != canonical(task_key):
+      fail("queued owner differs from W1 TaskKey")
+    for records in stage.values():
+      for row in records:
+        f = row["fields"]
+        if "dispatch_ordinal" in f and any(f[k] != v for k, v in task_key.items()):
+          fail("control transaction changed TaskKey")
+        if "ctx_slot" in f and any(f[k] != v for k, v in context.items()):
+          fail("control transaction changed owner generation")
+    seq = uint(ticket, "route_seq")
+    if seq >= len(routes):
+      fail("ticket route_seq out of range")
+    route = routes[seq]
+    if (
+      canonical(route["task_key"]) != canonical(task_key)
+      or uint(route, "ctx_slot") != t.owner.ctx_slot
+      or enrolled.setdefault(t.owner, seq) != seq
+    ):
+      fail("Grid registration and TASK_PLAN owner differ")
+    enqueue = uint(ticket, "plan_enqueue_edge", 32)
+    if enqueue < route["enqueue_edge"] or (t.plan_edges and enqueue < t.plan_edges[-1]):
+      fail("TASK_PLAN predates Grid registration or a prior attempt")
+    t.plan_edges.append(enqueue)
+    plan = _one(stage.pop("TASK_PLAN", []), "TASK_PLAN")
+    plan_ack = _one(stage.pop("ACK:TASK_PLAN", []), "PLAN ACK")
+    if not 0 < enqueue < plan["edge"] <= plan_ack["edge"] or uint(ticket, "plan_seq") != plan["seq"]:
+      fail("wrong TASK_PLAN enqueue or receipt order")
+    if plan_ack["fields"]["outcome"] == "WAIT" and not stage and "acquire_edge" not in ticket:
+      continue
+    if plan_ack["fields"]["outcome"] != "ACCEPTED":
+      fail("unaccepted TASK_PLAN")
+    commit = _one(stage.pop("TASK_COMMIT", []), "TASK_COMMIT")
+    hold = _one(stage.pop("ACK:TASK_COMMIT", []), "COMMIT ACK")
+    if not plan_ack["edge"] < commit["edge"] <= hold["edge"]:
+      fail("wrong TASK_COMMIT order")
+    if hold["fields"]["outcome"] in ("STALE", "WAIT"):
+      rollback = _one(stage.pop("TICKET_ROLLBACK", []), "TICKET_ROLLBACK")
+      proof = _one(stage.pop("ACK:TICKET_ROLLBACK", []), "COMPENSATED")
+      if (
+        stage
+        or "acquire_edge" in ticket
+        or proof["fields"]["outcome"] != "COMPENSATED"
+        or not hold["edge"] < rollback["edge"] <= proof["edge"]
+      ):
+        fail("uncompensated admission retry")
+      continue
+    if hold["fields"]["outcome"] != "HOLD_READY":
+      fail("admission never received HOLD_READY")
+    descs = stage.pop("TASK_BIND_DESC", [])
+    bind = _one(stage.pop("TASK_BIND", []), "TASK_BIND")
+    bound = _one(stage.pop("ACK:TASK_BIND", []), "BIND ACK")
+    final = _one(stage.pop("TASK_COMMIT_FINAL", []), "TASK_COMMIT_FINAL")
+    accepted = _one(stage.pop("ACK:TASK_COMMIT_FINAL", []), "FINAL ACK")
+    bf = bind["fields"]
+    pkey = (int(bf["program_id"]), int(bf["version"]), str(bf["package_hash"]), int(bf["program_epoch"]))
+    p = programs_by_key.get(pkey)
+    if p is None:
+      raise CaptureError("input_error", "TASK_BIND names unregistered PROGRAM install")
+    install = installs[p]
+    if stage or bound["fields"]["outcome"] != "ACCEPTED" or accepted["fields"]["outcome"] != "ACCEPTED":
+      fail("extra admission stage or rejected BIND/FINAL")
+    if (
+      not descs
+      or not hold["edge"] < descs[0]["edge"] <= descs[-1]["edge"] < bind["edge"] <= bound["edge"]
+      or not bound["edge"] <= uint(ticket, "acquire_edge", 32) < final["edge"] <= accepted["edge"]
+      or not install.ready < final["edge"]
+      or uint(ticket, "accepted_edge", 32) != accepted["edge"]
+    ):
+      fail("misordered BIND, PROGRAM acquisition or FINAL")
+    expected = [dict(d, txn_id=txn, **context) for d in t.views]
+    if canonical([r["fields"] for r in descs]) != canonical(expected):
+      fail("accepted TASK_BIND_DESC differs from observed admission")
+    if bf != dict(_identity(p), txn_id=txn, **context, desc_count=len(descs)):
+      raise CaptureError("input_error", "TASK_BIND program, epoch or owner differs from install")
+    if (
+      uint(ticket, "slot") != p.slot
+      or uint(ticket, "epoch") != p.epoch
+      or uint(ticket, "program_id") != p.program_id
+      or uint(ticket, "version") != p.version
+      or ticket["package_hash"] != p.package_hash.hex()
+      or uint(ticket, "completion_id") != completion[p]
+      or uint(ticket, "ready_seq") != ready_seq[p]
+      or uint(ticket, "local_handle") != install.local_handle
+    ):
+      raise CaptureError("input_error", "stale PROGRAM reference, epoch, READY sequence or local handle")
+    resources = [
+      r
+      for r in messages["RESOURCE_UPDATE"]
+      if commit["edge"] <= r["edge"]
+      and r["fields"]["arena_alloc_gen"] == t.frame
+      and all(r["fields"][k] == v for k, v in context.items())
+      and not r["fields"]["tile_id"]
+    ]
+    if not resources or not t.frame:
+      raise CaptureError("INCOMPLETE", "missing committed Frame generation")
+
+    comp = _one(
+      [r for r in messages["TASK_COMPLETION"] if _tk_tuple(r["fields"]) == t.owner.task_key],
+      "TASK_COMPLETION",
+    )
+    comp_status = str(comp["fields"]["status"])
+    if not allow_cancel_reset:
+      if comp_status != "DONE" or comp["fields"]["first_fault_ref"]:
+        fail("unsuccessful Task terminal")
+      rr = _one(
+        [r for r in messages["RETIRE_READY"] if _tk_tuple(r["fields"]) == t.owner.task_key], "RETIRE_READY"
+      )
+      ret = _one([r for r in messages["RETIRE"] if _tk_tuple(r["fields"]) == t.owner.task_key], "RETIRE")
+      if not accepted["edge"] < rr["edge"] < ret["edge"] < comp["edge"]:
+        fail("out-of-order retirement on control link")
+    else:
+      if comp_status not in ("DONE", "RESET"):
+        fail(f"unexpected Task completion status {comp_status!r}")
+      if comp_status == "DONE" and comp["fields"]["first_fault_ref"]:
+        fail("faulted DONE Task terminal")
+      rr = _one(
+        [
+          r
+          for r in messages["RETIRE_READY"]
+          if _tk_tuple(r["fields"]) == t.owner.task_key and accepted["edge"] < r["edge"] < comp["edge"]
+        ],
+        "RETIRE_READY",
+      )
+      all_rets = [r for r in messages["RETIRE"] if _tk_tuple(r["fields"]) == t.owner.task_key]
+      in_win_rets = [r for r in all_rets if rr["edge"] < r["edge"] < comp["edge"]]
+      ret = _one(in_win_rets, "RETIRE")
+      late_rets = [r for r in all_rets if r["edge"] > comp["edge"]]
+      if len(in_win_rets) + len(late_rets) != len(all_rets):
+        fail("out-of-order RETIRE before RETIRE_READY")
+      if late_rets and comp_status != "RESET":
+        fail("unexpected late-echo RETIRE on DONE task")
+      t.late_echo_retire_edges = [int(r["edge"]) for r in late_rets]
+    for r_row, r_name in ((rr, "RETIRE_READY"), (ret, "RETIRE")):
+      f = r_row["fields"]
+      if any(f[k] != v for k, v in context.items()):
+        fail(f"{r_name} changed Task owner")
+      if r_name == "RETIRE" and (f["arena_alloc_gen"] != t.frame or f["tile_id"]):
+        fail("retirement changed Frame generation")
+
+    if t.successful_txn_id >= 0:
+      fail("duplicate successful admission ticket for owner")
+    t.program = p
+    t.route_seq = seq
+    t.successful_txn_id = txn
+    t.plan_edge = int(plan["edge"])
+    t.final = int(final["edge"])
+    t.accepted_edge = int(accepted["edge"])
+    t.retire_ready_edge = int(rr["edge"])
+    t.retire_edge = int(ret["edge"])
+    t.done = int(comp["edge"])
+    t.completion_status = comp_status
+    _replay_bindings(t, ticket)
+    live.append((t, ticket, int(commit["edge"])))
+
+  owners = {t.owner for t, _, _ in live}
+  if (
+    stages
+    or len(live) != len(tasks)
+    or len(owners) != len(tasks)
+    or len(set(enrolled.values())) != len(tasks)
+  ):
+    raise CaptureError("INCOMPLETE", "unmatched, missing or duplicate admission")
+  starters: set[perf.Program] = set()
+  for t, ticket, edge in sorted(live, key=lambda item: item[1]["acquire_edge"]):
+    assert t.program is not None
+    p = t.program
+    if ticket["pending"] is True and ticket["acquire_handle"] is None:
+      kind = "shared" if p in starters else "install"
+      starters.add(p)
+    elif ticket["pending"] is False and uint(ticket, "acquire_handle") == installs[p].local_handle:
+      kind = "hit"
+    else:
+      fail("PROGRAM acquire handle does not match live residency")
+    t.admission = perf.Admission(
+      t.owner,
+      p,
+      routes[enrolled[t.owner]]["enqueue_edge"],
+      edge,
+      ticket["acquire_edge"],
+      kind,
+      ticket["local_handle"],
+    )
+  for t in tasks:
+    assert t.admission is not None
+    for dep in t.wave.dependencies:
+      if by_id[dep].done > t.admission.queued:
+        fail("scheduled dependency not complete before enqueue")
+
+
+def _replay_transfers(
+  tasks: list[_ReplayTask],
+  messages: dict[str, list[dict[str, Any]]],
+  queue: list[dict[str, Any]],
+  msg_index_by_id: Mapping[int, int],
+  *,
+  allow_cancel_reset: bool,
+) -> list[dict[str, Any]]:
+  by_context = {(t.owner.ctx_slot, t.owner.ctx_generation): t for t in tasks}
+  by_wave = {t.wave.wave_id: t for t in tasks}
+  segments: dict[perf.Binding, list[tuple[int, bytes, int]]] = defaultdict(list)
+  responses: dict[tuple[int, int], list[tuple[int, dict[str, Any], int]]] = defaultdict(list)
+  terminals: dict[tuple[int, int], dict[str, Any]] = {}
+  if len(queue) != len(messages["MEM_RSP"]):
+    raise CaptureError("INCOMPLETE", "missing queued or accepted MEM_RSP")
+  for queued, rsp in zip(queue, messages["MEM_RSP"], strict=True):
+    qedge = uint(queued, "edge", 32)
+    f = rsp["fields"]
+    if queued["header"] != wire.pack("MEM_RSP", f, rsp["seq"]).hex() or not 0 < qedge < rsp["edge"]:
+      fail("MEM_RSP transaction differs from actual queued service reply")
+    key = (int(f["txn_id"]), int(f["slice_id"]))
+    if not allow_cancel_reset and key in responses:
+      fail("duplicate MEM_RSP transaction/slice")
+    responses[key].append((qedge, rsp, msg_index_by_id[id(rsp)]))
+  for terminal in messages["TERMINAL_ACK"]:
+    f = terminal["fields"]
+    key = (int(f["txn_id"]), int(f["slice_id"]))
+    if key in terminals:
+      fail("duplicate memory terminal")
+    if not allow_cancel_reset and f["final_state"] != "COMPLETED":
+      fail("unsuccessful memory terminal")
+    if allow_cancel_reset and f["final_state"] not in ("COMPLETED", "ISOLATED"):
+      fail(f"unexpected memory terminal state {f['final_state']!r}")
+    terminals[key] = terminal
+
+  cancelled_req_done: dict[tuple[int, int], int] = {}
+  for req in messages["MEM_REQ"]:
+    f = req["fields"]
+    key = (int(f["txn_id"]), int(f["slice_id"]))
+    t = by_context.get((int(f["ctx_slot"]), int(f["ctx_generation"])))
+    if (
+      t is None
+      or f["tile_id"]
+      or f["arena_alloc_gen"] != t.frame
+      or f["scope_epoch"] != L2_SCOPE_EPOCH
+      or not 1 <= f["binding_id"] <= len(t.bindings)
+    ):
+      fail("MEM_REQ has no matching Tile, owner, Frame, scope or binding")
+    b_idx = int(f["binding_id"]) - 1
+    binding = t.bindings[b_idx]
+    write = uint(t.views[b_idx], "writable", 1) == 1
+    size, offset = int(f["length"]), int(f["binding_offset"])
+    if (
+      f["mem_op"] != int(write)
+      or f["binding_generation"] != binding.generation
+      or not 0 < size <= MEMORY_BLOB_MAX_BYTES
+      or f["slice_count"] != 1
+      or f["slice_id"]
+    ):
+      fail("wrong L2 generation, direction, line or native slice")
+    if key not in terminals:
+      raise CaptureError("INCOMPLETE", "missing TERMINAL_ACK for request transaction/slice")
+    term = terminals.pop(key)
+    cand_rsps = responses.get(key)
+    if not cand_rsps:
+      raise CaptureError("INCOMPLETE", "missing MEM_RSP for request transaction/slice")
+    qedge, rsp, rsp_msg_idx = cand_rsps.pop(0)
+    if not cand_rsps:
+      responses.pop(key, None)
+    reply = rsp["fields"]
+    if t.completion_status == "DONE":
+      if term["fields"]["final_state"] != "COMPLETED":
+        fail("DONE task has non-COMPLETED memory terminal")
+      if (
+        not t.final < req["edge"] <= _end(req) <= qedge < rsp["edge"] <= _end(rsp) <= term["edge"] <= t.done
+        or reply["binding_generation"] != binding.generation
+        or reply["status"] != STATUS_OK
+        or reply["visibility"] != (VIS_L2 if write else VIS_NONE)
+        or term["fields"]["slice_count"] != f["slice_count"]
+      ):
+        fail("invalid request/ACK order, visibility, generation or terminal")
+      if (rsp if write else req).get("body"):
+        fail("unexpected data on L2 read request or write ACK")
+      blob = _payload(req if write else rsp, size)
+      segments[binding].append((offset, blob, int(req["edge"])))
+      if write:
+        rsp_e = int(rsp["edge"])
+        t.writes.append(perf.Ack(binding, *key, offset, size, rsp_e))
+        if rsp_e >= t.final_l2_ack_edge_seen:
+          t.final_l2_ack_edge_seen = rsp_e
+          t.final_l2_ack_msg_index = rsp_msg_idx
+        t.write_bytes += size
+      else:
+        t.read_bytes += size
+    else:
+      # Cancelled (RESET) task: record completion bound so late-echo MEM_RSP is verified post-RESET.
+      cancelled_req_done[key] = t.done
+      if not (
+        t.final < req["edge"] <= _end(req) <= qedge < rsp["edge"] <= _end(rsp) <= term["edge"] <= t.done
+      ):
+        fail("invalid cancelled-task request/ACK order")
+
+  if terminals:
+    fail("unmatched TERMINAL_ACK")
+  for key, leftover in list(responses.items()):
+    if not allow_cancel_reset or key not in cancelled_req_done:
+      fail("unmatched MEM_RSP")
+    reset_done = cancelled_req_done[key]
+    for _qedge, rsp, _idx in leftover:
+      if int(rsp["edge"]) <= reset_done:
+        fail("duplicate MEM_RSP inside active task window")
+
+  # Match PHASE_SIGNAL(output_ready) strictly by full 5-tuple task_key
+  out_ready_by_tk: dict[tuple[int, int, int, int, int], int] = {}
+  for row in messages["PHASE_SIGNAL"]:
+    f = row["fields"]
+    if f["direction"] != "output_ready":
+      continue
+    tk = _tk_tuple(f)
+    if tk in out_ready_by_tk:
+      fail("duplicate output_ready PHASE_SIGNAL")
+    out_ready_by_tk[tk] = int(row["edge"])
+
+  seen: set[str] = set()
+  allocations: set[str] = set()
+  consumers = {t.wave.input_from for t in tasks if t.wave.input_from is not None}
+  intermediate: list[dict[str, Any]] = []
+  actual: dict[perf.Binding, bytes] = {}
+  for t in tasks:
+    if t.completion_status != "DONE":
+      if t.owner.task_key in out_ready_by_tk:
+        fail("cancelled RESET task emitted output_ready")
+      continue
+    assert t.admission is not None
+    if t.owner.task_key in out_ready_by_tk:
+      t.output_ready_edge = out_ready_by_tk[t.owner.task_key]
+    starts: list[int] = []
+    for i, binding in enumerate(t.bindings):
+      read = uint(t.views[i], "readable", 1) == 1
+      expected_len = uint(t.views[i], "bytes")
+      cursor = 0
+      pieces = sorted(segments[binding])
+      for offset, data, edge in pieces:
+        if offset < cursor or offset + len(data) > expected_len:
+          fail("duplicate or out-of-range L2 bytes")
+        if offset != cursor:
+          raise CaptureError("INCOMPLETE", "gap in required L2 extent")
+        cursor += len(data)
+        if read:
+          starts.append(edge)
+      if cursor != expected_len:
+        raise CaptureError("INCOMPLETE", "missing L2 request/ACK byte coverage")
+      blob = b"".join(data for _, data, _ in pieces)
+      if read and t.wave.input_from is not None:
+        source = by_wave[t.wave.input_from]
+        producer = source.bindings[-1]
+        if (
+          producer.backing_id != binding.backing_id
+          or producer.generation != binding.generation
+          or source.allocations[-1] != t.allocations[i]
+          or actual.get(producer) != blob
+          or not source.writes
+        ):
+          fail("borrowed C: consumer did not read its producer's actual L2 backing and bytes")
+        ack = max(a.edge for a in source.writes)
+        ready_edge = out_ready_by_tk.get(source.owner.task_key)
+        if ready_edge is None:
+          raise CaptureError("INCOMPLETE", "missing producer C output_ready")
+        if not ack <= ready_edge <= t.admission.queued:
+          fail("C dependency missing producer publication after write ACK")
+        if ack >= min(starts):
+          fail("C read before complete producer write ACK coverage")
+        if not t.wave.warmup:
+          intermediate.append(
+            {
+              "output_ready_edge": ready_edge,
+              "read_bytes": t.read_bytes,
+              "write_bytes": source.write_bytes,
+              "producer": source.wave.wave_id,
+              "consumer": t.wave.wave_id,
+              "backing_id": binding.backing_id,
+              "bytes": len(blob),
+              "write_ack_edge": ack,
+              "first_read_edge": min(starts),
+              "sha256": hashlib.sha256(blob).hexdigest(),
+            }
+          )
+      elif binding.backing_id in seen or t.allocations[i] in allocations:
+        fail("undeclared L2 backing alias")
+      seen.add(binding.backing_id)
+      allocations.add(t.allocations[i])
+      if not read and t.wave.wave_id in consumers:
+        actual[binding] = blob
+    t.first_read = min(starts) if starts else None
+  return intermediate
+
+
+def _derive_replay(
+  tasks: list[_ReplayTask],
+  installs: dict[perf.Program, perf.Install],
+  temperature: str,
+  exclusions: tuple[int, int] | None,
+) -> tuple[perf.Windows, dict[int, tuple[perf.Admission, int]]]:
+  outputs: list[perf.Output] = []
+  starts: list[perf.BlockStart] = []
+  block_owner: dict[int, tuple[perf.Admission, int]] = {}
+  consumed = {t.wave.input_from for t in tasks if t.wave.input_from is not None}
+  for t in tasks:
+    assert t.admission is not None
+    w_indices = [i for i, d in enumerate(t.views) if uint(d, "writable", 1) == 1]
+    if not w_indices:
+      raise CaptureError("input_error", "completed task has no writable output binding")
+    final = t.wave.wave_id not in consumed
+    if len(w_indices) == 1 and t.wave.blocks > 1:
+      bi = w_indices[0]
+      total_bytes = uint(t.views[bi], "bytes")
+      if t.wave.block_sizes is not None:
+        sizes = t.wave.block_sizes
+        if len(sizes) != t.wave.blocks or sum(sizes) != total_bytes:
+          raise CaptureError("input_error", "workload block partition differs from output binding bytes")
+      else:
+        if total_bytes % t.wave.blocks != 0:
+          raise CaptureError("input_error", "output binding bytes not evenly divisible by block count")
+        sizes = (total_bytes // t.wave.blocks,) * t.wave.blocks
+      if t.wave.useful_macs % t.wave.blocks != 0:
+        raise CaptureError("input_error", "workload block MAC partition is not exact")
+      macs_per_block = t.wave.useful_macs // t.wave.blocks
+      offset = 0
+      for b_size in sizes:
+        ordinal = len(outputs)
+        outputs.append(perf.Output(ordinal, t.bindings[bi], offset, b_size, final))
+        block_owner[ordinal] = (t.admission, macs_per_block)
+        if final and exclusions is not None:
+          if t.first_read is None:
+            raise CaptureError("INCOMPLETE", "missing first_read edge for steady interior block")
+          starts.append(perf.BlockStart(ordinal, t.owner, t.first_read))
+        offset += b_size
+    else:
+      for bi in w_indices:
+        b_size = uint(t.views[bi], "bytes")
+        ordinal = len(outputs)
+        outputs.append(perf.Output(ordinal, t.bindings[bi], 0, b_size, final))
+        block_owner[ordinal] = (t.admission, t.wave.useful_macs if len(w_indices) == 1 else 0)
+        if final and exclusions is not None:
+          if t.first_read is None:
+            raise CaptureError("INCOMPLETE", "missing first_read edge for steady interior block")
+          starts.append(perf.BlockStart(ordinal, t.owner, t.first_read))
+  used_progs = {t.program for t in tasks if t.program is not None}
+  active_installs = tuple(installs[p] for p in used_progs)
+  windows = perf.derive_windows(
+    temperature,
+    tuple((t.owner, t.program) for t in tasks if t.program is not None),
+    tuple(outputs),
+    tuple(t.admission for t in tasks if t.admission is not None),
+    active_installs,
+    tuple(a for t in tasks for a in t.writes),
+    perf.Steady(*exclusions, tuple(starts)) if exclusions is not None else None,
+  )
+  return windows, block_owner
+
+
+def replay_v4_boundary_windows(
+  passive: Path,
+  *,
+  normal: Path | None = None,
+  waves: Sequence[WaveWindowSpec] | None = None,
+  workload: str | None = None,
+  temperature: str = "cold",
+  expected_program_epoch: int | None = None,
+  limits: BoundaryLimits | None = None,
+  steady_exclusions: tuple[int, int] | None = None,
+  allow_cancel_reset: bool = False,
+) -> dict[str, Any]:
+  """Shared pure-boundary window replayer backed directly by `cu_perf_windows_v2.derive_windows()`.
+
+  Validates formal `boundary.json` (`routes`, successful `tickets`, `PROGRAM_*`, `reply_queue`,
+  `MEM_REQ`/`MEM_RSP`/`TERMINAL_ACK`, `RETIRE_READY`/`RETIRE`/`TASK_COMPLETION`, `PHASE_SIGNAL`)
+  and derives measured main, warm-prime excluded, queue, and steady windows strictly from contract
+  primitives without filename guessing, `RETIRE`-as-ACK fallback, or summary trust.
+  """
+  bound = limits or BoundaryLimits()
+  bound.validate()
+  if temperature not in ("cold", "warm"):
+    raise CaptureError("input_error", f"invalid temperature {temperature!r}")
+  if workload is not None and workload not in V4_WORKLOAD_FAMILIES:
+    raise CaptureError("input_error", f"unknown V4-26 workload {workload!r}")
+  if steady_exclusions is not None:
+    if waves is None:
+      raise CaptureError("input_error", "steady window requires formal wave roster")
+    measured_w = [w for w in waves if not w.warmup]
+    total_blocks = sum(w.blocks for w in measured_w)
+    if (
+      workload not in ("dense_steady", "control_mfe_prefetch")
+      or steady_exclusions not in ((4, 4), (8, 8))
+      or (steady_exclusions == (4, 4) and total_blocks != 16)
+      or (steady_exclusions == (8, 8) and total_blocks != 32)
+      or any(w.blocks != 2 or w.useful_macs != 131_072 for w in measured_w)
+    ):
+      raise CaptureError(
+        "input_error", "steady window requires exact signed 16-block or 32-block partition"
+      )
+  try:
+    if normal is not None:
+      journal, window, session = _pair(normal, passive, bound)
+    else:
+      _nonce, session, _man, window, journal = _read_boundary_session(passive, "passive", bound)
+    msg_index_by_id = {id(row): idx for idx, row in enumerate(journal["messages"])}
+    messages = _messages(journal, bound)
+    programs_by_key, installs, ready_seq = _programs_from_boundary(
+      messages, session, expected_program_epoch=expected_program_epoch, allow_multi_epoch=allow_cancel_reset
+    )
+    tasks = _replay_roster(waves, window, session)
+    _replay_admissions(
+      tasks,
+      journal,
+      messages,
+      programs_by_key,
+      installs,
+      ready_seq,
+      bound,
+      allow_cancel_reset=allow_cancel_reset,
+    )
+    intermediate = _replay_transfers(
+      tasks, messages, journal["reply_queue"], msg_index_by_id, allow_cancel_reset=allow_cancel_reset
+    )
+
+    completed = [t for t in tasks if t.completion_status == "DONE"]
+    cancelled = [t for t in tasks if t.completion_status != "DONE"]
+    measured = [t for t in completed if not t.wave.warmup]
+    priming = [t for t in completed if t.wave.warmup]
+    if not measured or bool(priming) != (temperature == "warm"):
+      raise CaptureError("input_error", "temperature requires explicit same-session priming for warm only")
+
+    if priming:
+      if completed[: len(priming)] != priming or max(t.done for t in priming) > min(
+        t.admission.queued for t in measured if t.admission is not None
+      ):
+        fail("warmup not complete before measured workload enqueue")
+      full, _ = _derive_replay(completed, installs, "cold", None)
+      scope, block_owner = _derive_replay(measured, installs, "warm", steady_exclusions)
+    else:
+      full, block_owner = _derive_replay(measured, installs, "cold", steady_exclusions)
+      scope = full
+
+    consumed_ids = {t.wave.input_from for t in completed if t.wave.input_from is not None}
+    wave_windows: list[dict[str, Any]] = []
+    measured_queue_edges: list[int] = []
+    for t in tasks:
+      assert t.admission is not None and t.program is not None
+      p = t.program
+      install = installs[p]
+      q_edges = t.admission.edge - t.admission.queued
+      if t.completion_status == "DONE":
+        span = full.tasks[t.owner]
+        if not t.wave.warmup:
+          measured_queue_edges.append(full.queue[t.owner])
+        ack_edge: int | None = span.last
+        t_edges: int | None = span.edges
+        final_out = t.wave.wave_id not in consumed_ids
+      else:
+        ack_edge = None
+        t_edges = None
+        final_out = False
+      wave_windows.append(
+        {
+          "wave_id": t.wave.wave_id if t.formal_wave else None,
+          "ctx_slot": t.owner.ctx_slot,
+          "ctx_generation": t.owner.ctx_generation,
+          "task_key": list(t.owner.task_key),
+          "warmup": t.wave.warmup,
+          "final_output": final_out,
+          "completion_status": t.completion_status,
+          "route_seq": t.route_seq,
+          "successful_txn_id": t.successful_txn_id,
+          "enqueue_edge": t.admission.queued,
+          "plan_edge": t.plan_edge,
+          "admission_edge": t.admission.edge,
+          "queue_edges": q_edges,
+          "acquire_edge": t.admission.acquire,
+          "final_edge": t.final,
+          "accepted_edge": t.accepted_edge,
+          "first_read_edge": t.first_read,
+          "final_l2_ack_edge": ack_edge,
+          "final_l2_ack_msg_index": t.final_l2_ack_msg_index,
+          "output_ready_edge": t.output_ready_edge,
+          "retire_ready_edge": t.retire_ready_edge,
+          "retire_edge": t.retire_edge,
+          "done_edge": t.done,
+          "late_echo_retire_edges": list(t.late_echo_retire_edges),
+          "edges": t_edges,
+          "plan_enqueue_edge": t.plan_edges[0],
+          "plan_attempt_edges": list(t.plan_edges),
+          "route_to_plan_edges": t.plan_edges[0] - t.admission.queued,
+          "blocks": t.wave.blocks,
+          "useful_macs": t.wave.useful_macs,
+          "l2_read_bytes": t.read_bytes,
+          "l2_write_bytes": t.write_bytes,
+          "program": {
+            "program_id": p.program_id,
+            "version": p.version,
+            "package_hash": p.package_hash.hex(),
+            "slot": p.slot,
+            "epoch": p.epoch,
+            "local_handle": install.local_handle,
+            "kind": t.admission.kind,
+            "acquire_edge": t.admission.acquire,
+            "install_edge": install.start,
+            "ready_edge": install.ready,
+          },
+        }
+      )
+
+    steady = _format_steady_window(scope, block_owner)
+    warm_prime_excluded_range: list[int] | None = None
+    warm_prime_window: dict[str, Any] | None = None
+    if priming:
+      p_enq = min(t.admission.queued for t in priming if t.admission is not None)
+      p_commit = min(full.tasks[t.owner].first for t in priming)
+      p_ack = max(full.tasks[t.owner].last for t in priming)
+      p_done = max(t.done for t in priming)
+      warm_prime_excluded_range = [p_enq, p_done]
+      warm_prime_window = {
+        **_span(p_commit, p_ack),
+        "enqueue_edge": p_enq,
+        "done_edge": p_done,
+        "excluded_range": warm_prime_excluded_range,
+        "wave_ids": [t.wave.wave_id for t in priming],
+        "owners": [f"ctx{t.owner.ctx_slot}_gen{t.owner.ctx_generation}" for t in priming],
+      }
+
+    reads = sum(t.read_bytes for t in measured)
+    writes = sum(t.write_bytes for t in measured)
+    first_measured_enqueue = min(t.admission.queued for t in measured if t.admission is not None)
+    first_measured_final = min(t.final for t in measured)
+    first_session_final = min(t.final for t in tasks)
+    return {
+      "admission_edge": scope.batch.first,
+      "final_l2_ack_edge": scope.batch.last,
+      "task_window_edges": scope.batch.edges,
+      "first_measured_enqueue_edge": first_measured_enqueue,
+      "first_measured_final_edge": first_measured_final,
+      "first_session_final_edge": first_session_final,
+      "enqueue_through_ack": scope.batch.last - first_measured_enqueue + 1,
+      "measured_queue_edges": measured_queue_edges,
+      "warm_prime_excluded_range": warm_prime_excluded_range,
+      "warm_prime_window": warm_prime_window,
+      "total_l2_bytes": reads + writes,
+      "l2_read_bytes": reads,
+      "l2_write_bytes": writes,
+      "total_tasks": len(measured),
+      "wave_windows": wave_windows,
+      "steady_window": steady,
+      "intermediate_transfers": intermediate,
+      "intermediate_l2_bytes": sum(row["read_bytes"] + row["write_bytes"] for row in intermediate),
+      "cancelled_owners": [f"ctx{t.owner.ctx_slot}_gen{t.owner.ctx_generation}" for t in cancelled],
+      "program_bytes": (
+        sum(r["fields"]["hbm_chunk_len"] for r in messages["PROGRAM_READ_RESP"])
+        if temperature == "cold"
+        else 0
+      ),
+      "boundary_beats": int(journal["beat_count"]),
+      "boundary_tickets": len(journal["tickets"]),
+      "wire_cohort": _wire_cohort_summary(messages),
+      "session": session,
+    }
   except CaptureError:
     raise
   except ObservationError as exc:

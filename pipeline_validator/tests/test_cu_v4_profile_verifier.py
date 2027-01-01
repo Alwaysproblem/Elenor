@@ -9,6 +9,7 @@ import json
 import os
 from fractions import Fraction
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -23,6 +24,8 @@ from hardware.coral_nexus.verification.checkers.cu_v4_profile_verifier import (
   _REQUIRED_G1_CHECKS,
   VERDICT_EXIT,
   ProfileVerifyError,
+  _assert_legacy_has_no_uce_stream,
+  _build_profile_return_inputs,
   _check_external_0444,
   _check_regular_no_alias,
   _passive_stream_view,
@@ -37,6 +40,8 @@ from hardware.coral_nexus.verification.checkers.cu_v4_profile_verifier import (
   verify_prettierignore_pin,
   verify_profile_bundle,
 )
+from hardware.coral_nexus.verification.checkers.cu_workload_schedule import WaveSpec
+from hardware.coral_nexus.verification.checkers.cu_workloads_check import WorkloadCase
 from hardware.coral_nexus.verification.contracts import cu_perf_observation_v2 as obs_v2
 from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import ObservationError
 from hardware.coral_nexus.verification.matrix.cu_v4_profile_prereg import (
@@ -47,7 +52,9 @@ from hardware.coral_nexus.verification.matrix.cu_v4_profile_prereg import (
   load_yaml_strict,
   validate_prereg_doc,
 )
+from pipeline_validator.package import LoadedPackage
 from pipeline_validator.package.binding_ir import H
+from pipeline_validator.package.vme_policy import VmePolicyPayload
 
 REPO_ROOT = H.parents[1]
 
@@ -1016,3 +1023,115 @@ def test_wave1_r25_warm_prime_only_lmd_fails_closed(tmp_path: Path) -> None:
     check_row6_ablation_overlaps(
       pair, cell="both_double", n=1, measured_window=(10, 20), measured_owners={(0, 1)}
     )
+
+
+def test_r05_profile_return_inputs_multigen_and_legacy_segregation(tmp_path: Path) -> None:
+  """R05 profile helpers: bind multi-gen A/B waves to verified ELFs & forbid legacy_A UCE streams."""
+  case = WorkloadCase(
+    name="r05_return_input", inputs={}, outputs={}, vme_flags=0, rvv_flags=0, useful_macs=0, blocks=0
+  )
+  empty_policy = VmePolicyPayload(
+    is_vme=False,
+    mode_table_name="none",
+    allow_interblock_vset=False,
+    modes=(),
+    transitions=(),
+    chains=(),
+    drain_whitelist_mask=0,
+    wait_event_mask=0,
+    seed_method_mask=0,
+  )
+
+  def _make_pkg(*, package_hash: str, text: bytes, elf_sha256: str, text_base: int) -> LoadedPackage:
+    raw: dict[str, Any] = {"image": {"bytes_sha256": elf_sha256, "link_layout": {"text_base": text_base}}}
+    view = MappingProxyType(
+      {
+        "image": MappingProxyType(
+          {"bytes_sha256": elf_sha256, "link_layout": MappingProxyType({"text_base": text_base})}
+        )
+      }
+    )
+    return LoadedPackage(view=view, package_hash=package_hash, text=text, _raw=raw, vme_policy=empty_policy)
+
+  # 1. Multi-gen dual-slot waves with numeric slot_address (0 / 4096) in wave_windows
+  waves = (
+    WaveSpec(wave_id="prime_ctx0", ctx=0, slot="A", case=case),
+    WaveSpec(wave_id="meas_ctx0", ctx=0, slot="A", case=case),
+    WaveSpec(wave_id="meas_ctx1", ctx=1, slot="B", case=case),
+  )
+  pkg_a = _make_pkg(package_hash="aa" * 32, text=b"\x13\x00\x00\x00", elf_sha256="11" * 32, text_base=0x0)
+  pkg_b = _make_pkg(
+    package_hash="bb" * 32, text=b"\x67\x80\x00\x00", elf_sha256="22" * 32, text_base=0x1000
+  )
+  slot_pkgs: dict[str, LoadedPackage] = {"A": pkg_a, "B": pkg_b}
+  pass_m = {"elf_sha256": {"A": "11" * 32, "B": "22" * 32}}
+  wave_windows = [
+    {
+      "wave_id": "prime_ctx0",
+      "ctx_slot": 0,
+      "ctx_generation": 0,
+      "program": {"slot": 0, "package_hash": "aa" * 32},
+    },
+    {
+      "wave_id": "meas_ctx0",
+      "ctx_slot": 0,
+      "ctx_generation": 3,
+      "program": {"slot": 0, "package_hash": "aa" * 32},
+    },
+    {
+      "wave_id": "meas_ctx1",
+      "ctx_slot": 1,
+      "ctx_generation": 2,
+      "program": {"slot": 4096, "package_hash": "bb" * 32},
+    },
+  ]
+  sbo, self_map = _build_profile_return_inputs(
+    waves=waves,
+    wave_windows=wave_windows,
+    slot_pkgs=slot_pkgs,
+    pass_manifest=pass_m,
+    label="dual_contention/N4_dual/warm/rep1",
+  )
+  assert sbo == {(0, 0): "A", (0, 3): "A", (1, 2): "B"}
+  assert self_map == {"A": (b"\x13\x00\x00\x00", 0x0), "B": (b"\x67\x80\x00\x00", 0x1000)}
+
+  # Tampered manifest elf_sha256 MUST fail closed
+  with pytest.raises(ProfileVerifyError, match=r"elf_sha256\['B'\]") as e_elf:
+    _build_profile_return_inputs(
+      waves=waves,
+      wave_windows=wave_windows,
+      slot_pkgs=slot_pkgs,
+      pass_manifest={"elf_sha256": {"A": "11" * 32, "B": "99" * 32}},
+      label="dual_contention/N4_dual/warm/rep1",
+    )
+  assert e_elf.value.code == "input_error"
+
+  # Tampered wave package_hash MUST fail closed
+  bad_ww = [
+    dict(wave_windows[0]),
+    dict(wave_windows[1]),
+    {**wave_windows[2], "program": {"slot": 4096, "package_hash": "ff" * 32}},
+  ]
+  with pytest.raises(ProfileVerifyError, match=r"package_hash") as e_pkg:
+    _build_profile_return_inputs(
+      waves=waves,
+      wave_windows=bad_ww,
+      slot_pkgs=slot_pkgs,
+      pass_manifest=pass_m,
+      label="dual_contention/N4_dual/warm/rep1",
+    )
+  assert e_pkg.value.code == "FAIL"
+
+  # 2. Legacy A segregation: absent UCE stream passes; present .jsonl or .jsonl.gz fails
+  leg = tmp_path / "legacy_pair"
+  (leg / "passive/probe").mkdir(parents=True)
+  _assert_legacy_has_no_uce_stream(leg, "dual_contention/A_dual/cold/rep1")
+  for fname in ("uce_issue.jsonl", "uce_issue.jsonl.gz"):
+    p = leg / "passive/probe" / fname
+    p.write_bytes(b"fake")
+    with pytest.raises(
+      ProfileVerifyError, match=r"legacy_vme capture unexpectedly carries uce_issue"
+    ) as e_leg:
+      _assert_legacy_has_no_uce_stream(leg, "dual_contention/A_dual/cold/rep1")
+    assert e_leg.value.code == "FAIL"
+    p.unlink()

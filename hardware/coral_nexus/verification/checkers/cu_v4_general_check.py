@@ -36,13 +36,18 @@ import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_edges_check import (
   CaptureError,
-  events,
   fail,
   iter_pair_rows,
   read_pair_window,
   uint,
 )
 from hardware.coral_nexus.verification.checkers.cu_regrade import CuExpected
+from hardware.coral_nexus.verification.checkers.cu_v4_physical_join import (
+  V4PhysicalJoinVerifier,
+  extract_task_key,
+  iter_lockstep_edge_batches,
+  parse_w1_phase_grants,
+)
 from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
 from hardware.coral_nexus.verification.checkers.cu_v4_regrade import (
   _FRAME_CPU_BASE,
@@ -299,180 +304,82 @@ def _verify_mac_and_seed_accounting(
   policies: Mapping[str, dict[str, Any]],
   text_bases: Mapping[str, int],
   slot_text: Mapping[str, bytes] | None = None,
+  owner_task_keys: Mapping[tuple[int, int], tuple[int, int, int, int, int]] | None = None,
 ) -> dict[str, Any]:
-  # 1. Stream stall_and_am.jsonl: verify active_mask == 2 * effective_work & diag_zero_or_cancel == 0.
-  stall_vrf_total: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
-  stall_vrf_by_chain: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
-  stall_preload_total: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
-  stall_preload_by_chain: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
-  diag_zero_count = 0
+  """Authenticate every L/M/D/E2/return beat before aggregating per-(owner, chain) totals."""
+  streams_req = probe_req["streams"]
 
-  for row in iter_v4_probe_stream(
-    probe_dir / "stall_and_am.jsonl",
-    stream="stall_and_am",
-    request_bounds=probe_req["streams"]["stall_and_am"],
-    run=passive_run,
-    instances=instances,
-    last_edge=last_edge,
-  ):
-    sdk = str(row["source_delivery_kind"])
-    if sdk == "diag_zero_or_cancel" or int(row.get("diag_zero_or_cancel", 0)) != 0:
-      diag_zero_count += 1
-      fail(f"stall_and_am edge {row['edge']}: unexpected diag_zero_or_cancel record on clean run")
-    if sdk not in ("vrf_mac", "preload_mac"):
-      continue
-    if row["owner"] is None:
-      fail(f"stall_and_am {sdk} edge {row['edge']}: missing owner")
-    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
-    eff = int(row["effective_work"])
-    mask_int = int(str(row["active_mask"]), 16)
-    mask_bits = mask_int.bit_count()
-    if eff <= 0 or mask_int == 0:
-      fail(
-        f"stall_and_am {sdk} edge {row['edge']}: "
-        f"zero effective_work={eff} or active_mask={row['active_mask']}"
-      )
-    if mask_bits != 2 * eff:
-      fail(
-        f"stall_and_am {sdk} edge {row['edge']}: "
-        f"active_mask bit_count {mask_bits} != 2 * effective_work {eff}"
-      )
-    ch = row.get("chain")
-    if type(ch) is not int:
-      fail(f"stall_and_am {sdk} edge {row['edge']}: missing integer chain")
-    if sdk == "vrf_mac":
-      stall_vrf_total[pair] += eff
-      stall_vrf_by_chain[pair][ch] += eff
-    else:
-      stall_preload_total[pair] += eff
-      stall_preload_by_chain[pair][ch] += eff
-
-  # 2. Stream uce_issue.jsonl (e2_accept): map (owner, parent_tag) -> (rel_pc, kind, chain)
-  #    and count VTZERO seed accepts per owner.
-  tag_to_mac_chain: dict[tuple[tuple[int, int], int], int] = {}
-  opseq_to_mac_chain: dict[tuple[tuple[int, int], int], int] = {}
-  seed_count_by_owner: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
-  for row in iter_v4_probe_stream(
-    probe_dir / "uce_issue.jsonl",
-    stream="uce_issue",
-    request_bounds=probe_req["streams"]["uce_issue"],
-    run=passive_run,
-    instances=instances,
-    last_edge=last_edge,
-  ):
-    if str(row["stage"]) != "e2_accept":
-      continue
-    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "uce_issue.owner")
-    slot = slot_by_owner[pair]
-    pol = policies[slot]
-    abs_pc = _parse_int_or_hex(row["pc"], "uce_issue.pc")
-    rel_pc = abs_pc - text_bases[slot]
-    ptag_raw = row.get("parent_tag")
-    op_row = _resolve_e2_op(
-      pol, slot_text[slot] if slot_text is not None else None, rel_pc, instances=instances
+  def _stream(name: str) -> Any:
+    return iter_v4_probe_stream(
+      probe_dir / f"{name}.jsonl",
+      stream=name,
+      request_bounds=streams_req[name],
+      run=passive_run,
+      instances=instances,
+      last_edge=last_edge,
     )
-    if op_row is not None and op_row.get("step") == "mac":
-      if ptag_raw is None:
-        fail(f"uce_issue e2_accept owner {pair} rel_pc=0x{rel_pc:x}: missing parent_tag on MAC op")
-      ptag = _parse_int_or_hex(ptag_raw, "uce_issue.parent_tag")
-      ch_id = int(op_row["chain"])
-      tag_to_mac_chain[(pair, ptag)] = ch_id
-      if "op_seq" in row and row["op_seq"] is not None:
-        opseq_to_mac_chain[(pair, int(row["op_seq"]))] = ch_id
-    elif op_row is not None and op_row.get("step") == "seed":
-      seed_count_by_owner[pair] += 1
 
-  # 3. Stream edges.jsonl compute events: join (owner, compute.tag) -> chain, split by chain source,
-  #    and cross-check exact sum equality against stall_and_am.jsonl!
-  joined_chain_macs: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
-  joined_vrf_sum: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
-  joined_vrf_by_chain: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
-  joined_preload_by_chain: dict[tuple[int, int], Counter[int]] = {p: Counter() for p in owners}
+  tk_map: dict[tuple[int, int], tuple[int, int, int, int, int]] = (
+    dict(owner_task_keys) if owner_task_keys is not None else {}
+  )
+  if not tk_map:
+    for adm in window.get("admissions", ()):
+      ow = adm["owner"]
+      tk_map[(int(ow["ctx_slot"]), int(ow["ctx_generation"]))] = extract_task_key(ow, "window.admissions")
 
-  for row in iter_pair_rows(passive, window, instances=instances):
-    comp_list = events(row, "compute")
-    if not comp_list:
-      continue
-    row_owner_obj = row.get("owner")
-    row_owner: tuple[int, int] | None = None
-    if (
-      isinstance(row_owner_obj, dict) and "ctx_slot" in row_owner_obj and "ctx_generation" in row_owner_obj
-    ):
-      row_owner = _resolve_owner(row_owner_obj, owners, owners_lo32, owners_lo16, "edges.owner")
-    for comp in comp_list:
-      vlanes = int(comp.get("valid_lanes", 0))
-      if vlanes <= 0:
-        continue
-      tag_val = comp.get("tag")
-      matched_owner: tuple[int, int] | None = None
-      if type(tag_val) is int:
-        if row_owner is not None and (row_owner, tag_val) in tag_to_mac_chain:
-          matched_owner = row_owner
-        else:
-          # Fallback: tag encodes ctx_slot in its low owner bits; find unique owner with matching tag.
-          cands = [p for p in owners if (p, tag_val) in tag_to_mac_chain]
-          if len(cands) == 1:
-            matched_owner = cands[0]
-          elif row_owner is not None:
-            fail(
-              f"edges.jsonl edge {row['edge']}: compute tag 0x{tag_val:x} for owner {row_owner} "
-              f"not found in uce_issue e2_accept MAC tags"
-            )
-          else:
-            fail(f"edges.jsonl edge {row['edge']}: compute tag 0x{tag_val:x} matched {len(cands)} owners")
-        ch = tag_to_mac_chain[(matched_owner, tag_val)]
-      elif instances == 1 and type(comp.get("op_seq")) is int:
-        opseq_val = int(comp["op_seq"])
-        comp_owner: tuple[int, int] | None = row_owner
-        if "ctx_slot" in comp and "ctx_generation" in comp:
-          comp_owner = _resolve_owner(comp, owners, owners_lo32, owners_lo16, "edges.compute")
-        if comp_owner is not None and (comp_owner, opseq_val) in opseq_to_mac_chain:
-          matched_owner = comp_owner
-        else:
-          cands = [p for p in owners if (p, opseq_val) in opseq_to_mac_chain]
-          if len(cands) == 1:
-            matched_owner = cands[0]
-          else:
-            fail(
-              f"edges.jsonl edge {row['edge']}: N=1 compute op_seq={opseq_val} owner={comp_owner} "
-              f"not found in uce_issue e2_accept MAC op_seqs"
-            )
-        ch = opseq_to_mac_chain[(matched_owner, opseq_val)]
-        if "logical_chain" in comp and comp["logical_chain"] is not None:
-          if int(comp["logical_chain"]) != ch:
-            fail(
-              f"edges.jsonl edge {row['edge']}: N=1 compute logical_chain {comp['logical_chain']} != "
-              f"uce_issue chain {ch}"
-            )
-      else:
-        fail(f"edges.jsonl edge {row['edge']}: compute event missing integer tag")
-      joined_chain_macs[matched_owner][ch] += vlanes
-      ch_src = str(policies[slot_by_owner[matched_owner]]["chains"][ch]["source"])
-      if ch_src == "vrf":
-        joined_vrf_sum[matched_owner] += vlanes
-        joined_vrf_by_chain[matched_owner][ch] += vlanes
-      else:
-        joined_preload_by_chain[matched_owner][ch] += vlanes
+  def _check_w1_run(row: Mapping[str, Any], sname: str) -> None:
+    if row.get("run") != passive_run:
+      fail(f"{sname}: run {row.get('run')!r} != expected {passive_run!r}")
 
-  # Cross-check edges+uce_issue sums against stall_and_am.jsonl (R18: per-chain VRF & PRELOAD parity!)
-  for pair in sorted(owners):
-    if joined_vrf_sum[pair] != stall_vrf_total[pair]:
-      fail(
-        f"owner {pair}: joined edges+uce_issue vrf_mac sum {joined_vrf_sum[pair]} != "
-        f"stall_and_am vrf_mac total {stall_vrf_total[pair]}"
-      )
-    if dict(joined_vrf_by_chain[pair]) != dict(stall_vrf_by_chain[pair]):
-      fail(
-        f"owner {pair}: joined vrf_mac per-chain {dict(joined_vrf_by_chain[pair])} != "
-        f"stall_and_am vrf_mac per-chain {dict(stall_vrf_by_chain[pair])}"
-      )
-    if dict(joined_preload_by_chain[pair]) != dict(stall_preload_by_chain[pair]):
-      fail(
-        f"owner {pair}: joined preload_mac per-chain {dict(joined_preload_by_chain[pair])} != "
-        f"stall_and_am preload_mac per-chain {dict(stall_preload_by_chain[pair])}"
-      )
-    if sum(stall_preload_by_chain[pair].values()) != stall_preload_total[pair]:
-      fail(f"owner {pair}: stall_and_am preload_mac sum mismatch")
+  def _check_w1_owner(own: tuple[int, int], owner_obj: Any, where: str) -> None:
+    tk = extract_task_key(owner_obj, where)
+    prev = tk_map.get(own)
+    if prev is not None and prev != tk:
+      fail(f"{where}: conflicting task_key {tk} != {prev}")
+    tk_map[own] = tk
+
+  closed_grants = parse_w1_phase_grants(
+    _stream("w1_budget"),
+    instances=instances,
+    policies_by_slot=policies,
+    slot_by_owner=slot_by_owner,
+    known_owners=owners,
+    owners_lo16=owners_lo16,
+    owners_lo32=owners_lo32,
+    check_run=_check_w1_run,
+    record_owner=_check_w1_owner,
+    check_quota=False,
+  )
+
+  joiner = V4PhysicalJoinVerifier(
+    instances=instances,
+    policies_by_slot=policies,
+    slot_by_owner=slot_by_owner,
+    closed_grants=closed_grants,
+    expected_run=passive_run,
+    tile_id=0,
+    owner_task_keys=tk_map,
+    text_bases_by_slot=text_bases,
+    slot_text_by_slot=slot_text,
+    strict=True,
+    expect_w4_stream=True,
+    expect_uce_stream=True,
+  )
+
+  for cur_edge, e_batch, s_batch, u_batch, w4_batch in iter_lockstep_edge_batches(
+    iter_pair_rows(passive, window, instances=instances),
+    _stream("stall_and_am"),
+    _stream("uce_issue"),
+    _stream("w4_payload"),
+  ):
+    facts = joiner.step_edge(cur_edge, e_batch, s_batch, u_batch, w4_batch)
+    if any(facts.diag_zero_cancel_by_inst.values()):
+      fail(f"stall_and_am edge {cur_edge}: unexpected diag_zero_or_cancel record on clean run")
+
+  summary = joiner.finish()
+  diag_zero_count = sum(summary.diag_zero_cancel_by_inst.values())
+  joined_chain_macs = summary.macs_by_owner_chain
+  seed_count_by_owner = summary.seed_counts_by_owner
 
   return {
     "diag_zero_or_cancel": diag_zero_count,
@@ -480,11 +387,21 @@ def _verify_mac_and_seed_accounting(
       f"ctx{c}_gen{g}": {str(ch): cnt for ch, cnt in sorted(joined_chain_macs[(c, g)].items())}
       for c, g in sorted(owners)
     },
-    "per_owner_vrf_mac_total": {f"ctx{c}_gen{g}": stall_vrf_total[(c, g)] for c, g in sorted(owners)},
+    "per_owner_vrf_mac_total": {
+      f"ctx{c}_gen{g}": summary.vrf_mac_total_by_owner[(c, g)] for c, g in sorted(owners)
+    },
     "per_owner_preload_mac_total": {
-      f"ctx{c}_gen{g}": stall_preload_total[(c, g)] for c, g in sorted(owners)
+      f"ctx{c}_gen{g}": summary.preload_mac_total_by_owner[(c, g)] for c, g in sorted(owners)
     },
     "seed_count_by_owner": {f"ctx{c}_gen{g}": seed_count_by_owner[(c, g)] for c, g in sorted(owners)},
+    "physical_join": {
+      "l_beats": summary.l_beats_total,
+      "m_beats": summary.m_beats_total,
+      "d_beats": summary.d_beats_total,
+      "e2_parents": summary.e2_parents_total,
+      "vme_rt_returns": summary.vme_rt_returns_total,
+      "vme_drain_returns": summary.vme_drain_returns_total,
+    },
     "_raw_chain_macs": joined_chain_macs,
     "_raw_seed_counts": seed_count_by_owner,
   }

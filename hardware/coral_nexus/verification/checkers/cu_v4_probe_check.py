@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, NoReturn, TypeGuard
 
@@ -599,8 +599,17 @@ def verify_v4_probe_bundle(
   first_edge: int = 1,
   check_rvv: bool = True,
   supply_run: str | None = None,
+  return_slot_by_owner: Mapping[tuple[int, int], str] | None = None,
+  return_slot_elf: Mapping[str, tuple[bytes, int]] | None = None,
+  return_owners: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
+  require_return_falu: bool = False,
 ) -> dict[str, Any]:
-  """Verify native cn_cu_edges/v1 preservation, all 5 §6 streams, retire parity, and RVV streams."""
+  """Verify native cn_cu_edges/v1 preservation, all 5 §6 streams, retire parity, and RVV streams.
+
+  When `return_slot_by_owner` and `return_slot_elf` are supplied, runs `UceReturnStreamVerifier`
+  in the exact same single pass over `uce_issue`, `w4_payload`, `stall_and_am`, `retirements`,
+  MULTI `edges.jsonl`, and `rvv_falu_uop.jsonl` (when present or required).
+  """
   base_req_path = passive_dir / "request.json"
   probe_dir = passive_dir / "probe"
   probe_req_path = probe_dir / "request.json"
@@ -625,6 +634,50 @@ def verify_v4_probe_bundle(
   ):
     raise CaptureError("input_error", "invalid passive/probe/request.json schema or stream set")
 
+  if (return_slot_by_owner is None) != (return_slot_elf is None):
+    raise CaptureError("input_error", "return_slot_by_owner and return_slot_elf must be supplied together")
+
+  ret_verifier: Any = None
+  ret_owners: Mapping[tuple[int, int], Mapping[str, Any]] | None = None
+  ret_lo32: dict[tuple[int, int], tuple[int, int]] = {}
+  ret_lo16: dict[tuple[int, int], tuple[int, int]] = {}
+  ret_expected_tk: dict[tuple[int, int], tuple[int, tuple[int, ...]]] = {}
+  if return_slot_by_owner is not None and return_slot_elf is not None:
+    from hardware.coral_nexus.verification.checkers.cu_v4_return_check import (
+      _RETIRE_IDX,
+      MultisetCommitment,
+      UceReturnStreamVerifier,
+      _parse_hex_u64,
+      authenticate_uce_row_owner,
+      build_owner_lookup,
+      load_owners_from_manifest,
+      stream_edges_for_return_verifier,
+    )
+    from pipeline_validator.cosim import abi as _abi
+
+    if return_owners is None:
+      ret_owners, man_sha = load_owners_from_manifest(passive_dir)
+      if man_sha != run:
+        raise CaptureError("input_error", f"passive/manifest.json sha256 {man_sha} != probe run {run}")
+    else:
+      ret_owners = return_owners
+    if not ret_owners:
+      raise CaptureError("INCOMPLETE", f"{passive_dir}: empty admitted owners for return verification")
+    for pair in ret_owners:
+      sl = return_slot_by_owner.get(pair)
+      if sl is None:
+        raise CaptureError("INCOMPLETE", f"{passive_dir}: unmapped slot for admitted owner {pair}")
+      if sl not in return_slot_elf:
+        raise CaptureError("input_error", f"{passive_dir}: missing ELF for slot {sl!r} (owner {pair})")
+    ret_lo32, ret_lo16, ret_expected_tk = build_owner_lookup(ret_owners)
+    ret_verifier = UceReturnStreamVerifier(
+      instances=instances,
+      owners=ret_owners,
+      slot_by_owner=return_slot_by_owner,
+      slot_elf=return_slot_elf,
+      cancelled_owners=None,
+    )
+
   summary: dict[str, Any] = {
     "run": run,
     "instances": instances,
@@ -634,7 +687,16 @@ def verify_v4_probe_bundle(
   }
   uce_retires: Counter[tuple[int, int, int]] = Counter()
 
-  for stream in V4_PROBE_STREAMS:
+  # Stream `uce_issue` first when single-pass return verification is enabled so dynamic vec_lsu,
+  # E2 MAC tags, and drain counts are populated before observing peer streams (`w4_payload`,
+  # `stall_and_am`, `edges.jsonl`).
+  stream_order: tuple[str, ...] = (
+    ("uce_issue", *(s for s in V4_PROBE_STREAMS if s != "uce_issue"))
+    if ret_verifier is not None
+    else V4_PROBE_STREAMS
+  )
+
+  for stream in stream_order:
     s_bounds = probe_req["streams"][stream]
     kind_counts: Counter[str] = Counter()
     total = 0
@@ -649,20 +711,126 @@ def verify_v4_probe_bundle(
       total += 1
       if stream == "w4_payload":
         kind_counts[str(row["path_kind"])] += 1
+        if ret_verifier is not None and ret_owners is not None:
+          row_owner = row["owner"]
+          w_ctx = int(row_owner["ctx_slot"])
+          w_gen = _parse_hex_u64(row_owner.get("ctx_generation"), "w4_payload.owner.ctx_generation")
+          resolved = (w_ctx, w_gen) if (w_ctx, w_gen) in ret_owners else ret_lo16.get((w_ctx, w_gen))
+          if resolved is None:
+            raise CaptureError("FAIL", f"w4_payload: unowned record (ctx={w_ctx}, gen={w_gen})")
+          ret_verifier.observe_w4_row(resolved, row)
       elif stream == "w1_budget":
         kind_counts[str(row["event_kind"])] += 1
       elif stream == "stall_and_am":
         kind_counts[str(row["source_delivery_kind"])] += 1
+        if ret_verifier is not None:
+          ret_verifier.observe_stall_row(row)
       elif stream == "uce_issue":
         kind_counts[str(row["stage"])] += 1
         if row["stage"] == "retire" and int(row["edge"]) >= first_edge:
           uce_retires[(int(row["edge"]), int(row["owner"]["ctx_slot"]), int(row["op_seq"]))] += 1
+        if ret_verifier is not None and ret_owners is not None:
+          u_ow, u_err = authenticate_uce_row_owner(
+            row,
+            owners=ret_owners,
+            owners_lo32=ret_lo32,
+            owners_lo16=ret_lo16,
+            expected_tk=ret_expected_tk,
+          )
+          if u_err is not None:
+            ret_verifier._err(u_err)
+          if u_ow is not None:
+            ret_verifier.observe_uce_row(row, u_ow)
       elif stream == "mfe_w6":
         kind_counts[str(row["event_kind"])] += 1
     summary["streams"][stream] = {"records": total, "kinds": dict(kind_counts)}
+    if stream == "uce_issue" and ret_verifier is not None:
+      ret_verifier.finalize_uce()
+      if ret_verifier.first_error is not None:
+        raise CaptureError("FAIL", ret_verifier.first_error)
 
   retire_path = passive_dir / "retirements.jsonl"
-  if retire_path.is_file():
+  if ret_verifier is not None:
+    if retire_path.is_symlink():
+      raise CaptureError("input_error", f"symlink forbidden for retirements stream: {retire_path}")
+    if not retire_path.is_file():
+      raise CaptureError("INCOMPLETE", f"missing required retirements.jsonl: {retire_path}")
+    arch_retires: Counter[tuple[int, int, int]] = Counter()
+    ret_commit = MultisetCommitment()
+    try:
+      with retire_path.open("rb") as fp:
+        for raw in fp:
+          line = raw.strip()
+          if not line:
+            continue
+          rec = json.loads(line.decode("utf-8"))
+          tile = int(rec.get("tile", -1))
+          edge = int(rec.get("edge_ordinal", rec.get("edge", -1)))
+          words = rec.get("words")
+          if (
+            tile != 0
+            or edge < 0
+            or type(words) is not list
+            or len(words) != len(_abi.CN_RETIRE_WORD_NAMES)
+            or any(type(w) is not int or not 0 <= w < (1 << 32) for w in words)
+          ):
+            raise CaptureError("FAIL", f"{retire_path}: invalid retirement words")
+          ctx = words[_RETIRE_IDX["ctx_slot"]]
+          gen32 = words[_RETIRE_IDX["ctx_generation"]]
+          op_seq = words[_RETIRE_IDX["op_seq"]]
+          pc = words[_RETIRE_IDX["pc"]]
+          insn = words[_RETIRE_IDX["instruction"]]
+          trap = words[_RETIRE_IDX["trap"]]
+          owner = ret_lo32.get((ctx, gen32))
+          if trap != 0 or owner is None:
+            raise CaptureError(
+              "FAIL",
+              f"{retire_path}: unowned or trapping retirement (ctx={ctx}, gen32={gen32}, trap={trap})",
+            )
+          arch_retires[(edge, ctx, op_seq)] += 1
+          ret_commit.add(owner, edge, ctx, gen32, op_seq, pc, insn)
+    except CaptureError:
+      raise
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+      raise CaptureError("INCOMPLETE", f"unreadable retirements stream {retire_path}: {exc}") from exc
+    if ret_commit.count == 0:
+      raise CaptureError("INCOMPLETE", f"{retire_path}: empty retirements stream")
+    if uce_retires != arch_retires:
+      raise CaptureError(
+        "FAIL",
+        f"uce_issue retire events ({sum(uce_retires.values())}) != "
+        f"retirements.jsonl ({sum(arch_retires.values())})",
+      )
+    if not ret_commit.matches(ret_verifier._uce_all_retire):
+      raise CaptureError(
+        "FAIL",
+        f"{retire_path} ({ret_commit.count} records) diverges from uce_issue.jsonl retirements "
+        f"({ret_verifier._uce_all_retire.count})",
+      )
+    summary["retire_parity_count"] = sum(arch_retires.values())
+
+    if instances > 1:
+      stream_edges_for_return_verifier(
+        passive_dir / "edges.jsonl",
+        ret_verifier,
+        passive_run=run,
+        instances=instances,
+        owners_lo16=ret_lo16,
+      )
+    falu_path = probe_dir / "rvv_falu_uop.jsonl"
+    if falu_path.is_symlink():
+      raise CaptureError("input_error", f"symlink forbidden for rvv_falu_uop.jsonl: {falu_path}")
+    if falu_path.is_file():
+      ret_verifier.stream_rvv_falu_returns(falu_path, owners_lo16=ret_lo16)
+    elif require_return_falu:
+      raise CaptureError("INCOMPLETE", f"missing required rvv_falu_uop.jsonl: {falu_path}")
+
+    summary["return_evidence"] = ret_verifier.finalize_cross_streams(
+      require_w4=True,
+      require_edges=(instances > 1),
+      require_stall=True,
+    )
+  elif retire_path.is_file():
     arch_retires = _load_retire_tuples(retire_path)
     if uce_retires != arch_retires:
       raise CaptureError(

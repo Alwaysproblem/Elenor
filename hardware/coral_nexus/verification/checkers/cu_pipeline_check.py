@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -1714,6 +1714,9 @@ def v4_diagnose_full_pool_streams(
   tile_id: int = 0,
   output_ready_by_owner: Mapping[tuple[int, int], int] | None = None,
   pool_layout: str | None = None,
+  strict_physical_join: bool = False,
+  owner_task_keys: Mapping[tuple[int, int], tuple[int, int, int, int, int]] | None = None,
+  text_bases_by_slot: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
   """O(1)-memory streaming full-pool diagnostic across N=1..4 for V4-22 (AT-02b, AT-05, AT-05a, P1-05).
 
@@ -1727,6 +1730,13 @@ def v4_diagnose_full_pool_streams(
   Integrity/forgery violations raise CaptureError("FAIL"). Honest capability gaps return
   capability_verdict == "FAIL" with exact measured edge sets and stall/gap attribution for V4-24.
   """
+  from hardware.coral_nexus.verification.checkers.cu_v4_physical_join import (
+    V4PhysicalJoinVerifier,
+    extract_task_key,
+    iter_lockstep_edge_batches,
+    parse_w1_phase_grants,
+  )
+
   if instances not in (1, 2, 3, 4):
     fail(f"unsupported physical instance count {instances}")
   if not slot_by_owner:
@@ -1741,6 +1751,9 @@ def v4_diagnose_full_pool_streams(
 
   meta_by_slot = {s: _v4_build_policy_chain_meta(pol) for s, pol in policies_by_slot.items()}
   locked_run: str | None = expected_run
+  task_keys: dict[tuple[int, int], tuple[int, int, int, int, int]] = (
+    dict(owner_task_keys) if owner_task_keys is not None else {}
+  )
 
   def _check_run(row: Mapping[str, Any], stream_name: str) -> None:
     nonlocal locked_run
@@ -1752,43 +1765,29 @@ def v4_diagnose_full_pool_streams(
     elif r != locked_run:
       fail(f"separate_runs_stitched_into_full_pool: {stream_name} run {r!r} != expected {locked_run!r}")
 
+  def _record_tk(own: tuple[int, int], owner_obj: Any, where: str) -> None:
+    if isinstance(owner_obj, Mapping) and isinstance(owner_obj.get("task_key"), Mapping):
+      tk = extract_task_key(owner_obj, where)
+      prev = task_keys.get(own)
+      if prev is not None and prev != tk:
+        fail(f"conflicting_task_key: {where} owner {own} task_key {tk} != {prev}")
+      task_keys[own] = tk
+    elif strict_physical_join:
+      fail(f"{where}: owner {own} missing full 5-tuple task_key")
+
   # ---- 1. Stream w1_budget: authoritative (t_open, t_rel] grant intervals & release masks ----
-  open_grants: dict[tuple[int, int], dict[str, Any]] = {}
-  closed_grants: list[dict[str, Any]] = []
-  for row in w1_rows:
-    _check_run(row, "w1_budget")
-    ev_kind = str(row.get("event_kind", ""))
-    if ev_kind not in ("tile_phase_open", "tile_phase_release"):
-      continue
-    edge = uint(row, "edge")
-    ctx, raw_gen = _v4_owner_pair(row.get("owner"), f"w1_budget.{ev_kind}")
-    own = _v4_resolve_owner(ctx, raw_gen, known_owners, owners_lo16, owners_lo32, f"w1_budget.{ev_kind}")
-    if ev_kind == "tile_phase_open":
-      if own in open_grants:
-        fail(f"w1_budget: overlapping tile_phase_open for owner {own} at edge {edge}")
-      tkey = _v4_hex_int(row.get("ticket_key", "0x0"), "w1_budget.ticket_key")
-      open_grants[own] = {
-        "owner": own,
-        "t_open": edge,
-        "t_rel": None,
-        "grant_mask": 0,
-        "phase_generation": tkey,
-        "open_mask_probe": _v4_hex_int(row.get("phase_grant_mask", "0x0"), "w1_budget.phase_grant_mask"),
-      }
-    else:
-      g = open_grants.pop(own, None)
-      if g is None:
-        fail(f"w1_budget: tile_phase_release without open grant for owner {own} at edge {edge}")
-      rel_mask = _v4_hex_int(row.get("phase_grant_mask", "0x0"), "w1_budget.phase_grant_mask")
-      if rel_mask == 0 or (rel_mask & ~((1 << instances) - 1)) != 0:
-        fail(f"w1_budget: invalid tile_phase_release phase_grant_mask {rel_mask:#x} at edge {edge}")
-      if edge <= int(g["t_open"]):
-        fail(f"w1_budget: non-positive grant window ({g['t_open']}, {edge}] for owner {own}")
-      g["t_rel"] = edge
-      g["grant_mask"] = rel_mask
-      closed_grants.append(g)
-  if open_grants:
-    fail(f"w1_budget: unclosed phase grant(s) at EOF for owners {sorted(open_grants)}")
+  closed_grants = parse_w1_phase_grants(
+    w1_rows,
+    instances=instances,
+    policies_by_slot=policies_by_slot,
+    slot_by_owner=slot_by_owner,
+    known_owners=known_owners,
+    owners_lo16=owners_lo16,
+    owners_lo32=owners_lo32,
+    check_run=_check_run,
+    record_owner=_record_tk,
+    check_quota=False,
+  )
 
   # ---- 2. Stream mfe_w6: bounded per-MOVE submit/close/ack/wait ledger ----
   in_moves: dict[tuple[tuple[int, int], int], dict[str, Any]] = {}
@@ -1802,6 +1801,7 @@ def v4_diagnose_full_pool_streams(
     edge = uint(row, "edge")
     ctx, raw_gen = _v4_owner_pair(row.get("owner"), f"mfe_w6.{ev_kind}")
     own = _v4_resolve_owner(ctx, raw_gen, known_owners, owners_lo16, owners_lo32, f"mfe_w6.{ev_kind}")
+    _record_tk(own, row.get("owner"), f"mfe_w6.{ev_kind}")
     direction = str(row.get("direction", ""))
     txn_id = _v4_hex_int(row.get("txn_id", "0x0"), "mfe_w6.txn_id")
     if ev_kind == "submit" and direction == "inbound":
@@ -1862,109 +1862,32 @@ def v4_diagnose_full_pool_streams(
       wrel = wait_by_packed.get((mv["owner"], int(mv["terminal_id"])))
     mv["wait_release"] = wrel
 
-  # ---- 3. Stream uce_issue: END retire edges per (owner, chain) ----
-  end_retire_edge: dict[tuple[tuple[int, int], int], int] = {}
-  for row in uce_rows:
-    _check_run(row, "uce_issue")
-    if row.get("stage") != "retire":
-      continue
-    insn_raw = row.get("insn_word")
-    if insn_raw is None:
-      continue
-    insn = _v4_hex_int(insn_raw, "uce_issue.insn_word")
-    if (insn & _V4_CHAIN_END_MASK) == _V4_CHAIN_END_MATCH:
-      ch_id = (insn >> 15) & 0x1F
-      ctx, raw_gen = _v4_owner_pair(row.get("owner"), "uce_issue.retire")
-      own = _v4_resolve_owner(ctx, raw_gen, known_owners, owners_lo16, owners_lo32, "uce_issue.retire")
-      end_retire_edge.setdefault((own, ch_id), uint(row, "edge"))
-
-  # ---- 4. Stream w4_payload: preload vec_rsp spans, last_reader_close & Y store visibility/reuse ----
-  # Bounded by <= 10 chains * 2 sides * 32 rows = <= 640 preload reads per owner.
-  vec_read_spans_by_edge: dict[tuple[int, tuple[int, int]], list[tuple[int, int, int, int]]] = defaultdict(
-    list
-  )
-  lock_last_reader_close: dict[tuple[tuple[int, int], int, int], int] = {}
-  last_store_edge_by_owner_span: dict[tuple[tuple[int, int], int, int], int] = {}
-  pending_vec_wr: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
   out_moves_by_owner: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
   for mv in out_moves.values():
     out_moves_by_owner[mv["owner"]].append(mv)
   for mvs in out_moves_by_owner.values():
     mvs.sort(key=lambda m: int(m["submit_edge"]))
 
-  for row in w4_rows:
-    _check_run(row, "w4_payload")
-    pkind = str(row.get("path_kind", ""))
-    edge = uint(row, "edge")
-    ctx, raw_gen = _v4_owner_pair(row.get("owner"), f"w4_payload.{pkind}")
-    own = _v4_resolve_owner(ctx, raw_gen, known_owners, owners_lo16, owners_lo32, f"w4_payload.{pkind}")
-    if pkind == "vec_req":
-      ben = _v4_hex_int(row.get("byte_enable", "0x0"), "w4_payload.byte_enable")
-      if ben != 0:
-        req_id = _v4_hex_int(row.get("req_id", "0x0"), "w4_payload.req_id")
-        pending_vec_wr[(own, req_id)] = (int(row["addr"]), ben)
-    elif pkind == "vec_rsp":
-      addr = int(row["addr"])
-      if int(row.get("visible", 0)) == 1:
-        req_id = _v4_hex_int(row.get("req_id", "0x0"), "w4_payload.req_id")
-        vinfo = pending_vec_wr.pop((own, req_id), None)
-        s_addr, bmask = (
-          vinfo if vinfo is not None else (addr, _v4_hex_int(row["byte_mask"], "w4.byte_mask"))
-        )
-        if bmask:
-          first_b = (bmask & -bmask).bit_length() - 1
-          last_b = bmask.bit_length() - 1
-          foff = s_addr - _V4_FRAME_CPU_BASE if s_addr >= _V4_FRAME_CPU_BASE else s_addr
-          s_lo, s_hi = foff + first_b, foff + last_b + 1
-          for omv in out_moves_by_owner.get(own, ()):
-            o_lo = int(omv["frame_offset"])
-            o_hi = o_lo + int(omv["byte_length"])
-            if not _v4_spans_overlap(s_lo, s_hi, o_lo, o_hi):
-              continue
-            if edge < int(omv["submit_edge"]):
-              prev_s = omv["last_visible_store"]
-              omv["last_visible_store"] = edge if prev_s is None else max(int(prev_s), edge)
-              last_store_edge_by_owner_span[(own, o_lo, o_hi)] = int(omv["last_visible_store"])
-            elif edge > int(omv["submit_edge"]):
-              prev_r = omv["first_reuse_store"]
-              if prev_r is None or edge < int(prev_r):
-                omv["first_reuse_store"] = edge
-      elif row.get("producer_kind") == "external_move":
-        bmask = _v4_hex_int(row["byte_mask"], "w4_payload.byte_mask")
-        first_b = (bmask & -bmask).bit_length() - 1 if bmask else 0
-        last_b = bmask.bit_length() - 1 if bmask else 31
-        foff = addr - _V4_FRAME_CPU_BASE if addr >= _V4_FRAME_CPU_BASE else addr
-        r_lo, r_hi = foff + first_b, foff + last_b + 1
-        slock = int(row["source_lock_id"])
-        mtxn = _v4_hex_int(row["move_txn"], "w4_payload.move_txn")
-        vec_read_spans_by_edge[(edge, own)].append((r_lo, r_hi, slock, mtxn))
-        if int(row.get("last_reader_close", 0)) == 1:
-          lock_last_reader_close[(own, slock, mtxn)] = edge
+  # ---- 3. Shared O(1)-memory lockstep physical join across edges, stall_and_am, uce_issue, w4_payload ----
+  joiner = V4PhysicalJoinVerifier(
+    instances=instances,
+    policies_by_slot=policies_by_slot,
+    slot_by_owner=slot_by_owner,
+    closed_grants=closed_grants,
+    expected_run=locked_run,
+    tile_id=tile_id,
+    owner_task_keys=task_keys,
+    text_bases_by_slot=text_bases_by_slot,
+    strict=strict_physical_join,
+    expect_w4_stream=strict_physical_join,
+    expect_uce_stream=strict_physical_join,
+  )
 
-  # ---- 5. Lockstep O(1)-memory streaming of edges.jsonl & stall_and_am.jsonl ----
-  edge_iter = iter(edges_rows)
-  stall_iter = iter(stall_rows)
-  next_edge_row = next(edge_iter, None)
-  next_stall_row = next(stall_iter, None)
-
-  # Bounded O(1) state across the streaming pass:
+  # Bounded O(1) pipeline-specific state (MFE transport spans, WAR/Y_VISIBLE stores, overlap accumulators)
   inflight_segs: dict[tuple[tuple[int, int], int, int], tuple[bool, int, int]] = {}
-  chain_open_edge: dict[tuple[tuple[int, int], int], int] = {}
-  phase_open_edges_mapping: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
-  tag_meta: dict[tuple[tuple[int, int], int], tuple[int, int, int]] = {}
-  operand_release_edge: dict[tuple[tuple[int, int], int, int, int], int] = {}
-  group_reuse_transitions: list[tuple[tuple[int, int], int, int, int, int, int, int]] = []
-  last_mac_edge_by_chain: dict[tuple[tuple[int, int], int, int], int] = {}
+  lock_last_reader_close: dict[tuple[tuple[int, int], int, int], int] = {}
+  pending_vec_wr: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
 
-  # Per-(key, group) P1 pre-edge group_generation state machine (BLOCKER-3c):
-  # key_g = (owner, phase_gen, inst, grp)
-  grp_state: dict[tuple[tuple[int, int], int, int, int], dict[str, Any]] = {}
-  max_group_gen: dict[tuple[int, int], int] = {}
-  observed_groups_by_inst_chain: dict[tuple[int, int], set[int]] = defaultdict(set)
-  observed_banks_by_inst: dict[int, set[int]] = {i: set() for i in range(instances)}
-  first_l_edge_by_inst_chain: dict[tuple[tuple[int, int], int, int], int] = {}
-
-  # Overlap & diagnostic accumulators:
   l1_mfe_write_vs_read_edges: dict[str, list[int]] = defaultdict(list)
   inbound_mfe_vs_mac_edges: dict[str, list[int]] = defaultdict(list)
   outbound_frame_read_vs_mac_edges: dict[str, list[int]] = defaultdict(list)
@@ -1980,546 +1903,158 @@ def v4_diagnose_full_pool_streams(
   per_inst_triple_keyed: dict[int, list[dict[str, Any]]] = {i: [] for i in range(instances)}
   per_inst_lm_only: dict[int, set[int]] = {i: set() for i in range(instances)}
   per_inst_md_only: dict[int, set[int]] = {i: set() for i in range(instances)}
-  per_inst_diag_zero_cancel: dict[int, int] = dict.fromkeys(range(instances), 0)
-  per_inst_stall_hist: dict[int, Counter[str]] = {i: Counter() for i in range(instances)}
   per_inst_owner_phase: dict[int, tuple[tuple[int, int], int] | None] = dict.fromkeys(range(instances))
   per_inst_slot_chains: dict[int, set[int]] = {i: set() for i in range(instances)}
-  seen_edges_count = 0
 
-  def _pull_edge_batch(target_edge: int) -> list[dict[str, Any]]:
-    nonlocal next_edge_row
-    out: list[dict[str, Any]] = []
-    while next_edge_row is not None and uint(next_edge_row, "edge") == target_edge:
-      out.append(next_edge_row)
-      next_edge_row = next(edge_iter, None)
-    return out
+  for cur_edge, e_batch, s_batch, u_batch, w4_batch in iter_lockstep_edge_batches(
+    edges_rows, stall_rows, uce_rows, w4_rows
+  ):
+    facts = joiner.step_edge(cur_edge, e_batch, s_batch, u_batch, w4_batch)
 
-  def _pull_stall_batch(target_edge: int) -> list[dict[str, Any]]:
-    nonlocal next_stall_row
-    out: list[dict[str, Any]] = []
-    while next_stall_row is not None and uint(next_stall_row, "edge") == target_edge:
-      out.append(next_stall_row)
-      next_stall_row = next(stall_iter, None)
-    return out
+    # Extract W4 L1 read spans, last_reader_close, and Y visible/reuse stores at cur_edge
+    edge_vec_read_spans: dict[tuple[int, int], list[tuple[int, int, int, int]]] = defaultdict(list)
+    for wrow in w4_batch:
+      pkind = str(wrow.get("path_kind", ""))
+      w_own = joiner.resolve_full_owner(wrow.get("owner"), f"w4_payload.{pkind}@{cur_edge}")
+      if pkind == "vec_req":
+        ben = _v4_hex_int(wrow.get("byte_enable", "0x0"), "w4_payload.byte_enable")
+        if ben != 0:
+          req_id = _v4_hex_int(wrow.get("req_id", "0x0"), "w4_payload.req_id")
+          pending_vec_wr[(w_own, req_id)] = (int(wrow["addr"]), ben)
+      elif pkind == "vec_rsp":
+        addr = int(wrow["addr"])
+        if int(wrow.get("visible", 0)) == 1:
+          req_id = _v4_hex_int(wrow.get("req_id", "0x0"), "w4_payload.req_id")
+          vinfo = pending_vec_wr.pop((w_own, req_id), None)
+          s_addr, bmask = (
+            vinfo if vinfo is not None else (addr, _v4_hex_int(wrow["byte_mask"], "w4.byte_mask"))
+          )
+          if bmask:
+            first_b = (bmask & -bmask).bit_length() - 1
+            last_b = bmask.bit_length() - 1
+            foff = s_addr - _V4_FRAME_CPU_BASE if s_addr >= _V4_FRAME_CPU_BASE else s_addr
+            s_lo, s_hi = foff + first_b, foff + last_b + 1
+            for omv in out_moves_by_owner.get(w_own, ()):
+              o_lo = int(omv["frame_offset"])
+              o_hi = o_lo + int(omv["byte_length"])
+              if not _v4_spans_overlap(s_lo, s_hi, o_lo, o_hi):
+                continue
+              if cur_edge < int(omv["submit_edge"]):
+                prev_s = omv["last_visible_store"]
+                omv["last_visible_store"] = cur_edge if prev_s is None else max(int(prev_s), cur_edge)
+              elif cur_edge > int(omv["submit_edge"]):
+                prev_r = omv["first_reuse_store"]
+                if prev_r is None or cur_edge < int(prev_r):
+                  omv["first_reuse_store"] = cur_edge
+        elif wrow.get("producer_kind") == "external_move":
+          bmask = _v4_hex_int(wrow["byte_mask"], "w4_payload.byte_mask")
+          first_b = (bmask & -bmask).bit_length() - 1 if bmask else 0
+          last_b = bmask.bit_length() - 1 if bmask else 31
+          foff = addr - _V4_FRAME_CPU_BASE if addr >= _V4_FRAME_CPU_BASE else addr
+          r_lo, r_hi = foff + first_b, foff + last_b + 1
+          slock = int(wrow["source_lock_id"])
+          mtxn = _v4_hex_int(wrow["move_txn"], "w4_payload.move_txn")
+          edge_vec_read_spans[w_own].append((r_lo, r_hi, slock, mtxn))
+          if int(wrow.get("last_reader_close", 0)) == 1:
+            lock_last_reader_close[(w_own, slock, mtxn)] = cur_edge
 
-  while next_edge_row is not None or next_stall_row is not None:
-    e_edge = uint(next_edge_row, "edge") if next_edge_row is not None else None
-    s_edge = uint(next_stall_row, "edge") if next_stall_row is not None else None
-    cur_edge = min(x for x in (e_edge, s_edge) if x is not None)
-    e_batch = _pull_edge_batch(cur_edge)
-    s_batch = _pull_stall_batch(cur_edge)
-
+    # Extract MFE transport frame_write/frame_read spans from e_batch
     edge_mfe_writes: list[tuple[tuple[int, int], int, int, int]] = []
     edge_mfe_reads: list[tuple[tuple[int, int], int, int, int, int]] = []
-    # Per-instance records extracted from edges.jsonl (both N=1 and MULTI):
-    edges_l_by_inst: dict[int, list[tuple[tuple[int, int], int, int, int, int]]] = defaultdict(list)
-    edges_d_by_inst: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    edges_mt_by_inst: dict[int, list[int]] = defaultdict(list)
-    edges_comp_by_inst: dict[int, list[tuple[int | None, int | None, int | None, int | None, int]]] = (
-      defaultdict(list)
-    )
-
-    if e_batch:
-      seen_edges_count += 1
-      if len(e_batch) != instances:
-        fail(f"edges.jsonl edge {cur_edge}: expected {instances} rows, got {len(e_batch)}")
-      seen_inst_mask = 0
-      for row in e_batch:
-        _check_run(row, "edges")
-        inst = uint(row, "instance", 4)
-        seen_inst_mask |= 1 << inst
-        row_own: tuple[int, int] | None = None
-        if row.get("owner") is not None:
-          r_ctx, r_gen = _v4_owner_pair(row["owner"], f"edges.owner@{cur_edge}")
-          row_own = _v4_resolve_owner(
-            r_ctx, r_gen, known_owners, owners_lo16, owners_lo32, f"edges.owner@{cur_edge}"
-          )
-        active_g = _v4_find_grant_for_inst(closed_grants, cur_edge, inst)
-        if instances > 1 and row_own is not None:
-          if active_g is None or active_g["owner"] != row_own:
-            fail(
-              f"edges.jsonl edge {cur_edge} inst {inst}: row owner {row_own} disagrees with "
-              f"active phase grant {active_g}"
-            )
-          row_pg = row.get("phase_generation")
-          if row_pg is not None:
-            pg_int = int(row_pg)
-            if int(active_g["phase_generation"]) == 0:
-              active_g["phase_generation"] = pg_int
-            elif active_g.get("edges_phase_gen") is None:
-              active_g["edges_phase_gen"] = pg_int
-              active_g["phase_generation"] = pg_int
-            elif int(active_g["edges_phase_gen"]) != pg_int:
-              fail(
-                f"edges.jsonl edge {cur_edge} inst {inst}: phase_generation {pg_int} != "
-                f"{active_g['edges_phase_gen']}"
-              )
-
-        # Transport & entries records
-        for fld in ("entries", "transport"):
-          for item in row.get(fld) or ():
-            stage = str(item.get("stage", ""))
-            if stage == "phase_open" and isinstance(item.get("owner"), Mapping):
-              p_ctx, p_gen = _v4_owner_pair(item["owner"], f"edges.phase_open@{cur_edge}")
-              p_own = _v4_resolve_owner(
-                p_ctx, p_gen, known_owners, owners_lo16, owners_lo32, f"edges.phase_open@{cur_edge}"
-              )
-              mapping = item.get("mapping")
-              if isinstance(mapping, list) and len(mapping) == 2:
-                omap = int(mapping[0]) | int(mapping[1])
-                gg = int(item.get("grant_generation", 0))
-                phase_open_edges_mapping[(p_own, cur_edge)] = (omap, gg)
-            elif stage == "chain_open" and isinstance(item.get("owner"), Mapping):
-              c_ctx, c_gen = _v4_owner_pair(item["owner"], f"edges.chain_open@{cur_edge}")
-              c_own = _v4_resolve_owner(
-                c_ctx, c_gen, known_owners, owners_lo16, owners_lo32, f"edges.chain_open@{cur_edge}"
-              )
-              if "logical_chain" in item and item["logical_chain"] is not None:
-                ch_o = uint(item, "logical_chain")
-                chain_open_edge.setdefault((c_own, ch_o), cur_edge)
-              elif "logical_slot" in item and item["logical_slot"] is not None:
-                ev_id = uint(item, "logical_slot")
-                s_meta = meta_by_slot[slot_by_owner[c_own]]
-                if ev_id in s_meta["event_to_chain"]:
-                  chain_open_edge.setdefault((c_own, s_meta["event_to_chain"][ev_id]), cur_edge)
-            elif stage == "local_req":
-              m_own = _v4_resolve_owner(
-                uint(item, "ctx_slot", 1),
-                uint(item, "ctx_generation"),
-                known_owners,
-                owners_lo16,
-                owners_lo32,
-                f"edges.local_req@{cur_edge}",
-              )
-              mkey = uint(item, "move_key")
-              seg = uint(item, "segment")
-              inb = bool(uint(item, "inbound", 1))
-              foff = uint(item, "frame_offset")
-              mlen = uint(item, "length")
-              inflight_segs[(m_own, mkey, seg)] = (inb, foff, mlen)
-            elif stage in ("frame_write", "frame_read"):
-              m_own = _v4_resolve_owner(
-                uint(item, "ctx_slot", 1),
-                uint(item, "ctx_generation"),
-                known_owners,
-                owners_lo16,
-                owners_lo32,
-                f"edges.{stage}@{cur_edge}",
-              )
-              mkey = uint(item, "move_key")
-              seg = uint(item, "segment")
-              inb = bool(uint(item, "inbound", 1))
-              seg_info = inflight_segs.get((m_own, mkey, seg))
-              if seg_info is None:
-                # Require exact local_req provenance (or mfe_w6 submit fallback only if single-segment).
-                if "frame_offset" in item and "length" in item:
-                  foff, mlen = uint(item, "frame_offset"), uint(item, "length")
-                else:
-                  fail(
-                    f"edges.{stage}@{cur_edge}: missing prior local_req for ({m_own}, {mkey}, seg={seg})"
-                  )
-              else:
-                _sinb, foff, mlen = seg_info
-              if stage == "frame_write" and inb:
-                imv = in_moves.get((m_own, mkey))
-                if imv is not None and imv["first_frame_write"] is None:
-                  imv["first_frame_write"] = cur_edge
-                edge_mfe_writes.append((m_own, foff, foff + mlen, mkey))
-              elif stage == "frame_read" and not inb:
-                omv_r = out_moves.get((m_own, mkey))
-                if omv_r is not None and omv_r["first_frame_read"] is None:
-                  omv_r["first_frame_read"] = cur_edge
-                l2_off = int(omv_r["l2_offset"]) if omv_r is not None else -1
-                edge_mfe_reads.append((m_own, foff, foff + mlen, mkey, l2_off))
-            elif stage == "local_rsp":
-              m_own = _v4_resolve_owner(
-                uint(item, "ctx_slot", 1),
-                uint(item, "ctx_generation"),
-                known_owners,
-                owners_lo16,
-                owners_lo32,
-                f"edges.local_rsp@{cur_edge}",
-              )
-              inflight_segs.pop((m_own, uint(item, "move_key"), uint(item, "segment")), None)
-
-        if instances > 1:
-          for item in row.get("L") or ():
-            l_own = _v4_resolve_owner(
+    for row in e_batch:
+      for fld in ("entries", "transport"):
+        for item in row.get(fld) or ():
+          stage = str(item.get("stage", ""))
+          if stage == "local_req":
+            m_own = _v4_resolve_owner(
               uint(item, "ctx_slot", 1),
               uint(item, "ctx_generation"),
               known_owners,
               owners_lo16,
               owners_lo32,
-              f"edges.L@{cur_edge}",
+              f"edges.local_req@{cur_edge}",
             )
-            ch_l = uint(item, "block")
-            grp_l = uint(item, "operand_group", 1)
-            l_pg = uint(item, "phase_generation")
-            frag = item.get("fragment")
-            sidx_l = uint(frag, "slice_index") if isinstance(frag, dict) else 0
-            if active_g is not None and (
-              active_g["owner"] != l_own or (int(active_g["phase_generation"]) not in (0, l_pg))
-            ):
-              fail(
-                f"wrong_generation_or_stale_row_counted_as_L: edges.L@{cur_edge} inst {inst} "
-                f"owner/phase ({l_own}, {l_pg}) != active grant "
-                f"({active_g['owner']}, {active_g['phase_generation']})"
-              )
-            edges_l_by_inst[inst].append((l_own, ch_l, grp_l, sidx_l, l_pg))
-
-          for op in row.get("operand") or ():
-            ostg = str(op.get("stage", ""))
-            if ostg not in ("consume", "release"):
-              continue
-            op_own = _v4_resolve_owner(
-              uint(op, "ctx_slot", 1),
-              uint(op, "ctx_generation"),
+            inflight_segs[(m_own, uint(item, "move_key"), uint(item, "segment"))] = (
+              bool(uint(item, "inbound", 1)),
+              uint(item, "frame_offset"),
+              uint(item, "length"),
+            )
+          elif stage in ("frame_write", "frame_read"):
+            m_own = _v4_resolve_owner(
+              uint(item, "ctx_slot", 1),
+              uint(item, "ctx_generation"),
               known_owners,
               owners_lo16,
               owners_lo32,
-              f"edges.operand.{ostg}@{cur_edge}",
+              f"edges.{stage}@{cur_edge}",
             )
-            ch_op = uint(op, "block")
-            grp_op = uint(op, "operand_group", 1)
-            frag = op.get("fragment")
-            sidx_op = uint(frag, "slice_index") if isinstance(frag, dict) else 0
-            if ostg == "release":
-              operand_release_edge[(op_own, inst, ch_op, sidx_op)] = cur_edge
-            tag_v = op.get("tag")
-            if type(tag_v) is int:
-              tag_meta[(op_own, tag_v)] = (ch_op, sidx_op, grp_op)
-
-          for comp in row.get("compute") or ():
-            vlanes_e = uint(comp, "valid_lanes")
-            if vlanes_e > 0:
-              mt_e = uint(comp, "mt_index") if comp.get("mt_index") is not None else None
-              if mt_e is not None:
-                edges_mt_by_inst[inst].append(mt_e)
-              edges_comp_by_inst[inst].append(
-                (
-                  int(comp["tag"]) if comp.get("tag") is not None else None,
-                  uint(comp, "pe_block") if comp.get("pe_block") is not None else None,
-                  uint(comp, "strip") if comp.get("strip") is not None else None,
-                  mt_e,
-                  vlanes_e,
-                )
-              )
-
-          for dr in row.get("D") or ():
-            if dr.get("logical_chain") is not None:
-              d_ch = uint(dr, "logical_chain")
-              if dr.get("am_bank") is not None:
-                d_bk = uint(dr, "am_bank", 1)
-              elif dr.get("bank") is not None:
-                d_bk = uint(dr, "bank", 1)
+            mkey = uint(item, "move_key")
+            seg = uint(item, "segment")
+            inb = bool(uint(item, "inbound", 1))
+            seg_info = inflight_segs.get((m_own, mkey, seg))
+            if seg_info is None:
+              if "frame_offset" in item and "length" in item:
+                foff, mlen = uint(item, "frame_offset"), uint(item, "length")
               else:
-                d_bk = -1
-              edges_d_by_inst[inst].append((d_ch, d_bk))
-        else:
-          for comp in row.get("compute") or ():
-            vlanes_e = uint(comp, "valid_lanes")
-            if vlanes_e > 0:
-              mt_e = uint(comp, "mt_index") if comp.get("mt_index") is not None else None
-              if mt_e is not None:
-                edges_mt_by_inst[inst].append(mt_e)
-              edges_comp_by_inst[inst].append(
-                (
-                  int(comp["tag"]) if comp.get("tag") is not None else None,
-                  uint(comp, "pe_block") if comp.get("pe_block") is not None else None,
-                  uint(comp, "strip") if comp.get("strip") is not None else None,
-                  mt_e,
-                  vlanes_e,
+                fail(
+                  f"edges.{stage}@{cur_edge}: missing prior local_req for ({m_own}, {mkey}, seg={seg})"
                 )
-              )
-      if seen_inst_mask != (1 << instances) - 1:
-        fail(f"edges.jsonl edge {cur_edge}: incomplete instance mask {seen_inst_mask:#x}")
+            else:
+              _sinb, foff, mlen = seg_info
+            if stage == "frame_write" and inb:
+              imv = in_moves.get((m_own, mkey))
+              if imv is not None and imv["first_frame_write"] is None:
+                imv["first_frame_write"] = cur_edge
+              edge_mfe_writes.append((m_own, foff, foff + mlen, mkey))
+            elif stage == "frame_read" and not inb:
+              omv_r = out_moves.get((m_own, mkey))
+              if omv_r is not None and omv_r["first_frame_read"] is None:
+                omv_r["first_frame_read"] = cur_edge
+              l2_off = int(omv_r["l2_offset"]) if omv_r is not None else -1
+              edge_mfe_reads.append((m_own, foff, foff + mlen, mkey, l2_off))
+          elif stage == "local_rsp":
+            m_own = _v4_resolve_owner(
+              uint(item, "ctx_slot", 1),
+              uint(item, "ctx_generation"),
+              known_owners,
+              owners_lo16,
+              owners_lo32,
+              f"edges.local_rsp@{cur_edge}",
+            )
+            inflight_segs.pop((m_own, uint(item, "move_key"), uint(item, "segment")), None)
 
-    # Process stall_and_am batch at cur_edge
+    # Project authenticated L/M/D beats into per-instance overlap buckets
     edge_l_c2: dict[int, list[tuple[tuple[int, int], int, int, int]]] = defaultdict(list)
     edge_m_all: dict[int, list[tuple[tuple[int, int], int, int, int, int]]] = defaultdict(list)
     edge_d_all: dict[int, list[tuple[tuple[int, int], int, int, int]]] = defaultdict(list)
 
-    for row in s_batch:
-      _check_run(row, "stall_and_am")
-      inst = uint(row, "instance", 4)
-      sdk = str(row.get("source_delivery_kind", ""))
-      sbits_raw = row.get("stall_bits", [])
-      if isinstance(sbits_raw, list):
-        for bname in sbits_raw:
-          per_inst_stall_hist[inst][str(bname)] += 1
-      elif sbits_raw:
-        sbits = _v4_hex_int(sbits_raw, "stall_and_am.stall_bits")
-        if sbits:
-          for bi, bname in enumerate(_V4_STALL_NAMES):
-            if (sbits >> bi) & 1:
-              per_inst_stall_hist[inst][bname] += 1
-      if row.get("owner") is None:
-        continue
-      s_ctx, s_gen = _v4_owner_pair(row["owner"], f"stall_and_am.{sdk}@{cur_edge}")
-      own = _v4_resolve_owner(
-        s_ctx, s_gen, known_owners, owners_lo16, owners_lo32, f"stall_and_am.{sdk}@{cur_edge}"
-      )
-      active_g = _v4_find_grant_for_inst(closed_grants, cur_edge, inst)
-      if active_g is None or active_g["owner"] != own:
-        if sdk in ("preload_l_write", "preload_mac", "vrf_mac", "am_drain"):
-          fail(
-            f"cross_instance_or_cross_owner_stitching: stall_and_am.{sdk}@{cur_edge} inst {inst} "
-            f"owner {own} disagrees with active grant {active_g}"
-          )
-        continue
-      pgen = int(active_g["phase_generation"])
-      slot_name = slot_by_owner[own]
-      s_meta = meta_by_slot[slot_name]
-      pol = policies_by_slot[slot_name]
+    for lb in facts.l_beats:
+      per_inst_slot_chains[lb.instance].add(lb.chain)
+      per_inst_owner_phase[lb.instance] = (lb.owner, lb.phase_generation)
+      if meta_by_slot[slot_by_owner[lb.owner]]["chains"][lb.chain]["block_pos"] == 2:
+        edge_l_c2[lb.instance].append((lb.owner, lb.phase_generation, lb.chain, lb.operand_group))
+        if not per_inst_l_c2[lb.instance] or per_inst_l_c2[lb.instance][-1] != cur_edge:
+          per_inst_l_c2[lb.instance].append(cur_edge)
 
-      if sdk == "preload_l_write":
-        ch = int(row["chain"])
-        grp = int(row["operand_group"])
-        ggen = _v4_hex_int(row["group_generation"], "stall_and_am.group_generation")
-        row_idx_opt: int | None = int(row["row_index"]) if row.get("row_index") is not None else None
-        sidx = 0
-        if instances > 1:
-          el_list = edges_l_by_inst.get(inst)
-          if not el_list:
-            fail(
-              f"stall_and_am/edges L parity mismatch at edge {cur_edge} inst {inst}: "
-              f"missing edges.L for stall=({own}, ch={ch}, grp={grp})"
-            )
-          matched_el = [el for el in el_list if el[0] == own and el[1] == ch and el[2] == grp]
-          if not matched_el:
-            fail(
-              f"stall_and_am/edges L parity mismatch at edge {cur_edge} inst {inst}: "
-              f"stall=({own}, ch={ch}, grp={grp}) edges={el_list}"
-            )
-          sidx = matched_el[0][3]
-        elif row.get("l_slice") is not None:
-          sidx = int(row["l_slice"])
-          if row.get("l_word") is not None and not (0 <= int(row["l_word"]) <= 7):
-            fail(f"N=1 preload_l_write invalid l_word {row['l_word']} at edge {cur_edge}")
-        v4_validate_operand_group(dict(pol), chain=ch, slice_index=sidx, operand_group=grp)
-        cmeta = s_meta["chains"][ch]
-        if row_idx_opt is not None and (row_idx_opt < 0 or row_idx_opt >= cmeta["slice_k"]):
-          fail(
-            f"wrong_generation_or_stale_row_counted_as_L: edge {cur_edge} inst {inst} "
-            f"chain {ch} row_index {row_idx_opt} outside [0, {cmeta['slice_k']})"
-          )
-        # BLOCKER-3c P1 pre-edge group_generation transition check:
-        gk = (own, pgen, inst, grp)
-        st = grp_state.get(gk)
-        if st is None:
-          if ggen not in (0, 1):
-            fail(
-              f"wrong_generation_or_stale_row_counted_as_L: edge {cur_edge} inst {inst} "
-              f"chain {ch} group {grp} initial ggen {ggen} must be 0 or 1"
-            )
-          active_gen = 1
-          grp_state[gk] = {
-            "chain": ch,
-            "slice": sidx,
-            "prev_gen": 0,
-            "active_gen": active_gen,
-            "words": 1,
-            "rows_words": Counter({row_idx_opt: 1}) if row_idx_opt is not None else Counter(),
-          }
-        elif st["chain"] == ch and st["slice"] == sidx:
-          st["words"] += 1
-          if st["words"] > cmeta["slice_k"] * 16:
-            fail(
-              f"repeated_slice_advances_cursor: edge {cur_edge} inst {inst} chain {ch} "
-              f"exceeded {cmeta['slice_k'] * 16} total A+B L words for slice {sidx}"
-            )
-          if row_idx_opt is not None:
-            st["rows_words"][row_idx_opt] += 1
-            if st["rows_words"][row_idx_opt] > 16:  # 8 words A + 8 words B per row_index
-              fail(
-                f"repeated_slice_advances_cursor: edge {cur_edge} inst {inst} chain {ch} "
-                f"row {row_idx_opt} exceeded 16 A+B L words"
-              )
-          if st["words"] > 1 and ggen != st["active_gen"]:
-            fail(
-              f"wrong_generation_or_stale_row_counted_as_L: edge {cur_edge} inst {inst} "
-              f"chain {ch} group {grp} ggen {ggen} != expected {st['active_gen']}"
-            )
-        else:
-          # Transition to a new (chain, slice) reusing this operand_group!
-          old_ch = int(st["chain"])
-          old_sidx = int(st["slice"])
-          group_reuse_transitions.append((own, inst, grp, old_ch, old_sidx, ch, cur_edge))
-          rel_e = operand_release_edge.get((own, inst, old_ch, old_sidx))
-          if rel_e is not None and cur_edge <= rel_e:
-            fail(
-              f"delayed_last_consume_early_group_overwrite: edge {cur_edge} inst {inst} "
-              f"chain {ch} overwrote group {grp} before chain {old_ch} release at {rel_e}"
-            )
-          prev_gen = int(st["active_gen"])
-          if ggen < prev_gen or ggen > prev_gen + 1:
-            fail(
-              f"wrong_generation_or_stale_row_counted_as_L: edge {cur_edge} inst {inst} "
-              f"chain {ch} group {grp} transition ggen {ggen} invalid after prev_gen {prev_gen}"
-            )
-          grp_state[gk] = {
-            "chain": ch,
-            "slice": sidx,
-            "prev_gen": prev_gen,
-            "active_gen": prev_gen + 1,
-            "words": 1,
-            "rows_words": Counter({row_idx_opt: 1}) if row_idx_opt is not None else Counter(),
-          }
-        max_group_gen[(inst, grp)] = max(max_group_gen.get((inst, grp), 0), ggen)
-        observed_groups_by_inst_chain[(inst, ch)].add(grp)
-        first_l_edge_by_inst_chain.setdefault((own, inst, ch), cur_edge)
-        per_inst_slot_chains[inst].add(ch)
-        per_inst_owner_phase[inst] = (own, pgen)
-        if cmeta["block_pos"] == 2:
-          edge_l_c2[inst].append((own, pgen, ch, grp))
-          if not per_inst_l_c2[inst] or per_inst_l_c2[inst][-1] != cur_edge:
-            per_inst_l_c2[inst].append(cur_edge)
+    for mb in facts.m_beats:
+      per_inst_slot_chains[mb.instance].add(mb.chain)
+      per_inst_owner_phase[mb.instance] = (mb.owner, mb.phase_generation)
+      edge_m_all[mb.instance].append((mb.owner, mb.phase_generation, mb.chain, mb.bank, mb.operand_group))
+      if meta_by_slot[slot_by_owner[mb.owner]]["chains"][mb.chain]["block_pos"] == 1:
+        if not per_inst_m_c1[mb.instance] or per_inst_m_c1[mb.instance][-1] != cur_edge:
+          per_inst_m_c1[mb.instance].append(cur_edge)
 
-      elif sdk == "diag_zero_or_cancel" or int(row.get("diag_zero_or_cancel", 0)) == 1:
-        per_inst_diag_zero_cancel[inst] += 1
-
-      elif sdk in ("preload_mac", "vrf_mac"):
-        amask = _v4_hex_int(row.get("active_mask", "0x0"), "stall_and_am.active_mask")
-        eff = int(row.get("effective_work", 0))
-        if eff <= 0 or amask == 0:
-          per_inst_diag_zero_cancel[inst] += 1
-          continue
-        if row.get("chain") is None:
-          fail(f"stall_and_am.{sdk}@{cur_edge} inst {inst}: missing chain")
-        ch = int(row["chain"])
-        cmeta = s_meta["chains"][ch]
-        mac_ggen = _v4_hex_int(row.get("group_generation", "0x0"), "stall_and_am.group_generation")
-        ptag_opt = (
-          _v4_hex_int(row["parent_tag"], "stall_and_am.parent_tag")
-          if row.get("parent_tag") is not None
-          else None
-        )
-        pe_blk_opt = int(row["pe_block"]) if row.get("pe_block") is not None else None
-        pe_strip_opt = int(row["pe_strip"]) if row.get("pe_strip") is not None else None
-        if sdk == "preload_mac":
-          if row.get("operand_group") is None or mac_ggen <= 0:
-            fail(
-              f"stall_and_am.preload_mac@{cur_edge} inst {inst} chain {ch}: "
-              f"missing operand_group={row.get('operand_group')!r} or zero group_generation={mac_ggen}"
-            )
-          grp = int(row["operand_group"])
-          sidx_m = 0
-          if ptag_opt is not None and (own, ptag_opt) in tag_meta:
-            t_ch, sidx_m, t_grp = tag_meta[(own, ptag_opt)]
-            if t_ch != ch or t_grp != grp:
-              fail(
-                f"stall_and_am/edges operand mismatch at edge {cur_edge} inst {inst}: "
-                f"tag 0x{ptag_opt:x} stall=(ch={ch},grp={grp}) != edges=(ch={t_ch},grp={t_grp})"
-              )
-          v4_validate_operand_group(dict(pol), chain=ch, slice_index=sidx_m, operand_group=grp)
-        else:
-          grp = (
-            int(row["operand_group"])
-            if row.get("operand_group") is not None
-            else int(cmeta["first_group"])
-          )
-        # R03: authoritative bidirectional AM bank verification on BOTH N=1 and MULTI (no policy fallback).
-        pol_bank = int(cmeta["bank"])
-        got_bk = int(row["bank"]) if row.get("bank") is not None else -1
-        if got_bk != pol_bank:
-          fail(
-            f"return_routed_to_wrong_bank: edge {cur_edge} inst {inst} chain {ch} "
-            f"{sdk} bank {got_bk} != policy bank {pol_bank}"
-          )
-        true_bank = got_bk
-        # R03: strict 1:1 bidirectional parity between stall_and_am MAC and edges.jsonl compute.
-        comp_cands = edges_comp_by_inst.get(inst)
-        if not comp_cands:
-          fail(
-            f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst}: "
-            f"missing edges.compute for {sdk} ch={ch} pe_block={pe_blk_opt} eff={eff}"
-          )
-        match_idx: int | None = None
-        for ci, (c_tag, c_blk, c_strip, _c_mt, c_lanes) in enumerate(comp_cands):
-          if c_lanes != eff:
-            continue
-          if pe_blk_opt is not None and c_blk is not None and c_blk != pe_blk_opt:
-            continue
-          if ptag_opt is not None and c_tag is not None and c_tag != ptag_opt:
-            continue
-          if pe_strip_opt is not None and c_strip is not None and c_strip != pe_strip_opt:
-            continue
-          match_idx = ci
-          break
-        if match_idx is None:
-          fail(
-            f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst}: "
-            f"no edges.compute matched {sdk} ch={ch} tag={row.get('parent_tag')} "
-            f"pe_block={pe_blk_opt} strip={pe_strip_opt} eff={eff} in {comp_cands}"
-          )
-        _m_tag, _m_blk, _m_strip, m_mt, _m_lanes = comp_cands.pop(match_idx)
-        if m_mt is not None and ((0 <= m_mt < 4) != (true_bank == 0)):
-          fail(
-            f"edges.compute mt_index {m_mt} disagrees with bank {true_bank} "
-            f"for chain {ch} at edge {cur_edge} inst {inst}"
-          )
-        observed_banks_by_inst[inst].add(true_bank)
-        observed_groups_by_inst_chain[(inst, ch)].add(grp)
-        last_mac_edge_by_chain[(own, inst, ch)] = cur_edge
-        per_inst_slot_chains[inst].add(ch)
-        per_inst_owner_phase[inst] = (own, pgen)
-        edge_m_all[inst].append((own, pgen, ch, true_bank, grp))
-        if cmeta["block_pos"] == 1:
-          if not per_inst_m_c1[inst] or per_inst_m_c1[inst][-1] != cur_edge:
-            per_inst_m_c1[inst].append(cur_edge)
-
-      elif sdk == "am_drain":
-        d_bank = int(row["bank"]) if row.get("bank") is not None else -1
-        if instances == 1:
-          if row.get("chain") is None:
-            fail(f"N=1 stall_and_am.am_drain missing chain at edge {cur_edge}")
-          d_ch = int(row["chain"])
-          pol_bk = int(s_meta["chains"][d_ch]["bank"])
-          if d_bank != pol_bk:
-            fail(
-              f"return_routed_to_wrong_bank: N=1 edge {cur_edge} am_drain chain {d_ch} "
-              f"bank {d_bank} != policy bank {pol_bk}"
-            )
-          if (
-            row.get("drain_txn") is not None
-            and _v4_hex_int(row["drain_txn"], "stall_and_am.drain_txn") == 0
-          ):
-            fail(f"N=1 stall_and_am.am_drain zero drain_txn at edge {cur_edge}")
-        else:
-          ed_list = edges_d_by_inst.get(inst, [])
-          if not ed_list:
-            fail(f"MULTI stall_and_am.am_drain at edge {cur_edge} inst {inst} missing edges.D record")
-          d_ch, ed_bk = ed_list[0]
-          if row.get("chain") is not None and int(row["chain"]) != d_ch:
-            fail(
-              f"MULTI am_drain chain mismatch at edge {cur_edge} inst {inst}: "
-              f"stall={row['chain']} != edges={d_ch}"
-            )
-          pol_bk = int(s_meta["chains"][d_ch]["bank"])
-          if d_bank != pol_bk or (ed_bk >= 0 and ed_bk != d_bank):
-            fail(
-              f"MULTI am_drain bank mismatch at edge {cur_edge} inst {inst}: "
-              f"stall={d_bank} edges={ed_bk} policy={pol_bk} chain={d_ch}"
-            )
-        observed_banks_by_inst[inst].add(d_bank)
-        per_inst_slot_chains[inst].add(d_ch)
-        per_inst_owner_phase[inst] = (own, pgen)
-        edge_d_all[inst].append((own, pgen, d_ch, d_bank))
-        if s_meta["chains"][d_ch]["block_pos"] == 0:
-          if not per_inst_d_c0[inst] or per_inst_d_c0[inst][-1] != cur_edge:
-            per_inst_d_c0[inst].append(cur_edge)
-
-    # R03: fail closed if edges.jsonl emitted any compute beat unmatched by stall_and_am.
-    for inst_u, rem_comps in edges_comp_by_inst.items():
-      if rem_comps:
-        fail(
-          f"stall_and_am/edges compute parity mismatch at edge {cur_edge} inst {inst_u}: "
-          f"{len(rem_comps)} edges.compute event(s) absent from stall_and_am: {rem_comps}"
-        )
+    for db in facts.d_beats:
+      per_inst_slot_chains[db.instance].add(db.chain)
+      per_inst_owner_phase[db.instance] = (db.owner, db.phase_generation)
+      edge_d_all[db.instance].append((db.owner, db.phase_generation, db.chain, db.bank))
+      if meta_by_slot[slot_by_owner[db.owner]]["chains"][db.chain]["block_pos"] == 0:
+        if not per_inst_d_c0[db.instance] or per_inst_d_c0[db.instance][-1] != cur_edge:
+          per_inst_d_c0[db.instance].append(cur_edge)
 
     # ---- Same-edge Dimension 1 (Level-1 MFE inbound write ∩ disjoint L1 vec_rsp read) ----
     for w_own, w_lo, w_hi, _w_txn in edge_mfe_writes:
-      r_spans = vec_read_spans_by_edge.get((cur_edge, w_own), ())
+      r_spans = edge_vec_read_spans.get(w_own, ())
       if any(not _v4_spans_overlap(w_lo, w_hi, r_lo, r_hi) for r_lo, r_hi, _, _ in r_spans):
         ok_str = f"ctx{w_own[0]}_gen{w_own[1]}"
         if not l1_mfe_write_vs_read_edges[ok_str] or l1_mfe_write_vs_read_edges[ok_str][-1] != cur_edge:
@@ -2552,7 +2087,6 @@ def v4_diagnose_full_pool_streams(
           or outbound_frame_read_vs_mac_edges[ok_str][-1] != cur_edge
         ):
           outbound_frame_read_vs_mac_edges[ok_str].append(cur_edge)
-    # Auxiliary metadata only (CONCERN-1: NEVER promotes AT-05 outbound capability to PASS):
     for m_own, m_chs in mac_owners_chains.items():
       s_meta = meta_by_slot[slot_by_owner[m_own]]
       ok_str = f"ctx{m_own[0]}_gen{m_own[1]}"
@@ -2608,7 +2142,7 @@ def v4_diagnose_full_pool_streams(
               continue
             hit_triple = {
               "edge": cur_edge,
-              "run": locked_run,
+              "run": joiner.locked_run,
               "tile": tile_id,
               "owner": f"ctx{m_own[0]}_gen{m_own[1]}",
               "owner_pair": m_own,
@@ -2645,52 +2179,17 @@ def v4_diagnose_full_pool_streams(
           per_inst_md_only[inst].add(cur_edge)
 
   # ---- 6. Post-EOF Cross-Checks & Integrity Assertions ----
-  # 6a. BLOCKER-R2-1: cross-check every grant's tile_phase_release mask against edges phase_open mapping.
-  for g in closed_grants:
-    own = g["owner"]
-    t_open = int(g["t_open"])
-    rel_mask = int(g["grant_mask"])
-    if instances == 1:
-      if rel_mask != 1:
-        fail(f"N=1 phase_release mask {rel_mask:#x} != 0x1 for owner {own}")
-    else:
-      pmap = phase_open_edges_mapping.get((own, t_open))
-      if pmap is None:
-        fail(
-          f"phase_release_mask_mismatch_mapping: owner {own} t_open={t_open} "
-          f"missing edges.jsonl phase_open record"
-        )
-      open_mask, open_gg = pmap
-      if rel_mask != open_mask:
-        fail(
-          f"phase_release_mask_mismatch_mapping: owner {own} t_open={t_open} "
-          f"release_mask={rel_mask:#x} != phase_open mapping={open_mask:#x}"
-        )
-      if int(g["phase_generation"]) == 0 and open_gg > 0:
-        g["phase_generation"] = open_gg
-
-  # 6a2. Fail-closed post-EOF group-reuse transition validation (BLOCKER-1):
-  # An overwriting preload_l_write MUST occur strictly after the prior chain's operand release.
-  for tr_own, tr_inst, tr_grp, tr_old_ch, tr_old_sidx, tr_new_ch, tr_edge in group_reuse_transitions:
-    if instances > 1:
-      rel_e = operand_release_edge.get((tr_own, tr_inst, tr_old_ch, tr_old_sidx))
-      if rel_e is None:
-        fail(
-          f"delayed_last_consume_early_group_overwrite: edge {tr_edge} inst {tr_inst} "
-          f"chain {tr_new_ch} overwrote group {tr_grp} without prior chain {tr_old_ch} operand.release"
-        )
-      if tr_edge <= rel_e:
-        fail(
-          f"delayed_last_consume_early_group_overwrite: edge {tr_edge} inst {tr_inst} "
-          f"chain {tr_new_ch} overwrote group {tr_grp} before chain {tr_old_ch} release at {rel_e}"
-        )
-    else:
-      lmac = last_mac_edge_by_chain.get((tr_own, tr_inst, tr_old_ch))
-      if lmac is None or tr_edge <= lmac:
-        fail(
-          f"delayed_last_consume_early_group_overwrite: N=1 edge {tr_edge} inst {tr_inst} "
-          f"chain {tr_new_ch} overwrote group {tr_grp} before chain {tr_old_ch} last_mac ({lmac})"
-        )
+  summary = joiner.finish()
+  locked_run = summary.locked_run
+  seen_edges_count = summary.edges_streamed
+  chain_open_edge = summary.chain_open_edge
+  end_retire_edge = summary.end_retire_edge
+  first_l_edge_by_inst_chain = summary.first_l_edge_by_inst_chain
+  observed_banks_by_inst = summary.observed_banks_by_inst
+  observed_groups_by_inst_chain = summary.observed_groups_by_inst_chain
+  max_group_gen = summary.max_group_gen
+  per_inst_diag_zero_cancel = summary.diag_zero_cancel_by_inst
+  per_inst_stall_hist = summary.stall_hist_by_inst
 
   shared_intervals = _v4_compute_shared_grant_intervals(closed_grants, instances)
 
@@ -3174,67 +2673,64 @@ def v4_diagnose_full_pool_pipeline(
 ) -> dict[str, Any]:
   """Stream a cn_cu_v4_onetile/v1 capture directory through v4_diagnose_full_pool_streams."""
   from hardware.coral_nexus.verification.checkers.cu_edges_check import iter_pair_rows
+  from hardware.coral_nexus.verification.checkers.cu_v4_physical_join import load_capture_join_context
   from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import iter_v4_probe_stream
-  from pipeline_validator.cosim.cu_capture import file_sha256
 
-  passive = capture_dir / "passive"
-  probe_dir = passive / "probe"
-  win = json.loads((passive / "window.json").read_text(encoding="utf-8"))
-  last_edge = uint(win["status"]["0"], "posedge_count", 32)
-  passive_run = file_sha256(passive / "manifest.json")
-  probe_req = json.loads((probe_dir / "request.json").read_text(encoding="utf-8"))
-  streams_req = probe_req["streams"]
-  out_ready = _v4_extract_output_ready_edges(passive, set(slot_by_owner.keys()))
+  ctx = load_capture_join_context(capture_dir)
+  out_ready = _v4_extract_output_ready_edges(ctx.passive_dir, set(slot_by_owner.keys()))
 
   return v4_diagnose_full_pool_streams(
     instances=instances,
     policies_by_slot=policies_by_slot,
     slot_by_owner=slot_by_owner,
-    edges_rows=iter_pair_rows(passive, win, instances=instances),
+    edges_rows=iter_pair_rows(ctx.passive_dir, ctx.window, instances=instances),
     stall_rows=iter_v4_probe_stream(
-      probe_dir / "stall_and_am.jsonl",
+      ctx.probe_dir / "stall_and_am.jsonl",
       stream="stall_and_am",
-      request_bounds=streams_req["stall_and_am"],
-      run=passive_run,
+      request_bounds=ctx.streams_req["stall_and_am"],
+      run=ctx.passive_run,
       instances=instances,
-      last_edge=last_edge,
+      last_edge=ctx.last_edge,
     ),
     w4_rows=iter_v4_probe_stream(
-      probe_dir / "w4_payload.jsonl",
+      ctx.probe_dir / "w4_payload.jsonl",
       stream="w4_payload",
-      request_bounds=streams_req["w4_payload"],
-      run=passive_run,
+      request_bounds=ctx.streams_req["w4_payload"],
+      run=ctx.passive_run,
       instances=instances,
-      last_edge=last_edge,
+      last_edge=ctx.last_edge,
     ),
     mfe_rows=iter_v4_probe_stream(
-      probe_dir / "mfe_w6.jsonl",
+      ctx.probe_dir / "mfe_w6.jsonl",
       stream="mfe_w6",
-      request_bounds=streams_req["mfe_w6"],
-      run=passive_run,
+      request_bounds=ctx.streams_req["mfe_w6"],
+      run=ctx.passive_run,
       instances=instances,
-      last_edge=last_edge,
+      last_edge=ctx.last_edge,
     ),
     w1_rows=iter_v4_probe_stream(
-      probe_dir / "w1_budget.jsonl",
+      ctx.probe_dir / "w1_budget.jsonl",
       stream="w1_budget",
-      request_bounds=streams_req["w1_budget"],
-      run=passive_run,
+      request_bounds=ctx.streams_req["w1_budget"],
+      run=ctx.passive_run,
       instances=instances,
-      last_edge=last_edge,
+      last_edge=ctx.last_edge,
     ),
     uce_rows=iter_v4_probe_stream(
-      probe_dir / "uce_issue.jsonl",
+      ctx.probe_dir / "uce_issue.jsonl",
       stream="uce_issue",
-      request_bounds=streams_req["uce_issue"],
-      run=passive_run,
+      request_bounds=ctx.streams_req["uce_issue"],
+      run=ctx.passive_run,
       instances=instances,
-      last_edge=last_edge,
+      last_edge=ctx.last_edge,
     ),
-    expected_run=passive_run,
+    expected_run=ctx.passive_run,
     tile_id=0,
     output_ready_by_owner=out_ready,
     pool_layout=pool_layout,
+    strict_physical_join=True,
+    owner_task_keys=ctx.owner_task_keys,
+    text_bases_by_slot=ctx.text_bases_by_slot,
   )
 
 

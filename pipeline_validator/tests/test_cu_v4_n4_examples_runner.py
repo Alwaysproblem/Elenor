@@ -40,7 +40,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -53,12 +53,34 @@ from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import (
   _check_four_mac_raw,
   _check_legacy_g1_gates_raw,
   _check_refusal_evidence,
+  _load_test_fixture_witness,
+  _prepare_v4_examples_test_fixture,
+  _verify_v4_examples_test_fixture,
   combine_verdicts,
   load_and_verify_witness,
   prepare_v4_examples,
-  verify_v4_examples_and_matrix,
 )
 from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import check_at06_rvv_matrix_overlap
+from hardware.coral_nexus.verification.checkers.cu_v4_r07_r08_check import (
+  AMENDMENTS_RELPATH,
+  HISTORICAL_PUBLISHED_R3_WITNESS_SHA256,
+  REQUIRED_AT04_LIVE_RTL_INPUTS,
+  REQUIRED_AT04_POLICY_ARTIFACTS,
+  STRICT_REGISTRATION_MODE,
+  R07R08CheckError,
+  attach_historical_regrade_marker,
+  export_authoritative_arch_oracle_contracts,
+  export_authoritative_subcase_contracts,
+  export_authoritative_triple_lmd_contracts,
+  verify_general_subcase_pre_regrade,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_row_contracts import (
+  export_authoritative_arch_row_contracts,
+  export_authoritative_cancel_contracts,
+  export_authoritative_composite_row_refs,
+  export_authoritative_legacy_contracts,
+  validate_full_38_row_coverage,
+)
 from hardware.coral_nexus.verification.matrix.cu_v4_functional_matrix import (
   DEFAULT_MATRIX,
   validate_functional_matrix,
@@ -78,6 +100,8 @@ from hardware.coral_nexus.verification.unit.cu.run_n4_examples import classify_c
 from pipeline_validator.cosim.run import REPO_ROOT
 
 H = REPO_ROOT / "hardware/coral_nexus"
+_HIST_R3_ARCH: dict[str, Any] = {}
+attach_historical_regrade_marker(_HIST_R3_ARCH, HISTORICAL_PUBLISHED_R3_WITNESS_SHA256)
 
 
 def _sha256_bytes(b: bytes) -> str:
@@ -419,19 +443,28 @@ def test_v4_25_classify_cosim_and_verdict_precedence(tmp_path: Path) -> None:
 
 
 def _minimal_valid_witness_dict() -> dict[str, Any]:
-  z = "a" * 64
+  za = "a" * 64
+  zb = "b" * 64
+  zc = "c" * 64
+  zd = "d" * 64
   return {
     "schema": WITNESS_SCHEMA,
+    "registration_status": "APPROVED",
+    "self_signed": False,
     "batch_id": "batch-v4-25-test",
     "attempt_id": "attempt-test-001",
     "launch_nonce": "nonce-distinct-999",
     "approved_by": "unit-test",
-    "scope": "v4_25_test",
+    "scope": "test_fixture_v4_25_unit",
     "target": "cu_c2_n4",
-    "sources": {"sources_report_sha256": z, "materialize_manifest_sha256": z},
-    "builds": {"v4_n4": {"target": "cu_c2_n4", "library_sha256": z, "receipt_sha256": z}},
+    "sources": {"sources_report_sha256": za, "materialize_manifest_sha256": za},
+    "builds": {"v4_n4": {"target": "cu_c2_n4", "library_sha256": za, "receipt_sha256": za}},
     "packages": {
-      "cu_n4_pow": {"release_yaml_sha256": z, "slot_freeze_sha256": z, "slots": {"A": {}, "B": {}}}
+      "cu_n4_pow": {
+        "release_yaml_sha256": za,
+        "slot_freeze_sha256": za,
+        "slots": {"A": {"elf_sha256": za, "package_hash": zb}, "B": {"elf_sha256": zc, "package_hash": zd}},
+      }
     },
     "examples": {
       "cu_n4_pow": {
@@ -439,14 +472,14 @@ def _minimal_valid_witness_dict() -> dict[str, Any]:
         "oracle_profile": {"id": "p", "numeric_profile": "w3_bf16_fp32_rod_v1"},
       }
     },
-    "config": {"path": "hardware/coral_nexus/configs/cu_c2_n4.yaml", "sha256": z},
+    "config": {"path": "hardware/coral_nexus/configs/cu_c2_n4.yaml", "sha256": za},
     "matrix_ref": {
       "path": "hardware/coral_nexus/verification/matrix/cu_v4_functional_matrix.yaml",
-      "sha256": z,
+      "sha256": za,
     },
     "traceability_ref": {
       "path": "hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml",
-      "sha256": z,
+      "sha256": za,
     },
   }
 
@@ -458,15 +491,20 @@ def test_v4_25_witness_refusals_and_ce3a(tmp_path: Path) -> None:
   wbytes = yaml.safe_dump(wdoc, sort_keys=False).encode("utf-8")
   wsha = _sha256_bytes(wbytes)
 
-  # Valid external witness passes authentication
+  # A1 anti-downgrade: formal `load_and_verify_witness` MUST reject non-FULL_SCOPE fixture witness!
   ext_w = tmp_path / "witness_external.yaml"
   ext_w.write_bytes(wbytes)
-  doc_ok, sha_ok = load_and_verify_witness(ext_w, wsha, root)
+  with pytest.raises(VerifierError, match="cannot downgrade or bypass") as e_a1:
+    load_and_verify_witness(ext_w, wsha, root)
+  assert e_a1.value.exit_code == 3
+
+  # Private test-fixture loader authenticates `test_fixture_*` while enforcing R1/R6/approval/dual-slot!
+  doc_ok, sha_ok = _load_test_fixture_witness(ext_w, wsha, root)
   assert sha_ok == wsha and doc_ok["batch_id"] == "batch-v4-25-test"
 
   # Wrong --witness-sha256 -> exit 3 (input_error)
   with pytest.raises(VerifierError) as e_sha:
-    load_and_verify_witness(ext_w, "0" * 64, root)
+    _load_test_fixture_witness(ext_w, "0" * 64, root)
   assert e_sha.value.exit_code == 3
 
   # CE-3a (direct): witness inside <E> -> exit 3
@@ -474,14 +512,14 @@ def test_v4_25_witness_refusals_and_ce3a(tmp_path: Path) -> None:
   in_w.parent.mkdir(parents=True)
   in_w.write_bytes(wbytes)
   with pytest.raises(VerifierError, match="witness independence") as e_in:
-    load_and_verify_witness(in_w, wsha, root)
+    _load_test_fixture_witness(in_w, wsha, root)
   assert e_in.value.exit_code == 3
 
   # CE-3a (symlink): witness outside <E> symlinking INTO <E> -> exit 3
   sym_w = tmp_path / "symlink_to_inside.yaml"
   sym_w.symlink_to(in_w)
   with pytest.raises(VerifierError, match="witness independence") as e_sym:
-    load_and_verify_witness(sym_w, wsha, root)
+    _load_test_fixture_witness(sym_w, wsha, root)
   assert e_sym.value.exit_code == 3
 
   # Forbidden oracle/verdict keys -> exit 3
@@ -492,7 +530,7 @@ def test_v4_25_witness_refusals_and_ce3a(tmp_path: Path) -> None:
     p = tmp_path / f"bad_{bad_key}.yaml"
     p.write_bytes(b)
     with pytest.raises(VerifierError, match="forbidden oracle/verdict key") as e_fk:
-      load_and_verify_witness(p, _sha256_bytes(b), root)
+      _load_test_fixture_witness(p, _sha256_bytes(b), root)
     assert e_fk.value.exit_code == 3
 
   # Forbidden target cu_c2_n3_rvv -> exit 3
@@ -502,7 +540,7 @@ def test_v4_25_witness_refusals_and_ce3a(tmp_path: Path) -> None:
   bt_p = tmp_path / "bad_target.yaml"
   bt_p.write_bytes(bt_bytes)
   with pytest.raises(VerifierError, match="forbidden target") as e_ft:
-    load_and_verify_witness(bt_p, _sha256_bytes(bt_bytes), root)
+    _load_test_fixture_witness(bt_p, _sha256_bytes(bt_bytes), root)
   assert e_ft.value.exit_code == 3
 
   # R1/R6: batch_id == launch_nonce -> exit 3
@@ -512,7 +550,7 @@ def test_v4_25_witness_refusals_and_ce3a(tmp_path: Path) -> None:
   bn_p = tmp_path / "bad_bn.yaml"
   bn_p.write_bytes(bn_bytes)
   with pytest.raises(VerifierError, match="batch_id must differ from launch_nonce") as e_bn:
-    load_and_verify_witness(bn_p, _sha256_bytes(bn_bytes), root)
+    _load_test_fixture_witness(bn_p, _sha256_bytes(bn_bytes), root)
   assert e_bn.value.exit_code == 3
 
 
@@ -602,9 +640,16 @@ def test_v4_25_r1_r2_r6_hygiene_and_g1_swap_controls(tmp_path: Path) -> None:
   }
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_doc), encoding="utf-8")
   (g_root / "gates/g1_cu/g1_gate_report.json").write_text(json.dumps(g1_cu_doc), encoding="utf-8")
-  ok_g1 = _check_legacy_g1_gates_raw(
-    g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
-  )
+  g1_arch = _build_synthetic_strict_arch_scope()
+  g1_arch["expected_cu_seal_sha256"] = seal
+  g1_arch["legacy_contracts"]["legacy_reg_g1_and_g1_cu_seals"]["expected_cu_seal_sha256"] = seal
+  # B3 fail-closed: missing or all-zero expected_cu_seal_sha256 outside historical r3 MUST fail closed!
+  for bad_g1_arch in ({}, {"expected_cu_seal_sha256": "0" * 64}):
+    with pytest.raises(VerifierError, match="strict registration required") as e_b3:
+      _check_legacy_g1_gates_raw(g_root, {"id": "g1", "raw_relpath": "gates"}, bad_g1_arch, {}, {}, set())
+    assert e_b3.value.exit_code == 3
+
+  ok_g1 = _check_legacy_g1_gates_raw(g_root, {"id": "g1", "raw_relpath": "gates"}, g1_arch, {}, {}, set())
   assert (
     ok_g1["verdict"] == "PASS" and ok_g1["segregated_legacy"] is True and ok_g1["satisfies_v4_row"] is False
   )
@@ -617,25 +662,19 @@ def test_v4_25_r1_r2_r6_hygiene_and_g1_swap_controls(tmp_path: Path) -> None:
   g1_dup_doc = {**g1_doc, "checks": dup_checks}
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_dup_doc), encoding="utf-8")
   with pytest.raises(VerifierError, match="duplicate"):
-    _check_legacy_g1_gates_raw(
-      g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
-    )
+    _check_legacy_g1_gates_raw(g_root, {"id": "g1", "raw_relpath": "gates"}, g1_arch, {}, {}, set())
 
   # Swap g1 and g1_cu -> FAIL
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_cu_doc), encoding="utf-8")
   with pytest.raises(VerifierError, match="unexpectedly carries scope"):
-    _check_legacy_g1_gates_raw(
-      g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
-    )
+    _check_legacy_g1_gates_raw(g_root, {"id": "g1", "raw_relpath": "gates"}, g1_arch, {}, {}, set())
 
   # Hardlink alias between g1 and g1_cu -> exit 3 (R6 inode alias)
   (g_root / "gates/g1/g1_gate_report.json").write_text(json.dumps(g1_doc), encoding="utf-8")
   (g_root / "gates/g1_cu/g1_gate_report.json").unlink()
   os.link(g_root / "gates/g1/g1_gate_report.json", g_root / "gates/g1_cu/g1_gate_report.json")
   with pytest.raises(VerifierError, match="inode alias") as e_alias:
-    _check_legacy_g1_gates_raw(
-      g_root, {"id": "g1", "raw_relpath": "gates"}, {"expected_cu_seal_sha256": seal}, {}, {}, set()
-    )
+    _check_legacy_g1_gates_raw(g_root, {"id": "g1", "raw_relpath": "gates"}, g1_arch, {}, {}, set())
   assert e_alias.value.exit_code == 3
 
 
@@ -693,11 +732,13 @@ def _seed_synthetic_attempt(tmp_path: Path) -> tuple[Path, Path, str]:
   bundle = build_example_inputs("cu_n4_pow", "default_v4_25")
   witness = {
     "schema": WITNESS_SCHEMA,
+    "registration_status": "APPROVED",
+    "self_signed": False,
     "batch_id": "syn-batch-001",
     "attempt_id": "attempt-syn-001",
     "launch_nonce": "syn-launch-nonce-002",
     "approved_by": "host-test",
-    "scope": "v4_25_host_syn",
+    "scope": "test_fixture_v4_25_host_syn",
     "target": "cu_c2_n4",
     "sources": {"sources_report_sha256": src_sha, "materialize_manifest_sha256": mat_sha},
     "builds": {
@@ -745,15 +786,22 @@ def _seed_synthetic_attempt(tmp_path: Path) -> tuple[Path, Path, str]:
 
 def test_v4_25_prepare_missing_run_and_stale_run_end_fail_closed(tmp_path: Path) -> None:
   root, w_p, w_sha = _seed_synthetic_attempt(tmp_path)
-  prep = prepare_v4_examples(root, w_p, w_sha, check_disasm=False)
+  # Formal prepare MUST reject synthetic test-fixture scope (A1)!
+  with pytest.raises(VerifierError, match="cannot downgrade or bypass") as e_formal:
+    prepare_v4_examples(root, w_p, w_sha, check_disasm=False)
+  assert e_formal.value.exit_code == 3
+
+  prep = _prepare_v4_examples_test_fixture(root, w_p, w_sha, check_disasm=False)
   assert prep["state"] == "PREPARED_NOT_RUN"
   assert prep["self_signed"] is False
+  assert prep["test_fixture_only"] is True
+  assert prep["official_delivery_eligible"] is False
   assert (root / "plans/witness_pinned.yaml").is_file()
   assert (root / "plans/matrix_pinned.yaml").is_file()
   assert not (root / "receipt.json").exists()
 
   # Unrun row -> exit 2 (INCOMPLETE)
-  rec_inc, rc_inc = verify_v4_examples_and_matrix(root, w_p, w_sha)
+  rec_inc, rc_inc = _verify_v4_examples_test_fixture(root, w_p, w_sha)
   assert rc_inc == 2 and rec_inc["verdict"] == "INCOMPLETE"
 
   # CE-3c: pre-existing stale run_end.json on a failing/incomplete run MUST be unlinked in write mode!
@@ -762,13 +810,13 @@ def test_v4_25_prepare_missing_run_and_stale_run_end_fail_closed(tmp_path: Path)
   stale_end = run_dir / "run_end.json"
   stale_end.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
   (run_dir / "incomplete.json").write_text(json.dumps({"reason": "timeout"}), encoding="utf-8")
-  rec_inc2, rc_inc2 = verify_v4_examples_and_matrix(root, w_p, w_sha, readonly=False)
+  rec_inc2, rc_inc2 = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=False)
   assert rc_inc2 == 2 and rec_inc2["verdict"] == "INCOMPLETE"
   assert not stale_end.exists(), "CE-3c violation: stale run_end.json survived failing verify!"
 
   # Read-only mode MUST NOT mutate or delete anything even when incomplete/failing
   stale_end.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
-  _rec_ro, rc_ro = verify_v4_examples_and_matrix(root, w_p, w_sha, readonly=True)
+  _rec_ro, rc_ro = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True)
   assert rc_ro == 2 and stale_end.exists()
 
   # Clean up 0444 pinned files so tmp_path teardown succeeds
@@ -807,8 +855,212 @@ def test_v4_25_architecture_single_fact_tamper_fails_regrade(tmp_path: Path) -> 
     )
 
 
+def _build_synthetic_strict_arch_scope() -> dict[str, Any]:
+  """Build a valid synthetic `strict_v4_25_r07_r08` 38-row architecture_scope with dual-slot A/B pins."""
+
+  def _h(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+  def _v4_prog(tag: str) -> dict[str, Any]:
+    return {
+      "release_yaml_sha256": _h(f"{tag}:rel"),
+      "slot_freeze_sha256": _h(f"{tag}:frz"),
+      "slots": {
+        sl: {
+          "elf_sha256": _h(f"{tag}:{sl}:elf"),
+          "package_hash": _h(f"{tag}:{sl}:pkg"),
+          "policy_sha256": _h(f"{tag}:{sl}:pol"),
+        }
+        for sl in ("A", "B")
+      },
+    }
+
+  def _leg_pkg(tag: str) -> dict[str, Any]:
+    return {
+      "release_yaml_sha256": _h(f"{tag}:rel"),
+      "slot_freeze_sha256": _h(f"{tag}:frz"),
+      "slots": {
+        sl: {"elf_sha256": _h(f"{tag}:{sl}:elf"), "package_hash": _h(f"{tag}:{sl}:pkg")}
+        for sl in ("A", "B")
+      },
+    }
+
+  sub_contracts = export_authoritative_subcase_contracts()
+  for rid, subs in sub_contracts.items():
+    for sname, sc in subs.items():
+      sc["program"] = _v4_prog(f"{rid}:{sname}")
+      sc["input_sha256"] = {iname: _h(f"{rid}:{sname}:in:{iname}") for iname in sc["input_names"]}
+
+  p101 = sub_contracts["repair_p1_01_dynamic_order_and_select"]
+  p101["order_qp"]["program"] = copy.deepcopy(p101["order_pq"]["program"])
+  for k in ("P", "Q"):
+    p101["order_qp"]["input_sha256"][k] = p101["order_pq"]["input_sha256"][k]
+
+  tail = sub_contracts["gen_non_square_two_axis_and_tail_12x11x5"]
+  tail["tail_12x11x5_active_snan"]["program"] = copy.deepcopy(tail["tail_12x11x5"]["program"])
+  tail["tail_12x11x5_active_snan"]["input_sha256"]["B"] = tail["tail_12x11x5"]["input_sha256"]["B"]
+
+  triple_contracts = export_authoritative_triple_lmd_contracts()
+  for rid, rspec in triple_contracts.items():
+    for sname, sc in rspec["subcases"].items():
+      sc["program"] = _v4_prog(f"{rid}:{sname}")
+      sc["input_sha256"] = {iname: _h(f"{rid}:{sname}:in:{iname}") for iname in sc["input_names"]}
+
+  arch_oracle_contracts = export_authoritative_arch_oracle_contracts()
+
+  def _pin_synth_unit(unit: dict[str, Any], tag: str) -> None:
+    unit["program"] = _v4_prog(tag)
+    unit["input_sha256"] = {iname: _h(f"{tag}:in:{iname}") for iname in unit["input_names"]}
+
+  _pin_synth_unit(arch_oracle_contracts["four_mac_n4_2plus2"], "four_mac")
+  _pin_synth_unit(arch_oracle_contracts["repair_p1_04_n1_dual_am_no_selector"], "p104")
+  for tkey, tunit in arch_oracle_contracts["at01_v4_single_ctx_multi_vme"]["targets"].items():
+    _pin_synth_unit(tunit, f"at01:{tkey}")
+  for _gkey, gunit in arch_oracle_contracts["pipe_controls"]["groups"].items():
+    base_sc = triple_contracts[gunit["baseline_row"]]["subcases"]["full_pool"]
+    gunit["program"] = copy.deepcopy(base_sc["program"])
+    gunit["input_sha256"] = copy.deepcopy(base_sc["input_sha256"])
+
+  cancel_contracts = export_authoritative_cancel_contracts()
+  for rid, cps in cancel_contracts.items():
+    for cp, sc in cps.items():
+      sc["program"] = _v4_prog(f"cancel:{rid}:{cp}")
+      sc["gen1_input_sha256"] = {k: _h(f"cancel:{rid}:{cp}:g1:{k}") for k in sc["gen1_input_names"]}
+      sc["gen2_input_sha256"] = {k: _h(f"cancel:{rid}:{cp}:g2:{k}") for k in sc["gen2_input_names"]}
+
+  arch_row_contracts = export_authoritative_arch_row_contracts()
+  at06_caps = arch_row_contracts["at06_v4_original_rvv_functional_and_overlap"]["captures"]
+  for cname, cap in at06_caps.items():
+    cap["program"] = _v4_prog(f"at06:{cname}")
+    cap["input_sha256"] = {k: _h(f"at06:{cname}:in:{k}") for k in cap["input_names"]}
+  at06_caps["n4_at06a_tail_diffcfg"]["input_sha256"] = copy.deepcopy(
+    at06_caps["n2_at06a_tail_diffcfg"]["input_sha256"]
+  )
+  at06_caps["n4_at06b_same_owner_overlap"]["input_sha256"] = copy.deepcopy(
+    at06_caps["n2_at06b_same_owner_overlap"]["input_sha256"]
+  )
+  p105_c = arch_row_contracts["repair_p1_05_narrowed_end_scope"]
+  p105_c["program"] = _v4_prog("p105")
+  p105_c["baseline_input_sha256"] = {k: _h(f"p105:base:{k}") for k in p105_c["baseline_input_names"]}
+  p105_c["peer_dual_input_sha256"] = {
+    **p105_c["baseline_input_sha256"],
+    "ctx1_A": _h("p105:peer:ctx1_A"),
+    "ctx1_B": _h("p105:peer:ctx1_B"),
+    "ctx1_P": _h("p105:peer:ctx1_P"),
+  }
+  p201_c = arch_row_contracts["repair_p2_01_last_use_w1_reclaim"]
+  p201_in = {k: _h(f"p201:in:{k}") for k in p201_c["input_names"]}
+  for cname, ctrl in p201_c["controls"].items():
+    ctrl["program"] = _v4_prog(f"p201:{cname}")
+    ctrl["input_sha256"] = copy.deepcopy(p201_in)
+  for rid in ("repair_p1_02_general_value_dag_and_widen", "at02a_v4_quota_and_deadlock_controls"):
+    for cid, rc in arch_row_contracts[rid]["refusals"].items():
+      rc["config_sha256"] = _h(f"cfg:{rc['config_relpath']}")
+      if rc["replay_kind"] == "v4_policy_validate":
+        rc["text_bytes"] = 256
+        rc["policy_artifact_sha256"] = _h(f"pol:{rid}:{cid}")
+
+  cu_seal = _h("synthetic:cu_seal")
+  legacy_contracts = export_authoritative_legacy_contracts()
+  cs1_cfg_sha = _h("cfg:cs1_c2")
+  mm_c = legacy_contracts["legacy_reg_cs1_matmul_dual"]
+  mm_c["config_sha256"] = cs1_cfg_sha
+  mm_c["scenario_sha256"] = _h("scen:cs1_matmul")
+  mm_c["package"] = _leg_pkg("leg:matmul_kblock")
+  mm_c["input_sha256"] = {
+    "ctx0": {"MAT_A": _h("leg:mm:A"), "MAT_B": _h("leg:mm:B")},
+    "ctx1": {"MAT_A1": _h("leg:mm:A1"), "MAT_B1": _h("leg:mm:B1")},
+  }
+  rvv_c = legacy_contracts["legacy_reg_cs1_rvv_smoke"]
+  rvv_c["config_sha256"] = cs1_cfg_sha
+  rvv_c["scenario_sha256"] = _h("scen:cs1_rvv")
+  for cname, cspec in rvv_c["cases"].items():
+    cspec["package"] = _leg_pkg(f"leg:rvv:{cname}")
+    cspec["input_sha256"] = {k: _h(f"leg:rvv:{cname}:in:{k}") for k in cspec["input_names"]}
+  legacy_contracts["legacy_reg_r5_v3_and_v1_v2_packages"]["config_sha256"] = {
+    "cu_c2_n1": _h("cfg:cu_c2_n1"),
+    "cu_c2_n4": _h("cfg:cu_c2_n4"),
+  }
+  legacy_contracts["legacy_reg_g1_and_g1_cu_seals"]["expected_cu_seal_sha256"] = cu_seal
+
+  composite_row_refs = export_authoritative_composite_row_refs()
+
+  live_pins: dict[str, dict[str, str]] = {
+    ctrl: {iname: _h(f"at04:live:{ctrl}:{iname}") for iname in inames}
+    for ctrl, inames in REQUIRED_AT04_LIVE_RTL_INPUTS.items()
+  }
+  x_bsel = live_pins["binding_select_ctrl_sel0"]["X"]
+  live_pins["binding_select_ctrl_sel1"]["X"] = x_bsel
+  live_pins["binding_select_oob"]["X"] = x_bsel
+  live_pins["hold_write_stall_release"]["X"] = live_pins["hold_write_baseline"]["X"]
+
+  all_rows = sorted(
+    set(sub_contracts)
+    | set(triple_contracts)
+    | (set(arch_oracle_contracts) - {"pipe_controls"})
+    | {"at04_v4_entry_and_move_ownership"}
+    | set(cancel_contracts)
+    | set(arch_row_contracts)
+    | set(legacy_contracts)
+    | set(composite_row_refs)
+  )
+  scope_doc = {
+    "rows": all_rows,
+    "expected_cu_seal_sha256": cu_seal,
+    "amendments_ref": {"path": AMENDMENTS_RELPATH, "sha256": _sha256_file(REPO_ROOT / AMENDMENTS_RELPATH)},
+    "subcase_contracts": sub_contracts,
+    "triple_lmd_contracts": triple_contracts,
+    "arch_oracle_contracts": arch_oracle_contracts,
+    "at04_control_pins": {
+      "policy_artifacts_sha256": {
+        fname: _h(f"at04:pol:{fname}") for fname in REQUIRED_AT04_POLICY_ARTIFACTS
+      },
+      "live_rtl_inputs_sha256": live_pins,
+    },
+    "cancel_contracts": cancel_contracts,
+    "arch_row_contracts": arch_row_contracts,
+    "legacy_contracts": legacy_contracts,
+    "composite_row_refs": composite_row_refs,
+  }
+  validate_full_38_row_coverage(scope_doc)
+  return scope_doc
+
+
+def _seed_extra_synced_builds(root: Path, wdoc: dict[str, Any]) -> None:
+  """Add synthetic `builds_sync/v4_n1..3` sharing `v4_n4`'s `materialize_manifest.json`."""
+  mat_bytes = (root / "build/work/materialize_manifest.json").read_bytes()
+  mat_sha = _sha256_bytes(mat_bytes)
+  cu_src_sha = str(wdoc["builds"]["v4_n4"]["cu_source_sha256"])
+  for n in (1, 2, 3):
+    bkey = f"v4_n{n}"
+    target = f"cu_c2_n{n}"
+    bd = root / "builds_sync" / bkey
+    (bd / "work").mkdir(parents=True, exist_ok=True)
+    lib_bytes = f"\x7fELF_SYNTHETIC_V4_N{n}_LIB".encode("ascii")
+    lib_sha = _sha256_bytes(lib_bytes)
+    (bd / "libcn_cosim.so").write_bytes(lib_bytes)
+    (bd / "work/materialize_manifest.json").write_bytes(mat_bytes)
+    meta_doc = {
+      "schema": "cn_build_meta/v1",
+      "target": target,
+      "library_sha256": lib_sha,
+      "materialize_manifest_sha256": mat_sha,
+      "cu_source_sha256": cu_src_sha,
+    }
+    (bd / "build_meta.json").write_text(json.dumps(meta_doc, sort_keys=True), encoding="utf-8")
+    (bd / "provider_readback.json").write_text(
+      json.dumps({"dlopen": "ok", "target": target}, sort_keys=True), encoding="utf-8"
+    )
+    wdoc["builds"][bkey] = {
+      "target": target,
+      "library_sha256": lib_sha,
+      "receipt_sha256": _sha256_file(bd / "build_meta.json"),
+      "cu_source_sha256": cu_src_sha,
+    }
+
+
 def test_v4_25_round2_refusal_stub_and_full_scope_completeness(tmp_path: Path) -> None:
-  """BLOCKER-1 & CONCERN-2 regressions: reject refusal stubs and truncated full-scope witnesses."""
+  """BLOCKER-1, CONCERN-2 & R07 strict registration: stubs, wrong identity, and truncated full-scope."""
   # 1. BLOCKER-1: static refusal JSON lacking python_replay_kind and live_observed MUST fail closed!
   ref_root = tmp_path / "stub_ref"
   rdir = ref_root / "architecture/fake_ref"
@@ -834,23 +1086,50 @@ def test_v4_25_round2_refusal_stub_and_full_scope_completeness(tmp_path: Path) -
     )
   assert e_stub.value.exit_code == 1
 
-  # 2. CONCERN-2 (R3): witness claiming full scope with only 1 row -> exit 3!
+  # 2a. R07 anti-downgrade (wrong identity): full-scope witness omitting registration_mode -> exit 3!
   root, w_p, _w_sha = _seed_synthetic_attempt(tmp_path)
-  wdoc = yaml.safe_load(w_p.read_bytes())
-  wdoc["scope"] = "v4_25_examples_and_at_functional"
+  wdoc_unreg = yaml.safe_load(w_p.read_bytes())
+  wdoc_unreg["scope"] = "v4_25_examples_and_at_functional"
+  w_unreg = tmp_path / "full_scope_unreg.yaml"
+  w_unreg_b = yaml.safe_dump(wdoc_unreg, sort_keys=False).encode("utf-8")
+  w_unreg.write_bytes(w_unreg_b)
+  with pytest.raises(VerifierError, match="requires registration_mode") as e_unreg:
+    prepare_v4_examples(root, w_unreg, _sha256_bytes(w_unreg_b), check_disasm=False)
+  assert e_unreg.value.exit_code == 3
+
+  # 2b. CONCERN-2 (R3) + BLOCKER-2 (A2/A4/A6): strict full-scope witness checks fail closed UP FRONT!
+  wdoc = copy.deepcopy(wdoc_unreg)
+  _seed_extra_synced_builds(root, wdoc)
+  wdoc["registration_mode"] = STRICT_REGISTRATION_MODE
+  wdoc["registration_status"] = "APPROVED"
+  wdoc["self_signed"] = False
+  wdoc["architecture_scope"] = _build_synthetic_strict_arch_scope()
+
+  # Missing provenance (A4) / truncated builds or packages (A6) / bad amendments_ref (A2) -> exit 3!
+  wdoc_bad_id = copy.deepcopy(wdoc)
+  wdoc_bad_id["architecture_scope"]["amendments_ref"]["sha256"] = "0" * 64
+  w_bad_id = tmp_path / "full_scope_bad_amend.yaml"
+  w_bad_id_b = yaml.safe_dump(wdoc_bad_id, sort_keys=False).encode("utf-8")
+  w_bad_id.write_bytes(w_bad_id_b)
+  with pytest.raises(
+    VerifierError, match=r"builds set mismatch|amendments_ref|registration_provenance"
+  ) as e_bad_id:
+    prepare_v4_examples(root, w_bad_id, _sha256_bytes(w_bad_id_b), check_disasm=False)
+  assert e_bad_id.value.exit_code == 3
+
+  # Truncated full-scope witness claiming only 1 example / partial builds -> rejected at prepare (exit 3)!
   w_full = tmp_path / "full_scope_trunc.yaml"
   w_bytes = yaml.safe_dump(wdoc, sort_keys=False).encode("utf-8")
   w_full.write_bytes(w_bytes)
   w_full_sha = _sha256_bytes(w_bytes)
-  prepare_v4_examples(root, w_full, w_full_sha, check_disasm=False)
-  with pytest.raises(VerifierError, match="full-scope witness missing/extra") as e_r3:
-    verify_v4_examples_and_matrix(root, w_full, w_full_sha, readonly=True)
+  with pytest.raises(VerifierError) as e_r3:
+    prepare_v4_examples(root, w_full, w_full_sha, check_disasm=False)
   assert e_r3.value.exit_code == 3
   _chmod_tree_writable(root)
 
 
 def test_wave1_r06_r07_r20_fail_closed_regressions(tmp_path: Path) -> None:
-  """Wave 1 R06/R07/R20 regressions: byte_length=0 proxy, unknown extra_checker, missing subcase."""
+  """Wave 1 R06/R07/R20: byte_length=0 proxy, strict identity, missing/unknown subcase/checker."""
   from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import _check_general_v4_raw
 
   # R06: byte_length=0 proxy & shrunken refusal list MUST fail closed
@@ -888,7 +1167,8 @@ def test_wave1_r06_r07_r20_fail_closed_regressions(tmp_path: Path) -> None:
       set(),
     )
 
-  # R07: unknown extra_checker raises input_error & missing required subcase (order_qp) raises FAIL!
+  # R07: strict registration refusal on empty arch_spec, unknown row, missing/extra subcase, bad checker
+  strict_arch = _build_synthetic_strict_arch_scope()
   g_root = tmp_path / "r07_gen"
   gdir = g_root / "architecture/repair_p1_01_dynamic_order_and_select"
   (gdir / "order_pq").mkdir(parents=True)
@@ -898,25 +1178,211 @@ def test_wave1_r06_r07_r20_fail_closed_regressions(tmp_path: Path) -> None:
     ),
     encoding="utf-8",
   )
-  with pytest.raises(VerifierError) as exc_r07:
+  p101_row = {
+    "id": "repair_p1_01_dynamic_order_and_select",
+    "raw_relpath": "architecture/repair_p1_01_dynamic_order_and_select",
+  }
+
+  # 1. Wrong identity / unregistered fallback (`arch_spec={}`) -> input_error (exit 3)
+  with pytest.raises(VerifierError, match="strict registration required") as exc_unreg:
+    _check_general_v4_raw(g_root, p101_row, {}, {}, {}, set())
+  assert exc_unreg.value.exit_code == 3
+
+  # 2. Unknown general row id -> input_error (exit 3)
+  with pytest.raises(VerifierError, match="unregistered general row") as exc_unk_row:
     _check_general_v4_raw(
       g_root,
-      {
-        "id": "repair_p1_01_dynamic_order_and_select",
-        "raw_relpath": "architecture/repair_p1_01_dynamic_order_and_select",
-      },
-      {},
+      {"id": "unknown_general_row", "raw_relpath": "architecture/repair_p1_01_dynamic_order_and_select"},
+      strict_arch,
       {},
       {},
       set(),
     )
-  assert exc_r07.value.exit_code in (1, 3)
+  assert exc_unk_row.value.exit_code == 3
+
+  # 3. Missing required subcase (`order_qp`) with valid strict registration -> FAIL (exit 1)
+  with pytest.raises(VerifierError, match=r"subcase set mismatch.*missing=\['order_qp'\]") as exc_miss:
+    _check_general_v4_raw(g_root, p101_row, strict_arch, {}, {}, set())
+  assert exc_miss.value.exit_code == 1
+
+  # 4. Extra/unknown subcase (`unknown_sub`) with valid strict registration -> FAIL (exit 1)
+  (gdir / "case_index.json").write_text(
+    json.dumps(
+      {
+        "subcases": {
+          "order_pq": {"capture_subdir": "order_pq", "extra_checker": "dyn2order"},
+          "order_qp": {"capture_subdir": "order_qp", "extra_checker": "dyn2order"},
+          "unknown_sub": {"capture_subdir": "unknown_sub", "extra_checker": "dyn2order"},
+        }
+      }
+    ),
+    encoding="utf-8",
+  )
+  with pytest.raises(VerifierError, match=r"subcase set mismatch.*extra=\['unknown_sub'\]") as exc_extra:
+    _check_general_v4_raw(g_root, p101_row, strict_arch, {}, {}, set())
+  assert exc_extra.value.exit_code == 1
+
+  # 5. Unknown `extra_checker` in external contract -> input_error (exit 3)
+  bad_ext_arch = copy.deepcopy(strict_arch)
+  bad_ext_arch["subcase_contracts"]["repair_p1_01_dynamic_order_and_select"]["order_pq"][
+    "extra_checker"
+  ] = "invalid_check"
+  with pytest.raises(VerifierError, match="weakens/mismatches authoritative") as exc_bad_ext:
+    _check_general_v4_raw(g_root, p101_row, bad_ext_arch, {}, {}, set())
+  assert exc_bad_ext.value.exit_code == 3
+
+  # 6. Unknown `extra_checker` in capture `case_index.json` -> FAIL (R07R08CheckError)
+  with pytest.raises(R07R08CheckError, match="extra_checker='invalid_check' != 'dyn2order'") as exc_ci_bad:
+    verify_general_subcase_pre_regrade(
+      row_id="repair_p1_01_dynamic_order_and_select",
+      sname="order_pq",
+      contract=strict_arch["subcase_contracts"]["repair_p1_01_dynamic_order_and_select"]["order_pq"],
+      scfg={
+        "instances": 4,
+        "oracle_spec": {"kind": "dyn2order_select", "pins": [0]},
+        "extra_checker": "invalid_check",
+      },
+      scen_doc={},
+      launch=cast(Any, None),
+      cap_dir=gdir / "order_pq",
+      lib_path=g_root / "builds_sync/v4_n4/libcn_cosim.so",
+      require_pins=True,
+    )
+  assert exc_ci_bad.value.verdict == "FAIL"
+
+
+def test_v4_25_verify_compare_receipt_error_classification_and_compound_precedence(tmp_path: Path) -> None:
+  """Verify --readonly --compare-receipt preserves 0/1/2/3 & compound precedence without derived FAIL."""
+  req_g1_checks = importlib.import_module("hardware.coral_nexus.verification.gates").REQUIRED_G1_CHECKS
+  root, w_p, _w_sha = _seed_synthetic_attempt(tmp_path)
+  seal = "deadbeef" * 8
+  base_checks = [{"check": "gate.spec", "ok": True, "detail": "ok"}] + [
+    {"check": name, "ok": True, "detail": "ok"} for name in req_g1_checks
+  ]
+  g1_doc = {"schema": "cn_gate/v1", "stage": "G1", "pass": True, "exit_code": 0, "checks": base_checks}
+  g1_cu_doc = {
+    "schema": "cn_gate/v1",
+    "stage": "G1",
+    "scope": "cu",
+    "pass": True,
+    "exit_code": 0,
+    "checks": [*base_checks, {"check": "cu.seal", "ok": True, "detail": seal}],
+  }
+  g1_p = root / "gates/g1/g1_gate_report.json"
+  g1_cu_p = root / "gates/g1_cu/g1_gate_report.json"
+  g1_p.parent.mkdir(parents=True, exist_ok=True)
+  g1_cu_p.parent.mkdir(parents=True, exist_ok=True)
+  g1_p.write_text(json.dumps(g1_doc), encoding="utf-8")
+  g1_cu_p.write_text(json.dumps(g1_cu_doc), encoding="utf-8")
+
+  wdoc = yaml.safe_load(w_p.read_bytes())
+  wdoc["examples"]["cu_n4_pow"]["modes"] = []
+  leg_c = copy.deepcopy(_build_synthetic_strict_arch_scope()["legacy_contracts"])
+  cs1_sha = _sha256_file(H / "configs/cs1_c2.yaml")
+  leg_c["legacy_reg_cs1_matmul_dual"]["config_sha256"] = cs1_sha
+  leg_c["legacy_reg_cs1_matmul_dual"]["scenario_sha256"] = _sha256_file(
+    H / "verification/scenarios/matmul_dual_onetile.yaml"
+  )
+  leg_c["legacy_reg_cs1_rvv_smoke"]["config_sha256"] = cs1_sha
+  leg_c["legacy_reg_cs1_rvv_smoke"]["scenario_sha256"] = _sha256_file(
+    H / "verification/scenarios/w5_rvv_smoke.yaml"
+  )
+  leg_c["legacy_reg_r5_v3_and_v1_v2_packages"]["config_sha256"] = {
+    "cu_c2_n1": _sha256_file(H / "configs/cu_c2_n1.yaml"),
+    "cu_c2_n4": _sha256_file(H / "configs/cu_c2_n4.yaml"),
+  }
+  leg_c["legacy_reg_g1_and_g1_cu_seals"]["expected_cu_seal_sha256"] = seal
+  wdoc["architecture_scope"] = {
+    "rows": ["legacy_reg_g1_and_g1_cu_seals"],
+    "expected_cu_seal_sha256": seal,
+    "legacy_contracts": leg_c,
+  }
+  w_bytes = yaml.safe_dump(wdoc, sort_keys=False).encode("utf-8")
+  w_p.write_bytes(w_bytes)
+  w_sha = _sha256_bytes(w_bytes)
+
+  _prepare_v4_examples_test_fixture(root, w_p, w_sha, check_disasm=False)
+  rec_seal, rc_seal = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=False)
+  assert rc_seal == 0 and rec_seal["verdict"] == "PASS"
+  orig_rec_bytes = (root / "receipt.json").read_bytes()
+  orig_g1_bytes = g1_p.read_bytes()
+  orig_g1_cu_bytes = g1_cu_p.read_bytes()
+
+  # 1. Clean PASS -> exit 0
+  rec_ok, rc_ok = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True, compare_receipt=True)
+  assert rc_ok == 0 and rec_ok["verdict"] == "PASS" and not rec_ok["errors"]
+
+  # 2. Missing member with intact PASS receipt.json -> exit 2 (INCOMPLETE), NO derived compare_receipt FAIL!
+  g1_p.unlink()
+  rec_miss, rc_miss = _verify_v4_examples_test_fixture(
+    root, w_p, w_sha, readonly=True, compare_receipt=True
+  )
+  assert rc_miss == 2 and rec_miss["verdict"] == "INCOMPLETE", rec_miss["errors"]
+  assert not any(e["scope"] == "compare_receipt" for e in rec_miss["errors"])
+
+  # 3. Compound: missing member (INCOMPLETE) + malformed receipt.json (FAIL) -> exit 1 (FAIL)
+  (root / "receipt.json").write_text("{corrupt", encoding="utf-8")
+  rec_cmp1, rc_cmp1 = _verify_v4_examples_test_fixture(
+    root, w_p, w_sha, readonly=True, compare_receipt=True
+  )
+  assert rc_cmp1 == 1 and rec_cmp1["verdict"] == "FAIL", rec_cmp1["errors"]
+
+  # 4. Compound: missing member (INCOMPLETE) + symlink receipt.json (input_error) -> exit 3 (input_error)
+  (root / "receipt.json").unlink()
+  (root / "receipt.json").symlink_to(g1_cu_p)
+  rec_cmp3, rc_cmp3 = _verify_v4_examples_test_fixture(
+    root, w_p, w_sha, readonly=True, compare_receipt=True
+  )
+  assert rc_cmp3 == 3 and rec_cmp3["verdict"] == "input_error", rec_cmp3["errors"]
+  (root / "receipt.json").unlink()
+  (root / "receipt.json").write_bytes(orig_rec_bytes)
+  g1_p.write_bytes(orig_g1_bytes)
+
+  # 5. Missing receipt.json ONLY on clean bundle -> exit 2 (INCOMPLETE) + out_receipt reflects INCOMPLETE
+  (root / "receipt.json").unlink()
+  out_r = tmp_path / "out_missing_rec.json"
+  rec_mrec, rc_mrec = _verify_v4_examples_test_fixture(
+    root, w_p, w_sha, readonly=True, out_receipt=out_r, compare_receipt=True
+  )
+  assert rc_mrec == 2 and rec_mrec["verdict"] == "INCOMPLETE"
+  assert json.loads(out_r.read_text(encoding="utf-8"))["exit_code"] == 2
+  (root / "receipt.json").write_bytes(orig_rec_bytes)
+
+  # 6. Wrong value (tampered g1 pass=False) -> exit 1 (FAIL), NO derived compare_receipt diff error
+  g1_p.write_text(json.dumps({**g1_doc, "pass": False}), encoding="utf-8")
+  rec_val, rc_val = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True, compare_receipt=True)
+  assert rc_val == 1 and rec_val["verdict"] == "FAIL"
+  assert not any(e["scope"] == "compare_receipt" for e in rec_val["errors"])
+  g1_p.write_bytes(orig_g1_bytes)
+
+  # 7. Wrong identity (hardlink inode alias between g1 and g1_cu) -> exit 3 (input_error), NO derived FAIL
+  g1_cu_p.unlink()
+  os.link(g1_p, g1_cu_p)
+  rec_id, rc_id = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True, compare_receipt=True)
+  assert rc_id == 3 and rec_id["verdict"] == "input_error"
+  assert not any(e["scope"] == "compare_receipt" for e in rec_id["errors"])
+  g1_cu_p.unlink()
+  g1_cu_p.write_bytes(orig_g1_cu_bytes)
+
+  # 8. Tampered receipt.json ONLY on clean bundle -> exit 1 (FAIL)
+  (root / "receipt.json").write_bytes(orig_rec_bytes + b" ")
+  rec_tr, rc_tr = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True, compare_receipt=True)
+  assert rc_tr == 1 and rec_tr["verdict"] == "FAIL"
+  assert any(e["scope"] == "compare_receipt" for e in rec_tr["errors"])
+
+  # 9. Restored clean bundle -> exit 0 (PASS) byte-identical
+  (root / "receipt.json").write_bytes(orig_rec_bytes)
+  rec_rest, rc_rest = _verify_v4_examples_test_fixture(
+    root, w_p, w_sha, readonly=True, compare_receipt=True
+  )
+  assert rc_rest == 0 and rec_rest["verdict"] == "PASS" and not rec_rest["errors"]
+  _chmod_tree_writable(root)
 
 
 def test_r11_legacy_cs1_matmul_and_rvv_resigned_1bit_flip_caught_by_independent_oracle(
   tmp_path: Path,
 ) -> None:
-  """BLOCKER-1 (R11): re-signed 1-bit output flips in legacy cs1_c2 matmul/rvv MUST fail independent oracle."""
+  """BLOCKER-1 (R11): re-signed 1-bit flips in legacy cs1_c2 matmul/rvv MUST fail oracle."""
   from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import (
     _check_legacy_cs1_matmul_raw,
     _check_legacy_cs1_rvv_raw,
@@ -924,7 +1390,7 @@ def test_r11_legacy_cs1_matmul_and_rvv_resigned_1bit_flip_caught_by_independent_
     _legacy_cs1_rvv_oracle,
   )
 
-  # 1. Seed a minimal legacy cs1_c2_matmul_dual directory with valid oracle bytes, then flip 1 bit & re-sign!
+  # 1. Seed minimal legacy cs1_c2_matmul_dual with valid oracle bytes, flip 1 bit & re-sign!
   root = tmp_path / "leg_r11"
   lib_p = root / "builds_sync/cs1_c2_vme/libcn_cosim.so"
   lib_p.parent.mkdir(parents=True)
@@ -985,11 +1451,22 @@ def test_r11_legacy_cs1_matmul_and_rvv_resigned_1bit_flip_caught_by_independent_
       ),
       encoding="utf-8",
     )
-  with pytest.raises(VerifierError, match="independent oracle mismatch for ctx0 at byte 0"):
+  # Passing `{}` outside historical r3 fails closed (BLOCKER-3)!
+  with pytest.raises(VerifierError, match="strict registration required") as e_unreg_mm:
     _check_legacy_cs1_matmul_raw(
       root,
       {"id": "legacy_reg_cs1_matmul_dual", "raw_relpath": "architecture/legacy/cs1_c2_matmul_dual"},
       {},
+      {},
+      {},
+      set(),
+    )
+  assert e_unreg_mm.value.exit_code == 3
+  with pytest.raises(VerifierError, match="independent oracle mismatch for ctx0 at byte 0"):
+    _check_legacy_cs1_matmul_raw(
+      root,
+      {"id": "legacy_reg_cs1_matmul_dual", "raw_relpath": "architecture/legacy/cs1_c2_matmul_dual"},
+      _HIST_R3_ARCH,
       {},
       {},
       set(),
@@ -1048,11 +1525,23 @@ def test_r11_legacy_cs1_matmul_and_rvv_resigned_1bit_flip_caught_by_independent_
       ),
       encoding="utf-8",
     )
-  with pytest.raises(VerifierError, match="legacy cs1_c2 rvv/pow: independent oracle mismatch on output.bin at byte 0"):
+  with pytest.raises(VerifierError, match="strict registration required") as e_unreg_rvv:
     _check_legacy_cs1_rvv_raw(
       root,
       {"id": "legacy_reg_cs1_rvv_smoke", "raw_relpath": "architecture/legacy/cs1_c2_rvv_smoke"},
       {},
+      {},
+      {},
+      set(),
+    )
+  assert e_unreg_rvv.value.exit_code == 3
+  with pytest.raises(
+    VerifierError, match=r"legacy cs1_c2 rvv/pow: independent oracle mismatch on output\.bin at byte 0"
+  ):
+    _check_legacy_cs1_rvv_raw(
+      root,
+      {"id": "legacy_reg_cs1_rvv_smoke", "raw_relpath": "architecture/legacy/cs1_c2_rvv_smoke"},
+      _HIST_R3_ARCH,
       {},
       {},
       set(),

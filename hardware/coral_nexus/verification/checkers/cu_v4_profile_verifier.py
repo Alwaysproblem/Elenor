@@ -1068,6 +1068,56 @@ def _retire_fflags_by_cg(
   return counts, fflags
 
 
+def _build_profile_return_inputs(
+  *,
+  waves: Sequence[Any],
+  wave_windows: Sequence[Mapping[str, Any]],
+  slot_pkgs: Mapping[str, LoadedPackage],
+  pass_manifest: Mapping[str, Any],
+  label: str,
+) -> tuple[dict[tuple[int, int], str], dict[str, tuple[bytes, int]]]:
+  """Derive boundary-verified `(ctx_slot, ctx_generation) -> slot` and `(text, text_base)` for R05."""
+  wave_slot = {str(w.wave_id): str(w.slot) for w in waves}
+  slot_by_owner: dict[tuple[int, int], str] = {}
+  for ww in wave_windows:
+    wid = str(ww["wave_id"])
+    slot = wave_slot.get(wid)
+    if slot is None or slot not in slot_pkgs:
+      raise ProfileVerifyError("FAIL", f"{label}: wave {wid!r} maps to unknown slot {slot!r}")
+    pkg = slot_pkgs[slot]
+    if str(ww["program"]["package_hash"]) != pkg.package_hash:
+      raise ProfileVerifyError(
+        "FAIL", f"{label}: wave {wid!r} package_hash != loaded slot {slot!r} package_hash"
+      )
+    pair = (int(ww["ctx_slot"]), int(ww["ctx_generation"]))
+    if pair in slot_by_owner:
+      raise ProfileVerifyError("FAIL", f"{label}: duplicate owner {pair} in wave_windows")
+    slot_by_owner[pair] = slot
+
+  man_elf = pass_manifest.get("elf_sha256")
+  if not isinstance(man_elf, Mapping):
+    raise ProfileVerifyError("INCOMPLETE", f"{label}: passive manifest missing elf_sha256")
+  slot_elf: dict[str, tuple[bytes, int]] = {}
+  for slot, pkg in slot_pkgs.items():
+    img = pkg.view["image"]
+    if man_elf.get(slot) != str(img["bytes_sha256"]):
+      raise ProfileVerifyError(
+        "input_error",
+        f"{label}: manifest elf_sha256[{slot!r}] {man_elf.get(slot)!r} != package {img['bytes_sha256']!r}",
+      )
+    slot_elf[slot] = (pkg.text, int(img["link_layout"]["text_base"]))
+  return slot_by_owner, slot_elf
+
+
+def _assert_legacy_has_no_uce_stream(pair_dir: Path, label: str) -> None:
+  """Forbid legacy_vme rows from silently carrying or fabricating a V4 UCE probe stream."""
+  probe_dir = pair_dir / "passive/probe"
+  for name in ("uce_issue.jsonl", "uce_issue.jsonl.gz"):
+    cand = probe_dir / name
+    if cand.exists() or cand.is_symlink():
+      raise ProfileVerifyError("FAIL", f"{label}: legacy_vme capture unexpectedly carries {cand.name}")
+
+
 def _verify_outputs_and_flags(
   pair: Path, row: V4ProfileRow, slot_pkgs: Mapping[str, LoadedPackage]
 ) -> None:
@@ -1550,9 +1600,17 @@ def verify_profile_bundle(
 
           # Physical probe stream verification (supports lossless .jsonl.gz via bounded temp view)
           if row_obj.provider_kind == "legacy_vme":
+            _assert_legacy_has_no_uce_stream(pair_dir, f"{row_id}/{temp}/rep{rep}")
             rec["stalls"] = {"status": "N/A", "reason": "legacy_A_unobservable_without_v4_probes"}
           else:
             n_inst = {"cu_v4_n1": 1, "cu_v4_n2": 2, "cu_v4_n3": 3, "cu_v4_n4": 4}[row_obj.provider_kind]
+            ret_slot_by_owner, ret_slot_elf = _build_profile_return_inputs(
+              waves=row_obj.waves,
+              wave_windows=brep["wave_windows"],
+              slot_pkgs=slot_pkgs,
+              pass_manifest=pass_m,
+              label=f"{row_id}/{temp}/rep{rep}",
+            )
             req_streams: list[tuple[str, int]] = [
               ("edges.jsonl", edges_max_bytes),
               *((f"probe/{st_name}.jsonl", v4_stream_caps[st_name]) for st_name in V4_PROBE_STREAMS),
@@ -1567,6 +1625,8 @@ def verify_profile_bundle(
               ("probe/v4_entry.jsonl", rvv_stream_cap),
               ("probe/arch_raw.jsonl", rvv_stream_cap),
             ]
+            if row_obj.workload != "rvv_steady":
+              opt_streams.append(("probe/rvv_falu_uop.jsonl", rvv_stream_cap))
             with _passive_stream_view(
               pair_dir,
               seen_inodes,
@@ -1583,6 +1643,9 @@ def verify_profile_bundle(
                 last_edge=last_edge,
                 check_rvv=(row_obj.workload == "rvv_steady"),
                 supply_run=p_nonce if row_obj.workload == "rvv_steady" else None,
+                return_slot_by_owner=ret_slot_by_owner,
+                return_slot_elf=ret_slot_elf,
+                require_return_falu=(row_obj.workload == "rvv_steady"),
               )
               if probe_summary.get("run") != _sha256_file(pass_m_p):
                 raise ProfileVerifyError(
@@ -1848,6 +1911,13 @@ def verify_profile_bundle(
         steady_exclusions=None,
       )
       _verify_outputs_and_flags(pair_dir, pc.to_profile_row(), slot_pkgs)
+      peak_slot_by_owner, peak_slot_elf = _build_profile_return_inputs(
+        waves=pc.waves,
+        wave_windows=brep["wave_windows"],
+        slot_pkgs=slot_pkgs,
+        pass_manifest=pass_m,
+        label=f"peak/{pid}",
+      )
       req_peak_streams: list[tuple[str, int]] = [
         ("edges.jsonl", edges_max_bytes),
         *((f"probe/{st_name}.jsonl", v4_stream_caps[st_name]) for st_name in V4_PROBE_STREAMS),
@@ -1873,6 +1943,9 @@ def verify_profile_bundle(
           instances=pc.n,
           last_edge=int(pass_win["status"]["0"]["posedge_count"]),
           check_rvv=False,
+          return_slot_by_owner=peak_slot_by_owner,
+          return_slot_elf=peak_slot_elf,
+          require_return_falu=False,
         )
         run_sha = _sha256_file(pass_m_p)
         if probe_summary.get("run") != run_sha:

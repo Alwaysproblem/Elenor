@@ -23,6 +23,7 @@ import yaml
 
 from hardware.coral_nexus.verification.checkers import cu_pipeline_check, cu_v4_regrade
 from hardware.coral_nexus.verification.checkers.cu_regrade import CuExpected
+from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import _load_policies_from_release
 from hardware.coral_nexus.verification.oracle.cu_v4_oracle import (
   BF16_MAX,
   BF16_ONE,
@@ -162,7 +163,6 @@ def _build_repo_release(
   if work.exists():
     shutil.rmtree(work)
   work.mkdir(parents=True)
-  policies_by_slot: dict[str, dict[str, Any]] = {}
   built_slots: dict[str, Path] = {}
   for slot, spec in slot_bindings.items():
     doc = (
@@ -170,14 +170,11 @@ def _build_repo_release(
       if isinstance(spec, str)
       else copy.deepcopy(spec)
     )
-    policies_by_slot[slot] = doc["manifest_kernel"]["setup_policy"]
     s_dir = work / f"release_{slot}"
     cu_kernel_build.build(doc, cfg_doc, s_dir)
     built_slots[slot] = s_dir
-  if "B" not in built_slots:
-    policies_by_slot["B"] = policies_by_slot["A"]
-    return built_slots["A"], policies_by_slot
-  return {"A": built_slots["A"], "B": built_slots["B"]}, policies_by_slot
+  release = built_slots if "B" in built_slots else built_slots["A"]
+  return release, _load_policies_from_release(release)
 
 
 def _write_diag_json(name: str, payload: Mapping[str, Any]) -> Path:

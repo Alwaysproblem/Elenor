@@ -293,10 +293,10 @@ _REQUIRED_ANCHORS = (
 )
 
 
-def check_v4_cancel_reset_reuse(report: dict) -> dict:
+def check_v4_cancel_reset_reuse(report: dict, *, expected_mark_pending: int | None = None) -> dict:
   """V4-16 (AT-07) independent checker for continuous same-DUT cancel -> 7-phase RESET -> reuse.
 
-  Strictly rejects all 13 traceability counterexamples:
+  Strictly rejects all 13 traceability counterexamples plus R02 self-attestation/WAIT/MARK bypasses:
     bench_only_substitute, two_cold_starts_stitched, timeout_treated_as_reset,
     old_echo_contaminates_new_gen, late_obligation_crosses_owner_or_gen,
     duplicate_credit_return, reset_bypassing_drain, last_use_receipt_double_return_on_cancel,
@@ -306,6 +306,11 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
   """
   if not isinstance(report, dict):
     fail("V4-16 report must be a mapping")
+  if expected_mark_pending is not None and (
+    type(expected_mark_pending) is not int or expected_mark_pending < 0
+  ):
+    fail(f"invalid expected_mark_pending {expected_mark_pending!r}")
+  exp_mark_pending = 0 if expected_mark_pending is None else expected_mark_pending
   if report.get("timeout_seen") or report.get("verdict") == "INCOMPLETE":
     fail("timeout_treated_as_reset: timeout or INCOMPLETE window cannot pass as reset")
   if not report.get("full_tile_rtl") or not report.get("same_dut_continuous"):
@@ -393,10 +398,12 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
     elif expected_phase == "MARK_EVENTS":
       if ev_mask != 0:
         fail(f"reset_bypassing_drain: MARK_EVENTS must have evidence_mask=0, got {ev_mask:#x}")
-      exp_mark = uint(row, "expected_pending_to_reset") if "expected_pending_to_reset" in row else 0
-      if pending_to_reset != exp_mark:
+      if "expected_pending_to_reset" in row:
+        fail("reset_bypassing_drain: self-attested MARK_EVENTS expected_pending_to_reset is forbidden")
+      if pending_to_reset != exp_mark_pending:
         fail(
-          f"reset_bypassing_drain: MARK_EVENTS pending_to_reset={pending_to_reset} != expected {exp_mark}"
+          f"reset_bypassing_drain: MARK_EVENTS pending_to_reset={pending_to_reset} != "
+          f"expected {exp_mark_pending}"
         )
     elif expected_phase == "INVALIDATE_RESIDENCY":
       if ev_mask != 0 or pending_to_reset != 0:
@@ -421,13 +428,42 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
     owners = report.get(f"{gen_name}_owners")
     if not isinstance(owners, list) or not owners:
       fail(f"missing {gen_name}_owners accounting")
+    marked_sum = 0
+    has_marked_field = False
     for ow in owners:
       accepted = uint(ow, "accepted")
       completed = uint(ow, "completed")
       cancelled = uint(ow, "confirmed_cancelled")
       outstanding = uint(ow, "outstanding")
-      if gen_name == "gen2" and (accepted == 0 or completed == 0):
-        fail("unclosed_terminal_credit: vacuous Gen 2 owner with zero accepted/completed actions")
+      if gen_name == "gen2":
+        if accepted == 0 or completed == 0:
+          fail("unclosed_terminal_credit: vacuous Gen 2 owner with zero accepted/completed actions")
+        if cancelled != 0:
+          fail("old_echo_contaminates_new_gen: Gen 2 owner has cancelled/error actions")
+      if "marked_reset" in ow:
+        has_marked_field = True
+        marked = uint(ow, "marked_reset")
+        if marked > cancelled:
+          fail(f"reset_bypassing_drain: {gen_name} marked_reset={marked} > confirmed_cancelled={cancelled}")
+        if gen_name == "gen2" and marked != 0:
+          fail("old_echo_contaminates_new_gen: Gen 2 owner has non-zero marked_reset")
+        marked_sum += marked
+      if ow.get("accept_after_freeze"):
+        fail(f"{gen_name}: action accepted after freeze")
+      if ow.get("missing_abort_count", 0) != 0:
+        fail("reset_bypassing_drain: missing closure task_abort for cancelled Gen 1 owner")
+      if ow.get("bad_terminal_state_count", 0) != 0:
+        fail("late_obligation_crosses_owner_or_gen: terminal state violates freeze boundary")
+      if ow.get("terminal_mismatch_count", 0) != 0:
+        fail("late_obligation_crosses_owner_or_gen: cross-stream alloc/terminal/closure mismatch")
+      if ow.get("false_wake_count", 0) != 0:
+        fail("false_wake_on_cancelled_event: parked WAIT woke ok on cancelled/error event")
+      if ow.get("bad_wait_state_count", 0) != 0:
+        fail("false_wake_on_cancelled_event: invalid or mismatched WAIT release w6_state")
+      if ow.get("missing_wait_count", 0) != 0:
+        fail("unclosed_terminal_credit: missing WAIT release for completed or parked transaction")
+      if ow.get("cross_owner_or_gen_obligation"):
+        fail("late_obligation_crosses_owner_or_gen: obligation crossed owner or generation")
       if outstanding != 0:
         fail(f"unclosed_terminal_credit: {gen_name} owner has outstanding={outstanding}")
       if accepted != completed + cancelled + outstanding:
@@ -435,12 +471,6 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
           f"unclosed_terminal_credit: {gen_name} conservation mismatch "
           f"accepted={accepted} != {completed}+{cancelled}+{outstanding}"
         )
-      if ow.get("accept_after_freeze"):
-        fail(f"{gen_name}: action accepted after freeze")
-      if ow.get("false_wake_count", 0) != 0:
-        fail("false_wake_on_cancelled_event: parked WAIT woke ok on cancelled/error event")
-      if ow.get("cross_owner_or_gen_obligation"):
-        fail("late_obligation_crosses_owner_or_gen: obligation crossed owner or generation")
       first_e = uint(ow, "first_edge")
       last_e = uint(ow, "last_edge")
       if not (win_lo <= first_e <= last_e <= win_hi):
@@ -448,6 +478,11 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
           f"late_obligation_crosses_owner_or_gen: {gen_name} edge "
           f"[{first_e},{last_e}] outside [{win_lo},{win_hi}]"
         )
+    if gen_name == "gen1" and (has_marked_field or exp_mark_pending > 0) and marked_sum != exp_mark_pending:
+      fail(
+        f"reset_bypassing_drain: gen1 marked_reset sum={marked_sum} != "
+        f"MARK_EVENTS pending_to_reset={exp_mark_pending}"
+      )
 
   # Monotonic move_key across Gen 1 -> Gen 2 (when both recorded)
   mk = report.get("move_keys")
@@ -543,7 +578,17 @@ def check_v4_cancel_reset_reuse(report: dict) -> dict:
     fail("forged_old_echo_accepted: stale epoch-E TASK_BIND was not rejected")
   if "replayed_mem_rsp_header" in echoes:
     rmr = echoes.get("replayed_mem_rsp_header")
-    if not isinstance(rmr, dict) or "txn_id" not in rmr or int(rmr["txn_id"]) == 0x7FFFEE01:
+    if not isinstance(rmr, dict):
+      fail(f"forged_old_echo_accepted: invalid settled Gen-1 replayed_mem_rsp_header: {rmr!r}")
+    for rk in ("edge", "txn_id", "slice_id", "binding_generation", "visibility", "status"):
+      if rk not in rmr:
+        fail(f"forged_old_echo_accepted: missing {rk} in replayed_mem_rsp_header: {rmr!r}")
+      uint(rmr, rk)
+    if (
+      int(rmr["txn_id"]) == 0x7FFFEE01
+      or int(rmr["binding_generation"]) < 1
+      or not (g1_s <= int(rmr["edge"]) < rs_s)
+    ):
       fail(f"forged_old_echo_accepted: invalid settled Gen-1 replayed_mem_rsp_header: {rmr!r}")
   if "hardware_rejections" in echoes and "python_group_rejections" in echoes:
     hw_r = echoes["hardware_rejections"]

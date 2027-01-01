@@ -20,10 +20,8 @@ without modifying immutable upstream bundles or `verify_ex5_matmul_add_matmul`:
 
 from __future__ import annotations
 
-import csv
 import gzip
 import hashlib
-import io
 import json
 import re
 import struct
@@ -34,11 +32,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from hardware.coral_nexus.verification.checkers.cu_edges_check import uint
+from hardware.coral_nexus.verification.checkers.cu_edges_check import CaptureError, uint
+from hardware.coral_nexus.verification.checkers.cu_v4_derived_contracts import reconcile_uce_e2_and_retires
 from hardware.coral_nexus.verification.checkers.cu_v4_example_check import (
   _extract_elf32_text,
   _load_zvt_disasm,
 )
+from hardware.coral_nexus.verification.checkers.cu_v4_perfetto_sql_audit import (
+  PerfettoSqlAuditError,
+  run_perfetto_sql_audit as _run_independent_perfetto_sql_audit,
+)
+from hardware.coral_nexus.verification.checkers.cu_v4_return_check import extract_elf32_text_bytes
+from hardware.coral_nexus.verification.checkers.cu_v4_window_evidence import (
+  extract_capture_window_evidence,
+  format_task_lifecycle_lines,
+  format_window_summary_lines,
+)
+from hardware.coral_nexus.verification.contracts.cu_perf_observation_v1 import ObservationError
 from hardware.coral_nexus.verification.oracle.cu_v4_example_inputs import evaluate_example_oracle
 from pipeline_validator.cosim.abi import CN_RETIRE_WORD_NAMES
 from pipeline_validator.cosim.run import REPO_ROOT
@@ -125,14 +135,55 @@ def parse_hex_or_int(val: Any, default: int = 0) -> int:
   return int(s, 16) if s.startswith(("0x", "0X")) else int(s)
 
 
+def _opt_exact_int(val: Any) -> int | None:
+  return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _parse_opt_hex_or_int(val: Any) -> int | None:
+  if val is None or isinstance(val, bool):
+    return None
+  if isinstance(val, int):
+    return val
+  s = str(val).strip()
+  if not s:
+    return None
+  try:
+    return int(s, 16) if s.startswith(("0x", "0X")) else int(s)
+  except ValueError:
+    return None
+
+
 def _owner_pair_from_obj(owner: Any) -> tuple[int, int] | None:
   if not isinstance(owner, Mapping):
     return None
-  ctx = owner.get("ctx_slot")
-  gen = owner.get("ctx_generation")
+  ctx = _parse_opt_hex_or_int(owner.get("ctx_slot"))
+  gen = _parse_opt_hex_or_int(owner.get("ctx_generation"))
   if ctx is None or gen is None:
     return None
-  return (int(ctx), parse_hex_or_int(gen))
+  return (ctx, gen)
+
+
+def _full_owner_tuple(
+  owner: Any, *, resolved_pair: tuple[int, int] | None = None
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+  """Extract canonical 8-tuple `(tile_id, ctx_slot, ctx_generation, task_key...)`."""
+  if not isinstance(owner, Mapping):
+    return None
+  ctx = _parse_opt_hex_or_int(owner.get("ctx_slot"))
+  gen = _parse_opt_hex_or_int(owner.get("ctx_generation"))
+  tile_id = _parse_opt_hex_or_int(owner.get("tile_id", 0))
+  tk = owner.get("task_key")
+  if ctx is None or gen is None or tile_id is None or not isinstance(tk, Mapping):
+    return None
+  lg = _parse_opt_hex_or_int(tk.get("launch_generation"))
+  rlg = _parse_opt_hex_or_int(tk.get("root_launch_generation"))
+  disp = _parse_opt_hex_or_int(tk.get("dispatch_ordinal"))
+  tid = _parse_opt_hex_or_int(tk.get("task_id"))
+  ch = _parse_opt_hex_or_int(tk.get("context_handle"))
+  if lg is None or rlg is None or disp is None or tid is None or ch is None:
+    return None
+  eff_gen = resolved_pair[1] if (resolved_pair is not None and resolved_pair[0] == ctx) else gen
+  return (tile_id, ctx, eff_gen, lg, rlg, disp, tid, ch)
 
 
 def _resolve_owner_pair(
@@ -923,18 +974,33 @@ def extract_raw_capture_facts(
         continue
       ek = str(obj.get("event_kind", ""))
       edge = obj.get("edge")
-      ow = _resolve_owner_pair(_owner_pair_from_obj(obj.get("owner")), owners, owners_lo16)
+      raw_ow_obj = obj.get("owner")
+      ow = _resolve_owner_pair(_owner_pair_from_obj(raw_ow_obj), owners, owners_lo16)
+      full_ow = _full_owner_tuple(raw_ow_obj, resolved_pair=ow)
+      seq_val = _opt_exact_int(obj.get("seq"))
+      tkey_val = _parse_opt_hex_or_int(obj.get("ticket_key"))
+      rp = _opt_exact_int(obj.get("reserved_pairs"))
+      fp = _opt_exact_int(obj.get("free_pairs"))
+      rt = _opt_exact_int(obj.get("reserved_terminals"))
+      ft = _opt_exact_int(obj.get("free_terminals"))
+      lu_locked_opt = _parse_opt_hex_or_int(obj.get("last_use_locked"))
+      lu_locked = 0 if lu_locked_opt is None else lu_locked_opt
       if edge is None:
         # Group-clock event (Plan §6.2 item 6: NEVER fabricate DUT edge!)
         group_cycle_milestones.append(
           {
+            "seq": seq_val,
             "event_kind": ek,
             "host_cycle": obj.get("host_cycle"),
             "owner": f"ctx{ow[0]}_gen{ow[1]}" if ow else None,
-            "reserved_pairs": obj.get("reserved_pairs"),
-            "free_pairs": obj.get("free_pairs"),
-            "reserved_terminals": obj.get("reserved_terminals"),
-            "free_terminals": obj.get("free_terminals"),
+            "owner_pair": ow,
+            "full_owner": full_ow,
+            "ticket_key": tkey_val,
+            "reserved_pairs": rp,
+            "free_pairs": fp,
+            "reserved_terminals": rt,
+            "free_terminals": ft,
+            "last_use_locked": lu_locked,
             "raw_file": w1_rel,
             "raw_line": ln,
             "raw_sha256": w1_sha,
@@ -946,11 +1012,7 @@ def extract_raw_capture_facts(
       if e_int < 1 or (profile.last_edge > 0 and e_int > profile.last_edge):
         continue
       # Numeric-only W1 counters (B4: zero string args on ph="C"!)
-      rp = obj.get("reserved_pairs")
-      fp = obj.get("free_pairs")
-      rt = obj.get("reserved_terminals")
-      ft = obj.get("free_terminals")
-      if isinstance(rp, int) and isinstance(fp, int) and isinstance(rt, int) and isinstance(ft, int):
+      if rp is not None and fp is not None and rt is not None and ft is not None:
         w1_counters.append(
           {
             "edge": e_int,
@@ -964,12 +1026,19 @@ def extract_raw_capture_facts(
       pgen = parse_hex_or_int(obj.get("phase_generation"), 0)
       w1_dut_events.append(
         {
+          "seq": seq_val,
           "edge": e_int,
           "event_kind": ek,
           "owner": ow,
+          "full_owner": full_ow,
+          "ticket_key": tkey_val,
+          "reserved_pairs": rp,
+          "free_pairs": fp,
+          "reserved_terminals": rt,
+          "free_terminals": ft,
           "phase_grant_mask": gmask,
           "phase_generation": pgen,
-          "last_use_locked": int(obj.get("last_use_locked", 0) or 0),
+          "last_use_locked": lu_locked,
           "link_beat": obj.get("link_beat"),
           "raw_file": w1_rel,
           "raw_line": ln,
@@ -1011,10 +1080,47 @@ def extract_raw_capture_facts(
           }
         )
 
-  # 2. Stream edges.jsonl(.gz) to enrich grant phase_generation, grant_mask, E2 tag->chain,
-  #    and verify per-edge L/M/D cross-checks on N>=2.
+  # 2. Cross-check UCE issue/return/E2/retire against edges.jsonl & retirements.jsonl (R29)
+  #    and stream edges.jsonl(.gz) to enrich grant phase_generation, grant_mask, and L/M/D.
   edges_p, edges_comp = resolve_stream_path(passive, "edges.jsonl")
   edges_rel, edges_sha = _reg_file(edges_p, edges_comp)
+  uce_p, uce_comp = (
+    resolve_stream_path(probe_dir, "uce_issue.jsonl") if probe_dir.is_dir() else (None, None)
+  )
+  _reg_file(uce_p, uce_comp)
+  ret_p, ret_comp = resolve_stream_path(passive, "retirements.jsonl")
+  _reg_file(ret_p, ret_comp)
+
+  slot_elf_map: dict[str, tuple[bytes, int]] | None = None
+  if profile.has_v4_probes and profile.slots:
+    try:
+      slot_elf_map = {sl: extract_elf32_text_bytes(entry.elf_path) for sl, entry in profile.slots.items()}
+    except CaptureError as exc:
+      raise DerivedTraceError(exc.verdict, str(exc)) from exc
+
+  try:
+    uce_reconciled = reconcile_uce_e2_and_retires(
+      capture_dir,
+      instances=profile.instances,
+      last_edge=profile.last_edge,
+      has_v4_probes=profile.has_v4_probes,
+      rel_prefix=rel_prefix,
+      owners=owners,
+      owners_lo16=owners_lo16,
+      require_uce_stream_for_v4=True,
+      slot_elf=slot_elf_map,
+      slot_by_owner=slot_by_owner if slot_elf_map is not None else None,
+    )
+  except ValueError as exc:
+    msg = str(exc)
+    if msg.startswith("input_error:"):
+      raise DerivedTraceError("input_error", msg[len("input_error:") :].strip()) from exc
+    if msg.startswith("INCOMPLETE:"):
+      raise DerivedTraceError("INCOMPLETE", msg[len("INCOMPLETE:") :].strip()) from exc
+    if msg.startswith("FAIL:"):
+      raise DerivedTraceError("FAIL", msg[len("FAIL:") :].strip()) from exc
+    raise DerivedTraceError("FAIL", msg) from exc
+
   # Per-(edge, inst) quick maps only for active L / compute / D edges (sparse -> tiny memory!)
   edges_l_chains: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(list)  # (ch, pg, ln)
   edges_m_info: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(
@@ -1024,24 +1130,19 @@ def extract_raw_capture_facts(
   edges_inst_owner_pg: dict[tuple[int, int], tuple[tuple[int, int], int]] = {}
   e2_tag_to_chain: dict[int, int] = {}
   e2_tag_to_op: dict[int, tuple[tuple[int, int], int]] = {}
-  e2_events: list[dict[str, Any]] = []
-  end_retire_by_owner_chain: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
-
-  # Pre-index exact UCE e2_accept full (ctx_slot, ctx_generation) owners by (edge, parent_tag) (BLOCKER-2)
-  uce_e2_owner_by_edge_tag: dict[tuple[int, int], tuple[int, int]] = {}
-  uce_pre_p, _uce_pre_comp = (
-    resolve_stream_path(probe_dir, "uce_issue.jsonl") if probe_dir.is_dir() else (None, None)
-  )
-  if uce_pre_p is not None:
-    for ln_u, raw_u in iter_jsonl_lines(uce_pre_p):
-      if ln_u == 1 or '"e2_accept"' not in raw_u:
-        continue
-      obj_u = json.loads(raw_u)
-      if obj_u.get("stage") != "e2_accept" or "edge" not in obj_u:
-        continue
-      ow_u = _resolve_owner_pair(_owner_pair_from_obj(obj_u.get("owner")), owners, owners_lo16)
-      if ow_u is not None and obj_u.get("parent_tag") is not None:
-        uce_e2_owner_by_edge_tag[(int(obj_u["edge"]), parse_hex_or_int(obj_u["parent_tag"], 0))] = ow_u
+  e2_events: list[dict[str, Any]] = uce_reconciled["e2_events"]
+  for e2_rec in e2_events:
+    op_idx_v = e2_rec.get("operation")
+    if isinstance(op_idx_v, int) and op_idx_v >= 0:
+      f_ow = e2_rec["owner"]
+      tag_v = int(e2_rec["tag"])
+      e2_tag_to_op[tag_v] = (f_ow, op_idx_v)
+      sl = slot_by_owner.get(f_ow, "A")
+      ch_hit = op_to_chain_by_slot.get(sl, {}).get(op_idx_v)
+      if ch_hit is not None:
+        e2_tag_to_chain[tag_v] = ch_hit
+  chain_end_events: list[dict[str, Any]] = []
+  end_retire_by_owner_chain: dict[tuple[tuple[int, int], int], dict[str, Any]] = {}
 
   if edges_p is not None:
     for ln, raw in iter_jsonl_lines(edges_p):
@@ -1064,47 +1165,6 @@ def extract_raw_capture_facts(
               g["phase_generation"] = pg
             g["grant_mask"] |= 1 << inst
       if inst == 0:
-        for fe in obj.get("frontend") or ():
-          st = fe.get("stage")
-          if st == "e2":
-            tag = int(fe["tag"])
-            f_ctx = int(fe["ctx_slot"])
-            f_ow = uce_e2_owner_by_edge_tag.get((e, tag))
-            if f_ow is None:
-              active_g = {
-                g["owner"] for g in grants if g["owner"][0] == f_ctx and g["t_open"] <= e <= g["t_rel"]
-              }
-              if len(active_g) == 1:
-                f_ow = next(iter(active_g))
-            if f_ow is None:
-              ctx_ows = [o for o in owners if o[0] == f_ctx]
-              if len(ctx_ows) == 1:
-                f_ow = ctx_ows[0]
-            if f_ow is None:
-              raise DerivedTraceError(
-                "FAIL",
-                f"edges.jsonl line {ln}: unresolved live owner generation for E2 tag 0x{tag:x} "
-                f"ctx {f_ctx} at edge {e}",
-              )
-            op_idx = int(fe.get("operation", -1))
-            e2_tag_to_op[tag] = (f_ow, op_idx)
-            sl = slot_by_owner.get(f_ow, "A")
-            ch_hit = op_to_chain_by_slot.get(sl, {}).get(op_idx)
-            if ch_hit is not None:
-              e2_tag_to_chain[tag] = ch_hit
-            e2_events.append(
-              {
-                "edge": e,
-                "ctx_slot": f_ctx,
-                "owner": f_ow,
-                "pc": int(fe.get("pc", 0)),
-                "tag": tag,
-                "operation": op_idx,
-                "instance_mask": int(fe.get("instance_mask", 0)),
-                "am_bank": int(fe.get("am_bank", 0)),
-                "raw_line": ln,
-              }
-            )
         ps_raw = obj.get("phase_signal")
         ps_list = [ps_raw] if isinstance(ps_raw, Mapping) else (ps_raw if isinstance(ps_raw, list) else ())
         for ps in ps_list:
@@ -1152,10 +1212,31 @@ def extract_raw_capture_facts(
           edges_d_info[(e, inst)].append(
             (int(dr["logical_chain"]), int(dr.get("am_bank", dr.get("bank", 0))), ln)
           )
-      for ch_st in obj.get("chains") or ():
-        if isinstance(ch_st, Mapping) and int(ch_st.get("end", 0)) == 1 and ow is not None:
-          lch = int(ch_st["logical_chain"])
-          end_retire_by_owner_chain.setdefault((ow, lch), (e, ln))
+      for ch_idx, ch_st in enumerate(obj.get("chains") or ()):
+        if isinstance(ch_st, Mapping) and _opt_exact_int(ch_st.get("end")) == 1 and ow is not None:
+          lch_raw = _opt_exact_int(ch_st.get("logical_chain"))
+          if lch_raw is None:
+            continue
+          pg_val = _opt_exact_int(pg)
+          op_seq_val = _opt_exact_int(ch_st.get("op_seq"))
+          full_ow = _full_owner_tuple(obj.get("owner"), resolved_pair=ow)
+          end_rec: dict[str, Any] = {
+            "edge": e,
+            "raw_line": ln,
+            "line_index": ch_idx,
+            "instance": inst,
+            "owner": f"ctx{ow[0]}_gen{ow[1]}",
+            "owner_pair": ow,
+            "full_owner": full_ow,
+            "phase_generation": pg_val,
+            "logical_chain": lch_raw,
+            "op_seq": op_seq_val,
+            "raw_file": edges_rel,
+            "raw_sha256": edges_sha,
+            "compressed": edges_comp,
+          }
+          chain_end_events.append(end_rec)
+          end_retire_by_owner_chain.setdefault((ow, lch_raw), end_rec)
 
   def _find_grant(edge: int, inst: int) -> dict[str, Any] | None:
     for g in grants:
@@ -1231,6 +1312,7 @@ def extract_raw_capture_facts(
       elif ag is not None and ag["owner"] == ow and ag["phase_generation"] > 0:
         pgen = int(ag["phase_generation"])
       scope_key = f"{profile.run_id}|tile=0|owner=ctx{ow[0]}_gen{ow[1]}|phase={pgen}|inst={inst}"
+      stall_full_ow = _full_owner_tuple(obj.get("owner"), resolved_pair=ow)
 
       if sdk == "preload_l_write":
         ch_raw = obj.get("chain")
@@ -1250,6 +1332,7 @@ def extract_raw_capture_facts(
             "block": bpos,
             "chain": ch,
             "owner": f"ctx{ow[0]}_gen{ow[1]}",
+            "full_owner": stall_full_ow,
             "phase_generation": pgen,
             "operand_group": int(obj["operand_group"]) if obj.get("operand_group") is not None else -1,
             "group_generation": str(obj.get("group_generation", "0x0")),
@@ -1296,6 +1379,7 @@ def extract_raw_capture_facts(
             "block": bpos,
             "chain": ch,
             "owner": f"ctx{ow[0]}_gen{ow[1]}",
+            "full_owner": stall_full_ow,
             "phase_generation": pgen,
             "am_bank": bank,
             "source_kind": sdk,
@@ -1335,6 +1419,7 @@ def extract_raw_capture_facts(
             "block": bpos,
             "chain": ch,
             "owner": f"ctx{ow[0]}_gen{ow[1]}",
+            "full_owner": stall_full_ow,
             "phase_generation": pgen,
             "am_bank": bank,
             "drain_words": 1,
@@ -1344,6 +1429,16 @@ def extract_raw_capture_facts(
             "compressed": stall_comp,
           }
         else:
+          if (
+            agg_d.get("full_owner") is not None
+            and stall_full_ow is not None
+            and agg_d["full_owner"] != stall_full_ow
+          ):
+            raise DerivedTraceError(
+              "FAIL",
+              f"conflicting CU.D full_owner at edge={e} inst={inst} block={bpos}: "
+              f"{agg_d['full_owner']} vs {stall_full_ow}",
+            )
           agg_d["drain_words"] += 1
           if len(agg_d["raw_lines"]) < 8:
             agg_d["raw_lines"].append(ln)
@@ -1439,22 +1534,50 @@ def extract_raw_capture_facts(
       if has_m1 and has_d0:
         md_only_by_inst[inst].add(e)
 
-  raw_lmd_stitched_only: list[dict[str, Any]] = []
+  # R29: Strictly separate adjacent gap==1 (t only LM / t+1 only MD) from non-adjacent gaps (>1).
+  # Never let a 367-cycle-apart real window substitute for an adjacent-cycle counterexample!
+  raw_lmd_adjacent_only: list[dict[str, Any]] = []
+  raw_lmd_nonadjacent_pairwise_only: list[dict[str, Any]] = []
   for inst in range(profile.instances):
     lm_s = sorted(lm_only_by_inst[inst])
     md_s = sorted(md_only_by_inst[inst])
     if not lm_s or not md_s:
       continue
-    best_pair: tuple[int, int, int] | None = None
+    md_set = set(md_s)
+    adj_hit: dict[str, Any] | None = None
     for e_lm in lm_s:
-      for e_md in md_s:
-        gap = abs(e_lm - e_md)
-        if best_pair is None or gap < best_pair[0]:
-          best_pair = (gap, e_lm, e_md)
-    if best_pair is not None:
-      raw_lmd_stitched_only.append(
-        {"instance": inst, "lm_edge": best_pair[1], "md_edge": best_pair[2], "edge_gap": best_pair[0]}
-      )
+      if (e_lm + 1) in md_set:
+        adj_hit = {
+          "instance": inst,
+          "lm_edge": e_lm,
+          "md_edge": e_lm + 1,
+          "edge_gap": 1,
+          "pattern": "t_only_LM_t_plus_1_only_MD",
+        }
+        break
+      if (e_lm - 1) in md_set:
+        adj_hit = {
+          "instance": inst,
+          "lm_edge": e_lm,
+          "md_edge": e_lm - 1,
+          "edge_gap": 1,
+          "pattern": "t_only_MD_t_plus_1_only_LM",
+        }
+        break
+    if adj_hit is not None:
+      raw_lmd_adjacent_only.append(adj_hit)
+    else:
+      best_pair: tuple[int, int, int] | None = None
+      for e_lm in lm_s:
+        for e_md in md_s:
+          gap = abs(e_lm - e_md)
+          if best_pair is None or gap < best_pair[0]:
+            best_pair = (gap, e_lm, e_md)
+      if best_pair is not None:
+        raw_lmd_nonadjacent_pairwise_only.append(
+          {"instance": inst, "lm_edge": best_pair[1], "md_edge": best_pair[2], "edge_gap": best_pair[0]}
+        )
+  raw_lmd_stitched_only = list(raw_lmd_adjacent_only)
   raw_lmd_wrong_inst: list[dict[str, Any]] = []
   for e in sorted(set(l_by_edge) & set(md_by_edge)):
     if not (l_by_edge[e] & md_by_edge[e]):
@@ -1503,6 +1626,7 @@ def extract_raw_capture_facts(
       if ek == "submit":
         tmap[(ow, txn)] = {
           "owner": ow,
+          "full_owner": _full_owner_tuple(obj.get("owner"), resolved_pair=ow),
           "txn_id": txn,
           "direction": direction,
           "submit": e,
@@ -1510,6 +1634,7 @@ def extract_raw_capture_facts(
           "local_close": None,
           "remote_ack": None,
           "remote_ack_line": None,
+          "remote_ack_full_owner": None,
           "wait_release": None,
           "wait_release_line": None,
           "frame_offset": parse_hex_or_int(obj.get("frame_offset"), 0),
@@ -1517,9 +1642,12 @@ def extract_raw_capture_facts(
         }
       elif ek == "local_close" and (ow, txn) in tmap:
         tmap[(ow, txn)]["local_close"] = e
-      elif ek == "remote_write_ack" and int(obj.get("remote_ack", 1)) == 1 and (ow, txn) in tmap:
+      elif (
+        ek == "remote_write_ack" and _parse_opt_hex_or_int(obj.get("remote_ack")) == 1 and (ow, txn) in tmap
+      ):
         tmap[(ow, txn)]["remote_ack"] = e
         tmap[(ow, txn)]["remote_ack_line"] = ln
+        tmap[(ow, txn)]["remote_ack_full_owner"] = _full_owner_tuple(obj.get("owner"), resolved_pair=ow)
       elif ek == "wait_release":
         # Match most recent outbound/inbound move for this owner lacking wait_release
         for mv in reversed(list(mfe_out_moves.values())):
@@ -1682,6 +1810,7 @@ def extract_raw_capture_facts(
     return None
 
   tk_to_owner: dict[tuple[int, int, int, int, int], tuple[int, int]] = {}
+  admitted_full_owners: dict[tuple[int, int, int, int, int, int, int, int], dict[str, Any]] = {}
   man_p = passive / "manifest.json"
   man_obj = json.loads(man_p.read_text(encoding="utf-8")) if man_p.is_file() else {}
   win_p_early = passive / "window.json"
@@ -1702,267 +1831,162 @@ def extract_raw_capture_facts(
         if prev_ow is not None and prev_ow != ow_adm:
           raise DerivedTraceError("FAIL", f"ambiguous TaskKey {tk_t} mapped to both {prev_ow} and {ow_adm}")
         tk_to_owner[tk_t] = ow_adm
+      f_ow = _full_owner_tuple(ow_raw_m)
+      if f_ow is not None:
+        fgen_val = _opt_exact_int(adm.get("frame_generation"))
+        prev_adm = admitted_full_owners.get(f_ow)
+        if prev_adm is not None and prev_adm["frame_generation"] != fgen_val:
+          raise DerivedTraceError(
+            "FAIL",
+            f"conflicting frame_generation for admitted owner {f_ow}: "
+            f"{prev_adm['frame_generation']} vs {fgen_val}",
+          )
+        admitted_full_owners[f_ow] = {
+          "owner_pair": (f_ow[1], f_ow[2]),
+          "owner": f"ctx{f_ow[1]}_gen{f_ow[2]}",
+          "frame_generation": fgen_val,
+        }
 
   boundary_events: list[dict[str, Any]] = []
   output_ready_by_owner: dict[tuple[int, int], int] = {}
-  task_lifecycle_by_owner: dict[tuple[int, int], dict[str, Any]] = {}
-  first_admit_edge: int | None = None
   bnd_p = passive / "boundary.json"
   bnd_rel, bnd_sha = _reg_file(bnd_p)
-  if bnd_p.is_file():
-    bnd = json.loads(bnd_p.read_text(encoding="utf-8"))
-    msgs = list(bnd.get("messages", ()))
-    # Pass 1: enrich tk_to_owner from TASK_COMMIT / TASK_COMMIT_FINAL with explicit ctx_slot/gen
-    for msg in msgs:
-      mtype = str(msg.get("type", ""))
-      fields = msg.get("fields") or {}
-      if not isinstance(fields, Mapping):
-        continue
-      if mtype in ("TASK_COMMIT", "TASK_COMMIT_FINAL") and "ctx_slot" in fields:
-        tk_t = _tk_tuple_from_mapping(fields)
-        ow_m = _resolve_owner_pair(
-          (parse_hex_or_int(fields["ctx_slot"], 0), parse_hex_or_int(fields.get("ctx_generation", 0), 0)),
-          owners,
-          owners_lo16,
-        )
-        if ow_m is None:
-          ow_m = (
-            parse_hex_or_int(fields["ctx_slot"], 0),
-            parse_hex_or_int(fields.get("ctx_generation", 0), 0),
-          )
-        if tk_t is not None:
-          prev_ow = tk_to_owner.get(tk_t)
-          if prev_ow is not None and prev_ow != ow_m:
-            raise DerivedTraceError(
-              "FAIL",
-              f"boundary {mtype} TaskKey {tk_t} owner {ow_m} conflicts with manifest owner {prev_ow}",
-            )
-          tk_to_owner[tk_t] = ow_m
-
-    # Pass 2: record boundary events with exact owner + enforce R19 output_ready attribution
-    for idx_m, msg in enumerate(msgs):
-      mtype = str(msg.get("type", ""))
-      e = int(msg.get("edge", 0))
-      if e < 1 or (profile.last_edge > 0 and e > profile.last_edge):
-        continue
-      fields = msg.get("fields") or {}
-      tk_t = _tk_tuple_from_mapping(fields) if isinstance(fields, Mapping) else None
-      msg_ow: tuple[int, int] | None = None
-      if tk_t is not None and tk_t in tk_to_owner:
-        msg_ow = tk_to_owner[tk_t]
-      elif isinstance(fields, Mapping) and "ctx_slot" in fields:
-        raw_ow = (
+  if not bnd_p.is_file():
+    raise DerivedTraceError("INCOMPLETE", f"missing required formal boundary.json in {passive}")
+  bnd = json.loads(bnd_p.read_text(encoding="utf-8"))
+  msgs = list(bnd.get("messages", ()))
+  # Pass 1: enrich tk_to_owner from TASK_COMMIT / TASK_COMMIT_FINAL with explicit ctx_slot/gen
+  for msg in msgs:
+    mtype = str(msg.get("type", ""))
+    fields = msg.get("fields") or {}
+    if not isinstance(fields, Mapping):
+      continue
+    if mtype in ("TASK_COMMIT", "TASK_COMMIT_FINAL") and "ctx_slot" in fields:
+      tk_t = _tk_tuple_from_mapping(fields)
+      ow_m = _resolve_owner_pair(
+        (parse_hex_or_int(fields["ctx_slot"], 0), parse_hex_or_int(fields.get("ctx_generation", 0), 0)),
+        owners,
+        owners_lo16,
+      )
+      if ow_m is None:
+        ow_m = (
           parse_hex_or_int(fields["ctx_slot"], 0),
           parse_hex_or_int(fields.get("ctx_generation", 0), 0),
         )
-        msg_ow = _resolve_owner_pair(raw_ow, owners, owners_lo16) or raw_ow
+      if tk_t is not None:
+        prev_ow = tk_to_owner.get(tk_t)
+        if prev_ow is not None and prev_ow != ow_m:
+          raise DerivedTraceError(
+            "FAIL", f"boundary {mtype} TaskKey {tk_t} owner {ow_m} conflicts with manifest owner {prev_ow}"
+          )
+        tk_to_owner[tk_t] = ow_m
 
-      if mtype in (
-        "TASK_PLAN",
-        "TASK_COMMIT",
-        "TASK_COMMIT_FINAL",
-        "PHASE_SIGNAL",
-        "RETIRE_READY",
-        "RETIRE",
-        "TASK_COMPLETION",
-      ):
-        b_ent: dict[str, Any] = {
-          "edge": e,
-          "type": mtype,
-          "fields": fields,
-          "msg_index": idx_m,
-          "owner": f"ctx{msg_ow[0]}_gen{msg_ow[1]}" if msg_ow is not None else "",
-          "dispatch_ordinal": tk_t[2]
-          if tk_t is not None
-          else (
-            parse_hex_or_int(fields.get("dispatch_ordinal"), -1) if isinstance(fields, Mapping) else -1
-          ),
-        }
-        boundary_events.append(b_ent)
+  # Pass 2: record boundary events with exact owner + enforce R19 output_ready attribution
+  for idx_m, msg in enumerate(msgs):
+    mtype = str(msg.get("type", ""))
+    e = int(msg.get("edge", 0))
+    if e < 1 or (profile.last_edge > 0 and e > profile.last_edge):
+      continue
+    fields = msg.get("fields") or {}
+    tk_t = _tk_tuple_from_mapping(fields) if isinstance(fields, Mapping) else None
+    msg_ow: tuple[int, int] | None = None
+    if tk_t is not None and tk_t in tk_to_owner:
+      msg_ow = tk_to_owner[tk_t]
+    elif isinstance(fields, Mapping) and "ctx_slot" in fields:
+      raw_ow = (
+        parse_hex_or_int(fields["ctx_slot"], 0),
+        parse_hex_or_int(fields.get("ctx_generation", 0), 0),
+      )
+      msg_ow = _resolve_owner_pair(raw_ow, owners, owners_lo16) or raw_ow
+
+    if mtype in (
+      "TASK_PLAN",
+      "TASK_COMMIT",
+      "TASK_COMMIT_FINAL",
+      "PHASE_SIGNAL",
+      "RETIRE_READY",
+      "RETIRE",
+      "TASK_COMPLETION",
+    ):
+      b_ent: dict[str, Any] = {
+        "edge": e,
+        "type": mtype,
+        "fields": fields,
+        "msg_index": idx_m,
+        "owner": f"ctx{msg_ow[0]}_gen{msg_ow[1]}" if msg_ow is not None else "",
+        "dispatch_ordinal": tk_t[2]
+        if tk_t is not None
+        else (parse_hex_or_int(fields.get("dispatch_ordinal"), -1) if isinstance(fields, Mapping) else -1),
+      }
+      boundary_events.append(b_ent)
+
+    if mtype == "PHASE_SIGNAL" and (
+      fields.get("direction") == "output_ready" or int(fields.get("phase", -1)) == 1
+    ):
+      if msg_ow is None:
+        if tk_to_owner or len(owners) > 1:
+          raise DerivedTraceError(
+            "FAIL",
+            f"R19: unmapped output_ready PHASE_SIGNAL at edge {e} (task_key={tk_t}, fields={fields})",
+          )
+        if len(owners) == 1:
+          msg_ow = next(iter(owners))
       if msg_ow is not None:
-        lc = task_lifecycle_by_owner.setdefault(
-          msg_ow,
-          {
-            "owner": f"ctx{msg_ow[0]}_gen{msg_ow[1]}",
-            "task_key": list(tk_t) if tk_t is not None else None,
-            "enqueue_edge": None,
-            "task_commit_edge": None,
-            "task_commit_final_edge": None,
-            "remote_ack_edge": None,
-            "output_ready_edge": None,
-            "retire_edge": None,
-          },
-        )
-        if mtype == "TASK_PLAN" and lc["enqueue_edge"] is None:
-          lc["enqueue_edge"] = e
-        elif mtype == "TASK_COMMIT":
-          lc["task_commit_edge"] = e
-        elif mtype == "TASK_COMMIT_FINAL":
-          lc["task_commit_final_edge"] = e
-        elif mtype == "RETIRE":
-          lc["retire_edge"] = e
+        if msg_ow in output_ready_by_owner:
+          raise DerivedTraceError(
+            "FAIL",
+            f"R19: duplicate output_ready publish for owner {msg_ow}: "
+            f"prior={output_ready_by_owner[msg_ow]}, duplicate={e}",
+          )
+        output_ready_by_owner[msg_ow] = e
 
-      if mtype == "TASK_COMMIT_FINAL" and first_admit_edge is None:
-        first_admit_edge = e
-      if mtype == "PHASE_SIGNAL" and (
-        fields.get("direction") == "output_ready" or int(fields.get("phase", -1)) == 1
-      ):
-        if msg_ow is None:
-          if tk_to_owner or len(owners) > 1:
-            raise DerivedTraceError(
-              "FAIL",
-              f"R19: unmapped output_ready PHASE_SIGNAL at edge {e} (task_key={tk_t}, fields={fields})",
-            )
-          if len(owners) == 1:
-            msg_ow = next(iter(owners))
-        if msg_ow is not None:
-          if msg_ow in output_ready_by_owner:
-            raise DerivedTraceError(
-              "FAIL",
-              f"R19: duplicate output_ready publish for owner {msg_ow}: "
-              f"prior={output_ready_by_owner[msg_ow]}, duplicate={e}",
-            )
-          output_ready_by_owner[msg_ow] = e
-          if msg_ow in task_lifecycle_by_owner:
-            task_lifecycle_by_owner[msg_ow]["output_ready_edge"] = e
-
-  # Enrich task_lifecycle with final outbound MFE remote_ack per owner
+  # Separate MFE-observed outbound remote_write_ack per owner (never conflated with boundary MEM_RSP ACK)
+  mfe_remote_ack_by_owner: dict[tuple[int, int], int] = {}
   for mv in mfe_out_moves.values():
     ow_m = mv["owner"]
     ra = mv.get("remote_ack")
     if isinstance(ra, int):
-      lc = task_lifecycle_by_owner.setdefault(
-        ow_m,
-        {
-          "owner": f"ctx{ow_m[0]}_gen{ow_m[1]}",
-          "task_key": None,
-          "enqueue_edge": None,
-          "task_commit_edge": None,
-          "task_commit_final_edge": None,
-          "remote_ack_edge": None,
-          "output_ready_edge": output_ready_by_owner.get(ow_m),
-          "retire_edge": None,
-        },
-      )
-      if lc["remote_ack_edge"] is None or ra > int(lc["remote_ack_edge"]):
-        lc["remote_ack_edge"] = ra
+      prev_ra = mfe_remote_ack_by_owner.get(ow_m)
+      if prev_ra is None or ra > prev_ra:
+        mfe_remote_ack_by_owner[ow_m] = ra
 
-  # UCE issue, return & coalesced lane==0 stall spans (R29) + Retirements
-  uce_issues_by_ctx: dict[int, list[dict[str, Any]]] = defaultdict(list)
-  uce_returns_by_ctx: dict[int, list[dict[str, Any]]] = defaultdict(list)
-  uce_stall_l0_raw: dict[int, list[tuple[int, int, str, int]]] = defaultdict(list)
-  uce_p, uce_comp = (
-    resolve_stream_path(probe_dir, "uce_issue.jsonl") if probe_dir.is_dir() else (None, None)
-  )
-  _reg_file(uce_p, uce_comp)
-  if uce_p is not None:
-    for ln, raw in iter_jsonl_lines(uce_p):
-      if ln == 1:
-        continue
-      obj = json.loads(raw)
-      if obj.get("event") == "end" or obj.get("trailer") is True or "edge" not in obj:
-        continue
-      st = str(obj.get("stage", ""))
-      if st not in ("issue", "return", "stall"):
-        continue
-      e = int(obj["edge"])
-      if e < 1 or (profile.last_edge > 0 and e > profile.last_edge):
-        continue
-      ow = _owner_pair_from_obj(obj.get("owner"))
-      if ow is None:
-        continue
-      if st == "issue":
-        uce_issues_by_ctx[ow[0]].append(
-          {
-            "edge": e,
-            "ctx": ow[0],
-            "gen": ow[1],
-            "op_seq": int(obj.get("op_seq", 0)),
-            "pc_hex": str(obj.get("pc", "0x0")),
-            "word_hex": str(obj.get("insn_word", "0x0")),
-            "raw_line": ln,
-          }
-        )
-      elif st == "return":
-        uce_returns_by_ctx[ow[0]].append(
-          {
-            "edge": e,
-            "ctx": ow[0],
-            "gen": ow[1],
-            "op_seq": int(obj.get("op_seq", 0)),
-            "parent_tag": str(obj.get("parent_tag") or ""),
-            "return_source": str(obj.get("return_source") or ""),
-            "raw_line": ln,
-          }
-        )
-      elif st == "stall" and int(obj.get("lane", -1)) == 0:
-        uce_stall_l0_raw[ow[0]].append((e, ow[1], str(obj.get("pc", "0x0")), int(obj.get("op_seq", 0))))
-
-  uce_stall_spans_by_ctx: dict[int, list[dict[str, Any]]] = defaultdict(list)
-  for ctx_i, srows in uce_stall_l0_raw.items():
-    srows.sort(key=lambda x: (x[0], x[1], x[3]))
-    # Deduplicate same-edge lane 0 stalls and coalesce contiguous edges with same (gen, pc)
-    dedup: list[tuple[int, int, str, int]] = []
-    for item in srows:
-      if not dedup or dedup[-1][0] != item[0]:
-        dedup.append(item)
-    cur_s0, cur_gen, cur_pc, cur_seq = dedup[0]
-    cur_s1 = cur_s0
-    for e_i, g_i, pc_i, seq_i in dedup[1:]:
-      if g_i == cur_gen and pc_i == cur_pc and e_i == cur_s1 + 1:
-        cur_s1 = e_i
-      else:
-        uce_stall_spans_by_ctx[ctx_i].append(
-          {
-            "start": cur_s0,
-            "end": cur_s1,
-            "ctx": ctx_i,
-            "gen": cur_gen,
-            "pc_hex": cur_pc,
-            "op_seq": cur_seq,
-          }
-        )
-        cur_s0, cur_s1, cur_gen, cur_pc, cur_seq = e_i, e_i, g_i, pc_i, seq_i
-    uce_stall_spans_by_ctx[ctx_i].append(
-      {"start": cur_s0, "end": cur_s1, "ctx": ctx_i, "gen": cur_gen, "pc_hex": cur_pc, "op_seq": cur_seq}
+  # R30/P1: Formal boundary-backed lifecycle & window replay (cu_v4_boundary_check + cu_perf_windows_v2)
+  try:
+    win_ev = extract_capture_window_evidence(capture_dir, mfe_remote_ack_by_owner=mfe_remote_ack_by_owner)
+  except CaptureError as exc:
+    raise DerivedTraceError(exc.verdict, str(exc)) from exc
+  except ObservationError as exc:
+    raise DerivedTraceError(exc.code, exc.detail) from exc
+  if win_ev["output_ready_by_owner"] != output_ready_by_owner:
+    raise DerivedTraceError(
+      "FAIL",
+      f"R19/R30 output_ready owner map diverged from formal boundary replay: "
+      f"events={output_ready_by_owner} vs boundary={win_ev['output_ready_by_owner']}",
     )
+  first_admit_edge: int | None = win_ev["first_admit_edge"]
+  first_session_commit_final_edge: int | None = win_ev["first_session_commit_final_edge"]
+  first_measured_commit_final_edge: int | None = win_ev["first_measured_commit_final_edge"]
+  task_lifecycle: list[dict[str, Any]] = win_ev["task_lifecycle"]
+  window_summary: dict[str, Any] = win_ev["window_summary"]
+  window_roster: dict[str, Any] = win_ev["roster"]
 
-  retires_by_ctx: dict[int, list[dict[str, Any]]] = defaultdict(list)
-  ret_p, ret_comp = resolve_stream_path(passive, "retirements.jsonl")
-  _reg_file(ret_p, ret_comp)
-  if ret_p is not None:
-    i_ctx = _RET_IDX["ctx_slot"]
-    i_gen = _RET_IDX["ctx_generation"]
-    i_seq = _RET_IDX["op_seq"]
-    i_pc = _RET_IDX["pc"]
-    i_ins = _RET_IDX["instruction"]
-    for ln, raw in iter_jsonl_lines(ret_p):
-      obj = json.loads(raw)
-      words = obj.get("words")
-      if not isinstance(words, list) or len(words) < 6:
-        continue
-      e = int(obj["edge_ordinal"])
-      if e < 1 or (profile.last_edge > 0 and e > profile.last_edge):
-        continue
-      ctx = int(words[i_ctx])
-      retires_by_ctx[ctx].append(
-        {
-          "edge": e,
-          "ctx": ctx,
-          "gen": int(words[i_gen]),
-          "op_seq": int(words[i_seq]),
-          "pc_hex": hex(int(words[i_pc])),
-          "word_hex": hex(int(words[i_ins])),
-          "raw_line": ln,
-        }
-      )
+  # R29: Use reconciled UCE issue/return/stall/E2/retire streams (N1 E2 + cancel pre-reset retires)
+  uce_issues_by_ctx: dict[int, list[dict[str, Any]]] = uce_reconciled["uce_issues_by_ctx"]
+  uce_returns_by_ctx: dict[int, list[dict[str, Any]]] = uce_reconciled["uce_returns_by_ctx"]
+  uce_stall_spans_by_ctx: dict[int, list[dict[str, Any]]] = uce_reconciled["uce_stall_spans_by_ctx"]
+  retires_by_ctx: dict[int, list[dict[str, Any]]] = uce_reconciled["retires_by_ctx"]
+  uce_stream_summary: dict[str, Any] = {
+    "has_uce_stream": uce_reconciled["has_uce_stream"],
+    "stream_class": uce_reconciled["stream_class"],
+    "is_cancel_run": uce_reconciled["is_cancel_run"],
+    "counts": uce_reconciled["counts"],
+  }
 
   # Services.json (cancel anchors) & window.json (dual-ledger VME/RVV flags per owner)
   svc_p = passive / "services.json"
   svc_rel, svc_sha = _reg_file(svc_p)
   svc_obj = json.loads(svc_p.read_text(encoding="utf-8")) if svc_p.is_file() else {}
-  win_p = passive / "window.json"
-  win_obj = json.loads(win_p.read_text(encoding="utf-8")) if win_p.is_file() else {}
+  win_obj = win_obj_early
   flags_val = (
     win_obj.get("flags") if isinstance(win_obj, Mapping) and "flags" in win_obj else svc_obj.get("flags")
   )
@@ -1985,103 +2009,13 @@ def extract_raw_capture_facts(
   rep_obj = json.loads(rep_p.read_text(encoding="utf-8")) if rep_p.is_file() else {}
   if not inputs_sha_map and isinstance(rep_obj.get("inputs_sha256"), Mapping):
     inputs_sha_map = dict(rep_obj["inputs_sha256"])
-  warm_excl = rep_obj.get("warm_prime_excluded_range") or svc_obj.get("warm_prime_excluded_range")
-  meas_win = rep_obj.get("measured_main_window") or svc_obj.get("measured_main_window")
-  steady_iv = rep_obj.get("steady_interval") or svc_obj.get("steady_interval")
-  if task_lifecycle_by_owner:
-    is_warm_prime = (passive / "prime_p0.bin").is_file()
-    if is_warm_prime and warm_excl is None:
-      lc_p = task_lifecycle_by_owner.get((0, 0))
-      if lc_p is not None:
-        p_lo = lc_p.get("task_commit_edge") or lc_p.get("enqueue_edge") or 1
-        p_hi = lc_p.get("retire_edge") or lc_p.get("output_ready_edge")
-        if isinstance(p_lo, int) and isinstance(p_hi, int):
-          warm_excl = [p_lo, p_hi]
-    meas_ows = [ow for ow in sorted(task_lifecycle_by_owner) if not (is_warm_prime and ow == (0, 0))]
-    if meas_ows:
-      starts = [
-        task_lifecycle_by_owner[ow].get("task_commit_edge")
-        or task_lifecycle_by_owner[ow].get("task_commit_final_edge")
-        or task_lifecycle_by_owner[ow].get("enqueue_edge")
-        for ow in meas_ows
-      ]
-      ends = [
-        task_lifecycle_by_owner[ow].get("retire_edge")
-        or task_lifecycle_by_owner[ow].get("output_ready_edge")
-        for ow in meas_ows
-      ]
-      s_vals = [x for x in starts if isinstance(x, int)]
-      e_vals = [x for x in ends if isinstance(x, int)]
-      if meas_win is None and s_vals and e_vals:
-        meas_win = [min(s_vals), max(e_vals)]
-      if steady_iv is None and s_vals and e_vals:
-        c0_ows = [ow for ow in meas_ows if ow[0] == 0]
-        c1_ows = [ow for ow in meas_ows if ow[0] == 1]
-        if c0_ows and c1_ows:
-          c0_s = [
-            x
-            for ow in c0_ows
-            if isinstance(
-              x := (
-                task_lifecycle_by_owner[ow].get("task_commit_edge")
-                or task_lifecycle_by_owner[ow].get("task_commit_final_edge")
-                or task_lifecycle_by_owner[ow].get("enqueue_edge")
-              ),
-              int,
-            )
-          ]
-          c1_s = [
-            x
-            for ow in c1_ows
-            if isinstance(
-              x := (
-                task_lifecycle_by_owner[ow].get("task_commit_edge")
-                or task_lifecycle_by_owner[ow].get("task_commit_final_edge")
-                or task_lifecycle_by_owner[ow].get("enqueue_edge")
-              ),
-              int,
-            )
-          ]
-          c0_e = [
-            x
-            for ow in c0_ows
-            if isinstance(
-              x := (
-                task_lifecycle_by_owner[ow].get("retire_edge")
-                or task_lifecycle_by_owner[ow].get("output_ready_edge")
-              ),
-              int,
-            )
-          ]
-          c1_e = [
-            x
-            for ow in c1_ows
-            if isinstance(
-              x := (
-                task_lifecycle_by_owner[ow].get("retire_edge")
-                or task_lifecycle_by_owner[ow].get("output_ready_edge")
-              ),
-              int,
-            )
-          ]
-          if c0_s and c1_s and c0_e and c1_e:
-            lo_st = max(min(c0_s), min(c1_s))
-            hi_st = min(max(c0_e), max(c1_e))
-            if lo_st <= hi_st:
-              steady_iv = [lo_st, hi_st]
-        if steady_iv is None and meas_win is not None:
-          steady_iv = list(meas_win)
-  window_summary: dict[str, Any] = {
-    "warm_prime_excluded_range": warm_excl,
-    "measured_main_window": meas_win,
-    "steady_interval": steady_iv,
-  }
 
   return {
     "run_id": profile.run_id,
     "instances": profile.instances,
     "last_edge": profile.last_edge,
     "owners": sorted(owners),
+    "admitted_full_owners": admitted_full_owners,
     "slot_by_owner": {f"ctx{c}_gen{g}": s for (c, g), s in sorted(slot_by_owner.items())},
     "grants": grants,
     "w1_dut_events": w1_dut_events,
@@ -2104,13 +2038,16 @@ def extract_raw_capture_facts(
       for i in sorted(set(stall_hist_by_inst) | set(stall_distinct_edges_by_inst))
     },
     "concurrent_active_vme_dist": concurrent_active_vme_dist,
-    "task_lifecycle": [v for _k, v in sorted(task_lifecycle_by_owner.items())],
+    "task_lifecycle": task_lifecycle,
     "window_summary": window_summary,
+    "window_roster": window_roster,
     "inputs_sha256": inputs_sha_map,
     "raw_lmd_multiset": raw_lmd_multiset,
     "raw_four_mac_edges": raw_four_mac_edges,
     "raw_partial_grant_samples": raw_partial_grant_samples,
     "raw_triple_lmd": raw_triple_lmd,
+    "raw_lmd_adjacent_only": raw_lmd_adjacent_only,
+    "raw_lmd_nonadjacent_pairwise_only": raw_lmd_nonadjacent_pairwise_only,
     "raw_lmd_stitched_only": raw_lmd_stitched_only,
     "raw_lmd_wrong_inst": raw_lmd_wrong_inst,
     "mfe_events": mfe_events,
@@ -2128,20 +2065,17 @@ def extract_raw_capture_facts(
       }
       for (c, g), v in sorted(last_visible_store_by_owner.items())
     },
+    "chain_end_events": chain_end_events,
     "end_retire_by_owner_chain": {
-      f"ctx{ow[0]}_gen{ow[1]}_ch{ch}": {
-        "edge": v[0],
-        "raw_line": v[1],
-        "raw_file": edges_rel,
-        "raw_sha256": edges_sha,
-        "compressed": edges_comp,
-      }
-      for (ow, ch), v in sorted(end_retire_by_owner_chain.items())
+      f"ctx{ow[0]}_gen{ow[1]}_ch{ch}": v for (ow, ch), v in sorted(end_retire_by_owner_chain.items())
     },
     "boundary_events": boundary_events,
     "output_ready_by_owner": {f"ctx{c}_gen{g}": e for (c, g), e in sorted(output_ready_by_owner.items())},
     "first_admit_edge": first_admit_edge,
+    "first_session_commit_final_edge": first_session_commit_final_edge,
+    "first_measured_commit_final_edge": first_measured_commit_final_edge,
     "e2_events": e2_events,
+    "uce_stream_summary": uce_stream_summary,
     "uce_issues_by_ctx": dict(uce_issues_by_ctx),
     "uce_returns_by_ctx": dict(uce_returns_by_ctx),
     "uce_stall_spans_by_ctx": dict(uce_stall_spans_by_ctx),
@@ -2157,6 +2091,7 @@ def extract_raw_capture_facts(
       "faults": svc_obj.get("faults"),
     },
     "boundary_meta": {"relpath": bnd_rel, "sha256": bnd_sha},
+    "w1_meta": {"relpath": w1_rel, "sha256": w1_sha, "compressed": w1_comp},
     "mfe_meta": {"relpath": mfe_rel, "sha256": mfe_sha, "compressed": mfe_comp},
     "stall_meta": {"relpath": stall_rel, "sha256": stall_sha, "compressed": stall_comp},
     "edges_meta": {"relpath": edges_rel, "sha256": edges_sha, "compressed": edges_comp},
@@ -2305,7 +2240,7 @@ def emit_perfetto_traces(
   # 1. Bookmarks (pid=10, tid=0, global instant markers searchable by exact name)
   for bm in bookmarks_for_run:
     be = bm.get("edge")
-    if isinstance(be, int) and 1 <= be <= last_edge:
+    if type(be) is int and 1 <= be <= last_edge:
       _add(
         be,
         {
@@ -2398,7 +2333,7 @@ def emit_perfetto_traces(
   ca = facts.get("cancel_anchors")
   if isinstance(ca, Mapping):
     for ak, av in ca.items():
-      if isinstance(av, int) and 1 <= av <= last_edge:
+      if type(av) is int and 1 <= av <= last_edge:
         _add(
           av,
           {
@@ -2413,7 +2348,7 @@ def emit_perfetto_traces(
         )
       elif ak == "reset_phases" and isinstance(av, Mapping):
         for pk, pv in av.items():
-          if isinstance(pv, int) and 1 <= pv <= last_edge:
+          if type(pv) is int and 1 <= pv <= last_edge:
             _add(
               pv,
               {
@@ -2490,27 +2425,47 @@ def emit_perfetto_traces(
     rets = facts["retires_by_ctx"].get(ctx, ())
     for r in rets:
       r_e = int(r["edge"])
+      r_args: dict[str, Any] = {
+        "owner": f"ctx{ctx}_gen{int(r['gen'])}",
+        "op_seq": int(r["op_seq"]),
+        "pc": str(r["pc_hex"]),
+        "word": str(r["word_hex"]),
+        "source": str(r.get("source", "retirements.jsonl")),
+      }
+      if r.get("generation_phase"):
+        r_args["generation_phase"] = str(r["generation_phase"])
+      if r.get("raw_line") is not None:
+        r_args["raw_line"] = int(r["raw_line"])
+      if r.get("uce_raw_line") is not None:
+        r_args["uce_raw_line"] = int(r["uce_raw_line"])
       # Adjacent retirement segment rule: point on exact retirement edge (never substitute retire for issue)
       _add(
         r_e,
-        {
-          "ph": "i",
-          "s": "t",
-          "pid": 30,
-          "tid": ret_tid,
-          "ts": r_e,
-          "name": "UCE.retire",
-          "args": {
-            "owner": f"ctx{ctx}_gen{int(r['gen'])}",
-            "op_seq": int(r["op_seq"]),
-            "pc": str(r["pc_hex"]),
-            "word": str(r["word_hex"]),
-          },
-        },
+        {"ph": "i", "s": "t", "pid": 30, "tid": ret_tid, "ts": r_e, "name": "UCE.retire", "args": r_args},
       )
   for e2 in facts["e2_events"]:
     iss_tid = 0 if int(e2["ctx_slot"]) == 0 else 2
     e2_ow = e2.get("owner")
+    e2_args: dict[str, Any] = {
+      "owner": f"ctx{e2_ow[0]}_gen{e2_ow[1]}" if e2_ow else f"ctx{int(e2['ctx_slot'])}_gen0",
+      "tag": str(e2["tag"]),
+      "pc": hex(int(e2["pc"])),
+      "source": str(e2.get("source", "edges.frontend.e2")),
+    }
+    if e2.get("op_seq") is not None:
+      e2_args["op_seq"] = int(e2["op_seq"])
+    if e2.get("word_hex"):
+      e2_args["word"] = str(e2["word_hex"])
+    if e2.get("operation") is not None:
+      e2_args["operation"] = int(e2["operation"])
+    if e2.get("instance_mask") is not None:
+      e2_args["instance_mask"] = hex(int(e2["instance_mask"]))
+    if e2.get("am_bank") is not None:
+      e2_args["am_bank"] = int(e2["am_bank"])
+    if e2.get("uce_raw_line") is not None:
+      e2_args["uce_raw_line"] = int(e2["uce_raw_line"])
+    if e2.get("edges_raw_line") is not None:
+      e2_args["edges_raw_line"] = int(e2["edges_raw_line"])
     _add(
       int(e2["edge"]),
       {
@@ -2520,13 +2475,7 @@ def emit_perfetto_traces(
         "tid": iss_tid,
         "ts": int(e2["edge"]),
         "name": "UCE.E2",
-        "args": {
-          "owner": f"ctx{e2_ow[0]}_gen{e2_ow[1]}" if e2_ow else f"ctx{int(e2['ctx_slot'])}_gen0",
-          "tag": str(e2["tag"]),
-          "pc": hex(int(e2["pc"])),
-          "operation": int(e2["operation"]),
-          "instance_mask": hex(int(e2["instance_mask"])),
-        },
+        "args": e2_args,
       },
     )
 
@@ -2794,14 +2743,27 @@ def emit_perfetto_traces(
     (edge_list[0] if edge_list else 1, edge_list[-1] if edge_list else last_edge)
     for edge_list in volumes_edges
   ]
-  # Cross-volume ph="X" clipping & continuation spans (R29): never let a span bleed past vol_last!
+  # Contiguous per-volume clipping bounds so cross-volume spans have zero gaps and zero overlaps.
+  clip_ranges: list[tuple[int, int]] = [
+    (
+      vol_ranges[i][0],
+      (vol_ranges[i + 1][0] - 1) if i + 1 < len(vol_ranges) else last_edge,
+    )
+    for i in range(len(vol_ranges))
+  ]
+  # Cross-volume ph="X" clipping & continuation spans (R29): never let a span bleed past clip_last!
   cont_by_vol: dict[int, list[dict[str, Any]]] = defaultdict(list)
   for idx_v, edge_list in enumerate(volumes_edges):
     fname = f"{stem}.perfetto.json" if single else f"{stem}.part{idx_v:03d}.perfetto.json"
     fpath = out_dir / fname
     vol_first, vol_last = vol_ranges[idx_v]
+    clip_last = clip_ranges[idx_v][1]
+    max_span_end = vol_last
     evs: list[dict[str, Any]] = list(meta_events)
     if cont_by_vol.get(idx_v):
+      for cev in cont_by_vol[idx_v]:
+        if cev.get("ph") == "X":
+          max_span_end = max(max_span_end, int(cev["ts"]) + int(cev["dur"]) - 1)
       evs.extend(cont_by_vol[idx_v])
     for e in edge_list:
       for raw_ev in by_edge[e]:
@@ -2809,8 +2771,8 @@ def emit_perfetto_traces(
           orig_ts = int(raw_ev["ts"])
           orig_dur = int(raw_ev["dur"])
           orig_end = orig_ts + orig_dur - 1
-          if orig_end > vol_last:
-            clipped_dur = max(1, vol_last - orig_ts + 1)
+          if idx_v + 1 < len(clip_ranges) and orig_end > clip_last:
+            clipped_dur = max(1, clip_last - orig_ts + 1)
             ev_copy = dict(raw_ev)
             ev_args = dict(raw_ev.get("args") or {})
             ev_args["clipped_end"] = 1
@@ -2818,9 +2780,10 @@ def emit_perfetto_traces(
             ev_args["full_dur"] = orig_dur
             ev_copy["dur"] = clipped_dur
             ev_copy["args"] = ev_args
+            max_span_end = max(max_span_end, orig_ts + clipped_dur - 1)
             evs.append(ev_copy)
-            for nxt_v in range(idx_v + 1, len(vol_ranges)):
-              nf, nl = vol_ranges[nxt_v]
+            for nxt_v in range(idx_v + 1, len(clip_ranges)):
+              nf, nl = clip_ranges[nxt_v]
               if nf > orig_end:
                 break
               c_ts = max(orig_ts, nf)
@@ -2838,7 +2801,9 @@ def emit_perfetto_traces(
                 c_ev["args"] = c_args
                 cont_by_vol[nxt_v].append(c_ev)
             continue
+          max_span_end = max(max_span_end, orig_end)
         evs.append(raw_ev)
+    vol_last_out = max_span_end if not single else vol_last
     payload = {
       "displayTimeUnit": "ns",
       "otherData": {
@@ -2848,9 +2813,9 @@ def emit_perfetto_traces(
         "volume_index": idx_v,
         "volume_count": len(volumes_edges),
         "first_edge": vol_first,
-        "last_edge": vol_last,
+        "last_edge": vol_last_out,
         "full_dut_window": [1, last_edge],
-        "volume_edge_range": [vol_first, vol_last],
+        "volume_edge_range": [vol_first, vol_last_out],
       },
       "traceEvents": evs,
     }
@@ -2861,7 +2826,7 @@ def emit_perfetto_traces(
         "path": fpath,
         "volume_index": idx_v,
         "first_edge": vol_first,
-        "last_edge": vol_last,
+        "last_edge": vol_last_out,
         "event_count": len(evs) - len(meta_events),
         "bytes": fpath.stat().st_size,
         "sha256": sha256_file(fpath),
@@ -2873,56 +2838,6 @@ def emit_perfetto_traces(
 # ---------------------------------------------------------------------------
 # 5. Independent Perfetto SQL Cross-Checker via trace_processor_shell (Plan §6.3)
 # ---------------------------------------------------------------------------
-def _run_tp_sql_sections(
-  tp_bin: Path, trace_path: Path, queries: Sequence[tuple[str, str]]
-) -> dict[str, list[dict[str, str]]]:
-  """Execute multiple SQL queries in ONE `trace_processor_shell` load (8x speedup)."""
-  script_parts: list[str] = []
-  for tag, q in queries:
-    script_parts.append(f"SELECT '__SEC_{tag}__' AS _sec_marker;\n")
-    script_parts.append(q.rstrip().rstrip(";") + ";\n")
-  proc = subprocess.run(
-    [str(tp_bin), "-q", "/dev/stdin", str(trace_path)],
-    input="".join(script_parts),
-    text=True,
-    capture_output=True,
-    check=False,
-  )
-  if proc.returncode != 0:
-    raise DerivedTraceError(
-      "FAIL", f"trace_processor_shell failed (rc={proc.returncode}) on {trace_path}: {proc.stderr.strip()}"
-    )
-  # Split stdout into section blocks separated by the `_sec_marker` header/value pair.
-  out: dict[str, list[dict[str, str]]] = {tag: [] for tag, _ in queries}
-  cur_tag: str | None = None
-  buf: list[str] = []
-
-  def _flush() -> None:
-    if cur_tag is None:
-      return
-    text = "\n".join(ln for ln in buf if ln.strip())
-    if text:
-      out[cur_tag] = list(csv.DictReader(io.StringIO(text)))
-
-  lines = proc.stdout.splitlines()
-  i = 0
-  while i < len(lines):
-    ln = lines[i].strip()
-    if ln == '"_sec_marker"' and i + 1 < len(lines):
-      nxt = lines[i + 1].strip().strip('"')
-      if nxt.startswith("__SEC_") and nxt.endswith("__"):
-        _flush()
-        cur_tag = nxt[len("__SEC_") : -2]
-        buf = []
-        i += 2
-        continue
-    if cur_tag is not None:
-      buf.append(lines[i])
-    i += 1
-  _flush()
-  return out
-
-
 def run_perfetto_sql_audit(
   trace_paths: Sequence[Path],
   facts: Mapping[str, Any],
@@ -2934,568 +2849,21 @@ def run_perfetto_sql_audit(
   require_empty_triple: bool = False,
   include_vme: bool = True,
 ) -> dict[str, Any]:
-  """Run verbatim Plan §6.3 SQL Q1/Q2/Q3 + multiset/track/counter/bounds/bookmark cross-checks."""
+  """Run verbatim Plan §6.3 SQL Q1/Q2/Q3 + independent per-event semantic multiset audit."""
   tp_bin = DEFAULT_TRACE_PROCESSOR_BIN if trace_processor_bin is None else trace_processor_bin
-  if not tp_bin.is_file():
-    raise DerivedTraceError("INCOMPLETE", f"pinned trace_processor_shell not found: {tp_bin}")
-  if not trace_paths:
-    raise DerivedTraceError("INCOMPLETE", "no Perfetto trace volume paths provided for SQL audit")
-
-  q1_sql = "SELECT name, value FROM stats WHERE value != 0 AND severity IN ('error', 'data_loss');\n"
-  q2_sql = (
-    "SELECT ts / 1000 AS edge FROM slice WHERE name = 'CU.M' "
-    "GROUP BY ts HAVING COUNT(DISTINCT extract_arg(arg_set_id, 'args.instance')) = 4;\n"
-  )
-  q3_sql = (
-    "WITH e AS (\n"
-    "  SELECT ts, name, extract_arg(arg_set_id, 'args.scope_key') AS scope,\n"
-    "         extract_arg(arg_set_id, 'args.block') AS block_id\n"
-    "  FROM slice WHERE name IN ('CU.L', 'CU.M', 'CU.D')\n"
-    ")\n"
-    "SELECT scope, ts / 1000 AS edge FROM e\n"
-    "WHERE (name = 'CU.L' AND block_id = 2) OR (name = 'CU.M' AND block_id = 1)\n"
-    "   OR (name = 'CU.D' AND block_id = 0)\n"
-    "GROUP BY scope, ts HAVING COUNT(DISTINCT name) = 3;\n"
-  )
-  lmd_sql = (
-    "SELECT s.name AS name, s.ts / 1000 AS edge, t.name AS thread_name,\n"
-    "       extract_arg(s.arg_set_id, 'args.instance') AS inst,\n"
-    "       extract_arg(s.arg_set_id, 'args.scope_key') AS scope,\n"
-    "       extract_arg(s.arg_set_id, 'args.block') AS blk,\n"
-    "       extract_arg(s.arg_set_id, 'args.chain') AS ch,\n"
-    "       extract_arg(s.arg_set_id, 'args.am_bank') AS bank,\n"
-    "       extract_arg(s.arg_set_id, 'args.owner') AS owner,\n"
-    "       extract_arg(s.arg_set_id, 'args.effective_work') AS eff\n"
-    "FROM slice s\n"
-    "LEFT JOIN thread_track tt ON s.track_id = tt.id\n"
-    "LEFT JOIN thread t ON tt.utid = t.utid\n"
-    "WHERE s.name IN ('CU.L', 'CU.M', 'CU.D');\n"
-  )
-  all_slices_sql = (
-    "SELECT COALESCE(p.name, '') AS proc_name,\n"
-    "       COALESCE(t.name, '') AS thread_name,\n"
-    "       s.name AS name,\n"
-    "       s.ts / 1000 AS edge,\n"
-    "       s.dur / 1000 AS dur,\n"
-    "       extract_arg(s.arg_set_id, 'args.owner') AS owner,\n"
-    "       extract_arg(s.arg_set_id, 'args.op_seq') AS op_seq,\n"
-    "       extract_arg(s.arg_set_id, 'args.tag') AS tag,\n"
-    "       extract_arg(s.arg_set_id, 'args.direction') AS direction,\n"
-    "       extract_arg(s.arg_set_id, 'args.continuation') AS continuation,\n"
-    "       extract_arg(s.arg_set_id, 'args.clipped_end') AS clipped_end,\n"
-    "       extract_arg(s.arg_set_id, 'args.full_ts') AS full_ts,\n"
-    "       extract_arg(s.arg_set_id, 'args.full_dur') AS full_dur\n"
-    "FROM slice s\n"
-    "LEFT JOIN thread_track tt ON s.track_id = tt.id\n"
-    "LEFT JOIN thread t ON tt.utid = t.utid\n"
-    "LEFT JOIN process p ON t.upid = p.upid;\n"
-  )
-  bounds_sql = (
-    "SELECT MIN(ts / 1000) AS min_edge, MAX(ts / 1000) AS max_edge, COUNT(*) AS slice_count FROM slice;\n"
-  )
-  counters_sql = (
-    "SELECT ct.name AS cname, c.ts / 1000 AS edge, CAST(c.value AS INTEGER) AS val\n"
-    "FROM counter c JOIN counter_track ct ON c.track_id = ct.id;\n"
-  )
-  lease_sql = (
-    "SELECT t.name AS thread_name, s.ts / 1000 AS s_edge, (s.ts + s.dur) / 1000 AS e_edge\n"
-    "FROM slice s JOIN thread_track tt ON s.track_id = tt.id JOIN thread t ON tt.utid = t.utid\n"
-    "WHERE t.name LIKE 'VME % / lease' ORDER BY t.name, s.ts;\n"
-  )
-  aux_tracks_sql = (
-    "SELECT p.name AS proc_name, t.name AS thread_name, s.name AS slice_name,\n"
-    "       extract_arg(s.arg_set_id, 'args.owner') AS owner,\n"
-    "       extract_arg(s.arg_set_id, 'args.direction') AS direction,\n"
-    "       COUNT(*) AS cnt\n"
-    "FROM slice s\n"
-    "JOIN thread_track tt ON s.track_id = tt.id\n"
-    "JOIN thread t ON tt.utid = t.utid\n"
-    "JOIN process p ON t.upid = p.upid\n"
-    "WHERE p.name IN ('Frame / W4', 'RVV / ctx0,ctx1', 'MFE / W6')\n"
-    "GROUP BY p.name, t.name, s.name, owner, direction;\n"
-  )
-
-  def _norm_sql_str(v: Any) -> str:
-    if v is None:
-      return ""
-    s = str(v)
-    return "" if s == "[NULL]" else s
-
-  def _norm_sql_int(v: Any, default: int = 0) -> int:
-    s = _norm_sql_str(v)
-    if not s:
-      return default
-    try:
-      return int(float(s))
-    except ValueError:
-      return default
-
-  q1_errors: list[dict[str, Any]] = []
-  q2_edges: set[int] = set()
-  q3_pairs: set[tuple[str, int]] = set()
-  sql_lmd_multiset: list[tuple[str, int, int, str, int]] = []
-  sql_lmd_rich: Counter[tuple[Any, ...]] = Counter()
-  wrong_tracks: list[dict[str, Any]] = []
-  wrong_aux_tracks: list[dict[str, Any]] = []
-  sql_counters: Counter[tuple[str, int, int]] = Counter()
-  sql_bm_seen: set[tuple[str, int]] = set()
-  lease_overlaps: list[dict[str, Any]] = []
-  sql_uce_multiset: Counter[tuple[str, str, int, int, str, str]] = Counter()
-  sql_w4_multiset: Counter[tuple[str, int, int, str]] = Counter()
-  sql_rvv_multiset: Counter[tuple[str, int, int, str, int]] = Counter()
-  sql_mfe_multiset: Counter[tuple[str, int, str, str]] = Counter()
-  sql_bnd_multiset: Counter[tuple[str, int, str]] = Counter()
-  sql_w1_multiset: Counter[tuple[str, int, str]] = Counter()
-  sql_category_counts: Counter[str] = Counter()
-  clipped_origins: set[tuple[str, int, int]] = set()
-  continuations: list[tuple[str, int, int, int, int]] = []
-  min_edge_all: int | None = None
-  max_edge_all: int | None = None
-  total_slices = 0
-
-  batch_queries = (
-    ("Q1", q1_sql),
-    ("Q2", q2_sql),
-    ("Q3", q3_sql),
-    ("LMD", lmd_sql),
-    ("ALL", all_slices_sql),
-    ("BOUNDS", bounds_sql),
-    ("COUNTERS", counters_sql),
-    ("LEASE", lease_sql),
-    ("AUX", aux_tracks_sql),
-  )
-  for tp in trace_paths:
-    if not tp.is_file():
-      raise DerivedTraceError("INCOMPLETE", f"missing Perfetto trace volume: {tp.name}")
-    sec = _run_tp_sql_sections(tp_bin, tp, batch_queries)
-    for row in sec["Q1"]:
-      q1_errors.append({"volume": tp.name, "name": row.get("name"), "value": row.get("value")})
-    for row in sec["Q2"]:
-      if row.get("edge"):
-        q2_edges.add(int(row["edge"]))
-    for row in sec["Q3"]:
-      if row.get("scope") and row.get("edge"):
-        q3_pairs.add((str(row["scope"]), int(row["edge"])))
-    for row in sec["LMD"]:
-      name = str(row["name"])
-      edge = int(row["edge"])
-      inst = int(row["inst"])
-      scope = str(row["scope"])
-      blk = int(row["blk"])
-      ch = _norm_sql_int(row.get("ch"), -1)
-      bank = _norm_sql_int(row.get("bank"), -1)
-      owner = _norm_sql_str(row.get("owner"))
-      eff = _norm_sql_int(row.get("eff"), -1)
-      tname = _norm_sql_str(row.get("thread_name"))
-      want_track = f"VME {inst} / {name.split('.')[1]}"
-      if tname != want_track:
-        if len(wrong_tracks) < 8:
-          wrong_tracks.append({"name": name, "edge": edge, "inst": inst, "got": tname, "want": want_track})
-      sql_lmd_multiset.append((name, edge, inst, scope, blk))
-      if name == "CU.M":
-        sql_lmd_rich[(name, edge, inst, scope, blk, ch, bank, owner, eff)] += 1
-      elif name == "CU.D":
-        sql_lmd_rich[(name, edge, inst, scope, blk, ch, bank, owner, -1)] += 1
-      else:
-        sql_lmd_rich[(name, edge, inst, scope, blk, ch, -1, owner, -1)] += 1
-    for row in sec["ALL"]:
-      pname = _norm_sql_str(row.get("proc_name"))
-      tname = _norm_sql_str(row.get("thread_name"))
-      sname = _norm_sql_str(row.get("name"))
-      edge = _norm_sql_int(row.get("edge"), 0)
-      dur = _norm_sql_int(row.get("dur"), 0)
-      owner = _norm_sql_str(row.get("owner"))
-      op_seq_s = _norm_sql_str(row.get("op_seq"))
-      tag_s = _norm_sql_str(row.get("tag"))
-      direction = _norm_sql_str(row.get("direction"))
-      is_cont = _norm_sql_int(row.get("continuation"), 0) == 1
-      is_clip = _norm_sql_int(row.get("clipped_end"), 0) == 1
-      f_ts = _norm_sql_int(row.get("full_ts"), edge)
-      f_dur = _norm_sql_int(row.get("full_dur"), dur)
-      if sname and edge:
-        sql_bm_seen.add((sname, edge))
-      if is_clip:
-        clipped_origins.add((sname, f_ts, f_dur))
-      if is_cont:
-        continuations.append((sname, edge, dur, f_ts, f_dur))
-        sql_category_counts["continuations"] += 1
-        continue
-      if sname in ("CU.L", "CU.M", "CU.D"):
-        sql_category_counts["VME_LMD"] += 1
-      elif sname.startswith("UCE."):
-        sql_category_counts["UCE"] += 1
-        id_tok = tag_s if sname == "UCE.E2" else op_seq_s
-        sql_uce_multiset[(tname, sname, f_ts, f_dur, owner, id_tok)] += 1
-      elif sname.startswith("W4."):
-        sql_category_counts["W4"] += 1
-        sql_w4_multiset[(sname, f_ts, f_dur, owner)] += 1
-      elif sname.startswith("RVV."):
-        sql_category_counts["RVV"] += 1
-        sql_rvv_multiset[(sname, f_ts, f_dur, owner, _norm_sql_int(op_seq_s, 0))] += 1
-      elif sname.startswith("MFE."):
-        sql_category_counts["MFE"] += 1
-        sql_mfe_multiset[(sname, edge, owner, direction)] += 1
-      elif sname.startswith("BND."):
-        sql_category_counts["BND"] += 1
-        sql_bnd_multiset[(sname, edge, owner)] += 1
-      elif sname.startswith("W1."):
-        sql_category_counts["W1"] += 1
-        sql_w1_multiset[(sname, edge, owner)] += 1
-      elif sname.startswith(("CANCEL.", "RESET.")):
-        sql_category_counts["CANCEL_RESET"] += 1
-      elif sname.startswith(("lease ", "wait:", "CU.diag_")):
-        sql_category_counts["VME_lease_wait"] += 1
-      elif pname == "" and tname == "":
-        sql_category_counts["Bookmarks"] += 1
-      else:
-        sql_category_counts["other"] += 1
-    for row in sec["BOUNDS"]:
-      cnt = int(row["slice_count"]) if row.get("slice_count") else 0
-      total_slices += cnt
-      if cnt > 0 and row.get("min_edge") not in (None, "", "[NULL]"):
-        mn = int(row["min_edge"])
-        mx = int(row["max_edge"])
-        min_edge_all = mn if min_edge_all is None else min(min_edge_all, mn)
-        max_edge_all = mx if max_edge_all is None else max(max_edge_all, mx)
-    for row in sec["COUNTERS"]:
-      if row.get("cname") and row.get("edge"):
-        sql_counters[(str(row["cname"]), int(row["edge"]), int(row["val"]))] += 1
-    prev_lease: dict[str, int] = {}
-    for row in sec["LEASE"]:
-      tn = str(row["thread_name"])
-      se = int(row["s_edge"])
-      ee = int(row["e_edge"])
-      if tn in prev_lease and se < prev_lease[tn]:
-        lease_overlaps.append({"track": tn, "prev_end": prev_lease[tn], "cur_start": se})
-      prev_lease[tn] = max(prev_lease.get(tn, 0), ee)
-    for row in sec["AUX"]:
-      pname = _norm_sql_str(row.get("proc_name"))
-      tname = _norm_sql_str(row.get("thread_name"))
-      sname = _norm_sql_str(row.get("slice_name"))
-      owner = _norm_sql_str(row.get("owner"))
-      direction = _norm_sql_str(row.get("direction"))
-      bad = False
-      if not tname:
-        bad = True
-      elif pname == "Frame / W4":
-        if sname.startswith("W4.vec.") and not tname.startswith("W4 vec lane "):
-          bad = True
-        elif sname.startswith("W4.scalar.") and not tname.startswith("W4 scalar lane "):
-          bad = True
-      elif pname == "RVV / ctx0,ctx1":
-        if owner.startswith("ctx0_") and not tname.startswith("RVV ctx0 lane "):
-          bad = True
-        elif owner.startswith("ctx1_") and not tname.startswith("RVV ctx1 lane "):
-          bad = True
-        elif not owner:
-          bad = True
-      elif pname == "MFE / W6":
-        if sname in ("MFE.wait_park", "MFE.wait_release", "MFE.terminal_alloc", "MFE.terminal_store"):
-          if tname != "W6 WAIT/terminal":
-            bad = True
-        else:
-          ctx_tag = "ctx0" if owner.startswith("ctx0_") else "ctx1"
-          want_mfe = f"MFE {ctx_tag} {'outbound' if direction == 'outbound' else 'inbound'}"
-          if tname != want_mfe:
-            bad = True
-      if bad and len(wrong_aux_tracks) < 8:
-        wrong_aux_tracks.append(
-          {"proc": pname, "thread": tname, "slice": sname, "owner": owner, "dir": direction}
-        )
-
-  sql_lmd_multiset.sort()
-  errors: list[str] = []
-
-  # Check 1: Q1 stats empty
-  if q1_errors:
-    errors.append(f"SQL Q1 stats error/data_loss non-empty: {q1_errors[:5]}")
-
-  # Check 2: Q2 exact set equality vs raw_four_mac_edges
-  raw_q2 = {int(e) for e in facts["raw_four_mac_edges"]} if include_vme else set()
-  if q2_edges != raw_q2:
-    errors.append(
-      f"SQL Q2 FOUR_MAC mismatch: sql={len(q2_edges)} vs raw={len(raw_q2)} "
-      f"(sql_only={sorted(q2_edges - raw_q2)[:5]}, raw_only={sorted(raw_q2 - q2_edges)[:5]})"
+  try:
+    return _run_independent_perfetto_sql_audit(
+      trace_paths,
+      facts,
+      bookmarks_for_run,
+      trace_processor_bin=tp_bin,
+      require_four_mac=require_four_mac,
+      require_triple_instances=require_triple_instances,
+      require_empty_triple=require_empty_triple,
+      include_vme=include_vme,
     )
-  if require_four_mac and not q2_edges:
-    errors.append("SQL Q2 FOUR_MAC expected non-empty on designated positive, got empty")
-
-  # Check 3: Q3 exact set equality vs raw_triple_lmd
-  raw_q3 = {(str(sc), int(e)) for sc, e in facts["raw_triple_lmd"]} if include_vme else set()
-  if q3_pairs != raw_q3:
-    errors.append(f"SQL Q3 triple LMD mismatch: sql={len(q3_pairs)} vs raw={len(raw_q3)}")
-  if require_empty_triple and q3_pairs:
-    errors.append(f"SQL Q3 triple LMD expected empty on negative ablation, got {len(q3_pairs)}")
-  q3_insts_seen: set[int] = set()
-  for sc, _e in q3_pairs:
-    m = re.search(r"\|inst=(\d+)$", sc)
-    if m:
-      q3_insts_seen.add(int(m.group(1)))
-  if require_triple_instances is not None:
-    missing_insts = sorted(set(require_triple_instances) - q3_insts_seen)
-    if missing_insts:
-      errors.append(
-        f"SQL Q3 triple LMD missing required physical instances "
-        f"{missing_insts} (saw {sorted(q3_insts_seen)})"
-      )
-
-  # Check 4: Exact CU.L / CU.M / CU.D multiset, rich semantic args (chain/bank/owner/eff) & track binding
-  raw_multiset = list(facts["raw_lmd_multiset"]) if include_vme else []
-  if sql_lmd_multiset != raw_multiset:
-    errors.append(f"CU.L/M/D multiset mismatch: sql={len(sql_lmd_multiset)} vs raw={len(raw_multiset)}")
-  exp_lmd_rich: Counter[tuple[Any, ...]] = Counter()
-  if include_vme:
-    for rec in facts["agg_lmd"].values():
-      rn = str(rec["name"])
-      re_i = int(rec["edge"])
-      ri = int(rec["instance"])
-      rs = str(rec["scope_key"])
-      rb = int(rec["block"])
-      rc = int(rec["chain"])
-      ro = str(rec["owner"])
-      if rn == "CU.M":
-        exp_lmd_rich[(rn, re_i, ri, rs, rb, rc, int(rec["am_bank"]), ro, int(rec["effective_work"]))] += 1
-      elif rn == "CU.D":
-        exp_lmd_rich[(rn, re_i, ri, rs, rb, rc, int(rec["am_bank"]), ro, -1)] += 1
-      else:
-        exp_lmd_rich[(rn, re_i, ri, rs, rb, rc, -1, ro, -1)] += 1
-  if sql_lmd_rich != exp_lmd_rich:
-    errors.append(
-      f"R22 CU.L/M/D semantic arg multiset mismatch (chain/bank/owner/eff): "
-      f"sql={sum(sql_lmd_rich.values())} vs raw={sum(exp_lmd_rich.values())}"
-    )
-  if wrong_tracks:
-    errors.append(f"CU.L/M/D track binding errors: {wrong_tracks[:5]}")
-
-  # Check 5: W1 numeric counter multiset
-  raw_counters: Counter[tuple[str, int, int]] = Counter()
-  for c in facts["w1_counters"]:
-    e = int(c["edge"])
-    raw_counters[("W1.pairs reserved_pairs", e, int(c["reserved_pairs"]))] += 1
-    raw_counters[("W1.pairs free_pairs", e, int(c["free_pairs"]))] += 1
-    raw_counters[("W1.terminals reserved_terminals", e, int(c["reserved_terminals"]))] += 1
-    raw_counters[("W1.terminals free_terminals", e, int(c["free_terminals"]))] += 1
-  if sql_counters != raw_counters:
-    errors.append(
-      f"W1 counter multiset mismatch: sql={sum(sql_counters.values())} vs raw={sum(raw_counters.values())}"
-    )
-
-  # Check 6: Timestamp bounds [1..last_edge]
-  last_edge = max(1, int(facts["last_edge"]))
-  if min_edge_all is not None and (
-    min_edge_all < 1 or (max_edge_all is not None and max_edge_all > last_edge)
-  ):
-    errors.append(f"timestamp drift outside [1..{last_edge}]: [{min_edge_all}..{max_edge_all}]")
-
-  # Check 7: Bookmark presence in Perfetto slice table
-  missing_bms: list[tuple[str, int]] = []
-  for bm in bookmarks_for_run:
-    be = bm.get("edge")
-    if isinstance(be, int) and 1 <= be <= last_edge:
-      bk = (str(bm["bookmark"]), be)
-      if bk not in sql_bm_seen:
-        missing_bms.append(bk)
-  if missing_bms:
-    errors.append(f"missing bookmark slices in Perfetto: {missing_bms[:5]}")
-
-  # Check 8: Lease track overlap
-  if lease_overlaps:
-    errors.append(f"invalid overlapping lease slices: {lease_overlaps[:5]}")
-
-  # Check 9: W4 / RVV / MFE non-empty & owner/channel-exact thread track binding
-  if wrong_aux_tracks:
-    errors.append(f"W4/RVV/MFE thread track binding errors: {wrong_aux_tracks[:5]}")
-
-  # Check 10 (R22): Full non-LMD slice category multisets (UCE, W4, RVV, MFE, BND, W1) + continuations
-  def _clamp(e_val: int) -> int:
-    return max(1, min(e_val, last_edge))
-
-  exp_uce: Counter[tuple[str, str, int, int, str, str]] = Counter()
-  for ctx in (0, 1):
-    itn = f"UCE ctx{ctx} issue/E2"
-    rtn = f"UCE ctx{ctx} retire"
-    stn = f"UCE ctx{ctx} stall (lane0)"
-    for u in facts["uce_issues_by_ctx"].get(ctx, ()):
-      exp_uce[
-        (itn, "UCE.issue", _clamp(int(u["edge"])), 0, f"ctx{ctx}_gen{int(u['gen'])}", str(int(u["op_seq"])))
-      ] += 1
-    for ur in facts.get("uce_returns_by_ctx", {}).get(ctx, ()):
-      exp_uce[
-        (
-          itn,
-          "UCE.return",
-          _clamp(int(ur["edge"])),
-          0,
-          f"ctx{ctx}_gen{int(ur['gen'])}",
-          str(int(ur["op_seq"])),
-        )
-      ] += 1
-    for us in facts.get("uce_stall_spans_by_ctx", {}).get(ctx, ()):
-      s0 = int(us["start"])
-      exp_uce[
-        (
-          stn,
-          "UCE.stall_l0",
-          _clamp(s0),
-          max(1, int(us["end"]) - s0 + 1),
-          f"ctx{ctx}_gen{int(us['gen'])}",
-          str(int(us["op_seq"])),
-        )
-      ] += 1
-    for r in facts["retires_by_ctx"].get(ctx, ()):
-      exp_uce[
-        (
-          rtn,
-          "UCE.retire",
-          _clamp(int(r["edge"])),
-          0,
-          f"ctx{ctx}_gen{int(r['gen'])}",
-          str(int(r["op_seq"])),
-        )
-      ] += 1
-  for e2 in facts["e2_events"]:
-    c_i = int(e2["ctx_slot"])
-    e2_ow = e2.get("owner")
-    ow_s = f"ctx{e2_ow[0]}_gen{e2_ow[1]}" if e2_ow else f"ctx{c_i}_gen0"
-    exp_uce[(f"UCE ctx{c_i} issue/E2", "UCE.E2", _clamp(int(e2["edge"])), 0, ow_s, str(e2["tag"]))] += 1
-  if sql_uce_multiset != exp_uce:
-    errors.append(
-      f"R22 UCE slice multiset mismatch: "
-      f"sql={sum(sql_uce_multiset.values())} vs raw={sum(exp_uce.values())}"
-    )
-
-  exp_w4: Counter[tuple[str, int, int, str]] = Counter()
-  exp_rvv: Counter[tuple[str, int, int, str, int]] = Counter()
-  exp_mfe: Counter[tuple[str, int, str, str]] = Counter()
-  if include_vme:
-    for sp in facts["w4_spans"]:
-      s0 = int(sp["start"])
-      op_lbl = "W" if sp["is_write"] else "R"
-      ow = sp["owner"]
-      exp_w4[
-        (
-          f"W4.{sp['channel']}.{op_lbl}",
-          _clamp(s0),
-          max(1, int(sp["end"]) - s0 + 1),
-          f"ctx{ow[0]}_gen{ow[1]}",
-        )
-      ] += 1
-    for rv in facts["rvv_spans"]:
-      s0 = int(rv["start"])
-      ctx_i = 0 if int(rv["ctx_slot"]) == 0 else 1
-      exp_rvv[
-        (
-          f"RVV.uop{rv['uop_type']}",
-          _clamp(s0),
-          max(1, int(rv["end"]) - s0 + 1),
-          f"ctx{ctx_i}_gen{int(rv['ctx_generation'])}",
-          int(rv["op_seq"]),
-        )
-      ] += 1
-    for m in facts["mfe_events"]:
-      ow = m["owner"]
-      exp_mfe[
-        (f"MFE.{m['event_kind']}", _clamp(int(m["edge"])), f"ctx{ow[0]}_gen{ow[1]}", str(m["direction"]))
-      ] += 1
-  if sql_w4_multiset != exp_w4:
-    errors.append(
-      f"R22 W4 slice multiset mismatch: sql={sum(sql_w4_multiset.values())} vs raw={sum(exp_w4.values())}"
-    )
-  if sql_rvv_multiset != exp_rvv:
-    errors.append(
-      f"R22 RVV slice multiset mismatch: "
-      f"sql={sum(sql_rvv_multiset.values())} vs raw={sum(exp_rvv.values())}"
-    )
-  if sql_mfe_multiset != exp_mfe:
-    errors.append(
-      f"R22 MFE slice multiset mismatch: "
-      f"sql={sum(sql_mfe_multiset.values())} vs raw={sum(exp_mfe.values())}"
-    )
-
-  exp_bnd: Counter[tuple[str, int, str]] = Counter()
-  for b in facts["boundary_events"]:
-    exp_bnd[(f"BND.{b['type']}", _clamp(int(b["edge"])), str(b.get("owner") or ""))] += 1
-  if sql_bnd_multiset != exp_bnd:
-    errors.append(
-      f"R22 BND slice multiset mismatch: "
-      f"sql={sum(sql_bnd_multiset.values())} vs raw={sum(exp_bnd.values())}"
-    )
-
-  exp_w1: Counter[tuple[str, int, str]] = Counter()
-  for w in facts["w1_dut_events"]:
-    ow = w["owner"]
-    exp_w1[
-      (f"W1.{w['event_kind']}", _clamp(int(w["edge"])), f"ctx{ow[0]}_gen{ow[1]}" if ow else "tile")
-    ] += 1
-  if sql_w1_multiset != exp_w1:
-    errors.append(
-      f"R22 W1 slice multiset mismatch: sql={sum(sql_w1_multiset.values())} vs raw={sum(exp_w1.values())}"
-    )
-
-  for c_name, c_edge, c_dur, c_fts, c_fdur in continuations:
-    if c_dur < 1 or c_fts >= c_edge or (c_name, c_fts, c_fdur) not in clipped_origins:
-      errors.append(
-        f"R29 orphan continuation slice ({c_name}@{c_edge}, full={c_fts}+{c_fdur}) without clipped origin"
-      )
-      break
-
-  if sql_category_counts.get("other", 0) > 0:
-    errors.append(f"R22 unexpected unclassified slices in Perfetto: {sql_category_counts['other']}")
-
-  # Exact Bookmarks & VME_lease_wait count checks (zero unaccounted slices in total_slices!)
-  exp_bm_count = len(
-    [b for b in bookmarks_for_run if isinstance(b.get("edge"), int) and 1 <= b["edge"] <= last_edge]
-  )
-  if sql_category_counts.get("Bookmarks", 0) != exp_bm_count:
-    errors.append(
-      f"R22 Bookmark slice count mismatch: "
-      f"sql={sql_category_counts.get('Bookmarks', 0)} vs expected={exp_bm_count}"
-    )
-  exp_lease_wait = 0
-  if include_vme:
-    for g in facts["grants"]:
-      gm = int(g["grant_mask"])
-      t0 = max(1, int(g["t_open"]))
-      t1 = min(last_edge, int(g["t_rel"]))
-      if t1 >= t0:
-        for i_inst in range(int(facts["instances"])):
-          if (gm >> i_inst) & 1:
-            exp_lease_wait += 1
-    exp_lease_wait += len(facts["diag_zero_events"])
-    for spans in facts["stall_spans_by_inst"].values():
-      exp_lease_wait += len(spans)
-  if sql_category_counts.get("VME_lease_wait", 0) != exp_lease_wait:
-    errors.append(
-      f"R22 VME_lease_wait slice count mismatch: "
-      f"sql={sql_category_counts.get('VME_lease_wait', 0)} vs expected={exp_lease_wait}"
-    )
-  if total_slices != sum(sql_category_counts.values()):
-    errors.append(
-      f"R22 total_slices mismatch: sql={total_slices} vs category_sum={sum(sql_category_counts.values())}"
-    )
-
-  verdict = "PASS" if not errors else "FAIL"
-  return {
-    "schema": "cn_cu_v4_sql_audit/v1",
-    "verdict": verdict,
-    "volumes": [tp.name for tp in trace_paths],
-    "q1_stats_errors": q1_errors,
-    "q2_four_mac_edges_count": len(q2_edges),
-    "q2_four_mac_sample_edges": sorted(q2_edges)[:8],
-    "q3_triple_lmd_count": len(q3_pairs),
-    "q3_triple_lmd_instances": sorted(q3_insts_seen),
-    "q3_triple_lmd_samples": [{"scope": sc, "edge": e} for sc, e in sorted(q3_pairs)[:8]],
-    "lmd_multiset_count": len(sql_lmd_multiset),
-    "wrong_track_count": len(wrong_tracks),
-    "w1_counter_samples": sum(sql_counters.values()),
-    "total_slices": total_slices,
-    "category_counts": dict(sorted(sql_category_counts.items())),
-    "slice_edge_bounds": [min_edge_all, max_edge_all],
-    "last_edge": last_edge,
-    "bookmarks_checked": len([b for b in bookmarks_for_run if isinstance(b.get("edge"), int)]),
-    "lease_overlap_count": len(lease_overlaps),
-    "errors": errors,
-  }
+  except PerfettoSqlAuditError as exc:
+    raise DerivedTraceError(exc.verdict, str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -3543,12 +2911,14 @@ def write_trace_txt(
         f"  Concurrent active VME distribution (effective CU.M per edge): "
         f"{json.dumps(facts.get('concurrent_active_vme_dist', {}), sort_keys=True)}"
       ),
-      f"  First admission boundary edge: {facts['first_admit_edge']}",
+      f"  First admission boundary edge (measured TASK_COMMIT): {facts['first_admit_edge']}",
       f"  OUTPUT_READY edges by owner: {json.dumps(facts['output_ready_by_owner'], sort_keys=True)}",
-      (
-        "  Window summary (warm/measured/steady): "
-        f"{json.dumps(facts.get('window_summary', {}), sort_keys=True)}"
+      *(
+        [f"  UCE stream summary: {json.dumps(facts['uce_stream_summary'], sort_keys=True)}"]
+        if isinstance(facts.get("uce_stream_summary"), Mapping)
+        else []
       ),
+      *format_window_summary_lines(facts.get("window_summary", {})),
       f"  MATRIX_LAST_USE commits: {len(facts['last_use_milestones'])}",
     ]
   )
@@ -3557,17 +2927,14 @@ def write_trace_txt(
       f"    edge={lu['edge']} owner={lu['owner']} "
       f"reserved_pairs={lu['reserved_pairs']} free_pairs={lu['free_pairs']}"
     )
-  lines.extend(["", "## 2.1 Per-TaskKey Lifecycle (Enqueue -> Commit -> ACK -> OUTPUT_READY -> Retire)"])
-  if facts.get("task_lifecycle"):
-    for lc in facts["task_lifecycle"]:
-      lines.append(
-        f"  owner={lc['owner']} task_key={lc.get('task_key')} "
-        f"enqueue={lc.get('enqueue_edge')} commit={lc.get('task_commit_edge')} "
-        f"commit_final={lc.get('task_commit_final_edge')} remote_ack={lc.get('remote_ack_edge')} "
-        f"output_ready={lc.get('output_ready_edge')} retire={lc.get('retire_edge')}"
-      )
-  else:
-    lines.append("  (none)")
+  lines.extend(
+    [
+      "",
+      "## 2.1 Per-TaskKey Lifecycle (Enqueue -> Commit -> Queue -> Final -> "
+      "Boundary L2 ACK | MFE Seen ACK -> OUTPUT_READY -> Retire -> Done)",
+      *format_task_lifecycle_lines(facts.get("task_lifecycle", ())),
+    ]
+  )
   lines.extend(["", "## 3. Phase Grants"])
   for g in facts["grants"]:
     ow = g["owner"]
@@ -3650,7 +3017,9 @@ def build_ex5_512_table(
   w1_p, _w1_comp = resolve_stream_path(probe_dir, "w1_budget.jsonl")
   rvv_p, rvv_comp = resolve_stream_path(probe_dir, "rvv_falu_uop.jsonl")
   edges_p, edges_comp = resolve_stream_path(passive, "edges.jsonl")
-  if w4_p is None or w1_p is None or rvv_p is None or edges_p is None:
+  stall_p2, stall_c2 = resolve_stream_path(probe_dir, "stall_and_am.jsonl")
+  uce_p2, uce_c2 = resolve_stream_path(probe_dir, "uce_issue.jsonl")
+  if w4_p is None or w1_p is None or rvv_p is None or edges_p is None or stall_p2 is None or uce_p2 is None:
     raise DerivedTraceError("INCOMPLETE", f"Ex5 capture missing required raw streams: {capture_dir}")
 
   w4_rel = f"{rel_prefix}/{w4_p.relative_to(capture_dir).as_posix()}"
@@ -3659,6 +3028,10 @@ def build_ex5_512_table(
   rvv_sha = sha256_file(rvv_p)
   edges_rel = f"{rel_prefix}/{edges_p.relative_to(capture_dir).as_posix()}"
   edges_sha = sha256_file(edges_p)
+  stall_rel = f"{rel_prefix}/{stall_p2.relative_to(capture_dir).as_posix()}"
+  stall_sha = sha256_file(stall_p2)
+  uce_rel = f"{rel_prefix}/{uce_p2.relative_to(capture_dir).as_posix()}"
+  uce_sha = sha256_file(uce_p2)
 
   # 1. Phase boundaries from w1_budget.jsonl
   rel0_edge: dict[tuple[int, int], int] = {}
@@ -3811,12 +3184,37 @@ def build_ex5_512_table(
       )
     fma_by_elem[ow] = mapped
 
-  # 4. Stage-2 C2/C3 per-element (pe_block, strip) compute beats + parent-first navigation edge (R04/R23)
+  # 4. Stage-2 C2/C3 per-element (pe_block, strip) compute beats + parent-first + E2 PC/tag (R04/R23)
+  # Index UCE e2_accept for parent PC, op_seq, lane, and uce_issue line per (owner, tag)
+  uce_e2_by_owner_tag: dict[tuple[tuple[int, int], int], dict[str, Any]] = {}
+  for ln, raw in iter_jsonl_lines(uce_p2):
+    if ln == 1 or '"e2_accept"' not in raw:
+      continue
+    obj = json.loads(raw)
+    if obj.get("stage") != "e2_accept" or "edge" not in obj:
+      continue
+    ow = _resolve_owner_pair(_owner_pair_from_obj(obj.get("owner")), owners, owners_lo16)
+    if ow is None:
+      continue
+    e = int(obj["edge"])
+    if e < open1_edge[ow]:
+      continue
+    ptag = parse_hex_or_int(obj.get("parent_tag"), -1)
+    if ptag >= 0:
+      uce_e2_by_owner_tag[(ow, ptag)] = {
+        "e2_edge": e,
+        "parent_pc": parse_hex_or_int(obj.get("pc"), 0),
+        "e2_op_seq": int(obj.get("op_seq", 0)),
+        "e2_lane": int(obj.get("lane", 0)),
+        "e2_uce_line": ln,
+      }
+
+  edges_e2_by_ctx_tag: dict[tuple[int, int], tuple[int, int, int]] = {}  # (edge, pc, edges_line)
   stage2_first: dict[tuple[tuple[int, int], int, int], tuple[int, int]] = {}
   stage2_parent_tag: dict[tuple[tuple[int, int], int, int], int] = {}
-  # Key: (owner, chain, kpair, pe_block, strip) -> (edge, ln, c_idx, valid_lanes, a_words, tag)
+  # Key: (owner, chain, kpair, pe_block, strip) -> (edge, ln, c_idx, valid_lanes, mask, a_words, tag, inst)
   stage2_elem_beats: dict[
-    tuple[tuple[int, int], int, int, int, int], tuple[int, int, int, int, list[int] | None, int]
+    tuple[tuple[int, int], int, int, int, int], tuple[int, int, int, int, int, list[int] | None, int, int]
   ] = {}
   e2_kord: dict[tuple[tuple[int, int], int], tuple[int, int]] = {}
   ch_tag_order: dict[tuple[tuple[int, int], int], dict[int, int]] = defaultdict(dict)
@@ -3827,6 +3225,11 @@ def build_ex5_512_table(
     if obj.get("event") == "end" or "instance" not in obj:
       continue
     e = int(obj["edge"])
+    inst = int(obj["instance"])
+    if inst == 0:
+      for fe in obj.get("frontend") or ():
+        if fe.get("stage") == "e2":
+          edges_e2_by_ctx_tag[(int(fe["ctx_slot"]), int(fe["tag"]))] = (e, int(fe.get("pc", 0)), ln)
     ow = _resolve_owner_pair(_owner_pair_from_obj(obj.get("owner")), owners, owners_lo16)
     if ow is None or e < open1_edge[ow]:
       continue
@@ -3867,43 +3270,44 @@ def build_ex5_512_table(
           if "pe_block" in comp and "strip" in comp:
             pb = int(comp["pe_block"])
             st = int(comp["strip"])
+            cmask = int(comp.get("mask", 0))
             a_raw = comp.get("a")
             a_words = [int(x) for x in a_raw] if isinstance(a_raw, list) and len(a_raw) >= 2 else None
-            stage2_elem_beats.setdefault((ow, ch, kpair, pb, st), (e, ln, c_idx, vl, a_words, tag))
+            stage2_elem_beats.setdefault(
+              (ow, ch, kpair, pb, st), (e, ln, c_idx, vl, cmask, a_words, tag, inst)
+            )
 
-  # 4b. Cross-check & enrich Stage-2 PE a/b from stall_and_am.jsonl (R04: covers VRF & PRELOAD!)
-  stall_p2, _stall_c2 = resolve_stream_path(probe_dir, "stall_and_am.jsonl")
-  stall_pe_a: dict[tuple[tuple[int, int], int, int, int, int], tuple[list[int], int, int]] = {}
+  # 4b. Cross-check & enrich Stage-2 PE a/b from stall_and_am.jsonl (R04/R23: covers VRF & PRELOAD!)
+  stall_pe_a: dict[tuple[tuple[int, int], int, int, int, int], tuple[list[int], int, int, str]] = {}
   stall_pe_b: dict[tuple[tuple[int, int], int, int, int, int], tuple[list[int], int, int]] = {}
-  if stall_p2 is not None:
-    for ln, raw in iter_jsonl_lines(stall_p2):
-      if ln == 1:
-        continue
-      obj = json.loads(raw)
-      if obj.get("event") == "end" or obj.get("trailer") is True or "edge" not in obj:
-        continue
-      sdk = str(obj.get("source_delivery_kind", ""))
-      if sdk not in ("preload_mac", "vrf_mac"):
-        continue
-      a_raw = obj.get("pe_a")
-      b_raw = obj.get("pe_b")
-      if not (isinstance(a_raw, list) and len(a_raw) >= 2):
-        continue
-      e = int(obj["edge"])
-      ow = _resolve_owner_pair(_owner_pair_from_obj(obj.get("owner")), owners, owners_lo16)
-      if ow is None or e < open1_edge[ow]:
-        continue
-      ptag = parse_hex_or_int(obj.get("parent_tag"), -1)
-      hit = e2_kord.get((ow, ptag)) if ptag >= 0 else None
-      if hit is None:
-        continue
-      ch, kpair = hit
-      pb = int(obj["pe_block"]) if obj.get("pe_block") is not None else -1
-      st = int(obj["pe_strip"]) if obj.get("pe_strip") is not None else -1
-      if 0 <= kpair < 16 and pb >= 0 and st >= 0:
-        stall_pe_a[(ow, ch, kpair, pb, st)] = ([int(x) for x in a_raw[:2]], e, ln)
-        if isinstance(b_raw, list) and len(b_raw) >= 8:
-          stall_pe_b[(ow, ch, kpair, pb, st)] = ([int(x) for x in b_raw[:8]], e, ln)
+  for ln, raw in iter_jsonl_lines(stall_p2):
+    if ln == 1:
+      continue
+    obj = json.loads(raw)
+    if obj.get("event") == "end" or obj.get("trailer") is True or "edge" not in obj:
+      continue
+    sdk = str(obj.get("source_delivery_kind", ""))
+    if sdk not in ("preload_mac", "vrf_mac"):
+      continue
+    a_raw = obj.get("pe_a")
+    b_raw = obj.get("pe_b")
+    if not (isinstance(a_raw, list) and len(a_raw) >= 2):
+      continue
+    e = int(obj["edge"])
+    ow = _resolve_owner_pair(_owner_pair_from_obj(obj.get("owner")), owners, owners_lo16)
+    if ow is None or e < open1_edge[ow]:
+      continue
+    ptag = parse_hex_or_int(obj.get("parent_tag"), -1)
+    hit = e2_kord.get((ow, ptag)) if ptag >= 0 else None
+    if hit is None:
+      continue
+    ch, kpair = hit
+    pb = int(obj["pe_block"]) if obj.get("pe_block") is not None else -1
+    st = int(obj["pe_strip"]) if obj.get("pe_strip") is not None else -1
+    if 0 <= kpair < 16 and pb >= 0 and st >= 0:
+      stall_pe_a[(ow, ch, kpair, pb, st)] = ([int(x) for x in a_raw[:2]], e, ln, sdk)
+      if isinstance(b_raw, list) and len(b_raw) >= 8:
+        stall_pe_b[(ow, ch, kpair, pb, st)] = ([int(x) for x in b_raw[:8]], e, ln)
 
   # 5. Pass 2 on w4_payload: collect req, bank_write, store_visible, bank_read_deliver, rsp (R23)
   c_wr: dict[tuple[int, int], list[dict[str, Any] | None]] = {o: [None] * 512 for o in owners}
@@ -3915,13 +3319,7 @@ def build_ex5_512_table(
   y_wr: dict[tuple[int, int], list[dict[str, Any] | None]] = {o: [None] * 512 for o in owners}
 
   def _mk_rec(
-    val_u16: int,
-    *,
-    r_edge: int,
-    r_line: int,
-    rsp_e: int,
-    rsp_ln: int,
-    aux_map: Mapping[str, Any],
+    val_u16: int, *, r_edge: int, r_line: int, rsp_e: int, rsp_ln: int, aux_map: Mapping[str, Any]
   ) -> dict[str, Any]:
     vis_e = aux_map.get("store_visible_edge")
     vis_ln = aux_map.get("store_visible_line")
@@ -4064,6 +3462,8 @@ def build_ex5_512_table(
     m_arg: int,
     k_arg: int,
     exp_t_val: int,
+    parent_first_info: tuple[int, int],
+    tk_rd_recs: Sequence[Mapping[str, Any]],
   ) -> dict[str, Any]:
     kpair_a = k_arg >> 1
     k_half_a = k_arg & 1
@@ -4073,22 +3473,42 @@ def build_ex5_512_table(
     row_in_a = m_arg & 1
     b_l = stage2_elem_beats.get((ow_arg, ch_i, kpair_a, pe_blk_la, pe_strip_a))
     b_r = stage2_elem_beats.get((ow_arg, ch_i, kpair_a, pe_blk_ra, pe_strip_a))
-    if b_l is None:
+    if b_l is None or b_r is None:
       raise DerivedTraceError(
         "FAIL",
         f"Ex5 owner {ow_arg} (m={m_arg}, k={k_arg}) chain {ch_i}: "
-        f"missing covering PE beat (pe_block={pe_blk_la}, strip={pe_strip_a})",
+        f"missing covering PE beat (pe_block={pe_blk_la}/{pe_blk_ra}, strip={pe_strip_a})",
       )
     s_l = stall_pe_a.get((ow_arg, ch_i, kpair_a, pe_blk_la, pe_strip_a))
     s_r = stall_pe_a.get((ow_arg, ch_i, kpair_a, pe_blk_ra, pe_strip_a))
+    if s_l is None or s_r is None:
+      raise DerivedTraceError(
+        "FAIL",
+        f"Ex5 owner {ow_arg} (m={m_arg}, k={k_arg}) chain {ch_i}: "
+        f"missing stall_and_am PE supply beat (pe_block={pe_blk_la}/{pe_blk_ra}, strip={pe_strip_a})",
+      )
+    tag_val = b_l[6]
+    u_e2 = uce_e2_by_owner_tag.get((ow_arg, tag_val))
+    f_e2 = edges_e2_by_ctx_tag.get((ow_arg[0], tag_val))
+    if u_e2 is None or f_e2 is None:
+      raise DerivedTraceError(
+        "FAIL",
+        f"Ex5 owner {ow_arg} (m={m_arg}, k={k_arg}) chain {ch_i}: "
+        f"missing E2 PC metadata for parent_tag={hex(tag_val)}",
+      )
+    if (f_e2[0], f_e2[1]) != (u_e2["e2_edge"], u_e2["parent_pc"]):
+      raise DerivedTraceError(
+        "FAIL",
+        f"Ex5 owner {ow_arg} chain {ch_i} tag={hex(tag_val)}: "
+        f"edges frontend.e2 (edge={f_e2[0]}, pc={hex(f_e2[1])}) != "
+        f"uce_issue e2_accept (edge={u_e2['e2_edge']}, pc={hex(u_e2['parent_pc'])})",
+      )
     a_hex: str | None = None
+    a_word_hex: str | None = None
     a_match: bool | None = None
     a_src: str | None = None
     # Check BOTH edges.jsonl compute[].a (PRELOAD) AND stall_and_am.jsonl pe_a (VRF+PRELOAD)
-    for src_lbl, aw_l, aw_r in (
-      ("edges", b_l[4], b_r[4] if b_r is not None else None),
-      ("stall_and_am", s_l[0] if s_l is not None else None, s_r[0] if s_r is not None else None),
-    ):
+    for src_lbl, aw_l, aw_r in (("edges", b_l[5], b_r[5]), ("stall_and_am", s_l[0], s_r[0])):
       if aw_l is None:
         continue
       got_u16 = (aw_l[row_in_a] >> (16 * k_half_a)) & 0xFFFF
@@ -4107,6 +3527,7 @@ def build_ex5_512_table(
             f"PE a[{row_in_a}]=0x{got_r:04x} != TK 0x{exp_t_val:04x}",
           )
       a_hex = f"0x{got_u16:04x}"
+      a_word_hex = f"0x{aw_l[row_in_a]:08x}"
       a_match = True
       a_src = src_lbl if a_src is None else f"{a_src}+{src_lbl}"
     if a_hex is None and require_pe_ab:
@@ -4115,19 +3536,78 @@ def build_ex5_512_table(
         f"Ex5 owner {ow_arg} (m={m_arg}, k={k_arg}) chain {ch_i}: "
         f"missing required PE a/b payload on beat {b_l[1]}",
       )
+    supply_sources: list[dict[str, Any]] = []
+    if b_l[5] is not None:
+      supply_sources.append(
+        {
+          "kind": "edges.compute.a",
+          "file": edges_rel,
+          "line": b_l[1],
+          "right_line": b_r[1],
+          "compute_idx": b_l[2],
+          "right_compute_idx": b_r[2],
+          "sha256": edges_sha,
+        }
+      )
+    supply_sources.append(
+      {
+        "kind": "stall_and_am.pe_a",
+        "file": stall_rel,
+        "line": s_l[2],
+        "right_line": s_r[2],
+        "source_delivery_kind": s_l[3],
+        "sha256": stall_sha,
+      }
+    )
+    supply_sources.append(
+      {
+        "kind": "w4_payload.tk_read",
+        "file": w4_rel,
+        "lines": [int(r["rsp_line"]) for r in tk_rd_recs],
+        "deliver_lines": [r["deliver_line"] for r in tk_rd_recs],
+        "sha256": w4_sha,
+      }
+    )
     return {
-      "parent_tag": hex(b_l[5]),
+      "chain": ch_i,
+      "instance": b_l[7],
+      "parent_tag": hex(tag_val),
+      "parent_pc": hex(u_e2["parent_pc"]),
+      "e2_edge": u_e2["e2_edge"],
+      "e2_edges_line": f_e2[2],
+      "e2_uce_line": u_e2["e2_uce_line"],
+      "e2_op_seq": u_e2["e2_op_seq"],
+      "e2_lane": u_e2["e2_lane"],
+      "parent_first_edge": parent_first_info[0],
+      "parent_first_line": parent_first_info[1],
       "pe_block": pe_blk_la,
       "pe_block_right": pe_blk_ra,
       "strip": pe_strip_a,
       "row_in_strip": row_in_a,
+      "k_half": k_half_a,
+      "pe_a_lane": row_in_a * 2 + k_half_a,
+      "tk_vec_lane": m_arg,
       "edge": b_l[0],
       "line": b_l[1],
       "compute_idx": b_l[2],
+      "right_edge": b_r[0],
+      "right_line": b_r[1],
+      "right_compute_idx": b_r[2],
       "valid_lanes": b_l[3],
+      "mask_hex": hex(b_l[4]),
       "pe_a_hex": a_hex,
+      "pe_a_word_hex": a_word_hex,
       "pe_a_source": a_src,
       "pe_a_matches_tk": a_match,
+      "edges_file": edges_rel,
+      "edges_sha256": edges_sha,
+      "supply_file": stall_rel,
+      "supply_line": s_l[2],
+      "supply_right_line": s_r[2],
+      "supply_sha256": stall_sha,
+      "uce_file": uce_rel,
+      "uce_sha256": uce_sha,
+      "supply_sources": supply_sources,
     }
 
   bookmark_coords = ((0, 0), (15, 31), (0, 15), (0, 16), (3, 19))
@@ -4221,8 +3701,8 @@ def build_ex5_512_table(
             "FAIL", f"Ex5 owner {ow} (m={m_r}, k={k_c}): missing Stage-2 C2/C3 compute"
           )
 
-        c2_pe = _extract_elem_pe(ow, 2, m_r, k_c, exp_t[log_idx])
-        c3_pe = _extract_elem_pe(ow, 3, m_r, k_c, exp_t[log_idx])
+        c2_pe = _extract_elem_pe(ow, 2, m_r, k_c, exp_t[log_idx], c2_info, tkr)
+        c3_pe = _extract_elem_pe(ow, 3, m_r, k_c, exp_t[log_idx], c3_info, tkr)
 
         entry = {
           "m": m_r,
@@ -4273,15 +3753,20 @@ def build_ex5_512_table(
           "sh_rsp_edge": tkw["rsp_edge"],
           "sh_rsp_line": tkw["rsp_line"],
           "tk_read_deliver_edges": [r["deliver_edge"] for r in tkr],
+          "tk_read_deliver_lines": [r["deliver_line"] for r in tkr],
           "tk_read_rsp_edges": [r["rsp_edge"] for r in tkr],
           "tk_read_rsp_lines": [r["rsp_line"] for r in tkr],
           "c2_parent_first_edge": c2_info[0],
           "c2_parent_first_line": c2_info[1],
+          "c2_elem_edge": c2_pe["edge"],
+          "c2_elem_line": c2_pe["line"],
           "c2_compute_first_edge": c2_info[0],
           "c2_compute_line": c2_info[1],
           "c2_elem_pe": c2_pe,
           "c3_parent_first_edge": c3_info[0],
           "c3_parent_first_line": c3_info[1],
+          "c3_elem_edge": c3_pe["edge"],
+          "c3_elem_line": c3_pe["line"],
           "c3_compute_first_edge": c3_info[0],
           "c3_compute_line": c3_info[1],
           "c3_elem_pe": c3_pe,
@@ -4309,6 +3794,8 @@ def build_ex5_512_table(
       "w4_payload": {"relpath": w4_rel, "sha256": w4_sha, "compressed": w4_comp},
       "rvv_falu_uop": {"relpath": rvv_rel, "sha256": rvv_sha, "compressed": rvv_comp},
       "edges": {"relpath": edges_rel, "sha256": edges_sha, "compressed": edges_comp},
+      "stall_and_am": {"relpath": stall_rel, "sha256": stall_sha, "compressed": stall_c2},
+      "uce_issue": {"relpath": uce_rel, "sha256": uce_sha, "compressed": uce_c2},
     },
     "bookmarks": bookmarks_by_owner,
     "tables": tables_by_owner,

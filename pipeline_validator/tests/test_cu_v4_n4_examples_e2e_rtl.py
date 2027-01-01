@@ -15,6 +15,7 @@ Runs inside locked `coral-nexus-builder:c002` with synchronized `v4_n2` and `v4_
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
 import json
@@ -22,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,20 +31,87 @@ import yaml
 
 from hardware.coral_nexus.verification.checkers.cu_v4_examples_verifier import (
   WITNESS_SCHEMA,
-  prepare_v4_examples,
-  verify_v4_examples_and_matrix,
+  _prepare_v4_examples_test_fixture,
+  _verify_v4_examples_test_fixture,
 )
 from hardware.coral_nexus.verification.matrix.cu_v4_functional_matrix import DEFAULT_MATRIX
-from hardware.coral_nexus.verification.oracle.cu_v4_example_inputs import build_example_inputs
-from hardware.coral_nexus.verification.unit.cu.collect_v4_architecture import collect_at06
+from hardware.coral_nexus.verification.oracle.cu_v4_example_inputs import (
+  build_at06a_tail_diffcfg_inputs,
+  build_at06b_same_owner_overlap_inputs,
+  build_example_inputs,
+)
+from hardware.coral_nexus.verification.oracle.cu_v4_oracle import bf16_pack, make_asymmetric_bf16_lanes
+from hardware.coral_nexus.verification.unit.cu.collect_v4_architecture import (
+  _build_at06a_releases,
+  _build_at06c_long_rvv_release,
+  collect_at06,
+)
+from hardware.coral_nexus.verification.unit.cu.register_v4_25_witness import (
+  _pin_v4_dual_slot_program_unrestricted,
+)
 from pipeline_validator.cosim import native_cu
 from pipeline_validator.cosim.run import REPO_ROOT
 from pipeline_validator.package.binding_ir import H
+from pipeline_validator.tests.test_cu_v4_n4_examples_runner import _build_synthetic_strict_arch_scope
+from pipeline_validator.tests.test_cu_v4_probe_rtl import _build_at06_overlap_release
 from pipeline_validator.tests.test_cu_v4_source_lock_rtl import requires_v4_builds
 
 
+def _sha256_bytes(data: bytes) -> str:
+  return hashlib.sha256(data).hexdigest()
+
+
 def _sha256_file(p: Path) -> str:
-  return hashlib.sha256(p.read_bytes()).hexdigest()
+  return _sha256_bytes(p.read_bytes())
+
+
+def _build_e2e_at06_arch_row_contracts(
+  precapture_dir: Path, matmul_pkg_dir: Path, matmul_packed_sha256: Mapping[str, Mapping[str, str]]
+) -> dict[str, Any]:
+  """Build real pre-capture dual-slot A/B program & input pins for AT-06 strict registration."""
+  arch_rows = copy.deepcopy(_build_synthetic_strict_arch_scope()["arch_row_contracts"])
+  for rid in ("repair_p1_02_general_value_dag_and_widen", "at02a_v4_quota_and_deadlock_controls"):
+    for cpin in arch_rows[rid]["refusals"].values():
+      cpin["config_sha256"] = _sha256_file(H / str(cpin["config_relpath"]))
+
+  in_a = build_at06a_tail_diffcfg_inputs()
+  in_a_sha = {
+    "X": _sha256_bytes(in_a[0]["X"]),
+    "ctx1_X": _sha256_bytes(in_a[1]["X"]),
+    "ctx1_B": _sha256_bytes(in_a[1]["B"]),
+  }
+  in_b = build_at06b_same_owner_overlap_inputs()
+  in_b_sha = {
+    "A": _sha256_bytes(in_b[0]["A"]),
+    "B": _sha256_bytes(in_b[0]["B"]),
+    "ctx1_A": _sha256_bytes(in_b[1]["A"]),
+    "ctx1_B": _sha256_bytes(in_b[1]["B"]),
+  }
+  caps = arch_rows["at06_v4_original_rvv_functional_and_overlap"]["captures"]
+  for n in (2, 4):
+    rel_a, rel_b = _build_at06a_releases(precapture_dir / "pkgs", n)
+    caps[f"n{n}_at06a_tail_diffcfg"]["program"] = _pin_v4_dual_slot_program_unrestricted(
+      {"A": rel_a, "B": rel_b}, label=f"e2e.n{n}_at06a"
+    )
+    caps[f"n{n}_at06a_tail_diffcfg"]["input_sha256"] = dict(in_a_sha)
+
+    rel_ov, _, _ = _build_at06_overlap_release(precapture_dir / f"pkgs_ov_n{n}", n)
+    caps[f"n{n}_at06b_same_owner_overlap"]["program"] = _pin_v4_dual_slot_program_unrestricted(
+      rel_ov, label=f"e2e.n{n}_at06b"
+    )
+    caps[f"n{n}_at06b_same_owner_overlap"]["input_sha256"] = dict(in_b_sha)
+
+  rel_long_rvv = _build_at06c_long_rvv_release(precapture_dir / "pkgs_at06c")
+  x_long = bf16_pack(make_asymmetric_bf16_lanes(256, 8, seed=256))
+  caps["n4_at06c_cross_ctx_fake_overlap"]["program"] = _pin_v4_dual_slot_program_unrestricted(
+    {"A": rel_long_rvv, "B": matmul_pkg_dir}, label="e2e.n4_at06c"
+  )
+  caps["n4_at06c_cross_ctx_fake_overlap"]["input_sha256"] = {
+    "X": _sha256_bytes(x_long),
+    "ctx1_A": str(matmul_packed_sha256["ctx1"]["A"]),
+    "ctx1_B": str(matmul_packed_sha256["ctx1"]["B"]),
+  }
+  return arch_rows
 
 
 def _chmod_ro(root: Path) -> None:
@@ -78,10 +147,9 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
   cu_kernel_build: Any = importlib.import_module("cu_kernel_build")
 
   broot = Path(os.environ["CN_CU_V4_BUILD_ROOT"])
-  e2e_base = REPO_ROOT / "out/coral_nexus/V4-25/pytest_e2e"
-  if e2e_base.exists():
-    _chmod_rw(e2e_base)
-    shutil.rmtree(e2e_base)
+  v4_25_parent = REPO_ROOT / "out/coral_nexus/V4-25"
+  v4_25_parent.mkdir(parents=True, exist_ok=True)
+  e2e_base = Path(tempfile.mkdtemp(prefix="pytest_e2e_", dir=v4_25_parent))
   root = e2e_base / "attempt_e2e"
   root.mkdir(parents=True)
 
@@ -129,14 +197,21 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
         "oracle_profile": {"id": ex_name, "numeric_profile": "w3_bf16_fp32_rod_v1"},
       }
 
-    # 3. External witness strictly OUTSIDE <E>
+    # 3. External test-fixture witness strictly OUTSIDE <E> (isolated from formal scope!)
+    arch_row_contracts = _build_e2e_at06_arch_row_contracts(
+      e2e_base / "precapture_at06",
+      root / "packages/cu_n4_matmul",
+      exs_pin["cu_n4_matmul"]["packed_input_sha256"],
+    )
     wit_doc = {
       "schema": WITNESS_SCHEMA,
+      "registration_status": "APPROVED",
+      "self_signed": False,
       "batch_id": "e2e-v4-25-batch",
       "attempt_id": "attempt-e2e-001",
       "launch_nonce": "e2e-launch-nonce-777",
       "approved_by": "pytest-e2e",
-      "scope": "v4_25_live_e2e_unseen",
+      "scope": "test_fixture_v4_25_live_e2e_unseen",
       "target": "cu_c2_n4",
       "sources": {
         "sources_report_sha256": _sha256_file(root / "sources/sources_report.json"),
@@ -162,7 +237,10 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
       },
       "packages": pkgs_pin,
       "examples": exs_pin,
-      "architecture_scope": {"rows": ["at06_v4_original_rvv_functional_and_overlap"]},
+      "architecture_scope": {
+        "rows": ["at06_v4_original_rvv_functional_and_overlap"],
+        "arch_row_contracts": arch_row_contracts,
+      },
       "config": {"path": "hardware/coral_nexus/configs/cu_c2_n4.yaml", "sha256": _sha256_file(cfg_n4_p)},
       "matrix_ref": {
         "path": "hardware/coral_nexus/verification/matrix/cu_v4_functional_matrix.yaml",
@@ -178,9 +256,9 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
     w_p.write_bytes(w_bytes)
     w_sha = hashlib.sha256(w_bytes).hexdigest()
 
-    # 4. Prepare
-    prep = prepare_v4_examples(root, w_p, w_sha, check_disasm=True)
-    assert prep["state"] == "PREPARED_NOT_RUN"
+    # 4. Prepare (private test-fixture entrypoint; never formal scope!)
+    prep = _prepare_v4_examples_test_fixture(root, w_p, w_sha, check_disasm=True)
+    assert prep["state"] == "PREPARED_NOT_RUN" and prep["test_fixture_only"] is True
 
     # 5. Live RTL run for all planned examples + live AT-06a/b/c on N=2 & N=4
     lib_n4 = root / "build/libcn_cosim.so"
@@ -195,7 +273,7 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
     collect_at06(root)
 
     # 6. Independent offline verify -> MUST PASS (exit 0)!
-    receipt, rc = verify_v4_examples_and_matrix(root, w_p, w_sha, readonly=False)
+    receipt, rc = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=False)
     assert rc == 0 and receipt["verdict"] == "PASS", f"verify failed: {receipt['errors']}"
     assert receipt["counts"]["five_examples_15_pairs"] == 4
     assert receipt["counts"]["five_examples_slot_swap_controls"] == 2
@@ -205,7 +283,7 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
     assert at06_res["targets"]["cu_c2_n4"]["at06b_same_owner_overlaps"] > 0
     assert at06_res["at06c_cross_ctx_rejected"] is True
     assert at06_res["at06c_cross_owner_overlaps_observed"] > 0
-    assert receipt["scope"] == "v4_25_live_e2e_unseen"
+    assert receipt["scope"] == "test_fixture_v4_25_live_e2e_unseen"
 
     # 7. CE-3b: Relocated chmod -R a-w read-only replay OUTSIDE REPO_ROOT + BLOCKER-3 oracle_report checks!
     with tempfile.TemporaryDirectory(prefix="v4_25_ro_reloc_") as td:
@@ -216,7 +294,7 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
       _chmod_ro(reloc)
       try:
         out_rec = Path(td) / "recomputed_receipt.json"
-        rec_ro, rc_ro = verify_v4_examples_and_matrix(
+        rec_ro, rc_ro = _verify_v4_examples_test_fixture(
           reloc, ext_w_tmp, w_sha, readonly=True, out_receipt=out_rec, compare_receipt=True
         )
         assert rc_ro == 0 and rec_ro["verdict"] == "PASS", f"readonly replay failed: {rec_ro['errors']}"
@@ -228,21 +306,27 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
       ora_p = reloc / "runs/cu_n4_pow/ctx0/oracle_report.json"
       orig_ora = ora_p.read_bytes()
       ora_p.write_text('{"tampered": true}\n', encoding="utf-8")
-      _rec_ot, rc_ot = verify_v4_examples_and_matrix(
+      _rec_ot, rc_ot = _verify_v4_examples_test_fixture(
         reloc, ext_w_tmp, w_sha, readonly=True, compare_receipt=True
       )
       assert rc_ot == 1, f"expected tampered oracle_report.json rc=1, got {rc_ot}"
       ora_p.unlink()
-      rec_om, rc_om = verify_v4_examples_and_matrix(
+      rec_om, rc_om = _verify_v4_examples_test_fixture(
         reloc, ext_w_tmp, w_sha, readonly=True, compare_receipt=False
       )
       assert rc_om == 2 and rec_om["verdict"] == "INCOMPLETE", f"expected rc=2, got {rc_om}"
-      rec_om_cmp, rc_om_cmp = verify_v4_examples_and_matrix(
+      rec_om_cmp, rc_om_cmp = _verify_v4_examples_test_fixture(
         reloc, ext_w_tmp, w_sha, readonly=True, compare_receipt=True
       )
-      assert rc_om_cmp == 1 and any(
-        "missing oracle_report.json" in str(e.get("detail", "")) for e in rec_om_cmp["errors"]
-      ), f"expected compare_receipt rc=1 with missing oracle_report error, got {rc_om_cmp}: {rec_om_cmp['errors']}"
+      assert (
+        rc_om_cmp == 2
+        and rec_om_cmp["verdict"] == "INCOMPLETE"
+        and any("missing oracle_report.json" in str(e.get("detail", "")) for e in rec_om_cmp["errors"])
+        and not any(e.get("scope") == "compare_receipt" for e in rec_om_cmp["errors"])
+      ), (
+        f"expected compare_receipt rc=2 (INCOMPLETE) with missing oracle_report error, "
+        f"got {rc_om_cmp}: {rec_om_cmp['errors']}"
+      )
       ora_p.write_bytes(orig_ora)
 
     # 8. CE-3c: Post-sign single-semantic-fact tamper (flip 1 byte of ctx0_Y.bin + recompute window/report!)
@@ -257,11 +341,11 @@ def test_v4_25_live_e2e_alt_unseen_readonly_replay_and_tamper() -> None:
       wdoc["outputs"]["ctx0_Y"] = hashlib.sha256(bytes(orig)).hexdigest()
       wp.write_text(json.dumps(wdoc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     # In readonly mode, stale run_end.json MUST NOT mask FAIL
-    rec_t_ro, rc_t_ro = verify_v4_examples_and_matrix(root, w_p, w_sha, readonly=True)
+    rec_t_ro, rc_t_ro = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=True)
     assert rc_t_ro == 1 and rec_t_ro["verdict"] == "FAIL"
     assert (tamp_dir / "run_end.json").exists()
     # In write mode, stale run_end.json MUST be unlinked!
-    rec_t_w, rc_t_w = verify_v4_examples_and_matrix(root, w_p, w_sha, readonly=False)
+    rec_t_w, rc_t_w = _verify_v4_examples_test_fixture(root, w_p, w_sha, readonly=False)
     assert rc_t_w == 1 and rec_t_w["verdict"] == "FAIL"
     assert not (tamp_dir / "run_end.json").exists(), "CE-3c: stale run_end.json not unlinked on FAIL!"
   finally:

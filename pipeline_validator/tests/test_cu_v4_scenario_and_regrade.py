@@ -27,6 +27,7 @@ from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import (
   V4_PROBE_STREAMS,
   load_v4_probe_contract,
 )
+from hardware.coral_nexus.verification.checkers.cu_v4_return_check import expected_parent_tag
 from hardware.coral_nexus.verification.unit.cu import run_n1_execution as n1_run
 from pipeline_validator.cosim import abi as cn_abi, cu_capture, cu_plan
 from pipeline_validator.cosim.cu_launch import V4Launch, prepare_v4_launch
@@ -215,14 +216,22 @@ def test_resolve_v4_plan_positive_and_negative_matrix() -> None:
 
 
 def _make_synthetic_v4_fixture(
-  tmp_path: Path, *, multigen: bool = False, include_rvv: bool = True
+  tmp_path: Path, *, multigen: bool = False, include_rvv: bool = True, legacy_forged_e2: bool = False
 ) -> tuple[V4Launch, Path, dict[tuple[int, int], str], dict[tuple[int, int], CuExpected]]:
   """Build a self-consistent synthetic v4 normal/passive pair (single-gen or 64-bit multi-gen same-slot)."""
   instances = 4
   last_edge = 5
-  # Slot A at 0x0000: 2 words; Slot B at 0x1000: 2 different words.
-  word_a0, word_a1 = 0x00000013, 0x00008067
-  word_b0, word_b1 = 0x00100013, 0x00008067
+  # Slot A at 0x0000: 2 words; Slot B at 0x1000: 2 distinct words.
+  # Positive fixture executes real distinct ZVT MAC instructions (`vtfmm.alt.tvv` + `ret`) with
+  # real E2 tags, `vme_rt` returns, `stall_and_am` parent tags, and MULTI `edges.jsonl` lockstep.
+  # `legacy_forged_e2=True` preserves the original invalid `addi` forging `e2_accept` sample for
+  # explicit negative testing.
+  if legacy_forged_e2:
+    word_a0, word_a1 = 0x00000013, 0x00008067
+    word_b0, word_b1 = 0x00100013, 0x00008067
+  else:
+    word_a0, word_a1 = 0xF28810F7, 0x00008067
+    word_b0, word_b1 = 0xF29810F7, 0x00008067
   text_a = struct.pack("<2I", word_a0, word_a1)
   text_b = struct.pack("<2I", word_b0, word_b1)
   pkg_hash_a = "1" * 64
@@ -365,6 +374,8 @@ def _make_synthetic_v4_fixture(
   w1_rows: list[dict[str, Any]] = []
   stall_rows: list[dict[str, Any]] = []
   mfe_rows: list[dict[str, Any]] = []
+  edges_frontend_e2: dict[tuple[int, int], list[dict[str, Any]]] = {}
+  edges_pipeline_vmert: dict[tuple[int, int], list[dict[str, Any]]] = {}
   boundary_routes: list[dict[str, Any]] = []
   boundary_tickets: list[dict[str, Any]] = []
   expected_slots: dict[tuple[int, int], str] = {}
@@ -504,6 +515,7 @@ def _make_synthetic_v4_fixture(
 
     base_pc, w0, w1 = words_by_slot[slot]
     gen32 = gen & 0xFFFFFFFF
+    mac_tag = expected_parent_tag(ctx, gen, 0)
     for op_seq, (pc_off, word) in enumerate(((0, w0), (4, w1))):
       edge = 2 + idx + op_seq
       words = [0] * len(cn_abi.CN_RETIRE_WORD_NAMES)
@@ -536,19 +548,52 @@ def _make_synthetic_v4_fixture(
           "valid_ready": "11",
         }
       )
-    uce_rows.append(
-      {
-        "edge": 2 + idx,
-        "owner": hex_owner(ow),
-        "lane": 0,
-        "stage": "e2_accept",
-        "op_seq": 0,
-        "pc": hex(base_pc),
-        "insn_word": hex(w0),
-        "parent_tag": "0x1",
-        "valid_ready": "11",
-      }
-    )
+    if legacy_forged_e2:
+      uce_rows.append(
+        {
+          "edge": 2 + idx,
+          "owner": hex_owner(ow),
+          "lane": 0,
+          "stage": "e2_accept",
+          "op_seq": 0,
+          "pc": hex(base_pc),
+          "insn_word": hex(w0),
+          "parent_tag": "0x1",
+          "valid_ready": "11",
+        }
+      )
+    else:
+      uce_rows.append(
+        {
+          "edge": 1 + idx,
+          "owner": hex_owner(ow),
+          "lane": 0,
+          "stage": "e2_accept",
+          "op_seq": 0,
+          "pc": hex(base_pc),
+          "insn_word": None,
+          "parent_tag": hex(mac_tag),
+          "valid_ready": "11",
+        }
+      )
+      uce_rows.append(
+        {
+          "edge": 2 + idx,
+          "owner": hex_owner(ow),
+          "lane": idx,
+          "stage": "return",
+          "return_source": "vme_rt",
+          "op_seq": 0,
+          "pc": None,
+          "insn_word": None,
+          "parent_tag": hex(mac_tag),
+          "valid_ready": "11",
+        }
+      )
+      edges_frontend_e2.setdefault((1 + idx, 0), []).append(
+        {"stage": "e2", "lane": 0, "ctx_slot": ctx, "pc": base_pc, "tag": mac_tag}
+      )
+      edges_pipeline_vmert.setdefault((2 + idx, idx), []).append({"stage": "vmert", "tag": mac_tag})
     w4_rows.append(
       {
         "edge": 2 + idx,
@@ -615,27 +660,28 @@ def _make_synthetic_v4_fixture(
         },
       ]
     )
-    stall_rows.append(
-      {
-        "edge": 2 + idx,
-        "owner": hex_owner(ow),
-        "instance": idx,
-        "chain": 0,
-        "bank": 0,
-        "operand_group": 0,
-        "group_generation": "0x1",
-        "k_cursor": 0,
-        "active_mask": "0xffff",
-        "effective_work": 8,
-        "source_delivery_kind": "vrf_mac",
-        "drain_row": None,
-        "drain_word": "0x0",
-        "stall_bits": [],
-        "stall_mask": "0x0",
-        "pe_block": 0,
-        "diag_zero_or_cancel": 0,
-      }
-    )
+    stall_row: dict[str, Any] = {
+      "edge": 2 + idx,
+      "owner": hex_owner(ow),
+      "instance": idx,
+      "chain": 0,
+      "bank": 0,
+      "operand_group": 0,
+      "group_generation": "0x1",
+      "k_cursor": 0,
+      "active_mask": "0xffff",
+      "effective_work": 8,
+      "source_delivery_kind": "vrf_mac",
+      "drain_row": None,
+      "drain_word": "0x0",
+      "stall_bits": [],
+      "stall_mask": "0x0",
+      "pe_block": 0,
+      "diag_zero_or_cancel": 0,
+    }
+    if not legacy_forged_e2:
+      stall_row["parent_tag"] = hex(mac_tag)
+    stall_rows.append(stall_row)
     mfe_rows.append(
       {
         "edge": 3 + idx,
@@ -689,10 +735,11 @@ def _make_synthetic_v4_fixture(
     }
   )
 
-  # Sort task_events, retirements & probe rows monotonically.
+  # Sort task_events, retirements & probe rows monotonically (preserving intra-edge causal order).
+  stage_order = {"issue": 0, "e2_accept": 1, "return": 2, "retire": 3}
   task_events.sort(key=lambda r: int(r["cycle"]))
   retire_rows.sort(key=lambda r: int(r["edge_ordinal"]))
-  uce_rows.sort(key=lambda r: int(r["edge"]))
+  uce_rows.sort(key=lambda r: (int(r["edge"]), stage_order.get(str(r["stage"]), 9)))
   w4_rows.sort(key=lambda r: int(r["edge"]))
   stall_rows.sort(key=lambda r: int(r["edge"]))
   mfe_rows.sort(key=lambda r: int(r["edge"]))
@@ -791,23 +838,23 @@ def _make_synthetic_v4_fixture(
   ]
   for edge in range(1, last_edge + 1):
     for inst in range(instances):
-      edge_lines.append(
-        json.dumps(
-          {
-            "run": passive_run,
-            "edge": edge,
-            "tile": 0,
-            "instance": inst,
-            "owner": admissions[0]["owner"] if (edge == 2 and inst == 0) else None,
-            "phase_generation": 0,
-            "conflict": 0,
-            "compute": [],
-            "L": [],
-            "D": [],
-          },
-          sort_keys=True,
-        )
-      )
+      edge_row: dict[str, Any] = {
+        "run": passive_run,
+        "edge": edge,
+        "tile": 0,
+        "instance": inst,
+        "owner": admissions[0]["owner"] if (edge == 2 and inst == 0) else None,
+        "phase_generation": 0,
+        "conflict": 0,
+        "compute": [],
+        "L": [],
+        "D": [],
+      }
+      if (edge, inst) in edges_frontend_e2:
+        edge_row["frontend"] = edges_frontend_e2[(edge, inst)]
+      if (edge, inst) in edges_pipeline_vmert:
+        edge_row["pipeline"] = edges_pipeline_vmert[(edge, inst)]
+      edge_lines.append(json.dumps(edge_row, sort_keys=True))
   edge_lines.append(json.dumps({"complete": True, "records": last_edge * instances}, sort_keys=True))
   (passive / "edges.jsonl").write_text("\n".join(edge_lines) + "\n")
 
@@ -957,6 +1004,102 @@ def test_streaming_regrader_o1_proof_and_multigen_same_slot(
   with pytest.raises(CaptureError) as exc_mfe:
     cu_v4_regrade.regrade_v4_pair(launch, bad_mfe, oracle=None, expected_slots_by_owner=exp_slots)
   assert exc_mfe.value.verdict == "FAIL"
+
+
+def test_streaming_regrader_rejects_forged_e2_on_scalar_addi_and_return_tamper(tmp_path: Path) -> None:
+  """Original synthetic `addi` forging `e2_accept` and missing/mismatched returns MUST FAIL."""
+  # 1. Original invalid synthetic sample (`addi` + `e2_accept` with `insn_word` and `parent_tag=0x1`).
+  launch_leg, dest_leg, exp_leg, _ = _make_synthetic_v4_fixture(
+    tmp_path / "legacy_forged", multigen=True, include_rvv=True, legacy_forged_e2=True
+  )
+  with pytest.raises(CaptureError, match=r"unexpected insn_word") as exc_leg:
+    cu_v4_regrade.regrade_v4_pair(launch_leg, dest_leg, oracle=None, expected_slots_by_owner=exp_leg)
+  assert exc_leg.value.verdict == "FAIL"
+
+  # 2. Scalar `addi` forging `e2_accept` even with `insn_word=None` and valid `expected_parent_tag`.
+  launch_add, dest_add, _, _ = _make_synthetic_v4_fixture(
+    tmp_path / "scalar_forged", multigen=False, include_rvv=False, legacy_forged_e2=True
+  )
+  uce_p = dest_add / "passive/probe/uce_issue.jsonl"
+  ulines = uce_p.read_text().splitlines()
+  rebuilt = [ulines[0]]
+  for ln in ulines[1:-1]:
+    row = json.loads(ln)
+    if row["stage"] == "e2_accept":
+      ctx = row["owner"]["ctx_slot"]
+      gen = int(row["owner"]["ctx_generation"], 16)
+      row["edge"] = 1 + ctx
+      row["insn_word"] = None
+      row["parent_tag"] = hex(expected_parent_tag(ctx, gen, 0))
+    rebuilt.append(json.dumps(row, separators=(",", ":")))
+  rebuilt.append(ulines[-1])
+  # Sort event rows monotonically by (edge, stage) keeping seq contiguous.
+  stage_order = {"issue": 0, "e2_accept": 1, "return": 2, "retire": 3}
+  ev_rows = [json.loads(ln) for ln in rebuilt[1:-1]]
+  ev_rows.sort(key=lambda r: (int(r["edge"]), stage_order.get(str(r["stage"]), 9)))
+  for idx, r in enumerate(ev_rows):
+    r["seq"] = idx
+  uce_p.write_text(
+    "\n".join([rebuilt[0], *(json.dumps(r, separators=(",", ":")) for r in ev_rows), rebuilt[-1]]) + "\n"
+  )
+  with pytest.raises(CaptureError, match=r"unexpected e2_accept on scalar_nonmem") as exc_add:
+    cu_v4_regrade.regrade_v4_pair(launch_add, dest_add)
+  assert exc_add.value.verdict == "FAIL"
+
+  # 3. Valid ZVT `vtfmm` fixture with forged `parent_tag="0x1"` on `e2_accept` -> FAIL.
+  launch_ok, dest_ok, _, _ = _make_synthetic_v4_fixture(
+    tmp_path / "valid_base", multigen=False, include_rvv=False
+  )
+  assert cu_v4_regrade.regrade_v4_pair(launch_ok, dest_ok)["verdict"] == "NOT_EVALUATED"
+
+  bad_tag = tmp_path / "bad_e2_tag"
+  shutil.copytree(dest_ok, bad_tag)
+  up = bad_tag / "passive/probe/uce_issue.jsonl"
+  lines = up.read_text().splitlines()
+  for i in range(1, len(lines) - 1):
+    r = json.loads(lines[i])
+    if r["stage"] == "e2_accept":
+      r["parent_tag"] = "0x1"
+      lines[i] = json.dumps(r, separators=(",", ":"))
+      break
+  up.write_text("\n".join(lines) + "\n")
+  with pytest.raises(CaptureError, match=r"parent_tag 0x1 != expected") as exc_tag:
+    cu_v4_regrade.regrade_v4_pair(launch_ok, bad_tag)
+  assert exc_tag.value.verdict == "FAIL"
+
+  # 4. Valid ZVT `vtfmm` missing its `vme_rt` return before retire -> FAIL.
+  no_ret = tmp_path / "missing_vmert"
+  shutil.copytree(dest_ok, no_ret)
+  up = no_ret / "passive/probe/uce_issue.jsonl"
+  lines = up.read_text().splitlines()
+  kept = [json.loads(ln) for ln in lines[1:-1] if json.loads(ln)["stage"] != "return"]
+  for i, r in enumerate(kept):
+    r["seq"] = i
+  tr = json.loads(lines[-1])
+  tr["records"] = len(kept)
+  rebuilt_no_ret = [
+    lines[0],
+    *(json.dumps(r, separators=(",", ":")) for r in kept),
+    json.dumps(tr, separators=(",", ":")),
+  ]
+  up.write_text("\n".join(rebuilt_no_ret) + "\n")
+  with pytest.raises(CaptureError, match=r"missing vme_rt return") as exc_nr:
+    cu_v4_regrade.regrade_v4_pair(launch_ok, no_ret)
+  assert exc_nr.value.verdict == "FAIL"
+
+  # 5. Valid ZVT `vtfmm` missing `stall_and_am` parent_tag cross-stream match -> FAIL.
+  no_stall_tag = tmp_path / "missing_stall_tag"
+  shutil.copytree(dest_ok, no_stall_tag)
+  sp = no_stall_tag / "passive/probe/stall_and_am.jsonl"
+  slines = sp.read_text().splitlines()
+  for i in range(1, len(slines) - 1):
+    sr = json.loads(slines[i])
+    sr.pop("parent_tag", None)
+    slines[i] = json.dumps(sr, separators=(",", ":"))
+  sp.write_text("\n".join(slines) + "\n")
+  with pytest.raises(CaptureError, match=r"absent from stall_and_am") as exc_st:
+    cu_v4_regrade.regrade_v4_pair(launch_ok, no_stall_tag)
+  assert exc_st.value.verdict == "FAIL"
 
 
 @pytest.mark.parametrize(

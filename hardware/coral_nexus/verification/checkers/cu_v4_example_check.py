@@ -22,7 +22,7 @@ import resource
 import struct
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,7 @@ from hardware.coral_nexus.verification.checkers.cu_v4_probe_check import (
   iter_v4_probe_stream,
 )
 from hardware.coral_nexus.verification.checkers.cu_v4_regrade import _FRAME_CPU_BASE
+from hardware.coral_nexus.verification.checkers.cu_v4_w4_evidence import W4CompletedTxn, verify_w4_capture
 from hardware.coral_nexus.verification.checkers.rvv_at06_check import (
   _UOP_HEADER_KEYS,
   _UOP_ROW_KEYS,
@@ -3617,8 +3618,12 @@ def verify_ex5_matmul_add_matmul(
   if require_all_four_instances and len(owners) == 2 and all_active_instances != {0, 1, 2, 3}:
     fail(f"Ex5 dual expected all 4 physical VME instances {{0,1,2,3}}, got {sorted(all_active_instances)}")
 
-  # Stage 2 PRELOAD provenance & R04/R18 PE A-operand + chain verification from stall_and_am.jsonl.
+  # Stage 2 PRELOAD provenance & R04/R18 PE A/B + preload_l_write verification from stall_and_am.jsonl.
   preload_fills_by_owner: dict[tuple[int, int], Counter[str]] = {p: Counter() for p in owners}
+  preload_l_pending: dict[
+    tuple[tuple[int, int], int, int, str, int, str], deque[tuple[int, list[int]]]
+  ] = {}
+  preload_l_words: dict[tuple[tuple[int, int], int, str, int, str], tuple[int, ...]] = {}
   for row in iter_v4_probe_stream(
     probe_dir / "stall_and_am.jsonl",
     stream="stall_and_am",
@@ -3633,6 +3638,31 @@ def verify_ex5_matmul_add_matmul(
         pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
         pk = str(row.get("producer_kind", ""))
         preload_fills_by_owner[pair][pk] += 1
+        slock_f = int(row["source_lock_id"])
+        pside_f = str(row["preload_side"])
+        lkey = (pair, int(row["instance"]), int(row["chain"]), pk, slock_f, pside_f)
+        preload_l_pending.setdefault(lkey, deque()).append((int(row["edge"]), []))
+      continue
+    if sdk == "preload_l_write":
+      if stage2_preload:
+        pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
+        pk = str(row.get("producer_kind", ""))
+        slock_w = int(row["source_lock_id"])
+        pside_w = str(row["preload_side"])
+        lkey = (pair, int(row["instance"]), int(row["chain"]), pk, slock_w, pside_w)
+        q_l = preload_l_pending.get(lkey)
+        if not q_l:
+          fail(f"R04 orphan stall_and_am preload_l_write at edge {row['edge']} for {lkey}")
+        fill_edge, words_acc = q_l[0]
+        words_acc.append(_parse_int_or_hex(row["drain_word"], "stall_and_am.drain_word"))
+        if len(words_acc) == 8:
+          q_l.popleft()
+          if not q_l:
+            del preload_l_pending[lkey]
+          l_done_key = (pair, fill_edge, pk, slock_w, pside_w)
+          if l_done_key in preload_l_words:
+            fail(f"R04 duplicate stall_and_am preload_l_write sequence for {l_done_key}")
+          preload_l_words[l_done_key] = tuple(words_acc)
       continue
     if sdk in ("vrf_mac", "preload_mac") and row.get("parent_tag") is not None:
       pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "stall_and_am.owner")
@@ -3660,6 +3690,8 @@ def verify_ex5_matmul_add_matmul(
         if isinstance(row.get("pe_b"), list) and len(row["pe_b"]) >= 8:
           stage2_stall_pe_b[pk_s] = tuple(int(x) for x in row["pe_b"][:8])
   if stage2_preload:
+    if preload_l_pending:
+      fail(f"R04 incomplete stall_and_am preload_l_write sequences: {len(preload_l_pending)}")
     for pair in sorted(owners):
       if (
         preload_fills_by_owner[pair]["local_frame"] != 64
@@ -3765,8 +3797,7 @@ def verify_ex5_matmul_add_matmul(
       lay["lengths"]["T"] = 1024
       lay["lengths"]["TK"] = 1024
 
-  # 7. Full 512-element end-to-end W4 payload + cross-path ordering verification.
-  pending_reqs: dict[tuple[tuple[int, int], str, str], tuple[int, bool, int, int, bytes]] = {}
+  # 7. Full 512-element end-to-end W4 physical + cross-path ordering verification (shared R04/R24 engine).
   # Per-element records [owner][512]: elem_idx = 256*b + 16*m + n (C/D/T/Y) or 16*k + m (TK).
   c_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
     p: [[] for _ in range(512)] for p in owners
@@ -3789,13 +3820,16 @@ def verify_ex5_matmul_add_matmul(
   tk_reads: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
     p: [[] for _ in range(512)] for p in owners
   }
+  w_reads: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
+    p: [[] for _ in range(1024)] for p in owners
+  }
   y_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
     p: [[] for _ in range(512)] for p in owners
   }
   y_reads: dict[tuple[int, int], list[list[tuple[int, int]]]] = {
     p: [[] for _ in range(512)] for p in owners
   }
-  # wide 64B = 16 FP32 words: [owner][16] -> list of (req_edge, rsp_edge, u32_val)
+  # wide 64B = 16 FP32 words: [owner][16] -> list of (req_edge, vis_or_rsp_edge, u32_val)
   wide_writes: dict[tuple[int, int], list[list[tuple[int, int, int]]]] = {
     p: [[] for _ in range(16)] for p in owners
   }
@@ -3816,174 +3850,119 @@ def verify_ex5_matmul_add_matmul(
   w_preload_locks: dict[tuple[int, int], set[int]] = {p: set() for p in owners}
   w_preload_closes: dict[tuple[int, int], int] = dict.fromkeys(owners, 0)
 
-  bank_writes_by_req: dict[tuple[tuple[int, int], int], list[tuple[int, int, bytes]]] = defaultdict(list)
+  def _require_read_prod(txn: W4CompletedTxn, byte_offs: Sequence[int], want_prod: str, label: str) -> None:
+    for bo in byte_offs:
+      sh = txn.read_producers.get(bo)
+      if sh is None or sh.producer_insn != want_prod:
+        got = None if sh is None else sh.producer_insn
+        fail(
+          f"R04 {label} read provenance mismatch owner ({txn.owner[1]},{txn.owner[2]}) "
+          f"op_seq=0x{txn.op_seq:x} cpu_addr=0x{txn.cpu_addr + bo:x} edge={txn.rsp_edge}: "
+          f"producer={got!r} != expected {want_prod!r}"
+        )
 
-  for row in iter_v4_probe_stream(
-    probe_dir / "w4_payload.jsonl",
-    stream="w4_payload",
-    request_bounds=probe_req["streams"]["w4_payload"],
-    run=passive_run,
-    instances=instances,
-    last_edge=last_edge,
-  ):
-    pkind = str(row["path_kind"])
-    if pkind == "bank_write":
-      pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
-      breq = int(str(row["req_id"]), 16)
-      bw_en = int(str(row["byte_enable"]), 16)
-      bw_hex = str(row.get("payload_hex", ""))
-      bw_bytes = bytes.fromhex(bw_hex) if bw_hex else b""
-      bank_writes_by_req[(pair, breq >> 16)].append((int(row["addr"]), bw_en, bw_bytes))
-      continue
-    if pkind not in ("vec_req", "vec_rsp", "scalar_req", "scalar_rsp"):
-      continue
-    pair = _resolve_owner(row["owner"], owners, owners_lo32, owners_lo16, "w4_payload.owner")
-    channel = "vec" if pkind.startswith("vec_") else "scalar"
-    req_id = str(row["req_id"])
-    edge = int(row["edge"])
-    rkey = (pair, channel, req_id)
-
-    if pkind in ("vec_req", "scalar_req"):
-      if rkey in pending_reqs:
-        fail(f"w4_payload owner {pair}: duplicate in-flight {pkind} req_id={req_id} at edge {edge}")
-      be = int(str(row["byte_enable"]), 16)
-      bm = int(str(row["byte_mask"]), 16)
-      is_write = be != 0
-      mask = be if is_write else bm
-      addr = int(row["addr"])
-      phex = str(row.get("payload_hex", ""))
-      wbytes = bytes.fromhex(phex) if (is_write and phex) else b""
-      pending_reqs[rkey] = (edge, is_write, addr, mask, wbytes)
-      continue
-
-    if int(row.get("resp_status", 0)) != 0:
-      fail(f"w4_payload owner {pair}: {pkind} non-zero resp_status={row['resp_status']} at edge {edge}")
-    latched = pending_reqs.pop(rkey, None)
-    if latched is None:
-      fail(f"w4_payload owner {pair}: unmatched {pkind} req_id={req_id} at edge {edge}")
-    req_edge, is_write, addr, mask, wbytes = latched
-    want_vis = 1 if is_write else 0
-    if int(row.get("visible", -1)) != want_vis:
-      fail(f"w4_payload owner {pair}: {pkind} visible={row.get('visible')} != {want_vis}")
-    if edge < req_edge:
-      fail(f"w4_payload owner {pair}: {pkind} rsp_edge {edge} < req_edge {req_edge}")
-    if addr < _FRAME_CPU_BASE:
-      continue
-    foff_base = addr - _FRAME_CPU_BASE
+  def _on_ex5_txn(txn: W4CompletedTxn) -> None:
+    pair = (txn.owner[1], txn.owner[2])
+    if pair not in owners:
+      fail(f"w4_payload unexpected owner {pair} outside admitted {sorted(owners)}")
+    foff_base = txn.cpu_addr - _FRAME_CPU_BASE
     lay = slot_layouts[slot_by_owner[pair]]
     offs = lay["offsets"]
     has_wide = bool(lay["has_wide"])
-    phex = str(row.get("payload_hex", ""))
-    rbytes = bytes.fromhex(phex) if ((not is_write) and phex) else b""
-    payload_bytes = wbytes if is_write else rbytes
-    if is_write:
-      req_id_int = int(req_id, 16)
-      bws = bank_writes_by_req.get((pair, req_id_int >> 8))
-      if not bws:
-        fail(
-          f"R04 missing w4_payload bank_write for owner {pair} {channel} req_id={req_id} "
-          f"addr=0x{addr:x} at edge {edge}"
-        )
-      line_off = addr & 31
-      matched_bw = False
-      for _bw_addr, bw_en, bw_bytes in bws:
-        if len(bw_bytes) < 32:
-          continue
-        active_pos = [j for j in range(32) if (mask >> j) & 1]
-        if all(
-          ((bw_en >> (line_off + j)) & 1) == 1
-          and j < len(payload_bytes)
-          and (line_off + j) < len(bw_bytes)
-          and bw_bytes[line_off + j] == payload_bytes[j]
-          for j in active_pos
-        ):
-          matched_bw = True
-          break
-      if not matched_bw:
-        fail(
-          f"w4_payload bank_write mismatch for owner {pair} {channel} req_id={req_id} "
-          f"addr=0x{addr:x} at edge {edge}"
-        )
+    req_edge = txn.req_edge
+    rsp_edge = txn.rsp_edge
+    vis_edge = txn.store_vis_edge if txn.is_write else rsp_edge
+    assert vis_edge is not None
+    payload_bytes = txn.payload_bytes
+    mask = txn.mask
 
-    if channel == "scalar":
-      bc = mask.bit_count()
-      # Check immutable inputs A, B, D, W
+    if txn.channel == "scalar":
+      bc = len(payload_bytes)
       for inp_name, inp_len in (("A", 1024), ("B", 2048), ("D", 1024), ("W", 2048)):
         ioff = offs[inp_name]
         if foff_base < ioff + inp_len and ioff < foff_base + bc:
-          if is_write:
+          if txn.is_write:
             fail(f"owner {pair}: illegal scalar write to immutable input {inp_name} at Frame {foff_base}")
       if bc == 2:
-        if len(payload_bytes) < 2:
-          fail(f"w4_payload owner {pair}: scalar 2B missing payload at edge {edge}")
-        u16_val = int.from_bytes(payload_bytes[:2], "little")
-        if not is_write and offs["D"] <= foff_base < offs["D"] + 1024:
-          d_reads[pair][(foff_base - offs["D"]) // 2].append((req_edge, edge, u16_val, "scalar"))
-        elif not is_write and offs["T"] <= foff_base < offs["T"] + 1024:
-          t_reads[pair][(foff_base - offs["T"]) // 2].append((req_edge, edge, u16_val, "scalar"))
-        elif is_write and offs["TK"] <= foff_base < offs["TK"] + 1024:
-          tk_writes[pair][(foff_base - offs["TK"]) // 2].append((req_edge, edge, u16_val, "scalar"))
-        elif is_write and (
+        u16_val = int.from_bytes(payload_bytes, "little")
+        if not txn.is_write and offs["D"] <= foff_base < offs["D"] + 1024:
+          _require_read_prod(txn, (0, 1), "mfe", "D_lhu")
+          d_reads[pair][(foff_base - offs["D"]) // 2].append((req_edge, rsp_edge, u16_val, "scalar"))
+        elif not txn.is_write and offs["T"] <= foff_base < offs["T"] + 1024:
+          _require_read_prod(txn, (0, 1), "vse16", "T_lhu")
+          t_reads[pair][(foff_base - offs["T"]) // 2].append((req_edge, rsp_edge, u16_val, "scalar"))
+        elif txn.is_write and offs["TK"] <= foff_base < offs["TK"] + 1024:
+          tk_writes[pair][(foff_base - offs["TK"]) // 2].append((req_edge, vis_edge, u16_val, "scalar"))
+        elif txn.is_write and (
           offs["C"] <= foff_base < offs["C"] + 1024 or offs["Y"] <= foff_base < offs["Y"] + 1024
         ):
           fail(f"w4_payload owner {pair}: unexpected scalar 2B write at Frame {foff_base}")
       elif bc == 4 and has_wide and offs["wide"] <= foff_base < offs["wide"] + 64:
-        if len(payload_bytes) < 4:
-          fail(f"w4_payload owner {pair}: scalar 4B wide missing payload at edge {edge}")
-        u32_val = int.from_bytes(payload_bytes[:4], "little")
+        u32_val = int.from_bytes(payload_bytes, "little")
         w_idx = (foff_base - offs["wide"]) // 4
-        if is_write:
-          wide_writes[pair][w_idx].append((req_edge, edge, u32_val))
+        if txn.is_write:
+          wide_writes[pair][w_idx].append((req_edge, vis_edge, u32_val))
         else:
           fail(f"w4_payload owner {pair}: unexpected scalar read from wide at Frame {foff_base}")
-      continue
+      return
 
     # Vector channel (`vec_req`/`vec_rsp`, 32B-aligned addr + bitmask `mask`).
     active_b = [b for b in range(32) if (mask >> b) & 1]
-    if not active_b:
-      continue
-    # Check immutable external inputs A, B, D, W first.
     for b in active_b:
       boff = foff_base + b
       if offs["A"] <= boff < offs["A"] + 1024:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input A at Frame {boff}")
+        _require_read_prod(txn, (b,), "mfe", "A_vec")
         a_read_bytes[pair] += 1
       elif offs["B"] <= boff < offs["B"] + 1024:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input B0 at Frame {boff}")
+        _require_read_prod(txn, (b,), "mfe", "B0_vec")
         b0_read_bytes[pair] += 1
       elif offs["B"] + 1024 <= boff < offs["B"] + 2048:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input B1 at Frame {boff}")
+        _require_read_prod(txn, (b,), "mfe", "B1_vec")
         b1_read_bytes[pair] += 1
       elif offs["D"] <= boff < offs["D"] + 1024:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input D at Frame {boff}")
       elif offs["W"] <= boff < offs["W"] + 1024:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input W0 at Frame {boff}")
+        _require_read_prod(txn, (b,), "mfe", "W0_vec")
         w0_read_bytes[pair] += 1
       elif offs["W"] + 1024 <= boff < offs["W"] + 2048:
-        if is_write:
+        if txn.is_write:
           fail(f"owner {pair}: illegal vec write to immutable input W1 at Frame {boff}")
+        _require_read_prod(txn, (b,), "mfe", "W1_vec")
         w1_read_bytes[pair] += 1
 
-    # Stage 2 PRELOAD provenance check on full 32B `vec_rsp` rows for TK and W.
-    if stage2_preload and not is_write and mask == 0xFFFFFFFF:
+    # Stage 2 PRELOAD provenance + 8-word `preload_l_write` consumer parity on full 32B `vec_rsp`.
+    if stage2_preload and not txn.is_write and mask == 0xFFFFFFFF:
+      rsp_row = txn.rsp_row
       if offs["TK"] <= foff_base < offs["TK"] + 1024:
-        pk_row = str(row.get("producer_kind", ""))
-        pside = row.get("preload_side")
-        mtxn_str = str(row.get("move_txn", ""))
-        slock = row.get("source_lock_id")
+        pk_row = str(rsp_row.get("producer_kind", ""))
+        pside = rsp_row.get("preload_side")
+        mtxn_str = str(rsp_row.get("move_txn", ""))
+        slock = rsp_row.get("source_lock_id")
         if pk_row != "local_frame" or pside != "A" or mtxn_str != "0x0" or type(slock) is not int:
           fail(
-            f"local_tk_and_external_w_producer_confused: owner {pair} TK preload row at edge {edge} "
+            f"local_tk_and_external_w_producer_confused: owner {pair} TK preload row at edge {rsp_edge} "
             f"got producer_kind={pk_row!r}, side={pside!r}, move_txn={mtxn_str!r}, lock={slock!r}"
+          )
+        l_words = preload_l_words.pop((pair, rsp_edge, pk_row, slock, str(pside)), None)
+        if l_words is None:
+          fail(f"R04 missing stall_and_am preload_l_write for TK vec_rsp owner {pair} edge {rsp_edge}")
+        if struct.unpack("<8I", payload_bytes) != l_words:
+          fail(
+            f"R04 TK preload_l_write mismatch owner {pair} edge {rsp_edge} addr=0x{txn.cpu_addr:x}: "
+            f"vec_rsp {struct.unpack('<8I', payload_bytes)} != preload_l_write {l_words}"
           )
         tk_preload_rows[pair] += 1
         tk_preload_locks[pair].add(slock)
-        if int(row.get("last_reader_close", 0)) == 1:
+        if int(rsp_row.get("last_reader_close", 0)) == 1:
           if tk_preload_rows[pair] != 64:
             fail(
               f"local_tk_and_external_w_producer_confused: owner {pair} TK last_reader_close "
@@ -3991,10 +3970,10 @@ def verify_ex5_matmul_add_matmul(
             )
           tk_preload_closes[pair] += 1
       elif offs["W"] <= foff_base < offs["W"] + 2048:
-        pk_row = str(row.get("producer_kind", ""))
-        pside = row.get("preload_side")
-        mtxn_raw = row.get("move_txn")
-        slock = row.get("source_lock_id")
+        pk_row = str(rsp_row.get("producer_kind", ""))
+        pside = rsp_row.get("preload_side")
+        mtxn_raw = rsp_row.get("move_txn")
+        slock = rsp_row.get("source_lock_id")
         mtxn_val = _parse_int_or_hex(mtxn_raw, "w4_payload.move_txn") if mtxn_raw is not None else -1
         if (
           pk_row != "external_move"
@@ -4003,30 +3982,39 @@ def verify_ex5_matmul_add_matmul(
           or type(slock) is not int
         ):
           fail(
-            f"local_tk_and_external_w_producer_confused: owner {pair} W preload row at edge {edge} "
+            f"local_tk_and_external_w_producer_confused: owner {pair} W preload row at edge {rsp_edge} "
             f"got producer_kind={pk_row!r}, side={pside!r}, move_txn={mtxn_raw!r} "
             f"(expected 0x{w_move_txn[pair]:x}), lock={slock!r}"
+          )
+        l_words = preload_l_words.pop((pair, rsp_edge, pk_row, slock, str(pside)), None)
+        if l_words is None:
+          fail(f"R04 missing stall_and_am preload_l_write for W vec_rsp owner {pair} edge {rsp_edge}")
+        if struct.unpack("<8I", payload_bytes) != l_words:
+          fail(
+            f"R04 W preload_l_write mismatch owner {pair} edge {rsp_edge} addr=0x{txn.cpu_addr:x}: "
+            f"vec_rsp {struct.unpack('<8I', payload_bytes)} != preload_l_write {l_words}"
           )
         if foff_base < offs["W"] + 1024:
           w0_preload_rows[pair] += 1
         else:
           w1_preload_rows[pair] += 1
         w_preload_locks[pair].add(slock)
-        if int(row.get("last_reader_close", 0)) == 1:
+        if int(rsp_row.get("last_reader_close", 0)) == 1:
           w_preload_closes[pair] += 1
 
     # Decode 4B FP32 reads on `wide` (vle32.v) when present.
-    if has_wide and not is_write and offs["wide"] <= foff_base < offs["wide"] + 64:
+    if has_wide and not txn.is_write and offs["wide"] <= foff_base < offs["wide"] + 64:
       for b in range(0, 32, 4):
         if ((mask >> b) & 0xF) != 0xF:
           continue
         boff = foff_base + b
         if offs["wide"] <= boff < offs["wide"] + 64:
+          _require_read_prod(txn, (b, b + 1, b + 2, b + 3), "sw", "wide_vle32")
           u32_val = int.from_bytes(payload_bytes[b : b + 4], "little")
-          wide_reads[pair][(boff - offs["wide"]) // 4].append((req_edge, edge, u32_val))
-      continue
+          wide_reads[pair][(boff - offs["wide"]) // 4].append((req_edge, rsp_edge, u32_val))
+      return
 
-    # Decode 2B BF16 halfwords for C, D (alt-layout), T, TK, Y.
+    # Decode 2B BF16 halfwords for C, D (alt-layout), T, TK, W, Y.
     for b in range(0, 32, 2):
       if ((mask >> b) & 0x3) != 0x3:
         continue
@@ -4034,30 +4022,51 @@ def verify_ex5_matmul_add_matmul(
       u16_val = int.from_bytes(payload_bytes[b : b + 2], "little")
       if offs["C"] <= boff < offs["C"] + 1024:
         idx = (boff - offs["C"]) // 2
-        (c_writes if is_write else c_reads)[pair][idx].append((req_edge, edge, u16_val))
-      elif (not is_write) and offs["D"] <= boff < offs["D"] + 1024:
-        d_reads[pair][(boff - offs["D"]) // 2].append((req_edge, edge, u16_val, "vec"))
+        if txn.is_write:
+          c_writes[pair][idx].append((req_edge, vis_edge, u16_val))
+        else:
+          _require_read_prod(txn, (b, b + 1), "vse16", "C_vle16")
+          c_reads[pair][idx].append((req_edge, rsp_edge, u16_val))
+      elif (not txn.is_write) and offs["D"] <= boff < offs["D"] + 1024:
+        _require_read_prod(txn, (b, b + 1), "mfe", "D_vle16")
+        d_reads[pair][(boff - offs["D"]) // 2].append((req_edge, rsp_edge, u16_val, "vec"))
       elif offs["T"] <= boff < offs["T"] + 1024:
         idx = (boff - offs["T"]) // 2
-        if is_write:
-          t_writes[pair][idx].append((req_edge, edge, u16_val))
+        if txn.is_write:
+          t_writes[pair][idx].append((req_edge, vis_edge, u16_val))
         else:
-          t_reads[pair][idx].append((req_edge, edge, u16_val, "vec"))
+          _require_read_prod(txn, (b, b + 1), "vse16", "T_vle16")
+          t_reads[pair][idx].append((req_edge, rsp_edge, u16_val, "vec"))
       elif offs["TK"] <= boff < offs["TK"] + 1024:
         idx = (boff - offs["TK"]) // 2
-        if is_write:
-          tk_writes[pair][idx].append((req_edge, edge, u16_val, "vec"))
+        if txn.is_write:
+          tk_writes[pair][idx].append((req_edge, vis_edge, u16_val, "vec"))
         else:
-          tk_reads[pair][idx].append((req_edge, edge, u16_val))
+          _require_read_prod(txn, (b, b + 1), "sh", "TK_vle16")
+          tk_reads[pair][idx].append((req_edge, rsp_edge, u16_val))
+      elif (not txn.is_write) and offs["W"] <= boff < offs["W"] + 2048:
+        idx = (boff - offs["W"]) // 2
+        w_reads[pair][idx].append((req_edge, rsp_edge, u16_val))
       elif offs["Y"] <= boff < offs["Y"] + 1024:
         idx = (boff - offs["Y"]) // 2
-        if is_write:
-          y_writes[pair][idx].append((req_edge, edge, u16_val))
+        if txn.is_write:
+          y_writes[pair][idx].append((req_edge, vis_edge, u16_val))
         else:
-          y_reads[pair][idx].append((req_edge, edge))
+          y_reads[pair][idx].append((req_edge, rsp_edge))
 
-  if pending_reqs:
-    fail(f"w4_payload: {len(pending_reqs)} unclosed pending req(s) at EOF")
+  verify_w4_capture(
+    passive,
+    instances=instances,
+    last_edge=last_edge,
+    run_id=passive_run,
+    probe_req=probe_req,
+    window=window,
+    boundary=boundary,
+    require_uce_issue=True,
+    on_txn=_on_ex5_txn,
+  )
+  if stage2_preload and preload_l_words:
+    fail(f"R04 {len(preload_l_words)} unmatched stall_and_am preload_l_write row(s) without W4 vec_rsp")
 
   # Verify ALL 512 elements per owner across C -> D(+wide) -> T -> TK -> Stage 2 compute -> Y!
   bookmark_coords = ((0, 0), (15, 31), (0, 15), (0, 16), (3, 19))
@@ -4130,6 +4139,13 @@ def verify_ex5_matmul_add_matmul(
       fail(
         f"owner {pair}: Stage 2 W read bytes ({w0_read_bytes[pair]}, {w1_read_bytes[pair]}) != (1024, 1024)"
       )
+    for w_elem_idx in range(1024):
+      wr_list = w_reads[pair][w_elem_idx]
+      if len(wr_list) != 1 or wr_list[0][2] != exp_w[w_elem_idx]:
+        fail(
+          f"R04 W read mismatch owner {pair} elem={w_elem_idx}: "
+          f"got {wr_list} != expected 0x{exp_w[w_elem_idx]:04x}"
+        )
 
     if stage2_preload:
       if (

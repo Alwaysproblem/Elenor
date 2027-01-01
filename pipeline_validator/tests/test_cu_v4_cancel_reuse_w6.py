@@ -552,3 +552,69 @@ def test_checker_partial_slot_reused_slots_count_and_echo7_schema_valid() -> Non
   assert adm.stats["last_use_rejected"] == 1
   assert t2.last_use_locked is False
   assert adm.cu_budget_snapshot(0) == snap_before
+
+
+def test_checker_r02_mark_self_attestation_and_nonzero_mark_and_wait_guards() -> None:
+  """R02: reject self-attested MARK, support verified non-zero MARK, and enforce WAIT/abort/state guards."""
+  # 1. Self-attested MARK_EVENTS (`fake_mark`: setting both pending_to_reset and expected_pending_to_reset)
+  rep = copy.deepcopy(_valid_report(4))
+  rep["reset_phases"][3]["pending_to_reset"] = 2
+  rep["reset_phases"][3]["expected_pending_to_reset"] = 2
+  with pytest.raises(CaptureError, match="self-attested MARK_EVENTS expected_pending_to_reset"):
+    check_v4_cancel_reset_reuse(rep)
+
+  # Even with pending_to_reset == 0, smuggled expected_pending_to_reset is rejected.
+  rep = copy.deepcopy(_valid_report(4))
+  rep["reset_phases"][3]["expected_pending_to_reset"] = 0
+  with pytest.raises(CaptureError, match="self-attested MARK_EVENTS expected_pending_to_reset"):
+    check_v4_cancel_reset_reuse(rep)
+
+  # 2. Genuine non-zero MARK_EVENTS passes ONLY when caller supplies reconstructed expected_mark_pending
+  #    and Gen-1 owner marked_reset sums to it.
+  rep = copy.deepcopy(_valid_report(4))
+  rep["reset_phases"][3]["pending_to_reset"] = 2
+  rep["gen1_owners"][0]["marked_reset"] = 2
+  assert check_v4_cancel_reset_reuse(rep, expected_mark_pending=2)["verdict"] == "PASS"
+
+  # Without matching expected_mark_pending (default 0) -> FAIL.
+  with pytest.raises(CaptureError, match="pending_to_reset=2 != expected 0"):
+    check_v4_cancel_reset_reuse(rep)
+
+  # With mismatched Gen-1 marked_reset sum -> FAIL.
+  rep_bad_sum = copy.deepcopy(rep)
+  rep_bad_sum["gen1_owners"][0]["marked_reset"] = 1
+  with pytest.raises(CaptureError, match="marked_reset sum=1 != MARK_EVENTS pending_to_reset=2"):
+    check_v4_cancel_reset_reuse(rep_bad_sum, expected_mark_pending=2)
+
+  # 3. Gen-2 cancelled/error actions are forbidden.
+  rep = copy.deepcopy(_valid_report(4))
+  rep["gen2_owners"][0]["completed"] = 5
+  rep["gen2_owners"][0]["confirmed_cancelled"] = 1
+  with pytest.raises(CaptureError, match="Gen 2 owner has cancelled/error actions"):
+    check_v4_cancel_reset_reuse(rep)
+
+  # 4. R02 owner-level WAIT/abort/freeze-state/cross-stream violation flags all fail closed.
+  for fld, msg in (
+    ("bad_wait_state_count", "WAIT release w6_state"),
+    ("missing_wait_count", "missing WAIT release"),
+    ("missing_abort_count", "missing closure task_abort"),
+    ("bad_terminal_state_count", "terminal state violates freeze boundary"),
+    ("terminal_mismatch_count", "cross-stream alloc/terminal/closure mismatch"),
+  ):
+    rep = copy.deepcopy(_valid_report(4))
+    rep["gen1_owners"][0][fld] = 1
+    with pytest.raises(CaptureError, match=msg):
+      check_v4_cancel_reset_reuse(rep)
+
+  # 5. Invalid replayed_mem_rsp_header (wrong generation or out-of-Gen-1 edge) -> FAIL.
+  rep = copy.deepcopy(_valid_report(4))
+  rep["late_echoes"]["replayed_mem_rsp_header"] = {
+    "edge": 900,
+    "txn_id": 1,
+    "slice_id": 0,
+    "binding_generation": 1,
+    "visibility": 0,
+    "status": 0,
+  }
+  with pytest.raises(CaptureError, match="replayed_mem_rsp_header"):
+    check_v4_cancel_reset_reuse(rep)
