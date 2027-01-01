@@ -1,8 +1,10 @@
 # Coral Nexus 单 Tile 多 VME 自主执行设计
 
-**v0 · 2026-12-31 · C8 与带宽修订稿**　[需求、优先级与 A01…A20 验收矩阵](VME_Autonomous_Execution_Requirements_v0.md) · [取证树 a5d8839a](https://github.com/Alwaysproblem/Elenor/tree/a5d8839a2e0812e76a183d2f5709547dc81ff70a)
+**v0 · 2027-01-01 · 访谈复审稿**　[需求、优先级与 A01…A28 验收矩阵](VME_Autonomous_Execution_Requirements_v0.md) · [取证树 682838df](https://github.com/Alwaysproblem/Elenor/tree/682838dfbccf3905cabfbc7452dada5af83755bc)
 
-**设计建议**　保留 VME 的外积计算和本地 FP32 累加。UCE 按程序顺序提交逻辑链，Cluster 分配物理资源并仲裁共享端口，每台 VME 独立推进装入、乘加、排空。读请求可按条件合并，迟到者可单独读取。输出在 AM 读出端执行保序窄化和有限后处理，随后按目标布局写入 Frame。实现先保证无需任何复用也能完成。
+**评审结论。** 采纳[访谈](../../review/VME_Autonomous_Execution_Interview_v0.md)的静态分块、按指令分时、两级自动共享和私有输出。保留 Cluster 与每台 VME 的 Local Scheduler。UCE 下发的是有界矩阵指令和独立搬运，不指定物理实例。PE 仅在矩阵指令结束时换链，长链保持原 VME 和 AM。末条指令自动窄化、排布并写私有 Frame。MFE 拼到 L2，父级决定能否发布。
+
+**关键前提。** 一条指令一旦开始就不能让出 PE，因此必须能独立取完本条所需输入。共享对象必须能跨首个请求者的退出而存活。只凭正确的汇编、相同的地址或私有 Frame 都无法确保这两件事。下文的整条输入就绪、共享租约、父级覆盖检查是本稿提出的实现约束。对照 [访谈引用的原稿](https://github.com/Alwaysproblem/Elenor/blob/682838dfbccf3905cabfbc7452dada5af83755bc/design/coral_nexus_compute_utilization/VME_Autonomous_Execution_Design_v0.md) 时以当时行号为准。
 
 **本次选型。** 主档 C8/N4 将 8 份 UCE 执行状态交给一个前端轮转，在 4 台 VME 的 8 个 AM 槽中保留至多 8 条链。每实例用 256 bit/沿装入 Operand、128 bit/沿读出 AM。Tile 共享 4×256 bit 读和 1×256 bit 写的矩阵 Frame 通路。以 K=32 的四路独立 GEMM 定宽，不预支组播收益。第 6 节给出带宽下界、可复核的 bank 安排和 PPA 取舍。C8 是新目标，原有 C2 provider 继续按其版本工作。
 
@@ -24,50 +26,40 @@
 ### 1.2 三种执行边界
 
 - **基线**保留 [V4 policy](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml)、[控制与观察合同](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml)、[双槽执行表](../../hardware/coral_nexus/protocol/cu_exec_v4.json) 及所有现有消费关系。旧 SELECT 仅授权其紧邻的矩阵父指令。N=1 走独立 PC 窗口，N≥2 保留显式选择。
-- **自主执行候选**引入版本化的段与块请求。C2 对照的第一种物理映射继续使用整组独占的实例池及现有 W1 限额。先把每个 Task 的最大并发需求一次性兑现，允许已授予实例内不同 bank 做流水。按需选择完整软件回退程序。
-- **C8/N4 主档**要求支持一个物理实例的两个 AM 分属不同 owner，按安全边界仲裁 PE。必须同时重做实例所有权、W1 预算、W3 路由、W4 授权与 W6 终态证明。不能仅将现有 one-hot 掩码改成多位。跨 Context 数据复用另有权限判断，与 PE 分时互不蕴含。
+- **自主执行候选**引入版本化的矩阵指令与内含的写回请求。C2 对照的第一种物理映射继续使用整组独占的实例池及现有 W1 限额。先把每个 Task 的最大并发需求一次性兑现，允许已授予实例内不同 bank 做流水。按需选择完整软件回退程序。
+- **C8/N4 主档**要求支持一个物理实例的两个 AM 分属不同 owner，按矩阵指令边界仲裁 PE。必须同时重做实例所有权、W1 预算、W3 路由、W4 授权与 W6 终态证明。不能仅将现有 one-hot 掩码改成多位。跨 Context 数据复用另有权限判断，与 PE 分时互不蕴含。
 
-系统集成沿用 [主规格第 13 节](../ELENOR_Architecture_Design_v1.md#L1373-L1517) 的 Frame、生命周期和 descriptor patch 分工。本文只覆盖单 Tile。跨 Tile 共享与归约是 Group 侧后续议题。
+系统集成沿用 [主规格第 13 节](../ELENOR_Architecture_Design_v1.md#L1373-L1517) 的 Frame、生命周期和 descriptor patch 分工。计算与共享域仅覆盖单 Tile。父级服务需新增租约及发布接口，不能假定现有 Group 已支持。跨 Tile 共享与归约是 Group 侧后续议题。
 
 ### 1.3 C8 可复用的边界
 
-| 来源                                                                                                                                                                                                                                                 | 采用                                                                              | 需要修正                                                                                                                                                                    |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Tile 配置](../../pipeline_validator/config.py#L498-L523)、[八路 BOA 用例](../../pipeline_validator/tests/test_runtime.py#L1359-L1413) 与 [主规格租约](../ELENOR_Architecture_Design_v1.md#L1749-L1764)                                              | 沿用每 Tile 的 `context_count`、固定 pin、停车后精确唤醒、父任务限额 R 和安全回收 | 模型验证了八个 launch 各接受一次。另需证明八路同时驻留和真实 VME 工作。Device outstanding 与 Group 活跃数独立                                                               |
-| [通用 schema](../../hardware/coral_nexus/configs/target.schema.json#L13-L18)、[Chisel 入口](../../hardware/coral_nexus/rtl/scalar/NexusScalarCoreEmit.scala#L81-L105)、[CU 目标生成](../../hardware/coral_nexus/scripts/lib/cu_targets.py#L686-L698) | 保留单一目标来源、生成参数互校和能力摘要                                          | 通用范围可到 8，旧多 VME 只接受 C2。`task_limit=2` 是 N4 每 Task 实例对上限，另有 [W1 活跃数上限](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L84-L91) |
-| [旧 AM 动态租用提案](../proposal/BOA_Gemmini_Integration_Design.md#L133-L144) 与 [C2 phase 池](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv#L5-L23)                                                                                         | 借用槽位动态分配、整笔授予和无副作用拒绝，保留长链亲和性                          | C8 每个 Context 最多一链，保留每台 VME 本地两份 AM。禁止跨机搬运部分和。AM 重开仍由第 5 节的 WAIT 与引用条件控制                                                            |
-| [双槽与映像](../../hardware/coral_nexus/configs/cs1_c2.yaml#L6-L18)、[Frame CPU 基址](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L316-L322) 和 [非缓存窗口](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L1066-L1079)                      | 沿用 `a0 + offset` 的 Frame 访问、8 KiB ITCM 与 32 KiB DTCM 链接容量约束          | 这里的 DTCM 带宽指该窗口背后的 W4 L1 SPM 矩阵服务。独立的上游 TCM、RVV VLEN、L2 外链与 SRAM 容量均不随之翻倍                                                                |
+| 来源                                                                                                                                                                                                                                                             | 采用                                                                              | 需要修正                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Tile 配置](../../pipeline_validator/config.py#L498-L523)、[八路 BOA 用例](../../pipeline_validator/tests/test_runtime.py#L1359-L1413) 与 [主规格租约](../ELENOR_Architecture_Design_v1.md#L1749-L1764)                                                          | 沿用每 Tile 的 `context_count`、固定 pin、停车后精确唤醒、父任务限额 R 和安全回收 | 模型验证了八个 launch 各接受一次。另需证明八路同时驻留和真实 VME 工作。Device outstanding 与 Group 活跃数独立                                                               |
+| [通用 schema](../../hardware/coral_nexus/configs/target.schema.json#L13-L18)、[Chisel 入口](../../hardware/coral_nexus/rtl/scalar/NexusScalarCoreEmit.scala#L81-L105)、[CU 目标生成](../../hardware/coral_nexus/scripts/lib/cu_targets.py#L686-L698)             | 保留单一目标来源、生成参数互校和能力摘要                                          | 通用范围可到 8，旧多 VME 只接受 C2。`task_limit=2` 是 N4 每 Task 实例对上限，另有 [W1 活跃数上限](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L84-L91) |
+| [旧 AM 动态租用提案](../proposal/BOA_Gemmini_Integration_Design.md#L133-L144) 与 [C2 phase 池](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv#L5-L23)                                                                                                     | 借用槽位动态分配、整笔授予和无副作用拒绝，保留长链亲和性                          | C8 每个 Context 最多一链，保留每台 VME 本地两份 AM。禁止跨机搬运部分和。AM 重开仍由第 5 节的 WAIT 与引用条件控制                                                            |
+| [双槽与映像](../../hardware/coral_nexus/configs/cs1_c2.yaml#L6-L18)、[Frame CPU 基址](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L316-L322) 和 [非缓存窗口](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L1066-L1079)                                  | 沿用 `a0 + offset` 的 Frame 访问、8 KiB ITCM 与 32 KiB DTCM 链接容量约束          | 这里的 DTCM 带宽指该窗口背后的 W4 L1 SPM 矩阵服务。独立的上游 TCM、RVV VLEN、L2 外链与 SRAM 容量均不随之翻倍                                                                |
+| [忙实例检查](../../hardware/coral_nexus/patches/w3/0601-cu-zvt-pool.patch#L578-L585)、[实例取消](../../hardware/coral_nexus/patches/w3/0601-cu-zvt-pool.patch#L649-L660)、[双 AM 检查](../../hardware/coral_nexus/patches/w3/0701-cu-am-datapath.patch#L98-L105) | 复用完整父指令匹配、逐次提交和错误检查                                            | 旧路径在忙实例换 owner 或另一 AM 属不同 owner 时拒绝。新模式的 seed、部分和、RS、写回、flags、取消和释放都须按 AM 与指令代次区分。只放宽拒绝条件会使另一位的工作被误取消    |
 
 ## 2. 职责与所有权
 
 ### 2.1 控制关系
 
-```text
-Compiler / Loader  ->  sealed program, views, capability, dependency proof
-W1 ticket + slot   ->  UCE Context Scheduler  ->  command slots per owner
-                                                 |
-                                     VME Cluster Scheduler
-                                       |      |      |
-                              grant / route   |   shared W4 arbitration
-                                       |      |
-                                Local Scheduler x N
-                              /          |           \
-                      Load + AGU    K sequencer    Drain + Store
-                           |             |                |
-                        G0 / G1    MAC + AM0 / AM1    BF16 / layout
-```
+**控制面。** 编译器给出封装好的程序、访问视图、形状和依赖。W1 准入后，UCE 按 Context 程序向 MFE、RVV 和 VME 发令。每个 Cluster 只做链映射和跨实例仲裁。每台 VME 的 Local Scheduler 独立推进 Load、MAC 和 Drain。内部微操作不计为 UCE 退休指令。
 
-L2 与 Frame 之间仍由 MFE 负责。Frame 到 Operand、AM 到 Frame 是本次增加的本地读写。UCE 决定程序推进点，硬件不能为争取复用而越过未满足的依赖。一个授权可生成多个受约束的内部微操作。内部操作不伪造新的 UCE 退休指令。
+**数据面。** 入站 MOVE2D 把 L2 原始输入搬到私有 Frame 或 Tile 共享对象。W4 对 VME 的本地行请求做鉴权、合并和定向返回，G0/G1 为实例私有。AM 读出经 RNE 和布局打包写私有 Frame。出站 MOVE2D 将各块放到 L2 完整矩阵中的指定位置。
 
-| 组件                      | 唯一维护的状态                                     | 输入与输出                                           | 不允许的操作                           |
-| ------------------------- | -------------------------------------------------- | ---------------------------------------------------- | -------------------------------------- |
-| 编译器与 Loader           | 逻辑依赖、读写集合、数值图、静态资源上界和验证结果 | 程序、目标、实际绑定 → 映像授权与各 owner 的独立实例 | 用运行时重编译修正不合法依赖           |
-| W1 与 Task 入口           | 准入 ticket、基础及矩阵终态预算、槽代次            | 准入、取消、最后使用、退休 → 有效预算                | 仅据 AM 空闲归还 Task 配额             |
-| UCE Context Scheduler     | 每 Context 的 PC、顺序、已接受前缀、WAIT           | ready 前缀 → 一次性命令                              | 反压重试时重复提交                     |
-| Cluster Scheduler         | 唯一物理映射、等待年龄、可用实例和返回预留         | 合法逻辑请求 → 授予、挂起、拒绝、路由                | 代替软件声明依赖，或部分持有再索取余量 |
-| 每 VME 的 Local Scheduler | 已映射链的状态、K 游标、组有效位、AM 冒险          | 已授权工作 → L/M/D 三条独立握手                      | 自改 owner、抢占活 AM、越过未提交段    |
-| 共享读服务与 W4           | 物理事务、订阅者、版本、bank 顺序、可见性          | 本地请求 → 定向返回或有条件扇出                      | 绕过源锁、按地址反推 owner             |
-| W6 与完成路由             | 可靠终态、WAIT 引用、错误、代际与归还              | 已结清事件 → 精确唤醒及确认                          | 从观察探针构造功能事件                 |
+| 组件                      | 唯一维护的状态                                     | 输入与输出                                           | 不允许的操作                             |
+| ------------------------- | -------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------- |
+| 编译器与 Loader           | 逻辑依赖、读写集合、数值图、静态资源上界和验证结果 | 程序、目标、实际绑定 → 映像授权与各 owner 的独立实例 | 用运行时重编译修正不合法依赖             |
+| W1 与 Task 入口           | 准入 ticket、基础及矩阵终态预算、槽代次            | 准入、取消、最后使用、退休 → 有效预算                | 仅据 AM 空闲归还 Task 配额               |
+| UCE Context Scheduler     | 每 Context 的 PC、顺序、已接受前缀、WAIT           | ready 前缀 → 一次性命令                              | 反压重试时重复提交                       |
+| Cluster Scheduler         | 唯一物理映射、等待年龄、可用实例和返回预留         | 合法逻辑请求 → 授予、挂起、拒绝、路由                | 代替软件声明依赖，或部分持有再索取余量   |
+| 每 VME 的 Local Scheduler | 已映射链的状态、K 游标、组有效位、AM 冒险          | 已授权工作 → L/M/D 三条独立握手                      | 自改 owner、抢占活 AM、越过未提交段      |
+| 共享读服务与 W4           | 物理事务、订阅者、版本、bank 顺序、可见性          | 本地请求 → 定向返回或有条件扇出                      | 绕过源锁、按地址反推 owner               |
+| Tile 数据区管理与 MFE     | 共享对象代次、读者承诺、物理填充、逐行游标和订阅者 | 独立 MOVE2D → 一次填充、分别通知，或私有矩形写回     | 借用首申请者的已失效权限、替读者提前释放 |
+| 父级提交与发布服务        | 只读输入租约、实际 L2 分配、输出分块计划、失败标志 | 已验证子视图、分块回执 → 唯一父结果                  | 把每块完成直接当成整张矩阵可读           |
+| W6 与完成路由             | 可靠终态、WAIT 引用、错误、代际与归还              | 已结清事件 → 精确唤醒及确认                          | 从观察探针构造功能事件                   |
 
 控制面保留一份映射真值。Local 持有可校验的引用和代次，不能维护与 Cluster 竞争更新的空闲表。实际 DUT 信号以 [cu_tile_issue](../../hardware/coral_nexus/rtl/top/cu_tile_issue.sv)、[执行集成](../../hardware/coral_nexus/rtl/top/cu_exec_integration.svh) 和 [phase 授予](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv) 为接入点。
 
@@ -83,6 +75,12 @@ segment   = (chain, segment_seq, k_begin, k_count)
 operand   = (chain, block, side, slice_index, group_generation, k_row, byte_mask)
 drain     = (chain, am_generation, output_view, logical_row, fragment)
 event     = (owner, event_slot, incarnation, producer_seq)
+parent    = (submission_id, generation, output_allocation, allocation_generation)
+object    = (tile_id, cohort_id, cohort_epoch, source_handle, allocation_generation,
+             content_version, row_set, dtype, layout)
+resident  = (object, l1_allocation, l1_epoch)
+waiter    = (execution, move_seq, event, view, use_plan)
+piece     = (parent, output_index, block_index, attempt_generation)
 ```
 
 物理路由在受理时捕获。返回使用当时的映射和事务标签。所有索引仅在旧引用归零后才能重用，单调编号耗尽要拒绝或进入已证明静默的换代流程。相同低位、相同地址、同一个逻辑链号均不足以匹配迟到响应。
@@ -97,6 +95,8 @@ event     = (owner, event_slot, incarnation, producer_seq)
 
 **准入。** 父租约按 `(parent binding_id, launch_generation, tile_id)` 跨 Grid 累计，`1 ≤ R ≤ C`。固定 pin 忙时等待原槽。一个 Context 的 memory profile 在驻留期间固定，只有兼容当前物理分区的 Task 可补位。逐 bank 核对保留区、已有占用、碎片及对齐。例如 [Ex3](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.S#L1-L9) 的预留大小为 25,600 B。用相同大小构造八个私有 Frame，64 B 条带、16 bank、整轮对齐时，每份每 bank 1,600 B，八份共 12,800 B/bank，即全 Tile 200 KiB。模式 0 每 bank 用户上限 63,488 B。这里只核对容量，未授予原 Ex3 在新目标的执行权，也未证明存在所需的连续空区。
 
+**容量纠偏。** [旧规格](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml#L113-L115)和[实际校验](../../pipeline_validator/package/cu_policy_contract.py#L1203-L1206)按 `context_count × frame_bytes ≤ 63,488` 保守限制。若只把数量代为 8，每份仅 7,936 B，前述 Ex3 以及单链完整 K=256 的 16 KiB 独立输入都过不了这条检查。新 profile 必须用经过验证的逐 bank 区间替代此项，逐项累加私有 Frame（含栈）、数据区临时对象、唯一共享对象、旧代隔离区和保留空间。每个 bank 同时满足容量与空间不相交，共享对象只物理计一次，每个读者单独计权限与引用。做不到时降低并发、切短指令或拒绝该映射。旧 profile 的检查原样保留。
+
 ## 3. 微架构
 
 ### 3.1 Cluster 与 Local 的分工
@@ -107,11 +107,11 @@ event     = (owner, event_slot, incarnation, producer_seq)
 2. 构造合法集合。查 owner、目标能力、输入生产者、Frame 可用范围、必要 AM、终态、目的写入预留及相容端口。暂时缺资源则停车并登记精确唤醒条件，非法请求在副作用前报错。
 3. 续段直接匹配已绑定的 VME/AM。新链从物理可达且获准的候选选择，先服务已到公平上限的请求，其余再看已有输入、预计冲突和轮转距离。无复用时仍能选择。响应、排空及写回独立获得最低服务机会。
 4. 授予、占用、绑定与预留在同一次提交更新。若任一预留失败，保持原状态。选择后如 `valid && !ready`，保持身份和载荷，直至握手或完成受控撤销。
-5. 每台 Local 分别评估 L、M、D，使用已登记的 ready 状态。只有一个可发槽时用 FSM 即可。独占对照在两个槽均可发时可按年龄限制连续服务。C8 主档按下述 slice 轮转。MAC 的本地发射不经过全 Tile 比较树。
+5. 每台 Local 分别评估 L、M、D，使用已登记的 ready 状态。只有一个可发槽时用 FSM 即可。独占对照在两个槽均可发时可按年龄限制连续服务。C8 主档按下述矩阵指令轮转。MAC 的本地发射不经过全 Tile 比较树。
 
 ```text
 L_fire = fill_valid && destination_live && row_writable && operand_port_ready
-M_fire = authorized && next_tk_ready && am_writable && result_credit && pe_ready
+M_fire = pe_owner_match && authorized && next_tk_ready && am_writable && result_credit && pe_ready
 D_fire = final_committed && am_readable && drain_reserved && output_stage_ready
 ```
 
@@ -123,9 +123,11 @@ L、M、D 可在同一沿对不同无冲突对象成立。L 记真实写入，M 
 
 1. UCE 保留 [单 owner 连续前缀](../../hardware/coral_nexus/rtl/scalar/Scheduler.scala#L24-L57)，一次有效接受可含多个连续有效 lane。先按 2×4 形成摘要，再按全局旋转起点从后缀和回卷前缀选最近就绪头。分组结果必须逐拍等价于平坦 RR。仅在非空前缀真正被接收后推进。停住的 head 用依赖或信用变化唤醒，保持未接受后缀。关闭 [只对 0/1 生效的供给提示](../../hardware/coral_nexus/rtl/scalar/Context.scala#L465-L488)。持续合格者至多错过 7 次有效接受。该界不涵盖未就绪、无下游服务或 Cluster 等待。
 2. Cluster 各看一个新链候选，先找具有空 AM、可用输入服务和排空保证的实例。先铺满不同空闲 PE，再放置第二位 owner。同等条件以最老合格请求和轮转打破平局。一次只需完成一笔新绑定，续段、返回与释放另行推进。映射索引驻留在 Cluster，硬件不对所有 K 步重复做全局分配。
-3. Local 对两条链分别记录游标、组代次、提交计数和待排空条件。优先在 slice 结束且旧 MAC 写回已归属后交换 PE，双方持续可发时逐 slice 轮转，无竞争时连续执行。未就绪者让行，已经提交的返回继续按原标签结算。L/M/D 可在同沿服务不同链。两条链可同时驻留，但每台 VME 仍只有一条 PE 发起路径。
+3. Local 对两条链分别记当前指令、待执行指令、K 游标、组代次与已提交计数。首个 TK 发射前锁定 PE 的指令身份，连续到本指令全部 TK 提交、写入 AM 且旧写归属已定。内部片结束、缺 G 或 SRAM 停顿不触发换人。末次提交后释放 PE 的占用，AM 仍按链持有。双方持续可发时交替，未就绪者让行。Load、MAC、Drain 各自仲裁，允许旧链排空与另一链 MAC 重叠。
 
-举例先映射 ctx0…3 到 E0…3 的 AM0，再映射 ctx4…7 到空闲 AM1。这个顺序只用于验收。ctx5 在 E1 阻塞时，ctx1 能继续。ctx5 取消、旧应答被隔离、W1 确认安全退休后，第九个 Task 才能取得新一代槽 5，其他七个 owner 不随之复位。
+**队列与公平。** 每条活链保留当前指令状态和至少一个后继指令位置。接收后继只锁存已验证快照和已兑现的源引用，不要求当场取得 G，不得越序修改 AM。队满仅阻止相关提交。两位持续合格者至多让过对端一条新指令，若申请落在指令中途还须计剩余时间。仲裁计数不保证墙钟上限。异常或取消先排空或隔离旧写，不能作为正常的指令内抢占。
+
+举例先映射 ctx0…3 到 E0…3 的 AM0，再映射 ctx4…7 到空闲 AM1。这个顺序只用于验收。ctx5 在 E1 尚未开始下一条且缺数据时，ctx1 能继续。ctx5 取消、旧应答被隔离、W1 确认安全退休后，第九个 Task 才能取得新一代槽 5，其他七个 owner 不随之复位。
 
 ### 3.2 本地 Load、AGU 和双输入组
 
@@ -135,30 +137,53 @@ L、M、D 可在同一沿对不同无冲突对象成立。L 记真实写入，M 
 Load AGU -> per-reader W4 authorization / order -> merge or resident lookup
 miss     -> W4 bank arbiter -> Frame banks -> tagged response
 response or valid hit -> per-destination staging -> private G0 / G1 -> PE
-PE -> AM0 / AM1 -> drain -> narrow / epilogue -> pack / transpose
+PE -> AM0 / AM1 -> drain -> narrow RNE -> pack / transpose
    -> masked store queue -> W4 order / arbiter -> Frame banks
 ```
 
 每条逻辑链分别声明两个源。A 的一条 K 行存 M 个 BF16，B 的一条 K 行存 N 个 BF16。全宽时每侧 32 B，每个 TK2 取两侧各两行，共 128 B。Load AGU 从授权的基址、行号、字节步长与 mask 形成请求。跨 bank 服务行时按地址切分，在同一逻辑行的有效字节覆盖完整前不唤醒 PE。
 
-- 单 owner 双缓冲时，输入组选择为 `g = (first_group + slice_index) mod 2`。`first_group` 独立声明，使用同一输出链内的绝对 slice 序号，不能每段回到 G0。组身份含 block、链代次、slice 和组代次。
+- 旧版单 owner 双缓冲时，输入组选择为 `g = (first_group + slice_index) mod 2`。`first_group` 独立声明，使用同一输出链内的绝对 slice 序号，不能每段回到 G0。组身份含 block、链代次、slice 和组代次。
 - 接收槽和 RAM 写入分开。候选采用两个行暂存槽，允许写完一行时接下一行。按写宽对行内字节分片，尾行按掩码推进。只有实际 RAM 写和完整覆盖才能设置 row-ready。任意半行重复、错代或缺片都不能充当完整行。
 - 允许在当前组的 TK 已就绪时开始计算，同时填充下一组。预取不能借用当前链完成所需的最后一个返回槽。覆盖旧组需要最后消费、对应最终步 VMERT 和旧引用全部结清。
-- C8 只为已绑定的链预取。旧 AM 排空期间，若该链已经完成全部输入消费并安全释放输入组，计算中的同伴可借用该组预取自己的下一个 slice。未来独立链必须等到 OPEN 获授，不允许投机获取第三个 AM。
+- C8 只为已绑定的链预取。旧 AM 排空期间，若该链已经完成全部输入消费并安全释放输入组，计算中的同伴可借用该组预取自己的下一个 slice。未来独立链必须等到首指令整笔获授，不允许投机获取第三个 AM。
 
-**双 owner 的输入组。** 每实例仍只有 G0/G1 共两组。新目标把逻辑 ping/pong 序号和物理组分开。双 owner 同时需要输入时每个 Context 保证一组，按每个 slice 的标签进行映射；前一 slice 最后消费完成、引用清零后才可重填同一物理组。另一链可在此期间计算。单 owner 可借用空闲组预取，但新 owner 等待时停止发起新的借用，现有借用有界排空后再授予。不能让两条链各占一组并等待凑齐第二组才启动。物理组回包须核对 owner、链、slice 和组代次。旧版固定组号的程序沿用旧规则。
+**双 owner 的输入组。** 每实例仍只有 G0/G1 共两组。新目标把逻辑 ping/pong 序号和物理组分开。双 owner 同时需要输入时每个 Context 保证一组，按每个 slice 的标签进行映射。前一 slice 最后消费完成、引用清零后才可重填同一物理组。另一链可在此期间计算。单 owner 可借用空闲组预取，但新 owner 等待时停止发起新的借用，现有借用有界排空后再授予。若已借出的组只含尚未执行的后继，须先证明可有限排空，必要时停止预取，不能用借组阻止对端完成本条。不能让两条链各占一组并等待凑齐第二组才启动。物理组回包须核对 owner、链、slice 和组代次。旧版固定组号的程序沿用旧规则。
 
 **装入宽度。** 将 [旧 32 bit 分写](../../hardware/coral_nexus/rtl/vme/cu_operand_store.sv#L953-L974) 替换为新模式的一次 32 B 带 mask 写入，支持同沿送出旧行、接收新行。按 A/B 和 G0/G1 分区，填充与给 PE 供数冲突时按真实子块回压。K=32 的 64 行需要 64 个满宽写数据拍。16 B/沿需 128 拍，即使 Frame 很宽也无法跟上理想计算。
 
-### 3.3 驻留复用和自动 Multicast
+### 3.3 两级复用与 Tile 数据区
 
-对应 R09…R11。驻留表解决晚到的请求，合并表解决同窗或在途请求。LRU 只在有多个可淘汰副本时选择受害者，不决定哪些消费者有权读。建议先比较零驻留项、少量行暂存和 1 个完整 A 或 B 子块可驻留三类配置，再决定是否值得引入组相联与近似 LRU。
+对应 R09…R11、R30、R31。编译器声明对象、读者、精确范围、版本及使用计划，程序各自请求。硬件独立决定合并时机。**MFE 命中**省 L2 传输，**W4 组播**省 L1 读，**行驻留命中**服务错过首次返回的读者。LRU 只在可淘汰行中选牺牲者，不定义权限、组播或共享对象寿命。没有主动向未来 Context 推数据的指令，也不要求把 L1/L2 改为 Cache。
+
+#### 3.3.1 对象、权限与搬入
+
+| 区域                  | 允许访问                                                      | 持有和回收                                                    |
+| --------------------- | ------------------------------------------------------------- | ------------------------------------------------------------- |
+| 私有 Frame            | 本 Task 的栈、执行数据、输出 Y 和私有输入。只按 view 许可读写 | W1 按 owner 和 Frame 代次结算                                 |
+| Tile 数据区的临时对象 | 独立对象，单 owner 指针，可按本 Task 用途读写                 | 对象管理器维护区间和代次，无跨 Task 可写别名                  |
+| Tile 共享原始输入     | 仅获权者可读。MFE 在填充态是唯一写入者                        | Tile 保管，从父级取得版本租约。首个读者退出不释放其他人的权利 |
+
+采用同一 W4 SPM 上分配的逻辑区域。保留 [Frame 窗口](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L1063-L1079)。新增受保护的共享视图映射，指针语义是 `(view, offset)`，由安装表解析到具体分配和代次。标量 LSU 查宽度、方向、整段有效字节。RVV 对齐拆拍后查每个有效字节，跨行全部预检，保留[向量窗口校验](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv#L1851-L1896)。VME 对 A/B 逐行查有效掩码及版本。MFE 另查填充权和两端范围。未获权、失效、写只读输入或读到相邻子块都拒绝。不能直接热改[活跃地址窗口](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv#L1701-L1736)，用稳定映射加对象代次或等全部引用静默。无需每个元素重新做 tiling。
+
+[当前 binding 编号](../../pipeline_validator/cosim/admission.py#L1553-L1586)在每次 launch 内生成。两个 `binding_id=1` 可以对应完全不同的 A。[外部访问](../../pipeline_validator/cosim/native_services.py#L401-L435)还要求有效 ticket、活 handle 和区间。新版本由父级从真实分配生成第 2.2 节的 object，行集合包含两端规范化几何，登记允许的 Task 集合。成员按本人的真实绑定鉴权后才能加入。同组可按具体 A、B 子块分别授权，不开放整张矩阵。首版只合并完全相同的不可变输入，部分重叠用不同合法视图独立搬运。
+
+| 对象状态     | 同一版本合法请求                                                                   | 转移、反压与失败                                                                     |
+| ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 不驻留       | 先保留本人终态、读计划及所需空间。原子查找并分配唯一填充记录，只有获胜者发物理搬运 | 同拍竞争者复查并加入。表满停车并精确唤醒，禁止为同一目标另开副本                     |
+| 填充中       | 独立请求挂入等待表，沿用物理事务                                                   | 每行收齐、L1 写可见且无错误才转就绪。末行与加入同拍必须线性化为加入或命中之一        |
+| 就绪         | 先登记读义务，再返回本人成功事件，不重搬。各自完成 WAIT 才可读                     | 无活跃承诺可选留。新请求和回收同拍只允许一方先成功，另一方按新状态重试               |
+| 回收或故障中 | 禁止新命中，已有失败通知逐一传递                                                   | 所有在途写、返回、读义务及隔离完成后换代。物理填充失败不给任何成员成功，不暴露半成品 |
+
+每个 Context 仍限一读一写 MOVE。现有 [MFE 描述和四个在途记录](../../hardware/coral_nexus/rtl/memory/c032_mfe_pkg.sv#L30-L43)、[本地口一次仅一笔](../../hardware/coral_nexus/rtl/memory/mfe_top.sv#L43-L56)不能当作八位等待者的能力。候选设置每 owner 一项逻辑读等待状态，物理记录独立仲裁。将物理搬运归属绑定到受限的共享事务租约，父级只准其访问指定 L2 版本与 L1 目的，保留到最后应答。原发起者的私有 ticket 不得被其他读者借用。若只延迟首请求者退休来维持票据，取消会拖住补位，不能满足独立生命周期要求。
+
+#### 3.3.2 L1 行请求与分发
 
 合并和驻留查找位于物理 bank 发射之前，先为每个逻辑读取分别通过 W4 权限、别名及顺序检查，再合并。所有命中仍登记逻辑读义务。若合并后有较老的冲突写尚未结清，保持等待或重新判定版本，不可直接交付。
 
 **同 owner 的键。** 以 [source lock](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L10-L31) 为基础，比较 owner、program_epoch、Frame 代、view、生产者类型与版本、规范化物理范围、有效字节、dtype 及布局。每个消费者另存完整 operand 身份。初版仅合并完全相同的已授权行。部分重叠、语义不明或格式不符时分开发送。
 
-**跨 owner 的键。** 扩展时由独立只读域给出共享对象 ID、不可变版本、物理范围、访问有效期及回收责任方。每个读取仍单独校验各自 owner、view 和授权范围。只有共同后备对象可通过域键命中。两次独立 MOVE 写入不同私有 Frame，即使 L2 来源相同也保留两份本地来源，不能把它们伪装成一笔 W4 读。
+**跨 owner 的键。** 首版要求共享 object、L1 分配及代次、相同行位置与字节掩码、相同类型和布局。owner 不参与相等键，但对每个独立请求先验证 owner 和读权。两次独立 MOVE 写入不同私有 Frame，即使 L2 来源相同也不能合并。先以少量 32 B 行副本起评，比较无副本和 1 KiB 单侧驻留。G 中的私有行不能默认由另一台直接读取。
 
 **关键改动。** 当前 [输入路由](../../hardware/coral_nexus/rtl/memory/cu_operand_ingress.sv#L1748-L1825) 以及本地 `fill.route` 都要求单目标。推荐在私有入口前复制返回，向每个目的地生成独立合法的 one-hot fill，附其本地标签。保持旧 one-hot 检查。公共返回与各支路之间加弹性缓冲，避免拼成所有目标 ready 的组合与门。
 
@@ -168,9 +193,9 @@ on_request(r):
     if live_resident_hit(r) and can_reserve_delivery(r):
         enqueue_private_delivery(r)
     else if joinable_read(r) and can_reserve_delivery(r):
-        append_unique_subscriber(r)
+        append_unique_subscriber(r)  # one physical issue per cold same-key cohort
     else:
-        issue_or_park_private_read(r)
+        issue_or_park_single_read(r)
 
 on_response(t):
     freeze_subscriber_set(t)
@@ -180,17 +205,24 @@ on_response(t):
     retire_transport_after_all_copies_owned_or_isolated(t)
 ```
 
-发第一笔物理读时即预留返回空间。加入者只能在返回成员集合封闭前加入。成员冻结后，迟到者选择已提交的驻留副本或再次读取。合并位置没有可用表项时走保底单播队列。保底队列必须有可获得的 W4 服务，不能依赖等待本次复用的表项释放。
+发第一笔物理读时即预留返回空间。加入者只能在返回成员集合封闭前加入。成员冻结后，迟到者选择已提交的驻留副本或再次读取。同沿相同键先选唯一代表，合并全部可接收者，表满时保留同拍扇出或无环排队。无合格同伴或未赶上该次返回时允许保底单播。保底队列必须有可获得的 W4 服务，不能依赖等待本次复用的表项释放。
 
 每条记录按逻辑消费项维护待交付、已交付和已隔离集合。用本拍新增成功交付的集合计算 `popcount`，同一笔不能同时记交付和取消。传输层可在各副本均已转交有保障的队列后释放公共载荷。源锁只在对应消费者完成真实交接或确认撤销后减少。已交付后取消由本地引用结算，不能再扣公共计数。所有已选择路径的读者都结清才释放该版本，未走分支的消费者必须从计划中剔除。
 
 **反压算例。** 两个目的 E0、E1 已预留槽。第一个沿 E0 接收，E1 背压，待交付集合仅剩 E1。第二个沿 E0 又 ready 也不得再次写入。第三个沿 E1 被取消，先确认该支路没有可迟到的有效写再撤销其义务。若 E1 从开始就无可预留空间，E0 独立启动。若 E0 与 E1 都是同一被取消 Task 的成员，按完整 owner 一并停止。
 
-**驻留失效。** 只保留可追溯的只读副本。匹配写入、源版本终止、换代、复位、取消及权限撤回先阻止新命中，在途旧引用独立结清。允许替换无在途依赖的副本。旧版锁的范围保护不可因新增缓存命中而提前解除。不能将已经回收的源数据作为下个 Task 的隐式输入。
+**驻留失效。** 匹配写入、物理版本终止、换代、复位先阻止新命中，旧引用独立结清。个人撤权只移除本人资格，不能误杀仍有效的共同副本。副本被替换可回到原 L1 重读，L1 对象被回收则须从合法 L2 版本重新搬入。
+
+#### 3.3.3 读者何时真正退出
+
+1. 编译器列出每个视图未来的真实消费者及最后使用点，包括普通 load 和 RVV。接受共享搬入或 READY 命中时，在发成功前保留该成员的读计划。将来可能补位但尚未承诺的成员不计数。对已承诺但尚未发起的读要保留保护，未走的分支在确认后注销。
+2. 每个使用令牌走 `planned → in_flight → handed_off / isolated`，原子转换，无计数空窗。分片读到最后有效字节都被不可丢失的独立副本接收后才算交接。标量和 RVV 以真实读返回被接收为准，VME 保守取整行写入 G。可用按使用者的计数加未完成片段表实现，单个 Context 位不能区分该人的多次读取。
+3. 回收前封住新的加入，检查填充/回包静默、所有计划及在途引用为零、无待确认撤销，失效所有可再命中的行副本。G 内已有独立数据可继续算。G 自身另等最后消费、匹配 VMERT 和零引用，AM 还须满足第 5.2 节。三种寿命互不替代。
+4. 同组第九项在旧对象有效时可加入，重用槽号仍需重新授权。错过保留期必须重搬。最后一项未来可能重搬的工作结束或取消之前，父级不得释放 L2 源或允许原地改写。源版本不再合法时拒绝绑定，禁止从同址新内容补读。
 
 ### 3.4 K Sequencer、AM 与结果路径
 
-对应 R04、R05、R12…R15。每条活链保留已提交 K、下一可发 TK、已接受未提交的父操作、最后提交标记、结果掩码及数值配置。允许多个微操作在途时，发射游标与有序提交游标分别维护，返回按标签核销。只有当前段的有效区间已完整提交且没有悬挂的部分和写，才能声明段完成。合法切换点优先取 slice 边界。没有兼容的另一条就绪链时继续当前链。
+对应 R04、R05、R12…R15。每条活链保留已提交 K、下一可发 TK、已接受未提交的父操作、最后提交标记、结果掩码及数值配置。允许多个微操作在途时，发射游标与有序提交游标分别维护，返回按标签核销。只有当前段的有效区间已完整提交且没有悬挂的部分和写，才能声明段完成。这里一段对应一条矩阵指令。内部片边界只推进装入游标，指令提交边界才允许换链。跨段保留 FP32 部分和和所有 flags。
 
 **AM 单向读出。** 最终 K 提交、所有相关累加写可见、读写子块无冲突、目标队列已有预留时才可读。完整块的候选读宽为 4 个 FP32/沿。每个片段进入流水时携带链、AM 代次、源坐标、有效掩码、目的布局和 flags 归属。在背压期间保持片段，直到后级接受。写侧按地址合成 32 B 服务行和 byte-enable，跨行分开，尾行可以部分写。禁止将无关 owner 的写合为一次无法精确结算的事务。
 
@@ -202,37 +234,39 @@ on_response(t):
 
 **输出算术合同。** 以 [W3 数值规格](../../hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml#L195-L206) 和 [独立 oracle](../../hardware/coral_nexus/verification/oracle/cu_v4_oracle.py#L479-L543) 为对照。记 `M` 为按已授权 TK 分组执行的 BF16 矩阵乘与 FP32 累加，`N` 为 RNE 窄化，`W` 为保位扩宽。乘积与累加遵循既定 ROD 规则。两次 TK1 不能替代一个 TK2。内部硬件可以用同一条流水传递数值，但必须分别产生各步规定的舍入和 flags。
 
-| 路径          | 逻辑次序                                                                            | 允许省去的动作                                                                   |
-| ------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| 直接输出      | `Y = N(M(A,B))`                                                                     | 逐行经 VRF 返回和软件窄化                                                        |
-| Ex4 ReLU      | `C = N(M(A,B))`，`Y = N(fmax(W(C),+0.0))`                                           | 在所有可见性与结算条件成立且无其他 C 读者时，省 C 写入和重读                     |
-| Bias 或 Scale | 先 `C = N(M)`，再执行原图规定的扩宽、逐列加法或乘法、窄化                           | 只删除无读者的临时搬运，保持参数类型、轴、算术顺序及 flags                       |
-| Ex5 两阶段    | `C = N(M(A,B))`，`T = N(fadd_RNE(W(C),W(D)))`，`TK = transpose(T)`，下一阶段使用 TK | 可先只取代 Add 后的标量转置。若进一步融合 Add，必须给 D 配置真实读服务和合法依赖 |
+| 路径          | 逻辑次序                                                                            | 首版硬件边界                                      |
+| ------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 直接输出      | `Y = N(M(A,B))`                                                                     | 逐行经 VRF 返回和软件窄化                         |
+| Ex4 ReLU      | `C = N(M(A,B))`，`Y = N(fmax(W(C),+0.0))`                                           | VME 写 BF16 C，RVV 读 C 做 ReLU。中间写读全部计费 |
+| Bias 或 Scale | 先 `C = N(M)`，再按图执行扩宽、逐列加法或乘法、窄化                                 | RVV 或原软件，不给 VME 增加参数读路径             |
+| Ex5 两阶段    | `C = N(M(A,B))`，`T = N(fadd_RNE(W(C),W(D)))`，`TK = transpose(T)`，下一阶段使用 TK | RVV 生成 T，原程序转置 T，VME 写回端只接 C        |
 
-[现行 v4](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml#L255-L268) 限制了 chain_acc 的直接消费者。融合走新版本授权，不能令旧包跳过链结算。候选的第一步先窄化，保留 logical C 的可审计值与原有完成顺序。若下游操作依赖外部 WAIT 或其他可观察事件，先把窄化结果存入有容量担保的独立暂存，完成生产链再推进后处理。暂存不足或无法重建所需可见性时编译为两段并保留 Frame 中间值。任何需要等待 END 后才生产的操作数都不得反向阻塞该 END。
+[现行 v4](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml#L264-L269)限制 chain_acc 的直接消费者。[NAR-01](../../hardware/coral_nexus/protocol/w3_numeric_profile_v1.yaml#L450-L458)规定独立 RNE 边界和 NaN 结果 0x7FC0。新流水用硬件替代原 RVV 窄化，必须分别核对矩阵计算与窄化的 flags、异常屏蔽和每个 owner 的可观察结果。转换的物理位置变了，数值合同不变。
 
 MAC 反馈路径不插入激活。两段部分和 −5、+8 的最终 ReLU 是 3，逐段截断得到 8。把 Bias 作为 AM 初值也会改变浮点加法顺序，初版不做该改写。FP32 直通后处理应另立数值合同与 oracle。
 
 ### 3.5 输出布局与转置
 
-`dst_stride` 按字节定义。对单块逻辑坐标 `(m,n)`、元素大小 `e`：
+`dst_stride` 按字节定义。下式给出单块逻辑坐标 `(m,n)` 和元素大小 `e` 对应的地址。
 
 ```text
 normal:     addr = base + m * dst_stride + n * e
 transpose:  addr = base + n * dst_stride + m * e
 ```
 
-二维目标必须独立检查行数、列数、步长和最终写入范围。输出分块在全局的起点为 `(m0,n0)` 时，转置基址使用 `n0 * dst_stride + m0 * e`。逐列 Bias/Scale 取源逻辑 n，不能在布局交换后改成按源 m 取值。
+二维目标独立检查行数、列数、正步长和最终写入范围。VME 的 base 始终属于本 Task 私有输出。全局块起点为 `(m0,n0)` 时，若父矩阵明确要求转置，L2 拼接使用 `n0 * dst_stride + m0 * e`，交换块形状及坐标。普通行序按第 4.5 节拼接。
+
+**K-major 由消费侧定义。** 对 Y[M,N]，下一次把 Y 当左矩阵 A 时，新 K=N，要求 `A_view[n,m]=Y[m,n]`，用转置路径。把 Y 当右矩阵 B 时，新 K=M，`B_view[m,n]=Y[m,n]`，普通行序即可。若还需同时保留外部行序 Y，单次写回不能生成两个独立视图，编译器须显式物化另一份或拆步并计费。
 
 | 候选           | 优势                                                   | 代价与否决条件                                                                             |
 | -------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | 交换 AM 读坐标 | 现有字读 mux 能表达行列选择，易做单字原型              | 宽读需并行列访问、掩码与冲突判断。若侵入 MAC 访问关键路径则放弃                            |
-| 窄化后分块重排 | 解耦 AM 物理布局，合并连续目标写，支持 RVV 生产的 BF16 | 完整 16×16 BF16 暂存为 512 B，乒乓为 1 KiB，另计端口与元数据。局部转置需证明所有边界和拼接 |
+| 窄化后分块重排 | 解耦 AM 物理布局，合并连续目标写，只接 VME 窄化的 BF16 | 完整 16×16 BF16 暂存为 512 B，乒乓为 1 KiB，另计端口与元数据。局部转置需证明所有边界和拼接 |
 | 跨步写入       | 面积对照，简单地址生成                                 | 稀疏 byte-enable、多次访问同服务行和 bank 冲突可能吞掉收益                                 |
 
-建议先保留 AM 物理组织，比较交换读坐标和窄化后重排。对新设计可试 `bank = (m+n) mod 16` 的斜向映射，使同一行或同一列的连续元素命中不同 bank。它不能证明与 PE 的多读多写并发无冲突，必须检查全套访问矩阵、旋转网络和时序。这里的 bank 是 AM 内部物理分片，区别于两份逻辑 AM 和 W4 的 L1 bank。
+首选沿用 AM 的 2×2 读口，交换遍历和片内坐标，用两行打包。若时序不满足，比较窄化后分块重排。对新设计可试 `bank = (m+n) mod 16` 的斜向映射，使同一行或同一列的连续元素命中不同 bank。它不能证明与 PE 的多读多写并发无冲突，必须检查全套访问矩阵、旋转网络和时序。这里的 bank 是 AM 内部物理分片，区别于两份逻辑 AM 和 W4 的 L1 bank。
 
-**Ex5 的关键限制。** [原汇编](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_add_matmul.S#L13-L26) 在矩阵结果之后还要读取 D、执行 Add 并舍入。仅有 AM 转置 Store 无法直接消除这段程序的标量转置。候选一通过新的布局写入端口接收 RVV 生成的 T，候选二给输出流水增加经过授权的 D 输入。两者均不可用时保持原路径。必须用下一阶段真实读取的 512 个 BF16 元素证明 TK 排列。
+**Ex5 的关键限制。** [原汇编](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_add_matmul.S#L13-L26) 在矩阵结果之后还要读取 D、执行 Add 并舍入。仅有 AM 转置 Store 无法直接消除这段程序的标量转置。首版保留原 Add 与转置，独立 Layout 及 RVV 接口留待后续。必须用下一阶段真实读取的 512 个 BF16 元素证明 TK 排列。
 
 ## 4. 接口与软件合同
 
@@ -240,63 +274,97 @@ transpose:  addr = base + n * dst_stride + m * e
 
 下面采用逻辑字段，未分配 opcode、CSR、位号、队列深度或 wire ID。所有可变长度、上界字段必须能在执行前独立检查。拟议请求接口的接受点均为 `valid && ready`，等待状态中请求方保持身份、范围和载荷不变。
 
-| 接口              | 请求的必要信息                                                           | 接收承诺和完成条件                                                                |
-| ----------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| `OPEN`            | owner 引用、逻辑链、有效形状、完整 K、seed、精度、依赖、终态需求         | 所需预算和最终释放通路可兑现才打开。新链返回逻辑引用，物理分配内部可查            |
-| `SEGMENT`         | 链引用、序号、绝对 K 起点、长度、slice 划分、TK 计划、A/B 视图和版本     | 检查连续性后登记，按 slice 生成内部 load 和 MAC。发完微操作后仍要等实际提交       |
-| `FINAL_STORE`     | 期望末端 K、输出视图、目的步长、布局、后处理签名、可选参数视图、事件引用 | 在最终 MAC 之后执行，输出范围、返回与终态已获预约。所有对应写入可见才允许成功结束 |
-| `SINGLE`          | 完整短链的等价 OPEN、单段和最终写回描述                                  | 原子取得短链需要的资源，硬件自动选择 VME/AM，产生与展开路径相同的逻辑结果         |
-| `READ / FILL`     | 源权限、物理服务行、有效字节、订阅者键、回包 tag                         | 请求、响应、每条支路交付和 RAM 写入独立结算                                       |
-| `STORE / VISIBLE` | 链、目标范围、片段、有效字节、载荷、事务号                               | 每个已受理片段收到精确的可见或错误应答，禁止推测成功                              |
-| `WAIT / CANCEL`   | 完整事件键或待取消 owner、代次、原因                                     | WAIT 仅消费一次有效终态。取消禁止新提交并单独追踪已发义务直至可回收               |
+| 接口                   | 请求的必要信息                                                                                      | 接收承诺和完成条件                                                                                            |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `MATRIX`               | execution、逻辑链、序号、first/last、形状与完整 K、绝对 K 起点和长度、片/TK 计划、A/B 视图与版本    | 首条原子绑定、seed 一次。后继匹配原 AM 与连续 K。每条独立接受且有序提交，首条绑定链事件，仅末条可触发正常成功 |
+| `MATRIX.last` 内含字段 | 私有输出视图、基址与步长、有效形状、布局、数值合同、事件引用                                        | 与末条同时验证并接受，触发一次内部 Drain/Store。仅在全部写可见并结清必要义务后 END                            |
+| `MOVE2D`               | owner、方向、源和目的视图、相对起点、两边行距、每行字节数、行数、可选共享对象或父结果引用、逻辑事件 | 入站可共享，出站限自身子矩形。每人每个描述符完成一次，物理行应答不增加逻辑终态                                |
+| `BLOCK_RESULT`         | piece、终态、实际覆盖、出站完成和隔离证据                                                           | 父级去重收集，成功块只能证明本块。整图判定见第 5.4 节                                                         |
+| `READ / FILL`          | 源权限、物理服务行、有效字节、订阅者键、回包 tag                                                    | 请求、响应、每条支路交付和 RAM 写入独立结算                                                                   |
+| `STORE / VISIBLE`      | 链、目标范围、片段、有效字节、载荷、事务号                                                          | 每个已受理片段收到精确的可见或错误应答，禁止推测成功                                                          |
+| `WAIT / CANCEL`        | 完整事件键或待取消 owner、代次、原因                                                                | WAIT 仅消费一次有效终态。取消禁止新提交并单独追踪已发义务直至可回收                                           |
 
-`FINAL_STORE` 是最终排空意图，内部需产生明确的链 END 与终态。可以把结束标志附在最后一段，也可单独发一条块级请求。两者只能兑现一次。若采用独立请求，OPEN 时即保证后续提交槽和结束路径，不能让 END 依赖已被本链占满的普通队列。旧协议仍按现有 `CHAIN_END` 与 `WAIT` 执行。
+一条 `MATRIX` 表示一条架构矩阵指令，可引用预验证的静态表和有界迭代索引。开链、seed、最终排空和 END 属于硬件内部动作。单次短链同时置 first/last。首条即从静态计划绑定本链事件与归还键，预留最终目标与结算资源，尾条必须与该计划一致。新模式不要求额外 OPEN、STORE 或逐行发令。描述符准备、循环、MOVE、WAIT 另计。旧版仍遵守 [SELECT](../../hardware/coral_nexus/protocol/cu_operation_v2.yaml#L32-L41) 和原 `CHAIN_END` 规则。
 
 ### 4.2 Descriptor ownership 与 patch_mask
 
 沿用 [主规格 patch 责任边界](../ELENOR_Architecture_Design_v1.md#L1501-L1516)。以下 `patch_mask` 表示允许修改的**逻辑字段集合**，未列字段默认只读。字段级掩码与实际编码由后续规格冻结。
 
-| 字段集合                                                          | 唯一写方                    | 可变时点与约束                                                                          |
-| ----------------------------------------------------------------- | --------------------------- | --------------------------------------------------------------------------------------- |
-| shape、dtype、布局、TK 计划、逻辑依赖、后处理顺序、可访问视图上界 | 编译器                      | 构建时固定，运行态 `patch_mask = ∅`                                                     |
-| 目标 capability、版本、独立 commitment、槽位地址和程序身份        | Loader                      | 安装时绑定并校验，双槽一起发布。已安装快照不可改                                        |
-| Task 身份、Context、binding 基址、Frame 代、驻留 epoch            | Runtime 与 W1 按字段分工    | Runtime 绑定实际存储，W1 授予 ticket 与驻留身份。不得写入矩阵数值控制位                 |
-| 已获授权的 view 内偏移、K 段起点和实际长度、逻辑块坐标            | UCE                         | 仅可 patch 编译器声明为动态且受上界约束的字段，提交时快照，重新检查依赖、步进及两端范围 |
-| VME/AM 映射、内部 group、回包标签、物理仲裁状态                   | Cluster 与 Local 按字段分工 | 映射只由 Cluster 生成，组进度只由 Local 推进。均不在软件掩码中                          |
-| L2 传输游标、真实完成应答、故障与结算状态                         | MFE、W4、W6 各自负责        | 不允许软件 patch 完成状态或通过观察数据反向控制执行                                     |
+| 字段集合                                                                 | 唯一写方                       | 可变时点与约束                                                                |
+| ------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------------- |
+| 精确 shape、块坐标、布局、TK、数值图、共享成员与子块、读计划、矩形写集合 | 编译器                         | 构建时固定，运行态 `patch_mask = ∅`                                           |
+| 目标 capability、版本、独立 commitment、槽位地址和程序身份               | Loader                         | 安装时绑定并校验，双槽一起发布。已安装快照不可改                              |
+| Task 身份、Context、binding 基址、Frame 代、驻留 epoch                   | Runtime 与 W1 按字段分工       | Runtime 绑定实际存储，W1 授予 ticket 与驻留身份。不得写入矩阵数值控制位       |
+| 指令表索引、当前循环序号、经证明的片偏移                                 | UCE                            | 仅可按已安装的仿射计划推进并快照。不得重选 tiling、输出坐标、K 分组或共享成员 |
+| VME/AM 映射、内部 group、回包标签、物理仲裁状态                          | Cluster 与 Local 按字段分工    | 映射只由 Cluster 生成，组进度只由 Local 推进。均不在软件掩码中                |
+| L2 传输游标、真实完成应答、故障与结算状态                                | MFE、W4、W6 各自负责           | 不允许软件 patch 完成状态或通过观察数据反向控制执行                           |
+| 共享对象分配与版本、物理租约、父输出代次与成功位                         | 父服务及 Tile 管理器按职责持有 | 绑定时核实真实 handle，执行中仅按已验证状态转移。程序 `patch_mask = ∅`        |
 
 对非空的 R×C 视图检查 `last_exclusive = base + (R-1)*stride + C*e`。首版要求正步长、`stride >= C*e`、BF16 对齐，扩展精度计算乘加并逐项检溢出。再核对实际有效区间、可访问字节、栈、生产者版本和目标写入唯一性。A 为 K×M、B 为 K×N，转置后输出为 N×M。稀疏 mask 的证明不得仅靠外包围区间。无法证明无害别名则拒绝该映射或在编译时显式物化临时缓冲。
 
 ### 4.3 编译器与 Loader
 
-1. 分块阶段确定 M/N 输出块、完整 K 和 TK 序列。匹配数值 DAG，找出可共享的只读区间、最后使用点和每个融合步骤的舍入点。只有目标支持且数据依赖允许时才生成融合描述。
-2. 在 [资源映射](../../pipeline_validator/compiler/resources.py) 和 [Frame 校验](../../pipeline_validator/package/cu_frame.py) 一侧分别计算目标预算、Frame 活区间、stack 和别名。为后处理参数、转置暂存、终态与应答队列计费。不要把预留空间当成已交付数据。
+1. 先精确匹配已编译形状，确定 M/N 输出块、完整 K、合法 TK、数据布局与静态读写集合。32×32×32 分成 2×2 个输出块，四份 Task 可使用同一程序、不同参数和各自进度。编译器选并发上限、组、地址条带和预取起点。硬件在合法集合中按实际就绪顺序安排。不能通过改变乘加次序规避 bank 冲突。
+2. 在 [资源映射](../../pipeline_validator/compiler/resources.py) 和 [Frame 校验](../../pipeline_validator/package/cu_frame.py) 一侧分别计算目标预算、Frame 活区间、stack 和别名。为私有输出、共享填充、许可表、打包、转置暂存、终态与应答队列计费。不要把预留空间当成已交付数据。
 3. 由 [操作数投影](../../pipeline_validator/package/cu_operand.py)、[生命周期](../../pipeline_validator/package/cu_lifetime.py)、[数值图](../../pipeline_validator/package/cu_values.py) 和 [进展审计](../../pipeline_validator/package/cu_progress.py) 的新版本校验器联查程序 CFG、值/事件图、未来生产者、持有资源与释放路径。循环可用仿射区间及计数证明，拒绝不受限循环和区间溢出。
 4. 维持 `compile_program → CompiledProgram → load_program → LoadedProgram → Simulator.run` 边界。W5 安装时独立重建两槽的访问窗口、目标能力、绑定、程序代次与表。遵守 [入口门控](../../hardware/coral_nexus/rtl/top/cu_v4_entry_gate.sv#L20-L26) 的同槽、同身份约束。若 B 槽有误，A 槽也不得部分生效。
 5. v4 的 policy 7,888 B、执行表 12,008 B/槽和文本 4,096 B/槽是 [三个独立上限](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml#L55-L68)。新增字段须给出新的最坏尺寸、构建验证、ABI 能力发现与版本化拒绝向量。不能借用空余字节绕过冻结。回退在编译选型时完成，对已装载的未知语义硬拒绝。
 
-**新目标的能力与补丁边界。** 目标生成器提供 C、N、每实例 AM/输入组数、每 Context 链上限、程序槽数、支持的服务形态、最大在途量及终态容量。静态承诺进入新版本能力摘要，编译器只能选已声明的形态。运行时只选择合法驻留槽、入口及私有绑定。物理 bank 选择、路由、终态上限和通路宽度的 `patch_mask = ∅`。仅用于调优的延时、仲裁损失和活跃掩码另记测量配置。改变布局、授权、承诺预算或指令语义必须重做目标校验。
+**新目标的能力与补丁边界。** 目标生成器提供 C、N、每实例 AM/输入组数、每 Context 链上限、程序槽数、支持的服务形态、最大在途量及终态容量。静态承诺进入新版本能力摘要，编译器只能选已声明的形态。还要公布矩形上限、可用布局、共享对象容量和每指令 K 上限。运行时仅在编译方案内选择合法入口、实际绑定及驻留槽。物理 bank 选择、路由、终态上限和通路宽度的 `patch_mask = ∅`。仅用于调优的延时、仲裁损失和活跃掩码另记测量配置。改变布局、授权、承诺预算或指令语义必须重做目标校验。
 
 新映像实例化时对每个 owner 独立校验 program 引用、Frame、栈、当前 phase 和所有未来的释放路径。对 [动作表地址](../../hardware/coral_nexus/protocol/cu_operation_v2.yaml#L20-L23) 与 [事件槽](../../hardware/coral_nexus/protocol/cu_carriers.yaml#L80-L84) 保留逻辑编号边界。旧 32/32 的局部编号不能直接寻址全 Tile 的 40 个终态。静态表索引与 owner 私有动态有效位分离，用 `(owner, local_event, generation)` 映射到已预留的终态。发生并发超预算时编译器应分期，Loader 对仍然超额的声明拒绝安装。
 
+**尾块与未登记形状。** [现有尾部补丁](../../hardware/coral_nexus/patches/w3/1102-cu-tail-am.patch#L29-L49)带有 TM、TK 和 VL 限制。已登记形状必须有目标合法的 TK 计划和坐标掩码，或编译时选择等价的通用实现。仅在原计划规定时用 TK1 处理尾 K。无效输入在浮点分类前屏蔽，不能依靠补零消除 sNaN 或越界读。未知 K=190 在只有 128/256 的目标上提前拒绝，提供已编译的 190 后重新提交。Framework 可另行组织 JIT。
+
 ### 4.4 软件实例
 
-以下为行为伪代码，`submit` 表示请求被接受，`await` 表示消费可靠完成。示例目标假设每段最多 4 个 slice，单 slice 最多 32 个 K。该段数仅用于演示。A 为 256×16、B 为 256×16，两个源行步长 32 B，目标为 16×16 BF16。
+下例是行为伪代码，不分配汇编编码。输入为 K-major BF16，两侧各 256 行，每行 32 B，全部在 L1 并已完成各自的入站 WAIT。使用全宽合法 TK2。两个运行版本选其一，受硬件公布的 K 上限限制。
 
 ```text
-await inbound_A
-await inbound_B
-h = submit OPEN(chain=7, m=16, n=16, k_total=256, seed=zero)
-submit SEGMENT(h, seq=0, k_begin=0,   k_count=128, slices=4, tk=2, A, B)
-submit SEGMENT(h, seq=1, k_begin=128, k_count=128, slices=4, tk=2, A, B)
-y = submit FINAL_STORE(h, dst=Y, stride=32, layout=normal, op=narrow_rne)
+# Plan A: K_cmd_max >= 256, all eight slices protected
+submit MATRIX(chain=7, seq=0, first=1, last=1, k_total=256,
+              k_begin=0, k_count=256, tk=2, A=A, B=B, out=Y, event=y)
+
+# Plan B: eight commands, no intermediate drain
+for s in 0..7:
+    submit MATRIX(chain=7, seq=s, first=(s==0), last=(s==7), k_total=256,
+                  k_begin=32*s, k_count=32, tk=2, A=A, B=B,
+                  final_fields=if_last(out=Y,event=y))
+
+# Common success path, Y is the private top-right 16x16 block
 await y
-z = submit MOVE_OUT(Y, bytes=512)
+z = submit MOVE2D(src=Y, dst=Y_l2+32, src_stride=32, dst_stride=64,
+                  row_bytes=32, rows=16, direction=out, piece=top_right)
 await z
-publish OUTPUT_READY
+report BLOCK_RESULT(piece=top_right, success=true)
 ```
 
-两段共享一个逻辑链和 AM，后段从两个源的 4,096 B 偏移开始，均按原始视图基址计算，不能把指针和绝对 K 偏移重复相加。单链共 65,536 MAC、128 个 TK2，最终只窄化一次。例中未展开安装、资源准入、输入释放、失败分支与 Task 退休。实现需在每个真实源最后交接后通知释放，在任一失败后转入取消结算。若目标每段只能容纳 1 个 slice，则拆成 8 段，输出与 flags 不变。
+A、B 引用整段首址。第 s 条短指令偏移 `s×32×32 B`，禁止再叠加一次绝对 K 偏移。两种计划均为 65,536 MAC、128 个 TK2、一次 seed 和一次结果窄化。A 的 8 片内部无换人，B 可在 7 处换人。B 的下一条无需等待本条执行结束，若命令位满只停车本 Context。被接受的命令与未来源引用必须在取消时一起结清。
+
+若 L1 只有两片可用，使用计划 B。UCE 对片 s 的 A、B 依次发入站 MOVE2D 并各自 WAIT，遵守每 Context 同时一个读 MOVE。命令引用当前片视图，片内从 0 开始，绝对 K 只用于检查链连续性。循环可在计算 s 时装入 s+1，重装 s+2 前等待共享管理器释放被复用的 L1 位置。指令的隐式输入释放由硬件记录，不能等待整链 END 才允许换片。每个成功路径都需补齐预留、phase 结束和退休，失败转第 5.4 节。
+
+### 4.5 二维搬运与父级拼接
+
+**输入布局。** 搬运只复制行内连续字节。若 L2 提供完整行序的 A_pack[K,M] 与 B[K,N]，每块从列 m0、n0 取数，两侧 L2 行距为 2M、2N，L1 可压紧为 32 B。若只有普通 A[M,K]，两行 `a b c`、`d e f` 无法通过只调行距变成 `a d`、`b e`、`c f`。要求上游提供已打包视图，或由编译器显式安排合法转换。32×32 BF16 的 A 整体额外物化需 2 KiB 目的空间，单次读写各 2 KiB，冷态测量单列或按真实复用次数摊销。若要求对任意行序输入用一条命令完成转置，另需行列重排或读侧 gather，超出本次 MOVE2D。
+
+对每个非空矩形，分别形成以下有效区间。基址、行数和两个行距均在提交前完成宽整数检溢出和实际权限校验，含末行。两端行距均不小于 row_bytes，BF16 对齐。禁止未证明的别名。行内按服务字和条带拆分，传输范围不得扩展到未授权的邻块。
+
+```text
+src[r] = [src0 + r * src_stride, src0 + r * src_stride + row_bytes)
+dst[r] = [dst0 + r * dst_stride, dst0 + r * dst_stride + row_bytes)
+Y_l2_start = Y_l2_base + m0 * Y_l2_stride + n0 * 2
+```
+
+| 普通行序 32×32 BF16 | 块原点  | 首行偏移 B | 第二行偏移 B | 末行区间 B  |
+| ------------------- | ------- | ---------: | -----------: | ----------- |
+| 左上                | (0,0)   |          0 |           64 | [960,992)   |
+| 右上                | (0,16)  |         32 |           96 | [992,1024)  |
+| 左下                | (16,0)  |       1024 |         1088 | [1984,2016) |
+| 右下                | (16,16) |       1056 |         1120 | [2016,2048) |
+
+每个私有源 16 行、每行 32 B、源行距 32 B、目标行距 64 B。由 64 条逐行指令降到 4 条矩形指令，仍有 64 个逻辑行和 2 KiB 有效输出。一个物理记录保存两端游标、剩余行、未确认片段、失败和隔离状态。每个片段有行号和范围，禁止乱序应答重复增加已覆盖字节。末行发出后仍等全部真实 ACK，成功或失败只给一个逻辑终态。入站同理，完成须在 W4 可见之后。
+
+**覆盖证明。** [旧发布检查](../../pipeline_validator/package/cu_values.py#L1577-L1594)要求每个可写 binding 的连续区间无缝完整。新包由父级登记预期矩形集合，每个 Task 仅获授权写自己的行区间。编译时按父坐标验证，装载时用实际物理映射重做别名和范围检查。对每一行按起点排序，从行首开始逐段检查下一起点等于当前终点，尾端等于有效行末。padding 不可写。相邻分块的包围盒可以重叠，真实字节不相交。右块从第 15 列开始会每行重叠 2 B，并在最右侧漏 2 B，必须在任何写入前拒绝。运行中核对回执行集合和已批准的计划，成功条件见第 5.4 节。
 
 ## 5. 数据流、时序和进展
 
@@ -308,13 +376,13 @@ publish OUTPUT_READY
 | -------- | --------------------------------------------------------------------------------------- | -------------------------------------------- |
 | 待授予   | 授权通过后等待可满足的整组请求，取消可直接撤销未受理项                                  | 候选槽、已经由 W1 承诺的预算，无部分物理授予 |
 | 已绑定   | 原子获得绑定和返回预留，执行一次 seed                                                   | AM、链引用、输出和终态保证                   |
-| 累加中   | 按合法 TK 计划发射。已结清的 slice 边界可以切换，下一段必须连续。最终 commit 后转排空   | 原 AM、在途标签、未完成输入引用              |
-| 排空中   | AM 读与可选后处理各自握手，最后片段离开仍需核对存储可见性                               | AM、片段队列、目标覆盖账                     |
+| 累加中   | 按合法 TK 计划发射。仅指令提交后可以切换，下一段必须连续。最终 commit 后转排空          | 原 AM、在途标签、未完成输入引用              |
+| 排空中   | AM 读与窄化及布局打包各自握手，最后片段离开仍需核对存储可见性                           | AM、片段队列、目标覆盖账                     |
 | 等待结算 | 本链计算、输入、输出、冲突访问与必要 MFE 依赖结清，执行 END，持久化 W6，并消费对应 WAIT | 绑定和本链尚未释放的义务                     |
 | 已关闭   | 旧访问、终态与 WAIT 满足释放谓词，AM 才能重开。phase 和 Task 另行结清                   | 后续仅保留确有必要的上层引用                 |
 | 取消排空 | 任意未完成状态都可转入。禁止新工作，已受理部分逐项结清或确认隔离，完成错误与取消协议    | 按原身份保持在途账目，不能提前重用           |
 
-**C8 的三路交叠见证。** 同一台 VME 绑定甲、乙两条链，甲只有一片，乙有两片。下表按可重叠的相对窗口描述，不规定固定拍数。窗口 2 只借用已释放的输入组，甲的 AM 及输出义务仍由甲持有。
+**C8 的三路交叠见证。** 同一台 VME 绑定甲、乙两条链，甲一条 K=32，乙两条 K=32 且第二条已获接受。下表按可重叠的相对窗口描述，不规定固定拍数。窗口 2 只借用已释放的输入组，甲的 AM 及输出义务仍由甲持有。
 
 | 窗口 | Load                   | MAC             | Drain/Store      | 资源条件                                                             |
 | ---- | ---------------------- | --------------- | ---------------- | -------------------------------------------------------------------- |
@@ -325,11 +393,11 @@ publish OUTPUT_READY
 
 ### 5.2 五个容易混淆的释放点
 
-1. **输入源释放**。外部源先完成入站 MOVE、W4 写可见、W6 成功与匹配 WAIT。本地源先证明真实写覆盖及所需前驱结算。每一生产版本在全部已授权读者交接或确认撤销后才可复用地址。提前 phase 不能因后续 phase 尚未读取而一直不能结束。长期源锁留给独立的版本表持有。
+1. **输入源释放**。外部源先完成入站 MOVE、W4 写可见、W6 成功与匹配 WAIT。本地源先证明真实写覆盖及所需前驱结算。每一生产版本在已承诺读者全部交接或确认撤销后才可复用地址。潜在组成员不占 L1 引用。共享对象的物理就绪与各成员自己的 W6、WAIT 分开检查。提前 phase 不能因后续 phase 尚未读取而一直不能结束。长期源锁留给独立的版本表持有。
 2. **链 END**。只等待本链精确计算区间、读出和写回、目标冲突与因果 MFE 依赖。无关预取、兄弟链、对端 Task、等待本次 END 才能提交的出站 MOVE 都不属于必等集合。参照 [END 判定](../../hardware/coral_nexus/rtl/top/cu_v4_end_gate.sv#L1-L21)。
 3. **AM 重开与 phase 释放**。同 bank 新开需要先前引用结清、旧 END、持久 W6 和匹配 WAIT。phase 释放另查同 phase 相关操作和旧访问。任何局部空闲位均不能单独触发归还。
 4. **最后一次矩阵使用**。只在声明的最后 phase、全部相关 WAIT 成功、无悬挂选择/操作数/AM/返回且后续矩阵入口已经关闭时，向 W1 发送带 ticket 的功能回执。重复回执幂等，错误代次零归还。Ex5 第一阶段不能归还全 Task 配额。[既有回执规则](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L58-L91) 仅适用于其声明的 C2 范围。
-5. **对外完成与退休**。Frame 可见只授权合规的本地读或出站 MOVE。L2 输出需收到全部写确认，完成对应 W6 和 WAIT 后才能发布。退休及取消要检查该 Task 的全部义务，不能套用窄化的链 END 谓词。
+5. **对外完成与退休**。Frame 可见只授权合规的本地读或出站 MOVE。一个子块在全部 L2 写确认、W6、WAIT 及本 Task 义务结清后向父级交付回执，父级收妥后可独立退休。整张矩阵仍需第 5.4 节的发布判定。
 
 ### 5.3 资源守恒与死锁反例
 
@@ -347,27 +415,41 @@ T_free + T_reserved + T_occupied = T_capacity
 
 每个 Context 一读 MOVE、一写 MOVE、一个 phase、一个 Task，另给需要矩阵的 Task 预留一份链终态。主档 `X=0`，段和 Store 使用内部进度与应答槽，最终只有一次链终态。八路全矩阵时需 40 份，建议分成 8 组各 5 份的可靠记录，满计数至少 6 bit。32 份基础与 8 份链分别跟踪，映射到本地记录时处理同沿返回冲突。预留可转占用，WAIT 后同一 Task 可复用，不能再加算一次。对新独立可见的分段事件、故障或取消通知，若不能互斥复用原记录，必须增配 X 或拒绝该并发形态。传输标签、故障保留和返回 FIFO 也需独立可兑现。
 
-W1 对矩阵任务保留一个逻辑名额，Cluster 到 OPEN 才选具体 AM。单一链关闭并满足第 5.2 节后可以释放物理槽，不能在同一名额下有两个未结清的链。最后使用回执按新版本只归还本 owner 尚持有的链名额，基础四项仍到退休或确认隔离才还，禁止套用 v4 的 `2*p`。常规结束和取消争用同一个 ticket 结算位。MFE 及 W4 的端口、请求缓冲和旧代应答另行记账。每个 owner 有独立的续段或结束位置。即使全部 AM 已分配，释放也不需要新链、新程序槽或同伴主动配合。
+W1 对矩阵任务保留一个逻辑名额，Cluster 到首条矩阵指令获授才选具体 AM。单一链关闭并满足第 5.2 节后可以释放物理槽，不能在同一名额下有两个未结清的链。最后使用回执按新版本只归还本 owner 尚持有的链名额，基础四项仍到退休或确认隔离才还，禁止套用 v4 的 `2*p`。常规结束和取消争用同一个 ticket 结算位。MFE 及 W4 的端口、请求缓冲和旧代应答另行记账。每个 owner 有独立的后继指令位置。即使全部 AM 已分配，释放也不需要新链、新程序槽或同伴主动配合。
 
 **新映射候选。** 在分时模型中分开记录驻留 AM、输入组、可执行 PE、返回槽、写队列及终态。每项资源按物理可达域校验 `free + reserved + occupied = capacity`，保留和占用互斥。对新链，同时找到兼容映射与完成所需资源，任一失败均不落部分 grant。每条已接受且活跃的链至少保留一个可提交后继或结束请求的位置。短任务不能挤占已承诺的释放路径。C8 禁止同一 Context 持链等待嵌套短任务。编译器须把无依赖短任务提前或推迟。若一条链依赖另一 Context 的工作，准入前要证明该工作已有可达资源和完成路径，否则拒绝这个计划。
 
-| 反例                 | 如何形成闭环                                                               | 应采取的措施                                                                                                                                 |
-| -------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 长链占满             | 每条长链持 AM，等待另一个无 AM 可用的短任务，短任务完成后长链才结束        | C8 拒绝同一 Context 的嵌套请求，跨 Context 依赖在持有前验证可达性。只留一个全局空 AM 不足以证明可达                                          |
-| 八路都等第九个生产者 | 八个已驻留消费者均已停车，它们等待的生产者需要新的驻留槽、父租约或程序映像 | 编译器与 W1 核对跨 Task 依赖，优先使生产者可运行或预留其完整资源。若生产者尚无可达路径，禁止最后一笔会封闭等待环的准入。仅靠 RR 无法解除此环 |
-| 队首挡住释放         | 新链排队等待 AM，唯一能释放该 AM 的续段或 END 被堵在其后                   | 独立提交槽和返回通路，允许不同 Context 间绕行，编译期拒绝同程序不可达的释放序列                                                              |
-| 读合并等待未来       | 当前读等另一 Context 加入，后者正等当前任务发布                            | 不为凑组等待，独立单播有保底服务                                                                                                             |
-| 预取占满返回         | 预取占满终态或写入槽，AM 排空没有空间，预取又等 AM                         | 对已接受链保留归还路径，预取只借用非保留容量。对源、响应和写端独立仲裁                                                                       |
-| 后处理反向依赖       | 本链 END 等 Bias 或 D，而其生产者必须等本链 END                            | 参数先就绪，或在独立中间缓冲交付后分阶段处理，必要时退回 Frame                                                                               |
-| 一次授予两处等锁     | 已预留源锁等待目的写，另一链持目的写等待同一源的旧读者                     | 将源版本、目标重叠区、WAIT、可达 PC 和资源预留纳入同一等待图，拒绝环或按一致顺序整体取得                                                     |
+**新增账本。** 对 C8，当前状态之外最少 8 个后继命令位。按每个 Context 一个在途读 MOVE，最多 8 个逻辑等待者可指向一个物理填充。MOVE 完成后读计划继续存在，不能借用已回收的事件槽保存读权限。八个链终态不能兼作行 ACK、组播支路、共享对象或父记录。父级若占同一终态池需另计 X。初版按独立表评估，准入分别验证每项的峰值和释放路径。
+
+**无环供数策略。** 编译器按共享组规定 K 窗口获取顺序，在准入时为合法的前进单元原子预留所需 A+B 空间或确认已有同版对象。物理 MOVE 仍可依次发出。不能先占最后一块 A 再等无法分配的 B。跨组依赖检查全局顺序。获得 PE 前，以逻辑元素与版本逐项检查输入覆盖。已交接者持有该指令独占的有效 G 副本，未交接者仍有受保护且已就绪的 L1 版本。交接时原子转移责任，二者并集须覆盖本条全部有效输入。旧 L1 可在交接后回收，启动时按 G 标签核对已交接的数据，不重查已释放的 L1 代次。每条指令还需一组可推进的 G 和必要返回位置，G 在本片实际消费完并结清后可依次重填。快方等空间时不持 PE 或占用慢方最后一笔请求/回包机会。预取只用剩余资源。若静态方案不能证明前进，先减小窗口、减少并发或改为私有输入，再重新验收。
+
+| 反例                 | 如何形成闭环                                                                      | 应采取的措施                                                                                                                                 |
+| -------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| 长链占满             | 每条长链持 AM，等待另一个无 AM 可用的短任务，短任务完成后长链才结束               | C8 拒绝同一 Context 的嵌套请求，跨 Context 依赖在持有前验证可达性。只留一个全局空 AM 不足以证明可达                                          |
+| 八路都等第九个生产者 | 八个已驻留消费者均已停车，它们等待的生产者需要新的驻留槽、父租约或程序映像        | 编译器与 W1 核对跨 Task 依赖，优先使生产者可运行或预留其完整资源。若生产者尚无可达路径，禁止最后一笔会封闭等待环的准入。仅靠 RR 无法解除此环 |
+| 队首挡住释放         | 新链排队等待 AM，唯一能释放该 AM 的续段或 END 被堵在其后                          | 独立提交槽和返回通路，允许不同 Context 间绕行，编译期拒绝同程序不可达的释放序列                                                              |
+| 读合并等待未来       | 当前读等另一 Context 加入，后者正等当前任务发布                                   | 不为凑组等待，独立单播有保底服务                                                                                                             |
+| 预取占满返回         | 预取占满终态或写入槽，AM 排空没有空间，预取又等 AM                                | 对已接受链保留归还路径，预取只借用非保留容量。对源、响应和写端独立仲裁                                                                       |
+| 长指令困住慢链       | 快链持 PE 等第 3 片覆盖第 1 片，慢链要先使用同一 PE 消耗旧 G，才有位置取完第 1 片 | 指令内输入必须全部可用。两片滚动用短指令并在边界让行。不允许依据下一片大概率会到就开算                                                       |
+| 反向占位             | 两链各占最后一份 A 或 B，等待另一份输入才消费                                     | 以合法进度单元整笔预约，统一窗口次序，慢方保留 G 和 W4/MFE 服务                                                                              |
+| 父级占满子槽         | 前八块已写 L2 却各持 Context 等整图发布，第九块无法启动                           | 父级保存可独立退休的回执，终态和表项计入准入，已交付者不等整图                                                                               |
+| 一次授予两处等锁     | 已预留源锁等待目的写，另一链持目的写等待同一源的旧读者                            | 将源版本、目标重叠区、WAIT、可达 PC 和资源预留纳入同一等待图，拒绝环或按一致顺序整体取得                                                     |
 
 **可证明边界。** 在无外部服务假设下检查不丢失、不重放、不越权、载荷稳定与有限容量。另在输入最终可用、已受理事务最终得到有效应答、终态消费者最终接收、公平授予及有限程序的假设下验证活性。不要把“所有内部等待最终解除”写成前提。按每个可达非终止状态建立等待边，排除无可服务出口的闭合集合与公平调度下的无限循环。先在缩小配置中穷举，使用错误变体确认能发现上述环，再分别证明局部不变量和跨模块组合假设。给出覆盖上限及未证明部分。
 
 ### 5.4 取消、错误与复位
 
-保持 [既有搬运账本的时序语义](guides/T004_ledger_refinement.md#L7-L23)。取消先与完整 owner 比较，冻结新提交并清理尚未发射的候选。已启动的复合访问继续完成必要片段或收到下游明确隔离确认。每项仅结算一次。与 MFE terminal 同拍或更早的取消得到失败，晚于已经确定的终态时保持背压中的旧载荷不变，由 W6 阻止取消后的成功唤醒。
+保持 [既有搬运账本的时序语义](guides/T004_ledger_refinement.md#L7-L23)。取消先与完整 owner 比较，冻结新提交并清理尚未发射的候选。已启动的复合访问继续完成必要片段或收到下游明确隔离确认。每项仅结算一次。已有物理终态不得被事后改写。[MFE 同拍结算与写 ACK](../../hardware/coral_nexus/rtl/memory/mfe_top.sv#L64-L83)允许物理写记为 COMPLETED。新版本单 Task 主动取消若在本人逻辑成功提交前或同拍生效，本人只收到一次取消，不得成功唤醒。已锁存的成功不倒改，后到取消不得再次结算。同拍优先级是待冻结的逻辑规则，物理 ACK 仍按原协议吸收。
 
 已写入的部分 Frame 字节不做无依据的回滚承诺。失败时封锁相关结果发布，等待写入静默、失效或重新初始化后才允许复用。局部取消不得篡改未取消订阅者的载荷。若触发已有 Group fail-stop，按 Group 协议扩展取消范围。复位必须有跨 epoch 的链路静默或隔离证据，仅清零 tag 计数器不能隔离旧回包。
+
+**开链后提前取消。** 若末条尚未提交，取消结算器直接使用首条已绑定的链事件，阻止继续接单，逐项隔离已接受但未执行的后继和在途写。以持久失败及取消确认替代成功路径的 END 与 WAIT，原归还键只消费一次。不得等待未来末条或被取消程序继续发指令。
+
+**订阅取消。** 只终止指定成员的后续发射并注销其未开始的读计划。已发的支路要逐笔确认交接或隔离。还有其他成员就继续物理填充，独立发终态。最后一人取消时关闭加入，停止新的物理行，已接受的写等 ACK，旧读回包吸收，再失效未完整对象。严重错误按[原有故障范围](contracts/execution.md#L11)处理，禁止承诺硬故障下仅局部取消。
+
+**整图发布。** 父记录持有目标分配与代次、静态应交付块集合、已收妥位图和粘滞失败标记。成功回执仅在对应子任务确定成功、写覆盖与 ACK 齐全、无可推翻它的未结义务后锁存。重复的相同回执幂等，冲突或伪造回执报错，旧代不得增加成功数。全部期望块成功且父级未取消时，原子地将唯一版本转为可见。跨 Context 的后继只能在此后从 L2 重新获得合法输入。
+
+任一块单独取消或失败即关闭成功发布。不要据此取消其他任务的共享读权。未接收的工作可停止派发，已接受工作应安全结清，剩余等待须得到明确的撤销或错误通知。父级在所有旧写和引用静默后只交付一次失败，不补算、不撤销已落地字节。原地址复用前建立新代，完整重试。若父级要在任一子项失败时也继续派发其他块，须另证资源可达性。
 
 ## 6. 配置与性能模型
 
@@ -399,19 +481,29 @@ lanes_per_VME    = 128 / K
 
 **两链样例。** `A0×B0` 与 `A0×B1`，每个源块为 1 KiB。独立读需要 4 KiB，复用 A0 需要 3 KiB。两台实例独立消费时端点逻辑输入仍为 4 KiB。原 Ex2 已在 VRF 共用 A0，其 Frame 有效读就是 3 KiB。以原 Ex2 作为对照时不得再扣 1 KiB。
 
-**四实例二维样例。** 令 E00、E01、E10、E11 分算 `A_i×B_j`。A0、A1 各服务一行，B0、B1 各服务一列。C2 下两 Task 各持同一输出行的两块。仅同 owner 共享时读取 6 KiB，只有两个 B 也具备共同授权的后备对象时才能降至 4 KiB。四份输出共 2 KiB。切分关系、授权和输入到达时间均要记录。
+**四实例二维样例。** E00、E01、E10、E11 分算 `A_i×B_j`，对应四个 owner。A0、A1 各服务一个输出块行，B0、B1 各服务一个块列。每个完整 K=32 的输入子块 1 KiB。仅 A 轴共享时，两个 A 加四个私有 B 共读 6 KiB。两轴都获权且全部命中才降到 4 KiB。四份输出共 2 KiB。以下先只算 VME 热窗。
 
-| 每 64 沿一批 K=32 输出             |   无共享 | 同 owner 共享 A | 两轴均共享 |
-| ---------------------------------- | -------: | --------------: | ---------: |
-| L1 输入源读                        |    8 KiB |           6 KiB |      4 KiB |
-| 源读平均需求                       | 128 B/沿 |         96 B/沿 |    64 B/沿 |
-| 端点逻辑消费                       |    8 KiB |           8 KiB |      8 KiB |
-| 含 BF16 写回的共用端口需求         | 160 B/沿 |        128 B/沿 |    96 B/沿 |
-| 假定共用总吞吐 64 B/沿时的搬运下界 |   160 沿 |          128 沿 |      96 沿 |
+| 每 64 沿一批 K=32 输出             |   无共享 | 仅共享 A | 两轴均共享 |
+| ---------------------------------- | -------: | -------: | ---------: |
+| L1 输入源读                        |    8 KiB |    6 KiB |      4 KiB |
+| 源读平均需求                       | 128 B/沿 |  96 B/沿 |    64 B/沿 |
+| 端点逻辑消费                       |    8 KiB |    8 KiB |      8 KiB |
+| 含 BF16 写回的共用端口需求         | 160 B/沿 | 128 B/沿 |    96 B/沿 |
+| 假定共用总吞吐 64 B/沿时的搬运下界 |   160 沿 |   128 沿 |      96 沿 |
 
 **后果。** 即使输入完全共享，若目标只有单一 512 bit/沿读写总预算，K=32 时最好的这组模型仍受限于 96 沿，计算利用率上界为 64/96，约 66.7%。还没计入 MFE 落地、RVV、参数读取、冲突及仲裁损失。若为独立读写端口，分别按服务率取最大值。512 bit 仅作为共用端口对照，当前 [W4 参数](../../hardware/coral_nexus/rtl/memory/c029_params_pkg.sv#L5-L17) 的 `DATA_BYTES=32` 不能直接换算为整个 Tile 的持续带宽。
 
-**融合样例。** Ex4 双块中间 C 为 1,024 B。若无额外读者，可删除一写一读合计 2,048 B 的 Frame 有效流量。最终 Y 的 1,024 B 写入与后续出站搬运仍须计入。不能将本地节省直接折算为 DDR 节省。
+**两级复用分账。** 固定四块、8 次逻辑入站、A 已预排、一次冷填充窗口、无填充字节、无重试。下表为有效 KiB。物理 burst、片段和 ACK 另记。每行最终 Y 写 L1、出站读 L1、写 L2 各 2 KiB。
+
+| 路径                         | L2 源读 | MFE 写 L1 | VME 从 W4 读 | 四台 G 收到 | W4 全客户端读 / 写 | 共用 4R+1W 时批间隔下界 |
+| ---------------------------- | ------: | --------: | -----------: | ----------: | ------------------ | ----------------------: |
+| 私有输入                     |       8 |         8 |            8 |           8 | 10 / 10            |                  320 沿 |
+| 共享入站，行全部错过且无副本 |       4 |         4 |            8 |           8 | 10 / 6             |                  192 沿 |
+| 共享入站，同窗全部合并       |       4 |         4 |            4 |           8 | 6 / 6              |                  192 沿 |
+
+按 `max(64, ceil(read_B/128), ceil(write_B/32))` 计算，仅适用于所有客户端受同一组 4R+1W 限制的稳态对照。例如最后一行读 48 沿、写 192 沿，行组播能省读却不能改善此写瓶颈。若 MFE 使用独立通路，必须根据各端口和共用 bank 重算，不能沿用 192 沿。这些值不含 L2 外部时延、控制和仲裁。不得据此宣布吞吐收益。
+
+**非矩阵对照。** 两个 RVV 任务各读相同 1 KiB 只读参数一次，可共享入站至 1 KiB，但按两次独立本地读取计 2 KiB。首版不承诺 RVV 参与 VME 行组播。对完全私有流不预扣流量。对 Ex4 双块，中间 C 为 1 KiB，仍需 1 KiB 写和 1 KiB 读，另计最终 Y 和出站。对跨 Task 交接的一个 16×16 BF16 块，至少增加一次 512 B L2 写和一次 512 B 重读，尚未计两端本地操作。
 
 ### 6.3 探索配置与物理设计
 
@@ -420,7 +512,7 @@ lanes_per_VME    = 128 / K
 | 私有 Operand 写 | 每实例 4、8、16、32 B/沿，主档 32 B/沿                             | 端口字节、行接收间隔、布线、写使能、频率。多槽只能掩盖交接气泡                |
 | AM 读           | 每实例 4、8、16、32 B/沿，主档 16 B/沿                             | 读 mux、同子块冲突、结果队列、MAC 反馈路径的 slack                            |
 | 驻留和分发      | 关闭、只合并、只驻留、同时启用                                     | 相同调度与错峰到达下的真实读节省、命中、重读、复制字节、扇出和等待            |
-| 后处理          | RVV、共享 4/8 Lane、每实例 4 Lane                                  | 完整 K 分布、突发输出、排队、参数带宽、可门控比例                             |
+| 窄化            | 原 RVV 对照、共享 4/8 Lane、每实例 4 Lane                          | 完整 K 分布、突发输出、排队、flags 和可门控比例                               |
 | 形态            | C2 原版 N=1…4 对照。新版本以 C8/N4 为目标，C2/N4、C4/N4 为资源对照 | 对固定 C8 再限制活跃数为 1、2、4、8，测覆盖等待的收益。硬件规模比较需单独构建 |
 
 每实例两组 A/B 最多 4 KiB，两个 FP32 AM 合计 2 KiB，既有滚动暂存 512 B。四实例共 26 KiB 的逻辑载荷，不含元数据、纠错、端口复制、额外排队与布局缓冲。保留寄存器 MT 或换为 SRAM 的物理成本可能相差很大。不要按逻辑字节直接预测面积。
@@ -433,7 +525,7 @@ lanes_per_VME    = 128 / K
 
 **为什么不能只加口。** 对单个对齐 32 B 事务，按 [接收条件](../../hardware/coral_nexus/rtl/memory/l1_bank.sv#L395-L404)、[读写发起](../../hardware/coral_nexus/rtl/memory/l1_bank.sv#L459-L471)、[同步读](../../hardware/coral_nexus/rtl/memory/l1_bank.sv#L729-L743)、[fin 判定](../../hardware/coral_nexus/rtl/memory/l1_bank.sv#L761-L771) 和 [释放](../../hardware/coral_nexus/rtl/memory/l1_bank.sv#L817-L882) 推导，最早读为 t 接受、t+1 读、t+2 收到、t+3 fin，t+4 才能重授。写为 t 接受、t+1 送数、t+2 fin。即便无限请求口，每沿 4 读 1 写也需要 `4×4 + 1×3 = 19` 个 bank 占用周期，超过 16 个 bank 的供应。该反例只针对旧单拍事务，不适用于长 burst。
 
-**主档组织。** 将逻辑请求端与 SRAM 服务端分离。矩阵侧每实例一条 256 bit 读返回，四台共用一条 256 bit 写入。分四组，每组四个 bank，`group = bank mod 4`。组内每沿最多选择一个读，写请求全局至多一个，允许与同组另一 bank 的读并行。每个物理 bank 每沿最多一次读或写，不要求双口 SRAM。读返回经 4×4 路由到已预留的端点，组播扩展单独计价。这里的 4R+1W 是四个读服务和一个写服务的总和，八个 Context 不各带一套宽总线。
+**主档组织。** 将逻辑请求端与 SRAM 服务端分离。矩阵侧每实例一条 256 bit 读返回，四台共用一条 256 bit 写入。分四组，每组四个 bank，`group = bank mod 4`。组内每沿最多选择一个读，写请求全局至多一个，允许与同组另一 bank 的读并行。每个物理 bank 每沿最多一次读或写，不要求双口 SRAM。读返回经 4×4 路由到已预留的端点，组播分发另计扇出和寄存开销。这里的 4R+1W 是四个读服务和一个写服务的总和，八个 Context 不各带一套宽总线。
 
 1. 在授权、依赖和 bank 选择之前构造完整事务。对齐的矩阵单行由新入口受理。跨行、跨条带和旧复合访问保留完整预检及原子占用语义，不能部分写入后才发现另一段越界。
 2. 每笔单行事务预留返回位置，携带 owner、代次、读写方向、地址、有效字节与事务号。矩阵快路径每沿可对无冲突 bank 发起下一次访问。同步读数据和有效位锁存到保留级，写在真实字节使能生效后结束物理占用。下一沿可用端口，旧事务的顺序、源锁及未确认引用继续保留至对应交付或隔离。若 SRAM 宏不能满足此启动间隔，降档或改布局后重测。
@@ -460,6 +552,8 @@ assert (len(reads), len(writes)) == (256, 64)
 
 每沿四个独立读组、五个不同 bank。64 沿合计读 8,192 B、写 2,048 B。将四个 b 都改成 j 即产生热点。把偏移从 0 增至 1,024 B 也仍在同一 bank。这两种同 bank 冲突必须出现真实等待。另取读 bank 集合 `{0,4,8,12}`，四者物理独立却共享一个读组，因此该组每沿最多服务一笔。此例假设每条流已预备好，尚需检查首个返回延迟、最后 ACK、填充覆盖、输出槽复用和跨批稳态。
 
+**真实程序门。** 编译器在决定分块、A/B 存法、条带偏移和各流起点后产生正常程序。用实际绑定及预取轨迹重建地址，与上述模型的理想布局、同组热点、无错峰三个对照核对。单独报告有多少读机会受版本、G、预取距离或实际物理条带所限。A17 的脚本只检验一个构造，A28 需经 ELF、真实授权和 W4 握手。
+
 **流量边界。** C8 主档每个 Context 一链，四位不同 owner 的私有输入按无共享列计。K=32 无额外流量时，独立读写通路的下界为 `max(ceil(8192/R), ceil(2048/W))`，R、W 的单位均为 B/沿。读写共用 B 时改为 `ceil(10240/B)`。与计算、AM 和 Operand 各级服务下界取最大值，只用于理想稳态。
 
 | N4 无共享，K=32                      | 计算 | 每实例 Operand 写 | 每实例 AM 读 | 全 Tile Frame 服务 | 稳态批间隔下界 |
@@ -475,13 +569,16 @@ assert (len(reads), len(writes)) == (256, 64)
 
 **建议先实现主档的结构模型。** 在 K=32 且各级匹配时，单独从主档升至宽档不改善 64 沿下界。K=16 时计算只需 32 沿，主档排空及写回仍各需 64 沿。若 TK2 和布局均合法，宽档可将这两个下界都缩到 32 沿。K=128 时 32 bit 单字读的 256 拍已等于理想计算窗口，宜对闲置窄化 Lane 和空闲分区做时钟使能。选择档位必须基于实际 K 分布和输出阻塞。
 
-| 结构量      | 粗估与限定                                                                                                                                                                                                                                                                                                                                                              | 设计含义                                                                                                                                |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| 上下文状态  | 现有 [ROB 分区](../../hardware/coral_nexus/rtl/scalar/RetirementPartitionBank.scala#L116-L126) 每个 Context [16 项](../../hardware/coral_nexus/configs/cs1_c2.yaml#L11-L14)，[标量 LSU 配额](../../hardware/coral_nexus/rtl/scalar/NexusScalarLsuParams.scala#L32-L38) 每个 Context 16 项。完整复制时两类分别由 32 增至 128 项，取指上限按每个 Context 2 笔从 4 增至 16 | 先以私有 16 项为功能参照，再分别测每个 Context 8 项与共享溢出池。缩减要重验真实发射束、异常、提交、最小进展和所有标签                   |
-| 寄存器      | 按每个 Context 32×32 bit 整数、32×[128 bit 向量](../../hardware/coral_nexus/configs/params.d/upstream_coralnpu.json#L18-L26) 的逻辑镜像估算，新增六个 Context 约 3.75 KiB。若另有 32×32 bit 浮点状态再加 0.75 KiB                                                                                                                                                       | 按上游默认 VLEN 估算，须用生成参数复核。不含旁路、端口复制、CSR 和计分板。按 owner 分区后注册选择，避免将八份 RF 同时接到所有运算单元   |
-| AM 与暂存   | 双 AM 总有效载荷仍为 8 KiB。每台相对 [旧配置](../../hardware/coral_nexus/configs/cu_c2_n4.yaml#L20-L40) 多一份 512 B 输出保证，四台共增加 2 KiB。主档 16 个返回槽另计 512 B。若还需独立行暂存，再加 512 B                                                                                                                                                               | 从 26 KiB 基数算，三个明确分项得到 28.5 或 29 KiB，不含额外队列、元数据、寄存器和端口复制。旧排空存储需能按模式复用，否则按实际增量重算 |
-| 数据路径    | 单字、主档、宽档的四台排空数据分别为 128、512、1,024 bit/沿。主档相对单字每一级数据寄存器多 384 bit。主档 16 路 RNE，宽档 32 路。W4 主档和宽档有效载荷连线分别 1,280 和 1,536 bit/沿                                                                                                                                                                                    | 比较 PVT 下 MT 负载、MUX、写掩码、跨区布线及扇出。后处理的宽度增长不等价于全 Tile 面积比例                                              |
-| W4 返回选择 | 按 1 bit 的 2:1 mux 等价数，四路任取 16 bank 约 `4×15×256=15360`，四组局部 4:1 加四路 4:1 约 `(4×3+4×3)×256=6144`                                                                                                                                                                                                                                                       | 仅为读数据选择项，后者减少 60% 但会引入同组冲突。两者均不含 tag、控制、写分发、布线及组播。不能解释为面积节省 60%                       |
+| 结构量         | 粗估与限定                                                                                                                                                                                                                                                                                                                                                              | 设计含义                                                                                                                                |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 上下文状态     | 现有 [ROB 分区](../../hardware/coral_nexus/rtl/scalar/RetirementPartitionBank.scala#L116-L126) 每个 Context [16 项](../../hardware/coral_nexus/configs/cs1_c2.yaml#L11-L14)，[标量 LSU 配额](../../hardware/coral_nexus/rtl/scalar/NexusScalarLsuParams.scala#L32-L38) 每个 Context 16 项。完整复制时两类分别由 32 增至 128 项，取指上限按每个 Context 2 笔从 4 增至 16 | 先以私有 16 项为功能参照，再分别测每个 Context 8 项与共享溢出池。缩减要重验真实发射束、异常、提交、最小进展和所有标签                   |
+| 寄存器         | 按每个 Context 32×32 bit 整数、32×[128 bit 向量](../../hardware/coral_nexus/configs/params.d/upstream_coralnpu.json#L18-L26) 的逻辑镜像估算，新增六个 Context 约 3.75 KiB。若另有 32×32 bit 浮点状态再加 0.75 KiB                                                                                                                                                       | 按上游默认 VLEN 估算，须用生成参数复核。不含旁路、端口复制、CSR 和计分板。按 owner 分区后注册选择，避免将八份 RF 同时接到所有运算单元   |
+| AM 与暂存      | 双 AM 总有效载荷仍为 8 KiB。每台相对 [旧配置](../../hardware/coral_nexus/configs/cu_c2_n4.yaml#L20-L40) 多一份 512 B 输出保证，四台共增加 2 KiB。主档 16 个返回槽另计 512 B。若还需独立行暂存，再加 512 B                                                                                                                                                               | 从 26 KiB 基数算，三个明确分项得到 28.5 或 29 KiB，不含额外队列、元数据、寄存器和端口复制。旧排空存储需能按模式复用，否则按实际增量重算 |
+| 数据路径       | 单字、主档、宽档的四台排空数据分别为 128、512、1,024 bit/沿。主档相对单字每一级数据寄存器多 384 bit。主档 16 路 RNE，宽档 32 路。W4 主档和宽档有效载荷连线分别 1,280 和 1,536 bit/沿                                                                                                                                                                                    | 比较 PVT 下 MT 负载、MUX、写掩码、跨区布线及扇出。后处理的宽度增长不等价于全 Tile 面积比例                                              |
+| W4 返回选择    | 按 1 bit 的 2:1 mux 等价数，四路任取 16 bank 约 `4×15×256=15360`，四组局部 4:1 加四路 4:1 约 `(4×3+4×3)×256=6144`                                                                                                                                                                                                                                                       | 仅为读数据选择项，后者减少 60% 但会引入同组冲突。两者均不含 tag、控制、写分发、布线及组播。不能解释为面积节省 60%                       |
+| 新控制状态     | 每条活链 1 个额外命令位。若每项用 32 B 的受保护表引用和游标，8 项约 256 B。若 8 个逻辑等待项各 32 B，再加 256 B。4 个 32 B 行副本另占 128 B                                                                                                                                                                                                                             | 合计 640 B 只是示意增量，不含标签、权限、对象、读计划、应答和端口。容量和实际编码由后续规格冻结，不能视为总面积                         |
+| 输入保活       | 单链 K=256 全备为 16 KiB，8 链私有共 128 KiB。按双片 K=32 滚动共 32 KiB。四块共享两轴时每个 K 窗口为 4 KiB，两片 8 KiB，三片 12 KiB                                                                                                                                                                                                                                     | 均为 L1 配额，不含 G、输出和栈。多一片以 4 KiB 换取允许更大进度差的机会，不能保证不再互等                                               |
+| 物理共享与发布 | 设有 O 个活对象，每个同时最多 U 个读者，每位至多 P 个未结使用。仅剩余计数下限为 `O×U×ceil(log2(P+1))` bit。每张 B 块结果若按位图去重至少 B bit，加失败状态和代次                                                                                                                                                                                                        | 还需另计物理装入表、每行进度、每个已承诺读的身份、实际授权、地址比较和跨域回包。查表、仲裁和取消广播应分级，不能把组合扇出接到 MAC 反馈 |
 
 **分组代价。** 取无写竞争、四个读地址独立均匀、每个请求者只给一个候选的单沿模型。若 G 个组各只取一个读，期望可服务数为 `G × (1 − (1 − 1/G)⁴)`。四组约为 2.73 读/沿，全互连只限 bank 冲突时约为 3.64 读/沿。四组的 4 读峰值依赖错峰或独立行调度。建议先用编译器提供合法的起始条带顺序，再比较每流一项和两项候选的选择代价。只可重排无依赖的预取，不能越过源版本、屏障及同址写。实际步长可能高度相关，须连同同组压力用例报告。
 
@@ -491,26 +588,30 @@ assert (len(reads), len(writes)) == (256, 64)
 
 比较时固定 C8/N4 单独扫描 W4 和 AM，再固定端口与 N4 比较物理 C2、C4、C8。每个 Context 一链时 C2 只能同时驱动两台，另测旧 C2 的 2+2 双链调度。C4 与 C8 都能驱动四台，它们之间的比较更适合隔离额外驻留对访存等待的掩盖。相同 C8 限制活跃数只用于量化隐藏等待和门控，不能据此算面积节省。主档优先保留八路能力。低并发负载可门控闲置状态。若读供给或 MFE 已限速，先修正布局、复用或服务间隔。只有短 K 和实测写回反压成为主要损失、解除后能覆盖新增功耗与面积且满足时序时，才优先升级 256 bit 排空和第二写路。
 
+**单条 K 上限的代价。** 先用 32 验证命令交叠和切换，再用能执行多片的候选验证指令内不换链。对相同 256 项工作量，依次扫描单条 K 上限 32、64、128、256，对应最少 8、4、2、1 次矩阵提交及 64、128、256、512 沿理想连续计算。只在输入能保活、数值轨迹一致、节省的 UCE 指令确实减少空转且同机另一链的尾延迟可接受时提升上限。支持长指令的机器仍允许编译器发短指令。
+
 ## 7. 实现接入与兼容策略
 
 不改写受保护的旧入口。先在同等端口约束下用周期模型拆分因果，再由独立、显式选择的候选 provider 接入真实路径。以下是改动归属，文件链接标明基线可复用的职责。新模块名、编码和具体实施计划由后续规格冻结。
 
-| 范围        | 接入位置                                                                                                                                                                                                                                               | 需要保持的约束                                                                         |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| W1 / W2     | [准入与运行](../../pipeline_validator/cosim/cu_launch.py)、[Context](../../hardware/coral_nexus/rtl/scalar/Context.scala)、[Scheduler](../../hardware/coral_nexus/rtl/scalar/Scheduler.scala)                                                          | Ticket 与 owner 精确绑定，已接受指令只推进一次 PC。控制器内部微步不占虚构的 UCE 发射槽 |
-| W3 共享调度 | [phase 池](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv)、[供给提示](../../hardware/coral_nexus/rtl/vme/cu_v4_supply_arb.sv)、[链入口](../../hardware/coral_nexus/rtl/top/cu_tile_issue.sv)                                                   | 物理绑定唯一。不得直接修改旧 FIFO 头规则而继续声称旧授权                               |
-| W3 每实例   | [操作数存储](../../hardware/coral_nexus/rtl/vme/cu_operand_store.sv)、[读出](../../hardware/coral_nexus/rtl/vme/cu_am_readout.sv)、[AM 接线](../../hardware/coral_nexus/patches/w3/0701-cu-am-datapath.patch)                                          | 局部控制按真实握手更新。保留原 VRF 与 PRELOAD 路径，补齐独立候选和排空追踪             |
-| W4          | [源锁](../../hardware/coral_nexus/rtl/memory/cu_v4_source_lock_gate.sv)、[顺序门](../../hardware/coral_nexus/rtl/memory/cu_v4_cross_order_gate.sv)、[共享访问](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv)                                     | 增加本地矩阵客户端时扩展冲突矩阵、队列、旧代检查和仲裁。与标量、向量和 MFE 逐对验证    |
-| W5          | [编译与封包](../../hardware/coral_nexus/scripts/lib/cu_kernel_build.py)、[选择检查](../../pipeline_validator/package/cu_selection.py)、[程序加载投影](../../pipeline_validator/cosim/cu_exec_projection.py)                                            | 独立版本、真实 ELF 窗口、双槽原子安装、显式拒绝向量，保留旧冻结字节                    |
-| W6          | [终态存储](../../hardware/coral_nexus/rtl/w6/terminal_store.sv)、[最后使用](../../hardware/coral_nexus/rtl/top/cu_v4_last_use_gate.sv)                                                                                                                 | 返回信用、幂等、WAIT、取消与旧代迟到分开计账                                           |
-| W7          | [运行编排](../../hardware/coral_nexus/verification/unit/cu/run_v4_profile.py)、[峰值检查](../../hardware/coral_nexus/verification/checkers/cu_v4_peak_diag.py)、[离线复判](../../hardware/coral_nexus/verification/checkers/cu_v4_profile_verifier.py) | 另建带版本的观察和复判入口，不得将新事件冒充旧协议的握手或混入固定矩阵                 |
+| 范围                | 接入位置                                                                                                                                                                                                                                               | 需要保持的约束                                                                                        |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| W1 / W2             | [准入与运行](../../pipeline_validator/cosim/cu_launch.py)、[Context](../../hardware/coral_nexus/rtl/scalar/Context.scala)、[Scheduler](../../hardware/coral_nexus/rtl/scalar/Scheduler.scala)                                                          | Ticket 与 owner 精确绑定，已接受指令只推进一次 PC。控制器内部微步不占虚构的 UCE 发射槽                |
+| W3 共享调度         | [phase 池](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv)、[供给提示](../../hardware/coral_nexus/rtl/vme/cu_v4_supply_arb.sv)、[链入口](../../hardware/coral_nexus/rtl/top/cu_tile_issue.sv)                                                   | 物理绑定唯一。不得直接修改旧 FIFO 头规则而继续声称旧授权                                              |
+| W3 每实例           | [操作数存储](../../hardware/coral_nexus/rtl/vme/cu_operand_store.sv)、[读出](../../hardware/coral_nexus/rtl/vme/cu_am_readout.sv)、[AM 接线](../../hardware/coral_nexus/patches/w3/0701-cu-am-datapath.patch)                                          | 局部控制按真实握手更新。保留原 VRF 与 PRELOAD 路径，补齐独立候选和排空追踪                            |
+| W4                  | [源锁](../../hardware/coral_nexus/rtl/memory/cu_v4_source_lock_gate.sv)、[顺序门](../../hardware/coral_nexus/rtl/memory/cu_v4_cross_order_gate.sv)、[共享访问](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv)                                     | 增加本地矩阵客户端时扩展冲突矩阵、队列、旧代检查和仲裁。与标量、向量和 MFE 逐对验证                   |
+| W4 / MFE 与父级服务 | [本地口](../../hardware/coral_nexus/rtl/memory/mfe_l1_port.sv#L12-L25)、[物理事务](../../hardware/coral_nexus/rtl/memory/mfe_top.sv#L3-L17)、[外部服务](../../pipeline_validator/cosim/native_services.py#L401-L435)                                   | 双向行游标、共享租约与逻辑等待者独立、按分片结算，父级持有矩形授权及唯一发布位。旧版仍按单 owner 处理 |
+| W5                  | [编译与封包](../../hardware/coral_nexus/scripts/lib/cu_kernel_build.py)、[选择检查](../../pipeline_validator/package/cu_selection.py)、[程序加载投影](../../pipeline_validator/cosim/cu_exec_projection.py)                                            | 独立版本、真实 ELF 窗口、双槽原子安装、显式拒绝向量，保留旧冻结字节                                   |
+| W6                  | [终态存储](../../hardware/coral_nexus/rtl/w6/terminal_store.sv)、[最后使用](../../hardware/coral_nexus/rtl/top/cu_v4_last_use_gate.sv)                                                                                                                 | 返回信用、幂等、WAIT、取消与旧代迟到分开计账                                                          |
+| W7                  | [运行编排](../../hardware/coral_nexus/verification/unit/cu/run_v4_profile.py)、[峰值检查](../../hardware/coral_nexus/verification/checkers/cu_v4_peak_diag.py)、[离线复判](../../hardware/coral_nexus/verification/checkers/cu_v4_profile_verifier.py) | 另建带版本的观察和复判入口，不得将新事件冒充旧协议的握手或混入固定矩阵                                |
 
 **C8 接入顺序。** 以下阶段各用独立的候选身份。功能组合只在最终整合配置重新运行后才可认定。
 
 1. **控制面。** W0/编译器先登记版本化 C8 能力和拒绝向量。W1/W2 扩充准备、准入、Context 状态和精确唤醒。W5 解耦八份执行实例与 A/B 安装槽，W6 提供 40 份基础及链终态。先以窄通路验证八路驻留、旧代隔离和第九项补位。
 2. **矩阵面。** W3 以 AM 为粒度做可达授予，重构所有单 bit Context 索引和双位 mask。核对 PRELOAD、输入组、MT 及 RVV 写回各级身份。在 C8 下分别见证一台有两位 owner、四台共八条链以及长链续段。
 3. **数据面。** W4 从单行矩阵事务开始，先验证输入宽写、独立 2×2 排空和错峰 bank 路由，再叠加旧客户端、跨界冲突、组播及取消。保留传统 compound 与 MFE 的可达性，不能因新入口抢占跳过旧授权。
-4. **整体验证。** W7 同一运行关联 Task、取指、真实 PE、SRAM、窄化、可见写、WAIT 和退休。补齐全链路八路证据后再进行物理方案选择。启用 C8 时必须检查 SV、Chisel、原生 C/C++、Python、trace 解码及形式模型中残留的 `[1:0]`、`ctx & 1`、固定两次循环与新旧 mask 混用。
+4. **共享与交付。** 先在单个父级下验证跨 Task 子视图的静态覆盖、运行期版本与独立租约，再接 MFE 行游标、W4 三条读路径、组播和发布。必须同时有一位取消后其他人完成及整张结果失败的同一运行证据。
+5. **整体验证。** W7 同一运行关联 Task、取指、真实 PE、SRAM、窄化、可见写、WAIT、退休和父级发布。补齐全链路八路证据后再进行物理方案选择。启用 C8 时检查 SV、Chisel、原生 C/C++、Python、trace 解码及形式模型中残留的 `[1:0]`、`ctx & 1`、固定两次循环与新旧 mask 混用。
 
 **冻结边界。** [CS1 清单](../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.json) 和 [CU R6 清单](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v6.json) 继续作为旧入口依据。新指令、descriptor、表、owner、预算、能力查询、数值或终态规则变更需要对应的独立评审、版本、向量和再封印。普通 G1 与 CU 作用域的 G1 独立执行。上游变更通过编号补丁和 [归属清单](../../hardware/coral_nexus/patches/file_owners.yaml) 管理，不改上游原树及既有证据。
 
@@ -520,15 +621,18 @@ assert (len(reads), len(writes)) == (256, 64)
 
 以 [V4 探针](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L93-L143) 为基线保留原始流。增加独立观察流，至少能还原以下关联，不允许探针控制任何功能信号。
 
-| 观察点        | 新记录必须能回答的问题                                                                                   |
-| ------------- | -------------------------------------------------------------------------------------------------------- |
-| UCE、段与 TK  | 哪一条指令被实际接受，生成哪些有编号的内部动作，哪些 TK 仍未提交？                                       |
-| 源请求与复用  | 哪个请求真的读了 bank，哪些消费者同窗合并、迟到命中或回退，是否有未交付的成员？                          |
-| 输入组与 PE   | 哪一行何时写完，何时被消费，提交的有效 MAC 覆盖哪些坐标和 K 区间？                                       |
-| AM 与输出     | 哪次 AM 读产生哪个逻辑元素，执行了哪种舍入，最终写入地址、byte-enable、flags 和可见沿分别是什么？        |
-| 终态与资源    | 哪笔配额由谁预留和释放，哪个终态被哪个 WAIT 消费，旧响应最终如何隔离？                                   |
-| C8 驻留与调度 | 八个 owner 何时同时驻留、对应哪个 A/B 映像、何时合格及被接受？第九项等待哪个资源、何时取得新代？         |
-| W4 数据通路   | 每沿哪些物理 bank 真的读写，读返回是否都进入私有 RAM，旧事务的 holder、逻辑引用和可见 ACK 分别何时归还？ |
+| 观察点         | 新记录必须能回答的问题                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------------------------- |
+| UCE、段与 TK   | 哪一条指令被实际接受，生成哪些有编号的内部动作，哪些 TK 仍未提交？                                       |
+| 源请求与复用   | 哪个请求真的读了 bank，哪些消费者同窗合并、迟到命中或回退，是否有未交付的成员？                          |
+| 输入组与 PE    | 哪一行何时写完，何时被消费，提交的有效 MAC 覆盖哪些坐标和 K 区间？                                       |
+| AM 与输出      | 哪次 AM 读产生哪个逻辑元素，执行了哪种舍入，最终写入地址、byte-enable、flags 和可见沿分别是什么？        |
+| 终态与资源     | 哪笔配额由谁预留和释放，哪个终态被哪个 WAIT 消费，旧响应最终如何隔离？                                   |
+| C8 驻留与调度  | 八个 owner 何时同时驻留、对应哪个 A/B 映像、何时合格及被接受？第九项等待哪个资源、何时取得新代？         |
+| W4 数据通路    | 每沿哪些物理 bank 真的读写，读返回是否都进入私有 RAM，旧事务的 holder、逻辑引用和可见 ACK 分别何时归还？ |
+| 共享对象与 MFE | 哪些授权指向同一实际 handle、行集合与版本，谁加入、谁命中，物理填充和每个逻辑 MOVE 分别怎样结算？        |
+| 读完与回收     | 哪个使用令牌还在等待，何时接稳、隔离或注销，哪一条后续读取导致了重搬？                                   |
+| 父输出         | 每个子矩形的末行 ACK、覆盖凭证、取消和退休分别在哪一沿，何时允许或拒绝下游读取？                         |
 
 按真实上升沿记录 `owner / generation / chain / segment / instance / bank / group / txn / parent / edge` 中适用的字段。多阶段同一拍的不同事件保留阶段标识和数量。区分原始记录条数、每实例有效沿、所有实例共同沿和窗口并集。Group cycle 与 DUT edge 分列。统一计量定义如下。
 
@@ -542,16 +646,20 @@ assert (len(reads), len(writes)) == (256, 64)
 
 按 [需求验收矩阵](VME_Autonomous_Execution_Requirements_v0.md#5-验收矩阵) 保存候选与原始对照。先取 N=1 测服务间隔，再取 N=2、3、4 测共享资源与不对称竞争。每组都报告理想服务模型和受约束端口模型的差距，RTL 结果单独标明。
 
-| 实验            | 固定项                                                | 扫描项及判据                                                                                                      |
-| --------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| 前端与排空分离  | K、结果、AM 宽度、Frame 端口                          | 逐行与自主块写回，核对 UCE 动态指令；再固定控制，扫描 AM 读宽，核对实际读与写回尾部                               |
-| 供数与 K 段分离 | 输入顺序、源读量、完整 K                              | 窄/宽写 × 逐步/段提交。看哪种组合减少缺行和无父指令窗口                                                           |
-| 复用 2×2 消融   | 相同分块、版本、接收吞吐                              | 组播开关 × 驻留开关，分别覆盖同窗、错峰、延迟受众、冲突覆写与容量满。关闭全部仍正确                               |
-| 调度            | 同一合法 DAG 和数值合同                               | 独占、同 owner 交叠、跨 owner 分时；短链混合长链、反序到达、禁止绕行的反例。报告两侧最老请求等待                  |
-| 融合与布局      | Ex4、Ex5、矩形尾块，保持数值边界                      | 临时 Frame、保序融合、重排、通用回退。检查真实中间值、输出字节、参数流量及 W4 可见顺序                            |
-| A13…A15、A19    | C8/N4、私有 Frame、交错长短链                         | 屏蔽 0/1、轮流取消 0…7、复用同 PC、注入信用差一项及 stale 代次。保持七位同伴可推进，八路全满后再核对安全补位      |
-| A16…A18         | 同一组合法矩阵输入和逐坐标 oracle                     | 扫描 AM 32/64/128/256 bit、同 bank 和错峰、静态就绪及真实 MOVE 混跑。分别报告每沿接受/返回/写入的直方图和尾部欠账 |
-| PPA 归因（A20） | 固定全部逻辑工作与 N4，分别跑短 K、长 K、混合与依赖链 | C8 上限制活跃数，再独立比较各物理配置，报告能量、吞吐和面积归因。以单条严格依赖链检查额外驻留的固定成本           |
+| 实验            | 固定项                                                | 扫描项及判据                                                                                                                         |
+| --------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 前端与排空分离  | K、结果、AM 宽度、Frame 端口                          | 逐行与自主块写回，核对 UCE 动态指令。再固定控制，扫描 AM 读宽，核对实际读与写回尾部                                                  |
+| 供数与 K 段分离 | 输入顺序、源读量、完整 K                              | 窄/宽写 × 逐步/段提交。看哪种组合减少缺行和无父指令窗口                                                                              |
+| 复用分层        | 同一矩形、内容和工作量                                | 先比私有与共享入站，再在共享对象上对组播开关 × 行驻留开关做 2×2 对照。首请求者取消，延后申请通过独立 WAIT 消费。对照关闭时功能仍正确 |
+| 调度            | 同一合法 DAG 和数值合同                               | 独占、同 owner 交叠、跨 owner 分时。短链混合长链、反序到达、禁止绕行的反例。报告两侧最老请求等待                                     |
+| 数值与布局      | Ex4、Ex5、矩形尾块                                    | 核对 C、T、TK 与软件实际读写。独立测 VME 写回的普通、转置与下一阶段 A/B 消费，不以 Ex5 代替直接输出验收                              |
+| A13…A15、A19    | C8/N4、私有 Frame、交错长短链                         | 屏蔽 0/1、轮流取消 0…7、复用同 PC、注入信用差一项及 stale 代次。保持七位同伴可推进，八路全满后再核对安全补位                         |
+| A16…A18         | 同一组合法矩阵输入和逐坐标 oracle                     | 扫描 AM 32/64/128/256 bit、同 bank 和错峰、静态就绪及真实 MOVE 混跑。分别报告每沿接受/返回/写入的直方图和尾部欠账                    |
+| PPA 归因（A20） | 固定全部逻辑工作与 N4，分别跑短 K、长 K、混合与依赖链 | C8 上限制活跃数，再独立比较各物理配置，报告能量、吞吐和面积归因。以单条严格依赖链检查额外驻留的固定成本                              |
+| A21、A22        | 两 AM、两 G、两片共享输入，长短指令分别构造           | 在同一运行观察八个不同 owner 已取得非零进度且均未完成，再逐条接续。另用短 K 同拍见证一份排空和另一份 MAC。记录首次让行与等待环       |
+| A23、A24        | 同组、异组、同号异物、跨代，标量/RVV/VME 混用         | 分开核对计划、握手和接稳时刻。加入与末行同拍、取消与回包同拍、跨界读取均注入反例                                                     |
+| A25、A26        | 两端跨步、非方阵、四块及九块以上拼接                  | 逐字节重建矩形，注入重叠、空洞、末行丢 ACK、旧代写入及一块取消，核对唯一发布和重新提交                                               |
+| A27、A28        | 形状精确匹配、真实编译布局、温度及外部服务            | 未登记形状拒绝，已登记尾部逐元素对照。用独立 RVV 和标量用例分开报告共享收益和检查开销                                                |
 
 先复用 [基线数值 oracle](../../hardware/coral_nexus/verification/oracle/cu_v4_oracle.py) 的数学语义。新增 oracle 通过逻辑坐标独立重建，不能共享被测 AGU、布局索引或订阅表代码。变异测试至少移除一次返回、复制一个订阅、错接一条链、提前解除一个源锁、把 TK2 改成两个 TK1、漏掉第一次窄化、交换转置步长、在旧代写入新槽。每一变异必须因目标语义失败被拒收。
 
@@ -584,15 +692,18 @@ conda run -n elenor-validator python -m pytest -q -n0 \
 
 ## 9. 风险、取舍与评审决策
 
-| 风险                    | 早期信号                                                        | 应对及停用条件                                                               |
-| ----------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| UCE 减负后 W4 饱和      | 指令显著减少，输出间隔不变，bank 和写回等待上升                 | 用第 6 节重算真实端口，优先减少写读往返。没有持续收益时不扩大实例池          |
-| 自动共享引入长路径      | 合并比较、目的 ready 与选择器成为关键路径，或慢受众放大尾延迟   | 限制窗口、逐支路缓冲、普通单播旁路。复用收益不足时只保留同 owner 软件复用    |
-| 额外状态带来死锁        | 已接受链无法取得最后一个返回位置、同一资源被两套映射占用        | 原子准入、专用完成通路、联合等待图与故障注入。存在未解释闭环就禁用该配置     |
-| 融合改变可观察数值      | 最终 Y 一致但中间值、异常、NaN、零符号或 WAIT 顺序变化          | 回到显式窄化和通用路径。任何放宽均需重新审批数值合同                         |
-| 宽读和转置损害 MAC 时序 | MT 读 mux、PE 写冲突或大扇出拉长反馈路径                        | 优先隔离于输出流水，比较小块重排；无法达到目标频率时回退                     |
-| 八路驻留放大状态和旁路  | RF、ROB、取指、取消广播占用明显上升，频率下降抵消等待缩短       | 优先分区与门控，保留 C8 功能依据，再比较低驻留目标。缩减队列前重新验证无死锁 |
-| W4 峰值达不到           | 同组或同 bank 碰撞、旧 holder 占用、返回槽不足，或出站 MFE 饥饿 | 将错峰样例与真实布局比较，定位端口空转和 bank 占用，证据不足时按实际降档报告 |
-| 接口与验证代价过高      | 依赖隐藏推断、旧证据不能重放、开发需要改动大量无关后端          | 维持最小的逻辑链/段/块控制接口，将后端形状和数值能力留给各引擎描述           |
+| 风险                         | 早期信号                                                        | 应对及停用条件                                                                            |
+| ---------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| UCE 减负后 W4 饱和           | 指令显著减少，输出间隔不变，bank 和写回等待上升                 | 用第 6 节重算真实端口，优先减少写读往返。没有持续收益时不扩大实例池                       |
+| 自动共享引入长路径           | 权限查找、目的 ready 与选择器成为关键路径，或慢受众放大尾延迟   | 限定同键窗口，逐支路缓冲。无同窗受众时单播。若无法提供必需的跨 owner 共享，只报告私有对照 |
+| 额外状态带来死锁             | 已接受链无法取得最后一个返回位置、同一资源被两套映射占用        | 原子准入、专用完成通路、联合等待图与故障注入。存在未解释闭环就禁用该配置                  |
+| 舍入或布局改变语义           | 中间值、异常、NaN、零符号或 WAIT 顺序变化                       | 分步核对窄化、原 RVV 与实际下游取数。任何放宽均需重新审批数值合同                         |
+| 宽读和转置损害 MAC 时序      | MT 读 mux、PE 写冲突或大扇出拉长反馈路径                        | 优先隔离于输出流水，比较小块重排。无法达到目标频率时回退                                  |
+| 八路驻留放大状态和旁路       | RF、ROB、取指、取消广播占用明显上升，频率下降抵消等待缩短       | 优先分区与门控，保留 C8 功能依据，再比较低驻留目标。缩减队列前重新验证无死锁              |
+| W4 峰值达不到                | 同组或同 bank 碰撞、旧 holder 占用、返回槽不足，或出站 MFE 饥饿 | 将错峰样例与真实布局比较，定位端口空转和 bank 占用，证据不足时按实际降档报告              |
+| 接口与验证代价过高           | 依赖隐藏推断、旧证据不能重放、开发需要改动大量无关后端          | 维持最小的逻辑链/段/块控制接口，将后端形状和数值能力留给各引擎描述                        |
+| 首个申请人退出或版本提前回收 | 合法等待者丢返回，或同地址不同代相互污染                        | 独立对象身份、父级租约、逐个读者结清与重搬证据。无可用版本时拒绝错误复用                  |
+| 共享节省被写回吞没           | 源读减少，MFE 和父级完成时间不变                                | 检查 W4 写服务及实际端口拓扑，先量化等待和预打包成本，再决定是否需要独立通路              |
+| 拼接产生假成功               | 三块已完成而第四块被取消，或旧写进入新结果                      | 父级保存独立完成记录，逐行覆盖、失败封锁、旧代静默缺一不可                                |
 
-**建议的评审结论顺序**　先复核 C8 驻留、每个 Context 一链和第 5.3 节的预算，再检查宽排空与 W4 在真实布局下的服务能力。独占、低驻留和较窄接口用于对照。跨 Context 数据共享、FP32 直通、附加终态、SRAM 实现和新增编码分别决策。任何尚未取得复核证据的假设保持候选状态。最终选择以可重放的端到端结果、进展性和 PPA 为依据。
+**建议的评审顺序。** 先复核指令级供数与双 owner 归属、共享生命周期、矩形权限和唯一发布。用第 5 节的反例筛除可能死锁的方案。再在 C8/N4 下比较 AM、W4 与混跑 PPA。首版功能范围见[需求](VME_Autonomous_Execution_Requirements_v0.md)，队列深度、物理组织、K 上限和新接口编码仍待冻结。上述工作不改变既有合同或签收状态。
