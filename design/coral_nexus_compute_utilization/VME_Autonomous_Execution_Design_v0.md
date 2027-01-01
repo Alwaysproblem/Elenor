@@ -1,8 +1,10 @@
-# Coral Nexus 单 Tile 多 VME 自主执行设计
+# Coral Nexus 多 VME 自主执行设计与 Group 集成
 
-**v0 · 2027-01-01 · 访谈复审稿**　[需求、优先级与 A01…A28 验收矩阵](VME_Autonomous_Execution_Requirements_v0.md) · [取证树 682838df](https://github.com/Alwaysproblem/Elenor/tree/682838dfbccf3905cabfbc7452dada5af83755bc)
+**v0 · 2027-01-01 · 架构论证合并稿**　[需求与 A01…A36 验收矩阵](VME_Autonomous_Execution_Requirements_v0.md) · [取证树 63eb0907](https://github.com/Alwaysproblem/Elenor/tree/63eb09078f5660f7eba3cb590e9945e4119c9f9c)
 
 **评审结论。** 采纳[访谈](../../review/VME_Autonomous_Execution_Interview_v0.md)的静态分块、按指令分时、两级自动共享和私有输出。保留 Cluster 与每台 VME 的 Local Scheduler。UCE 下发的是有界矩阵指令和独立搬运，不指定物理实例。PE 仅在矩阵指令结束时换链，长链保持原 VME 和 AM。末条指令自动窄化、排布并写私有 Frame。MFE 拼到 L2，父级决定能否发布。
+
+《架构论证》的《Nexus 多 Context 调度与两级数据复用设计》v0.1 补充了上层编程模型。**先验证单 Tile 自主执行，再验证四 Tile 固定映射。** Group 用有界 Ready Action 管依赖和资源，Tile 用顺序 Context 管独立进度。两层均保留显式管理的 SPM。物理分发只服务当下就绪的合法目标，额外的 Operand Cache 独立评估。第 2.4 节说明任务放置，第 3.3 节给出分发规则，第 6.6–6.7 节分别核算端口和错峰。
 
 **关键前提。** 一条指令一旦开始就不能让出 PE，因此必须能独立取完本条所需输入。共享对象必须能跨首个请求者的退出而存活。只凭正确的汇编、相同的地址或私有 Frame 都无法确保这两件事。下文的整条输入就绪、共享租约、父级覆盖检查是本稿提出的实现约束。对照 [访谈引用的原稿](https://github.com/Alwaysproblem/Elenor/blob/682838dfbccf3905cabfbc7452dada5af83755bc/design/coral_nexus_compute_utilization/VME_Autonomous_Execution_Design_v0.md) 时以当时行号为准。
 
@@ -29,7 +31,7 @@
 - **自主执行候选**引入版本化的矩阵指令与内含的写回请求。C2 对照的第一种物理映射继续使用整组独占的实例池及现有 W1 限额。先把每个 Task 的最大并发需求一次性兑现，允许已授予实例内不同 bank 做流水。按需选择完整软件回退程序。
 - **C8/N4 主档**要求支持一个物理实例的两个 AM 分属不同 owner，按矩阵指令边界仲裁 PE。必须同时重做实例所有权、W1 预算、W3 路由、W4 授权与 W6 终态证明。不能仅将现有 one-hot 掩码改成多位。跨 Context 数据复用另有权限判断，与 PE 分时互不蕴含。
 
-系统集成沿用 [主规格第 13 节](../ELENOR_Architecture_Design_v1.md#L1373-L1517) 的 Frame、生命周期和 descriptor patch 分工。计算与共享域仅覆盖单 Tile。父级服务需新增租约及发布接口，不能假定现有 Group 已支持。跨 Tile 共享与归约是 Group 侧后续议题。
+系统集成沿用 [主规格第 13 节](../ELENOR_Architecture_Design_v1.md#L1373-L1517) 的 Frame、生命周期和 descriptor patch 分工。Group 集成以 [4–16 Tile 探索范围](../proposal/Coral_Nexus_Architecture_Roadmap_v0.md#system-scaling)的 4 Tile 起步，验证组内共享。跨 Group 路由、跨写者归约和多 Tile RTL 另行评审。旧版提供部分资源管理机制，新协议仍需独立接线。
 
 ### 1.3 C8 可复用的边界
 
@@ -41,6 +43,8 @@
 | [双槽与映像](../../hardware/coral_nexus/configs/cs1_c2.yaml#L6-L18)、[Frame CPU 基址](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L316-L322) 和 [非缓存窗口](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L1066-L1079)                                  | 沿用 `a0 + offset` 的 Frame 访问、8 KiB ITCM 与 32 KiB DTCM 链接容量约束          | 这里的 DTCM 带宽指该窗口背后的 W4 L1 SPM 矩阵服务。独立的上游 TCM、RVV VLEN、L2 外链与 SRAM 容量均不随之翻倍                                                                |
 | [忙实例检查](../../hardware/coral_nexus/patches/w3/0601-cu-zvt-pool.patch#L578-L585)、[实例取消](../../hardware/coral_nexus/patches/w3/0601-cu-zvt-pool.patch#L649-L660)、[双 AM 检查](../../hardware/coral_nexus/patches/w3/0701-cu-am-datapath.patch#L98-L105) | 复用完整父指令匹配、逐次提交和错误检查                                            | 旧路径在忙实例换 owner 或另一 AM 属不同 owner 时拒绝。新模式的 seed、部分和、RS、写回、flags、取消和释放都须按 AM 与指令代次区分。只放宽拒绝条件会使另一位的工作被误取消    |
 
+**旧数据的约束。** [单 Tile 基线](../../review/Coral_Nexus_Tile_Redesign_Baseline.md#L23-L38)中 Ex3 双 Context 运行有 2,817 拍仅一台执行有效 MAC，8 拍两台同拍，三、四台同拍均为零。四机专项能出现四台同拍，其中一个采样合计 288 个有效 lane。用[完整测量底表](../../review/Coral_Nexus_Tile_Measurements.md#L47-L54)确定对照窗口，保留退化。C8、新指令和广播的成绩须在新运行各自验证。
+
 ## 2. 职责与所有权
 
 ### 2.1 控制关系
@@ -49,17 +53,18 @@
 
 **数据面。** 入站 MOVE2D 把 L2 原始输入搬到私有 Frame 或 Tile 共享对象。W4 对 VME 的本地行请求做鉴权、合并和定向返回，G0/G1 为实例私有。AM 读出经 RNE 和布局打包写私有 Frame。出站 MOVE2D 将各块放到 L2 完整矩阵中的指定位置。
 
-| 组件                      | 唯一维护的状态                                     | 输入与输出                                           | 不允许的操作                             |
-| ------------------------- | -------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------- |
-| 编译器与 Loader           | 逻辑依赖、读写集合、数值图、静态资源上界和验证结果 | 程序、目标、实际绑定 → 映像授权与各 owner 的独立实例 | 用运行时重编译修正不合法依赖             |
-| W1 与 Task 入口           | 准入 ticket、基础及矩阵终态预算、槽代次            | 准入、取消、最后使用、退休 → 有效预算                | 仅据 AM 空闲归还 Task 配额               |
-| UCE Context Scheduler     | 每 Context 的 PC、顺序、已接受前缀、WAIT           | ready 前缀 → 一次性命令                              | 反压重试时重复提交                       |
-| Cluster Scheduler         | 唯一物理映射、等待年龄、可用实例和返回预留         | 合法逻辑请求 → 授予、挂起、拒绝、路由                | 代替软件声明依赖，或部分持有再索取余量   |
-| 每 VME 的 Local Scheduler | 已映射链的状态、K 游标、组有效位、AM 冒险          | 已授权工作 → L/M/D 三条独立握手                      | 自改 owner、抢占活 AM、越过未提交段      |
-| 共享读服务与 W4           | 物理事务、订阅者、版本、bank 顺序、可见性          | 本地请求 → 定向返回或有条件扇出                      | 绕过源锁、按地址反推 owner               |
-| Tile 数据区管理与 MFE     | 共享对象代次、读者承诺、物理填充、逐行游标和订阅者 | 独立 MOVE2D → 一次填充、分别通知，或私有矩形写回     | 借用首申请者的已失效权限、替读者提前释放 |
-| 父级提交与发布服务        | 只读输入租约、实际 L2 分配、输出分块计划、失败标志 | 已验证子视图、分块回执 → 唯一父结果                  | 把每块完成直接当成整张矩阵可读           |
-| W6 与完成路由             | 可靠终态、WAIT 引用、错误、代际与归还              | 已结清事件 → 精确唤醒及确认                          | 从观察探针构造功能事件                   |
+| 组件                      | 唯一维护的状态                                     | 输入与输出                                           | 不允许的操作                               |
+| ------------------------- | -------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------ |
+| 编译器与 Loader           | 逻辑依赖、读写集合、数值图、静态资源上界和验证结果 | 程序、目标、实际绑定 → 映像授权与各 owner 的独立实例 | 用运行时重编译修正不合法依赖               |
+| Group 动作表与对象表      | GC 槽代次、有限动作、依赖、L2 分配与读引用         | 发布与登记 → 预取、投递、分发、释放                  | 按槽号推断共享权、用满表阻止已受理事务返回 |
+| W1 与 Task 入口           | 准入 ticket、基础及矩阵终态预算、槽代次            | 准入、取消、最后使用、退休 → 有效预算                | 仅据 AM 空闲归还 Task 配额                 |
+| UCE Context Scheduler     | 每 Context 的 PC、顺序、已接受前缀、WAIT           | ready 前缀 → 一次性命令                              | 反压重试时重复提交                         |
+| Cluster Scheduler         | 唯一物理映射、等待年龄、可用实例和返回预留         | 合法逻辑请求 → 授予、挂起、拒绝、路由                | 代替软件声明依赖，或部分持有再索取余量     |
+| 每 VME 的 Local Scheduler | 已映射链的状态、K 游标、组有效位、AM 冒险          | 已授权工作 → L/M/D 三条独立握手                      | 自改 owner、抢占活 AM、越过未提交段        |
+| 共享读服务与 W4           | 物理事务、订阅者、版本、bank 顺序、可见性          | 本地请求 → 定向返回或有条件扇出                      | 绕过源锁、按地址反推 owner                 |
+| Tile 数据区管理与 MFE     | 共享对象代次、读者承诺、物理填充、逐行游标和订阅者 | 独立 MOVE2D → 一次填充、分别通知，或私有矩形写回     | 借用首申请者的已失效权限、替读者提前释放   |
+| 父级提交与发布服务        | 只读输入租约、实际 L2 分配、输出分块计划、失败标志 | 已验证子视图、分块回执 → 唯一父结果                  | 把每块完成直接当成整张矩阵可读             |
+| W6 与完成路由             | 可靠终态、WAIT 引用、错误、代际与归还              | 已结清事件 → 精确唤醒及确认                          | 从观察探针构造功能事件                     |
 
 控制面保留一份映射真值。Local 持有可校验的引用和代次，不能维护与 Cluster 竞争更新的空闲表。实际 DUT 信号以 [cu_tile_issue](../../hardware/coral_nexus/rtl/top/cu_tile_issue.sv)、[执行集成](../../hardware/coral_nexus/rtl/top/cu_exec_integration.svh) 和 [phase 授予](../../hardware/coral_nexus/rtl/vme/vme_phase_group.sv) 为接入点。
 
@@ -68,6 +73,8 @@
 以下是逻辑关联键，实际硬件可引用受保护的表项。物理位宽由后续规格冻结。
 
 ```text
+gc        = (group_id, gc_slot, gc_generation, binding_id, launch_generation)
+task_key  = (submission_id, logical_task_id, attempt_generation, gc)
 owner     = (task_key, tile_id, ctx_slot, ctx_generation)
 execution = (owner, slot, program_epoch, frame_generation, phase_generation)
 chain     = (execution, logical_chain, incarnation)
@@ -76,14 +83,17 @@ operand   = (chain, block, side, slice_index, group_generation, k_row, byte_mask
 drain     = (chain, am_generation, output_view, logical_row, fragment)
 event     = (owner, event_slot, incarnation, producer_seq)
 parent    = (submission_id, generation, output_allocation, allocation_generation)
-object    = (tile_id, cohort_id, cohort_epoch, source_handle, allocation_generation,
-             content_version, row_set, dtype, layout)
+l2_key    = (group_id, shared_domain, domain_epoch, allocation_id,
+             allocation_generation, content_version, source_row_set, byte_view)
+object    = (l2_key, tile_id, cohort_id, cohort_epoch, local_row_set, dtype, layout)
 resident  = (object, l1_allocation, l1_epoch)
 waiter    = (execution, move_seq, event, view, use_plan)
 piece     = (parent, output_index, block_index, attempt_generation)
 ```
 
 物理路由在受理时捕获。返回使用当时的映射和事务标签。所有索引仅在旧引用归零后才能重用，单调编号耗尽要拒绝或进入已证明静默的换代流程。相同低位、相同地址、同一个逻辑链号均不足以匹配迟到响应。
+
+`gc` 是调度与租约归属，`parent` 是整张矩阵的发布记录。一张矩阵可跨多个 GC，一个 GC 可先后执行不同任务。逻辑 Task 编号在一次提交内唯一，重试另加代次。不同 GC 只有在同一共享域、源分配和版本上独立获权，才可解析到同一 `l2_key`。该键不含目的 Tile 或槽号。影响返回字节的布局、变换、掩码都进入规范视图，私有指针值和局部 view 序号不能直接比较。
 
 ### 2.3 八路驻留、双槽程序与身份
 
@@ -93,15 +103,53 @@ piece     = (parent, output_index, block_index, attempt_generation)
 
 **身份。** C8 物理 ctx 索引至少 3 bit、有效集合 8 bit、计数 0…8 至少 4 bit，程序槽索引仍是独立域。外部输入先校验范围和完整代次再查内部表。按 [现有私有参数](../../hardware/coral_nexus/patches/w2/0201-core-ctx-ports.patch#L173-L186) 及 [返回键](../../hardware/coral_nexus/rtl/scalar/UopTag.scala#L148-L191)，16 深 ROB 的示例键由 `16+32+8+4+1=61` 增至 `16+32+8+4+3=63` 位。须重生 pack/unpack、队列、探针与跨语言检查。此计算仅覆盖该私有键。W1/W6 全宽身份继续独立保存，任何缩窄必须证明活跃窗口内单射及换代静默。
 
-**准入。** 父租约按 `(parent binding_id, launch_generation, tile_id)` 跨 Grid 累计，`1 ≤ R ≤ C`。固定 pin 忙时等待原槽。一个 Context 的 memory profile 在驻留期间固定，只有兼容当前物理分区的 Task 可补位。逐 bank 核对保留区、已有占用、碎片及对齐。例如 [Ex3](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.S#L1-L9) 的预留大小为 25,600 B。用相同大小构造八个私有 Frame，64 B 条带、16 bank、整轮对齐时，每份每 bank 1,600 B，八份共 12,800 B/bank，即全 Tile 200 KiB。模式 0 每 bank 用户上限 63,488 B。这里只核对容量，未授予原 Ex3 在新目标的执行权，也未证明存在所需的连续空区。
+**准入。** R 租约按 `(gc.binding_id, gc.launch_generation, tile_id)` 跨 Grid 累计，`1 ≤ R ≤ C`。跨 GC 的整张矩阵 parent 不合并各 GC 的租约。固定 pin 忙时等待原槽。固定同号模式每个 GC 在每台 Tile 的有效上限为 min(R,1)。一个 Context 的 memory profile 在驻留期间固定，只有兼容当前物理分区的 Task 可补位。逐 bank 核对保留区、已有占用、碎片及对齐。例如 [Ex3](../../hardware/coral_nexus/kernels/library/cu/cu_n4_matmul_kloop.S#L1-L9) 的预留大小为 25,600 B。用相同大小构造八个私有 Frame，64 B 条带、16 bank、整轮对齐时，每份每 bank 1,600 B，八份共 12,800 B/bank，即全 Tile 200 KiB。模式 0 每 bank 用户上限 63,488 B。这里只核对容量，未授予原 Ex3 在新目标的执行权，也未证明存在所需的连续空区。
 
 **容量纠偏。** [旧规格](../../hardware/coral_nexus/protocol/cu_program_policy_v4.yaml#L113-L115)和[实际校验](../../pipeline_validator/package/cu_policy_contract.py#L1203-L1206)按 `context_count × frame_bytes ≤ 63,488` 保守限制。若只把数量代为 8，每份仅 7,936 B，前述 Ex3 以及单链完整 K=256 的 16 KiB 独立输入都过不了这条检查。新 profile 必须用经过验证的逐 bank 区间替代此项，逐项累加私有 Frame（含栈）、数据区临时对象、唯一共享对象、旧代隔离区和保留空间。每个 bank 同时满足容量与空间不相交，共享对象只物理计一次，每个读者单独计权限与引用。做不到时降低并发、切短指令或拒绝该映射。旧 profile 的检查原样保留。
+
+### 2.4 Group 固定映射与跨 Context 共享
+
+对应 R37–R40。Group 有 8 个调度槽 `GC[0..7]`，与 VME 内部 G0/G1 缓冲组分开。每个 GC 只向目标 Tile 集合中的同号 Context 投递，可选全部或部分 Tile。每个 Tile 各自检查合法性和预算，允许先到的 Tile 启动，无须凑齐一整行任务。一个 GC 在一个 Tile 同时至多驱动一条链，在四个 Tile 可同时驱动四条。要让**同一 Tile** 同时推进四条链，固定模式至少需要四个 GC。
+
+**可复用实现及差异。** 现有 [Group 选择](../../pipeline_validator/runtime/group_port.py#L215-L219)和 [Tile 选槽](../../pipeline_validator/tile.py#L1653-L1666)彼此独立。[group_affinity](../../pipeline_validator/device.py#L30-L39)只请求 Group 槽。固定模式由编译器为相应投递同时约束 Group affinity 和 Tile pin，安装时校验相等、范围与目标 Tile 集合，发射时核对实际绑定和代次。缺少对应能力不能静默改投。旧模式遵循[每 Tile 独立准入与 R 租约](../ELENOR_Architecture_Design_v1.md#L1744-L1766)。
+
+**四 Tile 算例。** 对逻辑 A[64,32] × B[32,64]，编译器先形成 16 个 Cij，i、j 是从 0 开始的 16 行块和 16 列块。每个 Task 只负责一个 16×16 输出，输入按第 4.5 节提供。以下每格都是独立任务。GC 的下标只约束 Tile Context，不约束 VME 编号。
+
+| Group → 各目标 Tile | Tile 0 | Tile 1 | Tile 2 | Tile 3 |
+| ------------------- | ------ | ------ | ------ | ------ |
+| GC[0] → Ctx 0       | C00    | C02    | C20    | C22    |
+| GC[1] → Ctx 1       | C01    | C03    | C21    | C23    |
+| GC[2] → Ctx 2       | C10    | C12    | C30    | C32    |
+| GC[3] → Ctx 3       | C11    | C13    | C31    | C33    |
+
+Tile 0 的 C00/C01 在不同 GC 中共享 A0，C00/C10 共享 B0。Tile 0 和 Tile 1 又能从 L2 取得同版 A0。若读权局限在各自 GC 内，第一处共享就会失败。每个 GC 的读者独立授权，不能复制第一个 GC 的权限。每个输出块仅一个写者，四个 GC 的回执指向同一父矩阵。长 K=4096 的对照将每块延长到 128 个 K=32 步，保持原有 16 个逻辑任务，跨步保留原 AM。每条指令可覆盖的步数取决于输入和分段计划。
+
+以下是前两行在 Tile 0 上的逻辑投递示例。假设输入已发布，A 已打包。两个任务的读授权分别验证，未调用显式组播。伪代码只说明编译结果的关系，不定义新的 IR 指令。
+
+```text
+a0 = readonly(A_pack, version=va, k=[0,32), cols=[0,16))
+b0 = readonly(B, version=vb, k=[0,32), cols=[0,16))
+b1 = readonly(B, version=vb, k=[0,32), cols=[16,32))
+grant_read(a0, members=[task00,task01])
+grant_read(b0, members=[task00,task10])
+grant_read(b1, members=[task01,task11])
+dispatch(task00, gc=0, tile=0, pin=0, inputs=[a0,b0], output=frame00)
+dispatch(task01, gc=1, tile=0, pin=1, inputs=[a0,b1], output=frame01)
+```
+
+两个任务各自按第 4.4 节的指令与 MOVE2D 规则执行。取数先后只改变合并机会。输出各有私有 Frame，交付时分别使用父矩阵的行距与各自列偏移。
+
+**补位。** 单 Tile 满驻留直测可以单父 R=8。固定 GC 与 Tile 槽的集成见证用八个不同 GC，每个 R=1、同号 pin、每台两个程序映像可共享。若通过八个独立 root 建模，需同时检查 [Device outstanding](../../pipeline_validator/device.py#L771-L788)、[CPU 入口](../../pipeline_validator/simulator.py#L260-L265)及 Group 活跃预算，例取 `device_context_count=8`。第九项在入口阻塞不计作已驻留。
+
+Tile 0 槽 5 已安全退休而 Tile 3 同代任务未回包时，Tile 0 的本地租约可还，同代 GC[5] 按计划可续派，GC[5] 不能换代。待该 GC 的行动序列关闭、所有目标任务退休且在途响应与退还结清，才可将其槽交给新 GC。其他 GC 无需等待。父矩阵和可独立保留的已发布对象不占用退役 GC 的硬件槽。现有 [Group 回收入口](../../pipeline_validator/runtime/group_port.py#L387-L416)按 sequencer 完成处理，新义务必须参与完成判定。
 
 ## 3. 微架构
 
 ### 3.1 Cluster 与 Local 的分工
 
 对应 R03…R06、R17。保留 [V4 供给仲裁](../../hardware/coral_nexus/rtl/vme/cu_v4_supply_arb.sv) 作为基线。它从两路 PRELOAD 已授予实例的填充水平生成提示，当前并不承担跨 owner 的 AM 分时。
+
+**Group 与 Tile 的调度边界。** [Group 模型](../../pipeline_validator/group_scheduler.py#L151-L166)先处理控制、从旧项发射至多一个动作，再登记至多一个动作。[配置起点](../../pipeline_validator/config.py#L458-L473)为 8 个活跃 Context、16 个动作位、4 项扫描窗口。预取、发布、投递、出站和释放按真实依赖和资源资格推进。返回、取消与已承诺的释放不得排在等待新额度的动作之后。扫描范围有限时要验证最老就绪者最终进入窗口。动作表不替 Tile 展开所有 TK，依赖仍由程序约束。对照顺序发射及全 Ready Action 时允许有界循环动作，记录活跃状态位、编译展开量、扫描延迟与发射空泡，不能靠人为完全展开长 K 令某一方案获胜。
 
 1. 每个 Context 为已授权的新工作提供独立候选位。继续、结束、返回、取消由独立的可推进通路处理，不能和等待资源的新链共用唯一阻塞队头。程序次序由依赖检查保护，不能绕过同 Context 尚未执行的前序指令。
 2. 构造合法集合。查 owner、目标能力、输入生产者、Frame 可用范围、必要 AM、终态、目的写入预留及相容端口。暂时缺资源则停车并登记精确唤醒条件，非法请求在副作用前报错。
@@ -127,7 +175,7 @@ L、M、D 可在同一沿对不同无冲突对象成立。L 记真实写入，M 
 
 **队列与公平。** 每条活链保留当前指令状态和至少一个后继指令位置。接收后继只锁存已验证快照和已兑现的源引用，不要求当场取得 G，不得越序修改 AM。队满仅阻止相关提交。两位持续合格者至多让过对端一条新指令，若申请落在指令中途还须计剩余时间。仲裁计数不保证墙钟上限。异常或取消先排空或隔离旧写，不能作为正常的指令内抢占。
 
-举例先映射 ctx0…3 到 E0…3 的 AM0，再映射 ctx4…7 到空闲 AM1。这个顺序只用于验收。ctx5 在 E1 尚未开始下一条且缺数据时，ctx1 能继续。ctx5 取消、旧应答被隔离、W1 确认安全退休后，第九个 Task 才能取得新一代槽 5，其他七个 owner 不随之复位。
+举例先映射 ctx0…3 到 E0…3 的 AM0，再映射 ctx4…7 到空闲 AM1。这个顺序只用于验收。ctx5 在 E1 尚未开始下一条且缺数据时，ctx1 能继续。ctx5 取消、旧应答被隔离、W1 确认安全退休后，单 Tile 直测的第九个 Task 才可补位。固定映射另须满足第 2.4 节的 GC 条件，其他七个 owner 不随之复位。
 
 ### 3.2 本地 Load、AGU 和双输入组
 
@@ -156,6 +204,8 @@ PE -> AM0 / AM1 -> drain -> narrow RNE -> pack / transpose
 
 对应 R09…R11、R30、R31。编译器声明对象、读者、精确范围、版本及使用计划，程序各自请求。硬件独立决定合并时机。**MFE 命中**省 L2 传输，**W4 组播**省 L1 读，**行驻留命中**服务错过首次返回的读者。LRU 只在可淘汰行中选牺牲者，不定义权限、组播或共享对象寿命。没有主动向未来 Context 推数据的指令，也不要求把 L1/L2 改为 Cache。
 
+**两级 SPM。** L2 保证上层数据和重取来源，L1 保证本地供数、临时对象、私有写回与 DMA 落点。所有者显式确定保留期，容量按同层同时存活的物理对象计一次，逐消费者另计端点和信用。全 Cache 会引入未命中重取、脏数据写回及独占输出保护，暂不作为默认。随机访问在某层受限时再单独改变该层。L1 自身命中仍可能要读其数据阵列。
+
 #### 3.3.1 对象、权限与搬入
 
 | 区域                  | 允许访问                                                      | 持有和回收                                                    |
@@ -167,6 +217,8 @@ PE -> AM0 / AM1 -> drain -> narrow RNE -> pack / transpose
 采用同一 W4 SPM 上分配的逻辑区域。保留 [Frame 窗口](../../hardware/coral_nexus/rtl/top/launch_ctl.sv#L1063-L1079)。新增受保护的共享视图映射，指针语义是 `(view, offset)`，由安装表解析到具体分配和代次。标量 LSU 查宽度、方向、整段有效字节。RVV 对齐拆拍后查每个有效字节，跨行全部预检，保留[向量窗口校验](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv#L1851-L1896)。VME 对 A/B 逐行查有效掩码及版本。MFE 另查填充权和两端范围。未获权、失效、写只读输入或读到相邻子块都拒绝。不能直接热改[活跃地址窗口](../../hardware/coral_nexus/rtl/memory/lsu_mslot.sv#L1701-L1736)，用稳定映射加对象代次或等全部引用静默。无需每个元素重新做 tiling。
 
 [当前 binding 编号](../../pipeline_validator/cosim/admission.py#L1553-L1586)在每次 launch 内生成。两个 `binding_id=1` 可以对应完全不同的 A。[外部访问](../../pipeline_validator/cosim/native_services.py#L401-L435)还要求有效 ticket、活 handle 和区间。新版本由父级从真实分配生成第 2.2 节的 object，行集合包含两端规范化几何，登记允许的 Task 集合。成员按本人的真实绑定鉴权后才能加入。同组可按具体 A、B 子块分别授权，不开放整张矩阵。首版只合并完全相同的不可变输入，部分重叠用不同合法视图独立搬运。
+
+[现有跨 root 导入](../../pipeline_validator/tile_group.py#L2204-L2223)有同一 backing 上的独立 claim，要求完整维度、类型和字节相符。新增小块视图需从完整导出向下推导合法行集合。生产者先独占预留，全部有效字节可见后发布不可变版本，禁用可写别名。GC 授权、本地等待者和每个目标 Tile 的已承诺填充各有独立记录。全体消费者不必同时驻留。
 
 | 对象状态     | 同一版本合法请求                                                                   | 转移、反压与失败                                                                     |
 | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -183,29 +235,37 @@ PE -> AM0 / AM1 -> drain -> narrow RNE -> pack / transpose
 
 **同 owner 的键。** 以 [source lock](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L10-L31) 为基础，比较 owner、program_epoch、Frame 代、view、生产者类型与版本、规范化物理范围、有效字节、dtype 及布局。每个消费者另存完整 operand 身份。初版仅合并完全相同的已授权行。部分重叠、语义不明或格式不符时分开发送。
 
-**跨 owner 的键。** 首版要求共享 object、L1 分配及代次、相同行位置与字节掩码、相同类型和布局。owner 不参与相等键，但对每个独立请求先验证 owner 和读权。两次独立 MOVE 写入不同私有 Frame，即使 L2 来源相同也不能合并。先以少量 32 B 行副本起评，比较无副本和 1 KiB 单侧驻留。G 中的私有行不能默认由另一台直接读取。
+**跨 owner 的键。** 首版要求共享 object、L1 分配及代次、相同行位置与字节掩码、相同类型和布局。owner 不参与相等键，但对每个独立请求先验证 owner 和读权。两次独立 MOVE 写入不同私有 Frame，即使 L2 来源相同也不能合并。先比较关闭保留、显式保留少量 32 B 行和独立只读 Cache。G 中的私有行不能默认由另一台直接读取。
 
 **关键改动。** 当前 [输入路由](../../hardware/coral_nexus/rtl/memory/cu_operand_ingress.sv#L1748-L1825) 以及本地 `fill.route` 都要求单目标。推荐在私有入口前复制返回，向每个目的地生成独立合法的 one-hot fill，附其本地标签。保持旧 one-hot 检查。公共返回与各支路之间加弹性缓冲，避免拼成所有目标 ready 的组合与门。
 
 ```text
-on_request(r):
-    validate_source_and_consumer(r)
-    if live_resident_hit(r) and can_reserve_delivery(r):
-        enqueue_private_delivery(r)
-    else if joinable_read(r) and can_reserve_delivery(r):
-        append_unique_subscriber(r)  # one physical issue per cold same-key cohort
+arbitrate(window):
+    eligible = authorized_ready_with_credit(window)
+    leader = fair_pick(eligible)
+    if none(leader): return
+    targets = reserve_matching_subset(leader, eligible, fanout_limit)
+    if cache_hit_and_locked(leader.key, targets):
+        commit_cached_delivery(targets)
+    else if can_stage_read(leader.key, targets):
+        hold_request_and_credits_until_handshake_or_cancel(leader.key, targets)
     else:
-        issue_or_park_single_read(r)
+        release_uncommitted_credits(targets)
+        retry_fairly()
+
+on_read_handshake(t):
+    freeze_targets(t)
 
 on_response(t):
-    freeze_subscriber_set(t)
-    for each subscriber s:
+    for s in t.frozen_targets:
         if canceled(s): settle_cancel_after_isolation(s)
         else: enqueue_reserved_copy(s, t.payload)
     retire_transport_after_all_copies_owned_or_isolated(t)
 ```
 
-发第一笔物理读时即预留返回空间。加入者只能在返回成员集合封闭前加入。成员冻结后，迟到者选择已提交的驻留副本或再次读取。同沿相同键先选唯一代表，合并全部可接收者，表满时保留同拍扇出或无环排队。无合格同伴或未赶上该次返回时允许保底单播。保底队列必须有可获得的 W4 服务，不能依赖等待本次复用的表项释放。
+先对齐每个请求的合法性、顺序与可接收容量。选择同键代表后仅吸收发射前已有信用的目标，**在物理读发射时冻结整个受众集合**。部分重叠先分拆合法的相同片段，计入额外事务，无法安全拆分就独立读取。每个入选目标有完整传输容量或可证明的分拍接收保证。先发者不等未来请求，错过者可从合法近端副本命中或重读。保底单播有独立可达的服务机会。
+
+伪代码将选择和提交视为原子步骤。尚未给下游展示 valid 就无法分配时可回退。已展示的 valid 遭反压时锁住键、目标和信用直到握手或确认撤销，禁止在等待期间更换接收者。已受理者的交付不能丢弃。可选 Cache 回填没有空间时允许跳过回填。
 
 每条记录按逻辑消费项维护待交付、已交付和已隔离集合。用本拍新增成功交付的集合计算 `popcount`，同一笔不能同时记交付和取消。传输层可在各副本均已转交有保障的队列后释放公共载荷。源锁只在对应消费者完成真实交接或确认撤销后减少。已交付后取消由本地引用结算，不能再扣公共计数。所有已选择路径的读者都结清才释放该版本，未走分支的消费者必须从计划中剔除。
 
@@ -219,6 +279,18 @@ on_response(t):
 2. 每个使用令牌走 `planned → in_flight → handed_off / isolated`，原子转换，无计数空窗。分片读到最后有效字节都被不可丢失的独立副本接收后才算交接。标量和 RVV 以真实读返回被接收为准，VME 保守取整行写入 G。可用按使用者的计数加未完成片段表实现，单个 Context 位不能区分该人的多次读取。
 3. 回收前封住新的加入，检查填充/回包静默、所有计划及在途引用为零、无待确认撤销，失效所有可再命中的行副本。G 内已有独立数据可继续算。G 自身另等最后消费、匹配 VMERT 和零引用，AM 还须满足第 5.2 节。三种寿命互不替代。
 4. 同组第九项在旧对象有效时可加入，重用槽号仍需重新授权。错过保留期必须重搬。最后一项未来可能重搬的工作结束或取消之前，父级不得释放 L2 源或允许原地改写。源版本不再合法时拒绝绑定，禁止从同址新内容补读。
+
+#### 3.3.4 分发与订阅的区别
+
+| 决策位置                      | 可合并的对象                                           | 已发出后才到达                                                                |
+| ----------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| Group 读 L2，向不同 Tile 分发 | 同一 l2_key 的已授权目标，各 Tile 已预留本地填充容量   | 不追加到已冻结的多拍传输，独立发起后续读。未交付目标仍持有来源保证            |
+| 同一 Tile 的 MFE 入站         | 同一 object 和本地分配代次，不同 requester 独立 WAIT   | 可订阅在填充的完整对象。早到的数据已在目标 L1，无需重放。等所有字节可见再通知 |
+| W4 从 L1 读行                 | 同一 resident 的相同字节范围、掩码及格式，受众已有信用 | 不追加到已发读。有效副本可用就取用，否则按合法视图重读                        |
+
+同一 Tile 针对同一共享对象在 Group 层只占一个目的。Group 分发先查独立读权，再在局部窗口按年龄或公平轮转选同键子集。信用不足、扇出受限或赶不上时每个未选请求保留独立资格。撤销一个 Tile 时逐分拍吸收其旧返回，其余目标仍获完整版本。若将来支持在途物理追加，必须能重放已发出的每个片段。
+
+**跨层释放。** `input_released` 必须携带层级、消费者、对象版本与范围。L2 读返回在 L1 有不可丢失的独立副本后可解除该次交付的引用。若稍后仍需重取，保留独立的上层来源租约。每层先封闭新引用再回收，禁止可替换 Cache 成为唯一有效来源。快 Context 无须为凑组等待，只有空间确需复用且慢读者尚未取稳时才阻塞覆盖。
 
 ### 3.4 K Sequencer、AM 与结果路径
 
@@ -274,6 +346,8 @@ transpose:  addr = base + n * dst_stride + m * e
 
 下面采用逻辑字段，未分配 opcode、CSR、位号、队列深度或 wire ID。所有可变长度、上界字段必须能在执行前独立检查。拟议请求接口的接受点均为 `valid && ready`，等待状态中请求方保持身份、范围和载荷不变。
 
+编译器按 SSA 值、别名及实际写入范围证明不可变版本。对象及子视图、成员清单、依赖和释放计划属于必需语义。可选的 `reuse_group`、`expected_fanout`、`streaming` 只影响候选排序与回填策略，不能凭提示共享、超额授权或跳过真实依赖。可插拔后端声明能力、接受逻辑请求、兑现资源预留、分别报告可见性和完成。RVV 只需自己的状态和 flags，不能被强制申请 AM。
+
 | 接口                   | 请求的必要信息                                                                                      | 接收承诺和完成条件                                                                                            |
 | ---------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `MATRIX`               | execution、逻辑链、序号、first/last、形状与完整 K、绝对 K 起点和长度、片/TK 计划、A/B 视图与版本    | 首条原子绑定、seed 一次。后继匹配原 AM 与连续 K。每条独立接受且有序提交，首条绑定链事件，仅末条可触发正常成功 |
@@ -290,15 +364,16 @@ transpose:  addr = base + n * dst_stride + m * e
 
 沿用 [主规格 patch 责任边界](../ELENOR_Architecture_Design_v1.md#L1501-L1516)。以下 `patch_mask` 表示允许修改的**逻辑字段集合**，未列字段默认只读。字段级掩码与实际编码由后续规格冻结。
 
-| 字段集合                                                                 | 唯一写方                       | 可变时点与约束                                                                |
-| ------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------------- |
-| 精确 shape、块坐标、布局、TK、数值图、共享成员与子块、读计划、矩形写集合 | 编译器                         | 构建时固定，运行态 `patch_mask = ∅`                                           |
-| 目标 capability、版本、独立 commitment、槽位地址和程序身份               | Loader                         | 安装时绑定并校验，双槽一起发布。已安装快照不可改                              |
-| Task 身份、Context、binding 基址、Frame 代、驻留 epoch                   | Runtime 与 W1 按字段分工       | Runtime 绑定实际存储，W1 授予 ticket 与驻留身份。不得写入矩阵数值控制位       |
-| 指令表索引、当前循环序号、经证明的片偏移                                 | UCE                            | 仅可按已安装的仿射计划推进并快照。不得重选 tiling、输出坐标、K 分组或共享成员 |
-| VME/AM 映射、内部 group、回包标签、物理仲裁状态                          | Cluster 与 Local 按字段分工    | 映射只由 Cluster 生成，组进度只由 Local 推进。均不在软件掩码中                |
-| L2 传输游标、真实完成应答、故障与结算状态                                | MFE、W4、W6 各自负责           | 不允许软件 patch 完成状态或通过观察数据反向控制执行                           |
-| 共享对象分配与版本、物理租约、父输出代次与成功位                         | 父服务及 Tile 管理器按职责持有 | 绑定时核实真实 handle，执行中仅按已验证状态转移。程序 `patch_mask = ∅`        |
+| 字段集合                                                                 | 唯一写方                                      | 可变时点与约束                                                                    |
+| ------------------------------------------------------------------------ | --------------------------------------------- | --------------------------------------------------------------------------------- |
+| 精确 shape、块坐标、布局、TK、数值图、共享成员与子块、读计划、矩形写集合 | 编译器                                        | 构建时固定，运行态 `patch_mask = ∅`                                               |
+| 目标 capability、版本、独立 commitment、槽位地址和程序身份               | Loader                                        | 安装时绑定并校验，双槽一起发布。已安装快照不可改                                  |
+| Task 身份、Context、binding 基址、Frame 代、驻留 epoch                   | Runtime 与 W1 按字段分工                      | Runtime 绑定实际存储，W1 授予 ticket 与驻留身份。不得写入矩阵数值控制位           |
+| 指令表索引、当前循环序号、经证明的片偏移                                 | UCE                                           | 仅可按已安装的仿射计划推进并快照。不得重选 tiling、输出坐标、K 分组或共享成员     |
+| VME/AM 映射、内部 group、回包标签、物理仲裁状态                          | Cluster 与 Local 按字段分工                   | 映射只由 Cluster 生成，组进度只由 Local 推进。均不在软件掩码中                    |
+| L2 传输游标、真实完成应答、故障与结算状态                                | MFE、W4、W6 各自负责                          | 不允许软件 patch 完成状态或通过观察数据反向控制执行                               |
+| 共享对象分配与版本、物理租约、父输出代次与成功位                         | 父服务及 Tile 管理器按职责持有                | 绑定时核实真实 handle，执行中仅按已验证状态转移。程序 `patch_mask = ∅`            |
+| GC 槽约束、Tile mask、只读域、可选局部性提示                             | 编译器声明策略，Loader 绑定实际对象并核验 pin | 权限、版本、输出分工和固定映射的运行态 `patch_mask = ∅`。禁用提示须保持结果及进展 |
 
 对非空的 R×C 视图检查 `last_exclusive = base + (R-1)*stride + C*e`。首版要求正步长、`stride >= C*e`、BF16 对齐，扩展精度计算乘加并逐项检溢出。再核对实际有效区间、可访问字节、栈、生产者版本和目标写入唯一性。A 为 K×M、B 为 K×N，转置后输出为 N×M。稀疏 mask 的证明不得仅靠外包围区间。无法证明无害别名则拒绝该映射或在编译时显式物化临时缓冲。
 
@@ -434,6 +509,7 @@ W1 对矩阵任务保留一个逻辑名额，Cluster 到首条矩阵指令获授
 | 反向占位             | 两链各占最后一份 A 或 B，等待另一份输入才消费                                     | 以合法进度单元整笔预约，统一窗口次序，慢方保留 G 和 W4/MFE 服务                                                                              |
 | 父级占满子槽         | 前八块已写 L2 却各持 Context 等整图发布，第九块无法启动                           | 父级保存可独立退休的回执，终态和表项计入准入，已交付者不等整图                                                                               |
 | 一次授予两处等锁     | 已预留源锁等待目的写，另一链持目的写等待同一源的旧读者                            | 将源版本、目标重叠区、WAIT、可达 PC 和资源预留纳入同一等待图，拒绝环或按一致顺序整体取得                                                     |
+| L2 唯一副本占满      | GC[0] 必须等 GC[1] 读完唯一副本才可回收，GC[1] 却需要该空间才能准入               | 准入前同时兑现读者及完成资源，或先有保证地写出并在新位置重取。禁止无后备覆盖，缺条件时拒绝该计划                                             |
 
 **可证明边界。** 在无外部服务假设下检查不丢失、不重放、不越权、载荷稳定与有限容量。另在输入最终可用、已受理事务最终得到有效应答、终态消费者最终接收、公平授予及有限程序的假设下验证活性。不要把“所有内部等待最终解除”写成前提。按每个可达非终止状态建立等待边，排除无可服务出口的闭合集合与公平调度下的无限循环。先在缩小配置中穷举，使用错误变体确认能发现上述环，再分别证明局部不变量和跨模块组合假设。给出覆盖上限及未证明部分。
 
@@ -450,6 +526,8 @@ W1 对矩阵任务保留一个逻辑名额，Cluster 到首条矩阵指令获授
 **整图发布。** 父记录持有目标分配与代次、静态应交付块集合、已收妥位图和粘滞失败标记。成功回执仅在对应子任务确定成功、写覆盖与 ACK 齐全、无可推翻它的未结义务后锁存。重复的相同回执幂等，冲突或伪造回执报错，旧代不得增加成功数。全部期望块成功且父级未取消时，原子地将唯一版本转为可见。跨 Context 的后继只能在此后从 L2 重新获得合法输入。
 
 任一块单独取消或失败即关闭成功发布。不要据此取消其他任务的共享读权。未接收的工作可停止派发，已接受工作应安全结清，剩余等待须得到明确的撤销或错误通知。父级在所有旧写和引用静默后只交付一次失败，不补算、不撤销已落地字节。原地址复用前建立新代，完整重试。若父级要在任一子项失败时也继续派发其他块，须另证资源可达性。
+
+**事件的可见范围。** 私有 Frame 的本地可见仅允许同 Task 后续访问。目的层 `store_done` 说明该范围完成搬运，父记录验全后才可发整张 `output_ready`。每个 Task 的 done、failed、cancelled 互斥。独立已发布对象可超出生产者寿命。架构稿提出的 Frame 就地转只读留作后续。采用前须撤销所有写别名、排清旧访问、转交容量和版本责任，且不得复用仍被引用的槽。
 
 ## 6. 配置与性能模型
 
@@ -590,6 +668,96 @@ assert (len(reads), len(writes)) == (256, 64)
 
 **单条 K 上限的代价。** 先用 32 验证命令交叠和切换，再用能执行多片的候选验证指令内不换链。对相同 256 项工作量，依次扫描单条 K 上限 32、64、128、256，对应最少 8、4、2、1 次矩阵提交及 64、128、256、512 沿理想连续计算。只在输入能保活、数值轨迹一致、节省的 UCE 指令确实减少空转且同机另一链的尾延迟可接受时提升上限。支持长指令的机器仍允许编译器发短指令。
 
+### 6.6 四 Tile 的流量与端口选择
+
+针对第 2.4 节的 2×2 放置，每步 K=32，输入均按所需布局就绪，A、B 各有四个 1 KiB 子块。四个 Tile 各需两个 A 与两个 B。每个子块送到两个 Tile，每个 Tile 又有两台 VME 使用。以下均为每步有效输入量，假设无填充、重放、跨步命中及取消。
+
+| Group 总量                         |  L2 源读 | 各 L1 填充合计 | W4 输入源读 | 各 VME 接收合计 |
+| ---------------------------------- | -------: | -------------: | ----------: | --------------: |
+| B0 私有副本、全单播                |   32 KiB |         32 KiB |      32 KiB |          32 KiB |
+| B1 每个 Tile 一份共享对象          |   16 KiB |         16 KiB |      32 KiB |          32 KiB |
+| B2 再加 Tile 内同窗读合并，全命中  |   16 KiB |         16 KiB |      16 KiB |          32 KiB |
+| B3 再加 Group 跨 Tile 分发，全命中 |    8 KiB |         16 KiB |      16 KiB |          32 KiB |
+| B3 每 64 沿一步所需平均服务        | 128 B/沿 |       256 B/沿 |    256 B/沿 |        512 B/沿 |
+
+B3 的 8 KiB 只发生在每个 L2 子块的两个 Tile 都赶上同一分发时。只错过 Group 合并且不重复填充 L1 时，L2 可回升到 16 KiB。NoC 注入和逐链路流量取决于复制位置，须按拓扑另测。DDR 输入、L2 读、L1 写和 VME 接收是不同观察点。
+
+**单 Tile 的 512 bit 对照。** 设 r 是原先可省的 4 KiB 重复 L1 读中实际消去的比例。输入源读为 `8192 − 4096r` B，64 沿一步时 r=0、0.5、1 分别需 1024、768、512 bit/沿。以下仅考虑连续流的输入，假定共享入站每步向每台 Tile 填 4096 B，不含 Y、其他客户端和冲突。独立读写取两种服务时间的最大值。
+
+| 每 Tile 的端口                  | r=1 输入服务下界 | r=0 输入服务下界 |
+| ------------------------------- | ---------------: | ---------------: |
+| 读写共用 64 B/沿                |           128 沿 |           192 沿 |
+| 读 64、写 64 B/沿               |            64 沿 |           128 沿 |
+| 读 128、写 64 B/沿              |            64 沿 |            64 沿 |
+| 读 128、写 32 B/沿且与 MFE 共用 |           128 沿 |           128 沿 |
+
+**加入交付。** 令 S 为一条链的 K=32 步数，J 为提交指令数，一条指令可包含多步。四份 AM 最终共读出 4096 B FP32。架构稿第 6.2 节的 FP32 落 L1 仅作对照。按 Q18 与 R13 的最终 BF16 合同，四份输出共 2048 B，私有写和出站读各摊销 `2048/S` B/步。每批按四台并行，L2 侧独立计出站写。
+
+```text
+W4_read_B  = 8192 - 4096*r + 2048/S
+W4_write_B = 4096 + 2048/S
+T_step >= max(64, W4_read_B / read_rate, W4_write_B / write_rate)
+```
+
+公式是稳态平均下界，单位沿/步，实测整批整数拍需在整批求和后取整。各客户端共享同一组端口、输入每步新填且无额外重读时，128 读/32 写的下界为 `128 + 64/S`，S=1、8 分别为 192、136 沿。128 读/64 写时为 `64 + 32/S`，对应 96、68 沿。若 S=1 仍要 64 沿交付一批，写入至少需 96 B/沿，读取需 96 至 160 B/沿。相比之下，第 6.4 节的 64 沿只考核热数据矩阵通路。独立 MFE 入口需按实际共享 bank、返回队列和 L2 服务重算。
+
+**选择。** 保留热窗 4R+1W 目标。先比较共享入口、独立 MFE 入口和固定 AM 读宽下增加一条写路。若写端已饱和，优先核查入站写和输出读回，不把减少源读量直接换算成加速。256 bit AM 读口只作后续独立变量，避免同时改变两处归因失真。
+
+### 6.7 异步 K 的错峰回放
+
+复算《架构论证》v0.1 第 7 节。四条链各 128 步，每步请求一份 1 KiB A 与一份 1 KiB B，逻辑输入 1024 KiB，完全去重 512 KiB。抽象轮次每个活跃 Context 前进一步，同轮合并相同请求。下表单位是 L1 源阵列读取 KiB，串行排序默认为 0、1、2、3，每人先 A 后 B。批量方案按轮初标签先锁住全部命中，再插入缺失项。
+
+| 启动偏移（步） | 仅合并 | 8 项串行 LRU | 8 项批量查找 | 12 项串行 LRU |
+| -------------- | -----: | -----------: | -----------: | ------------: |
+| 0,0,0,0        |    512 |          512 |          512 |           512 |
+| 0,1,1,2        |   1024 |         1016 |          512 |           512 |
+| 0,8,16,24      |   1024 |         1024 |         1024 |          1024 |
+
+中间一行的 8 项串行 LRU 枚举 24 种固定顺序，读量 512、638、764、889、1016 KiB 分别出现 4、8、6、4、2 次。逆序可达 512 KiB。另测 4 项，串行 1022 KiB、批量 512 KiB。新插入项可能赶在旧命中被读取前将它逐出。应同时评估服务顺序、命中锁定、比较器和返回端口。
+
+以下 Python 3 复算只需标准库。每项整块 1 KiB，8 项共 8 KiB，不能与第 6.5 节 4 行共 128 B 的行缓冲混用。完全相联、立即填充、输入版本稳定、上层总能提供数据是模型假设。偏移单位是步，不能解释为时钟周期。两片滚动 L1 遇到大错峰会等待、多留空间或重搬，实际序列随反压改变。主档在 L1 换代时使对应行副本失效。允许副本跨 L1 回收须另证不可变上层身份、权限和重取路径。
+
+```python
+from collections import Counter, OrderedDict
+from itertools import permutations
+
+
+def trace(delay, slots, batch=False, order=(0, 1, 2, 3)):
+    live = OrderedDict()
+    reads = requests = 0
+    for t in range(128 + max(delay)):
+        rows = []
+        for c in order:
+            k = t - delay[c]
+            if 0 <= k < 128:
+                rows.extend([("A", c // 2, k), ("B", c % 2, k)])
+        requests += len(rows)
+        merged = list(dict.fromkeys(rows))
+        if batch:
+            merged.sort(key=lambda key: key not in live)
+        for key in merged:
+            if key not in live:
+                reads += 1
+                live[key] = None
+            live.move_to_end(key)
+            if len(live) > slots:
+                live.popitem(last=False)
+    assert requests == 1024 and 512 <= reads <= requests
+    return reads
+
+
+d = (0, 1, 1, 2)
+cases = [(0, 0, 0, 0), d, (0, 8, 16, 24)]
+modes = [(0, False), (8, False), (8, True), (12, False)]
+rows = [[trace(x, n, b) for n, b in modes] for x in cases]
+hist = Counter(trace(d, 8, order=p) for p in permutations(range(4)))
+assert rows == [[512] * 4, [1024, 1016, 512, 512], [1024] * 4]
+assert hist == {512: 4, 638: 8, 764: 6, 889: 4, 1016: 2}
+assert trace(d, 8, order=(3, 2, 1, 0)) == 512
+assert (trace(d, 4), trace(d, 4, True)) == (1022, 512)
+print(rows, sorted(hist.items()))
+```
+
 ## 7. 实现接入与兼容策略
 
 不改写受保护的旧入口。先在同等端口约束下用周期模型拆分因果，再由独立、显式选择的候选 provider 接入真实路径。以下是改动归属，文件链接标明基线可复用的职责。新模块名、编码和具体实施计划由后续规格冻结。
@@ -612,6 +780,7 @@ assert (len(reads), len(writes)) == (256, 64)
 3. **数据面。** W4 从单行矩阵事务开始，先验证输入宽写、独立 2×2 排空和错峰 bank 路由，再叠加旧客户端、跨界冲突、组播及取消。保留传统 compound 与 MFE 的可达性，不能因新入口抢占跳过旧授权。
 4. **共享与交付。** 先在单个父级下验证跨 Task 子视图的静态覆盖、运行期版本与独立租约，再接 MFE 行游标、W4 三条读路径、组播和发布。必须同时有一位取消后其他人完成及整张结果失败的同一运行证据。
 5. **整体验证。** W7 同一运行关联 Task、取指、真实 PE、SRAM、窄化、可见写、WAIT、退休和父级发布。补齐全链路八路证据后再进行物理方案选择。启用 C8 时检查 SV、Chisel、原生 C/C++、Python、trace 解码及形式模型中残留的 `[1:0]`、`ctx & 1`、固定两次循环与新旧 mask 混用。
+6. **四 Tile 集成。** 先复用模型中的有界动作表、已发布 L2 引用与 pin，补齐固定映射和跨 GC 小块授权。再以相同放置跑独立单播与按信用分发。首轮只验证一组四个 Tile，分别保留单 Tile 证据。
 
 **冻结边界。** [CS1 清单](../../hardware/coral_nexus/protocol/PROTOCOL_FREEZE.json) 和 [CU R6 清单](../../hardware/coral_nexus/protocol/CU_PROTOCOL_FREEZE.v6.json) 继续作为旧入口依据。新指令、descriptor、表、owner、预算、能力查询、数值或终态规则变更需要对应的独立评审、版本、向量和再封印。普通 G1 与 CU 作用域的 G1 独立执行。上游变更通过编号补丁和 [归属清单](../../hardware/coral_nexus/patches/file_owners.yaml) 管理，不改上游原树及既有证据。
 
@@ -621,26 +790,29 @@ assert (len(reads), len(writes)) == (256, 64)
 
 以 [V4 探针](../../hardware/coral_nexus/protocol/cu_v4_control_and_probe.yaml#L93-L143) 为基线保留原始流。增加独立观察流，至少能还原以下关联，不允许探针控制任何功能信号。
 
-| 观察点         | 新记录必须能回答的问题                                                                                   |
-| -------------- | -------------------------------------------------------------------------------------------------------- |
-| UCE、段与 TK   | 哪一条指令被实际接受，生成哪些有编号的内部动作，哪些 TK 仍未提交？                                       |
-| 源请求与复用   | 哪个请求真的读了 bank，哪些消费者同窗合并、迟到命中或回退，是否有未交付的成员？                          |
-| 输入组与 PE    | 哪一行何时写完，何时被消费，提交的有效 MAC 覆盖哪些坐标和 K 区间？                                       |
-| AM 与输出      | 哪次 AM 读产生哪个逻辑元素，执行了哪种舍入，最终写入地址、byte-enable、flags 和可见沿分别是什么？        |
-| 终态与资源     | 哪笔配额由谁预留和释放，哪个终态被哪个 WAIT 消费，旧响应最终如何隔离？                                   |
-| C8 驻留与调度  | 八个 owner 何时同时驻留、对应哪个 A/B 映像、何时合格及被接受？第九项等待哪个资源、何时取得新代？         |
-| W4 数据通路    | 每沿哪些物理 bank 真的读写，读返回是否都进入私有 RAM，旧事务的 holder、逻辑引用和可见 ACK 分别何时归还？ |
-| 共享对象与 MFE | 哪些授权指向同一实际 handle、行集合与版本，谁加入、谁命中，物理填充和每个逻辑 MOVE 分别怎样结算？        |
-| 读完与回收     | 哪个使用令牌还在等待，何时接稳、隔离或注销，哪一条后续读取导致了重搬？                                   |
-| 父输出         | 每个子矩形的末行 ACK、覆盖凭证、取消和退休分别在哪一沿，何时允许或拒绝下游读取？                         |
+| 观察点           | 新记录必须能回答的问题                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| UCE、段与 TK     | 哪一条指令被实际接受，生成哪些有编号的内部动作，哪些 TK 仍未提交？                                        |
+| 源请求与复用     | 哪个请求真的读了 bank，哪些消费者同窗合并、迟到命中或回退，是否有未交付的成员？                           |
+| 输入组与 PE      | 哪一行何时写完，何时被消费，提交的有效 MAC 覆盖哪些坐标和 K 区间？                                        |
+| AM 与输出        | 哪次 AM 读产生哪个逻辑元素，执行了哪种舍入，最终写入地址、byte-enable、flags 和可见沿分别是什么？         |
+| 终态与资源       | 哪笔配额由谁预留和释放，哪个终态被哪个 WAIT 消费，旧响应最终如何隔离？                                    |
+| C8 驻留与调度    | 八个 owner 何时同时驻留、对应哪个 A/B 映像、何时合格及被接受？第九项等待哪个资源、何时取得新代？          |
+| W4 数据通路      | 每沿哪些物理 bank 真的读写，读返回是否都进入私有 RAM，旧事务的 holder、逻辑引用和可见 ACK 分别何时归还？  |
+| 共享对象与 MFE   | 哪些授权指向同一实际 handle、行集合与版本，谁加入、谁命中，物理填充和每个逻辑 MOVE 分别怎样结算？         |
+| 读完与回收       | 哪个使用令牌还在等待，何时接稳、隔离或注销，哪一条后续读取导致了重搬？                                    |
+| 父输出           | 每个子矩形的末行 ACK、覆盖凭证、取消和退休分别在哪一沿，何时允许或拒绝下游读取？                          |
+| Group 调度与网络 | 哪些候选从未进入窗口，哪些只因固定槽阻塞，L2 读、NoC 注入、链路复制、各 Tile 接收与最后一项释放怎样对应？ |
 
 按真实上升沿记录 `owner / generation / chain / segment / instance / bank / group / txn / parent / edge` 中适用的字段。多阶段同一拍的不同事件保留阶段标识和数量。区分原始记录条数、每实例有效沿、所有实例共同沿和窗口并集。Group cycle 与 DUT edge 分列。统一计量定义如下。
 
-- 每条链核对 `effective_MAC = valid_M × valid_N × valid_K`，掩码不规则时按真实有效坐标求和。重复项、遗漏项与无效 Lane 分列。峰值分母按模式、在线实例及窗口长度确定，不能用单实例峰值代替整 Tile 持续吞吐。
+- 每条链核对 `effective_MAC = valid_M × valid_N × valid_K`，掩码不规则时按真实有效坐标求和。重复项、遗漏项与无效 Lane 分列。峰值分母按模式、全部配置实例（包括空闲和未获授者）及窗口长度确定，不能用单实例峰值代替整 Tile 持续吞吐。
 - 每个读取物理事务应有唯一来源和最终处理，所有订阅者满足 `enrolled = pending + delivered + isolated`。统计物理服务字节、有效字节、驻留读写、网络复制、端点交付和取消浪费。跨层计数不能相加充当总外存流量。
 - 每个已接受命令满足 `accepted = successful + failed_or_canceled + outstanding`，终态类别互斥。旧响应可增加诊断计数，不能改变新代资源。正常测量结束或取消静默后检查 outstanding 与各引用归零。
 - 分开记录 `no_parent`、缺行、AM 忙、返回反压、bank、MFE、终态信用、组播等待和布局写回。多个原因可同拍出现，报告按位计数与等待并集，需要单一归因时预先声明互斥优先级。
-- 工作负载计时从相同的准入或提交边界到最终输出可用。另报首块延迟、连续输出间隔、计算热窗、排空尾部以及全 Task 退休。预热单独标识，比较中保留失败和退化。
+- 对齐[路线图计量定义](../proposal/Coral_Nexus_Architecture_Roadmap_v0.md#simulation-metrics)。Tile 主窗从首个所需 Task 接纳到最后一块远端 L2 写 ACK，含首末拍。另报父发布、全部退休、入口排队和最慢 Tile。整机窗覆盖首个请求到外部结果完成。保留冷热、退化、P50/P99 及样本量，不用三次重复推断 P99。
+- 每个读请求记录完整身份、范围、view、申请/授予/返回时刻、来源及 fanout。按唯一逻辑需求分别记同窗合并、行命中、重读、替换与旁路。层内复用率用 `(R_bytes − U_bytes)/R_bytes`，U_bytes 按分配及版本去重，R_bytes 为该层向消费者实际交付的有效需求字节，排除重放。分母为零记不适用。搬运节省另对照物理字节，不能与第 6.6 节的 r 混称。
+- `fixed_slot_blocked_cycles` 按 Tile 计拍。目标固定槽忙、另有兼容空槽、其余发射条件与该 GC 的 R 租约均允许才计，每沿至多一次。GC 等慢 Tile 结清、R 已满、程序槽不足、FIFO 队首、动作表满及未进入扫描窗口分别记录。
 
 ### 8.2 试验和反例
 
@@ -660,6 +832,8 @@ assert (len(reads), len(writes)) == (256, 64)
 | A23、A24        | 同组、异组、同号异物、跨代，标量/RVV/VME 混用         | 分开核对计划、握手和接稳时刻。加入与末行同拍、取消与回包同拍、跨界读取均注入反例                                                     |
 | A25、A26        | 两端跨步、非方阵、四块及九块以上拼接                  | 逐字节重建矩形，注入重叠、空洞、末行丢 ACK、旧代写入及一块取消，核对唯一发布和重新提交                                               |
 | A27、A28        | 形状精确匹配、真实编译布局、温度及外部服务            | 未登记形状拒绝，已登记尾部逐元素对照。用独立 RVV 和标量用例分开报告共享收益和检查开销                                                |
+| A29–A32         | 同一 16 块、同版输入和固定 pin                        | 先核对 16 个结果的映射和独占写，再核对不同目标集、延迟回包、单人取消、无后备循环和单播回退                                           |
+| A33–A36         | 相同逻辑任务与排序约束                                | 分开测副本容量、控制策略、映射及后端。核对各层字节、停顿、回收与精度                                                                 |
 
 先复用 [基线数值 oracle](../../hardware/coral_nexus/verification/oracle/cu_v4_oracle.py) 的数学语义。新增 oracle 通过逻辑坐标独立重建，不能共享被测 AGU、布局索引或订阅表代码。变异测试至少移除一次返回、复制一个订阅、错接一条链、提前解除一个源锁、把 TK2 改成两个 TK1、漏掉第一次窄化、交换转置步长、在旧代写入新槽。每一变异必须因目标语义失败被拒收。
 
@@ -677,7 +851,7 @@ conda run -n elenor-validator python -m pytest -q -n0 \
   pipeline_validator/tests/test_cu_admission.py
 ```
 
-**基线复跑前提。** 本次取证树缺少 [追溯矩阵固定的文档](../../hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml#L15-L40) 中的 `review/T002_R5_CU_requirements_review.md`、`design/coral_nexus_compute_utilization/N4_Examples_and_Policy_v4_Plan.md` 和 `review/T013_Route_A_ABC_acceptance_review.md`。仅凭此分支快照执行下方第一条检查会因缺件失败。复判时需取得与清单摘要一致的原件，不能用空文件、新提案或放宽校验替代。已有台账的历史结果与当前可重放范围分别记录。
+**基线可重放范围。** [追溯矩阵](../../hardware/coral_nexus/verification/matrix/cu_v4_traceability.yaml#L15-L40)引用的 T002、N4 计划与 T013 评审已在本次取证树内补齐，静态检查可重跑。旧归档另按[保留与恢复边界](../../review/Coral_Nexus_Tile_Redesign_Baseline.md#L124-L132)核查实物，不将静态通过当成 RTL 重放。
 
 **复跑入口。** 以下从仓库根执行的命令用于检查现有基线规则与测试入口。实际 RTL 需要 [维护手册](../../hardware/coral_nexus/MAINTENANCE.md) 规定的依赖、构建物和场景。新版本的命令及测试集由后续规格冻结。
 
@@ -689,6 +863,28 @@ conda run -n elenor-validator python -m pytest -q -n0 \
   pipeline_validator/tests/test_cu_v4_ex5_matmul_add_matmul_package.py \
   pipeline_validator/tests/test_cu_v4_profile_verifier.py
 ```
+
+### 8.3 对照顺序及非矩阵工作负载
+
+实验编号沿用架构稿，前缀 `Reuse/` 区分旧版 C2 硬件和其他实验。先跑 B0、B1、B2，再分别加 C1、C2。单 Tile 模型保留完整回压，Group 加入后用 B3 对照 B2。每次只变一项，分别报告新增结构所需资源以及相同面积预算下的机会成本。
+
+| 实验        | 固定项与变化                                                             | 采用或否决依据                                                               |
+| ----------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| Reuse/B0–B3 | 按第 6.6 节逐层增加，B2 与 B3 均固定四 Tile 放置作跨 Tile 对照           | 源读下降要能对上目标交付和回执，记录最慢者及尾延迟                           |
+| Reuse/C1    | B2 加只读自动替换副本，逐项试 0、4、8、12、16 个 1 KiB 块及真实行粒度    | 比较串行、批量、轮转和有等待上限的命中优先。计标签、回填、端口、锁定及能耗   |
+| Reuse/C2    | B2 加相同有效容量的显式保留槽，编译器声明使用与最后释放                  | 预算独立，慢读者不得占住另一条链的必需输入。与 C1 同样检查全 miss 和关闭     |
+| Reuse/D1    | B3 对照动态选槽。双方相同的逻辑流、R 上限和物理预算，单独扫描 R=1 和 R>1 | R=1 只比重映射。R>1 才能评估一对多。计动态分配、父子追踪、取消扇出和完成聚合 |
+| Reuse/D2    | 热点所在层单独试只读或通用 Cache。保持同等容量及外存约束                 | 若没有可归因的端到端收益，保留两级 SPM。额外验证替换、重取与写回拥塞         |
+
+| 负载                               | 可共享与须私有的部分                                          | 失败边界                                                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| GEMM、Decode                       | 比较二维放置与小 M 沿 N 分块。A 可共享，B 可流式旁路，AM 独占 | M=10、N=1024、K=2048 时不拆 K 仅 64 个输出任务。有效 A 为 40 KiB，B 为 4 MiB。缓存不能消除冷权重首次读取，尾 M 需合法后端 |
+| 卷积、逐元素                       | 复用同一权重或广播参数，输出按块独占                          | 重叠窗口拆分、对齐及重排的字节另计。无重复流用旁路对照                                                                    |
+| GQA 与分页注意力                   | 只共享已发布 KV 子块，在线最大值、归一化和及输出私有          | 页追加、换代及有效范围变化要重新授权                                                                                      |
+| Softmax、LayerNorm                 | 同行输入或参数可共享，行统计量私有                            | 跨 Context 合并统计量需要明确的归约顺序及依赖                                                                             |
+| Gather、Embedding、Scatter、Reduce | 对照重复索引与随机索引，记录热点层和有效字节比                | 输出次序不能变。无原子操作时证明写互斥，或显式分桶后由单写者合并                                                          |
+
+此表是编译与访存对照，未登记算子只做访问轨迹或受控拒绝，不新增硬件能力。先验证数值、隔离、取消与有限背压下的进展。固定模型组合、质量、外存、预热和延迟预算。闭环吞吐、J/次和单位面积吞吐的改善超过测量误差且满足约束后，才考虑开启对应选项。1、4、16 Tile 的固定总问题和固定每 Tile 工作量分别报告。比较 Thor 还需相同质量、批量、输入长度、并发和整机功耗边界，并校准 NoC 与外存。
 
 ## 9. 风险、取舍与评审决策
 
@@ -703,6 +899,8 @@ conda run -n elenor-validator python -m pytest -q -n0 \
 | W4 峰值达不到                | 同组或同 bank 碰撞、旧 holder 占用、返回槽不足，或出站 MFE 饥饿 | 将错峰样例与真实布局比较，定位端口空转和 bank 占用，证据不足时按实际降档报告              |
 | 接口与验证代价过高           | 依赖隐藏推断、旧证据不能重放、开发需要改动大量无关后端          | 维持最小的逻辑链/段/块控制接口，将后端形状和数值能力留给各引擎描述                        |
 | 首个申请人退出或版本提前回收 | 合法等待者丢返回，或同地址不同代相互污染                        | 独立对象身份、父级租约、逐个读者结清与重搬证据。无可用版本时拒绝错误复用                  |
+| 固定槽造成空转               | 一台 Tile 的其他槽空闲，关键工作在等指定槽或同一 GC 的慢 Tile   | 分开测槽位映射与 GC 换代等待。只有对应瓶颈在关键路径且覆盖新增代价才引入动态映射          |
+| 错峰回放过于乐观             | 批量标签匹配、数据端口或命中锁占满，回压改变后续请求顺序        | 对照真实 bank 及不可丢失的返回，按实际重读、额外填充和等待重新评估容量                    |
 | 共享节省被写回吞没           | 源读减少，MFE 和父级完成时间不变                                | 检查 W4 写服务及实际端口拓扑，先量化等待和预打包成本，再决定是否需要独立通路              |
 | 拼接产生假成功               | 三块已完成而第四块被取消，或旧写进入新结果                      | 父级保存独立完成记录，逐行覆盖、失败封锁、旧代静默缺一不可                                |
 
