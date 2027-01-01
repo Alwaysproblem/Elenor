@@ -1,0 +1,1121 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Coral Nexus · C8 设计，C4 先验</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f2f5f7;
+        --paper: #fff;
+        --fg: #172d38;
+        --dim: #506571;
+        --line: #cbd8df;
+        --soft: #edf2f5;
+        --blue: #154e99;
+        --cold: #e0edff;
+        --green: #006650;
+        --mint: #d9f5eb;
+        --amber: #924909;
+        --sand: #fff0d9;
+        --red: #a32d36;
+        --rose: #fce8ea;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --bg: #0d171f;
+          --paper: #14242d;
+          --fg: #eff6fa;
+          --dim: #b3c6d3;
+          --line: #37505e;
+          --soft: #1f3542;
+          --blue: #adceff;
+          --cold: #15375e;
+          --green: #87e4cc;
+          --mint: #15483b;
+          --amber: #ffd397;
+          --sand: #483319;
+          --red: #ffb4b9;
+          --rose: #49252c;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          16px/1.55 system-ui,
+          "Noto Sans CJK SC",
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        width: min(1080px, 96vw);
+        margin: 22px auto;
+      }
+      header,
+      nav,
+      .row,
+      .actions,
+      .group {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      header,
+      .row {
+        justify-content: space-between;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(22px, 3vw, 32px);
+        letter-spacing: -0.025em;
+      }
+      h2 {
+        font-size: 20px;
+      }
+      h3 {
+        font-size: 16px;
+      }
+      a {
+        color: var(--blue);
+        text-underline-offset: 3px;
+      }
+      .kicker,
+      footer,
+      .sub,
+      .caption {
+        color: var(--dim);
+        font-size: 14px;
+      }
+      .kicker {
+        font-size: 12px;
+        letter-spacing: 0.14em;
+        font-weight: 700;
+      }
+      header a {
+        font-size: 14px;
+      }
+      nav {
+        margin: 18px 0 12px;
+      }
+      .group {
+        gap: 4px;
+      }
+      button,
+      select {
+        cursor: pointer;
+        border: 1px solid var(--line);
+        background: var(--paper);
+        color: var(--fg);
+        font: inherit;
+        font-size: 14px;
+        line-height: 1.4;
+        padding: 8px 12px;
+        border-radius: 7px;
+      }
+      nav button {
+        font-weight: 600;
+      }
+      button[aria-pressed="true"],
+      #play {
+        background: var(--fg);
+        color: var(--paper);
+        border-color: var(--fg);
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.42;
+      }
+      button:not(:disabled):hover,
+      select:hover {
+        border-color: var(--blue);
+      }
+      :focus-visible {
+        outline: 3px solid var(--blue);
+        outline-offset: 3px;
+      }
+      section {
+        background: var(--paper);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 18px 20px;
+      }
+      .toolbar {
+        padding-bottom: 14px;
+        border-bottom: 1px solid var(--line);
+        margin-bottom: 14px;
+      }
+      .group > span,
+      label {
+        color: var(--dim);
+        font-size: 14px;
+      }
+      .group > span {
+        margin-right: 5px;
+      }
+      #kind {
+        display: inline-block;
+        color: var(--amber);
+        background: var(--sand);
+        border-radius: 6px;
+        font-weight: 600;
+        font-size: 13px;
+        padding: 4px 9px;
+      }
+      #intro {
+        margin-top: 5px;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        margin: 14px 0 8px;
+      }
+      .stat {
+        background: var(--soft);
+        border-radius: 8px;
+        padding: 9px 13px;
+      }
+      .stat b {
+        display: block;
+        font-size: 21px;
+        line-height: 1.3;
+      }
+      .stat span {
+        font-size: 13px;
+        color: var(--dim);
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      svg {
+        display: block;
+        min-width: 795px;
+        width: 100%;
+        margin: 4px 0;
+      }
+      svg text {
+        font-family: inherit;
+        font-size: 15px;
+        dominant-baseline: middle;
+        fill: var(--fg);
+        font-weight: 500;
+      }
+      svg .small {
+        font-size: 13px;
+        fill: var(--dim);
+      }
+      svg .major {
+        font-size: 17px;
+        font-weight: 700;
+      }
+      .tile {
+        cursor: pointer;
+      }
+      .tile:hover rect,
+      .tile:focus rect,
+      .tile.mark rect {
+        stroke: var(--blue);
+        stroke-width: 2.2;
+      }
+      .tile:focus {
+        outline: none;
+      }
+      .tile {
+        animation: appear 0.18s ease-out;
+      }
+      @keyframes appear {
+        from {
+          opacity: 0.65;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .tile {
+          animation: none;
+        }
+      }
+      .caption {
+        margin: 0 0 10px;
+        min-height: 22px;
+      }
+      #pin {
+        color: var(--blue);
+      }
+      .actions {
+        border-block: 1px solid var(--line);
+        padding: 13px 0;
+        gap: 8px;
+      }
+      #scrub {
+        min-width: 110px;
+        flex: 1;
+        accent-color: var(--blue);
+      }
+      #pos {
+        min-width: 65px;
+        text-align: center;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: 1.07fr 1fr;
+        gap: 14px;
+        margin-top: 14px;
+      }
+      .notes > div {
+        padding: 12px 14px;
+        border-radius: 9px;
+        background: var(--soft);
+      }
+      .notes > div:first-child {
+        background: var(--cold);
+      }
+      .notes p {
+        font-size: 15px;
+        margin-top: 5px;
+      }
+      footer {
+        margin: 12px 1px 20px;
+      }
+      footer p {
+        margin: 4px 0;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 760px) {
+        main {
+          margin: 12px auto;
+        }
+        section {
+          padding: 13px;
+        }
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        .stats {
+          grid-template-columns: 1fr 1fr;
+        }
+        .stat b {
+          font-size: 18px;
+        }
+        #scrub {
+          flex-basis: 65%;
+        }
+        button,
+        select {
+          padding: 7px 10px;
+        }
+        .row {
+          gap: 8px;
+        }
+        nav {
+          gap: 6px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <div class="kicker">CORAL NEXUS · ONE TILE / N4 · PROPOSAL V0</div>
+          <h1>八个执行槽，四台矩阵单元</h1>
+        </div>
+        <a href="Coral_Nexus_C8_Context_Proposal_v0.md">阅读提案与验收条件</a>
+      </header>
+      <nav aria-label="观察问题">
+        <button id="lease">01　驻留与授予</button
+        ><button id="frame">02　Frame 容量</button
+        ><button id="owner">03　换代与回包</button>
+      </nav>
+      <section>
+        <div class="row toolbar">
+          <div class="group" aria-label="物理执行槽数">
+            <span>Context</span><button data-c="2">C2</button
+            ><button data-c="4">C4 先验</button
+            ><button data-c="8">C8 目标</button>
+          </div>
+          <div id="leaseOptions" class="group">
+            <span>矩阵额度</span><button id="task">整任务预留</button
+            ><button id="phase">按阶段申请</button>
+          </div>
+          <label id="frameOptions" hidden
+            >工作负载
+            <select id="kernel">
+              <option value="0">Ex1 · 平方</option>
+              <option value="1">Ex2 · 矩阵乘</option>
+              <option value="2" selected>Ex3 · 长 K</option>
+              <option value="3">Ex4 · ReLU</option>
+              <option value="4">Ex5 · 二次矩阵乘</option>
+            </select></label
+          >
+          <label id="ownerOptions" hidden
+            >对照回包
+            <select id="reply">
+              <option value="stale">同槽旧代副本</option>
+              <option value="other">不同槽的错误身份</option>
+              <option value="outside">越界槽号</option>
+              <option value="valid">当前合法回包</option>
+            </select></label
+          >
+        </div>
+        <div class="row">
+          <h2 id="title"></h2>
+          <span id="kind">规则推演 · 非 RTL 实测</span>
+        </div>
+        <p class="sub" id="intro"></p>
+        <div id="stats" class="stats"></div>
+        <div class="scroll">
+          <svg
+            id="plot"
+            viewBox="0 0 960 277"
+            role="group"
+            aria-labelledby="title intro"
+          ></svg>
+        </div>
+        <div class="caption" id="pin" aria-live="polite"></div>
+        <div class="actions">
+          <button id="reset">复位</button><button id="prev">上一步</button
+          ><button id="play">播放</button><button id="next">下一步</button
+          ><input
+            type="range"
+            id="scrub"
+            min="0"
+            value="0"
+            aria-label="事件步骤"
+          /><output id="pos" for="scrub"></output
+          ><label
+            >速度
+            <select id="rate">
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+            </select></label
+          ><button id="focus">首次交接</button>
+        </div>
+        <div class="notes" aria-live="polite">
+          <div>
+            <h3 id="event"></h3>
+            <p id="body"></p>
+          </div>
+          <div>
+            <h3 id="test"></h3>
+            <p id="limit"></p>
+          </div>
+        </div>
+      </section>
+      <footer>
+        <p id="source"></p>
+        <p>
+          每步代表一个决策截面，可合并多次握手。步数与播放速度均不对应时钟、用时或加速比。方向键可单步，点选图中卡片可固定查看身份。C4
+          和 C8 均为待验证方案。
+        </p>
+      </footer>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id)
+      const svgNS = "http://www.w3.org/2000/svg"
+      const modes = ["lease", "frame", "owner"]
+      const palette = {
+        idle: ["soft", "dim"],
+        ready: ["cold", "blue"],
+        active: ["mint", "green"],
+        waiting: ["sand", "amber"],
+        error: ["rose", "red"],
+      }
+      const bytes = [3072, 4096, 25600, 6144, 11264]
+      const fmt = (n) => n.toLocaleString("en-US")
+      let mode = "lease",
+        count = 4,
+        policy = "phase",
+        steps = [],
+        index = 0,
+        bookmark = 0,
+        timer = null
+      function node(parent, tag, attr = {}, txt) {
+        const el = document.createElementNS(svgNS, tag)
+        for (const [k, v] of Object.entries(attr)) el.setAttribute(k, v)
+        if (txt !== undefined) el.textContent = txt
+        parent.append(el)
+        return el
+      }
+      function text(
+        parent,
+        x,
+        y,
+        label,
+        cls = "",
+        pos = "start",
+        color = "fg"
+      ) {
+        const el = node(
+          parent,
+          "text",
+          { x, y, class: cls, "text-anchor": pos },
+          label
+        )
+        el.style.fill = `var(--${color})`
+        return el
+      }
+      function box(x, y, w, h, role, title, subtitle, info) {
+        const [bg, fg] = palette[role],
+          g = node($("plot"), "g", {
+            class: "tile",
+            tabindex: 0,
+            role: "button",
+            "aria-label": info,
+          })
+        node(g, "title", {}, info)
+        node(g, "rect", {
+          x,
+          y,
+          width: w,
+          height: h,
+          rx: 8,
+          fill: `var(--${bg})`,
+          stroke: "var(--line)",
+        })
+        text(g, x + w / 2, y + h * 0.32, title, "major", "middle", fg)
+        text(g, x + w / 2, y + h * 0.72, subtitle, "small", "middle", fg)
+        function pin() {
+          document
+            .querySelectorAll(".mark")
+            .forEach((e) => e.classList.remove("mark"))
+          g.classList.add("mark")
+          $("pin").textContent = info
+        }
+        g.addEventListener("click", pin)
+        g.addEventListener("keydown", (e) => {
+          if (["Enter", " "].includes(e.key)) {
+            e.preventDefault()
+            pin()
+          }
+        })
+      }
+      function stats(rows) {
+        $("stats").replaceChildren(
+          ...rows.map(([k, v]) => {
+            const el = document.createElement("div")
+            el.className = "stat"
+            const key = document.createElement("span"),
+              val = document.createElement("b")
+            key.textContent = k
+            val.textContent = v
+            el.append(key, val)
+            return el
+          })
+        )
+      }
+      function notes(title, body, test, limit) {
+        $("event").textContent = title
+        $("body").textContent = body
+        $("test").textContent = test
+        $("limit").textContent = limit
+      }
+      function scenario(title, intro, focus, source) {
+        $("title").textContent = title
+        $("intro").textContent = intro
+        $("focus").textContent = focus
+        $("source").textContent = source
+      }
+      // Fixed work: eight private Ex5 invocations. Each phase uses two of four VME.
+      // Input settlement, computation and retirement are external conditions, not predicted latencies.
+      function leaseSteps() {
+        const slots = Array(count).fill(null),
+          pool = Array(4).fill(null),
+          queue = [],
+          active = [],
+          out = []
+        const fixed = policy === "task"
+        let incoming = 0,
+          done = 0,
+          first = true
+        function snap(event, body, mark = false) {
+          const h = slots.filter(Boolean).length,
+            d = pool.filter((x) => x !== null).length,
+            funded = fixed ? 2 * h : d
+          if (mark) bookmark = out.length
+          out.push({
+            event,
+            body,
+            slots: slots.map((t) => (t ? { ...t } : null)),
+            queue: queue.map((t) => t.id),
+            pool: [...pool],
+            incoming,
+            done,
+            h,
+            d,
+            funded,
+            credits: 4 * h + 2 * funded,
+          })
+        }
+        function admit() {
+          const next = []
+          while (
+            incoming < 8 &&
+            slots.includes(null) &&
+            (!fixed || slots.filter(Boolean).length < 2)
+          ) {
+            const slot = slots.indexOf(null),
+              t = { slot, id: incoming++, stage: 0, state: "准备输入" }
+            slots[slot] = t
+            next.push(t)
+          }
+          if (!next.length) return
+          snap(
+            `${next.length} 份 Task 获准驻留`,
+            fixed
+              ? "每份预留两台的额度。即使物理执行槽空闲，四份实例额度也只能供两份这样的 Task 驻留。"
+              : "假设程序、父资源、Frame 与基础信用已就绪。驻留不扣 VME，尚无任何物理映射。"
+          )
+          for (const t of next) {
+            t.state = "等待授予"
+            queue.push(t)
+          }
+          snap(
+            "按输入就绪顺序提交阶段",
+            "此处压缩各 Task 的输入搬运、成功 WAIT 和排队过程。每个请求只登记一次；等待者不持有物理 VME。"
+          )
+        }
+        function grant(mark = false) {
+          if (!queue.length || !pool.includes(null)) return false
+          const t = queue.shift()
+          const ids = pool
+            .flatMap((v, i) => (v === null ? [i] : []))
+            .slice(0, 2)
+          if (ids.length !== 2) throw Error("禁止部分授予")
+          for (const j of ids) pool[j] = t.id
+          t.state = "整组已授"
+          active.push(t)
+          snap(
+            `${mark ? "首次交接 · " : ""}T${t.id} 取得 VME${ids.join("、")}`,
+            `${mark ? "T0 的第一阶段已结清，但 Task 并未退出。" : ""}按队首保存的身份一次分配两台。T${t.id} 仍须等阶段成功，再开链和发射；这里没有计入任何 MAC。`,
+            mark
+          )
+          return true
+        }
+        admit()
+        while (done < 8) {
+          while (queue.length && pool.includes(null)) grant()
+          const t = active.shift()
+          if (!t) throw Error("无可前进的阶段")
+          t.state = "待结清"
+          snap(
+            `T${t.id} · 阶段 ${t.stage} 尚欠最后一次 WAIT`,
+            "假设计算、读出与终态写入已完成。旧记录尚未消费，不因忙信号消失就重用映射。"
+          )
+          for (let j = 0; j < pool.length; j++)
+            if (pool[j] === t.id) pool[j] = null
+          t.state = t.stage ? "输出收尾" : "本地后处理"
+          snap(
+            `T${t.id} 归还整组`,
+            t.stage
+              ? "最后矩阵阶段已结清。按阶段模式锁闭后续矩阵申请，不能再归还一次 pair。Y 的可见性仍须单独核实。"
+              : "两条链的终态均已匹配消费，相关引用已清。第一阶段结束不触发末次使用；Frame 保留给 Add 和转置。"
+          )
+          if (first) {
+            if (!grant(true))
+              snap(
+                "首次交接 · 没有其他就绪请求",
+                fixed
+                  ? "当前两份任务仍持有整任务额度。T2 尚未获准驻留，暂时没有等待者可以接手空闲实例。"
+                  : "只有两个物理执行槽，都还在使用。即使按阶段释放，T2 仍不能在这个截面接手。",
+                true
+              )
+            first = false
+          } else if (queue.length) grant()
+          if (t.stage === 0) {
+            t.stage = 1
+            t.state = "等待授予"
+            queue.push(t)
+            snap(
+              `T${t.id} 重新排在队尾`,
+              "假设本地 Add、转置与读写可见性均已验证。第二阶段必须重新申请，不能继承旧映射。"
+            )
+          } else {
+            slots[t.slot] = null
+            done++
+            snap(
+              `T${t.id} 完成并释放槽 ${t.slot}`,
+              "示例前提：远端 Y 写 ACK、输出成功 WAIT、发布、排空、回收、终态接收和程序引用归还均已完成。"
+            )
+            admit()
+          }
+        }
+        return out
+      }
+      function drawLease(s) {
+        const spare = 4 - s.d,
+          backlog = 8 - s.incoming
+        stats([
+          ["物理驻留", `${s.h} / ${count}`],
+          ["已映射的 VME", `${s.d} / 4`],
+          ["终态预算占用", `${s.credits} / ${4 * count + 8}`],
+          ["未入场 / 已完成", `${backlog} / ${s.done}`],
+        ])
+        const svg = $("plot")
+        text(svg, 5, 14, "执行槽 · C" + count, "major")
+        text(
+          svg,
+          955,
+          14,
+          `A/B 两个程序槽共享只读镜像 · 独立 Frame ${fmt(s.h * 11264)} B`,
+          "small",
+          "end",
+          "dim"
+        )
+        for (let i = 0; i < 8; i++) {
+          const t = s.slots[i],
+            absent = i >= count
+          const role = !t
+            ? "idle"
+            : t.state === "整组已授"
+              ? "active"
+              : t.state === "等待授予" || t.state === "待结清"
+                ? "waiting"
+                : "ready"
+          box(
+            5 + 119 * i,
+            33,
+            111,
+            64,
+            role,
+            absent ? "未配置" : `槽 ${i}${t ? " · T" + t.id : ""}`,
+            t ? `${t.stage} / ${t.state}` : absent ? "—" : "空闲",
+            t
+              ? `槽 ${i}：T${t.id} 选程序槽 ${t.id % 2 ? "B" : "A"}；阶段 ${t.stage}，${t.state}。私有 Frame 11,264 B。`
+              : `槽 ${i}：${absent ? "当前物理配置中不存在。" : "当前没有驻留 Task。"}`
+          )
+        }
+        text(svg, 5, 132, "阶段队列", "major")
+        text(
+          svg,
+          115,
+          132,
+          s.queue.length
+            ? s.queue.map((x) => "T" + x).join("   →   ")
+            : "没有等待请求",
+          "",
+          "start",
+          s.queue.length ? "amber" : "dim"
+        )
+        text(svg, 955, 132, `队首在左 · 每组 2 台`, "small", "end", "dim")
+        node(svg, "line", {
+          x1: 5,
+          x2: 955,
+          y1: 156,
+          y2: 156,
+          stroke: "var(--line)",
+        })
+        text(svg, 5, 180, "物理 VME · N4", "major")
+        text(
+          svg,
+          955,
+          180,
+          `承诺额度 ${s.funded} / 4 · 未映射 ${spare} 台`,
+          "small",
+          "end",
+          "dim"
+        )
+        s.pool.forEach((task, i) => {
+          const t = s.slots.find((x) => x?.id === task)
+          box(
+            5 + i * 239,
+            199,
+            231,
+            67,
+            t ? (t.state === "待结清" ? "waiting" : "active") : "idle",
+            `VME${i}`,
+            t ? `T${task} · 阶段 ${t.stage} · 槽 ${t.slot}` : "无物理映射",
+            t
+              ? `VME${i} 的槽 ${t.slot} / T${task} 持有映射；同组两台不可拆开转交。`
+              : `VME${i} 没有映射；能否授予还取决于等待请求及信用。`
+          )
+        })
+        $("pin").textContent =
+          "槽卡下行是阶段号与状态。绿色表示授予，不是有效计算；橙色表示等待或尚未结清。"
+        notes(
+          s.event,
+          s.body,
+          policy === "task"
+            ? "对照：预留不等于物理占用"
+            : "提案：等待不占矩阵额度",
+          policy === "task"
+            ? "固定四台、每份预留两台，最多两份这样的 Task 同时入场。只改变额度规则，沿用相同的逐 bank 布局。"
+            : "每个驻留者承诺 4 份基础信用，每台已授予 VME 再承诺 2 份。用“首次交接”比较 C2、C4 和 C8，不能把更多等待者视作额外算力。"
+        )
+      }
+      function frameSteps() {
+        bookmark = count
+        return Array.from({ length: count + 1 }, (_, k) => k)
+      }
+      function drawFrame(k) {
+        const f = bytes[Number($("kernel").value)],
+          b = f / 16,
+          cap = 63488,
+          old = count * f,
+          per = b * k
+        stats([
+          ["单份 Frame", `${fmt(f)} B`],
+          ["每份每 bank", `${fmt(b)} B`],
+          ["已放置副本", `${k} / ${count}`],
+          ["每 bank 余量", `${fmt(cap - per)} B`],
+        ])
+        const svg = $("plot")
+        function bar(y, title, amount, flag) {
+          text(svg, 5, y, title, "major")
+          text(
+            svg,
+            954,
+            y,
+            `${fmt(amount)} / ${fmt(cap)} B`,
+            "major",
+            "end",
+            flag ? "red" : "green"
+          )
+          node(svg, "rect", {
+            x: 5,
+            y: y + 19,
+            width: 950,
+            height: 16,
+            rx: 4,
+            fill: "var(--soft)",
+          })
+          if (amount > 0)
+            node(svg, "rect", {
+              x: 5,
+              y: y + 19,
+              width: 950 * Math.min(1, amount / cap),
+              height: 16,
+              rx: 4,
+              fill: flag ? "var(--red)" : "var(--green)",
+            })
+        }
+        bar(15, "旧式保守门：C × 整份 Frame（固定目标）", old, old > cap)
+        text(
+          svg,
+          5,
+          70,
+          old > cap
+            ? `代入后会拒绝，超出 ${fmt(old - cap)} B；条形仅画到单 bank 上限。`
+            : "代入后不超限；保守数值不是该 bank 的实际用量。",
+          "small",
+          "start",
+          old > cap ? "red" : "dim"
+        )
+        bar(108, "提案：已放置份数 × 每份条带占用", per, false)
+        text(
+          svg,
+          5,
+          166,
+          `均匀条带 · 16 个 bank 分别核对，满 ${count} 份时每 bank 需 ${fmt(count * b)} B`,
+          "small",
+          "start",
+          "dim"
+        )
+        for (let i = 0; i < 16; i++)
+          box(
+            5 + i * 59.5,
+            190,
+            53,
+            64,
+            k ? "active" : "idle",
+            `B${i}`,
+            `${per ? Math.round((per / cap) * 1000) / 10 : 0}%`,
+            `Bank ${i}：用户区 ${fmt(cap)} B；已放置 ${k} × ${fmt(b)} B，余 ${fmt(cap - per)} B。`
+          )
+        $("pin").textContent =
+          "B0–B15 显示各自用户区占用比例。这里的 B 是 bank 编号，不是程序槽。"
+        notes(
+          k ? `已按条带放置 ${k} 份` : "先检查封包，再申请放置",
+          `每份 ${fmt(f)} B，按 16 × 64 B 整轮条带，当前每 bank 占用 ${fmt(per)} B。所有 bank 都能容纳才可提交 HOLD。`,
+          "只比较容量，不签实际准入",
+          "假设 profile 0、空闲起点、对齐一致。旧式 C4/C8 是反事实代入。实际仍要检查连续空间、父额度、程序、地址权限和终态。"
+        )
+      }
+      function ownerSteps() {
+        bookmark = 4
+        const slot = count - 1,
+          other = slot - Math.floor(count / 2),
+          kind = $("reply").value
+        const candidate = {
+          stale: [slot, 17, "旧 Task"],
+          other: [other, 18, "其他 Task"],
+          outside: [count, 18, "越界身份"],
+          valid: [slot, 18, "新 Task"],
+        }[kind]
+        return [
+          "旧任务已有在途访问",
+          "取消：冻结新发射",
+          "DRAIN：结清旧访问",
+          "完成 RESET，按新代重新准入",
+          "检查到达的回包",
+          "当前请求恰好结算一次",
+        ].map((title, k) => ({ k, slot, kind, candidate, title }))
+      }
+      function drawOwner({ k, slot, kind, candidate, title }) {
+        const [dest, gen, who] = candidate,
+          arrival = k === 4,
+          correct =
+            dest < count && dest === slot && gen === 18 && who === "新 Task",
+          reject = arrival && !correct,
+          applied = k === 5 || (arrival && correct)
+        const a = k < 2,
+          b = k >= 3,
+          gate = k === 1 || k === 2
+        stats([
+          ["目标槽", `ctx${slot}`],
+          ["旧代在途", Number(a)],
+          ["新请求在途", Number(b && !applied)],
+          ["新请求已结算", Number(applied)],
+        ])
+        const svg = $("plot"),
+          label = `ctx${slot}`
+        text(svg, 5, 16, "连续的同一物理槽 · 选择一个请求观察", "major")
+        text(svg, 955, 16, "代次和序号为讲解用逻辑值", "small", "end", "dim")
+        const phases = ["受理", "冻结", "排空", "复用", "核对", "结清"]
+        phases.forEach((p, i) => {
+          const cur = i === k
+          box(
+            5 + i * 160,
+            42,
+            150,
+            58,
+            cur ? (reject ? "error" : "ready") : i < k ? "active" : "idle",
+            p,
+            cur ? "当前位置" : i < k ? "已经过" : "待处理",
+            `第 ${i + 1} 步：${steps[i].title}。`
+          )
+        })
+        const incoming =
+          k < 4
+            ? "尚未注入"
+            : k === 5
+              ? correct
+                ? "无新回包"
+                : `${label} · gen18`
+              : `ctx${dest} · gen${gen}`
+        box(
+          5,
+          135,
+          296,
+          88,
+          b ? "ready" : "idle",
+          b ? `${label} · gen18` : `${label} · gen17`,
+          b
+            ? "新 Task · 期望键"
+            : k === 2
+              ? "旧请求已经排空"
+              : "旧 Task · 原请求",
+          "只显示目标槽和代次；真实匹配还包括 TaskKey、Frame、程序、父 tag 和事务。"
+        )
+        box(
+          332,
+          135,
+          296,
+          88,
+          reject ? "error" : k >= 4 ? "active" : "idle",
+          incoming,
+          k < 4
+            ? "新请求对照回包"
+            : k === 5
+              ? correct
+                ? "已完成，无重复兑现"
+                : "真实匹配的新回包"
+              : who,
+          "请求受理时锁存不可变身份，返回时核对原记录，不能读取当前调度选择代替。"
+        )
+        box(
+          659,
+          135,
+          296,
+          88,
+          reject ? "error" : applied ? "active" : gate ? "waiting" : "idle",
+          reject ? "拒绝作用于新槽" : applied ? "已匹配" : "未写新槽",
+          reject
+            ? "新请求仍欠一次真实返回"
+            : applied
+              ? "共一次有效结算"
+              : "不提前归还信用",
+          "只有匹配的合法完成可以改变这笔请求的余额。拒绝旧副本不等于丢弃在途事务。"
+        )
+        text(
+          svg,
+          480,
+          253,
+          k === 3
+            ? "已按七阶段复位并重建授权，复用不继承旧状态。"
+            : "旧代最终处置与新代请求分账，不能相互抵扣。",
+          "small",
+          "middle",
+          "dim"
+        )
+        const details = [
+          "受理时保存完整旧身份。随后任何调度切换都不能改变它。",
+          "禁止新受理；已启动的向量 compound 仍须排空。取消请求本身不返还信用。",
+          "已收到旧操作的完成或隔离确认。仅在真实排空后继续 MARK、驻留失效和信用重建。",
+          "其余复位阶段已完成，新 Task 使用同号槽与相同物理范围，建立新的 Frame 和事务身份。",
+          correct
+            ? "槽、代次及其余完整身份匹配，消耗新请求的一次返回。"
+            : kind === "outside"
+              ? "应在截断或索引前拒绝越界槽号；不得回绕到槽 0。"
+              : kind === "stale"
+                ? "注入已结清的旧回包副本，不能再次归还、写入新代或成功唤醒。"
+                : "候选槽与该事务不符，不能把它归给本槽或替它结算。",
+          correct
+            ? "该请求已在上一步结算，不重复发出回包。"
+            : "真实的新回包到达，才能清掉当前请求。这里仅核对身份与守恒，不模拟故障控制器。",
+        ]
+        $("pin").textContent =
+          "选“检查回包”可比较错槽、旧代、越界和合法四种输入。未展示的身份字段按各场景约定匹配或不匹配。"
+        notes(
+          title,
+          details[k],
+          "为何必须先验高位",
+          count === 8
+            ? "ctx7 与 ctx3 的低两位相同。仅靠 C4 测试无法证明最高一位参与了所有返回路径。"
+            : count === 4
+              ? "ctx3 与 ctx1 的低一位相同。新路径使用能表示 C8 的槽域，C4 必须拒绝 4–7。"
+              : "两个槽可以用一位区分，但同号槽复用后仍要核对任务和代次。"
+        )
+      }
+      function stop() {
+        clearInterval(timer)
+        timer = null
+        $("play").textContent = "播放"
+      }
+      function choose(i) {
+        stop()
+        index = Math.max(0, Math.min(steps.length - 1, i))
+        render()
+      }
+      function render() {
+        $("plot").replaceChildren()
+        $("scrub").max = steps.length - 1
+        $("scrub").value = index
+        $("pos").textContent = `${index + 1} / ${steps.length}`
+        $("prev").disabled = index === 0
+        $("next").disabled = index === steps.length - 1
+        if (mode === "lease") drawLease(steps[index])
+        else if (mode === "frame") drawFrame(steps[index])
+        else drawOwner(steps[index])
+        $("scrub").setAttribute("aria-valuetext", $("event").textContent)
+      }
+      function scene(name, focus = true) {
+        mode = name
+        bookmark = 0
+        for (const n of modes) {
+          $(n).setAttribute("aria-pressed", String(mode === n))
+          $(n + "Options").hidden = mode !== n
+        }
+        for (const el of document.querySelectorAll("[data-c]"))
+          el.setAttribute(
+            "aria-pressed",
+            String(Number(el.dataset.c) === count)
+          )
+        for (const p of ["phase", "task"])
+          $(p).setAttribute("aria-pressed", String(p === policy))
+        if (mode === "lease") {
+          scenario(
+            "两份任务占满四台后，谁能接手？",
+            "固定 8 份 Ex5，各有两个顺序矩阵阶段，每阶段申请两台。切换上方模式，比较 T0 归还第一组之后的同一决策点。",
+            "首次交接",
+            "依据：提案 §3、§5–6。按任务编号示例化输入就绪与完成顺序；物理槽空出后按 FIFO 补位。整任务模式预留至退出，仅用于隔离预算策略。"
+          )
+          steps = leaseSteps()
+        } else if (mode === "frame") {
+          scenario(
+            "Frame 总字节不等于单个 bank 的负担",
+            "保持相同程序布局。上方是按全 Context 计算的旧式保守条件，下方是逐份放置的静态空间推算。",
+            "放满 C 份",
+            "依据：提案 §5.1、§6.2。每 bank 65,536 B，系统保留 2,048 B；只演示全 bank 均匀条带，未模拟碎片与端口争用。"
+          )
+          steps = frameSteps()
+        } else {
+          scenario(
+            "旧 Task 的返回不能写进复用后的槽",
+            "按一个已受理请求跟踪取消、确认排空和同槽复用。只展示该请求的结算，不代表整机复位时序。",
+            "检查回包",
+            "依据：提案 §4.2、§5.2。身份匹配示例；不会发出真实控制消息，也不把静默等待当作旧事务完成。"
+          )
+          steps = ownerSteps()
+        }
+        choose(focus ? bookmark : 0)
+      }
+      function play() {
+        if (timer !== null) {
+          stop()
+          return
+        }
+        if (index === steps.length - 1) choose(0)
+        $("play").textContent = "暂停"
+        timer = setInterval(
+          () => {
+            index++
+            render()
+            if (index === steps.length - 1) stop()
+          },
+          1450 / Number($("rate").value)
+        )
+      }
+      for (const n of modes) $(n).onclick = () => scene(n)
+      for (const el of document.querySelectorAll("[data-c]"))
+        el.onclick = () => {
+          count = Number(el.dataset.c)
+          scene(mode)
+        }
+      for (const p of ["phase", "task"])
+        $(p).onclick = () => {
+          policy = p
+          scene(mode)
+        }
+      for (const id of ["kernel", "reply"]) $(id).onchange = () => scene(mode)
+      $("focus").onclick = () => choose(bookmark)
+      $("reset").onclick = () => choose(0)
+      $("prev").onclick = () => choose(index - 1)
+      $("next").onclick = () => choose(index + 1)
+      $("play").onclick = play
+      $("scrub").oninput = (ev) => choose(Number(ev.target.value))
+      $("rate").onchange = () => {
+        if (timer !== null) {
+          stop()
+          play()
+        }
+      }
+      document.addEventListener("keydown", (e) => {
+        if (
+          e.target.matches("input,select") ||
+          e.altKey ||
+          e.metaKey ||
+          e.ctrlKey
+        )
+          return
+        if (["ArrowRight", "ArrowLeft"].includes(e.key)) {
+          e.preventDefault()
+          choose(index + (e.key === "ArrowRight" ? 1 : -1))
+        }
+      })
+      scene("lease")
+    </script>
+  </body>
+</html>
